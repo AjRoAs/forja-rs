@@ -284,6 +284,50 @@ impl Gpu {
         Arc::new(out)
     }
 
+    /// [`Backend::gather`] for a transposition: the rows of the result run across the rows of `a`.
+    /// A workgroup copies a square tile, so that it uses the whole of the cache lines it reads.
+    fn gather_tiles(&self, a: &Buf, offset: usize, sizes: &[usize], st: &[usize]) -> Option<Buf> {
+        const TILE: usize = 8;
+        let last = sizes.len() - 1;
+        let row = (0..last).find(|&d| st[d] == 1 && sizes[d] >= TILE)?;
+        if st[last] <= 1 || sizes[last] < TILE {
+            return None;
+        }
+        let mut out_st = vec![1; sizes.len()];
+        for d in (0..last).rev() {
+            out_st[d] = out_st[d + 1] * sizes[d + 1];
+        }
+        let rest: Vec<usize> = (0..last).filter(|&d| d != row).collect();
+        let planes: usize = rest.iter().map(|&d| sizes[d]).product();
+        let size = [sizes[last].div_ceil(TILE), sizes[row].div_ceil(TILE), planes];
+        if size.iter().any(|&g| g > MAX_GROUPS) {
+            return None;
+        }
+        let mut params = vec![sizes[last], sizes[row], offset, st[last], out_st[row]];
+        params.extend(rest.iter().flat_map(|&d| [sizes[d], st[d], out_st[d]]));
+        let source = || {
+            let mut s = format!(
+                "@compute @workgroup_size({TILE}, {TILE})\n\
+                 fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) w: vec3<u32>) {{\n\
+                 if (g.x >= p[0] || g.y >= p[1]) {{ return; }}\n\
+                 var src = p[2] + g.x * p[3] + g.y; var dst = g.x + g.y * p[4]; var r = w.z;\n"
+            );
+            for k in (0..rest.len()).rev() {
+                let at = 5 + 3 * k;
+                s += &format!(
+                    "{{ let q = r % p[{at}]; r /= p[{at}]; src += q * p[{}]; dst += q * p[{}]; }}\n",
+                    at + 1,
+                    at + 2
+                );
+            }
+            header("u32", &[("a", "u32")]) + &s + "o[dst] = a[src];\n}"
+        };
+        let params = params.into_iter().map(|v| v as u32).collect();
+        let len = sizes.iter().product();
+        let key = format!("gather_tiles_{}", rest.len());
+        Some(self.run(&key, source, &[raw(a)], params, len, size.map(|g| g as u32)))
+    }
+
     fn flush(&self, st: &mut State, copy: Option<(&wgpu::Buffer, &wgpu::Buffer, u64)>) {
         let mut enc = self.device.create_command_encoder(&Default::default());
         if !st.queued.is_empty() {
@@ -796,6 +840,9 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let len = v.len();
         let size = grid(len);
         let (sizes, [st]) = collapse(&v.sizes, [&v.strides]);
+        if let Some(b) = self.gather_tiles(a, v.offset, &sizes, &st) {
+            return b;
+        }
         let mut params = vec![
             size[0] * GROUP as u32,
             len as u32,
