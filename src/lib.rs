@@ -44,3 +44,8 @@ impl From<std::io::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Compiles and runs the README example.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
