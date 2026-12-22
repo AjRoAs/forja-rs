@@ -202,6 +202,25 @@ pub trait Backend: Send + Sync {
     fn conv2d(&self, _x: &Buf, _weight: &Buf, _c: Conv) -> Option<Buf> {
         None
     }
+    /// Gradient of [`Backend::conv2d`] with respect to the input, as `[n, c, h, w]`, from the
+    /// `[n, out, lh, lw]` gradient of the output. `None` as for [`Backend::softmax`].
+    fn conv2d_input_grad(&self, _g: &Buf, _weight: &Buf, _c: Conv) -> Option<Buf> {
+        None
+    }
+    /// Gradient of [`Backend::conv2d`] with respect to the kernel, as `[out, c, kh, kw]`.
+    fn conv2d_weight_grad(&self, _g: &Buf, _x: &Buf, _c: Conv) -> Option<Buf> {
+        None
+    }
+    /// Maximum of every `kh x kw` window of every channel, as `[n, c, lh, lw]`. A backend that
+    /// returns it must also return [`Backend::max_pool2d_grad`].
+    fn max_pool2d(&self, _x: &Buf, _w: Windows) -> Option<Buf> {
+        None
+    }
+    /// Gradient of [`Backend::max_pool2d`] from its input `x`, its output `y` and the gradient
+    /// `g` of the output. Elements tied for the maximum share the gradient evenly.
+    fn max_pool2d_grad(&self, _x: &Buf, _y: &Buf, _g: &Buf, _w: Windows) -> Option<Buf> {
+        None
+    }
 }
 
 /// Drops unit axes and merges axes that are contiguous in every stride set.

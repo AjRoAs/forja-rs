@@ -58,6 +58,15 @@ fn main() -> Result<(), forja::Error> {
             "  conv2d 16x32x56x56, 64 3x3 filters: {:.2} ms",
             time(|| x.conv2d(&w, 1, 1))
         );
+        let (x, w) = (x.requires_grad(), w.requires_grad());
+        println!(
+            "  conv2d with both gradients: {:.2} ms",
+            time(|| x.conv2d(&w, 1, 1).sum().backward().get(&x).unwrap().clone())
+        );
+        println!(
+            "  max_pool2d 2x2 with gradient: {:.2} ms",
+            time(|| x.max_pool2d(2, 2).sum().backward().get(&x).unwrap().clone())
+        );
         let x = Tensor::randn(&[64, 256, 256], &mut rng, &d);
         println!("  softmax 64x256x256: {:.2} ms", time(|| x.softmax(-1)));
         // A layer of a large model: one token at a time, and a prompt of 256.

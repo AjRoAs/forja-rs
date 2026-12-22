@@ -1102,9 +1102,16 @@ impl Tensor {
             vec![n, out, lh, lw],
             &[self, weight],
             move |x, _, g| {
-                let g = g.permute(&[0, 2, 3, 1]).reshape(&[n * lh * lw, out]);
+                let (dev, gb) = (&g.device().0, &g.0.buf);
+                let leaf =
+                    |b: Buf, t: &Tensor| Tensor::leaf(g.device(), b, t.shape().to_vec(), false);
+                // `[n * lh * lw, out]`, for the gradients that the backend does not fuse.
+                let rows = || g.permute(&[0, 2, 3, 1]).reshape(&[n * lh * lw, out]);
                 let gx = x[0].0.requires_grad.then(|| {
-                    let cols = g.mm(&x[1].reshape(&[out, k]), false, false);
+                    if let Some(b) = dev.conv2d_input_grad(gb, &x[1].0.buf, conv) {
+                        return leaf(b, &x[0]);
+                    }
+                    let cols = rows().mm(&x[1].reshape(&[out, k]), false, false);
                     let win = Windows {
                         n,
                         c,
@@ -1122,16 +1129,20 @@ impl Tensor {
                         gx
                     }
                 });
-                let gw = x[1]
-                    .0
-                    .requires_grad
-                    .then(|| g.mm(&windows(&x[0]), true, false).reshape(x[1].shape()));
+                let gw = x[1].0.requires_grad.then(|| {
+                    match dev.conv2d_weight_grad(gb, &x[0].0.buf, conv) {
+                        Some(b) => leaf(b, &x[1]),
+                        None => rows()
+                            .mm(&windows(&x[0]), true, false)
+                            .reshape(x[1].shape()),
+                    }
+                });
                 vec![gx, gw]
             },
         )
     }
 
-    /// Max pooling with square windows.
+    /// Max pooling with square windows. Elements tied for the maximum share the gradient evenly.
     pub fn max_pool2d(&self, size: usize, stride: usize) -> Tensor {
         if self.dtype() != DType::F32 {
             return self.as_float(|x| x.max_pool2d(size, stride));
@@ -1139,6 +1150,37 @@ impl Tensor {
         let &[n, c, h, w] = self.shape() else {
             panic!("expected [n, c, h, w], got {:?}", self.shape())
         };
+        assert!(
+            stride > 0 && size <= h && size <= w,
+            "{size}x{size} window, stride {stride}, on {:?}",
+            self.shape()
+        );
+        // Every channel as an image of its own.
+        let planes = Windows {
+            n: n * c,
+            c: 1,
+            h,
+            w,
+            kh: size,
+            kw: size,
+            stride,
+        };
+        let (lh, lw) = (planes.lh(), planes.lw());
+        if let Some(buf) = self.device().0.max_pool2d(&self.0.buf, planes) {
+            return Tensor::op(buf, vec![n, c, lh, lw], &[self], move |x, y, g| {
+                let gx = g
+                    .device()
+                    .0
+                    .max_pool2d_grad(&x[0].0.buf, &y.0.buf, &g.0.buf, planes)
+                    .expect("a backend that pools must also return the gradient");
+                vec![Some(Tensor::leaf(
+                    g.device(),
+                    gx,
+                    x[0].shape().to_vec(),
+                    false,
+                ))]
+            });
+        }
         let win = self.reshape(&[n * c, 1, h, w]).windows(size, size, stride);
         let (lh, lw) = (win.shape()[1], win.shape()[2]);
         win.reshape(&[n, c, lh, lw, size * size])

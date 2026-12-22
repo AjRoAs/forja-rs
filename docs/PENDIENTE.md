@@ -18,8 +18,8 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 
 ## Por implementar
 
-1. **Velocidad en CUDA:** respecto a PyTorch, el producto de matrices va 1,3 veces más lento, conv2d 1,4 y softmax 2,7. Softmax usa un grupo de 256 por fila; falta probar varias filas por grupo. Los gradientes de conv2d todavía copian las ventanas en la GPU.
-2. **Gradientes de conv2d y max_pool2d en CPU:** copian todas las ventanas, y son casi todo el tiempo de entrenar MNIST. Hacia delante conv2d ya gana a PyTorch; softmax queda 1,3 veces por detrás, limitado por la memoria y no por el cálculo.
+1. **Velocidad en CUDA:** respecto a PyTorch, el producto de matrices va 1,3 veces más lento, conv2d 1,4 y softmax 2,7. Softmax usa un grupo de 256 por fila; falta probar varias filas por grupo.
+2. **Gradientes de conv2d y max_pool2d en GPU:** copian todas las ventanas (y en Vulkan también conv2d hacia delante). En CPU ya van en una pasada y ganan a PyTorch; allí softmax queda 1,3 veces por detrás, limitado por la memoria y no por el cálculo.
 3. **`f16`, `bf16` e `int8`/`int4`.** Sin esto no caben modelos grandes y las NPU no rinden: convertimos desde `f32` en cada producto.
 4. **Más operaciones en las NPU.** Hoy cada producto va y vuelve de la CPU. Lo suyo es mandar grafos enteros.
 5. **Integración continua** en Windows, macOS y Linux ARM64.
