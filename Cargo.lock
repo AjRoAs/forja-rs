@@ -269,6 +269,7 @@ dependencies = [
  "pollster",
  "rayon",
  "safetensors",
+ "serde_json",
  "wgpu",
 ]
 
