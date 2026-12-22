@@ -16,17 +16,20 @@ use std::sync::Mutex;
 
 const SOURCE: &str = include_str!("kernels.c");
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 10] = [
+const KERNELS: [&str; 13] = [
     "unary",
     "binary",
     "reduce",
     "gather",
     "scatter",
     "clear",
-    "matmul",
     "select_rows",
     "select_add",
     "fold",
+    "matmul44",
+    "matmul48",
+    "matmul84",
+    "matmul88",
 ];
 const UNARY: usize = 0;
 const BINARY: usize = 1;
@@ -34,14 +37,60 @@ const REDUCE: usize = 2;
 const GATHER: usize = 3;
 const SCATTER: usize = 4;
 const CLEAR: usize = 5;
-const MATMUL: usize = 6;
-const SELECT: usize = 7;
-const SELECT_ADD: usize = 8;
-const FOLD: usize = 9;
+const SELECT: usize = 6;
+const SELECT_ADD: usize = 7;
+const FOLD: usize = 8;
+/// The first of the four tile sizes of the product: 4 or 8 values per work item down, then across.
+const MATMUL: usize = 9;
 /// Idle bytes kept for reuse.
 const POOL_BYTES: usize = 512 << 20;
+/// Groups a product should have at least; fewer leave much of a large GPU idle.
+const MIN_GROUPS: usize = 64;
+/// Shortest part of the inner axis when a product cuts it.
+const MIN_PART: usize = 128;
 
-type Params = [u32; 32];
+type Params = [u32; 48];
+
+/// One matrix of a product as the kernel addresses it: element `(outer, l)` at
+/// `offset + z * batch + outer grid + k grid`. For the result, rows and columns.
+struct Operand {
+    offset: usize,
+    batch: usize,
+    outer: [usize; 5],
+    inner: [usize; 5],
+    /// Loads go along k, where the matrix is contiguous, rather than along the outer axis.
+    along_k: bool,
+}
+
+impl Operand {
+    fn new(g: &Grid, batch: usize) -> Option<Operand> {
+        let (outer, inner) = (axes(&g.rows)?, axes(&g.cols)?);
+        Some(Operand {
+            offset: g.offset,
+            batch,
+            outer,
+            inner,
+            along_k: outer[4] != 1 && inner[4] == 1,
+        })
+    }
+    fn words(&self) -> impl Iterator<Item = usize> {
+        [self.offset, self.batch]
+            .into_iter()
+            .chain(self.outer)
+            .chain(self.inner)
+    }
+}
+
+/// Up to three axes as the kernel's `[s1, s2, t0, t1, t2]`: the two inner sizes and all strides.
+fn axes(axes: &[(usize, usize)]) -> Option<[usize; 5]> {
+    let sizes: Vec<usize> = axes.iter().map(|a| a.0).collect();
+    let strides: Vec<usize> = axes.iter().map(|a| a.1).collect();
+    let (s, [t]) = collapse(&sizes, [&strides]);
+    let pad = 3usize.checked_sub(s.len())?;
+    let size = |i: usize| if i < pad { 1 } else { s[i - pad] };
+    let stride = |i: usize| if i < pad { 0 } else { t[i - pad] };
+    Some([size(1), size(2), stride(0), stride(1), stride(2)])
+}
 
 pub trait Driver: Send + Sync {
     fn name(&self) -> String;
@@ -88,7 +137,7 @@ fn raw(b: &Buf) -> u64 {
 }
 
 fn params(values: impl IntoIterator<Item = usize>) -> Params {
-    let mut p = [0; 32];
+    let mut p = [0; 48];
     for (i, v) in values.into_iter().enumerate() {
         p[i] = u32::try_from(v).expect("tensor too large for 32-bit indices");
     }
@@ -159,6 +208,52 @@ impl Native {
             );
         }
         buf
+    }
+
+    /// `C[z] = A[z] B[z]` through the operands' grids, with `B` read as `n x k`.
+    fn product(
+        &self,
+        [(a, sa), (b, sb)]: [(u64, Operand); 2],
+        c: Operand,
+        [batch, m, k, n]: [usize; 4],
+    ) -> Buf {
+        let side = self.0.driver.group().isqrt();
+        let tiles = |t: usize, len: usize| len.div_ceil(side * t);
+        let groups = |tm, tn| batch * tiles(tm, m) * tiles(tn, n);
+        // Large tiles reuse more of what they load, small ones keep more of the GPU busy.
+        let wide = |len: usize| if len > 4 * side { 8 } else { 4 };
+        let (mut tm, mut tn) = (wide(m), wide(n));
+        while groups(tm, tn) < MIN_GROUPS && tm.max(tn) == 8 {
+            if tm >= tn {
+                tm = 4
+            } else {
+                tn = 4
+            }
+        }
+        // A small result with a long inner axis would leave the GPU idle: cut the inner axis into
+        // parts that run in parallel and are summed afterwards.
+        let parts = (MIN_GROUPS / groups(tm, tn).max(1)).clamp(1, k.div_ceil(MIN_PART).max(1));
+        let step = k.div_ceil(parts);
+        let (gx, gy) = (tiles(tn, n), tiles(tm, m));
+        let len = batch * parts * m * n;
+        let out = self.alloc(len);
+        let flags = sa.along_k as usize | (sb.along_k as usize) << 1;
+        let head = [m, k, n, step, parts, gx, gy, flags];
+        let p = params(
+            head.into_iter()
+                .chain(sa.words())
+                .chain(sb.words())
+                .chain(c.outer)
+                .chain(c.inner),
+        );
+        let kernel = MATMUL + 2 * (tm == 8) as usize + (tn == 8) as usize;
+        self.launch(kernel, &[out.mem, a, b], p, batch * parts * gx * gy);
+        let out: Buf = Arc::new(out);
+        if parts > 1 {
+            self.reduce(Reduce::Sum, &out, batch, parts, m * n)
+        } else {
+            out
+        }
     }
 
     fn launch(&self, kernel: usize, mems: &[u64], p: Params, groups: usize) {
@@ -336,29 +431,23 @@ impl Backend for Native {
             gb.height() == k && out.height() == m && out.width() == n,
             "matmul grids {ga:?}, {gb:?} and {out:?}"
         );
-        match (
-            Operand::new(ga, 0),
-            Operand::new(&gb.transposed(), 0),
-            Operand::new(out, 0),
-        ) {
-            (Some(sa), Some(sb), Some(so)) if out.offset == 0 && m * n == len => {
-                self.product([(raw(a), sa), (raw(b), sb)], so, [1, m, k, n])
-            }
-            // More than three separate axes, or a result with gaps: the general way.
-            _ => {
-                let operand = |buf: &Buf, g: &Grid| {
-                    let dense = self.gather(buf, &g.view());
-                    Grid::dense(g.height(), g.width());
-                    dense
-                };
-                let c = self.matmul_grid(
-                    &operand(a, ga),
-                    &Grid::dense(m, k),
-                    &operand(b, gb),
-                    &Grid::dense(k, n),
-                    &Grid::dense(m, n),
-                    m * n,
-                );
+        // An operand with more than three separate axes is copied first.
+        let fit = |buf: &Buf, g: &Grid| match Operand::new(g, 0) {
+            Some(op) => (buf.clone(), op),
+            None => (
+                self.gather(buf, &g.view()),
+                Operand::new(&Grid::dense(g.height(), g.width()), 0).unwrap(),
+            ),
+        };
+        let (a, sa) = fit(a, ga);
+        // B is read as its transpose, with n as the outer axis.
+        let (b, sb) = fit(b, &gb.transposed());
+        let inputs = [(raw(&a), sa), (raw(&b), sb)];
+        match Operand::new(out, 0).filter(|_| out.offset == 0 && len == m * n) {
+            Some(c) => self.product(inputs, c, [1, m, k, n]),
+            None => {
+                let dense = Operand::new(&Grid::dense(m, n), 0).unwrap();
+                let c = self.product(inputs, dense, [1, m, k, n]);
                 self.scatter(&c, &out.view(), len)
             }
         }
