@@ -601,13 +601,14 @@ KERNEL convert(GLOBAL idx* o, GLOBAL const idx* a, Params p) {
 // 32 neighbouring items share a row of W and add up what they got, so they read it side by side.
 //
 // v: m, k, n, groups along m
-INLINE void packed(const int T, GLOBAL float* o, GLOBAL const float* a, GLOBAL const ushort* w,
+// X is the rows of A at a time: 4, or 1 when there is only one.
+INLINE void packed(const int T, const int X, GLOBAL float* o, GLOBAL const float* a, GLOBAL const ushort* w,
                    Params p, LOCAL float* r) {
     idx m = p.v[0], k = p.v[1], n = p.v[2], g = GROUP_ID, t = LOCAL_ID, lane = t % 32;
-    idx i0 = g % p.v[3] * 4, j = g / p.v[3] * (GROUP / 32) + t / 32;
+    idx i0 = g % p.v[3] * X, j = g / p.v[3] * (GROUP / 32) + t / 32;
     float acc[4];
     idx row[4];
-    UNROLL for (int i = 0; i < 4; i++) {
+    UNROLL for (int i = 0; i < X; i++) {
         acc[i] = 0.0f;
         row[i] = (i0 + i < m ? i0 + i : m - 1) * k;
     }
@@ -615,7 +616,7 @@ INLINE void packed(const int T, GLOBAL float* o, GLOBAL const float* a, GLOBAL c
         w += j * k;
         for (idx l = lane; l < k; l += 32) {
             float y = half_to_f32(T, w[l]);
-            UNROLL for (int i = 0; i < 4; i++) acc[i] = FMA(a[row[i] + l], y, acc[i]);
+            UNROLL for (int i = 0; i < X; i++) acc[i] = FMA(a[row[i] + l], y, acc[i]);
         }
     } else if (j < n) {
         w += j * (k / 32 / RUNS(T)) * WORDS(T);
@@ -632,27 +633,29 @@ INLINE void packed(const int T, GLOBAL float* o, GLOBAL const float* a, GLOBAL c
                 y.y = FMA((float)((int)((c >> 8) & 255) - ZERO(T)), d, shift);
                 y.z = FMA((float)((int)((c >> 16) & 255) - ZERO(T)), d, shift);
                 y.w = FMA((float)((int)(c >> 24) - ZERO(T)), d, shift);
-                UNROLL for (int i = 0; i < 4; i++) {
-                    float4 x = LOAD4(a + row[i] + run * 32 + q * 4);
+                UNROLL for (int i = 0; i < X; i++) {
+                    // Aligned, which `vload4` would not assume: rows are whole blocks.
+                    float4 x = *(GLOBAL const float4*)(a + row[i] + run * 32 + q * 4);
                     acc[i] = FMA(x.x, y.x, FMA(x.y, y.y, FMA(x.z, y.z, FMA(x.w, y.w, acc[i]))));
                 }
             }
         }
     }
-    UNROLL for (int i = 0; i < 4; i++) r[t * 4 + i] = acc[i];
+    UNROLL for (int i = 0; i < X; i++) r[t * 4 + i] = acc[i];
     SYNC;
     for (idx d = 16; d > 0; d /= 2) {
-        if (lane < d) UNROLL for (int i = 0; i < 4; i++) r[t * 4 + i] += r[(t + d) * 4 + i];
+        if (lane < d) UNROLL for (int i = 0; i < X; i++) r[t * 4 + i] += r[(t + d) * 4 + i];
         SYNC;
     }
     if (lane == 0 && j < n)
-        UNROLL for (int i = 0; i < 4; i++)
+        UNROLL for (int i = 0; i < X; i++)
             if (i0 + i < m) o[(i0 + i) * n + j] = r[t * 4 + i];
 }
 #define PACKED(name, T) \
 KERNEL BOUNDS name(GLOBAL float* o, GLOBAL const float* a, GLOBAL const ushort* w, Params p) { \
     SHARED float r[4 * GROUP]; \
-    packed(T, o, a, w, p, r); \
+    if (p.v[0] == 1) packed(T, 1, o, a, w, p, r); \
+    else packed(T, 4, o, a, w, p, r); \
 }
 PACKED(packed_f16, T_F16)
 PACKED(packed_bf16, T_BF16)

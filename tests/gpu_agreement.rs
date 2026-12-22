@@ -45,7 +45,10 @@ fn convolutions_agree_with_the_cpu() {
         let x = Tensor::randn(&xs, &mut rng, &cpu);
         let w = Tensor::randn(&ws, &mut rng, &cpu);
         let run = |d: &Device| {
-            let (x, w) = (x.to_device(d).requires_grad(), w.to_device(d).requires_grad());
+            let (x, w) = (
+                x.to_device(d).requires_grad(),
+                w.to_device(d).requires_grad(),
+            );
             let y = x.conv2d(&w, stride, padding);
             let r = Tensor::randn(y.shape(), &mut Rng::new(12), d);
             let grads = (&y * &r).sum().backward();
@@ -59,7 +62,10 @@ fn convolutions_agree_with_the_cpu() {
         for dev in devices() {
             for (i, (g, w)) in run(&dev).iter().zip(&want).enumerate() {
                 let e = error(g, w);
-                assert!(e < 1e-5, "{xs:?} * {ws:?}, result {i} on {dev:?}: error {e}");
+                assert!(
+                    e < 1e-5,
+                    "{xs:?} * {ws:?}, result {i} on {dev:?}: error {e}"
+                );
             }
         }
     }

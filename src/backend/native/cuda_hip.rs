@@ -20,6 +20,7 @@ struct Functions {
     init: unsafe extern "system" fn(c_uint) -> Status,
     count: unsafe extern "system" fn(*mut c_int) -> Status,
     device_name: unsafe extern "system" fn(*mut c_char, c_int, c_int) -> Status,
+    attribute: unsafe extern "system" fn(*mut c_int, c_int, c_int) -> Status,
     alloc: unsafe extern "system" fn(*mut u64, usize) -> Status,
     free: unsafe extern "system" fn(u64) -> Status,
     write: unsafe extern "system" fn(u64, *const c_void, usize) -> Status,
@@ -58,6 +59,7 @@ struct Gpu {
     f: Functions,
     api: &'static str,
     name: String,
+    integrated: bool,
     current: Current,
     kernels: Vec<*mut c_void>,
 }
@@ -90,6 +92,7 @@ fn functions(lib: &'static Library, cuda: bool) -> Result<Functions> {
         init: get!("cuInit", "hipInit"),
         count: get!("cuDeviceGetCount", "hipGetDeviceCount"),
         device_name: get!("cuDeviceGetName", "hipDeviceGetName"),
+        attribute: get!("cuDeviceGetAttribute", "hipDeviceGetAttribute"),
         alloc: get!("cuMemAlloc_v2", "hipMalloc"),
         free: get!("cuMemFree_v2", "hipFree"),
         write: get!("cuMemcpyHtoD_v2", "hipMemcpyHtoD"),
@@ -188,7 +191,7 @@ pub fn cuda(index: usize) -> Result<Native> {
     Gpu::open(
         f,
         "CUDA",
-        name,
+        (name, index),
         Current::Cuda { set, context },
         ptx.as_bytes_with_nul(),
     )
@@ -212,7 +215,7 @@ pub fn hip(index: usize) -> Result<Native> {
     };
     current.make()?;
     let code = hip_rtc(lib)?.compile(&[HIP_BOUND])?;
-    Gpu::open(f, "HIP", name, current, &code)
+    Gpu::open(f, "HIP", (name, index), current, &code)
 }
 
 /// Up to ROCm 6 hipRTC is also inside the HIP library; since 7 only in its own.
@@ -249,11 +252,16 @@ impl Gpu {
     fn open(
         f: Functions,
         api: &'static str,
-        name: String,
+        (name, index): (String, usize),
         current: Current,
         code: &[u8],
     ) -> Result<Native> {
         current.make()?;
+        let mut integrated = 0;
+        // Its number in cuda.h and in hip_runtime_api.h. Without an answer it stays 0.
+        let attribute = if api == "CUDA" { 18 } else { 16 };
+        // SAFETY: a valid out pointer.
+        unsafe { (f.attribute)(&mut integrated, attribute, index as c_int) };
         let mut kernels = Vec::new();
         // SAFETY: `code` is a complete module, NUL-terminated when it is PTX.
         unsafe {
@@ -272,6 +280,7 @@ impl Gpu {
             f,
             api,
             name,
+            integrated: integrated != 0,
             current,
             kernels,
         })))
@@ -284,6 +293,9 @@ impl Driver for Gpu {
     }
     fn group(&self) -> usize {
         GROUP
+    }
+    fn slow_memory(&self) -> bool {
+        self.integrated
     }
     fn alloc(&self, bytes: usize) -> Result<u64> {
         self.current.make()?;

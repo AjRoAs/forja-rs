@@ -156,7 +156,9 @@ fn half_precision_conversions_match_the_half_crate() {
         65520.0,
     ];
     for exponent in 1..255u32 {
-        for low in [0, 0x0fff, 0x1000, 0x1001, 0x3000, 0x7fff, 0x8000, 0x8001, 0x18000] {
+        for low in [
+            0, 0x0fff, 0x1000, 0x1001, 0x3000, 0x7fff, 0x8000, 0x8001, 0x18000,
+        ] {
             let bits = exponent << 23 | low;
             wide.extend([f32::from_bits(bits), f32::from_bits(bits | 1 << 31)]);
         }
@@ -201,9 +203,8 @@ fn half_precision_conversions_match_the_half_crate() {
 fn integers_and_comparisons() {
     let a = vec![7, -3, i32::MAX, i32::MIN, 16_777_217, 0];
     let b = vec![2, -3, 1, 1, 16_777_216, 5];
-    let zip = |f: fn(i32, i32) -> i32| -> Vec<i32> {
-        a.iter().zip(&b).map(|(&a, &b)| f(a, b)).collect()
-    };
+    let zip =
+        |f: fn(i32, i32) -> i32| -> Vec<i32> { a.iter().zip(&b).map(|(&a, &b)| f(a, b)).collect() };
     for dev in devices() {
         let x = Tensor::from_i32(a.clone(), &[6], &dev);
         let y = Tensor::from_i32(b.clone(), &[6], &dev);
@@ -227,10 +228,14 @@ fn integers_and_comparisons() {
         assert!(error(&(&y / &y), &[1.0; 6]) < 1e-6);
 
         // 300 values, more than one pass of a GPU reduction covers.
-        let long: Vec<i32> = (0..900).map(|i| (i * 7919) % 2003 - 2_000_000_000).collect();
+        let long: Vec<i32> = (0..900)
+            .map(|i| (i * 7919) % 2003 - 2_000_000_000)
+            .collect();
         let column = |j: usize| long.iter().skip(j).step_by(3).copied();
         let t = Tensor::from_i32(long.clone(), &[300, 3], &dev);
-        let sums = (0..3).map(|j| column(j).fold(0, i32::wrapping_add)).collect();
+        let sums = (0..3)
+            .map(|j| column(j).fold(0, i32::wrapping_add))
+            .collect();
         is(t.sum_axis(0), DType::I32, sums);
         let max = (0..3).map(|j| column(j).max().unwrap()).collect();
         is(t.max_axis(0), DType::I32, max);
@@ -239,7 +244,11 @@ fn integers_and_comparisons() {
         is(&bytes + &bytes, DType::I32, vec![400, 200, 0, 510, 2]);
         is(bytes.max_axis(0), DType::U8, vec![255]);
         is(bytes.sum(), DType::I32, vec![556]);
-        is(bytes.to_dtype(DType::Bool), DType::Bool, vec![1, 1, 0, 1, 1]);
+        is(
+            bytes.to_dtype(DType::Bool),
+            DType::Bool,
+            vec![1, 1, 0, 1, 1],
+        );
         let big = Tensor::from_i32(vec![256, 257, -1], &[3], &dev);
         is(big.to_dtype(DType::U8), DType::U8, vec![0, 1, 255]);
 
@@ -303,7 +312,10 @@ fn shape_operations_keep_the_type() {
             let want = t.to_dtype(DType::F32).select(&[8, 0, 8]).to_vec();
             for dev in devices() {
                 let got = t.to_device(&dev).select(&[8, 0, 8]);
-                assert_eq!(got.dtype(), if dtype.is_float() { dtype } else { DType::F32 });
+                assert_eq!(
+                    got.dtype(),
+                    if dtype.is_float() { dtype } else { DType::F32 }
+                );
                 assert_eq!(got.to_vec(), want, "{dtype:?} {width} on {dev:?}");
             }
         }
@@ -322,7 +334,11 @@ fn gradients_reach_and_cross_packed_tensors() {
             let run = |w: &Tensor| {
                 let x = x.to_device(&dev).requires_grad();
                 let w = w.to_device(&dev);
-                let w = if w.dtype().is_float() { w.requires_grad() } else { w };
+                let w = if w.dtype().is_float() {
+                    w.requires_grad()
+                } else {
+                    w
+                };
                 let grads = x.matmul_t(&w).square().sum().backward();
                 (grads.get(&x).unwrap().clone(), grads.get(&w).cloned())
             };
@@ -381,7 +397,10 @@ fn layers_convert_and_half_precision_ones_train() {
         assert!(error(&layer.forward(&x), &want) < 2e-2);
 
         let layer = Linear::new(256, 8, true, &mut rng, &dev);
-        layer.params().iter().for_each(|(_, p)| p.convert(DType::BF16));
+        layer
+            .params()
+            .iter()
+            .for_each(|(_, p)| p.convert(DType::BF16));
         let target = Tensor::randn(&[32, 8], &mut rng, &dev);
         let mut opt = AdamW::new(layer.params(), 1e-2, 0.0);
         let first = layer.forward(&x).mse(&target).item();
@@ -419,7 +438,10 @@ fn files_keep_types() {
     // A model takes the values in its own type.
     let p = Param::new(&Tensor::zeros(&[3, 7], &cpu));
     io::load_params(&path, &[("F16".into(), p.clone())]).unwrap();
-    assert_eq!((p.get().dtype(), p.get().to_vec()), (DType::F32, base.to_vec()));
+    assert_eq!(
+        (p.get().dtype(), p.get().to_vec()),
+        (DType::F32, base.to_vec())
+    );
     let q = Tensor::zeros(&[1, 32], &cpu).to_dtype(DType::Q4_0);
     assert!(io::save(&path, &[("q".to_string(), q)].into()).is_err());
     std::fs::remove_file(path).unwrap();

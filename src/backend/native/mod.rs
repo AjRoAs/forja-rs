@@ -66,8 +66,6 @@ const UNPACK: usize = 17;
 const CONVERT: usize = 18;
 /// The first of the products with packed weights, in the order of [`packed_code`] without bytes.
 const PACKED: usize = 19;
-/// Rows of activations from which it pays to widen packed weights and use the tiled product.
-const PACKED_ROWS: usize = 32;
 /// Idle bytes kept for reuse.
 const POOL_BYTES: usize = 512 << 20;
 /// Groups a product should have at least; fewer leave much of a large GPU idle.
@@ -183,6 +181,8 @@ pub trait Driver: Send + Sync {
     fn name(&self) -> String;
     /// Work items per group: 256 or 64.
     fn group(&self) -> usize;
+    /// Whether the GPU shares the memory of the host.
+    fn slow_memory(&self) -> bool;
     fn alloc(&self, bytes: usize) -> Result<u64>;
     fn free(&self, mem: u64);
     fn write(&self, mem: u64, data: &[u8]) -> Result<()>;
@@ -340,11 +340,7 @@ impl Native {
         let wide = |len: usize| if len > 4 * side { 8 } else { 4 };
         let (mut tm, mut tn) = (wide(m), wide(n));
         while groups(tm, tn) < MIN_GROUPS && tm.max(tn) == 8 {
-            if tm >= tn {
-                tm = 4
-            } else {
-                tn = 4
-            }
+            if tm >= tn { tm = 4 } else { tn = 4 }
         }
         // A small result with a long inner axis would leave the GPU idle: cut the inner axis into
         // parts that run in parallel and are summed afterwards.
@@ -554,7 +550,7 @@ impl Backend for Native {
     }
 
     fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {
-        if m > PACKED_ROWS {
+        if widen_packed(ty, m, n * k, self.0.driver.slow_memory()) {
             return None;
         }
         let code = packed_code(ty);

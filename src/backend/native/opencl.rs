@@ -32,6 +32,7 @@ api!(Cl {
 const TYPE_GPU: u64 = 1 << 2;
 const DEVICE_NAME: c_uint = 0x102B;
 const MAX_WORK_GROUP_SIZE: c_uint = 0x1004;
+const HOST_UNIFIED_MEMORY: c_uint = 0x1035;
 const BUILD_LOG: c_uint = 0x1183;
 /// Queued launches between flushes, so the device starts before the next read.
 const FLUSH_EVERY: usize = 16;
@@ -119,6 +120,7 @@ struct OpenCl {
     cl: &'static Cl,
     name: String,
     group: usize,
+    unified: bool,
     context: Handle,
     queue: Handle,
     state: Mutex<Queue>,
@@ -148,6 +150,15 @@ pub fn opencl(index: usize) -> Result<Native> {
                 null.cast(),
             ),
         )?;
+        let mut unified: c_uint = 0;
+        // Without an answer it stays 0.
+        (cl.device_info)(
+            device,
+            HOST_UNIFIED_MEMORY,
+            size_of::<c_uint>(),
+            (&raw mut unified).cast(),
+            null.cast(),
+        );
         let side = if max_group >= 256 { 16 } else { 8 };
         let context = (cl.context)(std::ptr::null(), 1, &device, null, null, &mut status);
         check("clCreateContext", status)?;
@@ -198,6 +209,7 @@ pub fn opencl(index: usize) -> Result<Native> {
             cl,
             name,
             group: side * side,
+            unified: unified != 0,
             context,
             queue,
             state,
@@ -211,6 +223,9 @@ impl Driver for OpenCl {
     }
     fn group(&self) -> usize {
         self.group
+    }
+    fn slow_memory(&self) -> bool {
+        self.unified
     }
     fn alloc(&self, bytes: usize) -> Result<u64> {
         let mut status = 0;

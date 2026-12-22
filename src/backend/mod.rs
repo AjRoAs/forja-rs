@@ -273,6 +273,20 @@ pub(crate) fn split_inner(d: &MatMul) -> (usize, usize) {
     (parts, d.k.div_ceil(parts))
 }
 
+/// Whether a GPU should widen `weights` packed values and use its plain product for `m` rows of
+/// activations: the kernels for packed ones unpack them again every 4 rows. Where memory is slow,
+/// as it is for integrated GPUs, that costs less than reading the wide copy. Never when the copy
+/// would take more than 256 MiB, since the type was chosen to save memory.
+#[cfg(any(feature = "gpu", feature = "native"))]
+pub(crate) fn widen_packed(ty: DType, m: usize, weights: usize, slow_memory: bool) -> bool {
+    let rows = match (slow_memory, ty.is_quantized()) {
+        (true, _) => 32,
+        (false, true) => 8,
+        (false, false) => 16,
+    };
+    m > rows && weights <= 1 << 26
+}
+
 /// Rounds a buffer size up so that released buffers fit later requests.
 #[cfg(any(feature = "gpu", feature = "native"))]
 pub(crate) fn size_class(bytes: u64) -> u64 {

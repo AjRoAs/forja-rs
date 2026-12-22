@@ -523,9 +523,7 @@ impl Tensor {
             dtype.lane()
         };
         if self.dtype() != lane || rhs.dtype() != lane {
-            let y = self
-                .to_dtype(lane)
-                .binary(&rhs.to_dtype(lane), op, grad);
+            let y = self.to_dtype(lane).binary(&rhs.to_dtype(lane), op, grad);
             return if dtype.is_float() {
                 y.to_dtype(dtype)
             } else {
@@ -554,11 +552,9 @@ impl Tensor {
     /// 1 where the comparison holds, else 0, in the type it was computed in.
     fn mask(&self, op: Binary, rhs: &Tensor) -> Tensor {
         let lane = self.dtype().promote(rhs.dtype()).lane();
-        self.detach().to_dtype(lane).binary(
-            &rhs.detach().to_dtype(lane),
-            op,
-            |_, _, _, _| [None, None],
-        )
+        self.detach()
+            .to_dtype(lane)
+            .binary(&rhs.detach().to_dtype(lane), op, |_, _, _, _| [None, None])
     }
     fn compare(&self, op: Binary, rhs: &Tensor) -> Tensor {
         self.mask(op, rhs)
@@ -912,21 +908,15 @@ impl Tensor {
             return None;
         }
         let backend = &self.device().0;
-        let buf =
-            backend.matmul_packed(&self.0.buf, &weight.0.buf, weight.dtype(), [m, k, n])?;
-        Some(Tensor::op(
-            buf,
-            vec![m, n],
-            &[self, weight],
-            |x, _, g| {
-                let (a, w) = (&x[0], &x[1]);
-                let ga = a.0.requires_grad.then(|| g.mm(w, false, false));
-                let gw =
-                    w.0.requires_grad
-                        .then(|| g.mm(a, true, false).to_dtype(w.dtype()));
-                vec![ga, gw]
-            },
-        ))
+        let buf = backend.matmul_packed(&self.0.buf, &weight.0.buf, weight.dtype(), [m, k, n])?;
+        Some(Tensor::op(buf, vec![m, n], &[self, weight], |x, _, g| {
+            let (a, w) = (&x[0], &x[1]);
+            let ga = a.0.requires_grad.then(|| g.mm(w, false, false));
+            let gw =
+                w.0.requires_grad
+                    .then(|| g.mm(a, true, false).to_dtype(w.dtype()));
+            vec![ga, gw]
+        }))
     }
 
     /// `op(self) op(rhs)` with equal batch axes, where `op` optionally transposes the last two.
@@ -1001,12 +991,18 @@ impl Tensor {
         }
         let buf = self.device().0.select(&self.0.buf, idx, dtype.words(width));
         let idx = idx.to_vec();
-        let y = Tensor::typed_op(buf, vec![idx.len(), width], dtype, &[self], move |_, _, g| {
-            let wide = g.to_dtype(DType::F32);
-            let buf = g.device().0.select_add(&wide.0.buf, &idx, rows, width);
-            let g = Tensor::leaf(g.device(), buf, vec![rows, width], false);
-            vec![Some(g.to_dtype(dtype))]
-        });
+        let y = Tensor::typed_op(
+            buf,
+            vec![idx.len(), width],
+            dtype,
+            &[self],
+            move |_, _, g| {
+                let wide = g.to_dtype(DType::F32);
+                let buf = g.device().0.select_add(&wide.0.buf, &idx, rows, width);
+                let g = Tensor::leaf(g.device(), buf, vec![rows, width], false);
+                vec![Some(g.to_dtype(dtype))]
+            },
+        );
         if dtype.is_quantized() {
             y.to_dtype(DType::F32)
         } else {
@@ -1055,9 +1051,7 @@ impl Tensor {
             let dtype = self.dtype().promote(weight.dtype());
             let dtype = if dtype.is_float() { dtype } else { DType::F32 };
             let weight = weight.to_dtype(DType::F32);
-            let y = self
-                .to_dtype(DType::F32)
-                .conv2d(&weight, stride, padding);
+            let y = self.to_dtype(DType::F32).conv2d(&weight, stride, padding);
             return y.to_dtype(dtype);
         }
         let &[out, c, kh, kw] = weight.shape() else {
@@ -1200,7 +1194,8 @@ impl Tensor {
             row[t as usize] = -1.0 / n as f32;
         }
         (&self.to_dtype(DType::F32).log_softmax(1)
-            * &Tensor::from_vec(hot, &[n, classes], self.device())).sum()
+            * &Tensor::from_vec(hot, &[n, classes], self.device()))
+            .sum()
     }
     pub fn mse(&self, target: &Tensor) -> Tensor {
         assert_eq!(self.shape(), target.shape(), "mse needs equal shapes");
