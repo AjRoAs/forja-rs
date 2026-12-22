@@ -146,18 +146,25 @@ KERNEL clear(GLOBAL float* o, Params p) {
 
 #ifdef __OPENCL_VERSION__
 #define SHARED __local
+#define LOCAL __local
 #define SYNC barrier(CLK_LOCAL_MEM_FENCE)
 #define LOAD4(p) vload4(0, p)
 #define INLINE inline __attribute__((always_inline))
+#define BOUNDS
 #else
 #define SHARED __shared__
+#define LOCAL
 #define SYNC __syncthreads()
 #define LOAD4(p) (*(const float4*)(p))
 #define INLINE static __device__ __forceinline__
+// Two groups per multiprocessor: one alone leaves too few warps to hide memory latency.
+#define BOUNDS __launch_bounds__(GROUP, 2)
 #endif
 
-#define BK 8
+#define BK 16
 #define KT 256
+// Most loads a work item makes per tile: 8 SIDE x BK values over GROUP items.
+#define MAX_SLOTS (8 * BK / SIDE)
 // Row length of a local tile: padding spreads the stores of a k-major load over all banks.
 #define SPAN (8 * SIDE + 4)
 #define NONE 0xFFFFFFFFu
@@ -170,15 +177,17 @@ FN idx grid(idx i, idx s1, idx s2, idx t0, idx t1, idx t2) {
 }
 #define GRID(i, at) grid(i, p.v[at], p.v[at + 1], p.v[at + 2], p.v[at + 3], p.v[at + 4])
 
-// Where each work item loads from in a tile of `outer x BK`: `L` slots that pair an outer index
-// with a k position, packed as k | outer << 8. Consecutive items take consecutive outer indices,
-// or consecutive k positions when the operand is contiguous along k.
-#define SLOTS(L, BO, along, first, limit, at, pos, off) \
+// Each work item loads L values of every `outer x BK` tile of an operand: value e sits at outer
+// index OUTER and k position KPOS. Consecutive items take consecutive outer indices, or
+// consecutive k positions when the operand is contiguous along k ("along").
+#define OUTER(e, BO, along) ((along) ? t / BK + (e) * (GROUP / BK) : t % (BO))
+#define KPOS(e, BO, along) ((along) ? t % BK : t / (BO) + (e) * (GROUP / (BO)))
+// Offsets of the outer indices. Rows past the end read the last one instead: they only reach
+// results that are never written.
+#define SLOTS(L, BO, along, first, limit, at, off) \
     UNROLL for (int e = 0; e < L; e++) { \
-        idx o_ = along ? t / BK + e * (GROUP / BK) : t % BO; \
-        idx k_ = along ? t % BK : t / BO + e * (GROUP / BO); \
-        pos[e] = k_ | o_ << 8; \
-        off[e] = first + o_ < limit ? GRID(first + o_, at) : NONE; \
+        idx o_ = first + OUTER(e, BO, along); \
+        off[e] = e == 0 || along ? GRID(o_ < limit ? o_ : limit - 1, at) : off[0]; \
     }
 #define FILL(chunk) \
     for (idx j = t; j < KT; j += GROUP) { \
@@ -186,22 +195,43 @@ FN idx grid(idx i, idx s1, idx s2, idx t0, idx t1, idx t2) {
         ka[j] = l < kend ? GRID(l, 15) : 0; \
         kb[j] = l < kend ? GRID(l, 27) : 0; \
     }
-#define FETCH(L, src, pos, off, table, val, tile) \
-    UNROLL for (int e = 0; e < L; e++) { \
-        idx kk = pos[e] & 255, l = (tile) * BK + kk; \
-        val[e] = off[e] != NONE && kbeg + l < kend ? src[off[e] + table[l % KT]] : 0.0f; \
+// Reads tile `tile` into registers. Only the last tile of the k range checks its end.
+#define FETCH(L, BO, along, src, off, table, val, tile) { \
+        idx base_ = (tile) * BK, at_ = base_ % KT; \
+        if (kbeg + base_ + BK <= kend) { \
+            if (along) { \
+                idx ko_ = table[at_ + t % BK]; \
+                UNROLL for (int e = 0; e < L; e++) val[e] = src[off[e] + ko_]; \
+            } else { \
+                UNROLL for (int e = 0; e < L; e++) val[e] = src[off[0] + table[at_ + KPOS(e, BO, 0)]]; \
+            } \
+        } else { \
+            UNROLL for (int e = 0; e < L; e++) { \
+                idx kk_ = KPOS(e, BO, along); \
+                val[e] = kbeg + base_ + kk_ < kend ? src[off[e] + table[at_ + kk_]] : 0.0f; \
+            } \
+        } \
     }
-#define STORE(L, dst, pos, val, buf) \
-    UNROLL for (int e = 0; e < L; e++) dst[((buf) * BK + (pos[e] & 255)) * SPAN + (pos[e] >> 8)] = val[e];
+#define STORE(L, BO, along, dst, val, buf) \
+    if (along) { \
+        UNROLL for (int e = 0; e < L; e++) \
+            dst[((buf) * BK + KPOS(e, BO, 1)) * SPAN + OUTER(e, BO, 1)] = val[e]; \
+    } else { \
+        UNROLL for (int e = 0; e < L; e++) \
+            dst[((buf) * BK + KPOS(e, BO, 0)) * SPAN + OUTER(e, BO, 0)] = val[e]; \
+    }
 
 // Inlined into each kernel, so that the tile sizes are constants and the arrays stay in registers.
 INLINE void product(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p,
-                const int TM, const int TN, SHARED float* as, SHARED float* bs,
-                SHARED idx* ka, SHARED idx* kb) {
+                const int TM, const int TN, LOCAL float* as, LOCAL float* bs,
+                LOCAL idx* ka, LOCAL idx* kb) {
     const int BM = SIDE * TM, BN = SIDE * TN;
     const int LA = BM * BK / GROUP, LB = BN * BK / GROUP;
     idx m = p.v[0], k = p.v[1], n = p.v[2], gx = p.v[5], gy = p.v[6];
-    idx g = GROUP_ID, t = LOCAL_ID, tx = t % SIDE, ty = t / SIDE;
+    // Each run of 32 items covers 8 x 4 positions, so that it reads few distinct addresses of the
+    // local tiles at a time.
+    idx g = GROUP_ID, t = LOCAL_ID, w = t / 32;
+    idx tx = w % (SIDE / 8) * 8 + t % 8, ty = w / (SIDE / 8) * 4 + t % 32 / 8;
     idx z = g / (gx * gy), part = z % p.v[4], batch = z / p.v[4];
     idx i0 = (g / gx) % gy * BM, j0 = g % gx * BN;
     idx kbeg = part * p.v[3], kend = kbeg + p.v[3] < k ? kbeg + p.v[3] : k;
@@ -209,19 +239,20 @@ INLINE void product(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* 
     a += p.v[8] + batch * p.v[9];
     b += p.v[20] + batch * p.v[21];
 
-    idx pa[8], oa[8], pb[8], ob[8];
-    float va[8], vb[8], acc[64];
-    SLOTS(LA, BM, (p.v[7] & 1), i0, m, 10, pa, oa)
-    SLOTS(LB, BN, (p.v[7] & 2), j0, n, 22, pb, ob)
+    bool fa = p.v[7] & 1, fb = p.v[7] & 2;
+    idx oa[MAX_SLOTS], ob[MAX_SLOTS];
+    float va[MAX_SLOTS], vb[MAX_SLOTS], acc[64];
+    SLOTS(LA, BM, fa, i0, m, 10, oa)
+    SLOTS(LB, BN, fb, j0, n, 22, ob)
     UNROLL for (int e = 0; e < 64; e++) acc[e] = 0.0f;
 
     if (tiles > 0) {
         FILL(0)
         SYNC;
-        FETCH(LA, a, pa, oa, ka, va, 0)
-        FETCH(LB, b, pb, ob, kb, vb, 0)
-        STORE(LA, as, pa, va, 0)
-        STORE(LB, bs, pb, vb, 0)
+        FETCH(LA, BM, fa, a, oa, ka, va, 0)
+        FETCH(LB, BN, fb, b, ob, kb, vb, 0)
+        STORE(LA, BM, fa, as, va, 0)
+        STORE(LB, BN, fb, bs, vb, 0)
         SYNC;
     }
     for (idx tile = 0; tile < tiles; tile++) {
@@ -233,11 +264,11 @@ INLINE void product(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* 
                 FILL((tile + 1) * BK / KT)
                 SYNC;
             }
-            FETCH(LA, a, pa, oa, ka, va, tile + 1)
-            FETCH(LB, b, pb, ob, kb, vb, tile + 1)
+            FETCH(LA, BM, fa, a, oa, ka, va, tile + 1)
+            FETCH(LB, BN, fb, b, ob, kb, vb, tile + 1)
         }
-        SHARED const float* ta = as + cur * BK * SPAN + ty * 4;
-        SHARED const float* tb = bs + cur * BK * SPAN + tx * 4;
+        LOCAL const float* ta = as + cur * BK * SPAN + ty * 4;
+        LOCAL const float* tb = bs + cur * BK * SPAN + tx * 4;
         UNROLL for (int kk = 0; kk < BK; kk++) {
             float x[8], y[8];
             UNROLL for (int q = 0; q < TM / 4; q++) {
@@ -253,8 +284,8 @@ INLINE void product(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* 
                     acc[r * TN + c] = FMA(x[r], y[c], acc[r * TN + c]);
         }
         if (more) {
-            STORE(LA, as, pa, va, cur ^ 1)
-            STORE(LB, bs, pb, vb, cur ^ 1)
+            STORE(LA, BM, fa, as, va, cur ^ 1)
+            STORE(LB, BN, fb, bs, vb, cur ^ 1)
         }
         SYNC;
     }
@@ -277,7 +308,7 @@ INLINE void product(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* 
 
 // Local arrays must be declared in the kernel itself in OpenCL.
 #define PRODUCT(name, TM, TN) \
-KERNEL name(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) { \
+KERNEL BOUNDS name(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) { \
     SHARED float as[2 * BK * SPAN] __attribute__((aligned(16))); \
     SHARED float bs[2 * BK * SPAN] __attribute__((aligned(16))); \
     SHARED idx ka[KT], kb[KT]; \
