@@ -56,24 +56,26 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 
 ## Tiempos
 
-Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos y RTX 5060 Ti.
+Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos y RTX 5060 Ti. Cada medida termina leyendo un elemento del resultado, así que incluye esperar a la GPU, en forja (`examples/bench`) y en PyTorch (sin TF32).
 
 | Operación | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA | forja Vulkan |
 |---|---|---|---|---|---|
-| Matrices 2048x2048 | **20** | 26 | 3,3 | **1,05** | 4,3 |
-| conv2d, 64 filtros 3x3 | **2,1** | 2,5 | 1,7 | **0,16** | 1,8 |
-| softmax 64x256x256 | 0,45 | **0,34** | 0,28 | **0,02** | 0,86 |
-| Suma de 4 millones | 0,85 | **0,24** | 0,09 | **0,02** | 0,17 |
+| Matrices 2048x2048 | **20** | 26 | 1,37 | **1,09** | 4,3 |
+| conv2d, 64 filtros 3x3 | **2,1** | 2,5 | 0,22 | **0,16** | 1,8 |
+| softmax 64x256x256 | 0,45 | **0,34** | 0,15 | **0,055** | 0,86 |
+| Suma de 4 millones | 0,85 | **0,24** | **0,09** | 0,10 | 0,17 |
 
-**PyTorch gana en casi todo.** En CUDA es entre 3 y 14 veces más rápido. forja solo gana en CPU, en productos de matrices y en conv2d. Eso es la pasada hacia delante: entrenando MNIST en CPU casi no se nota, porque los gradientes de conv2d siguen copiando todas las ventanas. Los tiempos de Burn no se han medido.
+**PyTorch gana en casi todo.** En CUDA va 1,3 veces por delante en productos de matrices, 1,4 en conv2d y 2,7 en softmax. forja gana en CPU en productos de matrices y en conv2d. Eso es la pasada hacia delante: entrenando MNIST en CPU casi no se nota, porque los gradientes de conv2d siguen copiando todas las ventanas. Los tiempos de Burn no se han medido.
+
+En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`.
 
 ### Entre dispositivos, con forja
 
 | | CPU | CUDA | OpenCL | Vulkan (RTX) | HIP (Radeon) | Vulkan (Radeon) | NPU AMD |
 |---|---|---|---|---|---|---|---|
-| Matrices 1024x1024 (ms) | 2,6 | 0,51 | 0,50 | 0,69 | 1,3 | 2,3 | 1,9 |
-| Matrices 2048x2048 (ms) | 20 | 3,3 | 3,3 | 4,3 | 9,5 | 14 | 17-19 |
-| MNIST, 1 época (s) | 5,5 | 0,7 | 0,7 | 0,8 | 2,9 | 2,5 | 5,6 |
+| Matrices 1024x1024 (ms) | 2,6 | 0,18 | 0,19 | 0,69 | 1,3 | 2,3 | 1,9 |
+| Matrices 2048x2048 (ms) | 20 | 1,37 | 1,38 | 4,3 | 9,5 | 14 | 17-19 |
+| MNIST, 1 época (s) | 5,5 | 0,4 | 0,5 | 0,8 | 2,9 | 2,5 | 5,6 |
 
 Las 7 llegan al 98 % de acierto en MNIST.
 
