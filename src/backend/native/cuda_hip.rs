@@ -211,8 +211,13 @@ pub fn hip(index: usize) -> Result<Native> {
         device: index as c_int,
     };
     current.make()?;
-    // Up to ROCm 6 hipRTC is also inside the HIP library; since 7 only in its own.
-    let rtc = Rtc::load(lib).or_else(|_| {
+    let code = hip_rtc(lib)?.compile(&[HIP_BOUND])?;
+    Gpu::open(f, "HIP", name, current, &code)
+}
+
+/// Up to ROCm 6 hipRTC is also inside the HIP library; since 7 only in its own.
+fn hip_rtc(lib: &'static Library) -> Result<Rtc> {
+    Rtc::load(lib).or_else(|_| {
         let names = [
             "libhiprtc.so.7",
             "libhiprtc.so.6",
@@ -221,10 +226,12 @@ pub fn hip(index: usize) -> Result<Native> {
             "hiprtc0600.dll",
         ];
         Rtc::load(rocm_library("HIPRTC", &names)?)
-    })?;
-    let code = rtc.compile(&[])?;
-    Gpu::open(f, "HIP", name, current, &code)
+    })
 }
+
+/// Without it HIP assumes groups of 1024 and caps registers to fit them: the 8 x 8 product then
+/// spills to scratch memory and runs 25 times slower. NVRTC has no such option.
+const HIP_BOUND: &str = "--gpu-max-threads-per-block=256";
 
 impl Current {
     fn make(&self) -> Result<()> {
@@ -445,6 +452,26 @@ mod tests {
         bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| {
             (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
         })
+    }
+
+    /// Spilled registers go to scratch memory, which made the HIP product 25 times slower. The
+    /// code object metadata is MessagePack: a size of 0 is the single byte 0 after the key.
+    #[test]
+    fn hip_kernels_use_no_scratch() {
+        if hip_devices().is_empty() {
+            return;
+        }
+        let code = hip_rtc(hip_library().unwrap())
+            .unwrap()
+            .compile(&[HIP_BOUND])
+            .unwrap();
+        let key = b".private_segment_fixed_size";
+        let sizes: Vec<u8> = (0..code.len().saturating_sub(key.len()))
+            .filter(|&i| code[i..].starts_with(key))
+            .map(|i| code[i + key.len()])
+            .collect();
+        assert_eq!(sizes.len(), KERNELS.len(), "metadata not found");
+        assert!(sizes.iter().all(|&s| s == 0), "scratch sizes {sizes:?}");
     }
 
     #[test]

@@ -161,7 +161,13 @@ KERNEL clear(GLOBAL float* o, Params p) {
 #define BOUNDS __launch_bounds__(GROUP, 2)
 #endif
 
+#ifdef __HIP__
+// AMD gives a work item at most 256 registers: 16-deep tiles spill to scratch memory and run
+// 7 times slower on a Radeon 880M.
+#define BK 8
+#else
 #define BK 16
+#endif
 #define KT 256
 // Most loads a work item makes per tile: 8 SIDE x BK values over GROUP items.
 #define MAX_SLOTS (8 * BK / SIDE)
