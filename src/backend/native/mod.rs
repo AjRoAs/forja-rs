@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 const SOURCE: &str = include_str!("kernels.c");
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 15] = [
+const KERNELS: [&str; 29] = [
     "unary",
     "binary",
     "reduce",
@@ -32,6 +32,20 @@ const KERNELS: [&str; 15] = [
     "matmul88",
     "softmax_rows",
     "softmax_cols",
+    "binary_int",
+    "reduce_int",
+    "unpack",
+    "convert",
+    "packed_f16",
+    "packed_bf16",
+    "packed_q8_0",
+    "packed_q4_0",
+    "packed_q4_1",
+    "packed_q5_0",
+    "packed_q5_1",
+    "packed_q4_k",
+    "packed_q5_k",
+    "packed_q6_k",
 ];
 const UNARY: usize = 0;
 const BINARY: usize = 1;
@@ -46,12 +60,38 @@ const FOLD: usize = 8;
 const MATMUL: usize = 9;
 const SOFTMAX_ROWS: usize = 13;
 const SOFTMAX_COLS: usize = 14;
+const BINARY_INT: usize = 15;
+const REDUCE_INT: usize = 16;
+const UNPACK: usize = 17;
+const CONVERT: usize = 18;
+/// The first of the products with packed weights, in the order of [`packed_code`] without bytes.
+const PACKED: usize = 19;
+/// Rows of activations from which it pays to widen packed weights and use the tiled product.
+const PACKED_ROWS: usize = 32;
 /// Idle bytes kept for reuse.
 const POOL_BYTES: usize = 512 << 20;
 /// Groups a product should have at least; fewer leave much of a large GPU idle.
 const MIN_GROUPS: usize = 64;
 /// Shortest part of the inner axis when a product cuts it.
 const MIN_PART: usize = 128;
+
+/// The number of a storage type in the kernels.
+fn packed_code(ty: DType) -> usize {
+    match ty {
+        DType::F16 => 0,
+        DType::BF16 => 1,
+        DType::U8 | DType::Bool => 2,
+        DType::Q8_0 => 3,
+        DType::Q4_0 => 4,
+        DType::Q4_1 => 5,
+        DType::Q5_0 => 6,
+        DType::Q5_1 => 7,
+        DType::Q4K => 8,
+        DType::Q5K => 9,
+        DType::Q6K => 10,
+        DType::F32 | DType::I32 => unreachable!("{ty:?} is not packed"),
+    }
+}
 
 type Params = [u32; 48];
 
@@ -326,7 +366,7 @@ impl Native {
         self.launch(kernel, &[out.mem, a, b], p, batch * parts * gx * gy);
         let out: Buf = Arc::new(out);
         if parts > 1 {
-            self.reduce(Reduce::Sum, &out, batch, parts, m * n)
+            self.reduce(DType::F32, Reduce::Sum, &out, batch, parts, m * n)
         } else {
             out
         }
@@ -361,12 +401,12 @@ impl Backend for Native {
     fn name(&self) -> String {
         self.0.driver.name()
     }
-    fn upload(&self, data: Vec<f32>) -> Buf {
-        Arc::new(self.host(&data))
+    fn upload(&self, words: Vec<u32>) -> Buf {
+        Arc::new(self.host(&words))
     }
-    fn download(&self, a: &Buf, len: usize) -> Vec<f32> {
-        let mut out = vec![0.0f32; len];
-        if len > 0 {
+    fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
+        let mut out = vec![0; words];
+        if words > 0 {
             self.check(
                 "download",
                 self.0
@@ -375,6 +415,23 @@ impl Backend for Native {
             );
         }
         out
+    }
+
+    fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
+        let code = match (from, to) {
+            (DType::F32, DType::I32) => 0,
+            (DType::I32, DType::F32) => 1,
+            (DType::F32, DType::F16) => 2,
+            (DType::F32, DType::BF16) => 3,
+            (DType::I32, DType::U8) => 4,
+            (DType::I32, DType::Bool) => 5,
+            _ => {
+                let p = params([len.div_ceil(4), packed_code(from), len]);
+                return self.run(UNPACK, &[raw(a)], p, len);
+            }
+        };
+        let words = to.words(len);
+        self.run(CONVERT, &[raw(a)], params([words, code, len]), words)
     }
 
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
@@ -401,6 +458,7 @@ impl Backend for Native {
 
     fn binary(
         &self,
+        ty: DType,
         op: Binary,
         a: &Buf,
         b: &Buf,
@@ -414,19 +472,23 @@ impl Backend for Native {
             Binary::Mul => 2,
             Binary::Div => 3,
             Binary::Eq => 4,
+            Binary::Lt => 5,
+            Binary::Le => 6,
         };
         let len = shape.iter().product();
         let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
         let dense = sizes.len() == 1 && sa[0] == 1 && sb[0] == 1;
         let head = [len, code, if dense { 0 } else { sizes.len() }];
         let p = view_params(head, sizes, [sa, sb]);
-        self.run(BINARY, &[raw(a), raw(b)], p, len)
+        let kernel = if ty == DType::I32 { BINARY_INT } else { BINARY };
+        self.run(kernel, &[raw(a), raw(b)], p, len)
     }
 
-    fn reduce(&self, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
+    fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
         if n == 0 {
-            return self.upload(vec![0.0; outer * inner]);
+            return self.upload(vec![0; outer * inner]);
         }
+        let kernel = if ty == DType::I32 { REDUCE_INT } else { REDUCE };
         let (mut cur, mut n) = (a.clone(), n);
         loop {
             let parts = n.div_ceil(REDUCE_FAN);
@@ -439,7 +501,7 @@ impl Backend for Native {
                 parts,
                 REDUCE_FAN,
             ]);
-            cur = self.run(REDUCE, &[raw(&cur)], p, len);
+            cur = self.run(kernel, &[raw(&cur)], p, len);
             n = parts;
             if n == 1 {
                 return cur;
@@ -489,6 +551,20 @@ impl Backend for Native {
             Operand::new(&Grid::dense(m, n), 0).unwrap(),
             [batch, m, k, n],
         )
+    }
+
+    fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {
+        if m > PACKED_ROWS {
+            return None;
+        }
+        let code = packed_code(ty);
+        let kernel = PACKED + if code > 2 { code - 1 } else { code };
+        let out = self.alloc(m * n);
+        let along_m = m.div_ceil(4);
+        let groups = along_m * n.div_ceil(self.0.driver.group() / 32);
+        let p = params([m, k, n, along_m]);
+        self.launch(kernel, &[out.mem, raw(a), raw(w)], p, groups);
+        Some(Arc::new(out))
     }
 
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {

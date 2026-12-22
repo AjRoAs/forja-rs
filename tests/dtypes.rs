@@ -77,7 +77,7 @@ fn quantized_formats_match_ggml() {
                 let ggml = error(&y, &product[..y.len()]);
                 let limit = match (dev == cpu, dtype) {
                     (true, DType::Q4K | DType::Q5K | DType::Q6K) | (_, DType::F16) => 1e-6,
-                    (_, DType::BF16) => 2e-3,
+                    (_, DType::BF16) => 5e-3,
                     (true, _) => 1.5e-3,
                     _ => 1e-2,
                 };

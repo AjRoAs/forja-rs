@@ -10,6 +10,7 @@
 #define AS_FLOAT(x) as_float(x)
 #define F(name) name
 #define FMA(a, b, c) mad(a, b, c)
+#define TO_INT(x) convert_int_sat_rtz(x)
 typedef uint idx;
 #else
 #define KERNEL extern "C" __global__ void
@@ -19,7 +20,10 @@ typedef uint idx;
 #define LOCAL_ID (threadIdx.x)
 #define F(name) name##f
 #define FMA(a, b, c) fmaf(a, b, c)
+// Both saturate.
+#define TO_INT(x) ((int)(x))
 typedef unsigned int idx;
+typedef unsigned short ushort;
 FN float AS_FLOAT(idx x) { union { idx i; float f; } u; u.i = x; return u.f; }
 #endif
 
@@ -88,6 +92,29 @@ KERNEL binary(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Par
         case 2: o[i] = x * y; break;
         case 3: o[i] = x / y; break;
         case 4: o[i] = x == y ? 1.0f : 0.0f; break;
+        case 5: o[i] = x < y ? 1.0f : 0.0f; break;
+        case 6: o[i] = x <= y ? 1.0f : 0.0f; break;
+    }
+}
+
+// The same on integers. Unsigned arithmetic wraps around.
+KERNEL binary_int(GLOBAL idx* o, GLOBAL const idx* a, GLOBAL const idx* b, Params p) {
+    ITEM;
+    idx rank = p.v[2];
+    idx ia = i, ib = i;
+    if (rank) {
+        ia = ib = 0;
+        OFFSET(ia, i, 0)
+        OFFSET(ib, i, 1)
+    }
+    idx x = a[ia], y = b[ib];
+    switch (p.v[1]) {
+        case 0: o[i] = x + y; break;
+        case 1: o[i] = x - y; break;
+        case 2: o[i] = x * y; break;
+        case 4: o[i] = x == y; break;
+        case 5: o[i] = (int)x < (int)y; break;
+        case 6: o[i] = (int)x <= (int)y; break;
     }
 }
 
@@ -105,8 +132,23 @@ KERNEL reduce(GLOBAL float* o, GLOBAL const float* a, Params p) {
     o[i] = acc;
 }
 
+KERNEL reduce_int(GLOBAL idx* o, GLOBAL const idx* a, Params p) {
+    ITEM;
+    idx n = p.v[2], inner = p.v[3], parts = p.v[4], fan = p.v[5];
+    idx col = i % inner, first = (i / inner) % parts * fan, row = i / inner / parts;
+    idx last = first + fan < n ? first + fan : n;
+    idx acc = a[(row * n + first) * inner + col];
+    for (idx j = first + 1; j < last; j++) {
+        idx v = a[(row * n + j) * inner + col];
+        acc = p.v[1] ? ((int)v > (int)acc ? v : acc) : acc + v;
+    }
+    o[i] = acc;
+}
+
+// The next kernels move 32-bit words, whatever they hold.
+
 // v: len, offset, rank
-KERNEL gather(GLOBAL float* o, GLOBAL const float* a, Params p) {
+KERNEL gather(GLOBAL idx* o, GLOBAL const idx* a, Params p) {
     ITEM;
     idx rank = p.v[2], at = p.v[1];
     OFFSET(at, i, 0)
@@ -114,7 +156,7 @@ KERNEL gather(GLOBAL float* o, GLOBAL const float* a, Params p) {
 }
 
 // v: len (of the view), offset, rank. The output was cleared before.
-KERNEL scatter(GLOBAL float* o, GLOBAL const float* a, Params p) {
+KERNEL scatter(GLOBAL idx* o, GLOBAL const idx* a, Params p) {
     ITEM;
     idx rank = p.v[2], at = p.v[1];
     OFFSET(at, i, 0)
@@ -122,9 +164,9 @@ KERNEL scatter(GLOBAL float* o, GLOBAL const float* a, Params p) {
 }
 
 // v: len
-KERNEL clear(GLOBAL float* o, Params p) {
+KERNEL clear(GLOBAL idx* o, Params p) {
     ITEM;
-    o[i] = 0.0f;
+    o[i] = 0;
 }
 
 // ---- Tiled matrix product ----
@@ -375,7 +417,7 @@ KERNEL softmax_cols(GLOBAL float* o, GLOBAL const float* a, Params p) {
 }
 
 // v: len, width
-KERNEL select_rows(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* t, Params p) {
+KERNEL select_rows(GLOBAL idx* o, GLOBAL const idx* a, GLOBAL const idx* t, Params p) {
     ITEM;
     o[i] = a[t[i / p.v[1]] * p.v[1] + i % p.v[1]];
 }
@@ -405,3 +447,220 @@ KERNEL fold(GLOBAL float* o, GLOBAL const float* a, Params p) {
     }
     o[i] = acc;
 }
+
+// ---- Storage types ----
+//
+// T is the position of a type in `packed_code` of mod.rs. A quantized block is a header of scales
+// and packed codes; the formulas are those of src/quant.rs. All sizes are even, so the blocks are
+// read as 16-bit words, and those of Q4_K and Q5_K, which are multiples of 4, also as 32-bit ones.
+
+#define T_F16 0
+#define T_BF16 1
+#define T_BYTE 2
+#define T_Q8_0 3
+#define T_Q4_0 4
+#define T_Q4_1 5
+#define T_Q5_0 6
+#define T_Q5_1 7
+#define T_Q4_K 8
+#define T_Q5_K 9
+#define T_Q6_K 10
+
+// Subnormals go through integers, because some OpenCL devices flush them.
+FN float f16_to_f32(idx h) {
+    idx e = (h >> 10) & 31, m = h & 1023, sign = (h & 0x8000) << 16;
+    if (e == 0) {
+        float v = (float)m * 5.9604644775390625e-8f;
+        return sign ? -v : v;
+    }
+    return AS_FLOAT(sign | (e == 31 ? 0x7F800000u : (e + 112) << 23) | m << 13);
+}
+// Both round to nearest, ties to even, from the bits of a float.
+FN idx f16_from_bits(idx x) {
+    idx sign = (x >> 16) & 0x8000, a = x & 0x7FFFFFFF;
+    if (a > 0x7F800000) return sign | 0x7E00;
+    if (a >= 0x477FF000) return sign | 0x7C00;
+    idx m, shift;
+    if (a >= 0x38800000) {
+        m = a - 0x38000000;
+        shift = 13;
+    } else {
+        if (a < 0x33000000) return sign;
+        m = (a & 0x7FFFFF) | 0x800000;
+        shift = 126 - (a >> 23);
+    }
+    idx kept = m >> shift, rest = m & ((1u << shift) - 1), tie = 1u << (shift - 1);
+    return sign | (kept + (rest > tie || (rest == tie && (kept & 1))));
+}
+FN idx bf16_from_bits(idx x) {
+    if ((x & 0x7FFFFFFF) > 0x7F800000) return ((x >> 16) & 0x8000) | 0x7FC0;
+    return (x + 0x7FFF + ((x >> 16) & 1)) >> 16;
+}
+FN float half_to_f32(const int T, idx h) { return T == T_F16 ? f16_to_f32(h) : AS_FLOAT(h << 16); }
+
+FN idx read32(GLOBAL const ushort* p) { return p[0] | (idx)p[1] << 16; }
+FN idx read8(GLOBAL const ushort* p, idx i) { return (p[i / 2] >> (i % 2 * 8)) & 255; }
+// Bits 0..4 of h as bit 4 of four bytes.
+FN idx fifth_bits(idx h) { return ((h & 1) | (h & 2) << 7 | (h & 4) << 14 | (h & 8) << 21) << 4; }
+
+// Runs of 32 elements per block, 16-bit words per block, and what is subtracted from a code.
+#define RUNS(T) ((T) >= T_Q4_K ? 8 : 1)
+#define WORDS(T) ((T) == T_Q8_0 ? 17 : (T) == T_Q4_0 ? 9 : (T) == T_Q4_1 ? 10 : (T) == T_Q5_0 ? 11 \
+    : (T) == T_Q5_1 ? 12 : (T) == T_Q4_K ? 72 : (T) == T_Q5_K ? 88 : 105)
+#define ZERO(T) ((T) == T_Q8_0 ? 128 : (T) == T_Q4_0 ? 8 : (T) == T_Q5_0 ? 16 : (T) == T_Q6_K ? 32 : 0)
+
+// The codes of elements 4w..4w+4 of run s, one per byte.
+INLINE idx codes(const int T, GLOBAL const ushort* p, idx s, idx w) {
+    GLOBAL const idx* q = (GLOBAL const idx*)p;
+    if (T == T_Q8_0) return read32(p + 1 + 2 * w) ^ 0x80808080u;
+    if (T == T_Q4_K || T == T_Q5_K) {
+        idx low = (q[(T == T_Q4_K ? 4 : 12) + s / 2 * 8 + w] >> (s % 2 * 4)) & 0x0F0F0F0Fu;
+        return T == T_Q4_K ? low : low | ((q[4 + w] >> s) & 0x01010101u) << 4;
+    }
+    if (T == T_Q6_K) {
+        idx r = s % 4;
+        idx low = read32(p + s / 4 * 32 + r % 2 * 16 + 2 * w) >> (r / 2 * 4);
+        idx high = read32(p + 64 + s / 4 * 16 + 2 * w) >> (2 * r);
+        return (low & 0x0F0F0F0Fu) | (high & 0x03030303u) << 4;
+    }
+    idx at = T == T_Q4_0 ? 1 : T == T_Q4_1 ? 2 : T == T_Q5_0 ? 3 : 4;
+    idx low = (read32(p + at + 2 * (w % 4)) >> (w / 4 * 4)) & 0x0F0F0F0Fu;
+    if (T == T_Q5_0) low |= fifth_bits(read32(p + 1) >> (4 * w));
+    if (T == T_Q5_1) low |= fifth_bits(read32(p + 2) >> (4 * w));
+    return low;
+}
+// The scale of half `h` of run s: only Q6_K has two.
+INLINE float scale(const int T, GLOBAL const ushort* p, idx s, idx h) {
+    if (T == T_Q6_K) return f16_to_f32(p[104]) * (float)((int)(read8(p, 192 + 2 * s + h) ^ 128) - 128);
+    float d = f16_to_f32(p[0]);
+    if (T < T_Q4_K) return d;
+    idx low = read8(p, s < 4 ? 4 + s : 8 + s);
+    return d * (float)(s < 4 ? low & 63 : (low & 15) | (read8(p, s) >> 6) << 4);
+}
+// What is added to every element of run s.
+INLINE float offset(const int T, GLOBAL const ushort* p, idx s) {
+    if (T == T_Q4_1 || T == T_Q5_1) return f16_to_f32(p[1]);
+    if (T != T_Q4_K && T != T_Q5_K) return 0.0f;
+    idx low = read8(p, 8 + s);
+    return -f16_to_f32(p[1]) * (float)(s < 4 ? low & 63 : low >> 4 | (read8(p, 4 + s) >> 6) << 4);
+}
+
+INLINE void unpack_run(const int T, GLOBAL float* o, GLOBAL const ushort* a, idx i) {
+    idx run = i / 8, s = run % RUNS(T), w = i % 8;
+    a += run / RUNS(T) * WORDS(T);
+    idx c = codes(T, a, s, w);
+    float d = scale(T, a, s, w / 4), m = offset(T, a, s);
+    UNROLL for (int e = 0; e < 4; e++)
+        o[i * 4 + e] = d * (float)((int)((c >> (8 * e)) & 255) - ZERO(T)) + m;
+}
+
+// v: items, type, len. To f32, or to int for bytes: four elements per item.
+KERNEL unpack(GLOBAL float* o, GLOBAL const ushort* a, Params p) {
+    ITEM;
+    int t = p.v[1];
+    if (t == T_BYTE) {
+        idx x = ((GLOBAL const idx*)a)[i];
+        UNROLL for (int e = 0; e < 4; e++)
+            if (i * 4 + e < p.v[2]) ((GLOBAL idx*)o)[i * 4 + e] = (x >> (8 * e)) & 255;
+    } else if (t <= T_BF16) {
+        UNROLL for (int e = 0; e < 4; e++)
+            if (i * 4 + e < p.v[2]) o[i * 4 + e] = half_to_f32(t, a[i * 4 + e]);
+    } else switch (t) {
+        case T_Q8_0: unpack_run(T_Q8_0, o, a, i); break;
+        case T_Q4_0: unpack_run(T_Q4_0, o, a, i); break;
+        case T_Q4_1: unpack_run(T_Q4_1, o, a, i); break;
+        case T_Q5_0: unpack_run(T_Q5_0, o, a, i); break;
+        case T_Q5_1: unpack_run(T_Q5_1, o, a, i); break;
+        case T_Q4_K: unpack_run(T_Q4_K, o, a, i); break;
+        case T_Q5_K: unpack_run(T_Q5_K, o, a, i); break;
+        case T_Q6_K: unpack_run(T_Q6_K, o, a, i); break;
+    }
+}
+
+// v: words, conversion, len. One item per word of the result; elements past the end are 0.
+KERNEL convert(GLOBAL idx* o, GLOBAL const idx* a, Params p) {
+    ITEM;
+    idx len = p.v[2], y = 0;
+    switch (p.v[1]) {
+        case 0: y = (idx)TO_INT(((GLOBAL const float*)a)[i]); break;
+        case 1: ((GLOBAL float*)o)[i] = (float)(int)a[i]; return;
+        case 2: case 3:
+            UNROLL for (idx e = 0; e < 2; e++)
+                if (2 * i + e < len)
+                    y |= (p.v[1] == 2 ? f16_from_bits(a[2 * i + e]) : bf16_from_bits(a[2 * i + e])) << (16 * e);
+            break;
+        case 4: case 5:
+            UNROLL for (idx e = 0; e < 4; e++)
+                if (4 * i + e < len) y |= (p.v[1] == 4 ? a[4 * i + e] & 255 : a[4 * i + e] != 0) << (8 * e);
+            break;
+    }
+    o[i] = y;
+}
+
+// Products C = A W^T with packed W, for few rows of A: every weight is unpacked once per 4 rows.
+// 32 neighbouring items share a row of W and add up what they got, so they read it side by side.
+//
+// v: m, k, n, groups along m
+INLINE void packed(const int T, GLOBAL float* o, GLOBAL const float* a, GLOBAL const ushort* w,
+                   Params p, LOCAL float* r) {
+    idx m = p.v[0], k = p.v[1], n = p.v[2], g = GROUP_ID, t = LOCAL_ID, lane = t % 32;
+    idx i0 = g % p.v[3] * 4, j = g / p.v[3] * (GROUP / 32) + t / 32;
+    float acc[4];
+    idx row[4];
+    UNROLL for (int i = 0; i < 4; i++) {
+        acc[i] = 0.0f;
+        row[i] = (i0 + i < m ? i0 + i : m - 1) * k;
+    }
+    if (j < n && T <= T_BF16) {
+        w += j * k;
+        for (idx l = lane; l < k; l += 32) {
+            float y = half_to_f32(T, w[l]);
+            UNROLL for (int i = 0; i < 4; i++) acc[i] = FMA(a[row[i] + l], y, acc[i]);
+        }
+    } else if (j < n) {
+        w += j * (k / 32 / RUNS(T)) * WORDS(T);
+        for (idx run = lane; run < k / 32; run += 32) {
+            GLOBAL const ushort* b = w + run / RUNS(T) * WORDS(T);
+            idx s = run % RUNS(T);
+            float d0 = scale(T, b, s, 0), d1 = T == T_Q6_K ? scale(T, b, s, 1) : d0;
+            float shift = offset(T, b, s);
+            UNROLL for (idx q = 0; q < 8; q++) {
+                idx c = codes(T, b, s, q);
+                float d = q < 4 ? d0 : d1;
+                float4 y;
+                y.x = FMA((float)((int)(c & 255) - ZERO(T)), d, shift);
+                y.y = FMA((float)((int)((c >> 8) & 255) - ZERO(T)), d, shift);
+                y.z = FMA((float)((int)((c >> 16) & 255) - ZERO(T)), d, shift);
+                y.w = FMA((float)((int)(c >> 24) - ZERO(T)), d, shift);
+                UNROLL for (int i = 0; i < 4; i++) {
+                    float4 x = LOAD4(a + row[i] + run * 32 + q * 4);
+                    acc[i] = FMA(x.x, y.x, FMA(x.y, y.y, FMA(x.z, y.z, FMA(x.w, y.w, acc[i]))));
+                }
+            }
+        }
+    }
+    UNROLL for (int i = 0; i < 4; i++) r[t * 4 + i] = acc[i];
+    SYNC;
+    for (idx d = 16; d > 0; d /= 2) {
+        if (lane < d) UNROLL for (int i = 0; i < 4; i++) r[t * 4 + i] += r[(t + d) * 4 + i];
+        SYNC;
+    }
+    if (lane == 0 && j < n)
+        UNROLL for (int i = 0; i < 4; i++)
+            if (i0 + i < m) o[(i0 + i) * n + j] = r[t * 4 + i];
+}
+#define PACKED(name, T) \
+KERNEL BOUNDS name(GLOBAL float* o, GLOBAL const float* a, GLOBAL const ushort* w, Params p) { \
+    SHARED float r[4 * GROUP]; \
+    packed(T, o, a, w, p, r); \
+}
+PACKED(packed_f16, T_F16)
+PACKED(packed_bf16, T_BF16)
+PACKED(packed_q8_0, T_Q8_0)
+PACKED(packed_q4_0, T_Q4_0)
+PACKED(packed_q4_1, T_Q4_1)
+PACKED(packed_q5_0, T_Q5_0)
+PACKED(packed_q5_1, T_Q5_1)
+PACKED(packed_q4_k, T_Q4_K)
+PACKED(packed_q5_k, T_Q5_K)
+PACKED(packed_q6_k, T_Q6_K)
