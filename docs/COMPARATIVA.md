@@ -61,11 +61,11 @@ Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos 
 | Operación | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA | forja Vulkan |
 |---|---|---|---|---|---|
 | Matrices 2048x2048 | **20** | 26 | 3,3 | **1,05** | 4,3 |
-| conv2d, 64 filtros 3x3 | 10 | **2,5** | 1,7 | **0,16** | 1,8 |
-| softmax 64x256x256 | 6 | **0,34** | 0,28 | **0,02** | 0,86 |
-| Suma de 4 millones | 1,1 | **0,24** | 0,09 | **0,02** | 0,17 |
+| conv2d, 64 filtros 3x3 | **2,1** | 2,5 | 1,7 | **0,16** | 1,8 |
+| softmax 64x256x256 | 0,45 | **0,34** | 0,28 | **0,02** | 0,86 |
+| Suma de 4 millones | 0,85 | **0,24** | 0,09 | **0,02** | 0,17 |
 
-**PyTorch gana en casi todo.** En CUDA es entre 3 y 14 veces más rápido. forja solo gana en productos de matrices en CPU. Los tiempos de Burn no se han medido.
+**PyTorch gana en casi todo.** En CUDA es entre 3 y 14 veces más rápido. forja solo gana en CPU, en productos de matrices y en conv2d. Eso es la pasada hacia delante: entrenando MNIST en CPU casi no se nota, porque los gradientes de conv2d siguen copiando todas las ventanas. Los tiempos de Burn no se han medido.
 
 ### Entre dispositivos, con forja
 

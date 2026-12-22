@@ -66,4 +66,4 @@ cargo test --no-default-features                # solo CPU
 
 ## Añadir hardware
 
-Implementa el trait `Backend` (`src/backend/mod.rs`): 12 métodos. El autograd, las capas y los optimizadores no cambian.
+Implementa el trait `Backend` (`src/backend/mod.rs`): 12 métodos obligatorios y 2 opcionales (softmax y conv2d en una pasada, hoy solo en la CPU). El autograd, las capas y los optimizadores no cambian.

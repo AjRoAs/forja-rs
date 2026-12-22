@@ -15,8 +15,15 @@ pub struct Cpu;
 /// be zeroed, which takes longer than most operations.
 struct Data(Vec<f32>);
 
-/// Free buffers by length, after the number of values held.
-static POOL: Mutex<(usize, BTreeMap<usize, Vec<Vec<f32>>>)> = Mutex::new((0, BTreeMap::new()));
+/// Free buffers by length.
+struct Pool {
+    values: usize,
+    free: BTreeMap<usize, Vec<Vec<f32>>>,
+}
+static POOL: Mutex<Pool> = Mutex::new(Pool {
+    values: 0,
+    free: BTreeMap::new(),
+});
 const POOL_MIN: usize = 32 * 1024;
 /// 512 MiB. Past it everything is released, so sizes that are no longer used do not pile up.
 const POOL_MAX: usize = 1 << 27;
@@ -28,11 +35,12 @@ impl Drop for Data {
             return;
         }
         let Ok(mut pool) = POOL.lock() else { return };
-        if pool.0 + v.len() > POOL_MAX {
-            *pool = (0, BTreeMap::new());
+        if pool.values + v.len() > POOL_MAX {
+            pool.free.clear();
+            pool.values = 0;
         }
-        pool.0 += v.len();
-        pool.1.entry(v.len()).or_default().push(v);
+        pool.values += v.len();
+        pool.free.entry(v.len()).or_default().push(v);
     }
 }
 
@@ -50,9 +58,9 @@ pub(crate) fn data(b: &Buf) -> &[f32] {
 fn scratch(len: usize) -> Vec<f32> {
     if len >= POOL_MIN
         && let Ok(mut pool) = POOL.lock()
-        && let Some(v) = pool.1.get_mut(&len).and_then(Vec::pop)
+        && let Some(v) = pool.free.get_mut(&len).and_then(Vec::pop)
     {
-        pool.0 -= len;
+        pool.values -= len;
         return v;
     }
     vec![0.0; len]
@@ -562,7 +570,8 @@ impl Backend for Cpu {
         }
         let mut out = scratch(c.n * c.out * l);
         // A block is a few output rows of one image. Its windows are packed as `[k, positions]`,
-        // and their product with the kernel lands directly in the `[out, lh, lw]` layout.
+        // and their product with the kernel lands directly in the `[out, lh, lw]` layout. Read as
+        // column-major matrices all three are contiguous, which is what `gemm` is fastest on.
         let rows = (CONV_BLOCK / (k * lw)).clamp(1, lh);
         let blocks = lh.div_ceil(rows);
         let ptr = Ptr(out.as_mut_ptr());
@@ -604,19 +613,19 @@ impl Backend for Cpu {
                 // blocks write disjoint `out x p` parts of `out`.
                 unsafe {
                     gemm::gemm(
-                        c.out,
                         p,
+                        c.out,
                         k,
                         ptr.get().add(i * c.out * l + y0 * lw),
-                        1,
                         l as isize,
+                        1,
                         false,
-                        weight.as_ptr(),
-                        1,
-                        k as isize,
                         cols.as_ptr(),
-                        1,
                         p as isize,
+                        1,
+                        weight.as_ptr(),
+                        k as isize,
+                        1,
                         0.0,
                         1.0,
                         false,

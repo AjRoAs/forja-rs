@@ -6,8 +6,7 @@
 
 #[cfg(all(feature = "npu", target_os = "linux", target_arch = "x86_64"))]
 fn main() {
-    use forja::backend::{Backend, Buf, MatMul, cpu::Cpu, npu, offload::MatMulEngine, xdna::Xdna};
-    use std::sync::Arc;
+    use forja::backend::{Backend, MatMul, cpu::Cpu, npu, offload::MatMulEngine, xdna::Xdna};
 
     let Some(info) = npu::detect().into_iter().find(|n| n.is_xdna2()) else {
         println!("skipped: no XDNA 2 NPU");
@@ -46,7 +45,7 @@ fn main() {
                 ta: false,
                 tb: false,
             };
-            let (ba, bb): (Buf, Buf) = (Arc::new(a.clone()), Arc::new(b.clone()));
+            let (ba, bb) = (Cpu.upload(a.clone()), Cpu.upload(b.clone()));
             let want = Cpu.download(&Cpu.matmul(&ba, &bb, d), m * n);
             let mut out = vec![0.0; m * n];
             for _ in 0..4 {
