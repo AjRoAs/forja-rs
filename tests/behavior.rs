@@ -1,0 +1,166 @@
+use forja::nn::{Linear, Module};
+use forja::{Device, DeviceKind, Rng, Tensor, io, no_grad};
+
+fn devices() -> Vec<Device> {
+    let gpus = Device::list()
+        .into_iter()
+        .filter(|d| d.kind != DeviceKind::Cpu)
+        .filter_map(|d| d.gpu_index);
+    std::iter::once(Device::cpu())
+        .chain(gpus.map(|i| Device::gpu(i).unwrap()))
+        .collect()
+}
+
+#[test]
+fn long_graphs_do_not_overflow_the_stack() {
+    let x = Tensor::ones(&[1], &Device::cpu()).requires_grad();
+    let mut y = x.clone();
+    for _ in 0..200_000 {
+        y = y + 1.0;
+    }
+    assert_eq!(y.sum().backward().get(&x).unwrap().item(), 1.0);
+}
+
+#[test]
+fn reused_tensors_accumulate_gradients() {
+    for dev in devices() {
+        let x = Tensor::from_vec(vec![3.0], &[1], &dev).requires_grad();
+        let y = &(&x * &x) * &x;
+        assert_eq!(
+            (y + x.clone()).sum().backward().get(&x).unwrap().item(),
+            28.0
+        );
+    }
+}
+
+#[test]
+fn no_grad_and_detach_stop_gradients() {
+    let x = Tensor::ones(&[2], &Device::cpu()).requires_grad();
+    assert!(no_grad(|| (&x * 2.0).sum()).backward().get(&x).is_none());
+    assert!((x.detach() * 2.0).sum().backward().get(&x).is_none());
+}
+
+/// Recycled buffers must not leak values between queued dispatches.
+#[test]
+fn queued_work_survives_buffer_reuse() {
+    for dev in devices() {
+        let mut keep = Vec::new();
+        let mut t = Tensor::ones(&[1000], &dev);
+        for i in 0..500 {
+            t = &(&t * 0.5) + &Tensor::full(i as f32, &[1000], &dev);
+            if i % 50 == 0 {
+                keep.push((i, t.clone()));
+            }
+        }
+        let mut want = 1.0f32;
+        let mut kept = keep.iter();
+        for i in 0..500 {
+            want = want * 0.5 + i as f32;
+            if i % 50 == 0 {
+                let (at, t) = kept.next().unwrap();
+                assert_eq!(*at, i);
+                assert!(t.to_vec().iter().all(|v| *v == want), "step {i} on {dev:?}");
+            }
+        }
+    }
+}
+
+/// Sizes past the CPU threading threshold and past one GPU dispatch row (4,194,240 invocations).
+#[test]
+fn large_tensors_agree_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(3);
+    let (n, m) = (1300, 3301);
+    let a = Tensor::randn(&[n, m], &mut rng, &cpu);
+    let b = Tensor::randn(&[m, 65], &mut rng, &cpu);
+    let run = |d: &Device| {
+        let (a, b) = (a.to_device(d), b.to_device(d));
+        vec![
+            (&a * 2.0).to_vec(),
+            a.transpose(0, 1).to_vec(),
+            a.sum_axis(0).to_vec(),
+            a.sum_axis(1).to_vec(),
+            a.max_axis(0).to_vec(),
+            a.matmul(&b).to_vec(),
+            a.narrow(1, 5, 3000).pad(&[(1, 0), (2, 3)]).to_vec(),
+        ]
+    };
+    let want = run(&cpu);
+    assert_eq!(want[1][1], a.to_vec()[m]);
+    for dev in &devices()[1..] {
+        for (op, (g, w)) in run(dev).iter().zip(&want).enumerate() {
+            assert_eq!(g.len(), w.len());
+            let worst = g
+                .iter()
+                .zip(w)
+                .map(|(g, w)| (g - w).abs())
+                .fold(0.0, f32::max);
+            assert!(worst < 2e-3, "op {op} on {dev:?}: error {worst}");
+        }
+    }
+}
+
+/// A small output with a long inner axis runs in parts on a GPU, for every transposition.
+#[test]
+fn long_inner_axis_products_agree_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(4);
+    let a = Tensor::randn(&[3, 5, 20_001], &mut rng, &cpu);
+    let b = Tensor::randn(&[3, 20_001, 6], &mut rng, &cpu);
+    let run = |d: &Device| {
+        let (a, b) = (
+            a.to_device(d).requires_grad(),
+            b.to_device(d).requires_grad(),
+        );
+        let y = a.matmul(&b);
+        // Gradients with long inner axes come from products whose operands are outputs of size 20001.
+        let z = a.transpose(1, 2).matmul(&y).transpose(1, 2).matmul(&b);
+        let grads = (&z * 1e-4).sum().backward();
+        [
+            y.to_vec(),
+            z.to_vec(),
+            grads.get(&a).unwrap().to_vec(),
+            grads.get(&b).unwrap().to_vec(),
+        ]
+    };
+    let want = run(&cpu);
+    for dev in &devices()[1..] {
+        for (i, (g, w)) in run(dev).iter().zip(&want).enumerate() {
+            let scale = w.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+            let worst = g
+                .iter()
+                .zip(w)
+                .map(|(g, w)| (g - w).abs())
+                .fold(0.0, f32::max);
+            assert!(
+                worst < 1e-5 * scale,
+                "result {i} on {dev:?}: error {worst}, scale {scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parameters_round_trip_through_safetensors() {
+    let (cpu, mut rng) = (Device::cpu(), Rng::new(5));
+    let path = std::env::temp_dir().join(format!("forja-{}.safetensors", std::process::id()));
+    let a = Linear::new(4, 3, true, &mut rng, &cpu);
+    io::save_params(&path, &a.params()).unwrap();
+    for dev in devices() {
+        let b = Linear::new(4, 3, true, &mut rng, &dev);
+        io::load_params(&path, &b.params()).unwrap();
+        assert_eq!(a.weight.get().to_vec(), b.weight.get().to_vec());
+    }
+    let wrong = Linear::new(5, 3, true, &mut rng, &cpu);
+    let before = wrong.weight.get().to_vec();
+    assert!(io::load_params(&path, &wrong.params()).is_err());
+    assert_eq!(before, wrong.weight.get().to_vec());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "do not broadcast")]
+fn incompatible_shapes_panic() {
+    let d = Device::cpu();
+    let _ = &Tensor::ones(&[2, 3], &d) + &Tensor::ones(&[2], &d);
+}

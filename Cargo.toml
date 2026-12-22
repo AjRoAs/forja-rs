@@ -1,0 +1,29 @@
+[package]
+name = "forja"
+version = "0.1.0"
+edition = "2024"
+description = "Small pure-Rust tensor, autograd and neural network library for CPUs, GPUs and NPUs"
+
+[features]
+default = ["gpu"]
+# Vulkan / Metal / DX12 through wgpu
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[dependencies]
+bytemuck = { version = "1.25", optional = true }
+gemm = "0.19"
+half = "2.7"
+pollster = { version = "1", optional = true }
+rayon = "1.12"
+safetensors = "0.8"
+wgpu = { version = "31", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 1
