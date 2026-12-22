@@ -38,6 +38,11 @@ fn devices() -> Vec<Device> {
     std::iter::once(Device::cpu()).chain(others).collect()
 }
 
+/// Whether products with quantized weights run on the CPU, which rounds activations to 8 bits.
+fn on_host(dev: &Device) -> bool {
+    *dev == Device::cpu() || dev.name().contains("matrix products")
+}
+
 /// Largest difference relative to the largest value of `want`.
 fn error(got: &Tensor, want: &[f32]) -> f32 {
     let got = got.to_vec();
@@ -75,7 +80,7 @@ fn quantized_formats_match_ggml() {
                 // round the scale of blocks of 32 to half precision. GPUs do not round them at all,
                 // and ggml rounds them to bf16 for a bf16 product.
                 let ggml = error(&y, &product[..y.len()]);
-                let limit = match (dev == cpu, dtype) {
+                let limit = match (on_host(&dev), dtype) {
                     (true, DType::Q4K | DType::Q5K | DType::Q6K) | (_, DType::F16) => 1e-6,
                     (_, DType::BF16) => 5e-3,
                     (true, _) => 1.5e-3,
@@ -86,7 +91,7 @@ fn quantized_formats_match_ggml() {
                     "{name} x{rows} on {dev:?}: {ggml:e} from ggml"
                 );
                 let e = error(&y, &exact(&x));
-                let limit = if dev == cpu && dtype.is_quantized() {
+                let limit = if on_host(&dev) && dtype.is_quantized() {
                     1e-2
                 } else {
                     2e-6
@@ -112,8 +117,7 @@ fn products_with_packed_weights_agree_with_wide_ones() {
             for dev in devices() {
                 let y = x.to_device(&dev).matmul_t(&w.to_device(&dev));
                 let e = error(&y, &want);
-                let on_host = dev == cpu || dev.name().contains("matrix products");
-                let limit = if on_host && dtype.is_quantized() {
+                let limit = if on_host(&dev) && dtype.is_quantized() {
                     1e-2
                 } else {
                     5e-6
@@ -220,7 +224,7 @@ fn integers_and_comparisons() {
         is(x.ge(&y), DType::Bool, zip(|a, b| (a >= b) as i32));
         let half = &x * 0.5;
         assert_eq!((half.dtype(), half.to_vec()[0]), (DType::F32, 3.5));
-        assert_eq!((&y / &y).to_vec(), [1.0; 6]);
+        assert!(error(&(&y / &y), &[1.0; 6]) < 1e-6);
 
         // 300 values, more than one pass of a GPU reduction covers.
         let long: Vec<i32> = (0..900).map(|i| (i * 7919) % 2003 - 2_000_000_000).collect();

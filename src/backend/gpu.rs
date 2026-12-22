@@ -82,9 +82,9 @@ fn raw(b: &Buf) -> &wgpu::Buffer {
 }
 
 /// Shader prologue. `p[0]` is the invocation count of a full X row and `p[1]` the output length.
-fn header(inputs: &[(&str, &str)]) -> String {
-    let mut s = String::from(
-        "@group(0) @binding(0) var<storage, read_write> o: array<f32>;\n\
+fn header(out: &str, inputs: &[(&str, &str)]) -> String {
+    let mut s = format!(
+        "@group(0) @binding(0) var<storage, read_write> o: array<{out}>;\n\
          @group(0) @binding(1) var<storage, read> p: array<u32>;\n",
     );
     for (i, (name, ty)) in inputs.iter().enumerate() {
@@ -96,12 +96,12 @@ fn header(inputs: &[(&str, &str)]) -> String {
     s
 }
 
-fn elementwise(inputs: &[(&str, &str)], body: &str) -> String {
+fn elementwise(out: &str, inputs: &[(&str, &str)], body: &str) -> String {
     format!(
         "{}@compute @workgroup_size({GROUP})\n\
          fn main(@builtin(global_invocation_id) g: vec3<u32>) {{\n\
          let i = g.x + g.y * p[0];\n if (i >= p[1]) {{ return; }}\n{body}\n}}",
-        header(inputs)
+        header(out, inputs)
     )
 }
 
@@ -283,6 +283,124 @@ impl Gpu {
     }
 }
 
+/// Rows of activations from which it pays to widen packed weights and use the plain product.
+const PACKED_ROWS: usize = 32;
+
+/// The WGSL type that operations on `ty` compute in.
+fn wgsl(ty: DType) -> &'static str {
+    if ty == DType::I32 { "i32" } else { "f32" }
+}
+
+/// Rounding to half precision: to nearest, ties to even. `pack2x16float` leaves the direction to
+/// the driver. `at` reads the bits of an element, or 0 past the end, whose number is in `p[2]`.
+const PACK_FN: &str = "
+fn at(i: u32) -> u32 {
+    if (i >= p[2]) { return 0u; }
+    return w[i];
+}
+fn f16_bits(x: u32) -> u32 {
+    let sign = (x >> 16u) & 0x8000u;
+    let a = x & 0x7fffffffu;
+    if (a > 0x7f800000u) { return sign | 0x7e00u; }
+    if (a >= 0x477ff000u) { return sign | 0x7c00u; }
+    if (a < 0x33000000u) { return sign; }
+    var m = a - 0x38000000u;
+    var shift = 13u;
+    if (a < 0x38800000u) {
+        m = (a & 0x7fffffu) | 0x800000u;
+        shift = 126u - (a >> 23u);
+    }
+    let kept = m >> shift;
+    let rest = m & ((1u << shift) - 1u);
+    let tie = 1u << (shift - 1u);
+    return sign | (kept + u32(rest > tie || (rest == tie && (kept & 1u) == 1u)));
+}
+fn bf16_bits(x: u32) -> u32 {
+    if ((x & 0x7fffffffu) > 0x7f800000u) { return ((x >> 16u) & 0x8000u) | 0x7fc0u; }
+    return (x + 0x7fffu + ((x >> 16u) & 1u)) >> 16u;
+}
+";
+
+/// Readers of packed values in the input `w`: `half(i)`, or for blocks `codes`, `scale` and `shift`
+/// of the block at 16-bit word `b`. The formulas are those of src/quant.rs, and `kernels.c` has the
+/// same functions.
+fn unpack_fn(ty: DType) -> String {
+    match ty {
+        DType::F16 => {
+            return "fn half(i: u32) -> f32 { return unpack2x16float(w[i / 2u])[i % 2u]; }\n".into();
+        }
+        DType::BF16 => {
+            return "fn bf16(i: u32) -> f32 { return bitcast<f32>((w[i / 2u] >> (16u * (i % 2u))) << 16u); }\n\
+                    fn half(i: u32) -> f32 { return bf16(i); }\n"
+                .into();
+        }
+        _ if !ty.is_quantized() => return String::new(),
+        _ => {}
+    }
+    let (elements, bytes) = ty.block();
+    // Codes of elements 4q..4q+4 of run `s` of 32 elements, one per byte.
+    let codes = match ty {
+        DType::Q8_0 => "return word(b + 1u + 2u * q) ^ 0x80808080u;",
+        DType::Q4_0 => "return nibbles(b + 1u, q);",
+        DType::Q4_1 => "return nibbles(b + 2u, q);",
+        DType::Q5_0 => "return nibbles(b + 3u, q) | fifth(word(b + 1u) >> (4u * q));",
+        DType::Q5_1 => "return nibbles(b + 4u, q) | fifth(word(b + 2u) >> (4u * q));",
+        DType::Q4K => {
+            "return (w[b / 2u + 4u + s / 2u * 8u + q] >> (s % 2u * 4u)) & 0x0f0f0f0fu;"
+        }
+        DType::Q5K => {
+            "return ((w[b / 2u + 12u + s / 2u * 8u + q] >> (s % 2u * 4u)) & 0x0f0f0f0fu)
+                | (((w[b / 2u + 4u + q] >> s) & 0x01010101u) << 4u);"
+        }
+        _ => {
+            "let r = s % 4u;
+            let low = word(b + s / 4u * 32u + r % 2u * 16u + 2u * q) >> (r / 2u * 4u);
+            let high = word(b + 64u + s / 4u * 16u + 2u * q) >> (2u * r);
+            return (low & 0x0f0f0f0fu) | ((high & 0x03030303u) << 4u);"
+        }
+    };
+    let (scale, shift) = match ty {
+        DType::Q8_0 | DType::Q4_0 | DType::Q5_0 => ("return f16_at(b);", "return 0.0;"),
+        DType::Q4_1 | DType::Q5_1 => ("return f16_at(b);", "return f16_at(b + 1u);"),
+        DType::Q4K | DType::Q5K => (
+            "if (s < 4u) { return f16_at(b) * f32(byte(b, 4u + s) & 63u); }
+            return f16_at(b) * f32((byte(b, 8u + s) & 15u) | ((byte(b, s) >> 6u) << 4u));",
+            "if (s < 4u) { return -f16_at(b + 1u) * f32(byte(b, 8u + s) & 63u); }
+            return -f16_at(b + 1u) * f32((byte(b, 8u + s) >> 4u) | ((byte(b, 4u + s) >> 6u) << 4u));",
+        ),
+        _ => (
+            "return f16_at(b + 104u) * (f32(byte(b, 192u + 2u * s + h) ^ 128u) - 128.0);",
+            "return 0.0;",
+        ),
+    };
+    format!(
+        "
+const RUNS = {}u;
+const WORDS = {}u;
+const ZERO = {:?};
+fn u16_at(i: u32) -> u32 {{ return (w[i / 2u] >> (16u * (i % 2u))) & 0xffffu; }}
+fn f16_at(i: u32) -> f32 {{ return unpack2x16float(u16_at(i)).x; }}
+fn byte(b: u32, i: u32) -> u32 {{ return (u16_at(b + i / 2u) >> (8u * (i % 2u))) & 255u; }}
+fn word(i: u32) -> u32 {{
+    if (i % 2u == 0u) {{ return w[i / 2u]; }}
+    return (w[i / 2u] >> 16u) | (w[i / 2u + 1u] << 16u);
+}}
+fn nibbles(i: u32, q: u32) -> u32 {{
+    return (word(i + 2u * (q % 4u)) >> (q / 4u * 4u)) & 0x0f0f0f0fu;
+}}
+fn fifth(h: u32) -> u32 {{
+    return ((h & 1u) | ((h & 2u) << 7u) | ((h & 4u) << 14u) | ((h & 8u) << 21u)) << 4u;
+}}
+fn codes(b: u32, s: u32, q: u32) -> u32 {{ {codes} }}
+fn scale(b: u32, s: u32, h: u32) -> f32 {{ {scale} }}
+fn shift(b: u32, s: u32) -> f32 {{ {shift} }}
+",
+        elements / 32,
+        bytes / 2,
+        crate::quant::format(ty).zero as f32,
+    )
+}
+
 const OFFSET_FN: &str = "
 fn offset(index: u32, base: u32, rank: u32, first: u32) -> u32 {
     var r = index;
@@ -301,18 +419,18 @@ impl Backend for Gpu {
         self.name.clone()
     }
 
-    fn upload(&self, data: Vec<f32>) -> Buf {
+    fn upload(&self, words: Vec<u32>) -> Buf {
         Arc::new(GpuBuf {
-            buf: Some(self.host_buffer(bytemuck::cast_slice(&data))),
+            buf: Some(self.host_buffer(bytemuck::cast_slice(&words))),
             pool: None,
         })
     }
 
-    fn download(&self, a: &Buf, len: usize) -> Vec<f32> {
-        if len == 0 {
+    fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
+        if words == 0 {
             return Vec::new();
         }
-        let bytes = len as u64 * 4;
+        let bytes = words as u64 * 4;
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: bytes,
@@ -333,10 +451,122 @@ impl Backend for Gpu {
             .expect("GPU device lost");
         rx.recv().unwrap().expect("GPU readback failed");
         let view = staging.get_mapped_range(..).expect("GPU readback failed");
-        // The mapping has no alignment guarantee for f32, so copy bytes.
-        let mut out = vec![0.0f32; len];
-        bytemuck::cast_slice_mut::<f32, u8>(&mut out).copy_from_slice(&view);
+        // The mapping has no alignment guarantee, so copy bytes.
+        let mut out = vec![0u32; words];
+        bytemuck::cast_slice_mut::<u32, u8>(&mut out).copy_from_slice(&view);
         out
+    }
+
+    fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
+        // Elements per invocation, and what it writes.
+        let (per, body) = match (from, to) {
+            (DType::F32, DType::I32) => {
+                // The conversion clamps to the largest `f32` that fits, not to the largest `i32`.
+                (1, "o[i] = select(i32(w[i]), 2147483647, w[i] >= 2147483648.0);")
+            }
+            (DType::I32, DType::F32) => (1, "o[i] = f32(w[i]);"),
+            (DType::F32, DType::F16) => (2, "o[i] = f16_bits(at(2u * i)) | (f16_bits(at(2u * i + 1u)) << 16u);"),
+            (DType::F32, DType::BF16) => (2, "o[i] = bf16_bits(at(2u * i)) | (bf16_bits(at(2u * i + 1u)) << 16u);"),
+            (DType::I32, DType::U8) => (4, "var y = 0u;\n\
+                 for (var e = 0u; e < 4u; e++) { y |= (at(4u * i + e) & 255u) << (8u * e); }\no[i] = y;"),
+            (DType::I32, DType::Bool) => (4, "var y = 0u;\n\
+                 for (var e = 0u; e < 4u; e++) { y |= u32(at(4u * i + e) != 0u) << (8u * e); }\no[i] = y;"),
+            (DType::F16, _) => (1, "o[i] = unpack2x16float(w[i / 2u])[i % 2u];"),
+            (DType::BF16, _) => (1, "o[i] = bf16(i);"),
+            (DType::U8 | DType::Bool, _) => (1, "o[i] = i32((w[i / 4u] >> (8u * (i % 4u))) & 255u);"),
+            _ => (1, "let run = i / 32u;\nlet b = run / RUNS * WORDS;\nlet s = run % RUNS;\n\
+                 let e = i % 32u;\nlet c = (codes(b, s, e / 4u) >> (8u * (e % 4u))) & 255u;\n\
+                 o[i] = scale(b, s, e / 16u) * (f32(c) - ZERO) + shift(b, s);"),
+        };
+        let words = len.div_ceil(per);
+        let size = grid(words);
+        let source = || {
+            let input = if from.lane() == from && per == 1 { wgsl(from) } else { "u32" };
+            let out = if per > 1 { "u32" } else { wgsl(to) };
+            let main = elementwise(out, &[("w", input)], body);
+            match (from.lane() == from, per) {
+                (true, 1) => main,
+                (true, _) => main + PACK_FN,
+                _ => main + &unpack_fn(from),
+            }
+        };
+        self.run(
+            &format!("{from:?}_{to:?}"),
+            source,
+            &[raw(a)],
+            vec![size[0] * GROUP as u32, words as u32, len as u32],
+            words,
+            size,
+        )
+    }
+
+    /// Unpacks every weight once per 4 rows of `a`, so it is for few rows. 32 neighbouring
+    /// invocations share a row of `w` and add up what they got.
+    fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {
+        if m > PACKED_ROWS {
+            return None;
+        }
+        let along_m = m.div_ceil(4);
+        let groups = along_m * n.div_ceil(GROUP / 32);
+        let size = grid(groups * GROUP);
+        let source = || {
+            let sum = if ty.is_quantized() {
+                "for (var run = lane; run < k / 32u; run += 32u) {
+        let b = (j * (k / 32u / RUNS) + run / RUNS) * WORDS;
+        let s = run % RUNS;
+        let d = vec2<f32>(scale(b, s, 0u), scale(b, s, 1u));
+        let add = shift(b, s);
+        for (var q = 0u; q < 8u; q++) {
+            let c = codes(b, s, q);
+            let y = (vec4<f32>(vec4<u32>(c, c >> 8u, c >> 16u, c >> 24u) & vec4<u32>(255u)) - ZERO) * d[q / 4u] + add;
+            let at = rows + run * 32u + q * 4u;
+            acc += vec4<f32>(dot(load(at.x), y), dot(load(at.y), y), dot(load(at.z), y), dot(load(at.w), y));
+        }
+    }"
+            } else {
+                "for (var l = lane; l < k; l += 32u) {
+        let at = rows + l;
+        acc += vec4<f32>(a[at.x], a[at.y], a[at.z], a[at.w]) * half(j * k + l);
+    }"
+            };
+            format!(
+                "{}{}
+var<workgroup> part: array<vec4<f32>, {GROUP}>;
+fn load(i: u32) -> vec4<f32> {{ return vec4<f32>(a[i], a[i + 1u], a[i + 2u], a[i + 3u]); }}
+@compute @workgroup_size({GROUP})
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let m = p[0]; let k = p[1]; let n = p[2];
+    let g = id.x + id.y * p[4];
+    let lane = t % 32u;
+    let i0 = g % p[3] * 4u;
+    let j = g / p[3] * {}u + t / 32u;
+    let rows = min(vec4<u32>(i0, i0 + 1u, i0 + 2u, i0 + 3u), vec4<u32>(m - 1u)) * k;
+    var acc = vec4<f32>();
+    if (j < n) {{ {sum} }}
+    part[t] = acc;
+    workgroupBarrier();
+    for (var d = 16u; d > 0u; d /= 2u) {{
+        if (lane < d) {{ part[t] += part[t + d]; }}
+        workgroupBarrier();
+    }}
+    if (lane == 0u && j < n) {{
+        for (var i = 0u; i < min(4u, m - min(i0, m)); i++) {{ o[(i0 + i) * n + j] = part[t][i]; }}
+    }}
+}}",
+                header("f32", &[("a", "f32"), ("w", "u32")]),
+                unpack_fn(ty),
+                GROUP / 32,
+            )
+        };
+        let params = [m, k, n, along_m, size[0] as usize].map(|v| v as u32);
+        Some(self.run(
+            &format!("packed_{ty:?}"),
+            source,
+            &[raw(a), raw(w)],
+            params.to_vec(),
+            m * n,
+            size,
+        ))
     }
 
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
@@ -369,6 +599,7 @@ impl Backend for Gpu {
                 cpu::GELU_A,
                 cpu::GELU_B,
                 elementwise(
+                    "f32",
                     &[("a", "f32")],
                     &format!("let c = bitcast<f32>(p[2]);\nlet x = a[i];\no[i] = {expr};")
                 )
@@ -386,6 +617,7 @@ impl Backend for Gpu {
 
     fn binary(
         &self,
+        ty: DType,
         op: Binary,
         a: &Buf,
         b: &Buf,
@@ -398,21 +630,27 @@ impl Backend for Gpu {
             Binary::Sub => ("sub", "x - y"),
             Binary::Mul => ("mul", "x * y"),
             Binary::Div => ("div", "x / y"),
-            Binary::Eq => ("eq", "select(0.0, 1.0, x == y)"),
+            Binary::Eq => ("eq", "x == y"),
+            Binary::Lt => ("lt", "x < y"),
+            Binary::Le => ("le", "x <= y"),
         };
+        // Numbers, also from the comparisons.
+        let ty = wgsl(ty);
+        let (name, expr) = (format!("{name}_{ty}"), format!("{ty}({expr})"));
         let len: usize = shape.iter().product();
         let size = grid(len);
-        let inputs = [("a", "f32"), ("b", "f32")];
+        let inputs = [("a", ty), ("b", ty)];
         let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
         let mut params = vec![size[0] * GROUP as u32, len as u32];
         if sizes.len() == 1 && sa[0] == 1 && sb[0] == 1 {
             let source = || {
                 elementwise(
+                    ty,
                     &inputs,
                     &format!("let x = a[i];\nlet y = b[i];\no[i] = {expr};"),
                 )
             };
-            return self.run(name, source, &[raw(a), raw(b)], params, len, size);
+            return self.run(&name, source, &[raw(a), raw(b)], params, len, size);
         }
         params.extend([0, sizes.len() as u32]);
         params.extend(sizes.iter().chain(&sa).chain(&sb).map(|&v| v as u32));
@@ -421,7 +659,7 @@ impl Backend for Gpu {
                 "let rank = p[3];\nlet x = a[offset(i, 0u, rank, 4u + rank)];\n\
                  let y = b[offset(i, 0u, rank, 4u + 2u * rank)];\no[i] = {expr};"
             );
-            elementwise(&inputs, &body) + OFFSET_FN
+            elementwise(ty, &inputs, &body) + OFFSET_FN
         };
         self.run(
             &format!("{name}_bc"),
@@ -433,10 +671,11 @@ impl Backend for Gpu {
         )
     }
 
-    fn reduce(&self, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
+    fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
+        let ty = wgsl(ty);
         let (name, init, step) = match op {
-            Reduce::Sum => ("rsum", "0.0", "acc += v;"),
-            Reduce::Max => ("rmax", "a[base]", "acc = max(acc, v);"),
+            Reduce::Sum => (format!("rsum_{ty}"), format!("{ty}(0)"), "acc += v;"),
+            Reduce::Max => (format!("rmax_{ty}"), "a[base]".into(), "acc = max(acc, v);"),
         };
         let (mut cur, mut n) = (a.clone(), n);
         loop {
@@ -445,7 +684,8 @@ impl Backend for Gpu {
             let size = grid(len);
             let source = || {
                 elementwise(
-                    &[("a", "f32")],
+                    ty,
+                    &[("a", ty)],
                     &format!(
                         "let n = p[2]; let inner = p[3]; let parts = p[4];\n\
                          let col = i % inner; let part = (i / inner) % parts; let row = i / inner / parts;\n\
@@ -463,7 +703,7 @@ impl Backend for Gpu {
                 inner as u32,
                 parts as u32,
             ];
-            cur = self.run(name, source, &[raw(&cur)], params, len, size);
+            cur = self.run(&name, source, &[raw(&cur)], params, len, size);
             n = parts;
             if n <= 1 {
                 return cur;
@@ -484,7 +724,8 @@ impl Backend for Gpu {
         params.extend(sizes.iter().chain(&st).map(|&v| v as u32));
         let source = || {
             elementwise(
-                &[("a", "f32")],
+                "u32",
+                &[("a", "u32")],
                 "o[i] = a[offset(i, p[2], p[3], 4u + p[3])];",
             ) + OFFSET_FN
         };
@@ -516,8 +757,9 @@ impl Backend for Gpu {
         params.extend(dims.iter().map(|d| d.1 as u32));
         let source = || {
             elementwise(
-                &[("a", "f32")],
-                "let rank = p[3];\no[i] = 0.0;\nif (i < p[2]) { return; }\nvar r = i - p[2];\nvar src = 0u;\n\
+                "u32",
+                &[("a", "u32")],
+                "let rank = p[3];\no[i] = 0u;\nif (i < p[2]) { return; }\nvar r = i - p[2];\nvar src = 0u;\n\
                  for (var d = 0u; d < rank; d++) {\n\
                    let q = r / p[4u + rank + d];\n if (q >= p[4u + d]) { return; }\n\
                    r -= q * p[4u + rank + d];\n src = src * p[4u + d] + q;\n}\n\
@@ -548,7 +790,7 @@ impl Backend for Gpu {
             .map(|v| v as u32)
             .to_vec();
         let source = || {
-            header(&[("a", "f32"), ("b", "f32")])
+            header("f32", &[("a", "f32"), ("b", "f32")])
                 + "
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) g: vec3<u32>) {
@@ -587,7 +829,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
             size.map(|v| v as u32),
         );
         if parts > 1 {
-            self.reduce(Reduce::Sum, &out, batch, parts, m * n)
+            self.reduce(DType::F32, Reduce::Sum, &out, batch, parts, m * n)
         } else {
             out
         }
@@ -599,7 +841,8 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         let ib = self.host_buffer(bytemuck::cast_slice(idx));
         let source = || {
             elementwise(
-                &[("a", "f32"), ("idx", "u32")],
+                "u32",
+                &[("a", "u32"), ("idx", "u32")],
                 "o[i] = a[idx[i / p[2]] * p[2] + i % p[2]];",
             )
         };
@@ -621,6 +864,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         let tb = self.host_buffer(bytemuck::cast_slice(&table));
         let source = || {
             elementwise(
+                "f32",
                 &[("a", "f32"), ("t", "u32")],
                 "let row = i / p[2]; let col = i % p[2];\nvar acc = 0.0;\n\
                  for (var j = t[row]; j < t[row + 1u]; j++) { acc += a[t[p[3] + 1u + j] * p[2] + col]; }\no[i] = acc;",
@@ -642,6 +886,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         params.extend([w.c, w.h, w.w, w.kh, w.kw, w.stride, w.lh(), w.lw()].map(|v| v as u32));
         let source = || {
             elementwise(
+                "f32",
                 &[("a", "f32")],
                 "let c = p[2]; let h = p[3]; let w = p[4]; let kh = p[5]; let kw = p[6]; let s = p[7]; let lh = p[8]; let lw = p[9];\n\
                  let x = i % w; let y = (i / w) % h; let ch = (i / w / h) % c; let img = i / w / h / c;\nvar acc = 0.0;\n\

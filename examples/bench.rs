@@ -1,6 +1,6 @@
 //! Times single operations. Usage: cargo run --release --example bench -- [device]...
 
-use forja::{Device, Rng, Tensor};
+use forja::{DType, Device, Rng, Tensor};
 use std::time::Instant;
 
 /// Best of 7 in milliseconds after two warm-up runs. Reading one element back waits for the device.
@@ -60,6 +60,26 @@ fn main() -> Result<(), forja::Error> {
         );
         let x = Tensor::randn(&[64, 256, 256], &mut rng, &d);
         println!("  softmax 64x256x256: {:.2} ms", time(|| x.softmax(-1)));
+        // A layer of a large model: one token at a time, and a prompt of 256.
+        let w = Tensor::randn(&[4096, 4096], &mut rng, &d);
+        for dtype in [
+            DType::F32,
+            DType::F16,
+            DType::BF16,
+            DType::Q8_0,
+            DType::Q4_0,
+            DType::Q4K,
+            DType::Q5K,
+            DType::Q6K,
+        ] {
+            let w = w.to_dtype(dtype);
+            let ms = [1, 4, 16, 32, 64, 256].map(|m| {
+                let x = Tensor::randn(&[m, 4096], &mut rng, &d);
+                format!("{:.2}", time(|| x.matmul_t(&w)))
+            });
+            let ms = ms.join(", ");
+            println!("  4096x4096 {dtype:?} weights by 1, 4, 16, 32, 64, 256 rows: {ms} ms");
+        }
     }
     Ok(())
 }
