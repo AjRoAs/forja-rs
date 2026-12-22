@@ -71,8 +71,8 @@ Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos 
 
 | | CPU | CUDA | OpenCL | Vulkan (RTX) | HIP (Radeon) | Vulkan (Radeon) | NPU AMD |
 |---|---|---|---|---|---|---|---|
-| Matrices 1024x1024 (ms) | 2,6 | 0,51 | 0,50 | 0,69 | 2,2 | 2,3 | 1,9 |
-| Matrices 2048x2048 (ms) | 20 | 3,3 | 3,3 | 4,3 | 19 | 14 | 17-19 |
+| Matrices 1024x1024 (ms) | 2,6 | 0,51 | 0,50 | 0,69 | 1,3 | 2,3 | 1,9 |
+| Matrices 2048x2048 (ms) | 20 | 3,3 | 3,3 | 4,3 | 9,5 | 14 | 17-19 |
 | MNIST, 1 época (s) | 5,5 | 0,7 | 0,7 | 0,8 | 2,9 | 2,5 | 5,6 |
 
 Las 7 llegan al 98 % de acierto en MNIST.

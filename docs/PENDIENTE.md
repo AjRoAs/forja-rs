@@ -28,5 +28,4 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 
 ## Sin explicar
 
-- **HIP frente a Vulkan en la Radeon:** con matrices de 2048x2048 tarda 19 ms, contra 14.
 - **XDNA:** qué ensucia la primera línea de caché de los resultados. El fallo está corregido, la causa no se conoce.
