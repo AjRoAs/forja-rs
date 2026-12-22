@@ -193,6 +193,28 @@ fn large_products_in_every_layout() {
     }
 }
 
+/// A first matrix over 4 MiB does not fit the memory inside a Hexagon NPU in one piece.
+#[test]
+fn products_with_a_tall_first_matrix() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(9);
+    let a = Tensor::randn(&[4100, 1024], &mut rng, &cpu);
+    let b = Tensor::randn(&[1024, 70], &mut rng, &cpu);
+    let want = a.matmul(&b).to_vec();
+    for dev in &devices()[1..] {
+        let got = a.to_device(dev).matmul(&b.to_device(dev)).to_vec();
+        let square = |x: f32| (x as f64).powi(2);
+        let error: f64 = got.iter().zip(&want).map(|(g, w)| square(g - w)).sum();
+        let error = (error / want.iter().map(|w| square(*w)).sum::<f64>()).sqrt();
+        let limit = if dev.name().contains("matrix products") {
+            1e-2
+        } else {
+            1e-6
+        };
+        assert!(error < limit, "{dev:?}: relative error {error:e}");
+    }
+}
+
 #[test]
 fn parameters_round_trip_through_safetensors() {
     let (cpu, mut rng) = (Device::cpu(), Rng::new(5));

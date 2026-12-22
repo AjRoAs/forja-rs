@@ -9,13 +9,20 @@ use super::dynlib;
 use super::offload::{MatMulEngine, large_product};
 use crate::{Error, Result};
 use qnn_sys::*;
+use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 type Interface = *const QnnInterface_ImplementationV2_40_t;
-type Key = (usize, usize, usize, bool, bool);
+/// Sizes m, k and n.
+type Key = [usize; 3];
+
+/// Largest first matrix per graph. The compiler does not cut it to fit the memory inside the NPU:
+/// the emulated one refuses anything above 4 MiB of f32. The second matrix has no such limit.
+const MAX_FIRST: usize = 1 << 20;
 
 /// `QNN_HTP_BACKEND_ID`; the precision option below exists only there.
 const HTP_BACKEND: u32 = 6;
@@ -103,22 +110,6 @@ fn tensor(name: &'static CStr, kind: Qnn_TensorType_t, dims: *mut u32) -> Qnn_Te
     }
 }
 
-fn flag(name: &'static [u8], value: bool) -> Qnn_Param_t {
-    let scalar = Qnn_Scalar_t {
-        dataType: QNN_DATATYPE_BOOL_8,
-        __bindgen_anon_1: Qnn_Scalar_t__bindgen_ty_1 {
-            bool8Value: value as u8,
-        },
-    };
-    Qnn_Param_t {
-        paramType: QNN_PARAMTYPE_SCALAR,
-        name: name.as_ptr().cast(),
-        __bindgen_anon_1: Qnn_Param_t__bindgen_ty_1 {
-            scalarParam: scalar,
-        },
-    }
-}
-
 fn bind(t: &mut Qnn_Tensor_t, data: *mut f32, len: usize) -> Result<()> {
     let bytes = u32::try_from(len * 4).map_err(|_| Error::Device("matrix over 4 GiB".into()))?;
     t.__bindgen_anon_1.v1.__bindgen_anon_1.clientBuf = Qnn_ClientBuffer_t {
@@ -181,20 +172,15 @@ impl Qnn {
         }
     }
 
-    fn build(&self, context: Qnn_ContextHandle_t, d: &MatMul) -> Result<Graph> {
-        let (m, k, n) = (d.m as u32, d.k as u32, d.n as u32);
-        let mut dims = Box::new([
-            if d.ta { [k, m] } else { [m, k] },
-            if d.tb { [n, k] } else { [k, n] },
-            [m, n],
-        ]);
+    fn build(&self, context: Qnn_ContextHandle_t, key: Key) -> Result<Graph> {
+        let [m, k, n] = key.map(|size| size as u32);
+        let mut dims = Box::new([[m, k], [k, n], [m, n]]);
         let mut tensors = [
             tensor(c"a", QNN_TENSOR_TYPE_APP_WRITE, dims[0].as_mut_ptr()),
             tensor(c"b", QNN_TENSOR_TYPE_APP_WRITE, dims[1].as_mut_ptr()),
             tensor(c"c", QNN_TENSOR_TYPE_APP_READ, dims[2].as_mut_ptr()),
         ];
-        let name =
-            CString::new(format!("matmul_{m}_{k}_{n}_{}_{}", d.ta as u8, d.tb as u8)).unwrap();
+        let name = CString::new(format!("matmul_{m}_{k}_{n}")).unwrap();
         // The HTP computes float graphs in fp16.
         let mut precision = QnnHtpGraph_CustomConfig_t {
             option: QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION,
@@ -217,8 +203,8 @@ impl Qnn {
         };
         let null = std::ptr::null_mut;
         let mut handle = null();
-        // SAFETY: every pointer refers to a local that outlives the call using it; QNN copies names,
-        // dimensions and parameters into the graph.
+        // SAFETY: every pointer refers to a local that outlives the call using it; QNN copies names
+        // and dimensions into the graph.
         unsafe {
             call!(
                 self.f,
@@ -227,18 +213,14 @@ impl Qnn {
             for t in &mut tensors {
                 call!(self.f, tensorCreateGraphTensor(handle, t))?;
             }
-            let mut params = [
-                flag(QNN_OP_MAT_MUL_PARAM_TRANSPOSE_IN0, d.ta),
-                flag(QNN_OP_MAT_MUL_PARAM_TRANSPOSE_IN1, d.tb),
-            ];
             let [a, b, c] = tensors;
             let (mut inputs, mut outputs) = ([a, b], [c]);
             let node = Qnn_OpConfigV1_t {
                 name: c"product".as_ptr(),
                 packageName: QNN_OP_PACKAGE_NAME_QTI_AISW.as_ptr().cast(),
                 typeName: QNN_OP_MAT_MUL.as_ptr().cast(),
-                numOfParams: 2,
-                params: params.as_mut_ptr(),
+                numOfParams: 0,
+                params: std::ptr::null_mut(),
                 numOfInputs: 2,
                 inputTensors: inputs.as_mut_ptr(),
                 numOfOutputs: 1,
@@ -257,6 +239,28 @@ impl Qnn {
             _dims: dims,
         })
     }
+
+    /// Product of matrices that are not transposed.
+    fn run(&self, key: Key, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if !state.graphs.contains_key(&key) {
+            // Graphs belong to the context and are only released with it.
+            let graph = self.build(state.context, key)?;
+            state.graphs.insert(key, graph);
+        }
+        let [mut ta, mut tb, mut tc] = state.graphs[&key].tensors;
+        bind(&mut ta, a.as_ptr().cast_mut(), a.len())?;
+        bind(&mut tb, b.as_ptr().cast_mut(), b.len())?;
+        bind(&mut tc, out.as_mut_ptr(), out.len())?;
+        let (handle, inputs, null) = (state.graphs[&key].handle, [ta, tb], std::ptr::null_mut);
+        // SAFETY: buffers have the graph's shapes and the call is synchronous.
+        unsafe {
+            call!(
+                self.f,
+                graphExecute(handle, inputs.as_ptr(), 2, &mut tc, 1, null(), null())
+            )
+        }
+    }
 }
 
 impl MatMulEngine for Qnn {
@@ -267,25 +271,27 @@ impl MatMulEngine for Qnn {
         large_product(d)
     }
     fn product(&self, a: &[f32], b: &[f32], d: MatMul, out: &mut [f32]) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        let key = (d.m, d.k, d.n, d.ta, d.tb);
-        if !state.graphs.contains_key(&key) {
-            // Graphs belong to the context and are only released with it.
-            let graph = self.build(state.context, &d)?;
-            state.graphs.insert(key, graph);
-        }
-        let graph = &state.graphs[&key];
-        let [mut ta, mut tb, mut tc] = graph.tensors;
-        bind(&mut ta, a.as_ptr().cast_mut(), a.len())?;
-        bind(&mut tb, b.as_ptr().cast_mut(), b.len())?;
-        bind(&mut tc, out.as_mut_ptr(), out.len())?;
-        let (inputs, null) = ([ta, tb], std::ptr::null_mut);
-        // SAFETY: buffers have the graph's shapes and the call is synchronous.
-        unsafe {
-            call!(
-                self.f,
-                graphExecute(graph.handle, inputs.as_ptr(), 2, &mut tc, 1, null(), null())
-            )
-        }
+        let MatMul { m, k, n, .. } = d;
+        // A transposed input would hit the limit of `MAX_FIRST` too, whichever side it is on.
+        let a = if d.ta { transposed(a, m) } else { a.into() };
+        let b = if d.tb { transposed(b, k) } else { b.into() };
+        let rows = (MAX_FIRST / k).clamp(1, m);
+        a.chunks(rows * k)
+            .zip(out.chunks_mut(rows * n))
+            .try_for_each(|(a, out)| self.run([a.len() / k, k, n], a, &b, out))
     }
+}
+
+/// Turns a matrix with rows of `width` values into its transpose.
+fn transposed(x: &[f32], width: usize) -> Cow<'static, [f32]> {
+    let height = x.len() / width;
+    let mut out = vec![0.0; x.len()];
+    out.par_chunks_mut(height)
+        .enumerate()
+        .for_each(|(j, line)| {
+            for (i, v) in line.iter_mut().enumerate() {
+                *v = x[i * width + j];
+            }
+        });
+    out.into()
 }
