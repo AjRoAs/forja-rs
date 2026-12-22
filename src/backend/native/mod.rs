@@ -189,12 +189,23 @@ pub trait Driver: Send + Sync {
     /// Waits for earlier work, then copies.
     fn read(&self, mem: u64, data: &mut [u8]) -> Result<()>;
     fn launch(&self, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()>;
+    /// Compiles or loads a kernel from outside forja and returns the number to launch it by, or
+    /// `None` without a form this API runs.
+    fn load(&self, k: &Kernel) -> Result<Option<usize>>;
+}
+
+/// A custom kernel with the macros of `kernels.c` before it.
+fn custom_source(c: &str) -> String {
+    let end = SOURCE.find("// ---- end of the prelude").expect("kernels.c marks its prelude");
+    format!("{}\n{c}\n", &SOURCE[..end])
 }
 
 struct Memory {
     driver: Box<dyn Driver>,
     /// Idle buffers by size, and their total size.
     pool: Mutex<(HashMap<usize, Vec<u64>>, usize)>,
+    /// Custom kernels loaded so far by name, `None` for those this API cannot run.
+    custom: Mutex<HashMap<String, Option<usize>>>,
 }
 
 struct NativeBuf {
@@ -251,6 +262,7 @@ impl Native {
         Native(Arc::new(Memory {
             driver,
             pool: Default::default(),
+            custom: Default::default(),
         }))
     }
 
@@ -371,7 +383,7 @@ impl Native {
     fn launch(&self, kernel: usize, mems: &[u64], p: Params, groups: usize) {
         if groups > 0 {
             self.check(
-                KERNELS[kernel],
+                KERNELS.get(kernel).unwrap_or(&"custom kernel"),
                 self.0.driver.launch(kernel, mems, &p, groups),
             );
         }
@@ -446,6 +458,11 @@ impl Backend for Native {
             Unary::AddScalar(c) => (11, c),
             Unary::MulScalar(c) => (12, c),
             Unary::PowScalar(c) => (13, c),
+            Unary::Sin => (14, 0.0),
+            Unary::Cos => (15, 0.0),
+            Unary::Erf => (16, 0.0),
+            Unary::Floor => (17, 0.0),
+            Unary::Erfc => (18, 0.0),
         };
         let mut p = params([len, code]);
         p[2] = c.to_bits();
@@ -470,6 +487,10 @@ impl Backend for Native {
             Binary::Eq => 4,
             Binary::Lt => 5,
             Binary::Le => 6,
+            Binary::Max => 7,
+            Binary::Min => 8,
+            Binary::Pow => 9,
+            Binary::Keep => 10,
         };
         let len = shape.iter().product();
         let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
@@ -491,7 +512,7 @@ impl Backend for Native {
             let len = outer * parts * inner;
             let p = params([
                 len,
-                (op == Reduce::Max) as usize,
+                op as usize,
                 n,
                 inner,
                 parts,
@@ -581,14 +602,33 @@ impl Backend for Native {
         )
     }
 
-    fn fold(&self, a: &Buf, w: Windows) -> Buf {
-        let len = w.n * w.c * w.h * w.w;
-        self.run(
-            FOLD,
-            &[raw(a)],
-            params([len, w.c, w.h, w.w, w.kh, w.kw, w.stride, w.lh(), w.lw()]),
-            len,
-        )
+    fn custom(&self, k: &Kernel, inputs: &[&Buf], values: &[u32], out_words: usize) -> Option<Buf> {
+        let index = {
+            let mut loaded = self.0.custom.lock().unwrap();
+            match loaded.get(&k.name) {
+                Some(&i) => i,
+                None => {
+                    let i = self.check(&format!("kernel {}", k.name), self.0.driver.load(k));
+                    loaded.insert(k.name.clone(), i);
+                    i
+                }
+            }
+        }?;
+        assert!(values.len() < 48, "kernel {} has more than 47 parameters", k.name);
+        let mut p = params([out_words]);
+        p[1..=values.len()].copy_from_slice(values);
+        let mems: Vec<u64> = inputs.iter().map(|b| raw(b)).collect();
+        Some(self.run(index, &mems, p, out_words))
+    }
+
+    fn fold(&self, a: &Buf, f: Fold) -> Buf {
+        let len = f.len();
+        let mut values = vec![len, f.c];
+        for v in [f.size, f.kernel, f.stride, f.dilation, f.windows()] {
+            values.extend(v);
+        }
+        let p: [usize; 17] = values.try_into().unwrap();
+        self.run(FOLD, &[raw(a)], params(p), len)
     }
 
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {

@@ -122,6 +122,8 @@ struct OpenCl {
     group: usize,
     unified: bool,
     context: Handle,
+    device: Handle,
+    side: usize,
     queue: Handle,
     state: Mutex<Queue>,
 }
@@ -164,36 +166,7 @@ pub fn opencl(index: usize) -> Result<Native> {
         check("clCreateContext", status)?;
         let queue = (cl.queue)(context, device, 0, &mut status);
         check("clCreateCommandQueue", status)?;
-        let program = (cl.program)(
-            context,
-            1,
-            &SOURCE.as_ptr().cast(),
-            &SOURCE.len(),
-            &mut status,
-        );
-        check("clCreateProgramWithSource", status)?;
-        let options = CString::new(format!(
-            "-cl-std=CL1.2 -DGROUP={} -DSIDE={side}",
-            side * side
-        ))
-        .unwrap();
-        if (cl.build)(program, 1, &device, options.as_ptr(), null, null) != 0 {
-            let mut len = 0;
-            (cl.build_info)(program, device, BUILD_LOG, 0, null, &mut len);
-            let mut log = vec![0u8; len];
-            (cl.build_info)(
-                program,
-                device,
-                BUILD_LOG,
-                len,
-                log.as_mut_ptr().cast(),
-                null.cast(),
-            );
-            return Err(Error::Device(format!(
-                "kernel compilation failed: {}",
-                String::from_utf8_lossy(&log)
-            )));
-        }
+        let program = build(cl, context, device, side, SOURCE)?;
         let mut kernels = Vec::new();
         for k in KERNELS {
             let symbol = CString::new(k).unwrap();
@@ -211,9 +184,34 @@ pub fn opencl(index: usize) -> Result<Native> {
             group: side * side,
             unified: unified != 0,
             context,
+            device,
+            side,
             queue,
             state,
         })))
+    }
+}
+
+/// Compiles a program for one device.
+fn build(cl: &Cl, context: Handle, device: Handle, side: usize, source: &str) -> Result<Handle> {
+    let null: Handle = std::ptr::null_mut();
+    let mut status = 0;
+    // SAFETY: valid handles; the source pointer and length describe one string.
+    unsafe {
+        let program = (cl.program)(context, 1, &source.as_ptr().cast(), &source.len(), &mut status);
+        check("clCreateProgramWithSource", status)?;
+        let options = CString::new(format!("-cl-std=CL1.2 -DGROUP={} -DSIDE={side}", side * side)).unwrap();
+        if (cl.build)(program, 1, &device, options.as_ptr(), null, null) != 0 {
+            let mut len = 0;
+            (cl.build_info)(program, device, BUILD_LOG, 0, null, &mut len);
+            let mut log = vec![0u8; len];
+            (cl.build_info)(program, device, BUILD_LOG, len, log.as_mut_ptr().cast(), null.cast());
+            return Err(Error::Device(format!(
+                "kernel compilation failed: {}",
+                String::from_utf8_lossy(&log)
+            )));
+        }
+        Ok(program)
     }
 }
 
@@ -226,6 +224,18 @@ impl Driver for OpenCl {
     }
     fn slow_memory(&self) -> bool {
         self.unified
+    }
+    fn load(&self, k: &Kernel) -> Result<Option<usize>> {
+        let Some(c) = &k.c else { return Ok(None) };
+        let program = build(self.cl, self.context, self.device, self.side, &custom_source(c))?;
+        let symbol = CString::new(k.name.as_str()).map_err(|e| Error::Device(e.to_string()))?;
+        let mut status = 0;
+        // SAFETY: a program built above.
+        let kernel = unsafe { (self.cl.kernel)(program, symbol.as_ptr(), &mut status) };
+        check(&k.name, status)?;
+        let mut state = self.state.lock().unwrap();
+        state.kernels.push(kernel);
+        Ok(Some(state.kernels.len() - 1))
     }
     fn alloc(&self, bytes: usize) -> Result<u64> {
         let mut status = 0;

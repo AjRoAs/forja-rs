@@ -52,6 +52,13 @@ pub enum Unary {
     MulScalar(f32),
     /// x^c for x >= 0.
     PowScalar(f32),
+    Sin,
+    Cos,
+    /// The error function, to about 1e-7.
+    Erf,
+    /// `1 - erf(x)`, with full relative precision where it is small.
+    Erfc,
+    Floor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,12 +71,21 @@ pub enum Binary {
     Eq,
     Lt,
     Le,
+    Max,
+    Min,
+    /// `x^y` as C's `powf`: a negative base needs a whole exponent. Not on integers.
+    Pow,
+    /// `x` where `y` is not 0, else 0, also when `x` is infinite or NaN: what selecting by a mask
+    /// is built on.
+    Keep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reduce {
     Sum,
     Max,
+    Min,
+    Prod,
 }
 
 /// A strided window over a buffer: element `i` is at `offset + sum(i[d] * strides[d])`.
@@ -118,6 +134,85 @@ impl Windows {
     }
     pub fn lw(&self) -> usize {
         (self.w - self.kw) / self.stride + 1
+    }
+}
+
+/// Sliding windows over the spatial axes of `[n, c, d0, d1, d2]`. Fewer spatial axes are leading
+/// ones of size 1. Window `l` starts at `l * stride` and takes every `dilation`-th element. The
+/// unfolded layout is `[n, l0, l1, l2, c, k0, k1, k2]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fold {
+    pub n: usize,
+    pub c: usize,
+    pub size: [usize; 3],
+    pub kernel: [usize; 3],
+    pub stride: [usize; 3],
+    pub dilation: [usize; 3],
+}
+
+impl Fold {
+    /// Windows along each axis.
+    pub fn windows(&self) -> [usize; 3] {
+        std::array::from_fn(|d| {
+            let span = self.dilation[d] * (self.kernel[d] - 1) + 1;
+            (self.size[d] - span) / self.stride[d] + 1
+        })
+    }
+    /// Elements of the unfolded buffer.
+    pub fn unfolded_len(&self) -> usize {
+        let [l0, l1, l2] = self.windows();
+        let [k0, k1, k2] = self.kernel;
+        self.n * l0 * l1 * l2 * self.c * k0 * k1 * k2
+    }
+    /// Elements of the image.
+    pub fn len(&self) -> usize {
+        self.n * self.c * self.size.iter().product::<usize>()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// A CPU kernel: input buffers and parameters to the output, all as 32-bit words.
+pub type CpuKernel = Arc<dyn Fn(&[&[u32]], &[u32], &mut [u32]) + Send + Sync>;
+
+/// A WGSL kernel for the `gpu` backend. `body` runs once per output element `i` and writes `o[i]`;
+/// it reads the inputs `a`, `b`, `c`... and its parameters with `param(k)`. `functions` holds any
+/// helpers it calls. The types are WGSL ones: `f32`, `i32` or `u32`.
+#[derive(Clone, Debug)]
+pub struct Wgsl {
+    pub output: String,
+    pub inputs: Vec<String>,
+    pub body: String,
+    pub functions: String,
+}
+
+/// A kernel from outside forja, in the forms that backends run; a backend without its form
+/// returns `None` from [`Backend::custom`]. Every form computes one 32-bit output word per work
+/// item. `name` identifies the compiled kernel, so two different kernels need two names.
+///
+/// `c` is a function named `name` in the C dialect of `native/kernels.c`, whose macros it may
+/// use: `KERNEL name(GLOBAL float* o, GLOBAL const float* a, Params p) { ITEM; o[i] = ...; }`,
+/// with `PARAM(k)` for parameter `k`. HIP and OpenCL compile it when first used. CUDA runs `ptx`,
+/// or compiles `c` when NVRTC is found (`FORJA_NVRTC_LIB`).
+#[derive(Clone, Default)]
+pub struct Kernel {
+    pub name: String,
+    pub cpu: Option<CpuKernel>,
+    pub wgsl: Option<Wgsl>,
+    pub c: Option<String>,
+    pub ptx: Option<String>,
+}
+
+impl std::fmt::Debug for Kernel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Kernel")
+            .field("name", &self.name)
+            .field("cpu", &self.cpu.is_some())
+            .field("wgsl", &self.wgsl.is_some())
+            .field("c", &self.c.is_some())
+            .field("ptx", &self.ptx.is_some())
+            .finish()
     }
 }
 
@@ -179,8 +274,8 @@ pub trait Backend: Send + Sync {
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf;
     /// Adjoint of [`Backend::select`]: adds row `i` of `a` to row `idx[i]` of a `[rows, width]` zero matrix.
     fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf;
-    /// Adjoint of the sliding-window view: sums overlapping windows back into `[n, c, h, w]`.
-    fn fold(&self, a: &Buf, w: Windows) -> Buf;
+    /// Adjoint of the sliding-window view: sums overlapping windows back into the image.
+    fn fold(&self, a: &Buf, f: Fold) -> Buf;
 
     /// `A W^T` for `A` of `m x k` in `F32` and `W` of `n x k` stored as `ty`: `F16`, `BF16` or a
     /// quantized type, whose rows are whole blocks. `None` makes the caller widen `W` first.
@@ -220,6 +315,11 @@ pub trait Backend: Send + Sync {
     /// Gradient of [`Backend::max_pool2d`] from its input `x`, its output `y` and the gradient
     /// `g` of the output. Elements tied for the maximum share the gradient evenly.
     fn max_pool2d_grad(&self, _x: &Buf, _y: &Buf, _g: &Buf, _w: Windows) -> Option<Buf> {
+        None
+    }
+    /// Runs a [`Kernel`] from outside forja over a new buffer of `out_words` words, one work item
+    /// per word. `None` when the kernel has no form for this backend.
+    fn custom(&self, _k: &Kernel, _inputs: &[&Buf], _params: &[u32], _out_words: usize) -> Option<Buf> {
         None
     }
 }

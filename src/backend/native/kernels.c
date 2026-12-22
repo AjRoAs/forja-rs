@@ -49,6 +49,11 @@ FN float gelu_tanh(float x) { return F(tanh)(A * (x + B * x * x * x)); }
     STEP(off, i_, set, 3) STEP(off, i_, set, 2) STEP(off, i_, set, 1) STEP(off, i_, set, 0) \
 }
 
+// Custom kernels read their own parameters after the length.
+#define PARAM(k) p.v[1 + (k)]
+
+// ---- end of the prelude that custom kernels share ----
+
 // v: len, op, constant
 KERNEL unary(GLOBAL float* o, GLOBAL const float* a, Params p) {
     ITEM;
@@ -71,6 +76,11 @@ KERNEL unary(GLOBAL float* o, GLOBAL const float* a, Params p) {
         case 11: y = x + c; break;
         case 12: y = x * c; break;
         case 13: y = F(pow)(x, c); break;
+        case 14: y = F(sin)(x); break;
+        case 15: y = F(cos)(x); break;
+        case 16: y = F(erf)(x); break;
+        case 17: y = F(floor)(x); break;
+        case 18: y = F(erfc)(x); break;
     }
     o[i] = y;
 }
@@ -94,6 +104,10 @@ KERNEL binary(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Par
         case 4: o[i] = x == y ? 1.0f : 0.0f; break;
         case 5: o[i] = x < y ? 1.0f : 0.0f; break;
         case 6: o[i] = x <= y ? 1.0f : 0.0f; break;
+        case 7: o[i] = F(fmax)(x, y); break;
+        case 8: o[i] = F(fmin)(x, y); break;
+        case 9: o[i] = F(pow)(x, y); break;
+        case 10: o[i] = y != 0.0f ? x : 0.0f; break;
     }
 }
 
@@ -115,6 +129,9 @@ KERNEL binary_int(GLOBAL idx* o, GLOBAL const idx* a, GLOBAL const idx* b, Param
         case 4: o[i] = x == y; break;
         case 5: o[i] = (int)x < (int)y; break;
         case 6: o[i] = (int)x <= (int)y; break;
+        case 7: o[i] = (int)x > (int)y ? x : y; break;
+        case 8: o[i] = (int)x < (int)y ? x : y; break;
+        case 10: o[i] = y ? x : 0; break;
     }
 }
 
@@ -127,7 +144,12 @@ KERNEL reduce(GLOBAL float* o, GLOBAL const float* a, Params p) {
     float acc = a[(row * n + first) * inner + col];
     for (idx j = first + 1; j < last; j++) {
         float v = a[(row * n + j) * inner + col];
-        acc = p.v[1] ? (v > acc ? v : acc) : acc + v;
+        switch (p.v[1]) {
+            case 0: acc += v; break;
+            case 1: acc = v > acc ? v : acc; break;
+            case 2: acc = v < acc ? v : acc; break;
+            case 3: acc *= v; break;
+        }
     }
     o[i] = acc;
 }
@@ -140,7 +162,12 @@ KERNEL reduce_int(GLOBAL idx* o, GLOBAL const idx* a, Params p) {
     idx acc = a[(row * n + first) * inner + col];
     for (idx j = first + 1; j < last; j++) {
         idx v = a[(row * n + j) * inner + col];
-        acc = p.v[1] ? ((int)v > (int)acc ? v : acc) : acc + v;
+        switch (p.v[1]) {
+            case 0: acc += v; break;
+            case 1: acc = (int)v > (int)acc ? v : acc; break;
+            case 2: acc = (int)v < (int)acc ? v : acc; break;
+            case 3: acc *= v; break;
+        }
     }
     o[i] = acc;
 }
@@ -391,12 +418,16 @@ KERNEL softmax_rows(GLOBAL float* o, GLOBAL const float* a, Params p) {
     idx n = p.v[0], t = LOCAL_ID;
     a += GROUP_ID * n;
     o += GROUP_ID * n;
-    float m = NEG_INF, s = 0.0f;
+    float m = NEG_INF, s = 0.0f, ties = 0.0f;
     for (idx j = t; j < n; j += GROUP) m = a[j] > m ? a[j] : m;
     m = group_reduce(r, m, 1);
-    for (idx j = t; j < n; j += GROUP) s += F(exp)(a[j] - m);
+    // The maxima count apart, so that log1p keeps the digits of the small terms.
+    for (idx j = t; j < n; j += GROUP) {
+        if (a[j] == m) ties += 1.0f; else s += F(exp)(a[j] - m);
+    }
     s = group_reduce(r, s, 0);
-    float shift = p.v[1] ? m + F(log)(s) : m, scale = 1.0f / s;
+    ties = group_reduce(r, ties, 0);
+    float shift = p.v[1] ? m + F(log1p)(s + (ties - 1.0f)) : m, scale = 1.0f / (s + ties);
     for (idx j = t; j < n; j += GROUP) o[j] = p.v[1] ? a[j] - shift : F(exp)(a[j] - shift) * scale;
 }
 
@@ -408,10 +439,12 @@ KERNEL softmax_cols(GLOBAL float* o, GLOBAL const float* a, Params p) {
     idx at = i / inner * n * inner + i % inner;
     a += at;
     o += at;
-    float m = NEG_INF, s = 0.0f;
+    float m = NEG_INF, s = 0.0f, ties = 0.0f;
     for (idx j = 0; j < n; j++) m = a[j * inner] > m ? a[j * inner] : m;
-    for (idx j = 0; j < n; j++) s += F(exp)(a[j * inner] - m);
-    float shift = p.v[3] ? m + F(log)(s) : m, scale = 1.0f / s;
+    for (idx j = 0; j < n; j++) {
+        if (a[j * inner] == m) ties += 1.0f; else s += F(exp)(a[j * inner] - m);
+    }
+    float shift = p.v[3] ? m + F(log1p)(s + (ties - 1.0f)) : m, scale = 1.0f / (s + ties);
     for (idx j = 0; j < n; j++)
         o[j * inner] = p.v[3] ? a[j * inner] - shift : F(exp)(a[j * inner] - shift) * scale;
 }
@@ -431,18 +464,28 @@ KERNEL select_add(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* t, P
     o[i] = acc;
 }
 
-// v: len, c, h, w, kh, kw, stride, lh, lw
+// v: len, c, then for each of the 3 axes size (2..5), kernel (5..8), stride (8..11), dilation
+// (11..14) and windows (14..17). A kernel position lands on an element when the element minus
+// it is a whole number of strides from the start of a window.
 KERNEL fold(GLOBAL float* o, GLOBAL const float* a, Params p) {
     ITEM;
-    idx c = p.v[1], h = p.v[2], w = p.v[3], kh = p.v[4], kw = p.v[5], s = p.v[6], lh = p.v[7], lw = p.v[8];
-    idx x = i % w, y = (i / w) % h, ch = (i / w / h) % c, img = i / w / h / c;
+    idx c = p.v[1];
+    idx z = i % p.v[4], x = i / p.v[4] % p.v[3], y = i / p.v[4] / p.v[3] % p.v[2];
+    idx ch = i / p.v[4] / p.v[3] / p.v[2] % c, img = i / p.v[4] / p.v[3] / p.v[2] / c;
+    idx k0 = p.v[5], k1 = p.v[6], k2 = p.v[7], kk = k0 * k1 * k2;
     float acc = 0.0f;
-    for (idx u = 0; u < kh && u <= y; u++) {
-        if ((y - u) % s != 0 || (y - u) / s >= lh) continue;
-        for (idx v = 0; v < kw && v <= x; v++) {
-            if ((x - v) % s != 0 || (x - v) / s >= lw) continue;
-            idx win = (img * lh + (y - u) / s) * lw + (x - v) / s;
-            acc += a[((win * c + ch) * kh + u) * kw + v];
+    for (idx u = 0; u < k0 && u * p.v[11] <= y; u++) {
+        idx dy = y - u * p.v[11];
+        if (dy % p.v[8] != 0 || dy / p.v[8] >= p.v[14]) continue;
+        for (idx v = 0; v < k1 && v * p.v[12] <= x; v++) {
+            idx dx = x - v * p.v[12];
+            if (dx % p.v[9] != 0 || dx / p.v[9] >= p.v[15]) continue;
+            for (idx t = 0; t < k2 && t * p.v[13] <= z; t++) {
+                idx dz = z - t * p.v[13];
+                if (dz % p.v[10] != 0 || dz / p.v[10] >= p.v[16]) continue;
+                idx win = ((img * p.v[14] + dy / p.v[8]) * p.v[15] + dx / p.v[9]) * p.v[16] + dz / p.v[10];
+                acc += a[(win * c + ch) * kk + (u * k1 + v) * k2 + t];
+            }
         }
     }
     o[i] = acc;

@@ -62,6 +62,12 @@ struct Gpu {
     integrated: bool,
     current: Current,
     kernels: Vec<*mut c_void>,
+    /// Kernels from outside forja, numbered after [`KERNELS`].
+    custom: Mutex<Vec<*mut c_void>>,
+    /// HIP's compiler, kept for those kernels.
+    rtc: Option<Rtc>,
+    /// CUDA compute capability as `major * 10 + minor`, 0 on HIP.
+    capability: c_int,
 }
 
 // SAFETY: contexts and functions may be used from any thread once made current there.
@@ -194,6 +200,7 @@ pub fn cuda(index: usize) -> Result<Native> {
         (name, index),
         Current::Cuda { set, context },
         ptx.as_bytes_with_nul(),
+        None,
     )
 }
 
@@ -214,8 +221,17 @@ pub fn hip(index: usize) -> Result<Native> {
         device: index as c_int,
     };
     current.make()?;
-    let code = hip_rtc(lib)?.compile(&[HIP_BOUND])?;
-    Gpu::open(f, "HIP", (name, index), current, &code)
+    let rtc = hip_rtc(lib)?;
+    let code = rtc.compile(&[HIP_BOUND])?;
+    Gpu::open(f, "HIP", (name, index), current, &code, Some(rtc))
+}
+
+/// NVRTC, which only kernels from outside forja need: forja's own come as PTX.
+fn nvrtc() -> Result<Rtc> {
+    let names = ["libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so", "nvrtc64_130_0.dll", "nvrtc64_120_0.dll"].map(PathBuf::from);
+    let lib = dynlib::open("NVRTC", &names)?;
+    let RtcCuda { create, compile, log_size, log, code_size, code } = RtcCuda::load(lib)?;
+    Ok(Rtc { create, compile, log_size, log, code_size, code })
 }
 
 /// Up to ROCm 6 hipRTC is also inside the HIP library; since 7 only in its own.
@@ -255,6 +271,7 @@ impl Gpu {
         (name, index): (String, usize),
         current: Current,
         code: &[u8],
+        rtc: Option<Rtc>,
     ) -> Result<Native> {
         current.make()?;
         let mut integrated = 0;
@@ -262,6 +279,15 @@ impl Gpu {
         let attribute = if api == "CUDA" { 18 } else { 16 };
         // SAFETY: a valid out pointer.
         unsafe { (f.attribute)(&mut integrated, attribute, index as c_int) };
+        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR and _MINOR, for kernels compiled here.
+        let (mut major, mut minor) = (0, 0);
+        if api == "CUDA" {
+            // SAFETY: valid out pointers.
+            unsafe {
+                (f.attribute)(&mut major, 75, index as c_int);
+                (f.attribute)(&mut minor, 76, index as c_int);
+            }
+        }
         let mut kernels = Vec::new();
         // SAFETY: `code` is a complete module, NUL-terminated when it is PTX.
         unsafe {
@@ -283,13 +309,59 @@ impl Gpu {
             integrated: integrated != 0,
             current,
             kernels,
+            custom: Mutex::new(Vec::new()),
+            rtc,
+            capability: major * 10 + minor,
         })))
+    }
+
+    /// Loads one function from a module: PTX (NUL-terminated) or a HIP code object.
+    fn load_function(&self, code: &[u8], name: &str) -> Result<*mut c_void> {
+        self.current.make()?;
+        let (mut module, mut function) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let symbol = CString::new(name).map_err(|e| Error::Device(e.to_string()))?;
+        // SAFETY: `code` is a complete module; modules stay loaded for the life of the device.
+        unsafe {
+            check("loading a kernel", (self.f.load)(&mut module, code.as_ptr().cast()))?;
+            check(name, (self.f.function)(&mut function, module, symbol.as_ptr()))?;
+        }
+        Ok(function)
     }
 }
 
 impl Driver for Gpu {
     fn name(&self) -> String {
         format!("{} ({})", self.name, self.api)
+    }
+    fn load(&self, k: &Kernel) -> Result<Option<usize>> {
+        let code = match (self.api, &k.ptx, &k.c) {
+            ("CUDA", Some(ptx), _) => [ptx.as_bytes(), &[0]].concat(),
+            ("CUDA", None, Some(c)) => {
+                let Ok(rtc) = nvrtc() else { return Ok(None) };
+                // The device's own target, or an older one this NVRTC knows: PTX runs on newer
+                // GPUs, and NVRTC releases drop old targets as they add new ones.
+                let source = custom_source(c);
+                let mut targets = vec![self.capability, 75, 50];
+                targets.dedup();
+                let mut result = Err(Error::Device("no target".into()));
+                for t in targets {
+                    result = rtc.compile_source(&source, &[&format!("--gpu-architecture=compute_{t}")]);
+                    if result.is_ok() {
+                        break;
+                    }
+                }
+                result?
+            }
+            (_, _, Some(c)) => {
+                let rtc = self.rtc.as_ref().expect("HIP keeps its compiler");
+                rtc.compile_source(&custom_source(c), &[HIP_BOUND])?
+            }
+            _ => return Ok(None),
+        };
+        let function = self.load_function(&code, &k.name)?;
+        let mut custom = self.custom.lock().unwrap();
+        custom.push(function);
+        Ok(Some(KERNELS.len() + custom.len() - 1))
     }
     fn group(&self) -> usize {
         GROUP
@@ -333,10 +405,14 @@ impl Driver for Gpu {
             .collect();
         args.push(params as *const Params as *mut c_void);
         let null = std::ptr::null_mut();
+        let function = match self.kernels.get(kernel) {
+            Some(&k) => k,
+            None => self.custom.lock().unwrap()[kernel - KERNELS.len()],
+        };
         // SAFETY: arguments match the kernel; the driver copies them before returning.
         check("launch", unsafe {
             (self.f.launch)(
-                self.kernels[kernel],
+                function,
                 groups,
                 1,
                 1,
@@ -365,9 +441,22 @@ api!(Rtc {
     code = "hiprtcGetCode": unsafe extern "C" fn(Program, *mut c_char) -> Status,
 });
 
+api!(RtcCuda {
+    create = "nvrtcCreateProgram": unsafe extern "C" fn(*mut Program, *const c_char, *const c_char, c_int, Strings, Strings) -> Status,
+    compile = "nvrtcCompileProgram": unsafe extern "C" fn(Program, c_int, Strings) -> Status,
+    log_size = "nvrtcGetProgramLogSize": unsafe extern "C" fn(Program, *mut usize) -> Status,
+    log = "nvrtcGetProgramLog": unsafe extern "C" fn(Program, *mut c_char) -> Status,
+    code_size = "nvrtcGetPTXSize": unsafe extern "C" fn(Program, *mut usize) -> Status,
+    code = "nvrtcGetPTX": unsafe extern "C" fn(Program, *mut c_char) -> Status,
+});
+
 impl Rtc {
     fn compile(&self, extra: &[&str]) -> Result<Vec<u8>> {
-        let source = CString::new(SOURCE).unwrap();
+        self.compile_source(SOURCE, extra)
+    }
+
+    fn compile_source(&self, source: &str, extra: &[&str]) -> Result<Vec<u8>> {
+        let source = CString::new(source).map_err(|e| Error::Device(e.to_string()))?;
         let options = ["-DGROUP=256", "-DSIDE=16"]
             .iter()
             .chain(extra)
@@ -412,39 +501,13 @@ impl Rtc {
 mod tests {
     use super::*;
 
-    // NVRTC, needed only to rebuild the PTX.
-    api!(RtcCuda {
-        create = "nvrtcCreateProgram": unsafe extern "C" fn(*mut Program, *const c_char, *const c_char, c_int, Strings, Strings) -> Status,
-        compile = "nvrtcCompileProgram": unsafe extern "C" fn(Program, c_int, Strings) -> Status,
-        log_size = "nvrtcGetProgramLogSize": unsafe extern "C" fn(Program, *mut usize) -> Status,
-        log = "nvrtcGetProgramLog": unsafe extern "C" fn(Program, *mut c_char) -> Status,
-        code_size = "nvrtcGetPTXSize": unsafe extern "C" fn(Program, *mut usize) -> Status,
-        code = "nvrtcGetPTX": unsafe extern "C" fn(Program, *mut c_char) -> Status,
-    });
-
     /// Rebuilds the embedded PTX after a change in kernels.c:
     /// `FORJA_NVRTC_LIB=/path/libnvrtc.so.12 cargo test build_ptx -- --ignored`.
     /// NVRTC 12 still targets Maxwell (compute_50); newer releases drop old GPUs.
     #[test]
     #[ignore = "writes assets/cuda/kernels.ptx; needs NVRTC"]
     fn build_ptx() {
-        let lib = dynlib::open("NVRTC", &[]).unwrap();
-        let RtcCuda {
-            create,
-            compile,
-            log_size,
-            log,
-            code_size,
-            code,
-        } = RtcCuda::load(lib).unwrap();
-        let rtc = Rtc {
-            create,
-            compile,
-            log_size,
-            log,
-            code_size,
-            code,
-        };
+        let rtc = nvrtc().unwrap();
         let ptx = rtc.compile(&["--gpu-architecture=compute_50"]).unwrap();
         let text = format!(
             "// kernels.c {:016x}\n{}",

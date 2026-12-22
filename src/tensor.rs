@@ -1,5 +1,24 @@
-use crate::backend::{Binary, Buf, Conv, MatMul, Reduce, Unary, View, Windows};
+use crate::backend::{Binary, Buf, Conv, Fold, MatMul, Reduce, Unary, View, Windows};
 use crate::{DType, Device, Rng, quant};
+
+// Operations by topic, in files of their own.
+#[path = "tensor/conv.rs"]
+mod conv;
+#[path = "tensor/custom.rs"]
+pub mod custom;
+#[path = "tensor/index.rs"]
+mod index;
+#[path = "tensor/math.rs"]
+mod math;
+#[path = "tensor/norm.rs"]
+mod norm;
+#[path = "tensor/resize.rs"]
+mod resize;
+#[path = "tensor/signal.rs"]
+mod signal;
+
+pub use conv::{ConvOptions, PoolOptions};
+pub use resize::{Coordinates, Interpolation, Nearest, Resize};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -744,6 +763,11 @@ impl Tensor {
     }
 
     pub fn cat(parts: &[&Tensor], axis: isize) -> Tensor {
+        if parts.len() > 2 {
+            // In halves: padding every part to the full size would cost parts x size.
+            let (a, b) = parts.split_at(parts.len() / 2);
+            return Tensor::cat(&[&Tensor::cat(a, axis), &Tensor::cat(b, axis)], axis);
+        }
         let d = parts[0].axis(axis);
         let same = parts.iter().all(|p| p.dtype() == parts[0].dtype());
         let dtype = if same && !parts[0].dtype().is_quantized() {
@@ -785,6 +809,9 @@ impl Tensor {
         let (outer, n, inner) = self.split_at_axis(d);
         let mut shape = self.0.shape.clone();
         shape[d] = 1;
+        if n == 0 {
+            return Tensor::zeros(&shape, self.device()).to_dtype(self.dtype());
+        }
         let buf = self
             .device()
             .0
@@ -1012,36 +1039,8 @@ impl Tensor {
 
     /// Sliding windows of `[n, c, h, w]` as `[n, lh, lw, c, kh, kw]`.
     fn windows(&self, kh: usize, kw: usize, stride: usize) -> Tensor {
-        let &[n, c, h, w] = self.shape() else {
-            panic!("expected [n, c, h, w], got {:?}", self.shape())
-        };
-        assert!(
-            stride > 0 && kh <= h && kw <= w,
-            "{kh}x{kw} window, stride {stride}, on {:?}",
-            self.shape()
-        );
-        let win = Windows {
-            n,
-            c,
-            h,
-            w,
-            kh,
-            kw,
-            stride,
-        };
-        let view = View {
-            offset: 0,
-            sizes: vec![n, win.lh(), win.lw(), c, kh, kw],
-            strides: vec![c * h * w, stride * w, stride, h * w, w, 1],
-        };
-        self.gather(view, move |x, g| {
-            Tensor::leaf(
-                g.device(),
-                g.device().0.fold(&g.0.buf, win),
-                x.shape().to_vec(),
-                false,
-            )
-        })
+        assert_eq!(self.rank(), 4, "expected [n, c, h, w], got {:?}", self.shape());
+        self.windows_nd(&[kh, kw], &[stride, stride], &[1, 1])
     }
 
     /// 2-D cross-correlation of `[n, c, h, w]` with a `[out, c, kh, kw]` kernel.
@@ -1112,17 +1111,17 @@ impl Tensor {
                         return leaf(b, &x[0]);
                     }
                     let cols = rows().mm(&x[1].reshape(&[out, k]), false, false);
-                    let win = Windows {
+                    let (ph, pw) = (h + 2 * padding, w + 2 * padding);
+                    let fold = Fold {
                         n,
                         c,
-                        h: h + 2 * padding,
-                        w: w + 2 * padding,
-                        kh,
-                        kw,
-                        stride,
+                        size: [1, ph, pw],
+                        kernel: [1, kh, kw],
+                        stride: [1, stride, stride],
+                        dilation: [1, 1, 1],
                     };
-                    let buf = g.device().0.fold(&cols.0.buf, win);
-                    let gx = Tensor::leaf(g.device(), buf, vec![n, c, win.h, win.w], false);
+                    let buf = g.device().0.fold(&cols.0.buf, fold);
+                    let gx = Tensor::leaf(g.device(), buf, vec![n, c, ph, pw], false);
                     if padding > 0 {
                         gx.narrow(2, padding, h).narrow(3, padding, w)
                     } else {
@@ -1194,11 +1193,8 @@ impl Tensor {
         if self.dtype() != DType::F32 {
             return self.as_float(|x| x.log_softmax(axis));
         }
-        self.fused_softmax(axis, true).unwrap_or_else(|| {
-            // The shift cancels out, so it needs no gradient.
-            let x = self - &self.detach().max_axis(axis);
-            &x - &x.exp().sum_axis(axis).ln()
-        })
+        self.fused_softmax(axis, true)
+            .unwrap_or_else(|| self - &self.logsumexp_axis(axis))
     }
     pub fn softmax(&self, axis: isize) -> Tensor {
         if self.dtype() != DType::F32 {

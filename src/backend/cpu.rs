@@ -263,6 +263,12 @@ fn max(x: &[f32]) -> f32 {
         .fold(f32::NEG_INFINITY, f32::max)
 }
 
+/// `ln(sum)` from the sum of the terms below the maximum and the count of maxima: the 1 of each
+/// maximum is left out of the sum, so that small terms keep their digits in `ln_1p`.
+fn log_sum(rest: f32, ties: f32) -> f32 {
+    (rest + (ties - 1.0)).ln_1p()
+}
+
 /// Softmax over the middle axis of `[outer, n, inner]`, shifted by the maximum as usual.
 #[inline(always)]
 fn softmax(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool) {
@@ -270,23 +276,32 @@ fn softmax(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool) {
         for (x, out) in x.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
             let m = max(x);
             let mut lanes = [0.0f32; 16];
+            let mut tie_lanes = [0.0f32; 16];
             let (xs, x_tail) = x.as_chunks::<16>();
             let (os, o_tail) = out.as_chunks_mut::<16>();
             for (o, x) in os.iter_mut().zip(xs) {
                 for i in 0..16 {
                     o[i] = exp_neg(x[i] - m);
-                    lanes[i] += o[i];
+                    let tie = x[i] == m;
+                    lanes[i] += if tie { 0.0 } else { o[i] };
+                    tie_lanes[i] += tie as u8 as f32;
                 }
             }
-            let mut s: f32 = lanes.iter().sum();
+            let mut rest: f32 = lanes.iter().sum();
+            let mut ties: f32 = tie_lanes.iter().sum();
             for (o, &x) in o_tail.iter_mut().zip(x_tail) {
                 *o = exp_neg(x - m);
-                s += *o;
+                if x == m {
+                    ties += 1.0;
+                } else {
+                    rest += *o;
+                }
             }
             if log {
-                let l = s.ln();
+                let l = log_sum(rest, ties);
                 out.iter_mut().zip(x).for_each(|(o, &x)| *o = x - m - l);
             } else {
+                let s = rest + ties;
                 out.iter_mut().for_each(|o| *o /= s);
             }
         }
@@ -300,15 +315,17 @@ fn softmax(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool) {
                 *m = if v > *m { v } else { *m };
             }
         }
-        let mut s = vec![0.0f32; inner];
+        let (mut s, mut ties) = (vec![0.0f32; inner], vec![0.0f32; inner]);
         for (o, x) in out.chunks_exact_mut(inner).zip(x.chunks_exact(inner)) {
             for j in 0..inner {
                 o[j] = exp_neg(x[j] - m[j]);
-                s[j] += o[j];
+                let tie = x[j] == m[j];
+                s[j] += if tie { 0.0 } else { o[j] };
+                ties[j] += tie as u8 as f32;
             }
         }
-        if log {
-            s.iter_mut().for_each(|s| *s = s.ln());
+        for (s, &t) in s.iter_mut().zip(&ties) {
+            *s = if log { log_sum(*s, t) } else { *s + t };
         }
         for (o, x) in out.chunks_exact_mut(inner).zip(x.chunks_exact(inner)) {
             for j in 0..inner {
@@ -466,6 +483,56 @@ fn pool_windows(w: &Windows, mut f: impl FnMut(usize, usize)) {
     }
 }
 
+/// Taylor coefficients of `erf(x) / x` in powers of `x^2`, highest first, for `|x| < 0.5`.
+pub(crate) const ERF_SMALL: [f32; 7] = [
+    -1.0 / 75600.0 * std::f32::consts::FRAC_2_SQRT_PI,
+    1.0 / 9360.0 * std::f32::consts::FRAC_2_SQRT_PI,
+    -1.0 / 1320.0 * std::f32::consts::FRAC_2_SQRT_PI,
+    1.0 / 216.0 * std::f32::consts::FRAC_2_SQRT_PI,
+    -1.0 / 42.0 * std::f32::consts::FRAC_2_SQRT_PI,
+    1.0 / 10.0 * std::f32::consts::FRAC_2_SQRT_PI,
+    -1.0 / 3.0 * std::f32::consts::FRAC_2_SQRT_PI,
+];
+/// Chebyshev fit of `erfc` (Numerical Recipes' `erfcc`), relative error below 1.2e-7: with
+/// `t = 1 / (1 + z / 2)`, `erfc(z) = t exp(-z^2 + sum c[k] t^k)`, highest power first.
+pub(crate) const ERFC: [f32; 10] = [
+    0.170_872_77,
+    -0.822_152_23,
+    1.488_515_9,
+    -1.135_204,
+    0.278_868_07,
+    -0.186_288_06,
+    0.096_784_18,
+    0.374_091_96,
+    1.000_023_7,
+    -1.265_512_2,
+];
+
+/// The error function to about 1e-7: a Taylor series near 0, where relative precision matters,
+/// and `1 - erfc` beyond, so that `1 + erf(x)` for negative `x` (exact GELU) keeps its digits.
+/// GPU kernels without an `erf` of their own use the same formula.
+pub(crate) fn erf(x: f32) -> f32 {
+    let z = x.abs();
+    if z < 0.5 {
+        let x2 = x * x;
+        let s = ERF_SMALL.iter().fold(0.0, |s, &c| s * x2 + c);
+        // The series above starts at x^2; its constant term is 2 / sqrt(pi).
+        return x * (s * x2 + std::f32::consts::FRAC_2_SQRT_PI);
+    }
+    (1.0 - erfc_positive(z)).copysign(x)
+}
+
+fn erfc_positive(z: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let poly = ERFC.iter().fold(0.0, |s, &c| s * t + c);
+    t * (poly - z * z).exp()
+}
+
+/// `1 - erf(x)`, with the relative precision `1 - erf` loses for large `x`.
+pub(crate) fn erfc(x: f32) -> f32 {
+    if x >= 0.0 { erfc_positive(x) } else { 2.0 - erfc_positive(-x) }
+}
+
 pub(crate) fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + (GELU_A * (x + GELU_B * x * x * x)).tanh())
 }
@@ -545,6 +612,11 @@ impl Backend for Cpu {
             Unary::AddScalar(c) => map(a, |x| x + c),
             Unary::MulScalar(c) => map(a, |x| x * c),
             Unary::PowScalar(c) => map(a, |x| x.powf(c)),
+            Unary::Sin => map(a, f32::sin),
+            Unary::Cos => map(a, f32::cos),
+            Unary::Erf => map(a, erf),
+            Unary::Erfc => map(a, erfc),
+            Unary::Floor => map(a, f32::floor),
         })
     }
 
@@ -566,7 +638,10 @@ impl Backend for Cpu {
                 Binary::Eq => zip(a, b, shape, sa, sb, |x: i32, y| (x == y) as i32),
                 Binary::Lt => zip(a, b, shape, sa, sb, |x: i32, y| (x < y) as i32),
                 Binary::Le => zip(a, b, shape, sa, sb, |x: i32, y| (x <= y) as i32),
-                Binary::Div => unreachable!("integers divide as floats"),
+                Binary::Max => zip(a, b, shape, sa, sb, i32::max),
+                Binary::Min => zip(a, b, shape, sa, sb, i32::min),
+                Binary::Keep => zip(a, b, shape, sa, sb, |x: i32, y| if y != 0 { x } else { 0 }),
+                Binary::Div | Binary::Pow => unreachable!("integers {op:?} as floats"),
             };
         }
         let one = |yes: bool| if yes { 1.0 } else { 0.0 };
@@ -578,6 +653,10 @@ impl Backend for Cpu {
             Binary::Eq => zip(a, b, shape, sa, sb, |x: f32, y| one(x == y)),
             Binary::Lt => zip(a, b, shape, sa, sb, |x: f32, y| one(x < y)),
             Binary::Le => zip(a, b, shape, sa, sb, |x: f32, y| one(x <= y)),
+            Binary::Max => zip(a, b, shape, sa, sb, f32::max),
+            Binary::Min => zip(a, b, shape, sa, sb, f32::min),
+            Binary::Pow => zip(a, b, shape, sa, sb, f32::powf),
+            Binary::Keep => zip(a, b, shape, sa, sb, |x: f32, y| if y != 0.0 { x } else { 0.0 }),
         }
     }
 
@@ -586,6 +665,8 @@ impl Backend for Cpu {
             return match op {
                 Reduce::Sum => fold_i32(a, [outer, n, inner], 0, i32::wrapping_add),
                 Reduce::Max => fold_i32(a, [outer, n, inner], i32::MIN, i32::max),
+                Reduce::Min => fold_i32(a, [outer, n, inner], i32::MAX, i32::min),
+                Reduce::Prod => fold_i32(a, [outer, n, inner], 1, i32::wrapping_mul),
             };
         }
         let a = data(a);
@@ -597,6 +678,8 @@ impl Backend for Cpu {
                     *o = match op {
                         Reduce::Sum => sum(row),
                         Reduce::Max => row.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                        Reduce::Min => row.iter().copied().fold(f32::INFINITY, f32::min),
+                        Reduce::Prod => row.iter().product(),
                     };
                 }
                 return;
@@ -612,6 +695,8 @@ impl Backend for Cpu {
                     match op {
                         Reduce::Sum => line.iter_mut().zip(src).for_each(|(l, &v)| *l += v),
                         Reduce::Max => line.iter_mut().zip(src).for_each(|(l, &v)| *l = l.max(v)),
+                        Reduce::Min => line.iter_mut().zip(src).for_each(|(l, &v)| *l = l.min(v)),
+                        Reduce::Prod => line.iter_mut().zip(src).for_each(|(l, &v)| *l *= v),
                     }
                 }
             }
@@ -753,28 +838,44 @@ impl Backend for Cpu {
         buf(out)
     }
 
-    fn fold(&self, a: &Buf, w: Windows) -> Buf {
+    fn fold(&self, a: &Buf, f: Fold) -> Buf {
         let a = data(a);
-        let (lh, lw) = (w.lh(), w.lw());
-        let image = w.c * w.h * w.w;
-        let window = w.c * w.kh * w.kw;
-        let mut out = vec![0.0; w.n * image];
-        out.par_chunks_mut(image).enumerate().for_each(|(i, img)| {
-            for (l, win) in a[i * lh * lw * window..][..lh * lw * window]
-                .chunks(window)
-                .enumerate()
-            {
-                let (y0, x0) = (l / lw * w.stride, l % lw * w.stride);
-                for (r, line) in win.chunks(w.kw).enumerate() {
-                    let at = (r / w.kh * w.h + y0 + r % w.kh) * w.w + x0;
-                    img[at..at + w.kw]
-                        .iter_mut()
-                        .zip(line)
-                        .for_each(|(o, &x)| *o += x);
+        let [l0, l1, l2] = f.windows();
+        let [k0, k1, k2] = f.kernel;
+        let ([_, h, w], [s0, s1, s2], [d0, d1, d2]) = (f.size, f.stride, f.dilation);
+        let (plane, window) = (h * w * f.size[0], k0 * k1 * k2);
+        let mut out = vec![0.0; f.len()];
+        if out.is_empty() {
+            return buf(out);
+        }
+        // One task per channel of an image, so that writes never overlap.
+        out.par_chunks_mut(plane).enumerate().for_each(|(p, img)| {
+            let (n, ch) = (p / f.c, p % f.c);
+            for a0 in 0..l0 {
+                for a1 in 0..l1 {
+                    for a2 in 0..l2 {
+                        let win = ((n * l0 + a0) * l1 + a1) * l2 + a2;
+                        let src = &a[(win * f.c + ch) * window..][..window];
+                        for (r, row) in src.chunks_exact(k2).enumerate() {
+                            let (y, x) = (a0 * s0 + r / k1 * d0, a1 * s1 + r % k1 * d1);
+                            let base = (y * h + x) * w + a2 * s2;
+                            for (b, &v) in row.iter().enumerate() {
+                                img[base + b * d2] += v;
+                            }
+                        }
+                    }
                 }
             }
         });
         buf(out)
+    }
+
+    fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
+        let f = k.cpu.as_ref()?;
+        let inputs: Vec<&[u32]> = inputs.iter().map(|b| view::<u32>(b)).collect();
+        let mut out = vec![0u32; out_words];
+        f(&inputs, params, &mut out);
+        Some(buf(bytemuck::cast_vec(out)))
     }
 
     fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, mkn: [usize; 3]) -> Option<Buf> {

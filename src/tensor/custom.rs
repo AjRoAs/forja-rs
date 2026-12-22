@@ -1,0 +1,79 @@
+//! Operations from outside forja: kernels of a product's own, with gradients, found by name.
+//!
+//! Two pieces, usable apart:
+//!
+//! - [`Tensor::launch`] runs a [`Kernel`] on the device of its inputs: a Rust closure on the CPU,
+//!   WGSL on `gpu`, C on CUDA, HIP and OpenCL. It returns `None` on a device the kernel has no
+//!   form for, so the caller can fall back to forja's operations.
+//! - [`CustomOp`] is an operation with its own gradient. [`Tensor::custom`] records it in the
+//!   graph like any other, and [`register`] makes it available by name, for instance to a graph
+//!   importer that meets an operator forja lacks.
+
+use super::*;
+pub use crate::backend::{CpuKernel, Kernel, Wgsl};
+use std::sync::{OnceLock, RwLock};
+
+/// An operation defined outside forja.
+pub trait CustomOp: Send + Sync {
+    fn name(&self) -> &str;
+    /// The result; runs without recording a graph, so it may use any operation or kernel.
+    fn forward(&self, inputs: &[Tensor]) -> Tensor;
+    /// Gradients of the inputs from the gradient of the output. By default none.
+    fn backward(&self, inputs: &[Tensor], output: &Tensor, grad: &Tensor) -> Vec<Option<Tensor>> {
+        let _ = (output, grad);
+        vec![None; inputs.len()]
+    }
+}
+
+type Registry = RwLock<HashMap<String, Arc<dyn CustomOp>>>;
+
+fn registry() -> &'static Registry {
+    static OPS: OnceLock<Registry> = OnceLock::new();
+    OPS.get_or_init(Default::default)
+}
+
+/// Makes `op` available by its name, replacing any earlier one of that name.
+pub fn register(op: Arc<dyn CustomOp>) {
+    registry().write().unwrap().insert(op.name().to_string(), op);
+}
+
+/// The operation registered under `name`.
+pub fn lookup(name: &str) -> Option<Arc<dyn CustomOp>> {
+    registry().read().unwrap().get(name).cloned()
+}
+
+impl Tensor {
+    /// Runs `kernel` over a new tensor of `shape` and `dtype`, one work item per 32-bit word of
+    /// it, reading the inputs as they are stored. `None` if the kernel has no form for the
+    /// device. Not differentiable: wrap it in a [`CustomOp`] for that.
+    pub fn launch(kernel: &Kernel, inputs: &[&Tensor], params: &[u32], shape: &[usize], dtype: DType) -> Option<Tensor> {
+        let device = inputs.first().map_or_else(Device::cpu, |t| t.device().clone());
+        inputs.iter().for_each(|t| inputs[0].same_device(t));
+        let bufs: Vec<&Buf> = inputs.iter().map(|t| &t.0.buf).collect();
+        let words = dtype.words(numel(shape));
+        let buf = device.0.custom(kernel, &bufs, params, words)?;
+        Some(Tensor::typed_leaf(&device, buf, shape.to_vec(), dtype, false))
+    }
+
+    /// Applies `op` and records it for [`Tensor::backward`].
+    pub fn custom(op: Arc<dyn CustomOp>, inputs: &[&Tensor]) -> Tensor {
+        let owned: Vec<Tensor> = inputs.iter().map(|t| t.detach()).collect();
+        let y = no_grad(|| op.forward(&owned));
+        let (buf, shape, dtype) = (y.0.buf.clone(), y.shape().to_vec(), y.dtype());
+        let what = op.name().to_string();
+        Tensor::typed_op(buf, shape, dtype, inputs, move |x, y, g| {
+            let grads = op.backward(x, y, g);
+            assert_eq!(grads.len(), x.len(), "{what} returned {} gradients for {} inputs", grads.len(), x.len());
+            for (g, x) in grads.iter().zip(x) {
+                if let Some(g) = g {
+                    assert_eq!(g.shape(), x.shape(), "gradient of {what} has the wrong shape");
+                }
+            }
+            grads
+                .into_iter()
+                .zip(x)
+                .map(|(g, x)| g.map(|g| g.to_dtype(x.dtype())))
+                .collect()
+        })
+    }
+}

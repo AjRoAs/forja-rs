@@ -106,6 +106,32 @@ fn elementwise(out: &str, inputs: &[(&str, &str)], body: &str) -> String {
     )
 }
 
+/// WGSL has no `erf` or `erfc`: the formulas of [`cpu::erf`] and [`cpu::erfc`].
+fn erf_wgsl() -> String {
+    let horner = |c: &[f32], v: &str| {
+        c.iter()
+            .fold("0.0".to_string(), |acc, k| format!("({acc}) * {v} + {k:?}"))
+    };
+    format!(
+        "fn erfc_pos(z: f32) -> f32 {{ let t = 1.0 / (1.0 + 0.5 * z);\n\
+         return t * exp({} - z * z); }}\n\
+         fn erf(x: f32) -> f32 {{ let z = abs(x); if (z < 0.5) {{ let x2 = x * x;\n\
+         return x * (({}) * x2 + {:?}); }}\n\
+         return sign(x) * (1.0 - erfc_pos(z)); }}\n\
+         fn erfc(x: f32) -> f32 {{ if (x >= 0.0) {{ return erfc_pos(x); }} return 2.0 - erfc_pos(-x); }}",
+        horner(&cpu::ERFC, "t"),
+        horner(&cpu::ERF_SMALL, "x2"),
+        std::f32::consts::FRAC_2_SQRT_PI
+    )
+}
+
+/// C's `powf` for WGSL, whose `pow` is undefined for negative bases.
+const POW_FN: &str = "fn pw(x: f32, y: f32) -> f32 {\n\
+    if (x >= 0.0) { return select(pow(x, y), 1.0, y == 0.0); }\n\
+    if (y != floor(y)) { return bitcast<f32>(0x7fc00000u); }\n\
+    let r = pow(-x, y);\n\
+    return select(r, -r, floor(y * 0.5) * 2.0 != y);\n}\n";
+
 fn grid(len: usize) -> [u32; 3] {
     let groups = len.div_ceil(GROUP).max(1);
     let x = groups.min(MAX_GROUPS);
@@ -628,14 +654,20 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             Unary::AddScalar(c) => ("adds", "x + c", c),
             Unary::MulScalar(c) => ("muls", "x * c", c),
             Unary::PowScalar(c) => ("pows", "pow(x, c)", c),
+            Unary::Sin => ("sin", "sin(x)", 0.0),
+            Unary::Cos => ("cos", "cos(x)", 0.0),
+            Unary::Erf => ("erf", "erf(x)", 0.0),
+            Unary::Erfc => ("erfc", "erfc(x)", 0.0),
+            Unary::Floor => ("floor", "floor(x)", 0.0),
         };
         let size = grid(len);
         let source = || {
             format!(
                 "const GA = {:?};\nconst GB = {:?};\n\
-                 fn gt(x: f32) -> f32 {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{}",
+                 fn gt(x: f32) -> f32 {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{}\n{}",
                 cpu::GELU_A,
                 cpu::GELU_B,
+                erf_wgsl(),
                 elementwise(
                     "f32",
                     &[("a", "f32")],
@@ -671,10 +703,19 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             Binary::Eq => ("eq", "x == y"),
             Binary::Lt => ("lt", "x < y"),
             Binary::Le => ("le", "x <= y"),
+            Binary::Max => ("max", "max(x, y)"),
+            Binary::Min => ("min", "min(x, y)"),
+            Binary::Pow => ("pow", "pw(x, y)"),
+            Binary::Keep => ("keep", ""),
         };
         // Numbers, also from the comparisons.
         let ty = wgsl(ty);
-        let (name, expr) = (format!("{name}_{ty}"), format!("{ty}({expr})"));
+        let expr = match op {
+            Binary::Keep => format!("select({ty}(0), x, y != {ty}(0))"),
+            _ => format!("{ty}({expr})"),
+        };
+        let name = format!("{name}_{ty}");
+        let funcs = if op == Binary::Pow { POW_FN } else { "" };
         let len: usize = shape.iter().product();
         let size = grid(len);
         let inputs = [("a", ty), ("b", ty)];
@@ -686,7 +727,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
                     ty,
                     &inputs,
                     &format!("let x = a[i];\nlet y = b[i];\no[i] = {expr};"),
-                )
+                ) + funcs
             };
             return self.run(&name, source, &[raw(a), raw(b)], params, len, size);
         }
@@ -697,7 +738,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
                 "let rank = p[3];\nlet x = a[offset(i, 0u, rank, 4u + rank)];\n\
                  let y = b[offset(i, 0u, rank, 4u + 2u * rank)];\no[i] = {expr};"
             );
-            elementwise(ty, &inputs, &body) + OFFSET_FN
+            elementwise(ty, &inputs, &body) + OFFSET_FN + funcs
         };
         self.run(
             &format!("{name}_bc"),
@@ -714,6 +755,8 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let (name, init, step) = match op {
             Reduce::Sum => (format!("rsum_{ty}"), format!("{ty}(0)"), "acc += v;"),
             Reduce::Max => (format!("rmax_{ty}"), "a[base]".into(), "acc = max(acc, v);"),
+            Reduce::Min => (format!("rmin_{ty}"), "a[base]".into(), "acc = min(acc, v);"),
+            Reduce::Prod => (format!("rprod_{ty}"), format!("{ty}(1)"), "acc *= v;"),
         };
         let (mut cur, mut n) = (a.clone(), n);
         loop {
@@ -927,23 +970,55 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         self.run("select_add", source, &[raw(a), &tb], params, len, size)
     }
 
-    fn fold(&self, a: &Buf, w: Windows) -> Buf {
-        let len = w.n * w.c * w.h * w.w;
+    fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
+        let w = k.wgsl.as_ref()?;
+        assert_eq!(w.inputs.len(), inputs.len(), "kernel {} takes {} inputs", k.name, w.inputs.len());
+        let size = grid(out_words);
+        let mut p = vec![size[0] * GROUP as u32, out_words as u32];
+        p.extend(params);
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let decl: Vec<(&str, &str)> = names.iter().copied().zip(w.inputs.iter().map(String::as_str)).collect();
+        let source = || {
+            format!(
+                "fn param(k: u32) -> u32 {{ return p[2u + k]; }}\n{}\n{}",
+                w.functions,
+                elementwise(&w.output, &decl, &w.body)
+            )
+        };
+        let bufs: Vec<&wgpu::Buffer> = inputs.iter().map(|b| raw(b)).collect();
+        Some(self.run(&format!("custom_{}", k.name), source, &bufs, p, out_words, size))
+    }
+
+    fn fold(&self, a: &Buf, f: Fold) -> Buf {
+        let len = f.len();
         let size = grid(len);
-        let mut params = vec![size[0] * GROUP as u32, len as u32];
-        params.extend([w.c, w.h, w.w, w.kh, w.kw, w.stride, w.lh(), w.lw()].map(|v| v as u32));
+        let mut params = vec![size[0] * GROUP as u32, len as u32, f.c as u32];
+        for v in [f.size, f.kernel, f.stride, f.dilation, f.windows()] {
+            params.extend(v.map(|v| v as u32));
+        }
+        // Per output element, the kernel positions that land on it: `pos - k * dilation` must be
+        // a whole number of strides from a window start.
         let source = || {
             elementwise(
                 "f32",
                 &[("a", "f32")],
-                "let c = p[2]; let h = p[3]; let w = p[4]; let kh = p[5]; let kw = p[6]; let s = p[7]; let lh = p[8]; let lw = p[9];\n\
-                 let x = i % w; let y = (i / w) % h; let ch = (i / w / h) % c; let img = i / w / h / c;\nvar acc = 0.0;\n\
-                 for (var u = 0u; u < kh; u++) {\n\
-                   if (u > y || (y - u) % s != 0u || (y - u) / s >= lh) { continue; }\n\
-                   for (var v = 0u; v < kw; v++) {\n\
-                     if (v > x || (x - v) % s != 0u || (x - v) / s >= lw) { continue; }\n\
-                     let win = (img * lh + (y - u) / s) * lw + (x - v) / s;\n\
-                     acc += a[((win * c + ch) * kh + u) * kw + v];\n }\n}\no[i] = acc;",
+                "let c = p[2];\n\
+                 var pos: array<u32, 3>; var rest = i;\n\
+                 for (var d = 2; d >= 0; d--) { pos[d] = rest % p[3 + d]; rest /= p[3 + d]; }\n\
+                 let ch = rest % c; let img = rest / c;\n\
+                 let kk = p[6] * p[7] * p[8];\nvar acc = 0.0;\n\
+                 for (var u = 0u; u < p[6]; u++) {\n\
+                   let y = pos[0]; let du = u * p[12];\n\
+                   if (du > y || (y - du) % p[9] != 0u || (y - du) / p[9] >= p[15]) { continue; }\n\
+                   for (var v = 0u; v < p[7]; v++) {\n\
+                     let x = pos[1]; let dv = v * p[13];\n\
+                     if (dv > x || (x - dv) % p[10] != 0u || (x - dv) / p[10] >= p[16]) { continue; }\n\
+                     for (var t = 0u; t < p[8]; t++) {\n\
+                       let z = pos[2]; let dt = t * p[14];\n\
+                       if (dt > z || (z - dt) % p[11] != 0u || (z - dt) / p[11] >= p[17]) { continue; }\n\
+                       let win = ((img * p[15] + (y - du) / p[9]) * p[16] + (x - dv) / p[10]) * p[17] + (z - dt) / p[11];\n\
+                       acc += a[(win * c + ch) * kk + (u * p[7] + v) * p[8] + t];\n\
+                     }\n }\n}\no[i] = acc;",
             )
         };
         self.run("fold", source, &[raw(a)], params, len, size)

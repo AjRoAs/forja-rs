@@ -120,8 +120,11 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
         Cpu.select_add(a, idx, rows, width)
     }
-    fn fold(&self, a: &Buf, w: Windows) -> Buf {
-        Cpu.fold(a, w)
+    fn fold(&self, a: &Buf, f: Fold) -> Buf {
+        Cpu.fold(a, f)
+    }
+    fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
+        Cpu.custom(k, inputs, params, out_words)
     }
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
         Cpu.softmax(a, outer, n, inner, log)

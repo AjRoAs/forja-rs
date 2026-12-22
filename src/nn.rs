@@ -3,6 +3,10 @@
 use crate::{DType, Device, Rng, Tensor};
 use std::sync::{Arc, RwLock};
 
+#[path = "nn/more.rs"]
+mod more;
+pub use more::*;
+
 /// A tensor shared between a layer and its optimizer. It is trainable if its type is a float one.
 #[derive(Clone)]
 pub struct Param(Arc<RwLock<Tensor>>);

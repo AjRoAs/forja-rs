@@ -19,7 +19,10 @@ mod tensor;
 pub use device::{Device, DeviceInfo, DeviceKind, Status};
 pub use dtype::DType;
 pub use rng::Rng;
-pub use tensor::{Grads, Tensor, no_grad};
+pub use tensor::custom;
+pub use tensor::{
+    ConvOptions, Coordinates, Grads, Interpolation, Nearest, PoolOptions, Resize, Tensor, no_grad,
+};
 
 #[derive(Debug)]
 pub enum Error {
