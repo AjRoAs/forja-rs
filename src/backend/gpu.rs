@@ -970,6 +970,41 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         self.run("select_add", source, &[raw(a), &tb], params, len, size)
     }
 
+    /// A workgroup per row, whose invocations find the maximum and the sum together.
+    fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
+        if inner != 1 || log || outer * n == 0 {
+            return None;
+        }
+        let x = outer.min(MAX_GROUPS);
+        let size = [x as u32, outer.div_ceil(x) as u32, 1];
+        let source = || {
+            let total = |init: &str, step: &str, join: &str| {
+                format!(
+                    "acc = {init};\n\
+                     for (var j = t; j < n; j += {GROUP}u) {{ let v = a[at + j]; {step} }}\n\
+                     part[t] = acc;\nworkgroupBarrier();\n\
+                     for (var s = {GROUP}u / 2u; s > 0u; s /= 2u) {{\n\
+                     if (t < s) {{ part[t] = {join}; }}\nworkgroupBarrier();\n}}\n"
+                )
+            };
+            header("f32", &[("a", "f32")])
+                + &format!(
+                    "var<workgroup> part: array<f32, {GROUP}>;\n\
+                     @compute @workgroup_size({GROUP})\n\
+                     fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) t: u32) {{\n\
+                     let row = g.x + g.y * p[0]; let n = p[2];\n\
+                     let at = min(row, p[1] - 1u) * n;\nvar acc = 0.0;\n\
+                     {}let m = part[0];\nworkgroupBarrier();\n{}let inv = 1.0 / part[0];\n\
+                     if (row >= p[1]) {{ return; }}\n\
+                     for (var j = t; j < n; j += {GROUP}u) {{ o[at + j] = exp(a[at + j] - m) * inv; }}\n}}",
+                    total("a[at]", "acc = max(acc, v);", "max(part[t], part[t + s])"),
+                    total("0.0", "acc += exp(v - m);", "part[t] + part[t + s]"),
+                )
+        };
+        let params = vec![x as u32, outer as u32, n as u32];
+        Some(self.run("softmax", source, &[raw(a)], params, outer * n, size))
+    }
+
     fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {
         let len = outer * (na + nb);
         let size = grid(len);
