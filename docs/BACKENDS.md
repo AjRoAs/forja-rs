@@ -64,6 +64,19 @@ Si falta una GPU en Vulkan, mira si `VK_ICD_FILENAMES` limita los drivers.
 - Vaciar la caché antes de cada comando es obligatorio. Sin eso, 16 valores del resultado salen mal de vez en cuando. No sabemos qué escribe en esa línea; `tests/xdna_bursts.rs` lo vigila.
 - No sirve para XDNA 1 (Phoenix, Hawk Point).
 
+## Kernels propios
+
+Un producto añade su kernel sin tocar forja: `forja::custom::Kernel` lleva el mismo cálculo en las formas que tenga, y `Tensor::launch` usa la del dispositivo o devuelve `None` para que el producto componga la operación con las de forja. `CustomOp` le añade el gradiente, `Tensor::custom` la mete en el grafo y `custom::register` la deja disponible por nombre. El ejemplo completo está en `examples/custom_kernel`.
+
+| Forma | Dispositivos |
+|---|---|
+| Función de Rust | `cpu`, y las NPU, que calculan en la CPU todo lo que no son productos |
+| WGSL | `gpu:N` (Vulkan, Metal, DX12) |
+| C con las macros de `kernels.c` | `hip:N` y `opencl:N`, compilado al usarlo; `cuda:N` si encuentra NVRTC (`FORJA_NVRTC_LIB`) |
+| PTX | `cuda:N` |
+
+Las operaciones nuevas del trait `Backend` son variantes de `Unary` (`Sin`, `Cos`, `Erf`, `Erfc`, `Floor`), `Binary` (`Max`, `Min`, `Pow`, `Keep`) y `Reduce` (`Min`, `Prod`). `fold` recibe ahora ventanas de 1 a 3 ejes con dilatación (`Fold`), y `custom` es opcional. Todo lo demás de la fase 2 (convoluciones de cualquier rango, pooling, normalizaciones, interpolación, índices, recurrentes, FFT) se compone con eso.
+
 ## Archivos generados
 
 | Archivo | Se regenera con |
@@ -72,6 +85,8 @@ Si falta una GPU en Vulkan, mira si `VK_ICD_FILENAMES` limita los drivers.
 | `assets/npu/*` | `python scripts/build_npu_kernels.py`, con mlir-aie 1.5.0 y Peano |
 | `tests/data/ggml.safetensors` | `python scripts/gen_ggml_fixtures.py DIR`, con las bibliotecas de llama.cpp en `DIR` |
 | `tests/data/torch.safetensors` | `python scripts/gen_fixtures.py`, con PyTorch |
+| `tests/data/torch_ops.safetensors` | `python scripts/gen_ops_fixtures.py`, con PyTorch |
+| `docs/ONNX.md` | `python scripts/onnx_node_tests.py DIR` (con `onnx`) y `cargo run --release --example onnx_ops -- DIR --report docs/ONNX.md` |
 
 Un test falla si `kernels.c` cambia y el PTX no.
 

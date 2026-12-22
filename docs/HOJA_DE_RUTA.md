@@ -18,7 +18,7 @@ Con los tests oficiales de operadores de ONNX: el porcentaje que pasa es la cobe
 | Fase | Contenido | Se da por hecha cuando |
 |---|---|---|
 | 1. Tipos de datos ✅ | `f16`, `bf16`, enteros, booleanos y bloques cuantizados (`int8`, `int4`, formatos GGUF) | Un producto cuantizado coincide con llama.cpp en CPU y GPU |
-| 2. Operaciones | Convolución 1D, 3D, traspuesta, con grupos y dilatación; normalizaciones; pooling; interpolación; índices, orden y máscaras; LSTM y GRU; FFT; operaciones propias | Pasan los tests de ONNX de las operaciones incluidas, con gradientes comprobados contra PyTorch |
+| 2. Operaciones 🟡 | Convolución 1D, 3D, traspuesta, con grupos y dilatación; normalizaciones; pooling; interpolación; índices, orden y máscaras; LSTM y GRU; FFT; operaciones propias | Pasan los tests de ONNX de las operaciones incluidas, con gradientes comprobados contra PyTorch. Hoy: 85 % de los de la fase y 72,8 % de todos ([COMPARATIVA.md](COMPARATIVA.md#operadores-de-onnx)); faltan `GridSample`, `Unique`, `CumProd`, `MaxUnpool`, `RoiAlign`, `DeformConv` y las reducciones de `scatter` |
 | 3. LLM | GGUF, caché KV, RoPE, RMSNorm, GQA, atención fusionada | Un Qwen pequeño genera el mismo texto que llama.cpp |
 | 4. transcribe-rs | Sustituir Burn, familia a familia: Whisper, luego Parakeet y el resto | Las 25 familias dan el mismo texto que hoy y no van más lentas |
 | 5. Difusión | VAE, U-Net y DiT | Con el mismo ruido inicial, la imagen coincide con la de diffusers |

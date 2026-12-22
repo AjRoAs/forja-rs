@@ -46,13 +46,44 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | | forja | PyTorch | Burn |
 |---|---|---|---|
 | Lineal, embedding, dropout | ✅ | ✅ | ✅ |
-| Convolución | 🟡 2D, sin grupos ni dilatación | ✅ | ✅ |
-| Pooling | 🟡 máximo 2D | ✅ | ✅ |
-| Normalización | 🟡 LayerNorm | ✅ | ✅ |
-| Atención y transformer | 🟡 autoatención, sin caché KV | ✅ | ✅ |
-| Recurrentes (LSTM, GRU) | ❌ | ✅ | ✅ |
+| Convolución | ✅ 1D, 2D, 3D y traspuesta, con grupos y dilatación; ❌ deformable | ✅ | ✅ |
+| Pooling | ✅ máximo (con índices), medio y Lp, de 1D a 3D; ❌ `MaxUnpool`, `RoiAlign` | ✅ | ✅ |
+| Normalización | ✅ Layer, Batch, Group, Instance, RMS y Lp | ✅ | ✅ |
+| Interpolación | ✅ vecino, lineal y cúbica, con antialias; ❌ `grid_sample` | ✅ | 🟡 sin antialias |
+| Índices, orden y máscaras | ✅ `gather`, `scatter`, `topk`, `sort`, `where`, `tril`; ❌ `unique`, `scatter_reduce` | ✅ | ✅ |
+| Atención y transformer | 🟡 atención con GQA, máscaras y RoPE; sin caché KV | ✅ | ✅ |
+| Recurrentes | ✅ LSTM, GRU y RNN; ❌ LSTM con mirillas | ✅ | ✅ |
+| FFT y ventanas | ✅ DFT, rfft, irfft, STFT, Hann, Hamming, Blackman | ✅ | ❌ |
+| Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |
 | Funciones de pérdida | 2 | más de 20 | más de 10 |
 | Optimizadores | 2: SGD, AdamW | 15 | 11 |
+
+Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/torch_ops.rs` (fixtures de `scripts/gen_ops_fixtures.py`).
+
+## Operadores de ONNX
+
+Los tests oficiales de operadores de ONNX 1.24.0: 2228, de 206 operadores. La lista completa está en [ONNX.md](ONNX.md).
+
+| | Antes (6562e44) | Ahora |
+|---|---|---|
+| Todos los tests | 794 (35,6 %) | **1623 (72,8 %)** |
+| Los que se pueden guardar en safetensors | 794 de 1942 (40,9 %) | **1623 de 1942 (83,6 %)** |
+| Operadores de la fase 2 (57) | 94 de 739 (12,7 %) | **630 de 739 (85,3 %)** |
+| Operadores con todos sus tests en verde | 60 de 206 | 133 de 206 |
+
+Los 605 que fallan:
+
+- **286 no se pueden guardar** para forja: cadenas, secuencias, subgrafos (`If`, `Loop`, `Scan`) y los tipos `float8`, `float4`, `int4` e `int2`.
+- **17 son de otros dominios:** `ai.onnx.ml` y los de entrenamiento.
+- **244 son de operadores que faltan.**
+  - De la fase 2 (66): `GridSample` y `AffineGrid` (22), `LogCumSumExp` y `CumProd` (20), `Unique` (10), `DeformConv` (4), `MaxUnpool` (4), `RoiAlign` (3) y `TensorScatter` (3).
+  - Del resto (178): operaciones de bits (53), `LinearAttention` (25), `GroupedMatMul` (18), productos de enteros y `QLinear*` (12), `Pack` y `Unpack` (12), `NonMaxSuppression` (11), `DynamicQuantizeLinear` y `DequantizePacked` (9), `ImageDecoder` (9), opcionales (8), `TfIdfVectorizer` (7), `Bernoulli` y `RandomUniformLike` (6), `Acos`, `Asin` y `Atan` (6) y `Det` (2).
+- **58 fallan de verdad:**
+  - **No se pueden arreglar sin `float64` ni el generador de NumPy (25):** 18 de `LogSoftmax` en su versión `_expanded`, cuyo grafo hace `Log(ReduceSum)` y en `f32` no puede dar `-3e-8` (PyTorch tampoco); `log1p` cerca de -1 en `float64` (1), los 2 de `DFT` inversa, que esperan el ruido de redondeo de la referencia, y los 4 de `Dropout` en entrenamiento.
+  - **Redondeo de `bf16` (11):** `Attention` difiere de la referencia en el último bit.
+  - **Por hacer (22):** las reducciones `mean`, `max`, `min` y `mul` de `ScatterElements` y `ScatterND` (12), cuantización a `int16`, `uint16` y simétrica por bloques (3), `Einsum` con `...` y escalares (2), `Gemm` vacío en su versión `_expanded` (2), LSTM con mirillas (1), índices de `MaxPool` en orden de columnas (1) y `AveragePool` con `ceil_mode` y `count_include_pad` a la vez, donde la referencia de ONNX no coincide con PyTorch (1).
+
+La precisión importa: `log_softmax` y `logsumexp` dejan fuera de la suma el término del máximo y usan `ln_1p`, así que `log_softmax([0, -18, -20])` da `-1,7e-8` como en `float64`; PyTorch en `f32` da 0.
 
 ## Tiempos
 

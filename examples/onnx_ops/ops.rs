@@ -3,30 +3,31 @@
 use crate::{Node, V};
 use forja::{DType, Tensor};
 
-type Out = Result<Vec<V>, String>;
+pub type Out = Result<Vec<V>, String>;
 
+#[macro_export]
 macro_rules! bail {
     ($($t:tt)*) => { return Err(format!($($t)*)) };
 }
 
-fn one(t: Tensor) -> Out {
+pub fn one(t: Tensor) -> Out {
     Ok(vec![V::new(t)])
 }
 
 /// `axis`, negative from the end, as an index.
-fn axis(a: i64, rank: usize) -> usize {
+pub fn axis(a: i64, rank: usize) -> usize {
     if a < 0 { (a + rank as i64) as usize } else { a as usize }
 }
 
-fn get(ins: &[Option<V>], i: usize) -> Result<&Tensor, String> {
+pub fn get(ins: &[Option<V>], i: usize) -> Result<&Tensor, String> {
     ins.get(i).and_then(Option::as_ref).map(|v| &v.t).ok_or(format!("missing input {i}"))
 }
 
-fn opt(ins: &[Option<V>], i: usize) -> Option<&V> {
+pub fn opt(ins: &[Option<V>], i: usize) -> Option<&V> {
     ins.get(i).and_then(Option::as_ref)
 }
 
-fn scalar(c: f32, like: &Tensor) -> Tensor {
+pub fn scalar(c: f32, like: &Tensor) -> Tensor {
     Tensor::full(c, &[], like.device()).to_dtype(like.dtype().max_float())
 }
 
@@ -40,15 +41,15 @@ impl FloatOf for DType {
     }
 }
 
-fn maximum(a: &Tensor, b: &Tensor) -> Tensor {
-    a + &(b - a).relu()
+pub fn maximum(a: &Tensor, b: &Tensor) -> Tensor {
+    a.maximum(b)
 }
-fn minimum(a: &Tensor, b: &Tensor) -> Tensor {
-    a - &(a - b).relu()
+pub fn minimum(a: &Tensor, b: &Tensor) -> Tensor {
+    a.minimum(b)
 }
 
 /// The ONNX type `to` as forja stores it.
-fn onnx_type(to: i64) -> Result<DType, String> {
+pub fn onnx_type(to: i64) -> Result<DType, String> {
     Ok(match to {
         1 | 11 => DType::F32,
         10 => DType::F16,
@@ -61,7 +62,7 @@ fn onnx_type(to: i64) -> Result<DType, String> {
 }
 
 /// Axes of a reduction: attribute, or input 1 from opset 13 (ReduceSum) or 18 (the others).
-fn reduce_axes(n: &Node, ins: &[Option<V>], rank: usize) -> Option<Vec<usize>> {
+pub fn reduce_axes(n: &Node, ins: &[Option<V>], rank: usize) -> Option<Vec<usize>> {
     let axes = n.ints("axes").or_else(|| opt(ins, 1).map(V::ints));
     match axes {
         Some(a) if !a.is_empty() => Some(a.iter().map(|&a| axis(a, rank)).collect()),
@@ -70,7 +71,7 @@ fn reduce_axes(n: &Node, ins: &[Option<V>], rank: usize) -> Option<Vec<usize>> {
     }
 }
 
-fn reduce(n: &Node, ins: &[Option<V>], f: impl Fn(&Tensor, isize) -> Tensor) -> Result<Tensor, String> {
+pub fn reduce(n: &Node, ins: &[Option<V>], f: impl Fn(&Tensor, isize) -> Tensor) -> Result<Tensor, String> {
     let x = get(ins, 0)?;
     let Some(axes) = reduce_axes(n, ins, x.rank()) else {
         return Ok(x.clone());
@@ -86,7 +87,7 @@ fn reduce(n: &Node, ins: &[Option<V>], f: impl Fn(&Tensor, isize) -> Tensor) -> 
     Ok(y)
 }
 
-fn softmax_like(n: &Node, x: &Tensor, log: bool) -> Tensor {
+pub fn softmax_like(n: &Node, x: &Tensor, log: bool) -> Tensor {
     let f = |t: &Tensor, a: isize| if log { t.log_softmax(a) } else { t.softmax(a) };
     if n.opset >= 13 {
         let a = axis(n.int("axis", -1), x.rank());
@@ -100,7 +101,7 @@ fn softmax_like(n: &Node, x: &Tensor, log: bool) -> Tensor {
 }
 
 /// Rows `idx` of `axis`.
-fn index_select(x: &Tensor, axis: usize, idx: &[u32]) -> Tensor {
+pub fn index_select(x: &Tensor, axis: usize, idx: &[u32]) -> Tensor {
     let mut perm: Vec<usize> = (0..x.rank()).collect();
     perm.remove(axis);
     perm.insert(0, axis);
@@ -115,7 +116,7 @@ fn index_select(x: &Tensor, axis: usize, idx: &[u32]) -> Tensor {
 }
 
 /// The ONNX shape argument of Reshape: 0 copies a dimension, -1 takes the rest.
-fn reshape_target(x: &Tensor, spec: &[i64], allowzero: bool) -> Vec<usize> {
+pub fn reshape_target(x: &Tensor, spec: &[i64], allowzero: bool) -> Vec<usize> {
     let mut shape: Vec<i64> = spec
         .iter()
         .enumerate()
@@ -128,7 +129,7 @@ fn reshape_target(x: &Tensor, spec: &[i64], allowzero: bool) -> Vec<usize> {
     shape.iter().map(|&s| s as usize).collect()
 }
 
-fn unsqueeze(x: &Tensor, axes: &[i64]) -> Tensor {
+pub fn unsqueeze(x: &Tensor, axes: &[i64]) -> Tensor {
     let rank = x.rank() + axes.len();
     let mut axes: Vec<usize> = axes.iter().map(|&a| axis(a, rank)).collect();
     axes.sort();
@@ -162,6 +163,9 @@ pub fn run(n: &Node, ins: &[Option<V>]) -> Out {
 }
 
 fn run_op(n: &Node, ins: &[Option<V>]) -> Out {
+    if let Some(out) = crate::more::run(n, ins) {
+        return out;
+    }
     let x = || get(ins, 0);
     let y = || get(ins, 1);
     let alpha = |d| n.float("alpha", d);
@@ -194,8 +198,7 @@ fn run_op(n: &Node, ins: &[Option<V>]) -> Out {
         "Or" => one((x()? + y()?).to_dtype(DType::Bool)),
         "Xor" => one(x()?.ne(y()?)),
         "Where" => {
-            let (c, a, b) = (x()?, y()?, get(ins, 2)?);
-            one(b + &(c * &(a - b)))
+            one(Tensor::where_(x()?, y()?, get(ins, 2)?))
         }
         "Sum" | "Mean" | "Max" | "Min" => {
             let all: Vec<&Tensor> = ins.iter().flatten().map(|v| &v.t).collect();
@@ -470,15 +473,25 @@ fn run_op(n: &Node, ins: &[Option<V>]) -> Out {
             one(if int { out.to_dtype(DType::I32) } else { out })
         }
         "Gemm" => {
+            // Opset 29 takes any rank >= 1 for A, as a batch of rows.
             let mut a = x()?.clone();
             let mut b = y()?.clone();
-            if n.int("transA", 0) == 1 {
-                a = a.transpose(0, 1);
+            if n.int("transA", 0) == 1 && a.rank() > 1 {
+                a = a.transpose(-1, -2);
             }
             if n.int("transB", 0) == 1 {
                 b = b.transpose(0, 1);
             }
-            let mut out = &a.matmul(&b) * n.float("alpha", 1.0);
+            let lead = a.shape()[..a.rank() - 1].to_vec();
+            let k = *a.shape().last().unwrap();
+            let rows: usize = lead.iter().product();
+            let prod = if rows == 0 || k == 0 {
+                Tensor::zeros(&[rows, b.shape()[1]], a.device()).to_dtype(a.dtype())
+            } else {
+                a.reshape(&[rows, k]).matmul(&b)
+            };
+            let prod = prod.reshape(&[&lead[..], &[b.shape()[1]]].concat());
+            let mut out = &prod * n.float("alpha", 1.0);
             if let Some(c) = opt(ins, 2) {
                 out = &out + &(&c.t * n.float("beta", 1.0));
             }
@@ -587,7 +600,7 @@ fn run_op(n: &Node, ins: &[Option<V>]) -> Out {
     }
 }
 
-fn reduce_keep(n: &Node, ins: &[Option<V>], f: impl Fn(&Tensor, isize) -> Tensor) -> Result<Tensor, String> {
+pub fn reduce_keep(n: &Node, ins: &[Option<V>], f: impl Fn(&Tensor, isize) -> Tensor) -> Result<Tensor, String> {
     let x = get(ins, 0)?;
     let mut y = x.clone();
     for &a in &reduce_axes(n, ins, x.rank()).unwrap_or_default() {
@@ -597,7 +610,7 @@ fn reduce_keep(n: &Node, ins: &[Option<V>], f: impl Fn(&Tensor, isize) -> Tensor
 }
 
 /// Sum of `x`, computed from input 0, over the axes of the reduction.
-fn reduce_of(n: &Node, ins: &[Option<V>], x: Tensor) -> Result<Tensor, String> {
+pub fn reduce_of(n: &Node, ins: &[Option<V>], x: Tensor) -> Result<Tensor, String> {
     let mut ins = ins.to_vec();
     ins[0] = Some(V::new(x));
     reduce(n, &ins, |t, a| t.sum_axis(a))
@@ -612,12 +625,12 @@ impl IntPromote for DType {
     }
 }
 
-fn ints_value(v: Vec<i64>, like: &Tensor) -> V {
+pub fn ints_value(v: Vec<i64>, like: &Tensor) -> V {
     let shape = [v.len()];
     ints_value_shaped(v, &shape, like)
 }
 
-fn ints_value_shaped(v: Vec<i64>, shape: &[usize], like: &Tensor) -> V {
+pub fn ints_value_shaped(v: Vec<i64>, shape: &[usize], like: &Tensor) -> V {
     let t = Tensor::from_i32(v.iter().map(|&x| x as i32).collect(), shape, like.device());
     V { t, ints: Some(v) }
 }

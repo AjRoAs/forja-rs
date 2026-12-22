@@ -28,8 +28,9 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - Convolución, atención y demás operaciones con pesos cuantizados sin pasarlos a `f32`.
 4. **Más operaciones en las NPU.** Hoy cada producto va y vuelve de la CPU. Lo suyo es mandar grafos enteros.
 5. **Integración continua** en Windows, macOS y Linux ARM64.
-6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md).
-7. **Aceleradores externos como Google Coral (Edge TPU).** Solo inferencia y en `int8`. Por decidir: cómo generar sus programas, porque el compilador de Google es cerrado. Otros candidatos: Hailo y similares.
+6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). De la fase 2 quedan `GridSample` y `AffineGrid`, `Unique`, `CumProd` y `LogCumSumExp`, `MaxUnpool`, `RoiAlign`, `DeformConv`, las reducciones `mean`, `max`, `min` y `mul` de `scatter` y el LSTM con mirillas.
+7. **Velocidad de las operaciones de la fase 2.** Son correctas en todos los dispositivos, pero casi todas se componen con las básicas: la convolución con grupos o dilatación copia sus ventanas, la interpolación y la FFT son productos con matrices de `O(n²)`, y `topk`, `sort` y los índices pasan por la CPU. Falta medirlas contra PyTorch.
+8. **Aceleradores externos como Google Coral (Edge TPU).** Solo inferencia y en `int8`. Por decidir: cómo generar sus programas, porque el compilador de Google es cerrado. Otros candidatos: Hailo y similares.
 
 ## Sin explicar
 

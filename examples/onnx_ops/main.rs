@@ -13,6 +13,7 @@
 //! `I32`, so a test whose values do not fit fails. `--check` exits with an error when a test listed
 //! in FILE does not pass; `--passing` writes that list.
 
+mod more;
 mod ops;
 
 use forja::{DType, Device, Tensor};
@@ -332,7 +333,17 @@ fn op_of(bytes: &[u8]) -> String {
 }
 
 fn write_report(path: &Path, summary: &str, by_op: &BTreeMap<String, (usize, usize, Vec<String>)>) {
-    let mut out = format!("# ONNX operator tests\n\n{summary}.\n\n| Operator | Pass | Tests | First failure |\n|---|---|---|---|\n");
+    // In Spanish, as the rest of docs/.
+    let mut out = format!(
+        "# Tests de operadores de ONNX\n\n\
+         Generado por `examples/onnx_ops`; el resumen está en [COMPARATIVA.md](COMPARATIVA.md#operadores-de-onnx).\n\n\
+         ```sh\n\
+         python -W ignore scripts/onnx_node_tests.py onnx-node   # onnx, numpy y safetensors\n\
+         cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md\n\
+         ```\n\n\
+         {summary}.\n\n\
+         | Operador | Pasan | Tests | Primer fallo |\n|---|---|---|---|\n"
+    );
     for (op, (total, pass, fails)) in by_op {
         let first = fails.first().map(|f| f.replace('|', "\\|")).unwrap_or_default();
         out += &format!("| {op} | {pass} | {total} | {first} |\n");
