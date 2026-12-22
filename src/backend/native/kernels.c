@@ -325,6 +325,55 @@ PRODUCT(matmul48, 4, 8)
 PRODUCT(matmul84, 8, 4)
 PRODUCT(matmul88, 8, 8)
 
+// ---- Softmax ----
+
+#define NEG_INF AS_FLOAT(0xFF800000u)
+
+// The maximum (op 1) or sum (op 0) of every item's x, returned to all of them.
+INLINE float group_reduce(LOCAL float* r, float x, int op) {
+    idx t = LOCAL_ID;
+    r[t] = x;
+    SYNC;
+    for (idx d = GROUP / 2; d > 0; d /= 2) {
+        if (t < d) r[t] = op ? (r[t + d] > r[t] ? r[t + d] : r[t]) : r[t] + r[t + d];
+        SYNC;
+    }
+    x = r[0];
+    SYNC;
+    return x;
+}
+
+// v: n, log. Softmax over contiguous rows of n values, one group per row.
+KERNEL softmax_rows(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    SHARED float r[GROUP];
+    idx n = p.v[0], t = LOCAL_ID;
+    a += GROUP_ID * n;
+    o += GROUP_ID * n;
+    float m = NEG_INF, s = 0.0f;
+    for (idx j = t; j < n; j += GROUP) m = a[j] > m ? a[j] : m;
+    m = group_reduce(r, m, 1);
+    for (idx j = t; j < n; j += GROUP) s += F(exp)(a[j] - m);
+    s = group_reduce(r, s, 0);
+    float shift = p.v[1] ? m + F(log)(s) : m, scale = 1.0f / s;
+    for (idx j = t; j < n; j += GROUP) o[j] = p.v[1] ? a[j] - shift : F(exp)(a[j] - shift) * scale;
+}
+
+// v: len (outer * inner), n, inner, log. Softmax over the middle axis of [outer, n, inner], one
+// work item per column, so neighbouring items read neighbouring values.
+KERNEL softmax_cols(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    ITEM;
+    idx n = p.v[1], inner = p.v[2];
+    idx at = i / inner * n * inner + i % inner;
+    a += at;
+    o += at;
+    float m = NEG_INF, s = 0.0f;
+    for (idx j = 0; j < n; j++) m = a[j * inner] > m ? a[j * inner] : m;
+    for (idx j = 0; j < n; j++) s += F(exp)(a[j * inner] - m);
+    float shift = p.v[3] ? m + F(log)(s) : m, scale = 1.0f / s;
+    for (idx j = 0; j < n; j++)
+        o[j * inner] = p.v[3] ? a[j * inner] - shift : F(exp)(a[j * inner] - shift) * scale;
+}
+
 // v: len, width
 KERNEL select_rows(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* t, Params p) {
     ITEM;

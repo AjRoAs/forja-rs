@@ -112,64 +112,6 @@ impl Windows {
     pub fn lw(&self) -> usize {
         (self.w - self.kw) / self.stride + 1
     }
-    /// The unfolded windows as an `[n lh lw, c kh kw]` matrix over the `[n, c, h, w]` input.
-    pub fn patches(&self) -> Grid {
-        let (h, w, s) = (self.h, self.w, self.stride);
-        Grid {
-            offset: 0,
-            rows: vec![(self.n, self.c * h * w), (self.lh(), s * w), (self.lw(), s)],
-            cols: vec![(self.c, h * w), (self.kh, w), (self.kw, 1)],
-        }
-    }
-}
-
-/// A matrix laid over a buffer through strided axes, outermost first: element `(i, j)` is at
-/// `offset` plus the strides of the digits of `i` over `rows` and of `j` over `cols`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Grid {
-    pub offset: usize,
-    /// `(size, stride)` pairs.
-    pub rows: Vec<(usize, usize)>,
-    pub cols: Vec<(usize, usize)>,
-}
-
-impl Grid {
-    /// A dense row-major matrix.
-    pub fn dense(rows: usize, cols: usize) -> Grid {
-        Grid {
-            offset: 0,
-            rows: vec![(rows, cols)],
-            cols: vec![(cols, 1)],
-        }
-    }
-    pub fn height(&self) -> usize {
-        self.rows.iter().map(|a| a.0).product()
-    }
-    pub fn width(&self) -> usize {
-        self.cols.iter().map(|a| a.0).product()
-    }
-    pub fn transposed(&self) -> Grid {
-        Grid {
-            offset: self.offset,
-            rows: self.cols.clone(),
-            cols: self.rows.clone(),
-        }
-    }
-    /// The elements in row-major order.
-    pub fn view(&self) -> View {
-        let axes = self.rows.iter().chain(&self.cols);
-        View {
-            offset: self.offset,
-            sizes: axes.clone().map(|a| a.0).collect(),
-            strides: axes.map(|a| a.1).collect(),
-        }
-    }
-    /// Whether the grid is a whole dense row-major buffer.
-    pub fn is_dense(&self) -> bool {
-        let v = self.view();
-        let (sizes, [strides]) = collapse(&v.sizes, [&v.strides]);
-        self.offset == 0 && sizes.len() == 1 && strides[0] == 1
-    }
 }
 
 /// 2-D cross-correlation of `[n, c, h, w]` with `[out, c, kh, kw]`, zero padded on all four sides.
@@ -219,35 +161,6 @@ pub trait Backend: Send + Sync {
     /// Writes a dense buffer through a non-overlapping view into `len` zeros.
     fn scatter(&self, a: &Buf, view: &View, len: usize) -> Buf;
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf;
-    /// Product of two matrices read through grids, written through `out` into a new buffer of
-    /// `len` elements; parts of it that `out` misses are zero. Without an override it copies the
-    /// operands that are not plain or transposed matrices, and then the result.
-    fn matmul_grid(&self, a: &Buf, ga: &Grid, b: &Buf, gb: &Grid, out: &Grid, len: usize) -> Buf {
-        let operand = |buf: &Buf, g: &Grid| {
-            if g.is_dense() {
-                (buf.clone(), false)
-            } else if g.transposed().is_dense() {
-                (buf.clone(), true)
-            } else {
-                (self.gather(buf, &g.view()), false)
-            }
-        };
-        let ((a, ta), (b, tb)) = (operand(a, ga), operand(b, gb));
-        let d = MatMul {
-            batch: 1,
-            m: ga.height(),
-            k: ga.width(),
-            n: gb.width(),
-            ta,
-            tb,
-        };
-        let c = self.matmul(&a, &b, d);
-        if out.is_dense() && len == d.m * d.n {
-            c
-        } else {
-            self.scatter(&c, &out.view(), len)
-        }
-    }
     /// Rows `idx` of an `[_, width]` matrix.
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf;
     /// Adjoint of [`Backend::select`]: adds row `i` of `a` to row `idx[i]` of a `[rows, width]` zero matrix.
@@ -333,7 +246,7 @@ pub(crate) const REDUCE_FAN: usize = 64;
 /// Every work item owns a 4x4 block of the output. A small output with a long inner axis (the
 /// weight gradient of a convolution) would leave the GPU idle, so the axis is then cut into parts
 /// that run in parallel and are summed afterwards.
-#[cfg(any(feature = "gpu", feature = "native"))]
+#[cfg(feature = "gpu")]
 pub(crate) fn split_inner(d: &MatMul) -> (usize, usize) {
     const MIN_ITEMS: usize = 8192;
     const MIN_PART: usize = 64;

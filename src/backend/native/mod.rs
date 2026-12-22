@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 const SOURCE: &str = include_str!("kernels.c");
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 13] = [
+const KERNELS: [&str; 15] = [
     "unary",
     "binary",
     "reduce",
@@ -30,6 +30,8 @@ const KERNELS: [&str; 13] = [
     "matmul48",
     "matmul84",
     "matmul88",
+    "softmax_rows",
+    "softmax_cols",
 ];
 const UNARY: usize = 0;
 const BINARY: usize = 1;
@@ -42,6 +44,8 @@ const SELECT_ADD: usize = 7;
 const FOLD: usize = 8;
 /// The first of the four tile sizes of the product: 4 or 8 values per work item down, then across.
 const MATMUL: usize = 9;
+const SOFTMAX_ROWS: usize = 13;
+const SOFTMAX_COLS: usize = 14;
 /// Idle bytes kept for reuse.
 const POOL_BYTES: usize = 512 << 20;
 /// Groups a product should have at least; fewer leave much of a large GPU idle.
@@ -50,6 +54,49 @@ const MIN_GROUPS: usize = 64;
 const MIN_PART: usize = 128;
 
 type Params = [u32; 48];
+
+/// A matrix laid over a buffer through strided axes, outermost first: element `(i, j)` is at
+/// `offset` plus the strides of the digits of `i` over `rows` and of `j` over `cols`.
+#[derive(Clone, Debug)]
+struct Grid {
+    offset: usize,
+    /// `(size, stride)` pairs.
+    rows: Vec<(usize, usize)>,
+    cols: Vec<(usize, usize)>,
+}
+
+impl Grid {
+    /// A dense row-major matrix.
+    fn dense(rows: usize, cols: usize) -> Grid {
+        Grid {
+            offset: 0,
+            rows: vec![(rows, cols)],
+            cols: vec![(cols, 1)],
+        }
+    }
+    fn height(&self) -> usize {
+        self.rows.iter().map(|a| a.0).product()
+    }
+    fn width(&self) -> usize {
+        self.cols.iter().map(|a| a.0).product()
+    }
+    fn transposed(&self) -> Grid {
+        Grid {
+            offset: self.offset,
+            rows: self.cols.clone(),
+            cols: self.rows.clone(),
+        }
+    }
+    /// The elements in row-major order.
+    fn view(&self) -> View {
+        let axes = self.rows.iter().chain(&self.cols);
+        View {
+            offset: self.offset,
+            sizes: axes.clone().map(|a| a.0).collect(),
+            strides: axes.map(|a| a.1).collect(),
+        }
+    }
+}
 
 /// One matrix of a product as the kernel addresses it: element `(outer, l)` at
 /// `offset + z * batch + outer grid + k grid`. For the result, rows and columns.
@@ -208,6 +255,35 @@ impl Native {
             );
         }
         buf
+    }
+
+    /// `A B` with all three matrices laid over their buffers by grids; the result is a new buffer
+    /// of `len` values. Operands with more than three separate axes are copied first.
+    fn grid_product(&self, a: &Buf, ga: &Grid, b: &Buf, gb: &Grid, out: &Grid, len: usize) -> Buf {
+        let (m, k, n) = (ga.height(), ga.width(), gb.width());
+        assert!(
+            gb.height() == k && out.height() == m && out.width() == n,
+            "product of grids {ga:?}, {gb:?} into {out:?}"
+        );
+        let fit = |buf: &Buf, g: &Grid| match Operand::new(g, 0) {
+            Some(op) => (buf.clone(), op),
+            None => (
+                self.gather(buf, &g.view()),
+                Operand::new(&Grid::dense(g.height(), g.width()), 0).unwrap(),
+            ),
+        };
+        let (a, sa) = fit(a, ga);
+        // B is read as its transpose, with n as the outer axis.
+        let (b, sb) = fit(b, &gb.transposed());
+        let inputs = [(raw(&a), sa), (raw(&b), sb)];
+        match Operand::new(out, 0).filter(|_| out.offset == 0 && len == m * n) {
+            Some(c) => self.product(inputs, c, [1, m, k, n]),
+            None => {
+                let dense = Operand::new(&Grid::dense(m, n), 0).unwrap();
+                let c = self.product(inputs, dense, [1, m, k, n]);
+                self.scatter(&c, &out.view(), len)
+            }
+        }
     }
 
     /// `C[z] = A[z] B[z]` through the operands' grids, with `B` read as `n x k`.
@@ -399,58 +475,20 @@ impl Backend for Native {
             ta,
             tb,
         } = d;
-        let ga = if ta {
-            Grid {
-                offset: 0,
-                rows: vec![(m, 1)],
-                cols: vec![(k, m)],
-            }
-        } else {
-            Grid::dense(m, k)
+        // A as m x k and B as n x k, each stored either way round.
+        let operand = |buf: &Buf, rows, cols, flip: bool| {
+            let g = if flip {
+                Grid::dense(cols, rows).transposed()
+            } else {
+                Grid::dense(rows, cols)
+            };
+            (raw(buf), Operand::new(&g, rows * cols).unwrap())
         };
-        let gb = if tb {
-            Grid::dense(n, k).transposed()
-        } else {
-            Grid::dense(k, n)
-        };
-        let side = |g: &Grid, stride| Operand::new(g, stride).unwrap();
-        let c = Grid::dense(m, n);
         self.product(
-            [
-                (raw(a), side(&ga, m * k)),
-                (raw(b), side(&gb.transposed(), k * n)),
-            ],
-            Operand::new(&c, 0).unwrap(),
+            [operand(a, m, k, ta), operand(b, n, k, !tb)],
+            Operand::new(&Grid::dense(m, n), 0).unwrap(),
             [batch, m, k, n],
         )
-    }
-
-    fn matmul_grid(&self, a: &Buf, ga: &Grid, b: &Buf, gb: &Grid, out: &Grid, len: usize) -> Buf {
-        let (m, k, n) = (ga.height(), ga.width(), gb.width());
-        assert!(
-            gb.height() == k && out.height() == m && out.width() == n,
-            "matmul grids {ga:?}, {gb:?} and {out:?}"
-        );
-        // An operand with more than three separate axes is copied first.
-        let fit = |buf: &Buf, g: &Grid| match Operand::new(g, 0) {
-            Some(op) => (buf.clone(), op),
-            None => (
-                self.gather(buf, &g.view()),
-                Operand::new(&Grid::dense(g.height(), g.width()), 0).unwrap(),
-            ),
-        };
-        let (a, sa) = fit(a, ga);
-        // B is read as its transpose, with n as the outer axis.
-        let (b, sb) = fit(b, &gb.transposed());
-        let inputs = [(raw(&a), sa), (raw(&b), sb)];
-        match Operand::new(out, 0).filter(|_| out.offset == 0 && len == m * n) {
-            Some(c) => self.product(inputs, c, [1, m, k, n]),
-            None => {
-                let dense = Operand::new(&Grid::dense(m, n), 0).unwrap();
-                let c = self.product(inputs, dense, [1, m, k, n]);
-                self.scatter(&c, &out.view(), len)
-            }
-        }
     }
 
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {
@@ -479,5 +517,51 @@ impl Backend for Native {
             params([len, w.c, w.h, w.w, w.kh, w.kw, w.stride, w.lh(), w.lw()]),
             len,
         )
+    }
+
+    fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
+        let len = outer * n * inner;
+        if len == 0 {
+            return None;
+        }
+        if inner > 1 {
+            let p = params([outer * inner, n, inner, log as usize]);
+            return Some(self.run(SOFTMAX_COLS, &[raw(a)], p, len));
+        }
+        let out = self.alloc(len);
+        let p = params([n, log as usize]);
+        self.launch(SOFTMAX_ROWS, &[out.mem, raw(a)], p, outer);
+        Some(Arc::new(out))
+    }
+
+    /// An implicit product: the windows are read in place and the result lands as `[n, out, lh, lw]`.
+    fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
+        let (pad, s) = (c.padding, c.stride);
+        let (h, w) = (c.h + 2 * pad, c.w + 2 * pad);
+        let x = if pad > 0 {
+            let inside = View {
+                offset: pad * w + pad,
+                sizes: vec![c.n * c.c, c.h, c.w],
+                strides: vec![h * w, w, 1],
+            };
+            self.scatter(x, &inside, c.n * c.c * h * w)
+        } else {
+            x.clone()
+        };
+        let (lh, lw, k) = (c.lh(), c.lw(), c.c * c.kh * c.kw);
+        let plane = lh * lw;
+        let windows = Grid {
+            offset: 0,
+            rows: vec![(c.n, c.c * h * w), (lh, s * w), (lw, s)],
+            cols: vec![(c.c, h * w), (c.kh, w), (c.kw, 1)],
+        };
+        let out = Grid {
+            offset: 0,
+            rows: vec![(c.n, c.out * plane), (plane, 1)],
+            cols: vec![(c.out, plane)],
+        };
+        let len = c.n * c.out * plane;
+        let kernel = Grid::dense(c.out, k).transposed();
+        Some(self.grid_product(&x, &windows, weight, &kernel, &out, len))
     }
 }
