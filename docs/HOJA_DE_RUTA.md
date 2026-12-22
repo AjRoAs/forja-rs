@@ -1,0 +1,32 @@
+# Hoja de ruta
+
+**Objetivo:** ejecutar y entrenar cualquier tipo de red neuronal, en cualquier hardware. forja es la base; los productos (transcribe-rs, difusión, LLM) se construyen encima, en sus propios repositorios.
+
+## Reglas de diseño
+
+1. **Nada de productos en forja.** Ni Whisper ni Stable Diffusion: solo tensores, operaciones, capas, formatos y backends.
+2. **Pocas operaciones obligatorias, muchas opcionales.** Un backend nuevo implementa el mínimo y ya ejecuta todo. Las versiones rápidas (atención, convolución, softmax) son opcionales y, si faltan, se componen con las básicas.
+3. **Operaciones propias desde fuera.** Un producto debe poder añadir su kernel sin modificar forja.
+4. **Cada fase termina con un modelo real** que coincide con su implementación de referencia, no con una lista de capas.
+
+## Cómo se mide "cualquier red"
+
+Con los tests oficiales de operadores de ONNX: el porcentaje que pasa es la cobertura de forja. PyTorch y TensorFlow exportan a ese formato, así que cubre casi cualquier arquitectura. Lo que quede fuera se lista, no se esconde.
+
+## Fases
+
+| Fase | Contenido | Se da por hecha cuando |
+|---|---|---|
+| 1. Tipos de datos | `f16`, `bf16`, enteros, booleanos y bloques cuantizados (`int8`, `int4`, formatos GGUF) | Un producto cuantizado coincide con llama.cpp en CPU y GPU |
+| 2. Operaciones | Convolución 1D, 3D, traspuesta, con grupos y dilatación; normalizaciones; pooling; interpolación; índices, orden y máscaras; LSTM y GRU; FFT; operaciones propias | Pasan los tests de ONNX de las operaciones incluidas, con gradientes comprobados contra PyTorch |
+| 3. LLM | GGUF, caché KV, RoPE, RMSNorm, GQA, atención fusionada | Un Qwen pequeño genera el mismo texto que llama.cpp |
+| 4. transcribe-rs | Sustituir Burn, familia a familia: Whisper, luego Parakeet y el resto | Las 25 familias dan el mismo texto que hoy y no van más lentas |
+| 5. Difusión | VAE, U-Net y DiT | Con el mismo ruido inicial, la imagen coincide con la de diffusers |
+| 6. Grafos | Capturar el modelo entero: importar ONNX, fusionar operaciones y enviarlo completo a NPU y Coral | Un modelo completo corre en una NPU sin volver a la CPU en cada paso |
+| 7. Entrenar a escala | Reanudar, recorte de gradientes, planificadores, checkpointing, LoRA, varias GPU | Un entrenamiento interrumpido y reanudado da los mismos pesos |
+
+La fase 1 va primero porque cambia el trait `Backend`: cuantos más backends y operaciones haya, más caro sale. Las fases 3, 4 y 5 son la prueba de que la base es genérica: si una obliga a meter algo suyo en forja, el diseño está mal.
+
+## Por qué no basta con lo que hay
+
+transcribe-rs funciona sobre Burn 0.18, pero tiene unas 4.600 líneas de kernels propios para ir rápido: `fast_linear.rs`, `fast_ops.rs`, `gpu_mm.rs` y `quant_cpu.rs`. forja tiene que traer eso de serie, y su código es el punto de partida.
