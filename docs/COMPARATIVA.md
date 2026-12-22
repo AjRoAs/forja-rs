@@ -32,8 +32,8 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 |---|---|---|---|
 | Autograd | ✅ | ✅ | ✅ |
 | Segundas derivadas | ❌ | ✅ | No comprobado |
-| Tipos de datos | 🟡 solo `f32` | ✅ | ✅ |
-| Cuantización | ❌ | ✅ | ✅ |
+| Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `i32`, `u8`, `bool` | ✅ | ✅ |
+| Cuantización | 🟡 pesos en 8 formatos de GGUF, solo inferencia | ✅ | ✅ |
 | Compilación o fusión de operaciones | ❌ | ✅ | ✅ |
 | Varias GPU | ❌ | ✅ | ✅ |
 | Importar ONNX | ❌ | ❌ solo exporta | ✅ |
@@ -82,6 +82,25 @@ En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto
 | MNIST, 1 época (s) | 2,4 | 0,4 | 0,5 | 0,8 | 2,9 | 2,5 | 5,6 |
 
 Las 7 llegan al 98 % de acierto en MNIST. La CPU bajó de 4,6 a 2,4 s al calcular en una pasada los gradientes de conv2d y max_pool2d; la NPU, que hace en la CPU todo menos los productos grandes, se midió antes de ese cambio.
+
+### Pesos cuantizados, contra ggml
+
+Una capa de 4096x4096 con 1, 16 y 256 filas de activaciones, en milisegundos. CPU: ggml con 10 hilos (llama.cpp b13548), en la misma sesión; peor de dos rondas.
+
+| Pesos | MiB | forja CPU | ggml CPU | forja CUDA |
+|---|---|---|---|---|
+| `f32` | 64 | 1,10 / 3,2 / 12,9 | **0,73 / 0,93 / 9,4** | 0,29 / 0,29 / 0,70 |
+| `f16` | 32 | 0,39 / 1,1 / 11,1 | **0,26 / 0,57 / 9,2** | 0,06 / 0,36 / 0,94 |
+| `bf16` | 32 | 0,42 / 1,2 / 10,6 | **0,28 / 0,42 / 5,1** | 0,05 / 0,26 / 0,94 |
+| `Q8_0` | 17 | 0,15 / 0,61 / **4,3** | **0,11 / 0,45** / 7,2 | 0,07 / 0,49 / 0,89 |
+| `Q4_0` | 9 | 0,14 / 0,59 / **4,5** | **0,09 / 0,54** / 8,7 | 0,06 / 0,47 / 0,86 |
+| `Q4_K` | 9 | **0,11 / 0,44 / 3,4** | 0,22 / 0,62 / 3,9 | 0,06 / 0,48 / 0,87 |
+| `Q5_K` | 11 | **0,13 / 0,45 / 3,6** | 0,25 / 0,70 / 4,1 | 0,07 / 0,48 / 0,87 |
+| `Q6_K` | 13 | **0,14 / 0,48 / 4,0** | 0,32 / 0,90 / 4,5 | 0,07 / 0,48 / 0,88 |
+
+- **forja gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
+- **Precisión:** los bytes cuantizados son idénticos a los de ggml. En CPU, los productos también redondean las activaciones a 8 bits: error de hasta el 1 % del valor mayor. En GPU no se redondean.
+- **CUDA** no se ha comparado con ggml. Desde 9 filas cuantizadas (17 en `f16` y `bf16`) pasa los pesos a `f32` en una copia temporal de hasta 256 MiB.
 
 ## Fuentes
 

@@ -20,11 +20,16 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 
 1. **Velocidad en CUDA:** respecto a PyTorch, el producto de matrices va 1,3 veces más lento, conv2d 1,4 y softmax 2,7. Softmax usa un grupo de 256 por fila; falta probar varias filas por grupo.
 2. **Gradientes de conv2d y max_pool2d en GPU:** copian todas las ventanas (y en Vulkan también conv2d hacia delante). En CPU ya van en una pasada y ganan a PyTorch; allí softmax queda 1,3 veces por detrás, limitado por la memoria y no por el cálculo.
-3. **`f16`, `bf16` e `int8`/`int4`.** Sin esto no caben modelos grandes y las NPU no rinden: convertimos desde `f32` en cada producto.
+3. **Tipos de datos, lo que falta:**
+   - Leer archivos GGUF (fase 3). Los formatos ya son los mismos.
+   - Productos `bf16` en CPU con las instrucciones AVX512-BF16: ggml las usa y va hasta 3 veces más rápido desde 16 filas.
+   - `Q8_0` y `Q4_0` en CPU con pocas filas: ggml va hasta 2 veces más rápido.
+   - Productos `int8` dentro de las NPU. Hoy la de AMD recibe los pesos `bf16` tal cual; los cuantizados se pasan antes a `f32`.
+   - Convolución, atención y demás operaciones con pesos cuantizados sin pasarlos a `f32`.
 4. **Más operaciones en las NPU.** Hoy cada producto va y vuelve de la CPU. Lo suyo es mandar grafos enteros.
 5. **Integración continua** en Windows, macOS y Linux ARM64.
 6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md).
-7. **Aceleradores externos como Google Coral (Edge TPU).** Solo inferencia y en `int8`, así que depende del punto 3. Por decidir: cómo generar sus programas, porque el compilador de Google es cerrado. Otros candidatos: Hailo y similares.
+7. **Aceleradores externos como Google Coral (Edge TPU).** Solo inferencia y en `int8`. Por decidir: cómo generar sus programas, porque el compilador de Google es cerrado. Otros candidatos: Hailo y similares.
 
 ## Sin explicar
 

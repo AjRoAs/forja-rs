@@ -19,7 +19,7 @@ Tres niveles de comprobación:
 | Qualcomm QNN | Parcial | Emulador HTP para x86 (`onnxruntime-qnn` 2.9.0) | `src/backend/qnn.rs` |
 | Core ML | Sin ejecutar | coremltools acepta el modelo generado | `src/backend/coreml.rs` |
 
-`cargo check` pasa para Linux ARM64 y RISC-V, Windows x64 y ARM64, macOS, iOS y Android. Fuera de Linux x86-64 no se ha ejecutado nada.
+`cargo check` pasa para Linux ARM64 y RISC-V, Windows x64 y ARM64, macOS, iOS y Android. También para el navegador (wasm32), con la CPU y con WebGPU. Fuera de Linux x86-64 no se ha ejecutado nada.
 
 ## Cómo probar cada uno
 
@@ -51,6 +51,7 @@ Si falta una GPU en Vulkan, mira si `VK_ICD_FILENAMES` limita los drivers.
 
 - Solo aceleran **productos de matrices grandes**. El resto se calcula en la CPU, así que un modelo pequeño no gana nada: `mnist` tarda lo mismo con `xdna` que con `cpu`.
 - **Pierden precisión.** La de AMD redondea las entradas a bf16 (error relativo de 2,3e-3). La de Qualcomm calcula en fp16; el emulador, en f32. En las de Intel y Apple depende de su runtime.
+- La de AMD recibe los pesos `bf16` sin convertirlos. En el resto, y con los demás tipos, se pasan antes a `f32`.
 - `Device::best()` nunca elige una NPU por eso mismo.
 - OpenVINO, Core ML y QNN compilan un grafo por cada forma de matriz: la primera vez es lenta. El tamaño mínimo para usarlas es una estimación, sin medir.
 - Core ML decide por su cuenta si usa el Neural Engine o la CPU. Para saberlo hace falta Instruments, de Xcode.
@@ -69,6 +70,7 @@ Si falta una GPU en Vulkan, mira si `VK_ICD_FILENAMES` limita los drivers.
 |---|---|
 | `assets/cuda/kernels.ptx` | `FORJA_NVRTC_LIB=/ruta/libnvrtc.so.12 cargo test build_ptx -- --ignored` |
 | `assets/npu/*` | `python scripts/build_npu_kernels.py`, con mlir-aie 1.5.0 y Peano |
+| `tests/data/ggml.safetensors` | `python scripts/gen_ggml_fixtures.py DIR`, con las bibliotecas de llama.cpp en `DIR` |
 | `tests/data/torch.safetensors` | `python scripts/gen_fixtures.py`, con PyTorch |
 
 Un test falla si `kernels.c` cambia y el PTX no.
@@ -76,4 +78,5 @@ Un test falla si `kernels.c` cambia y el PTX no.
 ## Código de terceros
 
 - La secuencia de comandos de `xdna.rs` sigue el módulo `direct` de taconite 0.1.1 (Apache-2.0).
+- Los cuantizadores de `src/quant.rs` siguen los de referencia de ggml (MIT).
 - `assets/npu` se compila a partir de un diseño de mlir-aie (Apache-2.0 con excepción LLVM).
