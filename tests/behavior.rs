@@ -218,11 +218,12 @@ fn incompatible_shapes_panic() {
     let _ = &Tensor::ones(&[2, 3], &d) + &Tensor::ones(&[2], &d);
 }
 
-/// The CPU runs softmax and convolutions in one pass each. These sizes reach every branch of
-/// both, twice, so that the second round also writes into reused buffers. Threads only pack
-/// windows into memory they used before when there are few of them: `RAYON_NUM_THREADS=1`.
+/// The CPU runs softmax, convolutions, pooling and their gradients in one pass each. These sizes
+/// reach every branch, twice, so that the second round also writes into reused buffers. One
+/// thread packs every block into the memory it used for the one before and accumulates the
+/// kernel gradient over all of them; three threads split that gradient into parts.
 #[test]
-fn cpu_softmax_and_convolution_match_their_definitions() {
+fn cpu_softmax_convolution_and_pooling_match_their_definitions() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(5);
     let worst = |got: &Tensor, want: &[f64]| {
@@ -236,60 +237,129 @@ fn cpu_softmax_and_convolution_match_their_definitions() {
         };
         got.to_vec().iter().zip(want).map(diff).fold(0.0, f64::max)
     };
-    for _ in 0..2 {
-        let (rows, n) = (150, 307);
-        let mut x: Vec<f32> = (0..rows * n).map(|_| rng.normal() * 4.0).collect();
-        (x[3], x[n + 5], x[2 * n]) = (f32::NEG_INFINITY, -500.0, 90.0);
-        let (mut soft, mut log) = (Vec::new(), Vec::new());
-        for row in x.chunks(n) {
-            let m = row.iter().copied().fold(f32::MIN, f32::max) as f64;
-            let s: f64 = row.iter().map(|&v| (v as f64 - m).exp()).sum();
-            soft.extend(row.iter().map(|&v| (v as f64 - m).exp() / s));
-            log.extend(row.iter().map(|&v| v as f64 - m - s.ln()));
-        }
-        let t = Tensor::from_vec(x, &[rows, n], &cpu);
-        assert!(worst(&t.softmax(1), &soft) < 1e-6);
-        assert!(worst(&t.log_softmax(1), &log) < 5e-6);
-        // The same along the first axis, where whole lines are handled at a time.
-        let t = t.transpose(0, 1);
-        assert!(worst(&t.softmax(0).transpose(0, 1), &soft) < 1e-6);
-        assert!(worst(&t.log_softmax(0).transpose(0, 1), &log) < 5e-6);
-
-        // Several blocks per image, padding wider than the kernel, and a kernel that only fits
-        // thanks to the padding.
-        for (xs, ws, stride, pad) in [
-            ([3, 8, 37, 41], [7, 8, 3, 4], 1, 2),
-            ([3, 8, 37, 41], [7, 8, 3, 4], 2, 1),
-            ([2, 3, 20, 19], [4, 3, 5, 2], 3, 0),
-            ([1, 2, 5, 5], [2, 2, 2, 2], 2, 3),
-            ([2, 1, 1, 2], [3, 1, 3, 4], 1, 1),
-        ] {
-            let x = Tensor::randn(&xs, &mut rng, &cpu);
-            let w = Tensor::randn(&ws, &mut rng, &cpu);
-            let (xv, wv) = (x.to_vec(), w.to_vec());
-            let [n, c, h, wd] = xs;
-            let [out, _, kh, kw] = ws;
-            let (lh, lw) = (
-                (h + 2 * pad - kh) / stride + 1,
-                (wd + 2 * pad - kw) / stride + 1,
-            );
-            let mut want = Vec::new();
-            for (i, o, y, xo) in indices(n, out, lh, lw) {
-                let mut sum = 0.0f64;
-                for (ch, ky, kx) in (0..c * kh * kw).map(|r| (r / (kh * kw), r / kw % kh, r % kw)) {
-                    let (iy, ix) = (y * stride + ky, xo * stride + kx);
-                    if (pad..h + pad).contains(&iy) && (pad..wd + pad).contains(&ix) {
-                        let v = xv[((i * c + ch) * h + iy - pad) * wd + ix - pad];
-                        sum += v as f64 * wv[((o * c + ch) * kh + ky) * kw + kx] as f64;
-                    }
-                }
-                want.push(sum);
+    for threads in [1, 1, 3, 3] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let (rows, n) = (150, 307);
+            let mut x: Vec<f32> = (0..rows * n).map(|_| rng.normal() * 4.0).collect();
+            (x[3], x[n + 5], x[2 * n]) = (f32::NEG_INFINITY, -500.0, 90.0);
+            let (mut soft, mut log) = (Vec::new(), Vec::new());
+            for row in x.chunks(n) {
+                let m = row.iter().copied().fold(f32::MIN, f32::max) as f64;
+                let s: f64 = row.iter().map(|&v| (v as f64 - m).exp()).sum();
+                soft.extend(row.iter().map(|&v| (v as f64 - m).exp() / s));
+                log.extend(row.iter().map(|&v| v as f64 - m - s.ln()));
             }
-            let got = x.conv2d(&w, stride, pad);
-            assert_eq!(got.shape(), [n, out, lh, lw]);
-            let err = worst(&got, &want);
-            assert!(err < 1e-4, "conv {xs:?} {ws:?} {stride} {pad}: error {err}");
-        }
+            let t = Tensor::from_vec(x, &[rows, n], &cpu);
+            assert!(worst(&t.softmax(1), &soft) < 1e-6);
+            assert!(worst(&t.log_softmax(1), &log) < 5e-6);
+            // The same along the first axis, where whole lines are handled at a time.
+            let t = t.transpose(0, 1);
+            assert!(worst(&t.softmax(0).transpose(0, 1), &soft) < 1e-6);
+            assert!(worst(&t.log_softmax(0).transpose(0, 1), &log) < 5e-6);
+
+            // Several blocks per image, padding wider than the kernel, a kernel that only fits thanks
+            // to the padding, and a single image, whose input gradient is split by channels. The
+            // gradients are those of `sum(conv * r)`.
+            for (xs, ws, stride, pad) in [
+                ([3, 8, 37, 41], [7, 8, 3, 4], 1, 2),
+                ([3, 8, 37, 41], [7, 8, 3, 4], 2, 1),
+                ([2, 3, 20, 19], [4, 3, 5, 2], 3, 0),
+                ([1, 2, 5, 5], [2, 2, 2, 2], 2, 3),
+                ([2, 1, 1, 2], [3, 1, 3, 4], 1, 1),
+                ([1, 9, 30, 30], [5, 9, 3, 3], 1, 1),
+            ] {
+                let x = Tensor::randn(&xs, &mut rng, &cpu).requires_grad();
+                let w = Tensor::randn(&ws, &mut rng, &cpu).requires_grad();
+                let (xv, wv) = (x.to_vec(), w.to_vec());
+                let [n, c, h, wd] = xs;
+                let [out, _, kh, kw] = ws;
+                let (lh, lw) = (
+                    (h + 2 * pad - kh) / stride + 1,
+                    (wd + 2 * pad - kw) / stride + 1,
+                );
+                let r = Tensor::randn(&[n, out, lh, lw], &mut rng, &cpu);
+                let rv = r.to_vec();
+                let mut want = Vec::new();
+                let (mut want_gx, mut want_gw) = (vec![0.0f64; xv.len()], vec![0.0f64; wv.len()]);
+                for (at, (i, o, y, xo)) in indices(n, out, lh, lw).enumerate() {
+                    let mut sum = 0.0f64;
+                    for (ch, ky, kx) in
+                        (0..c * kh * kw).map(|r| (r / (kh * kw), r / kw % kh, r % kw))
+                    {
+                        let (iy, ix) = (y * stride + ky, xo * stride + kx);
+                        if (pad..h + pad).contains(&iy) && (pad..wd + pad).contains(&ix) {
+                            let xi = ((i * c + ch) * h + iy - pad) * wd + ix - pad;
+                            let wi = ((o * c + ch) * kh + ky) * kw + kx;
+                            sum += xv[xi] as f64 * wv[wi] as f64;
+                            want_gx[xi] += rv[at] as f64 * wv[wi] as f64;
+                            want_gw[wi] += rv[at] as f64 * xv[xi] as f64;
+                        }
+                    }
+                    want.push(sum);
+                }
+                let got = x.conv2d(&w, stride, pad);
+                assert_eq!(got.shape(), [n, out, lh, lw]);
+                let err = worst(&got, &want);
+                assert!(err < 1e-4, "conv {xs:?} {ws:?} {stride} {pad}: error {err}");
+                let grads = (&got * &r).sum().backward();
+                let err = worst(grads.get(&x).unwrap(), &want_gx);
+                assert!(
+                    err < 1e-4,
+                    "input gradient {xs:?} {ws:?} {stride} {pad}: error {err}"
+                );
+                let err = worst(grads.get(&w).unwrap(), &want_gw);
+                assert!(
+                    err < 1e-3,
+                    "kernel gradient {xs:?} {ws:?} {stride} {pad}: error {err}"
+                );
+                // The kernel gradient alone, as for a first layer.
+                let only = (&x.detach().conv2d(&w, stride, pad) * &r).sum().backward();
+                assert!(only.get(&x).is_none());
+                assert!(worst(only.get(&w).unwrap(), &want_gw) < 1e-3);
+            }
+
+            // Pooling of small integers, so that windows have ties, which share the gradient.
+            for (xs, size, stride) in [
+                ([2, 3, 9, 8], 2, 2),
+                ([2, 3, 9, 11], 3, 2),
+                ([4, 40, 30, 31], 3, 1),
+            ] {
+                let [n, c, h, wd] = xs;
+                let xv: Vec<f32> = (0..n * c * h * wd)
+                    .map(|_| (rng.normal() * 1.5).round())
+                    .collect();
+                let x = Tensor::from_vec(xv.clone(), &xs, &cpu).requires_grad();
+                let (lh, lw) = ((h - size) / stride + 1, (wd - size) / stride + 1);
+                let r = Tensor::randn(&[n, c, lh, lw], &mut rng, &cpu);
+                let rv = r.to_vec();
+                let (mut want, mut want_gx) = (Vec::new(), vec![0.0f64; xv.len()]);
+                for (at, (i, ch, y, xo)) in indices(n, c, lh, lw).enumerate() {
+                    let window: Vec<usize> = (0..size * size)
+                        .map(|j| {
+                            ((i * c + ch) * h + y * stride + j / size) * wd + xo * stride + j % size
+                        })
+                        .collect();
+                    let m = window.iter().map(|&j| xv[j]).fold(f32::MIN, f32::max);
+                    let ties: Vec<_> = window.into_iter().filter(|&j| xv[j] == m).collect();
+                    for &j in &ties {
+                        want_gx[j] += rv[at] as f64 / ties.len() as f64;
+                    }
+                    want.push(m as f64);
+                }
+                let got = x.max_pool2d(size, stride);
+                assert_eq!(worst(&got, &want), 0.0, "pool {xs:?} {size} {stride}");
+                let gx = (&got * &r).sum().backward();
+                let err = worst(gx.get(&x).unwrap(), &want_gx);
+                assert!(
+                    err < 1e-6,
+                    "pool gradient {xs:?} {size} {stride}: error {err}"
+                );
+            }
+        });
     }
 }
 

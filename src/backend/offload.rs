@@ -89,4 +89,16 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
         Cpu.conv2d(x, weight, c)
     }
+    fn conv2d_input_grad(&self, g: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
+        Cpu.conv2d_input_grad(g, weight, c)
+    }
+    fn conv2d_weight_grad(&self, g: &Buf, x: &Buf, c: Conv) -> Option<Buf> {
+        Cpu.conv2d_weight_grad(g, x, c)
+    }
+    fn max_pool2d(&self, x: &Buf, w: Windows) -> Option<Buf> {
+        Cpu.max_pool2d(x, w)
+    }
+    fn max_pool2d_grad(&self, x: &Buf, y: &Buf, g: &Buf, w: Windows) -> Option<Buf> {
+        Cpu.max_pool2d_grad(x, y, g, w)
+    }
 }

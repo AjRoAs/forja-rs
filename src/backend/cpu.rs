@@ -296,6 +296,115 @@ impl Ptr {
     }
 }
 
+/// Output rows per packed block when windows have `k` values, and the number of blocks.
+fn conv_rows(c: &Conv, k: usize) -> (usize, usize) {
+    let rows = (CONV_BLOCK / (k * c.lw()).max(1)).clamp(1, c.lh());
+    (rows, c.lh().div_ceil(rows))
+}
+
+/// Walks line `r` (kernel value `(ch, ky, kx)`) of the windows of `rows` output rows from `y0`:
+/// `f(dy, lo, hi, src)` says that output columns `lo..hi` of row `y0 + dy` read the image from
+/// offset `src` on, one stride apart, and that the other columns read padding.
+#[inline(always)]
+fn conv_line(
+    c: &Conv,
+    r: usize,
+    y0: usize,
+    rows: usize,
+    mut f: impl FnMut(usize, usize, usize, usize),
+) {
+    let lw = c.lw();
+    let (ch, ky, kx) = (r / (c.kh * c.kw), r / c.kw % c.kh, r % c.kw);
+    let lo = c.padding.saturating_sub(kx).div_ceil(c.stride).min(lw);
+    let hi = (c.w + c.padding)
+        .checked_sub(kx + 1)
+        .map_or(0, |last| last / c.stride + 1)
+        .clamp(lo, lw);
+    for dy in 0..rows {
+        let iy = (y0 + dy) * c.stride + ky;
+        if iy < c.padding || iy >= c.h + c.padding || lo == hi {
+            f(dy, 0, 0, 0);
+        } else {
+            f(
+                dy,
+                lo,
+                hi,
+                (ch * c.h + iy - c.padding) * c.w + lo * c.stride + kx - c.padding,
+            );
+        }
+    }
+}
+
+/// Packs lines `lines` of the windows of output rows `y0..y0 + rows` of one image as
+/// `[lines, rows * lw]` into `cols`.
+fn conv_pack(
+    c: &Conv,
+    img: &[f32],
+    y0: usize,
+    rows: usize,
+    lines: std::ops::Range<usize>,
+    cols: &mut [f32],
+) {
+    let (lw, s) = (c.lw(), c.stride);
+    for (r, line) in lines.zip(cols.chunks_exact_mut(rows * lw)) {
+        conv_line(c, r, y0, rows, |dy, lo, hi, src| {
+            let dst = &mut line[dy * lw..][..lw];
+            dst[..lo].fill(0.0);
+            dst[hi..].fill(0.0);
+            if s == 1 {
+                dst[lo..hi].copy_from_slice(&img[src..][..hi - lo]);
+            } else {
+                dst[lo..hi]
+                    .iter_mut()
+                    .zip(img[src..].iter().step_by(s))
+                    .for_each(|(d, &v)| *d = v);
+            }
+        });
+    }
+}
+
+/// Adjoint of [`conv_pack`]: adds the packed lines back into the image, of which `img` starts at
+/// offset `base`.
+fn conv_unpack_add(
+    c: &Conv,
+    img: &mut [f32],
+    base: usize,
+    y0: usize,
+    rows: usize,
+    lines: std::ops::Range<usize>,
+    cols: &[f32],
+) {
+    let (lw, s) = (c.lw(), c.stride);
+    for (r, line) in lines.zip(cols.chunks_exact(rows * lw)) {
+        conv_line(c, r, y0, rows, |dy, lo, hi, src| {
+            let from = &line[dy * lw + lo..dy * lw + hi];
+            if lo == hi {
+                return;
+            }
+            let dst = &mut img[src - base..];
+            if s == 1 {
+                dst.iter_mut().zip(from).for_each(|(d, &v)| *d += v);
+            } else {
+                dst.iter_mut()
+                    .step_by(s)
+                    .zip(from)
+                    .for_each(|(d, &v)| *d += v);
+            }
+        });
+    }
+}
+
+/// Calls `f(window, offset of its first value)` for every window of one `h x w` plane.
+#[inline(always)]
+fn pool_windows(w: &Windows, mut f: impl FnMut(usize, usize)) {
+    let lw = w.lw();
+    for y in 0..w.lh() {
+        for x in 0..lw {
+            f(y * lw + x, y * w.stride * w.w + x * w.stride);
+        }
+    }
+}
+
 pub(crate) fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + (GELU_A * (x + GELU_B * x * x * x)).tanh())
 }
@@ -572,8 +681,7 @@ impl Backend for Cpu {
         // A block is a few output rows of one image. Its windows are packed as `[k, positions]`,
         // and their product with the kernel lands directly in the `[out, lh, lw]` layout. Read as
         // column-major matrices all three are contiguous, which is what `gemm` is fastest on.
-        let rows = (CONV_BLOCK / (k * lw)).clamp(1, lh);
-        let blocks = lh.div_ceil(rows);
+        let (rows, blocks) = conv_rows(&c, k);
         let ptr = Ptr(out.as_mut_ptr());
         (0..c.n * blocks).into_par_iter().for_each_init(
             || vec![0.0f32; k * rows * lw],
@@ -581,34 +689,7 @@ impl Backend for Cpu {
                 let (i, y0) = (b / blocks, b % blocks * rows);
                 let p = rows.min(lh - y0) * lw;
                 let img = &x[i * image..][..image];
-                for (r, line) in cols[..k * p].chunks_exact_mut(p).enumerate() {
-                    let (ch, ky, kx) = (r / (c.kh * c.kw), r / c.kw % c.kh, r % c.kw);
-                    // Output columns lo..hi read inside the image; the rest is padding.
-                    let lo = c.padding.saturating_sub(kx).div_ceil(c.stride).min(lw);
-                    let hi = (c.w + c.padding)
-                        .checked_sub(kx + 1)
-                        .map_or(0, |last| last / c.stride + 1)
-                        .clamp(lo, lw);
-                    for (dy, dst) in line.chunks_exact_mut(lw).enumerate() {
-                        let iy = (y0 + dy) * c.stride + ky;
-                        if iy < c.padding || iy >= c.h + c.padding || lo == hi {
-                            dst.fill(0.0);
-                            continue;
-                        }
-                        let src = &img[(ch * c.h + iy - c.padding) * c.w..][..c.w];
-                        let src = &src[lo * c.stride + kx - c.padding..];
-                        dst[..lo].fill(0.0);
-                        dst[hi..].fill(0.0);
-                        if c.stride == 1 {
-                            dst[lo..hi].copy_from_slice(&src[..hi - lo]);
-                        } else {
-                            dst[lo..hi]
-                                .iter_mut()
-                                .zip(src.iter().step_by(c.stride))
-                                .for_each(|(d, &s)| *d = s);
-                        }
-                    }
-                }
+                conv_pack(&c, img, y0, p / lw, 0..k, &mut cols[..k * p]);
                 // SAFETY: the assert above bounds the kernel, `cols` holds `k * p` values, and
                 // blocks write disjoint `out x p` parts of `out`.
                 unsafe {
@@ -636,6 +717,210 @@ impl Backend for Cpu {
                 }
             },
         );
+        Some(buf(out))
+    }
+
+    fn conv2d_input_grad(&self, g: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
+        let (g, weight) = (data(g), data(weight));
+        let (lh, lw) = (c.lh(), c.lw());
+        let (plane, kk, l) = (c.h * c.w, c.kh * c.kw, lh * lw);
+        let k = c.c * kk;
+        assert!(g.len() >= c.n * c.out * l && weight.len() >= c.out * k);
+        let mut out = scratch(c.n * c.c * plane);
+        if out.is_empty() {
+            return Some(buf(out));
+        }
+        // A task owns some channels of one image, so tasks write disjoint planes; images alone
+        // would leave threads idle on small batches. A block of output rows multiplies its part
+        // of the gradient by the kernel, `[lines, positions] = W^T G`, and adds the windows back
+        // into the image. Blocks of one image overlap, so they run in order.
+        let groups = (2 * rayon::current_num_threads())
+            .div_ceil(c.n)
+            .clamp(1, c.c);
+        let per = c.c.div_ceil(groups);
+        let groups = c.c.div_ceil(per);
+        let (rows, blocks) = conv_rows(&c, per * kk);
+        let ptr = Ptr(out.as_mut_ptr());
+        (0..c.n * groups).into_par_iter().for_each_init(
+            || vec![0.0f32; per * kk * rows * lw],
+            |cols, t| {
+                let (i, ch0) = (t / groups, t % groups * per);
+                let ch1 = (ch0 + per).min(c.c);
+                let base = ch0 * plane;
+                // SAFETY: tasks own disjoint channel ranges of `out`.
+                let img = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        ptr.get().add(i * c.c * plane + base),
+                        (ch1 - ch0) * plane,
+                    )
+                };
+                img.fill(0.0);
+                let lines = ch0 * kk..ch1 * kk;
+                let gi = &g[i * c.out * l..][..c.out * l];
+                for y0 in (0..blocks).map(|b| b * rows) {
+                    let p = rows.min(lh - y0) * lw;
+                    let cols = &mut cols[..lines.len() * p];
+                    // SAFETY: the assert above bounds `g` and the kernel; `cols` holds
+                    // `lines * p` values.
+                    unsafe {
+                        gemm::gemm(
+                            p,
+                            lines.len(),
+                            c.out,
+                            cols.as_mut_ptr(),
+                            p as isize,
+                            1,
+                            false,
+                            gi.as_ptr().add(y0 * lw),
+                            l as isize,
+                            1,
+                            weight.as_ptr().add(lines.start),
+                            1,
+                            k as isize,
+                            0.0,
+                            1.0,
+                            false,
+                            false,
+                            false,
+                            gemm::Parallelism::None,
+                        )
+                    }
+                    conv_unpack_add(&c, img, base, y0, p / lw, lines.clone(), cols);
+                }
+            },
+        );
+        Some(buf(out))
+    }
+
+    fn conv2d_weight_grad(&self, g: &Buf, x: &Buf, c: Conv) -> Option<Buf> {
+        let (g, x) = (data(g), data(x));
+        let (lh, lw) = (c.lh(), c.lw());
+        let (image, k, l) = (c.c * c.h * c.w, c.c * c.kh * c.kw, lh * lw);
+        assert!(g.len() >= c.n * c.out * l && x.len() >= c.n * image);
+        let size = c.out * k;
+        if size == 0 || c.n * l == 0 {
+            return Some(buf(vec![0.0; size]));
+        }
+        // `gw^T [k, out]` is the sum over blocks of `cols [k, positions] G^T`, accumulated per
+        // part. Parts are fixed runs of blocks, so the sum does not depend on scheduling.
+        let (rows, blocks) = conv_rows(&c, k);
+        let items = c.n * blocks;
+        let parts = rayon::current_num_threads()
+            .min(items)
+            .min((1 << 24) / size)
+            .max(1);
+        let per = items.div_ceil(parts);
+        let parts = items.div_ceil(per);
+        let par = if parts == 1 {
+            gemm::Parallelism::Rayon(0)
+        } else {
+            gemm::Parallelism::None
+        };
+        let partial: Vec<Buf> = (0..parts)
+            .into_par_iter()
+            .map(|part| {
+                let mut acc = scratch(size);
+                let mut cols = scratch(k * rows * lw);
+                for (j, b) in (part * per..((part + 1) * per).min(items)).enumerate() {
+                    let (i, y0) = (b / blocks, b % blocks * rows);
+                    let p = rows.min(lh - y0) * lw;
+                    let img = &x[i * image..][..image];
+                    conv_pack(&c, img, y0, p / lw, 0..k, &mut cols[..k * p]);
+                    // SAFETY: the assert above bounds `g`; `acc` holds `out * k` values and
+                    // `cols` `k * p`. The first block overwrites `acc`, the others add to it.
+                    unsafe {
+                        gemm::gemm(
+                            k,
+                            c.out,
+                            p,
+                            acc.as_mut_ptr(),
+                            k as isize,
+                            1,
+                            j > 0,
+                            cols.as_ptr(),
+                            1,
+                            p as isize,
+                            g.as_ptr().add(i * c.out * l + y0 * lw),
+                            l as isize,
+                            1,
+                            1.0,
+                            1.0,
+                            false,
+                            false,
+                            false,
+                            par,
+                        )
+                    }
+                }
+                drop(buf(cols));
+                buf(acc)
+            })
+            .collect();
+        let rest: Vec<&[f32]> = partial[1..].iter().map(data).collect();
+        let mut out = scratch(size);
+        let first = data(&partial[0]);
+        for_rows(&mut out, 1, |s, chunk| {
+            chunk.copy_from_slice(&first[s..s + chunk.len()]);
+            for r in &rest {
+                chunk.iter_mut().zip(&r[s..]).for_each(|(o, &v)| *o += v);
+            }
+        });
+        Some(buf(out))
+    }
+
+    fn max_pool2d(&self, x: &Buf, w: Windows) -> Option<Buf> {
+        let x = data(x);
+        let (plane, l) = (w.h * w.w, w.lh() * w.lw());
+        assert!(x.len() >= w.n * w.c * plane);
+        let mut out = scratch(w.n * w.c * l);
+        for_rows(&mut out, l.max(1), |s, chunk| {
+            for (j, y) in chunk.chunks_exact_mut(l).enumerate() {
+                let img = &x[(s / l + j) * plane..][..plane];
+                pool_windows(&w, |o, at| {
+                    let mut m = f32::NEG_INFINITY;
+                    for r in 0..w.kh {
+                        for &v in &img[at + r * w.w..][..w.kw] {
+                            m = m.max(v);
+                        }
+                    }
+                    y[o] = m;
+                });
+            }
+        });
+        Some(buf(out))
+    }
+
+    fn max_pool2d_grad(&self, x: &Buf, y: &Buf, g: &Buf, w: Windows) -> Option<Buf> {
+        let (x, y, g) = (data(x), data(y), data(g));
+        let (plane, l) = (w.h * w.w, w.lh() * w.lw());
+        assert!(x.len() >= w.n * w.c * plane && y.len().min(g.len()) >= w.n * w.c * l);
+        let mut out = scratch(w.n * w.c * plane);
+        for_rows(&mut out, plane.max(1), |s, chunk| {
+            for (j, gx) in chunk.chunks_exact_mut(plane).enumerate() {
+                let at_plane = s / plane + j;
+                let img = &x[at_plane * plane..][..plane];
+                let (y, g) = (&y[at_plane * l..][..l], &g[at_plane * l..][..l]);
+                gx.fill(0.0);
+                pool_windows(&w, |o, at| {
+                    let rows = (0..w.kh).map(|r| at + r * w.w);
+                    let ties: usize = rows
+                        .clone()
+                        .map(|i| img[i..i + w.kw].iter().filter(|&&v| v == y[o]).count())
+                        .sum();
+                    if ties == 0 {
+                        return;
+                    }
+                    let share = g[o] / ties as f32;
+                    for i in rows {
+                        for (d, &v) in gx[i..i + w.kw].iter_mut().zip(&img[i..i + w.kw]) {
+                            if v == y[o] {
+                                *d += share;
+                            }
+                        }
+                    }
+                });
+            }
+        });
         Some(buf(out))
     }
 }

@@ -44,7 +44,7 @@ opt.step(&loss.backward());
 ## Límites
 
 - No hay cuantización, `f16` nativo, segundas derivadas ni varias GPU a la vez.
-- `Conv2d` no tiene grupos ni dilatación, y copia todas las ventanas: gasta mucha memoria con imágenes grandes.
+- `Conv2d` no tiene grupos ni dilatación. En GPU sus gradientes copian todas las ventanas (en Vulkan, también hacia delante): gastan mucha memoria con imágenes grandes.
 - `gelu` es la aproximación tanh, no la versión exacta que PyTorch usa por defecto.
 - Las formas incompatibles hacen `panic!`; abrir un dispositivo o leer un archivo devuelve `Result`.
 
@@ -66,4 +66,4 @@ cargo test --no-default-features                # solo CPU
 
 ## Añadir hardware
 
-Implementa el trait `Backend` (`src/backend/mod.rs`): 12 métodos obligatorios y 2 opcionales (softmax y conv2d en una pasada, hoy solo en la CPU). El autograd, las capas y los optimizadores no cambian.
+Implementa el trait `Backend` (`src/backend/mod.rs`): 12 métodos obligatorios y 6 opcionales (softmax, conv2d con sus dos gradientes y max_pool2d con el suyo, cada uno en una pasada). La CPU los tiene todos; CUDA, HIP y OpenCL, softmax y conv2d hacia delante. El autograd, las capas y los optimizadores no cambian.
