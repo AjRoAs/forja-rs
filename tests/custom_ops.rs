@@ -1,0 +1,92 @@
+//! Kernels from outside forja: run on every device that has a form for them, with gradients,
+//! and found by name once registered. The operation is the one of examples/custom_kernel.
+
+#[path = "../examples/custom_kernel/swish.rs"]
+mod swish;
+
+use forja::custom::{self, Kernel};
+use forja::{DType, Device, Status, Tensor};
+use std::sync::Arc;
+use swish::Swish;
+
+/// Devices with their ids, the CPU first.
+fn devices() -> Vec<(String, Device)> {
+    // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
+    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
+        Ok(only) => only.split(',').map(String::from).collect(),
+        Err(_) => {
+            let usable = Device::list().into_iter().filter(|d| d.status != Status::DetectedOnly);
+            usable.map(|d| d.id).collect()
+        }
+    };
+    let others = ids.into_iter().filter(|id| id != "cpu").map(|id| {
+        let d = Device::open(&id).unwrap();
+        (id, d)
+    });
+    std::iter::once(("cpu".to_string(), Device::cpu())).chain(others).collect()
+}
+
+fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
+    a.to_vec().iter().zip(b.to_vec()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+}
+
+/// Backends that run one of the kernel's forms: the CPU closure, WGSL on `gpu`, C on HIP and
+/// OpenCL, and C on CUDA when NVRTC is there. NPUs run none, so the op falls back.
+fn has_form(id: &str) -> bool {
+    let api = id.split(':').next().unwrap_or(id);
+    match api {
+        "cpu" | "gpu" | "hip" | "opencl" => true,
+        "cuda" => std::env::var("FORJA_NVRTC_LIB").is_ok(),
+        _ => false,
+    }
+}
+
+#[test]
+fn kernels_run_on_every_device_and_train() {
+    let swish = Arc::new(Swish::new(1.702));
+    for (id, dev) in devices() {
+        let values: Vec<f32> = (0..1000).map(|i| (i as f32 * 0.37).sin() * 6.0).collect();
+        let x = Tensor::from_vec(values, &[10, 100], &dev).requires_grad();
+        let ran = Tensor::launch(&swish.kernel, &[&x], &[1.702f32.to_bits()], x.shape(), DType::F32);
+        let want = swish.composed(&x.detach());
+        match ran {
+            Some(y) => assert!(max_diff(&y, &want) < 1e-5, "kernel on {id}"),
+            None => assert!(!has_form(&id), "no kernel ran on {id}"),
+        }
+        let y = Tensor::custom(swish.clone(), &[&x]);
+        assert!(max_diff(&y, &want) < 1e-5, "custom op on {}", dev.name());
+        let w = Tensor::from_vec((0..1000).map(|i| (i % 7) as f32 - 3.0).collect(), &[10, 100], &dev);
+        let g = (&y * &w).sum().backward();
+        let x2 = x.detach().requires_grad();
+        let g2 = (&swish.composed(&x2) * &w).sum().backward();
+        let diff = max_diff(g.get(&x).unwrap(), g2.get(&x2).unwrap());
+        assert!(diff < 1e-5, "gradient on {}: {diff}", dev.name());
+    }
+}
+
+#[test]
+fn kernels_without_a_form_fall_back() {
+    let only_cpu = Kernel { name: "only_cpu".into(), ..Swish::new(1.0).kernel };
+    let none = Kernel { name: "nothing".into(), ..Default::default() };
+    let only_cpu = Kernel { wgsl: None, c: None, ..only_cpu };
+    for (id, dev) in devices() {
+        let x = Tensor::ones(&[4], &dev);
+        assert!(Tensor::launch(&none, &[&x], &[], &[4], DType::F32).is_none(), "{id}");
+        let ran = Tensor::launch(&only_cpu, &[&x], &[1.0f32.to_bits()], &[4], DType::F32);
+        assert_eq!(ran.is_some(), id == "cpu" || id.starts_with("xdna") || id.starts_with("qnn"), "{id}");
+    }
+}
+
+#[test]
+fn registered_operations_are_found_by_name() {
+    custom::register(Arc::new(Swish::new(2.0)));
+    let op = custom::lookup("swish_beta").expect("registered");
+    assert_eq!(op.name(), "swish_beta");
+    assert!(custom::lookup("not_registered").is_none());
+    let x = Tensor::from_vec(vec![-1.0, 0.0, 2.0], &[3], &Device::cpu());
+    let y = Tensor::custom(op, &[&x]).to_vec();
+    let want: Vec<f32> = [-1.0f32, 0.0, 2.0].iter().map(|&x| x / (1.0 + (-2.0 * x).exp())).collect();
+    for (a, b) in y.iter().zip(&want) {
+        assert!((a - b).abs() < 1e-6);
+    }
+}
