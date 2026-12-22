@@ -1,23 +1,37 @@
 //! Layers. Parameter names and layouts follow PyTorch, so its state dicts load directly.
 
-use crate::{Device, Rng, Tensor};
+use crate::{DType, Device, Rng, Tensor};
 use std::sync::{Arc, RwLock};
 
-/// A trainable tensor shared between a layer and its optimizer.
+/// A tensor shared between a layer and its optimizer. It is trainable if its type is a float one.
 #[derive(Clone)]
 pub struct Param(Arc<RwLock<Tensor>>);
 
 impl Param {
     pub fn new(t: &Tensor) -> Param {
-        Param(Arc::new(RwLock::new(t.requires_grad())))
+        Param(Arc::new(RwLock::new(trainable(t))))
     }
     pub fn get(&self) -> Tensor {
         self.0.read().unwrap().clone()
     }
+    /// Changes the value. The type stays.
     pub fn set(&self, t: &Tensor) {
         let mut cur = self.0.write().unwrap();
         assert_eq!(cur.shape(), t.shape(), "parameter shape changed");
-        *cur = t.requires_grad();
+        *cur = trainable(&t.detach().to_dtype(cur.dtype()));
+    }
+    /// Changes the type, for example to quantize the weight of a [`Linear`] or [`Embedding`].
+    pub fn convert(&self, dtype: DType) {
+        let mut cur = self.0.write().unwrap();
+        *cur = trainable(&cur.detach().to_dtype(dtype));
+    }
+}
+
+fn trainable(t: &Tensor) -> Tensor {
+    if t.dtype().is_float() {
+        t.requires_grad()
+    } else {
+        t.detach()
     }
 }
 
@@ -63,7 +77,7 @@ fn weight_bias(weight: &Param, bias: &Option<Param>) -> Vec<(String, Param)> {
 
 impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Tensor {
-        let y = x.matmul(&self.weight.get().transpose(0, 1));
+        let y = x.matmul_t(&self.weight.get());
         self.bias.as_ref().map_or(y.clone(), |b| &y + &b.get())
     }
     fn params(&self) -> Vec<(String, Param)> {
@@ -130,6 +144,10 @@ impl LayerNorm {
 
 impl Module for LayerNorm {
     fn forward(&self, x: &Tensor) -> Tensor {
+        if x.dtype().is_float() && x.dtype() != DType::F32 {
+            // The squares of ordinary activations overflow in `F16`.
+            return self.forward(&x.to_dtype(DType::F32)).to_dtype(x.dtype());
+        }
         let x = x - &x.mean_axis(-1);
         let std = (x.square().mean_axis(-1) + self.eps).sqrt();
         &(&(&x / &std) * &self.weight.get()) + &self.bias.get()
@@ -168,7 +186,7 @@ pub fn dropout(x: &Tensor, p: f32, rng: &mut Rng) -> Tensor {
     let mask = (0..x.len())
         .map(|_| if rng.uniform() < p { 0.0 } else { keep })
         .collect();
-    x * &Tensor::from_vec(mask, x.shape(), x.device())
+    x * &Tensor::from_vec(mask, x.shape(), x.device()).to_dtype(x.dtype())
 }
 
 /// Multi-head self-attention on `[batch, time, size]`.
@@ -219,7 +237,8 @@ impl Module for SelfAttention {
             let mask = (0..t * t)
                 .map(|i| if i % t > i / t { -1e9 } else { 0.0 })
                 .collect();
-            scores = &scores + &Tensor::from_vec(mask, &[t, t], x.device());
+            let mask = Tensor::from_vec(mask, &[t, t], x.device());
+            scores = &scores + &mask.to_dtype(scores.dtype());
         }
         let y = scores.softmax(-1).matmul(&v);
         self.out

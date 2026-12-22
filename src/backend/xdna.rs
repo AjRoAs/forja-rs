@@ -404,10 +404,25 @@ fn to_bf16(x: f32) -> u16 {
     if x.is_nan() { 0x7fc0 } else { rounded }
 }
 
+/// Values the NPU can take after rounding, if any.
+trait Element: Copy + Sync {
+    fn bits(self) -> u16;
+}
+impl Element for f32 {
+    fn bits(self) -> u16 {
+        to_bf16(self)
+    }
+}
+impl Element for half::bf16 {
+    fn bits(self) -> u16 {
+        self.to_bits()
+    }
+}
+
 /// Copies a `rows x cols` block of a strided matrix into a padded bf16 block.
 fn pack(
     dst: &mut Shared,
-    src: &[f32],
+    src: &[impl Element],
     rows: usize,
     cols: usize,
     row_stride: usize,
@@ -422,12 +437,12 @@ fn pack(
         if col_stride == 1 {
             line.iter_mut()
                 .zip(&src[..cols])
-                .for_each(|(d, &s)| *d = to_bf16(s));
+                .for_each(|(d, &s)| *d = s.bits());
         } else {
             line.iter_mut()
                 .zip(src.iter().step_by(col_stride))
                 .take(cols)
-                .for_each(|(d, &s)| *d = to_bf16(s));
+                .for_each(|(d, &s)| *d = s.bits());
         }
         line[cols..].fill(0);
     }
@@ -441,7 +456,7 @@ impl Xdna {
         Ok(Xdna(Mutex::new(Array::open(node)?)))
     }
 
-    fn run(&self, a: &[f32], b: &[f32], d: MatMul, out: &mut [f32]) -> io::Result<()> {
+    fn run(&self, a: &[f32], b: &[impl Element], d: MatMul, out: &mut [f32]) -> io::Result<()> {
         let MatMul {
             m, k, n, ta, tb, ..
         } = d;
@@ -548,6 +563,15 @@ impl MatMulEngine for Xdna {
     }
     fn product(&self, a: &[f32], b: &[f32], d: MatMul, out: &mut [f32]) -> crate::Result<()> {
         self.run(a, b, d, out).map_err(crate::Error::Io)
+    }
+    fn product_bf16(
+        &self,
+        a: &[f32],
+        b: &[half::bf16],
+        d: MatMul,
+        out: &mut [f32],
+    ) -> Option<crate::Result<()>> {
+        Some(self.run(a, b, d, out).map_err(crate::Error::Io))
     }
 }
 

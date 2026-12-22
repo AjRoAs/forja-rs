@@ -45,8 +45,9 @@ fn main() {
                 ta: false,
                 tb: false,
             };
-            let (ba, bb) = (Cpu.upload(a.clone()), Cpu.upload(b.clone()));
-            let want = Cpu.download(&Cpu.matmul(&ba, &bb, d), m * n);
+            let words = |v: &[f32]| Cpu.upload(v.iter().map(|x| x.to_bits()).collect());
+            let want = Cpu.download(&Cpu.matmul(&words(&a), &words(&b), d), m * n);
+            let want: Vec<f32> = want.into_iter().map(f32::from_bits).collect();
             let mut out = vec![0.0; m * n];
             for _ in 0..4 {
                 for _ in 0..31 {

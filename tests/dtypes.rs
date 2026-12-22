@@ -1,0 +1,428 @@
+//! Storage types on the CPU and on every GPU. Quantized formats are compared with ggml, through
+//! fixtures from scripts/gen_ggml_fixtures.py.
+
+use forja::nn::{Linear, Module, Param};
+use forja::optim::AdamW;
+use forja::{DType, Device, Rng, Status, Tensor, io, no_grad};
+use half::{bf16, f16};
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ggml.safetensors");
+const PACKED: [(&str, DType); 10] = [
+    ("q8_0", DType::Q8_0),
+    ("q4_0", DType::Q4_0),
+    ("q4_1", DType::Q4_1),
+    ("q5_0", DType::Q5_0),
+    ("q5_1", DType::Q5_1),
+    ("q4_k", DType::Q4K),
+    ("q5_k", DType::Q5K),
+    ("q6_k", DType::Q6K),
+    ("f16", DType::F16),
+    ("bf16", DType::BF16),
+];
+
+fn devices() -> Vec<Device> {
+    // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
+    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
+        Ok(only) => only.split(',').map(String::from).collect(),
+        Err(_) => {
+            let usable = Device::list()
+                .into_iter()
+                .filter(|d| d.status != Status::DetectedOnly);
+            usable.map(|d| d.id).collect()
+        }
+    };
+    let others = ids
+        .iter()
+        .filter(|id| *id != "cpu")
+        .map(|id| Device::open(id).unwrap());
+    std::iter::once(Device::cpu()).chain(others).collect()
+}
+
+/// Largest difference relative to the largest value of `want`.
+fn error(got: &Tensor, want: &[f32]) -> f32 {
+    let got = got.to_vec();
+    assert_eq!(got.len(), want.len());
+    let scale = want.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+    let diff = got.iter().zip(want).map(|(g, w)| (g - w).abs() / scale);
+    // Unlike `f32::max`, keeps NaN.
+    diff.fold(0.0, |m, d| if d <= m { m } else { d })
+}
+
+#[test]
+fn quantized_formats_match_ggml() {
+    let cpu = Device::cpu();
+    let fx = io::load(FIXTURES, &cpu).unwrap();
+    let (w, x) = (&fx["w"], &fx["x"]);
+    for (name, dtype) in PACKED {
+        let bytes = fx[&format!("{name}.bytes")].to_bytes();
+        let values = fx[&format!("{name}.values")].to_vec();
+        let product = fx[&format!("{name}.product")].to_vec();
+        assert_eq!(w.to_dtype(dtype).to_bytes(), bytes, "{name} encoding");
+        // Up to 8 activation rows take another path on the CPU than more.
+        let exact = |x: &Tensor| {
+            x.matmul_t(&Tensor::from_vec(values.clone(), w.shape(), &cpu))
+                .to_vec()
+        };
+        for dev in devices() {
+            let q = Tensor::from_bytes(&bytes, w.shape(), dtype, &dev);
+            assert_eq!(q.to_bytes(), bytes);
+            assert_eq!(q.to_vec(), values, "{name} values on {dev:?}");
+            for rows in [1, 3, 8, 17] {
+                let x = x.narrow(0, 0, rows);
+                let y = x.to_device(&dev).matmul_t(&q);
+                assert_eq!(y.dtype(), DType::F32);
+                // ggml rounds activations to 8 bits. The CPU does the same, except that it does not
+                // round the scale of blocks of 32 to half precision. GPUs do not round them at all,
+                // and ggml rounds them to bf16 for a bf16 product.
+                let ggml = error(&y, &product[..y.len()]);
+                let limit = match (dev == cpu, dtype) {
+                    (true, DType::Q4K | DType::Q5K | DType::Q6K) | (_, DType::F16) => 1e-6,
+                    (_, DType::BF16) => 2e-3,
+                    (true, _) => 1.5e-3,
+                    _ => 1e-2,
+                };
+                assert!(
+                    ggml < limit,
+                    "{name} x{rows} on {dev:?}: {ggml:e} from ggml"
+                );
+                let e = error(&y, &exact(&x));
+                let limit = if dev == cpu && dtype.is_quantized() {
+                    1e-2
+                } else {
+                    2e-6
+                };
+                assert!(e < limit, "{name} x{rows} on {dev:?}: {e:e} from exact");
+            }
+        }
+    }
+}
+
+/// Sizes that need several groups, tasks and tiles, and half-precision rows of odd length.
+#[test]
+fn products_with_packed_weights_agree_with_wide_ones() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(21);
+    for (_, dtype) in PACKED {
+        let k = if dtype.is_quantized() { 1280 } else { 777 };
+        let w = Tensor::randn(&[131, k], &mut rng, &cpu).to_dtype(dtype);
+        let wide = w.to_dtype(DType::F32);
+        for m in [1, 2, 6, 40, 150] {
+            let x = Tensor::randn(&[m, k], &mut rng, &cpu);
+            let want = x.matmul_t(&wide).to_vec();
+            for dev in devices() {
+                let y = x.to_device(&dev).matmul_t(&w.to_device(&dev));
+                let e = error(&y, &want);
+                let on_host = dev == cpu || dev.name().contains("matrix products");
+                let limit = if on_host && dtype.is_quantized() {
+                    1e-2
+                } else {
+                    5e-6
+                };
+                assert!(e < limit, "{dtype:?} x{m} on {dev:?}: error {e:e}");
+            }
+        }
+    }
+}
+
+/// The NPU gets bf16 weights as they are, and must not lose more than with `F32` ones.
+#[test]
+fn large_bf16_products_equal_the_wide_ones() {
+    let mut rng = Rng::new(22);
+    for dev in devices() {
+        let x = Tensor::randn(&[1000, 1010], &mut rng, &dev);
+        let w = Tensor::randn(&[1100, 1010], &mut rng, &dev).to_dtype(DType::BF16);
+        let want = x.matmul_t(&w.to_dtype(DType::F32)).to_vec();
+        let e = error(&x.matmul_t(&w), &want);
+        assert!(e < 2e-6, "{dev:?}: error {e:e}");
+    }
+}
+
+#[test]
+fn half_precision_conversions_match_the_half_crate() {
+    let mut rng = Rng::new(23);
+    // Every exponent, ties, and overflow; random signs and low bits.
+    let mut wide = vec![
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        65504.0,
+        65519.99,
+        65520.0,
+    ];
+    for exponent in 1..255u32 {
+        for low in [0, 0x0fff, 0x1000, 0x1001, 0x3000, 0x7fff, 0x8000, 0x8001, 0x18000] {
+            let bits = exponent << 23 | low;
+            wide.extend([f32::from_bits(bits), f32::from_bits(bits | 1 << 31)]);
+        }
+        wide.extend((0..100).map(|_| {
+            let r = rng.next_u64() as u32;
+            f32::from_bits(r & 0x807f_ffff | exponent << 23)
+        }));
+    }
+    let to_f16: Vec<u16> = wide.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
+    let to_bf16: Vec<u16> = wide.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
+    let every: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+    let bits = |t: &Tensor| -> Vec<u16> {
+        let bytes = t.to_bytes();
+        let pairs = bytes.as_chunks().0.iter();
+        pairs.map(|&b| u16::from_le_bytes(b)).collect()
+    };
+    for dev in devices() {
+        let x = Tensor::from_vec(wide.clone(), &[wide.len()], &dev);
+        for (dtype, want) in [(DType::F16, &to_f16), (DType::BF16, &to_bf16)] {
+            for (i, (g, w)) in bits(&x.to_dtype(dtype)).iter().zip(want).enumerate() {
+                let x = wide[i];
+                assert_eq!(g, w, "{x:e} to {dtype:?} on {dev:?}");
+            }
+            let all = Tensor::from_bytes(&every, &[1 << 16], dtype, &dev);
+            for (i, got) in all.to_vec().into_iter().enumerate() {
+                let want = match dtype {
+                    DType::F16 => f16::from_bits(i as u16).to_f32(),
+                    _ => bf16::from_bits(i as u16).to_f32(),
+                };
+                // Vulkan and some OpenCL drivers may flush subnormal f32 values.
+                let flushed = want.is_subnormal() && got == 0.0;
+                assert!(
+                    got == want || got.is_nan() && want.is_nan() || flushed,
+                    "{dtype:?} {i:#x} on {dev:?}: {got:e}, not {want:e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn integers_and_comparisons() {
+    let a = vec![7, -3, i32::MAX, i32::MIN, 16_777_217, 0];
+    let b = vec![2, -3, 1, 1, 16_777_216, 5];
+    let zip = |f: fn(i32, i32) -> i32| -> Vec<i32> {
+        a.iter().zip(&b).map(|(&a, &b)| f(a, b)).collect()
+    };
+    for dev in devices() {
+        let x = Tensor::from_i32(a.clone(), &[6], &dev);
+        let y = Tensor::from_i32(b.clone(), &[6], &dev);
+        let is = |t: Tensor, dtype: DType, want: Vec<i32>| {
+            assert_eq!((t.dtype(), t.to_vec_i32()), (dtype, want), "on {dev:?}");
+        };
+        is(&x + &y, DType::I32, zip(i32::wrapping_add));
+        is(&x - &y, DType::I32, zip(i32::wrapping_sub));
+        is(&x * &y, DType::I32, zip(i32::wrapping_mul));
+        is(x.neg(), DType::I32, zip(|a, _| a.wrapping_neg()));
+        is(x.abs(), DType::I32, zip(|a, _| a.wrapping_abs()));
+        is(&x + 1.0, DType::I32, zip(|a, _| a.wrapping_add(1)));
+        is(x.eq(&y), DType::Bool, zip(|a, b| (a == b) as i32));
+        is(x.ne(&y), DType::Bool, zip(|a, b| (a != b) as i32));
+        is(x.lt(&y), DType::Bool, zip(|a, b| (a < b) as i32));
+        is(x.le(&y), DType::Bool, zip(|a, b| (a <= b) as i32));
+        is(x.gt(&y), DType::Bool, zip(|a, b| (a > b) as i32));
+        is(x.ge(&y), DType::Bool, zip(|a, b| (a >= b) as i32));
+        let half = &x * 0.5;
+        assert_eq!((half.dtype(), half.to_vec()[0]), (DType::F32, 3.5));
+        assert_eq!((&y / &y).to_vec(), [1.0; 6]);
+
+        // 300 values, more than one pass of a GPU reduction covers.
+        let long: Vec<i32> = (0..900).map(|i| (i * 7919) % 2003 - 2_000_000_000).collect();
+        let column = |j: usize| long.iter().skip(j).step_by(3).copied();
+        let t = Tensor::from_i32(long.clone(), &[300, 3], &dev);
+        let sums = (0..3).map(|j| column(j).fold(0, i32::wrapping_add)).collect();
+        is(t.sum_axis(0), DType::I32, sums);
+        let max = (0..3).map(|j| column(j).max().unwrap()).collect();
+        is(t.max_axis(0), DType::I32, max);
+
+        let bytes = Tensor::from_bytes(&[200, 100, 0, 255, 1], &[5], DType::U8, &dev);
+        is(&bytes + &bytes, DType::I32, vec![400, 200, 0, 510, 2]);
+        is(bytes.max_axis(0), DType::U8, vec![255]);
+        is(bytes.sum(), DType::I32, vec![556]);
+        is(bytes.to_dtype(DType::Bool), DType::Bool, vec![1, 1, 0, 1, 1]);
+        let big = Tensor::from_i32(vec![256, 257, -1], &[3], &dev);
+        is(big.to_dtype(DType::U8), DType::U8, vec![0, 1, 255]);
+
+        let nan = f32::NAN;
+        let f = Tensor::from_vec(vec![0.0, 0.25, -7.9, nan, 3e9, -3e9], &[6], &dev);
+        is(f.to_dtype(DType::Bool), DType::Bool, vec![0, 1, 1, 1, 1, 1]);
+        is(f.ne(&f), DType::Bool, vec![0, 0, 0, 1, 0, 0]);
+        is(f.le(&f), DType::Bool, vec![1, 1, 1, 0, 1, 1]);
+        let f = Tensor::from_vec(vec![0.0, 0.25, -7.9, 7.9, 3e9, -3e9], &[6], &dev);
+        let truncated = vec![0, 0, -7, 7, i32::MAX, i32::MIN];
+        is(f.to_dtype(DType::I32), DType::I32, truncated);
+    }
+}
+
+/// Moving values keeps their type and, bit by bit, their contents.
+#[test]
+fn shape_operations_keep_the_type() {
+    let cpu = Device::cpu();
+    let ints: Vec<i32> = (0..210).map(|i| i * 7 % 251 - 3).collect();
+    let base = Tensor::from_i32(ints, &[5, 6, 7], &cpu);
+    let run = |t: &Tensor| {
+        [
+            t.permute(&[2, 0, 1]),
+            t.narrow(1, 1, 3),
+            t.pad(&[(1, 0), (0, 2), (3, 1)]),
+            Tensor::cat(&[t, &t.narrow(1, 0, 2)], 1),
+            t.reshape(&[30, 7]).select(&[29, 0, 3, 3]),
+            t.reshape(&[35, 6]).select(&[1, 34]),
+            t.narrow(0, 2, 1).expand(&[2, 6, 7]),
+        ]
+    };
+    let types = [
+        DType::I32,
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::U8,
+        DType::Bool,
+    ];
+    for dtype in types {
+        let t = base.to_dtype(dtype);
+        let want = run(&t.to_dtype(DType::I32));
+        for dev in devices() {
+            let got = run(&t.to_device(&dev));
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!((g.dtype(), g.shape()), (dtype, w.shape()), "{i}");
+                assert_eq!(g.to_vec_i32(), w.to_vec_i32(), "{i} {dtype:?} on {dev:?}");
+            }
+        }
+    }
+    // Rows of 18 and 34 bytes are not whole words, those of 64 values are.
+    let table = Tensor::randn(&[9, 192], &mut Rng::new(3), &cpu);
+    for (_, dtype) in PACKED {
+        let widths: &[usize] = if dtype.block().0 == 256 {
+            &[]
+        } else {
+            &[32, 64]
+        };
+        for &width in widths {
+            let t = table.narrow(1, 0, width).to_dtype(dtype);
+            let want = t.to_dtype(DType::F32).select(&[8, 0, 8]).to_vec();
+            for dev in devices() {
+                let got = t.to_device(&dev).select(&[8, 0, 8]);
+                assert_eq!(got.dtype(), if dtype.is_float() { dtype } else { DType::F32 });
+                assert_eq!(got.to_vec(), want, "{dtype:?} {width} on {dev:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn gradients_reach_and_cross_packed_tensors() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(24);
+    let x = Tensor::randn(&[3, 5, 256], &mut rng, &cpu);
+    let w = Tensor::randn(&[20, 256], &mut rng, &cpu);
+    for dtype in [DType::F16, DType::BF16, DType::Q8_0, DType::Q6K] {
+        let packed = w.to_dtype(dtype);
+        for dev in devices() {
+            let run = |w: &Tensor| {
+                let x = x.to_device(&dev).requires_grad();
+                let w = w.to_device(&dev);
+                let w = if w.dtype().is_float() { w.requires_grad() } else { w };
+                let grads = x.matmul_t(&w).square().sum().backward();
+                (grads.get(&x).unwrap().clone(), grads.get(&w).cloned())
+            };
+            let (gx, gw) = run(&packed);
+            let (want_x, want_w) = run(&packed.to_dtype(DType::F32));
+            assert!(error(&gx, &want_x.to_vec()) < 1e-2, "{dtype:?} on {dev:?}");
+            match gw {
+                Some(gw) => {
+                    assert_eq!(gw.dtype(), dtype);
+                    assert!(error(&gw, &want_w.unwrap().to_vec()) < 5e-3);
+                }
+                None => assert!(dtype.is_quantized()),
+            }
+        }
+    }
+    // Operations on half-precision values: the same as in `F32`, up to rounding.
+    for dev in devices() {
+        let run = |dtype: DType| {
+            let x = x.to_device(&dev).to_dtype(dtype).requires_grad();
+            let y = (&x.gelu() * &x + 0.5).softmax(-1).max_axis(0);
+            assert_eq!(y.dtype(), dtype);
+            let g = y.sum().backward().get(&x).unwrap().clone();
+            assert_eq!(g.dtype(), dtype);
+            (y, g)
+        };
+        let ((y, g), (want_y, want_g)) = (run(DType::F16), run(DType::F32));
+        assert!(error(&y, &want_y.to_vec()) < 5e-3);
+        assert!(error(&g, &want_g.to_vec()) < 5e-2);
+    }
+}
+
+/// `F16` ends at 65504, which these sums and squares pass.
+#[test]
+fn means_and_norms_do_not_overflow_in_half_precision() {
+    for dev in devices() {
+        let t = Tensor::full(300.0, &[4, 512], &dev).to_dtype(DType::F16);
+        let m = t.mean();
+        assert_eq!((m.dtype(), m.item()), (DType::F16, 300.0));
+        assert_eq!(t.mean_axis(1).to_vec(), [300.0; 4]);
+        let norm = forja::nn::LayerNorm::new(512, &dev);
+        let x = &Tensor::randn(&[4, 512], &mut Rng::new(5), &dev) * 300.0;
+        let y = norm.forward(&x.to_dtype(DType::F16));
+        assert_eq!(y.dtype(), DType::F16);
+        assert!(error(&y, &norm.forward(&x).to_vec()) < 2e-3);
+    }
+}
+
+#[test]
+fn layers_convert_and_half_precision_ones_train() {
+    for dev in devices() {
+        let mut rng = Rng::new(25);
+        let layer = Linear::new(256, 8, true, &mut rng, &dev);
+        let x = Tensor::randn(&[32, 256], &mut rng, &dev);
+        let want = layer.forward(&x).to_vec();
+        layer.weight.convert(DType::Q8_0);
+        assert!(error(&layer.forward(&x), &want) < 2e-2);
+
+        let layer = Linear::new(256, 8, true, &mut rng, &dev);
+        layer.params().iter().for_each(|(_, p)| p.convert(DType::BF16));
+        let target = Tensor::randn(&[32, 8], &mut rng, &dev);
+        let mut opt = AdamW::new(layer.params(), 1e-2, 0.0);
+        let first = layer.forward(&x).mse(&target).item();
+        for _ in 0..60 {
+            opt.step(&layer.forward(&x).mse(&target).backward());
+        }
+        let last = no_grad(|| layer.forward(&x).mse(&target)).item();
+        assert!(last < first * 0.05, "{first} to {last} on {dev:?}");
+        assert_eq!(layer.weight.get().dtype(), DType::BF16);
+    }
+}
+
+#[test]
+fn files_keep_types() {
+    let cpu = Device::cpu();
+    let path = std::env::temp_dir().join(format!("forja-types-{}.st", std::process::id()));
+    let base = Tensor::from_i32((0..21).collect(), &[3, 7], &cpu);
+    let types = [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::I32,
+        DType::U8,
+        DType::Bool,
+    ];
+    let all = types
+        .iter()
+        .map(|&t| (format!("{t:?}"), base.to_dtype(t)))
+        .collect();
+    io::save(&path, &all).unwrap();
+    for (name, t) in io::load(&path, &cpu).unwrap() {
+        assert_eq!(format!("{:?}", t.dtype()), name);
+        assert_eq!(t.to_bytes(), all[&name].to_bytes());
+    }
+    // A model takes the values in its own type.
+    let p = Param::new(&Tensor::zeros(&[3, 7], &cpu));
+    io::load_params(&path, &[("F16".into(), p.clone())]).unwrap();
+    assert_eq!((p.get().dtype(), p.get().to_vec()), (DType::F32, base.to_vec()));
+    let q = Tensor::zeros(&[1, 32], &cpu).to_dtype(DType::Q4_0);
+    assert!(io::save(&path, &[("q".to_string(), q)].into()).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "does not hold whole blocks")]
+fn blocks_must_fit_the_last_axis() {
+    Tensor::zeros(&[64, 8], &Device::cpu()).to_dtype(DType::Q4_0);
+}

@@ -7,22 +7,26 @@ description = "Small pure-Rust tensor, autograd and neural network library for C
 [features]
 default = ["gpu", "native", "npu"]
 # Vulkan, Metal and DX12 through wgpu
-gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+gpu = ["dep:wgpu", "dep:pollster"]
 # CUDA, HIP and OpenCL; drivers are loaded at run time
-native = ["dep:libloading", "dep:bytemuck"]
+native = ["dep:libloading"]
 # AMD XDNA, Intel (OpenVINO), Apple (Core ML) and Qualcomm (QNN) NPUs
 npu = ["dep:libloading", "dep:libc", "dep:nxrt-qnn-sys", "dep:objc2", "dep:objc2-foundation", "dep:objc2-core-ml"]
 
 [dependencies]
-bytemuck = { version = "1.25", optional = true }
+bytemuck = { version = "1.25", features = ["extern_crate_alloc"] }
 gemm = "0.19"
-half = "2.7"
+half = { version = "2.7", features = ["bytemuck"] }
 libloading = { version = "0.9", optional = true }
 nxrt-qnn-sys = { version = "=0.1.0-dev.8", optional = true }
 pollster = { version = "1", optional = true }
 rayon = "1.12"
 safetensors = "0.8"
 wgpu = { version = "31", optional = true }
+
+# Browsers run one thread, so there the GPU handles can count as Send and Sync, as `Backend` needs.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "31", optional = true, features = ["fragile-send-sync-non-atomic-wasm"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2", optional = true }

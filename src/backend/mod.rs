@@ -1,11 +1,15 @@
 //! The operation set a device has to implement.
 //!
-//! Buffers are dense `f32` arrays. Shapes live in [`crate::Tensor`]; a backend only sees
-//! lengths, strides and views.
+//! A buffer is an array of 32-bit words. Most hold one `f32` or `i32` per word, the types that
+//! operations compute in; the other [`DType`]s are packed, little-endian, with the last word padded.
+//! Shapes and types live in [`crate::Tensor`]: a backend sees lengths, strides and views, and is told
+//! the type where it matters. Operations without one work on `f32`, and those that only move
+//! elements (`gather`, `scatter`, `select`) on words.
 
 #[cfg(feature = "npu")]
 pub mod coreml;
 pub mod cpu;
+mod cpu_packed;
 #[cfg(any(feature = "native", feature = "npu"))]
 mod dynlib;
 #[cfg(feature = "gpu")]
@@ -23,6 +27,7 @@ pub mod qnn;
 #[cfg(all(feature = "npu", target_os = "linux", target_arch = "x86_64"))]
 pub mod xdna;
 
+use crate::DType;
 use std::any::Any;
 use std::sync::Arc;
 
@@ -55,8 +60,10 @@ pub enum Binary {
     Sub,
     Mul,
     Div,
-    /// 1 where equal, else 0.
+    /// 1 where equal, else 0. The same for the next two.
     Eq,
+    Lt,
+    Le,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,14 +146,20 @@ impl Conv {
 
 pub trait Backend: Send + Sync {
     fn name(&self) -> String;
-    fn upload(&self, data: Vec<f32>) -> Buf;
-    /// Waits for pending work and copies the buffer to the host.
-    fn download(&self, a: &Buf, len: usize) -> Vec<f32>;
+    fn upload(&self, words: Vec<u32>) -> Buf;
+    /// Waits for pending work and copies the first `words` words to the host.
+    fn download(&self, a: &Buf, words: usize) -> Vec<u32>;
+    /// Converts `len` elements. One of the types is `F32` or `I32` and the other is stored in it:
+    /// `F16`, `BF16` and the quantized types in `F32`, `U8` and `Bool` in `I32`. Also between
+    /// `F32` and `I32`, truncating. Never to a quantized type.
+    fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf;
 
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf;
-    /// Broadcasting is expressed with zero strides.
+    /// On `F32` or `I32`, which `ty` tells, with a result of the same type. There is no integer
+    /// `Div`, and integers wrap around. Broadcasting is expressed with zero strides.
     fn binary(
         &self,
+        ty: DType,
         op: Binary,
         a: &Buf,
         b: &Buf,
@@ -154,8 +167,8 @@ pub trait Backend: Send + Sync {
         sa: &[usize],
         sb: &[usize],
     ) -> Buf;
-    /// Reduces the middle axis of `[outer, n, inner]`.
-    fn reduce(&self, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf;
+    /// Reduces the middle axis of `[outer, n, inner]`, of `F32` or `I32`.
+    fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf;
     /// Copies a view into a dense buffer.
     fn gather(&self, a: &Buf, view: &View) -> Buf;
     /// Writes a dense buffer through a non-overlapping view into `len` zeros.
@@ -168,8 +181,13 @@ pub trait Backend: Send + Sync {
     /// Adjoint of the sliding-window view: sums overlapping windows back into `[n, c, h, w]`.
     fn fold(&self, a: &Buf, w: Windows) -> Buf;
 
+    /// `A W^T` for `A` of `m x k` in `F32` and `W` of `n x k` stored as `ty`: `F16`, `BF16` or a
+    /// quantized type, whose rows are whole blocks. `None` makes the caller widen `W` first.
+    fn matmul_packed(&self, _a: &Buf, _w: &Buf, _ty: DType, _mkn: [usize; 3]) -> Option<Buf> {
+        None
+    }
     /// Softmax, or its logarithm, over the middle axis of `[outer, n, inner]` in one pass.
-    /// `None` makes the caller build it from the operations above.
+    /// `None` makes the caller build it from the required operations.
     fn softmax(
         &self,
         _a: &Buf,

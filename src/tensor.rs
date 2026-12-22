@@ -1,5 +1,5 @@
 use crate::backend::{Binary, Buf, Conv, MatMul, Reduce, Unary, View, Windows};
-use crate::{Device, Rng};
+use crate::{DType, Device, Rng, quant};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -11,6 +11,7 @@ type BackwardFn = dyn Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + S
 struct Node {
     id: u64,
     shape: Vec<usize>,
+    dtype: DType,
     buf: Buf,
     device: Device,
     requires_grad: bool,
@@ -30,7 +31,11 @@ impl Drop for Node {
     }
 }
 
-/// An immutable, dense, row-major `f32` tensor. Cloning shares the data.
+/// An immutable, dense, row-major tensor. Cloning shares the data.
+///
+/// Mixed types follow PyTorch: a float type wins over an integer one, and `F16` with `BF16` gives
+/// `F32`. Unlike there, arithmetic on `U8` and `Bool` returns `I32`, so it does not overflow, and
+/// quantized tensors count as `F32`.
 #[derive(Clone)]
 pub struct Tensor(Arc<Node>);
 
@@ -105,9 +110,20 @@ fn broadcast_strides(from: &[usize], to: &[usize]) -> Vec<usize> {
 
 impl Tensor {
     fn leaf(device: &Device, buf: Buf, shape: Vec<usize>, requires_grad: bool) -> Tensor {
+        Tensor::typed_leaf(device, buf, shape, DType::F32, requires_grad)
+    }
+
+    fn typed_leaf(
+        device: &Device,
+        buf: Buf,
+        shape: Vec<usize>,
+        dtype: DType,
+        requires_grad: bool,
+    ) -> Tensor {
         Tensor(Arc::new(Node {
             id: next_id(),
             shape,
+            dtype,
             buf,
             device: device.clone(),
             requires_grad,
@@ -116,19 +132,31 @@ impl Tensor {
         }))
     }
 
+    /// The result of an operation, in `F32`.
     fn op(
         buf: Buf,
         shape: Vec<usize>,
         parents: &[&Tensor],
         backward: impl Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
     ) -> Tensor {
+        Tensor::typed_op(buf, shape, DType::F32, parents, backward)
+    }
+
+    fn typed_op(
+        buf: Buf,
+        shape: Vec<usize>,
+        dtype: DType,
+        parents: &[&Tensor],
+        backward: impl Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
+    ) -> Tensor {
         let device = parents[0].device();
-        if NO_GRAD.get() || parents.iter().all(|p| !p.0.requires_grad) {
-            return Tensor::leaf(device, buf, shape, false);
+        if NO_GRAD.get() || !dtype.is_float() || parents.iter().all(|p| !p.0.requires_grad) {
+            return Tensor::typed_leaf(device, buf, shape, dtype, false);
         }
         Tensor(Arc::new(Node {
             id: next_id(),
             shape,
+            dtype,
             buf,
             device: device.clone(),
             requires_grad: true,
@@ -146,7 +174,39 @@ impl Tensor {
             "{} values do not fill shape {shape:?}",
             data.len()
         );
-        Tensor::leaf(device, device.0.upload(data), shape.to_vec(), false)
+        let buf = device.0.upload(bytemuck::cast_vec(data));
+        Tensor::leaf(device, buf, shape.to_vec(), false)
+    }
+    /// An `I32` tensor.
+    pub fn from_i32(data: Vec<i32>, shape: &[usize], device: &Device) -> Tensor {
+        assert_eq!(
+            data.len(),
+            numel(shape),
+            "{} values do not fill shape {shape:?}",
+            data.len()
+        );
+        let buf = device.0.upload(bytemuck::cast_vec(data));
+        Tensor::typed_leaf(device, buf, shape.to_vec(), DType::I32, false)
+    }
+    /// A tensor of any type from its stored bytes, little-endian. Those of the quantized types are
+    /// the ones of GGUF files; their blocks run along the last axis.
+    pub fn from_bytes(bytes: &[u8], shape: &[usize], dtype: DType, device: &Device) -> Tensor {
+        check_blocks(shape, dtype);
+        assert_eq!(
+            bytes.len(),
+            dtype.bytes(numel(shape)),
+            "{} bytes do not fill shape {shape:?} of {dtype:?}",
+            bytes.len()
+        );
+        let mut words = vec![0u32; bytes.len().div_ceil(4)];
+        bytemuck::cast_slice_mut(&mut words)[..bytes.len()].copy_from_slice(bytes);
+        if dtype == DType::Bool {
+            // Any byte but 0 is true. Operations rely on it being 1.
+            let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
+            bytes.iter_mut().for_each(|b| *b = (*b != 0) as u8);
+        }
+        let buf = device.0.upload(words);
+        Tensor::typed_leaf(device, buf, shape.to_vec(), dtype, false)
     }
     pub fn full(value: f32, shape: &[usize], device: &Device) -> Tensor {
         Tensor::from_vec(vec![value; numel(shape)], shape, device)
@@ -192,8 +252,26 @@ impl Tensor {
     pub fn device(&self) -> &Device {
         &self.0.device
     }
+    pub fn dtype(&self) -> DType {
+        self.0.dtype
+    }
+    fn words(&self) -> Vec<u32> {
+        let words = self.dtype().words(self.len());
+        self.device().0.download(&self.0.buf, words)
+    }
+    /// The values as `f32`, whatever the type. `I32` beyond 2^24 loses its last digits.
     pub fn to_vec(&self) -> Vec<f32> {
-        self.device().0.download(&self.0.buf, self.len())
+        bytemuck::cast_vec(self.detach().to_dtype(DType::F32).words())
+    }
+    /// The values as `i32`. Floats are truncated.
+    pub fn to_vec_i32(&self) -> Vec<i32> {
+        bytemuck::cast_vec(self.detach().to_dtype(DType::I32).words())
+    }
+    /// The stored bytes, as [`Tensor::from_bytes`] takes them.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes: Vec<u8> = bytemuck::cast_slice(&self.words()).to_vec();
+        bytes.truncate(self.dtype().bytes(self.len()));
+        bytes
     }
     pub fn item(&self) -> f32 {
         assert_eq!(self.len(), 1, "item() on shape {:?}", self.shape());
@@ -204,27 +282,99 @@ impl Tensor {
         if self.device() == device {
             self.detach()
         } else {
-            Tensor::from_vec(self.to_vec(), self.shape(), device)
+            let buf = device.0.upload(self.words());
+            Tensor::typed_leaf(device, buf, self.0.shape.clone(), self.dtype(), false)
         }
+    }
+
+    // ---- types ----
+
+    /// Converts to another type. Gradients flow between float types and come back in the original
+    /// one. Floats are truncated to integers, and anything but 0 is a true `Bool`.
+    ///
+    /// Quantizing runs on the host, and needs a last axis made of whole blocks.
+    pub fn to_dtype(&self, dtype: DType) -> Tensor {
+        let from = self.dtype();
+        if from == dtype {
+            return self.clone();
+        }
+        let shape = self.0.shape.clone();
+        if dtype.is_quantized() {
+            check_blocks(&shape, dtype);
+            let bytes = quant::quantize(dtype, &self.to_vec());
+            return Tensor::from_bytes(&bytes, &shape, dtype, self.device());
+        }
+        let cast = |buf: &Buf, from, to| self.device().0.cast(buf, from, to, self.len());
+        let mut buf = self.0.buf.clone();
+        let mut lane = from.lane();
+        if lane != from {
+            buf = cast(&buf, from, lane);
+        }
+        if dtype == DType::Bool && lane == DType::F32 {
+            // Truncating would lose fractions: compare with 0 instead.
+            let x = Tensor::leaf(self.device(), buf, shape, false);
+            return x.ne(&Tensor::zeros(&[], self.device()));
+        }
+        if lane != dtype.lane() {
+            buf = cast(&buf, lane, dtype.lane());
+            lane = dtype.lane();
+        }
+        if lane != dtype {
+            buf = cast(&buf, lane, dtype);
+        }
+        Tensor::typed_op(buf, shape, dtype, &[self], |x, _, g| {
+            vec![Some(g.to_dtype(x[0].dtype()))]
+        })
+    }
+
+    /// Runs `f` on this tensor in `F32` and rounds the result back to the original float type.
+    fn as_float(&self, f: impl FnOnce(&Tensor) -> Tensor) -> Tensor {
+        let y = f(&self.to_dtype(DType::F32));
+        if self.dtype().is_float() {
+            y.to_dtype(self.dtype())
+        } else {
+            y
+        }
+    }
+    /// The same for operations that only move values: they also work on `I32`, and return the
+    /// original type unless it is quantized.
+    fn as_words(&self, f: impl FnOnce(&Tensor) -> Tensor) -> Tensor {
+        let y = f(&self.to_dtype(self.dtype().lane()));
+        if self.dtype().is_quantized() {
+            y
+        } else {
+            y.to_dtype(self.dtype())
+        }
+    }
+    /// Whether the type is one that operations compute in.
+    fn is_wide(&self) -> bool {
+        self.dtype().lane() == self.dtype()
     }
 
     // ---- autograd ----
 
     /// Same data without history.
     pub fn detach(&self) -> Tensor {
-        Tensor::leaf(
+        Tensor::typed_leaf(
             self.device(),
             self.0.buf.clone(),
             self.0.shape.clone(),
+            self.dtype(),
             false,
         )
     }
     /// Same data as a leaf that [`Tensor::backward`] differentiates with respect to.
     pub fn requires_grad(&self) -> Tensor {
-        Tensor::leaf(
+        assert!(
+            self.dtype().is_float(),
+            "{:?} has no gradients",
+            self.dtype()
+        );
+        Tensor::typed_leaf(
             self.device(),
             self.0.buf.clone(),
             self.0.shape.clone(),
+            self.dtype(),
             true,
         )
     }
@@ -246,7 +396,10 @@ impl Tensor {
             let mut pending = BTreeMap::new();
             pending.insert(
                 self.0.id,
-                (self.clone(), Tensor::ones(self.shape(), self.device())),
+                (
+                    self.clone(),
+                    Tensor::ones(self.shape(), self.device()).to_dtype(self.dtype()),
+                ),
             );
             while let Some((id, (t, grad))) = pending.pop_last() {
                 let Some(backward) = &t.0.backward else {
@@ -257,7 +410,7 @@ impl Tensor {
                     let Some(g) = g.filter(|_| parent.0.requires_grad) else {
                         continue;
                     };
-                    debug_assert_eq!(g.shape(), parent.shape());
+                    debug_assert_eq!((g.shape(), g.dtype()), (parent.shape(), parent.dtype()));
                     let sum = match pending.remove(&parent.0.id) {
                         Some((_, old)) => &old + &g,
                         None => g,
@@ -276,12 +429,18 @@ impl Tensor {
         op: Unary,
         grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
+        if self.dtype() != DType::F32 {
+            return self.as_float(|x| x.unary(op, grad));
+        }
         let buf = self.device().0.unary(op, &self.0.buf, self.len());
         Tensor::op(buf, self.0.shape.clone(), &[self], move |x, y, g| {
             vec![Some(grad(&x[0], y, g))]
         })
     }
     pub fn neg(&self) -> Tensor {
+        if self.dtype().lane() == DType::I32 {
+            return &Tensor::from_i32(vec![0], &[], self.device()) - self;
+        }
         self.unary(Unary::Neg, |_, _, g| g.neg())
     }
     pub fn exp(&self) -> Tensor {
@@ -294,6 +453,10 @@ impl Tensor {
         self.unary(Unary::Sqrt, |_, y, g| &(g * 0.5) / y)
     }
     pub fn abs(&self) -> Tensor {
+        if self.dtype().lane() == DType::I32 {
+            let negative = self.lt(&Tensor::from_i32(vec![0], &[], self.device()));
+            return self * &(&(&negative * -2.0) + 1.0);
+        }
         self.unary(Unary::Abs, |x, _, g| &(g * &(&x.step() * 2.0)) - g)
     }
     pub fn tanh(&self) -> Tensor {
@@ -327,10 +490,22 @@ impl Tensor {
             g * &(&x.powf(c - 1.0) * c)
         })
     }
+    /// `c` as a tensor of the integer type operations compute in, if both are integers.
+    fn integer_scalar(&self, c: f32) -> Option<Tensor> {
+        let fits = c.fract() == 0.0 && c.abs() <= (1 << 24) as f32;
+        (self.dtype().lane() == DType::I32 && fits)
+            .then(|| Tensor::from_i32(vec![c as i32], &[], self.device()))
+    }
     fn add_scalar(&self, c: f32) -> Tensor {
+        if let Some(c) = self.integer_scalar(c) {
+            return self + &c;
+        }
         self.unary(Unary::AddScalar(c), |_, _, g| g.clone())
     }
     fn mul_scalar(&self, c: f32) -> Tensor {
+        if let Some(c) = self.integer_scalar(c) {
+            return self * &c;
+        }
         self.unary(Unary::MulScalar(c), move |_, _, g| g * c)
     }
 
@@ -341,6 +516,22 @@ impl Tensor {
         grad: impl Fn(&Tensor, &Tensor, &Tensor, &Tensor) -> [Option<Tensor>; 2] + Send + Sync + 'static,
     ) -> Tensor {
         self.same_device(rhs);
+        let dtype = self.dtype().promote(rhs.dtype());
+        let lane = if op == Binary::Div {
+            DType::F32
+        } else {
+            dtype.lane()
+        };
+        if self.dtype() != lane || rhs.dtype() != lane {
+            let y = self
+                .to_dtype(lane)
+                .binary(&rhs.to_dtype(lane), op, grad);
+            return if dtype.is_float() {
+                y.to_dtype(dtype)
+            } else {
+                y
+            };
+        }
         let shape = broadcast_shape(self.shape(), rhs.shape());
         let (sa, sb) = (
             broadcast_strides(self.shape(), &shape),
@@ -349,8 +540,8 @@ impl Tensor {
         let buf = self
             .device()
             .0
-            .binary(op, &self.0.buf, &rhs.0.buf, &shape, &sa, &sb);
-        Tensor::op(buf, shape, &[self, rhs], move |x, y, g| {
+            .binary(lane, op, &self.0.buf, &rhs.0.buf, &shape, &sa, &sb);
+        Tensor::typed_op(buf, shape, lane, &[self, rhs], move |x, y, g| {
             let grads = grad(&x[0], &x[1], y, g);
             grads
                 .into_iter()
@@ -360,10 +551,40 @@ impl Tensor {
         })
     }
 
-    /// 1 where equal, else 0. Not differentiable.
+    /// 1 where the comparison holds, else 0, in the type it was computed in.
+    fn mask(&self, op: Binary, rhs: &Tensor) -> Tensor {
+        let lane = self.dtype().promote(rhs.dtype()).lane();
+        self.detach().to_dtype(lane).binary(
+            &rhs.detach().to_dtype(lane),
+            op,
+            |_, _, _, _| [None, None],
+        )
+    }
+    fn compare(&self, op: Binary, rhs: &Tensor) -> Tensor {
+        self.mask(op, rhs)
+            .to_dtype(DType::I32)
+            .to_dtype(DType::Bool)
+    }
+    /// Comparisons return `Bool` and are not differentiable.
     pub fn eq(&self, rhs: &Tensor) -> Tensor {
-        self.detach()
-            .binary(&rhs.detach(), Binary::Eq, |_, _, _, _| [None, None])
+        self.compare(Binary::Eq, rhs)
+    }
+    pub fn ne(&self, rhs: &Tensor) -> Tensor {
+        // Not a comparison of its own, so that NaN differs from everything.
+        let equal = self.mask(Binary::Eq, rhs).to_dtype(DType::I32);
+        (&equal * -1.0 + 1.0).to_dtype(DType::Bool)
+    }
+    pub fn lt(&self, rhs: &Tensor) -> Tensor {
+        self.compare(Binary::Lt, rhs)
+    }
+    pub fn le(&self, rhs: &Tensor) -> Tensor {
+        self.compare(Binary::Le, rhs)
+    }
+    pub fn gt(&self, rhs: &Tensor) -> Tensor {
+        rhs.lt(self)
+    }
+    pub fn ge(&self, rhs: &Tensor) -> Tensor {
+        rhs.le(self)
     }
 
     fn same_device(&self, rhs: &Tensor) {
@@ -398,7 +619,9 @@ impl Tensor {
             "cannot reshape {:?} to {shape:?}",
             self.shape()
         );
-        Tensor::op(self.0.buf.clone(), shape.to_vec(), &[self], |x, _, g| {
+        check_blocks(shape, self.dtype());
+        let buf = self.0.buf.clone();
+        Tensor::typed_op(buf, shape.to_vec(), self.dtype(), &[self], |x, _, g| {
             vec![Some(g.reshape(x[0].shape()))]
         })
     }
@@ -408,8 +631,11 @@ impl Tensor {
         view: View,
         grad: impl Fn(&Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
+        if !self.is_wide() {
+            return self.as_words(|x| x.gather(view, grad));
+        }
         let buf = self.device().0.gather(&self.0.buf, &view);
-        Tensor::op(buf, view.sizes, &[self], move |x, _, g| {
+        Tensor::typed_op(buf, view.sizes, self.dtype(), &[self], move |x, _, g| {
             vec![Some(grad(&x[0], g))]
         })
     }
@@ -487,6 +713,9 @@ impl Tensor {
 
     /// Zero padding, `(before, after)` per axis.
     pub fn pad(&self, pads: &[(usize, usize)]) -> Tensor {
+        if !self.is_wide() {
+            return self.as_words(|x| x.pad(pads));
+        }
         assert_eq!(
             pads.len(),
             self.rank(),
@@ -507,7 +736,7 @@ impl Tensor {
             strides: st,
         };
         let buf = self.device().0.scatter(&self.0.buf, &view, numel(&shape));
-        Tensor::op(buf, shape, &[self], move |_, _, g| {
+        Tensor::typed_op(buf, shape, self.dtype(), &[self], move |_, _, g| {
             let buf = g.device().0.gather(&g.0.buf, &view);
             vec![Some(Tensor::leaf(
                 g.device(),
@@ -520,6 +749,13 @@ impl Tensor {
 
     pub fn cat(parts: &[&Tensor], axis: isize) -> Tensor {
         let d = parts[0].axis(axis);
+        let same = parts.iter().all(|p| p.dtype() == parts[0].dtype());
+        let dtype = if same && !parts[0].dtype().is_quantized() {
+            parts[0].dtype()
+        } else {
+            let promote = |t: DType, p: &&Tensor| t.promote(p.dtype());
+            parts.iter().fold(parts[0].dtype().result(), promote)
+        };
         let total: usize = parts.iter().map(|p| p.shape()[d]).sum();
         let mut start = 0;
         let mut out: Option<Tensor> = None;
@@ -527,10 +763,10 @@ impl Tensor {
             let mut pads = vec![(0, 0); p.rank()];
             pads[d] = (start, total - start - p.shape()[d]);
             start += p.shape()[d];
-            let padded = p.pad(&pads);
+            let padded = p.to_dtype(dtype.lane()).pad(&pads);
             out = Some(out.map_or(padded.clone(), |o| &o + &padded));
         }
-        out.unwrap()
+        out.unwrap().to_dtype(dtype)
     }
 
     // ---- reductions ----
@@ -545,6 +781,10 @@ impl Tensor {
 
     /// Sum over one axis, kept with size 1.
     pub fn sum_axis(&self, axis: isize) -> Tensor {
+        if !self.is_wide() {
+            let y = self.to_dtype(self.dtype().lane()).sum_axis(axis);
+            return y.to_dtype(self.dtype().result());
+        }
         let d = self.axis(axis);
         let (outer, n, inner) = self.split_at_axis(d);
         let mut shape = self.0.shape.clone();
@@ -552,16 +792,20 @@ impl Tensor {
         let buf = self
             .device()
             .0
-            .reduce(Reduce::Sum, &self.0.buf, outer, n, inner);
-        Tensor::op(buf, shape, &[self], |x, _, g| {
+            .reduce(self.dtype(), Reduce::Sum, &self.0.buf, outer, n, inner);
+        Tensor::typed_op(buf, shape, self.dtype(), &[self], |x, _, g| {
             vec![Some(g.expand(x[0].shape()))]
         })
     }
     pub fn mean_axis(&self, axis: isize) -> Tensor {
-        &self.sum_axis(axis) * (1.0 / self.shape()[self.axis(axis)] as f32)
+        // In one go, so that a sum too large for `F16` does not overflow.
+        self.as_float(|x| &x.sum_axis(axis) * (1.0 / x.shape()[x.axis(axis)] as f32))
     }
     /// Maximum over one axis, kept with size 1. Ties share the gradient evenly.
     pub fn max_axis(&self, axis: isize) -> Tensor {
+        if !self.is_wide() {
+            return self.as_words(|x| x.max_axis(axis));
+        }
         let d = self.axis(axis);
         let (outer, n, inner) = self.split_at_axis(d);
         assert!(n > 0, "max over an empty axis");
@@ -570,9 +814,9 @@ impl Tensor {
         let buf = self
             .device()
             .0
-            .reduce(Reduce::Max, &self.0.buf, outer, n, inner);
-        Tensor::op(buf, shape, &[self], move |x, y, g| {
-            let mask = x[0].eq(y);
+            .reduce(self.dtype(), Reduce::Max, &self.0.buf, outer, n, inner);
+        Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, y, g| {
+            let mask = x[0].mask(Binary::Eq, y);
             vec![Some(&mask * &(g / &mask.sum_axis(d as isize)))]
         })
     }
@@ -581,7 +825,7 @@ impl Tensor {
         self.reshape(&[self.len()]).sum_axis(0).reshape(&[])
     }
     pub fn mean(&self) -> Tensor {
-        &self.sum() * (1.0 / self.len() as f32)
+        self.as_float(|x| &x.sum() * (1.0 / x.len() as f32))
     }
     /// Adjoint of broadcasting: sums down to `shape`.
     fn sum_to(&self, shape: &[usize]) -> Tensor {
@@ -637,8 +881,67 @@ impl Tensor {
         full(self).mm(&full(rhs), false, false)
     }
 
+    /// `self` times the transpose of the matrix `weight`, whose rows are as long as the last axis of
+    /// `self`: what a linear layer computes. Leading axes of `self` are kept.
+    ///
+    /// The way to multiply by quantized or half-precision weights: they are read as they are stored,
+    /// while other products widen them first. The quantized ones multiply in 8-bit integers on the
+    /// CPU, as llama.cpp does, which adds a rounding error of about 0.5 %.
+    pub fn matmul_t(&self, weight: &Tensor) -> Tensor {
+        self.same_device(weight);
+        let k = *self.shape().last().unwrap_or(&0);
+        assert!(
+            self.rank() >= 1 && weight.rank() == 2 && weight.shape()[1] == k,
+            "matmul_t shapes {:?} and {:?}",
+            self.shape(),
+            weight.shape()
+        );
+        let mut shape = self.0.shape.clone();
+        shape[self.rank() - 1] = weight.shape()[0];
+        let rows = numel(&self.shape()[..self.rank() - 1]);
+        self.reshape(&[rows, k])
+            .mm(weight, false, true)
+            .reshape(&shape)
+    }
+
+    /// [`Backend::matmul_packed`](crate::backend::Backend::matmul_packed) for matrices, `self` in
+    /// `F32`.
+    fn mm_packed(&self, weight: &Tensor) -> Option<Tensor> {
+        let (m, k, n) = (self.shape()[0], self.shape()[1], weight.shape()[0]);
+        if m * k * n == 0 {
+            return None;
+        }
+        let backend = &self.device().0;
+        let buf =
+            backend.matmul_packed(&self.0.buf, &weight.0.buf, weight.dtype(), [m, k, n])?;
+        Some(Tensor::op(
+            buf,
+            vec![m, n],
+            &[self, weight],
+            |x, _, g| {
+                let (a, w) = (&x[0], &x[1]);
+                let ga = a.0.requires_grad.then(|| g.mm(w, false, false));
+                let gw =
+                    w.0.requires_grad
+                        .then(|| g.mm(a, true, false).to_dtype(w.dtype()));
+                vec![ga, gw]
+            },
+        ))
+    }
+
     /// `op(self) op(rhs)` with equal batch axes, where `op` optionally transposes the last two.
     fn mm(&self, rhs: &Tensor, ta: bool, tb: bool) -> Tensor {
+        if self.dtype() != DType::F32 || rhs.dtype() != DType::F32 {
+            let dtype = self.dtype().promote(rhs.dtype());
+            let dtype = if dtype.is_float() { dtype } else { DType::F32 };
+            let a = self.to_dtype(DType::F32);
+            let packed = rhs.dtype() != DType::F32 && rhs.dtype().lane() == DType::F32;
+            let fused = (packed && self.rank() == 2 && !ta && tb).then(|| a.mm_packed(rhs));
+            let y = fused
+                .flatten()
+                .unwrap_or_else(|| a.mm(&rhs.to_dtype(DType::F32), ta, tb));
+            return y.to_dtype(dtype);
+        }
         let r = self.rank();
         let (mut m, mut k) = (self.shape()[r - 2], self.shape()[r - 1]);
         if ta {
@@ -690,17 +993,25 @@ impl Tensor {
             "row index out of range for {:?}",
             self.shape()
         );
-        let buf = self.device().0.select(&self.0.buf, idx, width);
+        // Rows made of whole words are copied as they are stored, so that looking up a few does not
+        // widen the whole table.
+        let dtype = self.dtype();
+        if !dtype.bytes(width).is_multiple_of(4) {
+            return self.as_words(|x| x.select(idx));
+        }
+        let buf = self.device().0.select(&self.0.buf, idx, dtype.words(width));
         let idx = idx.to_vec();
-        Tensor::op(buf, vec![idx.len(), width], &[self], move |_, _, g| {
-            let buf = g.device().0.select_add(&g.0.buf, &idx, rows, width);
-            vec![Some(Tensor::leaf(
-                g.device(),
-                buf,
-                vec![rows, width],
-                false,
-            ))]
-        })
+        let y = Tensor::typed_op(buf, vec![idx.len(), width], dtype, &[self], move |_, _, g| {
+            let wide = g.to_dtype(DType::F32);
+            let buf = g.device().0.select_add(&wide.0.buf, &idx, rows, width);
+            let g = Tensor::leaf(g.device(), buf, vec![rows, width], false);
+            vec![Some(g.to_dtype(dtype))]
+        });
+        if dtype.is_quantized() {
+            y.to_dtype(DType::F32)
+        } else {
+            y
+        }
     }
 
     /// Sliding windows of `[n, c, h, w]` as `[n, lh, lw, c, kh, kw]`.
@@ -740,6 +1051,15 @@ impl Tensor {
     /// 2-D cross-correlation of `[n, c, h, w]` with a `[out, c, kh, kw]` kernel.
     pub fn conv2d(&self, weight: &Tensor, stride: usize, padding: usize) -> Tensor {
         self.same_device(weight);
+        if self.dtype() != DType::F32 || weight.dtype() != DType::F32 {
+            let dtype = self.dtype().promote(weight.dtype());
+            let dtype = if dtype.is_float() { dtype } else { DType::F32 };
+            let weight = weight.to_dtype(DType::F32);
+            let y = self
+                .to_dtype(DType::F32)
+                .conv2d(&weight, stride, padding);
+            return y.to_dtype(dtype);
+        }
         let &[out, c, kh, kw] = weight.shape() else {
             panic!("expected a 4-D kernel, got {:?}", weight.shape())
         };
@@ -819,6 +1139,9 @@ impl Tensor {
 
     /// Max pooling with square windows.
     pub fn max_pool2d(&self, size: usize, stride: usize) -> Tensor {
+        if self.dtype() != DType::F32 {
+            return self.as_float(|x| x.max_pool2d(size, stride));
+        }
         let &[n, c, h, w] = self.shape() else {
             panic!("expected [n, c, h, w], got {:?}", self.shape())
         };
@@ -832,6 +1155,9 @@ impl Tensor {
     // ---- losses ----
 
     pub fn log_softmax(&self, axis: isize) -> Tensor {
+        if self.dtype() != DType::F32 {
+            return self.as_float(|x| x.log_softmax(axis));
+        }
         self.fused_softmax(axis, true).unwrap_or_else(|| {
             // The shift cancels out, so it needs no gradient.
             let x = self - &self.detach().max_axis(axis);
@@ -839,6 +1165,9 @@ impl Tensor {
         })
     }
     pub fn softmax(&self, axis: isize) -> Tensor {
+        if self.dtype() != DType::F32 {
+            return self.as_float(|x| x.softmax(axis));
+        }
         self.fused_softmax(axis, false).unwrap_or_else(|| {
             let e = (self - &self.detach().max_axis(axis)).exp();
             &e / &e.sum_axis(axis)
@@ -860,7 +1189,7 @@ impl Tensor {
             })]
         }))
     }
-    /// Mean cross-entropy of `[n, classes]` logits against class indices.
+    /// Mean cross-entropy of `[n, classes]` logits against class indices. Losses are in `F32`.
     pub fn cross_entropy(&self, targets: &[u32]) -> Tensor {
         let &[n, classes] = self.shape() else {
             panic!("expected [n, classes], got {:?}", self.shape())
@@ -870,12 +1199,24 @@ impl Tensor {
         for (row, &t) in hot.chunks_mut(classes).zip(targets) {
             row[t as usize] = -1.0 / n as f32;
         }
-        (&self.log_softmax(1) * &Tensor::from_vec(hot, &[n, classes], self.device())).sum()
+        (&self.to_dtype(DType::F32).log_softmax(1)
+            * &Tensor::from_vec(hot, &[n, classes], self.device())).sum()
     }
     pub fn mse(&self, target: &Tensor) -> Tensor {
         assert_eq!(self.shape(), target.shape(), "mse needs equal shapes");
-        (self - target).square().mean()
+        (&self.to_dtype(DType::F32) - &target.to_dtype(DType::F32))
+            .square()
+            .mean()
     }
+}
+
+/// Blocks run along the last axis, so it has to hold whole ones.
+fn check_blocks(shape: &[usize], dtype: DType) {
+    let (block, _) = dtype.block();
+    assert!(
+        shape.last().unwrap_or(&1) % block == 0,
+        "the last axis of {shape:?} does not hold whole blocks of {dtype:?}, of {block} elements"
+    );
 }
 
 fn next_id() -> u64 {
@@ -885,7 +1226,8 @@ fn next_id() -> u64 {
 
 impl std::fmt::Debug for Tensor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Tensor{:?} on {:?}", self.shape(), self.device())
+        let (shape, dtype) = (self.shape(), self.dtype());
+        write!(f, "Tensor{shape:?} {dtype:?} on {:?}", self.device())
     }
 }
 

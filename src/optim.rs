@@ -1,7 +1,8 @@
-//! Optimizers. `step` takes the gradients returned by [`crate::Tensor::backward`].
+//! Optimizers. `step` takes the gradients returned by [`crate::Tensor::backward`]. They compute and
+//! keep their state in `F32`, whatever the type of the parameters.
 
 use crate::nn::Param;
-use crate::{Grads, Tensor, no_grad};
+use crate::{DType, Grads, Tensor, no_grad};
 
 pub struct Sgd {
     pub lr: f32,
@@ -23,6 +24,7 @@ impl Sgd {
             for (param, velocity) in &mut self.params {
                 let p = param.get();
                 let Some(g) = grads.get(&p) else { continue };
+                let (p, g) = (p.to_dtype(DType::F32), &g.to_dtype(DType::F32));
                 let v = match velocity {
                     Some(v) => &(&*v * self.momentum) + g,
                     None => g.clone(),
@@ -67,6 +69,7 @@ impl AdamW {
             for (param, state) in &mut self.params {
                 let p = param.get();
                 let Some(g) = grads.get(&p) else { continue };
+                let (p, g) = (p.to_dtype(DType::F32), &g.to_dtype(DType::F32));
                 let (m, v) = match state {
                     Some((m, v)) => (
                         &(&*m * self.beta1) + &(g * (1.0 - self.beta1)),

@@ -1,6 +1,9 @@
 //! Portable CPU backend: Rayon for threads, `gemm` for runtime-dispatched SIMD products.
 
 use super::*;
+use crate::quant;
+use bytemuck::Pod;
+use half::{bf16, f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -54,6 +57,11 @@ pub(crate) fn data(b: &Buf) -> &[f32] {
         .0
 }
 
+/// The contents as values of another type.
+fn view<T: Pod>(b: &Buf) -> &[T] {
+    bytemuck::cast_slice(data(b))
+}
+
 /// `len` values with arbitrary contents, for results that are written in full.
 fn scratch(len: usize) -> Vec<f32> {
     if len >= POOL_MIN
@@ -66,8 +74,15 @@ fn scratch(len: usize) -> Vec<f32> {
     vec![0.0; len]
 }
 
+/// A result of `len` values of some 4-byte type, all of which `fill` writes.
+fn typed<T: Pod>(len: usize, fill: impl FnOnce(&mut [T])) -> Buf {
+    let mut out = scratch(len);
+    fill(bytemuck::cast_slice_mut(&mut out));
+    buf(out)
+}
+
 /// Calls `f(start, chunk)` over consecutive chunks of whole `row`-sized rows.
-fn for_rows(out: &mut [f32], row: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     if out.is_empty() {
         return;
     }
@@ -92,6 +107,42 @@ fn map(a: &[f32], f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
     out
 }
 
+/// Converts `len` elements between types of `size_of` 1, 2 or 4, in chunks.
+fn convert<A: Pod + Sync, B: Pod + Send>(
+    a: &Buf,
+    len: usize,
+    f: impl Fn(&[A], &mut [B]) + Sync,
+) -> Buf {
+    let a = &view::<A>(a)[..len];
+    typed((len * size_of::<B>()).div_ceil(4), |words: &mut [u32]| {
+        if let Some(last) = words.last_mut() {
+            *last = 0;
+        }
+        let out = &mut bytemuck::cast_slice_mut(words)[..len];
+        for_rows(out, 1, |s, c| f(&a[s..s + c.len()], c))
+    })
+}
+
+fn fold_i32(
+    a: &Buf,
+    [outer, n, inner]: [usize; 3],
+    first: i32,
+    f: impl Fn(i32, i32) -> i32 + Sync,
+) -> Buf {
+    let a = view::<i32>(a);
+    typed(outer * inner, |out: &mut [i32]| {
+        if inner == 0 {
+            return;
+        }
+        out.par_chunks_mut(inner).enumerate().for_each(|(o, out)| {
+            out.fill(first);
+            for line in a[o * n * inner..][..n * inner].chunks_exact(inner) {
+                out.iter_mut().zip(line).for_each(|(o, &x)| *o = f(*o, x));
+            }
+        });
+    })
+}
+
 /// Offset of row `r` when `sizes` lists every axis except the innermost.
 fn row_offset(mut r: usize, sizes: &[usize], strides: &[usize]) -> usize {
     let mut off = 0;
@@ -102,29 +153,40 @@ fn row_offset(mut r: usize, sizes: &[usize], strides: &[usize]) -> usize {
     off
 }
 
-fn zip(
-    a: &[f32],
-    b: &[f32],
+fn zip<T: Pod + Send + Sync>(
+    a: &Buf,
+    b: &Buf,
     shape: &[usize],
     sa: &[usize],
     sb: &[usize],
-    f: impl Fn(f32, f32) -> f32 + Sync,
-) -> Vec<f32> {
+    f: impl Fn(T, T) -> T + Sync,
+) -> Buf {
     let len = shape.iter().product();
+    typed(len, |out| zip_into(view(a), view(b), out, shape, sa, sb, f))
+}
+
+fn zip_into<T: Pod + Send + Sync>(
+    a: &[T],
+    b: &[T],
+    out: &mut [T],
+    shape: &[usize],
+    sa: &[usize],
+    sb: &[usize],
+    f: impl Fn(T, T) -> T + Sync,
+) {
     let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
     let last = sizes.len() - 1;
     let (row, ia, ib) = (sizes[last], sa[last], sb[last]);
-    let mut out = scratch(len);
     if last == 0 && ia == 1 && ib == 1 {
-        for_rows(&mut out, 1, |s, c| {
+        for_rows(out, 1, |s, c| {
             let n = c.len();
             for ((o, &x), &y) in c.iter_mut().zip(&a[s..s + n]).zip(&b[s..s + n]) {
                 *o = f(x, y);
             }
         });
-        return out;
+        return;
     }
-    for_rows(&mut out, row, |s, c| {
+    for_rows(out, row, |s, c| {
         for (i, line) in c.chunks_mut(row).enumerate() {
             let r = s / row + i;
             let pa = &a[row_offset(r, &sizes[..last], &sa[..last])..];
@@ -144,7 +206,6 @@ fn zip(
             }
         }
     });
-    out
 }
 
 /// Blocked sum: vectorizes, and keeps the rounding error far below a running sum.
@@ -287,11 +348,11 @@ fn softmax_best(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool) {
 /// Windows are packed for about this many values at a time, to stay in the cache.
 const CONV_BLOCK: usize = 64 * 1024;
 
-struct Ptr(*mut f32);
+pub(super) struct Ptr(pub *mut f32);
 unsafe impl Send for Ptr {}
 unsafe impl Sync for Ptr {}
 impl Ptr {
-    fn get(&self) -> *mut f32 {
+    pub fn get(&self) -> *mut f32 {
         self.0
     }
 }
@@ -315,11 +376,47 @@ impl Backend for Cpu {
             rayon::current_num_threads()
         )
     }
-    fn upload(&self, data: Vec<f32>) -> Buf {
-        buf(data)
+    fn upload(&self, words: Vec<u32>) -> Buf {
+        buf(bytemuck::cast_vec(words))
     }
-    fn download(&self, a: &Buf, len: usize) -> Vec<f32> {
-        data(a)[..len].to_vec()
+    fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
+        view(a)[..words].to_vec()
+    }
+
+    fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
+        use DType::*;
+        match (from, to) {
+            (F32, I32) => convert(a, len, |x: &[f32], y: &mut [i32]| {
+                y.iter_mut().zip(x).for_each(|(y, &x)| *y = x as i32)
+            }),
+            (I32, F32) => convert(a, len, |x: &[i32], y: &mut [f32]| {
+                y.iter_mut().zip(x).for_each(|(y, &x)| *y = x as f32)
+            }),
+            (F16, F32) => convert(a, len, |x: &[f16], y| x.convert_to_f32_slice(y)),
+            (F32, F16) => convert(a, len, |x, y: &mut [f16]| y.convert_from_f32_slice(x)),
+            (BF16, F32) => convert(a, len, |x: &[bf16], y| x.convert_to_f32_slice(y)),
+            (F32, BF16) => convert(a, len, |x, y: &mut [bf16]| y.convert_from_f32_slice(x)),
+            (U8 | Bool, I32) => convert(a, len, |x: &[u8], y: &mut [i32]| {
+                y.iter_mut().zip(x).for_each(|(y, &x)| *y = x as i32)
+            }),
+            (I32, U8) => convert(a, len, |x: &[i32], y: &mut [u8]| {
+                y.iter_mut().zip(x).for_each(|(y, &x)| *y = x as u8)
+            }),
+            (I32, Bool) => convert(a, len, |x: &[i32], y: &mut [u8]| {
+                y.iter_mut().zip(x).for_each(|(y, &x)| *y = (x != 0) as u8)
+            }),
+            (_, F32) if from.is_quantized() => {
+                let (block, size) = from.block();
+                let bytes = &view::<u8>(a)[..from.bytes(len)];
+                typed(len, |out| {
+                    for_rows(out, block, |s, c| {
+                        let bytes = &bytes[s / block * size..][..c.len() / block * size];
+                        quant::dequantize(from, bytes, c)
+                    })
+                })
+            }
+            _ => unreachable!("no direct conversion from {from:?} to {to:?}"),
+        }
     }
 
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
@@ -344,6 +441,7 @@ impl Backend for Cpu {
 
     fn binary(
         &self,
+        ty: DType,
         op: Binary,
         a: &Buf,
         b: &Buf,
@@ -351,17 +449,36 @@ impl Backend for Cpu {
         sa: &[usize],
         sb: &[usize],
     ) -> Buf {
-        let (a, b) = (data(a), data(b));
-        buf(match op {
-            Binary::Add => zip(a, b, shape, sa, sb, |x, y| x + y),
-            Binary::Sub => zip(a, b, shape, sa, sb, |x, y| x - y),
-            Binary::Mul => zip(a, b, shape, sa, sb, |x, y| x * y),
-            Binary::Div => zip(a, b, shape, sa, sb, |x, y| x / y),
-            Binary::Eq => zip(a, b, shape, sa, sb, |x, y| if x == y { 1.0 } else { 0.0 }),
-        })
+        if ty == DType::I32 {
+            return match op {
+                Binary::Add => zip(a, b, shape, sa, sb, i32::wrapping_add),
+                Binary::Sub => zip(a, b, shape, sa, sb, i32::wrapping_sub),
+                Binary::Mul => zip(a, b, shape, sa, sb, i32::wrapping_mul),
+                Binary::Eq => zip(a, b, shape, sa, sb, |x: i32, y| (x == y) as i32),
+                Binary::Lt => zip(a, b, shape, sa, sb, |x: i32, y| (x < y) as i32),
+                Binary::Le => zip(a, b, shape, sa, sb, |x: i32, y| (x <= y) as i32),
+                Binary::Div => unreachable!("integers divide as floats"),
+            };
+        }
+        let one = |yes: bool| if yes { 1.0 } else { 0.0 };
+        match op {
+            Binary::Add => zip(a, b, shape, sa, sb, |x: f32, y| x + y),
+            Binary::Sub => zip(a, b, shape, sa, sb, |x: f32, y| x - y),
+            Binary::Mul => zip(a, b, shape, sa, sb, |x: f32, y| x * y),
+            Binary::Div => zip(a, b, shape, sa, sb, |x: f32, y| x / y),
+            Binary::Eq => zip(a, b, shape, sa, sb, |x: f32, y| one(x == y)),
+            Binary::Lt => zip(a, b, shape, sa, sb, |x: f32, y| one(x < y)),
+            Binary::Le => zip(a, b, shape, sa, sb, |x: f32, y| one(x <= y)),
+        }
     }
 
-    fn reduce(&self, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
+    fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
+        if ty == DType::I32 {
+            return match op {
+                Reduce::Sum => fold_i32(a, [outer, n, inner], 0, i32::wrapping_add),
+                Reduce::Max => fold_i32(a, [outer, n, inner], i32::MIN, i32::max),
+            };
+        }
         let a = data(a);
         let mut out = scratch(outer * inner);
         let body = |start: usize, c: &mut [f32]| {
@@ -549,6 +666,22 @@ impl Backend for Cpu {
             }
         });
         buf(out)
+    }
+
+    fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, mkn: [usize; 3]) -> Option<Buf> {
+        let [m, k, n] = mkn;
+        let a = &data(a)[..m * k];
+        Some(typed(m * n, |out| match ty {
+            DType::F16 => {
+                let widen = |w: &[f16], x: &mut [f32]| w.convert_to_f32_slice(x);
+                cpu_packed::half(a, view(w), widen, mkn, out)
+            }
+            DType::BF16 => {
+                let widen = |w: &[bf16], x: &mut [f32]| w.convert_to_f32_slice(x);
+                cpu_packed::half(a, view(w), widen, mkn, out)
+            }
+            _ => cpu_packed::quantized(ty, a, view(w), mkn, out),
+        }))
     }
 
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {

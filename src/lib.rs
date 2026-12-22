@@ -8,13 +8,16 @@
 
 pub mod backend;
 mod device;
+mod dtype;
 pub mod io;
 pub mod nn;
 pub mod optim;
+mod quant;
 mod rng;
 mod tensor;
 
 pub use device::{Device, DeviceInfo, DeviceKind, Status};
+pub use dtype::DType;
 pub use rng::Rng;
 pub use tensor::{Grads, Tensor, no_grad};
 

@@ -4,6 +4,7 @@
 use super::cpu::{Cpu, buf, data};
 use super::*;
 use crate::Result;
+use half::bf16;
 
 pub trait MatMulEngine: Send + Sync {
     fn name(&self) -> String;
@@ -11,6 +12,16 @@ pub trait MatMulEngine: Send + Sync {
     fn accepts(&self, d: &MatMul) -> bool;
     /// One product; `d.batch` is 1 and `out` has `m * n` elements to overwrite.
     fn product(&self, a: &[f32], b: &[f32], d: MatMul, out: &mut [f32]) -> Result<()>;
+    /// The same with `b` in bf16, for devices that compute in it. `None` if this one does not.
+    fn product_bf16(
+        &self,
+        _a: &[f32],
+        _b: &[bf16],
+        _d: MatMul,
+        _out: &mut [f32],
+    ) -> Option<Result<()>> {
+        None
+    }
 }
 
 /// Entry condition for engines that compile a graph per shape. An estimate: these devices have
@@ -45,17 +56,46 @@ impl<E: MatMulEngine> Backend for Offload<E> {
         }
         buf(out)
     }
-    fn upload(&self, data: Vec<f32>) -> Buf {
-        Cpu.upload(data)
+    /// Weights in `BF16` go to the device as they are if its engine takes them. Others are widened
+    /// for it, unless the product is too small to send.
+    fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, mkn: [usize; 3]) -> Option<Buf> {
+        let [m, k, n] = mkn;
+        let d = MatMul {
+            batch: 1,
+            m,
+            k,
+            n,
+            ta: false,
+            tb: true,
+        };
+        if !self.0.accepts(&d) {
+            return Cpu.matmul_packed(a, w, ty, mkn);
+        }
+        if ty != DType::BF16 {
+            return None;
+        }
+        let (a, w) = (&data(a)[..m * k], bytemuck::cast_slice(data(w)));
+        let mut out = vec![0.0; m * n];
+        self.0
+            .product_bf16(a, &w[..n * k], d, &mut out)?
+            .unwrap_or_else(|e| panic!("{} failed on {d:?}: {e}", self.0.name()));
+        Some(buf(out))
     }
-    fn download(&self, a: &Buf, len: usize) -> Vec<f32> {
-        Cpu.download(a, len)
+    fn upload(&self, words: Vec<u32>) -> Buf {
+        Cpu.upload(words)
+    }
+    fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
+        Cpu.download(a, words)
+    }
+    fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
+        Cpu.cast(a, from, to, len)
     }
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
         Cpu.unary(op, a, len)
     }
     fn binary(
         &self,
+        ty: DType,
         op: Binary,
         a: &Buf,
         b: &Buf,
@@ -63,10 +103,10 @@ impl<E: MatMulEngine> Backend for Offload<E> {
         sa: &[usize],
         sb: &[usize],
     ) -> Buf {
-        Cpu.binary(op, a, b, shape, sa, sb)
+        Cpu.binary(ty, op, a, b, shape, sa, sb)
     }
-    fn reduce(&self, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
-        Cpu.reduce(op, a, outer, n, inner)
+    fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
+        Cpu.reduce(ty, op, a, outer, n, inner)
     }
     fn gather(&self, a: &Buf, view: &View) -> Buf {
         Cpu.gather(a, view)
