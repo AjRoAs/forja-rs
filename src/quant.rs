@@ -54,113 +54,106 @@ impl Blocks {
     }
 }
 
+/// Half precision to `f32`, without the branches or run-time detection of the `half` crate.
 #[inline(always)]
-fn half_at(b: &[u8], i: usize) -> f32 {
-    f16::from_bits(u16::from_le_bytes([b[i], b[i + 1]])).to_f32_const()
-}
-
-/// 32 codes from 16 bytes: low nibbles first, then the high ones.
-#[inline(always)]
-fn nibbles(b: &[u8], out: &mut [u8]) {
-    let (b, out) = (&b[..16], &mut out[..32]);
-    let (lo, hi) = out.split_at_mut(16);
-    for i in 0..16 {
-        lo[i] = b[i] & 15;
-        hi[i] = b[i] >> 4;
-    }
-}
-
-/// Adds bit `i` of the 4 bytes at `b` to code `i` as its fifth bit.
-#[inline(always)]
-fn fifth_bits(b: &[u8], out: &mut [u8]) {
-    for (out, &bits) in out.as_chunks_mut::<8>().0.iter_mut().zip(b) {
-        // One bit per byte, moved to bit 4.
-        let spread = (bits as u64 * 0x0101_0101_0101_0101) & 0x8040_2010_0804_0201;
-        let ones = ((spread + 0x7f7f_7f7f_7f7f_7f7f) >> 7) & 0x0101_0101_0101_0101;
-        *out = (u64::from_le_bytes(*out) | ones << 4).to_le_bytes();
-    }
-}
-
-/// The 6-bit scale and minimum of sub-block `j` of a K format.
-#[inline(always)]
-fn scale_min(j: usize, q: &[u8]) -> (u8, u8) {
-    if j < 4 {
-        (q[j] & 63, q[j + 4] & 63)
+fn widen(h: [u8; 2]) -> f32 {
+    let h = u16::from_le_bytes(h) as u32;
+    let bits = (h & 0x7fff) << 13;
+    const EXPONENTS: f32 = f32::from_bits((127 + 112) << 23);
+    let finite = (f32::from_bits(bits) * EXPONENTS).to_bits();
+    let special = bits | 0x7f80_0000;
+    let magnitude = if h & 0x7c00 == 0x7c00 {
+        special
     } else {
-        (
-            (q[j + 4] & 15) | ((q[j - 4] >> 6) << 4),
-            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
-        )
+        finite
+    };
+    f32::from_bits(magnitude | (h & 0x8000) << 16)
+}
+
+/// The `N` bytes at `at`.
+#[inline(always)]
+fn part<const N: usize>(b: &[u8], at: usize) -> &[u8; N] {
+    b[at..at + N].try_into().unwrap()
+}
+
+/// The 32 codes of run `run` of block `b`.
+pub(crate) fn codes(dtype: DType, b: &[u8], run: usize, out: &mut [u8; 32]) {
+    // Low nibbles first, then the high ones; and bit `i` of 4 bytes as the fifth bit of code `i`.
+    let nibble = |at: usize, i: usize| (b[at + i % 16] >> (i / 16 * 4)) & 15;
+    let fifth = |at: usize, i: usize| ((b[at + i / 8] >> (i % 8)) & 1) << 4;
+    for (i, out) in out.iter_mut().enumerate() {
+        *out = match dtype {
+            DType::Q8_0 => b[2 + i] ^ 0x80,
+            DType::Q4_0 => nibble(2, i),
+            DType::Q4_1 => nibble(4, i),
+            DType::Q5_0 => nibble(6, i) | fifth(2, i),
+            DType::Q5_1 => nibble(8, i) | fifth(4, i),
+            DType::Q4K => (b[16 + run / 2 * 32 + i] >> (run % 2 * 4)) & 15,
+            DType::Q5K => {
+                let low = (b[48 + run / 2 * 32 + i] >> (run % 2 * 4)) & 15;
+                low | ((b[16 + i] >> run) & 1) << 4
+            }
+            DType::Q6K => {
+                let (half, r) = (run / 4, run % 4);
+                let low = (b[half * 64 + r % 2 * 32 + i] >> (r / 2 * 4)) & 15;
+                low | ((b[128 + half * 32 + i] >> (2 * r)) & 3) << 4
+            }
+            _ => unreachable!("{dtype:?} is not quantized"),
+        };
     }
 }
 
-/// Unpacks whole blocks. Inlined, so that callers compiled for wide registers vectorize it.
+/// The 6-bit scales and minimums of the 8 runs of a K format.
 #[inline(always)]
-pub(crate) fn unpack(dtype: DType, bytes: &[u8], out: &mut Blocks) {
+pub(crate) fn scales_mins(b: &[u8; 12]) -> ([u8; 8], [u8; 8]) {
+    let word = |i: usize| u32::from_le_bytes(*part(b, i * 4));
+    let (a, b, c) = (word(0), word(1), word(2));
+    let join = |low: u32, high: u32| (low as u64 | (high as u64) << 32).to_le_bytes();
+    (
+        join(
+            a & 0x3f3f_3f3f,
+            (c & 0x0f0f_0f0f) | ((a >> 2) & 0x3030_3030),
+        ),
+        join(
+            b & 0x3f3f_3f3f,
+            ((c >> 4) & 0x0f0f_0f0f) | ((b >> 2) & 0x3030_3030),
+        ),
+    )
+}
+
+/// Unpacks whole blocks, their codes with `codes`: the function above or a faster one.
+#[inline(always)]
+pub(crate) fn unpack(
+    dtype: DType,
+    bytes: &[u8],
+    out: &mut Blocks,
+    codes: impl Fn(DType, &[u8], usize, &mut [u8; 32]),
+) {
     let (group, size) = dtype.block();
+    let runs = group / 32;
+    let out_codes = out.codes.as_chunks_mut::<32>().0;
     for (g, b) in bytes.chunks_exact(size).enumerate() {
-        let b = &b[..size];
-        let codes = &mut out.codes[g * group..][..group];
-        if group == 32 {
-            out.scale[g] = 1;
-            out.d[g] = half_at(b, 0);
-            match dtype {
-                DType::Q8_0 => {
-                    let b = &b[2..34];
-                    codes.iter_mut().zip(b).for_each(|(c, &b)| *c = b ^ 0x80);
-                }
-                DType::Q4_0 => nibbles(&b[2..], codes),
-                DType::Q5_0 => {
-                    nibbles(&b[6..], codes);
-                    fifth_bits(&b[2..6], codes);
-                }
-                _ => {
-                    out.o[g] = half_at(b, 2);
-                    out.min[g] = 1;
-                    if dtype == DType::Q4_1 {
-                        nibbles(&b[4..], codes);
-                    } else {
-                        nibbles(&b[8..], codes);
-                        fifth_bits(&b[4..8], codes);
-                    }
-                }
-            }
-            continue;
+        for run in 0..runs {
+            codes(dtype, b, run, &mut out_codes[g * runs + run]);
         }
-        if dtype == DType::Q6K {
-            for run in 0..8 {
-                let (half, r) = (run / 4, run % 4);
-                let low = &b[half * 64 + r % 2 * 32..][..32];
-                let high = &b[128 + half * 32..][..32];
-                let codes = &mut codes[run * 32..][..32];
-                for i in 0..32 {
-                    let nibble = (low[i] >> (r / 2 * 4)) & 15;
-                    codes[i] = nibble | ((high[i] >> (2 * r)) & 3) << 4;
-                }
+        match dtype {
+            DType::Q6K => {
+                out.d[g] = widen(*part(b, 208));
+                let scales: &[u8; 16] = part(b, 192);
+                out.scale[g * 16..][..16].copy_from_slice(&scales.map(|s| s as i8 as i32));
             }
-            for i in 0..16 {
-                out.scale[g * 16 + i] = b[192 + i] as i8 as i32;
+            DType::Q4K | DType::Q5K => {
+                out.d[g] = widen(*part(b, 0));
+                out.o[g] = -widen(*part(b, 2));
+                let (s, m) = scales_mins(part(b, 4));
+                out.scale[g * 8..][..8].copy_from_slice(&s.map(i32::from));
+                out.min[g * 8..][..8].copy_from_slice(&m.map(i32::from));
             }
-            out.d[g] = half_at(b, 208);
-            continue;
-        }
-        out.d[g] = half_at(b, 0);
-        out.o[g] = -half_at(b, 2);
-        let five = dtype == DType::Q5K;
-        let low = &b[if five { 48 } else { 16 }..];
-        for j in 0..8 {
-            let (s, m) = scale_min(j, &b[4..16]);
-            out.scale[g * 8 + j] = s as i32;
-            out.min[g * 8 + j] = m as i32;
-            let low = &low[j / 2 * 32..][..32];
-            let codes = &mut codes[j * 32..][..32];
-            for i in 0..32 {
-                codes[i] = (low[i] >> (j % 2 * 4)) & 15;
-            }
-            if five {
-                let high = &b[16..48];
-                for i in 0..32 {
-                    codes[i] |= ((high[i] >> j) & 1) << 4;
+            _ => {
+                out.d[g] = widen(*part(b, 0));
+                out.scale[g] = 1;
+                if matches!(dtype, DType::Q4_1 | DType::Q5_1) {
+                    (out.o[g], out.min[g]) = (widen(*part(b, 2)), 1);
                 }
             }
         }
@@ -173,7 +166,7 @@ pub(crate) fn dequantize(dtype: DType, bytes: &[u8], out: &mut [f32]) {
     let mut blocks = Blocks::new(f, f.group);
     let size = dtype.block().1;
     for (b, out) in bytes.chunks_exact(size).zip(out.chunks_exact_mut(f.group)) {
-        unpack(dtype, b, &mut blocks);
+        unpack(dtype, b, &mut blocks, codes);
         for (i, out) in out.iter_mut().enumerate() {
             let scale = blocks.d[0] * blocks.scale[i / f.sub] as f32;
             let min = blocks.o[0] * blocks.min[i / 32] as f32;
@@ -348,7 +341,7 @@ fn k_4_5(x: &[f32], five: bool, out: &mut [u8]) {
     let (inv_scale, inv_min) = (inv(max_scale), inv(max_min));
     put_half(out, 0, max_scale / 63.0);
     put_half(out, 2, max_min / 63.0);
-    let (d, dmin) = (half_at(out, 0), half_at(out, 2));
+    let (d, dmin) = (widen(*part(out, 0)), widen(*part(out, 2)));
     for (j, (scale, min)) in fits.into_iter().enumerate() {
         let s = (round(inv_scale * scale) as u8).min(63);
         let m = (round(inv_min * min) as u8).min(63);
@@ -361,9 +354,9 @@ fn k_4_5(x: &[f32], five: bool, out: &mut [u8]) {
             q[j] |= (m >> 4) << 6;
         }
     }
+    let (scales, mins) = scales_mins(part(out, 4));
     for j in 0..8 {
-        let (s, m) = scale_min(j, &out[4..16]);
-        let (scale, min) = (d * s as f32, dmin * m as f32);
+        let (scale, min) = (d * scales[j] as f32, dmin * mins[j] as f32);
         for i in 0..32 {
             // ggml keeps the codes of the fit when the scale rounds to 0; they do not matter then.
             let code = if scale != 0.0 {
@@ -429,7 +422,7 @@ fn k_6(x: &[f32], out: &mut [u8]) {
     }
     let iscale = -128.0 / max;
     put_half(out, 208, 1.0 / iscale);
-    let d = half_at(out, 208);
+    let d = widen(*part(out, 208));
     for (j, s) in scales.into_iter().enumerate() {
         let s = round(iscale * s).min(127) as i8;
         out[192 + j] = s as u8;

@@ -672,14 +672,8 @@ impl Backend for Cpu {
         let [m, k, n] = mkn;
         let a = &data(a)[..m * k];
         Some(typed(m * n, |out| match ty {
-            DType::F16 => {
-                let widen = |w: &[f16], x: &mut [f32]| w.convert_to_f32_slice(x);
-                cpu_packed::half(a, view(w), widen, mkn, out)
-            }
-            DType::BF16 => {
-                let widen = |w: &[bf16], x: &mut [f32]| w.convert_to_f32_slice(x);
-                cpu_packed::half(a, view(w), widen, mkn, out)
-            }
+            DType::F16 => cpu_packed::half::<f16>(a, view(w), mkn, out),
+            DType::BF16 => cpu_packed::half::<bf16>(a, view(w), mkn, out),
             _ => cpu_packed::quantized(ty, a, view(w), mkn, out),
         }))
     }

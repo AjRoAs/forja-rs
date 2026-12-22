@@ -7,6 +7,7 @@
 use super::cpu::Ptr;
 use crate::DType;
 use crate::quant::{self, Blocks, Format};
+use half::{bf16, f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 
 /// Products with fewer multiplications run on the calling thread.
@@ -34,6 +35,8 @@ struct Activations {
     d: Vec<f32>,
     /// Sums of 16 consecutive codes.
     sums: Vec<i32>,
+    /// Sum of a whole group, times its scale.
+    totals: Vec<f32>,
 }
 
 impl Activations {
@@ -42,8 +45,10 @@ impl Activations {
             q: vec![0; x.len()],
             d: vec![0.0; x.len() / group],
             sums: vec![0; x.len() / 16],
+            totals: vec![0.0; x.len() / group],
         };
-        let round = |(((x, q), d), sums): (((&[f32], &mut [i8]), &mut f32), &mut [i32])| {
+        type Group<'a> = (((&'a [f32], &'a mut [i8]), (&'a mut f32, &'a mut f32)), &'a mut [i32]);
+        let round = |(((x, q), (d, total)), sums): Group| {
             let max = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             if max == 0.0 {
                 return;
@@ -55,15 +60,27 @@ impl Activations {
                     *q = round_code(x * scale);
                     *sum += *q as i32;
                 }
+                *total += *sum as f32;
             }
+            *total *= *d;
         };
         let groups = x
             .par_chunks_exact(group)
             .zip(out.q.par_chunks_exact_mut(group))
-            .zip(&mut out.d)
+            .zip(out.d.par_iter_mut().zip(&mut out.totals))
             .zip(out.sums.par_chunks_exact_mut(group / 16));
         groups.with_min_len(32 * 1024 / group).for_each(round);
         out
+    }
+
+    /// Codes, scales and sums of row `i`.
+    #[inline(always)]
+    fn row(&self, i: usize, k: usize, group: usize) -> (&[i8], &[f32], &[i32]) {
+        (
+            &self.q[i * k..][..k],
+            &self.d[i * k / group..][..k / group],
+            &self.sums[i * k / 16..][..k / 16],
+        )
     }
 }
 
@@ -87,61 +104,28 @@ struct Job<'a> {
     out: Ptr,
 }
 
-/// One weight row times one activation row.
-#[inline(always)]
-fn dot<const GROUP: usize, const SUB: usize>(
-    b: &Blocks,
-    zero: i32,
-    q: &[i8],
-    d: &[f32],
-    sums: &[i32],
-) -> f32 {
-    let mut total = 0.0;
-    for (g, d) in d.iter().enumerate() {
-        let (mut scaled, mut mins) = (0i32, 0i32);
-        for at in (g * GROUP..(g + 1) * GROUP).step_by(SUB) {
-            let (u, q) = (&b.codes[at..at + SUB], &q[at..at + SUB]);
-            let mut t = 0i32;
-            for i in 0..SUB {
-                t += u[i] as i32 * q[i] as i32;
-            }
-            let sum: i32 = sums[at / 16..(at + SUB) / 16].iter().sum();
-            scaled += b.scale[at / SUB] * (t - zero * sum);
-            if SUB == 32 {
-                mins += b.min[at / 32] * sum;
-            }
-        }
-        total += d * (b.d[g] * scaled as f32 + b.o[g] * mins as f32);
-    }
-    total
-}
-
-/// Weight rows `r0..r1` times every activation row.
-#[inline(always)]
+/// Weight rows `r0..r1` times every activation row. `b` holds one row.
 fn rows(job: &Job, b: &mut Blocks, r0: usize, r1: usize) {
-    let &Job { f, x, m, k, n, .. } = job;
-    let groups = k / f.group;
-    // As many activation rows at a time as fit in the first-level cache.
-    let tile = (24 * 1024 / k).max(1);
-    for i0 in (0..m).step_by(tile) {
-        for r in r0..r1 {
-            quant::unpack(
-                job.dtype,
-                &job.w[r * job.row_bytes..][..job.row_bytes],
-                b,
-            );
-            for i in i0..(i0 + tile).min(m) {
-                let q = &x.q[i * k..][..k];
-                let d = &x.d[i * groups..][..groups];
-                let sums = &x.sums[i * k / 16..][..k / 16];
-                let y = match (f.group, f.sub) {
-                    (32, _) => dot::<32, 32>(b, f.zero, q, d, sums),
-                    (_, 32) => dot::<256, 32>(b, f.zero, q, d, sums),
-                    _ => dot::<256, 16>(b, f.zero, q, d, sums),
-                };
-                // SAFETY: only this task writes columns `r0..r1` of the `m x n` result.
-                unsafe { *job.out.get().add(i * n + r) = y };
+    let &Job { f, m, k, n, .. } = job;
+    for r in r0..r1 {
+        let bytes = &job.w[r * job.row_bytes..][..job.row_bytes];
+        quant::unpack(job.dtype, bytes, b, quant::codes);
+        for i in 0..m {
+            let (q, d, sums) = job.x.row(i, k, f.group);
+            let mut total = 0.0;
+            for (g, d) in d.iter().enumerate() {
+                let (mut scaled, mut mins) = (0i32, 0i32);
+                for at in (g * f.group..(g + 1) * f.group).step_by(16) {
+                    let pairs = b.codes[at..at + 16].iter().zip(&q[at..at + 16]);
+                    let t: i32 = pairs.map(|(&u, &q)| u as i32 * q as i32).sum();
+                    let sum = sums[at / 16];
+                    scaled += b.scale[at / f.sub] * (t - f.zero * sum);
+                    mins += b.min[at / 32] * sum;
+                }
+                total += d * (b.d[g] * scaled as f32 + b.o[g] * mins as f32);
             }
+            // SAFETY: only this task writes columns `r0..r1` of the `m x n` result.
+            unsafe { *job.out.get().add(i * n + r) = total };
         }
     }
 }
@@ -151,25 +135,252 @@ mod x86 {
     use super::*;
     use std::arch::x86_64::*;
 
+    pub fn has_avx2() -> bool {
+        is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+    }
+
     pub fn has_vnni() -> bool {
-        is_x86_feature_detected!("avx512f")
+        has_avx2()
+            && is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vl")
             && is_x86_feature_detected!("avx512vnni")
     }
 
-    // `rows` vectorizes by itself; these copies tell the compiler what the CPU has.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-    pub fn rows_vnni(job: &Job, b: &mut Blocks, r0: usize, r1: usize) {
-        rows(job, b, r0, r1)
+    /// [`quant::codes`] of the block at `b`, in a register.
+    ///
+    /// # Safety
+    /// Needs AVX2 and a whole block. So do the functions below.
+    #[inline(always)]
+    unsafe fn codes(dtype: DType, b: *const u8, run: usize) -> __m256i {
+        unsafe {
+            let low4 = _mm256_set1_epi8(15);
+            let load = |at: usize| _mm256_loadu_si256(b.add(at).cast());
+            let nibbles = |at: usize| {
+                let v = _mm_loadu_si128(b.add(at).cast());
+                _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(v, 4), v), low4)
+            };
+            // Bit `i` of the 4 bytes at `at`, as the fifth bit of byte `i`.
+            let fifth = |at: usize| {
+                let bits = _mm256_set1_epi32(b.add(at).cast::<i32>().read_unaligned());
+                let byte = _mm256_set_epi64x(
+                    0x0303_0303_0303_0303,
+                    0x0202_0202_0202_0202,
+                    0x0101_0101_0101_0101,
+                    0,
+                );
+                let mask = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+                let bits = _mm256_and_si256(_mm256_shuffle_epi8(bits, byte), mask);
+                _mm256_and_si256(_mm256_cmpeq_epi8(bits, mask), _mm256_set1_epi8(16))
+            };
+            let shift = |v, count: usize| _mm256_srl_epi16(v, _mm_cvtsi32_si128(count as i32));
+            match dtype {
+                DType::Q8_0 => _mm256_xor_si256(load(2), _mm256_set1_epi8(-128)),
+                DType::Q4_0 => nibbles(2),
+                DType::Q4_1 => nibbles(4),
+                DType::Q5_0 => _mm256_or_si256(nibbles(6), fifth(2)),
+                DType::Q5_1 => _mm256_or_si256(nibbles(8), fifth(4)),
+                DType::Q4K => _mm256_and_si256(shift(load(16 + run / 2 * 32), run % 2 * 4), low4),
+                DType::Q5K => {
+                    let low = shift(load(48 + run / 2 * 32), run % 2 * 4);
+                    let high = _mm256_and_si256(shift(load(16), run), _mm256_set1_epi8(1));
+                    _mm256_or_si256(_mm256_and_si256(low, low4), _mm256_slli_epi16(high, 4))
+                }
+                _ => {
+                    let (half, r) = (run / 4, run % 4);
+                    let low = shift(load(half * 64 + r % 2 * 32), r / 2 * 4);
+                    let high = shift(load(128 + half * 32), 2 * r);
+                    let high = _mm256_and_si256(high, _mm256_set1_epi8(3));
+                    _mm256_or_si256(_mm256_and_si256(low, low4), _mm256_slli_epi16(high, 4))
+                }
+            }
+        }
     }
-    #[target_feature(enable = "avx2,fma")]
-    pub fn rows_avx2(job: &Job, b: &mut Blocks, r0: usize, r1: usize) {
-        rows(job, b, r0, r1)
+
+    /// A half-precision value. The zero matters: without it the 2-byte load merges into whatever
+    /// register is at hand and waits for it, which made the products with blocks of 32 take twice
+    /// as long.
+    #[inline(always)]
+    unsafe fn half_at(b: *const u8, at: usize) -> f32 {
+        unsafe {
+            let h = b.add(at).cast::<i16>().read_unaligned();
+            _mm_cvtss_f32(_mm_cvtph_ps(_mm_insert_epi16(_mm_setzero_si128(), h as i32, 0)))
+        }
     }
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-    pub fn unpack_vnni(dtype: DType, bytes: &[u8], b: &mut Blocks) {
-        quant::unpack(dtype, bytes, b)
+
+    #[inline(always)]
+    unsafe fn sum(v: __m256) -> f32 {
+        unsafe {
+            let v = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+            let v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+            _mm_cvtss_f32(_mm_add_ss(v, _mm_movehdup_ps(v)))
+        }
+    }
+
+    /// The weight row at `w` times `R` activation rows from row `i`. `products` adds the products
+    /// of 32 codes in groups of 4, in order.
+    #[inline(always)]
+    unsafe fn dots<const R: usize>(
+        dtype: DType,
+        w: *const u8,
+        job: &Job,
+        i: usize,
+        products: &impl Fn(__m256i, __m256i) -> __m256i,
+    ) -> [f32; R] {
+        let f = quant::format(dtype);
+        let size = dtype.block().1;
+        let groups = job.k / f.group;
+        let x: [_; R] = std::array::from_fn(|r| job.x.row(i + r, job.k, f.group));
+        // SAFETY: the row has `groups` blocks, and the activation rows as many groups.
+        unsafe {
+            let codes_at = |r: usize, at: usize| _mm256_loadu_si256(x[r].0.as_ptr().add(at).cast());
+            let sums_at = |r: usize, at: usize| _mm256_loadu_si256(x[r].2.as_ptr().add(at).cast());
+            let scale_of = |r: usize, g: usize| *x[r].1.get_unchecked(g);
+            let mut total = [_mm256_setzero_ps(); R];
+            // What the zero point and the minimum add, which only needs the sums of the activations.
+            let mut rest = [0.0f32; R];
+            for g in 0..groups {
+                let b = w.add(g * size);
+                if f.group == 32 {
+                    let u = codes(dtype, b, 0);
+                    let d = half_at(b, 0);
+                    let base = if matches!(dtype, DType::Q4_1 | DType::Q5_1) {
+                        half_at(b, 2)
+                    } else {
+                        d * -(f.zero as f32)
+                    };
+                    for r in 0..R {
+                        let t = _mm256_cvtepi32_ps(products(u, codes_at(r, g * 32)));
+                        total[r] = _mm256_fmadd_ps(t, _mm256_set1_ps(d * scale_of(r, g)), total[r]);
+                        rest[r] += base * *job.x.totals.get_unchecked((i + r) * groups + g);
+                    }
+                    continue;
+                }
+                let six = dtype == DType::Q6K;
+                let d = half_at(b, if six { 208 } else { 0 });
+                let mut scaled = [_mm256_setzero_si256(); R];
+                // Integer scales of the 16 half runs or the 8 runs, and the minimums.
+                let (scales, mins, base) = if six {
+                    let s = _mm_loadu_si128(b.add(192).cast());
+                    let high = _mm_unpackhi_epi64(s, s);
+                    (
+                        [_mm256_cvtepi8_epi32(s), _mm256_cvtepi8_epi32(high)],
+                        _mm256_setzero_si256(),
+                        d * -(f.zero as f32),
+                    )
+                } else {
+                    let (s, m) = quant::scales_mins(&*b.add(4).cast());
+                    let wide = |v: [u8; 8]| {
+                        _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(i64::from_le_bytes(v)))
+                    };
+                    ([wide(s), wide(s)], wide(m), -half_at(b, 2))
+                };
+                for run in 0..8 {
+                    let u = codes(dtype, b, run);
+                    let s = if six {
+                        // Scale 2 run for the first 16 codes, scale 2 run + 1 for the others.
+                        let at = (run % 4 * 2) as i32;
+                        let pick = _mm256_add_epi32(
+                            _mm256_set1_epi32(at),
+                            _mm256_set_epi32(1, 1, 1, 1, 0, 0, 0, 0),
+                        );
+                        _mm256_permutevar8x32_epi32(scales[run / 4], pick)
+                    } else {
+                        _mm256_permutevar8x32_epi32(scales[0], _mm256_set1_epi32(run as i32))
+                    };
+                    for r in 0..R {
+                        let t = products(u, codes_at(r, g * 256 + run * 32));
+                        scaled[r] = _mm256_add_epi32(scaled[r], _mm256_mullo_epi32(t, s));
+                    }
+                }
+                for r in 0..R {
+                    let (a, b) = (sums_at(r, g * 16), sums_at(r, g * 16 + 8));
+                    let others = if six {
+                        let a = _mm256_mullo_epi32(a, scales[0]);
+                        _mm256_add_epi32(a, _mm256_mullo_epi32(b, scales[1]))
+                    } else {
+                        let sums = _mm256_permute4x64_epi64(_mm256_hadd_epi32(a, b), 0b11_01_10_00);
+                        _mm256_mullo_epi32(sums, mins)
+                    };
+                    let x = scale_of(r, g);
+                    let scaled = _mm256_cvtepi32_ps(scaled[r]);
+                    total[r] = _mm256_fmadd_ps(scaled, _mm256_set1_ps(d * x), total[r]);
+                    let others = _mm256_cvtepi32_ps(others);
+                    total[r] = _mm256_fmadd_ps(others, _mm256_set1_ps(base * x), total[r]);
+                }
+            }
+            std::array::from_fn(|r| sum(total[r]) + rest[r])
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn rows_of(
+        dtype: DType,
+        job: &Job,
+        r0: usize,
+        r1: usize,
+        products: impl Fn(__m256i, __m256i) -> __m256i,
+    ) {
+        let &Job { m, k, n, .. } = job;
+        // As many activation rows at a time as fit in the first-level cache.
+        let tile = (24 * 1024 / k).max(1).next_multiple_of(4);
+        for i0 in (0..m).step_by(tile) {
+            let end = (i0 + tile).min(m);
+            for r in r0..r1 {
+                let mut i = i0;
+                // SAFETY: `w` has `n` rows; only this task writes columns `r0..r1` of the result.
+                unsafe {
+                    let w = job.w.as_ptr().add(r * job.row_bytes);
+                    let put = |i: usize, y: f32| *job.out.get().add(i * n + r) = y;
+                    while i + 4 <= end {
+                        let y = dots::<4>(dtype, w, job, i, &products);
+                        y.into_iter().enumerate().for_each(|(j, y)| put(i + j, y));
+                        i += 4;
+                    }
+                    while i < end {
+                        put(i, dots::<1>(dtype, w, job, i, &products)[0]);
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `rows_of` with the format as a constant, for the compiler to drop the others.
+    macro_rules! rows_of_any {
+        ($job:ident, $r0:ident, $r1:ident, $products:expr, $($dtype:ident)*) => {
+            match $job.dtype {
+                $(DType::$dtype => unsafe { rows_of(DType::$dtype, $job, $r0, $r1, $products) },)*
+                _ => unreachable!(),
+            }
+        };
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub fn rows_vnni(job: &Job, _: &mut Blocks, r0: usize, r1: usize) {
+        let products =
+            |u, q| _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, q);
+        rows_of_any!(job, r0, r1, products, Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q4K Q5K Q6K)
+    }
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub fn rows_avx2(job: &Job, _: &mut Blocks, r0: usize, r1: usize) {
+        // Through 16 bits, where sums of two products cannot overflow.
+        let products = |u, q| {
+            let half = |u, q| _mm256_madd_epi16(_mm256_cvtepu8_epi16(u), _mm256_cvtepi8_epi16(q));
+            let low = half(_mm256_castsi256_si128(u), _mm256_castsi256_si128(q));
+            let high = half(_mm256_extracti128_si256(u, 1), _mm256_extracti128_si256(q, 1));
+            _mm256_permute4x64_epi64(_mm256_hadd_epi32(low, high), 0b11_01_10_00)
+        };
+        rows_of_any!(job, r0, r1, products, Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q4K Q5K Q6K)
+    }
+    #[target_feature(enable = "avx2,fma,f16c")]
+    fn unpack(dtype: DType, bytes: &[u8], b: &mut Blocks) {
+        quant::unpack(dtype, bytes, b, |dtype, b, run, out| {
+            // SAFETY: a whole block, and 32 bytes to write.
+            unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), codes(dtype, b.as_ptr(), run)) }
+        })
     }
 
     /// 16 activation rows side by side: for every 4 values along `k`, the 4 of each row.
@@ -277,7 +488,7 @@ mod x86 {
                 let count = ROWS.min(n - r0);
                 let bytes = &job.w[r0 * job.row_bytes..][..count * job.row_bytes];
                 // SAFETY: the caller detected these instructions; so for `band8` below.
-                unsafe { unpack_vnni(job.dtype, bytes, b) };
+                unsafe { unpack(job.dtype, bytes, b) };
                 let mut res = [[0.0; 16]; 8];
                 for (i, band) in bands.iter().enumerate() {
                     // The last rows of a short group are left over from the previous task and only
@@ -331,7 +542,7 @@ pub(super) fn quantized(
             return x86::bands(&job);
         }
         run = x86::rows_vnni;
-    } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+    } else if x86::has_avx2() {
         run = x86::rows_avx2;
     }
     let step = (SERIAL / (m * k).max(1)).clamp(4, 256);
@@ -344,96 +555,147 @@ pub(super) fn quantized(
     );
 }
 
-#[inline(always)]
-fn dot_f32<const FMA: bool>(a: &[f32], b: &[f32]) -> f32 {
-    let add = |s: f32, a: f32, b: f32| if FMA { a.mul_add(b, s) } else { s + a * b };
-    let mut lanes = [0.0f32; 64];
-    let ((a, a_tail), (b, b_tail)) = (a.as_chunks::<64>(), b.as_chunks::<64>());
-    for (a, b) in a.iter().zip(b) {
-        for i in 0..64 {
-            lanes[i] = add(lanes[i], a[i], b[i]);
+/// Half-precision weights.
+pub(super) trait Half: Copy + Sync {
+    fn widen(w: &[Self], out: &mut [f32]);
+    /// 8 values from `w`, in a register.
+    ///
+    /// # Safety
+    /// Needs AVX2 and F16C, and 8 values.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn load(w: *const Self) -> std::arch::x86_64::__m256;
+}
+impl Half for f16 {
+    fn widen(w: &[f16], out: &mut [f32]) {
+        w.convert_to_f32_slice(out)
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load(w: *const f16) -> std::arch::x86_64::__m256 {
+        use std::arch::x86_64::*;
+        unsafe { _mm256_cvtph_ps(_mm_loadu_si128(w.cast())) }
+    }
+}
+impl Half for bf16 {
+    fn widen(w: &[bf16], out: &mut [f32]) {
+        w.convert_to_f32_slice(out)
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load(w: *const bf16) -> std::arch::x86_64::__m256 {
+        use std::arch::x86_64::*;
+        unsafe {
+            let w = _mm256_cvtepu16_epi32(_mm_loadu_si128(w.cast()));
+            _mm256_castsi256_ps(_mm256_slli_epi32(w, 16))
         }
     }
-    let tail = a_tail
-        .iter()
-        .zip(b_tail)
-        .fold(0.0, |s, (&a, &b)| add(s, a, b));
-    lanes.iter().sum::<f32>() + tail
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-fn dot_avx512(a: &[f32], b: &[f32]) -> f32 {
-    dot_f32::<true>(a, b)
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
-    dot_f32::<true>(a, b)
 }
 
-/// `A W^T` with `W` in half precision, of which `widen` converts a run of values.
-pub(super) fn half<T: Sync>(
-    a: &[f32],
-    w: &[T],
-    widen: impl Fn(&[T], &mut [f32]) + Sync + Send,
-    [m, k, n]: [usize; 3],
-    out: &mut [f32],
-) {
-    assert!(a.len() == m * k && w.len() >= n * k && out.len() == m * n);
-    #[allow(unused_mut)]
-    let mut dot: unsafe fn(&[f32], &[f32]) -> f32 = dot_f32::<false>;
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx512f") {
-        dot = dot_avx512;
-    } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        dot = dot_avx2;
+/// The weight row `w` times `R` consecutive rows of `a`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn half_dots<T: Half, const R: usize>(a: &[f32], w: &[T]) -> [f32; R] {
+    use std::arch::x86_64::*;
+    /// Registers per activation row, to have enough additions under way.
+    const WIDE: usize = 2;
+    let k = w.len();
+    assert!(a.len() >= R * k);
+    let mut sums = [[_mm256_setzero_ps(); WIDE]; R];
+    let whole = k / (8 * WIDE) * (8 * WIDE);
+    for at in (0..whole).step_by(8 * WIDE) {
+        for j in 0..WIDE {
+            // SAFETY: `at + 8 * WIDE <= k`, and `a` has `R` rows of `k`.
+            unsafe {
+                let y = T::load(w.as_ptr().add(at + j * 8));
+                for (r, sums) in sums.iter_mut().enumerate() {
+                    let x = _mm256_loadu_ps(a.as_ptr().add(r * k + at + j * 8));
+                    sums[j] = _mm256_fmadd_ps(x, y, sums[j]);
+                }
+            }
+        }
     }
-    // With many activation rows, blocks of weights that fit in the second-level cache go through
-    // `gemm`; with few, each weight is used so little that a plain dot product wins.
-    let many = m >= 4;
-    let block = if many { 64 * 1024 / k.max(1) } else { 1 }.max(1);
-    let step = (SERIAL / (m * k).max(1)).clamp(block, 256.max(block));
+    let mut last = [0.0f32; 8 * WIDE];
+    let last = &mut last[..k - whole];
+    T::widen(&w[whole..], last);
+    std::array::from_fn(|r| {
+        let mut lanes = [0.0f32; 8];
+        // SAFETY: room for 8 values.
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), _mm256_add_ps(sums[r][0], sums[r][1])) };
+        let tail = a[r * k + whole..].iter().zip(&*last);
+        tail.fold(lanes.iter().sum(), |s, (a, w)| s + a * w)
+    })
+}
+
+/// `A W^T` with `W` in half precision.
+pub(super) fn half<T: Half>(a: &[f32], w: &[T], [m, k, n]: [usize; 3], out: &mut [f32]) {
+    assert!(a.len() == m * k && w.len() >= n * k && out.len() == m * n);
     let ptr = Ptr(out.as_mut_ptr());
-    for_tasks(
-        n.div_ceil(step),
-        m * k * n < SERIAL,
-        || vec![0.0f32; block * k],
-        |wide, i| {
-            for r in (i * step..((i + 1) * step).min(n)).step_by(block) {
-                let count = block.min(n - r);
-                let wide = &mut wide[..count * k];
-                widen(&w[r * k..][..count * k], wide);
-                if !many {
-                    for i in 0..m {
-                        // SAFETY: a detected instruction set; only this task writes column `r`.
-                        unsafe { *ptr.get().add(i * n + r) = dot(&a[i * k..][..k], wide) };
+    let serial = m * k * n < SERIAL;
+    // With more rows than this, what `gemm` saves in the caches pays for its packing.
+    #[cfg(target_arch = "x86_64")]
+    if m <= 32 && x86::has_avx2() {
+        let step = (SERIAL / (m * k).max(1)).clamp(4, 256);
+        // As many activation rows at a time as fit in the first-level cache.
+        let tile = (8 * 1024 / k.max(1)).max(1).next_multiple_of(4);
+        return for_tasks(n.div_ceil(step), serial, || (), |_, task| {
+            let rows = task * step..((task + 1) * step).min(n);
+            for i0 in (0..m).step_by(tile) {
+                let end = (i0 + tile).min(m);
+                for r in rows.clone() {
+                    let w = &w[r * k..][..k];
+                    // SAFETY: only this task writes column `r`.
+                    let put = |i: usize, y: f32| unsafe { *ptr.get().add(i * n + r) = y };
+                    let mut i = i0;
+                    // SAFETY: the instructions were detected.
+                    unsafe {
+                        while i + 4 <= end {
+                            let y = half_dots::<T, 4>(&a[i * k..], w);
+                            y.into_iter().enumerate().for_each(|(j, y)| put(i + j, y));
+                            i += 4;
+                        }
+                        while i < end {
+                            put(i, half_dots::<T, 1>(&a[i * k..], w)[0]);
+                            i += 1;
+                        }
                     }
-                    continue;
                 }
-                // SAFETY: the assert above bounds `a` and `out`; `wide` holds `count` rows.
-                unsafe {
-                    gemm::gemm(
-                        m,
-                        count,
-                        k,
-                        ptr.get().add(r),
-                        1,
-                        n as isize,
-                        false,
-                        a.as_ptr(),
-                        1,
-                        k as isize,
-                        wide.as_ptr(),
-                        k as isize,
-                        1,
-                        0.0,
-                        1.0,
-                        false,
-                        false,
-                        false,
-                        gemm::Parallelism::None,
-                    )
-                }
+            }
+        });
+    }
+    // Blocks of rows that fit in the second-level cache once widened.
+    let block = (64 * 1024 / k.max(1)).max(1);
+    for_tasks(
+        n.div_ceil(block),
+        serial,
+        || vec![0.0f32; block * k],
+        |wide, task| {
+            let r = task * block;
+            let count = block.min(n - r);
+            T::widen(&w[r * k..][..count * k], &mut wide[..count * k]);
+            // SAFETY: the assert above bounds `a` and `out`; `wide` holds `count` rows, and only
+            // this task writes their columns.
+            unsafe {
+                gemm::gemm(
+                    m,
+                    count,
+                    k,
+                    ptr.get().add(r),
+                    1,
+                    n as isize,
+                    false,
+                    a.as_ptr(),
+                    1,
+                    k as isize,
+                    wide.as_ptr(),
+                    k as isize,
+                    1,
+                    0.0,
+                    1.0,
+                    false,
+                    false,
+                    false,
+                    gemm::Parallelism::None,
+                )
             }
         },
     );
