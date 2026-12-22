@@ -1,14 +1,22 @@
 use forja::nn::{Linear, Module};
-use forja::{Device, DeviceKind, Rng, Tensor, io, no_grad};
+use forja::{Device, Rng, Status, Tensor, io, no_grad};
 
 fn devices() -> Vec<Device> {
-    let gpus = Device::list()
-        .into_iter()
-        .filter(|d| d.kind != DeviceKind::Cpu)
-        .filter_map(|d| d.gpu_index);
-    std::iter::once(Device::cpu())
-        .chain(gpus.map(|i| Device::gpu(i).unwrap()))
-        .collect()
+    // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
+    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
+        Ok(only) => only.split(',').map(String::from).collect(),
+        Err(_) => {
+            let usable = Device::list()
+                .into_iter()
+                .filter(|d| d.status != Status::DetectedOnly);
+            usable.map(|d| d.id).collect()
+        }
+    };
+    let others = ids
+        .iter()
+        .filter(|id| *id != "cpu")
+        .map(|id| Device::open(id).unwrap());
+    std::iter::once(Device::cpu()).chain(others).collect()
 }
 
 #[test]
@@ -72,7 +80,7 @@ fn large_tensors_agree_with_the_cpu() {
     let mut rng = Rng::new(3);
     let (n, m) = (1300, 3301);
     let a = Tensor::randn(&[n, m], &mut rng, &cpu);
-    let b = Tensor::randn(&[m, 65], &mut rng, &cpu);
+    let b = Tensor::randn(&[m, 63], &mut rng, &cpu);
     let run = |d: &Device| {
         let (a, b) = (a.to_device(d), b.to_device(d));
         vec![
@@ -136,6 +144,51 @@ fn long_inner_axis_products_agree_with_the_cpu() {
                 worst < 1e-5 * scale,
                 "result {i} on {dev:?}: error {worst}, scale {scale}"
             );
+        }
+    }
+}
+
+/// Products big enough for every NPU, in all layouts, with sizes that need padding.
+#[test]
+fn large_products_in_every_layout() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(8);
+    let (m, k, n) = (1000, 1010, 500);
+    let a = Tensor::randn(&[2, m, k], &mut rng, &cpu);
+    let b = Tensor::randn(&[2, k, n], &mut rng, &cpu);
+    let w = Tensor::randn(&[2, m, n], &mut rng, &cpu);
+    // Gradients with respect to a and b are the products g b^T and a^T g.
+    let run = |d: &Device| {
+        let (a, b, w) = (
+            a.to_device(d).requires_grad(),
+            b.to_device(d).requires_grad(),
+            w.to_device(d),
+        );
+        let y = a.matmul(&b);
+        let grads = (&y * &w).sum().backward();
+        [
+            y.to_vec(),
+            grads.get(&a).unwrap().to_vec(),
+            grads.get(&b).unwrap().to_vec(),
+        ]
+    };
+    let want = run(&cpu);
+    for dev in &devices()[1..] {
+        let offload = dev.name().contains("matrix products");
+        for (i, (g, w)) in run(dev).iter().zip(&want).enumerate() {
+            let square = |x: f32| (x as f64).powi(2);
+            let error: f64 = g.iter().zip(w).map(|(g, w)| square(g - w)).sum();
+            let error = (error / w.iter().map(|w| square(*w)).sum::<f64>()).sqrt();
+            assert!(
+                error < if offload { 1e-2 } else { 1e-6 },
+                "result {i} on {dev:?}: relative error {error:e}"
+            );
+            if dev.name().contains("XDNA") {
+                assert!(
+                    error > 1e-4,
+                    "result {i}: the NPU rounds to bf16, so an exact result came from the CPU"
+                );
+            }
         }
     }
 }

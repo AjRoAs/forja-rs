@@ -2,16 +2,12 @@
 
 fn main() {
     for d in forja::Device::list() {
-        let arg = match (d.gpu_index, d.usable) {
-            (Some(i), _) => format!("gpu:{i}"),
-            (None, true) => "cpu".into(),
-            (None, false) => "-".into(),
-        };
         println!(
-            "{arg:<6} {:<14} {}{}",
+            "{:<13} {:<14} {:<13} {}",
+            d.id,
             format!("{:?}", d.kind),
-            d.name,
-            if d.usable { "" } else { " [detected only]" }
+            format!("{:?}", d.status),
+            d.name
         );
     }
 }

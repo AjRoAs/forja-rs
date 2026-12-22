@@ -1,0 +1,86 @@
+//! Devices that only speed up large matrix products: every NPU here. Tensors stay in host memory
+//! and all other operations run on the CPU backend.
+
+use super::cpu::{Cpu, data};
+use super::*;
+use crate::Result;
+
+pub trait MatMulEngine: Send + Sync {
+    fn name(&self) -> String;
+    /// Whether the product is worth sending to the device.
+    fn accepts(&self, d: &MatMul) -> bool;
+    /// One product; `d.batch` is 1 and `out` has `m * n` elements to overwrite.
+    fn product(&self, a: &[f32], b: &[f32], d: MatMul, out: &mut [f32]) -> Result<()>;
+}
+
+/// Entry condition for engines that compile a graph per shape. An estimate: these devices have
+/// not been measured.
+pub(crate) fn large_product(d: &MatMul) -> bool {
+    d.m.min(d.k).min(d.n) >= 64 && d.m * d.k * d.n >= 1 << 24
+}
+
+pub struct Offload<E>(pub E);
+
+impl<E: MatMulEngine> Backend for Offload<E> {
+    fn name(&self) -> String {
+        format!(
+            "{} (matrix products; other operations on the CPU)",
+            self.0.name()
+        )
+    }
+    fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
+        if !self.0.accepts(&d) {
+            return Cpu.matmul(a, b, d);
+        }
+        let (a, b) = (data(a), data(b));
+        let mut out = vec![0.0; d.batch * d.m * d.n];
+        for (i, c) in out.chunks_mut(d.m * d.n).enumerate() {
+            let (a, b) = (
+                &a[i * d.m * d.k..][..d.m * d.k],
+                &b[i * d.k * d.n..][..d.k * d.n],
+            );
+            self.0
+                .product(a, b, MatMul { batch: 1, ..d }, c)
+                .unwrap_or_else(|e| panic!("{} failed on {d:?}: {e}", self.0.name()));
+        }
+        Arc::new(out)
+    }
+    fn upload(&self, data: Vec<f32>) -> Buf {
+        Cpu.upload(data)
+    }
+    fn download(&self, a: &Buf, len: usize) -> Vec<f32> {
+        Cpu.download(a, len)
+    }
+    fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
+        Cpu.unary(op, a, len)
+    }
+    fn binary(
+        &self,
+        op: Binary,
+        a: &Buf,
+        b: &Buf,
+        shape: &[usize],
+        sa: &[usize],
+        sb: &[usize],
+    ) -> Buf {
+        Cpu.binary(op, a, b, shape, sa, sb)
+    }
+    fn reduce(&self, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
+        Cpu.reduce(op, a, outer, n, inner)
+    }
+    fn gather(&self, a: &Buf, view: &View) -> Buf {
+        Cpu.gather(a, view)
+    }
+    fn scatter(&self, a: &Buf, view: &View, len: usize) -> Buf {
+        Cpu.scatter(a, view, len)
+    }
+    fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {
+        Cpu.select(a, idx, width)
+    }
+    fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
+        Cpu.select_add(a, idx, rows, width)
+    }
+    fn fold(&self, a: &Buf, w: Windows) -> Buf {
+        Cpu.fold(a, w)
+    }
+}

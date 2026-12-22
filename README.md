@@ -1,11 +1,11 @@
 # forja
 
-Librería pequeña de tensores, autograd y redes neuronales en Rust. El mismo modelo entrena e infiere en CPU y GPU.
+Librería pequeña de tensores, autograd y redes neuronales en Rust. El mismo modelo entrena e infiere en CPU, GPU y NPU.
 
 ```rust
 use forja::{Device, Rng, Tensor, nn::{Linear, Module}, optim::AdamW};
 
-let device = Device::best(); // o Device::cpu(), Device::gpu(0)
+let device = Device::best(); // o Device::open("cuda:0")?
 let mut rng = Rng::new(0);
 let model = Linear::new(4, 2, true, &mut rng, &device);
 let mut opt = AdamW::new(model.params(), 1e-3, 1e-2);
@@ -17,15 +17,22 @@ opt.step(&loss.backward());
 
 ## Hardware
 
-| Dispositivo | Vía | Estado |
+| Dispositivo | Id | Estado |
 |---|---|---|
-| CPU x86-64 | `gemm` + Rayon | Probado |
-| GPU NVIDIA y AMD, Linux | wgpu / Vulkan | Probado (RTX 5060 Ti, Radeon 880M) |
-| GPU en Windows, macOS, Android | wgpu / DX12, Metal, Vulkan | Pasa `cargo check`, sin ejecutar (Linux ARM64 y RISC-V: igual) |
-| NPU AMD XDNA (Linux) | ioctl de `amdxdna` | Solo detección |
-| NPU Intel (Linux) | sysfs | Solo detección, sin probar |
+| CPU | `cpu` | Probado en x86-64 |
+| GPU por Vulkan | `gpu:N` | Probado en NVIDIA y AMD |
+| GPU por Metal o DX12 | `gpu:N` | Sin probar |
+| GPU NVIDIA por CUDA | `cuda:N` | Probado |
+| GPU AMD por HIP (ROCm) | `hip:N` | Probado en una Radeon integrada |
+| GPU por OpenCL | `opencl:N` | Probado en NVIDIA |
+| NPU AMD XDNA 2 (Linux) | `xdna` | Probado, solo productos de matrices |
+| NPU y GPU Intel | `openvino:NPU`, `openvino:GPU` | Sin probar en Intel, solo productos de matrices |
+| NPU Apple | `coreml` | Nunca ejecutado, solo productos de matrices |
+| NPU Qualcomm | `qnn` | Probado solo en emulador, solo productos de matrices |
 
-`cargo run --example devices` lista lo que hay. Si falta una GPU, mira si `VK_ICD_FILENAMES` limita los drivers de Vulkan.
+`cargo run --example devices` lista lo que hay en tu máquina. Detalles y requisitos en [docs/BACKENDS.md](docs/BACKENDS.md).
+
+**Rust puro:** se compila con `cargo build`, sin SDK ni compilador de C. Los drivers de cada fabricante se cargan al arrancar, si existen. Los programas que corren dentro del chip no son Rust: WGSL, un archivo en C que compila el driver, PTX y un binario para la NPU de AMD.
 
 ## Qué incluye
 
@@ -44,28 +51,18 @@ opt.step(&loss.backward());
 ## Pruebas
 
 ```sh
-cargo test                        # CPU y todas las GPU visibles
-cargo test --no-default-features  # solo CPU, sin wgpu
-python scripts/gen_fixtures.py    # regenera las referencias con PyTorch
+cargo test                                      # todos los dispositivos visibles
+FORJA_TEST_DEVICES=cuda:0,xdna cargo test       # solo algunos; falla si no existen
+cargo test --no-default-features                # solo CPU
 ```
 
 `tests/torch_parity.rs` compara con PyTorch cada operación, sus gradientes y 8 pasos de entrenamiento de un transformer.
 
-## Rendimiento
+## Documentación
 
-Ryzen (Zen 5, 10 núcleos), mejor de 7, en ms. PyTorch 2.16 en la misma CPU.
-
-| Operación | forja CPU | PyTorch CPU | RTX 5060 Ti | Radeon 880M |
-|---|---|---|---|---|
-| matmul 2048x2048 | 21 | 24 | 4.3 | 14 |
-| conv2d 16x32x56x56, 64 filtros 3x3 | 10 | 2.3 | 1.9 | 5.3 |
-| softmax 64x256x256 | 5.9 | 0.29 | 0.83 | 15 |
-| suma de 4M | 1.1 | 0.52 | 0.21 | 0.89 |
-
-| Entrenamiento | CPU | RTX 5060 Ti | Radeon 880M |
-|---|---|---|---|
-| `mnist`, 1 época (~98 % de acierto) | 5.7 s | 0.8 s | 2.5 s |
-| `chars`, 200 pasos, 620k parámetros | 16.7 s | 2.2 s | 6.8 s |
+- [Backends](docs/BACKENDS.md): requisitos, estado y cómo probar cada uno.
+- [Comparativa con PyTorch y Burn](docs/COMPARATIVA.md): funciones y tiempos.
+- [Pendiente](docs/PENDIENTE.md).
 
 ## Añadir hardware
 

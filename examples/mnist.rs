@@ -100,7 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg =
         |i: usize, default: &'static str| args.get(i).map_or(default, String::as_str).to_string();
-    let device = Device::parse(&arg(0, "best"))?;
+    let device = Device::open(&arg(0, "best"))?;
     let epochs: usize = arg(1, "2").parse()?;
     let dir = arg(2, "data/mnist");
     let (train, test) = (

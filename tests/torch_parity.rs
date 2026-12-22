@@ -3,19 +3,27 @@
 
 use forja::nn::{Module, Param, TransformerBlock};
 use forja::optim::{AdamW, Sgd};
-use forja::{Device, DeviceKind, Grads, Rng, Tensor, io};
+use forja::{Device, Grads, Rng, Status, Tensor, io};
 use std::collections::BTreeMap;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/torch.safetensors");
 
 fn devices() -> Vec<Device> {
-    let gpus = Device::list()
-        .into_iter()
-        .filter(|d| d.kind != DeviceKind::Cpu)
-        .filter_map(|d| d.gpu_index);
-    std::iter::once(Device::cpu())
-        .chain(gpus.map(|i| Device::gpu(i).unwrap()))
-        .collect()
+    // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
+    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
+        Ok(only) => only.split(',').map(String::from).collect(),
+        Err(_) => {
+            let usable = Device::list()
+                .into_iter()
+                .filter(|d| d.status != Status::DetectedOnly);
+            usable.map(|d| d.id).collect()
+        }
+    };
+    let others = ids
+        .iter()
+        .filter(|id| *id != "cpu")
+        .map(|id| Device::open(id).unwrap());
+    std::iter::once(Device::cpu()).chain(others).collect()
 }
 
 #[track_caller]

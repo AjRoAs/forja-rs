@@ -1,0 +1,31 @@
+# Pendiente
+
+El seguimiento está en el tablero `forja`: `hermes kanban --board forja list`.
+
+## Probar en hardware que no tenemos
+
+| Qué | Hace falta | Qué puede fallar |
+|---|---|---|
+| Core ML | Mac con Apple Silicon | Nunca se ha ejecutado |
+| Metal | Mac | Nunca se ha ejecutado |
+| QNN | Portátil Snapdragon X o móvil Snapdragon | Precisión fp16, permisos y librerías stub/skel |
+| NPU Intel | Core Ultra | Precisión y tamaño mínimo rentable |
+| GPU Intel | Arc o integrada | Solo se ha ejecutado en una NVIDIA |
+| DX12 y HIP en Windows | PC con Windows | Nunca se han ejecutado |
+| ARM64 | Cualquier placa o Mac | Solo compila |
+
+Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
+
+## Por implementar
+
+1. **Velocidad en CUDA:** producto de matrices 3 veces más lento que PyTorch, y conv2d y softmax más de 10.
+2. **softmax y conv2d en CPU:** 18 y 4 veces más lentos que PyTorch.
+3. **`f16`, `bf16` e `int8`/`int4`.** Sin esto no caben modelos grandes y las NPU no rinden: convertimos desde `f32` en cada producto.
+4. **Más operaciones en las NPU.** Hoy cada producto va y vuelve de la CPU. Lo suyo es mandar grafos enteros.
+5. **Integración continua** en Windows, macOS y Linux ARM64.
+6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md).
+
+## Sin explicar
+
+- **HIP frente a Vulkan en la Radeon:** con matrices de 2048x2048 tarda 19 ms, contra 14.
+- **XDNA:** qué ensucia la primera línea de caché de los resultados. El fallo está corregido, la causa no se conoce.

@@ -25,7 +25,7 @@ fn main() -> Result<(), forja::Error> {
         args
     };
     for name in names {
-        let d = Device::parse(&name)?;
+        let d = Device::open(&name)?;
         let mut rng = Rng::new(0);
         println!("{d:?}");
         for n in [256, 1024, 2048] {

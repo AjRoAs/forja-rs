@@ -9,7 +9,7 @@ const CHUNK: usize = 8 * 1024;
 
 pub struct Cpu;
 
-fn data(b: &Buf) -> &[f32] {
+pub(crate) fn data(b: &Buf) -> &[f32] {
     b.downcast_ref::<Vec<f32>>()
         .expect("buffer does not belong to the CPU backend")
 }

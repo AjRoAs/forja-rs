@@ -69,7 +69,7 @@ impl Model {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let file = args.first().ok_or("usage: chars FILE [device] [steps]")?;
-    let device = Device::parse(args.get(1).map_or("best", String::as_str))?;
+    let device = Device::open(args.get(1).map_or("best", String::as_str))?;
     let steps: usize = args.get(2).map_or("1000", String::as_str).parse()?;
 
     let text: Vec<char> = std::fs::read_to_string(file)?.chars().collect();

@@ -1,4 +1,4 @@
-//! NPU discovery. There is no NPU execution backend yet: these devices are reported, not usable.
+//! NPU discovery on Linux, independent of the vendor runtimes.
 //!
 //! On Linux, NPUs are DRM accel nodes (`/dev/accel/accel*`): `amdxdna` for AMD, `intel_vpu` for
 //! Intel. AMD devices are queried with the driver's own ioctl, without XRT.
@@ -7,6 +7,8 @@
 pub struct NpuInfo {
     pub driver: String,
     pub node: String,
+    /// PCI vendor and device, when it is a PCI device.
+    pub pci: Option<(u32, u32)>,
     /// AI Engine array, when the driver reports it.
     pub array: Option<AieArray>,
 }
@@ -17,6 +19,15 @@ pub struct AieArray {
     pub rows: u16,
     pub core_rows: u16,
     pub version: (u32, u32),
+}
+
+impl NpuInfo {
+    /// Whether the embedded XDNA 2 program fits: an eight-column array of PCI device 1022:17f0
+    /// (Strix, Strix Halo, Krackan; only Strix was tested).
+    pub fn is_xdna2(&self) -> bool {
+        self.pci == Some((0x1022, 0x17f0))
+            && self.array.is_some_and(|a| a.cols == 8 && a.core_rows == 4)
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -40,9 +51,15 @@ pub fn detect() -> Vec<NpuInfo> {
             } else {
                 None
             };
+            let id = |file: &str| {
+                let text = std::fs::read_to_string(e.path().join("device").join(file)).ok()?;
+                u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+            };
+            let pci = id("vendor").zip(id("device"));
             Some(NpuInfo {
                 driver,
                 node,
+                pci,
                 array,
             })
         })

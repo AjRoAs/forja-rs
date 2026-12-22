@@ -3,10 +3,25 @@
 //! Buffers are dense `f32` arrays. Shapes live in [`crate::Tensor`]; a backend only sees
 //! lengths, strides and views.
 
+#[cfg(feature = "npu")]
+pub mod coreml;
 pub mod cpu;
+#[cfg(any(feature = "native", feature = "npu"))]
+mod dynlib;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "native")]
+pub mod native;
+#[cfg(feature = "npu")]
 pub mod npu;
+#[cfg(feature = "npu")]
+pub mod offload;
+#[cfg(feature = "npu")]
+pub mod openvino;
+#[cfg(feature = "npu")]
+pub mod qnn;
+#[cfg(all(feature = "npu", target_os = "linux", target_arch = "x86_64"))]
+pub mod xdna;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -164,7 +179,7 @@ pub(crate) fn collapse<const S: usize>(
 }
 
 /// Groups `idx` by destination row: `(starts, order)` with `starts.len() == rows + 1`.
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", feature = "native"))]
 pub(crate) fn group_rows(idx: &[u32], rows: usize) -> (Vec<u32>, Vec<u32>) {
     let mut starts = vec![0u32; rows + 1];
     for &i in idx {
@@ -180,4 +195,30 @@ pub(crate) fn group_rows(idx: &[u32], rows: usize) -> (Vec<u32>, Vec<u32>) {
         next[i as usize] += 1;
     }
     (starts, order)
+}
+
+/// Neighbours folded by one pass of a GPU tree reduction, which also keeps sums accurate.
+#[cfg(any(feature = "gpu", feature = "native"))]
+pub(crate) const REDUCE_FAN: usize = 64;
+
+/// How a GPU cuts the inner axis of a product: `(parts, inner size of each part)`.
+///
+/// Every work item owns a 4x4 block of the output. A small output with a long inner axis (the
+/// weight gradient of a convolution) would leave the GPU idle, so the axis is then cut into parts
+/// that run in parallel and are summed afterwards.
+#[cfg(any(feature = "gpu", feature = "native"))]
+pub(crate) fn split_inner(d: &MatMul) -> (usize, usize) {
+    const MIN_ITEMS: usize = 8192;
+    const MIN_PART: usize = 64;
+    let items = (d.batch * d.m.div_ceil(4) * d.n.div_ceil(4)).max(1);
+    let parts = (MIN_ITEMS / items).clamp(1, d.k.div_ceil(MIN_PART).max(1));
+    (parts, d.k.div_ceil(parts))
+}
+
+/// Rounds a buffer size up so that released buffers fit later requests.
+#[cfg(any(feature = "gpu", feature = "native"))]
+pub(crate) fn size_class(bytes: u64) -> u64 {
+    let top = bytes.max(256).next_power_of_two();
+    let mid = top / 4 * 3;
+    if bytes <= mid { mid } else { top }
 }

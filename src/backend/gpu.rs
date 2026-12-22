@@ -18,9 +18,6 @@ const MAX_IN_FLIGHT: usize = 8;
 /// Idle bytes kept for reuse.
 const POOL_BYTES: u64 = 512 << 20;
 const PARAM_CACHE: usize = 4096;
-/// Invocations a matrix product should have, and the shortest inner-axis part worth its own one.
-const MIN_BLOCKS: usize = 8192;
-const MIN_PART: usize = 64;
 
 #[derive(Default)]
 struct Pool {
@@ -74,12 +71,6 @@ pub(crate) fn adapters() -> Vec<wgpu::Adapter> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::PRIMARY;
     pollster::block_on(wgpu::Instance::new(desc).enumerate_adapters(wgpu::Backends::PRIMARY))
-}
-
-fn size_class(bytes: u64) -> u64 {
-    let top = bytes.max(256).next_power_of_two();
-    let mid = top / 4 * 3;
-    if bytes <= mid { mid } else { top }
 }
 
 fn raw(b: &Buf) -> &wgpu::Buffer {
@@ -443,15 +434,13 @@ impl Backend for Gpu {
     }
 
     fn reduce(&self, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
-        const FAN: usize = 64;
         let (name, init, step) = match op {
             Reduce::Sum => ("rsum", "0.0", "acc += v;"),
             Reduce::Max => ("rmax", "a[base]", "acc = max(acc, v);"),
         };
         let (mut cur, mut n) = (a.clone(), n);
-        // Tree reduction: each pass folds up to FAN neighbours, which also keeps sums accurate.
         loop {
-            let parts = n.div_ceil(FAN);
+            let parts = n.div_ceil(REDUCE_FAN);
             let len = outer * parts * inner;
             let size = grid(len);
             let source = || {
@@ -460,7 +449,7 @@ impl Backend for Gpu {
                     &format!(
                         "let n = p[2]; let inner = p[3]; let parts = p[4];\n\
                          let col = i % inner; let part = (i / inner) % parts; let row = i / inner / parts;\n\
-                         let first = part * {FAN}u; let last = min(first + {FAN}u, n);\n\
+                         let first = part * {REDUCE_FAN}u; let last = min(first + {REDUCE_FAN}u, n);\n\
                          let base = (row * n + first) * inner + col;\nvar acc = {init};\n\
                          for (var j = first; j < last; j++) {{ let v = a[(row * n + j) * inner + col]; {step} }}\n\
                          o[i] = acc;"
@@ -547,12 +536,7 @@ impl Backend for Gpu {
             ta,
             tb,
         } = d;
-        // Each invocation owns a 4x4 block of the output. A small output with a long inner axis (the
-        // weight gradient of a convolution) would leave the GPU idle, so the inner axis is then cut
-        // into parts that run in parallel and are summed afterwards.
-        let blocks = (batch * m.div_ceil(4) * n.div_ceil(4)).max(1);
-        let parts = (MIN_BLOCKS / blocks).clamp(1, k.div_ceil(MIN_PART).max(1));
-        let step = k.div_ceil(parts);
+        let (parts, step) = split_inner(&d);
         let size = [n.div_ceil(32), m.div_ceil(32), batch * parts];
         assert!(
             size.iter().all(|&s| s <= MAX_GROUPS),

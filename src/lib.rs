@@ -14,7 +14,7 @@ pub mod optim;
 mod rng;
 mod tensor;
 
-pub use device::{Device, DeviceInfo, DeviceKind};
+pub use device::{Device, DeviceInfo, DeviceKind, Status};
 pub use rng::Rng;
 pub use tensor::{Grads, Tensor, no_grad};
 

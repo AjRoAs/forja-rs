@@ -5,21 +5,36 @@ edition = "2024"
 description = "Small pure-Rust tensor, autograd and neural network library for CPUs, GPUs and NPUs"
 
 [features]
-default = ["gpu"]
-# Vulkan / Metal / DX12 through wgpu
+default = ["gpu", "native", "npu"]
+# Vulkan, Metal and DX12 through wgpu
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# CUDA, HIP and OpenCL; drivers are loaded at run time
+native = ["dep:libloading", "dep:bytemuck"]
+# AMD XDNA, Intel (OpenVINO), Apple (Core ML) and Qualcomm (QNN) NPUs
+npu = ["dep:libloading", "dep:libc", "dep:nxrt-qnn-sys", "dep:objc2", "dep:objc2-foundation", "dep:objc2-core-ml"]
 
 [dependencies]
 bytemuck = { version = "1.25", optional = true }
 gemm = "0.19"
 half = "2.7"
+libloading = { version = "0.9", optional = true }
+nxrt-qnn-sys = { version = "=0.1.0-dev.8", optional = true }
 pollster = { version = "1", optional = true }
 rayon = "1.12"
 safetensors = "0.8"
 wgpu = { version = "31", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true }
+objc2-core-ml = { version = "0.3", optional = true }
+
+[[test]]
+name = "xdna_bursts"
+harness = false
 
 [profile.release]
 lto = "thin"

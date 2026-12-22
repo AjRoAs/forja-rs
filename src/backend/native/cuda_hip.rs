@@ -1,0 +1,457 @@
+//! CUDA and HIP. HIP copies CUDA's driver API, so one table of functions covers both.
+//!
+//! CUDA loads PTX built from `kernels.c` in advance, so it needs only the display driver, not the
+//! toolkit. AMD has no portable instruction set: HIP compiles the source at start-up with hipRTC,
+//! part of the ROCm runtime.
+
+use super::*;
+use crate::Error;
+use crate::backend::dynlib::{self, api};
+use libloading::Library;
+use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+use std::path::PathBuf;
+
+const PTX: &str = include_str!("../../../assets/cuda/kernels.ptx");
+const GROUP: usize = 256;
+
+type Status = c_int;
+
+struct Functions {
+    init: unsafe extern "system" fn(c_uint) -> Status,
+    count: unsafe extern "system" fn(*mut c_int) -> Status,
+    device_name: unsafe extern "system" fn(*mut c_char, c_int, c_int) -> Status,
+    alloc: unsafe extern "system" fn(*mut u64, usize) -> Status,
+    free: unsafe extern "system" fn(u64) -> Status,
+    write: unsafe extern "system" fn(u64, *const c_void, usize) -> Status,
+    read: unsafe extern "system" fn(*mut c_void, u64, usize) -> Status,
+    load: unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> Status,
+    function: unsafe extern "system" fn(*mut *mut c_void, *mut c_void, *const c_char) -> Status,
+    #[allow(clippy::type_complexity)]
+    launch: unsafe extern "system" fn(
+        *mut c_void,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        *mut c_void,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> Status,
+}
+
+/// Makes the device current on the calling thread, which both APIs track per thread.
+enum Current {
+    Cuda {
+        set: unsafe extern "system" fn(*mut c_void) -> Status,
+        context: *mut c_void,
+    },
+    Hip {
+        set: unsafe extern "system" fn(c_int) -> Status,
+        device: c_int,
+    },
+}
+
+struct Gpu {
+    f: Functions,
+    api: &'static str,
+    name: String,
+    current: Current,
+    kernels: Vec<*mut c_void>,
+}
+
+// SAFETY: contexts and functions may be used from any thread once made current there.
+unsafe impl Send for Gpu {}
+unsafe impl Sync for Gpu {}
+
+fn check(what: &str, status: Status) -> Result<()> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(Error::Device(format!("{what} returned error {status}")))
+    }
+}
+
+fn functions(lib: &'static Library, cuda: bool) -> Result<Functions> {
+    macro_rules! get {
+        ($cuda:literal, $hip:literal) => {{
+            let name: &str = if cuda { $cuda } else { $hip };
+            // SAFETY: `Functions` declares the signatures of both headers; device pointers and
+            // `void*` have the same ABI on 64-bit targets.
+            unsafe {
+                *lib.get(name.as_bytes())
+                    .map_err(|e| Error::Device(e.to_string()))?
+            }
+        }};
+    }
+    Ok(Functions {
+        init: get!("cuInit", "hipInit"),
+        count: get!("cuDeviceGetCount", "hipGetDeviceCount"),
+        device_name: get!("cuDeviceGetName", "hipDeviceGetName"),
+        alloc: get!("cuMemAlloc_v2", "hipMalloc"),
+        free: get!("cuMemFree_v2", "hipFree"),
+        write: get!("cuMemcpyHtoD_v2", "hipMemcpyHtoD"),
+        read: get!("cuMemcpyDtoH_v2", "hipMemcpyDtoH"),
+        load: get!("cuModuleLoadData", "hipModuleLoadData"),
+        function: get!("cuModuleGetFunction", "hipModuleGetFunction"),
+        launch: get!("cuLaunchKernel", "hipModuleLaunchKernel"),
+    })
+}
+
+fn cuda_library() -> Result<&'static Library> {
+    dynlib::open(
+        "CUDA",
+        &["libcuda.so.1", "libcuda.so", "nvcuda.dll"].map(PathBuf::from),
+    )
+}
+
+/// ROCm's own directory goes first: distributions also ship old copies in the default path.
+fn rocm_library(key: &str, names: &[&str]) -> Result<&'static Library> {
+    let root = std::env::var_os("ROCM_PATH").or_else(|| std::env::var_os("HIP_PATH"));
+    let root = root.map_or_else(|| PathBuf::from("/opt/rocm"), PathBuf::from);
+    let dir = root.join(if cfg!(windows) { "bin" } else { "lib" });
+    let inside = names.iter().map(|n| dir.join(n));
+    let candidates: Vec<PathBuf> = inside.chain(names.iter().map(PathBuf::from)).collect();
+    dynlib::open(key, &candidates)
+}
+
+fn hip_library() -> Result<&'static Library> {
+    rocm_library(
+        "HIP",
+        &[
+            "libamdhip64.so.7",
+            "libamdhip64.so.6",
+            "libamdhip64.so",
+            "amdhip64_7.dll",
+            "amdhip64_6.dll",
+        ],
+    )
+}
+
+fn names(f: &Functions) -> Result<Vec<String>> {
+    // SAFETY: plain queries with valid pointers.
+    unsafe {
+        check("init", (f.init)(0))?;
+        let mut n = 0;
+        check("device count", (f.count)(&mut n))?;
+        (0..n)
+            .map(|i| {
+                let mut buf = [0u8; 256];
+                check(
+                    "device name",
+                    (f.device_name)(buf.as_mut_ptr().cast(), 256, i),
+                )?;
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(256);
+                Ok(String::from_utf8_lossy(&buf[..len]).into_owned())
+            })
+            .collect()
+    }
+}
+
+/// Names of the CUDA devices; empty without a driver.
+pub fn cuda_devices() -> Vec<String> {
+    cuda_library()
+        .and_then(|l| names(&functions(l, true)?))
+        .unwrap_or_default()
+}
+
+pub fn hip_devices() -> Vec<String> {
+    hip_library()
+        .and_then(|l| names(&functions(l, false)?))
+        .unwrap_or_default()
+}
+
+pub fn cuda(index: usize) -> Result<Native> {
+    let lib = cuda_library()?;
+    let f = functions(lib, true)?;
+    let name = names(&f)?
+        .get(index)
+        .cloned()
+        .ok_or_else(|| Error::Device(format!("no CUDA device {index}")))?;
+    let mut context = std::ptr::null_mut();
+    // SAFETY: signatures from cuda.h.
+    let set = unsafe {
+        let get = |e: libloading::Error| Error::Device(e.to_string());
+        type Retain = unsafe extern "system" fn(*mut *mut c_void, c_int) -> Status;
+        let retain = lib
+            .get::<Retain>(b"cuDevicePrimaryCtxRetain")
+            .map_err(get)?;
+        check(
+            "cuDevicePrimaryCtxRetain",
+            retain(&mut context, index as c_int),
+        )?;
+        *lib.get(b"cuCtxSetCurrent").map_err(get)?
+    };
+    let ptx = CString::new(PTX).expect("PTX is text");
+    Gpu::open(
+        f,
+        "CUDA",
+        name,
+        Current::Cuda { set, context },
+        ptx.as_bytes_with_nul(),
+    )
+}
+
+pub fn hip(index: usize) -> Result<Native> {
+    let lib = hip_library()?;
+    let f = functions(lib, false)?;
+    let name = names(&f)?
+        .get(index)
+        .cloned()
+        .ok_or_else(|| Error::Device(format!("no HIP device {index}")))?;
+    // SAFETY: signature from hip_runtime_api.h.
+    let set = unsafe {
+        *lib.get(b"hipSetDevice")
+            .map_err(|e| Error::Device(e.to_string()))?
+    };
+    let current = Current::Hip {
+        set,
+        device: index as c_int,
+    };
+    current.make()?;
+    // Up to ROCm 6 hipRTC is also inside the HIP library; since 7 only in its own.
+    let rtc = Rtc::load(lib).or_else(|_| {
+        let names = [
+            "libhiprtc.so.7",
+            "libhiprtc.so.6",
+            "libhiprtc.so",
+            "hiprtc0700.dll",
+            "hiprtc0600.dll",
+        ];
+        Rtc::load(rocm_library("HIPRTC", &names)?)
+    })?;
+    let code = rtc.compile(&[])?;
+    Gpu::open(f, "HIP", name, current, &code)
+}
+
+impl Current {
+    fn make(&self) -> Result<()> {
+        // SAFETY: a live context or a valid device index.
+        unsafe {
+            match self {
+                Current::Cuda { set, context } => check("cuCtxSetCurrent", set(*context)),
+                Current::Hip { set, device } => check("hipSetDevice", set(*device)),
+            }
+        }
+    }
+}
+
+impl Gpu {
+    fn open(
+        f: Functions,
+        api: &'static str,
+        name: String,
+        current: Current,
+        code: &[u8],
+    ) -> Result<Native> {
+        current.make()?;
+        let mut kernels = Vec::new();
+        // SAFETY: `code` is a complete module, NUL-terminated when it is PTX.
+        unsafe {
+            let mut module = std::ptr::null_mut();
+            check(
+                "loading kernels",
+                (f.load)(&mut module, code.as_ptr().cast()),
+            )?;
+            for k in KERNELS {
+                let (mut function, symbol) = (std::ptr::null_mut(), CString::new(k).unwrap());
+                check(k, (f.function)(&mut function, module, symbol.as_ptr()))?;
+                kernels.push(function);
+            }
+        }
+        Ok(Native::new(Box::new(Gpu {
+            f,
+            api,
+            name,
+            current,
+            kernels,
+        })))
+    }
+}
+
+impl Driver for Gpu {
+    fn name(&self) -> String {
+        format!("{} ({})", self.name, self.api)
+    }
+    fn group(&self) -> usize {
+        GROUP
+    }
+    fn alloc(&self, bytes: usize) -> Result<u64> {
+        self.current.make()?;
+        let mut p = 0;
+        // SAFETY: valid out pointer.
+        check("alloc", unsafe { (self.f.alloc)(&mut p, bytes) })?;
+        Ok(p)
+    }
+    fn free(&self, mem: u64) {
+        // Failure means the context is gone, and the memory with it.
+        // SAFETY: allocated above and freed once.
+        let _ = self.current.make().map(|_| unsafe { (self.f.free)(mem) });
+    }
+    fn write(&self, mem: u64, data: &[u8]) -> Result<()> {
+        self.current.make()?;
+        // SAFETY: the buffer holds at least `data.len()` bytes.
+        check("write", unsafe {
+            (self.f.write)(mem, data.as_ptr().cast(), data.len())
+        })
+    }
+    fn read(&self, mem: u64, data: &mut [u8]) -> Result<()> {
+        self.current.make()?;
+        // SAFETY: as above. The copy follows all work on the default stream.
+        check("read", unsafe {
+            (self.f.read)(data.as_mut_ptr().cast(), mem, data.len())
+        })
+    }
+    fn launch(&self, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()> {
+        self.current.make()?;
+        let groups =
+            c_uint::try_from(groups).map_err(|_| Error::Device("dispatch too large".into()))?;
+        let mut args: Vec<*mut c_void> = mems
+            .iter()
+            .map(|m| m as *const u64 as *mut c_void)
+            .collect();
+        args.push(params as *const Params as *mut c_void);
+        let null = std::ptr::null_mut();
+        // SAFETY: arguments match the kernel; the driver copies them before returning.
+        check("launch", unsafe {
+            (self.f.launch)(
+                self.kernels[kernel],
+                groups,
+                1,
+                1,
+                GROUP as c_uint,
+                1,
+                1,
+                0,
+                null,
+                args.as_mut_ptr(),
+                null.cast(),
+            )
+        })
+    }
+}
+
+type Program = *mut c_void;
+type Strings = *const *const c_char;
+
+// The run-time compiler, whose interface HIP again copies from CUDA.
+api!(Rtc {
+    create = "hiprtcCreateProgram": unsafe extern "C" fn(*mut Program, *const c_char, *const c_char, c_int, Strings, Strings) -> Status,
+    compile = "hiprtcCompileProgram": unsafe extern "C" fn(Program, c_int, Strings) -> Status,
+    log_size = "hiprtcGetProgramLogSize": unsafe extern "C" fn(Program, *mut usize) -> Status,
+    log = "hiprtcGetProgramLog": unsafe extern "C" fn(Program, *mut c_char) -> Status,
+    code_size = "hiprtcGetCodeSize": unsafe extern "C" fn(Program, *mut usize) -> Status,
+    code = "hiprtcGetCode": unsafe extern "C" fn(Program, *mut c_char) -> Status,
+});
+
+impl Rtc {
+    fn compile(&self, extra: &[&str]) -> Result<Vec<u8>> {
+        let source = CString::new(SOURCE).unwrap();
+        let options = ["-DGROUP=256", "-DSIDE=16"]
+            .iter()
+            .chain(extra)
+            .map(|o| CString::new(*o).unwrap());
+        let options: Vec<CString> = options.collect();
+        let pointers: Vec<*const c_char> = options.iter().map(|o| o.as_ptr()).collect();
+        let null = std::ptr::null;
+        // SAFETY: NUL-terminated inputs, and output buffers of the size the library asked for.
+        unsafe {
+            let mut program = std::ptr::null_mut();
+            check(
+                "create program",
+                (self.create)(
+                    &mut program,
+                    source.as_ptr(),
+                    c"forja".as_ptr(),
+                    0,
+                    null(),
+                    null(),
+                ),
+            )?;
+            if (self.compile)(program, pointers.len() as c_int, pointers.as_ptr()) != 0 {
+                let mut size = 0;
+                check("log size", (self.log_size)(program, &mut size))?;
+                let mut log = vec![0u8; size.max(1)];
+                check("log", (self.log)(program, log.as_mut_ptr().cast()))?;
+                return Err(Error::Device(format!(
+                    "kernel compilation failed: {}",
+                    String::from_utf8_lossy(&log)
+                )));
+            }
+            let mut size = 0;
+            check("code size", (self.code_size)(program, &mut size))?;
+            let mut code = vec![0u8; size];
+            check("code", (self.code)(program, code.as_mut_ptr().cast()))?;
+            Ok(code)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // NVRTC, needed only to rebuild the PTX.
+    api!(RtcCuda {
+        create = "nvrtcCreateProgram": unsafe extern "C" fn(*mut Program, *const c_char, *const c_char, c_int, Strings, Strings) -> Status,
+        compile = "nvrtcCompileProgram": unsafe extern "C" fn(Program, c_int, Strings) -> Status,
+        log_size = "nvrtcGetProgramLogSize": unsafe extern "C" fn(Program, *mut usize) -> Status,
+        log = "nvrtcGetProgramLog": unsafe extern "C" fn(Program, *mut c_char) -> Status,
+        code_size = "nvrtcGetPTXSize": unsafe extern "C" fn(Program, *mut usize) -> Status,
+        code = "nvrtcGetPTX": unsafe extern "C" fn(Program, *mut c_char) -> Status,
+    });
+
+    /// Rebuilds the embedded PTX after a change in kernels.c:
+    /// `FORJA_NVRTC_LIB=/path/libnvrtc.so.12 cargo test build_ptx -- --ignored`.
+    /// NVRTC 12 still targets Maxwell (compute_50); newer releases drop old GPUs.
+    #[test]
+    #[ignore = "writes assets/cuda/kernels.ptx; needs NVRTC"]
+    fn build_ptx() {
+        let lib = dynlib::open("NVRTC", &[]).unwrap();
+        let RtcCuda {
+            create,
+            compile,
+            log_size,
+            log,
+            code_size,
+            code,
+        } = RtcCuda::load(lib).unwrap();
+        let rtc = Rtc {
+            create,
+            compile,
+            log_size,
+            log,
+            code_size,
+            code,
+        };
+        let ptx = rtc.compile(&["--gpu-architecture=compute_50"]).unwrap();
+        let text = format!(
+            "// kernels.c {:016x}\n{}",
+            fingerprint(),
+            String::from_utf8(ptx).unwrap().trim_end_matches('\0')
+        );
+        std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/kernels.ptx"),
+            text,
+        )
+        .unwrap();
+    }
+
+    /// FNV-1a of the source, ignoring carriage returns that git may add on Windows.
+    fn fingerprint() -> u64 {
+        let bytes = SOURCE.bytes().filter(|b| *b != b'\r');
+        bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+        })
+    }
+
+    #[test]
+    fn embedded_ptx_is_current() {
+        assert!(
+            PTX.starts_with(&format!("// kernels.c {:016x}", fingerprint())),
+            "run build_ptx"
+        );
+    }
+}
