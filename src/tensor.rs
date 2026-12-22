@@ -1251,7 +1251,7 @@ impl Tensor {
 fn check_blocks(shape: &[usize], dtype: DType) {
     let (block, _) = dtype.block();
     assert!(
-        shape.last().unwrap_or(&1) % block == 0,
+        shape.last().unwrap_or(&1).is_multiple_of(block),
         "the last axis of {shape:?} does not hold whole blocks of {dtype:?}, of {block} elements"
     );
 }

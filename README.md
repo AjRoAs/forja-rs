@@ -36,14 +36,17 @@ opt.step(&loss.backward());
 
 ## Qué incluye
 
-- **Tensores:** `f32`, densos, con broadcasting.
+- **Tensores:** densos, con broadcasting.
+- **Tipos:** `f32`, `f16`, `bf16`, `i32`, `u8`, `bool` y los cuantizados de GGUF `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K` y `Q6_K`, byte a byte iguales a los de ggml. `layer.weight.convert(DType::Q4K)` cuantiza una capa.
 - **Capas:** `Linear`, `Conv2d`, `LayerNorm`, `Embedding`, `SelfAttention`, `TransformerBlock`, dropout y max-pooling.
 - **Optimizadores:** `Sgd` con momento y `AdamW`.
-- **Pesos:** safetensors, con nombres y formas de PyTorch para las capas básicas. F16, BF16 y F64 se convierten a `f32`.
+- **Pesos:** safetensors, con nombres y formas de PyTorch para las capas básicas. Cada tensor conserva su tipo; F64 pasa a `f32`. Los cuantizados no se guardan en safetensors, que no los admite.
 
 ## Límites
 
-- No hay cuantización, `f16` nativo, segundas derivadas ni varias GPU a la vez.
+- No hay segundas derivadas ni varias GPU a la vez.
+- Las operaciones calculan en `f32` o `i32`. Los demás tipos ahorran memoria, y solo `matmul_t` (la de `Linear`) lee los pesos tal como están guardados.
+- Los pesos cuantizados no se entrenan, aunque los gradientes los atraviesan. Todavía no se leen archivos GGUF.
 - `Conv2d` no tiene grupos ni dilatación. En GPU sus gradientes copian todas las ventanas (en Vulkan, también hacia delante): gastan mucha memoria con imágenes grandes.
 - `gelu` es la aproximación tanh, no la versión exacta que PyTorch usa por defecto.
 - Las formas incompatibles hacen `panic!`; abrir un dispositivo o leer un archivo devuelve `Result`.
@@ -56,7 +59,7 @@ FORJA_TEST_DEVICES=cuda:0,xdna cargo test       # solo algunos; falla si no exis
 cargo test --no-default-features                # solo CPU
 ```
 
-`tests/torch_parity.rs` compara con PyTorch cada operación, sus gradientes y 8 pasos de entrenamiento de un transformer.
+`tests/dtypes.rs` compara los formatos cuantizados con ggml. `tests/torch_parity.rs` compara con PyTorch cada operación, sus gradientes y 8 pasos de entrenamiento de un transformer.
 
 ## Documentación
 
@@ -66,4 +69,4 @@ cargo test --no-default-features                # solo CPU
 
 ## Añadir hardware
 
-Implementa el trait `Backend` (`src/backend/mod.rs`): 12 métodos obligatorios y 6 opcionales (softmax, conv2d con sus dos gradientes y max_pool2d con el suyo, cada uno en una pasada). La CPU los tiene todos; CUDA, HIP y OpenCL, softmax y conv2d hacia delante. El autograd, las capas y los optimizadores no cambian.
+Implementa el trait `Backend` (`src/backend/mod.rs`): 13 métodos obligatorios y 7 opcionales (producto con pesos empaquetados, softmax, conv2d con sus dos gradientes y max_pool2d con el suyo, cada uno en una pasada). La CPU los tiene todos; CUDA, HIP y OpenCL, softmax y conv2d hacia delante. El autograd, las capas y los optimizadores no cambian.

@@ -58,7 +58,8 @@ impl Activations {
             }
             let scale = 127.0 / max;
             *d = 1.0 / scale;
-            for ((x, q), sum) in x.chunks_exact(16).zip(q.chunks_exact_mut(16)).zip(sums) {
+            let runs = x.as_chunks::<16>().0.iter().zip(q.as_chunks_mut::<16>().0);
+            for ((x, q), sum) in runs.zip(sums) {
                 for (q, x) in q.iter_mut().zip(x) {
                     *q = round_code(x * scale);
                     *sum += *q as i32;
@@ -316,9 +317,9 @@ mod x86 {
                     } else {
                         _mm256_permutevar8x32_epi32(scales[0], _mm256_set1_epi32(run as i32))
                     };
-                    for r in 0..R {
+                    for (r, scaled) in scaled.iter_mut().enumerate() {
                         let t = products(u, codes_at(r, g * 256 + run * 32));
-                        scaled[r] = _mm256_add_epi32(scaled[r], _mm256_mullo_epi32(t, s));
+                        *scaled = _mm256_add_epi32(*scaled, _mm256_mullo_epi32(t, s));
                     }
                 }
                 for r in 0..R {

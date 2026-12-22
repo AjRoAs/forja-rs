@@ -157,6 +157,7 @@ pub trait Backend: Send + Sync {
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf;
     /// On `F32` or `I32`, which `ty` tells, with a result of the same type. There is no integer
     /// `Div`, and integers wrap around. Broadcasting is expressed with zero strides.
+    #[allow(clippy::too_many_arguments)]
     fn binary(
         &self,
         ty: DType,

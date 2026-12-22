@@ -370,6 +370,57 @@ fn gradients_reach_and_cross_packed_tensors() {
     }
 }
 
+/// Backends compute these in one pass, on `F32` buffers only.
+#[test]
+fn convolution_and_pooling_accept_every_type() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(26);
+    // Small integers, exact in every type.
+    let mut ints = |shape: &[usize]| {
+        let len = shape.iter().product();
+        let data = (0..len).map(|_| (rng.next_u64() % 8) as i32).collect();
+        Tensor::from_i32(data, shape, &cpu)
+    };
+    let (x, w) = (ints(&[2, 3, 9, 8]), ints(&[4, 3, 3, 3]));
+    for dev in devices() {
+        let run = |dtype: DType| {
+            let leaf = |t: &Tensor| {
+                let t = t.to_device(&dev).to_dtype(dtype);
+                if dtype.is_float() {
+                    t.requires_grad()
+                } else {
+                    t
+                }
+            };
+            let (x, w) = (leaf(&x), leaf(&w));
+            let conv = x.conv2d(&w, 1, 1);
+            let pool = x.max_pool2d(2, 2);
+            let grads = dtype.is_float().then(|| {
+                let grads = (&conv.sum() + &pool.sum()).backward();
+                [&x, &w].map(|t| {
+                    let g = grads.get(t).unwrap();
+                    assert_eq!(g.dtype(), dtype);
+                    g.to_vec()
+                })
+            });
+            (conv, pool, grads)
+        };
+        let (conv, pool, grads) = run(DType::F32);
+        for dtype in [DType::F16, DType::BF16, DType::I32, DType::U8] {
+            let (c, p, g) = run(dtype);
+            let result = if dtype.is_float() { dtype } else { DType::F32 };
+            assert_eq!((c.dtype(), p.dtype()), (result, result));
+            // 8 bits of mantissa in `BF16`.
+            assert!(error(&c, &conv.to_vec()) < 4e-3, "{dtype:?} on {dev:?}");
+            assert_eq!(p.to_vec(), pool.to_vec(), "{dtype:?} on {dev:?}");
+            for (g, want) in g.iter().flatten().zip(grads.iter().flatten()) {
+                let g = Tensor::from_vec(g.clone(), &[g.len()], &cpu);
+                assert!(error(&g, want) < 8e-3, "{dtype:?} gradient on {dev:?}");
+            }
+        }
+    }
+}
+
 /// `F16` ends at 65504, which these sums and squares pass.
 #[test]
 fn means_and_norms_do_not_overflow_in_half_precision() {
