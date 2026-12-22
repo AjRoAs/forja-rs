@@ -14,9 +14,13 @@ const CHUNK: usize = 8 * 1024;
 
 pub struct Cpu;
 
-/// A CPU buffer. Large ones are kept when freed, because memory fresh from the system has to
-/// be zeroed, which takes longer than most operations.
-struct Data(Vec<f32>);
+/// A CPU buffer. Large results are kept when freed, because memory fresh from the system has to
+/// be zeroed, which takes longer than most operations. Memory that the caller allocated goes back
+/// to its allocator: the pool would fill up with it, since nothing here takes it out again.
+struct Data {
+    values: Vec<f32>,
+    pooled: bool,
+}
 
 /// Free buffers by length.
 struct Pool {
@@ -33,8 +37,8 @@ const POOL_MAX: usize = 1 << 27;
 
 impl Drop for Data {
     fn drop(&mut self) {
-        let v = std::mem::take(&mut self.0);
-        if v.len() < POOL_MIN {
+        let v = std::mem::take(&mut self.values);
+        if v.len() < POOL_MIN || !self.pooled {
             return;
         }
         let Ok(mut pool) = POOL.lock() else { return };
@@ -48,13 +52,16 @@ impl Drop for Data {
 }
 
 pub(crate) fn buf(data: Vec<f32>) -> Buf {
-    Arc::new(Data(data))
+    Arc::new(Data {
+        values: data,
+        pooled: true,
+    })
 }
 
 pub(crate) fn data(b: &Buf) -> &[f32] {
     &b.downcast_ref::<Data>()
         .expect("buffer does not belong to the CPU backend")
-        .0
+        .values
 }
 
 /// The contents as values of another type.
@@ -553,7 +560,26 @@ impl Backend for Cpu {
         )
     }
     fn upload(&self, words: Vec<u32>) -> Buf {
-        buf(bytemuck::cast_vec(words))
+        Arc::new(Data {
+            values: bytemuck::cast_vec(words),
+            pooled: false,
+        })
+    }
+    fn host<'a>(&self, a: &'a Buf) -> Option<&'a [u32]> {
+        Some(view(a))
+    }
+    fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {
+        let (a, b) = (data(a), data(b));
+        let row = na + nb;
+        let mut out = scratch(outer * row);
+        for_rows(&mut out, row.max(1), |s, c| {
+            for (i, line) in c.chunks_exact_mut(row).enumerate() {
+                let (x, y) = line.split_at_mut(na);
+                x.copy_from_slice(&a[(s / row + i) * na..][..na]);
+                y.copy_from_slice(&b[(s / row + i) * nb..][..nb]);
+            }
+        });
+        Some(buf(out))
     }
     fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
         view(a)[..words].to_vec()

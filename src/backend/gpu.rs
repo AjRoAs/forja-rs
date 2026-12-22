@@ -970,6 +970,45 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         self.run("select_add", source, &[raw(a), &tb], params, len, size)
     }
 
+    fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {
+        let len = outer * (na + nb);
+        let size = grid(len);
+        let source = || {
+            elementwise(
+                "u32",
+                &[("a", "u32"), ("b", "u32")],
+                "let row = i / (p[2] + p[3]); let col = i % (p[2] + p[3]);\n\
+                 if (col < p[2]) { o[i] = a[row * p[2] + col]; }\n\
+                 else { o[i] = b[row * p[3] + col - p[2]]; }",
+            )
+        };
+        let params = vec![size[0] * GROUP as u32, len as u32, na as u32, nb as u32];
+        Some(self.run("concat", source, &[raw(a), raw(b)], params, len, size))
+    }
+
+    fn dispatch(
+        &self,
+        s: &Shader,
+        inputs: &[&Buf],
+        params: &[u32],
+        out_words: usize,
+        groups: [u32; 3],
+    ) -> Option<Buf> {
+        assert_eq!(s.inputs.len(), inputs.len(), "shader {} takes {} inputs", s.name, s.inputs.len());
+        assert!(
+            groups.iter().all(|&g| g as usize <= MAX_GROUPS),
+            "shader {} in {groups:?} workgroups is too large for one dispatch",
+            s.name
+        );
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let decl: Vec<(&str, &str)> = names.iter().copied().zip(s.inputs.iter().copied()).collect();
+        let bufs: Vec<&wgpu::Buffer> = inputs.iter().map(|b| raw(b)).collect();
+        let source = || header(s.output, &decl) + &(s.source)();
+        // A binding cannot be empty.
+        let params = if params.is_empty() { vec![0] } else { params.to_vec() };
+        Some(self.run(&format!("shader_{}", s.name), source, &bufs, params, out_words, groups))
+    }
+
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
         let w = k.wgsl.as_ref()?;
         assert_eq!(w.inputs.len(), inputs.len(), "kernel {} takes {} inputs", k.name, w.inputs.len());

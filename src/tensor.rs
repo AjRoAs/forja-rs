@@ -292,6 +292,11 @@ impl Tensor {
         bytes.truncate(self.dtype().bytes(self.len()));
         bytes
     }
+    /// The values without a copy, for an `F32` tensor in host memory: on the CPU and the NPUs.
+    pub fn as_slice(&self) -> Option<&[f32]> {
+        let words = self.device().0.host(&self.0.buf)?;
+        (self.dtype() == DType::F32).then(|| &bytemuck::cast_slice(words)[..self.len()])
+    }
     pub fn item(&self) -> f32 {
         assert_eq!(self.len(), 1, "item() on shape {:?}", self.shape());
         self.to_vec()[0]
@@ -703,6 +708,34 @@ impl Tensor {
         self.gather(view, |x, g| g.sum_to(x.shape()))
     }
 
+    /// A copy of the strided window whose element `i` is the one at `offset + sum(i[d] *
+    /// strides[d])` of this tensor, counted in elements: `torch.as_strided`. Several `permute`,
+    /// `narrow` and `expand` in a row are a single window, and so a single pass over memory.
+    pub fn as_strided(&self, shape: &[usize], strides: &[usize], offset: usize) -> Tensor {
+        assert_eq!(shape.len(), strides.len(), "as_strided to {shape:?} with strides {strides:?}");
+        let empty = numel(shape) == 0;
+        let last: usize = shape.iter().zip(strides).map(|(&n, &s)| n.saturating_sub(1) * s).sum();
+        assert!(
+            empty || offset + last < self.len(),
+            "as_strided to {shape:?}, strides {strides:?}, offset {offset} leaves {:?}",
+            self.shape()
+        );
+        let view = View {
+            offset: if empty { 0 } else { offset },
+            sizes: shape.to_vec(),
+            strides: strides.to_vec(),
+        };
+        let window = view.clone();
+        self.gather(view, move |x, g| {
+            // Windows may overlap, so the gradient adds up by position.
+            let mut pos = vec![window.offset as u32];
+            for (&n, &s) in window.sizes.iter().zip(&window.strides) {
+                pos = pos.iter().flat_map(|&p| (0..n).map(move |i| p + (i * s) as u32)).collect();
+            }
+            g.reshape(&[g.len(), 1]).select_add_rows(&pos, x.len()).reshape(x.shape())
+        })
+    }
+
     /// `len` entries of `axis` starting at `start`.
     pub fn narrow(&self, axis: isize, start: usize, len: usize) -> Tensor {
         let d = self.axis(axis);
@@ -777,6 +810,21 @@ impl Tensor {
             parts.iter().fold(parts[0].dtype().result(), promote)
         };
         let total: usize = parts.iter().map(|p| p.shape()[d]).sum();
+        if let &[a, b] = parts {
+            a.same_device(b);
+            let ((outer, na, inner), (outer_b, nb, inner_b)) = (a.split_at_axis(d), b.split_at_axis(d));
+            assert_eq!((outer, inner), (outer_b, inner_b), "cat of {:?} and {:?} along axis {d}", a.shape(), b.shape());
+            let (x, y) = (a.to_dtype(dtype.lane()), b.to_dtype(dtype.lane()));
+            if let Some(buf) = x.device().0.concat(&x.0.buf, &y.0.buf, outer, na * inner, nb * inner) {
+                let mut shape = a.0.shape.clone();
+                shape[d] = total;
+                let axis = d as isize;
+                let out = Tensor::typed_op(buf, shape, dtype.lane(), &[&x, &y], move |_, _, g| {
+                    vec![Some(g.narrow(axis, 0, na)), Some(g.narrow(axis, na, nb))]
+                });
+                return out.to_dtype(dtype);
+            }
+        }
         let mut start = 0;
         let mut out: Option<Tensor> = None;
         for p in parts {

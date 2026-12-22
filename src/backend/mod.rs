@@ -216,6 +216,20 @@ impl std::fmt::Debug for Kernel {
     }
 }
 
+/// A whole WGSL compute shader for the `gpu` backend, for kernels where one invocation writes many
+/// elements or a workgroup shares memory. [`Wgsl`] is enough for one element per invocation.
+///
+/// The bindings are declared by forja: the output `o`, the parameters `p: array<u32>` and the
+/// inputs `a`, `b`, `c`..., arrays of the WGSL types given. `source` returns the rest, with the
+/// entry point `main`; it runs once, when the shader called `name` is first used.
+#[derive(Clone, Copy)]
+pub struct Shader<'a> {
+    pub name: &'a str,
+    pub output: &'a str,
+    pub inputs: &'a [&'a str],
+    pub source: &'a dyn Fn() -> String,
+}
+
 /// 2-D cross-correlation of `[n, c, h, w]` with `[out, c, kh, kw]`, zero padded on all four sides.
 #[derive(Clone, Copy, Debug)]
 pub struct Conv {
@@ -315,6 +329,27 @@ pub trait Backend: Send + Sync {
     /// Gradient of [`Backend::max_pool2d`] from its input `x`, its output `y` and the gradient
     /// `g` of the output. Elements tied for the maximum share the gradient evenly.
     fn max_pool2d_grad(&self, _x: &Buf, _y: &Buf, _g: &Buf, _w: Windows) -> Option<Buf> {
+        None
+    }
+    /// `[outer, na + nb]` from `[outer, na]` and `[outer, nb]`, in words. `None` as for
+    /// [`Backend::softmax`].
+    fn concat(&self, _a: &Buf, _b: &Buf, _outer: usize, _na: usize, _nb: usize) -> Option<Buf> {
+        None
+    }
+    /// The words of a buffer that lives in host memory. `None` on other devices.
+    fn host<'a>(&self, _a: &'a Buf) -> Option<&'a [u32]> {
+        None
+    }
+    /// Runs a [`Shader`] in `groups` workgroups, writing a new buffer of `out_words` words. `None`
+    /// on backends that do not run WGSL.
+    fn dispatch(
+        &self,
+        _s: &Shader,
+        _inputs: &[&Buf],
+        _params: &[u32],
+        _out_words: usize,
+        _groups: [u32; 3],
+    ) -> Option<Buf> {
         None
     }
     /// Runs a [`Kernel`] from outside forja over a new buffer of `out_words` words, one work item

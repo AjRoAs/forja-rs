@@ -10,7 +10,7 @@
 //!   importer that meets an operator forja lacks.
 
 use super::*;
-pub use crate::backend::{CpuKernel, Kernel, Wgsl};
+pub use crate::backend::{CpuKernel, Kernel, Shader, Wgsl};
 use std::sync::{OnceLock, RwLock};
 
 /// An operation defined outside forja.
@@ -52,6 +52,24 @@ impl Tensor {
         let bufs: Vec<&Buf> = inputs.iter().map(|t| &t.0.buf).collect();
         let words = dtype.words(numel(shape));
         let buf = device.0.custom(kernel, &bufs, params, words)?;
+        Some(Tensor::typed_leaf(&device, buf, shape.to_vec(), dtype, false))
+    }
+
+    /// Runs a whole WGSL `shader` in `groups` workgroups, for kernels that [`Tensor::launch`] cannot
+    /// express because an invocation writes more than one element. `None` on devices other than
+    /// `gpu`. Not differentiable, like `launch`.
+    pub fn dispatch(
+        shader: &Shader,
+        inputs: &[&Tensor],
+        params: &[u32],
+        groups: [u32; 3],
+        shape: &[usize],
+        dtype: DType,
+    ) -> Option<Tensor> {
+        let device = inputs.first().map_or_else(Device::cpu, |t| t.device().clone());
+        inputs.iter().for_each(|t| inputs[0].same_device(t));
+        let bufs: Vec<&Buf> = inputs.iter().map(|t| &t.0.buf).collect();
+        let buf = device.0.dispatch(shader, &bufs, params, dtype.words(numel(shape)), groups)?;
         Some(Tensor::typed_leaf(&device, buf, shape.to_vec(), dtype, false))
     }
 

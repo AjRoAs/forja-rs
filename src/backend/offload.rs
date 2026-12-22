@@ -87,6 +87,12 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
         Cpu.download(a, words)
     }
+    fn host<'a>(&self, a: &'a Buf) -> Option<&'a [u32]> {
+        Cpu.host(a)
+    }
+    fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {
+        Cpu.concat(a, b, outer, na, nb)
+    }
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
         Cpu.cast(a, from, to, len)
     }
