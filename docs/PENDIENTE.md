@@ -24,6 +24,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 4. **Más operaciones en las NPU.** Hoy cada producto va y vuelve de la CPU. Lo suyo es mandar grafos enteros.
 5. **Integración continua** en Windows, macOS y Linux ARM64.
 6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md).
+7. **Aceleradores externos como Google Coral (Edge TPU).** Solo inferencia y en `int8`, así que depende del punto 3. Por decidir: cómo generar sus programas, porque el compilador de Google es cerrado. Otros candidatos: Hailo y similares.
 
 ## Sin explicar
 

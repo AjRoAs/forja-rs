@@ -217,3 +217,87 @@ fn incompatible_shapes_panic() {
     let d = Device::cpu();
     let _ = &Tensor::ones(&[2, 3], &d) + &Tensor::ones(&[2], &d);
 }
+
+/// The CPU runs softmax and convolutions in one pass each. These sizes reach every branch of
+/// both, twice, so that the second round also writes into reused buffers.
+#[test]
+fn cpu_softmax_and_convolution_match_their_definitions() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(5);
+    let worst = |got: &Tensor, want: &[f64]| {
+        assert_eq!(got.len(), want.len());
+        let diff = |(&g, &w): (&f32, &f64)| {
+            if g as f64 == w {
+                0.0
+            } else {
+                (g as f64 - w).abs() / (1.0 + w.abs())
+            }
+        };
+        got.to_vec().iter().zip(want).map(diff).fold(0.0, f64::max)
+    };
+    for _ in 0..2 {
+        let (rows, n) = (150, 307);
+        let mut x: Vec<f32> = (0..rows * n).map(|_| rng.normal() * 4.0).collect();
+        (x[3], x[n + 5], x[2 * n]) = (f32::NEG_INFINITY, -500.0, 90.0);
+        let (mut soft, mut log) = (Vec::new(), Vec::new());
+        for row in x.chunks(n) {
+            let m = row.iter().copied().fold(f32::MIN, f32::max) as f64;
+            let s: f64 = row.iter().map(|&v| (v as f64 - m).exp()).sum();
+            soft.extend(row.iter().map(|&v| (v as f64 - m).exp() / s));
+            log.extend(row.iter().map(|&v| v as f64 - m - s.ln()));
+        }
+        let t = Tensor::from_vec(x, &[rows, n], &cpu);
+        assert!(worst(&t.softmax(1), &soft) < 1e-6);
+        assert!(worst(&t.log_softmax(1), &log) < 5e-6);
+        // The same along the first axis, where whole lines are handled at a time.
+        let t = t.transpose(0, 1);
+        assert!(worst(&t.softmax(0).transpose(0, 1), &soft) < 1e-6);
+        assert!(worst(&t.log_softmax(0).transpose(0, 1), &log) < 5e-6);
+
+        // Several blocks per image, padding wider than the kernel, and a kernel that only fits
+        // thanks to the padding.
+        for (xs, ws, stride, pad) in [
+            ([3, 8, 37, 41], [7, 8, 3, 4], 1, 2),
+            ([3, 8, 37, 41], [7, 8, 3, 4], 2, 1),
+            ([2, 3, 20, 19], [4, 3, 5, 2], 3, 0),
+            ([1, 2, 5, 5], [2, 2, 2, 2], 2, 3),
+            ([2, 1, 1, 2], [3, 1, 3, 4], 1, 1),
+        ] {
+            let x = Tensor::randn(&xs, &mut rng, &cpu);
+            let w = Tensor::randn(&ws, &mut rng, &cpu);
+            let (xv, wv) = (x.to_vec(), w.to_vec());
+            let [n, c, h, wd] = xs;
+            let [out, _, kh, kw] = ws;
+            let (lh, lw) = (
+                (h + 2 * pad - kh) / stride + 1,
+                (wd + 2 * pad - kw) / stride + 1,
+            );
+            let mut want = Vec::new();
+            for (i, o, y, xo) in indices(n, out, lh, lw) {
+                let mut sum = 0.0f64;
+                for (ch, ky, kx) in (0..c * kh * kw).map(|r| (r / (kh * kw), r / kw % kh, r % kw)) {
+                    let (iy, ix) = (y * stride + ky, xo * stride + kx);
+                    if (pad..h + pad).contains(&iy) && (pad..wd + pad).contains(&ix) {
+                        let v = xv[((i * c + ch) * h + iy - pad) * wd + ix - pad];
+                        sum += (v * wv[((o * c + ch) * kh + ky) * kw + kx]) as f64;
+                    }
+                }
+                want.push(sum);
+            }
+            let got = x.conv2d(&w, stride, pad);
+            assert_eq!(got.shape(), [n, out, lh, lw]);
+            let err = worst(&got, &want);
+            assert!(err < 1e-5, "conv {xs:?} {ws:?} {stride} {pad}: error {err}");
+        }
+    }
+}
+
+/// Every index of a 4-D array in row-major order.
+fn indices(
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+) -> impl Iterator<Item = (usize, usize, usize, usize)> {
+    (0..a * b * c * d).map(move |i| (i / (b * c * d), i / (c * d) % b, i / d % c, i % d))
+}

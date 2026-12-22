@@ -1,7 +1,7 @@
 //! Devices that only speed up large matrix products: every NPU here. Tensors stay in host memory
 //! and all other operations run on the CPU backend.
 
-use super::cpu::{Cpu, data};
+use super::cpu::{Cpu, buf, data};
 use super::*;
 use crate::Result;
 
@@ -43,7 +43,7 @@ impl<E: MatMulEngine> Backend for Offload<E> {
                 .product(a, b, MatMul { batch: 1, ..d }, c)
                 .unwrap_or_else(|e| panic!("{} failed on {d:?}: {e}", self.0.name()));
         }
-        Arc::new(out)
+        buf(out)
     }
     fn upload(&self, data: Vec<f32>) -> Buf {
         Cpu.upload(data)
@@ -82,5 +82,11 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     }
     fn fold(&self, a: &Buf, w: Windows) -> Buf {
         Cpu.fold(a, w)
+    }
+    fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
+        Cpu.softmax(a, outer, n, inner, log)
+    }
+    fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
+        Cpu.conv2d(x, weight, c)
     }
 }

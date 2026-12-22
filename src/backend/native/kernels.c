@@ -23,7 +23,7 @@ typedef unsigned int idx;
 FN float AS_FLOAT(idx x) { union { idx i; float f; } u; u.i = x; return u.f; }
 #endif
 
-typedef struct { idx v[32]; } Params;
+typedef struct { idx v[48]; } Params;
 
 #define ITEM idx i = GROUP_ID * GROUP + LOCAL_ID; if (i >= p.v[0]) return
 #define A 0.7978846f
@@ -127,44 +127,166 @@ KERNEL clear(GLOBAL float* o, Params p) {
     o[i] = 0.0f;
 }
 
-// v: len, m, k, n, a_rs, a_cs, b_rs, b_cs, step, parts, groups_x, groups_y
-// Each work item owns a 4x4 block of the output.
-KERNEL matmul(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) {
-    idx m = p.v[1], k = p.v[2], n = p.v[3], gx = p.v[10], gy = p.v[11];
-    idx z = GROUP_ID / (gx * gy), part = z % p.v[9], batch = z / p.v[9];
-    idx i = ((GROUP_ID / gx) % gy * SIDE + LOCAL_ID / SIDE) * 4;
-    idx j = (GROUP_ID % gx * SIDE + LOCAL_ID % SIDE) * 4;
-    if (i >= m || j >= n) return;
-    idx rows = m - i < 4 ? m - i : 4, cols = n - j < 4 ? n - j : 4;
-    GLOBAL const float* pa = a + batch * m * k + i * p.v[4];
-    GLOBAL const float* pb = b + batch * k * n + j * p.v[7];
-    idx i1 = rows > 1 ? p.v[4] : 0, i2 = rows > 2 ? 2 * p.v[4] : 0, i3 = rows > 3 ? 3 * p.v[4] : 0;
-    idx j1 = cols > 1 ? p.v[7] : 0, j2 = cols > 2 ? 2 * p.v[7] : 0, j3 = cols > 3 ? 3 * p.v[7] : 0;
-    float r00 = 0.0f, r01 = 0.0f, r02 = 0.0f, r03 = 0.0f;
-    float r10 = 0.0f, r11 = 0.0f, r12 = 0.0f, r13 = 0.0f;
-    float r20 = 0.0f, r21 = 0.0f, r22 = 0.0f, r23 = 0.0f;
-    float r30 = 0.0f, r31 = 0.0f, r32 = 0.0f, r33 = 0.0f;
-    idx end = (part + 1) * p.v[8] < k ? (part + 1) * p.v[8] : k;
-    for (idx l = part * p.v[8]; l < end; l++) {
-        GLOBAL const float* la = pa + l * p.v[5];
-        GLOBAL const float* lb = pb + l * p.v[6];
-        float a0 = la[0], a1 = la[i1], a2 = la[i2], a3 = la[i3];
-        float b0 = lb[0], b1 = lb[j1], b2 = lb[j2], b3 = lb[j3];
-        r00 = FMA(a0, b0, r00); r01 = FMA(a0, b1, r01);
-        r02 = FMA(a0, b2, r02); r03 = FMA(a0, b3, r03);
-        r10 = FMA(a1, b0, r10); r11 = FMA(a1, b1, r11);
-        r12 = FMA(a1, b2, r12); r13 = FMA(a1, b3, r13);
-        r20 = FMA(a2, b0, r20); r21 = FMA(a2, b1, r21);
-        r22 = FMA(a2, b2, r22); r23 = FMA(a2, b3, r23);
-        r30 = FMA(a3, b0, r30); r31 = FMA(a3, b1, r31);
-        r32 = FMA(a3, b2, r32); r33 = FMA(a3, b3, r33);
-    }
-    // Separate variables, not an array: AMD's compiler would keep an array in scratch memory.
-    o += (z * m + i) * n + j;
-#define PUT(y, x) if (y < rows && x < cols) o[y * n + x] = r##y##x;
-#define ROW(y) PUT(y, 0) PUT(y, 1) PUT(y, 2) PUT(y, 3)
-    ROW(0) ROW(1) ROW(2) ROW(3)
+// ---- Tiled matrix product ----
+//
+// C = A B with A of m x k and B of k x n, all three read or written through grids: element
+// (outer, l) of an operand lives at offset + grid(outer) + grid(l), where a grid splits an index
+// over up to three strided axes. Plain, transposed and batched products, and convolutions without
+// an unfolded copy of the input, are all grids.
+//
+// A group owns a BM x BN tile of C, BM = SIDE * TM and BN = SIDE * TN; a work item owns TM x TN
+// values. Tiles BK deep pass through two local buffers, so the next one is read from global memory
+// while the current one is used. Offsets along k come from tables of KT entries, refilled every
+// KT / BK steps, so the loads need no division.
+//
+// v: m, k, n, step, parts, gx, gy, flags (1: A loads along k, 2: B loads along k)
+//    8..20 A: offset, batch stride, outer grid, k grid; 20..32 B, the same with n as the outer axis
+//    32..42 C: row grid, column grid. A grid is s1, s2, t0, t1, t2: two inner sizes, three strides.
+// Groups run over batch, part of k, rows and columns of tiles. Part z of the output is at z * m * n.
+
+#ifdef __OPENCL_VERSION__
+#define SHARED __local
+#define SYNC barrier(CLK_LOCAL_MEM_FENCE)
+#define LOAD4(p) vload4(0, p)
+#define INLINE inline __attribute__((always_inline))
+#else
+#define SHARED __shared__
+#define SYNC __syncthreads()
+#define LOAD4(p) (*(const float4*)(p))
+#define INLINE static __device__ __forceinline__
+#endif
+
+#define BK 8
+#define KT 256
+// Row length of a local tile: padding spreads the stores of a k-major load over all banks.
+#define SPAN (8 * SIDE + 4)
+#define NONE 0xFFFFFFFFu
+#define UNROLL _Pragma("unroll")
+
+FN idx grid(idx i, idx s1, idx s2, idx t0, idx t1, idx t2) {
+    idx i2 = i % s2;
+    i /= s2;
+    return i / s1 * t0 + i % s1 * t1 + i2 * t2;
 }
+#define GRID(i, at) grid(i, p.v[at], p.v[at + 1], p.v[at + 2], p.v[at + 3], p.v[at + 4])
+
+// Where each work item loads from in a tile of `outer x BK`: `L` slots that pair an outer index
+// with a k position, packed as k | outer << 8. Consecutive items take consecutive outer indices,
+// or consecutive k positions when the operand is contiguous along k.
+#define SLOTS(L, BO, along, first, limit, at, pos, off) \
+    UNROLL for (int e = 0; e < L; e++) { \
+        idx o_ = along ? t / BK + e * (GROUP / BK) : t % BO; \
+        idx k_ = along ? t % BK : t / BO + e * (GROUP / BO); \
+        pos[e] = k_ | o_ << 8; \
+        off[e] = first + o_ < limit ? GRID(first + o_, at) : NONE; \
+    }
+#define FILL(chunk) \
+    for (idx j = t; j < KT; j += GROUP) { \
+        idx l = kbeg + (chunk) * KT + j; \
+        ka[j] = l < kend ? GRID(l, 15) : 0; \
+        kb[j] = l < kend ? GRID(l, 27) : 0; \
+    }
+#define FETCH(L, src, pos, off, table, val, tile) \
+    UNROLL for (int e = 0; e < L; e++) { \
+        idx kk = pos[e] & 255, l = (tile) * BK + kk; \
+        val[e] = off[e] != NONE && kbeg + l < kend ? src[off[e] + table[l % KT]] : 0.0f; \
+    }
+#define STORE(L, dst, pos, val, buf) \
+    UNROLL for (int e = 0; e < L; e++) dst[((buf) * BK + (pos[e] & 255)) * SPAN + (pos[e] >> 8)] = val[e];
+
+// Inlined into each kernel, so that the tile sizes are constants and the arrays stay in registers.
+INLINE void product(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p,
+                const int TM, const int TN, SHARED float* as, SHARED float* bs,
+                SHARED idx* ka, SHARED idx* kb) {
+    const int BM = SIDE * TM, BN = SIDE * TN;
+    const int LA = BM * BK / GROUP, LB = BN * BK / GROUP;
+    idx m = p.v[0], k = p.v[1], n = p.v[2], gx = p.v[5], gy = p.v[6];
+    idx g = GROUP_ID, t = LOCAL_ID, tx = t % SIDE, ty = t / SIDE;
+    idx z = g / (gx * gy), part = z % p.v[4], batch = z / p.v[4];
+    idx i0 = (g / gx) % gy * BM, j0 = g % gx * BN;
+    idx kbeg = part * p.v[3], kend = kbeg + p.v[3] < k ? kbeg + p.v[3] : k;
+    idx tiles = kend > kbeg ? (kend - kbeg + BK - 1) / BK : 0;
+    a += p.v[8] + batch * p.v[9];
+    b += p.v[20] + batch * p.v[21];
+
+    idx pa[8], oa[8], pb[8], ob[8];
+    float va[8], vb[8], acc[64];
+    SLOTS(LA, BM, (p.v[7] & 1), i0, m, 10, pa, oa)
+    SLOTS(LB, BN, (p.v[7] & 2), j0, n, 22, pb, ob)
+    UNROLL for (int e = 0; e < 64; e++) acc[e] = 0.0f;
+
+    if (tiles > 0) {
+        FILL(0)
+        SYNC;
+        FETCH(LA, a, pa, oa, ka, va, 0)
+        FETCH(LB, b, pb, ob, kb, vb, 0)
+        STORE(LA, as, pa, va, 0)
+        STORE(LB, bs, pb, vb, 0)
+        SYNC;
+    }
+    for (idx tile = 0; tile < tiles; tile++) {
+        idx cur = tile & 1;
+        bool more = tile + 1 < tiles;
+        if (more) {
+            // Every item has passed the last barrier, so no one still reads the old tables.
+            if ((tile + 1) * BK % KT == 0) {
+                FILL((tile + 1) * BK / KT)
+                SYNC;
+            }
+            FETCH(LA, a, pa, oa, ka, va, tile + 1)
+            FETCH(LB, b, pb, ob, kb, vb, tile + 1)
+        }
+        SHARED const float* ta = as + cur * BK * SPAN + ty * 4;
+        SHARED const float* tb = bs + cur * BK * SPAN + tx * 4;
+        UNROLL for (int kk = 0; kk < BK; kk++) {
+            float x[8], y[8];
+            UNROLL for (int q = 0; q < TM / 4; q++) {
+                float4 v = LOAD4(ta + kk * SPAN + q * SIDE * 4);
+                x[q * 4] = v.x; x[q * 4 + 1] = v.y; x[q * 4 + 2] = v.z; x[q * 4 + 3] = v.w;
+            }
+            UNROLL for (int q = 0; q < TN / 4; q++) {
+                float4 v = LOAD4(tb + kk * SPAN + q * SIDE * 4);
+                y[q * 4] = v.x; y[q * 4 + 1] = v.y; y[q * 4 + 2] = v.z; y[q * 4 + 3] = v.w;
+            }
+            UNROLL for (int r = 0; r < TM; r++)
+                UNROLL for (int c = 0; c < TN; c++)
+                    acc[r * TN + c] = FMA(x[r], y[c], acc[r * TN + c]);
+        }
+        if (more) {
+            STORE(LA, as, pa, va, cur ^ 1)
+            STORE(LB, bs, pb, vb, cur ^ 1)
+        }
+        SYNC;
+    }
+
+    o += z * m * n;
+    idx co[8];
+    UNROLL for (int c = 0; c < TN; c++) {
+        idx j = j0 + (c / 4 * SIDE + tx) * 4 + c % 4;
+        co[c] = j < n ? GRID(j, 37) : NONE;
+    }
+    UNROLL for (int r = 0; r < TM; r++) {
+        idx i = i0 + (r / 4 * SIDE + ty) * 4 + r % 4;
+        if (i < m) {
+            idx ro = GRID(i, 32);
+            UNROLL for (int c = 0; c < TN; c++)
+                if (co[c] != NONE) o[ro + co[c]] = acc[r * TN + c];
+        }
+    }
+}
+
+// Local arrays must be declared in the kernel itself in OpenCL.
+#define PRODUCT(name, TM, TN) \
+KERNEL name(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) { \
+    SHARED float as[2 * BK * SPAN] __attribute__((aligned(16))); \
+    SHARED float bs[2 * BK * SPAN] __attribute__((aligned(16))); \
+    SHARED idx ka[KT], kb[KT]; \
+    product(o, a, b, p, TM, TN, as, bs, ka, kb); \
+}
+PRODUCT(matmul44, 4, 4)
+PRODUCT(matmul48, 4, 8)
+PRODUCT(matmul84, 8, 4)
+PRODUCT(matmul88, 8, 8)
 
 // v: len, width
 KERNEL select_rows(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* t, Params p) {

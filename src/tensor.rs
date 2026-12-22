@@ -1,4 +1,4 @@
-use crate::backend::{Binary, Buf, MatMul, Reduce, Unary, View, Windows};
+use crate::backend::{Binary, Buf, Conv, MatMul, Reduce, Unary, View, Windows};
 use crate::{Device, Rng};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -749,19 +749,72 @@ impl Tensor {
             self.shape(),
             weight.shape()
         );
-        let p = (padding, padding);
-        let x = if padding > 0 {
-            self.pad(&[(0, 0), (0, 0), p, p])
-        } else {
-            self.clone()
+        let (n, h, w) = (self.shape()[0], self.shape()[2], self.shape()[3]);
+        assert!(
+            stride > 0 && kh <= h + 2 * padding && kw <= w + 2 * padding,
+            "{kh}x{kw} kernel, stride {stride}, padding {padding}, on {:?}",
+            self.shape()
+        );
+        let conv = Conv {
+            n,
+            c,
+            h,
+            w,
+            out,
+            kh,
+            kw,
+            stride,
+            padding,
         };
-        let win = x.windows(kh, kw, stride);
-        let (n, lh, lw) = (win.shape()[0], win.shape()[1], win.shape()[2]);
-        let k = c * kh * kw;
-        win.reshape(&[n * lh * lw, k])
-            .mm(&weight.reshape(&[out, k]), false, true)
-            .reshape(&[n, lh, lw, out])
-            .permute(&[0, 3, 1, 2])
+        let (lh, lw, k) = (conv.lh(), conv.lw(), c * kh * kw);
+        // `[n * lh * lw, k]`: one row per output position.
+        let windows = move |x: &Tensor| {
+            let p = (padding, padding);
+            let x = if padding > 0 {
+                x.pad(&[(0, 0), (0, 0), p, p])
+            } else {
+                x.clone()
+            };
+            x.windows(kh, kw, stride).reshape(&[n * lh * lw, k])
+        };
+        let Some(buf) = self.device().0.conv2d(&self.0.buf, &weight.0.buf, conv) else {
+            return windows(self)
+                .mm(&weight.reshape(&[out, k]), false, true)
+                .reshape(&[n, lh, lw, out])
+                .permute(&[0, 3, 1, 2]);
+        };
+        Tensor::op(
+            buf,
+            vec![n, out, lh, lw],
+            &[self, weight],
+            move |x, _, g| {
+                let g = g.permute(&[0, 2, 3, 1]).reshape(&[n * lh * lw, out]);
+                let gx = x[0].0.requires_grad.then(|| {
+                    let cols = g.mm(&x[1].reshape(&[out, k]), false, false);
+                    let win = Windows {
+                        n,
+                        c,
+                        h: h + 2 * padding,
+                        w: w + 2 * padding,
+                        kh,
+                        kw,
+                        stride,
+                    };
+                    let buf = g.device().0.fold(&cols.0.buf, win);
+                    let gx = Tensor::leaf(g.device(), buf, vec![n, c, win.h, win.w], false);
+                    if padding > 0 {
+                        gx.narrow(2, padding, h).narrow(3, padding, w)
+                    } else {
+                        gx
+                    }
+                });
+                let gw = x[1]
+                    .0
+                    .requires_grad
+                    .then(|| g.mm(&windows(&x[0]), true, false).reshape(x[1].shape()));
+                vec![gx, gw]
+            },
+        )
     }
 
     /// Max pooling with square windows.
@@ -779,13 +832,33 @@ impl Tensor {
     // ---- losses ----
 
     pub fn log_softmax(&self, axis: isize) -> Tensor {
-        // The shift cancels out, so it needs no gradient.
-        let x = self - &self.detach().max_axis(axis);
-        &x - &x.exp().sum_axis(axis).ln()
+        self.fused_softmax(axis, true).unwrap_or_else(|| {
+            // The shift cancels out, so it needs no gradient.
+            let x = self - &self.detach().max_axis(axis);
+            &x - &x.exp().sum_axis(axis).ln()
+        })
     }
     pub fn softmax(&self, axis: isize) -> Tensor {
-        let e = (self - &self.detach().max_axis(axis)).exp();
-        &e / &e.sum_axis(axis)
+        self.fused_softmax(axis, false).unwrap_or_else(|| {
+            let e = (self - &self.detach().max_axis(axis)).exp();
+            &e / &e.sum_axis(axis)
+        })
+    }
+    /// Softmax in one backend call, where the backend has one.
+    fn fused_softmax(&self, axis: isize, log: bool) -> Option<Tensor> {
+        let axis = self.axis(axis);
+        let (outer, n, inner) = self.split_at_axis(axis);
+        let buf = self.device().0.softmax(&self.0.buf, outer, n, inner, log)?;
+        let axis = axis as isize;
+        let shape = self.0.shape.clone();
+        Some(Tensor::op(buf, shape, &[self], move |_, y, g| {
+            vec![Some(if log {
+                g - &(&y.exp() * &g.sum_axis(axis))
+            } else {
+                let gy = g * y;
+                &gy - &(y * &gy.sum_axis(axis))
+            })]
+        }))
     }
     /// Mean cross-entropy of `[n, classes]` logits against class indices.
     pub fn cross_entropy(&self, targets: &[u32]) -> Tensor {

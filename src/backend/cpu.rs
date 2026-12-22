@@ -2,6 +2,8 @@
 
 use super::*;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 /// Below this many elements threads cost more than they save.
 const PAR: usize = 32 * 1024;
@@ -9,9 +11,51 @@ const CHUNK: usize = 8 * 1024;
 
 pub struct Cpu;
 
+/// A CPU buffer. Large ones are kept when freed, because memory fresh from the system has to
+/// be zeroed, which takes longer than most operations.
+struct Data(Vec<f32>);
+
+/// Free buffers by length, after the number of values held.
+static POOL: Mutex<(usize, BTreeMap<usize, Vec<Vec<f32>>>)> = Mutex::new((0, BTreeMap::new()));
+const POOL_MIN: usize = 32 * 1024;
+/// 512 MiB. Past it everything is released, so sizes that are no longer used do not pile up.
+const POOL_MAX: usize = 1 << 27;
+
+impl Drop for Data {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        if v.len() < POOL_MIN {
+            return;
+        }
+        let Ok(mut pool) = POOL.lock() else { return };
+        if pool.0 + v.len() > POOL_MAX {
+            *pool = (0, BTreeMap::new());
+        }
+        pool.0 += v.len();
+        pool.1.entry(v.len()).or_default().push(v);
+    }
+}
+
+pub(crate) fn buf(data: Vec<f32>) -> Buf {
+    Arc::new(Data(data))
+}
+
 pub(crate) fn data(b: &Buf) -> &[f32] {
-    b.downcast_ref::<Vec<f32>>()
+    &b.downcast_ref::<Data>()
         .expect("buffer does not belong to the CPU backend")
+        .0
+}
+
+/// `len` values with arbitrary contents, for results that are written in full.
+fn scratch(len: usize) -> Vec<f32> {
+    if len >= POOL_MIN
+        && let Ok(mut pool) = POOL.lock()
+        && let Some(v) = pool.1.get_mut(&len).and_then(Vec::pop)
+    {
+        pool.0 -= len;
+        return v;
+    }
+    vec![0.0; len]
 }
 
 /// Calls `f(start, chunk)` over consecutive chunks of whole `row`-sized rows.
@@ -30,7 +74,7 @@ fn for_rows(out: &mut [f32], row: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
 }
 
 fn map(a: &[f32], f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
-    let mut out = vec![0.0; a.len()];
+    let mut out = scratch(a.len());
     for_rows(&mut out, 1, |s, c| {
         let n = c.len();
         for (o, &x) in c.iter_mut().zip(&a[s..s + n]) {
@@ -62,7 +106,7 @@ fn zip(
     let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
     let last = sizes.len() - 1;
     let (row, ia, ib) = (sizes[last], sa[last], sb[last]);
-    let mut out = vec![0.0; len];
+    let mut out = scratch(len);
     if last == 0 && ia == 1 && ib == 1 {
         for_rows(&mut out, 1, |s, c| {
             let n = c.len();
@@ -112,6 +156,129 @@ fn sum(x: &[f32]) -> f32 {
         .sum()
 }
 
+/// `e^x` for `x <= 0` to about 1e-7 relative. Results below the smallest normal number are 0 and
+/// NaN stays NaN. Branch-free so that the loops around it vectorize.
+#[inline(always)]
+fn exp_neg(x: f32) -> f32 {
+    // Adding 1.5 * 2^23 rounds to an integer, which is then also in the low bits of the sum.
+    const MAGIC: f32 = 12_582_912.0;
+    let c = if x < -87.0 { -87.0 } else { x };
+    let t = c * std::f32::consts::LOG2_E + MAGIC;
+    let n = t - MAGIC;
+    let r = c - n * 0.693_359_4 - n * -2.121_944_4e-4;
+    let p = 1.987_569_1e-4;
+    let p = p * r + 1.398_199_9e-3;
+    let p = p * r + 8.333_452e-3;
+    let p = p * r + 4.166_579_6e-2;
+    let p = p * r + 1.666_666_5e-1;
+    let p = p * r + 0.5;
+    let p = p * r * r + r + 1.0;
+    let n = t.to_bits().wrapping_sub(MAGIC.to_bits());
+    let scale = f32::from_bits(n.wrapping_add(127) << 23);
+    if x < -87.0 { 0.0 } else { p * scale }
+}
+
+/// Maximum that ignores NaN, in lanes so that it vectorizes.
+fn max(x: &[f32]) -> f32 {
+    let (chunks, tail) = x.as_chunks::<16>();
+    let mut lanes = [f32::NEG_INFINITY; 16];
+    for c in chunks {
+        for (l, &v) in lanes.iter_mut().zip(c) {
+            *l = if v > *l { v } else { *l };
+        }
+    }
+    lanes
+        .iter()
+        .chain(tail)
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
+/// Softmax over the middle axis of `[outer, n, inner]`, shifted by the maximum as usual.
+#[inline(always)]
+fn softmax(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool) {
+    if inner == 1 {
+        for (x, out) in x.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
+            let m = max(x);
+            let mut lanes = [0.0f32; 16];
+            let (xs, x_tail) = x.as_chunks::<16>();
+            let (os, o_tail) = out.as_chunks_mut::<16>();
+            for (o, x) in os.iter_mut().zip(xs) {
+                for i in 0..16 {
+                    o[i] = exp_neg(x[i] - m);
+                    lanes[i] += o[i];
+                }
+            }
+            let mut s: f32 = lanes.iter().sum();
+            for (o, &x) in o_tail.iter_mut().zip(x_tail) {
+                *o = exp_neg(x - m);
+                s += *o;
+            }
+            if log {
+                let l = s.ln();
+                out.iter_mut().zip(x).for_each(|(o, &x)| *o = x - m - l);
+            } else {
+                out.iter_mut().for_each(|o| *o /= s);
+            }
+        }
+        return;
+    }
+    let block = n * inner;
+    for (x, out) in x.chunks_exact(block).zip(out.chunks_exact_mut(block)) {
+        let mut m = x[..inner].to_vec();
+        for line in x.chunks_exact(inner).skip(1) {
+            for (m, &v) in m.iter_mut().zip(line) {
+                *m = if v > *m { v } else { *m };
+            }
+        }
+        let mut s = vec![0.0f32; inner];
+        for (o, x) in out.chunks_exact_mut(inner).zip(x.chunks_exact(inner)) {
+            for j in 0..inner {
+                o[j] = exp_neg(x[j] - m[j]);
+                s[j] += o[j];
+            }
+        }
+        if log {
+            s.iter_mut().for_each(|s| *s = s.ln());
+        }
+        for (o, x) in out.chunks_exact_mut(inner).zip(x.chunks_exact(inner)) {
+            for j in 0..inner {
+                o[j] = if log { x[j] - m[j] - s[j] } else { o[j] / s[j] };
+            }
+        }
+    }
+}
+
+// The compiler only vectorizes for instruction sets it is told about, so the wide ones get a copy.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn softmax_avx2(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool) {
+    softmax(x, out, n, inner, log)
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn softmax_avx512(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool) {
+    softmax(x, out, n, inner, log)
+}
+
+fn softmax_best(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: the CPU has the instruction set.
+            return unsafe { softmax_avx512(x, out, n, inner, log) };
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: as above.
+            return unsafe { softmax_avx2(x, out, n, inner, log) };
+        }
+    }
+    softmax(x, out, n, inner, log)
+}
+
+/// Windows are packed for about this many values at a time, to stay in the cache.
+const CONV_BLOCK: usize = 64 * 1024;
+
 struct Ptr(*mut f32);
 unsafe impl Send for Ptr {}
 unsafe impl Sync for Ptr {}
@@ -141,7 +308,7 @@ impl Backend for Cpu {
         )
     }
     fn upload(&self, data: Vec<f32>) -> Buf {
-        Arc::new(data)
+        buf(data)
     }
     fn download(&self, a: &Buf, len: usize) -> Vec<f32> {
         data(a)[..len].to_vec()
@@ -149,7 +316,7 @@ impl Backend for Cpu {
 
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
         let a = &data(a)[..len];
-        Arc::new(match op {
+        buf(match op {
             Unary::Neg => map(a, |x| -x),
             Unary::Exp => map(a, f32::exp),
             Unary::Ln => map(a, f32::ln),
@@ -177,7 +344,7 @@ impl Backend for Cpu {
         sb: &[usize],
     ) -> Buf {
         let (a, b) = (data(a), data(b));
-        Arc::new(match op {
+        buf(match op {
             Binary::Add => zip(a, b, shape, sa, sb, |x, y| x + y),
             Binary::Sub => zip(a, b, shape, sa, sb, |x, y| x - y),
             Binary::Mul => zip(a, b, shape, sa, sb, |x, y| x * y),
@@ -188,7 +355,7 @@ impl Backend for Cpu {
 
     fn reduce(&self, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
         let a = data(a);
-        let mut out = vec![0.0f32; outer * inner];
+        let mut out = scratch(outer * inner);
         let body = |start: usize, c: &mut [f32]| {
             if inner == 1 {
                 for (i, o) in c.iter_mut().enumerate() {
@@ -227,7 +394,7 @@ impl Backend for Cpu {
                 .enumerate()
                 .for_each(|(i, c)| body(i * size, c));
         }
-        Arc::new(out)
+        buf(out)
     }
 
     fn gather(&self, a: &Buf, v: &View) -> Buf {
@@ -235,7 +402,7 @@ impl Backend for Cpu {
         let (sizes, [st]) = collapse(&v.sizes, [&v.strides]);
         let last = sizes.len() - 1;
         let (row, step) = (sizes[last], st[last]);
-        let mut out = vec![0.0; v.len()];
+        let mut out = scratch(v.len());
         for_rows(&mut out, row, |s, c| {
             for (i, line) in c.chunks_mut(row).enumerate() {
                 let src = &a[row_offset(s / row + i, &sizes[..last], &st[..last])..];
@@ -249,7 +416,7 @@ impl Backend for Cpu {
                 }
             }
         });
-        Arc::new(out)
+        buf(out)
     }
 
     fn scatter(&self, a: &Buf, v: &View, len: usize) -> Buf {
@@ -268,7 +435,7 @@ impl Backend for Cpu {
                 }
             }
         }
-        Arc::new(out)
+        buf(out)
     }
 
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
@@ -282,10 +449,10 @@ impl Backend for Cpu {
         } = d;
         let (a, b) = (data(a), data(b));
         assert!(a.len() >= batch * m * k && b.len() >= batch * k * n);
-        let mut out = vec![0.0f32; batch * m * n];
-        if out.is_empty() || k == 0 {
-            return Arc::new(out);
+        if k == 0 {
+            return buf(vec![0.0; batch * m * n]);
         }
+        let mut out = scratch(batch * m * n);
         let (a_rs, a_cs) = if ta { (1, m) } else { (k, 1) };
         let (b_rs, b_cs) = if tb { (1, k) } else { (n, 1) };
         let ptr = Ptr(out.as_mut_ptr());
@@ -328,7 +495,7 @@ impl Backend for Cpu {
             };
             (0..batch).for_each(|i| one(i, par));
         }
-        Arc::new(out)
+        buf(out)
     }
 
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {
@@ -337,7 +504,7 @@ impl Backend for Cpu {
         for &i in idx {
             out.extend_from_slice(&a[i as usize * width..][..width]);
         }
-        Arc::new(out)
+        buf(out)
     }
 
     fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
@@ -349,7 +516,7 @@ impl Backend for Cpu {
                 .zip(src)
                 .for_each(|(o, &x)| *o += x);
         }
-        Arc::new(out)
+        buf(out)
     }
 
     fn fold(&self, a: &Buf, w: Windows) -> Buf {
@@ -373,6 +540,93 @@ impl Backend for Cpu {
                 }
             }
         });
-        Arc::new(out)
+        buf(out)
+    }
+
+    fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
+        let a = &data(a)[..outer * n * inner];
+        let mut out = scratch(a.len());
+        for_rows(&mut out, n * inner, |s, c| {
+            softmax_best(&a[s..s + c.len()], c, n, inner, log)
+        });
+        Some(buf(out))
+    }
+
+    fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
+        let (x, weight) = (data(x), data(weight));
+        let (lh, lw) = (c.lh(), c.lw());
+        let (image, k, l) = (c.c * c.h * c.w, c.c * c.kh * c.kw, lh * lw);
+        assert!(x.len() >= c.n * image && weight.len() >= c.out * k);
+        if k == 0 {
+            return Some(buf(vec![0.0; c.n * c.out * l]));
+        }
+        let mut out = scratch(c.n * c.out * l);
+        // A block is a few output rows of one image. Its windows are packed as `[k, positions]`,
+        // and their product with the kernel lands directly in the `[out, lh, lw]` layout.
+        let rows = (CONV_BLOCK / (k * lw)).clamp(1, lh);
+        let blocks = lh.div_ceil(rows);
+        let ptr = Ptr(out.as_mut_ptr());
+        (0..c.n * blocks).into_par_iter().for_each_init(
+            || vec![0.0f32; k * rows * lw],
+            |cols, b| {
+                let (i, y0) = (b / blocks, b % blocks * rows);
+                let p = rows.min(lh - y0) * lw;
+                let img = &x[i * image..][..image];
+                for (r, line) in cols[..k * p].chunks_exact_mut(p).enumerate() {
+                    let (ch, ky, kx) = (r / (c.kh * c.kw), r / c.kw % c.kh, r % c.kw);
+                    // Output columns lo..hi read inside the image; the rest is padding.
+                    let lo = c.padding.saturating_sub(kx).div_ceil(c.stride).min(lw);
+                    let hi = (c.w + c.padding)
+                        .checked_sub(kx + 1)
+                        .map_or(0, |last| last / c.stride + 1)
+                        .clamp(lo, lw);
+                    for (dy, dst) in line.chunks_exact_mut(lw).enumerate() {
+                        let iy = (y0 + dy) * c.stride + ky;
+                        if iy < c.padding || iy >= c.h + c.padding || lo == hi {
+                            dst.fill(0.0);
+                            continue;
+                        }
+                        let src = &img[(ch * c.h + iy - c.padding) * c.w..][..c.w];
+                        let src = &src[lo * c.stride + kx - c.padding..];
+                        dst[..lo].fill(0.0);
+                        dst[hi..].fill(0.0);
+                        if c.stride == 1 {
+                            dst[lo..hi].copy_from_slice(&src[..hi - lo]);
+                        } else {
+                            dst[lo..hi]
+                                .iter_mut()
+                                .zip(src.iter().step_by(c.stride))
+                                .for_each(|(d, &s)| *d = s);
+                        }
+                    }
+                }
+                // SAFETY: the assert above bounds the kernel, `cols` holds `k * p` values, and
+                // blocks write disjoint `out x p` parts of `out`.
+                unsafe {
+                    gemm::gemm(
+                        c.out,
+                        p,
+                        k,
+                        ptr.get().add(i * c.out * l + y0 * lw),
+                        1,
+                        l as isize,
+                        false,
+                        weight.as_ptr(),
+                        1,
+                        k as isize,
+                        cols.as_ptr(),
+                        1,
+                        p as isize,
+                        0.0,
+                        1.0,
+                        false,
+                        false,
+                        false,
+                        gemm::Parallelism::None,
+                    )
+                }
+            },
+        );
+        Some(buf(out))
     }
 }

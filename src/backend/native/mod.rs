@@ -304,25 +304,63 @@ impl Backend for Native {
             ta,
             tb,
         } = d;
-        let (parts, step) = split_inner(&d);
-        let block = 4 * self.0.driver.group().isqrt();
-        let (gx, gy) = (n.div_ceil(block), m.div_ceil(block));
-        let (a_rs, a_cs) = if ta { (1, m) } else { (k, 1) };
-        let (b_rs, b_cs) = if tb { (1, k) } else { (n, 1) };
-        let len = batch * parts * m * n;
-        let out = self.alloc(len);
-        let p = params([len, m, k, n, a_rs, a_cs, b_rs, b_cs, step, parts, gx, gy]);
-        self.launch(
-            MATMUL,
-            &[out.mem, raw(a), raw(b)],
-            p,
-            batch * parts * gx * gy,
-        );
-        let out: Buf = Arc::new(out);
-        if parts > 1 {
-            self.reduce(Reduce::Sum, &out, batch, parts, m * n)
+        let ga = if ta {
+            Grid {
+                offset: 0,
+                rows: vec![(m, 1)],
+                cols: vec![(k, m)],
+            }
         } else {
-            out
+            Grid::dense(m, k)
+        };
+        let gb = if tb {
+            Grid::dense(n, k).transposed()
+        } else {
+            Grid::dense(k, n)
+        };
+        let side = |g: &Grid, stride| Operand::new(g, stride).unwrap();
+        let c = Grid::dense(m, n);
+        self.product(
+            [
+                (raw(a), side(&ga, m * k)),
+                (raw(b), side(&gb.transposed(), k * n)),
+            ],
+            Operand::new(&c, 0).unwrap(),
+            [batch, m, k, n],
+        )
+    }
+
+    fn matmul_grid(&self, a: &Buf, ga: &Grid, b: &Buf, gb: &Grid, out: &Grid, len: usize) -> Buf {
+        let (m, k, n) = (ga.height(), ga.width(), gb.width());
+        assert!(
+            gb.height() == k && out.height() == m && out.width() == n,
+            "matmul grids {ga:?}, {gb:?} and {out:?}"
+        );
+        match (
+            Operand::new(ga, 0),
+            Operand::new(&gb.transposed(), 0),
+            Operand::new(out, 0),
+        ) {
+            (Some(sa), Some(sb), Some(so)) if out.offset == 0 && m * n == len => {
+                self.product([(raw(a), sa), (raw(b), sb)], so, [1, m, k, n])
+            }
+            // More than three separate axes, or a result with gaps: the general way.
+            _ => {
+                let operand = |buf: &Buf, g: &Grid| {
+                    let dense = self.gather(buf, &g.view());
+                    Grid::dense(g.height(), g.width());
+                    dense
+                };
+                let c = self.matmul_grid(
+                    &operand(a, ga),
+                    &Grid::dense(m, k),
+                    &operand(b, gb),
+                    &Grid::dense(k, n),
+                    &Grid::dense(m, n),
+                    m * n,
+                );
+                self.scatter(&c, &out.view(), len)
+            }
         }
     }
 
