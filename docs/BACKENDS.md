@@ -144,6 +144,32 @@ let y = s.run(&[x])?;
 - **OpenVINO en CPU** calcula en `bf16` si el procesador lo tiene (Zen 5 sí): error de 0,2 en resnet18. forja le pide `f32`. En NPU y GPU usa su precisión por defecto.
 - **Sin probar en hardware:** QNN solo en el emulador x86 (calcula en `f32`; el chip, en `fp16`) y OpenVINO solo con su plugin de CPU. La NPU de AMD sigue haciendo solo productos: para grafos enteros hacen falta programas del AI Engine para cada operación.
 
+### Modelos ONNX en CPU y GPU
+
+El importador (`src/graph/onnx.rs`) lee todos los operadores que importa `burn-onnx` y algunos más. Cada operador está en `src/graph/ops/`, compuesto con las operaciones de forja, y los que ejecutan subgrafos o secuencias en `src/graph/control.rs`.
+
+- **Subgrafos:** `If`, `Loop`, `Scan` y `SequenceMap` leen valores de fuera como entradas del nodo. Un `If` con condición constante se sustituye por su rama. Lo que depende de los datos (el número de cajas de un detector) no tiene forma fija y se resuelve al ejecutar.
+- **Enteros:** los que se conocen en el host se calculan ahí, exactos en 64 bits: formas, índices y contadores no esperan a la GPU. En el dispositivo van en `i32`.
+- **Secuencias y opcionales** como entrada o salida: `Session::run_items`.
+- **Aleatorios:** misma distribución que onnxruntime, no los mismos números. Con `seed` se repiten.
+
+| Modelo (model zoo) | Contiene | Error máximo en CPU | Valores hasta |
+|---|---|---|---|
+| ssd_mobilenet_v1_12 | 1 `Loop` con el supresor de cajas dentro | 3,4e-6 | 1 (75 en las clases, exactas) |
+| tiny-yolov3-11 | supresión de cajas | 5,3e-4 | 903 |
+| FasterRCNN-12 | 2426 nodos, `RoiAlign`, `NonMaxSuppression` | 1,2e-4 | 796 |
+| MaskRCNN-12 | 3337 nodos | 1,2e-4 | 727 |
+| bertsquad-12 | transformer | 1,3e-5 | 9 |
+| gpt2-10 | transformer | 9,2e-5 | 238 |
+| emotion-ferplus-8, shufflenet-v2-12, super-resolution-10 | convoluciones | 1,1e-5 | 14 |
+| mobilenetv2-12-qdq | 8 bits | 0 | 15 |
+
+La referencia es onnxruntime 1.32 sin optimizar el grafo, con una foto de COCO (`scripts/onnx_zoo_tests.py`). En esa foto tiny-yolov3 no pasa el umbral con ninguna caja, así que ahí la supresión se prueba vacía. `mobilenetv2-12-int8` no se importa: usa `com.microsoft.QLinearAdd`.
+
+**Por qué no se genera código, como `burn-onnx`.** Un modelo generado se puede leer, editar y entrenar, y sirve sin `std`. Pero hay que compilar un crate por modelo, y no iría más rápido: el intérprete gasta 0,43 µs por nodo, 0,3 ms de los 1200 o más de CPU que cuesta BERT. Con el intérprete el modelo se elige al ejecutar, que es lo que necesitan los productos. Lo que se pierde es entrenar el modelo importado, y para eso basta con que `Session` admita gradientes ([PENDIENTE.md](PENDIENTE.md)).
+
+**Precisión en Vulkan y OpenCL.** Estos modelos destaparon tres fallos de los sombreadores: `powf` daba NaN con bases negativas (GPT-2 entero salía NaN), `log` perdía cifras cerca de 1 y la división no redondeaba al más cercano, lo que movía los empates al cuantizar. OpenCL tenía el último. `tests/behavior.rs` los comprueba en todos los dispositivos.
+
 ### Google Coral (Edge TPU)
 
 **Nunca se ha ejecutado en un Coral, ni ha pasado por el compilador de Google.** Está implementado y comprobado hasta donde se puede sin ellos.
@@ -271,9 +297,11 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `tests/data/torch_ops.safetensors` | `python scripts/gen_ops_fixtures.py`, con PyTorch |
 | `tests/data/torch_tensor.safetensors` | `python scripts/gen_tensor_fixtures.py`, con PyTorch |
 | `tests/data/graph_ops.onnx` y `graph_ops/` | `python scripts/gen_graph_fixtures.py`, con `onnx` y `onnxruntime` |
+| `tests/data/graph_control.onnx` y `graph_control/` | `python scripts/gen_control_fixtures.py`, con `onnx` y `onnxruntime` |
+| `tests/data/graph_extra.onnx`, `graph_extra/` y `graph_random.onnx` | `python scripts/gen_extra_fixtures.py`, con `onnx` y `onnxruntime` |
 | `tests/data/fake_edgetpu_compiler.sh` | Escrito a mano: sustituye a `edgetpu_compiler` en los tests |
 | `tests/data/mnist-12/` | Copiado de `mnist-12` del [model zoo de ONNX](https://github.com/onnx/models), con su `test_data_set_0` |
-| `docs/ONNX.md` | `python scripts/onnx_node_tests.py DIR` (con `onnx`) y `cargo run --release --example onnx_ops -- DIR --report docs/ONNX.md` |
+| `docs/ONNX.md` | `python scripts/onnx_node_tests.py DIR` (con `onnx`, `ml_dtypes` y `pillow`) y `cargo run --release --example onnx_ops -- DIR --report docs/ONNX.md` |
 
 Un test falla si `kernels.c` cambia y el PTX no. Lo mismo con `backend/blocks.rs` y `blocks.ptx`.
 

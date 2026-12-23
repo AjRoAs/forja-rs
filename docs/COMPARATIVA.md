@@ -47,7 +47,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Precisión mixta | 🟡 copia maestra en `f32`, estado del optimizador en `bf16`/`f16` y escalado dinámico de la pérdida (`LossScaler`); sin *autocast* (el tipo de cada capa lo fija el modelo) y sin estado cuantizado | ✅ AMP | 🟡 copia maestra y estado en otro tipo, también cuantizado; sin escalado de la pérdida |
 | Recalcular activaciones (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
 | LoRA | ✅ en `Linear`, también sobre pesos cuantizados (QLoRA) | ✅ con PEFT | ✅ LoRA y QLoRA, a todo el modelo o por grupos de parámetros |
-| Importar ONNX | 🟡 modelos enteros en cualquier dispositivo, con 77 operadores; sin subgrafos, y los tipos de 64 bits calculan en 32 | ❌ solo exporta | ✅ |
+| Importar ONNX | ✅ modelos enteros en cualquier dispositivo, con subgrafos, secuencias y funciones del archivo; todos los operadores que importa Burn. Sin cadenas de texto; los tipos de 64 bits calculan en 32 y el modelo importado no se entrena | ❌ solo exporta | ✅ generando código Rust; el modelo se puede entrenar |
 | safetensors | ✅ | ✅ con su librería | ✅ |
 | GGUF | ✅ lee y escribe | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |
 | Cargar `.pt` | ✅ zip, *legacy* y TAR, sin ejecutar código; tensores leídos cuando se piden | ✅ | ✅ |
@@ -84,29 +84,22 @@ Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/to
 
 ## Operadores de ONNX
 
-Los tests oficiales de operadores de ONNX 1.24.0: 2228, de 206 operadores. La lista completa está en [ONNX.md](ONNX.md).
+Los tests oficiales de operadores de ONNX 1.24.0: 2228, de 206 operadores. Cada uno es un modelo pequeño, y desde este cambio los lee el **importador** (`forja::graph`): antes `examples/onnx_ops` calculaba cada operador por su cuenta y el importador solo tenía 77. La lista completa está en [ONNX.md](ONNX.md).
 
-| | Antes (6562e44) | f4580d6 | df30c41 | Con los tipos nuevos |
-|---|---|---|---|---|
-| Todos los tests | 794 (35,6 %) | 1623 (72,8 %) | 1705 (76,5 %) | **1868 (83,8 %)** |
-| Los que se pueden guardar en safetensors | 794 de 1942 (40,9 %) | 1623 de 1942 (83,6 %) | 1705 de 1942 (87,8 %) | **1868 de 2102 (88,9 %)** |
-| Operadores de la fase 2 (57) | 94 de 739 (12,7 %) | 630 de 739 (85,3 %) | 710 de 739 (96,1 %) | **710 de 739 (96,1 %)** |
-| Operadores con todos sus tests en verde | 60 de 206 | 133 de 206 | 145 de 206 | 148 de 206 |
+| | 6562e44 | f4580d6 | df30c41 | Tipos nuevos | Con el importador |
+|---|---|---|---|---|---|
+| Todos los tests | 794 (35,6 %) | 1623 (72,8 %) | 1705 (76,5 %) | 1868 (83,8 %) | **2158 (96,9 %)** |
+| Operadores con todos sus tests en verde | 60 de 206 | 133 de 206 | 145 de 206 | 148 de 206 | **191 de 206** |
 
-Se recuperan 160 casos antes descartados por tipo y tres de `QuantizeLinear` (int16, uint16 y simétrica por bloques). `CastLike` pasa 112/112, `QuantizeLinear` 13/13 y `DequantizeLinear` 14/14.
+Los 70 que fallan en CPU:
 
-Los 360 que fallan:
-
-- **126 no se pueden guardar** para forja: cadenas, secuencias, subgrafos (`If`, `Loop`, `Scan`, y las versiones `_expanded` de `AffineGrid` y `LogCumSumExp`) y `float8e8m0` (4).
-- **17 son de otros dominios:** `ai.onnx.ml` y los de entrenamiento.
-- **178 son de operadores que faltan,** ninguno de la fase 2: operaciones de bits (53), `LinearAttention` (25), `GroupedMatMul` (18), productos de enteros y `QLinear*` (12), `Pack` y `Unpack` (12), `NonMaxSuppression` (11), `DynamicQuantizeLinear` y `DequantizePacked` (9), `ImageDecoder` (9), opcionales (8), `TfIdfVectorizer` (7), `Bernoulli` y `RandomUniformLike` (6), `Acos`, `Asin` y `Atan` (6) y `Det` (2).
-- **39 fallan al ejecutarse:**
-  - **Precisión (7):** al repetir los grafos con `onnx.reference.ReferenceEvaluator` y sus tolerancias originales, pasar de `float32` a `float64` recupera solo `log1p` cerca de -1. Los seis `LogSoftmax` expandidos siguen fallando: `1 + 8,5e-18` redondea a 1 incluso en doble precisión. Requieren cambiar el algoritmo, no solo el tipo.
-  - **Otros problemas numéricos o aleatorios (18):** 12 `LogSoftmax` expandidos en `float16` y `float32`, 2 `DFT` inversas que esperan el ruido de redondeo de la referencia y 4 `Dropout` en entrenamiento.
-  - **Redondeo de `bf16` (11):** `Attention` difiere de la referencia en el último bit.
-  - **Por hacer (3):** `Gemm` vacío en su versión `_expanded` (2) y `AveragePool` con `ceil_mode` y `count_include_pad` a la vez, donde la referencia de ONNX no coincide con PyTorch (1).
-
-`scripts/onnx_node_tests.py` guardaba los escalares como listas de un elemento (`np.ascontiguousarray` les añade un eje); ya no, y pasa `test_einsum_scalar`.
+- **26 usan cadenas de texto,** que forja no tiene: `StringConcat`, `StringSplit`, `StringNormalizer`, `RegexFullMatch`, `LabelEncoder` y dos de `Equal`. Burn tampoco importa los cuatro primeros.
+- **12 son `LogSoftmax` desarrollado en operaciones sueltas,** en `f32` y `f64`: `1 + 8,5e-18` redondea a 1 incluso en doble precisión. El operador `LogSoftmax` sí pasa.
+- **11 son de `Attention` en `bf16` y `f16`:** forja calcula en `f32` y la referencia redondea en cada paso, así que difieren en el último bit.
+- **9 son de `ImageDecoder`** (JPEG, PNG, WebP...): exige descodificadores que el núcleo no va a llevar.
+- **6 necesitan 64 bits o enteros sin signo de 32:** `BitCast`, `BitShift` y `Pack` con valores que no caben en `i32`, y `Log1p` en `f64` cerca de -1.
+- **4 son de `float8e8m0`,** un tipo que forja no tiene.
+- **2 son `DFT` inversas** que esperan el ruido de redondeo de la referencia (`1,9e-7` donde el valor exacto es 0).
 
 La precisión importa: `log_softmax` y `logsumexp` dejan fuera de la suma el término del máximo y usan `ln_1p`, así que `log_softmax([0, -18, -20])` da `-1,7e-8` como en `float64`; PyTorch en `f32` da 0.
 
@@ -215,6 +208,23 @@ Mediana de 20 ejecuciones con una imagen, en milisegundos; mejor de dos rondas a
 
 - **Pasar el grafo entero a OpenVINO no cuesta casi nada:** forja queda a menos de un 40 % de OpenVINO directo, y por delante de onnxruntime.
 - **El intérprete de forja en CPU pierde** de 2 a 11 veces frente a onnxruntime. Va nodo a nodo y no fusiona activaciones con la convolución.
+
+Otros modelos del model zoo, en tiempo de CPU del proceso con un hilo (en milisegundos), que la carga de la máquina altera menos que el tiempo real: entre 45 y 85 durante la medida. Dos rondas; con diferencias de hasta un 50 % entre ellas, son aproximados.
+
+| Modelo | forja | onnxruntime | Veces |
+|---|---|---|---|
+| BERT-SQuAD (256 tokens) | 1217-1781 | 923-933 | 1,3-1,9 |
+| super-resolution | 187-226 | 156-177 | 1,2-1,3 |
+| emotion-ferplus | 62-64 | 29-32 | 2,0-2,1 |
+| shufflenet-v2 | 26 | 10-12 | 2,2-2,6 |
+| tiny-yolov3 | 183-263 | 88-104 | 1,8-3,0 |
+| SSD-MobileNet v1 (con `Loop`) | 128-177 | 66-73 | 1,8-2,7 |
+| FasterRCNN (una ronda) | 6679 | 3065 | 2,2 |
+| MaskRCNN (una ronda) | 7274 | 3958 | 1,8 |
+| mobilenetv2 en 8 bits (`QuantizeLinear`) | 256-287 | **9** | **28-32** |
+
+- **Los modelos ya cuantizados son el punto débil:** onnxruntime los calcula en enteros de 8 bits; forja pasa cada tensor a `f32`, multiplica y vuelve a cuantizar.
+- **El intérprete no es el freno:** 0,43 µs por nodo, operación incluida (5000 nodos de un elemento). En BERT son 0,3 ms.
 
 ### Pesos cuantizados, contra ggml
 

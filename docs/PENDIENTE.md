@@ -37,8 +37,8 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - `Q8_0` y `Q4_0` en CPU con pocas filas: ggml va hasta 2 veces más rápido.
    - Productos `int8` dentro de las NPU. Hoy la de AMD recibe los pesos `bf16` tal cual; los cuantizados se pasan antes a `f32`.
    - Convolución, atención y demás operaciones con pesos cuantizados sin pasarlos a `f32`.
-   - **Calcular en 64 bits** (opción B de la tarjeta de tipos). `F64`, `I64` y `U64` se guardan enteros pero se calculan en `f32`/`i32`; un entero que no cabe satura, con aviso al crear el tensor. Al repetir los 7 casos candidatos con la referencia ONNX en `float64`, solo mejora `log1p` cerca de -1. Los 6 `LogSoftmax` expandidos necesitan una suma estable. Los 5 casos con enteros fuera del rango de `i32` fallan por operador. Exige duplicar las operaciones de `cpu.rs` y dar dos palabras por elemento a `gather`, `scatter` y `select`.
-   - Productos con pesos `float8`/`float4` sin ensancharlos (hoy `matmul_t` los pasa a `f32`), y `float8e8m0` (las 4 pruebas de `Cast` que quedan sin guardar).
+   - **Calcular en 64 bits** (opción B de la tarjeta de tipos). `F64`, `I64` y `U64` se guardan enteros pero se calculan en `f32`/`i32`; un entero que no cabe satura, con aviso al crear el tensor. De los tests de ONNX lo necesitan 6 ([lista](COMPARATIVA.md#operadores-de-onnx)). Exige duplicar las operaciones de `cpu.rs` y dar dos palabras por elemento a `gather`, `scatter` y `select`.
+   - Productos con pesos `float8`/`float4` sin ensancharlos (hoy `matmul_t` los pasa a `f32`), y el tipo `float8e8m0` (4 pruebas de `Cast`).
 4. **Grafos enteros, lo que falta** (ver [BACKENDS.md](BACKENDS.md#modelos-enteros-en-la-npu)):
    - **NPU de AMD:** sigue haciendo solo productos. Un grafo entero necesita programas del AI Engine (mlir-aie) para convolución, activaciones y pooling, y encadenarlos sin pasar por la memoria del host.
    - **Core ML:** no recibe grafos; habría que generar un `mlprogram` entero en lugar de un producto suelto.
@@ -46,8 +46,11 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Modelos de lenguaje:** `Gather` de embeddings, `Where`, máscaras y la caché KV se quedan en la CPU; un transformer entero aún no va de una pieza a la NPU.
    - **Formas variables:** cada forma de entrada es otro grafo especializado y otra compilación.
    - **Velocidad:** el intérprete de forja va nodo a nodo, de 2 a 11 veces por detrás de onnxruntime en CPU ([COMPARATIVA.md](COMPARATIVA.md#modelos-onnx-enteros-contra-onnxruntime)); faltan fusiones como convolución + activación.
+   - **Modelos ONNX en 8 bits:** se leen y dan el resultado de onnxruntime, pero unas 30 veces más despacio en CPU: faltan productos y convoluciones en enteros que sustituyan a `DequantizeLinear` → operación → `QuantizeLinear`. Los operadores de `com.microsoft` (`QLinearAdd` y otros, que escribe el cuantizador de onnxruntime en su formato antiguo) no se importan.
+   - **Entrenar un modelo importado:** `Session` ejecuta sin gradientes y los pesos son constantes. En Burn el modelo generado es un módulo normal.
+   - **Subgrafos en las NPU:** `If`, `Loop` y `Scan` se ejecutan nodo a nodo; solo se compila lo que queda fuera de ellos y tiene forma conocida.
 5. **Integración continua** en Windows, macOS y Linux ARM64.
-6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). La fase 2 está completa; de ONNX faltan sobre todo operaciones de bits, cuantizadas y de otras fases.
+6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). La fase 2 está completa; de ONNX faltan las cadenas de texto, `ImageDecoder` y lo que exige 64 bits.
 7. **Velocidad de las operaciones de la fase 2** ([tiempos](COMPARATIVA.md#operaciones-de-la-fase-2-en-modelos-de-voz)). La convolución por canales, la normalización y la STFT ya tienen camino rápido en CPU. Quedan: el LSTM en GPU, 30 veces más lento que PyTorch porque cada paso lanza una docena de núcleos; GroupNorm, 6 a 9 veces; la STFT, `O(n²)` por trama, 4 veces; la convolución con grupos o dilatación, que copia sus ventanas, y `topk`, `sort` y los índices, que pasan por la CPU. Los núcleos de `normalize`, `depthwise` y `lstm_cell` solo existen en CPU.
 8. **Entrenar a escala, lo que falta** (la fase 7 está hecha):
    - **Varias GPU sin pasar por la CPU.** `DataParallel` baja los gradientes a la CPU y los sube a la primera GPU en cada paso, y luego copia los pesos a las demás. Falta copiar entre GPU directamente (CUDA peer-to-peer, NCCL o RCCL, todos cargados en tiempo de ejecución) y solapar el intercambio con el paso siguiente. Con la RTX 5060 Ti y la Radeon 880M de esta máquina no compensa: MNIST pasa de 0,5 s por época en la NVIDIA sola a 2-3 s con las dos, porque la integrada es 7 veces más lenta; repartir 3 a 1 deja 2,0 s. Hace falta una máquina con dos GPU parecidas para medir la ganancia de verdad.
@@ -57,7 +60,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **LoRA** solo en `Linear`: falta en convoluciones y embeddings, y el dropout propio del adaptador (`lora_dropout` de PEFT). Los adaptadores se guardan con `io::save_params(lora_params(...))`, con los nombres de PEFT dentro de cada capa, pero sin su `adapter_config.json`.
 9. **Aceleradores externos, lo que falta** (Google Coral está implementado sin probar: [BACKENDS.md](BACKENDS.md#google-coral-edge-tpu)):
    - Pasar un modelo por `edgetpu_compiler` y ver qué operaciones deja en la CPU. No necesita el chip.
-   - Leer modelos ONNX ya cuantizados (`QuantizeLinear`, `QLinearConv`): hoy forja cuantiza a partir del modelo en `f32`.
+   - Pasar a Coral modelos ONNX ya cuantizados con sus propias escalas: hoy forja los ejecuta, pero para TensorFlow Lite cuantiza a partir del modelo en `f32`.
    - Calibrar descartando valores extremos: ahora usa el mínimo y el máximo vistos.
    - Hailo: solo se detecta. Su compilador es cerrado y pide registro.
 10. **Navegador, lo que falta:**
