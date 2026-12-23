@@ -17,7 +17,7 @@ fn at(dev: &Device) -> Tensor {
 }
 
 /// `torch.arange(20) * 3 % 7 < 3` as `[4, 5]`.
-fn mask(dev: &Device) -> Tensor {
+pub fn mask(dev: &Device) -> Tensor {
     Tensor::from_i32(
         (0..20).map(|i| (i * 3 % 7 < 3) as i32).collect(),
         &[4, 5],

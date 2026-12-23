@@ -17,7 +17,7 @@ Diciembre de 2026: PyTorch 2.16.0 y Burn 0.23.0-pre.4. forja es mucho más peque
 | Vulkan | ✅ | 🟡 solo inferencia, con ExecuTorch | ✅ |
 | OpenCL | ✅ | ❌ | ❌ |
 | GPU Intel | 🟡 sin probar | ✅ XPU | ✅ Vulkan |
-| Navegador (WebGPU) | ✅ Chrome y Firefox en Linux; algunas operaciones, solo en CPU | 🟡 experimental, con ExecuTorch | ✅ |
+| Navegador (WebGPU) | ✅ Chrome y Firefox en Linux | 🟡 experimental, con ExecuTorch | ✅ |
 | Navegador (WebGL 2) | ✅ inferencia; probado en Linux | ❌ | ❌ solo WebGPU, o CPU en WebAssembly |
 | NPU AMD | ✅ solo productos de matrices | ❌ | ❌ |
 | NPU Intel | 🟡 sin probar; modelos ONNX enteros con OpenVINO | 🟡 solo inferencia, con ExecuTorch | ❌ |
@@ -71,7 +71,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Pooling | ✅ máximo (con índices), medio y Lp, de 1D a 3D; `MaxUnpool` y `RoiAlign` | ✅ | ✅ |
 | Normalización | ✅ Layer, Batch, Group, Instance, RMS y Lp | ✅ | ✅ |
 | Interpolación | ✅ vecino, lineal, cúbica y Lanczos, con antialias; `grid_sample` y `affine_grid` | ✅ | 🟡 sin antialias |
-| Índices, orden y máscaras | 🟡 `gather`, `scatter`, `topk`, `sort`, `median`, `where`, `unique`, `nonzero`, `gather_nd`, `mask_select`, cortes con paso (`s![1..3, ..;2]`). En `take_axis` (y `Embedding::lookup`) los índices no salen del dispositivo; en el resto pasan por la CPU | ✅ | 🟡 sin `unique` |
+| Índices, orden y máscaras | ✅ `gather`, `scatter`, `topk`, `sort`, `median`, `where`, `unique`, `nonzero`, `gather_nd`, `mask_select`, cortes con paso (`s![1..3, ..;2]`). Los índices no salen del dispositivo; `unique` y las máscaras leen en la CPU cuántos elementos hay | ✅ | 🟡 sin `unique` |
 | Matemáticas | ✅ trigonométricas, hiperbólicas y sus inversas, `fmod`, `remainder`, operaciones de bits y potencias enteras exactas, `cummax`, `var`, `cov` | ✅ | ✅ |
 | Atención y transformer | ✅ atención con GQA, máscaras, RoPE y caché KV; en una pasada sin máscara explícita ni gradientes | ✅ | ✅ |
 | Recurrentes | ✅ LSTM (también con mirillas), GRU y RNN | ✅ | ✅ |
@@ -121,6 +121,30 @@ conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada.
 **PyTorch gana en casi todo.** En CUDA va 1,3 veces por delante en productos de matrices, 1,4 en conv2d y 2,7 en softmax. forja gana en CPU en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Los tiempos de Burn no se han medido.
 
 En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`.
+
+### Índices, orden y muestreo en CUDA
+
+Antes pasaban por la CPU; ahora se quedan en la GPU. Milisegundos en la RTX 5060 Ti, mediana de 3 rondas alternadas (forja antes, forja y PyTorch 2.16), con otros procesos cargando la CPU.
+
+| Operación | forja antes | forja | PyTorch |
+|---|---|---|---|
+| `topk` 40 de 151936 | 95 | 0,48 | **0,12** |
+| `topk` 300 de 27300 | 15 | 0,23 | **0,11** |
+| `sort` de 1048576 | 747 | 3,3 | **0,18** |
+| `sort` de 1000 filas de 1000 | 204 | 0,62 | **0,13** |
+| `take_along_axis` 1024x1024 | 17 | 0,16 | **0,03** |
+| `take_along_axis` 64x10 | 0,027 | 0,069 | **0,020** |
+| `scatter_along_axis` 1024x1024 | 20 | 0,24 | **0,05** |
+| la misma, sumando | 21 | 1,4 | **0,06** |
+| `scatter_reduce` con máximo, 1024x1024 | 358 | 1,4 | **0,09** |
+| `take_along_axis` 1024x1024 con gradiente | 19 | 1,4 | **0,30** |
+| `take_axis` 2048 filas de 50000x512 con gradiente | 0,52 | **0,45** | 0,68 |
+| `grid_sample` 2x32x128x128 | 2,2 | 0,67 | **0,06** |
+| la misma con gradientes | 3,2 | 1,4 | **0,62** |
+| `max_unpool` 8x64x32x32 a 64x64 | 7,3 | 1,7 | **0,05** |
+
+- **PyTorch gana en todas menos una.** forja ordena por mezclas, una pasada por cada potencia de dos. Para combinar filas repetidas ordena primero los índices, y así el resultado no depende del reparto entre hilos.
+- **Con muy pocos índices, forja es ahora más lenta que antes** (fila de 64x10): calcular las posiciones en la GPU son varias pasadas.
 
 ### Operaciones de la fase 2 en modelos de voz
 

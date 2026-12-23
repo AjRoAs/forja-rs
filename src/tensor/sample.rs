@@ -1,10 +1,10 @@
 //! Sampling at fractional positions: `grid_sample`, `affine_grid`, deformable convolution and
 //! RoiAlign.
 //!
-//! Positions are read on the host to pick the neighbours of every sample, as indices are elsewhere
-//! (one download). The interpolation weights are computed on the device from the positions, so
-//! gradients reach both the input and the positions. All neighbours of all samples are gathered
-//! in one [`Tensor::select`] and weighted in one product.
+//! The neighbours of every sample and their interpolation weights are computed on the device from
+//! the positions, so nothing is read and gradients reach both the input and the positions. All
+//! neighbours of all samples are gathered at once and weighted in one product. RoiAlign is the
+//! exception: how many samples it takes depends on the size of the boxes, so it reads them.
 
 use super::conv::per_axis;
 use super::*;
@@ -58,11 +58,14 @@ impl RoiAlign {
     }
 }
 
-/// The neighbours of the samples along one axis: per tap, the index of every sample (`None` reads
-/// 0) and its weight (`None` is 1).
+/// The neighbours of the samples along one axis, each `[taps, points]`.
 struct Taps {
-    idx: Vec<Vec<Option<usize>>>,
-    weight: Vec<Option<Tensor>>,
+    /// The element of the axis to read, `I32` and always one that exists.
+    idx: Tensor,
+    /// Whether it counts, or else it reads 0.
+    inside: Tensor,
+    /// `None` is 1.
+    weight: Option<Tensor>,
 }
 
 /// Cubic convolution weights of the taps at -1, 0, 1 and 2 for a fraction `t`, as PyTorch's
@@ -82,53 +85,39 @@ fn cubic_weights(t: &Tensor) -> [Tensor; 4] {
 }
 
 /// Taps along one axis of `size` elements for positions `pos` (`[points]`, in elements).
-/// `fix` maps a tap index to the element it reads, or `None` for zero.
-fn taps(
-    pos: &Tensor,
-    size: usize,
-    mode: GridMode,
-    fix: &dyn Fn(i64, usize) -> Option<usize>,
-) -> Taps {
-    let values = pos.to_vec_f64();
-    let base: Vec<f64> = values
-        .iter()
-        .map(|&v| match mode {
-            GridMode::Nearest => v.round_ties_even(),
-            _ => v.floor(),
-        })
-        .collect();
-    let idx = |k: i64| -> Vec<Option<usize>> {
-        base.iter()
-            .map(|&b| {
-                if b.is_finite() && b.abs() < 1e15 {
-                    fix(b as i64 + k, size)
-                } else {
-                    None
-                }
-            })
-            .collect()
+/// `fix` maps the numbers of the elements to those it reads instead.
+fn taps(pos: &Tensor, size: usize, mode: GridMode, fix: impl Fn(&Tensor) -> Tensor) -> Taps {
+    let points = pos.len();
+    let from = pos.detach();
+    let finite = from.is_finite();
+    let base = match mode {
+        GridMode::Nearest => from.round(),
+        _ => from.floor(),
+    }
+    .keep(&finite);
+    let (first, count) = match mode {
+        GridMode::Nearest => (0, 1),
+        GridMode::Linear => (0, 2),
+        GridMode::Cubic => (-1, 4),
     };
-    if mode == GridMode::Nearest {
-        return Taps {
-            idx: vec![idx(0)],
-            weight: vec![None],
+    let offsets = Tensor::arange(first, first + count as i32, 1, pos.device());
+    let offsets = offsets.to_dtype(DType::F32).reshape(&[count, 1]);
+    let at = fix(&(&base.reshape(&[1, points]) + &offsets));
+    let last = size as f32 - 1.0;
+    let row = |t: &Tensor| t.reshape(&[1, points]);
+    let weight = || {
+        let t = pos - &base;
+        let each = match mode {
+            GridMode::Nearest => return None,
+            GridMode::Linear => vec![row(&(&(&t * -1.0) + 1.0)), row(&t)],
+            GridMode::Cubic => cubic_weights(&t).iter().map(row).collect(),
         };
-    }
-    let finite: Vec<f64> = base
-        .iter()
-        .map(|&b| if b.is_finite() { b } else { 0.0 })
-        .collect();
-    let t = pos - &pos.constants(&finite, pos.shape());
-    if mode == GridMode::Linear {
-        let w0 = &(&t * -1.0) + 1.0;
-        return Taps {
-            idx: vec![idx(0), idx(1)],
-            weight: vec![Some(w0), Some(t)],
-        };
-    }
+        Some(Tensor::cat(&each.iter().collect::<Vec<_>>(), 0))
+    };
     Taps {
-        idx: (-1..3).map(idx).collect(),
-        weight: cubic_weights(&t).into_iter().map(Some).collect(),
+        inside: &(&at.ge(0.0) & &at.le(last)) & &row(&finite),
+        idx: at.clamp(0.0, last).to_dtype(DType::I32),
+        weight: weight(),
     }
 }
 
@@ -136,64 +125,36 @@ fn taps(
 /// the last one fastest), summed with their weights: `[n, c, p]`.
 fn gather_taps(x: &Tensor, axes: &[Taps], size: &[usize]) -> Tensor {
     let (n, c, l) = (x.shape()[0], x.shape()[1], x.shape()[2]);
-    let points = axes[0].idx[0].len();
+    let points = axes[0].idx.shape()[1];
     let p = points / n.max(1);
     let st = strides(size);
-    let counts: Vec<usize> = axes.iter().map(|a| a.idx.len()).collect();
-    let combos: usize = counts.iter().product();
-    let mut rows = Vec::with_capacity(combos * points);
-    let mut keep = Vec::with_capacity(combos * points);
-    let mut weights: Vec<Tensor> = Vec::new();
-    let mut weighted = false;
-    for combo in 0..combos {
-        // Mixed radix: the tap of every axis, the last axis fastest.
-        let mut rest = combo;
-        let mut tap = vec![0; axes.len()];
-        for d in (0..axes.len()).rev() {
-            tap[d] = rest % counts[d];
-            rest /= counts[d];
-        }
-        for i in 0..points {
-            let mut flat = Some(0);
-            for (d, a) in axes.iter().enumerate() {
-                flat = flat.zip(a.idx[tap[d]][i]).map(|(f, k)| f + k * st[d]);
-            }
-            rows.push(((i / p) * l + flat.unwrap_or(0)) as u32);
-            keep.push(flat.is_some() as i32);
-        }
-        let w = axes.iter().enumerate().fold(None::<Tensor>, |acc, (d, a)| {
-            match (acc, &a.weight[tap[d]]) {
-                (Some(acc), Some(w)) => Some(&acc * w),
-                (acc, w) => acc.or(w.clone()),
-            }
-        });
-        weighted |= w.is_some();
-        weights.push(
-            w.unwrap_or_else(|| Tensor::ones(&[points], x.device()))
-                .reshape(&[1, points]),
-        );
-    }
-    let keep = Tensor::from_i32(keep, &[combos, points, 1], x.device());
-    let w = if weighted {
-        let refs: Vec<&Tensor> = weights.iter().collect();
-        Tensor::cat(&refs, 0)
-            .reshape(&[combos, points, 1])
-            .keep(&keep)
-    } else {
-        keep.to_dtype(x.dtype())
+    // Every combination of a tap per axis: an axis for each, and one for the points.
+    let spread = |d: usize, t: &Tensor| {
+        let mut shape = vec![1; axes.len() + 1];
+        shape[d] = t.shape()[0];
+        shape[axes.len()] = points;
+        t.reshape(&shape)
     };
+    let image: Vec<i32> = (0..points).map(|i| i32::try_from(i / p * l).unwrap()).collect();
+    let mut rows = Tensor::from_i32(image, &[points], x.device());
+    let mut weights = Tensor::ones(&[], x.device());
+    for (d, a) in axes.iter().enumerate() {
+        rows = &rows + &spread(d, &(&a.idx * &a.idx.int(st[d])));
+        let w = match &a.weight {
+            Some(w) => w.keep(&a.inside),
+            None => a.inside.to_dtype(x.dtype()),
+        };
+        weights = &weights * &spread(d, &w);
+    }
+    let combos = rows.len() / points.max(1);
     let rows_of_x = x.permute(&[0, 2, 1]).reshape(&[n * l, c]);
-    let picked = rows_of_x.select(&rows).reshape(&[combos, points, c]);
-    (&picked * &w)
+    let picked = rows_of_x.pick(&rows.into()).reshape(&[combos, points, c]);
+    (&picked * &weights.reshape(&[combos, points, 1]))
         .sum_axis(0)
         .reshape(&[n, p, c])
         .permute(&[0, 2, 1])
 }
 
-/// `0 <= i < size`.
-fn inside(i: i64, size: usize) -> Option<usize> {
-    (0..size as i64).contains(&i).then_some(i as usize)
-}
 
 /// Bounds of the reflection of a coordinate: `(min, span)`, as PyTorch's `reflect_coordinates`.
 fn reflection_bounds(size: usize, align_corners: bool) -> (f32, f32) {
@@ -219,29 +180,6 @@ fn reflect(pos: &Tensor, size: usize, align_corners: bool) -> Tensor {
     Tensor::where_(&even, &(&extra + min), &back).clamp(0.0, size as f32 - 1.0)
 }
 
-/// The element a cubic tap at `i` reads under `padding`.
-fn pad_index(i: i64, size: usize, padding: GridPadding, align_corners: bool) -> Option<usize> {
-    let last = size as f32 - 1.0;
-    match padding {
-        GridPadding::Zeros => inside(i, size),
-        GridPadding::Border => Some(i.clamp(0, size as i64 - 1) as usize),
-        GridPadding::Reflection => {
-            let (min, span) = reflection_bounds(size, align_corners);
-            if span <= 0.0 {
-                return Some(0);
-            }
-            let a = (i as f32 - min).abs();
-            let flips = (a / span).floor();
-            let extra = a - flips * span;
-            let v = if flips as i64 % 2 == 0 {
-                extra + min
-            } else {
-                span - extra + min
-            };
-            Some(v.clamp(0.0, last) as usize)
-        }
-    }
-}
 
 impl Tensor {
     /// Values of `[n, c, *size]` at the positions of `grid` `[n, *out, r]`, as
@@ -280,8 +218,10 @@ impl Tensor {
                 };
                 if mode == GridMode::Cubic {
                     // Cubic pads every tap, not the position.
-                    return taps(&pos, size[d], mode, &|i, s| {
-                        pad_index(i, s, padding, align_corners)
+                    return taps(&pos, size[d], mode, |at| match padding {
+                        GridPadding::Zeros => at.clone(),
+                        GridPadding::Border => at.clamp(0.0, s - 1.0),
+                        GridPadding::Reflection => reflect(at, size[d], align_corners),
                     });
                 }
                 let pos = match padding {
@@ -289,7 +229,7 @@ impl Tensor {
                     GridPadding::Border => pos.clamp(0.0, s - 1.0),
                     GridPadding::Reflection => reflect(&pos, size[d], align_corners),
                 };
-                taps(&pos, size[d], mode, &inside)
+                taps(&pos, size[d], mode, Tensor::clone)
             })
             .collect();
         let l: usize = size.iter().product();
@@ -413,8 +353,8 @@ impl Tensor {
         let ys = (&part(0) + &base_y).reshape(&[points]);
         let xs = (&part(1) + &base_x).reshape(&[points]);
         let axes = [
-            taps(&ys, h, GridMode::Linear, &inside),
-            taps(&xs, w, GridMode::Linear, &inside),
+            taps(&ys, h, GridMode::Linear, Tensor::clone),
+            taps(&xs, w, GridMode::Linear, Tensor::clone),
         ];
         let cg = c / og;
         let x = self.to_dtype(lane).reshape(&[n * og, cg, h * w]);
@@ -437,21 +377,36 @@ impl Tensor {
     /// RoiAlign of `[n, c, h, w]`: for every box `[x1, y1, x2, y2]` of `boxes` `[r, 4]` and its
     /// image `batch[i]`, the box cut into `output` bins, each the average of bilinear samples on
     /// a regular grid. Returns `[r, c, oh, ow]`, with gradients for the input (not the boxes), as
-    /// torchvision's `roi_align`; [`RoiAlign::max`] gives ONNX's max mode.
+    /// torchvision's `roi_align`; [`RoiAlign::max`] gives ONNX's max mode. The boxes are read on the
+    /// host, and may be there already.
     pub fn roi_align(&self, boxes: &Tensor, batch: &[usize], o: &RoiAlign) -> Tensor {
+        self.check_rois(boxes, batch);
+        self.roi_align_at(&boxes.to_vec(), batch, o)
+    }
+    /// [`Tensor::roi_align`] for browsers, as [`Tensor::to_vec_async`].
+    pub fn roi_align_async(
+        &self,
+        boxes: &Tensor,
+        batch: &[usize],
+        o: &RoiAlign,
+    ) -> impl Future<Output = Tensor> + Send + use<> {
+        self.check_rois(boxes, batch);
+        let (x, boxes, batch, o) = (self.clone(), boxes.to_vec_async(), batch.to_vec(), *o);
+        async move { x.roi_align_at(&boxes.await, &batch, &o) }
+    }
+    fn check_rois(&self, boxes: &Tensor, batch: &[usize]) {
         assert!(self.rank() == 4, "roi_align of {:?}", self.shape());
-        let (c, h, w) = (self.shape()[1], self.shape()[2], self.shape()[3]);
-        let rois = boxes.shape()[0];
         assert!(
-            boxes.shape() == [rois, 4]
-                && batch.len() == rois
-                && batch.iter().all(|&b| b < self.shape()[0]),
+            boxes.shape() == [batch.len(), 4] && batch.iter().all(|&b| b < self.shape()[0]),
             "roi_align boxes {:?} for images {batch:?} of {:?}",
             boxes.shape(),
             self.shape()
         );
+    }
+    fn roi_align_at(&self, coords: &[f32], batch: &[usize], o: &RoiAlign) -> Tensor {
+        let (c, h, w) = (self.shape()[1], self.shape()[2], self.shape()[3]);
+        let rois = batch.len();
         let (ph, pw) = o.output;
-        let coords = boxes.to_vec();
         let bins = rois * ph * pw;
         // Per bin, its neighbours: (row of the input, weight); a sample has 4.
         let mut per_bin: Vec<Vec<(usize, f32)>> = Vec::with_capacity(bins);

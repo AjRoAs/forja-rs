@@ -21,6 +21,8 @@ mod logic;
 mod math;
 #[path = "tensor/norm.rs"]
 mod norm;
+#[path = "tensor/positions.rs"]
+mod positions;
 #[path = "tensor/quantize.rs"]
 mod quantize;
 #[path = "tensor/read.rs"]
@@ -51,6 +53,7 @@ pub use read::{PrintOptions, Tolerance, set_print_options};
 pub use resize::{Coordinates, Interpolation, Nearest, Resize};
 pub use sample::{GridMode, GridPadding, RoiAlign};
 pub use slice::{PadMode, Slice};
+use positions::Index;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -515,6 +518,19 @@ impl Tensor {
     /// use it, and `IQ1_S`, `IQ2_XXS` and `IQ2_XS` panic without one: with so few bits the result
     /// would be useless. Other formats do not take one.
     pub fn quantize(&self, dtype: DType, importance: Option<&[f32]>) -> Tensor {
+        self.quantize_values(&self.to_vec(), dtype, importance)
+    }
+    /// [`Tensor::quantize`] for browsers, as [`Tensor::to_vec_async`].
+    pub fn quantize_async(
+        &self,
+        dtype: DType,
+        importance: Option<&[f32]>,
+    ) -> impl Future<Output = Tensor> + Send + use<> {
+        let (x, values) = (self.detach(), self.to_vec_async());
+        let importance = importance.map(<[f32]>::to_vec);
+        async move { x.quantize_values(&values.await, dtype, importance.as_deref()) }
+    }
+    fn quantize_values(&self, values: &[f32], dtype: DType, importance: Option<&[f32]>) -> Tensor {
         assert!(dtype.is_quantized(), "{dtype:?} is not a quantized type");
         let shape = self.shape();
         check_blocks(shape, dtype);
@@ -530,7 +546,7 @@ impl Tensor {
                 "importances are finite and not negative"
             );
         }
-        let bytes = quant::quantize(dtype, &self.to_vec(), importance);
+        let bytes = quant::quantize(dtype, values, importance);
         Tensor::from_bytes(&bytes, shape, dtype, self.device())
     }
 
@@ -1013,7 +1029,7 @@ impl Tensor {
             for (&n, &s) in window.sizes.iter().zip(&window.strides) {
                 pos = pos.iter().flat_map(|&p| (0..n).map(move |i| p + (i * s) as u32)).collect();
             }
-            g.reshape(&[g.len(), 1]).select_add_rows(&pos, x.len()).reshape(x.shape())
+            g.reshape(&[g.len(), 1]).sum_rows(&pos[..].into(), x.len()).reshape(x.shape())
         })
     }
 
@@ -1336,8 +1352,7 @@ impl Tensor {
             "row index out of range for {:?}",
             self.shape()
         );
-        let idx = idx.to_vec();
-        self.pick_rows(idx.len(), |_, _| None, move || idx.clone())
+        self.pick(&idx.into())
     }
 
     /// Sliding windows of `[n, c, h, w]` as `[n, lh, lw, c, kh, kw]`.

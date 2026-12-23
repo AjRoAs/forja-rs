@@ -2,10 +2,11 @@
 //! the CPU and on every GPU. Fixtures come from scripts/gen_tensor_fixtures.py.
 #![cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 
-use forja::nn::Embedding;
+use forja::nn::{Embedding, Param};
+use forja::optim::{clip_grad_norm, clip_grad_norm_async};
 use forja::{
-    DType, Device, PadMode, PrintOptions, Rng, ScatterReduce, Slice, Status, Tensor, Tolerance, io,
-    s,
+    DType, Device, GridMode, GridPadding, PadMode, PrintOptions, Rng, RoiAlign, ScatterReduce,
+    Slice, Status, Tensor, Tolerance, io, s,
 };
 use std::collections::BTreeMap;
 #[cfg(target_arch = "wasm32")]
@@ -773,4 +774,301 @@ fn values_are_printed() {
         "{table}"
     );
     forja::set_print_options(PrintOptions::default());
+}
+
+/// Sorting by merges and grouping on a GPU take a number of passes that depends on the length, so
+/// lengths go around powers of two, with many ties to tell a stable order from another.
+#[test]
+fn sorting_matches_the_host_at_size() {
+    for dev in devices() {
+        let mut rng = Rng::new(21);
+        for (lines, n) in [
+            (1, 1),
+            (3, 2),
+            (5, 7),
+            (2, 64),
+            (7, 65),
+            (1, 1000),
+            (3, 4097),
+        ] {
+            let special = [
+                0.0,
+                -0.0,
+                f32::NAN,
+                -f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                1e-40,
+            ];
+            let values: Vec<f32> = (0..lines * n)
+                .map(|_| match rng.below(20) {
+                    k if k < special.len() => special[k],
+                    _ => (rng.normal() * 8.0).round() / 4.0,
+                })
+                .collect();
+            let x = Tensor::from_vec(values.clone(), &[lines, n], &dev);
+            for descending in [false, true] {
+                let mut want = Vec::new();
+                for line in values.chunks(n) {
+                    let mut order: Vec<usize> = (0..n).collect();
+                    order.sort_by(|&a, &b| {
+                        let (a, b) = (line[a], line[b]);
+                        let c = a.partial_cmp(&b).unwrap_or(a.is_nan().cmp(&b.is_nan()));
+                        if descending { c.reverse() } else { c }
+                    });
+                    want.extend(order.iter().map(|&i| i as i32));
+                }
+                let what = format!("{lines} lines of {n}, descending {descending}, on {dev:?}");
+                assert_eq!(x.sort(1, descending).1.to_vec_i32(), want, "{what}");
+                let (_, turned) = x.transpose(0, 1).sort(0, descending);
+                assert_eq!(
+                    turned.transpose(0, 1).to_vec_i32(),
+                    want,
+                    "{what}, first axis"
+                );
+            }
+        }
+    }
+}
+
+/// Against loops: the PyTorch cases have few positions and hardly any repeat.
+#[test]
+fn scattering_matches_loops_at_size() {
+    use ScatterReduce::*;
+    let types = |d: &Device| {
+        [DType::F32, DType::F64]
+            .into_iter()
+            .filter(|&t| d.computes(t))
+            .collect::<Vec<_>>()
+    };
+    for (dev, ty) in devices()
+        .iter()
+        .flat_map(|d| types(d).into_iter().map(move |t| (d.clone(), t)))
+    {
+        let mut rng = Rng::new(22);
+        for (rows, count) in [(1, 300), (900, 700), (65, 3000), (5000, 10)] {
+            let to: Vec<i32> = (0..count).map(|_| rng.below(rows) as i32).collect();
+            let mut some = |n: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|_| [-1.5, -1.0, 0.0, 0.5, 1.0, 1.25][rng.below(6)])
+                    .collect()
+            };
+            let (xs, ss, ws) = (some(rows), some(count), some(rows));
+            // Counted from the end, some of them.
+            let signed = to.iter().enumerate();
+            let signed = signed.map(|(i, &r)| if i % 3 == 0 { r - rows as i32 } else { r });
+            let idx = Tensor::from_i32(signed.collect(), &[count], &dev);
+            for op in [
+                None,
+                Some(Sum),
+                Some(Mean),
+                Some(Max),
+                Some(Min),
+                Some(Prod),
+            ] {
+                for include in [true, false] {
+                    // Without an operation, or with a sum from `scatter_along_axis`, it takes part.
+                    if op.is_none() && !include {
+                        continue;
+                    }
+                    let x = Tensor::from_vec(xs.clone(), &[rows], &dev)
+                        .to_dtype(ty)
+                        .requires_grad();
+                    let s = Tensor::from_vec(ss.clone(), &[count], &dev)
+                        .to_dtype(ty)
+                        .requires_grad();
+                    let y = match op {
+                        None => x.scatter_along_axis(0, &idx, &s, false),
+                        Some(op) => x.scatter_reduce(0, &idx, &s, op, include),
+                    };
+                    let w = Tensor::from_vec(ws.clone(), &[rows], &dev);
+                    let grads = (&y * &w).sum().backward();
+                    let (mut want, mut gx, mut gs) = (xs.clone(), ws.clone(), vec![0.0; count]);
+                    for row in 0..rows {
+                        let from: Vec<usize> =
+                            (0..count).filter(|&i| to[i] as usize == row).collect();
+                        if from.is_empty() {
+                            continue;
+                        }
+                        // The values that take part, the one of the row first.
+                        let own = (op.is_some() && include) as usize;
+                        let mut v = vec![xs[row] as f64; own];
+                        v.extend(from.iter().map(|&i| ss[i] as f64));
+                        let n = v.len();
+                        let extreme = |best: f64| {
+                            let ties = v.iter().filter(|&&e| e == best).count() as f64;
+                            let share = v.iter().map(|&e| (e == best) as u8 as f64 / ties);
+                            (best, share.collect::<Vec<f64>>())
+                        };
+                        let (value, slopes) = match op {
+                            None => (
+                                v[n - 1],
+                                (0..n).map(|i| (i + 1 == n) as u8 as f64).collect(),
+                            ),
+                            Some(Sum) => (v.iter().sum(), vec![1.0; n]),
+                            Some(Mean) => {
+                                (v.iter().sum::<f64>() / n as f64, vec![1.0 / n as f64; n])
+                            }
+                            Some(Max) => extreme(v.iter().copied().fold(f64::MIN, f64::max)),
+                            Some(Min) => extreme(v.iter().copied().fold(f64::MAX, f64::min)),
+                            Some(Prod) => {
+                                let but = |i: usize| -> f64 {
+                                    (0..n).filter(|&j| j != i).map(|j| v[j]).product()
+                                };
+                                (v.iter().product(), (0..n).map(but).collect())
+                            }
+                        };
+                        want[row] = value as f32;
+                        gx[row] = if own == 1 {
+                            slopes[0] as f32 * ws[row]
+                        } else {
+                            0.0
+                        };
+                        for (&i, slope) in from.iter().zip(&slopes[own..]) {
+                            gs[i] = *slope as f32 * ws[row];
+                        }
+                    }
+                    let what = format!("{op:?} of {count} {ty:?} into {rows}, own {include}");
+                    assert_eq!(y.dtype(), ty, "{what}");
+                    let check = |part: &str, got: &Tensor, want: &[f32]| {
+                        let want = Tensor::from_vec(want.to_vec(), got.shape(), &Device::cpu());
+                        close(
+                            &format!("{what}: {part}"),
+                            &got.to_dtype(DType::F32),
+                            &want,
+                            1e-5,
+                        );
+                    };
+                    check("values", &y, &want);
+                    check("gradient of the target", grads.get(&x).unwrap(), &gx);
+                    check("gradient of the source", grads.get(&s).unwrap(), &gs);
+                }
+            }
+        }
+    }
+}
+
+/// Rows wider than one element, repeated, with the indices on the device or on the host.
+#[test]
+fn picked_rows_add_up_in_the_gradient() {
+    for dev in devices() {
+        let mut rng = Rng::new(23);
+        let table = Tensor::randn(&[50, 9], &mut rng, &dev).requires_grad();
+        let idx: Vec<u32> = (0..400).map(|_| rng.below(50) as u32).collect();
+        let on_device = Tensor::from_i32(idx.iter().map(|&i| i as i32).collect(), &[400], &dev);
+        let w = Tensor::randn(&[400, 9], &mut rng, &dev);
+        let grad = |y: &Tensor| (y * &w).sum().backward().get(&table).unwrap().clone();
+        let (host, device) = (table.select(&idx), table.take_axis(0, &on_device));
+        same("rows", &device, &host);
+        same("gradient", &grad(&device), &grad(&host));
+    }
+}
+
+/// A sample at NaN or infinity reads 0 and leaves the others alone.
+#[test]
+fn grids_ignore_positions_that_are_not_finite() {
+    for dev in devices() {
+        let x = Tensor::randn(&[1, 2, 5, 6], &mut Rng::new(24), &dev);
+        let bad = [
+            f32::NAN,
+            0.1,
+            0.2,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            0.3,
+            -0.4,
+        ];
+        let grid = Tensor::from_vec(bad.to_vec(), &[1, 1, 4, 2], &dev);
+        for mode in [GridMode::Nearest, GridMode::Linear, GridMode::Cubic] {
+            let y = x.grid_sample(&grid, mode, GridPadding::Zeros, false);
+            let alone = x.grid_sample(&grid.narrow(2, 3, 1), mode, GridPadding::Zeros, false);
+            same("the finite one", &y.narrow(3, 3, 1), &alone);
+            assert_eq!(y.narrow(3, 0, 3).to_vec(), [0.0; 6], "{mode:?} on {dev:?}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))] // Tests cannot block on a future there.
+#[test]
+fn asynchronous_operations_match() {
+    for dev in devices() {
+        let mut rng = Rng::new(25);
+        let x = (&Tensor::randn(&[4, 32], &mut rng, &dev) * 2.0).round();
+        let image = Tensor::randn(&[2, 3, 9, 8], &mut rng, &dev);
+        let boxes = Tensor::from_vec(vec![0.5, 1.0, 6.0, 7.5, 2.0, 0.0, 3.0, 8.0], &[2, 4], &dev);
+        let o = RoiAlign::new((2, 3));
+        pollster::block_on(async {
+            for axis in [None, Some(1)] {
+                let (got, want) = (x.unique_async(true, axis).await, x.unique(true, axis));
+                same("unique", &got.values, &want.values);
+                same("inverse", &got.inverse, &want.inverse);
+                same("counts", &got.counts, &want.counts);
+            }
+            let long = Tensor::from_i64(vec![1 << 40, -1, (1 << 40) - 1, -1], &[4], &dev);
+            let inverse = long.unique_async(true, None).await.inverse;
+            assert_eq!(inverse.to_vec_i32(), [2, 0, 1, 0], "{dev:?}");
+            let got = x.quantize_async(DType::Q8_0, None).await;
+            assert_eq!(
+                got.to_bytes(),
+                x.to_dtype(DType::Q8_0).to_bytes(),
+                "{dev:?}"
+            );
+            let got = image.roi_align_async(&boxes, &[1, 0], &o).await;
+            same("roi_align", &got, &image.roi_align(&boxes, &[1, 0], &o));
+            // Boxes that are on the host already.
+            let boxes = boxes.to_device(&Device::cpu());
+            same("host boxes", &got, &image.roi_align(&boxes, &[1, 0], &o));
+
+            let p = Param::new(&x);
+            let params = [("p".to_string(), p.clone())];
+            for max_norm in [0.5, 1e6] {
+                let grads = || (&p.get().square() * 0.5).sum().backward();
+                let (mut a, mut b) = (grads(), grads());
+                let norm = clip_grad_norm_async(&params, &mut a, max_norm).await;
+                assert_eq!(norm, clip_grad_norm(&params, &mut b, max_norm), "{dev:?}");
+                let want = x.square().sum().item().sqrt();
+                assert!(
+                    (norm - want).abs() < 1e-5 * want,
+                    "{norm}, not {want}, on {dev:?}"
+                );
+                let got = a.get(&p.get()).unwrap();
+                same("clipped", got, b.get(&p.get()).unwrap());
+                close("scale", got, &(&x * (max_norm / want).min(1.0)), 1e-5);
+            }
+        });
+    }
+}
+
+/// Values that differ only beyond what 32-bit floats or integers hold.
+#[test]
+fn wide_integers_sort_by_all_their_bits() {
+    for dev in devices() {
+        let unsigned: [u32; 5] = [u32::MAX, 5, 1 << 31, u32::MAX - 1, (1 << 31) - 1];
+        let u = Tensor::from_bytes(bytemuck::cast_slice(&unsigned), &[5], DType::U32, &dev);
+        let long = Tensor::from_i64(
+            vec![1 << 40, -1, (1 << 40) - 1, i64::MIN, 1 << 40],
+            &[5],
+            &dev,
+        );
+        for (x, up, down) in [
+            (&u, [1, 4, 2, 3, 0], [0, 3, 2, 4, 1]),
+            (&long, [3, 1, 2, 0, 4], [0, 4, 2, 1, 3]),
+        ] {
+            assert_eq!(
+                x.sort(0, false).1.to_vec_i32(),
+                up,
+                "{:?} on {dev:?}",
+                x.dtype()
+            );
+            assert_eq!(
+                x.sort(0, true).1.to_vec_i32(),
+                down,
+                "{:?} on {dev:?}",
+                x.dtype()
+            );
+        }
+        assert_eq!(u.unique(true, None).inverse.to_vec_i32(), [4, 0, 2, 3, 1]);
+        assert_eq!(long.unique(true, None).counts.to_vec_i32(), [1, 1, 1, 2]);
+    }
 }

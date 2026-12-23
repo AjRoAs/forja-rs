@@ -134,8 +134,11 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn select_indexed(&self, a: &Buf, idx: &Buf, count: usize, width: usize) -> Option<Buf> {
         Cpu.select_indexed(a, idx, count, width)
     }
-    fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
-        Cpu.select_add(a, idx, rows, width)
+    fn select_reduce(&self, op: Reduce, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
+        Cpu.select_reduce(op, a, idx, rows, width)
+    }
+    fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
+        Cpu.argsort(keys, lines, n)
     }
     fn fold(&self, a: &Buf, f: Fold) -> Buf {
         Cpu.fold(a, f)

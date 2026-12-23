@@ -9,7 +9,6 @@ impl Tensor {
     ///
     /// The indices stay on the device. Out of range, they panic where the values are in host
     /// memory; a GPU takes the nearest entry instead, since checking would mean waiting for it.
-    /// The gradient reads them.
     pub fn take_axis(&self, axis: isize, idx: &Tensor) -> Tensor {
         self.same_device(idx);
         let d = self.axis(axis);
@@ -19,21 +18,7 @@ impl Tensor {
         if shape.contains(&0) {
             return Tensor::zeros(&shape, self.device()).to_dtype(self.result());
         }
-        assert!(rows > 0, "take_axis on an empty axis of {:?}", self.shape());
-        let last = rows as i32 - 1;
-        let idx = match self.device().0.host(&idx.0.buf) {
-            Some(words) => {
-                let bad = words[..idx.len()].iter().find(|&&w| w as usize >= rows);
-                assert!(
-                    bad.is_none(),
-                    "index {} out of range for axis {d} of {:?}",
-                    *bad.unwrap() as i32,
-                    self.shape()
-                );
-                idx
-            }
-            None => idx.maximum(0).minimum(last),
-        };
+        let idx = idx.in_range(&[rows], || format!("axis {d} of {:?}", self.shape()));
         let idx = if outer == 1 {
             idx
         } else {
@@ -42,89 +27,8 @@ impl Tensor {
             (&starts.reshape(&[outer, 1]) + &idx).reshape(&[outer * idx.len()])
         };
         self.reshape(&[outer * rows, inner])
-            .select_at(&idx)
+            .pick(&idx.into())
             .reshape(&shape)
-    }
-
-    /// [`Tensor::select`] with the indices in an `I32` tensor of the same device, all in range.
-    fn select_at(&self, idx: &Tensor) -> Tensor {
-        let from = idx.clone();
-        let pick = |x: &Tensor, words| {
-            x.device()
-                .0
-                .select_indexed(&x.0.buf, &idx.0.buf, idx.len(), words)
-        };
-        self.pick_rows(idx.len(), pick, move || {
-            bytemuck::cast_vec(from.to_vec_i32())
-        })
-    }
-
-    /// Rows of a matrix that `pick` copies, given the words of a row. `idx` tells which, for the
-    /// gradient and for backends that cannot `pick`.
-    pub(super) fn pick_rows(
-        &self,
-        count: usize,
-        pick: impl FnOnce(&Tensor, usize) -> Option<Buf>,
-        idx: impl Fn() -> Vec<u32> + Send + Sync + 'static,
-    ) -> Tensor {
-        // Rows made of whole words are copied as they are stored, so that looking up a few does not
-        // widen the whole table.
-        let (rows, width) = (self.shape()[0], self.shape()[1]);
-        let dtype = self.dtype();
-        let whole = match dtype.bits() {
-            Some(bits) => (width * bits).is_multiple_of(32),
-            None => dtype.bytes(width).is_multiple_of(4),
-        };
-        if !whole {
-            return self.as_words(|x| x.pick_rows(count, pick, idx));
-        }
-        let words = dtype.words(width);
-        let buf =
-            pick(self, words).unwrap_or_else(|| self.device().0.select(&self.0.buf, &idx(), words));
-        let y = Tensor::typed_op(buf, vec![count, width], dtype, &[self], move |_, _, g| {
-            vec![Some(g.select_add_rows(&idx(), rows))]
-        });
-        if dtype.is_quantized() {
-            y.to_dtype(DType::F32)
-        } else {
-            y
-        }
-    }
-
-    /// Row `i` of `src` combined with row `idx[i]` of a matrix: written over it if `op` is `None`.
-    /// Where rows repeat, the last one written stays.
-    pub(super) fn put_rows(&self, idx: &[u32], src: &Tensor, op: Option<ScatterReduce>) -> Tensor {
-        let (rows, width) = (self.shape()[0], self.shape()[1]);
-        assert_eq!(
-            src.shape(),
-            [idx.len(), width],
-            "values for {} rows of {:?}",
-            idx.len(),
-            self.shape()
-        );
-        assert!(
-            idx.iter().all(|&i| (i as usize) < rows),
-            "row index out of range for {:?}",
-            self.shape()
-        );
-        match op {
-            None => {
-                // Every row is picked from one side or the other, so values move without arithmetic.
-                let mut from: Vec<u32> = (0..rows as u32).collect();
-                idx.iter()
-                    .enumerate()
-                    .for_each(|(i, &r)| from[r as usize] = (rows + i) as u32);
-                Tensor::cat(&[self, src], 0).select(&from)
-            }
-            Some(ScatterReduce::Sum) => self + &src.select_add_rows(idx, rows),
-            Some(op) => {
-                let pos: Vec<u32> = idx
-                    .iter()
-                    .flat_map(|&r| (0..width as u32).map(move |w| r * width as u32 + w))
-                    .collect();
-                self.put_reduce(&pos, src, op, true)
-            }
-        }
     }
 
     /// `values`, shaped as [`Tensor::index_select`] would return them, written at the entries `idx`
@@ -158,7 +62,7 @@ impl Tensor {
             .collect();
         let src = values.reshape(&[all.len(), inner]);
         self.reshape(&[outer * rows, inner])
-            .put_rows(&all, &src, op)
+            .put_rows(&all[..].into(), &src, op)
             .reshape(self.shape())
     }
 
@@ -166,43 +70,35 @@ impl Tensor {
 
     /// For an index `[.., k]` into the first `k` axes: which row of `[rows, width]` each entry is,
     /// with that shape. Negative indices count from the end.
-    fn nd_rows(&self, idx: &Tensor) -> (Vec<u32>, [usize; 2]) {
+    fn nd_rows(&self, idx: &Tensor) -> (Index, [usize; 2]) {
         let k = *idx
             .shape()
             .last()
             .expect("the index has an axis for the coordinates");
         assert!(k <= self.rank(), "{k} coordinates for {:?}", self.shape());
         let sizes = &self.shape()[..k];
-        let st = strides(sizes);
-        let row = |at: &[i32]| {
-            let one = |((&i, &n), &s): ((&i32, &usize), &usize)| {
-                let p = if i < 0 { i as i64 + n as i64 } else { i as i64 };
-                assert!(
-                    (0..n as i64).contains(&p),
-                    "index {at:?} out of range for {:?}",
-                    self.shape()
-                );
-                p as u32 * s as u32
-            };
-            at.iter().zip(sizes).zip(&st).map(one).sum()
-        };
         let count = numel(&idx.shape()[..idx.rank() - 1]);
-        // Without coordinates every entry is the whole tensor.
-        let rows = if k == 0 {
-            vec![0; count]
-        } else {
-            idx.to_vec_i32().chunks(k).map(row).collect()
-        };
-        (rows, [numel(sizes), numel(&self.shape()[k..])])
+        let flat = [numel(sizes), numel(&self.shape()[k..])];
+        if k * count == 0 {
+            // Without coordinates every entry is the whole tensor.
+            return (vec![0; count][..].into(), flat);
+        }
+        let idx = idx.to_device(self.device()).to_dtype(DType::I32);
+        let idx = idx.counted_from_end(sizes, || {
+            format!("the first {k} axes of {:?}", self.shape())
+        });
+        let st = strides(sizes).iter().map(|&s| s as i32).collect();
+        let rows = (&idx * &Tensor::from_i32(st, &[k], self.device())).sum_axis(-1);
+        (rows.into(), flat)
     }
     /// The parts of the tensor at the coordinates along the last axis of `idx`, which cover its
-    /// first axes: ONNX `GatherND`. `idx` of `[.., k]` gives `[.., shape[k..]]`, and is read on the
-    /// host.
+    /// first axes: ONNX `GatherND`. `idx` of `[.., k]` gives `[.., shape[k..]]`. Coordinates out of
+    /// range do as in [`Tensor::take_axis`].
     pub fn gather_nd(&self, idx: &Tensor) -> Tensor {
         let (rows, flat) = self.nd_rows(idx);
         let k = idx.shape()[idx.rank() - 1];
         let shape = [&idx.shape()[..idx.rank() - 1], &self.shape()[k..]].concat();
-        self.reshape(&flat).select(&rows).reshape(&shape)
+        self.reshape(&flat).pick(&rows).reshape(&shape)
     }
     /// `values`, shaped as [`Tensor::gather_nd`] would return them, written there or combined by
     /// `op`: ONNX `ScatterND`. Where positions repeat without `op`, the last one written stays.

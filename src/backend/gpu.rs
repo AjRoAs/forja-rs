@@ -1690,27 +1690,106 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         ))
     }
 
-    fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
-        let len = rows * width;
+    fn select_reduce(&self, op: Reduce, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
+        self.reduce_groups(op, a, &self.upload(group_rows(idx, rows)), rows, width)
+    }
+
+    fn group(&self, idx: &Buf, count: usize, rows: usize) -> Option<Buf> {
+        let order = self.argsort(idx, 1, count)?;
+        let len = rows + 1 + count;
         let size = grid(len);
-        let (mut table, order) = group_rows(idx, rows);
-        table.extend(order);
-        let tb = self.upload(table);
         let source = || {
             elementwise(
-                "f32",
-                &[("a", "f32"), ("t", "u32")],
-                "let row = i / p[2]; let col = i % p[2];\nvar acc = 0.0;\n\
-                 for (var j = t[row]; j < t[row + 1u]; j++) { acc += a[t[p[3] + 1u + j] * p[2] + col]; }\no[i] = acc;",
+                "u32",
+                &[("order", "u32"), ("idx", "u32")],
+                "let rows = p[2];\nif (i > rows) { o[i] = order[i - rows - 1u]; return; }\n\
+                 // The first in order whose row is not below `i`.\n\
+                 var lo = 0u; var hi = p[3];\n\
+                 while (lo < hi) { let m = (lo + hi) / 2u; if (idx[order[m]] < i) { lo = m + 1u; } else { hi = m; } }\n\
+                 o[i] = lo;",
             )
+        };
+        let params = vec![size[0] * GROUP as u32, len as u32, rows as u32, count as u32];
+        Some(self.run("group", source, &[raw(&order), raw(idx)], params, len, size))
+    }
+
+    fn reduce_groups(&self, op: Reduce, a: &Buf, groups: &Buf, rows: usize, width: usize) -> Buf {
+        let len = rows * width;
+        let size = grid(len);
+        let step = match op {
+            Reduce::Sum => "acc + v",
+            Reduce::Prod => "acc * v",
+            Reduce::Max => "mx(acc, v)",
+            Reduce::Min => "mn(acc, v)",
+        };
+        let source = || {
+            let body = format!(
+                "let row = i / p[2]; let col = i % p[2];\nvar acc = bitcast<f32>(p[4]);\n\
+                 for (var j = t[row]; j < t[row + 1u]; j++) {{\n\
+                 let v = a[t[p[3] + 1u + j] * p[2] + col]; acc = {step};\n}}\no[i] = acc;"
+            );
+            elementwise("f32", &[("a", "f32"), ("t", "u32")], &body) + NAN_FN
         };
         let params = vec![
             size[0] * GROUP as u32,
             len as u32,
             width as u32,
             rows as u32,
+            op.identity().to_bits(),
         ];
-        self.run("select_add", source, &[raw(a), raw(&tb)], params, len, size)
+        self.run(&format!("groups_{op:?}"), source, &[raw(a), raw(groups)], params, len, size)
+    }
+
+    fn last_writer(&self, idx: &Buf, count: usize, rows: usize) -> Option<Buf> {
+        let size = grid(rows);
+        let params = vec![size[0] * GROUP as u32, rows as u32];
+        let out = self.run("iota", || elementwise("u32", &[], "o[i] = i;"), &[], params, rows, size);
+        // `rows + i` is above every number already there, and the last one is the largest.
+        let size = grid(count);
+        let source = || elementwise("atomic<u32>", &[("idx", "u32")], "atomicMax(&o[idx[i]], p[2] + i);");
+        let params = vec![size[0] * GROUP as u32, count as u32, rows as u32];
+        self.run_into("last_writer", source, raw(&out), &[raw(idx)], params, size);
+        Some(out)
+    }
+
+    /// Merges sorted runs, twice as long after each pass. Every invocation finds the element that
+    /// lands on its position by bisection.
+    fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
+        let len = lines * n;
+        let size = grid(len);
+        let source = || {
+            elementwise(
+                "u32",
+                &[("a", "u32"), ("keys", "i32")],
+                "let n = p[2]; let w = p[3];\nlet line = i / n * n; let at = i - line;\n\
+                 let start = at - at % (2u * w); let mid = min(start + w, n); let end = min(mid + w, n);\n\
+                 let d = at - start; let na = mid - start; let nb = end - mid;\n\
+                 // How many of the first `d` come from the first run.\n\
+                 var lo = d - min(d, nb); var hi = min(d, na);\n\
+                 while (lo < hi) {\n\
+                 let m = (lo + hi) / 2u;\n\
+                 if (key(line, start + m) <= key(line, mid + d - 1u - m)) { lo = m + 1u; } else { hi = m; }\n}\n\
+                 let x = start + lo; let y = mid + d - lo;\n\
+                 if (lo < na && (d - lo >= nb || key(line, x) <= key(line, y))) { o[i] = item(line, x); }\n\
+                 else { o[i] = item(line, y); }",
+            ) + "
+fn item(line: u32, at: u32) -> u32 {
+    // Before the first pass every element is in its place.
+    if (p[3] == 1u) { return at; }
+    return a[line + at];
+}
+fn key(line: u32, at: u32) -> i32 { return keys[line + item(line, at)]; }
+"
+        };
+        let mut order: Option<Buf> = None;
+        let mut width = 1;
+        while width < n || order.is_none() {
+            let params = vec![size[0] * GROUP as u32, len as u32, n as u32, width as u32];
+            let from = raw(order.as_ref().unwrap_or(keys));
+            order = Some(self.run("merge", source, &[from, raw(keys)], params, len, size));
+            width *= 2;
+        }
+        order
     }
 
     /// A workgroup per row, whose invocations find the maximum and the sum together.

@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 49] = [
+const KERNELS: [&str; 53] = [
     "unary",
     "binary",
     "reduce",
@@ -24,7 +24,7 @@ const KERNELS: [&str; 49] = [
     "scatter",
     "clear",
     "select_rows",
-    "select_add",
+    "reduce_groups",
     "fold",
     "matmul44",
     "matmul48",
@@ -66,6 +66,10 @@ const KERNELS: [&str; 49] = [
     "attend_f32",
     "attend_f16",
     "softmax_scores",
+    "group_rows",
+    "iota",
+    "last_writer",
+    "merge",
 ];
 const UNARY: usize = 0;
 const BINARY: usize = 1;
@@ -74,7 +78,7 @@ const GATHER: usize = 3;
 const SCATTER: usize = 4;
 const CLEAR: usize = 5;
 const SELECT: usize = 6;
-const SELECT_ADD: usize = 7;
+const REDUCE_GROUPS: usize = 7;
 const FOLD: usize = 8;
 /// The first of the four tile sizes of the product: 4 or 8 values per work item down, then across.
 const MATMUL: usize = 9;
@@ -94,6 +98,10 @@ const ATTEND: usize = 46;
 const SOFTMAX_SCORES: usize = 48;
 /// Queries per head from which attention goes through matrix products.
 const MANY_QUERIES: usize = 8;
+const GROUP_ROWS: usize = 49;
+const IOTA: usize = 50;
+const LAST_WRITER: usize = 51;
+const MERGE: usize = 52;
 /// Idle bytes kept for reuse.
 const POOL_BYTES: usize = 512 << 20;
 /// Groups a product should have at least; fewer leave much of a large GPU idle.
@@ -672,16 +680,40 @@ impl Backend for Native {
         Some(self.run(SELECT, &[raw(a), raw(idx)], params([len, width]), len))
     }
 
-    fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
-        let (mut table, order) = group_rows(idx, rows);
-        table.extend(order);
-        let table = self.host(&table);
-        self.run(
-            SELECT_ADD,
-            &[raw(a), table.mem],
-            params([rows * width, width, rows]),
-            rows * width,
-        )
+    fn select_reduce(&self, op: Reduce, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
+        self.reduce_groups(op, a, &self.upload(group_rows(idx, rows)), rows, width)
+    }
+
+    fn group(&self, idx: &Buf, count: usize, rows: usize) -> Option<Buf> {
+        let order = self.argsort(idx, 1, count)?;
+        let len = rows + 1 + count;
+        Some(self.run(GROUP_ROWS, &[raw(&order), raw(idx)], params([len, rows, count]), len))
+    }
+
+    fn reduce_groups(&self, op: Reduce, a: &Buf, groups: &Buf, rows: usize, width: usize) -> Buf {
+        let len = rows * width;
+        let p = params([len, width, rows, op as usize, op.identity().to_bits() as usize]);
+        self.run(REDUCE_GROUPS, &[raw(a), raw(groups)], p, len)
+    }
+
+    fn last_writer(&self, idx: &Buf, count: usize, rows: usize) -> Option<Buf> {
+        let out = self.run(IOTA, &[], params([rows]), rows);
+        let groups = count.div_ceil(self.0.driver.group());
+        self.launch(LAST_WRITER, &[raw(&out), raw(idx)], params([count, rows]), groups);
+        Some(out)
+    }
+
+    /// Merges sorted runs, twice as long after each pass.
+    fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
+        let len = lines * n;
+        let mut order: Option<Buf> = None;
+        let mut width = 1;
+        while width < n || order.is_none() {
+            let from = raw(order.as_ref().unwrap_or(keys));
+            order = Some(self.run(MERGE, &[from, raw(keys)], params([len, n, width]), len));
+            width *= 2;
+        }
+        order
     }
 
     fn custom(&self, k: &Kernel, inputs: &[&Buf], values: &[u32], out_words: usize) -> Option<Buf> {

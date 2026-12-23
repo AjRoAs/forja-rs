@@ -1,7 +1,7 @@
 //! Selecting, reordering and sorting by index.
 //!
-//! Indices are read on the host, as with [`Tensor::select`]: an index tensor on a GPU costs one
-//! download. Values move on the device and keep their gradients.
+//! Index tensors stay on the device, values move there, and gradients are kept. Only `unique` reads:
+//! how much it returns depends on the values.
 
 use super::*;
 
@@ -71,43 +71,44 @@ impl Tensor {
     }
 
     /// Flat positions in `self` of the elements `idx` picks along `axis`, as `torch.gather`.
-    fn positions_along(&self, axis: usize, idx: &[i64], shape: &[usize]) -> Vec<u32> {
-        assert_eq!(shape.len(), self.rank(), "index of rank {} for {:?}", shape.len(), self.shape());
-        let st = strides(self.shape());
-        let ist = strides(shape);
-        let n = self.shape()[axis] as i64;
-        idx.iter()
-            .enumerate()
-            .map(|(i, &k)| {
-                let k = if k < 0 { k + n } else { k };
-                assert!((0..n).contains(&k), "index {k} out of range for axis {axis} of {:?}", self.shape());
-                let mut pos = 0;
-                for d in 0..shape.len() {
-                    let at = i / ist[d] % shape[d];
-                    pos += if d == axis { k as usize } else { at } * st[d];
-                }
-                pos as u32
-            })
-            .collect()
+    fn positions_along(&self, axis: usize, idx: &Tensor) -> Index {
+        let (shape, from) = (idx.shape(), self.shape());
+        let fits = |d: usize| d == axis || shape[d] <= from[d];
+        assert!(
+            shape.len() == from.len() && (0..shape.len()).all(fits),
+            "indices {shape:?} along axis {axis} of {from:?}"
+        );
+        let idx = idx.to_device(self.device()).to_dtype(DType::I32);
+        if idx.is_empty() {
+            return idx.into();
+        }
+        let idx = idx.counted_from_end(&[from[axis]], || format!("axis {axis} of {from:?}"));
+        let st = strides(from);
+        let mut pos = &idx * &idx.int(st[axis]);
+        for d in (0..shape.len()).filter(|&d| d != axis && shape[d] > 1) {
+            let mut line = vec![1; shape.len()];
+            line[d] = shape[d];
+            let step = (0..shape[d]).map(|i| (i * st[d]) as i32).collect();
+            pos = &pos + &Tensor::from_i32(step, &line, self.device());
+        }
+        pos.into()
     }
 
     /// Element `idx[i]` along `axis` for every position `i` of the index tensor, which has the
     /// rank of `self`: `torch.gather` and ONNX `GatherElements`. Negative indices count from the end.
+    /// Those out of range do as in [`Tensor::take_axis`], here and wherever a tensor holds them.
     pub fn take_along_axis(&self, axis: isize, idx: &Tensor) -> Tensor {
-        let d = self.axis(axis);
-        let values: Vec<i64> = idx.to_vec_i32().into_iter().map(i64::from).collect();
-        let pos = self.positions_along(d, &values, idx.shape());
-        self.reshape(&[self.len(), 1]).select(&pos).reshape(idx.shape())
+        let pos = self.positions_along(self.axis(axis), idx);
+        self.reshape(&[self.len(), 1]).pick(&pos).reshape(idx.shape())
     }
 
     /// Writes `src` at the positions [`Tensor::take_along_axis`] would read, or adds it there if
-    /// `add`: `torch.scatter` and `scatter_add`. Without `add`, repeated positions keep one value.
+    /// `add`: `torch.scatter` and `scatter_add`. Without `add`, the last value written to a repeated
+    /// position stays.
     pub fn scatter_along_axis(&self, axis: isize, idx: &Tensor, src: &Tensor, add: bool) -> Tensor {
-        let d = self.axis(axis);
-        let values: Vec<i64> = idx.to_vec_i32().into_iter().map(i64::from).collect();
-        let pos = self.positions_along(d, &values, idx.shape());
+        let pos = self.positions_along(self.axis(axis), idx);
         let src = src.to_dtype(self.lane()).narrow_to(idx.shape());
-        self.put(&pos, &src, add)
+        self.put_at(&pos, &src, add)
     }
 
     /// Elements at flat positions `idx`, as `torch.take`: a 1-D tensor.
@@ -118,6 +119,10 @@ impl Tensor {
     /// `src`, flattened, written (or added, with `accumulate`) at the flat positions `pos`, as
     /// `torch.Tensor.put`. Where positions repeat without `accumulate`, the last write wins.
     pub fn put(&self, pos: &[u32], src: &Tensor, accumulate: bool) -> Tensor {
+        self.put_at(&pos.into(), src, accumulate)
+    }
+    /// [`Tensor::put`] with the positions wherever they are.
+    pub(super) fn put_at(&self, pos: &Index, src: &Tensor, accumulate: bool) -> Tensor {
         let op = accumulate.then_some(ScatterReduce::Sum);
         let y = self.reshape(&[self.len(), 1]).put_rows(pos, &src.reshape(&[src.len(), 1]), op);
         y.reshape(self.shape()).to_dtype(self.promote(src))
@@ -127,86 +132,44 @@ impl Tensor {
     /// element combined with `op`, as `torch.Tensor.scatter_reduce` and the reductions of ONNX
     /// `ScatterElements`. With `include_self` the element of `self` takes part.
     pub fn scatter_reduce(&self, axis: isize, idx: &Tensor, src: &Tensor, op: ScatterReduce, include_self: bool) -> Tensor {
-        let d = self.axis(axis);
-        let values: Vec<i64> = idx.to_vec_i32().into_iter().map(i64::from).collect();
-        let pos = self.positions_along(d, &values, idx.shape());
-        self.put_reduce(&pos, &src.narrow_to(idx.shape()), op, include_self)
+        let pos = self.positions_along(self.axis(axis), idx);
+        self.reduce_at(&pos, &src.narrow_to(idx.shape()), op, include_self)
     }
 
     /// `src`, flattened, combined with `op` into the flat positions `pos`, as
     /// [`Tensor::scatter_reduce`] (and ONNX `ScatterND` with a reduction). Positions that nothing
     /// lands on keep their value. Integer means round down, as ONNX does. Integers are added exactly,
     /// but the other operations go through `F32`, exact up to 2^24, unless the type
-    /// [computes in 64 bits](Device::computes); means of those are exact up to 2^53.
-    ///
-    /// Every target becomes a row of its values, padded with the identity of `op` to the most
-    /// values any target gets, and the rows are reduced; ties for `Max` and `Min` share the
-    /// gradient evenly, as in PyTorch.
+    /// [computes in 64 bits](Device::computes); means of those are exact up to 2^53. Ties for `Max`
+    /// and `Min` share the gradient evenly, as in PyTorch.
     pub fn put_reduce(&self, pos: &[u32], src: &Tensor, op: ScatterReduce, include_self: bool) -> Tensor {
         assert_eq!(pos.len(), src.len(), "put_reduce of {} values at {} positions", src.len(), pos.len());
-        let len = self.len();
-        assert!(pos.iter().all(|&p| (p as usize) < len), "position out of range for {:?}", self.shape());
-        if op == ScatterReduce::Sum && include_self {
-            return self.put(pos, src, true);
-        }
-        let mut groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        for (i, &p) in pos.iter().enumerate() {
-            groups.entry(p).or_default().push(i as u32);
-        }
-        let width = 1 + groups.values().map(Vec::len).max().unwrap_or(0);
-        let identity = match op {
-            ScatterReduce::Sum | ScatterReduce::Mean => 0.0,
-            ScatterReduce::Prod => 1.0,
-            ScatterReduce::Max => f32::NEG_INFINITY,
-            ScatterReduce::Min => f32::INFINITY,
-        };
-        let dev = self.device();
-        let dtype = self.promote(src);
-        let lane = dev.lane(dtype);
-        let ty = match lane {
-            DType::I64 | DType::U64 if op == ScatterReduce::Mean => DType::F64,
-            DType::F64 | DType::I64 | DType::U64 => lane,
-            _ => DType::F32,
-        };
-        let x = self.to_dtype(ty).reshape(&[len, 1]);
-        let s = src.to_dtype(ty).reshape(&[src.len(), 1]);
-        let table = Tensor::cat(&[&x, &s, &Tensor::full(identity, &[1, 1], dev).to_dtype(ty)], 0);
-        let pad = (len + src.len()) as u32;
-        let (mut rows, mut counts) = (Vec::with_capacity(groups.len() * width), Vec::with_capacity(groups.len()));
-        for (&p, from) in &groups {
-            rows.push(if include_self { p } else { pad });
-            rows.extend(from.iter().map(|&i| len as u32 + i));
-            rows.extend(std::iter::repeat_n(pad, width - 1 - from.len()));
-            counts.push((from.len() + include_self as usize) as f32);
-        }
-        let m = table.select(&rows).reshape(&[groups.len(), width]);
-        let mut r = match op {
-            ScatterReduce::Sum => m.sum_axis(1),
-            ScatterReduce::Mean => &m.sum_axis(1) / &Tensor::from_vec(counts, &[groups.len(), 1], dev),
-            ScatterReduce::Prod => m.cumprod(1, false, false).narrow(1, width - 1, 1),
-            ScatterReduce::Max => m.max_axis(1),
-            ScatterReduce::Min => m.min_axis(1),
-        };
-        if op == ScatterReduce::Mean && !self.dtype().is_float() {
-            r = r.floor();
-        }
-        let targets: Vec<u32> = groups.keys().copied().collect();
-        if lane.bits() == Some(64) {
-            return self.to_dtype(lane).put(&targets, &r.to_dtype(lane), false);
-        }
-        let y = x.reshape(self.shape()).put(&targets, &r, false);
-        if dtype.is_float() { y.to_dtype(dtype) } else { y.round().to_dtype(DType::I32) }
+        let fit = pos.iter().all(|&p| (p as usize) < self.len());
+        assert!(fit, "position out of range for {:?}", self.shape());
+        self.reduce_at(&pos.into(), src, op, include_self)
+    }
+    fn reduce_at(&self, pos: &Index, src: &Tensor, op: ScatterReduce, include_self: bool) -> Tensor {
+        let src = src.reshape(&[src.len(), 1]);
+        self.reshape(&[self.len(), 1]).combine_rows(pos, &src, op, include_self).reshape(self.shape())
     }
 
     /// The distinct values of `self`, or with `axis` its distinct slices along that axis, in
     /// order of first appearance or sorted: `torch.unique` and ONNX `Unique`. Runs on the host.
     pub fn unique(&self, sorted: bool, axis: Option<isize>) -> Unique {
+        self.unique_of(&self.sort_keys(), sorted, axis)
+    }
+    /// [`Tensor::unique`] for browsers, as [`Tensor::to_vec_async`].
+    pub fn unique_async(&self, sorted: bool, axis: Option<isize>) -> impl Future<Output = Unique> + Send + use<> {
+        let (x, keys) = (self.detach(), self.keyed());
+        let words = keys.words_async();
+        async move { x.unique_of(&keys_of(keys.dtype(), &words.await), sorted, axis) }
+    }
+    fn unique_of(&self, values: &[i64], sorted: bool, axis: Option<isize>) -> Unique {
         let (x, d) = match axis {
             Some(a) => (self.clone(), self.axis(a)),
             None => (self.reshape(&[self.len()]), 0),
         };
         let (outer, n, inner) = x.split_at_axis(d);
-        let values = x.sort_keys();
         let slice = |j: usize| -> Vec<i64> {
             (0..outer).flat_map(|o| (0..inner).map(move |i| (o, i))).map(|(o, i)| values[(o * n + j) * inner + i]).collect()
         };
@@ -242,34 +205,6 @@ impl Tensor {
         }
     }
 
-    /// Adds row `i` to row `idx[i]` of a `[rows, width]` zero matrix, with gradients.
-    pub(crate) fn select_add_rows(&self, idx: &[u32], rows: usize) -> Tensor {
-        if self.computes_64() {
-            let width = self.shape()[1];
-            let buf = wide::select_add(self.dtype(), &self.0.buf, idx, rows, width);
-            let idx = idx.to_vec();
-            return Tensor::typed_op(buf, vec![rows, width], self.dtype(), &[self], move |_, _, g| {
-                vec![Some(g.select(&idx))]
-            });
-        }
-        if self.is_integer() {
-            // The backend adds floats. In parts of 11 bits they are exact for 2^13 values per row.
-            let x = self.to_dtype(DType::I32);
-            let part = |shift: i32| {
-                let bits = &x >> shift;
-                let bits = if shift < 22 { &bits & 0x7ff } else { bits };
-                &bits.to_dtype(DType::F32).select_add_rows(idx, rows).to_dtype(DType::I32) << shift
-            };
-            return &(&part(0) + &part(11)) + &part(22);
-        }
-        let x = self.to_dtype(DType::F32);
-        let width = x.shape()[1];
-        let buf = x.device().0.select_add(&x.0.buf, idx, rows, width);
-        let idx = idx.to_vec();
-        let y = Tensor::op(buf, vec![rows, width], &[&x], move |_, _, g| vec![Some(g.select(&idx))]);
-        y.to_dtype(self.result())
-    }
-
     /// The leading part of `self` of `shape`, axis by axis.
     fn narrow_to(&self, shape: &[usize]) -> Tensor {
         if self.shape() == shape {
@@ -279,24 +214,12 @@ impl Tensor {
     }
 
     /// The `k` largest (or smallest) values along `axis` and their indices, largest first.
-    /// Ties keep the lower index first. Sorting runs on the host.
+    /// Ties keep the lower index first.
     pub fn topk(&self, k: usize, axis: isize, largest: bool) -> (Tensor, Tensor) {
         let d = self.axis(axis);
         let n = self.shape()[d];
         assert!(k <= n, "top {k} of {n}");
-        let order = self.sort_order(d, !largest);
-        let (outer, inner) = (self.shape()[..d].iter().product::<usize>(), self.shape()[d + 1..].iter().product::<usize>());
-        let mut shape = self.0.shape.clone();
-        shape[d] = k;
-        let mut idx = Vec::with_capacity(outer * k * inner);
-        for o in 0..outer {
-            for j in 0..k {
-                for i in 0..inner {
-                    idx.push(order[(o * inner + i) * n + j] as i32);
-                }
-            }
-        }
-        let idx = Tensor::from_i32(idx, &shape, self.device());
+        let idx = self.sort_order(d, !largest).narrow(d as isize, 0, k);
         (self.take_along_axis(d as isize, &idx), idx)
     }
 
@@ -306,41 +229,70 @@ impl Tensor {
         self.topk(n, axis, descending)
     }
 
+    /// The stored type if it is wider than the one operations compute in, or else the latter.
+    fn keyed(&self) -> Tensor {
+        match self.dtype() {
+            DType::U32 | DType::F64 | DType::I64 | DType::U64 => self.detach(),
+            t => self.detach().to_dtype(t.lane()),
+        }
+    }
     /// Integers in the order of the values, for sorting and comparing on the host without losing
     /// digits of any type. Both zeros are equal, and so are all NaN, which come last, as in PyTorch.
     pub(super) fn sort_keys(&self) -> Vec<i64> {
-        if self.dtype() == DType::U64 {
-            return self.unsigned().into_iter().map(|v| (v ^ 1 << 63) as i64).collect();
-        }
-        if self.is_integer() {
-            return self.to_vec_i64();
-        }
-        let key = |v: f64| {
-            let bits = if v.is_nan() { f64::NAN.abs() } else { v + 0.0 }.to_bits() as i64;
-            // Negative floats grow in the opposite direction.
-            bits ^ (((bits >> 63) as u64) >> 1) as i64
-        };
-        self.to_vec_f64().into_iter().map(key).collect()
+        let x = self.keyed();
+        keys_of(x.dtype(), &x.words())
     }
 
-    /// For every line along `d`, the order of its indices, as `[outer, inner, n]`.
-    pub(super) fn sort_order(&self, d: usize, ascending: bool) -> Vec<usize> {
-        let n = self.shape()[d];
-        let inner: usize = self.shape()[d + 1..].iter().product();
-        let values = self.sort_keys();
-        let lines = values.len() / n.max(1);
-        let mut out = Vec::with_capacity(values.len());
-        for line in 0..lines {
-            let (o, i) = (line / inner, line % inner);
-            let at = |j: usize| values[(o * n + j) * inner + i];
-            let mut order: Vec<usize> = (0..n).collect();
-            order.sort_by(|&a, &b| {
-                let c = at(a).cmp(&at(b));
-                if ascending { c } else { c.reverse() }
-            });
-            out.extend(order);
+    /// The indices that sort every line along `d`, `I32`. Stable both ways. Types of 64 bits sort on
+    /// the host.
+    pub(super) fn sort_order(&self, d: usize, ascending: bool) -> Tensor {
+        let (device, shape) = (self.device(), self.shape());
+        if self.is_empty() {
+            return Tensor::from_i32(vec![], shape, device);
         }
-        out
+        let (last, n) = (self.rank() - 1, shape[d]);
+        if self.dtype().bits() == Some(64) {
+            let lines = if d == last { self.detach() } else { self.detach().transpose(d as isize, -1) };
+            let mut order = Vec::with_capacity(self.len());
+            for line in lines.sort_keys().chunks(n) {
+                let mut at: Vec<i32> = (0..n as i32).collect();
+                at.sort_by(|&a, &b| {
+                    let c = line[a as usize].cmp(&line[b as usize]);
+                    if ascending { c } else { c.reverse() }
+                });
+                order.extend(at);
+            }
+            let order = Tensor::from_i32(order, lines.shape(), device);
+            return if d == last { order } else { order.transpose(d as isize, -1) };
+        }
+        let keys = self.short_keys();
+        let keys = if ascending { keys } else { &keys ^ -1 };
+        let keys = if d == last { keys } else { keys.transpose(d as isize, -1) };
+        let (lines, flipped) = (keys.len() / n, keys.shape().to_vec());
+        let order = device.0.argsort(&keys.0.buf, lines, n).unwrap_or_else(|| {
+            // The CPU always sorts.
+            let host = Device::cpu();
+            let order = host.0.argsort(&keys.to_device(&host).0.buf, lines, n).unwrap();
+            device.0.upload(host.0.download(&order, lines * n))
+        });
+        let order = Tensor::typed_leaf(device, order, flipped, DType::I32, false);
+        if d == last { order } else { order.transpose(d as isize, -1) }
+    }
+
+    /// [`Tensor::sort_keys`] on the device, for types of up to 32 bits.
+    fn short_keys(&self) -> Tensor {
+        let x = self.keyed();
+        if x.dtype() == DType::U32 {
+            return &x.reinterpret(DType::I32) ^ i32::MIN;
+        }
+        if x.dtype() == DType::I32 {
+            return x;
+        }
+        const INFINITY: i32 = f32::INFINITY.to_bits() as i32;
+        let bits = x.reinterpret(DType::I32);
+        let size = &bits & i32::MAX;
+        let negative = &bits.lt(0) & &size.le(INFINITY);
+        Tensor::where_(&negative, &size.neg(), &size.minimum(INFINITY + 1))
     }
 
     /// Lower triangle of the last two axes: entries with `col - row <= k`, the rest 0.
@@ -387,4 +339,22 @@ pub struct Unique {
     pub inverse: Tensor,
     /// How many times each distinct value appears.
     pub counts: Tensor,
+}
+
+/// What [`Tensor::sort_keys`] gives for the stored words of a type of 32 or 64 bits.
+fn keys_of(dtype: DType, words: &[u32]) -> Vec<i64> {
+    let key = |v: f64| {
+        let bits = if v.is_nan() { f64::NAN.abs() } else { v + 0.0 }.to_bits() as i64;
+        // Negative floats grow in the opposite direction.
+        bits ^ (((bits >> 63) as u64) >> 1) as i64
+    };
+    let pairs = || words.as_chunks::<2>().0.iter().map(|&[low, high]| u64::from(high) << 32 | u64::from(low));
+    match dtype {
+        DType::F64 => pairs().map(|v| key(f64::from_bits(v))).collect(),
+        DType::I64 => pairs().map(|v| v as i64).collect(),
+        DType::U64 => pairs().map(|v| (v ^ 1 << 63) as i64).collect(),
+        DType::U32 => words.iter().map(|&w| i64::from(w)).collect(),
+        DType::I32 => words.iter().map(|&w| i64::from(w as i32)).collect(),
+        _ => words.iter().map(|&w| key(f64::from(f32::from_bits(w)))).collect(),
+    }
 }

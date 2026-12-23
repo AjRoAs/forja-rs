@@ -476,13 +476,79 @@ KERNEL select_rows(GLOBAL idx* o, GLOBAL const idx* a, GLOBAL const idx* t, Para
     o[i] = a[t[i / p.v[1]] * p.v[1] + i % p.v[1]];
 }
 
-// v: len, width, rows. t holds rows + 1 starts, then the source rows of each destination.
-KERNEL select_add(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* t, Params p) {
+// v: len, width, rows, op, bits of what an empty group gives. t holds rows + 1 starts, then the
+// source rows of each destination.
+KERNEL reduce_groups(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* t, Params p) {
     ITEM;
     idx row = i / p.v[1], col = i % p.v[1];
-    float acc = 0.0f;
-    for (idx j = t[row]; j < t[row + 1]; j++) acc += a[t[p.v[2] + 1 + j] * p.v[1] + col];
+    float acc = AS_FLOAT(p.v[4]);
+    for (idx j = t[row]; j < t[row + 1]; j++) {
+        float v = a[t[p.v[2] + 1 + j] * p.v[1] + col];
+        switch (p.v[3]) {
+            case 0: acc += v; break;
+            case 1: acc = v > acc || v != v ? v : acc; break;
+            case 2: acc = v < acc || v != v ? v : acc; break;
+            case 3: acc *= v; break;
+        }
+    }
     o[i] = acc;
+}
+
+// v: len, rows, count. The table of `reduce_groups`, from the order that sorts the rows in t.
+KERNEL group_rows(GLOBAL idx* o, GLOBAL const idx* order, GLOBAL const idx* t, Params p) {
+    ITEM;
+    idx rows = p.v[1], lo = 0, hi = p.v[2];
+    if (i > rows) {
+        o[i] = order[i - rows - 1];
+        return;
+    }
+    // The first in order whose row is not below i.
+    while (lo < hi) {
+        idx m = (lo + hi) / 2;
+        if (t[order[m]] < i) lo = m + 1; else hi = m;
+    }
+    o[i] = lo;
+}
+
+// v: len
+KERNEL iota(GLOBAL idx* o, Params p) {
+    ITEM;
+    o[i] = i;
+}
+
+#ifdef __OPENCL_VERSION__
+#define ATOMIC_MAX(at, x) atomic_max(at, x)
+#else
+#define ATOMIC_MAX(at, x) atomicMax(at, x)
+#endif
+
+// v: len, rows. rows + i is above every number already there, and the last one is the largest.
+KERNEL last_writer(GLOBAL idx* o, GLOBAL const idx* t, Params p) {
+    ITEM;
+    ATOMIC_MAX(o + t[i], p.v[1] + i);
+}
+
+// Before the first pass every element is in its place.
+#define ITEM_AT(at) (w == 1 ? (at) : a[line + (at)])
+#define KEY_AT(at) keys[line + ITEM_AT(at)]
+
+// v: len, n, w. Merges sorted runs of w within each line of n. Every item finds the element that
+// lands on its position by bisection.
+KERNEL merge(GLOBAL idx* o, GLOBAL const idx* a, GLOBAL const int* keys, Params p) {
+    ITEM;
+    idx n = p.v[1], w = p.v[2], line = i / n * n, at = i - line;
+    idx start = at - at % (2 * w);
+    idx mid = start + w < n ? start + w : n, end = mid + w < n ? mid + w : n;
+    idx d = at - start, na = mid - start, nb = end - mid;
+    // How many of the first d come from the first run.
+    idx lo = d > nb ? d - nb : 0, hi = d < na ? d : na;
+    while (lo < hi) {
+        idx m = (lo + hi) / 2;
+        if (KEY_AT(start + m) <= KEY_AT(mid + d - 1 - m)) lo = m + 1; else hi = m;
+    }
+    idx x = start + lo, y = mid + d - lo;
+    int first = lo < na && (d - lo >= nb || KEY_AT(x) <= KEY_AT(y));
+    o[i] = first ? ITEM_AT(x) : ITEM_AT(y);
 }
 
 // v: len, c, then for each of the 3 axes size (2..5), kernel (5..8), stride (8..11), dilation

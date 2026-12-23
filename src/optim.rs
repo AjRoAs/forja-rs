@@ -450,26 +450,45 @@ impl Rule for AdamW {
 }
 
 /// Scales the gradients of `params` so that their joint L2 norm is at most `max_norm`, as
-/// `torch.nn.utils.clip_grad_norm_` does. Returns the norm before clipping.
+/// `torch.nn.utils.clip_grad_norm_` does. Returns the norm before clipping, the only thing it reads
+/// from the device.
 pub fn clip_grad_norm(params: &[(String, Param)], grads: &mut Grads, max_norm: f32) -> f32 {
-    let leaves: Vec<Tensor> = params.iter().map(|(_, p)| p.get()).collect();
-    let total = no_grad(|| {
-        let squares = leaves.iter().filter_map(|p| grads.get(p));
-        let squares = squares.map(|g| g.to_float().square().sum().item_f64());
-        squares.sum::<f64>().sqrt() as f32
-    });
-    let coef = max_norm / (total + 1e-6);
-    if coef < 1.0 {
-        no_grad(|| {
-            for p in &leaves {
-                if let Some(g) = grads.get(p) {
-                    let scaled = (&g.to_float() * coef).to_dtype(g.dtype());
-                    grads.insert(p, scaled);
-                }
-            }
-        })
+    scale_to_norm(params, grads, max_norm).map_or(0.0, |norm| norm.item())
+}
+
+/// [`clip_grad_norm`] for browsers: the gradients are scaled by the call, and the future only reads
+/// the norm.
+pub fn clip_grad_norm_async(
+    params: &[(String, Param)],
+    grads: &mut Grads,
+    max_norm: f32,
+) -> impl Future<Output = f32> + Send + use<> {
+    let norm = scale_to_norm(params, grads, max_norm).map(|norm| norm.item_async());
+    async {
+        match norm {
+            Some(norm) => norm.await,
+            None => 0.0,
+        }
     }
-    total
+}
+
+/// The norm before clipping, or `None` without gradients.
+fn scale_to_norm(params: &[(String, Param)], grads: &mut Grads, max_norm: f32) -> Option<Tensor> {
+    let leaves: Vec<Tensor> = params.iter().map(|(_, p)| p.get()).collect();
+    no_grad(|| {
+        let squares = leaves.iter().filter_map(|p| grads.get(p));
+        let squares = squares.map(|g| g.to_float().square().sum());
+        let total = squares.reduce(|a, b| &a + &b.to_device(a.device()))?.sqrt();
+        let coef = (&Tensor::full(max_norm, &[], total.device()) / &(&total + 1e-6)).minimum(1.0);
+        for p in &leaves {
+            if let Some(g) = grads.get(p) {
+                let scaled = &g.to_float() * &coef.to_device(g.device());
+                let scaled = scaled.to_dtype(g.dtype());
+                grads.insert(p, scaled);
+            }
+        }
+        Some(total)
+    })
 }
 
 /// Scales the gradient of each parameter of `params` on its own so that its L2 norm is at most

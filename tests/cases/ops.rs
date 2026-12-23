@@ -17,6 +17,15 @@ fn cond(dev: &Device) -> Tensor {
     ints(&[4, 5], |i| (i % 3 == 0) as i32, dev).to_dtype(DType::Bool)
 }
 
+/// The options of the two RoiAlign cases.
+pub fn roi(adaptive: bool) -> RoiAlign {
+    if adaptive {
+        RoiAlign { aligned: false, ..RoiAlign::new((2, 3)) }
+    } else {
+        RoiAlign { spatial_scale: 0.5, sampling_ratio: 2, ..RoiAlign::new((3, 4)) }
+    }
+}
+
 /// The index of the gather and scatter_add cases, `[3, 5, 2]`.
 fn gather_idx(dev: &Device) -> Tensor {
     ints(&[3, 5, 2], |i| (i * 7 % 4) as i32, dev)
@@ -192,11 +201,8 @@ pub const CASES: &[Case] = &[
         x[0].deform_conv(&x[1], &x[2], Some(&x[3]), &o)
     }),
     ("deform_conv_plain", |x| x[0].deform_conv(&x[1], &x[2], None, &ConvOptions::default().padding(&[1]))),
-    ("roi_align", |x| {
-        let o = RoiAlign { spatial_scale: 0.5, sampling_ratio: 2, ..RoiAlign::new((3, 4)) };
-        x[0].roi_align(&x[1], &[1, 0, 1], &o)
-    }),
-    ("roi_align_adaptive", |x| x[0].roi_align(&x[1], &[1, 0, 1], &RoiAlign { aligned: false, ..RoiAlign::new((2, 3)) })),
+    ("roi_align", |x| x[0].roi_align(&x[1], &[1, 0, 1], &roi(false))),
+    ("roi_align_adaptive", |x| x[0].roi_align(&x[1], &[1, 0, 1], &roi(true))),
     ("max_unpool", |x| {
         let src = ints(&[2, 3, 7, 6], |i| i as i32, x[0].device()).to_dtype(DType::F32).cos();
         let (_, idx) = src.max_pool_with_indices(&PoolOptions::new(&[2]));

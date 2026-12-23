@@ -138,21 +138,30 @@ impl Tensor {
         let size = &self.shape()[2..];
         let plane: usize = size.iter().product();
         let per_plane: usize = y.shape()[2..].iter().product();
-        let mut indices = indices.to_vec_i32();
-        for (k, index) in indices.iter_mut().enumerate() {
-            let mut p = *index as usize;
-            if column {
-                let mut rest = p;
-                p = 0;
+        let mut indices = indices.reshape(&[y.len() / per_plane.max(1), per_plane]);
+        if column {
+            // Where each position of a plane goes when the first axis is the fastest.
+            let turned = |p: usize| {
+                let (mut to, mut rest) = (0, p);
                 for &len in size.iter().rev() {
-                    p = p * len + rest % len;
+                    to = to * len + rest % len;
                     rest /= len;
                 }
-            }
-            *index = i32::try_from(k / per_plane * plane + p).unwrap();
+                to as i32
+            };
+            let turned = Tensor::from_i32((0..plane).map(turned).collect(), &[plane], self.device());
+            indices = turned.take_axis(0, &indices);
         }
-        let indices = Tensor::from_i32(indices, y.shape(), self.device());
+        let indices = (&indices + &self.plane_starts(plane)).reshape(y.shape());
         (y, indices)
+    }
+
+    /// Where each of the `n * c` planes of `[n, c, ...]` starts in a tensor of planes of `plane`
+    /// elements, as `[n * c, 1]`.
+    fn plane_starts(&self, plane: usize) -> Tensor {
+        let planes = self.shape()[0] * self.shape()[1];
+        let starts = (0..planes).map(|p| i32::try_from(p * plane).unwrap()).collect();
+        Tensor::from_i32(starts, &[planes, 1], self.device())
     }
 
     /// Spatial axes of `[n, c, ...]`, checked.
@@ -540,18 +549,14 @@ impl Tensor {
         );
         let (n, c) = (self.shape()[0], self.shape()[1]);
         let plane: usize = size.iter().product();
-        let per_plane = self.len() / (n * c).max(1);
-        let pos: Vec<u32> = indices
-            .to_vec_i32()
-            .iter()
-            .enumerate()
-            .map(|(i, &k)| {
-                assert!((0..plane as i32).contains(&k), "max_unpool index {k} outside a plane of {plane}");
-                ((i / per_plane.max(1)) * plane + k as usize) as u32
-            })
-            .collect();
-        let shape = [&[n, c][..], size].concat();
-        Tensor::zeros(&shape, self.device()).to_dtype(self.result()).put(&pos, self, false)
+        let y = Tensor::zeros(&[&[n, c][..], size].concat(), self.device()).to_dtype(self.result());
+        if self.is_empty() {
+            return y;
+        }
+        let indices = indices.to_device(self.device()).to_dtype(DType::I32);
+        let indices = indices.in_range(&[plane], || format!("planes of {size:?}"));
+        let pos = &indices.reshape(&[n * c, self.len() / (n * c)]) + &self.plane_starts(plane);
+        y.put_at(&pos.into(), self, false)
     }
 
     /// Average pooling. With `count_include_pad` the explicit padding counts in the divisor; the

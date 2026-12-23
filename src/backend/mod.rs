@@ -114,6 +114,18 @@ pub enum Reduce {
     Prod,
 }
 
+impl Reduce {
+    /// What reducing no `F32` element gives.
+    pub fn identity(self) -> f32 {
+        match self {
+            Reduce::Sum => 0.0,
+            Reduce::Max => f32::NEG_INFINITY,
+            Reduce::Min => f32::INFINITY,
+            Reduce::Prod => 1.0,
+        }
+    }
+}
+
 /// A strided window over a buffer: element `i` is at `offset + sum(i[d] * strides[d])`.
 #[derive(Clone, Debug)]
 pub struct View {
@@ -397,8 +409,31 @@ pub trait Backend: Send + Sync {
     fn select_indexed(&self, _a: &Buf, _idx: &Buf, _count: usize, _width: usize) -> Option<Buf> {
         None
     }
-    /// Adjoint of [`Backend::select`]: adds row `i` of `a` to row `idx[i]` of a `[rows, width]` zero matrix.
-    fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf;
+    /// Reduces the rows of `a` that share an `idx` into that row of a `[rows, width]` matrix. A row
+    /// that none has gets [`Reduce::identity`]. With `Sum`, the adjoint of [`Backend::select`].
+    fn select_reduce(&self, op: Reduce, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf;
+    /// For `count` indices below `rows` that are already on the device, which ones hold each row:
+    /// what [`Backend::reduce_groups`] takes, in a layout of the backend's own. `None` makes the
+    /// caller read them and use [`Backend::select_reduce`].
+    fn group(&self, _idx: &Buf, _count: usize, _rows: usize) -> Option<Buf> {
+        None
+    }
+    /// [`Backend::select_reduce`] with the indices as [`Backend::group`] returned them. Rows are
+    /// combined in order, so that the result does not depend on scheduling.
+    fn reduce_groups(&self, _op: Reduce, _a: &Buf, _groups: &Buf, _rows: usize, _width: usize) -> Buf {
+        unreachable!("a backend that groups must also reduce the groups")
+    }
+    /// For `count` indices below `rows` on the device, what each of `rows` rows holds after `count`
+    /// new ones are written there in order: `rows + i` for the last `i` with that index, or its
+    /// own number. `None` makes the caller read them.
+    fn last_writer(&self, _idx: &Buf, _count: usize, _rows: usize) -> Option<Buf> {
+        None
+    }
+    /// For each of `lines` lines of `n` `I32` keys, the positions within the line that sort it
+    /// upwards. Equal keys keep their order. `None` makes the caller sort on the host.
+    fn argsort(&self, _keys: &Buf, _lines: usize, _n: usize) -> Option<Buf> {
+        None
+    }
     /// Adjoint of the sliding-window view: sums overlapping windows back into the image.
     fn fold(&self, a: &Buf, f: Fold) -> Buf;
 
@@ -562,23 +597,24 @@ pub(crate) fn collapse<const S: usize>(
     (out_sizes, out)
 }
 
-/// Groups `idx` by destination row: `(starts, order)` with `starts.len() == rows + 1`.
+/// Groups `idx` by destination row: the `rows + 1` starts of the groups, and after them the
+/// positions in `idx` of every group, in order.
 #[cfg(any(feature = "gpu", feature = "native", all(feature = "webgl", target_arch = "wasm32")))]
-pub(crate) fn group_rows(idx: &[u32], rows: usize) -> (Vec<u32>, Vec<u32>) {
-    let mut starts = vec![0u32; rows + 1];
+pub(crate) fn group_rows(idx: &[u32], rows: usize) -> Vec<u32> {
+    let mut table = vec![0u32; rows + 1];
     for &i in idx {
-        starts[i as usize + 1] += 1;
+        table[i as usize + 1] += 1;
     }
     for r in 0..rows {
-        starts[r + 1] += starts[r];
+        table[r + 1] += table[r];
     }
-    let mut next = starts.clone();
-    let mut order = vec![0u32; idx.len()];
+    let mut next = table.clone();
+    table.resize(rows + 1 + idx.len(), 0);
     for (pos, &i) in idx.iter().enumerate() {
-        order[next[i as usize] as usize] = pos as u32;
+        table[rows + 1 + next[i as usize] as usize] = pos as u32;
         next[i as usize] += 1;
     }
-    (starts, order)
+    table
 }
 
 /// Neighbours folded by one pass of a GPU tree reduction, which also keeps sums accurate.

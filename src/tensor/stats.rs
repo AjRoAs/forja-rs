@@ -144,23 +144,16 @@ impl Tensor {
     // ---- statistics ----
 
     /// The median over one axis, kept with size 1, and its index: the lower one of an even count,
-    /// as `torch.median`. NaN if there is one, with its first index. Sorting runs on the host.
+    /// as `torch.median`. NaN if there is one, with its first index.
     pub fn median(&self, axis: isize) -> (Tensor, Tensor) {
         let d = self.axis(axis);
         let n = self.shape()[d];
         assert!(n > 0, "median over an empty axis");
-        let order = self.sort_order(d, true);
         let nans = self.is_nan().to_dtype(DType::I32).sum_axis(axis);
         // Sorting leaves NaN at the end, in order.
-        let pick = |(line, &nans): (&[usize], &i32)| {
-            line[if nans > 0 {
-                n - nans as usize
-            } else {
-                (n - 1) / 2
-            }] as i32
-        };
-        let idx = order.chunks(n).zip(&nans.to_vec_i32()).map(pick).collect();
-        let idx = Tensor::from_i32(idx, nans.shape(), self.device());
+        let first_nan = &nans.int(n) - &nans;
+        let at = Tensor::where_(&nans.gt(0), &first_nan, &nans.int((n - 1) / 2));
+        let idx = self.sort_order(d, true).take_along_axis(axis, &at);
         (self.take_along_axis(axis, &idx), idx)
     }
     /// Variance over one axis, kept with size 1, dividing by the count minus `correction`: 1 for a

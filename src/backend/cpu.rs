@@ -1031,16 +1031,37 @@ impl Backend for Cpu {
         Some(self.select(a, &view::<u32>(idx)[..count], width))
     }
 
-    fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
+    fn select_reduce(&self, op: Reduce, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
+        fn run(a: &[f32], idx: &[u32], out: &mut [f32], width: usize, f: impl Fn(f32, f32) -> f32) {
+            for (src, &i) in a.chunks(width).zip(idx) {
+                let out = &mut out[i as usize * width..][..width];
+                out.iter_mut().zip(src).for_each(|(o, &x)| *o = f(*o, x));
+            }
+        }
         let a = data(a);
-        let mut out = vec![0.0; rows * width];
-        for (src, &i) in a.chunks(width).zip(idx) {
-            out[i as usize * width..][..width]
-                .iter_mut()
-                .zip(src)
-                .for_each(|(o, &x)| *o += x);
+        let mut out = vec![op.identity(); rows * width];
+        if out.is_empty() {
+            return buf(out);
+        }
+        let o = &mut out[..];
+        match op {
+            Reduce::Sum => run(a, idx, o, width, |x, y| x + y),
+            Reduce::Prod => run(a, idx, o, width, |x, y| x * y),
+            Reduce::Max => run(a, idx, o, width, |x, y| if y > x || y.is_nan() { y } else { x }),
+            Reduce::Min => run(a, idx, o, width, |x, y| if y < x || y.is_nan() { y } else { x }),
         }
         buf(out)
+    }
+
+    fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
+        let keys = &view::<i32>(keys)[..lines * n];
+        Some(typed(lines * n, |out: &mut [u32]| {
+            let lines = out.par_chunks_mut(n.max(1)).zip(keys.par_chunks(n.max(1)));
+            lines.for_each(|(out, keys)| {
+                out.iter_mut().zip(0..).for_each(|(o, i)| *o = i);
+                out.sort_by_key(|&i| keys[i as usize]);
+            });
+        }))
     }
 
     fn fold(&self, a: &Buf, f: Fold) -> Buf {

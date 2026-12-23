@@ -2,7 +2,7 @@
 
 Tres niveles de comprobación:
 
-- **Probado:** pasa todos los tests en hardware real de ese tipo. En el navegador, las 277 comprobaciones de `examples/web`, que son otras; en WebGPU, 41 de ellas necesitan la CPU.
+- **Probado:** pasa todos los tests en hardware real de ese tipo. En el navegador, las comprobaciones de `examples/web`, que son otras: pasan todas, también en WebGPU.
 - **Parcial:** el código se ha ejecutado, pero no en el hardware al que va dirigido.
 - **Sin ejecutar:** solo compila.
 
@@ -71,12 +71,15 @@ El navegador no deja esperar a la GPU, así que abrirla y leer de ella es asínc
 | `Device::open("gpu:0")`, `Device::list()` | `Device::open_async("gpu:0").await`, `Device::list_async().await` |
 | `to_vec`, `to_vec_i32`, `item`, `argmax` | `to_vec_async`, `to_vec_i32_async`, `item_async`, `argmax_async` |
 | `to_device` | `to_device_async` |
-| `Tensor::read_all`, `argwhere`, `nonzero`, `mask_select`, `mask_scatter` | Los mismos, con `_async` |
+| `Tensor::read_all`, `argwhere`, `nonzero`, `mask_select`, `mask_scatter`, `unique`, `roi_align`, `quantize` | Los mismos, con `_async` |
+| `optim::clip_grad_norm` | `optim::clip_grad_norm_async`: recorta en el acto y solo espera para devolver la norma |
 | `io::load`, `io::save`, `io::load_params` | `io::from_bytes`, `io::to_bytes`, `io::load_params_from_bytes` |
 
 Las versiones `_async` también funcionan fuera del navegador, pero allí bloquean. Las operaciones, el autograd y los optimizadores no cambian.
 
-- **Operaciones que leen valores a mitad de camino:** en WebGPU hacen `panic!`. Son `take_along_axis`, `scatter_along_axis`, `index_put` con máximos, `gather_nd`, `scatter_nd`, `median`, el gradiente de `take_axis`, `cummax` y `cummin`, `scatter_reduce`, `topk`, `sort`, `unique`, `grid_sample`, `deform_conv`, `roi_align`, `max_unpool`, los índices de max-pooling por columnas, `optim::clip_grad_norm`, `optim::Lbfgs`, `optim::LossScaler` (`Grads::is_finite`) y cuantizar. `optim::clip_grad_norm_each` y los demás optimizadores no leen nada. Pasa antes el tensor a la CPU con `to_device_async`.
+- **Operaciones que leen valores:** los índices, el orden y los muestreos (`topk`, `sort`, `take_along_axis`, `scatter_reduce`, `grid_sample`, `deform_conv`, `max_unpool`...) se calculan enteros en la GPU. Solo leen las que no saben cuánto van a calcular, o devuelven un número, sin mirar los valores: usa su versión `_async` (tabla de arriba). Sin ella, en WebGPU hacen `panic!`.
+- **Sin versión `_async`:** `optim::Lbfgs`, `optim::LossScaler` (`Grads::is_finite`), `Tensor::categorical`, `all_close`, mostrar un tensor con `{}`, y ordenar (`sort`, `topk`, `median`) tensores `F64`, `I64` o `U64`, que se ordenan en la CPU para no perder cifras. Pasa antes los valores a la CPU con `to_device_async`.
+- **Índices fuera de rango:** en la CPU hacen `panic!`. Una GPU toma el válido más cercano, porque comprobarlo obligaría a esperarla.
 - **Checkpoints:** `io::save_checkpoint` y `io::load_checkpoint` usan archivos, que el navegador no tiene; guarda los pesos con `io::to_bytes`.
 - **`no_grad` y `.await`:** no pongas un `.await` dentro de `no_grad`; calcula dentro y lee fuera.
 - **Los fallos de la GPU llegan tarde:** saltan en la siguiente lectura, no en la operación que falla.
@@ -277,6 +280,8 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `rms_norm` | cuadrado, media, raíz, división y escala | ✅ | ✅ | ✅ |
 | `rope` | recortes, cuatro productos, dos sumas y unión | ✅ | ✅ | ✅ |
 | `swiglu` | sigmoide y dos productos | ✅ | ✅ | ✅ |
+| `argsort` | ordenar en la CPU | ✅ | ✅ | ✅ |
+| `group` y `reduce_groups`, `last_writer` | leer los índices en la CPU para combinar o escribir filas | | ✅ | ✅ |
 
 - **`write`** es la única operación que cambia un buffer. Solo lo hace si nadie más lo tiene: si no, devuelve `false` y `KvCache` crea otro. Así los tensores siguen siendo inmutables para quien los usa.
 - **`attention`** tiene dos caminos en GPU. Con pocas consultas (menos de 8 por cabeza en CUDA, HIP y OpenCL; menos de 32 en WGSL), un grupo de trabajo por consulta. Con más, dos productos de matrices que leen la caché donde está y un softmax entre ellos.

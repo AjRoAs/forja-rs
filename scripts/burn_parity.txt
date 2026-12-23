@@ -49,8 +49,8 @@ equiv: Tensor::{sum_dims,mean_dims} | `Tensor::sum_axes`, `Tensor::mean_axes`
 equiv: Tensor::{var_bias} | `Tensor::var_axes`
 equiv: Tensor::{sort,sort_descending,sort_with_indices,sort_descending_with_indices,argsort,argsort_descending} | `Tensor::sort`, que devuelve valores e índices
 equiv: Tensor::{topk,topk_with_indices,argtopk} | `Tensor::topk`, que devuelve valores e índices
-equiv: Tensor::{gather} | `Tensor::take_along_axis`, que lee los índices en el host
-equiv: Tensor::{scatter} | `Tensor::scatter_along_axis` y `Tensor::scatter_reduce`, que leen los índices en el host
+equiv: Tensor::{gather} | `Tensor::take_along_axis`
+equiv: Tensor::{scatter} | `Tensor::scatter_along_axis` y `Tensor::scatter_reduce`
 equiv: Tensor::{select} | `Tensor::take_axis`, con los índices en un tensor que no sale del dispositivo; `Tensor::index_select` con índices del host
 equiv: Tensor::{repeat_dim} | `Tensor::repeat`
 equiv: Tensor::{equal,not_equal,greater,greater_equal,lower,lower_equal} | `Tensor::eq`, `Tensor::ne`, `Tensor::gt`, `Tensor::ge`, `Tensor::lt`, `Tensor::le`
@@ -94,8 +94,8 @@ equiv: Tensor::{max,min,prod,max_dims,min_dims,prod_dims,max_abs,max_abs_dim,max
 equiv: Tensor::{max_dim_with_indices,min_dim_with_indices} | `Tensor::max_with_indices` y `Tensor::min_with_indices`
 equiv: Tensor::{cummax,cummin,median,median_with_indices,var,var_mean,var_mean_bias,cov} | `Tensor::cummax`, `Tensor::cummin` y `Tensor::median` devuelven valores e índices; `Tensor::var`, `Tensor::var_mean` y `Tensor::cov` reciben la corrección (1 o 0)
 equiv: Tensor::{arange,arange_step,eye,diag_mask,tril_mask,triu_mask,cartesian_grid,one_hot_fill} | `Tensor::arange`, `Tensor::eye`, `Tensor::tril_mask`, `Tensor::triu_mask`, `Tensor::diag_mask`, `Tensor::cartesian_grid` y `Tensor::one_hot_fill`. En las máscaras de forja es cierto lo que se conserva; en las de Burn, lo que se tapa
-equiv: Tensor::{argwhere,argwhere_async,nonzero,nonzero_async,mask_select,mask_select_async,mask_scatter,mask_scatter_async,gather_nd,scatter_nd} | `Tensor::argwhere`, `Tensor::nonzero`, `Tensor::mask_select`, `Tensor::mask_scatter` (con versión asíncrona), `Tensor::gather_nd` y `Tensor::scatter_nd`, que leen los índices en el host
-equiv: Tensor::{select_assign,slice_assign,slice_fill,select_dim} | `Tensor::index_put`, que lee los índices en el host, `Tensor::slice_assign`, `Tensor::slice_fill` y `Tensor::index_axis`
+equiv: Tensor::{argwhere,argwhere_async,nonzero,nonzero_async,mask_select,mask_select_async,mask_scatter,mask_scatter_async,gather_nd,scatter_nd} | `Tensor::argwhere`, `Tensor::nonzero`, `Tensor::mask_select`, `Tensor::mask_scatter` (con versión asíncrona), `Tensor::gather_nd` y `Tensor::scatter_nd`
+equiv: Tensor::{select_assign,slice_assign,slice_fill,select_dim} | `Tensor::index_put`, con índices del host, `Tensor::slice_assign`, `Tensor::slice_fill` y `Tensor::index_axis`
 equiv: Tensor::{split,split_with_sizes,chunk,iter_dim,stack,sum_dims_squeeze,roll,roll_dim} | `Tensor::split`, `Tensor::split_sizes`, `Tensor::chunk`, `Tensor::iter_axis`, `Tensor::stack` y `Tensor::roll`; sum_dims_squeeze es `Tensor::sum_axes` y `Tensor::squeeze`
 equiv: Tensor::{categorical} | `Tensor::categorical`, que sortea en el host
 falta senal: Tensor::{dot,cross} | con el resto de productos de `burn-linalg`

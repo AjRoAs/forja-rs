@@ -66,7 +66,9 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - Hailo: solo se detecta. Su compilador es cerrado y pide registro.
 10. **Navegador, lo que falta:**
    - WebGL 2 solo se ha probado en Linux: faltan Android, Safari y Windows, y Firefox con una GPU real.
-   - Operaciones que leen valores a mitad de camino (`topk`, `sort`, `take_along_axis`, `grid_sample`, `roi_align`...): en WebGPU hacen `panic!`. Necesitan kernels que indexen en la GPU, que también las acelerarían fuera del navegador.
+   - `optim::Lbfgs`, `optim::LossScaler` y `Tensor::categorical` leen valores y no tienen versión `_async`: en WebGPU hacen `panic!`. Los dos primeros deciden el paso siguiente con lo que leen.
+   - Ordenar `F64`, `I64` y `U64` en la GPU: hoy pasan por la CPU, y en WebGPU hacen `panic!`. Harían falta dos pasadas de `argsort`, una por palabra.
+   - WebGL sigue ordenando y agrupando en la CPU. Ordenar por mezclas solo lee, así que cabría en un fragment shader; escribir en posiciones arbitrarias, no.
    - Hilos en la CPU: hacen falta `SharedArrayBuffer`, las cabeceras COOP y COEP y compilar la biblioteca estándar con atómicos. La opción de wgpu que usamos no vale con atómicos.
    - Probar Safari, Windows, macOS y Android.
 11. **Modelos de lenguaje, lo que falta de velocidad (fase 3b hecha).** Con Qwen3-0.6B `Q8_0` forja-llm genera a unas 0,8-0,9 veces la velocidad de llama.cpp en CPU y a 0,65 en CUDA (0,52 con Qwen3-4B `Q4_K_M`) ([resultados](../../forja-llm/docs/RESULTADOS.md#velocidad)). La caché se escribe en su sitio, y la atención, RMSNorm, SwiGLU y RoPE van en una pasada ([lista de núcleos fusionados](BACKENDS.md#operaciones-en-una-pasada)). Queda:
@@ -74,7 +76,6 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Productos con pesos empaquetados en CUDA, con una sola fila:** son el 78 % del tiempo de GPU al generar. Una matriz `Q8_0` de 1024x1024 se lee a unos 130 GB/s, y la de salida (151936x1024) a unos 260, de los 448 de la tarjeta.
    - **WebGL:** no tiene ninguno de los núcleos nuevos, y la caché se copia entera en cada token.
 12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn, su estado en forja y la tarjeta que la cierra. Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
-   - **Índices en el dispositivo:** `take_axis` y `Embedding::lookup` ya los aceptan. `take_along_axis`, `scatter_along_axis`, `index_put`, `gather_nd`, `scatter_nd` y el gradiente de `take_axis` los leen en el host.
    - **Backends de fuera:** `Backend` es público, pero no se puede crear un `Device` con uno escrito en otro crate.
    - **Errores de la GPU:** quedarse sin memoria hace `panic!`; no hay forma de capturarlo.
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.

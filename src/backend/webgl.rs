@@ -891,22 +891,31 @@ impl Backend for WebGl {
         Some(self.run("select", source, &[raw(a), raw(idx)], &[width as i32], count * width))
     }
 
-    fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
-        let (mut table, order) = group_rows(idx, rows);
-        table.extend(order);
-        let table = self.upload_words(table);
-        let source = || {
-            words(
-                "uint word(int i) {
-    int row = i / p[0]; int col = i % p[0];
-    float acc = 0.0;
-    int end = int(B(row + 1));
-    for (int j = int(B(row)); j < end; j++) { acc += uintBitsToFloat(A(int(B(p[1] + 1 + j)) * p[0] + col)); }
-    return floatBitsToUint(acc);
-}",
-            )
+    fn select_reduce(&self, op: Reduce, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
+        let table = self.upload_words(group_rows(idx, rows));
+        let step = match op {
+            Reduce::Sum => "acc + v",
+            Reduce::Prod => "acc * v",
+            Reduce::Max => "mx(acc, v)",
+            Reduce::Min => "mn(acc, v)",
         };
-        self.run("select_add", source, &[raw(a), &table], &[width as i32, rows as i32], rows * width)
+        let source = || {
+            words(&format!(
+                "{}{NAN_FN}uint word(int i) {{
+    int row = i / p[0]; int col = i % p[0];
+    float acc = intBitsToFloat(p[2]);
+    int end = int(B(row + 1));
+    for (int j = int(B(row)); j < end; j++) {{
+        float v = uintBitsToFloat(A(int(B(p[1] + 1 + j)) * p[0] + col));
+        acc = {step};
+    }}
+    return floatBitsToUint(acc);
+}}",
+                glsl(DType::F32)
+            ))
+        };
+        let params = [width as i32, rows as i32, op.identity().to_bits() as i32];
+        self.run(&format!("select_{op:?}"), source, &[raw(a), &table], &params, rows * width)
     }
 
     fn fold(&self, a: &Buf, f: Fold) -> Buf {

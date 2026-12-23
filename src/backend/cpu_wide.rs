@@ -281,13 +281,18 @@ pub(crate) fn reduce(ty: DType, op: Reduce, a: &Buf, dims: [usize; 3]) -> Buf {
     }
 }
 
-fn reduce_int<T: Int>(op: Reduce, a: &Buf, dims: [usize; 3]) -> Buf {
-    let (first, f): (T, fn(T, T) -> T) = match op {
+/// What reducing no integer gives, and how to add one more.
+fn folding<T: Int>(op: Reduce) -> (T, fn(T, T) -> T) {
+    match op {
         Reduce::Sum => (T::zeroed(), T::add),
         Reduce::Max => (T::MIN, T::max),
         Reduce::Min => (T::MAX, T::min),
         Reduce::Prod => (T::ONE, T::mul),
-    };
+    }
+}
+
+fn reduce_int<T: Int>(op: Reduce, a: &Buf, dims: [usize; 3]) -> Buf {
+    let (first, f) = folding::<T>(op);
     rows(a, dims, |x| x.iter().fold(first, |m, &v| f(m, v)), f)
 }
 
@@ -346,19 +351,47 @@ pub(crate) fn matmul(a: &Buf, b: &Buf, d: MatMul) -> Buf {
     write(d.batch * d.m * d.n, |out| product(&a, &b, out, d, 0.0, 1.0))
 }
 
-/// [`Backend::select_add`] on the 64-bit types.
-pub(crate) fn select_add(ty: DType, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
+/// [`Backend::select_reduce`] on the 64-bit types. A row that nothing lands on gets what reducing no
+/// element gives: for integers, 0, 1 or the end of their range.
+pub(crate) fn select_reduce(
+    ty: DType,
+    op: Reduce,
+    a: &Buf,
+    idx: &[u32],
+    rows: usize,
+    width: usize,
+) -> Buf {
+    fn int<T: Int>(op: Reduce, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
+        let (first, f) = folding::<T>(op);
+        reduce_rows(a, idx, rows, width, first, f)
+    }
     match ty {
-        DType::F64 => add_rows(a, idx, rows, width, |x: f64, y| x + y),
-        // Two's complement adds the same way with and without sign.
-        _ => add_rows(a, idx, rows, width, u64::wrapping_add),
+        DType::F64 => {
+            let f = match op {
+                Reduce::Sum => |x: f64, y: f64| x + y,
+                Reduce::Prod => |x: f64, y: f64| x * y,
+                Reduce::Max => larger,
+                Reduce::Min => smaller,
+            };
+            reduce_rows(a, idx, rows, width, f64::from(op.identity()), f)
+        }
+        DType::I64 => int::<i64>(op, a, idx, rows, width),
+        DType::U64 => int::<u64>(op, a, idx, rows, width),
+        _ => unreachable!("{ty:?} is not a 64-bit type"),
     }
 }
 
-fn add_rows<T: Pod>(a: &Buf, idx: &[u32], rows: usize, width: usize, f: impl Fn(T, T) -> T) -> Buf {
+fn reduce_rows<T: Pod>(
+    a: &Buf,
+    idx: &[u32],
+    rows: usize,
+    width: usize,
+    first: T,
+    f: impl Fn(T, T) -> T,
+) -> Buf {
     let a = read::<T>(a, idx.len() * width);
     write(rows * width, |out| {
-        out.fill(T::zeroed());
+        out.fill(first);
         for (i, &r) in idx.iter().enumerate() {
             let to = &mut out[r as usize * width..][..width];
             let from = &a[i * width..][..width];

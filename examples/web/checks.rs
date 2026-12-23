@@ -1,7 +1,9 @@
 //! Operator checks that never block: the PyTorch cases of tests/, the ggml formats, and the
 //! kernels those leave out, against the CPU.
 
-use forja::{DType, Device, Rng, Tensor, io, nn, no_grad};
+use forja::nn::Param;
+use forja::optim::clip_grad_norm_async;
+use forja::{DType, Device, Rng, ScatterReduce, Tensor, io, nn, no_grad};
 use std::collections::BTreeMap;
 
 #[path = "../../tests/cases/ops.rs"]
@@ -83,6 +85,31 @@ pub async fn run(
             end(&name, like_cpu(*tolerance, *f, dev).await);
         }
     }
+    if wanted("operations that wait") {
+        end("operations that wait", waiting(dev).await);
+    }
+    Ok(())
+}
+
+/// The `_async` operations that no PyTorch case covers, against the CPU.
+async fn waiting(dev: &Device) -> Result<(), String> {
+    let mut results = Vec::new();
+    for d in [dev, &Device::cpu()] {
+        let x = (&Tensor::randn(&[6, 32], &mut Rng::new(41), d) * 2.0).floor();
+        let u = x.unique_async(true, None).await;
+        let quantized = x.quantize_async(DType::Q4_0, None).await;
+        let p = Param::new(&x);
+        let mut grads = p.get().square().sum().backward();
+        let params = [("p".to_string(), p.clone())];
+        let norm = clip_grad_norm_async(&params, &mut grads, 0.5).await;
+        let clipped = grads.get(&p.get()).unwrap().clone();
+        let norm = Tensor::full(norm, &[1], d);
+        results.push([u.values, u.inverse, u.counts, quantized.to_dtype(DType::F32), norm, clipped]);
+    }
+    for (i, (got, want)) in results[0].iter().zip(&results[1]).enumerate() {
+        let got = got.to_device_async(&Device::cpu()).await;
+        close(&format!("result {i}"), &got, want, 1e-6).await?;
+    }
     Ok(())
 }
 
@@ -119,7 +146,19 @@ async fn torch(fx: &Fixtures, name: &str, f: &fn(&[Tensor]) -> Tensor) -> Result
     if xs.is_empty() {
         return Err("no fixture".into());
     }
-    let y = f(&xs);
+    // What reads values to know how much to compute has a version that waits for them.
+    let y = match name {
+        "roi_align" | "roi_align_adaptive" => {
+            let o = ops::roi(name == "roi_align_adaptive");
+            xs[0].roi_align_async(&xs[1], &[1, 0, 1], &o).await
+        }
+        "mask_select" => xs[0].mask_select_async(&tensor::mask(xs[0].device())).await,
+        "mask_scatter" => {
+            let mask = tensor::mask(xs[0].device());
+            xs[0].mask_scatter_async(&mask, &xs[1]).await
+        }
+        _ => f(&xs),
+    };
     close("output", &y, &fx[&format!("{name}.y")], 1e-5).await?;
     let grads = (&y * &fx[&format!("{name}.w")]).sum().backward();
     for (i, x) in xs.iter().enumerate() {
@@ -284,6 +323,38 @@ const KERNELS: &[Kernel] = &[
             rope.interleaved = interleaved;
             let (cos, sin) = rope.tables(&[0, 1, 2, 70, 900], d);
             out.push(rope.rotate(&x, &cos, &sin));
+        }
+        out
+    }),
+    ("sorting", 0.0, |d| {
+        // Many ties, both zeros, infinities and NaN.
+        let x = Tensor::cat(&[&floats(d), &(&floats(d) * 4.0).floor().clamp(-9.0, 9.0)], 0);
+        let n = x.len();
+        let lines = Tensor::cat(&[&x, &x.flip(&[0]), &x], 0).reshape(&[3, n]);
+        let mut out = Vec::new();
+        for descending in [false, true] {
+            out.push(x.sort(0, descending).1);
+            out.push(lines.transpose(0, 1).sort(0, descending).1);
+        }
+        out.push(integers(&[5, 100], 37, d).sort(1, false).1);
+        out
+    }),
+    ("scattering", 1e-5, |d| {
+        let mut rng = Rng::new(38);
+        let x = Tensor::randn(&[900], &mut rng, d).requires_grad();
+        let s = Tensor::randn(&[5000], &mut rng, d).requires_grad();
+        let w = Tensor::randn(&[900], &mut rng, d);
+        let to = (0..5000).map(|_| rng.below(800) as i32).collect();
+        let to = Tensor::from_i32(to, &[5000], d);
+        let mut out = vec![x.scatter_along_axis(0, &to, &s, false)];
+        for op in [ScatterReduce::Sum, ScatterReduce::Mean, ScatterReduce::Max, ScatterReduce::Min] {
+            out.push(x.scatter_reduce(0, &to, &s, op, false));
+        }
+        let near_one = &(&s * 0.1) + 1.0;
+        out.push(x.scatter_reduce(0, &to, &near_one, ScatterReduce::Prod, true));
+        for y in out.clone() {
+            let grads = (&y * &w).sum().backward();
+            out.extend([&x, &s].map(|t| grads.get(t).unwrap().clone()));
         }
         out
     }),

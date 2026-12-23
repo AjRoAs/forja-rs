@@ -130,8 +130,8 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | equivalente | `Tensor::var_bias` | `Tensor::var_axes` |  |
 | equivalente | `Tensor::{argsort, argsort_descending, sort, sort_descending, sort_descending_with_indices, sort_with_indices}` | `Tensor::sort`, que devuelve valores e índices |  |
 | equivalente | `Tensor::{argtopk, topk, topk_with_indices}` | `Tensor::topk`, que devuelve valores e índices |  |
-| equivalente | `Tensor::gather` | `Tensor::take_along_axis`, que lee los índices en el host |  |
-| equivalente | `Tensor::scatter` | `Tensor::scatter_along_axis` y `Tensor::scatter_reduce`, que leen los índices en el host |  |
+| equivalente | `Tensor::gather` | `Tensor::take_along_axis` |  |
+| equivalente | `Tensor::scatter` | `Tensor::scatter_along_axis` y `Tensor::scatter_reduce` |  |
 | equivalente | `Tensor::select` | `Tensor::take_axis`, con los índices en un tensor que no sale del dispositivo; `Tensor::index_select` con índices del host |  |
 | equivalente | `Tensor::repeat_dim` | `Tensor::repeat` |  |
 | equivalente | `Tensor::{equal, greater, greater_equal, lower, lower_equal, not_equal}` | `Tensor::eq`, `Tensor::ne`, `Tensor::gt`, `Tensor::ge`, `Tensor::lt`, `Tensor::le` |  |
@@ -170,8 +170,8 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | equivalente | `Tensor::{max_dim_with_indices, min_dim_with_indices}` | `Tensor::max_with_indices` y `Tensor::min_with_indices` |  |
 | equivalente | `Tensor::{cov, cummax, cummin, median, median_with_indices, var, var_mean, var_mean_bias}` | `Tensor::cummax`, `Tensor::cummin` y `Tensor::median` devuelven valores e índices; `Tensor::var`, `Tensor::var_mean` y `Tensor::cov` reciben la corrección (1 o 0) |  |
 | equivalente | `Tensor::{arange, arange_step, cartesian_grid, diag_mask, eye, one_hot_fill, tril_mask, triu_mask}` | `Tensor::arange`, `Tensor::eye`, `Tensor::tril_mask`, `Tensor::triu_mask`, `Tensor::diag_mask`, `Tensor::cartesian_grid` y `Tensor::one_hot_fill`. En las máscaras de forja es cierto lo que se conserva; en las de Burn, lo que se tapa |  |
-| equivalente | `Tensor::{argwhere, argwhere_async, gather_nd, mask_scatter, mask_scatter_async, mask_select, mask_select_async, nonzero, nonzero_async, scatter_nd}` | `Tensor::argwhere`, `Tensor::nonzero`, `Tensor::mask_select`, `Tensor::mask_scatter` (con versión asíncrona), `Tensor::gather_nd` y `Tensor::scatter_nd`, que leen los índices en el host |  |
-| equivalente | `Tensor::{select_assign, select_dim, slice_assign, slice_fill}` | `Tensor::index_put`, que lee los índices en el host, `Tensor::slice_assign`, `Tensor::slice_fill` y `Tensor::index_axis` |  |
+| equivalente | `Tensor::{argwhere, argwhere_async, gather_nd, mask_scatter, mask_scatter_async, mask_select, mask_select_async, nonzero, nonzero_async, scatter_nd}` | `Tensor::argwhere`, `Tensor::nonzero`, `Tensor::mask_select`, `Tensor::mask_scatter` (con versión asíncrona), `Tensor::gather_nd` y `Tensor::scatter_nd` |  |
+| equivalente | `Tensor::{select_assign, select_dim, slice_assign, slice_fill}` | `Tensor::index_put`, con índices del host, `Tensor::slice_assign`, `Tensor::slice_fill` y `Tensor::index_axis` |  |
 | equivalente | `Tensor::{chunk, iter_dim, roll, roll_dim, split, split_with_sizes, stack, sum_dims_squeeze}` | `Tensor::split`, `Tensor::split_sizes`, `Tensor::chunk`, `Tensor::iter_axis`, `Tensor::stack` y `Tensor::roll`; sum_dims_squeeze es `Tensor::sum_axes` y `Tensor::squeeze` |  |
 | equivalente | `Tensor::categorical` | `Tensor::categorical`, que sortea en el host |  |
 | equivalente | `einsum`, `EinsumOperand` | `Tensor::einsum` |  |
