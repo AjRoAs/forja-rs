@@ -12,6 +12,7 @@ mod dtype;
 pub mod io;
 pub mod nn;
 pub mod optim;
+pub mod parallel;
 mod quant;
 mod rng;
 mod tensor;

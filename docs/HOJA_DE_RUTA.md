@@ -23,7 +23,7 @@ Con los tests oficiales de operadores de ONNX: el porcentaje que pasa es la cobe
 | 4. transcribe-rs | Sustituir Burn, familia a familia: Whisper, luego Parakeet y el resto | Las 25 familias dan el mismo texto que hoy y no van más lentas |
 | 5. Difusión | VAE, U-Net y DiT | Con el mismo ruido inicial, la imagen coincide con la de diffusers |
 | 6. Grafos | Capturar el modelo entero: importar ONNX, fusionar operaciones y enviarlo completo a NPU y Coral | Un modelo completo corre en una NPU sin volver a la CPU en cada paso |
-| 7. Entrenar a escala | Reanudar, recorte de gradientes, planificadores, checkpointing, LoRA, varias GPU | Un entrenamiento interrumpido y reanudado da los mismos pesos |
+| 7. Entrenar a escala ✅ | Reanudar, recorte de gradientes, planificadores, checkpointing, LoRA, varias GPU | Un entrenamiento interrumpido y reanudado da los mismos pesos. Hoy: bit a bit en todos los dispositivos (`tests/training.rs`) y con MNIST en una GPU y en dos a la vez (`examples/mnist --checkpoint`) |
 
 La fase 1 fue primero porque cambiaba el trait `Backend`: cuantos más backends y operaciones haya, más caro sale. Las fases 3, 4 y 5 son la prueba de que la base es genérica: si una obliga a meter algo suyo en forja, el diseño está mal.
 

@@ -34,7 +34,13 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 5. **Integración continua** en Windows, macOS y Linux ARM64.
 6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). La fase 2 está completa; de ONNX faltan sobre todo operaciones de bits, cuantizadas y de otras fases.
 7. **Velocidad de las operaciones de la fase 2** ([tiempos](COMPARATIVA.md#operaciones-de-la-fase-2-en-modelos-de-voz)). La convolución por canales, la normalización y la STFT ya tienen camino rápido en CPU. Quedan: el LSTM en GPU, 30 veces más lento que PyTorch porque cada paso lanza una docena de núcleos; GroupNorm, 6 a 9 veces; la STFT, `O(n²)` por trama, 4 veces; la convolución con grupos o dilatación, que copia sus ventanas, y `topk`, `sort` y los índices, que pasan por la CPU. Los núcleos de `normalize`, `depthwise` y `lstm_cell` solo existen en CPU.
-8. **Aceleradores externos como Google Coral (Edge TPU).** Solo inferencia y en `int8`. Por decidir: cómo generar sus programas, porque el compilador de Google es cerrado. Otros candidatos: Hailo y similares.
+8. **Entrenar a escala, lo que falta** (la fase 7 está hecha):
+   - **Varias GPU sin pasar por la CPU.** `DataParallel` baja los gradientes a la CPU y los sube a la primera GPU en cada paso, y luego copia los pesos a las demás. Falta copiar entre GPU directamente (CUDA peer-to-peer, NCCL o RCCL, todos cargados en tiempo de ejecución) y solapar el intercambio con el paso siguiente. Con la RTX 5060 Ti y la Radeon 880M de esta máquina no compensa: MNIST pasa de 0,5 s por época en la NVIDIA sola a 2-3 s con las dos, porque la integrada es 7 veces más lenta; repartir 3 a 1 deja 2,0 s. Hace falta una máquina con dos GPU parecidas para medir la ganancia de verdad.
+   - **Repartir el modelo** entre GPU (por capas o por tensores, y estados del optimizador repartidos al estilo ZeRO/FSDP) para modelos que no caben en una.
+   - **Precisión mixta.** Con parámetros en `bf16` o `f16`, `AdamW` calcula en `f32` pero guarda el resultado en el tipo del parámetro, así que los pasos pequeños se pierden; falta una copia maestra en `f32` y el escalado de la pérdida para `f16`.
+   - **LoRA** solo en `Linear`: falta en convoluciones y embeddings, y el dropout propio del adaptador (`lora_dropout` de PEFT). Los adaptadores se guardan con `io::save_params(lora_params(...))`, con los nombres de PEFT dentro de cada capa, pero sin su `adapter_config.json`.
+   - **Planificadores con estado** (`ReduceLROnPlateau`) y `OneCycleLR`, que también cambia el momento.
+9. **Aceleradores externos como Google Coral (Edge TPU).** Solo inferencia y en `int8`. Por decidir: cómo generar sus programas, porque el compilador de Google es cerrado. Otros candidatos: Hailo y similares.
 
 ## Sin explicar
 

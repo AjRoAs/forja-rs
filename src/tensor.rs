@@ -20,6 +20,8 @@ mod resize;
 mod sample;
 #[path = "tensor/signal.rs"]
 mod signal;
+#[path = "tensor/train.rs"]
+mod train;
 #[path = "tensor/types.rs"]
 mod types;
 
@@ -67,6 +69,7 @@ impl Drop for Node {
 pub struct Tensor(Arc<Node>);
 
 /// Gradients by leaf tensor, as returned by [`Tensor::backward`].
+#[derive(Default)]
 pub struct Grads(HashMap<u64, Tensor>);
 
 impl Grads {
@@ -423,6 +426,13 @@ impl Tensor {
             "backward() needs a scalar, got shape {:?}",
             self.shape()
         );
+        self.backward_with(&Tensor::ones(self.shape(), self.device()))
+    }
+
+    /// Gradients of every leaf when the gradient of this tensor is `grad`, of the same shape: the
+    /// gradients of `(self * grad).sum()`.
+    pub fn backward_with(&self, grad: &Tensor) -> Grads {
+        assert_eq!(grad.shape(), self.shape(), "backward_with: gradient shape");
         let mut leaves = HashMap::new();
         if !self.0.requires_grad {
             return Grads(leaves);
@@ -432,10 +442,7 @@ impl Tensor {
             let mut pending = BTreeMap::new();
             pending.insert(
                 self.0.id,
-                (
-                    self.clone(),
-                    Tensor::ones(self.shape(), self.device()).to_dtype(self.dtype()),
-                ),
+                (self.clone(), grad.detach().to_dtype(self.dtype())),
             );
             while let Some((id, (t, grad))) = pending.pop_last() {
                 let Some(backward) = &t.0.backward else {
