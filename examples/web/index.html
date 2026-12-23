@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>forja in the browser</title>
+<style>
+  body { font: 16px/1.5 system-ui; max-width: 44rem; margin: 2rem auto; padding: 0 1rem; }
+  pre { background: #8882; padding: 1rem; min-height: 12rem; white-space: pre-wrap; }
+</style>
+<h1>forja in the browser</h1>
+<p>
+  <label>Device
+    <select id="device">
+      <option value="gpu:0">WebGPU</option>
+      <option value="cpu">CPU (WebAssembly)</option>
+    </select>
+  </label>
+  <button data-task="mnist">Train MNIST for an epoch</button>
+  <button data-task="ops">Check the operators</button>
+</p>
+<pre id="log"></pre>
+<script type="module">
+  const log = (line) => {
+    const pre = document.getElementById("log");
+    pre.textContent += line + "\n";
+    pre.scrollTop = pre.scrollHeight;
+  };
+  // The start of the panic of an operation that reads a tensor on the GPU without `_async`.
+  const BLOCKS = "a browser cannot wait for the GPU";
+
+  /** Runs a task in a new worker. Checks that panic end the module: a new one goes on after them. */
+  function run(task, device) {
+    const report = { task, device, name: "", passed: [], failed: [], blocking: [], result: null };
+    const attempt = (first) => new Promise((resolve) => {
+      const worker = new Worker("worker.js", { type: "module" });
+      const finish = (next) => {
+        worker.onmessage = worker.onerror = null;
+        worker.terminate();
+        resolve(next);
+      };
+      let [check, number] = ["", first];
+      worker.onerror = (e) => { report.failed.push(`worker: ${e.message}`); finish(null); };
+      worker.onmessage = ({ data: { kind, text } }) => {
+        if (kind === "device") report.name = text;
+        else if (kind === "log") log(text);
+        else if (kind === "start") { check = text; number++; }
+        else if (kind === "pass") report.passed.push(text);
+        else if (kind === "fail") { report.failed.push(text); log(`FAILED ${text}`); }
+        else if (kind === "done") { report.result = JSON.parse(text); finish(null); }
+        else if (kind === "panic" && check) {
+          if (text.includes(BLOCKS)) report.blocking.push(check);
+          else { report.failed.push(`${check}: ${text}`); log(`FAILED ${check}: ${text}`); }
+          finish(number);
+        } else { report.failed.push(text); log(`${kind}: ${text}`); finish(null); }
+      };
+      worker.postMessage({ task, device, first });
+    });
+    return (async () => {
+      for (let next = 0; next !== null;) next = await attempt(next);
+      log(`${report.name}: ${report.failed.length} failed` + (task === "ops"
+        ? `, ${report.passed.length} passed, ${report.blocking.length} need the CPU in a browser`
+        : `\n${JSON.stringify(report.result, null, 1)}`));
+      return report;
+    })();
+  }
+
+  const buttons = document.querySelectorAll("button");
+  buttons.forEach((b) => b.onclick = async () => {
+    buttons.forEach((b) => b.disabled = true);
+    document.getElementById("log").textContent = "";
+    await run(b.dataset.task, document.getElementById("device").value);
+    buttons.forEach((b) => b.disabled = false);
+  });
+
+  // scripts/web.py opens ?run=ops@gpu:0,mnist@cpu and waits for the reports.
+  const tasks = new URLSearchParams(location.search).get("run");
+  if (tasks) {
+    const reports = [];
+    for (const t of tasks.split(",")) reports.push(await run(...t.split("@")));
+    await fetch("result", { method: "POST", body: JSON.stringify({ agent: navigator.userAgent, reports }) });
+  }
+</script>
+</html>

@@ -997,39 +997,23 @@ pub fn run(n: &Node, ins: &[Option<V>]) -> Option<Out> {
             let t = t!(x()).to_dtype(DType::F32);
             let scale = t!(y());
             let zp = opt(ins, 2);
-            let dims = t.shape().to_vec();
-            let ch = |v: &Tensor| per_axis(n, v, &dims);
             // The type of the zero point, else `output_dtype`, else uint8.
             let to = match (zp, n.int("output_dtype", 0)) {
                 (Some(z), _) => z.t.dtype(),
                 (None, 0) => DType::U8,
                 (None, d) => t!(crate::ops::onnx_type(d)),
             };
-            let mut q = &t / &ch(scale);
-            if !to.is_small_float() {
-                q = q.round();
+            if to.is_small_float() && n.int("saturate", 1) == 0 {
+                return Some(Err("saturate 0".into()));
             }
-            if let Some(z) = zp {
-                q = &q + &ch(&z.t.to_dtype(DType::F32));
-            }
-            if to.is_small_float() {
-                return Some(Ok(vec![V::new(crate::ops::cast(n, &q, to))]));
-            }
-            let bits = if to == DType::I32 { 32 } else { to.bits().unwrap() as i32 };
-            let signed = !matches!(to, DType::U8 | DType::U16 | DType::U4 | DType::U2);
-            let (lo, hi) = if signed { (-(2f64.powi(bits - 1)), 2f64.powi(bits - 1) - 1.0) } else { (0.0, 2f64.powi(bits) - 1.0) };
-            one(q.clamp(lo as f32, hi as f32).to_dtype(to))
+            let (axis, block) = (n.int("axis", 1) as isize, n.int("block_size", 0) as usize);
+            one(t.quantize_linear(scale, zp.map(|z| &z.t), axis, block, to))
         }
         "DequantizeLinear" => {
-            let t = t!(x()).to_dtype(DType::F32);
-            let scale = t!(y());
-            let dims = t.shape().to_vec();
-            let ch = |v: &Tensor| per_axis(n, v, &dims);
-            let mut v = t;
-            if let Some(z) = opt(ins, 2) {
-                v = &v - &ch(&z.t.to_dtype(DType::F32));
-            }
-            one((&v * &ch(scale)).to_dtype(scale.dtype()))
+            let t = t!(x());
+            let (scale, zero) = (t!(y()), opt(ins, 2).map(|z| &z.t));
+            let (axis, block) = (n.int("axis", 1) as isize, n.int("block_size", 0) as usize);
+            one(t.dequantize_linear(scale, zero, axis, block))
         }
         "Einsum" => {
             let eq = n.string("equation", "");
@@ -1051,25 +1035,6 @@ pub fn run(n: &Node, ins: &[Option<V>]) -> Option<Out> {
         "Softmax" | "LogSoftmax" if n.opset >= 13 => one(softmax_like(n, t!(x()), n.op == "LogSoftmax")),
         _ => return None,
     })
-}
-
-/// A per-axis quantization parameter shaped to broadcast along `axis` (default 1).
-/// With `block_size`, each value covers that many consecutive elements of `axis`.
-fn per_axis(n: &Node, v: &Tensor, dims: &[usize]) -> Tensor {
-    let rank = dims.len();
-    if v.len() == 1 || rank == 0 {
-        return v.reshape(&[]);
-    }
-    let block = n.int("block_size", 0) as usize;
-    if block > 0 {
-        let a = axis(n.int("axis", 1), rank);
-        let idx: Vec<u32> = (0..dims[a]).map(|i| (i / block) as u32).collect();
-        return v.to_dtype(DType::F32).index_select(a as isize, &idx);
-    }
-    let a = axis(n.int("axis", 1), rank);
-    let mut s = vec![1; rank];
-    s[a] = v.len();
-    v.to_dtype(DType::F32).reshape(&s)
 }
 
 trait Lane {

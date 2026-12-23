@@ -1,6 +1,7 @@
 //! Times single operations. Usage: cargo run --release --example bench -- [device]...
 
-use forja::{ConvOptions, DType, Device, Rng, Tensor, nn};
+use forja::nn::{Checkpoint, Module, QuantLinear};
+use forja::{BlockFormat, BlockWeight, ConvOptions, DType, Device, Rng, Tensor, nn};
 use std::time::Instant;
 
 /// Best of 7 in milliseconds after two warm-up runs. Reading one element back waits for the device.
@@ -53,11 +54,46 @@ fn speech(d: &Device, rng: &mut Rng) {
     println!("  STFT of 30 s at 16 kHz, 400/160 (Whisper): {ms:.2} ms");
 }
 
+/// Weights in block formats, at the sizes of `scripts/bench_blocks.py` for the libraries of each.
+fn blocks(d: &Device, rng: &mut Rng) -> Result<(), forja::Error> {
+    const SIZE: usize = 4096;
+    let cpu = Device::cpu();
+    let w = Tensor::randn(&[SIZE, SIZE], rng, &cpu);
+    let report = |name: &str, mib: f64, f: &dyn Fn(&Tensor) -> Tensor, rng: &mut Rng| {
+        let ms = [1, 4, 16, 256].map(|m| {
+            let x = Tensor::randn(&[m, SIZE], rng, d);
+            format!("{:.2}", time(|| f(&x)))
+        });
+        println!("  {name} ({mib:.1} MiB) by 1, 4, 16, 256 rows: {} ms", ms.join(", "));
+    };
+    let wide = w.to_device(d);
+    report("F32", 64.0, &|x| x.matmul_t(&wide), rng);
+    use BlockFormat::*;
+    for format in [MXFP8_E4M3, MXFP8_E5M2, MXFP6_E3M2, MXFP6_E2M3, MXINT8, NVFP4, NF4, FP4] {
+        let w = BlockWeight::quantize(&w, format)?.to_device(d);
+        report(&format!("{format:?}"), w.bytes() as f64 / 1048576.0, &|x| w.product(x), rng);
+    }
+    // Random codes in groups of 128 with varying zeros, as a GPTQ file has them.
+    let word = |rng: &mut Rng| (rng.uniform() * 65536.0) as i32 | ((rng.uniform() * 65536.0) as i32) << 16;
+    let mut words = |n: usize| (0..n).map(|_| word(rng)).collect::<Vec<i32>>();
+    let (codes, zeros) = (words(SIZE / 8 * SIZE), words(32 * SIZE / 8));
+    let file = [
+        ("w.qweight", Tensor::from_i32(codes, &[SIZE / 8, SIZE], &cpu)),
+        ("w.qzeros", Tensor::from_i32(zeros, &[32, SIZE / 8], &cpu)),
+        ("w.scales", Tensor::full(0.01, &[32, SIZE], &cpu)),
+    ];
+    let file = file.map(|(n, t)| (n.to_string(), t)).into();
+    let layer = QuantLinear::load(&file, "w", Checkpoint::Gptq, d)?;
+    report("GPTQ 4 bits", layer.weight.bytes() as f64 / 1048576.0, &|x| layer.forward(x), rng);
+    Ok(())
+}
+
 fn main() -> Result<(), forja::Error> {
-    // `--speech` times only the operations of speech models.
+    // `--speech` times only the operations of speech models, `--blocks` only block weights.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let only_speech = args.iter().any(|a| a == "--speech");
-    let mut names: Vec<String> = args.into_iter().filter(|a| a != "--speech").collect();
+    let only_blocks = args.iter().any(|a| a == "--blocks");
+    let mut names: Vec<String> = args.into_iter().filter(|a| !a.starts_with("--")).collect();
     if names.is_empty() {
         names.push("cpu".into());
     }
@@ -67,6 +103,10 @@ fn main() -> Result<(), forja::Error> {
         println!("{d:?}");
         if only_speech {
             speech(&d, &mut rng);
+            continue;
+        }
+        if only_blocks {
+            blocks(&d, &mut rng)?;
             continue;
         }
         for n in [256, 1024, 2048] {
@@ -129,8 +169,19 @@ fn main() -> Result<(), forja::Error> {
             DType::MXFP4,
             DType::TQ1_0,
             DType::TQ2_0,
+            DType::IQ1_S,
+            DType::IQ1_M,
+            DType::IQ2_XXS,
+            DType::IQ2_XS,
+            DType::IQ2_S,
+            DType::IQ3_XXS,
+            DType::IQ3_S,
         ] {
-            let w = w.to_dtype(dtype);
+            let w = if dtype.is_grid() {
+                w.quantize(dtype, Some(&[1.0; 4096]))
+            } else {
+                w.to_dtype(dtype)
+            };
             let ms = [1, 4, 16, 32, 64, 256].map(|m| {
                 let x = Tensor::randn(&[m, 4096], &mut rng, &d);
                 format!("{:.2}", time(|| x.matmul_t(&w)))

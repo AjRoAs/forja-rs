@@ -1,8 +1,12 @@
-//! GPU backend over wgpu: Vulkan, Metal and DX12 with one set of WGSL kernels.
+//! GPU backend over wgpu: Vulkan, Metal, DX12 and the browser's WebGPU with one set of WGSL kernels.
 //!
 //! Dispatches are queued and submitted in groups. Released buffers go back to a pool and may be
 //! reused while earlier dispatches are still queued: every write happens in queue order, so the
 //! earlier reader always runs first. Host data therefore always gets a new buffer.
+//!
+//! In a browser nothing may block: opening a device takes a future, only `download_async` reads
+//! results, errors are kept until then, and buffers are destroyed by hand, so that their memory
+//! does not wait for the garbage collector.
 
 use super::elements::{Minifloat, Special};
 use super::*;
@@ -25,28 +29,32 @@ const STAGING_BYTES: u64 = 16 << 20;
 /// Bytes uploaded between waits for their staging copies to be freed. On a GPU that shares the
 /// memory of the host those compete for its fast heap with the weights of a model being loaded.
 const UPLOAD_BYTES: u64 = 32 << 20;
+const WEB: bool = cfg!(target_arch = "wasm32");
 
 #[derive(Default)]
 struct Pool {
     free: HashMap<u64, Vec<wgpu::Buffer>>,
     bytes: u64,
+    /// Browser only: released buffers, to destroy once the work queued on them is submitted.
+    retired: Vec<wgpu::Buffer>,
 }
 
 struct GpuBuf {
     buf: Option<wgpu::Buffer>,
-    /// None for buffers of arbitrary size, which are not reused.
-    pool: Option<Arc<Mutex<Pool>>>,
+    pool: Arc<Mutex<Pool>>,
+    /// False for buffers of arbitrary size.
+    reusable: bool,
 }
 
 impl Drop for GpuBuf {
     fn drop(&mut self) {
-        let (Some(buf), Some(pool)) = (self.buf.take(), &self.pool) else {
-            return;
-        };
-        let mut pool = pool.lock().unwrap();
-        if pool.bytes + buf.size() <= POOL_BYTES {
+        let Some(buf) = self.buf.take() else { return };
+        let mut pool = self.pool.lock().unwrap();
+        if self.reusable && pool.bytes + buf.size() <= POOL_BYTES {
             pool.bytes += buf.size();
             pool.free.entry(buf.size()).or_default().push(buf);
+        } else if WEB {
+            pool.retired.push(buf);
         }
     }
 }
@@ -75,12 +83,78 @@ pub struct Gpu {
     state: Mutex<State>,
     staging: Mutex<Option<wgpu::Buffer>>,
     uploaded: AtomicU64,
+    /// Browser only: the first error since the device was opened.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    error: Arc<Mutex<Option<String>>>,
+    /// The grids of the IQ formats, made for the first one used.
+    grids: std::sync::OnceLock<wgpu::Buffer>,
 }
 
-pub(crate) fn adapters() -> Vec<wgpu::Adapter> {
+fn instance() -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::PRIMARY;
-    pollster::block_on(wgpu::Instance::new(desc).enumerate_adapters(wgpu::Backends::PRIMARY))
+    wgpu::Instance::new(desc)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn adapters() -> Vec<wgpu::Adapter> {
+    pollster::block_on(instance().enumerate_adapters(wgpu::Backends::PRIMARY))
+}
+
+/// The one adapter a browser offers, if any.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn web_adapter() -> Option<wgpu::Adapter> {
+    let options = wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    };
+    instance().request_adapter(&options).await.ok()
+}
+
+/// Browsers hide the model.
+pub(crate) fn adapter_name(info: &wgpu::AdapterInfo) -> String {
+    let name = if info.name.is_empty() { "GPU" } else { &info.name };
+    format!("{name} ({:?})", info.backend)
+}
+
+/// The words of a mapped buffer.
+fn read(staging: &wgpu::Buffer, words: usize) -> Vec<u32> {
+    let view = staging.get_mapped_range(..words as u64 * 4).expect("GPU readback failed");
+    // The mapping has no alignment guarantee, so copy bytes.
+    let mut out = vec![0u32; words];
+    bytemuck::cast_slice_mut::<u32, u8>(&mut out).copy_from_slice(&view);
+    out
+}
+
+/// Resolves when a buffer is mapped, with whether that worked.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Default)]
+struct Mapped(Arc<Mutex<(Option<bool>, Option<std::task::Waker>)>>);
+
+#[cfg(target_arch = "wasm32")]
+impl Mapped {
+    fn set(&self, ok: bool) {
+        let mut state = self.0.lock().unwrap();
+        state.0 = Some(ok);
+        let waker = state.1.take();
+        drop(state);
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Future for Mapped {
+    type Output = bool;
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<bool> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(ok) = state.0 {
+            return std::task::Poll::Ready(ok);
+        }
+        state.1 = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    }
 }
 
 fn raw(b: &Buf) -> &wgpu::Buffer {
@@ -134,10 +208,11 @@ fn erf_wgsl() -> String {
     )
 }
 
-/// C's `powf` for WGSL, whose `pow` is undefined for negative bases.
+/// C's `powf` for WGSL, whose `pow` is undefined for negative bases. The NaN is made from `y`
+/// because Chrome rejects a constant one.
 const POW_FN: &str = "fn pw(x: f32, y: f32) -> f32 {\n\
     if (x >= 0.0) { return select(pow(x, y), 1.0, y == 0.0); }\n\
-    if (y != floor(y)) { return bitcast<f32>(0x7fc00000u); }\n\
+    if (y != floor(y)) { return bitcast<f32>(bitcast<u32>(y) | 0x7fc00000u); }\n\
     let r = pow(-x, y);\n\
     return select(r, -r, floor(y * 0.5) * 2.0 != y);\n}\n";
 
@@ -153,20 +228,40 @@ fn grid(len: usize) -> [u32; 3] {
 }
 
 impl Gpu {
-    pub(crate) fn new(adapter: &wgpu::Adapter) -> Result<Gpu> {
+    fn grids(&self) -> &wgpu::Buffer {
+        self.grids.get_or_init(|| {
+            let pairs = crate::quant::LEVELS.as_chunks::<2>().0.iter();
+            let words: Vec<u32> = pairs.map(|&[a, b]| a as u32 | (b as u32) << 16).collect();
+            self.host_buffer(bytemuck::cast_slice(&words))
+        })
+    }
+
+    pub(crate) async fn open(adapter: &wgpu::Adapter) -> Result<Gpu> {
         let info = adapter.get_info();
         let limits = adapter.limits();
         let max_bytes = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let name = adapter_name(&info);
+        let desc = wgpu::DeviceDescriptor {
             label: Some("forja"),
             required_limits: limits,
             ..Default::default()
-        }))
-        .map_err(|e| Error::Device(format!("{}: {e}", info.name)))?;
+        };
+        let (device, queue) = adapter
+            .request_device(&desc)
+            .await
+            .map_err(|e| Error::Device(format!("{name}: {e}")))?;
+        let error: Arc<Mutex<Option<String>>> = Default::default();
+        if WEB {
+            // Elsewhere wgpu panics in the call that fails. A browser reports it later.
+            let first = error.clone();
+            device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+                first.lock().unwrap().get_or_insert_with(|| e.to_string());
+            }));
+        }
         Ok(Gpu {
-            name: format!("{} ({:?})", info.name, info.backend),
+            name,
             integrated: info.device_type == wgpu::DeviceType::IntegratedGpu,
             device,
             queue,
@@ -175,6 +270,8 @@ impl Gpu {
             state: Default::default(),
             staging: Default::default(),
             uploaded: Default::default(),
+            error,
+            grids: Default::default(),
         })
     }
 
@@ -205,7 +302,17 @@ impl Gpu {
         });
         GpuBuf {
             buf: Some(buf),
-            pool: Some(self.pool.clone()),
+            pool: self.pool.clone(),
+            reusable: true,
+        }
+    }
+
+    /// Host data in a buffer that lasts as long as the handle.
+    fn host(&self, bytes: &[u8]) -> GpuBuf {
+        GpuBuf {
+            buf: Some(self.host_buffer(bytes)),
+            pool: self.pool.clone(),
+            reusable: false,
         }
     }
 
@@ -263,7 +370,10 @@ impl Gpu {
             None => {
                 let b = self.host_buffer(bytemuck::cast_slice(&params));
                 if st.params.len() >= PARAM_CACHE {
-                    st.params.clear();
+                    let old = std::mem::take(&mut st.params);
+                    if WEB {
+                        self.pool.lock().unwrap().retired.extend(old.into_values());
+                    }
                 }
                 st.params.insert(params, b.clone());
                 b
@@ -352,8 +462,15 @@ impl Gpu {
         if let Some((src, dst, bytes)) = copy {
             enc.copy_buffer_to_buffer(src, 0, dst, 0, bytes);
         }
-        st.in_flight
-            .push_back(self.queue.submit([enc.finish()]).expect("GPU device lost"));
+        let submission = self.queue.submit([enc.finish()]);
+        if WEB {
+            // `submission` is always `None` there; a lost device fails the next read. Nothing queued
+            // uses the retired buffers any more, and work already submitted still finishes.
+            let retired = std::mem::take(&mut self.pool.lock().unwrap().retired);
+            retired.iter().for_each(wgpu::Buffer::destroy);
+            return;
+        }
+        st.in_flight.push_back(submission.expect("GPU device lost"));
         if st.in_flight.len() > MAX_IN_FLIGHT {
             let oldest = st.in_flight.pop_front();
             self.device
@@ -363,6 +480,25 @@ impl Gpu {
                 })
                 .expect("GPU device lost");
         }
+    }
+
+    /// Submits the queued work and a copy of the first `words` words of `a` to a buffer to
+    /// read them from, the one of the last download if it is large enough.
+    fn staging(&self, a: &Buf, words: usize) -> wgpu::Buffer {
+        let bytes = words as u64 * 4;
+        // Mapping memory for the first time costs more than a small copy.
+        let kept = self.staging.lock().unwrap().take();
+        let staging = kept.filter(|b| b.size() >= bytes).unwrap_or_else(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: size_class(bytes).min(self.max_bytes / 4 * 4),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let mut st = self.state.lock().unwrap();
+        self.flush(&mut st, Some((raw(a), &staging, bytes)));
+        staging
     }
 }
 
@@ -617,6 +753,34 @@ fn unpack_fn(ty: DType) -> String {
             }
             return y;"
             .into(),
+        DType::IQ1_S => "let high = u16_at(b + 17u + s);
+            let at = byte(b, 2u + 4u * s + q / 2u) | (((high >> (3u * (q / 2u))) & 7u) << 8u);
+            return (twos(point(IQ1S + at) >> (8u * (q % 2u))) << 3u) | ((1u - (high >> 15u)) * 0x02020202u);"
+            .into(),
+        DType::IQ1_M => "let high = u16_at(b + 16u + s) >> (4u * (q / 2u));
+            let at = byte(b, 4u * s + q / 2u) | ((high & 7u) << 8u);
+            return (twos(point(IQ1S + at) >> (8u * (q % 2u))) << 3u) | ((1u - ((high >> 3u) & 1u)) * 0x02020202u);"
+            .into(),
+        DType::IQ2_XXS => "let signs = even((word(b + 3u + 4u * s) >> (7u * (q / 2u))) & 127u);
+            return three(point(IQ2XXS + byte(b, 2u + 8u * s + q / 2u)), signs, q % 2u);"
+            .into(),
+        DType::IQ2_XS => "let v = u16_at(b + 1u + 4u * s + q / 2u);
+            return three(point(IQ2XS + (v & 511u)), even(v >> 9u), q % 2u);"
+            .into(),
+        DType::IQ2_S => "let l = q / 2u;
+            let at = byte(b, 2u + 4u * s + l) | (((byte(b, 66u + s) >> (2u * l)) & 3u) << 8u);
+            return three(point(IQ2S + at), byte(b, 34u + 4u * s + l), q % 2u);"
+            .into(),
+        DType::IQ3_XXS => "let signs = even((word(b + 33u + 2u * s) >> (7u * (q / 2u))) & 127u);
+            let y = threes(point(IQ3XXS + byte(b, 2u + 8u * s + q)));
+            // 4, 12, 20... 52, and 62 for the last.
+            let v = 0x04040404u + 8u * y + 2u * (y & (y >> 1u) & (y >> 2u) & 0x01010101u);
+            return signed(v, signs >> (4u * (q % 2u)));"
+            .into(),
+        DType::IQ3_S => "let at = byte(b, 2u + 8u * s + q) | (((byte(b, 66u + s) >> q) & 1u) << 8u);
+            let v = 0x01010101u + 2u * threes(point(IQ3S + at));
+            return signed(v, byte(b, 74u + 4u * s + q / 2u) >> (4u * (q % 2u)));"
+            .into(),
         _ => String::new(),
     };
     let codes = match ty {
@@ -662,6 +826,22 @@ fn unpack_fn(ty: DType) -> String {
             "return 0.0;",
         ),
         DType::TQ1_0 => ("return f16_at(b + 26u);", "return 0.0;"),
+        DType::IQ1_S => ("return odd(f16_at(b) * 0.125, (u16_at(b + 17u + s) >> 12u) & 7u);", "return 0.0;"),
+        DType::IQ1_M => (
+            "let d = (u16_at(b + 24u) >> 12u) | ((u16_at(b + 25u) >> 8u) & 0xf0u)
+                | ((u16_at(b + 26u) >> 4u) & 0xf00u) | (u16_at(b + 27u) & 0xf000u);
+            let v = (u16_at(b + 24u + s / 2u) >> (6u * (s % 2u) + 3u * h)) & 7u;
+            return odd(unpack2x16float(d).x * 0.125, v);",
+            "return 0.0;",
+        ),
+        DType::IQ2_XXS => ("return odd(f16_at(b) * 0.125, byte(b, 9u + 8u * s) >> 4u);", "return 0.0;"),
+        DType::IQ2_XS => ("return odd(f16_at(b) * 0.125, (byte(b, 66u + s) >> (4u * h)) & 15u);", "return 0.0;"),
+        DType::IQ2_S => ("return odd(f16_at(b) * 0.125, (byte(b, 74u + s) >> (4u * h)) & 15u);", "return 0.0;"),
+        DType::IQ3_XXS => ("return odd(f16_at(b) * 0.25, byte(b, 69u + 4u * s) >> 4u);", "return 0.0;"),
+        DType::IQ3_S => (
+            "return odd(f16_at(b), (byte(b, 106u + s / 2u) >> (4u * (s % 2u))) & 15u);",
+            "return 0.0;",
+        ),
         DType::TQ2_0 => ("return f16_at(b + 32u);", "return 0.0;"),
         DType::Q4_1 | DType::Q5_1 => ("return f16_at(b);", "return f16_at(b + 1u);"),
         DType::Q4K | DType::Q5K => (
@@ -676,7 +856,7 @@ fn unpack_fn(ty: DType) -> String {
         ),
     };
     format!(
-        "
+        "{}
 const RUNS = {}u;
 const WORDS = {}u;
 const ZERO = {:?};
@@ -711,11 +891,42 @@ fn codes(b: u32, s: u32, q: u32) -> u32 {{ {codes} }}
 fn scale(b: u32, s: u32, h: u32) -> f32 {{ {scale} }}
 fn shift(b: u32, s: u32, h: u32) -> f32 {{ {shift} }}
 ",
+        if ty.is_grid() { GRID_FN } else { "" },
         runs,
         words,
         crate::quant::format(ty).zero as f32,
     )
 }
+
+/// What the grid formats add to [`unpack_fn`]. `points` is [`crate::quant::LEVELS`]: the levels of 8
+/// elements, or of 4 in the IQ3 grids; src/quant/iq.rs says how blocks are laid out.
+const GRID_FN: &str = "
+const IQ2XXS = 0u;
+const IQ2XS = 256u;
+const IQ2S = 768u;
+const IQ1S = 1792u;
+const IQ3XXS = 3840u;
+const IQ3S = 4096u;
+fn point(i: u32) -> u32 { return (points[i / 2u] >> (16u * (i % 2u))) & 0xffffu; }
+fn twos(x: u32) -> u32 {
+    return (x & 3u) | ((x & 12u) << 6u) | ((x & 48u) << 12u) | ((x & 192u) << 18u);
+}
+fn threes(x: u32) -> u32 {
+    return (x & 7u) | ((x & 56u) << 5u) | ((x & 448u) << 10u) | ((x & 3584u) << 15u);
+}
+// Seven signs, and an eighth that makes the number of ones even.
+fn even(x: u32) -> u32 { return x | ((countOneBits(x) & 1u) << 7u); }
+fn signed(v: u32, signs: u32) -> u32 {
+    let minus = (fifth(signs) >> 4u) * 255u;
+    return ((0x40404040u + v) & ~minus) | ((0x40404040u - v) & minus);
+}
+// Magnitudes 8, 25 and 43.
+fn three(levels: u32, signs: u32, half: u32) -> u32 {
+    let y = twos(levels >> (8u * half));
+    return signed(0x08080808u + 17u * y + ((y >> 1u) & 0x01010101u), signs >> (4u * half));
+}
+fn odd(d: f32, v: u32) -> f32 { return d * f32(2u * v + 1u); }
+";
 
 const OFFSET_FN: &str = "
 fn offset(index: u32, base: u32, rank: u32, first: u32) -> u32 {
@@ -736,56 +947,64 @@ impl Backend for Gpu {
     }
 
     fn upload(&self, words: Vec<u32>) -> Buf {
-        let buf = self.host_buffer(bytemuck::cast_slice(&words));
+        let buf = self.host(bytemuck::cast_slice(&words));
         let bytes = words.len() as u64 * 4;
-        if self.uploaded.fetch_add(bytes, Ordering::Relaxed) + bytes >= UPLOAD_BYTES {
+        if !WEB && self.uploaded.fetch_add(bytes, Ordering::Relaxed) + bytes >= UPLOAD_BYTES {
             self.uploaded.store(0, Ordering::Relaxed);
             let copies = self.queue.submit([]).expect("GPU device lost");
             let wait = wgpu::PollType::Wait { submission_index: Some(copies), timeout: None };
             self.device.poll(wait).expect("GPU device lost");
         }
-        Arc::new(GpuBuf { buf: Some(buf), pool: None })
+        Arc::new(buf)
     }
 
     fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
+        if WEB {
+            panic!(
+                "a browser cannot wait for the GPU: read tensors with the `_async` methods, and \
+                 move those that an operation reads on the host to the CPU first"
+            );
+        }
         if words == 0 {
             return Vec::new();
         }
-        let bytes = words as u64 * 4;
-        // Mapping memory for the first time costs more than a small copy.
-        let kept = self.staging.lock().unwrap().take();
-        let staging = kept.filter(|b| b.size() >= bytes).unwrap_or_else(|| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: size_class(bytes).min(self.max_bytes / 4 * 4),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-        {
-            let mut st = self.state.lock().unwrap();
-            self.flush(&mut st, Some((raw(a), &staging, bytes)));
-            st.in_flight.clear();
-        }
+        let staging = self.staging(a, words);
+        self.state.lock().unwrap().in_flight.clear();
         let (tx, rx) = std::sync::mpsc::channel();
-        staging.map_async(wgpu::MapMode::Read, ..bytes, move |r| {
+        staging.map_async(wgpu::MapMode::Read, .., move |r| {
             let _ = tx.send(r);
         });
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("GPU device lost");
         rx.recv().unwrap().expect("GPU readback failed");
-        // The mapping has no alignment guarantee, so copy bytes.
-        let mut out = vec![0u32; words];
-        {
-            let view = staging.get_mapped_range(..bytes).expect("GPU readback failed");
-            bytemuck::cast_slice_mut::<u32, u8>(&mut out).copy_from_slice(&view);
-        }
+        let out = read(&staging, words);
         staging.unmap();
         if staging.size() <= STAGING_BYTES {
             *self.staging.lock().unwrap() = Some(staging);
         }
         out
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn download_async(&self, a: &Buf, words: usize) -> Download {
+        if words == 0 {
+            return Box::pin(std::future::ready(Vec::new()));
+        }
+        let staging = self.staging(a, words);
+        let (mapped, error) = (Mapped::default(), self.error.clone());
+        let done = mapped.clone();
+        staging.map_async(wgpu::MapMode::Read, .., move |r| done.set(r.is_ok()));
+        Box::pin(async move {
+            let ok = mapped.await;
+            if let Some(e) = &*error.lock().unwrap() {
+                panic!("GPU error: {e}");
+            }
+            assert!(ok, "GPU readback failed");
+            let out = read(&staging, words);
+            staging.destroy();
+            out
+        })
     }
 
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
@@ -850,17 +1069,22 @@ impl Backend for Gpu {
                 "u32"
             };
             let out = if per > 1 { "u32" } else { wgsl(to) };
-            let main = elementwise(out, &[("w", input)], body);
+            let inputs = [("w", input), ("points", "u32")];
+            let main = elementwise(out, &inputs[..1 + from.is_grid() as usize], body);
             match (from.lane() == from, per) {
                 (true, 1) => main,
                 (true, _) => main + PACK_FN,
                 _ => main + &unpack_fn(from),
             }
         };
+        let mut inputs = vec![raw(a)];
+        if from.is_grid() {
+            inputs.push(self.grids());
+        }
         self.run(
             &format!("{from:?}_{to:?}"),
             source,
-            &[raw(a)],
+            &inputs,
             vec![size[0] * GROUP as u32, words as u32, len as u32],
             words,
             size,
@@ -938,16 +1162,23 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         for (var i = 0u; i < min(4u, m - min(i0, m)); i++) {{ o[(i0 + i) * n + j] = part[t][i]; }}
     }}
 }}",
-                header("f32", &[("a", "f32"), ("w", "u32")]),
+                header(
+                    "f32",
+                    &[("a", "f32"), ("w", "u32"), ("points", "u32")][..2 + ty.is_grid() as usize]
+                ),
                 unpack_fn(ty),
                 GROUP / 32,
             )
         };
         let params = [m, k, n, along_m, size[0] as usize].map(|v| v as u32);
+        let mut inputs = vec![raw(a), raw(w)];
+        if ty.is_grid() {
+            inputs.push(self.grids());
+        }
         Some(self.run(
             &format!("packed_{ty:?}_{rows}"),
             source,
-            &[raw(a), raw(w)],
+            &inputs,
             params.to_vec(),
             m * n,
             size,
@@ -1253,7 +1484,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {
         let len = idx.len() * width;
         let size = grid(len);
-        let ib = self.host_buffer(bytemuck::cast_slice(idx));
+        let ib = self.upload(idx.to_vec());
         let source = || {
             elementwise(
                 "u32",
@@ -1264,7 +1495,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         self.run(
             "select",
             source,
-            &[raw(a), &ib],
+            &[raw(a), raw(&ib)],
             vec![size[0] * GROUP as u32, len as u32, width as u32],
             len,
             size,
@@ -1276,7 +1507,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         let size = grid(len);
         let (mut table, order) = group_rows(idx, rows);
         table.extend(order);
-        let tb = self.host_buffer(bytemuck::cast_slice(&table));
+        let tb = self.upload(table);
         let source = || {
             elementwise(
                 "f32",
@@ -1291,7 +1522,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
             width as u32,
             rows as u32,
         ];
-        self.run("select_add", source, &[raw(a), &tb], params, len, size)
+        self.run("select_add", source, &[raw(a), raw(&tb)], params, len, size)
     }
 
     /// A workgroup per row, whose invocations find the maximum and the sum together.

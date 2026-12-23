@@ -1,4 +1,6 @@
-//! Safetensors files.
+//! Safetensors files, and GGUF files in [`gguf`].
+
+pub mod gguf;
 
 use crate::nn::Param;
 use crate::optim::Optimizer;
@@ -37,10 +39,11 @@ const SAME: [(Dtype, DType); 18] = [
 /// Reads every tensor in the type it is stored in. 64-bit types are stored whole and computed in
 /// 32 bits (see [`DType`]).
 pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<BTreeMap<String, Tensor>> {
-    parse(&std::fs::read(path)?, device)
+    from_bytes(&std::fs::read(path)?, device)
 }
 
-fn parse(bytes: &[u8], device: &Device) -> Result<BTreeMap<String, Tensor>> {
+/// [`load`] from the contents of a file, for example one that a browser downloaded.
+pub fn from_bytes(bytes: &[u8], device: &Device) -> Result<BTreeMap<String, Tensor>> {
     let file = SafeTensors::deserialize(bytes).map_err(format_err)?;
     let mut out = BTreeMap::new();
     for (name, view) in file.tensors() {
@@ -57,8 +60,14 @@ fn parse(bytes: &[u8], device: &Device) -> Result<BTreeMap<String, Tensor>> {
 /// Writes every tensor in its type. The format has no quantized types nor 4- and 2-bit
 /// integers, and an `F4E2M1` tensor must fill whole bytes: others are an error.
 pub fn save(path: impl AsRef<Path>, tensors: &BTreeMap<String, Tensor>) -> Result<()> {
-    std::fs::write(path, serialize(tensors, None)?)?;
+    std::fs::write(path, to_bytes(tensors)?)?;
     Ok(())
+}
+
+/// The file that [`save`] writes. In a browser, move tensors on the GPU to the CPU first with
+/// [`Tensor::to_device_async`].
+pub fn to_bytes(tensors: &BTreeMap<String, Tensor>) -> Result<Vec<u8>> {
+    serialize(tensors, None)
 }
 
 fn serialize(
@@ -101,10 +110,15 @@ pub fn save_params(path: impl AsRef<Path>, params: &[(String, Param)]) -> Result
 /// Loads every parameter by name, converted to the parameter's type. A missing name or a different shape is an error, and then no
 /// parameter is changed.
 pub fn load_params(path: impl AsRef<Path>, params: &[(String, Param)]) -> Result<()> {
+    load_params_from_bytes(&std::fs::read(path)?, params)
+}
+
+/// [`load_params`] from the contents of a file.
+pub fn load_params_from_bytes(bytes: &[u8], params: &[(String, Param)]) -> Result<()> {
     let Some((_, first)) = params.first() else {
         return Ok(());
     };
-    let file = load(path, first.get().device())?;
+    let file = from_bytes(bytes, first.get().device())?;
     matching(&file, params)?
         .into_iter()
         .for_each(|(p, t)| p.set(t));
@@ -177,7 +191,7 @@ pub fn load_checkpoint(
         Some((_, p)) => p.get().device().clone(),
         None => Device::cpu(),
     };
-    let file = parse(&bytes, &device)?;
+    let file = from_bytes(&bytes, &device)?;
     let found = matching(&file, params)?;
     let state = file
         .iter()

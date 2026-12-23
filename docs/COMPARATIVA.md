@@ -17,7 +17,8 @@ Diciembre de 2026: PyTorch 2.16.0 y Burn 0.22.1. forja es mucho más pequeña qu
 | Vulkan | ✅ | 🟡 solo inferencia, con ExecuTorch | ✅ |
 | OpenCL | ✅ | ❌ | ❌ |
 | GPU Intel | 🟡 sin probar | ✅ XPU | ✅ Vulkan |
-| Navegador (WebGPU) | ❌ | 🟡 experimental, con ExecuTorch | ✅ |
+| Navegador (WebGPU) | ✅ Chrome y Firefox en Linux; algunas operaciones, solo en CPU | 🟡 experimental, con ExecuTorch | ✅ |
+| Navegador (WebGL 2) | ✅ inferencia; probado en Linux | No comprobado | No comprobado |
 | NPU AMD | ✅ solo productos de matrices | ❌ | ❌ |
 | NPU Intel | 🟡 sin probar | 🟡 solo inferencia, con ExecuTorch | ❌ |
 | NPU Apple | 🟡 nunca ejecutado | 🟡 solo inferencia, con ExecuTorch | ❌ |
@@ -33,7 +34,8 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Autograd | ✅ | ✅ | ✅ |
 | Segundas derivadas | ❌ | ✅ | No comprobado |
 | Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32` | ✅ | ✅ |
-| Cuantización | 🟡 pesos en 15 formatos de GGUF (todos menos los IQ de rejilla), solo inferencia | ✅ | ✅ |
+| Pesos GPTQ, AWQ, bitsandbytes, NVFP4 y MX | ✅ lee los de Hugging Face; no calibra GPTQ ni AWQ | ✅ con una biblioteca por formato | No comprobado |
+| Cuantización | 🟡 pesos en 22 formatos cuantizados de GGUF, solo inferencia; matriz de importancia solo en los IQ de rejilla | ✅ | ✅ |
 | Compilación o fusión de operaciones | ❌ | ✅ | ✅ |
 | Varias GPU | 🟡 paralelismo de datos, también entre GPU de distinto tipo; el intercambio pasa por la CPU y el modelo no se reparte | ✅ | ✅ |
 | Reanudar un entrenamiento | ✅ modelo, optimizador y generador en un archivo; reanudado da los mismos pesos, bit a bit | ✅ | ✅ |
@@ -43,6 +45,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | LoRA | ✅ en `Linear`, también sobre pesos cuantizados (QLoRA) | ✅ con PEFT | No comprobado |
 | Importar ONNX | 🟡 ejecuta los tests de operadores; sin lector de modelos | ❌ solo exporta | ✅ |
 | safetensors | ✅ | ✅ con su librería | ✅ |
+| GGUF | ✅ lee y escribe | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |
 | Cargar `.pt` | ❌ | ✅ | ✅ |
 | Carga de datos y métricas | ❌ | ✅ | ✅ |
 
@@ -56,7 +59,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Normalización | ✅ Layer, Batch, Group, Instance, RMS y Lp | ✅ | ✅ |
 | Interpolación | ✅ vecino, lineal y cúbica, con antialias; ❌ `grid_sample` | ✅ | 🟡 sin antialias |
 | Índices, orden y máscaras | ✅ `gather`, `scatter`, `topk`, `sort`, `where`, `tril`; ❌ `unique`, `scatter_reduce` | ✅ | ✅ |
-| Atención y transformer | 🟡 atención con GQA, máscaras y RoPE; sin caché KV | ✅ | ✅ |
+| Atención y transformer | 🟡 atención con GQA, máscaras, RoPE y caché KV; sin atención fusionada | ✅ | ✅ |
 | Recurrentes | ✅ LSTM, GRU y RNN; ❌ LSTM con mirillas | ✅ | ✅ |
 | FFT y ventanas | ✅ DFT, rfft, irfft, STFT, Hann, Hamming, Blackman | ✅ | ❌ |
 | Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |
@@ -145,6 +148,46 @@ Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scrip
 
 Las 7 llegan al 98 % de acierto en MNIST. La CPU bajó de 4,6 a 2,4 s al calcular en una pasada los gradientes de conv2d y max_pool2d; la NPU, que hace en la CPU todo menos los productos grandes, se midió antes de ese cambio.
 
+### En el navegador
+
+La misma época de MNIST con `scripts/web.py test`, en la Radeon 880M y con otros procesos cargando la máquina: los tiempos son orientativos. La referencia es la CPU nativa, con los mismos pesos iniciales y lotes.
+
+| | Entrenar (s) | Acierto | Diferencia en los logits, con los mismos pesos | Predicciones distintas, de 10.000 |
+|---|---|---|---|---|
+| CPU nativa (referencia) | 4,9 | 97,90 % | | |
+| Vulkan nativo | 3,6 | 97,89 % | 3,9e-7 | 0 |
+| WebGPU, Chrome 159 | 3,2-4,5 | 97,89 % | 3,9e-7 | 0 |
+| WebGPU, Firefox 162 | 4,7-11 | 97,89 % | 3,9e-7 | 0 |
+| CPU en WebAssembly, Chrome 159 | 45-62 | 97,90 % | 2,6e-7 | 0 |
+| CPU en WebAssembly, Firefox 162 | 69-80 | 97,90 % | 2,6e-7 | 0 |
+
+- **WebGPU en Chrome va a la par de Vulkan nativo** al entrenar, y Firefox algo por detrás. Los errores frente a la referencia son los mismos, cifra por cifra, que los de Vulkan nativo.
+- **Entrenando, dos dispositivos se separan poco a poco** porque se acumula el redondeo: hasta 0,006 en la pérdida relativa al final de la época. En los 20 primeros pasos la diferencia es de 1e-6.
+- **La CPU en WebAssembly es unas 10 veces más lenta o más** que la nativa: usa un hilo, no 20, y SIMD de 128 bits.
+
+### En el navegador, sin WebGPU
+
+`scripts/browser_classify.mjs`: una imagen de 224x224, en milisegundos. Mejor pasada de 20, rango de varias rondas. La máquina tenía otros procesos en marcha (carga superior a 15), así que cuentan las diferencias grandes, no los decimales.
+
+| | ResNet-18 | MobileNetV2 | Diferencia máxima con la CPU nativa |
+|---|---|---|---|
+| CPU en WebAssembly, 1 hilo, Chrome 159 | 168-251 | 51-76 | 7e-7 |
+| WebGL 2, Radeon 880M, Chrome 159 | **19-26** | **15-21** | 8e-7 |
+| WebGL 2, RTX 5060 Ti, Chrome 159 | **12-13** | **10** | 8e-7 |
+| CPU en WebAssembly, 1 hilo, Firefox 162 | 203-251 | 95-99 | 7e-7 |
+| WebGL 2 por software (llvmpipe), Firefox 162 | 303-339 | 249-342 | 9e-7 |
+
+La diferencia es relativa al logit mayor. La CPU nativa coincide con timm (PyTorch) hasta 6e-6 en valor absoluto. La primera pasada con WebGL llega a tardar 2,5 s en Chrome y 5,5 s en Firefox, porque compila los shaders.
+
+**A quién sirve** (diciembre de 2026, uso mundial):
+
+| | WebGPU | WebGL 2 |
+|---|---|---|
+| Can I use, por versión del navegador | 86,7 % completo y 3,3 % parcial | 97,3 % |
+| Web3D Survey, midiendo si funciona de verdad | 82,8 % | 97,6 % |
+
+Entre el 10 y el 17 % de los navegadores no tiene WebGPU, y la mayoría sí tiene WebGL 2: en Web3D Survey, unos 15 de esos 17 puntos. Por sistema, según Web3D Survey, WebGPU falta sobre todo en Linux (funciona en el 18 %) y Android (75 %). Parte de ese WebGL va por software: el 5,1 % de todos los navegadores avisa de rendimiento reducido.
+
 ### Pesos cuantizados, contra ggml
 
 Una capa de 4096x4096 con 1, 16 y 256 filas de activaciones, en milisegundos. CPU: ggml con 10 hilos (llama.cpp b13548), en la misma sesión; peor de dos rondas.
@@ -172,11 +215,63 @@ Los formatos de 2 y 3 bits, los de tabla y los ternarios se midieron con otros p
 | `TQ1_0` | 3,4 | 0,15 / **0,67 / 5,5** | **0,11** / 1,45 / 23,9 | 0,07 / 0,46 / 0,85 |
 | `TQ2_0` | 4,1 | 0,08 / 0,58 / **5,7** | **0,06 / 0,55** / 11,2 | 0,06 / 0,46 / 0,85 |
 
-- **forja gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. De los nuevos, en todos desde 16 filas salvo `Q3_K` con 256 y `TQ2_0` con 16, y con una fila en `Q2_K` e `IQ4_XS`. ggml gana con una fila en `Q3_K`, los de tabla y los ternarios. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
-- **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0. En CPU, los productos también redondean las activaciones a 8 bits: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml). En los formatos de bloques de 256 el resultado coincide con el de ggml hasta 1e-6. En GPU no se redondean.
+Los formatos de rejilla, con una matriz de importancia de unos: forja y ggml alternados, mejor de tres rondas, con carga 5-20. La última columna es lo que tarda en cuantizar la capa con 20 hilos.
+
+| Pesos | MiB | forja CPU | ggml CPU | forja CUDA | Cuantizar, forja / ggml (s) |
+|---|---|---|---|---|---|
+| `IQ1_S` | 3,1 | 0,28 / **0,72 / 4,4** | **0,24** / 1,09 / 5,9 | 0,06 / 0,46 / 0,85 | **0,25** / 0,32 |
+| `IQ1_M` | 3,5 | 0,34 / **0,90** / 6,4 | **0,22** / 1,17 / 6,4 | 0,07 / 0,46 / 0,85 | **0,31** / 0,36 |
+| `IQ2_XXS` | 4,1 | 0,26 / **0,72 / 5,0** | **0,20** / 0,76 / 5,3 | 0,06 / 0,46 / 0,85 | 0,41 / **0,37** |
+| `IQ2_XS` | 4,6 | 0,25 / 0,82 / 5,5 | **0,22** / 0,83 / 5,5 | 0,06 / 0,46 / 0,85 | 0,68 / **0,46** |
+| `IQ2_S` | 5,1 | 0,18 / 0,74 / **5,3** | 0,19 / 0,72 / 5,8 | 0,06 / 0,47 / 0,86 | 0,25 / 0,25 |
+| `IQ3_XXS` | 6,1 | 0,27 / **0,72 / 4,2** | 0,26 / 0,94 / 5,4 | 0,07 / 0,47 / 0,86 | **0,45** / 0,95 |
+| `IQ3_S` | 6,9 | **0,27 / 0,71 / 4,2** | 0,30 / 0,88 / 5,4 | 0,07 / 0,47 / 0,86 | **0,32** / 0,64 |
+
+- **forja gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. De los nuevos, en todos desde 16 filas salvo `Q3_K` con 256 y `TQ2_0` con 16, y con una fila en `Q2_K` e `IQ4_XS`. ggml gana con una fila en `Q3_K`, los de tabla y los ternarios. En los de rejilla ggml gana con una fila (hasta 1,5 veces, en `IQ1_M`) salvo en los tres últimos, donde forja empata o gana, y con más filas forja gana o empata. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
+- **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0; la única excepción es [un error de ggml en `IQ3_S`](BACKENDS.md#formatos-de-rejilla) que forja no copia. En CPU, los productos también redondean las activaciones a 8 bits, con la escala de los bloques de 32 en `f16` como ggml: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml), y el resultado coincide con el de ggml hasta 1e-6 en todos los formatos (antes de redondear esa escala a `f16`, hasta 1,5e-3 en los de bloques de 32). En GPU no se redondean.
 - **CUDA** no se ha comparado con ggml. Desde 9 filas cuantizadas (17 en `f16` y `bf16`) pasa los pesos a `f32` en una copia temporal de hasta 256 MiB.
+
+### Pesos en bloques de fuera de GGUF
+
+La misma capa de 4096x4096, por 1, 4, 16 y 256 filas de activaciones, en milisegundos. Las activaciones no se redondean: el resultado es el de los pesos abiertos en `f32`. La referencia es la biblioteca de cada formato: bitsandbytes 0.51, GPTQModel 7.15 (la que usa transformers) y torchao 0.18, con PyTorch 2.16. Se reproduce con `examples/bench -- --blocks` y `scripts/bench_blocks.py`.
+
+En CUDA (RTX 5060 Ti), mejor de dos rondas alternadas:
+
+| Pesos | MiB | forja | Referencia |
+|---|---|---|---|
+| `f32` | 64 | 0,30 / 0,30 / **0,30 / 0,70** | **0,18 / 0,20** / 0,35 / 0,94 |
+| `NF4` | 9,0 | **0,05 / 0,15 / 0,46 / 1,01** | 0,10 / 0,22 / 0,63 / 1,17 |
+| `FP4` | 9,0 | **0,04 / 0,15 / 0,46 / 1,00** | 0,10 / 0,22 / 0,61 / 1,20 |
+| GPTQ, 4 bits | 9,0 | **0,05 / 0,15 / 0,45** / 0,99 | 0,45 / 0,45 / 0,55 / **0,92** |
+| `NVFP4` | 9,0 | **0,06 / 0,19 / 0,51 / 1,00** | 5,02 / 5,06 / 5,20 / 5,90 |
+| `MXFP8_E4M3` | 16,5 | **0,05 / 0,16 / 0,50 / 1,01** | 0,73 / 0,79 / 0,99 / 1,60 |
+| `MXFP8_E5M2` | 16,5 | **0,05 / 0,17 / 0,50 / 1,01** | 0,78 / 0,78 / 0,92 / 1,50 |
+| `MXFP6_E3M2` | 12,5 | **0,05 / 0,16 / 0,48 / 0,99** | 6,80 / 6,80 / 6,96 / 7,49 |
+| `MXFP6_E2M3` | 12,5 | **0,05 / 0,16 / 0,49 / 0,99** | 9,10 / 9,17 / 9,25 / 9,86 |
+| `MXINT8` | 16,5 | 0,05 / 0,17 / 0,51 / 1,02 | torchao no lo tiene |
+
+En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empezar cada una:
+
+| Pesos | forja, 10 hilos | Referencia, 10 hilos | forja, 1 hilo | Referencia, 1 hilo |
+|---|---|---|---|---|
+| `f32` | **1,44** / 2,36 / **3,42** / 19,1 | 1,93 / **2,26** / 4,29 / **18,0** | **1,42** / 8,21 / 12,6 / **85,0** | 2,07 / **4,96** / **8,78** / 97,8 |
+| `NF4` | **0,30** / **0,59** / **1,23** / **12,6** | 6,21 / 7,02 / 8,35 / 25,9 | **2,22** / **5,69** / **11,0** / **87,8** | 7,00 / 9,92 / 14,2 / 107 |
+| `FP4` | **0,32** / **0,66** / **1,45** / **13,4** | 5,84 / 6,76 / 8,59 / 24,2 | **1,93** / **5,07** / **11,1** / **97,2** | 7,00 / 10,3 / 13,9 / 108 |
+| GPTQ, 4 bits | **0,32** / **0,79** / **1,43** / **13,8** | 6,43 / 8,53 / 10,1 / 27,6 | **2,02** / **5,26** / **10,5** / **101** | 12,3 / 20,3 / 24,0 / 111 |
+| `NVFP4` | **0,60** / **0,95** / **1,75** / **13,9** | 65,0 / 65,6 / 67,3 / 89,2 | **4,38** / **7,32** / **13,8** / **95,3** | 115 / 112 / 115 / 207 |
+| `MXFP8_E4M3` | **0,54** / **0,96** / **1,69** / **14,6** | 15,3 / 15,8 / 18,3 / 33,3 | **3,90** / **6,94** / **12,6** / **100** | 50,1 / 53,7 / 57,2 / 159 |
+| `MXFP8_E5M2` | **0,59** / **1,13** / **1,82** / **14,0** | 12,3 / 12,9 / 14,3 / 30,3 | **3,63** / **6,57** / **13,7** / **89,0** | 17,5 / 20,8 / 24,1 / 128 |
+| `MXFP6_E3M2` | **0,50** / **0,81** / **1,53** / **14,1** | 89,1 / 92,0 / 92,6 / 107 | **3,19** / **6,11** / **10,2** / **86,1** | 207 / 207 / 210 / 313 |
+| `MXFP6_E2M3` | **0,51** / **1,06** / **1,71** / **13,6** | 104 / 102 / 106 / 122 | **3,12** / **5,78** / **11,4** / **87,2** | 298 / 296 / 305 / 374 |
+| `MXINT8` | 0,61 / 0,95 / 1,55 / 14,0 | — | 4,00 / 6,86 / 11,8 / 105 | — |
+
+- **torchao no compite:** no tiene un producto para estos pesos solos, así que abre la matriz entera y multiplica. Sus núcleos rápidos exigen cuantizar también las activaciones y una GPU con esas instrucciones; no se han medido.
+- **GPTQModel gana** en CUDA con 256 filas, y en otra ronda también con 16 (0,40 contra 0,45).
+- **Desde 17 filas** las GPU abren los pesos en una copia temporal en `f32`, de hasta 256 MiB. El cruce está hacia 20 filas en la RTX 5060 Ti y 32 en la Radeon 880M.
+
 
 ## Fuentes
 
 - PyTorch: paquete 2.16.0 instalado y [backends de ExecuTorch](https://docs.pytorch.org/executorch/main/backends-overview.html).
+- Uso de navegadores: [Can I use](https://caniuse.com/webgpu) y Web3D Survey ([WebGPU](https://web3dsurvey.com/webgpu), [WebGL 2](https://web3dsurvey.com/webgl2)), consultados el 22 de diciembre de 2026.
 - Burn: README y código de los crates `burn`, `burn-nn` y `burn-optim` 0.22.1.

@@ -1,0 +1,11 @@
+{
+  "moz:firefoxOptions": {
+    "prefs": {
+      "webgl.force-enabled": true,
+      "dom.webgpu.enabled": false
+    }
+  },
+  "goog:chromeOptions": {
+    "args": ["--headless=new", "--no-sandbox", "--disable-blink-features=WebGPU", "--ignore-gpu-blocklist"]
+  }
+}

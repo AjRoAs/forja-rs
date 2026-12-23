@@ -1,11 +1,20 @@
+#![cfg_attr(target_arch = "wasm32", allow(unused_imports, dead_code))]
 use forja::nn::{Linear, Module};
 use forja::{Device, Rng, Status, Tensor, io, no_grad};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+/// A browser has no environment, so there the variable is read when the test is compiled.
+fn test_devices() -> Option<String> {
+    let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));
+    std::env::var("FORJA_TEST_DEVICES").ok().or(fixed.map(String::from))
+}
 
 fn devices() -> Vec<Device> {
     // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
-    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
-        Ok(only) => only.split(',').map(String::from).collect(),
-        Err(_) => {
+    let ids: Vec<String> = match test_devices() {
+        Some(only) => only.split(',').map(String::from).collect(),
+        None => {
             let usable = Device::list()
                 .into_iter()
                 .filter(|d| d.status != Status::DetectedOnly);
@@ -38,6 +47,31 @@ fn reused_tensors_accumulate_gradients() {
             (y + x.clone()).sum().backward().get(&x).unwrap().item(),
             28.0
         );
+    }
+}
+
+/// The methods for browsers give the same as the blocking ones, here with finished futures.
+#[cfg(not(target_arch = "wasm32"))] // Browsers cannot wait for a future.
+#[test]
+fn async_reads_match_the_blocking_ones() {
+    use forja::DType;
+    use pollster::block_on;
+    let cpu = Device::cpu();
+    assert!(block_on(Device::open_async("cpu")).unwrap() == cpu);
+    assert!(block_on(Device::open_async("nothing:0")).is_err());
+    for dev in devices() {
+        let x = Tensor::from_vec(vec![1.5, -2.0, 7.0, 9.0, 0.0, 9.0], &[2, 3], &dev);
+        assert_eq!(block_on(x.to_vec_async()), x.to_vec());
+        assert_eq!(block_on(x.to_vec_i32_async()), [1, -2, 7, 9, 0, 9]);
+        assert_eq!(block_on(x.sum().item_async()), 24.5);
+        assert_eq!(block_on(x.argmax_async()), [2, 0]);
+        assert_eq!(x.argmax(), [2, 0]);
+        let half = x.to_dtype(DType::F16);
+        let moved = block_on(half.to_device_async(&cpu));
+        assert!(*moved.device() == cpu);
+        assert_eq!((moved.dtype(), moved.shape()), (DType::F16, x.shape()));
+        assert_eq!(moved.to_bytes(), half.to_bytes());
+        assert!(block_on(Tensor::zeros(&[0], &dev).to_vec_async()).is_empty());
     }
 }
 
@@ -215,6 +249,7 @@ fn products_with_a_tall_first_matrix() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))] // Browsers have no files.
 #[test]
 fn parameters_round_trip_through_safetensors() {
     let (cpu, mut rng) = (Device::cpu(), Rng::new(5));
@@ -244,6 +279,7 @@ fn incompatible_shapes_panic() {
 /// reach every branch, twice, so that the second round also writes into reused buffers. One
 /// thread packs every block into the memory it used for the one before and accumulates the
 /// kernel gradient over all of them; three threads split that gradient into parts.
+#[cfg(not(target_arch = "wasm32"))] // Browsers have no threads.
 #[test]
 fn cpu_softmax_convolution_and_pooling_match_their_definitions() {
     let cpu = Device::cpu();

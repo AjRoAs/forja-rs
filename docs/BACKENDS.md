@@ -2,7 +2,7 @@
 
 Tres niveles de comprobación:
 
-- **Probado:** pasa todos los tests en hardware real de ese tipo.
+- **Probado:** pasa todos los tests en hardware real de ese tipo. En el navegador, las 207 comprobaciones de `examples/web`, que son otras; en WebGPU, 30 de ellas necesitan la CPU.
 - **Parcial:** el código se ha ejecutado, pero no en el hardware al que va dirigido.
 - **Sin ejecutar:** solo compila.
 
@@ -10,6 +10,9 @@ Tres niveles de comprobación:
 |---|---|---|---|
 | CPU | Probado | Ryzen Zen 5, x86-64 | `src/backend/cpu.rs` |
 | Vulkan | Probado | RTX 5060 Ti, Radeon 880M, llvmpipe | `src/backend/gpu.rs` |
+| WebGPU (navegador) | Probado | Radeon 880M con Chrome 159 y Firefox 162, en Linux | `src/backend/gpu.rs` |
+| CPU en WebAssembly | Probado | Chrome 159 y Firefox 162, un hilo | `src/backend/cpu.rs` |
+| WebGL 2 (navegador) | Probado, para inferencia | Radeon 880M con Chrome 159; llvmpipe con Firefox 162, en Linux | `src/backend/webgl.rs` |
 | Metal, DX12 | Sin ejecutar | | `src/backend/gpu.rs` |
 | CUDA | Probado | RTX 5060 Ti | `src/backend/native/` |
 | HIP | Probado | Radeon 880M (gfx1150), ROCm 7.2.4 | `src/backend/native/` |
@@ -19,7 +22,7 @@ Tres niveles de comprobación:
 | Qualcomm QNN | Parcial | Emulador HTP para x86 (`onnxruntime-qnn` 2.9.0) | `src/backend/qnn.rs` |
 | Core ML | Sin ejecutar | coremltools acepta el modelo generado | `src/backend/coreml.rs` |
 
-`cargo check` pasa para Linux ARM64 y RISC-V, Windows x64 y ARM64, macOS, iOS y Android. También para el navegador (wasm32), con la CPU y con WebGPU. Fuera de Linux x86-64 no se ha ejecutado nada.
+`cargo check` pasa para Linux ARM64 y RISC-V, Windows x64 y ARM64, macOS, iOS y Android. De todo eso, fuera de Linux x86-64, no se ha ejecutado nada.
 
 ## Cómo probar cada uno
 
@@ -46,6 +49,63 @@ cargo run --release --example mnist <id> 1
 `cargo test` sin filtro abre todos los dispositivos a la vez. Con poca memoria de vídeo libre falla con `alloc returned error 2`: pruébalos de uno en uno.
 
 Si falta una GPU en Vulkan, mira si `VK_ICD_FILENAMES` limita los drivers.
+
+## Navegador
+
+forja compila a WebAssembly y usa WebGPU con los mismos kernels WGSL que Vulkan. Sin WebGPU usa [WebGL 2](#webgl-2-sin-webgpu), y sin ninguno de los dos, la CPU en WebAssembly. `Device::open_async("best")` elige en ese orden.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version <la de Cargo.lock>
+python scripts/web.py serve    # http://127.0.0.1:8000
+python scripts/web.py test --chrome RUTA --firefox RUTA
+```
+
+El navegador no deja esperar a la GPU, así que abrirla y leer de ella es asíncrono:
+
+| En el resto | En el navegador |
+|---|---|
+| `Device::open("gpu:0")`, `Device::list()` | `Device::open_async("gpu:0").await`, `Device::list_async().await` |
+| `to_vec`, `to_vec_i32`, `item`, `argmax` | `to_vec_async`, `to_vec_i32_async`, `item_async`, `argmax_async` |
+| `to_device` | `to_device_async` |
+| `io::load`, `io::save`, `io::load_params` | `io::from_bytes`, `io::to_bytes`, `io::load_params_from_bytes` |
+
+Las versiones `_async` también funcionan fuera del navegador, pero allí bloquean. Las operaciones, el autograd y los optimizadores no cambian.
+
+- **Operaciones que leen valores a mitad de camino:** en WebGPU hacen `panic!`. Son `take_along_axis`, `scatter_along_axis`, `scatter_reduce`, `topk`, `sort`, `unique`, `grid_sample`, `deform_conv`, `roi_align`, `max_unpool`, los índices de max-pooling por columnas, `optim::clip_grad_norm` y cuantizar. Pasa antes el tensor a la CPU con `to_device_async`.
+- **Checkpoints:** `io::save_checkpoint` y `io::load_checkpoint` usan archivos, que el navegador no tiene; guarda los pesos con `io::to_bytes`.
+- **`no_grad` y `.await`:** no pongas un `.await` dentro de `no_grad`; calcula dentro y lee fuera.
+- **Los fallos de la GPU llegan tarde:** saltan en la siguiente lectura, no en la operación que falla.
+- **Entrena en un worker** (`examples/web/worker.js`). La CPU usa un solo hilo y congelaría la página.
+- **Lee algo cada pocos pasos** al entrenar: es lo que evita acumular trabajo sin límite en la cola.
+- **SIMD:** compila con `RUSTFLAGS="-C target-feature=+simd128"`, como hace `scripts/web.py`.
+
+En Linux, los dos navegadores se probaron activando WebGPU a mano: en Chrome 159 con `--enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan`, y en Firefox 162 con `dom.webgpu.enabled` y `gfx.webgpu.ignore-blocklist`. Safari, Windows, macOS y móviles están sin probar.
+
+### WebGL 2, sin WebGPU
+
+`Device::open("webgl")`, con la opción `webgl` de Cargo (activa por defecto; fuera del navegador no hace nada). WebGL no tiene compute shaders: cada operación dibuja un triángulo sobre una textura, y un fragment shader calcula cuatro valores por píxel.
+
+- **No necesita la API asíncrona.** `to_vec`, `item` y las operaciones que leen valores a mitad de camino funcionan como fuera del navegador.
+- **Pensado para inferencia.** Los gradientes salen bien, pero solo son rápidos los pasos hacia delante.
+- **La primera pasada es lenta:** compila los shaders. Haz una de calentamiento.
+- **Los pesos ocupan el doble** si se usan en productos o convoluciones: se guarda también su copia reordenada.
+- **Pesos cuantizados:** se convierten a `f32` en la CPU una vez, así que no ahorran memoria de vídeo. Lo mismo con los tipos menos comunes (`F64`, `I8`, `F8E4M3FN`...).
+- **Kernels propios:** no hay forma para GLSL; `Tensor::launch` devuelve `None` y el producto compone la operación.
+- **WebGL por software:** muchos navegadores lo emulan en la CPU, y va más lento que WebAssembly. `Device::best()` lo descarta si reconoce el nombre (SwiftShader, llvmpipe, Basic Render).
+
+Los tests de `tests/` también se ejecutan en un navegador, con el `wasm-bindgen-test-runner` que instala `wasm-bindgen-cli`:
+
+```sh
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner WASM_BINDGEN_USE_BROWSER=1
+export CHROMEDRIVER=RUTA    # o GECKODRIVER
+FORJA_TEST_DEVICES=webgl cargo test --release --target wasm32-unknown-unknown \
+    --no-default-features --features gpu,webgl --test torch_parity
+```
+
+`webdriver.json` apaga WebGPU. Pon siempre `FORJA_TEST_DEVICES`: sin él, un navegador sin WebGL pasa los tests solo con la CPU. En Linux, Firefox sin pantalla (`-headless`) no abrió WebGL aquí; con Xvfb, sí.
+
+`scripts/browser_classify.mjs` ejecuta ResNet-18 y MobileNetV2 en un navegador y compara con la CPU nativa. Los tiempos están en la [comparativa](COMPARATIVA.md#en-el-navegador-sin-webgpu).
 
 ## Cómo funcionan las NPU
 
@@ -83,12 +143,24 @@ Las operaciones nuevas del trait `Backend` son variantes de `Unary` (`Sin`, `Cos
 |---|---|
 | `assets/cuda/kernels.ptx` | `FORJA_NVRTC_LIB=/ruta/libnvrtc.so.12 cargo test build_ptx -- --ignored` |
 | `assets/npu/*` | `python scripts/build_npu_kernels.py`, con mlir-aie 1.5.0 y Peano |
+| `tests/data/blocks.safetensors` | `python scripts/gen_block_fixtures.py MICROXCALING GPTQ AWQ`; los paquetes y modelos están al principio del script |
+| `assets/cuda/blocks.ptx` | `cargo test --lib build_blocks_ptx -- --ignored`, con NVRTC 12 |
+| `src/quant/grids.rs`, `src/backend/native/grids.c` | `python scripts/gen_ggml_grids.py DIR`, con `ggml-common.h` y `ggml-quants.c` de llama.cpp b13548 en `DIR`; después, el PTX |
 | `tests/data/ggml.safetensors` | `python scripts/gen_ggml_fixtures.py DIR`, con las bibliotecas de llama.cpp en `DIR` |
 | `tests/data/torch.safetensors` | `python scripts/gen_fixtures.py`, con PyTorch |
 | `tests/data/torch_ops.safetensors` | `python scripts/gen_ops_fixtures.py`, con PyTorch |
 | `docs/ONNX.md` | `python scripts/onnx_node_tests.py DIR` (con `onnx`) y `cargo run --release --example onnx_ops -- DIR --report docs/ONNX.md` |
 
-Un test falla si `kernels.c` cambia y el PTX no.
+Un test falla si `kernels.c` cambia y el PTX no. Lo mismo con `backend/blocks.rs` y `blocks.ptx`.
+
+## Pesos en bloques de fuera de GGUF
+
+MX, NVFP4, bitsandbytes, GPTQ y AWQ no son un `DType`: guardan códigos, escalas y ceros en tensores separados, con grupos de cualquier tamaño, y valores como los de E4M3 o NF4 no son enteros pequeños. Los cubre un solo tipo, `BlockWeight`: `valor = escala * (tabla[código] - cero)`. Hay un kernel por ancho de código (2, 4, 6 y 8 bits).
+
+- **Dispositivos:** kernels en CPU (AVX-512, AVX2 o genérico), Vulkan, CUDA, HIP y OpenCL. Las NPU usan el de la CPU. WebGL abre los pesos en la CPU en cada producto: funciona, pero es lento.
+- **Bloques de bitsandbytes:** recorren el tensor entero, no cada fila. Si no encajan en las filas (por ejemplo, 50 entradas), los pesos se abren en cada producto.
+- **`desc_act` de GPTQ:** las columnas se ordenan por grupo al cargar, y el producto ordena la entrada igual.
+- **WebGPU:** carga los pesos en la CPU y pásalos con `to_device`. `codes`, `scale_bytes` y copiar desde la GPU leen valores, y allí hacen `panic!`.
 
 ## Tipos elementales
 
@@ -96,8 +168,16 @@ CPU, Vulkan, CUDA, HIP y OpenCL convierten los 22 tipos elementales. Los de 2 y 
 
 PyTorch 2.16 en CPU satura E4M3FN y usa `0x7f` para NaN positivo en E5M2, mientras que `ml_dtypes` 0.7 usa `0x7e`. Al decodificar NaN también difieren los bits de carga útil. Se usa la representación de `ml_dtypes`; en la conversión saturada OpenCL puede cambiar el signo de NaN.
 
+## Formatos de rejilla
+
+`IQ1_*`, `IQ2_*` e `IQ3_*` guardan, en vez de cada código, el número de una combinación de 8 (o 4) dentro de una tabla. Las seis tablas ocupan 9 KB empaquetadas por niveles, y todos los kernels comparten una copia: memoria global en CUDA y HIP, `__constant` en OpenCL y un buffer de almacenamiento en WebGPU. `ksigns_iq2xs` no se guarda, porque el octavo signo es la paridad de los otros siete.
+
+- **Matriz de importancia:** `Tensor::quantize(tipo, Some(&importancia))` recibe un valor por elemento de la última dimensión. Para una capa lineal es la media de los cuadrados de sus entradas. Como en ggml, `IQ1_S`, `IQ2_XXS` e `IQ2_XS` la exigen y sin ella fallan con un mensaje; los otros cuatro la usan si está.
+- **Una diferencia con ggml, a propósito:** si un bloque de `IQ3_S` tiene 32 ceros seguidos (un tramo entero) y después otros valores, ggml b13548 escribe el resto del bloque 32 posiciones antes de su sitio y esos pesos se pierden. forja los escribe donde tocan. Los archivos GGUF ya hechos se leen igual que en ggml.
+
 ## Código de terceros
 
 - La secuencia de comandos de `xdna.rs` sigue el módulo `direct` de taconite 0.1.1 (Apache-2.0).
-- Los cuantizadores de `src/quant.rs` siguen los de referencia de ggml (MIT).
+- Los cuantizadores de `src/quant.rs` y `src/quant/iq.rs` siguen los de ggml (MIT), y las tablas de `src/quant/grids.rs` son las suyas.
+- Los de `src/blocks.rs` siguen las fórmulas de torchao (BSD-3-Clause), microxcaling (MIT) y bitsandbytes (MIT), con las tablas NF4 y FP4 de este último.
 - `assets/npu` se compila a partir de un diseño de mlir-aie (Apache-2.0 con excepción LLVM).

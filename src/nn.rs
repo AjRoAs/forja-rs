@@ -7,8 +7,14 @@ use std::sync::{Arc, RwLock};
 mod lora;
 #[path = "nn/more.rs"]
 mod more;
+#[path = "nn/quant_linear.rs"]
+mod quant_linear;
 pub use lora::*;
 pub use more::*;
+pub use quant_linear::*;
+#[path = "nn/sequence.rs"]
+mod sequence;
+pub use sequence::*;
 
 /// A tensor shared between a layer and its optimizer. It is trainable if its type is a float one.
 #[derive(Clone)]
@@ -31,6 +37,11 @@ impl Param {
     pub fn convert(&self, dtype: DType) {
         let mut cur = self.0.write().unwrap();
         *cur = trainable(&cur.detach().to_dtype(dtype));
+    }
+    /// Quantizes with an importance matrix: see [`Tensor::quantize`].
+    pub fn quantize(&self, dtype: DType, importance: Option<&[f32]>) {
+        let mut cur = self.0.write().unwrap();
+        *cur = cur.detach().quantize(dtype, importance);
     }
 }
 

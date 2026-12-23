@@ -1,4 +1,4 @@
-use crate::backend::{Binary, Buf, Conv, Fold, MatMul, Reduce, Unary, View, Windows};
+use crate::backend::{Binary, Buf, Conv, Download, Fold, MatMul, Reduce, Unary, View, Windows};
 use crate::{DType, Device, Rng, quant};
 
 // Operations by topic, in files of their own.
@@ -14,6 +14,8 @@ mod index;
 mod math;
 #[path = "tensor/norm.rs"]
 mod norm;
+#[path = "tensor/quantize.rs"]
+mod quantize;
 #[path = "tensor/resize.rs"]
 mod resize;
 #[path = "tensor/sample.rs"]
@@ -292,6 +294,46 @@ impl Tensor {
         let words = self.dtype().words(self.len());
         self.device().0.download(&self.0.buf, words)
     }
+    fn words_async(&self) -> Download {
+        let words = self.dtype().words(self.len());
+        self.device().0.download_async(&self.0.buf, words)
+    }
+    /// [`Tensor::to_vec`] for browsers, where a program cannot wait for the GPU. The call submits
+    /// the pending work, before the future is awaited. The same code also runs elsewhere, but there
+    /// the call blocks and returns a finished future.
+    pub fn to_vec_async(&self) -> impl Future<Output = Vec<f32>> + Send + use<> {
+        let words = self.detach().to_dtype(DType::F32).words_async();
+        async { bytemuck::cast_vec(words.await) }
+    }
+    /// [`Tensor::to_vec_i32`] for browsers, as [`Tensor::to_vec_async`].
+    pub fn to_vec_i32_async(&self) -> impl Future<Output = Vec<i32>> + Send + use<> {
+        let words = self.detach().to_dtype(DType::I32).words_async();
+        async { bytemuck::cast_vec(words.await) }
+    }
+    /// [`Tensor::item`] for browsers, as [`Tensor::to_vec_async`].
+    pub fn item_async(&self) -> impl Future<Output = f32> + Send + use<> {
+        assert_eq!(self.len(), 1, "item_async() on shape {:?}", self.shape());
+        let values = self.to_vec_async();
+        async { values.await[0] }
+    }
+    /// [`Tensor::argmax`] for browsers, as [`Tensor::to_vec_async`].
+    pub fn argmax_async(&self) -> impl Future<Output = Vec<usize>> + Send + use<> {
+        let n = *self.shape().last().expect("argmax of a scalar");
+        let values = self.to_vec_async();
+        async move { argmax_rows(&values.await, n) }
+    }
+    /// [`Tensor::to_device`] for browsers, as [`Tensor::to_vec_async`]. Moves a tensor to the CPU
+    /// for what only runs there: `to_bytes`, quantizing, and operations that read values.
+    pub fn to_device_async(&self, device: &Device) -> impl Future<Output = Tensor> + Send + use<> {
+        let words = (self.device() != device).then(|| self.words_async());
+        let (from, device) = (self.detach(), device.clone());
+        async move {
+            let Some(words) = words else { return from };
+            let buf = device.0.upload(words.await);
+            Tensor::typed_leaf(&device, buf, from.0.shape.clone(), from.dtype(), false)
+        }
+    }
+
     /// The values as `f32`, whatever the type. `I32` beyond 2^24 loses its last digits.
     pub fn to_vec(&self) -> Vec<f32> {
         bytemuck::cast_vec(self.detach().to_dtype(DType::F32).words())
@@ -333,7 +375,8 @@ impl Tensor {
     /// gives 0, as in `ml_dtypes`. The 8- and 4-bit floats round to nearest even, and
     /// [`Tensor::to_dtype_saturated`] clamps what does not fit.
     ///
-    /// Quantizing runs on the host, and needs a last axis made of whole blocks.
+    /// Quantizing runs on the host, and needs a last axis made of whole blocks. `IQ1_S`, `IQ2_XXS`
+    /// and `IQ2_XS` also need an importance matrix: see [`Tensor::quantize`].
     pub fn to_dtype(&self, dtype: DType) -> Tensor {
         let from = self.dtype();
         if from == dtype {
@@ -341,9 +384,7 @@ impl Tensor {
         }
         let shape = self.0.shape.clone();
         if dtype.is_quantized() {
-            check_blocks(&shape, dtype);
-            let bytes = quant::quantize(dtype, &self.to_vec());
-            return Tensor::from_bytes(&bytes, &shape, dtype, self.device());
+            return self.quantize(dtype, None);
         }
         let cast = |buf: &Buf, from, to| self.device().0.cast(buf, from, to, self.len());
         let mut buf = self.0.buf.clone();
@@ -369,6 +410,33 @@ impl Tensor {
         Tensor::typed_op(buf, shape, dtype, &[self], |x, _, g| {
             vec![Some(g.to_dtype(x[0].dtype()))]
         })
+    }
+
+    /// Converts to a quantized type, with the same bytes as ggml.
+    ///
+    /// `importance` says how much an error in each element of the last axis matters. For the weight
+    /// of a linear layer it is the mean of the squares of its inputs over some typical data, what
+    /// llama.cpp calls an importance matrix (imatrix). The grid formats (`IQ1_*`, `IQ2_*`, `IQ3_*`)
+    /// use it, and `IQ1_S`, `IQ2_XXS` and `IQ2_XS` panic without one: with so few bits the result
+    /// would be useless. Other formats do not take one.
+    pub fn quantize(&self, dtype: DType, importance: Option<&[f32]>) -> Tensor {
+        assert!(dtype.is_quantized(), "{dtype:?} is not a quantized type");
+        let shape = self.shape();
+        check_blocks(shape, dtype);
+        if let Some(q) = importance {
+            let width = shape.last().copied().unwrap_or(1);
+            assert_eq!(
+                q.len(),
+                width,
+                "the importance matrix needs a value per element of the last axis of {shape:?}"
+            );
+            assert!(
+                q.iter().all(|v| v.is_finite() && *v >= 0.0),
+                "importances are finite and not negative"
+            );
+        }
+        let bytes = quant::quantize(dtype, &self.to_vec(), importance);
+        Tensor::from_bytes(&bytes, shape, dtype, self.device())
     }
 
     /// Runs `f` on this tensor in `F32` and rounds the result back to the original float type.
@@ -942,14 +1010,7 @@ impl Tensor {
     /// Index of the maximum along the last axis. Runs on the host.
     pub fn argmax(&self) -> Vec<usize> {
         let n = *self.shape().last().expect("argmax of a scalar");
-        self.to_vec()
-            .chunks(n)
-            .map(|r| {
-                r.iter()
-                    .enumerate()
-                    .fold(0, |best, (i, v)| if *v > r[best] { i } else { best })
-            })
-            .collect()
+        argmax_rows(&self.to_vec(), n)
     }
 
     // ---- products ----
@@ -1320,6 +1381,11 @@ impl Tensor {
             .square()
             .mean()
     }
+}
+
+fn argmax_rows(values: &[f32], n: usize) -> Vec<usize> {
+    let best = |r: &[f32]| (0..n).fold(0, |best, i| if r[i] > r[best] { i } else { best });
+    values.chunks(n).map(best).collect()
 }
 
 /// Blocks run along the last axis, so it has to hold whole ones.

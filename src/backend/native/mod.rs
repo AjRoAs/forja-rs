@@ -14,9 +14,9 @@ use crate::Result;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-const SOURCE: &str = include_str!("kernels.c");
+const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 36] = [
+const KERNELS: [&str; 43] = [
     "unary",
     "binary",
     "reduce",
@@ -53,6 +53,13 @@ const KERNELS: [&str; 36] = [
     "packed_mxfp4",
     "packed_tq1_0",
     "packed_tq2_0",
+    "packed_iq1_s",
+    "packed_iq1_m",
+    "packed_iq2_xxs",
+    "packed_iq2_xs",
+    "packed_iq2_s",
+    "packed_iq3_xxs",
+    "packed_iq3_s",
 ];
 const UNARY: usize = 0;
 const BINARY: usize = 1;
@@ -101,6 +108,13 @@ fn packed_code(ty: DType) -> usize {
         DType::MXFP4 => 15,
         DType::TQ1_0 => 16,
         DType::TQ2_0 => 17,
+        DType::IQ1_S => 18,
+        DType::IQ1_M => 19,
+        DType::IQ2_XXS => 20,
+        DType::IQ2_XS => 21,
+        DType::IQ2_S => 22,
+        DType::IQ3_XXS => 23,
+        DType::IQ3_S => 24,
         _ => unreachable!("{ty:?} is not packed"),
     }
 }
@@ -220,8 +234,9 @@ pub trait Driver: Send + Sync {
 
 /// A custom kernel with the macros of `kernels.c` before it.
 fn custom_source(c: &str) -> String {
-    let end = SOURCE.find("// ---- end of the prelude").expect("kernels.c marks its prelude");
-    format!("{}\n{c}\n", &SOURCE[..end])
+    let source = include_str!("kernels.c");
+    let end = source.find("// ---- end of the prelude").expect("kernels.c marks its prelude");
+    format!("{}\n{c}\n", &source[..end])
 }
 
 struct Memory {

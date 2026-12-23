@@ -455,6 +455,22 @@ pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, caus
     let (heads, kv_heads) = (q.shape()[1], k.shape()[1]);
     assert!(q.rank() == 4 && heads % kv_heads == 0, "attention of {:?} over {:?}", q.shape(), k.shape());
     let (tq, tk) = (q.shape()[2], k.shape()[2]);
+    if heads != kv_heads && mask.is_none() {
+        // The queries that share a key head become rows of one product, so keys and values are
+        // read once instead of copied for every query head. Row `j * tq + i` is query `i` of the
+        // `j`-th head of the group.
+        let (b, d, g) = (q.shape()[0], q.shape()[3], heads / kv_heads);
+        let scale = scale.unwrap_or(1.0 / (d as f32).sqrt());
+        let mut scores = &q.reshape(&[b, kv_heads, g * tq, d]).matmul(&k.transpose(-1, -2)) * scale;
+        // A single query sees every key, so the mask would hide nothing.
+        if causal && tq > 1 {
+            let offset = tk as i64 - tq as i64;
+            let hidden = (0..g * tq * tk).map(|i| ((i % tk) as i64 > ((i / tk) % tq) as i64 + offset) as i32);
+            let hidden = Tensor::from_i32(hidden.collect(), &[g * tq, tk], q.device());
+            scores = scores.masked_fill(&hidden, f32::NEG_INFINITY);
+        }
+        return scores.softmax(-1).matmul(v).reshape(&[b, heads, tq, v.shape()[3]]);
+    }
     let repeat = |t: &Tensor| {
         if heads == kv_heads {
             return t.clone();
@@ -472,7 +488,7 @@ pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, caus
             &scores + m
         };
     }
-    if causal {
+    if causal && tq > 1 {
         let offset = tk as i64 - tq as i64;
         let hidden: Vec<i32> = (0..tq * tk).map(|i| ((i % tk) as i64 > (i / tk) as i64 + offset) as i32).collect();
         scores = scores.masked_fill(&Tensor::from_i32(hidden, &[tq, tk], q.device()), f32::NEG_INFINITY);

@@ -49,9 +49,50 @@ pub struct DeviceMemory {
 }
 
 #[cfg(feature = "gpu")]
+static ADAPTERS: OnceLock<Vec<wgpu::Adapter>> = OnceLock::new();
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 fn adapters() -> &'static [wgpu::Adapter] {
-    static ADAPTERS: OnceLock<Vec<wgpu::Adapter>> = OnceLock::new();
     ADAPTERS.get_or_init(crate::backend::gpu::adapters)
+}
+
+/// What [`find_web_adapter`] found, if it has run.
+#[cfg(all(feature = "gpu", target_arch = "wasm32"))]
+fn adapters() -> &'static [wgpu::Adapter] {
+    ADAPTERS.get().map_or(&[], Vec::as_slice)
+}
+
+#[cfg(all(feature = "gpu", target_arch = "wasm32"))]
+async fn find_web_adapter() -> Option<&'static wgpu::Adapter> {
+    if adapters().is_empty() {
+        let found = crate::backend::gpu::web_adapter().await?;
+        let _ = ADAPTERS.set(vec![found]);
+    }
+    adapters().first()
+}
+
+#[cfg(all(feature = "gpu", target_arch = "wasm32"))]
+async fn open_web_gpu() -> Result<Device> {
+    if let Some(d) = opened().get("gpu:0") {
+        return Ok(d.clone());
+    }
+    let adapter = find_web_adapter()
+        .await
+        .ok_or_else(|| Error::Device("the browser offers no WebGPU adapter".into()))?;
+    let device = Device(Arc::new(crate::backend::gpu::Gpu::open(adapter).await?));
+    // Another call may have finished first, and tensors have to share one device.
+    Ok(opened().entry("gpu:0".into()).or_insert(device).clone())
+}
+
+/// Open devices by `api:argument`.
+fn opened() -> std::sync::MutexGuard<'static, HashMap<String, Device>> {
+    static OPEN: OnceLock<Mutex<HashMap<String, Device>>> = OnceLock::new();
+    OPEN.get_or_init(Default::default).lock().unwrap()
+}
+
+fn split_id(id: &str) -> (&str, &str) {
+    id.split_once(':')
+        .unwrap_or((id, if id == "openvino" { "NPU" } else { "0" }))
 }
 
 impl Device {
@@ -80,25 +121,23 @@ impl Device {
     /// | Id | Device |
     /// |---|---|
     /// | `cpu`, `best` | |
-    /// | `gpu:N` | Vulkan, Metal or DX12 |
+    /// | `gpu:N` | Vulkan, Metal or DX12. In a browser, WebGPU: see [`Device::open_async`] |
     /// | `cuda:N`, `hip:N`, `opencl:N` | GPU through that API |
     /// | `xdna` | AMD NPU |
     /// | `openvino:NAME` | Intel device: `NPU`, `GPU`, `CPU` |
     /// | `coreml` | Apple Neural Engine |
     /// | `qnn` | Qualcomm NPU |
+    /// | `webgl` | Browsers without WebGPU |
     ///
     /// `:0` may be left out, and `openvino` alone means its NPU.
     pub fn open(id: &str) -> Result<Device> {
-        static OPEN: OnceLock<Mutex<HashMap<String, Device>>> = OnceLock::new();
-        let (api, arg) = id
-            .split_once(':')
-            .unwrap_or((id, if id == "openvino" { "NPU" } else { "0" }));
+        let (api, arg) = split_id(id);
         match id {
             "cpu" => return Ok(Device::cpu()),
             "best" => return Ok(Device::best()),
             _ => {}
         }
-        let mut open = OPEN.get_or_init(Default::default).lock().unwrap();
+        let mut open = opened();
         let key = format!("{api}:{arg}");
         if let Some(d) = open.get(&key) {
             return Ok(d.clone());
@@ -119,7 +158,27 @@ impl Device {
         None
     }
 
-    /// Everything this build can reach on this machine, plus NPUs that lack a runtime.
+    /// [`Device::open`] for browsers, where opening the GPU takes a future. Once it is open,
+    /// [`Device::open`] and [`Device::best`] return it too. Elsewhere the same as [`Device::open`].
+    pub async fn open_async(id: &str) -> Result<Device> {
+        #[cfg(all(feature = "gpu", target_arch = "wasm32"))]
+        match split_id(id) {
+            ("best", _) => return Ok(open_web_gpu().await.unwrap_or_else(|_| Device::best())),
+            ("gpu", "0") => return open_web_gpu().await,
+            _ => {}
+        }
+        Device::open(id)
+    }
+
+    /// [`Device::list`] for browsers, where finding the GPU takes a future.
+    pub async fn list_async() -> Vec<DeviceInfo> {
+        #[cfg(all(feature = "gpu", target_arch = "wasm32"))]
+        find_web_adapter().await;
+        Device::list()
+    }
+
+    /// Everything this build can reach on this machine, plus NPUs that lack a runtime. In a browser
+    /// the GPU is missing until [`Device::list_async`] or [`Device::open_async`] has run.
     pub fn list() -> Vec<DeviceInfo> {
         let info = |id: String, kind, name: String, status| DeviceInfo {
             id,
@@ -143,7 +202,8 @@ impl Device {
                 wgpu::DeviceType::Cpu => DeviceKind::SoftwareGpu,
                 _ => DeviceKind::Gpu,
             };
-            let status = if a.backend == wgpu::Backend::Vulkan {
+            use wgpu::Backend::{BrowserWebGpu, Vulkan};
+            let status = if matches!(a.backend, Vulkan | BrowserWebGpu) {
                 Status::Tested
             } else {
                 Status::Untested
@@ -151,10 +211,16 @@ impl Device {
             info(
                 format!("gpu:{i}"),
                 kind,
-                format!("{} ({:?})", a.name, a.backend),
+                crate::backend::gpu::adapter_name(&a),
                 status,
             )
         }));
+        #[cfg(all(feature = "webgl", target_arch = "wasm32", not(target_feature = "atomics")))]
+        if let Ok(d) = Device::open("webgl") {
+            let software = ["SwiftShader", "llvmpipe", "Basic Render"].iter().any(|s| d.name().contains(s));
+            let kind = if software { DeviceKind::SoftwareGpu } else { DeviceKind::Gpu };
+            out.push(info("webgl".into(), kind, d.name(), Status::Tested));
+        }
         #[cfg(feature = "native")]
         {
             use crate::backend::native;
@@ -246,14 +312,21 @@ fn create(api: &str, arg: &str) -> Result<Arc<dyn Backend>> {
             .map_err(|_| Error::Device(format!("bad device number {arg:?}")))
     };
     match api {
-        #[cfg(feature = "gpu")]
+        #[cfg(all(feature = "gpu", target_arch = "wasm32"))]
+        "gpu" => Err(Error::Device(
+            "a browser has one GPU, gpu:0, and opens it with Device::open_async".into(),
+        )),
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         "gpu" => {
             let (i, all) = (index()?, adapters());
             let adapter = all
                 .get(i)
                 .ok_or_else(|| Error::Device(format!("no GPU {i}; {} found", all.len())))?;
-            Ok(Arc::new(crate::backend::gpu::Gpu::new(adapter)?))
+            let gpu = pollster::block_on(crate::backend::gpu::Gpu::open(adapter))?;
+            Ok(Arc::new(gpu))
         }
+        #[cfg(all(feature = "webgl", target_arch = "wasm32", not(target_feature = "atomics")))]
+        "webgl" => Ok(Arc::new(crate::backend::webgl::WebGl::new()?)),
         #[cfg(feature = "native")]
         "cuda" => Ok(Arc::new(crate::backend::native::cuda(index()?)?)),
         #[cfg(feature = "native")]

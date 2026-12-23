@@ -5,9 +5,11 @@ edition = "2024"
 description = "Small pure-Rust tensor, autograd and neural network library for CPUs, GPUs and NPUs"
 
 [features]
-default = ["gpu", "native", "npu"]
-# Vulkan, Metal and DX12 through wgpu
+default = ["gpu", "native", "npu", "webgl"]
+# Vulkan, Metal, DX12 and the browser's WebGPU through wgpu
 gpu = ["dep:wgpu", "dep:pollster", "dep:ash"]
+# Browsers without WebGPU; does nothing on other targets
+webgl = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 # CUDA, HIP and OpenCL; drivers are loaded at run time
 native = ["dep:libloading"]
 # AMD XDNA, Intel (OpenVINO), Apple (Core ML) and Qualcomm (QNN) NPUs
@@ -19,14 +21,26 @@ gemm = "0.19"
 half = { version = "2.7", features = ["bytemuck"] }
 libloading = { version = "0.9", optional = true }
 nxrt-qnn-sys = { version = "=0.1.0-dev.8", optional = true }
-pollster = { version = "1", optional = true }
 rayon = "1.12"
 safetensors = "0.8"
+# Already a dependency of safetensors; for the metadata of bitsandbytes weights.
+serde_json = "1"
 wgpu = { version = "31", optional = true }
 
 # Browsers run one thread, so there the GPU handles can count as Send and Sync, as `Backend` needs.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+gemm = { version = "0.19", features = ["wasm-simd128-enable"] }
+js-sys = { version = "0.3", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
 wgpu = { version = "31", optional = true, features = ["fragile-send-sync-non-atomic-wasm"] }
+web-sys = { version = "0.3", optional = true, features = [
+    "Document", "Element", "HtmlCanvasElement", "OffscreenCanvas", "WebGl2RenderingContext", "WebGlContextAttributes",
+    "WebGlFramebuffer", "WebGlPowerPreference", "WebGlProgram", "WebGlShader", "WebGlTexture", "WebGlUniformLocation",
+    "Window",
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = { version = "1", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 # The version wgpu-hal uses: only its types, to ask Vulkan for the free memory.
@@ -40,9 +54,14 @@ objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", optional = true }
 objc2-core-ml = { version = "0.3", optional = true }
 
-[dev-dependencies]
-# The ONNX test runner, examples/onnx_ops, reads the description of each graph.
-serde_json = "1"
+# For examples/web, which is asynchronous: natively and in a browser.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+pollster = "1"
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+wasm-bindgen-test = "0.3"
 
 [[test]]
 name = "xdna_bursts"
