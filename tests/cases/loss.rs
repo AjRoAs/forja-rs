@@ -61,20 +61,69 @@ fn lower(labels: &[&[u32]]) -> Vec<Vec<u32>> {
         .collect()
 }
 
-fn ctc(x: &Tensor, reduction: Reduction) -> Tensor {
-    let options = Ctc {
-        reduction,
-        ..Default::default()
-    };
-    options.forward(&x.log_softmax(2), &[9, 5, 6, 1, 7], &CTC_LABELS)
+/// A loss over alignments with its arguments, to run in both ways.
+pub enum Alignments {
+    Ctc(Ctc, Tensor, [usize; 5], Vec<Vec<u32>>),
+    Rnnt(Rnnt, Tensor, Vec<Vec<u32>>),
 }
 
-fn rnnt(x: &Tensor, reduction: Reduction) -> Tensor {
-    let options = Rnnt {
-        reduction,
-        ..Default::default()
-    };
-    options.forward(x, &[5, 2, 4, 1], &RNNT_LABELS)
+impl Alignments {
+    pub fn of(name: &str, x: &Tensor) -> Option<Alignments> {
+        let (family, kind) = name.split_once('_').unwrap_or((name, ""));
+        let reduction = match kind {
+            "mean" => MEAN,
+            "sum" => SUM,
+            _ => NONE,
+        };
+        let blank = if kind == "blank" { 4 } else { 0 };
+        let labels = |all: &[&[u32]]| match blank {
+            0 => all.iter().map(|row| row.to_vec()).collect(),
+            _ => lower(all),
+        };
+        let raw = kind == "raw";
+        match family {
+            "ctc" => {
+                let short = kind == "infinite";
+                let options = Ctc {
+                    blank,
+                    zero_infinity: short,
+                    reduction,
+                };
+                let lengths = if short {
+                    [9, 4, 6, 0, 7]
+                } else {
+                    [9, 5, 6, 1, 7]
+                };
+                let x = if raw { x.clone() } else { x.log_softmax(2) };
+                Some(Alignments::Ctc(options, x, lengths, labels(&CTC_LABELS)))
+            }
+            "rnnt" => {
+                let options = Rnnt {
+                    blank,
+                    log_probs: raw,
+                    reduction,
+                };
+                Some(Alignments::Rnnt(options, x.clone(), labels(&RNNT_LABELS)))
+            }
+            _ => None,
+        }
+    }
+    pub fn run(&self) -> Tensor {
+        match self {
+            Alignments::Ctc(o, x, lengths, labels) => o.forward(x, lengths, labels),
+            Alignments::Rnnt(o, x, labels) => o.forward(x, &[5, 2, 4, 1], labels),
+        }
+    }
+    pub async fn run_async(&self) -> Tensor {
+        match self {
+            Alignments::Ctc(o, x, lengths, labels) => o.forward_async(x, lengths, labels).await,
+            Alignments::Rnnt(o, x, labels) => o.forward_async(x, &[5, 2, 4, 1], labels).await,
+        }
+    }
+}
+
+fn aligned(name: &str, x: &[Tensor]) -> Tensor {
+    Alignments::of(name, &x[0]).unwrap().run()
 }
 
 pub type Case = (&'static str, fn(&[Tensor]) -> Tensor);
@@ -226,48 +275,14 @@ pub const CASES: &[Case] = &[
     }),
     ("gram", |x| loss::gram(&x[0])),
     ("gram_matrix", |x| loss::gram_matrix(&x[0], &x[1], NONE)),
-    ("ctc", |x| ctc(&x[0], NONE)),
-    ("ctc_mean", |x| ctc(&x[0], MEAN)),
-    ("ctc_sum", |x| ctc(&x[0], SUM)),
-    ("ctc_blank", |x| {
-        let options = Ctc {
-            blank: 4,
-            reduction: NONE,
-            ..Default::default()
-        };
-        options.forward(&x[0].log_softmax(2), &[9, 5, 6, 1, 7], &lower(&CTC_LABELS))
-    }),
-    ("ctc_infinite", |x| {
-        let options = Ctc {
-            zero_infinity: true,
-            reduction: NONE,
-            ..Default::default()
-        };
-        options.forward(&x[0].log_softmax(2), &[9, 4, 6, 0, 7], &CTC_LABELS)
-    }),
-    ("ctc_raw", |x| {
-        let options = Ctc {
-            reduction: NONE,
-            ..Default::default()
-        };
-        options.forward(&x[0], &[9, 5, 6, 1, 7], &CTC_LABELS)
-    }),
-    ("rnnt", |x| rnnt(&x[0], NONE)),
-    ("rnnt_mean", |x| rnnt(&x[0], MEAN)),
-    ("rnnt_blank", |x| {
-        let options = Rnnt {
-            blank: 4,
-            reduction: NONE,
-            ..Default::default()
-        };
-        options.forward(&x[0], &[5, 2, 4, 1], &lower(&RNNT_LABELS))
-    }),
-    ("rnnt_raw", |x| {
-        let options = Rnnt {
-            log_probs: true,
-            reduction: NONE,
-            ..Default::default()
-        };
-        options.forward(&x[0], &[5, 2, 4, 1], &RNNT_LABELS)
-    }),
+    ("ctc", |x| aligned("ctc", x)),
+    ("ctc_mean", |x| aligned("ctc_mean", x)),
+    ("ctc_sum", |x| aligned("ctc_sum", x)),
+    ("ctc_blank", |x| aligned("ctc_blank", x)),
+    ("ctc_infinite", |x| aligned("ctc_infinite", x)),
+    ("ctc_raw", |x| aligned("ctc_raw", x)),
+    ("rnnt", |x| aligned("rnnt", x)),
+    ("rnnt_mean", |x| aligned("rnnt_mean", x)),
+    ("rnnt_blank", |x| aligned("rnnt_blank", x)),
+    ("rnnt_raw", |x| aligned("rnnt_raw", x)),
 ];

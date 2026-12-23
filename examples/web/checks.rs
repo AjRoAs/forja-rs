@@ -161,7 +161,10 @@ async fn torch(fx: &Fixtures, name: &str, f: &fn(&[Tensor]) -> Tensor) -> Result
             let mask = tensor::mask(xs[0].device());
             xs[0].mask_scatter_async(&mask, &xs[1]).await
         }
-        _ => f(&xs),
+        _ => match loss::Alignments::of(name, &xs[0]) {
+            Some(alignments) => alignments.run_async().await,
+            None => f(&xs),
+        },
     };
     close("output", &y, &fx[&format!("{name}.y")], 1e-5).await?;
     let grads = (&y * &fx[&format!("{name}.w")]).sum().backward();

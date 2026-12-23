@@ -9,7 +9,7 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 
 #[path = "cases/loss.rs"]
 mod cases;
-use cases::CASES;
+use cases::{Alignments, CASES};
 
 const FIXTURES: &[u8] = include_bytes!("data/torch_loss.safetensors");
 
@@ -192,6 +192,39 @@ fn reductions() {
             Reduction::Sum,
         );
         assert_eq!((half.dtype(), half.item()), (DType::F32, 136.0), "{dev:?}");
+    }
+}
+
+/// The versions for browsers, also without a graph.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn asynchronous_alignments() {
+    for dev in devices() {
+        let fx = io::from_bytes(FIXTURES, &dev).unwrap();
+        for name in ["ctc_mean", "ctc_infinite", "rnnt"] {
+            let x = fx[&format!("{name}.x0")]
+                .to_dtype(DType::F32)
+                .requires_grad();
+            let loss = Alignments::of(name, &x).unwrap();
+            let (y, z) = (loss.run(), pollster::block_on(loss.run_async()));
+            assert_eq!(y.to_vec(), z.to_vec(), "{name} on {dev:?}");
+            let grad = |y: &Tensor| y.sum().backward().get(&x).unwrap().to_vec();
+            assert_eq!(grad(&y), grad(&z), "{name} on {dev:?}");
+        }
+        let x = Tensor::zeros(&[4, 1, 3], &dev).requires_grad();
+        let later = no_grad(|| Ctc::default().forward_async(&x, &[4], &[&[1]]));
+        assert!(!pollster::block_on(later).is_tracked(), "{dev:?}");
+        let empty = Tensor::zeros(&[4, 0, 3], &dev);
+        let none: [&[u32]; 0] = [];
+        assert_eq!(
+            Ctc {
+                reduction: Reduction::None,
+                ..Default::default()
+            }
+            .forward(&empty, &[], &none)
+            .shape(),
+            [0]
+        );
     }
 }
 

@@ -109,6 +109,7 @@ mod web {
         parity: Vec<u8>,
         operations: Vec<u8>,
         tensor: Vec<u8>,
+        loss: Vec<u8>,
         ggml: Vec<u8>,
         first: usize,
     ) -> Result<(), JsValue> {
@@ -118,6 +119,6 @@ mod web {
             Ok(()) => post("pass", name),
             Err(e) => post("fail", &format!("{name}: {e}")),
         };
-        checks::run(&device, &[parity, operations, tensor, ggml], first, start, end).await.map_err(js_error)
+        checks::run(&device, &[parity, operations, tensor, loss, ggml], first, start, end).await.map_err(js_error)
     }
 }

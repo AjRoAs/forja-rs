@@ -9,15 +9,15 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | Sección | Falta | A medias | Equivalente | Igual | No aplica | Total |
 |---|---|---|---|---|---|---|
 | [burn](#burn) | 0 | 0 | 0 | 0 | 1 | 1 |
-| [burn-tensor](#burn-tensor) | 46 | 21 | 56 | 15 | 38 | 176 |
+| [burn-tensor](#burn-tensor) | 45 | 20 | 58 | 15 | 38 | 176 |
 | [burn-std](#burn-std) | 7 | 16 | 31 | 1 | 42 | 97 |
 | [burn-core](#burn-core) | 36 | 4 | 15 | 3 | 14 | 72 |
-| [burn-nn](#burn-nn) | 97 | 33 | 64 | 10 | 3 | 207 |
+| [burn-nn](#burn-nn) | 67 | 30 | 97 | 10 | 3 | 207 |
 | [burn-optim](#burn-optim) | 3 | 4 | 84 | 0 | 21 | 112 |
 | [burn-train](#burn-train) | 224 | 8 | 0 | 0 | 0 | 232 |
 | [burn-dataset](#burn-dataset) | 0 | 0 | 48 | 5 | 0 | 53 |
 | [burn-store](#burn-store) | 0 | 0 | 28 | 0 | 10 | 38 |
-| [burn-vision](#burn-vision) | 28 | 1 | 0 | 0 | 8 | 37 |
+| [burn-vision](#burn-vision) | 26 | 1 | 2 | 0 | 8 | 37 |
 | [burn-signal](#burn-signal) | 1 | 6 | 0 | 3 | 2 | 12 |
 | [burn-linalg](#burn-linalg) | 27 | 1 | 0 | 0 | 1 | 29 |
 | [burn-rl](#burn-rl) | 17 | 0 | 0 | 0 | 0 | 17 |
@@ -36,8 +36,8 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-backend](#burn-backend) | 47 | 4 | 0 | 0 | 90 | 141 |
 | [feature](#feature) | 18 | 2 | 22 | 0 | 6 | 48 |
 | [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
-| **Elementos** | 680 | 115 | 373 | 226 | 532 | 1926 |
-| **Con métodos, campos y variantes** | 2900 | 801 | 2111 | 365 | 2394 | 8571 |
+| **Elementos** | 647 | 111 | 410 | 226 | 532 | 1926 |
+| **Con métodos, campos y variantes** | 2723 | 775 | 2314 | 365 | 2394 | 8571 |
 
 - **Igual:** forja lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja hace lo mismo con otro nombre.
@@ -52,7 +52,6 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | Tarjeta | | Filas | Elementos | Métodos y opciones sueltos |
 |---|---|---|---|---|
 | `t_5994ee74` | Capas, activaciones e inicializadores | 44 | 137 | 61 |
-| `t_5651b411` | Funciones de pérdida | 7 | 37 | 0 |
 | `t_1a6dd5e5` | Estado del optimizador cuantizado y un tipo por estadística | 1 | 4 | 0 |
 | `t_96302893` | Bucle de entrenamiento, checkpoints y panel | 5 | 122 | 0 |
 | `t_8b1fdcbb` | Métricas | 3 | 76 | 0 |
@@ -94,7 +93,6 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | falta | `celu`, `hard_shrink`, `log_sigmoid`, `prelu`, `quiet_softmax`, `selu`, `shrink`, `soft_shrink`, `softmin`, `softsign`, `tanhshrink`, `threshold`, `thresholded_relu` | el importador de ONNX compone varias | `t_5994ee74` |
 | falta | `AttentionCache` | caché por lotes con longitudes distintas en cada fila, y por páginas; `nn::KvCache` tiene una sola longitud | `t_5994ee74` |
 | falta | `adaptive_avg_pool1d`, `adaptive_avg_pool2d`, `adaptive_avg_pool3d` | pooling a un tamaño de salida | `t_5994ee74` |
-| falta | `ctc_loss` | CTC | `t_5651b411` |
 | falta | `Device::{capture, capture_scope}` | grafo a partir de tensores | `t_90eb5d8d` |
 | falta | `Device::{configure, settings}` | tipo por defecto del dispositivo | `t_88cfe822` |
 | falta | `Device::{flush, memory_cleanup, memory_persistent_allocations, release, staging, sync}` | cola y memoria del dispositivo; hoy `sync` se hace leyendo un elemento | `t_88cfe822` |
@@ -113,7 +111,6 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | a medias | `TensorCreationOptions` | cada constructor de forja toma el dispositivo; falta dar el tipo al crear, hoy con `Tensor::to_dtype` después | `t_88cfe822` |
 | a medias | `DEFAULT_SOFTPLUS_THRESHOLD`, `softplus`, `softplus_with_threshold` | `Tensor::softplus`; faltan `beta` y el umbral | `t_5994ee74` |
 | a medias | `attention`, `attention_fallback` | `nn::attention` con GQA, máscara, causal y escala; faltan `softcap`, ventana deslizante y causal alineada arriba a la izquierda. Sin máscara explícita ni gradientes va en una pasada (`Backend::attention`) | `t_5994ee74` |
-| a medias | `cross_entropy_with_logits` | `Tensor::cross_entropy` con índices de clase; faltan probabilidades como objetivo | `t_5651b411` |
 | a medias | `CalibrationRange`, `QuantizationParameters`, `compute_q_params`, `compute_range` | `Session::calibrate` da el rango de cada valor de un grafo; falta para un tensor suelto y pasarlo a escala y cero | `t_d980e06e` |
 | a medias | `Device::{capabilities, description, enumerate_physical, hardware_identities, supports_dtype}` | `Device::list` y `Device::name`; falta saber que `gpu:0` y `cuda:0` son la misma tarjeta, y arquitectura, controlador y tipos admitidos | `t_88cfe822` |
 | a medias | `Device::measure_memory` | `Device::memory` da total y libre, solo en Vulkan; falta lo reservado y lo usado, y las demás API | `t_88cfe822` |
@@ -196,6 +193,8 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | equivalente | `layer_norm` | `Tensor::normalize` |  |
 | equivalente | `BatchNormTrainOutput`, `batch_norm`, `batch_norm_train` | `nn::BatchNorm` |  |
 | equivalente | `interpolate`, `interpolate3d` | `Tensor::resize`, un eje por llamada, con más modos de coordenadas y antialias |  |
+| equivalente | `cross_entropy_with_logits` | `CrossEntropy::forward_soft` |  |
+| equivalente | `ctc_loss` | `loss::Ctc` |  |
 | equivalente | `Device` | `Device` |  |
 | equivalente | `Device::{cuda, flex, new, vulkan, webgpu, wgpu}` | `Device::open` con `cuda:N`, `gpu:N` o `cpu` |  |
 | equivalente | `Device::enumerate` | `Device::list` |  |
@@ -323,8 +322,6 @@ Las capas de forja son `struct` con campos públicos; las opciones que en Burn v
 | falta | `Activation`, `ActivationConfig`, `Normalization`, `NormalizationConfig` | elegir la activación o la normalización de un modelo por configuración | `t_5994ee74` |
 | falta | `Initializer` | los constructores usan siempre la inicialización uniforme de PyTorch | `t_5994ee74` |
 | falta | `SwiGluConfig::{initializer, with_initializer}`, `MultiHeadAttentionConfig::{initializer, with_initializer}`, `Conv1dConfig::{initializer, with_initializer}`, `Conv2dConfig::{initializer, with_initializer}`, `Conv3dConfig::{initializer, with_initializer}`, `ConvTranspose1dConfig::{initializer, with_initializer}`, `ConvTranspose2dConfig::{initializer, with_initializer}`, `ConvTranspose3dConfig::{initializer, with_initializer}`, `DeformConv2dConfig::{initializer, with_initializer}`, `EmbeddingConfig::{initializer, with_initializer}`, `LinearConfig::{initializer, with_initializer}`, `BiRnnConfig::{initializer, with_initializer}`, `RnnConfig::{initializer, with_initializer}`, `BiGruConfig::{initializer, with_initializer}`, `GruConfig::{initializer, with_initializer}`, `BiLstmConfig::{initializer, with_initializer}`, `LstmConfig::{initializer, with_initializer}`, `TransformerDecoderConfig::{initializer, with_initializer}`, `TransformerEncoderConfig::{initializer, with_initializer}`, `PositionWiseFeedForwardConfig::{initializer, with_initializer}` | elegir la inicialización al crear la capa | `t_5994ee74` |
-| falta | `Reduction` | elegir la reducción | `t_5651b411` |
-| falta | `BinaryCrossEntropyLoss`, `BinaryCrossEntropyLossConfig`, `CosineEmbeddingLoss`, `CosineEmbeddingLossConfig`, `CTCLoss`, `CTCLossConfig`, `GaussianNLLLoss`, `GaussianNLLLossConfig`, `HingeEmbeddingLoss`, `HingeEmbeddingLossConfig`, `HuberLoss`, `HuberLossConfig`, `KLDivLoss`, `KLDivLossConfig`, `LpLoss`, `LpLossConfig`, `MarginRankingLoss`, `MarginRankingLossConfig`, `MultiMarginLoss`, `MultiMarginLossConfig`, `PoissonNllLoss`, `PoissonNllLossConfig`, `RNNTLoss`, `RNNTLossConfig`, `SmoothL1Loss`, `SmoothL1LossConfig`, `SoftMarginLoss`, `TripletMarginLoss`, `TripletMarginLossConfig` | hoy solo `cross_entropy` y `mse` | `t_5651b411` |
 | falta | `CrossAttention`, `CrossAttentionCache`, `CrossAttentionConfig` | capa de atención cruzada | `t_5994ee74` |
 | falta | `GeneratePaddingMask`, `SeqLengthOption`, `generate_autoregressive_mask`, `generate_padding_mask` | máscaras a partir de longitudes; la causal ya la aplica `attention` | `t_5994ee74` |
 | falta | `PositionalEncoding`, `PositionalEncodingConfig`, `generate_sinusoids` | posiciones sinusoidales | `t_5994ee74` |
@@ -338,8 +335,6 @@ Las capas de forja son `struct` con campos públicos; las opciones que en Burn v
 | falta | `LayerNormConfig::{bias, with_bias}` | capa sin sesgo | `t_5994ee74` |
 | falta | `LocalResponseNorm`, `LocalResponseNormConfig` | el importador de ONNX lo compone (`LRN`) | `t_5994ee74` |
 | a medias | `Softplus`, `SoftplusConfig` | `Tensor::softplus`; faltan `beta` y el umbral | `t_5994ee74` |
-| a medias | `CrossEntropyLoss`, `CrossEntropyLossConfig` | `Tensor::cross_entropy`, media de índices de clase; faltan suavizado, pesos por clase, índice ignorado y probabilidades como objetivo | `t_5651b411` |
-| a medias | `MseLoss` | `Tensor::mse`, siempre la media; faltan las demás reducciones | `t_5651b411` |
 | a medias | `MhaInput`, `MhaOutput`, `MultiHeadAttention`, `MultiHeadAttentionConfig` | `nn::SelfAttention` y `nn::attention`; faltan atención cruzada, máscara de relleno, dropout, sesgos opcionales y devolver los pesos | `t_5994ee74` |
 | a medias | `MhaCache` | `nn::KvCache`; falta la de atención cruzada, que se calcula una vez | `t_5994ee74` |
 | a medias | `TransformerEncoder`, `TransformerEncoderConfig`, `TransformerEncoderInput`, `TransformerEncoderLayer`, `PositionWiseFeedForward`, `PositionWiseFeedForwardConfig` | `nn::TransformerBlock`: norma antes, GELU y 4 veces el ancho; faltan norma después, otra activación o ancho, dropout y máscaras | `t_5994ee74` |
@@ -352,6 +347,24 @@ Las capas de forja son `struct` con campos públicos; las opciones que en Burn v
 | equivalente | `Gelu` | `Tensor::gelu_erf` y, aproximada, `Tensor::gelu` |  |
 | equivalente | `Hardtanh`, `HardtanhConfig`, `Relu6` | `Tensor::clamp` |  |
 | equivalente | `Initializer::{Constant, Normal, Ones, Uniform, Zeros}` | `Param::new` con `Tensor::full`, `Tensor::randn`, `Tensor::ones`, `Tensor::uniform` o `Tensor::zeros` |  |
+| equivalente | `Reduction` | `loss::Reduction`; Auto es la media, salvo en `kl_div`, donde es `Reduction::BatchMean`. La media por ejes, con `Tensor::mean_axes` sobre `Reduction::None` |  |
+| equivalente | `CrossEntropyLoss`, `CrossEntropyLossConfig` | `loss::CrossEntropy`: suavizado, pesos y clases ignoradas (pad_tokens e ignore_index van juntas en `ignore`), también en imágenes; de probabilidades en vez de logits, `CrossEntropy::nll` de su logaritmo |  |
+| equivalente | `BinaryCrossEntropyLoss`, `BinaryCrossEntropyLossConfig` | `loss::bce`, `loss::bce_with_logits` y `loss::smooth_labels`. Con varias clases Burn reparte el suavizado entre todas; aquí se elige con `classes` |  |
+| equivalente | `CTCLoss`, `CTCLossConfig` | `loss::Ctc` |  |
+| equivalente | `RNNTLoss`, `RNNTLossConfig` | `loss::Rnnt` |  |
+| equivalente | `MseLoss` | `loss::mse`, y `Tensor::mse` para la media |  |
+| equivalente | `LpLoss`, `LpLossConfig` | `loss::lp` |  |
+| equivalente | `HuberLoss`, `HuberLossConfig` | `loss::huber` |  |
+| equivalente | `SmoothL1Loss`, `SmoothL1LossConfig` | `loss::smooth_l1` |  |
+| equivalente | `GaussianNLLLoss`, `GaussianNLLLossConfig` | `loss::gaussian_nll`; una varianza menor que `eps` conserva su gradiente, como en PyTorch |  |
+| equivalente | `PoissonNllLoss`, `PoissonNllLossConfig` | `loss::poisson_nll` |  |
+| equivalente | `KLDivLoss`, `KLDivLossConfig` | `loss::kl_div` |  |
+| equivalente | `HingeEmbeddingLoss`, `HingeEmbeddingLossConfig` | `loss::hinge_embedding` |  |
+| equivalente | `MarginRankingLoss`, `MarginRankingLossConfig` | `loss::margin_ranking` |  |
+| equivalente | `MultiMarginLoss`, `MultiMarginLossConfig` | `loss::multi_margin` |  |
+| equivalente | `SoftMarginLoss` | `loss::soft_margin` |  |
+| equivalente | `TripletMarginLoss`, `TripletMarginLossConfig` | `loss::triplet_margin`; suma 1e-6 a las diferencias, como PyTorch, y Burn no |  |
+| equivalente | `CosineEmbeddingLoss`, `CosineEmbeddingLossConfig` | `loss::cosine_embedding` |  |
 | equivalente | `TensorCache` | `nn::KvCache` |  |
 | equivalente | `RotaryEncoding`, `RotaryEncodingConfig` | `nn::Rope`, con las posiciones como argumento en vez de una tabla de tamaño fijo |  |
 | equivalente | `Conv1d`, `Conv1dConfig`, `Conv2d`, `Conv2dConfig`, `Conv3d`, `Conv3dConfig` | `nn::Conv`, `nn::Conv2d` |  |
@@ -495,8 +508,8 @@ Decidir en la tarjeta si va en un crate aparte.
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
 | falta | `KernelShape`, `create_structuring_element`, `Point`, `Size`, `ColorConversion`, `BoxBlur`, `BoxBlurConfig`, `MedianBlur`, `MedianBlurConfig`, `filter2d`, `median`, `BorderType`, `ConnectedStats`, `ConnectedStatsOptions`, `Connectivity`, `MorphOptions`, `MorphOptionsBuilder`, `NmsOptions`, `ConnectedComponents`, `Morphology`, `Nms`, `BatchDisplayOpts`, `ColorDisplayOpts`, `ImageDimOrder`, `TensorDisplayOptions`, `save_tensor_as_image` | visión | `t_c463a62b` |
-| falta | `GramMatrixLoss`, `GramMatrixLossConfig` | pérdida de estilo | `t_5651b411` |
 | a medias | `Transform2D` | `Tensor::affine_grid` y `Tensor::grid_sample`; falta construir y componer las matrices | `t_c463a62b` |
+| equivalente | `GramMatrixLoss`, `GramMatrixLossConfig` | `loss::gram_matrix`, la pérdida de una capa. La red (VGG-19) y los pesos de cada capa los pone quien la usa: un modelo no va en forja |  |
 | no aplica | `dispatch_bool_dtype`, `dispatch_int_dtype`, `BoolVisionOps`, `ConnectedStatsPrimitive`, `ConnectedStatsPrimitiveMetadata`, `FloatVisionOps`, `IntVisionOps`, `VisionBackend` | lo que implementa un backend de Burn |  |
 
 ## burn-signal

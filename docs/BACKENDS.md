@@ -71,7 +71,7 @@ El navegador no deja esperar a la GPU, así que abrirla y leer de ella es asínc
 | `Device::open("gpu:0")`, `Device::list()` | `Device::open_async("gpu:0").await`, `Device::list_async().await` |
 | `to_vec`, `to_vec_i32`, `item`, `argmax` | `to_vec_async`, `to_vec_i32_async`, `item_async`, `argmax_async` |
 | `to_device` | `to_device_async` |
-| `Tensor::read_all`, `argwhere`, `nonzero`, `mask_select`, `mask_scatter`, `unique`, `roi_align`, `quantize` | Los mismos, con `_async` |
+| `Tensor::read_all`, `argwhere`, `nonzero`, `mask_select`, `mask_scatter`, `unique`, `roi_align`, `quantize`, `loss::Ctc::forward`, `loss::Rnnt::forward` | Los mismos, con `_async` |
 | `optim::clip_grad_norm` | `optim::clip_grad_norm_async`: recorta en el acto y solo espera para devolver la norma |
 | `io::load`, `io::save`, `io::load_params` | `io::from_bytes`, `io::to_bytes`, `io::load_params_from_bytes` |
 

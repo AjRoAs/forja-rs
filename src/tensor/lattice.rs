@@ -7,6 +7,7 @@
 
 use super::*;
 use rayon::prelude::*;
+use std::pin::Pin;
 
 /// A probability `m * 2^(512 k)`, with `m` between 2^-256 and 2^256, or 0 with `k = -inf`. The
 /// product of thousands of them does not underflow, as it would in `f64`, and adding two takes no
@@ -105,13 +106,15 @@ impl Wide {
 
 /// The labels of a batch, checked.
 fn check(
-    targets: &[&[u32]],
+    len: usize,
+    targets: &[Vec<u32>],
     lengths: &[usize],
     batch: usize,
     time: usize,
     classes: usize,
     blank: usize,
 ) {
+    assert!(u32::try_from(len).is_ok(), "{len} elements are too many");
     assert!(
         blank < classes,
         "blank {blank} is not one of {classes} classes"
@@ -123,7 +126,7 @@ fn check(
     );
     for (i, (&n, labels)) in lengths.iter().zip(targets).enumerate() {
         assert!(n <= time, "sequence {i} has {n} steps of {time}");
-        for &l in *labels {
+        for &l in labels {
             assert!(
                 (l as usize) < classes,
                 "label {l} of sequence {i} is not one of {classes} classes"
@@ -136,65 +139,105 @@ fn check(
     }
 }
 
-/// The losses `[batch]` of `x`, of which `at` picks the values that matter, as many for each
-/// sequence. `solve` gives the loss of one sequence from its values and, if there is somewhere to
-/// write it, the gradient of each, which stays 0 if the loss is infinite. `spread` makes the
-/// gradient of `x` from those of the values, a row per sequence.
-fn losses(
-    x: &Tensor,
+/// The loss of one sequence, given its number and the values picked for it, and the gradient of each
+/// value if there is somewhere to write it, which stays 0 if the loss is infinite.
+type Solve = dyn Fn(usize, &[f64], Option<&mut [f64]>) -> f64 + Send + Sync;
+
+/// What remains to be done once the arguments are checked.
+struct Job {
+    /// In the type the loss computes in.
+    x: Tensor,
     batch: usize,
+    /// The elements of `x` that matter, as many for each sequence.
     at: Vec<u32>,
     zero_infinity: bool,
-    solve: impl Fn(usize, &[f64], Option<&mut [f64]>) -> f64 + Sync,
-    spread: impl Fn(&Tensor) -> Tensor + Send + Sync + 'static,
-) -> Tensor {
-    assert!(
-        u32::try_from(x.len()).is_ok(),
-        "{:?} has too many elements",
-        x.shape()
-    );
-    if batch == 0 {
-        return Tensor::zeros(&[0], x.device()).to_dtype(x.dtype());
-    }
-    let each = at.len() / batch;
-    let values = match x.as_slice() {
-        Some(x) => at.iter().map(|&i| f64::from(x[i as usize])).collect(),
-        None => x.detach().take(&at).to_vec_f64(),
-    };
-    drop(at);
-    let tracked = x.0.requires_grad && !NO_GRAD.get();
-    let mut grads = vec![0.0; if tracked { values.len() } else { 0 }];
-    let mut found = vec![0.0; batch];
-    let row = |i: usize| &values[i * each..][..each];
-    let solve = |i: usize, mut grad: Option<&mut [f64]>| {
-        let loss = solve(i, row(i), grad.as_deref_mut());
-        let lost = !loss.is_finite() && !(zero_infinity && loss == f64::INFINITY);
-        if let Some(grad) = grad.filter(|_| lost) {
-            grad.fill(f64::NAN);
+    solve: Box<Solve>,
+    /// The gradient of `x` from those of the values, a row per sequence.
+    spread: Box<dyn Fn(&Tensor) -> Tensor + Send + Sync>,
+    /// From the losses `[batch]` to the result.
+    reduce: Box<dyn FnOnce(&Tensor) -> Tensor + Send>,
+}
+
+type Pending = Pin<Box<dyn Future<Output = Tensor> + Send>>;
+
+impl Job {
+    /// The values that matter, if reading them does not need the device.
+    fn on_host(&self) -> Option<Vec<f64>> {
+        if let Some(x) = self.x.as_slice() {
+            return Some(self.at.iter().map(|&i| f64::from(x[i as usize])).collect());
         }
-        if lost || loss.is_finite() { loss } else { 0.0 }
-    };
-    if tracked && each > 0 {
-        let rows = found
-            .par_iter_mut()
-            .zip(grads.par_chunks_mut(each))
-            .enumerate();
-        rows.for_each(|(i, (loss, grad))| *loss = solve(i, Some(grad)));
-    } else {
-        let rows = found.par_iter_mut().enumerate();
-        rows.for_each(|(i, loss)| *loss = solve(i, None));
+        let host = self.x.device().0.host(&self.x.0.buf).is_some();
+        (host || self.at.is_empty()).then(|| self.x.detach().take(&self.at).to_vec_f64())
     }
-    let y = x.constants(&found, &[batch]);
-    Tensor::typed_op(
-        y.0.buf.clone(),
-        vec![batch],
-        y.dtype(),
-        &[x],
-        move |_, _, g| {
+    fn run(self) -> Tensor {
+        let values = self.on_host();
+        let values = values.unwrap_or_else(|| self.x.detach().take(&self.at).to_vec_f64());
+        self.finish(values)
+    }
+    fn run_async(self) -> Pending {
+        if let Some(values) = self.on_host() {
+            return Box::pin(std::future::ready(self.finish(values)));
+        }
+        // Whether to record a graph is decided now, not when the values arrive.
+        let recording = !NO_GRAD.get();
+        let values = self.x.detach().take(&self.at).to_vec_async();
+        Box::pin(async move {
+            let values = values.await.into_iter().map(f64::from).collect();
+            if recording {
+                self.finish(values)
+            } else {
+                no_grad(|| self.finish(values))
+            }
+        })
+    }
+
+    fn finish(self, values: Vec<f64>) -> Tensor {
+        let Job {
+            x,
+            batch,
+            at,
+            zero_infinity,
+            solve,
+            spread,
+            reduce,
+        } = self;
+        if batch == 0 {
+            return reduce(&Tensor::zeros(&[0], x.device()).to_dtype(x.dtype()));
+        }
+        let each = at.len() / batch;
+        drop(at);
+        let tracked = x.0.requires_grad && !NO_GRAD.get();
+        let mut grads = vec![0.0; if tracked { values.len() } else { 0 }];
+        let mut found = vec![0.0; batch];
+        let solve = |i: usize, mut grad: Option<&mut [f64]>| {
+            let loss = solve(i, &values[i * each..][..each], grad.as_deref_mut());
+            let lost = !loss.is_finite() && !(zero_infinity && loss == f64::INFINITY);
+            if let Some(grad) = grad.filter(|_| lost) {
+                grad.fill(f64::NAN);
+            }
+            if lost || loss.is_finite() { loss } else { 0.0 }
+        };
+        if tracked && each > 0 {
+            let rows = found.par_iter_mut().zip(grads.par_chunks_mut(each));
+            rows.enumerate()
+                .for_each(|(i, (loss, grad))| *loss = solve(i, Some(grad)));
+        } else {
+            let rows = found.par_iter_mut().enumerate();
+            rows.for_each(|(i, loss)| *loss = solve(i, None));
+        }
+        let y = x.constants(&found, &[batch]);
+        let backward = move |_: &[Tensor], _: &Tensor, g: &Tensor| {
             let grads = g.constants(&grads, &[batch, each]);
             vec![Some(spread(&(&grads * &g.reshape(&[batch, 1]))))]
-        },
-    )
+        };
+        reduce(&Tensor::typed_op(
+            y.0.buf.clone(),
+            vec![batch],
+            y.dtype(),
+            &[&x],
+            backward,
+        ))
+    }
 }
 
 /// Connectionist temporal classification (Graves and others, 2006): for each step a label or a
@@ -228,11 +271,32 @@ impl Ctc {
         lengths: &[usize],
         targets: &[L],
     ) -> Tensor {
+        self.job(log_p, lengths, targets).run()
+    }
+    /// [`Ctc::forward`] for browsers, as [`Tensor::to_vec_async`]. The gradient does not wait.
+    pub fn forward_async<L: AsRef<[u32]>>(
+        &self,
+        log_p: &Tensor,
+        lengths: &[usize],
+        targets: &[L],
+    ) -> Pin<Box<dyn Future<Output = Tensor> + Send>> {
+        self.job(log_p, lengths, targets).run_async()
+    }
+
+    fn job<L: AsRef<[u32]>>(&self, log_p: &Tensor, lengths: &[usize], targets: &[L]) -> Job {
         let &[time, batch, classes] = log_p.shape() else {
             panic!("expected [time, batch, classes], got {:?}", log_p.shape())
         };
-        let targets: Vec<&[u32]> = targets.iter().map(AsRef::as_ref).collect();
-        check(&targets, lengths, batch, time, classes, self.blank);
+        let targets: Vec<Vec<u32>> = targets.iter().map(|t| t.as_ref().to_vec()).collect();
+        check(
+            log_p.len(),
+            &targets,
+            lengths,
+            batch,
+            time,
+            classes,
+            self.blank,
+        );
         // The blank and then the labels, with blanks up to the longest.
         let width = 1 + targets.iter().map(|t| t.len()).max().unwrap_or(0);
         let class = |i: usize, k: usize| match k {
@@ -247,31 +311,29 @@ impl Ctc {
             .iter()
             .flat_map(|&r| (0..time).map(move |t| (t * batch * classes) as u32 + r))
             .collect();
-        let solve = |i: usize, v: &[f64], grad: Option<&mut [f64]>| {
-            ctc(v, time, lengths[i], targets[i], grad)
-        };
         let spread = move |g: &Tensor| {
             g.reshape(&[batch * width, time])
-                .select_add_rows(&rows, batch * classes)
+                .sum_rows(&rows[..].into(), batch * classes)
                 .reshape(&[batch, classes, time])
                 .permute(&[2, 0, 1])
         };
-        let loss = losses(
-            &log_p.to_float(),
-            batch,
-            at,
-            self.zero_infinity,
-            solve,
-            spread,
-        );
-        if self.reduction != Reduction::Mean {
-            return self.reduction.apply(&loss);
-        }
         let share: Vec<f64> = targets
             .iter()
             .map(|t| 1.0 / t.len().max(1) as f64)
             .collect();
-        (&loss * &loss.constants(&share, &[batch])).mean()
+        let (reduction, lengths) = (self.reduction, lengths.to_vec());
+        Job {
+            x: log_p.to_float(),
+            batch,
+            at,
+            zero_infinity: self.zero_infinity,
+            solve: Box::new(move |i, v, grad| ctc(v, time, lengths[i], &targets[i], grad)),
+            spread: Box::new(spread),
+            reduce: Box::new(move |loss| match reduction {
+                Reduction::Mean => (loss * &loss.constants(&share, &[batch])).mean(),
+                _ => reduction.apply(loss),
+            }),
+        }
     }
 }
 
@@ -382,14 +444,27 @@ impl Rnnt {
     /// Of the output of the joiner `[batch, time, labels + 1, classes]`, of which sequence `i` has
     /// `lengths[i]` steps, against its labels `targets[i]`. The host reads the values it needs.
     pub fn forward<L: AsRef<[u32]>>(&self, x: &Tensor, lengths: &[usize], targets: &[L]) -> Tensor {
+        self.job(x, lengths, targets).run()
+    }
+    /// [`Rnnt::forward`] for browsers, as [`Tensor::to_vec_async`]. The gradient does not wait.
+    pub fn forward_async<L: AsRef<[u32]>>(
+        &self,
+        x: &Tensor,
+        lengths: &[usize],
+        targets: &[L],
+    ) -> Pin<Box<dyn Future<Output = Tensor> + Send>> {
+        self.job(x, lengths, targets).run_async()
+    }
+
+    fn job<L: AsRef<[u32]>>(&self, x: &Tensor, lengths: &[usize], targets: &[L]) -> Job {
         let &[batch, time, width, classes] = x.shape() else {
             panic!(
                 "expected [batch, time, labels + 1, classes], got {:?}",
                 x.shape()
             )
         };
-        let targets: Vec<&[u32]> = targets.iter().map(AsRef::as_ref).collect();
-        check(&targets, lengths, batch, time, classes, self.blank);
+        let targets: Vec<Vec<u32>> = targets.iter().map(|t| t.as_ref().to_vec()).collect();
+        check(x.len(), &targets, lengths, batch, time, classes, self.blank);
         for (i, (labels, &n)) in targets.iter().zip(lengths).enumerate() {
             assert!(
                 labels.len() < width,
@@ -414,9 +489,6 @@ impl Rnnt {
                 at.extend([start + blank, start + next[i * width + p % width]]);
             }
         }
-        let solve = |i: usize, v: &[f64], grad: Option<&mut [f64]>| {
-            rnnt(v, width, lengths[i], targets[i].len(), grad)
-        };
         let spread = move |g: &Tensor| {
             let g = g.reshape(&[batch, time, width, 2]);
             let next: Vec<i32> = next.iter().map(|&c| c as i32).collect();
@@ -424,8 +496,17 @@ impl Rnnt {
             let blank = Tensor::from_i32(vec![blank as i32], &[], g.device()).one_hot(classes);
             &(&g.narrow(3, 0, 1) * &blank) + &(&g.narrow(3, 1, 1) * &next)
         };
-        self.reduction
-            .apply(&losses(&x, batch, at, false, solve, spread))
+        let (reduction, lengths) = (self.reduction, lengths.to_vec());
+        let labels: Vec<usize> = targets.iter().map(Vec::len).collect();
+        Job {
+            x,
+            batch,
+            at,
+            zero_infinity: false,
+            solve: Box::new(move |i, v, grad| rnnt(v, width, lengths[i], labels[i], grad)),
+            spread: Box::new(spread),
+            reduce: Box::new(move |loss| reduction.apply(loss)),
+        }
     }
 }
 

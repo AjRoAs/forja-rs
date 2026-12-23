@@ -145,8 +145,8 @@ falta capas: AttentionCache | caché por lotes con longitudes distintas en cada 
 falta capas: adaptive_avg_pool1d adaptive_avg_pool2d adaptive_avg_pool3d | pooling a un tamaño de salida
 no: *_backward | gradientes que forja calcula dentro de `Tensor::backward`
 no: *_output_size | cálculo de formas; en forja lo hacen `ConvOptions` y `PoolOptions` por dentro
-medias perdidas: cross_entropy_with_logits | `Tensor::cross_entropy` con índices de clase; faltan probabilidades como objetivo
-falta perdidas: ctc_loss | CTC
+equiv: cross_entropy_with_logits | `CrossEntropy::forward_soft`
+equiv: ctc_loss | `loss::Ctc`
 medias cuant: CalibrationRange QuantizationParameters compute_q_params compute_range | `Session::calibrate` da el rango de cada valor de un grafo; falta para un tensor suelto y pasarlo a escala y cero
 
 equiv: Device | `Device`
@@ -272,11 +272,24 @@ falta capas: Initializer | los constructores usan siempre la inicialización uni
 equiv: Initializer::{Constant,Normal,Ones,Uniform,Zeros} | `Param::new` con `Tensor::full`, `Tensor::randn`, `Tensor::ones`, `Tensor::uniform` o `Tensor::zeros`
 falta capas: *Config::{initializer,with_initializer} | elegir la inicialización al crear la capa
 
-medias perdidas: CrossEntropyLoss CrossEntropyLossConfig | `Tensor::cross_entropy`, media de índices de clase; faltan suavizado, pesos por clase, índice ignorado y probabilidades como objetivo
-medias perdidas: MseLoss | `Tensor::mse`, siempre la media; faltan las demás reducciones
-falta perdidas: Reduction | elegir la reducción
-falta perdidas: BinaryCrossEntropyLoss* CosineEmbeddingLoss* CTCLoss* GaussianNLLLoss* HingeEmbeddingLoss* HuberLoss* KLDivLoss* LpLoss* MarginRankingLoss* MultiMarginLoss* PoissonNllLoss* RNNTLoss* SmoothL1Loss* SoftMarginLoss TripletMarginLoss* |
-    hoy solo `cross_entropy` y `mse`
+equiv: Reduction | `loss::Reduction`; Auto es la media, salvo en `kl_div`, donde es `Reduction::BatchMean`. La media por ejes, con `Tensor::mean_axes` sobre `Reduction::None`
+equiv: CrossEntropyLoss CrossEntropyLossConfig | `loss::CrossEntropy`: suavizado, pesos y clases ignoradas (pad_tokens e ignore_index van juntas en `ignore`), también en imágenes; de probabilidades en vez de logits, `CrossEntropy::nll` de su logaritmo
+equiv: BinaryCrossEntropyLoss BinaryCrossEntropyLossConfig | `loss::bce`, `loss::bce_with_logits` y `loss::smooth_labels`. Con varias clases Burn reparte el suavizado entre todas; aquí se elige con `classes`
+equiv: CTCLoss CTCLossConfig | `loss::Ctc`
+equiv: RNNTLoss RNNTLossConfig | `loss::Rnnt`
+equiv: MseLoss | `loss::mse`, y `Tensor::mse` para la media
+equiv: LpLoss LpLossConfig | `loss::lp`
+equiv: HuberLoss HuberLossConfig | `loss::huber`
+equiv: SmoothL1Loss SmoothL1LossConfig | `loss::smooth_l1`
+equiv: GaussianNLLLoss GaussianNLLLossConfig | `loss::gaussian_nll`; una varianza menor que `eps` conserva su gradiente, como en PyTorch
+equiv: PoissonNllLoss PoissonNllLossConfig | `loss::poisson_nll`
+equiv: KLDivLoss KLDivLossConfig | `loss::kl_div`
+equiv: HingeEmbeddingLoss HingeEmbeddingLossConfig | `loss::hinge_embedding`
+equiv: MarginRankingLoss MarginRankingLossConfig | `loss::margin_ranking`
+equiv: MultiMarginLoss MultiMarginLossConfig | `loss::multi_margin`
+equiv: SoftMarginLoss | `loss::soft_margin`
+equiv: TripletMarginLoss TripletMarginLossConfig | `loss::triplet_margin`; suma 1e-6 a las diferencias, como PyTorch, y Burn no
+equiv: CosineEmbeddingLoss CosineEmbeddingLossConfig | `loss::cosine_embedding`
 
 medias capas: MultiHeadAttention MultiHeadAttentionConfig MhaInput MhaOutput | `nn::SelfAttention` y `nn::attention`; faltan atención cruzada, máscara de relleno, dropout, sesgos opcionales y devolver los pesos
 falta capas: CrossAttention CrossAttentionConfig CrossAttentionCache | capa de atención cruzada
@@ -423,7 +436,7 @@ no: StoreTensor MaybeSendSync data_len deferred from_data from_tensor into_data 
 falta senal: * | visión
 no: *VisionOps VisionBackend dispatch_* ConnectedStatsPrimitive* | lo que implementa un backend de Burn
 medias senal: Transform2D | `Tensor::affine_grid` y `Tensor::grid_sample`; falta construir y componer las matrices
-falta perdidas: GramMatrixLoss GramMatrixLossConfig | pérdida de estilo
+equiv: GramMatrixLoss GramMatrixLossConfig | `loss::gram_matrix`, la pérdida de una capa. La red (VGG-19) y los pesos de cada capa los pone quien la usa: un modelo no va en forja
 
 [burn-signal] Las de forja son productos con matrices de senos: exactas, con gradiente y de coste `O(n²)`.
 medias senal: rfft irfft cfft ifft | `Tensor::dft`; falta la FFT rápida
