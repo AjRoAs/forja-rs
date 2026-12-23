@@ -160,8 +160,20 @@ Una capa de 4096x4096 con 1, 16 y 256 filas de activaciones, en milisegundos. CP
 | `Q5_K` | 11 | **0,13 / 0,45 / 3,6** | 0,25 / 0,70 / 4,1 | 0,07 / 0,48 / 0,87 |
 | `Q6_K` | 13 | **0,14 / 0,48 / 4,0** | 0,32 / 0,90 / 4,5 | 0,07 / 0,48 / 0,88 |
 
-- **forja gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
-- **Precisión:** los bytes cuantizados son idénticos a los de ggml. En CPU, los productos también redondean las activaciones a 8 bits: error de hasta el 1 % del valor mayor. En GPU no se redondean.
+Los formatos de 2 y 3 bits, los de tabla y los ternarios se midieron con otros procesos cargando la máquina (carga 18-36): forja y ggml alternados por formato, mejor de tres rondas. Valen para comparar dentro de la fila, no con las filas de arriba.
+
+| Pesos | MiB | forja CPU | ggml CPU | forja CUDA |
+|---|---|---|---|---|
+| `Q2_K` | 5,3 | **0,10 / 0,69 / 6,8** | 0,17 / 1,10 / 7,0 | 0,07 / 0,47 / 0,86 |
+| `Q3_K` | 6,9 | 0,28 / **0,87** / 7,2 | **0,20** / 1,25 / **6,4** | 0,08 / 0,48 / 0,87 |
+| `IQ4_NL` | 9,0 | 0,17 / **0,79 / 8,1** | **0,11** / 1,32 / 20,1 | 0,06 / 0,48 / 0,87 |
+| `IQ4_XS` | 8,5 | **0,13 / 0,63 / 5,5** | 0,31 / 1,54 / 7,3 | 0,07 / 0,48 / 0,87 |
+| `MXFP4` | 8,5 | 0,17 / **0,77 / 7,6** | **0,16** / 2,80 / 42,9 | 0,07 / 0,48 / 0,87 |
+| `TQ1_0` | 3,4 | 0,15 / **0,67 / 5,5** | **0,11** / 1,45 / 23,9 | 0,07 / 0,46 / 0,85 |
+| `TQ2_0` | 4,1 | 0,08 / 0,58 / **5,7** | **0,06 / 0,55** / 11,2 | 0,06 / 0,46 / 0,85 |
+
+- **forja gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. De los nuevos, en todos desde 16 filas salvo `Q3_K` con 256 y `TQ2_0` con 16, y con una fila en `Q2_K` e `IQ4_XS`. ggml gana con una fila en `Q3_K`, los de tabla y los ternarios. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
+- **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0. En CPU, los productos también redondean las activaciones a 8 bits: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml). En los formatos de bloques de 256 el resultado coincide con el de ggml hasta 1e-6. En GPU no se redondean.
 - **CUDA** no se ha comparado con ggml. Desde 9 filas cuantizadas (17 en `f16` y `bf16`) pasa los pesos a `f32` en una copia temporal de hasta 256 MiB.
 
 ## Fuentes
