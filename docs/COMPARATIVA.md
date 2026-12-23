@@ -164,15 +164,15 @@ La misma época de MNIST con `scripts/web.py test`, en la Radeon 880M y con otro
 
 ### En el navegador, sin WebGPU
 
-`scripts/browser_classify.mjs`: una imagen de 224x224, en milisegundos. Mejor pasada de 20, rango de varias rondas. La máquina tenía otros procesos en marcha (carga 15 a 33), así que cuentan las diferencias grandes, no los decimales.
+`scripts/browser_classify.mjs`: una imagen de 224x224, en milisegundos. Mejor pasada de 20, rango de varias rondas. La máquina tenía otros procesos en marcha (carga 15 a 37), así que cuentan las diferencias grandes, no los decimales.
 
 | | ResNet-18 | MobileNetV2 | Diferencia máxima con la CPU nativa |
 |---|---|---|---|
 | CPU en WebAssembly, 1 hilo, Chrome 159 | 168-251 | 51-76 | 7e-7 |
 | WebGL 2, Radeon 880M, Chrome 159 | **19-26** | **15-21** | 8e-7 |
 | WebGL 2, RTX 5060 Ti, Chrome 159 | **12-13** | **10** | 8e-7 |
-| CPU en WebAssembly, 1 hilo, Firefox 162 | 203 | 95 | 7e-7 |
-| WebGL 2 por software (llvmpipe), Firefox 162 | 339 | 249 | 9e-7 |
+| CPU en WebAssembly, 1 hilo, Firefox 162 | 203-251 | 95-99 | 7e-7 |
+| WebGL 2 por software (llvmpipe), Firefox 162 | 303-339 | 249-342 | 9e-7 |
 
 La diferencia es relativa al logit mayor. La CPU nativa coincide con timm (PyTorch) hasta 6e-6 en valor absoluto. La primera pasada con WebGL llega a tardar 2,5 s en Chrome y 5,5 s en Firefox, porque compila los shaders.
 
