@@ -6,6 +6,34 @@
 use super::*;
 
 impl Tensor {
+    /// Writes `update` along a non-batch axis starting at `starts[b]` in each batch.
+    /// Circular writes wrap at the end of the axis; the last write wins.
+    pub fn tensor_scatter(&self, axis: isize, update: &Tensor, starts: &[i64], circular: bool) -> Tensor {
+        let d = self.axis(axis);
+        assert_ne!(d, 0, "cannot scatter along the batch axis");
+        assert_eq!(starts.len(), self.shape()[0]);
+        assert_eq!(update.rank(), self.rank());
+        assert_eq!(update.shape()[..d], self.shape()[..d]);
+        assert_eq!(update.shape()[d + 1..], self.shape()[d + 1..]);
+        let width = self.shape()[d];
+        let inner: usize = self.shape()[d + 1..].iter().product();
+        let lines: usize = self.shape()[1..d].iter().product();
+        let mut pos = Vec::with_capacity(update.len());
+        for (b, &start) in starts.iter().enumerate() {
+            for line in 0..lines {
+                let base = (b * lines + line) * width;
+                for j in 0..update.shape()[d] {
+                    let k = start.checked_add(j as i64).unwrap();
+                    let k = if circular { k.rem_euclid(width as i64) } else { k } as usize;
+                    assert!(k < width, "write outside axis {d}");
+                    let offset = (base + k) * inner;
+                    pos.extend((offset..offset + inner).map(|p| u32::try_from(p).unwrap()));
+                }
+            }
+        }
+        self.put(&pos, update, false).to_dtype(self.dtype())
+    }
+
     /// Entries `idx` of `axis`, in that order, as `torch.index_select`.
     pub fn index_select(&self, axis: isize, idx: &[u32]) -> Tensor {
         let d = self.axis(axis);

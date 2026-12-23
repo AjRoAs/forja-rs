@@ -424,20 +424,7 @@ pub fn run(n: &Node, ins: &[Option<V>]) -> Option<Out> {
             let a = axis(n.int("axis", -2), r);
             let starts = ints_of(opt(ins, 2)).unwrap_or(vec![0; cache.shape()[0]]);
             let circular = n.string("mode", "linear") == "circular";
-            let max = cache.shape()[a] as i64;
-            let st: Vec<usize> = (0..r).map(|d| cache.shape()[d + 1..].iter().product()).collect();
-            let ust: Vec<usize> = (0..r).map(|d| upd.shape()[d + 1..].iter().product()).collect();
-            let pos: Vec<u32> = (0..upd.len())
-                .map(|i| {
-                    let coord = |d: usize| i / ust[d] % upd.shape()[d];
-                    let mut k = starts[coord(0)] + coord(a) as i64;
-                    if circular {
-                        k = k.rem_euclid(max);
-                    }
-                    (0..r).map(|d| if d == a { k as usize } else { coord(d) } * st[d]).sum::<usize>() as u32
-                })
-                .collect();
-            one(cache.put(&pos, upd, false).to_dtype(cache.dtype()))
+            one(cache.tensor_scatter(a as isize, upd, &starts, circular))
         }
         "CumProd" => {
             let t = t!(x());
@@ -670,31 +657,8 @@ pub fn run(n: &Node, ins: &[Option<V>]) -> Option<Out> {
         "MaxPool" => {
             let t = t!(x());
             if n.outputs > 1 {
-                let (y, i) = t.max_pool_with_indices(&pool_options(n, t));
-                let size = &t.shape()[2..];
-                let plane: usize = size.iter().product();
-                let per_plane = y.len() / (t.shape()[0] * t.shape()[1]).max(1);
-                // ONNX counts over the whole tensor, PyTorch within each plane; `storage_order` 1
-                // counts the plane column by column (the first spatial axis fastest).
                 let column = n.int("storage_order", 0) == 1;
-                let flip = |mut rest: usize| {
-                    let mut q = 0;
-                    for d in (0..size.len()).rev() {
-                        q += rest % size[d] * size[..d].iter().product::<usize>();
-                        rest /= size[d];
-                    }
-                    q
-                };
-                let i: Vec<i32> = i
-                    .to_vec_i32()
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &p)| {
-                        let p = if column { flip(p as usize) } else { p as usize };
-                        ((k / per_plane.max(1)) * plane + p) as i32
-                    })
-                    .collect();
-                let i = Tensor::from_i32(i, y.shape(), dev);
+                let (y, i) = t.max_pool_global_indices(&pool_options(n, t), column);
                 return Some(Ok(vec![V::new(y), V::new(i)]));
             }
             one(t.max_pool(&pool_options(n, t)).to_dtype(t.dtype()))

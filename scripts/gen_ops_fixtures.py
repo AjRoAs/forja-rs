@@ -94,6 +94,7 @@ case("unfold", lambda x: F.unfold(x, (2, 3), dilation=(1, 2), padding=1, stride=
 case("fold", lambda x: F.fold(x, (5, 6), (2, 2)), r(2, 12, 20))
 y, i = F.max_pool2d(torch.arange(2 * 3 * 7 * 6.0).reshape(2, 3, 7, 6).sin(), 3, 2, padding=1, return_indices=True)
 out["max_pool_indices.i"] = i.float()
+out["max_pool_indices.column"] = (torch.arange(6).reshape(2, 3, 1, 1) * 42 + (i % 6) * 7 + i // 6).float()
 
 # ---- normalizations ----
 case("batch_norm", lambda x, w, b: F.batch_norm(x, None, None, w, b, training=True), r(4, 3, 5, 2), r(3), r(3))
@@ -298,6 +299,12 @@ case("depthwise3d", lambda x, w: F.conv3d(x, w, padding=1, groups=2), r(1, 2, 4,
 case("conv2d_groups_strided", lambda x, w: F.conv2d(x, w, stride=2, padding=1, groups=2), r(2, 4, 9, 8),
      r(6, 2, 3, 3))
 case("layer_norm", lambda x, w, b: F.layer_norm(x, (4, 6), w, b), r(3, 4, 6) * 3 + 5, r(4, 6), r(4, 6))
+
+for mode, starts in [("linear", [0, 2]), ("circular", [4, 3])]:
+    positions = (torch.tensor(starts)[:, None] + torch.arange(3)) % 5
+    indices = positions[:, None, :, None].expand(2, 2, 3, 4)
+    case(f"tensor_scatter_{mode}", lambda x, s: x.scatter(2, indices, s), r(2, 2, 5, 4), r(2, 2, 3, 4))
+case("pool_column", lambda x: F.max_pool2d(x, 3, 2, padding=1, return_indices=True)[0], r(2, 3, 7, 6))
 
 path = Path(__file__).parent.parent / "tests/data/torch_ops.safetensors"
 save_file({k: v.contiguous() for k, v in out.items()}, path)

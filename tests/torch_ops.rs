@@ -238,6 +238,9 @@ const CASES: &[Case] = &[
         let (_, idx) = src.max_pool_with_indices(&PoolOptions::new(&[2]));
         x[0].max_unpool(&idx, &[7, 6])
     }),
+    ("tensor_scatter_linear", |x| x[0].tensor_scatter(-2, &x[1], &[0, 2], false)),
+    ("tensor_scatter_circular", |x| x[0].tensor_scatter(-2, &x[1], &[4, 3], true)),
+    ("pool_column", |x| x[0].max_pool_global_indices(&PoolOptions::new(&[3]).stride(&[2]).padding(&[1]), true).0),
     ("scatter_sum_noself", |x| scatter(x, ScatterReduce::Sum, false)),
     ("scatter_prod", |x| scatter(x, ScatterReduce::Prod, true)),
     ("scatter_prod_noself", |x| scatter(x, ScatterReduce::Prod, false)),
@@ -336,6 +339,8 @@ fn indices_and_windows() {
         let x = Tensor::from_vec((0..252).map(|i| (i as f32).sin()).collect(), &[2, 3, 7, 6], &dev);
         let (_, i) = x.max_pool_with_indices(&PoolOptions::new(&[3]).stride(&[2]).padding(&[1]));
         assert_eq!(as_f32(i), fx["max_pool_indices.i"].to_vec(), "max pool indices on {dev:?}");
+        let (_, column) = x.max_pool_global_indices(&PoolOptions::new(&[3]).stride(&[2]).padding(&[1]), true);
+        assert_eq!(as_f32(column), fx["max_pool_indices.column"].to_vec(), "column indices on {dev:?}");
         close("hann", &Tensor::hann_window(10, true, &dev), &fx["windows.hann"], 1e-6);
         close("hann symmetric", &Tensor::hann_window(10, false, &dev), &fx["windows.hann_symmetric"], 1e-6);
         close("hamming", &Tensor::hamming_window(10, true, &dev), &fx["windows.hamming"], 1e-6);

@@ -106,7 +106,7 @@ En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto
 
 ### Operaciones de la fase 2 en modelos de voz
 
-Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scripts/bench_ops.py`). Mínimo de 3 a 5 rondas alternando forja antes, forja ahora y PyTorch, con la máquina ocupada por otros procesos (carga de 27 a 41 en 10 núcleos): las cifras sirven para comparar, no como absolutas. El LSTM y la normalización corren sin gradientes, como en PyTorch.
+Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scripts/bench_ops.py`). Milisegundos, mínimo de 7 repeticiones tras 2 de calentamiento. En CPU se tomó el mínimo de 5 rondas alternadas (2 para wav2vec2 tras descartar una variante); en CUDA, una ronda. El LSTM de forja se volvió a medir sin gradientes (3 rondas en CPU, 1 en CUDA); se omite su dato anterior porque registraba el grafo. Con carga de 26 a 41 en 10 núcleos, los tiempos de CPU son orientativos: las diferencias pequeñas no demuestran una mejora.
 
 | Operación | forja CPU antes | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA |
 |---|---|---|---|---|---|
@@ -118,14 +118,14 @@ Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scrip
 | la misma con los dos gradientes | 322 | 140 | **124** | 9,6 | **7,0** |
 | GroupNorm 512x3200, 512 grupos | 1,9 | 0,77 | **0,09** | 0,44 | **0,05** |
 | GroupNorm 8x256x1000, 32 grupos | 3,3 | 1,2 | **0,20** | 0,57 | **0,06** |
-| LSTM de 4 capas bidireccionales de 128, 589 pasos (pyannote) | 76 | 78 | **23** | 288 | **9,6** |
+| LSTM de 4 capas bidireccionales de 128, 589 pasos (pyannote) | — | 78 | **23** | 288 | **9,6** |
 | STFT de 30 s a 16 kHz, 400/160 (Whisper) | 6,8 | 4,1 | **1,1** | 0,31 | **0,09** |
 
 - **Convolución por canales:** la CPU tiene ahora un núcleo propio para ella y sus dos gradientes (`Backend::depthwise`, opcional), sin copiar ventanas. Es 8 veces más rápida que antes y, con gradientes, más que PyTorch.
-- **Normalización:** `normalize` de los ejes finales va en una pasada (`Backend::normalize`, opcional) con su gradiente compuesto. 2,5 veces más rápida, pero PyTorch sigue 6 a 9 veces por delante: la afinidad y las reducciones siguen siendo pasadas aparte.
-- **STFT:** un solo producto con la ventana ya dentro de la matriz, guardada entre llamadas. 1,6 veces más rápida en CPU y 20 en CUDA; sigue siendo `O(n²)` por trama, 4 veces más lenta que la FFT de PyTorch.
-- **Convolución con grupos o dilatación:** sigue copiando sus ventanas. La de wav2vec2 iguala a PyTorch en CPU porque el coste está en el producto; hacerla grupo a grupo por la convolución fusionada fue más lento y se descartó.
-- **LSTM:** el paso fusionado (`Backend::lstm_cell`, opcional, solo sin gradientes) no cambia nada en CPU: domina el producto de cada paso. En CUDA va 30 veces más lento que PyTorch, que usa cuDNN: cada paso lanza una docena de núcleos.
+- **Normalización:** `Backend::normalize` fusiona la normalización por filas en CPU. La escala y el sesgo se aplican aparte. PyTorch sigue entre 6 y 9 veces por delante.
+- **STFT:** se reutilizan los senos y cosenos y se incorpora la ventana antes de un único producto. En CUDA bajó de 6,40 a 0,31 ms; sigue siendo `O(n²)` por trama.
+- **Convolución con grupos o dilatación:** sigue copiando sus ventanas. La variante grupo a grupo fue más lenta y se descartó. El código de estas dos filas no cambió; la variación entre rondas refleja la carga.
+- **LSTM:** `Backend::lstm_cell` fusiona las puertas en CPU durante la inferencia. En CUDA sigue compuesto y tarda 30 veces más que PyTorch con cuDNN.
 
 ### Entre dispositivos, con forja
 

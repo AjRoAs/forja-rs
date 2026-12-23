@@ -131,6 +131,30 @@ fn three(v: &[usize], fill: usize) -> [usize; 3] {
 }
 
 impl Tensor {
+    /// Like [`Tensor::max_pool_with_indices`], but indices span all batches and channels.
+    /// `column` makes the first spatial axis fastest within each plane (ONNX storage order 1).
+    pub fn max_pool_global_indices(&self, o: &PoolOptions, column: bool) -> (Tensor, Tensor) {
+        let (y, indices) = self.max_pool_with_indices(o);
+        let size = &self.shape()[2..];
+        let plane: usize = size.iter().product();
+        let per_plane: usize = y.shape()[2..].iter().product();
+        let mut indices = indices.to_vec_i32();
+        for (k, index) in indices.iter_mut().enumerate() {
+            let mut p = *index as usize;
+            if column {
+                let mut rest = p;
+                p = 0;
+                for &len in size.iter().rev() {
+                    p = p * len + rest % len;
+                    rest /= len;
+                }
+            }
+            *index = i32::try_from(k / per_plane * plane + p).unwrap();
+        }
+        let indices = Tensor::from_i32(indices, y.shape(), self.device());
+        (y, indices)
+    }
+
     /// Spatial axes of `[n, c, ...]`, checked.
     fn spatial(&self, what: &str) -> usize {
         let r = self.rank();
