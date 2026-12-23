@@ -8,6 +8,10 @@ use half::bf16;
 
 pub trait MatMulEngine: Send + Sync {
     fn name(&self) -> String;
+    /// What the device computes and what it leaves out, for its name.
+    fn scope(&self) -> &'static str {
+        "matrix products; other operations on the CPU"
+    }
     /// Whether the product is worth sending to the device.
     fn accepts(&self, d: &MatMul) -> bool;
     /// One product; `d.batch` is 1 and `out` has `m * n` elements to overwrite.
@@ -22,6 +26,10 @@ pub trait MatMulEngine: Send + Sync {
     ) -> Option<Result<()>> {
         None
     }
+    /// The engine compiling whole graphs, for runtimes that take them.
+    fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
+        None
+    }
 }
 
 /// Entry condition for engines that compile a graph per shape. An estimate: these devices have
@@ -34,10 +42,7 @@ pub struct Offload<E>(pub E);
 
 impl<E: MatMulEngine> Backend for Offload<E> {
     fn name(&self) -> String {
-        format!(
-            "{} (matrix products; other operations on the CPU)",
-            self.0.name()
-        )
+        format!("{} ({})", self.0.name(), self.0.scope())
     }
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
         if !self.0.accepts(&d) {
@@ -158,5 +163,8 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     }
     fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
         Cpu.lstm_cell(gates, c, peephole, batch, hidden)
+    }
+    fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
+        self.0.graph_engine()
     }
 }

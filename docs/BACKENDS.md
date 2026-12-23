@@ -20,6 +20,7 @@ Tres niveles de comprobación:
 | AMD XDNA 2 | Probado | Ryzen AI (Strix), Linux 7.0 | `src/backend/xdna.rs` |
 | OpenVINO | Parcial | Plugin de CPU en un Ryzen y plugin de GPU en la RTX 5060 Ti | `src/backend/openvino.rs` |
 | Qualcomm QNN | Parcial | Emulador HTP para x86 (`onnxruntime-qnn` 2.9.0) | `src/backend/qnn.rs` |
+| Google Coral (Edge TPU) | Sin ejecutar | Los mismos modelos en 8 bits, en la CPU con TensorFlow Lite 2.19.1 (dispositivo `tflite`) | `src/backend/coral.rs` |
 | Core ML | Sin ejecutar | coremltools acepta el modelo generado | `src/backend/coreml.rs` |
 
 `cargo check` pasa para Linux ARM64 y RISC-V, Windows x64 y ARM64, macOS, iOS y Android. De todo eso, fuera de Linux x86-64, no se ha ejecutado nada.
@@ -45,6 +46,8 @@ cargo run --release --example mnist <id> 1
 | `openvino:NPU` | OpenVINO con su API de C y el driver de la NPU | `FORJA_OPENVINO_LIB` |
 | `coreml` | Nada, viene con macOS y iOS | |
 | `qnn` | `libQnnHtp.so` o `QnnHtp.dll`, con sus librerías stub y skel | `FORJA_QNN_LIB` |
+| `coral:N` | Ver [Google Coral](#google-coral-edge-tpu) | `FORJA_EDGETPU_LIB`, `FORJA_TFLITE_LIB`, `FORJA_EDGETPU_COMPILER` |
+| `tflite` | `libtensorflowlite_c` | `FORJA_TFLITE_LIB` |
 
 `cargo test` sin filtro abre todos los dispositivos a la vez. Con poca memoria de vídeo libre falla con `alloc returned error 2`: pruébalos de uno en uno.
 
@@ -109,12 +112,106 @@ FORJA_TEST_DEVICES=webgl cargo test --release --target wasm32-unknown-unknown \
 
 ## Cómo funcionan las NPU
 
-- Solo aceleran **productos de matrices grandes**. El resto se calcula en la CPU, así que un modelo pequeño no gana nada: `mnist` tarda lo mismo con `xdna` que con `cpu`.
+- Con tensores sueltos solo aceleran **productos de matrices grandes**. El resto se calcula en la CPU, así que un modelo pequeño no gana nada: `mnist` tarda lo mismo con `xdna` que con `cpu`. Un modelo ONNX entero sí va de una vez a QNN y OpenVINO: ver [Modelos enteros](#modelos-enteros-en-la-npu).
 - **Pierden precisión.** La de AMD redondea las entradas a bf16 (error relativo de 2,3e-3). La de Qualcomm calcula en fp16; el emulador, en f32. En las de Intel y Apple depende de su runtime.
 - La de AMD recibe los pesos `bf16` sin convertirlos. En el resto, y con los demás tipos, se pasan antes a `f32`.
 - `Device::best()` nunca elige una NPU por eso mismo.
 - OpenVINO, Core ML y QNN compilan un grafo por cada forma de matriz: la primera vez es lenta. El tamaño mínimo para usarlas es una estimación, sin medir.
 - Core ML decide por su cuenta si usa el Neural Engine o la CPU. Para saberlo hace falta Instruments, de Xcode.
+
+### Modelos enteros en la NPU
+
+`forja::graph` lee un modelo ONNX, fija la forma de las entradas, calcula en la CPU todo lo que solo depende de constantes, simplifica el grafo y lo ejecuta. En QNN y OpenVINO, que compilan grafos, cada tramo de nodos que el runtime admite se compila en **un solo programa**: los valores intermedios no vuelven a la CPU entre operaciones. Lo que no admite se ejecuta con las operaciones de forja.
+
+```rust
+let g = Graph::load_onnx("model.onnx")?.specialize(&[&[1, 3, 224, 224]])?.optimized();
+let s = Session::new(&g, &Device::open("qnn")?)?; // s.programs(), s.host_nodes()
+let y = s.run(&[x])?;
+```
+
+| Modelo (model zoo de ONNX) | Nodos (tras optimizar) | QNN, emulador HTP | OpenVINO, plugin de CPU | Error máximo frente a la referencia |
+|---|---|---|---|---|
+| mnist-12 | 12 (8) | 1 programa | 1 programa | 2,7e-5 |
+| squeezenet1.1-7 | 66 (65) | 1 programa | 1 programa | 2,1e-5 |
+| resnet18-v1-7 | 69 (49) | 1 programa | 1 programa | 1,2e-5 |
+| mobilenetv2-12 | 105 (100) | 1 programa | 1 programa | 1,3e-5 |
+
+- **Operaciones que se compilan:** `Conv` (también por grupos y en profundidad), `Gemm`, `MatMul`, `MaxPool`, `AveragePool`, `GlobalAveragePool`, `ReduceMean`, `Relu`, `Clip`, `Sigmoid`, `Tanh`, `HardSwish`, `Gelu`, `Exp`, `Log`, `Sqrt`, `Abs`, `Neg`, las aritméticas con broadcasting, `Max`, `Min`, `Concat`, `Reshape` y parientes, `Transpose`, `Softmax` en el último eje y `LayerNormalization`. OpenVINO además `Erf` y convoluciones y pooling 1D y 3D, sin probar.
+- **En CPU y GPU** el grafo va nodo a nodo con las operaciones de forja. Los 4 modelos coinciden con la referencia (error ≤ 3e-5) en `cpu`, `gpu:0` (Vulkan), `cuda:0` y en el resto de dispositivos de `tests/graph.rs`.
+- **QNN trabaja en NHWC.** Cada imagen se guarda en la disposición en que se produce y se traspone solo donde un consumidor necesita la otra.
+- **El emulador de QNN** rellena con ceros los bordes de `MaxPool`: forja añade el relleno aparte con el menor `f32`. Tampoco tiene `Gelu` ni `Erf` en coma flotante: forja los compone (`erf` con el polinomio 7.1.26 de Abramowitz y Stegun, error < 1,5e-7). Y rechaza al finalizar algunos grafos que admite por partes (un producto de dos activaciones que salen de `Exp` o `Sqrt`); entonces forja parte el tramo en mitades hasta que compilan. `FORJA_GRAPH_LOG=1` muestra los rechazos.
+- **OpenVINO en CPU** calcula en `bf16` si el procesador lo tiene (Zen 5 sí): error de 0,2 en resnet18. forja le pide `f32`. En NPU y GPU usa su precisión por defecto.
+- **Sin probar en hardware:** QNN solo en el emulador x86 (calcula en `f32`; el chip, en `fp16`) y OpenVINO solo con su plugin de CPU. La NPU de AMD sigue haciendo solo productos: para grafos enteros hacen falta programas del AI Engine para cada operación.
+
+### Google Coral (Edge TPU)
+
+**Nunca se ha ejecutado en un Coral, ni ha pasado por el compilador de Google.** Está implementado y comprobado hasta donde se puede sin ellos.
+
+Solo hace inferencia, en 8 bits y con modelos enteros. Una operación suelta con `coral:0` se calcula en la CPU.
+
+```rust
+let mut g = Graph::load_onnx("model.onnx")?.specialize(&[&[1, 3, 224, 224]])?.optimized();
+g.calibrate(&muestras)?;                             // unas 100-200 entradas reales
+let s = Session::new(&g, &Device::open("coral:0")?)?; // o "tflite", sin el chip
+```
+
+**Cómo llega un modelo al chip**
+
+1. `Graph::calibrate` ejecuta el modelo en `f32` con las muestras y anota el rango de cada valor.
+2. forja escribe el modelo en 8 bits como archivo de TensorFlow Lite (`src/graph/tflite.rs`, sin dependencias).
+3. `edgetpu_compiler` lo traduce. Es de Google, cerrado, y solo existe para Linux x86-64.
+4. TensorFlow Lite lo ejecuta, con `libedgetpu` para hablar con el chip por USB o PCIe.
+
+**Qué instalar**
+
+- **`libedgetpu`:** el repositorio de Google está archivado. El fork [feranick/libedgetpu](https://github.com/feranick/libedgetpu/releases) publica paquetes para Linux, Windows y macOS.
+- **`libtensorflowlite_c`:** Google no la publica compilada. Tiene que ser de **la misma versión de TensorFlow** que `libedgetpu`: comparten estructuras de C++. Para la 2.19.1:
+  ```sh
+  git clone --depth 1 --branch v2.19.1 https://github.com/tensorflow/tensorflow
+  cmake -S tensorflow/tensorflow/lite/c -B build -DCMAKE_BUILD_TYPE=Release \
+      -DTFLITE_C_BUILD_SHARED_LIBS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+  cmake --build build -j
+  ```
+- **`edgetpu_compiler`:** el repositorio apt de la documentación de Coral ya no responde (diciembre de 2026). El binario sigue en [google-coral/edgetpu](https://github.com/google-coral/edgetpu/tree/master/compiler/x86_64).
+- **Permisos en USB:** las reglas udev del paquete de `libedgetpu` y tu usuario en el grupo `plugdev`.
+
+**Comprobarlo con un Coral**
+
+```sh
+cargo run --example devices                           # tiene que salir coral:0
+FORJA_GRAPH_LOG=1 cargo run --release --example coral -- --mnist data/mnist
+FORJA_TEST_DEVICES=coral:0 cargo test --test coral --test graph
+```
+
+El ejemplo compara el modelo en 8 bits con el de `f32` sobre MNIST. Con `tflite` da 98,93 % de acierto frente a 98,91 %, y el mismo dígito en el 99,98 % de 10 000 imágenes: el Coral debería dar casi lo mismo. `FORJA_GRAPH_LOG=1` muestra qué operaciones ha dejado el compilador en la CPU.
+
+**En una Raspberry Pi**, donde no hay compilador: `--example coral -- --export m.tflite`, compila `m.tflite` en un PC y ejecuta el resultado con `--compiled m_edgetpu.tflite`. En tu código son `Graph::to_tflite` y `coral::Model`, que también abre los modelos ya compilados que publica Coral. En esos archivos las imágenes van en NHWC.
+
+**Comprobado sin el chip**
+
+| Modelo | Programas | Error en 8 bits con `tflite` | Error de onnxruntime en 8 bits |
+|---|---|---|---|
+| mnist-12 | 1 | 3,8 % | (no se pudo cuantizar) |
+| squeezenet1.1-7 | 1 | 4,3 % | 4,2 % |
+| resnet18-v1-7 | 1 | 10,3 % | 8,9 % |
+| mobilenetv2-12 | 1 | 7,4 % | 7,4 % |
+
+Es el error máximo respecto a la referencia en `f32`, relativo a su mayor valor, con una entrada aleatoria que es también la de calibración. onnxruntime, otro cuantizador con la misma calibración, se equivoca casi igual: es el error propio de los 8 bits. En `tests/coral.rs`, cada operación por separado queda a 4 pasos de cuantización o menos.
+
+**A tener en cuenta**
+
+- **Calibra con datos reales y variados.** Lo que se sale del rango visto se recorta. Con una sola imagen, el modelo de MNIST baja al 53 %.
+- **Operaciones:** `Conv` (normal y por canales), `Gemm`, `MatMul` por una matriz constante, `MaxPool`, `AveragePool`, `GlobalAveragePool`, `ReduceMean`, `Relu`, `Clip`, `Sigmoid`, `Tanh`, `HardSwish`, `Softmax`, `Add`, `Sub`, `Mul`, `Div` por una constante, `Max`, `Min`, `Concat`, `Reshape` y parientes, y `Transpose`. El resto (`Exp`, `LayerNormalization`, productos de dos activaciones, convolución con grupos) va a la CPU en `f32`.
+- **`Softmax` y `Sigmoid` tienen pasos fijos de 1/256.** Con muchas clases parecidas, quédate con los valores de antes del `Softmax`.
+- **Unos 8 MB de memoria interna.** Lo que no cabe se lee del PC en cada inferencia, y va más lento.
+- **Lote de 1 y formas fijas.**
+
+**Por qué así**
+
+- **`libedgetpu` y no USB directo.** Ya hay drivers en Rust puro ([coral-usb](https://docs.rs/crate/coral-usb/latest), [cay](https://github.com/rayanht/cay)), pero son solo para USB y dicen estar probados en hardware que aquí no tenemos. `libedgetpu` cubre también PCIe y M.2. Si hiciera falta quitar las librerías de Google, el cambio se limita a `coral::Model`.
+- **El compilador de Google y no uno propio.** [tinycoral](https://github.com/frederikrogalski/tinycoral) ha descifrado las instrucciones del chip y genera productos y convoluciones; seguir ese camino es un proyecto aparte.
+
+**Hailo y otros:** forja reconoce un Hailo en el bus PCIe y lo lista, sin poder usarlo. Su runtime (HailoRT) es libre, con API en C y encajaría en `graph::Engine` igual que el Coral. El problema es el compilador: cerrado, solo x86-64 y con registro en su web, así que no se puede automatizar ni probar aquí.
 
 ### AMD XDNA 2
 
@@ -149,6 +246,9 @@ Las operaciones nuevas del trait `Backend` son variantes de `Unary` (`Sin`, `Cos
 | `tests/data/ggml.safetensors` | `python scripts/gen_ggml_fixtures.py DIR`, con las bibliotecas de llama.cpp en `DIR` |
 | `tests/data/torch.safetensors` | `python scripts/gen_fixtures.py`, con PyTorch |
 | `tests/data/torch_ops.safetensors` | `python scripts/gen_ops_fixtures.py`, con PyTorch |
+| `tests/data/graph_ops.onnx` y `graph_ops/` | `python scripts/gen_graph_fixtures.py`, con `onnx` y `onnxruntime` |
+| `tests/data/fake_edgetpu_compiler.sh` | Escrito a mano: sustituye a `edgetpu_compiler` en los tests |
+| `tests/data/mnist-12/` | Copiado de `mnist-12` del [model zoo de ONNX](https://github.com/onnx/models), con su `test_data_set_0` |
 | `docs/ONNX.md` | `python scripts/onnx_node_tests.py DIR` (con `onnx`) y `cargo run --release --example onnx_ops -- DIR --report docs/ONNX.md` |
 
 Un test falla si `kernels.c` cambia y el PTX no. Lo mismo con `backend/blocks.rs` y `blocks.ptx`.
@@ -181,3 +281,5 @@ PyTorch 2.16 en CPU satura E4M3FN y usa `0x7f` para NaN positivo en E5M2, mientr
 - Los cuantizadores de `src/quant.rs` y `src/quant/iq.rs` siguen los de ggml (MIT), y las tablas de `src/quant/grids.rs` son las suyas.
 - Los de `src/blocks.rs` siguen las fórmulas de torchao (BSD-3-Clause), microxcaling (MIT) y bitsandbytes (MIT), con las tablas NF4 y FP4 de este último.
 - `assets/npu` se compila a partir de un diseño de mlir-aie (Apache-2.0 con excepción LLVM).
+- `tests/data/mnist-12` es el modelo `mnist-12` del model zoo de ONNX (Apache-2.0).
+- Las disposiciones de pesos y parámetros de las operaciones de QNN siguen el proveedor de QNN de onnxruntime (MIT).

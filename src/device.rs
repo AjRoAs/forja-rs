@@ -127,6 +127,8 @@ impl Device {
     /// | `openvino:NAME` | Intel device: `NPU`, `GPU`, `CPU` |
     /// | `coreml` | Apple Neural Engine |
     /// | `qnn` | Qualcomm NPU |
+    /// | `coral:N` | Google Coral Edge TPU, for [whole graphs](crate::graph) |
+    /// | `tflite` | The same graphs in 8 bits on the CPU, through TensorFlow Lite |
     /// | `webgl` | Browsers without WebGPU |
     ///
     /// `:0` may be left out, and `openvino` alone means its NPU.
@@ -242,7 +244,7 @@ impl Device {
         }
         #[cfg(feature = "npu")]
         {
-            use crate::backend::{npu, openvino, qnn};
+            use crate::backend::{coral, npu, openvino, qnn};
             let intel = openvino::devices();
             for n in npu::detect() {
                 let name = format!("{} at {}", n.driver, n.node);
@@ -296,6 +298,21 @@ impl Device {
                     Status::Untested,
                 ));
             }
+            if coral::available() {
+                let name = "TensorFlow Lite, graphs in 8 bits".into();
+                out.push(info("tflite".into(), DeviceKind::Cpu, name, Status::Tested));
+            }
+            // Without its libraries an Edge TPU only shows up on the bus.
+            let tpus = if coral::available() { coral::devices() } else { Vec::new() };
+            for a in npu::external() {
+                if !(a.edge_tpu && !tpus.is_empty()) {
+                    out.push(info("-".into(), DeviceKind::Npu, a.name, Status::DetectedOnly));
+                }
+            }
+            out.extend(
+                (tpus.iter().enumerate())
+                    .map(|(i, t)| info(format!("coral:{i}"), DeviceKind::Npu, t.name(), Status::Untested)),
+            );
         }
         out
     }
@@ -351,6 +368,14 @@ fn create(api: &str, arg: &str) -> Result<Arc<dyn Backend>> {
         #[cfg(feature = "npu")]
         "qnn" => Ok(Arc::new(crate::backend::offload::Offload(
             crate::backend::qnn::Qnn::open()?,
+        ))),
+        #[cfg(feature = "npu")]
+        "coral" => Ok(Arc::new(crate::backend::offload::Offload(
+            crate::backend::coral::Coral::open(index()?)?,
+        ))),
+        #[cfg(feature = "npu")]
+        "tflite" => Ok(Arc::new(crate::backend::offload::Offload(
+            crate::backend::coral::Coral::cpu()?,
         ))),
         _ => Err(Error::Device(format!(
             "no device API {api:?} in this build"

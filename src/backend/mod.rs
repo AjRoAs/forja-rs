@@ -7,6 +7,8 @@
 //! elements (`gather`, `scatter`, `select`) on words.
 
 #[cfg(feature = "npu")]
+pub mod coral;
+#[cfg(feature = "npu")]
 pub mod coreml;
 pub(crate) mod blocks;
 pub mod cpu;
@@ -396,6 +398,11 @@ pub trait Backend: Send + Sync {
     /// Runs a [`Kernel`] from outside forja over a new buffer of `out_words` words, one work item
     /// per word. `None` when the kernel has no form for this backend.
     fn custom(&self, _k: &Kernel, _inputs: &[&Buf], _params: &[u32], _out_words: usize) -> Option<Buf> {
+        None
+    }
+    /// The runtime that compiles whole graphs for this device, used by
+    /// [`crate::graph::Session`]. `None`: graphs run node by node.
+    fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
         None
     }
 }

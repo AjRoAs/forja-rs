@@ -20,9 +20,10 @@ Diciembre de 2026: PyTorch 2.16.0 y Burn 0.22.1. forja es mucho más pequeña qu
 | Navegador (WebGPU) | ✅ Chrome y Firefox en Linux; algunas operaciones, solo en CPU | 🟡 experimental, con ExecuTorch | ✅ |
 | Navegador (WebGL 2) | ✅ inferencia; probado en Linux | No comprobado | No comprobado |
 | NPU AMD | ✅ solo productos de matrices | ❌ | ❌ |
-| NPU Intel | 🟡 sin probar | 🟡 solo inferencia, con ExecuTorch | ❌ |
+| NPU Intel | 🟡 sin probar; modelos ONNX enteros con OpenVINO | 🟡 solo inferencia, con ExecuTorch | ❌ |
 | NPU Apple | 🟡 nunca ejecutado | 🟡 solo inferencia, con ExecuTorch | ❌ |
-| NPU Qualcomm | 🟡 solo en emulador | 🟡 solo inferencia, con ExecuTorch | ❌ |
+| NPU Qualcomm | 🟡 solo en emulador; modelos ONNX enteros | 🟡 solo inferencia, con ExecuTorch | ❌ |
+| Google Coral (Edge TPU) | 🟡 nunca ejecutado; modelos ONNX enteros en 8 bits | 🟡 solo exportando a TensorFlow Lite con otras herramientas | ❌ |
 | Compila sin SDK ni C++ | ✅ | ❌ | 🟡 según el backend |
 
 ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados. ❌ significa que no aparece en la documentación oficial; puede haber extensiones de terceros.
@@ -36,14 +37,14 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32` | ✅ | ✅ |
 | Pesos GPTQ, AWQ, bitsandbytes, NVFP4 y MX | ✅ lee los de Hugging Face; no calibra GPTQ ni AWQ | ✅ con una biblioteca por formato | No comprobado |
 | Cuantización | 🟡 pesos en 22 formatos cuantizados de GGUF, solo inferencia; matriz de importancia solo en los IQ de rejilla | ✅ | ✅ |
-| Compilación o fusión de operaciones | ❌ | ✅ | ✅ |
+| Compilación o fusión de operaciones | 🟡 grafos ONNX: plegado de constantes y de normalizaciones, `MatMul`+`Add` y traspuestas fusionadas; compilados enteros por QNN y OpenVINO | ✅ | ✅ |
 | Varias GPU | 🟡 paralelismo de datos, también entre GPU de distinto tipo; el intercambio pasa por la CPU y el modelo no se reparte | ✅ | ✅ |
 | Reanudar un entrenamiento | ✅ modelo, optimizador y generador en un archivo; reanudado da los mismos pesos, bit a bit | ✅ | ✅ |
 | Recorte de gradientes | ✅ por norma y por valor | ✅ | ✅ |
 | Planificadores de la tasa de aprendizaje | 🟡 5: escalones, exponencial, coseno, lineal y en secuencia; ❌ `ReduceLROnPlateau`, `OneCycleLR` | ✅ | ✅ |
 | Recalcular activaciones (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
 | LoRA | ✅ en `Linear`, también sobre pesos cuantizados (QLoRA) | ✅ con PEFT | No comprobado |
-| Importar ONNX | 🟡 ejecuta los tests de operadores; sin lector de modelos | ❌ solo exporta | ✅ |
+| Importar ONNX | 🟡 modelos enteros en cualquier dispositivo, con 77 operadores; sin subgrafos, y los tipos de 64 bits calculan en 32 | ❌ solo exporta | ✅ |
 | safetensors | ✅ | ✅ con su librería | ✅ |
 | GGUF | ✅ lee y escribe | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |
 | Cargar `.pt` | ❌ | ✅ | ✅ |
@@ -54,13 +55,13 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | | forja | PyTorch | Burn |
 |---|---|---|---|
 | Lineal, embedding, dropout | ✅ | ✅ | ✅ |
-| Convolución | ✅ 1D, 2D, 3D y traspuesta, con grupos y dilatación; ❌ deformable | ✅ | ✅ |
-| Pooling | ✅ máximo (con índices), medio y Lp, de 1D a 3D; ❌ `MaxUnpool`, `RoiAlign` | ✅ | ✅ |
+| Convolución | ✅ 1D, 2D, 3D, traspuesta y deformable, con grupos y dilatación | ✅ | ✅ |
+| Pooling | ✅ máximo (con índices), medio y Lp, de 1D a 3D; `MaxUnpool` y `RoiAlign` | ✅ | ✅ |
 | Normalización | ✅ Layer, Batch, Group, Instance, RMS y Lp | ✅ | ✅ |
-| Interpolación | ✅ vecino, lineal y cúbica, con antialias; ❌ `grid_sample` | ✅ | 🟡 sin antialias |
-| Índices, orden y máscaras | ✅ `gather`, `scatter`, `topk`, `sort`, `where`, `tril`; ❌ `unique`, `scatter_reduce` | ✅ | ✅ |
+| Interpolación | ✅ vecino, lineal y cúbica, con antialias; `grid_sample` y `affine_grid` | ✅ | 🟡 sin antialias |
+| Índices, orden y máscaras | ✅ `gather`, `scatter`, `topk`, `sort`, `where`, `tril`, `unique`, `scatter_reduce` | ✅ | ✅ |
 | Atención y transformer | 🟡 atención con GQA, máscaras, RoPE y caché KV; sin atención fusionada | ✅ | ✅ |
-| Recurrentes | ✅ LSTM, GRU y RNN; ❌ LSTM con mirillas | ✅ | ✅ |
+| Recurrentes | ✅ LSTM (también con mirillas), GRU y RNN | ✅ | ✅ |
 | FFT y ventanas | ✅ DFT, rfft, irfft, STFT, Hann, Hamming, Blackman | ✅ | ❌ |
 | Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |
 | Funciones de pérdida | 2 | más de 20 | más de 10 |
@@ -187,6 +188,20 @@ La diferencia es relativa al logit mayor. La CPU nativa coincide con timm (PyTor
 | Web3D Survey, midiendo si funciona de verdad | 82,8 % | 97,6 % |
 
 Entre el 10 y el 17 % de los navegadores no tiene WebGPU, y la mayoría sí tiene WebGL 2: en Web3D Survey, unos 15 de esos 17 puntos. Por sistema, según Web3D Survey, WebGPU falta sobre todo en Linux (funciona en el 18 %) y Android (75 %). Parte de ese WebGL va por software: el 5,1 % de todos los navegadores avisa de rendimiento reducido.
+
+### Modelos ONNX enteros, contra onnxruntime
+
+Mediana de 20 ejecuciones con una imagen, en milisegundos; mejor de dos rondas alternadas, con la máquina cargada (carga media de 22 a 40), así que son aproximados. `forja → OpenVINO` es `forja::graph` compilando el modelo entero con el plugin de CPU de OpenVINO 2026 en `f32`.
+
+| Modelo | forja CPU | forja → OpenVINO | onnxruntime CPU | OpenVINO directo |
+|---|---|---|---|---|
+| mnist-12 | 0,09 | 0,06 | **0,05** | 0,09 |
+| squeezenet1.1 | 14,5 | 2,2 | 5,1 | **1,6** |
+| resnet18-v1 | 28 | 9,5 | 14 | **9,0** |
+| mobilenetv2-12 | 43 | 2,0 | 3,9 | **1,9** |
+
+- **Pasar el grafo entero a OpenVINO no cuesta casi nada:** forja queda a menos de un 40 % de OpenVINO directo, y por delante de onnxruntime.
+- **El intérprete de forja en CPU pierde** de 2 a 11 veces frente a onnxruntime. Va nodo a nodo y no fusiona activaciones con la convolución.
 
 ### Pesos cuantizados, contra ggml
 
