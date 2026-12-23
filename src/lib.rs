@@ -26,8 +26,8 @@ pub use dtype::DType;
 pub use rng::Rng;
 pub use tensor::{custom, loss};
 pub use tensor::{
-    ConvOptions, Coordinates, Grads, GridMode, GridPadding, Interpolation, Nearest, Operand, PadMode,
-    PoolOptions, PrintOptions, Resize, RoiAlign, ScatterReduce, Slice, Tensor, Tolerance, Unique, no_grad,
+    ConvOptions, Coordinates, Grads, GridMode, GridPadding, Interpolation, Nearest, Nms, Operand, PadMode,
+    PoolOptions, PrintOptions, Resize, RoiAlign, ScatterReduce, Slice, Stft, Tensor, Tolerance, Unique, no_grad,
     set_print_options,
 };
 
@@ -36,6 +36,8 @@ pub enum Error {
     Device(String),
     Io(std::io::Error),
     Format(String),
+    /// A matrix without the property that an operation needs, such as an inverse.
+    Numeric(String),
 }
 
 impl std::fmt::Display for Error {
@@ -44,6 +46,7 @@ impl std::fmt::Display for Error {
             Error::Device(m) => write!(f, "device: {m}"),
             Error::Io(e) => write!(f, "io: {e}"),
             Error::Format(m) => write!(f, "format: {m}"),
+            Error::Numeric(m) => write!(f, "numeric: {m}"),
         }
     }
 }

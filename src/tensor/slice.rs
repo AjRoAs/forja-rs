@@ -370,10 +370,15 @@ impl Tensor {
                     PadMode::Circular => i.rem_euclid(n),
                     _ => i.clamp(0, n - 1),
                 };
-                let idx: Vec<u32> = (-(before as i64)..n + after as i64)
-                    .map(|i| from(i) as u32)
-                    .collect();
-                t.index_select(d as isize, &idx)
+                // Only what is added goes by index: the rest is copied.
+                let edge = |range: std::ops::Range<i64>| {
+                    let idx: Vec<u32> = range.map(|i| from(i) as u32).collect();
+                    t.index_select(d as isize, &idx)
+                };
+                let (left, right) = (edge(-(before as i64)..0), edge(n..n + after as i64));
+                let parts = [(before, &left), (n as usize, &t), (after, &right)];
+                let parts: Vec<&Tensor> = parts.iter().filter(|p| p.0 > 0).map(|p| p.1).collect();
+                Tensor::cat(&parts, d as isize)
             },
         )
     }

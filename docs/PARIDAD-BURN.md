@@ -17,9 +17,9 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-train](#burn-train) | 224 | 8 | 0 | 0 | 0 | 232 |
 | [burn-dataset](#burn-dataset) | 0 | 0 | 48 | 5 | 0 | 53 |
 | [burn-store](#burn-store) | 0 | 0 | 28 | 0 | 10 | 38 |
-| [burn-vision](#burn-vision) | 26 | 1 | 2 | 0 | 8 | 37 |
-| [burn-signal](#burn-signal) | 1 | 6 | 0 | 3 | 2 | 12 |
-| [burn-linalg](#burn-linalg) | 27 | 1 | 0 | 0 | 1 | 29 |
+| [burn-vision](#burn-vision) | 0 | 0 | 29 | 0 | 8 | 37 |
+| [burn-signal](#burn-signal) | 0 | 0 | 6 | 4 | 2 | 12 |
+| [burn-linalg](#burn-linalg) | 0 | 0 | 19 | 9 | 1 | 29 |
 | [burn-rl](#burn-rl) | 17 | 0 | 0 | 0 | 0 | 17 |
 | [burn-shard](#burn-shard) | 16 | 0 | 0 | 0 | 0 | 16 |
 | [burn-remote](#burn-remote) | 31 | 0 | 0 | 0 | 11 | 42 |
@@ -34,10 +34,10 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-autodiff](#burn-autodiff) | 0 | 0 | 9 | 0 | 21 | 30 |
 | [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-backend](#burn-backend) | 47 | 4 | 0 | 0 | 90 | 141 |
-| [feature](#feature) | 18 | 2 | 22 | 0 | 6 | 48 |
+| [feature](#feature) | 16 | 1 | 25 | 0 | 6 | 48 |
 | [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
-| **Elementos** | 550 | 71 | 547 | 226 | 532 | 1926 |
-| **Con métodos, campos y variantes** | 2192 | 451 | 3169 | 365 | 2394 | 8571 |
+| **Elementos** | 494 | 62 | 602 | 236 | 532 | 1926 |
+| **Con métodos, campos y variantes** | 2040 | 428 | 3332 | 377 | 2394 | 8571 |
 
 - **Igual:** forja lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja hace lo mismo con otro nombre.
@@ -55,7 +55,6 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | `t_96302893` | Bucle de entrenamiento, checkpoints y panel | 5 | 122 | 0 |
 | `t_8b1fdcbb` | Métricas | 3 | 76 | 0 |
 | `t_01541d63` | Aprendizaje por refuerzo | 3 | 53 | 0 |
-| `t_c463a62b` | Álgebra lineal, señal y visión | 10 | 65 | 2 |
 | `t_d980e06e` | Cuantización de activaciones y calibración | 5 | 19 | 4 |
 | `t_90eb5d8d` | Fusión automática, captura de grafos y autotune | 8 | 63 | 3 |
 | `t_bac63bb1` | Varias GPU, colectivas y modelo repartido | 13 | 62 | 19 |
@@ -86,7 +85,6 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
 | falta | `Tensor::{try_into_data, try_into_data_as, try_into_data_dtype, try_into_scalar, try_into_scalar_async, try_into_vec_as, try_to_data, try_to_data_as, try_to_data_dtype, try_to_vec_as}` | si la GPU falla al leer, forja hace `panic!` | `t_88cfe822` |
-| falta | `Tensor::{cross, dot}` | con el resto de productos de `burn-linalg` | `t_c463a62b` |
 | falta | `Tensor::{all_gather, all_reduce, all_to_all, broadcast, from_shards, into_shards, is_distributed, reduce_scatter, set_distributed, shard_dims, sharding}` | `parallel::DataParallel` promedia gradientes por la CPU y no reparte tensores | `t_bac63bb1` |
 | falta | `Tensor::capture_id` | identifica un tensor en un grafo capturado | `t_90eb5d8d` |
 | falta | `Device::{capture, capture_scope}` | grafo a partir de tensores | `t_90eb5d8d` |
@@ -203,6 +201,7 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | igual | `Tensor::{abs, backward, cat, ceil, clamp, cos, cumprod, cumsum, detach, device, dtype, einsum, erf, exp, expand, expm1, flip, floor, full, len, log1p, matmul, mean, narrow, one_hot, ones, permute, rank, recip, repeat, reshape, round, shape, sign, sin, sqrt, square, sum, tanh, tril, triu, trunc, zeros}` | mismo nombre |  |
 | igual | `Tensor::{add, div, mul, neg, sub}` | los operadores `+ - * /` |  |
 | igual | `Tensor::{acos, acosh, asin, asinh, atan, atan2, atanh, cosh, hypot, sinh, tan}` | `Tensor::atan2`, `Tensor::hypot` y las demás, con el mismo nombre |  |
+| igual | `Tensor::{cross, dot}` | mismo nombre |  |
 | igual | `bf16`, `f16` | tipos del crate `half`; en un tensor, `DType::F16` y `DType::BF16` |  |
 | igual | `elu`, `glu`, `hard_sigmoid`, `hard_swish`, `leaky_relu`, `log_softmax`, `mish`, `relu`, `sigmoid`, `silu`, `softmax`, `tanh` | mismo nombre |  |
 | no aplica | `Tensor::{can_mut, extract, inplace}` | los tensores de forja son inmutables y se toman por referencia, así que no hay que sacar el valor para operar |  |
@@ -502,35 +501,43 @@ Carga y guardado de pesos.
 
 ## burn-vision
 
-Decidir en la tarjeta si va en un crate aparte.
+En el crate `crates/forja-vision`, salvo `Tensor::nms`, que también usa el importador de ONNX.
 
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
-| falta | `KernelShape`, `create_structuring_element`, `Point`, `Size`, `ColorConversion`, `BoxBlur`, `BoxBlurConfig`, `MedianBlur`, `MedianBlurConfig`, `filter2d`, `median`, `BorderType`, `ConnectedStats`, `ConnectedStatsOptions`, `Connectivity`, `MorphOptions`, `MorphOptionsBuilder`, `NmsOptions`, `ConnectedComponents`, `Morphology`, `Nms`, `BatchDisplayOpts`, `ColorDisplayOpts`, `ImageDimOrder`, `TensorDisplayOptions`, `save_tensor_as_image` | visión | `t_c463a62b` |
-| a medias | `Transform2D` | `Tensor::affine_grid` y `Tensor::grid_sample`; falta construir y componer las matrices | `t_c463a62b` |
+| equivalente | `ColorConversion` | `color::rgb_to_gray`, `gray_to_rgb`, `rgb_to_hsv` y `hsv_to_rgb` |  |
+| equivalente | `BoxBlur`, `BoxBlurConfig`, `MedianBlur`, `MedianBlurConfig`, `filter2d`, `median` | `filter2d`, `box_blur`, `median_blur` y `Blur`, que los aplica al azar a un lote entero con el `Rng` que se le pase |  |
+| equivalente | `BorderType`, `MorphOptions`, `MorphOptionsBuilder`, `Morphology` | `erode` y `dilate` con `Morphology` y `Border`; las imágenes son `[n, c, h, w]`, y no `[h, w, c]` |  |
+| equivalente | `KernelShape`, `create_structuring_element`, `Point`, `Size` | `Element::rectangle`, `Element::cross`, `Element::ellipse` y `Element::anchored`, con filas antes que columnas |  |
+| equivalente | `ConnectedStats`, `ConnectedStatsOptions`, `Connectivity`, `ConnectedComponents` | `connected_components`, que siempre numera desde 1 sin saltos y da las cajas (`Component`); se calcula en la CPU |  |
+| equivalente | `NmsOptions`, `Nms` | `Tensor::nms` y `Nms`, en el núcleo; se calcula en la CPU |  |
+| equivalente | `BatchDisplayOpts`, `ColorDisplayOpts`, `ImageDimOrder`, `TensorDisplayOptions`, `save_tensor_as_image` | `Picture`, con `Layout`, `Colors` y `Batch`, y la feature `image`. Un canal sale en gris y no en rojo, y sin `range` los valores van de 0 a 1 en vez de normalizarse |  |
+| equivalente | `Transform2D` | `Affine::warp`, con las mismas coordenadas de -1 a 1, y `Affine::warp_pixels`, en píxeles |  |
 | equivalente | `GramMatrixLoss`, `GramMatrixLossConfig` | `loss::gram_matrix`, la pérdida de una capa. La red (VGG-19) y los pesos de cada capa los pone quien la usa: un modelo no va en forja |  |
 | no aplica | `dispatch_bool_dtype`, `dispatch_int_dtype`, `BoolVisionOps`, `ConnectedStatsPrimitive`, `ConnectedStatsPrimitiveMetadata`, `FloatVisionOps`, `IntVisionOps`, `VisionBackend` | lo que implementa un backend de Burn |  |
 
 ## burn-signal
 
-Las de forja son productos con matrices de senos: exactas, con gradiente y de coste `O(n²)`.
-
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
-| falta | `istft` | STFT inversa | `t_c463a62b` |
-| a medias | `cfft`, `ifft`, `irfft`, `rfft` | `Tensor::dft`; falta la FFT rápida | `t_c463a62b` |
-| a medias | `StftOptions`, `stft` | `Tensor::stft`; faltan `center`, `win_length` y la FFT rápida | `t_c463a62b` |
+| equivalente | `cfft`, `ifft`, `irfft`, `rfft` | `Tensor::dft`, de cualquier longitud y sobre cualquier eje |  |
+| equivalente | `StftOptions`, `stft` | `Tensor::stft_with` y `Stft`; `Tensor::stft` es el caso sin centrar |  |
+| igual | `istft` | mismo nombre |  |
 | igual | `blackman_window`, `hamming_window`, `hann_window` | mismo nombre |  |
 | no aplica | `register_fft_ops`, `SignalOps` | lo que implementa un backend de Burn |  |
 
 ## burn-linalg
 
-Nada de álgebra lineal densa todavía.
+Son métodos de `Tensor`. Las factorizaciones se calculan en la CPU.
 
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
-| falta | `cholesky`, `cosine_similarity`, `det`, `diag`, `lu`, `matvec`, `outer`, `outer_dim`, `qr`, `solve`, `svd`, `trace`, `Norm`, `l0_norm`, `l0_norm_dims`, `l1_norm`, `l1_norm_dims`, `l2_norm`, `l2_norm_dims`, `lp_norm`, `lp_norm_dims`, `max_abs_norm`, `max_abs_norm_dims`, `min_abs_norm`, `min_abs_norm_dims`, `vector_norm`, `vector_norm_dims` | álgebra lineal | `t_c463a62b` |
-| a medias | `vector_normalize` | `Tensor::lp_normalize`, con p 1 o 2; faltan otras normas y `eps` | `t_c463a62b` |
+| equivalente | `cosine_similarity` | `Tensor::cosine_similarity`, que quita el eje, como PyTorch |  |
+| equivalente | `diag` | `Tensor::diagonal` |  |
+| equivalente | `outer`, `outer_dim` | `Tensor::outer`, con el eje |  |
+| equivalente | `Norm`, `l0_norm`, `l0_norm_dims`, `l1_norm`, `l1_norm_dims`, `l2_norm`, `l2_norm_dims`, `lp_norm`, `lp_norm_dims`, `max_abs_norm`, `max_abs_norm_dims`, `min_abs_norm`, `min_abs_norm_dims`, `vector_norm_dims` | `Tensor::vector_norm`, con la p como número (0, 1, 2, infinito...) y los ejes |  |
+| equivalente | `vector_normalize` | `Tensor::vector_normalize` |  |
+| igual | `cholesky`, `det`, `lu`, `matvec`, `qr`, `solve`, `svd`, `trace`, `vector_norm` | mismo nombre |  |
 | no aplica | `LinalgOps` | lo que implementa un backend de Burn |  |
 
 ## burn-rl
@@ -658,19 +665,19 @@ Las features de `burn/Cargo.toml`. En forja: `gpu`, `webgl`, `native` y `npu`, t
 | falta | `instrument`, `persistence` | medir por capa, y guardar en disco lo compilado | `t_88cfe822` |
 | falta | `train`, `tui` | bucle y panel | `t_96302893` |
 | falta | `metrics` | uso de CPU, memoria y GPU | `t_8b1fdcbb` |
-| falta | `linalg`, `vision` | visión y álgebra lineal | `t_c463a62b` |
 | falta | `rl` | aprendizaje por refuerzo | `t_01541d63` |
 | falta | `autotune`, `autotune-checks`, `capture`, `fusion` | fusión, captura y elegir kernels midiendo; forja usa reglas fijas | `t_90eb5d8d` |
 | falta | `apple-amx` | instrucciones AMX de Apple; `gemm` tiene la opción, sin probar aquí | `t_88cfe822` |
 | falta | `remote`, `remote-server`, `remote-websocket` | ejecución remota | `t_4edf298c` |
 | falta | `shard` | tensores repartidos | `t_bac63bb1` |
-| a medias | `signal` | `Tensor::dft`, `Tensor::stft` y ventanas; faltan la FFT rápida y la ISTFT | `t_c463a62b` |
 | a medias | `external` | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja | `t_88cfe822` |
 | equivalente | `audio`, `dataset`, `network`, `sqlite` | features `network`, `datasets`, `audio` y `sqlite` de forja-data |  |
 | equivalente | `optim` | el módulo `optim`, siempre |  |
 | equivalente | `store` | módulo `io`, con `io::Remap` |  |
 | equivalente | `safetensors` | módulo `io`, siempre |  |
 | equivalente | `pytorch` | `io::PtFile`, siempre incluido |  |
+| equivalente | `linalg`, `signal` | siempre incluidas |  |
+| equivalente | `vision` | el crate forja-vision |  |
 | equivalente | `autodiff` | siempre incluida |  |
 | equivalente | `rayon`, `simd` | siempre activos: el crate `gemm`, núcleos propios y Rayon |  |
 | equivalente | `x86-v4` | núcleos propios con AVX-512 elegidos en ejecución; en `gemm`, AVX2 |  |

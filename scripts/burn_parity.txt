@@ -98,7 +98,7 @@ equiv: Tensor::{argwhere,argwhere_async,nonzero,nonzero_async,mask_select,mask_s
 equiv: Tensor::{select_assign,slice_assign,slice_fill,select_dim} | `Tensor::index_put`, con índices del host, `Tensor::slice_assign`, `Tensor::slice_fill` y `Tensor::index_axis`
 equiv: Tensor::{split,split_with_sizes,chunk,iter_dim,stack,sum_dims_squeeze,roll,roll_dim} | `Tensor::split`, `Tensor::split_sizes`, `Tensor::chunk`, `Tensor::iter_axis`, `Tensor::stack` y `Tensor::roll`; sum_dims_squeeze es `Tensor::sum_axes` y `Tensor::squeeze`
 equiv: Tensor::{categorical} | `Tensor::categorical`, que sortea en el host
-falta senal: Tensor::{dot,cross} | con el resto de productos de `burn-linalg`
+igual: Tensor::{dot,cross}
 falta gpus: Tensor::{all_gather,all_reduce,all_to_all,broadcast,reduce_scatter,from_shards,into_shards,is_distributed,set_distributed,shard_dims,sharding} |
     `parallel::DataParallel` promedia gradientes por la CPU y no reparte tensores
 falta fusion: Tensor::{capture_id} | identifica un tensor en un grafo capturado
@@ -431,22 +431,32 @@ equiv: ModuleSnapshot ModuleStore Collector | `Module::params` con `io::save_par
 equiv: TensorGrouping NoGrouping QuantizedGroup | `nn::QuantLinear` junta códigos y escalas de GPTQ, AWQ, bitsandbytes y NVFP4; no hay un mecanismo para agrupaciones propias
 no: StoreTensor MaybeSendSync data_len deferred from_data from_tensor into_data map_data to_data | lectura diferida interna; en forja `io::gguf` lee cada tensor cuando se pide
 
-[burn-vision] Decidir en la tarjeta si va en un crate aparte.
-falta senal: * | visión
+[burn-vision] En el crate `crates/forja-vision`, salvo `Tensor::nms`, que también usa el importador de ONNX.
+equiv: ColorConversion | `color::rgb_to_gray`, `gray_to_rgb`, `rgb_to_hsv` y `hsv_to_rgb`
+equiv: filter2d BoxBlur BoxBlurConfig MedianBlur MedianBlurConfig median | `filter2d`, `box_blur`, `median_blur` y `Blur`, que los aplica al azar a un lote entero con el `Rng` que se le pase
+equiv: BorderType MorphOptions MorphOptionsBuilder Morphology | `erode` y `dilate` con `Morphology` y `Border`; las imágenes son `[n, c, h, w]`, y no `[h, w, c]`
+equiv: KernelShape create_structuring_element Size Point | `Element::rectangle`, `Element::cross`, `Element::ellipse` y `Element::anchored`, con filas antes que columnas
+equiv: Connectivity ConnectedComponents ConnectedStats ConnectedStatsOptions | `connected_components`, que siempre numera desde 1 sin saltos y da las cajas (`Component`); se calcula en la CPU
+equiv: Nms NmsOptions | `Tensor::nms` y `Nms`, en el núcleo; se calcula en la CPU
+equiv: save_tensor_as_image TensorDisplayOptions ImageDimOrder ColorDisplayOpts BatchDisplayOpts | `Picture`, con `Layout`, `Colors` y `Batch`, y la feature `image`. Un canal sale en gris y no en rojo, y sin `range` los valores van de 0 a 1 en vez de normalizarse
 no: *VisionOps VisionBackend dispatch_* ConnectedStatsPrimitive* | lo que implementa un backend de Burn
-medias senal: Transform2D | `Tensor::affine_grid` y `Tensor::grid_sample`; falta construir y componer las matrices
+equiv: Transform2D | `Affine::warp`, con las mismas coordenadas de -1 a 1, y `Affine::warp_pixels`, en píxeles
 equiv: GramMatrixLoss GramMatrixLossConfig | `loss::gram_matrix`, la pérdida de una capa. La red (VGG-19) y los pesos de cada capa los pone quien la usa: un modelo no va en forja
 
-[burn-signal] Las de forja son productos con matrices de senos: exactas, con gradiente y de coste `O(n²)`.
-medias senal: rfft irfft cfft ifft | `Tensor::dft`; falta la FFT rápida
-medias senal: stft StftOptions | `Tensor::stft`; faltan `center`, `win_length` y la FFT rápida
-falta senal: istft | STFT inversa
+[burn-signal]
+equiv: rfft irfft cfft ifft | `Tensor::dft`, de cualquier longitud y sobre cualquier eje
+equiv: stft StftOptions | `Tensor::stft_with` y `Stft`; `Tensor::stft` es el caso sin centrar
+igual: istft
 igual: hann_window hamming_window blackman_window
 no: SignalOps register_fft_ops | lo que implementa un backend de Burn
 
-[burn-linalg] Nada de álgebra lineal densa todavía.
-falta senal: * | álgebra lineal
-medias senal: vector_normalize | `Tensor::lp_normalize`, con p 1 o 2; faltan otras normas y `eps`
+[burn-linalg] Son métodos de `Tensor`. Las factorizaciones se calculan en la CPU.
+igual: cholesky det lu matvec qr solve svd trace vector_norm
+equiv: cosine_similarity | `Tensor::cosine_similarity`, que quita el eje, como PyTorch
+equiv: diag | `Tensor::diagonal`
+equiv: outer outer_dim | `Tensor::outer`, con el eje
+equiv: Norm l0_norm l0_norm_dims l1_norm l1_norm_dims l2_norm l2_norm_dims lp_norm lp_norm_dims max_abs_norm max_abs_norm_dims min_abs_norm min_abs_norm_dims vector_norm_dims | `Tensor::vector_norm`, con la p como número (0, 1, 2, infinito...) y los ejes
+equiv: vector_normalize | `Tensor::vector_normalize`
 no: LinalgOps | lo que implementa un backend de Burn
 
 [burn-rl]
@@ -521,8 +531,8 @@ equiv: store | módulo `io`, con `io::Remap`
 equiv: safetensors | módulo `io`, siempre
 equiv: pytorch | `io::PtFile`, siempre incluido
 no: cubecl template | kernels en el lenguaje de Burn; en forja, `custom::Kernel`
-falta senal: vision linalg | visión y álgebra lineal
-medias senal: signal | `Tensor::dft`, `Tensor::stft` y ventanas; faltan la FFT rápida y la ISTFT
+equiv: linalg signal | siempre incluidas
+equiv: vision | el crate forja-vision
 falta rl: rl | aprendizaje por refuerzo
 no: ir | acceso a la representación interna de Burn
 equiv: autodiff | siempre incluida

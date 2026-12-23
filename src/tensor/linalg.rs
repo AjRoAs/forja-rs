@@ -1,0 +1,648 @@
+//! Linear algebra: factorizations, systems, determinants, and products and norms of vectors.
+//!
+//! Matrices are the last two axes, and the axes before them count matrices. The factorizations
+//! (`lu`, `cholesky`, `qr`, `svd`, `solve` and `det`) read the values and run on the host, whatever
+//! the device: see docs/BACKENDS.md for how that compares with a GPU. The rest stays on the device.
+
+use super::*;
+use crate::{Error, Result};
+use rayon::prelude::*;
+
+#[path = "dense.rs"]
+mod dense;
+use dense::{Mat, Real, Triangle};
+
+/// Calls a function generic in the element type with that of a tensor.
+macro_rules! by_type {
+    ($x:expr, $f:ident($($a:expr),*)) => {
+        if $x.dtype() == DType::F64 { $f::<f64>($($a),*) } else { $f::<f32>($($a),*) }
+    };
+}
+
+/// `f` of every matrix of `size` elements, on several threads if there is enough work.
+fn each<T: Real, R: Send>(
+    a: &mut [T],
+    size: usize,
+    f: impl Fn(&mut [T]) -> R + Send + Sync,
+) -> Vec<R> {
+    if size == 0 {
+        return Vec::new();
+    }
+    a.par_chunks_mut(size)
+        .with_min_len(few(size))
+        .map(f)
+        .collect()
+}
+/// The same with a part of `other` for each one.
+fn each_with<T: Real>(
+    (a, size): (&mut [T], usize),
+    (other, part): (&mut [T], usize),
+    f: impl Fn(&mut [T], &mut [T]) + Send + Sync,
+) {
+    if size > 0 && part > 0 {
+        let pairs = a.par_chunks_mut(size).zip(other.par_chunks_mut(part));
+        pairs.with_min_len(few(size)).for_each(|(a, b)| f(a, b));
+    }
+}
+/// How many matrices of `size` elements are worth a thread.
+fn few(size: usize) -> usize {
+    (1 << 12) / size + 1
+}
+
+/// The rows that the pivots of a factorization `p a = l u` choose, for every matrix.
+type Rows = Arc<Vec<usize>>;
+
+/// `l` and `u` in one matrix, and the rows of `p a`, of a tensor on the CPU.
+fn factor_lu<T: Real>(x: &Tensor) -> (Tensor, Rows) {
+    let (count, m, n) = x.matrices("lu");
+    let mut a = T::read(x);
+    let mut rows = each(&mut a, m * n, |a| {
+        let mut pivots = vec![0; m.min(n)];
+        dense::lu(Mat::new(a, m, n), &mut pivots);
+        dense::permutation(&pivots, m)
+    });
+    // Empty matrices.
+    rows.resize_with(count, || (0..m).collect());
+    (T::tensor(a, x.shape()), rows.concat().into())
+}
+
+/// Copies the rows of every matrix of `x`: row `i` of the result is row `rows[i]`, or the other way
+/// around to undo it.
+fn move_rows<T: Real>(x: &Tensor, rows: &[usize], undo: bool) -> Tensor {
+    let (_, m, n) = x.matrices("rows");
+    let from = T::read(x);
+    let mut to = vec![T::ZERO; from.len()];
+    for (at, &row) in rows.iter().enumerate() {
+        let (a, b) = (at * n, (at / m * m + row) * n);
+        let (a, b) = if undo { (b, a) } else { (a, b) };
+        to[a..a + n].copy_from_slice(&from[b..b + n]);
+    }
+    T::tensor(to, x.shape())
+}
+
+fn solve_triangles<T: Real>(a: &Tensor, b: &Tensor, how: Triangle) -> Tensor {
+    let (_, n, _) = a.matrices("triangle");
+    let (_, rows, cols) = b.matrices("right side");
+    let (mut l, mut x) = (T::read(a), T::read(b));
+    each_with((&mut l, n * n), (&mut x, rows * cols), |l, x| {
+        dense::solve_triangle(Mat::new(l, n, n), Mat::new(x, rows, cols), how)
+    });
+    T::tensor(x, b.shape())
+}
+
+/// `a x = b`, or `a^T x = b`, from [`factor_lu`].
+fn solve_factored(lu: &Tensor, rows: &[usize], b: &Tensor, transposed: bool) -> Tensor {
+    let l = Triangle {
+        unit: true,
+        transposed,
+        ..Default::default()
+    };
+    let u = Triangle {
+        upper: true,
+        transposed,
+        ..Default::default()
+    };
+    if transposed {
+        let y = lu.solve_triangle(b, u);
+        let z = lu.solve_triangle(&y, l);
+        return by_type!(z, move_rows(&z, rows, true));
+    }
+    let pb = by_type!(b, move_rows(b, rows, false));
+    lu.solve_triangle(&lu.solve_triangle(&pb, l), u)
+}
+
+/// The determinant of every matrix, and whether it has an inverse to speak of.
+fn determinants<T: Real>(lu: &Tensor, rows: &[usize]) -> (Vec<T>, Vec<bool>) {
+    let (count, n, _) = lu.matrices("det");
+    let a = T::read(lu);
+    let mut regular = Vec::with_capacity(count);
+    let one = |i: usize| {
+        let pivots = || (0..n).map(|k| a[i * n * n + k * (n + 1)].wide());
+        let (least, most) = pivots().fold((f64::INFINITY, 0.0f64), |(lo, hi), v| {
+            (lo.min(v.abs()), hi.max(v.abs()))
+        });
+        regular.push(least > most * T::EPSILON * n as f64);
+        // Every cycle of the permutation of even length changes the sign.
+        let (mut sign, mut seen) = (1.0, vec![false; n]);
+        for start in 0..n {
+            let (mut at, mut len) = (start, 0);
+            while !std::mem::replace(&mut seen[at], true) {
+                at = rows[i * n + at];
+                len += 1;
+            }
+            if len > 0 && len % 2 == 0 {
+                sign = -sign;
+            }
+        }
+        // Mantissa and exponent apart: partial products may leave the range of `f64`.
+        let (mut mantissa, mut exponent) = (sign, 0i64);
+        for v in pivots() {
+            let (m, e) = libm::frexp(mantissa * v);
+            (mantissa, exponent) = (m, exponent + e as i64);
+        }
+        T::from_wide(libm::scalbn(mantissa, exponent.clamp(-5000, 5000) as i32))
+    };
+    ((0..count).map(one).collect(), regular)
+}
+
+fn factor_cholesky<T: Real>(x: &Tensor) -> Result<Tensor> {
+    let (_, n, _) = x.matrices("cholesky");
+    let mut a = T::read(x);
+    let results = each(&mut a, n * n, |a| {
+        dense::cholesky(Mat::new(a, n, n))?;
+        for (r, row) in a.chunks_exact_mut(n).enumerate() {
+            row[r + 1..].fill(T::ZERO);
+        }
+        Ok(())
+    });
+    for (i, result) in results.into_iter().enumerate() {
+        result.map_err(|row: usize| {
+            Error::Numeric(format!(
+                "cholesky: matrix {i} of {:?} is not positive definite, as its first {} rows show",
+                x.shape(),
+                row + 1
+            ))
+        })?;
+    }
+    Ok(T::tensor(a, x.shape()))
+}
+
+/// `q` and `r` of every matrix, one after the other in a flat row per matrix.
+fn factor_qr<T: Real>(x: &Tensor, width: usize) -> Tensor {
+    let (count, m, n) = x.matrices("qr");
+    let mut a = T::read(x);
+    let each_len = m * width + width * n;
+    let mut out = vec![T::ZERO; count * each_len];
+    if n == 0 {
+        // Without columns, `q` is all there is.
+        (0..count * width)
+            .for_each(|i| out[i / width * each_len + i % width * (width + 1)] = T::ONE);
+    }
+    each_with((&mut a, m * n), (&mut out, each_len), |a, out| {
+        let (q, r) = dense::q_and_r(a.to_vec(), m, n, width);
+        out[..m * width].copy_from_slice(&q);
+        out[m * width..].copy_from_slice(&r);
+    });
+    T::tensor(out, &[x.batch(), &[each_len]].concat())
+}
+
+/// `u`, `s` and `v^T` of every matrix, in the same way.
+fn factor_svd<T: Real>(x: &Tensor) -> Tensor {
+    let (count, m, n) = x.matrices("svd");
+    let k = m.min(n);
+    let mut a = T::read(x);
+    let each_len = k * (m + 1 + n);
+    let mut out = vec![T::ZERO; count * each_len];
+    // For `f32`, digits enough to round correctly.
+    let tol = if T::EPSILON > 1e-10 {
+        1e-11
+    } else {
+        f64::EPSILON * 4.0 * (m.max(n) as f64).sqrt()
+    };
+    each_with((&mut a, m * n), (&mut out, each_len), |a, out| {
+        let a = a.iter().map(|v| v.wide()).collect();
+        let all = dense::svd(a, m, n, tol).concat();
+        out.iter_mut()
+            .zip(all)
+            .for_each(|(o, v)| *o = T::from_wide(v));
+    });
+    T::tensor(out, &[x.batch(), &[each_len]].concat())
+}
+
+/// The transpose of the last two axes.
+fn t(x: &Tensor) -> Tensor {
+    x.transpose(-1, -2)
+}
+
+impl Tensor {
+    /// `(matrices, rows, columns)`.
+    fn matrices(&self, what: &str) -> (usize, usize, usize) {
+        let &[.., m, n] = self.shape() else {
+            panic!("{what} needs matrices, got {:?}", self.shape())
+        };
+        (numel(self.batch()), m, n)
+    }
+    /// The axes that count matrices.
+    fn batch(&self) -> &[usize] {
+        &self.shape()[..self.rank() - 2]
+    }
+    fn order(&self, what: &str) -> usize {
+        let (_, m, n) = self.matrices(what);
+        assert!(
+            m == n,
+            "{what} needs square matrices, got {:?}",
+            self.shape()
+        );
+        n
+    }
+    /// `f` of this tensor on the CPU, recorded there and here with one gradient function that also
+    /// runs on the CPU: it gets the results and their gradient.
+    fn on_cpu(
+        &self,
+        y: Tensor,
+        grad: impl Fn(&Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
+    ) -> Tensor {
+        let y = y.to_device(self.device());
+        self.recorded(&y, &[self], move |x, y, g| {
+            let here = Tensor::read_all(&[y, g]);
+            vec![Some(grad(&here[0], &here[1]).to_device(x[0].device()))]
+        })
+    }
+    /// The `rows x cols` matrices that start at `at` of the last axis.
+    fn matrix_at(&self, at: usize, rows: usize, cols: usize) -> Tensor {
+        let batch = &self.shape()[..self.rank() - 1];
+        self.narrow(-1, at, rows * cols)
+            .reshape(&[batch, &[rows, cols]].concat())
+    }
+    fn solve_triangle(&self, b: &Tensor, how: Triangle) -> Tensor {
+        by_type!(self, solve_triangles(self, b, how))
+    }
+
+    // ---- factorizations ----
+
+    /// `(p, l, u)` with `self = p l u`: `p` a permutation, `l` `[.., m, k]` with ones on its
+    /// diagonal and nothing above it, and `u` `[.., k, n]` with nothing below it, where `k` is the
+    /// smaller of `m` and `n`. As `torch.linalg.lu`.
+    pub fn lu(&self) -> (Tensor, Tensor, Tensor) {
+        let x = self.to_float();
+        let (_, m, n) = x.matrices("lu");
+        let k = m.min(n);
+        let host = x.to_device(&Device::cpu());
+        let (both, rows) = by_type!(host, factor_lu(&host));
+
+        let mut p = vec![0.0f32; rows.len() * m];
+        for (at, &row) in rows.iter().enumerate() {
+            p[at / m * m * m + row * m + at % m] = 1.0;
+        }
+        let p = Tensor::from_vec(p, &[x.batch(), &[m, m]].concat(), self.device());
+
+        let packed = x.on_cpu(both, move |lu, g| {
+            // With `m = n`: p l^-T (low(l^T gl) + up(gu u^T)) u^-T. The rest of a tall or wide
+            // matrix is a function of its square part, whose gradient it adds to.
+            let (l1, u1) = (lu.narrow(-2, 0, k), lu.narrow(-1, 0, k));
+            let square = l1.narrow(-1, 0, k);
+            let unit = &square.tril(-1) + &Tensor::eye(k, lu.device()).to_dtype(lu.dtype());
+            let g1 = g.narrow(-2, 0, k).narrow(-1, 0, k);
+            let mut low = t(&unit).matmul(&g1.tril(-1));
+            let mut up = g1.triu(0).matmul(&t(&square.triu(0)));
+            let (tall, wide) = (
+                g.narrow(-2, k, m - k).narrow(-1, 0, k),
+                g.narrow(-1, k, n - k).narrow(-2, 0, k),
+            );
+            if m > k {
+                up = &up - &t(&u1.narrow(-2, k, m - k)).matmul(&tall);
+            }
+            if n > k {
+                low = &low - &wide.matmul(&t(&l1.narrow(-1, k, n - k)));
+            }
+            let left = Triangle {
+                unit: true,
+                transposed: true,
+                ..Default::default()
+            };
+            let right = Triangle {
+                upper: true,
+                transposed: true,
+                right: true,
+                ..Default::default()
+            };
+            let middle = &low.tril(-1) + &up.triu(0);
+            let mut out = square.solve_triangle(&square.solve_triangle(&middle, left), right);
+            if m > k {
+                out = Tensor::cat(&[&out, &square.solve_triangle(&tall, right)], -2);
+            }
+            if n > k {
+                out = Tensor::cat(&[&out, &square.solve_triangle(&wide, left)], -1);
+            }
+            by_type!(out, move_rows(&out, &rows, true))
+        });
+        let one = Tensor::eye(m, self.device())
+            .narrow(1, 0, k)
+            .to_dtype(x.dtype());
+        let l = &packed.narrow(-1, 0, k).tril(-1) + &one;
+        let u = packed.narrow(-2, 0, k).triu(0);
+        let ty = self.float_result();
+        (p.to_dtype(ty), l.to_dtype(ty), u.to_dtype(ty))
+    }
+
+    /// The triangle `l` of a symmetric positive definite matrix `l l^T`, or with `upper` the `u` of
+    /// `u^T u`. Only that triangle of `self` is read; the gradient is symmetric, as in
+    /// `torch.linalg.cholesky`. An [`Error::Numeric`] if a matrix is not positive definite.
+    pub fn cholesky(&self, upper: bool) -> Result<Tensor> {
+        if upper {
+            return Ok(t(&t(self).cholesky(false)?));
+        }
+        self.order("cholesky");
+        let x = self.to_float();
+        let host = x.to_device(&Device::cpu());
+        let l = by_type!(host, factor_cholesky(&host))?;
+        let y = x.on_cpu(l, |l, g| {
+            // l^-T low(l^T g) l^-1, half of the diagonal, made symmetric.
+            let p = t(l).matmul(&g.tril(0));
+            let p = (&p.tril(0) + &p.tril(-1)) * 0.5;
+            let left = Triangle {
+                transposed: true,
+                ..Default::default()
+            };
+            let right = Triangle {
+                right: true,
+                ..Default::default()
+            };
+            let s = l.solve_triangle(&l.solve_triangle(&p, left), right);
+            (&s + &t(&s)) * 0.5
+        });
+        Ok(y.to_dtype(self.float_result()))
+    }
+
+    /// `(q, r)` with `self = q r`: orthonormal columns and nothing below the diagonal. `reduced`
+    /// gives `[.., m, k]` and `[.., k, n]`, where `k` is the smaller of `m` and `n`, else `q` is
+    /// square. The signs are those of LAPACK, and so of `torch.linalg.qr`. With more rows than
+    /// columns, the square `q` is not a differentiable function: asking for its gradient panics.
+    pub fn qr(&self, reduced: bool) -> (Tensor, Tensor) {
+        let x = self.to_float();
+        let (_, m, n) = x.matrices("qr");
+        let width = if reduced { m.min(n) } else { m };
+        let host = x.to_device(&Device::cpu());
+        let from = host.clone();
+        let both = by_type!(host, factor_qr(&host, width));
+        let both = x.on_cpu(both, move |y, g| {
+            assert!(width <= n, "no gradient for the full QR factorization of a tall matrix, {m} x {n}: use the reduced one");
+            let q = y.matrix_at(0, m, width);
+            let r = y.matrix_at(m * width, width, n).narrow(-1, 0, n.min(width));
+            let gr = g.matrix_at(m * width, width, n).triu(0);
+            let mut gq = g.matrix_at(0, m, width);
+            // Columns past the square are q^T times those of the matrix.
+            let rest = (n > m).then(|| gr.narrow(-1, m, n - m));
+            if let Some(gr) = &rest {
+                gq = &gq + &from.narrow(-1, m, n - m).matmul(&t(gr));
+            }
+            // (gq + q sym(gr r^T - q^T gq)) r^-T, with sym copying the upper triangle down.
+            let e = &gr.narrow(-1, 0, r.shape()[r.rank() - 1]).matmul(&t(&r)) - &t(&q).matmul(&gq);
+            let e = &e.triu(0) + &t(&e.triu(1));
+            let how = Triangle { upper: true, transposed: true, right: true, ..Default::default() };
+            let out = r.solve_triangle(&(&gq + &q.matmul(&e)), how);
+            match rest {
+                Some(gr) => Tensor::cat(&[&out, &q.matmul(&gr)], -1),
+                None => out,
+            }
+        });
+        let ty = self.float_result();
+        let q = both.matrix_at(0, m, width);
+        (
+            q.to_dtype(ty),
+            both.matrix_at(m * width, width, n).to_dtype(ty),
+        )
+    }
+
+    /// Singular values: `(u, s, vt)` with `self = u diag(s) vt`, `u` `[.., m, k]`, `s` `[.., k]` in
+    /// decreasing order and `vt` `[.., k, n]`, where `k` is the smaller of `m` and `n`. As
+    /// `torch.linalg.svd(full_matrices=False)`, up to the sign of each pair of singular vectors.
+    ///
+    /// Computed in `F64` for every type. The gradient of `u` and `vt` is not finite where two
+    /// singular values are equal, that of `s` always is.
+    pub fn svd(&self) -> (Tensor, Tensor, Tensor) {
+        let x = self.to_float();
+        let (_, m, n) = x.matrices("svd");
+        let k = m.min(n);
+        let host = x.to_device(&Device::cpu());
+        let all = by_type!(host, factor_svd(&host));
+        let all = x.on_cpu(all, move |y, g| {
+            let part = |y: &Tensor| {
+                (
+                    y.matrix_at(0, m, k),
+                    y.matrix_at(m * k, 1, k),
+                    y.matrix_at((m + 1) * k, k, n),
+                )
+            };
+            let ((u, s, vt), (gu, gs, gvt)) = (part(y), part(g));
+            // u ((skew(u^T gu) / e) s + s (skew(vt gvt^T) / e) + diag(gs)) vt, and what is outside
+            // of the spaces of `u` and `v`. e = s_j^2 - s_i^2.
+            let e = &s.square() - &t(&s.square());
+            let over = |a: Tensor, b: &Tensor| {
+                // 0 / 0 is what somebody who only uses `s` gets with equal values.
+                (&a / b).keep(&a.ne(0.0))
+            };
+            let skew = |a: Tensor| over(&a - &t(&a), &e);
+            let (ut, v) = (t(&u), t(&vt));
+            let mut middle = &skew(ut.matmul(&gu)) * &s;
+            middle = &middle + &(&t(&s) * &skew(vt.matmul(&t(&gvt))));
+            let eye = Tensor::eye(k, y.device()).to_dtype(y.dtype());
+            middle = &middle + &(&eye * &gs);
+            let mut out = u.matmul(&middle).matmul(&vt);
+            if m > k {
+                let rest = &gu - &u.matmul(&ut.matmul(&gu));
+                out = &out + &over(rest, &s).matmul(&vt);
+            }
+            if n > k {
+                let rest = &gvt - &gvt.matmul(&v).matmul(&vt);
+                out = &out + &u.matmul(&over(rest, &t(&s)));
+            }
+            out
+        });
+        let ty = self.float_result();
+        let s = all.narrow(-1, m * k, k);
+        (
+            all.matrix_at(0, m, k).to_dtype(ty),
+            s.to_dtype(ty),
+            all.matrix_at((m + 1) * k, k, n).to_dtype(ty),
+        )
+    }
+
+    /// `x` with `self x = b` for square matrices. `b` holds vectors `[.., n]` if it has one axis, or
+    /// one less than `self` and the shape of its rows; else matrices `[.., n, k]`. The axes before
+    /// broadcast. As `torch.linalg.solve`. An [`Error::Numeric`] if a matrix is singular.
+    ///
+    /// `a.solve(&Tensor::eye(n, device))` is the inverse, but solving is faster and more precise
+    /// than multiplying by it.
+    pub fn solve(&self, b: &Tensor) -> Result<Tensor> {
+        self.same_device(b);
+        let n = self.order("solve");
+        let vectors = b.rank() == 1 || b.shape() == &self.shape()[..self.rank() - 1];
+        if vectors {
+            let x = self.solve(&b.unsqueeze(-1))?;
+            return Ok(x.squeeze(&[-1]));
+        }
+        assert!(
+            b.rank() >= 2 && b.shape()[b.rank() - 2] == n,
+            "solve of {:?} for {:?}",
+            self.shape(),
+            b.shape()
+        );
+        let lane = self.float_lane_with(b);
+        let dtype = self.promote(b);
+        let dtype = if dtype.is_float() { dtype } else { DType::F32 };
+        let batch = broadcast_shape(self.batch(), b.batch());
+        let whole = |x: &Tensor| {
+            x.to_dtype(lane)
+                .expand(&[&batch, &x.shape()[x.rank() - 2..]].concat())
+        };
+        let (a, b) = (whole(self), whole(b));
+        let host = Tensor::read_all(&[&a, &b]);
+        let (lu, rows) = by_type!(host[0], factor_lu(&host[0]));
+        let pivots = lu.diagonal().to_vec_f64();
+        if let Some(i) = pivots.iter().position(|p| *p == 0.0) {
+            return Err(Error::Numeric(format!(
+                "solve: matrix {} of {batch:?} is singular",
+                i / n
+            )));
+        }
+        let x = solve_factored(&lu, &rows, &host[1], false).to_device(self.device());
+        let x = a.recorded(&x, &[&a, &b], move |inputs, x, g| {
+            // b's is a^-T g, and a's is minus that times x^T.
+            let gb = solve_factored(&lu, &rows, &g.to_device(&Device::cpu()), true)
+                .to_device(g.device());
+            let ga = inputs[0].0.requires_grad.then(|| gb.matmul(&t(x)).neg());
+            vec![ga, Some(gb)]
+        });
+        Ok(x.to_dtype(dtype))
+    }
+
+    /// The determinant of square matrices, `[..]`. Its gradient is right for singular ones too.
+    pub fn det(&self) -> Tensor {
+        let n = self.order("det");
+        let x = self.to_float();
+        let host = x.to_device(&Device::cpu());
+        let (lu, rows) = by_type!(host, factor_lu(&host));
+        fn values<T: Real>(lu: &Tensor, rows: &[usize]) -> (Tensor, bool) {
+            let (d, regular) = determinants::<T>(lu, rows);
+            (T::tensor(d, lu.batch()), regular.iter().all(|r| *r))
+        }
+        let (d, regular) = by_type!(lu, values(&lu, &rows));
+        let y = x.on_cpu(d, move |d, g| {
+            let scale = |by: &Tensor| by.reshape(&[by.shape(), &[1, 1]].concat());
+            if regular {
+                // The cofactors are det(a) a^-T.
+                let eye = Tensor::eye(n, d.device())
+                    .to_dtype(d.dtype())
+                    .expand(lu.shape());
+                return &solve_factored(&lu, &rows, &eye, true) * &scale(&(g * d));
+            }
+            // From a = u s v^T they are det(u) det(v) u diag(products of the other s) v^T.
+            let (u, s, vt) = host.svd();
+            let others = (0..n).map(|i| {
+                let left = Tensor::cat(&[&s.narrow(-1, 0, i), &s.narrow(-1, i + 1, n - i - 1)], -1);
+                left.prod_axis(-1)
+            });
+            let others: Vec<Tensor> = others.collect();
+            let others = Tensor::cat(&others.iter().collect::<Vec<_>>(), -1).unsqueeze(-2);
+            let sign = (&u.det() * &vt.det()).round();
+            &(&u * &others).matmul(&vt) * &scale(&(g * &sign))
+        });
+        y.to_dtype(self.float_result())
+    }
+    /// The type of the results of float operations on this tensor: its own if it is a float.
+    fn float_result(&self) -> DType {
+        if self.dtype().is_float() && !self.dtype().is_quantized() {
+            self.dtype()
+        } else {
+            DType::F32
+        }
+    }
+
+    // ---- diagonals and products ----
+
+    /// The diagonal of matrices `[.., m, n]`, as `[.., k]` with `k` the smaller of `m` and `n`.
+    pub fn diagonal(&self) -> Tensor {
+        let (_, m, n) = self.matrices("diagonal");
+        let mut strides = strides(self.shape());
+        strides.truncate(self.rank() - 1);
+        strides[self.rank() - 2] = n + 1;
+        let view = View {
+            offset: 0,
+            sizes: [self.batch(), &[m.min(n)]].concat(),
+            strides,
+        };
+        let back = view.clone();
+        self.gather(view, move |x, g| g.place(&back, x.shape()))
+    }
+    /// The sum of the diagonal of matrices, `[..]`.
+    pub fn trace(&self) -> Tensor {
+        self.diagonal().sum_axis(-1).squeeze(&[-1])
+    }
+    /// Matrices `[.., m, n]` times vectors `[.., n]`: `[.., m]`. The axes before broadcast.
+    pub fn matvec(&self, vector: &Tensor) -> Tensor {
+        let y = if self.is_integer() && vector.is_integer() {
+            // The product of matrices is one of floats.
+            (self * &vector.unsqueeze(-2)).sum_axis(-1)
+        } else {
+            self.matmul(&vector.unsqueeze(-1))
+        };
+        y.squeeze(&[-1])
+    }
+    /// Every element of `axis` times every one of `rhs`: `axis` becomes two, first that of `self`.
+    /// The other axes broadcast.
+    pub fn outer(&self, rhs: &Tensor, axis: isize) -> Tensor {
+        let (a, b) = (self.axis(axis) as isize, rhs.axis(axis) as isize);
+        assert!(
+            self.rank() == rhs.rank() && a == b,
+            "outer of {:?} and {:?}",
+            self.shape(),
+            rhs.shape()
+        );
+        &self.unsqueeze(a + 1) * &rhs.unsqueeze(a)
+    }
+    /// The sum of the products of two vectors.
+    pub fn dot(&self, rhs: &Tensor) -> Tensor {
+        assert!(
+            self.rank() == 1 && self.shape() == rhs.shape(),
+            "dot of {:?} and {:?}",
+            self.shape(),
+            rhs.shape()
+        );
+        (self * rhs).sum()
+    }
+    /// The cross product of the vectors of 3 elements along `axis`.
+    pub fn cross(&self, rhs: &Tensor, axis: isize) -> Tensor {
+        for x in [self, rhs] {
+            assert_eq!(
+                x.shape()[x.axis(axis)],
+                3,
+                "cross over axis {axis} of {:?}",
+                x.shape()
+            );
+        }
+        // (a2 b3 - a3 b2, a3 b1 - a1 b3, a1 b2 - a2 b1)
+        let at = |x: &Tensor, by: &[u32; 3]| x.index_select(axis, by);
+        let (next, last) = ([1, 2, 0], [2, 0, 1]);
+        &(&at(self, &next) * &at(rhs, &last)) - &(&at(self, &last) * &at(rhs, &next))
+    }
+
+    // ---- norms ----
+
+    /// The `p`-norm of the vectors along `axes` taken together, which are kept with size 1:
+    /// `sum(|x|^p)^(1/p)`. 0 counts the elements that are not 0, and an infinite `p` gives the
+    /// largest absolute value, or the smallest if it is negative. As `torch.linalg.vector_norm`;
+    /// where the 2-norm is 0, so is its gradient.
+    pub fn vector_norm(&self, p: f32, axes: &[isize]) -> Tensor {
+        if self.is_integer() && (p == 0.0 || p == 1.0) {
+            let one = if p == 0.0 {
+                self.ne(0).to_dtype(self.result())
+            } else {
+                self.abs()
+            };
+            return one.sum_axes(axes);
+        }
+        self.as_float(|x| {
+            if p == 0.0 {
+                return x.ne(0.0).to_dtype(x.dtype()).sum_axes(axes);
+            } else if p == 1.0 {
+                return x.abs().sum_axes(axes);
+            } else if p == f32::INFINITY {
+                return x.abs().max_axes(axes);
+            } else if p == f32::NEG_INFINITY {
+                return x.abs().min_axes(axes);
+            } else if p != 2.0 {
+                return x.abs().pow(p).sum_axes(axes).pow(1.0 / p as f64);
+            }
+            let y = no_grad(|| x.square().sum_axes(axes).sqrt());
+            x.recorded(&y, &[x], |x, y, g| {
+                vec![Some((g * &(&x[0] / y)).keep(&y.ne(0.0)))]
+            })
+        })
+    }
+    /// `x / max(norm, eps)` with the [`Tensor::vector_norm`] along `axis`, as
+    /// `torch.nn.functional.normalize`.
+    pub fn vector_normalize(&self, p: f32, axis: isize, eps: f32) -> Tensor {
+        self.as_float(|x| x / &x.vector_norm(p, &[axis]).maximum(eps))
+    }
+}

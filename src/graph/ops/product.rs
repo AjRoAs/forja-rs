@@ -21,13 +21,11 @@ pub fn run(c: &Call) -> Out {
         "GroupedMatMul" => grouped(c),
         "Det" => {
             let t = c.t(0)?;
-            let &[.., rows, n] = t.shape() else {
-                return Err(c.fail("a matrix is expected"));
-            };
-            let v: Vec<f64> = t.to_vec().into_iter().map(f64::from).collect();
-            let d = v.chunks_exact((rows * n).max(1));
-            let d = d.map(|m| determinant(m.to_vec(), n) as f32).collect();
-            one(Tensor::from_vec(d, &t.shape()[..t.rank() - 2], c.dev))
+            if !matches!(t.shape(), [.., m, n] if m == n) {
+                return Err(c.fail("a square matrix is expected"));
+            }
+            let wide = t.to_device(&Device::cpu()).to_dtype(DType::F64);
+            one(wide.det().to_dtype(working(t.dtype())).to_device(c.dev))
         }
         _ => Ok(None),
     }
@@ -149,29 +147,4 @@ fn grouped(c: &Call) -> Out {
     }
     let all = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0);
     one(all.select(&place).reshape(&shape))
-}
-
-/// By elimination with row pivots.
-fn determinant(mut m: Vec<f64>, n: usize) -> f64 {
-    let mut det = 1.0;
-    for k in 0..n {
-        let largest = (k..n).max_by(|&i, &j| m[i * n + k].abs().total_cmp(&m[j * n + k].abs()));
-        let p = largest.unwrap_or(k);
-        let pivot = m[p * n + k];
-        if pivot == 0.0 {
-            return 0.0;
-        }
-        if p != k {
-            (0..n).for_each(|j| m.swap(k * n + j, p * n + j));
-            det = -det;
-        }
-        det *= pivot;
-        for i in k + 1..n {
-            let f = m[i * n + k] / pivot;
-            for j in k..n {
-                m[i * n + j] -= f * m[k * n + j];
-            }
-        }
-    }
-    det
 }

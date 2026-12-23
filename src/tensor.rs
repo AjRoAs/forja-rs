@@ -5,6 +5,8 @@ use crate::{DType, Device, Rng, quant};
 // Operations by topic, in files of their own.
 #[path = "tensor/activation.rs"]
 mod activation;
+#[path = "tensor/boxes.rs"]
+mod boxes;
 #[path = "tensor/conv.rs"]
 mod conv;
 #[path = "tensor/create.rs"]
@@ -19,6 +21,8 @@ mod gather;
 mod index;
 #[path = "tensor/layers.rs"]
 mod layers;
+#[path = "tensor/linalg.rs"]
+mod linalg;
 #[path = "tensor/logic.rs"]
 mod logic;
 #[path = "tensor/loss.rs"]
@@ -52,12 +56,14 @@ mod trig;
 #[path = "tensor/types.rs"]
 mod types;
 
+pub use boxes::Nms;
 pub use conv::{ConvOptions, PoolOptions};
 pub use index::{ScatterReduce, Unique};
 pub use logic::Operand;
 pub use read::{PrintOptions, Tolerance, set_print_options};
 pub use resize::{Coordinates, Interpolation, Nearest, Resize};
 pub use sample::{GridMode, GridPadding, RoiAlign};
+pub use signal::Stft;
 pub use slice::{PadMode, Slice};
 use positions::Index;
 use std::cell::Cell;
@@ -746,7 +752,8 @@ impl Tensor {
             let negative = self.lt(&Tensor::from_i32(vec![0], &[], self.device()));
             return self * &(&(&negative * -2.0) + 1.0);
         }
-        self.unary(Unary::Abs, |x, _, g| &(g * &(&x.step() * 2.0)) - g)
+        // The sign, which at 0 is 0.
+        self.unary(Unary::Abs, |x, _, g| g * &(&x.step() - &x.neg().step()))
     }
     pub fn tanh(&self) -> Tensor {
         self.unary(Unary::Tanh, |_, y, g| g - &(g * &y.square()))

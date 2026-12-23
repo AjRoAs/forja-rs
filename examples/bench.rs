@@ -76,6 +76,47 @@ fn losses(d: &Device, rng: &mut Rng) {
     }
 }
 
+/// Fourier transforms, at the sizes of `scripts/bench_fft.py` for PyTorch.
+fn fft(d: &Device, rng: &mut Rng) {
+    for (count, n) in [(3000, 400), (3000, 512), (1, 1024), (1, 1 << 16), (1, 1 << 20), (1, 1_000_000), (1, 100_003)] {
+        let (z, x) = (Tensor::randn(&[count, n, 2], rng, d), Tensor::randn(&[count, n, 1], rng, d));
+        let half = x.dft(1, None, false, true);
+        let c = time(|| z.dft(1, None, false, false));
+        let r = time(|| x.dft(1, None, false, true));
+        let i = time(|| half.dft(1, Some(n), true, true));
+        println!("  {count} of {n}: fft {c:.3} rfft {r:.3} irfft {i:.3} ms");
+    }
+    let (audio, w) = (Tensor::randn(&[1, 480_000], rng, d), Tensor::hann_window(400, true, d));
+    let s = forja::Stft { step: 160, ..forja::Stft::new(400) };
+    let y = audio.stft_with(Some(&w), &s);
+    let there = time(|| audio.stft_with(Some(&w), &s));
+    let back = time(|| y.istft(Some(&w), &s, None));
+    println!("  30 s at 16 kHz, 400/160 (Whisper): stft {there:.3} istft {back:.3} ms");
+}
+
+/// Factorizations and systems, at the sizes of `scripts/bench_linalg.py` for PyTorch.
+fn linalg(d: &Device, rng: &mut Rng) {
+    for (batch, n) in [(10_000, 4), (256, 64), (1, 512), (1, 1024), (1, 2048), (1, 4096)] {
+        let a = Tensor::randn(&[batch, n, n], rng, d);
+        let spd = &a.matmul(&a.transpose(-1, -2)) + &(Tensor::eye(n, d) * n as f32);
+        let b = Tensor::randn(&[batch, n, 1], rng, d);
+        let both = |(x, _): (Tensor, Tensor)| x;
+        let mut line = format!("  {batch} of {n}x{n}:");
+        let mut add = |name: &str, f: &dyn Fn() -> Tensor| line += &format!(" {name} {:.2}", time(f));
+        add("lu", &|| a.lu().2);
+        add("cholesky", &|| spd.cholesky(false).unwrap());
+        add("solve", &|| spd.solve(&b).unwrap());
+        add("det", &|| spd.det());
+        if batch * n * n * n <= 1 << 33 {
+            add("qr", &|| both(a.qr(true)));
+        }
+        if batch * n * n * n <= 1 << 30 {
+            add("svd", &|| a.svd().1);
+        }
+        println!("{line} ms");
+    }
+}
+
 /// Weights in block formats, at the sizes of `scripts/bench_blocks.py` for the libraries of each.
 fn blocks(d: &Device, rng: &mut Rng) -> Result<(), forja::Error> {
     const SIZE: usize = 4096;
@@ -112,11 +153,13 @@ fn blocks(d: &Device, rng: &mut Rng) -> Result<(), forja::Error> {
 
 fn main() -> Result<(), forja::Error> {
     // `--speech` times only the operations of speech models, `--blocks` only block weights,
-    // `--losses` only CTC and RNN-T.
+    // `--losses` only CTC and RNN-T, and `--linalg` and `--fft` only those.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let only_speech = args.iter().any(|a| a == "--speech");
     let only_blocks = args.iter().any(|a| a == "--blocks");
     let only_losses = args.iter().any(|a| a == "--losses");
+    let only_linalg = args.iter().any(|a| a == "--linalg");
+    let only_fft = args.iter().any(|a| a == "--fft");
     let mut names: Vec<String> = args.into_iter().filter(|a| !a.starts_with("--")).collect();
     if names.is_empty() {
         names.push("cpu".into());
@@ -135,6 +178,14 @@ fn main() -> Result<(), forja::Error> {
         }
         if only_blocks {
             blocks(&d, &mut rng)?;
+            continue;
+        }
+        if only_fft {
+            fft(&d, &mut rng);
+            continue;
+        }
+        if only_linalg {
+            linalg(&d, &mut rng);
             continue;
         }
         for n in [256, 1024, 2048] {

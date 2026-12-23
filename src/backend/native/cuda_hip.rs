@@ -544,6 +544,29 @@ mod tests {
         assert!(ptx.starts_with(&want), "run build_blocks_ptx");
     }
 
+    /// The same for the Fourier transforms, after a change in backend/fft.rs.
+    #[test]
+    #[ignore = "writes assets/cuda/fft.ptx; needs NVRTC"]
+    fn build_fft_ptx() {
+        let source = custom_source(&crate::backend::fft::source());
+        let ptx = nvrtc()
+            .unwrap()
+            .compile_source(&source, &["--gpu-architecture=compute_50"])
+            .unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/fft.ptx");
+        std::fs::write(path, format!("// fft.rs {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_fft_ptx_is_current() {
+        let source = custom_source(&crate::backend::fft::source());
+        let want = format!("// fft.rs {:016x}", hash(&source));
+        let ptx = crate::backend::fft::embedded_ptx();
+        assert!(ptx.starts_with(&want), "run build_fft_ptx");
+    }
+
     /// FNV-1a of the source, ignoring carriage returns that git may add on Windows.
     fn fingerprint() -> u64 {
         hash(SOURCE)
@@ -565,7 +588,8 @@ mod tests {
         let rtc = hip_rtc(hip_library().unwrap()).unwrap();
         // Block weights have a product and an opening kernel for each of 4 code widths.
         let blocks = custom_source(&crate::backend::blocks::source());
-        for (source, kernels) in [(SOURCE, KERNELS.len()), (&blocks, 8)] {
+        let fft = custom_source(&crate::backend::fft::source());
+        for (source, kernels) in [(SOURCE, KERNELS.len()), (&blocks, 8), (&fft, 11)] {
             let code = rtc.compile_source(source, &[HIP_BOUND]).unwrap();
             let key = b".private_segment_fixed_size";
             let sizes: Vec<u8> = (0..code.len().saturating_sub(key.len()))

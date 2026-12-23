@@ -7,7 +7,7 @@ python -W ignore scripts/onnx_node_tests.py onnx-node   # onnx, numpy, ml_dtypes
 cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 ```
 
-2158 of 2228 tests pass (96.9 %) on CPU (x86_64, 20 threads); 191 of 206 operators pass all their tests.
+2156 of 2228 tests pass (96.8 %) on CPU (x86_64, 20 threads); 191 of 206 operators pass all their tests.
 
 | Operador | Pasan | Tests | Primer fallo |
 |---|---|---|---|
@@ -57,7 +57,7 @@ cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 | Cosh | 2 | 2 |  |
 | CumProd | 9 | 9 |  |
 | CumSum | 9 | 9 |  |
-| DFT | 8 | 10 | test_dft_inverse: output 0[101]: got 0.0000000000000030616168932349032, want 0.00000019073486612342094 |
+| DFT | 6 | 10 | test_dft: output 0[101]: got -0.0000019073486328125, want 0.000000000000007105427357601002 |
 | DeformConv | 4 | 4 |  |
 | DepthToSpace | 4 | 4 |  |
 | DequantizeLinear | 14 | 14 |  |

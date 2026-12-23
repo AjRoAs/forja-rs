@@ -78,7 +78,7 @@ El navegador no deja esperar a la GPU, así que abrirla y leer de ella es asínc
 Las versiones `_async` también funcionan fuera del navegador, pero allí bloquean. Las operaciones, el autograd y los optimizadores no cambian.
 
 - **Operaciones que leen valores:** los índices, el orden y los muestreos (`topk`, `sort`, `take_along_axis`, `scatter_reduce`, `grid_sample`, `deform_conv`, `max_unpool`...) se calculan enteros en la GPU. Solo leen las que no saben cuánto van a calcular, o devuelven un número, sin mirar los valores: usa su versión `_async` (tabla de arriba). Sin ella, en WebGPU hacen `panic!`.
-- **Sin versión `_async`:** `optim::Lbfgs`, `optim::LossScaler` (`Grads::is_finite`), `Tensor::categorical`, `all_close`, mostrar un tensor con `{}`, y ordenar (`sort`, `topk`, `median`) tensores `F64`, `I64` o `U64`, que se ordenan en la CPU para no perder cifras. Pasa antes los valores a la CPU con `to_device_async`.
+- **Sin versión `_async`:** `lu`, `cholesky`, `qr`, `svd`, `solve`, `det`, `Tensor::nms` y `forja_vision::connected_components`, que calculan en la CPU; `optim::Lbfgs`, `optim::LossScaler` (`Grads::is_finite`), `Tensor::categorical`, `all_close`, mostrar un tensor con `{}`, y ordenar (`sort`, `topk`, `median`) tensores `F64`, `I64` o `U64`, que se ordenan en la CPU para no perder cifras. Pasa antes los valores a la CPU con `to_device_async`.
 - **Índices fuera de rango:** en la CPU hacen `panic!`. Una GPU toma el válido más cercano, porque comprobarlo obligaría a esperarla.
 - **Checkpoints:** `io::save_checkpoint` y `io::load_checkpoint` usan archivos, que el navegador no tiene; guarda los pesos con `io::to_bytes`.
 - **`no_grad` y `.await`:** no pongas un `.await` dentro de `no_grad`; calcula dentro y lee fuera.
@@ -288,6 +288,21 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **`attention`, `rms_norm`, `rope` y `swiglu` no tienen gradientes:** un tensor que los pide usa siempre la composición.
 - **Hilos en CPU:** los productos con pesos empaquetados y la atención usan un grupo de hilos propio (`src/backend/threads.rs`), uno por núcleo físico, que sigue atento 200 µs después de cada bucle. Despertar a los de Rayon costaba buena parte de cada producto. `RAYON_NUM_THREADS` también lo limita, y dentro de un grupo de Rayon elegido por el programa se usa ese.
 
+## Transformadas de Fourier
+
+`src/backend/fft.rs` genera un kernel por pasada y factor, en Rust, WGSL y C (`assets/cuda/fft.ptx` para CUDA).
+
+- **Longitudes con factores primos hasta 13:** FFT de Stockham. Una señal real de longitud par usa una compleja de la mitad.
+- **Otras longitudes:** hasta 64, producto con la matriz de senos; por encima, algoritmo de Bluestein, que hace una convolución con longitudes buenas.
+- **WebGL:** no tiene estos kernels. Usa la matriz, de coste `O(n²)`, hasta 1024, y calcula en la CPU las longitudes mayores.
+- **`istft` en un navegador** no comprueba que la ventana cubra todas las muestras, porque tendría que leer de la GPU: donde no llega, salen infinitos o NaN. En el resto hace `panic!`.
+
+## Álgebra lineal
+
+`lu`, `cholesky`, `qr`, `svd`, `solve` y `det` leen la matriz, calculan en la CPU (`src/tensor/dense.rs`) y devuelven el resultado al dispositivo. Los gradientes, las normas y los demás productos se quedan en él. Cuánto se pierde frente a una GPU está en [COMPARATIVA.md](COMPARATIVA.md#álgebra-lineal).
+
+Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva en `cholesky`) da `Error::Numeric`.
+
 ## Archivos generados
 
 | Archivo | Se regenera con |
@@ -296,6 +311,9 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `assets/npu/*` | `python scripts/build_npu_kernels.py`, con mlir-aie 1.5.0 y Peano |
 | `tests/data/blocks.safetensors` | `python scripts/gen_block_fixtures.py MICROXCALING GPTQ AWQ`; los paquetes y modelos están al principio del script |
 | `assets/cuda/blocks.ptx` | `cargo test --lib build_blocks_ptx -- --ignored`, con NVRTC 12 |
+| `assets/cuda/fft.ptx` | `cargo test --lib build_fft_ptx -- --ignored`, con NVRTC 12 |
+| `tests/data/torch_linalg.safetensors`, `torch_signal.safetensors` | `python scripts/gen_linalg_fixtures.py` y `gen_signal_fixtures.py` |
+| `tests/data/torch_nms.safetensors`, `crates/forja-vision/tests/data/vision.safetensors` | `python scripts/gen_vision_fixtures.py`, con OpenCV, SciPy y torchvision |
 | `src/quant/grids.rs`, `src/backend/native/grids.c` | `python scripts/gen_ggml_grids.py DIR`, con `ggml-common.h` y `ggml-quants.c` de llama.cpp b13548 en `DIR`; después, el PTX |
 | `tests/data/ggml.safetensors` | `python scripts/gen_ggml_fixtures.py DIR`, con las bibliotecas de llama.cpp en `DIR` |
 | `tests/data/torch.safetensors` | `python scripts/gen_fixtures.py`, con PyTorch |

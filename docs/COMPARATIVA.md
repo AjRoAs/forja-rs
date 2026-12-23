@@ -56,8 +56,8 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Carga de datos | ✅ `forja-data`: lotes en varios hilos, orden reproducible, reanudación en el mismo lote, carpetas, SQLite, Parquet y Hugging Face sin Python | ✅ `torch.utils.data`; las fuentes, con otras bibliotecas | ✅ `burn-dataset`; Hugging Face con Python |
 | Métricas | ❌ | 🟡 con otras bibliotecas | ✅ |
 | Bucle de entrenamiento con panel | ❌ | 🟡 con otras bibliotecas | ✅ |
-| Álgebra lineal (LU, QR, SVD, Cholesky) | ❌ | ✅ | ✅ |
-| Visión: morfología, NMS, componentes conexas | ❌ | 🟡 NMS, con torchvision | ✅ |
+| Álgebra lineal | ✅ LU, QR, SVD, Cholesky, `solve`, `det` y normas, con gradientes; las factorizaciones se calculan en la CPU ([tiempos](#álgebra-lineal)). Sin autovalores ni mínimos cuadrados | ✅ | ✅ |
+| Visión: morfología, NMS, componentes conexas | ✅ crate `forja-vision` ([tiempos](#visión-contra-opencv)) | 🟡 NMS, con torchvision | ✅ |
 | Aprendizaje por refuerzo | ❌ | ✅ con TorchRL | ✅ |
 | Tensores en otra máquina | ❌ | ✅ RPC | ✅ |
 | Medir el tiempo por capa y por kernel | ❌ | ✅ | ✅ |
@@ -78,7 +78,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Matemáticas | ✅ trigonométricas, hiperbólicas y sus inversas, `fmod`, `remainder`, operaciones de bits y potencias enteras exactas, `cummax`, `var`, `cov` | ✅ | ✅ |
 | Atención y transformer | ✅ atención propia, cruzada y con GQA; máscaras, `softcap`, ventana deslizante, RoPE, caché KV y cachés por lotes y páginas; encoder y decoder, también paso a paso; en una pasada solo sin máscara ni gradientes | ✅ | ✅ |
 | Recurrentes | ✅ LSTM (también con mirillas), GRU y RNN, de varias capas y bidireccionales, con estado inicial, recorte y otras activaciones | ✅ | ✅ |
-| FFT y ventanas | ✅ DFT, rfft, irfft, STFT, Hann, Hamming, Blackman; sin STFT inversa, y de coste `O(n²)` | ✅ | ✅ con STFT inversa |
+| FFT y ventanas | ✅ FFT rápida de cualquier longitud, real y compleja, STFT y su inversa; Hann, Hamming, Blackman. En WebGL, con una matriz o en la CPU | ✅ | ✅ |
 | Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |
 | Funciones de pérdida | ✅ las 18 de Burn (`forja::loss`), con CTC y RNN-T; de PyTorch faltan `multilabel_margin_loss`, `multilabel_soft_margin_loss`, `triplet_margin_with_distance_loss` y `AdaptiveLogSoftmaxWithLoss` | más de 20; RNN-T, con torchaudio | 18 |
 | Optimizadores | 11: SGD (con Nesterov), Adam, AdamW (con AMSGrad y decaimiento cauto), AdaGrad, RMSprop, Adafactor, LAMB, Adan, Lion, Muon y L-BFGS; de PyTorch faltan ASGD, Adadelta, Adamax, NAdam, RAdam, Rprop y SparseAdam | 15 | 11, los mismos |
@@ -91,10 +91,10 @@ Los tests oficiales de operadores de ONNX 1.24.0: 2228, de 206 operadores. Cada 
 
 | | 6562e44 | f4580d6 | df30c41 | Tipos nuevos | Con el importador |
 |---|---|---|---|---|---|
-| Todos los tests | 794 (35,6 %) | 1623 (72,8 %) | 1705 (76,5 %) | 1868 (83,8 %) | **2158 (96,9 %)** |
+| Todos los tests | 794 (35,6 %) | 1623 (72,8 %) | 1705 (76,5 %) | 1868 (83,8 %) | **2156 (96,8 %)** |
 | Operadores con todos sus tests en verde | 60 de 206 | 133 de 206 | 145 de 206 | 148 de 206 | **191 de 206** |
 
-Los 70 que fallan en CPU:
+Los 72 que fallan en CPU (en Vulkan, CUDA y HIP son 76, y en OpenCL, 74; la diferencia son otros `DFT`):
 
 - **26 usan cadenas de texto,** que forja no tiene: `StringConcat`, `StringSplit`, `StringNormalizer`, `RegexFullMatch`, `LabelEncoder` y dos de `Equal`. Burn tampoco importa los cuatro primeros.
 - **12 son `LogSoftmax` desarrollado en operaciones sueltas,** en `f32` y `f64`: `1 + 8,5e-18` redondea a 1 incluso en doble precisión. El operador `LogSoftmax` sí pasa.
@@ -102,7 +102,7 @@ Los 70 que fallan en CPU:
 - **9 son de `ImageDecoder`** (JPEG, PNG, WebP...): exige descodificadores que el núcleo no va a llevar.
 - **6 necesitan 64 bits o enteros sin signo de 32:** `BitCast`, `BitShift` y `Pack` con valores que no caben en `i32`, y `Log1p` en `f64` cerca de -1. En CPU los tensores ya calculan en 64 bits y `Tensor::log1p` da el valor correcto; falta que el importador deje de pasarlos a 32.
 - **4 son de `float8e8m0`,** un tipo que forja no tiene.
-- **2 son `DFT` inversas** que esperan el ruido de redondeo de la referencia (`1,9e-7` donde el valor exacto es 0).
+- **4 son `DFT` de 10 puntos:** esperan un 0 con una tolerancia de 1e-7 y la FFT en `f32` da entre 2e-7 y 2e-6, con salidas de hasta 945. La FFT de SciPy en `f32` falla en los mismos casos; la de PyTorch los pasa y falla en el inverso. El producto de matrices que había antes daba el 0 exacto en esos, y no en los dos inversos, que ahora pasan en CPU.
 
 La precisión importa: `log_softmax` y `logsumexp` dejan fuera de la suma el término del máximo y usan `ln_1p`, así que `log_softmax([0, -18, -20])` da `-1,7e-8` como en `float64`; PyTorch en `f32` da 0.
 
@@ -124,6 +124,71 @@ conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada.
 **PyTorch gana en casi todo.** En CUDA va 1,3 veces por delante en productos de matrices, 1,4 en conv2d y 2,7 en softmax. forja gana en CPU en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Los tiempos de Burn no se han medido.
 
 En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`.
+
+### Transformadas de Fourier
+
+`examples/bench -- --fft` y `scripts/bench_fft.py`, en `f32` y milisegundos. Mínimo de 7 repeticiones en 3 rondas alternadas (2 en CUDA). La CPU va con **un solo hilo** en los dos, sobre el mismo núcleo, porque la máquina tenía entre 7 y 19 de carga.
+
+| | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA |
+|---|---|---|---|---|
+| 3000 complejas de 400 | 6,2 | **2,6** | 0,12 | **0,04** |
+| 3000 reales de 400 | 2,5 | **1,1** | 0,07 | **0,03** |
+| 1 compleja de 65536 | 0,60 | 0,53 | 0,04 | **0,02** |
+| 1 real de 65536 | **0,41** | 1,4 | 0,04 | **0,02** |
+| 1 compleja de 1048576 | 22 | **17** | 0,16 | **0,06** |
+| 1 real de 1048576 | **14** | 20 | 0,11 | **0,04** |
+| 1 real de 1000000 | **6,8** | 22 | 0,13 | **0,05** |
+| 1 real de 100003, que es primo | 12 | 11 | 0,61 | **0,05** |
+| STFT de 30 s a 16 kHz, 400/160 (Whisper) | **5,1** | 9,9 | 0,12 | **0,07** |
+| la inversa | 14 | **11** | 1,3 | **0,14** |
+
+- **Precisión:** en `f32`, el error relativo cuadrático de más de 140 longitudes entre 1 y 100100 llega a 6,9e-7 en Vulkan, el peor de los dispositivos en que se miró (CPU, Vulkan, CUDA y HIP), y en `f64` no pasa de 2e-15 al ir y volver.
+- **CUDA:** entre 2 y 4 veces por detrás de cuFFT, y 12 con la longitud prima. Cada pasada es un kernel, de unos 10 µs en estos tamaños.
+- **STFT inversa en CUDA:** 1,04 de los 1,3 ms son dos sumas de tramas que se solapan (`fold`), la de la señal y la de la ventana, medido con `nsys`.
+
+### Álgebra lineal
+
+`examples/bench -- --linalg` y `scripts/bench_linalg.py`, en `f32` y milisegundos. En CPU, un hilo y el mínimo de 2 o 3 rondas alternadas. Las columnas de CUDA son otra medida, de una ronda: forja factoriza en la CPU, con 20 hilos y contando el viaje de ida y vuelta.
+
+| | forja CPU | PyTorch CPU | tensor de forja en CUDA | PyTorch CUDA |
+|---|---|---|---|---|
+| LU de 10000 de 4x4 | 3,4 | 3,9 | 0,90 | **0,06** |
+| `solve`, 10000 de 4x4 | 3,2 | **1,0** | 1,1 | **0,07** |
+| Cholesky de 256 de 64x64 | 6,4 | **3,8** | 2,4 | **0,13** |
+| SVD de 256 de 64x64 | 424 | **93** | **41** | 197 |
+| LU de 1024x1024 | 26 | 28 | 27 | **2,0** |
+| Cholesky de 1024x1024 | **8,9** | 21 | 12 | **0,29** |
+| `solve` de 1024x1024 | **19** | 23 | 15 | **2,1** |
+| QR de 1024x1024 | 181 | **82** | 89 | **5,4** |
+| SVD de 512x512 | 1646 | **40** | 411 | **16** |
+| SVD de 1024x1024 | 11827 | **275** | 2594 | **55** |
+| LU de 4096x4096 | **1002** | 1435 | 605 | **15** |
+| Cholesky de 4096x4096 | **295** | 796 | 290 | **4,5** |
+
+- **¿Un kernel de GPU?** Con matrices grandes sí compensaría: a 4096, PyTorch en CUDA es de 40 a 65 veces más rápido. Con lotes de matrices pequeñas también gana, pero son milisegundos. Hoy ningún producto de forja factoriza matrices, así que se queda en la CPU ([PENDIENTE.md](PENDIENTE.md)).
+- **SVD:** es el punto débil. Usa rotaciones de Jacobi, precisas y sencillas pero lentas con una matriz grande: 41-43 veces más que LAPACK con un hilo.
+- **Ruido:** la columna de forja en CUDA depende de la CPU, que otros procesos cargaban (entre 10 y 20). Las filas de lotes pequeños son de una versión anterior del código, medida con menos carga; repetidas al final salieron entre 1,5 y 7 veces más lentas.
+
+### Visión contra OpenCV
+
+`forja-vision` (`--example vision_bench`) y `scripts/bench_vision.py`: imagen `f32` de 1080x1920 con 3 canales, en milisegundos. En CPU, un hilo y el mínimo de 3 rondas alternadas; la columna de CUDA es una ronda. OpenCV 5.1.0; la NMS es de torchvision.
+
+| | forja CPU | OpenCV | forja CUDA |
+|---|---|---|---|
+| Dilatar con un rectángulo de 3 | 11 | **3,3** | 2,3 |
+| Dilatar con una elipse de 15 | 52 | **33** | 14 |
+| Desenfoque de caja de 3 | 16 | **4,8** | 3,2 |
+| Mediana de 3 | 37 | **4,7** | 11 |
+| Mediana de 5 | 137 | **25** | 47 |
+| RGB a HSV | 8,3 | **1,9** | 2,8 |
+| Girar, bilineal | 262 | **17** | 36 |
+| Unas 12000 componentes conexas | **14** | 24 | 11 |
+| NMS de 10000 cajas | **27** | 429 | 18 |
+
+- **OpenCV gana en los filtros y el color**, entre 1,6 y 8 veces, y en los giros, 16.
+- **Con 20 hilos la distancia crece**, porque OpenCV reparte mejor: en una ronda, dilatar con un rectángulo de 3 tarda 9,7 ms contra 1,9, y girar, 211 contra 4,7. La mediana de 5 empata (29 contra 26).
+- **Girar** es `grid_sample`, que se compone de lecturas por índice en todos los dispositivos.
+- Las imágenes de las componentes conexas no son la misma, sino del mismo tipo (12038 y 11620 componentes).
 
 ### CTC y RNN-T
 
@@ -178,11 +243,10 @@ Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scrip
 | GroupNorm 512x3200, 512 grupos | 1,9 | 0,77 | **0,09** | 0,44 | **0,05** |
 | GroupNorm 8x256x1000, 32 grupos | 3,3 | 1,2 | **0,20** | 0,57 | **0,06** |
 | LSTM de 4 capas bidireccionales de 128, 589 pasos (pyannote) | — | 78 | **23** | 288 | **9,6** |
-| STFT de 30 s a 16 kHz, 400/160 (Whisper) | 6,8 | 4,1 | **1,1** | 0,31 | **0,09** |
 
 - **Convolución por canales:** la CPU tiene ahora un núcleo propio para ella y sus dos gradientes (`Backend::depthwise`, opcional), sin copiar ventanas. Es 8 veces más rápida que antes y, con gradientes, más que PyTorch.
 - **Normalización:** `Backend::normalize` fusiona la normalización por filas en CPU. La escala y el sesgo se aplican aparte. PyTorch sigue entre 6 y 9 veces por delante.
-- **STFT:** se reutilizan los senos y cosenos y se incorpora la ventana antes de un único producto. En CUDA bajó de 6,40 a 0,31 ms; sigue siendo `O(n²)` por trama.
+- **STFT:** ahora usa la [FFT rápida](#transformadas-de-fourier).
 - **Convolución con grupos o dilatación:** sigue copiando sus ventanas. La variante grupo a grupo fue más lenta y se descartó. El código de estas dos filas no cambió; la variación entre rondas refleja la carga.
 - **LSTM:** `Backend::lstm_cell` fusiona las puertas en CPU durante la inferencia. En CUDA sigue compuesto y tarda 30 veces más que PyTorch con cuDNN.
 

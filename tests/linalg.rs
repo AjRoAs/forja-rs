@@ -1,0 +1,437 @@
+//! Linear algebra against PyTorch, on the CPU and on every GPU, in `F32` and, where devices compute
+//! in it, `F64`. Fixtures come from scripts/gen_linalg_fixtures.py.
+#![cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+
+use forja::{DType, Device, Error, Rng, Status, Tensor, Tolerance, io};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+const FIXTURES: &[u8] = include_bytes!("data/torch_linalg.safetensors");
+
+/// A browser has no environment, so there the variable is read when the test is compiled.
+fn test_devices() -> Option<String> {
+    let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));
+    std::env::var("FORJA_TEST_DEVICES")
+        .ok()
+        .or(fixed.map(String::from))
+}
+
+fn devices() -> Vec<Device> {
+    // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
+    let ids: Vec<String> = match test_devices() {
+        Some(only) => only.split(',').map(String::from).collect(),
+        None => {
+            let usable = Device::list()
+                .into_iter()
+                .filter(|d| d.status != Status::DetectedOnly);
+            usable.map(|d| d.id).collect()
+        }
+    };
+    let others = ids
+        .iter()
+        .filter(|id| *id != "cpu")
+        .map(|id| Device::open(id).unwrap());
+    std::iter::once(Device::cpu()).chain(others).collect()
+}
+
+/// Several results in one vector, as the fixtures store them.
+fn flat(parts: &[&Tensor]) -> Tensor {
+    let parts: Vec<Tensor> = parts.iter().map(|p| p.reshape(&[p.len()])).collect();
+    Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0)
+}
+fn t(x: &Tensor) -> Tensor {
+    x.transpose(-1, -2)
+}
+
+fn lu(x: &[Tensor]) -> Tensor {
+    let (_, l, u) = x[0].lu();
+    flat(&[&l, &u])
+}
+fn qr(x: &[Tensor]) -> Tensor {
+    let (q, r) = x[0].qr(true);
+    flat(&[&q, &r])
+}
+fn svd(x: &[Tensor]) -> Tensor {
+    let (u, s, vt) = x[0].svd();
+    let values = s.reshape(&[1, s.len()]);
+    flat(&[
+        &s,
+        &(&u * &values.square()).matmul(&vt),
+        &(&u * &values).matmul(&t(&u)),
+        &(&t(&vt) * &values).matmul(&vt),
+    ])
+}
+fn solve(x: &[Tensor]) -> Tensor {
+    x[0].solve(&x[1]).unwrap()
+}
+fn cholesky(x: &[Tensor]) -> Tensor {
+    x[0].cholesky(false).unwrap()
+}
+
+type Case = (&'static str, fn(&[Tensor]) -> Tensor);
+
+const CASES: &[Case] = &[
+    ("lu_square", lu),
+    ("lu_tall", lu),
+    ("lu_wide", lu),
+    ("lu_batch", lu),
+    ("lu_big", lu),
+    ("lu_big_tall", lu),
+    ("lu_big_wide", lu),
+    ("qr_square", qr),
+    ("qr_tall", qr),
+    ("qr_wide", qr),
+    ("qr_batch", qr),
+    ("qr_big", qr),
+    ("qr_big_tall", qr),
+    ("qr_big_wide", qr),
+    ("qr_full_wide", |x| {
+        let (q, r) = x[0].qr(false);
+        flat(&[&q, &r])
+    }),
+    ("cholesky_small", cholesky),
+    ("cholesky_batch", cholesky),
+    ("cholesky_big", cholesky),
+    ("cholesky_upper", |x| x[0].cholesky(true).unwrap()),
+    ("svd_square", svd),
+    ("svd_tall", svd),
+    ("svd_wide", svd),
+    ("svd_big", svd),
+    ("svd_batch", |x| x[0].svd().1),
+    ("svd_equal", |x| x[0].svd().1.exp().sum()),
+    ("solve", solve),
+    ("solve_vector", solve),
+    ("solve_vectors", solve),
+    ("solve_broadcast", solve),
+    ("solve_one_matrix", solve),
+    ("solve_big", solve),
+    ("det", |x| x[0].det()),
+    ("det_one", |x| x[0].det()),
+    ("det_big", |x| x[0].det()),
+    ("det_singular", |x| x[0].det()),
+    ("diagonal", |x| x[0].diagonal()),
+    ("diagonal_tall", |x| x[0].diagonal()),
+    ("trace", |x| x[0].trace()),
+    ("matvec", |x| x[0].matvec(&x[1])),
+    ("matvec_broadcast", |x| x[0].matvec(&x[1])),
+    ("outer", |x| x[0].outer(&x[1], -1)),
+    ("outer_axis", |x| x[0].outer(&x[1], 1)),
+    ("dot", |x| x[0].dot(&x[1])),
+    ("cross", |x| x[0].cross(&x[1], 1)),
+    ("norm_0", |x| x[0].vector_norm(0.0, &[1])),
+    ("norm_1", |x| x[0].vector_norm(1.0, &[1])),
+    ("norm_2", |x| x[0].vector_norm(2.0, &[0, 2])),
+    ("norm_3", |x| x[0].vector_norm(3.0, &[-1])),
+    ("norm_half", |x| x[0].vector_norm(0.5, &[-1])),
+    ("norm_inf", |x| x[0].vector_norm(f32::INFINITY, &[1, 2])),
+    ("norm_minus_inf", |x| {
+        x[0].vector_norm(f32::NEG_INFINITY, &[0])
+    }),
+    ("norm_2_zero", |x| x[0].vector_norm(2.0, &[1])),
+    ("normalize", |x| x[0].vector_normalize(2.0, 1, 1.0 / 1024.0)),
+    ("normalize_3", |x| {
+        x[0].vector_normalize(3.0, 0, 1.0 / 1024.0)
+    }),
+    ("normalize_eps", |x| x[0].vector_normalize(1.0, 1, 3.0)),
+    ("cosine_similarity", |x| {
+        x[0].cosine_similarity(&x[1], 1, 1e-8).unsqueeze(1)
+    }),
+];
+
+#[test]
+fn cases_and_gradients() {
+    for dev in devices() {
+        let fx = io::from_bytes(FIXTURES, &dev).unwrap();
+        for (dtype, tol) in [(DType::F32, 2e-5), (DType::F64, 1e-12)] {
+            if dtype == DType::F64 && !dev.computes(dtype) {
+                continue;
+            }
+            for (name, f) in CASES {
+                let get = |part: &str| fx.get(&format!("{name}.{part}")).map(|x| x.to_dtype(dtype));
+                let inputs = (0..).map_while(|i| get(&format!("x{i}")));
+                let xs: Vec<Tensor> = inputs.map(|x| x.requires_grad()).collect();
+                assert!(!xs.is_empty(), "no fixture for {name}");
+                let close = |what: &str, got: &Tensor, want: &Tensor| {
+                    assert_eq!(got.dtype(), dtype, "{name} {what}");
+                    let scale = want.to_vec_f64().iter().fold(1.0f64, |m, v| m.max(v.abs()));
+                    if let Err(e) = got.check_close(want, Tolerance::absolute(tol * scale)) {
+                        panic!("{name} {what} in {dtype:?} on {:?}: {e}", got.device());
+                    }
+                };
+                let y = f(&xs);
+                close("result", &y, &get("y").unwrap());
+                let grads = (&y * &get("w").unwrap()).sum().backward();
+                for (i, x) in xs.iter().enumerate() {
+                    let zeros = Tensor::zeros(x.shape(), &dev).to_dtype(dtype);
+                    let got = grads.get(x).unwrap_or(&zeros);
+                    close(
+                        &format!("gradient {i}"),
+                        got,
+                        &get(&format!("g{i}")).unwrap(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_fixture_is_tested() {
+    let fx = io::from_bytes(FIXTURES, &Device::cpu()).unwrap();
+    for name in fx.keys().filter_map(|k| k.strip_suffix(".x0")) {
+        assert!(
+            CASES.iter().any(|c| c.0 == name),
+            "fixture {name} is unused"
+        );
+    }
+}
+
+fn largest(x: &Tensor) -> f64 {
+    // NaN must not get lost in the maximum.
+    let v = x.to_vec_f64();
+    if v.iter().any(|v| v.is_nan()) {
+        f64::NAN
+    } else {
+        v.iter().fold(0.0, |m, v| m.max(v.abs()))
+    }
+}
+#[track_caller]
+fn small(what: &str, x: &Tensor, tol: f64) {
+    let e = largest(x);
+    assert!(e <= tol, "{what}: error {e:e} over {tol:e}");
+}
+fn eye_like(x: &Tensor, n: usize) -> Tensor {
+    Tensor::eye(n, x.device()).to_dtype(x.dtype())
+}
+fn random(shape: &[usize], seed: u64, dtype: DType) -> Tensor {
+    let mut rng = Rng::new(seed);
+    let len = shape.iter().product();
+    let v = (0..len)
+        .map(|_| rng.normal() as f64 + rng.normal() as f64 * 1e-8)
+        .collect();
+    Tensor::from_f64(v, shape, &Device::cpu()).to_dtype(dtype)
+}
+
+/// The definitions, at sizes that split several times and use several threads.
+#[test]
+fn factorizations_of_large_matrices() {
+    for (dtype, eps) in [(DType::F32, 1.2e-7), (DType::F64, 2.2e-16)] {
+        for (m, n) in [(150, 150), (201, 130), (90, 203), (300, 9), (9, 300)] {
+            let (a, k) = (random(&[m, n], 1, dtype), m.min(n));
+            let what = |f: &str| format!("{f} of {m} x {n} {dtype:?}");
+            // Values are about 1, so this is generous but far below any wrong digit.
+            let tol = eps * 60.0 * (m.max(n) as f64).sqrt();
+
+            let (p, l, u) = a.lu();
+            small(&what("lu"), &(&p.matmul(&l.matmul(&u)) - &a), tol * 4.0);
+            small(&what("above l"), &l.triu(1), 0.0);
+            small(&what("below u"), &u.tril(-1), 0.0);
+            assert_eq!(largest(&l), 1.0, "{}", what("pivots"));
+
+            for reduced in [true, false] {
+                let (q, r) = a.qr(reduced);
+                let width = if reduced { k } else { m };
+                assert_eq!((q.shape(), r.shape()), (&[m, width][..], &[width, n][..]));
+                small(&what("qr"), &(&q.matmul(&r) - &a), tol);
+                small(
+                    &what("q^T q"),
+                    &(&t(&q).matmul(&q) - &eye_like(&q, width)),
+                    tol,
+                );
+                small(&what("below r"), &r.tril(-1), 0.0);
+            }
+
+            let (u, s, vt) = a.svd();
+            assert_eq!(
+                (u.shape(), s.shape(), vt.shape()),
+                (&[m, k][..], &[k][..], &[k, n][..])
+            );
+            small(&what("svd"), &(&(&u * &s).matmul(&vt) - &a), tol);
+            small(&what("u^T u"), &(&t(&u).matmul(&u) - &eye_like(&u, k)), tol);
+            small(
+                &what("vt v"),
+                &(&vt.matmul(&t(&vt)) - &eye_like(&u, k)),
+                tol,
+            );
+            let s = s.to_vec_f64();
+            assert!(
+                s.windows(2).all(|w| w[0] >= w[1]) && s[k - 1] > 0.0,
+                "{}",
+                what("order")
+            );
+
+            let spd = &a.matmul(&t(&a)) + &eye_like(&a, m);
+            let l = spd.cholesky(false).unwrap();
+            small(
+                &what("cholesky"),
+                &(&l.matmul(&t(&l)) - &spd),
+                tol * n as f64,
+            );
+            let b = random(&[m, 5], 2, dtype);
+            let x = spd.solve(&b).unwrap();
+            small(&what("solve"), &(&spd.matmul(&x) - &b), tol * n as f64);
+        }
+    }
+}
+
+/// Matrices without full rank, with repeated or very different singular values, or none.
+#[test]
+fn singular_values_of_awkward_matrices() {
+    let dev = Device::cpu();
+    let f64s = |v: Vec<f64>, shape: &[usize]| Tensor::from_f64(v, shape, &dev);
+    let hilbert = |n: usize| {
+        f64s(
+            (0..n * n)
+                .map(|i| 1.0 / (i / n + i % n + 1) as f64)
+                .collect(),
+            &[n, n],
+        )
+    };
+    let thin = random(&[90, 3], 3, DType::F64);
+    let graded: Vec<f64> = (0..80).map(|i| 10f64.powi(-i / 4)).collect();
+    let cases = [
+        ("zeros", Tensor::zeros(&[5, 3], &dev).to_dtype(DType::F64)),
+        ("identity", Tensor::eye(100, &dev).to_dtype(DType::F64)),
+        ("ones", Tensor::ones(&[70, 90], &dev).to_dtype(DType::F64)),
+        ("rank 3", thin.matmul(&random(&[3, 80], 4, DType::F64))),
+        ("hilbert 12", hilbert(12)),
+        ("hilbert 100", hilbert(100)),
+        (
+            "graded",
+            &random(&[80, 80], 5, DType::F64) * &f64s(graded.clone(), &[80, 1]),
+        ),
+        (
+            "graded columns",
+            &random(&[80, 80], 5, DType::F64) * &f64s(graded, &[80]),
+        ),
+        ("huge", random(&[70, 70], 6, DType::F64).mul_f64(1e300)),
+        ("tiny", random(&[70, 70], 6, DType::F64).mul_f64(1e-300)),
+        ("one column", random(&[9, 1], 7, DType::F64)),
+        ("orthogonal", random(&[130, 130], 8, DType::F64).qr(true).0),
+        ("negative", f64s(vec![-2.0], &[1, 1])),
+    ];
+    for (name, a) in &cases {
+        let (u, s, vt) = a.svd();
+        let k = s.len();
+        let top = largest(a).max(f64::MIN_POSITIVE);
+        let back = (&u * &s).matmul(&vt);
+        small(name, &(&back - a).mul_f64(1.0 / top), 1e-13);
+        small(name, &(&t(&u).matmul(&u) - &eye_like(&u, k)), 1e-13);
+        small(name, &(&vt.matmul(&t(&vt)) - &eye_like(&u, k)), 1e-13);
+        let s = s.to_vec_f64();
+        assert!(
+            s.windows(2).all(|w| w[0] >= w[1]) && s.iter().all(|s| *s >= 0.0),
+            "{name}: {s:?}"
+        );
+    }
+    let nan = f64s(vec![1.0, f64::NAN, 2.0, 3.0], &[2, 2]);
+    assert!(nan.svd().1.to_vec_f64().iter().all(|v| v.is_nan()));
+    // The smallest one of a Hilbert matrix, from 50 digits: relative precision that a method working
+    // on a^T a would not reach.
+    let least = *hilbert(6).svd().1.to_vec_f64().last().unwrap();
+    assert!(
+        (least / 1.082_799_484_565_549_8e-7 - 1.0).abs() < 1e-8,
+        "{least:e}"
+    );
+}
+
+#[test]
+fn matrices_that_do_not_qualify_are_errors() {
+    for dev in devices() {
+        let a = |v: &[f32]| Tensor::from_vec(v.to_vec(), &[2, 2], &dev);
+        let singular = a(&[1.0, 2.0, 2.0, 4.0]);
+        let b = Tensor::ones(&[2], &dev);
+        for (what, r) in [
+            ("solve", singular.solve(&b)),
+            ("cholesky", singular.cholesky(false)),
+            ("cholesky", a(&[1.0, 2.0, 2.0, 1.0]).cholesky(true)),
+            ("cholesky", a(&[f32::NAN, 0.0, 0.0, 1.0]).cholesky(false)),
+        ] {
+            assert!(
+                matches!(&r, Err(Error::Numeric(m)) if m.contains(what)),
+                "{r:?}"
+            );
+        }
+        // One bad matrix among good ones, named by its number.
+        let eye = Tensor::eye(2, &dev);
+        let many = Tensor::stack(&[&eye, &eye, &singular], 0);
+        let e = many
+            .solve(&Tensor::ones(&[2, 1], &dev))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("matrix 2 "), "{e}");
+        assert_eq!(singular.det().item(), 0.0);
+        assert_eq!(many.det().to_vec(), [1.0, 1.0, 0.0]);
+    }
+}
+
+#[test]
+fn only_one_triangle_is_read() {
+    let dev = Device::cpu();
+    let lower = Tensor::from_vec(vec![4.0, f32::NAN, 2.0, 5.0], &[2, 2], &dev);
+    assert_eq!(
+        lower.cholesky(false).unwrap().to_vec(),
+        [2.0, 0.0, 1.0, 2.0]
+    );
+    assert_eq!(
+        t(&lower).cholesky(true).unwrap().to_vec(),
+        [2.0, 1.0, 0.0, 2.0]
+    );
+}
+
+#[test]
+fn empty_and_other_types() {
+    for dev in devices() {
+        let none = Tensor::zeros(&[2, 0, 0], &dev);
+        assert_eq!(none.det().to_vec(), [1.0, 1.0]);
+        assert_eq!(none.lu().0.shape(), [2, 0, 0]);
+        assert_eq!(none.svd().1.shape(), [2, 0]);
+        assert_eq!(
+            Tensor::zeros(&[0, 3, 3], &dev)
+                .cholesky(false)
+                .unwrap()
+                .shape(),
+            [0, 3, 3]
+        );
+        assert_eq!(
+            Tensor::zeros(&[3, 0], &dev).qr(false).0.to_vec(),
+            Tensor::eye(3, &dev).to_vec()
+        );
+
+        let a = Tensor::from_vec(vec![4.0, 2.0, 2.0, 5.0], &[2, 2], &dev);
+        for ty in [DType::F16, DType::BF16] {
+            let h = a.to_dtype(ty);
+            assert_eq!(h.cholesky(false).unwrap().dtype(), ty);
+            assert_eq!(h.det().dtype(), ty);
+            assert_eq!(h.det().item(), 16.0);
+            assert_eq!(h.solve(&h).unwrap().to_vec(), [1.0, 0.0, 0.0, 1.0]);
+        }
+        let i = Tensor::from_i32(vec![1, 2, 3, 4], &[2, 2], &dev);
+        assert!((i.det().item() + 2.0).abs() < 1e-6);
+        // Whole numbers that `f32` cannot hold.
+        let big = Tensor::from_i32(vec![16_777_217, 1, 0, 1], &[2, 2], &dev);
+        let v = Tensor::from_i32(vec![1, 2], &[2], &dev);
+        assert_eq!(big.matvec(&v).to_vec_i32(), [16_777_219, 2]);
+        assert_eq!(big.trace().to_vec_i32(), [16_777_218]);
+        assert_eq!(v.outer(&v, 0).to_vec_i32(), [1, 2, 2, 4]);
+        assert_eq!(big.vector_norm(1.0, &[1]).to_vec_i32(), [16_777_218, 1]);
+        assert_eq!(big.vector_norm(0.0, &[0]).to_vec_i32(), [1, 2]);
+    }
+}
+
+/// A product of 200 pivots leaves the range of the type halfway, and the determinant does not.
+#[test]
+fn determinants_do_not_overflow_on_the_way() {
+    let n = 200;
+    let v: Vec<f32> = (0..n * n)
+        .map(|i| match i / n == i % n {
+            true if i / n < n / 2 => 1e30,
+            true => 1e-30,
+            false => 0.0,
+        })
+        .collect();
+    let a = Tensor::from_vec(v, &[n, n], &Device::cpu());
+    let d = a.det().item();
+    assert!((d - 1.0).abs() < 1e-4, "{d}");
+    assert_eq!((&a * 2.0).det().item(), f32::INFINITY);
+}

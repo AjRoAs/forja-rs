@@ -89,4 +89,4 @@ codegen-units = 16
 opt-level = 1
 
 [workspace]
-members = ["crates/forja-data"]
+members = ["crates/forja-data", "crates/forja-vision"]

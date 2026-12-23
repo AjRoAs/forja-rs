@@ -119,7 +119,7 @@ fn zeroed(len: usize) -> Vec<f32> {
 }
 
 /// A result of `len` values of some 4-byte type, all of which `fill` writes.
-fn typed<T: Pod>(len: usize, fill: impl FnOnce(&mut [T])) -> Buf {
+pub(super) fn typed<T: Pod>(len: usize, fill: impl FnOnce(&mut [T])) -> Buf {
     let mut out = scratch(len);
     fill(bytemuck::cast_slice_mut(&mut out));
     buf(out)

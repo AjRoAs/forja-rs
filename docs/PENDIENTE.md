@@ -54,7 +54,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). La fase 2 está completa; de ONNX faltan las cadenas de texto, `ImageDecoder` y lo que exige 64 bits.
    - De `nn`, lo que queda sin camino rápido: la atención con máscara (relleno, ventana, `softcap`) siempre se compone, y `MultiHeadAttention` usa tres proyecciones separadas. Las capas recurrentes con otras activaciones o recorte no usan `lstm_cell`. No se ha medido la velocidad de las capas nuevas.
    - `adaptive_avg_pool` es un producto de matrices: un NaN se extiende a todo el eje, cosa que en PyTorch no pasa.
-7. **Velocidad de las operaciones de la fase 2** ([tiempos](COMPARATIVA.md#operaciones-de-la-fase-2-en-modelos-de-voz)). La convolución por canales, la normalización y la STFT ya tienen camino rápido en CPU. Quedan: el LSTM en GPU, 30 veces más lento que PyTorch porque cada paso lanza una docena de núcleos; GroupNorm, 6 a 9 veces; la STFT, `O(n²)` por trama, 4 veces; la convolución con grupos o dilatación, que copia sus ventanas, y `topk`, `sort` y los índices, que pasan por la CPU. Los núcleos de `normalize`, `depthwise` y `lstm_cell` solo existen en CPU.
+7. **Velocidad de las operaciones de la fase 2** ([tiempos](COMPARATIVA.md#operaciones-de-la-fase-2-en-modelos-de-voz)). La convolución por canales, la normalización y la STFT ya tienen camino rápido en CPU. Quedan: el LSTM en GPU, 30 veces más lento que PyTorch porque cada paso lanza una docena de núcleos; GroupNorm, 6 a 9 veces; la convolución con grupos o dilatación, que copia sus ventanas, y `topk`, `sort` y los índices, que pasan por la CPU. Los núcleos de `normalize`, `depthwise` y `lstm_cell` solo existen en CPU.
 8. **Entrenar a escala, lo que falta** (la fase 7 está hecha):
    - **Varias GPU sin pasar por la CPU.** `DataParallel` baja los gradientes a la CPU y los sube a la primera GPU en cada paso, y luego copia los pesos a las demás. Falta copiar entre GPU directamente (CUDA peer-to-peer, NCCL o RCCL, todos cargados en tiempo de ejecución) y solapar el intercambio con el paso siguiente. Con la RTX 5060 Ti y la Radeon 880M de esta máquina no compensa: MNIST pasa de 0,5 s por época en la NVIDIA sola a 2-3 s con las dos, porque la integrada es 7 veces más lenta; repartir 3 a 1 deja 2,0 s. Hace falta una máquina con dos GPU parecidas para medir la ganancia de verdad.
    - **Repartir el modelo** entre GPU (por capas o por tensores, y estados del optimizador repartidos al estilo ZeRO/FSDP) para modelos que no caben en una.
@@ -84,6 +84,17 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Errores de la GPU:** quedarse sin memoria hace `panic!`; no hay forma de capturarlo.
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.
    - **Imprimir un tensor** no muestra sus valores.
+
+## Álgebra lineal, señal y visión: lo que falta
+
+Tiempos en [COMPARATIVA.md](COMPARATIVA.md#transformadas-de-fourier).
+
+- **SVD de matrices grandes:** Jacobi va unas 40 veces por detrás de LAPACK desde 512x512, con un hilo. Haría falta pasar antes a bidiagonal.
+- **Factorizar en la GPU:** hoy se hace en la CPU. Ningún producto factoriza matrices todavía.
+- **Autovalores y mínimos cuadrados** (`eigh`, `lstsq`): no están. Burn tampoco los tiene.
+- **FFT en WebGL:** no tiene kernels; es un producto con matrices hasta 1024 y se hace en la CPU desde ahí.
+- **`grid_sample`**, y con él `Affine::warp`: en CPU va 16 veces por detrás de OpenCV con un hilo, y más con 20.
+- **`median_blur` en GPU:** guarda `size²` copias de la imagen.
 
 ## Datos: lo que falta en `forja-data`
 

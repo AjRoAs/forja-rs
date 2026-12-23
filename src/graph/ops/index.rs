@@ -1,7 +1,7 @@
 //! Selecting, writing, sorting and counting by index. Indices are read on the host.
 
 use super::*;
-use crate::ScatterReduce;
+use crate::{Nms, ScatterReduce};
 
 pub fn run(c: &Call) -> Out {
     let x = || c.t(0);
@@ -196,7 +196,7 @@ fn non_max_suppression(c: &Call) -> Out {
     let optional = |i: usize| c.opt(i).filter(|v| !v.t.is_empty());
     let most = optional(2).map_or(Ok(0), Val::int)?.max(0) as usize;
     let overlap = optional(3).map_or(Ok(0.0), Val::float)?;
-    let least = optional(4).map(Val::float).transpose()?;
+    let score = optional(4).map(Val::float).transpose()?;
     let &[batches, classes, count] = scores.shape() else {
         return Err(c.fail(format!("scores of shape {:?}", scores.shape())));
     };
@@ -215,36 +215,14 @@ fn non_max_suppression(c: &Call) -> Out {
             }
         })
         .collect();
-    let area = |b: &[f32; 4]| (b[2] - b[0]) * (b[3] - b[1]);
-    let too_close = |a: &[f32; 4], b: &[f32; 4]| {
-        let w = a[2].min(b[2]) - a[0].max(b[0]);
-        let h = a[3].min(b[3]) - a[1].max(b[1]);
-        if w <= 0.0 || h <= 0.0 {
-            return false;
-        }
-        let both = w * h;
-        both / (area(a) + area(b) - both) > overlap
-    };
     let scores = scores.to_vec();
+    let options = Nms { overlap, score, most };
     let mut chosen = Vec::new();
     for b in 0..batches {
         let boxes = &corners[b * count..(b + 1) * count];
         for k in 0..classes {
             let s = &scores[(b * classes + k) * count..][..count];
-            let mut order: Vec<usize> = (0..count)
-                .filter(|&i| least.is_none_or(|l| s[i] > l))
-                .collect();
-            // Stable: the first box wins a tie.
-            order.sort_by(|&i, &j| s[j].total_cmp(&s[i]));
-            let mut kept: Vec<usize> = Vec::new();
-            for i in order {
-                if kept.len() == most {
-                    break;
-                }
-                if !kept.iter().any(|&j| too_close(&boxes[i], &boxes[j])) {
-                    kept.push(i);
-                }
-            }
+            let kept = options.choose(boxes, s);
             chosen.extend(kept.iter().flat_map(|&i| [b as i64, k as i64, i as i64]));
         }
     }

@@ -244,7 +244,7 @@ impl Tensor {
     }
 
     /// `y`, which has the type of `self`, as a result of `inputs`.
-    fn recorded(
+    pub(super) fn recorded(
         &self,
         y: &Tensor,
         inputs: &[&Tensor],

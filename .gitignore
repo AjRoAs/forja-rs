@@ -3,5 +3,6 @@
 *.safetensors
 !/tests/data/*.safetensors
 !/tests/data/pt/*.safetensors
+!/crates/*/tests/data/*.safetensors
 *.gguf
 !tests/data/*.gguf

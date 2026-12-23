@@ -16,6 +16,7 @@ mod cpu_packed;
 #[cfg(any(feature = "native", feature = "npu"))]
 mod dynlib;
 pub(crate) mod elements;
+pub(crate) mod fft;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "native")]
@@ -28,6 +29,7 @@ pub mod offload;
 pub mod openvino;
 #[cfg(feature = "npu")]
 pub mod qnn;
+pub(crate) mod simd;
 mod threads;
 #[cfg(all(feature = "webgl", target_arch = "wasm32", not(target_feature = "atomics")))]
 pub mod webgl;
