@@ -90,3 +90,23 @@ fn registered_operations_are_found_by_name() {
         assert!((a - b).abs() < 1e-6);
     }
 }
+
+/// A whole shader whose workgroups reverse the rows of a matrix together.
+#[test]
+fn whole_shaders_run_on_the_gpu() {
+    for (id, dev) in devices() {
+        let x = Tensor::from_vec((0..600).map(|i| i as f32).collect(), &[30, 20], &dev);
+        let source = || {
+            "@compute @workgroup_size(20)\nfn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) t: u32) {\n\
+             o[g.x * p[0] + p[0] - 1u - t] = a[g.x * p[0] + t];\n}"
+                .to_string()
+        };
+        let shader = custom::Shader { name: "reverse_rows", output: "f32", inputs: &["f32"], source: &source };
+        let y = Tensor::dispatch(&shader, &[&x], &[20], [30, 1, 1], &[30, 20], DType::F32);
+        assert_eq!(y.is_some(), id.starts_with("gpu"), "{id}");
+        if let Some(y) = y {
+            let want: Vec<f32> = (0..600).map(|i| (i / 20 * 20 + 19 - i % 20) as f32).collect();
+            assert_eq!(y.to_vec(), want, "{id}");
+        }
+    }
+}

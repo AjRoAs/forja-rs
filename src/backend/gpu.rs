@@ -18,6 +18,8 @@ const MAX_IN_FLIGHT: usize = 8;
 /// Idle bytes kept for reuse.
 const POOL_BYTES: u64 = 512 << 20;
 const PARAM_CACHE: usize = 4096;
+/// Largest buffer for reading results back that is kept between reads.
+const STAGING_BYTES: u64 = 16 << 20;
 
 #[derive(Default)]
 struct Pool {
@@ -66,6 +68,7 @@ pub struct Gpu {
     max_bytes: u64,
     pool: Arc<Mutex<Pool>>,
     state: Mutex<State>,
+    staging: Mutex<Option<wgpu::Buffer>>,
 }
 
 pub(crate) fn adapters() -> Vec<wgpu::Adapter> {
@@ -164,6 +167,7 @@ impl Gpu {
             max_bytes,
             pool: Default::default(),
             state: Default::default(),
+            staging: Default::default(),
         })
     }
 
@@ -499,11 +503,15 @@ impl Backend for Gpu {
             return Vec::new();
         }
         let bytes = words as u64 * 4;
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        // Mapping memory for the first time costs more than a small copy.
+        let kept = self.staging.lock().unwrap().take();
+        let staging = kept.filter(|b| b.size() >= bytes).unwrap_or_else(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: size_class(bytes).min(self.max_bytes / 4 * 4),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
         {
             let mut st = self.state.lock().unwrap();
@@ -511,17 +519,23 @@ impl Backend for Gpu {
             st.in_flight.clear();
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        staging.map_async(wgpu::MapMode::Read, .., move |r| {
+        staging.map_async(wgpu::MapMode::Read, ..bytes, move |r| {
             let _ = tx.send(r);
         });
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("GPU device lost");
         rx.recv().unwrap().expect("GPU readback failed");
-        let view = staging.get_mapped_range(..).expect("GPU readback failed");
         // The mapping has no alignment guarantee, so copy bytes.
         let mut out = vec![0u32; words];
-        bytemuck::cast_slice_mut::<u32, u8>(&mut out).copy_from_slice(&view);
+        {
+            let view = staging.get_mapped_range(..bytes).expect("GPU readback failed");
+            bytemuck::cast_slice_mut::<u32, u8>(&mut out).copy_from_slice(&view);
+        }
+        staging.unmap();
+        if staging.size() <= STAGING_BYTES {
+            *self.staging.lock().unwrap() = Some(staging);
+        }
         out
     }
 

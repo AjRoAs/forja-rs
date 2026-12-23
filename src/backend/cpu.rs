@@ -7,6 +7,7 @@ use half::{bf16, f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Below this many elements threads cost more than they save.
 const PAR: usize = 32 * 1024;
@@ -32,8 +33,19 @@ static POOL: Mutex<Pool> = Mutex::new(Pool {
     free: BTreeMap::new(),
 });
 const POOL_MIN: usize = 32 * 1024;
-/// 512 MiB. Past it everything is released, so sizes that are no longer used do not pile up.
-const POOL_MAX: usize = 1 << 27;
+/// In values; 512 MiB unless [`set_cpu_cache`] says otherwise. Past it everything is released, so
+/// sizes that are no longer used do not pile up.
+static POOL_MAX: AtomicUsize = AtomicUsize::new(1 << 27);
+
+/// Limits the memory that the CPU device keeps for reuse after its tensors are freed. For programs
+/// whose allocator already does that.
+pub fn set_cpu_cache(bytes: usize) {
+    POOL_MAX.store(bytes / 4, Ordering::Relaxed);
+    if let Ok(mut pool) = POOL.lock() {
+        pool.free.clear();
+        pool.values = 0;
+    }
+}
 
 impl Drop for Data {
     fn drop(&mut self) {
@@ -42,9 +54,13 @@ impl Drop for Data {
             return;
         }
         let Ok(mut pool) = POOL.lock() else { return };
-        if pool.values + v.len() > POOL_MAX {
+        let max = POOL_MAX.load(Ordering::Relaxed);
+        if pool.values + v.len() > max {
             pool.free.clear();
             pool.values = 0;
+        }
+        if v.len() > max {
+            return;
         }
         pool.values += v.len();
         pool.free.entry(v.len()).or_default().push(v);
