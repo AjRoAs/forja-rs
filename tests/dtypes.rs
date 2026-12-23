@@ -10,7 +10,7 @@ use half::{bf16, f16};
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 const FIXTURES: &[u8] = include_bytes!("data/ggml.safetensors");
-const PACKED: [(&str, DType); 17] = [
+const PACKED: [(&str, DType); 24] = [
     ("q8_0", DType::Q8_0),
     ("q4_0", DType::Q4_0),
     ("q4_1", DType::Q4_1),
@@ -26,6 +26,13 @@ const PACKED: [(&str, DType); 17] = [
     ("mxfp4", DType::MXFP4),
     ("tq1_0", DType::TQ1_0),
     ("tq2_0", DType::TQ2_0),
+    ("iq1_s", DType::IQ1_S),
+    ("iq1_m", DType::IQ1_M),
+    ("iq2_xxs", DType::IQ2_XXS),
+    ("iq2_xs", DType::IQ2_XS),
+    ("iq2_s", DType::IQ2_S),
+    ("iq3_xxs", DType::IQ3_XXS),
+    ("iq3_s", DType::IQ3_S),
     ("f16", DType::F16),
     ("bf16", DType::BF16),
 ];
@@ -34,6 +41,15 @@ const PACKED: [(&str, DType); 17] = [
 fn test_devices() -> Option<String> {
     let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));
     std::env::var("FORJA_TEST_DEVICES").ok().or(fixed.map(String::from))
+}
+
+/// `t` in this type, with an importance matrix of ones where the format needs one.
+fn pack(t: &Tensor, dtype: DType) -> Tensor {
+    if dtype.needs_importance() {
+        t.quantize(dtype, Some(&vec![1.0; *t.shape().last().unwrap()]))
+    } else {
+        t.to_dtype(dtype)
+    }
 }
 
 fn devices() -> Vec<Device> {
@@ -59,12 +75,13 @@ fn on_host(dev: &Device) -> bool {
     *dev == Device::cpu() || dev.name().contains("matrix products")
 }
 
-/// How much more the products of a format may lose than those of 4 bits or more: with 2-bit and
-/// ternary weights, rounding the activations to 8 bits moves ggml's own product up to 1.1 % away
+/// How much more the products of a format may lose than those of 4 bits or more: with 2-bit,
+/// ternary and grid weights, rounding the activations to 8 bits moves ggml's own product up to 1.1 % away
 /// from the exact one.
 fn loose(dtype: DType) -> f32 {
     match dtype {
         DType::Q2K | DType::TQ1_0 | DType::TQ2_0 => 1.5,
+        _ if dtype.is_grid() => 1.5,
         _ => 1.0,
     }
 }
@@ -84,18 +101,50 @@ fn quantized_formats_match_ggml() {
     let cpu = Device::cpu();
     let fx = io::from_bytes(FIXTURES, &cpu).unwrap();
     let (w, x) = (&fx["w"], &fx["x"]);
+    let importance = [&fx["importance"], &fx["edge_importance"]].map(Tensor::to_vec);
+    let mut misplaced = 0;
     for (name, dtype) in PACKED {
+        let encode = |t: &Tensor, importance: &[f32]| {
+            if dtype.is_grid() {
+                t.quantize(dtype, Some(importance)).to_bytes()
+            } else {
+                t.to_dtype(dtype).to_bytes()
+            }
+        };
         let bytes = fx[&format!("{name}.bytes")].to_bytes();
         let values = fx[&format!("{name}.values")].to_vec();
         let product = fx[&format!("{name}.product")].to_vec();
-        assert_eq!(w.to_dtype(dtype).to_bytes(), bytes, "{name} encoding");
-        let edge = fx[&format!("{name}.edge")].to_bytes();
-        let ours = fx["edge"].to_dtype(dtype).to_bytes();
+        assert_eq!(encode(w, &importance[0]), bytes, "{name} encoding");
         let (elements, size) = dtype.block();
-        assert_eq!(ours.len(), edge.len());
-        for (i, (a, b)) in ours.chunks(size).zip(edge.chunks(size)).enumerate() {
-            let row = i * elements / w.shape()[1];
-            assert_eq!(a, b, "{name} encoding of block {i}, in edge case {row}");
+        let mut same = |values: &Tensor, ours: Vec<u8>, ggml: Vec<u8>, case: &str| {
+            assert_eq!(ours.len(), ggml.len());
+            let x = values.to_vec();
+            let blocks = ours.chunks(size).zip(ggml.chunks(size));
+            for (i, ((a, b), x)) in blocks.zip(x.chunks(elements)).enumerate() {
+                if dtype == DType::IQ3_S && zeros_before_the_end(x) {
+                    misplaced += 1;
+                    let lost = |bytes: &[u8]| {
+                        let t = Tensor::from_bytes(bytes, &[elements], dtype, &cpu).to_vec();
+                        t.iter().zip(x).map(|(t, x)| (t - x).powi(2)).sum::<f32>()
+                    };
+                    assert!(lost(a) < lost(b), "{} and {}", lost(a), lost(b));
+                    continue;
+                }
+                assert_eq!(a, b, "{name} encoding of block {i}, {case}");
+            }
+        };
+        let edge = &fx["edge"];
+        let ggml = |case: &str| fx[&format!("{name}.{case}")].to_bytes();
+        same(
+            edge,
+            encode(edge, &importance[1]),
+            ggml("edge"),
+            "edge cases",
+        );
+        if dtype.is_grid() && !dtype.needs_importance() {
+            let all = Tensor::cat(&[w, edge], 0);
+            let ours = all.to_dtype(dtype).to_bytes();
+            same(&all, ours, ggml("plain"), "without importances");
         }
         // Up to 8 activation rows take another path on the CPU than more.
         let exact = |x: &Tensor| {
@@ -136,6 +185,85 @@ fn quantized_formats_match_ggml() {
             }
         }
     }
+    assert_eq!(misplaced, 2, "one block, with and without importances");
+}
+
+/// Whether 32 zeros come before other values in a block. ggml then writes what follows in the wrong
+/// place in `IQ3_S`, which loses the values, and forja does not do the same.
+fn zeros_before_the_end(block: &[f32]) -> bool {
+    let zero = |run: &[f32]| run.iter().all(|&v| v == 0.0);
+    let runs = block.chunks(32).map(zero);
+    runs.skip_while(|zero| !zero).any(|zero| !zero)
+}
+
+/// Every point of every grid, every pattern of signs and every scale, which random weights would
+/// not reach: blocks of random bytes, read by the CPU and by the other devices.
+#[test]
+fn grid_blocks_of_any_bytes_read_the_same_everywhere() {
+    let mut rng = Rng::new(27);
+    for (_, dtype) in PACKED.into_iter().filter(|(_, t)| t.is_grid()) {
+        let (elements, size) = dtype.block();
+        let blocks = 600;
+        let mut bytes: Vec<u8> = (0..blocks * size).map(|_| rng.next_u64() as u8).collect();
+        for b in bytes.chunks_mut(size) {
+            // A scale of moderate size, not NaN: 2^-3 to 2^4.
+            if dtype == DType::IQ1_M {
+                b[55] = b[55] & 0x0f | 0x30;
+            } else {
+                b[1] = b[1] & 0x8f | 0x30;
+            }
+        }
+        let shape = [blocks / 4, 4 * elements];
+        let on_cpu = Tensor::from_bytes(&bytes, &shape, dtype, &Device::cpu());
+        let want = on_cpu.to_vec();
+        let x = Tensor::randn(&[3, shape[1]], &mut rng, &Device::cpu());
+        let wide = Tensor::from_vec(want.clone(), &shape, &Device::cpu());
+        let product = x.matmul_t(&wide).to_vec();
+        for dev in devices() {
+            let t = on_cpu.to_device(&dev);
+            assert_eq!(t.to_vec(), want, "{dtype:?} on {dev:?}");
+            let e = error(&x.to_device(&dev).matmul_t(&t), &product);
+            let limit = if on_host(&dev) { 2e-2 } else { 2e-6 };
+            assert!(e < limit, "{dtype:?} on {dev:?}: error {e:e}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))] // A panic ends the program there.
+#[test]
+fn importance_matrices_are_checked() {
+    let w = Tensor::randn(&[2, 256], &mut Rng::new(28), &Device::cpu());
+    let message = |f: &dyn Fn() -> Tensor| -> String {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+        match panic.downcast::<String>() {
+            Ok(text) => *text,
+            Err(panic) => panic.downcast_ref::<&str>().unwrap().to_string(),
+        }
+    };
+    let ones = [1.0f32; 256];
+    for dtype in DType::ALL.into_iter().filter(|t| t.needs_importance()) {
+        let text = message(&|| w.to_dtype(dtype));
+        assert!(text.contains("needs an importance matrix"), "{text}");
+    }
+    let text = message(&|| w.quantize(DType::IQ2_S, Some(&ones[..255])));
+    assert!(text.contains("a value per element"), "{text}");
+    let text = message(&|| w.quantize(DType::IQ2_S, Some(&[f32::NAN; 256])));
+    assert!(text.contains("finite"), "{text}");
+    let text = message(&|| w.quantize(DType::Q4K, Some(&ones)));
+    assert!(text.contains("does not use importance"), "{text}");
+    let text = message(&|| (&w / 0.0).quantize(DType::IQ3_S, None));
+    assert!(text.contains("NaN or infinity"), "{text}");
+
+    // Elements that matter more lose less.
+    let param = Param::new(&w);
+    let uneven: Vec<f32> = (0..256)
+        .map(|i| if i % 2 == 0 { 100.0 } else { 1.0 })
+        .collect();
+    param.quantize(DType::IQ2_XXS, Some(&uneven));
+    assert_eq!(param.get().dtype(), DType::IQ2_XXS);
+    let lost = (&param.get().to_dtype(DType::F32) - &w).square().to_vec();
+    let half = |odd: usize| lost.iter().skip(odd).step_by(2).sum::<f32>();
+    assert!(half(0) < 0.8 * half(1), "{} and {}", half(0), half(1));
 }
 
 /// Sizes that need several groups, tasks and tiles, and half-precision rows of odd length.
@@ -150,7 +278,7 @@ fn products_with_packed_weights_agree_with_wide_ones() {
             32 => 1312,
             _ => 777,
         };
-        let w = Tensor::randn(&[131, k], &mut rng, &cpu).to_dtype(dtype);
+        let w = pack(&Tensor::randn(&[131, k], &mut rng, &cpu), dtype);
         let wide = w.to_dtype(DType::F32);
         for m in [1, 2, 6, 40, 150] {
             let x = Tensor::randn(&[m, k], &mut rng, &cpu);

@@ -34,8 +34,8 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Autograd | ✅ | ✅ | ✅ |
 | Segundas derivadas | ❌ | ✅ | No comprobado |
 | Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32` | ✅ | ✅ |
-| Cuantización | 🟡 pesos en 15 formatos de GGUF (todos menos los IQ de rejilla), solo inferencia | ✅ | ✅ |
 | Pesos GPTQ, AWQ, bitsandbytes, NVFP4 y MX | ✅ lee los de Hugging Face; no calibra GPTQ ni AWQ | ✅ con una biblioteca por formato | No comprobado |
+| Cuantización | 🟡 pesos en 22 formatos cuantizados de GGUF, solo inferencia; matriz de importancia solo en los IQ de rejilla | ✅ | ✅ |
 | Compilación o fusión de operaciones | ❌ | ✅ | ✅ |
 | Varias GPU | 🟡 paralelismo de datos, también entre GPU de distinto tipo; el intercambio pasa por la CPU y el modelo no se reparte | ✅ | ✅ |
 | Reanudar un entrenamiento | ✅ modelo, optimizador y generador en un archivo; reanudado da los mismos pesos, bit a bit | ✅ | ✅ |
@@ -45,7 +45,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | LoRA | ✅ en `Linear`, también sobre pesos cuantizados (QLoRA) | ✅ con PEFT | No comprobado |
 | Importar ONNX | 🟡 ejecuta los tests de operadores; sin lector de modelos | ❌ solo exporta | ✅ |
 | safetensors | ✅ | ✅ con su librería | ✅ |
-| GGUF | ✅ lee y escribe; ❌ los `IQ` de 1 a 3 bits | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |
+| GGUF | ✅ lee y escribe | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |
 | Cargar `.pt` | ❌ | ✅ | ✅ |
 | Carga de datos y métricas | ❌ | ✅ | ✅ |
 
@@ -215,8 +215,20 @@ Los formatos de 2 y 3 bits, los de tabla y los ternarios se midieron con otros p
 | `TQ1_0` | 3,4 | 0,15 / **0,67 / 5,5** | **0,11** / 1,45 / 23,9 | 0,07 / 0,46 / 0,85 |
 | `TQ2_0` | 4,1 | 0,08 / 0,58 / **5,7** | **0,06 / 0,55** / 11,2 | 0,06 / 0,46 / 0,85 |
 
-- **forja gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. De los nuevos, en todos desde 16 filas salvo `Q3_K` con 256 y `TQ2_0` con 16, y con una fila en `Q2_K` e `IQ4_XS`. ggml gana con una fila en `Q3_K`, los de tabla y los ternarios. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
-- **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0. En CPU, los productos también redondean las activaciones a 8 bits, con la escala de los bloques de 32 en `f16` como ggml: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml), y el resultado coincide con el de ggml hasta 1e-6 en todos los formatos (antes de redondear esa escala a `f16`, hasta 1,5e-3 en los de bloques de 32). En GPU no se redondean.
+Los formatos de rejilla, con una matriz de importancia de unos: forja y ggml alternados, mejor de tres rondas, con carga 5-20. La última columna es lo que tarda en cuantizar la capa con 20 hilos.
+
+| Pesos | MiB | forja CPU | ggml CPU | forja CUDA | Cuantizar, forja / ggml (s) |
+|---|---|---|---|---|---|
+| `IQ1_S` | 3,1 | 0,28 / **0,72 / 4,4** | **0,24** / 1,09 / 5,9 | 0,06 / 0,46 / 0,85 | **0,25** / 0,32 |
+| `IQ1_M` | 3,5 | 0,34 / **0,90** / 6,4 | **0,22** / 1,17 / 6,4 | 0,07 / 0,46 / 0,85 | **0,31** / 0,36 |
+| `IQ2_XXS` | 4,1 | 0,26 / **0,72 / 5,0** | **0,20** / 0,76 / 5,3 | 0,06 / 0,46 / 0,85 | 0,41 / **0,37** |
+| `IQ2_XS` | 4,6 | 0,25 / 0,82 / 5,5 | **0,22** / 0,83 / 5,5 | 0,06 / 0,46 / 0,85 | 0,68 / **0,46** |
+| `IQ2_S` | 5,1 | 0,18 / 0,74 / **5,3** | 0,19 / 0,72 / 5,8 | 0,06 / 0,47 / 0,86 | 0,25 / 0,25 |
+| `IQ3_XXS` | 6,1 | 0,27 / **0,72 / 4,2** | 0,26 / 0,94 / 5,4 | 0,07 / 0,47 / 0,86 | **0,45** / 0,95 |
+| `IQ3_S` | 6,9 | **0,27 / 0,71 / 4,2** | 0,30 / 0,88 / 5,4 | 0,07 / 0,47 / 0,86 | **0,32** / 0,64 |
+
+- **forja gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. De los nuevos, en todos desde 16 filas salvo `Q3_K` con 256 y `TQ2_0` con 16, y con una fila en `Q2_K` e `IQ4_XS`. ggml gana con una fila en `Q3_K`, los de tabla y los ternarios. En los de rejilla ggml gana con una fila (hasta 1,5 veces, en `IQ1_M`) salvo en los tres últimos, donde forja empata o gana, y con más filas forja gana o empata. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
+- **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0; la única excepción es [un error de ggml en `IQ3_S`](BACKENDS.md#formatos-de-rejilla) que forja no copia. En CPU, los productos también redondean las activaciones a 8 bits, con la escala de los bloques de 32 en `f16` como ggml: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml), y el resultado coincide con el de ggml hasta 1e-6 en todos los formatos (antes de redondear esa escala a `f16`, hasta 1,5e-3 en los de bloques de 32). En GPU no se redondean.
 - **CUDA** no se ha comparado con ggml. Desde 9 filas cuantizadas (17 en `f16` y `bf16`) pasa los pesos a `f32` en una copia temporal de hasta 256 MiB.
 
 ### Pesos en bloques de fuera de GGUF

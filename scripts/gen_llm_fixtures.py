@@ -84,13 +84,14 @@ writer.add_array("v.strings", ["a", "", "ñandú"])
 writer.add_array("v.ints", [1, -2, 3])
 
 # Quantized and half types: bytes from ggml, values from ggml's get_rows.
-# iq3_s is a type forja does not have: reading it must fail.
 TYPES = dict(q8_0=8, q4_0=2, q4_1=3, q5_0=6, q5_1=7, q2_k=10, q3_k=11, q4_k=12, q5_k=13, q6_k=14, iq4_nl=20,
-             iq4_xs=23, tq1_0=34, tq2_0=35, mxfp4=39, f16=1, bf16=30, iq3_s=21)
+             iq4_xs=23, tq1_0=34, tq2_0=35, mxfp4=39, f16=1, bf16=30, iq1_s=19, iq1_m=29, iq2_xxs=16, iq2_xs=17, iq2_s=22,
+             iq3_xxs=18, iq3_s=21)
+ones = np.ones(WIDTH, np.float32)  # an importance matrix, which some of the IQ types need
 for name, kind in TYPES.items():
     ctx = init(Init(16 << 20, None, False))
     t, rows = new_2d(ctx, kind, WIDTH, ROWS), new_1d(ctx, I32, ROWS)
-    quantize(kind, w.ctypes.data, data(t), 0, ROWS, WIDTH, None)
+    quantize(kind, w.ctypes.data, data(t), 0, ROWS, WIDTH, ones.ctypes.data if name[:3] in ("iq1", "iq2", "iq3") else None)
     C.memmove(data(rows), np.arange(ROWS, dtype=np.int32).ctypes.data, 4 * ROWS)
     values = get_rows(ctx, t, rows)
     run(ctx, values)
@@ -98,6 +99,8 @@ for name, kind in TYPES.items():
     writer.add_tensor(name, raw.reshape(ROWS, -1), raw_dtype=gguf.GGMLQuantizationType(kind))
     out[f"{name}.values"] = array(values, (ROWS, WIDTH))
     free(ctx)
+# A type forja does not have: reading it must fail. Blocks of 256 take 292 bytes.
+writer.add_tensor("q8_k", np.zeros((ROWS, WIDTH // 256 * 292), np.uint8), raw_dtype=gguf.GGMLQuantizationType.Q8_K)
 
 # Plain types, with a rank-3 tensor to check the order of axes.
 plain = {

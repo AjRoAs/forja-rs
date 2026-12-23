@@ -12,7 +12,7 @@ mod parity;
 #[path = "../custom_kernel/swish.rs"]
 mod swish;
 
-const FORMATS: [(&str, DType); 17] = [
+const FORMATS: [(&str, DType); 24] = [
     ("q8_0", DType::Q8_0),
     ("q4_0", DType::Q4_0),
     ("q4_1", DType::Q4_1),
@@ -28,6 +28,13 @@ const FORMATS: [(&str, DType); 17] = [
     ("mxfp4", DType::MXFP4),
     ("tq1_0", DType::TQ1_0),
     ("tq2_0", DType::TQ2_0),
+    ("iq1_s", DType::IQ1_S),
+    ("iq1_m", DType::IQ1_M),
+    ("iq2_xxs", DType::IQ2_XXS),
+    ("iq2_xs", DType::IQ2_XS),
+    ("iq2_s", DType::IQ2_S),
+    ("iq3_xxs", DType::IQ3_XXS),
+    ("iq3_s", DType::IQ3_S),
     ("f16", DType::F16),
     ("bf16", DType::BF16),
 ];

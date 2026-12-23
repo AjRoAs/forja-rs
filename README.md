@@ -40,15 +40,15 @@ opt.step(&loss.backward());
 ## Qué incluye
 
 - **Tensores:** densos, con broadcasting.
-- **Tipos:** `f32`, `f16`, `bf16`, `f64`, los cuatro `float8` de ONNX (E4M3FN y E5M2 con sus variantes FNUZ), `float4` E2M1, enteros con y sin signo de 2, 4, 8, 16, 32 y 64 bits, `bool` y los cuantizados de GGUF `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `TQ1_0` y `TQ2_0`, byte a byte iguales a los de ggml. `layer.weight.convert(DType::Q4K)` cuantiza una capa.
 - **Pesos cuantizados de Hugging Face:** `nn::QuantLinear::load` lee una capa GPTQ (2, 4 y 8 bits), AWQ, bitsandbytes (`NF4` y `FP4`), NVFP4, MXFP8 o MXFP6 por el nombre de sus tensores. `BlockWeight::quantize` crea pesos MX, NVFP4, `NF4` y `FP4`. [Cómo funcionan](docs/BACKENDS.md#pesos-en-bloques-de-fuera-de-gguf).
 - **Cuantización de ONNX:** `quantize_linear` y `dequantize_linear`, por tensor, por eje y por bloques.
+- **Tipos:** `f32`, `f16`, `bf16`, `f64`, los cuatro `float8` de ONNX (E4M3FN y E5M2 con sus variantes FNUZ), `float4` E2M1, enteros con y sin signo de 2, 4, 8, 16, 32 y 64 bits, `bool` y los cuantizados de GGUF `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `TQ1_0`, `TQ2_0`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS` e `IQ3_S`, byte a byte iguales a los de ggml ([una excepción](docs/BACKENDS.md#formatos-de-rejilla)). `layer.weight.convert(DType::Q4K)` cuantiza una capa, y `layer.weight.quantize(DType::IQ2_XXS, Some(&importancia))` usa una matriz de importancia.
 - **Capas:** `Linear`, `Conv2d`, `LayerNorm`, `Embedding`, `SelfAttention`, `TransformerBlock`, dropout y max-pooling.
 - **Para modelos de lenguaje:** `nn::attention` con GQA y máscara causal alineada para caché, `nn::Rope` (ángulos como los de ggml, con escalado lineal y `freq_factors`) y `nn::KvCache` (`f32` o `f16`). El modelo, el tokenizador y el muestreo están en el crate aparte [forja-llm](../forja-llm).
 - **Optimizadores:** `Sgd` con momento y `AdamW`, con recorte de gradientes (`clip_grad_norm`, `clip_grad_value`) y planificadores (`Schedule`: escalones, exponencial, coseno, lineal, calentamiento + coseno), con las fórmulas de PyTorch.
 - **Entrenar a escala:** `io::save_checkpoint` y `io::load_checkpoint` guardan modelo, optimizador y lo que pida el bucle (paso, `Rng::state`): el entrenamiento reanudado da los mismos pesos, bit a bit. `Tensor::checkpoint` recalcula activaciones en vez de guardarlas. `linear.add_lora(rango, alpha, rng)` añade un adaptador LoRA como el de PEFT, también sobre pesos cuantizados, y `merge_lora` lo funde. `parallel::DataParallel` entrena en varios dispositivos a la vez, aunque sean de distinto tipo.
 - **Pesos:** safetensors, con nombres y formas de PyTorch para las capas básicas. Cada tensor conserva su tipo. El formato no admite los bloques GGUF ni los enteros de 2 y 4 bits. `F4E2M1` requiere un número par de elementos.
-- **GGUF:** `io::gguf::Gguf::open` lee los metadatos y luego cada tensor cuando se pide, en su tipo. `io::gguf::save` escribe archivos que llama.cpp carga. Los `IQ` de 1 a 3 bits dan error al leerlos.
+- **GGUF:** `io::gguf::Gguf::open` lee los metadatos y luego cada tensor cuando se pide, en su tipo. `io::gguf::save` escribe archivos que llama.cpp carga.
 
 ## Límites
 

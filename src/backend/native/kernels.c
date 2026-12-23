@@ -517,6 +517,15 @@ KERNEL fold(GLOBAL float* o, GLOBAL const float* a, Params p) {
 #define T_MXFP4 15
 #define T_TQ1_0 16
 #define T_TQ2_0 17
+#define T_IQ1_S 18
+#define T_IQ1_M 19
+#define T_IQ2_XXS 20
+#define T_IQ2_XS 21
+#define T_IQ2_S 22
+#define T_IQ3_XXS 23
+#define T_IQ3_S 24
+// Whether the codes come from a grid.
+#define GRID(T) ((T) >= T_IQ1_S)
 
 // Subnormals go through integers, because some OpenCL devices flush them.
 FN float f16_to_f32(idx h) {
@@ -561,12 +570,14 @@ FN idx fifth_bits(idx h) { return ((h & 1) | (h & 2) << 7 | (h & 4) << 14 | (h &
 #define WORDS(T) ((T) == T_Q8_0 ? 17 : (T) == T_Q4_0 ? 9 : (T) == T_Q4_1 ? 10 : (T) == T_Q5_0 ? 11 \
     : (T) == T_Q5_1 ? 12 : (T) == T_Q4_K ? 72 : (T) == T_Q5_K ? 88 : (T) == T_Q6_K ? 105 \
     : (T) == T_Q2_K ? 42 : (T) == T_Q3_K ? 55 : (T) == T_IQ4_NL ? 9 : (T) == T_IQ4_XS ? 68 \
-    : (T) == T_MXFP4 ? 17 : (T) == T_TQ1_0 ? 27 : 33)
+    : (T) == T_MXFP4 ? 17 : (T) == T_TQ1_0 ? 27 : (T) == T_IQ1_S ? 25 : (T) == T_IQ1_M ? 28 \
+    : (T) == T_IQ2_XS ? 37 : (T) == T_IQ2_S ? 41 : (T) == T_IQ3_XXS ? 49 : (T) == T_IQ3_S ? 55 : 33)
 #define ZERO(T) ((T) == T_Q8_0 ? 128 : (T) == T_Q4_0 ? 8 : (T) == T_Q5_0 ? 16 : (T) == T_Q6_K ? 32 \
     : (T) == T_Q3_K ? 4 : (T) == T_IQ4_NL || (T) == T_IQ4_XS ? 128 : (T) == T_MXFP4 ? 12 \
-    : (T) == T_TQ1_0 || (T) == T_TQ2_0 ? 1 : 0)
+    : (T) == T_TQ1_0 || (T) == T_TQ2_0 ? 1 : (T) == T_IQ1_S || (T) == T_IQ1_M ? 9 : GRID(T) ? 64 : 0)
 // Whether runs have a scale per 16 elements.
-#define SIXTEEN(T) ((T) == T_Q6_K || (T) == T_Q2_K || (T) == T_Q3_K)
+#define SIXTEEN(T) ((T) == T_Q6_K || (T) == T_Q2_K || (T) == T_Q3_K || (T) == T_IQ1_M || (T) == T_IQ2_XS \
+    || (T) == T_IQ2_S)
 
 // The 4 bytes at byte o of a block.
 FN idx bytes4(GLOBAL const ushort* p, idx o) {
@@ -606,9 +617,82 @@ INLINE idx tq1_codes(GLOBAL const ushort* p, idx s, idx w) {
     return y;
 }
 
+// Four fields of 2 bits, or of 3, one per byte.
+FN idx twos(idx x) { return (x & 3) | (x & 12) << 6 | (x & 48) << 12 | (x & 192) << 18; }
+FN idx threes(idx x) { return (x & 7) | (x & 56) << 5 | (x & 448) << 10 | (x & 3584) << 15; }
+// Seven signs, and an eighth that makes the number of ones even.
+FN idx even(idx x) {
+    idx y = x ^ x >> 4;
+    y ^= y >> 2;
+    return x | ((y ^ y >> 1) & 1) << 7;
+}
+// Codes from a grid: LEVELS (grids.c) has the levels of 8 elements, or of 4 in the IQ3 ones, and
+// src/quant/iq.rs says how blocks are laid out. IQ1 levels are eighths, moved up by 1/8 or down.
+INLINE idx grid_codes(const int T, GLOBAL const ushort* p, idx s, idx w) {
+    idx l = w / 2, h = w % 2;
+    if (T == T_IQ1_S || T == T_IQ1_M) {
+        idx high = T == T_IQ1_S ? p[17 + s] : p[16 + s] >> (4 * l);
+        idx up = T == T_IQ1_S ? ~high >> 15 : ~high >> 3;
+        idx at = T == T_IQ1_S ? read8(p, 2 + 4 * s + l) | ((high >> (3 * l)) & 7) << 8
+            : read8(p, 4 * s + l) | (high & 7) << 8;
+        return twos(LEVELS[IQ1S_GRID + at] >> (8 * h)) << 3 | (up & 1) * 0x02020202u;
+    }
+    idx y, signs;
+    if (T == T_IQ3_XXS || T == T_IQ3_S) {
+        idx at = read8(p, 2 + 8 * s + w);
+        if (T == T_IQ3_XXS) {
+            y = threes(LEVELS[IQ3XXS_GRID + at]);
+            // 4, 12, 20... 52, and 62 for the last.
+            y = 0x04040404u + 8 * y + 2 * (y & y >> 1 & y >> 2 & 0x01010101u);
+            signs = even((read32(p + 33 + 2 * s) >> (7 * l)) & 127);
+        } else {
+            y = 0x01010101u + 2 * threes(LEVELS[IQ3S_GRID + (at | ((read8(p, 66 + s) >> w) & 1) << 8)]);
+            signs = read8(p, 74 + 4 * s + l);
+        }
+    } else {
+        idx at;
+        if (T == T_IQ2_XXS) {
+            at = IQ2XXS_GRID + read8(p, 2 + 8 * s + l);
+            signs = even((read32(p + 3 + 4 * s) >> (7 * l)) & 127);
+        } else if (T == T_IQ2_XS) {
+            idx q = p[1 + 4 * s + l];
+            at = IQ2XS_GRID + (q & 511);
+            signs = even(q >> 9);
+        } else {
+            at = IQ2S_GRID + (read8(p, 2 + 4 * s + l) | ((read8(p, 66 + s) >> (2 * l)) & 3) << 8);
+            signs = read8(p, 34 + 4 * s + l);
+        }
+        // 8, 25 and 43.
+        y = twos(LEVELS[at] >> (8 * h));
+        y = 0x08080808u + 17 * y + (y >> 1 & 0x01010101u);
+    }
+    idx minus = (fifth_bits(signs >> (4 * h)) >> 4) * 255;
+    return ((0x40404040u + y) & ~minus) | ((0x40404040u - y) & minus);
+}
+// The odd scale of half h of run s, times that of the block.
+INLINE float grid_scale(const int T, GLOBAL const ushort* p, idx s, idx h) {
+    idx d = p[0], q;
+    if (T == T_IQ1_S) {
+        q = (p[17 + s] >> 12) & 7;
+    } else if (T == T_IQ1_M) {
+        d = p[24] >> 12 | (p[25] >> 8 & 0xF0) | (p[26] >> 4 & 0xF00) | (p[27] & 0xF000);
+        q = (p[24 + s / 2] >> (6 * (s % 2) + 3 * h)) & 7;
+    } else if (T == T_IQ2_XXS) {
+        q = read8(p, 9 + 8 * s) >> 4;
+    } else if (T == T_IQ3_XXS) {
+        q = read8(p, 69 + 4 * s) >> 4;
+    } else if (T == T_IQ3_S) {
+        q = (read8(p, 106 + s / 2) >> (4 * (s % 2))) & 15;
+    } else {
+        q = (read8(p, (T == T_IQ2_XS ? 66 : 74) + s) >> (4 * h)) & 15;
+    }
+    return f16_to_f32(d) * (T == T_IQ3_S ? 1.0f : T == T_IQ3_XXS ? 0.25f : 0.125f) * (float)(2 * q + 1);
+}
+
 // The codes of elements 4w..4w+4 of run s, one per byte.
 INLINE idx codes(const int T, GLOBAL const ushort* p, idx s, idx w) {
     GLOBAL const idx* q = (GLOBAL const idx*)p;
+    if (GRID(T)) return grid_codes(T, p, s, w);
     if (T == T_Q8_0) return read32(p + 1 + 2 * w) ^ 0x80808080u;
     if (T == T_Q2_K || T == T_Q3_K || T == T_TQ2_0) {
         idx at = (T == T_Q2_K ? 16 : T == T_Q3_K ? 32 : 0) + s / 4 * 32 + 4 * w;
@@ -639,6 +723,7 @@ INLINE idx codes(const int T, GLOBAL const ushort* p, idx s, idx w) {
 }
 // The scale of half `h` of run s: only SIXTEEN formats have two.
 INLINE float scale(const int T, GLOBAL const ushort* p, idx s, idx h) {
+    if (GRID(T)) return grid_scale(T, p, s, h);
     if (T == T_Q6_K) return f16_to_f32(p[104]) * (float)((int)(read8(p, 192 + 2 * s + h) ^ 128) - 128);
     if (T == T_Q2_K) return f16_to_f32(p[40]) * (float)(read8(p, 2 * s + h) & 15);
     if (T == T_Q3_K) {
@@ -833,6 +918,13 @@ KERNEL unpack(GLOBAL float* o, GLOBAL const ushort* a, Params p) {
         case T_MXFP4: unpack_run(T_MXFP4, o, a, i); break;
         case T_TQ1_0: unpack_run(T_TQ1_0, o, a, i); break;
         case T_TQ2_0: unpack_run(T_TQ2_0, o, a, i); break;
+        case T_IQ1_S: unpack_run(T_IQ1_S, o, a, i); break;
+        case T_IQ1_M: unpack_run(T_IQ1_M, o, a, i); break;
+        case T_IQ2_XXS: unpack_run(T_IQ2_XXS, o, a, i); break;
+        case T_IQ2_XS: unpack_run(T_IQ2_XS, o, a, i); break;
+        case T_IQ2_S: unpack_run(T_IQ2_S, o, a, i); break;
+        case T_IQ3_XXS: unpack_run(T_IQ3_XXS, o, a, i); break;
+        case T_IQ3_S: unpack_run(T_IQ3_S, o, a, i); break;
     }
 }
 
@@ -935,3 +1027,10 @@ PACKED(packed_iq4_xs, T_IQ4_XS)
 PACKED(packed_mxfp4, T_MXFP4)
 PACKED(packed_tq1_0, T_TQ1_0)
 PACKED(packed_tq2_0, T_TQ2_0)
+PACKED(packed_iq1_s, T_IQ1_S)
+PACKED(packed_iq1_m, T_IQ1_M)
+PACKED(packed_iq2_xxs, T_IQ2_XXS)
+PACKED(packed_iq2_xs, T_IQ2_XS)
+PACKED(packed_iq2_s, T_IQ2_S)
+PACKED(packed_iq3_xxs, T_IQ3_XXS)
+PACKED(packed_iq3_s, T_IQ3_S)

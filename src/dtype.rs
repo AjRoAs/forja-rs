@@ -72,10 +72,28 @@ pub enum DType {
     TQ1_0,
     /// Blocks of 256 ternary codes, four per byte.
     TQ2_0,
+    /// Blocks of 256 values near -1, 0 and 1, in groups of 8 taken from a grid of 2048, with a
+    /// 3-bit scale per 32. This type and the ones below are the grid formats of GGUF; see
+    /// [`crate::Tensor::quantize`].
+    IQ1_S,
+    /// `IQ1_S` with a scale per 16.
+    IQ1_M,
+    /// Blocks of 256 values of three magnitudes, in groups of 8 taken from a grid of 256, with
+    /// their signs and a 4-bit scale per 32.
+    IQ2_XXS,
+    /// A grid of 512 and a scale per 16.
+    IQ2_XS,
+    /// A grid of 1024 and a scale per 16.
+    IQ2_S,
+    /// Blocks of 256 values of eight magnitudes, in groups of 4 taken from a grid of 256, with
+    /// their signs and a 4-bit scale per 32.
+    IQ3_XXS,
+    /// A grid of 512.
+    IQ3_S,
 }
 
 impl DType {
-    pub const ALL: [DType; 37] = [
+    pub const ALL: [DType; 44] = [
         DType::F32,
         DType::F16,
         DType::BF16,
@@ -113,6 +131,13 @@ impl DType {
         DType::MXFP4,
         DType::TQ1_0,
         DType::TQ2_0,
+        DType::IQ1_S,
+        DType::IQ1_M,
+        DType::IQ2_XXS,
+        DType::IQ2_XS,
+        DType::IQ2_S,
+        DType::IQ3_XXS,
+        DType::IQ3_S,
     ];
 
     /// `F32`, `F16`, `BF16` or `F64`: the types that can have gradients.
@@ -129,6 +154,19 @@ impl DType {
     /// Stored in blocks with scales.
     pub fn is_quantized(self) -> bool {
         self.bits().is_none()
+    }
+    /// The quantized types whose codes come from a grid: `IQ1_*`, `IQ2_*` and `IQ3_*`.
+    pub fn is_grid(self) -> bool {
+        use DType::*;
+        matches!(
+            self,
+            IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S
+        )
+    }
+    /// Whether quantizing to this type needs an importance matrix, as in ggml: `IQ1_S`, `IQ2_XXS`
+    /// and `IQ2_XS`. See [`crate::Tensor::quantize`].
+    pub fn needs_importance(self) -> bool {
+        matches!(self, DType::IQ1_S | DType::IQ2_XXS | DType::IQ2_XS)
     }
     /// Bits of one element, for the types stored element by element.
     pub fn bits(self) -> Option<usize> {
@@ -168,6 +206,13 @@ impl DType {
             DType::MXFP4 => (32, 17),
             DType::TQ1_0 => (256, 54),
             DType::TQ2_0 => (256, 66),
+            DType::IQ1_S => (256, 50),
+            DType::IQ1_M => (256, 56),
+            DType::IQ2_XXS => (256, 66),
+            DType::IQ2_XS => (256, 74),
+            DType::IQ2_S => (256, 82),
+            DType::IQ3_XXS => (256, 98),
+            DType::IQ3_S => (256, 110),
             _ => unreachable!("{self:?} has bits"),
         }
     }

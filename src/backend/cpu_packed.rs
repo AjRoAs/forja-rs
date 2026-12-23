@@ -187,16 +187,8 @@ mod x86 {
             };
             // Bit `i` of the 4 bytes at `at`, as the fifth bit of byte `i`.
             let fifth = |at: usize| {
-                let bits = _mm256_set1_epi32(b.add(at).cast::<i32>().read_unaligned());
-                let byte = _mm256_set_epi64x(
-                    0x0303_0303_0303_0303,
-                    0x0202_0202_0202_0202,
-                    0x0101_0101_0101_0101,
-                    0,
-                );
-                let mask = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
-                let bits = _mm256_and_si256(_mm256_shuffle_epi8(bits, byte), mask);
-                _mm256_and_si256(_mm256_cmpeq_epi8(bits, mask), _mm256_set1_epi8(16))
+                let bits = b.add(at).cast::<i32>().read_unaligned();
+                _mm256_and_si256(spread(bits), _mm256_set1_epi8(16))
             };
             let shift = |v, count: usize| _mm256_srl_epi16(v, _mm_cvtsi32_si128(count as i32));
             // Four 2-bit codes per byte, across 32 bytes for every 128 elements.
@@ -208,6 +200,16 @@ mod x86 {
                 let t = _mm256_broadcastsi128_si256(_mm_loadu_si128(t.as_ptr().cast()));
                 _mm256_shuffle_epi8(t, v)
             };
+            if dtype.is_grid() {
+                let block = std::slice::from_raw_parts(b, dtype.block().1);
+                let (v, bits) = quant::grid_points(dtype, block, run);
+                let [v0, v1, v2, v3] = v.map(|v| v as i64);
+                return grid(
+                    quant::is_iq1(dtype),
+                    _mm256_set_epi64x(v3, v2, v1, v0),
+                    bits,
+                );
+            }
             match dtype {
                 DType::Q2K => return pairs(16),
                 DType::Q3K => {
@@ -241,6 +243,35 @@ mod x86 {
                     _mm256_or_si256(_mm256_and_si256(low, low4), _mm256_slli_epi16(high, 4))
                 }
             }
+        }
+    }
+
+    /// Bit `i` as the whole byte `i`.
+    #[inline(always)]
+    unsafe fn spread(bits: i32) -> __m256i {
+        unsafe {
+            let byte = _mm256_set_epi64x(
+                0x0303_0303_0303_0303,
+                0x0202_0202_0202_0202,
+                0x0101_0101_0101_0101,
+                0,
+            );
+            let mask = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+            let bits = _mm256_shuffle_epi8(_mm256_set1_epi32(bits), byte);
+            _mm256_cmpeq_epi8(_mm256_and_si256(bits, mask), mask)
+        }
+    }
+
+    /// The codes of a grid format from its [`quant::grid_points`].
+    #[inline(always)]
+    unsafe fn grid(iq1: bool, v: __m256i, bits: u32) -> __m256i {
+        unsafe {
+            let mask = spread(bits as i32);
+            if iq1 {
+                return _mm256_add_epi8(v, _mm256_and_si256(mask, _mm256_set1_epi8(2)));
+            }
+            let signed = _mm256_sub_epi8(_mm256_xor_si256(v, mask), mask);
+            _mm256_add_epi8(signed, _mm256_set1_epi8(64))
         }
     }
 
@@ -484,6 +515,11 @@ mod x86 {
                     let one = _mm256_set1_epi32(1);
                     (half_at(b, at), 0.0, [one, one], None)
                 }
+                _ if dtype.is_grid() => {
+                    let block = std::slice::from_raw_parts(b, dtype.block().1);
+                    let (d, s) = quant::grid_header(dtype, block);
+                    (d, 0.0, load(&s), None)
+                }
                 _ => unreachable!("{dtype:?} has no scale per 16"),
             }
         }
@@ -535,7 +571,8 @@ mod x86 {
     #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
     pub fn rows_vnni(job: &Job, _: &mut Blocks, r0: usize, r1: usize) {
         let products = |u, q| _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, q);
-        rows_of_any!(job, r0, r1, products, Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q4K Q5K Q6K Q2K Q3K IQ4_NL IQ4_XS MXFP4 TQ1_0 TQ2_0)
+        rows_of_any!(job, r0, r1, products, Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q4K Q5K Q6K Q2K Q3K IQ4_NL IQ4_XS MXFP4 TQ1_0 TQ2_0
+            IQ1_S IQ1_M IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S)
     }
     #[target_feature(enable = "avx2,fma,f16c")]
     pub fn rows_avx2(job: &Job, _: &mut Blocks, r0: usize, r1: usize) {
@@ -549,7 +586,8 @@ mod x86 {
             );
             _mm256_permute4x64_epi64(_mm256_hadd_epi32(low, high), 0b11_01_10_00)
         };
-        rows_of_any!(job, r0, r1, products, Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q4K Q5K Q6K Q2K Q3K IQ4_NL IQ4_XS MXFP4 TQ1_0 TQ2_0)
+        rows_of_any!(job, r0, r1, products, Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q4K Q5K Q6K Q2K Q3K IQ4_NL IQ4_XS MXFP4 TQ1_0 TQ2_0
+            IQ1_S IQ1_M IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S)
     }
     #[target_feature(enable = "avx2,fma,f16c")]
     fn unpack(dtype: DType, bytes: &[u8], b: &mut Blocks) {
@@ -902,7 +940,9 @@ mod tests {
         let (m, k, n) = (19, 512, 37);
         let (a, w) = (normal(m * k), normal(n * k));
         for dtype in DType::ALL.into_iter().filter(|t| t.is_quantized()) {
-            let w = quant::quantize(dtype, &w);
+            let importance = dtype.is_grid().then_some(&a[..k]);
+            let squares = importance.map(|a| a.iter().map(|v| v * v).collect::<Vec<_>>());
+            let w = quant::quantize(dtype, &w, squares.as_deref());
             let f = quant::format(dtype);
             let x = Activations::new(&a, dtype);
             let product = |run: &dyn Fn(&Job)| {

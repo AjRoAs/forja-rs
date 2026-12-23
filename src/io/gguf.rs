@@ -122,7 +122,7 @@ impl TensorInfo {
 }
 
 /// ggml type numbers and the forja types with the same bytes.
-const SAME: [(u32, DType); 23] = [
+const SAME: [(u32, DType); 30] = [
     (0, DType::F32),
     (1, DType::F16),
     (2, DType::Q4_0),
@@ -135,13 +135,20 @@ const SAME: [(u32, DType); 23] = [
     (12, DType::Q4K),
     (13, DType::Q5K),
     (14, DType::Q6K),
+    (16, DType::IQ2_XXS),
+    (17, DType::IQ2_XS),
+    (18, DType::IQ3_XXS),
+    (19, DType::IQ1_S),
     (20, DType::IQ4_NL),
+    (21, DType::IQ3_S),
+    (22, DType::IQ2_S),
     (23, DType::IQ4_XS),
     (24, DType::I8),
     (25, DType::I16),
     (26, DType::I32),
     (27, DType::I64),
     (28, DType::F64),
+    (29, DType::IQ1_M),
     (30, DType::BF16),
     (34, DType::TQ1_0),
     (35, DType::TQ2_0),
@@ -344,8 +351,8 @@ impl Gguf {
         self.metadata.get(key)
     }
 
-    /// Reads one tensor in the type it is stored in. Types forja does not have, such as `Q8_K`
-    /// or the 1- to 3-bit `IQ` ones, are an error.
+    /// Reads one tensor in the type it is stored in. Types forja does not have, such as `Q8_K`,
+    /// are an error.
     pub fn tensor(&self, name: &str, device: &Device) -> Result<Tensor> {
         let info = self
             .tensors

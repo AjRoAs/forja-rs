@@ -169,8 +169,19 @@ fn main() -> Result<(), forja::Error> {
             DType::MXFP4,
             DType::TQ1_0,
             DType::TQ2_0,
+            DType::IQ1_S,
+            DType::IQ1_M,
+            DType::IQ2_XXS,
+            DType::IQ2_XS,
+            DType::IQ2_S,
+            DType::IQ3_XXS,
+            DType::IQ3_S,
         ] {
-            let w = w.to_dtype(dtype);
+            let w = if dtype.is_grid() {
+                w.quantize(dtype, Some(&[1.0; 4096]))
+            } else {
+                w.to_dtype(dtype)
+            };
             let ms = [1, 4, 16, 32, 64, 256].map(|m| {
                 let x = Tensor::randn(&[m, 4096], &mut rng, &d);
                 format!("{:.2}", time(|| x.matmul_t(&w)))

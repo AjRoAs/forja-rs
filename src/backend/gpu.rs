@@ -78,6 +78,8 @@ pub struct Gpu {
     /// Browser only: the first error since the device was opened.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     error: Arc<Mutex<Option<String>>>,
+    /// The grids of the IQ formats, made for the first one used.
+    grids: std::sync::OnceLock<wgpu::Buffer>,
 }
 
 fn instance() -> wgpu::Instance {
@@ -218,6 +220,14 @@ fn grid(len: usize) -> [u32; 3] {
 }
 
 impl Gpu {
+    fn grids(&self) -> &wgpu::Buffer {
+        self.grids.get_or_init(|| {
+            let pairs = crate::quant::LEVELS.as_chunks::<2>().0.iter();
+            let words: Vec<u32> = pairs.map(|&[a, b]| a as u32 | (b as u32) << 16).collect();
+            self.host_buffer(bytemuck::cast_slice(&words))
+        })
+    }
+
     pub(crate) async fn open(adapter: &wgpu::Adapter) -> Result<Gpu> {
         let info = adapter.get_info();
         let limits = adapter.limits();
@@ -251,6 +261,7 @@ impl Gpu {
             pool: Default::default(),
             state: Default::default(),
             error,
+            grids: Default::default(),
         })
     }
 
@@ -683,6 +694,34 @@ fn unpack_fn(ty: DType) -> String {
             }
             return y;"
             .into(),
+        DType::IQ1_S => "let high = u16_at(b + 17u + s);
+            let at = byte(b, 2u + 4u * s + q / 2u) | (((high >> (3u * (q / 2u))) & 7u) << 8u);
+            return (twos(point(IQ1S + at) >> (8u * (q % 2u))) << 3u) | ((1u - (high >> 15u)) * 0x02020202u);"
+            .into(),
+        DType::IQ1_M => "let high = u16_at(b + 16u + s) >> (4u * (q / 2u));
+            let at = byte(b, 4u * s + q / 2u) | ((high & 7u) << 8u);
+            return (twos(point(IQ1S + at) >> (8u * (q % 2u))) << 3u) | ((1u - ((high >> 3u) & 1u)) * 0x02020202u);"
+            .into(),
+        DType::IQ2_XXS => "let signs = even((word(b + 3u + 4u * s) >> (7u * (q / 2u))) & 127u);
+            return three(point(IQ2XXS + byte(b, 2u + 8u * s + q / 2u)), signs, q % 2u);"
+            .into(),
+        DType::IQ2_XS => "let v = u16_at(b + 1u + 4u * s + q / 2u);
+            return three(point(IQ2XS + (v & 511u)), even(v >> 9u), q % 2u);"
+            .into(),
+        DType::IQ2_S => "let l = q / 2u;
+            let at = byte(b, 2u + 4u * s + l) | (((byte(b, 66u + s) >> (2u * l)) & 3u) << 8u);
+            return three(point(IQ2S + at), byte(b, 34u + 4u * s + l), q % 2u);"
+            .into(),
+        DType::IQ3_XXS => "let signs = even((word(b + 33u + 2u * s) >> (7u * (q / 2u))) & 127u);
+            let y = threes(point(IQ3XXS + byte(b, 2u + 8u * s + q)));
+            // 4, 12, 20... 52, and 62 for the last.
+            let v = 0x04040404u + 8u * y + 2u * (y & (y >> 1u) & (y >> 2u) & 0x01010101u);
+            return signed(v, signs >> (4u * (q % 2u)));"
+            .into(),
+        DType::IQ3_S => "let at = byte(b, 2u + 8u * s + q) | (((byte(b, 66u + s) >> q) & 1u) << 8u);
+            let v = 0x01010101u + 2u * threes(point(IQ3S + at));
+            return signed(v, byte(b, 74u + 4u * s + q / 2u) >> (4u * (q % 2u)));"
+            .into(),
         _ => String::new(),
     };
     let codes = match ty {
@@ -728,6 +767,22 @@ fn unpack_fn(ty: DType) -> String {
             "return 0.0;",
         ),
         DType::TQ1_0 => ("return f16_at(b + 26u);", "return 0.0;"),
+        DType::IQ1_S => ("return odd(f16_at(b) * 0.125, (u16_at(b + 17u + s) >> 12u) & 7u);", "return 0.0;"),
+        DType::IQ1_M => (
+            "let d = (u16_at(b + 24u) >> 12u) | ((u16_at(b + 25u) >> 8u) & 0xf0u)
+                | ((u16_at(b + 26u) >> 4u) & 0xf00u) | (u16_at(b + 27u) & 0xf000u);
+            let v = (u16_at(b + 24u + s / 2u) >> (6u * (s % 2u) + 3u * h)) & 7u;
+            return odd(unpack2x16float(d).x * 0.125, v);",
+            "return 0.0;",
+        ),
+        DType::IQ2_XXS => ("return odd(f16_at(b) * 0.125, byte(b, 9u + 8u * s) >> 4u);", "return 0.0;"),
+        DType::IQ2_XS => ("return odd(f16_at(b) * 0.125, (byte(b, 66u + s) >> (4u * h)) & 15u);", "return 0.0;"),
+        DType::IQ2_S => ("return odd(f16_at(b) * 0.125, (byte(b, 74u + s) >> (4u * h)) & 15u);", "return 0.0;"),
+        DType::IQ3_XXS => ("return odd(f16_at(b) * 0.25, byte(b, 69u + 4u * s) >> 4u);", "return 0.0;"),
+        DType::IQ3_S => (
+            "return odd(f16_at(b), (byte(b, 106u + s / 2u) >> (4u * (s % 2u))) & 15u);",
+            "return 0.0;",
+        ),
         DType::TQ2_0 => ("return f16_at(b + 32u);", "return 0.0;"),
         DType::Q4_1 | DType::Q5_1 => ("return f16_at(b);", "return f16_at(b + 1u);"),
         DType::Q4K | DType::Q5K => (
@@ -742,7 +797,7 @@ fn unpack_fn(ty: DType) -> String {
         ),
     };
     format!(
-        "
+        "{}
 const RUNS = {}u;
 const WORDS = {}u;
 const ZERO = {:?};
@@ -777,11 +832,42 @@ fn codes(b: u32, s: u32, q: u32) -> u32 {{ {codes} }}
 fn scale(b: u32, s: u32, h: u32) -> f32 {{ {scale} }}
 fn shift(b: u32, s: u32, h: u32) -> f32 {{ {shift} }}
 ",
+        if ty.is_grid() { GRID_FN } else { "" },
         runs,
         words,
         crate::quant::format(ty).zero as f32,
     )
 }
+
+/// What the grid formats add to [`unpack_fn`]. `points` is [`crate::quant::LEVELS`]: the levels of 8
+/// elements, or of 4 in the IQ3 grids; src/quant/iq.rs says how blocks are laid out.
+const GRID_FN: &str = "
+const IQ2XXS = 0u;
+const IQ2XS = 256u;
+const IQ2S = 768u;
+const IQ1S = 1792u;
+const IQ3XXS = 3840u;
+const IQ3S = 4096u;
+fn point(i: u32) -> u32 { return (points[i / 2u] >> (16u * (i % 2u))) & 0xffffu; }
+fn twos(x: u32) -> u32 {
+    return (x & 3u) | ((x & 12u) << 6u) | ((x & 48u) << 12u) | ((x & 192u) << 18u);
+}
+fn threes(x: u32) -> u32 {
+    return (x & 7u) | ((x & 56u) << 5u) | ((x & 448u) << 10u) | ((x & 3584u) << 15u);
+}
+// Seven signs, and an eighth that makes the number of ones even.
+fn even(x: u32) -> u32 { return x | ((countOneBits(x) & 1u) << 7u); }
+fn signed(v: u32, signs: u32) -> u32 {
+    let minus = (fifth(signs) >> 4u) * 255u;
+    return ((0x40404040u + v) & ~minus) | ((0x40404040u - v) & minus);
+}
+// Magnitudes 8, 25 and 43.
+fn three(levels: u32, signs: u32, half: u32) -> u32 {
+    let y = twos(levels >> (8u * half));
+    return signed(0x08080808u + 17u * y + ((y >> 1u) & 0x01010101u), signs >> (4u * half));
+}
+fn odd(d: f32, v: u32) -> f32 { return d * f32(2u * v + 1u); }
+";
 
 const OFFSET_FN: &str = "
 fn offset(index: u32, base: u32, rank: u32, first: u32) -> u32 {
@@ -911,17 +997,22 @@ impl Backend for Gpu {
                 "u32"
             };
             let out = if per > 1 { "u32" } else { wgsl(to) };
-            let main = elementwise(out, &[("w", input)], body);
+            let inputs = [("w", input), ("points", "u32")];
+            let main = elementwise(out, &inputs[..1 + from.is_grid() as usize], body);
             match (from.lane() == from, per) {
                 (true, 1) => main,
                 (true, _) => main + PACK_FN,
                 _ => main + &unpack_fn(from),
             }
         };
+        let mut inputs = vec![raw(a)];
+        if from.is_grid() {
+            inputs.push(self.grids());
+        }
         self.run(
             &format!("{from:?}_{to:?}"),
             source,
-            &[raw(a)],
+            &inputs,
             vec![size[0] * GROUP as u32, words as u32, len as u32],
             words,
             size,
@@ -999,16 +1090,23 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         for (var i = 0u; i < min(4u, m - min(i0, m)); i++) {{ o[(i0 + i) * n + j] = part[t][i]; }}
     }}
 }}",
-                header("f32", &[("a", "f32"), ("w", "u32")]),
+                header(
+                    "f32",
+                    &[("a", "f32"), ("w", "u32"), ("points", "u32")][..2 + ty.is_grid() as usize]
+                ),
                 unpack_fn(ty),
                 GROUP / 32,
             )
         };
         let params = [m, k, n, along_m, size[0] as usize].map(|v| v as u32);
+        let mut inputs = vec![raw(a), raw(w)];
+        if ty.is_grid() {
+            inputs.push(self.grids());
+        }
         Some(self.run(
             &format!("packed_{ty:?}_{rows}"),
             source,
-            &[raw(a), raw(w)],
+            &inputs,
             params.to_vec(),
             m * n,
             size,

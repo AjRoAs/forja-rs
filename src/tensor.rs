@@ -370,7 +370,8 @@ impl Tensor {
     /// gives 0, as in `ml_dtypes`. The 8- and 4-bit floats round to nearest even, and
     /// [`Tensor::to_dtype_saturated`] clamps what does not fit.
     ///
-    /// Quantizing runs on the host, and needs a last axis made of whole blocks.
+    /// Quantizing runs on the host, and needs a last axis made of whole blocks. `IQ1_S`, `IQ2_XXS`
+    /// and `IQ2_XS` also need an importance matrix: see [`Tensor::quantize`].
     pub fn to_dtype(&self, dtype: DType) -> Tensor {
         let from = self.dtype();
         if from == dtype {
@@ -378,9 +379,7 @@ impl Tensor {
         }
         let shape = self.0.shape.clone();
         if dtype.is_quantized() {
-            check_blocks(&shape, dtype);
-            let bytes = quant::quantize(dtype, &self.to_vec());
-            return Tensor::from_bytes(&bytes, &shape, dtype, self.device());
+            return self.quantize(dtype, None);
         }
         let cast = |buf: &Buf, from, to| self.device().0.cast(buf, from, to, self.len());
         let mut buf = self.0.buf.clone();
@@ -406,6 +405,33 @@ impl Tensor {
         Tensor::typed_op(buf, shape, dtype, &[self], |x, _, g| {
             vec![Some(g.to_dtype(x[0].dtype()))]
         })
+    }
+
+    /// Converts to a quantized type, with the same bytes as ggml.
+    ///
+    /// `importance` says how much an error in each element of the last axis matters. For the weight
+    /// of a linear layer it is the mean of the squares of its inputs over some typical data, what
+    /// llama.cpp calls an importance matrix (imatrix). The grid formats (`IQ1_*`, `IQ2_*`, `IQ3_*`)
+    /// use it, and `IQ1_S`, `IQ2_XXS` and `IQ2_XS` panic without one: with so few bits the result
+    /// would be useless. Other formats do not take one.
+    pub fn quantize(&self, dtype: DType, importance: Option<&[f32]>) -> Tensor {
+        assert!(dtype.is_quantized(), "{dtype:?} is not a quantized type");
+        let shape = self.shape();
+        check_blocks(shape, dtype);
+        if let Some(q) = importance {
+            let width = shape.last().copied().unwrap_or(1);
+            assert_eq!(
+                q.len(),
+                width,
+                "the importance matrix needs a value per element of the last axis of {shape:?}"
+            );
+            assert!(
+                q.iter().all(|v| v.is_finite() && *v >= 0.0),
+                "importances are finite and not negative"
+            );
+        }
+        let bytes = quant::quantize(dtype, &self.to_vec(), importance);
+        Tensor::from_bytes(&bytes, shape, dtype, self.device())
     }
 
     /// Runs `f` on this tensor in `F32` and rounds the result back to the original float type.

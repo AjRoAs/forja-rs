@@ -6,7 +6,15 @@
 //! `value = d * s * (code - zero) + o * m`
 //!
 //! Formats whose values come from a table (`IQ4_NL`, `IQ4_XS`, `MXFP4`) store as code the table
-//! value plus `zero`, so the formula still holds.
+//! value plus `zero`, so the formula still holds. So do those with a grid, in [`iq`].
+
+mod grids;
+mod iq;
+
+#[cfg(feature = "gpu")]
+pub(crate) use grids::LEVELS;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use iq::{header as grid_header, is_iq1, points as grid_points};
 
 use crate::DType;
 use half::f16;
@@ -35,6 +43,10 @@ pub(crate) fn format(dtype: DType) -> Format {
         DType::IQ4_XS => (256, 32, 128),
         DType::MXFP4 => (32, 32, 12),
         DType::TQ1_0 | DType::TQ2_0 => (256, 32, 1),
+        DType::IQ1_S => (256, 32, iq::IQ1_ZERO),
+        DType::IQ1_M => (256, 16, iq::IQ1_ZERO),
+        DType::IQ2_XXS | DType::IQ3_XXS | DType::IQ3_S => (256, 32, iq::SIGNED_ZERO),
+        DType::IQ2_XS | DType::IQ2_S => (256, 16, iq::SIGNED_ZERO),
         _ => unreachable!("{dtype:?} is not quantized"),
     };
     Format { group, sub, zero }
@@ -122,6 +134,9 @@ pub(crate) fn tq1_place(e: usize) -> (usize, usize) {
 
 /// The 32 codes of run `run` of block `b`.
 pub(crate) fn codes(dtype: DType, b: &[u8], run: usize, out: &mut [u8; 32]) {
+    if dtype.is_grid() {
+        return iq::codes(dtype, b, run, out);
+    }
     // Low nibbles first, then the high ones; and bit `i` of 4 bytes as the fifth bit of code `i`.
     let nibble = |at: usize, i: usize| (b[at + i % 16] >> (i / 16 * 4)) & 15;
     let fifth = |at: usize, i: usize| ((b[at + i / 8] >> (i % 8)) & 1) << 4;
@@ -246,6 +261,15 @@ pub(crate) fn unpack(
                 out.d[g] = widen(*part(b, if dtype == DType::TQ1_0 { 52 } else { 64 }));
                 out.scale[g * 8..][..8].fill(1);
             }
+            _ if dtype.is_grid() => {
+                let (d, scales) = iq::header(dtype, b);
+                out.d[g] = d;
+                let sub = format(dtype).sub;
+                let scales = scales.iter().step_by(sub / 16);
+                for (out, s) in out.scale[g * (256 / sub)..].iter_mut().zip(scales) {
+                    *out = *s as i32;
+                }
+            }
             DType::MXFP4 => {
                 out.d[g] = e8m0_half(b[0]);
                 out.scale[g] = 1;
@@ -276,10 +300,32 @@ pub(crate) fn dequantize(dtype: DType, bytes: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Encodes whole blocks, with the same bytes as ggml without an importance matrix.
-pub(crate) fn quantize(dtype: DType, x: &[f32]) -> Vec<u8> {
+/// Encodes whole blocks, with the same bytes as ggml. `importance` has a weight for each element of
+/// a row; only the grid formats take it, and [`DType::needs_importance`] says which need it.
+pub(crate) fn quantize(dtype: DType, x: &[f32], importance: Option<&[f32]>) -> Vec<u8> {
     use rayon::prelude::*;
     let (group, size) = dtype.block();
+    if dtype.is_grid() {
+        assert!(
+            importance.is_some() || !dtype.needs_importance(),
+            "{dtype:?} needs an importance matrix: quantize with `Tensor::quantize`"
+        );
+        assert!(
+            x.iter().all(|v| v.is_finite()),
+            "{dtype:?} cannot store NaN or infinity"
+        );
+        let mut out = vec![0u8; dtype.bytes(x.len())];
+        let blocks = out.par_chunks_mut(size).zip(x.par_chunks(group));
+        blocks.enumerate().for_each(|(i, (out, x))| {
+            let importance = importance.map(|q| &q[i * group % q.len()..][..group]);
+            iq::quantize(dtype, x, importance, out)
+        });
+        return out;
+    }
+    assert!(
+        importance.is_none(),
+        "forja does not use importance matrices for {dtype:?}, only for the grid formats"
+    );
     let mut out = vec![0u8; dtype.bytes(x.len())];
     out.par_chunks_mut(size)
         .zip(x.par_chunks(group))

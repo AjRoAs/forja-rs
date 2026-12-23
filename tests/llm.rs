@@ -95,6 +95,13 @@ fn gguf_tensors_load_as_ggml_reads_them() {
         ("iq4_xs", DType::IQ4_XS),
         ("tq1_0", DType::TQ1_0),
         ("tq2_0", DType::TQ2_0),
+        ("iq1_s", DType::IQ1_S),
+        ("iq1_m", DType::IQ1_M),
+        ("iq2_xxs", DType::IQ2_XXS),
+        ("iq2_xs", DType::IQ2_XS),
+        ("iq2_s", DType::IQ2_S),
+        ("iq3_xxs", DType::IQ3_XXS),
+        ("iq3_s", DType::IQ3_S),
         ("mxfp4", DType::MXFP4),
         ("f16", DType::F16),
         ("bf16", DType::BF16),
@@ -125,8 +132,8 @@ fn gguf_tensors_load_as_ggml_reads_them() {
             }
         }
     }
-    let e = g.tensor("iq3_s", &Device::cpu()).unwrap_err().to_string();
-    assert!(e.contains("IQ3_S") && e.contains("not supported"), "{e}");
+    let e = g.tensor("q8_k", &Device::cpu()).unwrap_err().to_string();
+    assert!(e.contains("Q8_K") && e.contains("not supported"), "{e}");
     assert!(g.tensor("missing", &Device::cpu()).is_err());
 }
 
@@ -137,7 +144,7 @@ fn gguf_written_files_read_back() {
     let tensors: BTreeMap<String, Tensor> = g
         .tensors
         .keys()
-        .filter(|n| *n != "iq3_s")
+        .filter(|n| *n != "q8_k")
         .map(|n| (n.clone(), g.tensor(n, &cpu).unwrap()))
         .collect();
     let mut metadata = g.metadata.clone();

@@ -38,6 +38,11 @@ impl Param {
         let mut cur = self.0.write().unwrap();
         *cur = trainable(&cur.detach().to_dtype(dtype));
     }
+    /// Quantizes with an importance matrix: see [`Tensor::quantize`].
+    pub fn quantize(&self, dtype: DType, importance: Option<&[f32]>) {
+        let mut cur = self.0.write().unwrap();
+        *cur = cur.detach().quantize(dtype, importance);
+    }
 }
 
 fn trainable(t: &Tensor) -> Tensor {
