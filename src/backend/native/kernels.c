@@ -508,6 +508,13 @@ KERNEL fold(GLOBAL float* o, GLOBAL const float* a, Params p) {
 #define T_Q4_K 8
 #define T_Q5_K 9
 #define T_Q6_K 10
+#define T_Q2_K 11
+#define T_Q3_K 12
+#define T_IQ4_NL 13
+#define T_IQ4_XS 14
+#define T_MXFP4 15
+#define T_TQ1_0 16
+#define T_TQ2_0 17
 
 // Subnormals go through integers, because some OpenCL devices flush them.
 FN float f16_to_f32(idx h) {
@@ -546,16 +553,72 @@ FN idx read8(GLOBAL const ushort* p, idx i) { return (p[i / 2] >> (i % 2 * 8)) &
 // Bits 0..4 of h as bit 4 of four bytes.
 FN idx fifth_bits(idx h) { return ((h & 1) | (h & 2) << 7 | (h & 4) << 14 | (h & 8) << 21) << 4; }
 
-// Runs of 32 elements per block, 16-bit words per block, and what is subtracted from a code.
-#define RUNS(T) ((T) >= T_Q4_K ? 8 : 1)
+// Runs of 32 elements per block, 16-bit words per block, and what is subtracted from a code. MXFP4
+// blocks have 17 bytes, so they are read in pairs: one run each.
+#define RUNS(T) ((T) == T_IQ4_NL ? 1 : (T) == T_MXFP4 ? 2 : (T) >= T_Q4_K ? 8 : 1)
 #define WORDS(T) ((T) == T_Q8_0 ? 17 : (T) == T_Q4_0 ? 9 : (T) == T_Q4_1 ? 10 : (T) == T_Q5_0 ? 11 \
-    : (T) == T_Q5_1 ? 12 : (T) == T_Q4_K ? 72 : (T) == T_Q5_K ? 88 : 105)
-#define ZERO(T) ((T) == T_Q8_0 ? 128 : (T) == T_Q4_0 ? 8 : (T) == T_Q5_0 ? 16 : (T) == T_Q6_K ? 32 : 0)
+    : (T) == T_Q5_1 ? 12 : (T) == T_Q4_K ? 72 : (T) == T_Q5_K ? 88 : (T) == T_Q6_K ? 105 \
+    : (T) == T_Q2_K ? 42 : (T) == T_Q3_K ? 55 : (T) == T_IQ4_NL ? 9 : (T) == T_IQ4_XS ? 68 \
+    : (T) == T_MXFP4 ? 17 : (T) == T_TQ1_0 ? 27 : 33)
+#define ZERO(T) ((T) == T_Q8_0 ? 128 : (T) == T_Q4_0 ? 8 : (T) == T_Q5_0 ? 16 : (T) == T_Q6_K ? 32 \
+    : (T) == T_Q3_K ? 4 : (T) == T_IQ4_NL || (T) == T_IQ4_XS ? 128 : (T) == T_MXFP4 ? 12 \
+    : (T) == T_TQ1_0 || (T) == T_TQ2_0 ? 1 : 0)
+// Whether runs have a scale per 16 elements.
+#define SIXTEEN(T) ((T) == T_Q6_K || (T) == T_Q2_K || (T) == T_Q3_K)
+
+// The 4 bytes at byte o of a block.
+FN idx bytes4(GLOBAL const ushort* p, idx o) {
+    if (o % 2 == 0) return read32(p + o / 2);
+    return (idx)p[o / 2] >> 8 | (idx)p[o / 2 + 1] << 8 | ((idx)p[o / 2 + 2] & 255) << 24;
+}
+// Four nibbles looked up in a table of 16 bytes, given as 4 words. Through selects: an indexed
+// array would go to slow memory.
+FN idx lut(idx n, idx t0, idx t1, idx t2, idx t3) {
+    idx y = 0;
+    UNROLL for (int e = 0; e < 4; e++) {
+        idx c = (n >> (8 * e)) & 15;
+        idx t = c < 8 ? (c < 4 ? t0 : t1) : (c < 12 ? t2 : t3);
+        y |= ((t >> (c % 4 * 8)) & 255) << (8 * e);
+    }
+    return y;
+}
+// The kvalues_iq4nl table of ggml plus 128, and the doubled E2M1 values plus 12.
+#define IQ4_TABLE 0x3F2D1801u, 0x766A5D4Fu, 0xA6998D81u, 0xF1D9C5B5u
+#define FP4_TABLE 0x0F0E0D0Cu, 0x18141210u, 0x090A0B0Cu, 0x00040608u
+// TQ1_0: elements 0..160 are 5 trits of bytes 0..32, 160..240 5 of bytes 32..48, the last 16
+// are 4 of bytes 48..52. Byte times 3^n modulo 256 has trit n on top.
+INLINE idx tq1_codes(GLOBAL const ushort* p, idx s, idx w) {
+    idx e = s * 32 + 4 * w, at, n;
+    if (e < 160) {
+        at = e % 32;
+        n = e / 32;
+    } else if (e < 240) {
+        at = 32 + (e - 160) % 16;
+        n = (e - 160) / 16;
+    } else {
+        at = 48;
+        n = (e - 240) / 4;
+    }
+    idx v = bytes4(p, at), times = n == 0 ? 1 : n == 1 ? 3 : n == 2 ? 9 : n == 3 ? 27 : 81, y = 0;
+    UNROLL for (int c = 0; c < 4; c++) y |= (((((v >> (8 * c)) & 255) * times) & 255) * 3 >> 8) << (8 * c);
+    return y;
+}
 
 // The codes of elements 4w..4w+4 of run s, one per byte.
 INLINE idx codes(const int T, GLOBAL const ushort* p, idx s, idx w) {
     GLOBAL const idx* q = (GLOBAL const idx*)p;
     if (T == T_Q8_0) return read32(p + 1 + 2 * w) ^ 0x80808080u;
+    if (T == T_Q2_K || T == T_Q3_K || T == T_TQ2_0) {
+        idx at = (T == T_Q2_K ? 16 : T == T_Q3_K ? 32 : 0) + s / 4 * 32 + 4 * w;
+        idx c = (bytes4(p, at) >> (s % 4 * 2)) & 0x03030303u;
+        return T == T_Q3_K ? c | ((bytes4(p, 4 * w) >> s) & 0x01010101u) << 2 : c;
+    }
+    if (T == T_IQ4_NL || T == T_IQ4_XS || T == T_MXFP4) {
+        idx at = T == T_IQ4_NL ? 2 : T == T_IQ4_XS ? 8 + 16 * s : 17 * s + 1;
+        idx n = (bytes4(p, at + 4 * (w % 4)) >> (w / 4 * 4)) & 0x0F0F0F0Fu;
+        return T == T_MXFP4 ? lut(n, FP4_TABLE) : lut(n, IQ4_TABLE);
+    }
+    if (T == T_TQ1_0) return tq1_codes(p, s, w);
     if (T == T_Q4_K || T == T_Q5_K) {
         idx low = (q[(T == T_Q4_K ? 4 : 12) + s / 2 * 8 + w] >> (s % 2 * 4)) & 0x0F0F0F0Fu;
         return T == T_Q4_K ? low : low | ((q[4 + w] >> s) & 0x01010101u) << 4;
@@ -572,17 +635,33 @@ INLINE idx codes(const int T, GLOBAL const ushort* p, idx s, idx w) {
     if (T == T_Q5_1) low |= fifth_bits(read32(p + 2) >> (4 * w));
     return low;
 }
-// The scale of half `h` of run s: only Q6_K has two.
+// The scale of half `h` of run s: only SIXTEEN formats have two.
 INLINE float scale(const int T, GLOBAL const ushort* p, idx s, idx h) {
     if (T == T_Q6_K) return f16_to_f32(p[104]) * (float)((int)(read8(p, 192 + 2 * s + h) ^ 128) - 128);
+    if (T == T_Q2_K) return f16_to_f32(p[40]) * (float)(read8(p, 2 * s + h) & 15);
+    if (T == T_Q3_K) {
+        idx j = 2 * s + h, low = j < 8 ? read8(p, 96 + j) & 15 : read8(p, 88 + j) >> 4;
+        idx high = (read8(p, 104 + j % 4) >> (2 * (j / 4))) & 3;
+        return f16_to_f32(p[54]) * (float)((int)(low | high << 4) - 32);
+    }
+    if (T == T_IQ4_XS) {
+        idx ls = ((read8(p, 4 + s / 2) >> (4 * (s % 2))) & 15) | (((idx)p[1] >> (2 * s)) & 3) << 4;
+        return f16_to_f32(p[0]) * (float)((int)ls - 32);
+    }
+    if (T == T_MXFP4) {
+        idx e = read8(p, 17 * s);
+        return AS_FLOAT(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+    }
+    if (T == T_TQ1_0 || T == T_TQ2_0) return f16_to_f32(p[T == T_TQ1_0 ? 26 : 32]);
     float d = f16_to_f32(p[0]);
-    if (T < T_Q4_K) return d;
+    if (T < T_Q4_K || T == T_IQ4_NL) return d;
     idx low = read8(p, s < 4 ? 4 + s : 8 + s);
     return d * (float)(s < 4 ? low & 63 : (low & 15) | (read8(p, s) >> 6) << 4);
 }
-// What is added to every element of run s.
-INLINE float offset(const int T, GLOBAL const ushort* p, idx s) {
+// What is added to every element of half `h` of run s.
+INLINE float offset(const int T, GLOBAL const ushort* p, idx s, idx h) {
     if (T == T_Q4_1 || T == T_Q5_1) return f16_to_f32(p[1]);
+    if (T == T_Q2_K) return -f16_to_f32(p[41]) * (float)(read8(p, 2 * s + h) >> 4);
     if (T != T_Q4_K && T != T_Q5_K) return 0.0f;
     idx low = read8(p, 8 + s);
     return -f16_to_f32(p[1]) * (float)(s < 4 ? low & 63 : low >> 4 | (read8(p, 4 + s) >> 6) << 4);
@@ -592,7 +671,7 @@ INLINE void unpack_run(const int T, GLOBAL float* o, GLOBAL const ushort* a, idx
     idx run = i / 8, s = run % RUNS(T), w = i % 8;
     a += run / RUNS(T) * WORDS(T);
     idx c = codes(T, a, s, w);
-    float d = scale(T, a, s, w / 4), m = offset(T, a, s);
+    float d = scale(T, a, s, w / 4), m = offset(T, a, s, w / 4);
     UNROLL for (int e = 0; e < 4; e++)
         o[i * 4 + e] = d * (float)((int)((c >> (8 * e)) & 255) - ZERO(T)) + m;
 }
@@ -617,6 +696,13 @@ KERNEL unpack(GLOBAL float* o, GLOBAL const ushort* a, Params p) {
         case T_Q4_K: unpack_run(T_Q4_K, o, a, i); break;
         case T_Q5_K: unpack_run(T_Q5_K, o, a, i); break;
         case T_Q6_K: unpack_run(T_Q6_K, o, a, i); break;
+        case T_Q2_K: unpack_run(T_Q2_K, o, a, i); break;
+        case T_Q3_K: unpack_run(T_Q3_K, o, a, i); break;
+        case T_IQ4_NL: unpack_run(T_IQ4_NL, o, a, i); break;
+        case T_IQ4_XS: unpack_run(T_IQ4_XS, o, a, i); break;
+        case T_MXFP4: unpack_run(T_MXFP4, o, a, i); break;
+        case T_TQ1_0: unpack_run(T_TQ1_0, o, a, i); break;
+        case T_TQ2_0: unpack_run(T_TQ2_0, o, a, i); break;
     }
 }
 
@@ -662,15 +748,16 @@ INLINE void packed(const int T, const int X, GLOBAL float* o, GLOBAL const float
             UNROLL for (int i = 0; i < X; i++) acc[i] = FMA(a[row[i] + l], y, acc[i]);
         }
     } else if (j < n) {
-        w += j * (k / 32 / RUNS(T)) * WORDS(T);
+        // Runs are counted from the start of the matrix: a row of MXFP4 may start in a pair.
+        idx first = j * (k / 32);
         for (idx run = lane; run < k / 32; run += 32) {
-            GLOBAL const ushort* b = w + run / RUNS(T) * WORDS(T);
-            idx s = run % RUNS(T);
-            float d0 = scale(T, b, s, 0), d1 = T == T_Q6_K ? scale(T, b, s, 1) : d0;
-            float shift = offset(T, b, s);
+            GLOBAL const ushort* b = w + (first + run) / RUNS(T) * WORDS(T);
+            idx s = (first + run) % RUNS(T);
+            float d0 = scale(T, b, s, 0), d1 = SIXTEEN(T) ? scale(T, b, s, 1) : d0;
+            float shift0 = offset(T, b, s, 0), shift1 = T == T_Q2_K ? offset(T, b, s, 1) : shift0;
             UNROLL for (idx q = 0; q < 8; q++) {
                 idx c = codes(T, b, s, q);
-                float d = q < 4 ? d0 : d1;
+                float d = q < 4 ? d0 : d1, shift = q < 4 ? shift0 : shift1;
                 float4 y;
                 y.x = FMA((float)((int)(c & 255) - ZERO(T)), d, shift);
                 y.y = FMA((float)((int)((c >> 8) & 255) - ZERO(T)), d, shift);
@@ -710,3 +797,10 @@ PACKED(packed_q5_1, T_Q5_1)
 PACKED(packed_q4_k, T_Q4_K)
 PACKED(packed_q5_k, T_Q5_K)
 PACKED(packed_q6_k, T_Q6_K)
+PACKED(packed_q2_k, T_Q2_K)
+PACKED(packed_q3_k, T_Q3_K)
+PACKED(packed_iq4_nl, T_IQ4_NL)
+PACKED(packed_iq4_xs, T_IQ4_XS)
+PACKED(packed_mxfp4, T_MXFP4)
+PACKED(packed_tq1_0, T_TQ1_0)
+PACKED(packed_tq2_0, T_TQ2_0)

@@ -7,7 +7,7 @@ use forja::{DType, Device, Rng, Status, Tensor, io, no_grad};
 use half::{bf16, f16};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ggml.safetensors");
-const PACKED: [(&str, DType); 10] = [
+const PACKED: [(&str, DType); 17] = [
     ("q8_0", DType::Q8_0),
     ("q4_0", DType::Q4_0),
     ("q4_1", DType::Q4_1),
@@ -16,6 +16,13 @@ const PACKED: [(&str, DType); 10] = [
     ("q4_k", DType::Q4K),
     ("q5_k", DType::Q5K),
     ("q6_k", DType::Q6K),
+    ("q2_k", DType::Q2K),
+    ("q3_k", DType::Q3K),
+    ("iq4_nl", DType::IQ4_NL),
+    ("iq4_xs", DType::IQ4_XS),
+    ("mxfp4", DType::MXFP4),
+    ("tq1_0", DType::TQ1_0),
+    ("tq2_0", DType::TQ2_0),
     ("f16", DType::F16),
     ("bf16", DType::BF16),
 ];
@@ -43,6 +50,16 @@ fn on_host(dev: &Device) -> bool {
     *dev == Device::cpu() || dev.name().contains("matrix products")
 }
 
+/// How much more the products of a format may lose than those of 4 bits or more: with 2-bit and
+/// ternary weights, rounding the activations to 8 bits moves ggml's own product up to 1.1 % away
+/// from the exact one.
+fn loose(dtype: DType) -> f32 {
+    match dtype {
+        DType::Q2K | DType::TQ1_0 | DType::TQ2_0 => 1.5,
+        _ => 1.0,
+    }
+}
+
 /// Largest difference relative to the largest value of `want`.
 fn error(got: &Tensor, want: &[f32]) -> f32 {
     let got = got.to_vec();
@@ -63,6 +80,14 @@ fn quantized_formats_match_ggml() {
         let values = fx[&format!("{name}.values")].to_vec();
         let product = fx[&format!("{name}.product")].to_vec();
         assert_eq!(w.to_dtype(dtype).to_bytes(), bytes, "{name} encoding");
+        let edge = fx[&format!("{name}.edge")].to_bytes();
+        let ours = fx["edge"].to_dtype(dtype).to_bytes();
+        let (elements, size) = dtype.block();
+        assert_eq!(ours.len(), edge.len());
+        for (i, (a, b)) in ours.chunks(size).zip(edge.chunks(size)).enumerate() {
+            let row = i * elements / w.shape()[1];
+            assert_eq!(a, b, "{name} encoding of block {i}, in edge case {row}");
+        }
         // Up to 8 activation rows take another path on the CPU than more.
         let exact = |x: &Tensor| {
             x.matmul_t(&Tensor::from_vec(values.clone(), w.shape(), &cpu))
@@ -78,13 +103,16 @@ fn quantized_formats_match_ggml() {
                 assert_eq!(y.dtype(), DType::F32);
                 // ggml rounds activations to 8 bits. The CPU does the same, except that it does not
                 // round the scale of blocks of 32 to half precision. GPUs do not round them at all,
-                // and ggml rounds them to bf16 for a bf16 product.
+                // and ggml rounds them to bf16 for a bf16 product. Blocks of 256 keep an f32 scale
+                // in ggml too.
                 let ggml = error(&y, &product[..y.len()]);
+                let loose = loose(dtype);
                 let limit = match (on_host(&dev), dtype) {
-                    (true, DType::Q4K | DType::Q5K | DType::Q6K) | (_, DType::F16) => 1e-6,
+                    (true, _) if dtype.is_quantized() && dtype.block().0 == 256 => 1e-6,
+                    (_, DType::F16) => 1e-6,
                     (_, DType::BF16) => 5e-3,
                     (true, _) => 1.5e-3,
-                    _ => 1e-2,
+                    _ => 1e-2 * loose,
                 };
                 assert!(
                     ggml < limit,
@@ -92,7 +120,7 @@ fn quantized_formats_match_ggml() {
                 );
                 let e = error(&y, &exact(&x));
                 let limit = if on_host(&dev) && dtype.is_quantized() {
-                    1e-2
+                    1e-2 * loose
                 } else {
                     2e-6
                 };
@@ -108,7 +136,12 @@ fn products_with_packed_weights_agree_with_wide_ones() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(21);
     for (_, dtype) in PACKED {
-        let k = if dtype.is_quantized() { 1280 } else { 777 };
+        // An odd number of blocks of 32 per row: GPUs read MXFP4 blocks in pairs.
+        let k = match dtype.block().0 {
+            256 => 1280,
+            32 => 1312,
+            _ => 777,
+        };
         let w = Tensor::randn(&[131, k], &mut rng, &cpu).to_dtype(dtype);
         let wide = w.to_dtype(DType::F32);
         for m in [1, 2, 6, 40, 150] {
@@ -118,7 +151,7 @@ fn products_with_packed_weights_agree_with_wide_ones() {
                 let y = x.to_device(&dev).matmul_t(&w.to_device(&dev));
                 let e = error(&y, &want);
                 let limit = if on_host(&dev) && dtype.is_quantized() {
-                    1e-2
+                    1e-2 * loose(dtype)
                 } else {
                     5e-6
                 };

@@ -124,7 +124,7 @@ fn rows(job: &Job, b: &mut Blocks, r0: usize, r1: usize) {
                     let t: i32 = pairs.map(|(&u, &q)| u as i32 * q as i32).sum();
                     let sum = sums[at / 16];
                     scaled += b.scale[at / f.sub] * (t - f.zero * sum);
-                    mins += b.min[at / 32] * sum;
+                    mins += b.min[at / f.sub] * sum;
                 }
                 total += d * (b.d[g] * scaled as f32 + b.o[g] * mins as f32);
             }
@@ -180,6 +180,28 @@ mod x86 {
                 _mm256_and_si256(_mm256_cmpeq_epi8(bits, mask), _mm256_set1_epi8(16))
             };
             let shift = |v, count: usize| _mm256_srl_epi16(v, _mm_cvtsi32_si128(count as i32));
+            // Four 2-bit codes per byte, across 32 bytes for every 128 elements.
+            let pairs = |at: usize| {
+                let v = shift(load(at + run / 4 * 32), run % 4 * 2);
+                _mm256_and_si256(v, _mm256_set1_epi8(3))
+            };
+            let table = |v, t: &[u8; 16]| {
+                let t = _mm256_broadcastsi128_si256(_mm_loadu_si128(t.as_ptr().cast()));
+                _mm256_shuffle_epi8(t, v)
+            };
+            match dtype {
+                DType::Q2K => return pairs(16),
+                DType::Q3K => {
+                    let high = _mm256_and_si256(shift(load(0), run), _mm256_set1_epi8(1));
+                    return _mm256_or_si256(pairs(32), _mm256_slli_epi16(high, 2));
+                }
+                DType::IQ4_NL => return table(nibbles(2), &quant::IQ4),
+                DType::IQ4_XS => return table(nibbles(8 + run * 16), &quant::IQ4),
+                DType::MXFP4 => return table(nibbles(1), &quant::FP4),
+                DType::TQ2_0 => return pairs(0),
+                DType::TQ1_0 => return tq1(b, run),
+                _ => {}
+            }
             match dtype {
                 DType::Q8_0 => _mm256_xor_si256(load(2), _mm256_set1_epi8(-128)),
                 DType::Q4_0 => nibbles(2),
@@ -200,6 +222,45 @@ mod x86 {
                     _mm256_or_si256(_mm256_and_si256(low, low4), _mm256_slli_epi16(high, 4))
                 }
             }
+        }
+    }
+
+    /// The codes of run `run` of a `TQ1_0` block: [`quant::trit`] of the bytes of [`quant::tq1_place`],
+    /// with byte products done in 16 bits.
+    #[inline(always)]
+    unsafe fn tq1(b: *const u8, run: usize) -> __m256i {
+        unsafe {
+            let pow = |n: usize| _mm_set1_epi8(quant::POW3[n] as i8);
+            let middle = _mm_loadu_si128(b.add(32).cast());
+            let (bytes, times) = match run {
+                0..5 => (
+                    _mm256_loadu_si256(b.cast()),
+                    _mm256_set1_epi8(quant::POW3[run] as i8),
+                ),
+                5 | 6 => (
+                    _mm256_set_m128i(middle, middle),
+                    _mm256_set_m128i(pow(2 * run - 9), pow(2 * run - 10)),
+                ),
+                _ => {
+                    let last = _mm_set1_epi32(b.add(48).cast::<i32>().read_unaligned());
+                    let times = _mm_set_epi32(0x1b1b_1b1b, 0x0909_0909, 0x0303_0303, 0x0101_0101);
+                    (
+                        _mm256_set_m128i(last, middle),
+                        _mm256_set_m128i(times, pow(4)),
+                    )
+                }
+            };
+            let low = _mm256_set1_epi16(0xff);
+            let high = |v| _mm256_srli_epi16(v, 8);
+            // Bytes times bytes, modulo 256.
+            let even = _mm256_and_si256(_mm256_mullo_epi16(bytes, times), low);
+            let odd = _mm256_slli_epi16(_mm256_mullo_epi16(high(bytes), high(times)), 8);
+            let q = _mm256_or_si256(even, odd);
+            // The top trit: 3 q / 256.
+            let three = _mm256_set1_epi16(3);
+            let even = high(_mm256_mullo_epi16(_mm256_and_si256(q, low), three));
+            let odd = _mm256_andnot_si256(low, _mm256_mullo_epi16(high(q), three));
+            _mm256_or_si256(even, odd)
         }
     }
 
@@ -261,13 +322,17 @@ mod x86 {
                 let b = w.add(g * size);
                 if f.group == 32 {
                     if g % 8 == 0 {
+                        let block = |i: usize| w.add((g + i).min(groups - 1) * size);
                         let header = |at: usize| {
                             widen(std::array::from_fn(|i| {
-                                let g = (g + i).min(groups - 1);
-                                w.add(g * size + at).cast::<i16>().read_unaligned()
+                                block(i).add(at).cast::<i16>().read_unaligned()
                             }))
                         };
-                        scale = header(0);
+                        scale = if dtype == DType::MXFP4 {
+                            std::array::from_fn(|i| quant::e8m0_half(*block(i)))
+                        } else {
+                            header(0)
+                        };
                         if has_min {
                             min = header(2);
                         }
@@ -286,37 +351,51 @@ mod x86 {
                     }
                     continue;
                 }
-                let six = dtype == DType::Q6K;
-                let d = half_at(b, if six { 208 } else { 0 });
-                let mut scaled = [_mm256_setzero_si256(); R];
-                // Integer scales of the 16 half runs or the 8 runs, and the minimums.
-                let (scales, mins, base) = if six {
-                    let s = _mm_loadu_si128(b.add(192).cast());
-                    let high = _mm_unpackhi_epi64(s, s);
-                    (
-                        [_mm256_cvtepi8_epi32(s), _mm256_cvtepi8_epi32(high)],
-                        _mm256_setzero_si256(),
-                        d * -(f.zero as f32),
-                    )
-                } else {
-                    let (s, m) = quant::scales_mins(&*b.add(4).cast());
-                    let wide =
-                        |v: [u8; 8]| _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(i64::from_le_bytes(v)));
-                    ([wide(s), wide(s)], wide(m), -half_at(b, 2))
-                };
-                for run in 0..8 {
-                    let u = codes(dtype, b, run);
-                    let s = if six {
+                if !matches!(dtype, DType::Q4K | DType::Q5K) {
+                    let (d, o, scales, mins) = sixteen(dtype, b);
+                    let mut scaled = [_mm256_setzero_si256(); R];
+                    for run in 0..8 {
+                        let u = codes(dtype, b, run);
                         // Scale 2 run for the first 16 codes, scale 2 run + 1 for the others.
                         let at = (run % 4 * 2) as i32;
                         let pick = _mm256_add_epi32(
                             _mm256_set1_epi32(at),
                             _mm256_set_epi32(1, 1, 1, 1, 0, 0, 0, 0),
                         );
-                        _mm256_permutevar8x32_epi32(scales[run / 4], pick)
-                    } else {
-                        _mm256_permutevar8x32_epi32(scales[0], _mm256_set1_epi32(run as i32))
-                    };
+                        let s = _mm256_permutevar8x32_epi32(scales[run / 4], pick);
+                        for (r, scaled) in scaled.iter_mut().enumerate() {
+                            let t = products(u, codes_at(r, g * 256 + run * 32));
+                            *scaled = _mm256_add_epi32(*scaled, _mm256_mullo_epi32(t, s));
+                        }
+                    }
+                    for r in 0..R {
+                        let (a, b) = (sums_at(r, g * 16), sums_at(r, g * 16 + 8));
+                        let x = scale_of(r, g);
+                        // The zero point in integers, where it cancels exactly.
+                        let dot = |s: [__m256i; 2]| {
+                            let a = _mm256_mullo_epi32(a, s[0]);
+                            _mm256_add_epi32(a, _mm256_mullo_epi32(b, s[1]))
+                        };
+                        let shift = _mm256_mullo_epi32(dot(scales), _mm256_set1_epi32(f.zero));
+                        let scaled = _mm256_cvtepi32_ps(_mm256_sub_epi32(scaled[r], shift));
+                        total[r] = _mm256_fmadd_ps(scaled, _mm256_set1_ps(d * x), total[r]);
+                        if let Some(mins) = mins {
+                            let mins = _mm256_cvtepi32_ps(dot(mins));
+                            total[r] = _mm256_fmadd_ps(mins, _mm256_set1_ps(o * x), total[r]);
+                        }
+                    }
+                    continue;
+                }
+                let d = half_at(b, 0);
+                let mut scaled = [_mm256_setzero_si256(); R];
+                // Integer scales of the 8 runs, and the minimums.
+                let (s, m) = quant::scales_mins(&*b.add(4).cast());
+                let wide =
+                    |v: [u8; 8]| _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(i64::from_le_bytes(v)));
+                let (scales, mins, base) = (wide(s), wide(m), -half_at(b, 2));
+                for run in 0..8 {
+                    let u = codes(dtype, b, run);
+                    let s = _mm256_permutevar8x32_epi32(scales, _mm256_set1_epi32(run as i32));
                     for (r, scaled) in scaled.iter_mut().enumerate() {
                         let t = products(u, codes_at(r, g * 256 + run * 32));
                         *scaled = _mm256_add_epi32(*scaled, _mm256_mullo_epi32(t, s));
@@ -324,13 +403,8 @@ mod x86 {
                 }
                 for r in 0..R {
                     let (a, b) = (sums_at(r, g * 16), sums_at(r, g * 16 + 8));
-                    let others = if six {
-                        let a = _mm256_mullo_epi32(a, scales[0]);
-                        _mm256_add_epi32(a, _mm256_mullo_epi32(b, scales[1]))
-                    } else {
-                        let sums = _mm256_permute4x64_epi64(_mm256_hadd_epi32(a, b), 0b11_01_10_00);
-                        _mm256_mullo_epi32(sums, mins)
-                    };
+                    let sums = _mm256_permute4x64_epi64(_mm256_hadd_epi32(a, b), 0b11_01_10_00);
+                    let others = _mm256_mullo_epi32(sums, mins);
                     let x = scale_of(r, g);
                     let scaled = _mm256_cvtepi32_ps(scaled[r]);
                     total[r] = _mm256_fmadd_ps(scaled, _mm256_set1_ps(d * x), total[r]);
@@ -339,6 +413,60 @@ mod x86 {
                 }
             }
             std::array::from_fn(|r| sum(total[r]) + rest[r])
+        }
+    }
+
+    /// The header of a block of 256 with a scale per 16 elements: `d`, `o`, the 16 integer scales
+    /// and the minimums, if any, 8 per register.
+    #[inline(always)]
+    unsafe fn sixteen(
+        dtype: DType,
+        b: *const u8,
+    ) -> (f32, f32, [__m256i; 2], Option<[__m256i; 2]>) {
+        unsafe {
+            let signed = |s: __m128i| {
+                [
+                    _mm256_cvtepi8_epi32(s),
+                    _mm256_cvtepi8_epi32(_mm_unpackhi_epi64(s, s)),
+                ]
+            };
+            let load = |s: &[i8; 16]| signed(_mm_loadu_si128(s.as_ptr().cast()));
+            match dtype {
+                DType::Q6K => (
+                    half_at(b, 208),
+                    0.0,
+                    signed(_mm_loadu_si128(b.add(192).cast())),
+                    None,
+                ),
+                DType::Q3K => (
+                    half_at(b, 108),
+                    0.0,
+                    load(&quant::q3_scales(&*b.add(96).cast())),
+                    None,
+                ),
+                DType::Q2K => {
+                    let v = _mm_loadu_si128(b.cast());
+                    let low4 = _mm_set1_epi8(15);
+                    let s = _mm_and_si128(v, low4);
+                    let m = _mm_and_si128(_mm_srli_epi16(v, 4), low4);
+                    (half_at(b, 80), -half_at(b, 82), signed(s), Some(signed(m)))
+                }
+                DType::IQ4_XS => {
+                    let s = quant::iq4_scales(std::slice::from_raw_parts(b, 8));
+                    (
+                        half_at(b, 0),
+                        0.0,
+                        load(&std::array::from_fn(|j| s[j / 2])),
+                        None,
+                    )
+                }
+                DType::TQ1_0 | DType::TQ2_0 => {
+                    let at = if dtype == DType::TQ1_0 { 52 } else { 64 };
+                    let one = _mm256_set1_epi32(1);
+                    (half_at(b, at), 0.0, [one, one], None)
+                }
+                _ => unreachable!("{dtype:?} has no scale per 16"),
+            }
         }
     }
 
@@ -388,7 +516,7 @@ mod x86 {
     #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
     pub fn rows_vnni(job: &Job, _: &mut Blocks, r0: usize, r1: usize) {
         let products = |u, q| _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, q);
-        rows_of_any!(job, r0, r1, products, Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q4K Q5K Q6K)
+        rows_of_any!(job, r0, r1, products, Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q4K Q5K Q6K Q2K Q3K IQ4_NL IQ4_XS MXFP4 TQ1_0 TQ2_0)
     }
     #[target_feature(enable = "avx2,fma,f16c")]
     pub fn rows_avx2(job: &Job, _: &mut Blocks, r0: usize, r1: usize) {
@@ -402,7 +530,7 @@ mod x86 {
             );
             _mm256_permute4x64_epi64(_mm256_hadd_epi32(low, high), 0b11_01_10_00)
         };
-        rows_of_any!(job, r0, r1, products, Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q4K Q5K Q6K)
+        rows_of_any!(job, r0, r1, products, Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q4K Q5K Q6K Q2K Q3K IQ4_NL IQ4_XS MXFP4 TQ1_0 TQ2_0)
     }
     #[target_feature(enable = "avx2,fma,f16c")]
     fn unpack(dtype: DType, bytes: &[u8], b: &mut Blocks) {
@@ -478,8 +606,9 @@ mod x86 {
                     let s = _mm512_set1_epi32(b.scale[((r + i) * k + at) / f.sub]);
                     let v = _mm512_mullo_epi32(_mm512_sub_epi32(t[i], shift), s);
                     scaled[i] = _mm512_add_epi32(scaled[i], v);
-                    if f.sub == 32 && f.zero == 0 {
-                        let m = _mm512_set1_epi32(b.min[((r + i) * k + at) / 32]);
+                    // The formats with a minimum are those without a zero point.
+                    if f.zero == 0 {
+                        let m = _mm512_set1_epi32(b.min[((r + i) * k + at) / f.sub]);
                         mins[i] = _mm512_add_epi32(mins[i], _mm512_mullo_epi32(sum, m));
                     }
                 }

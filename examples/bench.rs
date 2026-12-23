@@ -80,6 +80,13 @@ fn main() -> Result<(), forja::Error> {
             DType::Q4K,
             DType::Q5K,
             DType::Q6K,
+            DType::Q2K,
+            DType::Q3K,
+            DType::IQ4_NL,
+            DType::IQ4_XS,
+            DType::MXFP4,
+            DType::TQ1_0,
+            DType::TQ2_0,
         ] {
             let w = w.to_dtype(dtype);
             let ms = [1, 4, 16, 32, 64, 256].map(|m| {

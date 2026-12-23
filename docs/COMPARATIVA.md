@@ -33,10 +33,10 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Autograd | ✅ | ✅ | ✅ |
 | Segundas derivadas | ❌ | ✅ | No comprobado |
 | Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `i32`, `u8`, `bool` | ✅ | ✅ |
-| Cuantización | 🟡 pesos en 8 formatos de GGUF, solo inferencia | ✅ | ✅ |
+| Cuantización | 🟡 pesos en 15 formatos de GGUF (todos menos los IQ de rejilla), solo inferencia | ✅ | ✅ |
 | Compilación o fusión de operaciones | ❌ | ✅ | ✅ |
 | Varias GPU | ❌ | ✅ | ✅ |
-| Importar ONNX | ❌ | ❌ solo exporta | ✅ |
+| Importar ONNX | 🟡 ejecuta los tests de operadores; sin lector de modelos | ❌ solo exporta | ✅ |
 | safetensors | ✅ | ✅ con su librería | ✅ |
 | Cargar `.pt` | ❌ | ✅ | ✅ |
 | Carga de datos y métricas | ❌ | ✅ | ✅ |

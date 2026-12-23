@@ -26,10 +26,24 @@ pub enum DType {
     Q4K,
     Q5K,
     Q6K,
+    /// Blocks of 256 2-bit codes, with a 4-bit scale and minimum per 16.
+    Q2K,
+    /// Blocks of 256 3-bit codes, with a 6-bit scale per 16.
+    Q3K,
+    /// Blocks of 32 4-bit indices into a fixed table of 16 values, with a scale.
+    IQ4_NL,
+    /// `IQ4_NL` in blocks of 256, with a 6-bit scale per 32.
+    IQ4_XS,
+    /// Blocks of 32 4-bit floats (E2M1) with a power-of-two scale (E8M0), as in gpt-oss.
+    MXFP4,
+    /// Blocks of 256 ternary codes (-1, 0 or 1), five per byte, with a scale, as in BitNet.
+    TQ1_0,
+    /// Blocks of 256 ternary codes, four per byte.
+    TQ2_0,
 }
 
 impl DType {
-    pub const ALL: [DType; 14] = [
+    pub const ALL: [DType; 21] = [
         DType::F32,
         DType::F16,
         DType::BF16,
@@ -44,6 +58,13 @@ impl DType {
         DType::Q4K,
         DType::Q5K,
         DType::Q6K,
+        DType::Q2K,
+        DType::Q3K,
+        DType::IQ4_NL,
+        DType::IQ4_XS,
+        DType::MXFP4,
+        DType::TQ1_0,
+        DType::TQ2_0,
     ];
 
     /// `F32`, `F16` or `BF16`: the types that can have gradients.
@@ -67,6 +88,13 @@ impl DType {
             DType::Q4K => (256, 144),
             DType::Q5K => (256, 176),
             DType::Q6K => (256, 210),
+            DType::Q2K => (256, 84),
+            DType::Q3K => (256, 110),
+            DType::IQ4_NL => (32, 18),
+            DType::IQ4_XS => (256, 136),
+            DType::MXFP4 => (32, 17),
+            DType::TQ1_0 => (256, 54),
+            DType::TQ2_0 => (256, 66),
         }
     }
     /// Bytes of `len` elements.

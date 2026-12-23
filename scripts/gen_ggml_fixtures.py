@@ -41,7 +41,10 @@ get_rows = declare(base, "ggml_get_rows", P, P, P, P)
 compute = declare(cpu, "ggml_graph_compute_with_ctx", C.c_int, P, P, C.c_int)
 declare(cpu, "ggml_cpu_init", None)()
 
-TYPES = dict(q4_0=2, q4_1=3, q5_0=6, q5_1=7, q8_0=8, q4_k=12, q5_k=13, q6_k=14, f16=1, bf16=30)
+TYPES = dict(
+    q4_0=2, q4_1=3, q5_0=6, q5_1=7, q8_0=8, q2_k=10, q3_k=11, q4_k=12, q5_k=13, q6_k=14,
+    iq4_nl=20, iq4_xs=23, tq1_0=34, tq2_0=35, mxfp4=39, f16=1, bf16=30,
+)
 F32, I32 = 0, 26
 M, K, N = 17, 512, 12
 
@@ -50,7 +53,20 @@ rng = np.random.default_rng(0)
 w = rng.standard_normal((N, K), dtype=np.float32) * np.exp(rng.standard_normal((N, K // 32, 1), dtype=np.float32)).repeat(32, 2).reshape(N, K)
 w += rng.standard_normal((N, K // 32, 1), dtype=np.float32).repeat(32, 2).reshape(N, K) * 0.5
 x = rng.standard_normal((M, K), dtype=np.float32)
-out = {"w": w, "x": x}
+# Cases the quantizers branch on: zeros, constant runs, scales that round to 0 next to large ones,
+# single values, powers of two and halfway points.
+edge = rng.standard_normal((8, K), dtype=np.float32)
+edge[0] = 0
+edge[1, :256] = 0.75
+edge[1, 256:] = -3
+edge[2] *= np.repeat(10.0 ** rng.integers(-6, 3, K // 16), 16).astype(np.float32)
+edge[3] = 0
+edge[3, ::37] = rng.standard_normal(len(edge[3, ::37]), dtype=np.float32) * 5
+edge[4] = 2.0 ** rng.integers(-8, 8, K).astype(np.float32) * rng.choice([-1, 1], K)
+edge[5] = rng.integers(-16, 17, K).astype(np.float32) / 4
+edge[6] *= np.repeat(10.0 ** rng.integers(-20, 1, K // 32), 32).astype(np.float32)
+edge[7, ::2] = 0
+out = {"w": w, "x": x, "edge": edge}
 
 
 def array(t, shape, dtype=np.float32):
@@ -70,6 +86,9 @@ for name, kind in TYPES.items():
     expand(graph, values)
     assert compute(ctx, graph, 1) == 0
     out[f"{name}.bytes"] = array(tw, -1, np.uint8)
+    edge_bytes = np.zeros(int(nbytes(tw)) * len(edge) // N, np.uint8)
+    quantize(kind, edge.ctypes.data, edge_bytes.ctypes.data, 0, len(edge), K, None)
+    out[f"{name}.edge"] = edge_bytes
     out[f"{name}.values"] = array(values, (N, K))
     out[f"{name}.product"] = array(product, (M, N))
     exact = x @ out[f"{name}.values"].T

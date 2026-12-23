@@ -364,8 +364,49 @@ fn unpack_fn(ty: DType) -> String {
         _ => {}
     }
     let (elements, bytes) = ty.block();
+    // MXFP4 blocks have 17 bytes: they are read in pairs, one run each.
+    let (runs, words) = if ty == DType::MXFP4 {
+        (2, 17)
+    } else {
+        (elements / 32, bytes / 2)
+    };
+    const IQ4: &str = "0x3f2d1801u, 0x766a5d4fu, 0xa6998d81u, 0xf1d9c5b5u";
+    const FP4: &str = "0x0f0e0d0cu, 0x18141210u, 0x090a0b0cu, 0x00040608u";
     // Codes of elements 4q..4q+4 of run `s` of 32 elements, one per byte.
+    let table = |at: &str, values: &str| {
+        format!(
+            "return lut((bytes4(b, {at} + 4u * (q % 4u)) >> (q / 4u * 4u)) & 0x0f0f0f0fu, {values});"
+        )
+    };
+    let codes: &str = &match ty {
+        DType::Q2K => "return (bytes4(b, 16u + s / 4u * 32u + 4u * q) >> (s % 4u * 2u)) & 0x03030303u;".into(),
+        DType::Q3K => "return ((bytes4(b, 32u + s / 4u * 32u + 4u * q) >> (s % 4u * 2u)) & 0x03030303u)
+                | (((bytes4(b, 4u * q) >> s) & 0x01010101u) << 2u);"
+            .into(),
+        DType::TQ2_0 => "return (bytes4(b, s / 4u * 32u + 4u * q) >> (s % 4u * 2u)) & 0x03030303u;".into(),
+        DType::IQ4_NL => table("2u", IQ4),
+        DType::IQ4_XS => table("8u + 16u * s", IQ4),
+        DType::MXFP4 => table("17u * s + 1u", FP4),
+        // Elements 0..160 are 5 trits of bytes 0..32, 160..240 5 of bytes 32..48, the last 16 are
+        // 4 of bytes 48..52. Byte times 3^n modulo 256 has trit n on top.
+        DType::TQ1_0 => "let e = s * 32u + 4u * q;
+            var at = 48u;
+            var n = 0u;
+            if (e < 160u) { at = e % 32u; n = e / 32u; }
+            else if (e < 240u) { at = 32u + (e - 160u) % 16u; n = (e - 160u) / 16u; }
+            else { n = (e - 240u) / 4u; }
+            let v = bytes4(b, at);
+            let times = select(select(select(select(81u, 27u, n == 3u), 9u, n == 2u), 3u, n == 1u), 1u, n == 0u);
+            var y = 0u;
+            for (var c = 0u; c < 4u; c++) {
+                y |= ((((((v >> (8u * c)) & 255u) * times) & 255u) * 3u) >> 8u) << (8u * c);
+            }
+            return y;"
+            .into(),
+        _ => String::new(),
+    };
     let codes = match ty {
+        _ if !codes.is_empty() => codes,
         DType::Q8_0 => "return word(b + 1u + 2u * q) ^ 0x80808080u;",
         DType::Q4_0 => "return nibbles(b + 1u, q);",
         DType::Q4_1 => "return nibbles(b + 2u, q);",
@@ -384,7 +425,30 @@ fn unpack_fn(ty: DType) -> String {
         }
     };
     let (scale, shift) = match ty {
-        DType::Q8_0 | DType::Q4_0 | DType::Q5_0 => ("return f16_at(b);", "return 0.0;"),
+        DType::Q8_0 | DType::Q4_0 | DType::Q5_0 | DType::IQ4_NL => ("return f16_at(b);", "return 0.0;"),
+        DType::Q2K => (
+            "return f16_at(b + 40u) * f32(byte(b, 2u * s + h) & 15u);",
+            "return -f16_at(b + 41u) * f32(byte(b, 2u * s + h) >> 4u);",
+        ),
+        DType::Q3K => (
+            "let j = 2u * s + h;
+            let low = select(byte(b, 88u + j) >> 4u, byte(b, 96u + j) & 15u, j < 8u);
+            let high = (byte(b, 104u + j % 4u) >> (2u * (j / 4u))) & 3u;
+            return f16_at(b + 54u) * (f32(low | (high << 4u)) - 32.0);",
+            "return 0.0;",
+        ),
+        DType::IQ4_XS => (
+            "let ls = ((byte(b, 4u + s / 2u) >> (4u * (s % 2u))) & 15u) | (((u16_at(b + 1u) >> (2u * s)) & 3u) << 4u);
+            return f16_at(b) * (f32(ls) - 32.0);",
+            "return 0.0;",
+        ),
+        DType::MXFP4 => (
+            "let e = byte(b, 17u * s);
+            return bitcast<f32>(select((e - 1u) << 23u, 0x00200000u << (e & 1u), e < 2u));",
+            "return 0.0;",
+        ),
+        DType::TQ1_0 => ("return f16_at(b + 26u);", "return 0.0;"),
+        DType::TQ2_0 => ("return f16_at(b + 32u);", "return 0.0;"),
         DType::Q4_1 | DType::Q5_1 => ("return f16_at(b);", "return f16_at(b + 1u);"),
         DType::Q4K | DType::Q5K => (
             "if (s < 4u) { return f16_at(b) * f32(byte(b, 4u + s) & 63u); }
@@ -415,12 +479,26 @@ fn nibbles(i: u32, q: u32) -> u32 {{
 fn fifth(h: u32) -> u32 {{
     return ((h & 1u) | ((h & 2u) << 7u) | ((h & 4u) << 14u) | ((h & 8u) << 21u)) << 4u;
 }}
+fn bytes4(b: u32, o: u32) -> u32 {{
+    if (o % 2u == 0u) {{ return word(b + o / 2u); }}
+    let i = b + o / 2u;
+    return (u16_at(i) >> 8u) | (u16_at(i + 1u) << 8u) | ((u16_at(i + 2u) & 255u) << 24u);
+}}
+fn lut(n: u32, t0: u32, t1: u32, t2: u32, t3: u32) -> u32 {{
+    var y = 0u;
+    for (var e = 0u; e < 4u; e++) {{
+        let c = (n >> (8u * e)) & 15u;
+        let t = select(select(t3, t2, c < 12u), select(t1, t0, c < 4u), c < 8u);
+        y |= ((t >> (c % 4u * 8u)) & 255u) << (8u * e);
+    }}
+    return y;
+}}
 fn codes(b: u32, s: u32, q: u32) -> u32 {{ {codes} }}
 fn scale(b: u32, s: u32, h: u32) -> f32 {{ {scale} }}
-fn shift(b: u32, s: u32) -> f32 {{ {shift} }}
+fn shift(b: u32, s: u32, h: u32) -> f32 {{ {shift} }}
 ",
-        elements / 32,
-        bytes / 2,
+        runs,
+        words,
         crate::quant::format(ty).zero as f32,
     )
 }
@@ -519,7 +597,7 @@ impl Backend for Gpu {
                 1,
                 "let run = i / 32u;\nlet b = run / RUNS * WORDS;\nlet s = run % RUNS;\n\
                  let e = i % 32u;\nlet c = (codes(b, s, e / 4u) >> (8u * (e % 4u))) & 255u;\n\
-                 o[i] = scale(b, s, e / 16u) * (f32(c) - ZERO) + shift(b, s);",
+                 o[i] = scale(b, s, e / 16u) * (f32(c) - ZERO) + shift(b, s, e / 16u);",
             ),
         };
         let words = len.div_ceil(per);
@@ -570,13 +648,15 @@ impl Backend for Gpu {
             let sum = if ty.is_quantized() {
                 format!(
                     "for (var run = lane; run < k / 32u; run += 32u) {{
-        let b = (j * (k / 32u / RUNS) + run / RUNS) * WORDS;
-        let s = run % RUNS;
+        // Counted from the start of the matrix: a row of MXFP4 may start in a pair of blocks.
+        let g = j * (k / 32u) + run;
+        let b = g / RUNS * WORDS;
+        let s = g % RUNS;
         let d = vec2<f32>(scale(b, s, 0u), scale(b, s, 1u));
-        let add = shift(b, s);
+        let add = vec2<f32>(shift(b, s, 0u), shift(b, s, 1u));
         for (var q = 0u; q < 8u; q++) {{
             let c = codes(b, s, q);
-            let y = (vec4<f32>(vec4<u32>(c, c >> 8u, c >> 16u, c >> 24u) & vec4<u32>(255u)) - ZERO) * d[q / 4u] + add;
+            let y = (vec4<f32>(vec4<u32>(c, c >> 8u, c >> 16u, c >> 24u) & vec4<u32>(255u)) - ZERO) * d[q / 4u] + add[q / 4u];
             let at = rows + run * 32u + q * 4u;
             {}
         }}

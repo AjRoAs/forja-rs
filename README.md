@@ -37,7 +37,7 @@ opt.step(&loss.backward());
 ## Qué incluye
 
 - **Tensores:** densos, con broadcasting.
-- **Tipos:** `f32`, `f16`, `bf16`, `i32`, `u8`, `bool` y los cuantizados de GGUF `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K` y `Q6_K`, byte a byte iguales a los de ggml. `layer.weight.convert(DType::Q4K)` cuantiza una capa.
+- **Tipos:** `f32`, `f16`, `bf16`, `i32`, `u8`, `bool` y los cuantizados de GGUF `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `TQ1_0` y `TQ2_0`, byte a byte iguales a los de ggml. `layer.weight.convert(DType::Q4K)` cuantiza una capa.
 - **Capas:** `Linear`, `Conv2d`, `LayerNorm`, `Embedding`, `SelfAttention`, `TransformerBlock`, dropout y max-pooling.
 - **Optimizadores:** `Sgd` con momento y `AdamW`.
 - **Pesos:** safetensors, con nombres y formas de PyTorch para las capas básicas. Cada tensor conserva su tipo; F64 pasa a `f32`. Los cuantizados no se guardan en safetensors, que no los admite.
