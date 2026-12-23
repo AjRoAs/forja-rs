@@ -119,6 +119,7 @@ impl Device {
     /// | `openvino:NAME` | Intel device: `NPU`, `GPU`, `CPU` |
     /// | `coreml` | Apple Neural Engine |
     /// | `qnn` | Qualcomm NPU |
+    /// | `webgl` | Browsers without WebGPU |
     ///
     /// `:0` may be left out, and `openvino` alone means its NPU.
     pub fn open(id: &str) -> Result<Device> {
@@ -143,7 +144,7 @@ impl Device {
     pub async fn open_async(id: &str) -> Result<Device> {
         #[cfg(all(feature = "gpu", target_arch = "wasm32"))]
         match split_id(id) {
-            ("best", _) => return Ok(open_web_gpu().await.unwrap_or_else(|_| Device::cpu())),
+            ("best", _) => return Ok(open_web_gpu().await.unwrap_or_else(|_| Device::best())),
             ("gpu", "0") => return open_web_gpu().await,
             _ => {}
         }
@@ -195,6 +196,12 @@ impl Device {
                 status,
             )
         }));
+        #[cfg(all(feature = "webgl", target_arch = "wasm32", not(target_feature = "atomics")))]
+        if let Ok(d) = Device::open("webgl") {
+            let software = ["SwiftShader", "llvmpipe", "Basic Render"].iter().any(|s| d.name().contains(s));
+            let kind = if software { DeviceKind::SoftwareGpu } else { DeviceKind::Gpu };
+            out.push(info("webgl".into(), kind, d.name(), Status::Tested));
+        }
         #[cfg(feature = "native")]
         {
             use crate::backend::native;
@@ -299,6 +306,8 @@ fn create(api: &str, arg: &str) -> Result<Arc<dyn Backend>> {
             let gpu = pollster::block_on(crate::backend::gpu::Gpu::open(adapter))?;
             Ok(Arc::new(gpu))
         }
+        #[cfg(all(feature = "webgl", target_arch = "wasm32", not(target_feature = "atomics")))]
+        "webgl" => Ok(Arc::new(crate::backend::webgl::WebGl::new()?)),
         #[cfg(feature = "native")]
         "cuda" => Ok(Arc::new(crate::backend::native::cuda(index()?)?)),
         #[cfg(feature = "native")]

@@ -25,6 +25,8 @@ pub mod offload;
 pub mod openvino;
 #[cfg(feature = "npu")]
 pub mod qnn;
+#[cfg(all(feature = "webgl", target_arch = "wasm32", not(target_feature = "atomics")))]
+pub mod webgl;
 #[cfg(all(feature = "npu", target_os = "linux", target_arch = "x86_64"))]
 pub mod xdna;
 
@@ -395,7 +397,7 @@ pub(crate) fn collapse<const S: usize>(
 }
 
 /// Groups `idx` by destination row: `(starts, order)` with `starts.len() == rows + 1`.
-#[cfg(any(feature = "gpu", feature = "native"))]
+#[cfg(any(feature = "gpu", feature = "native", all(feature = "webgl", target_arch = "wasm32")))]
 pub(crate) fn group_rows(idx: &[u32], rows: usize) -> (Vec<u32>, Vec<u32>) {
     let mut starts = vec![0u32; rows + 1];
     for &i in idx {
@@ -414,7 +416,7 @@ pub(crate) fn group_rows(idx: &[u32], rows: usize) -> (Vec<u32>, Vec<u32>) {
 }
 
 /// Neighbours folded by one pass of a GPU tree reduction, which also keeps sums accurate.
-#[cfg(any(feature = "gpu", feature = "native"))]
+#[cfg(any(feature = "gpu", feature = "native", all(feature = "webgl", target_arch = "wasm32")))]
 pub(crate) const REDUCE_FAN: usize = 64;
 
 /// How a GPU cuts the inner axis of a product: `(parts, inner size of each part)`.

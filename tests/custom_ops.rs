@@ -8,13 +8,21 @@ use forja::custom::{self, Kernel};
 use forja::{DType, Device, Status, Tensor};
 use std::sync::Arc;
 use swish::Swish;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+/// A browser has no environment, so there the variable is read when the test is compiled.
+fn test_devices() -> Option<String> {
+    let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));
+    std::env::var("FORJA_TEST_DEVICES").ok().or(fixed.map(String::from))
+}
 
 /// Devices with their ids, the CPU first.
 fn devices() -> Vec<(String, Device)> {
     // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
-    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
-        Ok(only) => only.split(',').map(String::from).collect(),
-        Err(_) => {
+    let ids: Vec<String> = match test_devices() {
+        Some(only) => only.split(',').map(String::from).collect(),
+        None => {
             let usable = Device::list().into_iter().filter(|d| d.status != Status::DetectedOnly);
             usable.map(|d| d.id).collect()
         }

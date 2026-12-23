@@ -5,18 +5,26 @@ use forja::nn::{Module, Param, TransformerBlock};
 use forja::optim::{AdamW, Sgd};
 use forja::{Device, Grads, Rng, Status, Tensor, io};
 use std::collections::BTreeMap;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
 
 #[path = "cases/parity.rs"]
 mod cases;
 use cases::CASES;
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/torch.safetensors");
+const FIXTURES: &[u8] = include_bytes!("data/torch.safetensors");
+
+/// A browser has no environment, so there the variable is read when the test is compiled.
+fn test_devices() -> Option<String> {
+    let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));
+    std::env::var("FORJA_TEST_DEVICES").ok().or(fixed.map(String::from))
+}
 
 fn devices() -> Vec<Device> {
     // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
-    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
-        Ok(only) => only.split(',').map(String::from).collect(),
-        Err(_) => {
+    let ids: Vec<String> = match test_devices() {
+        Some(only) => only.split(',').map(String::from).collect(),
+        None => {
             let usable = Device::list()
                 .into_iter()
                 .filter(|d| d.status != Status::DetectedOnly);
@@ -48,7 +56,7 @@ fn close(what: &str, got: &Tensor, want: &Tensor, tol: f32) {
 #[test]
 fn layer_norm_layer() {
     for dev in devices() {
-        let fx = io::load(FIXTURES, &dev).unwrap();
+        let fx = io::from_bytes(FIXTURES, &dev).unwrap();
         let layer = forja::nn::LayerNorm {
             weight: Param::new(&fx["layer_norm.x1"]),
             bias: Param::new(&fx["layer_norm.x2"]),
@@ -61,7 +69,7 @@ fn layer_norm_layer() {
 #[test]
 fn ops_and_gradients() {
     for dev in devices() {
-        let fx = io::load(FIXTURES, &dev).unwrap();
+        let fx = io::from_bytes(FIXTURES, &dev).unwrap();
         for (name, f) in CASES {
             let xs: Vec<Tensor> = (0..)
                 .map_while(|i| fx.get(&format!("{name}.x{i}")))
@@ -85,7 +93,7 @@ fn ops_and_gradients() {
 
 #[test]
 fn every_fixture_is_tested() {
-    let fx = io::load(FIXTURES, &Device::cpu()).unwrap();
+    let fx = io::from_bytes(FIXTURES, &Device::cpu()).unwrap();
     for name in fx.keys().filter_map(|k| k.strip_suffix(".x0")) {
         assert!(
             CASES.iter().any(|c| c.0 == name),
@@ -95,7 +103,7 @@ fn every_fixture_is_tested() {
 }
 
 fn train(dev: &Device, name: &str, make: impl Fn(Vec<(String, Param)>) -> Box<dyn FnMut(&Grads)>) {
-    let fx: BTreeMap<String, Tensor> = io::load(FIXTURES, dev).unwrap();
+    let fx: BTreeMap<String, Tensor> = io::from_bytes(FIXTURES, dev).unwrap();
     let model = TransformerBlock::new(16, 4, true, &mut Rng::new(1), dev);
     for (n, p) in model.params() {
         p.set(&fx[&format!("{name}.init.{n}")]);

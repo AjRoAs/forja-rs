@@ -1,21 +1,30 @@
 //! The operations of phase 2 and their gradients against PyTorch, on the CPU and on every GPU.
 //! Fixtures come from scripts/gen_ops_fixtures.py.
+#![cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 
 use forja::nn::{self, BatchNorm, Lstm, Module};
 use forja::{ConvOptions, DType, Device, PoolOptions, Rng, Status, Tensor, io};
 use std::collections::BTreeMap;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
 
 #[path = "cases/ops.rs"]
 mod cases;
 use cases::CASES;
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/torch_ops.safetensors");
+const FIXTURES: &[u8] = include_bytes!("data/torch_ops.safetensors");
+
+/// A browser has no environment, so there the variable is read when the test is compiled.
+fn test_devices() -> Option<String> {
+    let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));
+    std::env::var("FORJA_TEST_DEVICES").ok().or(fixed.map(String::from))
+}
 
 fn devices() -> Vec<Device> {
     // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
-    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
-        Ok(only) => only.split(',').map(String::from).collect(),
-        Err(_) => {
+    let ids: Vec<String> = match test_devices() {
+        Some(only) => only.split(',').map(String::from).collect(),
+        None => {
             let usable = Device::list()
                 .into_iter()
                 .filter(|d| d.status != Status::DetectedOnly);
@@ -46,7 +55,7 @@ fn close(what: &str, got: &Tensor, want: &Tensor, tol: f32) {
 #[test]
 fn ops_and_gradients() {
     for dev in devices() {
-        let fx = io::load(FIXTURES, &dev).unwrap();
+        let fx = io::from_bytes(FIXTURES, &dev).unwrap();
         for (name, f) in CASES {
             let xs: Vec<Tensor> = (0..)
                 .map_while(|i| fx.get(&format!("{name}.x{i}")))
@@ -68,7 +77,7 @@ fn ops_and_gradients() {
 
 #[test]
 fn every_fixture_is_tested() {
-    let fx = io::load(FIXTURES, &Device::cpu()).unwrap();
+    let fx = io::from_bytes(FIXTURES, &Device::cpu()).unwrap();
     for name in fx.keys().filter_map(|k| k.strip_suffix(".x0")) {
         assert!(CASES.iter().any(|c| c.0 == name), "fixture {name} is unused");
     }
@@ -79,7 +88,7 @@ fn tiny_log_probabilities_keep_their_digits() {
     // 1 + e^-18 rounds to 1 in f32, and PyTorch's float32 kernel returns 0; forja keeps the
     // -1.7e-8 that float64 gives.
     for dev in devices() {
-        let fx = io::load(FIXTURES, &dev).unwrap();
+        let fx = io::from_bytes(FIXTURES, &dev).unwrap();
         let got = fx["log_softmax_tiny.x0"].log_softmax(-1).to_vec();
         let want = fx["log_softmax_tiny.exact"].to_vec();
         for (g, w) in got.iter().zip(&want) {
@@ -94,7 +103,7 @@ fn tiny_log_probabilities_keep_their_digits() {
 #[test]
 fn indices_and_windows() {
     for dev in devices() {
-        let fx: BTreeMap<String, Tensor> = io::load(FIXTURES, &dev).unwrap();
+        let fx: BTreeMap<String, Tensor> = io::from_bytes(FIXTURES, &dev).unwrap();
         let as_f32 = |t: Tensor| t.to_vec_i32().iter().map(|&v| v as f32).collect::<Vec<_>>();
         let z = &fx["argmax.x"];
         assert_eq!(as_f32(z.argmax_axis(1)), fx["argmax.i"].to_vec(), "argmax on {dev:?}");
@@ -117,6 +126,7 @@ fn indices_and_windows() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))] // Browsers have no threads.
 #[test]
 fn fused_paths_match_composition_at_size() {
     // Large enough for the fused CPU kernels to split work among threads; the reference is the
@@ -161,7 +171,7 @@ fn unique_keeps_first_appearances() {
 #[test]
 fn layers_match_pytorch_modules() {
     for dev in devices() {
-        let fx: BTreeMap<String, Tensor> = io::load(FIXTURES, &dev).unwrap();
+        let fx: BTreeMap<String, Tensor> = io::from_bytes(FIXTURES, &dev).unwrap();
         let bn = BatchNorm::new(3, &dev);
         bn.forward(&fx["batch_norm_module.x"]);
         close("running mean", &bn.running_mean.get(), &fx["batch_norm_module.mean"], 1e-6);

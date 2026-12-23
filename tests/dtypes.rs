@@ -1,12 +1,15 @@
 //! Storage types on the CPU and on every GPU. Quantized formats are compared with ggml, through
 //! fixtures from scripts/gen_ggml_fixtures.py.
+#![cfg_attr(target_arch = "wasm32", allow(unused_imports, clippy::eq_op))]
 
 use forja::nn::{Linear, Module, Param};
 use forja::optim::AdamW;
 use forja::{DType, Device, Rng, Status, Tensor, io, no_grad};
 use half::{bf16, f16};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ggml.safetensors");
+const FIXTURES: &[u8] = include_bytes!("data/ggml.safetensors");
 const PACKED: [(&str, DType); 17] = [
     ("q8_0", DType::Q8_0),
     ("q4_0", DType::Q4_0),
@@ -27,11 +30,17 @@ const PACKED: [(&str, DType); 17] = [
     ("bf16", DType::BF16),
 ];
 
+/// A browser has no environment, so there the variable is read when the test is compiled.
+fn test_devices() -> Option<String> {
+    let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));
+    std::env::var("FORJA_TEST_DEVICES").ok().or(fixed.map(String::from))
+}
+
 fn devices() -> Vec<Device> {
     // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
-    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
-        Ok(only) => only.split(',').map(String::from).collect(),
-        Err(_) => {
+    let ids: Vec<String> = match test_devices() {
+        Some(only) => only.split(',').map(String::from).collect(),
+        None => {
             let usable = Device::list()
                 .into_iter()
                 .filter(|d| d.status != Status::DetectedOnly);
@@ -73,7 +82,7 @@ fn error(got: &Tensor, want: &[f32]) -> f32 {
 #[test]
 fn quantized_formats_match_ggml() {
     let cpu = Device::cpu();
-    let fx = io::load(FIXTURES, &cpu).unwrap();
+    let fx = io::from_bytes(FIXTURES, &cpu).unwrap();
     let (w, x) = (&fx["w"], &fx["x"]);
     for (name, dtype) in PACKED {
         let bytes = fx[&format!("{name}.bytes")].to_bytes();
@@ -109,7 +118,8 @@ fn quantized_formats_match_ggml() {
                 let loose = loose(dtype);
                 let limit = match (on_host(&dev), dtype) {
                     (true, _) if dtype.is_quantized() && dtype.block().0 == 256 => 1e-6,
-                    (_, DType::F16) => 1e-6,
+                    // WebAssembly has no fused multiply-add.
+                    (_, DType::F16) => if cfg!(target_arch = "wasm32") { 2e-6 } else { 1e-6 },
                     (_, DType::BF16) => 5e-3,
                     (true, _) => 1.5e-3,
                     _ => 1e-2 * loose,
@@ -502,6 +512,7 @@ fn layers_convert_and_half_precision_ones_train() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))] // Browsers have no files.
 #[test]
 fn files_keep_types() {
     let cpu = Device::cpu();
@@ -543,8 +554,7 @@ fn blocks_must_fit_the_last_axis() {
     Tensor::zeros(&[64, 8], &Device::cpu()).to_dtype(DType::Q4_0);
 }
 
-const ELEMENT_FIXTURES: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/dtypes.safetensors");
+const ELEMENT_FIXTURES: &[u8] = include_bytes!("data/dtypes.safetensors");
 /// Types of 8 bits or fewer in scripts/gen_dtype_fixtures.py, and the 16-bit integers.
 const SMALL: [(&str, DType); 12] = [
     ("f8e4m3fn", DType::F8E4M3FN),
@@ -604,7 +614,7 @@ fn same_codes(got: &[u8], want: &[u8], bits: usize, inputs: &[u32], what: &str, 
 #[test]
 fn element_types_match_ml_dtypes() {
     let cpu = Device::cpu();
-    let fx = io::load(ELEMENT_FIXTURES, &cpu).unwrap();
+    let fx = io::from_bytes(ELEMENT_FIXTURES, &cpu).unwrap();
     let mut used = Vec::new();
     let x = raw(&fx, "x", &mut used);
     let ints = raw(&fx, "ints", &mut used);
