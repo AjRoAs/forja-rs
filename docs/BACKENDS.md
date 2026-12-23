@@ -12,6 +12,7 @@ Tres niveles de comprobación:
 | Vulkan | Probado | RTX 5060 Ti, Radeon 880M, llvmpipe | `src/backend/gpu.rs` |
 | WebGPU (navegador) | Probado | Radeon 880M con Chrome 159 y Firefox 162, en Linux | `src/backend/gpu.rs` |
 | CPU en WebAssembly | Probado | Chrome 159 y Firefox 162, un hilo | `src/backend/cpu.rs` |
+| WebGL 2 (navegador) | Probado, para inferencia | Radeon 880M con Chrome 159; llvmpipe con Firefox 162, en Linux | `src/backend/webgl.rs` |
 | Metal, DX12 | Sin ejecutar | | `src/backend/gpu.rs` |
 | CUDA | Probado | RTX 5060 Ti | `src/backend/native/` |
 | HIP | Probado | Radeon 880M (gfx1150), ROCm 7.2.4 | `src/backend/native/` |
@@ -51,7 +52,7 @@ Si falta una GPU en Vulkan, mira si `VK_ICD_FILENAMES` limita los drivers.
 
 ## Navegador
 
-forja compila a WebAssembly y usa WebGPU con los mismos kernels WGSL que Vulkan. Sin WebGPU queda la CPU en WebAssembly.
+forja compila a WebAssembly y usa WebGPU con los mismos kernels WGSL que Vulkan. Sin WebGPU usa [WebGL 2](#webgl-2-sin-webgpu), y sin ninguno de los dos, la CPU en WebAssembly. `Device::open_async("best")` elige en ese orden.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -80,6 +81,31 @@ Las versiones `_async` también funcionan fuera del navegador, pero allí bloque
 - **SIMD:** compila con `RUSTFLAGS="-C target-feature=+simd128"`, como hace `scripts/web.py`.
 
 En Linux, los dos navegadores se probaron activando WebGPU a mano: en Chrome 159 con `--enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan`, y en Firefox 162 con `dom.webgpu.enabled` y `gfx.webgpu.ignore-blocklist`. Safari, Windows, macOS y móviles están sin probar.
+
+### WebGL 2, sin WebGPU
+
+`Device::open("webgl")`, con la opción `webgl` de Cargo (activa por defecto; fuera del navegador no hace nada). WebGL no tiene compute shaders: cada operación dibuja un triángulo sobre una textura, y un fragment shader calcula cuatro valores por píxel.
+
+- **No necesita la API asíncrona.** `to_vec`, `item` y las operaciones que leen valores a mitad de camino funcionan como fuera del navegador.
+- **Pensado para inferencia.** Los gradientes salen bien, pero solo son rápidos los pasos hacia delante.
+- **La primera pasada es lenta:** compila los shaders. Haz una de calentamiento.
+- **Los pesos ocupan el doble** si se usan en productos o convoluciones: se guarda también su copia reordenada.
+- **Pesos cuantizados:** se convierten a `f32` en la CPU una vez, así que no ahorran memoria de vídeo. Lo mismo con los tipos menos comunes (`F64`, `I8`, `F8E4M3FN`...).
+- **Kernels propios:** no hay forma para GLSL; `Tensor::launch` devuelve `None` y el producto compone la operación.
+- **WebGL por software:** muchos navegadores lo emulan en la CPU, y va más lento que WebAssembly. `Device::best()` lo descarta si reconoce el nombre (SwiftShader, llvmpipe, Basic Render).
+
+Los tests de `tests/` también se ejecutan en un navegador, con el `wasm-bindgen-test-runner` que instala `wasm-bindgen-cli`:
+
+```sh
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner WASM_BINDGEN_USE_BROWSER=1
+export CHROMEDRIVER=RUTA    # o GECKODRIVER
+FORJA_TEST_DEVICES=webgl cargo test --release --target wasm32-unknown-unknown \
+    --no-default-features --features gpu,webgl --test torch_parity
+```
+
+`webdriver.json` apaga WebGPU. Pon siempre `FORJA_TEST_DEVICES`: sin él, un navegador sin WebGL pasa los tests solo con la CPU. En Linux, Firefox sin pantalla (`-headless`) no abrió WebGL aquí; con Xvfb, sí.
+
+`scripts/browser_classify.mjs` ejecuta ResNet-18 y MobileNetV2 en un navegador y compara con la CPU nativa. Los tiempos están en la [comparativa](COMPARATIVA.md#en-el-navegador-sin-webgpu).
 
 ## Cómo funcionan las NPU
 

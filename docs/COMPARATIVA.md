@@ -162,6 +162,29 @@ La misma época de MNIST con `scripts/web.py test`, en la Radeon 880M y con otro
 - **Entrenando, dos dispositivos se separan poco a poco** porque se acumula el redondeo: hasta 0,006 en la pérdida relativa al final de la época. En los 20 primeros pasos la diferencia es de 1e-6.
 - **La CPU en WebAssembly es unas 10 veces más lenta o más** que la nativa: usa un hilo, no 20, y SIMD de 128 bits.
 
+### En el navegador, sin WebGPU
+
+`scripts/browser_classify.mjs`: una imagen de 224x224, en milisegundos. Mejor pasada de 20, rango de varias rondas. La máquina tenía otros procesos en marcha (carga 15 a 33), así que cuentan las diferencias grandes, no los decimales.
+
+| | ResNet-18 | MobileNetV2 | Diferencia máxima con la CPU nativa |
+|---|---|---|---|
+| CPU en WebAssembly, 1 hilo, Chrome 159 | 168-251 | 51-76 | 7e-7 |
+| WebGL 2, Radeon 880M, Chrome 159 | **19-26** | **15-21** | 8e-7 |
+| WebGL 2, RTX 5060 Ti, Chrome 159 | **12-13** | **10** | 8e-7 |
+| CPU en WebAssembly, 1 hilo, Firefox 162 | 203 | 95 | 7e-7 |
+| WebGL 2 por software (llvmpipe), Firefox 162 | 339 | 249 | 9e-7 |
+
+La diferencia es relativa al logit mayor. La CPU nativa coincide con timm (PyTorch) hasta 6e-6 en valor absoluto. La primera pasada con WebGL llega a tardar 2,5 s en Chrome y 5,5 s en Firefox, porque compila los shaders.
+
+**A quién sirve** (diciembre de 2026, uso mundial):
+
+| | WebGPU | WebGL 2 |
+|---|---|---|
+| Can I use, por versión del navegador | 86,7 % completo y 3,3 % parcial | 97,3 % |
+| Web3D Survey, midiendo si funciona de verdad | 82,8 % | 97,6 % |
+
+Entre el 10 y el 17 % de los navegadores no tiene WebGPU, y la mayoría sí tiene WebGL 2: en Web3D Survey, unos 15 de esos 17 puntos. Por sistema, según Web3D Survey, WebGPU falta sobre todo en Linux (funciona en el 18 %) y Android (75 %). Parte de ese WebGL va por software: el 5,1 % de todos los navegadores avisa de rendimiento reducido.
+
 ### Pesos cuantizados, contra ggml
 
 Una capa de 4096x4096 con 1, 16 y 256 filas de activaciones, en milisegundos. CPU: ggml con 10 hilos (llama.cpp b13548), en la misma sesión; peor de dos rondas.
@@ -196,4 +219,5 @@ Los formatos de 2 y 3 bits, los de tabla y los ternarios se midieron con otros p
 ## Fuentes
 
 - PyTorch: paquete 2.16.0 instalado y [backends de ExecuTorch](https://docs.pytorch.org/executorch/main/backends-overview.html).
+- Uso de navegadores: [Can I use](https://caniuse.com/webgpu) y Web3D Survey ([WebGPU](https://web3dsurvey.com/webgpu), [WebGL 2](https://web3dsurvey.com/webgl2)), consultados el 22 de diciembre de 2026.
 - Burn: README y código de los crates `burn`, `burn-nn` y `burn-optim` 0.22.1.

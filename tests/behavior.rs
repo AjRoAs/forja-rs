@@ -1,4 +1,4 @@
-#![cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+#![cfg_attr(target_arch = "wasm32", allow(unused_imports, dead_code))]
 use forja::nn::{Linear, Module};
 use forja::{Device, Rng, Status, Tensor, io, no_grad};
 #[cfg(target_arch = "wasm32")]
