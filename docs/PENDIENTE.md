@@ -68,8 +68,8 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - Operaciones que leen valores a mitad de camino (`topk`, `sort`, `take_along_axis`, `grid_sample`, `roi_align`...): en WebGPU hacen `panic!`. Necesitan kernels que indexen en la GPU, que también las acelerarían fuera del navegador.
    - Hilos en la CPU: hacen falta `SharedArrayBuffer`, las cabeceras COOP y COEP y compilar la biblioteca estándar con atómicos. La opción de wgpu que usamos no vale con atómicos.
    - Probar Safari, Windows, macOS y Android.
-11. **Modelos de lenguaje, lo que falta de velocidad (fase 3b hecha).** Con Qwen3-0.6B `Q8_0` forja-llm genera a 0,89 veces la velocidad de llama.cpp en CPU y a 0,64 en CUDA ([resultados](../../forja-llm/docs/RESULTADOS.md#velocidad)). La caché se escribe en su sitio, y la atención, RMSNorm, SwiGLU y RoPE van en una pasada ([lista de núcleos fusionados](BACKENDS.md#operaciones-en-una-pasada)). Queda:
-   - **Leer el prompt en CUDA:** unas 3 veces más lento que llama.cpp con 512 tokens.
+11. **Modelos de lenguaje, lo que falta de velocidad (fase 3b hecha).** Con Qwen3-0.6B `Q8_0` forja-llm genera a unas 0,8-0,9 veces la velocidad de llama.cpp en CPU y a 0,65 en CUDA (0,52 con Qwen3-4B `Q4_K_M`) ([resultados](../../forja-llm/docs/RESULTADOS.md#velocidad)). La caché se escribe en su sitio, y la atención, RMSNorm, SwiGLU y RoPE van en una pasada ([lista de núcleos fusionados](BACKENDS.md#operaciones-en-una-pasada)). Queda:
+   - **Leer el prompt en CUDA:** con 512 tokens, 3 veces más lento que llama.cpp en el modelo de 0,6B y 5 en el de 4B.
    - **Productos con pesos empaquetados en CUDA, con una sola fila:** son el 78 % del tiempo de GPU al generar. Una matriz `Q8_0` de 1024x1024 se lee a unos 130 GB/s, y la de salida (151936x1024) a unos 260, de los 448 de la tarjeta.
    - **WebGL:** no tiene ninguno de los núcleos nuevos, y la caché se copia entera en cada token.
 12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn, su estado en forja y la tarjeta que la cierra. Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
