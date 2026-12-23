@@ -660,7 +660,7 @@ Derivación como capa sobre cualquier backend, y la forma de escribir gradientes
 
 ## burn-backend
 
-El contrato que cumple cada backend de Burn. El de forja-rs es el trait `Backend`, con 13 métodos obligatorios; el resto se compone. La tarjeta `t_ba7f99a1` implementa este contrato sobre forja-rs.
+El contrato que cumple cada backend de Burn. El de forja-rs es el trait `Backend`, con 13 métodos obligatorios; el resto se compone. El crate `crates/burn-forja` implementa este contrato sobre forja-rs, y con él los programas de Burn corren en sus dispositivos: ver `docs/MIGRAR-DE-BURN.md`.
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|

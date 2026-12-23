@@ -99,6 +99,7 @@ cargo test --no-default-features                # solo CPU
 - [Backends](docs/BACKENDS.md): requisitos, estado y cómo probar cada uno.
 - [Comparativa con PyTorch y Burn](docs/COMPARATIVA.md): funciones y tiempos.
 - [Paridad con Burn](docs/PARIDAD-BURN.md): cada función de Burn y su estado en forja-rs.
+- [Usar forja-rs desde un programa de Burn](docs/MIGRAR-DE-BURN.md): el backend `burn-forja`.
 - [Pendiente](docs/PENDIENTE.md).
 
 ## Añadir hardware

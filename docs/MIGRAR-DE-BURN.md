@@ -46,7 +46,7 @@ let device = Device::external::<Forja>(ForjaDevice::Cuda(0))?;
 - **64 bits.** La CPU y las NPU calculan en `f64`, `i64` y `u64`. Las GPU guardan esos tipos enteros, pero calculan en 32 bits: `f64` se redondea y los enteros saturan. `device.supports_dtype` responde que no.
 - **Pesos cuantizados.** Funcionan, con los formatos y el redondeo de Burn, pero no ahorran nada: los códigos se quedan en la CPU y el dispositivo recibe los valores en `f32`. Para eso, usa forja directamente (`Tensor::quantize`, GGUF).
 - **Sin fusión.** Burn fusiona operaciones en sus backends de GPU; en los de fuera, no.
-- **Índices.** En GPU, `select_assign`, `gather_nd`, `scatter_nd`, las máscaras y `scatter` con más de 4 valores por fila leen los índices en la CPU, y eso espera a la GPU.
+- **Normalización por lotes al entrenar.** Burn la compone él mismo en un backend de fuera, con unas 20 pasadas por los datos.
 
 ## Qué se ha comprobado
 

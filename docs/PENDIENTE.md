@@ -88,6 +88,13 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **WebGL:** no tiene ninguno de los núcleos nuevos, y la caché se copia entera en cada token.
    - **Ventana deslizante y tope de puntuaciones (Gemma 2 y 3):** `KvCache::attention_with` usa la composición de operaciones, no la atención en una pasada, cuando la ventana recorta o hay tope. La caché guarda todas las posiciones, también las que la ventana ya no alcanza.
 12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn, su estado en forja-rs y la tarjeta que la cierra. Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
+   - **`burn-forja`, el backend para programas de Burn** ([guía](MIGRAR-DE-BURN.md)):
+     - Pasar a Burn 0.23 estable cuando salga. Hoy pide exactamente la 0.23.0-pre.4: la 0.22.1 no admite backends de fuera.
+     - Velocidad: Burn no fusiona operaciones en un backend de fuera, y compone él mismo la normalización por lotes al entrenar (`batch_norm_train`) sin preguntarle.
+     - Vulkan entrena convoluciones de 2 a 3 veces más despacio que el backend Vulkan de Burn.
+     - Los tensores cuantizados viven en la CPU con los formatos de Burn y se abren en `f32` en el dispositivo.
+     - No se ha probado en `hip`, `opencl` ni las NPU con los tests de Burn, solo entrenando una red pequeña en los que hay en esta máquina.
+   - **Interpolar con NaN:** `Tensor::resize` multiplica por una matriz de pesos, y 0 × NaN extiende un NaN a toda su línea. PyTorch solo toca los vecinos.
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.
    - **Imprimir un tensor** no muestra sus valores.
 13. **Medir y controlar el dispositivo** ([cómo se usa](BACKENDS.md#medir-errores-y-memoria)). Lo que falta:
