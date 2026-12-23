@@ -68,6 +68,53 @@ pub fn detect() -> Vec<NpuInfo> {
     found
 }
 
+/// An accelerator on USB, PCIe or M.2 found by its identifiers, whether forja can use it or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct External {
+    pub name: String,
+    /// A Coral, which the `coral` backend runs; the others are only named.
+    pub edge_tpu: bool,
+}
+
+/// A Coral on USB starts as the first device and becomes the second once its firmware is loaded.
+fn external_name(bus: &str, vendor: u32, device: u32) -> Option<(&'static str, bool)> {
+    match (bus, vendor, device) {
+        ("usb", 0x1a6e, 0x089a) | ("usb", 0x18d1, 0x9302) => Some(("Coral Edge TPU on USB", true)),
+        ("pci", 0x1ac1, 0x089a) => Some(("Coral Edge TPU on PCIe", true)),
+        ("pci", 0x1e60, 0x2864) => Some(("Hailo-8", false)),
+        ("pci", 0x1e60, 0x45c4) => Some(("Hailo-10H", false)),
+        ("pci", 0x1e60, _) => Some(("Hailo accelerator", false)),
+        _ => None,
+    }
+}
+
+/// Accelerators outside the processor. Empty on other systems than Linux.
+pub fn external() -> Vec<External> {
+    let mut found = Vec::new();
+    if !cfg!(target_os = "linux") {
+        return found;
+    }
+    for (bus, vendor, device) in [("usb", "idVendor", "idProduct"), ("pci", "vendor", "device")] {
+        let Ok(dir) = std::fs::read_dir(format!("/sys/bus/{bus}/devices")) else {
+            continue;
+        };
+        for e in dir.flatten() {
+            let id = |file: &str| {
+                let text = std::fs::read_to_string(e.path().join(file)).ok()?;
+                u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+            };
+            let name = id(vendor).zip(id(device)).and_then(|(v, d)| external_name(bus, v, d));
+            if let Some((name, edge_tpu)) = name {
+                let place = e.file_name();
+                let name = format!("{name} at {}", place.to_string_lossy());
+                found.push(External { name, edge_tpu });
+            }
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::AieArray;

@@ -54,10 +54,15 @@ fn error(got: &Tensor, want: &Const) -> f32 {
 fn tolerance(id: &str) -> f32 {
     match id.split(':').next().unwrap() {
         "xdna" => 2e-2,
+        // 8 bits, with ranges taken from one input.
+        "coral" | "tflite" => 5e-2,
         "qnn" | "openvino" if !id.ends_with("CPU") => 2e-2,
         _ => 1e-4,
     }
 }
+
+/// The distance between two values of a `Softmax` in 8 bits, whatever its range.
+const SOFTMAX_STEP: f32 = 1.0 / 256.0;
 
 /// Runs `model` on every device and checks it against the outputs stored in `data`. With
 /// `one_program`, devices with a graph engine must compile the whole model as one program;
@@ -71,6 +76,10 @@ fn check_model(model: &str, data: &str, one_program: bool) -> Report {
     let raw = graph.specialize(&shapes).unwrap();
     let mut g = raw.clone();
     let report = g.optimize();
+    let x = inputs
+        .iter()
+        .map(|c| Tensor::from_vec(c.floats(), &c.shape, &Device::cpu()));
+    g.calibrate(&[x.collect()]).unwrap();
     for (id, dev) in devices() {
         let x: Vec<Tensor> = inputs
             .iter()
@@ -95,12 +104,22 @@ fn check_model(model: &str, data: &str, one_program: bool) -> Report {
                     assert_eq!(s.programs(), 1, "{model} on {id}:\n{}", s.describe());
                 }
             }
+            if what == "optimized" && (id.starts_with("coral") || id == "tflite") {
+                assert_eq!(
+                    s.programs() == 1 && s.host_nodes() == 0,
+                    one_program,
+                    "{model} on {id}:\n{}",
+                    s.describe()
+                );
+            }
             let out = s.run(&x).unwrap();
             assert_eq!(out.len(), want.len());
             for (i, (o, w)) in out.iter().zip(&want).enumerate() {
                 let e = error(o, w);
+                let largest = w.floats().iter().fold(0f32, |m, v| m.max(v.abs()));
+                let one_step = (id.starts_with("coral") || id == "tflite") && e * largest <= SOFTMAX_STEP;
                 assert!(
-                    e < tolerance(&id),
+                    e < tolerance(&id) || one_step,
                     "{model} {what} output {i} on {id}: relative error {e}"
                 );
             }

@@ -8,6 +8,10 @@ use half::bf16;
 
 pub trait MatMulEngine: Send + Sync {
     fn name(&self) -> String;
+    /// What the device computes and what it leaves out, for its name.
+    fn scope(&self) -> &'static str {
+        "matrix products; other operations on the CPU"
+    }
     /// Whether the product is worth sending to the device.
     fn accepts(&self, d: &MatMul) -> bool;
     /// One product; `d.batch` is 1 and `out` has `m * n` elements to overwrite.
@@ -38,10 +42,7 @@ pub struct Offload<E>(pub E);
 
 impl<E: MatMulEngine> Backend for Offload<E> {
     fn name(&self) -> String {
-        format!(
-            "{} (matrix products; other operations on the CPU)",
-            self.0.name()
-        )
+        format!("{} ({})", self.0.name(), self.0.scope())
     }
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
         if !self.0.accepts(&d) {

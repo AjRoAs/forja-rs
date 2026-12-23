@@ -58,6 +58,9 @@ impl Session {
         } else {
             None
         };
+        if let Some(e) = engine {
+            e.check(&g)?;
+        }
         let mut steps = Vec::new();
         let mut run: Vec<usize> = Vec::new();
         let float = |v: usize| g.values[v].kind == Kind::Float;
@@ -140,6 +143,15 @@ impl Session {
 
     /// Runs the graph. Inputs may be on any device; outputs are on the session's device.
     pub fn run(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>> {
+        self.run_watched(inputs, &mut |_, _| Ok(()))
+    }
+
+    /// [`Session::run`], showing each input and each value computed to `watch`.
+    fn run_watched(
+        &self,
+        inputs: &[Tensor],
+        watch: &mut dyn FnMut(usize, &Tensor) -> Result<()>,
+    ) -> Result<Vec<Tensor>> {
         let g = &self.graph;
         if inputs.len() != g.inputs.len() {
             return Err(Error::Format(format!(
@@ -158,6 +170,7 @@ impl Session {
                     g.shape(v)
                 )));
             }
+            watch(v, t)?;
             vals[v] = Some(Val {
                 t: t.to_device(&self.device),
                 ints: None,
@@ -174,6 +187,7 @@ impl Session {
                         .collect();
                     let outs = eval(g, n, &ins, &self.device)?;
                     for (&o, v) in n.outputs.iter().zip(outs) {
+                        watch(o, &v.t)?;
                         vals[o] = Some(v);
                     }
                 }
@@ -240,6 +254,38 @@ impl Session {
             }
         }
         out
+    }
+}
+
+impl Graph {
+    /// Runs the graph on each of `samples`, on their device, and keeps the range of every value
+    /// in [`Value::range`]. Devices that compute in 8 bits (the Edge TPU) take their scales from
+    /// it, so the samples have to look like the real inputs: values outside the ranges seen here
+    /// saturate. Call it after [`Graph::optimize`]; further calls widen the ranges.
+    pub fn calibrate(&mut self, samples: &[Vec<Tensor>]) -> Result<()> {
+        let Some(first) = samples.iter().flatten().next() else {
+            return Err(Error::Format("no samples to calibrate with".into()));
+        };
+        let session = Session::node_by_node(self, first.device())?;
+        for s in samples {
+            session.run_watched(s, &mut |v, t| {
+                let value = &mut self.values[v];
+                if value.kind != Kind::Float || t.is_empty() {
+                    return Ok(());
+                }
+                let data = t.to_vec();
+                if let Some(bad) = data.iter().find(|x| !x.is_finite()) {
+                    return Err(Error::Format(format!("{} contains {bad}", value.name)));
+                }
+                let start = value.range.unwrap_or((f32::INFINITY, f32::NEG_INFINITY));
+                let range = data
+                    .iter()
+                    .fold(start, |(lo, hi), &x| (lo.min(x), hi.max(x)));
+                value.range = Some(range);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 }
 

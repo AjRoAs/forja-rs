@@ -11,21 +11,20 @@
 //! # Ok::<(), forja::Error>(())
 //! ```
 
+pub(crate) mod flatbuffer;
 mod onnx;
 mod optimize;
 mod proto;
 mod run;
 mod session;
+pub(crate) mod tflite;
 
 pub use optimize::Report;
 pub use session::Session;
 
-// For the graph engines of the NPU backends.
-#[cfg(feature = "npu")]
 pub(crate) use run::{axis, per_axis, window_pads};
 
 /// `data` of shape `shape` with its axes reordered: axis `d` of the result is axis `perm[d]`.
-#[cfg(feature = "npu")]
 pub(crate) fn permute<T: Copy>(
     data: &[T],
     shape: &[usize],
@@ -186,6 +185,8 @@ pub struct Value {
     /// Known for every value after [`Graph::specialize`].
     pub shape: Option<Vec<usize>>,
     pub data: Option<Arc<Const>>,
+    /// Smallest and largest elements seen by [`Graph::calibrate`].
+    pub range: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +227,7 @@ impl Graph {
             kind,
             shape,
             data: None,
+            range: None,
         });
         self.values.len() - 1
     }
@@ -237,6 +239,7 @@ impl Graph {
             kind: c.kind,
             shape: Some(c.shape.clone()),
             data: Some(Arc::new(c)),
+            range: None,
         });
         self.values.len() - 1
     }
@@ -321,6 +324,11 @@ pub trait Engine: Send + Sync {
     fn name(&self) -> String;
     /// Whether node `n` of the specialized graph `g` can run inside a compiled graph.
     fn supports(&self, g: &Graph, n: &Node) -> bool;
+    /// Refuses a graph that lacks something every program needs, with an error for the user.
+    /// Otherwise the nodes the engine refuses run through forja.
+    fn check(&self, _g: &Graph) -> Result<()> {
+        Ok(())
+    }
     /// Compiles nodes `nodes` of `g`, reading `inputs` and producing `outputs`, all float values.
     fn compile(
         &self,

@@ -3,11 +3,13 @@
 //!
 //! ```text
 //! cargo run --release --example onnx_model -- MODEL.onnx [--device ID] [--data DIR]
-//!     [--runs N] [--raw] [--node-by-node]
+//!     [--runs N] [--raw] [--node-by-node] [--calibrate] [--tflite FILE]
 //! ```
 //!
 //! `--raw` skips [`Graph::optimize`]; `--node-by-node` keeps the device's graph engine out, so an
-//! NPU computes only the products and the rest runs on the CPU.
+//! NPU computes only the products and the rest runs on the CPU. `--calibrate` takes the ranges for
+//! 8 bits, which `coral:N` and `tflite` need, from the test input itself: enough to check the
+//! arithmetic, not to measure a model. `--tflite` also writes the model in 8 bits to a file.
 
 use forja::graph::{Const, Graph, Session};
 use forja::{Device, Tensor};
@@ -62,6 +64,17 @@ fn main() {
         println!("optimized: {r:?}");
     }
     println!("operators: {:?}", g.op_counts());
+    let file = flag("--tflite");
+    if file.is_some() || args.iter().any(|a| a == "--calibrate") {
+        let xs = inputs
+            .iter()
+            .map(|c| Tensor::from_vec(c.floats(), &c.shape, &Device::cpu()));
+        g.calibrate(&[xs.collect()]).unwrap();
+    }
+    if let Some(file) = file {
+        std::fs::write(&file, g.to_tflite().unwrap()).unwrap();
+        println!("{file} written");
+    }
 
     let t = Instant::now();
     let session = if args.iter().any(|a| a == "--node-by-node") {

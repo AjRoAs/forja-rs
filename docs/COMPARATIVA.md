@@ -23,6 +23,7 @@ Diciembre de 2026: PyTorch 2.16.0 y Burn 0.22.1. forja es mucho más pequeña qu
 | NPU Intel | 🟡 sin probar; modelos ONNX enteros con OpenVINO | 🟡 solo inferencia, con ExecuTorch | ❌ |
 | NPU Apple | 🟡 nunca ejecutado | 🟡 solo inferencia, con ExecuTorch | ❌ |
 | NPU Qualcomm | 🟡 solo en emulador; modelos ONNX enteros | 🟡 solo inferencia, con ExecuTorch | ❌ |
+| Google Coral (Edge TPU) | 🟡 nunca ejecutado; modelos ONNX enteros en 8 bits | 🟡 solo exportando a TensorFlow Lite con otras herramientas | ❌ |
 | Compila sin SDK ni C++ | ✅ | ❌ | 🟡 según el backend |
 
 ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados. ❌ significa que no aparece en la documentación oficial; puede haber extensiones de terceros.

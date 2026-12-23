@@ -82,7 +82,7 @@ fn kernels_without_a_form_fall_back() {
         assert!(Tensor::launch(&none, &[&x], &[], &[4], DType::F32).is_none(), "{id}");
         let ran = Tensor::launch(&only_cpu, &[&x], &[1.0f32.to_bits()], &[4], DType::F32);
         // NPUs run everything but products on the CPU, so the Rust form runs there.
-        let npu = ["xdna", "qnn", "openvino", "coreml"].iter().any(|p| id.starts_with(p));
+        let npu = ["xdna", "qnn", "openvino", "coreml", "coral", "tflite"].iter().any(|p| id.starts_with(p));
         assert_eq!(ran.is_some(), id == "cpu" || npu, "{id}");
     }
 }

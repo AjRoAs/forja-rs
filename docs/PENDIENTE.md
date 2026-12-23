@@ -12,6 +12,7 @@ El seguimiento está en el tablero `forja`: `hermes kanban --board forja list`.
 | NPU Intel | Core Ultra | Precisión y tamaño mínimo rentable |
 | GPU Intel | Arc o integrada | Solo se ha ejecutado en una NVIDIA |
 | DX12 y HIP en Windows | PC con Windows | Nunca se han ejecutado |
+| Google Coral | Coral USB, M.2 o PCIe, y `edgetpu_compiler` | Nunca se ha ejecutado, ni compilado un modelo: que el compilador deje operaciones en la CPU, versiones de las librerías |
 | ARM64 | Cualquier placa o Mac | Solo compila |
 
 Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
@@ -46,7 +47,11 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Precisión mixta.** Con parámetros en `bf16` o `f16`, `AdamW` calcula en `f32` pero guarda el resultado en el tipo del parámetro, así que los pasos pequeños se pierden; falta una copia maestra en `f32` y el escalado de la pérdida para `f16`.
    - **LoRA** solo en `Linear`: falta en convoluciones y embeddings, y el dropout propio del adaptador (`lora_dropout` de PEFT). Los adaptadores se guardan con `io::save_params(lora_params(...))`, con los nombres de PEFT dentro de cada capa, pero sin su `adapter_config.json`.
    - **Planificadores con estado** (`ReduceLROnPlateau`) y `OneCycleLR`, que también cambia el momento.
-9. **Aceleradores externos como Google Coral (Edge TPU).** Solo inferencia y en `int8`. Por decidir: cómo generar sus programas, porque el compilador de Google es cerrado. Otros candidatos: Hailo y similares.
+9. **Aceleradores externos, lo que falta** (Google Coral está implementado sin probar: [BACKENDS.md](BACKENDS.md#google-coral-edge-tpu)):
+   - Pasar un modelo por `edgetpu_compiler` y ver qué operaciones deja en la CPU. No necesita el chip.
+   - Leer modelos ONNX ya cuantizados (`QuantizeLinear`, `QLinearConv`): hoy forja cuantiza a partir del modelo en `f32`.
+   - Calibrar descartando valores extremos: ahora usa el mínimo y el máximo vistos.
+   - Hailo: solo se detecta. Su compilador es cerrado y pide registro.
 10. **Navegador, lo que falta:**
    - WebGL 2 solo se ha probado en Linux: faltan Android, Safari y Windows, y Firefox con una GPU real.
    - Operaciones que leen valores a mitad de camino (`topk`, `sort`, `take_along_axis`, `grid_sample`, `roi_align`...): en WebGPU hacen `panic!`. Necesitan kernels que indexen en la GPU, que también las acelerarían fuera del navegador.

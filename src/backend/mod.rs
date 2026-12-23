@@ -7,6 +7,8 @@
 //! elements (`gather`, `scatter`, `select`) on words.
 
 #[cfg(feature = "npu")]
+pub mod coral;
+#[cfg(feature = "npu")]
 pub mod coreml;
 pub mod cpu;
 mod cpu_packed;
