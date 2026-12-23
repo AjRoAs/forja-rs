@@ -12,6 +12,8 @@ mod boxes;
 pub mod autocast;
 #[path = "tensor/conv.rs"]
 mod conv;
+#[path = "tensor/conv_grad.rs"]
+mod conv_grad;
 #[path = "tensor/create.rs"]
 mod create;
 #[path = "tensor/custom.rs"]
@@ -1309,6 +1311,21 @@ impl Tensor {
         self.reshape(&[rows, k])
             .mm(weight, false, true)
             .reshape(&shape)
+    }
+
+    /// [`Tensor::matmul`] of matrices read transposed, the first if `ta` and the second if `tb`,
+    /// without copying them first. Both have the same leading axes.
+    pub fn matmul_transposed(&self, rhs: &Tensor, ta: bool, tb: bool) -> Tensor {
+        self.same_device(rhs);
+        let (r, a, b) = (self.rank(), self.shape(), rhs.shape());
+        assert!(
+            r >= 2
+                && rhs.rank() == r
+                && a[..r - 2] == b[..r - 2]
+                && a[r - 1 - ta as usize] == b[r - 2 + tb as usize],
+            "matmul_transposed shapes {a:?} (transposed: {ta}) and {b:?} (transposed: {tb})"
+        );
+        self.mm(rhs, ta, tb)
     }
 
     /// [`Backend::matmul_packed`](crate::backend::Backend::matmul_packed) for matrices, `self` in

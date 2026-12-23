@@ -67,7 +67,7 @@ impl Operand for i64 {
 impl Tensor {
     // ---- bits ----
 
-    /// The same words read as another type of 32 bits, without history.
+    /// The same words read as another type of the same size, without history.
     pub(super) fn reinterpret(&self, dtype: DType) -> Tensor {
         Tensor::typed_leaf(
             self.device(),

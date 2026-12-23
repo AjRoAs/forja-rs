@@ -112,6 +112,59 @@ impl Tensor {
             .collect();
         Tensor::from_vec(values, shape, device)
     }
+    /// Uniform in [0, 1), computed on the device from `seed` alone: the same numbers on every one,
+    /// without sending them from the host as [`Tensor::uniform`] does. For dropout masks and noise,
+    /// not for cryptography. Up to 2^31 elements.
+    pub fn uniform_seeded(shape: &[usize], seed: u64, device: &Device) -> Tensor {
+        // Element `i` is the finalizer of MurmurHash3 over term `i` of an arithmetic sequence. Its step
+        // and a word mixed in halfway come from the seed, so that two seeds share no stretch.
+        const MIX: [u32; 2] = [0x85EB_CA6B, 0xC2B2_AE35];
+        const SCALE: f32 = 1.0 / (1u32 << 24) as f32;
+        let mut words = Rng::new(seed);
+        let [start, step, twist] = std::array::from_fn(|_| (words.next_u64() >> 32) as u32);
+        let step = step | 1;
+        let len = numel(shape);
+        assert!(len <= 1 << 31, "{len} random numbers");
+        if len == 0 || device.0.host(&device.0.upload(vec![0])).is_some() {
+            use rayon::prelude::*;
+            let one = |i: usize| {
+                let mut x = (i as u32).wrapping_mul(step).wrapping_add(start);
+                x = (x ^ (x >> 16)).wrapping_mul(MIX[0]) ^ twist;
+                x = (x ^ (x >> 13)).wrapping_mul(MIX[1]);
+                ((x ^ (x >> 16)) >> 8) as f32 * SCALE
+            };
+            let values = (0..len).into_par_iter().with_min_len(1 << 14).map(one).collect();
+            return Tensor::from_vec(values, shape, device);
+        }
+        // The sequence as rows and columns, so that only two short lines come from the host.
+        let split = (0..=shape.len())
+            .min_by_key(|&s| numel(&shape[..s]) + numel(&shape[s..]))
+            .unwrap();
+        let (rows, cols) = (numel(&shape[..split]), numel(&shape[split..]));
+        let line = |n: usize, step: u32, start: u32| {
+            let at = |i: usize| (i as u32).wrapping_mul(step).wrapping_add(start) as i32;
+            Tensor::from_i32((0..n).map(at).collect(), &[n], device)
+        };
+        let word = |w: u32| Tensor::from_i32(vec![w as i32], &[], device);
+        // `x >> by`, bringing in zeros.
+        let high = |x: &Tensor, by: i32| &(x >> by) & (u32::MAX >> by) as i32;
+        let mix = |x: &Tensor, by: i32, c: u32| &(x ^ &high(x, by)) * &word(c);
+        let down = line(rows, step.wrapping_mul(cols as u32), start).reshape(&[rows, 1]);
+        let x = &down + &line(cols, step, 0);
+        let x = &mix(&x, 16, MIX[0]) ^ &word(twist);
+        let x = mix(&x, 13, MIX[1]);
+        let x = high(&(&x ^ &high(&x, 16)), 8);
+        (&x.to_dtype(DType::F32) * SCALE).reshape(shape)
+    }
+    /// Standard normal, computed on the device as [`Tensor::uniform_seeded`]. The last digits are
+    /// those of the logarithm and the cosine of each device.
+    pub fn normal_seeded(shape: &[usize], seed: u64, device: &Device) -> Tensor {
+        let mut seeds = Rng::new(seed);
+        let mut draw = || Tensor::uniform_seeded(shape, seeds.next_u64(), device);
+        // 1 - u, which is never 0.
+        let radius = (&(&(&draw() * -1.0) + 1.0).ln() * -2.0).sqrt();
+        &radius * &(&draw() * std::f32::consts::TAU).cos()
+    }
     /// `count` classes drawn, with repetition, for each row of weights along the last axis, which
     /// need not add up to 1: `torch.multinomial(replacement=True)`, as `I32`. Runs on the host.
     pub fn categorical(&self, count: usize, rng: &mut Rng) -> Tensor {

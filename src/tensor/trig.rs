@@ -211,6 +211,29 @@ impl Tensor {
             [g.clone(), (g * &(a / b).floor()).neg()]
         })
     }
+    /// The quotient rounded toward zero, as `torch.div(rounding_mode="trunc")`. Exact on integers,
+    /// where dividing by 0 gives any value. Not differentiable.
+    pub fn div_trunc(&self, rhs: impl Operand) -> Tensor {
+        let (a, b) = (self.detach(), rhs.operand(self).detach());
+        let ty = a.promote(&b);
+        if ty.is_float() {
+            return (&a / &b).trunc();
+        }
+        // Without the remainder the quotient is whole. A float finds its first digits, 24 or 53
+        // bits, and what is left of the dividend the others.
+        let (a, b) = (a.to_dtype(ty), b.to_dtype(ty));
+        let (float, signed) = match ty {
+            DType::I32 => (DType::F32, DType::I32),
+            _ => (DType::F64, DType::I64),
+        };
+        let divisor = b.to_dtype(float);
+        let part = |x: &Tensor| (&x.to_dtype(float) / &divisor).round();
+        let whole = &a - &a.fmod(&b);
+        let q = part(&whole).to_dtype(ty);
+        // The first part may be too large, so what is left has a sign.
+        let left = (&whole - &(&q * &b)).reinterpret(signed);
+        &q + &part(&left).to_dtype(signed).reinterpret(ty)
+    }
     /// Rounds to `decimals` places, halves to even, as `torch.round(decimals=..)`. Negative ones
     /// round to tens, hundreds... The scaling is inexact, so a value next to a half may go either
     /// way. The gradient is 0.

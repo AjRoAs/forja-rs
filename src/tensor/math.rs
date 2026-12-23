@@ -169,8 +169,19 @@ impl Tensor {
         let (a, b) = (a.to_dtype(lane), b.to_dtype(lane));
         let yes = cond.to_dtype(DType::Bool);
         let no = cond.eq(&Tensor::zeros(&[], cond.device()));
-        let y = &a.keep(&yes) + &b.keep(&no);
-        if dtype.is_float() { y.to_dtype(dtype) } else { y }
+        let (a, b) = (a.keep(&yes), b.keep(&no));
+        if !dtype.is_float() {
+            return &a + &b;
+        }
+        // One of the two words is 0, so joining their bits takes the other as it is. A sum would
+        // turn -0 into 0.
+        let bits = if lane == DType::F64 { DType::I64 } else { DType::I32 };
+        let words = |t: &Tensor| t.reinterpret(bits);
+        let y = words(&a).binary(&words(&b), Binary::Or, |_, _, _, _| [None, None]);
+        let y = Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), lane, &[&a, &b], |x, _, g| {
+            x.iter().map(|x| Some(g.sum_to(x.shape()))).collect()
+        });
+        y.to_dtype(dtype)
     }
     /// A number, not a larger tensor, in the type arithmetic on this tensor returns.
     fn number(&self, value: impl Operand) -> Tensor {

@@ -20,7 +20,7 @@ pub struct ConvOptions {
     pub dilation: Vec<usize>,
     /// Default 1. Input and output channels are split into this many groups.
     pub groups: usize,
-    /// Transposed convolution only: extra size at the end of each axis, below the stride.
+    /// Transposed convolution only: extra size at the end of each axis.
     pub output_padding: Vec<usize>,
 }
 
@@ -111,21 +111,63 @@ impl PoolOptions {
 }
 
 /// [`PoolOptions`] resolved per spatial axis.
-struct Pool {
-    kernel: Vec<usize>,
-    stride: Vec<usize>,
-    dilation: Vec<usize>,
+pub(super) struct Pool {
+    pub(super) kernel: Vec<usize>,
+    pub(super) stride: Vec<usize>,
+    pub(super) dilation: Vec<usize>,
     padding: Vec<(usize, usize)>,
     /// End padding that `ceil_mode` adds, never counted in averages.
     extra: Vec<usize>,
 }
 
 impl Pool {
+    /// For an input with spatial axes `size`, with the extra end padding that `ceil_mode` needs.
+    pub(super) fn new(size: &[usize], o: &PoolOptions) -> Pool {
+        let r = size.len();
+        let kernel = per_axis(&o.kernel, r, 1, "kernel");
+        let stride = per_axis(&o.stride, r, 1, "stride");
+        let dilation = per_axis(&o.dilation, r, 1, "dilation");
+        let padding = per_axis(&o.padding, r, (0, 0), "padding");
+        let extra: Vec<usize> = (0..r)
+            .map(|d| {
+                if !o.ceil_mode {
+                    return 0;
+                }
+                let span = dilation[d] * (kernel[d] - 1) + 1;
+                let padded = size[d] + padding[d].0 + padding[d].1;
+                // A window larger than the padded input still counts once.
+                let room = padded.saturating_sub(span);
+                let mut windows = room.div_ceil(stride[d]) + 1;
+                // The last window must start inside the input or the leading padding.
+                if (windows - 1) * stride[d] >= size[d] + padding[d].0 {
+                    windows -= 1;
+                }
+                ((windows - 1) * stride[d] + span).saturating_sub(padded)
+            })
+            .collect();
+        Pool { kernel, stride, dilation, padding, extra }
+    }
     /// Padding of every axis of `[n, c, ...]`, the extra included.
-    fn pads(&self) -> Vec<(usize, usize)> {
+    pub(super) fn pads(&self) -> Vec<(usize, usize)> {
         let mut pads = vec![(0, 0); 2];
         pads.extend(self.padding.iter().zip(&self.extra).map(|(&(b, e), &x)| (b, e + x)));
         pads
+    }
+    /// Where every window starts in the flattened plane of `size`, as `I32` `[1, *windows, 1]`, and
+    /// how far from there each of its elements is, `[kernel]`. A start inside the leading padding
+    /// only makes sense added to the offset of an element that is not.
+    pub(super) fn positions(&self, size: &[usize], windows: &[usize], device: &Device) -> (Tensor, Tensor) {
+        let st = strides(size);
+        let flat = |dims: &[usize], along: &dyn Fn(usize, usize) -> i64| -> Vec<i32> {
+            let steps = strides(dims);
+            let at = |i: usize| (0..dims.len()).map(|d| along(d, i / steps[d] % dims[d]) * st[d] as i64).sum::<i64>();
+            (0..numel(dims)).map(|i| at(i) as i32).collect()
+        };
+        let starts = flat(windows, &|d, l| (l * self.stride[d]) as i64 - self.padding[d].0 as i64);
+        let offsets = flat(&self.kernel, &|d, k| (k * self.dilation[d]) as i64);
+        let shape = [&[1][..], windows, &[1]].concat();
+        let k = offsets.len();
+        (Tensor::from_i32(starts, &shape, device), Tensor::from_i32(offsets, &[k], device))
     }
 }
 
@@ -142,7 +184,7 @@ pub(super) fn per_axis<T: Copy>(v: &[T], rank: usize, default: T, what: &str) ->
 }
 
 /// Three entries with leading `fill`s.
-fn three(v: &[usize], fill: usize) -> [usize; 3] {
+pub(super) fn three(v: &[usize], fill: usize) -> [usize; 3] {
     let mut out = [fill; 3];
     out[3 - v.len()..].copy_from_slice(v);
     out
@@ -227,7 +269,7 @@ impl Tensor {
     }
 
     /// Adjoint of [`Tensor::windows_nd`]: sums `[n, *windows, c, *kernel]` back into an image.
-    fn fold_nd(&self, fold: Fold, shape: Vec<usize>) -> Tensor {
+    pub(super) fn fold_nd(&self, fold: Fold, shape: Vec<usize>) -> Tensor {
         assert_eq!(self.len(), fold.unfolded_len(), "fold of {:?} into {shape:?}", self.shape());
         let x = self.to_float();
         let y = x.fold_buffer(fold, &shape);
@@ -488,8 +530,7 @@ impl Tensor {
         let size = &self.shape()[2..];
         let full: Vec<usize> = (0..r)
             .map(|d| {
-                assert!(extra[d] < stride[d].max(dilation[d]), "output padding {extra:?} with stride {stride:?}");
-                (size[d] - 1) * stride[d] + dilation[d] * (kernel[d] - 1) + 1 + extra[d]
+                (size[d] - 1) * stride[d] + dilation[d] * (kernel[d] - 1) + 1
             })
             .collect();
         let (s, k): (usize, usize) = (size.iter().product(), kernel.iter().product());
@@ -516,39 +557,24 @@ impl Tensor {
         let mut shape = vec![n, out];
         shape.extend(&full);
         let mut y = m.fold_nd(fold, shape);
+        // What the output padding adds takes from the cut at the end first, and is 0 past it.
+        let mut zeros = vec![(0, 0); r + 2];
         for d in 0..r {
             let (b, e) = padding[d];
-            assert!(b + e < full[d], "padding {padding:?} removes the whole output");
-            if b + e > 0 {
-                y = y.narrow(2 + d as isize, b, full[d] - b - e);
+            assert!(b + e < full[d] + extra[d], "padding {padding:?} removes the whole output");
+            let end = full[d] - e.saturating_sub(extra[d]);
+            let start = b.min(end);
+            if start > 0 || end < full[d] {
+                y = y.narrow(2 + d as isize, start, end - start);
             }
+            zeros[2 + d].1 = full[d] + extra[d] - b - e - (end - start);
         }
-        y
+        if zeros.iter().any(|z| z.1 > 0) { y.pad(&zeros) } else { y }
     }
 
-    /// Pooling options per axis, with the extra end padding that `ceil_mode` needs.
     fn pool_geometry(&self, o: &PoolOptions) -> Pool {
-        let r = self.spatial("pooling");
-        let kernel = per_axis(&o.kernel, r, 1, "kernel");
-        let stride = per_axis(&o.stride, r, 1, "stride");
-        let dilation = per_axis(&o.dilation, r, 1, "dilation");
-        let padding = per_axis(&o.padding, r, (0, 0), "padding");
-        let extra: Vec<usize> = (0..r)
-            .map(|d| {
-                if !o.ceil_mode {
-                    return 0;
-                }
-                let span = dilation[d] * (kernel[d] - 1) + 1;
-                let room = self.shape()[2 + d] + padding[d].0 + padding[d].1 - span;
-                let mut windows = room.div_ceil(stride[d]) + 1;
-                // The last window must start inside the input or the leading padding.
-                if (windows - 1) * stride[d] >= self.shape()[2 + d] + padding[d].0 {
-                    windows -= 1;
-                }
-                ((windows - 1) * stride[d] + span).saturating_sub(room + span)
-            })
-            .collect();
-        Pool { kernel, stride, dilation, padding, extra }
+        self.spatial("pooling");
+        Pool::new(&self.shape()[2..], o)
     }
 
     /// Windows reduced by `f` over their elements: `[n, c, *windows]`.
@@ -591,29 +617,21 @@ impl Tensor {
         let (kernel, stride, dilation, pads) = (&p.kernel, &p.stride, &p.dilation, p.pads());
         let r = kernel.len();
         let x = self.to_float().pad_value(&pads, f32::NEG_INFINITY);
-        let plane: usize = self.shape()[2..].iter().product();
-        let iota = Tensor::from_vec((0..plane).map(|i| i as f32).collect(), &[1, 1, plane], self.device())
-            .expand(&[self.shape()[0], self.shape()[1], plane])
-            .reshape(self.shape())
-            .pad_value(&pads, -1.0);
+        let win = x.windows_nd(kernel, stride, dilation);
+        let windows = win.shape()[1..=r].to_vec();
         let k: usize = kernel.iter().product();
-        let rows = |t: &Tensor| {
-            let w = t.windows_nd(kernel, stride, dilation);
-            let windows = w.shape()[1..=r].to_vec();
-            (w.reshape(&[w.len() / k, k]), windows)
-        };
-        let ((wx, windows), (wi, _)) = (rows(&x), rows(&iota));
-        let best = wx.argmax_axis(-1);
-        let values = wx.take_along_axis(-1, &best);
-        let index = wi.detach().take_along_axis(-1, &best).to_dtype(DType::I32);
+        let win = win.reshape(&[win.len() / k, k]);
+        let best = win.argmax_axis(-1);
+        let values = win.take_along_axis(-1, &best);
         let (n, c) = (self.shape()[0], self.shape()[1]);
         let mut shape = vec![n];
         shape.extend(&windows);
         shape.push(c);
         let mut axes = vec![0, r + 1];
         axes.extend(1..=r);
-        let back = |t: Tensor| t.reshape(&shape).permute(&axes);
-        (back(values).to_dtype(self.dtype()), back(index))
+        let (starts, offsets) = p.positions(&self.shape()[2..], &windows, self.device());
+        let index = &offsets.take_axis(0, &best).reshape(&shape) + &starts;
+        (values.reshape(&shape).permute(&axes).to_dtype(self.dtype()), index.permute(&axes))
     }
 
     /// Inverse of [`Tensor::max_pool_with_indices`]: every value of `[n, c, *windows]` written at

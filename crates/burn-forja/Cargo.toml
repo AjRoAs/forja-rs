@@ -1,0 +1,29 @@
+[package]
+name = "burn-forja"
+version = "0.1.0"
+edition = "2024"
+description = "forja as a backend of Burn"
+publish = false
+
+[features]
+default = ["gpu", "native"]
+# The features of forja with the same name.
+gpu = ["forja/gpu"]
+native = ["forja/native"]
+npu = ["forja/npu"]
+
+[dependencies]
+forja = { path = "../..", default-features = false }
+# `Device::external` is not in 0.22, the last stable release. A prerelease promises no
+# compatibility with the next one, so the version is exact.
+burn-backend = { version = "=0.23.0-pre.4", default-features = false, features = ["std"] }
+burn-ir = { version = "=0.23.0-pre.4", default-features = false, features = ["std"] }
+burn-std = { version = "=0.23.0-pre.4", default-features = false, features = ["std"] }
+# Quantized tensors only: their formats are Burn's own.
+burn-flex = { version = "=0.23.0-pre.4", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+burn = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "external", "autodiff"] }
+
+# Apart from forja's workspace, whose Cargo.lock then has nothing of Burn.
+[workspace]
