@@ -273,7 +273,7 @@ PyTorch 2.16 en CPU satura E4M3FN y usa `0x7f` para NaN positivo en E5M2, mientr
 `IQ1_*`, `IQ2_*` e `IQ3_*` guardan, en vez de cada código, el número de una combinación de 8 (o 4) dentro de una tabla. Las seis tablas ocupan 9 KB empaquetadas por niveles, y todos los kernels comparten una copia: memoria global en CUDA y HIP, `__constant` en OpenCL y un buffer de almacenamiento en WebGPU. `ksigns_iq2xs` no se guarda, porque el octavo signo es la paridad de los otros siete.
 
 - **Matriz de importancia:** `Tensor::quantize(tipo, Some(&importancia))` recibe un valor por elemento de la última dimensión. Para una capa lineal es la media de los cuadrados de sus entradas. Como en ggml, `IQ1_S`, `IQ2_XXS` e `IQ2_XS` la exigen y sin ella fallan con un mensaje; los otros cuatro la usan si está.
-- **Una diferencia con ggml, a propósito:** si un bloque de `IQ3_S` tiene 32 ceros seguidos (un tramo entero) y después otros valores, ggml b13548 escribe el resto del bloque 32 posiciones antes de su sitio y esos pesos se pierden. forja los escribe donde tocan. Los archivos GGUF ya hechos se leen igual que en ggml.
+- **Una diferencia con ggml, a propósito:** si un bloque de `IQ3_S` tiene 32 ceros seguidos (un tramo entero) y después otros valores, ggml b13548 escribe el resto del bloque 32 posiciones antes de su sitio y esos pesos se pierden. forja los escribe donde tocan. Los archivos GGUF ya hechos se leen igual que en ggml. Sigue en llama.cpp `70138320c` (2026-12-23); está avisado en el issue [#32401](https://github.com/ggml-org/llama.cpp/issues/32401) y lo corrige el PR [#32676](https://github.com/ggml-org/llama.cpp/pull/32676), sin fusionar.
 
 ## Código de terceros
 
