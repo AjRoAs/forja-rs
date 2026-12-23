@@ -1,7 +1,7 @@
 //! Operator checks that never block: the PyTorch cases of tests/, the ggml formats, and the
 //! kernels those leave out, against the CPU.
 
-use forja::{DType, Device, Rng, Tensor, io, no_grad};
+use forja::{DType, Device, Rng, Tensor, io, nn, no_grad};
 use std::collections::BTreeMap;
 
 #[path = "../../tests/cases/ops.rs"]
@@ -264,6 +264,28 @@ const KERNELS: &[Kernel] = &[
         let x = Tensor::randn(&[150, 777], &mut rng, d);
         let w = Tensor::randn(&[131, 777], &mut rng, d);
         [DType::F16, DType::BF16].map(|t| x.matmul_t(&w.to_dtype(t))).into()
+    }),
+    // Attention with few queries and with many, over a cache that is written in place.
+    ("decoder operations", 1e-5, |d| {
+        let mut rng = Rng::new(17);
+        let mut out = Vec::new();
+        for (dtype, tq) in [(DType::F32, 1), (DType::F16, 3), (DType::F32, 40), (DType::F16, 40)] {
+            let mut randn = |shape: &[usize]| Tensor::randn(shape, &mut rng, d);
+            let mut cache = nn::KvCache::with_dtype(dtype);
+            cache.append(&randn(&[2, 2, 150, 64]), &randn(&[2, 2, 150, 64]));
+            let (q, k, v) = (randn(&[2, 6, tq, 64]), randn(&[2, 2, tq, 64]), randn(&[2, 2, tq, 64]));
+            out.push(cache.attention(&q, &k, &v, true, None));
+        }
+        let x = Tensor::randn(&[2, 3, 5, 100], &mut rng, d);
+        out.push(x.rms_norm(&Tensor::randn(&[100], &mut rng, d), 1e-6));
+        out.push(x.swiglu(&Tensor::randn(&[2, 3, 5, 100], &mut rng, d)));
+        for interleaved in [false, true] {
+            let mut rope = nn::Rope::new(64, 1e4);
+            rope.interleaved = interleaved;
+            let (cos, sin) = rope.tables(&[0, 1, 2, 70, 900], d);
+            out.push(rope.rotate(&x, &cos, &sin));
+        }
+        out
     }),
     ("custom kernel", 1e-5, |d| {
         let x = Tensor::randn(&[10, 100], &mut Rng::new(16), d);

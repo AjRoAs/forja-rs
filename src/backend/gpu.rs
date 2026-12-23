@@ -29,6 +29,8 @@ const STAGING_BYTES: u64 = 16 << 20;
 /// Bytes uploaded between waits for their staging copies to be freed. On a GPU that shares the
 /// memory of the host those compete for its fast heap with the weights of a model being loaded.
 const UPLOAD_BYTES: u64 = 32 << 20;
+/// Queries per head from which attention goes through matrix products.
+const MANY_QUERIES: usize = 32;
 const WEB: bool = cfg!(target_arch = "wasm32");
 
 #[derive(Default)]
@@ -395,6 +397,20 @@ impl Gpu {
         size: [u32; 3],
     ) -> Buf {
         let out = self.alloc(out_len);
+        self.run_into(key, source, out.buf.as_ref().unwrap(), inputs, params, size);
+        Arc::new(out)
+    }
+
+    /// [`Gpu::run`] over a buffer that exists.
+    fn run_into(
+        &self,
+        key: &str,
+        source: impl FnOnce() -> String,
+        out: &wgpu::Buffer,
+        inputs: &[&wgpu::Buffer],
+        params: Vec<u32>,
+        size: [u32; 3],
+    ) {
         let mut st = self.state.lock().unwrap();
         let pipeline = match st.pipelines.get(key) {
             Some(p) => p.clone(),
@@ -433,7 +449,7 @@ impl Gpu {
                 b
             }
         };
-        let entries: Vec<_> = [out.buf.as_ref().unwrap(), &pbuf]
+        let entries: Vec<_> = [out, &pbuf]
             .into_iter()
             .chain(inputs.iter().copied())
             .enumerate()
@@ -455,8 +471,6 @@ impl Gpu {
         if st.queued.len() >= FLUSH_EVERY {
             self.flush(&mut st, None);
         }
-        drop(st);
-        Arc::new(out)
     }
 
     /// [`Backend::gather`] for a transposition: the rows of the result run across the rows of `a`.
@@ -501,6 +515,74 @@ impl Gpu {
         let len = sizes.iter().product();
         let key = format!("gather_tiles_{}", rest.len());
         Some(self.run(&key, source, &[raw(a)], params, len, size.map(|g| g as u32)))
+    }
+
+    /// Attention as two products with a softmax between them. The queries that share a key head
+    /// are the rows of one matrix.
+    fn attention_products(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Buf {
+        let &Attention { batch, heads, kv_heads, tq, tk, room, d, .. } = a;
+        let (all, m) = (batch * kv_heads, heads / kv_heads * tq);
+        let wide = |b: &Buf| match a.dtype {
+            DType::F32 => b.clone(),
+            t => self.cast(b, t, DType::F32, all * room * d),
+        };
+        // Transposed, because the product is faster along contiguous rows.
+        let columns = View { offset: 0, sizes: vec![all, d, tk], strides: vec![room * d, 1, d] };
+        let k = self.gather(&wide(k), &columns);
+        let mut v = wide(v);
+        if room != tk {
+            v = self.gather(&v, &View { offset: 0, sizes: vec![all, tk, d], strides: vec![room * d, d, 1] });
+        }
+        let product = |a: &Buf, b: &Buf, k: usize, n: usize| {
+            self.matmul(a, b, MatMul { batch: all, m, k, n, ta: false, tb: false })
+        };
+        let scores = product(q, &k, d, tk);
+        let across = (all * m).min(MAX_GROUPS);
+        let size = [across as u32, (all * m).div_ceil(across) as u32, 1];
+        let source = || {
+            let total = |start: &str, step: &str, join: &str| {
+                format!(
+                    "acc = {start};
+    for (var j = t; j < seen; j += {GROUP}u) {{ let x = o[at + j] * scale; {step} }}
+    part[t] = acc;
+    workgroupBarrier();
+    for (var h = {GROUP}u / 2u; h > 0u; h /= 2u) {{
+        if (t < h) {{ part[t] = {join}; }}
+        workgroupBarrier();
+    }}"
+                )
+            };
+            header("f32", &[])
+                + &format!(
+                    "var<workgroup> part: array<f32, {GROUP}>;
+@compute @workgroup_size({GROUP})
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let row = id.x + id.y * p[0];
+    let n = p[2];
+    let at = min(row, p[1] - 1u) * n;
+    let seen = select(n, p[4] + row % p[3], p[5] == 1u);
+    let scale = bitcast<f32>(p[6]);
+    var acc = 0.0;
+    {}
+    let top = part[0];
+    workgroupBarrier();
+    {}
+    let inv = 1.0 / part[0];
+    if (row >= p[1]) {{ return; }}
+    for (var j = t; j < n; j += {GROUP}u) {{
+        if (j < seen) {{ o[at + j] = exp(max(o[at + j] * scale - top, -100.0)) * inv; }}
+        else {{ o[at + j] = 0.0; }}
+    }}
+}}",
+                    total("-3.4e38", "acc = max(acc, x);", "max(part[t], part[t + h])"),
+                    total("0.0", "acc += exp(max(x - top, -100.0));", "part[t] + part[t + h]"),
+                )
+        };
+        let shape = [across, all * m, tk, tq, a.visible(0), a.causal as usize];
+        let mut params: Vec<u32> = shape.iter().map(|&v| v as u32).collect();
+        params.push(a.scale.to_bits());
+        self.run_into("softmax_scores", source, raw(&scores), &[], params, size);
+        product(&scores, &v, tk, d)
     }
 
     fn flush(&self, st: &mut State, copy: Option<(&wgpu::Buffer, &wgpu::Buffer, u64)>) {
@@ -1645,6 +1727,186 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         };
         let params = vec![x as u32, outer as u32, n as u32];
         Some(self.run("softmax", source, &[raw(a)], params, outer * n, size))
+    }
+
+    fn write(&self, dst: &mut Buf, src: &Buf, v: &View) -> bool {
+        // Dispatches run in order, so only a handle somebody else keeps could see the change.
+        if Arc::get_mut(dst).is_none() {
+            return false;
+        }
+        let size = grid(v.len());
+        let (sizes, [st]) = collapse(&v.sizes, [&v.strides]);
+        let head = [size[0] as usize * GROUP, v.len(), v.offset, sizes.len()];
+        let params = head.iter().chain(&sizes).chain(&st).map(|&v| v as u32).collect();
+        let source = || {
+            elementwise("u32", &[("a", "u32")], "o[offset(i, p[2], p[3], 4u + p[3])] = a[i];") + OFFSET_FN
+        };
+        self.run_into("write", source, raw(dst), &[raw(src)], params, size);
+        true
+    }
+
+    fn rms_norm(&self, x: &Buf, scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<Buf> {
+        let across = rows.min(MAX_GROUPS);
+        let size = [across as u32, rows.div_ceil(across.max(1)) as u32, 1];
+        let source = || {
+            header("f32", &[("a", "f32"), ("w", "f32")][..1 + scale.is_some() as usize])
+                + &format!(
+                    "var<workgroup> part: array<f32, {GROUP}>;
+@compute @workgroup_size({GROUP})
+fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let row = g.x + g.y * p[0];
+    let n = p[2];
+    let at = min(row, p[1] - 1u) * n;
+    var s = 0.0;
+    for (var j = t; j < n; j += {GROUP}u) {{ s += a[at + j] * a[at + j]; }}
+    part[t] = s;
+    workgroupBarrier();
+    for (var h = {GROUP}u / 2u; h > 0u; h /= 2u) {{
+        if (t < h) {{ part[t] += part[t + h]; }}
+        workgroupBarrier();
+    }}
+    let r = 1.0 / sqrt(part[0] / f32(n) + bitcast<f32>(p[3]));
+    if (row >= p[1]) {{ return; }}
+    for (var j = t; j < n; j += {GROUP}u) {{ o[at + j] = a[at + j] * r{}; }}
+}}",
+                    if scale.is_some() { " * w[j]" } else { "" }
+                )
+        };
+        let params = vec![across as u32, rows as u32, n as u32, eps.to_bits()];
+        let inputs: Vec<_> = std::iter::once(x).chain(scale).map(raw).collect();
+        let key = if scale.is_some() { "rms_norm_scale" } else { "rms_norm" };
+        Some(self.run(key, source, &inputs, params, rows * n, size))
+    }
+
+    fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {
+        let len = r.outer * r.time * r.d;
+        let size = grid(len);
+        let source = || {
+            let (second, step, pair) = if r.interleaved {
+                ("e % 2u == 1u", "1u", "e / 2u")
+            } else {
+                ("e >= pairs", "pairs", "e % pairs")
+            };
+            elementwise(
+                "f32",
+                &[("a", "f32"), ("c", "f32"), ("s", "f32")],
+                &format!(
+                    "let pairs = p[4];
+let e = i % p[2];
+let x = a[i];
+if (e >= 2u * pairs) {{ o[i] = x; return; }}
+let at = i / p[2] % p[3] * pairs + {pair};
+if ({second}) {{ o[i] = x * c[at] + a[i - {step}] * s[at]; }}
+else {{ o[i] = x * c[at] - a[i + {step}] * s[at]; }}"
+                ),
+            )
+        };
+        let params = [size[0] as usize * GROUP, len, r.d, r.time, r.dims / 2].map(|v| v as u32).to_vec();
+        let key = if r.interleaved { "rope_pairs" } else { "rope_halves" };
+        Some(self.run(key, source, &[raw(x), raw(cos), raw(sin)], params, len, size))
+    }
+
+    fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
+        let size = grid(len);
+        // Clamped: the exponential of a large number may not be infinite here.
+        let body = "o[i] = a[i] / (1.0 + exp(min(-a[i], 88.0))) * b[i];";
+        let source = || elementwise("f32", &[("a", "f32"), ("b", "f32")], body);
+        let params = vec![size[0] * GROUP as u32, len as u32];
+        Some(self.run("swiglu", source, &[raw(gate), raw(up)], params, len, size))
+    }
+
+    /// A workgroup per query, as `attend` in `kernels.c`: 64 keys at a time, with the sums kept
+    /// relative to the largest score so far. Many queries go through matrix products instead.
+    fn attention(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf> {
+        let &Attention { batch, heads, kv_heads, tq, tk, room, d, .. } = a;
+        if a.visible(0) == 0 {
+            return None;
+        }
+        if tq >= MANY_QUERIES || !d.is_multiple_of(4) || d / 4 > GROUP {
+            return Some(self.attention_products(q, k, v, a));
+        }
+        let lines = batch * heads * tq;
+        let across = lines.min(MAX_GROUPS);
+        let size = [across as u32, lines.div_ceil(across) as u32, 1];
+        let (stored, wide) = if a.dtype == DType::F16 {
+            ("vec2<u32>", "vec4<f32>(unpack2x16float(x.x), unpack2x16float(x.y))")
+        } else {
+            ("vec4<f32>", "x")
+        };
+        let source = || {
+            header("f32", &[("q", "vec4<f32>"), ("k", stored), ("v", stored)])
+                + &format!(
+                    "const LOW = -3.4e38;
+var<workgroup> r: array<f32, {GROUP}>;
+var<workgroup> w: array<f32, {GROUP}>;
+var<workgroup> part: array<vec4<f32>, {GROUP}>;
+fn wide(x: {stored}) -> vec4<f32> {{ return {wide}; }}
+@compute @workgroup_size({GROUP})
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let line = min(id.x + id.y * p[0], p[1] - 1u);
+    let heads = p[2]; let kv = p[3]; let tq = p[4]; let quads = p[7];
+    let head = line / tq;
+    let seen = select(p[5], p[5] - tq + line % tq + 1u, p[8] == 1u);
+    let first = (head / heads * kv + head % heads / (heads / kv)) * p[6] * quads;
+    let lanes = {GROUP}u / quads;
+    let col = t % quads;
+    let lane = t / quads;
+    var top = LOW;
+    var total = 0.0;
+    var acc = vec4<f32>();
+    for (var base = 0u; base < seen; base += {GROUP}u) {{
+        let there = base + t < seen;
+        var s = LOW;
+        if (there) {{
+            s = 0.0;
+            let at = first + (base + t) * quads;
+            for (var j = 0u; j < quads; j++) {{ s += dot(q[line * quads + j], wide(k[at + j])); }}
+            s *= bitcast<f32>(p[9]);
+        }}
+        r[t] = s;
+        workgroupBarrier();
+        for (var h = {GROUP}u / 2u; h > 0u; h /= 2u) {{
+            if (t < h) {{ r[t] = max(r[t], r[t + h]); }}
+            workgroupBarrier();
+        }}
+        let m = max(r[0], top);
+        workgroupBarrier();
+        var fade = 0.0;
+        if (base > 0u) {{ fade = exp(max(top - m, -100.0)); }}
+        top = m;
+        var x = 0.0;
+        if (there) {{ x = exp(max(s - m, -100.0)); }}
+        w[t] = x;
+        r[t] = x;
+        workgroupBarrier();
+        for (var h = {GROUP}u / 2u; h > 0u; h /= 2u) {{
+            if (t < h) {{ r[t] += r[t + h]; }}
+            workgroupBarrier();
+        }}
+        total = total * fade + r[0];
+        acc *= fade;
+        if (lane < lanes) {{
+            for (var j = lane; j < min(seen - base, {GROUP}u); j += lanes) {{
+                acc += w[j] * wide(v[first + (base + j) * quads + col]);
+            }}
+        }}
+        workgroupBarrier();
+    }}
+    part[t] = acc;
+    workgroupBarrier();
+    if (lane == 0u && id.x + id.y * p[0] < p[1]) {{
+        for (var l = 1u; l < lanes; l++) {{ acc += part[l * quads + col]; }}
+        acc /= total;
+        for (var e = 0u; e < 4u; e++) {{ o[(line * quads + col) * 4u + e] = acc[e]; }}
+    }}
+}}"
+                )
+        };
+        let shape = [across, lines, heads, kv_heads, tq, tk, room, d / 4, a.causal as usize];
+        let mut params: Vec<u32> = shape.iter().map(|&v| v as u32).collect();
+        params.push(a.scale.to_bits());
+        let key = format!("attention_{:?}", a.dtype);
+        Some(self.run(&key, source, &[raw(q), raw(k), raw(v)], params, lines * d, size))
     }
 
     fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {

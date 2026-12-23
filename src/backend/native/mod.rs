@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 43] = [
+const KERNELS: [&str; 49] = [
     "unary",
     "binary",
     "reduce",
@@ -60,6 +60,12 @@ const KERNELS: [&str; 43] = [
     "packed_iq2_s",
     "packed_iq3_xxs",
     "packed_iq3_s",
+    "rms_norm",
+    "rope",
+    "swiglu",
+    "attend_f32",
+    "attend_f16",
+    "softmax_scores",
 ];
 const UNARY: usize = 0;
 const BINARY: usize = 1;
@@ -80,6 +86,14 @@ const UNPACK: usize = 17;
 const CONVERT: usize = 18;
 /// The first of the products with packed weights, in the order of [`packed_code`] without bytes.
 const PACKED: usize = 19;
+const RMS_NORM: usize = 43;
+const ROPE: usize = 44;
+const SWIGLU: usize = 45;
+/// Attention for few queries, with keys and values in `F32`; the next one has them in `F16`.
+const ATTEND: usize = 46;
+const SOFTMAX_SCORES: usize = 48;
+/// Queries per head from which attention goes through matrix products.
+const MANY_QUERIES: usize = 8;
 /// Idle bytes kept for reuse.
 const POOL_BYTES: usize = 512 << 20;
 /// Groups a product should have at least; fewer leave much of a large GPU idle.
@@ -712,6 +726,71 @@ impl Backend for Native {
         let p = params([n, log as usize]);
         self.launch(SOFTMAX_ROWS, &[out.mem, raw(a)], p, outer);
         Some(Arc::new(out))
+    }
+
+    fn write(&self, dst: &mut Buf, src: &Buf, v: &View) -> bool {
+        // Launches run in order, so only a handle somebody else keeps could see the change.
+        if Arc::get_mut(dst).is_none() {
+            return false;
+        }
+        let (sizes, [st]) = collapse(&v.sizes, [&v.strides]);
+        let p = view_params([v.len(), v.offset, sizes.len()], sizes, [st]);
+        let groups = v.len().div_ceil(self.0.driver.group());
+        self.launch(SCATTER, &[raw(dst), raw(src)], p, groups);
+        true
+    }
+
+    fn rms_norm(&self, x: &Buf, scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<Buf> {
+        let out = self.alloc(rows * n);
+        let mut p = params([n, scale.is_some() as usize]);
+        p[2] = eps.to_bits();
+        self.launch(RMS_NORM, &[out.mem, raw(x), raw(scale.unwrap_or(x))], p, rows);
+        Some(Arc::new(out))
+    }
+
+    fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {
+        let len = r.outer * r.time * r.d;
+        let p = params([len, r.d, r.time, r.dims / 2, r.interleaved as usize]);
+        Some(self.run(ROPE, &[raw(x), raw(cos), raw(sin)], p, len))
+    }
+
+    fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
+        Some(self.run(SWIGLU, &[raw(gate), raw(up)], params([len]), len))
+    }
+
+    /// Few queries take one kernel, a group per query. Many are two products that read the keys and
+    /// values where they are, with a softmax between them.
+    fn attention(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf> {
+        let &Attention { batch, heads, kv_heads, tq, tk, room, d, .. } = a;
+        if a.visible(0) == 0 {
+            return None;
+        }
+        if tq < MANY_QUERIES && d.is_multiple_of(4) && d / 4 <= self.0.driver.group() {
+            let lines = batch * heads * tq;
+            let out = self.alloc(lines * d);
+            let mut p = params([heads, kv_heads, tq, tk, room, d, a.causal as usize]);
+            p[7] = a.scale.to_bits();
+            let kernel = ATTEND + (a.dtype == DType::F16) as usize;
+            self.launch(kernel, &[out.mem, raw(q), raw(k), raw(v)], p, lines);
+            return Some(Arc::new(out));
+        }
+        let (k, v) = if a.dtype == DType::F16 {
+            let wide = |b: &Buf| self.cast(b, DType::F16, DType::F32, batch * kv_heads * room * d);
+            (wide(k), wide(v))
+        } else {
+            (k.clone(), v.clone())
+        };
+        // The queries that share a key head are the rows of one matrix.
+        let (all, m) = (batch * kv_heads, heads / kv_heads * tq);
+        let dense = |rows: usize, cols: usize| Operand::new(&Grid::dense(rows, cols), rows * cols).unwrap();
+        let rows = Grid { offset: 0, rows: vec![(tk, d)], cols: vec![(d, 1)] };
+        let kept = |g: &Grid| Operand::new(g, room * d).unwrap();
+        let scores = self.product([(raw(q), dense(m, d)), (raw(&k), kept(&rows))], dense(m, tk), [all, m, d, tk]);
+        let mut p = params([tk, tq, a.visible(0), a.causal as usize]);
+        p[4] = a.scale.to_bits();
+        self.launch(SOFTMAX_SCORES, &[raw(&scores)], p, all * m);
+        let values = kept(&rows.transposed());
+        Some(self.product([(raw(&scores), dense(m, tk)), (raw(&v), values)], dense(m, d), [all, m, tk, d]))
     }
 
     /// An implicit product: the windows are read in place and the result lands as `[n, out, lh, lw]`.

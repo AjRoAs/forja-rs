@@ -1,0 +1,380 @@
+//! The operations of transformer decoders that backends have in one pass, against plain loops in
+//! `f64`, and the key/value cache that writes in place.
+
+#[cfg(not(target_arch = "wasm32"))]
+use forja::Status;
+use forja::nn::{KvCache, Rope, attention, rotary};
+use forja::{DType, Device, Rng, Tensor, no_grad};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+fn devices() -> Vec<Device> {
+    // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
+    #[cfg(target_arch = "wasm32")]
+    let ids: Vec<String> = option_env!("FORJA_TEST_DEVICES")
+        .unwrap_or("cpu")
+        .split(',')
+        .map(String::from)
+        .collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
+        Ok(only) => only.split(',').map(String::from).collect(),
+        Err(_) => {
+            let usable = Device::list()
+                .into_iter()
+                .filter(|d| d.status != Status::DetectedOnly);
+            usable.map(|d| d.id).collect()
+        }
+    };
+    let others = ids
+        .iter()
+        .filter(|id| *id != "cpu")
+        .map(|id| Device::open(id).unwrap());
+    std::iter::once(Device::cpu()).chain(others).collect()
+}
+
+/// Largest difference relative to the largest value of `want`; NaN if there is one.
+fn error(got: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(got.len(), want.len());
+    let scale = want.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+    let diff = got.iter().zip(want).map(|(g, w)| (g - w).abs() / scale);
+    diff.fold(0.0, |m, d| if d <= m { m } else { d })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    batch: usize,
+    heads: usize,
+    kv: usize,
+    tq: usize,
+    tk: usize,
+    d: usize,
+    causal: bool,
+    scale: Option<f32>,
+}
+
+/// Attention with loops.
+fn reference(q: &[f32], k: &[f32], v: &[f32], c: Case) -> Vec<f32> {
+    let Case {
+        batch,
+        heads,
+        kv,
+        tq,
+        tk,
+        d,
+        ..
+    } = c;
+    let scale = c.scale.map_or(1.0 / (d as f64).sqrt(), |s| s as f64);
+    let mut out = Vec::new();
+    for line in 0..batch * heads * tq {
+        let (head, i) = (line / tq, line % tq);
+        let from = (head / heads * kv + head % heads / (heads / kv)) * tk * d;
+        let seen = if c.causal { tk - tq + i + 1 } else { tk };
+        let q = &q[line * d..][..d];
+        let row = |x: &[f32], j: usize, e: usize| x[from + j * d + e] as f64;
+        let scores: Vec<f64> = (0..seen)
+            .map(|j| scale * (0..d).map(|e| q[e] as f64 * row(k, j, e)).sum::<f64>())
+            .collect();
+        let top = scores.iter().fold(f64::MIN, |m, &s| m.max(s));
+        let p: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+        let total: f64 = p.iter().sum();
+        for e in 0..d {
+            let y: f64 = p.iter().enumerate().map(|(j, p)| p * row(v, j, e)).sum();
+            out.push((y / total) as f32);
+        }
+    }
+    out
+}
+
+#[test]
+fn attention_matches_plain_loops() {
+    let base = Case {
+        batch: 1,
+        heads: 4,
+        kv: 2,
+        tq: 1,
+        tk: 1,
+        d: 64,
+        causal: true,
+        scale: None,
+    };
+    let cases = [
+        base,
+        Case { tk: 37, ..base },
+        // More keys than a workgroup has items, by one and by several times.
+        Case { tk: 257, ..base },
+        Case {
+            tk: 700,
+            d: 128,
+            ..base
+        },
+        Case {
+            tk: 300,
+            tq: 3,
+            batch: 2,
+            ..base
+        },
+        Case {
+            tk: 70,
+            tq: 7,
+            d: 24,
+            heads: 6,
+            kv: 3,
+            ..base
+        },
+        // Not a multiple of 4 or 16 values, nor of 4 keys.
+        Case {
+            tk: 35,
+            tq: 2,
+            d: 30,
+            heads: 3,
+            kv: 3,
+            ..base
+        },
+        // Enough queries for matrix products; blocks of them that end in the middle.
+        Case {
+            tk: 8,
+            tq: 8,
+            ..base
+        },
+        Case {
+            tk: 75,
+            tq: 45,
+            batch: 2,
+            d: 40,
+            ..base
+        },
+        Case {
+            tk: 300,
+            tq: 131,
+            heads: 8,
+            kv: 1,
+            ..base
+        },
+        Case {
+            tk: 50,
+            tq: 20,
+            causal: false,
+            scale: Some(0.7),
+            ..base
+        },
+        // More queries than keys only make sense without causality.
+        Case {
+            tk: 5,
+            tq: 33,
+            causal: false,
+            ..base
+        },
+        Case {
+            tk: 270,
+            tq: 2,
+            causal: false,
+            scale: Some(-0.3),
+            ..base
+        },
+        Case {
+            tk: 40,
+            tq: 12,
+            causal: false,
+            scale: Some(-0.3),
+            ..base
+        },
+    ];
+    let mut rng = Rng::new(11);
+    let cpu = Device::cpu();
+    no_grad(|| {
+        for c in cases {
+            let q = Tensor::randn(&[c.batch, c.heads, c.tq, c.d], &mut rng, &cpu);
+            let shape = [c.batch, c.kv, c.tk, c.d];
+            let (k, v) = (
+                Tensor::randn(&shape, &mut rng, &cpu),
+                Tensor::randn(&shape, &mut rng, &cpu),
+            );
+            for dtype in [DType::F32, DType::F16] {
+                let (k, v) = (k.to_dtype(dtype), v.to_dtype(dtype));
+                let stored = |t: &Tensor| t.to_dtype(DType::F32).to_vec();
+                let want = reference(&q.to_vec(), &stored(&k), &stored(&v), c);
+                for dev in devices() {
+                    let (q, k, v) = (q.to_device(&dev), k.to_device(&dev), v.to_device(&dev));
+                    let got = attention(&q, &k, &v, None, c.causal, c.scale);
+                    assert_eq!(got.shape(), q.shape());
+                    let e = error(&got.to_vec(), &want);
+                    assert!(e < 3e-6, "{c:?} {dtype:?} on {}: {e}", dev.name());
+                    // The same from a cache with room to spare, filled in two steps.
+                    if c.tk > 1 {
+                        let mut cache = KvCache::with_dtype(dtype);
+                        cache.reserve(c.tk + 9);
+                        let part = |t: &Tensor, at: usize, n: usize| t.narrow(2, at, n);
+                        cache.append(&part(&k, 0, c.tk - 1), &part(&v, 0, c.tk - 1));
+                        let (k, v) = (part(&k, c.tk - 1, 1), part(&v, c.tk - 1, 1));
+                        let got = cache.attention(&q, &k, &v, c.causal, c.scale);
+                        let e = error(&got.to_vec(), &want);
+                        assert!(e < 3e-6, "{c:?} {dtype:?} cached on {}: {e}", dev.name());
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Scores so far apart that only one key counts, the largest first, last and in between.
+#[test]
+fn attention_with_extreme_scores() {
+    let (tk, d) = (600, 64);
+    for dev in devices() {
+        for peak in [0, 255, 256, 599] {
+            let k = (0..tk * d)
+                .map(|i| if i / d == peak { 30.0 } else { -30.0 })
+                .collect();
+            let v = (0..tk * d).map(|i| (i / d) as f32).collect();
+            let (k, v) = (
+                Tensor::from_vec(k, &[1, 1, tk, d], &dev),
+                Tensor::from_vec(v, &[1, 1, tk, d], &dev),
+            );
+            for tq in [1, 9] {
+                let q = Tensor::full(5.0, &[1, 1, tq, d], &dev);
+                let got = attention(&q, &k, &v, None, false, None).to_vec();
+                assert!(
+                    got.iter().all(|&x| x == peak as f32),
+                    "peak {peak} on {}: {got:?}",
+                    dev.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rms_norm_and_swiglu_match_plain_loops() {
+    let mut rng = Rng::new(12);
+    let cpu = Device::cpu();
+    // One row, rows shorter than a register or a workgroup, and many.
+    for (rows, n) in [(1, 1024), (16, 128), (3, 7), (70, 1000), (1, 1)] {
+        let x = Tensor::randn(&[rows, n], &mut rng, &cpu) * 3.0;
+        let y = Tensor::randn(&[rows, n], &mut rng, &cpu) * 40.0;
+        let w = Tensor::randn(&[n], &mut rng, &cpu);
+        let (xs, ys, ws) = (x.to_vec(), y.to_vec(), w.to_vec());
+        let eps = 1e-3;
+        let norm: Vec<f32> = xs
+            .chunks(n)
+            .flat_map(|r| {
+                let mean = r.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / n as f64;
+                let s = (mean + eps as f64).sqrt();
+                r.iter()
+                    .zip(&ws)
+                    .map(move |(&v, &w)| (v as f64 / s * w as f64) as f32)
+            })
+            .collect();
+        let gated = ys.iter().zip(&xs).map(|(&g, &u)| {
+            let g = g as f64;
+            (g / (1.0 + (-g).exp()) * u as f64) as f32
+        });
+        let gated: Vec<f32> = gated.collect();
+        for dev in devices() {
+            let (x, y, w) = (x.to_device(&dev), y.to_device(&dev), w.to_device(&dev));
+            // With gradients the operations are composed: both ways are checked.
+            for x in [x.clone(), x.requires_grad()] {
+                let e = error(&x.rms_norm(&w, eps).to_vec(), &norm);
+                assert!(e < 1e-6, "rms_norm {rows} x {n} on {}: {e}", dev.name());
+                let e = error(&y.swiglu(&x).to_vec(), &gated);
+                assert!(e < 1e-6, "swiglu {rows} x {n} on {}: {e}", dev.name());
+            }
+        }
+    }
+    for dev in devices() {
+        let at = |v: &[f32]| Tensor::from_vec(v.to_vec(), &[v.len()], &dev);
+        let far = at(&[-1000.0, 1000.0, 0.0, -100.0])
+            .swiglu(&at(&[1.0, 1.0, 1.0, 1.0]))
+            .to_vec();
+        assert!(
+            far[0] == 0.0 && far[1] == 1000.0 && far[2] == 0.0 && far[3].abs() < 1e-30,
+            "{far:?}"
+        );
+    }
+}
+
+#[test]
+fn rope_in_one_pass_equals_the_composition() {
+    let mut rng = Rng::new(13);
+    for dev in devices() {
+        for (dims, d, interleaved) in [
+            (64, 64, false),
+            (64, 64, true),
+            (32, 50, false),
+            (32, 50, true),
+        ] {
+            let mut rope = Rope::new(dims, 1e4);
+            rope.interleaved = interleaved;
+            let x = Tensor::randn(&[2, 3, 5, d], &mut rng, &dev);
+            let (cos, sin) = rope.tables(&[0, 3, 4, 90, 1000], &dev);
+            let head = rotary(&x.narrow(-1, 0, dims), &cos, &sin, interleaved);
+            let want = if dims < d {
+                Tensor::cat(&[&head, &x.narrow(-1, dims, d - dims)], -1)
+            } else {
+                head
+            };
+            let e = error(&rope.rotate(&x, &cos, &sin).to_vec(), &want.to_vec());
+            assert!(
+                e < 1e-6,
+                "{dims} of {d}, {interleaved}, on {}: {e}",
+                dev.name()
+            );
+        }
+    }
+}
+
+/// Writing in place must never show in what was read before, nor in a clone of the cache.
+#[test]
+fn caches_do_not_share_what_they_write() {
+    for dev in devices() {
+        for dtype in [DType::F32, DType::F16] {
+            let row = |v: f32| Tensor::full(v, &[1, 2, 1, 8], &dev);
+            let first = |c: &KvCache| -> Vec<f32> {
+                let (k, v) = c.get().unwrap();
+                assert_eq!(
+                    k.to_dtype(DType::F32).to_vec(),
+                    v.to_dtype(DType::F32).to_vec()
+                );
+                k.to_dtype(DType::F32)
+                    .narrow(1, 1, 1)
+                    .narrow(3, 7, 1)
+                    .to_vec()
+            };
+            let mut a = KvCache::with_dtype(dtype);
+            a.append(&row(1.0), &row(1.0));
+            a.append(&row(2.0), &row(2.0));
+            let (before, _) = a.get().unwrap();
+            let mut b = a.clone();
+            a.append(&row(3.0), &row(3.0));
+            b.append(&row(4.0), &row(4.0));
+            assert_eq!(first(&a), [1.0, 2.0, 3.0], "{}", dev.name());
+            assert_eq!(first(&b), [1.0, 2.0, 4.0], "{}", dev.name());
+            // Going back and writing over what was there.
+            let kept = a.get().unwrap().0;
+            a.truncate(1);
+            a.append(&row(5.0), &row(5.0));
+            assert_eq!(first(&a), [1.0, 5.0]);
+            assert_eq!(
+                kept.to_dtype(DType::F32).narrow(3, 0, 1).to_vec(),
+                [1.0, 2.0, 3.0, 1.0, 2.0, 3.0]
+            );
+            assert_eq!(before.shape(), [1, 2, 2, 8]);
+            // Past the room it has, many times.
+            for i in 2..200 {
+                a.append(&row(i as f32), &row(i as f32));
+            }
+            let want: Vec<f32> = [1.0, 5.0]
+                .into_iter()
+                .chain((2..200).map(|i| i as f32))
+                .collect();
+            assert_eq!(first(&a), want, "{}", dev.name());
+            a.clear();
+            // Another shape is fine once empty.
+            a.append(
+                &Tensor::ones(&[3, 1, 2, 4], &dev),
+                &Tensor::ones(&[3, 1, 2, 4], &dev),
+            );
+            assert_eq!(a.len(), 2);
+        }
+    }
+}

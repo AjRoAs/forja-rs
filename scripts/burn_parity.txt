@@ -140,7 +140,7 @@ equiv: linear | `Tensor::matmul_t`
 equiv: layer_norm | `Tensor::normalize`
 equiv: batch_norm batch_norm_train BatchNormTrainOutput | `nn::BatchNorm`
 equiv: interpolate interpolate3d | `Tensor::resize`, un eje por llamada, con más modos de coordenadas y antialias
-medias capas: attention attention_fallback | `nn::attention` con GQA, máscara, causal y escala; faltan `softcap`, ventana deslizante y causal alineada arriba a la izquierda. La versión fusionada es de la tarjeta de velocidad de LLM, `t_c11d4f07`
+medias capas: attention attention_fallback | `nn::attention` con GQA, máscara, causal y escala; faltan `softcap`, ventana deslizante y causal alineada arriba a la izquierda. Sin máscara explícita ni gradientes va en una pasada (`Backend::attention`)
 falta capas: AttentionCache | caché por lotes con longitudes distintas en cada fila, y por páginas; `nn::KvCache` tiene una sola longitud
 falta capas: adaptive_avg_pool1d adaptive_avg_pool2d adaptive_avg_pool3d | pooling a un tamaño de salida
 no: *_backward | gradientes que forja calcula dentro de `Tensor::backward`

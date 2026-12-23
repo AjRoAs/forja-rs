@@ -208,7 +208,7 @@ impl RmsNorm {
 
 impl Module for RmsNorm {
     fn forward(&self, x: &Tensor) -> Tensor {
-        &x.rms_normalize(&[-1], self.eps) * &self.weight.get()
+        x.rms_norm(&self.weight.get(), self.eps)
     }
     fn params(&self) -> Vec<(String, Param)> {
         vec![("weight".into(), self.weight.clone())]
@@ -455,6 +455,12 @@ pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, caus
     let (heads, kv_heads) = (q.shape()[1], k.shape()[1]);
     assert!(q.rank() == 4 && heads % kv_heads == 0, "attention of {:?} over {:?}", q.shape(), k.shape());
     let (tq, tk) = (q.shape()[2], k.shape()[2]);
+    if mask.is_none() {
+        let scale = scale.unwrap_or(1.0 / (q.shape()[3] as f32).sqrt());
+        if let Some(y) = q.attend(k, v, tk, causal, scale) {
+            return y;
+        }
+    }
     if heads != kv_heads && mask.is_none() {
         // The queries that share a key head become rows of one product, so keys and values are
         // read once instead of copied for every query head. Row `j * tq + i` is query `i` of the

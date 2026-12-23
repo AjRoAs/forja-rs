@@ -73,7 +73,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Interpolación | ✅ vecino, lineal, cúbica y Lanczos, con antialias; `grid_sample` y `affine_grid` | ✅ | 🟡 sin antialias |
 | Índices, orden y máscaras | 🟡 `gather`, `scatter`, `topk`, `sort`, `median`, `where`, `unique`, `nonzero`, `gather_nd`, `mask_select`, cortes con paso (`s![1..3, ..;2]`). En `take_axis` (y `Embedding::lookup`) los índices no salen del dispositivo; en el resto pasan por la CPU | ✅ | 🟡 sin `unique` |
 | Matemáticas | ✅ trigonométricas, hiperbólicas y sus inversas, `fmod`, `remainder`, operaciones de bits y potencias enteras exactas, `cummax`, `var`, `cov` | ✅ | ✅ |
-| Atención y transformer | 🟡 atención con GQA, máscaras, RoPE y caché KV; sin atención fusionada | ✅ | ✅ |
+| Atención y transformer | ✅ atención con GQA, máscaras, RoPE y caché KV; en una pasada sin máscara explícita ni gradientes | ✅ | ✅ |
 | Recurrentes | ✅ LSTM (también con mirillas), GRU y RNN | ✅ | ✅ |
 | FFT y ventanas | ✅ DFT, rfft, irfft, STFT, Hann, Hamming, Blackman; sin STFT inversa, y de coste `O(n²)` | ✅ | ✅ con STFT inversa |
 | Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |

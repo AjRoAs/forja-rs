@@ -1053,3 +1053,142 @@ PACKED(packed_iq2_xs, T_IQ2_XS)
 PACKED(packed_iq2_s, T_IQ2_S)
 PACKED(packed_iq3_xxs, T_IQ3_XXS)
 PACKED(packed_iq3_s, T_IQ3_S)
+
+// ---- Transformer decoders ----
+
+// v: n, whether there is a scale, eps. One group per row.
+KERNEL rms_norm(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* w, Params p) {
+    SHARED float r[GROUP];
+    idx n = p.v[0], t = LOCAL_ID;
+    a += GROUP_ID * n;
+    o += GROUP_ID * n;
+    float s = 0.0f;
+    for (idx j = t; j < n; j += GROUP) s = FMA(a[j], a[j], s);
+    s = 1.0f / F(sqrt)(group_reduce(r, s, 0) / (float)n + AS_FLOAT(p.v[2]));
+    for (idx j = t; j < n; j += GROUP) o[j] = p.v[1] ? a[j] * s * w[j] : a[j] * s;
+}
+
+// v: len, d, time, pairs, whether pairs are neighbours. Rows of [outer, time, d].
+KERNEL rope(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* c, GLOBAL const float* s, Params p) {
+    ITEM;
+    idx d = p.v[1], pairs = p.v[3], e = i % d, at = i / d % p.v[2] * pairs;
+    if (e >= 2 * pairs) {
+        o[i] = a[i];
+        return;
+    }
+    bool second = p.v[4] ? e % 2 == 1 : e >= pairs;
+    idx step = p.v[4] ? 1 : pairs;
+    at += p.v[4] ? e / 2 : e % pairs;
+    float x = a[i], y = a[second ? i - step : i + step];
+    o[i] = second ? x * c[at] + y * s[at] : x * c[at] - y * s[at];
+}
+
+// v: len
+KERNEL swiglu(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) {
+    ITEM;
+    o[i] = a[i] / (1.0f + F(exp)(-a[i])) * b[i];
+}
+
+// Four values of a cache in f16, or else in f32, from value `at`, a multiple of 4.
+INLINE float4 cached(const int F16, GLOBAL const ushort* b, idx at) {
+    if (!F16) return *(GLOBAL const float4*)((GLOBAL const float*)b + at);
+    float4 y;
+    y.x = f16_to_f32(b[at]);
+    y.y = f16_to_f32(b[at + 1]);
+    y.z = f16_to_f32(b[at + 2]);
+    y.w = f16_to_f32(b[at + 3]);
+    return y;
+}
+
+// Attention of one query, a group for each. GROUP keys at a time: every item scores one, and then
+// adds up some of the values for four of the d columns. The sums are kept relative to the largest
+// score so far, so nothing is stored per key.
+//
+// v: heads, kv_heads, tq, tk, room, d, causal, scale
+INLINE void attend(const int F16, GLOBAL float* o, GLOBAL const float* q, GLOBAL const ushort* k,
+                   GLOBAL const ushort* v, Params p, LOCAL float* r, LOCAL float* w) {
+    idx g = GROUP_ID, t = LOCAL_ID, heads = p.v[0], kv = p.v[1], tq = p.v[2], d = p.v[5];
+    idx head = g / tq, seen = p.v[6] ? p.v[3] - tq + g % tq + 1 : p.v[3];
+    idx first = (head / heads * kv + head % heads / (heads / kv)) * p.v[4] * d;
+    float scale = AS_FLOAT(p.v[7]);
+    idx quads = d / 4, lanes = GROUP / quads, col = t % quads, lane = t / quads;
+    q += g * d;
+    o += g * d;
+    float top = NEG_INF, total = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (idx base = 0; base < seen; base += GROUP) {
+        float s = NEG_INF;
+        if (base + t < seen) {
+            idx at = first + (base + t) * d;
+            s = 0.0f;
+            for (idx j = 0; j < d; j += 4) {
+                float4 x = *(GLOBAL const float4*)(q + j), y = cached(F16, k, at + j);
+                s = FMA(x.x, y.x, FMA(x.y, y.y, FMA(x.z, y.z, FMA(x.w, y.w, s))));
+            }
+            s *= scale;
+        }
+        float m = group_reduce(r, s, 1);
+        m = m > top ? m : top;
+        // The first time the sums are 0, and the difference is infinite.
+        float fade = base == 0 ? 0.0f : F(exp)(top - m);
+        top = m;
+        s = F(exp)(s - m);
+        w[t] = s;
+        // Its barriers also let every item see all of w.
+        total = total * fade + group_reduce(r, s, 0);
+        a0 *= fade;
+        a1 *= fade;
+        a2 *= fade;
+        a3 *= fade;
+        idx count = seen - base < GROUP ? seen - base : GROUP;
+        if (lane < lanes) {
+            for (idx j = lane; j < count; j += lanes) {
+                float4 y = cached(F16, v, first + (base + j) * d + 4 * col);
+                a0 = FMA(w[j], y.x, a0);
+                a1 = FMA(w[j], y.y, a1);
+                a2 = FMA(w[j], y.z, a2);
+                a3 = FMA(w[j], y.w, a3);
+            }
+        }
+        SYNC;
+    }
+    w[4 * t] = a0;
+    w[4 * t + 1] = a1;
+    w[4 * t + 2] = a2;
+    w[4 * t + 3] = a3;
+    SYNC;
+    if (lane == 0) {
+        for (idx l = 1; l < lanes; l++) {
+            idx at = 4 * (l * quads + col);
+            a0 += w[at];
+            a1 += w[at + 1];
+            a2 += w[at + 2];
+            a3 += w[at + 3];
+        }
+        o[4 * col] = a0 / total;
+        o[4 * col + 1] = a1 / total;
+        o[4 * col + 2] = a2 / total;
+        o[4 * col + 3] = a3 / total;
+    }
+}
+#define ATTEND(name, F16) \
+KERNEL name(GLOBAL float* o, GLOBAL const float* q, GLOBAL const ushort* k, GLOBAL const ushort* v, Params p) { \
+    SHARED float r[GROUP]; \
+    SHARED float w[4 * GROUP]; \
+    attend(F16, o, q, k, v, p, r, w); \
+}
+ATTEND(attend_f32, 0)
+ATTEND(attend_f16, 1)
+
+// v: n, tq, keys that the first query sees, causal, scale. Softmax in place of the scores
+// [.., tq, n] times the scale, one group per row, with 0 for the keys a query does not see.
+KERNEL softmax_scores(GLOBAL float* o, Params p) {
+    SHARED float r[GROUP];
+    idx n = p.v[0], t = LOCAL_ID, seen = p.v[3] ? p.v[2] + GROUP_ID % p.v[1] : n;
+    float scale = AS_FLOAT(p.v[4]), m = NEG_INF, s = 0.0f;
+    o += GROUP_ID * n;
+    for (idx j = t; j < seen; j += GROUP) m = o[j] * scale > m ? o[j] * scale : m;
+    m = group_reduce(r, m, 1);
+    for (idx j = t; j < seen; j += GROUP) s += F(exp)(o[j] * scale - m);
+    s = 1.0f / group_reduce(r, s, 0);
+    for (idx j = t; j < n; j += GROUP) o[j] = j < seen ? F(exp)(o[j] * scale - m) * s : 0.0f;
+}

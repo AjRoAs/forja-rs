@@ -28,6 +28,8 @@ mod read;
 mod resize;
 #[path = "tensor/sample.rs"]
 mod sample;
+#[path = "tensor/sequence.rs"]
+mod sequence;
 #[path = "tensor/signal.rs"]
 mod signal;
 #[path = "tensor/slice.rs"]
@@ -765,7 +767,12 @@ impl Tensor {
         }
         // An empty view may start past the end.
         let view = View { offset: if view.is_empty() { 0 } else { view.offset }, ..view };
-        let buf = self.device().0.gather(&self.0.buf, &view);
+        // Moving axes of size 1, or taking everything, leaves the elements where they are.
+        let buf = if view.is_whole(self.len()) {
+            self.0.buf.clone()
+        } else {
+            self.device().0.gather(&self.0.buf, &view)
+        };
         Tensor::typed_op(buf, view.sizes, self.dtype(), &[self], move |x, _, g| {
             vec![Some(grad(&x[0], g))]
         })

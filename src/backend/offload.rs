@@ -164,6 +164,21 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Depthwise) -> Option<Buf> {
         Cpu.depthwise(a, b, f, pass)
     }
+    fn write(&self, dst: &mut Buf, src: &Buf, view: &View) -> bool {
+        Cpu.write(dst, src, view)
+    }
+    fn attention(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf> {
+        Cpu.attention(q, k, v, a)
+    }
+    fn rms_norm(&self, x: &Buf, scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<Buf> {
+        Cpu.rms_norm(x, scale, rows, n, eps)
+    }
+    fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {
+        Cpu.rope(x, cos, sin, r)
+    }
+    fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
+        Cpu.swiglu(gate, up, len)
+    }
     fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
         Cpu.lstm_cell(gates, c, peephole, batch, hidden)
     }

@@ -5,6 +5,7 @@
 //! about the same 0.5 %. Half-precision weights are widened a few rows at a time, with no loss.
 
 use super::cpu::Ptr;
+use super::threads;
 use crate::DType;
 use crate::quant::{self, Blocks, Format};
 use half::{bf16, f16, slice::HalfFloatSliceExt};
@@ -14,18 +15,17 @@ use rayon::prelude::*;
 const SERIAL: usize = 1 << 17;
 
 /// Runs `f` for `0..tasks`, each call with memory made by `init`.
-fn for_tasks<T>(
+fn for_tasks<T: Send>(
     tasks: usize,
     serial: bool,
-    init: impl Fn() -> T + Sync + Send,
-    f: impl Fn(&mut T, usize) + Sync + Send,
+    init: impl Fn() -> T + Sync,
+    f: impl Fn(&mut T, usize) + Sync,
 ) {
     if serial {
         let mut memory = init();
-        (0..tasks).for_each(|i| f(&mut memory, i));
-    } else {
-        (0..tasks).into_par_iter().for_each_init(init, f);
+        return (0..tasks).for_each(|i| f(&mut memory, i));
     }
+    threads::run_with(tasks, init, f);
 }
 
 /// Activations rounded to -127..=127.
@@ -53,41 +53,25 @@ impl Activations {
             sums: vec![0; x.len() / 16],
             totals: vec![0.0; x.len() / group],
         };
-        type Group<'a> = (
-            ((&'a [f32], &'a mut [i8]), (&'a mut f32, &'a mut f32)),
-            &'a mut [i32],
-        );
-        let round = |(((x, q), (d, total)), sums): Group| {
-            let max = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            if max == 0.0 {
-                return;
+        // Below this a loop on several threads costs more than it saves.
+        const PART: usize = 32 * 1024;
+        let round = |x: &[f32], q: &mut [i8], d: &mut [f32], totals: &mut [f32], sums: &mut [i32]| {
+            #[cfg(target_arch = "x86_64")]
+            if x86::has_avx2() {
+                // SAFETY: the CPU has the instructions.
+                return unsafe { x86::round_groups(x, q, d, totals, sums, group, half_scales, half_sums) };
             }
-            let scale = 127.0 / max;
-            *d = if half_scales {
-                f16::from_f32(max / 127.0).to_f32()
-            } else {
-                1.0 / scale
-            };
-            let runs = x.as_chunks::<16>().0.iter().zip(q.as_chunks_mut::<16>().0);
-            for ((x, q), sum) in runs.zip(sums) {
-                for (q, x) in q.iter_mut().zip(x) {
-                    *q = round_code(x * scale);
-                    *sum += *q as i32;
-                }
-                *total += *sum as f32;
-            }
-            *total = if half_sums {
-                f16::from_f32(*total * (max / 127.0)).to_f32()
-            } else {
-                *total * *d
-            };
+            round_groups(x, q, d, totals, sums, group, half_scales, half_sums)
         };
-        let groups = x
-            .par_chunks_exact(group)
-            .zip(out.q.par_chunks_exact_mut(group))
-            .zip(out.d.par_iter_mut().zip(&mut out.totals))
-            .zip(out.sums.par_chunks_exact_mut(group / 16));
-        groups.with_min_len(32 * 1024 / group).for_each(round);
+        if x.len() < 2 * PART {
+            round(x, &mut out.q, &mut out.d, &mut out.totals, &mut out.sums);
+            return out;
+        }
+        x.par_chunks(PART)
+            .zip(out.q.par_chunks_mut(PART))
+            .zip(out.d.par_chunks_mut(PART / group).zip(out.totals.par_chunks_mut(PART / group)))
+            .zip(out.sums.par_chunks_mut(PART / 16))
+            .for_each(|(((x, q), (d, totals)), sums)| round(x, q, d, totals, sums));
         out
     }
 
@@ -99,6 +83,55 @@ impl Activations {
             &self.d[i * k / group..][..k / group],
             &self.sums[i * k / 16..][..k / 16],
         )
+    }
+}
+
+/// Fills the codes, scales and sums of whole groups of `x`, all of which start at 0.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn round_groups(
+    x: &[f32],
+    q: &mut [i8],
+    d: &mut [f32],
+    totals: &mut [f32],
+    sums: &mut [i32],
+    group: usize,
+    half_scales: bool,
+    half_sums: bool,
+) {
+    let groups = x.chunks_exact(group).zip(q.chunks_exact_mut(group));
+    let scales = d.iter_mut().zip(totals).zip(sums.chunks_exact_mut(group / 16));
+    for ((x, q), ((d, total), sums)) in groups.zip(scales) {
+        let runs = x.as_chunks::<16>().0;
+        let mut lanes = [0.0f32; 16];
+        for x in runs {
+            for (m, x) in lanes.iter_mut().zip(x) {
+                // Ignores NaN, as `f32::max` does.
+                *m = if x.abs() > *m { x.abs() } else { *m };
+            }
+        }
+        let max = lanes.iter().fold(0.0f32, |m, &v| if v > m { v } else { m });
+        if max == 0.0 {
+            continue;
+        }
+        let scale = 127.0 / max;
+        *d = if half_scales {
+            f16::from_f32(max / 127.0).to_f32()
+        } else {
+            1.0 / scale
+        };
+        for ((x, q), sum) in runs.iter().zip(q.as_chunks_mut::<16>().0).zip(sums) {
+            for (q, x) in q.iter_mut().zip(x) {
+                *q = round_code(x * scale);
+            }
+            *sum = q.iter().map(|&q| q as i32).sum();
+            *total += *sum as f32;
+        }
+        *total = if half_sums {
+            f16::from_f32(*total * (max / 127.0)).to_f32()
+        } else {
+            *total * *d
+        };
     }
 }
 
@@ -170,6 +203,22 @@ mod x86 {
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vl")
             && is_x86_feature_detected!("avx512vnni")
+    }
+
+    /// [`super::round_groups`] with wide registers.
+    #[target_feature(enable = "avx2,f16c")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_groups(
+        x: &[f32],
+        q: &mut [i8],
+        d: &mut [f32],
+        totals: &mut [f32],
+        sums: &mut [i32],
+        group: usize,
+        half_scales: bool,
+        half_sums: bool,
+    ) {
+        super::round_groups(x, q, d, totals, sums, group, half_scales, half_sums)
     }
 
     /// [`quant::codes`] of the block at `b`, in a register.

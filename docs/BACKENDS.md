@@ -235,6 +235,28 @@ Un producto añade su kernel sin tocar forja: `forja::custom::Kernel` lleva el m
 
 Las operaciones nuevas del trait `Backend` son variantes de `Unary` (`Sin`, `Cos`, `Erf`, `Erfc`, `Floor`), `Binary` (`Max`, `Min`, `Pow`, `Keep`) y `Reduce` (`Min`, `Prod`). `fold` recibe ahora ventanas de 1 a 3 ejes con dilatación (`Fold`), y `custom` es opcional. También son opcionales `normalize` (media y varianza de cada fila en una pasada), `depthwise` (convolución por canales y sus dos gradientes) y `lstm_cell` (un paso del LSTM sin gradientes): de momento solo los tiene la CPU, y sin ellos se compone. Todo lo demás de la fase 2 (convoluciones de cualquier rango, pooling, normalizaciones, interpolación, índices, recurrentes, FFT) se compone con eso.
 
+## Operaciones en una pasada
+
+Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelve `None` (o `false`), la operación se compone con las obligatorias. Las NPU usan los de la CPU, y WebGL no tiene ninguno de la segunda mitad de la tabla.
+
+| Método | Qué junta | CPU | CUDA, HIP, OpenCL | WGSL |
+|---|---|---|---|---|
+| `matmul_packed` | desempaquetar los pesos y multiplicar | ✅ | ✅ | ✅ |
+| `softmax` | máximo, exponencial, suma y división | ✅ | ✅ | ✅ último eje, sin logaritmo |
+| `concat` | dos rellenos y una suma | ✅ | | ✅ |
+| `conv2d` | ventanas y producto | ✅ | ✅ | |
+| `conv2d_input_grad`, `conv2d_weight_grad`, `max_pool2d`, `max_pool2d_grad`, `depthwise`, `normalize`, `lstm_cell` | ver el trait | ✅ | | |
+| `write` | escribir filas en un buffer que ya existe | ✅ | ✅ | ✅ |
+| `attention` | productos, escala, máscara causal y softmax; GQA, caché con hueco libre, `f32` o `f16` | ✅ | ✅ | ✅ |
+| `rms_norm` | cuadrado, media, raíz, división y escala | ✅ | ✅ | ✅ |
+| `rope` | recortes, cuatro productos, dos sumas y unión | ✅ | ✅ | ✅ |
+| `swiglu` | sigmoide y dos productos | ✅ | ✅ | ✅ |
+
+- **`write`** es la única operación que cambia un buffer. Solo lo hace si nadie más lo tiene: si no, devuelve `false` y `KvCache` crea otro. Así los tensores siguen siendo inmutables para quien los usa.
+- **`attention`** tiene dos caminos en GPU. Con pocas consultas (menos de 8 por cabeza en CUDA, HIP y OpenCL; menos de 32 en WGSL), un grupo de trabajo por consulta. Con más, dos productos de matrices que leen la caché donde está y un softmax entre ellos.
+- **`attention`, `rms_norm`, `rope` y `swiglu` no tienen gradientes:** un tensor que los pide usa siempre la composición.
+- **Hilos en CPU:** los productos con pesos empaquetados y la atención usan un grupo de hilos propio (`src/backend/threads.rs`), uno por núcleo físico, que sigue atento 200 µs después de cada bucle. Despertar a los de Rayon costaba buena parte de cada producto. `RAYON_NUM_THREADS` también lo limita, y dentro de un grupo de Rayon elegido por el programa se usa ese.
+
 ## Archivos generados
 
 | Archivo | Se regenera con |

@@ -89,6 +89,9 @@ impl Rope {
     /// model can share them.
     pub fn rotate(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Tensor {
         let d = *x.shape().last().expect("rope of a scalar");
+        if let Some(y) = x.rope(cos, sin, self.interleaved) {
+            return y;
+        }
         if self.dims == d {
             return super::rotary(x, cos, sin, self.interleaved);
         }
@@ -100,11 +103,19 @@ impl Rope {
 /// Keys and values of the positions already seen, for one attention layer.
 ///
 /// Tensors are `[..., time, head]`, the layout [`attention`](super::attention) takes; new entries
-/// are appended along `time`. The cache holds values without autograd history.
+/// are written after the last ones along `time`, into room kept for them, so that a step does not
+/// copy the ones before. The cache holds values without autograd history. A clone shares the data
+/// until one of the two grows.
 #[derive(Clone, Debug, Default)]
 pub struct KvCache {
+    /// `[..., room, head]`, of which `len` rows count.
     k: Option<Tensor>,
     v: Option<Tensor>,
+    len: usize,
+    room: usize,
+    /// Set once the backend has refused to write to a buffer of ours: then every step makes a new
+    /// one.
+    fixed: bool,
     /// The type entries are stored in; `None` keeps the type they come in. `F16` halves the
     /// memory, as llama.cpp's default cache does.
     pub dtype: Option<DType>,
@@ -121,68 +132,119 @@ impl KvCache {
             ..KvCache::default()
         }
     }
+    /// Makes room for `len` positions in the next allocation. Without it the room doubles as the
+    /// cache fills up.
+    pub fn reserve(&mut self, len: usize) {
+        self.room = len;
+    }
 
     /// Positions held.
     pub fn len(&self) -> usize {
-        self.k.as_ref().map_or(0, |k| k.shape()[k.rank() - 2])
+        self.len
     }
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len == 0
     }
 
-    /// Appends `k` and `v` and returns all the keys and values held, these included.
-    pub fn append(&mut self, k: &Tensor, v: &Tensor) -> (Tensor, Tensor) {
-        let store = |t: &Tensor| {
-            let t = t.detach();
-            match self.dtype {
-                Some(d) if d != t.dtype() => t.to_dtype(d),
-                _ => t,
-            }
+    /// Stores `new` after the `len` rows that count of `slot`.
+    fn put(&mut self, slot: Option<Tensor>, new: &Tensor) -> Tensor {
+        let new = match self.dtype {
+            Some(d) => new.detach().to_dtype(d),
+            None => new.detach(),
         };
-        let (k, v) = (store(k), store(v));
-        let join = |old: &Option<Tensor>, new: Tensor| match old {
+        let r = new.rank();
+        let need = self.len + new.shape()[r - 2];
+        let mut old = match slot {
             Some(old) => {
                 let (a, b) = (old.shape(), new.shape());
                 assert!(
-                    a.len() == b.len()
-                        && a[..a.len() - 2] == b[..b.len() - 2]
-                        && a[a.len() - 1] == b[b.len() - 1],
+                    a.len() == r && a[..r - 2] == b[..r - 2] && a[r - 1] == b[r - 1],
                     "cache of {a:?} cannot take {b:?}"
                 );
-                Tensor::cat(&[old, &new], -2)
+                Some(old)
             }
-            None => new,
+            None => None,
         };
-        let (k, v) = (join(&self.k, k), join(&self.v, v));
-        assert_eq!(
-            k.shape()[k.rank() - 2],
-            v.shape()[v.rank() - 2],
-            "keys and values of different lengths"
-        );
-        self.k = Some(k.clone());
-        self.v = Some(v.clone());
-        (k, v)
+        let room = old.as_ref().map_or(0, |t| t.shape()[r - 2]);
+        if let Some(t) = &mut old
+            && need <= room
+            && !self.fixed
+            && t.write_rows(self.len, &new)
+        {
+            return old.unwrap();
+        }
+        // Full, or shared with a clone.
+        let old = old.filter(|_| self.len > 0).map(|t| t.first_rows(self.len));
+        if !self.fixed {
+            let room = if need <= room.max(self.room) {
+                room.max(self.room)
+            } else {
+                (2 * need).max(64)
+            };
+            if let Some(mut t) = old.as_ref().unwrap_or(&new).with_room(room)
+                && (old.is_none() || t.write_rows(self.len, &new))
+            {
+                return t;
+            }
+            self.fixed = true;
+        }
+        old.map_or(new.clone(), |old| Tensor::cat(&[&old, &new], -2))
     }
 
-    /// The keys and values held, if any.
+    fn push(&mut self, k: &Tensor, v: &Tensor) {
+        let time = |t: &Tensor| t.shape()[t.rank() - 2];
+        assert_eq!(time(k), time(v), "keys and values of different lengths");
+        let (old_k, old_v) = (self.k.take(), self.v.take());
+        self.k = Some(self.put(old_k, k));
+        self.v = Some(self.put(old_v, v));
+        self.len += time(k);
+    }
+
+    /// Appends `k` and `v` and returns a copy of all the keys and values held, these included.
+    /// [`KvCache::attention`] reads them where they are.
+    pub fn append(&mut self, k: &Tensor, v: &Tensor) -> (Tensor, Tensor) {
+        self.push(k, v);
+        self.get().expect("just filled")
+    }
+
+    /// Appends `k` and `v` and returns the attention of `q` over all that is held:
+    /// [`attention`](super::attention) without a mask, and without copying the cache where the
+    /// backend has it in one pass.
+    pub fn attention(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        causal: bool,
+        scale: Option<f32>,
+    ) -> Tensor {
+        self.push(k, v);
+        let factor = scale.unwrap_or(1.0 / (*q.shape().last().unwrap() as f32).sqrt());
+        let (ks, vs) = (self.k.as_ref().unwrap(), self.v.as_ref().unwrap());
+        if let Some(y) = q.attend(ks, vs, self.len, causal, factor) {
+            return y;
+        }
+        let (ks, vs) = self.get().unwrap();
+        super::attention(q, &ks, &vs, None, causal, scale)
+    }
+
+    /// A copy of the keys and values held, if any.
     pub fn get(&self) -> Option<(Tensor, Tensor)> {
-        Some((self.k.clone()?, self.v.clone()?))
+        let rows = |t: &Option<Tensor>| Some(t.as_ref()?.first_rows(self.len));
+        Some((rows(&self.k)?, rows(&self.v)?))
     }
 
     /// Keeps the first `len` positions, to go back after a rejected guess or to reuse a prefix.
     pub fn truncate(&mut self, len: usize) {
-        if len >= self.len() {
-            return;
-        }
         if len == 0 {
             return self.clear();
         }
-        self.k = self.k.as_ref().map(|t| t.narrow(-2, 0, len));
-        self.v = self.v.as_ref().map(|t| t.narrow(-2, 0, len));
+        self.len = self.len.min(len);
     }
 
     pub fn clear(&mut self) {
         self.k = None;
         self.v = None;
+        self.len = 0;
     }
 }

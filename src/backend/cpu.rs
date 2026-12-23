@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "cpu_fused.rs"]
 mod fused;
+#[path = "cpu_sequence.rs"]
+mod sequence;
 
 /// Below this many elements threads cost more than they save.
 const PAR: usize = 32 * 1024;
@@ -88,16 +90,30 @@ fn view<T: Pod>(b: &Buf) -> &[T] {
     bytemuck::cast_slice(data(b))
 }
 
+/// A free buffer of `len` values, if there is one.
+fn reused(len: usize) -> Option<Vec<f32>> {
+    if len < POOL_MIN {
+        return None;
+    }
+    let mut pool = POOL.lock().ok()?;
+    let v = pool.free.get_mut(&len)?.pop()?;
+    pool.values -= len;
+    Some(v)
+}
+
 /// `len` values with arbitrary contents, for results that are written in full.
 fn scratch(len: usize) -> Vec<f32> {
-    if len >= POOL_MIN
-        && let Ok(mut pool) = POOL.lock()
-        && let Some(v) = pool.free.get_mut(&len).and_then(Vec::pop)
-    {
-        pool.values -= len;
-        return v;
+    reused(len).unwrap_or_else(|| vec![0.0; len])
+}
+
+fn zeroed(len: usize) -> Vec<f32> {
+    match reused(len) {
+        Some(mut v) => {
+            v.fill(0.0);
+            v
+        }
+        None => vec![0.0; len],
     }
-    vec![0.0; len]
 }
 
 /// A result of `len` values of some 4-byte type, all of which `fill` writes.
@@ -884,7 +900,7 @@ impl Backend for Cpu {
         let (sizes, [st]) = collapse(&v.sizes, [&v.strides]);
         let last = sizes.len() - 1;
         let (row, step) = (sizes[last], st[last]);
-        let mut out = vec![0.0; len];
+        let mut out = zeroed(len);
         if !v.is_empty() {
             for (r, src) in a[..v.len()].chunks(row).enumerate() {
                 let dst = &mut out[v.offset + row_offset(r, &sizes[..last], &st[..last])..];
@@ -1043,6 +1059,41 @@ impl Backend for Cpu {
 
     fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
         Some(fused::lstm_cell(data(gates), data(c), peephole.map(data), batch, hidden))
+    }
+
+    fn write(&self, dst: &mut Buf, src: &Buf, v: &View) -> bool {
+        let Some(dst) = Arc::get_mut(dst).and_then(|d| d.downcast_mut::<Data>()) else {
+            return false;
+        };
+        let src = &data(src)[..v.len()];
+        let (sizes, [st]) = collapse(&v.sizes, [&v.strides]);
+        let last = sizes.len() - 1;
+        let (row, step) = (sizes[last], st[last]);
+        for (r, src) in src.chunks_exact(row.max(1)).enumerate() {
+            let dst = &mut dst.values[v.offset + row_offset(r, &sizes[..last], &st[..last])..];
+            if step == 1 {
+                dst[..row].copy_from_slice(src);
+            } else {
+                src.iter().enumerate().for_each(|(j, &x)| dst[j * step] = x);
+            }
+        }
+        true
+    }
+
+    fn attention(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf> {
+        sequence::attention(q, k, v, a)
+    }
+
+    fn rms_norm(&self, x: &Buf, scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<Buf> {
+        Some(sequence::rms_norm(data(x), scale.map(data), rows, n, eps))
+    }
+
+    fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {
+        Some(sequence::rope(data(x), data(cos), data(sin), r))
+    }
+
+    fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
+        Some(sequence::swiglu(data(gate), data(up), len))
     }
 
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {

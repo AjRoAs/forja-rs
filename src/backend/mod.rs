@@ -28,6 +28,7 @@ pub mod offload;
 pub mod openvino;
 #[cfg(feature = "npu")]
 pub mod qnn;
+mod threads;
 #[cfg(all(feature = "webgl", target_arch = "wasm32", not(target_feature = "atomics")))]
 pub mod webgl;
 #[cfg(all(feature = "npu", target_os = "linux", target_arch = "x86_64"))]
@@ -127,6 +128,17 @@ impl View {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// Whether the window is all of a dense buffer of `len` elements, in order.
+    pub(crate) fn is_whole(&self, len: usize) -> bool {
+        let mut next = 1;
+        self.offset == 0
+            && self.len() == len
+            && self.sizes.iter().zip(&self.strides).rev().all(|(&n, &s)| {
+                let dense = n == 1 || s == next;
+                next *= n;
+                dense
+            })
     }
 }
 
@@ -289,6 +301,48 @@ impl Conv {
     }
 }
 
+/// What [`Backend::attention`] computes. Keys and values are `[batch, kv_heads, room, d]`, of which
+/// the first `tk` rows of every head count: a cache keeps room for more.
+#[derive(Clone, Copy, Debug)]
+pub struct Attention {
+    pub batch: usize,
+    pub heads: usize,
+    /// Divides `heads`: query head `h` reads key head `h / (heads / kv_heads)`.
+    pub kv_heads: usize,
+    pub tq: usize,
+    pub tk: usize,
+    pub room: usize,
+    pub d: usize,
+    /// Query `i` sees the keys up to `i + tk - tq`, instead of all.
+    pub causal: bool,
+    /// What the scores are multiplied by.
+    pub scale: f32,
+    /// How keys and values are stored: `F32` or `F16`.
+    pub dtype: DType,
+}
+
+impl Attention {
+    /// Keys that query `i` sees.
+    pub fn visible(&self, i: usize) -> usize {
+        if self.causal {
+            (self.tk + i + 1).saturating_sub(self.tq).min(self.tk)
+        } else {
+            self.tk
+        }
+    }
+}
+
+/// What [`Backend::rope`] rotates: the first `dims` of `d` values of every row, in pairs of
+/// neighbours if `interleaved`, else the first half of `dims` with the second.
+#[derive(Clone, Copy, Debug)]
+pub struct Rotary {
+    pub outer: usize,
+    pub time: usize,
+    pub d: usize,
+    pub dims: usize,
+    pub interleaved: bool,
+}
+
 pub trait Backend: Send + Sync {
     fn name(&self) -> String;
     fn upload(&self, words: Vec<u32>) -> Buf;
@@ -418,6 +472,31 @@ pub trait Backend: Send + Sync {
     /// `[batch, 2 * hidden]`, the new `h` and then the new `c` of every row. `peephole`
     /// `[3 * hidden]` weighs the cell state in `i`, `f` and `o`. `None` as for [`Backend::softmax`].
     fn lstm_cell(&self, _gates: &Buf, _c: &Buf, _peephole: Option<&Buf>, _batch: usize, _hidden: usize) -> Option<Buf> {
+        None
+    }
+    /// Copies the words of `src` into `dst` through a non-overlapping view, in place. False, with
+    /// `dst` untouched, when somebody else holds the buffer or the backend cannot write to one that
+    /// exists; the caller then builds a new one. What was launched before still sees the old words.
+    fn write(&self, _dst: &mut Buf, _src: &Buf, _view: &View) -> bool {
+        false
+    }
+    /// Scaled dot-product attention, softmax included, as `[batch, heads, tq, d]` from queries of
+    /// that shape in `F32`. `None` as for [`Backend::softmax`].
+    fn attention(&self, _q: &Buf, _k: &Buf, _v: &Buf, _a: &Attention) -> Option<Buf> {
+        None
+    }
+    /// `x / sqrt(mean(x^2) + eps)` of every row of `[rows, n]`, times `scale` `[n]` if there is
+    /// one. `None` as for [`Backend::softmax`].
+    fn rms_norm(&self, _x: &Buf, _scale: Option<&Buf>, _rows: usize, _n: usize, _eps: f32) -> Option<Buf> {
+        None
+    }
+    /// Rotary embedding of `[outer, time, d]` with `cos` and `sin` `[time, dims / 2]`. `None` as
+    /// for [`Backend::softmax`].
+    fn rope(&self, _x: &Buf, _cos: &Buf, _sin: &Buf, _r: &Rotary) -> Option<Buf> {
+        None
+    }
+    /// `gate * sigmoid(gate) * up`, element by element. `None` as for [`Backend::softmax`].
+    fn swiglu(&self, _gate: &Buf, _up: &Buf, _len: usize) -> Option<Buf> {
         None
     }
     /// Runs a [`Kernel`] from outside forja over a new buffer of `out_words` words, one work item
