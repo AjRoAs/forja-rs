@@ -64,24 +64,24 @@ Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/to
 
 Los tests oficiales de operadores de ONNX 1.24.0: 2228, de 206 operadores. La lista completa está en [ONNX.md](ONNX.md).
 
-| | Antes (6562e44) | Ahora |
-|---|---|---|
-| Todos los tests | 794 (35,6 %) | **1623 (72,8 %)** |
-| Los que se pueden guardar en safetensors | 794 de 1942 (40,9 %) | **1623 de 1942 (83,6 %)** |
-| Operadores de la fase 2 (57) | 94 de 739 (12,7 %) | **630 de 739 (85,3 %)** |
-| Operadores con todos sus tests en verde | 60 de 206 | 133 de 206 |
+| | Antes (6562e44) | f4580d6 | Ahora |
+|---|---|---|---|
+| Todos los tests | 794 (35,6 %) | 1623 (72,8 %) | **1705 (76,5 %)** |
+| Los que se pueden guardar en safetensors | 794 de 1942 (40,9 %) | 1623 de 1942 (83,6 %) | **1705 de 1942 (87,8 %)** |
+| Operadores de la fase 2 (57) | 94 de 739 (12,7 %) | 630 de 739 (85,3 %) | **710 de 739 (96,1 %)** |
+| Operadores con todos sus tests en verde | 60 de 206 | 133 de 206 | 145 de 206 |
 
-Los 605 que fallan:
+Los 523 que fallan:
 
-- **286 no se pueden guardar** para forja: cadenas, secuencias, subgrafos (`If`, `Loop`, `Scan`) y los tipos `float8`, `float4`, `int4` e `int2`.
+- **286 no se pueden guardar** para forja: cadenas, secuencias, subgrafos (`If`, `Loop`, `Scan`, y las versiones `_expanded` de `AffineGrid` y `LogCumSumExp`) y los tipos `float8`, `float4`, `int4` e `int2`.
 - **17 son de otros dominios:** `ai.onnx.ml` y los de entrenamiento.
-- **244 son de operadores que faltan.**
-  - De la fase 2 (66): `GridSample` y `AffineGrid` (22), `LogCumSumExp` y `CumProd` (20), `Unique` (10), `DeformConv` (4), `MaxUnpool` (4), `RoiAlign` (3) y `TensorScatter` (3).
-  - Del resto (178): operaciones de bits (53), `LinearAttention` (25), `GroupedMatMul` (18), productos de enteros y `QLinear*` (12), `Pack` y `Unpack` (12), `NonMaxSuppression` (11), `DynamicQuantizeLinear` y `DequantizePacked` (9), `ImageDecoder` (9), opcionales (8), `TfIdfVectorizer` (7), `Bernoulli` y `RandomUniformLike` (6), `Acos`, `Asin` y `Atan` (6) y `Det` (2).
-- **58 fallan de verdad:**
+- **178 son de operadores que faltan,** ninguno de la fase 2: operaciones de bits (53), `LinearAttention` (25), `GroupedMatMul` (18), productos de enteros y `QLinear*` (12), `Pack` y `Unpack` (12), `NonMaxSuppression` (11), `DynamicQuantizeLinear` y `DequantizePacked` (9), `ImageDecoder` (9), opcionales (8), `TfIdfVectorizer` (7), `Bernoulli` y `RandomUniformLike` (6), `Acos`, `Asin` y `Atan` (6) y `Det` (2).
+- **42 fallan de verdad:**
   - **No se pueden arreglar sin `float64` ni el generador de NumPy (25):** 18 de `LogSoftmax` en su versión `_expanded`, cuyo grafo hace `Log(ReduceSum)` y en `f32` no puede dar `-3e-8` (PyTorch tampoco); `log1p` cerca de -1 en `float64` (1), los 2 de `DFT` inversa, que esperan el ruido de redondeo de la referencia, y los 4 de `Dropout` en entrenamiento.
   - **Redondeo de `bf16` (11):** `Attention` difiere de la referencia en el último bit.
-  - **Por hacer (22):** las reducciones `mean`, `max`, `min` y `mul` de `ScatterElements` y `ScatterND` (12), cuantización a `int16`, `uint16` y simétrica por bloques (3), `Einsum` con `...` y escalares (2), `Gemm` vacío en su versión `_expanded` (2), LSTM con mirillas (1), índices de `MaxPool` en orden de columnas (1) y `AveragePool` con `ceil_mode` y `count_include_pad` a la vez, donde la referencia de ONNX no coincide con PyTorch (1).
+  - **Por hacer (6):** cuantización a `int16`, `uint16` y simétrica por bloques (3), `Gemm` vacío en su versión `_expanded` (2) y `AveragePool` con `ceil_mode` y `count_include_pad` a la vez, donde la referencia de ONNX no coincide con PyTorch (1).
+
+`scripts/onnx_node_tests.py` guardaba los escalares como listas de un elemento (`np.ascontiguousarray` les añade un eje); ya no, y pasa `test_einsum_scalar`.
 
 La precisión importa: `log_softmax` y `logsumexp` dejan fuera de la suma el término del máximo y usan `ln_1p`, así que `log_softmax([0, -18, -20])` da `-1,7e-8` como en `float64`; PyTorch en `f32` da 0.
 
@@ -103,6 +103,29 @@ conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada.
 **PyTorch gana en casi todo.** En CUDA va 1,3 veces por delante en productos de matrices, 1,4 en conv2d y 2,7 en softmax. forja gana en CPU en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Los tiempos de Burn no se han medido.
 
 En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`.
+
+### Operaciones de la fase 2 en modelos de voz
+
+Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scripts/bench_ops.py`). Mínimo de 3 a 5 rondas alternando forja antes, forja ahora y PyTorch, con la máquina ocupada por otros procesos (carga de 27 a 41 en 10 núcleos): las cifras sirven para comparar, no como absolutas. El LSTM y la normalización corren sin gradientes, como en PyTorch.
+
+| Operación | forja CPU antes | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA |
+|---|---|---|---|---|---|
+| conv1d por canales 1024x1000, k 9 (Conformer) | 7,5 | **0,94** | 0,64 | 0,44 | **0,06** |
+| la misma con los dos gradientes | 23 | **1,9** | 2,8 | 1,4 | **0,29** |
+| conv1d 512x1000, k 3, dilatación 3 (ECAPA) | 7,9 | 6,7 | **4,7** | **0,21** | 0,36 |
+| la misma con los dos gradientes | 22 | 19 | **16** | **0,62** | 1,8 |
+| conv1d 768x500, k 128, 16 grupos (wav2vec2) | 77 | 32 | 33 | 3,3 | 3,2 |
+| la misma con los dos gradientes | 322 | 140 | **124** | 9,6 | **7,0** |
+| GroupNorm 512x3200, 512 grupos | 1,9 | 0,77 | **0,09** | 0,44 | **0,05** |
+| GroupNorm 8x256x1000, 32 grupos | 3,3 | 1,2 | **0,20** | 0,57 | **0,06** |
+| LSTM de 4 capas bidireccionales de 128, 589 pasos (pyannote) | 76 | 78 | **23** | 288 | **9,6** |
+| STFT de 30 s a 16 kHz, 400/160 (Whisper) | 6,8 | 4,1 | **1,1** | 0,31 | **0,09** |
+
+- **Convolución por canales:** la CPU tiene ahora un núcleo propio para ella y sus dos gradientes (`Backend::depthwise`, opcional), sin copiar ventanas. Es 8 veces más rápida que antes y, con gradientes, más que PyTorch.
+- **Normalización:** `normalize` de los ejes finales va en una pasada (`Backend::normalize`, opcional) con su gradiente compuesto. 2,5 veces más rápida, pero PyTorch sigue 6 a 9 veces por delante: la afinidad y las reducciones siguen siendo pasadas aparte.
+- **STFT:** un solo producto con la ventana ya dentro de la matriz, guardada entre llamadas. 1,6 veces más rápida en CPU y 20 en CUDA; sigue siendo `O(n²)` por trama, 4 veces más lenta que la FFT de PyTorch.
+- **Convolución con grupos o dilatación:** sigue copiando sus ventanas. La de wav2vec2 iguala a PyTorch en CPU porque el coste está en el producto; hacerla grupo a grupo por la convolución fusionada fue más lento y se descartó.
+- **LSTM:** el paso fusionado (`Backend::lstm_cell`, opcional, solo sin gradientes) no cambia nada en CPU: domina el producto de cada paso. En CUDA va 30 veces más lento que PyTorch, que usa cuDNN: cada paso lanza una docena de núcleos.
 
 ### Entre dispositivos, con forja
 

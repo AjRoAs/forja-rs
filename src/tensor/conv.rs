@@ -5,7 +5,7 @@
 //! use the fused [`Tensor::conv2d`] path, and 1-D ones run as 2-D ones of height 1.
 
 use super::*;
-use crate::backend::Fold;
+use crate::backend::{Depthwise, Fold};
 
 /// Options of [`Tensor::conv`] and [`Tensor::conv_transpose`]. A list of one value applies to every
 /// spatial axis; an empty one takes the default.
@@ -290,6 +290,10 @@ impl Tensor {
         if plain && r == 2 && stride[0] == stride[1] {
             return x.conv2d(weight, stride[0], 0);
         }
+        let depthwise = groups == c && out == c;
+        if depthwise && let Some(y) = x.depthwise(weight, &kernel, &stride, &dilation) {
+            return y;
+        }
         let win = x.windows_nd(&kernel, &stride, &dilation);
         let windows: Vec<usize> = win.shape()[1..=r].to_vec();
         let (l, k): (usize, usize) = (windows.iter().product(), kernel.iter().product());
@@ -311,6 +315,38 @@ impl Tensor {
         let mut axes = vec![0, r + 1];
         axes.extend(1..=r);
         y.reshape(&shape).permute(&axes)
+    }
+
+    /// Depthwise convolution of the padded `[n, c, *size]` by `[c, 1, *kernel]` in one pass of the
+    /// backend, with its gradients; `None` if the backend has no such pass.
+    fn depthwise(&self, weight: &Tensor, kernel: &[usize], stride: &[usize], dilation: &[usize]) -> Option<Tensor> {
+        let (n, c) = (self.shape()[0], self.shape()[1]);
+        for (d, &size) in self.shape()[2..].iter().enumerate() {
+            let span = dilation[d] * (kernel[d] - 1) + 1;
+            assert!(stride[d] > 0 && kernel[d] > 0 && span <= size, "depthwise window {kernel:?} on {:?}", self.shape());
+        }
+        let f = Fold {
+            n,
+            c,
+            size: three(&self.shape()[2..], 1),
+            kernel: three(kernel, 1),
+            stride: three(stride, 1),
+            dilation: three(dilation, 1),
+        };
+        let buf = self.device().0.depthwise(&self.0.buf, &weight.0.buf, f, Depthwise::Forward)?;
+        let r = kernel.len();
+        let shape = [&[n, c][..], &f.windows()[3 - r..]].concat();
+        Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
+            let g = g.to_dtype(DType::F32);
+            let pass = |t: &Tensor, p: Depthwise, like: &Tensor| {
+                let buf = g.device().0.depthwise(&g.0.buf, &t.0.buf, f, p);
+                Tensor::leaf(g.device(), buf.expect("depthwise gradient"), like.shape().to_vec(), false)
+            };
+            vec![
+                x[0].0.requires_grad.then(|| pass(&x[1], Depthwise::InputGrad, &x[0])),
+                x[1].0.requires_grad.then(|| pass(&x[0], Depthwise::WeightGrad, &x[1])),
+            ]
+        }))
     }
 
     /// Transposed convolution of `[n, c, *size]` with a `[c, out / groups, *kernel]` kernel: the

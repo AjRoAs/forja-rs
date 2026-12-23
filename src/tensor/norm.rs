@@ -7,9 +7,35 @@ impl Tensor {
     /// instance, group and batch normalization. Half types are computed in `F32`.
     pub fn normalize(&self, axes: &[isize], eps: f32) -> Tensor {
         self.as_float(|x| {
+            if let Some(y) = x.normalize_rows(axes, eps) {
+                return y;
+            }
             let centered = x - &x.mean_axes(axes);
             &centered / &(centered.square().mean_axes(axes) + eps).sqrt()
         })
+    }
+
+    /// [`Tensor::normalize`] in one pass of the backend, when `axes` are the trailing ones.
+    fn normalize_rows(&self, axes: &[isize], eps: f32) -> Option<Tensor> {
+        let r = self.rank();
+        let mut ds: Vec<usize> = axes.iter().map(|&a| self.axis(a)).collect();
+        ds.sort();
+        ds.dedup();
+        let trailing = !ds.is_empty() && ds.iter().enumerate().all(|(i, &d)| d == r - ds.len() + i);
+        let n: usize = self.shape()[r - ds.len()..].iter().product();
+        if !trailing || n == 0 || self.dtype() != DType::F32 {
+            return None;
+        }
+        let rows = self.len() / n;
+        let buf = self.device().0.normalize(&self.0.buf, rows, n, eps)?;
+        let shape = self.shape().to_vec();
+        Some(Tensor::op(buf, shape.clone(), &[self], move |x, y, g| {
+            // (g - mean(g) - y mean(g y)) / std, per row.
+            let (x, y, g) = (x[0].reshape(&[rows, n]), y.reshape(&[rows, n]), g.reshape(&[rows, n]));
+            let inv = (x.var_axes(&[1]) + eps).sqrt().recip();
+            let gx = &(&(&g - &g.mean_axis(1)) - &(&y * &(&g * &y).mean_axis(1))) * &inv;
+            vec![Some(gx.reshape(&shape))]
+        }))
     }
     /// `x / sqrt(mean(x^2) + eps)` over `axes`.
     pub fn rms_normalize(&self, axes: &[isize], eps: f32) -> Tensor {

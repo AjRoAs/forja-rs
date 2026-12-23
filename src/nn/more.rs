@@ -271,6 +271,11 @@ fn lstm_cells(
     for step in 0..time {
         let t = if reverse { time - 1 - step } else { step };
         let gates = &xs.narrow(1, t, 1).reshape(&[batch, 4 * hidden]) + &h.matmul_t(w_hh);
+        if let Some((hn, cn)) = Tensor::lstm_cell(&gates, &c, peephole) {
+            (h, c) = (hn, cn);
+            outs[t] = Some(h.reshape(&[batch, 1, hidden]));
+            continue;
+        }
         let gate = |i: usize| gates.narrow(1, i * hidden, hidden);
         let (i, f, g, o) = match &peep {
             Some((pi, pf, _)) => (&gate(0) + &(&c * pi), &gate(1) + &(&c * pf), gate(2), gate(3)),

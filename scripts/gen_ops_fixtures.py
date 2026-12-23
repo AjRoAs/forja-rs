@@ -289,6 +289,16 @@ def lstm_peephole(x, w_ih, w_hh, b, p):
 
 case("lstm_peephole", lstm_peephole, r(2, 5, 4), r(12, 4) * 0.5, r(12, 3) * 0.5, r(12) * 0.1, r(9) * 0.5)
 
+# ---- fused paths: depthwise and grouped convolutions, normalization of trailing axes ----
+case("depthwise1d_strided", lambda x, w: F.conv1d(x, w, stride=2, padding=4, dilation=3, groups=5),
+     r(2, 5, 23), r(5, 1, 4))
+case("depthwise2d", lambda x, w: F.conv2d(x, w, stride=(2, 1), padding=(1, 2), dilation=(1, 2), groups=3),
+     r(2, 3, 9, 10), r(3, 1, 3, 3))
+case("depthwise3d", lambda x, w: F.conv3d(x, w, padding=1, groups=2), r(1, 2, 4, 5, 6), r(2, 1, 3, 2, 3))
+case("conv2d_groups_strided", lambda x, w: F.conv2d(x, w, stride=2, padding=1, groups=2), r(2, 4, 9, 8),
+     r(6, 2, 3, 3))
+case("layer_norm", lambda x, w, b: F.layer_norm(x, (4, 6), w, b), r(3, 4, 6) * 3 + 5, r(4, 6), r(4, 6))
+
 path = Path(__file__).parent.parent / "tests/data/torch_ops.safetensors"
 save_file({k: v.contiguous() for k, v in out.items()}, path)
 print(f"{len(out)} tensors, {path.stat().st_size} bytes")

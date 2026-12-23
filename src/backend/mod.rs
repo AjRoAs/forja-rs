@@ -173,6 +173,17 @@ impl Fold {
     }
 }
 
+/// Which pass of [`Backend::depthwise`]: its inputs and output, with the geometry of a [`Fold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Depthwise {
+    /// Image `[n, c, *size]` and kernel `[c, *kernel]` to `[n, c, *windows]`.
+    Forward,
+    /// Output gradient `[n, c, *windows]` and kernel to the image gradient `[n, c, *size]`.
+    InputGrad,
+    /// Output gradient and image to the kernel gradient `[c, *kernel]`.
+    WeightGrad,
+}
+
 /// A CPU kernel: input buffers and parameters to the output, all as 32-bit words.
 pub type CpuKernel = Arc<dyn Fn(&[&[u32]], &[u32], &mut [u32]) + Send + Sync>;
 
@@ -315,6 +326,24 @@ pub trait Backend: Send + Sync {
     /// Gradient of [`Backend::max_pool2d`] from its input `x`, its output `y` and the gradient
     /// `g` of the output. Elements tied for the maximum share the gradient evenly.
     fn max_pool2d_grad(&self, _x: &Buf, _y: &Buf, _g: &Buf, _w: Windows) -> Option<Buf> {
+        None
+    }
+    /// `(x - mean) / sqrt(var + eps)` of every row of `[rows, n]`, with the biased variance, in one
+    /// pass. `None` as for [`Backend::softmax`].
+    fn normalize(&self, _a: &Buf, _rows: usize, _n: usize, _eps: f32) -> Option<Buf> {
+        None
+    }
+    /// Depthwise convolution, one kernel per channel, of an already padded `[n, c, *size]` by
+    /// `[c, *kernel]` (the geometry of `f`), or one of its gradients, as [`Depthwise`] says. A
+    /// backend that returns the forward pass must also return both gradients.
+    fn depthwise(&self, _a: &Buf, _b: &Buf, _f: Fold, _pass: Depthwise) -> Option<Buf> {
+        None
+    }
+    /// One LSTM step after the products, for inference: `gates` `[batch, 4 * hidden]` in
+    /// PyTorch's order `i, f, g, o` and the cell state `c` `[batch, hidden]` to
+    /// `[batch, 2 * hidden]`, the new `h` and then the new `c` of every row. `peephole`
+    /// `[3 * hidden]` weighs the cell state in `i`, `f` and `o`. `None` as for [`Backend::softmax`].
+    fn lstm_cell(&self, _gates: &Buf, _c: &Buf, _peephole: Option<&Buf>, _batch: usize, _hidden: usize) -> Option<Buf> {
         None
     }
     /// Runs a [`Kernel`] from outside forja over a new buffer of `out_words` words, one work item

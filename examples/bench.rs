@@ -44,7 +44,9 @@ fn speech(d: &Device, rng: &mut Rng) {
     }
     let lstm = nn::Lstm::new(60, 128, 4, true, rng, d);
     let x = Tensor::randn(&[1, 589, 60], rng, d);
-    println!("  LSTM 4 bidirectional layers of 128, 589 steps (pyannote): {:.2} ms", time(|| lstm.run(&x).0));
+    // Inference, as PyTorch's side runs it: without gradients the cell may be fused.
+    let ms = time(|| forja::no_grad(|| lstm.run(&x).0));
+    println!("  LSTM 4 bidirectional layers of 128, 589 steps (pyannote): {ms:.2} ms");
     let audio = Tensor::randn(&[1, 480_000], rng, d);
     let window = Tensor::hann_window(400, true, d);
     let ms = time(|| audio.stft(400, 160, Some(&window), true));

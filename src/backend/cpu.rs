@@ -8,6 +8,9 @@ use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+#[path = "cpu_fused.rs"]
+mod fused;
+
 /// Below this many elements threads cost more than they save.
 const PAR: usize = 32 * 1024;
 const CHUNK: usize = 8 * 1024;
@@ -886,6 +889,18 @@ impl Backend for Cpu {
             DType::BF16 => cpu_packed::half::<bf16>(a, view(w), mkn, out),
             _ => cpu_packed::quantized(ty, a, view(w), mkn, out),
         }))
+    }
+
+    fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
+        Some(fused::normalize(data(a), rows, n, eps))
+    }
+
+    fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Depthwise) -> Option<Buf> {
+        Some(fused::depthwise(data(a), data(b), f, pass))
+    }
+
+    fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
+        Some(fused::lstm_cell(data(gates), data(c), peephole.map(data), batch, hidden))
     }
 
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {

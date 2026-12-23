@@ -255,6 +255,18 @@ const CASES: &[Case] = &[
     ("einsum_outer_sum", |x| Tensor::einsum("i,j->", &[&x[0], &x[1]])),
     ("einsum_trace", |x| Tensor::einsum("ii", &[&x[0]])),
     ("einsum_attention", |x| Tensor::einsum("bhqd,bhkd->bhqk", &[&x[0], &x[1]])),
+    ("depthwise1d_strided", |x| {
+        x[0].conv(&x[1], &ConvOptions::default().stride(&[2]).padding(&[4]).dilation(&[3]).groups(5))
+    }),
+    ("depthwise2d", |x| {
+        let o = ConvOptions::default().stride(&[2, 1]).padding(&[1, 2]).dilation(&[1, 2]).groups(3);
+        x[0].conv(&x[1], &o)
+    }),
+    ("depthwise3d", |x| x[0].conv(&x[1], &ConvOptions::default().padding(&[1]).groups(2))),
+    ("conv2d_groups_strided", |x| {
+        x[0].conv(&x[1], &ConvOptions::default().stride(&[2]).padding(&[1]).groups(2))
+    }),
+    ("layer_norm", |x| &(&x[0].normalize(&[1, 2], 1e-5) * &x[1]) + &x[2]),
     ("lstm_peephole", |x| {
         let z = Tensor::zeros(&[2, 3], x[0].device());
         nn::lstm_peephole(&x[0], (&z, &z), &x[1], &x[2], Some(&x[3]), &x[4], false).0
@@ -338,6 +350,37 @@ fn indices_and_windows() {
 }
 
 #[test]
+fn fused_paths_match_composition_at_size() {
+    // Large enough for the fused CPU kernels to split work among threads; the reference is the
+    // composition from unfold, products and sums, which no backend fuses.
+    for dev in devices() {
+        for threads in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| {
+                let mut rng = Rng::new(7);
+                let (n, c, len, k) = (2, 48, 1500, 9);
+                let x = Tensor::randn(&[n, c, len], &mut rng, &dev).requires_grad();
+                let w = Tensor::randn(&[c, 1, k], &mut rng, &dev).requires_grad();
+                let o = ConvOptions::default().stride(&[2]).padding(&[4]).dilation(&[2]).groups(c);
+                let fused = x.conv(&w, &o);
+                let cols = x.unfold(&[k], &[2], &[(4, 4)], &[2]).reshape(&[n, c, k, fused.shape()[2]]);
+                let composed = (&cols * &w.reshape(&[c, k, 1])).sum_axis(2).reshape(fused.shape());
+                close("depthwise at size", &fused, &composed, 1e-5);
+                let wt = Tensor::randn(fused.shape(), &mut rng, &dev);
+                let (gf, gc) = ((&fused * &wt).sum().backward(), (&composed * &wt).sum().backward());
+                close("depthwise input gradient at size", gf.get(&x).unwrap(), gc.get(&x).unwrap(), 1e-5);
+                close("depthwise kernel gradient at size", gf.get(&w).unwrap(), gc.get(&w).unwrap(), 1e-5);
+
+                let x = &Tensor::randn(&[64, 4000], &mut rng, &dev) * 3.0 + 2.0;
+                let centered = &x - &x.mean_axes(&[1]);
+                let composed = &centered / &(centered.square().mean_axes(&[1]) + 1e-5).sqrt();
+                close("normalize at size", &x.normalize(&[-1], 1e-5), &composed, 1e-5);
+            });
+        }
+    }
+}
+
+#[test]
 fn unique_keeps_first_appearances() {
     let x = Tensor::from_vec(vec![2.0, 1.0, 2.0, 3.0, 1.0], &[5], &Device::cpu());
     let u = x.unique(false, None);
@@ -360,9 +403,17 @@ fn layers_match_pytorch_modules() {
         for (n, p) in lstm.params() {
             p.set(&fx[&format!("lstm_module.{n}")]);
         }
-        let (y, h, c) = lstm.run(&fx["lstm_module.x"]);
-        close("lstm output", &y, &fx["lstm_module.y"], 1e-5);
-        close("lstm h", &h, &fx["lstm_module.h"], 1e-5);
-        close("lstm c", &c, &fx["lstm_module.c"], 1e-5);
+        // With gradients the cell is composed; without them it may take the backend's fused one.
+        for grads in [true, false] {
+            let run = || lstm.run(&fx["lstm_module.x"]);
+            let (y, h, c) = if grads { run() } else { forja::no_grad(run) };
+            close("lstm output", &y, &fx["lstm_module.y"], 1e-5);
+            close("lstm h", &h, &fx["lstm_module.h"], 1e-5);
+            close("lstm c", &c, &fx["lstm_module.c"], 1e-5);
+        }
+        let x: Vec<Tensor> = (0..5).map(|i| fx[&format!("lstm_peephole.x{i}")].clone()).collect();
+        let z = Tensor::zeros(&[2, 3], &dev);
+        let y = forja::no_grad(|| nn::lstm_peephole(&x[0], (&z, &z), &x[1], &x[2], Some(&x[3]), &x[4], false).0);
+        close("lstm with peepholes, no gradient", &y, &fx["lstm_peephole.y"], 1e-5);
     }
 }
