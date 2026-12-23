@@ -846,7 +846,7 @@ impl Engine for Qnn {
     }
 
     fn supports(&self, g: &Graph, n: &Node) -> bool {
-        supports(g, n) && n.outputs.iter().all(|&o| g.values[o].kind == Kind::Float)
+        supports(g, n) && n.outputs.iter().all(|&o| g.values[o].kind() == Kind::Float)
     }
 
     fn compile(

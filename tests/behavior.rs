@@ -1,6 +1,6 @@
 #![cfg_attr(target_arch = "wasm32", allow(unused_imports, dead_code))]
 use forja::nn::{Linear, Module};
-use forja::{Device, Rng, Status, Tensor, io, no_grad};
+use forja::{DType, Device, Rng, Status, Tensor, io, no_grad};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -26,6 +26,102 @@ fn devices() -> Vec<Device> {
         .filter(|id| *id != "cpu")
         .map(|id| Device::open(id).unwrap());
     std::iter::once(Device::cpu()).chain(others).collect()
+}
+
+/// Where shader languages promise less than C: powers of negative numbers, quotients rounded to
+/// nearest and logarithms near 1.
+#[test]
+fn elementary_functions_are_as_exact_as_on_the_cpu() {
+    let mut rng = Rng::new(5);
+    let v: Vec<f32> = (0..4096).map(|_| rng.uniform() * 8.0 - 4.0).collect();
+    for dev in devices() {
+        let name = dev.name();
+        let x = Tensor::from_vec(v.clone(), &[v.len()], &dev);
+        let near = |what: &str, got: Tensor, f: &dyn Fn(f32) -> f64| {
+            for (g, &x) in got.to_vec().into_iter().zip(&v) {
+                let w = f(x);
+                let ok = (g.is_nan() && w.is_nan()) || (f64::from(g) - w).abs() <= 4e-6 * w.abs();
+                assert!(ok, "{what} of {x} on {name}: {g}, want {w}");
+            }
+        };
+        for c in [0.0, 1.0, 2.0, 3.0, 4.0, -1.0, -2.0, 0.5] {
+            near(&format!("power {c}"), x.powf(c), &|x| f64::from(x).powf(f64::from(c)));
+        }
+        near("log1p", (&x * 1e-3).log1p(), &|x| f64::from(x * 1e-3).ln_1p());
+        // A quantization by 0.05: the quotient of 0.125 and 0.05 is a tie that must stay one.
+        let v: Vec<f32> = (0..4096).map(|i| (i as f32 - 2048.0) * 0.0125).collect();
+        let x = Tensor::from_vec(v.clone(), &[v.len()], &dev);
+        for s in [0.05f32, 0.1, 0.003_921_569, 3.0] {
+            let y = (&x / &Tensor::full(s, &[], &dev)).to_vec();
+            let wrong = y.iter().zip(&v).filter(|&(&y, &x)| y != x / s).count();
+            // An NPU divides on the CPU; nothing here rounds to 16 bits.
+            assert_eq!(wrong, 0, "quotients by {s} on {name}");
+        }
+    }
+}
+
+/// What detectors do with an image where they find nothing.
+#[test]
+fn empty_tensors_go_through_every_kind_of_operation() {
+    for dev in devices() {
+        let name = dev.name();
+        let x = Tensor::from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], &dev);
+        let none = x.narrow(0, 0, 0);
+        assert_eq!(none.to_vec(), Vec::<f32>::new(), "{name}");
+        let shapes = [
+            none.transpose(0, 1),
+            none.narrow(1, 1, 2),
+            none.relu() + 1.0,
+            &none * &x.narrow(0, 1, 1),
+            none.sum_axis(1),
+            none.max_axis(1),
+            none.min_axis(1),
+            none.softmax(1),
+            none.matmul(&x.transpose(0, 1)),
+            none.reshape(&[0, 1, 3]).expand(&[0, 4, 3]),
+            none.reshape(&[1, 0, 3]).matmul(&x.transpose(0, 1)),
+            x.index_select(0, &[]),
+            none.index_select(1, &[2, 0]),
+            none.pad(&[(0, 0), (1, 1)]),
+            none.to_dtype(DType::I32),
+            Tensor::cat(&[&none, &none], 0),
+        ];
+        let want: [&[usize]; 16] = [
+            &[3, 0],
+            &[0, 2],
+            &[0, 3],
+            &[0, 3],
+            &[0, 1],
+            &[0, 1],
+            &[0, 1],
+            &[0, 3],
+            &[0, 2],
+            &[0, 4, 3],
+            &[1, 0, 2],
+            &[0, 3],
+            &[0, 2],
+            &[0, 5],
+            &[0, 3],
+            &[0, 3],
+        ];
+        for (i, (t, want)) in shapes.iter().zip(want).enumerate() {
+            assert_eq!(t.shape(), want, "{name}: operation {i}");
+            assert!(t.to_vec().is_empty(), "{name}: operation {i}");
+        }
+        // Those that give something: sums, padding, products over an empty axis, joining.
+        assert_eq!(none.sum_axis(0).to_vec(), [0.0; 3], "{name}");
+        assert_eq!(none.pad_value(&[(1, 0), (0, 0)], 7.0).to_vec(), [7.0; 3], "{name}");
+        assert_eq!(Tensor::cat(&[&none, &x], 0).to_vec(), x.to_vec(), "{name}");
+        assert_eq!(Tensor::cat(&[&x, &none], 0).to_vec(), x.to_vec(), "{name}");
+        let inner = none.transpose(0, 1).matmul(&none);
+        assert_eq!((inner.shape(), inner.to_vec()), (&[3, 3][..], vec![0.0; 9]), "{name}");
+        let batch = none.transpose(0, 1).reshape(&[1, 3, 0]).matmul(&none);
+        assert_eq!((batch.shape(), batch.to_vec()), (&[1, 3, 3][..], vec![0.0; 9]), "{name}");
+        // And backwards.
+        let x = x.requires_grad();
+        let y = &x.narrow(0, 0, 0).transpose(0, 1).sum() + &x.sum();
+        assert_eq!(y.backward().get(&x).unwrap().to_vec(), [1.0; 6], "{name}");
+    }
 }
 
 #[test]

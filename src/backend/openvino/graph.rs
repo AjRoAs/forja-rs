@@ -444,7 +444,7 @@ fn supports(g: &Graph, n: &Node) -> bool {
         .inputs
         .iter()
         .flatten()
-        .all(|&v| g.constant(v).is_none_or(|c| c.kind == Kind::Float));
+        .all(|&v| g.constant(v).is_none_or(|c| c.kind() == Kind::Float));
     if n.outputs.len() != 1 || g.shape(n.outputs[0]).iter().product::<usize>() == 0 {
         return false;
     }
@@ -459,7 +459,7 @@ fn supports(g: &Graph, n: &Node) -> bool {
         "Identity" | "Dropout" | "Relu" | "Sigmoid" | "Tanh" | "Exp" | "Log" | "Sqrt" | "Abs"
         | "Erf" | "Neg" | "HardSwish" | "Gelu" | "Flatten" | "Transpose" | "MatMul" => true,
         "Reshape" | "Squeeze" | "Unsqueeze" => {
-            g.constant(x).is_none() || g.values[x].kind == Kind::Float
+            g.constant(x).is_none() || g.values[x].kind() == Kind::Float
         }
         "Clip" => (1..n.inputs.len()).all(|i| n.input(i).is_none() || constant(i)),
         "Conv" => (3..=4).contains(&rank) && constant(1) && (n.input(2).is_none() || constant(2)),
@@ -561,7 +561,7 @@ impl Engine for OpenVino {
     }
 
     fn supports(&self, g: &Graph, n: &Node) -> bool {
-        supports(g, n) && n.outputs.iter().all(|&o| g.values[o].kind == Kind::Float)
+        supports(g, n) && n.outputs.iter().all(|&o| g.values[o].kind() == Kind::Float)
     }
 
     fn compile(

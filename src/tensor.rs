@@ -619,8 +619,11 @@ impl Tensor {
     pub fn square(&self) -> Tensor {
         self * self
     }
-    /// x^c for non-negative x.
+    /// x^c, NaN for negative x unless `c` is an integer.
     pub fn powf(&self, c: f32) -> Tensor {
+        if c == 2.0 {
+            return self.square();
+        }
         self.unary(Unary::PowScalar(c), move |x, _, g| {
             g * &(&x.powf(c - 1.0) * c)
         })
@@ -765,10 +768,10 @@ impl Tensor {
         if !self.is_wide() {
             return self.as_words(|x| x.gather(view, grad));
         }
-        // An empty view may start past the end.
-        let view = View { offset: if view.is_empty() { 0 } else { view.offset }, ..view };
         // Moving axes of size 1, or taking everything, leaves the elements where they are.
-        let buf = if view.is_whole(self.len()) {
+        let buf = if view.is_empty() {
+            self.device().0.upload(Vec::new())
+        } else if view.is_whole(self.len()) {
             self.0.buf.clone()
         } else {
             self.device().0.gather(&self.0.buf, &view)
@@ -956,6 +959,15 @@ impl Tensor {
         )
     }
 
+    /// [`Backend::reduce`](crate::backend::Backend::reduce), which never sees an empty result.
+    fn reduce_with(&self, op: Reduce, outer: usize, n: usize, inner: usize) -> Buf {
+        let backend = &self.device().0;
+        if outer * inner == 0 {
+            return backend.upload(Vec::new());
+        }
+        backend.reduce(self.dtype(), op, &self.0.buf, outer, n, inner)
+    }
+
     /// Sum over one axis, kept with size 1.
     pub fn sum_axis(&self, axis: isize) -> Tensor {
         if !self.is_wide() {
@@ -969,10 +981,7 @@ impl Tensor {
         if n == 0 {
             return Tensor::zeros(&shape, self.device()).to_dtype(self.dtype());
         }
-        let buf = self
-            .device()
-            .0
-            .reduce(self.dtype(), Reduce::Sum, &self.0.buf, outer, n, inner);
+        let buf = self.reduce_with(Reduce::Sum, outer, n, inner);
         Tensor::typed_op(buf, shape, self.dtype(), &[self], |x, _, g| {
             vec![Some(g.expand(x[0].shape()))]
         })
@@ -991,10 +1000,7 @@ impl Tensor {
         assert!(n > 0, "max over an empty axis");
         let mut shape = self.0.shape.clone();
         shape[d] = 1;
-        let buf = self
-            .device()
-            .0
-            .reduce(self.dtype(), Reduce::Max, &self.0.buf, outer, n, inner);
+        let buf = self.reduce_with(Reduce::Max, outer, n, inner);
         Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, y, g| {
             let mask = x[0].mask(Binary::Eq, y);
             vec![Some(&mask * &(g / &mask.sum_axis(d as isize)))]
@@ -1045,7 +1051,7 @@ impl Tensor {
             let mut shape = self.0.shape.clone();
             shape[ra - 1] = rhs.shape()[1];
             return self
-                .reshape(&[self.len() / k.max(1), k])
+                .reshape(&[numel(&self.shape()[..ra - 1]), k])
                 .mm(rhs, false, false)
                 .reshape(&shape);
         }

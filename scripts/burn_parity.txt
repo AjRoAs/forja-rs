@@ -126,7 +126,7 @@ igual: elu glu hard_sigmoid hard_swish leaky_relu log_softmax mish relu sigmoid 
 equiv: gelu gelu_approximate | `Tensor::gelu_erf` y `Tensor::gelu`: los nombres están al revés que en Burn
 equiv: relu6 hardtanh | `Tensor::clamp`
 medias capas: softplus softplus_with_threshold DEFAULT_SOFTPLUS_THRESHOLD | `Tensor::softplus`; faltan `beta` y el umbral
-falta capas: celu hard_shrink log_sigmoid prelu quiet_softmax selu shrink soft_shrink softmin softsign tanhshrink threshold thresholded_relu | varias están compuestas en `examples/onnx_ops`
+falta capas: celu hard_shrink log_sigmoid prelu quiet_softmax selu shrink soft_shrink softmin softsign tanhshrink threshold thresholded_relu | el importador de ONNX compone varias
 
 equiv: conv1d conv2d conv3d | `Tensor::conv`, `Tensor::conv2d`
 equiv: conv_transpose1d conv_transpose2d conv_transpose3d | `Tensor::conv_transpose`
@@ -264,7 +264,7 @@ equiv: Gelu | `Tensor::gelu_erf` y, aproximada, `Tensor::gelu`
 equiv: Relu6 Hardtanh HardtanhConfig | `Tensor::clamp`
 medias capas: Softplus SoftplusConfig | `Tensor::softplus`; faltan `beta` y el umbral
 falta capas: Celu CeluConfig HardShrink HardShrinkConfig LogSigmoid PRelu PReluConfig RRelu RReluConfig Selu Shrink ShrinkConfig SoftShrink SoftShrinkConfig Softsign Tanhshrink Threshold ThresholdConfig ThresholdedRelu ThresholdedReluConfig |
-    activaciones; varias están compuestas en `examples/onnx_ops`
+    activaciones; el importador de ONNX compone varias
 falta capas: SwiGlu SwiGluConfig | capa con sus dos `Linear`
 falta capas: Activation ActivationConfig Normalization NormalizationConfig | elegir la activación o la normalización de un modelo por configuración
 
@@ -296,13 +296,13 @@ medias capas: PaddingConfig1d PaddingConfig2d PaddingConfig3d | `ConvOptions::pa
 equiv: PaddingConfig1d::{Explicit,Valid} PaddingConfig2d::{Explicit,Valid} PaddingConfig3d::{Explicit,Valid} | `ConvOptions::padding`
 equiv: AvgPool1d AvgPool1dConfig AvgPool2d AvgPool2dConfig AvgPool3d AvgPool3dConfig | `Tensor::avg_pool` con `PoolOptions`
 equiv: MaxPool1d MaxPool1dConfig MaxPool2d MaxPool2dConfig MaxPool3d MaxPool3dConfig | `Tensor::max_pool` con `PoolOptions`
-falta capas: LpPool1d LpPool1dConfig LpPool2d LpPool2dConfig | `examples/onnx_ops` lo compone con `avg_pool`
+falta capas: LpPool1d LpPool1dConfig LpPool2d LpPool2dConfig | el importador de ONNX lo compone con `avg_pool`
 falta capas: AdaptiveAvgPool1d AdaptiveAvgPool1dConfig AdaptiveAvgPool2d AdaptiveAvgPool2dConfig AdaptiveAvgPool3d AdaptiveAvgPool3dConfig | pooling a un tamaño de salida
 equiv: Fold4d Fold4dConfig Unfold4d Unfold4dConfig | `Tensor::fold`, `Tensor::unfold`
 equiv: Interpolate1d Interpolate1dConfig Interpolate2d Interpolate2dConfig Interpolate3d Interpolate3dConfig | `Tensor::resize`, un eje por llamada
 equiv: InterpolateMode | `Interpolation`; el Lanczos de Burn es `Interpolation::Lanczos` con `exclude_outside`
 equiv: InterpolateMode::{Cubic,Linear,Nearest,NearestExact} | `Interpolation::Cubic`, `Interpolation::Linear`, `Interpolation::Nearest`
-falta capas: PixelShuffle PixelShuffleConfig PixelUnshuffle PixelUnshuffleConfig | `examples/onnx_ops` lo compone (`DepthToSpace`)
+falta capas: PixelShuffle PixelShuffleConfig PixelUnshuffle PixelUnshuffleConfig | el importador de ONNX lo compone (`DepthToSpace`)
 falta capas: CosineSimilarity CosineSimilarityConfig PairwiseDistance PairwiseDistanceConfig | distancias entre vectores
 
 igual: Linear LinearConfig | `nn::Linear`
@@ -316,7 +316,7 @@ igual: GroupNorm GroupNormConfig | `nn::GroupNorm`; sin parámetros, `nn::group_
 equiv: InstanceNorm InstanceNormConfig | `nn::GroupNorm` con un grupo por canal
 igual: LayerNorm LayerNormConfig | `nn::LayerNorm`
 falta capas: LayerNormConfig::{bias,with_bias} | capa sin sesgo
-falta capas: LocalResponseNorm LocalResponseNormConfig | `examples/onnx_ops` lo compone (`LRN`)
+falta capas: LocalResponseNorm LocalResponseNormConfig | el importador de ONNX lo compone (`LRN`)
 igual: RmsNorm RmsNormConfig | `nn::RmsNorm`
 
 medias capas: Lstm LstmConfig BiLstm BiLstmConfig | `nn::Lstm`, de varias capas y bidireccional, y `nn::lstm` con estado inicial; faltan en la capa el estado inicial, recorte, activaciones propias y `input_forget`

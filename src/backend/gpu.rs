@@ -272,6 +272,23 @@ const POW_INT_FN: &str = "fn pwi(x: i32, y: i32) -> i32 {
 }
 ";
 
+/// Division rounded to nearest, or nearly: `/` may be 2.5 units off, which moves the ties of a
+/// quantization. The remainder corrects it unless something is infinite, zero or NaN.
+const DIV_FN: &str = "fn dv(x: f32, y: f32) -> f32 {\n\
+    let q = x / y;\n\
+    let r = fma(-q, y, x);\n\
+    return select(q, q + r / y, (bitcast<u32>(r) & 0x7f800000u) != 0x7f800000u);\n}\n";
+
+/// `log` may be 2^-21 off between 0.5 and 2, all of the result near 1. There this is the series of
+/// `2 atanh((x - 1) / (x + 1))`, whose first missing term is under 2^-26 of the result.
+const LN_FN: &str = "fn ln(x: f32) -> f32 {\n\
+    if (x < 0.5 || x > 2.0) { return log(x); }\n\
+    let t = (x - 1.0) / (x + 1.0);\n\
+    let z = t * t;\n\
+    let s = ((((((z / 15.0 + 1.0 / 13.0) * z + 1.0 / 11.0) * z + 1.0 / 9.0) * z + 1.0 / 7.0) * z \
+             + 0.2) * z + 1.0 / 3.0) * z;\n\
+    return 2.0 * (t + t * s);\n}\n";
+
 fn grid(len: usize) -> [u32; 3] {
     let groups = len.div_ceil(GROUP).max(1);
     let x = groups.min(MAX_GROUPS);
@@ -1340,7 +1357,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let (name, expr, c) = match op {
             Unary::Neg => ("neg", "-x", 0.0),
             Unary::Exp => ("exp", "exp(x)", 0.0),
-            Unary::Ln => ("ln", "log(x)", 0.0),
+            Unary::Ln => ("ln", "ln(x)", 0.0),
             Unary::Sqrt => ("sqrt", "sqrt(x)", 0.0),
             Unary::Abs => ("abs", "abs(x)", 0.0),
             // Clamped: some drivers overflow the exponentials inside tanh.
@@ -1356,7 +1373,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             ),
             Unary::AddScalar(c) => ("adds", "x + c", c),
             Unary::MulScalar(c) => ("muls", "x * c", c),
-            Unary::PowScalar(c) => ("pows", "pow(x, c)", c),
+            Unary::PowScalar(c) => ("pows", "pw(x, c)", c),
             Unary::Sin => ("sin", "sin(x)", 0.0),
             Unary::Cos => ("cos", "cos(x)", 0.0),
             Unary::Erf => ("erf", "erf(x)", 0.0),
@@ -1367,7 +1384,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let source = || {
             format!(
                 "const GA = {:?};\nconst GB = {:?};\n\
-                 fn gt(x: f32) -> f32 {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{}\n{}",
+                 fn gt(x: f32) -> f32 {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{POW_FN}{LN_FN}{}\n{}",
                 cpu::GELU_A,
                 cpu::GELU_B,
                 erf_wgsl(),
@@ -1403,6 +1420,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             Binary::Add => ("add", "x + y"),
             Binary::Sub => ("sub", "x - y"),
             Binary::Mul => ("mul", "x * y"),
+            Binary::Div if float => ("div", "dv(x, y)"),
             Binary::Div => ("div", "x / y"),
             Binary::Eq => ("eq", "x == y"),
             Binary::Lt => ("lt", "x < y"),
@@ -1429,6 +1447,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let funcs = match op {
             Binary::Pow if float => POW_FN,
             Binary::Pow => POW_INT_FN,
+            Binary::Div if float => DIV_FN,
             Binary::Max | Binary::Min if float => NAN_FN,
             Binary::Atan2 => ATAN2_FN,
             Binary::Rem if float => REM_FN,

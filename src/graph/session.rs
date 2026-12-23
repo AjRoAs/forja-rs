@@ -1,9 +1,19 @@
 //! Running a specialized graph on a device.
 
-use super::run::{Val, eval, upload};
+use super::control::Slot;
+use super::ops::{Val, upload, working};
+use super::run::eval;
 use super::*;
-use crate::{Device, Tensor};
 use std::sync::Mutex;
+
+/// An input or an output of a graph. Most are tensors; see [`Session::run_items`].
+#[derive(Clone)]
+pub enum Item {
+    Tensor(Tensor),
+    Sequence(Vec<Item>),
+    /// An optional value that is not there.
+    Empty,
+}
 
 enum Step {
     /// One node, through forja's operations on the device.
@@ -23,8 +33,10 @@ enum Step {
 pub struct Session {
     graph: Graph,
     device: Device,
-    consts: Vec<Option<Val>>,
+    consts: Vec<Option<Slot>>,
     steps: Vec<Step>,
+    /// Values that no step after each one reads, whose memory goes back at once.
+    done: Vec<Vec<usize>>,
 }
 
 impl Session {
@@ -39,14 +51,9 @@ impl Session {
     }
 
     fn build(graph: &Graph, device: &Device, compile: bool) -> Result<Session> {
-        let used = graph
-            .nodes
-            .iter()
-            .flat_map(|n| n.inputs.iter().flatten().chain(&n.outputs));
-        if let Some(&v) = used
-            .chain(&graph.inputs)
-            .find(|&&v| graph.values[v].shape.is_none())
-        {
+        let unknown = |v: &&usize| graph.values[**v].shape.is_none();
+        let mut inputs = graph.inputs.iter();
+        if let Some(&v) = inputs.find(|v| unknown(v) && !graph.sequences.contains(v)) {
             return Err(Error::Format(format!(
                 "shape of {} unknown: specialize the graph first",
                 graph.values[v].name
@@ -63,14 +70,15 @@ impl Session {
         }
         let mut steps = Vec::new();
         let mut run: Vec<usize> = Vec::new();
-        let float = |v: usize| g.values[v].kind == Kind::Float;
+        let float = |v: usize| g.values[v].kind() == Kind::Float;
         for (i, n) in g.nodes.iter().enumerate() {
             let ok = engine.is_some_and(|e| {
-                n.inputs
-                    .iter()
-                    .flatten()
-                    .chain(&n.outputs)
-                    .all(|&v| float(v) || g.constant(v).is_some())
+                g.has_shapes(n)
+                    && n.inputs
+                        .iter()
+                        .flatten()
+                        .chain(&n.outputs)
+                        .all(|&v| float(v) || g.constant(v).is_some())
                     && e.supports(&g, n)
             });
             if ok {
@@ -91,14 +99,38 @@ impl Session {
             if let Step::Node(i) = s {
                 for &v in g.nodes[*i].inputs.iter().flatten() {
                     if let (Some(c), None) = (g.constant(v), &consts[v]) {
-                        consts[v] = Some(upload(c, device));
+                        consts[v] = Some(Slot::Tensor(upload(c, device)));
                     }
                 }
             }
         }
         for &o in &g.outputs {
             if let (Some(c), None) = (g.constant(o), &consts[o]) {
-                consts[o] = Some(upload(c, device));
+                consts[o] = Some(Slot::Tensor(upload(c, device)));
+            }
+        }
+        let mut done = vec![Vec::new(); steps.len()];
+        let mut kept = vec![false; g.values.len()];
+        g.outputs.iter().for_each(|&o| kept[o] = true);
+        for (step, done) in steps.iter().zip(&mut done).rev() {
+            let used: Vec<usize> = match step {
+                Step::Node(i) => {
+                    let n = &g.nodes[*i];
+                    n.inputs
+                        .iter()
+                        .flatten()
+                        .chain(&n.outputs)
+                        .copied()
+                        .collect()
+                }
+                Step::Compiled {
+                    inputs, outputs, ..
+                } => inputs.iter().chain(outputs).copied().collect(),
+            };
+            for v in used {
+                if !std::mem::replace(&mut kept[v], true) {
+                    done.push(v);
+                }
             }
         }
         Ok(Session {
@@ -106,6 +138,7 @@ impl Session {
             device: device.clone(),
             consts,
             steps,
+            done,
         })
     }
 
@@ -141,17 +174,57 @@ impl Session {
         &self.graph
     }
 
-    /// Runs the graph. Inputs may be on any device; outputs are on the session's device.
+    /// Runs the graph. Inputs may be on any device; outputs are on the session's device. Those that
+    /// the file declares in a type of 16 bits or fewer have it; the others are `F32` or `I32`.
     pub fn run(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>> {
+        let items: Vec<Item> = inputs.iter().cloned().map(Item::Tensor).collect();
+        let out = self.run_items(&items)?.into_iter().map(|i| match i {
+            Item::Tensor(t) => Ok(t),
+            _ => Err(Error::Format(
+                "an output is not a tensor: use Session::run_items".into(),
+            )),
+        });
+        out.collect()
+    }
+
+    /// [`Session::run`] for models with inputs or outputs that are sequences or optional values.
+    pub fn run_items(&self, inputs: &[Item]) -> Result<Vec<Item>> {
         self.run_watched(inputs, &mut |_, _| Ok(()))
     }
 
-    /// [`Session::run`], showing each input and each value computed to `watch`.
+    /// An input as its value while running.
+    fn enter(&self, item: &Item, dtype: Option<DType>) -> Slot {
+        match item {
+            Item::Empty => Slot::Empty,
+            Item::Sequence(v) => Slot::Sequence(v.iter().map(|i| self.enter(i, None)).collect()),
+            Item::Tensor(t) => {
+                let dtype = dtype.unwrap_or(t.dtype());
+                // Exact values of small tensors of integers that are already on the host.
+                let small = t.len() <= 1 << 16 && t.device() == &Device::cpu();
+                let ints = Kind::of(t.dtype()) != Kind::Float && Kind::of(dtype) != Kind::Float;
+                let ints = (small && ints).then(|| {
+                    if t.dtype().bits() >= Some(32) {
+                        let c = onnx::decode(t.dtype(), &t.to_bytes(), t.shape());
+                        if let Data::I64(v) = c {
+                            return Arc::new(v);
+                        }
+                    }
+                    Arc::new(t.to_vec_i32().into_iter().map(i64::from).collect())
+                });
+                Slot::Tensor(Val {
+                    t: t.to_device(&self.device).to_dtype(working(dtype)),
+                    ints,
+                })
+            }
+        }
+    }
+
+    /// [`Session::run_items`], showing each input and each tensor computed to `watch`.
     fn run_watched(
         &self,
-        inputs: &[Tensor],
+        inputs: &[Item],
         watch: &mut dyn FnMut(usize, &Tensor) -> Result<()>,
-    ) -> Result<Vec<Tensor>> {
+    ) -> Result<Vec<Item>> {
         let g = &self.graph;
         if inputs.len() != g.inputs.len() {
             return Err(Error::Format(format!(
@@ -160,35 +233,41 @@ impl Session {
                 g.inputs.len()
             )));
         }
-        let mut vals: Vec<Option<Val>> = self.consts.clone();
-        for (&v, t) in g.inputs.iter().zip(inputs) {
-            if t.shape() != g.shape(v) {
-                return Err(Error::Format(format!(
-                    "input {} has shape {:?}, the graph was specialized for {:?}",
-                    g.values[v].name,
-                    t.shape(),
-                    g.shape(v)
-                )));
+        let mut vals: Vec<Option<Slot>> = self.consts.clone();
+        for (&v, item) in g.inputs.iter().zip(inputs) {
+            let value = &g.values[v];
+            let dtype = match (item, &value.shape) {
+                (Item::Tensor(t), Some(shape)) if t.shape() != shape => {
+                    return Err(Error::Format(format!(
+                        "input {} has shape {:?}, the graph was specialized for {shape:?}",
+                        value.name,
+                        t.shape(),
+                    )));
+                }
+                (_, Some(_)) => Some(value.dtype),
+                _ => None,
+            };
+            let slot = self.enter(item, dtype);
+            if let Some(x) = slot.val() {
+                watch(v, &x.t)?;
             }
-            watch(v, t)?;
-            vals[v] = Some(Val {
-                t: t.to_device(&self.device),
-                ints: None,
-            });
+            vals[v] = Some(slot);
         }
-        for s in &self.steps {
+        for (s, done) in self.steps.iter().zip(&self.done) {
             match s {
                 Step::Node(i) => {
                     let n = &g.nodes[*i];
-                    let ins: Vec<Option<Val>> = n
+                    let ins: Vec<Option<Slot>> = n
                         .inputs
                         .iter()
                         .map(|v| v.and_then(|v| vals[v].clone()))
                         .collect();
-                    let outs = eval(g, n, &ins, &self.device)?;
-                    for (&o, v) in n.outputs.iter().zip(outs) {
-                        watch(o, &v.t)?;
-                        vals[o] = Some(v);
+                    let outs = eval(n, &ins, g.opset, &self.device)?;
+                    for (&o, s) in n.outputs.iter().zip(outs) {
+                        if let Some(x) = s.val() {
+                            watch(o, &x.t)?;
+                        }
+                        vals[o] = Some(s);
                     }
                 }
                 Step::Compiled {
@@ -199,8 +278,14 @@ impl Session {
                 } => {
                     let host: Vec<Vec<f32>> = inputs
                         .iter()
-                        .map(|&v| vals[v].as_ref().unwrap().t.to_vec())
-                        .collect();
+                        .map(|&v| match vals[v].as_ref().and_then(Slot::val) {
+                            Some(x) => Ok(x.t.to_vec()),
+                            None => Err(Error::Format(format!(
+                                "{} is not a tensor",
+                                g.values[v].name
+                            ))),
+                        })
+                        .collect::<Result<_>>()?;
                     let mut outs: Vec<Vec<f32>> = outputs
                         .iter()
                         .map(|&v| vec![0.0; g.shape(v).iter().product()])
@@ -212,22 +297,20 @@ impl Session {
                         program.lock().unwrap().run(&ins, &mut o)?;
                     }
                     for (&v, data) in outputs.iter().zip(outs) {
-                        vals[v] = Some(Val {
-                            t: Tensor::from_vec(data, g.shape(v), &self.device),
-                            ints: None,
-                        });
+                        let t = Tensor::from_vec(data, g.shape(v), &self.device);
+                        vals[v] = Some(Slot::Tensor(Val::new(t)));
                     }
                 }
             }
+            done.iter().for_each(|&v| vals[v] = None);
         }
-        g.outputs
-            .iter()
-            .map(|&o| {
-                vals[o].as_ref().map(|v| v.t.clone()).ok_or_else(|| {
-                    Error::Format(format!("output {} not computed", g.values[o].name))
-                })
-            })
-            .collect()
+        let out = g.outputs.iter().enumerate().map(|(i, &o)| {
+            let slot = vals[o].as_ref().ok_or_else(|| {
+                Error::Format(format!("output {} not computed", g.values[o].name))
+            })?;
+            Ok(leave(slot, g.declared.get(i).and_then(|d| d.dtype)))
+        });
+        out.collect()
     }
 
     /// One line per step, for logs.
@@ -268,9 +351,10 @@ impl Graph {
         };
         let session = Session::node_by_node(self, first.device())?;
         for s in samples {
-            session.run_watched(s, &mut |v, t| {
+            let items: Vec<Item> = s.iter().cloned().map(Item::Tensor).collect();
+            session.run_watched(&items, &mut |v, t| {
                 let value = &mut self.values[v];
-                if value.kind != Kind::Float || t.is_empty() {
+                if value.kind() != Kind::Float || t.is_empty() {
                     return Ok(());
                 }
                 let data = t.to_vec();
@@ -286,6 +370,18 @@ impl Graph {
             })?;
         }
         Ok(())
+    }
+}
+
+/// A value as an output that the file declares of type `dtype`.
+fn leave(s: &Slot, dtype: Option<DType>) -> Item {
+    match s {
+        Slot::Empty => Item::Empty,
+        Slot::Sequence(v) => Item::Sequence(v.iter().map(|s| leave(s, None)).collect()),
+        Slot::Tensor(v) => Item::Tensor(match dtype {
+            Some(d) if d.bits() <= Some(16) => v.t.to_dtype(d),
+            _ => v.t.clone(),
+        }),
     }
 }
 

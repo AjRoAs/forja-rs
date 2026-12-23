@@ -11,8 +11,10 @@
 //! # Ok::<(), forja::Error>(())
 //! ```
 
+mod control;
 pub(crate) mod flatbuffer;
 mod onnx;
+mod ops;
 mod optimize;
 mod proto;
 mod run;
@@ -20,9 +22,9 @@ mod session;
 pub(crate) mod tflite;
 
 pub use optimize::Report;
-pub use session::Session;
+pub use session::{Item, Session};
 
-pub(crate) use run::{axis, per_axis, window_pads};
+pub(crate) use ops::{axis, per_axis, window_pads};
 
 /// `data` of shape `shape` with its axes reordered: axis `d` of the result is axis `perm[d]`.
 pub(crate) fn permute<T: Copy>(
@@ -51,17 +53,27 @@ pub(crate) fn permute<T: Copy>(
     (out, out_shape)
 }
 
-use crate::{Error, Result};
+use crate::{DType, Device, Error, Result, Tensor};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// What a value holds. Integers and booleans live on the host as `i64` while they are constants;
-/// on a device they are `I32` and `Bool` tensors.
+/// on a device, integers of more than 16 bits are `I32` tensors and the others keep their type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Float,
     Int,
     Bool,
+}
+
+impl Kind {
+    pub fn of(dtype: DType) -> Kind {
+        match dtype {
+            DType::Bool => Kind::Bool,
+            d if d.lane() == DType::F32 => Kind::Float,
+            _ => Kind::Int,
+        }
+    }
 }
 
 /// The contents of a constant.
@@ -74,12 +86,16 @@ pub enum Data {
 /// A tensor known before running: a weight, or the result of folding constants.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Const {
-    pub kind: Kind,
+    /// The type in the file. `F16`, `BF16` and `F64` compute in `F32`.
+    pub dtype: DType,
     pub shape: Vec<usize>,
     pub data: Data,
 }
 
 impl Const {
+    pub fn kind(&self) -> Kind {
+        Kind::of(self.dtype)
+    }
     pub fn floats(&self) -> Vec<f32> {
         match &self.data {
             Data::F32(v) => v.clone(),
@@ -98,11 +114,38 @@ impl Const {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// The value on the CPU in its own type, as an input for [`Session::run`].
+    pub fn to_tensor(&self) -> Tensor {
+        let cpu = Device::cpu();
+        match &self.data {
+            Data::F32(v) => Tensor::from_vec(v.clone(), &self.shape, &cpu).to_dtype(self.dtype),
+            Data::I64(v) if self.dtype == DType::U32 => {
+                let bytes: Vec<u8> = v.iter().flat_map(|&x| (x as u32).to_le_bytes()).collect();
+                Tensor::from_bytes(&bytes, &self.shape, DType::U32, &cpu)
+            }
+            Data::I64(v) => {
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let wide = Tensor::from_bytes(&bytes, &self.shape, DType::I64, &cpu);
+                if self.dtype.bits() > Some(32) {
+                    wide
+                } else {
+                    wide.to_dtype(self.dtype)
+                }
+            }
+        }
+    }
     pub(crate) fn float(shape: Vec<usize>, data: Vec<f32>) -> Const {
         Const {
-            kind: Kind::Float,
+            dtype: DType::F32,
             shape,
             data: Data::F32(data),
+        }
+    }
+    pub(crate) fn int(shape: Vec<usize>, data: Vec<i64>) -> Const {
+        Const {
+            dtype: DType::I64,
+            shape,
+            data: Data::I64(data),
         }
     }
 }
@@ -114,12 +157,26 @@ pub enum Attr {
     Ints(Vec<i64>),
     Floats(Vec<f32>),
     Str(String),
-    Tensor(Const),
+    Strs(Vec<String>),
+    Tensor(Arc<Const>),
+    /// The body of `If`, `Loop`, `Scan` and the like.
+    Graph(Arc<Body>),
 }
 
-/// An operation with ONNX semantics: `op` is the ONNX operator name and the attributes keep their
-/// ONNX names. `inputs` may have holes where ONNX leaves optional inputs out.
-#[derive(Clone, Debug)]
+/// A subgraph. The values it takes from the graphs around it are inputs of its node, after the
+/// ones ONNX lists, so passes over the outer graph need not look inside. Constants are always
+/// taken from outside, which uploads them once however many times the body runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Body {
+    pub graph: Graph,
+    /// Which input of the node gives each captured value: `(input, value of the body)`.
+    pub captures: Vec<(usize, usize)>,
+}
+
+/// An operation with ONNX semantics: `op` is the ONNX operator name, with its domain in front if it
+/// is not the default one (`ai.onnx.ml.Scaler`), and the attributes keep their ONNX names. `inputs`
+/// may have holes where ONNX leaves optional inputs out.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub op: String,
     pub name: String,
@@ -156,6 +213,26 @@ impl Node {
             _ => None,
         }
     }
+    pub fn strs(&self, name: &str) -> Option<Vec<String>> {
+        match self.attrs.get(name) {
+            Some(Attr::Strs(v)) => Some(v.clone()),
+            _ => None,
+        }
+    }
+    /// The subgraph in attribute `name`.
+    pub fn body(&self, name: &str) -> Option<&Body> {
+        match self.attrs.get(name) {
+            Some(Attr::Graph(b)) => Some(b),
+            _ => None,
+        }
+    }
+    /// Every subgraph of the node.
+    pub(crate) fn bodies(&self) -> impl Iterator<Item = &Body> {
+        self.attrs.values().filter_map(|a| match a {
+            Attr::Graph(b) => Some(&**b),
+            _ => None,
+        })
+    }
     pub fn str(&self, name: &str, default: &str) -> String {
         match self.attrs.get(name) {
             Some(Attr::Str(v)) => v.clone(),
@@ -178,18 +255,34 @@ impl Graph {
 }
 
 /// A named value of the graph: an input, a constant or the output of a node.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Value {
     pub name: String,
-    pub kind: Kind,
-    /// Known for every value after [`Graph::specialize`].
+    pub dtype: DType,
+    /// Known after [`Graph::specialize`], except for values whose shape depends on the data, such
+    /// as the boxes that `NonMaxSuppression` keeps and whatever is computed from them.
     pub shape: Option<Vec<usize>>,
     pub data: Option<Arc<Const>>,
     /// Smallest and largest elements seen by [`Graph::calibrate`].
     pub range: Option<(f32, f32)>,
 }
 
-#[derive(Clone, Debug)]
+impl Value {
+    pub fn kind(&self) -> Kind {
+        Kind::of(self.dtype)
+    }
+}
+
+/// What the file declares about an output.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Declared {
+    /// `None` when it is missing or not a tensor.
+    pub dtype: Option<DType>,
+    /// `None` for a named or missing size.
+    pub dims: Vec<Option<usize>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub values: Vec<Value>,
@@ -197,6 +290,10 @@ pub struct Graph {
     pub outputs: Vec<usize>,
     /// Sizes the file declares for each input; `None` for a named or missing size.
     pub input_dims: Vec<Vec<Option<usize>>>,
+    /// Inputs that are sequences or optional values, not tensors.
+    pub sequences: Vec<usize>,
+    /// Types and sizes the file declares for each output; empty if there is no file.
+    pub declared: Vec<Declared>,
     /// Version of the default ONNX operator set, which changes some operators.
     pub opset: i64,
 }
@@ -221,10 +318,10 @@ impl Graph {
     }
 
     /// Adds a value and returns its index.
-    pub fn add_value(&mut self, name: String, kind: Kind, shape: Option<Vec<usize>>) -> usize {
+    pub fn add_value(&mut self, name: String, dtype: DType, shape: Option<Vec<usize>>) -> usize {
         self.values.push(Value {
             name,
-            kind,
+            dtype,
             shape,
             data: None,
             range: None,
@@ -234,11 +331,15 @@ impl Graph {
 
     /// Adds a constant value and returns its index.
     pub fn add_const(&mut self, name: String, c: Const) -> usize {
+        self.add_shared(name, Arc::new(c))
+    }
+
+    fn add_shared(&mut self, name: String, c: Arc<Const>) -> usize {
         self.values.push(Value {
             name,
-            kind: c.kind,
+            dtype: c.dtype,
             shape: Some(c.shape.clone()),
-            data: Some(Arc::new(c)),
+            data: Some(c),
             range: None,
         });
         self.values.len() - 1
@@ -251,13 +352,21 @@ impl Graph {
             .unwrap_or_else(|| panic!("shape of {} is unknown", self.values[v].name))
     }
 
+    /// Whether the shapes of everything node `n` reads and writes are known.
+    pub(crate) fn has_shapes(&self, n: &Node) -> bool {
+        let mut all = n.inputs.iter().flatten().chain(&n.outputs);
+        all.all(|&v| self.values[v].shape.is_some())
+    }
+
     pub fn constant(&self, v: usize) -> Option<&Const> {
         self.values[v].data.as_deref()
     }
 
     /// Fixes the shape of every input, works out the shape of every value and computes on the
     /// host everything that only depends on constants, such as the shape arithmetic exporters
-    /// leave in the graph. Engines that compile whole graphs need all of this.
+    /// leave in the graph. Engines that compile whole graphs need all of this. An `If` whose
+    /// condition turns out constant is replaced by the branch it takes. The shape given for an
+    /// input that is a sequence is ignored.
     pub fn specialize(&self, shapes: &[&[usize]]) -> Result<Graph> {
         if shapes.len() != self.inputs.len() {
             return Err(Error::Format(format!(
@@ -269,7 +378,8 @@ impl Graph {
         for (i, (s, d)) in shapes.iter().zip(&self.input_dims).enumerate() {
             let fits =
                 s.len() == d.len() && s.iter().zip(d).all(|(s, d)| d.is_none_or(|d| d == *s));
-            if !fits && !d.is_empty() {
+            let v = self.inputs[i];
+            if !fits && !d.is_empty() && !self.sequences.contains(&v) {
                 return Err(Error::Format(format!(
                     "input {} has shape {d:?}, not {s:?}",
                     self.values[self.inputs[i]].name
@@ -278,7 +388,9 @@ impl Graph {
         }
         let mut g = self.clone();
         for (&v, s) in g.inputs.iter().zip(shapes) {
-            g.values[v].shape = Some(s.to_vec());
+            if !self.sequences.contains(&v) {
+                g.values[v].shape = Some(s.to_vec());
+            }
         }
         run::specialize(&mut g)?;
         g.remove_dead();

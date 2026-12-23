@@ -6,8 +6,8 @@
 //! missing library an error instead.
 #![cfg(feature = "npu")]
 
-use forja::graph::{Attr, Const, Data, Graph, Kind, Node, Session};
-use forja::{Device, Rng, Status, Tensor};
+use forja::graph::{Attr, Const, Data, Graph, Node, Session};
+use forja::{DType, Device, Rng, Status, Tensor};
 
 fn devices() -> Vec<(String, Device)> {
     let ours = |id: &String| id == "tflite" || id.starts_with("coral");
@@ -34,12 +34,8 @@ struct Build {
 impl Build {
     fn new() -> Build {
         let g = Graph {
-            nodes: Vec::new(),
-            values: Vec::new(),
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            input_dims: Vec::new(),
             opset: 17,
+            ..Default::default()
         };
         Build {
             g,
@@ -51,7 +47,7 @@ impl Build {
     fn input(&mut self, shape: &[usize]) -> usize {
         let v = self
             .g
-            .add_value(format!("in{}", self.shapes.len()), Kind::Float, None);
+            .add_value(format!("in{}", self.shapes.len()), DType::F32, None);
         self.g.inputs.push(v);
         self.g
             .input_dims
@@ -69,7 +65,7 @@ impl Build {
 
     fn floats(&mut self, shape: &[usize], data: Vec<f32>) -> usize {
         let c = Const {
-            kind: Kind::Float,
+            dtype: DType::F32,
             shape: shape.to_vec(),
             data: Data::F32(data),
         };
@@ -78,7 +74,7 @@ impl Build {
 
     fn ints(&mut self, v: &[i64]) -> usize {
         let c = Const {
-            kind: Kind::Int,
+            dtype: DType::I64,
             shape: vec![v.len()],
             data: Data::I64(v.to_vec()),
         };
@@ -88,7 +84,7 @@ impl Build {
     fn node(&mut self, op: &str, inputs: &[usize], attrs: &[(&str, Attr)]) -> usize {
         let out = self
             .g
-            .add_value(format!("v{}", self.g.values.len()), Kind::Float, None);
+            .add_value(format!("v{}", self.g.values.len()), DType::F32, None);
         self.g.nodes.push(Node {
             op: op.into(),
             name: format!("n{}", self.g.nodes.len()),

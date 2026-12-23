@@ -189,7 +189,7 @@ impl Tensor {
         assert!(n > 0, "minimum over an empty axis");
         let mut shape = self.0.shape.clone();
         shape[d] = 1;
-        let buf = self.device().0.reduce(self.dtype(), op, &self.0.buf, outer, n, inner);
+        let buf = self.reduce_with(op, outer, n, inner);
         Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, y, g| {
             let mask = x[0].mask(Binary::Eq, y);
             vec![Some(&mask * &(g / &mask.sum_axis(d as isize)))]
@@ -208,7 +208,7 @@ impl Tensor {
         if n == 0 {
             return Tensor::full(1.0, &shape, self.device()).to_dtype(self.dtype());
         }
-        let buf = self.device().0.reduce(self.dtype(), Reduce::Prod, &self.0.buf, outer, n, inner);
+        let buf = self.reduce_with(Reduce::Prod, outer, n, inner);
         Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, _, g| {
             // The product of the others: dividing works if zeros are left out of it. With one zero
             // only that element has a gradient, and with more none has.

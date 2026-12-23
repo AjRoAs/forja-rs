@@ -33,6 +33,9 @@ const TYPE_GPU: u64 = 1 << 2;
 const DEVICE_NAME: c_uint = 0x102B;
 const MAX_WORK_GROUP_SIZE: c_uint = 0x1004;
 const HOST_UNIFIED_MEMORY: c_uint = 0x1035;
+const SINGLE_FP_CONFIG: c_uint = 0x101B;
+/// Bit of `SINGLE_FP_CONFIG`: division and square root can round as IEEE 754 asks.
+const EXACT_DIVISION: u64 = 1 << 7;
 const BUILD_LOG: c_uint = 0x1183;
 /// Queued launches between flushes, so the device starts before the next read.
 const FLUSH_EVERY: usize = 16;
@@ -200,7 +203,22 @@ fn build(cl: &Cl, context: Handle, device: Handle, side: usize, source: &str) ->
     unsafe {
         let program = (cl.program)(context, 1, &source.as_ptr().cast(), &source.len(), &mut status);
         check("clCreateProgramWithSource", status)?;
-        let options = CString::new(format!("-cl-std=CL1.2 -DGROUP={} -DSIDE={side}", side * side)).unwrap();
+        // By default a quotient may be 2.5 units off, which moves the ties of a quantization.
+        let mut floats = 0u64;
+        (cl.device_info)(
+            device,
+            SINGLE_FP_CONFIG,
+            size_of::<u64>(),
+            (&raw mut floats).cast(),
+            std::ptr::null_mut(),
+        );
+        let exact = if floats & EXACT_DIVISION != 0 {
+            " -cl-fp32-correctly-rounded-divide-sqrt"
+        } else {
+            ""
+        };
+        let options = format!("-cl-std=CL1.2 -DGROUP={} -DSIDE={side}{exact}", side * side);
+        let options = CString::new(options).unwrap();
         if (cl.build)(program, 1, &device, options.as_ptr(), null, null) != 0 {
             let mut len = 0;
             (cl.build_info)(program, device, BUILD_LOG, 0, null, &mut len);

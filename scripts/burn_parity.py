@@ -98,29 +98,27 @@ def match(rules, names, member):
 
 
 def onnx_rules(operators):
-    """States of the ONNX operators, from what the importer and `examples/onnx_ops` run."""
-    arms = lambda text, indent: {  # noqa: E731
-        op for line in re.findall(rf'^ {{{indent}}}((?:\| )?"[A-Z].*)$', text, re.M) for op in re.findall(r'"([A-Z]\w+)"', line.split("=>")[0])
-    }
-    # The importer names LpPool only to reject it.
-    importer = (arms((ROOT / "src/graph/run.rs").read_text(), 8) | {"Constant"}) - {"LpPool"}
-    # The continuation lines of an arm are indented further.
-    importer |= arms((ROOT / "src/graph/run.rs").read_text(), 12) & {"ReduceL1", "ReduceL2", "ReduceSumSquare"}
-    example = set().union(*(arms(f.read_text(), 8) for f in (ROOT / "examples/onnx_ops").glob("*.rs")))
+    """States of the ONNX operators, from the names that the importer matches on."""
+    known = {"TfIdfVectorizer", "ImageScaler"}
+    for f in (ROOT / "src/graph/ops").glob("*.rs"):
+        for arm in re.findall(r'^ {8}((?:\| )?"[A-Z].*)$', f.read_text(), re.M):
+            known |= set(re.findall(r'"([A-Z]\w+)"', arm.split("=>")[0]))
+    # Those on sequences and subgraphs are a list.
+    control = re.search(r"const OPS: .*?\];", (ROOT / "src/graph/control.rs").read_text(), re.S)
+    known |= set(re.findall(r'"(\w+)"', control[0]))
     rules = {
-        "igual": Rule(0, "igual", "", [], "`graph::Graph` lo importa y ejecuta; algunas opciones poco usadas dan error (ver `src/graph/run.rs`)"),
-        "medias": Rule(0, "medias", "onnx", [], "el importador no lo tiene; `examples/onnx_ops` lo calcula con las operaciones de forja"),
-        "falta": Rule(0, "falta", "onnx", [], "ni el importador ni `examples/onnx_ops`"),
+        "igual": Rule(0, "igual", "", [], "`graph::Graph` lo importa y ejecuta; lo que falla de cada uno está en [ONNX.md](ONNX.md)"),
+        "falta": Rule(0, "falta", "onnx", [], "el importador no lo tiene"),
         "ambos": Rule(0, "no", "", [], "burn-onnx no lo importa; forja tampoco"),
-        "ventaja": Rule(0, "no", "", [], "burn-onnx no lo importa; forja lo calcula en `examples/onnx_ops`"),
+        "ventaja": Rule(0, "no", "", [], "burn-onnx no lo importa; forja sí"),
     }
     for op, state in operators:
         name = ONNX_NAMES.get(op, op)
-        name = name if name in importer | example else re.sub(r"[123]d$", "", name)
+        name = name if name in known else re.sub(r"[123]d$", "", name)
         if state == "import":
-            rule = "igual" if name in importer else "medias" if name in example else "falta"
+            rule = "igual" if name in known else "falta"
         else:
-            rule = "ventaja" if name in importer | example else "ambos"
+            rule = "ventaja" if name in known else "ambos"
         rules[rule].items.append(op)
     return [r for r in rules.values() if r.items]
 

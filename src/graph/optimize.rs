@@ -7,7 +7,7 @@
 //! - `MatMul` by a constant matrix followed by `Add` of a constant row becomes one `Gemm` with the
 //!   weights transposed, the layout of forja's linear layers.
 
-use super::run::batch_norm_affine;
+use super::ops::batch_norm_affine;
 use super::*;
 
 /// What [`Graph::optimize`] changed.
@@ -87,7 +87,7 @@ impl Graph {
                 "Identity" => true,
                 "Dropout" => n.outputs.len() == 1 || self.uses()[n.outputs[1]] == 0,
                 "Reshape" | "Flatten" | "Squeeze" | "Unsqueeze" => {
-                    self.values[x].shape == self.values[out].shape
+                    self.has_shapes(n) && self.shape(x) == self.shape(out)
                 }
                 _ => false,
             };
@@ -106,11 +106,11 @@ impl Graph {
     /// reads it nowhere else, or `None` if it is not such an operation.
     fn affine(&self, j: usize, x: usize, channels: usize) -> Option<(Vec<f32>, Vec<f32>)> {
         let n = &self.nodes[j];
-        let rank = self.shape(x).len();
+        let rank = self.values[x].shape.as_ref()?.len();
         let per_channel = |v: usize| -> Option<Vec<f32>> {
             let c = self.constant(v)?;
             let s = &c.shape;
-            if c.kind != Kind::Float || s.len() > rank {
+            if c.kind() != Kind::Float || s.len() > rank {
                 return None;
             }
             // A scalar, or `[c, 1, ...]` / `[1, c, 1, ...]` broadcast against `[n, c, ...]`.
@@ -168,6 +168,7 @@ impl Graph {
             let is_conv = n.op == "Conv";
             // Gemm outputs of rank 2 only: there the channel axis is 1, as for convolutions.
             let is_gemm = n.op == "Gemm"
+                && self.has_shapes(n)
                 && n.int("transB", 0) == 1
                 && n.float("alpha", 1.0) == 1.0
                 && n.float("beta", 1.0) == 1.0
@@ -235,7 +236,7 @@ impl Graph {
         let mut count = 0;
         for i in 0..self.nodes.len() {
             let n = &self.nodes[i];
-            if n.op != "MatMul" || !n.attrs.is_empty() {
+            if n.op != "MatMul" || !n.attrs.is_empty() || !self.has_shapes(n) {
                 continue;
             }
             let (Some(x), Some(w)) = (n.input(0), n.input(1)) else {
@@ -244,7 +245,7 @@ impl Graph {
             let Some(wc) = self.constant(w).cloned() else {
                 continue;
             };
-            if wc.shape.len() != 2 || self.shape(x).len() < 2 || wc.kind != Kind::Float {
+            if wc.shape.len() != 2 || self.shape(x).len() < 2 || wc.kind() != Kind::Float {
                 continue;
             }
             let (k, cols) = (wc.shape[0], wc.shape[1]);
@@ -267,7 +268,7 @@ impl Graph {
                     };
                     let c = self.constant(other)?;
                     let row = c.shape.iter().rev().skip(1).all(|&s| s == 1) && c.len() == cols;
-                    (row && c.kind == Kind::Float).then(|| (j, c.floats()))
+                    (row && c.kind() == Kind::Float).then(|| (j, c.floats()))
                 });
             let Some((j, b)) = bias else { continue };
             let wv = wc.floats();
@@ -300,7 +301,7 @@ impl Graph {
         let mut count = 0;
         let uses = self.uses();
         for i in 0..self.nodes.len() {
-            if self.nodes[i].op != "MatMul" {
+            if self.nodes[i].op != "MatMul" || !self.has_shapes(&self.nodes[i]) {
                 continue;
             }
             for (k, attr) in [(0, "transA"), (1, "transB")] {
@@ -341,7 +342,8 @@ impl Graph {
         while i < self.nodes.len() {
             let n = &self.nodes[i];
             let x = n.input(0);
-            if n.op != "BatchNormalization" || n.outputs.len() != 1 || x.is_none() {
+            let split = n.op == "BatchNormalization" && n.outputs.len() == 1;
+            if !split || x.is_none() || !self.has_shapes(n) {
                 i += 1;
                 continue;
             }
@@ -364,7 +366,7 @@ impl Graph {
             let b = self.add_const(format!("{name}.shift"), Const::float(shape, shift));
             let mid = self.add_value(
                 format!("{name}.scaled"),
-                Kind::Float,
+                DType::F32,
                 Some(self.shape(x).to_vec()),
             );
             let node = |op: &str, inputs: Vec<usize>, out: usize| Node {

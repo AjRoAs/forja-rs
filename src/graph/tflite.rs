@@ -1094,7 +1094,7 @@ pub(crate) fn calibrated(g: &Graph) -> Result<()> {
     let made = g.nodes.iter().flat_map(|n| &n.outputs).chain(&g.inputs);
     let missing = made
         .map(|&v| &g.values[v])
-        .find(|v| v.kind == Kind::Float && v.data.is_none() && v.range.is_none());
+        .find(|v| v.kind() == Kind::Float && v.data.is_none() && v.range.is_none());
     missing.map_or(Ok(()), |v| Err(uncalibrated(v)))
 }
 

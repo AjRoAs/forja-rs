@@ -35,9 +35,9 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-backend](#burn-backend) | 47 | 4 | 0 | 0 | 90 | 141 |
 | [feature](#feature) | 18 | 2 | 22 | 0 | 6 | 48 |
-| [onnx](#onnx) | 29 | 71 | 0 | 87 | 27 | 214 |
-| **Elementos** | 709 | 186 | 373 | 126 | 532 | 1926 |
-| **Con métodos, campos y variantes** | 2929 | 875 | 2108 | 265 | 2394 | 8571 |
+| [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
+| **Elementos** | 680 | 115 | 373 | 226 | 532 | 1926 |
+| **Con métodos, campos y variantes** | 2900 | 804 | 2108 | 365 | 2394 | 8571 |
 
 - **Igual:** forja lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja hace lo mismo con otro nombre.
@@ -64,7 +64,6 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | `t_4edf298c` | Ejecución remota y enrutado | 5 | 41 | 1 |
 | `t_88cfe822` | Control del dispositivo, errores y perfilado | 24 | 115 | 35 |
 | `t_ab765b00` | no_std y dispositivos embebidos | 1 | 1 | 0 |
-| `t_194ab5ae` | ONNX: subgrafos y operadores que faltan | 2 | 100 | 0 |
 | `t_c0e0fbd0` | Calcular en 64 bits en CPU | 1 | 0 | 3 |
 
 Los de una tarjeta: `python scripts/burn_parity.py --card ID`.
@@ -93,7 +92,7 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | falta | `Tensor::{cross, dot}` | con el resto de productos de `burn-linalg` | `t_c463a62b` |
 | falta | `Tensor::{all_gather, all_reduce, all_to_all, broadcast, from_shards, into_shards, is_distributed, reduce_scatter, set_distributed, shard_dims, sharding}` | `parallel::DataParallel` promedia gradientes por la CPU y no reparte tensores | `t_bac63bb1` |
 | falta | `Tensor::capture_id` | identifica un tensor en un grafo capturado | `t_90eb5d8d` |
-| falta | `celu`, `hard_shrink`, `log_sigmoid`, `prelu`, `quiet_softmax`, `selu`, `shrink`, `soft_shrink`, `softmin`, `softsign`, `tanhshrink`, `threshold`, `thresholded_relu` | varias están compuestas en `examples/onnx_ops` | `t_5994ee74` |
+| falta | `celu`, `hard_shrink`, `log_sigmoid`, `prelu`, `quiet_softmax`, `selu`, `shrink`, `soft_shrink`, `softmin`, `softsign`, `tanhshrink`, `threshold`, `thresholded_relu` | el importador de ONNX compone varias | `t_5994ee74` |
 | falta | `AttentionCache` | caché por lotes con longitudes distintas en cada fila, y por páginas; `nn::KvCache` tiene una sola longitud | `t_5994ee74` |
 | falta | `adaptive_avg_pool1d`, `adaptive_avg_pool2d`, `adaptive_avg_pool3d` | pooling a un tamaño de salida | `t_5994ee74` |
 | falta | `ctc_loss` | CTC | `t_5651b411` |
@@ -320,7 +319,7 @@ Las capas de forja son `struct` con campos públicos; las opciones que en Burn v
 
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
-| falta | `Celu`, `CeluConfig`, `HardShrink`, `HardShrinkConfig`, `LogSigmoid`, `PRelu`, `PReluConfig`, `RRelu`, `RReluConfig`, `Selu`, `Shrink`, `ShrinkConfig`, `SoftShrink`, `SoftShrinkConfig`, `Softsign`, `Tanhshrink`, `Threshold`, `ThresholdConfig`, `ThresholdedRelu`, `ThresholdedReluConfig` | activaciones; varias están compuestas en `examples/onnx_ops` | `t_5994ee74` |
+| falta | `Celu`, `CeluConfig`, `HardShrink`, `HardShrinkConfig`, `LogSigmoid`, `PRelu`, `PReluConfig`, `RRelu`, `RReluConfig`, `Selu`, `Shrink`, `ShrinkConfig`, `SoftShrink`, `SoftShrinkConfig`, `Softsign`, `Tanhshrink`, `Threshold`, `ThresholdConfig`, `ThresholdedRelu`, `ThresholdedReluConfig` | activaciones; el importador de ONNX compone varias | `t_5994ee74` |
 | falta | `SwiGlu`, `SwiGluConfig` | capa con sus dos `Linear` | `t_5994ee74` |
 | falta | `Activation`, `ActivationConfig`, `Normalization`, `NormalizationConfig` | elegir la activación o la normalización de un modelo por configuración | `t_5994ee74` |
 | falta | `Initializer` | los constructores usan siempre la inicialización uniforme de PyTorch | `t_5994ee74` |
@@ -332,13 +331,13 @@ Las capas de forja son `struct` con campos públicos; las opciones que en Burn v
 | falta | `PositionalEncoding`, `PositionalEncodingConfig`, `generate_sinusoids` | posiciones sinusoidales | `t_5994ee74` |
 | falta | `TransformerEncoderAutoregressiveCache`, `TransformerEncoderLayerAutoregressiveCache` | generar con el bloque paso a paso | `t_5994ee74` |
 | falta | `TransformerDecoder`, `TransformerDecoderAutoregressiveCache`, `TransformerDecoderConfig`, `TransformerDecoderInput`, `TransformerDecoderLayer`, `TransformerDecoderLayerAutoregressiveCache` | decodificador con atención cruzada | `t_5994ee74` |
-| falta | `LpPool1d`, `LpPool1dConfig`, `LpPool2d`, `LpPool2dConfig` | `examples/onnx_ops` lo compone con `avg_pool` | `t_5994ee74` |
+| falta | `LpPool1d`, `LpPool1dConfig`, `LpPool2d`, `LpPool2dConfig` | el importador de ONNX lo compone con `avg_pool` | `t_5994ee74` |
 | falta | `AdaptiveAvgPool1d`, `AdaptiveAvgPool1dConfig`, `AdaptiveAvgPool2d`, `AdaptiveAvgPool2dConfig`, `AdaptiveAvgPool3d`, `AdaptiveAvgPool3dConfig` | pooling a un tamaño de salida | `t_5994ee74` |
-| falta | `PixelShuffle`, `PixelShuffleConfig`, `PixelUnshuffle`, `PixelUnshuffleConfig` | `examples/onnx_ops` lo compone (`DepthToSpace`) | `t_5994ee74` |
+| falta | `PixelShuffle`, `PixelShuffleConfig`, `PixelUnshuffle`, `PixelUnshuffleConfig` | el importador de ONNX lo compone (`DepthToSpace`) | `t_5994ee74` |
 | falta | `CosineSimilarity`, `CosineSimilarityConfig`, `PairwiseDistance`, `PairwiseDistanceConfig` | distancias entre vectores | `t_5994ee74` |
 | falta | `GaussianNoise`, `GaussianNoiseConfig` | ruido al entrenar | `t_5994ee74` |
 | falta | `LayerNormConfig::{bias, with_bias}` | capa sin sesgo | `t_5994ee74` |
-| falta | `LocalResponseNorm`, `LocalResponseNormConfig` | `examples/onnx_ops` lo compone (`LRN`) | `t_5994ee74` |
+| falta | `LocalResponseNorm`, `LocalResponseNormConfig` | el importador de ONNX lo compone (`LRN`) | `t_5994ee74` |
 | a medias | `Softplus`, `SoftplusConfig` | `Tensor::softplus`; faltan `beta` y el umbral | `t_5994ee74` |
 | a medias | `CrossEntropyLoss`, `CrossEntropyLossConfig` | `Tensor::cross_entropy`, media de índices de clase; faltan suavizado, pesos por clase, índice ignorado y probabilidades como objetivo | `t_5651b411` |
 | a medias | `MseLoss` | `Tensor::mse`, siempre la media; faltan las demás reducciones | `t_5651b411` |
@@ -678,8 +677,6 @@ Las features de `burn/Cargo.toml`. En forja: `gpu`, `webgl`, `native` y `npu`, t
 
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
-| falta | `Acos`, `Asin`, `Atan`, `Bernoulli`, `BitShift`, `BitwiseAnd`, `BitwiseNot`, `BitwiseOr`, `BitwiseXor`, `ConvInteger`, `Det`, `DynamicQuantizeLinear`, `If`, `ImageScaler`, `Imputer`, `Loop`, `MatMulInteger`, `Multinomial`, `NonMaxSuppression`, `OneHotEncoder`, `QLinearConv`, `QLinearMatMul`, `RandomNormal`, `RandomNormalLike`, `RandomUniform`, `RandomUniformLike`, `Scaler`, `Scan`, `SVMRegressor` | ni el importador ni `examples/onnx_ops` | `t_194ab5ae` |
-| a medias | `Acosh`, `AffineGrid`, `And`, `Asinh`, `Atanh`, `Attention`, `BlackmanWindow`, `CastLike`, `Celu`, `CenterCropPad`, `Col2Im`, `Compress`, `Cosh`, `CumProd`, `CumSum`, `DeformConv`, `DepthToSpace`, `DequantizeLinear`, `DFT`, `Einsum`, `EyeLike`, `GatherElements`, `GatherND`, `GlobalLpPool`, `GridSample`, `GroupNormalization`, `GRU`, `HammingWindow`, `HannWindow`, `Hardmax`, `IsInf`, `IsNaN`, `LpNormalization`, `LpPool1d`, `LpPool2d`, `LRN`, `LSTM`, `MeanVarianceNormalization`, `MelWeightMatrix`, `Mod`, `NonZero`, `OneHot`, `Or`, `QuantizeLinear`, `RMSNormalization`, `RNN`, `Range`, `ReduceLogSum`, `ReduceLogSumExp`, `Resize`, `ReverseSequence`, `Round`, `Scatter`, `ScatterElements`, `ScatterND`, `Selu`, `Shrink`, `Sign`, `Sinh`, `Softsign`, `SpaceToDepth`, `STFT`, `SwiGLU`, `Swish`, `Tan`, `ThresholdedRelu`, `Tile`, `TopK`, `Trilu`, `Upsample`, `Xor` | el importador no lo tiene; `examples/onnx_ops` lo calcula con las operaciones de forja | `t_194ab5ae` |
-| igual | `Abs`, `Add`, `ArgMax`, `ArgMin`, `AveragePool1d`, `AveragePool2d`, `AveragePool3d`, `BatchNormalization`, `Cast`, `Ceil`, `Clip`, `Concat`, `Constant`, `ConstantOfShape`, `Conv1d`, `Conv2d`, `Conv3d`, `ConvTranspose1d`, `ConvTranspose2d`, `ConvTranspose3d`, `Cos`, `Div`, `Dropout`, `Elu`, `Equal`, `Erf`, `Exp`, `Expand`, `Flatten`, `Floor`, `Gather`, `Gelu`, `Gemm`, `GlobalAveragePool`, `GlobalMaxPool`, `Greater`, `GreaterOrEqual`, `HardSigmoid`, `HardSwish`, `Identity`, `InstanceNormalization`, `LayerNormalization`, `LeakyRelu`, `Less`, `LessOrEqual`, `Linear`, `Log`, `LogSoftmax`, `MatMul`, `Max`, `MaxPool1d`, `MaxPool2d`, `Mean`, `Min`, `Mish`, `Mul`, `Neg`, `Not`, `Pad`, `Pow`, `PRelu`, `Reciprocal`, `ReduceL`, `ReduceMax`, `ReduceMean`, `ReduceMin`, `ReduceProd`, `ReduceSum`, `ReduceSumSquare`, `Relu`, `Reshape`, `Shape`, `Sigmoid`, `Sin`, `Size`, `Slice`, `Softmax`, `Softplus`, `Split`, `Sqrt`, `Squeeze`, `Sub`, `Sum`, `Tanh`, `Transpose`, `Where`, `Unsqueeze` | `graph::Graph` lo importa y ejecuta; algunas opciones poco usadas dan error (ver `src/graph/run.rs`) |  |
-| no aplica | `ConcatFromSequence`, `Im`, `ImageDecoder`, `MaxRoiPool`, `Optional`, `OptionalGetElement`, `OptionalHasElement`, `RegexFullMatch`, `SequenceAt`, `SequenceConstruct`, `SequenceEmpty`, `SequenceErase`, `SequenceInsert`, `SequenceLength`, `SequenceMap`, `SplitToSequence`, `StringConcat`, `StringNormalizer`, `StringSplit`, `TfIdfVectorizer` | burn-onnx no lo importa; forja tampoco |  |
-| no aplica | `MaxUnpool`, `NegativeLogLikelihoodLoss`, `RoiAlign`, `RotaryEmbedding`, `SoftmaxCrossEntropyLoss`, `TensorScatter`, `Unique` | burn-onnx no lo importa; forja lo calcula en `examples/onnx_ops` |  |
+| igual | `Abs`, `Acos`, `Acosh`, `Add`, `AffineGrid`, `And`, `ArgMax`, `ArgMin`, `Asin`, `Asinh`, `Atan`, `Atanh`, `Attention`, `AveragePool1d`, `AveragePool2d`, `AveragePool3d`, `BatchNormalization`, `Bernoulli`, `BitShift`, `BitwiseAnd`, `BitwiseNot`, `BitwiseOr`, `BitwiseXor`, `BlackmanWindow`, `Cast`, `CastLike`, `Ceil`, `Celu`, `CenterCropPad`, `Clip`, `Col2Im`, `Compress`, `Concat`, `Constant`, `ConstantOfShape`, `Conv1d`, `Conv2d`, `Conv3d`, `ConvInteger`, `ConvTranspose1d`, `ConvTranspose2d`, `ConvTranspose3d`, `Cos`, `Cosh`, `CumProd`, `CumSum`, `DeformConv`, `DepthToSpace`, `DequantizeLinear`, `Det`, `DFT`, `Div`, `Dropout`, `DynamicQuantizeLinear`, `Einsum`, `Elu`, `Equal`, `Erf`, `Exp`, `Expand`, `EyeLike`, `Flatten`, `Floor`, `Gather`, `GatherElements`, `GatherND`, `Gelu`, `Gemm`, `GlobalAveragePool`, `GlobalLpPool`, `GlobalMaxPool`, `Greater`, `GreaterOrEqual`, `GridSample`, `GroupNormalization`, `GRU`, `HammingWindow`, `HannWindow`, `Hardmax`, `HardSigmoid`, `HardSwish`, `Identity`, `If`, `ImageScaler`, `Imputer`, `InstanceNormalization`, `IsInf`, `IsNaN`, `LayerNormalization`, `LeakyRelu`, `Less`, `LessOrEqual`, `Linear`, `Log`, `LogSoftmax`, `Loop`, `LpNormalization`, `LpPool1d`, `LpPool2d`, `LRN`, `LSTM`, `MatMul`, `MatMulInteger`, `Max`, `MaxPool1d`, `MaxPool2d`, `Mean`, `MeanVarianceNormalization`, `MelWeightMatrix`, `Min`, `Mish`, `Mod`, `Mul`, `Multinomial`, `Neg`, `NonMaxSuppression`, `NonZero`, `Not`, `OneHot`, `OneHotEncoder`, `Or`, `Pad`, `Pow`, `PRelu`, `QLinearConv`, `QLinearMatMul`, `QuantizeLinear`, `RMSNormalization`, `RNN`, `RandomNormal`, `RandomNormalLike`, `RandomUniform`, `RandomUniformLike`, `Range`, `Reciprocal`, `ReduceL`, `ReduceLogSum`, `ReduceLogSumExp`, `ReduceMax`, `ReduceMean`, `ReduceMin`, `ReduceProd`, `ReduceSum`, `ReduceSumSquare`, `Relu`, `Reshape`, `Resize`, `ReverseSequence`, `Round`, `Scaler`, `Scan`, `Scatter`, `ScatterElements`, `ScatterND`, `Selu`, `Shape`, `Shrink`, `Sigmoid`, `Sign`, `Sin`, `Sinh`, `Size`, `Slice`, `Softmax`, `Softplus`, `Softsign`, `SpaceToDepth`, `Split`, `Sqrt`, `Squeeze`, `STFT`, `Sub`, `Sum`, `SVMRegressor`, `SwiGLU`, `Swish`, `Tan`, `Tanh`, `ThresholdedRelu`, `Tile`, `TopK`, `Transpose`, `Trilu`, `Upsample`, `Where`, `Xor`, `Unsqueeze` | `graph::Graph` lo importa y ejecuta; lo que falla de cada uno está en [ONNX.md](ONNX.md) |  |
+| no aplica | `Im`, `ImageDecoder`, `MaxRoiPool`, `RegexFullMatch`, `StringConcat`, `StringNormalizer`, `StringSplit` | burn-onnx no lo importa; forja tampoco |  |
+| no aplica | `ConcatFromSequence`, `MaxUnpool`, `NegativeLogLikelihoodLoss`, `Optional`, `OptionalGetElement`, `OptionalHasElement`, `RoiAlign`, `RotaryEmbedding`, `SequenceAt`, `SequenceConstruct`, `SequenceEmpty`, `SequenceErase`, `SequenceInsert`, `SequenceLength`, `SequenceMap`, `SoftmaxCrossEntropyLoss`, `SplitToSequence`, `TensorScatter`, `TfIdfVectorizer`, `Unique` | burn-onnx no lo importa; forja sí |  |

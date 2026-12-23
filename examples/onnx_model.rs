@@ -66,9 +66,7 @@ fn main() {
     println!("operators: {:?}", g.op_counts());
     let file = flag("--tflite");
     if file.is_some() || args.iter().any(|a| a == "--calibrate") {
-        let xs = inputs
-            .iter()
-            .map(|c| Tensor::from_vec(c.floats(), &c.shape, &Device::cpu()));
+        let xs = inputs.iter().map(Const::to_tensor);
         g.calibrate(&[xs.collect()]).unwrap();
     }
     if let Some(file) = file {
@@ -91,11 +89,7 @@ fn main() {
         session.host_ops(),
         t.elapsed().as_secs_f64() * 1e3
     );
-    let cpu = Device::cpu();
-    let xs: Vec<Tensor> = inputs
-        .iter()
-        .map(|c| Tensor::from_vec(c.floats(), &c.shape, &cpu))
-        .collect();
+    let xs: Vec<Tensor> = inputs.iter().map(Const::to_tensor).collect();
     let mut times = Vec::new();
     let mut outs = Vec::new();
     for _ in 0..runs.max(1) {
@@ -118,7 +112,14 @@ fn main() {
             .iter()
             .zip(&want_v)
             .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
+            // `f32::max` would skip a NaN.
+            .fold(0f32, |m, e| {
+                if e.is_nan() || m.is_nan() {
+                    f32::NAN
+                } else {
+                    m.max(e)
+                }
+            });
         let scale = want_v.iter().map(|v| v.abs()).fold(0f32, f32::max);
         let argmax = |v: &[f32]| {
             v.iter()

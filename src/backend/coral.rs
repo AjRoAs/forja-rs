@@ -545,7 +545,7 @@ impl Engine for Coral {
     }
 
     fn supports(&self, g: &Graph, n: &Node) -> bool {
-        tflite::supports(g, n) && n.outputs.iter().all(|&o| g.values[o].kind == Kind::Float)
+        tflite::supports(g, n) && n.outputs.iter().all(|&o| g.values[o].kind() == Kind::Float)
     }
 
     fn check(&self, g: &Graph) -> Result<()> {

@@ -2,10 +2,12 @@
 //! onnxruntime's outputs. Devices with a graph engine (QNN, OpenVINO) must run each model as one
 //! compiled program, with no node left to the CPU.
 //!
-//! tests/data/graph_ops.onnx comes from scripts/gen_graph_fixtures.py; tests/data/mnist-12 is
-//! mnist-12 of the ONNX model zoo with its test set.
+//! tests/data/graph_ops.onnx comes from scripts/gen_graph_fixtures.py and graph_control.onnx, with
+//! subgraphs, from scripts/gen_control_fixtures.py; graph_extra.onnx and graph_random.onnx, from
+//! scripts/gen_extra_fixtures.py; tests/data/mnist-12 is mnist-12 of the ONNX
+//! model zoo with its test set.
 
-use forja::graph::{Const, Graph, Report, Session};
+use forja::graph::{Const, Graph, Kind, Report, Session};
 use forja::{Device, Status, Tensor};
 use std::path::Path;
 
@@ -46,7 +48,14 @@ fn error(got: &Tensor, want: &Const) -> f32 {
         .to_vec()
         .iter()
         .zip(&want)
-        .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        // `f32::max` would skip a NaN.
+        .fold(0f32, |m, (a, b)| {
+            if (a - b).is_nan() || m.is_nan() {
+                f32::NAN
+            } else {
+                m.max((a - b).abs())
+            }
+        });
     diff / scale
 }
 
@@ -117,7 +126,8 @@ fn check_model(model: &str, data: &str, one_program: bool) -> Report {
             for (i, (o, w)) in out.iter().zip(&want).enumerate() {
                 let e = error(o, w);
                 let largest = w.floats().iter().fold(0f32, |m, v| m.max(v.abs()));
-                let one_step = (id.starts_with("coral") || id == "tflite") && e * largest <= SOFTMAX_STEP;
+                let one_step =
+                    (id.starts_with("coral") || id == "tflite") && e * largest <= SOFTMAX_STEP;
                 assert!(
                     e < tolerance(&id) || one_step,
                     "{model} {what} output {i} on {id}: relative error {e}"
@@ -170,4 +180,125 @@ fn constants_fold_when_shapes_are_fixed() {
         g.specialize(&[&[2, 3, 16, 16]]).is_err(),
         "a shape the file rules out"
     );
+}
+
+/// `If`, `Loop` and `Scan` that depend on data, sequences and a function of the file.
+#[test]
+fn subgraphs_run_on_every_device() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let graph = Graph::load_onnx(dir.join("graph_control.onnx")).unwrap();
+    let g = graph.specialize(&[&[2, 4]]).unwrap().optimized();
+    for (id, dev) in devices() {
+        let s = Session::new(&g, &dev).unwrap();
+        let mut iterations = Vec::new();
+        for case in ["0", "1", "2"] {
+            let data = dir.join("graph_control").join(case);
+            let x: Vec<Tensor> = tensors(&data, "input")
+                .iter()
+                .map(Const::to_tensor)
+                .collect();
+            let want = tensors(&data, "output");
+            let out = s.run(&x).unwrap();
+            assert_eq!(out.len(), want.len());
+            for (i, (o, w)) in out.iter().zip(&want).enumerate() {
+                assert_eq!(o.shape(), w.shape, "case {case}, output {i} on {id}");
+                assert!(
+                    w.is_empty() || error(o, w) < tolerance(&id),
+                    "case {case}, output {i} on {id}: relative error {}",
+                    error(o, w)
+                );
+            }
+            iterations.push(want[1].len());
+        }
+        iterations.dedup();
+        assert!(iterations.len() > 1, "every case runs the loop as often");
+    }
+}
+
+#[test]
+fn unknown_operators_are_refused_before_running() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let mut g = Graph::load_onnx(dir.join("graph_control.onnx")).unwrap();
+    // After the loop, where nothing is known until it runs.
+    let n = g.nodes.iter_mut().find(|n| n.op == "Concat").unwrap();
+    n.op = "com.example.Concat".into();
+    let e = g.specialize(&[&[2, 4]]).unwrap_err().to_string();
+    assert!(e.contains("com.example.Concat"), "{e}");
+}
+
+/// Classic machine learning, unusual recurrent layers and integer products, one output per case.
+#[test]
+fn operators_that_the_node_tests_leave_out() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let graph = Graph::load_onnx(dir.join("graph_extra.onnx")).unwrap();
+    let g = graph.specialize(&[&[5, 4]]).unwrap().optimized();
+    let x = tensors(&dir.join("graph_extra"), "input");
+    let want = tensors(&dir.join("graph_extra"), "output");
+    for (id, dev) in devices() {
+        let out = Session::new(&g, &dev)
+            .unwrap()
+            .run(&[x[0].to_tensor()])
+            .unwrap();
+        assert_eq!(out.len(), want.len());
+        let mut wrong = Vec::new();
+        for ((o, w), &v) in out.iter().zip(&want).zip(&g.outputs) {
+            // Integers are exact.
+            let most = if w.kind() == Kind::Float {
+                tolerance(&id)
+            } else {
+                0.0
+            };
+            let name = &g.values[v].name;
+            if o.shape() != w.shape {
+                wrong.push(format!("{name}: shape {:?}, want {:?}", o.shape(), w.shape));
+            } else if error(o, w) > most || error(o, w).is_nan() {
+                wrong.push(format!("{name}: relative error {}", error(o, w)));
+            }
+        }
+        assert!(wrong.is_empty(), "on {id}: {wrong:#?}");
+    }
+}
+
+#[test]
+fn random_operators_follow_their_distribution() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    const N: usize = 20000;
+    let graph = Graph::load_onnx(dir.join("graph_random.onnx")).unwrap();
+    let g = graph.specialize(&[&[N]]).unwrap().optimized();
+    for (id, dev) in devices() {
+        let s = Session::new(&g, &dev).unwrap();
+        let x = [Tensor::full(0.3, &[N], &Device::cpu())];
+        let run = || -> Vec<Vec<f32>> { s.run(&x).unwrap().iter().map(Tensor::to_vec).collect() };
+        let (a, b) = (run(), run());
+        let mean = |v: &[f32]| v.iter().map(|&x| f64::from(x)).sum::<f64>() / v.len() as f64;
+        let deviation = |v: &[f32]| {
+            let m = mean(v);
+            (v.iter().map(|&x| (f64::from(x) - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+        };
+        // Mean and deviation of each output; the bounds are over 5 standard errors.
+        let expected = [
+            ("normal", 3.0, 2.0),
+            ("normal like", -1.0, 0.5),
+            ("uniform", 4.0, 4.0 / 12f64.sqrt()),
+            ("uniform like", -0.5, 1.0 / 12f64.sqrt()),
+            ("bernoulli", 0.3, 0.21f64.sqrt()),
+            ("multinomial", 1.6, 0.44f64.sqrt()),
+        ];
+        for (i, (name, m, d)) in expected.into_iter().enumerate() {
+            assert_eq!(a[i].len(), N);
+            assert!(
+                (mean(&a[i]) - m).abs() < 0.04 * d,
+                "{name} on {id}: mean {}",
+                mean(&a[i])
+            );
+            assert!(
+                (deviation(&a[i]) - d).abs() < 0.04 * d,
+                "{name} on {id}: {}",
+                deviation(&a[i])
+            );
+            assert_ne!(a[i], b[i], "{name} on {id} repeats itself");
+        }
+        assert!(a[2].iter().all(|v| (2.0..6.0).contains(v)));
+        assert_eq!(a[6], b[6], "a seed gives the same values");
+    }
 }
