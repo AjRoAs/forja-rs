@@ -22,6 +22,10 @@ pub trait MatMulEngine: Send + Sync {
     ) -> Option<Result<()>> {
         None
     }
+    /// The engine compiling whole graphs, for runtimes that take them.
+    fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
+        None
+    }
 }
 
 /// Entry condition for engines that compile a graph per shape. An estimate: these devices have
@@ -152,5 +156,8 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     }
     fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
         Cpu.lstm_cell(gates, c, peephole, batch, hidden)
+    }
+    fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
+        self.0.graph_engine()
     }
 }

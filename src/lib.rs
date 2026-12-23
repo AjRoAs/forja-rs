@@ -9,6 +9,7 @@
 pub mod backend;
 mod device;
 mod dtype;
+pub mod graph;
 pub mod io;
 pub mod nn;
 pub mod optim;

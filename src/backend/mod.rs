@@ -362,6 +362,11 @@ pub trait Backend: Send + Sync {
     fn custom(&self, _k: &Kernel, _inputs: &[&Buf], _params: &[u32], _out_words: usize) -> Option<Buf> {
         None
     }
+    /// The runtime that compiles whole graphs for this device, used by
+    /// [`crate::graph::Session`]. `None`: graphs run node by node.
+    fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
+        None
+    }
 }
 
 /// Drops unit axes and merges axes that are contiguous in every stride set.

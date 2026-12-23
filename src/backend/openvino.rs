@@ -301,6 +301,9 @@ impl MatMulEngine for OpenVino {
     fn accepts(&self, d: &MatMul) -> bool {
         large_product(d)
     }
+    fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
+        Some(self)
+    }
     fn product(&self, a: &[f32], b: &[f32], d: MatMul, out: &mut [f32]) -> Result<()> {
         let mut models = self.models.lock().unwrap();
         let key = (d.m, d.k, d.n, d.ta, d.tb);
@@ -330,3 +333,5 @@ impl MatMulEngine for OpenVino {
         }
     }
 }
+
+mod graph;

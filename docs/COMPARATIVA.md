@@ -20,9 +20,9 @@ Diciembre de 2026: PyTorch 2.16.0 y Burn 0.22.1. forja es mucho más pequeña qu
 | Navegador (WebGPU) | ✅ Chrome y Firefox en Linux; algunas operaciones, solo en CPU | 🟡 experimental, con ExecuTorch | ✅ |
 | Navegador (WebGL 2) | ✅ inferencia; probado en Linux | No comprobado | No comprobado |
 | NPU AMD | ✅ solo productos de matrices | ❌ | ❌ |
-| NPU Intel | 🟡 sin probar | 🟡 solo inferencia, con ExecuTorch | ❌ |
+| NPU Intel | 🟡 sin probar; modelos ONNX enteros con OpenVINO | 🟡 solo inferencia, con ExecuTorch | ❌ |
 | NPU Apple | 🟡 nunca ejecutado | 🟡 solo inferencia, con ExecuTorch | ❌ |
-| NPU Qualcomm | 🟡 solo en emulador | 🟡 solo inferencia, con ExecuTorch | ❌ |
+| NPU Qualcomm | 🟡 solo en emulador; modelos ONNX enteros | 🟡 solo inferencia, con ExecuTorch | ❌ |
 | Compila sin SDK ni C++ | ✅ | ❌ | 🟡 según el backend |
 
 ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados. ❌ significa que no aparece en la documentación oficial; puede haber extensiones de terceros.
@@ -35,14 +35,14 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Segundas derivadas | ❌ | ✅ | No comprobado |
 | Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32` | ✅ | ✅ |
 | Cuantización | 🟡 pesos en 15 formatos de GGUF (todos menos los IQ de rejilla), solo inferencia | ✅ | ✅ |
-| Compilación o fusión de operaciones | ❌ | ✅ | ✅ |
+| Compilación o fusión de operaciones | 🟡 grafos ONNX: plegado de constantes y de normalizaciones, `MatMul`+`Add` y traspuestas fusionadas; compilados enteros por QNN y OpenVINO | ✅ | ✅ |
 | Varias GPU | 🟡 paralelismo de datos, también entre GPU de distinto tipo; el intercambio pasa por la CPU y el modelo no se reparte | ✅ | ✅ |
 | Reanudar un entrenamiento | ✅ modelo, optimizador y generador en un archivo; reanudado da los mismos pesos, bit a bit | ✅ | ✅ |
 | Recorte de gradientes | ✅ por norma y por valor | ✅ | ✅ |
 | Planificadores de la tasa de aprendizaje | 🟡 5: escalones, exponencial, coseno, lineal y en secuencia; ❌ `ReduceLROnPlateau`, `OneCycleLR` | ✅ | ✅ |
 | Recalcular activaciones (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
 | LoRA | ✅ en `Linear`, también sobre pesos cuantizados (QLoRA) | ✅ con PEFT | No comprobado |
-| Importar ONNX | 🟡 ejecuta los tests de operadores; sin lector de modelos | ❌ solo exporta | ✅ |
+| Importar ONNX | 🟡 modelos enteros en cualquier dispositivo, con 77 operadores; sin subgrafos, y los tipos de 64 bits calculan en 32 | ❌ solo exporta | ✅ |
 | safetensors | ✅ | ✅ con su librería | ✅ |
 | Cargar `.pt` | ❌ | ✅ | ✅ |
 | Carga de datos y métricas | ❌ | ✅ | ✅ |
@@ -185,6 +185,20 @@ La diferencia es relativa al logit mayor. La CPU nativa coincide con timm (PyTor
 | Web3D Survey, midiendo si funciona de verdad | 82,8 % | 97,6 % |
 
 Entre el 10 y el 17 % de los navegadores no tiene WebGPU, y la mayoría sí tiene WebGL 2: en Web3D Survey, unos 15 de esos 17 puntos. Por sistema, según Web3D Survey, WebGPU falta sobre todo en Linux (funciona en el 18 %) y Android (75 %). Parte de ese WebGL va por software: el 5,1 % de todos los navegadores avisa de rendimiento reducido.
+
+### Modelos ONNX enteros, contra onnxruntime
+
+Mediana de 20 ejecuciones con una imagen, en milisegundos; mejor de dos rondas alternadas, con la máquina cargada (carga media de 22 a 40), así que son aproximados. `forja → OpenVINO` es `forja::graph` compilando el modelo entero con el plugin de CPU de OpenVINO 2026 en `f32`.
+
+| Modelo | forja CPU | forja → OpenVINO | onnxruntime CPU | OpenVINO directo |
+|---|---|---|---|---|
+| mnist-12 | 0,09 | 0,06 | **0,05** | 0,09 |
+| squeezenet1.1 | 14,5 | 2,2 | 5,1 | **1,6** |
+| resnet18-v1 | 28 | 9,5 | 14 | **9,0** |
+| mobilenetv2-12 | 43 | 2,0 | 3,9 | **1,9** |
+
+- **Pasar el grafo entero a OpenVINO no cuesta casi nada:** forja queda a menos de un 40 % de OpenVINO directo, y por delante de onnxruntime.
+- **El intérprete de forja en CPU pierde** de 2 a 11 veces frente a onnxruntime. Va nodo a nodo y no fusiona activaciones con la convolución.
 
 ### Pesos cuantizados, contra ggml
 

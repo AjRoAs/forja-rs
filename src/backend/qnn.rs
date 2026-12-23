@@ -181,35 +181,11 @@ impl Qnn {
             tensor(c"c", QNN_TENSOR_TYPE_APP_READ, dims[2].as_mut_ptr()),
         ];
         let name = CString::new(format!("matmul_{m}_{k}_{n}")).unwrap();
-        // The HTP computes float graphs in fp16.
-        let mut precision = QnnHtpGraph_CustomConfig_t {
-            option: QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION,
-            __bindgen_anon_1: QnnHtpGraph_CustomConfig_t__bindgen_ty_1 {
-                precision: QNN_PRECISION_FLOAT16,
-            },
-        };
-        let custom = QnnGraph_Config_t__bindgen_ty_1 {
-            customConfig: (&raw mut precision).cast(),
-        };
-        let config = QnnGraph_Config_t {
-            option: QNN_GRAPH_CONFIG_OPTION_CUSTOM,
-            __bindgen_anon_1: custom,
-        };
-        let mut configs = [&raw const config, std::ptr::null()];
-        let configs = if self.htp {
-            configs.as_mut_ptr()
-        } else {
-            std::ptr::null_mut()
-        };
         let null = std::ptr::null_mut;
-        let mut handle = null();
+        let handle = self.create_graph(context, &name)?;
         // SAFETY: every pointer refers to a local that outlives the call using it; QNN copies names
         // and dimensions into the graph.
         unsafe {
-            call!(
-                self.f,
-                graphCreate(context, name.as_ptr(), configs, &mut handle)
-            )?;
             for t in &mut tensors {
                 call!(self.f, tensorCreateGraphTensor(handle, t))?;
             }
@@ -238,6 +214,39 @@ impl Qnn {
             tensors,
             _dims: dims,
         })
+    }
+
+    /// An empty graph in `context`; on the HTP, computing floats in fp16 as the chip does.
+    fn create_graph(&self, context: Qnn_ContextHandle_t, name: &CStr) -> Result<Qnn_GraphHandle_t> {
+        // The HTP computes float graphs in fp16.
+        let mut precision = QnnHtpGraph_CustomConfig_t {
+            option: QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION,
+            __bindgen_anon_1: QnnHtpGraph_CustomConfig_t__bindgen_ty_1 {
+                precision: QNN_PRECISION_FLOAT16,
+            },
+        };
+        let custom = QnnGraph_Config_t__bindgen_ty_1 {
+            customConfig: (&raw mut precision).cast(),
+        };
+        let config = QnnGraph_Config_t {
+            option: QNN_GRAPH_CONFIG_OPTION_CUSTOM,
+            __bindgen_anon_1: custom,
+        };
+        let mut configs = [&raw const config, std::ptr::null()];
+        let configs = if self.htp {
+            configs.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: the configuration and the name outlive the call.
+        unsafe {
+            call!(
+                self.f,
+                graphCreate(context, name.as_ptr(), configs, &mut handle)
+            )?;
+        }
+        Ok(handle)
     }
 
     /// Product of matrices that are not transposed.
@@ -270,6 +279,9 @@ impl MatMulEngine for Qnn {
     fn accepts(&self, d: &MatMul) -> bool {
         large_product(d)
     }
+    fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
+        Some(self)
+    }
     fn product(&self, a: &[f32], b: &[f32], d: MatMul, out: &mut [f32]) -> Result<()> {
         let MatMul { m, k, n, .. } = d;
         // A transposed input would hit the limit of `MAX_FIRST` too, whichever side it is on.
@@ -295,3 +307,6 @@ fn transposed(x: &[f32], width: usize) -> Cow<'static, [f32]> {
         });
     out.into()
 }
+
+// After `call!`, which it uses.
+mod graph;

@@ -29,9 +29,9 @@ opt.step(&loss.backward());
 | GPU AMD por HIP (ROCm) | `hip:N` | Probado en una Radeon integrada |
 | GPU por OpenCL | `opencl:N` | Probado en NVIDIA |
 | NPU AMD XDNA 2 (Linux) | `xdna` | Probado, solo productos de matrices |
-| NPU y GPU Intel | `openvino:NPU`, `openvino:GPU` | Sin probar en Intel, solo productos de matrices |
+| NPU y GPU Intel | `openvino:NPU`, `openvino:GPU` | Sin probar en Intel; productos de matrices y modelos ONNX enteros |
 | NPU Apple | `coreml` | Nunca ejecutado, solo productos de matrices |
-| NPU Qualcomm | `qnn` | Probado solo en emulador, solo productos de matrices |
+| NPU Qualcomm | `qnn` | Probado solo en emulador; productos de matrices y modelos ONNX enteros |
 
 `cargo run --example devices` lista lo que hay en tu máquina. Detalles y requisitos en [docs/BACKENDS.md](docs/BACKENDS.md).
 
@@ -44,6 +44,7 @@ opt.step(&loss.backward());
 - **Capas:** `Linear`, `Conv2d`, `LayerNorm`, `Embedding`, `SelfAttention`, `TransformerBlock`, dropout y max-pooling.
 - **Optimizadores:** `Sgd` con momento y `AdamW`, con recorte de gradientes (`clip_grad_norm`, `clip_grad_value`) y planificadores (`Schedule`: escalones, exponencial, coseno, lineal, calentamiento + coseno), con las fórmulas de PyTorch.
 - **Entrenar a escala:** `io::save_checkpoint` y `io::load_checkpoint` guardan modelo, optimizador y lo que pida el bucle (paso, `Rng::state`): el entrenamiento reanudado da los mismos pesos, bit a bit. `Tensor::checkpoint` recalcula activaciones en vez de guardarlas. `linear.add_lora(rango, alpha, rng)` añade un adaptador LoRA como el de PEFT, también sobre pesos cuantizados, y `merge_lora` lo funde. `parallel::DataParallel` entrena en varios dispositivos a la vez, aunque sean de distinto tipo.
+- **Modelos ONNX:** `forja::graph` los lee sin dependencias, pliega constantes y normalizaciones, y los ejecuta en cualquier dispositivo. En las NPU de Qualcomm (QNN) e Intel (OpenVINO) el modelo se compila entero, sin volver a la CPU entre operaciones. Ejemplo: `cargo run --release --example onnx_model -- model.onnx --device qnn`.
 - **Pesos:** safetensors, con nombres y formas de PyTorch para las capas básicas. Cada tensor conserva su tipo. El formato no admite los bloques GGUF ni los enteros de 2 y 4 bits. `F4E2M1` requiere un número par de elementos.
 
 ## Límites

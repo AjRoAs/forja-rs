@@ -109,12 +109,36 @@ FORJA_TEST_DEVICES=webgl cargo test --release --target wasm32-unknown-unknown \
 
 ## Cómo funcionan las NPU
 
-- Solo aceleran **productos de matrices grandes**. El resto se calcula en la CPU, así que un modelo pequeño no gana nada: `mnist` tarda lo mismo con `xdna` que con `cpu`.
+- Con tensores sueltos solo aceleran **productos de matrices grandes**. El resto se calcula en la CPU, así que un modelo pequeño no gana nada: `mnist` tarda lo mismo con `xdna` que con `cpu`. Un modelo ONNX entero sí va de una vez a QNN y OpenVINO: ver [Modelos enteros](#modelos-enteros-en-la-npu).
 - **Pierden precisión.** La de AMD redondea las entradas a bf16 (error relativo de 2,3e-3). La de Qualcomm calcula en fp16; el emulador, en f32. En las de Intel y Apple depende de su runtime.
 - La de AMD recibe los pesos `bf16` sin convertirlos. En el resto, y con los demás tipos, se pasan antes a `f32`.
 - `Device::best()` nunca elige una NPU por eso mismo.
 - OpenVINO, Core ML y QNN compilan un grafo por cada forma de matriz: la primera vez es lenta. El tamaño mínimo para usarlas es una estimación, sin medir.
 - Core ML decide por su cuenta si usa el Neural Engine o la CPU. Para saberlo hace falta Instruments, de Xcode.
+
+### Modelos enteros en la NPU
+
+`forja::graph` lee un modelo ONNX, fija la forma de las entradas, calcula en la CPU todo lo que solo depende de constantes, simplifica el grafo y lo ejecuta. En QNN y OpenVINO, que compilan grafos, cada tramo de nodos que el runtime admite se compila en **un solo programa**: los valores intermedios no vuelven a la CPU entre operaciones. Lo que no admite se ejecuta con las operaciones de forja.
+
+```rust
+let g = Graph::load_onnx("model.onnx")?.specialize(&[&[1, 3, 224, 224]])?.optimized();
+let s = Session::new(&g, &Device::open("qnn")?)?; // s.programs(), s.host_nodes()
+let y = s.run(&[x])?;
+```
+
+| Modelo (model zoo de ONNX) | Nodos (tras optimizar) | QNN, emulador HTP | OpenVINO, plugin de CPU | Error máximo frente a la referencia |
+|---|---|---|---|---|
+| mnist-12 | 12 (8) | 1 programa | 1 programa | 2,7e-5 |
+| squeezenet1.1-7 | 66 (65) | 1 programa | 1 programa | 2,1e-5 |
+| resnet18-v1-7 | 69 (49) | 1 programa | 1 programa | 1,2e-5 |
+| mobilenetv2-12 | 105 (100) | 1 programa | 1 programa | 1,3e-5 |
+
+- **Operaciones que se compilan:** `Conv` (también por grupos y en profundidad), `Gemm`, `MatMul`, `MaxPool`, `AveragePool`, `GlobalAveragePool`, `ReduceMean`, `Relu`, `Clip`, `Sigmoid`, `Tanh`, `HardSwish`, `Gelu`, `Exp`, `Log`, `Sqrt`, `Abs`, `Neg`, las aritméticas con broadcasting, `Max`, `Min`, `Concat`, `Reshape` y parientes, `Transpose`, `Softmax` en el último eje y `LayerNormalization`. OpenVINO además `Erf` y convoluciones y pooling 1D y 3D, sin probar.
+- **En CPU y GPU** el grafo va nodo a nodo con las operaciones de forja. Los 4 modelos coinciden con la referencia (error ≤ 3e-5) en `cpu`, `gpu:0` (Vulkan), `cuda:0` y en el resto de dispositivos de `tests/graph.rs`.
+- **QNN trabaja en NHWC.** Cada imagen se guarda en la disposición en que se produce y se traspone solo donde un consumidor necesita la otra.
+- **El emulador de QNN** rellena con ceros los bordes de `MaxPool`: forja añade el relleno aparte con el menor `f32`. Tampoco tiene `Gelu` ni `Erf` en coma flotante: forja los compone (`erf` con el polinomio 7.1.26 de Abramowitz y Stegun, error < 1,5e-7). Y rechaza al finalizar algunos grafos que admite por partes (un producto de dos activaciones que salen de `Exp` o `Sqrt`); entonces forja parte el tramo en mitades hasta que compilan. `FORJA_GRAPH_LOG=1` muestra los rechazos.
+- **OpenVINO en CPU** calcula en `bf16` si el procesador lo tiene (Zen 5 sí): error de 0,2 en resnet18. forja le pide `f32`. En NPU y GPU usa su precisión por defecto.
+- **Sin probar en hardware:** QNN solo en el emulador x86 (calcula en `f32`; el chip, en `fp16`) y OpenVINO solo con su plugin de CPU. La NPU de AMD sigue haciendo solo productos: para grafos enteros hacen falta programas del AI Engine para cada operación.
 
 ### AMD XDNA 2
 
@@ -146,6 +170,8 @@ Las operaciones nuevas del trait `Backend` son variantes de `Unary` (`Sin`, `Cos
 | `tests/data/ggml.safetensors` | `python scripts/gen_ggml_fixtures.py DIR`, con las bibliotecas de llama.cpp en `DIR` |
 | `tests/data/torch.safetensors` | `python scripts/gen_fixtures.py`, con PyTorch |
 | `tests/data/torch_ops.safetensors` | `python scripts/gen_ops_fixtures.py`, con PyTorch |
+| `tests/data/graph_ops.onnx` y `graph_ops/` | `python scripts/gen_graph_fixtures.py`, con `onnx` y `onnxruntime` |
+| `tests/data/mnist-12/` | Copiado de `mnist-12` del [model zoo de ONNX](https://github.com/onnx/models), con su `test_data_set_0` |
 | `docs/ONNX.md` | `python scripts/onnx_node_tests.py DIR` (con `onnx`) y `cargo run --release --example onnx_ops -- DIR --report docs/ONNX.md` |
 
 Un test falla si `kernels.c` cambia y el PTX no.
@@ -161,3 +187,5 @@ PyTorch 2.16 en CPU satura E4M3FN y usa `0x7f` para NaN positivo en E5M2, mientr
 - La secuencia de comandos de `xdna.rs` sigue el módulo `direct` de taconite 0.1.1 (Apache-2.0).
 - Los cuantizadores de `src/quant.rs` siguen los de referencia de ggml (MIT).
 - `assets/npu` se compila a partir de un diseño de mlir-aie (Apache-2.0 con excepción LLVM).
+- `tests/data/mnist-12` es el modelo `mnist-12` del model zoo de ONNX (Apache-2.0).
+- Las disposiciones de pesos y parámetros de las operaciones de QNN siguen el proveedor de QNN de onnxruntime (MIT).
