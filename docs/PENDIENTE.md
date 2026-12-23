@@ -73,6 +73,13 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.
    - **Imprimir un tensor** no muestra sus valores.
 
+## Carga de pesos: lo que no se lee
+
+- `.pt`: archivos big-endian, pickles sueltos sin tensores, tensores dispersos, cuantizados o complejos, módulos enteros (`torch.save(model)`) y TorchScript. Se rechazan con un error.
+- `.pt`: un global que no sea de tensores (un `argparse.Namespace` guardado con los pesos, por ejemplo) hace fallar el archivo entero, como con `weights_only=True`.
+- `.bpk`: los tipos cuantizados de Burn. Al escribir, los tipos que Burn no tiene (8 bits en coma flotante, 4 y 2 bits, GGUF) son un error.
+- `.pt`: forja no escribe el formato de PyTorch.
+
 ## Sin explicar
 
 - **XDNA:** qué ensucia la primera línea de caché de los resultados. El fallo está corregido, la causa no se conoce.

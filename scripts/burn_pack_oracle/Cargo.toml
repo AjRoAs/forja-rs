@@ -1,0 +1,12 @@
+[package]
+name = "burn_pack_oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace: forja does not depend on Burn.
+[workspace]
+
+[dependencies]
+burn-pack = { git = "https://github.com/tracel-ai/burn", rev = "aa816f6" }
+burn-std = { git = "https://github.com/tracel-ai/burn", rev = "aa816f6" }

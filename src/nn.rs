@@ -33,6 +33,12 @@ impl Param {
         assert_eq!(cur.shape(), t.shape(), "parameter shape changed");
         *cur = trainable(&t.detach().to_dtype(cur.dtype()));
     }
+    /// Changes the value and takes its type.
+    pub(crate) fn replace(&self, t: &Tensor) {
+        let mut cur = self.0.write().unwrap();
+        assert_eq!(cur.shape(), t.shape(), "parameter shape changed");
+        *cur = trainable(&t.detach());
+    }
     /// Changes the type, for example to quantize the weight of a [`Linear`] or [`Embedding`].
     pub fn convert(&self, dtype: DType) {
         let mut cur = self.0.write().unwrap();

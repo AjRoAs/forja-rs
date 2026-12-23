@@ -48,7 +48,9 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Importar ONNX | 🟡 modelos enteros en cualquier dispositivo, con 77 operadores; sin subgrafos, y los tipos de 64 bits calculan en 32 | ❌ solo exporta | ✅ |
 | safetensors | ✅ | ✅ con su librería | ✅ |
 | GGUF | ✅ lee y escribe | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |
-| Cargar `.pt` | ❌ | ✅ | ✅ |
+| Cargar `.pt` | ✅ zip, *legacy* y TAR, sin ejecutar código; tensores leídos cuando se piden | ✅ | ✅ |
+| Renombrar, filtrar y cargar en parte | ✅ `io::Remap`, con expresiones regulares | 🟡 a mano o con `strict=False` | ✅ `burn-store` |
+| Formato de Burn (`.bpk`) | ✅ lee y escribe | ❌ | ✅ |
 | Carga de datos y métricas | ❌ | ✅ | ✅ |
 | Bucle de entrenamiento con panel | ❌ | 🟡 con otras bibliotecas | ✅ |
 | Álgebra lineal (LU, QR, SVD, Cholesky) | ❌ | ✅ | ✅ |

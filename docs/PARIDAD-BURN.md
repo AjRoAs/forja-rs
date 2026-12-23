@@ -11,12 +11,12 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn](#burn) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-tensor](#burn-tensor) | 59 | 25 | 39 | 15 | 38 | 176 |
 | [burn-std](#burn-std) | 17 | 21 | 16 | 1 | 42 | 97 |
-| [burn-core](#burn-core) | 51 | 6 | 3 | 0 | 12 | 72 |
+| [burn-core](#burn-core) | 49 | 4 | 7 | 0 | 12 | 72 |
 | [burn-nn](#burn-nn) | 97 | 36 | 61 | 10 | 3 | 207 |
 | [burn-optim](#burn-optim) | 59 | 13 | 19 | 0 | 21 | 112 |
 | [burn-train](#burn-train) | 224 | 8 | 0 | 0 | 0 | 232 |
 | [burn-dataset](#burn-dataset) | 51 | 2 | 0 | 0 | 0 | 53 |
-| [burn-store](#burn-store) | 20 | 3 | 5 | 0 | 10 | 38 |
+| [burn-store](#burn-store) | 0 | 0 | 28 | 0 | 10 | 38 |
 | [burn-vision](#burn-vision) | 28 | 1 | 0 | 0 | 8 | 37 |
 | [burn-signal](#burn-signal) | 1 | 6 | 0 | 3 | 2 | 12 |
 | [burn-linalg](#burn-linalg) | 27 | 1 | 0 | 0 | 1 | 29 |
@@ -28,16 +28,16 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-capture](#burn-capture) | 11 | 0 | 0 | 0 | 0 | 11 |
 | [burn-ir](#burn-ir) | 0 | 15 | 0 | 0 | 131 | 146 |
 | [burn-instrument](#burn-instrument) | 36 | 0 | 0 | 0 | 0 | 36 |
-| [burn-pack](#burn-pack) | 20 | 0 | 0 | 0 | 2 | 22 |
-| [pytorch-reader](#pytorch-reader) | 13 | 0 | 0 | 0 | 6 | 19 |
+| [burn-pack](#burn-pack) | 0 | 0 | 8 | 0 | 14 | 22 |
+| [pytorch-reader](#pytorch-reader) | 0 | 0 | 8 | 2 | 9 | 19 |
 | [burn-dispatch](#burn-dispatch) | 0 | 0 | 0 | 0 | 28 | 28 |
 | [burn-autodiff](#burn-autodiff) | 0 | 0 | 9 | 0 | 21 | 30 |
 | [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-backend](#burn-backend) | 47 | 4 | 0 | 0 | 90 | 141 |
-| [feature](#feature) | 24 | 4 | 15 | 0 | 5 | 48 |
+| [feature](#feature) | 23 | 3 | 17 | 0 | 5 | 48 |
 | [onnx](#onnx) | 29 | 71 | 0 | 87 | 27 | 214 |
-| **Elementos** | 913 | 216 | 167 | 116 | 514 | 1926 |
-| **Con métodos, campos y variantes** | 4059 | 1031 | 971 | 232 | 2278 | 8571 |
+| **Elementos** | 857 | 210 | 212 | 118 | 529 | 1926 |
+| **Con métodos, campos y variantes** | 3691 | 990 | 1276 | 234 | 2380 | 8571 |
 
 - **Igual:** forja lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja hace lo mismo con otro nombre.
@@ -55,7 +55,6 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | `t_5994ee74` | Capas, activaciones e inicializadores | 44 | 137 | 61 |
 | `t_5651b411` | Funciones de pérdida | 7 | 37 | 0 |
 | `t_577d5344` | Optimizadores, planificadores y precisión mixta | 12 | 72 | 5 |
-| `t_c1d2354f` | Leer .pt y utilidades de carga de pesos | 16 | 62 | 8 |
 | `t_b0b56e00` | Datasets y carga de datos | 5 | 70 | 0 |
 | `t_96302893` | Bucle de entrenamiento, checkpoints y panel | 5 | 122 | 0 |
 | `t_8b1fdcbb` | Métricas | 3 | 76 | 0 |
@@ -271,7 +270,6 @@ Módulos, parámetros, registros y carga de datos.
 
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
-| falta | `Module::into_record_group` | guardar solo un grupo de parámetros | `t_c1d2354f` |
 | falta | `Module::{collect_devices, devices, fork, num_params, to_device}` | hoy se crea el modelo en cada dispositivo y se copian los pesos | `t_5994ee74` |
 | falta | `Module::{freeze, freeze_group, no_grad, set_require_grad, set_require_grad_group, unfreeze, unfreeze_group}` | hoy se entrena un subconjunto de `params`, pero los demás siguen calculando su gradiente | `t_5994ee74` |
 | falta | `Module::apply_reparameterization` | sustituir un peso por una función de otros | `t_5994ee74` |
@@ -281,9 +279,7 @@ Módulos, parámetros, registros y carga de datos.
 | falta | `Config`, `ConfigError`, `config_to_json` | guardar y leer la configuración de un modelo en JSON. Decidir junto con el `derive` de módulos | `t_5994ee74` |
 | falta | `Param::set_require_grad` | congelar un parámetro | `t_5994ee74` |
 | falta | `Param::reparameterization` | sustituir un peso por una función de otros | `t_5994ee74` |
-| falta | `ParamMapper`, `Param::{load_mapper, save_mapper, transform_for_load, transform_for_save}` | cambiar un peso al cargarlo o guardarlo | `t_c1d2354f` |
 | falta | `ParamGroup`, `ParamGroupError` | grupos de parámetros por nombre o expresión regular; también para congelar, cuantizar y LoRA | `t_577d5344` |
-| falta | `DTypePolicy` | quedarse con el tipo del archivo en vez del del modelo | `t_c1d2354f` |
 | falta | `DataLoader`, `DataLoaderIterator`, `Progress`, `BatchDataLoader`, `Batcher`, `DataLoaderBuilder`, `Message`, `MultiThreadDataLoader`, `split_dataloader`, `BatchStrategy`, `FixBatchStrategy` | `examples/mnist` hace los lotes a mano | `t_b0b56e00` |
 | falta | `HiddenSignal`, `InputSignal`, `LayerParallelism`, `LayerSequence`, `OutputSignal`, `DistributedLayer`, `DistributedLayeredModel`, `HeldStage`, `StagedLayers`, `InputPart`, `MiddlePart`, `OutputPart`, `PipelineParts`, `InferencePipeline`, `DeviceMemory`, `LayerMemory`, `LayerPlacement`, `LayerStage`, `OutputMemory`, `PipelineSchedule`, `PipelineShape`, `StagePass`, `AutodiffSignal` | modelo repartido por capas entre dispositivos | `t_bac63bb1` |
 | a medias | `Module::{train, valid}` | `BatchNorm::training` capa a capa; falta cambiar todo el modelo de una vez | `t_5994ee74` |
@@ -291,16 +287,19 @@ Módulos, parámetros, registros y carga de datos.
 | a medias | `Module::{apply_lora, apply_qlora}` | `Linear::add_lora`, capa a capa y también sobre pesos cuantizados; falta aplicarlo por grupo de nombres, y en `Embedding` y convoluciones | `t_5994ee74` |
 | a medias | `Lora`, `QLora`, `LoraAdapter` | `nn::Lora`; faltan tipo propio, desviación inicial y elegir capas por nombre | `t_5994ee74` |
 | a medias | `Quantizer` | `Param::quantize`; falta un esquema general para el modelo entero | `t_d980e06e` |
-| a medias | `ModuleRecord`, `RecordError` | `io::save_params`, `io::load_params`, `io::load_params_from_bytes`; falta aceptar que falten o sobren claves | `t_c1d2354f` |
 | equivalente | `Module` | `nn::Module`: se implementa a mano con `forward` y `params`, sin `derive` |  |
 | equivalente | `Module::{map, visit}` | `Module::params` y `Param::set` |  |
 | equivalente | `Module::{into_record, load_file, load_record, save_file, try_load_file, try_load_record}` | `io::save_params`, `io::load_params` |  |
+| equivalente | `Module::into_record_group` | `io::Remap::include` sobre `Module::params`, y `io::Remap::apply` antes de guardar |  |
 | equivalente | `Param` | `nn::Param` |  |
 | equivalente | `Param::{base, consume, from_bool, from_data, from_tensor, initialized, into_value, val}` | `Param::new`, `Param::get` |  |
 | equivalente | `Param::{map, with_value}` | `Param::set` |  |
 | equivalente | `Param::adapter` | `Linear::lora` |  |
+| equivalente | `ParamMapper`, `Param::{load_mapper, save_mapper, transform_for_load, transform_for_save}` | `io::Remap::map` al cargar (`io::Remap::load`) y antes de guardar (`io::Remap::apply`); no va unido al parámetro |  |
 | equivalente | `RunningState` | un `Param` fuera del optimizador, como `BatchNorm::running_mean` |  |
+| equivalente | `ModuleRecord`, `RecordError` | `io::load_params`, y `io::Remap::allow_partial` si faltan o sobran claves |  |
 | equivalente | `ModuleRecord::{cast_to_module_dtype, from_bytes, into_bytes, is_empty, len, load, save}` | `io::from_bytes`, `io::to_bytes`, `io::load`, `io::save`; al cargar se convierte al tipo del parámetro |  |
+| equivalente | `DTypePolicy` | `io::Remap::keep_file_dtype`; sin él se convierte al tipo del parámetro |  |
 | no aplica | `Module::materialize` | los parámetros de forja se crean al construir la capa, no al usarlos |  |
 | no aplica | `Param::{init_mapper, is_initialized, lazy_device, lazy_dtype, lazy_shape, uninitialized}` | inicialización diferida: en forja los parámetros existen desde el principio |  |
 | no aplica | `Param::{from_mapped_value, id}` | se identifican por nombre |  |
@@ -431,17 +430,18 @@ Carga y guardado de pesos.
 
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
-| falta | `BurnToPyTorchAdapter`, `PyTorchToBurnAdapter`, `from_pytorch`, `PytorchStore`, `PytorchStoreError` | leer `.pt`; los nombres y formas de forja ya son los de PyTorch, así que no hace falta adaptar pesos | `t_c1d2354f` |
-| falta | `BurnpackStore` | formato de Burn | `t_c1d2354f` |
-| falta | `PathFilter`, `KeyRemapper`, `map_indices_contiguous`, `map_indices_contiguous_except` | elegir y renombrar claves | `t_c1d2354f` |
-| falta | `ChainAdapter`, `IdentityAdapter`, `ModuleAdapter`, `ModuleContext` | transformar un peso al cargar | `t_c1d2354f` |
-| falta | `Applier`, `ApplyError`, `ApplyResult` | informe de claves aplicadas, saltadas, ausentes y sobrantes | `t_c1d2354f` |
-| falta | `NoGrouping`, `QuantizedGroup`, `TensorGrouping` | juntar códigos y escalas de otro formato en un tensor; `nn::QuantLinear` ya lo hace para GPTQ, AWQ, bitsandbytes y NVFP4 | `t_c1d2354f` |
-| a medias | `SafetensorsEntry`, `SafetensorsStore`, `SafetensorsStoreError` | `io::load`, `io::save`, `io::from_bytes`, `io::to_bytes`; falta renombrar, filtrar, transponer y cargar en parte | `t_c1d2354f` |
-| a medias | `SafetensorsStore::{clear_metadata, default_metadata, metadata}` | `io::save_checkpoint` guarda metadatos; falta en `io::save` | `t_c1d2354f` |
+| equivalente | `SafetensorsEntry`, `SafetensorsStore`, `SafetensorsStoreError` | `io::load`, `io::save` e `io::Remap` para renombrar, filtrar, transponer y cargar en parte |  |
 | equivalente | `SafetensorsStore::{File, Memory, from_bytes, from_file, get_bytes, overwrite}` | `io::load`, `io::save`, `io::from_bytes`, `io::to_bytes` |  |
+| equivalente | `SafetensorsStore::{clear_metadata, default_metadata, metadata}` | `io::save_with_metadata` e `io::read_metadata` |  |
+| equivalente | `from_pytorch`, `PytorchStore`, `PytorchStoreError` | `io::PtFile` con `io::Remap` |  |
+| equivalente | `BurnToPyTorchAdapter`, `PyTorchToBurnAdapter` | los nombres y formas de forja ya son los de PyTorch; hacia y desde Burn, `io::Remap::rename` e `io::Remap::transpose` |  |
+| equivalente | `BurnpackStore` | `io::BurnPack` e `io::burnpack::save` |  |
+| equivalente | `PathFilter`, `KeyRemapper`, `map_indices_contiguous`, `map_indices_contiguous_except` | `io::Remap::include`, `io::Remap::exclude`, `io::Remap::rename`, `io::Remap::contiguous_indices` e `io::Remap::contiguous_indices_except` |  |
+| equivalente | `ChainAdapter`, `IdentityAdapter`, `ModuleAdapter`, `ModuleContext` | `io::Remap::map`, por patrón del nombre y encadenable |  |
 | equivalente | `FloatCastAdapter`, `HalfPrecisionAdapter` | `Param::convert`; al cargar, se convierte al tipo del parámetro |  |
+| equivalente | `Applier`, `ApplyError`, `ApplyResult` | `io::Report`, que devuelve `io::Remap::load` |  |
 | equivalente | `Collector`, `ModuleSnapshot`, `ModuleStore` | `Module::params` con `io::save_params` y `io::load_params` |  |
+| equivalente | `NoGrouping`, `QuantizedGroup`, `TensorGrouping` | `nn::QuantLinear` junta códigos y escalas de GPTQ, AWQ, bitsandbytes y NVFP4; no hay un mecanismo para agrupaciones propias |  |
 | no aplica | `SafetensorsDtype` | tipo del crate `safetensors` |  |
 | no aplica | `MaybeSendSync`, `data_len`, `deferred`, `from_data`, `from_tensor`, `into_data`, `map_data`, `to_data`, `StoreTensor` | lectura diferida interna; en forja `io::gguf` lee cada tensor cuando se pide |  |
 
@@ -544,14 +544,17 @@ Representación intermedia de las operaciones de Burn.
 
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
-| falta | `EXTENSION`, `AtomicFile`, `Error`, `FORMAT_VERSION`, `HEADER_SIZE`, `Header`, `MAGIC_NUMBER`, `MAX_CBOR_RECURSION_DEPTH`, `MAX_FILE_SIZE`, `MAX_METADATA_SIZE`, `MAX_TENSOR_COUNT`, `MAX_TENSOR_SIZE`, `Scalar`, `ScalarConversionError`, `TENSOR_ALIGNMENT`, `aligned_data_section_start`, `Reader`, `ReaderLimits`, `Tensor`, `Writer` | formato burnpack | `t_c1d2354f` |
+| equivalente | `EXTENSION`, `AtomicFile`, `Error`, `Scalar`, `ScalarConversionError`, `Reader`, `Tensor`, `Writer` | `io::BurnPack`, `io::burnpack::save`, `io::burnpack::to_bytes`, `io::burnpack::Scalar` y `Error::Format`; escribe siempre a través de un archivo temporal |  |
+| no aplica | `FORMAT_VERSION`, `HEADER_SIZE`, `Header`, `MAGIC_NUMBER`, `MAX_CBOR_RECURSION_DEPTH`, `MAX_FILE_SIZE`, `MAX_METADATA_SIZE`, `MAX_TENSOR_COUNT`, `MAX_TENSOR_SIZE`, `TENSOR_ALIGNMENT`, `aligned_data_section_start`, `ReaderLimits` | detalles del formato; forja aplica sus límites, que son fijos |  |
 | no aplica | `Bytes`, `Shape` | tipos de CubeCL |  |
 
 ## pytorch-reader
 
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
-| falta | `MAX_PICKLE_SIZE`, `MAX_TENSOR_SIZE`, `Error`, `OpCode`, `PickleError`, `ByteOrder`, `FileFormat`, `PickleValue`, `PytorchError`, `PytorchMetadata`, `PytorchReader`, `DType`, `Tensor` | leer `.pt` y `.pth` | `t_c1d2354f` |
+| equivalente | `Error`, `FileFormat`, `PickleValue`, `PytorchError`, `PytorchMetadata`, `PytorchReader`, `DType`, `Tensor` | `io::PtFile` (`format`, `names`, `shape`, `dtype`, `tensor`, `data`), `io::PtFormat` y `Error::Format`; no lee un pickle suelto |  |
+| igual | `MAX_PICKLE_SIZE`, `MAX_TENSOR_SIZE` | mismo nombre |  |
+| no aplica | `OpCode`, `PickleError`, `ByteOrder` | interior del lector; forja solo lee archivos little-endian |  |
 | no aplica | `BurnModuleAdapter`, `DefaultAdapter`, `NestedValue`, `DefaultMapAccess`, `DefaultSeqAccess`, `Deserializer` | cómo convierte Burn el contenido en sus módulos |  |
 
 ## burn-dispatch
@@ -601,7 +604,6 @@ Las features de `burn/Cargo.toml`. En forja: `gpu`, `webgl`, `native` y `npu`, t
 | falta | `audio`, `dataset`, `network`, `sqlite`, `sqlite-bundled` | carga de datos | `t_b0b56e00` |
 | falta | `train`, `tui` | bucle y panel | `t_96302893` |
 | falta | `metrics` | uso de CPU, memoria y GPU | `t_8b1fdcbb` |
-| falta | `pytorch` | leer `.pt` | `t_c1d2354f` |
 | falta | `linalg`, `vision` | visión y álgebra lineal | `t_c463a62b` |
 | falta | `rl` | aprendizaje por refuerzo | `t_01541d63` |
 | falta | `autotune`, `autotune-checks`, `capture`, `fusion` | fusión, captura y elegir kernels midiendo; forja usa reglas fijas | `t_90eb5d8d` |
@@ -609,10 +611,11 @@ Las features de `burn/Cargo.toml`. En forja: `gpu`, `webgl`, `native` y `npu`, t
 | falta | `remote`, `remote-server`, `remote-websocket` | ejecución remota | `t_4edf298c` |
 | falta | `shard` | tensores repartidos | `t_bac63bb1` |
 | a medias | `optim` | módulo `optim`; faltan optimizadores | `t_577d5344` |
-| a medias | `store` | módulo `io`; faltan las utilidades de carga | `t_c1d2354f` |
 | a medias | `signal` | `Tensor::dft`, `Tensor::stft` y ventanas; faltan la FFT rápida y la ISTFT | `t_c463a62b` |
 | a medias | `external` | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja | `t_88cfe822` |
+| equivalente | `store` | módulo `io`, con `io::Remap` |  |
 | equivalente | `safetensors` | módulo `io`, siempre |  |
+| equivalente | `pytorch` | `io::PtFile`, siempre incluido |  |
 | equivalente | `autodiff` | siempre incluida |  |
 | equivalente | `rayon`, `simd` | siempre activos: el crate `gemm`, núcleos propios y Rayon |  |
 | equivalente | `x86-v4` | núcleos propios con AVX-512 elegidos en ejecución; en `gemm`, AVX2 |  |

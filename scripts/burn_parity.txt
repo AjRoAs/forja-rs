@@ -217,7 +217,7 @@ no: Quantized* DecodedScales QPARAM_ALIGN check_quantized_parts coarser_* inner_
 equiv: Module | `nn::Module`: se implementa a mano con `forward` y `params`, sin `derive`
 equiv: Module::{visit,map} | `Module::params` y `Param::set`
 equiv: Module::{into_record,load_record,try_load_record,save_file,load_file,try_load_file} | `io::save_params`, `io::load_params`
-falta pesos: Module::{into_record_group} | guardar solo un grupo de parámetros
+equiv: Module::{into_record_group} | `io::Remap::include` sobre `Module::params`, y `io::Remap::apply` antes de guardar
 falta capas: Module::{to_device,fork,devices,collect_devices,num_params} | hoy se crea el modelo en cada dispositivo y se copian los pesos
 falta capas: Module::{freeze,unfreeze,freeze_group,unfreeze_group,set_require_grad,set_require_grad_group,no_grad} | hoy se entrena un subconjunto de `params`, pero los demás siguen calculando su gradiente
 medias capas: Module::{train,valid} | `BatchNorm::training` capa a capa; falta cambiar todo el modelo de una vez
@@ -238,14 +238,14 @@ equiv: Param::{adapter} | `Linear::lora`
 falta capas: Param::{reparameterization} | sustituir un peso por una función de otros
 no: Param::{uninitialized,is_initialized,lazy_device,lazy_dtype,lazy_shape,init_mapper} | inicialización diferida: en forja los parámetros existen desde el principio
 no: Param::{id,from_mapped_value} | se identifican por nombre
-falta pesos: Param::{load_mapper,save_mapper,transform_for_load,transform_for_save} ParamMapper | cambiar un peso al cargarlo o guardarlo
+equiv: Param::{load_mapper,save_mapper,transform_for_load,transform_for_save} ParamMapper | `io::Remap::map` al cargar (`io::Remap::load`) y antes de guardar (`io::Remap::apply`); no va unido al parámetro
 no: Parameter ParameterValue Ignored Flag list_param_ids | piezas del `derive` de Burn
 equiv: RunningState | un `Param` fuera del optimizador, como `BatchNorm::running_mean`
 falta optim: ParamGroup ParamGroupError | grupos de parámetros por nombre o expresión regular; también para congelar, cuantizar y LoRA
 medias cuant: Quantizer | `Param::quantize`; falta un esquema general para el modelo entero
-medias pesos: ModuleRecord RecordError | `io::save_params`, `io::load_params`, `io::load_params_from_bytes`; falta aceptar que falten o sobren claves
+equiv: ModuleRecord RecordError | `io::load_params`, y `io::Remap::allow_partial` si faltan o sobran claves
 equiv: ModuleRecord::{from_bytes,into_bytes,load,save,is_empty,len,cast_to_module_dtype} | `io::from_bytes`, `io::to_bytes`, `io::load`, `io::save`; al cargar se convierte al tipo del parámetro
-falta pesos: DTypePolicy | quedarse con el tipo del archivo en vez del del modelo
+equiv: DTypePolicy | `io::Remap::keep_file_dtype`; sin él se convierte al tipo del parámetro
 falta datos: DataLoader DataLoaderIterator DataLoaderBuilder BatchDataLoader MultiThreadDataLoader Batcher BatchStrategy FixBatchStrategy Message Progress split_dataloader | `examples/mnist` hace los lotes a mano
 falta gpus: Distributed* LayerParallelism LayerSequence LayerPlacement LayerMemory LayerStage StagedLayers HeldStage StagePass Pipeline* InferencePipeline InputPart MiddlePart OutputPart OutputMemory DeviceMemory *Signal | modelo repartido por capas entre dispositivos
 no: ExtensionType Wgpu Cuda cuda Devices empty serde | nombres que Burn reexporta para sus macros y extensiones
@@ -360,18 +360,19 @@ medias datos: Mnist* | `examples/mnist` lee los archivos IDX; falta descargarlos
 no: ImporterError::{FailToDownloadPythonDependencies,PythonNotInstalled,VenvNotInitialized} | Burn descarga de Hugging Face con Python; forja debe leer Parquet sin él
 
 [burn-store] Carga y guardado de pesos.
-medias pesos: SafetensorsStore SafetensorsEntry SafetensorsStoreError | `io::load`, `io::save`, `io::from_bytes`, `io::to_bytes`; falta renombrar, filtrar, transponer y cargar en parte
+equiv: SafetensorsStore SafetensorsEntry SafetensorsStoreError | `io::load`, `io::save` e `io::Remap` para renombrar, filtrar, transponer y cargar en parte
 equiv: SafetensorsStore::{File,Memory,from_bytes,from_file,get_bytes,overwrite} | `io::load`, `io::save`, `io::from_bytes`, `io::to_bytes`
-medias pesos: SafetensorsStore::{metadata,default_metadata,clear_metadata} | `io::save_checkpoint` guarda metadatos; falta en `io::save`
+equiv: SafetensorsStore::{metadata,default_metadata,clear_metadata} | `io::save_with_metadata` e `io::read_metadata`
 no: SafetensorsDtype | tipo del crate `safetensors`
-falta pesos: PytorchStore PytorchStoreError from_pytorch PyTorchToBurnAdapter BurnToPyTorchAdapter | leer `.pt`; los nombres y formas de forja ya son los de PyTorch, así que no hace falta adaptar pesos
-falta pesos: BurnpackStore | formato de Burn
-falta pesos: PathFilter KeyRemapper map_indices_contiguous map_indices_contiguous_except | elegir y renombrar claves
-falta pesos: ModuleAdapter ModuleContext ChainAdapter IdentityAdapter | transformar un peso al cargar
+equiv: PytorchStore PytorchStoreError from_pytorch | `io::PtFile` con `io::Remap`
+equiv: PyTorchToBurnAdapter BurnToPyTorchAdapter | los nombres y formas de forja ya son los de PyTorch; hacia y desde Burn, `io::Remap::rename` e `io::Remap::transpose`
+equiv: BurnpackStore | `io::BurnPack` e `io::burnpack::save`
+equiv: PathFilter KeyRemapper map_indices_contiguous map_indices_contiguous_except | `io::Remap::include`, `io::Remap::exclude`, `io::Remap::rename`, `io::Remap::contiguous_indices` e `io::Remap::contiguous_indices_except`
+equiv: ModuleAdapter ModuleContext ChainAdapter IdentityAdapter | `io::Remap::map`, por patrón del nombre y encadenable
 equiv: FloatCastAdapter HalfPrecisionAdapter | `Param::convert`; al cargar, se convierte al tipo del parámetro
-falta pesos: ApplyResult ApplyError Applier | informe de claves aplicadas, saltadas, ausentes y sobrantes
+equiv: ApplyResult ApplyError Applier | `io::Report`, que devuelve `io::Remap::load`
 equiv: ModuleSnapshot ModuleStore Collector | `Module::params` con `io::save_params` y `io::load_params`
-falta pesos: TensorGrouping NoGrouping QuantizedGroup | juntar códigos y escalas de otro formato en un tensor; `nn::QuantLinear` ya lo hace para GPTQ, AWQ, bitsandbytes y NVFP4
+equiv: TensorGrouping NoGrouping QuantizedGroup | `nn::QuantLinear` junta códigos y escalas de GPTQ, AWQ, bitsandbytes y NVFP4; no hay un mecanismo para agrupaciones propias
 no: StoreTensor MaybeSendSync data_len deferred from_data from_tensor into_data map_data to_data | lectura diferida interna; en forja `io::gguf` lee cada tensor cuando se pide
 
 [burn-vision] Decidir en la tarjeta si va en un crate aparte.
@@ -423,11 +424,14 @@ medias fusion: GraphIr GraphId GraphBindings GraphBoundary CapturedGraphId Opera
 falta dispositivo: * | tiempo y límite teórico de cada capa y kernel
 
 [burn-pack]
-falta pesos: * | formato burnpack
+equiv: Reader Writer Tensor Scalar Error ScalarConversionError EXTENSION AtomicFile | `io::BurnPack`, `io::burnpack::save`, `io::burnpack::to_bytes`, `io::burnpack::Scalar` y `Error::Format`; escribe siempre a través de un archivo temporal
+no: FORMAT_VERSION HEADER_SIZE Header MAGIC_NUMBER MAX_CBOR_RECURSION_DEPTH MAX_FILE_SIZE MAX_METADATA_SIZE MAX_TENSOR_COUNT MAX_TENSOR_SIZE TENSOR_ALIGNMENT aligned_data_section_start ReaderLimits | detalles del formato; forja aplica sus límites, que son fijos
 no: Bytes Shape | tipos de CubeCL
 
 [pytorch-reader]
-falta pesos: * | leer `.pt` y `.pth`
+igual: MAX_PICKLE_SIZE MAX_TENSOR_SIZE
+equiv: PytorchReader PytorchError Error PytorchMetadata FileFormat PickleValue Tensor DType | `io::PtFile` (`format`, `names`, `shape`, `dtype`, `tensor`, `data`), `io::PtFormat` y `Error::Format`; no lee un pickle suelto
+no: OpCode PickleError ByteOrder | interior del lector; forja solo lee archivos little-endian
 no: BurnModuleAdapter DefaultAdapter DefaultMapAccess DefaultSeqAccess Deserializer NestedValue | cómo convierte Burn el contenido en sus módulos
 
 [burn-dispatch] Elige en ejecución el backend de cada tensor.
@@ -456,9 +460,9 @@ falta datos: network dataset audio sqlite sqlite-bundled | carga de datos
 falta learner: train tui | bucle y panel
 falta metricas: metrics | uso de CPU, memoria y GPU
 medias optim: optim | módulo `optim`; faltan optimizadores
-medias pesos: store | módulo `io`; faltan las utilidades de carga
+equiv: store | módulo `io`, con `io::Remap`
 equiv: safetensors | módulo `io`, siempre
-falta pesos: pytorch | leer `.pt`
+equiv: pytorch | `io::PtFile`, siempre incluido
 no: cubecl template | kernels en el lenguaje de Burn; en forja, `custom::Kernel`
 falta senal: vision linalg | visión y álgebra lineal
 medias senal: signal | `Tensor::dft`, `Tensor::stft` y ventanas; faltan la FFT rápida y la ISTFT

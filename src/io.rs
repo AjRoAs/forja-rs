@@ -1,6 +1,16 @@
-//! Safetensors files, and GGUF files in [`gguf`].
+//! Weights in files: safetensors here, GGUF in [`gguf`], PyTorch checkpoints ([`PtFile`]) and
+//! Burn's format ([`burnpack`]). [`Remap`] renames, filters and transposes them.
 
+pub mod burnpack;
 pub mod gguf;
+mod pickle;
+mod pytorch;
+mod store;
+
+pub use burnpack::BurnPack;
+pub use pickle::MAX_PICKLE_SIZE;
+pub use pytorch::{MAX_TENSOR_SIZE, PtFile, PtFormat, load_pt};
+pub use store::{Remap, Report, TensorSource};
 
 use crate::nn::Param;
 use crate::optim::Optimizer;
@@ -61,6 +71,35 @@ pub fn from_bytes(bytes: &[u8], device: &Device) -> Result<BTreeMap<String, Tens
 /// integers, and an `F4E2M1` tensor must fill whole bytes: others are an error.
 pub fn save(path: impl AsRef<Path>, tensors: &BTreeMap<String, Tensor>) -> Result<()> {
     std::fs::write(path, to_bytes(tensors)?)?;
+    Ok(())
+}
+
+/// [`save`] with key-value pairs that describe the file, which [`read_metadata`] returns.
+pub fn save_with_metadata(
+    path: impl AsRef<Path>,
+    tensors: &BTreeMap<String, Tensor>,
+    metadata: &BTreeMap<String, String>,
+) -> Result<()> {
+    let metadata = metadata.iter().map(|(k, v)| (k.clone(), v.clone()));
+    let bytes = serialize(tensors, Some(metadata.collect()))?;
+    write_atomically(path.as_ref(), &bytes)
+}
+
+/// The metadata of a safetensors file.
+pub fn read_metadata(path: impl AsRef<Path>) -> Result<BTreeMap<String, String>> {
+    let bytes = std::fs::read(path)?;
+    let (_, header) = SafeTensors::read_metadata(&bytes).map_err(format_err)?;
+    let meta = header.metadata().clone().unwrap_or_default();
+    Ok(meta.into_iter().collect())
+}
+
+/// Writes a temporary file next to `path` and renames it, so that an interruption never leaves
+/// a half-written file.
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -170,11 +209,7 @@ pub fn save_checkpoint(
     }
     let meta = meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     let bytes = serialize(&tensors, Some(meta))?;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    write_atomically(path, &bytes)
 }
 
 /// Restores what [`save_checkpoint`] wrote into `params` and `optimizer`, and returns the metadata.

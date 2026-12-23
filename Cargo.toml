@@ -22,6 +22,8 @@ half = { version = "2.7", features = ["bytemuck"] }
 libloading = { version = "0.9", optional = true }
 nxrt-qnn-sys = { version = "=0.1.0-dev.8", optional = true }
 rayon = "1.12"
+# Without dependencies of its own; for the patterns of `io::Remap`.
+regex-lite = "0.1"
 safetensors = "0.8"
 # Already a dependency of safetensors; for the metadata of bitsandbytes weights.
 serde_json = "1"
