@@ -297,7 +297,7 @@ def document():
         "Falla si algo se queda sin estado, si un hueco no tiene tarjeta o si se cita un nombre que forja no define.",
         "- **Con otra versión de Burn:** `scripts/burn_api.py` vuelve a sacar la lista del JSON de rustdoc (`build` y luego `list`), y el comparador señala lo que cambió.",
         "- **No salen en la lista:** los métodos de traits de Rust implementados (`Add`, `Clone`, `From`), lo marcado `doc(hidden)` y lo que depende de features que no se compilan aquí "
-        "(`metal`, `wgpu-msl`, `cpu`, `x86-v4`, `apple-amx`), que están en la sección [feature](#feature).",
+        "(`rocm`, `metal`, `wgpu-msl`, `cpu`, `x86-v4`, `apple-amx`), que están en la sección [feature](#feature).",
     ]
     for section, rules in sections.items():
         out += ["", f"## {section}", ""]
