@@ -12,6 +12,7 @@ mod dtype;
 pub mod io;
 pub mod nn;
 pub mod optim;
+pub mod parallel;
 mod quant;
 mod rng;
 mod tensor;
@@ -22,7 +23,8 @@ pub use dtype::DType;
 pub use rng::Rng;
 pub use tensor::custom;
 pub use tensor::{
-    ConvOptions, Coordinates, Grads, Interpolation, Nearest, PoolOptions, Resize, Tensor, no_grad,
+    ConvOptions, Coordinates, Grads, GridMode, GridPadding, Interpolation, Nearest, PoolOptions,
+    Resize, RoiAlign, ScatterReduce, Tensor, Unique, no_grad,
 };
 
 #[derive(Debug)]

@@ -9,9 +9,9 @@
 //! Every test is a small ONNX graph with its inputs and expected outputs. `ops.rs` maps each ONNX
 //! operator to forja's public API, the way a product would. A test passes when every output has
 //! the shape and the kind of type expected (float, integer or bool) and its values are within the
-//! test's tolerances. forja has no 64-bit types: `double` runs as `F32` and the integer types as
-//! `I32`, so a test whose values do not fit fails. `--check` exits with an error when a test listed
-//! in FILE does not pass; `--passing` writes that list.
+//! test's tolerances. forja stores the 64-bit types but computes in 32 bits: `double` runs as `F32`
+//! and the integer types as `I32`, so a test whose values do not fit fails. `--check` exits with
+//! an error when a test listed in FILE does not pass; `--passing` writes that list.
 
 mod more;
 mod ops;
@@ -60,68 +60,88 @@ enum Kind {
 fn kind_of(t: &Tensor) -> Kind {
     match t.dtype() {
         DType::Bool => Kind::Bool,
-        DType::I32 | DType::U8 => Kind::Int,
-        d => Kind::Float(d),
+        d if d.is_float() || d.is_small_float() || d.is_quantized() => Kind::Float(d),
+        _ => Kind::Int,
     }
 }
 
-/// A tensor of the file as a value and as the expected result.
-fn read(view: &safetensors::tensor::TensorView, bf16: bool, dev: &Device) -> Result<(V, Want), String> {
-    let (raw, shape) = (view.data(), view.shape().to_vec());
-    let le = |n: usize| raw.chunks_exact(n);
-    let ints = |v: Vec<i64>| -> (V, Want) {
-        let t = v.iter().map(|&x| x.clamp(i32::MIN as i64, i32::MAX as i64) as i32).collect();
-        let values = v.iter().map(|&x| x as f64).collect();
-        let t = V {
-            t: Tensor::from_i32(t, &shape, dev),
-            ints: Some(v),
-        };
-        (t, Want { dtype: Kind::Int, shape: shape.clone(), values })
+/// The type of a tensor stored as raw bytes, by its ml_dtypes name.
+fn raw_type(name: &str) -> Option<DType> {
+    Some(match name {
+        "bfloat16" => DType::BF16,
+        "float8_e4m3fn" => DType::F8E4M3FN,
+        "float8_e4m3fnuz" => DType::F8E4M3FNUZ,
+        "float8_e5m2" => DType::F8E5M2,
+        "float8_e5m2fnuz" => DType::F8E5M2FNUZ,
+        "float4_e2m1fn" => DType::F4E2M1,
+        "int4" => DType::I4,
+        "uint4" => DType::U4,
+        "int2" => DType::I2,
+        "uint2" => DType::U2,
+        _ => return None,
+    })
+}
+
+/// A tensor of the file as a value and as the expected result. `raw` is the type and shape of
+/// one stored as raw bytes. Integers of 32 and 64 bits and doubles are read in their own type and
+/// converted to the `I32` or `F32` that operations compute in, as a product would; the expected
+/// values keep full precision.
+fn read(view: &safetensors::tensor::TensorView, raw: Option<&Json>, dev: &Device) -> Result<(V, Want), String> {
+    let (bytes, shape) = (view.data(), view.shape().to_vec());
+    let want = |t: &Tensor, values: Vec<f64>| Want { dtype: kind_of(t), shape: shape.clone(), values };
+    if let Some(raw) = raw {
+        let name = raw[0].as_str().unwrap();
+        let dtype = raw_type(name).ok_or(format!("{name} tensor"))?;
+        let shape: Vec<usize> = raw[1].as_array().unwrap().iter().map(|d| d.as_u64().unwrap() as usize).collect();
+        let t = Tensor::from_bytes(bytes, &shape, dtype, dev);
+        let values: Vec<f64> = t.to_vec().into_iter().map(f64::from).collect();
+        let ints = matches!(kind_of(&t), Kind::Int).then(|| values.iter().map(|&v| v as i64).collect());
+        let w = Want { dtype: kind_of(&t), shape, values };
+        return Ok((V { t, ints }, w));
+    }
+    let le = |n: usize| bytes.chunks_exact(n);
+    let ints = |dtype: DType, v: Vec<i64>| -> (V, Want) {
+        let t = Tensor::from_bytes(bytes, &shape, dtype, dev);
+        // Types wider than 16 bits are only computed as `I32`; narrower ones are kept, as `U8` is.
+        let t = if dtype.bits() > Some(16) { t.to_dtype(DType::I32) } else { t };
+        let w = want(&t, v.iter().map(|&x| x as f64).collect());
+        (V { t, ints: Some(v) }, w)
     };
-    let floats = |t: Tensor, values: Vec<f64>| {
-        let dtype = Kind::Float(t.dtype());
-        (V::new(t), Want { dtype, shape: shape.clone(), values })
+    let floats = |dtype: DType, values: Option<Vec<f64>>| {
+        let t = Tensor::from_bytes(bytes, &shape, dtype, dev);
+        let values = values.unwrap_or_else(|| t.to_vec().into_iter().map(f64::from).collect());
+        let w = want(&t, values);
+        (V::new(t), w)
     };
     Ok(match view.dtype() {
-        Dtype::U16 if bf16 => {
-            let t = Tensor::from_bytes(raw, &shape, DType::BF16, dev);
-            let values = t.to_vec().into_iter().map(f64::from).collect();
-            floats(t, values)
-        }
-        Dtype::F32 => {
-            let t = Tensor::from_bytes(raw, &shape, DType::F32, dev);
-            let v = le(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64);
-            floats(t, v.collect())
-        }
-        Dtype::F16 => {
-            let t = Tensor::from_bytes(raw, &shape, DType::F16, dev);
-            let values = t.to_vec().into_iter().map(f64::from).collect();
-            floats(t, values)
-        }
+        Dtype::F32 => floats(DType::F32, None),
+        Dtype::F16 => floats(DType::F16, None),
         Dtype::F64 => {
             let v: Vec<f64> = le(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect();
-            let t = Tensor::from_vec(v.iter().map(|&x| x as f32).collect(), &shape, dev);
-            floats(t, v)
+            let t = Tensor::from_bytes(bytes, &shape, DType::F64, dev).to_dtype(DType::F32);
+            let w = want(&t, v);
+            (V::new(t), w)
         }
         Dtype::BOOL => {
-            let t = Tensor::from_bytes(raw, &shape, DType::Bool, dev);
-            let values = raw.iter().map(|&b| (b != 0) as u8 as f64).collect();
-            let ints = Some(raw.iter().map(|&b| (b != 0) as i64).collect());
-            (V { t, ints }, Want { dtype: Kind::Bool, shape, values })
+            let t = Tensor::from_bytes(bytes, &shape, DType::Bool, dev);
+            let values = bytes.iter().map(|&b| (b != 0) as u8 as f64).collect();
+            let ints = Some(bytes.iter().map(|&b| (b != 0) as i64).collect());
+            let w = want(&t, values);
+            (V { t, ints }, w)
         }
         Dtype::U8 => {
-            let t = Tensor::from_bytes(raw, &shape, DType::U8, dev);
-            let v: Vec<i64> = raw.iter().map(|&b| b as i64).collect();
-            let values = v.iter().map(|&x| x as f64).collect();
-            (V { t, ints: Some(v) }, Want { dtype: Kind::Int, shape, values })
+            let t = Tensor::from_bytes(bytes, &shape, DType::U8, dev);
+            let v: Vec<i64> = bytes.iter().map(|&b| b as i64).collect();
+            let w = want(&t, v.iter().map(|&x| x as f64).collect());
+            (V { t, ints: Some(v) }, w)
         }
-        Dtype::I8 => ints(raw.iter().map(|&b| b as i8 as i64).collect()),
-        Dtype::I16 => ints(le(2).map(|b| i16::from_le_bytes(b.try_into().unwrap()) as i64).collect()),
-        Dtype::U16 => ints(le(2).map(|b| u16::from_le_bytes(b.try_into().unwrap()) as i64).collect()),
-        Dtype::I32 => ints(le(4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as i64).collect()),
-        Dtype::U32 => ints(le(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as i64).collect()),
-        Dtype::I64 => ints(le(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect()),
-        Dtype::U64 => ints(le(8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as i64).collect()),
+        Dtype::I8 => ints(DType::I8, bytes.iter().map(|&b| b as i8 as i64).collect()),
+        Dtype::I16 => ints(DType::I16, le(2).map(|b| i16::from_le_bytes(b.try_into().unwrap()) as i64).collect()),
+        Dtype::U16 => ints(DType::U16, le(2).map(|b| u16::from_le_bytes(b.try_into().unwrap()) as i64).collect()),
+        Dtype::I32 => ints(DType::I32, le(4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as i64).collect()),
+        Dtype::U32 => ints(DType::U32, le(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as i64).collect()),
+        Dtype::I64 => ints(DType::I64, le(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect()),
+        Dtype::U64 => ints(DType::U64, le(8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as i64).collect()),
         other => return Err(format!("{other:?} tensor")),
     })
 }
@@ -178,13 +198,13 @@ fn run(bytes: &[u8], dev: &Device) -> Result<(), String> {
     if let Some(why) = graph["unsupported"].as_str() {
         return Err(format!("not stored: {why}"));
     }
-    let bf16: Vec<&str> = graph["bf16"].as_array().unwrap().iter().filter_map(Json::as_str).collect();
+    let types = &graph["types"];
     let opset = graph["opset"]["ai.onnx"].as_i64().unwrap_or(1);
     let mut env: HashMap<String, V> = HashMap::new();
     let mut tensors: HashMap<String, V> = HashMap::new();
     let mut wants: HashMap<String, Want> = HashMap::new();
     for (name, view) in file.tensors() {
-        let (v, want) = read(&view, bf16.contains(&name.as_str()), dev)?;
+        let (v, want) = read(&view, types.get(&name).filter(|t| !t.is_null()), dev)?;
         if let Some(n) = name.strip_prefix("input.").or(name.strip_prefix("init.")) {
             env.insert(n.to_string(), v);
         } else if let Some(n) = name.strip_prefix("output.") {
@@ -337,8 +357,9 @@ fn write_report(path: &Path, summary: &str, by_op: &BTreeMap<String, (usize, usi
     let mut out = format!(
         "# Tests de operadores de ONNX\n\n\
          Generado por `examples/onnx_ops`; el resumen está en [COMPARATIVA.md](COMPARATIVA.md#operadores-de-onnx).\n\n\
+         Antes de ampliar los tipos (`df30c41`): 1705/2228 en CPU y 286 sin datos exportables. Con los tipos nuevos quedan 126 sin datos en ONNX 1.24.\n\n\
          ```sh\n\
-         python -W ignore scripts/onnx_node_tests.py onnx-node   # onnx, numpy y safetensors\n\
+         python -W ignore scripts/onnx_node_tests.py onnx-node   # onnx, numpy, ml_dtypes y safetensors\n\
          cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md\n\
          ```\n\n\
          {summary}.\n\n\

@@ -69,16 +69,20 @@ impl Tensor {
             panic!("stft needs [batch, len], got {:?}", self.shape())
         };
         assert!(frame <= len, "frame of {frame} on {len} samples");
-        let frames = self
-            .reshape(&[batch, 1, len])
-            .windows_nd(&[frame], &[step], &[1])
-            .reshape(&[batch, (len - frame) / step + 1, frame]);
-        let frames = match window {
-            Some(w) => &frames * w,
-            None => frames,
-        };
-        let shape = [frames.shape(), &[1]].concat();
-        frames.reshape(&shape).dft(-2, None, false, onesided)
+        if self.dtype() != DType::F32 {
+            return self.as_float(|x| x.stft(frame, step, window, onesided));
+        }
+        let count = (len - frame) / step + 1;
+        let frames = self.reshape(&[batch, 1, len]).windows_nd(&[frame], &[step], &[1]);
+        // One product with `[real; imaginary]` rows that already carry the window.
+        let bins = if onesided { frame / 2 + 1 } else { frame };
+        let (cos, sin) = dft_matrices(frame, bins, false, self.device());
+        let mut basis = Tensor::cat(&[&cos, &sin.neg()], 0);
+        if let Some(w) = window {
+            basis = &basis * &w.to_dtype(DType::F32);
+        }
+        let y = frames.reshape(&[batch * count, frame]).matmul_t(&basis);
+        y.reshape(&[batch, count, 2, bins]).permute(&[0, 1, 3, 2])
     }
 
     /// Hann window of `n` samples. `periodic` drops the last sample of the symmetric window of
@@ -110,6 +114,30 @@ impl Tensor {
 /// `[n, bins]` matrices of the inverse of a one-sided spectrum: every frequency but 0 and `n / 2`
 /// stands for itself and its mirror, so it counts twice; imaginary parts enter with `-sin`.
 fn irfft_matrices(n: usize, bins: usize, device: &Device) -> (Tensor, Tensor) {
+    let m = cached((true, n, bins, false), || irfft_values(n, bins));
+    (Tensor::from_vec(m.0.clone(), &[n, bins], device), Tensor::from_vec(m.1.clone(), &[n, bins], device))
+}
+
+type Pair = Arc<(Vec<f32>, Vec<f32>)>;
+
+/// Matrices already built, by (irfft, n, bins, inverse): their sines and cosines in `f64` cost
+/// more than the product that uses them.
+fn cached(key: (bool, usize, usize, bool), build: impl FnOnce() -> (Vec<f32>, Vec<f32>)) -> Pair {
+    static CACHE: std::sync::Mutex<BTreeMap<(bool, usize, usize, bool), Pair>> = std::sync::Mutex::new(BTreeMap::new());
+    if let Some(m) = CACHE.lock().unwrap().get(&key) {
+        return m.clone();
+    }
+    let m = Arc::new(build());
+    let mut cache = CACHE.lock().unwrap();
+    // A bound, for programs that see many sizes: the cache is only an optimization.
+    if cache.values().map(|m| m.0.len()).sum::<usize>() > 1 << 24 {
+        cache.clear();
+    }
+    cache.insert(key, m.clone());
+    m
+}
+
+fn irfft_values(n: usize, bins: usize) -> (Vec<f32>, Vec<f32>) {
     let mut cos = Vec::with_capacity(n * bins);
     let mut sin = Vec::with_capacity(n * bins);
     for j in 0..n {
@@ -126,12 +154,17 @@ fn irfft_matrices(n: usize, bins: usize, device: &Device) -> (Tensor, Tensor) {
             sin.push((-t.sin() * w) as f32);
         }
     }
-    (Tensor::from_vec(cos, &[n, bins], device), Tensor::from_vec(sin, &[n, bins], device))
+    (cos, sin)
 }
 
 /// `[bins, n]` cosines and sines of `2 pi k j / n`, divided by `n` for the inverse, whose sines
 /// change sign.
 fn dft_matrices(n: usize, bins: usize, inverse: bool, device: &Device) -> (Tensor, Tensor) {
+    let m = cached((false, n, bins, inverse), || dft_values(n, bins, inverse));
+    (Tensor::from_vec(m.0.clone(), &[bins, n], device), Tensor::from_vec(m.1.clone(), &[bins, n], device))
+}
+
+fn dft_values(n: usize, bins: usize, inverse: bool) -> (Vec<f32>, Vec<f32>) {
     let mut cos = Vec::with_capacity(bins * n);
     let mut sin = Vec::with_capacity(bins * n);
     let scale = if inverse { 1.0 / n as f64 } else { 1.0 };
@@ -143,5 +176,5 @@ fn dft_matrices(n: usize, bins: usize, inverse: bool, device: &Device) -> (Tenso
             sin.push((t.sin() * scale * if inverse { -1.0 } else { 1.0 }) as f32);
         }
     }
-    (Tensor::from_vec(cos, &[bins, n], device), Tensor::from_vec(sin, &[bins, n], device))
+    (cos, sin)
 }

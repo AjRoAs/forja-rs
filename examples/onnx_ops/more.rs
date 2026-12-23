@@ -5,7 +5,10 @@
 use crate::ops::{Out, axis, get, ints_value_shaped, one, opt, reduce, reduce_axes, scalar, softmax_like};
 use crate::{Node, V};
 use forja::nn;
-use forja::{ConvOptions, Coordinates, DType, Interpolation, Nearest, PoolOptions, Resize, Tensor};
+use forja::{
+    ConvOptions, Coordinates, DType, GridMode, GridPadding, Interpolation, Nearest, PoolOptions, Resize, RoiAlign,
+    ScatterReduce, Tensor,
+};
 
 macro_rules! bail {
     ($($t:tt)*) => { return Some(Err(format!($($t)*))) };
@@ -76,6 +79,19 @@ fn pool_options(n: &Node, x: &Tensor) -> PoolOptions {
         ceil_mode: n.int("ceil_mode", 0) == 1,
         count_include_pad: n.int("count_include_pad", 0) == 1,
     }
+}
+
+/// The `reduction` of ScatterElements and ScatterND; `None` overwrites.
+fn scatter_reduction(n: &Node) -> Result<Option<ScatterReduce>, String> {
+    Ok(Some(match n.string("reduction", "none").as_str() {
+        "none" => return Ok(None),
+        "add" => ScatterReduce::Sum,
+        "mul" => ScatterReduce::Prod,
+        "mean" => ScatterReduce::Mean,
+        "max" => ScatterReduce::Max,
+        "min" => ScatterReduce::Min,
+        other => return Err(format!("reduction {other}")),
+    }))
 }
 
 fn full_like(v: f32, shape: &[usize], like: &Tensor) -> Tensor {
@@ -342,12 +358,13 @@ pub fn run(n: &Node, ins: &[Option<V>]) -> Option<Out> {
         }
         "ScatterElements" | "Scatter" => {
             let t = t!(x());
-            let a = axis(n.int("axis", 0), t.rank());
-            let red = n.string("reduction", "none");
-            if red != "none" && red != "add" {
-                bail!("reduction {red}");
-            }
-            one(t.scatter_along_axis(a as isize, t!(y()), t!(get(ins, 2)), red == "add").to_dtype(t.dtype()))
+            let a = axis(n.int("axis", 0), t.rank()) as isize;
+            let (idx, src) = (t!(y()), t!(get(ins, 2)));
+            let y = match t!(scatter_reduction(n)) {
+                None => t.scatter_along_axis(a, idx, src, false),
+                Some(op) => t.scatter_reduce(a, idx, src, op, true),
+            };
+            one(y.to_dtype(t.dtype()))
         }
         "GatherND" => {
             let t = t!(x());
@@ -394,11 +411,103 @@ pub fn run(n: &Node, ins: &[Option<V>]) -> Option<Out> {
                 }).sum();
                 pos.extend((0..slice).map(|s| (base + s) as u32));
             }
-            let red = n.string("reduction", "none");
-            if red != "none" && red != "add" {
-                bail!("reduction {red}");
-            }
-            one(t.put(&pos, upd, red == "add").to_dtype(t.dtype()))
+            let y = match t!(scatter_reduction(n)) {
+                None => t.put(&pos, upd, false),
+                Some(op) => t.put_reduce(&pos, upd, op, true),
+            };
+            one(y.to_dtype(t.dtype()))
+        }
+        "TensorScatter" => {
+            // A KV cache: `update` written along `axis` from `write_indices[batch]` on.
+            let (cache, upd) = (t!(x()), t!(y()));
+            let r = cache.rank();
+            let a = axis(n.int("axis", -2), r);
+            let starts = ints_of(opt(ins, 2)).unwrap_or(vec![0; cache.shape()[0]]);
+            let circular = n.string("mode", "linear") == "circular";
+            one(cache.tensor_scatter(a as isize, upd, &starts, circular))
+        }
+        "CumProd" => {
+            let t = t!(x());
+            let a = axis(t!(opt(ins, 1).ok_or("axis")).ints()[0], t.rank());
+            let r = t.cumprod(a as isize, n.int("exclusive", 0) == 1, n.int("reverse", 0) == 1);
+            one(r.to_dtype(t.dtype().max_lane()))
+        }
+        "LogCumSumExp" => {
+            // Unlike CumSum and CumProd, the axis is an attribute.
+            let t = t!(x());
+            let a = axis(n.int("axis", 0), t.rank());
+            one(t.logcumsumexp(a as isize, n.int("exclusive", 0) == 1, n.int("reverse", 0) == 1).to_dtype(t.dtype()))
+        }
+        "Unique" => {
+            let t = t!(x());
+            let a = n.has("axis").then(|| axis(n.int("axis", 0), t.rank()) as isize);
+            let u = t.unique(n.int("sorted", 1) == 1, a);
+            Ok(vec![V::new(u.values), V::new(u.indices), V::new(u.inverse), V::new(u.counts)])
+        }
+        "GridSample" => {
+            let (t, g) = (t!(x()), t!(y()));
+            let mode = match n.string("mode", "linear").as_str() {
+                "nearest" => GridMode::Nearest,
+                "cubic" | "bicubic" => GridMode::Cubic,
+                _ => GridMode::Linear,
+            };
+            let pad = match n.string("padding_mode", "zeros").as_str() {
+                "border" => GridPadding::Border,
+                "reflection" => GridPadding::Reflection,
+                _ => GridPadding::Zeros,
+            };
+            one(t.grid_sample(g, mode, pad, n.int("align_corners", 0) == 1))
+        }
+        "AffineGrid" => {
+            let theta = t!(x());
+            let size = usizes(ins[1].as_ref().unwrap().ints());
+            one(Tensor::affine_grid(theta, &size, n.int("align_corners", 0) == 1))
+        }
+        "MaxUnpool" => {
+            let (t, iv) = (t!(x()), ins[1].as_ref().unwrap());
+            let r = t.rank() - 2;
+            let kernel = usizes(n.ints("kernel_shape").unwrap());
+            let stride = usizes(n.ints("strides").unwrap_or(vec![1; r]));
+            let p = n.ints("pads").unwrap_or(vec![0; 2 * r]);
+            let size: Vec<usize> = match ints_of(opt(ins, 2)) {
+                Some(s) => usizes(s[2..].to_vec()),
+                None => (0..r)
+                    .map(|d| (t.shape()[2 + d] - 1) * stride[d] + kernel[d] - p[d] as usize - p[d + r] as usize)
+                    .collect(),
+            };
+            // ONNX counts over the whole tensor, PyTorch within each plane.
+            let plane: i64 = size.iter().product::<usize>() as i64;
+            let idx: Vec<i32> = iv.ints().iter().map(|&i| (i % plane) as i32).collect();
+            let idx = Tensor::from_i32(idx, iv.t.shape(), dev);
+            one(t.max_unpool(&idx, &size))
+        }
+        "RoiAlign" => {
+            let t = t!(x());
+            let batch: Vec<usize> = usizes(ins[2].as_ref().unwrap().ints());
+            let half = n.string("coordinate_transformation_mode", if n.opset >= 16 { "half_pixel" } else { "output_half_pixel" });
+            let o = RoiAlign {
+                output: (n.int("output_height", 1) as usize, n.int("output_width", 1) as usize),
+                spatial_scale: n.float("spatial_scale", 1.0),
+                sampling_ratio: n.int("sampling_ratio", 0) as usize,
+                aligned: half == "half_pixel",
+                max: n.string("mode", "avg") == "max",
+            };
+            one(t.roi_align(t!(y()), &batch, &o))
+        }
+        "DeformConv" => {
+            let (t, w, off) = (t!(x()), t!(y()), t!(get(ins, 2)));
+            let stride = usizes(n.ints("strides").unwrap_or(vec![1; 2]));
+            let dilation = usizes(n.ints("dilations").unwrap_or(vec![1; 2]));
+            let p = n.ints("pads").unwrap_or(vec![0; 4]);
+            let o = ConvOptions {
+                stride,
+                padding: (0..2).map(|d| (p[d] as usize, p[d + 2] as usize)).collect(),
+                dilation,
+                groups: n.int("group", 1) as usize,
+                output_padding: vec![],
+            };
+            let mask = opt(ins, 4).map(|v| &v.t);
+            one(bias_channels(t.deform_conv(w, off, mask, &o), opt(ins, 3)))
         }
         "TopK" => {
             let t = t!(x());
@@ -548,17 +657,8 @@ pub fn run(n: &Node, ins: &[Option<V>]) -> Option<Out> {
         "MaxPool" => {
             let t = t!(x());
             if n.outputs > 1 {
-                if n.int("storage_order", 0) != 0 {
-                    bail!("column-major MaxPool indices");
-                }
-                // ONNX counts over the whole tensor, PyTorch within each plane.
-                let (y, i) = t.max_pool_with_indices(&pool_options(n, t));
-                let plane: usize = t.shape()[2..].iter().product();
-                let (b, c) = (t.shape()[0], t.shape()[1]);
-                let base: Vec<i32> = (0..b * c).map(|p| (p * plane) as i32).collect();
-                let mut bs = vec![b, c];
-                bs.extend(vec![1; t.rank() - 2]);
-                let i = &i + &Tensor::from_i32(base, &bs, dev);
+                let column = n.int("storage_order", 0) == 1;
+                let (y, i) = t.max_pool_global_indices(&pool_options(n, t), column);
                 return Some(Ok(vec![V::new(y), V::new(i)]));
             }
             one(t.max_pool(&pool_options(n, t)).to_dtype(t.dtype()))
@@ -899,14 +999,26 @@ pub fn run(n: &Node, ins: &[Option<V>]) -> Option<Out> {
             let zp = opt(ins, 2);
             let dims = t.shape().to_vec();
             let ch = |v: &Tensor| per_axis(n, v, &dims);
-            let mut q = (&t / &ch(scale)).round();
+            // The type of the zero point, else `output_dtype`, else uint8.
+            let to = match (zp, n.int("output_dtype", 0)) {
+                (Some(z), _) => z.t.dtype(),
+                (None, 0) => DType::U8,
+                (None, d) => t!(crate::ops::onnx_type(d)),
+            };
+            let mut q = &t / &ch(scale);
+            if !to.is_small_float() {
+                q = q.round();
+            }
             if let Some(z) = zp {
                 q = &q + &ch(&z.t.to_dtype(DType::F32));
             }
-            let signed = zp.is_some_and(|z| z.t.dtype() == DType::I32 && z.ints().iter().any(|&v| v < 0)) || n.int("output_dtype", 0) == 3;
-            let (lo, hi) = if signed { (-128.0, 127.0) } else { (0.0, 255.0) };
-            let q = q.clamp(lo, hi);
-            one(if signed { q.to_dtype(DType::I32) } else { q.to_dtype(DType::U8) })
+            if to.is_small_float() {
+                return Some(Ok(vec![V::new(crate::ops::cast(n, &q, to))]));
+            }
+            let bits = if to == DType::I32 { 32 } else { to.bits().unwrap() as i32 };
+            let signed = !matches!(to, DType::U8 | DType::U16 | DType::U4 | DType::U2);
+            let (lo, hi) = if signed { (-(2f64.powi(bits - 1)), 2f64.powi(bits - 1) - 1.0) } else { (0.0, 2f64.powi(bits) - 1.0) };
+            one(q.clamp(lo as f32, hi as f32).to_dtype(to))
         }
         "DequantizeLinear" => {
             let t = t!(x()).to_dtype(DType::F32);
@@ -922,7 +1034,8 @@ pub fn run(n: &Node, ins: &[Option<V>]) -> Option<Out> {
         "Einsum" => {
             let eq = n.string("equation", "");
             let all: Vec<&Tensor> = ins.iter().flatten().map(|v| &v.t).collect();
-            one(t!(einsum(&eq, &all)))
+            let y = Tensor::einsum(&eq, &all);
+            one(if all[0].dtype().is_float() { y } else { y.to_dtype(DType::I32) })
         }
         "Col2Im" => {
             let t = t!(x());
@@ -989,9 +1102,17 @@ fn recurrent(n: &Node, ins: &[Option<V>]) -> Result<Vec<V>, String> {
         opt(ins, i).map(|v| if batch_first { v.t.permute(&[1, 0, 2]) } else { v.t.clone() })
     };
     let (h0, c0) = (state(5), state(6));
-    if n.has("clip") || n.has("activations") || (n.op == "LSTM" && opt(ins, 7).is_some()) || n.int("input_forget", 0) == 1 {
-        return Err("clip, activations, peepholes or input_forget".into());
+    if n.has("clip") || n.has("activations") || n.int("input_forget", 0) == 1 {
+        return Err("clip, activations or input_forget".into());
     }
+    // Peepholes `[dirs, 3 * hidden]` in ONNX order i, o, f; forja takes i, f, o.
+    let peep = |d: usize| {
+        opt(ins, 7).filter(|_| n.op == "LSTM").map(|p| {
+            let p = p.t.narrow(0, d, 1).reshape(&[3 * hidden]);
+            let part = |g: usize| p.narrow(0, g * hidden, hidden);
+            Tensor::cat(&[&part(0), &part(2), &part(1)], 0)
+        })
+    };
     let gates = match n.op {
         "LSTM" => 4,
         "GRU" => 3,
@@ -1029,7 +1150,10 @@ fn recurrent(n: &Node, ins: &[Option<V>]) -> Result<Vec<V>, String> {
                     (Some(a), Some(b)) => Some(a + b),
                     _ => None,
                 };
-                let (y, h, c) = nn::lstm(&xb, (&h, &c), &wd, &rd, bias.as_ref(), reverse);
+                let (y, h, c) = match peep(d) {
+                    Some(p) => nn::lstm_peephole(&xb, (&h, &c), &wd, &rd, bias.as_ref(), &p, reverse),
+                    None => nn::lstm(&xb, (&h, &c), &wd, &rd, bias.as_ref(), reverse),
+                };
                 (y, h, Some(c))
             }
             "GRU" => {
@@ -1215,83 +1339,3 @@ fn loss(n: &Node, ins: &[Option<V>]) -> Result<Vec<V>, String> {
     Ok(out)
 }
 
-/// Einsum through permutes, broadcasting products and sums. Repeated letters in one operand take
-/// its diagonal.
-fn einsum(eq: &str, ops: &[&Tensor]) -> Result<Tensor, String> {
-    let eq = eq.replace(' ', "");
-    let (lhs, rhs) = match eq.split_once("->") {
-        Some((l, r)) => (l.to_string(), Some(r.to_string())),
-        None => (eq.clone(), None),
-    };
-    let terms: Vec<String> = lhs.split(',').map(String::from).collect();
-    if terms.len() != ops.len() || eq.contains("...") {
-        return Err(format!("einsum {eq}"));
-    }
-    let out: String = match rhs {
-        Some(r) => r,
-        None => {
-            let mut letters: Vec<char> = terms.concat().chars().collect();
-            letters.sort();
-            letters.iter().filter(|c| terms.concat().matches(**c).count() == 1).collect()
-        }
-    };
-    let mut all: Vec<char> = out.chars().collect();
-    for t in &terms {
-        for ch in t.chars() {
-            if !all.contains(&ch) {
-                all.push(ch);
-            }
-        }
-    }
-    let mut sizes = std::collections::HashMap::new();
-    let mut acc: Option<Tensor> = None;
-    for (t, x) in terms.iter().zip(ops) {
-        let mut x = x.to_dtype(DType::F32);
-        let mut letters: Vec<char> = t.chars().collect();
-        // Diagonals of repeated letters.
-        let repeat = |l: &[char]| (0..l.len()).find_map(|i| (i + 1..l.len()).find(|&j| l[j] == l[i]).map(|j| (i, j)));
-        while let Some((i, j)) = repeat(&letters) {
-            let st: Vec<usize> = (0..x.rank()).map(|a| x.shape()[a + 1..].iter().product()).collect();
-            let mut shape = x.shape().to_vec();
-            shape.remove(j);
-            let len: usize = shape.iter().product();
-            let sst: Vec<usize> = (0..shape.len()).map(|a| shape[a + 1..].iter().product()).collect();
-            let pos: Vec<u32> = (0..len)
-                .map(|p| {
-                    let mut off = 0;
-                    for a in 0..shape.len() {
-                        let v = p / sst[a] % shape[a];
-                        let src = if a < j { a } else { a + 1 };
-                        off += v * st[src];
-                        if a == i {
-                            off += v * st[j];
-                        }
-                    }
-                    off as u32
-                })
-                .collect();
-            x = x.take(&pos).reshape(&shape);
-            letters.remove(j);
-        }
-        for (ch, &s) in letters.iter().zip(x.shape()) {
-            sizes.insert(*ch, s);
-        }
-        // To the order of `all`, with size-1 axes for letters it lacks.
-        let perm: Vec<usize> = all.iter().filter_map(|c| letters.iter().position(|l| l == c)).collect();
-        let x = x.permute(&perm);
-        let present: Vec<char> = all.iter().filter(|c| letters.contains(c)).copied().collect();
-        let shape: Vec<usize> = all.iter().map(|c| if present.contains(c) { x.shape()[present.iter().position(|p| p == c).unwrap()] } else { 1 }).collect();
-        let x = x.reshape(&shape);
-        acc = Some(match acc {
-            Some(a) => &a * &x,
-            None => x,
-        });
-    }
-    let mut y = acc.unwrap();
-    let k = out.len();
-    for a in (k..all.len()).rev() {
-        y = y.sum_axis(a as isize);
-    }
-    let shape: Vec<usize> = out.chars().map(|c| sizes[&c]).collect();
-    Ok(y.reshape(&shape))
-}

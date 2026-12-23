@@ -75,7 +75,7 @@ Un producto añade su kernel sin tocar forja: `forja::custom::Kernel` lleva el m
 | C con las macros de `kernels.c` | `hip:N` y `opencl:N`, compilado al usarlo; `cuda:N` si encuentra NVRTC (`FORJA_NVRTC_LIB`) |
 | PTX | `cuda:N` |
 
-Las operaciones nuevas del trait `Backend` son variantes de `Unary` (`Sin`, `Cos`, `Erf`, `Erfc`, `Floor`), `Binary` (`Max`, `Min`, `Pow`, `Keep`) y `Reduce` (`Min`, `Prod`). `fold` recibe ahora ventanas de 1 a 3 ejes con dilatación (`Fold`), y `custom` es opcional. Todo lo demás de la fase 2 (convoluciones de cualquier rango, pooling, normalizaciones, interpolación, índices, recurrentes, FFT) se compone con eso.
+Las operaciones nuevas del trait `Backend` son variantes de `Unary` (`Sin`, `Cos`, `Erf`, `Erfc`, `Floor`), `Binary` (`Max`, `Min`, `Pow`, `Keep`) y `Reduce` (`Min`, `Prod`). `fold` recibe ahora ventanas de 1 a 3 ejes con dilatación (`Fold`), y `custom` es opcional. También son opcionales `normalize` (media y varianza de cada fila en una pasada), `depthwise` (convolución por canales y sus dos gradientes) y `lstm_cell` (un paso del LSTM sin gradientes): de momento solo los tiene la CPU, y sin ellos se compone. Todo lo demás de la fase 2 (convoluciones de cualquier rango, pooling, normalizaciones, interpolación, índices, recurrentes, FFT) se compone con eso.
 
 ## Archivos generados
 
@@ -89,6 +89,12 @@ Las operaciones nuevas del trait `Backend` son variantes de `Unary` (`Sin`, `Cos
 | `docs/ONNX.md` | `python scripts/onnx_node_tests.py DIR` (con `onnx`) y `cargo run --release --example onnx_ops -- DIR --report docs/ONNX.md` |
 
 Un test falla si `kernels.c` cambia y el PTX no.
+
+## Tipos elementales
+
+CPU, Vulkan, CUDA, HIP y OpenCL convierten los 22 tipos elementales. Los de 2 y 4 bits empiezan por los bits bajos de cada byte. `to_dtype` sigue `ml_dtypes`; `to_dtype_saturated` limita el rango de float8 y float4 como `Cast` de ONNX. `F64`, `I64` y `U64` ocupan dos palabras, pero no amplían la precisión de las operaciones.
+
+PyTorch 2.16 en CPU satura E4M3FN y usa `0x7f` para NaN positivo en E5M2, mientras que `ml_dtypes` 0.7 usa `0x7e`. Al decodificar NaN también difieren los bits de carga útil. Se usa la representación de `ml_dtypes`; en la conversión saturada OpenCL puede cambiar el signo de NaN.
 
 ## Código de terceros
 

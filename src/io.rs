@@ -1,89 +1,84 @@
 //! Safetensors files.
 
 use crate::nn::Param;
+use crate::optim::Optimizer;
 use crate::{DType, Device, Error, Result, Tensor};
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 fn format_err(e: impl std::fmt::Display) -> Error {
     Error::Format(e.to_string())
 }
 
-/// The type with the same bytes in a file, if there is one.
-fn native(dtype: Dtype) -> Option<DType> {
-    Some(match dtype {
-        Dtype::F32 => DType::F32,
-        Dtype::F16 => DType::F16,
-        Dtype::BF16 => DType::BF16,
-        Dtype::I32 => DType::I32,
-        Dtype::U8 => DType::U8,
-        Dtype::BOOL => DType::Bool,
-        _ => return None,
-    })
+/// The types with the same bytes in a file and in forja. `F8_E4M3` is the FN variant, as in
+/// PyTorch, and `F4` is E2M1 two per byte.
+const SAME: [(Dtype, DType); 18] = [
+    (Dtype::F32, DType::F32),
+    (Dtype::F16, DType::F16),
+    (Dtype::BF16, DType::BF16),
+    (Dtype::F64, DType::F64),
+    (Dtype::I32, DType::I32),
+    (Dtype::U8, DType::U8),
+    (Dtype::BOOL, DType::Bool),
+    (Dtype::I8, DType::I8),
+    (Dtype::I16, DType::I16),
+    (Dtype::U16, DType::U16),
+    (Dtype::U32, DType::U32),
+    (Dtype::I64, DType::I64),
+    (Dtype::U64, DType::U64),
+    (Dtype::F8_E4M3, DType::F8E4M3FN),
+    (Dtype::F8_E4M3FNUZ, DType::F8E4M3FNUZ),
+    (Dtype::F8_E5M2, DType::F8E5M2),
+    (Dtype::F8_E5M2FNUZ, DType::F8E5M2FNUZ),
+    (Dtype::F4, DType::F4E2M1),
+];
+
+/// Reads every tensor in the type it is stored in. 64-bit types are stored whole and computed in
+/// 32 bits (see [`DType`]).
+pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<BTreeMap<String, Tensor>> {
+    parse(&std::fs::read(path)?, device)
 }
 
-/// Reads every tensor in the type it is stored in. F64 becomes `F32` and the other integers `I32`;
-/// one that does not fit is an error.
-pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<BTreeMap<String, Tensor>> {
-    let bytes = std::fs::read(path)?;
-    let file = SafeTensors::deserialize(&bytes).map_err(format_err)?;
+fn parse(bytes: &[u8], device: &Device) -> Result<BTreeMap<String, Tensor>> {
+    let file = SafeTensors::deserialize(bytes).map_err(format_err)?;
     let mut out = BTreeMap::new();
     for (name, view) in file.tensors() {
-        let (raw, shape) = (view.data(), view.shape());
-        if let Some(dtype) = native(view.dtype()) {
-            let t = Tensor::from_bytes(raw, shape, dtype, device);
-            out.insert(name.to_string(), t);
-            continue;
-        }
-        macro_rules! integers {
-            ($t:ty) => {{
-                let values = raw.as_chunks().0.iter().map(|&b| <$t>::from_le_bytes(b));
-                let values: std::result::Result<Vec<i32>, _> = values.map(i32::try_from).collect();
-                let values = values.map_err(|e| Error::Format(format!("{name}: {e}")))?;
-                Tensor::from_i32(values, shape, device)
-            }};
-        }
-        let t = match view.dtype() {
-            Dtype::F64 => {
-                let values = raw.as_chunks().0.iter();
-                let values = values.map(|&b| f64::from_le_bytes(b) as f32).collect();
-                Tensor::from_vec(values, shape, device)
-            }
-            Dtype::I8 => integers!(i8),
-            Dtype::I16 => integers!(i16),
-            Dtype::U16 => integers!(u16),
-            Dtype::U32 => integers!(u32),
-            Dtype::I64 => integers!(i64),
-            Dtype::U64 => integers!(u64),
-            other => {
-                return Err(Error::Format(format!(
-                    "{name}: unsupported dtype {other:?}"
-                )));
-            }
+        let Some(&(_, dtype)) = SAME.iter().find(|(d, _)| *d == view.dtype()) else {
+            let why = format!("{name}: unsupported dtype {:?}", view.dtype());
+            return Err(Error::Format(why));
         };
+        let t = Tensor::from_bytes(view.data(), view.shape(), dtype, device);
         out.insert(name.to_string(), t);
     }
     Ok(out)
 }
 
-/// Writes every tensor in its type. The format has no quantized types: they are an error.
+/// Writes every tensor in its type. The format has no quantized types nor 4- and 2-bit
+/// integers, and an `F4E2M1` tensor must fill whole bytes: others are an error.
 pub fn save(path: impl AsRef<Path>, tensors: &BTreeMap<String, Tensor>) -> Result<()> {
+    std::fs::write(path, serialize(tensors, None)?)?;
+    Ok(())
+}
+
+fn serialize(
+    tensors: &BTreeMap<String, Tensor>,
+    metadata: Option<HashMap<String, String>>,
+) -> Result<Vec<u8>> {
     let mut data = Vec::with_capacity(tensors.len());
     for (name, t) in tensors {
-        let dtype = match t.dtype() {
-            DType::F32 => Dtype::F32,
-            DType::F16 => Dtype::F16,
-            DType::BF16 => Dtype::BF16,
-            DType::I32 => Dtype::I32,
-            DType::U8 => Dtype::U8,
-            DType::Bool => Dtype::BOOL,
-            other => {
-                return Err(Error::Format(format!(
-                    "{name}: safetensors has no type for {other:?}"
-                )));
-            }
+        let Some(&(dtype, _)) = SAME.iter().find(|(_, d)| *d == t.dtype()) else {
+            let why = format!("{name}: safetensors has no type for {:?}", t.dtype());
+            return Err(Error::Format(why));
         };
+        if !(t.len() * dtype.bitsize()).is_multiple_of(8) {
+            let why = format!(
+                "{name}: {} elements of {:?} do not fill whole bytes",
+                t.len(),
+                t.dtype()
+            );
+            return Err(Error::Format(why));
+        }
         data.push((name, dtype, t.shape().to_vec(), t.to_bytes()));
     }
     let views = data
@@ -93,11 +88,7 @@ pub fn save(path: impl AsRef<Path>, tensors: &BTreeMap<String, Tensor>) -> Resul
             Ok((name.as_str(), view))
         })
         .collect::<Result<Vec<_>>>()?;
-    std::fs::write(
-        path,
-        safetensors::serialize(views, None).map_err(format_err)?,
-    )?;
-    Ok(())
+    safetensors::serialize(views, metadata).map_err(format_err)
 }
 
 pub fn save_params(path: impl AsRef<Path>, params: &[(String, Param)]) -> Result<()> {
@@ -114,6 +105,17 @@ pub fn load_params(path: impl AsRef<Path>, params: &[(String, Param)]) -> Result
         return Ok(());
     };
     let file = load(path, first.get().device())?;
+    matching(&file, params)?
+        .into_iter()
+        .for_each(|(p, t)| p.set(t));
+    Ok(())
+}
+
+/// The tensor of `file` for every parameter, checked.
+fn matching<'a>(
+    file: &'a BTreeMap<String, Tensor>,
+    params: &'a [(String, Param)],
+) -> Result<Vec<(&'a Param, &'a Tensor)>> {
     let mut found = Vec::with_capacity(params.len());
     for (name, p) in params {
         let t = file
@@ -128,6 +130,60 @@ pub fn load_params(path: impl AsRef<Path>, params: &[(String, Param)]) -> Result
         }
         found.push((p, t));
     }
-    found.into_iter().for_each(|(p, t)| p.set(t));
+    Ok(found)
+}
+
+const OPTIM: &str = "optim.";
+
+/// Saves a training run so that [`load_checkpoint`] continues it with the same weights: the
+/// parameters under their names (the file also loads with [`load_params`]), the optimizer state
+/// under `optim.`, and `meta` as the file's metadata, for what the loop itself needs, such as the
+/// step and [`crate::Rng::state`].
+///
+/// It writes a temporary file next to `path` and renames it, so an interruption never leaves a
+/// half-written checkpoint.
+pub fn save_checkpoint(
+    path: impl AsRef<Path>,
+    params: &[(String, Param)],
+    optimizer: &dyn Optimizer,
+    meta: &BTreeMap<String, String>,
+) -> Result<()> {
+    let path = path.as_ref();
+    let mut tensors: BTreeMap<String, Tensor> =
+        params.iter().map(|(n, p)| (n.clone(), p.get())).collect();
+    for (name, t) in optimizer.state() {
+        tensors.insert(format!("{OPTIM}{name}"), t);
+    }
+    let meta = meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let bytes = serialize(&tensors, Some(meta))?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Restores what [`save_checkpoint`] wrote into `params` and `optimizer`, and returns the metadata.
+/// On any error neither changes.
+pub fn load_checkpoint(
+    path: impl AsRef<Path>,
+    params: &[(String, Param)],
+    optimizer: &mut dyn Optimizer,
+) -> Result<BTreeMap<String, String>> {
+    let bytes = std::fs::read(path)?;
+    let (_, header) = SafeTensors::read_metadata(&bytes).map_err(format_err)?;
+    let meta = header.metadata().clone().unwrap_or_default();
+    let device = match params.first() {
+        Some((_, p)) => p.get().device().clone(),
+        None => Device::cpu(),
+    };
+    let file = parse(&bytes, &device)?;
+    let found = matching(&file, params)?;
+    let state = file
+        .iter()
+        .filter_map(|(k, t)| Some((k.strip_prefix(OPTIM)?.to_string(), t.clone())))
+        .collect();
+    optimizer.load_state(&state)?;
+    found.into_iter().for_each(|(p, t)| p.set(t));
+    Ok(meta.into_iter().collect())
 }

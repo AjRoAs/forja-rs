@@ -32,11 +32,16 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 |---|---|---|---|
 | Autograd | ✅ | ✅ | ✅ |
 | Segundas derivadas | ❌ | ✅ | No comprobado |
-| Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `i32`, `u8`, `bool` | ✅ | ✅ |
-| Cuantización | 🟡 pesos en 8 formatos de GGUF, solo inferencia | ✅ | ✅ |
+| Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32` | ✅ | ✅ |
+| Cuantización | 🟡 pesos en 15 formatos de GGUF (todos menos los IQ de rejilla), solo inferencia | ✅ | ✅ |
 | Compilación o fusión de operaciones | ❌ | ✅ | ✅ |
-| Varias GPU | ❌ | ✅ | ✅ |
-| Importar ONNX | ❌ | ❌ solo exporta | ✅ |
+| Varias GPU | 🟡 paralelismo de datos, también entre GPU de distinto tipo; el intercambio pasa por la CPU y el modelo no se reparte | ✅ | ✅ |
+| Reanudar un entrenamiento | ✅ modelo, optimizador y generador en un archivo; reanudado da los mismos pesos, bit a bit | ✅ | ✅ |
+| Recorte de gradientes | ✅ por norma y por valor | ✅ | ✅ |
+| Planificadores de la tasa de aprendizaje | 🟡 5: escalones, exponencial, coseno, lineal y en secuencia; ❌ `ReduceLROnPlateau`, `OneCycleLR` | ✅ | ✅ |
+| Recalcular activaciones (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
+| LoRA | ✅ en `Linear`, también sobre pesos cuantizados (QLoRA) | ✅ con PEFT | No comprobado |
+| Importar ONNX | 🟡 ejecuta los tests de operadores; sin lector de modelos | ❌ solo exporta | ✅ |
 | safetensors | ✅ | ✅ con su librería | ✅ |
 | Cargar `.pt` | ❌ | ✅ | ✅ |
 | Carga de datos y métricas | ❌ | ✅ | ✅ |
@@ -58,30 +63,33 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Funciones de pérdida | 2 | más de 20 | más de 10 |
 | Optimizadores | 2: SGD, AdamW | 15 | 11 |
 
-Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/torch_ops.rs` (fixtures de `scripts/gen_ops_fixtures.py`).
+Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/torch_ops.rs` (fixtures de `scripts/gen_ops_fixtures.py`). Los planificadores, el recorte de gradientes y LoRA (con las fórmulas de PEFT), en `tests/training.rs` (fixtures de `scripts/gen_train_fixtures.py`).
 
 ## Operadores de ONNX
 
 Los tests oficiales de operadores de ONNX 1.24.0: 2228, de 206 operadores. La lista completa está en [ONNX.md](ONNX.md).
 
-| | Antes (6562e44) | Ahora |
-|---|---|---|
-| Todos los tests | 794 (35,6 %) | **1623 (72,8 %)** |
-| Los que se pueden guardar en safetensors | 794 de 1942 (40,9 %) | **1623 de 1942 (83,6 %)** |
-| Operadores de la fase 2 (57) | 94 de 739 (12,7 %) | **630 de 739 (85,3 %)** |
-| Operadores con todos sus tests en verde | 60 de 206 | 133 de 206 |
+| | Antes (6562e44) | f4580d6 | df30c41 | Con los tipos nuevos |
+|---|---|---|---|---|
+| Todos los tests | 794 (35,6 %) | 1623 (72,8 %) | 1705 (76,5 %) | **1868 (83,8 %)** |
+| Los que se pueden guardar en safetensors | 794 de 1942 (40,9 %) | 1623 de 1942 (83,6 %) | 1705 de 1942 (87,8 %) | **1868 de 2102 (88,9 %)** |
+| Operadores de la fase 2 (57) | 94 de 739 (12,7 %) | 630 de 739 (85,3 %) | 710 de 739 (96,1 %) | **710 de 739 (96,1 %)** |
+| Operadores con todos sus tests en verde | 60 de 206 | 133 de 206 | 145 de 206 | 148 de 206 |
 
-Los 605 que fallan:
+Se recuperan 160 casos antes descartados por tipo y tres de `QuantizeLinear` (int16, uint16 y simétrica por bloques). `CastLike` pasa 112/112, `QuantizeLinear` 13/13 y `DequantizeLinear` 14/14.
 
-- **286 no se pueden guardar** para forja: cadenas, secuencias, subgrafos (`If`, `Loop`, `Scan`) y los tipos `float8`, `float4`, `int4` e `int2`.
+Los 360 que fallan:
+
+- **126 no se pueden guardar** para forja: cadenas, secuencias, subgrafos (`If`, `Loop`, `Scan`, y las versiones `_expanded` de `AffineGrid` y `LogCumSumExp`) y `float8e8m0` (4).
 - **17 son de otros dominios:** `ai.onnx.ml` y los de entrenamiento.
-- **244 son de operadores que faltan.**
-  - De la fase 2 (66): `GridSample` y `AffineGrid` (22), `LogCumSumExp` y `CumProd` (20), `Unique` (10), `DeformConv` (4), `MaxUnpool` (4), `RoiAlign` (3) y `TensorScatter` (3).
-  - Del resto (178): operaciones de bits (53), `LinearAttention` (25), `GroupedMatMul` (18), productos de enteros y `QLinear*` (12), `Pack` y `Unpack` (12), `NonMaxSuppression` (11), `DynamicQuantizeLinear` y `DequantizePacked` (9), `ImageDecoder` (9), opcionales (8), `TfIdfVectorizer` (7), `Bernoulli` y `RandomUniformLike` (6), `Acos`, `Asin` y `Atan` (6) y `Det` (2).
-- **58 fallan de verdad:**
-  - **No se pueden arreglar sin `float64` ni el generador de NumPy (25):** 18 de `LogSoftmax` en su versión `_expanded`, cuyo grafo hace `Log(ReduceSum)` y en `f32` no puede dar `-3e-8` (PyTorch tampoco); `log1p` cerca de -1 en `float64` (1), los 2 de `DFT` inversa, que esperan el ruido de redondeo de la referencia, y los 4 de `Dropout` en entrenamiento.
+- **178 son de operadores que faltan,** ninguno de la fase 2: operaciones de bits (53), `LinearAttention` (25), `GroupedMatMul` (18), productos de enteros y `QLinear*` (12), `Pack` y `Unpack` (12), `NonMaxSuppression` (11), `DynamicQuantizeLinear` y `DequantizePacked` (9), `ImageDecoder` (9), opcionales (8), `TfIdfVectorizer` (7), `Bernoulli` y `RandomUniformLike` (6), `Acos`, `Asin` y `Atan` (6) y `Det` (2).
+- **39 fallan al ejecutarse:**
+  - **Precisión (7):** al repetir los grafos con `onnx.reference.ReferenceEvaluator` y sus tolerancias originales, pasar de `float32` a `float64` recupera solo `log1p` cerca de -1. Los seis `LogSoftmax` expandidos siguen fallando: `1 + 8,5e-18` redondea a 1 incluso en doble precisión. Requieren cambiar el algoritmo, no solo el tipo.
+  - **Otros problemas numéricos o aleatorios (18):** 12 `LogSoftmax` expandidos en `float16` y `float32`, 2 `DFT` inversas que esperan el ruido de redondeo de la referencia y 4 `Dropout` en entrenamiento.
   - **Redondeo de `bf16` (11):** `Attention` difiere de la referencia en el último bit.
-  - **Por hacer (22):** las reducciones `mean`, `max`, `min` y `mul` de `ScatterElements` y `ScatterND` (12), cuantización a `int16`, `uint16` y simétrica por bloques (3), `Einsum` con `...` y escalares (2), `Gemm` vacío en su versión `_expanded` (2), LSTM con mirillas (1), índices de `MaxPool` en orden de columnas (1) y `AveragePool` con `ceil_mode` y `count_include_pad` a la vez, donde la referencia de ONNX no coincide con PyTorch (1).
+  - **Por hacer (3):** `Gemm` vacío en su versión `_expanded` (2) y `AveragePool` con `ceil_mode` y `count_include_pad` a la vez, donde la referencia de ONNX no coincide con PyTorch (1).
+
+`scripts/onnx_node_tests.py` guardaba los escalares como listas de un elemento (`np.ascontiguousarray` les añade un eje); ya no, y pasa `test_einsum_scalar`.
 
 La precisión importa: `log_softmax` y `logsumexp` dejan fuera de la suma el término del máximo y usan `ln_1p`, así que `log_softmax([0, -18, -20])` da `-1,7e-8` como en `float64`; PyTorch en `f32` da 0.
 
@@ -103,6 +111,29 @@ conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada.
 **PyTorch gana en casi todo.** En CUDA va 1,3 veces por delante en productos de matrices, 1,4 en conv2d y 2,7 en softmax. forja gana en CPU en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Los tiempos de Burn no se han medido.
 
 En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`.
+
+### Operaciones de la fase 2 en modelos de voz
+
+Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scripts/bench_ops.py`). Milisegundos, mínimo de 7 repeticiones tras 2 de calentamiento. En CPU se tomó el mínimo de 5 rondas alternadas (2 para wav2vec2 tras descartar una variante); en CUDA, una ronda. El LSTM de forja se volvió a medir sin gradientes (3 rondas en CPU, 1 en CUDA); se omite su dato anterior porque registraba el grafo. Con carga de 26 a 41 en 10 núcleos, los tiempos de CPU son orientativos: las diferencias pequeñas no demuestran una mejora.
+
+| Operación | forja CPU antes | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA |
+|---|---|---|---|---|---|
+| conv1d por canales 1024x1000, k 9 (Conformer) | 7,5 | **0,94** | 0,64 | 0,44 | **0,06** |
+| la misma con los dos gradientes | 23 | **1,9** | 2,8 | 1,4 | **0,29** |
+| conv1d 512x1000, k 3, dilatación 3 (ECAPA) | 7,9 | 6,7 | **4,7** | **0,21** | 0,36 |
+| la misma con los dos gradientes | 22 | 19 | **16** | **0,62** | 1,8 |
+| conv1d 768x500, k 128, 16 grupos (wav2vec2) | 77 | 32 | 33 | 3,3 | 3,2 |
+| la misma con los dos gradientes | 322 | 140 | **124** | 9,6 | **7,0** |
+| GroupNorm 512x3200, 512 grupos | 1,9 | 0,77 | **0,09** | 0,44 | **0,05** |
+| GroupNorm 8x256x1000, 32 grupos | 3,3 | 1,2 | **0,20** | 0,57 | **0,06** |
+| LSTM de 4 capas bidireccionales de 128, 589 pasos (pyannote) | — | 78 | **23** | 288 | **9,6** |
+| STFT de 30 s a 16 kHz, 400/160 (Whisper) | 6,8 | 4,1 | **1,1** | 0,31 | **0,09** |
+
+- **Convolución por canales:** la CPU tiene ahora un núcleo propio para ella y sus dos gradientes (`Backend::depthwise`, opcional), sin copiar ventanas. Es 8 veces más rápida que antes y, con gradientes, más que PyTorch.
+- **Normalización:** `Backend::normalize` fusiona la normalización por filas en CPU. La escala y el sesgo se aplican aparte. PyTorch sigue entre 6 y 9 veces por delante.
+- **STFT:** se reutilizan los senos y cosenos y se incorpora la ventana antes de un único producto. En CUDA bajó de 6,40 a 0,31 ms; sigue siendo `O(n²)` por trama.
+- **Convolución con grupos o dilatación:** sigue copiando sus ventanas. La variante grupo a grupo fue más lenta y se descartó. El código de estas dos filas no cambió; la variación entre rondas refleja la carga.
+- **LSTM:** `Backend::lstm_cell` fusiona las puertas en CPU durante la inferencia. En CUDA sigue compuesto y tarda 30 veces más que PyTorch con cuDNN.
 
 ### Entre dispositivos, con forja
 
@@ -129,8 +160,20 @@ Una capa de 4096x4096 con 1, 16 y 256 filas de activaciones, en milisegundos. CP
 | `Q5_K` | 11 | **0,13 / 0,45 / 3,6** | 0,25 / 0,70 / 4,1 | 0,07 / 0,48 / 0,87 |
 | `Q6_K` | 13 | **0,14 / 0,48 / 4,0** | 0,32 / 0,90 / 4,5 | 0,07 / 0,48 / 0,88 |
 
-- **forja gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
-- **Precisión:** los bytes cuantizados son idénticos a los de ggml. En CPU, los productos también redondean las activaciones a 8 bits: error de hasta el 1 % del valor mayor. En GPU no se redondean.
+Los formatos de 2 y 3 bits, los de tabla y los ternarios se midieron con otros procesos cargando la máquina (carga 18-36): forja y ggml alternados por formato, mejor de tres rondas. Valen para comparar dentro de la fila, no con las filas de arriba.
+
+| Pesos | MiB | forja CPU | ggml CPU | forja CUDA |
+|---|---|---|---|---|
+| `Q2_K` | 5,3 | **0,10 / 0,69 / 6,8** | 0,17 / 1,10 / 7,0 | 0,07 / 0,47 / 0,86 |
+| `Q3_K` | 6,9 | 0,28 / **0,87** / 7,2 | **0,20** / 1,25 / **6,4** | 0,08 / 0,48 / 0,87 |
+| `IQ4_NL` | 9,0 | 0,17 / **0,79 / 8,1** | **0,11** / 1,32 / 20,1 | 0,06 / 0,48 / 0,87 |
+| `IQ4_XS` | 8,5 | **0,13 / 0,63 / 5,5** | 0,31 / 1,54 / 7,3 | 0,07 / 0,48 / 0,87 |
+| `MXFP4` | 8,5 | 0,17 / **0,77 / 7,6** | **0,16** / 2,80 / 42,9 | 0,07 / 0,48 / 0,87 |
+| `TQ1_0` | 3,4 | 0,15 / **0,67 / 5,5** | **0,11** / 1,45 / 23,9 | 0,07 / 0,46 / 0,85 |
+| `TQ2_0` | 4,1 | 0,08 / 0,58 / **5,7** | **0,06 / 0,55** / 11,2 | 0,06 / 0,46 / 0,85 |
+
+- **forja gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. De los nuevos, en todos desde 16 filas salvo `Q3_K` con 256 y `TQ2_0` con 16, y con una fila en `Q2_K` e `IQ4_XS`. ggml gana con una fila en `Q3_K`, los de tabla y los ternarios. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
+- **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0. En CPU, los productos también redondean las activaciones a 8 bits: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml). En los formatos de bloques de 256 el resultado coincide con el de ggml hasta 1e-6. En GPU no se redondean.
 - **CUDA** no se ha comparado con ggml. Desde 9 filas cuantizadas (17 en `f16` y `bf16`) pasa los pesos a `f32` en una copia temporal de hasta 256 MiB.
 
 ## Fuentes

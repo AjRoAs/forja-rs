@@ -226,10 +226,41 @@ pub fn lstm(
     bias: Option<&Tensor>,
     reverse: bool,
 ) -> (Tensor, Tensor, Tensor) {
+    lstm_cells(x, (h0, c0), w_ih, w_hh, bias, None, reverse)
+}
+
+/// [`lstm`] with peephole connections, as ONNX `LSTM` with input `P`: `peephole` `[3 * hidden]`
+/// holds the weights of the cell state in the gates `i`, `f` and `o`, in that order. The input and
+/// forget gates see the previous cell state, the output gate the new one.
+pub fn lstm_peephole(
+    x: &Tensor,
+    (h0, c0): (&Tensor, &Tensor),
+    w_ih: &Tensor,
+    w_hh: &Tensor,
+    bias: Option<&Tensor>,
+    peephole: &Tensor,
+    reverse: bool,
+) -> (Tensor, Tensor, Tensor) {
+    lstm_cells(x, (h0, c0), w_ih, w_hh, bias, Some(peephole), reverse)
+}
+
+fn lstm_cells(
+    x: &Tensor,
+    (h0, c0): (&Tensor, &Tensor),
+    w_ih: &Tensor,
+    w_hh: &Tensor,
+    bias: Option<&Tensor>,
+    peephole: Option<&Tensor>,
+    reverse: bool,
+) -> (Tensor, Tensor, Tensor) {
     let &[batch, time, _] = x.shape() else {
         panic!("lstm needs [batch, time, input], got {:?}", x.shape())
     };
     let hidden = w_hh.shape()[1];
+    let peep = peephole.map(|p| {
+        assert_eq!(p.shape(), [3 * hidden], "peephole weights for {hidden} units");
+        (p.narrow(0, 0, hidden), p.narrow(0, hidden, hidden), p.narrow(0, 2 * hidden, hidden))
+    });
     // Input projections of every step in one product.
     let mut xs = x.matmul_t(w_ih);
     if let Some(b) = bias {
@@ -240,9 +271,22 @@ pub fn lstm(
     for step in 0..time {
         let t = if reverse { time - 1 - step } else { step };
         let gates = &xs.narrow(1, t, 1).reshape(&[batch, 4 * hidden]) + &h.matmul_t(w_hh);
+        if let Some((hn, cn)) = Tensor::lstm_cell(&gates, &c, peephole) {
+            (h, c) = (hn, cn);
+            outs[t] = Some(h.reshape(&[batch, 1, hidden]));
+            continue;
+        }
         let gate = |i: usize| gates.narrow(1, i * hidden, hidden);
-        let (i, f, g, o) = (gate(0).sigmoid(), gate(1).sigmoid(), gate(2).tanh(), gate(3).sigmoid());
+        let (i, f, g, o) = match &peep {
+            Some((pi, pf, _)) => (&gate(0) + &(&c * pi), &gate(1) + &(&c * pf), gate(2), gate(3)),
+            None => (gate(0), gate(1), gate(2), gate(3)),
+        };
+        let (i, f, g) = (i.sigmoid(), f.sigmoid(), g.tanh());
         c = &(&f * &c) + &(&i * &g);
+        let o = match &peep {
+            Some((_, _, po)) => (&o + &(&c * po)).sigmoid(),
+            None => o.sigmoid(),
+        };
         h = &o * &c.tanh();
         outs[t] = Some(h.reshape(&[batch, 1, hidden]));
     }

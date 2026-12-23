@@ -94,6 +94,7 @@ case("unfold", lambda x: F.unfold(x, (2, 3), dilation=(1, 2), padding=1, stride=
 case("fold", lambda x: F.fold(x, (5, 6), (2, 2)), r(2, 12, 20))
 y, i = F.max_pool2d(torch.arange(2 * 3 * 7 * 6.0).reshape(2, 3, 7, 6).sin(), 3, 2, padding=1, return_indices=True)
 out["max_pool_indices.i"] = i.float()
+out["max_pool_indices.column"] = (torch.arange(6).reshape(2, 3, 1, 1) * 42 + (i % 6) * 7 + i // 6).float()
 
 # ---- normalizations ----
 case("batch_norm", lambda x, w, b: F.batch_norm(x, None, None, w, b, training=True), r(4, 3, 5, 2), r(3), r(3))
@@ -200,6 +201,110 @@ out["windows.hann"] = torch.hann_window(10)
 out["windows.hann_symmetric"] = torch.hann_window(10, periodic=False)
 out["windows.hamming"] = torch.hamming_window(10)
 out["windows.blackman"] = torch.blackman_window(10)
+
+# ---- scans ----
+case("logaddexp", torch.logaddexp, r(4, 5) * 3, r(4, 5) * 3)
+z = r(3, 6, 2)
+z[0, 2, 0] = 0.0
+z[1, 1, 1] = z[1, 4, 1] = 0.0  # one zero and two zeros in a line: the gradient must not divide
+case("cumprod", lambda x: torch.cumprod(x, 1), z)
+case("cumprod_rev_excl", lambda x: torch.cat([torch.flip(torch.cumprod(torch.flip(x, [1]), 1), [1])[:, 1:],
+                                              torch.ones(3, 1, 2)], 1), pos(3, 6, 2) + 0.5)
+case("logcumsumexp", lambda x: torch.logcumsumexp(x, 1), r(3, 7, 2) * 4)
+case("logcumsumexp_rev", lambda x: torch.flip(torch.logcumsumexp(torch.flip(x, [0]), 0), [0]), r(5, 3) * 4)
+
+# ---- sampling ----
+u = lambda *s, lo=-1.2, hi=1.2: torch.rand(*s) * (hi - lo) + lo
+gs = lambda mode, pad, ac: lambda x, g: F.grid_sample(x, g, mode=mode, padding_mode=pad, align_corners=ac)
+case("grid_bilinear", gs("bilinear", "zeros", False), r(2, 3, 5, 6), u(2, 4, 7, 2))
+case("grid_bilinear_border_ac", gs("bilinear", "border", True), r(2, 3, 5, 6), u(2, 4, 7, 2))
+case("grid_bilinear_reflection", gs("bilinear", "reflection", False), r(2, 3, 5, 6), u(2, 4, 7, 2, lo=-2.6, hi=2.6))
+case("grid_nearest", gs("nearest", "zeros", False), r(2, 3, 5, 6), u(2, 4, 7, 2))
+case("grid_bicubic", gs("bicubic", "zeros", False), r(2, 3, 5, 6), u(2, 4, 7, 2))
+case("grid_bicubic_border", gs("bicubic", "border", False), r(1, 2, 5, 6), u(1, 4, 7, 2, lo=-1.5, hi=1.5))
+case("grid_bicubic_reflection_ac", gs("bicubic", "reflection", True), r(1, 2, 5, 6), u(1, 4, 7, 2, lo=-2.6, hi=2.6))
+case("grid_trilinear", gs("bilinear", "zeros", True), r(1, 2, 3, 4, 5), u(1, 2, 3, 4, 3))
+case("grid_3d_nearest_border", gs("nearest", "border", False), r(1, 2, 3, 4, 5), u(1, 2, 3, 4, 3))
+case("affine_grid", lambda t: F.affine_grid(t, [2, 3, 4, 5], align_corners=False), r(2, 2, 3))
+case("affine_grid_3d_ac", lambda t: F.affine_grid(t, [1, 2, 3, 4, 5], align_corners=True), r(1, 3, 4))
+from torchvision.ops import deform_conv2d, roi_align  # noqa: E402
+
+case("deform_conv", lambda x, w, o, m: deform_conv2d(x, o, w, stride=(2, 1), padding=(1, 2), dilation=(1, 2), mask=m),
+     r(2, 4, 7, 8), r(6, 2, 3, 3), r(2, 36, 4, 8) * 1.5, torch.rand(2, 18, 4, 8))
+case("deform_conv_plain", lambda x, w, o: deform_conv2d(x, o, w, padding=1), r(1, 3, 5, 6), r(2, 3, 3, 3),
+     r(1, 18, 5, 6) * 2)
+# Boxes [x1, y1, x2, y2] of images 1, 0, 1; the batch column is the same formula in the Rust test.
+boxes = torch.tensor([[1.0, 2.0, 9.5, 7.0], [0.0, 0.5, 4.0, 4.0], [3.2, -1.0, 13.0, 9.9]])
+batch = torch.tensor([[1.0], [0.0], [1.0]])
+case("roi_align", lambda x, b: roi_align(x, torch.cat([batch, b], 1), (3, 4), 0.5, 2, aligned=True),
+     r(2, 3, 10, 12), boxes * 2)
+case("roi_align_adaptive", lambda x, b: roi_align(x, torch.cat([batch, b], 1), (2, 3), 1.0, 0, aligned=False),
+     r(2, 3, 10, 12), boxes)
+src = torch.arange(2 * 3 * 7 * 6.0).reshape(2, 3, 7, 6).cos()
+_, unpool_idx = F.max_pool2d(src, 2, return_indices=True)
+case("max_unpool", lambda x: F.max_unpool2d(x, unpool_idx, 2, output_size=(7, 6)), r(2, 3, 3, 3))
+
+# ---- scatter reductions (index as gather_idx) ----
+for red, inc, a, b in [("sum", False, r, r), ("prod", True, pos, pos), ("prod", False, pos, pos),
+                       ("mean", True, r, r), ("mean", False, r, r), ("amax", True, ties, ties),
+                       ("amin", True, ties, ties), ("amax", False, r, r), ("amin", False, r, r)]:
+    case(f"scatter_{red}{'' if inc else '_noself'}",
+         lambda x, s, red=red, inc=inc: x.scatter_reduce(1, idx, s, red, include_self=inc), a(3, 4, 2), b(3, 5, 2))
+
+# ---- unique (no gradient) ----
+q = ties(3, 8)
+out["unique.x"] = q
+v, inv, cnt = torch.unique(q, sorted=True, return_inverse=True, return_counts=True)
+out["unique.values"], out["unique.inverse"], out["unique.counts"] = v, inv.flatten().float(), cnt.float()
+q2 = torch.randint(0, 2, (2, 7)).float()
+out["unique_dim.x"] = q2
+v, inv, cnt = torch.unique(q2, sorted=True, return_inverse=True, return_counts=True, dim=1)
+out["unique_dim.values"], out["unique_dim.inverse"], out["unique_dim.counts"] = v, inv.float(), cnt.float()
+
+# ---- einsum ----
+for n, eq, shapes in [("einsum_bmm", "bij,bjk->bik", [(2, 3, 4), (2, 4, 5)]),
+                      ("einsum_ellipsis", "...ij,...jk->...ik", [(2, 1, 3, 4), (5, 4, 2)]),
+                      ("einsum_diagonal", "...ii->...i", [(2, 3, 3)]),
+                      ("einsum_chain", "ij,jk,kl->il", [(3, 4), (4, 5), (5, 2)]),
+                      ("einsum_implicit", "ij,kj", [(3, 4), (5, 4)]),
+                      ("einsum_outer_sum", "i,j->", [(3,), (4,)]),
+                      ("einsum_trace", "ii", [(4, 4)]),
+                      ("einsum_attention", "bhqd,bhkd->bhqk", [(2, 3, 4, 5), (2, 3, 6, 5)])]:
+    case(n, lambda *xs, eq=eq: torch.einsum(eq, *xs), *(r(*s) for s in shapes))
+
+
+# ---- LSTM with peepholes, written out: no PyTorch module has them ----
+def lstm_peephole(x, w_ih, w_hh, b, p):
+    hidden = w_hh.shape[1]
+    h = c = torch.zeros(x.shape[0], hidden)
+    pi, pf, po = p.chunk(3)
+    ys = []
+    for t in range(x.shape[1]):
+        i, f, g, o = (x[:, t] @ w_ih.T + h @ w_hh.T + b).chunk(4, 1)
+        i, f, g = torch.sigmoid(i + pi * c), torch.sigmoid(f + pf * c), torch.tanh(g)
+        c = f * c + i * g
+        h = torch.sigmoid(o + po * c) * torch.tanh(c)
+        ys.append(h)
+    return torch.stack(ys, 1)
+
+
+case("lstm_peephole", lstm_peephole, r(2, 5, 4), r(12, 4) * 0.5, r(12, 3) * 0.5, r(12) * 0.1, r(9) * 0.5)
+
+# ---- fused paths: depthwise and grouped convolutions, normalization of trailing axes ----
+case("depthwise1d_strided", lambda x, w: F.conv1d(x, w, stride=2, padding=4, dilation=3, groups=5),
+     r(2, 5, 23), r(5, 1, 4))
+case("depthwise2d", lambda x, w: F.conv2d(x, w, stride=(2, 1), padding=(1, 2), dilation=(1, 2), groups=3),
+     r(2, 3, 9, 10), r(3, 1, 3, 3))
+case("depthwise3d", lambda x, w: F.conv3d(x, w, padding=1, groups=2), r(1, 2, 4, 5, 6), r(2, 1, 3, 2, 3))
+case("conv2d_groups_strided", lambda x, w: F.conv2d(x, w, stride=2, padding=1, groups=2), r(2, 4, 9, 8),
+     r(6, 2, 3, 3))
+case("layer_norm", lambda x, w, b: F.layer_norm(x, (4, 6), w, b), r(3, 4, 6) * 3 + 5, r(4, 6), r(4, 6))
+
+for mode, starts in [("linear", [0, 2]), ("circular", [4, 3])]:
+    positions = (torch.tensor(starts)[:, None] + torch.arange(3)) % 5
+    indices = positions[:, None, :, None].expand(2, 2, 3, 4)
+    case(f"tensor_scatter_{mode}", lambda x, s: x.scatter(2, indices, s), r(2, 2, 5, 4), r(2, 2, 3, 4))
+case("pool_column", lambda x: F.max_pool2d(x, 3, 2, padding=1, return_indices=True)[0], r(2, 3, 7, 6))
 
 path = Path(__file__).parent.parent / "tests/data/torch_ops.safetensors"
 save_file({k: v.contiguous() for k, v in out.items()}, path)

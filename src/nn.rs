@@ -3,8 +3,11 @@
 use crate::{DType, Device, Rng, Tensor};
 use std::sync::{Arc, RwLock};
 
+#[path = "nn/lora.rs"]
+mod lora;
 #[path = "nn/more.rs"]
 mod more;
+pub use lora::*;
 pub use more::*;
 
 /// A tensor shared between a layer and its optimizer. It is trainable if its type is a float one.
@@ -61,6 +64,8 @@ fn init(shape: &[usize], fan_in: usize, rng: &mut Rng, device: &Device) -> Param
 pub struct Linear {
     pub weight: Param,
     pub bias: Option<Param>,
+    /// With an adapter, `weight` and `bias` are frozen: see [`Linear::add_lora`].
+    pub lora: Option<Lora>,
 }
 
 impl Linear {
@@ -68,6 +73,7 @@ impl Linear {
         Linear {
             weight: init(&[output, input], input, rng, device),
             bias: bias.then(|| init(&[output], input, rng, device)),
+            lora: None,
         }
     }
 }
@@ -81,11 +87,20 @@ fn weight_bias(weight: &Param, bias: &Option<Param>) -> Vec<(String, Param)> {
 
 impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Tensor {
-        let y = x.matmul_t(&self.weight.get());
-        self.bias.as_ref().map_or(y.clone(), |b| &y + &b.get())
+        let Some(lora) = &self.lora else {
+            let y = x.matmul_t(&self.weight.get());
+            return self.bias.as_ref().map_or(y.clone(), |b| &y + &b.get());
+        };
+        let y = x.matmul_t(&self.weight.get().detach());
+        let y = self.bias.as_ref().map_or(y.clone(), |b| &y + &b.get().detach());
+        &y + &lora.forward(x)
     }
     fn params(&self) -> Vec<(String, Param)> {
-        weight_bias(&self.weight, &self.bias)
+        let mut params = weight_bias(&self.weight, &self.bias);
+        if let Some(lora) = &self.lora {
+            params.extend(lora.params());
+        }
+        params
     }
 }
 

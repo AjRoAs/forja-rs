@@ -6,6 +6,8 @@ use crate::{DType, Device, Rng, quant};
 mod conv;
 #[path = "tensor/custom.rs"]
 pub mod custom;
+#[path = "tensor/einsum.rs"]
+mod einsum;
 #[path = "tensor/index.rs"]
 mod index;
 #[path = "tensor/math.rs"]
@@ -14,11 +16,19 @@ mod math;
 mod norm;
 #[path = "tensor/resize.rs"]
 mod resize;
+#[path = "tensor/sample.rs"]
+mod sample;
 #[path = "tensor/signal.rs"]
 mod signal;
+#[path = "tensor/train.rs"]
+mod train;
+#[path = "tensor/types.rs"]
+mod types;
 
 pub use conv::{ConvOptions, PoolOptions};
+pub use index::{ScatterReduce, Unique};
 pub use resize::{Coordinates, Interpolation, Nearest, Resize};
+pub use sample::{GridMode, GridPadding, RoiAlign};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -59,6 +69,7 @@ impl Drop for Node {
 pub struct Tensor(Arc<Node>);
 
 /// Gradients by leaf tensor, as returned by [`Tensor::backward`].
+#[derive(Default)]
 pub struct Grads(HashMap<u64, Tensor>);
 
 impl Grads {
@@ -208,9 +219,12 @@ impl Tensor {
         Tensor::typed_leaf(device, buf, shape.to_vec(), DType::I32, false)
     }
     /// A tensor of any type from its stored bytes, little-endian. Those of the quantized types are
-    /// the ones of GGUF files; their blocks run along the last axis.
+    /// the ones of GGUF files; their blocks run along the last axis. Types of fewer than 8 bits
+    /// pack the first element in the lowest bits, as ONNX does. `U32`, `I64` and `U64` values
+    /// beyond `I32` saturate in operations, with a warning on stderr the first time.
     pub fn from_bytes(bytes: &[u8], shape: &[usize], dtype: DType, device: &Device) -> Tensor {
         check_blocks(shape, dtype);
+        types::check_lane(bytes, dtype);
         assert_eq!(
             bytes.len(),
             dtype.bytes(numel(shape)),
@@ -314,7 +328,10 @@ impl Tensor {
     // ---- types ----
 
     /// Converts to another type. Gradients flow between float types and come back in the original
-    /// one. Floats are truncated to integers, and anything but 0 is a true `Bool`.
+    /// one. Floats are truncated to integers, and anything but 0 is a true `Bool`. Integers wrap
+    /// around in narrower ones, except that a float out of the range of a 4- or 2-bit integer
+    /// gives 0, as in `ml_dtypes`. The 8- and 4-bit floats round to nearest even, and
+    /// [`Tensor::to_dtype_saturated`] clamps what does not fit.
     ///
     /// Quantizing runs on the host, and needs a last axis made of whole blocks.
     pub fn to_dtype(&self, dtype: DType) -> Tensor {
@@ -338,6 +355,9 @@ impl Tensor {
             // Truncating would lose fractions: compare with 0 instead.
             let x = Tensor::leaf(self.device(), buf, shape, false);
             return x.ne(&Tensor::zeros(&[], self.device()));
+        }
+        if lane == DType::F32 && dtype.bits().is_some_and(|b| b < 8) && dtype.lane() == DType::I32 {
+            return Tensor::leaf(self.device(), buf, shape, false).float_to_nibbles(dtype);
         }
         if lane != dtype.lane() {
             buf = cast(&buf, lane, dtype.lane());
@@ -411,6 +431,13 @@ impl Tensor {
             "backward() needs a scalar, got shape {:?}",
             self.shape()
         );
+        self.backward_with(&Tensor::ones(self.shape(), self.device()))
+    }
+
+    /// Gradients of every leaf when the gradient of this tensor is `grad`, of the same shape: the
+    /// gradients of `(self * grad).sum()`.
+    pub fn backward_with(&self, grad: &Tensor) -> Grads {
+        assert_eq!(grad.shape(), self.shape(), "backward_with: gradient shape");
         let mut leaves = HashMap::new();
         if !self.0.requires_grad {
             return Grads(leaves);
@@ -420,10 +447,7 @@ impl Tensor {
             let mut pending = BTreeMap::new();
             pending.insert(
                 self.0.id,
-                (
-                    self.clone(),
-                    Tensor::ones(self.shape(), self.device()).to_dtype(self.dtype()),
-                ),
+                (self.clone(), grad.detach().to_dtype(self.dtype())),
             );
             while let Some((id, (t, grad))) = pending.pop_last() {
                 let Some(backward) = &t.0.backward else {
@@ -1003,7 +1027,7 @@ impl Tensor {
             let dtype = self.dtype().promote(rhs.dtype());
             let dtype = if dtype.is_float() { dtype } else { DType::F32 };
             let a = self.to_dtype(DType::F32);
-            let packed = rhs.dtype() != DType::F32 && rhs.dtype().lane() == DType::F32;
+            let packed = rhs.dtype().has_packed_product();
             let fused = (packed && self.rank() == 2 && !ta && tb).then(|| a.mm_packed(rhs));
             let y = fused
                 .flatten()
@@ -1064,7 +1088,11 @@ impl Tensor {
         // Rows made of whole words are copied as they are stored, so that looking up a few does not
         // widen the whole table.
         let dtype = self.dtype();
-        if !dtype.bytes(width).is_multiple_of(4) {
+        let whole = match dtype.bits() {
+            Some(bits) => (width * bits).is_multiple_of(32),
+            None => dtype.bytes(width).is_multiple_of(4),
+        };
+        if !whole {
             return self.as_words(|x| x.select(idx));
         }
         let buf = self.device().0.select(&self.0.buf, idx, dtype.words(width));
@@ -1296,6 +1324,9 @@ impl Tensor {
 
 /// Blocks run along the last axis, so it has to hold whole ones.
 fn check_blocks(shape: &[usize], dtype: DType) {
+    if !dtype.is_quantized() {
+        return;
+    }
     let (block, _) = dtype.block();
     assert!(
         shape.last().unwrap_or(&1).is_multiple_of(block),

@@ -5,7 +5,7 @@
 //! use the fused [`Tensor::conv2d`] path, and 1-D ones run as 2-D ones of height 1.
 
 use super::*;
-use crate::backend::Fold;
+use crate::backend::{Depthwise, Fold};
 
 /// Options of [`Tensor::conv`] and [`Tensor::conv_transpose`]. A list of one value applies to every
 /// spatial axis; an empty one takes the default.
@@ -112,7 +112,7 @@ impl Pool {
 }
 
 /// `v` for `rank` axes: empty is `default`, one value is repeated.
-fn per_axis<T: Copy>(v: &[T], rank: usize, default: T, what: &str) -> Vec<T> {
+pub(super) fn per_axis<T: Copy>(v: &[T], rank: usize, default: T, what: &str) -> Vec<T> {
     match v.len() {
         0 => vec![default; rank],
         1 => vec![v[0]; rank],
@@ -131,6 +131,30 @@ fn three(v: &[usize], fill: usize) -> [usize; 3] {
 }
 
 impl Tensor {
+    /// Like [`Tensor::max_pool_with_indices`], but indices span all batches and channels.
+    /// `column` makes the first spatial axis fastest within each plane (ONNX storage order 1).
+    pub fn max_pool_global_indices(&self, o: &PoolOptions, column: bool) -> (Tensor, Tensor) {
+        let (y, indices) = self.max_pool_with_indices(o);
+        let size = &self.shape()[2..];
+        let plane: usize = size.iter().product();
+        let per_plane: usize = y.shape()[2..].iter().product();
+        let mut indices = indices.to_vec_i32();
+        for (k, index) in indices.iter_mut().enumerate() {
+            let mut p = *index as usize;
+            if column {
+                let mut rest = p;
+                p = 0;
+                for &len in size.iter().rev() {
+                    p = p * len + rest % len;
+                    rest /= len;
+                }
+            }
+            *index = i32::try_from(k / per_plane * plane + p).unwrap();
+        }
+        let indices = Tensor::from_i32(indices, y.shape(), self.device());
+        (y, indices)
+    }
+
     /// Spatial axes of `[n, c, ...]`, checked.
     fn spatial(&self, what: &str) -> usize {
         let r = self.rank();
@@ -290,6 +314,10 @@ impl Tensor {
         if plain && r == 2 && stride[0] == stride[1] {
             return x.conv2d(weight, stride[0], 0);
         }
+        let depthwise = groups == c && out == c;
+        if depthwise && let Some(y) = x.depthwise(weight, &kernel, &stride, &dilation) {
+            return y;
+        }
         let win = x.windows_nd(&kernel, &stride, &dilation);
         let windows: Vec<usize> = win.shape()[1..=r].to_vec();
         let (l, k): (usize, usize) = (windows.iter().product(), kernel.iter().product());
@@ -311,6 +339,38 @@ impl Tensor {
         let mut axes = vec![0, r + 1];
         axes.extend(1..=r);
         y.reshape(&shape).permute(&axes)
+    }
+
+    /// Depthwise convolution of the padded `[n, c, *size]` by `[c, 1, *kernel]` in one pass of the
+    /// backend, with its gradients; `None` if the backend has no such pass.
+    fn depthwise(&self, weight: &Tensor, kernel: &[usize], stride: &[usize], dilation: &[usize]) -> Option<Tensor> {
+        let (n, c) = (self.shape()[0], self.shape()[1]);
+        for (d, &size) in self.shape()[2..].iter().enumerate() {
+            let span = dilation[d] * (kernel[d] - 1) + 1;
+            assert!(stride[d] > 0 && kernel[d] > 0 && span <= size, "depthwise window {kernel:?} on {:?}", self.shape());
+        }
+        let f = Fold {
+            n,
+            c,
+            size: three(&self.shape()[2..], 1),
+            kernel: three(kernel, 1),
+            stride: three(stride, 1),
+            dilation: three(dilation, 1),
+        };
+        let buf = self.device().0.depthwise(&self.0.buf, &weight.0.buf, f, Depthwise::Forward)?;
+        let r = kernel.len();
+        let shape = [&[n, c][..], &f.windows()[3 - r..]].concat();
+        Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
+            let g = g.to_dtype(DType::F32);
+            let pass = |t: &Tensor, p: Depthwise, like: &Tensor| {
+                let buf = g.device().0.depthwise(&g.0.buf, &t.0.buf, f, p);
+                Tensor::leaf(g.device(), buf.expect("depthwise gradient"), like.shape().to_vec(), false)
+            };
+            vec![
+                x[0].0.requires_grad.then(|| pass(&x[1], Depthwise::InputGrad, &x[0])),
+                x[1].0.requires_grad.then(|| pass(&x[0], Depthwise::WeightGrad, &x[1])),
+            ]
+        }))
     }
 
     /// Transposed convolution of `[n, c, *size]` with a `[c, out / groups, *kernel]` kernel: the
@@ -467,6 +527,32 @@ impl Tensor {
         axes.extend(1..=r);
         let back = |t: Tensor| t.reshape(&shape).permute(&axes);
         (back(values).to_dtype(self.dtype()), back(index))
+    }
+
+    /// Inverse of [`Tensor::max_pool_with_indices`]: every value of `[n, c, *windows]` written at
+    /// its position `indices` (`I32`, flattened within its `[n, c]` plane) of a zero tensor
+    /// `[n, c, *size]`, as `max_unpool1d` to `3d`. Where positions repeat, the last value wins.
+    pub fn max_unpool(&self, indices: &Tensor, size: &[usize]) -> Tensor {
+        assert!(
+            indices.shape() == self.shape() && self.rank() == size.len() + 2,
+            "max_unpool of {:?} with indices {:?} into {size:?}",
+            self.shape(),
+            indices.shape()
+        );
+        let (n, c) = (self.shape()[0], self.shape()[1]);
+        let plane: usize = size.iter().product();
+        let per_plane = self.len() / (n * c).max(1);
+        let pos: Vec<u32> = indices
+            .to_vec_i32()
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| {
+                assert!((0..plane as i32).contains(&k), "max_unpool index {k} outside a plane of {plane}");
+                ((i / per_plane.max(1)) * plane + k as usize) as u32
+            })
+            .collect();
+        let shape = [&[n, c][..], size].concat();
+        Tensor::zeros(&shape, self.device()).to_dtype(self.dtype().result()).put(&pos, self, false)
     }
 
     /// Average pooling. With `count_include_pad` the explicit padding counts in the divisor; the

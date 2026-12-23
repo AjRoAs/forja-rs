@@ -4,6 +4,7 @@
 //! reused while earlier dispatches are still queued: every write happens in queue order, so the
 //! earlier reader always runs first. Host data therefore always gets a new buffer.
 
+use super::elements::{Minifloat, Special};
 use super::*;
 use crate::{Error, Result};
 use std::borrow::Cow;
@@ -394,6 +395,165 @@ fn bf16_bits(x: u32) -> u32 {
 }
 ";
 
+/// Conversions between `F32` or `I32` and an element type without blocks other than `F16`,
+/// `BF16`, `U8` and `Bool`: the words of the result, the body that writes word `i`, and the
+/// functions it calls. The steps are those of `backend/elements.rs`.
+fn element_cast(from: DType, to: DType, len: usize) -> Option<(usize, String, String)> {
+    use DType::*;
+    let new = |t: DType| !matches!(t, F32 | I32 | F16 | BF16 | U8 | Bool) && t.bits().is_some();
+    let (ty, widen) = match (from, to) {
+        (F32 | I32, t) if new(t) => (t, false),
+        (t, F32 | I32) if new(t) => (t, true),
+        _ => return None,
+    };
+    let mut functions = String::from(
+        "fn round_even(v: u32, shift: u32) -> u32 {
+    let kept = v >> shift;
+    let rest = v & ((1u << shift) - 1u);
+    let tie = 1u << (shift - 1u);
+    return kept + u32(rest > tie || (rest == tie && (kept & 1u) == 1u));
+}
+",
+    );
+    let bits = ty.bits().unwrap();
+    let body = match (ty, widen) {
+        (F64, true) => "o[i] = f64_to_f32(w[2u * i], w[2u * i + 1u]);".to_string(),
+        (F64, false) => "o[i] = f32_to_f64(w[i / 2u], i % 2u);".to_string(),
+        (U32, true) => "o[i] = min(w[i], 0x7fffffffu);".to_string(),
+        (U32, false) => "o[i] = w[i];".to_string(),
+        (I64, true) => "let lo = w[2u * i];\nlet hi = w[2u * i + 1u];\n\
+             let far = select(0x7fffffffu, 0x80000000u, (hi >> 31u) == 1u);\n\
+             o[i] = select(far, lo, hi == u32(bitcast<i32>(lo) >> 31u));"
+            .to_string(),
+        (U64, true) => "let lo = w[2u * i];\n\
+             o[i] = select(0x7fffffffu, lo, w[2u * i + 1u] == 0u && lo <= 0x7fffffffu);"
+            .to_string(),
+        (I64 | U64, false) => {
+            "o[i] = select(w[i / 2u], u32(bitcast<i32>(w[i / 2u]) >> 31u), i % 2u == 1u);"
+                .to_string()
+        }
+        (_, true) => format!(
+            "let at = i * {bits}u;\n\
+             o[i] = decode((w[at / 32u] >> (at % 32u)) & {mask}u);",
+            mask = (1u32 << bits) - 1
+        ),
+        (_, false) => format!(
+            "var y = 0u;\n\
+             for (var e = 0u; e < {per}u; e++) {{ y |= encode(at({per}u * i + e)) << (e * {bits}u); }}\n\
+             o[i] = y;",
+            per = 32 / bits
+        ),
+    };
+    if let Some(f) = Minifloat::of(ty) {
+        let kind = match f.kind {
+            Special::Ieee => 0,
+            Special::Fn => 1,
+            Special::Fnuz => 2,
+            Special::Finite => 3,
+        };
+        let unit = (128 - f.bias - f.m) << 23;
+        functions += &format!(
+            "const E = {}u;\nconst M = {}u;\nconst BIAS = {}u;\nconst KIND = {kind}u;\n\
+             const TOP = {}u;\nconst WIDTH = {}u;\nconst UNIT = {unit}u;\n",
+            f.e,
+            f.m,
+            f.bias,
+            f.max_code() + 1,
+            f.e + f.m
+        );
+        functions += "fn decode(code: u32) -> u32 {
+    let sign = ((code >> WIDTH) & 1u) << 31u;
+    let mag = code & ((1u << WIDTH) - 1u);
+    if ((KIND == 0u && mag > TOP) || (KIND == 1u && mag == TOP) || (KIND == 2u && code == (1u << WIDTH))) {
+        return sign | 0x7fc00000u;
+    }
+    if (KIND == 0u && mag == TOP) { return sign | 0x7f800000u; }
+    let ex = mag >> M;
+    let man = mag & ((1u << M) - 1u);
+    if (ex == 0u) { return sign | bitcast<u32>(f32(man) * bitcast<f32>(UNIT)); }
+    return sign | ((ex + 127u - BIAS) << 23u) | (man << (23u - M));
+}
+fn encode(x: u32) -> u32 {
+    let s = x >> 31u;
+    let a = x & 0x7fffffffu;
+    var nan = (s ^ 1u) << WIDTH;
+    if (KIND == 0u) { nan = (s << WIDTH) | TOP | (1u << (M - 1u)); }
+    if (KIND == 1u) { nan = (s << WIDTH) | TOP; }
+    if (KIND == 2u) { nan = 1u << WIDTH; }
+    if (a > 0x7f800000u) { return nan; }
+    var q = 0u;
+    if ((a >> 23u) >= 128u - BIAS) {
+        q = round_even(a - ((127u - BIAS) << 23u), 23u - M);
+    } else if ((a >> 23u) != 0u) {
+        let shift = 151u - M - BIAS - (a >> 23u);
+        if (shift <= 24u) { q = round_even((a & 0x7fffffu) | 0x800000u, shift); }
+    }
+    if (q > TOP - 1u) {
+        if (KIND == 0u) { return (s << WIDTH) | TOP; }
+        if (KIND == 3u) { return (s << WIDTH) | (TOP - 1u); }
+        return nan;
+    }
+    if (q == 0u && KIND == 2u) { return 0u; }
+    return (s << WIDTH) | q;
+}
+";
+    } else if bits < 32 {
+        let signed = matches!(ty, I8 | I16 | I4 | I2);
+        let decode = if signed {
+            format!("u32(bitcast<i32>(code << {0}u) >> {0}u)", 32 - bits)
+        } else {
+            "code".into()
+        };
+        functions += &format!(
+            "fn decode(code: u32) -> u32 {{ return {decode}; }}\n\
+             fn encode(x: u32) -> u32 {{ return x & {}u; }}\n",
+            (1u32 << bits) - 1
+        );
+    } else if ty == F64 {
+        functions += "fn f64_to_f32(lo: u32, hi: u32) -> u32 {
+    let sign = hi & 0x80000000u;
+    let ex = (hi >> 20u) & 0x7ffu;
+    let top = hi & 0xfffffu;
+    if (ex == 0x7ffu) {
+        if ((top | lo) == 0u) { return sign | 0x7f800000u; }
+        return sign | 0x7fc00000u | (top << 3u) | (lo >> 29u);
+    }
+    let mant = 0x800000u | (top << 3u) | (lo >> 29u);
+    let low = lo & 0x1fffffffu;
+    let e = i32(ex) - 1023 + 127;
+    if (e >= 255) { return sign | 0x7f800000u; }
+    if (e >= 1) {
+        let up = u32(low > 0x10000000u || (low == 0x10000000u && (mant & 1u) == 1u));
+        return sign | (((u32(e) << 23u) | (mant & 0x7fffffu)) + up);
+    }
+    let shift = u32(1 - e);
+    if (ex == 0u || shift > 24u) { return sign; }
+    let kept = mant >> shift;
+    let rest = mant & ((1u << shift) - 1u);
+    let tie = 1u << (shift - 1u);
+    return sign | (kept + u32(rest > tie || (rest == tie && (low != 0u || (kept & 1u) == 1u))));
+}
+fn f32_to_f64(x: u32, high: u32) -> u32 {
+    let sign = x & 0x80000000u;
+    let ex = (x >> 23u) & 0xffu;
+    var man = x & 0x7fffffu;
+    var e = ex + 1023u - 127u;
+    if (ex == 0xffu) { e = 0x7ffu; }
+    if (ex == 0u && man == 0u) { e = 0u; }
+    if (ex == 0u && man != 0u) {
+        // Subnormal: normalize.
+        let shift = countLeadingZeros(man) - 8u;
+        man = (man << shift) & 0x7fffffu;
+        e = 1023u - 126u - shift;
+    }
+    if (high == 1u) { return sign | (e << 20u) | (man >> 3u); }
+    return man << 29u;
+}
+";
+    }
+    Some((to.words(len), body, functions))
+}
+
 /// Readers of packed values in the input `w`: `half(i)`, or for blocks `codes`, `scale` and `shift`
 /// of the block at 16-bit word `b`. The formulas are those of src/quant.rs, and `kernels.c` has the
 /// same functions.
@@ -412,8 +572,49 @@ fn unpack_fn(ty: DType) -> String {
         _ => {}
     }
     let (elements, bytes) = ty.block();
+    // MXFP4 blocks have 17 bytes: they are read in pairs, one run each.
+    let (runs, words) = if ty == DType::MXFP4 {
+        (2, 17)
+    } else {
+        (elements / 32, bytes / 2)
+    };
+    const IQ4: &str = "0x3f2d1801u, 0x766a5d4fu, 0xa6998d81u, 0xf1d9c5b5u";
+    const FP4: &str = "0x0f0e0d0cu, 0x18141210u, 0x090a0b0cu, 0x00040608u";
     // Codes of elements 4q..4q+4 of run `s` of 32 elements, one per byte.
+    let table = |at: &str, values: &str| {
+        format!(
+            "return lut((bytes4(b, {at} + 4u * (q % 4u)) >> (q / 4u * 4u)) & 0x0f0f0f0fu, {values});"
+        )
+    };
+    let codes: &str = &match ty {
+        DType::Q2K => "return (bytes4(b, 16u + s / 4u * 32u + 4u * q) >> (s % 4u * 2u)) & 0x03030303u;".into(),
+        DType::Q3K => "return ((bytes4(b, 32u + s / 4u * 32u + 4u * q) >> (s % 4u * 2u)) & 0x03030303u)
+                | (((bytes4(b, 4u * q) >> s) & 0x01010101u) << 2u);"
+            .into(),
+        DType::TQ2_0 => "return (bytes4(b, s / 4u * 32u + 4u * q) >> (s % 4u * 2u)) & 0x03030303u;".into(),
+        DType::IQ4_NL => table("2u", IQ4),
+        DType::IQ4_XS => table("8u + 16u * s", IQ4),
+        DType::MXFP4 => table("17u * s + 1u", FP4),
+        // Elements 0..160 are 5 trits of bytes 0..32, 160..240 5 of bytes 32..48, the last 16 are
+        // 4 of bytes 48..52. Byte times 3^n modulo 256 has trit n on top.
+        DType::TQ1_0 => "let e = s * 32u + 4u * q;
+            var at = 48u;
+            var n = 0u;
+            if (e < 160u) { at = e % 32u; n = e / 32u; }
+            else if (e < 240u) { at = 32u + (e - 160u) % 16u; n = (e - 160u) / 16u; }
+            else { n = (e - 240u) / 4u; }
+            let v = bytes4(b, at);
+            let times = select(select(select(select(81u, 27u, n == 3u), 9u, n == 2u), 3u, n == 1u), 1u, n == 0u);
+            var y = 0u;
+            for (var c = 0u; c < 4u; c++) {
+                y |= ((((((v >> (8u * c)) & 255u) * times) & 255u) * 3u) >> 8u) << (8u * c);
+            }
+            return y;"
+            .into(),
+        _ => String::new(),
+    };
     let codes = match ty {
+        _ if !codes.is_empty() => codes,
         DType::Q8_0 => "return word(b + 1u + 2u * q) ^ 0x80808080u;",
         DType::Q4_0 => "return nibbles(b + 1u, q);",
         DType::Q4_1 => "return nibbles(b + 2u, q);",
@@ -432,7 +633,30 @@ fn unpack_fn(ty: DType) -> String {
         }
     };
     let (scale, shift) = match ty {
-        DType::Q8_0 | DType::Q4_0 | DType::Q5_0 => ("return f16_at(b);", "return 0.0;"),
+        DType::Q8_0 | DType::Q4_0 | DType::Q5_0 | DType::IQ4_NL => ("return f16_at(b);", "return 0.0;"),
+        DType::Q2K => (
+            "return f16_at(b + 40u) * f32(byte(b, 2u * s + h) & 15u);",
+            "return -f16_at(b + 41u) * f32(byte(b, 2u * s + h) >> 4u);",
+        ),
+        DType::Q3K => (
+            "let j = 2u * s + h;
+            let low = select(byte(b, 88u + j) >> 4u, byte(b, 96u + j) & 15u, j < 8u);
+            let high = (byte(b, 104u + j % 4u) >> (2u * (j / 4u))) & 3u;
+            return f16_at(b + 54u) * (f32(low | (high << 4u)) - 32.0);",
+            "return 0.0;",
+        ),
+        DType::IQ4_XS => (
+            "let ls = ((byte(b, 4u + s / 2u) >> (4u * (s % 2u))) & 15u) | (((u16_at(b + 1u) >> (2u * s)) & 3u) << 4u);
+            return f16_at(b) * (f32(ls) - 32.0);",
+            "return 0.0;",
+        ),
+        DType::MXFP4 => (
+            "let e = byte(b, 17u * s);
+            return bitcast<f32>(select((e - 1u) << 23u, 0x00200000u << (e & 1u), e < 2u));",
+            "return 0.0;",
+        ),
+        DType::TQ1_0 => ("return f16_at(b + 26u);", "return 0.0;"),
+        DType::TQ2_0 => ("return f16_at(b + 32u);", "return 0.0;"),
         DType::Q4_1 | DType::Q5_1 => ("return f16_at(b);", "return f16_at(b + 1u);"),
         DType::Q4K | DType::Q5K => (
             "if (s < 4u) { return f16_at(b) * f32(byte(b, 4u + s) & 63u); }
@@ -463,12 +687,26 @@ fn nibbles(i: u32, q: u32) -> u32 {{
 fn fifth(h: u32) -> u32 {{
     return ((h & 1u) | ((h & 2u) << 7u) | ((h & 4u) << 14u) | ((h & 8u) << 21u)) << 4u;
 }}
+fn bytes4(b: u32, o: u32) -> u32 {{
+    if (o % 2u == 0u) {{ return word(b + o / 2u); }}
+    let i = b + o / 2u;
+    return (u16_at(i) >> 8u) | (u16_at(i + 1u) << 8u) | ((u16_at(i + 2u) & 255u) << 24u);
+}}
+fn lut(n: u32, t0: u32, t1: u32, t2: u32, t3: u32) -> u32 {{
+    var y = 0u;
+    for (var e = 0u; e < 4u; e++) {{
+        let c = (n >> (8u * e)) & 15u;
+        let t = select(select(t3, t2, c < 12u), select(t1, t0, c < 4u), c < 8u);
+        y |= ((t >> (c % 4u * 8u)) & 255u) << (8u * e);
+    }}
+    return y;
+}}
 fn codes(b: u32, s: u32, q: u32) -> u32 {{ {codes} }}
 fn scale(b: u32, s: u32, h: u32) -> f32 {{ {scale} }}
-fn shift(b: u32, s: u32) -> f32 {{ {shift} }}
+fn shift(b: u32, s: u32, h: u32) -> f32 {{ {shift} }}
 ",
-        elements / 32,
-        bytes / 2,
+        runs,
+        words,
         crate::quant::format(ty).zero as f32,
     )
 }
@@ -540,6 +778,18 @@ impl Backend for Gpu {
     }
 
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
+        if let Some((words, body, functions)) = element_cast(from, to, len) {
+            let size = grid(words);
+            let source = || elementwise("u32", &[("w", "u32")], &body) + PACK_FN + &functions;
+            return self.run(
+                &format!("{from:?}_{to:?}"),
+                source,
+                &[raw(a)],
+                vec![size[0] * GROUP as u32, words as u32, len as u32],
+                words,
+                size,
+            );
+        }
         // Elements per invocation, and what it writes.
         let (per, body) = match (from, to) {
             (DType::F32, DType::I32) => {
@@ -577,7 +827,7 @@ impl Backend for Gpu {
                 1,
                 "let run = i / 32u;\nlet b = run / RUNS * WORDS;\nlet s = run % RUNS;\n\
                  let e = i % 32u;\nlet c = (codes(b, s, e / 4u) >> (8u * (e % 4u))) & 255u;\n\
-                 o[i] = scale(b, s, e / 16u) * (f32(c) - ZERO) + shift(b, s);",
+                 o[i] = scale(b, s, e / 16u) * (f32(c) - ZERO) + shift(b, s, e / 16u);",
             ),
         };
         let words = len.div_ceil(per);
@@ -628,13 +878,15 @@ impl Backend for Gpu {
             let sum = if ty.is_quantized() {
                 format!(
                     "for (var run = lane; run < k / 32u; run += 32u) {{
-        let b = (j * (k / 32u / RUNS) + run / RUNS) * WORDS;
-        let s = run % RUNS;
+        // Counted from the start of the matrix: a row of MXFP4 may start in a pair of blocks.
+        let g = j * (k / 32u) + run;
+        let b = g / RUNS * WORDS;
+        let s = g % RUNS;
         let d = vec2<f32>(scale(b, s, 0u), scale(b, s, 1u));
-        let add = shift(b, s);
+        let add = vec2<f32>(shift(b, s, 0u), shift(b, s, 1u));
         for (var q = 0u; q < 8u; q++) {{
             let c = codes(b, s, q);
-            let y = (vec4<f32>(vec4<u32>(c, c >> 8u, c >> 16u, c >> 24u) & vec4<u32>(255u)) - ZERO) * d[q / 4u] + add;
+            let y = (vec4<f32>(vec4<u32>(c, c >> 8u, c >> 16u, c >> 24u) & vec4<u32>(255u)) - ZERO) * d[q / 4u] + add[q / 4u];
             let at = rows + run * 32u + q * 4u;
             {}
         }}

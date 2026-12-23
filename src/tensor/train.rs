@@ -1,0 +1,159 @@
+//! Training at scale: editing gradients and recomputing activations instead of keeping them.
+
+use super::*;
+use std::collections::HashSet;
+
+impl Grads {
+    pub fn new() -> Grads {
+        Grads::default()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Sets the gradient of `leaf`, replacing any previous one.
+    pub fn insert(&mut self, leaf: &Tensor, grad: Tensor) {
+        assert_eq!(leaf.shape(), grad.shape(), "gradient shape");
+        self.0.insert(leaf.0.id, grad.detach());
+    }
+    pub fn remove(&mut self, leaf: &Tensor) -> Option<Tensor> {
+        self.0.remove(&leaf.0.id)
+    }
+    /// Adds the gradients of another backward pass, as when accumulating several micro-batches.
+    pub fn add(&mut self, other: &Grads) {
+        no_grad(|| {
+            for (id, g) in &other.0 {
+                let sum = match self.0.get(id) {
+                    Some(old) => old + g,
+                    None => g.clone(),
+                };
+                self.0.insert(*id, sum);
+            }
+        })
+    }
+    /// Multiplies every gradient by `factor`.
+    pub fn scale(&mut self, factor: f32) {
+        no_grad(|| {
+            for g in self.0.values_mut() {
+                *g = &*g * factor;
+            }
+        })
+    }
+}
+
+/// Runs `f` recording a graph, even inside [`no_grad`].
+fn with_grad<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NO_GRAD.set(self.0);
+        }
+    }
+    let _restore = Restore(NO_GRAD.replace(false));
+    f()
+}
+
+/// A leaf of its own for an input that needs gradients, so they can be told apart.
+fn fresh(x: &Tensor) -> Tensor {
+    if x.0.requires_grad {
+        x.detach().requires_grad()
+    } else {
+        x.clone()
+    }
+}
+
+impl Tensor {
+    /// `f(inputs)` without keeping its intermediate results: the backward pass runs `f` again to
+    /// get them (gradient checkpointing). Memory drops from all the activations inside `f` to its
+    /// output, for one more forward pass of `f`.
+    ///
+    /// Parameters that `f` reads, such as those of a layer it calls, get their gradients as usual.
+    /// `f` must compute the same thing both times: no random numbers drawn inside it (draw a
+    /// dropout mask outside and pass it as an input), and parameters must not change between the
+    /// forward and backward pass.
+    pub fn checkpoint(
+        inputs: &[&Tensor],
+        f: impl Fn(&[Tensor]) -> Tensor + Send + Sync + 'static,
+    ) -> Tensor {
+        let xs: Vec<Tensor> = inputs.iter().map(|x| fresh(x)).collect();
+        let y = f(&xs);
+        if NO_GRAD.get() || !y.0.requires_grad {
+            return y;
+        }
+        // The leaves of the graph, other than the inputs, are the parameters `f` reads.
+        let inner: HashSet<u64> = xs.iter().map(|x| x.0.id).collect();
+        let (mut seen, mut stack, mut leaves) = (HashSet::new(), vec![y.clone()], Vec::new());
+        while let Some(t) = stack.pop() {
+            if !t.0.requires_grad || !seen.insert(t.0.id) {
+                continue;
+            }
+            if t.0.backward.is_none() {
+                if !inner.contains(&t.0.id) {
+                    leaves.push(t);
+                }
+                continue;
+            }
+            stack.extend(t.0.parents.iter().cloned());
+        }
+        drop(stack);
+        let n = inputs.len();
+        let parents: Vec<&Tensor> = inputs.iter().copied().chain(&leaves).collect();
+        Tensor::typed_op(
+            y.0.buf.clone(),
+            y.0.shape.clone(),
+            y.dtype(),
+            &parents,
+            move |parents, _, grad| {
+                let xs: Vec<Tensor> = parents[..n].iter().map(fresh).collect();
+                let grads = with_grad(|| f(&xs)).backward_with(grad);
+                let own = xs.iter().chain(&parents[n..]);
+                own.map(|t| grads.get(t).cloned()).collect()
+            },
+        )
+    }
+
+    /// Number of tensors that this one's graph keeps alive, itself included.
+    #[cfg(test)]
+    fn graph_size(&self) -> usize {
+        let (mut seen, mut stack) = (HashSet::new(), vec![self.clone()]);
+        while let Some(t) = stack.pop() {
+            if seen.insert(t.0.id) {
+                stack.extend(t.0.parents.iter().cloned());
+            }
+        }
+        seen.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_keeps_only_inputs_and_parameters() {
+        let dev = Device::cpu();
+        let mut rng = Rng::new(5);
+        let w = Tensor::randn(&[8, 8], &mut rng, &dev).requires_grad();
+        let x = Tensor::randn(&[4, 8], &mut rng, &dev).requires_grad();
+        let deep = |x: &Tensor, w: &Tensor| {
+            let mut h = x.clone();
+            for _ in 0..10 {
+                h = h.matmul(w).tanh();
+            }
+            h
+        };
+        let plain = deep(&x, &w);
+        let wc = w.clone();
+        let saved = Tensor::checkpoint(&[&x], move |xs| deep(&xs[0], &wc));
+        // y, x and w, against two nodes per layer.
+        assert_eq!(saved.graph_size(), 3);
+        assert!(plain.graph_size() > 20);
+        assert_eq!(saved.to_vec(), plain.to_vec());
+        let (gp, gs) = (plain.sum().backward(), saved.sum().backward());
+        for t in [&x, &w] {
+            assert_eq!(gp.get(t).unwrap().to_vec(), gs.get(t).unwrap().to_vec());
+        }
+    }
+}

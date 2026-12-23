@@ -1,7 +1,10 @@
 /// How the elements of a tensor are stored.
 ///
-/// Operations compute in `F32` or `I32`. The other types save memory: they are widened when an
-/// operation reads them and, except for the quantized ones, results are rounded back.
+/// Operations compute in `F32` or `I32`, the *lane* of a type. The other types save memory or
+/// match a file: they are widened when an operation reads them. `F16`, `BF16` and `F64` results
+/// are rounded back; the other types give results in their lane. The 64-bit types are stored
+/// whole but computed in 32 bits: integers that do not fit in `I32` saturate, with a warning when
+/// a tensor is made from such values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(non_camel_case_types)]
 pub enum DType {
@@ -10,10 +13,39 @@ pub enum DType {
     F16,
     /// The upper half of an `F32`: 8 exponent bits, 7 mantissa bits.
     BF16,
+    /// IEEE double precision, computed in `F32`.
+    F64,
     I32,
     U8,
     /// One byte per element, 0 or 1.
     Bool,
+    I8,
+    I16,
+    U16,
+    /// Values from 2^31 up saturate in `I32`.
+    U32,
+    /// Values beyond `I32` saturate.
+    I64,
+    U64,
+    /// Signed 4-bit integers, two per byte: the first element in the low half, as in ONNX.
+    I4,
+    U4,
+    /// Signed 2-bit integers, four per byte: the first element in the lowest two bits.
+    I2,
+    U2,
+    /// 8-bit float: 4 exponent bits, 3 mantissa bits, no infinity, NaN only at `S.1111.111`
+    /// (largest 448). Conversions to these four types and to `F4E2M1` round to nearest even;
+    /// out of range gives NaN, or infinity where the type has one, as `ml_dtypes` does.
+    /// [`crate::Tensor::to_dtype_saturated`] clamps instead.
+    F8E4M3FN,
+    /// No infinity, no negative zero: NaN is `0x80` (largest 240).
+    F8E4M3FNUZ,
+    /// 5 exponent bits, 2 mantissa bits, with infinities (largest 57344).
+    F8E5M2,
+    /// No infinity, no negative zero: NaN is `0x80` (largest 57344).
+    F8E5M2FNUZ,
+    /// 4-bit float, two per byte: 2 exponent bits, 1 mantissa bit, no infinity or NaN (largest 6).
+    F4E2M1,
     /// Blocks of 32 bytes with a scale. This and the types below are byte for byte those of GGUF.
     Q8_0,
     /// Blocks of 32 4-bit codes with a scale.
@@ -26,16 +58,46 @@ pub enum DType {
     Q4K,
     Q5K,
     Q6K,
+    /// Blocks of 256 2-bit codes, with a 4-bit scale and minimum per 16.
+    Q2K,
+    /// Blocks of 256 3-bit codes, with a 6-bit scale per 16.
+    Q3K,
+    /// Blocks of 32 4-bit indices into a fixed table of 16 values, with a scale.
+    IQ4_NL,
+    /// `IQ4_NL` in blocks of 256, with a 6-bit scale per 32.
+    IQ4_XS,
+    /// Blocks of 32 4-bit floats (E2M1) with a power-of-two scale (E8M0), as in gpt-oss.
+    MXFP4,
+    /// Blocks of 256 ternary codes (-1, 0 or 1), five per byte, with a scale, as in BitNet.
+    TQ1_0,
+    /// Blocks of 256 ternary codes, four per byte.
+    TQ2_0,
 }
 
 impl DType {
-    pub const ALL: [DType; 14] = [
+    pub const ALL: [DType; 37] = [
         DType::F32,
         DType::F16,
         DType::BF16,
+        DType::F64,
         DType::I32,
         DType::U8,
         DType::Bool,
+        DType::I8,
+        DType::I16,
+        DType::U16,
+        DType::U32,
+        DType::I64,
+        DType::U64,
+        DType::I4,
+        DType::U4,
+        DType::I2,
+        DType::U2,
+        DType::F8E4M3FN,
+        DType::F8E4M3FNUZ,
+        DType::F8E5M2,
+        DType::F8E5M2FNUZ,
+        DType::F4E2M1,
         DType::Q8_0,
         DType::Q4_0,
         DType::Q4_1,
@@ -44,21 +106,53 @@ impl DType {
         DType::Q4K,
         DType::Q5K,
         DType::Q6K,
+        DType::Q2K,
+        DType::Q3K,
+        DType::IQ4_NL,
+        DType::IQ4_XS,
+        DType::MXFP4,
+        DType::TQ1_0,
+        DType::TQ2_0,
     ];
 
-    /// `F32`, `F16` or `BF16`: the types that can have gradients.
+    /// `F32`, `F16`, `BF16` or `F64`: the types that can have gradients.
     pub fn is_float(self) -> bool {
-        matches!(self, DType::F32 | DType::F16 | DType::BF16)
+        matches!(self, DType::F32 | DType::F16 | DType::BF16 | DType::F64)
     }
+    /// The 8- and 4-bit floats, which only store values: operations on them return `F32`.
+    pub fn is_small_float(self) -> bool {
+        matches!(
+            self,
+            DType::F8E4M3FN | DType::F8E4M3FNUZ | DType::F8E5M2 | DType::F8E5M2FNUZ | DType::F4E2M1
+        )
+    }
+    /// Stored in blocks with scales.
     pub fn is_quantized(self) -> bool {
-        self.block().0 > 1
+        self.bits().is_none()
+    }
+    /// Bits of one element, for the types stored element by element.
+    pub fn bits(self) -> Option<usize> {
+        use DType::*;
+        Some(match self {
+            F64 | I64 | U64 => 64,
+            F32 | I32 | U32 => 32,
+            F16 | BF16 | I16 | U16 => 16,
+            U8 | Bool | I8 | F8E4M3FN | F8E4M3FNUZ | F8E5M2 | F8E5M2FNUZ => 8,
+            I4 | U4 | F4E2M1 => 4,
+            I2 | U2 => 2,
+            _ => return None,
+        })
     }
     /// Smallest unit of storage as `(elements, bytes)`.
     pub fn block(self) -> (usize, usize) {
+        if let Some(bits) = self.bits() {
+            return if bits < 8 {
+                (8 / bits, 1)
+            } else {
+                (1, bits / 8)
+            };
+        }
         match self {
-            DType::F32 | DType::I32 => (1, 4),
-            DType::F16 | DType::BF16 => (1, 2),
-            DType::U8 | DType::Bool => (1, 1),
             DType::Q8_0 => (32, 34),
             DType::Q4_0 => (32, 18),
             DType::Q4_1 => (32, 20),
@@ -67,10 +161,21 @@ impl DType {
             DType::Q4K => (256, 144),
             DType::Q5K => (256, 176),
             DType::Q6K => (256, 210),
+            DType::Q2K => (256, 84),
+            DType::Q3K => (256, 110),
+            DType::IQ4_NL => (32, 18),
+            DType::IQ4_XS => (256, 136),
+            DType::MXFP4 => (32, 17),
+            DType::TQ1_0 => (256, 54),
+            DType::TQ2_0 => (256, 66),
+            _ => unreachable!("{self:?} has bits"),
         }
     }
-    /// Bytes of `len` elements.
+    /// Bytes of `len` elements. Types of fewer than 8 bits fill the last byte with zeros.
     pub fn bytes(self, len: usize) -> usize {
+        if let Some(bits) = self.bits() {
+            return (len * bits).div_ceil(8);
+        }
         let (elements, bytes) = self.block();
         assert_eq!(
             len % elements,
@@ -85,9 +190,10 @@ impl DType {
     }
     /// The type operations compute in: `F32` or `I32`.
     pub(crate) fn lane(self) -> DType {
+        use DType::*;
         match self {
-            DType::I32 | DType::U8 | DType::Bool => DType::I32,
-            _ => DType::F32,
+            I32 | U8 | Bool | I8 | I16 | U16 | U32 | I64 | U64 | I4 | U4 | I2 | U2 => I32,
+            _ => F32,
         }
     }
     /// The type an operation returns for an input of this type.
@@ -104,5 +210,14 @@ impl DType {
             (false, true) => b,
             _ => DType::F32,
         }
+    }
+    /// Whether backends have products with weights stored in this type, unwidened.
+    pub(crate) fn has_packed_product(self) -> bool {
+        matches!(self, DType::F16 | DType::BF16) || self.is_quantized()
+    }
+    /// Whether values that do not fit in the lane can be stored: integers of 32 bits or more
+    /// besides `I32`.
+    pub(crate) fn wider_than_lane(self) -> bool {
+        matches!(self, DType::U32 | DType::I64 | DType::U64)
     }
 }

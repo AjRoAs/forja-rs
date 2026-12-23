@@ -150,4 +150,13 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn max_pool2d_grad(&self, x: &Buf, y: &Buf, g: &Buf, w: Windows) -> Option<Buf> {
         Cpu.max_pool2d_grad(x, y, g, w)
     }
+    fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
+        Cpu.normalize(a, rows, n, eps)
+    }
+    fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Depthwise) -> Option<Buf> {
+        Cpu.depthwise(a, b, f, pass)
+    }
+    fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
+        Cpu.lstm_cell(gates, c, peephole, batch, hidden)
+    }
 }

@@ -296,21 +296,60 @@ impl Tensor {
     /// Running sum along `axis`. `exclusive` leaves each element out of its own sum; `reverse`
     /// sums from the end.
     pub fn cumsum(&self, axis: isize, exclusive: bool, reverse: bool) -> Tensor {
+        self.scan(axis, exclusive, reverse, 0.0, |a, b| a + b)
+    }
+    /// Running product along `axis`, as [`Tensor::cumsum`]. The gradient is exact where the input
+    /// has zeros: it never divides.
+    pub fn cumprod(&self, axis: isize, exclusive: bool, reverse: bool) -> Tensor {
+        self.scan(axis, exclusive, reverse, 1.0, |a, b| a * b)
+    }
+    /// `ln(cumsum(exp(x)))` along `axis` without overflowing, as `torch.logcumsumexp` and ONNX
+    /// `LogCumSumExp`. An exclusive scan starts at `-inf`.
+    pub fn logcumsumexp(&self, axis: isize, exclusive: bool, reverse: bool) -> Tensor {
+        self.as_float(|x| x.scan(axis, exclusive, reverse, f32::NEG_INFINITY, Tensor::logaddexp))
+    }
+    /// `ln(e^self + e^rhs)` without overflowing, as `torch.logaddexp`.
+    pub fn logaddexp(&self, rhs: &Tensor) -> Tensor {
+        self.as_float(|a| {
+            let b = rhs.to_dtype(a.dtype());
+            // The larger one is factored out; infinities and NaN shift by 0 instead.
+            let m = a.detach().maximum(&b.detach());
+            let finite = m.abs().lt(&Tensor::full(f32::INFINITY, &[], a.device()));
+            let m = m.keep(&finite);
+            &m + &(&(a - &m).exp() + &(&b - &m).exp()).ln()
+        })
+    }
+    /// One LSTM step in one pass of the backend, `(h, c)` from the gates and the cell state, when
+    /// no gradient is wanted: [`crate::nn::lstm`] composes it otherwise.
+    pub(crate) fn lstm_cell(gates: &Tensor, c: &Tensor, peephole: Option<&Tensor>) -> Option<(Tensor, Tensor)> {
+        let inputs = [Some(gates), Some(c), peephole];
+        let inputs = inputs.iter().flatten();
+        let tracked = !NO_GRAD.get() && inputs.clone().any(|t| t.0.requires_grad);
+        if tracked || inputs.clone().any(|t| t.dtype() != DType::F32) {
+            return None;
+        }
+        let (batch, hidden) = (c.shape()[0], c.shape()[1]);
+        let buf = gates.device().0.lstm_cell(&gates.0.buf, &c.0.buf, peephole.map(|p| &p.0.buf), batch, hidden)?;
+        let both = Tensor::leaf(gates.device(), buf, vec![batch, 2 * hidden], false);
+        Some((both.narrow(1, 0, hidden), both.narrow(1, hidden, hidden)))
+    }
+    /// An inclusive scan with `op`, an associative operation whose identity is `identity`, in
+    /// `log2(n)` doubling steps: after step `s` each element holds the `2^s` up to it.
+    fn scan(&self, axis: isize, exclusive: bool, reverse: bool, identity: f32, op: impl Fn(&Tensor, &Tensor) -> Tensor) -> Tensor {
         let d = self.axis(axis);
         let mut x = if reverse { self.flip(&[d as isize]) } else { self.clone() };
         let n = x.shape()[d];
         let shift = |t: &Tensor, by: usize| {
             let mut pads = vec![(0, 0); t.rank()];
             pads[d] = (by, 0);
-            t.narrow(d as isize, 0, n - by).pad(&pads)
+            t.narrow(d as isize, 0, n - by).pad_value(&pads, identity)
         };
         if exclusive && n > 0 {
             x = shift(&x, 1);
         }
-        // Doubling steps: after step `s`, each element holds the sum of the `2^s` up to it.
         let mut step = 1;
         while step < n {
-            x = &x + &shift(&x, step);
+            x = op(&x, &shift(&x, step));
             step *= 2;
         }
         if reverse { x.flip(&[d as isize]) } else { x }

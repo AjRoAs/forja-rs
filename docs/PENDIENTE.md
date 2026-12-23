@@ -22,15 +22,25 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 2. **Gradientes de conv2d y max_pool2d en GPU:** copian todas las ventanas (y en Vulkan también conv2d hacia delante). En CPU ya van en una pasada y ganan a PyTorch; allí softmax queda 1,3 veces por detrás, limitado por la memoria y no por el cálculo.
 3. **Tipos de datos, lo que falta:**
    - Leer archivos GGUF (fase 3). Los formatos ya son los mismos.
+   - Los formatos IQ de rejilla (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`): necesitan las tablas de ggml y, para cuantizar, una matriz de importancia (tarjeta `t_ae55e3f9`).
+   - Cuantizar con matriz de importancia (`imatrix`). Sin ella los bytes son los de ggml; con ella ggml busca otras escalas.
    - Productos `bf16` en CPU con las instrucciones AVX512-BF16: ggml las usa y va hasta 3 veces más rápido desde 16 filas.
    - `Q8_0` y `Q4_0` en CPU con pocas filas: ggml va hasta 2 veces más rápido.
    - Productos `int8` dentro de las NPU. Hoy la de AMD recibe los pesos `bf16` tal cual; los cuantizados se pasan antes a `f32`.
    - Convolución, atención y demás operaciones con pesos cuantizados sin pasarlos a `f32`.
+   - **Calcular en 64 bits** (opción B de la tarjeta de tipos). `F64`, `I64` y `U64` se guardan enteros pero se calculan en `f32`/`i32`; un entero que no cabe satura, con aviso al crear el tensor. Al repetir los 7 casos candidatos con la referencia ONNX en `float64`, solo mejora `log1p` cerca de -1. Los 6 `LogSoftmax` expandidos necesitan una suma estable. Los 5 casos con enteros fuera del rango de `i32` fallan por operador. Exige duplicar las operaciones de `cpu.rs` y dar dos palabras por elemento a `gather`, `scatter` y `select`.
+   - Productos con pesos `float8`/`float4` sin ensancharlos (hoy `matmul_t` los pasa a `f32`), y `float8e8m0` (las 4 pruebas de `Cast` que quedan sin guardar).
 4. **Más operaciones en las NPU.** Hoy cada producto va y vuelve de la CPU. Lo suyo es mandar grafos enteros.
 5. **Integración continua** en Windows, macOS y Linux ARM64.
-6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). De la fase 2 quedan `GridSample` y `AffineGrid`, `Unique`, `CumProd` y `LogCumSumExp`, `MaxUnpool`, `RoiAlign`, `DeformConv`, las reducciones `mean`, `max`, `min` y `mul` de `scatter` y el LSTM con mirillas.
-7. **Velocidad de las operaciones de la fase 2.** Son correctas en todos los dispositivos, pero casi todas se componen con las básicas: la convolución con grupos o dilatación copia sus ventanas, la interpolación y la FFT son productos con matrices de `O(n²)`, y `topk`, `sort` y los índices pasan por la CPU. Falta medirlas contra PyTorch.
-8. **Aceleradores externos como Google Coral (Edge TPU).** Solo inferencia y en `int8`. Por decidir: cómo generar sus programas, porque el compilador de Google es cerrado. Otros candidatos: Hailo y similares.
+6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). La fase 2 está completa; de ONNX faltan sobre todo operaciones de bits, cuantizadas y de otras fases.
+7. **Velocidad de las operaciones de la fase 2** ([tiempos](COMPARATIVA.md#operaciones-de-la-fase-2-en-modelos-de-voz)). La convolución por canales, la normalización y la STFT ya tienen camino rápido en CPU. Quedan: el LSTM en GPU, 30 veces más lento que PyTorch porque cada paso lanza una docena de núcleos; GroupNorm, 6 a 9 veces; la STFT, `O(n²)` por trama, 4 veces; la convolución con grupos o dilatación, que copia sus ventanas, y `topk`, `sort` y los índices, que pasan por la CPU. Los núcleos de `normalize`, `depthwise` y `lstm_cell` solo existen en CPU.
+8. **Entrenar a escala, lo que falta** (la fase 7 está hecha):
+   - **Varias GPU sin pasar por la CPU.** `DataParallel` baja los gradientes a la CPU y los sube a la primera GPU en cada paso, y luego copia los pesos a las demás. Falta copiar entre GPU directamente (CUDA peer-to-peer, NCCL o RCCL, todos cargados en tiempo de ejecución) y solapar el intercambio con el paso siguiente. Con la RTX 5060 Ti y la Radeon 880M de esta máquina no compensa: MNIST pasa de 0,5 s por época en la NVIDIA sola a 2-3 s con las dos, porque la integrada es 7 veces más lenta; repartir 3 a 1 deja 2,0 s. Hace falta una máquina con dos GPU parecidas para medir la ganancia de verdad.
+   - **Repartir el modelo** entre GPU (por capas o por tensores, y estados del optimizador repartidos al estilo ZeRO/FSDP) para modelos que no caben en una.
+   - **Precisión mixta.** Con parámetros en `bf16` o `f16`, `AdamW` calcula en `f32` pero guarda el resultado en el tipo del parámetro, así que los pasos pequeños se pierden; falta una copia maestra en `f32` y el escalado de la pérdida para `f16`.
+   - **LoRA** solo en `Linear`: falta en convoluciones y embeddings, y el dropout propio del adaptador (`lora_dropout` de PEFT). Los adaptadores se guardan con `io::save_params(lora_params(...))`, con los nombres de PEFT dentro de cada capa, pero sin su `adapter_config.json`.
+   - **Planificadores con estado** (`ReduceLROnPlateau`) y `OneCycleLR`, que también cambia el momento.
+9. **Aceleradores externos como Google Coral (Edge TPU).** Solo inferencia y en `int8`. Por decidir: cómo generar sus programas, porque el compilador de Google es cerrado. Otros candidatos: Hailo y similares.
 
 ## Sin explicar
 

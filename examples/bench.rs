@@ -1,6 +1,6 @@
 //! Times single operations. Usage: cargo run --release --example bench -- [device]...
 
-use forja::{DType, Device, Rng, Tensor};
+use forja::{ConvOptions, DType, Device, Rng, Tensor, nn};
 use std::time::Instant;
 
 /// Best of 7 in milliseconds after two warm-up runs. Reading one element back waits for the device.
@@ -17,17 +17,58 @@ fn time(f: impl Fn() -> Tensor) -> f64 {
     (0..7).map(|_| run()).fold(f64::MAX, f64::min)
 }
 
-fn main() -> Result<(), forja::Error> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let names = if args.is_empty() {
-        vec!["cpu".to_string()]
-    } else {
-        args
+/// The phase-2 operations of speech models, at the sizes transcribe-rs runs them; the same shapes
+/// as `scripts/bench_ops.py` for PyTorch.
+fn speech(d: &Device, rng: &mut Rng) {
+    let conv = |x: &[usize], w: &[usize], o: ConvOptions, rng: &mut Rng| {
+        let (x, w) = (Tensor::randn(x, rng, d), Tensor::randn(w, rng, d));
+        let fwd = time(|| x.conv(&w, &o));
+        let (x, w) = (x.requires_grad(), w.requires_grad());
+        let bwd = time(|| x.conv(&w, &o).sum().backward().get(&x).unwrap().clone());
+        (fwd, bwd)
     };
+    let cases = [
+        ("depthwise 1024x1000, k 9 (Conformer)", [1, 1024, 1000], [1024, 1, 9], ConvOptions::default().padding(&[4]).groups(1024)),
+        ("512x1000, k 3, dilation 3 (ECAPA)", [1, 512, 1000], [512, 512, 3], ConvOptions::default().padding(&[3]).dilation(&[3])),
+        ("768x500, k 128, 16 groups (wav2vec2)", [1, 768, 500], [768, 48, 128], ConvOptions::default().padding(&[64]).groups(16)),
+    ];
+    for (name, x, w, o) in cases {
+        let (fwd, bwd) = conv(&x, &w, o, rng);
+        println!("  conv1d {name}: {fwd:.2} ms, with gradients {bwd:.2} ms");
+    }
+    for (shape, groups) in [([1, 512, 3200], 512), ([8, 256, 1000], 32)] {
+        let x = Tensor::randn(&shape, rng, d);
+        let (w, b) = (Tensor::randn(&[shape[1], 1], rng, d), Tensor::randn(&[shape[1], 1], rng, d));
+        let ms = time(|| &(&nn::group_norm(&x, groups, 1e-5) * &w) + &b);
+        println!("  group_norm {shape:?}, {groups} groups: {ms:.2} ms");
+    }
+    let lstm = nn::Lstm::new(60, 128, 4, true, rng, d);
+    let x = Tensor::randn(&[1, 589, 60], rng, d);
+    // Inference, as PyTorch's side runs it: without gradients the cell may be fused.
+    let ms = time(|| forja::no_grad(|| lstm.run(&x).0));
+    println!("  LSTM 4 bidirectional layers of 128, 589 steps (pyannote): {ms:.2} ms");
+    let audio = Tensor::randn(&[1, 480_000], rng, d);
+    let window = Tensor::hann_window(400, true, d);
+    let ms = time(|| audio.stft(400, 160, Some(&window), true));
+    println!("  STFT of 30 s at 16 kHz, 400/160 (Whisper): {ms:.2} ms");
+}
+
+fn main() -> Result<(), forja::Error> {
+    // `--speech` times only the operations of speech models.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let only_speech = args.iter().any(|a| a == "--speech");
+    let mut names: Vec<String> = args.into_iter().filter(|a| a != "--speech").collect();
+    if names.is_empty() {
+        names.push("cpu".into());
+    }
     for name in names {
         let d = Device::open(&name)?;
         let mut rng = Rng::new(0);
         println!("{d:?}");
+        if only_speech {
+            speech(&d, &mut rng);
+            continue;
+        }
         for n in [256, 1024, 2048] {
             let (a, b) = (
                 Tensor::randn(&[n, n], &mut rng, &d),
@@ -69,6 +110,7 @@ fn main() -> Result<(), forja::Error> {
         );
         let x = Tensor::randn(&[64, 256, 256], &mut rng, &d);
         println!("  softmax 64x256x256: {:.2} ms", time(|| x.softmax(-1)));
+        speech(&d, &mut rng);
         // A layer of a large model: one token at a time, and a prompt of 256.
         let w = Tensor::randn(&[4096, 4096], &mut rng, &d);
         for dtype in [
@@ -80,6 +122,13 @@ fn main() -> Result<(), forja::Error> {
             DType::Q4K,
             DType::Q5K,
             DType::Q6K,
+            DType::Q2K,
+            DType::Q3K,
+            DType::IQ4_NL,
+            DType::IQ4_XS,
+            DType::MXFP4,
+            DType::TQ1_0,
+            DType::TQ2_0,
         ] {
             let w = w.to_dtype(dtype);
             let ms = [1, 4, 16, 32, 64, 256].map(|m| {
