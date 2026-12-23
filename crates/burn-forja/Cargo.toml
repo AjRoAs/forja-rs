@@ -23,7 +23,7 @@ burn-std = { version = "=0.23.0-pre.4", default-features = false, features = ["s
 burn-flex = { version = "=0.23.0-pre.4", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-burn = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "external", "autodiff"] }
+burn = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "external", "flex", "optim"] }
 
 # Apart from forja's workspace, whose Cargo.lock then has nothing of Burn.
 [workspace]
