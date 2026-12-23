@@ -17,7 +17,7 @@ Diciembre de 2026: PyTorch 2.16.0 y Burn 0.22.1. forja es mucho más pequeña qu
 | Vulkan | ✅ | 🟡 solo inferencia, con ExecuTorch | ✅ |
 | OpenCL | ✅ | ❌ | ❌ |
 | GPU Intel | 🟡 sin probar | ✅ XPU | ✅ Vulkan |
-| Navegador (WebGPU) | ❌ | 🟡 experimental, con ExecuTorch | ✅ |
+| Navegador (WebGPU) | ✅ Chrome y Firefox en Linux; algunas operaciones, solo en CPU | 🟡 experimental, con ExecuTorch | ✅ |
 | NPU AMD | ✅ solo productos de matrices | ❌ | ❌ |
 | NPU Intel | 🟡 sin probar | 🟡 solo inferencia, con ExecuTorch | ❌ |
 | NPU Apple | 🟡 nunca ejecutado | 🟡 solo inferencia, con ExecuTorch | ❌ |
@@ -144,6 +144,23 @@ Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scrip
 | MNIST, 1 época (s) | 2,4 | 0,4 | 0,5 | 0,8 | 2,9 | 2,5 | 5,6 |
 
 Las 7 llegan al 98 % de acierto en MNIST. La CPU bajó de 4,6 a 2,4 s al calcular en una pasada los gradientes de conv2d y max_pool2d; la NPU, que hace en la CPU todo menos los productos grandes, se midió antes de ese cambio.
+
+### En el navegador
+
+La misma época de MNIST con `scripts/web.py test`, en la Radeon 880M y con otros procesos cargando la máquina: los tiempos son orientativos. La referencia es la CPU nativa, con los mismos pesos iniciales y lotes.
+
+| | Entrenar (s) | Acierto | Diferencia en los logits, con los mismos pesos | Predicciones distintas, de 10.000 |
+|---|---|---|---|---|
+| CPU nativa (referencia) | 4,9 | 97,90 % | | |
+| Vulkan nativo | 3,6 | 97,89 % | 3,9e-7 | 0 |
+| WebGPU, Chrome 159 | 3,2-4,5 | 97,89 % | 3,9e-7 | 0 |
+| WebGPU, Firefox 162 | 4,7-11 | 97,89 % | 3,9e-7 | 0 |
+| CPU en WebAssembly, Chrome 159 | 45-62 | 97,90 % | 2,6e-7 | 0 |
+| CPU en WebAssembly, Firefox 162 | 69-80 | 97,90 % | 2,6e-7 | 0 |
+
+- **WebGPU en Chrome va a la par de Vulkan nativo** al entrenar, y Firefox algo por detrás. Los errores frente a la referencia son los mismos, cifra por cifra, que los de Vulkan nativo.
+- **Entrenando, dos dispositivos se separan poco a poco** porque se acumula el redondeo: hasta 0,006 en la pérdida relativa al final de la época. En los 20 primeros pasos la diferencia es de 1e-6.
+- **La CPU en WebAssembly es unas 10 veces más lenta o más** que la nativa: usa un hilo, no 20, y SIMD de 128 bits.
 
 ### Pesos cuantizados, contra ggml
 

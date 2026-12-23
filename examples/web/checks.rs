@@ -177,6 +177,20 @@ const KERNELS: &[Kernel] = &[
         let x = integers(&[333], 32, d);
         [DType::U8, DType::Bool, DType::F32, DType::F16].map(|t| x.to_dtype(t)).into()
     }),
+    // Both ways, for every type stored element by element.
+    ("element types", 0.0, |d| {
+        let (x, i) = (floats(d), integers(&[333], 36, d));
+        let mut out = Vec::new();
+        for t in DType::ALL.into_iter().filter(|t| !t.is_quantized()) {
+            let (from, wide) = if t.is_float() || t.is_small_float() { (&x, DType::F32) } else { (&i, DType::I32) };
+            let stored = from.to_dtype(t);
+            out.extend([stored.to_dtype(wide), stored]);
+            if t.is_small_float() {
+                out.push(x.to_dtype_saturated(t));
+            }
+        }
+        out
+    }),
     ("integer arithmetic", 0.0, |d| {
         let (a, b) = (integers(&[7, 50], 33, d), integers(&[7, 50], 34, d));
         let column = b.narrow(1, 0, 1);
