@@ -15,6 +15,7 @@
 @capas t_5994ee74 Capas, activaciones e inicializadores
 @perdidas t_5651b411 Funciones de pérdida
 @optim t_577d5344 Optimizadores, planificadores y precisión mixta
+@estado t_1a6dd5e5 Estado del optimizador cuantizado y un tipo por estadística
 @pesos t_c1d2354f Leer .pt y utilidades de carga de pesos
 @datos t_b0b56e00 Datasets y carga de datos
 @learner t_96302893 Bucle de entrenamiento, checkpoints y panel
@@ -238,7 +239,8 @@ no: Param::{id,from_mapped_value} | se identifican por nombre
 equiv: Param::{load_mapper,save_mapper,transform_for_load,transform_for_save} ParamMapper | `io::Remap::map` al cargar (`io::Remap::load`) y antes de guardar (`io::Remap::apply`); no va unido al parámetro
 no: Parameter ParameterValue Ignored Flag list_param_ids | piezas del `derive` de Burn
 equiv: RunningState | un `Param` fuera del optimizador, como `BatchNorm::running_mean`
-falta optim: ParamGroup ParamGroupError | grupos de parámetros por nombre o expresión regular; también para congelar, cuantizar y LoRA
+equiv: ParamGroup | `nn::ParamGroup`: por nombre (`ParamGroup::names`), por partes del nombre (`ParamGroup::containing`), por patrón con `*` (`ParamGroup::glob`), por función (`ParamGroup::matching`) y por identidad (`ParamGroup::of`, `ParamGroup::params`), con `ParamGroup::or` y `ParamGroup::except`
+no: ParamGroupError | forja no compila expresiones regulares: `ParamGroup::matching` recibe la función que las evalúa
 medias cuant: Quantizer | `Param::quantize`; falta un esquema general para el modelo entero
 equiv: ModuleRecord RecordError | `io::load_params`, y `io::Remap::allow_partial` si faltan o sobran claves
 equiv: ModuleRecord::{from_bytes,into_bytes,load,save,is_empty,len,cast_to_module_dtype} | `io::from_bytes`, `io::to_bytes`, `io::load`, `io::save`; al cargar se convierte al tipo del parámetro
@@ -323,26 +325,35 @@ medias capas: Gru GruConfig BiGru BiGruConfig | `nn::gru`, una dirección con lo
 medias capas: Rnn RnnConfig BiRnn BiRnnConfig | `nn::rnn`, una dirección con los pesos como argumento; faltan la capa y el recorte
 no: GateController | pieza interna de las capas recurrentes de Burn
 
-[burn-optim] Hoy forja tiene `Sgd` con momento, `AdamW`, recorte de gradientes y planificadores sin estado.
+[burn-optim] forja tiene los once optimizadores de Burn, grupos de parámetros, precisión mixta y escalado de la pérdida; `tests/optim.rs` compara cada uno con PyTorch, timm o transformers.
 no: LearningRate LrDecayState | alias de tipos
-equiv: GradientClipping GradientClippingConfig | `optim::clip_grad_norm`, `optim::clip_grad_value`
-falta optim: GradientClipping::{Norm} GradientClippingConfig::{Norm} | recorte por la norma de cada parámetro; forja recorta por la norma conjunta
+equiv: GradientClipping GradientClippingConfig | `optim::clip_grad_norm`, `optim::clip_grad_norm_each`, `optim::clip_grad_value`
+equiv: GradientClipping::{Norm} GradientClippingConfig::{Norm} | `optim::clip_grad_norm_each`
 equiv: GradientClipping::{GlobalNorm,Value,clip_gradient} GradientClippingConfig::{GlobalNorm,Value,init} | `optim::clip_grad_norm`, `optim::clip_grad_value`
 equiv: LrScheduler LrSchedulerConfig DynLrScheduler | `Schedule`, una función del paso sin estado que guardar
-falta optim: LrSchedulerConfig::{Composed,Noam} | planificadores
+equiv: LrSchedulerConfig::{Composed,Noam} | `Schedule::Product`, `Schedule::Sum`, `Schedule::Mean`, `Schedule::Noam`
 equiv: ConstantLr CosineAnnealingLrScheduler CosineAnnealingLrSchedulerConfig ExponentialLrScheduler ExponentialLrSchedulerConfig LinearLrScheduler LinearLrSchedulerConfig StepLrScheduler StepLrSchedulerConfig SequentialLrScheduler SequentialLrSchedulerConfig |
     `Schedule::Constant`, `Schedule::Cosine`, `Schedule::Exponential`, `Schedule::Linear`, `Schedule::Step`, `Schedule::Then`
 no: LrSchedulerRecord LrSchedulerClone CosineAnnealingLrSchedulerState ExponentialLrSchedulerState LinearLrSchedulerState StepLrSchedulerState NoamLrSchedulerState | un planificador sin estado no tiene nada que guardar
-falta optim: ComposedLrScheduler ComposedLrSchedulerConfig SchedulerReduction NoamLrScheduler NoamLrSchedulerConfig | combinar planificadores (producto, suma, media) y Noam
-falta optim: ModuleLrScheduler ModuleLrSchedulerConfig ModuleLearningRate | una tasa por grupo de parámetros
-medias optim: Sgd SgdConfig SgdState Momentum MomentumConfig MomentumState | `Sgd` con momento; faltan Nesterov, amortiguación y decaimiento de pesos
-medias optim: AdamW AdamWConfig AdamWState AdaptiveMomentumState MomentRecord | `AdamW`; faltan AMSGrad y el decaimiento «cauto»
-falta optim: Adam AdamConfig AdamState WeightDecay WeightDecayConfig WeightDecayState | Adam con decaimiento L2
-falta optim: Adafactor AdafactorConfig AdafactorState AdaGrad AdaGradConfig AdaGradState AccumulatorRecord Adan AdanConfig AdanState AdaptiveNesterovMomentumState Lamb LambConfig LambState LBFGS LBFGSConfig LBFGSState LineSearchFn Lion LionConfig LionState
-    Muon MuonConfig MuonState AdjustLrFn RmsProp RmsPropConfig RmsPropState RmsPropMomentum RmsPropMomentumState CenteredState SquareAvgState | optimizadores
+equiv: ComposedLrScheduler ComposedLrSchedulerConfig SchedulerReduction | `Schedule::Product`, `Schedule::Sum`, `Schedule::Mean`; el producto multiplica los factores de los planificadores por la tasa base
+equiv: NoamLrScheduler NoamLrSchedulerConfig | `Schedule::Noam`, con la tasa base como factor
+equiv: ModuleLrScheduler ModuleLrSchedulerConfig ModuleLearningRate | un `Schedule` por grupo: `Groups::group_mut` y su `Optimizer::set_lr`
+equiv: Sgd SgdConfig SgdState Momentum MomentumConfig MomentumState | `Sgd` con `Sgd::momentum`, `Sgd::dampening`, `Sgd::nesterov` y `Sgd::weight_decay`, como el SGD de PyTorch
+equiv: AdamW AdamWConfig AdamWState AdaptiveMomentumState MomentRecord | `AdamW` con `AdamW::amsgrad` y el decaimiento cauto `AdamW::cautious`
+equiv: Adam AdamConfig AdamState | `Adam` con `Adam::weight_decay` y `Adam::amsgrad`
+equiv: WeightDecay WeightDecayConfig WeightDecayState | el campo `weight_decay` de `Sgd`, `Adam`, `AdaGrad` y `RmsProp`, que suma al gradiente el peso por ese factor
+equiv: Adafactor AdafactorConfig AdafactorState | `Adafactor`, como el de transformers; su decaimiento de pesos usa la tasa escalada y el de Burn usa `lr`
+equiv: AdaGrad AdaGradConfig AdaGradState AccumulatorRecord | `AdaGrad`
+equiv: Adan AdanConfig AdanState AdaptiveNesterovMomentumState | `Adan`
+equiv: Lamb LambConfig LambState | `Lamb`
+equiv: LBFGS LBFGSConfig LBFGSState LineSearchFn | `Lbfgs`: `Lbfgs::minimize` con `Lbfgs::strong_wolfe`, y `Optimizer::step` para una iteración por lote
+equiv: Lion LionConfig LionState | `Lion`
+equiv: Muon MuonConfig MuonState AdjustLrFn | `Muon` y `MuonLr`; la iteración de Newton-Schulz va en `f32`
+equiv: RmsProp RmsPropConfig RmsPropState RmsPropMomentum RmsPropMomentumState CenteredState SquareAvgState | `RmsProp` con `RmsProp::momentum` y `RmsProp::centered`
 equiv: Optimizer | el trait `optim::Optimizer`
-medias optim: ModuleOptimizer OptimizerRecord | `Optimizer::step`, `Optimizer::state`, `Optimizer::load_state` e `io::save_checkpoint`; faltan grupos de parámetros con su propio optimizador
-falta optim: ModuleOptimizer::{with_precision} OptimizerGroupSettings OptimizerPrecision WeightStorage DirectWeights FullMasterWeights OptimizerStateStorage OptimizerManagedState StatisticCodec AccumulatorStorage AdamMomentStorage | precisión mixta: copia maestra y tipo del estado
+equiv: ModuleOptimizer OptimizerRecord OptimizerGroupSettings | `Groups`, con `Optimizer::state`, `Optimizer::load_state` e `io::save_checkpoint`; cada grupo recorta lo suyo con `optim::clip_grad_norm` sobre sus parámetros
+equiv: ModuleOptimizer::{with_precision} OptimizerPrecision WeightStorage DirectWeights FullMasterWeights OptimizerManagedState | `master_weights` y `state_dtype` de cada optimizador; sin ellos el paso se redondea al tipo del parámetro
+medias estado: OptimizerStateStorage StatisticCodec AccumulatorStorage AdamMomentStorage | `state_dtype` guarda las estadísticas en un tipo flotante, el mismo para todas; falta guardarlas cuantizadas y elegir un tipo por estadística
 equiv: GradientsParams GradientsAccumulator | `Grads`, con `Grads::add` y `Grads::scale` para acumular
 falta gpus: GradientsParams::{to_device} Optimizer::{to_device} | mover gradientes y estado del optimizador a otro dispositivo
 falta gpus: ModuleOptimizer::{step_multi} MultiGradientsParams GradAdaptor | dar el paso con gradientes repartidos en varios dispositivos
@@ -493,7 +504,7 @@ equiv: network dataset audio sqlite | features `network`, `datasets`, `audio` y 
 no: sqlite-bundled | en Burn es ya un alias de `sqlite`; forja-data carga la biblioteca del sistema
 falta learner: train tui | bucle y panel
 falta metricas: metrics | uso de CPU, memoria y GPU
-medias optim: optim | módulo `optim`; faltan optimizadores
+equiv: optim | el módulo `optim`, siempre
 equiv: store | módulo `io`, con `io::Remap`
 equiv: safetensors | módulo `io`, siempre
 equiv: pytorch | `io::PtFile`, siempre incluido

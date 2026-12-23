@@ -11,9 +11,9 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn](#burn) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-tensor](#burn-tensor) | 46 | 21 | 56 | 15 | 38 | 176 |
 | [burn-std](#burn-std) | 7 | 16 | 31 | 1 | 42 | 97 |
-| [burn-core](#burn-core) | 38 | 4 | 14 | 3 | 13 | 72 |
+| [burn-core](#burn-core) | 36 | 4 | 15 | 3 | 14 | 72 |
 | [burn-nn](#burn-nn) | 97 | 33 | 64 | 10 | 3 | 207 |
-| [burn-optim](#burn-optim) | 59 | 13 | 19 | 0 | 21 | 112 |
+| [burn-optim](#burn-optim) | 3 | 4 | 84 | 0 | 21 | 112 |
 | [burn-train](#burn-train) | 224 | 8 | 0 | 0 | 0 | 232 |
 | [burn-dataset](#burn-dataset) | 0 | 0 | 48 | 5 | 0 | 53 |
 | [burn-store](#burn-store) | 0 | 0 | 28 | 0 | 10 | 38 |
@@ -34,10 +34,10 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-autodiff](#burn-autodiff) | 0 | 0 | 9 | 0 | 21 | 30 |
 | [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-backend](#burn-backend) | 47 | 4 | 0 | 0 | 90 | 141 |
-| [feature](#feature) | 18 | 3 | 21 | 0 | 6 | 48 |
+| [feature](#feature) | 18 | 2 | 22 | 0 | 6 | 48 |
 | [onnx](#onnx) | 29 | 71 | 0 | 87 | 27 | 214 |
-| **Elementos** | 767 | 196 | 306 | 126 | 531 | 1926 |
-| **Con métodos, campos y variantes** | 3199 | 926 | 1789 | 265 | 2392 | 8571 |
+| **Elementos** | 709 | 186 | 373 | 126 | 532 | 1926 |
+| **Con métodos, campos y variantes** | 2929 | 875 | 2108 | 265 | 2394 | 8571 |
 
 - **Igual:** forja lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja hace lo mismo con otro nombre.
@@ -53,7 +53,7 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 |---|---|---|---|---|
 | `t_5994ee74` | Capas, activaciones e inicializadores | 44 | 137 | 61 |
 | `t_5651b411` | Funciones de pérdida | 7 | 37 | 0 |
-| `t_577d5344` | Optimizadores, planificadores y precisión mixta | 12 | 72 | 5 |
+| `t_1a6dd5e5` | Estado del optimizador cuantizado y un tipo por estadística | 1 | 4 | 0 |
 | `t_96302893` | Bucle de entrenamiento, checkpoints y panel | 5 | 122 | 0 |
 | `t_8b1fdcbb` | Métricas | 3 | 76 | 0 |
 | `t_01541d63` | Aprendizaje por refuerzo | 3 | 53 | 0 |
@@ -277,7 +277,6 @@ Módulos, parámetros, registros y carga de datos.
 | falta | `Config`, `ConfigError`, `config_to_json` | guardar y leer la configuración de un modelo en JSON. Decidir junto con el `derive` de módulos | `t_5994ee74` |
 | falta | `Param::set_require_grad` | congelar un parámetro | `t_5994ee74` |
 | falta | `Param::reparameterization` | sustituir un peso por una función de otros | `t_5994ee74` |
-| falta | `ParamGroup`, `ParamGroupError` | grupos de parámetros por nombre o expresión regular; también para congelar, cuantizar y LoRA | `t_577d5344` |
 | falta | `HiddenSignal`, `InputSignal`, `LayerParallelism`, `LayerSequence`, `OutputSignal`, `DistributedLayer`, `DistributedLayeredModel`, `HeldStage`, `StagedLayers`, `InputPart`, `MiddlePart`, `OutputPart`, `PipelineParts`, `InferencePipeline`, `DeviceMemory`, `LayerMemory`, `LayerPlacement`, `LayerStage`, `OutputMemory`, `PipelineSchedule`, `PipelineShape`, `StagePass`, `AutodiffSignal` | modelo repartido por capas entre dispositivos | `t_bac63bb1` |
 | a medias | `Module::{train, valid}` | `BatchNorm::training` capa a capa; falta cambiar todo el modelo de una vez | `t_5994ee74` |
 | a medias | `Module::{quantize_weights, quantize_weights_group}` | `Param::quantize` y `Param::convert`, parámetro a parámetro; falta aplicarlo al modelo entero, eligiendo por nombre | `t_d980e06e` |
@@ -294,6 +293,7 @@ Módulos, parámetros, registros y carga de datos.
 | equivalente | `Param::adapter` | `Linear::lora` |  |
 | equivalente | `ParamMapper`, `Param::{load_mapper, save_mapper, transform_for_load, transform_for_save}` | `io::Remap::map` al cargar (`io::Remap::load`) y antes de guardar (`io::Remap::apply`); no va unido al parámetro |  |
 | equivalente | `RunningState` | un `Param` fuera del optimizador, como `BatchNorm::running_mean` |  |
+| equivalente | `ParamGroup` | `nn::ParamGroup`: por nombre (`ParamGroup::names`), por partes del nombre (`ParamGroup::containing`), por patrón con `*` (`ParamGroup::glob`), por función (`ParamGroup::matching`) y por identidad (`ParamGroup::of`, `ParamGroup::params`), con `ParamGroup::or` y `ParamGroup::except` |  |
 | equivalente | `ModuleRecord`, `RecordError` | `io::load_params`, y `io::Remap::allow_partial` si faltan o sobran claves |  |
 | equivalente | `ModuleRecord::{cast_to_module_dtype, from_bytes, into_bytes, is_empty, len, load, save}` | `io::from_bytes`, `io::to_bytes`, `io::load`, `io::save`; al cargar se convierte al tipo del parámetro |  |
 | equivalente | `DTypePolicy` | `io::Remap::keep_file_dtype`; sin él se convierte al tipo del parámetro |  |
@@ -310,6 +310,7 @@ Módulos, parámetros, registros y carga de datos.
 | no aplica | `Param::{init_mapper, is_initialized, lazy_device, lazy_dtype, lazy_shape, uninitialized}` | inicialización diferida: en forja los parámetros existen desde el principio |  |
 | no aplica | `Param::{from_mapped_value, id}` | se identifican por nombre |  |
 | no aplica | `Parameter`, `ParameterValue`, `Ignored`, `Flag`, `list_param_ids` | piezas del `derive` de Burn |  |
+| no aplica | `ParamGroupError` | forja no compila expresiones regulares: `ParamGroup::matching` recibe la función que las evalúa |  |
 | no aplica | `Message` | mensajes internos entre los hilos de Burn |  |
 | no aplica | `Cuda`, `ExtensionType`, `Wgpu`, `cuda`, `empty`, `Devices`, `serde` | nombres que Burn reexporta para sus macros y extensiones |  |
 
@@ -379,28 +380,38 @@ Las capas de forja son `struct` con campos públicos; las opciones que en Burn v
 
 ## burn-optim
 
-Hoy forja tiene `Sgd` con momento, `AdamW`, recorte de gradientes y planificadores sin estado.
+forja tiene los once optimizadores de Burn, grupos de parámetros, precisión mixta y escalado de la pérdida; `tests/optim.rs` compara cada uno con PyTorch, timm o transformers.
 
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
-| falta | `GradientClipping::Norm`, `GradientClippingConfig::Norm` | recorte por la norma de cada parámetro; forja recorta por la norma conjunta | `t_577d5344` |
-| falta | `LrSchedulerConfig::{Composed, Noam}` | planificadores | `t_577d5344` |
-| falta | `ComposedLrScheduler`, `ComposedLrSchedulerConfig`, `SchedulerReduction`, `NoamLrScheduler`, `NoamLrSchedulerConfig` | combinar planificadores (producto, suma, media) y Noam | `t_577d5344` |
-| falta | `ModuleLrScheduler`, `ModuleLrSchedulerConfig`, `ModuleLearningRate` | una tasa por grupo de parámetros | `t_577d5344` |
-| falta | `Adam`, `AdamConfig`, `AdamState`, `WeightDecay`, `WeightDecayConfig`, `WeightDecayState` | Adam con decaimiento L2 | `t_577d5344` |
-| falta | `Adafactor`, `AdafactorConfig`, `AdafactorState`, `AccumulatorRecord`, `AdaGrad`, `AdaGradConfig`, `AdaGradState`, `Adan`, `AdanConfig`, `AdanState`, `AdaptiveNesterovMomentumState`, `Lamb`, `LambConfig`, `LambState`, `LBFGS`, `LBFGSConfig`, `LBFGSState`, `LineSearchFn`, `Lion`, `LionConfig`, `LionState`, `AdjustLrFn`, `Muon`, `MuonConfig`, `MuonState`, `CenteredState`, `RmsProp`, `RmsPropConfig`, `RmsPropMomentum`, `RmsPropMomentumState`, `RmsPropState`, `SquareAvgState` | optimizadores | `t_577d5344` |
-| falta | `OptimizerGroupSettings`, `AccumulatorStorage`, `AdamMomentStorage`, `OptimizerPrecision`, `OptimizerManagedState`, `StatisticCodec`, `OptimizerStateStorage`, `DirectWeights`, `FullMasterWeights`, `WeightStorage`, `ModuleOptimizer::with_precision` | precisión mixta: copia maestra y tipo del estado | `t_577d5344` |
 | falta | `GradientsParams::to_device`, `Optimizer::to_device` | mover gradientes y estado del optimizador a otro dispositivo | `t_bac63bb1` |
 | falta | `MultiGradientsParams`, `GradAdaptor`, `ModuleOptimizer::step_multi` | dar el paso con gradientes repartidos en varios dispositivos | `t_bac63bb1` |
 | falta | `TrainingPipeline` | entrenar un modelo repartido por capas | `t_bac63bb1` |
-| a medias | `Momentum`, `MomentumConfig`, `MomentumState`, `Sgd`, `SgdConfig`, `SgdState` | `Sgd` con momento; faltan Nesterov, amortiguación y decaimiento de pesos | `t_577d5344` |
-| a medias | `AdaptiveMomentumState`, `MomentRecord`, `AdamW`, `AdamWConfig`, `AdamWState` | `AdamW`; faltan AMSGrad y el decaimiento «cauto» | `t_577d5344` |
-| a medias | `ModuleOptimizer`, `OptimizerRecord` | `Optimizer::step`, `Optimizer::state`, `Optimizer::load_state` e `io::save_checkpoint`; faltan grupos de parámetros con su propio optimizador | `t_577d5344` |
-| equivalente | `GradientClipping`, `GradientClippingConfig` | `optim::clip_grad_norm`, `optim::clip_grad_value` |  |
+| a medias | `AccumulatorStorage`, `AdamMomentStorage`, `StatisticCodec`, `OptimizerStateStorage` | `state_dtype` guarda las estadísticas en un tipo flotante, el mismo para todas; falta guardarlas cuantizadas y elegir un tipo por estadística | `t_1a6dd5e5` |
+| equivalente | `GradientClipping`, `GradientClippingConfig` | `optim::clip_grad_norm`, `optim::clip_grad_norm_each`, `optim::clip_grad_value` |  |
+| equivalente | `GradientClipping::Norm`, `GradientClippingConfig::Norm` | `optim::clip_grad_norm_each` |  |
 | equivalente | `GradientClipping::{GlobalNorm, Value, clip_gradient}`, `GradientClippingConfig::{GlobalNorm, Value, init}` | `optim::clip_grad_norm`, `optim::clip_grad_value` |  |
 | equivalente | `DynLrScheduler`, `LrScheduler`, `LrSchedulerConfig` | `Schedule`, una función del paso sin estado que guardar |  |
+| equivalente | `LrSchedulerConfig::{Composed, Noam}` | `Schedule::Product`, `Schedule::Sum`, `Schedule::Mean`, `Schedule::Noam` |  |
 | equivalente | `ConstantLr`, `CosineAnnealingLrScheduler`, `CosineAnnealingLrSchedulerConfig`, `ExponentialLrScheduler`, `ExponentialLrSchedulerConfig`, `LinearLrScheduler`, `LinearLrSchedulerConfig`, `SequentialLrScheduler`, `SequentialLrSchedulerConfig`, `StepLrScheduler`, `StepLrSchedulerConfig` | `Schedule::Constant`, `Schedule::Cosine`, `Schedule::Exponential`, `Schedule::Linear`, `Schedule::Step`, `Schedule::Then` |  |
+| equivalente | `ComposedLrScheduler`, `ComposedLrSchedulerConfig`, `SchedulerReduction` | `Schedule::Product`, `Schedule::Sum`, `Schedule::Mean`; el producto multiplica los factores de los planificadores por la tasa base |  |
+| equivalente | `NoamLrScheduler`, `NoamLrSchedulerConfig` | `Schedule::Noam`, con la tasa base como factor |  |
+| equivalente | `ModuleLrScheduler`, `ModuleLrSchedulerConfig`, `ModuleLearningRate` | un `Schedule` por grupo: `Groups::group_mut` y su `Optimizer::set_lr` |  |
+| equivalente | `Momentum`, `MomentumConfig`, `MomentumState`, `Sgd`, `SgdConfig`, `SgdState` | `Sgd` con `Sgd::momentum`, `Sgd::dampening`, `Sgd::nesterov` y `Sgd::weight_decay`, como el SGD de PyTorch |  |
+| equivalente | `AdaptiveMomentumState`, `MomentRecord`, `AdamW`, `AdamWConfig`, `AdamWState` | `AdamW` con `AdamW::amsgrad` y el decaimiento cauto `AdamW::cautious` |  |
+| equivalente | `Adam`, `AdamConfig`, `AdamState` | `Adam` con `Adam::weight_decay` y `Adam::amsgrad` |  |
+| equivalente | `WeightDecay`, `WeightDecayConfig`, `WeightDecayState` | el campo `weight_decay` de `Sgd`, `Adam`, `AdaGrad` y `RmsProp`, que suma al gradiente el peso por ese factor |  |
+| equivalente | `Adafactor`, `AdafactorConfig`, `AdafactorState` | `Adafactor`, como el de transformers; su decaimiento de pesos usa la tasa escalada y el de Burn usa `lr` |  |
+| equivalente | `AccumulatorRecord`, `AdaGrad`, `AdaGradConfig`, `AdaGradState` | `AdaGrad` |  |
+| equivalente | `Adan`, `AdanConfig`, `AdanState`, `AdaptiveNesterovMomentumState` | `Adan` |  |
+| equivalente | `Lamb`, `LambConfig`, `LambState` | `Lamb` |  |
+| equivalente | `LBFGS`, `LBFGSConfig`, `LBFGSState`, `LineSearchFn` | `Lbfgs`: `Lbfgs::minimize` con `Lbfgs::strong_wolfe`, y `Optimizer::step` para una iteración por lote |  |
+| equivalente | `Lion`, `LionConfig`, `LionState` | `Lion` |  |
+| equivalente | `AdjustLrFn`, `Muon`, `MuonConfig`, `MuonState` | `Muon` y `MuonLr`; la iteración de Newton-Schulz va en `f32` |  |
+| equivalente | `CenteredState`, `RmsProp`, `RmsPropConfig`, `RmsPropMomentum`, `RmsPropMomentumState`, `RmsPropState`, `SquareAvgState` | `RmsProp` con `RmsProp::momentum` y `RmsProp::centered` |  |
 | equivalente | `Optimizer` | el trait `optim::Optimizer` |  |
+| equivalente | `OptimizerGroupSettings`, `ModuleOptimizer`, `OptimizerRecord` | `Groups`, con `Optimizer::state`, `Optimizer::load_state` e `io::save_checkpoint`; cada grupo recorta lo suyo con `optim::clip_grad_norm` sobre sus parámetros |  |
+| equivalente | `OptimizerPrecision`, `OptimizerManagedState`, `DirectWeights`, `FullMasterWeights`, `WeightStorage`, `ModuleOptimizer::with_precision` | `master_weights` y `state_dtype` de cada optimizador; sin ellos el paso se redondea al tipo del parámetro |  |
 | equivalente | `GradientsAccumulator`, `GradientsParams` | `Grads`, con `Grads::add` y `Grads::scale` para acumular |  |
 | no aplica | `LearningRate`, `LrDecayState` | alias de tipos |  |
 | no aplica | `LrSchedulerClone`, `LrSchedulerRecord`, `CosineAnnealingLrSchedulerState`, `ExponentialLrSchedulerState`, `LinearLrSchedulerState`, `NoamLrSchedulerState`, `StepLrSchedulerState` | un planificador sin estado no tiene nada que guardar |  |
@@ -643,10 +654,10 @@ Las features de `burn/Cargo.toml`. En forja: `gpu`, `webgl`, `native` y `npu`, t
 | falta | `apple-amx` | instrucciones AMX de Apple; `gemm` tiene la opción, sin probar aquí | `t_88cfe822` |
 | falta | `remote`, `remote-server`, `remote-websocket` | ejecución remota | `t_4edf298c` |
 | falta | `shard` | tensores repartidos | `t_bac63bb1` |
-| a medias | `optim` | módulo `optim`; faltan optimizadores | `t_577d5344` |
 | a medias | `signal` | `Tensor::dft`, `Tensor::stft` y ventanas; faltan la FFT rápida y la ISTFT | `t_c463a62b` |
 | a medias | `external` | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja | `t_88cfe822` |
 | equivalente | `audio`, `dataset`, `network`, `sqlite` | features `network`, `datasets`, `audio` y `sqlite` de forja-data |  |
+| equivalente | `optim` | el módulo `optim`, siempre |  |
 | equivalente | `store` | módulo `io`, con `io::Remap` |  |
 | equivalente | `safetensors` | módulo `io`, siempre |  |
 | equivalente | `pytorch` | `io::PtFile`, siempre incluido |  |

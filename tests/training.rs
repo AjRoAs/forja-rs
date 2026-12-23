@@ -299,8 +299,8 @@ fn optimizer_state_rejects_foreign_tensors() {
     let mut opt = AdamW::new(model.params(), 0.01, 0.0);
     opt.step(&model.forward(&Tensor::ones(&[2, 6], &dev)).sum().backward());
     let state = opt.state();
-    assert_eq!(state.len(), 1 + 2 * 4);
-    assert_eq!(state["step"].to_vec_i32(), [1]);
+    assert_eq!(state.len(), 3 * 4);
+    assert_eq!(state["0.weight.step"].to_vec_i32(), [1]);
     let mut wrong = state.clone();
     wrong.insert("0.weight.exp_avg".into(), Tensor::zeros(&[3], &dev));
     assert!(opt.load_state(&wrong).is_err());
@@ -311,7 +311,7 @@ fn optimizer_state_rejects_foreign_tensors() {
     wrong.remove("0.weight.exp_avg_sq");
     assert!(opt.load_state(&wrong).is_err());
     assert_eq!(
-        opt.state()["step"].to_vec_i32(),
+        opt.state()["0.weight.step"].to_vec_i32(),
         [1],
         "a failed load changed the state"
     );

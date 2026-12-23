@@ -41,8 +41,10 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Compilación o fusión de operaciones | 🟡 grafos ONNX: plegado de constantes y de normalizaciones, `MatMul`+`Add` y traspuestas fusionadas; compilados enteros por QNN y OpenVINO | ✅ | ✅ |
 | Varias GPU | 🟡 paralelismo de datos, también entre GPU de distinto tipo; el intercambio pasa por la CPU y el modelo no se reparte | ✅ | ✅ |
 | Reanudar un entrenamiento | ✅ modelo, optimizador y generador en un archivo; reanudado da los mismos pesos, bit a bit | ✅ | ✅ |
-| Recorte de gradientes | ✅ por norma y por valor | ✅ | ✅ |
-| Planificadores de la tasa de aprendizaje | 🟡 5: escalones, exponencial, coseno, lineal y en secuencia; ❌ `ReduceLROnPlateau`, `OneCycleLR` | ✅ | 🟡 los 5 de forja, Noam y combinados; ❌ `ReduceLROnPlateau`, `OneCycleLR` |
+| Recorte de gradientes | ✅ por la norma conjunta, por la de cada parámetro y por valor | ✅ | ✅ |
+| Planificadores de la tasa de aprendizaje | ✅ escalones, exponencial, coseno, lineal, en secuencia, Noam, producto, suma y media, `OneCycleLR` (también el momento) y `ReduceLROnPlateau` (`Plateau`) | ✅ | 🟡 escalones, exponencial, coseno, lineal, en secuencia, Noam y combinados; ❌ `ReduceLROnPlateau`, `OneCycleLR` |
+| Grupos de parámetros | ✅ `Groups` y `ParamGroup`: otro optimizador, tasa o decaimiento por grupo, elegido por nombre, patrón o submódulo | ✅ | ✅ |
+| Precisión mixta | 🟡 copia maestra en `f32`, estado del optimizador en `bf16`/`f16` y escalado dinámico de la pérdida (`LossScaler`); sin *autocast* (el tipo de cada capa lo fija el modelo) y sin estado cuantizado | ✅ AMP | 🟡 copia maestra y estado en otro tipo, también cuantizado; sin escalado de la pérdida |
 | Recalcular activaciones (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
 | LoRA | ✅ en `Linear`, también sobre pesos cuantizados (QLoRA) | ✅ con PEFT | ✅ LoRA y QLoRA, a todo el modelo o por grupos de parámetros |
 | Importar ONNX | 🟡 modelos enteros en cualquier dispositivo, con 77 operadores; sin subgrafos, y los tipos de 64 bits calculan en 32 | ❌ solo exporta | ✅ |
@@ -76,9 +78,9 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | FFT y ventanas | ✅ DFT, rfft, irfft, STFT, Hann, Hamming, Blackman; sin STFT inversa, y de coste `O(n²)` | ✅ | ✅ con STFT inversa |
 | Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |
 | Funciones de pérdida | 2 | más de 20 | 18 |
-| Optimizadores | 2: SGD, AdamW | 15 | 11 |
+| Optimizadores | 11: SGD (con Nesterov), Adam, AdamW (con AMSGrad y decaimiento cauto), AdaGrad, RMSprop, Adafactor, LAMB, Adan, Lion, Muon y L-BFGS; de PyTorch faltan ASGD, Adadelta, Adamax, NAdam, RAdam, Rprop y SparseAdam | 15 | 11, los mismos |
 
-Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/torch_ops.rs` (fixtures de `scripts/gen_ops_fixtures.py`) y `tests/tensor_ops.rs` (`scripts/gen_tensor_fixtures.py`). Los planificadores, el recorte de gradientes y LoRA (con las fórmulas de PEFT), en `tests/training.rs` (fixtures de `scripts/gen_train_fixtures.py`).
+Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/torch_ops.rs` (fixtures de `scripts/gen_ops_fixtures.py`) y `tests/tensor_ops.rs` (`scripts/gen_tensor_fixtures.py`). Los planificadores, el recorte de gradientes y LoRA (con las fórmulas de PEFT), en `tests/training.rs` (fixtures de `scripts/gen_train_fixtures.py`). Los optimizadores, los planificadores nuevos, `Plateau` y el escalado de la pérdida, en `tests/optim.rs`: 8 pasos de entrenamiento de un MLP contra PyTorch, timm (LAMB, Adan, Lion) y transformers (Adafactor), en cada dispositivo, y reanudar cada optimizador da los mismos pesos, bit a bit (fixtures de `scripts/gen_optim_fixtures.py`).
 
 ## Operadores de ONNX
 

@@ -1,24 +1,41 @@
 //! Optimizers, gradient clipping and learning rate schedules.
 //!
-//! `step` takes the gradients returned by [`crate::Tensor::backward`]. Optimizers compute and keep
-//! their state in `F32`, whatever the type of the parameters. Their state, read with
-//! [`Optimizer::state`], uses PyTorch's names, and [`crate::io::save_checkpoint`] stores it with the
-//! model, so an interrupted run continues with the same weights.
+//! `step` takes the gradients returned by [`crate::Tensor::backward`]. Optimizers compute in
+//! `F32`, whatever the type of the parameters. Their state, read with [`Optimizer::state`], uses
+//! PyTorch's names, and [`crate::io::save_checkpoint`] stores it with the model, so an
+//! interrupted run continues with the same weights.
+//!
+//! Mixed precision: with parameters in `F16` or `BF16`, `master_weights()` keeps an `F32` copy of
+//! each so that steps smaller than the parameter's precision still add up, `state_dtype()` stores
+//! the optimizer's statistics in a narrower type, and [`LossScaler`] scales the loss so that small
+//! `F16` gradients do not underflow.
 
 use crate::nn::Param;
 use crate::{DType, Error, Grads, Result, Tensor, no_grad};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "optim/adaptive.rs"]
+mod adaptive;
+#[path = "optim/groups.rs"]
+mod groups;
+#[path = "optim/lbfgs.rs"]
+mod lbfgs;
+#[path = "optim/scale.rs"]
+mod scale;
 #[path = "optim/schedule.rs"]
 mod schedule;
-pub use schedule::Schedule;
+pub use adaptive::{AdaGrad, Adafactor, Adan, Lamb, Lion, Muon, MuonLr, RmsProp};
+pub use groups::{Groups, GroupsBuilder};
+pub use lbfgs::Lbfgs;
+pub use scale::LossScaler;
+pub use schedule::{Plateau, Schedule};
 
 pub trait Optimizer {
     fn step(&mut self, grads: &Grads);
     fn lr(&self) -> f32;
     fn set_lr(&mut self, lr: f32);
-    /// Everything needed to continue: buffers named `{param}.{buffer}` and the step count as
-    /// `step`, an `I32` of shape `[1]`.
+    /// Everything needed to continue: buffers named `{param}.{buffer}`, and each parameter's step
+    /// count as `{param}.step`, an `I32` of shape `[1]`.
     fn state(&self) -> BTreeMap<String, Tensor>;
     /// Restores [`Optimizer::state`] on the device of each parameter. A name it does not know or a
     /// wrong shape is an error, and then nothing changes. A parameter missing from `state` starts
@@ -26,86 +43,222 @@ pub trait Optimizer {
     fn load_state(&mut self, state: &BTreeMap<String, Tensor>) -> Result<()>;
 }
 
-/// The parameters with their optimizer buffers.
+/// The update of an optimizer that treats each parameter on its own.
+trait Rule {
+    /// Names and shapes of the buffers kept for a parameter of `shape`, in the order that
+    /// [`Rule::update`] takes and returns them.
+    fn buffers(&self, shape: &[usize]) -> Vec<(&'static str, Vec<usize>)> {
+        let names = self.names();
+        names.iter().map(|&n| (n, shape.to_vec())).collect()
+    }
+    /// The buffer names, when all have the parameter's shape.
+    fn names(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// The new weight from weight `p` and gradient `g`, both `F32`. `t` counts this parameter's
+    /// steps, this one included. `bufs` is empty on the first step.
+    fn update(&self, p: &Tensor, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>);
+}
+
+/// The parameters of an optimizer with what it keeps for each, and how it keeps it.
 struct Slots {
-    params: Vec<(String, Param, Option<Vec<Tensor>>)>,
-    names: &'static [&'static str],
+    params: Vec<Slot>,
+    state_dtype: DType,
+    master: bool,
+}
+
+struct Slot {
+    name: String,
+    param: Param,
+    step: i32,
+    bufs: Vec<Tensor>,
+    /// The `F32` weight, when the parameter is narrower and master weights are on.
+    master: Option<Tensor>,
+}
+
+impl Default for Slots {
+    fn default() -> Slots {
+        Slots {
+            params: Vec::new(),
+            state_dtype: DType::F32,
+            master: false,
+        }
+    }
 }
 
 impl Slots {
-    fn new(params: Vec<(String, Param)>, names: &'static [&'static str]) -> Slots {
-        let params = params.into_iter().map(|(n, p)| (n, p, None)).collect();
-        Slots { params, names }
+    fn new(params: Vec<(String, Param)>) -> Slots {
+        let params = params.into_iter().map(|(name, param)| Slot {
+            name,
+            param,
+            step: 0,
+            bufs: Vec::new(),
+            master: None,
+        });
+        Slots {
+            params: params.collect(),
+            ..Slots::default()
+        }
     }
 
-    fn save(&self, step: i32) -> BTreeMap<String, Tensor> {
+    fn step(&mut self, rule: &dyn Rule, grads: &Grads) {
+        no_grad(|| {
+            for s in &mut self.params {
+                let p = s.param.get();
+                let Some(g) = grads.get(&p) else { continue };
+                let g = g.to_dtype(DType::F32);
+                let w = match &s.master {
+                    Some(m) => m.clone(),
+                    None => p.to_dtype(DType::F32),
+                };
+                let fresh = s.bufs.len() != rule.buffers(p.shape()).len();
+                let bufs: Vec<Tensor> = match fresh {
+                    true => Vec::new(),
+                    false => s.bufs.iter().map(|b| b.to_dtype(DType::F32)).collect(),
+                };
+                s.step += 1;
+                let (w, bufs) = rule.update(&w, &g, s.step, &bufs);
+                s.bufs = bufs.iter().map(|b| b.to_dtype(self.state_dtype)).collect();
+                s.master = (self.master && p.dtype() != DType::F32).then(|| w.clone());
+                s.param.set(&w);
+            }
+        })
+    }
+
+    fn save(&self, rule: &dyn Rule) -> BTreeMap<String, Tensor> {
         let mut out = BTreeMap::new();
-        if let Some((_, p, _)) = self.params.first() {
-            let step = Tensor::from_i32(vec![step], &[1], p.get().device());
-            out.insert("step".into(), step);
-        }
-        for (name, _, bufs) in &self.params {
-            for (buf, t) in self.names.iter().zip(bufs.iter().flatten()) {
-                out.insert(format!("{name}.{buf}"), t.clone());
+        for s in self.params.iter().filter(|s| s.step > 0) {
+            let p = s.param.get();
+            let step = Tensor::from_i32(vec![s.step], &[1], p.device());
+            out.insert(format!("{}.step", s.name), step);
+            for ((buf, _), t) in rule.buffers(p.shape()).iter().zip(&s.bufs) {
+                out.insert(format!("{}.{buf}", s.name), t.clone());
+            }
+            if let Some(m) = &s.master {
+                out.insert(format!("{}.master", s.name), m.clone());
             }
         }
         out
     }
 
-    /// Returns the step count.
-    fn load(&mut self, state: &BTreeMap<String, Tensor>) -> Result<i32> {
+    fn load(&mut self, rule: &dyn Rule, state: &BTreeMap<String, Tensor>) -> Result<()> {
         let err = |m: String| Err(Error::Format(m));
+        let mut known = BTreeSet::new();
         let mut found = Vec::with_capacity(self.params.len());
-        let mut used = usize::from(state.contains_key("step"));
-        for (name, p, _) in &self.params {
-            let p = p.get();
-            let keys = self.names.iter().map(|b| format!("{name}.{b}"));
-            let bufs: Vec<&Tensor> = keys.filter_map(|k| state.get(&k)).collect();
-            if let Some(t) = bufs.iter().find(|t| t.shape() != p.shape()) {
-                let (s, ps) = (t.shape(), p.shape());
-                return err(format!("{name}: optimizer state {s:?}, parameter {ps:?}"));
+        for s in &self.params {
+            let (name, p) = (&s.name, s.param.get());
+            let master = self.master && p.dtype() != DType::F32;
+            let mut want = rule.buffers(p.shape());
+            if master {
+                want.push(("master", p.shape().to_vec()));
             }
-            used += bufs.len();
-            found.push(match bufs.len() {
-                0 => None,
-                n if n == self.names.len() => Some(
-                    bufs.iter()
-                        .map(|t| t.to_device(p.device()).to_dtype(DType::F32))
-                        .collect(),
-                ),
-                _ => return err(format!("{name}: optimizer state incomplete")),
-            });
-        }
-        if used != state.len() {
-            let known = |k: &String| {
-                k == "step"
-                    || self.params.iter().any(|(n, ..)| {
-                        let buf = k.strip_prefix(n.as_str()).and_then(|b| b.strip_prefix('.'));
-                        buf.is_some_and(|b| self.names.contains(&b))
-                    })
+            let step_key = format!("{name}.step");
+            known.insert(step_key.clone());
+            let mut bufs = Vec::with_capacity(want.len());
+            for (buf, shape) in &want {
+                let key = format!("{name}.{buf}");
+                if let Some(t) = state.get(&key) {
+                    if t.shape() != shape.as_slice() {
+                        return err(format!("{key}: shape {:?}, expected {shape:?}", t.shape()));
+                    }
+                    bufs.push(t);
+                }
+                known.insert(key);
+            }
+            let step = state.get(&step_key);
+            if step.is_none() && bufs.is_empty() {
+                found.push(None);
+                continue;
+            }
+            let step = match step.map(|t| t.to_vec_i32()) {
+                Some(v) if v.len() == 1 && v[0] > 0 => v[0],
+                Some(_) => return err(format!("{step_key} is not a positive count")),
+                None => return err(format!("{name}: optimizer state without its step")),
             };
-            let unknown = state
-                .keys()
-                .find(|k| !known(k))
-                .cloned()
-                .unwrap_or_default();
-            return err(format!("optimizer state has unknown tensor {unknown}"));
+            if bufs.len() != want.len() {
+                return err(format!("{name}: optimizer state incomplete"));
+            }
+            let device = p.device();
+            let mut bufs: Vec<Tensor> = bufs.iter().map(|t| t.to_device(device)).collect();
+            let master = master.then(|| bufs.pop().unwrap().to_dtype(DType::F32));
+            let bufs = bufs.iter().map(|t| t.to_dtype(self.state_dtype)).collect();
+            found.push(Some((step, bufs, master)));
         }
-        let step = match state.get("step") {
-            Some(t) if t.len() == 1 => t.to_vec_i32()[0],
-            Some(_) => return err("optimizer step is not a scalar".into()),
-            None => 0,
-        };
-        for ((.., slot), bufs) in self.params.iter_mut().zip(found) {
-            *slot = bufs;
+        if let Some(k) = state.keys().find(|k| !known.contains(*k)) {
+            return err(format!("optimizer state has unknown tensor {k}"));
         }
-        Ok(step)
+        for (s, f) in self.params.iter_mut().zip(found) {
+            (s.step, s.bufs, s.master) = f.unwrap_or((0, Vec::new(), None));
+        }
+        Ok(())
     }
 }
 
+/// Implements [`Optimizer`] and the precision settings for optimizers built on [`Slots`].
+macro_rules! per_parameter {
+    ($($t:ty),*) => {$(
+        impl $t {
+            pub fn step(&mut self, grads: &$crate::Grads) {
+                let mut slots = std::mem::take(&mut self.slots);
+                slots.step(self, grads);
+                self.slots = slots;
+            }
+            /// Keeps an `F32` copy of every parameter of another type and updates that, so steps
+            /// smaller than the parameter's precision are not lost. The copies are saved in
+            /// [`Optimizer::state`] as `{param}.master`.
+            pub fn master_weights(mut self) -> Self {
+                self.slots.master = true;
+                self
+            }
+            /// Stores the optimizer's buffers in `dtype` between steps (for example `BF16`, to
+            /// halve their memory); they are still computed in `F32`.
+            pub fn state_dtype(mut self, dtype: $crate::DType) -> Self {
+                assert!(
+                    dtype.is_float() || dtype.is_small_float(),
+                    "optimizer state in {dtype:?}: only float types"
+                );
+                self.slots.state_dtype = dtype;
+                self
+            }
+        }
+        impl $crate::optim::Optimizer for $t {
+            fn step(&mut self, grads: &$crate::Grads) {
+                <$t>::step(self, grads)
+            }
+            fn lr(&self) -> f32 {
+                self.lr
+            }
+            fn set_lr(&mut self, lr: f32) {
+                self.lr = lr;
+            }
+            fn state(&self) -> std::collections::BTreeMap<String, $crate::Tensor> {
+                self.slots.save(self)
+            }
+            fn load_state(
+                &mut self,
+                state: &std::collections::BTreeMap<String, $crate::Tensor>,
+            ) -> $crate::Result<()> {
+                let mut slots = std::mem::take(&mut self.slots);
+                let done = slots.load(self, state);
+                self.slots = slots;
+                done
+            }
+        }
+    )*};
+}
+pub(crate) use per_parameter;
+
+per_parameter!(Sgd, Adam, AdamW);
+
+/// Stochastic gradient descent, with `torch.optim.SGD`'s momentum, dampening, Nesterov momentum
+/// and L2 weight decay.
 pub struct Sgd {
     pub lr: f32,
     pub momentum: f32,
+    pub dampening: f32,
+    pub nesterov: bool,
+    /// Added to the gradient as `weight_decay * p`.
+    pub weight_decay: f32,
     slots: Slots,
 }
 
@@ -114,54 +267,147 @@ impl Sgd {
         Sgd {
             lr,
             momentum,
-            slots: Slots::new(params, &["momentum_buffer"]),
+            dampening: 0.0,
+            nesterov: false,
+            weight_decay: 0.0,
+            slots: Slots::new(params),
         }
     }
+}
 
-    pub fn step(&mut self, grads: &Grads) {
-        no_grad(|| {
-            for (_, param, velocity) in &mut self.slots.params {
-                let p = param.get();
-                let Some(g) = grads.get(&p) else { continue };
-                let (p, g) = (p.to_dtype(DType::F32), &g.to_dtype(DType::F32));
-                let v = match velocity.as_deref() {
-                    Some([v]) => &(v * self.momentum) + g,
-                    _ => g.clone(),
-                };
-                param.set(&(&p - &(&v * self.lr)));
-                *velocity = (self.momentum != 0.0).then(|| vec![v]);
-            }
-        })
+/// `g + weight_decay * p`, the L2 penalty of PyTorch's optimizers.
+fn l2(g: &Tensor, p: &Tensor, weight_decay: f32) -> Tensor {
+    match weight_decay {
+        0.0 => g.clone(),
+        wd => g + &(p * wd),
     }
 }
 
-impl Optimizer for Sgd {
-    fn step(&mut self, grads: &Grads) {
-        Sgd::step(self, grads)
+impl Rule for Sgd {
+    fn names(&self) -> &'static [&'static str] {
+        match self.momentum {
+            0.0 => &[],
+            _ => &["momentum_buffer"],
+        }
     }
-    fn lr(&self) -> f32 {
-        self.lr
-    }
-    fn set_lr(&mut self, lr: f32) {
-        self.lr = lr;
-    }
-    fn state(&self) -> BTreeMap<String, Tensor> {
-        self.slots.save(0)
-    }
-    fn load_state(&mut self, state: &BTreeMap<String, Tensor>) -> Result<()> {
-        self.slots.load(state).map(drop)
+    fn update(&self, p: &Tensor, g: &Tensor, _: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+        let g = l2(g, p, self.weight_decay);
+        if self.momentum == 0.0 {
+            return (p - &(&g * self.lr), Vec::new());
+        }
+        let v = match bufs {
+            [v] if self.dampening == 0.0 => &(v * self.momentum) + &g,
+            [v] => &(v * self.momentum) + &(&g * (1.0 - self.dampening)),
+            _ => g.clone(),
+        };
+        let d = match self.nesterov {
+            true => &g + &(&v * self.momentum),
+            false => v.clone(),
+        };
+        (p - &(&d * self.lr), vec![v])
     }
 }
 
-/// Adam with decoupled weight decay.
+/// The moments of Adam and AdamW.
+struct Moments {
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    amsgrad: bool,
+}
+
+impl Moments {
+    fn names(&self) -> &'static [&'static str] {
+        match self.amsgrad {
+            false => &["exp_avg", "exp_avg_sq"],
+            true => &["exp_avg", "exp_avg_sq", "max_exp_avg_sq"],
+        }
+    }
+    /// `m / (√v̂ + eps)`, the divisor `1 - beta1^t` that joins the rate as in PyTorch, and the new
+    /// buffers.
+    fn update(&self, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, f32, Vec<Tensor>) {
+        let (b1, b2) = (self.beta1, self.beta2);
+        let (m, v) = match bufs {
+            [m, v, ..] => (
+                &(m * b1) + &(g * (1.0 - b1)),
+                &(v * b2) + &(g.square() * (1.0 - b2)),
+            ),
+            _ => (g * (1.0 - b1), g.square() * (1.0 - b2)),
+        };
+        let mut out = vec![m.clone(), v.clone()];
+        let v = match bufs {
+            [_, _, max] if self.amsgrad => max.maximum(&v),
+            _ => v,
+        };
+        if self.amsgrad {
+            out.push(v.clone());
+        }
+        let c2 = (1.0 - b2.powi(t)).sqrt();
+        (
+            &m / &(v.sqrt() * (1.0 / c2) + self.eps),
+            1.0 - b1.powi(t),
+            out,
+        )
+    }
+}
+
+/// Adam with an L2 penalty, as `torch.optim.Adam`; `amsgrad` keeps the largest second moment.
+pub struct Adam {
+    pub lr: f32,
+    pub beta1: f32,
+    pub beta2: f32,
+    pub eps: f32,
+    /// Added to the gradient as `weight_decay * p`. See [`AdamW`] for the decoupled kind.
+    pub weight_decay: f32,
+    pub amsgrad: bool,
+    slots: Slots,
+}
+
+impl Adam {
+    pub fn new(params: Vec<(String, Param)>, lr: f32) -> Adam {
+        Adam {
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            amsgrad: false,
+            slots: Slots::new(params),
+        }
+    }
+    fn moments(&self) -> Moments {
+        Moments {
+            beta1: self.beta1,
+            beta2: self.beta2,
+            eps: self.eps,
+            amsgrad: self.amsgrad,
+        }
+    }
+}
+
+impl Rule for Adam {
+    fn names(&self) -> &'static [&'static str] {
+        self.moments().names()
+    }
+    fn update(&self, p: &Tensor, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+        let g = l2(g, p, self.weight_decay);
+        let (u, c1, bufs) = self.moments().update(&g, t, bufs);
+        (p - &(u * (self.lr / c1)), bufs)
+    }
+}
+
+/// Adam with decoupled weight decay, as `torch.optim.AdamW`.
 pub struct AdamW {
     pub lr: f32,
     pub beta1: f32,
     pub beta2: f32,
     pub eps: f32,
     pub weight_decay: f32,
+    pub amsgrad: bool,
+    /// Cautious weight decay (Chen et al. 2025, arXiv:2510.12402): decays only the entries where
+    /// the step and the weight have the same sign, `u * p >= 0`.
+    pub cautious: bool,
     slots: Slots,
-    t: i32,
 }
 
 impl AdamW {
@@ -172,52 +418,36 @@ impl AdamW {
             beta2: 0.999,
             eps: 1e-8,
             weight_decay,
-            slots: Slots::new(params, &["exp_avg", "exp_avg_sq"]),
-            t: 0,
+            amsgrad: false,
+            cautious: false,
+            slots: Slots::new(params),
         }
     }
-
-    pub fn step(&mut self, grads: &Grads) {
-        self.t += 1;
-        let c1 = 1.0 - self.beta1.powi(self.t);
-        let c2 = (1.0 - self.beta2.powi(self.t)).sqrt();
-        no_grad(|| {
-            for (_, param, state) in &mut self.slots.params {
-                let p = param.get();
-                let Some(g) = grads.get(&p) else { continue };
-                let (p, g) = (p.to_dtype(DType::F32), &g.to_dtype(DType::F32));
-                let (m, v) = match state.as_deref() {
-                    Some([m, v]) => (
-                        &(m * self.beta1) + &(g * (1.0 - self.beta1)),
-                        &(v * self.beta2) + &(g.square() * (1.0 - self.beta2)),
-                    ),
-                    _ => (g * (1.0 - self.beta1), g.square() * (1.0 - self.beta2)),
-                };
-                let update = &m / &(v.sqrt() * (1.0 / c2) + self.eps);
-                let decayed = &p * (1.0 - self.lr * self.weight_decay);
-                param.set(&(decayed - update * (self.lr / c1)));
-                *state = Some(vec![m, v]);
-            }
-        })
+    fn moments(&self) -> Moments {
+        Moments {
+            beta1: self.beta1,
+            beta2: self.beta2,
+            eps: self.eps,
+            amsgrad: self.amsgrad,
+        }
     }
 }
 
-impl Optimizer for AdamW {
-    fn step(&mut self, grads: &Grads) {
-        AdamW::step(self, grads)
+impl Rule for AdamW {
+    fn names(&self) -> &'static [&'static str] {
+        self.moments().names()
     }
-    fn lr(&self) -> f32 {
-        self.lr
-    }
-    fn set_lr(&mut self, lr: f32) {
-        self.lr = lr;
-    }
-    fn state(&self) -> BTreeMap<String, Tensor> {
-        self.slots.save(self.t)
-    }
-    fn load_state(&mut self, state: &BTreeMap<String, Tensor>) -> Result<()> {
-        self.t = self.slots.load(state)?;
-        Ok(())
+    fn update(&self, p: &Tensor, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+        let (u, c1, bufs) = self.moments().update(g, t, bufs);
+        let decay = self.lr * self.weight_decay;
+        let decayed = match self.cautious {
+            false => p * (1.0 - decay),
+            true => {
+                let same = (&u * p).ge(&Tensor::zeros(&[], p.device()));
+                p - &(&(p * &same.to_dtype(DType::F32)) * decay)
+            }
+        };
+        (decayed - u * (self.lr / c1), bufs)
     }
 }
 
@@ -242,6 +472,24 @@ pub fn clip_grad_norm(params: &[(String, Param)], grads: &mut Grads, max_norm: f
         })
     }
     total
+}
+
+/// Scales the gradient of each parameter of `params` on its own so that its L2 norm is at most
+/// `max_norm`: [`clip_grad_norm`] applied to every parameter alone. Nothing is read back from the
+/// device.
+pub fn clip_grad_norm_each(params: &[(String, Param)], grads: &mut Grads, max_norm: f32) {
+    no_grad(|| {
+        for (_, p) in params {
+            let p = p.get();
+            let Some(g) = grads.get(&p) else { continue };
+            let wide = g.to_dtype(DType::F32);
+            let norm = wide.square().sum().sqrt();
+            let coef = (&Tensor::full(max_norm, &[], g.device()) / &(norm + 1e-6))
+                .minimum(&Tensor::ones(&[], g.device()));
+            let clipped = (&wide * &coef).to_dtype(g.dtype());
+            grads.insert(&p, clipped);
+        }
+    })
 }
 
 /// Clamps every gradient of `params` to `[-limit, limit]`, as `torch.nn.utils.clip_grad_value_`.

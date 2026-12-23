@@ -76,7 +76,7 @@ El navegador no deja esperar a la GPU, así que abrirla y leer de ella es asínc
 
 Las versiones `_async` también funcionan fuera del navegador, pero allí bloquean. Las operaciones, el autograd y los optimizadores no cambian.
 
-- **Operaciones que leen valores a mitad de camino:** en WebGPU hacen `panic!`. Son `take_along_axis`, `scatter_along_axis`, `index_put` con máximos, `gather_nd`, `scatter_nd`, `median`, el gradiente de `take_axis`, `cummax` y `cummin`, `scatter_reduce`, `topk`, `sort`, `unique`, `grid_sample`, `deform_conv`, `roi_align`, `max_unpool`, los índices de max-pooling por columnas, `optim::clip_grad_norm` y cuantizar. Pasa antes el tensor a la CPU con `to_device_async`.
+- **Operaciones que leen valores a mitad de camino:** en WebGPU hacen `panic!`. Son `take_along_axis`, `scatter_along_axis`, `index_put` con máximos, `gather_nd`, `scatter_nd`, `median`, el gradiente de `take_axis`, `cummax` y `cummin`, `scatter_reduce`, `topk`, `sort`, `unique`, `grid_sample`, `deform_conv`, `roi_align`, `max_unpool`, los índices de max-pooling por columnas, `optim::clip_grad_norm`, `optim::Lbfgs`, `optim::LossScaler` (`Grads::is_finite`) y cuantizar. `optim::clip_grad_norm_each` y los demás optimizadores no leen nada. Pasa antes el tensor a la CPU con `to_device_async`.
 - **Checkpoints:** `io::save_checkpoint` y `io::load_checkpoint` usan archivos, que el navegador no tiene; guarda los pesos con `io::to_bytes`.
 - **`no_grad` y `.await`:** no pongas un `.await` dentro de `no_grad`; calcula dentro y lee fuera.
 - **Los fallos de la GPU llegan tarde:** saltan en la siguiente lectura, no en la operación que falla.

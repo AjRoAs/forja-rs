@@ -88,7 +88,7 @@ impl Drop for Node {
 pub struct Tensor(Arc<Node>);
 
 /// Gradients by leaf tensor, as returned by [`Tensor::backward`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Grads(HashMap<u64, Tensor>);
 
 impl Grads {

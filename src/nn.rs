@@ -3,8 +3,11 @@
 use crate::{DType, Device, Rng, Tensor};
 use std::sync::{Arc, RwLock};
 
+#[path = "nn/group.rs"]
+mod group;
 #[path = "nn/lora.rs"]
 mod lora;
+pub use group::ParamGroup;
 #[path = "nn/more.rs"]
 mod more;
 #[path = "nn/quant_linear.rs"]
@@ -48,6 +51,10 @@ impl Param {
     pub fn quantize(&self, dtype: DType, importance: Option<&[f32]>) {
         let mut cur = self.0.write().unwrap();
         *cur = cur.detach().quantize(dtype, importance);
+    }
+    /// Whether both are the same parameter, not merely equal values.
+    pub fn same(&self, other: &Param) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
