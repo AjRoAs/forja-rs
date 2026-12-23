@@ -22,6 +22,7 @@ opt.step(&loss.backward());
 | CPU | `cpu` | Probado en x86-64 |
 | GPU por Vulkan | `gpu:N` | Probado en NVIDIA y AMD |
 | Navegador, por WebGPU | `gpu:0` | Probado en Chrome y Firefox sobre Linux, con [lecturas asíncronas](docs/BACKENDS.md#navegador) |
+| Navegador, por WebGL 2 | `webgl` | Probado en Chrome (GPU real) y Firefox (por software) sobre Linux, para inferencia |
 | Navegador, CPU en WebAssembly | `cpu` | Probado en Chrome y Firefox, un solo hilo |
 | GPU por Metal o DX12 | `gpu:N` | Sin probar |
 | GPU NVIDIA por CUDA | `cuda:N` | Probado |

@@ -18,6 +18,7 @@ Diciembre de 2026: PyTorch 2.16.0 y Burn 0.22.1. forja es mucho más pequeña qu
 | OpenCL | ✅ | ❌ | ❌ |
 | GPU Intel | 🟡 sin probar | ✅ XPU | ✅ Vulkan |
 | Navegador (WebGPU) | ✅ Chrome y Firefox en Linux; algunas operaciones, solo en CPU | 🟡 experimental, con ExecuTorch | ✅ |
+| Navegador (WebGL 2) | ✅ inferencia; probado en Linux | No comprobado | No comprobado |
 | NPU AMD | ✅ solo productos de matrices | ❌ | ❌ |
 | NPU Intel | 🟡 sin probar | 🟡 solo inferencia, con ExecuTorch | ❌ |
 | NPU Apple | 🟡 nunca ejecutado | 🟡 solo inferencia, con ExecuTorch | ❌ |

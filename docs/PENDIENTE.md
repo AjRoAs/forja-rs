@@ -42,6 +42,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Planificadores con estado** (`ReduceLROnPlateau`) y `OneCycleLR`, que también cambia el momento.
 9. **Aceleradores externos como Google Coral (Edge TPU).** Solo inferencia y en `int8`. Por decidir: cómo generar sus programas, porque el compilador de Google es cerrado. Otros candidatos: Hailo y similares.
 10. **Navegador, lo que falta:**
+   - WebGL 2 solo se ha probado en Linux: faltan Android, Safari y Windows, y Firefox con una GPU real.
    - Operaciones que leen valores a mitad de camino (`topk`, `sort`, `take_along_axis`, `grid_sample`, `roi_align`...): en WebGPU hacen `panic!`. Necesitan kernels que indexen en la GPU, que también las acelerarían fuera del navegador.
    - Hilos en la CPU: hacen falta `SharedArrayBuffer`, las cabeceras COOP y COEP y compilar la biblioteca estándar con atómicos. La opción de wgpu que usamos no vale con atómicos.
    - Probar Safari, Windows, macOS y Android.
