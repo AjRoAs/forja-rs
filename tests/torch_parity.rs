@@ -6,6 +6,10 @@ use forja::optim::{AdamW, Sgd};
 use forja::{Device, Grads, Rng, Status, Tensor, io};
 use std::collections::BTreeMap;
 
+#[path = "cases/parity.rs"]
+mod cases;
+use cases::CASES;
+
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/torch.safetensors");
 
 fn devices() -> Vec<Device> {
@@ -40,63 +44,19 @@ fn close(what: &str, got: &Tensor, want: &Tensor, tol: f32) {
     }
 }
 
-type Case = (&'static str, fn(&[Tensor]) -> Tensor);
-
-const CASES: &[Case] = &[
-    ("neg", |x| x[0].neg()),
-    ("exp", |x| x[0].exp()),
-    ("abs", |x| x[0].abs()),
-    ("tanh", |x| x[0].tanh()),
-    ("tanh_large", |x| x[0].tanh()),
-    ("sigmoid", |x| x[0].sigmoid()),
-    ("relu", |x| x[0].relu()),
-    ("gelu", |x| x[0].gelu()),
-    ("ln", |x| x[0].ln()),
-    ("sqrt", |x| x[0].sqrt()),
-    ("powf", |x| x[0].powf(1.7)),
-    ("add_bc", |x| &x[0] + &x[1]),
-    ("sub_bc", |x| &x[0] - &x[1]),
-    ("mul_bc", |x| &x[0] * &x[1]),
-    ("div_bc", |x| &x[0] / &x[1]),
-    ("add_big", |x| &x[0] + &x[1]),
-    ("permute", |x| x[0].permute(&[2, 0, 3, 1])),
-    ("narrow", |x| x[0].narrow(1, 2, 3)),
-    ("pad", |x| x[0].pad(&[(0, 0), (0, 3), (1, 2)])),
-    ("cat", |x| Tensor::cat(&[&x[0], &x[1]], 1)),
-    ("expand", |x| x[0].expand(&[4, 3, 5])),
-    ("sum_mid", |x| x[0].sum_axis(1)),
-    ("sum_first", |x| x[0].sum_axis(0)),
-    ("mean", |x| x[0].mean()),
-    ("max_last", |x| x[0].max_axis(-1)),
-    ("max_ties", |x| x[0].max_axis(1)),
-    ("softmax", |x| x[0].softmax(-1)),
-    ("log_softmax", |x| x[0].log_softmax(1)),
-    ("matmul", |x| x[0].matmul(&x[1])),
-    ("matmul_shared", |x| x[0].matmul(&x[1])),
-    ("matmul_batch", |x| x[0].matmul(&x[1])),
-    ("matmul_bc", |x| x[0].matmul(&x[1])),
-    ("matmul_one", |x| x[0].matmul(&x[1])),
-    ("conv", |x| x[0].conv2d(&x[1], 1, 0)),
-    ("conv_s2p1", |x| x[0].conv2d(&x[1], 2, 1)),
-    ("conv_s3", |x| x[0].conv2d(&x[1], 3, 0)),
-    ("pool", |x| x[0].max_pool2d(2, 2)),
-    ("pool_overlap", |x| x[0].max_pool2d(3, 2)),
-    ("select", |x| x[0].select(&[4, 0, 4, 2, 4, 1])),
-    ("layer_norm", |x| {
-        let ln = forja::nn::LayerNorm {
-            weight: Param::new(&x[1]),
-            bias: Param::new(&x[2]),
+/// The fixture holds the formula, which the case rebuilds so that gradients reach its inputs.
+#[test]
+fn layer_norm_layer() {
+    for dev in devices() {
+        let fx = io::load(FIXTURES, &dev).unwrap();
+        let layer = forja::nn::LayerNorm {
+            weight: Param::new(&fx["layer_norm.x1"]),
+            bias: Param::new(&fx["layer_norm.x2"]),
             eps: 1e-5,
         };
-        // Rebuilt from the inputs so that gradients reach them.
-        let c = &x[0] - &x[0].mean_axis(-1);
-        let y = &(&(&c / &(c.square().mean_axis(-1) + ln.eps).sqrt()) * &x[1]) + &x[2];
-        close("LayerNorm layer", &ln.forward(&x[0]), &y, 1e-6);
-        y
-    }),
-    ("cross_entropy", |x| x[0].cross_entropy(&[2, 0, 6, 3])),
-    ("mse", |x| x[0].mse(&Tensor::ones(&[4, 5], x[0].device()))),
-];
+        close("LayerNorm layer", &layer.forward(&fx["layer_norm.x0"]), &fx["layer_norm.y"], 1e-5);
+    }
+}
 
 #[test]
 fn ops_and_gradients() {

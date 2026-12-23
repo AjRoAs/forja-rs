@@ -41,6 +41,30 @@ fn reused_tensors_accumulate_gradients() {
     }
 }
 
+/// The methods for browsers give the same as the blocking ones, here with finished futures.
+#[test]
+fn async_reads_match_the_blocking_ones() {
+    use forja::DType;
+    use pollster::block_on;
+    let cpu = Device::cpu();
+    assert!(block_on(Device::open_async("cpu")).unwrap() == cpu);
+    assert!(block_on(Device::open_async("nothing:0")).is_err());
+    for dev in devices() {
+        let x = Tensor::from_vec(vec![1.5, -2.0, 7.0, 9.0, 0.0, 9.0], &[2, 3], &dev);
+        assert_eq!(block_on(x.to_vec_async()), x.to_vec());
+        assert_eq!(block_on(x.to_vec_i32_async()), [1, -2, 7, 9, 0, 9]);
+        assert_eq!(block_on(x.sum().item_async()), 24.5);
+        assert_eq!(block_on(x.argmax_async()), [2, 0]);
+        assert_eq!(x.argmax(), [2, 0]);
+        let half = x.to_dtype(DType::F16);
+        let moved = block_on(half.to_device_async(&cpu));
+        assert!(*moved.device() == cpu);
+        assert_eq!((moved.dtype(), moved.shape()), (DType::F16, x.shape()));
+        assert_eq!(moved.to_bytes(), half.to_bytes());
+        assert!(block_on(Tensor::zeros(&[0], &dev).to_vec_async()).is_empty());
+    }
+}
+
 #[test]
 fn no_grad_and_detach_stop_gradients() {
     let x = Tensor::ones(&[2], &Device::cpu()).requires_grad();

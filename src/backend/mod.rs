@@ -34,6 +34,9 @@ use std::sync::Arc;
 
 pub type Buf = Arc<dyn Any + Send + Sync>;
 
+/// What [`Backend::download_async`] returns. It does not borrow the backend or the buffer.
+pub type Download = std::pin::Pin<Box<dyn Future<Output = Vec<u32>> + Send>>;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Unary {
     Neg,
@@ -256,6 +259,11 @@ pub trait Backend: Send + Sync {
     fn upload(&self, words: Vec<u32>) -> Buf;
     /// Waits for pending work and copies the first `words` words to the host.
     fn download(&self, a: &Buf, words: usize) -> Vec<u32>;
+    /// The same without blocking, for browsers. The work is submitted by the call, not when the
+    /// future is first polled. Elsewhere it blocks and returns a finished future.
+    fn download_async(&self, a: &Buf, words: usize) -> Download {
+        Box::pin(std::future::ready(self.download(a, words)))
+    }
     /// Converts `len` elements. One of the types is `F32` or `I32` and the other is stored in it:
     /// `F16`, `BF16` and the quantized types in `F32`, `U8` and `Bool` in `I32`. Also between
     /// `F32` and `I32`, truncating. Never to a quantized type.

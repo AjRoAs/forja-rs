@@ -2,7 +2,7 @@
 
 Tres niveles de comprobación:
 
-- **Probado:** pasa todos los tests en hardware real de ese tipo.
+- **Probado:** pasa todos los tests en hardware real de ese tipo. En el navegador, las 206 comprobaciones de `examples/web`, que son otras; en WebGPU, 30 de ellas necesitan la CPU.
 - **Parcial:** el código se ha ejecutado, pero no en el hardware al que va dirigido.
 - **Sin ejecutar:** solo compila.
 
@@ -10,6 +10,8 @@ Tres niveles de comprobación:
 |---|---|---|---|
 | CPU | Probado | Ryzen Zen 5, x86-64 | `src/backend/cpu.rs` |
 | Vulkan | Probado | RTX 5060 Ti, Radeon 880M, llvmpipe | `src/backend/gpu.rs` |
+| WebGPU (navegador) | Probado | Radeon 880M con Chrome 159 y Firefox 162, en Linux | `src/backend/gpu.rs` |
+| CPU en WebAssembly | Probado | Chrome 159 y Firefox 162, un hilo | `src/backend/cpu.rs` |
 | Metal, DX12 | Sin ejecutar | | `src/backend/gpu.rs` |
 | CUDA | Probado | RTX 5060 Ti | `src/backend/native/` |
 | HIP | Probado | Radeon 880M (gfx1150), ROCm 7.2.4 | `src/backend/native/` |
@@ -19,7 +21,7 @@ Tres niveles de comprobación:
 | Qualcomm QNN | Parcial | Emulador HTP para x86 (`onnxruntime-qnn` 2.9.0) | `src/backend/qnn.rs` |
 | Core ML | Sin ejecutar | coremltools acepta el modelo generado | `src/backend/coreml.rs` |
 
-`cargo check` pasa para Linux ARM64 y RISC-V, Windows x64 y ARM64, macOS, iOS y Android. También para el navegador (wasm32), con la CPU y con WebGPU. Fuera de Linux x86-64 no se ha ejecutado nada.
+`cargo check` pasa para Linux ARM64 y RISC-V, Windows x64 y ARM64, macOS, iOS y Android. De todo eso, fuera de Linux x86-64, no se ha ejecutado nada.
 
 ## Cómo probar cada uno
 
@@ -46,6 +48,37 @@ cargo run --release --example mnist <id> 1
 `cargo test` sin filtro abre todos los dispositivos a la vez. Con poca memoria de vídeo libre falla con `alloc returned error 2`: pruébalos de uno en uno.
 
 Si falta una GPU en Vulkan, mira si `VK_ICD_FILENAMES` limita los drivers.
+
+## Navegador
+
+forja compila a WebAssembly y usa WebGPU con los mismos kernels WGSL que Vulkan. Sin WebGPU queda la CPU en WebAssembly.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version <la de Cargo.lock>
+python scripts/web.py serve    # http://127.0.0.1:8000
+python scripts/web.py test --chrome RUTA --firefox RUTA
+```
+
+El navegador no deja esperar a la GPU, así que abrirla y leer de ella es asíncrono:
+
+| En el resto | En el navegador |
+|---|---|
+| `Device::open("gpu:0")`, `Device::list()` | `Device::open_async("gpu:0").await`, `Device::list_async().await` |
+| `to_vec`, `to_vec_i32`, `item`, `argmax` | `to_vec_async`, `to_vec_i32_async`, `item_async`, `argmax_async` |
+| `to_device` | `to_device_async` |
+| `io::load`, `io::save`, `io::load_params` | `io::from_bytes`, `io::to_bytes`, `io::load_params_from_bytes` |
+
+Las versiones `_async` también funcionan fuera del navegador, pero allí bloquean. Las operaciones, el autograd y los optimizadores no cambian.
+
+- **Operaciones que leen valores a mitad de camino:** en WebGPU hacen `panic!`. Son `take_along_axis`, `scatter_along_axis`, `scatter_reduce`, `topk`, `sort`, `unique`, `grid_sample`, `deform_conv`, `roi_align`, `max_unpool`, los índices de max-pooling por columnas, y cuantizar. Pasa antes el tensor a la CPU con `to_device_async`.
+- **`no_grad` y `.await`:** no pongas un `.await` dentro de `no_grad`; calcula dentro y lee fuera.
+- **Los fallos de la GPU llegan tarde:** saltan en la siguiente lectura, no en la operación que falla.
+- **Entrena en un worker** (`examples/web/worker.js`). La CPU usa un solo hilo y congelaría la página.
+- **Lee algo cada pocos pasos** al entrenar: es lo que evita acumular trabajo sin límite en la cola.
+- **SIMD:** compila con `RUSTFLAGS="-C target-feature=+simd128"`, como hace `scripts/web.py`.
+
+En Linux, los dos navegadores se probaron activando WebGPU a mano: en Chrome 159 con `--enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan`, y en Firefox 162 con `dom.webgpu.enabled` y `gfx.webgpu.ignore-blocklist`. Safari, Windows, macOS y móviles están sin probar.
 
 ## Cómo funcionan las NPU
 

@@ -9,80 +9,25 @@
 //! model, the optimizer and the generator there after every epoch, and continues from that file
 //! if it exists.
 
-use forja::nn::{Conv2d, Linear, Module, Param, scoped};
+use forja::nn::Module;
 use forja::optim::AdamW;
 use forja::parallel::DataParallel;
-use forja::{Device, Rng, Tensor, io, no_grad};
+use forja::{Device, Rng, io, no_grad};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
-struct Cnn {
-    conv1: Conv2d,
-    conv2: Conv2d,
-    fc1: Linear,
-    fc2: Linear,
-}
+mod model;
+use model::{Cnn, Split};
 
-impl Cnn {
-    fn new(rng: &mut Rng, d: &Device) -> Cnn {
-        Cnn {
-            conv1: Conv2d::new(1, 16, 5, true, rng, d),
-            conv2: Conv2d::new(16, 32, 5, true, rng, d),
-            fc1: Linear::new(32 * 4 * 4, 128, true, rng, d),
-            fc2: Linear::new(128, 10, true, rng, d),
-        }
-    }
-}
-
-impl Module for Cnn {
-    fn forward(&self, x: &Tensor) -> Tensor {
-        let x = self.conv1.forward(x).relu().max_pool2d(2, 2);
-        let x = self.conv2.forward(&x).relu().max_pool2d(2, 2);
-        let x = x.reshape(&[x.shape()[0], 32 * 4 * 4]);
-        self.fc2.forward(&self.fc1.forward(&x).relu())
-    }
-    fn params(&self) -> Vec<(String, Param)> {
-        [
-            scoped("conv1", &self.conv1),
-            scoped("conv2", &self.conv2),
-            scoped("fc1", &self.fc1),
-            scoped("fc2", &self.fc2),
-        ]
-        .concat()
-    }
-}
-
-struct Split {
-    images: Vec<u8>,
-    labels: Vec<u8>,
-}
-
-impl Split {
-    fn read(dir: &Path, name: &str) -> Result<Split, Box<dyn std::error::Error>> {
-        let open = |file: String| {
-            std::fs::read(dir.join(&file)).map_err(|e| format!("{}: {e}", dir.join(file).display()))
-        };
-        let images = open(format!("{name}-images-idx3-ubyte"))?;
-        let labels = open(format!("{name}-labels-idx1-ubyte"))?;
-        if images.len() != 16 + (labels.len().saturating_sub(8)) * 784 {
-            return Err(format!("{name}: image and label files do not match").into());
-        }
-        Ok(Split {
-            images: images[16..].to_vec(),
-            labels: labels[8..].to_vec(),
-        })
-    }
-
-    fn batch(&self, idx: &[usize], d: &Device) -> (Tensor, Vec<u32>) {
-        let px = idx
-            .iter()
-            .flat_map(|&i| &self.images[i * 784..][..784])
-            .map(|&p| (p as f32 / 255.0 - 0.1307) / 0.3081);
-        let x = Tensor::from_vec(px.collect(), &[idx.len(), 1, 28, 28], d);
-        (x, idx.iter().map(|&i| self.labels[i] as u32).collect())
-    }
+fn read(dir: &Path, name: &str) -> Result<Split, Box<dyn std::error::Error>> {
+    let open = |file: String| {
+        std::fs::read(dir.join(&file)).map_err(|e| format!("{}: {e}", dir.join(file).display()))
+    };
+    let images = open(format!("{name}-images-idx3-ubyte"))?;
+    let labels = open(format!("{name}-labels-idx1-ubyte"))?;
+    Split::new(&images, &labels).map_err(|e| format!("{name}: {e}").into())
 }
 
 fn accuracy(model: &Cnn, data: &Split, d: &Device) -> f64 {
@@ -144,8 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let epochs: usize = arg(1, "2").parse()?;
     let dir = arg(2, "data/mnist");
     let (train, test) = (
-        Split::read(Path::new(&dir), "train")?,
-        Split::read(Path::new(&dir), "t10k")?,
+        read(Path::new(&dir), "train")?,
+        read(Path::new(&dir), "t10k")?,
     );
 
     let rng = Mutex::new(Rng::new(42));

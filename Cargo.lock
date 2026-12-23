@@ -260,6 +260,7 @@ dependencies = [
  "bytemuck",
  "gemm",
  "half",
+ "js-sys",
  "libc",
  "libloading 0.9.1",
  "nxrt-qnn-sys",
@@ -270,6 +271,8 @@ dependencies = [
  "rayon",
  "safetensors",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wgpu",
 ]
 
