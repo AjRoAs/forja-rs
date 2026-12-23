@@ -8,6 +8,7 @@
 
 #[cfg(feature = "npu")]
 pub mod coreml;
+pub(crate) mod blocks;
 pub mod cpu;
 mod cpu_packed;
 #[cfg(any(feature = "native", feature = "npu"))]

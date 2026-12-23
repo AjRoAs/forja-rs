@@ -23,6 +23,13 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 3. **Tipos de datos, lo que falta:**
    - Los formatos IQ de rejilla (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`): necesitan las tablas de ggml y, para cuantizar, una matriz de importancia (tarjeta `t_ae55e3f9`). Hasta entonces, los GGUF que los usan dan error al leer esos tensores; al añadirlos, basta una línea en la tabla `SAME` de `io/gguf.rs`.
    - Cuantizar con matriz de importancia (`imatrix`). Sin ella los bytes son los de ggml; con ella ggml busca otras escalas.
+   - De los pesos en bloques (`BlockWeight`):
+     - Cuantizar las activaciones, como hacen NVFP4 y MXFP8 en hardware reciente. Hoy se leen los pesos y se ignora `input_scale`.
+     - Calibrar GPTQ y AWQ. Solo se leen.
+     - GPTQ de 3 bits, AWQ de llm-awq y grupos que no sean múltiplos de 16 ni la fila entera: dan error.
+     - Leer una capa sin pasar por la CPU y guardarla en su formato.
+     - Un kernel de WebGL. Hoy abre los pesos en la CPU en cada producto.
+     - Comprobar los kernels WGSL con WebGPU en un navegador.
    - Productos `bf16` en CPU con las instrucciones AVX512-BF16: ggml las usa y va hasta 3 veces más rápido desde 16 filas.
    - `Q8_0` y `Q4_0` en CPU con pocas filas: ggml va hasta 2 veces más rápido.
    - Productos `int8` dentro de las NPU. Hoy la de AMD recibe los pesos `bf16` tal cual; los cuantizados se pasan antes a `f32`.

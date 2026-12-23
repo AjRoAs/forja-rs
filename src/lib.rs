@@ -7,6 +7,7 @@
 //! Opening a device and reading files return [`Error`].
 
 pub mod backend;
+pub mod blocks;
 mod device;
 mod dtype;
 pub mod io;
@@ -17,6 +18,7 @@ mod quant;
 mod rng;
 mod tensor;
 
+pub use blocks::{BlockFormat, BlockWeight};
 pub use device::{Device, DeviceInfo, DeviceKind, Status};
 pub use dtype::DType;
 pub use rng::Rng;

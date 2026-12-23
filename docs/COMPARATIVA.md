@@ -35,6 +35,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Segundas derivadas | ❌ | ✅ | No comprobado |
 | Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32` | ✅ | ✅ |
 | Cuantización | 🟡 pesos en 15 formatos de GGUF (todos menos los IQ de rejilla), solo inferencia | ✅ | ✅ |
+| Pesos GPTQ, AWQ, bitsandbytes, NVFP4 y MX | ✅ lee los de Hugging Face; no calibra GPTQ ni AWQ | ✅ con una biblioteca por formato | No comprobado |
 | Compilación o fusión de operaciones | ❌ | ✅ | ✅ |
 | Varias GPU | 🟡 paralelismo de datos, también entre GPU de distinto tipo; el intercambio pasa por la CPU y el modelo no se reparte | ✅ | ✅ |
 | Reanudar un entrenamiento | ✅ modelo, optimizador y generador en un archivo; reanudado da los mismos pesos, bit a bit | ✅ | ✅ |
@@ -217,6 +218,45 @@ Los formatos de 2 y 3 bits, los de tabla y los ternarios se midieron con otros p
 - **forja gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. De los nuevos, en todos desde 16 filas salvo `Q3_K` con 256 y `TQ2_0` con 16, y con una fila en `Q2_K` e `IQ4_XS`. ggml gana con una fila en `Q3_K`, los de tabla y los ternarios. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
 - **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0. En CPU, los productos también redondean las activaciones a 8 bits, con la escala de los bloques de 32 en `f16` como ggml: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml), y el resultado coincide con el de ggml hasta 1e-6 en todos los formatos (antes de redondear esa escala a `f16`, hasta 1,5e-3 en los de bloques de 32). En GPU no se redondean.
 - **CUDA** no se ha comparado con ggml. Desde 9 filas cuantizadas (17 en `f16` y `bf16`) pasa los pesos a `f32` en una copia temporal de hasta 256 MiB.
+
+### Pesos en bloques de fuera de GGUF
+
+La misma capa de 4096x4096, por 1, 4, 16 y 256 filas de activaciones, en milisegundos. Las activaciones no se redondean: el resultado es el de los pesos abiertos en `f32`. La referencia es la biblioteca de cada formato: bitsandbytes 0.51, GPTQModel 7.15 (la que usa transformers) y torchao 0.18, con PyTorch 2.16. Se reproduce con `examples/bench -- --blocks` y `scripts/bench_blocks.py`.
+
+En CUDA (RTX 5060 Ti), mejor de dos rondas alternadas:
+
+| Pesos | MiB | forja | Referencia |
+|---|---|---|---|
+| `f32` | 64 | 0,30 / 0,30 / **0,30 / 0,70** | **0,18 / 0,20** / 0,35 / 0,94 |
+| `NF4` | 9,0 | **0,05 / 0,15 / 0,46 / 1,01** | 0,10 / 0,22 / 0,63 / 1,17 |
+| `FP4` | 9,0 | **0,04 / 0,15 / 0,46 / 1,00** | 0,10 / 0,22 / 0,61 / 1,20 |
+| GPTQ, 4 bits | 9,0 | **0,05 / 0,15 / 0,45** / 0,99 | 0,45 / 0,45 / 0,55 / **0,92** |
+| `NVFP4` | 9,0 | **0,06 / 0,19 / 0,51 / 1,00** | 5,02 / 5,06 / 5,20 / 5,90 |
+| `MXFP8_E4M3` | 16,5 | **0,05 / 0,16 / 0,50 / 1,01** | 0,73 / 0,79 / 0,99 / 1,60 |
+| `MXFP8_E5M2` | 16,5 | **0,05 / 0,17 / 0,50 / 1,01** | 0,78 / 0,78 / 0,92 / 1,50 |
+| `MXFP6_E3M2` | 12,5 | **0,05 / 0,16 / 0,48 / 0,99** | 6,80 / 6,80 / 6,96 / 7,49 |
+| `MXFP6_E2M3` | 12,5 | **0,05 / 0,16 / 0,49 / 0,99** | 9,10 / 9,17 / 9,25 / 9,86 |
+| `MXINT8` | 16,5 | 0,05 / 0,17 / 0,51 / 1,02 | torchao no lo tiene |
+
+En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empezar cada una:
+
+| Pesos | forja, 10 hilos | Referencia, 10 hilos | forja, 1 hilo | Referencia, 1 hilo |
+|---|---|---|---|---|
+| `f32` | **1,44** / 2,36 / **3,42** / 19,1 | 1,93 / **2,26** / 4,29 / **18,0** | **1,42** / 8,21 / 12,6 / **85,0** | 2,07 / **4,96** / **8,78** / 97,8 |
+| `NF4` | **0,30** / **0,59** / **1,23** / **12,6** | 6,21 / 7,02 / 8,35 / 25,9 | **2,22** / **5,69** / **11,0** / **87,8** | 7,00 / 9,92 / 14,2 / 107 |
+| `FP4` | **0,32** / **0,66** / **1,45** / **13,4** | 5,84 / 6,76 / 8,59 / 24,2 | **1,93** / **5,07** / **11,1** / **97,2** | 7,00 / 10,3 / 13,9 / 108 |
+| GPTQ, 4 bits | **0,32** / **0,79** / **1,43** / **13,8** | 6,43 / 8,53 / 10,1 / 27,6 | **2,02** / **5,26** / **10,5** / **101** | 12,3 / 20,3 / 24,0 / 111 |
+| `NVFP4` | **0,60** / **0,95** / **1,75** / **13,9** | 65,0 / 65,6 / 67,3 / 89,2 | **4,38** / **7,32** / **13,8** / **95,3** | 115 / 112 / 115 / 207 |
+| `MXFP8_E4M3` | **0,54** / **0,96** / **1,69** / **14,6** | 15,3 / 15,8 / 18,3 / 33,3 | **3,90** / **6,94** / **12,6** / **100** | 50,1 / 53,7 / 57,2 / 159 |
+| `MXFP8_E5M2` | **0,59** / **1,13** / **1,82** / **14,0** | 12,3 / 12,9 / 14,3 / 30,3 | **3,63** / **6,57** / **13,7** / **89,0** | 17,5 / 20,8 / 24,1 / 128 |
+| `MXFP6_E3M2` | **0,50** / **0,81** / **1,53** / **14,1** | 89,1 / 92,0 / 92,6 / 107 | **3,19** / **6,11** / **10,2** / **86,1** | 207 / 207 / 210 / 313 |
+| `MXFP6_E2M3` | **0,51** / **1,06** / **1,71** / **13,6** | 104 / 102 / 106 / 122 | **3,12** / **5,78** / **11,4** / **87,2** | 298 / 296 / 305 / 374 |
+| `MXINT8` | 0,61 / 0,95 / 1,55 / 14,0 | — | 4,00 / 6,86 / 11,8 / 105 | — |
+
+- **torchao no compite:** no tiene un producto para estos pesos solos, así que abre la matriz entera y multiplica. Sus núcleos rápidos exigen cuantizar también las activaciones y una GPU con esas instrucciones; no se han medido.
+- **GPTQModel gana** en CUDA con 256 filas, y en otra ronda también con 16 (0,40 contra 0,45).
+- **Desde 17 filas** las GPU abren los pesos en una copia temporal en `f32`, de hasta 256 MiB. El cruce está hacia 20 filas en la RTX 5060 Ti y 32 en la Radeon 880M.
+
 
 ## Fuentes
 

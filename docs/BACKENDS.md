@@ -143,12 +143,23 @@ Las operaciones nuevas del trait `Backend` son variantes de `Unary` (`Sin`, `Cos
 |---|---|
 | `assets/cuda/kernels.ptx` | `FORJA_NVRTC_LIB=/ruta/libnvrtc.so.12 cargo test build_ptx -- --ignored` |
 | `assets/npu/*` | `python scripts/build_npu_kernels.py`, con mlir-aie 1.5.0 y Peano |
+| `tests/data/blocks.safetensors` | `python scripts/gen_block_fixtures.py MICROXCALING GPTQ AWQ`; los paquetes y modelos están al principio del script |
+| `assets/cuda/blocks.ptx` | `cargo test --lib build_blocks_ptx -- --ignored`, con NVRTC 12 |
 | `tests/data/ggml.safetensors` | `python scripts/gen_ggml_fixtures.py DIR`, con las bibliotecas de llama.cpp en `DIR` |
 | `tests/data/torch.safetensors` | `python scripts/gen_fixtures.py`, con PyTorch |
 | `tests/data/torch_ops.safetensors` | `python scripts/gen_ops_fixtures.py`, con PyTorch |
 | `docs/ONNX.md` | `python scripts/onnx_node_tests.py DIR` (con `onnx`) y `cargo run --release --example onnx_ops -- DIR --report docs/ONNX.md` |
 
-Un test falla si `kernels.c` cambia y el PTX no.
+Un test falla si `kernels.c` cambia y el PTX no. Lo mismo con `backend/blocks.rs` y `blocks.ptx`.
+
+## Pesos en bloques de fuera de GGUF
+
+MX, NVFP4, bitsandbytes, GPTQ y AWQ no son un `DType`: guardan códigos, escalas y ceros en tensores separados, con grupos de cualquier tamaño, y valores como los de E4M3 o NF4 no son enteros pequeños. Los cubre un solo tipo, `BlockWeight`: `valor = escala * (tabla[código] - cero)`. Hay un kernel por ancho de código (2, 4, 6 y 8 bits).
+
+- **Dispositivos:** kernels en CPU (AVX-512, AVX2 o genérico), Vulkan, CUDA, HIP y OpenCL. Las NPU usan el de la CPU. WebGL abre los pesos en la CPU en cada producto: funciona, pero es lento.
+- **Bloques de bitsandbytes:** recorren el tensor entero, no cada fila. Si no encajan en las filas (por ejemplo, 50 entradas), los pesos se abren en cada producto.
+- **`desc_act` de GPTQ:** las columnas se ordenan por grupo al cargar, y el producto ordena la entrada igual.
+- **WebGPU:** carga los pesos en la CPU y pásalos con `to_device`. `codes`, `scale_bytes` y copiar desde la GPU leen valores, y allí hacen `panic!`.
 
 ## Tipos elementales
 
@@ -160,4 +171,5 @@ PyTorch 2.16 en CPU satura E4M3FN y usa `0x7f` para NaN positivo en E5M2, mientr
 
 - La secuencia de comandos de `xdna.rs` sigue el módulo `direct` de taconite 0.1.1 (Apache-2.0).
 - Los cuantizadores de `src/quant.rs` siguen los de referencia de ggml (MIT).
+- Los de `src/blocks.rs` siguen las fórmulas de torchao (BSD-3-Clause), microxcaling (MIT) y bitsandbytes (MIT), con las tablas NF4 y FP4 de este último.
 - `assets/npu` se compila a partir de un diseño de mlir-aie (Apache-2.0 con excepción LLVM).

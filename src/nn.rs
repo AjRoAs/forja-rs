@@ -7,8 +7,11 @@ use std::sync::{Arc, RwLock};
 mod lora;
 #[path = "nn/more.rs"]
 mod more;
+#[path = "nn/quant_linear.rs"]
+mod quant_linear;
 pub use lora::*;
 pub use more::*;
+pub use quant_linear::*;
 #[path = "nn/sequence.rs"]
 mod sequence;
 pub use sequence::*;

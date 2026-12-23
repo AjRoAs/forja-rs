@@ -521,9 +521,35 @@ mod tests {
         .unwrap();
     }
 
+    /// The same for the kernels of block weights, after a change in backend/blocks.rs.
+    #[test]
+    #[ignore = "writes assets/cuda/blocks.ptx; needs NVRTC"]
+    fn build_blocks_ptx() {
+        let source = custom_source(&crate::backend::blocks::source());
+        let ptx = nvrtc()
+            .unwrap()
+            .compile_source(&source, &["--gpu-architecture=compute_50"])
+            .unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/blocks.ptx");
+        std::fs::write(path, format!("// blocks.rs {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_blocks_ptx_is_current() {
+        let source = custom_source(&crate::backend::blocks::source());
+        let want = format!("// blocks.rs {:016x}", hash(&source));
+        let ptx = crate::backend::blocks::embedded_ptx();
+        assert!(ptx.starts_with(&want), "run build_blocks_ptx");
+    }
+
     /// FNV-1a of the source, ignoring carriage returns that git may add on Windows.
     fn fingerprint() -> u64 {
-        let bytes = SOURCE.bytes().filter(|b| *b != b'\r');
+        hash(SOURCE)
+    }
+    fn hash(source: &str) -> u64 {
+        let bytes = source.bytes().filter(|b| *b != b'\r');
         bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| {
             (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
         })
@@ -536,17 +562,19 @@ mod tests {
         if hip_devices().is_empty() {
             return;
         }
-        let code = hip_rtc(hip_library().unwrap())
-            .unwrap()
-            .compile(&[HIP_BOUND])
-            .unwrap();
-        let key = b".private_segment_fixed_size";
-        let sizes: Vec<u8> = (0..code.len().saturating_sub(key.len()))
-            .filter(|&i| code[i..].starts_with(key))
-            .map(|i| code[i + key.len()])
-            .collect();
-        assert_eq!(sizes.len(), KERNELS.len(), "metadata not found");
-        assert!(sizes.iter().all(|&s| s == 0), "scratch sizes {sizes:?}");
+        let rtc = hip_rtc(hip_library().unwrap()).unwrap();
+        // Block weights have a product and an opening kernel for each of 4 code widths.
+        let blocks = custom_source(&crate::backend::blocks::source());
+        for (source, kernels) in [(SOURCE, KERNELS.len()), (&blocks, 8)] {
+            let code = rtc.compile_source(source, &[HIP_BOUND]).unwrap();
+            let key = b".private_segment_fixed_size";
+            let sizes: Vec<u8> = (0..code.len().saturating_sub(key.len()))
+                .filter(|&i| code[i..].starts_with(key))
+                .map(|i| code[i + key.len()])
+                .collect();
+            assert_eq!(sizes.len(), kernels, "metadata not found");
+            assert!(sizes.iter().all(|&s| s == 0), "scratch sizes {sizes:?}");
+        }
     }
 
     #[test]

@@ -14,6 +14,8 @@ mod index;
 mod math;
 #[path = "tensor/norm.rs"]
 mod norm;
+#[path = "tensor/quantize.rs"]
+mod quantize;
 #[path = "tensor/resize.rs"]
 mod resize;
 #[path = "tensor/sample.rs"]

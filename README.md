@@ -41,6 +41,8 @@ opt.step(&loss.backward());
 
 - **Tensores:** densos, con broadcasting.
 - **Tipos:** `f32`, `f16`, `bf16`, `f64`, los cuatro `float8` de ONNX (E4M3FN y E5M2 con sus variantes FNUZ), `float4` E2M1, enteros con y sin signo de 2, 4, 8, 16, 32 y 64 bits, `bool` y los cuantizados de GGUF `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `TQ1_0` y `TQ2_0`, byte a byte iguales a los de ggml. `layer.weight.convert(DType::Q4K)` cuantiza una capa.
+- **Pesos cuantizados de Hugging Face:** `nn::QuantLinear::load` lee una capa GPTQ (2, 4 y 8 bits), AWQ, bitsandbytes (`NF4` y `FP4`), NVFP4, MXFP8 o MXFP6 por el nombre de sus tensores. `BlockWeight::quantize` crea pesos MX, NVFP4, `NF4` y `FP4`. [Cómo funcionan](docs/BACKENDS.md#pesos-en-bloques-de-fuera-de-gguf).
+- **Cuantización de ONNX:** `quantize_linear` y `dequantize_linear`, por tensor, por eje y por bloques.
 - **Capas:** `Linear`, `Conv2d`, `LayerNorm`, `Embedding`, `SelfAttention`, `TransformerBlock`, dropout y max-pooling.
 - **Para modelos de lenguaje:** `nn::attention` con GQA y máscara causal alineada para caché, `nn::Rope` (ángulos como los de ggml, con escalado lineal y `freq_factors`) y `nn::KvCache` (`f32` o `f16`). El modelo, el tokenizador y el muestreo están en el crate aparte [forja-llm](../forja-llm).
 - **Optimizadores:** `Sgd` con momento y `AdamW`, con recorte de gradientes (`clip_grad_norm`, `clip_grad_value`) y planificadores (`Schedule`: escalones, exponencial, coseno, lineal, calentamiento + coseno), con las fórmulas de PyTorch.
@@ -66,7 +68,7 @@ FORJA_TEST_DEVICES=cuda:0,xdna cargo test       # solo algunos; falla si no exis
 cargo test --no-default-features                # solo CPU
 ```
 
-`tests/dtypes.rs` compara los formatos cuantizados con ggml. `tests/llm.rs` lee un GGUF escrito por gguf-py con todos los tipos y compara sus valores y la RoPE con ggml (`scripts/gen_llm_fixtures.py`), y la atención con caché con la atención entera. `tests/torch_parity.rs` compara con PyTorch cada operación, sus gradientes y 8 pasos de entrenamiento de un transformer. `tests/training.rs` comprueba que reanudar da los mismos pesos y compara con PyTorch planificadores, recorte de gradientes y LoRA.
+`tests/dtypes.rs` compara los formatos cuantizados con ggml. `tests/blocks.rs` compara los de fuera de GGUF con torchao, microxcaling, bitsandbytes, GPTQModel y ONNX, y ejecuta capas de modelos reales. `tests/llm.rs` lee un GGUF escrito por gguf-py con todos los tipos y compara sus valores y la RoPE con ggml (`scripts/gen_llm_fixtures.py`), y la atención con caché con la atención entera. `tests/torch_parity.rs` compara con PyTorch cada operación, sus gradientes y 8 pasos de entrenamiento de un transformer. `tests/training.rs` comprueba que reanudar da los mismos pesos y compara con PyTorch planificadores, recorte de gradientes y LoRA.
 
 ## Documentación
 
