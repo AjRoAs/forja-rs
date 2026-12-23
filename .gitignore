@@ -2,5 +2,6 @@
 /data/
 *.safetensors
 !/tests/data/*.safetensors
+!/tests/data/pt/*.safetensors
 *.gguf
 !tests/data/*.gguf
