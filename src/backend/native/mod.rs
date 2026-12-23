@@ -371,7 +371,7 @@ impl Drop for NativeBuf {
     }
 }
 
-pub struct Native(Arc<Memory>);
+pub struct Native(Arc<Memory>, Words);
 
 fn raw(b: &Buf) -> u64 {
     b.downcast_ref::<NativeBuf>()
@@ -408,12 +408,13 @@ impl Native {
             capacity: driver.capacity(),
             ..Pool::default()
         };
-        Native(Arc::new(Memory {
+        let memory = Memory {
             driver,
             pool: Mutex::new(pool),
             custom: Default::default(),
             timing: Default::default(),
-        }))
+        };
+        Native(Arc::new(memory), Words::default())
     }
 
     fn check<T>(&self, what: &str, r: Result<T>) -> T {
@@ -633,6 +634,7 @@ impl Backend for Native {
         true
     }
     fn release_memory(&self) -> Result<()> {
+        self.1.clear();
         self.release()
     }
     fn flush(&self) -> Result<()> {
@@ -645,6 +647,9 @@ impl Backend for Native {
         Some(self)
     }
     fn upload(&self, words: Vec<u32>) -> Buf {
+        if let &[word] = &words[..] {
+            return self.1.get(word, || Arc::new(self.host(&words)));
+        }
         Arc::new(self.host(&words))
     }
     fn download(&self, a: &Buf, words: usize) -> Vec<u32> {

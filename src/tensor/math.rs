@@ -156,8 +156,9 @@ impl Tensor {
             ]
         })
     }
-    /// `self` where `mask` is not 0, else 0, even where `self` is infinite or NaN.
-    pub(crate) fn keep(&self, mask: &Tensor) -> Tensor {
+    /// `self` where `mask` is not 0, else 0, even where `self` is infinite or NaN. One pass, where
+    /// [`Tensor::where_`] takes several.
+    pub fn keep(&self, mask: &Tensor) -> Tensor {
         let mask = mask.detach();
         self.binary(&mask, Binary::Keep, |_, m, _, g| [Some(g.keep(m)), None])
     }
@@ -167,8 +168,9 @@ impl Tensor {
         let dtype = a.promote(b);
         let lane = a.device().lane(dtype);
         let (a, b) = (a.to_dtype(lane), b.to_dtype(lane));
-        let yes = cond.to_dtype(DType::Bool);
-        let no = cond.eq(&Tensor::zeros(&[], cond.device()));
+        // In the type of the values, so that each of the two uses does not convert it again.
+        let yes = cond.detach().to_dtype(DType::Bool).to_dtype(lane);
+        let no = yes.eq(&Tensor::zeros(&[], cond.device()));
         let (a, b) = (a.keep(&yes), b.keep(&no));
         if !dtype.is_float() {
             return &a + &b;
@@ -322,19 +324,23 @@ impl Tensor {
         self.arg_extreme(axis, true)
     }
     fn arg_extreme(&self, axis: isize, min: bool) -> Tensor {
-        let x = self.detach();
+        let x = self.detach().to_dtype(self.lane());
         let d = x.axis(axis);
         let n = x.shape()[d];
         let best = if min { x.min_axis(axis) } else { x.max_axis(axis) };
-        // NaN is never equal to itself: a NaN maximum takes the first NaN, as PyTorch does.
-        let hit = x.mask(Binary::Eq, &best).to_dtype(DType::I32)
-            + (x.ne(&x).to_dtype(DType::I32) * best.ne(&best).to_dtype(DType::I32));
+        let mut hit = x.mask(Binary::Eq, &best);
+        if x.dtype().is_float() {
+            // NaN is never equal to itself: a NaN maximum takes the first NaN, as PyTorch does.
+            hit = &hit + &x.is_nan().to_dtype(x.dtype());
+        }
         let mut shape = vec![1; x.rank()];
         shape[d] = n;
-        let iota = Tensor::from_i32((0..n as i32).collect(), &shape, x.device());
-        // The smallest index that hits: n - max(hit * (n - i)).
-        let score = &hit.to_dtype(DType::Bool).to_dtype(DType::I32) * &(&iota * -1.0 + n as f32);
-        &(&score.max_axis(axis) * -1.0) + n as f32
+        // The smallest index that hits: n - max(n - i). In the type of `x`, which saves passes over
+        // it, if that holds the numbers.
+        let ty = if n < 1 << 24 { x.dtype() } else { DType::I32 };
+        let left = Tensor::from_i32((0..n as i32).map(|i| n as i32 - i).collect(), &shape, x.device());
+        let score = left.to_dtype(ty).keep(&hit).max_axis(axis).to_dtype(DType::I32);
+        &(&score * -1.0) + n as f32
     }
     /// Running sum along `axis`. `exclusive` leaves each element out of its own sum; `reverse`
     /// sums from the end.

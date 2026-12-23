@@ -136,25 +136,32 @@ impl Tensor {
             let values = (0..len).into_par_iter().with_min_len(1 << 14).map(one).collect();
             return Tensor::from_vec(values, shape, device);
         }
-        // The sequence as rows and columns, so that only two short lines come from the host.
-        let split = (0..=shape.len())
-            .min_by_key(|&s| numel(&shape[..s]) + numel(&shape[s..]))
-            .unwrap();
-        let (rows, cols) = (numel(&shape[..split]), numel(&shape[split..]));
-        let line = |n: usize, step: u32, start: u32| {
-            let at = |i: usize| (i as u32).wrapping_mul(step).wrapping_add(start) as i32;
-            Tensor::from_i32((0..n).map(at).collect(), &[n], device)
-        };
         let word = |w: u32| Tensor::from_i32(vec![w as i32], &[], device);
         // `x >> by`, bringing in zeros.
         let high = |x: &Tensor, by: i32| &(x >> by) & (u32::MAX >> by) as i32;
         let mix = |x: &Tensor, by: i32, c: u32| &(x ^ &high(x, by)) * &word(c);
-        let down = line(rows, step.wrapping_mul(cols as u32), start).reshape(&[rows, 1]);
-        let x = &down + &line(cols, step, 0);
+        let x = Tensor::sequence(len, start, step, device);
         let x = &mix(&x, 16, MIX[0]) ^ &word(twist);
         let x = mix(&x, 13, MIX[1]);
         let x = high(&(&x ^ &high(&x, 16)), 8);
         (&x.to_dtype(DType::F32) * SCALE).reshape(shape)
+    }
+    /// `start + step * i` for `len` elements, wrapping around, as `I32`. Long ones are computed on
+    /// the device.
+    pub(crate) fn sequence(len: usize, start: u32, step: u32, device: &Device) -> Tensor {
+        const SHORT: usize = 1 << 10;
+        let line = |n: usize, start: u32, step: u32| {
+            let at = |i: usize| (i as u32).wrapping_mul(step).wrapping_add(start) as i32;
+            Tensor::from_i32((0..n).map(at).collect(), &[n], device)
+        };
+        if len <= SHORT || device.0.host(&device.0.upload(vec![0])).is_some() {
+            return line(len, start, step);
+        }
+        // As the sum of a row and a column, which are short.
+        let rows = len.div_ceil(SHORT);
+        let down = line(rows, start, step.wrapping_mul(SHORT as u32)).reshape(&[rows, 1]);
+        let all = &down + &line(SHORT, 0, step);
+        all.reshape(&[rows * SHORT]).narrow(0, 0, len)
     }
     /// Standard normal, computed on the device as [`Tensor::uniform_seeded`]. The last digits are
     /// those of the logarithm and the cosine of each device.

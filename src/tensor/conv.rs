@@ -622,7 +622,7 @@ impl Tensor {
         let k: usize = kernel.iter().product();
         let win = win.reshape(&[win.len() / k, k]);
         let best = win.argmax_axis(-1);
-        let values = win.take_along_axis(-1, &best);
+        let values = if win.0.requires_grad { win.take_along_axis(-1, &best) } else { win.max_axis(-1) };
         let (n, c) = (self.shape()[0], self.shape()[1]);
         let mut shape = vec![n];
         shape.extend(&windows);

@@ -41,6 +41,8 @@ pub mod xdna;
 
 use crate::{DType, Result};
 use std::any::Any;
+#[cfg(any(feature = "gpu", feature = "native"))]
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub type Buf = Arc<dyn Any + Send + Sync>;
@@ -758,4 +760,26 @@ pub(crate) fn size_class(bytes: u64) -> u64 {
     }
     let mid = top / 4 * 3;
     if bytes <= mid { mid } else { top }
+}
+
+/// Buffers of a single word on a device, by value. The numbers of expressions repeat, and a training
+/// step uses hundreds. Nothing changes a buffer that is shared, so everybody gets the same one.
+#[cfg(any(feature = "gpu", feature = "native"))]
+#[derive(Default)]
+struct Words(std::sync::Mutex<HashMap<u32, Buf>>);
+
+#[cfg(any(feature = "gpu", feature = "native"))]
+impl Words {
+    fn get(&self, word: u32, make: impl FnOnce() -> Buf) -> Buf {
+        const MOST: usize = 1024;
+        let mut known = crate::failure::lock(&self.0);
+        if known.len() >= MOST && !known.contains_key(&word) {
+            known.clear();
+        }
+        known.entry(word).or_insert_with(make).clone()
+    }
+
+    fn clear(&self) {
+        crate::failure::lock(&self.0).clear();
+    }
 }

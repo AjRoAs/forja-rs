@@ -225,6 +225,9 @@ impl ForjaTensor {
         self.like(Tensor::where_(&mask.t, value, &self.t))
     }
     pub(crate) fn mask_fill(&self, mask: &ForjaTensor, value: Scalar) -> ForjaTensor {
+        if self.t.dtype().is_float() && value.elem::<f64>() == 0.0 {
+            return self.like(self.t.keep(&mask.t.eq(0)));
+        }
         self.mask_where(mask, &self.scalar(value))
     }
     pub(crate) fn mask_select(

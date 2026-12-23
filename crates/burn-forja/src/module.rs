@@ -143,6 +143,16 @@ fn rows(x: &Tensor) -> Tensor {
 }
 
 impl ModuleOps<Forja> for Forja {
+    // Of batch normalization in training, Burn's router sends a backend from outside only this part.
+    fn batch_norm(x: T, gamma: T, beta: T, mean: T, variance: T, epsilon: f64) -> T {
+        let mut shape = vec![1; x.t.rank()];
+        shape[1] = x.t.shape()[1];
+        let [gamma, beta, mean, variance] =
+            [gamma, beta, mean, variance].map(|t| t.t.reshape(&shape));
+        let scale = &gamma / &variance.add_f64(epsilon).sqrt();
+        x.like(&(&(&x.t - &mean) * &scale) + &beta)
+    }
+
     fn linear(x: T, weight: T, bias: Option<T>) -> T {
         let y = x.t.matmul(&weight.t);
         x.like(match bias {

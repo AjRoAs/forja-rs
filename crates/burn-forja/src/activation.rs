@@ -10,6 +10,10 @@ impl ActivationOps<Forja> for Forja {
         // Unlike forja's own, it lets NaN through.
         x.like(x.t.maximum(0.0))
     }
+    fn relu_backward(x: T, grad: T) -> T {
+        // Burn passes the input or the output: both are above 0 in the same places.
+        grad.like(grad.t.keep(&x.t.gt(0.0)))
+    }
     fn leaky_relu(x: T, slope: Scalar) -> T {
         let low = &x.t * &x.scalar(slope);
         x.like(Tensor::where_(&x.t.lt(0.0), &low, &x.t))

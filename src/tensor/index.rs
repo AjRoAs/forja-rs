@@ -88,8 +88,8 @@ impl Tensor {
         for d in (0..shape.len()).filter(|&d| d != axis && shape[d] > 1) {
             let mut line = vec![1; shape.len()];
             line[d] = shape[d];
-            let step = (0..shape[d]).map(|i| (i * st[d]) as i32).collect();
-            pos = &pos + &Tensor::from_i32(step, &line, self.device());
+            let along = Tensor::sequence(shape[d], 0, st[d] as u32, self.device());
+            pos = &pos + &along.reshape(&line);
         }
         pos.into()
     }

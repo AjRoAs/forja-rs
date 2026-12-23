@@ -55,6 +55,21 @@ macro_rules! binary {
         }
     )*};
 }
+/// The same for the operators of forja, which also take an `f32`.
+macro_rules! arithmetic {
+    ($($name:ident, $scalar:ident = $op:tt;)*) => {$(
+        fn $name(a: T, b: T) -> T {
+            a.like(&a.t $op &b.t)
+        }
+        fn $scalar(a: T, b: Scalar) -> T {
+            a.like(if a.t.dtype() == forja::DType::F64 {
+                &a.t $op &a.scalar(b)
+            } else {
+                &a.t $op b.elem::<f32>()
+            })
+        }
+    )*};
+}
 macro_rules! compare {
     ($($name:ident, $scalar:ident = $op:ident;)*) => {$(
         fn $name(a: T, b: T, _: BoolDType) -> T {
@@ -189,13 +204,16 @@ impl FloatTensorOps<Forja> for Forja {
     }
 
     binary! {
-        float_add, float_add_scalar = |a, b| a + b;
-        float_sub, float_sub_scalar = |a, b| a - b;
-        float_mul, float_mul_scalar = |a, b| a * b;
+        // forja divides by a number multiplying by its inverse, which rounds twice.
         float_div, float_div_scalar = |a, b| a / b;
         float_remainder, float_remainder_scalar = |a, b| a.remainder(b);
         float_fmod, float_fmod_scalar = |a, b| a.fmod(b);
         float_powf, float_powf_scalar_impl = |a, b| a.pow(b);
+    }
+    arithmetic! {
+        float_add, float_add_scalar = +;
+        float_sub, float_sub_scalar = -;
+        float_mul, float_mul_scalar = *;
     }
     /// By squaring: `F32` has no odd numbers from 2^24 on, so as a float the exponent would lose
     /// the sign of the result.

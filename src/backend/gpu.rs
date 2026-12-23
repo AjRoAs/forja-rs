@@ -165,6 +165,7 @@ pub struct Gpu {
     error: Arc<Mutex<Option<String>>>,
     /// The grids of the IQ formats, made for the first one used.
     grids: std::sync::OnceLock<wgpu::Buffer>,
+    words: Words,
 }
 
 fn instance() -> wgpu::Instance {
@@ -460,6 +461,7 @@ impl Gpu {
             uploaded: Default::default(),
             error,
             grids: Default::default(),
+            words: Default::default(),
         }
     }
 
@@ -1417,6 +1419,7 @@ impl Backend for Gpu {
     }
     fn release_memory(&self) -> Result<()> {
         *lock(&self.staging) = None;
+        self.words.clear();
         self.release()
     }
     fn flush(&self) -> Result<()> {
@@ -1435,6 +1438,9 @@ impl Backend for Gpu {
     }
 
     fn upload(&self, words: Vec<u32>) -> Buf {
+        if let &[word] = &words[..] {
+            return self.words.get(word, || Arc::new(self.host(bytemuck::cast_slice(&words))));
+        }
         let buf = self.host(bytemuck::cast_slice(&words));
         let bytes = words.len() as u64 * 4;
         if !WEB && self.uploaded.fetch_add(bytes, Ordering::Relaxed) + bytes >= UPLOAD_BYTES {

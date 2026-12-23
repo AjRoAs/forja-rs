@@ -3,7 +3,7 @@
 
 use super::conv::{Pool, per_axis, three};
 use super::*;
-use crate::backend::{Depthwise, Fold};
+use crate::backend::{Fold, Pass};
 
 /// [`ConvOptions`] resolved for an input of some size.
 struct Geometry {
@@ -109,7 +109,7 @@ impl Tensor {
             .filter(|_| narrow)
             .and_then(|conv| backend.conv2d_input_grad(&g.0.buf, &w.0.buf, conv));
         if narrow && buf.is_none() && geo.groups == c && out == c {
-            buf = backend.depthwise(&g.0.buf, &w.0.buf, geo.fold(n, c), Depthwise::InputGrad);
+            buf = backend.depthwise(&g.0.buf, &w.0.buf, geo.fold(n, c), Pass::InputGrad);
         }
         let padded = match buf {
             Some(buf) => {
@@ -160,7 +160,7 @@ impl Tensor {
             .filter(|_| narrow)
             .and_then(|conv| backend.conv2d_weight_grad(&g.0.buf, &x.0.buf, conv));
         if narrow && buf.is_none() && groups == c && out == c {
-            buf = backend.depthwise(&g.0.buf, &x.0.buf, geo.fold(n, c), Depthwise::WeightGrad);
+            buf = backend.depthwise(&g.0.buf, &x.0.buf, geo.fold(n, c), Pass::WeightGrad);
         }
         if let Some(buf) = buf {
             return Tensor::leaf(x.device(), buf, shape, false).to_dtype(dtype);
@@ -216,11 +216,14 @@ impl Tensor {
         last.extend(2..r + 2);
         last.push(1);
         let from_start = (&picked.permute(&last) - &starts).reshape(&[g.len(), 1]);
-        let windows = g
-            .permute(&last)
-            .reshape(&[g.len(), 1])
-            .expand(&[g.len(), offsets.len()])
-            .keep(&from_start.eq(&offsets));
+        // As floats, which hold them, the comparison needs no conversion of its large result.
+        let ty = if numel(size) < 1 << 24 {
+            DType::F32
+        } else {
+            DType::I32
+        };
+        let hit = from_start.to_dtype(ty).eq(&offsets.to_dtype(ty));
+        let windows = g.permute(&last).reshape(&[g.len(), 1]).keep(&hit);
         let pads = &p.pads()[2..];
         let full: Vec<usize> = (0..r).map(|d| size[d] + pads[d].0 + pads[d].1).collect();
         let fold = Fold {
