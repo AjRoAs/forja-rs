@@ -164,7 +164,7 @@ La misma época de MNIST con `scripts/web.py test`, en la Radeon 880M y con otro
 
 ### En el navegador, sin WebGPU
 
-`scripts/browser_classify.mjs`: una imagen de 224x224, en milisegundos. Mejor pasada de 20, rango de varias rondas. La máquina tenía otros procesos en marcha (carga 15 a 37), así que cuentan las diferencias grandes, no los decimales.
+`scripts/browser_classify.mjs`: una imagen de 224x224, en milisegundos. Mejor pasada de 20, rango de varias rondas. La máquina tenía otros procesos en marcha (carga superior a 15), así que cuentan las diferencias grandes, no los decimales.
 
 | | ResNet-18 | MobileNetV2 | Diferencia máxima con la CPU nativa |
 |---|---|---|---|
