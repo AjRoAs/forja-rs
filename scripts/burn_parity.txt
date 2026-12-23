@@ -194,7 +194,7 @@ equiv: RandomKey | `Rng`, que se guarda con `Rng::state`
 no: Element* ToElement Scalar | conversión genérica de números; forja usa `f32`, `i32` y bytes
 no: ParamId | los parámetros se identifican por su nombre
 no: TensorContainer | contenedor interno de gradientes; `Grads`
-falta datos: download_file_as_bytes | descargas con barra de progreso
+equiv: download_file_as_bytes | `download::download` de forja-data: a un fichero, con barra de progreso en un terminal y SHA-256
 medias capas: AttentionModuleOptions CausalAlignment | `nn::attention` admite `causal` y `scale`; faltan `softcap`, `sliding_window` y la alineación `TopLeft`
 equiv: AvgPoolOptions MaxPoolOptions | `PoolOptions`
 equiv: ConvOptions ConvTransposeOptions DeformConvOptions PaddedConvOptions | `ConvOptions`, con relleno distinto a cada lado
@@ -246,7 +246,16 @@ medias cuant: Quantizer | `Param::quantize`; falta un esquema general para el mo
 equiv: ModuleRecord RecordError | `io::load_params`, y `io::Remap::allow_partial` si faltan o sobran claves
 equiv: ModuleRecord::{from_bytes,into_bytes,load,save,is_empty,len,cast_to_module_dtype} | `io::from_bytes`, `io::to_bytes`, `io::load`, `io::save`; al cargar se convierte al tipo del parámetro
 equiv: DTypePolicy | `io::Remap::keep_file_dtype`; sin él se convierte al tipo del parámetro
-falta datos: DataLoader DataLoaderIterator DataLoaderBuilder BatchDataLoader MultiThreadDataLoader Batcher BatchStrategy FixBatchStrategy Message Progress split_dataloader | `examples/mnist` hace los lotes a mano
+equiv: DataLoader BatchDataLoader MultiThreadDataLoader | un solo `DataLoader`, con `num_workers` 0 o más; el orden no depende del número de hilos
+equiv: DataLoader::{to_device,slice,num_items,expected_num_items,iter} | `DataLoader::to_device`, `DataLoader::slice`, `DataLoader::num_items`, `DataLoader::epoch_items`, `DataLoader::iter`
+igual: DataLoaderBuilder Batcher Progress
+equiv: split_dataloader | `split_loader`
+equiv: DataLoaderBuilder::{set_device,new} | `DataLoaderBuilder::device` y `DataLoader::builder`
+equiv: MultiThreadDataLoader::with_prefetch | `DataLoaderBuilder::prefetch`
+equiv: Progress::{aggregate,resolve_total,unit,items_processed,total,new} | `Progress` con `items` y `total`, que aquí se sabe de antemano
+equiv: DataLoaderIterator | `Batches`, con `Batches::progress`
+equiv: BatchStrategy FixBatchStrategy | `DataLoaderBuilder::strategy`, que corta los índices de la época en lotes; lo fijo es `batch_size` y `drop_last`
+no: Message | mensajes internos entre los hilos de Burn
 falta gpus: Distributed* LayerParallelism LayerSequence LayerPlacement LayerMemory LayerStage StagedLayers HeldStage StagePass Pipeline* InferencePipeline InputPart MiddlePart OutputPart OutputMemory DeviceMemory *Signal | modelo repartido por capas entre dispositivos
 no: ExtensionType Wgpu Cuda cuda Devices empty serde | nombres que Burn reexporta para sus macros y extensiones
 
@@ -345,7 +354,7 @@ no: DynOptimizer DynState MappableOptimizer OptimizerStateMapper *StateMappable 
 
 [burn-train] forja no tiene bucle de entrenamiento: `examples/mnist` lo escribe a mano.
 falta learner: * | bucle, eventos, registros y panel
-medias learner: Checkpoint Checkpointer FileCheckpointer LearningCheckpointer CheckpointerError | `io::save_checkpoint`, `io::load_checkpoint`; falta borrar los viejos y guardar el planificador y el cargador de datos
+medias learner: Checkpoint Checkpointer FileCheckpointer LearningCheckpointer CheckpointerError | `io::save_checkpoint`, `io::load_checkpoint`; falta borrar los viejos y guardar el planificador; el cargador se guarda con `LoaderState` en los metadatos
 falta learner: AsyncCheckpointer CheckpointingAction CheckpointingStrategy ComposedCheckpointingStrategy* KeepLastNCheckpoints MetricCheckpointingStrategy | qué checkpoints conservar, y guardarlos en segundo plano
 medias learner: MultiDevicesTrainStep MultiTrainOutput ExecutionStrategy | `parallel::DataParallel`; falta usarlo desde el bucle
 falta gpus: ExecutionStrategy::{DistributedDataParallel,ddp} ModuleSharder MultiDeviceOptim | varios procesos, y optimizador repartido
@@ -354,10 +363,37 @@ falta metricas: Accuracy* AucPrMetric AurocMetric Bleu* Cer* CharErrorRate Class
 falta metricas: Clip* Afine* Dice* Dists* Inception* Fid* Lpips* Alex* Squeeze* Vgg* Fire* MsSsim* Psnr* Ssim* get_* load_pretrained_weights try_load_pretrained_weights | métricas de imagen
 falta rl: RL* Agent* AsyncAgent* MultiAgent* Episode* Trajectory TimeStep OffPolicy* CustomRLStrategy CumulativeReward* ExplorationRate* | aprendizaje por refuerzo
 
-[burn-dataset] Crate nuevo, `crates/forja-data`.
-falta datos: * | datasets, transformaciones y fuentes
-medias datos: Mnist* | `examples/mnist` lee los archivos IDX; falta descargarlos
-no: ImporterError::{FailToDownloadPythonDependencies,PythonNotInstalled,VenvNotInitialized} | Burn descarga de Hugging Face con Python; forja debe leer Parquet sin él
+[burn-dataset] En el crate `crates/forja-data`, con cada fuente detrás de una feature.
+igual: Dataset iota shuffled_indices SizeConfig BoundingBox
+equiv: Dataset::{get,get_many,len,is_empty,iter} | `Dataset::get`, `Dataset::get_many`, `Dataset::len`, `Dataset::iter`; un índice fuera de rango es un error y no un `panic`
+equiv: SizeConfig::{Default,source} | `SizeConfig::Source`
+equiv: InMemDataset InMemDataset::{new,from_dataset,from_json_rows,from_csv} | `InMemory`, con `InMemory::from_csv` e `InMemory::from_json_rows`
+equiv: FakeDataset | `FromFn`: los elementos los calcula una función del índice
+equiv: DatasetIterator | `Iter`
+equiv: DatasetError Result DataframeDatasetError SqliteDatasetError RowError TextLoaderError ImageLoaderError ImporterError | un solo `Error` y su `Result`
+equiv: Mapper MapperDataset | `Transform::map`, con una función
+equiv: ComposedDataset | `Concat`
+equiv: PartialDataset | `Transform::slice` y `Transform::split`
+equiv: SelectionDataset ShuffledDataset | `Transform::select` y `Transform::shuffled`, que dan una `Selection`
+equiv: SamplerDataset SamplerDatasetOptions | `Transform::sample`, que sortea al construirlo, y `DataLoaderBuilder::sample`, que sortea de nuevo cada época
+equiv: RngSource | una semilla de 64 bits; no se siembra del sistema, así que todo se puede repetir
+equiv: Window Windows WindowsDataset WindowsIterator | `Transform::windows`
+equiv: DataframeDataset | `FrameDataset` sobre un `Frame` propio, leído de CSV o Parquet; no recibe un DataFrame de Polars
+equiv: SqliteDataset | `SqliteDataset`, con la biblioteca del sistema; lee los ficheros que escribe Burn
+equiv: SqliteDataset::{from_db_file,db_file,split} | `SqliteDataset::open`
+equiv: SqliteDatasetStorage SqliteDatasetWriter | `SqliteWriter`, con la ruta del fichero: `SqliteWriter::write` y `SqliteWriter::finish`
+equiv: HuggingfaceDatasetLoader | `HuggingFace`: descarga el Parquet del Hub, comprueba su SHA-256 y lo pasa a SQLite, sin Python
+no: HuggingfaceDatasetLoader::{with_huggingface_cache_dir,with_huggingface_data_dir,with_trust_remote_code,with_use_python_venv} | opciones de la biblioteca de Python
+no: ImporterError::{FailToDownloadPythonDependencies,PythonNotInstalled,VenvNotInitialized} | Burn descarga de Hugging Face con Python; forja lee el Parquet sin él
+equiv: MnistDataset MnistItem | `datasets::mnist` y `MnistItem`, con los píxeles en bytes
+equiv: CifarDataset CifarType | `datasets::cifar10` y `datasets::cifar100`, de los ficheros binarios originales
+equiv: AgNewsDataset AgNewsItem | `datasets::ag_news` y `AgNewsItem`, con la clase como número
+equiv: SpeechCommandsDataset SpeechCommandClass SpeechItem SpeechItemRaw | `SpeechCommands` y `SPEECH_WORDS`, del archivo oficial v0.02 y con las particiones de torchaudio
+no: SpeechCommandClass::{Silence,Other} SpeechItemRaw::is_unknown | clases de la versión de Hugging Face, que ya no se publica en Parquet; el archivo oficial solo trae las 35 palabras
+equiv: TextData TextDatasetItem TextFolderDataset | `TextFolder` y `TextItem`
+equiv: ImageFolderDataset ImageDatasetItem PixelData PixelDepth Annotation SegmentationMask | `ImageFolder`, `ImageItem`, `Pixels` y `Annotation`
+equiv: ImageFolderDataset::{new_classification,new_classification_with,new_classification_with_items} | `ImageFolder::classification`, `ImageFolder::classification_with`, `ImageFolder::classification_items`
+equiv: ImageFolderDataset::{new_multilabel_classification_with_items,new_segmentation_with_items,new_coco_detection} | `ImageFolder::multilabel_items`, `ImageFolder::segmentation_items`, `ImageFolder::coco_detection`
 
 [burn-store] Carga y guardado de pesos.
 equiv: SafetensorsStore SafetensorsEntry SafetensorsStoreError | `io::load`, `io::save` e `io::Remap` para renombrar, filtrar, transponer y cargar en parte
@@ -456,7 +492,8 @@ medias dispositivo: DeviceDescription HardwareKind DTypeUsage DTypeUsageSet | `D
 no: default doc | composición de otras features
 falta nostd: std | sin ella Burn compila en `no_std`; forja necesita la librería estándar
 falta dispositivo: instrument persistence | medir por capa, y guardar en disco lo compilado
-falta datos: network dataset audio sqlite sqlite-bundled | carga de datos
+equiv: network dataset audio sqlite | features `network`, `datasets`, `audio` y `sqlite` de forja-data
+no: sqlite-bundled | en Burn es ya un alias de `sqlite`; forja-data carga la biblioteca del sistema
 falta learner: train tui | bucle y panel
 falta metricas: metrics | uso de CPU, memoria y GPU
 medias optim: optim | módulo `optim`; faltan optimizadores

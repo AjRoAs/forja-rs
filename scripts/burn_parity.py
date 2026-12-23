@@ -128,7 +128,7 @@ def onnx_rules(operators):
 def forja_names():
     """What the sources define in public: functions, types, fields, variants, modules and trait methods."""
     names = set(NOT_FORJA)
-    for f in (ROOT / "src").rglob("*.rs"):
+    for f in [*(ROOT / "src").rglob("*.rs"), *ROOT.glob("crates/*/src/**/*.rs")]:
         text = f.read_text()
         names |= set(re.findall(r"^\s*pub (?:const |unsafe |async )*(?:fn|struct|enum|trait|type|mod|const|static) (\w+)", text, re.M))
         names |= set(re.findall(r"^\s*pub (\w+):", text, re.M))
@@ -138,7 +138,9 @@ def forja_names():
             names |= set(re.findall(r"^    fn (\w+)", body, re.M))
         names |= {f.stem}
     names |= {p.stem for p in (ROOT / "examples").iterdir()} | {"examples"}
-    names |= set(tomllib.loads((ROOT / "Cargo.toml").read_text())["features"])
+    for manifest in [ROOT / "Cargo.toml", *ROOT.glob("crates/*/Cargo.toml")]:
+        names |= set(tomllib.loads(manifest.read_text())["features"])
+    names |= {p.name.replace("-", "_") for p in (ROOT / "crates").iterdir()}
     tensor = "\n".join(f.read_text() for f in [ROOT / "src/tensor.rs", *(ROOT / "src/tensor").rglob("*.rs")])
     methods = set(re.findall(r"^    pub (?:async )?fn (\w+)", tensor, re.M))
     return names, methods

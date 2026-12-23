@@ -51,7 +51,8 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Cargar `.pt` | ✅ zip, *legacy* y TAR, sin ejecutar código; tensores leídos cuando se piden | ✅ | ✅ |
 | Renombrar, filtrar y cargar en parte | ✅ `io::Remap`, con expresiones regulares | 🟡 a mano o con `strict=False` | ✅ `burn-store` |
 | Formato de Burn (`.bpk`) | ✅ lee y escribe | ❌ | ✅ |
-| Carga de datos y métricas | ❌ | ✅ | ✅ |
+| Carga de datos | ✅ `forja-data`: lotes en varios hilos, orden reproducible, reanudación en el mismo lote, carpetas, SQLite, Parquet y Hugging Face sin Python | ✅ `torch.utils.data`; las fuentes, con otras bibliotecas | ✅ `burn-dataset`; Hugging Face con Python |
+| Métricas | ❌ | 🟡 con otras bibliotecas | ✅ |
 | Bucle de entrenamiento con panel | ❌ | 🟡 con otras bibliotecas | ✅ |
 | Álgebra lineal (LU, QR, SVD, Cholesky) | ❌ | ✅ | ✅ |
 | Visión: morfología, NMS, componentes conexas | ❌ | 🟡 NMS, con torchvision | ✅ |

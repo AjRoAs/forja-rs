@@ -10,12 +10,12 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 |---|---|---|---|---|---|---|
 | [burn](#burn) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-tensor](#burn-tensor) | 59 | 25 | 39 | 15 | 38 | 176 |
-| [burn-std](#burn-std) | 17 | 21 | 16 | 1 | 42 | 97 |
-| [burn-core](#burn-core) | 49 | 4 | 7 | 0 | 12 | 72 |
+| [burn-std](#burn-std) | 16 | 21 | 17 | 1 | 42 | 97 |
+| [burn-core](#burn-core) | 38 | 4 | 14 | 3 | 13 | 72 |
 | [burn-nn](#burn-nn) | 97 | 36 | 61 | 10 | 3 | 207 |
 | [burn-optim](#burn-optim) | 59 | 13 | 19 | 0 | 21 | 112 |
 | [burn-train](#burn-train) | 224 | 8 | 0 | 0 | 0 | 232 |
-| [burn-dataset](#burn-dataset) | 51 | 2 | 0 | 0 | 0 | 53 |
+| [burn-dataset](#burn-dataset) | 0 | 0 | 48 | 5 | 0 | 53 |
 | [burn-store](#burn-store) | 0 | 0 | 28 | 0 | 10 | 38 |
 | [burn-vision](#burn-vision) | 28 | 1 | 0 | 0 | 8 | 37 |
 | [burn-signal](#burn-signal) | 1 | 6 | 0 | 3 | 2 | 12 |
@@ -34,10 +34,10 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-autodiff](#burn-autodiff) | 0 | 0 | 9 | 0 | 21 | 30 |
 | [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-backend](#burn-backend) | 47 | 4 | 0 | 0 | 90 | 141 |
-| [feature](#feature) | 23 | 3 | 17 | 0 | 5 | 48 |
+| [feature](#feature) | 18 | 3 | 21 | 0 | 6 | 48 |
 | [onnx](#onnx) | 29 | 71 | 0 | 87 | 27 | 214 |
-| **Elementos** | 857 | 210 | 212 | 118 | 529 | 1926 |
-| **Con métodos, campos y variantes** | 3691 | 990 | 1276 | 234 | 2380 | 8571 |
+| **Elementos** | 789 | 208 | 272 | 126 | 531 | 1926 |
+| **Con métodos, campos y variantes** | 3387 | 984 | 1554 | 254 | 2392 | 8571 |
 
 - **Igual:** forja lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja hace lo mismo con otro nombre.
@@ -55,7 +55,6 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | `t_5994ee74` | Capas, activaciones e inicializadores | 44 | 137 | 61 |
 | `t_5651b411` | Funciones de pérdida | 7 | 37 | 0 |
 | `t_577d5344` | Optimizadores, planificadores y precisión mixta | 12 | 72 | 5 |
-| `t_b0b56e00` | Datasets y carga de datos | 5 | 70 | 0 |
 | `t_96302893` | Bucle de entrenamiento, checkpoints y panel | 5 | 122 | 0 |
 | `t_8b1fdcbb` | Métricas | 3 | 76 | 0 |
 | `t_01541d63` | Aprendizaje por refuerzo | 3 | 53 | 0 |
@@ -233,7 +232,6 @@ Tipos básicos que Burn reexporta.
 | falta | `Tolerance`, `TensorData::{assert_approx_eq, assert_eq, assert_within_range, assert_within_range_inclusive, check_approx_eq, check_eq}` | comparar con tolerancia y decir dónde difieren | `t_ddf775a2` |
 | falta | `ExecutionError` | recuperarse de un fallo de la GPU, como quedarse sin memoria | `t_88cfe822` |
 | falta | `DeviceSettings` | tipo por defecto del dispositivo | `t_88cfe822` |
-| falta | `download_file_as_bytes` | descargas con barra de progreso | `t_b0b56e00` |
 | falta | `s`, `SliceOps`, `Slice`, `SliceArg`, `SliceIter` | rangos con paso sobre varios ejes | `t_ddf775a2` |
 | falta | `IntRange`, `IntRangeArg`, `IntRangeError` | rangos de enteros para `arange` | `t_ddf775a2` |
 | falta | `DistributedConfig`, `ReduceOperation`, `ReshardingTally`, `Sharding`, `Shards` | tensores repartidos | `t_bac63bb1` |
@@ -245,6 +243,7 @@ Tipos básicos que Burn reexporta.
 | a medias | `BlockLayout`, `Calibration`, `QParamTensor`, `QParams`, `QuantAcc`, `QuantConfig`, `QuantPropagation`, `BlockExtent`, `BlockScale`, `BlockSize`, `QuantScheme`, `QuantStore`, `QuantValue`, `ScaleDtype` | `BlockFormat` y los `DType` de GGUF cubren pesos de 2 a 8 bits, NVFP4 y MX; falta un esquema con bloques de cualquier forma, a lo largo de cualquier eje, que valga también para activaciones | `t_d980e06e` |
 | equivalente | `TensorData` | `Vec<f32>`, `Vec<i32>` o bytes con `Tensor::from_vec`, `Tensor::to_vec`, `Tensor::from_bytes` |  |
 | equivalente | `RandomKey` | `Rng`, que se guarda con `Rng::state` |  |
+| equivalente | `download_file_as_bytes` | `download::download` de forja-data: a un fichero, con barra de progreso en un terminal y SHA-256 |  |
 | equivalente | `AvgPoolOptions`, `MaxPoolOptions` | `PoolOptions` |  |
 | equivalente | `ConvOptions`, `ConvTransposeOptions`, `DeformConvOptions`, `PaddedConvOptions` | `ConvOptions`, con relleno distinto a cada lado |  |
 | equivalente | `UnfoldOptions` | los argumentos de `Tensor::unfold` |  |
@@ -280,7 +279,6 @@ Módulos, parámetros, registros y carga de datos.
 | falta | `Param::set_require_grad` | congelar un parámetro | `t_5994ee74` |
 | falta | `Param::reparameterization` | sustituir un peso por una función de otros | `t_5994ee74` |
 | falta | `ParamGroup`, `ParamGroupError` | grupos de parámetros por nombre o expresión regular; también para congelar, cuantizar y LoRA | `t_577d5344` |
-| falta | `DataLoader`, `DataLoaderIterator`, `Progress`, `BatchDataLoader`, `Batcher`, `DataLoaderBuilder`, `Message`, `MultiThreadDataLoader`, `split_dataloader`, `BatchStrategy`, `FixBatchStrategy` | `examples/mnist` hace los lotes a mano | `t_b0b56e00` |
 | falta | `HiddenSignal`, `InputSignal`, `LayerParallelism`, `LayerSequence`, `OutputSignal`, `DistributedLayer`, `DistributedLayeredModel`, `HeldStage`, `StagedLayers`, `InputPart`, `MiddlePart`, `OutputPart`, `PipelineParts`, `InferencePipeline`, `DeviceMemory`, `LayerMemory`, `LayerPlacement`, `LayerStage`, `OutputMemory`, `PipelineSchedule`, `PipelineShape`, `StagePass`, `AutodiffSignal` | modelo repartido por capas entre dispositivos | `t_bac63bb1` |
 | a medias | `Module::{train, valid}` | `BatchNorm::training` capa a capa; falta cambiar todo el modelo de una vez | `t_5994ee74` |
 | a medias | `Module::{quantize_weights, quantize_weights_group}` | `Param::quantize` y `Param::convert`, parámetro a parámetro; falta aplicarlo al modelo entero, eligiendo por nombre | `t_d980e06e` |
@@ -300,10 +298,20 @@ Módulos, parámetros, registros y carga de datos.
 | equivalente | `ModuleRecord`, `RecordError` | `io::load_params`, y `io::Remap::allow_partial` si faltan o sobran claves |  |
 | equivalente | `ModuleRecord::{cast_to_module_dtype, from_bytes, into_bytes, is_empty, len, load, save}` | `io::from_bytes`, `io::to_bytes`, `io::load`, `io::save`; al cargar se convierte al tipo del parámetro |  |
 | equivalente | `DTypePolicy` | `io::Remap::keep_file_dtype`; sin él se convierte al tipo del parámetro |  |
+| equivalente | `DataLoader`, `BatchDataLoader`, `MultiThreadDataLoader` | un solo `DataLoader`, con `num_workers` 0 o más; el orden no depende del número de hilos |  |
+| equivalente | `DataLoader::{expected_num_items, iter, num_items, slice, to_device}` | `DataLoader::to_device`, `DataLoader::slice`, `DataLoader::num_items`, `DataLoader::epoch_items`, `DataLoader::iter` |  |
+| equivalente | `split_dataloader` | `split_loader` |  |
+| equivalente | `DataLoaderBuilder::{new, set_device}` | `DataLoaderBuilder::device` y `DataLoader::builder` |  |
+| equivalente | `MultiThreadDataLoader::with_prefetch` | `DataLoaderBuilder::prefetch` |  |
+| equivalente | `Progress::{aggregate, items_processed, new, resolve_total, total, unit}` | `Progress` con `items` y `total`, que aquí se sabe de antemano |  |
+| equivalente | `DataLoaderIterator` | `Batches`, con `Batches::progress` |  |
+| equivalente | `BatchStrategy`, `FixBatchStrategy` | `DataLoaderBuilder::strategy`, que corta los índices de la época en lotes; lo fijo es `batch_size` y `drop_last` |  |
+| igual | `Progress`, `Batcher`, `DataLoaderBuilder` | mismo nombre |  |
 | no aplica | `Module::materialize` | los parámetros de forja se crean al construir la capa, no al usarlos |  |
 | no aplica | `Param::{init_mapper, is_initialized, lazy_device, lazy_dtype, lazy_shape, uninitialized}` | inicialización diferida: en forja los parámetros existen desde el principio |  |
 | no aplica | `Param::{from_mapped_value, id}` | se identifican por nombre |  |
 | no aplica | `Parameter`, `ParameterValue`, `Ignored`, `Flag`, `list_param_ids` | piezas del `derive` de Burn |  |
+| no aplica | `Message` | mensajes internos entre los hilos de Burn |  |
 | no aplica | `Cuda`, `ExtensionType`, `Wgpu`, `cuda`, `empty`, `Devices`, `serde` | nombres que Burn reexporta para sus macros y extensiones |  |
 
 ## burn-nn
@@ -411,18 +419,45 @@ forja no tiene bucle de entrenamiento: `examples/mnist` lo escribe a mano.
 | falta | `AccuracyInput`, `AccuracyMetric`, `AucPrMetric`, `AurocMetric`, `BleuInput`, `BleuScore`, `BleuSmoothing`, `CerInput`, `CharErrorRate`, `ClassReduction`, `ConfusionStatsInput`, `CpuTemperature`, `CpuUse`, `CudaMetric`, `FBetaScoreMetric`, `HammingScore`, `HammingScoreInput`, `IterationSpeedMetric`, `MaeMetric`, `MatthewsCorrelationCoefficientMetric`, `CpuMemory`, `MseMetric`, `PerplexityInput`, `PerplexityMetric`, `PrecisionMetric`, `R2ScoreMetric`, `RecallMetric`, `RegressionInput`, `RougeLInput`, `RougeLScore`, `ConfusionStatsState`, `TopKAccuracyInput`, `TopKAccuracyMetric`, `WerInput`, `WordErrorRate` | métricas | `t_8b1fdcbb` |
 | falta | `ClipOutput`, `ClipVisualEncoder`, `ClipVisualEncoderConfig`, `AfineDHead`, `AfineDHeadConfig`, `AfineQHead`, `AfineQHeadConfig`, `Afine`, `AfineConfig`, `DiceInput`, `DiceMetric`, `DiceMetricConfig`, `Dists`, `DistsConfig`, `InceptionV3FeatureExtractor`, `Fid`, `FidConfig`, `AlexFeatureExtractor`, `Lpips`, `LpipsAlex`, `LpipsConfig`, `LpipsNet`, `LpipsSqueeze`, `LpipsVgg`, `FireModule`, `SqueezeFeatureExtractor`, `VggFeatureExtractor`, `get_backbone_weights_url`, `get_lpips_weights_url`, `load_pretrained_weights`, `try_load_pretrained_weights`, `MsSsimInput`, `MsSsimMetric`, `MsSsimMetricConfig`, `PsnrInput`, `PsnrMetric`, `PsnrMetricConfig`, `SsimInput`, `SsimMetric`, `SsimMetricConfig` | métricas de imagen | `t_8b1fdcbb` |
 | falta | `RLCheckpointer`, `RLAgentRecord`, `RLComponentsMarker`, `RLComponentsTypes`, `RLEventProcessorType`, `RLPolicyRecord`, `AgentEnvAsyncLoop`, `AsyncAgentEnvLoopConfig`, `MultiAgentEnvLoop`, `AgentEnvBaseLoop`, `AgentEnvLoop`, `TimeStep`, `Trajectory`, `OffPolicyConfig`, `OffPolicyStrategy`, `EpisodeSummary`, `AgentMetricRegistration`, `AgentTextMetricRegistration`, `EpisodeMetricRegistration`, `EpisodeTextMetricRegistration`, `RLResult`, `RLTraining`, `CustomRLStrategy`, `RLComponents`, `RLStrategies`, `RLStrategy`, `AgentEvaluationEvent`, `RLEvent`, `RLEventProcessor`, `CumulativeRewardInput`, `CumulativeRewardMetric`, `EpisodeLengthInput`, `EpisodeLengthMetric`, `ExplorationRateInput`, `ExplorationRateMetric` | aprendizaje por refuerzo | `t_01541d63` |
-| a medias | `Checkpoint`, `Checkpointer`, `CheckpointerError`, `FileCheckpointer`, `LearningCheckpointer` | `io::save_checkpoint`, `io::load_checkpoint`; falta borrar los viejos y guardar el planificador y el cargador de datos | `t_96302893` |
+| a medias | `Checkpoint`, `Checkpointer`, `CheckpointerError`, `FileCheckpointer`, `LearningCheckpointer` | `io::save_checkpoint`, `io::load_checkpoint`; falta borrar los viejos y guardar el planificador; el cargador se guarda con `LoaderState` en los metadatos | `t_96302893` |
 | a medias | `MultiDevicesTrainStep`, `MultiTrainOutput`, `ExecutionStrategy` | `parallel::DataParallel`; falta usarlo desde el bucle | `t_96302893` |
 
 ## burn-dataset
 
-Crate nuevo, `crates/forja-data`.
+En el crate `crates/forja-data`, con cada fuente detrás de una feature.
 
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
-| falta | `SpeechCommandClass`, `SpeechCommandsDataset`, `SpeechItem`, `SpeechItemRaw`, `Dataset`, `DataframeDataset`, `DataframeDatasetError`, `DatasetError`, `FakeDataset`, `InMemDataset`, `DatasetIterator`, `Result`, `SqliteDataset`, `SqliteDatasetError`, `SqliteDatasetStorage`, `SqliteDatasetWriter`, `RowError`, `AgNewsDataset`, `AgNewsItem`, `TextData`, `TextDatasetItem`, `TextFolderDataset`, `TextLoaderError`, `HuggingfaceDatasetLoader`, `ImporterError`, `ComposedDataset`, `Mapper`, `MapperDataset`, `RngSource`, `SizeConfig`, `PartialDataset`, `SamplerDataset`, `SamplerDatasetOptions`, `SelectionDataset`, `iota`, `shuffled_indices`, `ShuffledDataset`, `Window`, `Windows`, `WindowsDataset`, `WindowsIterator`, `CifarDataset`, `CifarType`, `Annotation`, `BoundingBox`, `ImageDatasetItem`, `ImageFolderDataset`, `ImageLoaderError`, `PixelData`, `PixelDepth`, `SegmentationMask` | datasets, transformaciones y fuentes | `t_b0b56e00` |
-| a medias | `MnistDataset`, `MnistItem` | `examples/mnist` lee los archivos IDX; falta descargarlos | `t_b0b56e00` |
-| no aplica | `ImporterError::{FailToDownloadPythonDependencies, PythonNotInstalled, VenvNotInitialized}` | Burn descarga de Hugging Face con Python; forja debe leer Parquet sin él |  |
+| equivalente | `Dataset::{get, get_many, is_empty, iter, len}` | `Dataset::get`, `Dataset::get_many`, `Dataset::len`, `Dataset::iter`; un índice fuera de rango es un error y no un `panic` |  |
+| equivalente | `SizeConfig::{Default, source}` | `SizeConfig::Source` |  |
+| equivalente | `InMemDataset`, `InMemDataset::{from_csv, from_dataset, from_json_rows, new}` | `InMemory`, con `InMemory::from_csv` e `InMemory::from_json_rows` |  |
+| equivalente | `FakeDataset` | `FromFn`: los elementos los calcula una función del índice |  |
+| equivalente | `DatasetIterator` | `Iter` |  |
+| equivalente | `DataframeDatasetError`, `DatasetError`, `Result`, `SqliteDatasetError`, `RowError`, `TextLoaderError`, `ImporterError`, `ImageLoaderError` | un solo `Error` y su `Result` |  |
+| equivalente | `Mapper`, `MapperDataset` | `Transform::map`, con una función |  |
+| equivalente | `ComposedDataset` | `Concat` |  |
+| equivalente | `PartialDataset` | `Transform::slice` y `Transform::split` |  |
+| equivalente | `SelectionDataset`, `ShuffledDataset` | `Transform::select` y `Transform::shuffled`, que dan una `Selection` |  |
+| equivalente | `SamplerDataset`, `SamplerDatasetOptions` | `Transform::sample`, que sortea al construirlo, y `DataLoaderBuilder::sample`, que sortea de nuevo cada época |  |
+| equivalente | `RngSource` | una semilla de 64 bits; no se siembra del sistema, así que todo se puede repetir |  |
+| equivalente | `Window`, `Windows`, `WindowsDataset`, `WindowsIterator` | `Transform::windows` |  |
+| equivalente | `DataframeDataset` | `FrameDataset` sobre un `Frame` propio, leído de CSV o Parquet; no recibe un DataFrame de Polars |  |
+| equivalente | `SqliteDataset` | `SqliteDataset`, con la biblioteca del sistema; lee los ficheros que escribe Burn |  |
+| equivalente | `SqliteDataset::{db_file, from_db_file, split}` | `SqliteDataset::open` |  |
+| equivalente | `SqliteDatasetStorage`, `SqliteDatasetWriter` | `SqliteWriter`, con la ruta del fichero: `SqliteWriter::write` y `SqliteWriter::finish` |  |
+| equivalente | `HuggingfaceDatasetLoader` | `HuggingFace`: descarga el Parquet del Hub, comprueba su SHA-256 y lo pasa a SQLite, sin Python |  |
+| equivalente | `MnistDataset`, `MnistItem` | `datasets::mnist` y `MnistItem`, con los píxeles en bytes |  |
+| equivalente | `CifarDataset`, `CifarType` | `datasets::cifar10` y `datasets::cifar100`, de los ficheros binarios originales |  |
+| equivalente | `AgNewsDataset`, `AgNewsItem` | `datasets::ag_news` y `AgNewsItem`, con la clase como número |  |
+| equivalente | `SpeechCommandClass`, `SpeechCommandsDataset`, `SpeechItem`, `SpeechItemRaw` | `SpeechCommands` y `SPEECH_WORDS`, del archivo oficial v0.02 y con las particiones de torchaudio |  |
+| equivalente | `TextData`, `TextDatasetItem`, `TextFolderDataset` | `TextFolder` y `TextItem` |  |
+| equivalente | `Annotation`, `ImageDatasetItem`, `ImageFolderDataset`, `PixelData`, `PixelDepth`, `SegmentationMask` | `ImageFolder`, `ImageItem`, `Pixels` y `Annotation` |  |
+| equivalente | `ImageFolderDataset::{new_classification, new_classification_with, new_classification_with_items}` | `ImageFolder::classification`, `ImageFolder::classification_with`, `ImageFolder::classification_items` |  |
+| equivalente | `ImageFolderDataset::{new_coco_detection, new_multilabel_classification_with_items, new_segmentation_with_items}` | `ImageFolder::multilabel_items`, `ImageFolder::segmentation_items`, `ImageFolder::coco_detection` |  |
+| igual | `Dataset`, `SizeConfig`, `iota`, `shuffled_indices`, `BoundingBox` | mismo nombre |  |
+| no aplica | `HuggingfaceDatasetLoader::{with_huggingface_cache_dir, with_huggingface_data_dir, with_trust_remote_code, with_use_python_venv}` | opciones de la biblioteca de Python |  |
+| no aplica | `ImporterError::{FailToDownloadPythonDependencies, PythonNotInstalled, VenvNotInitialized}` | Burn descarga de Hugging Face con Python; forja lee el Parquet sin él |  |
+| no aplica | `SpeechCommandClass::{Other, Silence}`, `SpeechItemRaw::is_unknown` | clases de la versión de Hugging Face, que ya no se publica en Parquet; el archivo oficial solo trae las 35 palabras |  |
 
 ## burn-store
 
@@ -601,7 +636,6 @@ Las features de `burn/Cargo.toml`. En forja: `gpu`, `webgl`, `native` y `npu`, t
 |---|---|---|---|
 | falta | `std` | sin ella Burn compila en `no_std`; forja necesita la librería estándar | `t_ab765b00` |
 | falta | `instrument`, `persistence` | medir por capa, y guardar en disco lo compilado | `t_88cfe822` |
-| falta | `audio`, `dataset`, `network`, `sqlite`, `sqlite-bundled` | carga de datos | `t_b0b56e00` |
 | falta | `train`, `tui` | bucle y panel | `t_96302893` |
 | falta | `metrics` | uso de CPU, memoria y GPU | `t_8b1fdcbb` |
 | falta | `linalg`, `vision` | visión y álgebra lineal | `t_c463a62b` |
@@ -613,6 +647,7 @@ Las features de `burn/Cargo.toml`. En forja: `gpu`, `webgl`, `native` y `npu`, t
 | a medias | `optim` | módulo `optim`; faltan optimizadores | `t_577d5344` |
 | a medias | `signal` | `Tensor::dft`, `Tensor::stft` y ventanas; faltan la FFT rápida y la ISTFT | `t_c463a62b` |
 | a medias | `external` | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja | `t_88cfe822` |
+| equivalente | `audio`, `dataset`, `network`, `sqlite` | features `network`, `datasets`, `audio` y `sqlite` de forja-data |  |
 | equivalente | `store` | módulo `io`, con `io::Remap` |  |
 | equivalente | `safetensors` | módulo `io`, siempre |  |
 | equivalente | `pytorch` | `io::PtFile`, siempre incluido |  |
@@ -625,6 +660,7 @@ Las features de `burn/Cargo.toml`. En forja: `gpu`, `webgl`, `native` y `npu`, t
 | equivalente | `cpu`, `flex` | `cpu`, siempre incluido |  |
 | equivalente | `extension` | `custom::CustomOp` y `Tensor::launch` |  |
 | no aplica | `default`, `doc` | composición de otras features |  |
+| no aplica | `sqlite-bundled` | en Burn es ya un alias de `sqlite`; forja-data carga la biblioteca del sistema |  |
 | no aplica | `cubecl`, `template` | kernels en el lenguaje de Burn; en forja, `custom::Kernel` |  |
 | no aplica | `ir` | acceso a la representación interna de Burn |  |
 

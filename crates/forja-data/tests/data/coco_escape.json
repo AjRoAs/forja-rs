@@ -1,0 +1,1 @@
+{"images": [{"id": 7, "file_name": "../dog/b.bmp"}, {"id": 8, "file_name": "e.PNG"}], "annotations": [{"image_id": 7, "category_id": 3, "bbox": [1, 2, 3.5, 4]}, {"image_id": 7, "category_id": 1, "bbox": [0, 0, 1, 1]}], "categories": [{"id": 1, "name": "one"}, {"id": 3, "name": "three"}]}

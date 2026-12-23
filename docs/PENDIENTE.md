@@ -73,6 +73,15 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.
    - **Imprimir un tensor** no muestra sus valores.
 
+## Datos: lo que falta en `forja-data`
+
+Detalle en su [README](../crates/forja-data/README.md#límites).
+
+- Aumentos de imagen y de audio.
+- Parquet con `zstd`, y conjuntos del Hub con 1000 ficheros o más (el listado viene en páginas).
+- `SqliteDataset` y las descargas solo se han ejecutado en Linux.
+- El navegador no tiene ni hilos ni `curl`.
+
 ## Carga de pesos: lo que no se lee
 
 - `.pt`: archivos big-endian, pickles sueltos sin tensores, tensores dispersos, cuantizados o complejos, módulos enteros (`torch.save(model)`) y TorchScript. Se rechazan con un error.
