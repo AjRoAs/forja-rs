@@ -79,6 +79,12 @@ harness = false
 lto = "thin"
 codegen-units = 1
 
+# For the test suite: rebuilds about 10 times faster than release. Never measure speed with it.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
 [profile.dev]
 opt-level = 1
 

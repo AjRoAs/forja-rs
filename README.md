@@ -72,6 +72,7 @@ opt.step(&loss.backward());
 
 ```sh
 cargo test                                      # todos los dispositivos visibles
+cargo test --profile quick                      # lo mismo, compila unas 10 veces antes; no sirve para medir velocidad
 FORJA_TEST_DEVICES=cuda:0,xdna cargo test       # solo algunos; falla si no existen
 cargo test --no-default-features                # solo CPU
 ```
