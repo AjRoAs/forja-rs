@@ -44,6 +44,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn name(&self) -> String {
         format!("{} ({})", self.0.name(), self.0.scope())
     }
+    fn computes_64(&self) -> bool {
+        Cpu.computes_64()
+    }
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
         if !self.0.accepts(&d) {
             return Cpu.matmul(a, b, d);

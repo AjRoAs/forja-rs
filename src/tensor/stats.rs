@@ -130,7 +130,7 @@ impl Tensor {
             best.dtype(),
             &[self],
             move |x, _, g| {
-                let zeros = Tensor::zeros(x[0].shape(), g.device());
+                let zeros = Tensor::zeros(x[0].shape(), g.device()).to_dtype(g.float_lane());
                 vec![Some(
                     zeros
                         .scatter_along_axis(axis, &from, g, true)
@@ -171,10 +171,13 @@ impl Tensor {
     /// [`Tensor::var`] and the mean.
     pub fn var_mean(&self, axis: isize, correction: usize) -> (Tensor, Tensor) {
         let mean = self.mean_axis(axis);
-        let n = self.shape()[self.axis(axis)] as f32;
+        let n = self.shape()[self.axis(axis)] as f64;
         let var = self.as_float(|x| {
-            let centered = x - &mean.to_dtype(DType::F32);
-            &centered.square().sum_axis(axis) * (1.0 / (n - correction as f32))
+            let centered = x - &mean.to_dtype(x.dtype());
+            centered
+                .square()
+                .sum_axis(axis)
+                .mul_f64(1.0 / (n - correction as f64))
         });
         (var, mean)
     }
@@ -195,7 +198,8 @@ impl Tensor {
             } else {
                 centered.transpose(-1, -2)
             };
-            &c.matmul(&c.transpose(-1, -2)) * (1.0 / (x.shape()[d] as f32 - correction as f32))
+            let n = x.shape()[d] as f64 - correction as f64;
+            c.matmul(&c.transpose(-1, -2)).mul_f64(1.0 / n)
         })
     }
 }

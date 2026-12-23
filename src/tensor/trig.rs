@@ -7,13 +7,17 @@ use super::*;
 use std::f32::consts::LN_2;
 
 impl Tensor {
-    /// `f`, computed in `F32` without a graph, with the gradient that `grad` gives from the input,
-    /// the output and the gradient of the output.
+    /// `f`, computed in `F32` without a graph, or `native` where the tensor computes in `F64`, with
+    /// the gradient that `grad` gives from the input, the output and the gradient of the output.
     fn closed(
         &self,
+        native: fn(f64) -> f64,
         f: impl FnOnce(&Tensor) -> Tensor,
         grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
+        if self.float_lane() == DType::F64 {
+            return self.native(native, grad);
+        }
         self.as_float(|x| {
             let y = no_grad(|| f(x));
             Tensor::op(y.0.buf.clone(), y.0.shape.clone(), &[x], move |x, y, g| {
@@ -28,12 +32,13 @@ impl Tensor {
         f: impl FnOnce(&Tensor, &Tensor) -> Tensor,
         grad: impl Fn(&Tensor, &Tensor, &Tensor, &Tensor) -> [Tensor; 2] + Send + Sync + 'static,
     ) -> Tensor {
-        let dtype = self.dtype().promote(rhs.dtype());
-        let (a, b) = (self.to_dtype(DType::F32), rhs.to_dtype(DType::F32));
+        let (dtype, lane) = (self.promote(rhs), self.float_lane_with(rhs));
+        let (a, b) = (self.to_dtype(lane), rhs.to_dtype(lane));
         let y = no_grad(|| f(&a, &b));
-        let y = Tensor::op(
+        let y = Tensor::typed_op(
             y.0.buf.clone(),
             y.0.shape.clone(),
+            lane,
             &[&a, &b],
             move |x, y, g| {
                 let grads = grad(&x[0], &x[1], y, g);
@@ -52,13 +57,22 @@ impl Tensor {
     }
 
     pub fn tan(&self) -> Tensor {
-        self.closed(|x| &x.sin() / &x.cos(), |_, y, g| g * &(y.square() + 1.0))
+        self.closed(
+            f64::tan,
+            |x| &x.sin() / &x.cos(),
+            |_, y, g| g * &(y.square() + 1.0),
+        )
     }
     pub fn asin(&self) -> Tensor {
-        self.closed(|x| x.atan2(&x.other_leg()), |x, _, g| g / &x.other_leg())
+        self.closed(
+            f64::asin,
+            |x| x.atan2(&x.other_leg()),
+            |x, _, g| g / &x.other_leg(),
+        )
     }
     pub fn acos(&self) -> Tensor {
         self.closed(
+            f64::acos,
             |x| x.other_leg().atan2(x),
             |x, _, g| (g / &x.other_leg()).neg(),
         )
@@ -68,13 +82,17 @@ impl Tensor {
         (&(self + 1.0) * &(self.neg() + 1.0)).sqrt()
     }
     pub fn atan(&self) -> Tensor {
-        self.closed(|x| x.atan2(1.0), |x, _, g| g / &(x.square() + 1.0))
+        self.closed(
+            f64::atan,
+            |x| x.atan2(1.0),
+            |x, _, g| g / &(x.square() + 1.0),
+        )
     }
     /// The angle of the point `(rhs, self)` in `[-pi, pi]`, as `torch.atan2`. The gradient at the
     /// origin is 0.
     pub fn atan2(&self, rhs: impl Operand) -> Tensor {
         let rhs = rhs.operand(self);
-        if !self.dtype().promote(rhs.dtype()).is_float() {
+        if !self.promote(&rhs).is_float() {
             return self.to_dtype(DType::F32).atan2(&rhs.to_dtype(DType::F32));
         }
         self.binary(&rhs, Binary::Atan2, |a, b, _, g| {
@@ -85,6 +103,7 @@ impl Tensor {
     }
     pub fn sinh(&self) -> Tensor {
         self.closed(
+            f64::sinh,
             |x| {
                 // Halves of the exponent, so that it overflows only where the result does.
                 let h = (&x.abs() * 0.5).exp();
@@ -103,6 +122,7 @@ impl Tensor {
     }
     pub fn cosh(&self) -> Tensor {
         self.closed(
+            f64::cosh,
             |x| {
                 let h = (&x.abs() * 0.5).exp();
                 &(&(&h * 0.5) * &h) + &(&(&h.recip() * 0.5) / &h)
@@ -112,6 +132,7 @@ impl Tensor {
     }
     pub fn asinh(&self) -> Tensor {
         self.closed(
+            libm::asinh,
             |x| {
                 let a = x.abs();
                 let s = a.square();
@@ -126,6 +147,7 @@ impl Tensor {
     /// NaN below 1.
     pub fn acosh(&self) -> Tensor {
         self.closed(
+            libm::acosh,
             |x| {
                 let t = x - 1.0;
                 let y = (&t + &(&t * &(&t + 2.0)).sqrt()).log1p();
@@ -137,6 +159,7 @@ impl Tensor {
     }
     pub fn atanh(&self) -> Tensor {
         self.closed(
+            libm::atanh,
             |x| {
                 let a = x.abs();
                 let y = (&(&a * 2.0) / &(a.neg() + 1.0)).log1p();
@@ -181,7 +204,7 @@ impl Tensor {
             let other_side = &(&r.lt(0) ^ &b.lt(0)) & &r.ne(0);
             &r + &b.keep(&other_side)
         };
-        if !self.dtype().promote(rhs.dtype()).is_float() {
+        if !self.promote(&rhs).is_float() {
             return floored(self, &rhs);
         }
         self.closed2(&rhs, floored, |a, b, _, g| {
@@ -192,10 +215,10 @@ impl Tensor {
     /// round to tens, hundreds... The scaling is inexact, so a value next to a half may go either
     /// way. The gradient is 0.
     pub fn round_to(&self, decimals: i32) -> Tensor {
-        let scale = 10f32.powi(decimals.abs());
+        let scale = 10f64.powi(decimals.abs());
         self.as_float(|x| {
             // A division: the inverse of a power of ten is not exact.
-            let ten = Tensor::full(scale, &[], x.device());
+            let ten = scale.operand(x);
             if decimals >= 0 {
                 &(x * &ten).round() / &ten
             } else {

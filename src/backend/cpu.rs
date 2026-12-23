@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod fused;
 #[path = "cpu_sequence.rs"]
 mod sequence;
+#[path = "cpu_wide.rs"]
+pub(crate) mod wide;
 
 /// Below this many elements threads cost more than they save.
 const PAR: usize = 32 * 1024;
@@ -407,11 +409,11 @@ fn softmax_best(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool) {
 /// Windows are packed for about this many values at a time, to stay in the cache.
 const CONV_BLOCK: usize = 64 * 1024;
 
-pub(super) struct Ptr(pub *mut f32);
-unsafe impl Send for Ptr {}
-unsafe impl Sync for Ptr {}
-impl Ptr {
-    pub fn get(&self) -> *mut f32 {
+pub(super) struct Ptr<T = f32>(pub *mut T);
+unsafe impl<T: Send> Send for Ptr<T> {}
+unsafe impl<T: Send> Sync for Ptr<T> {}
+impl<T> Ptr<T> {
+    pub fn get(&self) -> *mut T {
         self.0
     }
 }
@@ -617,7 +619,118 @@ fn pow_int(x: i32, y: i32) -> i32 {
     }
 }
 
+/// [`Backend::matmul`] in `f32` or `f64`, whose `zero` and `one` it is given, writing all of `out`.
+fn product<T: Pod + Send + Sync>(a: &[T], b: &[T], out: &mut [T], d: MatMul, zero: T, one: T) {
+    let MatMul {
+        batch,
+        m,
+        k,
+        n,
+        ta,
+        tb,
+    } = d;
+    assert!(a.len() >= batch * m * k && b.len() >= batch * k * n && out.len() == batch * m * n);
+    if k == 0 {
+        return out.fill(zero);
+    }
+    let (a_rs, a_cs) = if ta { (1, m) } else { (k, 1) };
+    let (b_rs, b_cs) = if tb { (1, k) } else { (n, 1) };
+    let ptr = Ptr(out.as_mut_ptr());
+    let run = |i: usize, par: gemm::Parallelism| {
+        // SAFETY: the assert above bounds both inputs; batches write disjoint m*n blocks of `out`.
+        unsafe {
+            gemm::gemm(
+                m,
+                n,
+                k,
+                ptr.get().add(i * m * n),
+                1,
+                n as isize,
+                false,
+                a.as_ptr().add(i * m * k),
+                a_cs as isize,
+                a_rs as isize,
+                b.as_ptr().add(i * k * n),
+                b_cs as isize,
+                b_rs as isize,
+                zero,
+                one,
+                false,
+                false,
+                false,
+                par,
+            )
+        }
+    };
+    let work = m * n * k;
+    if batch >= 4 && batch * work > PAR {
+        (0..batch)
+            .into_par_iter()
+            .for_each(|i| run(i, gemm::Parallelism::None));
+    } else {
+        let par = if work > 64 * PAR / 8 {
+            gemm::Parallelism::Rayon(0)
+        } else {
+            gemm::Parallelism::None
+        };
+        (0..batch).for_each(|i| run(i, par));
+    }
+}
+
+/// [`Backend::gather`] for elements of any size, with `collapse`d axes.
+fn gather_into<T: Pod + Send + Sync>(a: &[T], sizes: &[usize], st: &[usize], out: &mut [T]) {
+    let last = sizes.len() - 1;
+    let (row, step) = (sizes[last], st[last]);
+    for_rows(out, row, |s, c| {
+        for (i, line) in c.chunks_mut(row).enumerate() {
+            let src = &a[row_offset(s / row + i, &sizes[..last], &st[..last])..];
+            match step {
+                1 => line.copy_from_slice(&src[..row]),
+                0 => line.fill(src[0]),
+                _ => line
+                    .iter_mut()
+                    .zip(src.iter().step_by(step))
+                    .for_each(|(o, &x)| *o = x),
+            }
+        }
+    });
+}
+
+/// [`Backend::fold`] in `f32` or `f64`.
+fn fold_into<T: Pod + Send + Sync + std::ops::AddAssign>(a: &[T], out: &mut [T], f: Fold) {
+    let [l0, l1, l2] = f.windows();
+    let [k0, k1, k2] = f.kernel;
+    let ([_, h, w], [s0, s1, s2], [d0, d1, d2]) = (f.size, f.stride, f.dilation);
+    let (plane, window) = (h * w * f.size[0], k0 * k1 * k2);
+    out.fill(T::zeroed());
+    if out.is_empty() {
+        return;
+    }
+    // One task per channel of an image, so that writes never overlap.
+    out.par_chunks_mut(plane).enumerate().for_each(|(p, img)| {
+        let (n, ch) = (p / f.c, p % f.c);
+        for a0 in 0..l0 {
+            for a1 in 0..l1 {
+                for a2 in 0..l2 {
+                    let win = ((n * l0 + a0) * l1 + a1) * l2 + a2;
+                    let src = &a[(win * f.c + ch) * window..][..window];
+                    for (r, row) in src.chunks_exact(k2).enumerate() {
+                        let (y, x) = (a0 * s0 + r / k1 * d0, a1 * s1 + r % k1 * d1);
+                        let base = (y * h + x) * w + a2 * s2;
+                        for (b, &v) in row.iter().enumerate() {
+                            img[base + b * d2] += v;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 impl Backend for Cpu {
+    fn computes_64(&self) -> bool {
+        true
+    }
     fn name(&self) -> String {
         format!(
             "CPU ({}, {} threads)",
@@ -653,6 +766,9 @@ impl Backend for Cpu {
 
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
         use DType::*;
+        if from.bits() == Some(64) || to.bits() == Some(64) {
+            return wide::cast(a, from, to, len);
+        }
         match (from, to) {
             (F32, I32) => convert(a, len, |x: &[f32], y: &mut [i32]| {
                 y.iter_mut().zip(x).for_each(|(y, &x)| *y = x as i32)
@@ -673,31 +789,12 @@ impl Backend for Cpu {
             (I32, Bool) => convert(a, len, |x: &[i32], y: &mut [u8]| {
                 y.iter_mut().zip(x).for_each(|(y, &x)| *y = (x != 0) as u8)
             }),
-            (F64, F32) => convert(a, len, |x: &[[u32; 2]], y: &mut [f32]| {
-                let double = |[lo, hi]: [u32; 2]| f64::from_bits(lo as u64 | (hi as u64) << 32);
-                y.iter_mut()
-                    .zip(x)
-                    .for_each(|(y, &x)| *y = double(x) as f32)
-            }),
-            (F32, F64) => convert(a, len, |x: &[f32], y: &mut [[u32; 2]]| {
-                let words = |v: f64| [v.to_bits() as u32, (v.to_bits() >> 32) as u32];
-                y.iter_mut().zip(x).for_each(|(y, &x)| *y = words(x as f64))
-            }),
-            (I64 | U64, I32) => convert(a, len, |x: &[[u32; 2]], y: &mut [i32]| {
-                let f = |[lo, hi]: [u32; 2]| elements::wide_int(from, lo, hi);
-                y.iter_mut().zip(x).for_each(|(y, &x)| *y = f(x))
-            }),
             (U32, I32) => convert(a, len, |x: &[u32], y: &mut [i32]| {
                 y.iter_mut()
                     .zip(x)
                     .for_each(|(y, &x)| *y = x.min(i32::MAX as u32) as i32)
             }),
             (I32, U32) => convert(a, len, |x: &[u32], y: &mut [u32]| y.copy_from_slice(x)),
-            (I32, I64 | U64) => convert(a, len, |x: &[i32], y: &mut [[u32; 2]]| {
-                y.iter_mut()
-                    .zip(x)
-                    .for_each(|(y, &x)| *y = [x as u32, (x >> 31) as u32])
-            }),
             (_, F32 | I32) if from.bits().is_some_and(|b| b < 32) => {
                 let bits = from.bits().unwrap();
                 let codes = view::<u32>(a);
@@ -777,6 +874,9 @@ impl Backend for Cpu {
         sa: &[usize],
         sb: &[usize],
     ) -> Buf {
+        if ty.bits() == Some(64) {
+            return wide::binary(ty, op, a, b, shape, sa, sb);
+        }
         if ty == DType::I32 {
             return match op {
                 Binary::Add => zip(a, b, shape, sa, sb, i32::wrapping_add),
@@ -818,6 +918,9 @@ impl Backend for Cpu {
     }
 
     fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
+        if ty.bits() == Some(64) {
+            return wide::reduce(ty, op, a, [outer, n, inner]);
+        }
         if ty == DType::I32 {
             return match op {
                 Reduce::Sum => fold_i32(a, [outer, n, inner], 0, i32::wrapping_add),
@@ -875,23 +978,17 @@ impl Backend for Cpu {
 
     fn gather(&self, a: &Buf, v: &View) -> Buf {
         let a = &data(a)[v.offset..];
-        let (sizes, [st]) = collapse(&v.sizes, [&v.strides]);
-        let last = sizes.len() - 1;
-        let (row, step) = (sizes[last], st[last]);
+        let (mut sizes, [mut st]) = collapse(&v.sizes, [&v.strides]);
         let mut out = scratch(v.len());
-        for_rows(&mut out, row, |s, c| {
-            for (i, line) in c.chunks_mut(row).enumerate() {
-                let src = &a[row_offset(s / row + i, &sizes[..last], &st[..last])..];
-                match step {
-                    1 => line.copy_from_slice(&src[..row]),
-                    0 => line.fill(src[0]),
-                    _ => line
-                        .iter_mut()
-                        .zip(src.iter().step_by(step))
-                        .for_each(|(o, &x)| *o = x),
-                }
-            }
-        });
+        if wide::is_pairs(&sizes, &st, v.offset) {
+            sizes.pop();
+            st.pop();
+            st.iter_mut().for_each(|s| *s /= 2);
+            let pairs = a.as_chunks::<2>().0;
+            gather_into(pairs, &sizes, &st, out.as_chunks_mut::<2>().0);
+        } else {
+            gather_into(a, &sizes, &st, &mut out);
+        }
         buf(out)
     }
 
@@ -915,62 +1012,9 @@ impl Backend for Cpu {
     }
 
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
-        let MatMul {
-            batch,
-            m,
-            k,
-            n,
-            ta,
-            tb,
-        } = d;
         let (a, b) = (data(a), data(b));
-        assert!(a.len() >= batch * m * k && b.len() >= batch * k * n);
-        if k == 0 {
-            return buf(vec![0.0; batch * m * n]);
-        }
-        let mut out = scratch(batch * m * n);
-        let (a_rs, a_cs) = if ta { (1, m) } else { (k, 1) };
-        let (b_rs, b_cs) = if tb { (1, k) } else { (n, 1) };
-        let ptr = Ptr(out.as_mut_ptr());
-        let one = |i: usize, par: gemm::Parallelism| {
-            // SAFETY: the assert above bounds both inputs; batches write disjoint m*n blocks of `out`.
-            unsafe {
-                gemm::gemm(
-                    m,
-                    n,
-                    k,
-                    ptr.get().add(i * m * n),
-                    1,
-                    n as isize,
-                    false,
-                    a.as_ptr().add(i * m * k),
-                    a_cs as isize,
-                    a_rs as isize,
-                    b.as_ptr().add(i * k * n),
-                    b_cs as isize,
-                    b_rs as isize,
-                    0.0,
-                    1.0,
-                    false,
-                    false,
-                    false,
-                    par,
-                )
-            }
-        };
-        let work = m * n * k;
-        if batch >= 4 && batch * work > PAR {
-            (0..batch)
-                .into_par_iter()
-                .for_each(|i| one(i, gemm::Parallelism::None));
-        } else {
-            let par = if work > 64 * PAR / 8 {
-                gemm::Parallelism::Rayon(0)
-            } else {
-                gemm::Parallelism::None
-            };
-            (0..batch).for_each(|i| one(i, par));
-        }
+        let mut out = scratch(d.batch * d.m * d.n);
+        product(a, b, &mut out, d, 0.0, 1.0);
         buf(out)
     }
 
@@ -1000,34 +1044,8 @@ impl Backend for Cpu {
     }
 
     fn fold(&self, a: &Buf, f: Fold) -> Buf {
-        let a = data(a);
-        let [l0, l1, l2] = f.windows();
-        let [k0, k1, k2] = f.kernel;
-        let ([_, h, w], [s0, s1, s2], [d0, d1, d2]) = (f.size, f.stride, f.dilation);
-        let (plane, window) = (h * w * f.size[0], k0 * k1 * k2);
-        let mut out = vec![0.0; f.len()];
-        if out.is_empty() {
-            return buf(out);
-        }
-        // One task per channel of an image, so that writes never overlap.
-        out.par_chunks_mut(plane).enumerate().for_each(|(p, img)| {
-            let (n, ch) = (p / f.c, p % f.c);
-            for a0 in 0..l0 {
-                for a1 in 0..l1 {
-                    for a2 in 0..l2 {
-                        let win = ((n * l0 + a0) * l1 + a1) * l2 + a2;
-                        let src = &a[(win * f.c + ch) * window..][..window];
-                        for (r, row) in src.chunks_exact(k2).enumerate() {
-                            let (y, x) = (a0 * s0 + r / k1 * d0, a1 * s1 + r % k1 * d1);
-                            let base = (y * h + x) * w + a2 * s2;
-                            for (b, &v) in row.iter().enumerate() {
-                                img[base + b * d2] += v;
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        let mut out = scratch(f.len());
+        fold_into(data(a), &mut out, f);
         buf(out)
     }
 

@@ -65,7 +65,7 @@ impl Resize {
     }
 
     /// Weights of the `[out, in]` matrix and the output positions that extrapolate.
-    fn matrix(&self, input: usize, out: usize, scale: f64) -> (Vec<f32>, Vec<bool>) {
+    fn matrix(&self, input: usize, out: usize, scale: f64) -> (Vec<f64>, Vec<bool>) {
         let (n_in, n_out) = (input as f64, out as f64);
         let mut m = vec![0.0f64; out * input];
         let mut outside = vec![false; out];
@@ -117,7 +117,7 @@ impl Resize {
                 m[x * input + i.clamp(0, input as i64 - 1) as usize] += c;
             }
         }
-        (m.into_iter().map(|v| v as f32).collect(), outside)
+        (m, outside)
     }
 
     fn coefficients(&self, r: f64, (scale, antialias): (f64, bool)) -> Vec<f64> {
@@ -180,7 +180,7 @@ impl Tensor {
     /// Resamples `axis` to `size` positions. `scale` is the one the coordinates use, by default
     /// `size / len`; ONNX passes its own when it gives scales instead of sizes.
     pub fn resize(&self, axis: isize, size: usize, scale: Option<f32>, r: &Resize) -> Tensor {
-        if self.dtype() != DType::F32 {
+        if self.dtype() != self.float_lane() {
             return self.as_float(|x| x.resize(axis, size, scale, r));
         }
         let d = self.axis(axis);
@@ -189,7 +189,7 @@ impl Tensor {
         let (m, outside) = r.matrix(input, size, scale);
         let last = self.rank() - 1;
         let x = if d == last { self.clone() } else { self.transpose(d as isize, -1) };
-        let m = Tensor::from_vec(m, &[size, input], self.device());
+        let m = self.constants(&m, &[size, input]);
         let mut y = x.matmul_t(&m);
         if outside.contains(&true) {
             let mask = Tensor::from_i32(outside.iter().map(|&o| o as i32).collect(), &[size], self.device());

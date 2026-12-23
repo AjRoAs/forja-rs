@@ -48,14 +48,6 @@ impl Tensor {
         let buf = cpu.0.upload(words);
         Tensor::typed_leaf(&cpu, buf, self.0.shape.clone(), self.dtype(), false)
     }
-    /// The values as `f64`, which holds every `f32` and `i32`.
-    pub(super) fn to_vec_f64(&self) -> Vec<f64> {
-        if self.dtype().lane() == DType::I32 {
-            self.to_vec_i32().into_iter().map(f64::from).collect()
-        } else {
-            self.to_vec().into_iter().map(f64::from).collect()
-        }
-    }
 
     /// Whether [`Tensor::backward`] goes through this tensor.
     pub fn is_tracked(&self) -> bool {
@@ -266,18 +258,16 @@ impl fmt::Display for Tensor {
         let text: Vec<String> = if self.dtype() == DType::Bool {
             let values = self.to_vec_i32();
             at.iter().map(|&p| (values[p] != 0).to_string()).collect()
-        } else if self.dtype().lane() == DType::I32 {
-            let values = self.to_vec_i32();
+        } else if matches!(self.dtype(), DType::U32 | DType::U64) {
+            let values = self.unsigned();
             at.iter().map(|&p| values[p].to_string()).collect()
+        } else if self.is_integer() {
+            let values = self.to_vec_i64();
+            at.iter().map(|&p| values[p].to_string()).collect()
+        } else if self.dtype() == DType::F64 {
+            floats(&self.to_vec_f64(), &at, precision)
         } else {
-            let values = self.to_vec();
-            let one = |&p: &usize| {
-                precision.map_or_else(
-                    || format!("{:?}", values[p]),
-                    |d| format!("{:.d$}", values[p]),
-                )
-            };
-            at.iter().map(one).collect()
+            floats(&self.to_vec(), &at, precision)
         };
         let width = text.iter().map(String::len).max().unwrap_or(0);
         nested(
@@ -289,6 +279,19 @@ impl fmt::Display for Tensor {
         )?;
         write!(f, "\n{self:?}")
     }
+}
+
+/// The text of the values at `at`.
+fn floats<T: fmt::Debug + fmt::Display>(
+    values: &[T],
+    at: &[usize],
+    precision: Option<usize>,
+) -> Vec<String> {
+    let one = |&p: &usize| match precision {
+        Some(d) => format!("{:.d$}", values[p]),
+        None => format!("{:?}", values[p]),
+    };
+    at.iter().map(one).collect()
 }
 
 /// Writes one axis from `text`, which has the values shown in order.

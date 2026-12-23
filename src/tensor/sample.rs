@@ -29,7 +29,8 @@ pub enum GridPadding {
     Reflection,
 }
 
-/// Options of [`Tensor::roi_align`], as torchvision's `roi_align` and ONNX `RoiAlign`.
+/// Options of [`Tensor::roi_align`], as torchvision's `roi_align` and ONNX `RoiAlign`. The weights
+/// of the samples are computed in `f32` for every type.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoiAlign {
     /// `(height, width)` of every output.
@@ -88,8 +89,8 @@ fn taps(
     mode: GridMode,
     fix: &dyn Fn(i64, usize) -> Option<usize>,
 ) -> Taps {
-    let values = pos.detach().to_vec();
-    let base: Vec<f32> = values
+    let values = pos.to_vec_f64();
+    let base: Vec<f64> = values
         .iter()
         .map(|&v| match mode {
             GridMode::Nearest => v.round_ties_even(),
@@ -113,11 +114,11 @@ fn taps(
             weight: vec![None],
         };
     }
-    let finite: Vec<f32> = base
+    let finite: Vec<f64> = base
         .iter()
         .map(|&b| if b.is_finite() { b } else { 0.0 })
         .collect();
-    let t = pos - &Tensor::from_vec(finite, pos.shape(), pos.device());
+    let t = pos - &pos.constants(&finite, pos.shape());
     if mode == GridMode::Linear {
         let w0 = &(&t * -1.0) + 1.0;
         return Taps {
@@ -179,7 +180,7 @@ fn gather_taps(x: &Tensor, axes: &[Taps], size: &[usize]) -> Tensor {
             .reshape(&[combos, points, 1])
             .keep(&keep)
     } else {
-        keep.to_dtype(DType::F32)
+        keep.to_dtype(x.dtype())
     };
     let rows_of_x = x.permute(&[0, 2, 1]).reshape(&[n * l, c]);
     let picked = rows_of_x.select(&rows).reshape(&[combos, points, c]);
@@ -211,7 +212,7 @@ fn reflect(pos: &Tensor, size: usize, align_corners: bool) -> Tensor {
         return pos * 0.0;
     }
     let a = (pos - min).abs();
-    let flips = (&a.detach() * (1.0 / span)).floor();
+    let flips = (&a.detach() / span).floor();
     let extra = &a - &(&flips * span);
     let even = (&(&flips * 0.5).floor() * 2.0).eq(&flips);
     let back = &(&(&extra * -1.0) + span) + min;
@@ -266,7 +267,8 @@ impl Tensor {
         let size = self.shape()[2..].to_vec();
         let out = grid.shape()[1..=r].to_vec();
         let p: usize = out.iter().product();
-        let g = grid.to_dtype(DType::F32).reshape(&[n * p, r]);
+        let lane = self.float_lane_with(grid);
+        let g = grid.to_dtype(lane).reshape(&[n * p, r]);
         let axes: Vec<Taps> = (0..r)
             .map(|d| {
                 let s = size[d] as f32;
@@ -291,7 +293,7 @@ impl Tensor {
             })
             .collect();
         let l: usize = size.iter().product();
-        let y = gather_taps(&self.to_dtype(DType::F32).reshape(&[n, c, l]), &axes, &size);
+        let y = gather_taps(&self.to_dtype(lane).reshape(&[n, c, l]), &axes, &size);
         let y = y.reshape(&[&[n, c][..], &out].concat());
         if self.dtype().is_float() {
             y.to_dtype(self.dtype())
@@ -311,7 +313,7 @@ impl Tensor {
             theta.shape()
         );
         let spatial = &size[2..];
-        let line = |s: usize| -> Vec<f32> {
+        let line = |s: usize| -> Vec<f64> {
             if s <= 1 {
                 return vec![0.0; s];
             }
@@ -321,10 +323,10 @@ impl Tensor {
                 (s - 1) as f64 / s as f64
             };
             (0..s)
-                .map(|i| ((-1.0 + 2.0 * i as f64 / (s - 1) as f64) * scale) as f32)
+                .map(|i| (-1.0 + 2.0 * i as f64 / (s - 1) as f64) * scale)
                 .collect()
         };
-        let lines: Vec<Vec<f32>> = spatial.iter().map(|&s| line(s)).collect();
+        let lines: Vec<Vec<f64>> = spatial.iter().map(|&s| line(s)).collect();
         let st = strides(spatial);
         let p: usize = spatial.iter().product();
         let mut base = Vec::with_capacity(p * (r + 1));
@@ -333,8 +335,8 @@ impl Tensor {
             base.extend((0..r).map(|k| lines[r - 1 - k][i / st[r - 1 - k] % spatial[r - 1 - k]]));
             base.push(1.0);
         }
-        let base = Tensor::from_vec(base, &[p, r + 1], theta.device());
-        let grid = base.matmul(&theta.to_dtype(DType::F32).transpose(-1, -2));
+        let base = theta.constants(&base, &[p, r + 1]);
+        let grid = base.matmul(&theta.to_float().transpose(-1, -2));
         let grid = grid.reshape(&[&[size[0]][..], spatial, &[r]].concat());
         if theta.dtype().is_float() {
             grid.to_dtype(theta.dtype())
@@ -391,7 +393,7 @@ impl Tensor {
             offset.shape(),
             mask.map(|m| m.shape())
         );
-        let dev = self.device();
+        let (dev, lane) = (self.device(), self.float_lane_with(weight));
         // Where every tap of every window starts: [k, oh] rows and [k, ow] columns.
         let base_y: Vec<f32> = (0..k * oh)
             .map(|i| {
@@ -405,7 +407,7 @@ impl Tensor {
             .collect();
         let base_y = Tensor::from_vec(base_y, &[1, 1, k, oh, 1], dev);
         let base_x = Tensor::from_vec(base_x, &[1, 1, k, 1, ow], dev);
-        let off = offset.to_dtype(DType::F32).reshape(&[n, og, k, 2, oh, ow]);
+        let off = offset.to_dtype(lane).reshape(&[n, og, k, 2, oh, ow]);
         let part = |i: usize| off.narrow(3, i, 1).reshape(&[n, og, k, oh, ow]);
         let points = n * og * k * oh * ow;
         let ys = (&part(0) + &base_y).reshape(&[points]);
@@ -415,14 +417,14 @@ impl Tensor {
             taps(&xs, w, GridMode::Linear, &inside),
         ];
         let cg = c / og;
-        let x = self.to_dtype(DType::F32).reshape(&[n * og, cg, h * w]);
+        let x = self.to_dtype(lane).reshape(&[n * og, cg, h * w]);
         let mut cols = gather_taps(&x, &axes, &[h, w]).reshape(&[n, og, cg, k, oh * ow]);
         if let Some(m) = mask {
-            cols = &cols * &m.to_dtype(DType::F32).reshape(&[n, og, 1, k, oh * ow]);
+            cols = &cols * &m.to_dtype(lane).reshape(&[n, og, 1, k, oh * ow]);
         }
         let cols = cols.reshape(&[n, groups, c / groups * k, oh * ow]);
         let wg = weight
-            .to_dtype(DType::F32)
+            .to_dtype(lane)
             .reshape(&[groups, out / groups, c / groups * k]);
         let y = wg.matmul(&cols).reshape(&[n, out, oh, ow]);
         if self.dtype().is_float() {
@@ -511,7 +513,7 @@ impl Tensor {
         }
         let dev = self.device();
         let x = self
-            .to_dtype(DType::F32)
+            .to_float()
             .permute(&[0, 2, 3, 1])
             .reshape(&[self.len() / c.max(1), c]);
         let picked = x.select(&rows).reshape(&[bins, width, c]);

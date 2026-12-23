@@ -316,9 +316,29 @@ MX, NVFP4, bitsandbytes, GPTQ y AWQ no son un `DType`: guardan códigos, escalas
 
 ## Tipos elementales
 
-CPU, Vulkan, CUDA, HIP y OpenCL convierten los 22 tipos elementales. Los de 2 y 4 bits empiezan por los bits bajos de cada byte. `to_dtype` sigue `ml_dtypes`; `to_dtype_saturated` limita el rango de float8 y float4 como `Cast` de ONNX. `F64`, `I64` y `U64` ocupan dos palabras, pero no amplían la precisión de las operaciones.
+CPU, Vulkan, CUDA, HIP y OpenCL convierten los 22 tipos elementales. Los de 2 y 4 bits empiezan por los bits bajos de cada byte. `to_dtype` sigue `ml_dtypes`; `to_dtype_saturated` limita el rango de float8 y float4 como `Cast` de ONNX. `F64`, `I64` y `U64` ocupan dos palabras.
 
 PyTorch 2.16 en CPU satura E4M3FN y usa `0x7f` para NaN positivo en E5M2, mientras que `ml_dtypes` 0.7 usa `0x7e`. Al decodificar NaN también difieren los bits de carga útil. Se usa la representación de `ml_dtypes`; en la conversión saturada OpenCL puede cambiar el signo de NaN.
+
+## Calcular en 64 bits
+
+`Device::computes(DType::F64)` dice si un dispositivo calcula en 64 bits. La CPU y las NPU, que hacen en la CPU todo menos los productos grandes en `f32`, calculan en `F64`, `I64` y `U64`. Las GPU no: redondean a `F32` o saturan a `I32`.
+
+| | CPU y NPU | GPU |
+|---|---|---|
+| `f64 + f64` | `F64`, calculado en `f64` | `F64`, calculado en `f32` |
+| `f64 + f32` | `F64`, como PyTorch | `F32` |
+| `i64 + i64`, `u64 + u64` | `I64`, `U64`; dan la vuelta al desbordar | `I32`, saturado |
+| `u64 + i64` | `I64` | `I32` |
+| `i64` a `I32` | satura | satura |
+| `i64` a `I8`, `U8`, `I16`, `U16`, `U32` | da la vuelta | satura en `I32` y luego da la vuelta |
+
+- **Comprobado** en `tests/wide.rs`: los casos de PyTorch de los demás tests repetidos en `float64`, con gradientes, a 1e-12; 17 funciones a 4e-15 relativo en todo su rango; enteros bit a bit con PyTorch y NumPy; y 20 pasos de entrenamiento a 1e-13.
+- **Números:** los operadores toman `f32`, así que `x * 0.1` multiplica por el `f32` más cercano a 0,1. Con tensores `F64` usa `x.mul_f64(0.1)` y `x.add_f64(0.1)`. `x / 3.0`, las comparaciones, `pow`, `maximum`, `clamp` y `masked_fill` conservan todas las cifras.
+- **Leer y crear:** `Tensor::from_f64`, `from_i64`, `to_vec_f64`, `to_vec_i64` e `item_f64`. `to_vec` sigue dando `f32`.
+- **Entrenar:** los parámetros `F64` y el estado del optimizador se calculan en `f64`; el ritmo de aprendizaje y los demás coeficientes son `f32`.
+- **Implementación:** `src/backend/cpu_wide.rs`, sin tocar los kernels de GPU. Un backend nuevo cuyos tensores estén en memoria del host lo activa con `Backend::computes_64`.
+- **Sigue en 32 bits:** los pesos de `roi_align`, las ventanas como `hann_window`, las tablas de `nn::Rope` y los productos de matrices de enteros, que dan `F32`.
 
 ## Formatos de rejilla
 

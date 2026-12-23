@@ -18,6 +18,8 @@ npu = ["dep:libloading", "dep:libc", "dep:nxrt-qnn-sys", "dep:objc2", "dep:objc2
 [dependencies]
 bytemuck = { version = "1.25", features = ["extern_crate_alloc"] }
 gemm = "0.19"
+# Already a dependency of gemm; for the error function in `f64`.
+libm = "0.2"
 half = { version = "2.7", features = ["bytemuck"] }
 libloading = { version = "0.9", optional = true }
 nxrt-qnn-sys = { version = "=0.1.0-dev.8", optional = true }

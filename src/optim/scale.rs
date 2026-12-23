@@ -73,7 +73,7 @@ impl<O: Optimizer> LossScaler<O> {
     }
     fn unscaled(&self, grads: &Grads) -> Grads {
         let inv = 1.0 / self.scale;
-        grads.map(|g| &g.to_dtype(DType::F32) * inv)
+        grads.map(|g| &g.to_float() * inv)
     }
     /// Whether the last step was skipped because its gradients overflowed.
     pub fn skipped(&self) -> bool {

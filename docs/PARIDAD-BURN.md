@@ -37,7 +37,7 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [feature](#feature) | 18 | 2 | 22 | 0 | 6 | 48 |
 | [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
 | **Elementos** | 680 | 115 | 373 | 226 | 532 | 1926 |
-| **Con métodos, campos y variantes** | 2900 | 804 | 2108 | 365 | 2394 | 8571 |
+| **Con métodos, campos y variantes** | 2900 | 801 | 2111 | 365 | 2394 | 8571 |
 
 - **Igual:** forja lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja hace lo mismo con otro nombre.
@@ -64,7 +64,6 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | `t_4edf298c` | Ejecución remota y enrutado | 5 | 41 | 1 |
 | `t_88cfe822` | Control del dispositivo, errores y perfilado | 24 | 115 | 35 |
 | `t_ab765b00` | no_std y dispositivos embebidos | 1 | 1 | 0 |
-| `t_c0e0fbd0` | Calcular en 64 bits en CPU | 1 | 0 | 3 |
 
 Los de una tarjeta: `python scripts/burn_parity.py --card ID`.
 
@@ -230,10 +229,10 @@ Tipos básicos que Burn reexporta.
 | falta | `ExecutionError` | recuperarse de un fallo de la GPU, como quedarse sin memoria | `t_88cfe822` |
 | falta | `DeviceSettings` | tipo por defecto del dispositivo | `t_88cfe822` |
 | falta | `DistributedConfig`, `ReduceOperation`, `ReshardingTally`, `Sharding`, `Shards` | tensores repartidos | `t_bac63bb1` |
-| a medias | `DType::{F64, I64, U64}` | `DType::F64`, `DType::I64` y `DType::U64` se guardan enteros; falta calcular en 64 bits | `t_c0e0fbd0` |
 | a medias | `AttentionModuleOptions`, `CausalAlignment` | `nn::attention` admite `causal` y `scale`; faltan `softcap`, `sliding_window` y la alineación `TopLeft` | `t_5994ee74` |
 | a medias | `BlockLayout`, `Calibration`, `QParamTensor`, `QParams`, `QuantAcc`, `QuantConfig`, `QuantPropagation`, `BlockExtent`, `BlockScale`, `BlockSize`, `QuantScheme`, `QuantStore`, `QuantValue`, `ScaleDtype` | `BlockFormat` y los `DType` de GGUF cubren pesos de 2 a 8 bits, NVFP4 y MX; falta un esquema con bloques de cualquier forma, a lo largo de cualquier eje, que valga también para activaciones | `t_d980e06e` |
-| equivalente | `TensorData` | `Vec<f32>`, `Vec<i32>` o bytes con `Tensor::from_vec`, `Tensor::to_vec`, `Tensor::from_bytes` |  |
+| equivalente | `DType::{F64, I64, U64}` | `DType::F64`, `DType::I64` y `DType::U64`; las operaciones calculan en ellos en CPU y NPU, y en 32 bits en GPU: ver `Device::computes` |  |
+| equivalente | `TensorData` | vectores de 32 o 64 bits, o bytes, con `Tensor::from_vec`, `Tensor::from_f64`, `Tensor::to_vec`, `Tensor::to_vec_f64`, `Tensor::from_bytes` |  |
 | equivalente | `Tolerance`, `TensorData::{assert_approx_eq, assert_eq, assert_within_range, assert_within_range_inclusive, check_approx_eq, check_eq}` | `Tolerance`, `Tensor::check_close`, `Tensor::assert_close` y `Tensor::assert_within` |  |
 | equivalente | `Distribution`, `DistributionSampler`, `DistributionSamplerKind` | `Tensor::uniform`, `Tensor::randn`, `Tensor::normal` y `Tensor::bernoulli` |  |
 | equivalente | `RandomKey` | `Rng`, que se guarda con `Rng::state` |  |

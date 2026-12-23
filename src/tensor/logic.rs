@@ -3,7 +3,8 @@
 use super::*;
 
 /// The right side of a comparison or of an operation on two tensors: a tensor or a number. A
-/// number takes the type of the left side, except that a fraction next to integers stays `F32`.
+/// number takes the type of the left side, except that a fraction next to integers stays `F32`,
+/// and an `i64` that does not fit in an `i32` is an `I64`.
 pub trait Operand {
     fn operand(self, lhs: &Tensor) -> Tensor;
 }
@@ -33,10 +34,32 @@ impl Operand for f32 {
 }
 impl Operand for i32 {
     fn operand(self, lhs: &Tensor) -> Tensor {
-        if lhs.dtype().lane() == DType::I32 {
+        if lhs.is_integer() {
             Tensor::from_i32(vec![self], &[], lhs.device())
         } else {
+            f64::from(self).operand(lhs)
+        }
+    }
+}
+impl Operand for f64 {
+    fn operand(self, lhs: &Tensor) -> Tensor {
+        if lhs.is_integer() && self.fract() == 0.0 && self.abs() < 2f64.powi(63) {
+            (self as i64).operand(lhs)
+        } else if lhs.float_lane() == DType::F64 {
+            Tensor::from_f64(vec![self], &[], lhs.device())
+        } else {
             (self as f32).operand(lhs)
+        }
+    }
+}
+impl Operand for i64 {
+    fn operand(self, lhs: &Tensor) -> Tensor {
+        if !lhs.is_integer() {
+            return (self as f64).operand(lhs);
+        }
+        match i32::try_from(self) {
+            Ok(small) => small.operand(lhs),
+            Err(_) => Tensor::from_i64(vec![self], &[], lhs.device()),
         }
     }
 }
@@ -55,16 +78,12 @@ impl Tensor {
         )
     }
 
-    /// `& | ^ << >>`. The first three keep the type when both sides share it; other results are
-    /// `I32`, as in arithmetic. `U32` works on all of its 32 bits, and its right shift brings in
+    /// `& | ^ << >>`. The first three keep the type when both sides share it; other results have
+    /// the type of arithmetic. `U32` works on all of its 32 bits, and its right shift brings in
     /// zeros.
     fn bitwise(&self, rhs: &Tensor, op: Binary) -> Tensor {
         for t in [self, rhs] {
-            assert!(
-                t.dtype().lane() == DType::I32,
-                "{op:?} needs integers, got {:?}",
-                t.dtype()
-            );
+            assert!(t.is_integer(), "{op:?} needs integers, got {:?}", t.dtype());
         }
         let shift = matches!(op, Binary::Shl | Binary::Shr);
         let (ty, same) = (self.dtype(), self.dtype() == rhs.dtype());
@@ -77,15 +96,12 @@ impl Tensor {
             }
         };
         let raw = ty == DType::U32 && (same || shift);
-        let (a, b) = if raw {
-            (whole(self), whole(rhs))
-        } else {
-            (self.to_dtype(DType::I32), rhs.to_dtype(DType::I32))
-        };
-        let y = a.binary(&b, op, |_, _, _, _| [None, None]);
         if !raw {
+            let y = self.binary(rhs, op, |_, _, _, _| [None, None]);
             return if same && !shift { y.to_dtype(ty) } else { y };
         }
+        let (a, b) = (whole(self), whole(rhs));
+        let y = a.binary(&b, op, |_, _, _, _| [None, None]);
         if op != Binary::Shr {
             return y.reinterpret(DType::U32);
         }
@@ -143,23 +159,31 @@ impl Tensor {
         &self.detach().to_dtype(DType::F32).reinterpret(DType::I32) & i32::MAX
     }
     pub fn is_nan(&self) -> Tensor {
+        if self.float_lane() == DType::F64 {
+            return self.ne(self);
+        }
         self.magnitude_bits().gt(f32::INFINITY.to_bits() as i32)
     }
     /// True for both infinities.
     pub fn is_inf(&self) -> Tensor {
+        if self.float_lane() == DType::F64 {
+            return self.detach().abs().eq(f64::INFINITY);
+        }
         self.magnitude_bits().eq(f32::INFINITY.to_bits() as i32)
     }
     /// Neither infinite nor NaN.
     pub fn is_finite(&self) -> Tensor {
+        if self.float_lane() == DType::F64 {
+            return self.detach().abs().lt(f64::INFINITY);
+        }
         self.magnitude_bits().lt(f32::INFINITY.to_bits() as i32)
     }
     /// Where `|self - rhs| <= atol + rtol * |rhs|`, as `torch.isclose`. Equal infinities are close,
     /// and NaN is close to nothing.
     pub fn is_close(&self, rhs: impl Operand, rtol: f32, atol: f32) -> Tensor {
-        let (a, b) = (
-            self.detach().to_dtype(DType::F32),
-            rhs.operand(self).detach().to_dtype(DType::F32),
-        );
+        let rhs = rhs.operand(self);
+        let lane = self.float_lane_with(&rhs);
+        let (a, b) = (self.detach().to_dtype(lane), rhs.detach().to_dtype(lane));
         let near = (&a - &b).abs().le(&(&(&b.abs() * rtol) + atol));
         &a.eq(&b) | &(&near & &b.is_finite())
     }

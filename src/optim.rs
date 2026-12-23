@@ -1,7 +1,8 @@
 //! Optimizers, gradient clipping and learning rate schedules.
 //!
 //! `step` takes the gradients returned by [`crate::Tensor::backward`]. Optimizers compute in
-//! `F32`, whatever the type of the parameters. Their state, read with [`Optimizer::state`], uses
+//! `F32`, whatever the type of the parameters, except that `F64` ones stay in it where the device
+//! [computes in it](crate::Device::computes); rates and coefficients are always `f32`. Their state, read with [`Optimizer::state`], uses
 //! PyTorch's names, and [`crate::io::save_checkpoint`] stores it with the model, so an
 //! interrupted run continues with the same weights.
 //!
@@ -55,15 +56,18 @@ trait Rule {
     fn names(&self) -> &'static [&'static str] {
         &[]
     }
-    /// The new weight from weight `p` and gradient `g`, both `F32`. `t` counts this parameter's
+    /// The new weight from weight `p` and gradient `g`, both `F32` or both
+    /// `F64`. `t` counts this parameter's
     /// steps, this one included. `bufs` is empty on the first step.
     fn update(&self, p: &Tensor, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>);
 }
 
 /// The parameters of an optimizer with what it keeps for each, and how it keeps it.
+#[derive(Default)]
 struct Slots {
     params: Vec<Slot>,
-    state_dtype: DType,
+    /// `None` is the type the optimizer computes in.
+    state_dtype: Option<DType>,
     master: bool,
 }
 
@@ -74,16 +78,6 @@ struct Slot {
     bufs: Vec<Tensor>,
     /// The `F32` weight, when the parameter is narrower and master weights are on.
     master: Option<Tensor>,
-}
-
-impl Default for Slots {
-    fn default() -> Slots {
-        Slots {
-            params: Vec::new(),
-            state_dtype: DType::F32,
-            master: false,
-        }
-    }
 }
 
 impl Slots {
@@ -106,20 +100,22 @@ impl Slots {
             for s in &mut self.params {
                 let p = s.param.get();
                 let Some(g) = grads.get(&p) else { continue };
-                let g = g.to_dtype(DType::F32);
+                let lane = p.float_lane();
+                let g = g.to_dtype(lane);
                 let w = match &s.master {
                     Some(m) => m.clone(),
-                    None => p.to_dtype(DType::F32),
+                    None => p.to_dtype(lane),
                 };
                 let fresh = s.bufs.len() != rule.buffers(p.shape()).len();
                 let bufs: Vec<Tensor> = match fresh {
                     true => Vec::new(),
-                    false => s.bufs.iter().map(|b| b.to_dtype(DType::F32)).collect(),
+                    false => s.bufs.iter().map(|b| b.to_dtype(lane)).collect(),
                 };
                 s.step += 1;
                 let (w, bufs) = rule.update(&w, &g, s.step, &bufs);
-                s.bufs = bufs.iter().map(|b| b.to_dtype(self.state_dtype)).collect();
-                s.master = (self.master && p.dtype() != DType::F32).then(|| w.clone());
+                let kept = self.state_dtype.unwrap_or(lane);
+                s.bufs = bufs.iter().map(|b| b.to_dtype(kept)).collect();
+                s.master = (self.master && p.dtype() != lane).then(|| w.clone());
                 s.param.set(&w);
             }
         })
@@ -147,7 +143,8 @@ impl Slots {
         let mut found = Vec::with_capacity(self.params.len());
         for s in &self.params {
             let (name, p) = (&s.name, s.param.get());
-            let master = self.master && p.dtype() != DType::F32;
+            let lane = p.float_lane();
+            let master = self.master && p.dtype() != lane;
             let mut want = rule.buffers(p.shape());
             if master {
                 want.push(("master", p.shape().to_vec()));
@@ -180,8 +177,9 @@ impl Slots {
             }
             let device = p.device();
             let mut bufs: Vec<Tensor> = bufs.iter().map(|t| t.to_device(device)).collect();
-            let master = master.then(|| bufs.pop().unwrap().to_dtype(DType::F32));
-            let bufs = bufs.iter().map(|t| t.to_dtype(self.state_dtype)).collect();
+            let master = master.then(|| bufs.pop().unwrap().to_dtype(lane));
+            let kept = self.state_dtype.unwrap_or(lane);
+            let bufs = bufs.iter().map(|t| t.to_dtype(kept)).collect();
             found.push(Some((step, bufs, master)));
         }
         if let Some(k) = state.keys().find(|k| !known.contains(*k)) {
@@ -217,7 +215,7 @@ macro_rules! per_parameter {
                     dtype.is_float() || dtype.is_small_float(),
                     "optimizer state in {dtype:?}: only float types"
                 );
-                self.slots.state_dtype = dtype;
+                self.slots.state_dtype = Some(dtype);
                 self
             }
         }
@@ -457,7 +455,7 @@ pub fn clip_grad_norm(params: &[(String, Param)], grads: &mut Grads, max_norm: f
     let leaves: Vec<Tensor> = params.iter().map(|(_, p)| p.get()).collect();
     let total = no_grad(|| {
         let squares = leaves.iter().filter_map(|p| grads.get(p));
-        let squares = squares.map(|g| g.to_dtype(DType::F32).square().sum().item() as f64);
+        let squares = squares.map(|g| g.to_float().square().sum().item_f64());
         squares.sum::<f64>().sqrt() as f32
     });
     let coef = max_norm / (total + 1e-6);
@@ -465,7 +463,7 @@ pub fn clip_grad_norm(params: &[(String, Param)], grads: &mut Grads, max_norm: f
         no_grad(|| {
             for p in &leaves {
                 if let Some(g) = grads.get(p) {
-                    let scaled = (&g.to_dtype(DType::F32) * coef).to_dtype(g.dtype());
+                    let scaled = (&g.to_float() * coef).to_dtype(g.dtype());
                     grads.insert(p, scaled);
                 }
             }
@@ -482,7 +480,7 @@ pub fn clip_grad_norm_each(params: &[(String, Param)], grads: &mut Grads, max_no
         for (_, p) in params {
             let p = p.get();
             let Some(g) = grads.get(&p) else { continue };
-            let wide = g.to_dtype(DType::F32);
+            let wide = g.to_float();
             let norm = wide.square().sum().sqrt();
             let coef = (&Tensor::full(max_norm, &[], g.device()) / &(norm + 1e-6))
                 .minimum(&Tensor::ones(&[], g.device()));

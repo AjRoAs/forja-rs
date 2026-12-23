@@ -13,7 +13,7 @@ impl Tensor {
     /// ONNX `DFT`. `length` zero-pads or cuts the signal first. `onesided` keeps the first
     /// `n / 2 + 1` frequencies, which are all there is for a real signal. `inverse` divides by `n`.
     pub fn dft(&self, axis: isize, length: Option<usize>, inverse: bool, onesided: bool) -> Tensor {
-        if self.dtype() != DType::F32 {
+        if self.dtype() != self.float_lane() {
             return self.as_float(|x| x.dft(axis, length, inverse, onesided));
         }
         let r = self.rank();
@@ -35,7 +35,7 @@ impl Tensor {
             // The first `n / 2 + 1` frequencies of a real signal, which the others mirror: the
             // result is that real signal, as `irfft`.
             let n = length.unwrap_or(2 * (have - 1));
-            let (cos, sin) = irfft_matrices(n, have, self.device());
+            let (cos, sin) = irfft_matrices(n, have, self);
             let re = x.narrow(0, 0, 1).matmul_t(&cos);
             let y = if parts == 2 { &re + &x.narrow(0, 1, 1).matmul_t(&sin) } else { re };
             return y.permute(&inverse_axes);
@@ -49,7 +49,7 @@ impl Tensor {
             x = x.pad(&pads);
         }
         let bins = if onesided { n / 2 + 1 } else { n };
-        let (cos, sin) = dft_matrices(n, bins, inverse, self.device());
+        let (cos, sin) = dft_matrices(n, bins, inverse, self);
         let re = x.narrow(0, 0, 1);
         let (yr, yi) = if parts == 2 {
             let im = x.narrow(0, 1, 1);
@@ -69,17 +69,17 @@ impl Tensor {
             panic!("stft needs [batch, len], got {:?}", self.shape())
         };
         assert!(frame <= len, "frame of {frame} on {len} samples");
-        if self.dtype() != DType::F32 {
+        if self.dtype() != self.float_lane() {
             return self.as_float(|x| x.stft(frame, step, window, onesided));
         }
         let count = (len - frame) / step + 1;
         let frames = self.reshape(&[batch, 1, len]).windows_nd(&[frame], &[step], &[1]);
         // One product with `[real; imaginary]` rows that already carry the window.
         let bins = if onesided { frame / 2 + 1 } else { frame };
-        let (cos, sin) = dft_matrices(frame, bins, false, self.device());
+        let (cos, sin) = dft_matrices(frame, bins, false, self);
         let mut basis = Tensor::cat(&[&cos, &sin.neg()], 0);
         if let Some(w) = window {
-            basis = &basis * &w.to_dtype(DType::F32);
+            basis = &basis * &w.to_dtype(basis.dtype());
         }
         let y = frames.reshape(&[batch * count, frame]).matmul_t(&basis);
         y.reshape(&[batch, count, 2, bins]).permute(&[0, 1, 3, 2])
@@ -113,16 +113,16 @@ impl Tensor {
 
 /// `[n, bins]` matrices of the inverse of a one-sided spectrum: every frequency but 0 and `n / 2`
 /// stands for itself and its mirror, so it counts twice; imaginary parts enter with `-sin`.
-fn irfft_matrices(n: usize, bins: usize, device: &Device) -> (Tensor, Tensor) {
+fn irfft_matrices(n: usize, bins: usize, x: &Tensor) -> (Tensor, Tensor) {
     let m = cached((true, n, bins, false), || irfft_values(n, bins));
-    (Tensor::from_vec(m.0.clone(), &[n, bins], device), Tensor::from_vec(m.1.clone(), &[n, bins], device))
+    (x.constants(&m.0, &[n, bins]), x.constants(&m.1, &[n, bins]))
 }
 
-type Pair = Arc<(Vec<f32>, Vec<f32>)>;
+type Pair = Arc<(Vec<f64>, Vec<f64>)>;
 
 /// Matrices already built, by (irfft, n, bins, inverse): their sines and cosines in `f64` cost
 /// more than the product that uses them.
-fn cached(key: (bool, usize, usize, bool), build: impl FnOnce() -> (Vec<f32>, Vec<f32>)) -> Pair {
+fn cached(key: (bool, usize, usize, bool), build: impl FnOnce() -> (Vec<f64>, Vec<f64>)) -> Pair {
     static CACHE: std::sync::Mutex<BTreeMap<(bool, usize, usize, bool), Pair>> = std::sync::Mutex::new(BTreeMap::new());
     if let Some(m) = CACHE.lock().unwrap().get(&key) {
         return m.clone();
@@ -137,7 +137,7 @@ fn cached(key: (bool, usize, usize, bool), build: impl FnOnce() -> (Vec<f32>, Ve
     m
 }
 
-fn irfft_values(n: usize, bins: usize) -> (Vec<f32>, Vec<f32>) {
+fn irfft_values(n: usize, bins: usize) -> (Vec<f64>, Vec<f64>) {
     let mut cos = Vec::with_capacity(n * bins);
     let mut sin = Vec::with_capacity(n * bins);
     for j in 0..n {
@@ -150,8 +150,8 @@ fn irfft_values(n: usize, bins: usize) -> (Vec<f32>, Vec<f32>) {
                 _ => 0.0,
             } / n as f64;
             let t = TAU * ((k * j) % n) as f64 / n as f64;
-            cos.push((t.cos() * w) as f32);
-            sin.push((-t.sin() * w) as f32);
+            cos.push(t.cos() * w);
+            sin.push(-t.sin() * w);
         }
     }
     (cos, sin)
@@ -159,12 +159,12 @@ fn irfft_values(n: usize, bins: usize) -> (Vec<f32>, Vec<f32>) {
 
 /// `[bins, n]` cosines and sines of `2 pi k j / n`, divided by `n` for the inverse, whose sines
 /// change sign.
-fn dft_matrices(n: usize, bins: usize, inverse: bool, device: &Device) -> (Tensor, Tensor) {
+fn dft_matrices(n: usize, bins: usize, inverse: bool, x: &Tensor) -> (Tensor, Tensor) {
     let m = cached((false, n, bins, inverse), || dft_values(n, bins, inverse));
-    (Tensor::from_vec(m.0.clone(), &[bins, n], device), Tensor::from_vec(m.1.clone(), &[bins, n], device))
+    (x.constants(&m.0, &[bins, n]), x.constants(&m.1, &[bins, n]))
 }
 
-fn dft_values(n: usize, bins: usize, inverse: bool) -> (Vec<f32>, Vec<f32>) {
+fn dft_values(n: usize, bins: usize, inverse: bool) -> (Vec<f64>, Vec<f64>) {
     let mut cos = Vec::with_capacity(bins * n);
     let mut sin = Vec::with_capacity(bins * n);
     let scale = if inverse { 1.0 / n as f64 } else { 1.0 };
@@ -172,8 +172,8 @@ fn dft_values(n: usize, bins: usize, inverse: bool) -> (Vec<f32>, Vec<f32>) {
         for j in 0..n {
             // Reduced first, so that large products keep their precision.
             let t = TAU * ((k * j) % n) as f64 / n as f64;
-            cos.push((t.cos() * scale) as f32);
-            sin.push((t.sin() * scale * if inverse { -1.0 } else { 1.0 }) as f32);
+            cos.push(t.cos() * scale);
+            sin.push(t.sin() * scale * if inverse { -1.0 } else { 1.0 });
         }
     }
     (cos, sin)

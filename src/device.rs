@@ -1,5 +1,5 @@
 use crate::backend::{Backend, cpu::Cpu};
-use crate::{Error, Result};
+use crate::{DType, Error, Result};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -319,6 +319,41 @@ impl Device {
 
     pub fn name(&self) -> String {
         self.0.name()
+    }
+
+    /// Whether operations compute in `dtype` itself. `F32` and `I32` everywhere, and `F64`, `I64`
+    /// and `U64` on the CPU and on NPUs, whose operations other than large `F32` products run on
+    /// the CPU. Other types are converted to one of these first.
+    pub fn computes(&self, dtype: DType) -> bool {
+        self.lane(dtype) == dtype
+    }
+    /// The type operations on `dtype` compute in.
+    pub(crate) fn lane(&self, dtype: DType) -> DType {
+        if dtype.bits() == Some(64) && self.0.computes_64() {
+            dtype
+        } else {
+            dtype.lane()
+        }
+    }
+    /// The type an operation returns for an input of this type.
+    pub(crate) fn result(&self, dtype: DType) -> DType {
+        if dtype.is_float() { dtype } else { self.lane(dtype) }
+    }
+    /// The result of an operation on two types: the float type if only one is. Of two floats,
+    /// `F64` where it computes in itself, else `F32`. Of two integers, the one of 64 bits, `I64`
+    /// before `U64`.
+    pub(crate) fn promote(&self, a: DType, b: DType) -> DType {
+        let (a, b) = (self.result(a), self.result(b));
+        let either = |t| a == t || b == t;
+        match (a.is_float(), b.is_float()) {
+            _ if a == b => a,
+            (true, false) => a,
+            (false, true) => b,
+            (true, true) if either(DType::F64) && self.computes(DType::F64) => DType::F64,
+            (true, true) => DType::F32,
+            _ if either(DType::I64) => DType::I64,
+            _ => DType::U64,
+        }
     }
 }
 

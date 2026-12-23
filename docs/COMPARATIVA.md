@@ -35,7 +35,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 |---|---|---|---|
 | Autograd | ✅ | ✅ | ✅ |
 | Segundas derivadas | ❌ | ✅ | ❌ su documentación dice que solo hay de primer orden |
-| Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32` | ✅ | ✅ |
+| Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32`, y en `f64`/`i64`/`u64` en CPU y NPU, no en GPU | ✅ | ✅ |
 | Pesos GPTQ, AWQ, bitsandbytes, NVFP4 y MX | ✅ lee los de Hugging Face; no calibra GPTQ ni AWQ | ✅ con una biblioteca por formato | 🟡 cuantiza en MXFP4 y NVFP4; no lee GPTQ, AWQ ni bitsandbytes |
 | Cuantización | 🟡 pesos en 22 formatos cuantizados de GGUF, solo inferencia; matriz de importancia solo en los IQ de rejilla | ✅ | ✅ |
 | Compilación o fusión de operaciones | 🟡 grafos ONNX: plegado de constantes y de normalizaciones, `MatMul`+`Add` y traspuestas fusionadas; compilados enteros por QNN y OpenVINO | ✅ | ✅ |
@@ -47,7 +47,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Precisión mixta | 🟡 copia maestra en `f32`, estado del optimizador en `bf16`/`f16` y escalado dinámico de la pérdida (`LossScaler`); sin *autocast* (el tipo de cada capa lo fija el modelo) y sin estado cuantizado | ✅ AMP | 🟡 copia maestra y estado en otro tipo, también cuantizado; sin escalado de la pérdida |
 | Recalcular activaciones (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
 | LoRA | ✅ en `Linear`, también sobre pesos cuantizados (QLoRA) | ✅ con PEFT | ✅ LoRA y QLoRA, a todo el modelo o por grupos de parámetros |
-| Importar ONNX | ✅ modelos enteros en cualquier dispositivo, con subgrafos, secuencias y funciones del archivo; todos los operadores que importa Burn. Sin cadenas de texto; los tipos de 64 bits calculan en 32 y el modelo importado no se entrena | ❌ solo exporta | ✅ generando código Rust; el modelo se puede entrenar |
+| Importar ONNX | ✅ modelos enteros en cualquier dispositivo, con subgrafos, secuencias y funciones del archivo; todos los operadores que importa Burn. Sin cadenas de texto; el importador pasa los tipos de 64 bits a 32, también en CPU, y el modelo importado no se entrena | ❌ solo exporta | ✅ generando código Rust; el modelo se puede entrenar |
 | safetensors | ✅ | ✅ con su librería | ✅ |
 | GGUF | ✅ lee y escribe | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |
 | Cargar `.pt` | ✅ zip, *legacy* y TAR, sin ejecutar código; tensores leídos cuando se piden | ✅ | ✅ |
@@ -97,7 +97,7 @@ Los 70 que fallan en CPU:
 - **12 son `LogSoftmax` desarrollado en operaciones sueltas,** en `f32` y `f64`: `1 + 8,5e-18` redondea a 1 incluso en doble precisión. El operador `LogSoftmax` sí pasa.
 - **11 son de `Attention` en `bf16` y `f16`:** forja calcula en `f32` y la referencia redondea en cada paso, así que difieren en el último bit.
 - **9 son de `ImageDecoder`** (JPEG, PNG, WebP...): exige descodificadores que el núcleo no va a llevar.
-- **6 necesitan 64 bits o enteros sin signo de 32:** `BitCast`, `BitShift` y `Pack` con valores que no caben en `i32`, y `Log1p` en `f64` cerca de -1.
+- **6 necesitan 64 bits o enteros sin signo de 32:** `BitCast`, `BitShift` y `Pack` con valores que no caben en `i32`, y `Log1p` en `f64` cerca de -1. En CPU los tensores ya calculan en 64 bits y `Tensor::log1p` da el valor correcto; falta que el importador deje de pasarlos a 32.
 - **4 son de `float8e8m0`,** un tipo que forja no tiene.
 - **2 son `DFT` inversas** que esperan el ruido de redondeo de la referencia (`1,9e-7` donde el valor exacto es 0).
 

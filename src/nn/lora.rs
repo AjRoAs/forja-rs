@@ -2,7 +2,7 @@
 //! weights frozen, even when they are quantized.
 
 use super::{Linear, Param, init};
-use crate::{DType, Rng, Tensor, no_grad};
+use crate::{Rng, Tensor, no_grad};
 
 /// The adapter of a [`Linear`]: it adds `scale * B (A x)` to the layer's output, with `A` of shape
 /// `[rank, input]` and `B` of `[output, rank]`. Names, initialization and scale follow PEFT:
@@ -48,9 +48,9 @@ impl Linear {
     pub fn merge_lora(&mut self) {
         let Some(lora) = self.lora.take() else { return };
         no_grad(|| {
-            let w = self.weight.get().to_dtype(DType::F32);
+            let w = self.weight.get().to_float();
             let delta = lora.b.get().matmul(&lora.a.get()) * lora.scale;
-            self.weight.set(&(&w + &delta.to_dtype(DType::F32)));
+            self.weight.set(&(&w + &delta.to_float()));
         })
     }
 }

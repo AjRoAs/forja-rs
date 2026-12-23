@@ -944,7 +944,8 @@ fn operations_on_element_types() {
                 "on {dev:?}"
             );
             let sum = t.sum();
-            assert_eq!(sum.dtype(), DType::I32);
+            let result = if dev.computes(dtype) { dtype } else { DType::I32 };
+            assert_eq!(sum.dtype(), result);
             assert_eq!(
                 sum.item() as i32,
                 want.iter().sum::<i32>(),

@@ -17,7 +17,7 @@ impl Tensor {
         let shape = [&self.shape()[..d], idx.shape(), &self.shape()[d + 1..]].concat();
         let idx = idx.detach().to_dtype(DType::I32).reshape(&[idx.len()]);
         if shape.contains(&0) {
-            return Tensor::zeros(&shape, self.device()).to_dtype(self.dtype().result());
+            return Tensor::zeros(&shape, self.device()).to_dtype(self.result());
         }
         assert!(rows > 0, "take_axis on an empty axis of {:?}", self.shape());
         let last = rows as i32 - 1;
@@ -82,11 +82,7 @@ impl Tensor {
         let buf =
             pick(self, words).unwrap_or_else(|| self.device().0.select(&self.0.buf, &idx(), words));
         let y = Tensor::typed_op(buf, vec![count, width], dtype, &[self], move |_, _, g| {
-            let wide = g.to_dtype(DType::F32);
-            let buf = g.device().0.select_add(&wide.0.buf, &idx(), rows, width);
-            vec![Some(
-                Tensor::leaf(g.device(), buf, vec![rows, width], false).to_dtype(dtype),
-            )]
+            vec![Some(g.select_add_rows(&idx(), rows))]
         });
         if dtype.is_quantized() {
             y.to_dtype(DType::F32)

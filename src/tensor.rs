@@ -1,4 +1,5 @@
 use crate::backend::{Binary, Buf, Conv, Download, Fold, MatMul, Reduce, Unary, View, Windows};
+use crate::backend::cpu::wide;
 use crate::{DType, Device, Rng, quant};
 
 // Operations by topic, in files of their own.
@@ -83,9 +84,15 @@ impl Drop for Node {
 
 /// An immutable, dense, row-major tensor. Cloning shares the data.
 ///
-/// Mixed types follow PyTorch: a float type wins over an integer one, and `F16` with `BF16` gives
-/// `F32`. Unlike there, arithmetic on `U8` and `Bool` returns `I32`, so it does not overflow, and
-/// quantized tensors count as `F32`.
+/// Mixed types follow PyTorch: a float type wins over an integer one, `F64` over the other floats,
+/// and `F16` with `BF16` gives `F32`. Unlike there, arithmetic on `U8` and `Bool` returns `I32`, so
+/// it does not overflow, `U64` with `I64` gives `I64`, and quantized tensors count as `F32`. Where
+/// 64-bit types do not [compute in themselves](Device::computes), `F64` with `F32` gives `F32` and
+/// integers give `I32`.
+///
+/// Numbers in the operators are `f32`: next to an `F64` tensor, `x * 0.1` multiplies by the `f32`
+/// closest to 0.1. [`Tensor::mul_f64`] and [`Tensor::add_f64`] take an `f64`, and so does every
+/// [`Operand`].
 #[derive(Clone)]
 pub struct Tensor(Arc<Node>);
 
@@ -239,13 +246,24 @@ impl Tensor {
         let buf = device.0.upload(bytemuck::cast_vec(data));
         Tensor::typed_leaf(device, buf, shape.to_vec(), DType::I32, false)
     }
+    /// An `F64` tensor.
+    pub fn from_f64(data: Vec<f64>, shape: &[usize], device: &Device) -> Tensor {
+        Tensor::from_bytes(bytemuck::cast_slice(&data), shape, DType::F64, device)
+    }
+    /// An `I64` tensor.
+    pub fn from_i64(data: Vec<i64>, shape: &[usize], device: &Device) -> Tensor {
+        Tensor::from_bytes(bytemuck::cast_slice(&data), shape, DType::I64, device)
+    }
     /// A tensor of any type from its stored bytes, little-endian. Those of the quantized types are
     /// the ones of GGUF files; their blocks run along the last axis. Types of fewer than 8 bits
-    /// pack the first element in the lowest bits, as ONNX does. `U32`, `I64` and `U64` values
-    /// beyond `I32` saturate in operations, with a warning on stderr the first time.
+    /// pack the first element in the lowest bits, as ONNX does. Values that operations on this
+    /// device would round or saturate, because they compute the type in 32 bits, give a warning on
+    /// stderr the first time.
     pub fn from_bytes(bytes: &[u8], shape: &[usize], dtype: DType, device: &Device) -> Tensor {
         check_blocks(shape, dtype);
-        types::check_lane(bytes, dtype);
+        if !device.computes(dtype) {
+            types::check_lane(bytes, dtype);
+        }
         assert_eq!(
             bytes.len(),
             dtype.bytes(numel(shape)),
@@ -338,8 +356,15 @@ impl Tensor {
     /// [`Tensor::argmax`] for browsers, as [`Tensor::to_vec_async`].
     pub fn argmax_async(&self) -> impl Future<Output = Vec<usize>> + Send + use<> {
         let n = *self.shape().last().expect("argmax of a scalar");
-        let values = self.to_vec_async();
-        async move { argmax_rows(&values.await, n) }
+        // Types of 64 bits compute on the host, where nothing waits.
+        let found = self.computes_64().then(|| self.argmax());
+        let values = found.is_none().then(|| self.to_vec_async());
+        async move {
+            match values {
+                Some(values) => argmax_rows(&values.await, n),
+                None => found.unwrap_or_default(),
+            }
+        }
     }
     /// [`Tensor::to_device`] for browsers, as [`Tensor::to_vec_async`]. Moves a tensor to the CPU
     /// for what only runs there: `to_bytes`, quantizing, and operations that read values.
@@ -361,6 +386,35 @@ impl Tensor {
     pub fn to_vec_i32(&self) -> Vec<i32> {
         bytemuck::cast_vec(self.detach().to_dtype(DType::I32).words())
     }
+    /// The values as `f64`, which holds those of every type but integers beyond 2^53.
+    pub fn to_vec_f64(&self) -> Vec<f64> {
+        match self.dtype() {
+            DType::F64 => bytemuck::pod_collect_to_vec(&self.words()),
+            DType::U32 | DType::U64 => self.unsigned().into_iter().map(|v| v as f64).collect(),
+            _ if self.is_integer() => self.to_vec_i64().into_iter().map(|v| v as f64).collect(),
+            _ => self.to_vec().into_iter().map(f64::from).collect(),
+        }
+    }
+    /// The values as `i64`. Floats are truncated, and what does not fit saturates.
+    pub fn to_vec_i64(&self) -> Vec<i64> {
+        match self.dtype() {
+            DType::I64 => bytemuck::pod_collect_to_vec(&self.words()),
+            DType::U32 | DType::U64 => {
+                let fits = |v: u64| v.min(i64::MAX as u64) as i64;
+                self.unsigned().into_iter().map(fits).collect()
+            }
+            _ if self.is_integer() => self.to_vec_i32().into_iter().map(i64::from).collect(),
+            _ => self.to_vec_f64().into_iter().map(|v| v as i64).collect(),
+        }
+    }
+    /// The values of a `U32` or `U64` tensor.
+    fn unsigned(&self) -> Vec<u64> {
+        if self.dtype() == DType::U32 {
+            self.words().into_iter().map(u64::from).collect()
+        } else {
+            bytemuck::pod_collect_to_vec(&self.words())
+        }
+    }
     /// The stored bytes, as [`Tensor::from_bytes`] takes them.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes: Vec<u8> = bytemuck::cast_slice(&self.words()).to_vec();
@@ -376,6 +430,11 @@ impl Tensor {
         assert_eq!(self.len(), 1, "item() on shape {:?}", self.shape());
         self.to_vec()[0]
     }
+    /// [`Tensor::item`] as [`Tensor::to_vec_f64`] reads it.
+    pub fn item_f64(&self) -> f64 {
+        assert_eq!(self.len(), 1, "item_f64() on shape {:?}", self.shape());
+        self.to_vec_f64()[0]
+    }
     /// Copies to another device. The result is detached.
     pub fn to_device(&self, device: &Device) -> Tensor {
         if self.device() == device {
@@ -390,7 +449,8 @@ impl Tensor {
 
     /// Converts to another type. Gradients flow between float types and come back in the original
     /// one. Floats are truncated to integers, and anything but 0 is a true `Bool`. Integers wrap
-    /// around in narrower ones, except that a float out of the range of a 4- or 2-bit integer
+    /// around in narrower ones, but those of 64 bits and `U32` saturate in `I32`, and GPUs also
+    /// take them through it to any other type. A float out of the range of a 4- or 2-bit integer
     /// gives 0, as in `ml_dtypes`. The 8- and 4-bit floats round to nearest even, and
     /// [`Tensor::to_dtype_saturated`] clamps what does not fit.
     ///
@@ -405,26 +465,42 @@ impl Tensor {
         if dtype.is_quantized() {
             return self.quantize(dtype, None);
         }
-        let cast = |buf: &Buf, from, to| self.device().0.cast(buf, from, to, self.len());
-        let mut buf = self.0.buf.clone();
-        let mut lane = from.lane();
-        if lane != from {
-            buf = cast(&buf, from, lane);
+        let device = self.device();
+        let (mut buf, mut at) = (self.0.buf.clone(), from);
+        let mut step = |to: DType| {
+            if at != to {
+                buf = device.0.cast(&buf, at, to, self.len());
+                at = to;
+            }
+            (buf.clone(), at)
+        };
+        let is_64 = |t: DType| t.bits() == Some(64) && device.computes(t);
+        // `U32` saturates in its lane, so it goes to a 64-bit type directly.
+        if !(from == DType::U32 && is_64(dtype)) {
+            step(device.lane(from));
         }
-        if dtype == DType::Bool && lane == DType::F32 {
-            // Truncating would lose fractions: compare with 0 instead.
-            let x = Tensor::leaf(self.device(), buf, shape, false);
-            return x.ne(&Tensor::zeros(&[], self.device()));
+        let (small, integer) = (dtype.bits() < Some(32), dtype.lane() == DType::I32);
+        if from.lane() == DType::F32 && integer && (dtype == DType::Bool || dtype.bits() < Some(8)) {
+            let (buf, at) = step(device.lane(from));
+            let x = Tensor::typed_leaf(device, buf, shape, at, false);
+            if dtype == DType::Bool {
+                // Truncating would lose fractions: compare with 0 instead.
+                return x.ne(&Tensor::zeros(&[], device));
+            }
+            return x.float_to_nibbles(dtype);
         }
-        if lane == DType::F32 && dtype.bits().is_some_and(|b| b < 8) && dtype.lane() == DType::I32 {
-            return Tensor::leaf(self.device(), buf, shape, false).float_to_nibbles(dtype);
+        if !is_64(from) {
+            step(device.lane(dtype));
+        } else if small && integer && dtype != DType::Bool && self.is_integer() {
+            // The low word, which is how integers wrap around. Its sign does not matter here.
+            let (low, _) = step(DType::U32);
+            buf = device.0.cast(&low, DType::I32, dtype, self.len());
+            at = dtype;
+        } else if small {
+            step(dtype.lane());
         }
-        if lane != dtype.lane() {
-            buf = cast(&buf, lane, dtype.lane());
-            lane = dtype.lane();
-        }
-        if lane != dtype {
-            buf = cast(&buf, lane, dtype);
+        if at != dtype {
+            buf = device.0.cast(&buf, at, dtype, self.len());
         }
         Tensor::typed_op(buf, shape, dtype, &[self], |x, _, g| {
             vec![Some(g.to_dtype(x[0].dtype()))]
@@ -458,9 +534,60 @@ impl Tensor {
         Tensor::from_bytes(&bytes, shape, dtype, self.device())
     }
 
-    /// Runs `f` on this tensor in `F32` and rounds the result back to the original float type.
+    /// The type operations on this tensor compute in.
+    fn lane(&self) -> DType {
+        self.device().lane(self.dtype())
+    }
+    /// The type arithmetic on this tensor returns.
+    fn result(&self) -> DType {
+        self.device().result(self.dtype())
+    }
+    fn promote(&self, rhs: &Tensor) -> DType {
+        self.device().promote(self.dtype(), rhs.dtype())
+    }
+    fn is_integer(&self) -> bool {
+        self.dtype().lane() == DType::I32
+    }
+    /// Whether the type has 64 bits and operations compute in it.
+    fn computes_64(&self) -> bool {
+        self.dtype().bits() == Some(64) && self.is_wide()
+    }
+    /// The type operations on floats compute in for this tensor: `F64` if it has that type and the
+    /// device computes in it, else `F32`.
+    pub(crate) fn float_lane(&self) -> DType {
+        if self.lane() == DType::F64 { DType::F64 } else { DType::F32 }
+    }
+    pub(crate) fn to_float(&self) -> Tensor {
+        self.to_dtype(self.float_lane())
+    }
+    /// [`Tensor::float_lane`] for an operation on two tensors.
+    fn float_lane_with(&self, rhs: &Tensor) -> DType {
+        if self.device().lane(self.promote(rhs)) == DType::F64 { DType::F64 } else { DType::F32 }
+    }
+    /// Both sides of an operation on floats in the type it computes in, and the type of its
+    /// result. `None` if they already are.
+    fn float_pair(&self, rhs: &Tensor) -> Option<(Tensor, Tensor, DType)> {
+        let lane = self.float_lane_with(rhs);
+        if self.dtype() == lane && rhs.dtype() == lane {
+            return None;
+        }
+        let dtype = self.promote(rhs);
+        let dtype = if dtype.is_float() { dtype } else { DType::F32 };
+        Some((self.to_dtype(lane), rhs.to_dtype(lane), dtype))
+    }
+    /// Constants made on the host in the type operations on `self` compute floats in.
+    fn constants(&self, values: &[f64], shape: &[usize]) -> Tensor {
+        if self.float_lane() == DType::F64 {
+            Tensor::from_f64(values.to_vec(), shape, self.device())
+        } else {
+            Tensor::from_vec(values.iter().map(|&v| v as f32).collect(), shape, self.device())
+        }
+    }
+
+    /// Runs `f` on this tensor in its float lane, and rounds the result back to the original float
+    /// type.
     fn as_float(&self, f: impl FnOnce(&Tensor) -> Tensor) -> Tensor {
-        let y = f(&self.to_dtype(DType::F32));
+        let y = f(&self.to_float());
         if self.dtype().is_float() {
             y.to_dtype(self.dtype())
         } else {
@@ -470,7 +597,7 @@ impl Tensor {
     /// The same for operations that only move values: they also work on `I32`, and return the
     /// original type unless it is quantized.
     fn as_words(&self, f: impl FnOnce(&Tensor) -> Tensor) -> Tensor {
-        let y = f(&self.to_dtype(self.dtype().lane()));
+        let y = f(&self.to_dtype(self.lane()));
         if self.dtype().is_quantized() {
             y
         } else {
@@ -479,7 +606,7 @@ impl Tensor {
     }
     /// Whether the type is one that operations compute in.
     fn is_wide(&self) -> bool {
-        self.dtype().lane() == self.dtype()
+        self.lane() == self.dtype()
     }
 
     // ---- autograd ----
@@ -564,16 +691,21 @@ impl Tensor {
         op: Unary,
         grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
-        if self.dtype() != DType::F32 {
+        let lane = self.float_lane();
+        if self.dtype() != lane {
             return self.as_float(|x| x.unary(op, grad));
         }
-        let buf = self.device().0.unary(op, &self.0.buf, self.len());
-        Tensor::op(buf, self.0.shape.clone(), &[self], move |x, y, g| {
+        let buf = if lane == DType::F64 {
+            wide::unary(op, &self.0.buf, self.len())
+        } else {
+            self.device().0.unary(op, &self.0.buf, self.len())
+        };
+        Tensor::typed_op(buf, self.0.shape.clone(), lane, &[self], move |x, y, g| {
             vec![Some(grad(&x[0], y, g))]
         })
     }
     pub fn neg(&self) -> Tensor {
-        if self.dtype().lane() == DType::I32 {
+        if self.is_integer() {
             return &Tensor::from_i32(vec![0], &[], self.device()) - self;
         }
         self.unary(Unary::Neg, |_, _, g| g.neg())
@@ -588,7 +720,7 @@ impl Tensor {
         self.unary(Unary::Sqrt, |_, y, g| &(g * 0.5) / y)
     }
     pub fn abs(&self) -> Tensor {
-        if self.dtype().lane() == DType::I32 {
+        if self.is_integer() {
             let negative = self.lt(&Tensor::from_i32(vec![0], &[], self.device()));
             return self * &(&(&negative * -2.0) + 1.0);
         }
@@ -624,6 +756,10 @@ impl Tensor {
         if c == 2.0 {
             return self.square();
         }
+        if self.float_lane() == DType::F64 {
+            // `c - 1` would round in the gradient.
+            return self.pow(c);
+        }
         self.unary(Unary::PowScalar(c), move |x, _, g| {
             g * &(&x.powf(c - 1.0) * c)
         })
@@ -631,7 +767,7 @@ impl Tensor {
     /// `c` as a tensor of the integer type operations compute in, if both are integers.
     fn integer_scalar(&self, c: f32) -> Option<Tensor> {
         let fits = c.fract() == 0.0 && c.abs() <= (1 << 24) as f32;
-        (self.dtype().lane() == DType::I32 && fits)
+        (self.is_integer() && fits)
             .then(|| Tensor::from_i32(vec![c as i32], &[], self.device()))
     }
     fn add_scalar(&self, c: f32) -> Tensor {
@@ -646,6 +782,30 @@ impl Tensor {
         }
         self.unary(Unary::MulScalar(c), move |_, _, g| g * c)
     }
+    fn div_scalar(&self, c: f32) -> Tensor {
+        if self.float_lane() == DType::F64 {
+            // The inverse rounded to `f32` would leave 7 digits.
+            return self.mul_f64(1.0 / c as f64);
+        }
+        self.mul_scalar(1.0 / c)
+    }
+    /// `self * c` for a number that `f32` would round, which only matters to `F64` tensors. The
+    /// operators take only `f32`: with both types, Rust could not infer that of a literal.
+    pub fn mul_f64(&self, c: f64) -> Tensor {
+        if self.float_lane() == DType::F64 {
+            self * &c.operand(self)
+        } else {
+            self * c as f32
+        }
+    }
+    /// `self + c`, as [`Tensor::mul_f64`].
+    pub fn add_f64(&self, c: f64) -> Tensor {
+        if self.float_lane() == DType::F64 {
+            self + &c.operand(self)
+        } else {
+            self + c as f32
+        }
+    }
 
     fn binary(
         &self,
@@ -654,11 +814,11 @@ impl Tensor {
         grad: impl Fn(&Tensor, &Tensor, &Tensor, &Tensor) -> [Option<Tensor>; 2] + Send + Sync + 'static,
     ) -> Tensor {
         self.same_device(rhs);
-        let dtype = self.dtype().promote(rhs.dtype());
+        let dtype = self.promote(rhs);
         let lane = if op == Binary::Div {
-            DType::F32
+            self.float_lane_with(rhs)
         } else {
-            dtype.lane()
+            self.device().lane(dtype)
         };
         if self.dtype() != lane || rhs.dtype() != lane {
             let y = self.to_dtype(lane).binary(&rhs.to_dtype(lane), op, grad);
@@ -689,7 +849,7 @@ impl Tensor {
 
     /// 1 where the comparison holds, else 0, in the type it was computed in.
     fn mask(&self, op: Binary, rhs: &Tensor) -> Tensor {
-        let lane = self.dtype().promote(rhs.dtype()).lane();
+        let lane = self.device().lane(self.promote(rhs));
         self.detach()
             .to_dtype(lane)
             .binary(&rhs.detach().to_dtype(lane), op, |_, _, _, _| [None, None])
@@ -774,7 +934,7 @@ impl Tensor {
         } else if view.is_whole(self.len()) {
             self.0.buf.clone()
         } else {
-            self.device().0.gather(&self.0.buf, &view)
+            self.device().0.gather(&self.0.buf, &in_words(&view, self.dtype()))
         };
         Tensor::typed_op(buf, view.sizes, self.dtype(), &[self], move |x, _, g| {
             vec![Some(grad(&x[0], g))]
@@ -906,7 +1066,7 @@ impl Tensor {
 
     pub fn cat(parts: &[&Tensor], axis: isize) -> Tensor {
         if let &[only] = parts {
-            return only.to_dtype(only.dtype().result());
+            return only.to_dtype(only.result());
         }
         if parts.len() > 2 {
             // In halves: padding every part to the full size would cost parts x size.
@@ -918,20 +1078,22 @@ impl Tensor {
         let dtype = if same && !parts[0].dtype().is_quantized() {
             parts[0].dtype()
         } else {
-            let promote = |t: DType, p: &&Tensor| t.promote(p.dtype());
-            parts.iter().fold(parts[0].dtype().result(), promote)
+            let promote = |t: DType, p: &&Tensor| p.device().promote(t, p.dtype());
+            parts.iter().fold(parts[0].result(), promote)
         };
+        let lane = parts[0].device().lane(dtype);
         let total: usize = parts.iter().map(|p| p.shape()[d]).sum();
         if let &[a, b] = parts {
             a.same_device(b);
             let ((outer, na, inner), (outer_b, nb, inner_b)) = (a.split_at_axis(d), b.split_at_axis(d));
             assert_eq!((outer, inner), (outer_b, inner_b), "cat of {:?} and {:?} along axis {d}", a.shape(), b.shape());
-            let (x, y) = (a.to_dtype(dtype.lane()), b.to_dtype(dtype.lane()));
-            if let Some(buf) = x.device().0.concat(&x.0.buf, &y.0.buf, outer, na * inner, nb * inner) {
+            let (x, y) = (a.to_dtype(lane), b.to_dtype(lane));
+            let row = inner * lane.words(1);
+            if let Some(buf) = x.device().0.concat(&x.0.buf, &y.0.buf, outer, na * row, nb * row) {
                 let mut shape = a.0.shape.clone();
                 shape[d] = total;
                 let axis = d as isize;
-                let out = Tensor::typed_op(buf, shape, dtype.lane(), &[&x, &y], move |_, _, g| {
+                let out = Tensor::typed_op(buf, shape, lane, &[&x, &y], move |_, _, g| {
                     vec![Some(g.narrow(axis, 0, na)), Some(g.narrow(axis, na, nb))]
                 });
                 return out.to_dtype(dtype);
@@ -943,7 +1105,7 @@ impl Tensor {
             let mut pads = vec![(0, 0); p.rank()];
             pads[d] = (start, total - start - p.shape()[d]);
             start += p.shape()[d];
-            let padded = p.to_dtype(dtype.lane()).pad(&pads);
+            let padded = p.to_dtype(lane).pad(&pads);
             out = Some(out.map_or(padded.clone(), |o| &o + &padded));
         }
         out.unwrap().to_dtype(dtype)
@@ -971,8 +1133,8 @@ impl Tensor {
     /// Sum over one axis, kept with size 1.
     pub fn sum_axis(&self, axis: isize) -> Tensor {
         if !self.is_wide() {
-            let y = self.to_dtype(self.dtype().lane()).sum_axis(axis);
-            return y.to_dtype(self.dtype().result());
+            let y = self.to_dtype(self.lane()).sum_axis(axis);
+            return y.to_dtype(self.result());
         }
         let d = self.axis(axis);
         let (outer, n, inner) = self.split_at_axis(d);
@@ -988,7 +1150,7 @@ impl Tensor {
     }
     pub fn mean_axis(&self, axis: isize) -> Tensor {
         // In one go, so that a sum too large for `F16` does not overflow.
-        self.as_float(|x| &x.sum_axis(axis) * (1.0 / x.shape()[x.axis(axis)] as f32))
+        self.as_float(|x| x.sum_axis(axis).mul_f64(1.0 / x.shape()[x.axis(axis)] as f64))
     }
     /// Maximum over one axis, kept with size 1. Ties share the gradient evenly.
     pub fn max_axis(&self, axis: isize) -> Tensor {
@@ -1011,7 +1173,7 @@ impl Tensor {
         self.reshape(&[self.len()]).sum_axis(0).reshape(&[])
     }
     pub fn mean(&self) -> Tensor {
-        self.as_float(|x| &x.sum() * (1.0 / x.len() as f32))
+        self.as_float(|x| x.sum().mul_f64(1.0 / x.len() as f64))
     }
     /// Adjoint of broadcasting: sums down to `shape`.
     fn sum_to(&self, shape: &[usize]) -> Tensor {
@@ -1030,7 +1192,11 @@ impl Tensor {
     /// Index of the maximum along the last axis. Runs on the host.
     pub fn argmax(&self) -> Vec<usize> {
         let n = *self.shape().last().expect("argmax of a scalar");
-        argmax_rows(&self.to_vec(), n)
+        match self.dtype() {
+            DType::F64 => argmax_rows(&self.to_vec_f64(), n),
+            t if t.bits() >= Some(32) && self.is_integer() => argmax_rows(&self.sort_keys(), n),
+            _ => argmax_rows(&self.to_vec(), n),
+        }
     }
 
     // ---- products ----
@@ -1104,15 +1270,16 @@ impl Tensor {
 
     /// `op(self) op(rhs)` with equal batch axes, where `op` optionally transposes the last two.
     fn mm(&self, rhs: &Tensor, ta: bool, tb: bool) -> Tensor {
-        if self.dtype() != DType::F32 || rhs.dtype() != DType::F32 {
-            let dtype = self.dtype().promote(rhs.dtype());
+        let lane = self.float_lane_with(rhs);
+        if self.dtype() != lane || rhs.dtype() != lane {
+            let dtype = self.promote(rhs);
             let dtype = if dtype.is_float() { dtype } else { DType::F32 };
-            let a = self.to_dtype(DType::F32);
-            let packed = rhs.dtype().has_packed_product();
+            let a = self.to_dtype(lane);
+            let packed = lane == DType::F32 && rhs.dtype().has_packed_product();
             let fused = (packed && self.rank() == 2 && !ta && tb).then(|| a.mm_packed(rhs));
             let y = fused
                 .flatten()
-                .unwrap_or_else(|| a.mm(&rhs.to_dtype(DType::F32), ta, tb));
+                .unwrap_or_else(|| a.mm(&rhs.to_dtype(lane), ta, tb));
             return y.to_dtype(dtype);
         }
         let r = self.rank();
@@ -1131,8 +1298,12 @@ impl Tensor {
             ta,
             tb,
         };
-        let buf = self.device().0.matmul(&self.0.buf, &rhs.0.buf, d);
-        Tensor::op(buf, shape, &[self, rhs], move |x, _, g| {
+        let buf = if lane == DType::F64 {
+            wide::matmul(&self.0.buf, &rhs.0.buf, d)
+        } else {
+            self.device().0.matmul(&self.0.buf, &rhs.0.buf, d)
+        };
+        Tensor::typed_op(buf, shape, lane, &[self, rhs], move |x, _, g| {
             let (a, b) = (&x[0], &x[1]);
             let ga = a.0.requires_grad.then(|| {
                 if ta {
@@ -1178,12 +1349,8 @@ impl Tensor {
     /// 2-D cross-correlation of `[n, c, h, w]` with a `[out, c, kh, kw]` kernel.
     pub fn conv2d(&self, weight: &Tensor, stride: usize, padding: usize) -> Tensor {
         self.same_device(weight);
-        if self.dtype() != DType::F32 || weight.dtype() != DType::F32 {
-            let dtype = self.dtype().promote(weight.dtype());
-            let dtype = if dtype.is_float() { dtype } else { DType::F32 };
-            let weight = weight.to_dtype(DType::F32);
-            let y = self.to_dtype(DType::F32).conv2d(&weight, stride, padding);
-            return y.to_dtype(dtype);
+        if let Some((x, weight, dtype)) = self.float_pair(weight) {
+            return x.conv2d(&weight, stride, padding).to_dtype(dtype);
         }
         let &[out, c, kh, kw] = weight.shape() else {
             panic!("expected a 4-D kernel, got {:?}", weight.shape())
@@ -1222,7 +1389,9 @@ impl Tensor {
             };
             x.windows(kh, kw, stride).reshape(&[n * lh * lw, k])
         };
-        let Some(buf) = self.device().0.conv2d(&self.0.buf, &weight.0.buf, conv) else {
+        let fused = (self.dtype() == DType::F32)
+            .then(|| self.device().0.conv2d(&self.0.buf, &weight.0.buf, conv));
+        let Some(buf) = fused.flatten() else {
             return windows(self)
                 .mm(&weight.reshape(&[out, k]), false, true)
                 .reshape(&[n, lh, lw, out])
@@ -1275,7 +1444,7 @@ impl Tensor {
 
     /// Max pooling with square windows. Elements tied for the maximum share the gradient evenly.
     pub fn max_pool2d(&self, size: usize, stride: usize) -> Tensor {
-        if self.dtype() != DType::F32 {
+        if self.dtype() != self.float_lane() {
             return self.as_float(|x| x.max_pool2d(size, stride));
         }
         let &[n, c, h, w] = self.shape() else {
@@ -1297,7 +1466,9 @@ impl Tensor {
             stride,
         };
         let (lh, lw) = (planes.lh(), planes.lw());
-        if let Some(buf) = self.device().0.max_pool2d(&self.0.buf, planes) {
+        if self.dtype() == DType::F32
+            && let Some(buf) = self.device().0.max_pool2d(&self.0.buf, planes)
+        {
             return Tensor::op(buf, vec![n, c, lh, lw], &[self], move |x, y, g| {
                 let gx = g
                     .device()
@@ -1322,14 +1493,14 @@ impl Tensor {
     // ---- losses ----
 
     pub fn log_softmax(&self, axis: isize) -> Tensor {
-        if self.dtype() != DType::F32 {
+        if self.dtype() != self.float_lane() {
             return self.as_float(|x| x.log_softmax(axis));
         }
         self.fused_softmax(axis, true)
             .unwrap_or_else(|| self - &self.logsumexp_axis(axis))
     }
     pub fn softmax(&self, axis: isize) -> Tensor {
-        if self.dtype() != DType::F32 {
+        if self.dtype() != self.float_lane() {
             return self.as_float(|x| x.softmax(axis));
         }
         self.fused_softmax(axis, false).unwrap_or_else(|| {
@@ -1339,6 +1510,9 @@ impl Tensor {
     }
     /// Softmax in one backend call, where the backend has one.
     fn fused_softmax(&self, axis: isize, log: bool) -> Option<Tensor> {
+        if self.dtype() != DType::F32 {
+            return None;
+        }
         let axis = self.axis(axis);
         let (outer, n, inner) = self.split_at_axis(axis);
         let buf = self.device().0.softmax(&self.0.buf, outer, n, inner, log)?;
@@ -1353,31 +1527,47 @@ impl Tensor {
             })]
         }))
     }
-    /// Mean cross-entropy of `[n, classes]` logits against class indices. Losses are in `F32`.
+    /// Mean cross-entropy of `[n, classes]` logits against class indices. Losses are in `F32`, or
+    /// in `F64` where that type computes in itself.
     pub fn cross_entropy(&self, targets: &[u32]) -> Tensor {
         let &[n, classes] = self.shape() else {
             panic!("expected [n, classes], got {:?}", self.shape())
         };
         assert_eq!(n, targets.len(), "one target per row");
+        let x = self.to_float();
+        // `f32` would round `1 / n`: in `F64` it goes at the end.
+        let share = if x.dtype() == DType::F64 { 1.0 } else { 1.0 / n as f32 };
         let mut hot = vec![0.0; n * classes];
         for (row, &t) in hot.chunks_mut(classes).zip(targets) {
-            row[t as usize] = -1.0 / n as f32;
+            row[t as usize] = -share;
         }
-        (&self.to_dtype(DType::F32).log_softmax(1)
-            * &Tensor::from_vec(hot, &[n, classes], self.device()))
-            .sum()
+        let loss = (&x.log_softmax(1) * &Tensor::from_vec(hot, &[n, classes], self.device())).sum();
+        if x.dtype() == DType::F64 { loss / n as f32 } else { loss }
     }
     pub fn mse(&self, target: &Tensor) -> Tensor {
         assert_eq!(self.shape(), target.shape(), "mse needs equal shapes");
-        (&self.to_dtype(DType::F32) - &target.to_dtype(DType::F32))
+        let lane = self.float_lane_with(target);
+        (&self.to_dtype(lane) - &target.to_dtype(lane))
             .square()
             .mean()
     }
 }
 
-fn argmax_rows(values: &[f32], n: usize) -> Vec<usize> {
-    let best = |r: &[f32]| (0..n).fold(0, |best, i| if r[i] > r[best] { i } else { best });
+fn argmax_rows<T: PartialOrd>(values: &[T], n: usize) -> Vec<usize> {
+    let best = |r: &[T]| (0..n).fold(0, |best, i| if r[i] > r[best] { i } else { best });
     values.chunks(n).map(best).collect()
+}
+
+/// A view of elements of `dtype`, which take one or two words, as backends count it.
+fn in_words(view: &View, dtype: DType) -> View {
+    let mut view = view.clone();
+    if dtype.bits() == Some(64) {
+        view.offset *= 2;
+        view.strides.iter_mut().for_each(|s| *s *= 2);
+        view.sizes.push(2);
+        view.strides.push(1);
+    }
+    view
 }
 
 /// Blocks run along the last axis, so it has to hold whole ones.
@@ -1466,5 +1656,5 @@ operator!(
         a.0.requires_grad.then(|| g / b),
         b.0.requires_grad.then(|| (g * y).neg() / b.clone())
     ],
-    |a, c| a.mul_scalar(1.0 / c)
+    |a, c| a.div_scalar(c)
 );

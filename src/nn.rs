@@ -187,7 +187,7 @@ impl LayerNorm {
 
 impl Module for LayerNorm {
     fn forward(&self, x: &Tensor) -> Tensor {
-        if x.dtype().is_float() && x.dtype() != DType::F32 {
+        if x.dtype().is_float() && x.dtype() != x.float_lane() {
             // The squares of ordinary activations overflow in `F16`.
             return self.forward(&x.to_dtype(DType::F32)).to_dtype(x.dtype());
         }
@@ -280,7 +280,7 @@ impl Module for SelfAttention {
             part(1, [0, 2, 3, 1]),
             part(2, [0, 2, 1, 3]),
         );
-        let mut scores = q.matmul(&k) * (1.0 / (hd as f32).sqrt());
+        let mut scores = q.matmul(&k).mul_f64(1.0 / (hd as f64).sqrt());
         if self.causal {
             let mask = (0..t * t)
                 .map(|i| if i % t > i / t { -1e9 } else { 0.0 })

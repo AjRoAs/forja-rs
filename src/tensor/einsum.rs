@@ -182,9 +182,11 @@ impl Tensor {
                 [ellipsis.clone(), once].concat()
             }
         };
+        let wide = operands.iter().any(|x| x.float_lane() == DType::F64);
+        let lane = if wide { DType::F64 } else { DType::F32 };
         let float = operands
             .iter()
-            .map(|x| x.dtype())
+            .map(|x| if wide { lane } else { x.dtype() })
             .find(|d| d.is_float())
             .unwrap_or(DType::F32);
         let mut pending: Vec<Term> = operands
@@ -192,7 +194,7 @@ impl Tensor {
             .zip(letters)
             .map(|(x, letters)| {
                 Term {
-                    t: x.to_dtype(DType::F32),
+                    t: x.to_dtype(lane),
                     letters,
                 }
                 .diagonals()

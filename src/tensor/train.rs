@@ -49,10 +49,7 @@ impl Grads {
     pub fn is_finite(&self) -> bool {
         no_grad(|| {
             // `x * 0` is 0 for finite x and NaN otherwise; the sum keeps a NaN.
-            let zeros = self
-                .0
-                .values()
-                .map(|g| (&g.to_dtype(DType::F32) * 0.0).sum());
+            let zeros = self.0.values().map(|g| (&g.to_float() * 0.0).sum());
             let Some(total) = zeros.reduce(|a, b| &a + &b.to_device(a.device())) else {
                 return true;
             };

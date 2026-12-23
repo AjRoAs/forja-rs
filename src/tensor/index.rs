@@ -106,7 +106,7 @@ impl Tensor {
         let d = self.axis(axis);
         let values: Vec<i64> = idx.to_vec_i32().into_iter().map(i64::from).collect();
         let pos = self.positions_along(d, &values, idx.shape());
-        let src = src.to_dtype(self.dtype().lane()).narrow_to(idx.shape());
+        let src = src.to_dtype(self.lane()).narrow_to(idx.shape());
         self.put(&pos, &src, add)
     }
 
@@ -120,7 +120,7 @@ impl Tensor {
     pub fn put(&self, pos: &[u32], src: &Tensor, accumulate: bool) -> Tensor {
         let op = accumulate.then_some(ScatterReduce::Sum);
         let y = self.reshape(&[self.len(), 1]).put_rows(pos, &src.reshape(&[src.len(), 1]), op);
-        y.reshape(self.shape()).to_dtype(self.dtype().promote(src.dtype()))
+        y.reshape(self.shape()).to_dtype(self.promote(src))
     }
 
     /// `src` scattered along `axis` as [`Tensor::scatter_along_axis`], values that land on the same
@@ -136,7 +136,8 @@ impl Tensor {
     /// `src`, flattened, combined with `op` into the flat positions `pos`, as
     /// [`Tensor::scatter_reduce`] (and ONNX `ScatterND` with a reduction). Positions that nothing
     /// lands on keep their value. Integer means round down, as ONNX does. Integers are added exactly,
-    /// but the other operations go through `F32`, exact up to 2^24.
+    /// but the other operations go through `F32`, exact up to 2^24, unless the type
+    /// [computes in 64 bits](Device::computes); means of those are exact up to 2^53.
     ///
     /// Every target becomes a row of its values, padded with the identity of `op` to the most
     /// values any target gets, and the rows are reduced; ties for `Max` and `Min` share the
@@ -160,9 +161,16 @@ impl Tensor {
             ScatterReduce::Min => f32::INFINITY,
         };
         let dev = self.device();
-        let x = self.to_dtype(DType::F32).reshape(&[len, 1]);
-        let s = src.to_dtype(DType::F32).reshape(&[src.len(), 1]);
-        let table = Tensor::cat(&[&x, &s, &Tensor::full(identity, &[1, 1], dev)], 0);
+        let dtype = self.promote(src);
+        let lane = dev.lane(dtype);
+        let ty = match lane {
+            DType::I64 | DType::U64 if op == ScatterReduce::Mean => DType::F64,
+            DType::F64 | DType::I64 | DType::U64 => lane,
+            _ => DType::F32,
+        };
+        let x = self.to_dtype(ty).reshape(&[len, 1]);
+        let s = src.to_dtype(ty).reshape(&[src.len(), 1]);
+        let table = Tensor::cat(&[&x, &s, &Tensor::full(identity, &[1, 1], dev).to_dtype(ty)], 0);
         let pad = (len + src.len()) as u32;
         let (mut rows, mut counts) = (Vec::with_capacity(groups.len() * width), Vec::with_capacity(groups.len()));
         for (&p, from) in &groups {
@@ -183,8 +191,10 @@ impl Tensor {
             r = r.floor();
         }
         let targets: Vec<u32> = groups.keys().copied().collect();
+        if lane.bits() == Some(64) {
+            return self.to_dtype(lane).put(&targets, &r.to_dtype(lane), false);
+        }
         let y = x.reshape(self.shape()).put(&targets, &r, false);
-        let dtype = self.dtype().promote(src.dtype());
         if dtype.is_float() { y.to_dtype(dtype) } else { y.round().to_dtype(DType::I32) }
     }
 
@@ -196,18 +206,17 @@ impl Tensor {
             None => (self.reshape(&[self.len()]), 0),
         };
         let (outer, n, inner) = x.split_at_axis(d);
-        let values = x.to_vec_f64();
-        let slice = |j: usize| -> Vec<f64> {
-            (0..outer).flat_map(|o| (0..inner).map(move |i| (o, i))).map(|(o, i)| values[(o * n + j) * inner + i] + 0.0).collect()
+        let values = x.sort_keys();
+        let slice = |j: usize| -> Vec<i64> {
+            (0..outer).flat_map(|o| (0..inner).map(move |i| (o, i))).map(|(o, i)| values[(o * n + j) * inner + i]).collect()
         };
         // Distinct slices in order of first appearance: (key, first index, count).
-        let mut seen: HashMap<Vec<u64>, usize> = HashMap::new();
-        let mut distinct: Vec<(Vec<f64>, usize, usize)> = Vec::new();
+        let mut seen: HashMap<Vec<i64>, usize> = HashMap::new();
+        let mut distinct: Vec<(Vec<i64>, usize, usize)> = Vec::new();
         let mut first_of = Vec::with_capacity(n);
         for j in 0..n {
             let key = slice(j);
-            let bits = key.iter().map(|v| v.to_bits()).collect();
-            let id = *seen.entry(bits).or_insert_with(|| {
+            let id = *seen.entry(key.clone()).or_insert_with(|| {
                 distinct.push((key, j, 0));
                 distinct.len() - 1
             });
@@ -216,10 +225,7 @@ impl Tensor {
         }
         let mut order: Vec<usize> = (0..distinct.len()).collect();
         if sorted {
-            order.sort_by(|&a, &b| {
-                let (ka, kb) = (&distinct[a].0, &distinct[b].0);
-                ka.iter().zip(kb).map(|(x, y)| x.total_cmp(y)).find(|c| c.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
-            });
+            order.sort_by(|&a, &b| distinct[a].0.cmp(&distinct[b].0));
         }
         let mut rank = vec![0; distinct.len()];
         for (r, &id) in order.iter().enumerate() {
@@ -238,7 +244,15 @@ impl Tensor {
 
     /// Adds row `i` to row `idx[i]` of a `[rows, width]` zero matrix, with gradients.
     pub(crate) fn select_add_rows(&self, idx: &[u32], rows: usize) -> Tensor {
-        if self.dtype().lane() == DType::I32 {
+        if self.computes_64() {
+            let width = self.shape()[1];
+            let buf = wide::select_add(self.dtype(), &self.0.buf, idx, rows, width);
+            let idx = idx.to_vec();
+            return Tensor::typed_op(buf, vec![rows, width], self.dtype(), &[self], move |_, _, g| {
+                vec![Some(g.select(&idx))]
+            });
+        }
+        if self.is_integer() {
             // The backend adds floats. In parts of 11 bits they are exact for 2^13 values per row.
             let x = self.to_dtype(DType::I32);
             let part = |shift: i32| {
@@ -253,7 +267,7 @@ impl Tensor {
         let buf = x.device().0.select_add(&x.0.buf, idx, rows, width);
         let idx = idx.to_vec();
         let y = Tensor::op(buf, vec![rows, width], &[&x], move |_, _, g| vec![Some(g.select(&idx))]);
-        y.to_dtype(self.dtype().result())
+        y.to_dtype(self.result())
     }
 
     /// The leading part of `self` of `shape`, axis by axis.
@@ -292,25 +306,36 @@ impl Tensor {
         self.topk(n, axis, descending)
     }
 
+    /// Integers in the order of the values, for sorting and comparing on the host without losing
+    /// digits of any type. Both zeros are equal, and so are all NaN, which come last, as in PyTorch.
+    pub(super) fn sort_keys(&self) -> Vec<i64> {
+        if self.dtype() == DType::U64 {
+            return self.unsigned().into_iter().map(|v| (v ^ 1 << 63) as i64).collect();
+        }
+        if self.is_integer() {
+            return self.to_vec_i64();
+        }
+        let key = |v: f64| {
+            let bits = if v.is_nan() { f64::NAN.abs() } else { v + 0.0 }.to_bits() as i64;
+            // Negative floats grow in the opposite direction.
+            bits ^ (((bits >> 63) as u64) >> 1) as i64
+        };
+        self.to_vec_f64().into_iter().map(key).collect()
+    }
+
     /// For every line along `d`, the order of its indices, as `[outer, inner, n]`.
     pub(super) fn sort_order(&self, d: usize, ascending: bool) -> Vec<usize> {
         let n = self.shape()[d];
         let inner: usize = self.shape()[d + 1..].iter().product();
-        let values = self.to_vec_f64();
+        let values = self.sort_keys();
         let lines = values.len() / n.max(1);
         let mut out = Vec::with_capacity(values.len());
         for line in 0..lines {
             let (o, i) = (line / inner, line % inner);
             let at = |j: usize| values[(o * n + j) * inner + i];
             let mut order: Vec<usize> = (0..n).collect();
-            // NaN sorts as the largest value, as in PyTorch.
-            let key = |j: &usize| {
-                let v = at(*j);
-                if v.is_nan() { f64::INFINITY } else { v }
-            };
-            order.sort_by(|a, b| {
-                let (x, y) = (key(a), key(b));
-                let c = x.partial_cmp(&y).unwrap().then((at(*a).is_nan()).cmp(&at(*b).is_nan()));
+            order.sort_by(|&a, &b| {
+                let c = at(a).cmp(&at(b));
                 if ascending { c } else { c.reverse() }
             });
             out.extend(order);

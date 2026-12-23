@@ -1,10 +1,13 @@
 /// How the elements of a tensor are stored.
 ///
 /// Operations compute in `F32` or `I32`, the *lane* of a type. The other types save memory or
-/// match a file: they are widened when an operation reads them. `F16`, `BF16` and `F64` results
-/// are rounded back; the other types give results in their lane. The 64-bit types are stored
-/// whole but computed in 32 bits: integers that do not fit in `I32` saturate, with a warning when
-/// a tensor is made from such values.
+/// match a file: they are widened when an operation reads them. `F16` and `BF16` results are
+/// rounded back; the other types give results in their lane.
+///
+/// `F64`, `I64` and `U64` are lanes of their own on the CPU and the NPUs, which compute on it:
+/// see [`crate::Device::computes`]. GPUs store them whole but compute in 32 bits. There `F64`
+/// results are rounded back, and integers that do not fit in `I32` saturate, with a warning when a
+/// tensor is made from such values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(non_camel_case_types)]
 pub enum DType {
@@ -13,7 +16,7 @@ pub enum DType {
     F16,
     /// The upper half of an `F32`: 8 exponent bits, 7 mantissa bits.
     BF16,
-    /// IEEE double precision, computed in `F32`.
+    /// IEEE double precision. GPUs compute it in `F32`.
     F64,
     I32,
     U8,
@@ -24,7 +27,7 @@ pub enum DType {
     U16,
     /// Values from 2^31 up saturate in `I32`.
     U32,
-    /// Values beyond `I32` saturate.
+    /// On GPUs, values beyond `I32` saturate.
     I64,
     U64,
     /// Signed 4-bit integers, two per byte: the first element in the low half, as in ONNX.
@@ -233,27 +236,13 @@ impl DType {
     pub(crate) fn words(self, len: usize) -> usize {
         self.bytes(len).div_ceil(4)
     }
-    /// The type operations compute in: `F32` or `I32`.
+    /// The type operations compute in on every device: `F32` or `I32`. [`crate::Device::lane`]
+    /// also knows where the 64-bit types compute in themselves. `I32` tells integers from floats.
     pub(crate) fn lane(self) -> DType {
         use DType::*;
         match self {
             I32 | U8 | Bool | I8 | I16 | U16 | U32 | I64 | U64 | I4 | U4 | I2 | U2 => I32,
             _ => F32,
-        }
-    }
-    /// The type an operation returns for an input of this type.
-    pub(crate) fn result(self) -> DType {
-        if self.is_float() { self } else { self.lane() }
-    }
-    /// The result of an operation on two types: the float type if only one is, `F32` for two
-    /// different ones.
-    pub(crate) fn promote(self, other: DType) -> DType {
-        let (a, b) = (self.result(), other.result());
-        match (a.is_float(), b.is_float()) {
-            _ if a == b => a,
-            (true, false) => a,
-            (false, true) => b,
-            _ => DType::F32,
         }
     }
     /// Whether backends have products with weights stored in this type, unwidened.

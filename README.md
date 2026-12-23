@@ -59,7 +59,7 @@ opt.step(&loss.backward());
 ## Límites
 
 - No hay segundas derivadas. Varias GPU solo con paralelismo de datos: cada una guarda el modelo entero y los gradientes pasan por la CPU en cada paso, así que solo compensa con GPU parecidas y pasos largos.
-- `f64`, `i64` y `u64` conservan sus 8 bytes al guardarse, pero las operaciones calculan en `f32` o `i32`. Al cargar valores que pierden precisión se avisa una vez por carril. Los enteros que no caben en `i32` saturan. `matmul_t` lee directamente pesos `f16`, `bf16` y cuantizados.
+- `f64`, `i64` y `u64` calculan en 64 bits en la CPU y en las NPU. Las GPU los guardan enteros pero calculan en `f32` o `i32`: avisan una vez al cargar valores que pierden precisión, y los enteros que no caben saturan. `Device::computes` dice cuál es el caso. Los números de `x * 0.1` son `f32`: con tensores `f64`, usa `x.mul_f64(0.1)`. `matmul_t` lee directamente pesos `f16`, `bf16` y cuantizados.
 - Los pesos cuantizados no se entrenan, aunque los gradientes los atraviesan.
 - La atención en una pasada solo cubre las llamadas sin máscara explícita (causal o no) y sin gradientes; con máscara o al entrenar se compone. En WebGL, además, la caché se copia entera en cada token.
 - `Conv2d` no tiene grupos ni dilatación. En GPU sus gradientes copian todas las ventanas (en Vulkan, también hacia delante): gastan mucha memoria con imágenes grandes.

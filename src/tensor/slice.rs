@@ -132,19 +132,21 @@ impl Tensor {
         if !self.is_wide() {
             return self.as_words(|x| x.place(view, shape));
         }
-        let buf = self.device().0.scatter(&self.0.buf, view, numel(shape));
-        let view = view.clone();
+        let words = in_words(view, self.dtype());
+        let len = self.dtype().words(numel(shape));
+        let buf = self.device().0.scatter(&self.0.buf, &words, len);
+        let sizes = view.sizes.clone();
         Tensor::typed_op(
             buf,
             shape.to_vec(),
             self.dtype(),
             &[self],
             move |_, _, g| {
-                let buf = g.device().0.gather(&g.0.buf, &view);
+                let buf = g.device().0.gather(&g.0.buf, &words);
                 vec![Some(Tensor::typed_leaf(
                     g.device(),
                     buf,
-                    view.sizes.clone(),
+                    sizes.clone(),
                     g.dtype(),
                     false,
                 ))]
@@ -182,7 +184,7 @@ impl Tensor {
     pub fn slice(&self, slices: &[Slice]) -> Tensor {
         let Cut { view, reversed } = self.cut(slices);
         if view.is_empty() {
-            return Tensor::zeros(&view.sizes, self.device()).to_dtype(self.dtype().result());
+            return Tensor::zeros(&view.sizes, self.device()).to_dtype(self.result());
         }
         let whole = view.sizes == self.shape();
         let back = view.clone();
@@ -200,7 +202,7 @@ impl Tensor {
         if view.is_empty() {
             return self.clone();
         }
-        let ty = self.dtype().result();
+        let ty = self.result();
         let values = values.to_dtype(ty).expand(&view.sizes).flip(&reversed);
         let kept = self.keep(&!&self.covered(&view));
         (&kept + &values.place(&view, self.shape())).to_dtype(ty)

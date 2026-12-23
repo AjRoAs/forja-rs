@@ -179,9 +179,9 @@ falta fusion: Graph capture | grabar un tramo y repetirlo sin volver a encolar c
 [burn-std] Tipos básicos que Burn reexporta.
 igual: DType | `DType`, con más tipos
 no: DType::{Flex32,QFloat,finfo,is_int,is_uint,name} | `Flex32` es de CubeCL; los cuantizados son tipos normales en forja y el resto son consultas sobre el `enum`
-medias f64: DType::{F64,I64,U64} | `DType::F64`, `DType::I64` y `DType::U64` se guardan enteros; falta calcular en 64 bits
+equiv: DType::{F64,I64,U64} | `DType::F64`, `DType::I64` y `DType::U64`; las operaciones calculan en ellos en CPU y NPU, y en 32 bits en GPU: ver `Device::computes`
 no: FloatDType IntDType BoolDType BoolStore | subconjuntos de `DType` para distinguirlos en compilación
-equiv: TensorData | `Vec<f32>`, `Vec<i32>` o bytes con `Tensor::from_vec`, `Tensor::to_vec`, `Tensor::from_bytes`
+equiv: TensorData | vectores de 32 o 64 bits, o bytes, con `Tensor::from_vec`, `Tensor::from_f64`, `Tensor::to_vec`, `Tensor::to_vec_f64`, `Tensor::from_bytes`
 equiv: TensorData::{assert_approx_eq,assert_eq,assert_within_range,assert_within_range_inclusive,check_approx_eq,check_eq} Tolerance | `Tolerance`, `Tensor::check_close`, `Tensor::assert_close` y `Tensor::assert_within`
 no: DataError TensorReadError DeviceError ShardingError ShardsError | errores de operaciones que en forja son `panic!` o no existen; ver `ExecutionError`
 falta dispositivo: ExecutionError | recuperarse de un fallo de la GPU, como quedarse sin memoria

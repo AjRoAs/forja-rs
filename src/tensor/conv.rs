@@ -195,16 +195,15 @@ impl Tensor {
         steps.extend((0..r).map(|d| dilation[d] * st[2 + d]));
         let view = View { offset: 0, sizes, strides: steps };
         self.gather(view, move |x, g| {
-            let buf = g.device().0.fold(&g.contiguous_f32().0.buf, fold);
-            Tensor::leaf(g.device(), buf, x.shape().to_vec(), false)
+            g.fold_buffer(fold, x.shape())
         })
     }
 
     /// Adjoint of [`Tensor::windows_nd`]: sums `[n, *windows, c, *kernel]` back into an image.
     fn fold_nd(&self, fold: Fold, shape: Vec<usize>) -> Tensor {
         assert_eq!(self.len(), fold.unfolded_len(), "fold of {:?} into {shape:?}", self.shape());
-        let x = self.to_dtype(DType::F32);
-        let buf = x.device().0.fold(&x.0.buf, fold);
+        let x = self.to_float();
+        let y = x.fold_buffer(fold, &shape);
         let r = shape.len() - 2;
         let [k0, k1, k2] = fold.kernel;
         let (kernel, stride, dilation) = (
@@ -213,7 +212,7 @@ impl Tensor {
             fold.dilation[3 - r..].to_vec(),
         );
         let unfolded = x.shape().to_vec();
-        Tensor::op(buf, shape, &[&x], move |_, _, g| {
+        Tensor::typed_op(y.0.buf.clone(), shape, x.dtype(), &[&x], move |_, _, g| {
             vec![Some(g.windows_nd(&kernel, &stride, &dilation).reshape(&unfolded))]
         })
     }
@@ -261,9 +260,15 @@ impl Tensor {
         y
     }
 
-    /// The buffer of a dense `F32` tensor, as the backend's own operations expect.
-    fn contiguous_f32(&self) -> Tensor {
-        self.to_dtype(DType::F32)
+    /// [`Backend::fold`](crate::backend::Backend::fold) of a tensor in its float lane, without
+    /// history.
+    fn fold_buffer(&self, fold: Fold, shape: &[usize]) -> Tensor {
+        let buf = if self.dtype() == DType::F64 {
+            wide::fold(&self.0.buf, fold)
+        } else {
+            self.device().0.fold(&self.0.buf, fold)
+        };
+        Tensor::typed_leaf(self.device(), buf, shape.to_vec(), self.dtype(), false)
     }
 
     /// Pads every axis, `(before, after)`, with `value` instead of zeros.
@@ -273,7 +278,7 @@ impl Tensor {
         }
         let inside = Tensor::ones(self.shape(), self.device()).to_dtype(DType::I32).pad(pads);
         let border = inside.eq(&Tensor::zeros(&[], self.device()));
-        let fill = Tensor::full(value, &[], self.device()).to_dtype(self.dtype().result());
+        let fill = Tensor::full(value, &[], self.device()).to_dtype(self.result());
         &self.pad(pads) + &fill.keep(&border)
     }
 
@@ -281,11 +286,8 @@ impl Tensor {
     /// spatial axes: `torch.nn.functional.conv1d`, `conv2d` and `conv3d`.
     pub fn conv(&self, weight: &Tensor, o: &ConvOptions) -> Tensor {
         self.same_device(weight);
-        if self.dtype() != DType::F32 || weight.dtype() != DType::F32 {
-            let dtype = self.dtype().promote(weight.dtype());
-            let dtype = if dtype.is_float() { dtype } else { DType::F32 };
-            let y = self.to_dtype(DType::F32).conv(&weight.to_dtype(DType::F32), o);
-            return y.to_dtype(dtype);
+        if let Some((x, weight, dtype)) = self.float_pair(weight) {
+            return x.conv(&weight, o).to_dtype(dtype);
         }
         let r = self.spatial("conv");
         let (n, c) = (self.shape()[0], self.shape()[1]);
@@ -314,7 +316,7 @@ impl Tensor {
         if plain && r == 2 && stride[0] == stride[1] {
             return x.conv2d(weight, stride[0], 0);
         }
-        let depthwise = groups == c && out == c;
+        let depthwise = groups == c && out == c && self.dtype() == DType::F32;
         if depthwise && let Some(y) = x.depthwise(weight, &kernel, &stride, &dilation) {
             return y;
         }
@@ -377,11 +379,8 @@ impl Tensor {
     /// gradient of [`Tensor::conv`] with respect to its input, as `conv_transpose1d` to `3d`.
     pub fn conv_transpose(&self, weight: &Tensor, o: &ConvOptions) -> Tensor {
         self.same_device(weight);
-        if self.dtype() != DType::F32 || weight.dtype() != DType::F32 {
-            let dtype = self.dtype().promote(weight.dtype());
-            let dtype = if dtype.is_float() { dtype } else { DType::F32 };
-            let y = self.to_dtype(DType::F32).conv_transpose(&weight.to_dtype(DType::F32), o);
-            return y.to_dtype(dtype);
+        if let Some((x, weight, dtype)) = self.float_pair(weight) {
+            return x.conv_transpose(&weight, o).to_dtype(dtype);
         }
         let r = self.spatial("conv_transpose");
         let (n, c) = (self.shape()[0], self.shape()[1]);
@@ -483,7 +482,7 @@ impl Tensor {
     /// Max pooling of `[n, c, *size]` over 1 to 3 spatial axes. Padding never wins. Elements tied
     /// for the maximum share the gradient evenly.
     pub fn max_pool(&self, o: &PoolOptions) -> Tensor {
-        if self.dtype() != DType::F32 {
+        if self.dtype() != self.float_lane() {
             return self.as_float(|x| x.max_pool(o));
         }
         let p = self.pool_geometry(o);
@@ -503,7 +502,7 @@ impl Tensor {
         let p = self.pool_geometry(o);
         let (kernel, stride, dilation, pads) = (&p.kernel, &p.stride, &p.dilation, p.pads());
         let r = kernel.len();
-        let x = self.to_dtype(DType::F32).pad_value(&pads, f32::NEG_INFINITY);
+        let x = self.to_float().pad_value(&pads, f32::NEG_INFINITY);
         let plane: usize = self.shape()[2..].iter().product();
         let iota = Tensor::from_vec((0..plane).map(|i| i as f32).collect(), &[1, 1, plane], self.device())
             .expand(&[self.shape()[0], self.shape()[1], plane])
@@ -552,20 +551,20 @@ impl Tensor {
             })
             .collect();
         let shape = [&[n, c][..], size].concat();
-        Tensor::zeros(&shape, self.device()).to_dtype(self.dtype().result()).put(&pos, self, false)
+        Tensor::zeros(&shape, self.device()).to_dtype(self.result()).put(&pos, self, false)
     }
 
     /// Average pooling. With `count_include_pad` the explicit padding counts in the divisor; the
     /// extra padding of `ceil_mode` never does.
     pub fn avg_pool(&self, o: &PoolOptions) -> Tensor {
-        if self.dtype() != DType::F32 {
+        if self.dtype() != self.float_lane() {
             return self.as_float(|x| x.avg_pool(o));
         }
         let p = self.pool_geometry(o);
         let (kernel, stride, dilation, pads) = (&p.kernel, &p.stride, &p.dilation, p.pads());
         let sums = self.pool(&self.pad(&pads), kernel, stride, dilation, |w| w.sum_axis(-1));
         if pads.iter().all(|&p| p == (0, 0)) {
-            return &sums * (1.0 / kernel.iter().product::<usize>() as f32);
+            return sums.mul_f64(1.0 / kernel.iter().product::<usize>() as f64);
         }
         // Elements that count, as an image of one channel: the input, plus the explicit padding
         // with `count_include_pad`; the extra of `ceil_mode` is zeros either way.

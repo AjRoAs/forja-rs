@@ -131,11 +131,11 @@ impl Module for BatchNorm {
         let y = if self.training {
             let count: usize = axes.iter().map(|&a| x.shape()[a as usize]).product();
             no_grad(|| {
-                let x = x.to_dtype(DType::F32);
+                let x = x.to_float();
                 let mean = x.mean_axes(&axes).reshape(&[x.shape()[1]]);
-                let var = &x.var_axes(&axes).reshape(&[x.shape()[1]]) * (count as f32 / (count.max(2) - 1) as f32);
+                let var = x.var_axes(&axes).reshape(&[x.shape()[1]]).mul_f64(count as f64 / (count.max(2) - 1) as f64);
                 let m = self.momentum;
-                let blend = |p: &Param, v: &Tensor| p.set(&(&(&p.get().to_dtype(DType::F32) * (1.0 - m)) + &(v * m)));
+                let blend = |p: &Param, v: &Tensor| p.set(&(&(&p.get().to_float() * (1.0 - m)) + &(v * m)));
                 blend(&self.running_mean, &mean);
                 blend(&self.running_var, &var);
             });
@@ -466,8 +466,8 @@ pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, caus
         // read once instead of copied for every query head. Row `j * tq + i` is query `i` of the
         // `j`-th head of the group.
         let (b, d, g) = (q.shape()[0], q.shape()[3], heads / kv_heads);
-        let scale = scale.unwrap_or(1.0 / (d as f32).sqrt());
-        let mut scores = &q.reshape(&[b, kv_heads, g * tq, d]).matmul(&k.transpose(-1, -2)) * scale;
+        let scale = scale.map_or(1.0 / (d as f64).sqrt(), f64::from);
+        let mut scores = q.reshape(&[b, kv_heads, g * tq, d]).matmul(&k.transpose(-1, -2)).mul_f64(scale);
         // A single query sees every key, so the mask would hide nothing.
         if causal && tq > 1 {
             let offset = tk as i64 - tq as i64;
@@ -485,8 +485,8 @@ pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, caus
         let g = heads / kv_heads;
         t.reshape(&[s[0], s[1], 1, s[2], s[3]]).expand(&[s[0], s[1], g, s[2], s[3]]).reshape(&[s[0], heads, s[2], s[3]])
     };
-    let scale = scale.unwrap_or(1.0 / (q.shape()[3] as f32).sqrt());
-    let mut scores = &q.matmul(&repeat(k).transpose(-1, -2)) * scale;
+    let scale = scale.map_or(1.0 / (q.shape()[3] as f64).sqrt(), f64::from);
+    let mut scores = q.matmul(&repeat(k).transpose(-1, -2)).mul_f64(scale);
     if let Some(m) = mask {
         scores = if m.dtype() == DType::Bool {
             scores.masked_fill(&m.eq(&Tensor::zeros(&[], m.device())), f32::NEG_INFINITY)

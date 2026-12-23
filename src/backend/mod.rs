@@ -357,6 +357,13 @@ pub trait Backend: Send + Sync {
     fn download_many(&self, parts: &[(&Buf, usize)]) -> Vec<Vec<u32>> {
         parts.iter().map(|&(a, words)| self.download(a, words)).collect()
     }
+    /// Whether operations also compute in `F64`, `I64` and `U64`, instead of rounding them to 32
+    /// bits. Only for backends that keep tensors in host memory, in the buffers of the CPU backend:
+    /// `cast`, `binary` and `reduce` then take those types too, and what has no type here runs on
+    /// the CPU (`backend/cpu_wide.rs`). In views, an element is an axis of two words.
+    fn computes_64(&self) -> bool {
+        false
+    }
     /// Converts `len` elements. One of the types is `F32` or `I32` and the other is stored in it:
     /// `F16`, `BF16` and the quantized types in `F32`, `U8` and `Bool` in `I32`. Also between
     /// `F32` and `I32`, truncating. Never to a quantized type.

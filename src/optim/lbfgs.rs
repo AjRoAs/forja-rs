@@ -42,11 +42,11 @@ struct History {
 }
 
 fn dot(a: &Tensor, b: &Tensor) -> f64 {
-    (a * b).sum().item() as f64
+    (a * b).sum().item_f64()
 }
 
 fn max_abs(a: &Tensor) -> f64 {
-    a.abs().max_axis(0).item() as f64
+    a.abs().max_axis(0).item_f64()
 }
 
 fn cubic_interpolate(
@@ -219,7 +219,7 @@ impl Lbfgs {
         let parts = self.params.iter().map(|(_, p)| {
             let p = p.get();
             match grads.get(&p) {
-                Some(g) => g.to_dtype(DType::F32).reshape(&[p.len()]),
+                Some(g) => g.to_float().reshape(&[p.len()]),
                 None => Tensor::zeros(&[p.len()], p.device()),
             }
         });
@@ -234,7 +234,7 @@ impl Lbfgs {
             for (_, p) in &self.params {
                 let v = p.get();
                 let part = d.narrow(0, offset, v.len()).reshape(v.shape());
-                p.set(&(&v.to_dtype(DType::F32) + &(&part * t as f32)));
+                p.set(&(&v.to_float() + &part.mul_f64(t)));
                 offset += v.len();
             }
         })
@@ -243,7 +243,7 @@ impl Lbfgs {
     fn loss_and_grad(&self, closure: &mut dyn FnMut() -> Tensor) -> (f64, Tensor) {
         let loss = closure();
         let grads = loss.backward();
-        no_grad(|| (loss.item() as f64, self.flat_grad(&grads)))
+        no_grad(|| (loss.item_f64(), self.flat_grad(&grads)))
     }
 
     /// Minimizes the loss that `closure` computes from the parameters, as PyTorch's
@@ -289,7 +289,7 @@ impl Lbfgs {
                 s.h_diag = 1.0;
             } else {
                 let y = &g - prev_flat_grad.as_ref().unwrap();
-                let step = &d * t as f32;
+                let step = d.mul_f64(t);
                 let ys = dot(&y, &step);
                 if ys > 1e-10 {
                     if s.old_dirs.len() == self.history_size {
@@ -306,19 +306,19 @@ impl Lbfgs {
                 let mut al = vec![0.0; s.old_dirs.len()];
                 for i in (0..s.old_dirs.len()).rev() {
                     al[i] = dot(&s.old_stps[i], &q) * s.ro[i];
-                    q = &q - &(&s.old_dirs[i] * al[i] as f32);
+                    q = &q - &s.old_dirs[i].mul_f64(al[i]);
                 }
-                let mut r = &q * s.h_diag as f32;
+                let mut r = q.mul_f64(s.h_diag);
                 for i in 0..s.old_dirs.len() {
                     let be = dot(&s.old_dirs[i], &r) * s.ro[i];
-                    r = &r + &(&s.old_stps[i] * (al[i] - be) as f32);
+                    r = &r + &s.old_stps[i].mul_f64(al[i] - be);
                 }
                 d = r;
             }
             prev_flat_grad = Some(g.clone());
             let prev_loss = loss;
             t = match self.s.n_iter {
-                1 => (1.0 / g.abs().sum().item() as f64).min(1.0) * self.lr as f64,
+                1 => (1.0 / g.abs().sum().item_f64()).min(1.0) * self.lr as f64,
                 _ => self.lr as f64,
             };
             let gtd = dot(&g, &d);
@@ -366,7 +366,7 @@ impl Lbfgs {
             if n_iter == max_iter || evals >= max_eval || optimal {
                 break;
             }
-            if max_abs(&(&d * t as f32)) <= tolerance_change {
+            if max_abs(&d.mul_f64(t)) <= tolerance_change {
                 break;
             }
             if (loss - prev_loss).abs() < tolerance_change {
@@ -471,8 +471,8 @@ impl Optimizer for Lbfgs {
             ) else {
                 return err(&format!("history entry {i} missing or of the wrong length"));
             };
-            dirs.push(y.to_device(&device).to_dtype(DType::F32));
-            stps.push(s.to_device(&device).to_dtype(DType::F32));
+            dirs.push(y.to_device(&device).to_float());
+            stps.push(s.to_device(&device).to_float());
         }
         let mut known: Vec<String> = ["n_iter", "t", "H_diag", "d", "prev_flat_grad", "ro"]
             .map(String::from)
@@ -489,13 +489,13 @@ impl Optimizer for Lbfgs {
         }
         self.s = History {
             n_iter: n_iter[0],
-            d: Some(d.to_device(&device).to_dtype(DType::F32)),
+            d: Some(d.to_device(&device).to_float()),
             t: t[0],
             old_dirs: dirs,
             old_stps: stps,
             ro,
             h_diag: h_diag[0],
-            prev_flat_grad: Some(prev.to_device(&device).to_dtype(DType::F32)),
+            prev_flat_grad: Some(prev.to_device(&device).to_float()),
         };
         Ok(())
     }
