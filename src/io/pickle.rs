@@ -52,6 +52,9 @@ pub(super) enum Object {
     Tensor(TensorSpec),
     /// A `Parameter` of PyTorch 0.1, created empty and filled by `BUILD`.
     EmptyParameter,
+    /// An `argparse.Namespace`, where training scripts keep their arguments, before `BUILD`
+    /// makes it a dict.
+    EmptyNamespace,
 }
 
 #[derive(Clone, Debug)]
@@ -96,7 +99,7 @@ struct Machine<'p, 'r, R> {
     stack: Vec<Value>,
     marks: Vec<usize>,
     memo: HashMap<u64, Value>,
-    /// Entries copied by `OrderedDict(pairs)` calls, which can share one long list.
+    /// Entries copied by `OrderedDict(pairs)` calls and namespaces, which can share one long list.
     copied: usize,
 }
 
@@ -443,18 +446,19 @@ impl<R: Read> Machine<'_, '_, R> {
                     self.stack.push(out);
                 }
                 0x81 => {
-                    // NEWOBJ: only the empty `Parameter` of the oldest files.
+                    // NEWOBJ: the empty `Parameter` of the oldest files and the arguments of a
+                    // training script.
                     let (args, class) = (self.pop()?, self.pop()?);
-                    let parameter = matches!(&class, Value::Global(name)
-                        if &**name == "torch.nn.parameter.Parameter");
-                    if !parameter || !self.pickle.tuple(&args)?.is_empty() {
-                        let class = match &class {
-                            Value::Global(name) => name,
-                            _ => "?",
-                        };
-                        return Err(bad(format!("creating a {class} is not allowed")));
-                    }
-                    self.push_new(Object::EmptyParameter);
+                    let class = match &class {
+                        Value::Global(name) => name,
+                        _ => "?",
+                    };
+                    let empty = self.pickle.tuple(&args)?.is_empty();
+                    self.push_new(match class {
+                        "torch.nn.parameter.Parameter" if empty => Object::EmptyParameter,
+                        "argparse.Namespace" if empty => Object::EmptyNamespace,
+                        _ => return Err(bad(format!("creating a {class} is not allowed"))),
+                    });
                 }
                 b'b' => {
                     let state = self.pop()?;
@@ -489,6 +493,21 @@ impl<R: Read> Machine<'_, '_, R> {
                     return Err(bad("a parameter without data"));
                 };
                 self.pickle.arena[at] = Object::Tensor(spec.clone());
+                Ok(())
+            }
+            Object::EmptyNamespace => {
+                let Value::Ref(state) = state else {
+                    return Err(bad("a Namespace without a dict"));
+                };
+                let Object::Dict(items) = &self.pickle.arena[state] else {
+                    return Err(bad("a Namespace without a dict"));
+                };
+                // Many of them can share one long dict.
+                self.copied = self.copied.saturating_add(items.len());
+                if self.copied > MAX_COPIED {
+                    return Err(bad("too many Namespace entries"));
+                }
+                self.pickle.arena[at] = Object::Dict(items.clone());
                 Ok(())
             }
             _ => Err(bad("BUILD on an object that is not allowed")),

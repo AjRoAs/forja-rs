@@ -422,7 +422,10 @@ impl Walk {
                     .enumerate()
                     .map(|(i, v)| (i.to_string(), v))
                     .collect(),
-                Object::Set(_) | Object::Storage(_) | Object::EmptyParameter => continue,
+                Object::Set(_)
+                | Object::Storage(_)
+                | Object::EmptyParameter
+                | Object::EmptyNamespace => continue,
             };
             if self.items + stack.len() + children.len() > MAX_ITEMS {
                 return Err(bad("structure too large"));
@@ -482,7 +485,10 @@ impl Walk {
                         .map(|v| self.json(pickle, v, depth + 1))
                         .collect::<Result<_>>()?,
                 ),
-                Object::Storage(_) | Object::Tensor(_) | Object::EmptyParameter => J::Null,
+                Object::Storage(_)
+                | Object::Tensor(_)
+                | Object::EmptyParameter
+                | Object::EmptyNamespace => J::Null,
             },
             _ => J::Null,
         })

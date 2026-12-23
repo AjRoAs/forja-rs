@@ -90,6 +90,49 @@ fn nested_checkpoints_and_their_data() {
     assert!(data["none"].is_null() && data["model"]["w"].is_null());
 }
 
+/// Training scripts save their `argparse.Namespace` next to the weights. It is read as a dict.
+#[test]
+fn the_arguments_of_a_training_script_are_data() {
+    let pt = PtFile::from_bytes(include_bytes!("data/pt/args.pt").to_vec()).unwrap();
+    // A tensor inside the arguments is found too.
+    assert_eq!(pt.names().collect::<Vec<_>>(), ["args.mean", "model.w"]);
+    let mean = pt.tensor("args.mean", &Device::cpu()).unwrap();
+    assert_eq!(mean.to_vec(), [0.5, 0.25]);
+    let args = &pt.data().unwrap()["args"];
+    assert_eq!(
+        (&args["lr"], &args["sizes"]),
+        (&serde_json::json!(0.5), &serde_json::json!([3, 4]))
+    );
+    assert_eq!(args["nested"]["deep"], true);
+    // Never filled in, filled with something else, or created with arguments.
+    assert!(
+        read_pt(with_pickle(b"\x80\x02cargparse\nNamespace\n)\x81."))
+            .unwrap()
+            .is_empty()
+    );
+    let wrong = pt_error(with_pickle(b"\x80\x02cargparse\nNamespace\n)\x81K\x01b."));
+    assert!(wrong.contains("without a dict"), "{wrong}");
+    let wrong = pt_error(with_pickle(
+        b"\x80\x02cargparse\nNamespace\nK\x01\x85\x81}b.",
+    ));
+    assert!(
+        wrong.contains("creating a argparse.Namespace is not allowed"),
+        "{wrong}"
+    );
+}
+
+/// Thousands of namespaces over one long dict stop at a limit instead of filling the memory.
+#[test]
+fn namespaces_that_share_a_dict_are_limited() {
+    let mut pickle = b"\x80\x02}q\x00(".to_vec();
+    (0..10_000).for_each(|_| pickle.extend(b"K\x01K\x02"));
+    pickle.extend(b"u0");
+    (0..2_000).for_each(|_| pickle.extend(b"cargparse\nNamespace\n)\x81h\x00b0"));
+    pickle.extend(b"N.");
+    let error = pt_error(with_pickle(&pickle));
+    assert!(error.contains("too many Namespace entries"), "{error}");
+}
+
 fn read_pt(bytes: Vec<u8>) -> forja::Result<BTreeMap<String, Tensor>> {
     let pt = PtFile::from_bytes(bytes)?;
     pt.data()?;

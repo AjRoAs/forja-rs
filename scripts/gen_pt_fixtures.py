@@ -8,6 +8,7 @@ PyTorch no longer writes the TAR format of 0.1, so `tar()` writes it here and Py
 back: the expected values are what `torch.load` returns, not what was meant to be written.
 """
 
+import argparse
 import collections
 import io
 import os
@@ -133,6 +134,9 @@ def main():
               "epoch": 7, "lr": 0.5, "name": "run", "size": torch.Size([1, 2]), "done": False,
               "none": None}
     torch.save(nested, OUT / "nested.pt")
+    args = argparse.Namespace(lr=0.5, sizes=[3, 4], nested=argparse.Namespace(deep=True),
+                              mean=torch.tensor([0.5, 0.25]))
+    torch.save({"model": {"w": torch.ones(2, 3)}, "args": args}, OUT / "args.pt")
     torch.save({"w": torch.ones(2), "x": Evil()}, OUT / "evil.pt")
     torch.save({"w": torch.ones(2), "x": Evil()}, OUT / "evil-legacy.pt",
                _use_new_zipfile_serialization=False)
