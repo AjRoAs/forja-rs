@@ -177,7 +177,7 @@ def names_of(rule):
         owner, _, name = m.rpartition("::")
         by_owner[owner].append(name)
     out = [f"`{i}`" for i in rule.items]
-    out += [f"`{o}::`" + ", ".join(f"`{n}`" for n in names) for o, names in by_owner.items()]
+    out += [f"`{o}::{names[0]}`" if len(names) == 1 else f"`{o}::{{{', '.join(names)}}}`" for o, names in by_owner.items()]
     return ", ".join(out)
 
 
