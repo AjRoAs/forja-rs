@@ -1,0 +1,636 @@
+# Paridad con Burn
+
+Generado por `scripts/burn_parity.py`; no editar a mano. Es la fuente de verdad de las tarjetas de paridad del tablero `forja`.
+
+Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión y commit).
+
+## Resumen
+
+| Sección | Falta | A medias | Equivalente | Igual | No aplica | Total |
+|---|---|---|---|---|---|---|
+| [burn](#burn) | 0 | 0 | 0 | 0 | 1 | 1 |
+| [burn-tensor](#burn-tensor) | 59 | 25 | 39 | 15 | 38 | 176 |
+| [burn-std](#burn-std) | 17 | 21 | 16 | 1 | 42 | 97 |
+| [burn-core](#burn-core) | 51 | 6 | 3 | 0 | 12 | 72 |
+| [burn-nn](#burn-nn) | 97 | 36 | 61 | 10 | 3 | 207 |
+| [burn-optim](#burn-optim) | 59 | 13 | 19 | 0 | 21 | 112 |
+| [burn-train](#burn-train) | 224 | 8 | 0 | 0 | 0 | 232 |
+| [burn-dataset](#burn-dataset) | 51 | 2 | 0 | 0 | 0 | 53 |
+| [burn-store](#burn-store) | 20 | 3 | 5 | 0 | 10 | 38 |
+| [burn-vision](#burn-vision) | 28 | 1 | 0 | 0 | 8 | 37 |
+| [burn-signal](#burn-signal) | 1 | 6 | 0 | 3 | 2 | 12 |
+| [burn-linalg](#burn-linalg) | 27 | 1 | 0 | 0 | 1 | 29 |
+| [burn-rl](#burn-rl) | 17 | 0 | 0 | 0 | 0 | 17 |
+| [burn-shard](#burn-shard) | 16 | 0 | 0 | 0 | 0 | 16 |
+| [burn-remote](#burn-remote) | 31 | 0 | 0 | 0 | 11 | 42 |
+| [burn-router](#burn-router) | 7 | 0 | 0 | 0 | 38 | 45 |
+| [burn-fusion](#burn-fusion) | 28 | 0 | 0 | 0 | 16 | 44 |
+| [burn-capture](#burn-capture) | 11 | 0 | 0 | 0 | 0 | 11 |
+| [burn-ir](#burn-ir) | 0 | 15 | 0 | 0 | 131 | 146 |
+| [burn-instrument](#burn-instrument) | 36 | 0 | 0 | 0 | 0 | 36 |
+| [burn-pack](#burn-pack) | 20 | 0 | 0 | 0 | 2 | 22 |
+| [pytorch-reader](#pytorch-reader) | 13 | 0 | 0 | 0 | 6 | 19 |
+| [burn-dispatch](#burn-dispatch) | 0 | 0 | 0 | 0 | 28 | 28 |
+| [burn-autodiff](#burn-autodiff) | 0 | 0 | 9 | 0 | 21 | 30 |
+| [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
+| [burn-backend](#burn-backend) | 47 | 4 | 0 | 0 | 90 | 141 |
+| [feature](#feature) | 24 | 4 | 15 | 0 | 5 | 48 |
+| [onnx](#onnx) | 29 | 71 | 0 | 87 | 27 | 214 |
+| **Elementos** | 913 | 216 | 167 | 116 | 514 | 1926 |
+| **Con métodos, campos y variantes** | 4059 | 1031 | 971 | 232 | 2278 | 8571 |
+
+- **Igual:** forja lo tiene con el mismo nombre o el del operador de Rust.
+- **Equivalente:** una sola llamada, operador o tipo de forja hace lo mismo con otro nombre.
+- **A medias:** forja cubre parte; la fila dice qué falta.
+- **Falta:** no hay una función que lo haga, aunque se pueda componer con varias.
+- **No aplica:** pieza interna de Burn o decisión de diseño distinta; la fila da el motivo.
+
+Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y variantes toman su estado salvo que tengan fila propia (`Tipo::método`). «Igual» y «equivalente» salen de leer el código de los dos; quien los comprueba es la tarjeta de cada área y, al final, la auditoría.
+
+## Huecos por tarjeta
+
+| Tarjeta | | Filas | Elementos | Métodos y opciones sueltos |
+|---|---|---|---|---|
+| `t_ddf775a2` | Operaciones de tensor que faltan | 36 | 34 | 124 |
+| `t_5994ee74` | Capas, activaciones e inicializadores | 44 | 137 | 61 |
+| `t_5651b411` | Funciones de pérdida | 7 | 37 | 0 |
+| `t_577d5344` | Optimizadores, planificadores y precisión mixta | 12 | 72 | 5 |
+| `t_c1d2354f` | Leer .pt y utilidades de carga de pesos | 16 | 62 | 8 |
+| `t_b0b56e00` | Datasets y carga de datos | 5 | 70 | 0 |
+| `t_96302893` | Bucle de entrenamiento, checkpoints y panel | 5 | 122 | 0 |
+| `t_8b1fdcbb` | Métricas | 3 | 76 | 0 |
+| `t_01541d63` | Aprendizaje por refuerzo | 3 | 53 | 0 |
+| `t_c463a62b` | Álgebra lineal, señal y visión | 10 | 65 | 2 |
+| `t_d980e06e` | Cuantización de activaciones y calibración | 5 | 19 | 4 |
+| `t_90eb5d8d` | Fusión automática, captura de grafos y autotune | 8 | 63 | 3 |
+| `t_bac63bb1` | Varias GPU, colectivas y modelo repartido | 13 | 62 | 19 |
+| `t_4edf298c` | Ejecución remota y enrutado | 5 | 41 | 1 |
+| `t_88cfe822` | Control del dispositivo, errores y perfilado | 24 | 115 | 35 |
+| `t_ab765b00` | no_std y dispositivos embebidos | 1 | 1 | 0 |
+| `t_194ab5ae` | ONNX: subgrafos y operadores que faltan | 2 | 100 | 0 |
+| `t_c0e0fbd0` | Calcular en 64 bits en CPU | 1 | 0 | 3 |
+
+Los de una tarjeta: `python scripts/burn_parity.py --card ID`.
+
+## Cómo se actualiza
+
+- **Al cerrar un hueco:** mover sus nombres en `scripts/burn_parity.txt` de `falta` o `medias` a `igual` o `equiv` y ejecutar `python scripts/burn_parity.py`. Falla si algo se queda sin estado, si un hueco no tiene tarjeta o si se cita un nombre que forja no define.
+- **Con otra versión de Burn:** `scripts/burn_api.py` vuelve a sacar la lista del JSON de rustdoc (`build` y luego `list`), y el comparador señala lo que cambió.
+- **No salen en la lista:** los métodos de traits de Rust implementados (`Add`, `Clone`, `From`), lo marcado `doc(hidden)` y lo que depende de features que no se compilan aquí (`metal`, `wgpu-msl`, `cpu`, `x86-v4`, `apple-amx`), que están en la sección [feature](#feature).
+
+## burn
+
+Solo reexporta los demás crates; aquí queda lo que es suyo.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| no aplica | `cubecl/*` | CubeCL es el lenguaje de kernels de Burn. En forja un kernel propio se da en Rust, WGSL y C: `custom::Kernel` y `Tensor::launch` |  |
+
+## burn-tensor
+
+En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman referencias.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `Tensor::``try_into_data`, `try_into_data_as`, `try_into_data_dtype`, `try_into_scalar`, `try_into_scalar_async`, `try_into_vec_as`, `try_to_data`, `try_to_data_as`, `try_to_data_dtype`, `try_to_vec_as` | si la GPU falla al leer, forja hace `panic!` | `t_88cfe822` |
+| falta | `Tensor::``is_autodiff`, `is_require_grad`, `is_tracked` | el campo `requires_grad` es privado | `t_ddf775a2` |
+| falta | `Tensor::``acos`, `acosh`, `asin`, `asinh`, `atan`, `atan2`, `atanh`, `cosh`, `hypot`, `sinh`, `tan` | `examples/onnx_ops` compone las hiperbólicas y `tan`; los arcos no se pueden componer con precisión | `t_ddf775a2` |
+| falta | `Tensor::``fmod`, `fmod_scalar`, `remainder`, `remainder_scalar`, `round_to` | se componen con `trunc`, `floor` y `round` | `t_ddf775a2` |
+| falta | `Tensor::``bitwise_and`, `bitwise_and_scalar`, `bitwise_left_shift`, `bitwise_left_shift_scalar`, `bitwise_not`, `bitwise_or`, `bitwise_or_scalar`, `bitwise_right_shift`, `bitwise_right_shift_scalar`, `bitwise_xor`, `bitwise_xor_scalar` | necesitan variantes nuevas de `Binary` en todos los backends | `t_ddf775a2` |
+| falta | `Tensor::``all`, `all_dim`, `any`, `any_dim`, `bool_and`, `bool_not`, `bool_or`, `bool_xor` | hoy, con `minimum`, `maximum` y `eq` sobre `Bool` | `t_ddf775a2` |
+| falta | `Tensor::``all_close`, `contains_nan`, `is_close`, `is_finite`, `is_inf`, `is_nan` | se componen con comparaciones | `t_ddf775a2` |
+| falta | `Tensor::``max`, `max_abs`, `max_abs_dim`, `max_abs_dims`, `max_dims`, `min`, `min_dims`, `nan_max`, `nan_max_dim`, `nan_min`, `nan_min_dim`, `prod`, `prod_dims` | solo hay reducciones de un eje | `t_ddf775a2` |
+| falta | `Tensor::``max_dim_with_indices`, `min_dim_with_indices` | hoy, dos llamadas | `t_ddf775a2` |
+| falta | `Tensor::``cov`, `cummax`, `cummin`, `median`, `median_with_indices`, `var`, `var_mean`, `var_mean_bias` | `var_axes` divide por `n`, no por `n - 1` | `t_ddf775a2` |
+| falta | `Tensor::``arange`, `arange_step`, `cartesian_grid`, `diag_mask`, `eye`, `one_hot_fill`, `tril_mask`, `triu_mask` | hoy se crean en el host con `from_i32` | `t_ddf775a2` |
+| falta | `Tensor::``argwhere`, `argwhere_async`, `gather_nd`, `mask_scatter`, `mask_scatter_async`, `mask_select`, `mask_select_async`, `nonzero`, `nonzero_async`, `scatter_nd` | `examples/onnx_ops` los compone leyendo los índices en el host | `t_ddf775a2` |
+| falta | `Tensor::``select_assign`, `select_dim`, `slice_assign`, `slice_fill` | `put` y `tensor_scatter` cubren casos sueltos | `t_ddf775a2` |
+| falta | `Tensor::``chunk`, `iter_dim`, `roll`, `roll_dim`, `split`, `split_with_sizes`, `stack`, `sum_dims_squeeze` | se componen con `narrow`, `cat` y `reshape` | `t_ddf775a2` |
+| falta | `Tensor::``categorical` | sin muestreo de una distribución categórica | `t_ddf775a2` |
+| falta | `Tensor::``cross`, `dot` | con el resto de productos de `burn-linalg` | `t_c463a62b` |
+| falta | `Tensor::``all_gather`, `all_reduce`, `all_to_all`, `broadcast`, `from_shards`, `into_shards`, `is_distributed`, `reduce_scatter`, `set_distributed`, `shard_dims`, `sharding` | `parallel::DataParallel` promedia gradientes por la CPU y no reparte tensores | `t_bac63bb1` |
+| falta | `Tensor::``capture_id` | identifica un tensor en un grafo capturado | `t_90eb5d8d` |
+| falta | `DimIter` | iterar por un eje | `t_ddf775a2` |
+| falta | `PrintOptions`, `set_print_options` | `Debug` solo escribe forma, tipo y dispositivo: falta mostrar los valores | `t_ddf775a2` |
+| falta | `DEFAULT_ATOL`, `DEFAULT_RTOL`, `check_closeness` | comparar tensores con tolerancia | `t_ddf775a2` |
+| falta | `cartesian_grid`, `GridIndexing`, `GridOptions`, `GridSparsity`, `IndexPos`, `meshgrid`, `meshgrid_stack` | rejillas de coordenadas | `t_ddf775a2` |
+| falta | `celu`, `hard_shrink`, `log_sigmoid`, `prelu`, `quiet_softmax`, `selu`, `shrink`, `soft_shrink`, `softmin`, `softsign`, `tanhshrink`, `threshold`, `thresholded_relu` | varias están compuestas en `examples/onnx_ops` | `t_5994ee74` |
+| falta | `AttentionCache` | caché por lotes con longitudes distintas en cada fila, y por páginas; `nn::KvCache` tiene una sola longitud | `t_5994ee74` |
+| falta | `adaptive_avg_pool1d`, `adaptive_avg_pool2d`, `adaptive_avg_pool3d` | pooling a un tamaño de salida | `t_5994ee74` |
+| falta | `ctc_loss` | CTC | `t_5651b411` |
+| falta | `Device::``capture`, `capture_scope` | grafo a partir de tensores | `t_90eb5d8d` |
+| falta | `Device::``configure`, `settings` | tipo por defecto del dispositivo | `t_88cfe822` |
+| falta | `Device::``flush`, `memory_cleanup`, `memory_persistent_allocations`, `release`, `staging`, `sync` | cola y memoria del dispositivo; hoy `sync` se hace leyendo un elemento | `t_88cfe822` |
+| falta | `Device::``measure_device_peaks`, `measure_host_link`, `measure_link`, `measure_peaks`, `measure_telemetry`, `mode`, `open_profile_window`, `profile`, `profile_with` | medir velocidad, tiempos y consumo | `t_88cfe822` |
+| falta | `Device::``remote_options` | dispositivos de otra máquina | `t_4edf298c` |
+| falta | `Device::``shard_members`, `shard_options` | un dispositivo hecho de varios | `t_bac63bb1` |
+| falta | `DeviceConfig` | tipo por defecto del dispositivo | `t_88cfe822` |
+| falta | `WgpuInitError`, `WgpuSetup`, `wgpu` | usar un `wgpu::Device` que ya abrió la aplicación (por ejemplo, para dibujar el resultado sin copiarlo) | `t_88cfe822` |
+| falta | `BuildStamp`, `ComputeEnvironment`, `EnvironmentBundle`, `EnvironmentSummary`, `PruneOptions`, `PruneTally`, `Pruned`, `RecordPruning`, `TunePruning`, `BundleDescription`, `ReadBundle` | guardar en disco los kernels compilados y las medidas | `t_88cfe822` |
+| falta | `ProfileDuration`, `ProfileTicks`, `TimingMethod`, `ExecutionModeGuard`, `ExecutionStatisticsReader`, `ProfileWindow` | perfilado | `t_88cfe822` |
+| falta | `RemoteHost`, `RemoteOptions`, `RemoteServer` | cliente y servidor | `t_4edf298c` |
+| falta | `ShardOptions`, `DistributedContext` | tensores repartidos | `t_bac63bb1` |
+| falta | `Graph`, `capture` | grabar un tramo y repetirlo sin volver a encolar cada operación (grafos de CUDA) | `t_90eb5d8d` |
+| a medias | `transaction::Transaction` | `Tensor::to_vec`, `Tensor::to_vec_async`, una lectura por tensor; falta leer varios con una sola espera | `t_ddf775a2` |
+| a medias | `Tensor::``select` | `Tensor::index_select`; falta que los índices puedan ser un tensor del dispositivo: hoy son `&[u32]` del host | `t_ddf775a2` |
+| a medias | `Tensor::``equal_elem`, `equal_scalar`, `greater_elem`, `greater_equal_elem`, `greater_equal_scalar`, `greater_scalar`, `lower_elem`, `lower_equal_elem`, `lower_equal_scalar`, `lower_scalar`, `not_equal_elem`, `not_equal_scalar` | comparan dos tensores (`Tensor::gt`); falta comparar con un número sin crear uno con `Tensor::full` | `t_ddf775a2` |
+| a medias | `Tensor::``powf_scalar`, `powi_scalar` | `Tensor::powf`, solo para bases no negativas; falta el exponente entero con base negativa sin crear un tensor | `t_ddf775a2` |
+| a medias | `Tensor::``powi` | `Tensor::pow`; falta la potencia exacta de enteros: pasa por `f32` y pierde cifras desde 2^24 | `t_ddf775a2` |
+| a medias | `Tensor::``to_device` | `Tensor::to_device` copia el valor; falta que el gradiente cruce de un dispositivo a otro, necesario para repartir un modelo | `t_bac63bb1` |
+| a medias | `Tensor::``pad` | `Tensor::pad`, `Tensor::pad_value`; faltan los modos `Reflect` y `Edge` | `t_ddf775a2` |
+| a medias | `Tensor::``slice`, `slice_dim` | `Tensor::narrow`, un eje y sin paso; falta cortar varios ejes con rangos, pasos e índices negativos | `t_ddf775a2` |
+| a medias | `Tensor::``take` | `Tensor::index_select` con índices de un eje; faltan índices de cualquier rango | `t_ddf775a2` |
+| a medias | `Tensor::``quantize`, `quantize_dynamic` | `Tensor::quantize` (formatos de GGUF), `BlockWeight::quantize` y `Tensor::quantize_linear`; falta elegir escala y tipo con un esquema general y cuantizar activaciones | `t_d980e06e` |
+| a medias | `TensorCreationOptions` | cada constructor de forja toma el dispositivo; falta dar el tipo al crear, hoy con `Tensor::to_dtype` después | `t_88cfe822` |
+| a medias | `DEFAULT_SOFTPLUS_THRESHOLD`, `softplus`, `softplus_with_threshold` | `Tensor::softplus`; faltan `beta` y el umbral | `t_5994ee74` |
+| a medias | `embedding` | `Tensor::select`; falta que los índices puedan ser un tensor del dispositivo | `t_ddf775a2` |
+| a medias | `interpolate`, `interpolate3d` | `Tensor::resize`, un eje por llamada, con más modos de coordenadas y antialias; falta Lanczos | `t_ddf775a2` |
+| a medias | `attention`, `attention_fallback` | `nn::attention` con GQA, máscara, causal y escala; faltan `softcap`, ventana deslizante y causal alineada arriba a la izquierda. La versión fusionada es de la tarjeta de velocidad de LLM, `t_c11d4f07` | `t_5994ee74` |
+| a medias | `cross_entropy_with_logits` | `Tensor::cross_entropy` con índices de clase; faltan probabilidades como objetivo | `t_5651b411` |
+| a medias | `CalibrationRange`, `QuantizationParameters`, `compute_q_params`, `compute_range` | `Session::calibrate` da el rango de cada valor de un grafo; falta para un tensor suelto y pasarlo a escala y cero | `t_d980e06e` |
+| a medias | `Device::``capabilities`, `description`, `enumerate_physical`, `hardware_identities`, `supports_dtype` | `Device::list` y `Device::name`; falta saber que `gpu:0` y `cuda:0` son la misma tarjeta, y arquitectura, controlador y tipos admitidos | `t_88cfe822` |
+| a medias | `Device::``measure_memory` | `Device::memory` da total y libre, solo en Vulkan; falta lo reservado y lo usado, y las demás API | `t_88cfe822` |
+| a medias | `Device::``external` | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja | `t_88cfe822` |
+| a medias | `Device::``wgpu_options` | `Device::open`; faltan opciones de memoria y de tareas por envío | `t_88cfe822` |
+| a medias | `AdapterLuid`, `DeviceIdentity`, `PciAddress`, `PciVendor`, `PhysicalDevice`, `PhysicalGpu` | `DeviceInfo`; falta agrupar las API de una misma tarjeta | `t_88cfe822` |
+| a medias | `MemoryConfiguration`, `WgpuBackend`, `WgpuOptions`, `WgpuSetupOptions` | `Device::open`; faltan opciones de memoria, API gráfica y tareas por envío | `t_88cfe822` |
+| equivalente | `Tensor::``add_scalar`, `deg2rad`, `div_scalar`, `mul_scalar`, `rad2deg`, `sub_scalar` | los operadores `+ - * /` con un `f32` |  |
+| equivalente | `Tensor::``log` | `Tensor::ln` |  |
+| equivalente | `Tensor::``argmax`, `argmin` | `Tensor::argmax_axis`, `Tensor::argmin_axis` |  |
+| equivalente | `Tensor::``max_dim`, `mean_dim`, `min_dim`, `prod_dim`, `sum_dim` | `Tensor::sum_axis`, `Tensor::mean_axis`, `Tensor::max_axis`, `Tensor::min_axis`, `Tensor::prod_axis` |  |
+| equivalente | `Tensor::``mean_dims`, `sum_dims` | `Tensor::sum_axes`, `Tensor::mean_axes` |  |
+| equivalente | `Tensor::``var_bias` | `Tensor::var_axes` |  |
+| equivalente | `Tensor::``argsort`, `argsort_descending`, `sort`, `sort_descending`, `sort_descending_with_indices`, `sort_with_indices` | `Tensor::sort`, que devuelve valores e índices |  |
+| equivalente | `Tensor::``argtopk`, `topk`, `topk_with_indices` | `Tensor::topk`, que devuelve valores e índices |  |
+| equivalente | `Tensor::``gather` | `Tensor::take_along_axis`, que lee los índices en el host |  |
+| equivalente | `Tensor::``scatter` | `Tensor::scatter_along_axis` y `Tensor::scatter_reduce`, que leen los índices en el host |  |
+| equivalente | `Tensor::``repeat_dim` | `Tensor::repeat` |  |
+| equivalente | `Tensor::``equal`, `greater`, `greater_equal`, `lower`, `lower_equal`, `not_equal` | `Tensor::eq`, `Tensor::ne`, `Tensor::gt`, `Tensor::ge`, `Tensor::lt`, `Tensor::le` |  |
+| equivalente | `Tensor::``mask_fill`, `mask_where` | `Tensor::masked_fill`, `Tensor::where_` |  |
+| equivalente | `Tensor::``max_pair`, `min_pair` | `Tensor::maximum`, `Tensor::minimum` |  |
+| equivalente | `Tensor::``clamp_max`, `clamp_min` | `Tensor::clamp` con un límite infinito |  |
+| equivalente | `Tensor::``powf` | `Tensor::pow` |  |
+| equivalente | `Tensor::``swap_dims`, `t`, `transpose` | `Tensor::transpose` |  |
+| equivalente | `Tensor::``movedim` | `Tensor::permute` |  |
+| equivalente | `Tensor::``flatten`, `squeeze`, `squeeze_dim`, `squeeze_dims`, `unsqueeze`, `unsqueeze_dim`, `unsqueeze_dims` | `Tensor::reshape` |  |
+| equivalente | `Tensor::``unfold` | `Tensor::as_strided` |  |
+| equivalente | `Tensor::``grid_sample_2d` | `Tensor::grid_sample` |  |
+| equivalente | `Tensor::``dims` | `Tensor::shape` |  |
+| equivalente | `Tensor::``bool`, `cast`, `dequantize`, `float`, `int` | `Tensor::to_dtype` |  |
+| equivalente | `Tensor::``empty`, `empty_like`, `full_like`, `ones_like`, `zeros_like` | `Tensor::zeros`, `Tensor::ones` y `Tensor::full` con `x.shape()` |  |
+| equivalente | `Tensor::``from_bool`, `from_data`, `from_floats`, `from_ints` | `Tensor::from_vec`, `Tensor::from_i32`, `Tensor::from_bytes` |  |
+| equivalente | `Tensor::``into_data`, `into_data_as`, `into_data_dtype`, `to_data`, `to_data_as`, `to_data_dtype` | `Tensor::to_vec`, `Tensor::to_vec_i32`, `Tensor::to_bytes` |  |
+| equivalente | `Tensor::``into_data_async`, `into_scalar`, `into_scalar_async`, `to_data_async` | `Tensor::to_vec_async`, `Tensor::item`, `Tensor::item_async` |  |
+| equivalente | `Tensor::``random`, `random_like` | `Tensor::randn`, `Tensor::uniform`, con un `Rng` explícito |  |
+| equivalente | `Tensor::``autodiff`, `from_inner`, `require_grad`, `set_require_grad` | `Tensor::requires_grad` |  |
+| equivalente | `Tensor::``inner`, `without_autodiff` | `Tensor::detach` |  |
+| equivalente | `Tensor::``grad`, `grad_remove`, `grad_replace` | `Grads::get`, `Grads::remove`, `Grads::insert` |  |
+| equivalente | `Tensor::``gradient_checkpointing_strategy`, `with_gradient_checkpointing_strategy` | `Tensor::checkpoint`: se elige el tramo a mano, no por operación |  |
+| equivalente | `einsum`, `EinsumOperand` | `Tensor::einsum` |  |
+| equivalente | `Gradients` | `Grads` |  |
+| equivalente | `read_sync`, `try_read_sync` | `Tensor::to_vec` |  |
+| equivalente | `affine_grid_2d` | `Tensor::affine_grid`, también en 3D |  |
+| equivalente | `gelu`, `gelu_approximate` | `Tensor::gelu_erf` y `Tensor::gelu`: los nombres están al revés que en Burn |  |
+| equivalente | `hardtanh`, `relu6` | `Tensor::clamp` |  |
+| equivalente | `conv1d`, `conv2d`, `conv3d` | `Tensor::conv`, `Tensor::conv2d` |  |
+| equivalente | `conv_transpose1d`, `conv_transpose2d`, `conv_transpose3d` | `Tensor::conv_transpose` |  |
+| equivalente | `deform_conv2d` | `Tensor::deform_conv` |  |
+| equivalente | `avg_pool1d`, `avg_pool2d`, `avg_pool3d` | `Tensor::avg_pool` |  |
+| equivalente | `max_pool1d`, `max_pool2d`, `max_pool3d` | `Tensor::max_pool` |  |
+| equivalente | `max_pool1d_with_indices`, `max_pool2d_with_indices`, `max_pool3d_with_indices` | `Tensor::max_pool_with_indices` |  |
+| equivalente | `fold4d`, `unfold4d` | `Tensor::unfold`, `Tensor::fold` |  |
+| equivalente | `linear` | `Tensor::matmul_t` |  |
+| equivalente | `layer_norm` | `Tensor::normalize` |  |
+| equivalente | `BatchNormTrainOutput`, `batch_norm`, `batch_norm_train` | `nn::BatchNorm` |  |
+| equivalente | `Device` | `Device` |  |
+| equivalente | `Device::``cuda`, `flex`, `new`, `vulkan`, `webgpu`, `wgpu` | `Device::open` con `cuda:N`, `gpu:N` o `cpu` |  |
+| equivalente | `Device::``enumerate` | `Device::list` |  |
+| equivalente | `Device::``seed` | `Rng::new`: el generador es un valor, no un estado del dispositivo |  |
+| equivalente | `DeviceFilter`, `DeviceIndex`, `DeviceKind`, `DeviceType`, `Devices` | `DeviceKind`, `DeviceInfo` y el identificador de texto |  |
+| igual | `Tensor` | `Tensor` |  |
+| igual | `Tensor::``abs`, `backward`, `cat`, `ceil`, `clamp`, `cos`, `cumprod`, `cumsum`, `detach`, `device`, `dtype`, `einsum`, `erf`, `exp`, `expand`, `expm1`, `flip`, `floor`, `full`, `len`, `log1p`, `matmul`, `mean`, `narrow`, `one_hot`, `ones`, `permute`, `rank`, `recip`, `repeat`, `reshape`, `round`, `shape`, `sign`, `sin`, `sqrt`, `square`, `sum`, `tanh`, `tril`, `triu`, `trunc`, `zeros` | mismo nombre |  |
+| igual | `Tensor::``add`, `div`, `mul`, `neg`, `sub` | los operadores `+ - * /` |  |
+| igual | `bf16`, `f16` | tipos del crate `half`; en un tensor, `DType::F16` y `DType::BF16` |  |
+| igual | `elu`, `glu`, `hard_sigmoid`, `hard_swish`, `leaky_relu`, `log_softmax`, `mish`, `relu`, `sigmoid`, `silu`, `softmax`, `tanh` | mismo nombre |  |
+| no aplica | `Tensor::``can_mut`, `extract`, `inplace` | los tensores de forja son inmutables y se toman por referencia, así que no hay que sacar el valor para operar |  |
+| no aplica | `Tensor::``from_bridge`, `from_dispatch`, `from_primitive`, `into_bridge`, `into_dispatch`, `new`, `try_into_primitive` | paso a los tensores internos del backend; un kernel propio usa `Tensor::launch` |  |
+| no aplica | `Bool`, `BridgeTensor`, `Float`, `Int`, `Kind`, `TensorKind`, `Cast`, `Autodiff`, `Basic`, `FloatMath`, `Numeric`, `Ordered`, `kind::Transaction` | tipos y traits que marcan la clase de tensor en compilación; en forja el tipo es un valor, `DType` |  |
+| no aplica | `BroadcastArgs`, `MovedimArgs`, `ReshapeArgs`, `ZeroDimPlaceholders`, `IntoPadding`, `indexing/*` | conversiones de argumentos; forja toma `&[usize]` e `isize` |  |
+| no aplica | `BackendPrimitive`, `PrimitiveConversionError` | acceso a los tensores internos de un backend de Burn |  |
+| no aplica | `AllocationProperty`, `BackTrace`, `DeviceId` | piezas internas de CubeCL |  |
+| no aplica | `flex32` | tipo de CubeCL para que la GPU elija precisión; en forja se elige `F16`, `BF16` o `F32` |  |
+| no aplica | `assert_shape`, `debug_assert_shape` | con rango dinámico basta `assert_eq!(x.shape(), ..)` |  |
+| no aplica | `avg_pool2d_backward`, `avg_pool3d_backward`, `conv2d_weight_backward`, `max_pool2d_with_indices_backward`, `max_pool3d_with_indices_backward` | gradientes que forja calcula dentro de `Tensor::backward` |  |
+| no aplica | `avg_pool_output_size`, `conv_output_size`, `conv_transpose_output_size`, `interpolate3d_output_size`, `interpolate_output_size`, `max_pool_output_size` | cálculo de formas; en forja lo hacen `ConvOptions` y `PoolOptions` por dentro |  |
+| no aplica | `Device::``autodiff`, `gradient_checkpointing`, `gradient_checkpointing_strategy`, `inner`, `is_autodiff`, `without_autodiff` | en forja la derivación se activa en el tensor, con `Tensor::requires_grad`, no en el dispositivo |  |
+| no aplica | `Device::``as_dispatch` | paso a la pieza interna de Burn |  |
+
+## burn-std
+
+Tipos básicos que Burn reexporta.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `Tolerance`, `TensorData::``assert_approx_eq`, `assert_eq`, `assert_within_range`, `assert_within_range_inclusive`, `check_approx_eq`, `check_eq` | comparar con tolerancia y decir dónde difieren | `t_ddf775a2` |
+| falta | `ExecutionError` | recuperarse de un fallo de la GPU, como quedarse sin memoria | `t_88cfe822` |
+| falta | `DeviceSettings` | tipo por defecto del dispositivo | `t_88cfe822` |
+| falta | `download_file_as_bytes` | descargas con barra de progreso | `t_b0b56e00` |
+| falta | `s`, `SliceOps`, `Slice`, `SliceArg`, `SliceIter` | rangos con paso sobre varios ejes | `t_ddf775a2` |
+| falta | `IntRange`, `IntRangeArg`, `IntRangeError` | rangos de enteros para `arange` | `t_ddf775a2` |
+| falta | `DistributedConfig`, `ReduceOperation`, `ReshardingTally`, `Sharding`, `Shards` | tensores repartidos | `t_bac63bb1` |
+| a medias | `DType::``F64`, `I64`, `U64` | `DType::F64`, `DType::I64` y `DType::U64` se guardan enteros; falta calcular en 64 bits | `t_c0e0fbd0` |
+| a medias | `Distribution`, `DistributionSampler`, `DistributionSamplerKind` | `Tensor::randn`, `Tensor::uniform`; falta Bernoulli, y media y desviación en la normal | `t_ddf775a2` |
+| a medias | `AttentionModuleOptions`, `CausalAlignment` | `nn::attention` admite `causal` y `scale`; faltan `softcap`, `sliding_window` y la alineación `TopLeft` | `t_5994ee74` |
+| a medias | `InterpolateMode` | `Interpolation`; falta `Lanczos3` | `t_ddf775a2` |
+| a medias | `PadMode` | `Tensor::pad_value`; faltan `Reflect` y `Edge` | `t_ddf775a2` |
+| a medias | `BlockLayout`, `Calibration`, `QParamTensor`, `QParams`, `QuantAcc`, `QuantConfig`, `QuantPropagation`, `BlockExtent`, `BlockScale`, `BlockSize`, `QuantScheme`, `QuantStore`, `QuantValue`, `ScaleDtype` | `BlockFormat` y los `DType` de GGUF cubren pesos de 2 a 8 bits, NVFP4 y MX; falta un esquema con bloques de cualquier forma, a lo largo de cualquier eje, que valga también para activaciones | `t_d980e06e` |
+| equivalente | `TensorData` | `Vec<f32>`, `Vec<i32>` o bytes con `Tensor::from_vec`, `Tensor::to_vec`, `Tensor::from_bytes` |  |
+| equivalente | `RandomKey` | `Rng`, que se guarda con `Rng::state` |  |
+| equivalente | `AvgPoolOptions`, `MaxPoolOptions` | `PoolOptions` |  |
+| equivalente | `ConvOptions`, `ConvTransposeOptions`, `DeformConvOptions`, `PaddedConvOptions` | `ConvOptions`, con relleno distinto a cada lado |  |
+| equivalente | `UnfoldOptions` | los argumentos de `Tensor::unfold` |  |
+| equivalente | `GridSampleMode`, `GridSampleOptions`, `GridSamplePaddingMode` | `GridMode`, `GridPadding`; además, cúbico |  |
+| equivalente | `CoordinateTransformMode` | `Coordinates`, con 6 modos |  |
+| equivalente | `InterpolateMode::``Bicubic`, `Bilinear`, `Nearest`, `NearestExact` | `Interpolation::Cubic`, `Interpolation::Linear`, `Nearest::Floor`, `Nearest::RoundPreferCeil` |  |
+| equivalente | `Interpolate3dOptions`, `InterpolateOptions` | `Resize` y los argumentos de `Tensor::resize` |  |
+| equivalente | `IndexingUpdateOp` | `ScatterReduce`, que además tiene la media |  |
+| igual | `DType` | `DType`, con más tipos |  |
+| no aplica | `DType::``Flex32`, `QFloat`, `finfo`, `is_int`, `is_uint`, `name` | `Flex32` es de CubeCL; los cuantizados son tipos normales en forja y el resto son consultas sobre el `enum` |  |
+| no aplica | `BoolDType`, `BoolStore`, `FloatDType`, `IntDType` | subconjuntos de `DType` para distinguirlos en compilación |  |
+| no aplica | `DataError`, `TensorReadError`, `DeviceError`, `ShardingError`, `ShardsError` | errores de operaciones que en forja son `panic!` o no existen; ver `ExecutionError` |  |
+| no aplica | `BurnConfig`, `config` | configuración global desde un archivo; forja no tiene estado global que configurar |  |
+| no aplica | `Element`, `ElementAdd`, `ElementComparison`, `ElementConversion`, `ElementEq`, `ElementLimits`, `ElementOrdered`, `ElementRandom`, `ToElement`, `Scalar` | conversión genérica de números; forja usa `f32`, `i32` y bytes |  |
+| no aplica | `ParamId` | los parámetros se identifican por su nombre |  |
+| no aplica | `TensorContainer` | contenedor interno de gradientes; `Grads` |  |
+| no aplica | `MetadataError`, `SmallVec`, `calculate_matmul_output`, `shape` | formas de CubeCL; en forja una forma es `&[usize]` |  |
+| no aplica | `DecodedScales`, `QPARAM_ALIGN`, `QuantizedBytes`, `QuantizedPart`, `QuantizedPartsError`, `check_quantized_parts`, `coarser_scales_size`, `coarser_shape`, `inner_level`, `level_shape`, `params_shape`, `quantizable`, `quantized_data_len`, `scale_size`, `scale_to_dtype` | disposición en memoria de los cuantizados de Burn; la de forja es la de cada formato |  |
+
+## burn-core
+
+Módulos, parámetros, registros y carga de datos.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `Module::``into_record_group` | guardar solo un grupo de parámetros | `t_c1d2354f` |
+| falta | `Module::``collect_devices`, `devices`, `fork`, `num_params`, `to_device` | hoy se crea el modelo en cada dispositivo y se copian los pesos | `t_5994ee74` |
+| falta | `Module::``freeze`, `freeze_group`, `no_grad`, `set_require_grad`, `set_require_grad_group`, `unfreeze`, `unfreeze_group` | hoy se entrena un subconjunto de `params`, pero los demás siguen calculando su gradiente | `t_5994ee74` |
+| falta | `Module::``apply_reparameterization` | sustituir un peso por una función de otros | `t_5994ee74` |
+| falta | `Reparameterization`, `Reparameterizer` | sustituir un peso por una función de otros | `t_5994ee74` |
+| falta | `Attribute`, `Content`, `DisplaySettings`, `ModuleDisplay`, `ModuleDisplayDefault`, `extract_type_name` | imprimir la estructura y el número de parámetros | `t_5994ee74` |
+| falta | `ModuleMapper`, `ModuleVisitor` | `Module::params` recorre los parámetros; falta recorrer también las capas y sus tipos, útil para cuantizar o congelar por clase de capa | `t_5994ee74` |
+| falta | `Config`, `ConfigError`, `config_to_json` | guardar y leer la configuración de un modelo en JSON. Decidir junto con el `derive` de módulos | `t_5994ee74` |
+| falta | `Param::``set_require_grad` | congelar un parámetro | `t_5994ee74` |
+| falta | `Param::``reparameterization` | sustituir un peso por una función de otros | `t_5994ee74` |
+| falta | `ParamMapper`, `Param::``load_mapper`, `save_mapper`, `transform_for_load`, `transform_for_save` | cambiar un peso al cargarlo o guardarlo | `t_c1d2354f` |
+| falta | `ParamGroup`, `ParamGroupError` | grupos de parámetros por nombre o expresión regular; también para congelar, cuantizar y LoRA | `t_577d5344` |
+| falta | `DTypePolicy` | quedarse con el tipo del archivo en vez del del modelo | `t_c1d2354f` |
+| falta | `DataLoader`, `DataLoaderIterator`, `Progress`, `BatchDataLoader`, `Batcher`, `DataLoaderBuilder`, `Message`, `MultiThreadDataLoader`, `split_dataloader`, `BatchStrategy`, `FixBatchStrategy` | `examples/mnist` hace los lotes a mano | `t_b0b56e00` |
+| falta | `HiddenSignal`, `InputSignal`, `LayerParallelism`, `LayerSequence`, `OutputSignal`, `DistributedLayer`, `DistributedLayeredModel`, `HeldStage`, `StagedLayers`, `InputPart`, `MiddlePart`, `OutputPart`, `PipelineParts`, `InferencePipeline`, `DeviceMemory`, `LayerMemory`, `LayerPlacement`, `LayerStage`, `OutputMemory`, `PipelineSchedule`, `PipelineShape`, `StagePass`, `AutodiffSignal` | modelo repartido por capas entre dispositivos | `t_bac63bb1` |
+| a medias | `Module::``train`, `valid` | `BatchNorm::training` capa a capa; falta cambiar todo el modelo de una vez | `t_5994ee74` |
+| a medias | `Module::``quantize_weights`, `quantize_weights_group` | `Param::quantize` y `Param::convert`, parámetro a parámetro; falta aplicarlo al modelo entero, eligiendo por nombre | `t_d980e06e` |
+| a medias | `Module::``apply_lora`, `apply_qlora` | `Linear::add_lora`, capa a capa y también sobre pesos cuantizados; falta aplicarlo por grupo de nombres, y en `Embedding` y convoluciones | `t_5994ee74` |
+| a medias | `Lora`, `QLora`, `LoraAdapter` | `nn::Lora`; faltan tipo propio, desviación inicial y elegir capas por nombre | `t_5994ee74` |
+| a medias | `Quantizer` | `Param::quantize`; falta un esquema general para el modelo entero | `t_d980e06e` |
+| a medias | `ModuleRecord`, `RecordError` | `io::save_params`, `io::load_params`, `io::load_params_from_bytes`; falta aceptar que falten o sobren claves | `t_c1d2354f` |
+| equivalente | `Module` | `nn::Module`: se implementa a mano con `forward` y `params`, sin `derive` |  |
+| equivalente | `Module::``map`, `visit` | `Module::params` y `Param::set` |  |
+| equivalente | `Module::``into_record`, `load_file`, `load_record`, `save_file`, `try_load_file`, `try_load_record` | `io::save_params`, `io::load_params` |  |
+| equivalente | `Param` | `nn::Param` |  |
+| equivalente | `Param::``base`, `consume`, `from_bool`, `from_data`, `from_tensor`, `initialized`, `into_value`, `val` | `Param::new`, `Param::get` |  |
+| equivalente | `Param::``map`, `with_value` | `Param::set` |  |
+| equivalente | `Param::``adapter` | `Linear::lora` |  |
+| equivalente | `RunningState` | un `Param` fuera del optimizador, como `BatchNorm::running_mean` |  |
+| equivalente | `ModuleRecord::``cast_to_module_dtype`, `from_bytes`, `into_bytes`, `is_empty`, `len`, `load`, `save` | `io::from_bytes`, `io::to_bytes`, `io::load`, `io::save`; al cargar se convierte al tipo del parámetro |  |
+| no aplica | `Module::``materialize` | los parámetros de forja se crean al construir la capa, no al usarlos |  |
+| no aplica | `Param::``init_mapper`, `is_initialized`, `lazy_device`, `lazy_dtype`, `lazy_shape`, `uninitialized` | inicialización diferida: en forja los parámetros existen desde el principio |  |
+| no aplica | `Param::``from_mapped_value`, `id` | se identifican por nombre |  |
+| no aplica | `Parameter`, `ParameterValue`, `Ignored`, `Flag`, `list_param_ids` | piezas del `derive` de Burn |  |
+| no aplica | `Cuda`, `ExtensionType`, `Wgpu`, `cuda`, `empty`, `Devices`, `serde` | nombres que Burn reexporta para sus macros y extensiones |  |
+
+## burn-nn
+
+Las capas de forja son `struct` con campos públicos; las opciones que en Burn van en `XConfig` son argumentos de `new` o campos.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `Celu`, `CeluConfig`, `HardShrink`, `HardShrinkConfig`, `LogSigmoid`, `PRelu`, `PReluConfig`, `RRelu`, `RReluConfig`, `Selu`, `Shrink`, `ShrinkConfig`, `SoftShrink`, `SoftShrinkConfig`, `Softsign`, `Tanhshrink`, `Threshold`, `ThresholdConfig`, `ThresholdedRelu`, `ThresholdedReluConfig` | activaciones; varias están compuestas en `examples/onnx_ops` | `t_5994ee74` |
+| falta | `SwiGlu`, `SwiGluConfig` | capa con sus dos `Linear` | `t_5994ee74` |
+| falta | `Activation`, `ActivationConfig`, `Normalization`, `NormalizationConfig` | elegir la activación o la normalización de un modelo por configuración | `t_5994ee74` |
+| falta | `Initializer` | los constructores usan siempre la inicialización uniforme de PyTorch | `t_5994ee74` |
+| falta | `SwiGluConfig::``initializer`, `with_initializer`, `MultiHeadAttentionConfig::``initializer`, `with_initializer`, `Conv1dConfig::``initializer`, `with_initializer`, `Conv2dConfig::``initializer`, `with_initializer`, `Conv3dConfig::``initializer`, `with_initializer`, `ConvTranspose1dConfig::``initializer`, `with_initializer`, `ConvTranspose2dConfig::``initializer`, `with_initializer`, `ConvTranspose3dConfig::``initializer`, `with_initializer`, `DeformConv2dConfig::``initializer`, `with_initializer`, `EmbeddingConfig::``initializer`, `with_initializer`, `LinearConfig::``initializer`, `with_initializer`, `BiRnnConfig::``initializer`, `with_initializer`, `RnnConfig::``initializer`, `with_initializer`, `BiGruConfig::``initializer`, `with_initializer`, `GruConfig::``initializer`, `with_initializer`, `BiLstmConfig::``initializer`, `with_initializer`, `LstmConfig::``initializer`, `with_initializer`, `TransformerDecoderConfig::``initializer`, `with_initializer`, `TransformerEncoderConfig::``initializer`, `with_initializer`, `PositionWiseFeedForwardConfig::``initializer`, `with_initializer` | elegir la inicialización al crear la capa | `t_5994ee74` |
+| falta | `Reduction` | elegir la reducción | `t_5651b411` |
+| falta | `BinaryCrossEntropyLoss`, `BinaryCrossEntropyLossConfig`, `CosineEmbeddingLoss`, `CosineEmbeddingLossConfig`, `CTCLoss`, `CTCLossConfig`, `GaussianNLLLoss`, `GaussianNLLLossConfig`, `HingeEmbeddingLoss`, `HingeEmbeddingLossConfig`, `HuberLoss`, `HuberLossConfig`, `KLDivLoss`, `KLDivLossConfig`, `LpLoss`, `LpLossConfig`, `MarginRankingLoss`, `MarginRankingLossConfig`, `MultiMarginLoss`, `MultiMarginLossConfig`, `PoissonNllLoss`, `PoissonNllLossConfig`, `RNNTLoss`, `RNNTLossConfig`, `SmoothL1Loss`, `SmoothL1LossConfig`, `SoftMarginLoss`, `TripletMarginLoss`, `TripletMarginLossConfig` | hoy solo `cross_entropy` y `mse` | `t_5651b411` |
+| falta | `CrossAttention`, `CrossAttentionCache`, `CrossAttentionConfig` | capa de atención cruzada | `t_5994ee74` |
+| falta | `GeneratePaddingMask`, `SeqLengthOption`, `generate_autoregressive_mask`, `generate_padding_mask` | máscaras a partir de longitudes; la causal ya la aplica `attention` | `t_5994ee74` |
+| falta | `PositionalEncoding`, `PositionalEncodingConfig`, `generate_sinusoids` | posiciones sinusoidales | `t_5994ee74` |
+| falta | `TransformerEncoderAutoregressiveCache`, `TransformerEncoderLayerAutoregressiveCache` | generar con el bloque paso a paso | `t_5994ee74` |
+| falta | `TransformerDecoder`, `TransformerDecoderAutoregressiveCache`, `TransformerDecoderConfig`, `TransformerDecoderInput`, `TransformerDecoderLayer`, `TransformerDecoderLayerAutoregressiveCache` | decodificador con atención cruzada | `t_5994ee74` |
+| falta | `LpPool1d`, `LpPool1dConfig`, `LpPool2d`, `LpPool2dConfig` | `examples/onnx_ops` lo compone con `avg_pool` | `t_5994ee74` |
+| falta | `AdaptiveAvgPool1d`, `AdaptiveAvgPool1dConfig`, `AdaptiveAvgPool2d`, `AdaptiveAvgPool2dConfig`, `AdaptiveAvgPool3d`, `AdaptiveAvgPool3dConfig` | pooling a un tamaño de salida | `t_5994ee74` |
+| falta | `PixelShuffle`, `PixelShuffleConfig`, `PixelUnshuffle`, `PixelUnshuffleConfig` | `examples/onnx_ops` lo compone (`DepthToSpace`) | `t_5994ee74` |
+| falta | `CosineSimilarity`, `CosineSimilarityConfig`, `PairwiseDistance`, `PairwiseDistanceConfig` | distancias entre vectores | `t_5994ee74` |
+| falta | `GaussianNoise`, `GaussianNoiseConfig` | ruido al entrenar | `t_5994ee74` |
+| falta | `LayerNormConfig::``bias`, `with_bias` | capa sin sesgo | `t_5994ee74` |
+| falta | `LocalResponseNorm`, `LocalResponseNormConfig` | `examples/onnx_ops` lo compone (`LRN`) | `t_5994ee74` |
+| a medias | `Softplus`, `SoftplusConfig` | `Tensor::softplus`; faltan `beta` y el umbral | `t_5994ee74` |
+| a medias | `CrossEntropyLoss`, `CrossEntropyLossConfig` | `Tensor::cross_entropy`, media de índices de clase; faltan suavizado, pesos por clase, índice ignorado y probabilidades como objetivo | `t_5651b411` |
+| a medias | `MseLoss` | `Tensor::mse`, siempre la media; faltan las demás reducciones | `t_5651b411` |
+| a medias | `MhaInput`, `MhaOutput`, `MultiHeadAttention`, `MultiHeadAttentionConfig` | `nn::SelfAttention` y `nn::attention`; faltan atención cruzada, máscara de relleno, dropout, sesgos opcionales y devolver los pesos | `t_5994ee74` |
+| a medias | `MhaCache` | `nn::KvCache`; falta la de atención cruzada, que se calcula una vez | `t_5994ee74` |
+| a medias | `TransformerEncoder`, `TransformerEncoderConfig`, `TransformerEncoderInput`, `TransformerEncoderLayer`, `PositionWiseFeedForward`, `PositionWiseFeedForwardConfig` | `nn::TransformerBlock`: norma antes, GELU y 4 veces el ancho; faltan norma después, otra activación o ancho, dropout y máscaras | `t_5994ee74` |
+| a medias | `DeformConv2d`, `DeformConv2dConfig` | `Tensor::deform_conv`; falta la capa | `t_5994ee74` |
+| a medias | `PaddingConfig1d`, `PaddingConfig2d`, `PaddingConfig3d` | `ConvOptions::padding`, distinto a cada lado; falta `Same` | `t_5994ee74` |
+| a medias | `InterpolateMode` | `Interpolation`; falta `Lanczos` | `t_ddf775a2` |
+| a medias | `Embedding`, `EmbeddingConfig` | `nn::Embedding`; falta que los índices puedan ser un tensor del dispositivo: hoy son `&[u32]` del host | `t_ddf775a2` |
+| a medias | `BiLstm`, `BiLstmConfig`, `Lstm`, `LstmConfig` | `nn::Lstm`, de varias capas y bidireccional, y `nn::lstm` con estado inicial; faltan en la capa el estado inicial, recorte, activaciones propias y `input_forget` | `t_5994ee74` |
+| a medias | `BiGru`, `BiGruConfig`, `Gru`, `GruConfig` | `nn::gru`, una dirección con los pesos como argumento; faltan la capa, el recorte y otras activaciones | `t_5994ee74` |
+| a medias | `BiRnn`, `BiRnnConfig`, `Rnn`, `RnnConfig` | `nn::rnn`, una dirección con los pesos como argumento; faltan la capa y el recorte | `t_5994ee74` |
+| equivalente | `Elu`, `EluConfig`, `GLU`, `HardSigmoid`, `HardSigmoidConfig`, `HardSwish`, `LeakyRelu`, `LeakyReluConfig`, `Mish`, `Relu`, `Sigmoid`, `SiLU`, `Tanh` | el método de `Tensor` del mismo nombre; no hay una capa para cada activación |  |
+| equivalente | `Gelu` | `Tensor::gelu_erf` y, aproximada, `Tensor::gelu` |  |
+| equivalente | `Hardtanh`, `HardtanhConfig`, `Relu6` | `Tensor::clamp` |  |
+| equivalente | `Initializer::``Constant`, `Normal`, `Ones`, `Uniform`, `Zeros` | `Param::new` con `Tensor::full`, `Tensor::randn`, `Tensor::ones`, `Tensor::uniform` o `Tensor::zeros` |  |
+| equivalente | `TensorCache` | `nn::KvCache` |  |
+| equivalente | `RotaryEncoding`, `RotaryEncodingConfig` | `nn::Rope`, con las posiciones como argumento en vez de una tabla de tamaño fijo |  |
+| equivalente | `Conv1d`, `Conv1dConfig`, `Conv2d`, `Conv2dConfig`, `Conv3d`, `Conv3dConfig` | `nn::Conv`, `nn::Conv2d` |  |
+| equivalente | `ConvTranspose1d`, `ConvTranspose1dConfig`, `ConvTranspose2d`, `ConvTranspose2dConfig`, `ConvTranspose3d`, `ConvTranspose3dConfig` | `nn::ConvTranspose` |  |
+| equivalente | `PaddingConfig1d::``Explicit`, `Valid`, `PaddingConfig2d::``Explicit`, `Valid`, `PaddingConfig3d::``Explicit`, `Valid` | `ConvOptions::padding` |  |
+| equivalente | `AvgPool1d`, `AvgPool1dConfig`, `AvgPool2d`, `AvgPool2dConfig`, `AvgPool3d`, `AvgPool3dConfig` | `Tensor::avg_pool` con `PoolOptions` |  |
+| equivalente | `MaxPool1d`, `MaxPool1dConfig`, `MaxPool2d`, `MaxPool2dConfig`, `MaxPool3d`, `MaxPool3dConfig` | `Tensor::max_pool` con `PoolOptions` |  |
+| equivalente | `Fold4d`, `Fold4dConfig`, `Unfold4d`, `Unfold4dConfig` | `Tensor::fold`, `Tensor::unfold` |  |
+| equivalente | `Interpolate1d`, `Interpolate1dConfig`, `Interpolate2d`, `Interpolate2dConfig`, `Interpolate3d`, `Interpolate3dConfig` | `Tensor::resize`, un eje por llamada |  |
+| equivalente | `InterpolateMode::``Cubic`, `Linear`, `Nearest`, `NearestExact` | `Interpolation::Cubic`, `Interpolation::Linear`, `Interpolation::Nearest` |  |
+| equivalente | `Dropout`, `DropoutConfig` | `nn::dropout`, con un `Rng` explícito |  |
+| equivalente | `InstanceNorm`, `InstanceNormConfig` | `nn::GroupNorm` con un grupo por canal |  |
+| equivalente | `RnnState`, `LstmState`, `OptionalInitialLstmState` | los tensores `h` y `c` de `nn::lstm` |  |
+| igual | `Linear`, `LinearConfig` | `nn::Linear` |  |
+| igual | `BatchNorm`, `BatchNormConfig` | `nn::BatchNorm` |  |
+| igual | `GroupNorm`, `GroupNormConfig` | `nn::GroupNorm`; sin parámetros, `nn::group_norm` |  |
+| igual | `LayerNorm`, `LayerNormConfig` | `nn::LayerNorm` |  |
+| igual | `RmsNorm`, `RmsNormConfig` | `nn::RmsNorm` |  |
+| no aplica | `LinearLayout`, `SwiGluConfig::``layout`, `with_layout`, `LinearConfig::``layout`, `with_layout` | forja guarda siempre `[salida, entrada]`, como PyTorch |  |
+| no aplica | `Identity` | con `struct` normales basta no llamar a la capa |  |
+| no aplica | `GateController` | pieza interna de las capas recurrentes de Burn |  |
+
+## burn-optim
+
+Hoy forja tiene `Sgd` con momento, `AdamW`, recorte de gradientes y planificadores sin estado.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `GradientClipping::``Norm`, `GradientClippingConfig::``Norm` | recorte por la norma de cada parámetro; forja recorta por la norma conjunta | `t_577d5344` |
+| falta | `LrSchedulerConfig::``Composed`, `Noam` | planificadores | `t_577d5344` |
+| falta | `ComposedLrScheduler`, `ComposedLrSchedulerConfig`, `SchedulerReduction`, `NoamLrScheduler`, `NoamLrSchedulerConfig` | combinar planificadores (producto, suma, media) y Noam | `t_577d5344` |
+| falta | `ModuleLrScheduler`, `ModuleLrSchedulerConfig`, `ModuleLearningRate` | una tasa por grupo de parámetros | `t_577d5344` |
+| falta | `Adam`, `AdamConfig`, `AdamState`, `WeightDecay`, `WeightDecayConfig`, `WeightDecayState` | Adam con decaimiento L2 | `t_577d5344` |
+| falta | `Adafactor`, `AdafactorConfig`, `AdafactorState`, `AccumulatorRecord`, `AdaGrad`, `AdaGradConfig`, `AdaGradState`, `Adan`, `AdanConfig`, `AdanState`, `AdaptiveNesterovMomentumState`, `Lamb`, `LambConfig`, `LambState`, `LBFGS`, `LBFGSConfig`, `LBFGSState`, `LineSearchFn`, `Lion`, `LionConfig`, `LionState`, `AdjustLrFn`, `Muon`, `MuonConfig`, `MuonState`, `CenteredState`, `RmsProp`, `RmsPropConfig`, `RmsPropMomentum`, `RmsPropMomentumState`, `RmsPropState`, `SquareAvgState` | optimizadores | `t_577d5344` |
+| falta | `OptimizerGroupSettings`, `AccumulatorStorage`, `AdamMomentStorage`, `OptimizerPrecision`, `OptimizerManagedState`, `StatisticCodec`, `OptimizerStateStorage`, `DirectWeights`, `FullMasterWeights`, `WeightStorage`, `ModuleOptimizer::``with_precision` | precisión mixta: copia maestra y tipo del estado | `t_577d5344` |
+| falta | `GradientsParams::``to_device`, `Optimizer::``to_device` | mover gradientes y estado del optimizador a otro dispositivo | `t_bac63bb1` |
+| falta | `MultiGradientsParams`, `GradAdaptor`, `ModuleOptimizer::``step_multi` | dar el paso con gradientes repartidos en varios dispositivos | `t_bac63bb1` |
+| falta | `TrainingPipeline` | entrenar un modelo repartido por capas | `t_bac63bb1` |
+| a medias | `Momentum`, `MomentumConfig`, `MomentumState`, `Sgd`, `SgdConfig`, `SgdState` | `Sgd` con momento; faltan Nesterov, amortiguación y decaimiento de pesos | `t_577d5344` |
+| a medias | `AdaptiveMomentumState`, `MomentRecord`, `AdamW`, `AdamWConfig`, `AdamWState` | `AdamW`; faltan AMSGrad y el decaimiento «cauto» | `t_577d5344` |
+| a medias | `ModuleOptimizer`, `OptimizerRecord` | `Optimizer::step`, `Optimizer::state`, `Optimizer::load_state` e `io::save_checkpoint`; faltan grupos de parámetros con su propio optimizador | `t_577d5344` |
+| equivalente | `GradientClipping`, `GradientClippingConfig` | `optim::clip_grad_norm`, `optim::clip_grad_value` |  |
+| equivalente | `GradientClipping::``GlobalNorm`, `Value`, `clip_gradient`, `GradientClippingConfig::``GlobalNorm`, `Value`, `init` | `optim::clip_grad_norm`, `optim::clip_grad_value` |  |
+| equivalente | `DynLrScheduler`, `LrScheduler`, `LrSchedulerConfig` | `Schedule`, una función del paso sin estado que guardar |  |
+| equivalente | `ConstantLr`, `CosineAnnealingLrScheduler`, `CosineAnnealingLrSchedulerConfig`, `ExponentialLrScheduler`, `ExponentialLrSchedulerConfig`, `LinearLrScheduler`, `LinearLrSchedulerConfig`, `SequentialLrScheduler`, `SequentialLrSchedulerConfig`, `StepLrScheduler`, `StepLrSchedulerConfig` | `Schedule::Constant`, `Schedule::Cosine`, `Schedule::Exponential`, `Schedule::Linear`, `Schedule::Step`, `Schedule::Then` |  |
+| equivalente | `Optimizer` | el trait `optim::Optimizer` |  |
+| equivalente | `GradientsAccumulator`, `GradientsParams` | `Grads`, con `Grads::add` y `Grads::scale` para acumular |  |
+| no aplica | `LearningRate`, `LrDecayState` | alias de tipos |  |
+| no aplica | `LrSchedulerClone`, `LrSchedulerRecord`, `CosineAnnealingLrSchedulerState`, `ExponentialLrSchedulerState`, `LinearLrSchedulerState`, `NoamLrSchedulerState`, `StepLrSchedulerState` | un planificador sin estado no tiene nada que guardar |  |
+| no aplica | `optim::RecordState`, `optim::StateMappable`, `MappableOptimizer`, `DynOptimizer`, `DynState`, `mappable::StateMappable`, `OptimizerStateMapper`, `state::RecordState`, `StateSink`, `StateSource`, `join_index`, `join_path` | cómo guarda Burn el estado de un optimizador; en forja es `Optimizer::state` |  |
+
+## burn-train
+
+forja no tiene bucle de entrenamiento: `examples/mnist` lo escribe a mano.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `LearnerModel`, `EvaluationResult`, `Evaluator`, `EvalMetricRegistration`, `EvalTextMetricRegistration`, `EvaluatorBuilder`, `EvaluatorComponentTypes`, `EvaluatorComponentTypesMarker`, `ApplicationLoggerInstaller`, `FileApplicationLoggerInstaller`, `Interrupter`, `Interruption`, `Learner`, `ClassificationOutput`, `MultiLabelClassificationOutput`, `CloneEarlyStoppingStrategy`, `EarlyStoppingStrategy`, `MetricEarlyStoppingStrategy`, `StoppingCondition`, `TrainingError`, `RegressionOutput`, `TrainMetricRegistration`, `TrainTextMetricRegistration`, `SequenceOutput`, `LearnerSummary`, `LearnerSummaryConfig`, `summary::MetricEntry`, `MetricSummary`, `SummaryMetrics`, `MetricRegistration`, `OnOptimizerStep`, `SupervisedTraining`, `SupervisedTrainingEventProcessor`, `TextMetricRegistration`, `TrainLoader`, `ValidLoader`, `MultiDeviceStepError`, `WorkerFailure`, `CustomLearningStrategy`, `SupervisedLearningStrategy`, `TrainingComponents`, `TrainingStrategy`, `InferenceStep`, `LearningResult`, `TrainOutput`, `TrainStep`, `AsyncLogger`, `Logger`, `FileLogger`, `InMemoryLogger`, `FileMetricLogger`, `InMemoryMetricLogger`, `MetricLogger`, `EvaluationProgressLogger`, `ProgressSnapshot`, `TrainingProgressLogger`, `Adaptor`, `Metric`, `MetricAttributes`, `MetricDefinition`, `base::MetricEntry`, `MetricId`, `MetricMetadata`, `MetricName`, `Numeric`, `NumericAttributes`, `NumericEntry`, `SerializedEntry`, `format_float`, `LossInput`, `LossMetric`, `OptimizerStepOutput`, `LearningRateMetric`, `AsyncProcessorEvaluation`, `AsyncProcessorTraining`, `EvaluationItem`, `EvaluatorEvent`, `EventProcessorEvaluation`, `EventProcessorTraining`, `ItemLazy`, `LearnerEvent`, `TrainingItem`, `EventProcessorError`, `EventProcessorFailure`, `MetricError`, `FormatOptions`, `NumericMetricState`, `PredictionAccumulatorState`, `Aggregate`, `Direction`, `EpochSummary`, `Event`, `EventStore`, `MetricsUpdate`, `NumericMetricUpdate`, `Split`, `EventStoreClient`, `EvaluationName`, `MetricState`, `MetricsRenderer`, `MetricsRendererEvaluation`, `MetricsRendererTraining`, `CliMetricsRenderer`, `default_renderer`, `TuiMetricsRendererWrapper` | bucle, eventos, registros y panel | `t_96302893` |
+| falta | `AsyncCheckpointer`, `CheckpointingAction`, `CheckpointingStrategy`, `ComposedCheckpointingStrategy`, `ComposedCheckpointingStrategyBuilder`, `KeepLastNCheckpoints`, `MetricCheckpointingStrategy` | qué checkpoints conservar, y guardarlos en segundo plano | `t_96302893` |
+| falta | `ModuleSharder`, `MultiDeviceOptim`, `ExecutionStrategy::``DistributedDataParallel`, `ddp` | varios procesos, y optimizador repartido | `t_bac63bb1` |
+| falta | `AccuracyInput`, `AccuracyMetric`, `AucPrMetric`, `AurocMetric`, `BleuInput`, `BleuScore`, `BleuSmoothing`, `CerInput`, `CharErrorRate`, `ClassReduction`, `ConfusionStatsInput`, `CpuTemperature`, `CpuUse`, `CudaMetric`, `FBetaScoreMetric`, `HammingScore`, `HammingScoreInput`, `IterationSpeedMetric`, `MaeMetric`, `MatthewsCorrelationCoefficientMetric`, `CpuMemory`, `MseMetric`, `PerplexityInput`, `PerplexityMetric`, `PrecisionMetric`, `R2ScoreMetric`, `RecallMetric`, `RegressionInput`, `RougeLInput`, `RougeLScore`, `ConfusionStatsState`, `TopKAccuracyInput`, `TopKAccuracyMetric`, `WerInput`, `WordErrorRate` | métricas | `t_8b1fdcbb` |
+| falta | `ClipOutput`, `ClipVisualEncoder`, `ClipVisualEncoderConfig`, `AfineDHead`, `AfineDHeadConfig`, `AfineQHead`, `AfineQHeadConfig`, `Afine`, `AfineConfig`, `DiceInput`, `DiceMetric`, `DiceMetricConfig`, `Dists`, `DistsConfig`, `InceptionV3FeatureExtractor`, `Fid`, `FidConfig`, `AlexFeatureExtractor`, `Lpips`, `LpipsAlex`, `LpipsConfig`, `LpipsNet`, `LpipsSqueeze`, `LpipsVgg`, `FireModule`, `SqueezeFeatureExtractor`, `VggFeatureExtractor`, `get_backbone_weights_url`, `get_lpips_weights_url`, `load_pretrained_weights`, `try_load_pretrained_weights`, `MsSsimInput`, `MsSsimMetric`, `MsSsimMetricConfig`, `PsnrInput`, `PsnrMetric`, `PsnrMetricConfig`, `SsimInput`, `SsimMetric`, `SsimMetricConfig` | métricas de imagen | `t_8b1fdcbb` |
+| falta | `RLCheckpointer`, `RLAgentRecord`, `RLComponentsMarker`, `RLComponentsTypes`, `RLEventProcessorType`, `RLPolicyRecord`, `AgentEnvAsyncLoop`, `AsyncAgentEnvLoopConfig`, `MultiAgentEnvLoop`, `AgentEnvBaseLoop`, `AgentEnvLoop`, `TimeStep`, `Trajectory`, `OffPolicyConfig`, `OffPolicyStrategy`, `EpisodeSummary`, `AgentMetricRegistration`, `AgentTextMetricRegistration`, `EpisodeMetricRegistration`, `EpisodeTextMetricRegistration`, `RLResult`, `RLTraining`, `CustomRLStrategy`, `RLComponents`, `RLStrategies`, `RLStrategy`, `AgentEvaluationEvent`, `RLEvent`, `RLEventProcessor`, `CumulativeRewardInput`, `CumulativeRewardMetric`, `EpisodeLengthInput`, `EpisodeLengthMetric`, `ExplorationRateInput`, `ExplorationRateMetric` | aprendizaje por refuerzo | `t_01541d63` |
+| a medias | `Checkpoint`, `Checkpointer`, `CheckpointerError`, `FileCheckpointer`, `LearningCheckpointer` | `io::save_checkpoint`, `io::load_checkpoint`; falta borrar los viejos y guardar el planificador y el cargador de datos | `t_96302893` |
+| a medias | `MultiDevicesTrainStep`, `MultiTrainOutput`, `ExecutionStrategy` | `parallel::DataParallel`; falta usarlo desde el bucle | `t_96302893` |
+
+## burn-dataset
+
+Crate nuevo, `crates/forja-data`.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `SpeechCommandClass`, `SpeechCommandsDataset`, `SpeechItem`, `SpeechItemRaw`, `Dataset`, `DataframeDataset`, `DataframeDatasetError`, `DatasetError`, `FakeDataset`, `InMemDataset`, `DatasetIterator`, `Result`, `SqliteDataset`, `SqliteDatasetError`, `SqliteDatasetStorage`, `SqliteDatasetWriter`, `RowError`, `AgNewsDataset`, `AgNewsItem`, `TextData`, `TextDatasetItem`, `TextFolderDataset`, `TextLoaderError`, `HuggingfaceDatasetLoader`, `ImporterError`, `ComposedDataset`, `Mapper`, `MapperDataset`, `RngSource`, `SizeConfig`, `PartialDataset`, `SamplerDataset`, `SamplerDatasetOptions`, `SelectionDataset`, `iota`, `shuffled_indices`, `ShuffledDataset`, `Window`, `Windows`, `WindowsDataset`, `WindowsIterator`, `CifarDataset`, `CifarType`, `Annotation`, `BoundingBox`, `ImageDatasetItem`, `ImageFolderDataset`, `ImageLoaderError`, `PixelData`, `PixelDepth`, `SegmentationMask` | datasets, transformaciones y fuentes | `t_b0b56e00` |
+| a medias | `MnistDataset`, `MnistItem` | `examples/mnist` lee los archivos IDX; falta descargarlos | `t_b0b56e00` |
+| no aplica | `ImporterError::``FailToDownloadPythonDependencies`, `PythonNotInstalled`, `VenvNotInitialized` | Burn descarga de Hugging Face con Python; forja debe leer Parquet sin él |  |
+
+## burn-store
+
+Carga y guardado de pesos.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `BurnToPyTorchAdapter`, `PyTorchToBurnAdapter`, `from_pytorch`, `PytorchStore`, `PytorchStoreError` | leer `.pt`; los nombres y formas de forja ya son los de PyTorch, así que no hace falta adaptar pesos | `t_c1d2354f` |
+| falta | `BurnpackStore` | formato de Burn | `t_c1d2354f` |
+| falta | `PathFilter`, `KeyRemapper`, `map_indices_contiguous`, `map_indices_contiguous_except` | elegir y renombrar claves | `t_c1d2354f` |
+| falta | `ChainAdapter`, `IdentityAdapter`, `ModuleAdapter`, `ModuleContext` | transformar un peso al cargar | `t_c1d2354f` |
+| falta | `Applier`, `ApplyError`, `ApplyResult` | informe de claves aplicadas, saltadas, ausentes y sobrantes | `t_c1d2354f` |
+| falta | `NoGrouping`, `QuantizedGroup`, `TensorGrouping` | juntar códigos y escalas de otro formato en un tensor; `nn::QuantLinear` ya lo hace para GPTQ, AWQ, bitsandbytes y NVFP4 | `t_c1d2354f` |
+| a medias | `SafetensorsEntry`, `SafetensorsStore`, `SafetensorsStoreError` | `io::load`, `io::save`, `io::from_bytes`, `io::to_bytes`; falta renombrar, filtrar, transponer y cargar en parte | `t_c1d2354f` |
+| a medias | `SafetensorsStore::``clear_metadata`, `default_metadata`, `metadata` | `io::save_checkpoint` guarda metadatos; falta en `io::save` | `t_c1d2354f` |
+| equivalente | `SafetensorsStore::``File`, `Memory`, `from_bytes`, `from_file`, `get_bytes`, `overwrite` | `io::load`, `io::save`, `io::from_bytes`, `io::to_bytes` |  |
+| equivalente | `FloatCastAdapter`, `HalfPrecisionAdapter` | `Param::convert`; al cargar, se convierte al tipo del parámetro |  |
+| equivalente | `Collector`, `ModuleSnapshot`, `ModuleStore` | `Module::params` con `io::save_params` y `io::load_params` |  |
+| no aplica | `SafetensorsDtype` | tipo del crate `safetensors` |  |
+| no aplica | `MaybeSendSync`, `data_len`, `deferred`, `from_data`, `from_tensor`, `into_data`, `map_data`, `to_data`, `StoreTensor` | lectura diferida interna; en forja `io::gguf` lee cada tensor cuando se pide |  |
+
+## burn-vision
+
+Decidir en la tarjeta si va en un crate aparte.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `KernelShape`, `create_structuring_element`, `Point`, `Size`, `ColorConversion`, `BoxBlur`, `BoxBlurConfig`, `MedianBlur`, `MedianBlurConfig`, `filter2d`, `median`, `BorderType`, `ConnectedStats`, `ConnectedStatsOptions`, `Connectivity`, `MorphOptions`, `MorphOptionsBuilder`, `NmsOptions`, `ConnectedComponents`, `Morphology`, `Nms`, `BatchDisplayOpts`, `ColorDisplayOpts`, `ImageDimOrder`, `TensorDisplayOptions`, `save_tensor_as_image` | visión | `t_c463a62b` |
+| falta | `GramMatrixLoss`, `GramMatrixLossConfig` | pérdida de estilo | `t_5651b411` |
+| a medias | `Transform2D` | `Tensor::affine_grid` y `Tensor::grid_sample`; falta construir y componer las matrices | `t_c463a62b` |
+| no aplica | `dispatch_bool_dtype`, `dispatch_int_dtype`, `BoolVisionOps`, `ConnectedStatsPrimitive`, `ConnectedStatsPrimitiveMetadata`, `FloatVisionOps`, `IntVisionOps`, `VisionBackend` | lo que implementa un backend de Burn |  |
+
+## burn-signal
+
+Las de forja son productos con matrices de senos: exactas, con gradiente y de coste `O(n²)`.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `istft` | STFT inversa | `t_c463a62b` |
+| a medias | `cfft`, `ifft`, `irfft`, `rfft` | `Tensor::dft`; falta la FFT rápida | `t_c463a62b` |
+| a medias | `StftOptions`, `stft` | `Tensor::stft`; faltan `center`, `win_length` y la FFT rápida | `t_c463a62b` |
+| igual | `blackman_window`, `hamming_window`, `hann_window` | mismo nombre |  |
+| no aplica | `register_fft_ops`, `SignalOps` | lo que implementa un backend de Burn |  |
+
+## burn-linalg
+
+Nada de álgebra lineal densa todavía.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `cholesky`, `cosine_similarity`, `det`, `diag`, `lu`, `matvec`, `outer`, `outer_dim`, `qr`, `solve`, `svd`, `trace`, `Norm`, `l0_norm`, `l0_norm_dims`, `l1_norm`, `l1_norm_dims`, `l2_norm`, `l2_norm_dims`, `lp_norm`, `lp_norm_dims`, `max_abs_norm`, `max_abs_norm_dims`, `min_abs_norm`, `min_abs_norm_dims`, `vector_norm`, `vector_norm_dims` | álgebra lineal | `t_c463a62b` |
+| a medias | `vector_normalize` | `Tensor::lp_normalize`, con p 1 o 2; faltan otras normas y `eps` | `t_c463a62b` |
+| no aplica | `LinalgOps` | lo que implementa un backend de Burn |  |
+
+## burn-rl
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `Environment`, `EnvironmentInit`, `StepResult`, `AsyncPolicy`, `ActionContext`, `Batchable`, `LearnerTransitionBatch`, `Policy`, `PolicyLearner`, `PolicyState`, `RLTrainOutput`, `ToAction`, `ToObservation`, `Transition`, `TransitionBatch`, `TransitionBuffer`, `SliceAccess` | entornos, políticas y memoria de transiciones | `t_01541d63` |
+
+## burn-shard
+
+Experimental también en Burn.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `ShardBackend`, `CollectiveMember`, `CollectiveOpHandler`, `CollectiveOpRegistry`, `CustomOpPlan`, `CustomOpRule`, `ShardCustomOps`, `MemberDevice`, `ShardError`, `ShardedComputeDevice`, `SplitGathers`, `ConvPass`, `Linearity`, `OpKind`, `ReducedDims`, `ReductionKind` | tensores repartidos entre dispositivos | `t_bac63bb1` |
+
+## burn-remote
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `RemoteBackend`, `RemoteChannel`, `CustomOpClient`, `ConnectError`, `DeviceQueryError`, `RemoteDevice`, `Credential`, `AllowAll`, `AuthorizationRequest`, `ClientId`, `EmptyToken`, `PeerAuthorizer`, `TokenAuthorizer`, `BackendServer`, `ServeError`, `ServerLogging`, `Transport`, `DeviceQueryId`, `DrainStatus`, `FusionSnapshot`, `GraphOp`, `OpClass`, `TelemetryEvent`, `TelemetryProbe`, `TelemetrySubscription`, `TensorRef`, `TrafficAggregator`, `TransferPhase`, `TransferScope`, `classify`, `WebSocketTransport` | cliente y servidor de tensores | `t_4edf298c` |
+| no aplica | `Endpoint`, `EndpointAddr`, `EndpointId`, `RelayUrl`, `IrohHost`, `IrohIdentity`, `BURN_REMOTE_ALPN`, `RemoteProtocol`, `InvalidRelays`, `IrohRelays`, `IrohTransport` | transporte entre pares de Iroh: depende de una biblioteca muy grande; decidir en la tarjeta si TCP o WebSocket bastan |  |
+
+## burn-router
+
+Pieza con la que Burn mezcla dispositivos: reenvía cada operación a su backend.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `BackendRouter`, `MultiBackendBridge`, `RouterChannel`, `RouterClient` | cliente que envía las operaciones a otro proceso | `t_4edf298c` |
+| falta | `RouterGraph`, `Graph`, `TensorInterpreter` | grabar y repetir un grafo de operaciones | `t_90eb5d8d` |
+| no aplica | `binary_bool_ops`, `binary_float_cmp_ops`, `binary_float_ops`, `binary_int_cmp_ops`, `binary_int_ops`, `TensorHandle`, `Client`, `RouterClientRegistration`, `get_client`, `register_scoped_client`, `ExternalBridge`, `ExternalChannel`, `ExternalClient`, `ExternalDevice`, `ExternalDeviceError`, `RouterFuser`, `RouterFusionRuntime`, `RouterGraphExecution`, `RouterGraphExecutionState`, `InterpreterContext`, `reduce_float2int_dim_ops`, `reduce_float_dim_ops`, `reduce_int_dim_ops`, `scalar_float2int_ops`, `scalar_float_cmp_ops`, `scalar_float_dim_ops`, `scalar_float_ops`, `scalar_int_cmp_ops`, `scalar_int_dim_ops`, `scalar_int_ops`, `RouterTensor`, `unary_float_ops`, `unary_int_ops` | infraestructura interna; en forja cada tensor lleva su `Device` y llama directamente al trait `Backend` |  |
+| no aplica | `CustomOpConflict`, `CustomOpHandler`, `CustomOpRegistry`, `HandlerSource`, `CustomOperation` | operaciones propias a través del enrutador; `custom::register` y `custom::lookup` |  |
+
+## burn-fusion
+
+Los traits son internos, pero la función que dan, fusionar operaciones sueltas, no existe en forja.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `Client`, `FuserProperties`, `FuserStatus`, `Fusion`, `FusionBackend`, `FusionDevice`, `FusionHandle`, `FusionRuntime`, `NumOperations`, `OperationFuser`, `OperationRan`, `Optimization`, `get_client`, `GlobalFusionClient`, `TensorSpec`, `BlockOperations`, `FusionObservation`, `FusionObserver`, `UnfusedOp`, `Collective`, `CollectivePart`, `Context`, `ScalarId`, `Operation`, `FallbackOp`, `OrderedExecution`, `MultiStream`, `FusionTensor` | cola perezosa y kernels generados | `t_90eb5d8d` |
+| no aplica | `binary_float_cmp_ops`, `binary_float_ops`, `binary_int_cmp_ops`, `binary_int_ops`, `IrBackend`, `memory_checks`, `NoOp`, `reduce_ops`, `scalar_float2int_ops`, `scalar_float_cmp_ops`, `scalar_float_ops`, `scalar_int_cmp_ops`, `scalar_int_ops`, `StreamId`, `unary_float_ops`, `unary_int_ops` | macros y piezas para escribir la fusión de Burn |  |
+
+## burn-capture
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `CaptureBackend`, `CaptureBridge`, `CaptureChannel`, `CaptureClient`, `CaptureDevice`, `CaptureError`, `CaptureScope`, `CaptureTensor`, `CapturedGraph`, `CompletedCaptureScope`, `IntoCaptureOutputs` | grafo a partir de operaciones de tensores; hoy `graph::Graph` solo sale de ONNX | `t_90eb5d8d` |
+
+## burn-ir
+
+Representación intermedia de las operaciones de Burn.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| a medias | `CapturedGraphId`, `GraphBindings`, `GraphBoundary`, `GraphId`, `GraphIr`, `ActivationOperationIr`, `BaseOperationIr`, `BoolOperationIr`, `FloatOperationIr`, `InitOperationIr`, `IntOperationIr`, `ModuleOperationIr`, `NumericOperationIr`, `OperationIr`, `TensorIr` | `graph::Graph`, `graph::Node` y `graph::Value`, con nombres de ONNX; falta crearlos a partir de tensores | `t_90eb5d8d` |
+| no aplica | `HandleKind`, `IrBackend`, `TensorHandle`, `IrError`, `Handle`, `HandleContainer`, `TensorError`, `AdaptiveAvgPool1dBackwardOpIr`, `AdaptiveAvgPool1dOpIr`, `AdaptiveAvgPool2dBackwardOpIr`, `AdaptiveAvgPool2dOpIr`, `AdaptiveAvgPool3dBackwardOpIr`, `AdaptiveAvgPool3dOpIr`, `ArangeOpIr`, `AttentionBackwardOpIr`, `AttentionOpIr`, `AttentionOptionsIr`, `AttentionWithLogsumexpOpIr`, `AvgPool1dBackwardOpIr`, `AvgPool1dOpIr`, `AvgPool2dBackwardOpIr`, `AvgPool2dOpIr`, `AvgPool3dBackwardOpIr`, `AvgPool3dOpIr`, `BatchNormOpIr`, `BinaryOpIr`, `CastOpIr`, `CatOpIr`, `ClampOpIr`, `Conv1dBiasBackwardOpIr`, `Conv1dOpIr`, `Conv1dOptionsIr`, `Conv1dWeightBackwardOpIr`, `Conv1dXBackwardOpIr`, `Conv2dBiasBackwardOpIr`, `Conv2dOpIr`, `Conv2dOptionsIr`, `Conv2dWeightBackwardOpIr`, `Conv2dXBackwardOpIr`, `Conv3dBiasBackwardOpIr`, `Conv3dOpIr`, `Conv3dOptionsIr`, `Conv3dWeightBackwardOpIr`, `Conv3dXBackwardOpIr`, `ConvTranspose1dBiasBackwardOpIr`, `ConvTranspose1dOpIr`, `ConvTranspose1dOptionsIr`, `ConvTranspose1dWeightBackwardOpIr`, `ConvTranspose2dBiasBackwardOpIr`, `ConvTranspose2dOpIr`, `ConvTranspose2dOptionsIr`, `ConvTranspose2dWeightBackwardOpIr`, `ConvTranspose3dBiasBackwardOpIr`, `ConvTranspose3dOpIr`, `ConvTranspose3dOptionsIr`, `ConvTranspose3dWeightBackwardOpIr`, `CoordinateTransformModeIr`, `CreationOpIr`, `CrossOpIr`, `CtcLossBackwardOpIr`, `CtcLossOpIr`, `CustomOpIr`, `DeformConv2dBackwardOpIr`, `DeformConv2dOpIr`, `DeformableConv2dOptionsIr`, `DequantizeOpIr`, `DimOpIr`, `EmbeddingBackwardOpIr`, `EmbeddingOpIr`, `FlipOpIr`, `FullOpIr`, `GatherNdOpIr`, `GatherOpIr`, `GridSample2dOpIr`, `GridSampleModeIr`, `GridSampleOptionsIr`, `GridSamplePaddingModeIr`, `HardSigmoidOpIr`, `InterpolateBackwardOpIr`, `InterpolateModeIr`, `InterpolateOpIr`, `InterpolateOptionsIr`, `IrVisitorMut`, `LayerNormOpIr`, `LinearBiasBackwardOpIr`, `LinearOpIr`, `LinearWeightBackwardOpIr`, `LinearXBackwardOpIr`, `MaskFillOpIr`, `MaskWhereOpIr`, `MatmulOpIr`, `MaxPool1dOpIr`, `MaxPool1dWithIndicesBackwardOpIr`, `MaxPool1dWithIndicesOpIr`, `MaxPool2dOpIr`, `MaxPool2dWithIndicesBackwardOpIr`, `MaxPool2dWithIndicesOpIr`, `MaxPool3dOpIr`, `MaxPool3dWithIndicesBackwardOpIr`, `MaxPool3dWithIndicesOpIr`, `OperationOutput`, `PadModeIr`, `PadOpIr`, `PermuteOpIr`, `QuantizationParametersIr`, `QuantizeOpIr`, `RandomOpIr`, `ReduceDimOpIr`, `ReduceDimWithIndicesOpIr`, `ReduceDimsOpIr`, `ReduceOpIr`, `RepeatDimOpIr`, `ScalarOpIr`, `ScatterNdOpIr`, `ScatterOpIr`, `SelectAssignOpIr`, `SelectOpIr`, `ShapeOpIr`, `SliceAssignOpIr`, `SliceOpIr`, `SortOpIr`, `SortWithIndicesOpIr`, `SwapDimsOpIr`, `TopKWithIndicesOpIr`, `UnaryOpIr`, `Unfold4dOpIr`, `Unfold4dOptionsIr`, `UnfoldOpIr`, `ScalarIr`, `TensorId`, `TensorStatus` | un tipo por operación de Burn. forja guarda el nombre y los atributos en `graph::Node` |  |
+
+## burn-instrument
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `Bounds`, `tensor_bytes`, `tensor_dims`, `Breakdown`, `CollectiveMemberTime`, `CollectiveOrigin`, `CollectivePath`, `CollectiveTime`, `Component`, `Kernel`, `MemberSchedule`, `MemberTime`, `PerMember`, `Unplaced`, `Variant`, `MEASUREMENT_FILE_VERSION`, `Measurement`, `MeasurementFileError`, `FusedElsewhere`, `FusedShare`, `ComponentPath`, `Instrument`, `compute`, `role_label`, `BoundsScope`, `ComponentObservation`, `ComponentObserver`, `Declaration`, `Observing`, `Tag`, `bounds_at_lead`, `bounds_scope`, `observing`, `ComputePeak`, `PeakFinding`, `Peaks` | tiempo y límite teórico de cada capa y kernel | `t_88cfe822` |
+
+## burn-pack
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `EXTENSION`, `AtomicFile`, `Error`, `FORMAT_VERSION`, `HEADER_SIZE`, `Header`, `MAGIC_NUMBER`, `MAX_CBOR_RECURSION_DEPTH`, `MAX_FILE_SIZE`, `MAX_METADATA_SIZE`, `MAX_TENSOR_COUNT`, `MAX_TENSOR_SIZE`, `Scalar`, `ScalarConversionError`, `TENSOR_ALIGNMENT`, `aligned_data_section_start`, `Reader`, `ReaderLimits`, `Tensor`, `Writer` | formato burnpack | `t_c1d2354f` |
+| no aplica | `Bytes`, `Shape` | tipos de CubeCL |  |
+
+## pytorch-reader
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `MAX_PICKLE_SIZE`, `MAX_TENSOR_SIZE`, `Error`, `OpCode`, `PickleError`, `ByteOrder`, `FileFormat`, `PickleValue`, `PytorchError`, `PytorchMetadata`, `PytorchReader`, `DType`, `Tensor` | leer `.pt` y `.pth` | `t_c1d2354f` |
+| no aplica | `BurnModuleAdapter`, `DefaultAdapter`, `NestedValue`, `DefaultMapAccess`, `DefaultSeqAccess`, `Deserializer` | cómo convierte Burn el contenido en sus módulos |  |
+
+## burn-dispatch
+
+Elige en ejecución el backend de cada tensor.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| no aplica | `Dispatch`, `DispatchGraph`, `Cube`, `Flex`, `flex`, `AutoCompiler`, `CubeDevice`, `CudaDevice`, `FlexDevice`, `WgpuDeviceKind`, `init_setup_async`, `AutoGraphicsApi`, `RuntimeOptions`, `WgpuDevice`, `try_init_device`, `try_init_setup`, `try_init_setup_async`, `External`, `AutodiffDevice`, `CAPABILITIES_QUERY`, `DispatchDevice`, `DispatchDeviceId`, `GradientCheckpointingStrategy`, `BackendTensor`, `DispatchAutodiffContext`, `DispatchKindConversion`, `DispatchTensor`, `DispatchTensorKind` | infraestructura interna; en forja lo hace `Device`, que guarda un `Arc<dyn Backend>` |  |
+
+## burn-autodiff
+
+Derivación como capa sobre cualquier backend, y la forma de escribir gradientes propios.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| equivalente | `Backward`, `binary`, `unary`, `Ops`, `OpsKind`, `OpsPrep` | `custom::CustomOp`, una operación propia con su gradiente |  |
+| equivalente | `BalancedCheckpointing`, `CheckpointStrategy`, `NoCheckpointing` | `Tensor::checkpoint` |  |
+| no aplica | `Autodiff`, `Checkpointer`, `RetroForward`, `BackwardStates`, `CheckpointingError`, `DistributedRegistration`, `GradID`, `Gradients`, `NodeId`, `ComputePropertyDone`, `Init`, `MemoryBound`, `MemoryBoundRetroForward`, `NodeGuard`, `Tracked`, `UnTracked`, `broadcast_shape`, `DifferentiableTransfer`, `retro_binary`, `retro_unary`, `retro_unary_scalar` | piezas del grafo de Burn; el de forja está dentro de `Tensor` |  |
+
+## burn-backend-extension
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| no aplica | `backend_extension` | macro para añadir operaciones a los backends de Burn; en forja, `custom::CustomOp` |  |
+
+## burn-backend
+
+El contrato que cumple cada backend de Burn. El de forja es el trait `Backend`, con 13 métodos obligatorios; el resto se compone. La tarjeta `t_ba7f99a1` implementa este contrato sobre forja.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `DistributedParamId`, `DistributedParams`, `close_distributed_sync_server`, `get_distributed_sync_client`, `start_distributed_sync_server`, `DistributedOps`, `GradientCallback`, `CollectiveOps`, `DimSplit`, `EmulatedCollectives` | operaciones colectivas | `t_bac63bb1` |
+| falta | `EnvironmentId`, `EnvironmentOrigin`, `SaveOptions`, `SavedContent`, `EnvironmentError`, `AutotuneStatistics`, `CompilationStatistics` | guardar en disco los kernels compilados | `t_88cfe822` |
+| falta | `LinkKey`, `LinkRoute`, `ThroughputError`, `ThroughputKey`, `ThroughputMode`, `ThroughputValue`, `measure_device_peaks`, `measure_link_throughput`, `measure_peak_throughput`, `transfer_route`, `ExecutionMode`, `ExecutionModeToken`, `ExecutionStatistics`, `ProcessMode`, `StreamMode`, `UnknownExecutionMode`, `DeviceTelemetry`, `HostTransfer`, `MatmulTile`, `measurement::MemoryAccess`, `Peak`, `PeakError`, `PeakKey`, `MemoryPoolUsage`, `MemoryReport`, `SlicedPoolReport`, `ProfileOptions`, `ProfileToken`, `profile_system_time`, `profile_with_tokens` | perfilado, memoria y telemetría | `t_88cfe822` |
+| a medias | `DTypeUsage`, `DTypeUsageSet`, `DeviceDescription`, `HardwareKind` | `DeviceInfo`, `DeviceKind`; faltan arquitectura, controlador y tipos admitidos | `t_88cfe822` |
+| no aplica | `BoolTensor`, `tensor::Device`, `FloatTensor`, `IntTensor`, `QuantizedTensor`, `DeviceHandle`, `SplitPolicy`, `HashMap`, `device/*`, `AutodiffBackend`, `Backend`, `BackendGraph`, `BackendTypes`, `GraphUnsupported`, `cubecl::Device`, `cubecl::MemoryAccess`, `RuntimeId`, `DeviceOps`, `get_device_settings`, `get_or_init_device_settings`, `set_default_dtypes`, `ActivationOps`, `BoolTensorOps`, `IntTensorOps`, `AttentionCache`, `AttentionShapes`, `attention_backward_default`, `attention_fallback`, `attention_fallback_over_cache`, `attention_with_logsumexp_default`, `AttentionBackward`, `BatchNormTrain`, `BatchNormTrainBackward`, `Conv2dBackward`, `Conv3dBackward`, `DeformConv2dBackward`, `InterpolateBackward`, `MaxPool1dBackward`, `MaxPool1dWithIndices`, `MaxPool2dBackward`, `MaxPool2dWithIndices`, `MaxPool3dBackward`, `MaxPool3dWithIndices`, `ModuleOps`, `calculate_conv_output_shape`, `calculate_conv_output_size`, `calculate_conv_output_size_asymmetric`, `calculate_conv_output_sizes`, `calculate_conv_padding`, `calculate_conv_transpose_output_shape`, `calculate_conv_transpose_output_size`, `calculate_padding_out`, `calculate_pool_output_shape`, `calculate_pool_output_size`, `pad_asymmetric_conv_input`, `ctc_grad_from_alpha_beta_default`, `ctc_loss_backward_default`, `ctc_loss_default`, `float_grid_sample_2d_ref`, `calculate_unfold_shape`, `calculate_unfold_windows`, `QTensorOps`, `ReadFuture`, `FloatTensorOps`, `TransactionOps`, `TransactionPrimitive`, `TransactionPrimitiveData`, `TensorMetadata`, `TensorPrimitive`, `reader/*`, `RouterDeviceType`, `CubeCapabilities`, `RACED_PRIORITY`, `ordered_group`, `raced_group`, `with_roofline_bounds`, `dtype_to_elem_type`, `dtype_to_storage_type`, `elem_type_to_dtype`, `reduce_operation_to_cubecl`, `dequant_op_flow`, `dequant_op_quant`, `doc_tensor`, `QuantConversion`, `QuantJoin`, `join`, `relevel`, `QuantizationParametersPrimitive`, `compute_q_params`, `compute_range` | contrato interno para autores de backends; `Backend` |  |
+
+## feature
+
+Las features de `burn/Cargo.toml`. En forja: `gpu`, `webgl`, `native` y `npu`, todas activas por defecto porque ninguna pide un SDK.
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `std` | sin ella Burn compila en `no_std`; forja necesita la librería estándar | `t_ab765b00` |
+| falta | `instrument`, `persistence` | medir por capa, y guardar en disco lo compilado | `t_88cfe822` |
+| falta | `audio`, `dataset`, `network`, `sqlite`, `sqlite-bundled` | carga de datos | `t_b0b56e00` |
+| falta | `train`, `tui` | bucle y panel | `t_96302893` |
+| falta | `metrics` | uso de CPU, memoria y GPU | `t_8b1fdcbb` |
+| falta | `pytorch` | leer `.pt` | `t_c1d2354f` |
+| falta | `linalg`, `vision` | visión y álgebra lineal | `t_c463a62b` |
+| falta | `rl` | aprendizaje por refuerzo | `t_01541d63` |
+| falta | `autotune`, `autotune-checks`, `capture`, `fusion` | fusión, captura y elegir kernels midiendo; forja usa reglas fijas | `t_90eb5d8d` |
+| falta | `apple-amx` | instrucciones AMX de Apple; `gemm` tiene la opción, sin probar aquí | `t_88cfe822` |
+| falta | `remote`, `remote-server`, `remote-websocket` | ejecución remota | `t_4edf298c` |
+| falta | `shard` | tensores repartidos | `t_bac63bb1` |
+| a medias | `optim` | módulo `optim`; faltan optimizadores | `t_577d5344` |
+| a medias | `store` | módulo `io`; faltan las utilidades de carga | `t_c1d2354f` |
+| a medias | `signal` | `Tensor::dft`, `Tensor::stft` y ventanas; faltan la FFT rápida y la ISTFT | `t_c463a62b` |
+| a medias | `external` | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja | `t_88cfe822` |
+| equivalente | `safetensors` | módulo `io`, siempre |  |
+| equivalente | `autodiff` | siempre incluida |  |
+| equivalente | `rayon`, `simd` | siempre activos: el crate `gemm`, núcleos propios y Rayon |  |
+| equivalente | `x86-v4` | núcleos propios con AVX-512 elegidos en ejecución; en `gemm`, AVX2 |  |
+| equivalente | `cuda`, `rocm` | feature `native`: `cuda:N`, `hip:N` y además `opencl:N`, sin SDK al compilar |  |
+| equivalente | `vulkan`, `webgpu`, `wgpu` | feature `gpu`: `gpu:N` con Vulkan, Metal, DX12 o WebGPU |  |
+| equivalente | `metal`, `wgpu-msl` | feature `gpu`, por wgpu; sin probar en un Mac |  |
+| equivalente | `cpu`, `flex` | `cpu`, siempre incluido |  |
+| equivalente | `extension` | `custom::CustomOp` y `Tensor::launch` |  |
+| no aplica | `default`, `doc` | composición de otras features |  |
+| no aplica | `cubecl`, `template` | kernels en el lenguaje de Burn; en forja, `custom::Kernel` |  |
+| no aplica | `ir` | acceso a la representación interna de Burn |  |
+
+## onnx
+
+| Estado | En Burn | En forja | Tarjeta |
+|---|---|---|---|
+| falta | `Acos`, `Asin`, `Atan`, `Bernoulli`, `BitShift`, `BitwiseAnd`, `BitwiseNot`, `BitwiseOr`, `BitwiseXor`, `ConvInteger`, `Det`, `DynamicQuantizeLinear`, `If`, `ImageScaler`, `Imputer`, `Loop`, `MatMulInteger`, `Multinomial`, `NonMaxSuppression`, `OneHotEncoder`, `QLinearConv`, `QLinearMatMul`, `RandomNormal`, `RandomNormalLike`, `RandomUniform`, `RandomUniformLike`, `Scaler`, `Scan`, `SVMRegressor` | ni el importador ni `examples/onnx_ops` | `t_194ab5ae` |
+| a medias | `Acosh`, `AffineGrid`, `And`, `Asinh`, `Atanh`, `Attention`, `BlackmanWindow`, `CastLike`, `Celu`, `CenterCropPad`, `Col2Im`, `Compress`, `Cosh`, `CumProd`, `CumSum`, `DeformConv`, `DepthToSpace`, `DequantizeLinear`, `DFT`, `Einsum`, `EyeLike`, `GatherElements`, `GatherND`, `GlobalLpPool`, `GridSample`, `GroupNormalization`, `GRU`, `HammingWindow`, `HannWindow`, `Hardmax`, `IsInf`, `IsNaN`, `LpNormalization`, `LpPool1d`, `LpPool2d`, `LRN`, `LSTM`, `MeanVarianceNormalization`, `MelWeightMatrix`, `Mod`, `NonZero`, `OneHot`, `Or`, `QuantizeLinear`, `RMSNormalization`, `RNN`, `Range`, `ReduceLogSum`, `ReduceLogSumExp`, `Resize`, `ReverseSequence`, `Round`, `Scatter`, `ScatterElements`, `ScatterND`, `Selu`, `Shrink`, `Sign`, `Sinh`, `Softsign`, `SpaceToDepth`, `STFT`, `SwiGLU`, `Swish`, `Tan`, `ThresholdedRelu`, `Tile`, `TopK`, `Trilu`, `Upsample`, `Xor` | el importador no lo tiene; `examples/onnx_ops` lo calcula con las operaciones de forja | `t_194ab5ae` |
+| igual | `Abs`, `Add`, `ArgMax`, `ArgMin`, `AveragePool1d`, `AveragePool2d`, `AveragePool3d`, `BatchNormalization`, `Cast`, `Ceil`, `Clip`, `Concat`, `Constant`, `ConstantOfShape`, `Conv1d`, `Conv2d`, `Conv3d`, `ConvTranspose1d`, `ConvTranspose2d`, `ConvTranspose3d`, `Cos`, `Div`, `Dropout`, `Elu`, `Equal`, `Erf`, `Exp`, `Expand`, `Flatten`, `Floor`, `Gather`, `Gelu`, `Gemm`, `GlobalAveragePool`, `GlobalMaxPool`, `Greater`, `GreaterOrEqual`, `HardSigmoid`, `HardSwish`, `Identity`, `InstanceNormalization`, `LayerNormalization`, `LeakyRelu`, `Less`, `LessOrEqual`, `Linear`, `Log`, `LogSoftmax`, `MatMul`, `Max`, `MaxPool1d`, `MaxPool2d`, `Mean`, `Min`, `Mish`, `Mul`, `Neg`, `Not`, `Pad`, `Pow`, `PRelu`, `Reciprocal`, `ReduceL`, `ReduceMax`, `ReduceMean`, `ReduceMin`, `ReduceProd`, `ReduceSum`, `ReduceSumSquare`, `Relu`, `Reshape`, `Shape`, `Sigmoid`, `Sin`, `Size`, `Slice`, `Softmax`, `Softplus`, `Split`, `Sqrt`, `Squeeze`, `Sub`, `Sum`, `Tanh`, `Transpose`, `Where`, `Unsqueeze` | `graph::Graph` lo importa y ejecuta; algunas opciones poco usadas dan error (ver `src/graph/run.rs`) |  |
+| no aplica | `ConcatFromSequence`, `Im`, `ImageDecoder`, `MaxRoiPool`, `Optional`, `OptionalGetElement`, `OptionalHasElement`, `RegexFullMatch`, `SequenceAt`, `SequenceConstruct`, `SequenceEmpty`, `SequenceErase`, `SequenceInsert`, `SequenceLength`, `SequenceMap`, `SplitToSequence`, `StringConcat`, `StringNormalizer`, `StringSplit`, `TfIdfVectorizer` | burn-onnx no lo importa; forja tampoco |  |
+| no aplica | `MaxUnpool`, `NegativeLogLikelihoodLoss`, `RoiAlign`, `RotaryEmbedding`, `SoftmaxCrossEntropyLoss`, `TensorScatter`, `Unique` | burn-onnx no lo importa; forja lo calcula en `examples/onnx_ops` |  |

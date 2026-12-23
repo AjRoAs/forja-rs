@@ -1,0 +1,479 @@
+# Estado en forja de cada entrada de la API de Burn. Lo lee scripts/burn_parity.py.
+#
+#   @nombre tarjeta título          una tarjeta del tablero
+#   [sección] introducción          una sección de scripts/burn_api.tsv
+#   estado tarjeta: nombres | texto
+#
+# Estados: `igual`, `equiv` (el texto dice con qué), `no` (el texto dice por qué), y los huecos, que
+# llevan tarjeta: `medias` (qué hay y, tras «falta», qué no) y `falta`.
+# Los nombres admiten `*` y `{a,b}`. `Tipo::método` da a un método, campo o variante un estado distinto
+# del de su tipo. Un nombre exacto gana a un patrón, y el último patrón a los anteriores.
+# Lo que va entre acentos graves antes de «falta» tiene que existir en el código de forja.
+# Las líneas con sangría continúan la anterior. La sección onnx no está: se calcula del código.
+
+@tensor t_ddf775a2 Operaciones de tensor que faltan
+@capas t_5994ee74 Capas, activaciones e inicializadores
+@perdidas t_5651b411 Funciones de pérdida
+@optim t_577d5344 Optimizadores, planificadores y precisión mixta
+@pesos t_c1d2354f Leer .pt y utilidades de carga de pesos
+@datos t_b0b56e00 Datasets y carga de datos
+@learner t_96302893 Bucle de entrenamiento, checkpoints y panel
+@metricas t_8b1fdcbb Métricas
+@rl t_01541d63 Aprendizaje por refuerzo
+@senal t_c463a62b Álgebra lineal, señal y visión
+@cuant t_d980e06e Cuantización de activaciones y calibración
+@fusion t_90eb5d8d Fusión automática, captura de grafos y autotune
+@gpus t_bac63bb1 Varias GPU, colectivas y modelo repartido
+@remoto t_4edf298c Ejecución remota y enrutado
+@dispositivo t_88cfe822 Control del dispositivo, errores y perfilado
+@nostd t_ab765b00 no_std y dispositivos embebidos
+@onnx t_194ab5ae ONNX: subgrafos y operadores que faltan
+@f64 t_c0e0fbd0 Calcular en 64 bits en CPU
+@drop t_ba7f99a1 Backend burn-forja
+
+[burn] Solo reexporta los demás crates; aquí queda lo que es suyo.
+no: cubecl/* | CubeCL es el lenguaje de kernels de Burn. En forja un kernel propio se da en Rust, WGSL y C: `custom::Kernel` y `Tensor::launch`
+
+[burn-tensor] En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman referencias.
+medias tensor: transaction::Transaction | `Tensor::to_vec`, `Tensor::to_vec_async`, una lectura por tensor; falta leer varios con una sola espera
+igual: Tensor | `Tensor`
+
+igual: Tensor::{abs,backward,cat,ceil,clamp,cos,cumprod,cumsum,detach,device,dtype,einsum,erf,exp,expand,expm1,flip,floor,full,len,log1p,matmul,mean,narrow,one_hot,ones,permute,rank,recip,repeat,reshape,round,shape,sign,sin,sqrt,square,sum,tanh,tril,triu,trunc,zeros}
+igual: Tensor::{add,sub,mul,div,neg} | los operadores `+ - * /`
+equiv: Tensor::{add_scalar,sub_scalar,mul_scalar,div_scalar,deg2rad,rad2deg} | los operadores `+ - * /` con un `f32`
+equiv: Tensor::{log} | `Tensor::ln`
+equiv: Tensor::{argmax,argmin} | `Tensor::argmax_axis`, `Tensor::argmin_axis`
+equiv: Tensor::{sum_dim,mean_dim,max_dim,min_dim,prod_dim} | `Tensor::sum_axis`, `Tensor::mean_axis`, `Tensor::max_axis`, `Tensor::min_axis`, `Tensor::prod_axis`
+equiv: Tensor::{sum_dims,mean_dims} | `Tensor::sum_axes`, `Tensor::mean_axes`
+equiv: Tensor::{var_bias} | `Tensor::var_axes`
+equiv: Tensor::{sort,sort_descending,sort_with_indices,sort_descending_with_indices,argsort,argsort_descending} | `Tensor::sort`, que devuelve valores e índices
+equiv: Tensor::{topk,topk_with_indices,argtopk} | `Tensor::topk`, que devuelve valores e índices
+equiv: Tensor::{gather} | `Tensor::take_along_axis`, que lee los índices en el host
+equiv: Tensor::{scatter} | `Tensor::scatter_along_axis` y `Tensor::scatter_reduce`, que leen los índices en el host
+medias tensor: Tensor::{select} | `Tensor::index_select`; falta que los índices puedan ser un tensor del dispositivo: hoy son `&[u32]` del host
+equiv: Tensor::{repeat_dim} | `Tensor::repeat`
+equiv: Tensor::{equal,not_equal,greater,greater_equal,lower,lower_equal} | `Tensor::eq`, `Tensor::ne`, `Tensor::gt`, `Tensor::ge`, `Tensor::lt`, `Tensor::le`
+medias tensor: Tensor::{equal_elem,equal_scalar,not_equal_elem,not_equal_scalar,greater_elem,greater_scalar,greater_equal_elem,greater_equal_scalar,lower_elem,lower_scalar,lower_equal_elem,lower_equal_scalar}
+    | comparan dos tensores (`Tensor::gt`); falta comparar con un número sin crear uno con `Tensor::full`
+equiv: Tensor::{mask_fill,mask_where} | `Tensor::masked_fill`, `Tensor::where_`
+equiv: Tensor::{max_pair,min_pair} | `Tensor::maximum`, `Tensor::minimum`
+equiv: Tensor::{clamp_max,clamp_min} | `Tensor::clamp` con un límite infinito
+equiv: Tensor::{powf} | `Tensor::pow`
+medias tensor: Tensor::{powf_scalar,powi_scalar} | `Tensor::powf`, solo para bases no negativas; falta el exponente entero con base negativa sin crear un tensor
+medias tensor: Tensor::{powi} | `Tensor::pow`; falta la potencia exacta de enteros: pasa por `f32` y pierde cifras desde 2^24
+equiv: Tensor::{swap_dims,t,transpose} | `Tensor::transpose`
+equiv: Tensor::{movedim} | `Tensor::permute`
+equiv: Tensor::{flatten,squeeze,squeeze_dim,squeeze_dims,unsqueeze,unsqueeze_dim,unsqueeze_dims} | `Tensor::reshape`
+equiv: Tensor::{unfold} | `Tensor::as_strided`
+equiv: Tensor::{grid_sample_2d} | `Tensor::grid_sample`
+equiv: Tensor::{dims} | `Tensor::shape`
+equiv: Tensor::{cast,float,int,bool,dequantize} | `Tensor::to_dtype`
+equiv: Tensor::{empty,empty_like,zeros_like,ones_like,full_like} | `Tensor::zeros`, `Tensor::ones` y `Tensor::full` con `x.shape()`
+equiv: Tensor::{from_data,from_floats,from_ints,from_bool} | `Tensor::from_vec`, `Tensor::from_i32`, `Tensor::from_bytes`
+equiv: Tensor::{into_data,to_data,into_data_as,to_data_as,into_data_dtype,to_data_dtype} | `Tensor::to_vec`, `Tensor::to_vec_i32`, `Tensor::to_bytes`
+equiv: Tensor::{into_data_async,to_data_async,into_scalar,into_scalar_async} | `Tensor::to_vec_async`, `Tensor::item`, `Tensor::item_async`
+falta dispositivo: Tensor::{try_into_data,try_into_data_as,try_into_data_dtype,try_into_scalar,try_into_scalar_async,try_into_vec_as,try_to_data,try_to_data_as,try_to_data_dtype,try_to_vec_as}
+    | si la GPU falla al leer, forja hace `panic!`
+equiv: Tensor::{random,random_like} | `Tensor::randn`, `Tensor::uniform`, con un `Rng` explícito
+equiv: Tensor::{require_grad,set_require_grad,autodiff,from_inner} | `Tensor::requires_grad`
+equiv: Tensor::{inner,without_autodiff} | `Tensor::detach`
+falta tensor: Tensor::{is_autodiff,is_require_grad,is_tracked} | el campo `requires_grad` es privado
+equiv: Tensor::{grad,grad_remove,grad_replace} | `Grads::get`, `Grads::remove`, `Grads::insert`
+equiv: Tensor::{gradient_checkpointing_strategy,with_gradient_checkpointing_strategy} | `Tensor::checkpoint`: se elige el tramo a mano, no por operación
+medias gpus: Tensor::{to_device} | `Tensor::to_device` copia el valor; falta que el gradiente cruce de un dispositivo a otro, necesario para repartir un modelo
+medias tensor: Tensor::{pad} | `Tensor::pad`, `Tensor::pad_value`; faltan los modos `Reflect` y `Edge`
+medias tensor: Tensor::{slice,slice_dim} | `Tensor::narrow`, un eje y sin paso; falta cortar varios ejes con rangos, pasos e índices negativos
+medias tensor: Tensor::{take} | `Tensor::index_select` con índices de un eje; faltan índices de cualquier rango
+medias cuant: Tensor::{quantize,quantize_dynamic} | `Tensor::quantize` (formatos de GGUF), `BlockWeight::quantize` y `Tensor::quantize_linear`; falta elegir escala y tipo con un esquema general y cuantizar activaciones
+falta tensor: Tensor::{acos,acosh,asin,asinh,atan,atan2,atanh,cosh,sinh,tan,hypot} | `examples/onnx_ops` compone las hiperbólicas y `tan`; los arcos no se pueden componer con precisión
+falta tensor: Tensor::{fmod,fmod_scalar,remainder,remainder_scalar,round_to} |
+    se componen con `trunc`, `floor` y `round`
+falta tensor: Tensor::{bitwise_and,bitwise_and_scalar,bitwise_left_shift,bitwise_left_shift_scalar,bitwise_not,bitwise_or,bitwise_or_scalar,bitwise_right_shift,bitwise_right_shift_scalar,bitwise_xor,bitwise_xor_scalar}
+    | necesitan variantes nuevas de `Binary` en todos los backends
+falta tensor: Tensor::{bool_and,bool_not,bool_or,bool_xor,all,all_dim,any,any_dim} | hoy, con `minimum`, `maximum` y `eq` sobre `Bool`
+falta tensor: Tensor::{is_nan,is_inf,is_finite,contains_nan,is_close,all_close} | se componen con comparaciones
+falta tensor: Tensor::{max,min,prod,max_dims,min_dims,prod_dims,max_abs,max_abs_dim,max_abs_dims,nan_max,nan_max_dim,nan_min,nan_min_dim} | solo hay reducciones de un eje
+falta tensor: Tensor::{max_dim_with_indices,min_dim_with_indices} | hoy, dos llamadas
+falta tensor: Tensor::{cummax,cummin,median,median_with_indices,var,var_mean,var_mean_bias,cov} | `var_axes` divide por `n`, no por `n - 1`
+falta tensor: Tensor::{arange,arange_step,eye,diag_mask,tril_mask,triu_mask,cartesian_grid,one_hot_fill} | hoy se crean en el host con `from_i32`
+falta tensor: Tensor::{argwhere,argwhere_async,nonzero,nonzero_async,mask_select,mask_select_async,mask_scatter,mask_scatter_async,gather_nd,scatter_nd} | `examples/onnx_ops` los compone leyendo los índices en el host
+falta tensor: Tensor::{select_assign,slice_assign,slice_fill,select_dim} | `put` y `tensor_scatter` cubren casos sueltos
+falta tensor: Tensor::{split,split_with_sizes,chunk,iter_dim,stack,sum_dims_squeeze,roll,roll_dim} | se componen con `narrow`, `cat` y `reshape`
+falta tensor: Tensor::{categorical} | sin muestreo de una distribución categórica
+falta senal: Tensor::{dot,cross} | con el resto de productos de `burn-linalg`
+falta gpus: Tensor::{all_gather,all_reduce,all_to_all,broadcast,reduce_scatter,from_shards,into_shards,is_distributed,set_distributed,shard_dims,sharding} |
+    `parallel::DataParallel` promedia gradientes por la CPU y no reparte tensores
+falta fusion: Tensor::{capture_id} | identifica un tensor en un grafo capturado
+no: Tensor::{can_mut,inplace,extract} | los tensores de forja son inmutables y se toman por referencia, así que no hay que sacar el valor para operar
+no: Tensor::{new,from_bridge,into_bridge,from_dispatch,into_dispatch,from_primitive,try_into_primitive} | paso a los tensores internos del backend; un kernel propio usa `Tensor::launch`
+
+no: Bool Int Float Kind TensorKind BridgeTensor Cast Autodiff Basic FloatMath Numeric Ordered kind::Transaction | tipos y traits que marcan la clase de tensor en compilación; en forja el tipo es un valor, `DType`
+no: BroadcastArgs MovedimArgs ReshapeArgs IntoPadding ZeroDimPlaceholders indexing/* | conversiones de argumentos; forja toma `&[usize]` e `isize`
+no: BackendPrimitive PrimitiveConversionError | acceso a los tensores internos de un backend de Burn
+no: AllocationProperty BackTrace DeviceId | piezas internas de CubeCL
+no: flex32 | tipo de CubeCL para que la GPU elija precisión; en forja se elige `F16`, `BF16` o `F32`
+no: assert_shape debug_assert_shape | con rango dinámico basta `assert_eq!(x.shape(), ..)`
+igual: bf16 f16 | tipos del crate `half`; en un tensor, `DType::F16` y `DType::BF16`
+equiv: einsum EinsumOperand | `Tensor::einsum`
+equiv: Gradients | `Grads`
+equiv: read_sync try_read_sync | `Tensor::to_vec`
+falta tensor: DimIter | iterar por un eje
+falta tensor: PrintOptions set_print_options | `Debug` solo escribe forma, tipo y dispositivo: falta mostrar los valores
+falta tensor: DEFAULT_ATOL DEFAULT_RTOL check_closeness | comparar tensores con tolerancia
+medias dispositivo: TensorCreationOptions | cada constructor de forja toma el dispositivo; falta dar el tipo al crear, hoy con `Tensor::to_dtype` después
+falta tensor: cartesian_grid meshgrid meshgrid_stack GridOptions GridIndexing GridSparsity IndexPos | rejillas de coordenadas
+equiv: affine_grid_2d | `Tensor::affine_grid`, también en 3D
+
+igual: elu glu hard_sigmoid hard_swish leaky_relu log_softmax mish relu sigmoid silu softmax tanh
+equiv: gelu gelu_approximate | `Tensor::gelu_erf` y `Tensor::gelu`: los nombres están al revés que en Burn
+equiv: relu6 hardtanh | `Tensor::clamp`
+medias capas: softplus softplus_with_threshold DEFAULT_SOFTPLUS_THRESHOLD | `Tensor::softplus`; faltan `beta` y el umbral
+falta capas: celu hard_shrink log_sigmoid prelu quiet_softmax selu shrink soft_shrink softmin softsign tanhshrink threshold thresholded_relu | varias están compuestas en `examples/onnx_ops`
+
+equiv: conv1d conv2d conv3d | `Tensor::conv`, `Tensor::conv2d`
+equiv: conv_transpose1d conv_transpose2d conv_transpose3d | `Tensor::conv_transpose`
+equiv: deform_conv2d | `Tensor::deform_conv`
+equiv: avg_pool1d avg_pool2d avg_pool3d | `Tensor::avg_pool`
+equiv: max_pool1d max_pool2d max_pool3d | `Tensor::max_pool`
+equiv: max_pool1d_with_indices max_pool2d_with_indices max_pool3d_with_indices | `Tensor::max_pool_with_indices`
+equiv: unfold4d fold4d | `Tensor::unfold`, `Tensor::fold`
+medias tensor: embedding | `Tensor::select`; falta que los índices puedan ser un tensor del dispositivo
+equiv: linear | `Tensor::matmul_t`
+equiv: layer_norm | `Tensor::normalize`
+equiv: batch_norm batch_norm_train BatchNormTrainOutput | `nn::BatchNorm`
+medias tensor: interpolate interpolate3d | `Tensor::resize`, un eje por llamada, con más modos de coordenadas y antialias; falta Lanczos
+medias capas: attention attention_fallback | `nn::attention` con GQA, máscara, causal y escala; faltan `softcap`, ventana deslizante y causal alineada arriba a la izquierda. La versión fusionada es de la tarjeta de velocidad de LLM, `t_c11d4f07`
+falta capas: AttentionCache | caché por lotes con longitudes distintas en cada fila, y por páginas; `nn::KvCache` tiene una sola longitud
+falta capas: adaptive_avg_pool1d adaptive_avg_pool2d adaptive_avg_pool3d | pooling a un tamaño de salida
+no: *_backward | gradientes que forja calcula dentro de `Tensor::backward`
+no: *_output_size | cálculo de formas; en forja lo hacen `ConvOptions` y `PoolOptions` por dentro
+medias perdidas: cross_entropy_with_logits | `Tensor::cross_entropy` con índices de clase; faltan probabilidades como objetivo
+falta perdidas: ctc_loss | CTC
+medias cuant: CalibrationRange QuantizationParameters compute_q_params compute_range | `Session::calibrate` da el rango de cada valor de un grafo; falta para un tensor suelto y pasarlo a escala y cero
+
+equiv: Device | `Device`
+equiv: Device::{new,cuda,vulkan,webgpu,wgpu,flex} | `Device::open` con `cuda:N`, `gpu:N` o `cpu`
+equiv: Device::{enumerate} | `Device::list`
+medias dispositivo: Device::{enumerate_physical,hardware_identities,capabilities,description,supports_dtype} | `Device::list` y `Device::name`; falta saber que `gpu:0` y `cuda:0` son la misma tarjeta, y arquitectura, controlador y tipos admitidos
+no: Device::{autodiff,inner,is_autodiff,without_autodiff,gradient_checkpointing,gradient_checkpointing_strategy} | en forja la derivación se activa en el tensor, con `Tensor::requires_grad`, no en el dispositivo
+falta fusion: Device::{capture,capture_scope} | grafo a partir de tensores
+falta dispositivo: Device::{configure,settings} | tipo por defecto del dispositivo
+falta dispositivo: Device::{sync,flush,memory_cleanup,memory_persistent_allocations,staging,release} | cola y memoria del dispositivo; hoy `sync` se hace leyendo un elemento
+medias dispositivo: Device::{measure_memory} | `Device::memory` da total y libre, solo en Vulkan; falta lo reservado y lo usado, y las demás API
+falta dispositivo: Device::{measure_device_peaks,measure_host_link,measure_link,measure_peaks,measure_telemetry,open_profile_window,profile,profile_with,mode} | medir velocidad, tiempos y consumo
+equiv: Device::{seed} | `Rng::new`: el generador es un valor, no un estado del dispositivo
+medias dispositivo: Device::{external} | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja
+no: Device::{as_dispatch} | paso a la pieza interna de Burn
+falta remoto: Device::{remote_options} | dispositivos de otra máquina
+falta gpus: Device::{shard_members,shard_options} | un dispositivo hecho de varios
+medias dispositivo: Device::{wgpu_options} | `Device::open`; faltan opciones de memoria y de tareas por envío
+equiv: DeviceIndex DeviceKind DeviceType DeviceFilter Devices | `DeviceKind`, `DeviceInfo` y el identificador de texto
+medias dispositivo: PhysicalGpu PhysicalDevice PciAddress PciVendor AdapterLuid DeviceIdentity | `DeviceInfo`; falta agrupar las API de una misma tarjeta
+falta dispositivo: DeviceConfig | tipo por defecto del dispositivo
+medias dispositivo: WgpuOptions WgpuSetupOptions WgpuBackend MemoryConfiguration | `Device::open`; faltan opciones de memoria, API gráfica y tareas por envío
+falta dispositivo: WgpuSetup WgpuInitError wgpu | usar un `wgpu::Device` que ya abrió la aplicación (por ejemplo, para dibujar el resultado sin copiarlo)
+falta dispositivo: ComputeEnvironment EnvironmentBundle EnvironmentSummary BuildStamp BundleDescription ReadBundle Prune* Record* Tune* | guardar en disco los kernels compilados y las medidas
+falta dispositivo: ExecutionModeGuard ExecutionStatisticsReader ProfileWindow ProfileDuration ProfileTicks TimingMethod | perfilado
+falta remoto: RemoteHost RemoteOptions RemoteServer | cliente y servidor
+falta gpus: ShardOptions DistributedContext | tensores repartidos
+falta fusion: Graph capture | grabar un tramo y repetirlo sin volver a encolar cada operación (grafos de CUDA)
+
+[burn-std] Tipos básicos que Burn reexporta.
+igual: DType | `DType`, con más tipos
+no: DType::{Flex32,QFloat,finfo,is_int,is_uint,name} | `Flex32` es de CubeCL; los cuantizados son tipos normales en forja y el resto son consultas sobre el `enum`
+medias f64: DType::{F64,I64,U64} | `DType::F64`, `DType::I64` y `DType::U64` se guardan enteros; falta calcular en 64 bits
+no: FloatDType IntDType BoolDType BoolStore | subconjuntos de `DType` para distinguirlos en compilación
+equiv: TensorData | `Vec<f32>`, `Vec<i32>` o bytes con `Tensor::from_vec`, `Tensor::to_vec`, `Tensor::from_bytes`
+falta tensor: TensorData::{assert_approx_eq,assert_eq,assert_within_range,assert_within_range_inclusive,check_approx_eq,check_eq} Tolerance | comparar con tolerancia y decir dónde difieren
+no: DataError TensorReadError DeviceError ShardingError ShardsError | errores de operaciones que en forja son `panic!` o no existen; ver `ExecutionError`
+falta dispositivo: ExecutionError | recuperarse de un fallo de la GPU, como quedarse sin memoria
+falta dispositivo: DeviceSettings | tipo por defecto del dispositivo
+no: BurnConfig config | configuración global desde un archivo; forja no tiene estado global que configurar
+medias tensor: Distribution DistributionSampler DistributionSamplerKind | `Tensor::randn`, `Tensor::uniform`; falta Bernoulli, y media y desviación en la normal
+equiv: RandomKey | `Rng`, que se guarda con `Rng::state`
+no: Element* ToElement Scalar | conversión genérica de números; forja usa `f32`, `i32` y bytes
+no: ParamId | los parámetros se identifican por su nombre
+no: TensorContainer | contenedor interno de gradientes; `Grads`
+falta datos: download_file_as_bytes | descargas con barra de progreso
+medias capas: AttentionModuleOptions CausalAlignment | `nn::attention` admite `causal` y `scale`; faltan `softcap`, `sliding_window` y la alineación `TopLeft`
+equiv: AvgPoolOptions MaxPoolOptions | `PoolOptions`
+equiv: ConvOptions ConvTransposeOptions DeformConvOptions PaddedConvOptions | `ConvOptions`, con relleno distinto a cada lado
+equiv: UnfoldOptions | los argumentos de `Tensor::unfold`
+equiv: GridSampleOptions GridSampleMode GridSamplePaddingMode | `GridMode`, `GridPadding`; además, cúbico
+equiv: CoordinateTransformMode | `Coordinates`, con 6 modos
+medias tensor: InterpolateMode | `Interpolation`; falta `Lanczos3`
+equiv: InterpolateMode::{Bicubic,Bilinear,Nearest,NearestExact} | `Interpolation::Cubic`, `Interpolation::Linear`, `Nearest::Floor`, `Nearest::RoundPreferCeil`
+equiv: InterpolateOptions Interpolate3dOptions | `Resize` y los argumentos de `Tensor::resize`
+equiv: IndexingUpdateOp | `ScatterReduce`, que además tiene la media
+medias tensor: PadMode | `Tensor::pad_value`; faltan `Reflect` y `Edge`
+falta tensor: Slice SliceArg SliceOps SliceIter s | rangos con paso sobre varios ejes
+falta tensor: IntRange IntRangeArg IntRangeError | rangos de enteros para `arange`
+no: shape SmallVec MetadataError calculate_matmul_output | formas de CubeCL; en forja una forma es `&[usize]`
+falta gpus: DistributedConfig ReduceOperation Sharding Shards ReshardingTally | tensores repartidos
+medias cuant: QuantScheme QuantValue QuantStore QuantConfig QuantPropagation QuantAcc ScaleDtype Block* Calibration Q*Param* | `BlockFormat` y los `DType` de GGUF cubren pesos de 2 a 8 bits, NVFP4 y MX; falta un esquema con bloques de cualquier forma, a lo largo de cualquier eje, que valga también para activaciones
+no: Quantized* DecodedScales QPARAM_ALIGN check_quantized_parts coarser_* inner_level level_shape params_shape quantizable quantized_data_len scale_size scale_to_dtype | disposición en memoria de los cuantizados de Burn; la de forja es la de cada formato
+
+[burn-core] Módulos, parámetros, registros y carga de datos.
+equiv: Module | `nn::Module`: se implementa a mano con `forward` y `params`, sin `derive`
+equiv: Module::{visit,map} | `Module::params` y `Param::set`
+equiv: Module::{into_record,load_record,try_load_record,save_file,load_file,try_load_file} | `io::save_params`, `io::load_params`
+falta pesos: Module::{into_record_group} | guardar solo un grupo de parámetros
+falta capas: Module::{to_device,fork,devices,collect_devices,num_params} | hoy se crea el modelo en cada dispositivo y se copian los pesos
+falta capas: Module::{freeze,unfreeze,freeze_group,unfreeze_group,set_require_grad,set_require_grad_group,no_grad} | hoy se entrena un subconjunto de `params`, pero los demás siguen calculando su gradiente
+medias capas: Module::{train,valid} | `BatchNorm::training` capa a capa; falta cambiar todo el modelo de una vez
+medias cuant: Module::{quantize_weights,quantize_weights_group} | `Param::quantize` y `Param::convert`, parámetro a parámetro; falta aplicarlo al modelo entero, eligiendo por nombre
+medias capas: Module::{apply_lora,apply_qlora} | `Linear::add_lora`, capa a capa y también sobre pesos cuantizados; falta aplicarlo por grupo de nombres, y en `Embedding` y convoluciones
+falta capas: Module::{apply_reparameterization} | sustituir un peso por una función de otros
+no: Module::{materialize} | los parámetros de forja se crean al construir la capa, no al usarlos
+medias capas: Lora QLora LoraAdapter | `nn::Lora`; faltan tipo propio, desviación inicial y elegir capas por nombre
+falta capas: Reparameterization Reparameterizer | sustituir un peso por una función de otros
+falta capas: ModuleDisplay ModuleDisplayDefault Content Attribute DisplaySettings extract_type_name | imprimir la estructura y el número de parámetros
+falta capas: ModuleMapper ModuleVisitor | `Module::params` recorre los parámetros; falta recorrer también las capas y sus tipos, útil para cuantizar o congelar por clase de capa
+falta capas: Config ConfigError config_to_json | guardar y leer la configuración de un modelo en JSON. Decidir junto con el `derive` de módulos
+equiv: Param | `nn::Param`
+equiv: Param::{from_tensor,from_data,from_bool,initialized,val,base,into_value,consume} | `Param::new`, `Param::get`
+equiv: Param::{map,with_value} | `Param::set`
+falta capas: Param::{set_require_grad} | congelar un parámetro
+equiv: Param::{adapter} | `Linear::lora`
+falta capas: Param::{reparameterization} | sustituir un peso por una función de otros
+no: Param::{uninitialized,is_initialized,lazy_device,lazy_dtype,lazy_shape,init_mapper} | inicialización diferida: en forja los parámetros existen desde el principio
+no: Param::{id,from_mapped_value} | se identifican por nombre
+falta pesos: Param::{load_mapper,save_mapper,transform_for_load,transform_for_save} ParamMapper | cambiar un peso al cargarlo o guardarlo
+no: Parameter ParameterValue Ignored Flag list_param_ids | piezas del `derive` de Burn
+equiv: RunningState | un `Param` fuera del optimizador, como `BatchNorm::running_mean`
+falta optim: ParamGroup ParamGroupError | grupos de parámetros por nombre o expresión regular; también para congelar, cuantizar y LoRA
+medias cuant: Quantizer | `Param::quantize`; falta un esquema general para el modelo entero
+medias pesos: ModuleRecord RecordError | `io::save_params`, `io::load_params`, `io::load_params_from_bytes`; falta aceptar que falten o sobren claves
+equiv: ModuleRecord::{from_bytes,into_bytes,load,save,is_empty,len,cast_to_module_dtype} | `io::from_bytes`, `io::to_bytes`, `io::load`, `io::save`; al cargar se convierte al tipo del parámetro
+falta pesos: DTypePolicy | quedarse con el tipo del archivo en vez del del modelo
+falta datos: DataLoader DataLoaderIterator DataLoaderBuilder BatchDataLoader MultiThreadDataLoader Batcher BatchStrategy FixBatchStrategy Message Progress split_dataloader | `examples/mnist` hace los lotes a mano
+falta gpus: Distributed* LayerParallelism LayerSequence LayerPlacement LayerMemory LayerStage StagedLayers HeldStage StagePass Pipeline* InferencePipeline InputPart MiddlePart OutputPart OutputMemory DeviceMemory *Signal | modelo repartido por capas entre dispositivos
+no: ExtensionType Wgpu Cuda cuda Devices empty serde | nombres que Burn reexporta para sus macros y extensiones
+
+[burn-nn] Las capas de forja son `struct` con campos públicos; las opciones que en Burn van en `XConfig` son argumentos de `new` o campos.
+equiv: Relu Sigmoid Tanh SiLU Mish HardSwish GLU Elu EluConfig LeakyRelu LeakyReluConfig HardSigmoid HardSigmoidConfig | el método de `Tensor` del mismo nombre; no hay una capa para cada activación
+equiv: Gelu | `Tensor::gelu_erf` y, aproximada, `Tensor::gelu`
+equiv: Relu6 Hardtanh HardtanhConfig | `Tensor::clamp`
+medias capas: Softplus SoftplusConfig | `Tensor::softplus`; faltan `beta` y el umbral
+falta capas: Celu CeluConfig HardShrink HardShrinkConfig LogSigmoid PRelu PReluConfig RRelu RReluConfig Selu Shrink ShrinkConfig SoftShrink SoftShrinkConfig Softsign Tanhshrink Threshold ThresholdConfig ThresholdedRelu ThresholdedReluConfig |
+    activaciones; varias están compuestas en `examples/onnx_ops`
+falta capas: SwiGlu SwiGluConfig | capa con sus dos `Linear`
+falta capas: Activation ActivationConfig Normalization NormalizationConfig | elegir la activación o la normalización de un modelo por configuración
+
+falta capas: Initializer | los constructores usan siempre la inicialización uniforme de PyTorch
+equiv: Initializer::{Constant,Normal,Ones,Uniform,Zeros} | `Param::new` con `Tensor::full`, `Tensor::randn`, `Tensor::ones`, `Tensor::uniform` o `Tensor::zeros`
+falta capas: *Config::{initializer,with_initializer} | elegir la inicialización al crear la capa
+
+medias perdidas: CrossEntropyLoss CrossEntropyLossConfig | `Tensor::cross_entropy`, media de índices de clase; faltan suavizado, pesos por clase, índice ignorado y probabilidades como objetivo
+medias perdidas: MseLoss | `Tensor::mse`, siempre la media; faltan las demás reducciones
+falta perdidas: Reduction | elegir la reducción
+falta perdidas: BinaryCrossEntropyLoss* CosineEmbeddingLoss* CTCLoss* GaussianNLLLoss* HingeEmbeddingLoss* HuberLoss* KLDivLoss* LpLoss* MarginRankingLoss* MultiMarginLoss* PoissonNllLoss* RNNTLoss* SmoothL1Loss* SoftMarginLoss TripletMarginLoss* |
+    hoy solo `cross_entropy` y `mse`
+
+medias capas: MultiHeadAttention MultiHeadAttentionConfig MhaInput MhaOutput | `nn::SelfAttention` y `nn::attention`; faltan atención cruzada, máscara de relleno, dropout, sesgos opcionales y devolver los pesos
+falta capas: CrossAttention CrossAttentionConfig CrossAttentionCache | capa de atención cruzada
+medias capas: MhaCache | `nn::KvCache`; falta la de atención cruzada, que se calcula una vez
+equiv: TensorCache | `nn::KvCache`
+falta capas: GeneratePaddingMask SeqLengthOption generate_autoregressive_mask generate_padding_mask | máscaras a partir de longitudes; la causal ya la aplica `attention`
+falta capas: PositionalEncoding PositionalEncodingConfig generate_sinusoids | posiciones sinusoidales
+equiv: RotaryEncoding RotaryEncodingConfig | `nn::Rope`, con las posiciones como argumento en vez de una tabla de tamaño fijo
+medias capas: TransformerEncoder TransformerEncoderConfig TransformerEncoderLayer TransformerEncoderInput PositionWiseFeedForward PositionWiseFeedForwardConfig | `nn::TransformerBlock`: norma antes, GELU y 4 veces el ancho; faltan norma después, otra activación o ancho, dropout y máscaras
+falta capas: TransformerEncoder*AutoregressiveCache | generar con el bloque paso a paso
+falta capas: TransformerDecoder* | decodificador con atención cruzada
+
+equiv: Conv1d Conv1dConfig Conv2d Conv2dConfig Conv3d Conv3dConfig | `nn::Conv`, `nn::Conv2d`
+equiv: ConvTranspose1d ConvTranspose1dConfig ConvTranspose2d ConvTranspose2dConfig ConvTranspose3d ConvTranspose3dConfig | `nn::ConvTranspose`
+medias capas: DeformConv2d DeformConv2dConfig | `Tensor::deform_conv`; falta la capa
+medias capas: PaddingConfig1d PaddingConfig2d PaddingConfig3d | `ConvOptions::padding`, distinto a cada lado; falta `Same`
+equiv: PaddingConfig1d::{Explicit,Valid} PaddingConfig2d::{Explicit,Valid} PaddingConfig3d::{Explicit,Valid} | `ConvOptions::padding`
+equiv: AvgPool1d AvgPool1dConfig AvgPool2d AvgPool2dConfig AvgPool3d AvgPool3dConfig | `Tensor::avg_pool` con `PoolOptions`
+equiv: MaxPool1d MaxPool1dConfig MaxPool2d MaxPool2dConfig MaxPool3d MaxPool3dConfig | `Tensor::max_pool` con `PoolOptions`
+falta capas: LpPool1d LpPool1dConfig LpPool2d LpPool2dConfig | `examples/onnx_ops` lo compone con `avg_pool`
+falta capas: AdaptiveAvgPool1d AdaptiveAvgPool1dConfig AdaptiveAvgPool2d AdaptiveAvgPool2dConfig AdaptiveAvgPool3d AdaptiveAvgPool3dConfig | pooling a un tamaño de salida
+equiv: Fold4d Fold4dConfig Unfold4d Unfold4dConfig | `Tensor::fold`, `Tensor::unfold`
+equiv: Interpolate1d Interpolate1dConfig Interpolate2d Interpolate2dConfig Interpolate3d Interpolate3dConfig | `Tensor::resize`, un eje por llamada
+medias tensor: InterpolateMode | `Interpolation`; falta `Lanczos`
+equiv: InterpolateMode::{Cubic,Linear,Nearest,NearestExact} | `Interpolation::Cubic`, `Interpolation::Linear`, `Interpolation::Nearest`
+falta capas: PixelShuffle PixelShuffleConfig PixelUnshuffle PixelUnshuffleConfig | `examples/onnx_ops` lo compone (`DepthToSpace`)
+falta capas: CosineSimilarity CosineSimilarityConfig PairwiseDistance PairwiseDistanceConfig | distancias entre vectores
+
+igual: Linear LinearConfig | `nn::Linear`
+no: LinearConfig::{layout,with_layout} LinearLayout SwiGluConfig::{layout,with_layout} | forja guarda siempre `[salida, entrada]`, como PyTorch
+medias tensor: Embedding EmbeddingConfig | `nn::Embedding`; falta que los índices puedan ser un tensor del dispositivo: hoy son `&[u32]` del host
+equiv: Dropout DropoutConfig | `nn::dropout`, con un `Rng` explícito
+falta capas: GaussianNoise GaussianNoiseConfig | ruido al entrenar
+no: Identity | con `struct` normales basta no llamar a la capa
+igual: BatchNorm BatchNormConfig | `nn::BatchNorm`
+igual: GroupNorm GroupNormConfig | `nn::GroupNorm`; sin parámetros, `nn::group_norm`
+equiv: InstanceNorm InstanceNormConfig | `nn::GroupNorm` con un grupo por canal
+igual: LayerNorm LayerNormConfig | `nn::LayerNorm`
+falta capas: LayerNormConfig::{bias,with_bias} | capa sin sesgo
+falta capas: LocalResponseNorm LocalResponseNormConfig | `examples/onnx_ops` lo compone (`LRN`)
+igual: RmsNorm RmsNormConfig | `nn::RmsNorm`
+
+medias capas: Lstm LstmConfig BiLstm BiLstmConfig | `nn::Lstm`, de varias capas y bidireccional, y `nn::lstm` con estado inicial; faltan en la capa el estado inicial, recorte, activaciones propias y `input_forget`
+equiv: LstmState OptionalInitialLstmState RnnState | los tensores `h` y `c` de `nn::lstm`
+medias capas: Gru GruConfig BiGru BiGruConfig | `nn::gru`, una dirección con los pesos como argumento; faltan la capa, el recorte y otras activaciones
+medias capas: Rnn RnnConfig BiRnn BiRnnConfig | `nn::rnn`, una dirección con los pesos como argumento; faltan la capa y el recorte
+no: GateController | pieza interna de las capas recurrentes de Burn
+
+[burn-optim] Hoy forja tiene `Sgd` con momento, `AdamW`, recorte de gradientes y planificadores sin estado.
+no: LearningRate LrDecayState | alias de tipos
+equiv: GradientClipping GradientClippingConfig | `optim::clip_grad_norm`, `optim::clip_grad_value`
+falta optim: GradientClipping::{Norm} GradientClippingConfig::{Norm} | recorte por la norma de cada parámetro; forja recorta por la norma conjunta
+equiv: GradientClipping::{GlobalNorm,Value,clip_gradient} GradientClippingConfig::{GlobalNorm,Value,init} | `optim::clip_grad_norm`, `optim::clip_grad_value`
+equiv: LrScheduler LrSchedulerConfig DynLrScheduler | `Schedule`, una función del paso sin estado que guardar
+falta optim: LrSchedulerConfig::{Composed,Noam} | planificadores
+equiv: ConstantLr CosineAnnealingLrScheduler CosineAnnealingLrSchedulerConfig ExponentialLrScheduler ExponentialLrSchedulerConfig LinearLrScheduler LinearLrSchedulerConfig StepLrScheduler StepLrSchedulerConfig SequentialLrScheduler SequentialLrSchedulerConfig |
+    `Schedule::Constant`, `Schedule::Cosine`, `Schedule::Exponential`, `Schedule::Linear`, `Schedule::Step`, `Schedule::Then`
+no: LrSchedulerRecord LrSchedulerClone CosineAnnealingLrSchedulerState ExponentialLrSchedulerState LinearLrSchedulerState StepLrSchedulerState NoamLrSchedulerState | un planificador sin estado no tiene nada que guardar
+falta optim: ComposedLrScheduler ComposedLrSchedulerConfig SchedulerReduction NoamLrScheduler NoamLrSchedulerConfig | combinar planificadores (producto, suma, media) y Noam
+falta optim: ModuleLrScheduler ModuleLrSchedulerConfig ModuleLearningRate | una tasa por grupo de parámetros
+medias optim: Sgd SgdConfig SgdState Momentum MomentumConfig MomentumState | `Sgd` con momento; faltan Nesterov, amortiguación y decaimiento de pesos
+medias optim: AdamW AdamWConfig AdamWState AdaptiveMomentumState MomentRecord | `AdamW`; faltan AMSGrad y el decaimiento «cauto»
+falta optim: Adam AdamConfig AdamState WeightDecay WeightDecayConfig WeightDecayState | Adam con decaimiento L2
+falta optim: Adafactor AdafactorConfig AdafactorState AdaGrad AdaGradConfig AdaGradState AccumulatorRecord Adan AdanConfig AdanState AdaptiveNesterovMomentumState Lamb LambConfig LambState LBFGS LBFGSConfig LBFGSState LineSearchFn Lion LionConfig LionState
+    Muon MuonConfig MuonState AdjustLrFn RmsProp RmsPropConfig RmsPropState RmsPropMomentum RmsPropMomentumState CenteredState SquareAvgState | optimizadores
+equiv: Optimizer | el trait `optim::Optimizer`
+medias optim: ModuleOptimizer OptimizerRecord | `Optimizer::step`, `Optimizer::state`, `Optimizer::load_state` e `io::save_checkpoint`; faltan grupos de parámetros con su propio optimizador
+falta optim: ModuleOptimizer::{with_precision} OptimizerGroupSettings OptimizerPrecision WeightStorage DirectWeights FullMasterWeights OptimizerStateStorage OptimizerManagedState StatisticCodec AccumulatorStorage AdamMomentStorage | precisión mixta: copia maestra y tipo del estado
+equiv: GradientsParams GradientsAccumulator | `Grads`, con `Grads::add` y `Grads::scale` para acumular
+falta gpus: GradientsParams::{to_device} Optimizer::{to_device} | mover gradientes y estado del optimizador a otro dispositivo
+falta gpus: ModuleOptimizer::{step_multi} MultiGradientsParams GradAdaptor | dar el paso con gradientes repartidos en varios dispositivos
+falta gpus: TrainingPipeline | entrenar un modelo repartido por capas
+no: DynOptimizer DynState MappableOptimizer OptimizerStateMapper *StateMappable *RecordState StateSink StateSource join_index join_path | cómo guarda Burn el estado de un optimizador; en forja es `Optimizer::state`
+
+[burn-train] forja no tiene bucle de entrenamiento: `examples/mnist` lo escribe a mano.
+falta learner: * | bucle, eventos, registros y panel
+medias learner: Checkpoint Checkpointer FileCheckpointer LearningCheckpointer CheckpointerError | `io::save_checkpoint`, `io::load_checkpoint`; falta borrar los viejos y guardar el planificador y el cargador de datos
+falta learner: AsyncCheckpointer CheckpointingAction CheckpointingStrategy ComposedCheckpointingStrategy* KeepLastNCheckpoints MetricCheckpointingStrategy | qué checkpoints conservar, y guardarlos en segundo plano
+medias learner: MultiDevicesTrainStep MultiTrainOutput ExecutionStrategy | `parallel::DataParallel`; falta usarlo desde el bucle
+falta gpus: ExecutionStrategy::{DistributedDataParallel,ddp} ModuleSharder MultiDeviceOptim | varios procesos, y optimizador repartido
+falta metricas: Accuracy* AucPrMetric AurocMetric Bleu* Cer* CharErrorRate ClassReduction Confusion* Cpu* CudaMetric FBetaScoreMetric Hamming* IterationSpeedMetric MaeMetric Matthews* MseMetric Perplexity* PrecisionMetric R2ScoreMetric RecallMetric RegressionInput Rouge* TopK* Wer* WordErrorRate
+    | métricas
+falta metricas: Clip* Afine* Dice* Dists* Inception* Fid* Lpips* Alex* Squeeze* Vgg* Fire* MsSsim* Psnr* Ssim* get_* load_pretrained_weights try_load_pretrained_weights | métricas de imagen
+falta rl: RL* Agent* AsyncAgent* MultiAgent* Episode* Trajectory TimeStep OffPolicy* CustomRLStrategy CumulativeReward* ExplorationRate* | aprendizaje por refuerzo
+
+[burn-dataset] Crate nuevo, `crates/forja-data`.
+falta datos: * | datasets, transformaciones y fuentes
+medias datos: Mnist* | `examples/mnist` lee los archivos IDX; falta descargarlos
+no: ImporterError::{FailToDownloadPythonDependencies,PythonNotInstalled,VenvNotInitialized} | Burn descarga de Hugging Face con Python; forja debe leer Parquet sin él
+
+[burn-store] Carga y guardado de pesos.
+medias pesos: SafetensorsStore SafetensorsEntry SafetensorsStoreError | `io::load`, `io::save`, `io::from_bytes`, `io::to_bytes`; falta renombrar, filtrar, transponer y cargar en parte
+equiv: SafetensorsStore::{File,Memory,from_bytes,from_file,get_bytes,overwrite} | `io::load`, `io::save`, `io::from_bytes`, `io::to_bytes`
+medias pesos: SafetensorsStore::{metadata,default_metadata,clear_metadata} | `io::save_checkpoint` guarda metadatos; falta en `io::save`
+no: SafetensorsDtype | tipo del crate `safetensors`
+falta pesos: PytorchStore PytorchStoreError from_pytorch PyTorchToBurnAdapter BurnToPyTorchAdapter | leer `.pt`; los nombres y formas de forja ya son los de PyTorch, así que no hace falta adaptar pesos
+falta pesos: BurnpackStore | formato de Burn
+falta pesos: PathFilter KeyRemapper map_indices_contiguous map_indices_contiguous_except | elegir y renombrar claves
+falta pesos: ModuleAdapter ModuleContext ChainAdapter IdentityAdapter | transformar un peso al cargar
+equiv: FloatCastAdapter HalfPrecisionAdapter | `Param::convert`; al cargar, se convierte al tipo del parámetro
+falta pesos: ApplyResult ApplyError Applier | informe de claves aplicadas, saltadas, ausentes y sobrantes
+equiv: ModuleSnapshot ModuleStore Collector | `Module::params` con `io::save_params` y `io::load_params`
+falta pesos: TensorGrouping NoGrouping QuantizedGroup | juntar códigos y escalas de otro formato en un tensor; `nn::QuantLinear` ya lo hace para GPTQ, AWQ, bitsandbytes y NVFP4
+no: StoreTensor MaybeSendSync data_len deferred from_data from_tensor into_data map_data to_data | lectura diferida interna; en forja `io::gguf` lee cada tensor cuando se pide
+
+[burn-vision] Decidir en la tarjeta si va en un crate aparte.
+falta senal: * | visión
+no: *VisionOps VisionBackend dispatch_* ConnectedStatsPrimitive* | lo que implementa un backend de Burn
+medias senal: Transform2D | `Tensor::affine_grid` y `Tensor::grid_sample`; falta construir y componer las matrices
+falta perdidas: GramMatrixLoss GramMatrixLossConfig | pérdida de estilo
+
+[burn-signal] Las de forja son productos con matrices de senos: exactas, con gradiente y de coste `O(n²)`.
+medias senal: rfft irfft cfft ifft | `Tensor::dft`; falta la FFT rápida
+medias senal: stft StftOptions | `Tensor::stft`; faltan `center`, `win_length` y la FFT rápida
+falta senal: istft | STFT inversa
+igual: hann_window hamming_window blackman_window
+no: SignalOps register_fft_ops | lo que implementa un backend de Burn
+
+[burn-linalg] Nada de álgebra lineal densa todavía.
+falta senal: * | álgebra lineal
+medias senal: vector_normalize | `Tensor::lp_normalize`, con p 1 o 2; faltan otras normas y `eps`
+no: LinalgOps | lo que implementa un backend de Burn
+
+[burn-rl]
+falta rl: * | entornos, políticas y memoria de transiciones
+
+[burn-shard] Experimental también en Burn.
+falta gpus: * | tensores repartidos entre dispositivos
+
+[burn-remote]
+falta remoto: * | cliente y servidor de tensores
+no: BURN_REMOTE_ALPN Endpoint EndpointAddr EndpointId RelayUrl Iroh* InvalidRelays RemoteProtocol | transporte entre pares de Iroh: depende de una biblioteca muy grande; decidir en la tarjeta si TCP o WebSocket bastan
+
+[burn-router] Pieza con la que Burn mezcla dispositivos: reenvía cada operación a su backend.
+no: * | infraestructura interna; en forja cada tensor lleva su `Device` y llama directamente al trait `Backend`
+falta remoto: BackendRouter MultiBackendBridge RouterChannel RouterClient | cliente que envía las operaciones a otro proceso
+falta fusion: RouterGraph Graph TensorInterpreter | grabar y repetir un grafo de operaciones
+no: CustomOp* CustomOperation HandlerSource | operaciones propias a través del enrutador; `custom::register` y `custom::lookup`
+
+[burn-fusion] Los traits son internos, pero la función que dan, fusionar operaciones sueltas, no existe en forja.
+falta fusion: * | cola perezosa y kernels generados
+no: binary_* unary_* scalar_* reduce_* memory_checks IrBackend StreamId NoOp | macros y piezas para escribir la fusión de Burn
+
+[burn-capture]
+falta fusion: * | grafo a partir de operaciones de tensores; hoy `graph::Graph` solo sale de ONNX
+
+[burn-ir] Representación intermedia de las operaciones de Burn.
+no: *OpIr *OptionsIr *ModeIr OperationOutput Handle* TensorHandle IrBackend IrVisitorMut IrError TensorError TensorId TensorStatus ScalarIr QuantizationParametersIr | un tipo por operación de Burn. forja guarda el nombre y los atributos en `graph::Node`
+medias fusion: GraphIr GraphId GraphBindings GraphBoundary CapturedGraphId OperationIr TensorIr *OperationIr InitOperationIr | `graph::Graph`, `graph::Node` y `graph::Value`, con nombres de ONNX; falta crearlos a partir de tensores
+
+[burn-instrument]
+falta dispositivo: * | tiempo y límite teórico de cada capa y kernel
+
+[burn-pack]
+falta pesos: * | formato burnpack
+no: Bytes Shape | tipos de CubeCL
+
+[pytorch-reader]
+falta pesos: * | leer `.pt` y `.pth`
+no: BurnModuleAdapter DefaultAdapter DefaultMapAccess DefaultSeqAccess Deserializer NestedValue | cómo convierte Burn el contenido en sus módulos
+
+[burn-dispatch] Elige en ejecución el backend de cada tensor.
+no: * | infraestructura interna; en forja lo hace `Device`, que guarda un `Arc<dyn Backend>`
+
+[burn-autodiff] Derivación como capa sobre cualquier backend, y la forma de escribir gradientes propios.
+no: * | piezas del grafo de Burn; el de forja está dentro de `Tensor`
+equiv: Backward unary binary Ops OpsKind OpsPrep | `custom::CustomOp`, una operación propia con su gradiente
+equiv: CheckpointStrategy BalancedCheckpointing NoCheckpointing | `Tensor::checkpoint`
+
+[burn-backend-extension]
+no: backend_extension | macro para añadir operaciones a los backends de Burn; en forja, `custom::CustomOp`
+
+[burn-backend] El contrato que cumple cada backend de Burn. El de forja es el trait `Backend`, con 13 métodos obligatorios; el resto se compone. La tarjeta `t_ba7f99a1` implementa este contrato sobre forja.
+no: * | contrato interno para autores de backends; `Backend`
+falta gpus: CollectiveOps EmulatedCollectives DimSplit Distributed* *_distributed_sync_* GradientCallback | operaciones colectivas
+falta dispositivo: EnvironmentError EnvironmentId EnvironmentOrigin SaveOptions SavedContent AutotuneStatistics CompilationStatistics | guardar en disco los kernels compilados
+falta dispositivo: Execution* ProcessMode StreamMode UnknownExecutionMode Profile* profile_* DeviceTelemetry HostTransfer Link* Peak* Throughput* measure* MemoryPoolUsage MemoryReport SlicedPoolReport MatmulTile transfer_route | perfilado, memoria y telemetría
+medias dispositivo: DeviceDescription HardwareKind DTypeUsage DTypeUsageSet | `DeviceInfo`, `DeviceKind`; faltan arquitectura, controlador y tipos admitidos
+
+[feature] Las features de `burn/Cargo.toml`. En forja: `gpu`, `webgl`, `native` y `npu`, todas activas por defecto porque ninguna pide un SDK.
+no: default doc | composición de otras features
+falta nostd: std | sin ella Burn compila en `no_std`; forja necesita la librería estándar
+falta dispositivo: instrument persistence | medir por capa, y guardar en disco lo compilado
+falta datos: network dataset audio sqlite sqlite-bundled | carga de datos
+falta learner: train tui | bucle y panel
+falta metricas: metrics | uso de CPU, memoria y GPU
+medias optim: optim | módulo `optim`; faltan optimizadores
+medias pesos: store | módulo `io`; faltan las utilidades de carga
+equiv: safetensors | módulo `io`, siempre
+falta pesos: pytorch | leer `.pt`
+no: cubecl template | kernels en el lenguaje de Burn; en forja, `custom::Kernel`
+falta senal: vision linalg | visión y álgebra lineal
+medias senal: signal | `Tensor::dft`, `Tensor::stft` y ventanas; faltan la FFT rápida y la ISTFT
+falta rl: rl | aprendizaje por refuerzo
+no: ir | acceso a la representación interna de Burn
+equiv: autodiff | siempre incluida
+falta fusion: fusion capture autotune autotune-checks | fusión, captura y elegir kernels midiendo; forja usa reglas fijas
+equiv: simd rayon | siempre activos: el crate `gemm`, núcleos propios y Rayon
+equiv: x86-v4 | núcleos propios con AVX-512 elegidos en ejecución; en `gemm`, AVX2
+falta dispositivo: apple-amx | instrucciones AMX de Apple; `gemm` tiene la opción, sin probar aquí
+falta remoto: remote remote-server remote-websocket | ejecución remota
+equiv: cuda rocm | feature `native`: `cuda:N`, `hip:N` y además `opencl:N`, sin SDK al compilar
+equiv: wgpu vulkan webgpu | feature `gpu`: `gpu:N` con Vulkan, Metal, DX12 o WebGPU
+equiv: metal wgpu-msl | feature `gpu`, por wgpu; sin probar en un Mac
+equiv: flex cpu | `cpu`, siempre incluido
+medias dispositivo: external | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja
+equiv: extension | `custom::CustomOp` y `Tensor::launch`
+falta gpus: shard | tensores repartidos

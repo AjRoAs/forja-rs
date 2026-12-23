@@ -1,6 +1,6 @@
 # forja frente a PyTorch y Burn
 
-Diciembre de 2026: PyTorch 2.16.0 y Burn 0.22.1. forja es mucho más pequeña que las dos; esta tabla dice qué falta.
+Diciembre de 2026: PyTorch 2.16.0 y Burn 0.23.0-pre.4. forja es mucho más pequeña que las dos; esta tabla dice qué falta. La lista completa de la API de Burn, función a función, está en [PARIDAD-BURN.md](PARIDAD-BURN.md).
 
 - ✅ incluido
 - 🟡 parcial o sin probar en ese hardware
@@ -18,13 +18,14 @@ Diciembre de 2026: PyTorch 2.16.0 y Burn 0.22.1. forja es mucho más pequeña qu
 | OpenCL | ✅ | ❌ | ❌ |
 | GPU Intel | 🟡 sin probar | ✅ XPU | ✅ Vulkan |
 | Navegador (WebGPU) | ✅ Chrome y Firefox en Linux; algunas operaciones, solo en CPU | 🟡 experimental, con ExecuTorch | ✅ |
-| Navegador (WebGL 2) | ✅ inferencia; probado en Linux | No comprobado | No comprobado |
+| Navegador (WebGL 2) | ✅ inferencia; probado en Linux | ❌ | ❌ solo WebGPU, o CPU en WebAssembly |
 | NPU AMD | ✅ solo productos de matrices | ❌ | ❌ |
 | NPU Intel | 🟡 sin probar; modelos ONNX enteros con OpenVINO | 🟡 solo inferencia, con ExecuTorch | ❌ |
 | NPU Apple | 🟡 nunca ejecutado | 🟡 solo inferencia, con ExecuTorch | ❌ |
 | NPU Qualcomm | 🟡 solo en emulador; modelos ONNX enteros | 🟡 solo inferencia, con ExecuTorch | ❌ |
 | Google Coral (Edge TPU) | 🟡 nunca ejecutado; modelos ONNX enteros en 8 bits | 🟡 solo exportando a TensorFlow Lite con otras herramientas | ❌ |
-| Compila sin SDK ni C++ | ✅ | ❌ | 🟡 según el backend |
+| Compila sin SDK ni C++ | ✅ | ❌ | 🟡 según el backend: ROCm pide las cabeceras de HIP |
+| Dispositivos sin sistema operativo (`no_std`) | ❌ | 🟡 con ExecuTorch | ✅ en CPU, con `burn-flex` |
 
 ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados. ❌ significa que no aparece en la documentación oficial; puede haber extensiones de terceros.
 
@@ -33,22 +34,28 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | | forja | PyTorch | Burn |
 |---|---|---|---|
 | Autograd | ✅ | ✅ | ✅ |
-| Segundas derivadas | ❌ | ✅ | No comprobado |
+| Segundas derivadas | ❌ | ✅ | ❌ su documentación dice que solo hay de primer orden |
 | Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32` | ✅ | ✅ |
-| Pesos GPTQ, AWQ, bitsandbytes, NVFP4 y MX | ✅ lee los de Hugging Face; no calibra GPTQ ni AWQ | ✅ con una biblioteca por formato | No comprobado |
+| Pesos GPTQ, AWQ, bitsandbytes, NVFP4 y MX | ✅ lee los de Hugging Face; no calibra GPTQ ni AWQ | ✅ con una biblioteca por formato | 🟡 cuantiza en MXFP4 y NVFP4; no lee GPTQ, AWQ ni bitsandbytes |
 | Cuantización | 🟡 pesos en 22 formatos cuantizados de GGUF, solo inferencia; matriz de importancia solo en los IQ de rejilla | ✅ | ✅ |
 | Compilación o fusión de operaciones | 🟡 grafos ONNX: plegado de constantes y de normalizaciones, `MatMul`+`Add` y traspuestas fusionadas; compilados enteros por QNN y OpenVINO | ✅ | ✅ |
 | Varias GPU | 🟡 paralelismo de datos, también entre GPU de distinto tipo; el intercambio pasa por la CPU y el modelo no se reparte | ✅ | ✅ |
 | Reanudar un entrenamiento | ✅ modelo, optimizador y generador en un archivo; reanudado da los mismos pesos, bit a bit | ✅ | ✅ |
 | Recorte de gradientes | ✅ por norma y por valor | ✅ | ✅ |
-| Planificadores de la tasa de aprendizaje | 🟡 5: escalones, exponencial, coseno, lineal y en secuencia; ❌ `ReduceLROnPlateau`, `OneCycleLR` | ✅ | ✅ |
+| Planificadores de la tasa de aprendizaje | 🟡 5: escalones, exponencial, coseno, lineal y en secuencia; ❌ `ReduceLROnPlateau`, `OneCycleLR` | ✅ | 🟡 los 5 de forja, Noam y combinados; ❌ `ReduceLROnPlateau`, `OneCycleLR` |
 | Recalcular activaciones (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
-| LoRA | ✅ en `Linear`, también sobre pesos cuantizados (QLoRA) | ✅ con PEFT | No comprobado |
+| LoRA | ✅ en `Linear`, también sobre pesos cuantizados (QLoRA) | ✅ con PEFT | ✅ LoRA y QLoRA, a todo el modelo o por grupos de parámetros |
 | Importar ONNX | 🟡 modelos enteros en cualquier dispositivo, con 77 operadores; sin subgrafos, y los tipos de 64 bits calculan en 32 | ❌ solo exporta | ✅ |
 | safetensors | ✅ | ✅ con su librería | ✅ |
 | GGUF | ✅ lee y escribe | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |
 | Cargar `.pt` | ❌ | ✅ | ✅ |
 | Carga de datos y métricas | ❌ | ✅ | ✅ |
+| Bucle de entrenamiento con panel | ❌ | 🟡 con otras bibliotecas | ✅ |
+| Álgebra lineal (LU, QR, SVD, Cholesky) | ❌ | ✅ | ✅ |
+| Visión: morfología, NMS, componentes conexas | ❌ | 🟡 NMS, con torchvision | ✅ |
+| Aprendizaje por refuerzo | ❌ | ✅ con TorchRL | ✅ |
+| Tensores en otra máquina | ❌ | ✅ RPC | ✅ |
+| Medir el tiempo por capa y por kernel | ❌ | ✅ | ✅ |
 
 ## Capas y optimizadores
 
@@ -59,12 +66,12 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Pooling | ✅ máximo (con índices), medio y Lp, de 1D a 3D; `MaxUnpool` y `RoiAlign` | ✅ | ✅ |
 | Normalización | ✅ Layer, Batch, Group, Instance, RMS y Lp | ✅ | ✅ |
 | Interpolación | ✅ vecino, lineal y cúbica, con antialias; `grid_sample` y `affine_grid` | ✅ | 🟡 sin antialias |
-| Índices, orden y máscaras | ✅ `gather`, `scatter`, `topk`, `sort`, `where`, `tril`, `unique`, `scatter_reduce` | ✅ | ✅ |
+| Índices, orden y máscaras | 🟡 `gather`, `scatter`, `topk`, `sort`, `where`, `tril`, `unique`, `scatter_reduce`; los índices pasan por la CPU, y faltan `nonzero`, `gather_nd`, `mask_select` y cortes con paso | ✅ | 🟡 sin `unique` |
 | Atención y transformer | 🟡 atención con GQA, máscaras, RoPE y caché KV; sin atención fusionada | ✅ | ✅ |
 | Recurrentes | ✅ LSTM (también con mirillas), GRU y RNN | ✅ | ✅ |
-| FFT y ventanas | ✅ DFT, rfft, irfft, STFT, Hann, Hamming, Blackman | ✅ | ❌ |
+| FFT y ventanas | ✅ DFT, rfft, irfft, STFT, Hann, Hamming, Blackman; sin STFT inversa, y de coste `O(n²)` | ✅ | ✅ con STFT inversa |
 | Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |
-| Funciones de pérdida | 2 | más de 20 | más de 10 |
+| Funciones de pérdida | 2 | más de 20 | 18 |
 | Optimizadores | 2: SGD, AdamW | 15 | 11 |
 
 Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/torch_ops.rs` (fixtures de `scripts/gen_ops_fixtures.py`). Los planificadores, el recorte de gradientes y LoRA (con las fórmulas de PEFT), en `tests/training.rs` (fixtures de `scripts/gen_train_fixtures.py`).
@@ -289,4 +296,4 @@ En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empeza
 
 - PyTorch: paquete 2.16.0 instalado y [backends de ExecuTorch](https://docs.pytorch.org/executorch/main/backends-overview.html).
 - Uso de navegadores: [Can I use](https://caniuse.com/webgpu) y Web3D Survey ([WebGPU](https://web3dsurvey.com/webgpu), [WebGL 2](https://web3dsurvey.com/webgl2)), consultados el 22 de diciembre de 2026.
-- Burn: README y código de los crates `burn`, `burn-nn` y `burn-optim` 0.22.1.
+- Burn: README, manual y API pública de todos sus crates en 0.23.0-pre.4 (`aa816f6`), sacada con `scripts/burn_api.py`.
