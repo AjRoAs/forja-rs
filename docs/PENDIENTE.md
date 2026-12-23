@@ -21,8 +21,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 1. **Velocidad en CUDA:** respecto a PyTorch, el producto de matrices va 1,3 veces más lento, conv2d 1,4 y softmax 2,7. Softmax usa un grupo de 256 por fila; falta probar varias filas por grupo.
 2. **Gradientes de conv2d y max_pool2d en GPU:** copian todas las ventanas (y en Vulkan también conv2d hacia delante). En CPU ya van en una pasada y ganan a PyTorch; allí softmax queda 1,3 veces por detrás, limitado por la memoria y no por el cálculo.
 3. **Tipos de datos, lo que falta:**
-   - Leer archivos GGUF (fase 3). Los formatos ya son los mismos.
-   - Los formatos IQ de rejilla (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`): necesitan las tablas de ggml y, para cuantizar, una matriz de importancia (tarjeta `t_ae55e3f9`).
+   - Los formatos IQ de rejilla (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`): necesitan las tablas de ggml y, para cuantizar, una matriz de importancia (tarjeta `t_ae55e3f9`). Hasta entonces, los GGUF que los usan dan error al leer esos tensores; al añadirlos, basta una línea en la tabla `SAME` de `io/gguf.rs`.
    - Cuantizar con matriz de importancia (`imatrix`). Sin ella los bytes son los de ggml; con ella ggml busca otras escalas.
    - Productos `bf16` en CPU con las instrucciones AVX512-BF16: ggml las usa y va hasta 3 veces más rápido desde 16 filas.
    - `Q8_0` y `Q4_0` en CPU con pocas filas: ggml va hasta 2 veces más rápido.
@@ -46,6 +45,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - Operaciones que leen valores a mitad de camino (`topk`, `sort`, `take_along_axis`, `grid_sample`, `roi_align`...): en WebGPU hacen `panic!`. Necesitan kernels que indexen en la GPU, que también las acelerarían fuera del navegador.
    - Hilos en la CPU: hacen falta `SharedArrayBuffer`, las cabeceras COOP y COEP y compilar la biblioteca estándar con atómicos. La opción de wgpu que usamos no vale con atómicos.
    - Probar Safari, Windows, macOS y Android.
+11. **Modelos de lenguaje, velocidad (fase 3).** Con Qwen3-0.6B `Q8_0` forja-llm genera 27 tokens/s en CPU frente a 82 de llama.cpp, y en CUDA 89-99 frente a 395-427 ([resultados](../../forja-llm/docs/RESULTADOS.md#velocidad)). El tiempo lo ponen las ~70 operaciones pequeñas por capa, no los productos. Falta: escribir en la caché sin copiarla entera (hoy concatena), atención fusionada como método opcional del backend (con softmax en línea, como el `flash_attn_ext` de ggml), y RMSNorm, SwiGLU y RoPE en una pasada.
 
 ## Sin explicar
 

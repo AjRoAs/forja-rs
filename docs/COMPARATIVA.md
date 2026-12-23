@@ -44,6 +44,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | LoRA | ✅ en `Linear`, también sobre pesos cuantizados (QLoRA) | ✅ con PEFT | No comprobado |
 | Importar ONNX | 🟡 ejecuta los tests de operadores; sin lector de modelos | ❌ solo exporta | ✅ |
 | safetensors | ✅ | ✅ con su librería | ✅ |
+| GGUF | ✅ lee y escribe; ❌ los `IQ` de 1 a 3 bits | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |
 | Cargar `.pt` | ❌ | ✅ | ✅ |
 | Carga de datos y métricas | ❌ | ✅ | ✅ |
 
@@ -57,7 +58,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Normalización | ✅ Layer, Batch, Group, Instance, RMS y Lp | ✅ | ✅ |
 | Interpolación | ✅ vecino, lineal y cúbica, con antialias; ❌ `grid_sample` | ✅ | 🟡 sin antialias |
 | Índices, orden y máscaras | ✅ `gather`, `scatter`, `topk`, `sort`, `where`, `tril`; ❌ `unique`, `scatter_reduce` | ✅ | ✅ |
-| Atención y transformer | 🟡 atención con GQA, máscaras y RoPE; sin caché KV | ✅ | ✅ |
+| Atención y transformer | 🟡 atención con GQA, máscaras, RoPE y caché KV; sin atención fusionada | ✅ | ✅ |
 | Recurrentes | ✅ LSTM, GRU y RNN; ❌ LSTM con mirillas | ✅ | ✅ |
 | FFT y ventanas | ✅ DFT, rfft, irfft, STFT, Hann, Hamming, Blackman | ✅ | ❌ |
 | Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |
@@ -214,7 +215,7 @@ Los formatos de 2 y 3 bits, los de tabla y los ternarios se midieron con otros p
 | `TQ2_0` | 4,1 | 0,08 / 0,58 / **5,7** | **0,06 / 0,55** / 11,2 | 0,06 / 0,46 / 0,85 |
 
 - **forja gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. De los nuevos, en todos desde 16 filas salvo `Q3_K` con 256 y `TQ2_0` con 16, y con una fila en `Q2_K` e `IQ4_XS`. ggml gana con una fila en `Q3_K`, los de tabla y los ternarios. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
-- **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0. En CPU, los productos también redondean las activaciones a 8 bits: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml). En los formatos de bloques de 256 el resultado coincide con el de ggml hasta 1e-6. En GPU no se redondean.
+- **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0. En CPU, los productos también redondean las activaciones a 8 bits, con la escala de los bloques de 32 en `f16` como ggml: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml), y el resultado coincide con el de ggml hasta 1e-6 en todos los formatos (antes de redondear esa escala a `f16`, hasta 1,5e-3 en los de bloques de 32). En GPU no se redondean.
 - **CUDA** no se ha comparado con ggml. Desde 9 filas cuantizadas (17 en `f16` y `bf16`) pasa los pesos a `f32` en una copia temporal de hasta 256 MiB.
 
 ## Fuentes
