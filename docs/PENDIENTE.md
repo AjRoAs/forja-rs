@@ -59,6 +59,8 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Precisión mixta, lo que queda.** Hay copia maestra en `f32` (`master_weights()`), estado en `bf16`/`f16` (`state_dtype()`) y escalado de la pérdida (`LossScaler`). Falta un *autocast* que elija el tipo de cada operación (hoy lo fija el modelo al convertir sus parámetros) y guardar el estado del optimizador cuantizado, en 8 bits por bloques (tarjeta `t_1a6dd5e5`).
    - **Optimizadores de PyTorch que faltan** (Burn tampoco los tiene): ASGD, Adadelta, Adamax, NAdam, RAdam, Rprop y SparseAdam. Ningún producto de forja los pide.
    - **LoRA** solo en `Linear`: falta en convoluciones y embeddings, y el dropout propio del adaptador (`lora_dropout` de PEFT). Los adaptadores se guardan con `io::save_params(lora_params(...))`, con los nombres de PEFT dentro de cada capa, pero sin su `adapter_config.json`.
+   - **CTC y RNN-T en la GPU** (tarjeta `t_0408a9ab`). La recurrencia se hace en la CPU: con un modelo en CUDA, CTC cuesta de 5 a 13 ms por paso y en PyTorch de 0,65 a 2,7 ([tiempos](COMPARATIVA.md#ctc-y-rnn-t)).
+   - **Pérdidas de PyTorch que faltan** (Burn tampoco las tiene): `multilabel_margin_loss`, `multilabel_soft_margin_loss`, `triplet_margin_with_distance_loss` y `AdaptiveLogSoftmaxWithLoss`.
 9. **Aceleradores externos, lo que falta** (Google Coral está implementado sin probar: [BACKENDS.md](BACKENDS.md#google-coral-edge-tpu)):
    - Pasar un modelo por `edgetpu_compiler` y ver qué operaciones deja en la CPU. No necesita el chip.
    - Pasar a Coral modelos ONNX ya cuantizados con sus propias escalas: hoy forja los ejecuta, pero para TensorFlow Lite cuantiza a partir del modelo en `f32`.

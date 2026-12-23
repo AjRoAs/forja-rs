@@ -1,6 +1,6 @@
 //! Loss functions against PyTorch and torchaudio, on the CPU and on every GPU, and CTC and RNN-T
 //! also against the sum over every alignment. Fixtures come from scripts/gen_loss_fixtures.py.
-#![cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+#![cfg_attr(target_arch = "wasm32", allow(unused_imports, dead_code))]
 
 use forja::loss::{self, CrossEntropy, Ctc, Reduction, Rnnt};
 use forja::{DType, Device, Rng, Status, Tensor, Tolerance, io, no_grad};

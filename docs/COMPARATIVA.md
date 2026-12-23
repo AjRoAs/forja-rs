@@ -77,10 +77,10 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Recurrentes | ✅ LSTM (también con mirillas), GRU y RNN | ✅ | ✅ |
 | FFT y ventanas | ✅ DFT, rfft, irfft, STFT, Hann, Hamming, Blackman; sin STFT inversa, y de coste `O(n²)` | ✅ | ✅ con STFT inversa |
 | Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |
-| Funciones de pérdida | 2 | más de 20 | 18 |
+| Funciones de pérdida | ✅ las 18 de Burn (`forja::loss`), con CTC y RNN-T; de PyTorch faltan `multilabel_margin_loss`, `multilabel_soft_margin_loss`, `triplet_margin_with_distance_loss` y `AdaptiveLogSoftmaxWithLoss` | más de 20; RNN-T, con torchaudio | 18 |
 | Optimizadores | 11: SGD (con Nesterov), Adam, AdamW (con AMSGrad y decaimiento cauto), AdaGrad, RMSprop, Adafactor, LAMB, Adan, Lion, Muon y L-BFGS; de PyTorch faltan ASGD, Adadelta, Adamax, NAdam, RAdam, Rprop y SparseAdam | 15 | 11, los mismos |
 
-Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/torch_ops.rs` (fixtures de `scripts/gen_ops_fixtures.py`) y `tests/tensor_ops.rs` (`scripts/gen_tensor_fixtures.py`). Los planificadores, el recorte de gradientes y LoRA (con las fórmulas de PEFT), en `tests/training.rs` (fixtures de `scripts/gen_train_fixtures.py`). Los optimizadores, los planificadores nuevos, `Plateau` y el escalado de la pérdida, en `tests/optim.rs`: 8 pasos de entrenamiento de un MLP contra PyTorch, timm (LAMB, Adan, Lion) y transformers (Adafactor), en cada dispositivo, y reanudar cada optimizador da los mismos pesos, bit a bit (fixtures de `scripts/gen_optim_fixtures.py`).
+Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/torch_ops.rs` (fixtures de `scripts/gen_ops_fixtures.py`) y `tests/tensor_ops.rs` (`scripts/gen_tensor_fixtures.py`). Las pérdidas, en `tests/losses.rs` (`scripts/gen_loss_fixtures.py`), en `f32` y `f64`; CTC y RNN-T, además, contra la suma de todos los alineamientos posibles. Los planificadores, el recorte de gradientes y LoRA (con las fórmulas de PEFT), en `tests/training.rs` (fixtures de `scripts/gen_train_fixtures.py`). Los optimizadores, los planificadores nuevos, `Plateau` y el escalado de la pérdida, en `tests/optim.rs`: 8 pasos de entrenamiento de un MLP contra PyTorch, timm (LAMB, Adan, Lion) y transformers (Adafactor), en cada dispositivo, y reanudar cada optimizador da los mismos pesos, bit a bit (fixtures de `scripts/gen_optim_fixtures.py`).
 
 ## Operadores de ONNX
 
@@ -121,6 +121,20 @@ conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada.
 **PyTorch gana en casi todo.** En CUDA va 1,3 veces por delante en productos de matrices, 1,4 en conv2d y 2,7 en softmax. forja gana en CPU en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Los tiempos de Burn no se han medido.
 
 En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`.
+
+### CTC y RNN-T
+
+Desde los logits y con su gradiente. Milisegundos, mediana de 3 rondas alternadas con carga de 7 a 8 (`examples/bench -- --losses` y `scripts/bench_ops.py --losses`). RNN-T en PyTorch es el de torchaudio.
+
+| Pérdida | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA | forja Vulkan |
+|---|---|---|---|---|---|
+| CTC, 500 pasos, lote 16, 32 clases, 100 etiquetas | **11** | 16 | 11 | **0,65** | 13 |
+| CTC, 1500 pasos, lote 1, 32 clases, 200 etiquetas | **10** | 33 | 13 | **1,3** | 12 |
+| CTC, 250 pasos, lote 16, 5000 clases, 50 etiquetas | 48 | 46 | 5,4 | **2,7** | 18 |
+| RNN-T, 200 pasos, lote 8, 512 clases, 40 etiquetas | **75** | 2005 | 11 | 10 | 63 |
+| RNN-T, 100 pasos, lote 4, 4096 clases, 20 etiquetas | **74** | 1920 | 10 | **4,7** | 65 |
+
+La GPU elige las probabilidades que importan y la recurrencia se hace en la CPU, en `f64` y con un hilo por secuencia. Por eso en CUDA pierde contra PyTorch, que la hace en la GPU: entre 2 y 16 veces en CTC. A cambio es el mismo código en todos los dispositivos. No usa logaritmos en cada paso, sino números con el exponente aparte, que no se quedan en 0 aunque el alineamiento tenga probabilidad `e^-40000`.
 
 ### Índices, orden y muestreo en CUDA
 
