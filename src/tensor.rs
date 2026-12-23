@@ -796,6 +796,9 @@ impl Tensor {
     }
 
     pub fn cat(parts: &[&Tensor], axis: isize) -> Tensor {
+        if let &[only] = parts {
+            return only.to_dtype(only.dtype().result());
+        }
         if parts.len() > 2 {
             // In halves: padding every part to the full size would cost parts x size.
             let (a, b) = parts.split_at(parts.len() / 2);
