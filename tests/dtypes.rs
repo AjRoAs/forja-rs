@@ -110,18 +110,16 @@ fn quantized_formats_match_ggml() {
                 let x = x.narrow(0, 0, rows);
                 let y = x.to_device(&dev).matmul_t(&q);
                 assert_eq!(y.dtype(), DType::F32);
-                // ggml rounds activations to 8 bits. The CPU does the same, except that it does not
-                // round the scale of blocks of 32 to half precision. GPUs do not round them at all,
-                // and ggml rounds them to bf16 for a bf16 product. Blocks of 256 keep an f32 scale
-                // in ggml too.
+                // ggml rounds activations to 8 bits, with the scale of blocks of 32 in half
+                // precision and that of blocks of 256 in f32. The CPU does the same; GPUs do not
+                // round them at all, and ggml rounds them to bf16 for a bf16 product.
                 let ggml = error(&y, &product[..y.len()]);
                 let loose = loose(dtype);
                 let limit = match (on_host(&dev), dtype) {
-                    (true, _) if dtype.is_quantized() && dtype.block().0 == 256 => 1e-6,
                     // WebAssembly has no fused multiply-add.
                     (_, DType::F16) => if cfg!(target_arch = "wasm32") { 2e-6 } else { 1e-6 },
                     (_, DType::BF16) => 5e-3,
-                    (true, _) => 1.5e-3,
+                    (true, _) => 1e-6,
                     _ => 1e-2 * loose,
                 };
                 assert!(

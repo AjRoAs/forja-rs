@@ -9,6 +9,9 @@ mod lora;
 mod more;
 pub use lora::*;
 pub use more::*;
+#[path = "nn/sequence.rs"]
+mod sequence;
+pub use sequence::*;
 
 /// A tensor shared between a layer and its optimizer. It is trainable if its type is a float one.
 #[derive(Clone)]

@@ -40,7 +40,13 @@ struct Activations {
 }
 
 impl Activations {
-    fn new(x: &[f32], group: usize) -> Activations {
+    /// Rounds `x` for products with `dtype` weights. Like ggml's `Q8_0` and `Q8_1` blocks, groups
+    /// of 32 keep their scale in half precision, and for weights with a minimum (`Q8_1`) also the
+    /// scaled sum; groups of 256 (`Q8_K`) keep both in `f32`.
+    fn new(x: &[f32], dtype: DType) -> Activations {
+        let group = quant::format(dtype).group;
+        let half_scales = group == 32;
+        let half_sums = matches!(dtype, DType::Q4_1 | DType::Q5_1);
         let mut out = Activations {
             q: vec![0; x.len()],
             d: vec![0.0; x.len() / group],
@@ -57,7 +63,11 @@ impl Activations {
                 return;
             }
             let scale = 127.0 / max;
-            *d = 1.0 / scale;
+            *d = if half_scales {
+                f16::from_f32(max / 127.0).to_f32()
+            } else {
+                1.0 / scale
+            };
             let runs = x.as_chunks::<16>().0.iter().zip(q.as_chunks_mut::<16>().0);
             for ((x, q), sum) in runs.zip(sums) {
                 for (q, x) in q.iter_mut().zip(x) {
@@ -66,7 +76,11 @@ impl Activations {
                 }
                 *total += *sum as f32;
             }
-            *total *= *d;
+            *total = if half_sums {
+                f16::from_f32(*total * (max / 127.0)).to_f32()
+            } else {
+                *total * *d
+            };
         };
         let groups = x
             .par_chunks_exact(group)
@@ -126,7 +140,12 @@ fn rows(job: &Job, b: &mut Blocks, r0: usize, r1: usize) {
                     scaled += b.scale[at / f.sub] * (t - f.zero * sum);
                     mins += b.min[at / f.sub] * sum;
                 }
-                total += d * (b.d[g] * scaled as f32 + b.o[g] * mins as f32);
+                total += if f.group == 32 && f.zero == 0 {
+                    // The minimum meets the rounded sum, as with ggml's `Q8_1` blocks.
+                    d * b.d[g] * scaled as f32 + b.o[g] * job.x.totals[i * k / f.group + g]
+                } else {
+                    d * (b.d[g] * scaled as f32 + b.o[g] * mins as f32)
+                };
             }
             // SAFETY: only this task writes columns `r0..r1` of the `m x n` result.
             unsafe { *job.out.get().add(i * n + r) = total };
@@ -544,6 +563,7 @@ mod x86 {
     pub struct Band {
         q: Vec<i8>,
         d: Vec<f32>,
+        totals: Vec<f32>,
         sums: Vec<i32>,
     }
 
@@ -552,6 +572,7 @@ mod x86 {
             let mut out = Band {
                 q: vec![0; k * 16],
                 d: vec![0.0; k / group * 16],
+                totals: vec![0.0; k / group * 16],
                 sums: vec![0; k],
             };
             for j in 0..(m - band * 16).min(16) {
@@ -561,6 +582,7 @@ mod x86 {
                 }
                 for (g, d) in x.d[i * k / group..][..k / group].iter().enumerate() {
                     out.d[g * 16 + j] = *d;
+                    out.totals[g * 16 + j] = x.totals[i * k / group + g];
                 }
                 for (s, sum) in x.sums[i * k / 16..][..k / 16].iter().enumerate() {
                     out.sums[s * 16 + j] = *sum;
@@ -583,6 +605,8 @@ mod x86 {
             unsafe { _mm512_loadu_si512(sums.as_ptr().cast()) }
         };
         let mut total = [_mm512_setzero_ps(); 8];
+        // Groups of 32 with a minimum take it from the rounded sums, as ggml's `Q8_1` blocks do.
+        let half_min = f.group == 32 && f.zero == 0;
         for g in 0..k / f.group {
             let (mut scaled, mut mins) = ([zero; 8], [zero; 8]);
             for at in (g * f.group..(g + 1) * f.group).step_by(f.sub) {
@@ -607,7 +631,7 @@ mod x86 {
                     let v = _mm512_mullo_epi32(_mm512_sub_epi32(t[i], shift), s);
                     scaled[i] = _mm512_add_epi32(scaled[i], v);
                     // The formats with a minimum are those without a zero point.
-                    if f.zero == 0 {
+                    if f.zero == 0 && !half_min {
                         let m = _mm512_set1_epi32(b.min[((r + i) * k + at) / f.sub]);
                         mins[i] = _mm512_add_epi32(mins[i], _mm512_mullo_epi32(sum, m));
                     }
@@ -616,10 +640,18 @@ mod x86 {
             let d: &[f32; 16] = x.d[g * 16..][..16].try_into().unwrap();
             // SAFETY: 16 values.
             let d = unsafe { _mm512_loadu_ps(d.as_ptr()) };
+            let totals: &[f32; 16] = x.totals[g * 16..][..16].try_into().unwrap();
+            // SAFETY: 16 values.
+            let totals = unsafe { _mm512_loadu_ps(totals.as_ptr()) };
             for i in 0..8 {
                 let at = (r + i) * k / f.group + g;
                 let v = _mm512_mul_ps(_mm512_cvtepi32_ps(scaled[i]), _mm512_set1_ps(b.d[at]));
                 let o = _mm512_set1_ps(b.o[at]);
+                if half_min {
+                    total[i] = _mm512_fmadd_ps(v, d, total[i]);
+                    total[i] = _mm512_fmadd_ps(o, totals, total[i]);
+                    continue;
+                }
                 let v = _mm512_fmadd_ps(_mm512_cvtepi32_ps(mins[i]), o, v);
                 total[i] = _mm512_fmadd_ps(v, d, total[i]);
             }
@@ -674,7 +706,7 @@ pub(super) fn quantized(dtype: DType, a: &[f32], w: &[u8], [m, k, n]: [usize; 3]
     let f = quant::format(dtype);
     let row_bytes = dtype.bytes(k);
     assert!(a.len() == m * k && w.len() >= n * row_bytes && out.len() == m * n);
-    let x = Activations::new(a, f.group);
+    let x = Activations::new(a, dtype);
     let job = Job {
         dtype,
         f,
@@ -872,7 +904,7 @@ mod tests {
         for dtype in DType::ALL.into_iter().filter(|t| t.is_quantized()) {
             let w = quant::quantize(dtype, &w);
             let f = quant::format(dtype);
-            let x = Activations::new(&a, f.group);
+            let x = Activations::new(&a, dtype);
             let product = |run: &dyn Fn(&Job)| {
                 let mut out = vec![f32::NAN; m * n];
                 run(&Job {

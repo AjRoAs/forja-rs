@@ -3,3 +3,4 @@
 *.safetensors
 !/tests/data/*.safetensors
 *.gguf
+!tests/data/*.gguf

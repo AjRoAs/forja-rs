@@ -1,4 +1,6 @@
-//! Safetensors files.
+//! Safetensors files, and GGUF files in [`gguf`].
+
+pub mod gguf;
 
 use crate::nn::Param;
 use crate::optim::Optimizer;
