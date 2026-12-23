@@ -155,7 +155,7 @@ El importador (`src/graph/onnx.rs`) lee todos los operadores que importa `burn-o
 
 | Modelo (model zoo) | Contiene | Error máximo en CPU | Valores hasta |
 |---|---|---|---|
-| ssd_mobilenet_v1_12 | 1 `Loop` con el supresor de cajas dentro | 3,4e-6 | 1 (75 en las clases, exactas) |
+| ssd_mobilenet_v1_12 | 2 `Loop`, con 3 `If` y 90 `NonMaxSuppression` dentro | 3,4e-6 | 1 (75 en las clases, exactas) |
 | tiny-yolov3-11 | supresión de cajas | 5,3e-4 | 903 |
 | FasterRCNN-12 | 2426 nodos, `RoiAlign`, `NonMaxSuppression` | 1,2e-4 | 796 |
 | MaskRCNN-12 | 3337 nodos | 1,2e-4 | 727 |
