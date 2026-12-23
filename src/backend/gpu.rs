@@ -15,7 +15,7 @@ use wgpu::util::DeviceExt;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
-const FLUSH_EVERY: usize = 64;
+const FLUSH_EVERY: usize = 16;
 const MAX_IN_FLIGHT: usize = 8;
 /// Idle bytes kept for reuse.
 const POOL_BYTES: u64 = 512 << 20;
