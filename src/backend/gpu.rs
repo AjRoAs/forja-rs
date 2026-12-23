@@ -10,6 +10,7 @@ use crate::{Error, Result};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::util::DeviceExt;
 
 const GROUP: usize = 64;
@@ -21,6 +22,9 @@ const POOL_BYTES: u64 = 512 << 20;
 const PARAM_CACHE: usize = 4096;
 /// Largest buffer for reading results back that is kept between reads.
 const STAGING_BYTES: u64 = 16 << 20;
+/// Bytes uploaded between waits for their staging copies to be freed. On a GPU that shares the
+/// memory of the host those compete for its fast heap with the weights of a model being loaded.
+const UPLOAD_BYTES: u64 = 32 << 20;
 
 #[derive(Default)]
 struct Pool {
@@ -70,6 +74,7 @@ pub struct Gpu {
     pool: Arc<Mutex<Pool>>,
     state: Mutex<State>,
     staging: Mutex<Option<wgpu::Buffer>>,
+    uploaded: AtomicU64,
 }
 
 pub(crate) fn adapters() -> Vec<wgpu::Adapter> {
@@ -169,6 +174,7 @@ impl Gpu {
             pool: Default::default(),
             state: Default::default(),
             staging: Default::default(),
+            uploaded: Default::default(),
         })
     }
 
@@ -730,10 +736,15 @@ impl Backend for Gpu {
     }
 
     fn upload(&self, words: Vec<u32>) -> Buf {
-        Arc::new(GpuBuf {
-            buf: Some(self.host_buffer(bytemuck::cast_slice(&words))),
-            pool: None,
-        })
+        let buf = self.host_buffer(bytemuck::cast_slice(&words));
+        let bytes = words.len() as u64 * 4;
+        if self.uploaded.fetch_add(bytes, Ordering::Relaxed) + bytes >= UPLOAD_BYTES {
+            self.uploaded.store(0, Ordering::Relaxed);
+            let copies = self.queue.submit([]).expect("GPU device lost");
+            let wait = wgpu::PollType::Wait { submission_index: Some(copies), timeout: None };
+            self.device.poll(wait).expect("GPU device lost");
+        }
+        Arc::new(GpuBuf { buf: Some(buf), pool: None })
     }
 
     fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
