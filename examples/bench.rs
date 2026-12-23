@@ -1,6 +1,7 @@
 //! Times single operations. Usage: cargo run --release --example bench -- [device]...
 
 use forja::nn::{Checkpoint, Module, QuantLinear};
+use forja::loss::{Ctc, Rnnt};
 use forja::{BlockFormat, BlockWeight, ConvOptions, DType, Device, Rng, Tensor, nn};
 use std::time::Instant;
 
@@ -54,6 +55,27 @@ fn speech(d: &Device, rng: &mut Rng) {
     println!("  STFT of 30 s at 16 kHz, 400/160 (Whisper): {ms:.2} ms");
 }
 
+/// CTC and RNN-T from logits, with the gradient of these; the same shapes as `scripts/bench_ops.py`.
+fn losses(d: &Device, rng: &mut Rng) {
+    let labels = |batch: usize, count: usize, classes: usize| -> Vec<Vec<u32>> {
+        let label = |i: usize| 1 + (i * 7919 % (classes - 1)) as u32;
+        (0..batch).map(|b| (0..count).map(|k| label(b * count + k)).collect()).collect()
+    };
+    for [time_steps, batch, classes, count] in [[500, 16, 32, 100], [1500, 1, 32, 200], [250, 16, 5000, 50]] {
+        let x = Tensor::randn(&[time_steps, batch, classes], rng, d).requires_grad();
+        let (lengths, labels) = (vec![time_steps; batch], labels(batch, count, classes));
+        let loss = || Ctc::default().forward(&x.log_softmax(2), &lengths, &labels);
+        let ms = time(|| loss().backward().get(&x).unwrap().clone());
+        println!("  CTC, {time_steps} steps, batch {batch}, {classes} classes, {count} labels: {ms:.2} ms");
+    }
+    for [batch, time_steps, count, classes] in [[8, 200, 40, 512], [4, 100, 20, 4096]] {
+        let x = Tensor::randn(&[batch, time_steps, count + 1, classes], rng, d).requires_grad();
+        let (lengths, labels) = (vec![time_steps; batch], labels(batch, count, classes));
+        let ms = time(|| Rnnt::default().forward(&x, &lengths, &labels).backward().get(&x).unwrap().clone());
+        println!("  RNN-T, {time_steps} steps, batch {batch}, {classes} classes, {count} labels: {ms:.2} ms");
+    }
+}
+
 /// Weights in block formats, at the sizes of `scripts/bench_blocks.py` for the libraries of each.
 fn blocks(d: &Device, rng: &mut Rng) -> Result<(), forja::Error> {
     const SIZE: usize = 4096;
@@ -89,10 +111,12 @@ fn blocks(d: &Device, rng: &mut Rng) -> Result<(), forja::Error> {
 }
 
 fn main() -> Result<(), forja::Error> {
-    // `--speech` times only the operations of speech models, `--blocks` only block weights.
+    // `--speech` times only the operations of speech models, `--blocks` only block weights,
+    // `--losses` only CTC and RNN-T.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let only_speech = args.iter().any(|a| a == "--speech");
     let only_blocks = args.iter().any(|a| a == "--blocks");
+    let only_losses = args.iter().any(|a| a == "--losses");
     let mut names: Vec<String> = args.into_iter().filter(|a| !a.starts_with("--")).collect();
     if names.is_empty() {
         names.push("cpu".into());
@@ -103,6 +127,10 @@ fn main() -> Result<(), forja::Error> {
         println!("{d:?}");
         if only_speech {
             speech(&d, &mut rng);
+            continue;
+        }
+        if only_losses {
+            losses(&d, &mut rng);
             continue;
         }
         if only_blocks {

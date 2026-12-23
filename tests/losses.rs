@@ -1,0 +1,446 @@
+//! Loss functions against PyTorch and torchaudio, on the CPU and on every GPU, and CTC and RNN-T
+//! also against the sum over every alignment. Fixtures come from scripts/gen_loss_fixtures.py.
+#![cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+
+use forja::loss::{self, CrossEntropy, Ctc, Reduction, Rnnt};
+use forja::{DType, Device, Rng, Status, Tensor, Tolerance, io, no_grad};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+#[path = "cases/loss.rs"]
+mod cases;
+use cases::CASES;
+
+const FIXTURES: &[u8] = include_bytes!("data/torch_loss.safetensors");
+
+/// A browser has no environment, so there the variable is read when the test is compiled.
+fn test_devices() -> Option<String> {
+    let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));
+    std::env::var("FORJA_TEST_DEVICES")
+        .ok()
+        .or(fixed.map(String::from))
+}
+
+fn devices() -> Vec<Device> {
+    // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
+    let ids: Vec<String> = match test_devices() {
+        Some(only) => only.split(',').map(String::from).collect(),
+        None => {
+            let usable = Device::list()
+                .into_iter()
+                .filter(|d| d.status != Status::DetectedOnly);
+            usable.map(|d| d.id).collect()
+        }
+    };
+    let others = ids
+        .iter()
+        .filter(|id| *id != "cpu")
+        .map(|id| Device::open(id).unwrap());
+    std::iter::once(Device::cpu()).chain(others).collect()
+}
+
+#[track_caller]
+fn close(what: &str, got: &Tensor, want: &Tensor, tol: f64) {
+    assert_eq!(
+        (got.shape(), got.dtype()),
+        (want.shape(), want.dtype()),
+        "{what}"
+    );
+    let scale = want.to_vec_f64().iter().fold(1.0f64, |m, v| m.max(v.abs()));
+    if let Err(e) = got.check_close(want, Tolerance::absolute(tol * scale)) {
+        panic!("{what} on {:?}: {e}", got.device());
+    }
+}
+
+/// Every case in `F32`, and in `F64` where the device computes in it.
+#[test]
+fn cases_and_gradients() {
+    for dev in devices() {
+        let stored = io::from_bytes(FIXTURES, &dev).unwrap();
+        for (dtype, tol) in [(DType::F32, 1e-5), (DType::F64, 1e-12)] {
+            if dtype == DType::F64 && !dev.computes(dtype) {
+                continue;
+            }
+            let fx = |name: String| stored.get(&name).map(|t| t.to_dtype(dtype));
+            for (name, f) in CASES {
+                let inputs = (0..).map_while(|i| fx(format!("{name}.x{i}")));
+                let xs: Vec<Tensor> = inputs.map(|x| x.requires_grad()).collect();
+                assert!(!xs.is_empty(), "no fixture for {name}");
+                let y = f(&xs);
+                close(name, &y, &fx(format!("{name}.y")).unwrap(), tol);
+                let grads = y.backward_with(&fx(format!("{name}.w")).unwrap());
+                for (i, x) in xs.iter().enumerate() {
+                    let zeros = Tensor::zeros(x.shape(), &dev).to_dtype(dtype);
+                    let got = grads.get(x).unwrap_or(&zeros);
+                    let want = fx(format!("{name}.g{i}")).unwrap();
+                    close(&format!("{name} grad {i}"), got, &want, 2.0 * tol);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_fixture_is_tested() {
+    let fx = io::from_bytes(FIXTURES, &Device::cpu()).unwrap();
+    for name in fx.keys().filter_map(|k| k.strip_suffix(".x0")) {
+        assert!(
+            CASES.iter().any(|c| c.0 == name),
+            "fixture {name} is unused"
+        );
+    }
+}
+
+/// Values where the formulas give infinity or NaN if written as they read.
+#[test]
+fn extremes_stay_finite() {
+    let inf = f32::INFINITY;
+    for dev in devices() {
+        let of = |v: &[f32]| Tensor::from_vec(v.to_vec(), &[v.len()], &dev);
+        let grad = |y: &Tensor, x: &Tensor| y.sum().backward().get(x).unwrap().to_vec();
+
+        // Certain and wrong, then certain and right.
+        let p = of(&[0.0, 1.0, 0.0, 1.0]).requires_grad();
+        let y = loss::bce(&p, &of(&[1.0, 0.0, 0.0, 1.0]), None, Reduction::None);
+        assert_eq!(y.to_vec(), [100.0, 100.0, 0.0, 0.0], "{dev:?}");
+        let g = grad(&y, &p);
+        assert!(
+            (g[0] / -1e12 - 1.0).abs() < 1e-5 && (g[1] / 1e12 - 1.0).abs() < 1e-5,
+            "{g:?}"
+        );
+        assert!(g[2].abs() <= 1.0 && g[3].abs() <= 1.0, "{g:?} on {dev:?}");
+
+        let x = of(&[200.0, -200.0, 200.0, -200.0, 30.0]).requires_grad();
+        let y = loss::bce_with_logits(
+            &x,
+            &of(&[1.0, 0.0, 0.0, 1.0, 1.0]),
+            None,
+            None,
+            Reduction::None,
+        );
+        let v = y.to_vec();
+        assert_eq!(v[..4], [0.0, 0.0, 200.0, 200.0], "{dev:?}");
+        assert!(
+            (v[4] / 9.357623e-14 - 1.0).abs() < 1e-4,
+            "{} on {dev:?}",
+            v[4]
+        );
+        let g = grad(&y, &x);
+        assert!(g[..2].iter().all(|v| v.abs() < 1e-30), "{g:?} on {dev:?}");
+        assert_eq!(g[2..4], [1.0, -1.0], "{dev:?}");
+
+        // A masked class, which is not the target.
+        let x = Tensor::from_vec(vec![0.0, -inf, 0.0], &[1, 3], &dev).requires_grad();
+        let target = Tensor::from_i32(vec![2], &[1], &dev);
+        let soft = Tensor::from_vec(vec![0.0, 0.0, 1.0], &[1, 3], &dev);
+        let options = CrossEntropy::default();
+        for y in [
+            x.cross_entropy(&[2]),
+            options.forward(&x, &target),
+            options.forward_soft(&x, &soft),
+        ] {
+            assert!((y.item() - 2f32.ln()).abs() < 1e-6, "{y} on {dev:?}");
+            let g = grad(&y, &x);
+            let right = g
+                .iter()
+                .zip([0.5, 0.0, -0.5])
+                .all(|(g, w)| (g - w).abs() < 1e-6);
+            assert!(right, "{g:?} on {dev:?}");
+        }
+
+        // No target counts: PyTorch gives NaN for the mean and 0 for the sum.
+        let ignore = vec![2];
+        let mean = CrossEntropy {
+            ignore: ignore.clone(),
+            ..Default::default()
+        }
+        .forward(&x, &target);
+        assert!(mean.item().is_nan(), "{dev:?}");
+        let sum = CrossEntropy {
+            ignore,
+            reduction: Reduction::Sum,
+            ..Default::default()
+        };
+        assert_eq!(sum.forward(&x, &target).item(), 0.0, "{dev:?}");
+
+        // Counts of 0 have no Stirling term.
+        let y = loss::poisson_nll(&of(&[0.5]), &of(&[0.0]), true, true, 1e-8, Reduction::Sum);
+        assert!((y.item() - 0.5f32.exp()).abs() < 1e-6, "{dev:?}");
+    }
+}
+
+#[test]
+fn reductions() {
+    for dev in devices() {
+        let x = Tensor::from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0, 9.0], &[2, 3], &dev);
+        let zero = Tensor::zeros(&[2, 3], &dev);
+        let of = |r| loss::lp(&x, &zero, 1.0, r);
+        assert_eq!(of(Reduction::None).shape(), [2, 3]);
+        for (r, want) in [
+            (Reduction::Mean, 4.0),
+            (Reduction::Sum, 24.0),
+            (Reduction::BatchMean, 12.0),
+        ] {
+            let y = of(r);
+            assert_eq!(y.shape(), [0usize; 0]);
+            assert!((y.item() - want).abs() < 1e-5, "{r:?} on {dev:?}");
+        }
+        // Half types and integers compute in `F32`.
+        let half = loss::mse(
+            &x.to_dtype(DType::F16),
+            &zero.to_dtype(DType::I32),
+            Reduction::Sum,
+        );
+        assert_eq!((half.dtype(), half.item()), (DType::F32, 136.0), "{dev:?}");
+    }
+}
+
+/// `ln(sum(e^v))`.
+fn total(v: &[f64]) -> f64 {
+    let top = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    top + v.iter().map(|v| (v - top).exp()).sum::<f64>().ln()
+}
+
+/// All 4^5 sequences of classes, merged as CTC says, against the loss of each target.
+#[test]
+fn ctc_adds_up_every_alignment() {
+    let (time, classes) = (5, 4);
+    let mut rng = Rng::new(7);
+    let dev = Device::cpu();
+    let x = Tensor::randn(&[time, 1, classes], &mut rng, &dev).to_dtype(DType::F64);
+    let v = x.to_vec_f64();
+    for blank in [0, 2] {
+        let mut sums = std::collections::BTreeMap::<Vec<u32>, Vec<f64>>::new();
+        for code in 0..classes.pow(time as u32) {
+            let path: Vec<usize> = (0..time)
+                .map(|t| code / classes.pow(t as u32) % classes)
+                .collect();
+            let mut merged = path.clone();
+            merged.dedup();
+            let labels = merged
+                .iter()
+                .filter(|&&c| c != blank)
+                .map(|&c| c as u32)
+                .collect();
+            let p = path
+                .iter()
+                .enumerate()
+                .map(|(t, c)| v[t * classes + c])
+                .sum();
+            sums.entry(labels).or_default().push(p);
+        }
+        assert!(sums.len() > 100);
+        let options = Ctc {
+            blank,
+            reduction: Reduction::Sum,
+            ..Default::default()
+        };
+        for (labels, ways) in &sums {
+            let want = -total(ways);
+            let tracked = options
+                .forward(&x.requires_grad(), &[time], &[labels])
+                .item_f64();
+            let plain = no_grad(|| options.forward(&x, &[time], &[labels])).item_f64();
+            assert!(
+                (tracked - want).abs() < 1e-12,
+                "{labels:?}: {tracked}, not {want}"
+            );
+            assert_eq!(tracked, plain, "{labels:?} without gradient");
+        }
+        // Three equal labels need two blanks between them, which makes five steps.
+        let same = [(blank as u32 + 1) % 4; 3];
+        assert_eq!(sums[&same.to_vec()].len(), 1);
+        let y = options.forward(&x, &[time - 1], &[&same]);
+        assert_eq!(y.item(), f32::INFINITY);
+    }
+}
+
+/// Every order of blanks and labels, against the loss.
+#[test]
+fn rnnt_adds_up_every_alignment() {
+    let (time, width, classes) = (4, 4, 5);
+    let mut rng = Rng::new(8);
+    let dev = Device::cpu();
+    let x = Tensor::randn(&[1, time, width, classes], &mut rng, &dev).to_dtype(DType::F64);
+    let v = x.to_vec_f64();
+    for labels in [vec![], vec![2], vec![3, 3], vec![1, 4, 2]] {
+        for steps in 1..=time {
+            // A set bit gives a label, and a clear one moves on. The last move is a blank.
+            let moves = steps + labels.len();
+            let mut ways = Vec::new();
+            for code in 0..1u32 << (moves - 1) {
+                if code.count_ones() as usize != labels.len() {
+                    continue;
+                }
+                let (mut t, mut u, mut p) = (0, 0, 0.0);
+                for m in 0..moves {
+                    let at = (t * width + u) * classes;
+                    if code >> m & 1 == 1 {
+                        p += v[at + labels[u] as usize];
+                        u += 1;
+                    } else {
+                        p += v[at];
+                        t += 1;
+                    }
+                }
+                ways.push(p);
+            }
+            let want = -total(&ways);
+            let options = Rnnt {
+                log_probs: true,
+                reduction: Reduction::Sum,
+                ..Default::default()
+            };
+            let tracked = options
+                .forward(&x.requires_grad(), &[steps], &[&labels])
+                .item_f64();
+            let plain = no_grad(|| options.forward(&x, &[steps], &[&labels])).item_f64();
+            assert!(
+                (tracked - want).abs() < 1e-12,
+                "{labels:?}: {tracked}, not {want}"
+            );
+            assert_eq!(tracked, plain, "{labels:?} without gradient");
+        }
+    }
+}
+
+/// Long sequences whose likely paths are the wrong ones: the right one has probability e^-40000,
+/// which no type holds.
+#[test]
+fn long_and_unlikely_alignments() {
+    for dev in devices() {
+        let (time, classes) = (2000, 3);
+        let labels: Vec<u32> = (0..999).map(|i| 1 + i % 2).collect();
+        let row = [0.0, -40.0, -40.0];
+        let x = Tensor::from_vec(row.repeat(time), &[time, 1, classes], &dev).requires_grad();
+        let options = Ctc {
+            reduction: Reduction::Sum,
+            ..Default::default()
+        };
+        let y = options.forward(&x, &[time], &[&labels]);
+        // C(n + k, 2k) alignments would give every label once; longer runs cost 40 each.
+        assert!(
+            y.item().is_finite() && y.item() > 37_000.0 && y.item() < 40_000.0,
+            "{y}"
+        );
+        // Each step is at one class, so its gradients add up to -1.
+        let sums = y.backward().get(&x).unwrap().sum_axis(2).to_vec();
+        assert!(sums.iter().all(|s| (s + 1.0).abs() < 1e-5), "{dev:?}");
+
+        // As many steps as labels: the only alignment, of which two steps are against the odds.
+        let odds = 900.0;
+        let v = vec![
+            0.0, -odds, -odds, 0.0, -odds, -odds, -odds, 0.0, -odds, -odds, -odds, 0.0,
+        ];
+        let x = Tensor::from_vec(v, &[4, 1, 3], &dev).requires_grad();
+        let y = options.forward(&x, &[4], &[&[1, 2, 1, 2]]);
+        assert_eq!(y.item(), 2.0 * odds, "{dev:?}");
+        let g = y.backward().get(&x).unwrap().to_vec();
+        assert_eq!(
+            g,
+            [
+                0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0
+            ],
+            "{dev:?}"
+        );
+
+        // A transducer that gives 20 labels, each against the odds.
+        let (time, width) = (300, 21);
+        let v = [0.0, -odds].repeat(time * width);
+        let x = Tensor::from_vec(v, &[1, time, width, 2], &dev);
+        let options = Rnnt {
+            log_probs: true,
+            reduction: Reduction::Sum,
+            ..Default::default()
+        };
+        // As many alignments as ways to place 20 labels in 300 steps, all alike.
+        let ways: f64 = (1..=20).map(|i| ((299 + i) as f64 / i as f64).ln()).sum();
+        let y = options.forward(&x, &[time], &[&[1; 20]]);
+        assert!(
+            (y.item() as f64 - (20.0 * odds as f64 - ways)).abs() < 0.01,
+            "{y} on {dev:?}"
+        );
+    }
+}
+
+/// A loss without alignments is infinite, and one of broken logits is NaN, only in its sequence and
+/// only if the logits are within its length.
+#[test]
+fn infinite_and_broken_sequences() {
+    for dev in devices() {
+        let mut v = vec![0.0; 4 * 3 * 3];
+        // Step 1 of the second sequence, and step 3 of the first, which has 3.
+        v[(3 + 1) * 3] = f32::NAN;
+        v[3 * 3 * 3] = f32::NAN;
+        let x = Tensor::from_vec(v.clone(), &[4, 3, 3], &dev).requires_grad();
+        for zero_infinity in [false, true] {
+            let options = Ctc {
+                zero_infinity,
+                reduction: Reduction::None,
+                ..Default::default()
+            };
+            let y = options.forward(&x, &[3, 4, 2], &[&[1, 2][..], &[1], &[1, 1]]);
+            let (y, g) = (
+                y.to_vec(),
+                y.sum()
+                    .backward()
+                    .get(&x)
+                    .unwrap()
+                    .permute(&[1, 0, 2])
+                    .to_vec(),
+            );
+            assert!(
+                y[0].is_finite() && g[..12].iter().all(|v| v.is_finite()),
+                "{dev:?}"
+            );
+            assert!(
+                y[1].is_nan() && g[12..24].iter().any(|v| v.is_nan()),
+                "{dev:?}"
+            );
+            if zero_infinity {
+                assert!(y[2] == 0.0 && g[24..].iter().all(|v| *v == 0.0), "{dev:?}");
+            } else {
+                assert!(
+                    y[2] == f32::INFINITY && g[24..].iter().any(|v| v.is_nan()),
+                    "{dev:?}"
+                );
+            }
+        }
+        let x = Tensor::from_vec(v[..24].to_vec(), &[2, 2, 2, 3], &dev);
+        let options = Rnnt {
+            reduction: Reduction::None,
+            ..Default::default()
+        };
+        let y = options.forward(&x, &[2, 2], &[&[1], &[2]]).to_vec();
+        assert!(y[0].is_nan() != y[1].is_nan(), "{y:?} on {dev:?}");
+    }
+}
+
+/// The options that a shape or a class out of place would silently spoil.
+#[cfg(not(target_arch = "wasm32"))] // A panic ends the program there.
+#[test]
+fn wrong_arguments_panic() {
+    let dev = Device::cpu();
+    let x = Tensor::zeros(&[4, 2, 3], &dev);
+    let fails = |f: &dyn Fn() -> Tensor| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f().shape().to_vec())).is_err()
+    };
+    let ctc = Ctc::default();
+    let of = |lengths: &[usize], labels: &[&[u32]]| fails(&|| ctc.forward(&x, lengths, labels));
+    assert!(!of(&[4, 4], &[&[1], &[2]]));
+    assert!(of(&[5, 4], &[&[1], &[2]]), "more steps than there are");
+    assert!(of(&[4, 4], &[&[1], &[3]]), "a label that is not a class");
+    assert!(of(&[4, 4], &[&[1], &[0]]), "the blank as a label");
+    assert!(of(&[4], &[&[1]]), "a sequence without target");
+    let (a, b) = (Tensor::zeros(&[4, 1], &dev), Tensor::zeros(&[4], &dev));
+    assert!(
+        fails(&|| loss::mse(&a, &b, Reduction::Mean)),
+        "shapes that would broadcast"
+    );
+    let target = Tensor::from_i32(vec![0, -100, 1, 1], &[4], &dev);
+    let logits = Tensor::zeros(&[4, 3], &dev);
+    assert!(
+        fails(&|| CrossEntropy::default().forward(&logits, &target)),
+        "-100 without ignore"
+    );
+}

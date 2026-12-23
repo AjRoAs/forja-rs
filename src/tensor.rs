@@ -17,6 +17,8 @@ mod gather;
 mod index;
 #[path = "tensor/logic.rs"]
 mod logic;
+#[path = "tensor/loss.rs"]
+pub mod loss;
 #[path = "tensor/math.rs"]
 mod math;
 #[path = "tensor/norm.rs"]
@@ -1543,21 +1545,21 @@ impl Tensor {
         }))
     }
     /// Mean cross-entropy of `[n, classes]` logits against class indices. Losses are in `F32`, or
-    /// in `F64` where that type computes in itself.
+    /// in `F64` where that type computes in itself. [`loss::CrossEntropy`] has weights, smoothing and
+    /// classes to ignore.
     pub fn cross_entropy(&self, targets: &[u32]) -> Tensor {
         let &[n, classes] = self.shape() else {
             panic!("expected [n, classes], got {:?}", self.shape())
         };
         assert_eq!(n, targets.len(), "one target per row");
         let x = self.to_float();
-        // `f32` would round `1 / n`: in `F64` it goes at the end.
-        let share = if x.dtype() == DType::F64 { 1.0 } else { 1.0 / n as f32 };
         let mut hot = vec![0.0; n * classes];
         for (row, &t) in hot.chunks_mut(classes).zip(targets) {
-            row[t as usize] = -share;
+            row[t as usize] = 1.0;
         }
-        let loss = (&x.log_softmax(1) * &Tensor::from_vec(hot, &[n, classes], self.device())).sum();
-        if x.dtype() == DType::F64 { loss / n as f32 } else { loss }
+        let hot = Tensor::from_vec(hot, &[n, classes], self.device());
+        // Not a product: a class of probability 0 that is not the target would give NaN.
+        x.log_softmax(1).keep(&hot).sum().mul_f64(-1.0 / n as f64)
     }
     pub fn mse(&self, target: &Tensor) -> Tensor {
         assert_eq!(self.shape(), target.shape(), "mse needs equal shapes");

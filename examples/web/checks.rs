@@ -6,6 +6,8 @@ use forja::optim::clip_grad_norm_async;
 use forja::{DType, Device, Rng, ScatterReduce, Tensor, io, nn, no_grad};
 use std::collections::BTreeMap;
 
+#[path = "../../tests/cases/loss.rs"]
+mod loss;
 #[path = "../../tests/cases/ops.rs"]
 mod ops;
 #[path = "../../tests/cases/parity.rs"]
@@ -49,7 +51,7 @@ type Fixtures = BTreeMap<String, Tensor>;
 /// the program, and `end` after it.
 pub async fn run(
     dev: &Device,
-    files: &[Vec<u8>; 4],
+    files: &[Vec<u8>; 5],
     first: usize,
     start: impl Fn(&str),
     mut end: impl FnMut(&str, Result<(), String>),
@@ -62,9 +64,11 @@ pub async fn run(
         }
         number > first
     };
-    let sets = [("parity", parity::CASES), ("ops", ops::CASES), ("tensor", tensor::CASES)];
+    let sets = [("parity", parity::CASES), ("ops", ops::CASES), ("tensor", tensor::CASES), ("loss", loss::CASES)];
     for ((set, cases), file) in sets.into_iter().zip(files) {
-        let fx = io::from_bytes(file, dev)?;
+        // Those of the losses are in `F64`.
+        let narrow = |(n, t): (String, Tensor)| (n, if t.dtype() == DType::F64 { t.to_dtype(DType::F32) } else { t });
+        let fx = io::from_bytes(file, dev)?.into_iter().map(narrow).collect();
         for (case, f) in cases {
             let name = format!("{set}/{case}");
             if wanted(&name) {
@@ -72,7 +76,7 @@ pub async fn run(
             }
         }
     }
-    let fx = io::from_bytes(&files[3], &Device::cpu())?;
+    let fx = io::from_bytes(&files[4], &Device::cpu())?;
     for (format, dtype) in FORMATS {
         let name = format!("format/{format}");
         if wanted(&name) {

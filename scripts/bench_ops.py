@@ -1,6 +1,7 @@
-"""PyTorch times of the operations that `examples/bench -- --speech` times in forja, same shapes.
+"""PyTorch times of the operations that `examples/bench -- --speech` times in forja, same shapes, or
+with `--losses` those of `examples/bench -- --losses`.
 
-Usage: python scripts/bench_ops.py [cpu|cuda]   (needs torch)
+Usage: python scripts/bench_ops.py [cpu|cuda] [--losses]   (needs torch, and torchaudio for RNN-T)
 
 Best of 7 in milliseconds after two warm-up runs; every run ends reading one element of the
 result, as forja's bench does, so GPU times include waiting for the device.
@@ -11,7 +12,7 @@ import time
 import torch
 import torch.nn.functional as F
 
-dev = sys.argv[1] if len(sys.argv) > 1 else "cpu"
+dev = next((a for a in sys.argv[1:] if not a.startswith("--")), "cpu")
 torch.manual_seed(0)
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
@@ -31,6 +32,28 @@ def best(f, reps=7):
 
 r = lambda *s: torch.randn(*s, device=dev)
 print(f"{dev}, {torch.get_num_threads()} threads, torch {torch.__version__}")
+if "--losses" in sys.argv:
+    def labels(batch, count, classes):
+        return (1 + torch.arange(batch * count) * 7919 % (classes - 1)).reshape(batch, count)
+
+    def gradient(x, loss):
+        x.grad = None
+        loss(x).backward()
+        return x.grad
+
+    for steps, batch, classes, count in [(500, 16, 32, 100), (1500, 1, 32, 200), (250, 16, 5000, 50)]:
+        x = r(steps, batch, classes).requires_grad_()
+        # Lengths on the CPU, which is the faster way for the native kernel.
+        y, n, m = labels(batch, count, classes).to(dev), [steps] * batch, [count] * batch
+        ms = best(lambda: gradient(x, lambda x: F.ctc_loss(x.log_softmax(2), y, n, m)))
+        print(f"  CTC, {steps} steps, batch {batch}, {classes} classes, {count} labels: {ms:.2f} ms")
+    from torchaudio.functional import rnnt_loss
+    for batch, steps, count, classes in [(8, 200, 40, 512), (4, 100, 20, 4096)]:
+        x = r(batch, steps, count + 1, classes).requires_grad_()
+        y, n, m = (torch.as_tensor(v, dtype=torch.int32, device=dev) for v in (labels(batch, count, classes), [steps] * batch, [count] * batch))
+        ms = best(lambda: gradient(x, lambda x: rnnt_loss(x, y, n, m)))
+        print(f"  RNN-T, {steps} steps, batch {batch}, {classes} classes, {count} labels: {ms:.2f} ms")
+    sys.exit()
 for name, xs, ws, kw in [("depthwise 1024x1000, k 9 (Conformer)", (1, 1024, 1000), (1024, 1, 9), dict(padding=4, groups=1024)),
                          ("512x1000, k 3, dilation 3 (ECAPA)", (1, 512, 1000), (512, 512, 3), dict(padding=3, dilation=3)),
                          ("768x500, k 128, 16 groups (wav2vec2)", (1, 768, 500), (768, 48, 128), dict(padding=64, groups=16))]:

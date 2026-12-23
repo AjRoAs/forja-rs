@@ -27,6 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             read("torch.safetensors")?,
             read("torch_ops.safetensors")?,
             read("torch_tensor.safetensors")?,
+            read("torch_loss.safetensors")?,
             read("ggml.safetensors")?,
         ];
         let mut failed = 0;

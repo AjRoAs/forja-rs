@@ -14,7 +14,7 @@ const FILES = {
     "data/t10k-labels-idx1-ubyte",
     "reference.safetensors",
   ],
-  ops: ["fixtures/torch.safetensors", "fixtures/torch_ops.safetensors", "fixtures/torch_tensor.safetensors", "fixtures/ggml.safetensors"],
+  ops: ["fixtures/torch.safetensors", "fixtures/torch_ops.safetensors", "fixtures/torch_tensor.safetensors", "fixtures/torch_loss.safetensors", "fixtures/ggml.safetensors"],
 };
 
 onmessage = async ({ data: { task, device, first } }) => {

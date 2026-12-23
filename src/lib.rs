@@ -24,7 +24,7 @@ pub use blocks::{BlockFormat, BlockWeight};
 pub use device::{Device, DeviceInfo, DeviceKind, DeviceMemory, Status};
 pub use dtype::DType;
 pub use rng::Rng;
-pub use tensor::custom;
+pub use tensor::{custom, loss};
 pub use tensor::{
     ConvOptions, Coordinates, Grads, GridMode, GridPadding, Interpolation, Nearest, Operand, PadMode,
     PoolOptions, PrintOptions, Resize, RoiAlign, ScatterReduce, Slice, Tensor, Tolerance, Unique, no_grad,
