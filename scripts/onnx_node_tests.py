@@ -33,17 +33,18 @@ def array(value):
     if isinstance(value, TensorProto):
         if value.data_type == TensorProto.BFLOAT16:
             raw = numpy_helper.to_array(value)
-            return np.ascontiguousarray(raw).view(np.uint16), True
+            return np.array(raw, order="C").view(np.uint16), True
         value = numpy_helper.to_array(value)
     if not isinstance(value, np.ndarray):
         if isinstance(value, (list, dict)) or value is None:
             raise Unsupported(f"{type(value).__name__} value")
         value = np.asarray(value)
     if value.dtype.name == "bfloat16":
-        return np.ascontiguousarray(value).view(np.uint16), True
+        return np.array(value, order="C").view(np.uint16), True
     if value.dtype not in PLAIN:
         raise Unsupported(f"{value.dtype} tensor")
-    return np.ascontiguousarray(value), False
+    # Not np.ascontiguousarray: it turns scalars into arrays of one element.
+    return np.array(value, order="C"), False
 
 
 def attribute(a, key, tensors, bf16):

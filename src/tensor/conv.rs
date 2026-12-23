@@ -112,7 +112,7 @@ impl Pool {
 }
 
 /// `v` for `rank` axes: empty is `default`, one value is repeated.
-fn per_axis<T: Copy>(v: &[T], rank: usize, default: T, what: &str) -> Vec<T> {
+pub(super) fn per_axis<T: Copy>(v: &[T], rank: usize, default: T, what: &str) -> Vec<T> {
     match v.len() {
         0 => vec![default; rank],
         1 => vec![v[0]; rank],
@@ -467,6 +467,32 @@ impl Tensor {
         axes.extend(1..=r);
         let back = |t: Tensor| t.reshape(&shape).permute(&axes);
         (back(values).to_dtype(self.dtype()), back(index))
+    }
+
+    /// Inverse of [`Tensor::max_pool_with_indices`]: every value of `[n, c, *windows]` written at
+    /// its position `indices` (`I32`, flattened within its `[n, c]` plane) of a zero tensor
+    /// `[n, c, *size]`, as `max_unpool1d` to `3d`. Where positions repeat, the last value wins.
+    pub fn max_unpool(&self, indices: &Tensor, size: &[usize]) -> Tensor {
+        assert!(
+            indices.shape() == self.shape() && self.rank() == size.len() + 2,
+            "max_unpool of {:?} with indices {:?} into {size:?}",
+            self.shape(),
+            indices.shape()
+        );
+        let (n, c) = (self.shape()[0], self.shape()[1]);
+        let plane: usize = size.iter().product();
+        let per_plane = self.len() / (n * c).max(1);
+        let pos: Vec<u32> = indices
+            .to_vec_i32()
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| {
+                assert!((0..plane as i32).contains(&k), "max_unpool index {k} outside a plane of {plane}");
+                ((i / per_plane.max(1)) * plane + k as usize) as u32
+            })
+            .collect();
+        let shape = [&[n, c][..], size].concat();
+        Tensor::zeros(&shape, self.device()).to_dtype(self.dtype().result()).put(&pos, self, false)
     }
 
     /// Average pooling. With `count_include_pad` the explicit padding counts in the divisor; the

@@ -6,6 +6,8 @@ use crate::{DType, Device, Rng, quant};
 mod conv;
 #[path = "tensor/custom.rs"]
 pub mod custom;
+#[path = "tensor/einsum.rs"]
+mod einsum;
 #[path = "tensor/index.rs"]
 mod index;
 #[path = "tensor/math.rs"]
@@ -14,11 +16,15 @@ mod math;
 mod norm;
 #[path = "tensor/resize.rs"]
 mod resize;
+#[path = "tensor/sample.rs"]
+mod sample;
 #[path = "tensor/signal.rs"]
 mod signal;
 
 pub use conv::{ConvOptions, PoolOptions};
+pub use index::{ScatterReduce, Unique};
 pub use resize::{Coordinates, Interpolation, Nearest, Resize};
+pub use sample::{GridMode, GridPadding, RoiAlign};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;

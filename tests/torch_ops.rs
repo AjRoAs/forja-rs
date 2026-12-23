@@ -3,7 +3,8 @@
 
 use forja::nn::{self, BatchNorm, Lstm, Module};
 use forja::{
-    ConvOptions, Coordinates, DType, Device, Interpolation, Nearest, PoolOptions, Resize, Rng, Status, Tensor, io,
+    ConvOptions, Coordinates, DType, Device, GridMode, GridPadding, Interpolation, Nearest, PoolOptions, Resize, Rng,
+    RoiAlign, ScatterReduce, Status, Tensor, io,
 };
 use std::collections::BTreeMap;
 
@@ -206,7 +207,63 @@ const CASES: &[Case] = &[
         let w = Tensor::hann_window(16, true, x[0].device());
         x[0].stft(16, 4, Some(&w), true).permute(&[0, 2, 1, 3])
     }),
+    ("logaddexp", |x| x[0].logaddexp(&x[1])),
+    ("cumprod", |x| x[0].cumprod(1, false, false)),
+    ("cumprod_rev_excl", |x| x[0].cumprod(1, true, true)),
+    ("logcumsumexp", |x| x[0].logcumsumexp(1, false, false)),
+    ("logcumsumexp_rev", |x| x[0].logcumsumexp(0, false, true)),
+    ("grid_bilinear", |x| x[0].grid_sample(&x[1], GridMode::Linear, GridPadding::Zeros, false)),
+    ("grid_bilinear_border_ac", |x| x[0].grid_sample(&x[1], GridMode::Linear, GridPadding::Border, true)),
+    ("grid_bilinear_reflection", |x| x[0].grid_sample(&x[1], GridMode::Linear, GridPadding::Reflection, false)),
+    ("grid_nearest", |x| x[0].grid_sample(&x[1], GridMode::Nearest, GridPadding::Zeros, false)),
+    ("grid_bicubic", |x| x[0].grid_sample(&x[1], GridMode::Cubic, GridPadding::Zeros, false)),
+    ("grid_bicubic_border", |x| x[0].grid_sample(&x[1], GridMode::Cubic, GridPadding::Border, false)),
+    ("grid_bicubic_reflection_ac", |x| x[0].grid_sample(&x[1], GridMode::Cubic, GridPadding::Reflection, true)),
+    ("grid_trilinear", |x| x[0].grid_sample(&x[1], GridMode::Linear, GridPadding::Zeros, true)),
+    ("grid_3d_nearest_border", |x| x[0].grid_sample(&x[1], GridMode::Nearest, GridPadding::Border, false)),
+    ("affine_grid", |x| Tensor::affine_grid(&x[0], &[2, 3, 4, 5], false)),
+    ("affine_grid_3d_ac", |x| Tensor::affine_grid(&x[0], &[1, 2, 3, 4, 5], true)),
+    ("deform_conv", |x| {
+        let o = ConvOptions::default().stride(&[2, 1]).padding(&[1, 2]).dilation(&[1, 2]).groups(2);
+        x[0].deform_conv(&x[1], &x[2], Some(&x[3]), &o)
+    }),
+    ("deform_conv_plain", |x| x[0].deform_conv(&x[1], &x[2], None, &ConvOptions::default().padding(&[1]))),
+    ("roi_align", |x| {
+        let o = RoiAlign { spatial_scale: 0.5, sampling_ratio: 2, ..RoiAlign::new((3, 4)) };
+        x[0].roi_align(&x[1], &[1, 0, 1], &o)
+    }),
+    ("roi_align_adaptive", |x| x[0].roi_align(&x[1], &[1, 0, 1], &RoiAlign { aligned: false, ..RoiAlign::new((2, 3)) })),
+    ("max_unpool", |x| {
+        let src = ints(&[2, 3, 7, 6], |i| i as i32, x[0].device()).to_dtype(DType::F32).cos();
+        let (_, idx) = src.max_pool_with_indices(&PoolOptions::new(&[2]));
+        x[0].max_unpool(&idx, &[7, 6])
+    }),
+    ("scatter_sum_noself", |x| scatter(x, ScatterReduce::Sum, false)),
+    ("scatter_prod", |x| scatter(x, ScatterReduce::Prod, true)),
+    ("scatter_prod_noself", |x| scatter(x, ScatterReduce::Prod, false)),
+    ("scatter_mean", |x| scatter(x, ScatterReduce::Mean, true)),
+    ("scatter_mean_noself", |x| scatter(x, ScatterReduce::Mean, false)),
+    ("scatter_amax", |x| scatter(x, ScatterReduce::Max, true)),
+    ("scatter_amin", |x| scatter(x, ScatterReduce::Min, true)),
+    ("scatter_amax_noself", |x| scatter(x, ScatterReduce::Max, false)),
+    ("scatter_amin_noself", |x| scatter(x, ScatterReduce::Min, false)),
+    ("einsum_bmm", |x| Tensor::einsum("bij,bjk->bik", &[&x[0], &x[1]])),
+    ("einsum_ellipsis", |x| Tensor::einsum("...ij,...jk->...ik", &[&x[0], &x[1]])),
+    ("einsum_diagonal", |x| Tensor::einsum("...ii->...i", &[&x[0]])),
+    ("einsum_chain", |x| Tensor::einsum("ij,jk,kl->il", &[&x[0], &x[1], &x[2]])),
+    ("einsum_implicit", |x| Tensor::einsum("ij,kj", &[&x[0], &x[1]])),
+    ("einsum_outer_sum", |x| Tensor::einsum("i,j->", &[&x[0], &x[1]])),
+    ("einsum_trace", |x| Tensor::einsum("ii", &[&x[0]])),
+    ("einsum_attention", |x| Tensor::einsum("bhqd,bhkd->bhqk", &[&x[0], &x[1]])),
+    ("lstm_peephole", |x| {
+        let z = Tensor::zeros(&[2, 3], x[0].device());
+        nn::lstm_peephole(&x[0], (&z, &z), &x[1], &x[2], Some(&x[3]), &x[4], false).0
+    }),
 ];
+
+fn scatter(x: &[Tensor], op: ScatterReduce, include_self: bool) -> Tensor {
+    x[0].scatter_reduce(1, &gather_idx(x[0].device()), &x[1], op, include_self)
+}
 
 #[test]
 fn ops_and_gradients() {
@@ -271,7 +328,23 @@ fn indices_and_windows() {
         close("hann symmetric", &Tensor::hann_window(10, false, &dev), &fx["windows.hann_symmetric"], 1e-6);
         close("hamming", &Tensor::hamming_window(10, true, &dev), &fx["windows.hamming"], 1e-6);
         close("blackman", &Tensor::blackman_window(10, true, &dev), &fx["windows.blackman"], 1e-6);
+        for (name, axis) in [("unique", None), ("unique_dim", Some(1))] {
+            let u = fx[&format!("{name}.x")].unique(true, axis);
+            close(name, &u.values, &fx[&format!("{name}.values")], 0.0);
+            assert_eq!(as_f32(u.inverse), fx[&format!("{name}.inverse")].to_vec(), "{name} inverse on {dev:?}");
+            assert_eq!(as_f32(u.counts), fx[&format!("{name}.counts")].to_vec(), "{name} counts on {dev:?}");
+        }
     }
+}
+
+#[test]
+fn unique_keeps_first_appearances() {
+    let x = Tensor::from_vec(vec![2.0, 1.0, 2.0, 3.0, 1.0], &[5], &Device::cpu());
+    let u = x.unique(false, None);
+    assert_eq!(u.values.to_vec(), [2.0, 1.0, 3.0]);
+    assert_eq!(u.indices.to_vec_i32(), [0, 1, 3]);
+    assert_eq!(u.inverse.to_vec_i32(), [0, 1, 0, 2, 1]);
+    assert_eq!(u.counts.to_vec_i32(), [2, 2, 1]);
 }
 
 #[test]

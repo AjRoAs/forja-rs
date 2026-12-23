@@ -7,7 +7,7 @@ python -W ignore scripts/onnx_node_tests.py onnx-node   # onnx, numpy y safetens
 cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 ```
 
-1623 of 2228 tests pass (72.8 %) on CPU (x86_64, 20 threads); 133 of 206 operators pass all their tests.
+1705 of 2228 tests pass (76.5 %) on CPU (x86_64, 20 threads); 145 of 206 operators pass all their tests.
 
 | Operador | Pasan | Tests | Primer fallo |
 |---|---|---|---|
@@ -17,7 +17,7 @@ cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 | Adagrad | 0 | 2 | test_adagrad: domain "ai.onnx.preview.training" |
 | Adam | 0 | 2 | test_adam: domain "ai.onnx.preview.training" |
 | Add | 8 | 8 |  |
-| AffineGrid | 0 | 8 | test_affine_grid_2d: operator AffineGrid |
+| AffineGrid | 4 | 8 | test_affine_grid_2d_align_corners_expanded: not stored: attribute then_branch of type GRAPH |
 | And | 8 | 8 |  |
 | ArgMax | 16 | 16 |  |
 | ArgMin | 16 | 16 |  |
@@ -55,10 +55,10 @@ cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 | ConvTranspose | 11 | 11 |  |
 | Cos | 2 | 2 |  |
 | Cosh | 2 | 2 |  |
-| CumProd | 0 | 9 | test_cumprod_1d: operator CumProd |
+| CumProd | 9 | 9 |  |
 | CumSum | 9 | 9 |  |
 | DFT | 8 | 10 | test_dft_inverse: y[101]: got 0.0000000000000030616168932349032, want 0.00000019073486612342094 |
-| DeformConv | 0 | 4 | test_basic_deform_conv_with_padding: operator DeformConv |
+| DeformConv | 4 | 4 |  |
 | DepthToSpace | 4 | 4 |  |
 | DequantizeLinear | 5 | 14 | test_dequantizelinear_e4m3fn: not stored: float8_e4m3fn tensor |
 | DequantizePacked | 0 | 5 | test_dequantizepacked_empty: operator DequantizePacked |
@@ -66,7 +66,7 @@ cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 | Div | 10 | 10 |  |
 | Dropout | 8 | 12 | test_training_dropout: y[0]: got 1.764052391052246, want 0 |
 | DynamicQuantizeLinear | 4 | 8 | test_dynamicquantizelinear: operator DynamicQuantizeLinear |
-| Einsum | 7 | 9 | test_einsum_batch_diagonal: einsum ...ii->...i |
+| Einsum | 9 | 9 |  |
 | Elu | 9 | 9 |  |
 | Equal | 8 | 10 | test_equal_string: not stored: object tensor |
 | Erf | 1 | 1 |  |
@@ -89,7 +89,7 @@ cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 | GlobalMaxPool | 3 | 3 |  |
 | Greater | 8 | 8 |  |
 | GreaterOrEqual | 16 | 16 |  |
-| GridSample | 0 | 18 | test_gridsample: operator GridSample |
+| GridSample | 18 | 18 |  |
 | GroupNormalization | 4 | 4 |  |
 | GroupedMatMul | 18 | 36 | test_groupedmatmul: operator GroupedMatMul |
 | HammingWindow | 10 | 10 |  |
@@ -104,7 +104,7 @@ cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 | IsInf | 4 | 4 |  |
 | IsNaN | 2 | 2 |  |
 | LRN | 3 | 3 |  |
-| LSTM | 5 | 6 | test_lstm_with_peepholes: clip, activations, peepholes or input_forget |
+| LSTM | 6 | 6 |  |
 | LabelEncoder | 0 | 4 | test_ai_onnx_ml_label_encoder_string_int: not stored: object tensor |
 | LayerNormalization | 57 | 57 |  |
 | LeakyRelu | 6 | 6 |  |
@@ -113,7 +113,7 @@ cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 | LinearAttention | 0 | 50 | test_linear_attention_compact_value_heads_factor_2: operator LinearAttention |
 | Log | 2 | 2 |  |
 | Log1p | 17 | 18 | test_log1p_near_negative_one_float64: y[0]: got -inf, want -36.7368005696771 |
-| LogCumSumExp | 0 | 22 | test_logcumsumexp_axis_-1: operator LogCumSumExp |
+| LogCumSumExp | 11 | 22 | test_logcumsumexp_axis_-1_expanded: not stored: attribute then_branch of type GRAPH |
 | LogSoftmax | 62 | 80 | test_logsoftmax_small_log_probability_float16_axis_-1_expanded: y[0]: got 0, want -0.00009077787399291992 |
 | Loop | 0 | 3 | test_loop11: not stored: attribute body of type GRAPH |
 | LpNormalization | 7 | 7 |  |
@@ -121,8 +121,8 @@ cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 | MatMul | 7 | 7 |  |
 | MatMulInteger | 0 | 1 | test_matmulinteger: operator MatMulInteger |
 | Max | 14 | 14 |  |
-| MaxPool | 18 | 19 | test_maxpool_with_argmax_2d_precomputed_strides: column-major MaxPool indices |
-| MaxUnpool | 0 | 4 | test_maxunpool_export_1d: operator MaxUnpool |
+| MaxPool | 19 | 19 |  |
+| MaxUnpool | 4 | 4 |  |
 | Mean | 3 | 3 |  |
 | MeanVarianceNormalization | 9 | 9 |  |
 | MelWeightMatrix | 1 | 1 |  |
@@ -166,14 +166,14 @@ cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 | Reshape | 10 | 10 |  |
 | Resize | 39 | 39 |  |
 | ReverseSequence | 3 | 3 |  |
-| RoiAlign | 0 | 3 | test_roialign_aligned_false: operator RoiAlign |
+| RoiAlign | 3 | 3 |  |
 | RotaryEmbedding | 16 | 16 |  |
 | Round | 1 | 1 |  |
 | STFT | 2 | 2 |  |
 | Scan | 0 | 4 | test_scan9_multi_state: not stored: attribute body of type GRAPH |
 | Scatter | 2 | 2 |  |
-| ScatterElements | 4 | 9 | test_scatter_elements_mean: reduction mean |
-| ScatterND | 3 | 10 | test_scatternd_max: reduction max |
+| ScatterElements | 9 | 9 |  |
+| ScatterND | 10 | 10 |  |
 | Selu | 6 | 9 | test_selu_default_expanded_ver29: not stored: attribute then_branch of type GRAPH |
 | SequenceInsert | 0 | 2 | test_sequence_insert_at_back: not stored: list value |
 | SequenceMap | 0 | 12 | test_sequence_map_add_1_sequence_1_tensor: not stored: attribute body of type GRAPH |
@@ -203,7 +203,7 @@ cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 | Swish | 2 | 2 |  |
 | Tan | 2 | 2 |  |
 | Tanh | 2 | 2 |  |
-| TensorScatter | 0 | 3 | test_tensorscatter: operator TensorScatter |
+| TensorScatter | 3 | 3 |  |
 | TfIdfVectorizer | 0 | 7 | test_tfidfvectorizer_tf_batch_onlybigrams_skip0: operator TfIdfVectorizer |
 | ThresholdedRelu | 6 | 6 |  |
 | Tile | 2 | 2 |  |
@@ -211,7 +211,7 @@ cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 | Transpose | 7 | 7 |  |
 | TreeEnsemble | 0 | 2 | test_ai_onnx_ml_tree_ensemble_set_membership: domain "ai.onnx.ml" |
 | Trilu | 18 | 18 |  |
-| Unique | 0 | 10 | test_unique_bfloat16_sorted_without_axis: operator Unique |
+| Unique | 10 | 10 |  |
 | Unpack | 0 | 12 | test_unpack_3bit: operator Unpack |
 | Unsqueeze | 7 | 7 |  |
 | Upsample | 1 | 1 |  |
