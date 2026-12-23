@@ -28,6 +28,8 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - `Q8_0` y `Q4_0` en CPU con pocas filas: ggml va hasta 2 veces más rápido.
    - Productos `int8` dentro de las NPU. Hoy la de AMD recibe los pesos `bf16` tal cual; los cuantizados se pasan antes a `f32`.
    - Convolución, atención y demás operaciones con pesos cuantizados sin pasarlos a `f32`.
+   - **Calcular en 64 bits** (opción B de la tarjeta de tipos). `F64`, `I64` y `U64` se guardan enteros pero se calculan en `f32`/`i32`; un entero que no cabe satura, con aviso al crear el tensor. Al repetir los 7 casos candidatos con la referencia ONNX en `float64`, solo mejora `log1p` cerca de -1. Los 6 `LogSoftmax` expandidos necesitan una suma estable. Los 5 casos con enteros fuera del rango de `i32` fallan por operador. Exige duplicar las operaciones de `cpu.rs` y dar dos palabras por elemento a `gather`, `scatter` y `select`.
+   - Productos con pesos `float8`/`float4` sin ensancharlos (hoy `matmul_t` los pasa a `f32`), y `float8e8m0` (las 4 pruebas de `Cast` que quedan sin guardar).
 4. **Más operaciones en las NPU.** Hoy cada producto va y vuelve de la CPU. Lo suyo es mandar grafos enteros.
 5. **Integración continua** en Windows, macOS y Linux ARM64.
 6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). La fase 2 está completa; de ONNX faltan sobre todo operaciones de bits, cuantizadas y de otras fases.

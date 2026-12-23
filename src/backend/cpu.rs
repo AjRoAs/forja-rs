@@ -584,6 +584,61 @@ impl Backend for Cpu {
             (I32, Bool) => convert(a, len, |x: &[i32], y: &mut [u8]| {
                 y.iter_mut().zip(x).for_each(|(y, &x)| *y = (x != 0) as u8)
             }),
+            (F64, F32) => convert(a, len, |x: &[[u32; 2]], y: &mut [f32]| {
+                let double = |[lo, hi]: [u32; 2]| f64::from_bits(lo as u64 | (hi as u64) << 32);
+                y.iter_mut()
+                    .zip(x)
+                    .for_each(|(y, &x)| *y = double(x) as f32)
+            }),
+            (F32, F64) => convert(a, len, |x: &[f32], y: &mut [[u32; 2]]| {
+                let words = |v: f64| [v.to_bits() as u32, (v.to_bits() >> 32) as u32];
+                y.iter_mut().zip(x).for_each(|(y, &x)| *y = words(x as f64))
+            }),
+            (I64 | U64, I32) => convert(a, len, |x: &[[u32; 2]], y: &mut [i32]| {
+                let f = |[lo, hi]: [u32; 2]| elements::wide_int(from, lo, hi);
+                y.iter_mut().zip(x).for_each(|(y, &x)| *y = f(x))
+            }),
+            (U32, I32) => convert(a, len, |x: &[u32], y: &mut [i32]| {
+                y.iter_mut()
+                    .zip(x)
+                    .for_each(|(y, &x)| *y = x.min(i32::MAX as u32) as i32)
+            }),
+            (I32, U32) => convert(a, len, |x: &[u32], y: &mut [u32]| y.copy_from_slice(x)),
+            (I32, I64 | U64) => convert(a, len, |x: &[i32], y: &mut [[u32; 2]]| {
+                y.iter_mut()
+                    .zip(x)
+                    .for_each(|(y, &x)| *y = [x as u32, (x >> 31) as u32])
+            }),
+            (_, F32 | I32) if from.bits().is_some_and(|b| b < 32) => {
+                let bits = from.bits().unwrap();
+                let codes = view::<u32>(a);
+                typed(len, |out: &mut [u32]| {
+                    for_rows(out, 1, |s, c| {
+                        for (k, o) in c.iter_mut().enumerate() {
+                            let at = (s + k) * bits;
+                            let code = codes[at / 32] >> (at % 32) & (u32::MAX >> (32 - bits));
+                            *o = elements::widen(from, code);
+                        }
+                    })
+                })
+            }
+            (F32 | I32, _) if to.bits().is_some_and(|b| b < 32) => {
+                let bits = to.bits().unwrap();
+                let per = 32 / bits;
+                let x = &view::<u32>(a)[..len];
+                typed(to.words(len), |out: &mut [u32]| {
+                    for_rows(out, 1, |s, c| {
+                        for (k, o) in c.iter_mut().enumerate() {
+                            let first = (s + k) * per;
+                            let part = &x[first.min(len)..(first + per).min(len)];
+                            *o = part
+                                .iter()
+                                .enumerate()
+                                .fold(0, |w, (e, &v)| w | elements::narrow(to, v) << (e * bits));
+                        }
+                    })
+                })
+            }
             (_, F32) if from.is_quantized() => {
                 let (block, size) = from.block();
                 let bytes = &view::<u8>(a)[..from.bytes(len)];

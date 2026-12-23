@@ -999,14 +999,26 @@ pub fn run(n: &Node, ins: &[Option<V>]) -> Option<Out> {
             let zp = opt(ins, 2);
             let dims = t.shape().to_vec();
             let ch = |v: &Tensor| per_axis(n, v, &dims);
-            let mut q = (&t / &ch(scale)).round();
+            // The type of the zero point, else `output_dtype`, else uint8.
+            let to = match (zp, n.int("output_dtype", 0)) {
+                (Some(z), _) => z.t.dtype(),
+                (None, 0) => DType::U8,
+                (None, d) => t!(crate::ops::onnx_type(d)),
+            };
+            let mut q = &t / &ch(scale);
+            if !to.is_small_float() {
+                q = q.round();
+            }
             if let Some(z) = zp {
                 q = &q + &ch(&z.t.to_dtype(DType::F32));
             }
-            let signed = zp.is_some_and(|z| z.t.dtype() == DType::I32 && z.ints().iter().any(|&v| v < 0)) || n.int("output_dtype", 0) == 3;
-            let (lo, hi) = if signed { (-128.0, 127.0) } else { (0.0, 255.0) };
-            let q = q.clamp(lo, hi);
-            one(if signed { q.to_dtype(DType::I32) } else { q.to_dtype(DType::U8) })
+            if to.is_small_float() {
+                return Some(Ok(vec![V::new(crate::ops::cast(n, &q, to))]));
+            }
+            let bits = if to == DType::I32 { 32 } else { to.bits().unwrap() as i32 };
+            let signed = !matches!(to, DType::U8 | DType::U16 | DType::U4 | DType::U2);
+            let (lo, hi) = if signed { (-(2f64.powi(bits - 1)), 2f64.powi(bits - 1) - 1.0) } else { (0.0, 2f64.powi(bits) - 1.0) };
+            one(q.clamp(lo as f32, hi as f32).to_dtype(to))
         }
         "DequantizeLinear" => {
             let t = t!(x()).to_dtype(DType::F32);

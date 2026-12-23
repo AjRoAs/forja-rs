@@ -32,7 +32,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 |---|---|---|---|
 | Autograd | ✅ | ✅ | ✅ |
 | Segundas derivadas | ❌ | ✅ | No comprobado |
-| Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `i32`, `u8`, `bool` | ✅ | ✅ |
+| Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32` | ✅ | ✅ |
 | Cuantización | 🟡 pesos en 15 formatos de GGUF (todos menos los IQ de rejilla), solo inferencia | ✅ | ✅ |
 | Compilación o fusión de operaciones | ❌ | ✅ | ✅ |
 | Varias GPU | ❌ | ✅ | ✅ |
@@ -64,22 +64,25 @@ Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/to
 
 Los tests oficiales de operadores de ONNX 1.24.0: 2228, de 206 operadores. La lista completa está en [ONNX.md](ONNX.md).
 
-| | Antes (6562e44) | f4580d6 | Ahora |
-|---|---|---|---|
-| Todos los tests | 794 (35,6 %) | 1623 (72,8 %) | **1705 (76,5 %)** |
-| Los que se pueden guardar en safetensors | 794 de 1942 (40,9 %) | 1623 de 1942 (83,6 %) | **1705 de 1942 (87,8 %)** |
-| Operadores de la fase 2 (57) | 94 de 739 (12,7 %) | 630 de 739 (85,3 %) | **710 de 739 (96,1 %)** |
-| Operadores con todos sus tests en verde | 60 de 206 | 133 de 206 | 145 de 206 |
+| | Antes (6562e44) | f4580d6 | df30c41 | Con los tipos nuevos |
+|---|---|---|---|---|
+| Todos los tests | 794 (35,6 %) | 1623 (72,8 %) | 1705 (76,5 %) | **1868 (83,8 %)** |
+| Los que se pueden guardar en safetensors | 794 de 1942 (40,9 %) | 1623 de 1942 (83,6 %) | 1705 de 1942 (87,8 %) | **1868 de 2102 (88,9 %)** |
+| Operadores de la fase 2 (57) | 94 de 739 (12,7 %) | 630 de 739 (85,3 %) | 710 de 739 (96,1 %) | **710 de 739 (96,1 %)** |
+| Operadores con todos sus tests en verde | 60 de 206 | 133 de 206 | 145 de 206 | 148 de 206 |
 
-Los 523 que fallan:
+Se recuperan 160 casos antes descartados por tipo y tres de `QuantizeLinear` (int16, uint16 y simétrica por bloques). `CastLike` pasa 112/112, `QuantizeLinear` 13/13 y `DequantizeLinear` 14/14.
 
-- **286 no se pueden guardar** para forja: cadenas, secuencias, subgrafos (`If`, `Loop`, `Scan`, y las versiones `_expanded` de `AffineGrid` y `LogCumSumExp`) y los tipos `float8`, `float4`, `int4` e `int2`.
+Los 360 que fallan:
+
+- **126 no se pueden guardar** para forja: cadenas, secuencias, subgrafos (`If`, `Loop`, `Scan`, y las versiones `_expanded` de `AffineGrid` y `LogCumSumExp`) y `float8e8m0` (4).
 - **17 son de otros dominios:** `ai.onnx.ml` y los de entrenamiento.
 - **178 son de operadores que faltan,** ninguno de la fase 2: operaciones de bits (53), `LinearAttention` (25), `GroupedMatMul` (18), productos de enteros y `QLinear*` (12), `Pack` y `Unpack` (12), `NonMaxSuppression` (11), `DynamicQuantizeLinear` y `DequantizePacked` (9), `ImageDecoder` (9), opcionales (8), `TfIdfVectorizer` (7), `Bernoulli` y `RandomUniformLike` (6), `Acos`, `Asin` y `Atan` (6) y `Det` (2).
-- **42 fallan de verdad:**
-  - **No se pueden arreglar sin `float64` ni el generador de NumPy (25):** 18 de `LogSoftmax` en su versión `_expanded`, cuyo grafo hace `Log(ReduceSum)` y en `f32` no puede dar `-3e-8` (PyTorch tampoco); `log1p` cerca de -1 en `float64` (1), los 2 de `DFT` inversa, que esperan el ruido de redondeo de la referencia, y los 4 de `Dropout` en entrenamiento.
+- **39 fallan al ejecutarse:**
+  - **Precisión (7):** al repetir los grafos con `onnx.reference.ReferenceEvaluator` y sus tolerancias originales, pasar de `float32` a `float64` recupera solo `log1p` cerca de -1. Los seis `LogSoftmax` expandidos siguen fallando: `1 + 8,5e-18` redondea a 1 incluso en doble precisión. Requieren cambiar el algoritmo, no solo el tipo.
+  - **Otros problemas numéricos o aleatorios (18):** 12 `LogSoftmax` expandidos en `float16` y `float32`, 2 `DFT` inversas que esperan el ruido de redondeo de la referencia y 4 `Dropout` en entrenamiento.
   - **Redondeo de `bf16` (11):** `Attention` difiere de la referencia en el último bit.
-  - **Por hacer (6):** cuantización a `int16`, `uint16` y simétrica por bloques (3), `Gemm` vacío en su versión `_expanded` (2) y `AveragePool` con `ceil_mode` y `count_include_pad` a la vez, donde la referencia de ONNX no coincide con PyTorch (1).
+  - **Por hacer (3):** `Gemm` vacío en su versión `_expanded` (2) y `AveragePool` con `ceil_mode` y `count_include_pad` a la vez, donde la referencia de ONNX no coincide con PyTorch (1).
 
 `scripts/onnx_node_tests.py` guardaba los escalares como listas de un elemento (`np.ascontiguousarray` les añade un eje); ya no, y pasa `test_einsum_scalar`.
 

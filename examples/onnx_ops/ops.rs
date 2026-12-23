@@ -48,17 +48,35 @@ pub fn minimum(a: &Tensor, b: &Tensor) -> Tensor {
     a.minimum(b)
 }
 
-/// The ONNX type `to` as forja stores it.
+/// The ONNX type `to` as forja keeps it: types of 16 bits or fewer as they are, wider integers
+/// and doubles as the `I32` and `F32` they are computed in, as the inputs are.
 pub fn onnx_type(to: i64) -> Result<DType, String> {
     Ok(match to {
         1 | 11 => DType::F32,
         10 => DType::F16,
         16 => DType::BF16,
         2 => DType::U8,
-        3..=7 | 12 | 13 => DType::I32,
+        3 => DType::I8,
+        4 => DType::U16,
+        5 => DType::I16,
+        6 | 7 | 12 | 13 => DType::I32,
         9 => DType::Bool,
+        17 => DType::F8E4M3FN,
+        18 => DType::F8E4M3FNUZ,
+        19 => DType::F8E5M2,
+        20 => DType::F8E5M2FNUZ,
+        21 => DType::U4,
+        22 => DType::I4,
+        23 => DType::F4E2M1,
+        25 => DType::U2,
+        26 => DType::I2,
         other => bail!("type {other}"),
     })
+}
+
+/// `Cast` to `to`: 8- and 4-bit floats saturate unless `saturate` is 0.
+pub fn cast(n: &Node, x: &Tensor, to: DType) -> Tensor {
+    if n.int("saturate", 1) == 1 { x.to_dtype_saturated(to) } else { x.to_dtype(to) }
 }
 
 /// Axes of a reduction: attribute, or input 1 from opset 13 (ReduceSum) or 18 (the others).
@@ -274,8 +292,8 @@ fn run_op(n: &Node, ins: &[Option<V>]) -> Out {
         "Log1p" => one((x()? + 1.0).ln()),
         "Floor" => one(floor(x()?)),
         "Ceil" => one(floor(&x()?.neg()).neg()),
-        "Cast" => one(x()?.to_dtype(onnx_type(n.int("to", 1))?)),
-        "CastLike" => one(x()?.to_dtype(y()?.dtype())),
+        "Cast" => one(cast(n, x()?, onnx_type(n.int("to", 1))?)),
+        "CastLike" => one(cast(n, x()?, y()?.dtype())),
         "Dropout" => {
             let mut out = vec![V::new(x()?.clone())];
             if n.outputs > 1 {

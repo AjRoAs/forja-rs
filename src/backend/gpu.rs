@@ -4,6 +4,7 @@
 //! reused while earlier dispatches are still queued: every write happens in queue order, so the
 //! earlier reader always runs first. Host data therefore always gets a new buffer.
 
+use super::elements::{Minifloat, Special};
 use super::*;
 use crate::{Error, Result};
 use std::borrow::Cow;
@@ -346,6 +347,165 @@ fn bf16_bits(x: u32) -> u32 {
 }
 ";
 
+/// Conversions between `F32` or `I32` and an element type without blocks other than `F16`,
+/// `BF16`, `U8` and `Bool`: the words of the result, the body that writes word `i`, and the
+/// functions it calls. The steps are those of `backend/elements.rs`.
+fn element_cast(from: DType, to: DType, len: usize) -> Option<(usize, String, String)> {
+    use DType::*;
+    let new = |t: DType| !matches!(t, F32 | I32 | F16 | BF16 | U8 | Bool) && t.bits().is_some();
+    let (ty, widen) = match (from, to) {
+        (F32 | I32, t) if new(t) => (t, false),
+        (t, F32 | I32) if new(t) => (t, true),
+        _ => return None,
+    };
+    let mut functions = String::from(
+        "fn round_even(v: u32, shift: u32) -> u32 {
+    let kept = v >> shift;
+    let rest = v & ((1u << shift) - 1u);
+    let tie = 1u << (shift - 1u);
+    return kept + u32(rest > tie || (rest == tie && (kept & 1u) == 1u));
+}
+",
+    );
+    let bits = ty.bits().unwrap();
+    let body = match (ty, widen) {
+        (F64, true) => "o[i] = f64_to_f32(w[2u * i], w[2u * i + 1u]);".to_string(),
+        (F64, false) => "o[i] = f32_to_f64(w[i / 2u], i % 2u);".to_string(),
+        (U32, true) => "o[i] = min(w[i], 0x7fffffffu);".to_string(),
+        (U32, false) => "o[i] = w[i];".to_string(),
+        (I64, true) => "let lo = w[2u * i];\nlet hi = w[2u * i + 1u];\n\
+             let far = select(0x7fffffffu, 0x80000000u, (hi >> 31u) == 1u);\n\
+             o[i] = select(far, lo, hi == u32(bitcast<i32>(lo) >> 31u));"
+            .to_string(),
+        (U64, true) => "let lo = w[2u * i];\n\
+             o[i] = select(0x7fffffffu, lo, w[2u * i + 1u] == 0u && lo <= 0x7fffffffu);"
+            .to_string(),
+        (I64 | U64, false) => {
+            "o[i] = select(w[i / 2u], u32(bitcast<i32>(w[i / 2u]) >> 31u), i % 2u == 1u);"
+                .to_string()
+        }
+        (_, true) => format!(
+            "let at = i * {bits}u;\n\
+             o[i] = decode((w[at / 32u] >> (at % 32u)) & {mask}u);",
+            mask = (1u32 << bits) - 1
+        ),
+        (_, false) => format!(
+            "var y = 0u;\n\
+             for (var e = 0u; e < {per}u; e++) {{ y |= encode(at({per}u * i + e)) << (e * {bits}u); }}\n\
+             o[i] = y;",
+            per = 32 / bits
+        ),
+    };
+    if let Some(f) = Minifloat::of(ty) {
+        let kind = match f.kind {
+            Special::Ieee => 0,
+            Special::Fn => 1,
+            Special::Fnuz => 2,
+            Special::Finite => 3,
+        };
+        let unit = (128 - f.bias - f.m) << 23;
+        functions += &format!(
+            "const E = {}u;\nconst M = {}u;\nconst BIAS = {}u;\nconst KIND = {kind}u;\n\
+             const TOP = {}u;\nconst WIDTH = {}u;\nconst UNIT = {unit}u;\n",
+            f.e,
+            f.m,
+            f.bias,
+            f.max_code() + 1,
+            f.e + f.m
+        );
+        functions += "fn decode(code: u32) -> u32 {
+    let sign = ((code >> WIDTH) & 1u) << 31u;
+    let mag = code & ((1u << WIDTH) - 1u);
+    if ((KIND == 0u && mag > TOP) || (KIND == 1u && mag == TOP) || (KIND == 2u && code == (1u << WIDTH))) {
+        return sign | 0x7fc00000u;
+    }
+    if (KIND == 0u && mag == TOP) { return sign | 0x7f800000u; }
+    let ex = mag >> M;
+    let man = mag & ((1u << M) - 1u);
+    if (ex == 0u) { return sign | bitcast<u32>(f32(man) * bitcast<f32>(UNIT)); }
+    return sign | ((ex + 127u - BIAS) << 23u) | (man << (23u - M));
+}
+fn encode(x: u32) -> u32 {
+    let s = x >> 31u;
+    let a = x & 0x7fffffffu;
+    var nan = (s ^ 1u) << WIDTH;
+    if (KIND == 0u) { nan = (s << WIDTH) | TOP | (1u << (M - 1u)); }
+    if (KIND == 1u) { nan = (s << WIDTH) | TOP; }
+    if (KIND == 2u) { nan = 1u << WIDTH; }
+    if (a > 0x7f800000u) { return nan; }
+    var q = 0u;
+    if ((a >> 23u) >= 128u - BIAS) {
+        q = round_even(a - ((127u - BIAS) << 23u), 23u - M);
+    } else if ((a >> 23u) != 0u) {
+        let shift = 151u - M - BIAS - (a >> 23u);
+        if (shift <= 24u) { q = round_even((a & 0x7fffffu) | 0x800000u, shift); }
+    }
+    if (q > TOP - 1u) {
+        if (KIND == 0u) { return (s << WIDTH) | TOP; }
+        if (KIND == 3u) { return (s << WIDTH) | (TOP - 1u); }
+        return nan;
+    }
+    if (q == 0u && KIND == 2u) { return 0u; }
+    return (s << WIDTH) | q;
+}
+";
+    } else if bits < 32 {
+        let signed = matches!(ty, I8 | I16 | I4 | I2);
+        let decode = if signed {
+            format!("u32(bitcast<i32>(code << {0}u) >> {0}u)", 32 - bits)
+        } else {
+            "code".into()
+        };
+        functions += &format!(
+            "fn decode(code: u32) -> u32 {{ return {decode}; }}\n\
+             fn encode(x: u32) -> u32 {{ return x & {}u; }}\n",
+            (1u32 << bits) - 1
+        );
+    } else if ty == F64 {
+        functions += "fn f64_to_f32(lo: u32, hi: u32) -> u32 {
+    let sign = hi & 0x80000000u;
+    let ex = (hi >> 20u) & 0x7ffu;
+    let top = hi & 0xfffffu;
+    if (ex == 0x7ffu) {
+        if ((top | lo) == 0u) { return sign | 0x7f800000u; }
+        return sign | 0x7fc00000u | (top << 3u) | (lo >> 29u);
+    }
+    let mant = 0x800000u | (top << 3u) | (lo >> 29u);
+    let low = lo & 0x1fffffffu;
+    let e = i32(ex) - 1023 + 127;
+    if (e >= 255) { return sign | 0x7f800000u; }
+    if (e >= 1) {
+        let up = u32(low > 0x10000000u || (low == 0x10000000u && (mant & 1u) == 1u));
+        return sign | (((u32(e) << 23u) | (mant & 0x7fffffu)) + up);
+    }
+    let shift = u32(1 - e);
+    if (ex == 0u || shift > 24u) { return sign; }
+    let kept = mant >> shift;
+    let rest = mant & ((1u << shift) - 1u);
+    let tie = 1u << (shift - 1u);
+    return sign | (kept + u32(rest > tie || (rest == tie && (low != 0u || (kept & 1u) == 1u))));
+}
+fn f32_to_f64(x: u32, high: u32) -> u32 {
+    let sign = x & 0x80000000u;
+    let ex = (x >> 23u) & 0xffu;
+    var man = x & 0x7fffffu;
+    var e = ex + 1023u - 127u;
+    if (ex == 0xffu) { e = 0x7ffu; }
+    if (ex == 0u && man == 0u) { e = 0u; }
+    if (ex == 0u && man != 0u) {
+        // Subnormal: normalize.
+        let shift = countLeadingZeros(man) - 8u;
+        man = (man << shift) & 0x7fffffu;
+        e = 1023u - 126u - shift;
+    }
+    if (high == 1u) { return sign | (e << 20u) | (man >> 3u); }
+    return man << 29u;
+}
+";
+    }
+    Some((to.words(len), body, functions))
+}
+
 /// Readers of packed values in the input `w`: `half(i)`, or for blocks `codes`, `scale` and `shift`
 /// of the block at 16-bit word `b`. The formulas are those of src/quant.rs, and `kernels.c` has the
 /// same functions.
@@ -560,6 +720,18 @@ impl Backend for Gpu {
     }
 
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
+        if let Some((words, body, functions)) = element_cast(from, to, len) {
+            let size = grid(words);
+            let source = || elementwise("u32", &[("w", "u32")], &body) + PACK_FN + &functions;
+            return self.run(
+                &format!("{from:?}_{to:?}"),
+                source,
+                &[raw(a)],
+                vec![size[0] * GROUP as u32, words as u32, len as u32],
+                words,
+                size,
+            );
+        }
         // Elements per invocation, and what it writes.
         let (per, body) = match (from, to) {
             (DType::F32, DType::I32) => {

@@ -8,6 +8,7 @@
 #define GROUP_ID ((idx)get_group_id(0))
 #define LOCAL_ID ((idx)get_local_id(0))
 #define AS_FLOAT(x) as_float(x)
+#define AS_BITS(x) as_uint(x)
 #define F(name) name
 #define FMA(a, b, c) mad(a, b, c)
 #define TO_INT(x) convert_int_sat_rtz(x)
@@ -25,6 +26,7 @@ typedef uint idx;
 typedef unsigned int idx;
 typedef unsigned short ushort;
 FN float AS_FLOAT(idx x) { union { idx i; float f; } u; u.i = x; return u.f; }
+FN idx AS_BITS(float x) { union { idx i; float f; } u; u.f = x; return u.i; }
 #endif
 
 typedef struct { idx v[48]; } Params;
@@ -676,11 +678,139 @@ INLINE void unpack_run(const int T, GLOBAL float* o, GLOBAL const ushort* a, idx
         o[i * 4 + e] = d * (float)((int)((c >> (8 * e)) & 255) - ZERO(T)) + m;
 }
 
+// ---- Element types without blocks ----
+//
+// Numbered from 32, as in `element_code` of mod.rs. The steps are those of src/backend/elements.rs.
+
+#define T_F64 32
+#define T_I8 33
+#define T_I16 34
+#define T_U16 35
+#define T_U32 36
+#define T_I64 37
+#define T_U64 38
+#define T_I4 39
+#define T_U4 40
+#define T_I2 41
+#define T_U2 42
+#define T_E4M3FN 43
+#define T_E4M3FNUZ 44
+#define T_E5M2 45
+#define T_E5M2FNUZ 46
+#define T_E2M1 47
+// What the top codes of a small float mean.
+#define S_IEEE 0
+#define S_FN 1
+#define S_FNUZ 2
+#define S_FINITE 3
+
+FN idx elem_bits(int t) {
+    return t == T_I16 || t == T_U16 ? 16 : t >= T_I4 && t <= T_U4 || t == T_E2M1 ? 4 : t == T_I2 || t == T_U2 ? 2 : 8;
+}
+FN idx round_even(idx v, idx shift) {
+    idx kept = v >> shift, rest = v & ((1u << shift) - 1), tie = 1u << (shift - 1);
+    return kept + (rest > tie || (rest == tie && (kept & 1)));
+}
+// Exponent bits, mantissa bits, bias and kind of a small float.
+#define MF_E(t) ((t) == T_E2M1 ? 2u : (t) <= T_E4M3FNUZ ? 4u : 5u)
+#define MF_M(t) ((t) == T_E2M1 ? 1u : (t) <= T_E4M3FNUZ ? 3u : 2u)
+#define MF_BIAS(t) ((t) == T_E4M3FN ? 7u : (t) == T_E4M3FNUZ ? 8u : (t) == T_E5M2 ? 15u : (t) == T_E5M2FNUZ ? 16u : 1u)
+#define MF_KIND(t) ((t) == T_E5M2 ? S_IEEE : (t) == T_E4M3FN ? S_FN : (t) == T_E2M1 ? S_FINITE : S_FNUZ)
+FN idx mf_max_code(int t) {
+    idx all = (1u << (MF_E(t) + MF_M(t))) - 1, k = MF_KIND(t);
+    return k == S_IEEE ? all - (1u << MF_M(t)) : k == S_FN ? all - 1 : all;
+}
+FN idx mf_decode(int t, idx code) {
+    idx e = MF_E(t), m = MF_M(t), bias = MF_BIAS(t), k = MF_KIND(t), width = e + m;
+    idx sign = ((code >> width) & 1) << 31, mag = code & ((1u << width) - 1), top = mf_max_code(t) + 1;
+    if ((k == S_IEEE && mag > top) || (k == S_FN && mag == top) || (k == S_FNUZ && code == 1u << width))
+        return sign | 0x7FC00000u;
+    if (k == S_IEEE && mag == top) return sign | 0x7F800000u;
+    idx exp = mag >> m, man = mag & ((1u << m) - 1);
+    if (exp == 0) return sign | AS_BITS((float)man * AS_FLOAT((128 - bias - m) << 23));
+    return sign | (exp + 127 - bias) << 23 | man << (23 - m);
+}
+FN idx mf_encode(int t, idx x) {
+    idx e = MF_E(t), m = MF_M(t), bias = MF_BIAS(t), k = MF_KIND(t), width = e + m;
+    idx s = x >> 31, a = x & 0x7FFFFFFFu, top = mf_max_code(t) + 1;
+    idx nan = k == S_IEEE ? s << width | top | 1u << (m - 1) : k == S_FN ? s << width | top
+        : k == S_FNUZ ? 1u << width : (s ^ 1) << width;
+    if (a > 0x7F800000u) return nan;
+    idx q = 0;
+    if (a >> 23 >= 128 - bias) {
+        q = round_even(a - ((127 - bias) << 23), 23 - m);
+    } else if (a >> 23 != 0) {
+        idx shift = 151 - m - bias - (a >> 23);
+        if (shift <= 24) q = round_even((a & 0x7FFFFF) | 0x800000, shift);
+    }
+    if (q > top - 1) return k == S_IEEE ? s << width | top : k == S_FINITE ? s << width | (top - 1) : nan;
+    if (q == 0 && k == S_FNUZ) return 0;
+    return s << width | q;
+}
+FN idx f64_to_f32(idx lo, idx hi) {
+    idx sign = hi & 0x80000000u, exp = (hi >> 20) & 0x7FF, top = hi & 0xFFFFF;
+    if (exp == 0x7FF) return (top | lo) == 0 ? sign | 0x7F800000u : sign | 0x7FC00000u | top << 3 | lo >> 29;
+    idx mant = 0x800000 | top << 3 | lo >> 29, low = lo & 0x1FFFFFFF;
+    int e = (int)exp - 1023 + 127;
+    if (e >= 255) return sign | 0x7F800000u;
+    if (e >= 1) {
+        idx up = low > 0x10000000 || (low == 0x10000000 && (mant & 1));
+        return sign | ((((idx)e) << 23 | (mant & 0x7FFFFF)) + up);
+    }
+    idx shift = (idx)(1 - e);
+    if (exp == 0 || shift > 24) return sign;
+    idx kept = mant >> shift, rest = mant & ((1u << shift) - 1), tie = 1u << (shift - 1);
+    return sign | (kept + (rest > tie || (rest == tie && (low != 0 || (kept & 1)))));
+}
+// Word `high` (0 or 1) of the double with the value of float bits x.
+FN idx f32_to_f64(idx x, idx high) {
+    idx sign = x & 0x80000000u, exp = (x >> 23) & 0xFF, man = x & 0x7FFFFF, e;
+    if (exp == 0xFF) e = 0x7FF;
+    else if (exp == 0 && man == 0) e = 0;
+    else if (exp == 0) {
+        e = 1023 - 126;
+        while ((man & 0x800000) == 0) { man <<= 1; e--; }
+        man &= 0x7FFFFF;
+    } else e = exp + 1023 - 127;
+    return high ? sign | e << 20 | man >> 3 : man << 29;
+}
+// The lane bits of element j of a buffer of type t.
+FN idx widen(int t, GLOBAL const idx* w, idx j) {
+    if (t == T_F64) return f64_to_f32(w[2 * j], w[2 * j + 1]);
+    if (t == T_U32) return w[j] > 0x7FFFFFFFu ? 0x7FFFFFFFu : w[j];
+    if (t == T_I64 || t == T_U64) {
+        idx lo = w[2 * j], hi = w[2 * j + 1];
+        if (t == T_I64 && hi == (idx)((int)lo >> 31)) return lo;
+        if (t == T_U64 && hi == 0 && lo <= 0x7FFFFFFFu) return lo;
+        return t == T_I64 && (hi >> 31) ? 0x80000000u : 0x7FFFFFFFu;
+    }
+    idx bits = elem_bits(t), at = j * bits;
+    idx code = (w[at / 32] >> (at % 32)) & ((1u << bits) - 1);
+    if (t >= T_E4M3FN) return mf_decode(t, code);
+    if (t == T_I8 || t == T_I16 || t == T_I4 || t == T_I2) return (idx)((int)(code << (32 - bits)) >> (32 - bits));
+    return code;
+}
+// Word j of a buffer of type t holding the len lane values of a; integers wrap around.
+FN idx narrow(int t, GLOBAL const idx* a, idx j, idx len) {
+    if (t == T_F64) return f32_to_f64(a[j / 2], j % 2);
+    if (t == T_I64 || t == T_U64) return j % 2 ? (idx)((int)a[j / 2] >> 31) : a[j / 2];
+    if (t == T_U32) return a[j];
+    idx bits = elem_bits(t), per = 32 / bits, y = 0;
+    for (idx e = 0; e < per && j * per + e < len; e++) {
+        idx x = a[j * per + e];
+        y |= (t >= T_E4M3FN ? mf_encode(t, x) : x & ((1u << bits) - 1)) << (e * bits);
+    }
+    return y;
+}
+
 // v: items, type, len. To f32, or to int for bytes: four elements per item.
 KERNEL unpack(GLOBAL float* o, GLOBAL const ushort* a, Params p) {
     ITEM;
     int t = p.v[1];
-    if (t == T_BYTE) {
+    if (t >= T_F64) {
+        UNROLL for (int e = 0; e < 4; e++)
+            if (i * 4 + e < p.v[2]) ((GLOBAL idx*)o)[i * 4 + e] = widen(t, (GLOBAL const idx*)a, i * 4 + e);
+    } else if (t == T_BYTE) {
         idx x = ((GLOBAL const idx*)a)[i];
         UNROLL for (int e = 0; e < 4; e++)
             if (i * 4 + e < p.v[2]) ((GLOBAL idx*)o)[i * 4 + e] = (x >> (8 * e)) & 255;
@@ -722,6 +852,7 @@ KERNEL convert(GLOBAL idx* o, GLOBAL const idx* a, Params p) {
             UNROLL for (idx e = 0; e < 4; e++)
                 if (4 * i + e < len) y |= (p.v[1] == 4 ? a[4 * i + e] & 255 : a[4 * i + e] != 0) << (8 * e);
             break;
+        default: y = narrow(p.v[1], a, i, len); break;
     }
     o[i] = y;
 }

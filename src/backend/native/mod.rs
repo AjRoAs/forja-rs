@@ -101,8 +101,18 @@ fn packed_code(ty: DType) -> usize {
         DType::MXFP4 => 15,
         DType::TQ1_0 => 16,
         DType::TQ2_0 => 17,
-        DType::F32 | DType::I32 => unreachable!("{ty:?} is not packed"),
+        _ => unreachable!("{ty:?} is not packed"),
     }
+}
+
+/// The number of an element type without blocks in `widen` and `narrow` of the kernels.
+fn element_code(ty: DType) -> Option<usize> {
+    use DType::*;
+    let order = [
+        F64, I8, I16, U16, U32, I64, U64, I4, U4, I2, U2, F8E4M3FN, F8E4M3FNUZ, F8E5M2,
+        F8E5M2FNUZ, F4E2M1,
+    ];
+    order.iter().position(|&t| t == ty).map(|p| 32 + p)
 }
 
 type Params = [u32; 48];
@@ -447,6 +457,11 @@ impl Backend for Native {
             (DType::F32, DType::BF16) => 3,
             (DType::I32, DType::U8) => 4,
             (DType::I32, DType::Bool) => 5,
+            (DType::F32 | DType::I32, _) if element_code(to).is_some() => element_code(to).unwrap(),
+            _ if element_code(from).is_some() => {
+                let p = params([len.div_ceil(4), element_code(from).unwrap(), len]);
+                return self.run(UNPACK, &[raw(a)], p, len);
+            }
             _ => {
                 let p = params([len.div_ceil(4), packed_code(from), len]);
                 return self.run(UNPACK, &[raw(a)], p, len);

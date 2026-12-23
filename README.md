@@ -37,15 +37,15 @@ opt.step(&loss.backward());
 ## Qué incluye
 
 - **Tensores:** densos, con broadcasting.
-- **Tipos:** `f32`, `f16`, `bf16`, `i32`, `u8`, `bool` y los cuantizados de GGUF `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `TQ1_0` y `TQ2_0`, byte a byte iguales a los de ggml. `layer.weight.convert(DType::Q4K)` cuantiza una capa.
+- **Tipos:** `f32`, `f16`, `bf16`, `f64`, los cuatro `float8` de ONNX (E4M3FN y E5M2 con sus variantes FNUZ), `float4` E2M1, enteros con y sin signo de 2, 4, 8, 16, 32 y 64 bits, `bool` y los cuantizados de GGUF `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `TQ1_0` y `TQ2_0`, byte a byte iguales a los de ggml. `layer.weight.convert(DType::Q4K)` cuantiza una capa.
 - **Capas:** `Linear`, `Conv2d`, `LayerNorm`, `Embedding`, `SelfAttention`, `TransformerBlock`, dropout y max-pooling.
 - **Optimizadores:** `Sgd` con momento y `AdamW`.
-- **Pesos:** safetensors, con nombres y formas de PyTorch para las capas básicas. Cada tensor conserva su tipo; F64 pasa a `f32`. Los cuantizados no se guardan en safetensors, que no los admite.
+- **Pesos:** safetensors, con nombres y formas de PyTorch para las capas básicas. Cada tensor conserva su tipo. El formato no admite los bloques GGUF ni los enteros de 2 y 4 bits. `F4E2M1` requiere un número par de elementos.
 
 ## Límites
 
 - No hay segundas derivadas ni varias GPU a la vez.
-- Las operaciones calculan en `f32` o `i32`. Los demás tipos ahorran memoria, y solo `matmul_t` (la de `Linear`) lee los pesos tal como están guardados.
+- `f64`, `i64` y `u64` conservan sus 8 bytes al guardarse, pero las operaciones calculan en `f32` o `i32`. Al cargar valores que pierden precisión se avisa una vez por carril. Los enteros que no caben en `i32` saturan. `matmul_t` lee directamente pesos `f16`, `bf16` y cuantizados.
 - Los pesos cuantizados no se entrenan, aunque los gradientes los atraviesan. Todavía no se leen archivos GGUF.
 - `Conv2d` no tiene grupos ni dilatación. En GPU sus gradientes copian todas las ventanas (en Vulkan, también hacia delante): gastan mucha memoria con imágenes grandes.
 - `gelu` es la aproximación tanh, no la versión exacta que PyTorch usa por defecto.

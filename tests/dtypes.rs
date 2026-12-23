@@ -313,15 +313,8 @@ fn shape_operations_keep_the_type() {
             t.narrow(0, 2, 1).expand(&[2, 6, 7]),
         ]
     };
-    let types = [
-        DType::I32,
-        DType::F32,
-        DType::F16,
-        DType::BF16,
-        DType::U8,
-        DType::Bool,
-    ];
-    for dtype in types {
+    // Every type stored element by element, including those of 2 and 4 bits on odd lengths.
+    for dtype in DType::ALL.into_iter().filter(|t| !t.is_quantized()) {
         let t = base.to_dtype(dtype);
         let want = run(&t.to_dtype(DType::I32));
         for dev in devices() {
@@ -439,7 +432,19 @@ fn convolution_and_pooling_accept_every_type() {
             (conv, pool, grads)
         };
         let (conv, pool, grads) = run(DType::F32);
-        for dtype in [DType::F16, DType::BF16, DType::I32, DType::U8] {
+        let types = [
+            DType::F16,
+            DType::BF16,
+            DType::F64,
+            DType::I32,
+            DType::U8,
+            DType::I8,
+            DType::I64,
+            DType::U4,
+            DType::F8E4M3FN,
+            DType::F8E5M2,
+        ];
+        for dtype in types {
             let (c, p, g) = run(dtype);
             let result = if dtype.is_float() { dtype } else { DType::F32 };
             assert_eq!((c.dtype(), p.dtype()), (result, result));
@@ -501,26 +506,27 @@ fn layers_convert_and_half_precision_ones_train() {
 fn files_keep_types() {
     let cpu = Device::cpu();
     let path = std::env::temp_dir().join(format!("forja-types-{}.st", std::process::id()));
-    let base = Tensor::from_i32((0..21).collect(), &[3, 7], &cpu);
-    let types = [
-        DType::F32,
-        DType::F16,
-        DType::BF16,
-        DType::I32,
-        DType::U8,
-        DType::Bool,
-    ];
-    let all = types
-        .iter()
-        .map(|&t| (format!("{t:?}"), base.to_dtype(t)))
+    let base = Tensor::from_i32((0..24).collect(), &[3, 8], &cpu);
+    // Every type but the quantized ones and the 4- and 2-bit integers, which the format lacks.
+    let types = DType::ALL.into_iter().filter(|t| {
+        !t.is_quantized() && !matches!(t, DType::I4 | DType::U4 | DType::I2 | DType::U2)
+    });
+    let all: std::collections::BTreeMap<String, Tensor> = types
+        .map(|t| (format!("{t:?}"), base.to_dtype(t)))
         .collect();
+    assert_eq!(all.len(), 18);
     io::save(&path, &all).unwrap();
     for (name, t) in io::load(&path, &cpu).unwrap() {
         assert_eq!(format!("{:?}", t.dtype()), name);
         assert_eq!(t.to_bytes(), all[&name].to_bytes());
     }
+    let nibbles = base.to_dtype(DType::I4);
+    assert!(io::save(&path, &[("n".to_string(), nibbles)].into()).is_err());
+    // The format stores whole bytes.
+    let odd = base.narrow(1, 0, 7).to_dtype(DType::F4E2M1);
+    assert!(io::save(&path, &[("odd".to_string(), odd)].into()).is_err());
     // A model takes the values in its own type.
-    let p = Param::new(&Tensor::zeros(&[3, 7], &cpu));
+    let p = Param::new(&Tensor::zeros(&[3, 8], &cpu));
     io::load_params(&path, &[("F16".into(), p.clone())]).unwrap();
     assert_eq!(
         (p.get().dtype(), p.get().to_vec()),
@@ -535,4 +541,287 @@ fn files_keep_types() {
 #[should_panic(expected = "does not hold whole blocks")]
 fn blocks_must_fit_the_last_axis() {
     Tensor::zeros(&[64, 8], &Device::cpu()).to_dtype(DType::Q4_0);
+}
+
+const ELEMENT_FIXTURES: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/dtypes.safetensors");
+/// Types of 8 bits or fewer in scripts/gen_dtype_fixtures.py, and the 16-bit integers.
+const SMALL: [(&str, DType); 12] = [
+    ("f8e4m3fn", DType::F8E4M3FN),
+    ("f8e4m3fnuz", DType::F8E4M3FNUZ),
+    ("f8e5m2", DType::F8E5M2),
+    ("f8e5m2fnuz", DType::F8E5M2FNUZ),
+    ("f4e2m1", DType::F4E2M1),
+    ("i8", DType::I8),
+    ("i4", DType::I4),
+    ("u4", DType::U4),
+    ("i2", DType::I2),
+    ("u2", DType::U2),
+    ("i16", DType::I16),
+    ("u16", DType::U16),
+];
+
+/// The raw stored bytes of a fixture, whatever its type.
+fn raw(
+    fx: &std::collections::BTreeMap<String, Tensor>,
+    key: &str,
+    used: &mut Vec<String>,
+) -> Vec<u8> {
+    used.push(key.to_string());
+    fx[key].to_bytes()
+}
+
+fn words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&b| u32::from_le_bytes(b))
+        .collect()
+}
+
+/// Compares stored codes element by element, naming the input bits of the first that differs.
+/// With `nan_sign`, an input NaN may give the code of either sign: arithmetic on NaN does not
+/// keep its sign on every GPU.
+fn same_codes(got: &[u8], want: &[u8], bits: usize, inputs: &[u32], what: &str, nan_sign: bool) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    let code = |b: &[u8], i: usize| match bits {
+        16 => u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) as u32,
+        _ => (b[i * bits / 8] >> (i * bits % 8)) as u32 & ((1 << bits) - 1),
+    };
+    let sign = 1 << (bits - 1);
+    for (i, &x) in inputs.iter().enumerate() {
+        let (g, w) = (code(got, i), code(want, i));
+        let free = nan_sign && f32::from_bits(x).is_nan();
+        if g != w && !(free && g ^ w == sign) {
+            panic!("{what}: element {i} from {x:#x} is {g:#x}, not {w:#x}");
+        }
+    }
+}
+
+/// Every code decodes and every value encodes as `ml_dtypes` does, bit for bit, and saturating
+/// conversions give what the ONNX reference gives.
+#[test]
+fn element_types_match_ml_dtypes() {
+    let cpu = Device::cpu();
+    let fx = io::load(ELEMENT_FIXTURES, &cpu).unwrap();
+    let mut used = Vec::new();
+    let x = raw(&fx, "x", &mut used);
+    let ints = raw(&fx, "ints", &mut used);
+    let quarters = raw(&fx, "quarters", &mut used);
+    let xs = words(&x);
+    for dev in devices() {
+        let x = Tensor::from_bytes(&x, &[xs.len()], DType::F32, &dev);
+        let ints = Tensor::from_bytes(&ints, &[ints.len() / 4], DType::I32, &dev);
+        let quarters = Tensor::from_bytes(&quarters, &[quarters.len() / 4], DType::F32, &dev);
+        for (name, dtype) in SMALL {
+            let bits = dtype.bits().unwrap();
+            let float = dtype.is_small_float();
+            let lane = if float { DType::F32 } else { DType::I32 };
+            let (codes, decoded) = if bits == 16 {
+                // Every code, and its value by the formula of the script.
+                let codes: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+                let value = |c: u16| {
+                    if dtype == DType::I16 {
+                        c as i16 as i32
+                    } else {
+                        c as i32
+                    }
+                };
+                let decoded = (0..=u16::MAX)
+                    .flat_map(|c| value(c).to_le_bytes())
+                    .collect();
+                (codes, decoded)
+            } else {
+                let codes = raw(&fx, &format!("{name}.codes"), &mut used);
+                (codes, raw(&fx, &format!("{name}.decoded"), &mut used))
+            };
+            let n = 1 << bits;
+            let t = Tensor::from_bytes(&codes, &[n], dtype, &dev);
+            assert_eq!(t.to_bytes(), codes);
+            let got = t.to_dtype(lane);
+            assert_eq!(got.dtype(), lane);
+            for (code, (g, w)) in words(&got.to_bytes())
+                .iter()
+                .zip(words(&decoded))
+                .enumerate()
+            {
+                assert_eq!(
+                    *g, w,
+                    "{name} code {code:#x} on {dev:?}: {g:#x}, not {w:#x}"
+                );
+            }
+            let source = if float { &x } else { &ints };
+            let encoded = raw(&fx, &format!("{name}.encoded"), &mut used);
+            let inputs = words(&source.to_bytes());
+            let got = source.to_dtype(dtype).to_bytes();
+            same_codes(
+                &got,
+                &encoded,
+                bits,
+                &inputs,
+                &format!("{name} encoding on {dev:?}"),
+                false,
+            );
+            if bits < 8 && !float {
+                let want = raw(&fx, &format!("{name}.from_float"), &mut used);
+                let got = quarters.to_dtype(dtype).to_bytes();
+                let what = format!("{name} from floats on {dev:?}");
+                same_codes(
+                    &got,
+                    &want,
+                    bits,
+                    &words(&quarters.to_bytes()),
+                    &what,
+                    false,
+                );
+            }
+            if float {
+                let want = raw(&fx, &format!("{name}.saturated"), &mut used);
+                let got = x.to_dtype_saturated(dtype).to_bytes();
+                same_codes(
+                    &got,
+                    &want,
+                    bits,
+                    &xs,
+                    &format!("{name} saturated on {dev:?}"),
+                    true,
+                );
+            }
+            // An odd stretch, which does not start or end on a byte for the 4- and 2-bit types.
+            let part = t.narrow(0, 1, 3);
+            assert_eq!(part.dtype(), dtype);
+            let want = t.to_dtype(lane).narrow(0, 1, 3).to_dtype(dtype).to_bytes();
+            assert_eq!(part.to_bytes(), want, "{name} narrowed on {dev:?}");
+            assert_eq!(part.to_bytes().len(), dtype.bytes(3));
+        }
+
+        // Doubles round to nearest, ties to even, and floats widen exactly.
+        let f64x = raw(&fx, "f64.x", &mut used);
+        let rounded = raw(&fx, "f64.rounded", &mut used);
+        let len = f64x.len() / 8;
+        let t = Tensor::from_bytes(&f64x, &[len], DType::F64, &dev);
+        let got = t.to_dtype(DType::F32).to_bytes();
+        for (i, (g, w)) in words(&got).iter().zip(words(&rounded)).enumerate() {
+            let nan = f32::from_bits(*g).is_nan() && f32::from_bits(w).is_nan();
+            assert!(*g == w || nan, "double {i} on {dev:?}: {g:#x}, not {w:#x}");
+        }
+        let back = Tensor::from_bytes(&rounded, &[len], DType::F32, &dev).to_dtype(DType::F64);
+        let wide = words(&rounded)
+            .into_iter()
+            .map(|w| (f32::from_bits(w) as f64).to_bits());
+        for (i, (g, w)) in back
+            .to_bytes()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(wide)
+            .enumerate()
+        {
+            let g = u64::from_le_bytes(*g);
+            let nan = f64::from_bits(g).is_nan() && f64::from_bits(w).is_nan();
+            assert!(
+                g == w || nan,
+                "float {i} to double on {dev:?}: {g:#x}, not {w:#x}"
+            );
+        }
+
+        // Wide integers saturate in I32, and I32 widens with its sign.
+        for (name, dtype) in [
+            ("u32", DType::U32),
+            ("i64", DType::I64),
+            ("u64", DType::U64),
+        ] {
+            let bytes = raw(&fx, &format!("wide.{name}"), &mut used);
+            let lane = raw(&fx, &format!("wide.{name}.lane"), &mut used);
+            let n = bytes.len() / (dtype.bits().unwrap() / 8);
+            let t = Tensor::from_bytes(&bytes, &[n], dtype, &dev);
+            assert_eq!(t.to_bytes(), bytes);
+            assert_eq!(t.to_dtype(DType::I32).to_bytes(), lane, "{name} on {dev:?}");
+            let lane = Tensor::from_bytes(&lane, &[n], DType::I32, &dev);
+            let want: Vec<u8> = lane
+                .to_vec_i32()
+                .into_iter()
+                .flat_map(|v| match dtype {
+                    DType::U32 => (v as u32).to_le_bytes().to_vec(),
+                    _ => (v as i64).to_le_bytes().to_vec(),
+                })
+                .collect();
+            assert_eq!(
+                lane.to_dtype(dtype).to_bytes(),
+                want,
+                "I32 to {name} on {dev:?}"
+            );
+        }
+    }
+    used.sort();
+    used.dedup();
+    let unused: Vec<&String> = fx.keys().filter(|k| !used.contains(k)).collect();
+    assert!(unused.is_empty(), "fixtures not checked: {unused:?}");
+}
+
+/// Operations read the new types in their lane: 64-bit floats keep their type and gradients,
+/// the others give `F32` or `I32`.
+#[test]
+fn operations_on_element_types() {
+    let cpu = Device::cpu();
+    let values = vec![-3.0, -1.5, 0.0, 0.5, 2.0, 6.0];
+    for dev in devices() {
+        let x = Tensor::from_vec(values.clone(), &[2, 3], &dev);
+        for dtype in [
+            DType::F64,
+            DType::F8E4M3FN,
+            DType::F8E5M2FNUZ,
+            DType::F4E2M1,
+        ] {
+            let t = x.to_dtype(dtype);
+            let y = &(&t * &t) + 1.0;
+            let result = if dtype == DType::F64 {
+                DType::F64
+            } else {
+                DType::F32
+            };
+            assert_eq!(y.dtype(), result, "{dtype:?}");
+            let want: Vec<f32> = values.iter().map(|v| v * v + 1.0).collect();
+            assert_eq!(y.to_vec(), want, "{dtype:?} on {dev:?}");
+        }
+        let t = x.to_dtype(DType::F64).requires_grad();
+        let g = t.square().sum().backward().get(&t).unwrap().clone();
+        assert_eq!(g.dtype(), DType::F64);
+        assert_eq!(
+            g.to_vec(),
+            values.iter().map(|v| 2.0 * v).collect::<Vec<_>>()
+        );
+
+        let i = Tensor::from_i32(vec![-100, -8, -1, 0, 7, 100], &[6], &dev);
+        for (dtype, want) in [
+            (DType::I8, vec![-100, -8, -1, 0, 7, 100]),
+            (DType::I4, vec![-4, -8, -1, 0, 7, 4]),
+            (DType::U2, vec![0, 0, 3, 0, 3, 0]),
+            (DType::U16, vec![65436, 65528, 65535, 0, 7, 100]),
+            (DType::I64, vec![-100, -8, -1, 0, 7, 100]),
+        ] {
+            let t = i.to_dtype(dtype);
+            assert_eq!(
+                (t.dtype(), t.to_vec_i32()),
+                (dtype, want.clone()),
+                "on {dev:?}"
+            );
+            let sum = t.sum();
+            assert_eq!(sum.dtype(), DType::I32);
+            assert_eq!(
+                sum.item() as i32,
+                want.iter().sum::<i32>(),
+                "{dtype:?} on {dev:?}"
+            );
+        }
+        // Floats truncate toward zero, then wrap.
+        let f = Tensor::from_vec(vec![2.7, -2.7, 300.0, -129.5], &[4], &dev);
+        assert_eq!(f.to_dtype(DType::I8).to_vec_i32(), [2, -2, 44, 127]);
+        let big = [u64::MAX, 5, 1 << 40];
+        let bytes: Vec<u8> = big.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let t = Tensor::from_bytes(&bytes, &[3], DType::U64, &dev);
+        assert_eq!(t.to_vec_i32(), [i32::MAX, 5, i32::MAX]);
+        assert_eq!(t.to_device(&cpu).to_bytes(), bytes);
+    }
 }

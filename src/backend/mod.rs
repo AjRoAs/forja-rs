@@ -12,6 +12,7 @@ pub mod cpu;
 mod cpu_packed;
 #[cfg(any(feature = "native", feature = "npu"))]
 mod dynlib;
+pub(crate) mod elements;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "native")]
