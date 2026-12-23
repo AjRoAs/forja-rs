@@ -1,55 +1,121 @@
 //! Layers. Parameter names and layouts follow PyTorch, so its state dicts load directly.
 
 use crate::{DType, Device, Rng, Tensor};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
+#[path = "nn/activations.rs"]
+mod activations;
+#[path = "nn/attention.rs"]
+mod attention_layers;
+#[path = "nn/config.rs"]
+mod config;
 #[path = "nn/group.rs"]
 mod group;
+#[path = "nn/init.rs"]
+mod initializer;
+#[path = "nn/layers.rs"]
+mod layers;
 #[path = "nn/lora.rs"]
 mod lora;
-pub use group::ParamGroup;
+#[path = "nn/module.rs"]
+mod module;
 #[path = "nn/more.rs"]
 mod more;
 #[path = "nn/quant_linear.rs"]
 mod quant_linear;
-pub use lora::*;
-pub use more::*;
-pub use quant_linear::*;
+#[path = "nn/recurrent.rs"]
+mod recurrent;
 #[path = "nn/sequence.rs"]
 mod sequence;
+#[path = "nn/transformer.rs"]
+mod transformer;
+pub use activations::*;
+pub use attention_layers::*;
+pub use config::*;
+pub use group::ParamGroup;
+pub use initializer::*;
+pub use layers::*;
+pub use lora::*;
+pub use module::*;
+pub use more::*;
+pub use quant_linear::*;
+pub use recurrent::*;
 pub use sequence::*;
+pub use transformer::*;
+#[doc(hidden)]
+pub use serde_json::{Map as JsonMap, Value as JsonValue};
 
-/// A tensor shared between a layer and its optimizer. It is trainable if its type is a float one.
+/// A tensor shared between a layer and its optimizer. It is trainable if its type is a float one
+/// and it is not frozen.
 #[derive(Clone)]
-pub struct Param(Arc<RwLock<Tensor>>);
+pub struct Param(Arc<ParamState>);
+
+struct ParamState {
+    value: RwLock<Tensor>,
+    frozen: AtomicBool,
+}
 
 impl Param {
     pub fn new(t: &Tensor) -> Param {
-        Param(Arc::new(RwLock::new(trainable(t))))
+        Param(Arc::new(ParamState {
+            value: RwLock::new(trainable(t)),
+            frozen: AtomicBool::new(false),
+        }))
     }
     pub fn get(&self) -> Tensor {
-        self.0.read().unwrap().clone()
+        self.0.value.read().unwrap().clone()
+    }
+    /// Stores the value `f` makes from the current one, tracked unless frozen.
+    fn change(&self, f: impl FnOnce(&Tensor) -> Tensor) {
+        let mut cur = self.0.value.write().unwrap();
+        let new = f(&cur);
+        *cur = if self.0.frozen.load(Ordering::Relaxed) {
+            new.detach()
+        } else {
+            trainable(&new)
+        };
     }
     /// Changes the value. The type stays.
     pub fn set(&self, t: &Tensor) {
-        let mut cur = self.0.write().unwrap();
-        assert_eq!(cur.shape(), t.shape(), "parameter shape changed");
-        *cur = trainable(&t.detach().to_dtype(cur.dtype()));
+        self.change(|cur| {
+            assert_eq!(cur.shape(), t.shape(), "parameter shape changed");
+            t.detach().to_dtype(cur.dtype())
+        });
     }
     /// Changes the value and takes its type.
     pub(crate) fn replace(&self, t: &Tensor) {
-        let mut cur = self.0.write().unwrap();
+        self.change(|cur| {
+            assert_eq!(cur.shape(), t.shape(), "parameter shape changed");
+            t.detach()
+        });
+    }
+    /// Holds a computed value with its history, for [`Reparameterized`].
+    pub(crate) fn assign(&self, t: Tensor) {
+        let mut cur = self.0.value.write().unwrap();
         assert_eq!(cur.shape(), t.shape(), "parameter shape changed");
-        *cur = trainable(&t.detach());
+        *cur = t;
+    }
+    /// With `false` the parameter gets no gradient, so optimizers leave it alone and
+    /// [`Tensor::backward`] skips the work that only led to it.
+    pub fn set_require_grad(&self, require_grad: bool) {
+        self.0.frozen.store(!require_grad, Ordering::Relaxed);
+        self.change(Tensor::detach);
+    }
+    pub fn requires_grad(&self) -> bool {
+        !self.0.frozen.load(Ordering::Relaxed) && self.get().dtype().is_float()
+    }
+    /// Moves the value to `device`. Every holder of this parameter sees the move.
+    pub fn to_device(&self, device: &Device) {
+        self.change(|cur| cur.detach().to_device(device));
     }
     /// Changes the type, for example to quantize the weight of a [`Linear`] or [`Embedding`].
     pub fn convert(&self, dtype: DType) {
-        let mut cur = self.0.write().unwrap();
-        *cur = trainable(&cur.detach().to_dtype(dtype));
+        self.change(|cur| cur.detach().to_dtype(dtype));
     }
     /// Quantizes with an importance matrix: see [`Tensor::quantize`].
     pub fn quantize(&self, dtype: DType, importance: Option<&[f32]>) {
-        let mut cur = self.0.write().unwrap();
+        let mut cur = self.0.value.write().unwrap();
         *cur = cur.detach().quantize(dtype, importance);
     }
     /// Whether both are the same parameter, not merely equal values.
@@ -64,20 +130,6 @@ fn trainable(t: &Tensor) -> Tensor {
     } else {
         t.detach()
     }
-}
-
-pub trait Module {
-    fn forward(&self, x: &Tensor) -> Tensor;
-    /// Parameters with dotted names.
-    fn params(&self) -> Vec<(String, Param)>;
-}
-
-/// Prefixes the parameter names of a submodule.
-pub fn scoped(name: impl std::fmt::Display, m: &dyn Module) -> Vec<(String, Param)> {
-    m.params()
-        .into_iter()
-        .map(|(n, p)| (format!("{name}.{n}"), p))
-        .collect()
 }
 
 fn init(shape: &[usize], fan_in: usize, rng: &mut Rng, device: &Device) -> Param {
@@ -126,6 +178,9 @@ impl Module for Linear {
         }
         params
     }
+    fn lora_slot(&mut self) -> Option<&mut dyn LoraTarget> {
+        Some(self)
+    }
 }
 
 pub struct Conv2d {
@@ -133,6 +188,8 @@ pub struct Conv2d {
     pub bias: Option<Param>,
     pub stride: usize,
     pub padding: usize,
+    /// With an adapter, `weight` and `bias` are frozen: see [`Conv2d::add_lora`].
+    pub lora: Option<Lora>,
 }
 
 impl Conv2d {
@@ -151,27 +208,35 @@ impl Conv2d {
             bias: bias.then(|| init(&[output], fan_in, rng, device)),
             stride: 1,
             padding: 0,
+            lora: None,
         }
     }
 }
 
 impl Module for Conv2d {
     fn forward(&self, x: &Tensor) -> Tensor {
-        let y = x.conv2d(&self.weight.get(), self.stride, self.padding);
+        let w = adapted(&self.weight, self.lora.as_ref());
+        let y = x.conv2d(&w, self.stride, self.padding);
         self.bias.as_ref().map_or(y.clone(), |b| {
             let b = b.get();
+            let b = if self.lora.is_some() { b.detach() } else { b };
             &y + &b.reshape(&[b.len(), 1, 1])
         })
     }
     fn params(&self) -> Vec<(String, Param)> {
-        weight_bias(&self.weight, &self.bias)
+        let mut params = weight_bias(&self.weight, &self.bias);
+        params.extend(self.lora.iter().flat_map(Lora::params));
+        params
+    }
+    fn lora_slot(&mut self) -> Option<&mut dyn LoraTarget> {
+        Some(self)
     }
 }
 
 /// Normalizes the last axis.
 pub struct LayerNorm {
     pub weight: Param,
-    pub bias: Param,
+    pub bias: Option<Param>,
     pub eps: f32,
 }
 
@@ -179,8 +244,15 @@ impl LayerNorm {
     pub fn new(size: usize, device: &Device) -> LayerNorm {
         LayerNorm {
             weight: Param::new(&Tensor::ones(&[size], device)),
-            bias: Param::new(&Tensor::zeros(&[size], device)),
+            bias: Some(Param::new(&Tensor::zeros(&[size], device))),
             eps: 1e-5,
+        }
+    }
+    /// A scale alone, as PyTorch's `bias=False`.
+    pub fn without_bias(size: usize, device: &Device) -> LayerNorm {
+        LayerNorm {
+            bias: None,
+            ..LayerNorm::new(size, device)
         }
     }
 }
@@ -193,37 +265,69 @@ impl Module for LayerNorm {
         }
         let x = x - &x.mean_axis(-1);
         let std = (x.square().mean_axis(-1) + self.eps).sqrt();
-        &(&(&x / &std) * &self.weight.get()) + &self.bias.get()
+        let y = &(&x / &std) * &self.weight.get();
+        match &self.bias {
+            Some(b) => &y + &b.get(),
+            None => y,
+        }
     }
     fn params(&self) -> Vec<(String, Param)> {
-        vec![
-            ("weight".into(), self.weight.clone()),
-            ("bias".into(), self.bias.clone()),
-        ]
+        weight_bias(&self.weight, &self.bias)
     }
 }
 
 pub struct Embedding {
     pub weight: Param,
+    /// With an adapter, `weight` is frozen: see [`Embedding::add_lora`].
+    pub lora: Option<Lora>,
 }
 
 impl Embedding {
     pub fn new(count: usize, size: usize, rng: &mut Rng, device: &Device) -> Embedding {
         Embedding {
             weight: Param::new(&(Tensor::randn(&[count, size], rng, device) * 0.02)),
+            lora: None,
         }
     }
     /// `[idx.len(), size]`.
     pub fn forward(&self, idx: &[u32]) -> Tensor {
-        self.weight.get().select(idx)
+        let w = self.weight.get();
+        let Some(l) = &self.lora else {
+            return w.select(idx);
+        };
+        let a = l.a.get().transpose(0, 1).select(idx);
+        &w.detach().select(idx) + &(a.matmul_t(&l.b.get()) * l.scale)
     }
     /// `[..idx.shape(), size]` for an integer tensor of any shape, which stays on the device: see
     /// [`Tensor::take_axis`].
     pub fn lookup(&self, idx: &Tensor) -> Tensor {
-        self.weight.get().take_axis(0, idx)
+        let w = self.weight.get();
+        let Some(l) = &self.lora else {
+            return w.take_axis(0, idx);
+        };
+        let a = l.a.get().transpose(0, 1).take_axis(0, idx);
+        &w.detach().take_axis(0, idx) + &(a.matmul_t(&l.b.get()) * l.scale)
     }
     pub fn params(&self) -> Vec<(String, Param)> {
-        vec![("weight".into(), self.weight.clone())]
+        let mut params = vec![("weight".to_string(), self.weight.clone())];
+        if let Some(l) = &self.lora {
+            params.push(("lora_embedding_A".into(), l.a.clone()));
+            params.push(("lora_embedding_B".into(), l.b.clone()));
+        }
+        params
+    }
+}
+
+impl Module for Embedding {
+    /// [`Embedding::lookup`].
+    fn forward(&self, x: &Tensor) -> Tensor {
+        self.lookup(x)
+    }
+    fn params(&self) -> Vec<(String, Param)> {
+        Embedding::params(self)
+    }
+    fn lora_slot(&mut self) -> Option<&mut dyn LoraTarget> {
+        Some(self)
     }
 }
 
@@ -292,9 +396,7 @@ impl Module for SelfAttention {
         self.out
             .forward(&y.permute(&[0, 2, 1, 3]).reshape(&[b, t, size]))
     }
-    fn params(&self) -> Vec<(String, Param)> {
-        [scoped("qkv", &self.qkv), scoped("out", &self.out)].concat()
-    }
+    crate::submodules!(qkv, out);
 }
 
 /// Pre-norm transformer block with a 4x GELU feed-forward.
@@ -331,14 +433,5 @@ impl Module for TransformerBlock {
             .fc2
             .forward(&self.fc1.forward(&self.norm2.forward(&x)).gelu())
     }
-    fn params(&self) -> Vec<(String, Param)> {
-        [
-            scoped("norm1", &self.norm1),
-            scoped("attn", &self.attn),
-            scoped("norm2", &self.norm2),
-            scoped("fc1", &self.fc1),
-            scoped("fc2", &self.fc2),
-        ]
-        .concat()
-    }
+    crate::submodules!(norm1, attn, norm2, fc1, fc2);
 }

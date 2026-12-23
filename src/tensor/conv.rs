@@ -38,6 +38,24 @@ impl ConvOptions {
         self.dilation = d.to_vec();
         self
     }
+    /// "Same" padding for inputs of spatial `size` and kernels of `kernel`: every axis of the
+    /// output is `ceil(size / stride)` long, with the odd cell of padding at the end. Set the
+    /// stride and dilation first.
+    pub fn same(mut self, size: &[usize], kernel: &[usize]) -> Self {
+        let r = size.len();
+        assert_eq!(kernel.len(), r, "kernel of {kernel:?} for an input of {size:?}");
+        let stride = per_axis(&self.stride, r, 1, "stride");
+        let dilation = per_axis(&self.dilation, r, 1, "dilation");
+        self.padding = (0..r)
+            .map(|d| {
+                let span = dilation[d] * (kernel[d] - 1) + 1;
+                let out = size[d].div_ceil(stride[d]);
+                let total = (out.saturating_sub(1) * stride[d] + span).saturating_sub(size[d]);
+                (total / 2, total - total / 2)
+            })
+            .collect();
+        self
+    }
     pub fn groups(mut self, g: usize) -> Self {
         self.groups = g;
         self

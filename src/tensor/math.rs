@@ -94,9 +94,10 @@ impl Tensor {
     pub fn gelu_erf(&self) -> Tensor {
         &(self * 0.5) * &self.mul_f64(-FRAC_1_SQRT_2).erfc()
     }
-    /// `ln(1 + e^x)`, without overflowing for large `x`.
+    /// `ln(1 + e^x)`, without overflowing for large `x`: [`Tensor::softplus_with`] with a
+    /// threshold past which the two are the same number.
     pub fn softplus(&self) -> Tensor {
-        &self.relu() + &(self.abs().neg().exp() + 1.0).ln()
+        self.softplus_with(1.0, 709.0)
     }
     pub fn leaky_relu(&self, slope: f32) -> Tensor {
         &self.relu() - &(&self.neg().relu() * slope)

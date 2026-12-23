@@ -3,6 +3,8 @@ use crate::backend::cpu::wide;
 use crate::{DType, Device, Rng, quant};
 
 // Operations by topic, in files of their own.
+#[path = "tensor/activation.rs"]
+mod activation;
 #[path = "tensor/conv.rs"]
 mod conv;
 #[path = "tensor/create.rs"]
@@ -15,6 +17,8 @@ mod einsum;
 mod gather;
 #[path = "tensor/index.rs"]
 mod index;
+#[path = "tensor/layers.rs"]
+mod layers;
 #[path = "tensor/logic.rs"]
 mod logic;
 #[path = "tensor/loss.rs"]

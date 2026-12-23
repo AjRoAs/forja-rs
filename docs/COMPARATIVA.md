@@ -46,7 +46,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Grupos de parámetros | ✅ `Groups` y `ParamGroup`: otro optimizador, tasa o decaimiento por grupo, elegido por nombre, patrón o submódulo | ✅ | ✅ |
 | Precisión mixta | 🟡 copia maestra en `f32`, estado del optimizador en `bf16`/`f16` y escalado dinámico de la pérdida (`LossScaler`); sin *autocast* (el tipo de cada capa lo fija el modelo) y sin estado cuantizado | ✅ AMP | 🟡 copia maestra y estado en otro tipo, también cuantizado; sin escalado de la pérdida |
 | Recalcular activaciones (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
-| LoRA | ✅ en `Linear`, también sobre pesos cuantizados (QLoRA) | ✅ con PEFT | ✅ LoRA y QLoRA, a todo el modelo o por grupos de parámetros |
+| LoRA | ✅ en `Linear`, `Conv`, `Conv2d` y `Embedding`, también sobre pesos cuantizados (QLoRA), capa a capa o por grupos de nombres | ✅ con PEFT | ✅ LoRA y QLoRA, a todo el modelo o por grupos de parámetros |
 | Importar ONNX | ✅ modelos enteros en cualquier dispositivo, con subgrafos, secuencias y funciones del archivo; todos los operadores que importa Burn. Sin cadenas de texto; el importador pasa los tipos de 64 bits a 32, también en CPU, y el modelo importado no se entrena | ❌ solo exporta | ✅ generando código Rust; el modelo se puede entrenar |
 | safetensors | ✅ | ✅ con su librería | ✅ |
 | GGUF | ✅ lee y escribe | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |
@@ -67,14 +67,17 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | | forja | PyTorch | Burn |
 |---|---|---|---|
 | Lineal, embedding, dropout | ✅ | ✅ | ✅ |
+| Activaciones | ✅ todas las de Burn, con los valores y gradientes de PyTorch también en los bordes | ✅ | ✅ |
+| Inicializadores | ✅ constante, uniforme, normal, normal truncada, Kaiming, Xavier y ortogonal, aplicados a la capa ya creada | ✅ | ✅ sin normal truncada; también al construir |
+| Módulos | ✅ recorrer capas, resumen, congelar, mover de dispositivo, modo de entrenamiento, reparametrizar y configuración en JSON; sin `derive`, con la macro `submodules!` | ✅ | ✅ con `derive` |
 | Convolución | ✅ 1D, 2D, 3D, traspuesta y deformable, con grupos y dilatación | ✅ | ✅ |
-| Pooling | ✅ máximo (con índices), medio y Lp, de 1D a 3D; `MaxUnpool` y `RoiAlign` | ✅ | ✅ |
-| Normalización | ✅ Layer, Batch, Group, Instance, RMS y Lp | ✅ | ✅ |
+| Pooling | ✅ máximo (con índices), medio, adaptativo y Lp, de 1D a 3D; `MaxUnpool` y `RoiAlign` | ✅ | ✅ |
+| Normalización | ✅ Layer (con o sin sesgo), Batch, Group, Instance, RMS, Lp y respuesta local | ✅ | ✅ |
 | Interpolación | ✅ vecino, lineal, cúbica y Lanczos, con antialias; `grid_sample` y `affine_grid` | ✅ | 🟡 sin antialias |
 | Índices, orden y máscaras | ✅ `gather`, `scatter`, `topk`, `sort`, `median`, `where`, `unique`, `nonzero`, `gather_nd`, `mask_select`, cortes con paso (`s![1..3, ..;2]`). Los índices no salen del dispositivo; `unique` y las máscaras leen en la CPU cuántos elementos hay | ✅ | 🟡 sin `unique` |
 | Matemáticas | ✅ trigonométricas, hiperbólicas y sus inversas, `fmod`, `remainder`, operaciones de bits y potencias enteras exactas, `cummax`, `var`, `cov` | ✅ | ✅ |
-| Atención y transformer | ✅ atención con GQA, máscaras, RoPE y caché KV; en una pasada sin máscara explícita ni gradientes | ✅ | ✅ |
-| Recurrentes | ✅ LSTM (también con mirillas), GRU y RNN | ✅ | ✅ |
+| Atención y transformer | ✅ atención propia, cruzada y con GQA; máscaras, `softcap`, ventana deslizante, RoPE, caché KV y cachés por lotes y páginas; encoder y decoder, también paso a paso; en una pasada solo sin máscara ni gradientes | ✅ | ✅ |
+| Recurrentes | ✅ LSTM (también con mirillas), GRU y RNN, de varias capas y bidireccionales, con estado inicial, recorte y otras activaciones | ✅ | ✅ |
 | FFT y ventanas | ✅ DFT, rfft, irfft, STFT, Hann, Hamming, Blackman; sin STFT inversa, y de coste `O(n²)` | ✅ | ✅ con STFT inversa |
 | Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |
 | Funciones de pérdida | ✅ las 18 de Burn (`forja::loss`), con CTC y RNN-T; de PyTorch faltan `multilabel_margin_loss`, `multilabel_soft_margin_loss`, `triplet_margin_with_distance_loss` y `AdaptiveLogSoftmaxWithLoss` | más de 20; RNN-T, con torchaudio | 18 |

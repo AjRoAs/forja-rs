@@ -125,8 +125,8 @@ equiv: affine_grid_2d | `Tensor::affine_grid`, también en 3D
 igual: elu glu hard_sigmoid hard_swish leaky_relu log_softmax mish relu sigmoid silu softmax tanh
 equiv: gelu gelu_approximate | `Tensor::gelu_erf` y `Tensor::gelu`: los nombres están al revés que en Burn
 equiv: relu6 hardtanh | `Tensor::clamp`
-medias capas: softplus softplus_with_threshold DEFAULT_SOFTPLUS_THRESHOLD | `Tensor::softplus`; faltan `beta` y el umbral
-falta capas: celu hard_shrink log_sigmoid prelu quiet_softmax selu shrink soft_shrink softmin softsign tanhshrink threshold thresholded_relu | el importador de ONNX compone varias
+equiv: softplus softplus_with_threshold DEFAULT_SOFTPLUS_THRESHOLD | `Tensor::softplus` y `Tensor::softplus_with` (beta y umbral; el umbral se pasa como argumento, 20 en Burn)
+equiv: celu hard_shrink log_sigmoid prelu quiet_softmax selu shrink soft_shrink softmin softsign tanhshrink threshold thresholded_relu | métodos de `Tensor` del mismo nombre (`Tensor::celu`, `Tensor::prelu`, `Tensor::shrink`, `Tensor::quiet_softmax`...)
 
 equiv: conv1d conv2d conv3d | `Tensor::conv`, `Tensor::conv2d`
 equiv: conv_transpose1d conv_transpose2d conv_transpose3d | `Tensor::conv_transpose`
@@ -140,9 +140,9 @@ equiv: linear | `Tensor::matmul_t`
 equiv: layer_norm | `Tensor::normalize`
 equiv: batch_norm batch_norm_train BatchNormTrainOutput | `nn::BatchNorm`
 equiv: interpolate interpolate3d | `Tensor::resize`, un eje por llamada, con más modos de coordenadas y antialias
-medias capas: attention attention_fallback | `nn::attention` con GQA, máscara, causal y escala; faltan `softcap`, ventana deslizante y causal alineada arriba a la izquierda. Sin máscara explícita ni gradientes va en una pasada (`Backend::attention`)
-falta capas: AttentionCache | caché por lotes con longitudes distintas en cada fila, y por páginas; `nn::KvCache` tiene una sola longitud
-falta capas: adaptive_avg_pool1d adaptive_avg_pool2d adaptive_avg_pool3d | pooling a un tamaño de salida
+equiv: attention attention_fallback | `nn::attention` y `nn::attention_with` (`AttentionOptions`: `softcap`, `window`, `CausalAlignment`)
+equiv: AttentionCache | `nn::BatchCache` y `nn::attention_cached`: longitudes por fila y páginas; las longitudes se dan en el host
+equiv: adaptive_avg_pool1d adaptive_avg_pool2d adaptive_avg_pool3d | `Tensor::adaptive_avg_pool`, un solo método para 1, 2 y 3 ejes
 no: *_backward | gradientes que forja calcula dentro de `Tensor::backward`
 no: *_output_size | cálculo de formas; en forja lo hacen `ConvOptions` y `PoolOptions` por dentro
 equiv: cross_entropy_with_logits | `CrossEntropy::forward_soft`
@@ -193,7 +193,7 @@ no: Element* ToElement Scalar | conversión genérica de números; forja usa `f3
 no: ParamId | los parámetros se identifican por su nombre
 no: TensorContainer | contenedor interno de gradientes; `Grads`
 equiv: download_file_as_bytes | `download::download` de forja-data: a un fichero, con barra de progreso en un terminal y SHA-256
-medias capas: AttentionModuleOptions CausalAlignment | `nn::attention` admite `causal` y `scale`; faltan `softcap`, `sliding_window` y la alineación `TopLeft`
+equiv: AttentionModuleOptions CausalAlignment | `nn::AttentionOptions` y `nn::CausalAlignment`
 equiv: AvgPoolOptions MaxPoolOptions | `PoolOptions`
 equiv: ConvOptions ConvTransposeOptions DeformConvOptions PaddedConvOptions | `ConvOptions`, con relleno distinto a cada lado
 equiv: UnfoldOptions | los argumentos de `Tensor::unfold`
@@ -216,24 +216,24 @@ equiv: Module | `nn::Module`: se implementa a mano con `forward` y `params`, sin
 equiv: Module::{visit,map} | `Module::params` y `Param::set`
 equiv: Module::{into_record,load_record,try_load_record,save_file,load_file,try_load_file} | `io::save_params`, `io::load_params`
 equiv: Module::{into_record_group} | `io::Remap::include` sobre `Module::params`, y `io::Remap::apply` antes de guardar
-falta capas: Module::{to_device,fork,devices,collect_devices,num_params} | hoy se crea el modelo en cada dispositivo y se copian los pesos
-falta capas: Module::{freeze,unfreeze,freeze_group,unfreeze_group,set_require_grad,set_require_grad_group,no_grad} | hoy se entrena un subconjunto de `params`, pero los demás siguen calculando su gradiente
-medias capas: Module::{train,valid} | `BatchNorm::training` capa a capa; falta cambiar todo el modelo de una vez
+equiv: Module::{to_device,fork,devices,collect_devices,num_params} | métodos `to_device`, `devices` y `num_params` de `ModuleExt`; fork es crear otro modelo en el dispositivo y `copy_params_from`
+equiv: Module::{freeze,unfreeze,freeze_group,unfreeze_group,set_require_grad,set_require_grad_group,no_grad} | `ModuleExt` (`freeze`, `unfreeze`, `set_require_grad_group`...): el parámetro congelado no recibe gradiente
+equiv: Module::{train,valid} | métodos `train` y `eval` de `ModuleExt`, para todas las capas a la vez
 medias cuant: Module::{quantize_weights,quantize_weights_group} | `Param::quantize` y `Param::convert`, parámetro a parámetro; falta aplicarlo al modelo entero, eligiendo por nombre
-medias capas: Module::{apply_lora,apply_qlora} | `Linear::add_lora`, capa a capa y también sobre pesos cuantizados; falta aplicarlo por grupo de nombres, y en `Embedding` y convoluciones
-falta capas: Module::{apply_reparameterization} | sustituir un peso por una función de otros
+equiv: Module::{apply_lora,apply_qlora} | `nn::apply_lora` con `LoraConfig` (grupo de nombres y `quantize`) en `Linear`, `Conv`, `Conv2d` y `Embedding`
+equiv: Module::{apply_reparameterization} | `nn::Reparameterized`, que envuelve el modelo
 no: Module::{materialize} | los parámetros de forja se crean al construir la capa, no al usarlos
-medias capas: Lora QLora LoraAdapter | `nn::Lora`; faltan tipo propio, desviación inicial y elegir capas por nombre
-falta capas: Reparameterization Reparameterizer | sustituir un peso por una función de otros
-falta capas: ModuleDisplay ModuleDisplayDefault Content Attribute DisplaySettings extract_type_name | imprimir la estructura y el número de parámetros
-falta capas: ModuleMapper ModuleVisitor | `Module::params` recorre los parámetros; falta recorrer también las capas y sus tipos, útil para cuantizar o congelar por clase de capa
-falta capas: Config ConfigError config_to_json | guardar y leer la configuración de un modelo en JSON. Decidir junto con el `derive` de módulos
+equiv: Lora QLora LoraAdapter | `nn::Lora`, `nn::LoraConfig` (rango, `std`, grupo de nombres, `quantize`) y `nn::LoraTarget`
+equiv: Reparameterization Reparameterizer | `nn::Reparameterization` y `nn::Reparameterized`
+equiv: ModuleDisplay ModuleDisplayDefault Content Attribute DisplaySettings extract_type_name | `ModuleExt::summary`, `Module::kind` y `Module::settings`
+equiv: ModuleMapper ModuleVisitor | `ModuleExt::visit` recorre las capas con su ruta y clase; para cambiar parámetros, `Module::params` con `Param::set` o `Param::convert`
+equiv: Config ConfigError config_to_json | la macro `config!` (JSON con `to_json`, `from_json`, `save` y `load`); los errores son `Error::Format`
 equiv: Param | `nn::Param`
 equiv: Param::{from_tensor,from_data,from_bool,initialized,val,base,into_value,consume} | `Param::new`, `Param::get`
 equiv: Param::{map,with_value} | `Param::set`
-falta capas: Param::{set_require_grad} | congelar un parámetro
+equiv: Param::{set_require_grad} | `Param::set_require_grad`
 equiv: Param::{adapter} | `Linear::lora`
-falta capas: Param::{reparameterization} | sustituir un peso por una función de otros
+equiv: Param::{reparameterization} | `nn::Reparameterized`
 no: Param::{uninitialized,is_initialized,lazy_device,lazy_dtype,lazy_shape,init_mapper} | inicialización diferida: en forja los parámetros existen desde el principio
 no: Param::{id,from_mapped_value} | se identifican por nombre
 equiv: Param::{load_mapper,save_mapper,transform_for_load,transform_for_save} ParamMapper | `io::Remap::map` al cargar (`io::Remap::load`) y antes de guardar (`io::Remap::apply`); no va unido al parámetro
@@ -262,15 +262,14 @@ no: ExtensionType Wgpu Cuda cuda Devices empty serde | nombres que Burn reexport
 equiv: Relu Sigmoid Tanh SiLU Mish HardSwish GLU Elu EluConfig LeakyRelu LeakyReluConfig HardSigmoid HardSigmoidConfig | el método de `Tensor` del mismo nombre; no hay una capa para cada activación
 equiv: Gelu | `Tensor::gelu_erf` y, aproximada, `Tensor::gelu`
 equiv: Relu6 Hardtanh HardtanhConfig | `Tensor::clamp`
-medias capas: Softplus SoftplusConfig | `Tensor::softplus`; faltan `beta` y el umbral
-falta capas: Celu CeluConfig HardShrink HardShrinkConfig LogSigmoid PRelu PReluConfig RRelu RReluConfig Selu Shrink ShrinkConfig SoftShrink SoftShrinkConfig Softsign Tanhshrink Threshold ThresholdConfig ThresholdedRelu ThresholdedReluConfig |
-    activaciones; el importador de ONNX compone varias
-falta capas: SwiGlu SwiGluConfig | capa con sus dos `Linear`
-falta capas: Activation ActivationConfig Normalization NormalizationConfig | elegir la activación o la normalización de un modelo por configuración
+equiv: Softplus SoftplusConfig | `Activation::Softplus`
+equiv: Celu CeluConfig HardShrink HardShrinkConfig LogSigmoid PRelu PReluConfig RRelu RReluConfig Selu Shrink ShrinkConfig SoftShrink SoftShrinkConfig Softsign Tanhshrink Threshold ThresholdConfig ThresholdedRelu ThresholdedReluConfig | variantes de `nn::Activation`; con pesos o azar, `nn::PRelu` y `nn::RRelu`
+equiv: SwiGlu SwiGluConfig | `nn::SwiGlu`
+equiv: Activation ActivationConfig Normalization NormalizationConfig | `nn::Activation`, `nn::Normalization` y `nn::NormKind`, legibles desde `config!`
 
-falta capas: Initializer | los constructores usan siempre la inicialización uniforme de PyTorch
+equiv: Initializer | `nn::Init`: las mismas distribuciones y además normal truncada
 equiv: Initializer::{Constant,Normal,Ones,Uniform,Zeros} | `Param::new` con `Tensor::full`, `Tensor::randn`, `Tensor::ones`, `Tensor::uniform` o `Tensor::zeros`
-falta capas: *Config::{initializer,with_initializer} | elegir la inicialización al crear la capa
+equiv: *Config::{initializer,with_initializer} | se aplica a la capa ya creada con `Init::apply` o `Init::apply_to`; sin eso, la inicialización de PyTorch
 
 equiv: Reduction | `loss::Reduction`; Auto es la media, salvo en `kl_div`, donde es `Reduction::BatchMean`. La media por ejes, con `Tensor::mean_axes` sobre `Reduction::None`
 equiv: CrossEntropyLoss CrossEntropyLossConfig | `loss::CrossEntropy`: suavizado, pesos y clases ignoradas (pad_tokens e ignore_index van juntas en `ignore`), también en imágenes; de probabilidades en vez de logits, `CrossEntropy::nll` de su logaritmo
@@ -291,51 +290,51 @@ equiv: SoftMarginLoss | `loss::soft_margin`
 equiv: TripletMarginLoss TripletMarginLossConfig | `loss::triplet_margin`; suma 1e-6 a las diferencias, como PyTorch, y Burn no
 equiv: CosineEmbeddingLoss CosineEmbeddingLossConfig | `loss::cosine_embedding`
 
-medias capas: MultiHeadAttention MultiHeadAttentionConfig MhaInput MhaOutput | `nn::SelfAttention` y `nn::attention`; faltan atención cruzada, máscara de relleno, dropout, sesgos opcionales y devolver los pesos
-falta capas: CrossAttention CrossAttentionConfig CrossAttentionCache | capa de atención cruzada
-medias capas: MhaCache | `nn::KvCache`; falta la de atención cruzada, que se calcula una vez
+equiv: MultiHeadAttention MultiHeadAttentionConfig MhaInput MhaOutput | `nn::MultiHeadAttention` y `nn::Masks`; en las máscaras de forja true es visible, al revés que en Burn
+equiv: CrossAttention CrossAttentionConfig CrossAttentionCache | `nn::MultiHeadAttention::with_sizes`, `MultiHeadAttention::cross` y `nn::CrossCache`
+equiv: MhaCache | `nn::KvCache` (propia) y `nn::CrossCache` (cruzada)
 equiv: TensorCache | `nn::KvCache`
-falta capas: GeneratePaddingMask SeqLengthOption generate_autoregressive_mask generate_padding_mask | máscaras a partir de longitudes; la causal ya la aplica `attention`
-falta capas: PositionalEncoding PositionalEncodingConfig generate_sinusoids | posiciones sinusoidales
+equiv: GeneratePaddingMask SeqLengthOption generate_autoregressive_mask generate_padding_mask | `nn::padding_mask`, `nn::SeqLength` y `nn::autoregressive_mask`; true es visible
+equiv: PositionalEncoding PositionalEncodingConfig generate_sinusoids | `nn::PositionalEncoding` y `nn::sinusoids`
 equiv: RotaryEncoding RotaryEncodingConfig | `nn::Rope`, con las posiciones como argumento en vez de una tabla de tamaño fijo
-medias capas: TransformerEncoder TransformerEncoderConfig TransformerEncoderLayer TransformerEncoderInput PositionWiseFeedForward PositionWiseFeedForwardConfig | `nn::TransformerBlock`: norma antes, GELU y 4 veces el ancho; faltan norma después, otra activación o ancho, dropout y máscaras
-falta capas: TransformerEncoder*AutoregressiveCache | generar con el bloque paso a paso
-falta capas: TransformerDecoder* | decodificador con atención cruzada
+equiv: TransformerEncoder TransformerEncoderConfig TransformerEncoderLayer TransformerEncoderInput PositionWiseFeedForward PositionWiseFeedForwardConfig | `nn::TransformerEncoder`, `nn::TransformerEncoderLayer`, `nn::FeedForward` y `nn::TransformerConfig`
+equiv: TransformerEncoder*AutoregressiveCache | `TransformerEncoder::cache` (un `KvCache` por capa) y `TransformerEncoder::step`
+equiv: TransformerDecoder* | `nn::TransformerDecoder`, `nn::TransformerDecoderLayer`, `nn::DecoderCache` y `TransformerDecoder::step`
 
 equiv: Conv1d Conv1dConfig Conv2d Conv2dConfig Conv3d Conv3dConfig | `nn::Conv`, `nn::Conv2d`
 equiv: ConvTranspose1d ConvTranspose1dConfig ConvTranspose2d ConvTranspose2dConfig ConvTranspose3d ConvTranspose3dConfig | `nn::ConvTranspose`
-medias capas: DeformConv2d DeformConv2dConfig | `Tensor::deform_conv`; falta la capa
-medias capas: PaddingConfig1d PaddingConfig2d PaddingConfig3d | `ConvOptions::padding`, distinto a cada lado; falta `Same`
+equiv: DeformConv2d DeformConv2dConfig | `nn::DeformConv2d`
+equiv: PaddingConfig1d PaddingConfig2d PaddingConfig3d | `ConvOptions::padding`; Same con `ConvOptions::same` y Valid sin relleno
 equiv: PaddingConfig1d::{Explicit,Valid} PaddingConfig2d::{Explicit,Valid} PaddingConfig3d::{Explicit,Valid} | `ConvOptions::padding`
 equiv: AvgPool1d AvgPool1dConfig AvgPool2d AvgPool2dConfig AvgPool3d AvgPool3dConfig | `Tensor::avg_pool` con `PoolOptions`
 equiv: MaxPool1d MaxPool1dConfig MaxPool2d MaxPool2dConfig MaxPool3d MaxPool3dConfig | `Tensor::max_pool` con `PoolOptions`
-falta capas: LpPool1d LpPool1dConfig LpPool2d LpPool2dConfig | el importador de ONNX lo compone con `avg_pool`
-falta capas: AdaptiveAvgPool1d AdaptiveAvgPool1dConfig AdaptiveAvgPool2d AdaptiveAvgPool2dConfig AdaptiveAvgPool3d AdaptiveAvgPool3dConfig | pooling a un tamaño de salida
+equiv: LpPool1d LpPool1dConfig LpPool2d LpPool2dConfig | `nn::LpPool` y `Tensor::lp_pool`
+equiv: AdaptiveAvgPool1d AdaptiveAvgPool1dConfig AdaptiveAvgPool2d AdaptiveAvgPool2dConfig AdaptiveAvgPool3d AdaptiveAvgPool3dConfig | `nn::AdaptiveAvgPool`
 equiv: Fold4d Fold4dConfig Unfold4d Unfold4dConfig | `Tensor::fold`, `Tensor::unfold`
 equiv: Interpolate1d Interpolate1dConfig Interpolate2d Interpolate2dConfig Interpolate3d Interpolate3dConfig | `Tensor::resize`, un eje por llamada
 equiv: InterpolateMode | `Interpolation`; el Lanczos de Burn es `Interpolation::Lanczos` con `exclude_outside`
 equiv: InterpolateMode::{Cubic,Linear,Nearest,NearestExact} | `Interpolation::Cubic`, `Interpolation::Linear`, `Interpolation::Nearest`
-falta capas: PixelShuffle PixelShuffleConfig PixelUnshuffle PixelUnshuffleConfig | el importador de ONNX lo compone (`DepthToSpace`)
-falta capas: CosineSimilarity CosineSimilarityConfig PairwiseDistance PairwiseDistanceConfig | distancias entre vectores
+equiv: PixelShuffle PixelShuffleConfig PixelUnshuffle PixelUnshuffleConfig | `nn::PixelShuffle`, `nn::PixelUnshuffle` y los métodos de `Tensor`
+equiv: CosineSimilarity CosineSimilarityConfig PairwiseDistance PairwiseDistanceConfig | `nn::CosineSimilarity` y `nn::PairwiseDistance`
 
 igual: Linear LinearConfig | `nn::Linear`
 no: LinearConfig::{layout,with_layout} LinearLayout SwiGluConfig::{layout,with_layout} | forja guarda siempre `[salida, entrada]`, como PyTorch
 equiv: Embedding EmbeddingConfig | `nn::Embedding`: `lookup` con un tensor de índices, `forward` con índices del host
 equiv: Dropout DropoutConfig | `nn::dropout`, con un `Rng` explícito
-falta capas: GaussianNoise GaussianNoiseConfig | ruido al entrenar
+equiv: GaussianNoise GaussianNoiseConfig | `nn::GaussianNoise`
 no: Identity | con `struct` normales basta no llamar a la capa
 igual: BatchNorm BatchNormConfig | `nn::BatchNorm`
 igual: GroupNorm GroupNormConfig | `nn::GroupNorm`; sin parámetros, `nn::group_norm`
 equiv: InstanceNorm InstanceNormConfig | `nn::GroupNorm` con un grupo por canal
 igual: LayerNorm LayerNormConfig | `nn::LayerNorm`
-falta capas: LayerNormConfig::{bias,with_bias} | capa sin sesgo
-falta capas: LocalResponseNorm LocalResponseNormConfig | el importador de ONNX lo compone (`LRN`)
+equiv: LayerNormConfig::{bias,with_bias} | `LayerNorm::without_bias`
+equiv: LocalResponseNorm LocalResponseNormConfig | `nn::LocalResponseNorm`, con la ventana de PyTorch (con tamaño par difiere de Burn en un canal)
 igual: RmsNorm RmsNormConfig | `nn::RmsNorm`
 
-medias capas: Lstm LstmConfig BiLstm BiLstmConfig | `nn::Lstm`, de varias capas y bidireccional, y `nn::lstm` con estado inicial; faltan en la capa el estado inicial, recorte, activaciones propias y `input_forget`
+equiv: Lstm LstmConfig BiLstm BiLstmConfig | `nn::Lstm`: estado inicial con `run_from`, y recorte, activaciones e `input_forget` en `CellOptions`
 equiv: LstmState OptionalInitialLstmState RnnState | los tensores `h` y `c` de `nn::lstm`
-medias capas: Gru GruConfig BiGru BiGruConfig | `nn::gru`, una dirección con los pesos como argumento; faltan la capa, el recorte y otras activaciones
-medias capas: Rnn RnnConfig BiRnn BiRnnConfig | `nn::rnn`, una dirección con los pesos como argumento; faltan la capa y el recorte
+equiv: Gru GruConfig BiGru BiGruConfig | `nn::Gru`, de varias capas y bidireccional
+equiv: Rnn RnnConfig BiRnn BiRnnConfig | `nn::Rnn`, de varias capas y bidireccional
 no: GateController | pieza interna de las capas recurrentes de Burn
 
 [burn-optim] forja tiene los once optimizadores de Burn, grupos de parámetros, precisión mixta y escalado de la pérdida; `tests/optim.rs` compara cada uno con PyTorch, timm o transformers.

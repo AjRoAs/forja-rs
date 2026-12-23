@@ -59,7 +59,7 @@ fn layer_norm_layer() {
         let fx = io::from_bytes(FIXTURES, &dev).unwrap();
         let layer = forja::nn::LayerNorm {
             weight: Param::new(&fx["layer_norm.x1"]),
-            bias: Param::new(&fx["layer_norm.x2"]),
+            bias: Some(Param::new(&fx["layer_norm.x2"])),
             eps: 1e-5,
         };
         close("LayerNorm layer", &layer.forward(&fx["layer_norm.x0"]), &fx["layer_norm.y"], 1e-5);

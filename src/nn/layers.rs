@@ -1,0 +1,152 @@
+//! Pooling, shuffling, local response normalization, distances and deformable convolution as
+//! layers. The operations are methods of [`Tensor`].
+
+use super::{Module, Param, init};
+use crate::{ConvOptions, Device, PoolOptions, Rng, Tensor};
+
+/// A layer without parameters.
+macro_rules! stateless {
+    ($type:ty, |$layer:ident, $x:ident| $body:expr) => {
+        impl Module for $type {
+            fn forward(&self, $x: &Tensor) -> Tensor {
+                let $layer = self;
+                $body
+            }
+            fn params(&self) -> Vec<(String, Param)> {
+                Vec::new()
+            }
+            fn settings(&self) -> String {
+                let debug = format!("{self:?}");
+                let inner = debug.split_once(['{', '(']).map_or("", |(_, rest)| rest);
+                inner.trim_end_matches(['}', ')']).trim().to_string()
+            }
+        }
+    };
+}
+
+/// [`Tensor::adaptive_avg_pool`] to these output sizes, one per spatial axis.
+#[derive(Clone, Debug)]
+pub struct AdaptiveAvgPool(pub Vec<usize>);
+stateless!(AdaptiveAvgPool, |l, x| x.adaptive_avg_pool(&l.0));
+
+/// [`Tensor::lp_pool`].
+#[derive(Clone, Debug)]
+pub struct LpPool {
+    pub p: f32,
+    pub options: PoolOptions,
+}
+stateless!(LpPool, |l, x| x.lp_pool(l.p, &l.options));
+
+/// [`Tensor::pixel_shuffle`] by this factor.
+#[derive(Clone, Copy, Debug)]
+pub struct PixelShuffle(pub usize);
+stateless!(PixelShuffle, |l, x| x.pixel_shuffle(l.0));
+
+/// [`Tensor::pixel_unshuffle`] by this factor.
+#[derive(Clone, Copy, Debug)]
+pub struct PixelUnshuffle(pub usize);
+stateless!(PixelUnshuffle, |l, x| x.pixel_unshuffle(l.0));
+
+/// [`Tensor::local_response_norm`].
+#[derive(Clone, Copy, Debug)]
+pub struct LocalResponseNorm {
+    pub size: usize,
+    pub alpha: f32,
+    pub beta: f32,
+    pub k: f32,
+}
+
+impl LocalResponseNorm {
+    /// PyTorch's defaults: `alpha = 1e-4`, `beta = 0.75`, `k = 1`.
+    pub fn new(size: usize) -> LocalResponseNorm {
+        LocalResponseNorm {
+            size,
+            alpha: 1e-4,
+            beta: 0.75,
+            k: 1.0,
+        }
+    }
+}
+stateless!(LocalResponseNorm, |l, x| x
+    .local_response_norm(l.size, l.alpha, l.beta, l.k));
+
+/// [`Tensor::cosine_similarity`] with its settings.
+#[derive(Clone, Copy, Debug)]
+pub struct CosineSimilarity {
+    pub axis: isize,
+    pub eps: f32,
+}
+
+impl Default for CosineSimilarity {
+    fn default() -> CosineSimilarity {
+        CosineSimilarity { axis: 1, eps: 1e-8 }
+    }
+}
+
+impl CosineSimilarity {
+    pub fn forward(&self, a: &Tensor, b: &Tensor) -> Tensor {
+        a.cosine_similarity(b, self.axis, self.eps)
+    }
+}
+
+/// [`Tensor::pairwise_distance`] with its settings.
+#[derive(Clone, Copy, Debug)]
+pub struct PairwiseDistance {
+    pub p: f32,
+    pub eps: f32,
+}
+
+impl Default for PairwiseDistance {
+    fn default() -> PairwiseDistance {
+        PairwiseDistance { p: 2.0, eps: 1e-6 }
+    }
+}
+
+impl PairwiseDistance {
+    pub fn forward(&self, a: &Tensor, b: &Tensor) -> Tensor {
+        a.pairwise_distance(b, self.p, self.eps)
+    }
+}
+
+/// The weights of a [`Tensor::deform_conv`], torchvision's `DeformConv2d`. The offsets (and mask)
+/// are inputs: a model usually gets them from a convolution of its own.
+pub struct DeformConv2d {
+    pub weight: Param,
+    pub bias: Option<Param>,
+    pub options: ConvOptions,
+}
+
+impl DeformConv2d {
+    pub fn new(
+        input: usize,
+        output: usize,
+        kernel: [usize; 2],
+        groups: usize,
+        bias: bool,
+        rng: &mut Rng,
+        device: &Device,
+    ) -> DeformConv2d {
+        let fan_in = input / groups * kernel[0] * kernel[1];
+        let shape = [output, input / groups, kernel[0], kernel[1]];
+        DeformConv2d {
+            weight: init(&shape, fan_in, rng, device),
+            bias: bias.then(|| init(&[output], fan_in, rng, device)),
+            options: ConvOptions::default().groups(groups),
+        }
+    }
+
+    pub fn forward(&self, x: &Tensor, offset: &Tensor, mask: Option<&Tensor>) -> Tensor {
+        let y = x.deform_conv(&self.weight.get(), offset, mask, &self.options);
+        match &self.bias {
+            Some(b) => {
+                let b = b.get();
+                &y + &b.reshape(&[b.len(), 1, 1])
+            }
+            None => y,
+        }
+    }
+
+    pub fn params(&self) -> Vec<(String, Param)> {
+        super::weight_bias(&self.weight, &self.bias)
+    }
+}

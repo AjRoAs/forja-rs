@@ -9,6 +9,8 @@ pub struct Conv {
     pub weight: Param,
     pub bias: Option<Param>,
     pub options: ConvOptions,
+    /// With an adapter, `weight` and `bias` are frozen: see [`Conv::add_lora`].
+    pub lora: Option<Lora>,
 }
 
 impl Conv {
@@ -27,15 +29,15 @@ impl Conv {
             weight: init(&shape, fan_in, rng, device),
             bias: bias.then(|| init(&[output], fan_in, rng, device)),
             options: ConvOptions::default().groups(groups),
+            lora: None,
         }
     }
 }
 
 /// `y + b` with `b` along axis 1 of `y`.
-fn add_channels(y: Tensor, bias: &Option<Param>) -> Tensor {
+fn add_channels(y: Tensor, bias: Option<Tensor>) -> Tensor {
     match bias {
         Some(b) => {
-            let b = b.get();
             let mut shape = vec![1; y.rank()];
             shape[1] = b.len();
             &y + &b.reshape(&shape)
@@ -46,10 +48,20 @@ fn add_channels(y: Tensor, bias: &Option<Param>) -> Tensor {
 
 impl Module for Conv {
     fn forward(&self, x: &Tensor) -> Tensor {
-        add_channels(x.conv(&self.weight.get(), &self.options), &self.bias)
+        let w = adapted(&self.weight, self.lora.as_ref());
+        let y = x.conv(&w, &self.options);
+        let bias = self.bias.as_ref().map(Param::get);
+        // With an adapter the layer's own bias is frozen too.
+        let bias = bias.map(|b| if self.lora.is_some() { b.detach() } else { b });
+        add_channels(y, bias)
     }
     fn params(&self) -> Vec<(String, Param)> {
-        weight_bias(&self.weight, &self.bias)
+        let mut params = weight_bias(&self.weight, &self.bias);
+        params.extend(self.lora.iter().flat_map(Lora::params));
+        params
+    }
+    fn lora_slot(&mut self) -> Option<&mut dyn LoraTarget> {
+        Some(self)
     }
 }
 
@@ -82,7 +94,8 @@ impl ConvTranspose {
 
 impl Module for ConvTranspose {
     fn forward(&self, x: &Tensor) -> Tensor {
-        add_channels(x.conv_transpose(&self.weight.get(), &self.options), &self.bias)
+        let y = x.conv_transpose(&self.weight.get(), &self.options);
+        add_channels(y, self.bias.as_ref().map(Param::get))
     }
     fn params(&self) -> Vec<(String, Param)> {
         weight_bias(&self.weight, &self.bias)
@@ -155,6 +168,9 @@ impl Module for BatchNorm {
             ("running_var".into(), self.running_var.clone()),
         ]
     }
+    fn set_training(&mut self, training: bool) {
+        self.training = training;
+    }
 }
 
 /// Group normalization of `[n, c, ...]`: channels in `groups` groups, each normalized over its
@@ -226,7 +242,35 @@ pub fn lstm(
     bias: Option<&Tensor>,
     reverse: bool,
 ) -> (Tensor, Tensor, Tensor) {
-    lstm_cells(x, (h0, c0), w_ih, w_hh, bias, None, reverse)
+    let options = CellOptions::default();
+    lstm_cells(x, (h0, c0), (w_ih, w_hh, bias), None, &options, reverse)
+}
+
+/// What an LSTM cell may do differently from PyTorch's, as ONNX and Burn allow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellOptions {
+    /// Of the input, forget and output gates.
+    pub gate: Activation,
+    /// Of the new cell contents.
+    pub cell: Activation,
+    /// Of the cell state on its way to the output.
+    pub hidden: Activation,
+    /// Limits the cell state to `[-clip, clip]`.
+    pub clip: Option<f32>,
+    /// The forget gate is `1 - input` (its weights are not used).
+    pub input_forget: bool,
+}
+
+impl Default for CellOptions {
+    fn default() -> CellOptions {
+        CellOptions {
+            gate: Activation::Sigmoid,
+            cell: Activation::Tanh,
+            hidden: Activation::Tanh,
+            clip: None,
+            input_forget: false,
+        }
+    }
 }
 
 /// [`lstm`] with peephole connections, as ONNX `LSTM` with input `P`: `peephole` `[3 * hidden]`
@@ -241,18 +285,20 @@ pub fn lstm_peephole(
     peephole: &Tensor,
     reverse: bool,
 ) -> (Tensor, Tensor, Tensor) {
-    lstm_cells(x, (h0, c0), w_ih, w_hh, bias, Some(peephole), reverse)
+    let options = CellOptions::default();
+    let weights = (w_ih, w_hh, bias);
+    lstm_cells(x, (h0, c0), weights, Some(peephole), &options, reverse)
 }
 
-fn lstm_cells(
+pub(super) fn lstm_cells(
     x: &Tensor,
     (h0, c0): (&Tensor, &Tensor),
-    w_ih: &Tensor,
-    w_hh: &Tensor,
-    bias: Option<&Tensor>,
+    (w_ih, w_hh, bias): (&Tensor, &Tensor, Option<&Tensor>),
     peephole: Option<&Tensor>,
+    options: &CellOptions,
     reverse: bool,
 ) -> (Tensor, Tensor, Tensor) {
+    let usual = *options == CellOptions::default();
     let &[batch, time, _] = x.shape() else {
         panic!("lstm needs [batch, time, input], got {:?}", x.shape())
     };
@@ -271,7 +317,7 @@ fn lstm_cells(
     for step in 0..time {
         let t = if reverse { time - 1 - step } else { step };
         let gates = &xs.narrow(1, t, 1).reshape(&[batch, 4 * hidden]) + &h.matmul_t(w_hh);
-        if let Some((hn, cn)) = Tensor::lstm_cell(&gates, &c, peephole) {
+        if usual && let Some((hn, cn)) = Tensor::lstm_cell(&gates, &c, peephole) {
             (h, c) = (hn, cn);
             outs[t] = Some(h.reshape(&[batch, 1, hidden]));
             continue;
@@ -281,13 +327,21 @@ fn lstm_cells(
             Some((pi, pf, _)) => (&gate(0) + &(&c * pi), &gate(1) + &(&c * pf), gate(2), gate(3)),
             None => (gate(0), gate(1), gate(2), gate(3)),
         };
-        let (i, f, g) = (i.sigmoid(), f.sigmoid(), g.tanh());
-        c = &(&f * &c) + &(&i * &g);
-        let o = match &peep {
-            Some((_, _, po)) => (&o + &(&c * po)).sigmoid(),
-            None => o.sigmoid(),
+        let (i, g) = (options.gate.apply(&i), options.cell.apply(&g));
+        let f = if options.input_forget {
+            &(&i * -1.0) + 1.0
+        } else {
+            options.gate.apply(&f)
         };
-        h = &o * &c.tanh();
+        c = &(&f * &c) + &(&i * &g);
+        if let Some(limit) = options.clip {
+            c = c.clamp(-limit, limit);
+        }
+        let o = match &peep {
+            Some((_, _, po)) => options.gate.apply(&(&o + &(&c * po))),
+            None => options.gate.apply(&o),
+        };
+        h = &o * &options.hidden.apply(&c);
         outs[t] = Some(h.reshape(&[batch, 1, hidden]));
     }
     let outs: Vec<Tensor> = outs.into_iter().map(Option::unwrap).collect();
@@ -305,6 +359,22 @@ pub fn gru(
     (b_ih, b_hh): (Option<&Tensor>, Option<&Tensor>),
     reverse: bool,
     linear_before_reset: bool,
+) -> (Tensor, Tensor) {
+    let usual = (Activation::Sigmoid, Activation::Tanh, None);
+    let weights = (w_ih, w_hh);
+    let biases = (b_ih, b_hh);
+    gru_cells(x, h0, weights, biases, reverse, linear_before_reset, usual)
+}
+
+/// [`gru`] with a gate activation, a hidden one and a limit of the hidden state.
+pub(super) fn gru_cells(
+    x: &Tensor,
+    h0: &Tensor,
+    (w_ih, w_hh): (&Tensor, &Tensor),
+    (b_ih, b_hh): (Option<&Tensor>, Option<&Tensor>),
+    reverse: bool,
+    linear_before_reset: bool,
+    (gate, act, clip): (Activation, Activation, Option<f32>),
 ) -> (Tensor, Tensor) {
     let &[batch, time, _] = x.shape() else {
         panic!("gru needs [batch, time, input], got {:?}", x.shape())
@@ -326,8 +396,8 @@ pub fn gru(
         if let Some(b) = b_hh {
             hrz = &hrz + &b.narrow(0, 0, 2 * hidden);
         }
-        let r = (&part(&xt, 0) + &part(&hrz, 0)).sigmoid();
-        let z = (&part(&xt, 1) + &part(&hrz, 1)).sigmoid();
+        let r = gate.apply(&(&part(&xt, 0) + &part(&hrz, 0)));
+        let z = gate.apply(&(&part(&xt, 1) + &part(&hrz, 1)));
         let bn = b_hh.map(|b| b.narrow(0, 2 * hidden, hidden));
         let hn = if linear_before_reset {
             let hn = h.matmul_t(&w_n);
@@ -337,8 +407,11 @@ pub fn gru(
             let hn = (&r * &h).matmul_t(&w_n);
             bn.map_or(hn.clone(), |b| &hn + &b)
         };
-        let n = (&part(&xt, 2) + &hn).tanh();
+        let n = act.apply(&(&part(&xt, 2) + &hn));
         h = &(&(&z * -1.0) + 1.0) * &n + (&z * &h);
+        if let Some(limit) = clip {
+            h = h.clamp(-limit, limit);
+        }
         outs[t] = Some(h.reshape(&[batch, 1, hidden]));
     }
     let outs: Vec<Tensor> = outs.into_iter().map(Option::unwrap).collect();
@@ -373,76 +446,6 @@ pub fn rnn(
     }
     let outs: Vec<Tensor> = outs.into_iter().map(Option::unwrap).collect();
     (Tensor::cat(&outs.iter().collect::<Vec<_>>(), 1), h)
-}
-
-/// LSTM over `[batch, time, input]`, as PyTorch's `nn.LSTM` with `batch_first=True`.
-pub struct Lstm {
-    pub hidden: usize,
-    pub layers: usize,
-    pub bidirectional: bool,
-    /// Per layer and direction: `weight_ih`, `weight_hh`, `bias_ih`, `bias_hh`.
-    pub weights: Vec<[Param; 4]>,
-}
-
-impl Lstm {
-    pub fn new(input: usize, hidden: usize, layers: usize, bidirectional: bool, rng: &mut Rng, device: &Device) -> Lstm {
-        let dirs = 1 + bidirectional as usize;
-        let weights = (0..layers * dirs)
-            .map(|i| {
-                let fan = if i < dirs { input } else { hidden * dirs };
-                let u = |shape: &[usize], rng: &mut Rng| init(shape, hidden, rng, device);
-                [
-                    u(&[4 * hidden, fan], rng),
-                    u(&[4 * hidden, hidden], rng),
-                    u(&[4 * hidden], rng),
-                    u(&[4 * hidden], rng),
-                ]
-            })
-            .collect();
-        Lstm { hidden, layers, bidirectional, weights }
-    }
-
-    /// Outputs `[batch, time, dirs * hidden]` and the last `h` and `c` of every layer and
-    /// direction, `[layers * dirs, batch, hidden]`. Initial states are zeros.
-    pub fn run(&self, x: &Tensor) -> (Tensor, Tensor, Tensor) {
-        let dirs = 1 + self.bidirectional as usize;
-        let batch = x.shape()[0];
-        let zeros = Tensor::zeros(&[batch, self.hidden], x.device()).to_dtype(x.dtype());
-        let (mut x, mut hs, mut cs) = (x.clone(), Vec::new(), Vec::new());
-        for l in 0..self.layers {
-            let mut outs = Vec::new();
-            for d in 0..dirs {
-                let [w_ih, w_hh, b_ih, b_hh] = &self.weights[l * dirs + d];
-                let bias = &b_ih.get() + &b_hh.get();
-                let (y, h, c) = lstm(&x, (&zeros, &zeros), &w_ih.get(), &w_hh.get(), Some(&bias), d == 1);
-                outs.push(y);
-                hs.push(h.reshape(&[1, batch, self.hidden]));
-                cs.push(c.reshape(&[1, batch, self.hidden]));
-            }
-            let refs: Vec<&Tensor> = outs.iter().collect();
-            x = Tensor::cat(&refs, -1);
-        }
-        let cat0 = |v: &[Tensor]| Tensor::cat(&v.iter().collect::<Vec<_>>(), 0);
-        (x, cat0(&hs), cat0(&cs))
-    }
-}
-
-impl Module for Lstm {
-    fn forward(&self, x: &Tensor) -> Tensor {
-        self.run(x).0
-    }
-    fn params(&self) -> Vec<(String, Param)> {
-        let dirs = 1 + self.bidirectional as usize;
-        let names = ["weight_ih", "weight_hh", "bias_ih", "bias_hh"];
-        self.weights
-            .iter()
-            .enumerate()
-            .flat_map(|(i, w)| {
-                let suffix = format!("_l{}{}", i / dirs, if i % dirs == 1 { "_reverse" } else { "" });
-                names.iter().zip(w).map(move |(n, p)| (format!("{n}{suffix}"), p.clone()))
-            })
-            .collect()
-    }
 }
 
 /// Scaled dot-product attention of `q` `[batch, heads, tq, d]` over `k` and `v`

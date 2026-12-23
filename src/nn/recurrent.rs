@@ -1,0 +1,308 @@
+//! Recurrent layers over `[batch, time, input]`: Elman RNN, GRU and LSTM, of several layers and
+//! one or two directions, with PyTorch's parameter names. The single-direction functions are
+//! [`rnn`], [`gru`](super::gru) and [`lstm`](super::lstm).
+
+use super::more::{CellOptions, gru_cells, lstm_cells};
+use super::{Activation, Module, Param, init, rnn};
+use crate::{Device, Rng, Tensor};
+
+/// `weight_ih`, `weight_hh`, `bias_ih`, `bias_hh` per layer and direction, with `gates` blocks of
+/// `hidden` rows.
+fn weights(
+    gates: usize,
+    input: usize,
+    hidden: usize,
+    layers: usize,
+    dirs: usize,
+    rng: &mut Rng,
+    device: &Device,
+) -> Vec<[Param; 4]> {
+    (0..layers * dirs)
+        .map(|i| {
+            let fan = if i < dirs { input } else { hidden * dirs };
+            let u = |shape: &[usize], rng: &mut Rng| init(shape, hidden, rng, device);
+            [
+                u(&[gates * hidden, fan], rng),
+                u(&[gates * hidden, hidden], rng),
+                u(&[gates * hidden], rng),
+                u(&[gates * hidden], rng),
+            ]
+        })
+        .collect()
+}
+
+fn named(weights: &[[Param; 4]], dirs: usize) -> Vec<(String, Param)> {
+    let names = ["weight_ih", "weight_hh", "bias_ih", "bias_hh"];
+    weights
+        .iter()
+        .enumerate()
+        .flat_map(|(i, w)| {
+            let reverse = if i % dirs == 1 { "_reverse" } else { "" };
+            let suffix = format!("_l{}{reverse}", i / dirs);
+            names
+                .iter()
+                .zip(w)
+                .map(move |(n, p)| (format!("{n}{suffix}"), p.clone()))
+        })
+        .collect()
+}
+
+fn concat(v: &[Tensor], axis: isize) -> Tensor {
+    Tensor::cat(&v.iter().collect::<Vec<_>>(), axis)
+}
+
+/// Runs the stacked layers: `step(x, layer_and_direction, backwards)` gives the outputs and the
+/// final states of one direction of one layer. States come back as `[layers * dirs, batch, ..]`.
+fn stack<const S: usize>(
+    x: &Tensor,
+    layers: usize,
+    dirs: usize,
+    reverse: bool,
+    mut step: impl FnMut(&Tensor, usize, bool) -> (Tensor, [Tensor; S]),
+) -> (Tensor, [Tensor; S]) {
+    let mut x = x.clone();
+    let mut states: [Vec<Tensor>; S] = std::array::from_fn(|_| Vec::new());
+    for l in 0..layers {
+        let mut outs = Vec::new();
+        for d in 0..dirs {
+            let backwards = d == 1 || (dirs == 1 && reverse);
+            let (y, last) = step(&x, l * dirs + d, backwards);
+            outs.push(y);
+            for (all, s) in states.iter_mut().zip(last) {
+                all.push(s.unsqueeze(0));
+            }
+        }
+        x = concat(&outs, -1);
+    }
+    (x, states.map(|s| concat(&s, 0)))
+}
+
+/// Row `i` of an initial state `[layers * dirs, batch, hidden]`, or zeros.
+fn initial(state: Option<&Tensor>, i: usize, x: &Tensor, hidden: usize) -> Tensor {
+    let batch = x.shape()[0];
+    match state {
+        Some(s) => {
+            assert_eq!(
+                &s.shape()[1..],
+                [batch, hidden],
+                "initial state of {:?}",
+                s.shape()
+            );
+            s.index_axis(0, i as isize)
+        }
+        None => Tensor::zeros(&[batch, hidden], x.device()).to_dtype(x.dtype()),
+    }
+}
+
+/// LSTM, as PyTorch's `nn.LSTM` with `batch_first=True`.
+pub struct Lstm {
+    pub hidden: usize,
+    pub layers: usize,
+    pub bidirectional: bool,
+    /// Per layer and direction: `weight_ih`, `weight_hh`, `bias_ih`, `bias_hh`.
+    pub weights: Vec<[Param; 4]>,
+    /// Reads backwards; only for one direction.
+    pub reverse: bool,
+    /// Gate, cell and hidden activations, and clipping of the cell state.
+    pub options: CellOptions,
+}
+
+impl Lstm {
+    pub fn new(
+        input: usize,
+        hidden: usize,
+        layers: usize,
+        bidirectional: bool,
+        rng: &mut Rng,
+        device: &Device,
+    ) -> Lstm {
+        let dirs = 1 + bidirectional as usize;
+        Lstm {
+            hidden,
+            layers,
+            bidirectional,
+            weights: weights(4, input, hidden, layers, dirs, rng, device),
+            reverse: false,
+            options: CellOptions::default(),
+        }
+    }
+
+    /// Outputs `[batch, time, dirs * hidden]` and the last `h` and `c` of every layer and
+    /// direction, `[layers * dirs, batch, hidden]`. Initial states are zeros.
+    pub fn run(&self, x: &Tensor) -> (Tensor, Tensor, Tensor) {
+        self.run_from(x, None)
+    }
+
+    /// [`Lstm::run`] starting from `(h, c)`, each `[layers * dirs, batch, hidden]`.
+    pub fn run_from(
+        &self,
+        x: &Tensor,
+        state: Option<(&Tensor, &Tensor)>,
+    ) -> (Tensor, Tensor, Tensor) {
+        let dirs = 1 + self.bidirectional as usize;
+        let (y, [h, c]) = stack(x, self.layers, dirs, self.reverse, |x, i, backwards| {
+            let [w_ih, w_hh, b_ih, b_hh] = &self.weights[i];
+            let bias = &b_ih.get() + &b_hh.get();
+            let h0 = initial(state.map(|s| s.0), i, x, self.hidden);
+            let c0 = initial(state.map(|s| s.1), i, x, self.hidden);
+            let (y, h, c) = lstm_cells(
+                x,
+                (&h0, &c0),
+                (&w_ih.get(), &w_hh.get(), Some(&bias)),
+                None,
+                &self.options,
+                backwards,
+            );
+            (y, [h, c])
+        });
+        (y, h, c)
+    }
+}
+
+impl Module for Lstm {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        self.run(x).0
+    }
+    fn params(&self) -> Vec<(String, Param)> {
+        named(&self.weights, 1 + self.bidirectional as usize)
+    }
+}
+
+/// GRU, as PyTorch's `nn.GRU` with `batch_first=True`.
+pub struct Gru {
+    pub hidden: usize,
+    pub layers: usize,
+    pub bidirectional: bool,
+    pub weights: Vec<[Param; 4]>,
+    pub reverse: bool,
+    /// The reset gate scales `W_hn h + b_hn` (PyTorch), not `h` before the product.
+    pub reset_after: bool,
+    pub gate_activation: Activation,
+    pub activation: Activation,
+    /// Limits the hidden state to `[-clip, clip]`.
+    pub clip: Option<f32>,
+}
+
+impl Gru {
+    pub fn new(
+        input: usize,
+        hidden: usize,
+        layers: usize,
+        bidirectional: bool,
+        rng: &mut Rng,
+        device: &Device,
+    ) -> Gru {
+        let dirs = 1 + bidirectional as usize;
+        Gru {
+            hidden,
+            layers,
+            bidirectional,
+            weights: weights(3, input, hidden, layers, dirs, rng, device),
+            reverse: false,
+            reset_after: true,
+            gate_activation: Activation::Sigmoid,
+            activation: Activation::Tanh,
+            clip: None,
+        }
+    }
+
+    /// Outputs `[batch, time, dirs * hidden]` and the last `h`,
+    /// `[layers * dirs, batch, hidden]`, starting from `h0` of that shape or zeros.
+    pub fn run(&self, x: &Tensor, h0: Option<&Tensor>) -> (Tensor, Tensor) {
+        let dirs = 1 + self.bidirectional as usize;
+        let (y, [h]) = stack(x, self.layers, dirs, self.reverse, |x, i, backwards| {
+            let [w_ih, w_hh, b_ih, b_hh] = &self.weights[i];
+            let h0 = initial(h0, i, x, self.hidden);
+            let (y, h) = gru_cells(
+                x,
+                &h0,
+                (&w_ih.get(), &w_hh.get()),
+                (Some(&b_ih.get()), Some(&b_hh.get())),
+                backwards,
+                self.reset_after,
+                (self.gate_activation, self.activation, self.clip),
+            );
+            (y, [h])
+        });
+        (y, h)
+    }
+}
+
+impl Module for Gru {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        self.run(x, None).0
+    }
+    fn params(&self) -> Vec<(String, Param)> {
+        named(&self.weights, 1 + self.bidirectional as usize)
+    }
+}
+
+/// Elman RNN, as PyTorch's `nn.RNN` with `batch_first=True`.
+pub struct Rnn {
+    pub hidden: usize,
+    pub layers: usize,
+    pub bidirectional: bool,
+    pub weights: Vec<[Param; 4]>,
+    pub reverse: bool,
+    pub activation: Activation,
+    /// Limits the hidden state to `[-clip, clip]`.
+    pub clip: Option<f32>,
+}
+
+impl Rnn {
+    pub fn new(
+        input: usize,
+        hidden: usize,
+        layers: usize,
+        bidirectional: bool,
+        rng: &mut Rng,
+        device: &Device,
+    ) -> Rnn {
+        let dirs = 1 + bidirectional as usize;
+        Rnn {
+            hidden,
+            layers,
+            bidirectional,
+            weights: weights(1, input, hidden, layers, dirs, rng, device),
+            reverse: false,
+            activation: Activation::Tanh,
+            clip: None,
+        }
+    }
+
+    /// As [`Gru::run`].
+    pub fn run(&self, x: &Tensor, h0: Option<&Tensor>) -> (Tensor, Tensor) {
+        let dirs = 1 + self.bidirectional as usize;
+        let act = |x: &Tensor| {
+            let y = self.activation.apply(x);
+            match self.clip {
+                Some(c) => y.clamp(-c, c),
+                None => y,
+            }
+        };
+        let (y, [h]) = stack(x, self.layers, dirs, self.reverse, |x, i, backwards| {
+            let [w_ih, w_hh, b_ih, b_hh] = &self.weights[i];
+            let bias = &b_ih.get() + &b_hh.get();
+            let h0 = initial(h0, i, x, self.hidden);
+            let (y, h) = rnn(
+                x,
+                &h0,
+                (&w_ih.get(), &w_hh.get()),
+                Some(&bias),
+                backwards,
+                act,
+            );
+            (y, [h])
+        });
+        (y, h)
+    }
+}
+
+impl Module for Rnn {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        self.run(x, None).0
+    }
+    fn params(&self) -> Vec<(String, Param)> {
+        named(&self.weights, 1 + self.bidirectional as usize)
+    }
+}
