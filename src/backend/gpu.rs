@@ -1411,3 +1411,31 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         self.run("fold", source, &[raw(a)], params, len, size)
     }
 }
+
+/// The largest local heap of an adapter, and what the driver lets this process still take from it.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn memory(adapter: &wgpu::Adapter) -> Option<crate::DeviceMemory> {
+    use ash::{ext, vk};
+    // SAFETY: the raw handles only serve property queries, while `hal` keeps them alive.
+    unsafe {
+        let hal = adapter.as_hal::<wgpu::hal::api::Vulkan>()?;
+        let instance = hal.shared_instance().raw_instance();
+        let physical = hal.raw_physical_device();
+        let extensions = instance.enumerate_device_extension_properties(physical).ok()?;
+        let budget_name = Ok(ext::memory_budget::NAME);
+        if !extensions.iter().any(|e| e.extension_name_as_c_str() == budget_name) {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        instance.get_physical_device_memory_properties2(physical, &mut props);
+        let heaps = props.memory_properties;
+        (0..heaps.memory_heap_count as usize)
+            .filter(|&i| heaps.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|&i| heaps.memory_heaps[i].size)
+            .map(|i| crate::DeviceMemory {
+                total: heaps.memory_heaps[i].size,
+                free: budget.heap_budget[i].saturating_sub(budget.heap_usage[i]),
+            })
+    }
+}

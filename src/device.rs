@@ -40,6 +40,14 @@ pub struct DeviceInfo {
     pub status: Status,
 }
 
+/// Memory of a GPU, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceMemory {
+    pub total: u64,
+    /// What this process can still allocate, discounting what others use.
+    pub free: u64,
+}
+
 #[cfg(feature = "gpu")]
 fn adapters() -> &'static [wgpu::Adapter] {
     static ADAPTERS: OnceLock<Vec<wgpu::Adapter>> = OnceLock::new();
@@ -98,6 +106,17 @@ impl Device {
         let device = Device(create(api, arg)?);
         open.insert(key, device.clone());
         Ok(device)
+    }
+
+    /// Local memory of a `gpu:N` device, when its driver tells (Vulkan with
+    /// `VK_EXT_memory_budget`). Does not open the device.
+    pub fn memory(id: &str) -> Option<DeviceMemory> {
+        #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+        if let Some(i) = id.strip_prefix("gpu:").and_then(|i| i.parse::<usize>().ok()) {
+            return crate::backend::gpu::memory(adapters().get(i)?);
+        }
+        let _ = id;
+        None
     }
 
     /// Everything this build can reach on this machine, plus NPUs that lack a runtime.

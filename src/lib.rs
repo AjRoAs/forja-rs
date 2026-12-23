@@ -18,7 +18,7 @@ mod rng;
 mod tensor;
 
 pub use backend::cpu::set_cpu_cache;
-pub use device::{Device, DeviceInfo, DeviceKind, Status};
+pub use device::{Device, DeviceInfo, DeviceKind, DeviceMemory, Status};
 pub use dtype::DType;
 pub use rng::Rng;
 pub use tensor::custom;
