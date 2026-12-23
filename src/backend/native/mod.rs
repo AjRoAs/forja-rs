@@ -535,6 +535,13 @@ impl Backend for Native {
             Binary::Min => 8,
             Binary::Pow => 9,
             Binary::Keep => 10,
+            Binary::Atan2 => 11,
+            Binary::Rem => 12,
+            Binary::And => 13,
+            Binary::Or => 14,
+            Binary::Xor => 15,
+            Binary::Shl => 16,
+            Binary::Shr => 17,
         };
         let len = shape.iter().product();
         let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
@@ -589,6 +596,18 @@ impl Backend for Native {
         out
     }
 
+    fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {
+        let row = na + nb;
+        let out: Buf = Arc::new(self.alloc(outer * row));
+        for (part, at, n) in [(a, 0, na), (b, na, nb)] {
+            let (sizes, [st]) = collapse(&[outer, n], [&[row, 1]]);
+            let p = view_params([outer * n, at, sizes.len()], sizes, [st]);
+            let groups = (outer * n).div_ceil(self.0.driver.group());
+            self.launch(SCATTER, &[raw(&out), raw(part)], p, groups);
+        }
+        Some(out)
+    }
+
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
         let MatMul {
             batch,
@@ -632,6 +651,11 @@ impl Backend for Native {
         let len = idx.len() * width;
         let table = self.host(idx);
         self.run(SELECT, &[raw(a), table.mem], params([len, width]), len)
+    }
+
+    fn select_indexed(&self, a: &Buf, idx: &Buf, count: usize, width: usize) -> Option<Buf> {
+        let len = count * width;
+        Some(self.run(SELECT, &[raw(a), raw(idx)], params([len, width]), len))
     }
 
     fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {

@@ -1,4 +1,4 @@
-//! Resampling along an axis: nearest, linear and cubic interpolation.
+//! Resampling along an axis: nearest, linear, cubic and Lanczos interpolation.
 //!
 //! Each axis is a product with a `[out, in]` matrix built on the host, so it runs on every device
 //! and has gradients. The modes are those of ONNX `Resize`, which covers PyTorch's `interpolate`:
@@ -7,6 +7,7 @@
 //! [`Coordinates::Asymmetric`].
 
 use super::*;
+use std::f64::consts::PI;
 
 /// How a fractional source position picks its pixel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,6 +24,9 @@ pub enum Interpolation {
     Linear,
     /// Keys' cubic convolution with parameter `a`: -0.75 in ONNX and PyTorch, -0.5 in PIL.
     Cubic(f32),
+    /// A sinc windowed by another one three pixels wide on each side: PIL's `LANCZOS` and, with
+    /// antialias, PyTorch's `lanczos`. Both leave out the positions outside the input.
+    Lanczos,
 }
 
 /// Where output position `x` samples the input, for `in` input and `out` output positions with
@@ -48,7 +52,7 @@ pub enum Coordinates {
 pub struct Resize {
     pub mode: Interpolation,
     pub coordinates: Coordinates,
-    /// Widens linear and cubic filters when shrinking, so every input counts.
+    /// Widens every filter but the nearest one when shrinking, so every input counts.
     pub antialias: bool,
     /// Gives no weight to positions outside the input; otherwise the edge repeats.
     pub exclude_outside: bool,
@@ -157,6 +161,16 @@ impl Resize {
                 } else {
                     vec![k(r + 1.0), k(r), k(1.0 - r), k(2.0 - r)]
                 }
+            }
+            Interpolation::Lanczos => {
+                let sinc = |x: f64| if x == 0.0 { 1.0 } else { (PI * x).sin() / (PI * x) };
+                let k = |x: f64| if x.abs() < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 };
+                let scale = if antialias { scale } else { 1.0 };
+                let start = (-3.0 / scale).floor() as i64 + 1;
+                let c: Vec<f64> = (start..2 - start).map(|i| k(scale * (i as f64 - r))).collect();
+                // Unlike the others, the weights do not add up to 1 by themselves.
+                let sum: f64 = c.iter().sum();
+                c.iter().map(|v| v / sum).collect()
             }
         }
     }

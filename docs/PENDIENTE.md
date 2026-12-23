@@ -67,7 +67,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - Probar Safari, Windows, macOS y Android.
 11. **Modelos de lenguaje, velocidad (fase 3).** Con Qwen3-0.6B `Q8_0` forja-llm genera 27 tokens/s en CPU frente a 82 de llama.cpp, y en CUDA 89-99 frente a 395-427 ([resultados](../../forja-llm/docs/RESULTADOS.md#velocidad)). El tiempo lo ponen las ~70 operaciones pequeñas por capa, no los productos. Falta: escribir en la caché sin copiarla entera (hoy concatena), atención fusionada como método opcional del backend (con softmax en línea, como el `flash_attn_ext` de ggml), y RMSNorm, SwiGLU y RoPE en una pasada.
 12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn, su estado en forja y la tarjeta que la cierra. Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
-   - **Índices en el dispositivo:** `select`, `index_select` y `nn::Embedding` solo aceptan `&[u32]` del host.
+   - **Índices en el dispositivo:** `take_axis` y `Embedding::lookup` ya los aceptan. `take_along_axis`, `scatter_along_axis`, `index_put`, `gather_nd`, `scatter_nd` y el gradiente de `take_axis` los leen en el host.
    - **Backends de fuera:** `Backend` es público, pero no se puede crear un `Device` con uno escrito en otro crate.
    - **Errores de la GPU:** quedarse sin memoria hace `panic!`; no hay forma de capturarlo.
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.

@@ -118,29 +118,9 @@ impl Tensor {
     /// `src`, flattened, written (or added, with `accumulate`) at the flat positions `pos`, as
     /// `torch.Tensor.put`. Where positions repeat without `accumulate`, the last write wins.
     pub fn put(&self, pos: &[u32], src: &Tensor, accumulate: bool) -> Tensor {
-        let add = accumulate;
-        let len = self.len();
-        let rows = |t: &Tensor| t.reshape(&[t.len(), 1]);
-        let put = |t: &Tensor| t.select_add_rows(pos, len).reshape(self.shape());
-        let y = if add {
-            self + &put(&rows(src))
-        } else {
-            // The last write wins where positions repeat.
-            let mut last = vec![u32::MAX; len];
-            for (i, &p) in pos.iter().enumerate() {
-                last[p as usize] = i as u32;
-            }
-            let (keep, from): (Vec<u32>, Vec<u32>) = last
-                .iter()
-                .enumerate()
-                .filter(|&(_, &i)| i != u32::MAX)
-                .map(|(p, &i)| (p as u32, i))
-                .unzip();
-            let src = rows(src).select(&from);
-            let hit = put_mask(self, &keep);
-            &self.keep(&hit.eq(&Tensor::zeros(&[], self.device()))) + &src.select_add_rows(&keep, len).reshape(self.shape())
-        };
-        y.to_dtype(self.dtype().promote(src.dtype()))
+        let op = accumulate.then_some(ScatterReduce::Sum);
+        let y = self.reshape(&[self.len(), 1]).put_rows(pos, &src.reshape(&[src.len(), 1]), op);
+        y.reshape(self.shape()).to_dtype(self.dtype().promote(src.dtype()))
     }
 
     /// `src` scattered along `axis` as [`Tensor::scatter_along_axis`], values that land on the same
@@ -155,7 +135,8 @@ impl Tensor {
 
     /// `src`, flattened, combined with `op` into the flat positions `pos`, as
     /// [`Tensor::scatter_reduce`] (and ONNX `ScatterND` with a reduction). Positions that nothing
-    /// lands on keep their value. Integer means round down, as ONNX does.
+    /// lands on keep their value. Integer means round down, as ONNX does. Integers are added exactly,
+    /// but the other operations go through `F32`, exact up to 2^24.
     ///
     /// Every target becomes a row of its values, padded with the identity of `op` to the most
     /// values any target gets, and the rows are reduced; ties for `Max` and `Min` share the
@@ -215,11 +196,7 @@ impl Tensor {
             None => (self.reshape(&[self.len()]), 0),
         };
         let (outer, n, inner) = x.split_at_axis(d);
-        let values: Vec<f64> = if x.dtype().is_float() {
-            x.to_vec().into_iter().map(f64::from).collect()
-        } else {
-            x.to_vec_i32().into_iter().map(f64::from).collect()
-        };
+        let values = x.to_vec_f64();
         let slice = |j: usize| -> Vec<f64> {
             (0..outer).flat_map(|o| (0..inner).map(move |i| (o, i))).map(|(o, i)| values[(o * n + j) * inner + i] + 0.0).collect()
         };
@@ -261,12 +238,22 @@ impl Tensor {
 
     /// Adds row `i` to row `idx[i]` of a `[rows, width]` zero matrix, with gradients.
     pub(crate) fn select_add_rows(&self, idx: &[u32], rows: usize) -> Tensor {
+        if self.dtype().lane() == DType::I32 {
+            // The backend adds floats. In parts of 11 bits they are exact for 2^13 values per row.
+            let x = self.to_dtype(DType::I32);
+            let part = |shift: i32| {
+                let bits = &x >> shift;
+                let bits = if shift < 22 { &bits & 0x7ff } else { bits };
+                &bits.to_dtype(DType::F32).select_add_rows(idx, rows).to_dtype(DType::I32) << shift
+            };
+            return &(&part(0) + &part(11)) + &part(22);
+        }
         let x = self.to_dtype(DType::F32);
         let width = x.shape()[1];
         let buf = x.device().0.select_add(&x.0.buf, idx, rows, width);
         let idx = idx.to_vec();
         let y = Tensor::op(buf, vec![rows, width], &[&x], move |_, _, g| vec![Some(g.select(&idx))]);
-        if self.dtype().is_float() { y.to_dtype(self.dtype()) } else { y.to_dtype(DType::I32) }
+        y.to_dtype(self.dtype().result())
     }
 
     /// The leading part of `self` of `shape`, axis by axis.
@@ -306,14 +293,10 @@ impl Tensor {
     }
 
     /// For every line along `d`, the order of its indices, as `[outer, inner, n]`.
-    fn sort_order(&self, d: usize, ascending: bool) -> Vec<usize> {
+    pub(super) fn sort_order(&self, d: usize, ascending: bool) -> Vec<usize> {
         let n = self.shape()[d];
         let inner: usize = self.shape()[d + 1..].iter().product();
-        let values = if self.dtype().is_float() {
-            self.to_vec()
-        } else {
-            self.to_vec_i32().into_iter().map(|v| v as f32).collect()
-        };
+        let values = self.to_vec_f64();
         let lines = values.len() / n.max(1);
         let mut out = Vec::with_capacity(values.len());
         for line in 0..lines {
@@ -323,7 +306,7 @@ impl Tensor {
             // NaN sorts as the largest value, as in PyTorch.
             let key = |j: &usize| {
                 let v = at(*j);
-                if v.is_nan() { f32::INFINITY } else { v }
+                if v.is_nan() { f64::INFINITY } else { v }
             };
             order.sort_by(|a, b| {
                 let (x, y) = (key(a), key(b));
@@ -347,14 +330,7 @@ impl Tensor {
         let r = self.rank();
         assert!(r >= 2, "triangle of {:?}", self.shape());
         let (rows, cols) = (self.shape()[r - 2], self.shape()[r - 1]);
-        let mask: Vec<i32> = (0..rows * cols)
-            .map(|i| {
-                let diff = (i % cols) as i64 - (i / cols) as i64;
-                (if lower { diff <= k } else { diff >= k }) as i32
-            })
-            .collect();
-        let mask = Tensor::from_i32(mask, &[rows, cols], self.device());
-        self.keep(&mask)
+        self.keep(&Tensor::band(rows, cols, self.device(), |d| if lower { d <= k } else { d >= k }))
     }
 
     /// `[.., classes]`: 1 at the class of each element of an integer tensor, else 0, in `F32`.
@@ -386,11 +362,4 @@ pub struct Unique {
     pub inverse: Tensor,
     /// How many times each distinct value appears.
     pub counts: Tensor,
-}
-
-/// 1 at the flat positions `pos` of a tensor shaped as `like`, else 0.
-fn put_mask(like: &Tensor, pos: &[u32]) -> Tensor {
-    let mut m = vec![0i32; like.len()];
-    pos.iter().for_each(|&p| m[p as usize] = 1);
-    Tensor::from_i32(m, like.shape(), like.device())
 }

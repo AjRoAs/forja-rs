@@ -136,6 +136,7 @@ def forja_names():
             names |= set(re.findall(r"^    ([A-Z]\w*)", body, re.M))
         for body in re.findall(r"^pub trait \w+[^{]*\{\n(.*?)^\}", text, re.M | re.S):
             names |= set(re.findall(r"^    fn (\w+)", body, re.M))
+        names |= set(re.findall(r"^#\[macro_export\]\nmacro_rules! (\w+)", text, re.M))
         names |= {f.stem}
     names |= {p.stem for p in (ROOT / "examples").iterdir()} | {"examples"}
     for manifest in [ROOT / "Cargo.toml", *ROOT.glob("crates/*/Cargo.toml")]:

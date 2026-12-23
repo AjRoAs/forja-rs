@@ -35,7 +35,7 @@
 no: cubecl/* | CubeCL es el lenguaje de kernels de Burn. En forja un kernel propio se da en Rust, WGSL y C: `custom::Kernel` y `Tensor::launch`
 
 [burn-tensor] En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman referencias.
-medias tensor: transaction::Transaction | `Tensor::to_vec`, `Tensor::to_vec_async`, una lectura por tensor; falta leer varios con una sola espera
+equiv: transaction::Transaction | `Tensor::read_all` y `Tensor::read_all_async`: varios tensores con una sola espera
 igual: Tensor | `Tensor`
 
 igual: Tensor::{abs,backward,cat,ceil,clamp,cos,cumprod,cumsum,detach,device,dtype,einsum,erf,exp,expand,expm1,flip,floor,full,len,log1p,matmul,mean,narrow,one_hot,ones,permute,rank,recip,repeat,reshape,round,shape,sign,sin,sqrt,square,sum,tanh,tril,triu,trunc,zeros}
@@ -50,17 +50,16 @@ equiv: Tensor::{sort,sort_descending,sort_with_indices,sort_descending_with_indi
 equiv: Tensor::{topk,topk_with_indices,argtopk} | `Tensor::topk`, que devuelve valores e índices
 equiv: Tensor::{gather} | `Tensor::take_along_axis`, que lee los índices en el host
 equiv: Tensor::{scatter} | `Tensor::scatter_along_axis` y `Tensor::scatter_reduce`, que leen los índices en el host
-medias tensor: Tensor::{select} | `Tensor::index_select`; falta que los índices puedan ser un tensor del dispositivo: hoy son `&[u32]` del host
+equiv: Tensor::{select} | `Tensor::take_axis`, con los índices en un tensor que no sale del dispositivo; `Tensor::index_select` con índices del host
 equiv: Tensor::{repeat_dim} | `Tensor::repeat`
 equiv: Tensor::{equal,not_equal,greater,greater_equal,lower,lower_equal} | `Tensor::eq`, `Tensor::ne`, `Tensor::gt`, `Tensor::ge`, `Tensor::lt`, `Tensor::le`
-medias tensor: Tensor::{equal_elem,equal_scalar,not_equal_elem,not_equal_scalar,greater_elem,greater_scalar,greater_equal_elem,greater_equal_scalar,lower_elem,lower_scalar,lower_equal_elem,lower_equal_scalar}
-    | comparan dos tensores (`Tensor::gt`); falta comparar con un número sin crear uno con `Tensor::full`
+equiv: Tensor::{equal_elem,equal_scalar,not_equal_elem,not_equal_scalar,greater_elem,greater_scalar,greater_equal_elem,greater_equal_scalar,lower_elem,lower_scalar,lower_equal_elem,lower_equal_scalar} | `Tensor::eq`, `Tensor::ne`, `Tensor::gt`, `Tensor::ge`, `Tensor::lt` y `Tensor::le` aceptan un número
 equiv: Tensor::{mask_fill,mask_where} | `Tensor::masked_fill`, `Tensor::where_`
 equiv: Tensor::{max_pair,min_pair} | `Tensor::maximum`, `Tensor::minimum`
 equiv: Tensor::{clamp_max,clamp_min} | `Tensor::clamp` con un límite infinito
 equiv: Tensor::{powf} | `Tensor::pow`
-medias tensor: Tensor::{powf_scalar,powi_scalar} | `Tensor::powf`, solo para bases no negativas; falta el exponente entero con base negativa sin crear un tensor
-medias tensor: Tensor::{powi} | `Tensor::pow`; falta la potencia exacta de enteros: pasa por `f32` y pierde cifras desde 2^24
+equiv: Tensor::{powf_scalar,powi_scalar} | `Tensor::pow` acepta un número; `Tensor::powf` es más rápido con bases no negativas
+equiv: Tensor::{powi} | `Tensor::pow`, exacto con enteros
 equiv: Tensor::{swap_dims,t,transpose} | `Tensor::transpose`
 equiv: Tensor::{movedim} | `Tensor::permute`
 equiv: Tensor::{flatten,squeeze,squeeze_dim,squeeze_dims,unsqueeze,unsqueeze_dim,unsqueeze_dims} | `Tensor::reshape`
@@ -77,29 +76,27 @@ falta dispositivo: Tensor::{try_into_data,try_into_data_as,try_into_data_dtype,t
 equiv: Tensor::{random,random_like} | `Tensor::randn`, `Tensor::uniform`, con un `Rng` explícito
 equiv: Tensor::{require_grad,set_require_grad,autodiff,from_inner} | `Tensor::requires_grad`
 equiv: Tensor::{inner,without_autodiff} | `Tensor::detach`
-falta tensor: Tensor::{is_autodiff,is_require_grad,is_tracked} | el campo `requires_grad` es privado
+equiv: Tensor::{is_autodiff,is_require_grad,is_tracked} | `Tensor::is_tracked` y `Tensor::is_leaf`
 equiv: Tensor::{grad,grad_remove,grad_replace} | `Grads::get`, `Grads::remove`, `Grads::insert`
 equiv: Tensor::{gradient_checkpointing_strategy,with_gradient_checkpointing_strategy} | `Tensor::checkpoint`: se elige el tramo a mano, no por operación
 medias gpus: Tensor::{to_device} | `Tensor::to_device` copia el valor; falta que el gradiente cruce de un dispositivo a otro, necesario para repartir un modelo
-medias tensor: Tensor::{pad} | `Tensor::pad`, `Tensor::pad_value`; faltan los modos `Reflect` y `Edge`
-medias tensor: Tensor::{slice,slice_dim} | `Tensor::narrow`, un eje y sin paso; falta cortar varios ejes con rangos, pasos e índices negativos
-medias tensor: Tensor::{take} | `Tensor::index_select` con índices de un eje; faltan índices de cualquier rango
+equiv: Tensor::{pad} | `Tensor::pad_mode`, `Tensor::pad` y `Tensor::pad_value`
+equiv: Tensor::{slice,slice_dim} | `Tensor::slice` con `s!`; en un solo eje, `Tensor::narrow`
+equiv: Tensor::{take} | `Tensor::take_axis`
 medias cuant: Tensor::{quantize,quantize_dynamic} | `Tensor::quantize` (formatos de GGUF), `BlockWeight::quantize` y `Tensor::quantize_linear`; falta elegir escala y tipo con un esquema general y cuantizar activaciones
-falta tensor: Tensor::{acos,acosh,asin,asinh,atan,atan2,atanh,cosh,sinh,tan,hypot} | `examples/onnx_ops` compone las hiperbólicas y `tan`; los arcos no se pueden componer con precisión
-falta tensor: Tensor::{fmod,fmod_scalar,remainder,remainder_scalar,round_to} |
-    se componen con `trunc`, `floor` y `round`
-falta tensor: Tensor::{bitwise_and,bitwise_and_scalar,bitwise_left_shift,bitwise_left_shift_scalar,bitwise_not,bitwise_or,bitwise_or_scalar,bitwise_right_shift,bitwise_right_shift_scalar,bitwise_xor,bitwise_xor_scalar}
-    | necesitan variantes nuevas de `Binary` en todos los backends
-falta tensor: Tensor::{bool_and,bool_not,bool_or,bool_xor,all,all_dim,any,any_dim} | hoy, con `minimum`, `maximum` y `eq` sobre `Bool`
-falta tensor: Tensor::{is_nan,is_inf,is_finite,contains_nan,is_close,all_close} | se componen con comparaciones
-falta tensor: Tensor::{max,min,prod,max_dims,min_dims,prod_dims,max_abs,max_abs_dim,max_abs_dims,nan_max,nan_max_dim,nan_min,nan_min_dim} | solo hay reducciones de un eje
-falta tensor: Tensor::{max_dim_with_indices,min_dim_with_indices} | hoy, dos llamadas
-falta tensor: Tensor::{cummax,cummin,median,median_with_indices,var,var_mean,var_mean_bias,cov} | `var_axes` divide por `n`, no por `n - 1`
-falta tensor: Tensor::{arange,arange_step,eye,diag_mask,tril_mask,triu_mask,cartesian_grid,one_hot_fill} | hoy se crean en el host con `from_i32`
-falta tensor: Tensor::{argwhere,argwhere_async,nonzero,nonzero_async,mask_select,mask_select_async,mask_scatter,mask_scatter_async,gather_nd,scatter_nd} | `examples/onnx_ops` los compone leyendo los índices en el host
-falta tensor: Tensor::{select_assign,slice_assign,slice_fill,select_dim} | `put` y `tensor_scatter` cubren casos sueltos
-falta tensor: Tensor::{split,split_with_sizes,chunk,iter_dim,stack,sum_dims_squeeze,roll,roll_dim} | se componen con `narrow`, `cat` y `reshape`
-falta tensor: Tensor::{categorical} | sin muestreo de una distribución categórica
+igual: Tensor::{acos,acosh,asin,asinh,atan,atan2,atanh,cosh,sinh,tan,hypot} | `Tensor::atan2`, `Tensor::hypot` y las demás, con el mismo nombre
+equiv: Tensor::{fmod,fmod_scalar,remainder,remainder_scalar,round_to} | `Tensor::fmod`, `Tensor::remainder` (con un tensor o un número) y `Tensor::round_to`
+equiv: Tensor::{bitwise_and,bitwise_and_scalar,bitwise_left_shift,bitwise_left_shift_scalar,bitwise_not,bitwise_or,bitwise_or_scalar,bitwise_right_shift,bitwise_right_shift_scalar,bitwise_xor,bitwise_xor_scalar} | los operadores `& | ^ ! << >>`, con un tensor o un `i32`
+equiv: Tensor::{bool_and,bool_not,bool_or,bool_xor,all,all_dim,any,any_dim} | los operadores `& | ^ !` sobre `Bool`; `Tensor::any`, `Tensor::all`, `Tensor::any_axis` y `Tensor::all_axis`
+equiv: Tensor::{is_nan,is_inf,is_finite,contains_nan,is_close,all_close} | `Tensor::is_nan`, `Tensor::is_inf`, `Tensor::is_finite`, `Tensor::is_close` y `Tensor::all_close`; contains_nan es `Tensor::is_nan` y `Tensor::any`
+equiv: Tensor::{max,min,prod,max_dims,min_dims,prod_dims,max_abs,max_abs_dim,max_abs_dims,nan_max,nan_max_dim,nan_min,nan_min_dim} | `Tensor::max`, `Tensor::max_axes`, `Tensor::nan_max`, `Tensor::nan_max_axis` y sus parejas; max_abs es `Tensor::abs` y el máximo
+equiv: Tensor::{max_dim_with_indices,min_dim_with_indices} | `Tensor::max_with_indices` y `Tensor::min_with_indices`
+equiv: Tensor::{cummax,cummin,median,median_with_indices,var,var_mean,var_mean_bias,cov} | `Tensor::cummax`, `Tensor::cummin` y `Tensor::median` devuelven valores e índices; `Tensor::var`, `Tensor::var_mean` y `Tensor::cov` reciben la corrección (1 o 0)
+equiv: Tensor::{arange,arange_step,eye,diag_mask,tril_mask,triu_mask,cartesian_grid,one_hot_fill} | `Tensor::arange`, `Tensor::eye`, `Tensor::tril_mask`, `Tensor::triu_mask`, `Tensor::diag_mask`, `Tensor::cartesian_grid` y `Tensor::one_hot_fill`. En las máscaras de forja es cierto lo que se conserva; en las de Burn, lo que se tapa
+equiv: Tensor::{argwhere,argwhere_async,nonzero,nonzero_async,mask_select,mask_select_async,mask_scatter,mask_scatter_async,gather_nd,scatter_nd} | `Tensor::argwhere`, `Tensor::nonzero`, `Tensor::mask_select`, `Tensor::mask_scatter` (con versión asíncrona), `Tensor::gather_nd` y `Tensor::scatter_nd`, que leen los índices en el host
+equiv: Tensor::{select_assign,slice_assign,slice_fill,select_dim} | `Tensor::index_put`, que lee los índices en el host, `Tensor::slice_assign`, `Tensor::slice_fill` y `Tensor::index_axis`
+equiv: Tensor::{split,split_with_sizes,chunk,iter_dim,stack,sum_dims_squeeze,roll,roll_dim} | `Tensor::split`, `Tensor::split_sizes`, `Tensor::chunk`, `Tensor::iter_axis`, `Tensor::stack` y `Tensor::roll`; sum_dims_squeeze es `Tensor::sum_axes` y `Tensor::squeeze`
+equiv: Tensor::{categorical} | `Tensor::categorical`, que sortea en el host
 falta senal: Tensor::{dot,cross} | con el resto de productos de `burn-linalg`
 falta gpus: Tensor::{all_gather,all_reduce,all_to_all,broadcast,reduce_scatter,from_shards,into_shards,is_distributed,set_distributed,shard_dims,sharding} |
     `parallel::DataParallel` promedia gradientes por la CPU y no reparte tensores
@@ -117,11 +114,11 @@ igual: bf16 f16 | tipos del crate `half`; en un tensor, `DType::F16` y `DType::B
 equiv: einsum EinsumOperand | `Tensor::einsum`
 equiv: Gradients | `Grads`
 equiv: read_sync try_read_sync | `Tensor::to_vec`
-falta tensor: DimIter | iterar por un eje
-falta tensor: PrintOptions set_print_options | `Debug` solo escribe forma, tipo y dispositivo: falta mostrar los valores
-falta tensor: DEFAULT_ATOL DEFAULT_RTOL check_closeness | comparar tensores con tolerancia
+equiv: DimIter | `Tensor::iter_axis`
+equiv: PrintOptions set_print_options | `PrintOptions` y `set_print_options`; se imprime con `{}`
+equiv: DEFAULT_ATOL DEFAULT_RTOL check_closeness | `Tensor::closeness` da el porcentaje por tolerancia; `Tensor::is_close` recibe las dos sin valores por defecto
 medias dispositivo: TensorCreationOptions | cada constructor de forja toma el dispositivo; falta dar el tipo al crear, hoy con `Tensor::to_dtype` después
-falta tensor: cartesian_grid meshgrid meshgrid_stack GridOptions GridIndexing GridSparsity IndexPos | rejillas de coordenadas
+equiv: cartesian_grid meshgrid meshgrid_stack GridOptions GridIndexing GridSparsity IndexPos | `Tensor::cartesian_grid` y `Tensor::meshgrid`, con `Tensor::stack` para juntarlas
 equiv: affine_grid_2d | `Tensor::affine_grid`, también en 3D
 
 igual: elu glu hard_sigmoid hard_swish leaky_relu log_softmax mish relu sigmoid silu softmax tanh
@@ -137,11 +134,11 @@ equiv: avg_pool1d avg_pool2d avg_pool3d | `Tensor::avg_pool`
 equiv: max_pool1d max_pool2d max_pool3d | `Tensor::max_pool`
 equiv: max_pool1d_with_indices max_pool2d_with_indices max_pool3d_with_indices | `Tensor::max_pool_with_indices`
 equiv: unfold4d fold4d | `Tensor::unfold`, `Tensor::fold`
-medias tensor: embedding | `Tensor::select`; falta que los índices puedan ser un tensor del dispositivo
+equiv: embedding | `Tensor::take_axis`
 equiv: linear | `Tensor::matmul_t`
 equiv: layer_norm | `Tensor::normalize`
 equiv: batch_norm batch_norm_train BatchNormTrainOutput | `nn::BatchNorm`
-medias tensor: interpolate interpolate3d | `Tensor::resize`, un eje por llamada, con más modos de coordenadas y antialias; falta Lanczos
+equiv: interpolate interpolate3d | `Tensor::resize`, un eje por llamada, con más modos de coordenadas y antialias
 medias capas: attention attention_fallback | `nn::attention` con GQA, máscara, causal y escala; faltan `softcap`, ventana deslizante y causal alineada arriba a la izquierda. La versión fusionada es de la tarjeta de velocidad de LLM, `t_c11d4f07`
 falta capas: AttentionCache | caché por lotes con longitudes distintas en cada fila, y por páginas; `nn::KvCache` tiene una sola longitud
 falta capas: adaptive_avg_pool1d adaptive_avg_pool2d adaptive_avg_pool3d | pooling a un tamaño de salida
@@ -184,12 +181,12 @@ no: DType::{Flex32,QFloat,finfo,is_int,is_uint,name} | `Flex32` es de CubeCL; lo
 medias f64: DType::{F64,I64,U64} | `DType::F64`, `DType::I64` y `DType::U64` se guardan enteros; falta calcular en 64 bits
 no: FloatDType IntDType BoolDType BoolStore | subconjuntos de `DType` para distinguirlos en compilación
 equiv: TensorData | `Vec<f32>`, `Vec<i32>` o bytes con `Tensor::from_vec`, `Tensor::to_vec`, `Tensor::from_bytes`
-falta tensor: TensorData::{assert_approx_eq,assert_eq,assert_within_range,assert_within_range_inclusive,check_approx_eq,check_eq} Tolerance | comparar con tolerancia y decir dónde difieren
+equiv: TensorData::{assert_approx_eq,assert_eq,assert_within_range,assert_within_range_inclusive,check_approx_eq,check_eq} Tolerance | `Tolerance`, `Tensor::check_close`, `Tensor::assert_close` y `Tensor::assert_within`
 no: DataError TensorReadError DeviceError ShardingError ShardsError | errores de operaciones que en forja son `panic!` o no existen; ver `ExecutionError`
 falta dispositivo: ExecutionError | recuperarse de un fallo de la GPU, como quedarse sin memoria
 falta dispositivo: DeviceSettings | tipo por defecto del dispositivo
 no: BurnConfig config | configuración global desde un archivo; forja no tiene estado global que configurar
-medias tensor: Distribution DistributionSampler DistributionSamplerKind | `Tensor::randn`, `Tensor::uniform`; falta Bernoulli, y media y desviación en la normal
+equiv: Distribution DistributionSampler DistributionSamplerKind | `Tensor::uniform`, `Tensor::randn`, `Tensor::normal` y `Tensor::bernoulli`
 equiv: RandomKey | `Rng`, que se guarda con `Rng::state`
 no: Element* ToElement Scalar | conversión genérica de números; forja usa `f32`, `i32` y bytes
 no: ParamId | los parámetros se identifican por su nombre
@@ -201,13 +198,13 @@ equiv: ConvOptions ConvTransposeOptions DeformConvOptions PaddedConvOptions | `C
 equiv: UnfoldOptions | los argumentos de `Tensor::unfold`
 equiv: GridSampleOptions GridSampleMode GridSamplePaddingMode | `GridMode`, `GridPadding`; además, cúbico
 equiv: CoordinateTransformMode | `Coordinates`, con 6 modos
-medias tensor: InterpolateMode | `Interpolation`; falta `Lanczos3`
+equiv: InterpolateMode | `Interpolation`; el Lanczos de Burn es `Interpolation::Lanczos` con `exclude_outside`
 equiv: InterpolateMode::{Bicubic,Bilinear,Nearest,NearestExact} | `Interpolation::Cubic`, `Interpolation::Linear`, `Nearest::Floor`, `Nearest::RoundPreferCeil`
 equiv: InterpolateOptions Interpolate3dOptions | `Resize` y los argumentos de `Tensor::resize`
 equiv: IndexingUpdateOp | `ScatterReduce`, que además tiene la media
-medias tensor: PadMode | `Tensor::pad_value`; faltan `Reflect` y `Edge`
-falta tensor: Slice SliceArg SliceOps SliceIter s | rangos con paso sobre varios ejes
-falta tensor: IntRange IntRangeArg IntRangeError | rangos de enteros para `arange`
+equiv: PadMode | `PadMode`, que además tiene `Circular`
+equiv: Slice SliceArg SliceOps SliceIter s | `Slice` y `s!`
+equiv: IntRange IntRangeArg IntRangeError | `Tensor::arange` recibe inicio, fin y paso
 no: shape SmallVec MetadataError calculate_matmul_output | formas de CubeCL; en forja una forma es `&[usize]`
 falta gpus: DistributedConfig ReduceOperation Sharding Shards ReshardingTally | tensores repartidos
 medias cuant: QuantScheme QuantValue QuantStore QuantConfig QuantPropagation QuantAcc ScaleDtype Block* Calibration Q*Param* | `BlockFormat` y los `DType` de GGUF cubren pesos de 2 a 8 bits, NVFP4 y MX; falta un esquema con bloques de cualquier forma, a lo largo de cualquier eje, que valga también para activaciones
@@ -301,14 +298,14 @@ falta capas: LpPool1d LpPool1dConfig LpPool2d LpPool2dConfig | `examples/onnx_op
 falta capas: AdaptiveAvgPool1d AdaptiveAvgPool1dConfig AdaptiveAvgPool2d AdaptiveAvgPool2dConfig AdaptiveAvgPool3d AdaptiveAvgPool3dConfig | pooling a un tamaño de salida
 equiv: Fold4d Fold4dConfig Unfold4d Unfold4dConfig | `Tensor::fold`, `Tensor::unfold`
 equiv: Interpolate1d Interpolate1dConfig Interpolate2d Interpolate2dConfig Interpolate3d Interpolate3dConfig | `Tensor::resize`, un eje por llamada
-medias tensor: InterpolateMode | `Interpolation`; falta `Lanczos`
+equiv: InterpolateMode | `Interpolation`; el Lanczos de Burn es `Interpolation::Lanczos` con `exclude_outside`
 equiv: InterpolateMode::{Cubic,Linear,Nearest,NearestExact} | `Interpolation::Cubic`, `Interpolation::Linear`, `Interpolation::Nearest`
 falta capas: PixelShuffle PixelShuffleConfig PixelUnshuffle PixelUnshuffleConfig | `examples/onnx_ops` lo compone (`DepthToSpace`)
 falta capas: CosineSimilarity CosineSimilarityConfig PairwiseDistance PairwiseDistanceConfig | distancias entre vectores
 
 igual: Linear LinearConfig | `nn::Linear`
 no: LinearConfig::{layout,with_layout} LinearLayout SwiGluConfig::{layout,with_layout} | forja guarda siempre `[salida, entrada]`, como PyTorch
-medias tensor: Embedding EmbeddingConfig | `nn::Embedding`; falta que los índices puedan ser un tensor del dispositivo: hoy son `&[u32]` del host
+equiv: Embedding EmbeddingConfig | `nn::Embedding`: `lookup` con un tensor de índices, `forward` con índices del host
 equiv: Dropout DropoutConfig | `nn::dropout`, con un `Rng` explícito
 falta capas: GaussianNoise GaussianNoiseConfig | ruido al entrenar
 no: Identity | con `struct` normales basta no llamar a la capa

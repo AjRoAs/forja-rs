@@ -128,6 +128,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {
         Cpu.select(a, idx, width)
     }
+    fn select_indexed(&self, a: &Buf, idx: &Buf, count: usize, width: usize) -> Option<Buf> {
+        Cpu.select_indexed(a, idx, count, width)
+    }
     fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
         Cpu.select_add(a, idx, rows, width)
     }

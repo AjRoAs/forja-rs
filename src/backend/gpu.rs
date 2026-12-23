@@ -216,6 +216,60 @@ const POW_FN: &str = "fn pw(x: f32, y: f32) -> f32 {\n\
     let r = pow(-x, y);\n\
     return select(r, -r, floor(y * 0.5) * 2.0 != y);\n}\n";
 
+/// Drivers may assume that there is no NaN, so it is looked for in the bits.
+const NAN_FN: &str = "fn is_nan(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }
+fn mx(x: f32, y: f32) -> f32 { return select(y, x, is_nan(x) || (!is_nan(y) && x > y)); }
+fn mn(x: f32, y: f32) -> f32 { return select(y, x, is_nan(x) || (!is_nan(y) && x < y)); }
+";
+
+/// WGSL only promises 4096 ulp for its own `atan2`. This is Cephes' `atanf`, good to about 2.
+const ATAN2_FN: &str = "fn angle(y: f32, x: f32) -> f32 {
+    let by = bitcast<u32>(y); let bx = bitcast<u32>(x);
+    let ay = by & 0x7fffffffu; let ax = bx & 0x7fffffffu;
+    let hi = max(ax, ay); let lo = min(ax, ay);
+    if (hi > 0x7f800000u) { return bitcast<f32>(hi | 0x7fc00000u); }
+    var t = bitcast<f32>(lo) / bitcast<f32>(hi);
+    if (lo == 0u) { t = 0.0; }
+    if (lo == 0x7f800000u) { t = 1.0; }
+    var r = 0.0;
+    if (t > 0.41421357) { t = (t - 1.0) / (t + 1.0); r = 0.78539816; }
+    let z = t * t;
+    r += (((0.0805374449538 * z - 0.138776856032) * z + 0.199777106478) * z - 0.333329491539) * z * t + t;
+    if (ay > ax) { r = 1.57079633 - r; }
+    if ((bx >> 31u) != 0u) { r = 3.14159265 - r; }
+    return bitcast<f32>(bitcast<u32>(r) | (by & 0x80000000u));
+}
+";
+
+/// Long division on the bits, exact: WGSL's `%` loses the remainder of a large quotient.
+const REM_FN: &str = "fn rem(x: f32, y: f32) -> f32 {
+    let sign = bitcast<u32>(x) & 0x80000000u;
+    let a = bitcast<u32>(x) & 0x7fffffffu; let b = bitcast<u32>(y) & 0x7fffffffu;
+    if (b == 0u || a >= 0x7f800000u || b > 0x7f800000u) { return bitcast<f32>(a | 0x7fc00000u); }
+    if (a < b) { return x; }
+    var ea = i32(a >> 23u); var eb = i32(b >> 23u);
+    var m = a & 0x7fffffu; var n = b & 0x7fffffu;
+    if (ea > 0) { m |= 0x800000u; } else { ea = 1; }
+    if (eb > 0) { n |= 0x800000u; } else { eb = 1; }
+    while (n < 0x800000u) { n <<= 1u; eb--; }
+    while (m < 0x800000u) { m <<= 1u; ea--; }
+    for (; ea > eb; ea--) { if (m >= n) { m -= n; } m <<= 1u; }
+    if (m >= n) { m -= n; }
+    if (m == 0u) { return bitcast<f32>(sign); }
+    while (m < 0x800000u) { m <<= 1u; ea--; }
+    if (ea > 0) { m = (m & 0x7fffffu) | (u32(ea) << 23u); } else { m >>= u32(1 - ea); }
+    return bitcast<f32>(m | sign);
+}
+";
+
+const POW_INT_FN: &str = "fn pwi(x: i32, y: i32) -> i32 {
+    if (y < 0) { return select(select(0, 1 - 2 * (y & 1), x == -1), 1, x == 1); }
+    var r = 1; var b = x;
+    for (var e = y; e > 0; e >>= 1u) { if ((e & 1) != 0) { r *= b; } b *= b; }
+    return r;
+}
+";
+
 fn grid(len: usize) -> [u32; 3] {
     let groups = len.div_ceil(GROUP).max(1);
     let x = groups.min(MAX_GROUPS);
@@ -965,25 +1019,40 @@ impl Backend for Gpu {
                  move those that an operation reads on the host to the CPU first"
             );
         }
-        if words == 0 {
-            return Vec::new();
+        self.download_many(&[(a, words)]).remove(0)
+    }
+
+    fn download_many(&self, parts: &[(&Buf, usize)]) -> Vec<Vec<u32>> {
+        if WEB {
+            return parts.iter().map(|&(a, words)| self.download(a, words)).collect();
         }
-        let staging = self.staging(a, words);
+        let copies: Vec<_> = parts.iter().map(|&(a, words)| (words > 0).then(|| self.staging(a, words))).collect();
+        if copies.iter().all(Option::is_none) {
+            return vec![Vec::new(); parts.len()];
+        }
         self.state.lock().unwrap().in_flight.clear();
         let (tx, rx) = std::sync::mpsc::channel();
-        staging.map_async(wgpu::MapMode::Read, .., move |r| {
-            let _ = tx.send(r);
-        });
+        for staging in copies.iter().flatten() {
+            let tx = tx.clone();
+            staging.map_async(wgpu::MapMode::Read, .., move |r| {
+                let _ = tx.send(r);
+            });
+        }
+        drop(tx);
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("GPU device lost");
-        rx.recv().unwrap().expect("GPU readback failed");
-        let out = read(&staging, words);
-        staging.unmap();
-        if staging.size() <= STAGING_BYTES {
-            *self.staging.lock().unwrap() = Some(staging);
-        }
-        out
+        rx.iter().for_each(|r| r.expect("GPU readback failed"));
+        let take = |(staging, &(_, words)): (Option<wgpu::Buffer>, &(&Buf, usize))| {
+            let Some(staging) = staging else { return Vec::new() };
+            let out = read(&staging, words);
+            staging.unmap();
+            if staging.size() <= STAGING_BYTES {
+                *self.staging.lock().unwrap() = Some(staging);
+            }
+            out
+        };
+        copies.into_iter().zip(parts).map(take).collect()
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1247,6 +1316,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         sa: &[usize],
         sb: &[usize],
     ) -> Buf {
+        let float = ty == DType::F32;
         let (name, expr) = match op {
             Binary::Add => ("add", "x + y"),
             Binary::Sub => ("sub", "x - y"),
@@ -1255,10 +1325,17 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             Binary::Eq => ("eq", "x == y"),
             Binary::Lt => ("lt", "x < y"),
             Binary::Le => ("le", "x <= y"),
-            Binary::Max => ("max", "max(x, y)"),
-            Binary::Min => ("min", "min(x, y)"),
-            Binary::Pow => ("pow", "pw(x, y)"),
+            Binary::Max => ("max", if float { "mx(x, y)" } else { "max(x, y)" }),
+            Binary::Min => ("min", if float { "mn(x, y)" } else { "min(x, y)" }),
+            Binary::Pow => ("pow", if float { "pw(x, y)" } else { "pwi(x, y)" }),
             Binary::Keep => ("keep", ""),
+            Binary::Atan2 => ("atan2", "angle(x, y)"),
+            Binary::Rem => ("rem", if float { "rem(x, y)" } else { "select(x % y, 0, y == 0 || y == -1)" }),
+            Binary::And => ("and", "x & y"),
+            Binary::Or => ("or", "x | y"),
+            Binary::Xor => ("xor", "x ^ y"),
+            Binary::Shl => ("shl", "select(0, x << (u32(y) & 31u), u32(y) < 32u)"),
+            Binary::Shr => ("shr", "x >> min(u32(y), 31u)"),
         };
         // Numbers, also from the comparisons.
         let ty = wgsl(ty);
@@ -1267,7 +1344,14 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             _ => format!("{ty}({expr})"),
         };
         let name = format!("{name}_{ty}");
-        let funcs = if op == Binary::Pow { POW_FN } else { "" };
+        let funcs = match op {
+            Binary::Pow if float => POW_FN,
+            Binary::Pow => POW_INT_FN,
+            Binary::Max | Binary::Min if float => NAN_FN,
+            Binary::Atan2 => ATAN2_FN,
+            Binary::Rem if float => REM_FN,
+            _ => "",
+        };
         let len: usize = shape.iter().product();
         let size = grid(len);
         let inputs = [("a", ty), ("b", ty)];
@@ -1303,8 +1387,11 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     }
 
     fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
+        let functions = if ty == DType::F32 && matches!(op, Reduce::Max | Reduce::Min) { NAN_FN } else { "" };
         let ty = wgsl(ty);
         let (name, init, step) = match op {
+            Reduce::Max if ty == "f32" => ("rmax_f32".into(), "a[base]".into(), "acc = mx(acc, v);"),
+            Reduce::Min if ty == "f32" => ("rmin_f32".into(), "a[base]".into(), "acc = mn(acc, v);"),
             Reduce::Sum => (format!("rsum_{ty}"), format!("{ty}(0)"), "acc += v;"),
             Reduce::Max => (format!("rmax_{ty}"), "a[base]".into(), "acc = max(acc, v);"),
             Reduce::Min => (format!("rmin_{ty}"), "a[base]".into(), "acc = min(acc, v);"),
@@ -1327,7 +1414,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
                          for (var j = first; j < last; j++) {{ let v = a[(row * n + j) * inner + col]; {step} }}\n\
                          o[i] = acc;"
                     ),
-                )
+                ) + functions
             };
             let params = vec![
                 size[0] * GROUP as u32,
@@ -1379,10 +1466,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             .zip(v.strides.iter().copied())
             .collect();
         dims.retain(|d| d.0 != 1);
-        assert!(
-            dims.windows(2).all(|w| w[0].1 >= w[1].0 * w[1].1),
-            "scatter needs a non-overlapping row-major view"
-        );
+        assert!(super::is_box(&dims), "scatter needs a non-overlapping row-major view");
         let mut params = vec![
             size[0] * GROUP as u32,
             len as u32,
@@ -1482,9 +1566,12 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     }
 
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {
-        let len = idx.len() * width;
+        self.select_indexed(a, &self.upload(idx.to_vec()), idx.len(), width).unwrap()
+    }
+
+    fn select_indexed(&self, a: &Buf, idx: &Buf, count: usize, width: usize) -> Option<Buf> {
+        let len = count * width;
         let size = grid(len);
-        let ib = self.upload(idx.to_vec());
         let source = || {
             elementwise(
                 "u32",
@@ -1492,14 +1579,14 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
                 "o[i] = a[idx[i / p[2]] * p[2] + i % p[2]];",
             )
         };
-        self.run(
+        Some(self.run(
             "select",
             source,
-            &[raw(a), raw(&ib)],
+            &[raw(a), raw(idx)],
             vec![size[0] * GROUP as u32, len as u32, width as u32],
             len,
             size,
-        )
+        ))
     }
 
     fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {

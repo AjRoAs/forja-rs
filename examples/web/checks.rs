@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 mod ops;
 #[path = "../../tests/cases/parity.rs"]
 mod parity;
+#[path = "../../tests/cases/tensor.rs"]
+mod tensor;
 #[allow(dead_code)]
 #[path = "../custom_kernel/swish.rs"]
 mod swish;
@@ -45,7 +47,7 @@ type Fixtures = BTreeMap<String, Tensor>;
 /// the program, and `end` after it.
 pub async fn run(
     dev: &Device,
-    files: &[Vec<u8>; 3],
+    files: &[Vec<u8>; 4],
     first: usize,
     start: impl Fn(&str),
     mut end: impl FnMut(&str, Result<(), String>),
@@ -58,7 +60,8 @@ pub async fn run(
         }
         number > first
     };
-    for (set, file, cases) in [("parity", &files[0], parity::CASES), ("ops", &files[1], ops::CASES)] {
+    let sets = [("parity", parity::CASES), ("ops", ops::CASES), ("tensor", tensor::CASES)];
+    for ((set, cases), file) in sets.into_iter().zip(files) {
         let fx = io::from_bytes(file, dev)?;
         for (case, f) in cases {
             let name = format!("{set}/{case}");
@@ -67,7 +70,7 @@ pub async fn run(
             }
         }
     }
-    let fx = io::from_bytes(&files[2], &Device::cpu())?;
+    let fx = io::from_bytes(&files[3], &Device::cpu())?;
     for (format, dtype) in FORMATS {
         let name = format!("format/{format}");
         if wanted(&name) {

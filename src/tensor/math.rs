@@ -108,12 +108,12 @@ impl Tensor {
 
     // ---- two inputs ----
 
-    /// Elementwise maximum. Ties share the gradient evenly, as in PyTorch.
-    pub fn maximum(&self, rhs: &Tensor) -> Tensor {
-        self.extremum(rhs, Binary::Max)
+    /// Elementwise maximum, NaN if either side is. Ties share the gradient evenly, as in PyTorch.
+    pub fn maximum(&self, rhs: impl Operand) -> Tensor {
+        self.extremum(&rhs.operand(self), Binary::Max)
     }
-    pub fn minimum(&self, rhs: &Tensor) -> Tensor {
-        self.extremum(rhs, Binary::Min)
+    pub fn minimum(&self, rhs: impl Operand) -> Tensor {
+        self.extremum(&rhs.operand(self), Binary::Min)
     }
     fn extremum(&self, rhs: &Tensor, op: Binary) -> Tensor {
         self.binary(rhs, op, move |a, b, _, g| {
@@ -127,17 +127,14 @@ impl Tensor {
             ]
         })
     }
-    /// `self^rhs`. A negative base needs a whole exponent, else the result is NaN.
-    pub fn pow(&self, rhs: &Tensor) -> Tensor {
-        if !self.dtype().promote(rhs.dtype()).is_float() {
-            // Integers through `F32`, exact up to 2^24.
-            let y = self.to_dtype(DType::F32).pow(&rhs.to_dtype(DType::F32));
-            return y.to_dtype(DType::I32);
-        }
-        self.binary(rhs, Binary::Pow, |a, b, y, g| {
+    /// `self^rhs`. A negative base needs a whole exponent, else the result is NaN. Integers are
+    /// exact and wrap around; a negative exponent truncates them, and gives 0 for a base of 0.
+    pub fn pow(&self, rhs: impl Operand) -> Tensor {
+        self.binary(&rhs.operand(self), Binary::Pow, |a, b, y, g| {
             [
-                a.0.requires_grad.then(|| g * &(b * &a.pow(&(b - 1.0)))),
-                b.0.requires_grad.then(|| g * &(y * &a.ln())),
+                // `x^0` and `0^y` are constant, where the formulas give 0 * inf.
+                a.0.requires_grad.then(|| g * &(b * &a.pow(&(b - 1.0))).keep(&b.ne(0.0))),
+                b.0.requires_grad.then(|| g * &(y * &a.ln()).keep(&!(&a.eq(0.0) & &b.ge(0.0)))),
             ]
         })
     }
@@ -198,8 +195,7 @@ impl Tensor {
             vec![Some(&mask * &(g / &mask.sum_axis(d as isize)))]
         })
     }
-    /// Product over one axis, kept with size 1. The gradient divides by the input, so it is not
-    /// defined where the input is 0.
+    /// Product over one axis, kept with size 1.
     pub fn prod_axis(&self, axis: isize) -> Tensor {
         if !self.is_wide() {
             let y = self.to_dtype(self.dtype().lane()).prod_axis(axis);
@@ -213,8 +209,14 @@ impl Tensor {
             return Tensor::full(1.0, &shape, self.device()).to_dtype(self.dtype());
         }
         let buf = self.device().0.reduce(self.dtype(), Reduce::Prod, &self.0.buf, outer, n, inner);
-        Tensor::typed_op(buf, shape, self.dtype(), &[self], |x, y, g| {
-            vec![Some(&(g * y) / &x[0])]
+        Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, _, g| {
+            // The product of the others: dividing works if zeros are left out of it. With one zero
+            // only that element has a gradient, and with more none has.
+            let zero = x[0].eq(0.0);
+            let zeros = zero.to_dtype(DType::I32).sum_axis(axis);
+            let x = x[0].masked_fill(&zero, 1.0);
+            let counts = &zeros.eq(0) | &(&zeros.eq(1) & &zero);
+            vec![Some((&(g * &x.prod_axis(axis)) / &x).keep(&counts))]
         })
     }
     /// Sum over several axes, each kept with size 1.
@@ -251,13 +253,15 @@ impl Tensor {
     pub fn log1p(&self) -> Tensor {
         let y = no_grad(|| {
             self.as_float(|x| {
-                // Kahan: the rounding of `u = 1 + x` cancels in `ln(u) x / (u - 1)`.
-                // At infinity the ratio is inf / inf; ln(u) is the answer there.
-                let u = x + 1.0;
-                let exact = u.eq(&Tensor::ones(&[], x.device()));
-                let huge = u.eq(&Tensor::full(f32::INFINITY, &[], x.device()));
-                let r = Tensor::where_(&huge, &u.ln(), &(&(&u.ln() * x) / &(&u - 1.0)));
-                Tensor::where_(&exact, x, &r)
+                // Near 0, as `2 atanh(s)`. WGSL bounds the error of `log` near 1 by an absolute
+                // 2^-21, so no formula with `ln(1 + x)` is precise there.
+                let s = x / &(x + 2.0);
+                let z = s.square();
+                let mut p = &z * (1.0 / 7.0) + 1.0 / 5.0;
+                for c in [1.0 / 3.0, 1.0] {
+                    p = &p * &z + c;
+                }
+                Tensor::where_(&x.abs().lt(0.25), &(&(&s * 2.0) * &p), &(x + 1.0).ln())
             })
         });
         Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], |x, _, g| {

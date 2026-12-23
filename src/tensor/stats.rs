@@ -1,0 +1,201 @@
+//! Extremes and products over several axes or the whole tensor, running extremes and statistics.
+
+use super::*;
+
+impl Tensor {
+    /// Runs `f`, a reduction of the last axis, over all of `axes` at once, each kept with size 1.
+    /// One reduction after another would share the gradient of ties unevenly.
+    fn over_axes(&self, axes: &[isize], f: impl FnOnce(&Tensor) -> Tensor) -> Tensor {
+        if self.dtype().is_quantized() {
+            return self.to_dtype(DType::F32).over_axes(axes, f);
+        }
+        let mut dims: Vec<usize> = axes.iter().map(|&a| self.axis(a)).collect();
+        dims.sort_unstable();
+        dims.dedup();
+        let mut order: Vec<usize> = (0..self.rank()).filter(|d| !dims.contains(d)).collect();
+        let size = |dims: &[usize]| dims.iter().map(|&d| self.shape()[d]).product::<usize>();
+        let flat = [size(&order), size(&dims)];
+        order.extend(&dims);
+        let mut shape = self.0.shape.clone();
+        dims.iter().for_each(|&d| shape[d] = 1);
+        let x = if order.is_sorted() {
+            self.clone()
+        } else {
+            self.permute(&order)
+        };
+        f(&x.reshape(&flat)).reshape(&shape)
+    }
+    fn whole(&self, f: impl FnOnce(&Tensor) -> Tensor) -> Tensor {
+        f(&self.reshape(&[self.len()])).reshape(&[])
+    }
+
+    /// The largest element, with shape `[]`. NaN if there is one, as every maximum and minimum
+    /// here but the `nan_` ones. Ties share the gradient evenly.
+    pub fn max(&self) -> Tensor {
+        self.whole(|x| x.max_axis(0))
+    }
+    pub fn min(&self) -> Tensor {
+        self.whole(|x| x.min_axis(0))
+    }
+    /// The product of all elements, with shape `[]`.
+    pub fn prod(&self) -> Tensor {
+        self.whole(|x| x.prod_axis(0))
+    }
+    /// Maximum over several axes, each kept with size 1: `torch.amax`.
+    pub fn max_axes(&self, axes: &[isize]) -> Tensor {
+        self.over_axes(axes, |x| x.max_axis(-1))
+    }
+    pub fn min_axes(&self, axes: &[isize]) -> Tensor {
+        self.over_axes(axes, |x| x.min_axis(-1))
+    }
+    pub fn prod_axes(&self, axes: &[isize]) -> Tensor {
+        self.over_axes(axes, |x| x.prod_axis(-1))
+    }
+    /// The largest element that is not NaN; NaN if all are.
+    pub fn nan_max(&self) -> Tensor {
+        self.whole(|x| x.nan_max_axis(0))
+    }
+    pub fn nan_min(&self) -> Tensor {
+        self.whole(|x| x.nan_min_axis(0))
+    }
+    /// [`Tensor::nan_max`] over one axis, kept with size 1.
+    pub fn nan_max_axis(&self, axis: isize) -> Tensor {
+        self.skip_nan(axis, f32::NEG_INFINITY, |x| x.max_axis(axis))
+    }
+    pub fn nan_min_axis(&self, axis: isize) -> Tensor {
+        self.skip_nan(axis, f32::INFINITY, |x| x.min_axis(axis))
+    }
+    fn skip_nan(&self, axis: isize, identity: f32, f: impl FnOnce(&Tensor) -> Tensor) -> Tensor {
+        if !self.dtype().is_float() {
+            return f(self);
+        }
+        let nan = self.is_nan();
+        f(&self.masked_fill(&nan, identity)).masked_fill(&nan.all_axis(axis), f32::NAN)
+    }
+    /// [`Tensor::max_axis`] and [`Tensor::argmax_axis`]: the values and the index of the first
+    /// maximum.
+    pub fn max_with_indices(&self, axis: isize) -> (Tensor, Tensor) {
+        (self.max_axis(axis), self.argmax_axis(axis))
+    }
+    pub fn min_with_indices(&self, axis: isize) -> (Tensor, Tensor) {
+        (self.min_axis(axis), self.argmin_axis(axis))
+    }
+
+    // ---- running extremes ----
+
+    /// The maximum so far along `axis` and its index, the last one if it repeats, as
+    /// `torch.cummax`. From the first NaN on, it is NaN.
+    pub fn cummax(&self, axis: isize) -> (Tensor, Tensor) {
+        self.running(axis, |a, b| a.maximum(b))
+    }
+    pub fn cummin(&self, axis: isize) -> (Tensor, Tensor) {
+        self.running(axis, |a, b| a.minimum(b))
+    }
+    fn running(&self, axis: isize, op: fn(&Tensor, &Tensor) -> Tensor) -> (Tensor, Tensor) {
+        if self.dtype().is_quantized() {
+            return self.to_dtype(DType::F32).running(axis, op);
+        }
+        let d = self.axis(axis);
+        let (axis, n) = (d as isize, self.shape()[d]);
+        // Doubling: after step `s` each element covers the `2^s` up to it.
+        let scan = |x: Tensor, op: fn(&Tensor, &Tensor) -> Tensor| {
+            let (mut x, mut step) = (x, 1);
+            while step < n {
+                let rest = op(
+                    &x.narrow(axis, step, n - step),
+                    &x.narrow(axis, 0, n - step),
+                );
+                x = Tensor::cat(&[&x.narrow(axis, 0, step), &rest], axis);
+                step *= 2;
+            }
+            x
+        };
+        let (best, idx) = no_grad(|| {
+            let x = self.detach();
+            let best = scan(x.clone(), op);
+            let hit = &x.eq(&best) | &x.is_nan();
+            let mut line = vec![1; self.rank()];
+            line[d] = n;
+            let positions = Tensor::from_i32((0..n as i32).collect(), &line, self.device());
+            let idx = scan(positions.expand(self.shape()).keep(&hit), |a, b| {
+                a.maximum(b)
+            });
+            (best, idx)
+        });
+        // The gradient of each value goes back to where it was picked from.
+        let (buf, from) = (best.0.buf.clone(), idx.clone());
+        let values = Tensor::typed_op(
+            buf,
+            best.0.shape.clone(),
+            best.dtype(),
+            &[self],
+            move |x, _, g| {
+                let zeros = Tensor::zeros(x[0].shape(), g.device());
+                vec![Some(
+                    zeros
+                        .scatter_along_axis(axis, &from, g, true)
+                        .to_dtype(x[0].dtype()),
+                )]
+            },
+        );
+        (values, idx)
+    }
+
+    // ---- statistics ----
+
+    /// The median over one axis, kept with size 1, and its index: the lower one of an even count,
+    /// as `torch.median`. NaN if there is one, with its first index. Sorting runs on the host.
+    pub fn median(&self, axis: isize) -> (Tensor, Tensor) {
+        let d = self.axis(axis);
+        let n = self.shape()[d];
+        assert!(n > 0, "median over an empty axis");
+        let order = self.sort_order(d, true);
+        let nans = self.is_nan().to_dtype(DType::I32).sum_axis(axis);
+        // Sorting leaves NaN at the end, in order.
+        let pick = |(line, &nans): (&[usize], &i32)| {
+            line[if nans > 0 {
+                n - nans as usize
+            } else {
+                (n - 1) / 2
+            }] as i32
+        };
+        let idx = order.chunks(n).zip(&nans.to_vec_i32()).map(pick).collect();
+        let idx = Tensor::from_i32(idx, nans.shape(), self.device());
+        (self.take_along_axis(axis, &idx), idx)
+    }
+    /// Variance over one axis, kept with size 1, dividing by the count minus `correction`: 1 for a
+    /// sample, as PyTorch does by default, or 0 for the whole population.
+    pub fn var(&self, axis: isize, correction: usize) -> Tensor {
+        self.var_mean(axis, correction).0
+    }
+    /// [`Tensor::var`] and the mean.
+    pub fn var_mean(&self, axis: isize, correction: usize) -> (Tensor, Tensor) {
+        let mean = self.mean_axis(axis);
+        let n = self.shape()[self.axis(axis)] as f32;
+        let var = self.as_float(|x| {
+            let centered = x - &mean.to_dtype(DType::F32);
+            &centered.square().sum_axis(axis) * (1.0 / (n - correction as f32))
+        });
+        (var, mean)
+    }
+    /// Covariance matrix of the columns of `[.., observations, variables]`, or of the rows of
+    /// `[.., variables, observations]`: `axis`, one of the last two, runs over the observations.
+    /// Divides as [`Tensor::var`] does.
+    pub fn cov(&self, axis: isize, correction: usize) -> Tensor {
+        let (d, r) = (self.axis(axis), self.rank());
+        assert!(
+            r >= 2 && d + 2 >= r,
+            "cov over axis {axis} of {:?}: it is not one of the last two",
+            self.shape()
+        );
+        self.as_float(|x| {
+            let centered = x - &x.mean_axis(axis);
+            let c = if d + 1 == r {
+                centered
+            } else {
+                centered.transpose(-1, -2)
+            };
+            &c.matmul(&c.transpose(-1, -2)) * (1.0 / (x.shape()[d] as f32 - correction as f32))
+        })
+    }
+}

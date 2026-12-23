@@ -26,8 +26,9 @@ pub use dtype::DType;
 pub use rng::Rng;
 pub use tensor::custom;
 pub use tensor::{
-    ConvOptions, Coordinates, Grads, GridMode, GridPadding, Interpolation, Nearest, PoolOptions,
-    Resize, RoiAlign, ScatterReduce, Tensor, Unique, no_grad,
+    ConvOptions, Coordinates, Grads, GridMode, GridPadding, Interpolation, Nearest, Operand, PadMode,
+    PoolOptions, PrintOptions, Resize, RoiAlign, ScatterReduce, Slice, Tensor, Tolerance, Unique, no_grad,
+    set_print_options,
 };
 
 #[derive(Debug)]

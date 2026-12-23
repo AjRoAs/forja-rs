@@ -80,18 +80,34 @@ pub enum Binary {
     Eq,
     Lt,
     Le,
+    /// The larger one, or NaN if either is. The same for `Min`.
     Max,
     Min,
-    /// `x^y` as C's `powf`: a negative base needs a whole exponent. Not on integers.
+    /// `x^y` as C's `powf`: a negative base needs a whole exponent. Integers wrap around, and with
+    /// a negative exponent the result is truncated, 0 for a base of 0.
     Pow,
     /// `x` where `y` is not 0, else 0, also when `x` is infinite or NaN: what selecting by a mask
     /// is built on.
     Keep,
+    /// The angle of the point `(y, x)`, given `y` first, in `[-pi, pi]`. Not on integers.
+    Atan2,
+    /// The exact remainder of the division truncated toward zero, with the sign of `x`: C's
+    /// `fmod`. An integer divided by 0 leaves 0.
+    Rem,
+    /// Bitwise, only on integers, as the next four.
+    And,
+    Or,
+    Xor,
+    /// `x` shifted left by `y` bits. 0 if `y` is not in `0..32`.
+    Shl,
+    /// The same to the right, copying the sign bit: a shift out of range leaves 0 or -1.
+    Shr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reduce {
     Sum,
+    /// NaN if any element is, as `Min`.
     Max,
     Min,
     Prod,
@@ -283,6 +299,10 @@ pub trait Backend: Send + Sync {
     fn download_async(&self, a: &Buf, words: usize) -> Download {
         Box::pin(std::future::ready(self.download(a, words)))
     }
+    /// Several [`Backend::download`]s, with a single wait where the backend can.
+    fn download_many(&self, parts: &[(&Buf, usize)]) -> Vec<Vec<u32>> {
+        parts.iter().map(|&(a, words)| self.download(a, words)).collect()
+    }
     /// Converts `len` elements. One of the types is `F32` or `I32` and the other is stored in it:
     /// `F16`, `BF16` and the quantized types in `F32`, `U8` and `Bool` in `I32`. Also between
     /// `F32` and `I32`, truncating. Never to a quantized type.
@@ -311,6 +331,11 @@ pub trait Backend: Send + Sync {
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf;
     /// Rows `idx` of an `[_, width]` matrix.
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf;
+    /// [`Backend::select`] with `count` indices that are already on the device, all in range.
+    /// `None` makes the caller read them first.
+    fn select_indexed(&self, _a: &Buf, _idx: &Buf, _count: usize, _width: usize) -> Option<Buf> {
+        None
+    }
     /// Adjoint of [`Backend::select`]: adds row `i` of `a` to row `idx[i]` of a `[rows, width]` zero matrix.
     fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf;
     /// Adjoint of the sliding-window view: sums overlapping windows back into the image.
@@ -405,6 +430,18 @@ pub trait Backend: Send + Sync {
     fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
         None
     }
+}
+
+/// Whether every stride of these `(size, stride)` is larger than all that the axes after it span,
+/// so that dividing by them in order finds the only position of an element.
+#[cfg(any(feature = "gpu", feature = "webgl"))]
+pub(crate) fn is_box(dims: &[(usize, usize)]) -> bool {
+    let mut span = 0;
+    dims.iter().rev().all(|&(size, stride)| {
+        let fits = stride > span;
+        span += size.saturating_sub(1) * stride;
+        fits
+    })
 }
 
 /// Drops unit axes and merges axes that are contiguous in every stride set.

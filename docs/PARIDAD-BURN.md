@@ -9,10 +9,10 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | Sección | Falta | A medias | Equivalente | Igual | No aplica | Total |
 |---|---|---|---|---|---|---|
 | [burn](#burn) | 0 | 0 | 0 | 0 | 1 | 1 |
-| [burn-tensor](#burn-tensor) | 59 | 25 | 39 | 15 | 38 | 176 |
-| [burn-std](#burn-std) | 16 | 21 | 17 | 1 | 42 | 97 |
+| [burn-tensor](#burn-tensor) | 46 | 21 | 56 | 15 | 38 | 176 |
+| [burn-std](#burn-std) | 7 | 16 | 31 | 1 | 42 | 97 |
 | [burn-core](#burn-core) | 38 | 4 | 14 | 3 | 13 | 72 |
-| [burn-nn](#burn-nn) | 97 | 36 | 61 | 10 | 3 | 207 |
+| [burn-nn](#burn-nn) | 97 | 33 | 64 | 10 | 3 | 207 |
 | [burn-optim](#burn-optim) | 59 | 13 | 19 | 0 | 21 | 112 |
 | [burn-train](#burn-train) | 224 | 8 | 0 | 0 | 0 | 232 |
 | [burn-dataset](#burn-dataset) | 0 | 0 | 48 | 5 | 0 | 53 |
@@ -36,8 +36,8 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-backend](#burn-backend) | 47 | 4 | 0 | 0 | 90 | 141 |
 | [feature](#feature) | 18 | 3 | 21 | 0 | 6 | 48 |
 | [onnx](#onnx) | 29 | 71 | 0 | 87 | 27 | 214 |
-| **Elementos** | 789 | 208 | 272 | 126 | 531 | 1926 |
-| **Con métodos, campos y variantes** | 3387 | 984 | 1554 | 254 | 2392 | 8571 |
+| **Elementos** | 767 | 196 | 306 | 126 | 531 | 1926 |
+| **Con métodos, campos y variantes** | 3199 | 926 | 1789 | 265 | 2392 | 8571 |
 
 - **Igual:** forja lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja hace lo mismo con otro nombre.
@@ -51,7 +51,6 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 
 | Tarjeta | | Filas | Elementos | Métodos y opciones sueltos |
 |---|---|---|---|---|
-| `t_ddf775a2` | Operaciones de tensor que faltan | 36 | 34 | 124 |
 | `t_5994ee74` | Capas, activaciones e inicializadores | 44 | 137 | 61 |
 | `t_5651b411` | Funciones de pérdida | 7 | 37 | 0 |
 | `t_577d5344` | Optimizadores, planificadores y precisión mixta | 12 | 72 | 5 |
@@ -91,27 +90,9 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
 | falta | `Tensor::{try_into_data, try_into_data_as, try_into_data_dtype, try_into_scalar, try_into_scalar_async, try_into_vec_as, try_to_data, try_to_data_as, try_to_data_dtype, try_to_vec_as}` | si la GPU falla al leer, forja hace `panic!` | `t_88cfe822` |
-| falta | `Tensor::{is_autodiff, is_require_grad, is_tracked}` | el campo `requires_grad` es privado | `t_ddf775a2` |
-| falta | `Tensor::{acos, acosh, asin, asinh, atan, atan2, atanh, cosh, hypot, sinh, tan}` | `examples/onnx_ops` compone las hiperbólicas y `tan`; los arcos no se pueden componer con precisión | `t_ddf775a2` |
-| falta | `Tensor::{fmod, fmod_scalar, remainder, remainder_scalar, round_to}` | se componen con `trunc`, `floor` y `round` | `t_ddf775a2` |
-| falta | `Tensor::{bitwise_and, bitwise_and_scalar, bitwise_left_shift, bitwise_left_shift_scalar, bitwise_not, bitwise_or, bitwise_or_scalar, bitwise_right_shift, bitwise_right_shift_scalar, bitwise_xor, bitwise_xor_scalar}` | necesitan variantes nuevas de `Binary` en todos los backends | `t_ddf775a2` |
-| falta | `Tensor::{all, all_dim, any, any_dim, bool_and, bool_not, bool_or, bool_xor}` | hoy, con `minimum`, `maximum` y `eq` sobre `Bool` | `t_ddf775a2` |
-| falta | `Tensor::{all_close, contains_nan, is_close, is_finite, is_inf, is_nan}` | se componen con comparaciones | `t_ddf775a2` |
-| falta | `Tensor::{max, max_abs, max_abs_dim, max_abs_dims, max_dims, min, min_dims, nan_max, nan_max_dim, nan_min, nan_min_dim, prod, prod_dims}` | solo hay reducciones de un eje | `t_ddf775a2` |
-| falta | `Tensor::{max_dim_with_indices, min_dim_with_indices}` | hoy, dos llamadas | `t_ddf775a2` |
-| falta | `Tensor::{cov, cummax, cummin, median, median_with_indices, var, var_mean, var_mean_bias}` | `var_axes` divide por `n`, no por `n - 1` | `t_ddf775a2` |
-| falta | `Tensor::{arange, arange_step, cartesian_grid, diag_mask, eye, one_hot_fill, tril_mask, triu_mask}` | hoy se crean en el host con `from_i32` | `t_ddf775a2` |
-| falta | `Tensor::{argwhere, argwhere_async, gather_nd, mask_scatter, mask_scatter_async, mask_select, mask_select_async, nonzero, nonzero_async, scatter_nd}` | `examples/onnx_ops` los compone leyendo los índices en el host | `t_ddf775a2` |
-| falta | `Tensor::{select_assign, select_dim, slice_assign, slice_fill}` | `put` y `tensor_scatter` cubren casos sueltos | `t_ddf775a2` |
-| falta | `Tensor::{chunk, iter_dim, roll, roll_dim, split, split_with_sizes, stack, sum_dims_squeeze}` | se componen con `narrow`, `cat` y `reshape` | `t_ddf775a2` |
-| falta | `Tensor::categorical` | sin muestreo de una distribución categórica | `t_ddf775a2` |
 | falta | `Tensor::{cross, dot}` | con el resto de productos de `burn-linalg` | `t_c463a62b` |
 | falta | `Tensor::{all_gather, all_reduce, all_to_all, broadcast, from_shards, into_shards, is_distributed, reduce_scatter, set_distributed, shard_dims, sharding}` | `parallel::DataParallel` promedia gradientes por la CPU y no reparte tensores | `t_bac63bb1` |
 | falta | `Tensor::capture_id` | identifica un tensor en un grafo capturado | `t_90eb5d8d` |
-| falta | `DimIter` | iterar por un eje | `t_ddf775a2` |
-| falta | `PrintOptions`, `set_print_options` | `Debug` solo escribe forma, tipo y dispositivo: falta mostrar los valores | `t_ddf775a2` |
-| falta | `DEFAULT_ATOL`, `DEFAULT_RTOL`, `check_closeness` | comparar tensores con tolerancia | `t_ddf775a2` |
-| falta | `cartesian_grid`, `GridIndexing`, `GridOptions`, `GridSparsity`, `IndexPos`, `meshgrid`, `meshgrid_stack` | rejillas de coordenadas | `t_ddf775a2` |
 | falta | `celu`, `hard_shrink`, `log_sigmoid`, `prelu`, `quiet_softmax`, `selu`, `shrink`, `soft_shrink`, `softmin`, `softsign`, `tanhshrink`, `threshold`, `thresholded_relu` | varias están compuestas en `examples/onnx_ops` | `t_5994ee74` |
 | falta | `AttentionCache` | caché por lotes con longitudes distintas en cada fila, y por páginas; `nn::KvCache` tiene una sola longitud | `t_5994ee74` |
 | falta | `adaptive_avg_pool1d`, `adaptive_avg_pool2d`, `adaptive_avg_pool3d` | pooling a un tamaño de salida | `t_5994ee74` |
@@ -129,20 +110,10 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | falta | `RemoteHost`, `RemoteOptions`, `RemoteServer` | cliente y servidor | `t_4edf298c` |
 | falta | `ShardOptions`, `DistributedContext` | tensores repartidos | `t_bac63bb1` |
 | falta | `Graph`, `capture` | grabar un tramo y repetirlo sin volver a encolar cada operación (grafos de CUDA) | `t_90eb5d8d` |
-| a medias | `transaction::Transaction` | `Tensor::to_vec`, `Tensor::to_vec_async`, una lectura por tensor; falta leer varios con una sola espera | `t_ddf775a2` |
-| a medias | `Tensor::select` | `Tensor::index_select`; falta que los índices puedan ser un tensor del dispositivo: hoy son `&[u32]` del host | `t_ddf775a2` |
-| a medias | `Tensor::{equal_elem, equal_scalar, greater_elem, greater_equal_elem, greater_equal_scalar, greater_scalar, lower_elem, lower_equal_elem, lower_equal_scalar, lower_scalar, not_equal_elem, not_equal_scalar}` | comparan dos tensores (`Tensor::gt`); falta comparar con un número sin crear uno con `Tensor::full` | `t_ddf775a2` |
-| a medias | `Tensor::{powf_scalar, powi_scalar}` | `Tensor::powf`, solo para bases no negativas; falta el exponente entero con base negativa sin crear un tensor | `t_ddf775a2` |
-| a medias | `Tensor::powi` | `Tensor::pow`; falta la potencia exacta de enteros: pasa por `f32` y pierde cifras desde 2^24 | `t_ddf775a2` |
 | a medias | `Tensor::to_device` | `Tensor::to_device` copia el valor; falta que el gradiente cruce de un dispositivo a otro, necesario para repartir un modelo | `t_bac63bb1` |
-| a medias | `Tensor::pad` | `Tensor::pad`, `Tensor::pad_value`; faltan los modos `Reflect` y `Edge` | `t_ddf775a2` |
-| a medias | `Tensor::{slice, slice_dim}` | `Tensor::narrow`, un eje y sin paso; falta cortar varios ejes con rangos, pasos e índices negativos | `t_ddf775a2` |
-| a medias | `Tensor::take` | `Tensor::index_select` con índices de un eje; faltan índices de cualquier rango | `t_ddf775a2` |
 | a medias | `Tensor::{quantize, quantize_dynamic}` | `Tensor::quantize` (formatos de GGUF), `BlockWeight::quantize` y `Tensor::quantize_linear`; falta elegir escala y tipo con un esquema general y cuantizar activaciones | `t_d980e06e` |
 | a medias | `TensorCreationOptions` | cada constructor de forja toma el dispositivo; falta dar el tipo al crear, hoy con `Tensor::to_dtype` después | `t_88cfe822` |
 | a medias | `DEFAULT_SOFTPLUS_THRESHOLD`, `softplus`, `softplus_with_threshold` | `Tensor::softplus`; faltan `beta` y el umbral | `t_5994ee74` |
-| a medias | `embedding` | `Tensor::select`; falta que los índices puedan ser un tensor del dispositivo | `t_ddf775a2` |
-| a medias | `interpolate`, `interpolate3d` | `Tensor::resize`, un eje por llamada, con más modos de coordenadas y antialias; falta Lanczos | `t_ddf775a2` |
 | a medias | `attention`, `attention_fallback` | `nn::attention` con GQA, máscara, causal y escala; faltan `softcap`, ventana deslizante y causal alineada arriba a la izquierda. La versión fusionada es de la tarjeta de velocidad de LLM, `t_c11d4f07` | `t_5994ee74` |
 | a medias | `cross_entropy_with_logits` | `Tensor::cross_entropy` con índices de clase; faltan probabilidades como objetivo | `t_5651b411` |
 | a medias | `CalibrationRange`, `QuantizationParameters`, `compute_q_params`, `compute_range` | `Session::calibrate` da el rango de cada valor de un grafo; falta para un tensor suelto y pasarlo a escala y cero | `t_d980e06e` |
@@ -152,6 +123,7 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | a medias | `Device::wgpu_options` | `Device::open`; faltan opciones de memoria y de tareas por envío | `t_88cfe822` |
 | a medias | `AdapterLuid`, `DeviceIdentity`, `PciAddress`, `PciVendor`, `PhysicalDevice`, `PhysicalGpu` | `DeviceInfo`; falta agrupar las API de una misma tarjeta | `t_88cfe822` |
 | a medias | `MemoryConfiguration`, `WgpuBackend`, `WgpuOptions`, `WgpuSetupOptions` | `Device::open`; faltan opciones de memoria, API gráfica y tareas por envío | `t_88cfe822` |
+| equivalente | `transaction::Transaction` | `Tensor::read_all` y `Tensor::read_all_async`: varios tensores con una sola espera |  |
 | equivalente | `Tensor::{add_scalar, deg2rad, div_scalar, mul_scalar, rad2deg, sub_scalar}` | los operadores `+ - * /` con un `f32` |  |
 | equivalente | `Tensor::log` | `Tensor::ln` |  |
 | equivalente | `Tensor::{argmax, argmin}` | `Tensor::argmax_axis`, `Tensor::argmin_axis` |  |
@@ -162,12 +134,16 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | equivalente | `Tensor::{argtopk, topk, topk_with_indices}` | `Tensor::topk`, que devuelve valores e índices |  |
 | equivalente | `Tensor::gather` | `Tensor::take_along_axis`, que lee los índices en el host |  |
 | equivalente | `Tensor::scatter` | `Tensor::scatter_along_axis` y `Tensor::scatter_reduce`, que leen los índices en el host |  |
+| equivalente | `Tensor::select` | `Tensor::take_axis`, con los índices en un tensor que no sale del dispositivo; `Tensor::index_select` con índices del host |  |
 | equivalente | `Tensor::repeat_dim` | `Tensor::repeat` |  |
 | equivalente | `Tensor::{equal, greater, greater_equal, lower, lower_equal, not_equal}` | `Tensor::eq`, `Tensor::ne`, `Tensor::gt`, `Tensor::ge`, `Tensor::lt`, `Tensor::le` |  |
+| equivalente | `Tensor::{equal_elem, equal_scalar, greater_elem, greater_equal_elem, greater_equal_scalar, greater_scalar, lower_elem, lower_equal_elem, lower_equal_scalar, lower_scalar, not_equal_elem, not_equal_scalar}` | `Tensor::eq`, `Tensor::ne`, `Tensor::gt`, `Tensor::ge`, `Tensor::lt` y `Tensor::le` aceptan un número |  |
 | equivalente | `Tensor::{mask_fill, mask_where}` | `Tensor::masked_fill`, `Tensor::where_` |  |
 | equivalente | `Tensor::{max_pair, min_pair}` | `Tensor::maximum`, `Tensor::minimum` |  |
 | equivalente | `Tensor::{clamp_max, clamp_min}` | `Tensor::clamp` con un límite infinito |  |
 | equivalente | `Tensor::powf` | `Tensor::pow` |  |
+| equivalente | `Tensor::{powf_scalar, powi_scalar}` | `Tensor::pow` acepta un número; `Tensor::powf` es más rápido con bases no negativas |  |
+| equivalente | `Tensor::powi` | `Tensor::pow`, exacto con enteros |  |
 | equivalente | `Tensor::{swap_dims, t, transpose}` | `Tensor::transpose` |  |
 | equivalente | `Tensor::movedim` | `Tensor::permute` |  |
 | equivalente | `Tensor::{flatten, squeeze, squeeze_dim, squeeze_dims, unsqueeze, unsqueeze_dim, unsqueeze_dims}` | `Tensor::reshape` |  |
@@ -182,11 +158,31 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | equivalente | `Tensor::{random, random_like}` | `Tensor::randn`, `Tensor::uniform`, con un `Rng` explícito |  |
 | equivalente | `Tensor::{autodiff, from_inner, require_grad, set_require_grad}` | `Tensor::requires_grad` |  |
 | equivalente | `Tensor::{inner, without_autodiff}` | `Tensor::detach` |  |
+| equivalente | `Tensor::{is_autodiff, is_require_grad, is_tracked}` | `Tensor::is_tracked` y `Tensor::is_leaf` |  |
 | equivalente | `Tensor::{grad, grad_remove, grad_replace}` | `Grads::get`, `Grads::remove`, `Grads::insert` |  |
 | equivalente | `Tensor::{gradient_checkpointing_strategy, with_gradient_checkpointing_strategy}` | `Tensor::checkpoint`: se elige el tramo a mano, no por operación |  |
+| equivalente | `Tensor::pad` | `Tensor::pad_mode`, `Tensor::pad` y `Tensor::pad_value` |  |
+| equivalente | `Tensor::{slice, slice_dim}` | `Tensor::slice` con `s!`; en un solo eje, `Tensor::narrow` |  |
+| equivalente | `Tensor::take` | `Tensor::take_axis` |  |
+| equivalente | `Tensor::{fmod, fmod_scalar, remainder, remainder_scalar, round_to}` | `Tensor::fmod`, `Tensor::remainder` (con un tensor o un número) y `Tensor::round_to` |  |
+| equivalente | `Tensor::{bitwise_and, bitwise_and_scalar, bitwise_left_shift, bitwise_left_shift_scalar, bitwise_not, bitwise_or, bitwise_or_scalar, bitwise_right_shift, bitwise_right_shift_scalar, bitwise_xor, bitwise_xor_scalar}` | los operadores `& \| ^ ! << >>`, con un tensor o un `i32` |  |
+| equivalente | `Tensor::{all, all_dim, any, any_dim, bool_and, bool_not, bool_or, bool_xor}` | los operadores `& \| ^ !` sobre `Bool`; `Tensor::any`, `Tensor::all`, `Tensor::any_axis` y `Tensor::all_axis` |  |
+| equivalente | `Tensor::{all_close, contains_nan, is_close, is_finite, is_inf, is_nan}` | `Tensor::is_nan`, `Tensor::is_inf`, `Tensor::is_finite`, `Tensor::is_close` y `Tensor::all_close`; contains_nan es `Tensor::is_nan` y `Tensor::any` |  |
+| equivalente | `Tensor::{max, max_abs, max_abs_dim, max_abs_dims, max_dims, min, min_dims, nan_max, nan_max_dim, nan_min, nan_min_dim, prod, prod_dims}` | `Tensor::max`, `Tensor::max_axes`, `Tensor::nan_max`, `Tensor::nan_max_axis` y sus parejas; max_abs es `Tensor::abs` y el máximo |  |
+| equivalente | `Tensor::{max_dim_with_indices, min_dim_with_indices}` | `Tensor::max_with_indices` y `Tensor::min_with_indices` |  |
+| equivalente | `Tensor::{cov, cummax, cummin, median, median_with_indices, var, var_mean, var_mean_bias}` | `Tensor::cummax`, `Tensor::cummin` y `Tensor::median` devuelven valores e índices; `Tensor::var`, `Tensor::var_mean` y `Tensor::cov` reciben la corrección (1 o 0) |  |
+| equivalente | `Tensor::{arange, arange_step, cartesian_grid, diag_mask, eye, one_hot_fill, tril_mask, triu_mask}` | `Tensor::arange`, `Tensor::eye`, `Tensor::tril_mask`, `Tensor::triu_mask`, `Tensor::diag_mask`, `Tensor::cartesian_grid` y `Tensor::one_hot_fill`. En las máscaras de forja es cierto lo que se conserva; en las de Burn, lo que se tapa |  |
+| equivalente | `Tensor::{argwhere, argwhere_async, gather_nd, mask_scatter, mask_scatter_async, mask_select, mask_select_async, nonzero, nonzero_async, scatter_nd}` | `Tensor::argwhere`, `Tensor::nonzero`, `Tensor::mask_select`, `Tensor::mask_scatter` (con versión asíncrona), `Tensor::gather_nd` y `Tensor::scatter_nd`, que leen los índices en el host |  |
+| equivalente | `Tensor::{select_assign, select_dim, slice_assign, slice_fill}` | `Tensor::index_put`, que lee los índices en el host, `Tensor::slice_assign`, `Tensor::slice_fill` y `Tensor::index_axis` |  |
+| equivalente | `Tensor::{chunk, iter_dim, roll, roll_dim, split, split_with_sizes, stack, sum_dims_squeeze}` | `Tensor::split`, `Tensor::split_sizes`, `Tensor::chunk`, `Tensor::iter_axis`, `Tensor::stack` y `Tensor::roll`; sum_dims_squeeze es `Tensor::sum_axes` y `Tensor::squeeze` |  |
+| equivalente | `Tensor::categorical` | `Tensor::categorical`, que sortea en el host |  |
 | equivalente | `einsum`, `EinsumOperand` | `Tensor::einsum` |  |
 | equivalente | `Gradients` | `Grads` |  |
 | equivalente | `read_sync`, `try_read_sync` | `Tensor::to_vec` |  |
+| equivalente | `DimIter` | `Tensor::iter_axis` |  |
+| equivalente | `PrintOptions`, `set_print_options` | `PrintOptions` y `set_print_options`; se imprime con `{}` |  |
+| equivalente | `DEFAULT_ATOL`, `DEFAULT_RTOL`, `check_closeness` | `Tensor::closeness` da el porcentaje por tolerancia; `Tensor::is_close` recibe las dos sin valores por defecto |  |
+| equivalente | `cartesian_grid`, `GridIndexing`, `GridOptions`, `GridSparsity`, `IndexPos`, `meshgrid`, `meshgrid_stack` | `Tensor::cartesian_grid` y `Tensor::meshgrid`, con `Tensor::stack` para juntarlas |  |
 | equivalente | `affine_grid_2d` | `Tensor::affine_grid`, también en 3D |  |
 | equivalente | `gelu`, `gelu_approximate` | `Tensor::gelu_erf` y `Tensor::gelu`: los nombres están al revés que en Burn |  |
 | equivalente | `hardtanh`, `relu6` | `Tensor::clamp` |  |
@@ -197,9 +193,11 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | equivalente | `max_pool1d`, `max_pool2d`, `max_pool3d` | `Tensor::max_pool` |  |
 | equivalente | `max_pool1d_with_indices`, `max_pool2d_with_indices`, `max_pool3d_with_indices` | `Tensor::max_pool_with_indices` |  |
 | equivalente | `fold4d`, `unfold4d` | `Tensor::unfold`, `Tensor::fold` |  |
+| equivalente | `embedding` | `Tensor::take_axis` |  |
 | equivalente | `linear` | `Tensor::matmul_t` |  |
 | equivalente | `layer_norm` | `Tensor::normalize` |  |
 | equivalente | `BatchNormTrainOutput`, `batch_norm`, `batch_norm_train` | `nn::BatchNorm` |  |
+| equivalente | `interpolate`, `interpolate3d` | `Tensor::resize`, un eje por llamada, con más modos de coordenadas y antialias |  |
 | equivalente | `Device` | `Device` |  |
 | equivalente | `Device::{cuda, flex, new, vulkan, webgpu, wgpu}` | `Device::open` con `cuda:N`, `gpu:N` o `cpu` |  |
 | equivalente | `Device::enumerate` | `Device::list` |  |
@@ -208,6 +206,7 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | igual | `Tensor` | `Tensor` |  |
 | igual | `Tensor::{abs, backward, cat, ceil, clamp, cos, cumprod, cumsum, detach, device, dtype, einsum, erf, exp, expand, expm1, flip, floor, full, len, log1p, matmul, mean, narrow, one_hot, ones, permute, rank, recip, repeat, reshape, round, shape, sign, sin, sqrt, square, sum, tanh, tril, triu, trunc, zeros}` | mismo nombre |  |
 | igual | `Tensor::{add, div, mul, neg, sub}` | los operadores `+ - * /` |  |
+| igual | `Tensor::{acos, acosh, asin, asinh, atan, atan2, atanh, cosh, hypot, sinh, tan}` | `Tensor::atan2`, `Tensor::hypot` y las demás, con el mismo nombre |  |
 | igual | `bf16`, `f16` | tipos del crate `half`; en un tensor, `DType::F16` y `DType::BF16` |  |
 | igual | `elu`, `glu`, `hard_sigmoid`, `hard_swish`, `leaky_relu`, `log_softmax`, `mish`, `relu`, `sigmoid`, `silu`, `softmax`, `tanh` | mismo nombre |  |
 | no aplica | `Tensor::{can_mut, extract, inplace}` | los tensores de forja son inmutables y se toman por referencia, así que no hay que sacar el valor para operar |  |
@@ -229,19 +228,15 @@ Tipos básicos que Burn reexporta.
 
 | Estado | En Burn | En forja | Tarjeta |
 |---|---|---|---|
-| falta | `Tolerance`, `TensorData::{assert_approx_eq, assert_eq, assert_within_range, assert_within_range_inclusive, check_approx_eq, check_eq}` | comparar con tolerancia y decir dónde difieren | `t_ddf775a2` |
 | falta | `ExecutionError` | recuperarse de un fallo de la GPU, como quedarse sin memoria | `t_88cfe822` |
 | falta | `DeviceSettings` | tipo por defecto del dispositivo | `t_88cfe822` |
-| falta | `s`, `SliceOps`, `Slice`, `SliceArg`, `SliceIter` | rangos con paso sobre varios ejes | `t_ddf775a2` |
-| falta | `IntRange`, `IntRangeArg`, `IntRangeError` | rangos de enteros para `arange` | `t_ddf775a2` |
 | falta | `DistributedConfig`, `ReduceOperation`, `ReshardingTally`, `Sharding`, `Shards` | tensores repartidos | `t_bac63bb1` |
 | a medias | `DType::{F64, I64, U64}` | `DType::F64`, `DType::I64` y `DType::U64` se guardan enteros; falta calcular en 64 bits | `t_c0e0fbd0` |
-| a medias | `Distribution`, `DistributionSampler`, `DistributionSamplerKind` | `Tensor::randn`, `Tensor::uniform`; falta Bernoulli, y media y desviación en la normal | `t_ddf775a2` |
 | a medias | `AttentionModuleOptions`, `CausalAlignment` | `nn::attention` admite `causal` y `scale`; faltan `softcap`, `sliding_window` y la alineación `TopLeft` | `t_5994ee74` |
-| a medias | `InterpolateMode` | `Interpolation`; falta `Lanczos3` | `t_ddf775a2` |
-| a medias | `PadMode` | `Tensor::pad_value`; faltan `Reflect` y `Edge` | `t_ddf775a2` |
 | a medias | `BlockLayout`, `Calibration`, `QParamTensor`, `QParams`, `QuantAcc`, `QuantConfig`, `QuantPropagation`, `BlockExtent`, `BlockScale`, `BlockSize`, `QuantScheme`, `QuantStore`, `QuantValue`, `ScaleDtype` | `BlockFormat` y los `DType` de GGUF cubren pesos de 2 a 8 bits, NVFP4 y MX; falta un esquema con bloques de cualquier forma, a lo largo de cualquier eje, que valga también para activaciones | `t_d980e06e` |
 | equivalente | `TensorData` | `Vec<f32>`, `Vec<i32>` o bytes con `Tensor::from_vec`, `Tensor::to_vec`, `Tensor::from_bytes` |  |
+| equivalente | `Tolerance`, `TensorData::{assert_approx_eq, assert_eq, assert_within_range, assert_within_range_inclusive, check_approx_eq, check_eq}` | `Tolerance`, `Tensor::check_close`, `Tensor::assert_close` y `Tensor::assert_within` |  |
+| equivalente | `Distribution`, `DistributionSampler`, `DistributionSamplerKind` | `Tensor::uniform`, `Tensor::randn`, `Tensor::normal` y `Tensor::bernoulli` |  |
 | equivalente | `RandomKey` | `Rng`, que se guarda con `Rng::state` |  |
 | equivalente | `download_file_as_bytes` | `download::download` de forja-data: a un fichero, con barra de progreso en un terminal y SHA-256 |  |
 | equivalente | `AvgPoolOptions`, `MaxPoolOptions` | `PoolOptions` |  |
@@ -249,9 +244,13 @@ Tipos básicos que Burn reexporta.
 | equivalente | `UnfoldOptions` | los argumentos de `Tensor::unfold` |  |
 | equivalente | `GridSampleMode`, `GridSampleOptions`, `GridSamplePaddingMode` | `GridMode`, `GridPadding`; además, cúbico |  |
 | equivalente | `CoordinateTransformMode` | `Coordinates`, con 6 modos |  |
+| equivalente | `InterpolateMode` | `Interpolation`; el Lanczos de Burn es `Interpolation::Lanczos` con `exclude_outside` |  |
 | equivalente | `InterpolateMode::{Bicubic, Bilinear, Nearest, NearestExact}` | `Interpolation::Cubic`, `Interpolation::Linear`, `Nearest::Floor`, `Nearest::RoundPreferCeil` |  |
 | equivalente | `Interpolate3dOptions`, `InterpolateOptions` | `Resize` y los argumentos de `Tensor::resize` |  |
 | equivalente | `IndexingUpdateOp` | `ScatterReduce`, que además tiene la media |  |
+| equivalente | `PadMode` | `PadMode`, que además tiene `Circular` |  |
+| equivalente | `s`, `SliceOps`, `Slice`, `SliceArg`, `SliceIter` | `Slice` y `s!` |  |
+| equivalente | `IntRange`, `IntRangeArg`, `IntRangeError` | `Tensor::arange` recibe inicio, fin y paso |  |
 | igual | `DType` | `DType`, con más tipos |  |
 | no aplica | `DType::{Flex32, QFloat, finfo, is_int, is_uint, name}` | `Flex32` es de CubeCL; los cuantizados son tipos normales en forja y el resto son consultas sobre el `enum` |  |
 | no aplica | `BoolDType`, `BoolStore`, `FloatDType`, `IntDType` | subconjuntos de `DType` para distinguirlos en compilación |  |
@@ -347,8 +346,6 @@ Las capas de forja son `struct` con campos públicos; las opciones que en Burn v
 | a medias | `TransformerEncoder`, `TransformerEncoderConfig`, `TransformerEncoderInput`, `TransformerEncoderLayer`, `PositionWiseFeedForward`, `PositionWiseFeedForwardConfig` | `nn::TransformerBlock`: norma antes, GELU y 4 veces el ancho; faltan norma después, otra activación o ancho, dropout y máscaras | `t_5994ee74` |
 | a medias | `DeformConv2d`, `DeformConv2dConfig` | `Tensor::deform_conv`; falta la capa | `t_5994ee74` |
 | a medias | `PaddingConfig1d`, `PaddingConfig2d`, `PaddingConfig3d` | `ConvOptions::padding`, distinto a cada lado; falta `Same` | `t_5994ee74` |
-| a medias | `InterpolateMode` | `Interpolation`; falta `Lanczos` | `t_ddf775a2` |
-| a medias | `Embedding`, `EmbeddingConfig` | `nn::Embedding`; falta que los índices puedan ser un tensor del dispositivo: hoy son `&[u32]` del host | `t_ddf775a2` |
 | a medias | `BiLstm`, `BiLstmConfig`, `Lstm`, `LstmConfig` | `nn::Lstm`, de varias capas y bidireccional, y `nn::lstm` con estado inicial; faltan en la capa el estado inicial, recorte, activaciones propias y `input_forget` | `t_5994ee74` |
 | a medias | `BiGru`, `BiGruConfig`, `Gru`, `GruConfig` | `nn::gru`, una dirección con los pesos como argumento; faltan la capa, el recorte y otras activaciones | `t_5994ee74` |
 | a medias | `BiRnn`, `BiRnnConfig`, `Rnn`, `RnnConfig` | `nn::rnn`, una dirección con los pesos como argumento; faltan la capa y el recorte | `t_5994ee74` |
@@ -365,7 +362,9 @@ Las capas de forja son `struct` con campos públicos; las opciones que en Burn v
 | equivalente | `MaxPool1d`, `MaxPool1dConfig`, `MaxPool2d`, `MaxPool2dConfig`, `MaxPool3d`, `MaxPool3dConfig` | `Tensor::max_pool` con `PoolOptions` |  |
 | equivalente | `Fold4d`, `Fold4dConfig`, `Unfold4d`, `Unfold4dConfig` | `Tensor::fold`, `Tensor::unfold` |  |
 | equivalente | `Interpolate1d`, `Interpolate1dConfig`, `Interpolate2d`, `Interpolate2dConfig`, `Interpolate3d`, `Interpolate3dConfig` | `Tensor::resize`, un eje por llamada |  |
+| equivalente | `InterpolateMode` | `Interpolation`; el Lanczos de Burn es `Interpolation::Lanczos` con `exclude_outside` |  |
 | equivalente | `InterpolateMode::{Cubic, Linear, Nearest, NearestExact}` | `Interpolation::Cubic`, `Interpolation::Linear`, `Interpolation::Nearest` |  |
+| equivalente | `Embedding`, `EmbeddingConfig` | `nn::Embedding`: `lookup` con un tensor de índices, `forward` con índices del host |  |
 | equivalente | `Dropout`, `DropoutConfig` | `nn::dropout`, con un `Rng` explícito |  |
 | equivalente | `InstanceNorm`, `InstanceNormConfig` | `nn::GroupNorm` con un grupo por canal |  |
 | equivalente | `RnnState`, `LstmState`, `OptionalInitialLstmState` | los tensores `h` y `c` de `nn::lstm` |  |

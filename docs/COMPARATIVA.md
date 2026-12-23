@@ -68,8 +68,9 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Convolución | ✅ 1D, 2D, 3D, traspuesta y deformable, con grupos y dilatación | ✅ | ✅ |
 | Pooling | ✅ máximo (con índices), medio y Lp, de 1D a 3D; `MaxUnpool` y `RoiAlign` | ✅ | ✅ |
 | Normalización | ✅ Layer, Batch, Group, Instance, RMS y Lp | ✅ | ✅ |
-| Interpolación | ✅ vecino, lineal y cúbica, con antialias; `grid_sample` y `affine_grid` | ✅ | 🟡 sin antialias |
-| Índices, orden y máscaras | 🟡 `gather`, `scatter`, `topk`, `sort`, `where`, `tril`, `unique`, `scatter_reduce`; los índices pasan por la CPU, y faltan `nonzero`, `gather_nd`, `mask_select` y cortes con paso | ✅ | 🟡 sin `unique` |
+| Interpolación | ✅ vecino, lineal, cúbica y Lanczos, con antialias; `grid_sample` y `affine_grid` | ✅ | 🟡 sin antialias |
+| Índices, orden y máscaras | 🟡 `gather`, `scatter`, `topk`, `sort`, `median`, `where`, `unique`, `nonzero`, `gather_nd`, `mask_select`, cortes con paso (`s![1..3, ..;2]`). En `take_axis` (y `Embedding::lookup`) los índices no salen del dispositivo; en el resto pasan por la CPU | ✅ | 🟡 sin `unique` |
+| Matemáticas | ✅ trigonométricas, hiperbólicas y sus inversas, `fmod`, `remainder`, operaciones de bits y potencias enteras exactas, `cummax`, `var`, `cov` | ✅ | ✅ |
 | Atención y transformer | 🟡 atención con GQA, máscaras, RoPE y caché KV; sin atención fusionada | ✅ | ✅ |
 | Recurrentes | ✅ LSTM (también con mirillas), GRU y RNN | ✅ | ✅ |
 | FFT y ventanas | ✅ DFT, rfft, irfft, STFT, Hann, Hamming, Blackman; sin STFT inversa, y de coste `O(n²)` | ✅ | ✅ con STFT inversa |
@@ -77,7 +78,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Funciones de pérdida | 2 | más de 20 | 18 |
 | Optimizadores | 2: SGD, AdamW | 15 | 11 |
 
-Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/torch_ops.rs` (fixtures de `scripts/gen_ops_fixtures.py`). Los planificadores, el recorte de gradientes y LoRA (con las fórmulas de PEFT), en `tests/training.rs` (fixtures de `scripts/gen_train_fixtures.py`).
+Todas las de la tabla se comprueban contra PyTorch, con gradientes, en `tests/torch_ops.rs` (fixtures de `scripts/gen_ops_fixtures.py`) y `tests/tensor_ops.rs` (`scripts/gen_tensor_fixtures.py`). Los planificadores, el recorte de gradientes y LoRA (con las fórmulas de PEFT), en `tests/training.rs` (fixtures de `scripts/gen_train_fixtures.py`).
 
 ## Operadores de ONNX
 

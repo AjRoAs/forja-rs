@@ -210,6 +210,11 @@ impl Embedding {
     pub fn forward(&self, idx: &[u32]) -> Tensor {
         self.weight.get().select(idx)
     }
+    /// `[..idx.shape(), size]` for an integer tensor of any shape, which stays on the device: see
+    /// [`Tensor::take_axis`].
+    pub fn lookup(&self, idx: &Tensor) -> Tensor {
+        self.weight.get().take_axis(0, idx)
+    }
     pub fn params(&self) -> Vec<(String, Param)> {
         vec![("weight".into(), self.weight.clone())]
     }

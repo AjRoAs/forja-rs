@@ -169,6 +169,64 @@ float erfc(float x) {{ return x >= 0.0 ? erfc_pos(x) : 2.0 - erfc_pos(-x); }}\n"
     )
 }
 
+/// This and the next ones are the functions of `gpu.rs` in GLSL; the reasons are there.
+const NAN_FN: &str = "bool is_nan(float x) { return (floatBitsToUint(x) & 0x7fffffffu) > 0x7f800000u; }
+float mx(float x, float y) { return is_nan(x) || (!is_nan(y) && x > y) ? x : y; }
+float mn(float x, float y) { return is_nan(x) || (!is_nan(y) && x < y) ? x : y; }
+int mx(int x, int y) { return max(x, y); }
+int mn(int x, int y) { return min(x, y); }
+";
+
+const ATAN2_FN: &str = "float angle(float y, float x) {
+    uint by = floatBitsToUint(y), bx = floatBitsToUint(x);
+    uint ay = by & 0x7fffffffu, ax = bx & 0x7fffffffu;
+    uint hi = max(ax, ay), lo = min(ax, ay);
+    if (hi > 0x7f800000u) { return uintBitsToFloat(0x7fc00000u); }
+    float t = lo == 0u ? 0.0 : lo == 0x7f800000u ? 1.0 : uintBitsToFloat(lo) / uintBitsToFloat(hi);
+    float r = 0.0;
+    if (t > 0.41421357) { t = (t - 1.0) / (t + 1.0); r = 0.78539816; }
+    float z = t * t;
+    r += (((0.0805374449538 * z - 0.138776856032) * z + 0.199777106478) * z - 0.333329491539) * z * t + t;
+    if (ay > ax) { r = 1.57079633 - r; }
+    if ((bx >> 31) != 0u) { r = 3.14159265 - r; }
+    return uintBitsToFloat(floatBitsToUint(r) | (by & 0x80000000u));
+}
+";
+
+const REM_FN: &str = "float rem(float x, float y) {
+    uint sign = floatBitsToUint(x) & 0x80000000u;
+    uint a = floatBitsToUint(x) & 0x7fffffffu, b = floatBitsToUint(y) & 0x7fffffffu;
+    if (b == 0u || a >= 0x7f800000u || b > 0x7f800000u) { return uintBitsToFloat(0x7fc00000u); }
+    if (a < b) { return x; }
+    int ea = int(a >> 23), eb = int(b >> 23);
+    uint m = a & 0x7fffffu, n = b & 0x7fffffu;
+    if (ea > 0) { m |= 0x800000u; } else { ea = 1; }
+    if (eb > 0) { n |= 0x800000u; } else { eb = 1; }
+    while (n < 0x800000u) { n <<= 1; eb--; }
+    while (m < 0x800000u) { m <<= 1; ea--; }
+    for (; ea > eb; ea--) { if (m >= n) { m -= n; } m <<= 1; }
+    if (m >= n) { m -= n; }
+    if (m == 0u) { return uintBitsToFloat(sign); }
+    while (m < 0x800000u) { m <<= 1; ea--; }
+    m = ea > 0 ? (m & 0x7fffffu) | (uint(ea) << 23) : m >> uint(1 - ea);
+    return uintBitsToFloat(m | sign);
+}
+int rem(int x, int y) {
+    if (y == 0 || y == -1) { return 0; }
+    // GLSL leaves the sign of a negative operand open.
+    int r = int(uint(abs(x)) % uint(abs(y)));
+    return x < 0 ? -r : r;
+}
+";
+
+const POW_INT_FN: &str = "int pwi(int x, int y) {
+    if (y < 0) { return x == 1 ? 1 : x == -1 ? 1 - 2 * (y & 1) : 0; }
+    int r = 1;
+    for (; y > 0; y >>= 1) { if ((y & 1) != 0) { r *= x; } x *= x; }
+    return r;
+}
+";
+
 /// C's `powf` for GLSL, whose `pow` is undefined for negative bases.
 const POW_FN: &str = "float pw(float x, float y) {
     if (y == 0.0) { return 1.0; }
@@ -673,17 +731,32 @@ impl Backend for WebGl {
             Binary::Eq => "T(x == y)",
             Binary::Lt => "T(x < y)",
             Binary::Le => "T(x <= y)",
-            Binary::Max => "max(x, y)",
-            Binary::Min => "min(x, y)",
+            Binary::Max => "mx(x, y)",
+            Binary::Min => "mn(x, y)",
+            Binary::Pow if ty == DType::I32 => "pwi(x, y)",
             Binary::Pow => "pw(x, y)",
             Binary::Keep => "y != T(0) ? x : T(0)",
+            Binary::Atan2 => "angle(x, y)",
+            Binary::Rem => "rem(x, y)",
+            Binary::And => "x & y",
+            Binary::Or => "x | y",
+            Binary::Xor => "x ^ y",
+            Binary::Shl => "uint(y) < 32u ? x << (y & 31) : 0",
+            Binary::Shr => "x >> min(uint(y), 31u)",
         };
         let len: usize = shape.iter().product();
         let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
         let rank = sizes.len();
         let head = || {
-            let pow = if op == Binary::Pow { POW_FN } else { "" };
-            format!("{}{pow}uint f(uint u, uint v) {{ T x = LOAD(u); T y = LOAD(v); return SAVE({expr}); }}\n", glsl(ty))
+            let functions = match op {
+                Binary::Pow if ty == DType::I32 => POW_INT_FN,
+                Binary::Pow => POW_FN,
+                Binary::Max | Binary::Min => NAN_FN,
+                Binary::Atan2 => ATAN2_FN,
+                Binary::Rem => REM_FN,
+                _ => "",
+            };
+            format!("{}{functions}uint f(uint u, uint v) {{ T x = LOAD(u); T y = LOAD(v); return SAVE({expr}); }}\n", glsl(ty))
         };
         let lane = if ty == DType::I32 { "i32" } else { "f32" };
         let inputs = [raw(a), raw(b)];
@@ -714,8 +787,8 @@ impl Backend for WebGl {
     fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
         let (init, step) = match op {
             Reduce::Sum => ("T(0)", "acc + v"),
-            Reduce::Max => ("LOAD(A(base))", "max(acc, v)"),
-            Reduce::Min => ("LOAD(A(base))", "min(acc, v)"),
+            Reduce::Max => ("LOAD(A(base))", "mx(acc, v)"),
+            Reduce::Min => ("LOAD(A(base))", "mn(acc, v)"),
             Reduce::Prod => ("T(1)", "acc * v"),
         };
         let key = format!("reduce_{op:?}_{}", if ty == DType::I32 { "i32" } else { "f32" });
@@ -724,7 +797,7 @@ impl Backend for WebGl {
             let parts = n.div_ceil(REDUCE_FAN);
             let source = || {
                 words(&format!(
-                    "{}uint word(int i) {{
+                    "{}{NAN_FN}uint word(int i) {{
     int col = i % p[1]; i /= p[1];
     int first = i % p[2] * {REDUCE_FAN};
     int count = min({REDUCE_FAN}, p[0] - first);
@@ -754,15 +827,28 @@ impl Backend for WebGl {
         self.run(&format!("gather{rank}"), source, &[raw(a)], &params, v.len())
     }
 
+    fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {
+        // An empty part has no texture to read.
+        if outer * na == 0 || outer * nb == 0 {
+            return None;
+        }
+        let source = || {
+            words(
+                "uint word(int i) {
+    int row = i / (p[0] + p[1]), col = i % (p[0] + p[1]);
+    return col < p[0] ? A(row * p[0] + col) : B(row * p[1] + col - p[0]);
+}",
+            )
+        };
+        Some(self.run("concat", source, &[raw(a), raw(b)], &[na as i32, nb as i32], outer * (na + nb)))
+    }
+
     fn scatter(&self, a: &Buf, v: &View, len: usize) -> Buf {
         // Runs over the output: an element is inside the view when every stride, largest first,
         // divides out with an in-range index. Holds for the box-shaped views `Tensor` builds.
         let mut dims: Vec<(usize, usize)> = v.sizes.iter().copied().zip(v.strides.iter().copied()).collect();
         dims.retain(|d| d.0 != 1);
-        assert!(
-            dims.windows(2).all(|w| w[0].1 >= w[1].0 * w[1].1),
-            "scatter needs a non-overlapping row-major view"
-        );
+        assert!(super::is_box(&dims), "scatter needs a non-overlapping row-major view");
         let mut params = vec![v.offset as i32];
         params.extend(dims.iter().flat_map(|d| [d.0 as i32, d.1 as i32]));
         let source = || {
@@ -797,9 +883,12 @@ impl Backend for WebGl {
     }
 
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {
-        let table = self.upload_words(idx.to_vec());
+        self.select_indexed(a, &self.upload(idx.to_vec()), idx.len(), width).unwrap()
+    }
+
+    fn select_indexed(&self, a: &Buf, idx: &Buf, count: usize, width: usize) -> Option<Buf> {
         let source = || words("uint word(int i) { return A(int(B(i / p[0])) * p[0] + i % p[0]); }");
-        self.run("select", source, &[raw(a), &table], &[width as i32], idx.len() * width)
+        Some(self.run("select", source, &[raw(a), raw(idx)], &[width as i32], count * width))
     }
 
     fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {

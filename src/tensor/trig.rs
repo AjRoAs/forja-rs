@@ -1,0 +1,206 @@
+//! Trigonometric and hyperbolic functions with their inverses, and remainders.
+//!
+//! All but `atan2` and `fmod` are composed, each in the form that keeps its digits near 0 and does
+//! not overflow early. Gradients use the closed formulas, as PyTorch does.
+
+use super::*;
+use std::f32::consts::LN_2;
+
+impl Tensor {
+    /// `f`, computed in `F32` without a graph, with the gradient that `grad` gives from the input,
+    /// the output and the gradient of the output.
+    fn closed(
+        &self,
+        f: impl FnOnce(&Tensor) -> Tensor,
+        grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
+    ) -> Tensor {
+        self.as_float(|x| {
+            let y = no_grad(|| f(x));
+            Tensor::op(y.0.buf.clone(), y.0.shape.clone(), &[x], move |x, y, g| {
+                vec![Some(grad(&x[0], y, g))]
+            })
+        })
+    }
+    /// The same for two inputs that broadcast.
+    fn closed2(
+        &self,
+        rhs: &Tensor,
+        f: impl FnOnce(&Tensor, &Tensor) -> Tensor,
+        grad: impl Fn(&Tensor, &Tensor, &Tensor, &Tensor) -> [Tensor; 2] + Send + Sync + 'static,
+    ) -> Tensor {
+        let dtype = self.dtype().promote(rhs.dtype());
+        let (a, b) = (self.to_dtype(DType::F32), rhs.to_dtype(DType::F32));
+        let y = no_grad(|| f(&a, &b));
+        let y = Tensor::op(
+            y.0.buf.clone(),
+            y.0.shape.clone(),
+            &[&a, &b],
+            move |x, y, g| {
+                let grads = grad(&x[0], &x[1], y, g);
+                grads
+                    .into_iter()
+                    .zip(x)
+                    .map(|(g, x)| Some(g.sum_to(x.shape())))
+                    .collect()
+            },
+        );
+        if dtype.is_float() {
+            y.to_dtype(dtype)
+        } else {
+            y
+        }
+    }
+
+    pub fn tan(&self) -> Tensor {
+        self.closed(|x| &x.sin() / &x.cos(), |_, y, g| g * &(y.square() + 1.0))
+    }
+    pub fn asin(&self) -> Tensor {
+        self.closed(|x| x.atan2(&x.other_leg()), |x, _, g| g / &x.other_leg())
+    }
+    pub fn acos(&self) -> Tensor {
+        self.closed(
+            |x| x.other_leg().atan2(x),
+            |x, _, g| (g / &x.other_leg()).neg(),
+        )
+    }
+    /// `sqrt(1 - x^2)`, precise near 1.
+    fn other_leg(&self) -> Tensor {
+        (&(self + 1.0) * &(self.neg() + 1.0)).sqrt()
+    }
+    pub fn atan(&self) -> Tensor {
+        self.closed(|x| x.atan2(1.0), |x, _, g| g / &(x.square() + 1.0))
+    }
+    /// The angle of the point `(rhs, self)` in `[-pi, pi]`, as `torch.atan2`. The gradient at the
+    /// origin is 0.
+    pub fn atan2(&self, rhs: impl Operand) -> Tensor {
+        let rhs = rhs.operand(self);
+        if !self.dtype().promote(rhs.dtype()).is_float() {
+            return self.to_dtype(DType::F32).atan2(&rhs.to_dtype(DType::F32));
+        }
+        self.binary(&rhs, Binary::Atan2, |a, b, _, g| {
+            let r = &a.square() + &b.square();
+            let g = (g / &r).keep(&r.gt(0.0));
+            [Some(&g * b), Some((&g * a).neg())]
+        })
+    }
+    pub fn sinh(&self) -> Tensor {
+        self.closed(
+            |x| {
+                // Halves of the exponent, so that it overflows only where the result does.
+                let h = (&x.abs() * 0.5).exp();
+                let large = &(&(&h * 0.5) * &h) - &(&(&h.recip() * 0.5) / &h);
+                // The subtraction cancels near 0.
+                let z = x.square();
+                let mut p = &z * (1.0 / 362880.0) + 1.0 / 5040.0;
+                for c in [1.0 / 120.0, 1.0 / 6.0] {
+                    p = &p * &z + c;
+                }
+                let small = x + &(&(&p * &z) * x);
+                Tensor::where_(&x.abs().lt(1.0), &small, &(&large * &x.sign()))
+            },
+            |x, _, g| g * &x.cosh(),
+        )
+    }
+    pub fn cosh(&self) -> Tensor {
+        self.closed(
+            |x| {
+                let h = (&x.abs() * 0.5).exp();
+                &(&(&h * 0.5) * &h) + &(&(&h.recip() * 0.5) / &h)
+            },
+            |x, _, g| g * &x.sinh(),
+        )
+    }
+    pub fn asinh(&self) -> Tensor {
+        self.closed(
+            |x| {
+                let a = x.abs();
+                let s = a.square();
+                let y = (&a + &(&s / &((&s + 1.0).sqrt() + 1.0))).log1p();
+                // The square overflows long before the logarithm matters.
+                let y = Tensor::where_(&a.gt(1e4), &(a.ln() + LN_2), &y);
+                &y * &x.sign()
+            },
+            |x, _, g| g / &x.hypot(1.0),
+        )
+    }
+    /// NaN below 1.
+    pub fn acosh(&self) -> Tensor {
+        self.closed(
+            |x| {
+                let t = x - 1.0;
+                let y = (&t + &(&t * &(&t + 2.0)).sqrt()).log1p();
+                let y = Tensor::where_(&x.gt(1e4), &(x.ln() + LN_2), &y);
+                y.masked_fill(&x.lt(1.0), f32::NAN)
+            },
+            |x, _, g| &(g / &(x - 1.0).sqrt()) / &(x + 1.0).sqrt(),
+        )
+    }
+    pub fn atanh(&self) -> Tensor {
+        self.closed(
+            |x| {
+                let a = x.abs();
+                let y = (&(&a * 2.0) / &(a.neg() + 1.0)).log1p();
+                &(&y * 0.5) * &x.sign()
+            },
+            |x, _, g| g / &(&(x + 1.0) * &(x.neg() + 1.0)),
+        )
+    }
+    /// `sqrt(self^2 + rhs^2)` without overflowing on the way, as `torch.hypot`.
+    pub fn hypot(&self, rhs: impl Operand) -> Tensor {
+        self.closed2(
+            &rhs.operand(self),
+            |a, b| {
+                let (a, b) = (a.abs(), b.abs());
+                let (hi, lo) = (a.maximum(&b), a.minimum(&b));
+                let ratio = (&lo / &hi).keep(&hi.gt(0.0));
+                let y = &hi * &(ratio.square() + 1.0).sqrt();
+                // Infinite even next to NaN, as in C.
+                y.masked_fill(&(&a.is_inf() | &b.is_inf()), f32::INFINITY)
+            },
+            |a, b, y, g| {
+                let g = g / y;
+                [&g * a, &g * b]
+            },
+        )
+    }
+
+    // ---- remainders ----
+
+    /// The remainder of the division truncated toward zero, exact and with the sign of `self`:
+    /// `torch.fmod`. An integer divided by 0 leaves 0, and a float NaN.
+    pub fn fmod(&self, rhs: impl Operand) -> Tensor {
+        self.binary(&rhs.operand(self), Binary::Rem, |a, b, _, g| {
+            [Some(g.clone()), Some((g * &(a / b).trunc()).neg())]
+        })
+    }
+    /// The remainder of the division rounded down, with the sign of `rhs`: `torch.remainder`.
+    pub fn remainder(&self, rhs: impl Operand) -> Tensor {
+        let rhs = rhs.operand(self);
+        let floored = |a: &Tensor, b: &Tensor| {
+            let r = a.fmod(b);
+            let other_side = &(&r.lt(0) ^ &b.lt(0)) & &r.ne(0);
+            &r + &b.keep(&other_side)
+        };
+        if !self.dtype().promote(rhs.dtype()).is_float() {
+            return floored(self, &rhs);
+        }
+        self.closed2(&rhs, floored, |a, b, _, g| {
+            [g.clone(), (g * &(a / b).floor()).neg()]
+        })
+    }
+    /// Rounds to `decimals` places, halves to even, as `torch.round(decimals=..)`. Negative ones
+    /// round to tens, hundreds... The scaling is inexact, so a value next to a half may go either
+    /// way. The gradient is 0.
+    pub fn round_to(&self, decimals: i32) -> Tensor {
+        let scale = 10f32.powi(decimals.abs());
+        self.as_float(|x| {
+            // A division: the inverse of a power of ten is not exact.
+            let ten = Tensor::full(scale, &[], x.device());
+            if decimals >= 0 {
+                &(x * &ten).round() / &ten
+            } else {
+                &(x / &ten).round() * &ten
+            }
+        })
+    }
+}

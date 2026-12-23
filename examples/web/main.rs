@@ -26,6 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let fixtures = [
             read("torch.safetensors")?,
             read("torch_ops.safetensors")?,
+            read("torch_tensor.safetensors")?,
             read("ggml.safetensors")?,
         ];
         let mut failed = 0;
@@ -106,6 +107,7 @@ mod web {
         device: String,
         parity: Vec<u8>,
         operations: Vec<u8>,
+        tensor: Vec<u8>,
         ggml: Vec<u8>,
         first: usize,
     ) -> Result<(), JsValue> {
@@ -115,6 +117,6 @@ mod web {
             Ok(()) => post("pass", name),
             Err(e) => post("fail", &format!("{name}: {e}")),
         };
-        checks::run(&device, &[parity, operations, ggml], first, start, end).await.map_err(js_error)
+        checks::run(&device, &[parity, operations, tensor, ggml], first, start, end).await.map_err(js_error)
     }
 }

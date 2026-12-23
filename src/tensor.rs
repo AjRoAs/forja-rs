@@ -4,33 +4,50 @@ use crate::{DType, Device, Rng, quant};
 // Operations by topic, in files of their own.
 #[path = "tensor/conv.rs"]
 mod conv;
+#[path = "tensor/create.rs"]
+mod create;
 #[path = "tensor/custom.rs"]
 pub mod custom;
 #[path = "tensor/einsum.rs"]
 mod einsum;
+#[path = "tensor/gather.rs"]
+mod gather;
 #[path = "tensor/index.rs"]
 mod index;
+#[path = "tensor/logic.rs"]
+mod logic;
 #[path = "tensor/math.rs"]
 mod math;
 #[path = "tensor/norm.rs"]
 mod norm;
 #[path = "tensor/quantize.rs"]
 mod quantize;
+#[path = "tensor/read.rs"]
+mod read;
 #[path = "tensor/resize.rs"]
 mod resize;
 #[path = "tensor/sample.rs"]
 mod sample;
 #[path = "tensor/signal.rs"]
 mod signal;
+#[path = "tensor/slice.rs"]
+mod slice;
+#[path = "tensor/stats.rs"]
+mod stats;
 #[path = "tensor/train.rs"]
 mod train;
+#[path = "tensor/trig.rs"]
+mod trig;
 #[path = "tensor/types.rs"]
 mod types;
 
 pub use conv::{ConvOptions, PoolOptions};
 pub use index::{ScatterReduce, Unique};
+pub use logic::Operand;
+pub use read::{PrintOptions, Tolerance, set_print_options};
 pub use resize::{Coordinates, Interpolation, Nearest, Resize};
 pub use sample::{GridMode, GridPadding, RoiAlign};
+pub use slice::{PadMode, Slice};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -677,26 +694,26 @@ impl Tensor {
             .to_dtype(DType::I32)
             .to_dtype(DType::Bool)
     }
-    /// Comparisons return `Bool` and are not differentiable.
-    pub fn eq(&self, rhs: &Tensor) -> Tensor {
-        self.compare(Binary::Eq, rhs)
+    /// Comparisons, with a tensor or a number, return `Bool` and are not differentiable.
+    pub fn eq(&self, rhs: impl Operand) -> Tensor {
+        self.compare(Binary::Eq, &rhs.operand(self))
     }
-    pub fn ne(&self, rhs: &Tensor) -> Tensor {
+    pub fn ne(&self, rhs: impl Operand) -> Tensor {
         // Not a comparison of its own, so that NaN differs from everything.
-        let equal = self.mask(Binary::Eq, rhs).to_dtype(DType::I32);
+        let equal = self.mask(Binary::Eq, &rhs.operand(self)).to_dtype(DType::I32);
         (&equal * -1.0 + 1.0).to_dtype(DType::Bool)
     }
-    pub fn lt(&self, rhs: &Tensor) -> Tensor {
-        self.compare(Binary::Lt, rhs)
+    pub fn lt(&self, rhs: impl Operand) -> Tensor {
+        self.compare(Binary::Lt, &rhs.operand(self))
     }
-    pub fn le(&self, rhs: &Tensor) -> Tensor {
-        self.compare(Binary::Le, rhs)
+    pub fn le(&self, rhs: impl Operand) -> Tensor {
+        self.compare(Binary::Le, &rhs.operand(self))
     }
-    pub fn gt(&self, rhs: &Tensor) -> Tensor {
-        rhs.lt(self)
+    pub fn gt(&self, rhs: impl Operand) -> Tensor {
+        rhs.operand(self).lt(self)
     }
-    pub fn ge(&self, rhs: &Tensor) -> Tensor {
-        rhs.le(self)
+    pub fn ge(&self, rhs: impl Operand) -> Tensor {
+        rhs.operand(self).le(self)
     }
 
     fn same_device(&self, rhs: &Tensor) {
@@ -746,6 +763,8 @@ impl Tensor {
         if !self.is_wide() {
             return self.as_words(|x| x.gather(view, grad));
         }
+        // An empty view may start past the end.
+        let view = View { offset: if view.is_empty() { 0 } else { view.offset }, ..view };
         let buf = self.device().0.gather(&self.0.buf, &view);
         Tensor::typed_op(buf, view.sizes, self.dtype(), &[self], move |x, _, g| {
             vec![Some(grad(&x[0], g))]
@@ -853,9 +872,6 @@ impl Tensor {
 
     /// Zero padding, `(before, after)` per axis.
     pub fn pad(&self, pads: &[(usize, usize)]) -> Tensor {
-        if !self.is_wide() {
-            return self.as_words(|x| x.pad(pads));
-        }
         assert_eq!(
             pads.len(),
             self.rank(),
@@ -875,16 +891,7 @@ impl Tensor {
             sizes: self.0.shape.clone(),
             strides: st,
         };
-        let buf = self.device().0.scatter(&self.0.buf, &view, numel(&shape));
-        Tensor::typed_op(buf, shape, self.dtype(), &[self], move |_, _, g| {
-            let buf = g.device().0.gather(&g.0.buf, &view);
-            vec![Some(Tensor::leaf(
-                g.device(),
-                buf,
-                view.sizes.clone(),
-                false,
-            ))]
-        })
+        self.place(&view, &shape)
     }
 
     pub fn cat(parts: &[&Tensor], axis: isize) -> Tensor {
@@ -1140,41 +1147,13 @@ impl Tensor {
             "select needs a matrix, got {:?}",
             self.shape()
         );
-        let (rows, width) = (self.shape()[0], self.shape()[1]);
         assert!(
-            idx.iter().all(|&i| (i as usize) < rows),
+            idx.iter().all(|&i| (i as usize) < self.shape()[0]),
             "row index out of range for {:?}",
             self.shape()
         );
-        // Rows made of whole words are copied as they are stored, so that looking up a few does not
-        // widen the whole table.
-        let dtype = self.dtype();
-        let whole = match dtype.bits() {
-            Some(bits) => (width * bits).is_multiple_of(32),
-            None => dtype.bytes(width).is_multiple_of(4),
-        };
-        if !whole {
-            return self.as_words(|x| x.select(idx));
-        }
-        let buf = self.device().0.select(&self.0.buf, idx, dtype.words(width));
         let idx = idx.to_vec();
-        let y = Tensor::typed_op(
-            buf,
-            vec![idx.len(), width],
-            dtype,
-            &[self],
-            move |_, _, g| {
-                let wide = g.to_dtype(DType::F32);
-                let buf = g.device().0.select_add(&wide.0.buf, &idx, rows, width);
-                let g = Tensor::leaf(g.device(), buf, vec![rows, width], false);
-                vec![Some(g.to_dtype(dtype))]
-            },
-        );
-        if dtype.is_quantized() {
-            y.to_dtype(DType::F32)
-        } else {
-            y
-        }
+        self.pick_rows(idx.len(), |_, _| None, move || idx.clone())
     }
 
     /// Sliding windows of `[n, c, h, w]` as `[n, lh, lw, c, kh, kw]`.

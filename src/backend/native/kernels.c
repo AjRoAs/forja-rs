@@ -106,11 +106,23 @@ KERNEL binary(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Par
         case 4: o[i] = x == y ? 1.0f : 0.0f; break;
         case 5: o[i] = x < y ? 1.0f : 0.0f; break;
         case 6: o[i] = x <= y ? 1.0f : 0.0f; break;
-        case 7: o[i] = F(fmax)(x, y); break;
-        case 8: o[i] = F(fmin)(x, y); break;
+        case 7: o[i] = x > y || x != x ? x : y; break;
+        case 8: o[i] = x < y || x != x ? x : y; break;
         case 9: o[i] = F(pow)(x, y); break;
         case 10: o[i] = y != 0.0f ? x : 0.0f; break;
+        case 11: o[i] = F(atan2)(x, y); break;
+        case 12: o[i] = F(fmod)(x, y); break;
     }
+}
+
+FN int pow_int(int x, int y) {
+    if (y < 0) return x == 1 ? 1 : x == -1 ? 1 - 2 * (y & 1) : 0;
+    idx r = 1, b = (idx)x;
+    for (; y; y >>= 1) {
+        if (y & 1) r *= b;
+        b *= b;
+    }
+    return (int)r;
 }
 
 // The same on integers. Unsigned arithmetic wraps around.
@@ -133,7 +145,14 @@ KERNEL binary_int(GLOBAL idx* o, GLOBAL const idx* a, GLOBAL const idx* b, Param
         case 6: o[i] = (int)x <= (int)y; break;
         case 7: o[i] = (int)x > (int)y ? x : y; break;
         case 8: o[i] = (int)x < (int)y ? x : y; break;
+        case 9: o[i] = (idx)pow_int((int)x, (int)y); break;
         case 10: o[i] = y ? x : 0; break;
+        case 12: o[i] = y == 0u || y == ~0u ? 0u : (idx)((int)x % (int)y); break;
+        case 13: o[i] = x & y; break;
+        case 14: o[i] = x | y; break;
+        case 15: o[i] = x ^ y; break;
+        case 16: o[i] = y < 32u ? x << y : 0u; break;
+        case 17: o[i] = (idx)((int)x >> (y < 32u ? y : 31u)); break;
     }
 }
 
@@ -148,8 +167,8 @@ KERNEL reduce(GLOBAL float* o, GLOBAL const float* a, Params p) {
         float v = a[(row * n + j) * inner + col];
         switch (p.v[1]) {
             case 0: acc += v; break;
-            case 1: acc = v > acc ? v : acc; break;
-            case 2: acc = v < acc ? v : acc; break;
+            case 1: acc = v > acc || v != v ? v : acc; break;
+            case 2: acc = v < acc || v != v ? v : acc; break;
             case 3: acc *= v; break;
         }
     }

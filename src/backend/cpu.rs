@@ -570,6 +570,28 @@ fn gelu_grad(x: f32) -> f32 {
     0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * GELU_A * (1.0 + 3.0 * GELU_B * x * x)
 }
 
+/// Unlike `f32::max`, NaN if either is.
+fn larger(x: f32, y: f32) -> f32 {
+    if x > y || x.is_nan() { x } else { y }
+}
+fn smaller(x: f32, y: f32) -> f32 {
+    if x < y || x.is_nan() { x } else { y }
+}
+/// Folds a row with `f32::max` or `f32::min`, which skip NaN, and looks for it apart: the compiler
+/// does not vectorize a fold with the two above.
+fn extreme(row: &[f32], identity: f32, f: impl Fn(f32, f32) -> f32) -> f32 {
+    let best = row.iter().copied().fold(identity, f);
+    if row.iter().fold(false, |nan, x| nan | x.is_nan()) { f32::NAN } else { best }
+}
+fn pow_int(x: i32, y: i32) -> i32 {
+    match (x, y) {
+        (_, 0..) => x.wrapping_pow(y as u32),
+        (1, _) => 1,
+        (-1, _) => 1 - 2 * (y & 1),
+        _ => 0,
+    }
+}
+
 impl Backend for Cpu {
     fn name(&self) -> String {
         format!(
@@ -741,7 +763,14 @@ impl Backend for Cpu {
                 Binary::Max => zip(a, b, shape, sa, sb, i32::max),
                 Binary::Min => zip(a, b, shape, sa, sb, i32::min),
                 Binary::Keep => zip(a, b, shape, sa, sb, |x: i32, y| if y != 0 { x } else { 0 }),
-                Binary::Div | Binary::Pow => unreachable!("integers {op:?} as floats"),
+                Binary::Pow => zip(a, b, shape, sa, sb, pow_int),
+                Binary::Rem => zip(a, b, shape, sa, sb, |x: i32, y| if y == 0 { 0 } else { x.wrapping_rem(y) }),
+                Binary::And => zip(a, b, shape, sa, sb, |x: i32, y| x & y),
+                Binary::Or => zip(a, b, shape, sa, sb, |x: i32, y| x | y),
+                Binary::Xor => zip(a, b, shape, sa, sb, |x: i32, y| x ^ y),
+                Binary::Shl => zip(a, b, shape, sa, sb, |x: i32, y: i32| x.checked_shl(y as u32).unwrap_or(0)),
+                Binary::Shr => zip(a, b, shape, sa, sb, |x: i32, y: i32| x >> (y as u32).min(31)),
+                Binary::Div | Binary::Atan2 => unreachable!("integers {op:?} as floats"),
             };
         }
         let one = |yes: bool| if yes { 1.0 } else { 0.0 };
@@ -753,10 +782,13 @@ impl Backend for Cpu {
             Binary::Eq => zip(a, b, shape, sa, sb, |x: f32, y| one(x == y)),
             Binary::Lt => zip(a, b, shape, sa, sb, |x: f32, y| one(x < y)),
             Binary::Le => zip(a, b, shape, sa, sb, |x: f32, y| one(x <= y)),
-            Binary::Max => zip(a, b, shape, sa, sb, f32::max),
-            Binary::Min => zip(a, b, shape, sa, sb, f32::min),
+            Binary::Max => zip(a, b, shape, sa, sb, larger),
+            Binary::Min => zip(a, b, shape, sa, sb, smaller),
             Binary::Pow => zip(a, b, shape, sa, sb, f32::powf),
             Binary::Keep => zip(a, b, shape, sa, sb, |x: f32, y| if y != 0.0 { x } else { 0.0 }),
+            Binary::Atan2 => zip(a, b, shape, sa, sb, f32::atan2),
+            Binary::Rem => zip(a, b, shape, sa, sb, |x: f32, y| x % y),
+            Binary::And | Binary::Or | Binary::Xor | Binary::Shl | Binary::Shr => unreachable!("{op:?} of floats"),
         }
     }
 
@@ -777,8 +809,8 @@ impl Backend for Cpu {
                     let row = &a[(start + i) * n..][..n];
                     *o = match op {
                         Reduce::Sum => sum(row),
-                        Reduce::Max => row.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-                        Reduce::Min => row.iter().copied().fold(f32::INFINITY, f32::min),
+                        Reduce::Max => extreme(row, f32::NEG_INFINITY, f32::max),
+                        Reduce::Min => extreme(row, f32::INFINITY, f32::min),
                         Reduce::Prod => row.iter().product(),
                     };
                 }
@@ -794,8 +826,8 @@ impl Backend for Cpu {
                     let src = &a[(o * n + j) * inner + first..][..line.len()];
                     match op {
                         Reduce::Sum => line.iter_mut().zip(src).for_each(|(l, &v)| *l += v),
-                        Reduce::Max => line.iter_mut().zip(src).for_each(|(l, &v)| *l = l.max(v)),
-                        Reduce::Min => line.iter_mut().zip(src).for_each(|(l, &v)| *l = l.min(v)),
+                        Reduce::Max => line.iter_mut().zip(src).for_each(|(l, &v)| *l = larger(*l, v)),
+                        Reduce::Min => line.iter_mut().zip(src).for_each(|(l, &v)| *l = smaller(*l, v)),
                         Reduce::Prod => line.iter_mut().zip(src).for_each(|(l, &v)| *l *= v),
                     }
                 }
@@ -924,6 +956,10 @@ impl Backend for Cpu {
             out.extend_from_slice(&a[i as usize * width..][..width]);
         }
         buf(out)
+    }
+
+    fn select_indexed(&self, a: &Buf, idx: &Buf, count: usize, width: usize) -> Option<Buf> {
+        Some(self.select(a, &view::<u32>(idx)[..count], width))
     }
 
     fn select_add(&self, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
