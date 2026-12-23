@@ -326,6 +326,11 @@ fn cpu_softmax_convolution_and_pooling_match_their_definitions() {
                 ([3, 8, 37, 41], [7, 8, 3, 4], 1, 2),
                 ([3, 8, 37, 41], [7, 8, 3, 4], 2, 1),
                 ([2, 3, 20, 19], [4, 3, 5, 2], 3, 0),
+                // Kernels one column wide, whose lines are packed in one copy: several blocks,
+                // and the padding and stride that rule that out.
+                ([2, 6, 1700, 3], [4, 6, 5, 1], 1, 0),
+                ([1, 6, 40, 3], [4, 6, 5, 1], 1, 1),
+                ([1, 6, 40, 3], [4, 6, 5, 1], 2, 0),
                 ([1, 2, 5, 5], [2, 2, 2, 2], 2, 3),
                 ([2, 1, 1, 2], [3, 1, 3, 4], 1, 1),
                 ([1, 9, 30, 30], [5, 9, 3, 3], 1, 1),

@@ -450,6 +450,15 @@ fn conv_pack(
     cols: &mut [f32],
 ) {
     let (lw, s) = (c.lw(), c.stride);
+    // Kernels one column wide read whole rows, so that a line is one run of the image. Copying it
+    // row by row is slow when rows are short, as in a 1-D convolution with time in the rows.
+    if c.kw == 1 && s == 1 && c.padding == 0 {
+        for (r, line) in lines.zip(cols.chunks_exact_mut(rows * lw)) {
+            let from = (r / c.kh * c.h + y0 + r % c.kh) * c.w;
+            line.copy_from_slice(&img[from..][..rows * lw]);
+        }
+        return;
+    }
     for (r, line) in lines.zip(cols.chunks_exact_mut(rows * lw)) {
         conv_line(c, r, y0, rows, |dy, lo, hi, src| {
             let dst = &mut line[dy * lw..][..lw];
