@@ -320,6 +320,24 @@ Antes pasaban por la CPU; ahora se quedan en la GPU. Milisegundos en la RTX 5060
 - **PyTorch gana en todas menos una.** Desde 256 elementos por línea forja-rs ordena bloques de 1024 en memoria local y luego los mezcla, una pasada por cada potencia de dos: 1 millón baja de 3,3 a 1,2 ms. PyTorch usa un radix sort cuyos grupos se esperan unos a otros, algo que OpenCL y HIP no garantizan. `topk` ordena la línea entera. `take_along_axis` y `scatter` calculan las posiciones con unas nueve operaciones encadenadas, un caso para la fusión de operaciones (`t_90eb5d8d`). Para combinar filas repetidas ordena primero los índices, y así el resultado no depende del reparto entre hilos.
 - **Con muy pocos índices, forja-rs es ahora más lenta que antes** (fila de 64x10): calcular las posiciones en la GPU son varias pasadas.
 
+### `argmax_axis` en una pasada
+
+`argmax_axis` y `argmin_axis` componían unas quince operaciones; ahora son un núcleo propio (`Backend::arg_extreme`). Microsegundos, mediana de 3 rondas alternadas, cada una con el percentil 10 de 200 ejecuciones que terminan leyendo un elemento. RTX 5060 Ti, Radeon 880M (HIP), carga de 12 a 14 en 10 núcleos: las diferencias pequeñas no significan nada. PyTorch 2.16 usa 10 hilos en CPU. `examples/bench -- --argmax` y `scripts/bench_ops.py --argmax`.
+
+| Forma (eje) | CPU antes | CPU | PyTorch CPU | CUDA antes | CUDA | PyTorch CUDA | Vulkan antes | Vulkan | HIP antes | HIP | OpenCL antes | OpenCL |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 128x10 (1) | 12 | **1,8** | 5,3 | 53 | **13** | 13 | 133 | 52 | 55 | 15 | 80 | 15 |
+| 64x1000 (1) | 198 | **18** | 53 | 57 | 18 | **13** | 160 | 63 | 116 | 28 | 68 | 19 |
+| 8x32000 (1) | 492 | **45** | 74 | 84 | 34 | **16** | 236 | 83 | 326 | 76 | 150 | 35 |
+| 1x4000000 (1) | 13244 | **2511** | 3095 | 3483 | 94 | **28** | 7357 | 243 | 7203 | 662 | 3210 | 166 |
+| 1000x256 (0) | 483 | 113 | **106** | 60 | **20** | 49 | 171 | 71 | 315 | 47 | 92 | 29 |
+| `I32` 128x10 (1) | 49 | **2,5** | 6,8 | 33 | 15 | **13** | 89 | 51 | 46 | 26 | 76 | 15 |
+
+- **Ya cuesta casi lo mismo que `max_axis`** (13 contra 10 us en CUDA y 1,8 contra 1,3 en CPU con 128x10). En filas muy largas PyTorch CUDA sigue por delante porque la reducción de forja-rs, también la de `max_axis`, va en varias pasadas.
+- **Las reducciones de `I32` en CPU** repartían una tarea de Rayon por fila: `max_axis` de 128x10 tardaba de 17 a 21 us y ahora poco más de 1.
+- **WebGL** no tiene el núcleo y sigue componiendo.
+- **`Accuracy` de `forja-train`** sigue leyendo enteros los lotes de hasta 16384 valores (`READ_WHOLE`). Medidos los dos caminos otra vez: en CUDA, con 32x10, leer cuesta 14 us y contar en el dispositivo 28; en CPU, 1 y 3. Se igualan entre 12800 y 16384 valores, y con 256x1000 contar en el dispositivo gana (32 contra 450 us en CUDA).
+
 ### Operaciones de la fase 2 en modelos de voz
 
 Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scripts/bench_ops.py`). Milisegundos, mínimo de 7 repeticiones tras 2 de calentamiento. En CPU se tomó el mínimo de 5 rondas alternadas (2 para wav2vec2 tras descartar una variante); en CUDA, una ronda. El LSTM de forja-rs se volvió a medir sin gradientes (3 rondas en CPU, 1 en CUDA); se omite su dato anterior porque registraba el grafo. Con carga de 26 a 41 en 10 núcleos, los tiempos de CPU son orientativos: las diferencias pequeñas no demuestran una mejora.

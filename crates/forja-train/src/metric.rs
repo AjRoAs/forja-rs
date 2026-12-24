@@ -213,8 +213,8 @@ impl Accuracy {
     }
 }
 
-/// Up to this many scores, reading them with the rest costs less than finding the highest ones on
-/// the device, which takes some fifteen operations.
+/// Up to this many scores, reading them whole costs less than finding the highest ones on the
+/// device and counting the hits there (docs/COMPARATIVA.md, "`argmax_axis` en una pasada").
 const READ_WHOLE: usize = 1 << 14;
 
 /// As [`Tensor::argmax_axis`]: the first of the highest, and a NaN is higher than anything.

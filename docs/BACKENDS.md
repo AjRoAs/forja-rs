@@ -376,6 +376,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `rope` | recortes, cuatro productos, dos sumas y unión | ✅ | ✅ | ✅ |
 | `swiglu` | sigmoide y dos productos | ✅ | ✅ | ✅ |
 | `argsort` | ordenar en la CPU | ✅ | ✅ | ✅ |
+| `arg_extreme` (`argmax_axis`, `argmin_axis`) | máximo, comparaciones y otro máximo sobre las posiciones | ✅ | ✅ | ✅ |
 | `group` y `reduce_groups`, `last_writer` | leer los índices en la CPU para combinar o escribir filas | | ✅ | ✅ |
 
 - **`write`** es la única operación que cambia un buffer. Solo lo hace si nadie más lo tiene: si no, devuelve `false` y `KvCache` crea otro. Así los tensores siguen siendo inmutables para quien los usa.

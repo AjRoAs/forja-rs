@@ -54,7 +54,11 @@ const SHAPES: &[(&[usize], isize)] = &[
 
 /// The expected positions, from the values in row-major order.
 fn expected<T: PartialOrd + Copy>(x: &[T], shape: &[usize], axis: isize, min: bool) -> Vec<i32> {
-    let d = if axis < 0 { shape.len() as isize + axis } else { axis } as usize;
+    let d = if axis < 0 {
+        shape.len() as isize + axis
+    } else {
+        axis
+    } as usize;
     let outer: usize = shape[..d].iter().product();
     let (n, inner) = (shape[d], shape[d + 1..].iter().product::<usize>());
     let mut out = Vec::with_capacity(outer * inner);
@@ -65,7 +69,11 @@ fn expected<T: PartialOrd + Copy>(x: &[T], shape: &[usize], axis: isize, min: bo
             let best = (1..n).fold(0, |best, j| {
                 let (v, b) = (at(j), at(best));
                 let further = if min { v < b } else { v > b };
-                if b == b && (v != v || further) { j } else { best }
+                if b == b && (v != v || further) {
+                    j
+                } else {
+                    best
+                }
             });
             out.push(best as i32);
         }
@@ -90,10 +98,18 @@ fn numbers(len: usize, seed: u64) -> Vec<i32> {
 fn check<T: PartialOrd + Copy>(t: &Tensor, values: &[T], axis: isize, what: &str) {
     let shape = t.shape().to_vec();
     for min in [false, true] {
-        let got = if min { t.argmin_axis(axis) } else { t.argmax_axis(axis) };
+        let got = if min {
+            t.argmin_axis(axis)
+        } else {
+            t.argmax_axis(axis)
+        };
         let want = expected(values, &shape, axis, min);
         let mut kept = shape.clone();
-        kept[if axis < 0 { shape.len() as isize + axis } else { axis } as usize] = 1;
+        kept[if axis < 0 {
+            shape.len() as isize + axis
+        } else {
+            axis
+        } as usize] = 1;
         assert_eq!(got.shape(), kept);
         assert_eq!(got.dtype(), DType::I32);
         let got = got.to_vec_i32();
@@ -206,7 +222,12 @@ fn types_of_64_bits_keep_their_digits() {
             }
             if dev.computes(DType::I64) {
                 let v: Vec<i64> = x.iter().map(|&v| i64::from(v) << 40).collect();
-                check(&Tensor::from_i64(v.clone(), shape, &dev), &v, axis, "I64 wide");
+                check(
+                    &Tensor::from_i64(v.clone(), shape, &dev),
+                    &v,
+                    axis,
+                    "I64 wide",
+                );
             }
             if dev.computes(DType::U64) {
                 let v: Vec<u64> = x.iter().map(|&v| u64::MAX - (v + 11) as u64).collect();
@@ -226,11 +247,15 @@ fn operands_computed_just_before() {
         let t = Tensor::from_vec(x.clone(), &[20, 300], &dev);
         let doubled: Vec<f32> = x.iter().map(|v| v * 2.0).collect();
         check(&(&t * 2.0), &doubled, -1, "pending");
-        let across: Vec<f32> = (0..300).flat_map(|c| (0..20).map(move |r| (r, c))).map(|(r, c)| x[r * 300 + c]).collect();
+        let across: Vec<f32> = (0..300)
+            .flat_map(|c| (0..20).map(move |r| (r, c)))
+            .map(|(r, c)| x[r * 300 + c])
+            .collect();
         check(&t.transpose(0, 1), &across, -1, "transposed");
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[should_panic(expected = "empty axis")]
 fn an_empty_axis_panics() {
