@@ -4,7 +4,9 @@
 //! Every value is a dot product of two rows that already are contiguous. Several rows of `W` and of
 //! `A` go together, so that one load serves many of them.
 
-use super::cpu::{Aligned, Ptr};
+#[cfg(target_arch = "x86_64")]
+use super::cpu::Aligned;
+use super::cpu::Ptr;
 use super::threads;
 use half::{bf16, f16, slice::HalfFloatSliceExt};
 #[cfg(target_arch = "x86_64")]
