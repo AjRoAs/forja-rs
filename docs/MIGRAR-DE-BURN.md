@@ -86,9 +86,9 @@ Los ejemplos de Burn entrenados con cada backend, 23-12-2026. Segundos por époc
 | | Vulkan | 101-175 | **47-54** |
 | | CPU | sin medir | sin medir |
 
-**Son orientativos.** La máquina compilaba otras cosas durante todas las medidas, con una carga de 7 a 50 para 20 hilos, distinta en cada una. En CPU hay una sola medida por casilla. En `custom-training-loop` con CUDA, otra tanda anterior dio 5,7 a Burn, casi lo mismo que forja.
+**Son orientativos.** Se midieron antes de que forja hiciera en CUDA las convoluciones con grupos, sus gradientes y las normalizaciones en una pasada. La máquina compilaba otras cosas durante todas las medidas, con una carga de 7 a 50 para 20 hilos, distinta en cada una. En CPU hay una sola medida por casilla. En `custom-training-loop` con CUDA, otra tanda anterior dio 5,7 a Burn, casi lo mismo que forja.
 
-La precisión en validación es la misma, salvo el azar de cada ejecución:
+Precisión en validación, con una o dos ejecuciones por casilla y sin fijar la semilla. En los dos primeros ejemplos los rangos se solapan o casi; en `text-classification` forja queda alrededor de 1 punto por debajo, y con una ejecución por dispositivo no se sabe si es azar:
 
 | Ejemplo | forja | Burn |
 |---|---|---|

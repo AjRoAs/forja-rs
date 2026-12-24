@@ -111,6 +111,10 @@ impl Tensor {
         if narrow && buf.is_none() && geo.groups == c && out == c {
             buf = backend.depthwise(&g.0.buf, &w.0.buf, geo.fold(n, c), Pass::InputGrad);
         }
+        if narrow && buf.is_none() && !g.is_empty() && !w.is_empty() {
+            let (f, to) = (geo.fold(n, c), [out, geo.groups]);
+            buf = backend.convolve(&g.0.buf, &w.0.buf, f, to, Pass::InputGrad);
+        }
         let padded = match buf {
             Some(buf) => {
                 let shape = [&[n, c][..], &geo.full].concat();
@@ -162,6 +166,10 @@ impl Tensor {
         if narrow && buf.is_none() && groups == c && out == c {
             buf = backend.depthwise(&g.0.buf, &x.0.buf, geo.fold(n, c), Pass::WeightGrad);
         }
+        if narrow && buf.is_none() && !g.is_empty() && !x.is_empty() {
+            let (f, to) = (geo.fold(n, c), [out, groups]);
+            buf = backend.convolve(&g.0.buf, &x.0.buf, f, to, Pass::WeightGrad);
+        }
         if let Some(buf) = buf {
             return Tensor::leaf(x.device(), buf, shape, false).to_dtype(dtype);
         }
@@ -208,8 +216,8 @@ impl Tensor {
                 .reshape(&[&[n, c][..], size].concat())
                 .to_dtype(self.dtype());
         }
-        // On a GPU this takes up to 9 times less than scattering: every window writes its gradient where its element is the
-        // one picked, and the windows are summed.
+        // On a GPU this takes up to 9 times less than scattering: every window writes its gradient
+        // where its element is the one picked, and the windows are summed.
         let p = Pool::new(size, o);
         let (starts, offsets) = p.positions(size, &self.shape()[2..], self.device());
         let mut last = vec![0];
