@@ -478,6 +478,9 @@ impl Driver for OpenCl {
         Ok(())
     }
     /// A buffer gets its memory when a kernel first uses it.
+    fn addresses(&self) -> bool {
+        false
+    }
     fn capacity(&self) -> Option<u64> {
         self.memory().map(|(total, _)| total)
     }

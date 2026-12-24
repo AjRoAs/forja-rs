@@ -56,7 +56,8 @@ pub struct DeviceInfo {
 pub struct MemoryUsage {
     /// In tensors, rounded up to the sizes that buffers come in.
     pub used: u64,
-    /// In released buffers kept for the next tensors: see [`Device::release_memory`].
+    /// Kept for the next tensors: see [`Device::release_memory`]. In CUDA and HIP, also the rest of
+    /// segments that some tensor still uses.
     pub idle: u64,
     /// The largest `used` so far.
     pub peak: u64,
@@ -473,7 +474,8 @@ impl Device {
     }
 
     /// Gives released buffers back to the system, for other programs. They are kept to make the
-    /// next tensors fast, and given back anyway when an allocation fails.
+    /// next tensors fast, and given back anyway when an allocation fails. CUDA and HIP cut tensors
+    /// from larger segments, and keep those with one still in use.
     pub fn release_memory(&self) -> Result<()> {
         self.0.release_memory()
     }

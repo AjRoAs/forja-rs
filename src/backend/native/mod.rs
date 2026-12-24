@@ -10,6 +10,7 @@ mod fused;
 mod half;
 mod layers;
 mod opencl;
+mod pool;
 mod timing;
 
 pub use cuda_hip::{cuda, hip};
@@ -22,6 +23,7 @@ pub use timing::Stamp;
 use super::*;
 use crate::Error;
 use crate::failure::{fail, lock};
+use pool::Pool;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -146,8 +148,6 @@ const SHORT_LINE: usize = 256;
 const ARG_EXTREME: usize = 73;
 /// Rows up to this long are normalized by one work item each.
 const SHORT_ROW: usize = 32;
-/// Idle bytes kept for reuse, at least: twice as many as were ever in use at once are kept too.
-const POOL_BYTES: usize = 512 << 20;
 /// Groups a product should have at least; fewer leave much of a large GPU idle.
 const MIN_GROUPS: usize = 64;
 /// Shortest part of the inner axis when a product cuts it.
@@ -288,6 +288,10 @@ pub trait Driver: Send + Sync {
     fn capacity(&self) -> Option<u64> {
         None
     }
+    /// Whether buffers are addresses, so that one can be cut into several.
+    fn addresses(&self) -> bool {
+        true
+    }
     /// Waits for everything launched.
     fn sync(&self) -> Result<()>;
     /// Starts what is waiting in a queue of the program.
@@ -345,54 +349,6 @@ fn custom_source(c: &str) -> String {
     format!("{}\n{c}\n", &source[..end])
 }
 
-/// Buffers nobody uses, for the next ones of their size. Freeing one waits for the GPU, so doing it
-/// all the time costs more than the work itself.
-#[derive(Default)]
-struct Pool {
-    idle: HashMap<usize, Vec<u64>>,
-    idle_bytes: usize,
-    used_bytes: usize,
-    /// The largest `used_bytes` so far.
-    peak_bytes: usize,
-    /// Bytes in use and idle that may not be exceeded.
-    limit: Option<u64>,
-    /// The same, for a driver that takes any allocation.
-    capacity: Option<u64>,
-}
-
-impl Pool {
-    /// Whether `size` more bytes in use would exceed the limit, with those idle or without them.
-    fn exceeds(&self, size: usize, idle: usize) -> bool {
-        let all = (self.used_bytes + idle + size) as u64;
-        [self.limit, self.capacity].iter().flatten().any(|&most| all > most)
-    }
-    fn take(&mut self, size: usize) -> Option<u64> {
-        let mem = self.idle.get_mut(&size)?.pop()?;
-        self.idle_bytes -= size;
-        Some(mem)
-    }
-    fn used(&mut self, size: usize) {
-        self.used_bytes += size;
-        self.peak_bytes = self.peak_bytes.max(self.used_bytes);
-    }
-    /// Keeps a buffer. Returns those to free: when there are too many, all the others, since most
-    /// are of sizes that are not asked for any more. A loop that repeats needs more idle bytes than
-    /// it ever uses at once, as a buffer only serves its own size: 1.2 times in the training that
-    /// showed it, which otherwise freed and allocated everything in each step.
-    fn keep(&mut self, size: usize, mem: u64) -> Vec<u64> {
-        self.used_bytes -= size;
-        let full = self.idle_bytes + size > (2 * self.peak_bytes).max(POOL_BYTES);
-        let old = if full { self.clear() } else { Vec::new() };
-        self.idle_bytes += size;
-        self.idle.entry(size).or_default().push(mem);
-        old
-    }
-    fn clear(&mut self) -> Vec<u64> {
-        self.idle_bytes = 0;
-        self.idle.drain().flat_map(|(_, mems)| mems).collect()
-    }
-}
-
 struct Memory {
     driver: Box<dyn Driver>,
     pool: Mutex<Pool>,
@@ -447,10 +403,7 @@ fn view_params<const S: usize>(
 
 impl Native {
     pub fn new(driver: Box<dyn Driver>) -> Native {
-        let pool = Pool {
-            capacity: driver.capacity(),
-            ..Pool::default()
-        };
+        let pool = Pool::new(driver.addresses(), driver.capacity());
         let memory = Memory {
             driver,
             pool: Mutex::new(pool),
@@ -512,36 +465,42 @@ impl Native {
         Ok(())
     }
 
+    /// Allocates a segment for a buffer of `size`.
+    fn grow(&self, pool: &mut Pool, size: usize) -> Result<()> {
+        let segment = pool.segment(size);
+        let mut last = Ok(());
+        // As it should be, then without the idle memory, then no longer than needed.
+        for (bytes, free) in [(segment, false), (segment, true), (size, false)] {
+            if free {
+                pool.clear().into_iter().for_each(|m| self.0.driver.free(m));
+            }
+            let mem = if pool.exceeds(bytes) {
+                let what = if pool.limit.is_some() { "the limit of Device::limit_memory" } else { "the memory of the device" };
+                Err(Error::OutOfMemory(format!("{bytes} bytes more are over {what}")))
+            } else {
+                self.0.driver.alloc(bytes)
+            };
+            match mem {
+                Ok(mem) => {
+                    pool.grow(mem, bytes, size);
+                    return Ok(());
+                }
+                Err(e) => last = Err(e),
+            }
+        }
+        last
+    }
+
     fn alloc(&self, len: usize) -> NativeBuf {
-        let size = size_class(len as u64 * 4) as usize;
         // The pool is unlocked before a failure panics: unwinding returns other buffers to it.
-        let mem = {
+        let (size, mem) = {
             let mut pool = lock(&self.0.pool);
+            let size = pool.round(len * 4);
             let mem = match pool.take(size) {
                 Some(mem) => Ok(mem),
-                None => {
-                    let free = |pool: &mut Pool| {
-                        pool.clear().into_iter().for_each(|m| self.0.driver.free(m));
-                    };
-                    if pool.exceeds(size, pool.idle_bytes) {
-                        free(&mut pool);
-                    }
-                    if pool.exceeds(size, 0) {
-                        let what = if pool.limit.is_some() { "the limit of Device::limit_memory" } else { "the memory of the device" };
-                        Err(Error::OutOfMemory(format!("{size} bytes more are over {what}")))
-                    } else {
-                        self.0.driver.alloc(size).or_else(|_| {
-                            // Give idle buffers back before giving up.
-                            free(&mut pool);
-                            self.0.driver.alloc(size)
-                        })
-                    }
-                }
+                None => self.grow(&mut pool, size).map(|()| pool.take(size).expect("a new segment has room")),
             };
-            if mem.is_ok() {
-                pool.used(size);
-            }
-            mem
+            (size, mem)
         };
         NativeBuf {
             mem: self.check(&format!("allocating {size} bytes"), mem),
@@ -1161,38 +1120,5 @@ impl Backend for Native {
     }
     fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
         Some(self.delta_sequence(qkv, gates, state, d))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_pool_keeps_what_was_in_use() {
-        let mut pool = Pool::default();
-        // Four buffers of a third of the least it keeps, in use at once: all of them are kept.
-        let size = POOL_BYTES / 3;
-        (0..4).for_each(|_| pool.used(size));
-        for mem in 0..4 {
-            assert!(pool.keep(size, mem).is_empty());
-        }
-        assert_eq!(pool.take(size), Some(3));
-        pool.used(size);
-        assert_eq!(pool.take(1), None);
-        assert!(pool.keep(size, 3).is_empty());
-        // As many of another size, used after those: a loop over both allocates nothing more.
-        let other = size + 1;
-        (0..4).for_each(|_| pool.used(other));
-        for mem in 4..8 {
-            assert!(pool.keep(other, mem).is_empty());
-        }
-        // A third size does not fit: the old ones go, not the one that comes back.
-        pool.used(size + 2);
-        let mut old = pool.keep(size + 2, 9);
-        old.sort();
-        assert_eq!(old, [0, 1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!((pool.take(size), pool.take(size + 2)), (None, Some(9)));
-        assert_eq!((pool.idle_bytes, pool.used_bytes), (0, 0));
     }
 }

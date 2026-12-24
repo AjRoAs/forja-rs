@@ -155,8 +155,11 @@ fn a_device_without_room_gives_an_error() {
 
         dev.release_memory().unwrap();
         let before = dev.memory_usage().unwrap();
-        assert_eq!(before.idle, 0, "{id}");
-        let limit = before.used + (8 << 20);
+        // CUDA and HIP keep the segments that `x` and the constants are in.
+        let shared = id.starts_with("cuda") || id.starts_with("hip");
+        let most = if shared { 4 << 20 } else { 0 };
+        assert!(before.idle <= most, "{id}: {before:?}");
+        let limit = before.used + before.idle + (8 << 20);
         assert!(dev.limit_memory(Some(limit)));
         let run = |mb: usize| attempt(|| Tensor::ones(&[mb << 18], &dev).exp().sum().item());
         let small = run(1);
@@ -176,7 +179,7 @@ fn a_device_without_room_gives_an_error() {
         );
         assert_eq!(after.used, before.used, "{id}: a failure kept a buffer");
         dev.release_memory().unwrap();
-        assert_eq!(dev.memory_usage().unwrap().idle, 0, "{id}");
+        assert!(dev.memory_usage().unwrap().idle <= most, "{id}");
     }
 }
 
