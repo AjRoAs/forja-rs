@@ -101,6 +101,10 @@ name = "devices"
 required-features = ["std"]
 
 [[example]]
+name = "ops"
+required-features = ["std"]
+
+[[example]]
 name = "fusion"
 required-features = ["std"]
 

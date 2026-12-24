@@ -1,0 +1,64 @@
+elem add	0.5137
+elem mul	0.5132
+elem div	0.5139
+elem add broadcast row	0.3663
+elem add scalar	0.3573
+elem maximum	0.5112
+elem pow tensor	0.5112
+elem greater	1.1273
+elem where	2.2080
+elem masked_fill	2.0491
+elem clamp	0.3531
+elem exp	0.3517
+elem log	0.3486
+elem sqrt	0.3508
+elem reciprocal	0.3586
+elem sin	0.3460
+elem erf	0.3512
+elem powf 2.5	0.3540
+act relu	0.3519
+act gelu	0.3512
+act gelu tanh	0.3505
+act silu	0.3512
+act sigmoid	0.3521
+act tanh	0.3507
+act softplus	11.3994
+act leaky_relu	0.3509
+act elu	0.3505
+act mish	11.4045
+act hard_swish	0.3510
+type f32 to f16	0.5331
+type f16 to f32	0.2814
+type f32 to i32	0.3477
+reduce sum all	0.1993
+reduce sum last axis	0.1860
+reduce sum first axis	0.1756
+reduce mean middle axis	0.1748
+reduce max last axis	0.1939
+reduce argmax last axis	0.2312
+reduce var last axis	0.3705
+reduce prod last axis	0.2619
+reduce norm L2 last axis	0.1933
+reduce logsumexp last axis	1.9871
+norm softmax	0.3509
+norm log_softmax	0.3547
+norm layer_norm	0.3547
+norm rms_norm	0.3548
+move transpose	0.8751
+move concat	0.6847
+move pad	0.5220
+move roll	0.7043
+move flip	0.3918
+move triu	2.4406
+move repeat	78.9826
+index gather	1.6391
+index scatter_add	18.4562
+index scatter amax	19.8285
+index embedding	0.3885
+index nonzero	264.5931
+norm group_norm 32	1.5688
+move pixel_shuffle	2.1716
+move permute NCHW to NHWC	2.3286
+grad gelu	2.3390
+grad softmax	2.0143
+grad layer_norm	3.6792

@@ -1,0 +1,42 @@
+matmul 1024	0.1104
+matmul f16 1024	0.0612
+matmul 2048	0.7920
+matmul f16 2048	0.3669
+matmul 4096	5.6208
+matmul linear 16x1024, 1024 to 4096	5.6140
+matmul f16 linear 16x1024, 1024 to 4096	2.8324
+matmul matrix by vector 4096	0.1732
+matmul batch 4096 of 64	0.5203
+matmul scores 8x16 heads, 1024	1.6403
+attention 8x16 heads, 1024	5.1139
+attention causal 8x16 heads, 1024	2.9224
+matmul dot 16.8M	0.3292
+conv2d 3x3 2x320x64x64	0.7166
+conv2d f16 3x3 2x320x64x64	0.3648
+grad conv2d 3x3 2x320x64x64	2.1741
+conv2d 3x3 1x512x128x128	3.4821
+conv2d f16 3x3 1x512x128x128	1.8238
+grad conv2d 3x3 1x512x128x128	9.8631
+conv2d 3x3 stride 2 2x320x64x64	0.2266
+conv2d f16 3x3 stride 2 2x320x64x64	0.1316
+grad conv2d 3x3 stride 2 2x320x64x64	0.8240
+conv2d 1x1 16x256x56x56	0.9855
+conv2d f16 1x1 16x256x56x56	0.7024
+grad conv2d 1x1 16x256x56x56	3.7702
+conv2d 7x7 stride 2 32x3x224x224	1.2303
+conv2d f16 7x7 stride 2 32x3x224x224	0.8877
+grad conv2d 7x7 stride 2 32x3x224x224	4.7711
+conv2d depthwise 7x7 16x384x56x56	2.2918
+conv2d f16 depthwise 7x7 16x384x56x56	2.3712
+grad conv2d depthwise 7x7 16x384x56x56	8.3222
+conv2d dilated 3x3 8x256x64x64	1.9615
+conv2d f16 dilated 3x3 8x256x64x64	0.9808
+grad conv2d dilated 3x3 8x256x64x64	6.0843
+conv1d 3 8x512x3000	1.8686
+conv1d f16 3 8x512x3000	1.0564
+grad conv1d 3 8x512x3000	6.5962
+conv3d 3x3x3 1x64x32x64x64	1.6623
+conv3d f16 3x3x3 1x64x32x64x64	0.8004
+grad conv3d 3x3x3 1x64x32x64x64	7.7352
+conv2d transposed 4x4 stride 2	1.0254
+grad linear 1024	4.7409

@@ -1,0 +1,68 @@
+elem add	12.2512
+elem mul	12.3426
+elem div	12.0954
+elem add broadcast row	9.5620
+elem add scalar	7.7376
+elem maximum	9.9160
+elem pow tensor	10.7733
+elem greater	4.4353
+elem where	12.8381
+elem masked_fill	16.3331
+elem clamp	8.4674
+elem exp	8.5384
+elem log	8.6049
+elem sqrt	8.3934
+elem reciprocal	8.6464
+elem sin	8.6315
+elem erf	8.5541
+elem powf 2.5	9.3293
+act relu	8.5603
+act gelu	8.4003
+act gelu tanh	9.0323
+act silu	8.4198
+act sigmoid	8.5041
+act tanh	8.9729
+act softplus	8.7925
+act leaky_relu	8.5126
+act elu	8.5513
+act mish	10.5693
+act hard_swish	8.4618
+type f32 to f16	4.8350
+type f16 to f32	7.3037
+type f32 to i32	8.5709
+reduce sum all	1.2118
+reduce sum last axis	1.2629
+reduce sum first axis	2.3913
+reduce mean middle axis	2.2645
+reduce max last axis	1.2748
+reduce argmax last axis	1.5356
+reduce var last axis	10.2219
+reduce prod last axis	1.2713
+reduce norm L2 last axis	1.2413
+reduce logsumexp last axis	15.8281
+scan cumsum last axis	8.5205
+norm softmax	8.3375
+norm log_softmax	9.0440
+norm layer_norm	8.5684
+norm rms_norm	29.2196
+move transpose	25.7988
+move concat	18.5886
+move pad	12.7628
+move roll	9.9710
+move flip	8.2660
+move triu	7.7226
+move repeat	18.1950
+index gather	13.4413
+index scatter_add	20.6378
+index scatter amax	23.6772
+index embedding	8.4396
+index nonzero	30.1745
+sort sort last axis	127.8127
+sort topk 50	21.4155
+sort sort 4M	311.5144
+matmul 1024	3.0946
+matmul f16 1024	3257.3927
+matmul 2048	32.5886
+matmul f16 2048	48751.9422
+matmul 4096	201.0302
+matmul linear 16x1024, 1024 to 4096	210.6820
