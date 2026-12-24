@@ -333,6 +333,44 @@ fn grouped_and_dilated_convolutions_agree_with_the_cpu() {
     }
 }
 
+/// The same above the size from which WGSL stops copying the windows: groups whose channels and
+/// filters are no multiple of 4 or 8, strides of 2 with even and odd sizes, pixels in no window,
+/// more padding than the kernel reaches, a kernel gradient small enough to be summed in parts, and
+/// a single filter or channel.
+#[test]
+fn large_grouped_and_strided_convolutions_agree_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(25);
+    let cases: [(&[usize], &[usize], usize, ConvOptions); 15] = [
+        (&[2, 30, 700], &[35, 6, 9], 5, ConvOptions::default().padding(&[4])),
+        (&[3, 21, 900], &[13, 21, 3], 1, ConvOptions::default().padding(&[3]).dilation(&[3])),
+        (&[2, 18, 61, 58], &[27, 6, 3, 4], 3, ConvOptions::default().stride(&[2, 1]).padding(&[1, 2])),
+        (&[2, 18, 61, 58], &[15, 6, 3, 2], 3, ConvOptions::default().dilation(&[2, 5])),
+        (&[1, 10, 90, 83], &[14, 5, 3, 3], 2, ConvOptions::default().stride(&[2, 2])),
+        (&[2, 33, 58, 47], &[17, 33, 4, 3], 1, ConvOptions::default().stride(&[2, 2]).padding(&[1, 1])),
+        // Pixels in no window: the kernel is shorter than the stride, or windows end early.
+        (&[2, 40, 81, 82], &[9, 40, 1, 1], 1, ConvOptions::default().stride(&[2, 2])),
+        (&[1, 24, 120, 120], &[5, 24, 3, 3], 1, ConvOptions::default().stride(&[2, 2])),
+        (&[2, 9, 70, 66], &[6, 9, 2, 2], 1, ConvOptions::default().padding(&[3, 3])),
+        (&[2, 1, 250, 251], &[3, 1, 2, 2], 1, ConvOptions::default()),
+        // A single filter, or a single channel in the gradient of the image, also in every group.
+        (&[2, 11, 90, 91], &[1, 11, 3, 2], 1, ConvOptions::default().padding(&[1, 1])),
+        (&[2, 1, 122, 121], &[14, 1, 3, 3], 1, ConvOptions::default().stride(&[2, 2])),
+        (&[2, 6, 122, 121], &[3, 2, 3, 3], 3, ConvOptions::default()),
+        // The gradient of the image falls back to copies.
+        (&[2, 24, 4000], &[6, 12, 5], 2, ConvOptions::default().stride(&[3])),
+        (&[2, 24, 4000], &[6, 24, 3], 1, ConvOptions::default().stride(&[2]).dilation(&[3])),
+    ];
+    for (xs, ws, groups, o) in cases {
+        let (x, w) = (Tensor::randn(xs, &mut rng, &cpu), Tensor::randn(ws, &mut rng, &cpu));
+        let o = o.groups(groups);
+        compare(&format!("{xs:?} * {ws:?} in {groups} groups"), 1e-5, |d| {
+            let [x, w] = [&x, &w].map(|t| t.to_device(d).requires_grad());
+            with_gradients(x.conv(&w, &o), &[&x, &w])
+        });
+    }
+}
+
 /// Strides, dilation and padding on 1 to 3 axes, and few channels, whose kernel gradient is summed
 /// in parts.
 #[test]
@@ -377,7 +415,7 @@ fn max_pooling_agrees_with_the_cpu() {
 fn lstm_agrees_with_the_cpu() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(17);
-    for (batch, time, hidden) in [(1, 7, 5), (3, 20, 64), (2, 9, 80), (2, 9, 81), (3, 20, 256), (1, 3, 601)] {
+    for (batch, time, hidden) in [(1, 7, 5), (3, 20, 64), (2, 9, 80), (2, 9, 81), (2, 9, 128), (2, 9, 129), (3, 20, 256), (1, 3, 601)] {
         let mut r = |shape: &[usize]| &Tensor::randn(shape, &mut rng, &cpu) * 0.3;
         let x = r(&[batch, time, 11]);
         let state = [r(&[batch, hidden]), r(&[batch, hidden])];

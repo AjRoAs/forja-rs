@@ -1,6 +1,7 @@
 //! Whole layers in a few launches: normalization, the gradients of convolutions, pooling and LSTM.
 
 use super::*;
+use crate::backend::planar::Planar;
 
 // Positions in [`KERNELS`], in the order of `layers.c`.
 const NORM_STATS: usize = 53;
@@ -45,68 +46,7 @@ const WINO_PART: usize = 8 << 20;
 /// The same for integrated GPUs, where no useful part fits in the cache and larger ones are faster.
 const WINO_PART_SHARED: usize = 64 << 20;
 
-/// A convolution over at most two spatial axes.
-#[derive(Clone, Copy)]
-pub(super) struct Planar {
-    n: usize,
-    c: usize,
-    out: usize,
-    groups: usize,
-    size: [usize; 2],
-    kernel: [usize; 2],
-    stride: [usize; 2],
-    dilation: [usize; 2],
-    /// On all four sides.
-    padding: usize,
-}
-
-impl From<Conv> for Planar {
-    fn from(c: Conv) -> Planar {
-        Planar {
-            n: c.n,
-            c: c.c,
-            out: c.out,
-            groups: 1,
-            size: [c.h, c.w],
-            kernel: [c.kh, c.kw],
-            stride: [c.stride; 2],
-            dilation: [1; 2],
-            padding: c.padding,
-        }
-    }
-}
-
 impl Planar {
-    /// `None` with three spatial axes.
-    pub(super) fn from_fold(f: Fold, out: usize, groups: usize) -> Option<Planar> {
-        let last = |v: [usize; 3]| [v[1], v[2]];
-        (f.size[0] == 1).then(|| Planar {
-            n: f.n,
-            c: f.c,
-            out,
-            groups,
-            size: last(f.size),
-            kernel: last(f.kernel),
-            stride: last(f.stride),
-            dilation: last(f.dilation),
-            padding: 0,
-        })
-    }
-    fn padded_size(&self) -> [usize; 2] {
-        self.size.map(|s| s + 2 * self.padding)
-    }
-    /// Elements of a padded channel.
-    fn plane(&self) -> usize {
-        self.padded_size().iter().product()
-    }
-    fn windows(&self) -> [usize; 2] {
-        let size = self.padded_size();
-        std::array::from_fn(|i| (size[i] - self.dilation[i] * (self.kernel[i] - 1) - 1) / self.stride[i] + 1)
-    }
-    /// Weights of a filter.
-    fn taps(&self) -> usize {
-        self.c / self.groups * self.kernel[0] * self.kernel[1]
-    }
     /// The convolution, or the gradient of its image if `back`, for kernels of 3x3 without strides,
     /// dilation or groups.
     fn winograd(&self, back: bool) -> Option<Winograd> {
@@ -269,9 +209,7 @@ impl Native {
         let ([h, w], [lh, lw]) = (c.size, c.windows());
         let (plane, kk) = (h * w, k[0] * k[1]);
         let [cg, og] = [c.c, c.out].map(|v| v / c.groups);
-        // A product per class. With a large stride windows overlap little, and copies are cheap.
-        let simple = (0..2).all(|i| s[i] == 1 || (s[i] == 2 && d[i] == 1));
-        if !simple || c.n * c.c * plane * c.out == 0 {
+        if !c.has_classes() || c.n * c.c * plane * c.out == 0 {
             return None;
         }
         if let Some(y) = self.conv_winograd(g, weight, c, true) {
@@ -279,21 +217,10 @@ impl Native {
         }
         let len = c.out * cg * kk;
         let weight = self.run(FLIP_RUNS, &[raw(weight)], params([len, kk]), len);
-        let margin: [usize; 2] = std::array::from_fn(|i| d[i] * (k[i] / s[i] + 1));
+        let margin = c.margin();
         let full = [lh + 2 * margin[0], lw + 2 * margin[1]];
         let area = full[0] * full[1];
         let g = self.padded(g, c.n * c.out, [lh, lw], full, margin.map(|m| m as i32));
-        // For class `r` of axis `i`: pixels, taps, the first tap in the flipped kernel, and the
-        // first output they meet, in the padded gradient.
-        let class = |i: usize, r: usize| {
-            let first = (r + c.padding) % s[i];
-            let taps = k[i].saturating_sub(first).div_ceil(s[i]);
-            let pixels = c.size[i].saturating_sub(r).div_ceil(s[i]);
-            (pixels * taps > 0).then(|| {
-                let span = taps - 1;
-                (pixels, taps, k[i] - 1 - first - s[i] * span, (r + c.padding) / s[i] + margin[i] - d[i] * span)
-            })
-        };
         let len = c.n * c.c * plane;
         let out: Buf = Arc::new(self.alloc(len));
         if s[0] > k[0] || s[1] > k[1] {
@@ -301,17 +228,16 @@ impl Native {
             self.launch(CLEAR, &[raw(&out)], params([len]), len.div_ceil(self.0.driver.group()));
         }
         for (ry, rx) in (0..s[0]).flat_map(|y| (0..s[1]).map(move |x| (y, x))) {
-            let (Some((ph, th, wy, gy)), Some((pw, tw, wx, gx))) = (class(0, ry), class(1, rx)) else {
-                continue;
-            };
+            let (Some(y), Some(x)) = (c.class(0, ry), c.class(1, rx)) else { continue };
+            let ([ph, th], [pw, tw]) = ([y.pixels, y.taps], [x.pixels, x.taps]);
             let a = Grid {
-                offset: gy * full[1] + gx,
+                offset: y.output * full[1] + x.output,
                 rows: vec![(c.n, c.out * area), (ph, full[1]), (pw, 1)],
                 cols: vec![(og, area), (th, d[0] * full[1]), (tw, d[1])],
             };
             // As `n x k`: the channels of the image, then the inner axis.
             let b = Grid {
-                offset: wy * k[1] + wx,
+                offset: y.tap * k[1] + x.tap,
                 rows: vec![(cg, kk)],
                 cols: vec![(og, cg * kk), (th, s[0] * k[1]), (tw, s[1])],
             };

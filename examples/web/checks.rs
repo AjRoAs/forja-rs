@@ -1,9 +1,9 @@
 //! Operator checks that never block: the PyTorch cases of tests/, the ggml formats, and the
 //! kernels those leave out, against the CPU.
 
-use forja::nn::Param;
+use forja::nn::{Module, Param};
 use forja::optim::clip_grad_norm_async;
-use forja::{DType, Device, Fusion, Rng, ScatterReduce, Tensor, io, nn, no_grad};
+use forja::{ConvOptions, DType, Device, Fusion, Rng, ScatterReduce, Tensor, io, nn, no_grad};
 use std::collections::BTreeMap;
 
 #[path = "../../tests/cases/loss.rs"]
@@ -304,6 +304,66 @@ const KERNELS: &[Kernel] = &[
             let y = x.conv2d(&w, stride, padding);
             let grads = (&y * &Tensor::randn(y.shape(), &mut rng, d)).sum().backward();
             out.extend([y, grads.get(&x).unwrap().clone(), grads.get(&w).unwrap().clone()]);
+        }
+        out
+    }),
+    // One, a few and many filters in each group; strides of 2 on some axes; one kernel per channel.
+    ("grouped convolutions", 1e-5, |d| {
+        let mut rng = Rng::new(18);
+        let cases: [(&[usize], &[usize], ConvOptions); 5] = [
+            (&[2, 6, 122, 121], &[3, 2, 3, 3], ConvOptions::default().groups(3)),
+            (&[2, 1, 250, 251], &[3, 1, 2, 2], ConvOptions::default()),
+            (&[2, 18, 61, 58], &[27, 6, 3, 4], ConvOptions::default().groups(3).stride(&[2, 1]).padding(&[1, 2])),
+            (&[2, 21, 900], &[13, 21, 3], ConvOptions::default().dilation(&[3])),
+            (&[2, 40, 301], &[40, 1, 9], ConvOptions::default().groups(40).padding(&[4])),
+        ];
+        let mut out = Vec::new();
+        for (xs, ws, o) in cases {
+            let x = Tensor::randn(xs, &mut rng, d).requires_grad();
+            let w = Tensor::randn(ws, &mut rng, d).requires_grad();
+            let y = x.conv(&w, &o);
+            let grads = (&y * &Tensor::randn(y.shape(), &mut rng, d)).sum().backward();
+            out.extend([y, grads.get(&x).unwrap().clone(), grads.get(&w).unwrap().clone()]);
+        }
+        out
+    }),
+    ("pooling", 1e-6, |d| {
+        let x = (&Tensor::randn(&[3, 5, 19, 22], &mut Rng::new(19), d) * 2.0).floor().requires_grad();
+        let mut out = Vec::new();
+        for (size, stride) in [(2, 2), (3, 1), (2, 3)] {
+            let y = x.max_pool2d(size, stride);
+            let grads = (&y * &Tensor::randn(y.shape(), &mut Rng::new(20), d)).sum().backward();
+            out.extend([y, grads.get(&x).unwrap().clone()]);
+        }
+        out
+    }),
+    // Rows normalized by a work item, a workgroup and several, with and without scale and shift.
+    ("normalization", 2e-5, |d| {
+        let mut rng = Rng::new(21);
+        let mut out = Vec::new();
+        for n in [20, 300, 9000] {
+            let x = &Tensor::randn(&[4, n], &mut rng, d) + 5.0;
+            let [w, b] = [(); 2].map(|_| Tensor::randn(&[4], &mut rng, d));
+            out.push(nn::group_norm(&x, 2, 1e-5));
+            out.push(nn::group_norm_scaled(&x.reshape(&[1, 4, n]), 2, 1e-5, &w, &b));
+            out.push(no_grad(|| nn::LayerNorm::without_bias(n, d).forward(&x)));
+        }
+        out
+    }),
+    // A workgroup for the whole sequence, and a dispatch per step.
+    ("recurrent layers", 2e-5, |d| {
+        let mut out = Vec::new();
+        for hidden in [21, 90] {
+            let mut rng = Rng::new(22);
+            let layer = nn::Lstm::new(11, hidden, 1, true, &mut rng, d);
+            let x = Tensor::randn(&[2, 9, 11], &mut rng, d);
+            let (y, h, c) = no_grad(|| layer.run(&x));
+            out.extend([y, h, c]);
+            let mut randn = |shape: &[usize]| &Tensor::randn(shape, &mut rng, d) * 0.2;
+            let (h, c) = (randn(&[2, hidden]), randn(&[2, hidden]));
+            let (wi, wh, p) = (randn(&[4 * hidden, 11]), randn(&[4 * hidden, hidden]), randn(&[3 * hidden]));
+            let (y, h, c) = nn::lstm_peephole(&x, (&h, &c), &wi, &wh, None, &p, true);
+            out.extend([y, h, c]);
         }
         out
     }),

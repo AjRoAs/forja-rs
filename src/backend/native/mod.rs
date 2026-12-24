@@ -1094,7 +1094,7 @@ impl Backend for Native {
     }
     fn convolve(&self, a: &Buf, b: &Buf, f: Fold, [out, groups]: [usize; 2], pass: Pass) -> Option<Buf> {
         // Two spatial axes at most, which leaves three per grid.
-        let c = layers::Planar::from_fold(f, out, groups)?;
+        let c = super::planar::Planar::from_fold(f, out, groups)?;
         match pass {
             Pass::Forward => self.conv_forward(a, b, c),
             Pass::InputGrad => self.conv_input_grad(a, b, c),

@@ -376,10 +376,10 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `concat` | dos rellenos y una suma | ✅ | | ✅ |
 | `conv2d` | ventanas y producto | ✅ | ✅ | ✅ |
 | `matmul_half`, `conv2d_half` | producto en `f16` o `bf16` ([media precisión](#media-precisión-en-cuda)) | | CUDA con cuBLAS | |
-| `conv2d_input_grad`, `conv2d_weight_grad`, `max_pool2d`, `max_pool2d_grad`, `depthwise`, `normalize`, `lstm_cell` | ver el trait | ✅ | ✅ | |
-| `convolve` | convolución con grupos, dilatación o pasos distintos, y sus gradientes, hasta 2 ejes | | ✅ | |
-| `normalize_scaled` | normalizar, escala y sesgo por canal | | ✅ | |
-| `lstm` | una capa entera, con sus dos direcciones | | ✅ | |
+| `conv2d_input_grad`, `conv2d_weight_grad`, `max_pool2d`, `max_pool2d_grad`, `depthwise`, `normalize`, `lstm_cell` | ver el trait | ✅ | ✅ | ✅ |
+| `convolve` | convolución con grupos, dilatación o pasos distintos, y sus gradientes, hasta 2 ejes | | ✅ | ✅ |
+| `normalize_scaled` | normalizar, escala y sesgo por canal | | ✅ | ✅ |
+| `lstm` | una capa entera, con sus dos direcciones | | ✅ | ✅ |
 | `write` | escribir filas en un buffer que ya existe | ✅ | ✅ | ✅ |
 | `attention` | productos, escala, máscara causal y softmax; GQA, caché con hueco libre, `f32` o `f16` | ✅ | ✅ | ✅ |
 | `attention_rows` y `write_rows` | lo mismo, y escribir en la caché, para una consulta de cada secuencia, cada una con sus propias filas | ✅ | ✅ | ✅ |
@@ -397,9 +397,13 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **`write`** es la única operación que cambia un buffer. Solo lo hace si nadie más lo tiene: si no, devuelve `false` y `KvCache` crea otro. Así los tensores siguen siendo inmutables para quien los usa.
 - **`attention_rows` y `write_rows`** son para generar varias secuencias a la vez (`nn::KvPool`). Las cachés de todas comparten dos tensores por capa y cada una ocupa un tramo de filas, que crece a la mitad más cuando se llena. Un paso son los mismos lanzamientos con 16 secuencias que con una. La ventana deslizante va dentro; el tope de puntuaciones y WebGL usan la composición.
 - **`attention`** tiene dos caminos en GPU. Con pocas consultas (menos de 8 por cabeza en CUDA, HIP y OpenCL; menos de 32 en WGSL), un grupo de trabajo por consulta. Con más, dos productos de matrices que leen la caché donde está y un softmax entre ellos.
-- **`conv2d` en WGSL** (`src/backend/gpu/conv.rs`) copia la imagen una vez, con su relleno y los canales de 4 en 4, y lee ahí las ventanas. Copiarlas todas ocupaba `kh * kw` veces la imagen: 2,4 GB en el VAE de SD Turbo, más de lo que admite wgpu.
-  - **Cuándo:** desde 131.072 valores de ventana. En la RTX, con 119.000 copiarlas costaba menos y con 295.000 ya no; entre medias no se ha medido. Los gradientes siguen copiando.
+- **Convoluciones en WGSL** (`src/backend/gpu/conv.rs`), con grupos, dilatación, pasos y gradientes: la imagen se copia una vez, con su relleno y los canales de 4 en 4, y las ventanas se leen ahí. Copiarlas todas ocupaba `kh * kw` veces la imagen: 2,4 GB en el VAE de SD Turbo, más de lo que admite wgpu.
+  - **Cuándo:** desde 131.072 valores de ventana. En la RTX, con 119.000 copiarlas costaba menos y con 295.000 ya no; entre medias no se ha medido. Por debajo se copian las ventanas, también en los gradientes.
   - **Tamaño del bloque:** 4 píxeles por 8 filtros en cada hilo. De los ocho probados es el mejor equilibrio entre la RTX 5060 Ti y la Radeon 880M; otros ganan en algún tamaño y pierden más en otros.
+  - **Grupos:** cada grupo es una imagen aparte con su núcleo, en el mismo lanzamiento.
+  - **Gradiente de la imagen:** la misma convolución, con el gradiente de la salida como imagen y el núcleo al revés. Con paso 2, un lanzamiento por paridad de los píxeles.
+  - **Gradiente del núcleo:** cada hilo suma, sobre las ventanas de todas las imágenes, un peso de 4 canales por 8 filtros. Si el núcleo es pequeño, las ventanas se reparten entre más hilos y se suman después.
+  - **Un solo filtro** (o un solo canal, en el gradiente de la imagen) tiene su variante: la de 4 filtros haría cuatro veces el trabajo.
 - **Winograd en CUDA, HIP y OpenCL:** las convoluciones de 3x3 con paso 1, sin grupos ni dilatación, y su gradiente de la imagen van por F(4x4, 3x3) ([tiempos y precisión](COMPARATIVA.md#convoluciones-de-3x3-contra-tf32)).
   - **Cuándo:** desde 48 canales de entrada y 64 bloques de 4x4 salidas entre todas las imágenes. En GPU con memoria propia, también con menos bloques si los núcleos transformados ocupan hasta 24 MiB. Los umbrales salen de una RTX 5060 Ti y una Radeon 880M; con otras cachés pueden no ser los mejores.
   - **Memoria:** la imagen se transforma por partes de unos 8 MiB, que caben en la caché de la GPU (3,3 ms en vez de 4,3 con 128 canales de 512x512), o de 64 en las integradas. Los núcleos transformados ocupan 4 veces los originales mientras dura la operación.
@@ -409,7 +413,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Reparto:** si hay filas de bloques de sobra, cada hilo hace los tres pasos con las suyas, sin esperar a los demás. Si no, los hilos se reparten cada paso, para leer una sola vez los núcleos transformados.
   - **`FORJA_WINOGRAD=0`** también la apaga aquí, y vale lo dicho arriba sobre los valores: error de unas 2e-6 del mayor resultado, y un infinito o NaN se extiende a su bloque.
 - **Gradiente de la imagen en una convolución:** es un producto del gradiente de la salida con el núcleo al revés, sin copiar ventanas. Con paso 2 son cuatro, uno por paridad de los píxeles. Con pasos mayores las ventanas se solapan poco: se copian y se suman.
-- **Dónde están:** los núcleos de capas de CUDA, HIP y OpenCL, en `native/layers.c`, que se compila junto a `kernels.c`; quien los lanza, en `native/layers.rs`.
+- **Dónde están:** los núcleos de capas de CUDA, HIP y OpenCL, en `native/layers.c`, que se compila junto a `kernels.c`; quien los lanza, en `native/layers.rs`. Los de WGSL, en `gpu/conv.rs` y `gpu/layers.rs`. La geometría de las convoluciones es común a todos: `planar.rs`.
 - **`gated_delta`** (`Tensor::gated_delta`) es la atención lineal de Gated DeltaNet y Qwen3.5. En GPU, cada hilo recorre toda la secuencia con una columna de la memoria de una cabeza, porque las columnas no dependen unas de otras. En CPU, una tarea por cabeza.
 - **`attention`, `rms_norm`, `rope`, `swiglu`, `gated_delta`, `normalize_scaled`, `lstm_cell` y `lstm` no tienen gradientes:** un tensor que los pide usa siempre la composición.
 - **Hilos en CPU:** los productos con pesos empaquetados y la atención usan un grupo de hilos propio (`src/backend/threads.rs`), uno por núcleo físico, que sigue atento 200 µs después de cada bucle. Despertar a los de Rayon costaba buena parte de cada producto. `RAYON_NUM_THREADS` también lo limita, y dentro de un grupo de Rayon elegido por el programa se usa ese. Cada hilo empieza por su parte de las tareas y después ayuda a los demás por el final de la suya. Así, un producto repetido con los mismos pesos puede encontrarlos aún en la caché de su núcleo.

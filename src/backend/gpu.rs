@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod conv;
+mod layers;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
@@ -2592,7 +2593,42 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     }
 
     fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
-        self.conv_in_place(x, weight, c)
+        self.conv_in_place(x, weight, c.into())
+    }
+    fn conv2d_input_grad(&self, g: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
+        self.conv_input_grad(g, weight, c.into())
+    }
+    fn conv2d_weight_grad(&self, g: &Buf, x: &Buf, c: Conv) -> Option<Buf> {
+        self.conv_weight_grad(g, x, c.into())
+    }
+    fn convolve(&self, a: &Buf, b: &Buf, f: Fold, [out, groups]: [usize; 2], pass: Pass) -> Option<Buf> {
+        let c = planar::Planar::from_fold(f, out, groups)?;
+        match pass {
+            Pass::Forward => self.conv_in_place(a, b, c),
+            Pass::InputGrad => self.conv_input_grad(a, b, c),
+            Pass::WeightGrad => self.conv_weight_grad(a, b, c),
+        }
+    }
+    fn max_pool2d(&self, x: &Buf, w: Windows) -> Option<Buf> {
+        Some(self.pool_max(x, w))
+    }
+    fn max_pool2d_grad(&self, x: &Buf, y: &Buf, g: &Buf, w: Windows) -> Option<Buf> {
+        Some(self.pool_grad(x, y, g, w))
+    }
+    fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
+        Some(self.depthwise_pass(a, b, f, pass))
+    }
+    fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
+        Some(self.normalize_rows(a, rows, n, eps, None))
+    }
+    fn normalize_scaled(&self, a: &Buf, rows: usize, n: usize, eps: f32, s: Scaling) -> Option<Buf> {
+        Some(self.normalize_rows(a, rows, n, eps, Some(s)))
+    }
+    fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
+        Some(self.lstm_step(gates, c, peephole, batch, hidden))
+    }
+    fn lstm(&self, z: &Buf, w: &Buf, state: [&Buf; 2], s: Sequence) -> Option<Buf> {
+        self.lstm_sequence(z, w, state, s)
     }
 
     fn dispatch(
