@@ -1,0 +1,463 @@
+//! Operations that move elements (flips, borders, windows, entries of an axis, masks, triangles and
+//! ranges) against loops on the host, bit for bit, with their gradients, on every device.
+#![cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+
+use forja::{DType, Device, PadMode, Rng, ScatterReduce, Slice, Status, Tensor, no_grad, s};
+use std::sync::{Mutex, MutexGuard};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+/// A browser has no environment, so there the variable is read when the test is compiled.
+fn test_devices() -> Option<String> {
+    let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));
+    std::env::var("FORJA_TEST_DEVICES").ok().or(fixed.map(String::from))
+}
+
+/// The devices, for one test at a time: waiting for a device also runs what other tests have pending,
+/// and a profile would list it.
+fn devices() -> (MutexGuard<'static, ()>, Vec<Device>) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
+    let ids: Vec<String> = match test_devices() {
+        Some(only) => only.split(',').map(String::from).collect(),
+        None => {
+            let usable = Device::list().into_iter().filter(|d| d.status != Status::DetectedOnly);
+            usable.map(|d| d.id).collect()
+        }
+    };
+    let others = ids.iter().filter(|id| *id != "cpu").map(|id| Device::open(id).unwrap());
+    (one, std::iter::once(Device::cpu()).chain(others).collect())
+}
+
+/// Values that a copy through arithmetic would change, among others.
+fn awkward(len: usize, seed: u64) -> Vec<f32> {
+    let mut rng = Rng::new(seed);
+    let special = [f32::NAN, -0.0, 0.0, f32::INFINITY, f32::NEG_INFINITY, 1e-42];
+    (0..len)
+        .map(|_| if rng.below(3) == 0 { special[rng.below(special.len())] } else { rng.normal() })
+        .collect()
+}
+
+#[track_caller]
+fn bits(what: &str, got: &Tensor, shape: &[usize], want: &[f32]) {
+    assert_eq!(got.shape(), shape, "{what} on {:?}", got.device());
+    for (i, (g, w)) in got.to_vec().iter().zip(want).enumerate() {
+        // More axes than the kernels take are composed with arithmetic, where -0 becomes 0, a GPU may
+        // do the same to subnormal numbers, and a NaN may be another one.
+        let near = g == w || g.is_nan() && w.is_nan() || (g - w).abs() < f32::MIN_POSITIVE;
+        let same = g.to_bits() == w.to_bits() || shape.len() > 4 && near;
+        assert!(same, "{what}[{i}] on {:?}: {g}, not {w}", got.device());
+    }
+}
+
+/// The coordinates of element `i`.
+fn coords(mut i: usize, shape: &[usize]) -> Vec<usize> {
+    let mut out = vec![0; shape.len()];
+    for (o, &n) in out.iter_mut().zip(shape).rev() {
+        *o = i % n;
+        i /= n;
+    }
+    out
+}
+
+fn at(coords: &[usize], shape: &[usize]) -> usize {
+    coords.iter().zip(shape).fold(0, |p, (&c, &n)| p * n + c)
+}
+
+/// `f` of tensors of `shapes`, where element `i` of the result is element `p` of input `k`, or 0 if
+/// `from(i)` is `None`: its bits, and the gradient of every input.
+fn moves(
+    what: &str,
+    dev: &Device,
+    shapes: &[&[usize]],
+    to: &[usize],
+    f: impl Fn(&[Tensor]) -> Tensor,
+    from: impl Fn(usize) -> Option<(usize, usize)>,
+) {
+    let len = |s: &[usize]| s.iter().product::<usize>();
+    let values: Vec<Vec<f32>> = shapes.iter().enumerate().map(|(k, s)| awkward(len(s), k as u64)).collect();
+    let xs: Vec<Tensor> = shapes
+        .iter()
+        .zip(&values)
+        .map(|(s, v)| Tensor::from_vec(v.clone(), s, dev).requires_grad())
+        .collect();
+    let want: Vec<f32> = (0..len(to)).map(|i| from(i).map_or(0.0, |(k, p)| values[k][p])).collect();
+    let y = f(&xs);
+    bits(what, &y, to, &want);
+    // Integers, whose sums are exact.
+    let w: Vec<f32> = (0..len(to)).map(|i| (i % 101) as f32 - 50.0).collect();
+    let grads = y.backward_with(&Tensor::from_vec(w.clone(), to, dev));
+    for (k, x) in xs.iter().enumerate() {
+        let mut want = vec![0.0f32; x.len()];
+        for (i, w) in w.iter().enumerate() {
+            if let Some((_, p)) = from(i).filter(|a| a.0 == k) {
+                want[p] += w;
+            }
+        }
+        let got = grads.get(x).map_or(vec![0.0; x.len()], |g| g.to_vec());
+        assert_eq!(got, want, "gradient {k} of {what} on {dev:?}");
+    }
+}
+
+fn shape(rng: &mut Rng, rank: usize) -> Vec<usize> {
+    (0..rank).map(|_| [1, 2, 3, 5, 7][rng.below(5)]).collect()
+}
+
+#[test]
+fn flips_and_borders() {
+    let (_one, devices) = devices();
+    for dev in &devices {
+        let mut rng = Rng::new(1);
+        for case in 0..60 {
+            // Five axes are more than the kernels take.
+            let from = shape(&mut rng, 1 + case % 5);
+            let axes: Vec<isize> = (0..from.len() as isize).filter(|_| rng.below(2) == 0).collect();
+            let flipped = |i: usize| {
+                let mut c = coords(i, &from);
+                axes.iter().for_each(|&a| c[a as usize] = from[a as usize] - 1 - c[a as usize]);
+                Some((0, at(&c, &from)))
+            };
+            moves(&format!("flip {axes:?} of {from:?}"), dev, &[&from], &from, |x| x[0].flip(&axes), flipped);
+
+            for (name, mode) in [("reflect", PadMode::Reflect), ("edge", PadMode::Edge), ("circular", PadMode::Circular)] {
+                let most = |n: usize| if mode == PadMode::Reflect { n } else { 2 * n + 2 };
+                let pads: Vec<(usize, usize)> = from
+                    .iter()
+                    .map(|&n| if rng.below(3) == 0 { (0, 0) } else { (rng.below(most(n)), rng.below(most(n))) })
+                    .collect();
+                let to: Vec<usize> = from.iter().zip(&pads).map(|(n, p)| n + p.0 + p.1).collect();
+                let source = |i: usize| {
+                    let mut c = coords(i, &to);
+                    for ((c, p), &n) in c.iter_mut().zip(&pads).zip(&from) {
+                        let (k, n) = (*c as i64 - p.0 as i64, n as i64);
+                        *c = match mode {
+                            PadMode::Reflect if k < 0 => -k,
+                            PadMode::Reflect if k >= n => 2 * (n - 1) - k,
+                            PadMode::Circular => k.rem_euclid(n),
+                            _ => k.clamp(0, n - 1),
+                        } as usize;
+                    }
+                    Some((0, at(&c, &from)))
+                };
+                moves(&format!("{name} {pads:?} of {from:?}"), dev, &[&from], &to, |x| x[0].pad_mode(&pads, mode), source);
+            }
+        }
+    }
+}
+
+#[test]
+fn windows_are_written() {
+    let (_one, devices) = devices();
+    for dev in &devices {
+        let mut rng = Rng::new(2);
+        for case in 0..80 {
+            let to = shape(&mut rng, 1 + case % 5);
+            let cuts: Vec<Slice> = to
+                .iter()
+                .map(|&n| {
+                    let start = rng.below(n);
+                    let end = start + 1 + rng.below(n - start);
+                    let step = [1, 1, 2, 3, -1, -2][rng.below(6)];
+                    if rng.below(3) == 0 { s![..][0] } else { s![start..end; step][0] }
+                })
+                .collect();
+            // Where each position of an axis is written from.
+            let taken: Vec<Vec<usize>> = to
+                .iter()
+                .zip(&cuts)
+                .map(|(&n, s)| {
+                    let (start, end) = (s.start as usize, s.end.map_or(n, |e| e as usize));
+                    let step = s.step.unsigned_abs();
+                    let mut all: Vec<usize> = if s.step > 0 {
+                        (start..end).step_by(step).collect()
+                    } else {
+                        (start..end).rev().step_by(step).collect()
+                    };
+                    all.shrink_to_fit();
+                    all
+                })
+                .collect();
+            // Some axes of the values are broadcast.
+            let part: Vec<usize> = taken.iter().map(|t| if rng.below(4) == 0 { 1 } else { t.len() }).collect();
+            let inside = |i: usize| {
+                let c = coords(i, &to);
+                let found: Option<Vec<usize>> = c.iter().zip(&taken).map(|(c, t)| t.iter().position(|p| p == c)).collect();
+                found.map(|f| f.iter().zip(&part).map(|(&f, &n)| if n == 1 { 0 } else { f }).collect::<Vec<_>>())
+            };
+            let what = format!("{cuts:?} of {to:?} from {part:?}");
+            moves(&what, dev, &[&to, &part], &to, |x| x[0].slice_assign(&cuts, &x[1]), |i| {
+                Some(inside(i).map_or((0, i), |c| (1, at(&c, &part))))
+            });
+            moves(&what, dev, &[&to], &to, |x| x[0].slice_fill(&cuts, 0.0), |i| {
+                inside(i).is_none().then_some((0, i))
+            });
+        }
+    }
+}
+
+#[test]
+fn entries_of_an_axis() {
+    let (_one, devices) = devices();
+    for dev in &devices {
+        let mut rng = Rng::new(3);
+        for case in 0..60 {
+            let from = shape(&mut rng, 1 + case % 4);
+            let d = rng.below(from.len());
+            let n = from[d];
+            // Some repeat.
+            let idx: Vec<u32> = (0..1 + rng.below(2 * n)).map(|_| rng.below(n) as u32).collect();
+            let mut part = from.clone();
+            part[d] = idx.len();
+            let picked = |i: usize| {
+                let mut c = coords(i, &part);
+                c[d] = idx[c[d]] as usize;
+                Some((0, at(&c, &from)))
+            };
+            let what = format!("{idx:?} of axis {d} of {from:?}");
+            let axis = d as isize;
+            moves(&what, dev, &[&from], &part, |x| x[0].index_select(axis, &idx), picked);
+            let held = Tensor::from_i32(idx.iter().map(|&j| j as i32).collect(), &[idx.len()], dev);
+            moves(&what, dev, &[&from], &part, |x| x[0].take_axis(axis, &held), picked);
+            // The last one written stays.
+            let written = |i: usize| {
+                let mut c = coords(i, &from);
+                let last = idx.iter().rposition(|&j| j as usize == c[d]);
+                Some(last.map_or((0, i), |k| {
+                    c[d] = k;
+                    (1, at(&c, &part))
+                }))
+            };
+            moves(&what, dev, &[&from, &part], &from, |x| x[0].index_put(axis, &idx, &x[1], None), written);
+
+            // Sums of integers are exact in any order.
+            let ints = |shape: &[usize]| -> Vec<f32> {
+                (0..shape.iter().product()).map(|i: usize| (i * 7 % 23) as f32 - 11.0).collect()
+            };
+            let (a, b) = (ints(&from), ints(&part));
+            let mut want = a.clone();
+            for (i, v) in b.iter().enumerate() {
+                want[picked(i).unwrap().1] += v;
+            }
+            let x = Tensor::from_vec(a, &from, dev).requires_grad();
+            let v = Tensor::from_vec(b, &part, dev).requires_grad();
+            let y = x.index_put(axis, &idx, &v, Some(ScatterReduce::Sum));
+            bits(&format!("sums at {what}"), &y, &from, &want);
+            let w = Tensor::from_vec(ints(&from), &from, dev);
+            let g = y.backward_with(&w);
+            assert_eq!(g.get(&x).unwrap().to_vec(), w.to_vec(), "{what} on {dev:?}");
+            assert_eq!(g.get(&v).unwrap().to_vec(), w.index_select(axis, &idx).to_vec(), "{what} on {dev:?}");
+
+            // Another position for each element, as `torch.scatter`.
+            let at_each: Vec<i32> = (0..v.len()).map(|_| rng.below(2 * n) as i32 - n as i32).collect();
+            let scattered = |i: usize| {
+                let c = coords(i, &from);
+                let lands = |k: usize| {
+                    let mut p = c.clone();
+                    p[d] = k;
+                    let p = at(&p, &part);
+                    (at_each[p].rem_euclid(n as i32) as usize == c[d]).then_some((1, p))
+                };
+                Some((0..idx.len()).rev().find_map(lands).unwrap_or((0, i)))
+            };
+            let each = Tensor::from_i32(at_each.clone(), &part, dev);
+            moves(&format!("scatter {what}"), dev, &[&from, &part], &from, |x| x[0].scatter_along_axis(axis, &each, &x[1], false), scattered);
+        }
+    }
+}
+
+#[test]
+fn masks_choose_across_the_blocks_of_a_device() {
+    let (_one, devices) = devices();
+    for dev in &devices {
+        // Around the 4, 32 and 2048 elements that the kernels count together.
+        for len in [1, 3, 4, 5, 31, 32, 33, 2047, 2048, 2049, 70001] {
+            for (name, every) in [("none", usize::MAX), ("all", 1), ("few", 97), ("some", 3)] {
+                let held: Vec<bool> = (0..len).map(|i| every != usize::MAX && (i * i + i) % every == 0).collect();
+                let chosen: Vec<usize> = (0..len).filter(|&i| held[i]).collect();
+                let mask = Tensor::from_vec(held.iter().map(|&h| f32::from(u8::from(h))).collect(), &[len], dev).to_dtype(DType::Bool);
+                let what = format!("{name} of {len}");
+                moves(&what, dev, &[&[len]], &[chosen.len()], |x| x[0].mask_select(&mask), |i| Some((0, chosen[i])));
+                let rank: Vec<usize> = held.iter().scan(0, |n, &h| {
+                    *n += usize::from(h);
+                    Some(*n)
+                }).collect();
+                moves(&what, dev, &[&[len], &[chosen.len()]], &[len], |x| x[0].mask_scatter(&mask, &x[1]), |i| {
+                    Some(if held[i] { (1, rank[i] - 1) } else { (0, i) })
+                });
+                let found = mask.nonzero()[0].to_vec_i32();
+                assert!(found.iter().map(|&p| p as usize).eq(chosen.iter().copied()), "{what} on {dev:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sliding_windows_and_their_sums() {
+    let (_one, devices) = devices();
+    for dev in &devices {
+        let mut rng = Rng::new(4);
+        for case in 0..40 {
+            // Three axes are more than the kernels take.
+            let r = 1 + case % 3;
+            let mut pick = |of: &[usize]| -> Vec<usize> { (0..r).map(|_| of[rng.below(of.len())]).collect() };
+            let (k, s, dil) = (pick(&[1, 2, 3]), pick(&[1, 2, 3, 5]), pick(&[1, 2]));
+            let (before, after, more) = (pick(&[0, 1, 2]), pick(&[0, 1, 3]), pick(&[0, 1, 4]));
+            let size: Vec<usize> = (0..r).map(|d| dil[d] * (k[d] - 1) + 1 + more[d]).collect();
+            let padding: Vec<(usize, usize)> = before.iter().copied().zip(after).collect();
+            let count: Vec<usize> = (0..r)
+                .map(|d| (size[d] + padding[d].0 + padding[d].1 - dil[d] * (k[d] - 1) - 1) / s[d] + 1)
+                .collect();
+            let (n, c) = (2, 3);
+            let from = [&[n, c][..], &size].concat();
+            let full = [&[n, c][..], &k, &count].concat();
+            let columns = [n, c * k.iter().product::<usize>(), count.iter().product()];
+            let source = |i: usize| {
+                let p = coords(i, &full);
+                let mut q = p[..2].to_vec();
+                for d in 0..r {
+                    let y = p[2 + r + d] * s[d] + p[2 + d] * dil[d];
+                    q.push(y.checked_sub(padding[d].0).filter(|&y| y < size[d])?);
+                }
+                Some((0, at(&q, &from)))
+            };
+            let what = format!("windows {k:?} stride {s:?} padding {padding:?} dilation {dil:?} of {from:?}");
+            moves(&what, dev, &[&from], &columns, |x| x[0].unfold(&k, &s, &padding, &dil), source);
+
+            let len: usize = columns.iter().product();
+            let a: Vec<f32> = (0..len).map(|i| (i * 5 % 19) as f32 - 9.0).collect();
+            let mut want = vec![0.0; from.iter().product()];
+            for (i, v) in a.iter().enumerate() {
+                if let Some((_, p)) = source(i) {
+                    want[p] += v;
+                }
+            }
+            let x = Tensor::from_vec(a, &columns, dev).requires_grad();
+            let y = x.fold(&size, &k, &s, &padding, &dil);
+            assert_eq!(y.to_vec(), want, "sums of {what} on {dev:?}");
+            let w = Tensor::from_vec((0..y.len()).map(|i| i as f32).collect(), y.shape(), dev);
+            let g = y.backward_with(&w);
+            let back = w.unfold(&k, &s, &padding, &dil).to_vec();
+            assert_eq!(g.get(&x).unwrap().to_vec(), back, "gradient of the sums of {what} on {dev:?}");
+        }
+    }
+}
+
+#[test]
+fn ranges_diagonals_and_classes() {
+    let (_one, devices) = devices();
+    for dev in &devices {
+        // Short ones come from the host.
+        for len in [0, 1, 5, 4095, 4096, 70003] {
+            assert_eq!(Tensor::full(-0.0, &[len], dev).to_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), vec![1 << 31; len]);
+            assert_eq!(Tensor::zeros(&[len], dev).to_vec(), vec![0.0; len]);
+            for (start, step) in [(0, 1), (-7, 3), (i32::MAX - 5, -30011)] {
+                let end = i64::from(start) + len as i64 * i64::from(step);
+                let want: Vec<i32> = (0..len as i32).map(|i| start + i * step).collect();
+                assert_eq!(Tensor::arange(start, end as i32, step, dev).to_vec_i32(), want, "{len} from {start} on {dev:?}");
+            }
+        }
+        for (rows, cols) in [(1, 1), (1, 9), (9, 1), (7, 29), (129, 37), (64, 65)] {
+            for k in [i64::MIN, -200, -8, -1, 0, 1, 5, 200, i64::MAX] {
+                let of = |f: &dyn Fn(i64) -> bool| -> Vec<i32> {
+                    (0..rows * cols).map(|i| i32::from(f((i % cols) as i64 - (i / cols) as i64))).collect()
+                };
+                let what = format!("diagonal {k} of {rows}x{cols} on {dev:?}");
+                assert_eq!(Tensor::tril_mask(rows, cols, k, dev).to_vec_i32(), of(&|d| d <= k), "tril {what}");
+                assert_eq!(Tensor::triu_mask(rows, cols, k, dev).to_vec_i32(), of(&|d| d >= k), "triu {what}");
+                assert_eq!(Tensor::diag_mask(rows, cols, k, dev).to_vec_i32(), of(&|d| d == k), "diag {what}");
+            }
+        }
+        for n in [1, 2, 33, 70] {
+            let want: Vec<f32> = (0..n * n).map(|i| f32::from(u8::from(i % (n + 1) == 0))).collect();
+            assert_eq!(Tensor::eye(n, dev).to_vec(), want, "eye {n} on {dev:?}");
+        }
+        // Classes outside give a row of zeros.
+        let hot = Tensor::from_i32(vec![2, 0, -1, 3, 1], &[5], dev).one_hot(3);
+        let want = [0., 0., 1., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0.];
+        assert_eq!(hot.to_vec(), want, "{dev:?}");
+    }
+}
+
+#[test]
+fn nothing_to_move() {
+    let (_one, devices) = devices();
+    for dev in &devices {
+        let x = Tensor::zeros(&[0, 3], dev);
+        assert_eq!(x.flip(&[0, 1]).shape(), [0, 3]);
+        assert_eq!(x.slice_assign(&s![.., 1], &Tensor::zeros(&[1], dev)).shape(), [0, 3]);
+        assert_eq!(x.index_select(1, &[2, 2]).shape(), [0, 2]);
+        assert_eq!(x.mask_select(&x.gt(0.0)).shape(), [0]);
+        assert_eq!(x.tril(0).shape(), [0, 3]);
+        let y = Tensor::ones(&[2, 3], dev);
+        assert_eq!(y.index_select(1, &[]).shape(), [2, 0]);
+        assert_eq!(y.index_put(1, &[], &Tensor::zeros(&[2, 0], dev), None).to_vec(), [1.0; 6]);
+        assert_eq!(y.slice_assign(&s![1..1], &Tensor::zeros(&[1], dev)).to_vec(), [1.0; 6]);
+    }
+}
+
+/// Which kernels run on a GPU, since the slow ways give the same values: one for each operation, and
+/// nothing read by the host but how many elements of a mask hold.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn every_operation_is_one_kernel() {
+    let gpu = |d: &Device| ["gpu", "cuda", "hip", "opencl"].iter().any(|p| d.id().starts_with(p));
+    let (_one, devices) = devices();
+    for dev in devices.into_iter().filter(gpu) {
+        let mut rng = Rng::new(5);
+        let x = Tensor::randn(&[4, 64, 64], &mut rng, &dev);
+        let y = Tensor::randn(&[4, 64, 64], &mut rng, &dev);
+        let half = Tensor::randn(&[4, 32, 64], &mut rng, &dev);
+        let mask = x.gt(0.0);
+        let values = y.mask_select(&mask);
+        let image = x.reshape(&[1, 4, 64, 64]);
+        let columns = image.unfold(&[3, 3], &[1, 1], &[(1, 1)], &[1, 1]);
+        let every: Vec<u32> = (0..32).map(|i| i * 2).collect();
+        let few = Tensor::from_i32(every.iter().map(|&i| i as i32).collect(), &[32], &dev);
+        let at = Tensor::from_i32((0..x.len() as i32).map(|i| i % 64).collect(), x.shape(), &dev);
+        let border = [(0, 0), (3, 3), (3, 3)];
+        let class = Tensor::from_i32(vec![1; 64], &[64], &dev);
+        type Case<'a> = (&'a str, &'a dyn Fn() -> Tensor);
+        let cases: &[Case] = &[
+            ("move_choose", &|| Tensor::where_(&mask, &x, &y)),
+            ("move_lt", &|| x.gt(&y)),
+            ("move_triangle", &|| x.tril(0)),
+            ("move_take", &|| x.take_along_axis(1, &at)),
+            ("move_roll", &|| x.roll(&[3], &[1])),
+            ("move_scatter", &|| x.scatter_along_axis(1, &at, &y, true)),
+            ("move_put", &|| x.scatter_along_axis(1, &at, &y, false)),
+            ("move_compact", &|| mask.nonzero()[0].clone()),
+            ("move_pick", &|| x.mask_select(&mask)),
+            ("move_spread", &|| x.mask_scatter(&mask, &values)),
+            ("move_line", &|| Tensor::full(1.5, &[5000], &dev)),
+            ("move_line", &|| Tensor::arange(0, 5000, 1, &dev)),
+            ("move_band", &|| Tensor::eye(64, &dev)),
+            ("move_band", &|| Tensor::tril_mask(64, 64, 0, &dev)),
+            ("move_walk", &|| x.flip(&[2])),
+            ("move_pad", &|| x.pad_mode(&border, PadMode::Reflect)),
+            ("move_paste", &|| x.slice_assign(&s![.., 16..48], &half)),
+            ("move_select", &|| x.take_axis(1, &few)),
+            ("move_merge", &|| x.index_put(1, &every, &half, None)),
+            ("move_add", &|| x.index_put(1, &every, &half, Some(ScatterReduce::Sum))),
+            ("move_hot", &|| class.one_hot(8)),
+            ("move_unfold", &|| image.unfold(&[3, 3], &[1, 1], &[(1, 1)], &[1, 1])),
+            ("move_fold", &|| columns.fold(&[64, 64], &[3, 3], &[1, 1], &[(1, 1)], &[1, 1])),
+        ];
+        for (want, f) in cases {
+            let run = || no_grad(|| f().device().sync().unwrap());
+            let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
+            let bare = |k: &str| k.trim_start_matches("custom_").to_string();
+            let names: Vec<String> = report.kernels.iter().map(|k| bare(&k.kernel)).collect();
+            // How many hold goes to the host and comes back as where each group writes.
+            let counting: &[&str] = match *want {
+                "move_compact" | "move_pick" | "move_spread" => &["move_count", "move_group", "download", "upload"],
+                // The indices of the program, and those of a tensor held to the axis.
+                "move_merge" | "move_add" => &["upload"],
+                "move_select" => &["upload", "binary_int", "max_i32_bc", "min_i32_bc"],
+                _ => &[],
+            };
+            let own = names.iter().filter(|n| !counting.contains(&n.as_str()));
+            assert!(own.eq([want]), "{dev:?} ran {names:?}, not {want}");
+        }
+    }
+}

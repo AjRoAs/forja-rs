@@ -2,7 +2,8 @@
 //!
 //! Each returns `None` where its kernel does not reach (other types, more than four axes, a device
 //! without kernels of its own, a graph being captured), and the caller then composes the operation
-//! from others. Both ways give the same bits.
+//! from others. Both ways give the same values, though what the
+//! composition does with arithmetic may turn -0 into 0 and a NaN into another.
 
 use super::slice::Slice;
 use super::*;
