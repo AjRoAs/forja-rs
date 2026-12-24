@@ -661,15 +661,20 @@ mod x86 {
         d: Vec<f32>,
         totals: Vec<f32>,
         sums: Vec<i32>,
+        /// Sums of `sub` codes, for the blocks of 256 with minimums: for every two, those of each row.
+        pairs: Vec<i16>,
     }
 
     impl Band {
-        pub fn new(x: &Activations, m: usize, k: usize, group: usize, band: usize) -> Band {
+        pub fn new(x: &Activations, m: usize, k: usize, f: Format, band: usize) -> Band {
+            let Format { group, sub, zero } = f;
+            let with_pairs = group == 256 && zero == 0;
             let mut out = Band {
                 q: vec![0; k * 16],
                 d: vec![0.0; k / group * 16],
                 totals: vec![0.0; k / group * 16],
                 sums: vec![0; k],
+                pairs: vec![0; if with_pairs { k / sub * 16 } else { 0 }],
             };
             for j in 0..(m - band * 16).min(16) {
                 let i = band * 16 + j;
@@ -682,6 +687,13 @@ mod x86 {
                 }
                 for (s, sum) in x.sums[i * k / 16..][..k / 16].iter().enumerate() {
                     out.sums[s * 16 + j] = *sum;
+                }
+                if with_pairs {
+                    let sums = x.sums[i * k / 16..][..k / 16].chunks_exact(sub / 16);
+                    for (s, sums) in sums.enumerate() {
+                        // At most 32 codes of 127.
+                        out.pairs[s / 2 * 32 + j * 2 + s % 2] = sums.iter().sum::<i32>() as i16;
+                    }
                 }
             }
             out
@@ -706,7 +718,7 @@ mod x86 {
         out: &mut [[f32; 16]; 8],
     ) {
         assert!(x.q.len() == k * 16 && x.sums.len() == k && k.is_multiple_of(GROUP));
-        assert!(b.codes.len() >= (r + 8) * k);
+        assert!(b.codes.len() >= (r + 8) * k && (!MIN || GROUP == 32 || x.pairs.len() == k / SUB * 16));
         // Groups of 32 with a minimum take it from the rounded sums, as ggml's `Q8_1` blocks do.
         let half_min = MIN && GROUP == 32;
         let none = _mm512_setzero_si512();
@@ -719,7 +731,7 @@ mod x86 {
             let load = |at: usize| _mm512_loadu_si512(x.sums.as_ptr().add(at).cast());
             let mut total = [_mm512_setzero_ps(); 8];
             for g in 0..groups {
-                let (mut scaled, mut mins) = ([none; 8], [none; 8]);
+                let mut scaled = [none; 8];
                 for s in g * GROUP / SUB..(g + 1) * GROUP / SUB {
                     let mut t = [none; 8];
                     for l in 0..SUB / 4 {
@@ -730,14 +742,14 @@ mod x86 {
                             *t = _mm512_dpbusd_epi32(*t, _mm512_set1_epi32(u), q);
                         }
                     }
-                    let mut sum = none;
-                    if !half_min {
-                        sum = load(s * SUB);
+                    let mut shift = none;
+                    if !MIN {
+                        shift = load(s * SUB);
                         if SUB == 32 {
-                            sum = _mm512_add_epi32(sum, load(s * SUB + 16));
+                            shift = _mm512_add_epi32(shift, load(s * SUB + 16));
                         }
+                        shift = _mm512_mullo_epi32(shift, _mm512_set1_epi32(zero));
                     }
-                    let shift = if MIN { none } else { _mm512_mullo_epi32(sum, _mm512_set1_epi32(zero)) };
                     for i in 0..8 {
                         let mut v = t[i];
                         if !MIN {
@@ -748,9 +760,17 @@ mod x86 {
                             v = _mm512_mullo_epi32(v, s);
                         }
                         scaled[i] = _mm512_add_epi32(scaled[i], v);
-                        if MIN && !half_min {
-                            let m = _mm512_set1_epi32(*minimums.add(i * subs + s));
-                            mins[i] = _mm512_add_epi32(mins[i], _mm512_mullo_epi32(sum, m));
+                    }
+                }
+                let mut mins = [none; 8];
+                if MIN && !half_min {
+                    for s in (g * GROUP / SUB..(g + 1) * GROUP / SUB).step_by(2) {
+                        let sums = _mm512_loadu_si512(x.pairs.as_ptr().add(s * 16).cast());
+                        for (i, mins) in mins.iter_mut().enumerate() {
+                            // Both are below 64.
+                            let m = minimums.add(i * subs + s);
+                            let m = _mm512_set1_epi32(*m | *m.add(1) << 16);
+                            *mins = _mm512_dpwssd_epi32(*mins, sums, m);
                         }
                     }
                 }
@@ -797,7 +817,7 @@ mod x86 {
         let slots = Ptr(bands.as_mut_ptr());
         threads::run(bands.len(), |i| {
             // SAFETY: each task has a band of its own.
-            unsafe { slots.part(i, 1)[0] = Some(Band::new(job.x, m, k, f.group, i)) }
+            unsafe { slots.part(i, 1)[0] = Some(Band::new(job.x, m, k, f, i)) }
         });
         let bands: Vec<Band> = bands.into_iter().flatten().collect();
         for_tasks(
@@ -816,19 +836,17 @@ mod x86 {
                         unpack(job.dtype, bytes, b)
                     }
                 };
-                let mut res = [[0.0; 16]; 8];
                 for (i, band) in bands.iter().enumerate() {
+                    let mut res = [[[0.0; 16]; 8]; ROWS / 8];
                     // The last rows of a short group are left over from the previous task and only
                     // reach results that are not written.
-                    for r in (0..count).step_by(8) {
-                        unsafe { band8(f.zero, k, b, r, band, &mut res) };
-                        for (c, res) in res[..(count - r).min(8)].iter().enumerate() {
-                            for (j, &y) in res[..(m - i * 16).min(16)].iter().enumerate() {
-                                // SAFETY: only this task writes these columns.
-                                unsafe {
-                                    *job.out.get().add((i * 16 + j) * n + r0 + r + c) = y;
-                                }
-                            }
+                    for (r, res) in (0..count).step_by(8).zip(&mut res) {
+                        unsafe { band8(f.zero, k, b, r, band, res) };
+                    }
+                    for (c, res) in res.as_flattened()[..count].iter().enumerate() {
+                        for (j, &y) in res[..(m - i * 16).min(16)].iter().enumerate() {
+                            // SAFETY: only this task writes these columns.
+                            unsafe { *job.out.get().add((i * 16 + j) * n + r0 + c) = y };
                         }
                     }
                 }
