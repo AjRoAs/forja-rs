@@ -124,7 +124,7 @@ conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada. Las columnas de CUD
 
 **En CUDA van a la par:** PyTorch queda 1,2 veces por delante en matrices y softmax, y forja-rs gana en max_pool2d. En CPU forja-rs gana en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Los tiempos de Burn no se han medido.
 
-En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`. Sus gradientes, y las convoluciones con grupos o dilatación, también.
+En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`. Sus gradientes, y las convoluciones con grupos o dilatación, también. Las de 3x3 con paso 1 y 48 canales o más van [por Winograd](#convoluciones-de-3x3-contra-tf32).
 
 ### Capas en CUDA
 
@@ -132,15 +132,15 @@ Milisegundos en la RTX 5060 Ti: mediana de 3 rondas alternadas del percentil 10 
 
 | Operación | forja-rs | PyTorch | forja-rs / PyTorch |
 |---|---|---|---|
-| conv2d 3x3, 2x320x64x64 a 320 | **1,66** | 2,04 | 0,82 |
-| la misma, con el gradiente de la imagen | **3,36** | 3,68 | 0,91 |
+| conv2d 3x3, 2x320x64x64 a 320 | **0,54** | 1,84 | 0,29 |
+| la misma, con el gradiente de la imagen | **1,14** | 3,26 | 0,35 |
 | la misma, con el gradiente del núcleo | 3,42 | **2,98** | 1,15 |
 | conv2d 3x3 con paso 2, 2x320x64x64 a 320 | 0,62 | 0,62 | 1,00 |
 | la misma, con el gradiente de la imagen | 1,35 | **1,02** | 1,32 |
 | conv2d 1x1, 2x640x32x32 a 1280 | **0,33** | 0,42 | 0,79 |
-| conv2d 3x3, 1x256x512x512 a 256 | 28,9 | **25,6** | 1,13 |
-| conv2d 3x3, 2x1280x16x16 a 1280 | **2,07** | 4,97 | 0,42 |
-| conv2d 3x3, 16x64x56x56 a 64 | 0,52 | **0,38** | 1,36 |
+| conv2d 3x3, 1x256x512x512 a 256 | **9,5** | 23,3 | 0,41 |
+| conv2d 3x3, 2x1280x16x16 a 1280 | **1,87** | 4,31 | 0,43 |
+| conv2d 3x3, 16x64x56x56 a 64 | **0,29** | 0,34 | 0,84 |
 | max_pool2d 3x3 con paso 2, 16x32x56x56 | **0,018** | 0,032 | 0,56 |
 | la misma con gradiente | **0,10** | 0,20 | 0,49 |
 | GroupNorm 2x320x64x64, 32 grupos | **0,038** | 0,053 | 0,72 |
@@ -149,9 +149,33 @@ Milisegundos en la RTX 5060 Ti: mediana de 3 rondas alternadas del percentil 10 
 | softmax 100000x10 | 0,038 | **0,028** | 1,36 |
 | LSTM de 512, 20 pasos | **0,14** | 0,37 | 0,39 |
 
-- **TF32:** PyTorch lo trae activado de fábrica en las convoluciones: usa los tensor cores con 10 bits de mantisa. Así tarda 4,0 ms donde en `f32` tarda 10,5 y forja-rs 6,6 (128 canales de 512x512): entre 1,6 y 1,9 veces menos que forja-rs en las grandes. forja-rs no lo tiene; la vía para acercarse en `f32` es Winograd (tarjeta `t_8ef7a0fa`).
-- **En un modelo entero se nota menos:** SD Turbo en CUDA baja cerca de un 10 % (U-Net de 0,19 a 0,175 s, VAE de 0,41 a 0,37) y DiT no cambia, porque casi todo es producto de matrices. MNIST entrena entre un 10 y un 25 % más rápido en CUDA, OpenCL y HIP.
+Las cinco filas de conv2d 3x3 con paso 1, salvo la del gradiente del núcleo, son posteriores, ya con Winograd: la mejor de 2 rondas del percentil 10 de 60 pasadas, con carga de 11 a 12.
+
+- **TF32:** PyTorch lo trae activado de fábrica en las convoluciones: usa los tensor cores, con 10 bits de mantisa. La tabla es contra `f32`; contra TF32, [más abajo](#convoluciones-de-3x3-contra-tf32).
+- **En un modelo entero:** SD Turbo en CUDA baja de 0,42 a 0,285 s con Winograd (U-Net de 0,131 a 0,116, VAE de 0,276 a 0,158). diffusers en `f32`, con TF32 en sus convoluciones, tarda 0,273 (U-Net 0,089, VAE 0,171). DiT no cambia, porque casi todo es producto de matrices. MNIST entrena entre un 10 y un 25 % más rápido en CUDA, OpenCL y HIP que antes de tener las capas en una pasada.
 - **HIP (Radeon 880M), antes y ahora:** convolución por canales 3,8 y 0,46 ms; con grupos, 42 y 5,2; GroupNorm 4,9 y 0,33; LSTM de pyannote, 509 y 27.
+
+### Convoluciones de 3x3 contra TF32
+
+Winograd F(4x4, 3x3) en CUDA, HIP y OpenCL: cada bloque de 4x4 salidas cuesta 36 productos en vez de 144. RTX 5060 Ti, milisegundos, mínimo de 60 pasadas en 2 rondas alternadas, con carga de 11 a 12 (`scripts/bench_ops.py cuda --layers --tf32` mide varias de estas).
+
+| conv2d 3x3 | forja-rs directa | forja-rs Winograd | PyTorch TF32 | PyTorch `f32` | Winograd / TF32 |
+|---|---:|---:|---:|---:|---:|
+| 1x128x512x512 a 128 | 6,3 | **3,3** | 4,0 | 10,3 | 0,82 |
+| 1x256x512x512 a 256 | 23,4 | **9,5** | 14,1 | 21,9 | 0,67 |
+| 1x512x256x256 a 512 | 22,3 | **7,9** | 13,2 | 25,1 | 0,60 |
+| 1x512x64x64 a 512 | 1,56 | **0,61** | 0,95 | 2,41 | 0,64 |
+| 2x320x64x64 a 320 | 1,46 | **0,54** | 0,72 | 1,83 | 0,75 |
+| 2x640x32x32 a 640 | 1,50 | **0,59** | 0,80 | 1,90 | 0,74 |
+| 16x64x56x56 a 64 | 0,39 | **0,28** | 0,33 | 0,34 | 0,85 |
+| 2x1280x16x16 a 1280 | 1,87 | no se usa | **1,02** | 4,30 | 1,83 |
+
+- **Donde pierde:** con muchos canales y pocos píxeles. Los núcleos transformados ocupan 4 veces más (236 MB con 1280 canales) y leerlos cuesta tanto como se ahorra, así que ahí sigue el producto directo. Es lo que le queda a la U-Net de SD.
+- **Precisión:** el error máximo contra `f64`, relativo a la mayor salida, es de 2,0e-6 con 128 canales y entrada centrada, y llega a 7e-6 con 512 y 1280; el producto directo, a 4,4e-6. Con media distinta de 0 queda igual o mejor que el directo. Los puntos habituales (0, ±1, ±2) dan 1,2e-5 donde los de aquí (0, ±3/4, ±3/2) dan 2,2e-6.
+- **Imagen final:** SD Turbo y DiT quedan a 1/255 como máximo de la de diffusers en CUDA (79,6 y 75,0 dB), igual que sin Winograd. SD Turbo, también en OpenCL y HIP.
+- **Gradiente de la imagen:** usa el mismo camino. Con 2x320x64x64, ida y vuelta bajan de 3,0 a 1,1 ms (PyTorch: 1,5 en TF32 y 3,2 en `f32`). El del núcleo sigue siendo directo.
+- **Otros dispositivos, directa y Winograd:** 1x512x64x64 a 512 pasa de 24 a 8 ms en HIP (Radeon 880M, con mucho ruido por la carga) y de 1,70 a 0,62 en OpenCL (en la misma NVIDIA).
+- **Contra `f16`:** `autocast` tarda 4,1 ms en la primera fila y 8,7 en la tercera, más que Winograd en `f32`. Con 1280 canales gana `f16`: 0,61.
 
 ### Transformadas de Fourier
 
@@ -450,7 +474,7 @@ En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empeza
 | SD Turbo, 512x512, 1 paso | 0,46 | 0,28 | **0,28** | **0,17** |
 | DiT-XL/2, 256x256, 10 pasos | 0,68 | 0,32 | **0,54** | 0,50 (0,175 sin carga) |
 
-- **PyTorch gana.** En DiT con `f16` parece perder solo porque la CPU ocupada le frena al lanzar los núcleos: con la máquina a carga 4 tardó 0,175 s, y SD Turbo 0,13. forja-rs no se ha medido sin carga con esta versión.
+- **PyTorch gana.** En DiT con `f16` parece perder solo porque la CPU ocupada le frena al lanzar los núcleos: con la máquina a carga 4 tardó 0,175 s, y SD Turbo 0,13. forja-rs no se ha medido sin carga con esta versión. La columna `f32` de SD Turbo es anterior a [Winograd](#convoluciones-de-3x3-contra-tf32): con él tarda 0,285 s.
 - **Lo que queda en SD** está sobre todo en el VAE (0,20 contra 0,09 s): sumas, normalizaciones y ventanas, que siguen en `f32` o pasan por memoria.
 - **Precisión:** en `f16` y `bf16` forja-rs queda más cerca de la imagen de referencia que PyTorch en el mismo tipo ([tabla](../../imagine-rs/README.md#dispositivo-tipo-y-cuantización)), porque solo redondea los operandos de los productos.
 - **LLM:** en inferllm-rs, `--dtype f16` lee un prompt de 512 tokens de 1,6 a 2,6 veces más rápido (Qwen3-0.6B `f32`: de 8.000 a 20.700 tokens/s; Qwen3-4B `Q4_K_M`: de 1.050 a 2.140). Al generar solo gana con pesos sin cuantizar.

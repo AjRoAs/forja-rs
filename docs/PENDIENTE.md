@@ -19,7 +19,9 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 
 ## Por implementar
 
-1. **Velocidad en CUDA** ([tiempos](COMPARATIVA.md#capas-en-cuda)): las capas van a la par de PyTorch en `f32`. Quedan por detrás `sort` (de 3 a 7 veces), `topk`, `take_along_axis` y `scatter` (de 3 a 16 veces). Contra las convoluciones en TF32, que PyTorch usa si no se le dice otra cosa, falta Winograd (`t_8ef7a0fa`).
+1. **Velocidad en CUDA** ([tiempos](COMPARATIVA.md#capas-en-cuda)): las capas van a la par de PyTorch en `f32`. Quedan por detrás `sort` (de 3 a 7 veces), `topk`, `take_along_axis` y `scatter` (de 3 a 16 veces).
+   - **Convoluciones contra TF32:** Winograd gana en las de 3x3 menos cuando hay muchos canales y pocos píxeles (1280 canales a 16x16: 1,8 veces más lenta). El gradiente del núcleo sigue siendo directo.
+   - **`autocast` a `f16`** no elige entre cuBLAS y Winograd en `f32`, que es más rápido con imágenes grandes.
 2. **Capas en una pasada en Vulkan y WebGPU** (`t_747fc705`): conv2d, sus gradientes y los de max_pool2d copian todas las ventanas, y normalización, convolución por canales y LSTM se componen. En CPU, CUDA, HIP y OpenCL ya van en una pasada. En CPU softmax queda 1,3 veces por detrás de PyTorch, limitado por la memoria y no por el cálculo. En las tres API de GPU, el gradiente de la imagen con paso mayor que 2 y las convoluciones de 3 ejes siguen copiando.
    - **`max_pool2d` con NaN:** la CPU los ignora y las GPU los propagan.
 3. **Tipos de datos, lo que falta:**
