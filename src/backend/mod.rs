@@ -11,6 +11,7 @@ pub mod coral;
 #[cfg(feature = "npu")]
 pub mod coreml;
 pub(crate) mod blocks;
+#[cfg_attr(not(any(feature = "native", feature = "gpu")), allow(dead_code))]
 pub mod cache;
 pub mod cpu;
 mod cpu_packed;

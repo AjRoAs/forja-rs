@@ -72,8 +72,8 @@ equiv: Tensor::{empty,empty_like,zeros_like,ones_like,full_like} | `Tensor::zero
 equiv: Tensor::{from_data,from_floats,from_ints,from_bool} | `Tensor::from_vec`, `Tensor::from_i32`, `Tensor::from_bytes`
 equiv: Tensor::{into_data,to_data,into_data_as,to_data_as,into_data_dtype,to_data_dtype} | `Tensor::to_vec`, `Tensor::to_vec_i32`, `Tensor::to_bytes`
 equiv: Tensor::{into_data_async,to_data_async,into_scalar,into_scalar_async} | `Tensor::to_vec_async`, `Tensor::item`, `Tensor::item_async`
-falta dispositivo: Tensor::{try_into_data,try_into_data_as,try_into_data_dtype,try_into_scalar,try_into_scalar_async,try_into_vec_as,try_to_data,try_to_data_as,try_to_data_dtype,try_to_vec_as}
-    | si la GPU falla al leer, forja-rs hace `panic!`
+equiv: Tensor::{try_into_data,try_into_data_as,try_into_data_dtype,try_into_scalar,try_into_vec_as,try_to_data,try_to_data_as,try_to_data_dtype,try_to_vec_as} | `attempt` alrededor de la lectura, o del tramo entero: convierte en `Error::OutOfMemory` o `Error::Device` los fallos del dispositivo
+equiv: Tensor::{try_into_scalar_async} | `Tensor::try_to_vec_async`
 equiv: Tensor::{random,random_like} | `Tensor::randn`, `Tensor::uniform`, con un `Rng` explícito
 equiv: Tensor::{require_grad,set_require_grad,autodiff,from_inner} | `Tensor::requires_grad`
 equiv: Tensor::{inner,without_autodiff} | `Tensor::detach`
@@ -118,7 +118,7 @@ equiv: read_sync try_read_sync | `Tensor::to_vec`
 equiv: DimIter | `Tensor::iter_axis`
 equiv: PrintOptions set_print_options | `PrintOptions` y `set_print_options`; se imprime con `{}`
 equiv: DEFAULT_ATOL DEFAULT_RTOL check_closeness | `Tensor::closeness` da el porcentaje por tolerancia; `Tensor::is_close` recibe las dos sin valores por defecto
-medias dispositivo: TensorCreationOptions | cada constructor de forja-rs toma el dispositivo; falta dar el tipo al crear, hoy con `Tensor::to_dtype` después
+no: TensorCreationOptions | cada constructor de forja-rs toma el dispositivo, y el tipo sale de los datos (`Tensor::from_vec`, `Tensor::from_i32`, `Tensor::from_f64`, `Tensor::from_bytes`) o de `Tensor::to_dtype`
 equiv: cartesian_grid meshgrid meshgrid_stack GridOptions GridIndexing GridSparsity IndexPos | `Tensor::cartesian_grid` y `Tensor::meshgrid`, con `Tensor::stack` para juntarlas
 equiv: affine_grid_2d | `Tensor::affine_grid`, también en 3D
 
@@ -152,26 +152,36 @@ medias cuant: CalibrationRange QuantizationParameters compute_q_params compute_r
 equiv: Device | `Device`
 equiv: Device::{new,cuda,vulkan,webgpu,wgpu,flex} | `Device::open` con `cuda:N`, `gpu:N` o `cpu`
 equiv: Device::{enumerate} | `Device::list`
-medias dispositivo: Device::{enumerate_physical,hardware_identities,capabilities,description,supports_dtype} | `Device::list` y `Device::name`; falta saber que `gpu:0` y `cuda:0` son la misma tarjeta, y arquitectura, controlador y tipos admitidos
+equiv: Device::{enumerate_physical,hardware_identities} | `Device::physical`, que junta por dirección PCI las API de cada tarjeta
+equiv: Device::{capabilities,description} | `Device::list`: `DeviceInfo` con tipo de hardware, controlador, arquitectura y dirección PCI
+equiv: Device::{supports_dtype} | `Device::computes`; todos los tipos se pueden guardar en todos los dispositivos
 no: Device::{autodiff,inner,is_autodiff,without_autodiff,gradient_checkpointing,gradient_checkpointing_strategy} | en forja-rs la derivación se activa en el tensor, con `Tensor::requires_grad`, no en el dispositivo
 falta fusion: Device::{capture,capture_scope} | grafo a partir de tensores
-falta dispositivo: Device::{configure,settings} | tipo por defecto del dispositivo
-falta dispositivo: Device::{sync,flush,memory_cleanup,memory_persistent_allocations,staging,release} | cola y memoria del dispositivo; hoy `sync` se hace leyendo un elemento
-medias dispositivo: Device::{measure_memory} | `Device::memory` da total y libre, solo en Vulkan; falta lo reservado y lo usado, y las demás API
-falta dispositivo: Device::{measure_device_peaks,measure_host_link,measure_link,measure_peaks,measure_telemetry,open_profile_window,profile,profile_with,mode} | medir velocidad, tiempos y consumo
+no: Device::{configure,settings} | tipo por defecto del dispositivo: es estado global, que cambia el resultado de código que no lo menciona. En forja-rs el tipo es el del tensor
+igual: Device::{sync,flush} | `Device::sync`, `Device::flush`
+equiv: Device::{memory_cleanup,release} | `Device::release_memory` devuelve los buffers libres; el contexto del driver sigue abierto hasta que acaba el programa
+no: Device::{memory_persistent_allocations} | separa los pesos de los trozos que Burn reparte de bloques grandes; en forja-rs cada tensor tiene su buffer
+no: Device::{staging} | memoria fijada para subir más deprisa: medido, `cuda:0` sube a 6,9 GB/s desde memoria corriente, cerca del límite del bus de esta máquina (PCIe 4.0 con 4 líneas, 7,9)
+equiv: Device::{measure_memory} | `Device::memory_usage` da lo usado, lo guardado y el máximo de este programa; `Device::free_memory`, lo que queda en el dispositivo
+equiv: Device::{measure_device_peaks,measure_peaks,measure_host_link,measure_link} | `profile::Peaks::measure`: cálculo, memoria, y subida y bajada; entre dos dispositivos los datos pasan por el host
+equiv: Device::{measure_telemetry} | `Device::telemetry`
+equiv: Device::{open_profile_window,profile,profile_with} | `profile::Profile::run`
+no: Device::{mode} | compilar los kernels sin ejecutarlos: basta un paso de calentamiento, y la caché en disco los guarda para los arranques siguientes
 equiv: Device::{seed} | `Rng::new`: el generador es un valor, no un estado del dispositivo
-medias dispositivo: Device::{external} | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja-rs
+igual: Device::{external} | `Device::external`
 no: Device::{as_dispatch} | paso a la pieza interna de Burn
 falta remoto: Device::{remote_options} | dispositivos de otra máquina
 falta gpus: Device::{shard_members,shard_options} | un dispositivo hecho de varios
-medias dispositivo: Device::{wgpu_options} | `Device::open`; faltan opciones de memoria y de tareas por envío
+equiv: Device::{wgpu_options} | `backend::gpu::Gpu::from_wgpu` con `backend::gpu::Options`
 equiv: DeviceIndex DeviceKind DeviceType DeviceFilter Devices | `DeviceKind`, `DeviceInfo` y el identificador de texto
-medias dispositivo: PhysicalGpu PhysicalDevice PciAddress PciVendor AdapterLuid DeviceIdentity | `DeviceInfo`; falta agrupar las API de una misma tarjeta
-falta dispositivo: DeviceConfig | tipo por defecto del dispositivo
-medias dispositivo: WgpuOptions WgpuSetupOptions WgpuBackend MemoryConfiguration | `Device::open`; faltan opciones de memoria, API gráfica y tareas por envío
-falta dispositivo: WgpuSetup WgpuInitError wgpu | usar un `wgpu::Device` que ya abrió la aplicación (por ejemplo, para dibujar el resultado sin copiarlo)
-falta dispositivo: ComputeEnvironment EnvironmentBundle EnvironmentSummary BuildStamp BundleDescription ReadBundle Prune* Record* Tune* | guardar en disco los kernels compilados y las medidas
-falta dispositivo: ExecutionModeGuard ExecutionStatisticsReader ProfileWindow ProfileDuration ProfileTicks TimingMethod | perfilado
+equiv: PhysicalGpu PhysicalDevice PciAddress PciVendor AdapterLuid DeviceIdentity | `Physical` y el campo `pci` de `DeviceInfo`
+no: DeviceConfig | tipo por defecto del dispositivo, ver `Device::configure`
+equiv: WgpuOptions WgpuSetupOptions WgpuBackend MemoryConfiguration | `backend::gpu::Options` (kernels por envío, bytes guardados y caché); la API gráfica la elige el programa al abrir su dispositivo de wgpu
+equiv: WgpuSetup WgpuInitError wgpu | `backend::gpu::Gpu::from_wgpu` calcula en un dispositivo de wgpu que ya abrió el programa, y `Tensor::wgpu_buffer` da el buffer de un tensor sin copiarlo
+equiv: ComputeEnvironment EnvironmentBundle EnvironmentSummary BuildStamp BundleDescription ReadBundle Prune* Record* | `backend::cache`: un directorio con un archivo por programa y dispositivo, que se copia a otra máquina tal cual, y `backend::cache::prune`
+falta fusion: Tune* | guardar en disco las variantes elegidas midiendo
+equiv: ProfileWindow ProfileDuration ProfileTicks TimingMethod | `profile::Profile` y `profile::Report`, siempre con el reloj del dispositivo
+no: ExecutionModeGuard ExecutionStatisticsReader | compilar sin ejecutar, ver `Device::mode`
 falta remoto: RemoteHost RemoteOptions RemoteServer | cliente y servidor
 falta gpus: ShardOptions DistributedContext | tensores repartidos
 falta fusion: Graph capture | grabar un tramo y repetirlo sin volver a encolar cada operación (grafos de CUDA)
@@ -184,8 +194,8 @@ no: FloatDType IntDType BoolDType BoolStore | subconjuntos de `DType` para disti
 equiv: TensorData | vectores de 32 o 64 bits, o bytes, con `Tensor::from_vec`, `Tensor::from_f64`, `Tensor::to_vec`, `Tensor::to_vec_f64`, `Tensor::from_bytes`
 equiv: TensorData::{assert_approx_eq,assert_eq,assert_within_range,assert_within_range_inclusive,check_approx_eq,check_eq} Tolerance | `Tolerance`, `Tensor::check_close`, `Tensor::assert_close` y `Tensor::assert_within`
 no: DataError TensorReadError DeviceError ShardingError ShardsError | errores de operaciones que en forja-rs son `panic!` o no existen; ver `ExecutionError`
-falta dispositivo: ExecutionError | recuperarse de un fallo de la GPU, como quedarse sin memoria
-falta dispositivo: DeviceSettings | tipo por defecto del dispositivo
+equiv: ExecutionError | `Error::OutOfMemory` y `Error::Device`, con `attempt`
+no: DeviceSettings | tipo por defecto del dispositivo, ver `Device::configure`
 no: BurnConfig config | configuración global desde un archivo; forja-rs no tiene estado global que configurar
 equiv: Distribution DistributionSampler DistributionSamplerKind | `Tensor::uniform`, `Tensor::randn`, `Tensor::normal` y `Tensor::bernoulli`
 equiv: RandomKey | `Rng`, que se guarda con `Rng::state`
@@ -487,7 +497,12 @@ no: *OpIr *OptionsIr *ModeIr OperationOutput Handle* TensorHandle IrBackend IrVi
 medias fusion: GraphIr GraphId GraphBindings GraphBoundary CapturedGraphId OperationIr TensorIr *OperationIr InitOperationIr | `graph::Graph`, `graph::Node` y `graph::Value`, con nombres de ONNX; falta crearlos a partir de tensores
 
 [burn-instrument]
-falta dispositivo: * | tiempo y límite teórico de cada capa y kernel
+equiv: * | `profile::Profile` y `profile::Report`: tiempo de cada capa y kernel, hacia delante y hacia atrás, y qué parte del límite del dispositivo alcanza
+equiv: Measurement* MEASUREMENT_FILE_VERSION | `profile::Report::save`, `profile::Report::load` y `profile::Report::compare`
+equiv: Peaks ComputePeak PeakFinding | `profile::Peaks`
+equiv: Instrument compute role_label tensor_bytes tensor_dims | `profile::layer`, `profile::scope` y `profile::work`; las capas de `nn` ya se anuncian solas
+falta gpus: Collective* Member* PerMember Unplaced bounds_at_lead | repartir el tiempo entre varias GPU
+falta fusion: FusedElsewhere FusedShare | a qué capa va un kernel que une operaciones de varias
 
 [burn-pack]
 equiv: Reader Writer Tensor Scalar Error ScalarConversionError EXTENSION AtomicFile | `io::BurnPack`, `io::burnpack::save`, `io::burnpack::to_bytes`, `io::burnpack::Scalar` y `Error::Format`; escribe siempre a través de un archivo temporal
@@ -514,14 +529,20 @@ no: backend_extension | macro para añadir operaciones a los backends de Burn; e
 [burn-backend] El contrato que cumple cada backend de Burn. El de forja-rs es el trait `Backend`, con 13 métodos obligatorios; el resto se compone. La tarjeta `t_ba7f99a1` implementa este contrato sobre forja-rs.
 no: * | contrato interno para autores de backends; `Backend`
 falta gpus: CollectiveOps EmulatedCollectives DimSplit Distributed* *_distributed_sync_* GradientCallback | operaciones colectivas
-falta dispositivo: EnvironmentError EnvironmentId EnvironmentOrigin SaveOptions SavedContent AutotuneStatistics CompilationStatistics | guardar en disco los kernels compilados
-falta dispositivo: Execution* ProcessMode StreamMode UnknownExecutionMode Profile* profile_* DeviceTelemetry HostTransfer Link* Peak* Throughput* measure* MemoryPoolUsage MemoryReport SlicedPoolReport MatmulTile transfer_route | perfilado, memoria y telemetría
-medias dispositivo: DeviceDescription HardwareKind DTypeUsage DTypeUsageSet | `DeviceInfo`, `DeviceKind`; faltan arquitectura, controlador y tipos admitidos
+equiv: EnvironmentError EnvironmentId EnvironmentOrigin SaveOptions SavedContent | `backend::cache`
+falta fusion: AutotuneStatistics | cuántas variantes se han medido
+no: CompilationStatistics | cuántos kernels se han compilado: los archivos que aparecen en `backend::cache::dir`
+no: Execution* ProcessMode StreamMode UnknownExecutionMode | compilar sin ejecutar, ver `Device::mode`
+equiv: Profile* profile_* | `profile::Clock` y `profile::Span`
+equiv: DeviceTelemetry | `Telemetry`
+equiv: HostTransfer Link* Peak* Throughput* measure* MatmulTile transfer_route | `profile::Peaks`
+equiv: MemoryPoolUsage MemoryReport SlicedPoolReport | `MemoryUsage`
+equiv: DeviceDescription HardwareKind DTypeUsage DTypeUsageSet | `DeviceInfo`, `DeviceKind` y `Device::computes`
 
 [feature] Las features de `burn/Cargo.toml`. En forja-rs: `gpu`, `webgl`, `native` y `npu`, todas activas por defecto porque ninguna pide un SDK.
 no: default doc | composición de otras features
 falta nostd: std | sin ella Burn compila en `no_std`; forja-rs necesita la librería estándar
-falta dispositivo: instrument persistence | medir por capa, y guardar en disco lo compilado
+equiv: instrument persistence | `profile::Profile` y `backend::cache`, siempre compilados: apagados no cuestan nada medible
 equiv: network dataset audio sqlite | features `network`, `datasets`, `audio` y `sqlite` de forja-data
 no: sqlite-bundled | en Burn es ya un alias de `sqlite`; forja-data carga la biblioteca del sistema
 falta learner: train tui | bucle y panel
@@ -539,12 +560,12 @@ equiv: autodiff | siempre incluida
 falta fusion: fusion capture autotune autotune-checks | fusión, captura y elegir kernels midiendo; forja-rs usa reglas fijas
 equiv: simd rayon | siempre activos: el crate `gemm`, núcleos propios y Rayon
 equiv: x86-v4 | núcleos propios con AVX-512 elegidos en ejecución; en `gemm`, AVX2
-falta dispositivo: apple-amx | instrucciones AMX de Apple; `gemm` tiene la opción, sin probar aquí
+igual: apple-amx | la feature del mismo nombre; solo se ha comprobado que compila
 falta remoto: remote remote-server remote-websocket | ejecución remota
 equiv: cuda rocm | feature `native`: `cuda:N`, `hip:N` y además `opencl:N`, sin SDK al compilar
 equiv: wgpu vulkan webgpu | feature `gpu`: `gpu:N` con Vulkan, Metal, DX12 o WebGPU
 equiv: metal wgpu-msl | feature `gpu`, por wgpu; sin probar en un Mac
 equiv: flex cpu | `cpu`, siempre incluido
-medias dispositivo: external | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja-rs
+igual: external | `Device::external`, sin feature
 equiv: extension | `custom::CustomOp` y `Tensor::launch`
 falta gpus: shard | tensores repartidos

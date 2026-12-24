@@ -49,7 +49,7 @@ cargo run --release --example mnist <id> 1
 | `coral:N` | Ver [Google Coral](#google-coral-edge-tpu) | `FORJA_EDGETPU_LIB`, `FORJA_TFLITE_LIB`, `FORJA_EDGETPU_COMPILER` |
 | `tflite` | `libtensorflowlite_c` | `FORJA_TFLITE_LIB` |
 
-`cargo test` sin filtro abre todos los dispositivos a la vez. Con poca memoria de vídeo libre falla con `alloc returned error 2`: pruébalos de uno en uno.
+`cargo test` sin filtro abre todos los dispositivos a la vez. Con poca memoria de vídeo libre falla con `out of memory`: pruébalos de uno en uno.
 
 Si falta una GPU en Vulkan, mira si `VK_ICD_FILENAMES` limita los drivers.
 
@@ -264,6 +264,60 @@ Un producto añade su kernel sin tocar forja-rs: `forja::custom::Kernel` lleva e
 
 Las operaciones nuevas del trait `Backend` son variantes de `Unary` (`Sin`, `Cos`, `Erf`, `Erfc`, `Floor`), `Binary` (`Max`, `Min`, `Pow`, `Keep`) y `Reduce` (`Min`, `Prod`). `fold` recibe ahora ventanas de 1 a 3 ejes con dilatación (`Fold`), y `custom` es opcional. Los demás métodos opcionales están en la tabla siguiente: sin ellos se compone. Todo lo demás de la fase 2 (convoluciones de cualquier rango, pooling, normalizaciones, interpolación, índices, recurrentes, FFT) se compone con eso.
 
+## Medir, errores y memoria
+
+**Dónde se va el tiempo.** `profile::Profile` lo reparte por capa y por kernel, con sus gradientes. `examples/profile` lo hace con el CNN de MNIST y con un transformer.
+
+```rust
+let profile = Profile::new(&device).model(&model);
+let (loss, report) = profile.run(|| step(&model))?;   // una vez, con marcas
+println!("{report}");
+let report = profile.measure(|| step(&model))?;       // además: sin marcas, y límites del dispositivo
+report.save("antes.json")?;                           // y luego report.compare(&Report::load(..)?)
+```
+
+| Dispositivo | De dónde salen los tiempos |
+|---|---|
+| `cuda:N` | Eventos alrededor de cada kernel. Los lanzamientos se retienen de 64 en 64 para que corran seguidos: si no, el tiempo que la GPU espera al programa contaría como cálculo |
+| `hip:N` | El inicio y el fin que da `hipExtModuleLaunchKernel` |
+| `opencl:N` | Los eventos de una segunda cola, que solo existe mientras se perfila |
+| `gpu:N` | Marcas de tiempo de Vulkan, con un pase por kernel |
+| `cpu` y las NPU | El reloj del programa, en cada operación del backend |
+
+- **La suma cuadra:** los kernels suman `busy`, y con `idle` (sin kernels) dan `wall`.
+- **Precisión en CUDA:** contra `nsys`, en la misma ejecución de un transformer (15.000 kernels), la suma sale un 3 % corta. Con otros programas usando la GPU salió un 14 % y un 25 % larga: para medir en serio, la GPU sola. En los demás dispositivos no se ha comparado con otra herramienta.
+- **Con marcas el programa va más lento**, sobre todo en Vulkan. El tiempo bueno del total es `clean`.
+
+**Errores.** Una operación que la GPU no puede hacer termina en `panic!`. Dentro de `forja::attempt` devuelve `Error::OutOfMemory` o `Error::Device`, y los tensores y el dispositivo se pueden seguir usando. Antes de rendirse, forja-rs suelta los buffers que guardaba y lo intenta otra vez. Los errores de forma siguen siendo `panic!`.
+
+```rust
+let y = loop {
+    match attempt(|| model.forward(&batch(size))) {
+        Err(Error::OutOfMemory(_)) if size > 1 => size /= 2,
+        other => break other?,
+    }
+};
+```
+
+**Memoria.** `Device::memory_usage` da la usada, la guardada y el máximo. `Device::limit_memory` pone un tope y `Device::release_memory` devuelve al sistema la que no se usa. OpenCL reserva la memoria al usarla, así que forja-rs cuenta contra el total de la tarjeta.
+
+**Hardware.** `Device::physical` junta las API de una misma tarjeta (`gpu:0` y `cuda:0`) y `Device::telemetry` da uso, temperatura y vatios: NVIDIA con NVML; AMD y la CPU, en Linux. `cargo run --example devices` lo muestra todo.
+
+### Kernels compilados en disco
+
+HIP, OpenCL y Vulkan compilan al arrancar. forja-rs guarda el resultado en `~/.cache/forja` y lo busca por fuente, opciones, tarjeta y versión del driver. `FORJA_CACHE_DIR` cambia el sitio, `FORJA_CACHE=0` lo apaga y `backend::cache::prune` borra lo que nadie usa.
+
+Segundos hasta terminar el primer paso de MNIST, 3 rondas, con carga de 17 a 18:
+
+| | Sin cachés | Solo la de forja-rs | Solo la del driver |
+|---|---|---|---|
+| `hip:0` | 9,6 a 13,8 | 0,5 a 0,7 | 0,10 a 0,16 |
+| `opencl:0` (NVIDIA) | 10,3 a 10,7 | 5,0 a 6,6 | 0,3 a 0,8 |
+| `gpu:0` (RTX, Vulkan) | 1,0 a 1,2 | 0,3 a 0,5 | 0,5 a 1,0 |
+| `gpu:1` (Radeon, Vulkan) | 0,3 a 0,4 | 0,2 a 0,3 | 0,25 a 0,28 |
+
+Los drivers ya tienen su propia caché: la de forja-rs sirve donde falta o se borra, como en un contenedor, y para llevar los kernels a otra máquina igual.
+
 ## Operaciones en una pasada
 
 Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelve `None` (o `false`), la operación se compone con las obligatorias. Las NPU usan los de la CPU, y WebGL no tiene ninguno de la segunda mitad de la tabla.
@@ -350,6 +404,7 @@ w.save("modelo.gguf")?;
 | `tests/data/blocks.safetensors` | `python scripts/gen_block_fixtures.py MICROXCALING GPTQ AWQ`; los paquetes y modelos están al principio del script |
 | `assets/cuda/half.ptx` | `cargo test --lib build_half_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/blocks.ptx` | `cargo test --lib build_blocks_ptx -- --ignored`, con NVRTC 12 |
+| `assets/cuda/peaks.ptx` | `cargo test --lib build_peaks_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/fft.ptx` | `cargo test --lib build_fft_ptx -- --ignored`, con NVRTC 12 |
 | `tests/data/torch_linalg.safetensors`, `torch_signal.safetensors` | `python scripts/gen_linalg_fixtures.py` y `gen_signal_fixtures.py` |
 | `tests/data/torch_nms.safetensors`, `crates/forja-vision/tests/data/vision.safetensors` | `python scripts/gen_vision_fixtures.py`, con OpenCV, SciPy y torchvision |

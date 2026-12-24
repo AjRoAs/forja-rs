@@ -65,6 +65,8 @@ forja = { package = "forja-rs", path = "../forja-rs" }
 - **Pesos de PyTorch y de Burn:** `io::PtFile` lee `.pt`/`.pth` (zip, *legacy* y el TAR de 0.1) con un lector de pickle propio que no ejecuta nada (los argumentos de entrenamiento, `argparse.Namespace`, se leen como un diccionario), leyendo cada tensor cuando se pide; `io::BurnPack` e `io::burnpack::save` leen y escriben el `.bpk` de Burn; `io::Remap` renombra, filtra, traspone y carga en parte con un informe. ResNet-18 de torchvision (sus dos `.pth`), all-MiniLM-L6-v2 y bert-tiny dan la salida de PyTorch en CPU, Vulkan, CUDA, HIP y OpenCL (`examples/pt`, `scripts/check_pt_models.py`).
 - **Pesos:** safetensors, con nombres y formas de PyTorch para las capas básicas. Cada tensor conserva su tipo. El formato no admite los bloques GGUF ni los enteros de 2 y 4 bits. `F4E2M1` requiere un número par de elementos.
 - **Datos:** el crate [`forja-data`](crates/forja-data/README.md) da lotes en varios hilos con orden reproducible y reanudable, transformaciones, carpetas de imágenes, audio y texto, SQLite, Parquet, Hugging Face sin Python y MNIST, CIFAR, AG News y Speech Commands.
+- **Medir:** `forja::profile::Profile` dice cuánto tarda cada capa y cada kernel en el reloj del dispositivo, y qué parte de su límite alcanza. Ejemplo: `cargo run --release --example profile -- transformer cuda:0`.
+- **Controlar el dispositivo:** memoria usada y máxima, límite de memoria, temperatura y vatios, qué API llevan a la misma tarjeta, [errores de memoria capturables](docs/BACKENDS.md#medir-errores-y-memoria) y kernels compilados guardados en disco. `Device::external` admite un backend escrito fuera de forja-rs o un dispositivo de `wgpu` que ya abrió el programa.
 - **Visión:** el crate [`forja-vision`](crates/forja-vision/README.md) da morfología, filtros, color, componentes conexas, transformaciones afines y guardar imágenes, comprobado contra OpenCV.
 - **GGUF:** `io::gguf::Gguf::open` lee los metadatos y luego cada tensor cuando se pide, en su tipo. `io::gguf::save` escribe archivos que llama.cpp carga.
 
@@ -77,7 +79,7 @@ forja = { package = "forja-rs", path = "../forja-rs" }
 - `Conv2d` no tiene grupos ni dilatación. En GPU sus gradientes copian todas las ventanas (en Vulkan, también hacia delante): gastan mucha memoria con imágenes grandes.
 - `Tensor::gelu` es la aproximación tanh; la exacta, la de PyTorch por defecto, es `gelu_erf` (o `nn::Activation::Gelu`). `nn::TransformerBlock` usa la aproximada; `nn::TransformerEncoder`, la exacta.
 - En las máscaras booleanas de forja-rs `true` es visible, como en PyTorch y al revés que en Burn.
-- Las formas incompatibles hacen `panic!`; abrir un dispositivo o leer un archivo devuelve `Result`.
+- Las formas incompatibles hacen `panic!`; abrir un dispositivo o leer un archivo devuelve `Result`. Si la GPU se queda sin memoria, la operación hace `panic!` salvo dentro de `forja::attempt`, que devuelve el error.
 
 ## Pruebas
 

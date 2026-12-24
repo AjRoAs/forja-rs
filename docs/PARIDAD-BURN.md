@@ -9,8 +9,8 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | Sección | Falta | A medias | Equivalente | Igual | No aplica | Total |
 |---|---|---|---|---|---|---|
 | [burn](#burn) | 0 | 0 | 0 | 0 | 1 | 1 |
-| [burn-tensor](#burn-tensor) | 28 | 15 | 80 | 15 | 38 | 176 |
-| [burn-std](#burn-std) | 7 | 14 | 33 | 1 | 42 | 97 |
+| [burn-tensor](#burn-tensor) | 8 | 4 | 107 | 15 | 42 | 176 |
+| [burn-std](#burn-std) | 5 | 14 | 34 | 1 | 43 | 97 |
 | [burn-core](#burn-core) | 23 | 1 | 31 | 3 | 14 | 72 |
 | [burn-nn](#burn-nn) | 0 | 0 | 194 | 10 | 3 | 207 |
 | [burn-optim](#burn-optim) | 3 | 4 | 84 | 0 | 21 | 112 |
@@ -27,17 +27,17 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-fusion](#burn-fusion) | 28 | 0 | 0 | 0 | 16 | 44 |
 | [burn-capture](#burn-capture) | 11 | 0 | 0 | 0 | 0 | 11 |
 | [burn-ir](#burn-ir) | 0 | 15 | 0 | 0 | 131 | 146 |
-| [burn-instrument](#burn-instrument) | 36 | 0 | 0 | 0 | 0 | 36 |
+| [burn-instrument](#burn-instrument) | 11 | 0 | 25 | 0 | 0 | 36 |
 | [burn-pack](#burn-pack) | 0 | 0 | 8 | 0 | 14 | 22 |
 | [pytorch-reader](#pytorch-reader) | 0 | 0 | 8 | 2 | 9 | 19 |
 | [burn-dispatch](#burn-dispatch) | 0 | 0 | 0 | 0 | 28 | 28 |
 | [burn-autodiff](#burn-autodiff) | 0 | 0 | 9 | 0 | 21 | 30 |
 | [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
-| [burn-backend](#burn-backend) | 47 | 4 | 0 | 0 | 90 | 141 |
-| [feature](#feature) | 16 | 1 | 25 | 0 | 6 | 48 |
+| [burn-backend](#burn-backend) | 11 | 0 | 33 | 0 | 97 | 141 |
+| [feature](#feature) | 13 | 0 | 27 | 2 | 6 | 48 |
 | [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
-| **Elementos** | 494 | 62 | 602 | 236 | 532 | 1926 |
-| **Con métodos, campos y variantes** | 2040 | 428 | 3332 | 377 | 2394 | 8571 |
+| **Elementos** | 408 | 46 | 690 | 238 | 544 | 1926 |
+| **Con métodos, campos y variantes** | 1719 | 369 | 3650 | 382 | 2451 | 8571 |
 
 - **Igual:** forja-rs lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja-rs hace lo mismo con otro nombre.
@@ -56,10 +56,9 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | `t_8b1fdcbb` | Métricas | 3 | 76 | 0 |
 | `t_01541d63` | Aprendizaje por refuerzo | 3 | 53 | 0 |
 | `t_d980e06e` | Cuantización de activaciones y calibración | 5 | 19 | 4 |
-| `t_90eb5d8d` | Fusión automática, captura de grafos y autotune | 8 | 63 | 3 |
-| `t_bac63bb1` | Varias GPU, colectivas y modelo repartido | 13 | 62 | 19 |
+| `t_90eb5d8d` | Fusión automática, captura de grafos y autotune | 11 | 67 | 3 |
+| `t_bac63bb1` | Varias GPU, colectivas y modelo repartido | 14 | 71 | 19 |
 | `t_4edf298c` | Ejecución remota y enrutado | 5 | 41 | 1 |
-| `t_88cfe822` | Control del dispositivo, errores y perfilado | 24 | 115 | 35 |
 | `t_ab765b00` | no_std y dispositivos embebidos | 1 | 1 | 0 |
 
 Los de una tarjeta: `python scripts/burn_parity.py --card ID`.
@@ -84,32 +83,18 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `Tensor::{try_into_data, try_into_data_as, try_into_data_dtype, try_into_scalar, try_into_scalar_async, try_into_vec_as, try_to_data, try_to_data_as, try_to_data_dtype, try_to_vec_as}` | si la GPU falla al leer, forja-rs hace `panic!` | `t_88cfe822` |
 | falta | `Tensor::{all_gather, all_reduce, all_to_all, broadcast, from_shards, into_shards, is_distributed, reduce_scatter, set_distributed, shard_dims, sharding}` | `parallel::DataParallel` promedia gradientes por la CPU y no reparte tensores | `t_bac63bb1` |
 | falta | `Tensor::capture_id` | identifica un tensor en un grafo capturado | `t_90eb5d8d` |
 | falta | `Device::{capture, capture_scope}` | grafo a partir de tensores | `t_90eb5d8d` |
-| falta | `Device::{configure, settings}` | tipo por defecto del dispositivo | `t_88cfe822` |
-| falta | `Device::{flush, memory_cleanup, memory_persistent_allocations, release, staging, sync}` | cola y memoria del dispositivo; hoy `sync` se hace leyendo un elemento | `t_88cfe822` |
-| falta | `Device::{measure_device_peaks, measure_host_link, measure_link, measure_peaks, measure_telemetry, mode, open_profile_window, profile, profile_with}` | medir velocidad, tiempos y consumo | `t_88cfe822` |
 | falta | `Device::remote_options` | dispositivos de otra máquina | `t_4edf298c` |
 | falta | `Device::{shard_members, shard_options}` | un dispositivo hecho de varios | `t_bac63bb1` |
-| falta | `DeviceConfig` | tipo por defecto del dispositivo | `t_88cfe822` |
-| falta | `WgpuInitError`, `WgpuSetup`, `wgpu` | usar un `wgpu::Device` que ya abrió la aplicación (por ejemplo, para dibujar el resultado sin copiarlo) | `t_88cfe822` |
-| falta | `BuildStamp`, `ComputeEnvironment`, `EnvironmentBundle`, `EnvironmentSummary`, `PruneOptions`, `PruneTally`, `Pruned`, `RecordPruning`, `TunePruning`, `BundleDescription`, `ReadBundle` | guardar en disco los kernels compilados y las medidas | `t_88cfe822` |
-| falta | `ProfileDuration`, `ProfileTicks`, `TimingMethod`, `ExecutionModeGuard`, `ExecutionStatisticsReader`, `ProfileWindow` | perfilado | `t_88cfe822` |
+| falta | `TunePruning` | guardar en disco las variantes elegidas midiendo | `t_90eb5d8d` |
 | falta | `RemoteHost`, `RemoteOptions`, `RemoteServer` | cliente y servidor | `t_4edf298c` |
 | falta | `ShardOptions`, `DistributedContext` | tensores repartidos | `t_bac63bb1` |
 | falta | `Graph`, `capture` | grabar un tramo y repetirlo sin volver a encolar cada operación (grafos de CUDA) | `t_90eb5d8d` |
 | a medias | `Tensor::to_device` | `Tensor::to_device` copia el valor; falta que el gradiente cruce de un dispositivo a otro, necesario para repartir un modelo | `t_bac63bb1` |
 | a medias | `Tensor::{quantize, quantize_dynamic}` | `Tensor::quantize` (formatos de GGUF), `BlockWeight::quantize` y `Tensor::quantize_linear`; falta elegir escala y tipo con un esquema general y cuantizar activaciones | `t_d980e06e` |
-| a medias | `TensorCreationOptions` | cada constructor de forja-rs toma el dispositivo; falta dar el tipo al crear, hoy con `Tensor::to_dtype` después | `t_88cfe822` |
 | a medias | `CalibrationRange`, `QuantizationParameters`, `compute_q_params`, `compute_range` | `Session::calibrate` da el rango de cada valor de un grafo; falta para un tensor suelto y pasarlo a escala y cero | `t_d980e06e` |
-| a medias | `Device::{capabilities, description, enumerate_physical, hardware_identities, supports_dtype}` | `Device::list` y `Device::name`; falta saber que `gpu:0` y `cuda:0` son la misma tarjeta, y arquitectura, controlador y tipos admitidos | `t_88cfe822` |
-| a medias | `Device::measure_memory` | `Device::memory` da total y libre, solo en Vulkan; falta lo reservado y lo usado, y las demás API | `t_88cfe822` |
-| a medias | `Device::external` | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja-rs | `t_88cfe822` |
-| a medias | `Device::wgpu_options` | `Device::open`; faltan opciones de memoria y de tareas por envío | `t_88cfe822` |
-| a medias | `AdapterLuid`, `DeviceIdentity`, `PciAddress`, `PciVendor`, `PhysicalDevice`, `PhysicalGpu` | `DeviceInfo`; falta agrupar las API de una misma tarjeta | `t_88cfe822` |
-| a medias | `MemoryConfiguration`, `WgpuBackend`, `WgpuOptions`, `WgpuSetupOptions` | `Device::open`; faltan opciones de memoria, API gráfica y tareas por envío | `t_88cfe822` |
 | equivalente | `transaction::Transaction` | `Tensor::read_all` y `Tensor::read_all_async`: varios tensores con una sola espera |  |
 | equivalente | `Tensor::{add_scalar, deg2rad, div_scalar, mul_scalar, rad2deg, sub_scalar}` | los operadores `+ - * /` con un `f32` |  |
 | equivalente | `Tensor::log` | `Tensor::ln` |  |
@@ -142,6 +127,8 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 | equivalente | `Tensor::{from_bool, from_data, from_floats, from_ints}` | `Tensor::from_vec`, `Tensor::from_i32`, `Tensor::from_bytes` |  |
 | equivalente | `Tensor::{into_data, into_data_as, into_data_dtype, to_data, to_data_as, to_data_dtype}` | `Tensor::to_vec`, `Tensor::to_vec_i32`, `Tensor::to_bytes` |  |
 | equivalente | `Tensor::{into_data_async, into_scalar, into_scalar_async, to_data_async}` | `Tensor::to_vec_async`, `Tensor::item`, `Tensor::item_async` |  |
+| equivalente | `Tensor::{try_into_data, try_into_data_as, try_into_data_dtype, try_into_scalar, try_into_vec_as, try_to_data, try_to_data_as, try_to_data_dtype, try_to_vec_as}` | `attempt` alrededor de la lectura, o del tramo entero: convierte en `Error::OutOfMemory` o `Error::Device` los fallos del dispositivo |  |
+| equivalente | `Tensor::try_into_scalar_async` | `Tensor::try_to_vec_async` |  |
 | equivalente | `Tensor::{random, random_like}` | `Tensor::randn`, `Tensor::uniform`, con un `Rng` explícito |  |
 | equivalente | `Tensor::{autodiff, from_inner, require_grad, set_require_grad}` | `Tensor::requires_grad` |  |
 | equivalente | `Tensor::{inner, without_autodiff}` | `Tensor::detach` |  |
@@ -195,8 +182,22 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 | equivalente | `Device` | `Device` |  |
 | equivalente | `Device::{cuda, flex, new, vulkan, webgpu, wgpu}` | `Device::open` con `cuda:N`, `gpu:N` o `cpu` |  |
 | equivalente | `Device::enumerate` | `Device::list` |  |
+| equivalente | `Device::{enumerate_physical, hardware_identities}` | `Device::physical`, que junta por dirección PCI las API de cada tarjeta |  |
+| equivalente | `Device::{capabilities, description}` | `Device::list`: `DeviceInfo` con tipo de hardware, controlador, arquitectura y dirección PCI |  |
+| equivalente | `Device::supports_dtype` | `Device::computes`; todos los tipos se pueden guardar en todos los dispositivos |  |
+| equivalente | `Device::{memory_cleanup, release}` | `Device::release_memory` devuelve los buffers libres; el contexto del driver sigue abierto hasta que acaba el programa |  |
+| equivalente | `Device::measure_memory` | `Device::memory_usage` da lo usado, lo guardado y el máximo de este programa; `Device::free_memory`, lo que queda en el dispositivo |  |
+| equivalente | `Device::{measure_device_peaks, measure_host_link, measure_link, measure_peaks}` | `profile::Peaks::measure`: cálculo, memoria, y subida y bajada; entre dos dispositivos los datos pasan por el host |  |
+| equivalente | `Device::measure_telemetry` | `Device::telemetry` |  |
+| equivalente | `Device::{open_profile_window, profile, profile_with}` | `profile::Profile::run` |  |
 | equivalente | `Device::seed` | `Rng::new`: el generador es un valor, no un estado del dispositivo |  |
+| equivalente | `Device::wgpu_options` | `backend::gpu::Gpu::from_wgpu` con `backend::gpu::Options` |  |
 | equivalente | `DeviceFilter`, `DeviceIndex`, `DeviceKind`, `DeviceType`, `Devices` | `DeviceKind`, `DeviceInfo` y el identificador de texto |  |
+| equivalente | `AdapterLuid`, `DeviceIdentity`, `PciAddress`, `PciVendor`, `PhysicalDevice`, `PhysicalGpu` | `Physical` y el campo `pci` de `DeviceInfo` |  |
+| equivalente | `MemoryConfiguration`, `WgpuBackend`, `WgpuOptions`, `WgpuSetupOptions` | `backend::gpu::Options` (kernels por envío, bytes guardados y caché); la API gráfica la elige el programa al abrir su dispositivo de wgpu |  |
+| equivalente | `WgpuInitError`, `WgpuSetup`, `wgpu` | `backend::gpu::Gpu::from_wgpu` calcula en un dispositivo de wgpu que ya abrió el programa, y `Tensor::wgpu_buffer` da el buffer de un tensor sin copiarlo |  |
+| equivalente | `BuildStamp`, `ComputeEnvironment`, `EnvironmentBundle`, `EnvironmentSummary`, `PruneOptions`, `PruneTally`, `Pruned`, `RecordPruning`, `BundleDescription`, `ReadBundle` | `backend::cache`: un directorio con un archivo por programa y dispositivo, que se copia a otra máquina tal cual, y `backend::cache::prune` |  |
+| equivalente | `ProfileDuration`, `ProfileTicks`, `TimingMethod`, `ProfileWindow` | `profile::Profile` y `profile::Report`, siempre con el reloj del dispositivo |  |
 | igual | `Tensor` | `Tensor` |  |
 | igual | `Tensor::{abs, backward, cat, ceil, clamp, cos, cumprod, cumsum, detach, device, dtype, einsum, erf, exp, expand, expm1, flip, floor, full, len, log1p, matmul, mean, narrow, one_hot, ones, permute, rank, recip, repeat, reshape, round, shape, sign, sin, sqrt, square, sum, tanh, tril, triu, trunc, zeros}` | mismo nombre |  |
 | igual | `Tensor::{add, div, mul, neg, sub}` | los operadores `+ - * /` |  |
@@ -204,6 +205,8 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 | igual | `Tensor::{cross, dot}` | mismo nombre |  |
 | igual | `bf16`, `f16` | tipos del crate `half`; en un tensor, `DType::F16` y `DType::BF16` |  |
 | igual | `elu`, `glu`, `hard_sigmoid`, `hard_swish`, `leaky_relu`, `log_softmax`, `mish`, `relu`, `sigmoid`, `silu`, `softmax`, `tanh` | mismo nombre |  |
+| igual | `Device::{flush, sync}` | `Device::sync`, `Device::flush` |  |
+| igual | `Device::external` | `Device::external` |  |
 | no aplica | `Tensor::{can_mut, extract, inplace}` | los tensores de forja-rs son inmutables y se toman por referencia, así que no hay que sacar el valor para operar |  |
 | no aplica | `Tensor::{from_bridge, from_dispatch, from_primitive, into_bridge, into_dispatch, new, try_into_primitive}` | paso a los tensores internos del backend; un kernel propio usa `Tensor::launch` |  |
 | no aplica | `Bool`, `BridgeTensor`, `Float`, `Int`, `Kind`, `TensorKind`, `Cast`, `Autodiff`, `Basic`, `FloatMath`, `Numeric`, `Ordered`, `kind::Transaction` | tipos y traits que marcan la clase de tensor en compilación; en forja-rs el tipo es un valor, `DType` |  |
@@ -212,10 +215,17 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 | no aplica | `AllocationProperty`, `BackTrace`, `DeviceId` | piezas internas de CubeCL |  |
 | no aplica | `flex32` | tipo de CubeCL para que la GPU elija precisión; en forja-rs se elige `F16`, `BF16` o `F32` |  |
 | no aplica | `assert_shape`, `debug_assert_shape` | con rango dinámico basta `assert_eq!(x.shape(), ..)` |  |
+| no aplica | `TensorCreationOptions` | cada constructor de forja-rs toma el dispositivo, y el tipo sale de los datos (`Tensor::from_vec`, `Tensor::from_i32`, `Tensor::from_f64`, `Tensor::from_bytes`) o de `Tensor::to_dtype` |  |
 | no aplica | `avg_pool2d_backward`, `avg_pool3d_backward`, `conv2d_weight_backward`, `max_pool2d_with_indices_backward`, `max_pool3d_with_indices_backward` | gradientes que forja-rs calcula dentro de `Tensor::backward` |  |
 | no aplica | `avg_pool_output_size`, `conv_output_size`, `conv_transpose_output_size`, `interpolate3d_output_size`, `interpolate_output_size`, `max_pool_output_size` | cálculo de formas; en forja-rs lo hacen `ConvOptions` y `PoolOptions` por dentro |  |
 | no aplica | `Device::{autodiff, gradient_checkpointing, gradient_checkpointing_strategy, inner, is_autodiff, without_autodiff}` | en forja-rs la derivación se activa en el tensor, con `Tensor::requires_grad`, no en el dispositivo |  |
+| no aplica | `Device::{configure, settings}` | tipo por defecto del dispositivo: es estado global, que cambia el resultado de código que no lo menciona. En forja-rs el tipo es el del tensor |  |
+| no aplica | `Device::memory_persistent_allocations` | separa los pesos de los trozos que Burn reparte de bloques grandes; en forja-rs cada tensor tiene su buffer |  |
+| no aplica | `Device::staging` | memoria fijada para subir más deprisa: medido, `cuda:0` sube a 6,9 GB/s desde memoria corriente, cerca del límite del bus de esta máquina (PCIe 4.0 con 4 líneas, 7,9) |  |
+| no aplica | `Device::mode` | compilar los kernels sin ejecutarlos: basta un paso de calentamiento, y la caché en disco los guarda para los arranques siguientes |  |
 | no aplica | `Device::as_dispatch` | paso a la pieza interna de Burn |  |
+| no aplica | `DeviceConfig` | tipo por defecto del dispositivo, ver `Device::configure` |  |
+| no aplica | `ExecutionModeGuard`, `ExecutionStatisticsReader` | compilar sin ejecutar, ver `Device::mode` |  |
 
 ## burn-std
 
@@ -223,13 +233,12 @@ Tipos básicos que Burn reexporta.
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `ExecutionError` | recuperarse de un fallo de la GPU, como quedarse sin memoria | `t_88cfe822` |
-| falta | `DeviceSettings` | tipo por defecto del dispositivo | `t_88cfe822` |
 | falta | `DistributedConfig`, `ReduceOperation`, `ReshardingTally`, `Sharding`, `Shards` | tensores repartidos | `t_bac63bb1` |
 | a medias | `BlockLayout`, `Calibration`, `QParamTensor`, `QParams`, `QuantAcc`, `QuantConfig`, `QuantPropagation`, `BlockExtent`, `BlockScale`, `BlockSize`, `QuantScheme`, `QuantStore`, `QuantValue`, `ScaleDtype` | `BlockFormat` y los `DType` de GGUF cubren pesos de 2 a 8 bits, NVFP4 y MX; falta un esquema con bloques de cualquier forma, a lo largo de cualquier eje, que valga también para activaciones | `t_d980e06e` |
 | equivalente | `DType::{F64, I64, U64}` | `DType::F64`, `DType::I64` y `DType::U64`; las operaciones calculan en ellos en CPU y NPU, y en 32 bits en GPU: ver `Device::computes` |  |
 | equivalente | `TensorData` | vectores de 32 o 64 bits, o bytes, con `Tensor::from_vec`, `Tensor::from_f64`, `Tensor::to_vec`, `Tensor::to_vec_f64`, `Tensor::from_bytes` |  |
 | equivalente | `Tolerance`, `TensorData::{assert_approx_eq, assert_eq, assert_within_range, assert_within_range_inclusive, check_approx_eq, check_eq}` | `Tolerance`, `Tensor::check_close`, `Tensor::assert_close` y `Tensor::assert_within` |  |
+| equivalente | `ExecutionError` | `Error::OutOfMemory` y `Error::Device`, con `attempt` |  |
 | equivalente | `Distribution`, `DistributionSampler`, `DistributionSamplerKind` | `Tensor::uniform`, `Tensor::randn`, `Tensor::normal` y `Tensor::bernoulli` |  |
 | equivalente | `RandomKey` | `Rng`, que se guarda con `Rng::state` |  |
 | equivalente | `download_file_as_bytes` | `download::download` de forja-data: a un fichero, con barra de progreso en un terminal y SHA-256 |  |
@@ -250,6 +259,7 @@ Tipos básicos que Burn reexporta.
 | no aplica | `DType::{Flex32, QFloat, finfo, is_int, is_uint, name}` | `Flex32` es de CubeCL; los cuantizados son tipos normales en forja-rs y el resto son consultas sobre el `enum` |  |
 | no aplica | `BoolDType`, `BoolStore`, `FloatDType`, `IntDType` | subconjuntos de `DType` para distinguirlos en compilación |  |
 | no aplica | `DataError`, `TensorReadError`, `DeviceError`, `ShardingError`, `ShardsError` | errores de operaciones que en forja-rs son `panic!` o no existen; ver `ExecutionError` |  |
+| no aplica | `DeviceSettings` | tipo por defecto del dispositivo, ver `Device::configure` |  |
 | no aplica | `BurnConfig`, `config` | configuración global desde un archivo; forja-rs no tiene estado global que configurar |  |
 | no aplica | `Element`, `ElementAdd`, `ElementComparison`, `ElementConversion`, `ElementEq`, `ElementLimits`, `ElementOrdered`, `ElementRandom`, `ToElement`, `Scalar` | conversión genérica de números; forja-rs usa `f32`, `i32` y bytes |  |
 | no aplica | `ParamId` | los parámetros se identifican por su nombre |  |
@@ -600,7 +610,12 @@ Representación intermedia de las operaciones de Burn.
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `Bounds`, `tensor_bytes`, `tensor_dims`, `Breakdown`, `CollectiveMemberTime`, `CollectiveOrigin`, `CollectivePath`, `CollectiveTime`, `Component`, `Kernel`, `MemberSchedule`, `MemberTime`, `PerMember`, `Unplaced`, `Variant`, `MEASUREMENT_FILE_VERSION`, `Measurement`, `MeasurementFileError`, `FusedElsewhere`, `FusedShare`, `ComponentPath`, `Instrument`, `compute`, `role_label`, `BoundsScope`, `ComponentObservation`, `ComponentObserver`, `Declaration`, `Observing`, `Tag`, `bounds_at_lead`, `bounds_scope`, `observing`, `ComputePeak`, `PeakFinding`, `Peaks` | tiempo y límite teórico de cada capa y kernel | `t_88cfe822` |
+| falta | `CollectiveMemberTime`, `CollectiveOrigin`, `CollectivePath`, `CollectiveTime`, `MemberSchedule`, `MemberTime`, `PerMember`, `Unplaced`, `bounds_at_lead` | repartir el tiempo entre varias GPU | `t_bac63bb1` |
+| falta | `FusedElsewhere`, `FusedShare` | a qué capa va un kernel que une operaciones de varias | `t_90eb5d8d` |
+| equivalente | `Bounds`, `Breakdown`, `Component`, `Kernel`, `Variant`, `ComponentPath`, `BoundsScope`, `ComponentObservation`, `ComponentObserver`, `Declaration`, `Observing`, `Tag`, `bounds_scope`, `observing` | `profile::Profile` y `profile::Report`: tiempo de cada capa y kernel, hacia delante y hacia atrás, y qué parte del límite del dispositivo alcanza |  |
+| equivalente | `MEASUREMENT_FILE_VERSION`, `Measurement`, `MeasurementFileError` | `profile::Report::save`, `profile::Report::load` y `profile::Report::compare` |  |
+| equivalente | `ComputePeak`, `PeakFinding`, `Peaks` | `profile::Peaks` |  |
+| equivalente | `tensor_bytes`, `tensor_dims`, `Instrument`, `compute`, `role_label` | `profile::layer`, `profile::scope` y `profile::work`; las capas de `nn` ya se anuncian solas |  |
 
 ## burn-pack
 
@@ -650,10 +665,16 @@ El contrato que cumple cada backend de Burn. El de forja-rs es el trait `Backend
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `DistributedParamId`, `DistributedParams`, `close_distributed_sync_server`, `get_distributed_sync_client`, `start_distributed_sync_server`, `DistributedOps`, `GradientCallback`, `CollectiveOps`, `DimSplit`, `EmulatedCollectives` | operaciones colectivas | `t_bac63bb1` |
-| falta | `EnvironmentId`, `EnvironmentOrigin`, `SaveOptions`, `SavedContent`, `EnvironmentError`, `AutotuneStatistics`, `CompilationStatistics` | guardar en disco los kernels compilados | `t_88cfe822` |
-| falta | `LinkKey`, `LinkRoute`, `ThroughputError`, `ThroughputKey`, `ThroughputMode`, `ThroughputValue`, `measure_device_peaks`, `measure_link_throughput`, `measure_peak_throughput`, `transfer_route`, `ExecutionMode`, `ExecutionModeToken`, `ExecutionStatistics`, `ProcessMode`, `StreamMode`, `UnknownExecutionMode`, `DeviceTelemetry`, `HostTransfer`, `MatmulTile`, `measurement::MemoryAccess`, `Peak`, `PeakError`, `PeakKey`, `MemoryPoolUsage`, `MemoryReport`, `SlicedPoolReport`, `ProfileOptions`, `ProfileToken`, `profile_system_time`, `profile_with_tokens` | perfilado, memoria y telemetría | `t_88cfe822` |
-| a medias | `DTypeUsage`, `DTypeUsageSet`, `DeviceDescription`, `HardwareKind` | `DeviceInfo`, `DeviceKind`; faltan arquitectura, controlador y tipos admitidos | `t_88cfe822` |
+| falta | `AutotuneStatistics` | cuántas variantes se han medido | `t_90eb5d8d` |
+| equivalente | `EnvironmentId`, `EnvironmentOrigin`, `SaveOptions`, `SavedContent`, `EnvironmentError` | `backend::cache` |  |
+| equivalente | `ProfileOptions`, `ProfileToken`, `profile_system_time`, `profile_with_tokens` | `profile::Clock` y `profile::Span` |  |
+| equivalente | `DeviceTelemetry` | `Telemetry` |  |
+| equivalente | `LinkKey`, `LinkRoute`, `ThroughputError`, `ThroughputKey`, `ThroughputMode`, `ThroughputValue`, `measure_device_peaks`, `measure_link_throughput`, `measure_peak_throughput`, `transfer_route`, `HostTransfer`, `MatmulTile`, `measurement::MemoryAccess`, `Peak`, `PeakError`, `PeakKey` | `profile::Peaks` |  |
+| equivalente | `MemoryPoolUsage`, `MemoryReport`, `SlicedPoolReport` | `MemoryUsage` |  |
+| equivalente | `DTypeUsage`, `DTypeUsageSet`, `DeviceDescription`, `HardwareKind` | `DeviceInfo`, `DeviceKind` y `Device::computes` |  |
 | no aplica | `BoolTensor`, `tensor::Device`, `FloatTensor`, `IntTensor`, `QuantizedTensor`, `DeviceHandle`, `SplitPolicy`, `HashMap`, `device/*`, `AutodiffBackend`, `Backend`, `BackendGraph`, `BackendTypes`, `GraphUnsupported`, `cubecl::Device`, `cubecl::MemoryAccess`, `RuntimeId`, `DeviceOps`, `get_device_settings`, `get_or_init_device_settings`, `set_default_dtypes`, `ActivationOps`, `BoolTensorOps`, `IntTensorOps`, `AttentionCache`, `AttentionShapes`, `attention_backward_default`, `attention_fallback`, `attention_fallback_over_cache`, `attention_with_logsumexp_default`, `AttentionBackward`, `BatchNormTrain`, `BatchNormTrainBackward`, `Conv2dBackward`, `Conv3dBackward`, `DeformConv2dBackward`, `InterpolateBackward`, `MaxPool1dBackward`, `MaxPool1dWithIndices`, `MaxPool2dBackward`, `MaxPool2dWithIndices`, `MaxPool3dBackward`, `MaxPool3dWithIndices`, `ModuleOps`, `calculate_conv_output_shape`, `calculate_conv_output_size`, `calculate_conv_output_size_asymmetric`, `calculate_conv_output_sizes`, `calculate_conv_padding`, `calculate_conv_transpose_output_shape`, `calculate_conv_transpose_output_size`, `calculate_padding_out`, `calculate_pool_output_shape`, `calculate_pool_output_size`, `pad_asymmetric_conv_input`, `ctc_grad_from_alpha_beta_default`, `ctc_loss_backward_default`, `ctc_loss_default`, `float_grid_sample_2d_ref`, `calculate_unfold_shape`, `calculate_unfold_windows`, `QTensorOps`, `ReadFuture`, `FloatTensorOps`, `TransactionOps`, `TransactionPrimitive`, `TransactionPrimitiveData`, `TensorMetadata`, `TensorPrimitive`, `reader/*`, `RouterDeviceType`, `CubeCapabilities`, `RACED_PRIORITY`, `ordered_group`, `raced_group`, `with_roofline_bounds`, `dtype_to_elem_type`, `dtype_to_storage_type`, `elem_type_to_dtype`, `reduce_operation_to_cubecl`, `dequant_op_flow`, `dequant_op_quant`, `doc_tensor`, `QuantConversion`, `QuantJoin`, `join`, `relevel`, `QuantizationParametersPrimitive`, `compute_q_params`, `compute_range` | contrato interno para autores de backends; `Backend` |  |
+| no aplica | `CompilationStatistics` | cuántos kernels se han compilado: los archivos que aparecen en `backend::cache::dir` |  |
+| no aplica | `ExecutionMode`, `ExecutionModeToken`, `ExecutionStatistics`, `ProcessMode`, `StreamMode`, `UnknownExecutionMode` | compilar sin ejecutar, ver `Device::mode` |  |
 
 ## feature
 
@@ -662,15 +683,13 @@ Las features de `burn/Cargo.toml`. En forja-rs: `gpu`, `webgl`, `native` y `npu`
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `std` | sin ella Burn compila en `no_std`; forja-rs necesita la librería estándar | `t_ab765b00` |
-| falta | `instrument`, `persistence` | medir por capa, y guardar en disco lo compilado | `t_88cfe822` |
 | falta | `train`, `tui` | bucle y panel | `t_96302893` |
 | falta | `metrics` | uso de CPU, memoria y GPU | `t_8b1fdcbb` |
 | falta | `rl` | aprendizaje por refuerzo | `t_01541d63` |
 | falta | `autotune`, `autotune-checks`, `capture`, `fusion` | fusión, captura y elegir kernels midiendo; forja-rs usa reglas fijas | `t_90eb5d8d` |
-| falta | `apple-amx` | instrucciones AMX de Apple; `gemm` tiene la opción, sin probar aquí | `t_88cfe822` |
 | falta | `remote`, `remote-server`, `remote-websocket` | ejecución remota | `t_4edf298c` |
 | falta | `shard` | tensores repartidos | `t_bac63bb1` |
-| a medias | `external` | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja-rs | `t_88cfe822` |
+| equivalente | `instrument`, `persistence` | `profile::Profile` y `backend::cache`, siempre compilados: apagados no cuestan nada medible |  |
 | equivalente | `audio`, `dataset`, `network`, `sqlite` | features `network`, `datasets`, `audio` y `sqlite` de forja-data |  |
 | equivalente | `optim` | el módulo `optim`, siempre |  |
 | equivalente | `store` | módulo `io`, con `io::Remap` |  |
@@ -686,6 +705,8 @@ Las features de `burn/Cargo.toml`. En forja-rs: `gpu`, `webgl`, `native` y `npu`
 | equivalente | `metal`, `wgpu-msl` | feature `gpu`, por wgpu; sin probar en un Mac |  |
 | equivalente | `cpu`, `flex` | `cpu`, siempre incluido |  |
 | equivalente | `extension` | `custom::CustomOp` y `Tensor::launch` |  |
+| igual | `apple-amx` | la feature del mismo nombre; solo se ha comprobado que compila |  |
+| igual | `external` | `Device::external`, sin feature |  |
 | no aplica | `default`, `doc` | composición de otras features |  |
 | no aplica | `sqlite-bundled` | en Burn es ya un alias de `sqlite`; forja-data carga la biblioteca del sistema |  |
 | no aplica | `cubecl`, `template` | kernels en el lenguaje de Burn; en forja-rs, `custom::Kernel` |  |

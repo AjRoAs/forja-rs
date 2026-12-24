@@ -18,6 +18,8 @@ webgl = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 native = ["dep:libloading"]
 # AMD XDNA, Intel (OpenVINO), Apple (Core ML) and Qualcomm (QNN) NPUs, and Google Coral
 npu = ["dep:libloading", "dep:libc", "dep:nxrt-qnn-sys", "dep:objc2", "dep:objc2-foundation", "dep:objc2-core-ml"]
+# The matrix unit of Apple's CPUs, through instructions that Apple does not document. Never run here
+apple-amx = ["gemm/experimental-apple-amx"]
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["extern_crate_alloc"] }

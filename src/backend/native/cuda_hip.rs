@@ -114,6 +114,9 @@ struct Hold {
 /// when there are more.
 const HELD: u32 = 64;
 
+/// Empty kernels in a row, to know what one takes.
+const EMPTY: u32 = 9;
+
 thread_local! {
     /// The events for the next launch of this thread on HIP.
     static EVENTS: std::cell::Cell<Option<Stamp>> = const { std::cell::Cell::new(None) };
@@ -143,8 +146,8 @@ struct Gpu {
     /// HIP's compiler, kept for those kernels, and what it compiles for: the card and the version
     /// of the runtime.
     rtc: Option<(Rtc, String)>,
-    /// Seconds that the launch of a kernel takes when it has nothing to do. Every time has them,
-    /// about 2 us of an RTX 5060 Ti, although they overlap when kernels are not being timed.
+    /// Seconds that two events add to the kernel between them, about 2 us of an RTX 5060 Ti: the
+    /// time of an empty kernel between events, less that of one in a row of them.
     empty: Mutex<f64>,
     hold: Mutex<Hold>,
     /// Launches held back now.
@@ -651,18 +654,27 @@ impl Driver for Gpu {
         if on && self.f.launch_timed.is_none() {
             // Of length 0, so every work item leaves at once.
             let mem = self.alloc(4)?;
-            let launch = |_| {
+            let launch = |count: u32| {
                 let start = self.open_stamp(true)?;
-                self.launch(UNARY, &[mem, mem], &[0; 48], 1)?;
+                for _ in 0..count {
+                    self.launch(UNARY, &[mem, mem], &[0; 48], 1)?;
+                }
                 self.close_stamp(start)
             };
-            let pairs = (0..HELD).map(launch).collect::<Result<Vec<Stamp>>>();
+            let counts = (0..HELD).map(|i| if i % 2 == 0 { 1 } else { EMPTY });
+            let stamps = counts.map(launch).collect::<Result<Vec<Stamp>>>();
             let done = self.sync();
             self.free(mem);
-            let pairs = pairs.and_then(|p| done.map(|()| p))?;
-            let mut times: Vec<f64> = self.times(&pairs)?.iter().map(|t| t.1 - t.0).collect();
-            times.sort_by(f64::total_cmp);
-            *lock(&self.empty) = times[times.len() / 2];
+            let stamps = stamps.and_then(|s| done.map(|()| s))?;
+            let times: Vec<f64> = self.times(&stamps)?.iter().map(|t| t.1 - t.0).collect();
+            let middle = |odd: usize| {
+                let mut t: Vec<f64> = times.iter().skip(odd).step_by(2).copied().collect();
+                t.sort_by(f64::total_cmp);
+                t[t.len() / 2]
+            };
+            let (one, many) = (middle(0), middle(1));
+            // What each one takes in a row stays in the times: a program without events pays it.
+            *lock(&self.empty) = (one - (many - one) / f64::from(EMPTY - 1)).max(0.0);
         }
         Ok(())
     }

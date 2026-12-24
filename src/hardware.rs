@@ -74,6 +74,7 @@ impl Device {
 
 /// A PCI address in one form, from any that the APIs give: `1:0.0`, `0000:01:00.0` or
 /// `00000000:01:00.0`, in either case. `None` if it is something else.
+#[cfg_attr(not(any(feature = "native", feature = "gpu")), allow(dead_code))]
 pub(crate) fn pci_address(text: &str) -> Option<String> {
     let (rest, function) = text.trim().rsplit_once('.')?;
     let mut parts = rest.rsplit(':').map(|p| u32::from_str_radix(p, 16));
@@ -223,7 +224,8 @@ mod nvml {
             let mut memory = [0; 3];
             Some(Telemetry {
                 usage: ((f.usage)(card, &mut usage) == 0).then(|| usage[0] as f32 / 100.0),
-                temperature: ((f.temperature)(card, 0, &mut degrees) == 0).then(|| degrees as f32),
+                temperature: ((f.temperature)(card, 0, &mut degrees) == 0)
+                    .then_some(degrees as f32),
                 power: ((f.power)(card, &mut milliwatts) == 0).then(|| milliwatts as f32 / 1e3),
                 memory_used: ((f.memory)(card, &mut memory) == 0).then(|| memory[2]),
             })

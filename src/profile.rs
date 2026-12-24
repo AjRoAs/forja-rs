@@ -26,9 +26,9 @@
 //! - **Kernels** are timed by the device: events of CUDA, HIP and OpenCL, timestamps of Vulkan.
 //!   Nothing waits between them, so the program launches what it always does. On the CPU, and for
 //!   an NPU, a kernel is one operation of the backend.
-//! - **Precision:** the time of a kernel on CUDA leaves out what launching an empty one takes, about
-//!   2 us. Next to NVIDIA's own profiler, kernels over 10 us agree within some 3 %, and those of 1 us
-//!   come out up to 1 us short. Kernels of other programs on the same GPU lengthen these.
+//! - **Precision:** on CUDA each time leaves out what the events add, about 2 us, which is measured at
+//!   the start. Next to NVIDIA's own profiler, the kernels of a transformer added up to 3 % less, and
+//!   to 14 % and 25 % more while other programs used the GPU.
 //! - **The program runs slower** while it is profiled, up to 3 times on Vulkan with small kernels:
 //!   that is time without kernels, [`Report::idle`]. [`Report::clean`] has the time to look at.
 //! - Work that forja does on the host for a GPU, such as a singular value decomposition, is idle time
@@ -306,6 +306,7 @@ pub(crate) fn gradients(origin: u64) -> Scoped {
 
 /// The mark for a kernel that the backend at `clock` is about to launch, if somebody is timing it.
 #[inline]
+#[cfg_attr(not(any(feature = "native", feature = "gpu")), allow(dead_code))]
 pub(crate) fn mark(clock: usize) -> Option<Mark> {
     HERE.get().filter(|h| h.clock == clock).map(|h| Mark {
         session: h.session,
@@ -469,7 +470,7 @@ impl<'a> Profile<'a> {
         let here = Here {
             session,
             // Without a clock nothing matches the last one, and the report has no kernels.
-            clock: clock.map_or(if on_host { 0 } else { INSIDE }, |c| address(c)),
+            clock: clock.map_or(if on_host { 0 } else { INSIDE }, address),
             scope: 0,
             phase: Phase::Forward,
         };

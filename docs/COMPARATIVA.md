@@ -39,6 +39,9 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Pesos GPTQ, AWQ, bitsandbytes, NVFP4 y MX | ✅ lee los de Hugging Face; no calibra GPTQ ni AWQ | ✅ con una biblioteca por formato | 🟡 cuantiza en MXFP4 y NVFP4; no lee GPTQ, AWQ ni bitsandbytes |
 | Cuantización | 🟡 pesos en 22 formatos cuantizados de GGUF, solo inferencia; matriz de importancia solo en los IQ de rejilla | ✅ | ✅ |
 | Compilación o fusión de operaciones | 🟡 grafos ONNX: plegado de constantes y de normalizaciones, `MatMul`+`Add` y traspuestas fusionadas; compilados enteros por QNN y OpenVINO | ✅ | ✅ |
+| Perfilado por capa | ✅ por capa y kernel, con gradientes, en el reloj del dispositivo y con el límite de este; se guarda y se compara. Una GPU cada vez | ✅ `torch.profiler` | ✅ `burn-instrument`, también con varias GPU |
+| Errores de la GPU capturables | ✅ `forja::attempt` | ✅ `torch.cuda.OutOfMemoryError` | ✅ `Result` en las lecturas |
+| Kernels compilados en disco | ✅ HIP, OpenCL, Vulkan y los propios de CUDA | ✅ los de `torch.compile`; los demás ya vienen compilados | ✅, y las variantes elegidas midiendo |
 | Varias GPU | 🟡 paralelismo de datos, también entre GPU de distinto tipo; el intercambio pasa por la CPU y el modelo no se reparte | ✅ | ✅ |
 | Reanudar un entrenamiento | ✅ modelo, optimizador y generador en un archivo; reanudado da los mismos pesos, bit a bit | ✅ | ✅ |
 | Recorte de gradientes | ✅ por la norma conjunta, por la de cada parámetro y por valor | ✅ | ✅ |

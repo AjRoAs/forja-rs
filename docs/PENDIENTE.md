@@ -90,10 +90,15 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **WebGL:** no tiene ninguno de los núcleos nuevos, y la caché se copia entera en cada token.
    - **Ventana deslizante y tope de puntuaciones (Gemma 2 y 3):** `KvCache::attention_with` usa la composición de operaciones, no la atención en una pasada, cuando la ventana recorta o hay tope. La caché guarda todas las posiciones, también las que la ventana ya no alcanza.
 12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn, su estado en forja-rs y la tarjeta que la cierra. Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
-   - **Backends de fuera:** `Backend` es público, pero no se puede crear un `Device` con uno escrito en otro crate.
-   - **Errores de la GPU:** quedarse sin memoria hace `panic!`; no hay forma de capturarlo.
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.
    - **Imprimir un tensor** no muestra sus valores.
+13. **Medir y controlar el dispositivo** ([cómo se usa](BACKENDS.md#medir-errores-y-memoria)). Lo que falta:
+   - **Trabajo en la CPU por cuenta de una GPU** (SVD, CTC, lectura de índices): sale como tiempo sin kernels, sin decir de qué capa.
+   - **Varias GPU:** `Profile` mira un dispositivo y un hilo; `DataParallel` hay que perfilarlo réplica a réplica.
+   - **Vulkan se vuelve hasta 3 veces más lento** mientras se perfila, porque cada kernel va en su propio pase.
+   - **Caché de kernels de Vulkan:** es un archivo por tarjeta, que solo crece. Dos programas que escriben a la vez pueden perder kernels, que se vuelven a compilar.
+   - **Telemetría** de Intel, y de AMD en Windows.
+   - **Sin ejecutar:** `apple-amx`, y los errores de memoria en Metal, DX12 y navegadores.
 
 ## Álgebra lineal, señal y visión: lo que falta
 
