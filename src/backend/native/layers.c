@@ -161,6 +161,93 @@ KERNEL depthwise_weight(GLOBAL float* o, GLOBAL const float* g, GLOBAL const flo
     o[i] = acc;
 }
 
+// ---- Winograd convolution ----
+//
+// F(4x4, 3x3): 4x4 outputs from 6x6 pixels with 36 products instead of 144. It is the product of
+// polynomials through their values at 0, 3/4, -3/4, 3/2, -3/2 and infinity: with the usual 0, 1, -1,
+// 2, -2 the error is several times larger. The divisors of the interpolation go with the kernel, so
+// that the factors of the other two transforms are exact.
+
+// Six pixels, `s` apart.
+#define WINO_IN(v, at, s) { \
+        float d0 = v[at], d1 = v[at + s], d2 = v[at + 2 * s]; \
+        float d3 = v[at + 3 * s], d4 = v[at + 4 * s], d5 = v[at + 5 * s]; \
+        float e1 = FMA(-2.25f, d2, d4), f1 = 0.75f * FMA(-2.25f, d1, d3); \
+        float e2 = FMA(-0.5625f, d2, d4), f2 = 1.5f * FMA(-0.5625f, d1, d3); \
+        v[at] = FMA(1.265625f, d0, FMA(-2.8125f, d2, d4)); \
+        v[at + s] = e1 + f1; \
+        v[at + 2 * s] = e1 - f1; \
+        v[at + 3 * s] = e2 + f2; \
+        v[at + 4 * s] = e2 - f2; \
+        v[at + 5 * s] = FMA(1.265625f, d1, FMA(-2.8125f, d3, d5)); \
+    }
+// Six products to four outputs.
+#define WINO_OUT(v, at, s) { \
+        float a1 = v[at + s] + v[at + 2 * s], b1 = v[at + s] - v[at + 2 * s]; \
+        float a2 = v[at + 3 * s] + v[at + 4 * s], b2 = v[at + 3 * s] - v[at + 4 * s]; \
+        v[at] += a1 + a2; \
+        v[at + s] = FMA(0.75f, b1, 1.5f * b2); \
+        v[at + 2 * s] = FMA(0.5625f, a1, 2.25f * a2); \
+        v[at + 3 * s] = FMA(0.421875f, b1, FMA(3.375f, b2, v[at + 5 * s])); \
+    }
+// Three weights at the six points, over the divisors.
+#define WINO_AT(g0, g1, g2, r) { \
+        float even = FMA(0.5625f, g2, g0), odd = 0.75f * g1; \
+        r[0] = g0 * (64.0f / 81.0f); \
+        r[1] = (even + odd) * (-128.0f / 243.0f); \
+        r[2] = (even - odd) * (-128.0f / 243.0f); \
+        even = FMA(2.25f, g2, g0); \
+        odd = 1.5f * g1; \
+        r[3] = (even + odd) * (32.0f / 243.0f); \
+        r[4] = (even - odd) * (32.0f / 243.0f); \
+        r[5] = g2; \
+    }
+
+// v: len, channels, first tile, tiles, tiles down, tiles across, h, w, padding. Some tiles, counted
+// over all images, to [36, channels, tiles].
+KERNEL wino_image(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    ITEM;
+    idx tile = p.v[2] + i % p.v[3], area = p.v[4] * p.v[5], h = p.v[6], w = p.v[7];
+    // Before the start wraps around to a large number.
+    idx y = tile % area / p.v[5] * 4 - p.v[8], x = tile % p.v[5] * 4 - p.v[8];
+    a += (tile / area * p.v[1] + i / p.v[3]) * h * w;
+    float v[36];
+    UNROLL for (int r = 0; r < 6; r++)
+        UNROLL for (int c = 0; c < 6; c++) v[r * 6 + c] = y + r < h && x + c < w ? a[(y + r) * w + x + c] : 0.0f;
+    UNROLL for (int e = 0; e < 6; e++) WINO_IN(v, e, 6)
+    UNROLL for (int e = 0; e < 6; e++) WINO_IN(v, e * 6, 1)
+    UNROLL for (int e = 0; e < 36; e++) o[e * p.v[0] + i] = v[e];
+}
+
+// v: len (out * in), in, stride of out, stride of in, whether kernels are turned around. Kernels of
+// 3x3 to [36, out, in].
+KERNEL wino_kernel(GLOBAL float* o, GLOBAL const float* w, Params p) {
+    ITEM;
+    w += i / p.v[1] * p.v[2] + i % p.v[1] * p.v[3];
+    float g[9], m[3][6], r[6];
+    UNROLL for (int e = 0; e < 9; e++) g[e] = w[p.v[4] ? 8 - e : e];
+    UNROLL for (int e = 0; e < 3; e++) WINO_AT(g[3 * e], g[3 * e + 1], g[3 * e + 2], m[e])
+    UNROLL for (int c = 0; c < 6; c++) {
+        WINO_AT(m[0][c], m[1][c], m[2][c], r)
+        UNROLL for (int e = 0; e < 6; e++) o[(e * 6 + c) * p.v[0] + i] = r[e];
+    }
+}
+
+// v: as `wino_image`, for the result. Products [36, channels, tiles] back to images.
+KERNEL wino_result(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    ITEM;
+    idx tile = p.v[2] + i % p.v[3], area = p.v[4] * p.v[5], h = p.v[6], w = p.v[7];
+    idx y = tile % area / p.v[5] * 4, x = tile % p.v[5] * 4;
+    o += (tile / area * p.v[1] + i / p.v[3]) * h * w;
+    float v[36];
+    UNROLL for (int e = 0; e < 36; e++) v[e] = a[e * p.v[0] + i];
+    UNROLL for (int e = 0; e < 6; e++) WINO_OUT(v, e, 6)
+    UNROLL for (int e = 0; e < 4; e++) WINO_OUT(v, e * 6, 1)
+    UNROLL for (int r = 0; r < 4; r++)
+        UNROLL for (int c = 0; c < 4; c++)
+            if (y + r < h && x + c < w) o[(y + r) * w + x + c] = v[r * 6 + c];
+}
+
 // ---- Pooling ----
 //
 // v: len, h, w, kh, kw, stride, lh, lw

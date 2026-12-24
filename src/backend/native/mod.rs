@@ -19,7 +19,7 @@ use std::sync::Mutex;
 
 const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"), include_str!("layers.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 70] = [
+const KERNELS: [&str; 73] = [
     "unary",
     "binary",
     "reduce",
@@ -90,6 +90,9 @@ const KERNELS: [&str; 70] = [
     "lstm",
     "sort_blocks",
     "merge_blocks",
+    "wino_image",
+    "wino_kernel",
+    "wino_result",
 ];
 const UNARY: usize = 0;
 const BINARY: usize = 1;

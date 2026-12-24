@@ -1,7 +1,7 @@
 //! Fused GPU operations against the CPU, at sizes that span several tiles and groups.
 
 use forja::nn::{self, Module};
-use forja::{ConvOptions, Device, PoolOptions, Rng, Status, Tensor, no_grad};
+use forja::{ConvOptions, DType, Device, PoolOptions, Rng, Status, Tensor, no_grad};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -85,6 +85,48 @@ fn convolutions_agree_with_the_cpu() {
                     "{xs:?} * {ws:?}, result {i} on {dev:?}: error {e}"
                 );
             }
+        }
+    }
+}
+
+/// 3x3 convolutions with enough channels for the Winograd path of CUDA, HIP and OpenCL: sides that
+/// are no multiple of its tiles of 4, padding above 2, which the gradient of the image undoes with a
+/// negative one, several images, and an image that goes in parts.
+#[test]
+fn winograd_convolutions_agree_with_the_cpu() {
+    let mut rng = Rng::new(23);
+    let cases = [
+        ([1, 64, 9, 10], 50, 1),
+        ([2, 50, 37, 30], 70, 0),
+        ([3, 49, 34, 35], 48, 1),
+        ([2, 48, 33, 40], 53, 2),
+        ([2, 52, 31, 33], 60, 4),
+        ([1, 64, 130, 127], 64, 1),
+    ];
+    for (xs, out, padding) in cases {
+        let x = Tensor::randn(&xs, &mut rng, &Device::cpu());
+        let w = Tensor::randn(&[out, xs[1], 3, 3], &mut rng, &Device::cpu());
+        compare(&format!("{xs:?} to {out}, padding {padding}"), 1e-5, |d| {
+            let [x, w] = [&x, &w].map(|t| t.to_device(d).requires_grad());
+            with_gradients(x.conv2d(&w, 1, padding), &[&x, &w])
+        });
+    }
+}
+
+/// Winograd loses digits: on centred images the error is 2e-6 of the largest result, and it would be
+/// 1e-5 with the usual points 0, 1, -1, 2 and -2. The mean of the image must not add to it.
+#[test]
+fn winograd_convolutions_keep_their_digits() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(24);
+    for mean in [0.0, 3.0, 30.0] {
+        let x = &Tensor::randn(&[1, 128, 64, 64], &mut rng, &cpu) + mean;
+        let w = Tensor::randn(&[64, 128, 3, 3], &mut rng, &cpu);
+        let [wide_x, wide_w] = [&x, &w].map(|t| t.to_dtype(DType::F64));
+        let want = wide_x.conv2d(&wide_w, 1, 1).to_vec();
+        for dev in devices() {
+            let e = error(&x.to_device(&dev).conv2d(&w.to_device(&dev), 1, 1).to_vec(), &want);
+            assert!(e < 4e-6, "mean {mean} on {dev:?}: error {e}");
         }
     }
 }

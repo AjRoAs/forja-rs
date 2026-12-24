@@ -1,10 +1,11 @@
 """PyTorch times of the operations that `examples/bench -- --speech` times in forja, same shapes, or
 with `--losses` or `--layers` those of `examples/bench` with the same option.
 
-Usage: python scripts/bench_ops.py [cpu|cuda] [--losses|--layers]   (needs torch, and torchaudio for RNN-T)
+Usage: python scripts/bench_ops.py [cpu|cuda] [--losses|--layers] [--tf32]   (needs torch, and torchaudio for RNN-T)
 
 Best of 7 in milliseconds after two warm-up runs; every run ends reading one element of the
-result, as forja's bench does, so GPU times include waiting for the device.
+result, as forja's bench does, so GPU times include waiting for the device. Convolutions run in
+real f32 unless `--tf32` asks for the tensor cores, with 10 bits of mantissa: PyTorch's default.
 """
 import sys
 import time
@@ -15,7 +16,7 @@ import torch.nn.functional as F
 dev = next((a for a in sys.argv[1:] if not a.startswith("--")), "cpu")
 torch.manual_seed(0)
 torch.backends.cuda.matmul.allow_tf32 = False
-torch.backends.cudnn.allow_tf32 = False
+torch.backends.cudnn.allow_tf32 = "--tf32" in sys.argv
 
 
 def best(f, reps=7):
@@ -68,7 +69,9 @@ if "--layers" in sys.argv:
         a, b = r(n, n), r(n, n)
         print(f"  matmul {n}x{n}: {forward(lambda: a @ b):.3f} ms")
     for shape, out, k, stride, padding in [((16, 32, 56, 56), 64, 3, 1, 1), ((2, 320, 64, 64), 320, 3, 1, 1),
-                                           ((2, 320, 64, 64), 320, 3, 2, 1), ((2, 640, 32, 32), 1280, 1, 1, 0)]:
+                                           ((2, 320, 64, 64), 320, 3, 2, 1), ((2, 640, 32, 32), 1280, 1, 1, 0),
+                                           ((1, 128, 512, 512), 128, 3, 1, 1), ((1, 512, 256, 256), 512, 3, 1, 1),
+                                           ((2, 1280, 16, 16), 1280, 3, 1, 1)]:
         x, w = r(*shape).requires_grad_(), r(out, shape[1], k, k).requires_grad_()
         conv = lambda: F.conv2d(x, w, stride=stride, padding=padding)
         print(f"  conv2d {list(shape)}, {out} {k}x{k}, stride {stride}: {forward(conv):.3f} ms, "

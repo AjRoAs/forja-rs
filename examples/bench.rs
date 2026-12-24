@@ -62,7 +62,7 @@ fn layers(d: &Device, rng: &mut Rng) {
         let (a, b) = (Tensor::randn(&[n, n], rng, d), Tensor::randn(&[n, n], rng, d));
         println!("  matmul {n}x{n}: {:.3} ms", time(|| a.matmul(&b)));
     }
-    let convs = [([16, 32, 56, 56], 64, 3, 1, 1), ([2, 320, 64, 64], 320, 3, 1, 1), ([2, 320, 64, 64], 320, 3, 2, 1), ([2, 640, 32, 32], 1280, 1, 1, 0)];
+    let convs = [([16, 32, 56, 56], 64, 3, 1, 1), ([2, 320, 64, 64], 320, 3, 1, 1), ([2, 320, 64, 64], 320, 3, 2, 1), ([2, 640, 32, 32], 1280, 1, 1, 0), ([1, 128, 512, 512], 128, 3, 1, 1), ([1, 512, 256, 256], 512, 3, 1, 1), ([2, 1280, 16, 16], 1280, 3, 1, 1)];
     for (shape, out, k, stride, padding) in convs {
         let (x, w) = (Tensor::randn(&shape, rng, d), Tensor::randn(&[out, shape[1], k, k], rng, d));
         let forward = time(|| x.conv2d(&w, stride, padding));
