@@ -7,6 +7,8 @@ use super::*;
 use crate::rayon::prelude::*;
 use crate::{Error, Result};
 
+#[path = "blocked.rs"]
+mod blocked;
 #[path = "dense.rs"]
 mod dense;
 use dense::{Mat, Real, Triangle};
@@ -51,7 +53,35 @@ fn few(size: usize) -> usize {
 /// The rows that the pivots of a factorization `p a = l u` choose, for every matrix.
 type Rows = Arc<Vec<usize>>;
 
-fn device_lu(x: &Tensor, b: Option<&Tensor>) -> Option<(Tensor, Rows, Option<Tensor>)> {
+type DeviceLu = (Tensor, Rows, Option<Tensor>);
+
+fn device_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
+    vendor_lu(x, b).or_else(|| blocked_lu(x, b))
+}
+
+/// Through [`blocked`]. With a right side, `None` for a singular matrix, so that the host names it.
+fn blocked_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
+    if b.is_some_and(|b| b.is_empty() || b.dtype() != DType::F32) {
+        return None;
+    }
+    let f = blocked::lu(x)?;
+    let n = f.pivots.len();
+    let rows: Rows = Arc::new(dense::permutation(&f.pivots, n));
+    let solution = match b {
+        None => None,
+        Some(b) => {
+            if f.lu.diagonal().to_vec().contains(&0.0) {
+                return None;
+            }
+            let flat = b.reshape(&[n, b.len() / n]);
+            Some(blocked::solve(&f, &rows, &flat).reshape(b.shape()))
+        }
+    };
+    Some((f.lu, rows, solution))
+}
+
+/// Through cuSOLVER and cuBLAS.
+fn vendor_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
     #[cfg(feature = "native")]
     {
         let (count, m, n) = x.matrices("lu");
@@ -66,6 +96,11 @@ fn device_lu(x: &Tensor, b: Option<&Tensor>) -> Option<(Tensor, Rows, Option<Ten
         }
         let dev = x.device();
         let native = dev.native()?;
+        // cuSOLVER's getrf can move a NaN into `l` and leave `u` finite, so a NaN matrix would
+        // get a finite determinant: such matrices go to the blocked path, which keeps it.
+        if !batched && dev.id().starts_with("cuda") && !x.sum().item().is_finite() {
+            return None;
+        }
         let rhs = b.map(|v| (dev.settled(v.buffer()), v.len() / n / count));
         let rhs = rhs.as_ref().map(|(r, c)| (r, *c));
         let a = dev.settled(x.buffer());
@@ -236,6 +271,9 @@ fn batch_cholesky(x: &Tensor) -> Option<Tensor> {
                 return good.then_some(l);
             }
         }
+    }
+    if count == 1 {
+        return blocked::cholesky(x);
     }
     // Native launch rounds the output up to groups of at most 256 items.
     if x.dtype() != DType::F32 || !(16..=64).contains(&n) || !(2..=65535).contains(&count) {

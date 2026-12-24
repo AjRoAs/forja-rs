@@ -599,6 +599,85 @@ fn empty_and_other_types() {
     }
 }
 
+/// One large matrix factors by blocks on GPUs without a vendor solver: sizes that leave a
+/// partial last block, a pivot that must come from a later block, NaN and singular matrices.
+#[test]
+fn blocked_factorizations_match_the_cpu() {
+    let cpu = Device::cpu();
+    for n in [128, 130, 193, 257] {
+        let a = random(&[n, n], 300 + n as u64, DType::F32) * (1.0 / (n as f32).sqrt());
+        let spd = &a.matmul(&t(&a)) + &Tensor::eye(n, &cpu);
+        let b = random(&[n, 3], 5, DType::F32);
+        let want = [
+            a.det(),
+            a.solve(&b).unwrap(),
+            a.inverse().unwrap(),
+            spd.cholesky(false).unwrap(),
+        ];
+        for dev in devices() {
+            let (a, spd, b) = (a.to_device(&dev), spd.to_device(&dev), b.to_device(&dev));
+            let (p, l, u) = a.lu();
+            let id = dev.id();
+            small(
+                &format!("plu {n} on {id}"),
+                &(&p.matmul(&l.matmul(&u)) - &a),
+                2e-5,
+            );
+            assert_eq!(largest(&l), 1.0, "pivots {n} on {id}");
+            small(&format!("above l {n} on {id}"), &l.triu(1), 0.0);
+            small(&format!("below u {n} on {id}"), &u.tril(-1), 0.0);
+            let got = [
+                a.det(),
+                a.solve(&b).unwrap(),
+                a.inverse().unwrap(),
+                spd.cholesky(false).unwrap(),
+            ];
+            for (what, (g, w)) in ["det", "solve", "inverse", "cholesky"]
+                .iter()
+                .zip(got.iter().zip(&want))
+            {
+                let scale = largest(w).max(1.0);
+                small(
+                    &format!("{what} {n} on {id}"),
+                    &(&g.to_device(&cpu) - w),
+                    2e-4 * scale,
+                );
+            }
+            let l = spd.cholesky(false).unwrap();
+            assert_eq!(l.triu(1).to_vec(), vec![0.; n * n]);
+        }
+    }
+    let n = 150;
+    for dev in devices() {
+        // Column 0 is 0 down to the last row, so the first pivot crosses every block.
+        let mut v = random(&[n, n], 9, DType::F32).to_vec();
+        (0..n - 1).for_each(|i| v[i * n] = 0.0);
+        v[(n - 1) * n] = 3.0;
+        let a = Tensor::from_vec(v.clone(), &[n, n], &dev);
+        let (p, l, u) = a.lu();
+        small("far pivot", &(&p.matmul(&l.matmul(&u)) - &a), 2e-5);
+        // A zero column below the first block: a zero pivot that skips its step.
+        let mut z = v.clone();
+        (0..n).for_each(|i| z[i * n + 70] = 0.0);
+        let rhs = Tensor::ones(&[n, 1], &dev);
+        let bad = Tensor::from_vec(z, &[n, n], &dev);
+        assert_eq!(bad.det().item(), 0.0, "det on {}", dev.id());
+        assert!(bad.solve(&rhs).is_err(), "solve on {}", dev.id());
+        let (p, l, u) = bad.lu();
+        small("zero column", &(&p.matmul(&l.matmul(&u)) - &bad), 2e-5);
+        let zeros = Tensor::zeros(&[n, n], &dev);
+        assert!(zeros.solve(&rhs).is_err() && zeros.inverse().is_err());
+        assert_eq!(zeros.det().item(), 0.0);
+        // NaN anywhere spreads; it never panics or hangs.
+        v[5 * n + 70] = f32::NAN;
+        let nan = Tensor::from_vec(v, &[n, n], &dev);
+        assert!(nan.det().item().is_nan(), "NaN det on {}", dev.id());
+        assert!(nan.lu().2.to_vec().iter().any(|v| v.is_nan()));
+        let inf = &Tensor::eye(n, &dev) * f32::INFINITY;
+        assert!(inf.cholesky(false).is_err());
+    }
+}
+
 /// A product of 200 pivots leaves the range of the type halfway, and the determinant does not.
 #[test]
 fn determinants_do_not_overflow_on_the_way() {
