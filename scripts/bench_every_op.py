@@ -223,3 +223,29 @@ logits, target = r(2048, 32000).requires_grad_(), ids(2048, 32000, 2048)
 run("grad cross_entropy 2048x32000", lambda: grad(logits, lambda: F.cross_entropy(logits, target)), True)
 img = r(16, 64, 112, 112).requires_grad_()
 run("grad max_pool 2x2", lambda: grad(img, lambda: F.max_pool2d(img, 2)), True)
+
+for n in (64, 512, 1024, 2048, 4096):
+    batch, size = ((256,), "256x64") if n == 64 else ((), str(n))
+    def wants(op):
+        return not only or any(f"linalg {op} {size}".startswith(o) for o in only)
+
+    systems = n != 1024 and (wants("cholesky") or wants("solve"))
+    if not (systems or wants("inverse") or wants("det") or
+            (n != 1024 and (wants("lu") or wants("qr"))) or (n != 512 and wants("svd"))):
+        continue
+    a = r(*batch, n, n)
+    if systems or wants("inverse") or wants("det"):
+        spd = a @ a.mT + n * torch.eye(n, device=dev)
+        if systems:
+            v = r(*batch, n, 1)
+            run(f"linalg cholesky {size}", lambda: torch.linalg.cholesky(spd))
+            run(f"linalg solve {size}", lambda: torch.linalg.solve(spd, v))
+        run(f"linalg inverse {size}", lambda: torch.linalg.inv(spd))
+        if wants("det"):
+            near = torch.eye(n, device=dev) + a * (0.5 / n)
+            run(f"linalg det {size}", lambda: torch.linalg.det(near))
+    if n != 1024:
+        run(f"linalg lu {size}", lambda: torch.linalg.lu(a)[2])
+        run(f"linalg qr {size}", lambda: torch.linalg.qr(a)[0])
+    if n != 512:
+        run(f"linalg svd {size}", lambda: torch.linalg.svd(a, full_matrices=False)[1])

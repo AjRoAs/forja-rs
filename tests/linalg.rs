@@ -336,6 +336,53 @@ fn singular_values_of_awkward_matrices() {
 }
 
 #[test]
+fn cholesky_batches_at_tile_edge() {
+    for dev in devices() {
+        for n in [31, 64, 65] {
+            let a = random(&[7, n, n], 91, DType::F32).to_device(&dev);
+            let spd = &a.matmul(&t(&a)) + &(Tensor::eye(n, &dev) * n as f32);
+            let l = spd.cholesky(false).unwrap();
+            small("batched LLt", &(&l.matmul(&t(&l)) - &spd), 2e-4);
+            assert_eq!(l.triu(1).to_vec(), vec![0.; l.len()]);
+        }
+        for bad in [0., -1., f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut values = Tensor::eye(33, &dev).expand(&[3, 33, 33]).to_vec();
+            *values.last_mut().unwrap() = bad;
+            let a = Tensor::from_vec(values, &[3, 33, 33], &dev);
+            let err = a.cholesky(false).unwrap_err().to_string();
+            assert!(
+                err.contains("matrix 2 ") && err.contains("33 rows"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inverse_batches_and_gradient() {
+    for dev in devices() {
+        // Batch equal to order: the identity must not be interpreted as a batch of vectors.
+        let eye = Tensor::eye(3, &dev).expand(&[3, 3, 3]);
+        let x = (&eye * 2.0).requires_grad();
+        let y = x.inverse().unwrap();
+        assert_eq!(y.shape(), x.shape());
+        assert_eq!(y.to_vec(), (&eye * 0.5).to_vec());
+        assert_eq!(y.sum().backward().get(&x).unwrap().to_vec(), [-0.25; 27]);
+        assert!(Tensor::zeros(&[3, 3], &dev).inverse().is_err());
+        for shape in [[2, 0, 0], [0, 3, 3]] {
+            assert_eq!(
+                Tensor::zeros(&shape, &dev).inverse().unwrap().shape(),
+                shape
+            );
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let a = Tensor::from_vec(vec![1., bad, 0., 1.], &[2, 2], &dev);
+            assert!(!a.inverse().unwrap().to_vec()[1].is_finite());
+        }
+    }
+}
+
+#[test]
 fn matrices_that_do_not_qualify_are_errors() {
     for dev in devices() {
         let a = |v: &[f32]| Tensor::from_vec(v.to_vec(), &[2, 2], &dev);

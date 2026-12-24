@@ -443,7 +443,9 @@ En los demás casos, y en ARM y WebAssembly, los de coma flotante van por `gemm`
 
 ## Álgebra lineal
 
-`lu`, `cholesky`, `qr`, `svd`, `solve` y `det` leen la matriz, calculan en la CPU (`src/tensor/dense.rs`) y devuelven el resultado al dispositivo. Los gradientes, las normas y los demás productos se quedan en él. Cuánto se pierde frente a una GPU está en [COMPARATIVA.md](COMPARATIVA.md#álgebra-lineal).
+`lu`, `qr`, `svd`, `solve`, `inverse` (resuelve contra la identidad) y `det` leen la matriz, calculan en la CPU (`src/tensor/dense.rs`) y devuelven el resultado al dispositivo. Véase [COMPARATIVA.md](COMPARATIVA.md#álgebra-lineal).
+
+`cholesky` en `f32` usa un grupo por matriz en lotes de 2 a 65535 matrices de orden 16 a 64: 16 KiB de memoria compartida por grupo en Vulkan, CUDA con NVRTC, HIP y OpenCL. Lee la diagonal para comprobar los pivotes. Si hay un pivote inválido, repite en CPU para identificar la matriz y la fila. Los demás tamaños, los dispositivos sin kernel y el gradiente siguen en CPU.
 
 Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva en `cholesky`) da `Error::Numeric`.
 

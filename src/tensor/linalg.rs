@@ -1,12 +1,11 @@
 //! Linear algebra: factorizations, systems, determinants, and products and norms of vectors.
 //!
 //! Matrices are the last two axes, and the axes before them count matrices. The factorizations
-//! (`lu`, `cholesky`, `qr`, `svd`, `solve` and `det`) read the values and run on the host, whatever
-//! the device: see docs/BACKENDS.md for how that compares with a GPU. The rest stays on the device.
+//! normally run on the host. Small Cholesky batches can stay on the GPU apart from pivot checks.
 
 use super::*;
-use crate::{Error, Result};
 use crate::rayon::prelude::*;
+use crate::{Error, Result};
 
 #[path = "dense.rs"]
 mod dense;
@@ -165,6 +164,50 @@ fn factor_cholesky<T: Real>(x: &Tensor) -> Result<Tensor> {
         })?;
     }
     Ok(T::tensor(a, x.shape()))
+}
+
+/// One shared-memory tile per matrix. Only the diagonal comes back to check the pivots.
+/// Re-run rejected batches on the host for the exact error (and borderline roundoff).
+fn batch_cholesky(x: &Tensor) -> Option<Tensor> {
+    let (count, n, _) = x.matrices("cholesky");
+    // Native launch rounds the output up to groups of at most 256 items.
+    if x.dtype() != DType::F32 || !(16..=64).contains(&n) || !(2..=65535).contains(&count) {
+        return None;
+    }
+    let params = [n as u32, count as u32];
+    let name = "cholesky_batch";
+    let y = match x.device().id().split(':').next()? {
+        "gpu" => {
+            let shader = custom::Shader {
+                name,
+                output: "f32",
+                inputs: &["f32"],
+                source: &|| include_str!("../backend/gpu/linalg.wgsl").into(),
+            };
+            Tensor::dispatch(
+                &shader,
+                &[x],
+                &params,
+                [count as u32, 1, 1],
+                x.shape(),
+                DType::F32,
+            )?
+        }
+        "cuda" | "hip" | "opencl" => {
+            let kernel = custom::Kernel {
+                name: name.into(),
+                c: Some(include_str!("../backend/native/linalg.c").into()),
+                ..Default::default()
+            };
+            Tensor::launch(&kernel, &[x], &params, x.shape(), DType::F32)?
+        }
+        _ => return None,
+    };
+    y.diagonal()
+        .to_vec()
+        .iter()
+        .all(|&v| v > 0.0 && v.is_finite())
+        .then_some(y)
 }
 
 /// `q` and `r` of every matrix, one after the other in a flat row per matrix.
@@ -334,8 +377,12 @@ impl Tensor {
         }
         self.order("cholesky");
         let x = self.to_float();
-        let host = x.detach().to_device(&Device::cpu());
-        let l = by_type!(host, factor_cholesky(&host))?;
+        let l = if let Some(l) = batch_cholesky(&x) {
+            l
+        } else {
+            let host = x.detach().to_device(&Device::cpu());
+            by_type!(host, factor_cholesky(&host))?
+        };
         let y = x.on_cpu(l, |l, g| {
             // l^-T low(l^T g) l^-1, half of the diagonal, made symmetric.
             let p = t(l).matmul(&g.tril(0));
@@ -495,6 +542,17 @@ impl Tensor {
             vec![ga, Some(gb)]
         });
         Ok(x.to_dtype(dtype))
+    }
+
+    /// Inverts each square matrix, returning a numeric error for a singular batch member.
+    /// Prefer [`Tensor::solve`] when applying the inverse to a right-hand side.
+    pub fn inverse(&self) -> Result<Tensor> {
+        let n = self.order("inverse");
+        // Give solve an explicit matrix RHS even when the last batch dimension is n.
+        let eye = Tensor::eye(n, self.device())
+            .to_dtype(self.float_result())
+            .expand(self.shape());
+        self.solve(&eye)
     }
 
     /// The determinant of square matrices, `[..]`. Its gradient is right for singular ones too.

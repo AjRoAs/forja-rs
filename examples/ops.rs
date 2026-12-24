@@ -347,5 +347,50 @@ fn main() -> Result<(), forja::Error> {
     });
     let img = r(&[16, 64, 112, 112], rng).requires_grad();
     b.run("grad max_pool 2x2", || gradient(&img, img.max_pool2d(2, 2)));
+    no_grad(|| {
+        for n in [64, 512, 1024, 2048, 4096] {
+            let batch = if n == 64 { vec![256] } else { vec![] };
+            let size = if n == 64 {
+                "256x64".into()
+            } else {
+                n.to_string()
+            };
+            let wants = |op| b.wants(&format!("linalg {op} {size}"));
+            // The original five cases above keep their inputs and position.
+            let systems = n != 1024 && (wants("cholesky") || wants("solve"));
+            if !(systems
+                || wants("inverse")
+                || wants("det")
+                || (n != 1024 && (wants("lu") || wants("qr")))
+                || (n != 512 && wants("svd")))
+            {
+                continue;
+            }
+            let a = r(&[&batch[..], &[n, n]].concat(), rng);
+            if systems || wants("inverse") || wants("det") {
+                let spd = &a.matmul(&a.transpose(-1, -2)) + &(Tensor::eye(n, &d) * n as f32);
+                if systems {
+                    let v = r(&[&batch[..], &[n, 1]].concat(), rng);
+                    b.run(&format!("linalg cholesky {size}"), || {
+                        spd.cholesky(false).unwrap()
+                    });
+                    b.run(&format!("linalg solve {size}"), || spd.solve(&v).unwrap());
+                }
+                b.run(&format!("linalg inverse {size}"), || spd.inverse().unwrap());
+                if wants("det") {
+                    // Center near identity to keep the determinant representable.
+                    let near = &Tensor::eye(n, &d) + &(&a * (0.5 / n as f32));
+                    b.run(&format!("linalg det {size}"), || near.det());
+                }
+            }
+            if n != 1024 {
+                b.run(&format!("linalg lu {size}"), || a.lu().2);
+                b.run(&format!("linalg qr {size}"), || a.qr(true).0);
+            }
+            if n != 512 {
+                b.run(&format!("linalg svd {size}"), || a.svd().1);
+            }
+        }
+    });
     Ok(())
 }
