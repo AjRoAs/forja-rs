@@ -236,6 +236,14 @@ const POW_FN: &str = "float pw(float x, float y) {
     return floor(y * 0.5) * 2.0 != y ? -r : r;
 }\n";
 
+/// `tanh` by its series near 0, as `TANH_FN` of the wgpu backend.
+const TANH_FN: &str = "float th(float x) {
+    if (abs(x) > 0.4) { return tanh(clamp(x, -15.0, 15.0)); }
+    float z = x * x;
+    float s = ((((-1382.0 / 155925.0 * z + 62.0 / 2835.0) * z - 17.0 / 315.0) * z + 2.0 / 15.0) * z - 1.0 / 3.0) * z;
+    return x + x * s;
+}\n";
+
 /// Rounding to half precision, to nearest with ties to even, on the bits. `packHalf2x16` leaves the
 /// direction to the driver. `at` reads a word, or 0 past the end, whose number is in `p[0]`.
 const HALF_FN: &str = "uint at(int i) { return i < p[0] ? A(i) : 0u; }
@@ -678,8 +686,7 @@ impl Backend for WebGl {
             Unary::Ln => ("ln", "log(x)", 0.0),
             Unary::Sqrt => ("sqrt", "sqrt(x)", 0.0),
             Unary::Abs => ("abs", "abs(x)", 0.0),
-            // Clamped: some drivers overflow the exponentials inside tanh.
-            Unary::Tanh => ("tanh", "tanh(clamp(x, -15.0, 15.0))", 0.0),
+            Unary::Tanh => ("tanh", "th(x)", 0.0),
             Unary::Sigmoid => ("sigmoid", "1.0 / (1.0 + exp(-x))", 0.0),
             Unary::Relu => ("relu", "max(x, 0.0)", 0.0),
             Unary::Step => ("step", "x > 0.0 ? 1.0 : 0.0", 0.0),
@@ -701,7 +708,7 @@ impl Backend for WebGl {
         let source = || {
             format!(
                 "const float GA = {:?};\nconst float GB = {:?};\n\
-                 float gt(float x) {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{}{POW_FN}\
+                 float gt(float x) {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{}{POW_FN}{TANH_FN}\
                  float f(float x, float c) {{ return {expr}; }}\n\
                  void main() {{\n vec4 x = uintBitsToFloat(A4(pixel()));\n float c = intBitsToFloat(p[0]);\n\
                  o0 = floatBitsToUint(vec4(f(x.x, c), f(x.y, c), f(x.z, c), f(x.w, c)));\n}}",

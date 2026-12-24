@@ -343,6 +343,26 @@ fn functions_keep_their_digits() {
     }
 }
 
+/// Some drivers compute `tanh` from exponentials, which returned 0 for 1e-8.
+#[test]
+fn tanh_and_expm1_keep_their_digits_near_zero() {
+    let sizes = (0..400).map(|i| 1e-30 * 10f32.powf(i as f32 * 31.0 / 399.0));
+    let x: Vec<f32> = sizes.flat_map(|x| [x, -x]).collect();
+    for dev in devices() {
+        let t = Tensor::from_vec(x.clone(), &[x.len()], &dev);
+        for (name, got, exact) in [
+            ("tanh", t.tanh(), f64::tanh as fn(f64) -> f64),
+            ("expm1", t.expm1(), f64::exp_m1),
+        ] {
+            let want: Vec<f32> = x.iter().map(|&x| exact(x as f64) as f32).collect();
+            let want = Tensor::from_vec(want, &[x.len()], &dev);
+            if let Err(e) = got.check_close(&want, Tolerance::relative(5e-6)) {
+                panic!("{name} on {dev:?}: {e}");
+            }
+        }
+    }
+}
+
 #[test]
 fn slices_reach_what_python_reaches() {
     for dev in devices() {

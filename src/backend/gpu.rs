@@ -369,6 +369,16 @@ const LN_FN: &str = "fn ln(x: f32) -> f32 {\n\
              + 0.2) * z + 1.0 / 3.0) * z;\n\
     return 2.0 * (t + t * s);\n}\n";
 
+/// `tanh` may be computed from exponentials, 1e-7 off, which is all of a small result. Up to 0.4 this
+/// is its series, whose first missing term is under 2^-23 of the result. Farther out `x` is clamped:
+/// some drivers overflow those exponentials.
+const TANH_FN: &str = "fn th(x: f32) -> f32 {\n\
+    if (abs(x) > 0.4) { return tanh(clamp(x, -15.0, 15.0)); }\n\
+    let z = x * x;\n\
+    let s = ((((-1382.0 / 155925.0 * z + 62.0 / 2835.0) * z - 17.0 / 315.0) * z + 2.0 / 15.0) * z \
+             - 1.0 / 3.0) * z;\n\
+    return x + x * s;\n}\n";
+
 fn grid(len: usize) -> [u32; 3] {
     let groups = len.div_ceil(GROUP).max(1);
     let x = groups.min(MAX_GROUPS);
@@ -1704,8 +1714,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             Unary::Ln => ("ln", "ln(x)", 0.0),
             Unary::Sqrt => ("sqrt", "sqrt(x)", 0.0),
             Unary::Abs => ("abs", "abs(x)", 0.0),
-            // Clamped: some drivers overflow the exponentials inside tanh.
-            Unary::Tanh => ("tanh", "tanh(clamp(x, -15.0, 15.0))", 0.0),
+            Unary::Tanh => ("tanh", "th(x)", 0.0),
             Unary::Sigmoid => ("sigmoid", "1.0 / (1.0 + exp(-x))", 0.0),
             Unary::Relu => ("relu", "max(x, 0.0)", 0.0),
             Unary::Step => ("step", "select(0.0, 1.0, x > 0.0)", 0.0),
@@ -1728,7 +1737,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let source = || {
             format!(
                 "const GA = {:?};\nconst GB = {:?};\n\
-                 fn gt(x: f32) -> f32 {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{POW_FN}{LN_FN}{}\n{}",
+                 fn gt(x: f32) -> f32 {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{POW_FN}{LN_FN}{TANH_FN}{}\n{}",
                 cpu::GELU_A,
                 cpu::GELU_B,
                 erf_wgsl(),
