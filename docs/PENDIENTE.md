@@ -84,6 +84,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Leer el prompt en CUDA:** con 512 tokens, 3 veces más lento que llama.cpp en el modelo de 0,6B y 5 en el de 4B.
    - **Productos con pesos empaquetados en CUDA, con una sola fila:** son el 78 % del tiempo de GPU al generar. Una matriz `Q8_0` de 1024x1024 se lee a unos 130 GB/s, y la de salida (151936x1024) a unos 260, de los 448 de la tarjeta.
    - **WebGL:** no tiene ninguno de los núcleos nuevos, y la caché se copia entera en cada token.
+   - **Ventana deslizante y tope de puntuaciones (Gemma 2 y 3):** `KvCache::attention_with` usa la composición de operaciones, no la atención en una pasada, cuando la ventana recorta o hay tope. La caché guarda todas las posiciones, también las que la ventana ya no alcanza.
 12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn, su estado en forja y la tarjeta que la cierra. Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
    - **Backends de fuera:** `Backend` es público, pero no se puede crear un `Device` con uno escrito en otro crate.
    - **Errores de la GPU:** quedarse sin memoria hace `panic!`; no hay forma de capturarlo.

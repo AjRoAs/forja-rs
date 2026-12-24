@@ -77,7 +77,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Interpolación | ✅ vecino, lineal, cúbica y Lanczos, con antialias; `grid_sample` y `affine_grid` | ✅ | 🟡 sin antialias |
 | Índices, orden y máscaras | ✅ `gather`, `scatter`, `topk`, `sort`, `median`, `where`, `unique`, `nonzero`, `gather_nd`, `mask_select`, cortes con paso (`s![1..3, ..;2]`). Los índices no salen del dispositivo; `unique` y las máscaras leen en la CPU cuántos elementos hay | ✅ | 🟡 sin `unique` |
 | Matemáticas | ✅ trigonométricas, hiperbólicas y sus inversas, `fmod`, `remainder`, operaciones de bits y potencias enteras exactas, `cummax`, `var`, `cov` | ✅ | ✅ |
-| Atención y transformer | ✅ atención propia, cruzada y con GQA; máscaras, `softcap`, ventana deslizante, RoPE, caché KV y cachés por lotes y páginas; encoder y decoder, también paso a paso; en una pasada solo sin máscara ni gradientes | ✅ | ✅ |
+| Atención y transformer | ✅ atención propia, cruzada y con GQA; máscaras, `softcap`, ventana deslizante, RoPE (con YaRN y NTK), caché KV y cachés por lotes y páginas; encoder y decoder, también paso a paso; en una pasada solo sin máscara ni gradientes | ✅ | ✅ |
 | Recurrentes | ✅ LSTM (también con mirillas), GRU y RNN, de varias capas y bidireccionales, con estado inicial, recorte y otras activaciones | ✅ | ✅ |
 | FFT y ventanas | ✅ FFT rápida de cualquier longitud, real y compleja, STFT y su inversa; Hann, Hamming, Blackman. En WebGL, con una matriz o en la CPU | ✅ | ✅ |
 | Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |
