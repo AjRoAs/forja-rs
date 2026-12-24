@@ -215,11 +215,11 @@ impl Tensor {
         }
     }
 
-    /// Rows `0..len` along the second last axis, as they are stored.
-    pub(crate) fn first_rows(&self, len: usize) -> Tensor {
+    /// Rows `at..at + len` along the second last axis, as they are stored.
+    pub(crate) fn rows(&self, at: usize, len: usize) -> Tensor {
         let r = self.rank();
         let Some(width) = self.row_words().filter(|_| len < self.shape()[r - 2]) else {
-            return self.narrow(-2, 0, len);
+            return self.narrow(-2, at, len);
         };
         let mut words = self.0.shape.clone();
         words[r - 1] = width;
@@ -228,7 +228,7 @@ impl Tensor {
         let buf = self.device().0.gather(
             &self.0.buf,
             &View {
-                offset: 0,
+                offset: at * width,
                 sizes: words,
                 strides: st,
             },

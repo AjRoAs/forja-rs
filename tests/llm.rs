@@ -3,7 +3,7 @@
 //! gguf-py and its values, like the rotary embeddings, are computed by ggml.
 
 use forja::io::gguf::{self, Gguf, Value};
-use forja::nn::{KvCache, Rope, attention};
+use forja::nn::{AttentionOptions, KvCache, Rope, Yarn, attention, attention_with};
 use forja::{DType, Device, Rng, Status, Tensor, io, no_grad};
 use std::collections::BTreeMap;
 
@@ -179,20 +179,54 @@ fn rope_matches_ggml() {
         .collect();
     let factors = fx["rope.factors"].to_vec();
     let cases = [
-        ("neox", 64, false, 1e6, 1.0, None),
-        ("normal", 64, true, 1e4, 1.0, None),
-        ("neox_partial", 32, false, 1e4, 0.25, None),
-        ("normal_factors", 64, true, 5e5, 1.0, Some(factors)),
+        ("neox", 64, false, 1e6, 1.0, None, None),
+        ("normal", 64, true, 1e4, 1.0, None, None),
+        ("neox_partial", 32, false, 1e4, 0.25, None, None),
+        (
+            "normal_factors",
+            64,
+            true,
+            5e5,
+            1.0,
+            Some(factors.clone()),
+            None,
+        ),
+        (
+            "yarn",
+            64,
+            false,
+            1e6,
+            0.25,
+            None,
+            Some(Yarn::new(32768, 4.0)),
+        ),
+        // Every setting away from its default.
+        (
+            "yarn_normal",
+            64,
+            true,
+            1e6,
+            1.0 / 16.0,
+            Some(factors),
+            Some(Yarn {
+                trained: 16384,
+                beta_fast: 24.0,
+                beta_slow: 2.0,
+                extrapolation: 0.75,
+                magnitude: 1.25,
+            }),
+        ),
     ];
     for dev in devices() {
         // ggml's layout is [tokens, heads, head]; the rope runs over [..., time, head].
         let x = fx["rope.x"].to_device(&dev).permute(&[1, 0, 2]);
-        for (name, dims, interleaved, base, scale, factors) in cases.clone() {
+        for (name, dims, interleaved, base, scale, factors, yarn) in cases.clone() {
             let rope = Rope {
                 dims,
                 base,
                 scale,
                 factors,
+                yarn,
                 interleaved,
             };
             let got = rope.apply_at(&x, &positions).permute(&[1, 0, 2]).to_vec();
@@ -281,6 +315,84 @@ fn cached_attention_equals_full_attention() {
                 assert!(error(&again, &last) < 1e-6);
                 cache.clear();
                 assert!(cache.is_empty() && cache.get().is_none());
+            }
+        });
+    }
+}
+
+/// `inv_freq` of transformers 5.27 with `rope_type: dynamic` (`ROPE_INIT_FUNCTIONS["dynamic"]`)
+/// for heads of 16, base 10000, 2048 positions, factor 2 and a sequence of 8192.
+#[test]
+fn dynamic_ntk_matches_transformers() {
+    let want = [
+        1.0,
+        0.239_481_37,
+        0.057_351_32,
+        0.013_734_572,
+        0.003_289_173_8,
+        0.000_787_695_9,
+        0.000_188_638_47,
+        0.000_045_175_395,
+    ];
+    let rope = || Rope::new(16, 1e4);
+    // The angles of position 1.
+    let angles = |r: &Rope| {
+        let (cos, sin) = r.tables(&[1], &Device::cpu());
+        let pairs = sin.to_vec().into_iter().zip(cos.to_vec());
+        pairs.map(|(s, c)| s.atan2(c)).collect::<Vec<f32>>()
+    };
+    for (g, w) in angles(&rope().with_dynamic_ntk(2.0, 2048, 8192))
+        .iter()
+        .zip(want)
+    {
+        assert!((g - w).abs() < 1e-5 * w, "{g} {w}");
+    }
+    let short = rope().with_dynamic_ntk(2.0, 2048, 2048);
+    assert_eq!(angles(&short), angles(&rope()));
+}
+
+/// A window and a cap over a cache filled in parts give what they give over the whole sequence.
+#[test]
+fn windowed_cache_equals_full_attention() {
+    let mut rng = Rng::new(5);
+    for dev in devices() {
+        no_grad(|| {
+            let (t, d) = (24, 16);
+            let q = Tensor::randn(&[1, 4, t, d], &mut rng, &dev);
+            let k = Tensor::randn(&[1, 2, t, d], &mut rng, &dev);
+            let v = Tensor::randn(&[1, 2, t, d], &mut rng, &dev);
+            for (window, softcap) in [(Some(5), None), (Some(5), Some(2.0)), (None, Some(2.0))] {
+                let o = AttentionOptions {
+                    window,
+                    softcap,
+                    scale: Some(0.3),
+                    ..AttentionOptions::causal()
+                };
+                let full = attention_with(&q, &k, &v, None, &o);
+                let plain = attention(&q, &k, &v, None, true, Some(0.3));
+                assert!(error(&plain.to_vec(), &full.to_vec()) > 1e-2);
+                for dtype in [None, Some(DType::F16)] {
+                    let step = |cache: &mut KvCache, start: usize, n: usize| {
+                        let cut = |x: &Tensor| x.narrow(2, start, n);
+                        cache.attention_with(&cut(&q), &cut(&k), &cut(&v), &o)
+                    };
+                    let mut cache = dtype.map_or_else(KvCache::new, KvCache::with_dtype);
+                    let mut parts = Vec::new();
+                    for n in [3, 1, 1, 1, 1, 7, 1, 9] {
+                        let start = cache.len();
+                        parts.push(step(&mut cache, start, n));
+                    }
+                    let got = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 2);
+                    let tol = if dtype.is_some() { 3e-3 } else { 1e-5 };
+                    let e = error(&got.to_vec(), &full.to_vec());
+                    let id = dev.name();
+                    assert!(e < tol, "{window:?} {softcap:?} {dtype:?} on {id}: {e}");
+                    // Back to before the window: the cache still has those rows.
+                    cache.truncate(8);
+                    let again = step(&mut cache, 8, 2);
+                    let e = error(&again.to_vec(), &full.narrow(2, 8, 2).to_vec());
+                    assert!(e < tol, "after truncate on {id}: {e}");
+                }
             }
         });
     }

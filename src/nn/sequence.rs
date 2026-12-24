@@ -1,7 +1,59 @@
 //! Pieces of autoregressive sequence models: rotary position tables and a key/value cache.
 //! Attention itself, grouped-query included, is [`attention`](super::attention).
 
+use super::{AttentionOptions, CausalAlignment, attention_with};
 use crate::{DType, Device, Tensor};
+
+/// YaRN: the fast pairs of a [`Rope`] keep their angles, the slow ones are scaled by
+/// [`Rope::scale`], and a ramp joins the two. `cos` and `sin` are multiplied by `magnitude`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Yarn {
+    /// Positions the model was trained with before the extension.
+    pub trained: usize,
+    /// Turns over `trained` positions above which a pair keeps its angles.
+    pub beta_fast: f32,
+    /// Turns below which a pair is fully scaled.
+    pub beta_slow: f32,
+    /// How much of the ramp applies: with 0 every pair is scaled, as without YaRN.
+    pub extrapolation: f32,
+    pub magnitude: f32,
+}
+
+impl Yarn {
+    /// The paper's settings for a context `factor` times the `trained` one.
+    pub fn new(trained: usize, factor: f32) -> Yarn {
+        Yarn {
+            trained,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            extrapolation: 1.0,
+            magnitude: Yarn::magnitude(factor, 1.0),
+        }
+    }
+
+    /// `1 + 0.1 * weight * ln(factor)`, or 1 for a factor up to 1.
+    pub fn magnitude(factor: f32, weight: f32) -> f32 {
+        if factor <= 1.0 {
+            1.0
+        } else {
+            0.1 * weight * factor.ln() + 1.0
+        }
+    }
+
+    /// The part of its own angle that each pair keeps: 1 for the fast ones, 0 for the slow ones.
+    fn ramp(&self, dims: usize, base: f32) -> Vec<f32> {
+        let pair = |turns: f32| {
+            let length = self.trained as f32 / (turns * 2.0 * std::f32::consts::PI);
+            dims as f32 * length.ln() / (2.0 * base.ln())
+        };
+        let low = pair(self.beta_fast).floor().max(0.0);
+        let high = pair(self.beta_slow).ceil().min(dims as f32 - 1.0);
+        let keep = |i: usize| 1.0 - ((i as f32 - low) / (high - low).max(0.001)).clamp(0.0, 1.0);
+        (0..dims / 2)
+            .map(|i| keep(i) * self.extrapolation)
+            .collect()
+    }
+}
 
 /// Rotary position embedding over the first `dims` values of each head.
 ///
@@ -17,6 +69,8 @@ pub struct Rope {
     /// One divisor per pair of values, applied to its angle (ggml's `freq_factors`, the
     /// `rope_freqs.weight` tensor of LLaMA 3.1 and later in GGUF files).
     pub factors: Option<Vec<f32>>,
+    /// With it, `scale` applies to the slow pairs only.
+    pub yarn: Option<Yarn>,
     /// Rotates neighbouring pairs (GPT-J, ggml's normal mode) instead of the first half with the
     /// second (GPT-NeoX, ggml's `NEOX` mode, used by Qwen, and by LLaMA in Hugging Face layout).
     pub interleaved: bool,
@@ -33,8 +87,38 @@ impl Rope {
             base,
             scale: 1.0,
             factors: None,
+            yarn: None,
             interleaved: false,
         }
+    }
+
+    /// Extends the context to `factor` times `trained` positions with YaRN.
+    pub fn with_yarn(mut self, trained: usize, factor: f32) -> Rope {
+        self.scale = 1.0 / factor;
+        self.yarn = Some(Yarn::new(trained, factor));
+        self
+    }
+
+    /// NTK-aware scaling: a larger base, which stretches the slow pairs by up to `alpha` and leaves
+    /// the fast ones almost as they were.
+    pub fn with_ntk(mut self, alpha: f32) -> Rope {
+        if self.dims > 2 {
+            let d = self.dims as f64;
+            self.base = (f64::from(self.base) * f64::from(alpha).powf(d / (d - 2.0))) as f32;
+        }
+        self
+    }
+
+    /// Dynamic NTK scaling for a sequence of `length` positions: [`Rope::with_ntk`] with
+    /// `factor * length / trained - (factor - 1)`, and no change up to `trained` positions.
+    ///
+    /// Keys in a cache keep the angles they were made with, so choose `length` once, for the whole
+    /// sequence.
+    pub fn with_dynamic_ntk(self, factor: f32, trained: usize, length: usize) -> Rope {
+        if length <= trained {
+            return self;
+        }
+        self.with_ntk(factor * length as f32 / trained as f32 - (factor - 1.0))
     }
 
     /// `cos` and `sin` of the angles at `positions`, both `[positions, dims / 2]`.
@@ -44,15 +128,21 @@ impl Rope {
             assert_eq!(f.len(), half, "{} rope factors for {} pairs", f.len(), half);
         }
         let step = self.base.powf(-2.0 / self.dims as f32);
+        let keep = self.yarn.map(|y| y.ramp(self.dims, self.base));
+        let magnitude = self.yarn.map_or(1.0, |y| y.magnitude);
         let mut cos = Vec::with_capacity(positions.len() * half);
         let mut sin = Vec::with_capacity(positions.len() * half);
         for &p in positions {
             let mut theta = p as f32;
             for i in 0..half {
                 let divided = self.factors.as_ref().map_or(theta, |f| theta / f[i]);
-                let t = self.scale * divided;
-                cos.push(t.cos());
-                sin.push(t.sin());
+                let mut t = self.scale * divided;
+                if let Some(keep) = &keep {
+                    // Rounded once, as compilers build ggml: at far positions it shows.
+                    t = t.mul_add(1.0 - keep[i], divided * keep[i]);
+                }
+                cos.push(t.cos() * magnitude);
+                sin.push(t.sin() * magnitude);
                 theta *= step;
             }
         }
@@ -174,7 +264,7 @@ impl KvCache {
             return old.unwrap();
         }
         // Full, or shared with a clone.
-        let old = old.filter(|_| self.len > 0).map(|t| t.first_rows(self.len));
+        let old = old.filter(|_| self.len > 0).map(|t| t.rows(0, self.len));
         if !self.fixed {
             let room = if need <= room.max(self.room) {
                 room.max(self.room)
@@ -228,9 +318,39 @@ impl KvCache {
         super::attention(q, &ks, &vs, None, causal, scale)
     }
 
+    /// [`KvCache::attention`] with a window or a cap on the scores. Only the rows that the window
+    /// reaches are read; the cache keeps the others, so [`KvCache::truncate`] works at any length.
+    pub fn attention_with(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        o: &AttentionOptions,
+    ) -> Tensor {
+        assert_eq!(
+            o.alignment,
+            CausalAlignment::BottomRight,
+            "the queries of a cache are its newest positions"
+        );
+        if o.softcap.is_none() && o.window.is_none() {
+            return self.attention(q, k, v, o.causal, o.scale);
+        }
+        self.push(k, v);
+        let tq = q.shape()[q.rank() - 2];
+        let reach = o.window.map_or(self.len, |w| self.len.min(w + tq - 1));
+        let mut o = *o;
+        // Every query sees every row left, up to its own: the window hides nothing.
+        if o.window.is_some_and(|w| reach <= w) {
+            o.window = None;
+            o.causal = true;
+        }
+        let rows = |t: &Option<Tensor>| t.as_ref().unwrap().rows(self.len - reach, reach);
+        attention_with(q, &rows(&self.k), &rows(&self.v), None, &o)
+    }
+
     /// A copy of the keys and values held, if any.
     pub fn get(&self) -> Option<(Tensor, Tensor)> {
-        let rows = |t: &Option<Tensor>| Some(t.as_ref()?.first_rows(self.len));
+        let rows = |t: &Option<Tensor>| Some(t.as_ref()?.rows(0, self.len));
         Some((rows(&self.k)?, rows(&self.v)?))
     }
 

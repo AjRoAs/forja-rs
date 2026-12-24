@@ -128,13 +128,16 @@ out["rope.x"], out["rope.positions"] = x, pos
 factors = np.exp(rng.uniform(0, 2, HEAD // 2)).astype(np.float32)
 out["rope.factors"] = factors
 cases = {
-    # name: (rotated dims, ggml mode (0 normal, 2 NeoX), base, scale, frequency factors)
-    "neox": (HEAD, 2, 1000000.0, 1.0, False),
-    "normal": (HEAD, 0, 10000.0, 1.0, False),
-    "neox_partial": (32, 2, 10000.0, 0.25, False),
-    "normal_factors": (HEAD, 0, 500000.0, 1.0, True),
+    # name: (rotated dims, ggml mode (0 normal, 2 NeoX), base, scale, frequency factors, YaRN)
+    "neox": (HEAD, 2, 1000000.0, 1.0, False, None),
+    "normal": (HEAD, 0, 10000.0, 1.0, False, None),
+    "neox_partial": (32, 2, 10000.0, 0.25, False, None),
+    "normal_factors": (HEAD, 0, 500000.0, 1.0, True, None),
+    # YaRN: trained positions, ramp, magnitude, fast and slow turns.
+    "yarn": (HEAD, 2, 1000000.0, 1 / 4, False, (32768, 1.0, 1 + 0.1 * np.log(4), 32.0, 1.0)),
+    "yarn_normal": (HEAD, 0, 1000000.0, 1 / 16, True, (16384, 0.75, 1.25, 24.0, 2.0)),
 }
-for name, (dims, mode, base_, scale, with_factors) in cases.items():
+for name, (dims, mode, base_, scale, with_factors, yarn) in cases.items():
     ctx = init(Init(16 << 20, None, False))
     tx, tp = new_3d(ctx, F32, HEAD, HEADS, len(pos)), new_1d(ctx, I32, len(pos))
     C.memmove(data(tx), x.ctypes.data, x.nbytes)
@@ -143,7 +146,10 @@ for name, (dims, mode, base_, scale, with_factors) in cases.items():
     if with_factors:
         tf = new_1d(ctx, F32, HEAD // 2)
         C.memmove(data(tf), factors.ctypes.data, factors.nbytes)
-    y = rope_ext(ctx, tx, tp, tf, dims, mode, 0, base_, scale, 0.0, 1.0, 32.0, 1.0)
+    trained, ramp, magnitude, fast, slow = yarn or (0, 0.0, 1.0, 32.0, 1.0)
+    if ramp:
+        magnitude /= 1 + 0.1 * np.log(1 / scale)  # ggml multiplies by this itself
+    y = rope_ext(ctx, tx, tp, tf, dims, mode, trained, base_, scale, ramp, magnitude, fast, slow)
     run(ctx, y)
     out[f"rope.{name}"] = array(y, x.shape)
     free(ctx)
