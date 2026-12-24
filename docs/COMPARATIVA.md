@@ -64,7 +64,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Álgebra lineal | ✅ LU, QR, SVD, Cholesky, `solve`, `det` y normas, con gradientes; las factorizaciones se calculan en la CPU ([tiempos](#álgebra-lineal)). Sin autovalores ni mínimos cuadrados | ✅ | ✅ |
 | Visión: morfología, NMS, componentes conexas | ✅ crate `forja-vision` ([tiempos](#visión-contra-opencv)) | 🟡 NMS, con torchvision | ✅ |
 | Aprendizaje por refuerzo | ✅ crate opcional [`forja-rl`](../crates/forja-rl/README.md): entornos, memoria, DQN, entornos en paralelo e inferencia en un hilo; resuelve CartPole con 10 de 10 semillas | ✅ con TorchRL | ✅ |
-| Tensores en otra máquina | ❌ | ✅ RPC | ✅ |
+| Tensores en otra máquina | ✅ crate opcional [`forja-remote`](../crates/forja-remote/README.md): `remote:HOST:N`, también desde el navegador ([tiempos](#un-dispositivo-remoto)). Sin cifrar, y probado solo entre procesos de una máquina | ✅ RPC | ✅ cifrado con Iroh, y con copia directa entre servidores |
 | Medir el tiempo por capa y por kernel | ❌ | ✅ | ✅ |
 
 ## Capas y optimizadores
@@ -622,6 +622,16 @@ En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empeza
 | 65 536 | **0,12-0,18** / 0,17-0,48 | 0,35-4,9 / 0,64-1,3 |
 | 1 048 576 | 1,5-2,0 / **1,2-1,3** | 2,9-3,9 / **2,3-3,4** |
 | 25 000 000 | 48-53 / **29-34** | 79-105 / **63-83** |
+
+### Un dispositivo remoto
+
+Una época de MNIST en la RTX 5060 Ti por CUDA, en local y desde otro proceso de la misma máquina, con la distancia simulada. Segundos en 3 rondas, con otros programas usando la GPU y carga de 26 a 36:
+
+| Local | Otro proceso | A 1 ms | A 10 ms |
+|---:|---:|---:|---:|
+| 2,63-2,85 | 2,58-3,08 | 2,11-3,15 | 2,13-3,34 |
+
+Los pesos son los mismos, bit a bit. Las diferencias son ruido. Lo que sí cuesta es leer un valor (un viaje) y mover tensores grandes (unos 400 MiB/s al subir contra 2000 en local): [tabla entera](../crates/forja-remote/README.md#lo-que-cuesta-la-distancia). No se ha comparado con `burn-remote` ni con el RPC de PyTorch.
 
 ### Un modelo repartido
 

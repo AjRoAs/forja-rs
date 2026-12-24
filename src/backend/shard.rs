@@ -1323,7 +1323,9 @@ mod tests {
     #[test]
     fn every_method_reaches_the_members() {
         // What is of a single device, and half precision, which a sharded one computes in `F32`.
-        const OWN: [&str; 18] = [
+        const OWN: [&str; 19] = [
+            // `Device::receive` splits what arrives before asking.
+            "receive",
             "limit_memory",
             "clock",
             "download_async",

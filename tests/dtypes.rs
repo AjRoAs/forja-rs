@@ -72,7 +72,8 @@ fn devices() -> Vec<Device> {
 
 /// Whether products with quantized weights run on the CPU, which rounds activations to 8 bits.
 fn on_host(dev: &Device) -> bool {
-    *dev == Device::cpu() || dev.name().contains("operations on the CPU")
+    // Also the CPU of a server, whose name begins as that of this one.
+    dev.name().starts_with("CPU (") || dev.name().contains("operations on the CPU")
 }
 
 /// How much more the products of a format may lose than those of 4 bits or more: with 2-bit,

@@ -581,6 +581,10 @@ impl Backend for Fuser {
     fn memory(&self) -> Option<crate::DeviceMemory> {
         self.inner.memory()
     }
+    /// The buffer belongs to the other device, which knows what it has pending.
+    fn receive(&self, from: &crate::Device, a: &Buf, words: usize) -> Option<Buf> {
+        self.inner.receive(from, a, words)
+    }
     fn shares_memory(&self) -> bool {
         self.inner.shares_memory()
     }

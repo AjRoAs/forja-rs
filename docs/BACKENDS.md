@@ -62,6 +62,7 @@ rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version <la de Cargo.lock>
 python scripts/web.py serve    # http://127.0.0.1:8000
 python scripts/web.py test --chrome RUTA --firefox RUTA
+python scripts/web.py test --chrome RUTA --run ops@remote:cuda:0   # en un servidor de forja-remote
 ```
 
 El navegador no deja esperar a la GPU, así que abrirla y leer de ella es asíncrono:
@@ -527,6 +528,14 @@ Ejemplo de todas, con el mismo modelo: `cargo run --release --example parallel -
 | Dos GPU iguales y el enlace entre ellas | ❌ sin probar |
 | RCCL | ❌ sin probar |
 | Varias máquinas | ❌ sin probar: solo procesos de la misma |
+
+## Dispositivos de otra máquina
+
+El crate [`forja-remote`](../crates/forja-remote/README.md) presta los dispositivos de una máquina a programas de otras: `forja-serve` en una, y `forja_remote::enable()` con `Device::open("remote:HOST:0")` en la otra. Su README explica la seguridad, lo que cuesta y lo que está probado.
+
+**Un método nuevo de `Backend` se añade también allí:** el mensaje en `call.rs`, sus límites y su ejecución en `check.rs` y el envío en `client.rs`. Si falta, falla `every_method_reaches_the_server`. Los límites importan: el servidor ejecuta lo que pida un cliente, y los kernels de CUDA, HIP y OpenCL no vigilan los suyos.
+
+**Para backends propios:** `Device::provide` añade una clase de identificador a `Device::open`, y `Backend::receive` copia un tensor de otro dispositivo sin pasar por el programa.
 
 ## Pesos de cualquier formato
 

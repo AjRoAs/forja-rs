@@ -125,7 +125,7 @@ impl Layout {
     }
 }
 
-const WIDTHS: [usize; 4] = [2, 4, 6, 8];
+pub(crate) const WIDTHS: [usize; 4] = [2, 4, 6, 8];
 /// PTX of [`source`] for all widths, for `compute_50`.
 const PTX: &str = include_str!("../../assets/cuda/blocks.ptx");
 
@@ -179,6 +179,48 @@ pub(crate) fn values(bits: usize) -> &'static Kernel {
         ptx: Some(PTX.into()),
     };
     &KERNELS.get_or_init(|| WIDTHS.map(make).into())[bits / 2 - 1]
+}
+
+/// Whether a launch of the kernel called `name` stays inside buffers of so many words. `None` if a
+/// size does not even fit in a number.
+#[cfg(feature = "std")]
+pub(crate) fn fits(name: &str, inputs: &[usize], p: &[u32], out: usize, host: bool) -> Option<bool> {
+    let bits = name.rsplit('_').next()?.parse().ok()?;
+    let product = name.starts_with("block_product_");
+    let [k, n, per, scales, lanes] = *p.first_chunk::<5>()?;
+    // The kernels compute in 32 bits: far from where a product of these would wrap around.
+    let size = |v: u32| (1..1 << 28).contains(&v);
+    let small = u64::from(k) * u64::from(n.checked_add(lanes)?) < 1 << 31;
+    if ![k, n, per].into_iter().all(size) || !small || scales > 2 || !(1..=256).contains(&lanes) {
+        return Some(false);
+    }
+    // The CPU form reads one row after another.
+    if host && lanes != 1 {
+        return Some(false);
+    }
+    let l = Layout::from_params(bits, p);
+    let table = if l.scales == Scales::Bytes { 2 * TABLE } else { TABLE };
+    let stored = [l.code_words(), l.scale_words(), table];
+    let holds = |from: &[usize]| from.len() == 3 && from.iter().zip(stored).all(|(a, b)| *a >= b);
+    if !product {
+        return Some(p.len() == 5 && holds(inputs) && out == l.n * l.k);
+    }
+    let &[len, step] = p.get(5..)? else {
+        return Some(false);
+    };
+    let (len, step) = (len as usize, step as usize);
+    if len == 0 || !len.is_multiple_of(l.n) || step == 0 || !step.is_multiple_of(per as usize) {
+        return Some(false);
+    }
+    let parts = l.k.div_ceil(RUN).div_ceil(step);
+    let rows = (len / l.n).checked_mul(l.k)?;
+    Some(
+        inputs.len() == 4
+            && inputs[0] >= rows
+            && holds(&inputs[1..])
+            && out == len.checked_mul(parts)?
+            && (!host || parts == 1),
+    )
 }
 
 // ---- GPU sources ----

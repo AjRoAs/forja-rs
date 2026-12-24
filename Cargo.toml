@@ -77,6 +77,7 @@ rayon = "1.12"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster = "1"
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+forja-remote = { path = "crates/forja-remote", default-features = false }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -205,6 +206,6 @@ codegen-units = 16
 opt-level = 1
 
 [workspace]
-members = ["crates/forja-data", "crates/forja-metrics", "crates/forja-nostd", "crates/forja-rl", "crates/forja-train", "crates/forja-vision"]
+members = ["crates/forja-data", "crates/forja-metrics", "crates/forja-nostd", "crates/forja-remote", "crates/forja-rl", "crates/forja-train", "crates/forja-vision"]
 # Workspaces of their own: forja does not depend on Burn, and the other is for a microcontroller.
 exclude = ["crates/burn-forja", "examples/embedded"]

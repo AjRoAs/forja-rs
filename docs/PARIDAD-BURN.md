@@ -9,7 +9,7 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | Sección | Falta | A medias | Equivalente | Igual | No aplica | Total |
 |---|---|---|---|---|---|---|
 | [burn](#burn) | 0 | 0 | 0 | 0 | 1 | 1 |
-| [burn-tensor](#burn-tensor) | 3 | 2 | 113 | 15 | 43 | 176 |
+| [burn-tensor](#burn-tensor) | 0 | 2 | 116 | 15 | 43 | 176 |
 | [burn-std](#burn-std) | 0 | 0 | 50 | 1 | 46 | 97 |
 | [burn-core](#burn-core) | 0 | 0 | 55 | 3 | 14 | 72 |
 | [burn-nn](#burn-nn) | 0 | 0 | 194 | 10 | 3 | 207 |
@@ -22,8 +22,8 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-linalg](#burn-linalg) | 0 | 0 | 19 | 9 | 1 | 29 |
 | [burn-rl](#burn-rl) | 0 | 0 | 5 | 12 | 0 | 17 |
 | [burn-shard](#burn-shard) | 0 | 5 | 11 | 0 | 0 | 16 |
-| [burn-remote](#burn-remote) | 31 | 0 | 0 | 0 | 11 | 42 |
-| [burn-router](#burn-router) | 4 | 3 | 0 | 0 | 38 | 45 |
+| [burn-remote](#burn-remote) | 1 | 9 | 19 | 0 | 13 | 42 |
+| [burn-router](#burn-router) | 0 | 3 | 4 | 0 | 38 | 45 |
 | [burn-fusion](#burn-fusion) | 0 | 0 | 28 | 0 | 16 | 44 |
 | [burn-capture](#burn-capture) | 0 | 0 | 11 | 0 | 0 | 11 |
 | [burn-ir](#burn-ir) | 0 | 0 | 15 | 0 | 131 | 146 |
@@ -34,10 +34,10 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-autodiff](#burn-autodiff) | 0 | 0 | 9 | 0 | 21 | 30 |
 | [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-backend](#burn-backend) | 0 | 0 | 43 | 0 | 98 | 141 |
-| [feature](#feature) | 3 | 0 | 35 | 2 | 8 | 48 |
+| [feature](#feature) | 0 | 0 | 38 | 2 | 8 | 48 |
 | [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
-| **Elementos** | 41 | 23 | 1022 | 270 | 570 | 1926 |
-| **Con métodos, campos y variantes** | 217 | 131 | 5171 | 524 | 2528 | 8571 |
+| **Elementos** | 1 | 32 | 1051 | 270 | 572 | 1926 |
+| **Con métodos, campos y variantes** | 3 | 185 | 5320 | 524 | 2539 | 8571 |
 
 - **Igual:** forja-rs lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja-rs hace lo mismo con otro nombre.
@@ -54,7 +54,7 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | `t_1a6dd5e5` | Estado del optimizador cuantizado y un tipo por estadística | 1 | 4 | 0 |
 | `t_b9bfa84e` | Repetir un tramo sin volver a encolar cada operación | 2 | 5 | 0 |
 | `t_c3bc3d7f` | Varias GPU: tiempos por miembro y reglas de reparto que faltan | 2 | 14 | 0 |
-| `t_4edf298c` | Ejecución remota y enrutado | 5 | 41 | 1 |
+| `t_9de9f3c6` | Remoto: copia entre servidores, cierre ordenado y telemetría | 3 | 10 | 0 |
 
 Los de una tarjeta: `python scripts/burn_parity.py --card ID`.
 
@@ -78,8 +78,6 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `Device::remote_options` | dispositivos de otra máquina | `t_4edf298c` |
-| falta | `RemoteHost`, `RemoteOptions`, `RemoteServer` | cliente y servidor | `t_4edf298c` |
 | a medias | `Graph`, `capture` | `Graph::capture` graba y `Session` repite; falta lanzar el tramo de una vez, como los grafos de CUDA | `t_b9bfa84e` |
 | equivalente | `transaction::Transaction` | `Tensor::read_all` y `Tensor::read_all_async`: varios tensores con una sola espera |  |
 | equivalente | `Tensor::{add_scalar, deg2rad, div_scalar, mul_scalar, rad2deg, sub_scalar}` | los operadores `+ - * /` con un `f32` |  |
@@ -183,6 +181,7 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 | equivalente | `Device::measure_telemetry` | `Device::telemetry` |  |
 | equivalente | `Device::{open_profile_window, profile, profile_with}` | `profile::Profile::run` |  |
 | equivalente | `Device::seed` | `Rng::new`: el generador es un valor, no un estado del dispositivo |  |
+| equivalente | `Device::remote_options` | `forja_remote::enable` y `Device::open` con el identificador remote:HOST:N, o `Host::connect` con `Options` |  |
 | equivalente | `Device::{shard_members, shard_options}` | `Device::members`; se abre con `Device::sharded` |  |
 | equivalente | `Device::wgpu_options` | `backend::gpu::Gpu::from_wgpu` con `backend::gpu::Options` |  |
 | equivalente | `DeviceFilter`, `DeviceIndex`, `DeviceKind`, `DeviceType`, `Devices` | `DeviceKind`, `DeviceInfo` y el identificador de texto |  |
@@ -191,6 +190,7 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 | equivalente | `WgpuInitError`, `WgpuSetup`, `wgpu` | `backend::gpu::Gpu::from_wgpu` calcula en un dispositivo de wgpu que ya abrió el programa, y `Tensor::wgpu_buffer` da el buffer de un tensor sin copiarlo |  |
 | equivalente | `BuildStamp`, `ComputeEnvironment`, `EnvironmentBundle`, `EnvironmentSummary`, `PruneOptions`, `PruneTally`, `Pruned`, `RecordPruning`, `BundleDescription`, `ReadBundle` | `backend::cache`: un directorio con un archivo por programa y dispositivo, que se copia a otra máquina tal cual, y `backend::cache::prune` |  |
 | equivalente | `ProfileDuration`, `ProfileTicks`, `TimingMethod`, `ProfileWindow` | `profile::Profile` y `profile::Report`, siempre con el reloj del dispositivo |  |
+| equivalente | `RemoteHost`, `RemoteOptions`, `RemoteServer` | `Host`, `Options` y `Server`, del crate forja-remote |  |
 | equivalente | `ShardOptions`, `DistributedContext` | `Device::sharded` recibe la lista de dispositivos, `Device::refuse_gathers` prohíbe reunir, y `DataParallel` lleva la suma de gradientes |  |
 | igual | `Tensor` | `Tensor` |  |
 | igual | `Tensor::{abs, backward, cat, ceil, clamp, cos, cumprod, cumsum, detach, device, dtype, einsum, erf, exp, expand, expm1, flip, floor, full, len, log1p, matmul, mean, narrow, one_hot, ones, permute, rank, recip, repeat, reshape, round, shape, sign, sin, sqrt, square, sum, tanh, tril, triu, trunc, zeros}` | mismo nombre |  |
@@ -648,8 +648,19 @@ Experimental también en Burn.
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `RemoteBackend`, `RemoteChannel`, `CustomOpClient`, `ConnectError`, `DeviceQueryError`, `RemoteDevice`, `Credential`, `AllowAll`, `AuthorizationRequest`, `ClientId`, `EmptyToken`, `PeerAuthorizer`, `TokenAuthorizer`, `BackendServer`, `ServeError`, `ServerLogging`, `Transport`, `DeviceQueryId`, `DrainStatus`, `FusionSnapshot`, `GraphOp`, `OpClass`, `TelemetryEvent`, `TelemetryProbe`, `TelemetrySubscription`, `TensorRef`, `TrafficAggregator`, `TransferPhase`, `TransferScope`, `classify`, `WebSocketTransport` | cliente y servidor de tensores | `t_4edf298c` |
-| no aplica | `Endpoint`, `EndpointAddr`, `EndpointId`, `RelayUrl`, `IrohHost`, `IrohIdentity`, `BURN_REMOTE_ALPN`, `RemoteProtocol`, `InvalidRelays`, `IrohRelays`, `IrohTransport` | transporte entre pares de Iroh: depende de una biblioteca muy grande; decidir en la tarjeta si TCP o WebSocket bastan |  |
+| falta | `DrainStatus` | dejar de aceptar clientes y esperar a los que hay | `t_9de9f3c6` |
+| a medias | `OpClass`, `TelemetryEvent`, `TelemetryProbe`, `TelemetrySubscription`, `TrafficAggregator`, `classify` | `Traffic` y `Event` dan bytes, peticiones y esperas; falta el desglose por tipo de operación | `t_9de9f3c6` |
+| a medias | `TensorRef`, `TransferPhase`, `TransferScope` | `Backend::receive` copia entre dispositivos de un servidor; falta la copia directa entre dos servidores y sus fases | `t_9de9f3c6` |
+| equivalente | `RemoteBackend`, `RemoteChannel`, `RemoteDevice`, `BackendServer` | el crate forja-remote: `Host` y `Options` en el cliente, `Server` y `Serving` en el servidor |  |
+| equivalente | `Credential`, `EmptyToken`, `TokenAuthorizer` | `Token`, que no viaja: cada lado demuestra que lo conoce. Uno corto o vacío es un error |  |
+| equivalente | `AllowAll`, `AuthorizationRequest`, `ClientId`, `PeerAuthorizer` | `Server::authorize` recibe un `Caller` y devuelve un `Access`; sin token solo entra la propia máquina |  |
+| equivalente | `CustomOpClient` | `Server::kernel` y `Server::trust_kernels`; el cliente usa `Tensor::launch` |  |
+| equivalente | `DeviceQueryError`, `DeviceQueryId` | `Host::offers`, `Device::free_memory` y `Device::memory_usage` |  |
+| equivalente | `ConnectError`, `ServeError` | `Error::Device`, con el motivo en el texto |  |
+| equivalente | `ServerLogging` | `Server::watch` con `Event`; el programa forja-serve los escribe |  |
+| equivalente | `Transport`, `WebSocketTransport` | TCP, y WebSocket para el navegador, en el mismo puerto; el transporte no se puede cambiar |  |
+| no aplica | `FusionSnapshot`, `GraphOp` | envío de grafos ya fusionados: el servidor fusiona las operaciones que recibe |  |
+| no aplica | `Endpoint`, `EndpointAddr`, `EndpointId`, `RelayUrl`, `IrohHost`, `IrohIdentity`, `BURN_REMOTE_ALPN`, `RemoteProtocol`, `InvalidRelays`, `IrohRelays`, `IrohTransport` | transporte entre pares de Iroh: depende de una biblioteca muy grande; TCP y WebSocket bastan, y un túnel SSH o una VPN cifran y cruzan los routers |  |
 
 ## burn-router
 
@@ -657,8 +668,8 @@ Pieza con la que Burn mezcla dispositivos: reenvía cada operación a su backend
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `BackendRouter`, `MultiBackendBridge`, `RouterChannel`, `RouterClient` | cliente que envía las operaciones a otro proceso | `t_4edf298c` |
 | a medias | `RouterGraph`, `Graph`, `TensorInterpreter` | `Graph::capture` graba y `Session` repite; falta lanzar el tramo de una vez | `t_b9bfa84e` |
+| equivalente | `BackendRouter`, `MultiBackendBridge`, `RouterChannel`, `RouterClient` | `Host`, del crate forja-remote, envía las operaciones a otro proceso; `Tensor::to_device` pasa tensores entre dispositivos de cualquier clase |  |
 | no aplica | `binary_bool_ops`, `binary_float_cmp_ops`, `binary_float_ops`, `binary_int_cmp_ops`, `binary_int_ops`, `TensorHandle`, `Client`, `RouterClientRegistration`, `get_client`, `register_scoped_client`, `ExternalBridge`, `ExternalChannel`, `ExternalClient`, `ExternalDevice`, `ExternalDeviceError`, `RouterFuser`, `RouterFusionRuntime`, `RouterGraphExecution`, `RouterGraphExecutionState`, `InterpreterContext`, `reduce_float2int_dim_ops`, `reduce_float_dim_ops`, `reduce_int_dim_ops`, `scalar_float2int_ops`, `scalar_float_cmp_ops`, `scalar_float_dim_ops`, `scalar_float_ops`, `scalar_int_cmp_ops`, `scalar_int_dim_ops`, `scalar_int_ops`, `RouterTensor`, `unary_float_ops`, `unary_int_ops` | infraestructura interna; en forja-rs cada tensor lleva su `Device` y llama directamente al trait `Backend` |  |
 | no aplica | `CustomOpConflict`, `CustomOpHandler`, `CustomOpRegistry`, `HandlerSource`, `CustomOperation` | operaciones propias a través del enrutador; `custom::register` y `custom::lookup` |  |
 
@@ -762,7 +773,6 @@ Las features de `burn/Cargo.toml`. En forja-rs: `std`, `gpu`, `webgl`, `native` 
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `remote`, `remote-server`, `remote-websocket` | ejecución remota | `t_4edf298c` |
 | equivalente | `std` | feature `std`: sin ella compila en `no_std` ([EMBEBIDOS.md](EMBEBIDOS.md)), probado en QEMU. No en Cortex-M0, que Burn sí admite |  |
 | equivalente | `instrument`, `persistence` | `profile::Profile` y `backend::cache`, siempre compilados: apagados no cuestan nada medible |  |
 | equivalente | `audio`, `dataset`, `network`, `sqlite` | features `network`, `datasets`, `audio` y `sqlite` de forja-data |  |
@@ -779,6 +789,7 @@ Las features de `burn/Cargo.toml`. En forja-rs: `std`, `gpu`, `webgl`, `native` 
 | equivalente | `capture`, `fusion` | siempre activos: `Device::set_fusion` y `Graph::capture` |  |
 | equivalente | `rayon`, `simd` | siempre activos: el crate `gemm`, núcleos propios y Rayon |  |
 | equivalente | `x86-v4` | siempre activo y elegido en ejecución: el de `gemm` y núcleos propios con AVX-512 |  |
+| equivalente | `remote`, `remote-server`, `remote-websocket` | el crate forja-remote, con las tres cosas siempre incluidas |  |
 | equivalente | `cuda`, `rocm` | feature `native`: `cuda:N`, `hip:N` y además `opencl:N`, sin SDK al compilar |  |
 | equivalente | `vulkan`, `webgpu`, `wgpu` | feature `gpu`: `gpu:N` con Vulkan, Metal, DX12 o WebGPU |  |
 | equivalente | `metal`, `wgpu-msl` | feature `gpu`, por wgpu; sin probar en un Mac |  |

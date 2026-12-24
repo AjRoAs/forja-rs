@@ -10,10 +10,7 @@ use forja::{DType, Device, Rng, Status, Tensor, io};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-const FIXTURES: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/data/torch_train.safetensors"
-);
+const FIXTURES: &[u8] = include_bytes!("data/torch_train.safetensors");
 
 fn devices() -> Vec<Device> {
     // FORJA_TEST_DEVICES=cuda:0,xdna limits a run to some devices, which must then exist.
@@ -34,7 +31,7 @@ fn devices() -> Vec<Device> {
 }
 
 fn fixtures(dev: &Device) -> BTreeMap<String, Tensor> {
-    io::from_bytes(&std::fs::read(FIXTURES).unwrap(), dev).unwrap()
+    io::from_bytes(FIXTURES, dev).unwrap()
 }
 
 #[track_caller]

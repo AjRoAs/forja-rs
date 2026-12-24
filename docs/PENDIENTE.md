@@ -157,6 +157,15 @@ Detalle en su [README](../crates/forja-rl/README.md#límites).
 - Los checkpoints no guardan la memoria de transiciones: reanudar no repite bit a bit.
 - **Operaciones diminutas en CPU** (es del núcleo): el DQN de CartPole gasta 43 s de CPU con los hilos de Rayon y 9 s con `RAYON_NUM_THREADS=1`, en el mismo tiempo de reloj.
 
+## Dispositivos remotos: lo que falta en `forja-remote`
+
+Detalle en su [README](../crates/forja-remote/README.md#lo-que-falta).
+
+- **Copia directa entre dos servidores, cierre ordenado y tráfico por tipo de operación** (tarjeta `t_9de9f3c6`).
+- **Sin probar:** dos máquinas con una red de verdad, un servidor en Windows o macOS, y las NPU.
+- **Cifrado:** no lo hay; hace falta un túnel SSH, una VPN o un proxy con TLS.
+- **Medir en reposo**, y contra `burn-remote`.
+
 ## Carga de pesos: lo que no se lee
 
 - `.pt`: archivos big-endian, pickles sueltos sin tensores, tensores dispersos, cuantizados o complejos, módulos enteros (`torch.save(model)`) y TorchScript. Se rechazan con un error.

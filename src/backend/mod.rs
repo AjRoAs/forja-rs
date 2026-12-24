@@ -38,6 +38,8 @@ pub mod openvino;
 pub mod qnn;
 pub(crate) mod integer;
 #[cfg(feature = "std")]
+mod known;
+#[cfg(feature = "std")]
 pub(crate) mod shard;
 pub(crate) mod simd;
 mod threads;
@@ -52,6 +54,12 @@ use std::any::Any;
 #[cfg(any(feature = "gpu", feature = "native"))]
 use std::collections::HashMap;
 use std::sync::Arc;
+
+pub use crate::failure::fail;
+#[cfg(feature = "std")]
+pub use crate::failure::caught;
+#[cfg(feature = "std")]
+pub use known::{KnownKernel, known_kernel};
 
 pub type Buf = Arc<dyn Any + Send + Sync>;
 
@@ -510,6 +518,11 @@ pub trait Backend: Send + Sync {
     /// future is first polled. Elsewhere it blocks and returns a finished future.
     fn download_async(&self, a: &Buf, words: usize) -> Download {
         Box::pin(std::future::ready(crate::failure::caught(|| self.download(a, words))))
+    }
+    /// A copy of the first `words` of a buffer of another device, when there is a shorter way than
+    /// through the memory of the program. `None` makes the caller go through it.
+    fn receive(&self, _from: &crate::Device, _a: &Buf, _words: usize) -> Option<Buf> {
+        None
     }
     /// Several [`Backend::download`]s, with a single wait where the backend can.
     fn download_many(&self, parts: &[(&Buf, usize)]) -> Vec<Vec<u32>> {

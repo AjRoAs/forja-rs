@@ -116,12 +116,37 @@ fn opened() -> std::sync::MutexGuard<'static, HashMap<String, Device>> {
     OPEN.get_or_init(Default::default).lock().unwrap()
 }
 
+/// Those that [`open_backend`] knows, in any build.
+const APIS: [&str; 11] = [
+    "gpu", "webgl", "cuda", "hip", "opencl", "xdna", "openvino", "coreml", "qnn", "coral", "tflite",
+];
+
 fn split_id(id: &str) -> (&str, &str) {
     id.split_once(':')
         .unwrap_or((id, if id == "openvino" { "NPU" } else { "0" }))
 }
 
+/// Opens a device from what follows `api:` in its id.
+type Opener = fn(&str) -> Result<Device>;
+
+fn openers() -> std::sync::MutexGuard<'static, HashMap<String, Opener>> {
+    static OPENERS: OnceLock<Mutex<HashMap<String, Opener>>> = OnceLock::new();
+    OPENERS.get_or_init(Default::default).lock().unwrap()
+}
+
 impl Device {
+    /// Makes [`Device::open`] pass every id that begins with `api:` to `open`, for devices written
+    /// outside forja. It is called each time, with what follows the colon, and has to return clones
+    /// of one device for one id, or tensors would not mix. The APIs of forja come first.
+    pub fn provide(api: &str, open: fn(&str) -> Result<Device>) {
+        openers().insert(api.into(), open);
+    }
+
+    /// What computes for this device, for a backend that passes its operations on.
+    pub fn backend(&self) -> &dyn Backend {
+        &*self.0
+    }
+
     pub fn cpu() -> Device {
         static CPU: OnceLock<Device> = OnceLock::new();
         CPU.get_or_init(|| Device(Arc::new(Cpu))).clone()
@@ -164,7 +189,8 @@ impl Device {
     /// | `tflite` | The same graphs in 8 bits on the CPU, through TensorFlow Lite |
     /// | `webgl` | Browsers without WebGPU |
     ///
-    /// `:0` may be left out, and `openvino` alone means its NPU.
+    /// `:0` may be left out, and `openvino` alone means its NPU. [`Device::provide`] adds others,
+    /// such as the `remote:HOST:N` of the crate `forja-remote`.
     pub fn open(id: &str) -> Result<Device> {
         let (api, arg) = split_id(id);
         match id {
@@ -172,8 +198,15 @@ impl Device {
             "best" => return Ok(Device::best()),
             _ => {}
         }
-        let mut open = opened();
         let key = format!("{api}:{arg}");
+        let provided = openers().get(api).copied();
+        if let Some(provided) = provided.filter(|_| !APIS.contains(&api)) {
+            // Without the lock: it may open other devices.
+            let device = provided(arg)?;
+            opened().insert(key, device.clone());
+            return Ok(device);
+        }
+        let mut open = opened();
         if let Some(d) = open.get(&key) {
             return Ok(d.clone());
         }
@@ -397,8 +430,9 @@ impl Device {
         self.0.name()
     }
 
-    /// A copy of the first `words` of a buffer of another device.
-    pub(crate) fn receive(&self, from: &Device, buf: &Buf, words: usize) -> Buf {
+    /// A copy of the first `words` of a buffer of another device, for who works with the
+    /// [backends](Device::backend) themselves. Tensors have [`Tensor::to_device`](crate::Tensor::to_device).
+    pub fn receive(&self, from: &Device, buf: &Buf, words: usize) -> Buf {
         #[cfg(feature = "std")]
         if let Some(group) = Shard::of(self) {
             return group.replicate(from, buf, words);
@@ -412,6 +446,9 @@ impl Device {
         if let (Some(to), Some(other)) = (self.native(), from.native())
             && let Some(copy) = to.copy_from(other, &from.settled(buf), words)
         {
+            return copy;
+        }
+        if let Some(copy) = self.0.receive(from, buf, words) {
             return copy;
         }
         self.0.upload(from.0.download(buf, words))

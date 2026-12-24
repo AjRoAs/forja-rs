@@ -194,14 +194,18 @@ fn low_first(bytes: &[u8]) -> Vec<u8> {
 
 /// Whether a device computes custom kernels on the CPU: the CPU itself and the NPUs.
 fn on_host(device: &Device) -> bool {
+    let x = Tensor::zeros(&[1], device);
+    Tensor::launch(on_host_probe(), &[&x], &[], &[1], DType::F32).is_some()
+}
+
+/// A kernel that only runs there.
+pub(crate) fn on_host_probe() -> &'static Kernel {
     static PROBE: OnceLock<Kernel> = OnceLock::new();
-    let probe = PROBE.get_or_init(|| Kernel {
+    PROBE.get_or_init(|| Kernel {
         name: "forja_on_host".into(),
         cpu: Some(Arc::new(|_, _, _| {})),
         ..Default::default()
-    });
-    let x = Tensor::zeros(&[1], device);
-    Tensor::launch(probe, &[&x], &[], &[1], DType::F32).is_some()
+    })
 }
 
 fn upload(words: &[u32], device: &Device) -> Tensor {

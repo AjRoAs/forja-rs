@@ -1,0 +1,45 @@
+[package]
+name = "forja-remote"
+version = "0.1.0"
+edition = "2024"
+description = "The devices of another machine as devices of forja-rs: client, also in browsers, and server"
+
+[dependencies]
+forja = { package = "forja-rs", path = "../..", default-features = false, features = ["std"] }
+bytemuck = { version = "1.25", features = ["extern_crate_alloc"] }
+getrandom = "0.4"
+hmac = "0.13"
+sha2 = "0.11"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# For the handshake of WebSocket, which asks for it; nothing here trusts it.
+sha1 = "0.11"
+# To notice that the other machine is gone, which the standard library has no option for.
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["BinaryType", "CloseEvent", "MessageEvent", "WebSocket"] }
+
+[features]
+# What `forja-serve` can offer besides the CPU
+default = ["devices", "std"]
+devices = ["forja/gpu", "forja/native", "forja/npu"]
+# Nothing by itself: the tests of forja, which run here too, look at it.
+std = []
+
+[dev-dependencies]
+# Every backend, so that the tests run on each device.
+forja = { package = "forja-rs", path = "../.." }
+half = "2.7"
+rayon = "1.12"
+safetensors = "0.8"
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+pollster = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-futures = "0.4"

@@ -25,8 +25,8 @@
     pre.textContent += line + "\n";
     pre.scrollTop = pre.scrollHeight;
   };
-  // The start of the panic of an operation that reads a tensor on the GPU without `_async`.
-  const BLOCKS = "a browser cannot wait for the GPU";
+  // The start of the panic of an operation that reads a tensor of a GPU or a server without `_async`.
+  const BLOCKS = "a browser cannot wait for";
 
   /** Runs a task in a new worker. Checks that panic end the module: a new one goes on after them. */
   function run(task, device) {

@@ -1,0 +1,1139 @@
+//! What the server does with a [`Call`]: whether it fits its tensors, and how it runs.
+//!
+//! Kernels on CUDA, HIP and OpenCL do not check that they stay inside their buffers, and neither do
+//! parts of those of the CPU. So [`Call::check`] decides from the sizes alone, before anything
+//! runs, whether an operation fits; one that does not is refused, whoever sent it.
+
+use crate::call::Call;
+use forja::DType;
+use forja::backend::*;
+
+/// What a buffer of the server is, as far as checks go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Words(usize),
+    /// What [`Backend::group`] gives, in a layout of the device.
+    Groups {
+        count: usize,
+        rows: usize,
+    },
+}
+
+/// The product, if it is no more than what kernels can count.
+fn mul(values: impl IntoIterator<Item = usize>) -> Option<usize> {
+    let mut all: Vec<usize> = values.into_iter().collect();
+    if all.contains(&0) {
+        return Some(0);
+    }
+    all.retain(|v| *v > 1);
+    let len = all.into_iter().try_fold(1usize, usize::checked_mul)?;
+    (len <= u32::MAX as usize).then_some(len)
+}
+
+/// [`DType::bytes`] in words, without its panics.
+pub fn stored(ty: DType, len: usize) -> Option<usize> {
+    let (elements, bytes) = ty.block();
+    if ty.bits().is_none() && !len.is_multiple_of(elements) {
+        return None;
+    }
+    Some(len.div_ceil(elements).checked_mul(bytes)?.div_ceil(4))
+}
+
+/// Words that a buffer needs for a window to be inside.
+pub fn reach(v: &View) -> Option<usize> {
+    if v.sizes.len() != v.strides.len() {
+        return None;
+    }
+    if v.sizes.contains(&0) {
+        return Some(0);
+    }
+    let steps = v.sizes.iter().zip(&v.strides);
+    let last = steps.map(|(&n, &s)| (n - 1).checked_mul(s));
+    last.chain([Some(1)])
+        .try_fold(v.offset, |at, s| at.checked_add(s?))
+}
+
+/// Whether no two positions of a window are the same element, for writing through it: every axis
+/// steps over all that the smaller ones span.
+fn apart(v: &View) -> bool {
+    let mut axes: Vec<_> = v.strides.iter().zip(&v.sizes).collect();
+    axes.retain(|a| *a.1 > 1);
+    axes.sort();
+    let mut span = 0usize;
+    axes.into_iter().all(|(&s, &n)| {
+        let fits = s > span;
+        span = span.saturating_add((n - 1).saturating_mul(s));
+        fits
+    })
+}
+
+/// The words that a window of `view` copies, if it can be written into `len` words.
+pub fn writable(view: &View, len: usize) -> Option<usize> {
+    let elements = mul(view.sizes.iter().copied())?;
+    (reach(view)? <= len && apart(view)).then_some(elements)
+}
+
+fn lane(ty: DType) -> bool {
+    matches!(ty, DType::F32 | DType::I32)
+}
+
+fn half(ty: DType) -> bool {
+    matches!(ty, DType::F16 | DType::BF16)
+}
+
+/// The windows of each axis, if every one is inside.
+fn windows(f: &Fold) -> Option<[usize; 3]> {
+    for d in 0..3 {
+        let span = f.kernel[d]
+            .checked_sub(1)?
+            .checked_mul(f.dilation[d])?
+            .checked_add(1)?;
+        if f.stride[d] == 0 || f.dilation[d] == 0 || span > f.size[d] {
+            return None;
+        }
+    }
+    Some(f.windows())
+}
+
+/// Elements of the image, the kernel and the result of a convolution.
+fn convolution(c: &Conv) -> Option<[usize; 3]> {
+    let padded = |n: usize| c.padding.checked_mul(2)?.checked_add(n);
+    let fits = c.stride > 0 && c.kh > 0 && c.kw > 0;
+    if !fits || c.kh > padded(c.h)? || c.kw > padded(c.w)? {
+        return None;
+    }
+    Some([
+        mul([c.n, c.c, c.h, c.w])?,
+        mul([c.out, c.c, c.kh, c.kw])?,
+        mul([c.n, c.out, c.lh(), c.lw()])?,
+    ])
+}
+
+/// Elements of the image and of the result of a pooling.
+fn pooling(w: &Windows) -> Option<[usize; 2]> {
+    if w.stride == 0 || w.kh == 0 || w.kw == 0 || w.kh > w.h || w.kw > w.w {
+        return None;
+    }
+    Some([mul([w.n, w.c, w.h, w.w])?, mul([w.n, w.c, w.lh(), w.lw()])?])
+}
+
+impl Call {
+    /// The words of the result, if the inputs are of the right kind and long enough, the geometry
+    /// makes sense and every index given here is in range. Indices that are in a buffer are put
+    /// in range when it runs.
+    pub fn check(&self, inputs: &[Kind]) -> Option<Kind> {
+        let words = |i: usize| match inputs.get(i) {
+            Some(Kind::Words(n)) => Some(*n),
+            _ => None,
+        };
+        // Exactly these inputs, with at least so many words.
+        let have = |needs: &[Option<usize>]| {
+            let enough = |(i, need): (usize, &Option<usize>)| Some(words(i)? >= (*need)?);
+            let all = needs.iter().enumerate().all(|n| enough(n) == Some(true));
+            (inputs.len() == needs.len() && all).then_some(())
+        };
+        let len = match self {
+            Call::Unary { len, .. } | Call::Silu { len } | Call::GeluErf { len } => {
+                have(&[Some(*len)])?;
+                *len
+            }
+            Call::Binary {
+                ty,
+                op,
+                shape,
+                sa,
+                sb,
+            } => {
+                let float_only = matches!(op, Binary::Div | Binary::Atan2);
+                let int_only = matches!(
+                    op,
+                    Binary::And | Binary::Or | Binary::Xor | Binary::Shl | Binary::Shr
+                );
+                if !lane(*ty) || float_only && *ty == DType::I32 || int_only && *ty == DType::F32 {
+                    return None;
+                }
+                let read = |strides: &Vec<usize>| {
+                    reach(&View {
+                        offset: 0,
+                        sizes: shape.clone(),
+                        strides: strides.clone(),
+                    })
+                };
+                have(&[read(sa), read(sb)])?;
+                mul(shape.iter().copied())?
+            }
+            Call::Cast { from, to, len } => {
+                if !(lane(*from) || lane(*to)) || to.is_quantized() {
+                    return None;
+                }
+                have(&[stored(*from, *len)])?;
+                stored(*to, *len)?
+            }
+            Call::Reduce {
+                ty,
+                outer,
+                n,
+                inner,
+                ..
+            } => {
+                have(&[mul([*outer, *n, *inner])])?;
+                lane(*ty).then_some(())?;
+                mul([*outer, *inner])?
+            }
+            Call::ArgExtreme {
+                ty,
+                outer,
+                n,
+                inner,
+                ..
+            } => {
+                let all = mul([*outer, *n, *inner])?;
+                have(&[Some(all)])?;
+                (lane(*ty) && all > 0).then_some(())?;
+                outer * inner
+            }
+            Call::Gather { view } => {
+                have(&[reach(view)])?;
+                mul(view.sizes.iter().copied())?
+            }
+            Call::Scatter { view, len } => {
+                have(&[writable(view, *len)])?;
+                *len
+            }
+            Call::MatMul { d } => {
+                have(&[mul([d.batch, d.m, d.k]), mul([d.batch, d.k, d.n])])?;
+                mul([d.batch, d.m, d.n])?
+            }
+            Call::MatMulHalf { ty, d } => {
+                let of = |len: Option<usize>| stored(*ty, len?);
+                have(&[of(mul([d.batch, d.m, d.k])), of(mul([d.batch, d.k, d.n]))])?;
+                half(*ty).then_some(())?;
+                mul([d.batch, d.m, d.n])?
+            }
+            Call::Select { idx, width } => {
+                let count = idx.iter().max().map_or(0, |last| *last as usize + 1);
+                have(&[mul([count, *width])])?;
+                mul([idx.len(), *width])?
+            }
+            Call::SelectIndexed { count, width } => {
+                have(&[Some((*width).max(1)), Some(*count)])?;
+                (*width > 0).then_some(())?;
+                mul([*count, *width])?
+            }
+            Call::SelectReduce {
+                idx, rows, width, ..
+            } => {
+                have(&[mul([idx.len(), *width])])?;
+                idx.iter().all(|i| (*i as usize) < *rows).then_some(())?;
+                mul([*rows, *width])?
+            }
+            Call::Group { count, rows } => {
+                have(&[Some(*count)])?;
+                let fits = *count > 0 && (1..1 << 31).contains(rows);
+                // What it takes is the rows and the count.
+                mul([rows.checked_add(*count)?, 2])?;
+                return fits.then_some(Kind::Groups {
+                    count: *count,
+                    rows: *rows,
+                });
+            }
+            Call::ReduceGroups { rows, width, .. } => match inputs {
+                &[Kind::Words(a), Kind::Groups { count, rows: r }] => {
+                    (r == *rows && a >= mul([count, *width])?).then_some(())?;
+                    mul([*rows, *width])?
+                }
+                _ => return None,
+            },
+            Call::LastWriter { count, rows } => {
+                have(&[Some(*count)])?;
+                // Its values go up to the sum, in `I32`.
+                let fits = rows.checked_add(*count)? < 1 << 31;
+                (*count > 0 && *rows > 0 && fits).then_some(*rows)?
+            }
+            Call::ArgSort { lines, n } => {
+                have(&[mul([*lines, *n])])?;
+                lines * n
+            }
+            Call::Fold { f } => {
+                let [l0, l1, l2] = windows(f)?;
+                let [k0, k1, k2] = f.kernel;
+                have(&[mul([f.n, l0, l1, l2, f.c, k0, k1, k2])])?;
+                mul([f.n, f.c, f.size[0], f.size[1], f.size[2]])?
+            }
+            Call::MatMulPacked { ty, mkn: [m, k, n] } => {
+                (half(*ty) || ty.is_quantized()).then_some(())?;
+                k.is_multiple_of(ty.block().0).then_some(())?;
+                have(&[mul([*m, *k]), stored(*ty, mul([*n, *k])?)])?;
+                mul([*m, *n])?
+            }
+            Call::Conv2d { c } => {
+                let [x, w, y] = convolution(c)?;
+                have(&[Some(x), Some(w)])?;
+                y
+            }
+            Call::Conv2dHalf { ty, c } => {
+                let [x, w, y] = convolution(c)?;
+                have(&[stored(*ty, x), stored(*ty, w)])?;
+                half(*ty).then_some(y)?
+            }
+            Call::Conv2dInputGrad { c } => {
+                let [x, w, y] = convolution(c)?;
+                have(&[Some(y), Some(w)])?;
+                x
+            }
+            Call::Conv2dWeightGrad { c } => {
+                let [x, w, y] = convolution(c)?;
+                have(&[Some(y), Some(x)])?;
+                w
+            }
+            Call::MaxPool2d { w } => {
+                let [x, y] = pooling(w)?;
+                have(&[Some(x)])?;
+                y
+            }
+            Call::MaxPool2dGrad { w } => {
+                let [x, y] = pooling(w)?;
+                have(&[Some(x), Some(y), Some(y)])?;
+                x
+            }
+            Call::Softmax {
+                outer, n, inner, ..
+            } => {
+                let all = mul([*outer, *n, *inner]);
+                have(&[all])?;
+                all?
+            }
+            Call::Concat { outer, na, nb } => {
+                have(&[mul([*outer, *na]), mul([*outer, *nb])])?;
+                mul([*outer, na.checked_add(*nb)?])?
+            }
+            Call::Normalize { rows, n, .. } => {
+                let all = mul([*rows, *n]);
+                have(&[all])?;
+                all?
+            }
+            Call::NormalizeScaled {
+                rows,
+                n,
+                channels,
+                inner,
+                ..
+            } => {
+                let all = mul([*rows, *n]);
+                let needs = [all, Some(*channels), Some(*channels)];
+                have(needs.get(..inputs.len()).filter(|n| n.len() > 1)?)?;
+                (*channels > 0 && *inner > 0).then_some(all?)?
+            }
+            Call::Depthwise { f, pass } => {
+                let [l0, l1, l2] = windows(f)?;
+                let [k0, k1, k2] = f.kernel;
+                let x = mul([f.n, f.c, f.size[0], f.size[1], f.size[2]])?;
+                passed(
+                    *pass,
+                    x,
+                    mul([f.c, k0, k1, k2])?,
+                    mul([f.n, f.c, l0, l1, l2])?,
+                    have,
+                )?
+            }
+            Call::Convolve {
+                f,
+                out_groups: [out, groups],
+                pass,
+            } => {
+                let [l0, l1, l2] = windows(f)?;
+                let [k0, k1, k2] = f.kernel;
+                let even =
+                    *groups > 0 && f.c.is_multiple_of(*groups) && out.is_multiple_of(*groups);
+                even.then_some(())?;
+                let x = mul([f.n, f.c, f.size[0], f.size[1], f.size[2]])?;
+                let w = mul([*out, f.c / groups, k0, k1, k2])?;
+                passed(*pass, x, w, mul([f.n, *out, l0, l1, l2])?, have)?
+            }
+            Call::LstmCell { batch, hidden } => {
+                let needs = [
+                    mul([*batch, 4, *hidden]),
+                    mul([*batch, *hidden]),
+                    mul([3, *hidden]),
+                ];
+                have(needs.get(..inputs.len()).filter(|n| n.len() > 1)?)?;
+                mul([2, *batch, *hidden])?
+            }
+            Call::Lstm { s } => {
+                (1..=2).contains(&s.dirs).then_some(())?;
+                let state = mul([s.dirs, s.batch, s.hidden]);
+                let gates = mul([s.dirs, s.batch, s.time, 4, s.hidden]);
+                have(&[gates, mul([s.dirs, 4, s.hidden, s.hidden]), state, state])?;
+                mul([state?, s.time.checked_add(2)?])?
+            }
+            Call::Attention { a } => {
+                let heads = a.kv_heads > 0 && a.heads.is_multiple_of(a.kv_heads);
+                let types = matches!(a.dtype, DType::F32 | DType::F16) && a.half.is_none_or(half);
+                (heads && types && a.tk <= a.room).then_some(())?;
+                let queries = mul([a.batch, a.heads, a.tq, a.d]);
+                let keys = stored(a.dtype, mul([a.batch, a.kv_heads, a.room, a.d])?);
+                // The scores in between.
+                mul([a.batch, a.heads, a.tq, a.tk])?;
+                have(&[queries, keys, keys])?;
+                queries?
+            }
+            Call::RmsNorm { rows, n, .. } => {
+                let all = mul([*rows, *n]);
+                have(
+                    [all, Some(*n)]
+                        .get(..inputs.len())
+                        .filter(|n| !n.is_empty())?,
+                )?;
+                all?
+            }
+            Call::Rope { r } => {
+                let all = mul([r.outer, r.time, r.d]);
+                (r.dims.is_multiple_of(2) && r.dims <= r.d).then_some(())?;
+                let turns = mul([r.time, r.dims / 2]);
+                have(&[all, turns, turns])?;
+                all?
+            }
+            Call::SwiGlu { len } => {
+                have(&[Some(*len), Some(*len)])?;
+                *len
+            }
+            &Call::GatedDelta {
+                d:
+                    Delta {
+                        heads,
+                        time,
+                        dk,
+                        dv,
+                    },
+            } => {
+                let [keys, values] = [mul([heads, time, dk]), mul([heads, time, dv])];
+                let [gates, state] = [mul([heads, time]), mul([heads, dk, dv])];
+                have(&[keys, keys, values, gates, gates, state])?;
+                (heads * time * dk.min(1) * dv.min(1) > 0).then_some(())?;
+                mul([heads, time.checked_add(dk)?, dv])?
+            }
+            Call::AttentionRows { a } => {
+                let heads = a.kv_heads > 0 && a.heads > 0 && a.heads.is_multiple_of(a.kv_heads);
+                let types = matches!(a.dtype, DType::F32 | DType::F16);
+                (heads && types && a.n > 0 && a.d > 0 && rows_fit(a.room)).then_some(())?;
+                let queries = mul([a.heads, a.n, a.d]);
+                let keys = stored(a.dtype, mul([a.kv_heads, a.room, a.d])?);
+                have(&[queries, keys, keys, mul([2, a.n])])?;
+                queries?
+            }
+            // Whether it fits depends on the kernel, which the server knows.
+            Call::Custom { out, .. } => {
+                let plain = inputs.iter().all(|i| matches!(i, Kind::Words(_)));
+                plain.then_some(*out)?
+            }
+        };
+        (len <= u32::MAX as usize).then_some(Kind::Words(len))
+    }
+}
+
+/// The result of a pass over an image of `x` elements with a kernel of `w` and a result of `y`.
+fn passed(
+    pass: Pass,
+    x: usize,
+    w: usize,
+    y: usize,
+    have: impl Fn(&[Option<usize>]) -> Option<()>,
+) -> Option<usize> {
+    let (needs, gives) = match pass {
+        Pass::Forward => ([x, w], y),
+        Pass::InputGrad => ([y, w], x),
+        Pass::WeightGrad => ([y, x], w),
+    };
+    have(&needs.map(Some))?;
+    Some(gives)
+}
+
+/// `count` indices, each the nearest one below `rows`. Without waiting for a GPU: it computes them.
+fn in_range(b: &dyn Backend, idx: &Buf, count: usize, rows: usize) -> Buf {
+    let last = rows as u32 - 1;
+    if let Some(words) = b.host(idx) {
+        let words = &words[..count];
+        if words.iter().all(|w| *w <= last) {
+            return idx.clone();
+        }
+        let near = |&w: &u32| (w as i32).clamp(0, last as i32) as u32;
+        return b.upload(words.iter().map(near).collect());
+    }
+    let limit =
+        |op, a: &Buf, v: u32| b.binary(DType::I32, op, a, &b.upload(vec![v]), &[count], &[1], &[0]);
+    limit(Binary::Min, &limit(Binary::Max, idx, 0), last)
+}
+
+/// Whether numbers of rows fit in the integers that kernels count them with.
+fn rows_fit(rows: usize) -> bool {
+    (1..1 << 31).contains(&rows)
+}
+
+/// The words of the tensor to write, of the rows and of their places, for a
+/// [`Backend::write_rows`] of these sizes.
+pub fn row_words([heads, n, room, width]: [usize; 4]) -> Option<[usize; 3]> {
+    (heads > 0 && n > 0 && width > 0 && rows_fit(room)).then_some(())?;
+    Some([
+        mul([heads, room, width])?,
+        mul([heads, n, width])?,
+        mul([2, n])?,
+    ])
+}
+
+/// `n` pairs of a first row and a count of them, each put inside `room` rows and none empty.
+pub fn rows_in_range(b: &dyn Backend, at: &Buf, n: usize, room: usize) -> Buf {
+    let room = room as i32;
+    if let Some(words) = b.host(at) {
+        let pairs = words[..2 * n].as_chunks::<2>().0;
+        let near = |p: &[u32; 2]| {
+            let from = (p[0] as i32).clamp(0, room - 1);
+            [from as u32, (p[1] as i32).clamp(1, room - from) as u32]
+        };
+        if pairs.iter().all(|p| near(p) == *p) {
+            return at.clone();
+        }
+        return b.upload(pairs.iter().flat_map(near).collect());
+    }
+    let every_other = |offset| View {
+        offset,
+        sizes: vec![n],
+        strides: vec![2],
+    };
+    let one = |v: i32| b.upload(vec![v as u32]);
+    let with = |op, x: &Buf, y: &Buf, sy: usize| b.binary(DType::I32, op, x, y, &[n], &[1], &[sy]);
+    let from = b.gather(at, &every_other(0));
+    let from = with(Binary::Max, &from, &one(0), 0);
+    let from = with(Binary::Min, &from, &one(room - 1), 0);
+    let count = b.gather(at, &every_other(1));
+    let count = with(Binary::Max, &count, &one(1), 0);
+    let left = b.binary(DType::I32, Binary::Sub, &one(room), &from, &[n], &[0], &[1]);
+    let count = with(Binary::Min, &count, &left, 1);
+    let (from, count) = (
+        b.scatter(&from, &every_other(0), 2 * n),
+        b.scatter(&count, &every_other(1), 2 * n),
+    );
+    b.binary(DType::I32, Binary::Add, &from, &count, &[2 * n], &[1], &[1])
+}
+
+/// [`Backend::group`], or the numbers themselves on a device without it.
+#[derive(Clone)]
+pub enum Groups {
+    Device(Buf),
+    Host(std::sync::Arc<Vec<u32>>),
+}
+
+/// Groups `count` indices of the device.
+pub fn group(b: &dyn Backend, idx: &Buf, count: usize, rows: usize) -> Groups {
+    let idx = in_range(b, idx, count, rows);
+    match b.group(&idx, count, rows) {
+        Some(groups) => Groups::Device(groups),
+        None => Groups::Host(b.download(&idx, count).into()),
+    }
+}
+
+impl Call {
+    /// Runs an operation that passed [`Call::check`]. `None` if the device does not have it.
+    /// Neither [`Call::Group`], [`Call::ReduceGroups`] nor [`Call::Custom`].
+    pub fn run(&self, b: &dyn Backend, x: &[&Buf], words: impl Fn(usize) -> usize) -> Option<Buf> {
+        Some(match self {
+            &Call::Unary { op, len } => b.unary(op, x[0], len),
+            Call::Binary {
+                ty,
+                op,
+                shape,
+                sa,
+                sb,
+            } => b.binary(*ty, *op, x[0], x[1], shape, sa, sb),
+            &Call::Cast { from, to, len } => b.cast(x[0], from, to, len),
+            &Call::Reduce {
+                ty,
+                op,
+                outer,
+                n,
+                inner,
+            } => b.reduce(ty, op, x[0], outer, n, inner),
+            &Call::ArgExtreme {
+                ty,
+                outer,
+                n,
+                inner,
+                min,
+            } => b.arg_extreme(ty, x[0], outer, n, inner, min)?,
+            Call::Gather { view } => b.gather(x[0], view),
+            Call::Scatter { view, len } => b.scatter(x[0], view, *len),
+            &Call::MatMul { d } => b.matmul(x[0], x[1], d),
+            Call::Select { idx, width } => b.select(x[0], idx, *width),
+            &Call::SelectIndexed { count, width } => {
+                let idx = in_range(b, x[1], count, words(0) / width);
+                b.select_indexed(x[0], &idx, count, width)
+                    .unwrap_or_else(|| b.select(x[0], &b.download(&idx, count), width))
+            }
+            Call::SelectReduce {
+                op,
+                idx,
+                rows,
+                width,
+            } => b.select_reduce(*op, x[0], idx, *rows, *width),
+            &Call::LastWriter { count, rows } => {
+                let idx = in_range(b, x[0], count, rows);
+                b.last_writer(&idx, count, rows).unwrap_or_else(|| {
+                    let mut from: Vec<u32> = (0..rows as u32).collect();
+                    for (row, i) in b.download(&idx, count).into_iter().zip(rows as u32..) {
+                        from[row as usize] = i;
+                    }
+                    b.upload(from)
+                })
+            }
+            &Call::ArgSort { lines, n } => b.argsort(x[0], lines, n).unwrap_or_else(|| {
+                let keys = b.download(x[0], lines * n);
+                let mut order = Vec::with_capacity(keys.len());
+                for line in keys.chunks_exact(n.max(1)) {
+                    let mut own: Vec<u32> = (0..n as u32).collect();
+                    own.sort_by_key(|&i| line[i as usize] as i32);
+                    order.extend(own);
+                }
+                b.upload(order)
+            }),
+            &Call::Fold { f } => b.fold(x[0], f),
+            &Call::MatMulPacked { ty, mkn } => b.matmul_packed(x[0], x[1], ty, mkn)?,
+            &Call::MatMulHalf { ty, d } => b.matmul_half(x[0], x[1], ty, d)?,
+            &Call::Conv2d { c } => b.conv2d(x[0], x[1], c)?,
+            &Call::Conv2dHalf { ty, c } => b.conv2d_half(x[0], x[1], ty, c)?,
+            &Call::Conv2dInputGrad { c } => b.conv2d_input_grad(x[0], x[1], c)?,
+            &Call::Conv2dWeightGrad { c } => b.conv2d_weight_grad(x[0], x[1], c)?,
+            &Call::MaxPool2d { w } => b.max_pool2d(x[0], w)?,
+            &Call::MaxPool2dGrad { w } => b.max_pool2d_grad(x[0], x[1], x[2], w)?,
+            &Call::Softmax {
+                outer,
+                n,
+                inner,
+                log,
+            } => b.softmax(x[0], outer, n, inner, log)?,
+            &Call::Concat { outer, na, nb } => b.concat(x[0], x[1], outer, na, nb)?,
+            &Call::Normalize { rows, n, eps } => b.normalize(x[0], rows, n, eps)?,
+            &Call::NormalizeScaled {
+                rows,
+                n,
+                eps,
+                channels,
+                inner,
+            } => {
+                let scaling = Scaling {
+                    scale: x[1],
+                    shift: x.get(2).copied(),
+                    channels,
+                    inner,
+                };
+                b.normalize_scaled(x[0], rows, n, eps, scaling)?
+            }
+            &Call::Depthwise { f, pass } => b.depthwise(x[0], x[1], f, pass)?,
+            &Call::Convolve {
+                f,
+                out_groups,
+                pass,
+            } => b.convolve(x[0], x[1], f, out_groups, pass)?,
+            &Call::LstmCell { batch, hidden } => {
+                b.lstm_cell(x[0], x[1], x.get(2).copied(), batch, hidden)?
+            }
+            &Call::Lstm { s } => b.lstm(x[0], x[1], [x[2], x[3]], s)?,
+            Call::Attention { a } => b.attention(x[0], x[1], x[2], a)?,
+            &Call::RmsNorm { rows, n, eps } => b.rms_norm(x[0], x.get(1).copied(), rows, n, eps)?,
+            Call::Rope { r } => b.rope(x[0], x[1], x[2], r)?,
+            &Call::SwiGlu { len } => b.swiglu(x[0], x[1], len)?,
+            &Call::Silu { len } => b.silu(x[0], len)?,
+            &Call::GeluErf { len } => b.gelu_erf(x[0], len)?,
+            &Call::GatedDelta { d } => b.gated_delta([x[0], x[1], x[2]], [x[3], x[4]], x[5], d)?,
+            Call::AttentionRows { a } => {
+                let at = rows_in_range(b, x[3], a.n, a.room);
+                b.attention_rows(x[0], x[1], x[2], &at, a)?
+            }
+            Call::Group { .. } | Call::ReduceGroups { .. } | Call::Custom { .. } => {
+                unreachable!("the session runs these")
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Kind::Words as W;
+
+    const HUGE: usize = 1 << 40;
+
+    /// An operation whose inputs have exactly the words it needs, and what it gives.
+    fn cases() -> Vec<(Call, Vec<Kind>, usize)> {
+        let view = |offset, sizes: &[usize], strides: &[usize]| View {
+            offset,
+            sizes: sizes.into(),
+            strides: strides.into(),
+        };
+        let d = MatMul {
+            batch: 2,
+            m: 3,
+            k: 4,
+            n: 5,
+            ta: false,
+            tb: true,
+        };
+        let c = Conv {
+            n: 2,
+            c: 3,
+            h: 8,
+            w: 7,
+            out: 4,
+            kh: 3,
+            kw: 3,
+            stride: 2,
+            padding: 1,
+        };
+        let w = Windows {
+            n: 2,
+            c: 3,
+            h: 8,
+            w: 8,
+            kh: 2,
+            kw: 2,
+            stride: 2,
+        };
+        let f = Fold {
+            n: 2,
+            c: 4,
+            size: [1, 8, 9],
+            kernel: [1, 3, 3],
+            stride: [1, 1, 2],
+            dilation: [1, 2, 1],
+        };
+        // 4 x 4 windows.
+        let (image, windows) = (2 * 4 * 72, 2 * 4 * 16);
+        let a = Attention {
+            batch: 2,
+            heads: 4,
+            kv_heads: 2,
+            tq: 3,
+            tk: 5,
+            room: 6,
+            d: 8,
+            causal: true,
+            scale: 1.0,
+            dtype: DType::F32,
+            half: None,
+        };
+        let s = Sequence {
+            batch: 2,
+            time: 5,
+            hidden: 3,
+            reverse: false,
+            dirs: 2,
+        };
+        let ty = DType::F32;
+        let cube = [2, 3, 4];
+        let [outer, n, inner] = cube;
+        vec![
+            (
+                Call::Unary {
+                    op: Unary::Exp,
+                    len: 7,
+                },
+                vec![W(7)],
+                7,
+            ),
+            (
+                Call::Binary {
+                    ty,
+                    op: Binary::Add,
+                    shape: vec![3, 4],
+                    sa: vec![4, 1],
+                    sb: vec![0, 1],
+                },
+                vec![W(12), W(4)],
+                12,
+            ),
+            (
+                Call::Cast {
+                    from: ty,
+                    to: DType::F16,
+                    len: 5,
+                },
+                vec![W(5)],
+                3,
+            ),
+            (
+                Call::Cast {
+                    from: DType::Q8_0,
+                    to: ty,
+                    len: 64,
+                },
+                vec![W(17)],
+                64,
+            ),
+            (
+                Call::Reduce {
+                    ty,
+                    op: Reduce::Sum,
+                    outer,
+                    n,
+                    inner,
+                },
+                vec![W(24)],
+                8,
+            ),
+            (
+                Call::ArgExtreme {
+                    ty,
+                    outer,
+                    n,
+                    inner,
+                    min: true,
+                },
+                vec![W(24)],
+                8,
+            ),
+            (
+                Call::Gather {
+                    view: view(3, &[2, 5], &[10, 2]),
+                },
+                vec![W(22)],
+                10,
+            ),
+            (
+                Call::Scatter {
+                    view: view(3, &[2, 5], &[10, 2]),
+                    len: 22,
+                },
+                vec![W(10)],
+                22,
+            ),
+            (Call::MatMul { d }, vec![W(24), W(40)], 30),
+            (
+                Call::MatMulHalf { ty: DType::BF16, d },
+                vec![W(12), W(20)],
+                30,
+            ),
+            (
+                Call::Select {
+                    idx: vec![0, 4, 2],
+                    width: 3,
+                },
+                vec![W(15)],
+                9,
+            ),
+            (
+                Call::SelectIndexed { count: 6, width: 3 },
+                vec![W(3), W(6)],
+                18,
+            ),
+            (
+                Call::SelectReduce {
+                    op: Reduce::Max,
+                    idx: vec![0, 4, 2],
+                    rows: 5,
+                    width: 3,
+                },
+                vec![W(9)],
+                15,
+            ),
+            (
+                Call::ReduceGroups {
+                    op: Reduce::Sum,
+                    rows: 5,
+                    width: 3,
+                },
+                vec![W(12), Kind::Groups { count: 4, rows: 5 }],
+                15,
+            ),
+            (Call::LastWriter { count: 4, rows: 5 }, vec![W(4)], 5),
+            (Call::ArgSort { lines: 3, n: 4 }, vec![W(12)], 12),
+            (Call::Fold { f }, vec![W(windows * 9)], image),
+            (
+                Call::MatMulPacked {
+                    ty: DType::Q4_0,
+                    mkn: [3, 64, 5],
+                },
+                vec![W(192), W(45)],
+                15,
+            ),
+            (
+                Call::MatMulPacked {
+                    ty: DType::F16,
+                    mkn: [3, 5, 5],
+                },
+                vec![W(15), W(13)],
+                15,
+            ),
+            (Call::Conv2d { c }, vec![W(336), W(108)], 128),
+            (
+                Call::Conv2dHalf { ty: DType::F16, c },
+                vec![W(168), W(54)],
+                128,
+            ),
+            (Call::Conv2dInputGrad { c }, vec![W(128), W(108)], 336),
+            (Call::Conv2dWeightGrad { c }, vec![W(128), W(336)], 108),
+            (Call::MaxPool2d { w }, vec![W(384)], 96),
+            (Call::MaxPool2dGrad { w }, vec![W(384), W(96), W(96)], 384),
+            (
+                Call::Softmax {
+                    outer,
+                    n,
+                    inner,
+                    log: false,
+                },
+                vec![W(24)],
+                24,
+            ),
+            (
+                Call::Concat {
+                    outer: 2,
+                    na: 3,
+                    nb: 4,
+                },
+                vec![W(6), W(8)],
+                14,
+            ),
+            (
+                Call::Normalize {
+                    rows: 2,
+                    n: 6,
+                    eps: 0.1,
+                },
+                vec![W(12)],
+                12,
+            ),
+            (
+                Call::NormalizeScaled {
+                    rows: 2,
+                    n: 6,
+                    eps: 0.1,
+                    channels: 3,
+                    inner: 2,
+                },
+                vec![W(12), W(3), W(3)],
+                12,
+            ),
+            (
+                Call::Depthwise {
+                    f,
+                    pass: Pass::Forward,
+                },
+                vec![W(image), W(36)],
+                windows,
+            ),
+            (
+                Call::Depthwise {
+                    f,
+                    pass: Pass::InputGrad,
+                },
+                vec![W(windows), W(36)],
+                image,
+            ),
+            (
+                Call::Depthwise {
+                    f,
+                    pass: Pass::WeightGrad,
+                },
+                vec![W(windows), W(image)],
+                36,
+            ),
+            (
+                Call::Convolve {
+                    f,
+                    out_groups: [6, 2],
+                    pass: Pass::Forward,
+                },
+                vec![W(image), W(108)],
+                192,
+            ),
+            (
+                Call::LstmCell {
+                    batch: 2,
+                    hidden: 3,
+                },
+                vec![W(24), W(6), W(9)],
+                12,
+            ),
+            (Call::Lstm { s }, vec![W(240), W(72), W(12), W(12)], 84),
+            (Call::Attention { a }, vec![W(192), W(192), W(192)], 192),
+            (
+                Call::RmsNorm {
+                    rows: 2,
+                    n: 6,
+                    eps: 0.1,
+                },
+                vec![W(12), W(6)],
+                12,
+            ),
+            (
+                Call::Rope {
+                    r: Rotary {
+                        outer: 2,
+                        time: 3,
+                        d: 8,
+                        dims: 6,
+                        interleaved: true,
+                    },
+                },
+                vec![W(48), W(9), W(9)],
+                48,
+            ),
+            (Call::SwiGlu { len: 5 }, vec![W(5), W(5)], 5),
+            (Call::Silu { len: 5 }, vec![W(5)], 5),
+            (Call::GeluErf { len: 5 }, vec![W(5)], 5),
+            (
+                Call::AttentionRows {
+                    a: RowAttention {
+                        heads: 4,
+                        kv_heads: 2,
+                        n: 3,
+                        room: 5,
+                        d: 8,
+                        scale: 1.0,
+                        dtype: DType::F16,
+                    },
+                },
+                vec![W(96), W(40), W(40), W(6)],
+                96,
+            ),
+            (
+                Call::GatedDelta {
+                    d: Delta {
+                        heads: 2,
+                        time: 3,
+                        dk: 4,
+                        dv: 5,
+                    },
+                },
+                vec![W(24), W(24), W(30), W(6), W(6), W(40)],
+                70,
+            ),
+        ]
+    }
+
+    #[test]
+    fn operations_need_all_their_words() {
+        for (call, inputs, gives) in cases() {
+            assert_eq!(call.check(&inputs), Some(W(gives)), "{call:?}");
+            for i in 0..inputs.len() {
+                let mut less = inputs.clone();
+                match &mut less[i] {
+                    W(n) => *n -= 1,
+                    Kind::Groups { rows, .. } => *rows -= 1,
+                }
+                assert_eq!(call.check(&less), None, "{call:?} with input {i} too short");
+                let mut other = inputs.clone();
+                other[i] = match other[i] {
+                    W(n) => Kind::Groups { count: n, rows: n },
+                    Kind::Groups { .. } => W(1 << 20),
+                };
+                assert_eq!(
+                    call.check(&other),
+                    None,
+                    "{call:?} with another kind of {i}"
+                );
+            }
+            let more = [&inputs[..], &[W(1 << 20)]].concat();
+            assert_eq!(call.check(&more), None, "{call:?} with one more input");
+            assert_eq!(call.check(&[]), None, "{call:?} without inputs");
+        }
+        let group = Call::Group { count: 4, rows: 5 };
+        assert_eq!(
+            group.check(&[W(4)]),
+            Some(Kind::Groups { count: 4, rows: 5 })
+        );
+        assert_eq!(group.check(&[W(3)]), None);
+    }
+
+    /// Every number of every operation, replaced by others that a client could send.
+    #[test]
+    fn no_number_makes_a_check_overflow() {
+        use crate::wire::{Input, Wire};
+        let mut refused = 0;
+        for (call, inputs, _) in cases() {
+            let mut bytes = Vec::new();
+            call.put(&mut bytes);
+            for at in 1..bytes.len() {
+                for new in [0, 1, HUGE as u64, u64::from(u32::MAX), u64::MAX] {
+                    let mut changed = bytes[..at].to_vec();
+                    new.put(&mut changed);
+                    changed.extend(&bytes[at + 1..]);
+                    let mut input = Input(&changed);
+                    // It may no longer be a message; if it is, checking must not panic, and what
+                    // it accepts must fit in the memory that it says.
+                    if let Ok(call) = Call::take(&mut input) {
+                        match call.check(&inputs) {
+                            Some(W(n)) => assert!(n <= u32::MAX as usize),
+                            Some(_) => {}
+                            None => refused += 1,
+                        }
+                    }
+                }
+            }
+        }
+        assert!(refused > 300, "{refused}");
+    }
+
+    #[test]
+    fn geometry_that_makes_no_sense_is_refused() {
+        let big = [W(1 << 20), W(1 << 20)];
+        let view = |sizes: &[usize], strides: &[usize]| View {
+            offset: 0,
+            sizes: sizes.into(),
+            strides: strides.into(),
+        };
+        // Two values for the same place.
+        for (sizes, strides) in [([2, 2], [1, 1]), ([2, 3], [2, 1]), ([4, 2], [0, 1])] {
+            let call = Call::Scatter {
+                view: view(&sizes, &strides),
+                len: 100,
+            };
+            assert_eq!(call.check(&big[..1]), None, "{sizes:?} {strides:?}");
+        }
+        assert!(
+            Call::Scatter {
+                view: view(&[2, 3], &[1, 2]),
+                len: 100
+            }
+            .check(&big[..1])
+            .is_some()
+        );
+        assert_eq!(
+            Call::Gather {
+                view: view(&[2, 3], &[1])
+            }
+            .check(&big[..1]),
+            None
+        );
+        let binary = |ty, op| Call::Binary {
+            ty,
+            op,
+            shape: vec![2],
+            sa: vec![1],
+            sb: vec![1],
+        };
+        assert_eq!(binary(DType::I32, Binary::Div).check(&big), None);
+        assert_eq!(binary(DType::F32, Binary::Xor).check(&big), None);
+        assert_eq!(binary(DType::F64, Binary::Add).check(&big), None);
+        assert_eq!(
+            Call::Select {
+                idx: vec![u32::MAX],
+                width: 1
+            }
+            .check(&big[..1]),
+            None
+        );
+        let out = Call::SelectReduce {
+            op: Reduce::Sum,
+            idx: vec![0, 5],
+            rows: 5,
+            width: 1,
+        };
+        assert_eq!(out.check(&big[..1]), None);
+        let blocks = Call::MatMulPacked {
+            ty: DType::Q8_0,
+            mkn: [1, 33, 32],
+        };
+        assert_eq!(blocks.check(&big), None);
+        let cast = |from, to| Call::Cast { from, to, len: 8 }.check(&big[..1]);
+        assert_eq!(cast(DType::F16, DType::BF16), None);
+        assert_eq!(cast(DType::F32, DType::Q8_0), None);
+    }
+}

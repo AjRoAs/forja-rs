@@ -3,6 +3,8 @@
     python scripts/web.py serve
     python scripts/web.py test --chrome PATH --firefox PATH [--run ops@gpu:0,mnist@gpu:0]
 
+`ops@remote:cuda:0` runs on that device of this machine, through a server of forja-remote.
+
 Needs `rustup target add wasm32-unknown-unknown`, the `wasm-bindgen` program in the version of
 Cargo.lock (in PATH or WASM_BINDGEN) and the MNIST files in data/mnist (or --data). Without
 --reference, the native run that browsers are compared with is made first, on the CPU.
@@ -97,6 +99,26 @@ def serve(args, port):
     return server, f"http://127.0.0.1:{server.server_port}/"
 
 
+def lend(run, origin):
+    """Starts a server for each `remote:DEVICE` in `run`, and puts its address there."""
+    servers = []
+    devices = dict.fromkeys(re.findall(r"@remote:([^,]+)", run))
+    if devices:
+        cargo = ["cargo", "build", "--release", "-p", "forja-remote", "--bin", "forja-serve"]
+        subprocess.run(cargo, cwd=ROOT, check=True)
+    for device in devices:
+        options = ["--listen", "127.0.0.1:0", "--devices", device, "--origin", origin]
+        env = {k: v for k, v in os.environ.items() if k != "FORJA_REMOTE_TOKEN"}
+        server = subprocess.Popen([TARGET / "release/forja-serve", *options], cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
+        servers.append(server)
+        address = server.stdout.readline().strip().rpartition(" ")[2]
+        if not address:
+            sys.exit(f"forja-serve did not start for {device}")
+        threading.Thread(target=server.stdout.read, daemon=True).start()
+        run = re.sub(rf"@remote:{re.escape(device)}(?=,|$)", f"@ws://{address}", run)
+    return servers, run
+
+
 def command(browser, path, profile):
     if browser == "firefox":
         # On Linux, Firefox 162 has WebGPU off, and also blocks it unless told not to.
@@ -111,6 +133,7 @@ def command(browser, path, profile):
 
 def test(args):
     server, url = serve(args, 0)
+    lent, run = lend(args.run, url.rstrip("/"))
     ok = True
     for browser in ["chrome", "firefox"]:
         path = getattr(args, browser)
@@ -119,7 +142,7 @@ def test(args):
         server.done.clear()
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
             with open(Path(profile, "log"), "w+") as log:
-                page = f"{url}?run={args.run}"
+                page = f"{url}?run={run}"
                 process = subprocess.Popen([*command(browser, path, profile), page], stdout=log, stderr=log)
                 finished = server.done.wait(args.timeout)
                 process.terminate()
@@ -142,6 +165,8 @@ def test(args):
                 print(f"     {json.dumps(result)}")
             for f in r["failed"]:
                 print(f"     {f}")
+    for s in lent:
+        s.terminate()
     sys.exit(not ok)
 
 

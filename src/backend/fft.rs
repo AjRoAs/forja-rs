@@ -1176,6 +1176,10 @@ pub(crate) fn embedded_ptx() -> &'static str {
 }
 
 fn kernel(name: &str) -> &'static Kernel {
+    kernel_named(name).expect("a kernel of this file")
+}
+
+pub(crate) fn kernel_named(name: &str) -> Option<&'static Kernel> {
     static KERNELS: OnceLock<HashMap<String, Kernel>> = OnceLock::new();
     let make = |(name, body): (String, String)| {
         let wgsl = Wgsl {
@@ -1196,7 +1200,46 @@ fn kernel(name: &str) -> &'static Kernel {
             },
         )
     };
-    &KERNELS.get_or_init(|| bodies().into_iter().map(make).collect())[name]
+    KERNELS
+        .get_or_init(|| bodies().into_iter().map(make).collect())
+        .get(name)
+}
+
+/// Whether a launch of the kernel called `name` stays inside buffers of so many words. `None` if a
+/// size does not even fit in a number.
+#[cfg(feature = "std")]
+pub(crate) fn fits(name: &str, inputs: &[usize], p: &[u32], out: usize) -> Option<bool> {
+    let (&[x, table], &[results, per, m, swap, _, times, shift]) = (inputs, p) else {
+        return Some(false);
+    };
+    let [results, per, m, times] = [results, per, m, times].map(|v| v as usize);
+    if per == 0 || shift > 15 || swap > 1 {
+        return Some(false);
+    }
+    // Points read, points written and one more than the largest exponent of a root.
+    let (reads, writes, roots) = match name {
+        "fft_real" => {
+            let whole = results.is_multiple_of(per + 1);
+            let signals = whole.then_some(results / (per + 1))?;
+            (signals.checked_mul(per)?, results, per + 1)
+        }
+        "fft_half" => {
+            let signals = results.is_multiple_of(per).then_some(results / per)?;
+            (signals.checked_mul(per + 1)?, results, per)
+        }
+        _ => {
+            let r: usize = name.strip_prefix("fft_")?.parse().ok()?;
+            if m == 0 || !per.is_multiple_of(m) || !results.is_multiple_of(per) {
+                return Some(false);
+            }
+            let points = results.checked_mul(r)?;
+            (points, points, per.checked_mul(times)?)
+        }
+    };
+    let last = 2 * ((1usize << shift) + (roots.saturating_sub(1) >> shift)) + 2;
+    // The kernels count in 32 bits.
+    let small = reads.max(writes).max(out).max(roots) < 1 << 31;
+    Some(small && x >= 2 * reads && out == 2 * writes && table >= last)
 }
 
 fn on_gpu(b: &dyn Backend, x: &Buf, t: &Transform) -> Option<Buf> {

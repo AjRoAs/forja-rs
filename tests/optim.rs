@@ -10,10 +10,7 @@ use forja::optim::{
 use forja::{DType, Device, Grads, Rng, Status, Tensor, io};
 use std::collections::{BTreeMap, BTreeSet};
 
-const FIXTURES: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/data/torch_optim.safetensors"
-);
+const FIXTURES: &[u8] = include_bytes!("data/torch_optim.safetensors");
 const STEPS: usize = 8;
 
 fn devices() -> Vec<Device> {
@@ -35,7 +32,7 @@ fn devices() -> Vec<Device> {
 }
 
 fn fixtures(dev: &Device) -> BTreeMap<String, Tensor> {
-    io::from_bytes(&std::fs::read(FIXTURES).unwrap(), dev).unwrap()
+    io::from_bytes(FIXTURES, dev).unwrap()
 }
 
 #[track_caller]

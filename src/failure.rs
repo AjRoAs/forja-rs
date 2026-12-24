@@ -50,9 +50,10 @@ pub fn attempt<T>(f: impl FnOnce() -> T) -> Result<T> {
     })
 }
 
-/// [`attempt`] for a backend, which does not know what was put off before it was called.
+/// [`attempt`](crate::attempt) for a backend, or for who calls one: it does not run what was
+/// [put off](crate::Fusion), whose failures belong to whoever needs it later.
 #[cfg(feature = "std")]
-pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T> {
+pub fn caught<T>(f: impl FnOnce() -> T) -> Result<T> {
     let before = ATTEMPTING.replace(true);
     let result = catch_unwind(AssertUnwindSafe(f));
     ATTEMPTING.set(before);
@@ -68,9 +69,10 @@ pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T> {
     Ok(f())
 }
 
-/// Ends an operation that the device could not do.
+/// Ends an operation that the device could not do: a panic with the message of the error, which
+/// [`attempt`](crate::attempt) returns. For backends outside forja too, as `backend::fail`.
 #[track_caller]
-pub(crate) fn fail(e: Error) -> ! {
+pub fn fail(e: Error) -> ! {
     #[cfg(feature = "std")]
     if ATTEMPTING.get() {
         // Without the message that a panic prints: the caller of `attempt` has the error.

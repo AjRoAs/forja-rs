@@ -1,0 +1,101 @@
+//! The kernels of forja's own that go through [`Backend::custom`](super::Backend::custom), by name,
+//! for a backend that passes operations on to another process: it sends the name instead of the
+//! code, and whoever runs it checks first that the kernel stays inside its buffers, which kernels
+//! on CUDA, HIP and OpenCL do not do by themselves.
+
+use super::{Kernel, blocks, fft};
+
+/// A kernel of forja and what it needs.
+pub struct KnownKernel {
+    pub kernel: &'static Kernel,
+}
+
+impl KnownKernel {
+    /// Whether a launch with inputs of so many words, these parameters and `out` words of result
+    /// only touches what is there. `host`: on a device that runs the CPU form.
+    pub fn fits(&self, inputs: &[usize], params: &[u32], out: usize, host: bool) -> bool {
+        let name = &self.kernel.name;
+        let fits = if name.starts_with("fft_") {
+            fft::fits(name, inputs, params, out)
+        } else if name.starts_with("block_") {
+            blocks::fits(name, inputs, params, out, host)
+        } else {
+            Some(host && out == 1)
+        };
+        fits == Some(true)
+    }
+}
+
+/// The kernel of forja with this name.
+pub fn known_kernel(name: &str) -> Option<KnownKernel> {
+    let width = |prefix: &str| {
+        let bits = name.strip_prefix(prefix)?.parse().ok()?;
+        blocks::WIDTHS.contains(&bits).then_some(bits)
+    };
+    let probe = crate::blocks::on_host_probe();
+    let kernel = if name == probe.name {
+        probe
+    } else if let Some(bits) = width("block_product_") {
+        blocks::product(bits)
+    } else if let Some(bits) = width("block_values_") {
+        blocks::values(bits)
+    } else {
+        fft::kernel_named(name)?
+    };
+    Some(KnownKernel { kernel })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_launches_inside_their_buffers_fit() {
+        // One signal of 8 points in a pass of radix 8, with tables of 4 and 1 roots.
+        let pass = known_kernel("fft_8").unwrap();
+        let p = |groups, per, m, swap, shift| [groups, per, m, swap, 1f32.to_bits(), 1, shift];
+        let ok = |inputs: &[usize], p: &[u32], out| pass.fits(inputs, p, out, false);
+        assert!(ok(&[16, 10], &p(1, 1, 1, 0, 2), 16));
+        assert!(!ok(&[15, 10], &p(1, 1, 1, 0, 2), 16));
+        assert!(!ok(&[16, 9], &p(1, 1, 1, 0, 2), 16));
+        assert!(!ok(&[16, 10], &p(1, 1, 1, 0, 2), 15));
+        assert!(!ok(&[16, 10], &p(1, 1, 1, 2, 2), 16));
+        assert!(!ok(&[16, 10], &p(1, 0, 1, 0, 2), 16));
+        assert!(!ok(&[16, 10], &p(1, 1, 0, 0, 2), 16));
+        assert!(!ok(&[16, 10], &p(u32::MAX, 1, 1, 0, 2), 16));
+        assert!(!ok(&[16, 10], &p(1, 1, 1, 0, 2)[..6], 16));
+        assert!(!ok(&[16], &p(1, 1, 1, 0, 2), 16));
+
+        // 3 rows by 2 x 32 codes of 4 bits, with a scale for each 16.
+        let product = known_kernel("block_product_4").unwrap();
+        let p = [32, 2, 1, 1, 1, 6, 2];
+        let ok = |inputs: &[usize], p: &[u32]| product.fits(inputs, p, 6, true);
+        assert!(ok(&[96, 8, 4, 256], &p));
+        for i in 0..4 {
+            let mut inputs = [96, 8, 4, 256];
+            inputs[i] -= 1;
+            assert!(!ok(&inputs, &p), "input {i}");
+        }
+        let wrong = [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 3),
+            (4, 0),
+            (4, 2),
+            (5, 5),
+            (5, 0),
+            (6, 0),
+            (6, 1),
+        ];
+        // Scales of one byte need the second half of the table.
+        for (at, value) in wrong.into_iter().chain([(3, 0), (0, u32::MAX)]) {
+            let mut p = p;
+            p[at] = value;
+            assert!(!ok(&[96, 8, 4, 256], &p), "parameter {at} = {value}");
+        }
+        for name in ["peak_flops", "fft_6", "block_values_5", ""] {
+            assert!(known_kernel(name).is_none(), "{name}");
+        }
+    }
+}

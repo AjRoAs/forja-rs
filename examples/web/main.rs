@@ -1,5 +1,6 @@
 //! forja in a browser: the CNN of examples/mnist and the operator checks, on WebGPU (`gpu:0`) or
-//! on the CPU in WebAssembly. `scripts/web.py` builds it, serves it and tests it in browsers.
+//! on the CPU in WebAssembly, or on a device of a server (`ws://HOST:PORT`, see the crate
+//! `forja-remote`). `scripts/web.py` builds it, serves it and tests it in browsers.
 //!
 //! The same code runs natively, where it writes the results a browser has to match:
 //!
@@ -81,7 +82,12 @@ mod web {
     }
 
     async fn open(id: &str) -> Result<Device, JsValue> {
-        let device = Device::open_async(id).await.map_err(js_error)?;
+        let device = if id.starts_with("ws") {
+            let host = forja_remote::Host::connect(id, &forja_remote::Options::new()).await;
+            host.map_err(js_error)?.devices()[0].clone()
+        } else {
+            Device::open_async(id).await.map_err(js_error)?
+        };
         post("device", &device.name());
         Ok(device)
     }

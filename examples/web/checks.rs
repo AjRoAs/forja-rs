@@ -372,6 +372,10 @@ const KERNELS: &[Kernel] = &[
         let swish = std::sync::Arc::new(swish::Swish::new(1.702));
         let beta = [1.702f32.to_bits()];
         let ran = no_grad(|| Tensor::launch(&swish.kernel, &[&x], &beta, x.shape(), DType::F32));
-        vec![ran.expect("a kernel for this device"), Tensor::custom(swish, &[&x])]
+        let own = Tensor::custom(swish, &[&x]);
+        // A server only runs the kernels that it knows, and the composition takes its place.
+        let served = d.name().contains(" at ws");
+        assert!(ran.is_some() != served, "a kernel for this device");
+        vec![ran.unwrap_or_else(|| own.clone()), own]
     }),
 ];
