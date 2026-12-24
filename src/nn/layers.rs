@@ -9,6 +9,7 @@ macro_rules! stateless {
     ($type:ty, |$layer:ident, $x:ident| $body:expr) => {
         impl Module for $type {
             fn forward(&self, $x: &Tensor) -> Tensor {
+                let _layer = crate::profile::layer(self);
                 let $layer = self;
                 $body
             }
@@ -136,6 +137,7 @@ impl DeformConv2d {
     }
 
     pub fn forward(&self, x: &Tensor, offset: &Tensor, mask: Option<&Tensor>) -> Tensor {
+        let _layer = crate::profile::named("DeformConv2d");
         let y = x.deform_conv(&self.weight.get(), offset, mask, &self.options);
         match &self.bias {
             Some(b) => {

@@ -8,21 +8,20 @@
 //! results, errors are kept until then, and buffers are destroyed by hand, so that their memory
 //! does not wait for the garbage collector.
 
+use super::cache::Entry;
 use super::elements::{Minifloat, Special};
 use super::*;
-use crate::{Error, Result};
+use crate::Error;
+use crate::failure::{fail, lock};
+use crate::profile::{Clock, Mark, Span, address, mark};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use wgpu::util::DeviceExt;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
-const FLUSH_EVERY: usize = 16;
 const MAX_IN_FLIGHT: usize = 8;
-/// Idle bytes kept for reuse.
-const POOL_BYTES: u64 = 512 << 20;
 const PARAM_CACHE: usize = 4096;
 /// Largest buffer for reading results back that is kept between reads.
 const STAGING_BYTES: u64 = 16 << 20;
@@ -32,13 +31,67 @@ const UPLOAD_BYTES: u64 = 32 << 20;
 /// Queries per head from which attention goes through matrix products.
 const MANY_QUERIES: usize = 32;
 const WEB: bool = cfg!(target_arch = "wasm32");
+/// Kernels timed before their times are read, which waits for the GPU.
+const PENDING: usize = 1 << 14;
+
+/// How a [`Gpu`] works, for [`Gpu::from_wgpu`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// Kernels sent to the GPU at a time. Fewer start it earlier; more cost the CPU less.
+    pub batch: usize,
+    /// Idle bytes kept for reuse.
+    pub idle_bytes: u64,
+    /// Keeps compiled kernels on disk: see [`crate::backend::cache`]. Only on Vulkan.
+    pub cache: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            batch: 16,
+            idle_bytes: 512 << 20,
+            cache: true,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Pool {
     free: HashMap<u64, Vec<wgpu::Buffer>>,
     bytes: u64,
+    /// Idle bytes kept for reuse.
+    keep: u64,
+    used: u64,
+    peak: u64,
+    limit: Option<u64>,
     /// Browser only: released buffers, to destroy once the work queued on them is submitted.
     retired: Vec<wgpu::Buffer>,
+}
+
+impl Pool {
+    /// Lets go of the idle buffers.
+    fn clear(&mut self) {
+        self.bytes = 0;
+        let idle = self.free.drain().flat_map(|(_, b)| b);
+        if WEB { self.retired.extend(idle) } else { idle.for_each(drop) }
+    }
+    /// Notes `size` more bytes in use, unless they exceed the limit, for which idle ones count too.
+    fn reserve(&mut self, size: u64) -> Result<()> {
+        if let Some(limit) = self.limit {
+            if self.used + self.bytes + size > limit {
+                self.clear();
+            }
+            if self.used + size > limit {
+                return Err(Error::OutOfMemory(format!(
+                    "{size} bytes more than the {} in use are over the limit of Device::limit_memory",
+                    self.used
+                )));
+            }
+        }
+        self.used += size;
+        self.peak = self.peak.max(self.used);
+        Ok(())
+    }
 }
 
 struct GpuBuf {
@@ -51,8 +104,9 @@ struct GpuBuf {
 impl Drop for GpuBuf {
     fn drop(&mut self) {
         let Some(buf) = self.buf.take() else { return };
-        let mut pool = self.pool.lock().unwrap();
-        if self.reusable && pool.bytes + buf.size() <= POOL_BYTES {
+        let mut pool = lock(&self.pool);
+        pool.used -= buf.size();
+        if self.reusable && pool.bytes + buf.size() <= pool.keep {
             pool.bytes += buf.size();
             pool.free.entry(buf.size()).or_default().push(buf);
         } else if WEB {
@@ -65,6 +119,14 @@ struct Dispatch {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     size: [u32; 3],
+    /// For whom to time it, and its name.
+    mark: Option<(Mark, String)>,
+}
+
+/// Kernels submitted with timestamps, which a buffer receives: start and end of each.
+struct Timed {
+    kernels: Vec<(Mark, String)>,
+    ticks: wgpu::Buffer,
 }
 
 #[derive(Default)]
@@ -73,6 +135,14 @@ struct State {
     params: HashMap<Vec<u32>, wgpu::Buffer>,
     queued: Vec<Dispatch>,
     in_flight: VecDeque<wgpu::SubmissionIndex>,
+    watchers: usize,
+    timed: Vec<Timed>,
+    spans: Vec<Span>,
+    /// Kernels compiled since the disk had them all, and when it last got them.
+    fresh: usize,
+    stored: Option<(std::time::Instant, std::time::Duration)>,
+    /// Ticks at the first timestamp of the running profiles.
+    origin: Option<u64>,
 }
 
 pub struct Gpu {
@@ -81,6 +151,11 @@ pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     max_bytes: u64,
+    batch: usize,
+    /// Nanoseconds per tick of the timestamps, if there are any.
+    tick: Option<f32>,
+    /// The compiled kernels, and where they are on disk.
+    compiled: Option<(wgpu::PipelineCache, Entry)>,
     pool: Arc<Mutex<Pool>>,
     state: Mutex<State>,
     staging: Mutex<Option<wgpu::Buffer>>,
@@ -120,12 +195,13 @@ pub(crate) fn adapter_name(info: &wgpu::AdapterInfo) -> String {
 }
 
 /// The words of a mapped buffer.
-fn read(staging: &wgpu::Buffer, words: usize) -> Vec<u32> {
-    let view = staging.get_mapped_range(..words as u64 * 4).expect("GPU readback failed");
+fn read(staging: &wgpu::Buffer, words: usize) -> Result<Vec<u32>> {
+    let view = staging.get_mapped_range(..words as u64 * 4);
+    let view = view.map_err(|e| Error::Device(format!("GPU readback failed: {e}")))?;
     // The mapping has no alignment guarantee, so copy bytes.
     let mut out = vec![0u32; words];
     bytemuck::cast_slice_mut::<u32, u8>(&mut out).copy_from_slice(&view);
-    out
+    Ok(out)
 }
 
 /// Resolves when a buffer is mapped, with whether that worked.
@@ -308,26 +384,40 @@ impl Gpu {
         self.grids.get_or_init(|| {
             let pairs = crate::quant::LEVELS.as_chunks::<2>().0.iter();
             let words: Vec<u32> = pairs.map(|&[a, b]| a as u32 | (b as u32) << 16).collect();
-            self.host_buffer(bytemuck::cast_slice(&words))
+            self.host_buffer(bytemuck::cast_slice(&words)).unwrap_or_else(|e| fail(e))
         })
     }
 
     pub(crate) async fn open(adapter: &wgpu::Adapter) -> Result<Gpu> {
         let info = adapter.get_info();
-        let limits = adapter.limits();
-        let max_bytes = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
         let name = adapter_name(&info);
         let desc = wgpu::DeviceDescriptor {
             label: Some("forja"),
-            required_limits: limits,
+            required_limits: adapter.limits(),
+            required_features: adapter.features() & Gpu::FEATURES,
             ..Default::default()
         };
         let (device, queue) = adapter
             .request_device(&desc)
             .await
             .map_err(|e| Error::Device(format!("{name}: {e}")))?;
+        Ok(Gpu::from_wgpu(&info, device, queue, Options::default()))
+    }
+
+    /// What forja uses of a device if it has it: timestamps, for [`crate::profile`], and compiled
+    /// kernels that can be saved.
+    pub const FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::PIPELINE_CACHE);
+
+    /// Computes on a device that the program has opened with [`forja::wgpu`](crate::wgpu), to share
+    /// buffers with its own shaders: see [`Tensor::wgpu_buffer`](crate::Tensor::wgpu_buffer). Pass
+    /// the result to [`Device::external`](crate::Device::external).
+    ///
+    /// Ask for [`Gpu::FEATURES`], as far as the adapter has them, and for its highest limits:
+    /// tensors cannot be larger than a storage buffer of the device, and kernels bind up to 8.
+    /// forja submits its work to `queue` on its own; [`Device::flush`](crate::Device::flush) sends
+    /// what is left before the program submits work that reads a tensor.
+    pub fn from_wgpu(info: &wgpu::AdapterInfo, device: wgpu::Device, queue: wgpu::Queue, options: Options) -> Gpu {
+        let (name, limits) = (adapter_name(info), device.limits());
         let error: Arc<Mutex<Option<String>>> = Default::default();
         if WEB {
             // Elsewhere wgpu panics in the call that fails. A browser reports it later.
@@ -336,45 +426,107 @@ impl Gpu {
                 first.lock().unwrap().get_or_insert_with(|| e.to_string());
             }));
         }
-        Ok(Gpu {
+        let has = |f| device.features().contains(f);
+        let compiled = (options.cache && has(wgpu::Features::PIPELINE_CACHE)).then(|| {
+            let card = format!("{:x}:{:x} {}", info.vendor, info.device, info.name);
+            let entry = Entry::new("wgpu", &[&card, &info.driver, &info.driver_info]);
+            let data = entry.load();
+            let desc = wgpu::PipelineCacheDescriptor {
+                label: Some("forja"),
+                data: data.as_deref(),
+                fallback: true,
+            };
+            // SAFETY: the data came from `get_data` on this card and driver, and its hash is right.
+            (unsafe { device.create_pipeline_cache(&desc) }, entry)
+        });
+        let pool = Pool {
+            keep: options.idle_bytes,
+            ..Pool::default()
+        };
+        Gpu {
             name,
             integrated: info.device_type == wgpu::DeviceType::IntegratedGpu,
+            tick: has(wgpu::Features::TIMESTAMP_QUERY).then(|| queue.get_timestamp_period()),
+            compiled,
+            batch: options.batch.max(1),
+            max_bytes: limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size),
             device,
             queue,
-            max_bytes,
-            pool: Default::default(),
+            pool: Arc::new(Mutex::new(pool)),
             state: Default::default(),
             staging: Default::default(),
             uploaded: Default::default(),
             error,
             grids: Default::default(),
-        })
+        }
+    }
+
+    /// A buffer, or [`Error::OutOfMemory`]. Browsers only tell in the next read.
+    fn create(&self, desc: &wgpu::BufferDescriptor) -> Result<wgpu::Buffer> {
+        if desc.size > self.max_bytes {
+            return Err(Error::OutOfMemory(format!(
+                "{} bytes exceed the {} byte buffer limit of {}",
+                desc.size, self.max_bytes, self.name
+            )));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let buf = self.device.create_buffer(desc);
+            if pollster::block_on(scope.pop()).is_some() {
+                return Err(Error::OutOfMemory(format!("no room for {} bytes on {}", desc.size, self.name)));
+            }
+            Ok(buf)
+        }
+        #[cfg(target_arch = "wasm32")]
+        Ok(self.device.create_buffer(desc))
+    }
+
+    /// Gives idle buffers back to the driver, once the GPU has finished with them.
+    fn release(&self) -> Result<()> {
+        Gpu::flush(self, &mut lock(&self.state), None);
+        lock(&self.pool).clear();
+        self.wait()
+    }
+
+    /// Waits for everything submitted.
+    fn wait(&self) -> Result<()> {
+        if WEB {
+            return Err(Error::Device("a browser cannot wait for the GPU".into()));
+        }
+        let done = self.device.poll(wgpu::PollType::wait_indefinitely());
+        done.map(drop).map_err(|e| Error::Device(format!("{}: {e}", self.name)))
     }
 
     fn alloc(&self, len: usize) -> GpuBuf {
         let bytes = (len as u64 * 4).max(4);
-        assert!(
-            bytes <= self.max_bytes,
-            "{bytes} bytes exceed the {} byte buffer limit of {}",
-            self.max_bytes,
-            self.name
-        );
-        let size = size_class(bytes).min(self.max_bytes / 4 * 4);
+        let size = size_class(bytes).min(self.max_bytes / 4 * 4).max(bytes);
         let reused = {
-            let mut pool = self.pool.lock().unwrap();
+            let mut pool = lock(&self.pool);
             let hit = pool.free.get_mut(&size).and_then(Vec::pop);
             if hit.is_some() {
                 pool.bytes -= size;
+                pool.used += size;
+                pool.peak = pool.peak.max(pool.used);
             }
             hit
         };
         let buf = reused.unwrap_or_else(|| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
+            let desc = wgpu::BufferDescriptor {
                 label: None,
                 size,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
+            };
+            self.reserved(size, || {
+                self.create(&desc).or_else(|e| {
+                    // Give idle buffers back before giving up.
+                    self.release().and_then(|()| self.create(&desc)).map_err(|_| e)
+                })
             })
+            .unwrap_or_else(|e| fail(e))
         });
         GpuBuf {
             buf: Some(buf),
@@ -383,28 +535,40 @@ impl Gpu {
         }
     }
 
+    /// Runs `make` for a buffer of `size` bytes that count as used if it works.
+    fn reserved(&self, size: u64, make: impl FnOnce() -> Result<wgpu::Buffer>) -> Result<wgpu::Buffer> {
+        lock(&self.pool).reserve(size)?;
+        make().inspect_err(|_| lock(&self.pool).used -= size)
+    }
+
     /// Host data in a buffer that lasts as long as the handle.
     fn host(&self, bytes: &[u8]) -> GpuBuf {
+        let size = (bytes.len() as u64).max(4);
+        let make = || {
+            self.host_buffer(bytes)
+                .or_else(|e| self.release().and_then(|()| self.host_buffer(bytes)).map_err(|_| e))
+        };
         GpuBuf {
-            buf: Some(self.host_buffer(bytes)),
+            buf: Some(self.reserved(size, make).unwrap_or_else(|e| fail(e))),
             pool: self.pool.clone(),
             reusable: false,
         }
     }
 
-    fn host_buffer(&self, bytes: &[u8]) -> wgpu::Buffer {
-        assert!(
-            bytes.len() as u64 <= self.max_bytes,
-            "{} bytes exceed the buffer limit of {}",
-            bytes.len(),
-            self.name
-        );
-        self.device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: if bytes.is_empty() { &[0; 4] } else { bytes },
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            })
+    /// A buffer with these bytes, which are a whole number of words.
+    fn host_buffer(&self, bytes: &[u8]) -> Result<wgpu::Buffer> {
+        let bytes = if bytes.is_empty() { &[0; 4] } else { bytes };
+        let buf = self.create(&wgpu::BufferDescriptor {
+            label: None,
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        })?;
+        let mut to = buf.get_mapped_range_mut(..).map_err(|e| Error::Device(e.to_string()))?;
+        to.copy_from_slice(bytes);
+        drop(to);
+        buf.unmap();
+        Ok(buf)
     }
 
     fn run(
@@ -431,7 +595,7 @@ impl Gpu {
         params: Vec<u32>,
         size: [u32; 3],
     ) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = lock(&self.state);
         let pipeline = match st.pipelines.get(key) {
             Some(p) => p.clone(),
             None => {
@@ -449,8 +613,9 @@ impl Gpu {
                         module: &module,
                         entry_point: Some("main"),
                         compilation_options: Default::default(),
-                        cache: None,
+                        cache: self.compiled.as_ref().map(|c| &c.0),
                     });
+                st.fresh += 1;
                 st.pipelines.insert(key.to_string(), p.clone());
                 p
             }
@@ -458,11 +623,11 @@ impl Gpu {
         let pbuf = match st.params.get(&params) {
             Some(b) => b.clone(),
             None => {
-                let b = self.host_buffer(bytemuck::cast_slice(&params));
+                let b = self.host_buffer(bytemuck::cast_slice(&params)).unwrap_or_else(|e| fail(e));
                 if st.params.len() >= PARAM_CACHE {
                     let old = std::mem::take(&mut st.params);
                     if WEB {
-                        self.pool.lock().unwrap().retired.extend(old.into_values());
+                        lock(&self.pool).retired.extend(old.into_values());
                     }
                 }
                 st.params.insert(params, b.clone());
@@ -483,13 +648,18 @@ impl Gpu {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
+        let mark = self.tick.and_then(|_| mark(address(self)));
         st.queued.push(Dispatch {
             pipeline,
             group,
             size,
+            mark: mark.map(|m| (m, key.to_string())),
         });
-        if st.queued.len() >= FLUSH_EVERY {
-            self.flush(&mut st, None);
+        if st.queued.len() >= self.batch {
+            Gpu::flush(self, &mut st, None);
+            if st.timed.len() * self.batch >= PENDING {
+                self.settle(&mut st).unwrap_or_else(|e| fail(e));
+            }
         }
     }
 
@@ -607,13 +777,16 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
 
     fn flush(&self, st: &mut State, copy: Option<(&wgpu::Buffer, &wgpu::Buffer, u64)>) {
         let mut enc = self.device.create_command_encoder(&Default::default());
-        if !st.queued.is_empty() {
+        let launch = |pass: &mut wgpu::ComputePass, d: &Dispatch| {
+            pass.set_pipeline(&d.pipeline);
+            pass.set_bind_group(0, &d.group, &[]);
+            pass.dispatch_workgroups(d.size[0], d.size[1], d.size[2]);
+        };
+        if st.queued.iter().any(|d| d.mark.is_some()) {
+            self.launch_timed(st, &mut enc, launch);
+        } else if !st.queued.is_empty() {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            for d in st.queued.drain(..) {
-                pass.set_pipeline(&d.pipeline);
-                pass.set_bind_group(0, &d.group, &[]);
-                pass.dispatch_workgroups(d.size[0], d.size[1], d.size[2]);
-            }
+            st.queued.drain(..).for_each(|d| launch(&mut pass, &d));
         }
         if let Some((src, dst, bytes)) = copy {
             enc.copy_buffer_to_buffer(src, 0, dst, 0, bytes);
@@ -622,11 +795,11 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         if WEB {
             // `submission` is always `None` there; a lost device fails the next read. Nothing queued
             // uses the retired buffers any more, and work already submitted still finishes.
-            let retired = std::mem::take(&mut self.pool.lock().unwrap().retired);
+            let retired = std::mem::take(&mut lock(&self.pool).retired);
             retired.iter().for_each(wgpu::Buffer::destroy);
             return;
         }
-        st.in_flight.push_back(submission.expect("GPU device lost"));
+        st.in_flight.push_back(submission.unwrap_or_else(|| self.lost()));
         if st.in_flight.len() > MAX_IN_FLIGHT {
             let oldest = st.in_flight.pop_front();
             self.device
@@ -634,8 +807,103 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
                     submission_index: oldest,
                     timeout: None,
                 })
-                .expect("GPU device lost");
+                .unwrap_or_else(|_| self.lost());
         }
+    }
+
+    fn lost(&self) -> ! {
+        fail(Error::Device(format!("{} was lost", self.name)))
+    }
+
+    /// Records the queue with one pass for each kernel, since a pass is what has timestamps.
+    fn launch_timed(
+        &self,
+        st: &mut State,
+        enc: &mut wgpu::CommandEncoder,
+        launch: impl Fn(&mut wgpu::ComputePass, &Dispatch),
+    ) {
+        let queued = std::mem::take(&mut st.queued);
+        let count = 2 * queued.iter().filter(|d| d.mark.is_some()).count() as u32;
+        let bytes = 8 * u64::from(count);
+        let queries = self.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: None,
+            ty: wgpu::QueryType::Timestamp,
+            count,
+        });
+        let buffer = |usage| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: bytes,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let resolved = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+        let ticks = buffer(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+        let mut kernels = Vec::new();
+        for mut d in queued {
+            let at = 2 * kernels.len() as u32;
+            let timestamp_writes = d.mark.is_some().then_some(wgpu::ComputePassTimestampWrites {
+                query_set: &queries,
+                beginning_of_pass_write_index: Some(at),
+                end_of_pass_write_index: Some(at + 1),
+            });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes,
+            });
+            launch(&mut pass, &d);
+            kernels.extend(d.mark.take());
+        }
+        enc.resolve_query_set(&queries, 0..count, &resolved, 0);
+        enc.copy_buffer_to_buffer(&resolved, 0, &ticks, 0, bytes);
+        st.timed.push(Timed { kernels, ticks });
+    }
+
+    /// Waits for the timed kernels and reads their times.
+    fn settle(&self, st: &mut State) -> Result<()> {
+        let timed = std::mem::take(&mut st.timed);
+        for t in &timed {
+            t.ticks.map_async(wgpu::MapMode::Read, .., |_| ());
+        }
+        self.wait()?;
+        let tick = f64::from(self.tick.unwrap_or(1.0)) / 1e9;
+        for t in timed {
+            let words = read(&t.ticks, 4 * t.kernels.len())?;
+            let ticks: Vec<u64> = (words.as_chunks::<2>().0.iter())
+                .map(|&[lo, hi]| u64::from(hi) << 32 | u64::from(lo))
+                .collect();
+            let origin = *st.origin.get_or_insert(ticks[0]);
+            let seconds = |t: u64| t.saturating_sub(origin) as f64 * tick;
+            let kernels = t.kernels.into_iter().zip(ticks.as_chunks::<2>().0);
+            st.spans.extend(kernels.map(|((mark, name), &[start, end])| Span {
+                mark,
+                kernel: name.into(),
+                start: seconds(start),
+                end: seconds(end),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Puts newly compiled kernels on disk. All of them are one file, so unless `now` it waits
+    /// until that is a small part of the time of the program.
+    fn store(&self, st: &mut State, now: bool) {
+        let Some((cache, entry)) = self.compiled.as_ref().filter(|_| st.fresh > 0) else { return };
+        if !now && st.stored.is_some_and(|(at, took)| at.elapsed() < 20 * took) {
+            return;
+        }
+        let start = std::time::Instant::now();
+        if let Some(data) = cache.get_data() {
+            entry.store(&data);
+        }
+        st.fresh = 0;
+        st.stored = Some((std::time::Instant::now(), start.elapsed()));
+    }
+
+    /// The buffer of a tensor on this backend.
+    pub(crate) fn buffer(b: &Buf) -> Option<&wgpu::Buffer> {
+        b.downcast_ref::<GpuBuf>()?.buf.as_ref()
     }
 
     /// Submits the queued work and a copy of the first `words` words of `a` to a buffer to
@@ -643,18 +911,47 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     fn staging(&self, a: &Buf, words: usize) -> wgpu::Buffer {
         let bytes = words as u64 * 4;
         // Mapping memory for the first time costs more than a small copy.
-        let kept = self.staging.lock().unwrap().take();
+        let kept = lock(&self.staging).take();
         let staging = kept.filter(|b| b.size() >= bytes).unwrap_or_else(|| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
+            let desc = wgpu::BufferDescriptor {
                 label: None,
                 size: size_class(bytes).min(self.max_bytes / 4 * 4),
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            })
+            };
+            self.create(&desc).unwrap_or_else(|e| fail(e))
         });
-        let mut st = self.state.lock().unwrap();
-        self.flush(&mut st, Some((raw(a), &staging, bytes)));
+        let mut st = lock(&self.state);
+        Gpu::flush(self, &mut st, Some((raw(a), &staging, bytes)));
         staging
+    }
+}
+
+impl Clock for Gpu {
+    fn watch(&self, on: bool) -> Result<()> {
+        let mut st = lock(&self.state);
+        if on {
+            st.watchers += 1;
+            return Ok(());
+        }
+        st.watchers -= 1;
+        if st.watchers == 0 {
+            // What a profile that failed left behind.
+            st.timed.clear();
+            st.spans.clear();
+            st.origin = None;
+        }
+        Ok(())
+    }
+
+    fn collect(&self, session: u32) -> Result<Vec<Span>> {
+        Backend::flush(self)?;
+        let mut st = lock(&self.state);
+        self.settle(&mut st)?;
+        let (mine, others) =
+            std::mem::take(&mut st.spans).into_iter().partition(|s| s.mark.session() == session);
+        st.spans = others;
+        Ok(mine)
     }
 }
 
@@ -1102,14 +1399,49 @@ impl Backend for Gpu {
         self.name.clone()
     }
 
+    fn shares_memory(&self) -> bool {
+        self.integrated
+    }
+    fn usage(&self) -> Option<crate::MemoryUsage> {
+        let pool = lock(&self.pool);
+        Some(crate::MemoryUsage {
+            used: pool.used,
+            idle: pool.bytes,
+            peak: pool.peak,
+            limit: pool.limit,
+        })
+    }
+    fn limit_memory(&self, bytes: Option<u64>) -> bool {
+        lock(&self.pool).limit = bytes;
+        true
+    }
+    fn release_memory(&self) -> Result<()> {
+        *lock(&self.staging) = None;
+        self.release()
+    }
+    fn flush(&self) -> Result<()> {
+        crate::attempt(|| Gpu::flush(self, &mut lock(&self.state), None))
+    }
+    fn sync(&self) -> Result<()> {
+        Backend::flush(self)?;
+        self.wait()?;
+        let mut st = lock(&self.state);
+        st.in_flight.clear();
+        self.store(&mut st, true);
+        Ok(())
+    }
+    fn clock(&self) -> Option<&dyn Clock> {
+        (!WEB && self.tick.is_some()).then_some(self)
+    }
+
     fn upload(&self, words: Vec<u32>) -> Buf {
         let buf = self.host(bytemuck::cast_slice(&words));
         let bytes = words.len() as u64 * 4;
         if !WEB && self.uploaded.fetch_add(bytes, Ordering::Relaxed) + bytes >= UPLOAD_BYTES {
             self.uploaded.store(0, Ordering::Relaxed);
-            let copies = self.queue.submit([]).expect("GPU device lost");
+            let copies = self.queue.submit([]).unwrap_or_else(|| self.lost());
             let wait = wgpu::PollType::Wait { submission_index: Some(copies), timeout: None };
-            self.device.poll(wait).expect("GPU device lost");
+            self.device.poll(wait).unwrap_or_else(|_| self.lost());
         }
         Arc::new(buf)
     }
@@ -1132,7 +1464,7 @@ impl Backend for Gpu {
         if copies.iter().all(Option::is_none) {
             return vec![Vec::new(); parts.len()];
         }
-        self.state.lock().unwrap().in_flight.clear();
+        lock(&self.state).in_flight.clear();
         let (tx, rx) = std::sync::mpsc::channel();
         for staging in copies.iter().flatten() {
             let tx = tx.clone();
@@ -1141,16 +1473,17 @@ impl Backend for Gpu {
             });
         }
         drop(tx);
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("GPU device lost");
-        rx.iter().for_each(|r| r.expect("GPU readback failed"));
+        self.wait().unwrap_or_else(|e| fail(e));
+        if rx.iter().any(|r| r.is_err()) {
+            self.lost();
+        }
+        self.store(&mut lock(&self.state), false);
         let take = |(staging, &(_, words)): (Option<wgpu::Buffer>, &(&Buf, usize))| {
             let Some(staging) = staging else { return Vec::new() };
-            let out = read(&staging, words);
+            let out = read(&staging, words).unwrap_or_else(|e| fail(e));
             staging.unmap();
             if staging.size() <= STAGING_BYTES {
-                *self.staging.lock().unwrap() = Some(staging);
+                *lock(&self.staging) = Some(staging);
             }
             out
         };
@@ -1160,7 +1493,7 @@ impl Backend for Gpu {
     #[cfg(target_arch = "wasm32")]
     fn download_async(&self, a: &Buf, words: usize) -> Download {
         if words == 0 {
-            return Box::pin(std::future::ready(Vec::new()));
+            return Box::pin(std::future::ready(Ok(Vec::new())));
         }
         let staging = self.staging(a, words);
         let (mapped, error) = (Mapped::default(), self.error.clone());
@@ -1169,9 +1502,11 @@ impl Backend for Gpu {
         Box::pin(async move {
             let ok = mapped.await;
             if let Some(e) = &*error.lock().unwrap() {
-                panic!("GPU error: {e}");
+                return Err(Error::Device(format!("GPU error: {e}")));
             }
-            assert!(ok, "GPU readback failed");
+            if !ok {
+                return Err(Error::Device("GPU readback failed".into()));
+            }
             let out = read(&staging, words);
             staging.destroy();
             out

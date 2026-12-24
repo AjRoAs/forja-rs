@@ -397,6 +397,7 @@ fn read_f64s(t: &Tensor) -> Option<Vec<f64>> {
 impl Optimizer for Lbfgs {
     /// One iteration with gradients already computed: see [`Lbfgs`].
     fn step(&mut self, grads: &Grads) {
+        let _part = crate::profile::named("optimizer");
         if self.params.is_empty() {
             return;
         }

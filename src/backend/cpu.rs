@@ -1,6 +1,7 @@
 //! Portable CPU backend: Rayon for threads, `gemm` for runtime-dispatched SIMD products.
 
 use super::*;
+use crate::profile::host;
 use crate::quant;
 use bytemuck::Pod;
 use half::{bf16, f16, slice::HalfFloatSliceExt};
@@ -738,6 +739,18 @@ impl Backend for Cpu {
             rayon::current_num_threads()
         )
     }
+    fn memory(&self) -> Option<crate::DeviceMemory> {
+        // Without the file, on other systems, nobody knows.
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let read = |key: &str| {
+            let line = text.lines().find_map(|l| l.strip_prefix(key))?;
+            Some(line.split_whitespace().next()?.parse::<u64>().ok()? << 10)
+        };
+        Some(crate::DeviceMemory {
+            total: read("MemTotal:")?,
+            free: read("MemAvailable:")?,
+        })
+    }
     fn upload(&self, words: Vec<u32>) -> Buf {
         Arc::new(Data {
             values: bytemuck::cast_vec(words),
@@ -748,6 +761,7 @@ impl Backend for Cpu {
         Some(view(a))
     }
     fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {
+        let _span = host("concat");
         let (a, b) = (data(a), data(b));
         let row = na + nb;
         let mut out = scratch(outer * row);
@@ -765,6 +779,7 @@ impl Backend for Cpu {
     }
 
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
+        let _span = host("cast");
         use DType::*;
         if from.bits() == Some(64) || to.bits() == Some(64) {
             return wide::cast(a, from, to, len);
@@ -840,6 +855,7 @@ impl Backend for Cpu {
     }
 
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
+        let _span = host("unary");
         let a = &data(a)[..len];
         buf(match op {
             Unary::Neg => map(a, |x| -x),
@@ -874,6 +890,7 @@ impl Backend for Cpu {
         sa: &[usize],
         sb: &[usize],
     ) -> Buf {
+        let _span = host("binary");
         if ty.bits() == Some(64) {
             return wide::binary(ty, op, a, b, shape, sa, sb);
         }
@@ -918,6 +935,7 @@ impl Backend for Cpu {
     }
 
     fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
+        let _span = host("reduce");
         if ty.bits() == Some(64) {
             return wide::reduce(ty, op, a, [outer, n, inner]);
         }
@@ -977,6 +995,7 @@ impl Backend for Cpu {
     }
 
     fn gather(&self, a: &Buf, v: &View) -> Buf {
+        let _span = host("gather");
         let a = &data(a)[v.offset..];
         let (mut sizes, [mut st]) = collapse(&v.sizes, [&v.strides]);
         let mut out = scratch(v.len());
@@ -993,6 +1012,7 @@ impl Backend for Cpu {
     }
 
     fn scatter(&self, a: &Buf, v: &View, len: usize) -> Buf {
+        let _span = host("scatter");
         let a = data(a);
         let (sizes, [st]) = collapse(&v.sizes, [&v.strides]);
         let last = sizes.len() - 1;
@@ -1012,6 +1032,7 @@ impl Backend for Cpu {
     }
 
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
+        let _span = host("matmul");
         let (a, b) = (data(a), data(b));
         let mut out = scratch(d.batch * d.m * d.n);
         product(a, b, &mut out, d, 0.0, 1.0);
@@ -1019,6 +1040,7 @@ impl Backend for Cpu {
     }
 
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {
+        let _span = host("select");
         let a = data(a);
         let mut out = Vec::with_capacity(idx.len() * width);
         for &i in idx {
@@ -1028,10 +1050,12 @@ impl Backend for Cpu {
     }
 
     fn select_indexed(&self, a: &Buf, idx: &Buf, count: usize, width: usize) -> Option<Buf> {
+        let _span = host("select_indexed");
         Some(self.select(a, &view::<u32>(idx)[..count], width))
     }
 
     fn select_reduce(&self, op: Reduce, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
+        let _span = host("select_reduce");
         fn run(a: &[f32], idx: &[u32], out: &mut [f32], width: usize, f: impl Fn(f32, f32) -> f32) {
             for (src, &i) in a.chunks(width).zip(idx) {
                 let out = &mut out[i as usize * width..][..width];
@@ -1054,6 +1078,7 @@ impl Backend for Cpu {
     }
 
     fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
+        let _span = host("argsort");
         let keys = &view::<i32>(keys)[..lines * n];
         Some(typed(lines * n, |out: &mut [u32]| {
             let lines = out.par_chunks_mut(n.max(1)).zip(keys.par_chunks(n.max(1)));
@@ -1065,12 +1090,14 @@ impl Backend for Cpu {
     }
 
     fn fold(&self, a: &Buf, f: Fold) -> Buf {
+        let _span = host("fold");
         let mut out = scratch(f.len());
         fold_into(data(a), &mut out, f);
         buf(out)
     }
 
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
+        let _span = host("custom");
         let f = k.cpu.as_ref()?;
         let inputs: Vec<&[u32]> = inputs.iter().map(|b| view::<u32>(b)).collect();
         let mut out = vec![0u32; out_words];
@@ -1079,6 +1106,7 @@ impl Backend for Cpu {
     }
 
     fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, mkn: [usize; 3]) -> Option<Buf> {
+        let _span = host("matmul_packed");
         let [m, k, n] = mkn;
         let a = &data(a)[..m * k];
         Some(typed(m * n, |out| match ty {
@@ -1089,18 +1117,22 @@ impl Backend for Cpu {
     }
 
     fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
+        let _span = host("normalize");
         Some(fused::normalize(data(a), rows, n, eps))
     }
 
     fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
+        let _span = host("depthwise");
         Some(fused::depthwise(data(a), data(b), f, pass))
     }
 
     fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
+        let _span = host("lstm_cell");
         Some(fused::lstm_cell(data(gates), data(c), peephole.map(data), batch, hidden))
     }
 
     fn write(&self, dst: &mut Buf, src: &Buf, v: &View) -> bool {
+        let _span = host("write");
         let Some(dst) = Arc::get_mut(dst).and_then(|d| d.downcast_mut::<Data>()) else {
             return false;
         };
@@ -1120,22 +1152,27 @@ impl Backend for Cpu {
     }
 
     fn attention(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf> {
+        let _span = host("attention");
         sequence::attention(q, k, v, a)
     }
 
     fn rms_norm(&self, x: &Buf, scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<Buf> {
+        let _span = host("rms_norm");
         Some(sequence::rms_norm(data(x), scale.map(data), rows, n, eps))
     }
 
     fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {
+        let _span = host("rope");
         Some(sequence::rope(data(x), data(cos), data(sin), r))
     }
 
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
+        let _span = host("swiglu");
         Some(sequence::swiglu(data(gate), data(up), len))
     }
 
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
+        let _span = host("softmax");
         let a = &data(a)[..outer * n * inner];
         let mut out = scratch(a.len());
         for_rows(&mut out, n * inner, |s, c| {
@@ -1145,6 +1182,7 @@ impl Backend for Cpu {
     }
 
     fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
+        let _span = host("conv2d");
         let (x, weight) = (data(x), data(weight));
         let (lh, lw) = (c.lh(), c.lw());
         let (image, k, l) = (c.c * c.h * c.w, c.c * c.kh * c.kw, lh * lw);
@@ -1196,6 +1234,7 @@ impl Backend for Cpu {
     }
 
     fn conv2d_input_grad(&self, g: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
+        let _span = host("conv2d_input_grad");
         let (g, weight) = (data(g), data(weight));
         let (lh, lw) = (c.lh(), c.lw());
         let (plane, kk, l) = (c.h * c.w, c.kh * c.kw, lh * lw);
@@ -1268,6 +1307,7 @@ impl Backend for Cpu {
     }
 
     fn conv2d_weight_grad(&self, g: &Buf, x: &Buf, c: Conv) -> Option<Buf> {
+        let _span = host("conv2d_weight_grad");
         let (g, x) = (data(g), data(x));
         let (lh, lw) = (c.lh(), c.lw());
         let (image, k, l) = (c.c * c.h * c.w, c.c * c.kh * c.kw, lh * lw);
@@ -1344,6 +1384,7 @@ impl Backend for Cpu {
     }
 
     fn max_pool2d(&self, x: &Buf, w: Windows) -> Option<Buf> {
+        let _span = host("max_pool2d");
         let x = data(x);
         let (plane, l) = (w.h * w.w, w.lh() * w.lw());
         assert!(x.len() >= w.n * w.c * plane);
@@ -1366,6 +1407,7 @@ impl Backend for Cpu {
     }
 
     fn max_pool2d_grad(&self, x: &Buf, y: &Buf, g: &Buf, w: Windows) -> Option<Buf> {
+        let _span = host("max_pool2d_grad");
         let (x, y, g) = (data(x), data(y), data(g));
         let (plane, l) = (w.h * w.w, w.lh() * w.lw());
         assert!(x.len() >= w.n * w.c * plane && y.len().min(g.len()) >= w.n * w.c * l);

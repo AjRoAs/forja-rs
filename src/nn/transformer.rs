@@ -47,6 +47,7 @@ impl FeedForward {
 
 impl Module for FeedForward {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let x = self.activation.apply(&self.linear1.forward(x));
         self.linear2.forward(&self.dropout.forward(&x))
     }
@@ -120,17 +121,20 @@ impl TransformerEncoderLayer {
     }
 
     pub fn forward_masked(&self, x: &Tensor, masks: Masks) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.run(x, |x| self.self_attn.attend(x, x, x, masks))
     }
 
     /// The new positions `x`, causally after those in `cache`.
     pub fn step(&self, x: &Tensor, cache: &mut KvCache) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.run(x, |x| self.self_attn.step(x, cache))
     }
 }
 
 impl Module for TransformerEncoderLayer {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.forward_masked(x, Masks::default())
     }
     fn params(&self) -> Vec<(String, Param)> {
@@ -176,6 +180,7 @@ impl TransformerEncoder {
     }
 
     pub fn forward_masked(&self, x: &Tensor, masks: Masks) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.layers
             .iter()
             .fold(x.clone(), |x, l| l.forward_masked(&x, masks))
@@ -188,6 +193,7 @@ impl TransformerEncoder {
 
     /// Generates step by step: the outputs for the new positions `x` alone.
     pub fn step(&self, x: &Tensor, cache: &mut [KvCache]) -> Tensor {
+        let _layer = crate::profile::layer(self);
         assert_eq!(cache.len(), self.layers.len(), "one cache per layer");
         self.layers
             .iter()
@@ -198,6 +204,7 @@ impl TransformerEncoder {
 
 impl Module for TransformerEncoder {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.forward_masked(x, Masks::default())
     }
     crate::submodules!(layers);
@@ -259,6 +266,7 @@ impl TransformerDecoderLayer {
     /// `masks.target.attention` is usually [`autoregressive_mask`](super::autoregressive_mask);
     /// nothing is causal without it.
     pub fn decode(&self, x: &Tensor, memory: &Tensor, masks: DecoderMasks) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.run(
             x,
             |x| self.self_attn.attend(x, x, x, masks.target),
@@ -275,6 +283,7 @@ impl TransformerDecoderLayer {
         padding: Masks,
         cache: &mut DecoderCache,
     ) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let DecoderCache { self_attn, cross } = cache;
         self.run(
             x,
@@ -287,6 +296,7 @@ impl TransformerDecoderLayer {
 impl Module for TransformerDecoderLayer {
     /// The layer on `x` with itself as memory.
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.decode(x, x, DecoderMasks::default())
     }
     fn params(&self) -> Vec<(String, Param)> {
@@ -338,6 +348,7 @@ impl TransformerDecoder {
     }
 
     pub fn decode(&self, target: &Tensor, memory: &Tensor, masks: DecoderMasks) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.layers
             .iter()
             .fold(target.clone(), |x, l| l.decode(&x, memory, masks))
@@ -359,6 +370,7 @@ impl TransformerDecoder {
         padding: Masks,
         cache: &mut [DecoderCache],
     ) -> Tensor {
+        let _layer = crate::profile::layer(self);
         assert_eq!(cache.len(), self.layers.len(), "one cache per layer");
         self.layers
             .iter()
@@ -370,6 +382,7 @@ impl TransformerDecoder {
 impl Module for TransformerDecoder {
     /// The layers on `x` with itself as memory.
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.decode(x, x, DecoderMasks::default())
     }
     crate::submodules!(layers);

@@ -130,6 +130,7 @@ impl Lstm {
     /// Outputs `[batch, time, dirs * hidden]` and the last `h` and `c` of every layer and
     /// direction, `[layers * dirs, batch, hidden]`. Initial states are zeros.
     pub fn run(&self, x: &Tensor) -> (Tensor, Tensor, Tensor) {
+        let _layer = crate::profile::layer(self);
         self.run_from(x, None)
     }
 
@@ -139,6 +140,7 @@ impl Lstm {
         x: &Tensor,
         state: Option<(&Tensor, &Tensor)>,
     ) -> (Tensor, Tensor, Tensor) {
+        let _layer = crate::profile::layer(self);
         if let Some(all) = self.run_both_ways(x, state) {
             return all;
         }
@@ -188,6 +190,7 @@ impl Lstm {
 
 impl Module for Lstm {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.run(x).0
     }
     fn params(&self) -> Vec<(String, Param)> {
@@ -236,6 +239,7 @@ impl Gru {
     /// Outputs `[batch, time, dirs * hidden]` and the last `h`,
     /// `[layers * dirs, batch, hidden]`, starting from `h0` of that shape or zeros.
     pub fn run(&self, x: &Tensor, h0: Option<&Tensor>) -> (Tensor, Tensor) {
+        let _layer = crate::profile::layer(self);
         let dirs = 1 + self.bidirectional as usize;
         let (y, [h]) = stack(x, self.layers, dirs, self.reverse, |x, i, backwards| {
             let [w_ih, w_hh, b_ih, b_hh] = &self.weights[i];
@@ -257,6 +261,7 @@ impl Gru {
 
 impl Module for Gru {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.run(x, None).0
     }
     fn params(&self) -> Vec<(String, Param)> {
@@ -299,6 +304,7 @@ impl Rnn {
 
     /// As [`Gru::run`].
     pub fn run(&self, x: &Tensor, h0: Option<&Tensor>) -> (Tensor, Tensor) {
+        let _layer = crate::profile::layer(self);
         let dirs = 1 + self.bidirectional as usize;
         let act = |x: &Tensor| {
             let y = self.activation.apply(x);
@@ -327,6 +333,7 @@ impl Rnn {
 
 impl Module for Rnn {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.run(x, None).0
     }
     fn params(&self) -> Vec<(String, Param)> {

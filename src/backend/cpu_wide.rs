@@ -35,6 +35,7 @@ fn fill_words<T: Pod>(words: &mut [f32], fill: impl FnOnce(&mut [T])) {
 
 /// `f` of every element of an `F64` buffer.
 pub(crate) fn map(a: &Buf, len: usize, f: impl Fn(f64) -> f64 + Sync) -> Buf {
+    let _span = crate::profile::host("map in 64 bits");
     let a = read::<f64>(a, len);
     write(len, |out| {
         for_rows(out, 1, |s, c| {
@@ -49,6 +50,7 @@ const GELU_B: f64 = 0.044715;
 
 /// [`Backend::unary`] on `F64`.
 pub(crate) fn unary(op: Unary, a: &Buf, len: usize) -> Buf {
+    let _span = crate::profile::host("unary in 64 bits");
     match op {
         Unary::Neg => map(a, len, |x| -x),
         Unary::Exp => map(a, len, f64::exp),
@@ -160,6 +162,7 @@ pub(crate) fn binary(
     sa: &[usize],
     sb: &[usize],
 ) -> Buf {
+    let _span = crate::profile::host("binary in 64 bits");
     match ty {
         DType::F64 => binary_f64(op, a, b, shape, sa, sb),
         DType::I64 => binary_int::<i64>(op, a, b, shape, sa, sb),
@@ -269,6 +272,7 @@ fn sum(x: &[f64]) -> f64 {
 
 /// [`Backend::reduce`] on the 64-bit types.
 pub(crate) fn reduce(ty: DType, op: Reduce, a: &Buf, dims: [usize; 3]) -> Buf {
+    let _span = crate::profile::host("reduce in 64 bits");
     let fold = |x: &[f64], f: fn(f64, f64) -> f64| x[1..].iter().fold(x[0], |m, &v| f(m, v));
     match (ty, op) {
         (DType::F64, Reduce::Sum) => rows(a, dims, sum, |x, y| x + y),
@@ -344,6 +348,7 @@ fn rows<T: Pod + Send + Sync>(
 
 /// [`Backend::matmul`] on `F64`.
 pub(crate) fn matmul(a: &Buf, b: &Buf, d: MatMul) -> Buf {
+    let _span = crate::profile::host("matmul in 64 bits");
     let (a, b) = (
         read::<f64>(a, d.batch * d.m * d.k),
         read::<f64>(b, d.batch * d.k * d.n),
@@ -361,6 +366,7 @@ pub(crate) fn select_reduce(
     rows: usize,
     width: usize,
 ) -> Buf {
+    let _span = crate::profile::host("select_reduce in 64 bits");
     fn int<T: Int>(op: Reduce, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
         let (first, f) = folding::<T>(op);
         reduce_rows(a, idx, rows, width, first, f)
@@ -402,6 +408,7 @@ fn reduce_rows<T: Pod>(
 
 /// [`Backend::fold`] on `F64`.
 pub(crate) fn fold(a: &Buf, f: Fold) -> Buf {
+    let _span = crate::profile::host("fold in 64 bits");
     let a = read::<f64>(a, f.unfolded_len());
     write(f.len(), |out| fold_into(&a, out, f))
 }
@@ -420,6 +427,7 @@ pub(super) fn is_pairs(sizes: &[usize], strides: &[usize], offset: usize) -> boo
 /// rounds twice. Floats truncate, and saturate in the integer types. Integers saturate in `I32`,
 /// as [`Backend::cast`] says of them, and wrap around in the others.
 pub(crate) fn cast(a: &Buf, from: DType, to: DType, len: usize) -> Buf {
+    let _span = crate::profile::host("cast in 64 bits");
     macro_rules! from {
         ($read:expr, $x:ident => $i32:expr) => {{
             let a = $read;

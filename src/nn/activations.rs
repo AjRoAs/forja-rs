@@ -93,6 +93,7 @@ impl Activation {
 
 impl Module for Activation {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.apply(x)
     }
     fn params(&self) -> Vec<(String, Param)> {
@@ -119,6 +120,7 @@ impl PRelu {
 
 impl Module for PRelu {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         x.prelu(&self.weight.get())
     }
     fn params(&self) -> Vec<(String, Param)> {
@@ -150,6 +152,7 @@ impl RRelu {
 
 impl Module for RRelu {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         if !self.training {
             return x.leaky_relu((self.lower + self.upper) / 2.0);
         }
@@ -199,6 +202,7 @@ impl Dropout {
 
 impl Module for Dropout {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         if !self.training || self.p == 0.0 {
             return x.clone();
         }
@@ -235,6 +239,7 @@ impl GaussianNoise {
 
 impl Module for GaussianNoise {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         if !self.training || self.std == 0.0 {
             return x.clone();
         }
@@ -275,6 +280,7 @@ impl SwiGlu {
 
 impl Module for SwiGlu {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.linear_inner
             .forward(x)
             .swiglu(&self.linear_outer.forward(x))
@@ -326,6 +332,7 @@ impl Normalization {
 
 impl Module for Normalization {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.inner().forward(x)
     }
     fn params(&self) -> Vec<(String, Param)> {

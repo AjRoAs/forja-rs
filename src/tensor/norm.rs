@@ -56,6 +56,7 @@ impl Tensor {
         }
         let rows = self.len() / n;
         let buf = self.device().0.normalize(&self.0.buf, rows, n, eps)?;
+        crate::profile::work(0, 8 * self.len());
         let shape = self.shape().to_vec();
         Some(Tensor::op(buf, shape.clone(), &[self], move |x, y, g| {
             // (g - mean(g) - y mean(g y)) / std, per row.

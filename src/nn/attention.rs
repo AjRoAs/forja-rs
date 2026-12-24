@@ -439,6 +439,7 @@ impl MultiHeadAttention {
 
     /// Queries from `query`, keys from `key` and values from `value`.
     pub fn attend(&self, query: &Tensor, key: &Tensor, value: &Tensor, masks: Masks) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let q = self.queries(query);
         let k = self.split(&self.key.forward(key), self.kv_heads);
         let v = self.split(&self.value.forward(value), self.kv_heads);
@@ -454,6 +455,7 @@ impl MultiHeadAttention {
         value: &Tensor,
         masks: Masks,
     ) -> (Tensor, Tensor) {
+        let _layer = crate::profile::layer(self);
         let q = self.queries(query);
         let k = self.split(&self.key.forward(key), self.kv_heads);
         let v = self.split(&self.value.forward(value), self.kv_heads);
@@ -466,6 +468,7 @@ impl MultiHeadAttention {
     /// Self-attention of the new positions `x` over those in `cache` and themselves, which are
     /// added to it. Causal, and without gradients through the cached positions.
     pub fn step(&self, x: &Tensor, cache: &mut KvCache) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let q = self.queries(x);
         let (k, v) = self.project(x);
         let o = AttentionOptions {
@@ -497,6 +500,7 @@ impl MultiHeadAttention {
 impl Module for MultiHeadAttention {
     /// Self-attention.
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.attend(x, x, x, Masks::default())
     }
     crate::submodules!(query, key, value, output, dropout);
@@ -536,6 +540,7 @@ impl PositionalEncoding {
 
     /// For positions `start..start + time`, as when generating step by step.
     pub fn forward_at(&self, x: &Tensor, start: usize) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let time = x.shape()[x.rank() - 2];
         let table = self.table.narrow(0, start, time);
         x + &table.to_device(x.device()).to_dtype(x.dtype())
@@ -544,6 +549,7 @@ impl PositionalEncoding {
 
 impl Module for PositionalEncoding {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.forward_at(x, 0)
     }
     fn params(&self) -> Vec<(String, Param)> {

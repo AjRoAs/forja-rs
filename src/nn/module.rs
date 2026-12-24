@@ -413,6 +413,7 @@ impl<M: Module> Reparameterized<M> {
 
 impl<M: Module> Module for Reparameterized<M> {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.apply();
         self.inner.forward(x)
     }

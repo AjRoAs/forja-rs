@@ -1,6 +1,7 @@
 use crate::backend::{Binary, Buf, Conv, Download, Fold, MatMul, Reduce, Unary, View, Windows};
 use crate::backend::cpu::wide;
-use crate::{DType, Device, Rng, quant};
+use crate::failure::fail;
+use crate::{DType, Device, Result, Rng, attempt, profile, quant};
 
 // Operations by topic, in files of their own.
 #[path = "tensor/activation.rs"]
@@ -85,6 +86,8 @@ struct Node {
     requires_grad: bool,
     parents: Vec<Tensor>,
     backward: Option<Box<BackwardFn>>,
+    /// See [`profile::origin`].
+    origin: u64,
 }
 
 impl Drop for Node {
@@ -204,6 +207,7 @@ impl Tensor {
             requires_grad,
             parents: Vec::new(),
             backward: None,
+            origin: 0,
         }))
     }
 
@@ -237,6 +241,7 @@ impl Tensor {
             requires_grad: true,
             parents: parents.iter().map(|&p| p.clone()).collect(),
             backward: Some(Box::new(backward)),
+            origin: profile::origin(),
         }))
     }
 
@@ -348,9 +353,29 @@ impl Tensor {
         let words = self.dtype().words(self.len());
         self.device().0.download(&self.0.buf, words)
     }
-    fn words_async(&self) -> Download {
+    fn try_words_async(&self) -> Download {
         let words = self.dtype().words(self.len());
         self.device().0.download_async(&self.0.buf, words)
+    }
+    fn words_async(&self) -> impl Future<Output = Vec<u32>> + Send + use<> {
+        let words = self.try_words_async();
+        async { words.await.unwrap_or_else(|e| fail(e)) }
+    }
+    /// [`Tensor::to_vec_async`] with the failures of the GPU as an error. Where the program can
+    /// wait, [`attempt`](crate::attempt) does it for [`Tensor::to_vec`] and everything else.
+    pub fn try_to_vec_async(&self) -> impl Future<Output = Result<Vec<f32>>> + Send + use<> {
+        let words = attempt(|| self.detach().to_dtype(DType::F32).try_words_async());
+        async { Ok(bytemuck::cast_vec(words?.await?)) }
+    }
+    /// The buffer of a tensor on `gpu:N` or on [`Gpu::from_wgpu`](crate::backend::gpu::Gpu), for
+    /// shaders of the program: storage, tightly packed from the first byte, and maybe longer than
+    /// the tensor. `None` on other devices.
+    ///
+    /// Call [`Device::flush`] before submitting work that reads it, and keep the tensor until that
+    /// work is submitted: its buffer goes to another tensor afterwards. Do not write to it.
+    #[cfg(feature = "gpu")]
+    pub fn wgpu_buffer(&self) -> Option<wgpu::Buffer> {
+        crate::backend::gpu::Gpu::buffer(&self.0.buf).cloned()
     }
     /// [`Tensor::to_vec`] for browsers, where a program cannot wait for the GPU. The call submits
     /// the pending work, before the future is awaited. The same code also runs elsewhere, but there
@@ -698,6 +723,7 @@ impl Tensor {
                     leaves.insert(id, grad);
                     continue;
                 };
+                let _layer = profile::gradients(t.0.origin);
                 for (parent, g) in t.0.parents.iter().zip(backward(&t.0.parents, &t, &grad)) {
                     let Some(g) = g.filter(|_| parent.0.requires_grad) else {
                         continue;
@@ -725,6 +751,7 @@ impl Tensor {
         if self.dtype() != lane {
             return self.as_float(|x| x.unary(op, grad));
         }
+        profile::work(0, 8 * self.len());
         let buf = if lane == DType::F64 {
             wide::unary(op, &self.0.buf, self.len())
         } else {
@@ -864,6 +891,7 @@ impl Tensor {
             broadcast_strides(self.shape(), &shape),
             broadcast_strides(rhs.shape(), &shape),
         );
+        profile::work(0, 4 * (self.len() + rhs.len() + numel(&shape)));
         let buf = self
             .device()
             .0
@@ -1158,6 +1186,7 @@ impl Tensor {
         if outer * inner == 0 {
             return backend.upload(Vec::new());
         }
+        profile::work(0, 4 * self.len());
         backend.reduce(self.dtype(), op, &self.0.buf, outer, n, inner)
     }
 
@@ -1289,6 +1318,7 @@ impl Tensor {
         }
         let backend = &self.device().0;
         let buf = backend.matmul_packed(&self.0.buf, &weight.0.buf, weight.dtype(), [m, k, n])?;
+        profile::work(2 * m * k * n, 4 * (m * k + m * n) + weight.dtype().bytes(k * n));
         Some(Tensor::op(buf, vec![m, n], &[self, weight], |x, _, g| {
             let (a, w) = (&x[0], &x[1]);
             let ga = a.0.requires_grad.then(|| g.mm(w, false, false));
@@ -1317,6 +1347,7 @@ impl Tensor {
             return y.to_dtype(dtype);
         }
         let (d, shape) = self.product_sizes(rhs, ta, tb);
+        profile::work(2 * d.batch * d.m * d.k * d.n, 4 * (self.len() + rhs.len() + numel(&shape)));
         let buf = if lane == DType::F64 {
             wide::matmul(&self.0.buf, &rhs.0.buf, d)
         } else {
@@ -1403,6 +1434,8 @@ impl Tensor {
             padding,
         };
         let (lh, lw, k) = (conv.lh(), conv.lw(), c * kh * kw);
+        // Each gradient takes as much as the convolution.
+        let work = [2 * n * out * lh * lw * k, 4 * (self.len() + weight.len() + n * out * lh * lw)];
         // `[n * lh * lw, k]`: one row per output position.
         let windows = move |x: &Tensor| {
             let p = (padding, padding);
@@ -1421,6 +1454,7 @@ impl Tensor {
                 .reshape(&[n, lh, lw, out])
                 .permute(&[0, 3, 1, 2]);
         };
+        profile::work(work[0], work[1]);
         Tensor::op(
             buf,
             vec![n, out, lh, lw],
@@ -1433,6 +1467,7 @@ impl Tensor {
                 let rows = || g.permute(&[0, 2, 3, 1]).reshape(&[n * lh * lw, out]);
                 let gx = x[0].0.requires_grad.then(|| {
                     if let Some(b) = dev.conv2d_input_grad(gb, &x[1].0.buf, conv) {
+                        profile::work(work[0], work[1]);
                         return leaf(b, &x[0]);
                     }
                     let cols = rows().mm(&x[1].reshape(&[out, k]), false, false);
@@ -1455,7 +1490,10 @@ impl Tensor {
                 });
                 let gw = x[1].0.requires_grad.then(|| {
                     match dev.conv2d_weight_grad(gb, &x[0].0.buf, conv) {
-                        Some(b) => leaf(b, &x[1]),
+                        Some(b) => {
+                            profile::work(work[0], work[1]);
+                            leaf(b, &x[1])
+                        }
                         None => rows()
                             .mm(&windows(&x[0]), true, false)
                             .reshape(x[1].shape()),
@@ -1540,6 +1578,7 @@ impl Tensor {
         let axis = self.axis(axis);
         let (outer, n, inner) = self.split_at_axis(axis);
         let buf = self.device().0.softmax(&self.0.buf, outer, n, inner, log)?;
+        profile::work(0, 8 * self.len());
         let axis = axis as isize;
         let shape = self.0.shape.clone();
         Some(Tensor::op(buf, shape, &[self], move |_, y, g| {

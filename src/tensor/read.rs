@@ -63,7 +63,7 @@ impl Tensor {
 
     /// `Err` with the first differences if a value is not within `tolerance` of the one in `want`,
     /// or the shapes differ. Types and devices may. Two NaN count as equal.
-    pub fn check_close(&self, want: &Tensor, tolerance: Tolerance) -> Result<(), String> {
+    pub fn check_close(&self, want: &Tensor, tolerance: Tolerance) -> std::result::Result<(), String> {
         if self.shape() != want.shape() {
             return Err(format!(
                 "shape {:?}, expected {:?}",

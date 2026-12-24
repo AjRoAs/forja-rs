@@ -48,6 +48,7 @@ fn add_channels(y: Tensor, bias: Option<Tensor>) -> Tensor {
 
 impl Module for Conv {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let w = adapted(&self.weight, self.lora.as_ref());
         let y = x.conv(&w, &self.options);
         let bias = self.bias.as_ref().map(Param::get);
@@ -94,6 +95,7 @@ impl ConvTranspose {
 
 impl Module for ConvTranspose {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let y = x.conv_transpose(&self.weight.get(), &self.options);
         add_channels(y, self.bias.as_ref().map(Param::get))
     }
@@ -139,6 +141,7 @@ fn channels(t: &Tensor, rank: usize) -> Tensor {
 
 impl Module for BatchNorm {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let r = x.rank();
         let axes: Vec<isize> = std::iter::once(0).chain(2..r as isize).collect();
         let y = if self.training {
@@ -213,6 +216,7 @@ pub fn group_norm_scaled(x: &Tensor, groups: usize, eps: f32, scale: &Tensor, sh
 
 impl Module for GroupNorm {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         group_norm_scaled(x, self.groups, self.eps, &self.weight.get(), &self.bias.get())
     }
     fn params(&self) -> Vec<(String, Param)> {
@@ -234,6 +238,7 @@ impl RmsNorm {
 
 impl Module for RmsNorm {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         x.rms_norm(&self.weight.get(), self.eps)
     }
     fn params(&self) -> Vec<(String, Param)> {

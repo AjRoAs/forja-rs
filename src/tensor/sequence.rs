@@ -143,6 +143,10 @@ impl Tensor {
             .device()
             .0
             .attention(&self.0.buf, &k.0.buf, &v.0.buf, &a)?;
+        // The scores and the sums they weigh.
+        let seen = 2 * batch * kv_heads * tk * d;
+        let bytes = 8 * self.len() + k.dtype().bytes(seen);
+        crate::profile::work(4 * batch * heads * tq * tk * d, bytes);
         Some(Tensor::leaf(
             self.device(),
             buf,

@@ -48,6 +48,7 @@ impl<E: MatMulEngine> Backend for Offload<E> {
         Cpu.computes_64()
     }
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
+        let _span = crate::profile::host("matmul");
         if !self.0.accepts(&d) {
             return Cpu.matmul(a, b, d);
         }
@@ -60,13 +61,14 @@ impl<E: MatMulEngine> Backend for Offload<E> {
             );
             self.0
                 .product(a, b, MatMul { batch: 1, ..d }, c)
-                .unwrap_or_else(|e| panic!("{} failed on {d:?}: {e}", self.0.name()));
+                .unwrap_or_else(|e| crate::failure::fail(crate::Error::Device(format!("{} failed on {d:?}: {e}", self.0.name()))));
         }
         buf(out)
     }
     /// Weights in `BF16` go to the device as they are if its engine takes them. Others are widened
     /// for it, unless the product is too small to send.
     fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, mkn: [usize; 3]) -> Option<Buf> {
+        let _span = crate::profile::host("matmul_packed");
         let [m, k, n] = mkn;
         let d = MatMul {
             batch: 1,
@@ -86,8 +88,11 @@ impl<E: MatMulEngine> Backend for Offload<E> {
         let mut out = vec![0.0; m * n];
         self.0
             .product_bf16(a, &w[..n * k], d, &mut out)?
-            .unwrap_or_else(|e| panic!("{} failed on {d:?}: {e}", self.0.name()));
+            .unwrap_or_else(|e| crate::failure::fail(crate::Error::Device(format!("{} failed on {d:?}: {e}", self.0.name()))));
         Some(buf(out))
+    }
+    fn memory(&self) -> Option<crate::DeviceMemory> {
+        Cpu.memory()
     }
     fn upload(&self, words: Vec<u32>) -> Buf {
         Cpu.upload(words)

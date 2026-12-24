@@ -8,12 +8,17 @@ mod cuda_hip;
 mod half;
 mod layers;
 mod opencl;
+mod timing;
 
-pub use cuda_hip::{cuda, cuda_devices, hip, hip_devices};
-pub use opencl::{opencl, opencl_devices};
+pub use cuda_hip::{cuda, hip};
+pub(crate) use cuda_hip::{cuda_devices, hip_devices};
+pub use opencl::opencl;
+pub(crate) use opencl::opencl_devices;
+pub use timing::Stamp;
 
 use super::*;
-use crate::Result;
+use crate::Error;
+use crate::failure::{fail, lock};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -255,12 +260,34 @@ pub trait Driver: Send + Sync {
     fn group(&self) -> usize;
     /// Whether the GPU shares the memory of the host.
     fn slow_memory(&self) -> bool;
+    /// Bytes in total, and those free if the API tells.
+    fn memory(&self) -> Option<(u64, Option<u64>)>;
     fn alloc(&self, bytes: usize) -> Result<u64>;
     fn free(&self, mem: u64);
     fn write(&self, mem: u64, data: &[u8]) -> Result<()>;
     /// Waits for earlier work, then copies.
     fn read(&self, mem: u64, data: &mut [u8]) -> Result<()>;
     fn launch(&self, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()>;
+    /// The memory of the device, if [`Driver::alloc`] does not fail when there is no more.
+    fn capacity(&self) -> Option<u64> {
+        None
+    }
+    /// Waits for everything launched.
+    fn sync(&self) -> Result<()>;
+    /// Starts what is waiting in a queue of the program.
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Called with `true` before the first stamp and with `false` after the last one.
+    fn watch(&self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+    /// Notes the time on the device before the next launch of this thread, and with
+    /// [`Driver::close_stamp`] after it. Without `kernel` it is a copy, or a launch by a library.
+    fn open_stamp(&self, kernel: bool) -> Result<Stamp>;
+    fn close_stamp(&self, start: Stamp) -> Result<Stamp>;
+    /// Start and end of finished stamps, in seconds from any one moment. They cannot be used again.
+    fn times(&self, stamps: &[Stamp]) -> Result<Vec<(f64, f64)>>;
     /// Compiles or loads a kernel from outside forja and returns the number to launch it by, or
     /// `None` without a form this API runs.
     fn load(&self, k: &Kernel) -> Result<Option<usize>>;
@@ -286,9 +313,18 @@ struct Pool {
     used_bytes: usize,
     /// The largest `used_bytes` so far.
     peak_bytes: usize,
+    /// Bytes in use and idle that may not be exceeded.
+    limit: Option<u64>,
+    /// The same, for a driver that takes any allocation.
+    capacity: Option<u64>,
 }
 
 impl Pool {
+    /// Whether `size` more bytes in use would exceed the limit, with those idle or without them.
+    fn exceeds(&self, size: usize, idle: usize) -> bool {
+        let all = (self.used_bytes + idle + size) as u64;
+        [self.limit, self.capacity].iter().flatten().any(|&most| all > most)
+    }
     fn take(&mut self, size: usize) -> Option<u64> {
         let mem = self.idle.get_mut(&size)?.pop()?;
         self.idle_bytes -= size;
@@ -319,6 +355,7 @@ struct Memory {
     pool: Mutex<Pool>,
     /// Custom kernels loaded so far by name, `None` for those this API cannot run.
     custom: Mutex<HashMap<String, Option<usize>>>,
+    timing: Mutex<timing::Timing>,
 }
 
 struct NativeBuf {
@@ -329,7 +366,7 @@ struct NativeBuf {
 
 impl Drop for NativeBuf {
     fn drop(&mut self) {
-        let old = self.owner.pool.lock().unwrap().keep(self.size, self.mem);
+        let old = lock(&self.owner.pool).keep(self.size, self.mem);
         old.into_iter().for_each(|m| self.owner.driver.free(m));
     }
 }
@@ -367,29 +404,77 @@ fn view_params<const S: usize>(
 
 impl Native {
     pub fn new(driver: Box<dyn Driver>) -> Native {
+        let pool = Pool {
+            capacity: driver.capacity(),
+            ..Pool::default()
+        };
         Native(Arc::new(Memory {
             driver,
-            pool: Default::default(),
+            pool: Mutex::new(pool),
             custom: Default::default(),
+            timing: Default::default(),
         }))
     }
 
     fn check<T>(&self, what: &str, r: Result<T>) -> T {
-        r.unwrap_or_else(|e| panic!("{what} on {}: {e}", self.0.driver.name()))
+        r.unwrap_or_else(|e| {
+            let place = format!("{what} on {}", self.0.driver.name());
+            fail(match e {
+                Error::OutOfMemory(m) => {
+                    let used = lock(&self.0.pool).used_bytes >> 20;
+                    Error::OutOfMemory(format!("{place}: {m}; this program uses {used} MiB there"))
+                }
+                Error::Device(m) => Error::Device(format!("{place}: {m}")),
+                e => Error::Device(format!("{place}: {e}")),
+            })
+        })
+    }
+
+    /// Runs `f`, and once more without idle buffers if the memory ends. OpenCL gives a buffer its
+    /// memory when it is first used, so a launch may be what fails.
+    fn with_room<T>(&self, f: impl Fn() -> Result<T>) -> Result<T> {
+        match f() {
+            Err(Error::OutOfMemory(_)) => {
+                self.release()?;
+                f()
+            }
+            r => r,
+        }
+    }
+
+    /// Frees the idle buffers.
+    fn release(&self) -> Result<()> {
+        let idle = lock(&self.0.pool).clear();
+        self.0.driver.sync()?;
+        idle.into_iter().for_each(|m| self.0.driver.free(m));
+        Ok(())
     }
 
     fn alloc(&self, len: usize) -> NativeBuf {
         let size = size_class(len as u64 * 4) as usize;
         // The pool is unlocked before a failure panics: unwinding returns other buffers to it.
         let mem = {
-            let mut pool = self.0.pool.lock().unwrap();
+            let mut pool = lock(&self.0.pool);
             let mem = match pool.take(size) {
                 Some(mem) => Ok(mem),
-                None => self.0.driver.alloc(size).or_else(|_| {
-                    // Give idle buffers back before giving up.
-                    pool.clear().into_iter().for_each(|m| self.0.driver.free(m));
-                    self.0.driver.alloc(size)
-                }),
+                None => {
+                    let free = |pool: &mut Pool| {
+                        pool.clear().into_iter().for_each(|m| self.0.driver.free(m));
+                    };
+                    if pool.exceeds(size, pool.idle_bytes) {
+                        free(&mut pool);
+                    }
+                    if pool.exceeds(size, 0) {
+                        let what = if pool.limit.is_some() { "the limit of Device::limit_memory" } else { "the memory of the device" };
+                        Err(Error::OutOfMemory(format!("{size} bytes more are over {what}")))
+                    } else {
+                        self.0.driver.alloc(size).or_else(|_| {
+                            // Give idle buffers back before giving up.
+                            free(&mut pool);
+                            self.0.driver.alloc(size)
+                        })
+                    }
+                }
             };
             if mem.is_ok() {
                 pool.used(size);
@@ -408,7 +493,9 @@ impl Native {
         if !data.is_empty() {
             self.check(
                 "upload",
-                self.0.driver.write(buf.mem, bytemuck::cast_slice(data)),
+                self.with_room(|| {
+                    self.timed(false, || "upload".into(), || self.0.driver.write(buf.mem, bytemuck::cast_slice(data)))
+                }),
             );
         }
         buf
@@ -467,14 +554,25 @@ impl Native {
         if groups > 0 {
             self.check(
                 KERNELS.get(kernel).unwrap_or(&"custom kernel"),
-                self.0.driver.launch(kernel, mems, &p, groups),
+                self.with_room(|| {
+                    self.timed(true, || self.kernel_name(kernel), || self.0.driver.launch(kernel, mems, &p, groups))
+                }),
             );
         }
     }
 
+    fn kernel_name(&self, kernel: usize) -> std::borrow::Cow<'static, str> {
+        if let Some(&k) = KERNELS.get(kernel) {
+            return k.into();
+        }
+        let loaded = lock(&self.0.custom);
+        let found = loaded.iter().find(|(_, i)| **i == Some(kernel));
+        found.map_or("custom kernel".into(), |(name, _)| name.clone().into())
+    }
+
     /// The number to launch a kernel from outside `kernels.c` by, loaded the first time.
     fn kernel(&self, k: &Kernel) -> Option<usize> {
-        let mut loaded = self.0.custom.lock().unwrap();
+        let mut loaded = lock(&self.0.custom);
         if let Some(&i) = loaded.get(&k.name) {
             return i;
         }
@@ -510,18 +608,50 @@ impl Backend for Native {
     fn name(&self) -> String {
         self.0.driver.name()
     }
+    fn memory(&self) -> Option<crate::DeviceMemory> {
+        let (total, free) = self.0.driver.memory()?;
+        let pool = lock(&self.0.pool);
+        let (idle, used) = (pool.idle_bytes as u64, pool.used_bytes as u64);
+        // Idle buffers are given back when an allocation needs them.
+        let free = free.map_or(total.saturating_sub(used), |free| free + idle);
+        Some(crate::DeviceMemory { total, free })
+    }
+    fn shares_memory(&self) -> bool {
+        self.0.driver.slow_memory()
+    }
+    fn usage(&self) -> Option<crate::MemoryUsage> {
+        let pool = lock(&self.0.pool);
+        Some(crate::MemoryUsage {
+            used: pool.used_bytes as u64,
+            idle: pool.idle_bytes as u64,
+            peak: pool.peak_bytes as u64,
+            limit: pool.limit,
+        })
+    }
+    fn limit_memory(&self, bytes: Option<u64>) -> bool {
+        lock(&self.0.pool).limit = bytes;
+        true
+    }
+    fn release_memory(&self) -> Result<()> {
+        self.release()
+    }
+    fn flush(&self) -> Result<()> {
+        self.0.driver.flush()
+    }
+    fn sync(&self) -> Result<()> {
+        self.0.driver.sync()
+    }
+    fn clock(&self) -> Option<&dyn crate::profile::Clock> {
+        Some(self)
+    }
     fn upload(&self, words: Vec<u32>) -> Buf {
         Arc::new(self.host(&words))
     }
     fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
         let mut out = vec![0; words];
         if words > 0 {
-            self.check(
-                "download",
-                self.0
-                    .driver
-                    .read(raw(a), bytemuck::cast_slice_mut(&mut out)),
-            );
+            let to = bytemuck::cast_slice_mut(&mut out);
+            self.check("download", self.timed(false, || "download".into(), || self.0.driver.read(raw(a), to)));
         }
         out
     }

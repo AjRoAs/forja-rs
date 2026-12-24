@@ -392,10 +392,15 @@ impl Tensor {
         let buf = self.device().0.depthwise(&self.0.buf, &weight.0.buf, f, Pass::Forward)?;
         let r = kernel.len();
         let shape = [&[n, c][..], &f.windows()[3 - r..]].concat();
+        let results = shape.iter().product::<usize>();
+        // Each gradient takes as much as the convolution.
+        let work = [2 * results * (weight.len() / c), 4 * (self.len() + weight.len() + results)];
+        crate::profile::work(work[0], work[1]);
         Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
             let g = g.to_dtype(DType::F32);
             let pass = |t: &Tensor, p: Pass, like: &Tensor| {
                 let buf = g.device().0.depthwise(&g.0.buf, &t.0.buf, f, p);
+                crate::profile::work(work[0], work[1]);
                 Tensor::leaf(g.device(), buf.expect("depthwise gradient"), like.shape().to_vec(), false)
             };
             vec![
@@ -427,10 +432,15 @@ impl Tensor {
         };
         let buf = self.device().0.convolve(&self.0.buf, &weight.0.buf, f, [out, groups], Pass::Forward)?;
         let shape = [&[n, out][..], &f.windows()[3 - kernel.len()..]].concat();
+        let results = shape.iter().product::<usize>();
+        // Each gradient takes as much as the convolution.
+        let work = [2 * results * (weight.len() / out), 4 * (self.len() + weight.len() + results)];
+        crate::profile::work(work[0], work[1]);
         Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
             let g = g.to_dtype(DType::F32);
             let pass = |t: &Tensor, p: Pass, like: &Tensor| {
                 let buf = g.device().0.convolve(&g.0.buf, &t.0.buf, f, [out, groups], p)?;
+                crate::profile::work(work[0], work[1]);
                 Some(Tensor::leaf(g.device(), buf, like.shape().to_vec(), false))
             };
             // The gradient of the copied windows, `[groups, rows, channels]`, for a pass that the

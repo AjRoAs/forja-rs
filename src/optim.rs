@@ -96,6 +96,7 @@ impl Slots {
     }
 
     fn step(&mut self, rule: &dyn Rule, grads: &Grads) {
+        let _part = crate::profile::named("optimizer");
         no_grad(|| {
             for s in &mut self.params {
                 let p = s.param.get();

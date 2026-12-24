@@ -69,6 +69,9 @@ fn check(what: &str, status: c_int) -> Result<()> {
     if status == 0 {
         return Ok(());
     }
+    if status == 3 {
+        return Err(Error::OutOfMemory(format!("{what} found no memory to work in")));
+    }
     Err(Error::Device(format!("{what} returned error {status}")))
 }
 

@@ -4,17 +4,21 @@
 //! [`backend::Backend`] trait, so a model trains and runs unchanged on any device.
 //!
 //! Shape errors are programming errors and panic with both shapes in the message.
-//! Opening a device and reading files return [`Error`].
+//! Opening a device and reading files return [`Error`]. An operation that a GPU cannot do, for
+//! lack of memory above all, panics too, and [`attempt`] turns that into an [`Error`].
 
 pub mod backend;
 pub mod blocks;
 mod device;
 mod dtype;
+mod failure;
 pub mod graph;
+mod hardware;
 pub mod io;
 pub mod nn;
 pub mod optim;
 pub mod parallel;
+pub mod profile;
 mod quant;
 mod rng;
 mod setup;
@@ -22,8 +26,12 @@ mod tensor;
 
 pub use backend::cpu::set_cpu_cache;
 pub use blocks::{BlockFormat, BlockWeight};
-pub use device::{Device, DeviceInfo, DeviceKind, DeviceMemory, Status};
+pub use device::{Device, DeviceInfo, DeviceKind, DeviceMemory, MemoryUsage, Status};
 pub use dtype::DType;
+pub use failure::attempt;
+#[cfg(feature = "gpu")]
+pub use wgpu;
+pub use hardware::{Physical, Telemetry};
 pub use rng::Rng;
 pub use setup::Setup;
 pub use tensor::autocast::autocast;
@@ -37,6 +45,8 @@ pub use tensor::{
 #[derive(Debug)]
 pub enum Error {
     Device(String),
+    /// A device has no room for a buffer. See [`attempt`].
+    OutOfMemory(String),
     Io(std::io::Error),
     Format(String),
     /// A matrix without the property that an operation needs, such as an inverse.
@@ -47,6 +57,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Device(m) => write!(f, "device: {m}"),
+            Error::OutOfMemory(m) => write!(f, "out of memory: {m}"),
             Error::Io(e) => write!(f, "io: {e}"),
             Error::Format(m) => write!(f, "format: {m}"),
             Error::Numeric(m) => write!(f, "numeric: {m}"),

@@ -38,9 +38,28 @@ pub struct DeviceInfo {
     pub kind: DeviceKind,
     pub name: String,
     pub status: Status,
+    /// `0000:01:00.0`, for a card whose API tells. See [`Device::physical`].
+    pub pci: Option<String>,
+    /// The API or library that reaches it, with its version. Empty if unknown, as the next one.
+    pub driver: String,
+    /// What its kernels are compiled for: `gfx1150`, `compute 12.0`, `x86_64`.
+    pub architecture: String,
 }
 
-/// Memory of a GPU, in bytes.
+/// What this program holds in a device, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUsage {
+    /// In tensors, rounded up to the sizes that buffers come in.
+    pub used: u64,
+    /// In released buffers kept for the next tensors: see [`Device::release_memory`].
+    pub idle: u64,
+    /// The largest `used` so far.
+    pub peak: u64,
+    /// See [`Device::limit_memory`].
+    pub limit: Option<u64>,
+}
+
+/// Memory of a device, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceMemory {
     pub total: u64,
@@ -149,15 +168,37 @@ impl Device {
         Ok(device)
     }
 
-    /// Local memory of a `gpu:N` device, when its driver tells (Vulkan with
-    /// `VK_EXT_memory_budget`). Does not open the device.
+    /// The argument of [`Device::open`] that gives this device.
+    pub fn id(&self) -> String {
+        if *self == Device::cpu() {
+            return "cpu".into();
+        }
+        let open = opened();
+        let found = open.iter().find(|(_, d)| *d == self);
+        found.map(|(id, _)| id.clone()).unwrap_or_default()
+    }
+
+    /// The memory of the device now: that of the host for the CPU (on Linux) and the NPUs. `None`
+    /// if the driver does not tell, as Metal and DX12. See [`Device::memory`].
+    pub fn free_memory(&self) -> Option<DeviceMemory> {
+        self.0.memory().or_else(|| match self.id() {
+            id if id.starts_with("gpu:") => Device::memory(&id),
+            _ => None,
+        })
+    }
+
+    /// Memory of a device by its id, when its driver tells. For `gpu:N` it is the local memory, from
+    /// Vulkan with `VK_EXT_memory_budget`, and the device is not opened. Others are: only then do
+    /// they answer. OpenCL does not know what other programs use, except on AMD.
     pub fn memory(id: &str) -> Option<DeviceMemory> {
         #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
         if let Some(i) = id.strip_prefix("gpu:").and_then(|i| i.parse::<usize>().ok()) {
             return crate::backend::gpu::memory(adapters().get(i)?);
         }
-        let _ = id;
-        None
+        if id.starts_with("gpu:") {
+            return None;
+        }
+        Device::open(id).ok()?.0.memory()
     }
 
     /// [`Device::open`] for browsers, where opening the GPU takes a future. Once it is open,
@@ -187,6 +228,9 @@ impl Device {
             kind,
             name,
             status,
+            pci: None,
+            driver: String::new(),
+            architecture: String::new(),
         };
         #[allow(unused_mut)]
         let mut out = vec![info(
@@ -195,6 +239,7 @@ impl Device {
             Cpu.name(),
             Status::Tested,
         )];
+        out[0].architecture = std::env::consts::ARCH.into();
         #[cfg(feature = "gpu")]
         out.extend(adapters().iter().enumerate().map(|(i, a)| {
             let a = a.get_info();
@@ -210,12 +255,15 @@ impl Device {
             } else {
                 Status::Untested
             };
-            info(
-                format!("gpu:{i}"),
-                kind,
-                crate::backend::gpu::adapter_name(&a),
-                status,
-            )
+            let pci = crate::hardware::pci_address(&a.device_pci_bus_id);
+            let driver = format!("{:?} {} {}", a.backend, a.driver, a.driver_info);
+            DeviceInfo {
+                driver: driver.trim_end().into(),
+                #[cfg(feature = "native")]
+                architecture: pci.as_deref().and_then(crate::hardware::amd_architecture).unwrap_or_default(),
+                pci,
+                ..info(format!("gpu:{i}"), kind, crate::backend::gpu::adapter_name(&a), status)
+            }
         }));
         #[cfg(all(feature = "webgl", target_arch = "wasm32", not(target_feature = "atomics")))]
         if let Ok(d) = Device::open("webgl") {
@@ -231,12 +279,15 @@ impl Device {
                 ("hip", "HIP", native::hip_devices()),
                 ("opencl", "OpenCL", native::opencl_devices()),
             ];
-            for (id, api, names) in apis {
-                out.extend(names.into_iter().enumerate().map(|(i, name)| {
-                    info(
+            for (id, api, found) in apis {
+                out.extend(found.into_iter().enumerate().map(|(i, d)| DeviceInfo {
+                    pci: d.pci,
+                    driver: d.driver,
+                    architecture: d.architecture,
+                    ..info(
                         format!("{id}:{i}"),
                         DeviceKind::Gpu,
-                        format!("{name} ({api})"),
+                        format!("{} ({api})", d.name),
                         Status::Tested,
                     )
                 }));
@@ -319,6 +370,44 @@ impl Device {
 
     pub fn name(&self) -> String {
         self.0.name()
+    }
+
+    /// A device on a backend written outside forja, or on a `wgpu` device that the program opened:
+    /// see [`Gpu::from_wgpu`](crate::backend::gpu::Gpu::from_wgpu). [`Device::open`] does not know
+    /// it, so tensors have to share clones of this one.
+    pub fn external(backend: impl Backend + 'static) -> Device {
+        Device(Arc::new(backend))
+    }
+
+    /// Starts the operations that wait in a queue of the program. They start by themselves soon
+    /// enough, unless the program is about to do something else for a while.
+    pub fn flush(&self) -> Result<()> {
+        self.0.flush()
+    }
+
+    /// Waits until the device has done everything asked of it. Reading a tensor waits too; this is
+    /// for measuring times. Not for browsers.
+    pub fn sync(&self) -> Result<()> {
+        self.0.sync()
+    }
+
+    /// What this program holds in the device. `None` for the CPU and the NPUs, which use the memory
+    /// of the program.
+    pub fn memory_usage(&self) -> Option<MemoryUsage> {
+        self.0.usage()
+    }
+
+    /// Makes tensors fail with [`Error::OutOfMemory`], for [`attempt`](crate::attempt), before the
+    /// program holds more than `bytes` in the device. `None` is as much as fits. False for a device
+    /// without [`Device::memory_usage`].
+    pub fn limit_memory(&self, bytes: Option<u64>) -> bool {
+        self.0.limit_memory(bytes)
+    }
+
+    /// Gives released buffers back to the system, for other programs. They are kept to make the
+    /// next tensors fast, and given back anyway when an allocation fails.
+    pub fn release_memory(&self) -> Result<()> {
+        self.0.release_memory()
     }
 
     /// Whether operations compute in `dtype` itself. `F32` and `I32` everywhere, and `F64`, `I64`

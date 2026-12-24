@@ -32,7 +32,7 @@ rayon = "1.12"
 regex-lite = "0.1"
 safetensors = "0.8"
 # Already a dependency of safetensors; for the metadata of bitsandbytes weights.
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 wgpu = { version = "31", optional = true }
 
 # Browsers run one thread, so there the GPU handles can count as Send and Sync, as `Backend` needs.

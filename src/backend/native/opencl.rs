@@ -1,8 +1,11 @@
 //! OpenCL 1.2, for GPUs from any vendor.
 
+use super::cuda_hip::Found;
 use super::*;
-use crate::Error;
+use crate::backend::cache::Entry;
 use crate::backend::dynlib::{self, api};
+use crate::hardware::amd_architecture;
+use std::cell::Cell;
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -17,8 +20,11 @@ api!(Cl {
     context = "clCreateContext": unsafe extern "system" fn(*const isize, c_uint, *const Handle, Handle, Handle, *mut Status) -> Handle,
     queue = "clCreateCommandQueue": unsafe extern "system" fn(Handle, Handle, u64, *mut Status) -> Handle,
     program = "clCreateProgramWithSource": unsafe extern "system" fn(Handle, c_uint, *const *const c_char, *const usize, *mut Status) -> Handle,
+    binary = "clCreateProgramWithBinary": unsafe extern "system" fn(Handle, c_uint, *const Handle, *const usize, *const *const u8, *mut Status, *mut Status) -> Handle,
     build = "clBuildProgram": unsafe extern "system" fn(Handle, c_uint, *const Handle, *const c_char, Handle, Handle) -> Status,
     build_info = "clGetProgramBuildInfo": unsafe extern "system" fn(Handle, Handle, c_uint, usize, *mut c_void, *mut usize) -> Status,
+    program_info = "clGetProgramInfo": unsafe extern "system" fn(Handle, c_uint, usize, *mut c_void, *mut usize) -> Status,
+    release_program = "clReleaseProgram": unsafe extern "system" fn(Handle) -> Status,
     kernel = "clCreateKernel": unsafe extern "system" fn(Handle, *const c_char, *mut Status) -> Handle,
     set_arg = "clSetKernelArg": unsafe extern "system" fn(Handle, c_uint, usize, *const c_void) -> Status,
     run = "clEnqueueNDRangeKernel": unsafe extern "system" fn(Handle, Handle, c_uint, *const usize, *const usize, *const usize, c_uint, Handle, Handle) -> Status,
@@ -27,22 +33,46 @@ api!(Cl {
     read = "clEnqueueReadBuffer": unsafe extern "system" fn(Handle, Handle, c_uint, usize, usize, *mut c_void, c_uint, Handle, Handle) -> Status,
     write = "clEnqueueWriteBuffer": unsafe extern "system" fn(Handle, Handle, c_uint, usize, usize, *const c_void, c_uint, Handle, Handle) -> Status,
     flush = "clFlush": unsafe extern "system" fn(Handle) -> Status,
+    finish = "clFinish": unsafe extern "system" fn(Handle) -> Status,
+    event_time = "clGetEventProfilingInfo": unsafe extern "system" fn(Handle, c_uint, usize, *mut c_void, *mut usize) -> Status,
+    release_event = "clReleaseEvent": unsafe extern "system" fn(Handle) -> Status,
 });
 
 const TYPE_GPU: u64 = 1 << 2;
 const DEVICE_NAME: c_uint = 0x102B;
+const DEVICE_VERSION: c_uint = 0x102F;
+const DRIVER_VERSION: c_uint = 0x102D;
+/// `cl_khr_pci_bus_info`: domain, bus, device and function.
+const PCI_BUS_INFO: c_uint = 0x410F;
 const MAX_WORK_GROUP_SIZE: c_uint = 0x1004;
 const HOST_UNIFIED_MEMORY: c_uint = 0x1035;
+const GLOBAL_MEM_SIZE: c_uint = 0x101F;
+/// `cl_amd_device_attribute_query`: the KiB free, and those of the largest block.
+const GLOBAL_FREE_MEMORY_AMD: c_uint = 0x4039;
 const SINGLE_FP_CONFIG: c_uint = 0x101B;
 /// Bit of `SINGLE_FP_CONFIG`: division and square root can round as IEEE 754 asks.
 const EXACT_DIVISION: u64 = 1 << 7;
 const BUILD_LOG: c_uint = 0x1183;
+const BINARY_SIZES: c_uint = 0x1165;
+const BINARIES: c_uint = 0x1166;
+const QUEUE_PROFILING: u64 = 1 << 1;
+const COMMAND_START: c_uint = 0x1282;
+const COMMAND_END: c_uint = 0x1283;
 /// Queued launches between flushes, so the device starts before the next read.
 const FLUSH_EVERY: usize = 16;
+
+thread_local! {
+    /// Whether the next command of this thread should leave its event in the second one.
+    static WANTED: Cell<bool> = const { Cell::new(false) };
+    static EVENT: Cell<Handle> = const { Cell::new(std::ptr::null_mut()) };
+}
 
 fn check(what: &str, status: Status) -> Result<()> {
     if status == 0 {
         Ok(())
+    } else if [-4, -61].contains(&status) {
+        // An allocation that failed, now or when first used, or a buffer larger than any may be.
+        Err(Error::OutOfMemory(format!("{what} returned OpenCL error {status}")))
     } else {
         Err(Error::Device(format!(
             "{what} returned OpenCL error {status}"
@@ -91,13 +121,13 @@ fn gpus(cl: &Cl) -> Vec<Handle> {
     out
 }
 
-fn device_name(cl: &Cl, device: Handle) -> String {
-    let mut buf = [0u8; 256];
+fn device_text(cl: &Cl, device: Handle, what: c_uint) -> String {
+    let mut buf = [0u8; 1024];
     // SAFETY: a valid device and a buffer of the stated size.
     unsafe {
         (cl.device_info)(
             device,
-            DEVICE_NAME,
+            what,
             buf.len(),
             buf.as_mut_ptr().cast(),
             std::ptr::null_mut(),
@@ -107,14 +137,37 @@ fn device_name(cl: &Cl, device: Handle) -> String {
     String::from_utf8_lossy(&buf[..len]).trim().to_string()
 }
 
-/// Names of the OpenCL GPUs; empty without a runtime.
-pub fn opencl_devices() -> Vec<String> {
-    cl().map(|cl| gpus(cl).into_iter().map(|d| device_name(cl, d)).collect())
+fn device_pci(cl: &Cl, device: Handle) -> Option<String> {
+    let mut at = [0 as c_uint; 4];
+    let size = size_of_val(&at);
+    // SAFETY: as above.
+    let status = unsafe {
+        (cl.device_info)(device, PCI_BUS_INFO, size, at.as_mut_ptr().cast(), std::ptr::null_mut())
+    };
+    let [domain, bus, slot, function] = at;
+    (status == 0).then(|| format!("{domain:04x}:{bus:02x}:{slot:02x}.{function:x}"))
+}
+
+/// The OpenCL GPUs; none without a runtime.
+pub(crate) fn opencl_devices() -> Vec<Found> {
+    let found = |cl: &Cl, d: Handle| {
+        let pci = device_pci(cl, d);
+        Found {
+            name: device_text(cl, d, DEVICE_NAME),
+            architecture: pci.as_deref().and_then(amd_architecture).unwrap_or_default(),
+            pci,
+            driver: format!("{}, {}", device_text(cl, d, DEVICE_VERSION), device_text(cl, d, DRIVER_VERSION)),
+        }
+    };
+    cl().map(|cl| gpus(cl).into_iter().map(|d| found(cl, d)).collect())
         .unwrap_or_default()
 }
 
 /// Queue, kernels and launches since the last flush. `clSetKernelArg` is not thread safe.
 struct Queue {
+    /// The one that commands go to: [`OpenCl::plain`], or one that notes their times.
+    queue: Handle,
+    timed: Option<Handle>,
     kernels: Vec<Handle>,
     pending: usize,
 }
@@ -127,7 +180,7 @@ struct OpenCl {
     context: Handle,
     device: Handle,
     side: usize,
-    queue: Handle,
+    plain: Handle,
     state: Mutex<Queue>,
 }
 
@@ -177,10 +230,12 @@ pub fn opencl(index: usize) -> Result<Native> {
             check(k, status)?;
         }
         let state = Mutex::new(Queue {
+            queue,
+            timed: None,
             kernels,
             pending: 0,
         });
-        let name = device_name(cl, device);
+        let name = device_text(cl, device, DEVICE_NAME);
         Ok(Native::new(Box::new(OpenCl {
             cl,
             name,
@@ -189,20 +244,18 @@ pub fn opencl(index: usize) -> Result<Native> {
             context,
             device,
             side,
-            queue,
+            plain: queue,
             state,
         })))
     }
 }
 
-/// Compiles a program for one device.
+/// Compiles a program for one device, or takes it from the disk if it was compiled before.
 fn build(cl: &Cl, context: Handle, device: Handle, side: usize, source: &str) -> Result<Handle> {
     let null: Handle = std::ptr::null_mut();
     let mut status = 0;
     // SAFETY: valid handles; the source pointer and length describe one string.
     unsafe {
-        let program = (cl.program)(context, 1, &source.as_ptr().cast(), &source.len(), &mut status);
-        check("clCreateProgramWithSource", status)?;
         // By default a quotient may be 2.5 units off, which moves the ties of a quantization.
         let mut floats = 0u64;
         (cl.device_info)(
@@ -218,7 +271,23 @@ fn build(cl: &Cl, context: Handle, device: Handle, side: usize, source: &str) ->
             ""
         };
         let options = format!("-cl-std=CL1.2 -DGROUP={} -DSIDE={side}{exact}", side * side);
+        let [name, version, driver] =
+            [DEVICE_NAME, DEVICE_VERSION, DRIVER_VERSION].map(|w| device_text(cl, device, w));
+        let entry = Entry::new("opencl", &[&name, &version, &driver, &options, source]);
         let options = CString::new(options).unwrap();
+        if let Some(code) = entry.load() {
+            let mut loaded = 0;
+            let program =
+                (cl.binary)(context, 1, &device, &code.len(), &code.as_ptr(), &mut loaded, &mut status);
+            if status == 0 && loaded == 0 && (cl.build)(program, 1, &device, options.as_ptr(), null, null) == 0 {
+                return Ok(program);
+            }
+            if !program.is_null() {
+                (cl.release_program)(program);
+            }
+        }
+        let program = (cl.program)(context, 1, &source.as_ptr().cast(), &source.len(), &mut status);
+        check("clCreateProgramWithSource", status)?;
         if (cl.build)(program, 1, &device, options.as_ptr(), null, null) != 0 {
             let mut len = 0;
             (cl.build_info)(program, device, BUILD_LOG, 0, null, &mut len);
@@ -229,7 +298,40 @@ fn build(cl: &Cl, context: Handle, device: Handle, side: usize, source: &str) ->
                 String::from_utf8_lossy(&log)
             )));
         }
+        // The program has one device, so there is one size and one pointer.
+        let mut len = 0usize;
+        let size = size_of::<usize>();
+        if (cl.program_info)(program, BINARY_SIZES, size, (&raw mut len).cast(), null.cast()) == 0 && len > 0 {
+            let mut code = vec![0u8; len];
+            let mut to = code.as_mut_ptr();
+            let size = size_of::<*mut u8>();
+            if (cl.program_info)(program, BINARIES, size, (&raw mut to).cast(), null.cast()) == 0 {
+                entry.store(&code);
+            }
+        }
         Ok(program)
+    }
+}
+
+/// Where a command should leave its event, if somebody wants it.
+fn event_slot(event: &mut Handle) -> Handle {
+    if WANTED.get() { (event as *mut Handle).cast() } else { std::ptr::null_mut() }
+}
+
+impl OpenCl {
+    fn queue(&self) -> Handle {
+        lock(&self.state).queue
+    }
+
+    /// Keeps the event of a command for [`Driver::close_stamp`].
+    fn keep(&self, event: Handle) {
+        if !event.is_null() {
+            let old = EVENT.replace(event);
+            if !old.is_null() {
+                // SAFETY: an event of this thread that nobody took.
+                unsafe { (self.cl.release_event)(old) };
+            }
+        }
     }
 }
 
@@ -243,6 +345,28 @@ impl Driver for OpenCl {
     fn slow_memory(&self) -> bool {
         self.unified
     }
+    fn memory(&self) -> Option<(u64, Option<u64>)> {
+        let ask = |what: c_uint, out: &mut [u64]| {
+            // SAFETY: a live device and a buffer of the stated size.
+            let status = unsafe {
+                (self.cl.device_info)(
+                    self.device,
+                    what,
+                    size_of_val(out),
+                    out.as_mut_ptr().cast(),
+                    std::ptr::null_mut(),
+                )
+            };
+            status == 0
+        };
+        let (mut total, mut free) = ([0], [0; 2]);
+        if !ask(GLOBAL_MEM_SIZE, &mut total) {
+            return None;
+        }
+        // The standard has no way to ask for what is free.
+        let known = cfg!(target_pointer_width = "64") && ask(GLOBAL_FREE_MEMORY_AMD, &mut free);
+        Some((total[0], known.then_some(free[0] << 10)))
+    }
     fn load(&self, k: &Kernel) -> Result<Option<usize>> {
         let Some(c) = &k.c else { return Ok(None) };
         let program = build(self.cl, self.context, self.device, self.side, &custom_source(c))?;
@@ -251,7 +375,7 @@ impl Driver for OpenCl {
         // SAFETY: a program built above.
         let kernel = unsafe { (self.cl.kernel)(program, symbol.as_ptr(), &mut status) };
         check(&k.name, status)?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         state.kernels.push(kernel);
         Ok(Some(state.kernels.len() - 1))
     }
@@ -269,10 +393,11 @@ impl Driver for OpenCl {
     }
     fn write(&self, mem: u64, data: &[u8]) -> Result<()> {
         let null: Handle = std::ptr::null_mut();
+        let mut event = null;
         // SAFETY: a blocking copy within the buffer.
         check("clEnqueueWriteBuffer", unsafe {
             (self.cl.write)(
-                self.queue,
+                self.queue(),
                 mem as Handle,
                 1,
                 0,
@@ -280,16 +405,19 @@ impl Driver for OpenCl {
                 data.as_ptr().cast(),
                 0,
                 null,
-                null,
+                event_slot(&mut event),
             )
-        })
+        })?;
+        self.keep(event);
+        Ok(())
     }
     fn read(&self, mem: u64, data: &mut [u8]) -> Result<()> {
         let null: Handle = std::ptr::null_mut();
+        let mut event = null;
         // SAFETY: a blocking copy within the buffer.
         check("clEnqueueReadBuffer", unsafe {
             (self.cl.read)(
-                self.queue,
+                self.queue(),
                 mem as Handle,
                 1,
                 0,
@@ -297,14 +425,17 @@ impl Driver for OpenCl {
                 data.as_mut_ptr().cast(),
                 0,
                 null,
-                null,
+                event_slot(&mut event),
             )
-        })
+        })?;
+        self.keep(event);
+        Ok(())
     }
     fn launch(&self, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         let k = state.kernels[kernel];
         let null: Handle = std::ptr::null_mut();
+        let mut event = null;
         let global = groups * self.group;
         // SAFETY: argument sizes match the kernel; the runtime copies the values.
         unsafe {
@@ -326,7 +457,7 @@ impl Driver for OpenCl {
                 (self.cl.set_arg)(k, mems.len() as c_uint, size_of::<Params>(), params),
             )?;
             let status = (self.cl.run)(
-                self.queue,
+                state.queue,
                 k,
                 1,
                 null.cast(),
@@ -334,15 +465,77 @@ impl Driver for OpenCl {
                 &self.group,
                 0,
                 null,
-                null,
+                event_slot(&mut event),
             );
             check("clEnqueueNDRangeKernel", status)?;
+            self.keep(event);
             state.pending += 1;
             if state.pending >= FLUSH_EVERY {
                 state.pending = 0;
-                check("clFlush", (self.cl.flush)(self.queue))?;
+                check("clFlush", (self.cl.flush)(state.queue))?;
             }
         }
         Ok(())
+    }
+    /// A buffer gets its memory when a kernel first uses it.
+    fn capacity(&self) -> Option<u64> {
+        self.memory().map(|(total, _)| total)
+    }
+    fn sync(&self) -> Result<()> {
+        // SAFETY: a live queue.
+        check("clFinish", unsafe { (self.cl.finish)(self.queue()) })
+    }
+    fn flush(&self) -> Result<()> {
+        // SAFETY: as above.
+        check("clFlush", unsafe { (self.cl.flush)(self.queue()) })
+    }
+    /// Only a queue made for it notes times, and noting them costs something. Commands in the other
+    /// one have to finish first, since nothing orders two queues.
+    fn watch(&self, on: bool) -> Result<()> {
+        let mut state = lock(&self.state);
+        // SAFETY: live handles, and a status checked before the queue is used.
+        unsafe {
+            check("clFinish", (self.cl.finish)(state.queue))?;
+            if on && state.timed.is_none() {
+                let mut status = 0;
+                let queue = (self.cl.queue)(self.context, self.device, QUEUE_PROFILING, &mut status);
+                check("clCreateCommandQueue", status)?;
+                state.timed = Some(queue);
+            }
+        }
+        state.pending = 0;
+        state.queue = state.timed.filter(|_| on).unwrap_or(self.plain);
+        Ok(())
+    }
+    fn open_stamp(&self, _kernel: bool) -> Result<Stamp> {
+        WANTED.set(true);
+        Ok([0; 2])
+    }
+    fn close_stamp(&self, _: Stamp) -> Result<Stamp> {
+        WANTED.set(false);
+        Ok([EVENT.replace(std::ptr::null_mut()) as usize, 0])
+    }
+    fn times(&self, stamps: &[Stamp]) -> Result<Vec<(f64, f64)>> {
+        let one = |&[event, _]: &Stamp| {
+            let mut times = [0u64; 2];
+            for (what, to) in [COMMAND_START, COMMAND_END].into_iter().zip(&mut times) {
+                // SAFETY: the event of a finished command, and a result of the stated size.
+                check("clGetEventProfilingInfo", unsafe {
+                    let to = std::ptr::from_mut(to).cast();
+                    (self.cl.event_time)(event as Handle, what, size_of::<u64>(), to, std::ptr::null_mut())
+                })?;
+            }
+            // Subtracted as integers: the clock may count from years ago.
+            Ok(times)
+        };
+        let times: Result<Vec<[u64; 2]>> = stamps.iter().map(one).collect();
+        for &[event, _] in stamps {
+            // SAFETY: not used again.
+            unsafe { (self.cl.release_event)(event as Handle) };
+        }
+        let times = times?;
+        let origin = times.first().map_or(0, |t| t[0]);
+        let seconds = |t: u64| t.saturating_sub(origin) as f64 / 1e9;
+        Ok(times.into_iter().map(|[a, b]| (seconds(a), seconds(b))).collect())
     }
 }

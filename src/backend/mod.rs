@@ -11,10 +11,11 @@ pub mod coral;
 #[cfg(feature = "npu")]
 pub mod coreml;
 pub(crate) mod blocks;
+pub mod cache;
 pub mod cpu;
 mod cpu_packed;
 #[cfg(any(feature = "native", feature = "npu"))]
-mod dynlib;
+pub(crate) mod dynlib;
 pub(crate) mod elements;
 pub(crate) mod fft;
 #[cfg(feature = "gpu")]
@@ -36,14 +37,14 @@ pub mod webgl;
 #[cfg(all(feature = "npu", target_os = "linux", target_arch = "x86_64"))]
 pub mod xdna;
 
-use crate::DType;
+use crate::{DType, Result};
 use std::any::Any;
 use std::sync::Arc;
 
 pub type Buf = Arc<dyn Any + Send + Sync>;
 
 /// What [`Backend::download_async`] returns. It does not borrow the backend or the buffer.
-pub type Download = std::pin::Pin<Box<dyn Future<Output = Vec<u32>> + Send>>;
+pub type Download = std::pin::Pin<Box<dyn Future<Output = Result<Vec<u32>>> + Send>>;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Unary {
@@ -386,13 +387,48 @@ pub struct Rotary {
 
 pub trait Backend: Send + Sync {
     fn name(&self) -> String;
+    /// The memory of the device, if it can tell. `free` is what this process can still take.
+    fn memory(&self) -> Option<crate::DeviceMemory> {
+        None
+    }
+    /// Whether a device with buffers of its own takes them from the memory of the host, as
+    /// integrated GPUs do.
+    fn shares_memory(&self) -> bool {
+        false
+    }
+    /// What this program holds in the device, for a backend with buffers of its own.
+    fn usage(&self) -> Option<crate::MemoryUsage> {
+        None
+    }
+    /// Refuses to hold more than `bytes`, or as much as fits with `None`. False if the backend
+    /// cannot.
+    fn limit_memory(&self, _bytes: Option<u64>) -> bool {
+        false
+    }
+    /// Gives the memory of released buffers back to the system.
+    fn release_memory(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Starts the launches that are waiting in a queue of the program.
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Waits for everything launched.
+    fn sync(&self) -> Result<()> {
+        crate::attempt(|| drop(self.download(&self.upload(vec![0]), 1)))
+    }
+    /// What times the kernels of this device. `None` for those that compute in the host, whose
+    /// operations are timed there, and for those that cannot tell.
+    fn clock(&self) -> Option<&dyn crate::profile::Clock> {
+        None
+    }
     fn upload(&self, words: Vec<u32>) -> Buf;
     /// Waits for pending work and copies the first `words` words to the host.
     fn download(&self, a: &Buf, words: usize) -> Vec<u32>;
     /// The same without blocking, for browsers. The work is submitted by the call, not when the
     /// future is first polled. Elsewhere it blocks and returns a finished future.
     fn download_async(&self, a: &Buf, words: usize) -> Download {
-        Box::pin(std::future::ready(self.download(a, words)))
+        Box::pin(std::future::ready(crate::attempt(|| self.download(a, words))))
     }
     /// Several [`Backend::download`]s, with a single wait where the backend can.
     fn download_many(&self, parts: &[(&Buf, usize)]) -> Vec<Vec<u32>> {
@@ -714,6 +750,10 @@ pub(crate) fn widen_packed(ty: DType, m: usize, weights: usize, slow_memory: boo
 #[cfg(any(feature = "gpu", feature = "native"))]
 pub(crate) fn size_class(bytes: u64) -> u64 {
     let top = bytes.max(256).next_power_of_two();
+    // Most of the large ones are weights, which nobody reuses: rounding them more wastes memory.
+    if bytes > 64 << 20 {
+        return bytes.next_multiple_of(top / 16);
+    }
     let mid = top / 4 * 3;
     if bytes <= mid { mid } else { top }
 }

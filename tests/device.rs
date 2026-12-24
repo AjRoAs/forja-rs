@@ -1,0 +1,367 @@
+//! What a device tells and does besides computing: times, memory, failures and compiled kernels.
+#![cfg(not(target_arch = "wasm32"))]
+
+use forja::nn::{Linear, Module, ModuleExt, TransformerConfig, TransformerEncoder};
+use forja::profile::{self, Phase, Profile, Report};
+use forja::{Device, DeviceKind, Error, Rng, Status, Tensor, attempt};
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+/// Devices with their ids.
+fn devices() -> Vec<(String, Device)> {
+    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
+        Ok(only) => only.split(',').map(String::from).collect(),
+        Err(_) => {
+            let usable = Device::list()
+                .into_iter()
+                .filter(|d| d.status != Status::DetectedOnly);
+            usable.map(|d| d.id).collect()
+        }
+    };
+    let open = |id: String| {
+        let d = Device::open(&id).unwrap();
+        (id, d)
+    };
+    ids.into_iter().map(open).collect()
+}
+
+/// These tests change limits and look at counters of devices that all of them share.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 + 1e-6 * a.abs().max(b.abs())
+}
+
+/// The sums that a report promises.
+fn check_sums(r: &Report, id: &str) {
+    let kernels: f64 = r.kernels.iter().map(|k| k.seconds).sum();
+    let own: f64 = r.layers.iter().map(|l| l.own).sum();
+    assert!(
+        close(kernels, r.busy) && close(own, r.busy),
+        "{id}: {kernels} {own} {}",
+        r.busy
+    );
+    assert!(close(r.layers[0].seconds(), r.busy), "{id}");
+    // Two clocks: that of the device and that of the host.
+    assert!(
+        r.busy <= r.wall * 1.02 + 1e-4,
+        "{id}: busy {} of {}",
+        r.busy,
+        r.wall
+    );
+    assert!(r.busy > 0.0, "{id}: no kernel was timed");
+}
+
+#[test]
+fn a_transformer_adds_up_and_keeps_its_names() {
+    let _alone = alone();
+    let config = TransformerConfig::new(32, 4, 2, 64);
+    for (id, dev) in devices() {
+        let model = TransformerEncoder::new(&config, &mut Rng::new(0), &dev);
+        let x = Tensor::randn(&[2, 8, 32], &mut Rng::new(1), &dev);
+        let step = || {
+            let loss = model.forward(&x).square().mean();
+            let grads = loss.backward();
+            let first = model.params()[0].1.get();
+            (loss.item(), grads.get(&first).unwrap().to_vec())
+        };
+        let want = step();
+        let (got, r) = Profile::new(&dev).model(&model).run(step).unwrap();
+        assert_eq!(got, want, "{id}: a profile changed the result");
+        check_sums(&r, &id);
+        let mut paths = Vec::new();
+        // The feed-forward has no name of its own.
+        model.visit(&mut |path, _| paths.push(path.replace("..", ".")));
+        paths.retain(|p| p.ends_with("linear1"));
+        assert_eq!(paths.len(), 2, "{id}");
+        for path in paths {
+            let l = r
+                .layer(&path)
+                .unwrap_or_else(|| panic!("{id}: no layer {path} in\n{r}"));
+            assert_eq!((l.kind.as_str(), l.calls), ("Linear", 1), "{id}: {path}");
+            assert!(l.forward > 0.0 && l.backward > 0.0, "{id}: {path} in\n{r}");
+            assert_eq!(
+                l.flops,
+                3 * 2 * 16 * 32 * 64,
+                "{id}: a product and its two gradients"
+            );
+        }
+        // A saved report is the same report.
+        assert_eq!(Report::from_json(&r.to_json()).unwrap(), r, "{id}");
+        assert!(
+            r.compare(&r)
+                .lines()
+                .skip(1)
+                .all(|l| l.ends_with("1.00") || l.ends_with('-')),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn scopes_name_what_is_not_a_layer() {
+    let _alone = alone();
+    for (id, dev) in devices() {
+        let fc = Linear::new(16, 16, true, &mut Rng::new(0), &dev);
+        let x = Tensor::ones(&[4, 16], &dev);
+        // Outside a profile a mark does nothing.
+        profile::scope("before", || fc.forward(&x));
+        let ((), r) = Profile::new(&dev)
+            .run(|| {
+                for _ in 0..3 {
+                    profile::scope("part", || fc.forward(&fc.forward(&x)).to_vec());
+                }
+                x.exp().to_vec();
+            })
+            .unwrap();
+        check_sums(&r, &id);
+        let calls = |path: &str| r.layer(path).map(|l| l.calls);
+        assert_eq!(
+            (calls("part"), calls("part.Linear"), calls("before")),
+            (Some(3), Some(6), None),
+            "{id}\n{r}"
+        );
+        assert!(
+            r.layers[0].own > 0.0 && r.layer("part").unwrap().forward > 0.0,
+            "{id}\n{r}"
+        );
+        assert!(r.kernels.iter().all(|k| k.phase == Phase::Forward), "{id}");
+    }
+}
+
+#[test]
+fn a_device_without_room_gives_an_error() {
+    let _alone = alone();
+    for (id, dev) in devices() {
+        if dev.memory_usage().is_none() {
+            assert!(!dev.limit_memory(Some(1)), "{id}");
+            continue;
+        }
+        let x = Tensor::ones(&[1024], &dev);
+        // As many bytes as indices reach, 16 GiB, where the device has no more than that.
+        if dev.free_memory().is_some_and(|m| m.total <= 16 << 30) {
+            let huge = attempt(|| Tensor::ones(&[1], &dev).expand(&[(1 << 32) - 1024]));
+            assert!(
+                matches!(huge, Err(Error::OutOfMemory(_))),
+                "{id}: {:?}",
+                huge.err()
+            );
+            assert_eq!(x.sum().item(), 1024.0, "{id} after a failure");
+        }
+
+        dev.release_memory().unwrap();
+        let before = dev.memory_usage().unwrap();
+        assert_eq!(before.idle, 0, "{id}");
+        let limit = before.used + (8 << 20);
+        assert!(dev.limit_memory(Some(limit)));
+        let run = |mb: usize| attempt(|| Tensor::ones(&[mb << 18], &dev).exp().sum().item());
+        let small = run(1);
+        let large = run(64);
+        let again = run(1);
+        assert!(dev.limit_memory(None));
+        assert!(small.is_ok() && again.is_ok(), "{id}: {small:?} {again:?}");
+        assert!(
+            matches!(large, Err(Error::OutOfMemory(_))),
+            "{id}: {large:?}"
+        );
+        assert!(run(64).is_ok(), "{id} without the limit");
+        let after = dev.memory_usage().unwrap();
+        assert!(
+            after.peak >= after.used && after.peak >= 64 << 20,
+            "{id}: {after:?}"
+        );
+        assert_eq!(after.used, before.used, "{id}: a failure kept a buffer");
+        dev.release_memory().unwrap();
+        assert_eq!(dev.memory_usage().unwrap().idle, 0, "{id}");
+    }
+}
+
+#[test]
+fn shapes_that_do_not_match_still_panic() {
+    let dev = Device::cpu();
+    let (a, b) = (Tensor::ones(&[2], &dev), Tensor::ones(&[3], &dev));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| attempt(|| &a + &b)));
+    assert!(out.is_err());
+}
+
+#[test]
+fn reads_have_a_form_that_returns_an_error() {
+    let _alone = alone();
+    for (id, dev) in devices() {
+        let x = Tensor::from_vec(vec![1.0, 2.0], &[2], &dev);
+        assert_eq!(
+            pollster::block_on(x.try_to_vec_async()).unwrap(),
+            [1.0, 2.0],
+            "{id}"
+        );
+        dev.flush().unwrap();
+        dev.sync().unwrap();
+    }
+}
+
+#[test]
+fn one_card_is_listed_once() {
+    let all = Device::list();
+    let cards = Device::physical();
+    assert_eq!(
+        cards.iter().map(|c| c.devices.len()).sum::<usize>(),
+        all.len()
+    );
+    let mut seen: Vec<&String> = cards.iter().filter_map(|c| c.pci.as_ref()).collect();
+    let count = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), count, "a card twice");
+    let cpu = cards.iter().find(|c| c.devices[0].id == "cpu").unwrap();
+    assert!(cpu.devices.iter().all(|d| d.kind == DeviceKind::Cpu));
+    for d in all {
+        let t = Device::telemetry(&d.id);
+        assert!(
+            t.usage.is_none_or(|u| (0.0..=1.0).contains(&u)),
+            "{}: {t:?}",
+            d.id
+        );
+        assert!(
+            t.temperature.is_none_or(|c| (1.0..150.0).contains(&c)),
+            "{}: {t:?}",
+            d.id
+        );
+        assert!(
+            t.power.is_none_or(|w| (0.0..2000.0).contains(&w)),
+            "{}: {t:?}",
+            d.id
+        );
+    }
+}
+
+#[test]
+fn a_backend_from_outside_is_a_device() {
+    let dev = Device::external(forja::backend::cpu::Cpu);
+    assert_ne!(dev, Device::cpu());
+    assert_eq!(dev.id(), "");
+    let x = Tensor::ones(&[2, 2], &dev);
+    assert_eq!(x.matmul(&x).to_vec(), [2.0; 4]);
+}
+
+/// The program opens the GPU, forja computes on it, and a copy recorded by the program reads the
+/// result without passing through the host.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_program_shares_its_wgpu_device() {
+    use forja::backend::gpu::{Gpu, Options};
+    use forja::wgpu;
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::PRIMARY;
+    let instance = wgpu::Instance::new(desc);
+    for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY)) {
+        let info = adapter.get_info();
+        let desc = wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            required_features: adapter.features() & Gpu::FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+        let options = Options {
+            batch: 4,
+            idle_bytes: 0,
+            cache: false,
+        };
+        let dev = Device::external(Gpu::from_wgpu(
+            &info,
+            device.clone(),
+            queue.clone(),
+            options,
+        ));
+        let y = Tensor::from_vec((0..64).map(|i| i as f32).collect(), &[64], &dev).square();
+        assert!(Tensor::ones(&[1], &Device::cpu()).wgpu_buffer().is_none());
+        let from = y.wgpu_buffer().unwrap();
+        dev.flush().unwrap();
+        let to = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&from, 0, &to, 0, 256);
+        queue.submit([enc.finish()]);
+        to.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bytes = to.get_mapped_range(..).unwrap().to_vec();
+        let got: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect();
+        assert_eq!(got, y.to_vec(), "{}", info.name);
+        drop(y);
+        assert_eq!(dev.memory_usage().unwrap().idle, 0, "{}", info.name);
+    }
+}
+
+/// Not a test by itself: the program that the next one starts.
+#[test]
+fn child_of_the_cache_test() {
+    let Ok(id) = std::env::var("FORJA_CACHE_CHILD") else {
+        return;
+    };
+    let dev = Device::open(&id).unwrap();
+    let x = Tensor::ones(&[8, 8], &dev);
+    assert_eq!(x.matmul(&x).sum().item(), 512.0);
+    dev.sync().unwrap();
+}
+
+#[test]
+fn compiled_kernels_come_from_the_disk() {
+    let _alone = alone();
+    let dir = std::env::temp_dir().join(format!("forja-kernels-{}", std::process::id()));
+    let files = || {
+        let list = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        let mut all: Vec<_> = list.map(|e| e.path()).collect();
+        all.sort();
+        all
+    };
+    for (id, _) in devices() {
+        let api = id.split(':').next().unwrap().to_string();
+        if !["hip", "opencl", "gpu"].contains(&api.as_str()) {
+            continue;
+        }
+        let run = |cache: &str| {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["child_of_the_cache_test", "--exact", "--nocapture"])
+                .env("FORJA_CACHE_CHILD", &id)
+                .env("FORJA_CACHE_DIR", &dir)
+                .env("FORJA_CACHE", cache)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{id}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run("0");
+        assert!(files().is_empty(), "{id}: FORJA_CACHE=0 wrote");
+        run("1");
+        let made = files();
+        assert_eq!(made.len(), 1, "{id}: {made:?}");
+        let good = std::fs::read(&made[0]).unwrap();
+        run("1");
+        assert_eq!(files(), made, "{id}: a second program compiled again");
+        // One that is damaged is made again.
+        std::fs::write(&made[0], &good[..good.len() / 2]).unwrap();
+        run("1");
+        assert!(
+            std::fs::metadata(&made[0]).unwrap().len() as usize > good.len() / 2,
+            "{id}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // Nothing of the user's is this old.
+    forja::backend::cache::prune(Duration::from_secs(100 * 365 * 86400)).unwrap();
+}

@@ -163,6 +163,7 @@ fn weight_bias(weight: &Param, bias: &Option<Param>) -> Vec<(String, Param)> {
 
 impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let Some(lora) = &self.lora else {
             let y = x.matmul_t(&self.weight.get());
             return self.bias.as_ref().map_or(y.clone(), |b| &y + &b.get());
@@ -215,6 +216,7 @@ impl Conv2d {
 
 impl Module for Conv2d {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let w = adapted(&self.weight, self.lora.as_ref());
         let y = x.conv2d(&w, self.stride, self.padding);
         self.bias.as_ref().map_or(y.clone(), |b| {
@@ -259,6 +261,7 @@ impl LayerNorm {
 
 impl Module for LayerNorm {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         if x.dtype().is_float() && x.dtype() != x.float_lane() {
             // The squares of ordinary activations overflow in `F16`.
             return self.forward(&x.to_dtype(DType::F32)).to_dtype(x.dtype());
@@ -290,6 +293,7 @@ impl Embedding {
     }
     /// `[idx.len(), size]`.
     pub fn forward(&self, idx: &[u32]) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let w = self.weight.get();
         let Some(l) = &self.lora else {
             return w.select(idx);
@@ -300,6 +304,7 @@ impl Embedding {
     /// `[..idx.shape(), size]` for an integer tensor of any shape, which stays on the device: see
     /// [`Tensor::take_axis`].
     pub fn lookup(&self, idx: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let w = self.weight.get();
         let Some(l) = &self.lora else {
             return w.take_axis(0, idx);
@@ -320,6 +325,7 @@ impl Embedding {
 impl Module for Embedding {
     /// [`Embedding::lookup`].
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         self.lookup(x)
     }
     fn params(&self) -> Vec<(String, Param)> {
@@ -368,6 +374,7 @@ impl SelfAttention {
 
 impl Module for SelfAttention {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let &[b, t, size] = x.shape() else {
             panic!("expected [batch, time, size], got {:?}", x.shape())
         };
@@ -427,6 +434,7 @@ impl TransformerBlock {
 
 impl Module for TransformerBlock {
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let x = x + &self.attn.forward(&self.norm1.forward(x));
         &x + &self
             .fc2

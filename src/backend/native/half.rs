@@ -48,7 +48,13 @@ fn dense(mem: u64, rows: usize, cols: usize, flip: bool) -> Dense {
 
 impl Native {
     fn half_product(&self, blas: &Blas, ty: DType, [a, b, c]: [Dense; 3], sizes: [usize; 4]) {
-        self.check("half-precision product", blas.product(ty, a, b, c, sizes));
+        let launch = || {
+            // The library may wait for the GPU.
+            self.0.driver.flush()?;
+            blas.product(ty, a, b, c, sizes)
+        };
+        let done = self.with_room(|| self.timed(false, || "cublas product".into(), launch));
+        self.check("half-precision product", done);
     }
 
     pub(super) fn half_matmul(&self, a: &Buf, b: &Buf, ty: DType, d: MatMul) -> Option<Buf> {

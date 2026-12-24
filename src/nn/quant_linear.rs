@@ -61,6 +61,7 @@ pub struct QuantLinear {
 impl Module for QuantLinear {
     /// In `F32`, whatever the type of `x`.
     fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
         let y = self.weight.product(x);
         self.bias.as_ref().map_or(y.clone(), |b| &y + &b.get())
     }
