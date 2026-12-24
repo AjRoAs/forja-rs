@@ -14,7 +14,7 @@ impl Tensor {
         if tensors.iter().any(|t| t.device() != first.device()) {
             return tensors
                 .iter()
-                .map(|t| t.to_device(&Device::cpu()))
+                .map(|t| t.detach().to_device(&Device::cpu()))
                 .collect();
         }
         let parts: Vec<_> = tensors

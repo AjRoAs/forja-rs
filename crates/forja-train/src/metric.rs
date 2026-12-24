@@ -6,7 +6,9 @@
 
 use crate::observer::{BatchRow, Event, Observers, Position, Running};
 use crate::{Error, Info, Result, Row, Split};
-use forja::{DType, Device, Tensor, no_grad};
+use forja::process::Group;
+use forja::{DType, Device, Tensor, io, no_grad};
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -383,15 +385,17 @@ impl<Me: Metric, O: Adaptor<Me::Input>> Erased<O> for Adapted<Me, O> {
 
 /// A piece of a batch, measured: its context and the tensors of each metric.
 type Measured = (Context, Vec<Vec<Tensor>>);
+/// The batches measured but not read yet.
+type Pending = Vec<(Position, Vec<Measured>)>;
 
-/// The metrics of a split and the batches measured but not read yet.
 /// The metrics that follow one kind of output, for loops other than [`Training`](crate::Training):
 /// [`MetricSet::measure`] after each batch, [`MetricSet::poll`] to report them a few times per
 /// second, and at the end of a split [`MetricSet::flush`] and [`MetricSet::finish`].
 pub struct MetricSet<O> {
     metrics: Vec<(Arc<str>, Box<dyn Erased<O>>)>,
-    pending: Vec<(Position, Vec<Measured>)>,
+    pending: Pending,
     read: Instant,
+    group: Option<Arc<Group>>,
 }
 
 /// Reading makes the device and the program wait for each other, so it is done this often. Short
@@ -399,6 +403,8 @@ pub struct MetricSet<O> {
 const READ_EVERY: Duration = Duration::from_millis(250);
 /// Bounds what stays on the device when batches are very short.
 const MAX_PENDING: usize = 512;
+/// Among processes, which cannot agree by looking at the clock.
+const SHARED_PENDING: usize = 16;
 
 impl<O> Default for MetricSet<O> {
     fn default() -> MetricSet<O> {
@@ -412,7 +418,14 @@ impl<O> MetricSet<O> {
             metrics: Vec::new(),
             pending: Vec::new(),
             read: Instant::now(),
+            group: None,
         }
+    }
+
+    /// Follows the outputs of all the processes of `group`: each measures its own, and every one
+    /// has the same values. They have to call the same methods, after each batch.
+    pub fn processes(&mut self, group: &Arc<Group>) {
+        self.group = Some(group.clone());
     }
 
     pub fn add<Me: Metric>(&mut self, metric: Me)
@@ -466,7 +479,11 @@ impl<O> MetricSet<O> {
 
     /// Reads the pending batches if it is time to.
     pub fn poll(&mut self, observers: &mut Observers) -> Result<()> {
-        match self.read.elapsed() >= READ_EVERY || self.pending.len() >= MAX_PENDING {
+        let due = match self.group {
+            Some(_) => self.pending.len() >= SHARED_PENDING,
+            None => self.read.elapsed() >= READ_EVERY || self.pending.len() >= MAX_PENDING,
+        };
+        match due {
             true => self.flush(observers),
             false => Ok(()),
         }
@@ -479,7 +496,12 @@ impl<O> MetricSet<O> {
             return Ok(());
         };
         let last = last.clone();
-        let mut values = read(&pending).into_iter();
+        let values = read(&pending);
+        let (pending, values) = match &self.group {
+            Some(group) => exchange(group, pending, values)?,
+            None => (pending, values),
+        };
+        let mut values = values.into_iter();
         for (at, pieces) in &pending {
             let mut readings: Vec<Vec<Reading>> = vec![Vec::new(); self.metrics.len()];
             for (ctx, tensors) in pieces {
@@ -581,6 +603,67 @@ fn join(readings: &[Reading]) -> Option<Reading> {
         value,
         weight: mean.weight,
     })
+}
+
+/// The pieces of every process for each batch, in order, with their values.
+fn exchange(
+    group: &Group,
+    mut pending: Pending,
+    values: Vec<Tensor>,
+) -> Result<(Pending, Vec<Tensor>)> {
+    let (mut own, mut tensors) = (Vec::new(), BTreeMap::new());
+    let mut values = values.into_iter();
+    for (b, (_, pieces)) in pending.iter().enumerate() {
+        for (ctx, metrics) in pieces {
+            let Context { split, epoch, iteration, step, items, lr, seconds } = ctx;
+            let lr = lr.map_or("-".into(), |v| v.to_bits().to_string());
+            let counts: Vec<String> = metrics.iter().map(|m| m.len().to_string()).collect();
+            let seconds = seconds.to_bits();
+            let counts = counts.join(",");
+            own.push(format!("{b} {epoch} {iteration} {step} {items} {lr} {seconds} {counts} {split}"));
+            for t in values.by_ref().take(metrics.iter().map(Vec::len).sum()) {
+                tensors.insert(format!("{:08}", tensors.len()), t);
+            }
+        }
+    }
+    let lines = group.gather_bytes(own.join("\n").as_bytes())?;
+    let all = group.gather_bytes(&io::to_bytes(&tensors)?)?;
+    let mut pieces: Vec<Vec<(Measured, Vec<Tensor>)>> = pending.iter().map(|_| Vec::new()).collect();
+    for (bytes, lines) in all.iter().zip(&lines) {
+        let bad = || Error::Config("the processes of a group follow other metrics or batches".into());
+        let mut tensors = io::from_bytes(bytes, &Device::cpu())?.into_values();
+        for line in String::from_utf8_lossy(lines).lines() {
+            let fields: Vec<&str> = line.splitn(9, ' ').collect();
+            let number = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok()).ok_or_else(bad);
+            let ctx = Context {
+                split: fields.get(8).ok_or_else(bad)?.parse()?,
+                epoch: number(1)? as usize,
+                iteration: number(2)? as usize,
+                step: number(3)? as usize,
+                items: number(4)? as usize,
+                lr: (fields[5] != "-").then(|| number(5)).transpose()?.map(|v| f32::from_bits(v as u32)),
+                seconds: f64::from_bits(number(6)?),
+            };
+            let of = |count: &str| -> Option<Vec<Tensor>> {
+                (0..count.parse().ok()?).map(|_| tensors.next()).collect()
+            };
+            let metrics: Option<Vec<Vec<Tensor>>> =
+                fields[7].split(',').filter(|c| !c.is_empty()).map(of).collect();
+            let metrics = metrics.ok_or_else(bad)?;
+            let values = metrics.iter().flatten().cloned().collect();
+            let batch = pieces.get_mut(number(0)? as usize).ok_or_else(bad)?;
+            batch.push(((ctx, metrics), values));
+        }
+    }
+    let mut values = Vec::new();
+    for ((_, old), new) in pending.iter_mut().zip(pieces) {
+        old.clear();
+        for (measured, own) in new {
+            old.push(measured);
+            values.extend(own);
+        }
+    }
+    Ok((pending, values))
 }
 
 /// Every tensor on the CPU, in order.

@@ -180,6 +180,7 @@ impl<I: Send + 'static, O: Send + 'static> DataLoaderBuilder<I, O> {
             device: self.device,
             batcher: self.batcher,
             dataset,
+            own: (0..1, 1),
             position: Mutex::new((0, 0)),
         }
     }
@@ -197,6 +198,8 @@ pub struct DataLoader<I, O> {
     workers: usize,
     prefetch: usize,
     device: Device,
+    /// The range of each batch that this one reads, of so many parts.
+    own: (Range<usize>, usize),
     /// Epoch and next batch.
     position: Mutex<(u64, usize)>,
 }
@@ -334,11 +337,11 @@ impl<I: Send + 'static, O: Send + 'static> DataLoader<I, O> {
         for (w, share) in shares.into_iter().enumerate() {
             let (send, receive) = sync_channel(self.prefetch.div_ceil(n));
             let (dataset, batcher) = (self.dataset.clone(), self.batcher.clone());
-            let device = self.device.clone();
+            let (device, own) = (self.device.clone(), self.own.clone());
             let worker = move || {
                 for indices in share {
                     let batch = dataset
-                        .get_many(&indices)
+                        .get_many(own_items(&indices, &own))
                         .map(|items| batcher.batch(items, &device));
                     let failed = batch.is_err();
                     // The consumer is gone, or nothing sound can follow an error.
@@ -371,6 +374,7 @@ impl<I: Send + 'static, O: Send + 'static> DataLoader<I, O> {
             workers: self.workers,
             prefetch: self.prefetch,
             device: device.clone(),
+            own: self.own.clone(),
             position: Mutex::new((0, 0)),
         }
     }
@@ -385,15 +389,24 @@ impl<I: Send + 'static, O: Send + 'static> DataLoader<I, O> {
     /// of the items on `cuda`. With each piece comes its number of items; it is `None` if the batch
     /// has too few items for that device. The state of the two loaders is interchangeable.
     pub fn shard(&self, parts: &[(Device, usize)]) -> DataLoader<I, Shards<O>> {
-        let total: usize = parts.iter().map(|p| p.1).sum();
+        self.shard_among(parts, 0, parts.iter().map(|p| p.1).sum())
+    }
+
+    /// [`DataLoader::shard`] for one of several processes that share each batch, which only reads
+    /// its own items: `before` is the weight of the devices of the processes before this one, and
+    /// `total` that of all. The batches, their number and the state are the same in every process,
+    /// and [`Batches::progress`] counts whole batches.
+    pub fn shard_among(&self, parts: &[(Device, usize)], before: usize, total: usize) -> DataLoader<I, Shards<O>> {
+        let own: usize = parts.iter().map(|p| p.1).sum();
         assert!(total > 0, "a loader needs a device with some weight");
+        assert!(before + own <= total, "more weight than that of all the processes");
         let (parts, batcher) = (parts.to_vec(), self.batcher.clone());
         let cut = move |items: Vec<I>, _: &Device| {
             let (count, mut items) = (items.len(), items.into_iter());
             let (mut seen, mut start) = (0, 0);
             let pieces = parts.iter().map(|(device, weight)| {
                 seen += weight;
-                let end = count * seen / total;
+                let end = count * seen / own.max(1);
                 let own: Vec<I> = items.by_ref().take(end - start).collect();
                 start = end;
                 let n = own.len();
@@ -412,6 +425,7 @@ impl<I: Send + 'static, O: Send + 'static> DataLoader<I, O> {
             workers: self.workers,
             prefetch: self.prefetch,
             device: self.device.clone(),
+            own: (before..before + own, total),
             position: Mutex::new(self.position()),
         }
     }
@@ -460,6 +474,12 @@ enum Source<O> {
     Failed,
 }
 
+/// The items of a batch that one process reads.
+fn own_items<'a>(batch: &'a [usize], (own, total): &(Range<usize>, usize)) -> &'a [usize] {
+    let at = |weight: usize| batch.len() * weight / total;
+    &batch[at(own.start)..at(own.end)]
+}
+
 /// The batches left in an epoch; see [`DataLoader::iter`].
 pub struct Batches<'a, I, O> {
     loader: &'a DataLoader<I, O>,
@@ -486,7 +506,7 @@ impl<I: Send + 'static, O: Send + 'static> Iterator for Batches<'_, I, O> {
                 let loader = self.loader;
                 let batch = loader
                     .dataset
-                    .get_many(&indices)
+                    .get_many(own_items(&indices, &loader.own))
                     .map(|items| loader.batcher.batch(items, &loader.device));
                 (batch, indices.len())
             }

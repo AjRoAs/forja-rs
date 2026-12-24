@@ -83,6 +83,10 @@ wasm-bindgen-futures = "0.4"
 wasm-bindgen-test = "0.3"
 
 [[example]]
+name = "parallel"
+required-features = ["std"]
+
+[[example]]
 name = "coral"
 required-features = ["npu"]
 
@@ -133,6 +137,14 @@ required-features = ["std"]
 
 [[example]]
 name = "weights"
+required-features = ["std"]
+
+[[test]]
+name = "shard"
+required-features = ["std"]
+
+[[test]]
+name = "parallel"
 required-features = ["std"]
 
 [[test]]

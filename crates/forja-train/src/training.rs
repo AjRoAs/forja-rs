@@ -1,7 +1,7 @@
 //! The whole run.
 
 use crate::checkpoint::{Saver, Snapshot, partial_path, remove};
-use crate::evaluator::evaluate;
+use crate::evaluator::{agree, evaluate};
 use crate::metric::MetricSet;
 use crate::observer::{Observers, Plain};
 use crate::{
@@ -11,9 +11,11 @@ use crate::{
 };
 use forja::nn::{Module, ModuleExt};
 use forja::optim::Optimizer;
+use forja::process::Group;
 use forja::{Device, io};
 use forja_data::{DataLoader, LoaderState, Shards};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// A loader whose batches are already cut for the devices.
@@ -46,11 +48,12 @@ impl<I: Send + 'static, B: Send + 'static> Source<B> for DataLoader<I, Shards<B>
     }
 }
 
-/// Cuts a loader for the devices of a learner, which are not known until the run.
-type Cut<B> = Box<dyn Fn(&[(Device, usize)]) -> Box<dyn Source<B>>>;
+/// Cuts a loader for the devices of a learner, which are not known until the run, with the shares
+/// of the processes before this one and those of all.
+type Cut<B> = Box<dyn Fn(&[(Device, usize)], (usize, usize)) -> Box<dyn Source<B>>>;
 
 fn cut<I: Send + 'static, B: Send + 'static>(loader: DataLoader<I, B>) -> Cut<B> {
-    Box::new(move |parts| Box::new(loader.shard(parts)))
+    Box::new(move |parts, (before, total)| Box::new(loader.shard_among(parts, before, total)))
 }
 
 /// What shows a run by default: the panel, if it was compiled and there is a terminal, or lines.
@@ -124,6 +127,12 @@ struct Point {
     epoch: usize,
     iteration: usize,
 }
+
+const FIRST: Point = Point {
+    split: Split::Train,
+    epoch: 1,
+    iteration: 0,
+};
 
 const EPOCH: &str = "training.epoch";
 const SPLIT: &str = "training.split";
@@ -256,14 +265,24 @@ where
     /// far are whole.
     pub fn run<O: Optimizer>(mut self, learner: &mut Learner<M, O>) -> Result<Report> {
         self.check(learner)?;
-        if !self.quiet {
-            self.observers.0.push(display(&self.interrupter));
+        let group = learner.group().cloned();
+        if group.as_ref().is_some_and(|g| g.rank() > 0) {
+            // Process 0 shows and writes for all.
+            self.observers.0.clear();
+        } else {
+            if !self.quiet {
+                self.observers.0.push(display(&self.interrupter));
+            }
+            self.observers
+                .0
+                .push(Box::new(FileLogger::new(&self.directory)));
         }
-        self.observers
-            .0
-            .push(Box::new(FileLogger::new(&self.directory)));
-        let parts = learner.parts();
-        let (train, valid) = ((self.train)(&parts), (self.valid)(&parts));
+        if let Some(group) = &group {
+            self.train_metrics.processes(group);
+            self.valid_metrics.processes(group);
+        }
+        let (parts, among) = (learner.parts(), learner.among());
+        let (train, valid) = ((self.train)(&parts, among), (self.valid)(&parts, among));
         let mut run = Run {
             saver: Saver::new(&self.directory, self.interrupter.clone())?,
             saved: Vec::new(),
@@ -272,9 +291,13 @@ where
             train,
             valid,
             setup: self,
+            group: group.clone(),
+            from: None,
         };
         let result = run.go(learner);
         if let Err(e) = &result {
+            // The others would wait for this process.
+            group.inspect(|g| g.abandon());
             // The panel leaves the screen when it is dropped.
             let _ = run
                 .setup
@@ -320,6 +343,9 @@ where
     saved: Vec<usize>,
     /// Files to delete with the next checkpoint.
     old: Vec<PathBuf>,
+    group: Option<Arc<Group>>,
+    /// The checkpoint that it continues.
+    from: Option<PathBuf>,
 }
 
 impl<M, T, V> Run<M, T, V>
@@ -347,7 +373,7 @@ where
         // A run resumed after it stopped by a rule has nothing left to do.
         let mut stopped =
             match point.epoch > 1 && point.split == Split::Train && point.iteration == 0 {
-                true => self.rule(),
+                true => self.rule()?,
                 false => None,
             };
         while stopped.is_none() && point.epoch <= self.setup.epochs {
@@ -357,7 +383,7 @@ where
                 stopped = self.setup.interrupter.reason();
                 break;
             }
-            stopped = self.rule();
+            stopped = self.rule()?;
         }
         self.saver.wait()?;
         let seconds = began.elapsed().as_secs_f64();
@@ -383,8 +409,21 @@ where
         infos
     }
 
-    fn rule(&self) -> Option<String> {
-        self.setup.stop.iter().find_map(|r| r.stop(&self.history))
+    /// Why a rule stops the run here. All the processes do if one does, since a rule may look at
+    /// something else than the history.
+    fn rule(&self) -> Result<Option<String>> {
+        let own = self.setup.stop.iter().find_map(|r| r.stop(&self.history));
+        Ok(match &self.group {
+            Some(g) if g.any(own.is_some())? => {
+                own.or_else(|| Some("a rule of another process".into()))
+            }
+            _ => own,
+        })
+    }
+
+    /// Whether this process writes the files.
+    fn writes(&self) -> bool {
+        self.group.as_ref().is_none_or(|g| g.rank() == 0)
     }
 
     fn position(&self, point: &Point) -> Position {
@@ -419,6 +458,7 @@ where
             steps,
             &self.setup.interrupter,
             &mut self.setup.observers,
+            self.group.as_deref(),
         )?;
         let Some(rows) = rows else {
             // It is repeated whole, with the same data.
@@ -427,6 +467,11 @@ where
         };
         rows.into_iter().for_each(|r| self.history.push(r));
         learner.epoch_ended(point.epoch, &self.history);
+        if let Some(group) = &self.group {
+            // Devices of different kinds round their steps differently, and would drift apart.
+            group.sync(&learner.parallel().params())?;
+            learner.parallel().sync();
+        }
         *point = Point {
             split: Split::Train,
             epoch: point.epoch + 1,
@@ -465,9 +510,12 @@ where
                 continue;
             }
             point.iteration = at.iteration;
-            if self.setup.interrupter.should_stop() {
-                result = Ok(false);
-                break;
+            match agree(&self.setup.interrupter, self.group.as_deref()) {
+                Ok(false) => {}
+                stop => {
+                    result = stop.map(|_| false);
+                    break;
+                }
             }
             let every = self.setup.save_every;
             if every.is_some_and(|n| learner.steps().is_multiple_of(n)) {
@@ -531,8 +579,8 @@ where
         learner: &Learner<M, O>,
         point: &Point,
         train: &dyn Source<T>,
-    ) -> Snapshot {
-        let (tensors, mut meta) = learner.snapshot();
+    ) -> Result<Snapshot> {
+        let (tensors, mut meta) = learner.snapshot()?;
         let own = [
             (EPOCH, point.epoch.to_string()),
             (SPLIT, point.split.to_string()),
@@ -543,7 +591,7 @@ where
             (METRICS, self.setup.train_metrics.state()),
         ];
         meta.extend(own.map(|(k, v)| (k.to_string(), v)));
-        (tensors, meta)
+        Ok((tensors, meta))
     }
 
     /// Saves in the middle of an epoch.
@@ -560,7 +608,10 @@ where
         self.setup.train_metrics.flush(&mut self.setup.observers)?;
         let path = partial_path(&self.setup.directory);
         self.setup.observers.emit(&Event::Checkpoint(&path))?;
-        let snapshot = self.snapshot(learner, point, train);
+        let snapshot = self.snapshot(learner, point, train)?;
+        if !self.writes() {
+            return Ok(());
+        }
         let mut old = std::mem::take(&mut self.old);
         old.retain(|p| *p != path);
         self.saver.save(Some((path, snapshot)), old)
@@ -580,7 +631,11 @@ where
             return Ok(());
         };
         let (last, directory) = (point.epoch - 1, &self.setup.directory);
-        let wanted = keep.keep(last, last, &self.history);
+        let mut wanted = keep.keep(last, last, &self.history);
+        if let Some(group) = &self.group {
+            // The snapshot takes all of them.
+            wanted = group.any(wanted)?;
+        }
         let (kept, dropped): (Vec<usize>, Vec<usize>) =
             (self.saved.iter()).partition(|&&e| keep.keep(e, last, &self.history));
         let mut old = Vec::new();
@@ -593,7 +648,10 @@ where
             old.append(&mut self.old);
             old.retain(|p| *p != path);
             old.push(partial_path(directory));
-            new = Some((path, self.snapshot(learner, point, &*self.train)));
+            new = Some((path, self.snapshot(learner, point, &*self.train)?));
+        }
+        if !self.writes() {
+            return Ok(());
         }
         old.extend(dropped.into_iter().map(|e| checkpoint_path(directory, e)));
         self.saver.save(new, old)
@@ -601,6 +659,27 @@ where
 
     /// Prepares the folder and goes to where the run starts.
     fn begin<O: Optimizer>(&mut self, learner: &mut Learner<M, O>) -> Result<Point> {
+        let Some(group) = self.group.clone() else {
+            return self.begin_here(learner);
+        };
+        // Process 0 decides, and names the checkpoint that it has loaded.
+        if group.rank() == 0 {
+            let point = self.begin_here(learner)?;
+            let from = self.from.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy());
+            group.gather_bytes(from.as_deref().unwrap_or("").as_bytes())?;
+            return Ok(point);
+        }
+        let all = group.gather_bytes(&[])?;
+        match all[0].is_empty() {
+            true => Ok(FIRST),
+            false => {
+                let name = String::from_utf8_lossy(&all[0]).into_owned();
+                self.load(learner, &partial_path(&self.setup.directory).with_file_name(name))
+            }
+        }
+    }
+
+    fn begin_here<O: Optimizer>(&mut self, learner: &mut Learner<M, O>) -> Result<Point> {
         let directory = self.setup.directory.clone();
         let mut epochs = saved_epochs(&directory)?;
         let partial = partial_path(&directory);
@@ -648,13 +727,10 @@ where
             }
         };
         let Some(path) = from else {
-            return Ok(Point {
-                split: Split::Train,
-                epoch: 1,
-                iteration: 0,
-            });
+            return Ok(FIRST);
         };
         let point = self.load(learner, &path)?;
+        self.from = Some(path);
         // What comes after this point is of a run that will not go on.
         let (kept, abandoned) = epochs.into_iter().partition(|&e| e < point.epoch);
         self.saved = kept;

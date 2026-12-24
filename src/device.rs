@@ -1,5 +1,7 @@
 use std::prelude::v1::*;
-use crate::backend::{Backend, cpu::Cpu};
+#[cfg(feature = "std")]
+use crate::backend::shard::Shard;
+use crate::backend::{Backend, Buf, cpu::Cpu};
 #[cfg(feature = "std")]
 use crate::backend::fusion::{self, Fusion};
 use crate::{DType, Error, Result};
@@ -392,6 +394,46 @@ impl Device {
 
     pub fn name(&self) -> String {
         self.0.name()
+    }
+
+    /// A copy of the first `words` of a buffer of another device.
+    pub(crate) fn receive(&self, from: &Device, buf: &Buf, words: usize) -> Buf {
+        #[cfg(feature = "std")]
+        if let Some(group) = Shard::of(self) {
+            return group.replicate(from, buf, words);
+        }
+        #[cfg(feature = "std")]
+        if let Some(group) = Shard::of(from) {
+            let (member, buf) = group.whole_near(self, buf);
+            return if member == *self { buf } else { self.receive(&member, &buf, words) };
+        }
+        #[cfg(feature = "native")]
+        if let (Some(to), Some(other)) = (self.native(), from.native())
+            && let Some(copy) = to.copy_from(other, &from.settled(buf), words)
+        {
+            return copy;
+        }
+        self.0.upload(from.0.download(buf, words))
+    }
+
+    /// The buffer of the backend inside, for who goes around the device.
+    #[cfg(any(feature = "gpu", feature = "native"))]
+    pub(crate) fn settled(&self, buf: &Buf) -> Buf {
+        self.0.fuser().map_or_else(|| buf.clone(), |f| f.force(buf))
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn native(&self) -> Option<&crate::backend::native::Native> {
+        self.0.as_any()?.downcast_ref()
+    }
+
+    /// Whether tensors go between the two without passing through the memory of the program.
+    pub fn is_peer(&self, other: &Device) -> bool {
+        #[cfg(feature = "native")]
+        if let (Some(a), Some(b)) = (self.native(), other.native()) {
+            return a.is_peer(b);
+        }
+        self == other
     }
 
     /// A device on a backend written outside forja, or on a `wgpu` device that the program opened:

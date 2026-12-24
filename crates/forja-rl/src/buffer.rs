@@ -59,7 +59,7 @@ impl Batchable for usize {
 impl Batchable for Tensor {
     type Batch = Tensor;
     fn batch(items: &[&Self], device: &Device) -> Tensor {
-        let moved: Vec<Tensor> = items.iter().map(|t| t.to_device(device)).collect();
+        let moved: Vec<Tensor> = items.iter().map(|t| t.detach().to_device(device)).collect();
         Tensor::stack(&moved.iter().collect::<Vec<_>>(), 0)
     }
 }

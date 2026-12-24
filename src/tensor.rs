@@ -242,7 +242,17 @@ impl Tensor {
         parents: &[&Tensor],
         backward: impl Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
     ) -> Tensor {
-        let device = parents[0].device();
+        Tensor::op_on(parents[0].device(), buf, shape, dtype, parents, backward)
+    }
+
+    fn op_on(
+        device: &Device,
+        buf: Buf,
+        shape: Vec<usize>,
+        dtype: DType,
+        parents: &[&Tensor],
+        backward: impl Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
+    ) -> Tensor {
         if NO_GRAD.get() || !dtype.is_float() || parents.iter().all(|p| !p.0.requires_grad) {
             return Tensor::typed_leaf(device, buf, shape, dtype, false);
         }
@@ -348,6 +358,15 @@ impl Tensor {
     pub(crate) fn buffer(&self) -> &Buf {
         &self.0.buf
     }
+    /// Without `std` no device is made of several: see `shard.rs`.
+    #[cfg(not(feature = "std"))]
+    pub(crate) fn split_as(&self, _: &Tensor) -> Tensor {
+        self.detach()
+    }
+    /// A tensor around a buffer of `device`.
+    pub(crate) fn of_buffer(device: &Device, buf: Buf, shape: &[usize], dtype: DType) -> Tensor {
+        Tensor::typed_leaf(device, buf, shape.to_vec(), dtype, false)
+    }
     /// The same tensor in another buffer.
     pub(crate) fn with_buffer(&self, buf: Buf) -> Tensor {
         Tensor::typed_leaf(self.device(), buf, self.shape().to_vec(), self.dtype(), false)
@@ -396,10 +415,7 @@ impl Tensor {
     /// work is submitted: its buffer goes to another tensor afterwards. Do not write to it.
     #[cfg(feature = "gpu")]
     pub fn wgpu_buffer(&self) -> Option<wgpu::Buffer> {
-        let buf = match self.device().0.fuser() {
-            Some(f) => f.force(&self.0.buf),
-            None => self.0.buf.clone(),
-        };
+        let buf = self.device().settled(&self.0.buf);
         crate::backend::gpu::Gpu::buffer(&buf).cloned()
     }
     /// [`Tensor::to_vec`] for browsers, where a program cannot wait for the GPU. The call submits
@@ -433,7 +449,7 @@ impl Tensor {
             }
         }
     }
-    /// [`Tensor::to_device`] for browsers, as [`Tensor::to_vec_async`]. Moves a tensor to the CPU
+    /// [`Tensor::to_device`] for browsers, as [`Tensor::to_vec_async`], without gradient. Moves a tensor to the CPU
     /// for what only runs there: `to_bytes`, quantizing, and operations that read values.
     pub fn to_device_async(&self, device: &Device) -> impl Future<Output = Tensor> + Send + use<> {
         let words = (self.device() != device).then(|| self.words_async());
@@ -502,14 +518,22 @@ impl Tensor {
         assert_eq!(self.len(), 1, "item_f64() on shape {:?}", self.shape());
         self.to_vec_f64()[0]
     }
-    /// Copies to another device. The result is detached.
+    /// Copies to another device: straight from card to card between two of CUDA or two of HIP, and
+    /// through the host otherwise. Gradients cross back, so the layers of a model may be on several
+    /// devices.
     pub fn to_device(&self, device: &Device) -> Tensor {
         if self.device() == device {
-            self.detach()
-        } else {
-            let buf = device.0.upload(self.words());
-            Tensor::typed_leaf(device, buf, self.0.shape.clone(), self.dtype(), false)
+            return if NO_GRAD.get() { self.detach() } else { self.clone() };
         }
+        let words = self.dtype().words(self.len());
+        self.moved(device.receive(self.device(), &self.0.buf, words), device)
+    }
+    /// The same values in a buffer of `device`, with the history of this tensor.
+    pub(crate) fn moved(&self, buf: Buf, device: &Device) -> Tensor {
+        let (shape, dtype) = (self.0.shape.clone(), self.dtype());
+        Tensor::op_on(device, buf, shape, dtype, &[self], |x, _, g| {
+            vec![Some(g.to_device(x[0].device()))]
+        })
     }
 
     // ---- types ----
@@ -732,17 +756,25 @@ impl Tensor {
     /// gradients of `(self * grad).sum()`.
     pub fn backward_with(&self, grad: &Tensor) -> Grads {
         assert_eq!(grad.shape(), self.shape(), "backward_with: gradient shape");
+        Tensor::backward_all(&[(self, grad)])
+    }
+
+    /// [`Tensor::backward_with`] from several outputs at once, given with their gradients: for a
+    /// part of a network whose results go to another one. Outputs without history add nothing.
+    pub fn backward_all(outputs: &[(&Tensor, &Tensor)]) -> Grads {
         let mut leaves = HashMap::new();
-        if !self.0.requires_grad {
-            return Grads(leaves);
-        }
         no_grad(|| {
             // Ids grow with creation, so the largest pending id has no unvisited consumers.
-            let mut pending = BTreeMap::new();
-            pending.insert(
-                self.0.id,
-                (self.clone(), grad.detach().to_dtype(self.dtype())),
-            );
+            let mut pending: BTreeMap<u64, (Tensor, Tensor)> = BTreeMap::new();
+            for (y, grad) in outputs.iter().filter(|(y, _)| y.0.requires_grad) {
+                assert_eq!(grad.shape(), y.shape(), "backward_all: gradient shape");
+                let grad = grad.to_device(y.device()).to_dtype(y.dtype());
+                let sum = match pending.remove(&y.0.id) {
+                    Some((_, old)) => &old + &grad,
+                    None => grad,
+                };
+                pending.insert(y.0.id, (Tensor::clone(y), sum));
+            }
             while let Some((id, (t, grad))) = pending.pop_last() {
                 let Some(backward) = &t.0.backward else {
                     leaves.insert(id, grad);

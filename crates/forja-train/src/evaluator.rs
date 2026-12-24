@@ -10,12 +10,27 @@ use crate::{
 };
 use forja::nn::{Module, ModuleExt};
 use forja::parallel::DataParallel;
+use forja::process::Group;
 use forja::{Device, no_grad};
 use forja_data::{DataLoader, Shards};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// Whether to stop: all the processes do if one was asked to.
+pub(crate) fn agree(interrupter: &Interrupter, group: Option<&Group>) -> Result<bool> {
+    let own = interrupter.should_stop();
+    let Some(group) = group else {
+        return Ok(own);
+    };
+    let any = group.any(own)?;
+    if any && !own {
+        interrupter.stop("another process of the group stopped");
+    }
+    Ok(any)
+}
+
 /// Runs a split without training. `None` if it was interrupted.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate<M, B>(
     model: &mut DataParallel<M>,
     data: &dyn Source<B>,
@@ -24,6 +39,7 @@ pub(crate) fn evaluate<M, B>(
     step: usize,
     interrupter: &Interrupter,
     observers: &mut Observers,
+    group: Option<&Group>,
 ) -> Result<Option<Vec<crate::Row>>>
 where
     M: Step<B> + Sync,
@@ -34,7 +50,7 @@ where
     let began = Instant::now();
     observers.emit(&Event::SplitStart(&at))?;
     for batch in data.epoch() {
-        if interrupter.should_stop() {
+        if agree(interrupter, group)? {
             metrics.flush(observers)?;
             metrics.reset();
             return Ok(None);
@@ -189,6 +205,7 @@ impl<O: Send + 'static> Evaluator<O> {
                 0,
                 &self.interrupter,
                 &mut self.observers,
+                None,
             )?;
             let Some(rows) = rows else { break };
             rows.into_iter().for_each(|r| history.push(r));

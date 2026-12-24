@@ -3,6 +3,7 @@
 //! The three share one kernel source and this file; a [`Driver`] only allocates, copies and
 //! launches. Drivers run commands in submission order, so released buffers can be reused at once.
 
+mod ccl;
 mod cublas;
 mod cuda_hip;
 mod fused;
@@ -15,6 +16,7 @@ pub use cuda_hip::{cuda, hip};
 pub(crate) use cuda_hip::{cuda_devices, hip_devices};
 pub use opencl::opencl;
 pub(crate) use opencl::opencl_devices;
+pub(crate) use ccl::{Comm, Exchange, exchange_all};
 pub use timing::Stamp;
 
 use super::*;
@@ -298,10 +300,35 @@ pub trait Driver: Send + Sync {
     /// Compiles or loads a kernel that is not in [`KERNELS`] and returns the number to launch it by,
     /// or `None` without a form this API runs.
     fn load(&self, k: &Kernel) -> Result<Option<usize>>;
+    /// What another card of the same API needs to copy from this one.
+    fn peer(&self) -> Option<Peer> {
+        None
+    }
+    /// Copies from the memory of another card, after what was launched on both. False if this API
+    /// cannot.
+    fn copy_from(&self, _mem: u64, _from: &dyn Driver, _source: u64, _bytes: usize) -> Result<bool> {
+        Ok(false)
+    }
+    /// The vendor's library of collective operations, with the card current on this thread, if the
+    /// machine has one.
+    fn ccl(&self) -> Option<&'static ccl::Library> {
+        None
+    }
+    /// A stream of its own, which takes turns with the default one.
+    fn stream(&self) -> Result<usize> {
+        Err(Error::Device("this API has no streams".into()))
+    }
     /// The library for products in half precision, if the machine has one.
     fn blas(&self) -> Option<&cublas::Blas> {
         None
     }
+}
+
+/// A card as another one of its API names it: by its context in CUDA, by its number in HIP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Peer {
+    api: &'static str,
+    handle: usize,
 }
 
 /// A custom kernel with the macros of `kernels.c` before it.
@@ -438,6 +465,24 @@ impl Native {
                 e => Error::Device(format!("{place}: {e}")),
             })
         })
+    }
+
+    pub(crate) fn is_peer(&self, other: &Native) -> bool {
+        let peers = self.0.driver.peer().zip(other.0.driver.peer());
+        peers.is_some_and(|(a, b)| a.api == b.api)
+    }
+
+    /// A copy of a buffer of another card, without passing through the memory of the program.
+    /// `None` if the two cannot.
+    pub(crate) fn copy_from(&self, from: &Native, a: &Buf, words: usize) -> Option<Buf> {
+        if words == 0 || !self.is_peer(from) {
+            return None;
+        }
+        let out = self.alloc(words);
+        let copy = || self.0.driver.copy_from(out.mem, &*from.0.driver, raw(a), 4 * words);
+        // A pair that the driver refuses goes through the host.
+        let done = self.timed(false, || "copy between cards".into(), copy).unwrap_or(false);
+        done.then(|| Arc::new(out) as Buf)
     }
 
     /// Runs `f`, and once more without idle buffers if the memory ends. OpenCL gives a buffer its
@@ -617,6 +662,9 @@ impl Native {
 impl Backend for Native {
     fn name(&self) -> String {
         self.0.driver.name()
+    }
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
     }
     fn memory(&self) -> Option<crate::DeviceMemory> {
         let (total, free) = self.0.driver.memory()?;

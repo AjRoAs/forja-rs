@@ -26,7 +26,7 @@ impl Grads {
         no_grad(|| {
             for (id, g) in &other.0 {
                 let sum = match self.0.get(id) {
-                    Some(old) => old + g,
+                    Some(old) => old + &g.to_device(old.device()),
                     None => g.clone(),
                 };
                 self.0.insert(*id, sum);
@@ -40,6 +40,11 @@ impl Grads {
                 *g = &*g * factor;
             }
         })
+    }
+    /// Every gradient on `device`. Optimizers take them from any, so this only serves to free the
+    /// memory of one.
+    pub fn to_device(&self, device: &Device) -> Grads {
+        self.map(|g| g.to_device(device))
     }
     /// Every gradient through `f`.
     pub(crate) fn map(&self, f: impl Fn(&Tensor) -> Tensor) -> Grads {

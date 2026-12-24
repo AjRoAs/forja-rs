@@ -492,3 +492,56 @@ fn data_parallel_matches_one_device() {
         }
     }
 }
+
+/// Each device takes the step of its parameters and keeps their state.
+#[cfg(feature = "std")]
+#[test]
+fn a_spread_optimizer_gives_the_same_weights() {
+    for dev in devices() {
+        struct Net {
+            up: Linear,
+            down: Linear,
+        }
+        impl Module for Net {
+            fn forward(&self, x: &Tensor) -> Tensor {
+                self.down.forward(&self.up.forward(x).tanh())
+            }
+            forja::submodules!(up, down);
+        }
+        let on = [dev.clone(), Device::cpu()];
+        let make = |d: &Device| {
+            let mut rng = Rng::new(3);
+            Net {
+                up: Linear::new(4, 8, true, &mut rng, d),
+                down: Linear::new(8, 2, true, &mut rng, d),
+            }
+        };
+        let (first, spread) = (DataParallel::new(&on, make), DataParallel::new(&on, make).spread());
+        let owned = spread.params();
+        let weight = |p: &(String, Param)| p.1.get().device().clone();
+        // 32 values in one device, and 16 + 8 + 2 in the other.
+        assert_eq!(owned.iter().map(weight).collect::<Vec<_>>(), [&on[0], &on[1], &on[1], &on[1]].map(Device::clone));
+        let mut optimizers = [&first, &spread].map(|m| AdamW::new(m.params(), 0.05, 0.01));
+        for step in 0..5 {
+            for (model, optimizer) in [&first, &spread].into_iter().zip(&mut optimizers) {
+                let (_, mut grads) = model.backward(|i, m, d| {
+                    let x = Tensor::randn(&[3 + i, 4], &mut Rng::new(10 * step + i as u64), d);
+                    (m.forward(&x).square().mean(), 3 + i)
+                });
+                forja::optim::clip_grad_norm(&model.params(), &mut grads, 0.5);
+                optimizer.step(&grads);
+                model.sync();
+            }
+        }
+        for (name, t) in optimizers[1].state().iter().filter(|(k, _)| !k.ends_with("step")) {
+            let param = owned.iter().find(|(n, _)| name.starts_with(&format!("{n}."))).unwrap();
+            assert_eq!(t.device(), param.1.get().device(), "{name}");
+        }
+        for m in first.models().chain(spread.models()) {
+            for ((name, p), (_, q)) in m.params().iter().zip(first.params()) {
+                let error = p.get().to_vec().iter().zip(q.get().to_vec()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(error < 2e-5, "{name} on {}: {error}", dev.name());
+            }
+        }
+    }
+}

@@ -102,16 +102,17 @@ impl Slots {
             for s in &mut self.params {
                 let p = s.param.get();
                 let Some(g) = grads.get(&p) else { continue };
-                let lane = p.float_lane();
-                let g = g.to_dtype(lane);
+                let (lane, device) = (p.float_lane(), p.device());
+                // On its device, and split as it is: then everything below is too.
+                let g = g.to_device(device).split_as(&p).to_dtype(lane);
                 let w = match &s.master {
-                    Some(m) => m.clone(),
+                    Some(m) => m.to_device(device),
                     None => p.to_dtype(lane),
                 };
                 let fresh = s.bufs.len() != rule.buffers(p.shape()).len();
                 let bufs: Vec<Tensor> = match fresh {
                     true => Vec::new(),
-                    false => s.bufs.iter().map(|b| b.to_dtype(lane)).collect(),
+                    false => s.bufs.iter().map(|b| b.to_device(device).to_dtype(lane)).collect(),
                 };
                 s.step += 1;
                 let (w, bufs) = rule.update(&w, &g, s.step, &bufs);
@@ -178,7 +179,8 @@ impl Slots {
                 return err(format!("{name}: optimizer state incomplete"));
             }
             let device = p.device();
-            let mut bufs: Vec<Tensor> = bufs.iter().map(|t| t.to_device(device)).collect();
+            let here = |t: &&Tensor| t.to_device(device).split_as(&p.to_dtype(t.dtype()));
+            let mut bufs: Vec<Tensor> = bufs.iter().map(here).collect();
             let master = master.then(|| bufs.pop().unwrap().to_dtype(lane));
             let kept = self.state_dtype.unwrap_or(lane);
             let bufs = bufs.iter().map(|t| t.to_dtype(kept)).collect();

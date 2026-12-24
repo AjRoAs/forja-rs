@@ -26,6 +26,8 @@ pub mod backend;
 pub mod blocks;
 #[cfg(feature = "std")]
 pub mod calibrate;
+#[cfg(feature = "std")]
+pub mod collective;
 mod device;
 mod dtype;
 mod failure;
@@ -45,11 +47,15 @@ pub mod profile;
 pub mod profile;
 #[cfg(feature = "std")]
 pub mod placement;
+#[cfg(feature = "std")]
+pub mod process;
 mod quant;
 mod rng;
 pub mod scheme;
 #[cfg(feature = "std")]
 mod setup;
+#[cfg(feature = "std")]
+pub mod shard;
 mod tensor;
 
 pub use backend::cpu::set_cpu_cache;
@@ -67,6 +73,8 @@ pub use rng::Rng;
 pub use scheme::{Calibration, Granularity, QuantParams, QuantRange, QuantScheme, Quantized};
 #[cfg(feature = "std")]
 pub use setup::Setup;
+#[cfg(feature = "std")]
+pub use shard::Sharding;
 pub use tensor::autocast::autocast;
 pub use tensor::{custom, loss};
 pub use tensor::{

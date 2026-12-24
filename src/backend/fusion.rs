@@ -551,6 +551,9 @@ impl Backend for Fuser {
     fn fuser(&self) -> Option<&Fuser> {
         Some(self)
     }
+    fn as_any(&self) -> Option<&dyn Any> {
+        self.inner.as_any()
+    }
     fn upload(&self, words: Vec<u32>) -> Buf {
         self.inner.upload(words)
     }

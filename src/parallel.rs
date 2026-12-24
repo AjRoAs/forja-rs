@@ -1,17 +1,22 @@
-//! Several devices at once: a pipeline of networks with [`stage`], and training with data
-//! parallelism. To cut one network into parts, see [`crate::placement`].
+//! Several devices at once: a run of networks with [`stage`], one network cut by layers with
+//! [`Pipeline`], and training with data parallelism. To split the tensors of a layer, see
+//! [`crate::shard`], and for several processes [`crate::process`].
 //!
 //! # Data parallelism
 //!
 //! Each device holds a full copy of the model and works on its own share of the batch, in a
-//! thread of its own. The gradients are averaged on the first device, where the optimizer steps,
-//! and [`DataParallel::sync`] copies the new weights to the others. Devices may be of different
-//! kinds (a CUDA card and a Vulkan one, say): the exchange goes through the host.
+//! thread of its own. The gradients are averaged on the first device, where the optimizer steps (or
+//! on all, with [`DataParallel::spread`]), and [`DataParallel::sync`] copies the new weights to the
+//! others. Devices may be of different kinds (a CUDA card and a Vulkan one, say): the exchange then
+//! goes through the host, and straight from card to card between two of CUDA or two of HIP.
 
 use crate::nn::{Module, Param};
 use crate::tensor::inherit_modes;
-use crate::{Device, Grads, Tensor, no_grad};
+use crate::{Device, Grads, Tensor, collective, no_grad};
 use std::thread::Scope;
+
+mod pipeline;
+pub use pipeline::{Order, Pass, Pipeline};
 
 /// One step of a pipeline: runs `f` over `input` in a thread of its own and hands on the results in
 /// order. While the next step works on an item, this one gets the following item ready, so the
@@ -59,6 +64,8 @@ pub fn stage<'s, T: 's, U: Send + 's>(
 
 pub struct DataParallel<M> {
     replicas: Vec<Replica<M>>,
+    /// The copy whose value of each parameter the optimizer changes. Empty for the first of all.
+    owners: Vec<usize>,
 }
 
 struct Replica<M> {
@@ -78,6 +85,7 @@ impl<M: Module> From<M> for DataParallel<M> {
                 model,
                 params,
             }],
+            owners: Vec::new(),
         }
     }
 }
@@ -99,12 +107,36 @@ impl<M: Module + Sync> DataParallel<M> {
                 }
             })
             .collect();
-        let dp = DataParallel { replicas };
+        let dp = DataParallel { replicas, owners: Vec::new() };
         dp.sync();
         dp
     }
 
-    /// The copy on the first device: give its parameters to the optimizer, save and evaluate it.
+    /// Shares out the parameters, so that each device takes the optimizer step of some, about as
+    /// many bytes each, and keeps their state: on the first one alone, the state of Adam takes
+    /// twice the memory of the weights. The results are the same. Make the optimizer afterwards,
+    /// from [`DataParallel::params`].
+    pub fn spread(mut self) -> DataParallel<M> {
+        let params = &self.replicas[0].params;
+        let size = |i: usize| params[i].1.get().len();
+        let mut order: Vec<usize> = (0..params.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(size(i)));
+        let mut loads = vec![0; self.replicas.len()];
+        let mut owners = vec![0; params.len()];
+        for i in order {
+            let least = (0..loads.len()).min_by_key(|&r| loads[r]).unwrap();
+            owners[i] = least;
+            loads[least] += size(i);
+        }
+        self.owners = owners;
+        self
+    }
+
+    fn owner(&self, param: usize) -> usize {
+        self.owners.get(param).copied().unwrap_or(0)
+    }
+
+    /// The copy on the first device, to save and evaluate it.
     pub fn model(&self) -> &M {
         &self.replicas[0].model
     }
@@ -126,22 +158,29 @@ impl<M: Module + Sync> DataParallel<M> {
         }
     }
 
+    /// The parameters for the optimizer: those of the first copy, or after
+    /// [`DataParallel::spread`] each from the copy that owns it.
     pub fn params(&self) -> Vec<(String, Param)> {
-        self.replicas[0].params.clone()
+        let own = |i: usize| self.replicas[self.owner(i)].params[i].clone();
+        (0..self.replicas[0].params.len()).map(own).collect()
     }
 
     pub fn devices(&self) -> Vec<Device> {
         self.replicas.iter().map(|r| r.device.clone()).collect()
     }
 
-    /// Copies the parameters of the first copy to the others. Call it after every optimizer step,
-    /// and after loading weights. Buffers kept as parameters, such as the running statistics of
-    /// `BatchNorm`, are copied too: the first device's win.
+    /// Copies [`DataParallel::params`] to the other copies. Call it after every optimizer step, and
+    /// after loading weights. Buffers kept as parameters, such as the running statistics of
+    /// `BatchNorm`, are copied too: those of one device win.
     pub fn sync(&self) {
-        let (first, rest) = self.replicas.split_first().unwrap();
-        for r in rest {
-            for ((_, from), (_, to)) in first.params.iter().zip(&r.params) {
-                to.set(&from.get().to_device(&r.device));
+        for (i, (_, from)) in self.params().iter().enumerate() {
+            let owner = self.owner(i);
+            let others = self.replicas.iter().enumerate().filter(|(r, _)| *r != owner);
+            let others: Vec<&Replica<M>> = others.map(|(_, r)| r).collect();
+            let devices: Vec<Device> = others.iter().map(|r| r.device.clone()).collect();
+            let copies = no_grad(|| collective::broadcast(&from.get(), &devices));
+            for (r, copy) in others.iter().zip(&copies) {
+                r.params[i].1.set(copy);
             }
         }
     }
@@ -171,14 +210,14 @@ impl<M: Module + Sync> DataParallel<M> {
 
     /// The gradients of [`DataParallel::params`] from those that the copies got, given as `(copy,
     /// gradients of a mean over samples, number of samples)`: their mean weighted by the numbers,
-    /// on the first device. Copies may be missing. Panics if there are no samples.
+    /// each on the device of its parameter. Copies may be missing. Panics if there are no samples.
     pub fn reduce(&self, parts: &[(usize, Grads, usize)]) -> Grads {
         let total: usize = parts.iter().map(|p| p.2).sum();
         assert!(total > 0, "DataParallel: empty batch");
-        let device = &self.replicas[0].device;
         let mut out = Grads::new();
         no_grad(|| {
-            for (i, (_, p)) in self.replicas[0].params.iter().enumerate() {
+            for (i, (_, p)) in self.params().iter().enumerate() {
+                let device = &self.replicas[self.owner(i)].device;
                 let own = parts.iter().filter_map(|(r, grads, n)| {
                     let g = grads.get(&self.replicas[*r].params[i].1.get())?;
                     Some(share(g.to_device(device), *n, total))

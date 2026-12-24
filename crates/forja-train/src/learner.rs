@@ -1,16 +1,17 @@
 //! One step of training: everything between a batch and the new weights.
 
-use crate::{Adaptor, Error, History, LossInput, Result, Split};
+use crate::{Adaptor, Error, History, LossInput, Result, Snapshot, Split};
 use forja::nn::{Module, ModuleExt, Param};
 use forja::optim::{Optimizer, Plateau, Schedule, clip_grad_norm_unread};
 use forja::parallel::DataParallel;
-use forja::{Device, Grads, Tensor, io};
+use forja::process::Group;
+use forja::{Device, Grads, io};
 use forja_data::Shards;
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// What a model does with a batch. To train, `Output` must give the loss through
 /// `Adaptor<LossInput>`, as [`ClassificationOutput`](crate::ClassificationOutput) and the other
@@ -108,6 +109,17 @@ pub struct Learner<M, O> {
     steps: usize,
     /// The mean gradient of the batches since the last update, over how many samples, and batches.
     pending: Option<(Grads, usize, usize)>,
+    processes: Option<Processes>,
+}
+
+/// The other processes that train the same model.
+pub(crate) struct Processes {
+    pub group: Arc<Group>,
+    /// The copies of the model in the processes before this one, and the shares that they take.
+    copies: usize,
+    before: usize,
+    /// The shares of all.
+    total: usize,
 }
 
 const STEP: &str = "learner.step";
@@ -133,7 +145,44 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
             accumulate: 1,
             steps: 0,
             pending: None,
+            processes: None,
         }
+    }
+
+    /// Trains with the other processes of `group`, each with its share of every batch: the
+    /// gradients, and so the weights, are those of all. The model starts with the weights of
+    /// process 0. Call it after [`Learner::shares`], which here compare with those of every
+    /// process, and in all of them, with the same settings and the same loaders.
+    ///
+    /// [`Training`](crate::Training) then shares out the data, joins the metrics and writes from
+    /// process 0 alone; the folder of the run must be one that all can read. Build the model with
+    /// another seed in each process if it has dropout, or they all drop the same.
+    pub fn processes(mut self, group: impl Into<Arc<Group>>) -> Result<Self> {
+        let group = group.into();
+        let own: usize = self.shares.iter().sum();
+        let own = [self.shares.len() as u64, own as u64];
+        let all = group.gather_bytes(&own.map(u64::to_le_bytes).concat())?;
+        let sum = |to: usize, i: usize| -> usize {
+            let number = |b: &Vec<u8>| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap());
+            all[..to].iter().map(number).sum::<u64>() as usize
+        };
+        let (copies, before) = (sum(group.rank(), 0), sum(group.rank(), 1));
+        let total = sum(all.len(), 1);
+        group.sync(&self.params)?;
+        self.model.sync();
+        self.processes = Some(Processes { group, copies, before, total });
+        Ok(self)
+    }
+
+    /// The group of [`Learner::processes`].
+    pub fn group(&self) -> Option<&Arc<Group>> {
+        self.processes.as_ref().map(|p| &p.group)
+    }
+
+    /// The shares of the processes before this one, and those of all.
+    pub(crate) fn among(&self) -> (usize, usize) {
+        let own = self.shares.iter().sum();
+        self.processes.as_ref().map_or((0, own), |p| (p.before, p.total))
     }
 
     /// The rate of each step, from the one that the optimizer had when the learner was made.
@@ -212,6 +261,11 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
         self.steps
     }
 
+    /// The number of the first copy of the model here, among those of all the processes.
+    fn first_copy(&self) -> usize {
+        self.processes.as_ref().map_or(0, |p| p.copies)
+    }
+
     /// The devices and their shares, for [`DataLoader::shard`](forja_data::DataLoader::shard).
     pub fn parts(&self) -> Vec<(Device, usize)> {
         let devices = self.model.devices().into_iter();
@@ -242,18 +296,21 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
             }
         }
         let count: usize = parts.iter().map(|p| p.2).sum();
-        if count == 0 {
+        if count == 0 && self.processes.is_none() {
             return Err(Error::Config("a batch whose loss is over 0 samples".into()));
         }
-        let mut grads = self.model.reduce(&parts);
+        let mut grads = match count {
+            0 => Grads::new(),
+            _ => self.model.reduce(&parts),
+        };
         self.pending = Some(match self.pending.take() {
             None => (grads, count, 1),
             Some((mut old, n, batches)) => {
-                let total = n + count;
+                let total = (n + count).max(1);
                 old.scale(n as f32 / total as f32);
                 grads.scale(count as f32 / total as f32);
                 old.add(&grads);
-                (old, total, batches + 1)
+                (old, n + count, batches + 1)
             }
         });
         Ok(outputs)
@@ -269,9 +326,12 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
 
     /// Takes the optimizer step with what has accumulated, at the end of an epoch.
     pub fn finish_update(&mut self) -> Result<bool> {
-        let Some((mut grads, ..)) = self.pending.take() else {
+        let Some((mut grads, count, _)) = self.pending.take() else {
             return Ok(false);
         };
+        if let Some(p) = &self.processes {
+            p.group.reduce(&self.params, &mut grads, count)?;
+        }
         let step = catch_unwind(AssertUnwindSafe(|| {
             for edit in &mut self.edits {
                 edit(&self.params, &mut grads);
@@ -332,8 +392,8 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
 
     /// The tensors and the metadata of a checkpoint, as they are now: training can go on while
     /// [`io::save_with_metadata`] writes them. Batches that have accumulated without a step are
-    /// not part of it.
-    pub fn snapshot(&self) -> (BTreeMap<String, Tensor>, BTreeMap<String, String>) {
+    /// not part of it. With [`Learner::processes`], all of them have to call it, and get the same.
+    pub fn snapshot(&self) -> Result<Snapshot> {
         let mut meta = BTreeMap::from([(STEP.to_string(), self.steps.to_string())]);
         if let Some((plateau, ..)) = &self.plateau {
             meta.insert(PLATEAU.into(), plateau.state());
@@ -342,17 +402,35 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
             let states = model.rng_states();
             if !states.is_empty() {
                 let lines = states.iter().map(|(path, s)| format!("{s:x} {path}\n"));
-                meta.insert(format!("{RNG}.{i}"), lines.collect());
+                meta.insert(format!("{RNG}.{}", self.first_copy() + i), lines.collect());
             }
         }
-        (io::checkpoint_tensors(&self.params, &self.optimizer), meta)
+        if let Some(p) = &self.processes {
+            let own = meta.iter().filter(|(k, _)| k.starts_with(RNG));
+            let entry = |(k, v): (&String, &String)| format!("{k}\n{}\n{v}", v.lines().count());
+            let own: String = own.map(entry).collect();
+            for text in p.group.gather_bytes(own.as_bytes())? {
+                let text = String::from_utf8_lossy(&text).into_owned();
+                let mut lines = text.lines();
+                while let (Some(key), Some(count)) = (lines.next(), lines.next()) {
+                    let count = count.parse().expect("written above");
+                    let value = lines.by_ref().take(count).map(|l| format!("{l}\n")).collect();
+                    meta.insert(key.into(), value);
+                }
+            }
+        }
+        Ok((io::checkpoint_tensors(&self.params, &self.optimizer), meta))
     }
 
     /// Saves the weights, the optimizer, the step, the plateau and the generators of dropout, with
     /// `meta` for whatever else the loop needs. The file also loads with
-    /// [`io::load_params`], which takes the weights alone.
+    /// [`io::load_params`], which takes the weights alone. With [`Learner::processes`], all of them
+    /// have to call it, and process 0 writes.
     pub fn save(&self, path: impl AsRef<Path>, meta: &BTreeMap<String, String>) -> Result<()> {
-        let (tensors, mut own) = self.snapshot();
+        let (tensors, mut own) = self.snapshot()?;
+        if self.group().is_some_and(|g| g.rank() > 0) {
+            return Ok(());
+        }
         own.extend(meta.iter().map(|(k, v)| (k.clone(), v.clone())));
         Ok(io::save_with_metadata(path, &tensors, &own)?)
     }
@@ -378,7 +456,7 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
         };
         let mut generators = Vec::new();
         for i in 0..self.shares.len() {
-            let Some(lines) = meta.get(&format!("{RNG}.{i}")) else {
+            let Some(lines) = meta.get(&format!("{RNG}.{}", self.first_copy() + i)) else {
                 break;
             };
             let states: Option<Vec<(String, u64)>> = lines

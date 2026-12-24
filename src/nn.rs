@@ -155,15 +155,19 @@ impl Param {
         }
         self.change(|cur| {
             assert_eq!(cur.shape(), t.shape(), "parameter shape changed");
-            t.detach().to_dtype(cur.dtype())
+            t.detach().to_dtype(cur.dtype()).split_as(cur)
         });
     }
     /// Changes the value and takes its type.
     pub(crate) fn replace(&self, t: &Tensor) {
         self.change(|cur| {
             assert_eq!(cur.shape(), t.shape(), "parameter shape changed");
-            t.detach()
+            t.split_as(cur)
         });
+    }
+    /// [`Param::replace`] that also takes how the new value is [split](crate::shard).
+    pub(crate) fn replace_whole(&self, t: &Tensor) {
+        self.change(|_| t.detach());
     }
     /// Holds a computed value with its history, for [`Reparameterized`].
     pub(crate) fn assign(&self, t: Tensor) {

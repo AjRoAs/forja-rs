@@ -1,9 +1,13 @@
-//! Running one model on several devices: which one holds each block, and the copies between them.
+//! One model on several devices: which one holds each block, and the copies between them.
 //!
 //! A model that is a run of equal blocks, as a transformer, is cut between blocks: only the state
 //! that goes from one block to the next crosses from a device to another. [`Setup::place`] decides
 //! the cuts from the user's `--device`, and [`Weights`] then reads each tensor to its device. For
 //! models made of different networks, see [`Setup::part`] and [`crate::parallel::stage`].
+//!
+//! To train it, count its memory with [`Blocks::training`] and move the state between runs of blocks
+//! with [`Tensor::to_device`], which gradients cross; [`crate::parallel::Pipeline`] keeps every
+//! device at work, with a part for each of [`Placement::runs`].
 //!
 //! [`Setup::place`]: crate::Setup::place
 //! [`Setup::part`]: crate::Setup::part
@@ -176,6 +180,8 @@ pub struct Blocks {
     tied: Option<String>,
     state: Vec<usize>,
     work: usize,
+    /// Tensors of the size of each weight, itself included.
+    copies: usize,
 }
 
 impl Blocks {
@@ -187,6 +193,7 @@ impl Blocks {
             tied: None,
             state: Vec::new(),
             work: 512 << 20,
+            copies: 1,
         }
     }
     /// How the names of the weights used after the blocks start. All others are used before them.
@@ -203,6 +210,13 @@ impl Blocks {
     /// The bytes of each tensor that a block keeps besides its weights, such as its cache.
     pub fn state(mut self, tensors: impl IntoIterator<Item = usize>) -> Blocks {
         self.state = tensors.into_iter().collect();
+        self
+    }
+    /// For a model to train: every weight also needs a gradient and the `states` tensors of its size
+    /// that the optimizer keeps, 2 in Adam. The activations that a block keeps for its backward pass
+    /// go in [`Blocks::state`]. `auto` still chooses by the times of the forward pass.
+    pub fn training(mut self, states: usize) -> Blocks {
+        self.copies = 2 + states;
         self
     }
     /// The bytes that computing needs, left free on every device. 512 MiB unless told.
@@ -241,7 +255,7 @@ impl Blocks {
                     &mut s.blocks[i]
                 }
             };
-            slot.add(size);
+            (0..self.copies).for_each(|_| slot.add(size));
         }
         if s.blocks.is_empty() {
             return Err(Error::Format(format!(
@@ -253,7 +267,7 @@ impl Blocks {
             s.blocks.iter_mut().for_each(|b| b.add(Size::of(*bytes)));
         }
         if let Some(bytes) = self.tied.as_ref().and_then(|n| weights.bytes(n)) {
-            s.tied = Size::of(bytes);
+            (0..self.copies).for_each(|_| s.tied.add(Size::of(bytes)));
         }
         s.work = self.work;
         Ok(s)
@@ -757,6 +771,21 @@ mod tests {
         let t = fill(&s, &[gpu(7), cpu(1000)]).unwrap();
         assert_eq!((t.input, &t.blocks[..], t.output), (1, &[1; 4][..], 1));
         assert_eq!(fill(&s, &[gpu(28), cpu(20)]), Err((1, 10)));
+    }
+
+    #[test]
+    fn training_counts_gradients_and_states() {
+        let weights = |name: &str| (name.to_string(), Tensor::zeros(&[1024], &Device::cpu()));
+        let all = ["table", "h.0.w", "h.1.w", "head"].map(weights).into();
+        let file = crate::io::to_bytes(&all).unwrap();
+        let weights = Weights::from_bytes(file).unwrap();
+        let blocks = Blocks::new("h.").output(["head"]).tied("table");
+        let one = blocks.sizes(&weights).unwrap();
+        let s = blocks.training(2).sizes(&weights).unwrap();
+        assert_eq!(one.blocks[1].host, 4096);
+        for size in [s.input, s.blocks[0], s.blocks[1], s.output, s.tied] {
+            assert_eq!((size.host, size.gpu), (4 * one.input.host, 4 * one.input.gpu));
+        }
     }
 
     #[test]

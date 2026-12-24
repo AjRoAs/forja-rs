@@ -267,7 +267,7 @@ impl Tensor {
         let x = self.to_float();
         let (_, m, n) = x.matrices("lu");
         let k = m.min(n);
-        let host = x.to_device(&Device::cpu());
+        let host = x.detach().to_device(&Device::cpu());
         let (both, rows) = by_type!(host, factor_lu(&host));
 
         let mut p = vec![0.0f32; rows.len() * m];
@@ -334,7 +334,7 @@ impl Tensor {
         }
         self.order("cholesky");
         let x = self.to_float();
-        let host = x.to_device(&Device::cpu());
+        let host = x.detach().to_device(&Device::cpu());
         let l = by_type!(host, factor_cholesky(&host))?;
         let y = x.on_cpu(l, |l, g| {
             // l^-T low(l^T g) l^-1, half of the diagonal, made symmetric.
@@ -362,7 +362,7 @@ impl Tensor {
         let x = self.to_float();
         let (_, m, n) = x.matrices("qr");
         let width = if reduced { m.min(n) } else { m };
-        let host = x.to_device(&Device::cpu());
+        let host = x.detach().to_device(&Device::cpu());
         let from = host.clone();
         let both = by_type!(host, factor_qr(&host, width));
         let both = x.on_cpu(both, move |y, g| {
@@ -404,7 +404,7 @@ impl Tensor {
         let x = self.to_float();
         let (_, m, n) = x.matrices("svd");
         let k = m.min(n);
-        let host = x.to_device(&Device::cpu());
+        let host = x.detach().to_device(&Device::cpu());
         let all = by_type!(host, factor_svd(&host));
         let all = x.on_cpu(all, move |y, g| {
             let part = |y: &Tensor| {
@@ -501,7 +501,7 @@ impl Tensor {
     pub fn det(&self) -> Tensor {
         let n = self.order("det");
         let x = self.to_float();
-        let host = x.to_device(&Device::cpu());
+        let host = x.detach().to_device(&Device::cpu());
         let (lu, rows) = by_type!(host, factor_lu(&host));
         fn values<T: Real>(lu: &Tensor, rows: &[usize]) -> (Tensor, bool) {
             let (d, regular) = determinants::<T>(lu, rows);

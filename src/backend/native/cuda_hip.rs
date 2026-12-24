@@ -70,12 +70,22 @@ struct Functions {
     /// Milliseconds between two events.
     elapsed: unsafe extern "system" fn(*mut c_float, *mut c_void, *mut c_void) -> Status,
     drop_event: unsafe extern "system" fn(*mut c_void) -> Status,
+    copy_peer: Option<CopyPeer>,
+    new_stream: Option<unsafe extern "system" fn(*mut *mut c_void, c_uint) -> Status>,
     /// HIP only: `launch` in work items, with an event for the start of the kernel and one for its
     /// end.
     launch_timed: Option<LaunchTimed>,
     /// CUDA only: memory of the host that the GPU sees, its address there, and making the GPU wait
     /// for a value in it.
     hold: Option<(HostAlloc, HostAddress, WaitValue)>,
+}
+
+/// Destination and source, each an address with the context of CUDA or the device of HIP that it is
+/// in, and the bytes.
+#[derive(Clone, Copy)]
+enum CopyPeer {
+    Cuda(unsafe extern "system" fn(u64, *mut c_void, u64, *mut c_void, usize) -> Status),
+    Hip(unsafe extern "system" fn(u64, c_int, u64, c_int, usize) -> Status),
 }
 
 type LaunchTimed = unsafe extern "system" fn(
@@ -217,6 +227,11 @@ fn functions(lib: &'static Library, cuda: bool) -> Result<Functions> {
         record: get!("cuEventRecord", "hipEventRecord"),
         elapsed: get!("cuEventElapsedTime", "hipEventElapsedTime"),
         drop_event: get!("cuEventDestroy_v2", "hipEventDestroy"),
+        copy_peer: match cuda {
+            true => symbol(lib, "cuMemcpyPeer").ok().map(CopyPeer::Cuda),
+            false => symbol(lib, "hipMemcpyPeer").ok().map(CopyPeer::Hip),
+        },
+        new_stream: symbol(lib, if cuda { "cuStreamCreate" } else { "hipStreamCreateWithFlags" }).ok(),
         launch_timed: if cuda { None } else { symbol(lib, "hipExtModuleLaunchKernel").ok() },
         hold: if cuda {
             let all = || {
@@ -241,7 +256,7 @@ fn cuda_library() -> Result<&'static Library> {
 }
 
 /// ROCm's own directory goes first: distributions also ship old copies in the default path.
-fn rocm_library(key: &str, names: &[&str]) -> Result<&'static Library> {
+pub(super) fn rocm_library(key: &str, names: &[&str]) -> Result<&'static Library> {
     let root = std::env::var_os("ROCM_PATH").or_else(|| std::env::var_os("HIP_PATH"));
     let root = root.map_or_else(|| PathBuf::from("/opt/rocm"), PathBuf::from);
     let dir = root.join(if cfg!(windows) { "bin" } else { "lib" });
@@ -554,6 +569,50 @@ impl Driver for Gpu {
             return None;
         }
         self.blas.get_or_init(|| cublas::Blas::open().ok()).as_ref()
+    }
+    fn peer(&self) -> Option<Peer> {
+        self.f.copy_peer?;
+        let handle = match self.current {
+            Current::Cuda { context, .. } => context as usize,
+            Current::Hip { device, .. } => device as usize,
+        };
+        Some(Peer { api: self.api, handle })
+    }
+    fn copy_from(&self, mem: u64, from: &dyn Driver, source: u64, bytes: usize) -> Result<bool> {
+        let (Some(to), Some(peer), Some(copy)) = (self.peer(), from.peer(), self.f.copy_peer) else {
+            return Ok(false);
+        };
+        // What the profiler holds back has to run first.
+        from.flush()?;
+        self.let_go();
+        let status = match copy {
+            // It waits for all the work of both contexts.
+            CopyPeer::Cuda(copy) => {
+                self.current.make()?;
+                // SAFETY: live contexts and buffers of at least `bytes`.
+                unsafe { copy(mem, to.handle as *mut c_void, source, peer.handle as *mut c_void, bytes) }
+            }
+            // HIP does not promise that.
+            CopyPeer::Hip(copy) => {
+                from.sync()?;
+                self.sync()?;
+                // SAFETY: as above, with the numbers of the devices.
+                unsafe { copy(mem, to.handle as c_int, source, peer.handle as c_int, bytes) }
+            }
+        };
+        check("copy between cards", status).map(|()| true)
+    }
+    fn ccl(&self) -> Option<&'static ccl::Library> {
+        self.current.make().ok()?;
+        ccl::Library::of(self.api)
+    }
+    fn stream(&self) -> Result<usize> {
+        self.current.make()?;
+        let create = self.f.new_stream.ok_or_else(|| Error::Device("no function for streams".into()))?;
+        let mut stream = std::ptr::null_mut();
+        // SAFETY: a valid out pointer. Without flags, it takes turns with the default stream.
+        check("making a stream", unsafe { create(&mut stream, 0) })?;
+        Ok(stream as usize)
     }
     fn group(&self) -> usize {
         GROUP

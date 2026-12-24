@@ -250,7 +250,7 @@ pub trait ModuleExt: Module {
     fn num_params(&self) -> usize;
     /// The devices its parameters are on.
     fn devices(&self) -> Vec<Device>;
-    /// Moves every parameter. Do it before making the optimizer, whose state stays behind.
+    /// Moves every parameter. The state of an optimizer follows it in the next step.
     fn to_device(&self, device: &Device);
     /// Copies the values of the parameters of `other` with the same names, from whatever device.
     /// Panics if `other` lacks one.

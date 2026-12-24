@@ -37,6 +37,8 @@ pub mod openvino;
 #[cfg(feature = "npu")]
 pub mod qnn;
 pub(crate) mod integer;
+#[cfg(feature = "std")]
+pub(crate) mod shard;
 pub(crate) mod simd;
 mod threads;
 #[cfg(all(feature = "webgl", target_arch = "wasm32", not(target_feature = "atomics")))]
@@ -433,6 +435,11 @@ pub(crate) fn hash(text: &str) -> u64 {
 
 pub trait Backend: Send + Sync {
     fn name(&self) -> String;
+    /// The backend itself, for one that recognizes others of its kind to copy straight between
+    /// them.
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
     /// The memory of the device, if it can tell. `free` is what this process can still take.
     fn memory(&self) -> Option<crate::DeviceMemory> {
         None
