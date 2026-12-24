@@ -2,17 +2,17 @@
 //!
 //! Matrices are the last two axes, and the axes before them count matrices. The factorizations
 //! run on the host (dense.rs) unless the device has something faster: cuSOLVER and cuBLAS, or the
-//! kernels of blocked.rs.
+//! kernels of small.rs for many small matrices.
 
 use super::*;
 use crate::rayon::prelude::*;
 use crate::{Error, Result};
 use std::borrow::Cow;
 
-#[path = "blocked.rs"]
-mod blocked;
 #[path = "dense.rs"]
 mod dense;
+#[path = "small.rs"]
+mod small;
 use dense::{Mat, Real, Triangle};
 
 /// Calls a function generic in the element type with that of a tensor.
@@ -63,23 +63,6 @@ type Rows = Arc<Vec<usize>>;
 
 type DeviceLu = (Tensor, Rows, Option<Tensor>);
 
-fn device_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
-    vendor_lu(x, b).or_else(|| blocked_lu(x, b))
-}
-
-/// Through [`blocked`]. With a right side, `None` for a singular matrix, so that the host names it.
-fn blocked_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
-    if b.is_some_and(|b| b.is_empty() || b.dtype() != DType::F32) {
-        return None;
-    }
-    let (lu, rows, solution) = blocked::lu_batch(x, b)?;
-    // A zero pivot: the host names the matrix.
-    if b.is_some() && lu.diagonal().to_vec().contains(&0.0) {
-        return None;
-    }
-    Some((lu, Arc::new(rows), solution))
-}
-
 /// Through cuSOLVER and cuBLAS.
 fn vendor_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
     #[cfg(feature = "native")]
@@ -123,8 +106,12 @@ fn vendor_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
     }
 }
 
+/// `l` and `u` in one matrix, on the CPU or on the device of `x`.
 fn packed_lu(x: &Tensor) -> (Tensor, Rows) {
-    if let Some((lu, rows, _)) = device_lu(x, None) {
+    if let Some((lu, rows)) = small::lu(x) {
+        return (lu, Arc::new(rows));
+    }
+    if let Some((lu, rows, _)) = vendor_lu(x, None) {
         return (lu, rows);
     }
     by_type!(x, factor_lu(x))
@@ -229,6 +216,13 @@ fn determinants<T: Real>(lu: &Tensor, rows: &[usize]) -> (Vec<T>, Vec<bool>) {
         T::from_wide(libm::scalbn(mantissa, exponent.clamp(-5000, 5000) as i32))
     };
     ((0..count).map(one).collect(), regular)
+}
+
+/// The first matrix with a pivot of 0.
+fn singular(lu: &Tensor) -> Option<usize> {
+    let n = lu.shape()[lu.rank() - 1];
+    let pivots = lu.diagonal().to_vec_f64();
+    pivots.iter().position(|p| *p == 0.0).map(|i| i / n)
 }
 
 fn factor_cholesky<T: Real>(x: &Tensor) -> Result<Tensor> {
@@ -811,20 +805,28 @@ impl Tensor {
                 .expand(&[&batch, &x.shape()[x.rank() - 2..]].concat())
         };
         let (a, b) = (whole(self), whole(b));
-        let (lu, rows, x) = if let Some((lu, rows, Some(x))) = device_lu(&a, Some(&b)) {
-            (lu, rows, x)
-        } else {
-            let (lu, rows) = by_type!(a, factor_lu(&a));
-            let pivots = lu.diagonal().to_vec_f64();
-            if let Some(i) = pivots.iter().position(|p| *p == 0.0) {
-                return Err(Error::Numeric(format!(
-                    "solve: matrix {} of {batch:?} is singular",
-                    i / n
-                )));
+        let tracked = a.0.requires_grad || b.0.requires_grad;
+        let direct = small::solve(&a, &b);
+        if let (false, Some(x)) = (tracked, &direct) {
+            return Ok(x.to_dtype(dtype));
+        }
+        let (lu, rows, x) = match (direct, vendor_lu(&a, Some(&b))) {
+            (Some(x), _) => {
+                let (lu, rows) = packed_lu(&a);
+                (lu, rows, x)
             }
-            let b = b.detach().to_device(&Device::cpu());
-            let x = solve_factored(&lu, &rows, &b, false).to_device(self.device());
-            (lu, rows, x)
+            (_, Some((lu, rows, Some(x)))) => (lu, rows, x),
+            _ => {
+                let (lu, rows) = by_type!(a, factor_lu(&a));
+                if let Some(i) = singular(&lu) {
+                    return Err(Error::Numeric(format!(
+                        "solve: matrix {i} of {batch:?} is singular"
+                    )));
+                }
+                let b = b.detach().to_device(&Device::cpu());
+                let x = solve_factored(&lu, &rows, &b, false).to_device(self.device());
+                (lu, rows, x)
+            }
         };
         let x = a.recorded(&x, &[&a, &b], move |inputs, x, g| {
             let lu = lu.to_device(&Device::cpu());
@@ -841,17 +843,40 @@ impl Tensor {
     /// Prefer [`Tensor::solve`] when applying the inverse to a right-hand side.
     pub fn inverse(&self) -> Result<Tensor> {
         let n = self.order("inverse");
-        // Give solve an explicit matrix RHS even when the last batch dimension is n.
-        let eye = Tensor::eye(n, self.device())
-            .to_dtype(self.float_result())
-            .expand(self.shape());
-        self.solve(&eye)
+        let ty = self.float_result();
+        let x = self.to_float();
+        let eye = |dev: &Device| Tensor::eye(n, dev).to_dtype(x.dtype()).expand(x.shape());
+        let y = if let Some(y) = small::inverse(&x) {
+            y
+        } else if let Some((_, _, Some(y))) = vendor_lu(&x, Some(&eye(x.device()))) {
+            y
+        } else {
+            let (lu, rows) = by_type!(x, factor_lu(&x));
+            if let Some(i) = singular(&lu) {
+                let batch = x.batch();
+                return Err(Error::Numeric(format!(
+                    "inverse: matrix {i} of {batch:?} is singular"
+                )));
+            }
+            solve_factored(&lu, &rows, &eye(&Device::cpu()), false).to_device(self.device())
+        };
+        let y = x.recorded(&y, &[&x], |_, y, g| {
+            // -y^T g y^T
+            vec![Some(t(y).matmul(g).matmul(&t(y)).neg())]
+        });
+        Ok(y.to_dtype(ty))
     }
 
     /// The determinant of square matrices, `[..]`. Its gradient is right for singular ones too.
     pub fn det(&self) -> Tensor {
         let n = self.order("det");
         let x = self.to_float();
+        if !x.0.requires_grad
+            && let Some((d, _)) = small::det(&x)
+        {
+            let d = Tensor::from_vec(d, x.batch(), self.device());
+            return d.to_dtype(self.float_result());
+        }
         let (lu, rows) = packed_lu(&x);
         let original = x.detach();
         fn values<T: Real>(lu: &Tensor, rows: &[usize]) -> (Tensor, bool) {

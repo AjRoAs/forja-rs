@@ -403,6 +403,95 @@ fn small_batches_match_the_cpu() {
     }
 }
 
+/// Batches of small matrices, which GPUs eliminate one per group: every order around the edges of
+/// the kernel, permutations (whose pivots are far, and of either sign), equal candidates for a
+/// pivot, determinants out of range halfway, several right sides, and matrices without a pivot.
+#[test]
+fn small_batches_with_awkward_pivots() {
+    let cpu = Device::cpu();
+    for n in [7, 8, 9, 31, 32, 33, 63, 64, 65] {
+        let count = 6;
+        let mut rng = Rng::new(n as u64);
+        let mut moved = vec![0.0f32; count * n * n];
+        let mut whole = vec![0.0f32; count * n * n];
+        for (i, v) in moved.chunks_exact_mut(n * n).enumerate() {
+            // Cycles of every length, by turns.
+            (0..n).for_each(|r| v[r * n + (r + i) % n] = if r < i { -2.0 } else { 0.5 });
+        }
+        // Small whole numbers: pivots tie all the time.
+        for (at, v) in whole.iter_mut().enumerate() {
+            let near = (at / n % n) == at % n;
+            *v = (rng.normal() * 1.5).round() + if near { 9.0 } else { 0.0 };
+        }
+        // Pivots of 1e20 and 1e-20: the product leaves `f32` halfway.
+        let mut far = vec![0.0f32; count * n * n];
+        for (at, v) in far.iter_mut().enumerate() {
+            let (r, c) = (at / n % n, at % n);
+            if r == c {
+                *v = if r < n / 2 {
+                    1e20
+                } else if r < n / 2 * 2 {
+                    1e-20
+                } else {
+                    3.0
+                };
+            }
+        }
+        for (what, v) in [("moved", &moved), ("whole", &whole), ("far", &far)] {
+            let a = Tensor::from_vec(v.clone(), &[count, n, n], &cpu);
+            for cols in [1, 5] {
+                let b = random(&[count, n, cols], 3, DType::F32);
+                let want = (a.det(), a.lu());
+                for dev in devices() {
+                    let what = format!("{what} {n} on {}", dev.id());
+                    let (a, b) = (a.to_device(&dev), b.to_device(&dev));
+                    // Some of these are nearly singular, so what tells a wrong solution from the
+                    // rounding of a right one is what is left of `a x - b`.
+                    let solves = |part: &str, x: &Tensor, b: &Tensor| {
+                        let top = largest(&a) * largest(x);
+                        let left = largest(&(&a.matmul(x) - b));
+                        assert!(left <= 1e-6 * top, "{what} {part}: {left:e} of {top:e}");
+                    };
+                    let eye = eye_like(&a, n);
+                    solves("solve", &a.solve(&b).unwrap(), &b);
+                    for (g, w) in a.det().to_vec().iter().zip(want.0.to_vec()) {
+                        let error = (g - w).abs();
+                        assert!(
+                            g == &w || error <= 1e-5 * w.abs(),
+                            "{what} det: {g} not {w}"
+                        );
+                    }
+                    solves("inverse", &a.inverse().unwrap(), &eye);
+                    let (p, l, u) = a.lu();
+                    assert_eq!(p.to_vec(), want.1.0.to_vec(), "{what} pivots");
+                    let left = largest(&(&p.matmul(&l.matmul(&u)) - &a));
+                    assert!(left <= 4e-6 * largest(&a), "{what} plu: {left:e}");
+                    assert_eq!(largest(&l), 1.0, "{what} l");
+                    // The gradient takes another way to the same values.
+                    let x = a.requires_grad();
+                    solves("tracked solve", &x.solve(&b).unwrap(), &b);
+                    solves("tracked inverse", &x.inverse().unwrap(), &eye);
+                }
+            }
+        }
+        for dev in devices() {
+            let mut v = whole.clone();
+            (0..n).for_each(|r| v[4 * n * n + r * n + n - 1] = 0.0);
+            let bad = Tensor::from_vec(v.clone(), &[count, n, n], &dev);
+            for e in [bad.inverse(), bad.solve(&Tensor::ones(&[n, 1], &dev))] {
+                let e = e.unwrap_err().to_string();
+                assert!(e.contains("matrix 4 "), "{e}");
+            }
+            let d = bad.det().to_vec();
+            assert!(d[4] == 0.0 && d[3] != 0.0, "{d:?}");
+            v[4 * n * n + 1] = f32::NAN;
+            let nan = Tensor::from_vec(v, &[count, n, n], &dev);
+            let d = nan.det().to_vec();
+            assert!(d[4].is_nan() && !d[5].is_nan(), "{d:?}");
+        }
+    }
+}
+
 #[test]
 fn pivoted_odd_systems() {
     for dev in devices() {
