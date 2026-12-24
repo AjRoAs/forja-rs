@@ -8,6 +8,9 @@ type Handle = *mut c_void;
 api!(Functions {
     create = "cusolverDnCreate": unsafe extern "C" fn(*mut Handle) -> c_int,
     destroy = "cusolverDnDestroy": unsafe extern "C" fn(Handle) -> c_int,
+    lu_size = "cusolverDnSgetrf_bufferSize": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut c_int) -> c_int,
+    getrf = "cusolverDnSgetrf": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut f32, *mut c_int, *mut c_int) -> c_int,
+    getrs = "cusolverDnSgetrs": unsafe extern "C" fn(Handle, c_int, c_int, c_int, *const f32, c_int, *const c_int, *mut f32, c_int, *mut c_int) -> c_int,
     size = "cusolverDnSpotrf_bufferSize": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut c_int) -> c_int,
     potrf = "cusolverDnSpotrf": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut f32, c_int, *mut c_int) -> c_int,
 });
@@ -52,6 +55,108 @@ impl Drop for Solver {
 }
 
 impl Native {
+    /// One square factorization and optionally a solve. Both vendor calls mutate
+    /// column-major matrices, so always gather private copies, even for vectors.
+    pub(crate) fn getrf(
+        &self,
+        input: &Buf,
+        order: usize,
+        rhs: Option<(&Buf, usize)>,
+    ) -> Option<(Buf, Vec<usize>, Option<Buf>)> {
+        let n = c_int::try_from(order).ok()?;
+        let driver = &self.0.driver;
+        let solver = driver.solver()?;
+        let transpose = |x: &Buf, m, k| {
+            self.gather(
+                x,
+                &View {
+                    offset: 0,
+                    sizes: vec![k, m],
+                    strides: vec![1, k],
+                },
+            )
+        };
+        let lu = transpose(input, order, order);
+        driver.flush().ok()?;
+        let guard = lock(&solver.handle);
+        let h = guard.0;
+        let a = raw(&lu) as *mut f32;
+        let mut words = 0;
+        // SAFETY: square column-major copy, writable workspace size.
+        if unsafe { (solver.f.lu_size)(h, n, n, a, n, &mut words) } != 0 {
+            return None;
+        }
+        let work = self.alloc(usize::try_from(words).ok()?.max(1));
+        let info: Buf = Arc::new(self.alloc(1));
+        let pivots: Buf = Arc::new(self.alloc(order));
+        let ipiv = raw(&pivots) as *mut c_int;
+        let status = self.timed(
+            false,
+            || "cusolverDnSgetrf".into(),
+            || {
+                // SAFETY: workspace sized above, n pivot integers and one status word.
+                Ok(unsafe {
+                    (solver.f.getrf)(
+                        h,
+                        n,
+                        n,
+                        a,
+                        n,
+                        work.mem as *mut f32,
+                        ipiv,
+                        raw(&info) as *mut c_int,
+                    )
+                })
+            },
+        );
+        if self.check("cusolverDnSgetrf", status) != 0 || self.download(&info, 1)[0] != 0 {
+            return None;
+        }
+        let solution = if let Some((b, cols)) = rhs {
+            let nrhs = c_int::try_from(cols).ok()?;
+            let x = transpose(b, order, cols);
+            driver.flush().ok()?;
+            let status = self.timed(
+                false,
+                || "cusolverDnSgetrs".into(),
+                || {
+                    // SAFETY: unmodified LU and pivots above, n by nrhs private copy; CUBLAS_OP_N.
+                    Ok(unsafe {
+                        (solver.f.getrs)(
+                            h,
+                            0,
+                            n,
+                            nrhs,
+                            a,
+                            n,
+                            ipiv,
+                            raw(&x) as *mut f32,
+                            n,
+                            raw(&info) as *mut c_int,
+                        )
+                    })
+                },
+            );
+            if self.check("cusolverDnSgetrs", status) != 0 || self.download(&info, 1)[0] != 0 {
+                return None;
+            }
+            Some(transpose(&x, cols, order))
+        } else {
+            None
+        };
+        let pivots = self
+            .download(&pivots, order)
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                (i + 1..=order)
+                    .contains(&(p as usize))
+                    .then(|| p as usize - 1)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((transpose(&lu, order, order), pivots, solution))
+    }
+
     /// Copy only the lower triangle into private storage: potrf overwrites its input.
     pub(crate) fn potrf(&self, input: &Buf, order: usize) -> Option<Buf> {
         let n = c_int::try_from(order).ok()?;

@@ -336,6 +336,37 @@ fn singular_values_of_awkward_matrices() {
 }
 
 #[test]
+fn pivoted_odd_systems() {
+    for dev in devices() {
+        let n = 129;
+        let eye = Tensor::eye(n, &dev);
+        let mut order: Vec<_> = (0..n as u32).collect();
+        order.swap(0, n - 1);
+        let perm = eye.index_select(0, &order);
+        let x = perm.requires_grad();
+        let (p, l, u) = x.lu();
+        assert_eq!(p.matmul(&l.matmul(&u)).to_vec(), perm.to_vec());
+        let det = x.det();
+        assert_eq!(det.item(), -1.0);
+        assert_eq!(
+            det.backward().get(&x).unwrap().to_vec(),
+            perm.neg().to_vec()
+        );
+        let rhs = random(&[n, 7], 10, DType::F32)
+            .to_device(&dev)
+            .requires_grad();
+        let y = x.solve(&rhs).unwrap();
+        assert_eq!(y.to_vec(), rhs.index_select(0, &order).to_vec());
+        assert_eq!(
+            y.sum().backward().get(&rhs).unwrap().to_vec(),
+            vec![1.; n * 7]
+        );
+        assert_eq!(x.inverse().unwrap().to_vec(), perm.to_vec());
+        assert!(Tensor::zeros(&[n, n], &dev).solve(&rhs).is_err());
+    }
+}
+
+#[test]
 fn cholesky_large_uses_only_its_triangle() {
     for dev in devices() {
         let n = 129;

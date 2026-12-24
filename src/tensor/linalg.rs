@@ -51,6 +51,47 @@ fn few(size: usize) -> usize {
 /// The rows that the pivots of a factorization `p a = l u` choose, for every matrix.
 type Rows = Arc<Vec<usize>>;
 
+fn device_lu(x: &Tensor, b: Option<&Tensor>) -> Option<(Tensor, Rows, Option<Tensor>)> {
+    #[cfg(feature = "native")]
+    {
+        let (count, m, n) = x.matrices("lu");
+        if count != 1
+            || n != m
+            || n < 128
+            || x.dtype() != DType::F32
+            || b.is_some_and(|b| b.len() == 0 || b.dtype() != DType::F32)
+        {
+            return None;
+        }
+        let dev = x.device();
+        let native = dev.native()?;
+        let rhs = b.map(|v| (dev.settled(v.buffer()), v.len() / n));
+        let (lu, pivots, solution) = native.getrf(
+            &dev.settled(x.buffer()),
+            n,
+            rhs.as_ref().map(|(r, c)| (r, *c)),
+        )?;
+        Some((
+            x.with_buffer(lu),
+            dense::permutation(&pivots, n).into(),
+            b.zip(solution).map(|(r, s)| r.with_buffer(s)),
+        ))
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        let _ = (x, b);
+        None
+    }
+}
+
+fn packed_lu(x: &Tensor) -> (Tensor, Rows) {
+    if let Some((lu, rows, _)) = device_lu(x, None) {
+        return (lu, rows);
+    }
+    let host = x.detach().to_device(&Device::cpu());
+    by_type!(host, factor_lu(&host))
+}
+
 /// `l` and `u` in one matrix, and the rows of `p a`, of a tensor on the CPU.
 fn factor_lu<T: Real>(x: &Tensor) -> (Tensor, Rows) {
     let (count, m, n) = x.matrices("lu");
@@ -113,10 +154,10 @@ fn solve_factored(lu: &Tensor, rows: &[usize], b: &Tensor, transposed: bool) -> 
 /// The determinant of every matrix, and whether it has an inverse to speak of.
 fn determinants<T: Real>(lu: &Tensor, rows: &[usize]) -> (Vec<T>, Vec<bool>) {
     let (count, n, _) = lu.matrices("det");
-    let a = T::read(lu);
+    let a = T::read(&lu.diagonal());
     let mut regular = Vec::with_capacity(count);
     let one = |i: usize| {
-        let pivots = || (0..n).map(|k| a[i * n * n + k * (n + 1)].wide());
+        let pivots = || (0..n).map(|k| a[i * n + k].wide());
         let (least, most) = pivots().fold((f64::INFINITY, 0.0f64), |(lo, hi), v| {
             (lo.min(v.abs()), hi.max(v.abs()))
         });
@@ -324,14 +365,22 @@ impl Tensor {
         let x = self.to_float();
         let (_, m, n) = x.matrices("lu");
         let k = m.min(n);
-        let host = x.detach().to_device(&Device::cpu());
-        let (both, rows) = by_type!(host, factor_lu(&host));
+        let (both, rows) = packed_lu(&x);
 
-        let mut p = vec![0.0f32; rows.len() * m];
-        for (at, &row) in rows.iter().enumerate() {
-            p[at / m * m * m + row * m + at % m] = 1.0;
-        }
-        let p = Tensor::from_vec(p, &[x.batch(), &[m, m]].concat(), self.device());
+        let p = if both.device() != &Device::cpu() {
+            // Upload only the inverse permutation, not a dense m by m matrix.
+            let mut inverse = vec![0i32; m];
+            for (at, &row) in rows.iter().enumerate() {
+                inverse[row] = at as i32;
+            }
+            Tensor::from_i32(inverse, &[x.batch(), &[m]].concat(), self.device()).one_hot(m)
+        } else {
+            let mut p = vec![0.0f32; rows.len() * m];
+            for (at, &row) in rows.iter().enumerate() {
+                p[at / m * m * m + row * m + at % m] = 1.0;
+            }
+            Tensor::from_vec(p, &[x.batch(), &[m, m]].concat(), self.device())
+        };
 
         let packed = x.on_cpu(both, move |lu, g| {
             // With `m = n`: p l^-T (low(l^T gl) + up(gu u^T)) u^-T. The rest of a tall or wide
@@ -538,17 +587,23 @@ impl Tensor {
                 .expand(&[&batch, &x.shape()[x.rank() - 2..]].concat())
         };
         let (a, b) = (whole(self), whole(b));
-        let host = Tensor::read_all(&[&a, &b]);
-        let (lu, rows) = by_type!(host[0], factor_lu(&host[0]));
-        let pivots = lu.diagonal().to_vec_f64();
-        if let Some(i) = pivots.iter().position(|p| *p == 0.0) {
-            return Err(Error::Numeric(format!(
-                "solve: matrix {} of {batch:?} is singular",
-                i / n
-            )));
-        }
-        let x = solve_factored(&lu, &rows, &host[1], false).to_device(self.device());
+        let (lu, rows, x) = if let Some((lu, rows, Some(x))) = device_lu(&a, Some(&b)) {
+            (lu, rows, x)
+        } else {
+            let host = Tensor::read_all(&[&a, &b]);
+            let (lu, rows) = by_type!(host[0], factor_lu(&host[0]));
+            let pivots = lu.diagonal().to_vec_f64();
+            if let Some(i) = pivots.iter().position(|p| *p == 0.0) {
+                return Err(Error::Numeric(format!(
+                    "solve: matrix {} of {batch:?} is singular",
+                    i / n
+                )));
+            }
+            let x = solve_factored(&lu, &rows, &host[1], false).to_device(self.device());
+            (lu, rows, x)
+        };
         let x = a.recorded(&x, &[&a, &b], move |inputs, x, g| {
+            let lu = lu.to_device(&Device::cpu());
             // b's is a^-T g, and a's is minus that times x^T.
             let gb = solve_factored(&lu, &rows, &g.to_device(&Device::cpu()), true)
                 .to_device(g.device());
@@ -573,8 +628,8 @@ impl Tensor {
     pub fn det(&self) -> Tensor {
         let n = self.order("det");
         let x = self.to_float();
-        let host = x.detach().to_device(&Device::cpu());
-        let (lu, rows) = by_type!(host, factor_lu(&host));
+        let (lu, rows) = packed_lu(&x);
+        let original = x.detach();
         fn values<T: Real>(lu: &Tensor, rows: &[usize]) -> (Tensor, bool) {
             let (d, regular) = determinants::<T>(lu, rows);
             (T::tensor(d, lu.batch()), regular.iter().all(|r| *r))
@@ -584,13 +639,14 @@ impl Tensor {
             let scale = |by: &Tensor| by.reshape(&[by.shape(), &[1, 1]].concat());
             if regular {
                 // The cofactors are det(a) a^-T.
+                let lu = lu.to_device(&Device::cpu());
                 let eye = Tensor::eye(n, d.device())
                     .to_dtype(d.dtype())
                     .expand(lu.shape());
                 return &solve_factored(&lu, &rows, &eye, true) * &scale(&(g * d));
             }
             // From a = u s v^T they are det(u) det(v) u diag(products of the other s) v^T.
-            let (u, s, vt) = host.svd();
+            let (u, s, vt) = original.to_device(&Device::cpu()).svd();
             let others = (0..n).map(|i| {
                 let left = Tensor::cat(&[&s.narrow(-1, 0, i), &s.narrow(-1, i + 1, n - i - 1)], -1);
                 left.prod_axis(-1)
