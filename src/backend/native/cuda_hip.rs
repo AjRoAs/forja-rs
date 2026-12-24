@@ -507,6 +507,10 @@ impl Gpu {
 }
 
 impl Driver for Gpu {
+    /// The PTX of forja comes from NVRTC 12, whose `atan2f` is not the one of NVRTC 13.
+    fn alone(&self) -> &'static [Binary] {
+        if self.api == "CUDA" { &[Binary::Atan2] } else { &[] }
+    }
     fn name(&self) -> String {
         format!("{} ({})", self.name, self.api)
     }
@@ -971,15 +975,8 @@ mod tests {
         assert!(ptx.starts_with(&want), "run build_fft_ptx");
     }
 
-    /// FNV-1a of the source, ignoring carriage returns that git may add on Windows.
     fn fingerprint() -> u64 {
         hash(SOURCE)
-    }
-    fn hash(source: &str) -> u64 {
-        let bytes = source.bytes().filter(|b| *b != b'\r');
-        bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| {
-            (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
-        })
     }
 
     /// Spilled registers go to scratch memory, which made the HIP product 25 times slower. The

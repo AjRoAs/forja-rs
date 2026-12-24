@@ -23,7 +23,7 @@
 @rl t_01541d63 Aprendizaje por refuerzo
 @senal t_c463a62b Álgebra lineal, señal y visión
 @cuant t_d980e06e Cuantización de activaciones y calibración
-@fusion t_90eb5d8d Fusión automática, captura de grafos y autotune
+@repetir t_b9bfa84e Repetir un tramo sin volver a encolar cada operación
 @gpus t_bac63bb1 Varias GPU, colectivas y modelo repartido
 @remoto t_4edf298c Ejecución remota y enrutado
 @dispositivo t_88cfe822 Control del dispositivo, errores y perfilado
@@ -101,7 +101,7 @@ equiv: Tensor::{categorical} | `Tensor::categorical`, que sortea en el host
 igual: Tensor::{dot,cross}
 falta gpus: Tensor::{all_gather,all_reduce,all_to_all,broadcast,reduce_scatter,from_shards,into_shards,is_distributed,set_distributed,shard_dims,sharding} |
     `parallel::DataParallel` promedia gradientes por la CPU y no reparte tensores
-falta fusion: Tensor::{capture_id} | identifica un tensor en un grafo capturado
+no: Tensor::{capture_id} | número interno de un tensor en la captura. En forja-rs las salidas son lo que devuelve la función que se captura
 no: Tensor::{can_mut,inplace,extract} | los tensores de forja-rs son inmutables y se toman por referencia, así que no hay que sacar el valor para operar
 no: Tensor::{new,from_bridge,into_bridge,from_dispatch,into_dispatch,from_primitive,try_into_primitive} | paso a los tensores internos del backend; un kernel propio usa `Tensor::launch`
 
@@ -156,7 +156,7 @@ equiv: Device::{enumerate_physical,hardware_identities} | `Device::physical`, qu
 equiv: Device::{capabilities,description} | `Device::list`: `DeviceInfo` con tipo de hardware, controlador, arquitectura y dirección PCI
 equiv: Device::{supports_dtype} | `Device::computes`; todos los tipos se pueden guardar en todos los dispositivos
 no: Device::{autodiff,inner,is_autodiff,without_autodiff,gradient_checkpointing,gradient_checkpointing_strategy} | en forja-rs la derivación se activa en el tensor, con `Tensor::requires_grad`, no en el dispositivo
-falta fusion: Device::{capture,capture_scope} | grafo a partir de tensores
+equiv: Device::{capture,capture_scope} | `Device::capture` crea el dispositivo que graba y `Graph::capture` devuelve el grafo de una función
 no: Device::{configure,settings} | tipo por defecto del dispositivo: es estado global, que cambia el resultado de código que no lo menciona. En forja-rs el tipo es el del tensor
 igual: Device::{sync,flush} | `Device::sync`, `Device::flush`
 equiv: Device::{memory_cleanup,release} | `Device::release_memory` devuelve los buffers libres; el contexto del driver sigue abierto hasta que acaba el programa
@@ -179,12 +179,12 @@ no: DeviceConfig | tipo por defecto del dispositivo, ver `Device::configure`
 equiv: WgpuOptions WgpuSetupOptions WgpuBackend MemoryConfiguration | `backend::gpu::Options` (kernels por envío, bytes guardados y caché); la API gráfica la elige el programa al abrir su dispositivo de wgpu
 equiv: WgpuSetup WgpuInitError wgpu | `backend::gpu::Gpu::from_wgpu` calcula en un dispositivo de wgpu que ya abrió el programa, y `Tensor::wgpu_buffer` da el buffer de un tensor sin copiarlo
 equiv: ComputeEnvironment EnvironmentBundle EnvironmentSummary BuildStamp BundleDescription ReadBundle Prune* Record* | `backend::cache`: un directorio con un archivo por programa y dispositivo, que se copia a otra máquina tal cual, y `backend::cache::prune`
-falta fusion: Tune* | guardar en disco las variantes elegidas midiendo
+no: Tune* | guardar en disco las variantes elegidas midiendo, ver `autotune`
 equiv: ProfileWindow ProfileDuration ProfileTicks TimingMethod | `profile::Profile` y `profile::Report`, siempre con el reloj del dispositivo
 no: ExecutionModeGuard ExecutionStatisticsReader | compilar sin ejecutar, ver `Device::mode`
 falta remoto: RemoteHost RemoteOptions RemoteServer | cliente y servidor
 falta gpus: ShardOptions DistributedContext | tensores repartidos
-falta fusion: Graph capture | grabar un tramo y repetirlo sin volver a encolar cada operación (grafos de CUDA)
+medias repetir: Graph capture | `Graph::capture` graba y `Session` repite; falta lanzar el tramo de una vez, como los grafos de CUDA
 
 [burn-std] Tipos básicos que Burn reexporta.
 igual: DType | `DType`, con más tipos
@@ -524,19 +524,19 @@ no: BURN_REMOTE_ALPN Endpoint EndpointAddr EndpointId RelayUrl Iroh* InvalidRela
 [burn-router] Pieza con la que Burn mezcla dispositivos: reenvía cada operación a su backend.
 no: * | infraestructura interna; en forja-rs cada tensor lleva su `Device` y llama directamente al trait `Backend`
 falta remoto: BackendRouter MultiBackendBridge RouterChannel RouterClient | cliente que envía las operaciones a otro proceso
-falta fusion: RouterGraph Graph TensorInterpreter | grabar y repetir un grafo de operaciones
+medias repetir: RouterGraph Graph TensorInterpreter | `Graph::capture` graba y `Session` repite; falta lanzar el tramo de una vez
 no: CustomOp* CustomOperation HandlerSource | operaciones propias a través del enrutador; `custom::register` y `custom::lookup`
 
-[burn-fusion] Los traits son internos, pero la función que dan, fusionar operaciones sueltas, no existe en forja-rs.
-falta fusion: * | cola perezosa y kernels generados
+[burn-fusion] Los traits son internos: cuenta la función que dan, fusionar operaciones sueltas.
+equiv: * | `Fusion`, `Device::set_fusion` y `Device::fusion_counts`: kernels generados en CUDA, HIP, OpenCL y WGSL. Sin cola: cada resultado pendiente recuerda su operación
 no: binary_* unary_* scalar_* reduce_* memory_checks IrBackend StreamId NoOp | macros y piezas para escribir la fusión de Burn
 
 [burn-capture]
-falta fusion: * | grafo a partir de operaciones de tensores; hoy `graph::Graph` solo sale de ONNX
+equiv: * | `Device::capture` y `Graph::capture`, que da un `graph::Graph` para `Session`
 
 [burn-ir] Representación intermedia de las operaciones de Burn.
 no: *OpIr *OptionsIr *ModeIr OperationOutput Handle* TensorHandle IrBackend IrVisitorMut IrError TensorError TensorId TensorStatus ScalarIr QuantizationParametersIr | un tipo por operación de Burn. forja-rs guarda el nombre y los atributos en `graph::Node`
-medias fusion: GraphIr GraphId GraphBindings GraphBoundary CapturedGraphId OperationIr TensorIr *OperationIr InitOperationIr | `graph::Graph`, `graph::Node` y `graph::Value`, con nombres de ONNX; falta crearlos a partir de tensores
+equiv: GraphIr GraphId GraphBindings GraphBoundary CapturedGraphId OperationIr TensorIr *OperationIr InitOperationIr | `graph::Graph`, `graph::Node` y `graph::Value`, con nombres de ONNX; salen de un archivo o de `Graph::capture`
 
 [burn-instrument]
 equiv: * | `profile::Profile` y `profile::Report`: tiempo de cada capa y kernel, hacia delante y hacia atrás, y qué parte del límite del dispositivo alcanza
@@ -544,7 +544,7 @@ equiv: Measurement* MEASUREMENT_FILE_VERSION | `profile::Report::save`, `profile
 equiv: Peaks ComputePeak PeakFinding | `profile::Peaks`
 equiv: Instrument compute role_label tensor_bytes tensor_dims | `profile::layer`, `profile::scope` y `profile::work`; las capas de `nn` ya se anuncian solas
 falta gpus: Collective* Member* PerMember Unplaced bounds_at_lead | repartir el tiempo entre varias GPU
-falta fusion: FusedElsewhere FusedShare | a qué capa va un kernel que une operaciones de varias
+equiv: FusedElsewhere FusedShare | `profile::Report` reparte el tiempo de un kernel fusionado entre las capas de sus operaciones
 
 [burn-pack]
 equiv: Reader Writer Tensor Scalar Error ScalarConversionError EXTENSION AtomicFile | `io::BurnPack`, `io::burnpack::save`, `io::burnpack::to_bytes`, `io::burnpack::Scalar` y `Error::Format`; escribe siempre a través de un archivo temporal
@@ -572,7 +572,7 @@ no: backend_extension | macro para añadir operaciones a los backends de Burn; e
 no: * | contrato interno para autores de backends; `Backend`
 falta gpus: CollectiveOps EmulatedCollectives DimSplit Distributed* *_distributed_sync_* GradientCallback | operaciones colectivas
 equiv: EnvironmentError EnvironmentId EnvironmentOrigin SaveOptions SavedContent | `backend::cache`
-falta fusion: AutotuneStatistics | cuántas variantes se han medido
+no: AutotuneStatistics | cuántas variantes se han medido, ver `autotune`
 no: CompilationStatistics | cuántos kernels se han compilado: los archivos que aparecen en `backend::cache::dir`
 no: Execution* ProcessMode StreamMode UnknownExecutionMode | compilar sin ejecutar, ver `Device::mode`
 equiv: Profile* profile_* | `profile::Clock` y `profile::Span`
@@ -599,7 +599,8 @@ equiv: vision | el crate forja-vision
 falta rl: rl | aprendizaje por refuerzo
 no: ir | acceso a la representación interna de Burn
 equiv: autodiff | siempre incluida
-falta fusion: fusion capture autotune autotune-checks | fusión, captura y elegir kernels midiendo; forja-rs usa reglas fijas
+equiv: fusion capture | siempre activos: `Device::set_fusion` y `Graph::capture`
+no: autotune autotune-checks | elegir kernels midiendo en cada máquina. Medido: las reglas fijas pierden un 1 % frente a la mejor opción en CUDA y HIP, y con la máquina ocupada la medida elige mal
 equiv: simd rayon | siempre activos: el crate `gemm`, núcleos propios y Rayon
 equiv: x86-v4 | núcleos propios con AVX-512 elegidos en ejecución; en `gemm`, AVX2
 igual: apple-amx | la feature del mismo nombre; solo se ha comprobado que compila

@@ -147,6 +147,22 @@ let y = s.run(&[x])?;
 - **OpenVINO en CPU** calcula en `bf16` si el procesador lo tiene (Zen 5 sí): error de 0,2 en resnet18. forja-rs le pide `f32`. En NPU y GPU usa su precisión por defecto.
 - **Sin probar en hardware:** QNN solo en el emulador x86 (calcula en `f32`; el chip, en `fp16`) y OpenVINO solo con su plugin de CPU. La NPU de AMD sigue haciendo solo productos: para grafos enteros hacen falta programas del AI Engine para cada operación.
 
+### Modelos escritos en forja-rs, como grafo
+
+`Graph::capture` graba lo que calcula una función y devuelve el mismo `Graph` que sale de un ONNX, así que un modelo escrito con las capas de forja-rs también va entero a la NPU.
+
+```rust
+let d = Device::capture();              // calcula en la CPU y graba
+let model = MyModel::new(&d);           // y aquí se cargan sus pesos
+let g = Graph::capture(&[x], |x| vec![model.forward(&x[0])])?.optimized();
+let s = Session::new(&g, &Device::open("qnn")?)?;
+```
+
+- **Qué queda fijo:** las formas de las entradas y todo lo que no depende de ellas (pesos, tablas, máscaras), que pasa a ser constante.
+- **Qué da error**, en vez de un grafo que no es el modelo: leer valores calculados a mitad de camino (`item`, decidir según un resultado) y lo que no existe en ONNX (`erfc`, `atan2`, desplazamientos de bits y la mayoría de los gradientes).
+- **Comprobado** (`tests/capture.rs`): un transformer y una red convolucional con `BatchNorm` salen como **un solo programa** en QNN (emulador x86) y en OpenVINO (plugin de CPU), y 34 operaciones sueltas dan lo mismo desde el grafo que directamente en todos los dispositivos. Sin probar en una NPU real por esta vía.
+- **Los pesos en 16 bits o cuantizados** entran en el grafo ya convertidos a `f32`.
+
 ### Modelos ONNX en CPU y GPU
 
 El importador (`src/graph/onnx.rs`) lee todos los operadores que importa `burn-onnx` y algunos más. Cada operador está en `src/graph/ops/`, compuesto con las operaciones de forja-rs, y los que ejecutan subgrafos o secuencias en `src/graph/control.rs`.
@@ -317,6 +333,27 @@ Segundos hasta terminar el primer paso de MNIST, 3 rondas, con carga de 17 a 18:
 | `gpu:1` (Radeon, Vulkan) | 0,3 a 0,4 | 0,2 a 0,3 | 0,25 a 0,28 |
 
 Los drivers ya tienen su propia caché: la de forja-rs sirve donde falta o se borra, como en un contenedor, y para llevar los kernels a otra máquina igual.
+
+## Fusión automática
+
+En CUDA, HIP, OpenCL y wgpu, las operaciones elemento a elemento no se ejecutan al llamarlas. Esperan a que alguien necesite el resultado y entonces toda la cadena corre en **un kernel generado** (`src/backend/fusion.rs`). La CPU, las NPU y WebGL ejecutan cada operación al llamarla, como antes.
+
+| Entra en la cadena | Corta la cadena |
+|---|---|
+| aritmética, funciones, comparaciones, máscaras, `f32` ↔ `i32`, broadcasting, copias de vistas y la primera pasada de una reducción | productos, convoluciones, softmax, kernels propios, índices, leer valores, 32 operaciones o quedarse sin buffers |
+
+- **Da los mismos bits que sin fusión**, y `tests/fusion.rs` lo comprueba operación a operación y con cadenas al azar. Para eso el kernel impide que el compilador junte un producto y una suma con un solo redondeo. Excepción: `atan2` va suelto en CUDA, porque NVRTC 12 (el del PTX de forja-rs) y el 13 lo calculan distinto.
+- **Un resultado que nadie lee no se calcula.** Si alguien guarda un valor intermedio, lo escribe el mismo kernel.
+- **Cuándo se compila:** compilar un kernel cuesta desde 1 ms, si está en una caché de disco, hasta más de 1 s la primera vez en HIP. La cadena va suelta hasta que el tiempo perdido, estimado a la baja, iguala lo que tardó la última compilación. Un programa muy corto no compila nada.
+- **Lo que cuesta mientras tanto:** aplazar una operación que luego va suelta son unos 0,2 µs. Hasta el primer kernel solo se aplaza una de cada cuatro ráfagas de 64 operaciones, así que un programa corto pierde poco: en redes pequeñas y 200 pasos, de nada a un 3 % en CUDA y hasta un 5 % en Vulkan, contando los primeros kernels que compila.
+- **Por qué no en otro hilo:** los drivers de NVIDIA se desmontan al acabar el proceso sin esperar a ese hilo. Con la caché fría cayeron 27 de 90 programas cortos en OpenCL, y algunos dejaron kernels rotos en la caché de disco del driver.
+- **Control:** `Device::set_fusion(Fusion::Off | On | Wait)` o `FORJA_FUSION=off|wait`. `Wait` compila cada kernel la primera vez, para pruebas y medidas. `Device::fusion_counts` dice cuánto se ha fusionado.
+- **En CUDA necesita NVRTC** (`FORJA_NVRTC_LIB`). Sin él, todo va suelto.
+- **Esperas y errores:** `Device::sync`, `Device::flush` y `forja::attempt` ejecutan antes lo pendiente cuyo resultado alguien conserva. Así un fallo de memoria sale en el `attempt` que pidió la operación, no al leerla después. Si una operación pendiente falla, se vuelve a intentar cuando alguien la lea.
+- **En el perfilador** un kernel fusionado sale como `chain of N`, y su tiempo se reparte entre las capas según cuántas de las N operaciones pidió cada una.
+- **Medir:** `examples/fusion` alterna las dos formas en el mismo proceso. [Tiempos](COMPARATIVA.md#fusión-automática).
+
+**Elegir kernels midiendo en cada máquina (*autotune*) se descartó.** En 84 casos de producto con pesos empaquetados, las reglas fijas pierden un 1 % de media frente a la mejor opción en CUDA y en HIP. En Vulkan con la NVIDIA perdían un 14 %, siempre en el mismo sentido, y bastó corregir dos umbrales. En la Radeon por Vulkan, con otros procesos en marcha, la medida cambiaba de ganador al azar: guardarla habría fijado la opción mala.
 
 ## Operaciones en una pasada
 

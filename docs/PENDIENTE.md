@@ -47,11 +47,13 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Core ML:** no recibe grafos; habría que generar un `mlprogram` entero en lugar de un producto suelto.
    - **QNN y OpenVINO en hardware real:** solo se han ejecutado en el emulador x86 de QNN y en el plugin de CPU de OpenVINO. En el chip de Qualcomm el grafo calcula en `fp16`.
    - **Modelos de lenguaje:** `Gather` de embeddings, `Where`, máscaras y la caché KV se quedan en la CPU; un transformer entero aún no va de una pieza a la NPU.
+   - **Captura de modelos escritos en forja-rs** (`Graph::capture`): sin gradientes ni lecturas de valores a mitad de camino, y sin probar en una NPU real.
    - **Formas variables:** cada forma de entrada es otro grafo especializado y otra compilación.
    - **Velocidad:** el intérprete de forja-rs va nodo a nodo, de 2 a 11 veces por detrás de onnxruntime en CPU ([COMPARATIVA.md](COMPARATIVA.md#modelos-onnx-enteros-contra-onnxruntime)); faltan fusiones como convolución + activación.
    - **Modelos en 8 bits:** en CPU ya se calculan en enteros, de 1,8 a 2,8 veces por detrás de onnxruntime ([tiempos](COMPARATIVA.md#modelos-en-8-bits), tarjeta `t_b8994898`). Falta un núcleo para ARM (`sdot`), otro para GPU, y guardar en archivo los códigos de un `QuantScheme`. `QLinearAveragePool`, `QLinearSoftmax` y los demás operadores de `com.microsoft` que no están en [la lista](BACKENDS.md#cuantizar-pesos-y-activaciones) no se importan.
    - **Entrenar un modelo importado:** `Session` ejecuta sin gradientes y los pesos son constantes. En Burn el modelo generado es un módulo normal.
    - **Subgrafos en las NPU:** `If`, `Loop` y `Scan` se ejecutan nodo a nodo; solo se compila lo que queda fuera de ellos y tiene forma conocida.
+   - **Fusión automática, lo que falta** ([cómo funciona](BACKENDS.md#fusión-automática)): solo existe en CUDA, HIP, OpenCL y wgpu, no en CPU ni en WebGL. Un producto o una convolución no absorben la activación que los sigue, y los tipos de 8, 16 y 64 bits cortan la cadena. Lanzar de una vez un tramo repetido es la tarjeta `t_b9bfa84e`.
 5. **Integración continua** en Windows, macOS y Linux ARM64.
 6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). La fase 2 está completa; de ONNX faltan las cadenas de texto, `ImageDecoder` y lo que exige 64 bits.
    - De `nn`, lo que queda sin camino rápido: la atención con máscara (relleno, ventana, `softcap`) siempre se compone, y `MultiHeadAttention` usa tres proyecciones separadas. Las capas recurrentes con otras activaciones o recorte no usan `lstm_cell`. No se ha medido la velocidad de las capas nuevas.
@@ -88,7 +90,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn, su estado en forja-rs y la tarjeta que la cierra. Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
    - **`burn-forja`, el backend para programas de Burn** ([guía](MIGRAR-DE-BURN.md)):
      - Pasar a Burn 0.23 estable cuando salga. Hoy pide exactamente la 0.23.0-pre.4: la 0.22.1 no admite backends de fuera.
-     - Velocidad: Burn no fusiona operaciones en un backend de fuera, y compone él mismo la normalización por lotes al entrenar (`batch_norm_train`) sin preguntarle.
+     - Velocidad: Burn no fusiona operaciones en un backend de fuera (en GPU lo hace forja-rs por dentro, sin medir desde Burn), y compone él mismo la normalización por lotes al entrenar (`batch_norm_train`) sin preguntarle.
      - Vulkan entrena convoluciones de 2 a 3 veces más despacio que el backend Vulkan de Burn.
      - Los tensores cuantizados viven en la CPU con los formatos de Burn y se abren en `f32` en el dispositivo.
      - En las NPU no se han ejecutado los tests de Burn, solo el entrenamiento de una red pequeña en la de esta máquina.

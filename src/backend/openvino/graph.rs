@@ -2,7 +2,7 @@
 //! a weights buffer), compiled once for the device. Values stay NCHW, the layout OpenVINO takes.
 
 use super::*;
-use crate::graph::{Compiled, Engine, Graph, Kind, Node, axis, per_axis, window_pads};
+use crate::graph::{Compiled, Engine, Graph, Kind, Node, axis, per_axis, slice_ranges, window_pads};
 use std::fmt::Write;
 
 /// `ov_element_type_e::U8` in `openvino/c/ov_common.h`.
@@ -374,6 +374,18 @@ impl Ir {
                 )[0];
                 self.vals.insert(y, p);
             }
+            "Slice" => {
+                let ranges = slice_ranges(g, n).ok_or_else(|| bad(n, "variable ranges"))?;
+                let xp = self.get(g, x);
+                let [start, stop, step] = [0, 1, 2].map(|k| {
+                    let v: Vec<i64> = ranges.iter().map(|r| r[k] as i64).collect();
+                    self.constant_i64(&v)
+                });
+                let r = [xs.len()];
+                let ins: [(Port, &[usize]); 4] = [(xp, &xs), (start, &r), (stop, &r), (step, &r)];
+                let p = self.layer("Slice", "opset8", "", &ins, &[(&ys, "FP32")])[0];
+                self.vals.insert(y, p);
+            }
             "Transpose" => {
                 let r = xs.len() as i64;
                 let perm = n.ints("perm").unwrap_or((0..r).rev().collect());
@@ -450,7 +462,7 @@ fn supports(g: &Graph, n: &Node) -> bool {
     }
     let shape_ops = matches!(
         n.op.as_str(),
-        "Reshape" | "Squeeze" | "Unsqueeze" | "ReduceMean"
+        "Reshape" | "Squeeze" | "Unsqueeze" | "ReduceMean" | "Slice"
     );
     if !float_consts && !shape_ops {
         return false;
@@ -461,6 +473,7 @@ fn supports(g: &Graph, n: &Node) -> bool {
         "Reshape" | "Squeeze" | "Unsqueeze" => {
             g.constant(x).is_none() || g.values[x].kind() == Kind::Float
         }
+        "Slice" => g.constant(x).is_none() && slice_ranges(g, n).is_some(),
         "Clip" => (1..n.inputs.len()).all(|i| n.input(i).is_none() || constant(i)),
         "Conv" => (3..=4).contains(&rank) && constant(1) && (n.input(2).is_none() || constant(2)),
         "MaxPool" | "AveragePool" => {

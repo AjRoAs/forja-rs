@@ -11,6 +11,7 @@
 //! # Ok::<(), forja::Error>(())
 //! ```
 
+pub(crate) mod capture;
 mod control;
 pub(crate) mod flatbuffer;
 mod integer;
@@ -26,6 +27,8 @@ pub use integer::QuantConst;
 pub use optimize::Report;
 pub use session::{Item, Session};
 
+#[cfg(feature = "npu")]
+pub(crate) use ops::slice_ranges;
 pub(crate) use ops::{axis, per_axis, window_pads};
 
 /// `data` of shape `shape` with its axes reordered: axis `d` of the result is axis `perm[d]`.

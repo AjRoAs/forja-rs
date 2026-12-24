@@ -45,7 +45,7 @@ let device = Device::external::<Forja>(ForjaDevice::Cuda(0))?;
   Con `SupervisedTraining` no hace falta: el `Learner` ya lo pone.
 - **64 bits.** La CPU y las NPU calculan en `f64`, `i64` y `u64`. Las GPU guardan esos tipos enteros, pero calculan en 32 bits: `f64` se redondea y los enteros saturan. `device.supports_dtype` responde que no.
 - **Pesos cuantizados.** Funcionan, con los formatos y el redondeo de Burn, pero no ahorran nada: los códigos se quedan en la CPU y el dispositivo recibe los valores en `f32`. Para eso, usa forja-rs directamente (`Tensor::quantize`, GGUF).
-- **Sin fusión.** Burn fusiona operaciones en sus backends de GPU; en los de fuera, no.
+- **Fusión:** Burn no fusiona operaciones en un backend de fuera. En GPU las junta forja-rs por dentro ([cómo](BACKENDS.md#fusión-automática)); los tiempos de abajo son de antes.
 - **Normalización por lotes al entrenar.** Burn la compone él mismo en un backend de fuera, con unas 20 pasadas por los datos.
 
 ## Qué se ha comprobado

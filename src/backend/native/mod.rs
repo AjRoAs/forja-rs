@@ -5,6 +5,7 @@
 
 mod cublas;
 mod cuda_hip;
+mod fused;
 mod half;
 mod layers;
 mod opencl;
@@ -258,6 +259,10 @@ pub trait Driver: Send + Sync {
     fn name(&self) -> String;
     /// Work items per group: 256 or 64.
     fn group(&self) -> usize;
+    /// Operations that a kernel built now computes with other bits than [`KERNELS`].
+    fn alone(&self) -> &'static [Binary] {
+        &[]
+    }
     /// Whether the GPU shares the memory of the host.
     fn slow_memory(&self) -> bool;
     /// Bytes in total, and those free if the API tells.
@@ -288,8 +293,8 @@ pub trait Driver: Send + Sync {
     fn close_stamp(&self, start: Stamp) -> Result<Stamp>;
     /// Start and end of finished stamps, in seconds from any one moment. They cannot be used again.
     fn times(&self, stamps: &[Stamp]) -> Result<Vec<(f64, f64)>>;
-    /// Compiles or loads a kernel from outside forja and returns the number to launch it by, or
-    /// `None` without a form this API runs.
+    /// Compiles or loads a kernel that is not in [`KERNELS`] and returns the number to launch it by,
+    /// or `None` without a form this API runs.
     fn load(&self, k: &Kernel) -> Result<Option<usize>>;
     /// The library for products in half precision, if the machine has one.
     fn blas(&self) -> Option<&cublas::Blas> {
@@ -570,7 +575,7 @@ impl Native {
         }
         let loaded = lock(&self.0.custom);
         let found = loaded.iter().find(|(_, i)| **i == Some(kernel));
-        found.map_or("custom kernel".into(), |(name, _)| name.clone().into())
+        found.map_or("custom kernel".into(), |(name, _)| fusion::label(name).into())
     }
 
     /// The number to launch a kernel from outside `kernels.c` by, loaded the first time.
@@ -686,29 +691,9 @@ impl Backend for Native {
     }
 
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
-        let (code, c) = match op {
-            Unary::Neg => (0, 0.0),
-            Unary::Exp => (1, 0.0),
-            Unary::Ln => (2, 0.0),
-            Unary::Sqrt => (3, 0.0),
-            Unary::Abs => (4, 0.0),
-            Unary::Tanh => (5, 0.0),
-            Unary::Sigmoid => (6, 0.0),
-            Unary::Relu => (7, 0.0),
-            Unary::Step => (8, 0.0),
-            Unary::Gelu => (9, 0.0),
-            Unary::GeluGrad => (10, 0.0),
-            Unary::AddScalar(c) => (11, c),
-            Unary::MulScalar(c) => (12, c),
-            Unary::PowScalar(c) => (13, c),
-            Unary::Sin => (14, 0.0),
-            Unary::Cos => (15, 0.0),
-            Unary::Erf => (16, 0.0),
-            Unary::Floor => (17, 0.0),
-            Unary::Erfc => (18, 0.0),
-        };
+        let (code, c) = op.code();
         let mut p = params([len, code]);
-        p[2] = c.to_bits();
+        p[2] = c.unwrap_or(0.0).to_bits();
         self.run(UNARY, &[raw(a)], p, len)
     }
 
@@ -844,7 +829,8 @@ impl Backend for Native {
     }
 
     fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {
-        if widen_packed(ty, m, n * k, self.0.driver.slow_memory()) {
+        let rows = if self.0.driver.slow_memory() { [32, 32] } else { [8, 16] };
+        if widen_packed(ty, m, n * k, rows) {
             return None;
         }
         let code = packed_code(ty);
@@ -905,6 +891,28 @@ impl Backend for Native {
             width *= 2;
         }
         order
+    }
+
+    fn fusion_limits(&self) -> Option<fusion::Limits> {
+        Some(fusion::Limits { buffers: 16, params: 47, alone: self.0.driver.alone() })
+    }
+    fn compile(&self, key: &str, program: &fusion::Program) -> Result<bool> {
+        let name = format!("chain_{:016x}", hash(key));
+        let c = fused::source(program, &name);
+        let index = self.0.driver.load(&Kernel { name, c: Some(c), ..Kernel::default() })?;
+        lock(&self.0.custom).insert(key.to_string(), index);
+        Ok(index.is_some())
+    }
+
+    fn fused(&self, key: &str, program: &fusion::Program, inputs: &[&Buf]) -> Option<Vec<Buf>> {
+        let index = lock(&self.0.custom).get(key).copied()??;
+        let mut p = params([program.len]);
+        let values = program.params();
+        p[1..=values.len()].copy_from_slice(&values);
+        let outputs: Vec<NativeBuf> = program.outputs.iter().map(|_| self.alloc(program.len)).collect();
+        let mems: Vec<u64> = outputs.iter().map(|o| o.mem).chain(inputs.iter().map(|b| raw(b))).collect();
+        self.launch(index, &mems, p, program.len.div_ceil(self.0.driver.group()));
+        Some(outputs.into_iter().map(|o| Arc::new(o) as Buf).collect())
     }
 
     fn custom(&self, k: &Kernel, inputs: &[&Buf], values: &[u32], out_words: usize) -> Option<Buf> {

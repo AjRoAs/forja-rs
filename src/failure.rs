@@ -32,9 +32,20 @@ thread_local!(static ATTEMPTING: Cell<bool> = const { Cell::new(false) });
 ///   that is cut short leaves some parameters updated and others not.
 /// - Any other panic, such as one for shapes that do not match, goes on as if `attempt` were not
 ///   there. So do failures in threads that `f` starts, unless they call `attempt` themselves.
+/// - Operations that a GPU has [put off](crate::Fusion) run before it returns, as far as somebody
+///   still holds their results.
 /// - It needs `panic = "unwind"`, the default everywhere but in WebAssembly.
 /// - The CPU has no such error: when the memory of the host ends, the system stops the program.
 pub fn attempt<T>(f: impl FnOnce() -> T) -> Result<T> {
+    caught(|| {
+        let out = f();
+        crate::backend::fusion::settle_all();
+        out
+    })
+}
+
+/// [`attempt`] for a backend, which does not know what was put off before it was called.
+pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T> {
     let before = ATTEMPTING.replace(true);
     let result = catch_unwind(AssertUnwindSafe(f));
     ATTEMPTING.set(before);

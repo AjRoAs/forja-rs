@@ -1,4 +1,5 @@
 use crate::backend::{Backend, cpu::Cpu};
+use crate::backend::fusion::{self, Fusion};
 use crate::{DType, Error, Result};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -98,7 +99,8 @@ async fn open_web_gpu() -> Result<Device> {
     let adapter = find_web_adapter()
         .await
         .ok_or_else(|| Error::Device("the browser offers no WebGPU adapter".into()))?;
-    let device = Device(Arc::new(crate::backend::gpu::Gpu::open(adapter).await?));
+    let gpu = Arc::new(crate::backend::gpu::Gpu::open(adapter).await?);
+    let device = Device(fusion::Fuser::wrap(gpu));
     // Another call may have finished first, and tensors have to share one device.
     Ok(opened().entry("gpu:0".into()).or_insert(device).clone())
 }
@@ -118,6 +120,12 @@ impl Device {
     pub fn cpu() -> Device {
         static CPU: OnceLock<Device> = OnceLock::new();
         CPU.get_or_init(|| Device(Arc::new(Cpu))).clone()
+    }
+
+    /// A device that turns models into graphs: it computes on the CPU, and
+    /// [`crate::graph::Graph::capture`] records what runs on it. Every call makes another one.
+    pub fn capture() -> Device {
+        Device(Arc::new(crate::graph::capture::Tape::default()))
     }
 
     /// The first GPU a graphics API offers: discrete, then integrated, then through a vendor API.
@@ -376,11 +384,12 @@ impl Device {
     /// see [`Gpu::from_wgpu`](crate::backend::gpu::Gpu::from_wgpu). [`Device::open`] does not know
     /// it, so tensors have to share clones of this one.
     pub fn external(backend: impl Backend + 'static) -> Device {
-        Device(Arc::new(backend))
+        Device(fusion::Fuser::wrap(Arc::new(backend)))
     }
 
-    /// Starts the operations that wait in a queue of the program. They start by themselves soon
-    /// enough, unless the program is about to do something else for a while.
+    /// Starts the operations that wait in a queue of the program, also those put off by
+    /// [fusion](Device::set_fusion). They start by themselves soon enough, unless the program is
+    /// about to do something else for a while.
     pub fn flush(&self) -> Result<()> {
         self.0.flush()
     }
@@ -408,6 +417,17 @@ impl Device {
     /// next tensors fast, and given back anyway when an allocation fails.
     pub fn release_memory(&self) -> Result<()> {
         self.0.release_memory()
+    }
+
+    /// Sets how this device runs chains of element-by-element operations, for all its users, and
+    /// returns how it did. GPUs start with [`Fusion::On`], unless the environment variable
+    /// `FORJA_FUSION` is `off` or `wait`. Other devices are always [`Fusion::Off`].
+    pub fn set_fusion(&self, mode: Fusion) -> Fusion {
+        self.0.fuser().map_or(Fusion::Off, |f| f.set(mode))
+    }
+    /// What fusion has done on this device, if it has any.
+    pub fn fusion_counts(&self) -> Option<fusion::Counts> {
+        self.0.fuser().map(|f| f.counts())
     }
 
     /// Whether operations compute in `dtype` itself. `F32` and `I32` everywhere, and `F64`, `I64`
@@ -446,7 +466,15 @@ impl Device {
     }
 }
 
+/// Opens the backend of a device, with its operations fused where kernels can be generated.
 fn create(api: &str, arg: &str) -> Result<Arc<dyn Backend>> {
+    let backend = open_backend(api, arg)?;
+    #[cfg(any(feature = "gpu", feature = "native"))]
+    let backend = fusion::Fuser::wrap(backend);
+    Ok(backend)
+}
+
+fn open_backend(api: &str, arg: &str) -> Result<Arc<dyn Backend>> {
     #[allow(unused)]
     let index = || {
         arg.parse::<usize>()

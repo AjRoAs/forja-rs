@@ -38,7 +38,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32`, y en `f64`/`i64`/`u64` en CPU y NPU, no en GPU | ✅ | ✅ |
 | Pesos GPTQ, AWQ, bitsandbytes, NVFP4 y MX | ✅ lee los de Hugging Face; calibra GPTQ y AWQ | ✅ con una biblioteca por formato | 🟡 cuantiza en MXFP4 y NVFP4; no lee GPTQ, AWQ ni bitsandbytes |
 | Cuantización | 🟡 pesos en 22 formatos de GGUF, con matriz de importancia; esquema propio para pesos y activaciones, calibración y modelos enteros, sin guardar sus códigos en archivo; productos enteros solo en CPU; sin QAT | ✅ | 🟡 esquema propio, calibración y modelos enteros; sin QAT ni productos enteros, según su libro |
-| Compilación o fusión de operaciones | 🟡 grafos ONNX: plegado de constantes y de normalizaciones, `MatMul`+`Add` y traspuestas fusionadas; compilados enteros por QNN y OpenVINO | ✅ | ✅ |
+| Compilación o fusión de operaciones | 🟡 fusión automática de cadenas elemento a elemento en GPU, también al entrenar ([tiempos](#fusión-automática)), y captura de un modelo como grafo; en CPU no hay fusión. Grafos ONNX: plegado de constantes y de normalizaciones, `MatMul`+`Add` y traspuestas fusionadas; compilados enteros por QNN y OpenVINO | ✅ | ✅ |
 | Perfilado por capa | ✅ por capa y kernel, con gradientes, en el reloj del dispositivo y con el límite de este; se guarda y se compara. Una GPU cada vez | ✅ `torch.profiler` | ✅ `burn-instrument`, también con varias GPU |
 | Errores de la GPU capturables | ✅ `forja::attempt` | ✅ `torch.cuda.OutOfMemoryError` | ✅ `Result` en las lecturas |
 | Kernels compilados en disco | ✅ HIP, OpenCL, Vulkan y los propios de CUDA | ✅ los de `torch.compile`; los demás ya vienen compilados | ✅, y las variantes elegidas midiendo |
@@ -341,6 +341,27 @@ Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scrip
 - **Convolución con grupos o dilatación:** en CPU sigue copiando sus ventanas. En CUDA, HIP y OpenCL `Backend::convolve` las lee en su sitio, también para los gradientes: la de wav2vec2 baja de 3,3 a 0,61 ms.
 - **LSTM:** sin gradientes, `Backend::lstm` ejecuta la capa entera con sus dos direcciones: de 337 a 8,1 ms, a la par de cuDNN. Hasta 80 unidades, un solo grupo recorre toda la secuencia; por encima, un lanzamiento por paso reparte el producto por la GPU. Con mirillas usa `lstm_cell`; con gradientes, otras activaciones o recorte se sigue componiendo, y es mucho más lento.
 - **Columnas de CUDA:** medianas de 5 rondas alternadas, con carga de 16 a 46 y la GPU libre al empezar cada una.
+
+### Fusión automática
+
+Tiempo con fusión dividido entre el tiempo sin ella: **menos de 1 es más rápido**. `examples/fusion` alterna las dos formas en el mismo proceso, con todos los kernels ya compilados (`FORJA_FUSION=wait`). Los resultados son idénticos en todas las casillas.
+
+| | CUDA (RTX) | Vulkan (RTX) | OpenCL (RTX) | HIP (Radeon) | Vulkan (Radeon) |
+|---|---|---|---|---|---|
+| Transformer 128x3, 1x16, inferencia | 0,77 | 0,79 | 0,86 | 0,98 | 0,83 |
+| Transformer 128x3, 32x64, inferencia | 0,88 | 0,90 | 0,93 (a) | 0,94 | 0,88 |
+| Transformer 384x6, 16x256, inferencia | 0,86 | 0,90 | 0,89 | 0,94 | 0,91 |
+| CNN residual 16x3, 1x32x32, inferencia | 0,76 | 0,74 | 0,71 | 0,76 | 0,72 |
+| CNN residual 64x4, 32x32x32, inferencia | 0,81 | 0,66 | 0,68 | 0,72 | 0,67 |
+| Transformer 128x3, 1x16, entrenando | 0,62 | 0,54 | 0,64 | 0,73 | 0,55 |
+| Transformer 128x3, 32x64, entrenando | 0,71 | 0,70 | 0,71 | 0,82 | 0,80 |
+| Transformer 384x6, 16x256, entrenando | 0,91 | 0,82 | 0,90 | 1,00 (a) | 0,85 |
+| CNN residual 16x3, 1x32x32, entrenando | 0,78 | 0,69 | 0,83 | 0,76 (a) | 0,70 (a) |
+| CNN residual 64x4, 32x32x32, entrenando | 0,92 | 0,92 | 0,90 | 0,80 | 0,84 |
+
+- **Precisión de la tabla:** dos pasadas por dispositivo, con otros procesos en la máquina (carga de 7 a 28). Cada pasada queda a 0,03 del valor de su casilla de media, y a 0,14 como mucho. Las marcadas con (a) pasaron de 1 en alguna pasada; su valor es la mediana de 3 o 4 repeticiones más largas, junto a un control sin fusión en ninguno de los dos lados (0,92-1,04).
+- **Programas cortos, modo por defecto** (200 pasos de las redes pequeñas en inferencia, 11 repeticiones): transformer 1,02 en CUDA y 0,99 en Vulkan; CNN 1,03 y 1,05. Con 3000 pasos la CNN baja a 0,77-0,97 en CUDA y a 0,80-0,84 en Vulkan.
+- **transcribe-rs no cambia:** 8 modelos en Vulkan (RTX), 41 parejas cada uno, entre 0,97 y 1,03 y con el mismo texto. Casi todo su tiempo son productos y operaciones que ya iban en una pasada. No usa CUDA, así que ahí no está medido.
 
 ### Entre dispositivos, con forja-rs
 

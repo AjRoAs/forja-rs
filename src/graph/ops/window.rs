@@ -128,6 +128,28 @@ fn explicit_pads(n: &Node, r: usize) -> Vec<(usize, usize)> {
     (0..r).map(|d| (p[d] as usize, p[d + r] as usize)).collect()
 }
 
+/// The `[start, end, step]` that a `Slice` takes of every axis, for engines. `None` if they are not
+/// constant or go backwards.
+#[cfg(feature = "npu")]
+pub(crate) fn slice_ranges(g: &Graph, n: &Node) -> Option<Vec<[usize; 3]>> {
+    let shape = g.values[n.input(0)?].shape.as_ref()?;
+    let (starts, ends) = (g.ints_of(n, "starts", 1)?, g.ints_of(n, "ends", 2)?);
+    let given = |name: &str, i: usize, default: Vec<i64>| match n.input(i) {
+        Some(_) => g.ints_of(n, name, i),
+        None => Some(n.ints(name).unwrap_or(default)),
+    };
+    let axes = given("axes", 3, (0..starts.len() as i64).collect())?;
+    let steps = given("steps", 4, vec![1; starts.len()])?;
+    let mut out: Vec<[usize; 3]> = shape.iter().map(|&d| [0, d, 1]).collect();
+    for i in 0..starts.len() {
+        let a = axis(axes[i], shape.len());
+        let dim = shape[a] as i64;
+        let at = |v: i64| if v < 0 { v.saturating_add(dim) } else { v }.clamp(0, dim) as usize;
+        out[a] = [at(starts[i]), at(ends[i]), usize::try_from(steps[i]).ok().filter(|&s| s > 0)?];
+    }
+    out.iter().all(|r| r[0] < r[1]).then_some(out)
+}
+
 /// Padding `(before, after)` per spatial axis of a convolution or pooling, `auto_pad` included.
 pub(crate) fn window_pads(
     n: &Node,

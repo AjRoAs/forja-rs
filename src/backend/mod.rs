@@ -20,6 +20,8 @@ mod cpu_packed;
 pub(crate) mod dynlib;
 pub(crate) mod elements;
 pub(crate) mod fft;
+#[cfg_attr(not(any(feature = "gpu", feature = "native")), allow(dead_code))]
+pub mod fusion;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "native")]
@@ -77,6 +79,35 @@ pub enum Unary {
     /// `1 - erf(x)`, with full relative precision where it is small.
     Erfc,
     Floor,
+}
+
+// Only generated and GPU kernels number the operations.
+#[cfg_attr(not(any(feature = "gpu", feature = "native")), allow(dead_code))]
+impl Unary {
+    /// Its number in the kernels, and the constant it carries.
+    pub(crate) fn code(self) -> (usize, Option<f32>) {
+        match self {
+            Unary::Neg => (0, None),
+            Unary::Exp => (1, None),
+            Unary::Ln => (2, None),
+            Unary::Sqrt => (3, None),
+            Unary::Abs => (4, None),
+            Unary::Tanh => (5, None),
+            Unary::Sigmoid => (6, None),
+            Unary::Relu => (7, None),
+            Unary::Step => (8, None),
+            Unary::Gelu => (9, None),
+            Unary::GeluGrad => (10, None),
+            Unary::AddScalar(c) => (11, Some(c)),
+            Unary::MulScalar(c) => (12, Some(c)),
+            Unary::PowScalar(c) => (13, Some(c)),
+            Unary::Sin => (14, None),
+            Unary::Cos => (15, None),
+            Unary::Erf => (16, None),
+            Unary::Floor => (17, None),
+            Unary::Erfc => (18, None),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,6 +421,13 @@ pub struct Rotary {
     pub interleaved: bool,
 }
 
+/// FNV-1a, ignoring the carriage returns that git may add on Windows.
+#[cfg_attr(not(any(feature = "gpu", feature = "native")), allow(dead_code))]
+pub(crate) fn hash(text: &str) -> u64 {
+    let bytes = text.bytes().filter(|b| *b != b'\r');
+    bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+}
+
 pub trait Backend: Send + Sync {
     fn name(&self) -> String;
     /// The memory of the device, if it can tell. `free` is what this process can still take.
@@ -420,7 +458,7 @@ pub trait Backend: Send + Sync {
     }
     /// Waits for everything launched.
     fn sync(&self) -> Result<()> {
-        crate::attempt(|| drop(self.download(&self.upload(vec![0]), 1)))
+        crate::failure::caught(|| drop(self.download(&self.upload(vec![0]), 1)))
     }
     /// What times the kernels of this device. `None` for those that compute in the host, whose
     /// operations are timed there, and for those that cannot tell.
@@ -433,7 +471,7 @@ pub trait Backend: Send + Sync {
     /// The same without blocking, for browsers. The work is submitted by the call, not when the
     /// future is first polled. Elsewhere it blocks and returns a finished future.
     fn download_async(&self, a: &Buf, words: usize) -> Download {
-        Box::pin(std::future::ready(crate::attempt(|| self.download(a, words))))
+        Box::pin(std::future::ready(crate::failure::caught(|| self.download(a, words))))
     }
     /// Several [`Backend::download`]s, with a single wait where the backend can.
     fn download_many(&self, parts: &[(&Buf, usize)]) -> Vec<Vec<u32>> {
@@ -648,6 +686,27 @@ pub trait Backend: Send + Sync {
     fn custom(&self, _k: &Kernel, _inputs: &[&Buf], _params: &[u32], _out_words: usize) -> Option<Buf> {
         None
     }
+    /// What generated kernels can take, for a backend that has [`Backend::fused`].
+    fn fusion_limits(&self) -> Option<fusion::Limits> {
+        None
+    }
+    /// Builds the kernel of a chain of operations, to be found by `key`. False when this device has
+    /// no compiler.
+    fn compile(&self, _key: &str, _p: &fusion::Program) -> crate::Result<bool> {
+        Ok(false)
+    }
+    /// Runs a kernel that [`Backend::compile`] built, with a new buffer for each output.
+    fn fused(&self, _key: &str, _p: &fusion::Program, _inputs: &[&Buf]) -> Option<Vec<Buf>> {
+        None
+    }
+    /// The layer that puts operations off, if the device has one.
+    fn fuser(&self) -> Option<&fusion::Fuser> {
+        None
+    }
+    /// What records operations as a graph, on the device of [`crate::Device::capture`].
+    fn tape(&self) -> Option<&crate::graph::capture::Tape> {
+        None
+    }
     /// The runtime that compiles whole graphs for this device, used by
     /// [`crate::graph::Session`]. `None`: graphs run node by node.
     fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
@@ -720,7 +779,7 @@ pub(crate) fn group_rows(idx: &[u32], rows: usize) -> Vec<u32> {
 }
 
 /// Neighbours folded by one pass of a GPU tree reduction, which also keeps sums accurate.
-#[cfg(any(feature = "gpu", feature = "native", all(feature = "webgl", target_arch = "wasm32")))]
+#[cfg_attr(not(any(feature = "gpu", feature = "native", all(feature = "webgl", target_arch = "wasm32"))), allow(dead_code))]
 pub(crate) const REDUCE_FAN: usize = 64;
 
 /// How a GPU cuts the inner axis of a product: `(parts, inner size of each part)`.
@@ -738,17 +797,16 @@ pub(crate) fn split_inner(d: &MatMul) -> (usize, usize) {
 }
 
 /// Whether a GPU should widen `weights` packed values and use its plain product for `m` rows of
-/// activations: the kernels for packed ones unpack them again every 4 rows. Where memory is slow,
-/// as it is for integrated GPUs, that costs less than reading the wide copy. Never when the copy
-/// would take more than 256 MiB, since the type was chosen to save memory.
+/// activations: the kernels for packed ones unpack them again every 4 rows. `rows` tells up to how
+/// many of them those are faster on this backend, for quantized types and for the others. Never
+/// when the copy would take more than 256 MiB, since the type was chosen to save memory.
+///
+/// Measured on CUDA, HIP and Vulkan. Measuring on the user's machine instead was considered and left
+/// out: these limits lose about 1% to the best choice on CUDA and HIP, while a machine busy with
+/// something else measures anything.
 #[cfg(any(feature = "gpu", feature = "native"))]
-pub(crate) fn widen_packed(ty: DType, m: usize, weights: usize, slow_memory: bool) -> bool {
-    let rows = match (slow_memory, ty.is_quantized()) {
-        (true, _) => 32,
-        (false, true) => 8,
-        (false, false) => 16,
-    };
-    m > rows && weights <= 1 << 26
+pub(crate) fn widen_packed(ty: DType, m: usize, weights: usize, rows: [usize; 2]) -> bool {
+    m > rows[!ty.is_quantized() as usize] && weights <= 1 << 26
 }
 
 /// Rounds a buffer size up so that released buffers fit later requests.

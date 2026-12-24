@@ -2,7 +2,7 @@
 //! kinds of operator for the engines that compile graphs.
 //!
 //! - Pass-through nodes (`Identity`, `Dropout` at inference, `Reshape` to the same shape) go.
-//! - `BatchNormalization`, and `Mul`/`Add` by per-channel constants, after a `Conv` or `Gemm`
+//! - `BatchNormalization`, and `Mul`/`Div`/`Add`/`Sub` by per-channel constants, after a `Conv` or `Gemm`
 //!   fold into its weights and bias. Alone, `BatchNormalization` becomes `Mul` and `Add`.
 //! - `MatMul` by a constant matrix followed by `Add` of a constant row becomes one `Gemm` with the
 //!   weights transposed, the layout of forja's linear layers.
@@ -154,6 +154,11 @@ impl Graph {
             "Sub" if n.input(0) == Some(x) => {
                 let c = per_channel(n.input(1)?)?;
                 Some((vec![1.0; channels], c.iter().map(|v| -v).collect()))
+            }
+            "Div" if n.input(0) == Some(x) => {
+                let c = per_channel(n.input(1)?)?;
+                let inverse: Vec<f32> = c.iter().map(|v| 1.0 / v).collect();
+                inverse.iter().all(|v| v.is_normal()).then(|| (inverse, vec![0.0; channels]))
             }
             _ => None,
         }

@@ -1,0 +1,142 @@
+//! Generated kernels in the C dialect of `kernels.c`.
+
+use super::*;
+use crate::backend::fusion::{Language, Program};
+
+/// Inputs are called `a0`, `a1`... and outputs `o0`, `o1`..., all of 32-bit words.
+struct C;
+
+fn c(ty: DType) -> &'static str {
+    if ty == DType::I32 { "int" } else { "float" }
+}
+
+impl Language for C {
+    fn index(&self, name: &str, value: &str) -> String {
+        format!("const idx {name} = {value};\n")
+    }
+    fn value(&self, name: &str, ty: DType, value: &str) -> String {
+        format!("const {} {name} = {value};\n", c(ty))
+    }
+    fn accumulator(&self, ty: DType, start: &str) -> String {
+        format!("{} acc = {start};\n", c(ty))
+    }
+    fn masked(&self, x: &str, zero: &str) -> String {
+        format!("AS_FLOAT(AS_BITS({x}) ^ {zero})")
+    }
+    fn each(&self, from: &str, condition: &str) -> String {
+        format!("for (idx j = {from}; {condition}; j++) {{\n")
+    }
+    fn param(&self, k: usize) -> String {
+        format!("PARAM({k})")
+    }
+    fn read(&self, input: usize, at: &str, ty: DType) -> String {
+        if ty == DType::I32 { format!("(int)a{input}[{at}]") } else { format!("AS_FLOAT(a{input}[{at}])") }
+    }
+    fn store(&self, output: usize, ty: DType, value: &str) -> String {
+        let bits = if ty == DType::I32 { format!("(idx){value}") } else { format!("AS_BITS({value})") };
+        format!("o{output}[i] = {bits};\n")
+    }
+    /// The formulas of `unary` in `kernels.c`.
+    fn unary(&self, op: Unary, x: &str, c: &str) -> String {
+        match op {
+            Unary::Neg => format!("-{x}"),
+            Unary::Exp => format!("F(exp)({x})"),
+            Unary::Ln => format!("F(log)({x})"),
+            Unary::Sqrt => format!("F(sqrt)({x})"),
+            Unary::Abs => format!("F(fabs)({x})"),
+            Unary::Tanh => format!("F(tanh)({x})"),
+            Unary::Sigmoid => format!("1.0f / (1.0f + F(exp)(-{x}))"),
+            Unary::Relu => format!("{x} > 0.0f ? {x} : 0.0f"),
+            Unary::Step => format!("{x} > 0.0f ? 1.0f : 0.0f"),
+            Unary::Gelu => format!("0.5f * {x} * (1.0f + gelu_tanh({x}))"),
+            Unary::GeluGrad => format!(
+                "0.5f * (1.0f + gelu_tanh({x})) + 0.5f * {x} * (1.0f - gelu_tanh({x}) * gelu_tanh({x})) \
+                 * A * (1.0f + 3.0f * B * {x} * {x})"
+            ),
+            Unary::AddScalar(_) => format!("{x} + {c}"),
+            Unary::MulScalar(_) => format!("{x} * {c}"),
+            Unary::PowScalar(_) => format!("F(pow)({x}, {c})"),
+            Unary::Sin => format!("F(sin)({x})"),
+            Unary::Cos => format!("F(cos)({x})"),
+            Unary::Erf => format!("F(erf)({x})"),
+            Unary::Erfc => format!("F(erfc)({x})"),
+            Unary::Floor => format!("F(floor)({x})"),
+        }
+    }
+    /// Those of `binary` and `binary_int`. Unsigned arithmetic wraps around.
+    fn binary(&self, ty: DType, op: Binary, x: &str, y: &str) -> String {
+        if ty != DType::I32 {
+            return match op {
+                Binary::Add => format!("{x} + {y}"),
+                Binary::Sub => format!("{x} - {y}"),
+                Binary::Mul => format!("{x} * {y}"),
+                Binary::Div => format!("{x} / {y}"),
+                Binary::Eq => format!("{x} == {y} ? 1.0f : 0.0f"),
+                Binary::Lt => format!("{x} < {y} ? 1.0f : 0.0f"),
+                Binary::Le => format!("{x} <= {y} ? 1.0f : 0.0f"),
+                Binary::Max => format!("{x} > {y} || {x} != {x} ? {x} : {y}"),
+                Binary::Min => format!("{x} < {y} || {x} != {x} ? {x} : {y}"),
+                Binary::Pow => format!("F(pow)({x}, {y})"),
+                Binary::Keep => format!("{y} != 0.0f ? {x} : 0.0f"),
+                Binary::Atan2 => format!("F(atan2)({x}, {y})"),
+                Binary::Rem => format!("F(fmod)({x}, {y})"),
+                _ => unreachable!("{op:?} on floats"),
+            };
+        }
+        match op {
+            Binary::Add => format!("(int)((idx){x} + (idx){y})"),
+            Binary::Sub => format!("(int)((idx){x} - (idx){y})"),
+            Binary::Mul => format!("(int)((idx){x} * (idx){y})"),
+            Binary::Eq => format!("{x} == {y}"),
+            Binary::Lt => format!("{x} < {y}"),
+            Binary::Le => format!("{x} <= {y}"),
+            Binary::Max => format!("{x} > {y} ? {x} : {y}"),
+            Binary::Min => format!("{x} < {y} ? {x} : {y}"),
+            Binary::Pow => format!("pow_int({x}, {y})"),
+            Binary::Keep => format!("{y} ? {x} : 0"),
+            Binary::Rem => format!("{y} == 0 || {y} == -1 ? 0 : {x} % {y}"),
+            Binary::And => format!("{x} & {y}"),
+            Binary::Or => format!("{x} | {y}"),
+            Binary::Xor => format!("{x} ^ {y}"),
+            Binary::Shl => format!("(idx){y} < 32u ? (int)((idx){x} << {y}) : 0"),
+            Binary::Shr => format!("{x} >> ((idx){y} < 32u ? {y} : 31)"),
+            Binary::Div | Binary::Atan2 => unreachable!("{op:?} on integers"),
+        }
+    }
+    fn cast(&self, to: DType, x: &str) -> String {
+        if to == DType::I32 { format!("TO_INT({x})") } else { format!("(float){x}") }
+    }
+    fn bits(&self, to: DType, x: &str) -> String {
+        if to == DType::I32 { format!("(int)AS_BITS({x})") } else { format!("AS_FLOAT((idx){x})") }
+    }
+    fn seed(&self, _op: Reduce) -> Option<&'static str> {
+        None
+    }
+    fn join(&self, ty: DType, op: Reduce, acc: &str, v: &str) -> String {
+        let nan = if ty == DType::I32 { String::new() } else { format!(" || {v} != {v}") };
+        match op {
+            Reduce::Sum => self.binary(ty, Binary::Add, acc, v),
+            Reduce::Prod => self.binary(ty, Binary::Mul, acc, v),
+            Reduce::Max => format!("{v} > {acc}{nan} ? {v} : {acc}"),
+            Reduce::Min => format!("{v} < {acc}{nan} ? {v} : {acc}"),
+        }
+    }
+}
+
+/// The function of that name in `kernels.c`, which is not in its prelude.
+fn pow_int() -> &'static str {
+    let source = include_str!("kernels.c");
+    let start = source.find("FN int pow_int").expect("kernels.c has pow_int");
+    let len = source[start..].find("\n}\n").expect("a whole function") + 3;
+    &source[start..start + len]
+}
+
+/// The kernel `name` for `p`, whose buffers are the outputs and then the inputs.
+pub(super) fn source(p: &Program, name: &str) -> String {
+    let outputs = (0..p.outputs.len()).map(|o| format!("GLOBAL idx* o{o}, "));
+    let reads = (0..p.inputs()).map(|a| format!("GLOBAL const idx* a{a}, "));
+    let buffers: String = outputs.chain(reads).collect();
+    let body = p.body(&C);
+    let helpers = if body.contains("pow_int") { pow_int() } else { "" };
+    format!("{helpers}KERNEL {name}({buffers}Params p) {{\nITEM;\n{body}}}\n")
+}

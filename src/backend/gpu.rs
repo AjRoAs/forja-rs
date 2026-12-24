@@ -8,6 +8,8 @@
 //! results, errors are kept until then, and buffers are destroyed by hand, so that their memory
 //! does not wait for the garbage collector.
 
+mod fused;
+
 use super::cache::Entry;
 use super::elements::{Minifloat, Special};
 use super::*;
@@ -447,6 +449,91 @@ const TANH_FN: &str = "fn th(x: f32) -> f32 {\n\
              - 1.0 / 3.0) * z;\n\
     return x + x * s;\n}\n";
 
+/// Its name in kernels and its value for `x` and the constant `c`.
+fn unary_formula(op: Unary) -> (&'static str, &'static str) {
+    match op {
+        Unary::Neg => ("neg", "-x"),
+        Unary::Exp => ("exp", "exp(x)"),
+        Unary::Ln => ("ln", "ln(x)"),
+        Unary::Sqrt => ("sqrt", "sqrt(x)"),
+        Unary::Abs => ("abs", "abs(x)"),
+        Unary::Tanh => ("tanh", "th(x)"),
+        Unary::Sigmoid => ("sigmoid", "1.0 / (1.0 + exp(-x))"),
+        Unary::Relu => ("relu", "max(x, 0.0)"),
+        Unary::Step => ("step", "select(0.0, 1.0, x > 0.0)"),
+        Unary::Gelu => ("gelu", "0.5 * x * (1.0 + gt(x))"),
+        Unary::GeluGrad => (
+            "gelu_grad",
+            "0.5 * (1.0 + gt(x)) + 0.5 * x * (1.0 - gt(x) * gt(x)) * GA * (1.0 + 3.0 * GB * x * x)",
+        ),
+        Unary::AddScalar(_) => ("adds", "x + c"),
+        Unary::MulScalar(_) => ("muls", "x * c"),
+        Unary::PowScalar(_) => ("pows", "pw(x, c)"),
+        Unary::Sin => ("sin", "sin(x)"),
+        Unary::Cos => ("cos", "cos(x)"),
+        Unary::Erf => ("erf", "erf(x)"),
+        Unary::Erfc => ("erfc", "erfc(x)"),
+        Unary::Floor => ("floor", "floor(x)"),
+    }
+}
+
+/// The functions that [`unary_formula`] calls.
+fn unary_helpers() -> String {
+    format!(
+        "const GA = {:?};\nconst GB = {:?};\n\
+         fn gt(x: f32) -> f32 {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{POW_FN}{LN_FN}{TANH_FN}{}\n",
+        cpu::GELU_A,
+        cpu::GELU_B,
+        erf_wgsl(),
+    )
+}
+
+/// Its name in kernels, its value for `x` and `y` as a number of type `ty`, also from the
+/// comparisons, and the functions that this calls.
+fn binary_formula(ty: DType, op: Binary) -> (String, String, &'static str) {
+    let float = ty == DType::F32;
+    let (name, expr) = match op {
+        Binary::Add => ("add", "x + y"),
+        Binary::Sub => ("sub", "x - y"),
+        Binary::Mul => ("mul", "x * y"),
+        Binary::Div if float => ("div", "dv(x, y)"),
+        Binary::Div => ("div", "x / y"),
+        Binary::Eq => ("eq", "x == y"),
+        Binary::Lt => ("lt", "x < y"),
+        Binary::Le => ("le", "x <= y"),
+        Binary::Max => ("max", if float { "mx(x, y)" } else { "max(x, y)" }),
+        Binary::Min => ("min", if float { "mn(x, y)" } else { "min(x, y)" }),
+        Binary::Pow => ("pow", if float { "pw(x, y)" } else { "pwi(x, y)" }),
+        Binary::Keep => ("keep", ""),
+        Binary::Atan2 => ("atan2", "angle(x, y)"),
+        Binary::Rem => ("rem", if float { "rem(x, y)" } else { "select(x % y, 0, y == 0 || y == -1)" }),
+        Binary::And => ("and", "x & y"),
+        Binary::Or => ("or", "x | y"),
+        Binary::Xor => ("xor", "x ^ y"),
+        Binary::Shl => ("shl", "select(0, x << (u32(y) & 31u), u32(y) < 32u)"),
+        Binary::Shr => ("shr", "x >> min(u32(y), 31u)"),
+    };
+    let functions = match op {
+        Binary::Pow if float => POW_FN,
+        Binary::Pow => POW_INT_FN,
+        Binary::Div if float => DIV_FN,
+        Binary::Max | Binary::Min if float => NAN_FN,
+        Binary::Atan2 => ATAN2_FN,
+        Binary::Rem if float => REM_FN,
+        _ => "",
+    };
+    let ty = wgsl(ty);
+    let expr = match op {
+        Binary::Keep => format!("select({ty}(0), x, y != {ty}(0))"),
+        _ => format!("{ty}({expr})"),
+    };
+    (format!("{name}_{ty}"), expr, functions)
+}
+
+/// `w[i]` as an integer. The conversion of WGSL clamps to the largest `f32` that fits, not to the
+/// largest `i32`.
+const TO_INT: &str = "select(i32(w[i]), 2147483647, w[i] >= 2147483648.0)";
+
 fn grid(len: usize) -> [u32; 3] {
     let groups = len.div_ceil(GROUP).max(1);
     let x = groups.min(MAX_GROUPS);
@@ -653,6 +740,21 @@ impl Gpu {
         Ok(buf)
     }
 
+    fn pipeline(&self, key: &str, source: String) -> wgpu::ComputePipeline {
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(key),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
+        });
+        self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(key),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: self.compiled.as_ref().map(|c| &c.0),
+        })
+    }
+
     fn run(
         &self,
         key: &str,
@@ -681,22 +783,7 @@ impl Gpu {
         let pipeline = match st.pipelines.get(key) {
             Some(p) => p.clone(),
             None => {
-                let module = self
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(key),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Owned(source())),
-                    });
-                let p = self
-                    .device
-                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                        label: Some(key),
-                        layout: None,
-                        module: &module,
-                        entry_point: Some("main"),
-                        compilation_options: Default::default(),
-                        cache: self.compiled.as_ref().map(|c| &c.0),
-                    });
+                let p = self.pipeline(key, source());
                 st.fresh += 1;
                 st.pipelines.insert(key.to_string(), p.clone());
                 p
@@ -735,7 +822,7 @@ impl Gpu {
             pipeline,
             group,
             size,
-            mark: mark.map(|m| (m, key.to_string())),
+            mark: mark.map(|m| (m, fusion::label(key))),
         });
         if st.queued.len() >= self.batch {
             Gpu::flush(self, &mut st, None);
@@ -1503,7 +1590,7 @@ impl Backend for Gpu {
         self.release()
     }
     fn flush(&self) -> Result<()> {
-        crate::attempt(|| Gpu::flush(self, &mut lock(&self.state), None))
+        crate::failure::caught(|| Gpu::flush(self, &mut lock(&self.state), None))
     }
     fn sync(&self) -> Result<()> {
         Backend::flush(self)?;
@@ -1614,13 +1701,7 @@ impl Backend for Gpu {
         }
         // Elements per invocation, and what it writes.
         let (per, body) = match (from, to) {
-            (DType::F32, DType::I32) => {
-                // The conversion clamps to the largest `f32` that fits, not to the largest `i32`.
-                (
-                    1,
-                    "o[i] = select(i32(w[i]), 2147483647, w[i] >= 2147483648.0);",
-                )
-            }
+            (DType::F32, DType::I32) => (1, &*format!("o[i] = {TO_INT};")),
             (DType::I32, DType::F32) => (1, "o[i] = f32(w[i]);"),
             (DType::F32, DType::F16) => (
                 2,
@@ -1686,7 +1767,7 @@ impl Backend for Gpu {
     /// Unpacks every weight once per 4 rows of `a`, so it is for few rows. 32 neighbouring
     /// invocations share a row of `w` and add up what they got.
     fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {
-        if widen_packed(ty, m, n * k, self.integrated) {
+        if widen_packed(ty, m, n * k, if self.integrated { [32, 32] } else { [4, 64] }) {
             return None;
         }
         // Rows of `a` at a time.
@@ -1778,45 +1859,12 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     }
 
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
-        let (name, expr, c) = match op {
-            Unary::Neg => ("neg", "-x", 0.0),
-            Unary::Exp => ("exp", "exp(x)", 0.0),
-            Unary::Ln => ("ln", "ln(x)", 0.0),
-            Unary::Sqrt => ("sqrt", "sqrt(x)", 0.0),
-            Unary::Abs => ("abs", "abs(x)", 0.0),
-            Unary::Tanh => ("tanh", "th(x)", 0.0),
-            Unary::Sigmoid => ("sigmoid", "1.0 / (1.0 + exp(-x))", 0.0),
-            Unary::Relu => ("relu", "max(x, 0.0)", 0.0),
-            Unary::Step => ("step", "select(0.0, 1.0, x > 0.0)", 0.0),
-            Unary::Gelu => ("gelu", "0.5 * x * (1.0 + gt(x))", 0.0),
-            Unary::GeluGrad => (
-                "gelu_grad",
-                "0.5 * (1.0 + gt(x)) + 0.5 * x * (1.0 - gt(x) * gt(x)) * GA * (1.0 + 3.0 * GB * x * x)",
-                0.0,
-            ),
-            Unary::AddScalar(c) => ("adds", "x + c", c),
-            Unary::MulScalar(c) => ("muls", "x * c", c),
-            Unary::PowScalar(c) => ("pows", "pw(x, c)", c),
-            Unary::Sin => ("sin", "sin(x)", 0.0),
-            Unary::Cos => ("cos", "cos(x)", 0.0),
-            Unary::Erf => ("erf", "erf(x)", 0.0),
-            Unary::Erfc => ("erfc", "erfc(x)", 0.0),
-            Unary::Floor => ("floor", "floor(x)", 0.0),
-        };
+        let (name, expr) = unary_formula(op);
+        let c = op.code().1.unwrap_or(0.0);
         let size = grid(len);
         let source = || {
-            format!(
-                "const GA = {:?};\nconst GB = {:?};\n\
-                 fn gt(x: f32) -> f32 {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{POW_FN}{LN_FN}{TANH_FN}{}\n{}",
-                cpu::GELU_A,
-                cpu::GELU_B,
-                erf_wgsl(),
-                elementwise(
-                    "f32",
-                    &[("a", "f32")],
-                    &format!("let c = bitcast<f32>(p[2]);\nlet x = a[i];\no[i] = {expr};")
-                )
-            )
+            let body = format!("let c = bitcast<f32>(p[2]);\nlet x = a[i];\no[i] = {expr};");
+            unary_helpers() + &elementwise("f32", &[("a", "f32")], &body)
         };
         self.run(
             name,
@@ -1838,44 +1886,8 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         sa: &[usize],
         sb: &[usize],
     ) -> Buf {
-        let float = ty == DType::F32;
-        let (name, expr) = match op {
-            Binary::Add => ("add", "x + y"),
-            Binary::Sub => ("sub", "x - y"),
-            Binary::Mul => ("mul", "x * y"),
-            Binary::Div if float => ("div", "dv(x, y)"),
-            Binary::Div => ("div", "x / y"),
-            Binary::Eq => ("eq", "x == y"),
-            Binary::Lt => ("lt", "x < y"),
-            Binary::Le => ("le", "x <= y"),
-            Binary::Max => ("max", if float { "mx(x, y)" } else { "max(x, y)" }),
-            Binary::Min => ("min", if float { "mn(x, y)" } else { "min(x, y)" }),
-            Binary::Pow => ("pow", if float { "pw(x, y)" } else { "pwi(x, y)" }),
-            Binary::Keep => ("keep", ""),
-            Binary::Atan2 => ("atan2", "angle(x, y)"),
-            Binary::Rem => ("rem", if float { "rem(x, y)" } else { "select(x % y, 0, y == 0 || y == -1)" }),
-            Binary::And => ("and", "x & y"),
-            Binary::Or => ("or", "x | y"),
-            Binary::Xor => ("xor", "x ^ y"),
-            Binary::Shl => ("shl", "select(0, x << (u32(y) & 31u), u32(y) < 32u)"),
-            Binary::Shr => ("shr", "x >> min(u32(y), 31u)"),
-        };
-        // Numbers, also from the comparisons.
+        let (name, expr, funcs) = binary_formula(ty, op);
         let ty = wgsl(ty);
-        let expr = match op {
-            Binary::Keep => format!("select({ty}(0), x, y != {ty}(0))"),
-            _ => format!("{ty}({expr})"),
-        };
-        let name = format!("{name}_{ty}");
-        let funcs = match op {
-            Binary::Pow if float => POW_FN,
-            Binary::Pow => POW_INT_FN,
-            Binary::Div if float => DIV_FN,
-            Binary::Max | Binary::Min if float => NAN_FN,
-            Binary::Atan2 => ATAN2_FN,
-            Binary::Rem if float => REM_FN,
-            _ => "",
-        };
         let len: usize = shape.iter().product();
         let size = grid(len);
         let inputs = [("a", ty), ("b", ty)];
@@ -2471,6 +2483,30 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         // A binding cannot be empty.
         let params = if params.is_empty() { vec![0] } else { params.to_vec() };
         Some(self.run(&format!("shader_{}", s.name), source, &bufs, params, out_words, groups))
+    }
+
+    fn fusion_limits(&self) -> Option<fusion::Limits> {
+        // One is for the parameters.
+        let buffers = self.device.limits().max_storage_buffers_per_shader_stage as usize - 1;
+        Some(fusion::Limits { buffers: buffers.min(16), params: 256, alone: &[] })
+    }
+    fn compile(&self, key: &str, program: &fusion::Program) -> Result<bool> {
+        let pipeline = self.pipeline(key, fused::source(program));
+        let mut st = lock(&self.state);
+        st.pipelines.insert(key.to_string(), pipeline);
+        st.fresh += 1;
+        Ok(true)
+    }
+
+    fn fused(&self, key: &str, program: &fusion::Program, inputs: &[&Buf]) -> Option<Vec<Buf>> {
+        let size = grid(program.len);
+        let mut params = vec![size[0] * GROUP as u32, program.len as u32];
+        params.extend(program.params());
+        let outputs: Vec<GpuBuf> = program.outputs.iter().map(|_| self.alloc(program.len)).collect();
+        let made: Vec<&wgpu::Buffer> = outputs.iter().flat_map(|o| &o.buf).collect();
+        let bufs: Vec<&wgpu::Buffer> = inputs.iter().map(|b| raw(b)).chain(made[1..].iter().copied()).collect();
+        self.run_into(key, || fused::source(program), made[0], &bufs, params, size);
+        Some(outputs.into_iter().map(|o| Arc::new(o) as Buf).collect())
     }
 
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {

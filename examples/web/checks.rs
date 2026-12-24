@@ -3,7 +3,7 @@
 
 use forja::nn::Param;
 use forja::optim::clip_grad_norm_async;
-use forja::{DType, Device, Rng, ScatterReduce, Tensor, io, nn, no_grad};
+use forja::{DType, Device, Fusion, Rng, ScatterReduce, Tensor, io, nn, no_grad};
 use std::collections::BTreeMap;
 
 #[path = "../../tests/cases/loss.rs"]
@@ -56,6 +56,8 @@ pub async fn run(
     start: impl Fn(&str),
     mut end: impl FnMut(&str, Result<(), String>),
 ) -> forja::Result<()> {
+    // So that every case also tests the shaders that fusion generates.
+    dev.set_fusion(Fusion::Wait);
     let mut number = 0;
     let mut wanted = |name: &str| {
         number += 1;

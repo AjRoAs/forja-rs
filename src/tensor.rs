@@ -1,7 +1,7 @@
 use crate::backend::{Binary, Buf, Conv, Download, Fold, MatMul, Reduce, Unary, View, Windows};
 use crate::backend::cpu::wide;
-use crate::failure::fail;
-use crate::{DType, Device, Result, Rng, attempt, profile, quant};
+use crate::failure::{caught, fail};
+use crate::{DType, Device, Result, Rng, profile, quant};
 
 // Operations by topic, in files of their own.
 #[path = "tensor/activation.rs"]
@@ -335,6 +335,13 @@ impl Tensor {
 
     // ---- access ----
 
+    pub(crate) fn buffer(&self) -> &Buf {
+        &self.0.buf
+    }
+    /// The same tensor in another buffer.
+    pub(crate) fn with_buffer(&self, buf: Buf) -> Tensor {
+        Tensor::typed_leaf(self.device(), buf, self.shape().to_vec(), self.dtype(), false)
+    }
     pub fn shape(&self) -> &[usize] {
         &self.0.shape
     }
@@ -368,7 +375,7 @@ impl Tensor {
     /// [`Tensor::to_vec_async`] with the failures of the GPU as an error. Where the program can
     /// wait, [`attempt`](crate::attempt) does it for [`Tensor::to_vec`] and everything else.
     pub fn try_to_vec_async(&self) -> impl Future<Output = Result<Vec<f32>>> + Send + use<> {
-        let words = attempt(|| self.detach().to_dtype(DType::F32).try_words_async());
+        let words = caught(|| self.detach().to_dtype(DType::F32).try_words_async());
         async { Ok(bytemuck::cast_vec(words?.await?)) }
     }
     /// The buffer of a tensor on `gpu:N` or on [`Gpu::from_wgpu`](crate::backend::gpu::Gpu), for
@@ -379,7 +386,11 @@ impl Tensor {
     /// work is submitted: its buffer goes to another tensor afterwards. Do not write to it.
     #[cfg(feature = "gpu")]
     pub fn wgpu_buffer(&self) -> Option<wgpu::Buffer> {
-        crate::backend::gpu::Gpu::buffer(&self.0.buf).cloned()
+        let buf = match self.device().0.fuser() {
+            Some(f) => f.force(&self.0.buf),
+            None => self.0.buf.clone(),
+        };
+        crate::backend::gpu::Gpu::buffer(&buf).cloned()
     }
     /// [`Tensor::to_vec`] for browsers, where a program cannot wait for the GPU. The call submits
     /// the pending work, before the future is awaited. The same code also runs elsewhere, but there

@@ -49,6 +49,7 @@ pub struct KernelTime {
     pub layer: String,
     pub phase: Phase,
     pub kernel: String,
+    /// 0 for the part of a fused kernel that counts as launched by another layer.
     pub launches: u64,
     pub seconds: f64,
 }

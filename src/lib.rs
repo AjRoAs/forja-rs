@@ -28,6 +28,7 @@ mod tensor;
 
 pub use backend::cpu::set_cpu_cache;
 pub use blocks::{BlockFormat, BlockWeight};
+pub use backend::fusion::Fusion;
 pub use device::{Device, DeviceInfo, DeviceKind, DeviceMemory, MemoryUsage, Status};
 pub use dtype::DType;
 pub use failure::attempt;

@@ -7,7 +7,7 @@
 //! goes in only where a consumer needs the other one.
 
 use super::*;
-use crate::graph::{Compiled, Engine, Graph, Kind, Node, axis, per_axis, permute, window_pads};
+use crate::graph::{Compiled, Engine, Graph, Kind, Node, axis, per_axis, permute, slice_ranges, window_pads};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -25,6 +25,8 @@ enum P {
     Bool(&'static [u8], bool),
     /// A static `uint32` tensor with its shape.
     Ints(&'static [u8], Vec<usize>, Vec<u32>),
+    /// The same, declared `int32`.
+    Signed(&'static [u8], Vec<usize>, Vec<u32>),
 }
 
 /// Memory that tensors of a graph point to: QNN reads static data at finalization.
@@ -107,10 +109,11 @@ impl Builder<'_> {
         self.tensor(QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_FLOAT_32, dims, Some(p))
     }
 
-    fn static_u32(&mut self, dims: &[usize], mut data: Vec<u32>) -> Result<Qnn_Tensor_t> {
+    /// Static data of a 32-bit integer type.
+    fn static_ints(&mut self, ty: Qnn_DataType_t, dims: &[usize], mut data: Vec<u32>) -> Result<Qnn_Tensor_t> {
         let p = (data.as_mut_ptr().cast(), data.len() * 4);
         self.keep.u32s.push(data);
-        self.tensor(QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_UINT_32, dims, Some(p))
+        self.tensor(QNN_TENSOR_TYPE_STATIC, ty, dims, Some(p))
     }
 
     fn node(
@@ -158,7 +161,12 @@ impl Builder<'_> {
                 P::Ints(name, dims, v) => {
                     q.paramType = QNN_PARAMTYPE_TENSOR;
                     q.name = name.as_ptr().cast();
-                    q.__bindgen_anon_1.tensorParam = self.static_u32(&dims, v)?;
+                    q.__bindgen_anon_1.tensorParam = self.static_ints(QNN_DATATYPE_UINT_32, &dims, v)?;
+                }
+                P::Signed(name, dims, v) => {
+                    q.paramType = QNN_PARAMTYPE_TENSOR;
+                    q.name = name.as_ptr().cast();
+                    q.__bindgen_anon_1.tensorParam = self.static_ints(QNN_DATATYPE_INT_32, &dims, v)?;
                 }
             }
             ps.push(q);
@@ -563,6 +571,15 @@ impl Builder<'_> {
                 let output = self.out(y, false)?;
                 self.node(QNN_OP_RESHAPE, vec![input], vec![output], vec![])?;
             }
+            "Slice" => {
+                let ranges = slice_ranges(g, n).ok_or_else(|| bad(n, "variable ranges"))?;
+                let ranges: Vec<u32> = ranges.iter().flatten().map(|&v| v as u32).collect();
+                let input = self.get(x, false)?;
+                let output = self.out(y, false)?;
+                let shape = vec![xs.len(), 3];
+                let params = vec![P::Signed(QNN_OP_STRIDED_SLICE_PARAM_RANGES, shape, ranges)];
+                self.node(QNN_OP_STRIDED_SLICE, vec![input], vec![output], params)?;
+            }
             "Transpose" => {
                 let r = xs.len();
                 let perm: Vec<u32> = n.ints("perm").map_or((0..r as u32).rev().collect(), |p| {
@@ -609,6 +626,24 @@ impl Builder<'_> {
                         P::F32(QNN_OP_SOFTMAX_PARAM_BETA, 1.0),
                     ],
                 )?;
+            }
+            "Gelu" if n.str("approximate", "none") == "tanh" => {
+                // 0.5 (x + x tanh(a (x + b x^3))), the approximation forja's layers use.
+                use crate::backend::cpu::{GELU_A, GELU_B};
+                let nhwc = self.is_nhwc(x);
+                let input = self.get(x, nhwc)?;
+                let dims = if nhwc { nhwc_dims(&xs) } else { xs.clone() };
+                let xx = self.binary(QNN_OP_ELEMENT_WISE_MULTIPLY, input, input, &dims)?;
+                let xxx = self.binary(QNN_OP_ELEMENT_WISE_MULTIPLY, xx, input, &dims)?;
+                let cubic = self.scaled(xxx, GELU_B, &dims)?;
+                let sum = self.binary(QNN_OP_ELEMENT_WISE_ADD, input, cubic, &dims)?;
+                let inside = self.scaled(sum, GELU_A, &dims)?;
+                let t = self.unary(QNN_OP_TANH, inside, &dims)?;
+                let xt = self.binary(QNN_OP_ELEMENT_WISE_MULTIPLY, input, t, &dims)?;
+                let sum = self.binary(QNN_OP_ELEMENT_WISE_ADD, input, xt, &dims)?;
+                let half = self.scalar(0.5, dims.len())?;
+                let output = self.out(y, nhwc)?;
+                self.node(QNN_OP_ELEMENT_WISE_MULTIPLY, vec![sum, half], vec![output], vec![])?;
             }
             "Gelu" => {
                 // The HTP has neither a float Gelu nor a float Erf. Since erf is odd,
@@ -738,7 +773,7 @@ fn supports(g: &Graph, n: &Node) -> bool {
         | "Abs" => true,
         "LayerNormalization" => (1..3).all(|i| n.input(i).is_none() || constant(i)),
         "Dropout" => n.outputs.len() == 1,
-        "Gelu" => n.str("approximate", "none") == "none",
+        "Gelu" => matches!(n.str("approximate", "none").as_str(), "none" | "tanh"),
         "Clip" => (1..n.inputs.len()).all(|i| n.input(i).is_none() || constant(i)),
         "Conv" => {
             rank == 4
@@ -779,6 +814,7 @@ fn supports(g: &Graph, n: &Node) -> bool {
             rank >= 2 && b == Some(rank) && rank <= 4
         }
         "Reshape" | "Flatten" | "Squeeze" | "Unsqueeze" | "Transpose" => true,
+        "Slice" => slice_ranges(g, n).is_some(),
         "Concat" => n
             .inputs
             .iter()

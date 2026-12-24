@@ -26,6 +26,9 @@
 //! - **Kernels** are timed by the device: events of CUDA, HIP and OpenCL, timestamps of Vulkan.
 //!   Nothing waits between them, so the program launches what it always does. On the CPU, and for
 //!   an NPU, a kernel is one operation of the backend.
+//! - **[Fused](crate::Fusion) operations** of several layers run in one kernel, `chain of N`. Each
+//!   layer gets the part of its time that its operations are of the N, and the launch counts for
+//!   the last one.
 //! - **Precision:** on CUDA each time leaves out what the events add, about 2 us, which is measured at
 //!   the start. Next to NVIDIA's own profiler, the kernels of a transformer added up to 3 % less, and
 //!   to 14 % and 25 % more while other programs used the GPU.
@@ -147,6 +150,8 @@ struct Session {
     by_address: HashMap<(u32, usize, String), u32>,
     host: Vec<Span>,
     work: Vec<Work>,
+    /// Who asked for each operation of a kernel that is not all of one layer, and its number.
+    shares: HashMap<Vec<(u32, Phase)>, usize>,
     started: Instant,
 }
 
@@ -302,6 +307,48 @@ pub(crate) fn gradients(origin: u64) -> Scoped {
             ..here
         },
     )
+}
+
+/// Who asked for an operation that runs later. Nobody without a profile.
+#[derive(Clone, Copy)]
+pub(crate) struct Place(Option<(u32, u32, Phase)>);
+
+#[inline]
+pub(crate) fn place() -> Place {
+    Place(HERE.get().map(|h| (h.session, h.scope, h.phase)))
+}
+
+/// Set in [`Mark::scope`] when the rest of it is a position in [`Session::shares`].
+const SHARED: u32 = 1 << 31;
+
+/// Charges the kernels launched until the result is dropped to those who asked for its operations,
+/// in equal parts. What was asked for outside this profile goes to the whole program.
+#[inline]
+pub(crate) fn charge(places: impl IntoIterator<Item = Place>) -> Scoped {
+    match HERE.get() {
+        None => Scoped::NONE,
+        Some(here) => split(here, places.into_iter().collect()),
+    }
+}
+
+#[cold]
+fn split(here: Here, places: Vec<Place>) -> Scoped {
+    let known = |p: &Place| match p.0 {
+        Some((session, scope, phase)) if session == here.session => (scope, phase),
+        _ => (0, Phase::Forward),
+    };
+    let list: Vec<(u32, Phase)> = places.iter().map(known).collect();
+    let (scope, phase) = *list.last().expect("a kernel has operations");
+    if list.iter().all(|p| *p == (scope, phase)) {
+        return Scoped::enter(here, Here { scope, phase, ..here });
+    }
+    let at = SESSION.with_borrow_mut(|s| {
+        let s = s.as_mut().expect("a mark without its session");
+        let next = s.shares.len();
+        *s.shares.entry(list).or_insert(next)
+    });
+    let scope = SHARED | at as u32;
+    Scoped::enter(here, Here { scope, phase, ..here })
 }
 
 /// The mark for a kernel that the backend at `clock` is about to launch, if somebody is timing it.
@@ -465,6 +512,7 @@ impl<'a> Profile<'a> {
             by_address: HashMap::new(),
             host: Vec::new(),
             work: Vec::new(),
+            shares: HashMap::new(),
             started,
         };
         let here = Here {
@@ -516,14 +564,22 @@ impl Report {
         // Two kernels that ran at once share the time: it goes to the first.
         let mut until = f64::NEG_INFINITY;
         let mut rows: HashMap<(u32, Phase, Cow<'static, str>), (u64, f64)> = HashMap::new();
+        let mut shares: Vec<(Vec<(u32, Phase)>, usize)> = session.shares.into_iter().collect();
+        shares.sort_by_key(|s| s.1);
         for s in spans {
             let seconds = (s.end - s.start.max(until)).max(0.0);
             until = until.max(s.end);
-            let row = rows
-                .entry((s.mark.scope, s.mark.phase, s.kernel))
-                .or_default();
-            row.0 += 1;
-            row.1 += seconds;
+            let alone = [(s.mark.scope, s.mark.phase)];
+            let places = match s.mark.scope & SHARED {
+                0 => &alone[..],
+                _ => &shares[(s.mark.scope ^ SHARED) as usize].0,
+            };
+            for (i, &(scope, phase)) in places.iter().enumerate() {
+                let row = rows.entry((scope, phase, s.kernel.clone())).or_default();
+                // Launched once, for its last operation.
+                row.0 += u64::from(i + 1 == places.len());
+                row.1 += seconds / places.len() as f64;
+            }
         }
         let mut work: HashMap<(u32, Phase, u64, u64), u64> = HashMap::new();
         for w in session.work {

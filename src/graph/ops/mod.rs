@@ -22,6 +22,8 @@ mod window;
 pub(crate) use nn::batch_norm_affine;
 pub(crate) use random::is_random;
 pub(crate) use shape::cut;
+#[cfg(feature = "npu")]
+pub(crate) use window::slice_ranges;
 pub(crate) use window::{per_axis, window_pads};
 
 use super::onnx::dtype_of;
