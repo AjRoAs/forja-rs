@@ -131,6 +131,34 @@ fn winograd_convolutions_keep_their_digits() {
     }
 }
 
+/// Convolutions large enough to read the windows in place: channels and filters that are no
+/// multiple of 4 or 8, rows of pixels that end inside a tile, few pixels with many channels (cut
+/// into parts), and more pixels than one axis of a dispatch covers.
+#[test]
+fn large_convolutions_agree_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(17);
+    let cases = [
+        ([2, 30, 37, 29], [13, 30, 3, 3], 1, 1),
+        ([2, 33, 38, 31], [3, 33, 3, 2], 1, 2),
+        ([3, 7, 90, 75], [21, 7, 5, 4], 2, 3),
+        ([2, 64, 41, 27], [16, 64, 1, 1], 1, 0),
+        ([2, 517, 9, 7], [5, 517, 3, 3], 1, 1),
+        ([1, 2, 1, 9000], [9, 2, 1, 25], 3, 0),
+        ([2, 1, 1460, 1451], [2, 1, 1, 1], 1, 0),
+    ];
+    for (xs, ws, stride, padding) in cases {
+        let x = Tensor::randn(&xs, &mut rng, &cpu);
+        let w = Tensor::randn(&ws, &mut rng, &cpu);
+        let want = x.conv2d(&w, stride, padding).to_vec();
+        for dev in devices() {
+            let got = x.to_device(&dev).conv2d(&w.to_device(&dev), stride, padding).to_vec();
+            let e = error(&got, &want);
+            assert!(e < 1e-5, "{xs:?} * {ws:?} on {dev:?}: error {e}");
+        }
+    }
+}
+
 /// Rows longer than a group, and softmax over a middle axis.
 #[test]
 fn softmax_agrees_with_the_cpu() {

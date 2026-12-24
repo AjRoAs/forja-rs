@@ -19,9 +19,14 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod conv;
+
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
 const MAX_IN_FLIGHT: usize = 8;
+/// Bytes of buffers given up between waits for the GPU. One lives on until the work queued on it
+/// ends, while others are made in its place.
+const MAX_DYING: u64 = 512 << 20;
 const PARAM_CACHE: usize = 4096;
 /// Largest buffer for reading results back that is kept between reads.
 const STAGING_BYTES: u64 = 16 << 20;
@@ -39,7 +44,8 @@ const PENDING: usize = 1 << 14;
 pub struct Options {
     /// Kernels sent to the GPU at a time. Fewer start it earlier; more cost the CPU less.
     pub batch: usize,
-    /// Idle bytes kept for reuse.
+    /// Idle bytes kept for reuse, or as many as the results have taken at once if that is more. 0
+    /// keeps none.
     pub idle_bytes: u64,
     /// Keeps compiled kernels on disk: see [`crate::backend::cache`]. Only on Vulkan.
     pub cache: bool,
@@ -55,22 +61,81 @@ impl Default for Options {
     }
 }
 
-#[derive(Default)]
-struct Pool {
-    free: HashMap<u64, Vec<wgpu::Buffer>>,
+struct Pool<B> {
+    free: HashMap<u64, Vec<B>>,
     bytes: u64,
-    /// Idle bytes kept for reuse.
+    /// See [`Options::idle_bytes`].
     keep: u64,
     used: u64,
     peak: u64,
     limit: Option<u64>,
+    /// Bytes of reusable buffers in use, which leaves out weights, and the most there have been.
+    lent: u64,
+    most: u64,
+    /// Bytes given up since the last wait: the work in flight may still hold them.
+    dying: u64,
     /// Browser only: released buffers, to destroy once the work queued on them is submitted.
-    retired: Vec<wgpu::Buffer>,
+    retired: Vec<B>,
 }
 
-impl Pool {
+// Derived, it would ask for `B: Default`.
+impl<B> Default for Pool<B> {
+    fn default() -> Self {
+        Pool {
+            free: HashMap::new(),
+            bytes: 0,
+            keep: 0,
+            used: 0,
+            peak: 0,
+            limit: None,
+            lent: 0,
+            most: 0,
+            dying: 0,
+            retired: Vec::new(),
+        }
+    }
+}
+
+impl<B> Pool<B> {
+    fn take(&mut self, size: u64) -> Option<B> {
+        let buf = self.free.get_mut(&size)?.pop()?;
+        self.bytes -= size;
+        self.used += size;
+        self.peak = self.peak.max(self.used);
+        self.lend(size);
+        Some(buf)
+    }
+    /// Notes a reusable buffer in use, old or new.
+    fn lend(&mut self, size: u64) {
+        self.lent += size;
+        self.most = self.most.max(self.lent);
+    }
+    /// Takes back a reusable buffer. When there are too many, gives up all the others, since most
+    /// are of sizes that are not asked for any more.
+    fn give_back(&mut self, size: u64, buf: B) {
+        self.lent -= size;
+        let room = if self.keep == 0 { 0 } else { self.keep.max(self.most) };
+        if self.bytes + size > room {
+            self.clear();
+        }
+        if size > room {
+            self.dying += size;
+            if WEB {
+                self.retired.push(buf);
+            }
+            return;
+        }
+        self.bytes += size;
+        self.free.entry(size).or_default().push(buf);
+    }
+    /// Whether to wait for the GPU before making a buffer, so that those given up are freed. A
+    /// browser cannot.
+    fn must_wait(&mut self) -> bool {
+        !WEB && self.dying > MAX_DYING && std::mem::take(&mut self.dying) > 0
+    }
     /// Lets go of the idle buffers.
     fn clear(&mut self) {
+        self.dying += self.bytes;
         self.bytes = 0;
         let idle = self.free.drain().flat_map(|(_, b)| b);
         if WEB { self.retired.extend(idle) } else { idle.for_each(drop) }
@@ -96,7 +161,7 @@ impl Pool {
 
 struct GpuBuf {
     buf: Option<wgpu::Buffer>,
-    pool: Arc<Mutex<Pool>>,
+    pool: Arc<Mutex<Pool<wgpu::Buffer>>>,
     /// False for buffers of arbitrary size.
     reusable: bool,
 }
@@ -106,9 +171,8 @@ impl Drop for GpuBuf {
         let Some(buf) = self.buf.take() else { return };
         let mut pool = lock(&self.pool);
         pool.used -= buf.size();
-        if self.reusable && pool.bytes + buf.size() <= pool.keep {
-            pool.bytes += buf.size();
-            pool.free.entry(buf.size()).or_default().push(buf);
+        if self.reusable {
+            pool.give_back(buf.size(), buf);
         } else if WEB {
             pool.retired.push(buf);
         }
@@ -156,7 +220,7 @@ pub struct Gpu {
     tick: Option<f32>,
     /// The compiled kernels, and where they are on disk.
     compiled: Option<(wgpu::PipelineCache, Entry)>,
-    pool: Arc<Mutex<Pool>>,
+    pool: Arc<Mutex<Pool<wgpu::Buffer>>>,
     state: Mutex<State>,
     staging: Mutex<Option<wgpu::Buffer>>,
     uploaded: AtomicU64,
@@ -515,16 +579,16 @@ impl Gpu {
     fn alloc(&self, len: usize) -> GpuBuf {
         let bytes = (len as u64 * 4).max(4);
         let size = size_class(bytes).min(self.max_bytes / 4 * 4).max(bytes);
-        let reused = {
+        let (reused, wait) = {
             let mut pool = lock(&self.pool);
-            let hit = pool.free.get_mut(&size).and_then(Vec::pop);
-            if hit.is_some() {
-                pool.bytes -= size;
-                pool.used += size;
-                pool.peak = pool.peak.max(pool.used);
-            }
-            hit
+            let buf = pool.take(size);
+            let wait = buf.is_none() && pool.must_wait();
+            (buf, wait)
         };
+        if wait {
+            Gpu::flush(self, &mut lock(&self.state), None);
+            self.wait().unwrap_or_else(|e| fail(e));
+        }
         let buf = reused.unwrap_or_else(|| {
             let desc = wgpu::BufferDescriptor {
                 label: None,
@@ -532,13 +596,15 @@ impl Gpu {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             };
-            self.reserved(size, || {
+            let buf = self.reserved(size, || {
                 self.create(&desc).or_else(|e| {
                     // Give idle buffers back before giving up.
                     self.release().and_then(|()| self.create(&desc)).map_err(|_| e)
                 })
-            })
-            .unwrap_or_else(|e| fail(e))
+            });
+            let buf = buf.unwrap_or_else(|e| fail(e));
+            lock(&self.pool).lend(size);
+            buf
         });
         GpuBuf {
             buf: Some(buf),
@@ -2376,6 +2442,10 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         Some(self.run("concat", source, &[raw(a), raw(b)], params, len, size))
     }
 
+    fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
+        self.conv_in_place(x, weight, c)
+    }
+
     fn dispatch(
         &self,
         s: &Shader,
@@ -2479,5 +2549,40 @@ pub(crate) fn memory(adapter: &wgpu::Adapter) -> Option<crate::DeviceMemory> {
                 total: heaps.memory_heaps[i].size,
                 free: budget.heap_budget[i].saturating_sub(budget.heap_usage[i]),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pool_keeps_what_was_in_use() {
+        let size = MAX_DYING / 3;
+        let mut pool = Pool { keep: 3 * size, ..Pool::default() };
+        // Four buffers of a third of the least it keeps, in use at once: all of them are kept.
+        for _ in 0..4 {
+            assert_eq!(pool.take(size), None);
+            pool.lend(size);
+        }
+        (0..4).for_each(|buf| pool.give_back(size, buf));
+        assert_eq!((pool.bytes, pool.lent, pool.dying), (4 * size, 0, 0));
+        assert!(!pool.must_wait());
+        assert_eq!(pool.take(size), Some(3));
+        pool.give_back(size, 3);
+        // A new size does not fit: the others go, and the next buffer waits for the GPU, once.
+        pool.lend(4 * size);
+        pool.give_back(4 * size, 9);
+        assert_eq!((pool.bytes, pool.dying), (4 * size, 4 * size));
+        assert!(pool.must_wait() && !pool.must_wait());
+        assert_eq!((pool.take(size), pool.take(4 * size)), (None, Some(9)));
+    }
+
+    #[test]
+    fn a_pool_that_keeps_nothing() {
+        let mut pool = Pool::default();
+        pool.lend(8);
+        pool.give_back(8, 0);
+        assert_eq!((pool.bytes, pool.dying, pool.take(8)), (0, 8, None));
     }
 }
