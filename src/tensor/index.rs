@@ -62,12 +62,34 @@ impl Tensor {
 
     /// Repeats the whole tensor `times[d]` times along each axis, as `torch.Tensor.repeat`.
     pub fn repeat(&self, times: &[usize]) -> Tensor {
-        assert_eq!(times.len(), self.rank(), "repeat needs one count per axis of {:?}", self.shape());
-        times.iter().enumerate().fold(self.clone(), |t, (d, &k)| {
-            let n = t.shape()[d] as u32;
-            let idx: Vec<u32> = (0..k as u32 * n).map(|i| i % n.max(1)).collect();
-            t.index_select(d as isize, &idx)
-        })
+        assert_eq!(
+            times.len(),
+            self.rank(),
+            "repeat needs one count per axis of {:?}",
+            self.shape()
+        );
+        if self.dtype().is_quantized() {
+            return self.as_words(|x| x.repeat(times));
+        }
+        // A copy axis has stride zero. Keep the suffix together so even a high-rank
+        // tensor needs only a three-axis view, and expand sums the copies in backward.
+        let mut t = self.clone();
+        let mut shape = self.shape().to_vec();
+        for (d, &copies) in times.iter().enumerate() {
+            if copies == 1 {
+                continue;
+            }
+            let outer = numel(&shape[..d]);
+            let block = numel(&shape[d..]);
+            shape[d] = shape[d]
+                .checked_mul(copies)
+                .expect("repeat dimension overflow");
+            t = t
+                .reshape(&[outer, 1, block])
+                .expand(&[outer, copies, block])
+                .reshape(&shape);
+        }
+        t
     }
 
     /// Flat positions in `self` of the elements `idx` picks along `axis`, as `torch.gather`.

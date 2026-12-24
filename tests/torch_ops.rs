@@ -38,6 +38,26 @@ fn devices() -> Vec<Device> {
     std::iter::once(Device::cpu()).chain(others).collect()
 }
 
+#[test]
+fn repeat_tiles_and_sums_copies() {
+    for dev in devices() {
+        let row = [f32::NAN, -0.0, f32::INFINITY, f32::NEG_INFINITY, 3.0];
+        let x = Tensor::from_vec(row.to_vec(), &[1, 5], &dev).requires_grad();
+        let y = x.repeat(&[3, 2]);
+        assert_eq!(y.shape(), [3, 10]);
+        for (i, v) in y.to_vec().iter().enumerate() {
+            assert_eq!(v.to_bits(), row[i % 5].to_bits());
+        }
+        let w = Tensor::from_vec((0..30).map(|i| i as f32).collect(), &[3, 10], &dev);
+        let g = (&y * &w).sum().backward();
+        assert_eq!(g.get(&x).unwrap().to_vec(), [75., 81., 87., 93., 99.]);
+        let empty = x.repeat(&[0, 3]);
+        assert_eq!(empty.shape(), [0, 15]);
+        let g = empty.backward_with(&Tensor::zeros(empty.shape(), &dev));
+        assert_eq!(g.get(&x).unwrap().to_vec(), [0.; 5]);
+    }
+}
+
 #[track_caller]
 fn close(what: &str, got: &Tensor, want: &Tensor, tol: f32) {
     assert_eq!(got.shape(), want.shape(), "{what} on {:?}", got.device());
