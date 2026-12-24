@@ -263,7 +263,7 @@ pub(super) fn attention_rows(q: &Buf, k: &Buf, v: &Buf, at: &[i32], a: &RowAtten
         let rows = (kv * room + at[2 * i] as usize, at[2 * i + 1] as usize);
         one_query((a.dtype, a.scale), (&q[t * d..][..d], k, v), rows, out, memory);
     };
-    let seen: usize = at.chunks_exact(2).map(|at| at[1] as usize).sum();
+    let seen: usize = at.as_chunks::<2>().0.iter().map(|at| at[1] as usize).sum();
     if heads * seen * d < SERIAL {
         let mut memory = Default::default();
         (0..heads * n).for_each(|t| task(&mut memory, t));

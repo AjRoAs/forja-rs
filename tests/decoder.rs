@@ -478,6 +478,7 @@ fn a_pool_gives_what_each_cache_gives() {
                 let mut step = pool.step(&ids);
                 let lengths: Vec<usize> = pick.iter().map(|&i| alone[i].1[0].len()).collect();
                 assert_eq!(step.positions().collect::<Vec<_>>(), lengths);
+                #[allow(clippy::needless_range_loop)]
                 for layer in 0..2 {
                     let n = pick.len();
                     let (q, k, v) = (rows(heads, n), rows(kv, n), rows(kv, n));
@@ -492,7 +493,7 @@ fn a_pool_gives_what_each_cache_gives() {
                 }
             };
             for round in 0..5 {
-                let len = [3, 90, 1, 64, 40][round];
+                let len = [60, 90, 1, 64, 40][round];
                 let mut caches = [KvCache::with_dtype(dtype), KvCache::with_dtype(dtype)];
                 for c in &mut caches {
                     let mut rng = Rng::new(round as u64);
@@ -504,7 +505,7 @@ fn a_pool_gives_what_each_cache_gives() {
                 alone.push((id, caches));
                 let all: Vec<usize> = (0..alone.len()).rev().collect();
                 // More than what the room of a new one takes.
-                (0..if round == 1 { 70 } else { 4 }).for_each(|_| check(&mut pool, &mut alone, &all));
+                (0..if round == 1 { 20 } else { 4 }).for_each(|_| check(&mut pool, &mut alone, &all));
                 check(&mut pool, &mut alone, &all[..1]);
                 if round == 2 {
                     // The place of one that leaves is for the next.

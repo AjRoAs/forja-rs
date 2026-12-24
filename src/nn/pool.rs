@@ -3,6 +3,7 @@
 
 use super::{AttentionOptions, KvCache, attention_with};
 use crate::{Device, Tensor};
+use std::prelude::v1::*;
 
 /// Room for a sequence that starts, at least.
 const LEAST: usize = 64;
