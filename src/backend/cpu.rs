@@ -417,6 +417,12 @@ impl<T> Ptr<T> {
     pub fn get(&self) -> *mut T {
         self.0
     }
+    /// # Safety
+    /// The elements exist, and no other task uses them meanwhile.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn part(&self, at: usize, len: usize) -> &mut [T] {
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(at), len) }
+    }
 }
 
 /// Output rows per packed block when windows have `k` values, and the number of blocks.
@@ -1035,7 +1041,12 @@ impl Backend for Cpu {
         let _span = host("matmul");
         let (a, b) = (data(a), data(b));
         let mut out = scratch(d.batch * d.m * d.n);
-        product(a, b, &mut out, d, 0.0, 1.0);
+        let mkn = [d.m, d.k, d.n];
+        if d.batch == 1 && !d.ta && d.tb && cpu_float::wins(mkn) {
+            cpu_float::product(&a[..d.m * d.k], b, mkn, &mut out);
+        } else {
+            product(a, b, &mut out, d, 0.0, 1.0);
+        }
         buf(out)
     }
 
@@ -1110,8 +1121,8 @@ impl Backend for Cpu {
         let [m, k, n] = mkn;
         let a = &data(a)[..m * k];
         Some(typed(m * n, |out| match ty {
-            DType::F16 => cpu_packed::half::<f16>(a, view(w), mkn, out),
-            DType::BF16 => cpu_packed::half::<bf16>(a, view(w), mkn, out),
+            DType::F16 => cpu_float::product::<f16>(a, view(w), mkn, out),
+            DType::BF16 => cpu_float::product::<bf16>(a, view(w), mkn, out),
             _ => cpu_packed::quantized(ty, a, view(w), mkn, out),
         }))
     }

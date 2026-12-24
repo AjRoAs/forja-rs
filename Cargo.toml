@@ -77,6 +77,10 @@ wasm-bindgen-test = "0.3"
 name = "coral"
 required-features = ["npu"]
 
+[[example]]
+name = "ggml"
+required-features = ["native", "npu"]
+
 [[test]]
 name = "xdna_bursts"
 harness = false

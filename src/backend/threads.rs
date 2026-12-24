@@ -6,40 +6,44 @@
 //! machine a thread without a core does not hold up the loop.
 
 use rayon::prelude::*;
-use std::sync::Mutex;
+
+#[cfg(not(target_arch = "wasm32"))]
+/// What each thread runs: a loop over the tasks it gets, with memory of its own around it.
+type Body<'a> = dyn Fn(&mut dyn Iterator<Item = usize>) + Sync + 'a;
 
 /// Runs `f(i)` for `0..tasks` on several threads.
 ///
 /// Inside a Rayon pool the loop runs on that pool, which the caller chose; also when another
 /// thread is already running a loop here.
-pub(super) fn run(tasks: usize, f: &(dyn Fn(usize) + Sync)) {
-    if tasks <= 1 || rayon::current_num_threads() == 1 {
-        return (0..tasks).for_each(f);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if rayon::current_thread_index().is_none() && pool::run(tasks, f) {
-        return;
-    }
-    (0..tasks).into_par_iter().for_each(f);
+pub(super) fn run(tasks: usize, f: impl Fn(usize) + Sync) {
+    run_with(tasks, || (), |_, i| f(i));
 }
 
-/// [`run`] with memory for each task, made by `init` or left by a task that has ended.
-pub(super) fn run_with<T: Send>(
+/// [`run`] with memory that `init` makes once for each thread that takes part.
+pub(super) fn run_with<T>(
     tasks: usize,
     init: impl Fn() -> T + Sync,
     f: impl Fn(&mut T, usize) + Sync,
 ) {
-    let idle = Mutex::new(Vec::new());
-    run(tasks, &|i| {
-        let free = idle.lock().unwrap().pop();
-        let mut memory = free.unwrap_or_else(&init);
-        f(&mut memory, i);
-        idle.lock().unwrap().push(memory);
-    });
+    let body = |tasks: &mut dyn Iterator<Item = usize>| {
+        let mut memory = init();
+        tasks.for_each(|i| f(&mut memory, i));
+    };
+    if tasks <= 1 || rayon::current_num_threads() == 1 {
+        return body(&mut (0..tasks));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if rayon::current_thread_index().is_none() && pool::run(tasks, &body) {
+        return;
+    }
+    (0..tasks)
+        .into_par_iter()
+        .for_each_init(&init, |memory, i| f(memory, i));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod pool {
+    use super::Body;
     use std::any::Any;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
@@ -51,24 +55,75 @@ mod pool {
     const SPIN: Duration = Duration::from_micros(200);
 
     struct Job<'a> {
-        f: &'a (dyn Fn(usize) + Sync),
+        body: &'a Body<'a>,
+        /// Tasks of the threads that have left the loop.
         done: AtomicUsize,
         panic: Mutex<Option<Box<dyn Any + Send>>>,
     }
 
+    /// Tasks `from..to` of a loop that nobody has taken: `from` in the low half and `to` in the high
+    /// one. In a cache line of its own, because its thread writes it in every task.
+    #[repr(align(128))]
+    struct Part(AtomicU64);
+
+    impl Part {
+        fn set(&self, from: usize, to: usize) {
+            self.0.store(from as u64 | (to as u64) << 32, SeqCst);
+        }
+
+        /// Takes the first task, or the last one.
+        fn take(&self, last: bool) -> Option<usize> {
+            let mut now = self.0.load(SeqCst);
+            loop {
+                let (from, to) = (now & 0xffff_ffff, now >> 32);
+                if from >= to {
+                    return None;
+                }
+                let (next, task) = if last {
+                    (from | (to - 1) << 32, to - 1)
+                } else {
+                    (now + 1, from)
+                };
+                match self.0.compare_exchange(now, next, SeqCst, SeqCst) {
+                    Ok(_) => return Some(task as usize),
+                    Err(other) => now = other,
+                }
+            }
+        }
+    }
+
     struct Pool {
-        /// Threads besides the caller.
-        helpers: usize,
+        /// The tasks of every thread, the caller's first. Each does its own part and then helps the
+        /// others from their end. So a loop that is repeated gives most tasks to the same thread,
+        /// which may still have their data in its caches.
+        parts: Vec<Part>,
         /// Held by the thread whose loop is running.
         owner: Mutex<()>,
-        /// The number of the loop in the high half and its next task in the low one.
-        next: AtomicU64,
-        tasks: AtomicU64,
+        /// Goes up with every loop, once its tasks are in `parts`.
+        turn: AtomicUsize,
         job: AtomicPtr<Job<'static>>,
         sleeping: Mutex<usize>,
         /// The same count, to read without the lock.
         sleepers: AtomicUsize,
         wake: Condvar,
+    }
+
+    /// The tasks one thread gets from a loop.
+    struct Taken<'a> {
+        pool: &'a Pool,
+        thread: usize,
+        first: Option<usize>,
+        /// Tasks handed out here, which the loop waits for.
+        count: usize,
+    }
+
+    impl Iterator for Taken<'_> {
+        type Item = usize;
+        fn next(&mut self) -> Option<usize> {
+            let i = self.first.take().or_else(|| self.pool.take(self.thread))?;
+            self.count += 1;
+            Some(i)
+        }
     }
 
     /// One thread per physical core this process may use: the products are bound by memory and by
@@ -93,20 +148,20 @@ mod pool {
     fn pool() -> &'static Pool {
         static POOL: OnceLock<&'static Pool> = OnceLock::new();
         POOL.get_or_init(|| {
+            let threads = cores().min(rayon::current_num_threads());
             let pool: &'static Pool = Box::leak(Box::new(Pool {
-                helpers: cores().min(rayon::current_num_threads()) - 1,
+                parts: (0..threads).map(|_| Part(AtomicU64::new(0))).collect(),
                 owner: Mutex::new(()),
-                next: AtomicU64::new(0),
-                tasks: AtomicU64::new(0),
+                turn: AtomicUsize::new(0),
                 job: AtomicPtr::new(std::ptr::null_mut()),
                 sleeping: Mutex::new(0),
                 sleepers: AtomicUsize::new(0),
                 wake: Condvar::new(),
             }));
-            for i in 0..pool.helpers {
+            for i in 1..threads {
                 std::thread::Builder::new()
                     .name(format!("forja-{i}"))
-                    .spawn(|| pool.help())
+                    .spawn(move || pool.help(i))
                     .expect("starting a thread");
             }
             pool
@@ -114,39 +169,45 @@ mod pool {
     }
 
     impl Pool {
-        /// Takes and runs one task. False if there is none.
-        fn step(&self) -> bool {
-            let at = self.next.load(SeqCst);
-            let (tasks, job) = (self.tasks.load(SeqCst), self.job.load(SeqCst));
-            if at & 0xffff_ffff >= tasks
-                || self
-                    .next
-                    .compare_exchange(at, at + 1, SeqCst, SeqCst)
-                    .is_err()
-            {
-                // Also when another thread took this task first: look again.
-                return at & 0xffff_ffff < tasks;
-            }
-            // SAFETY: the exchange proves that loop `at >> 32` was still open, so `tasks` and `job`
-            // are its own, and its caller keeps the job alive until this task counts as done.
-            let job = unsafe { &*job };
-            let i = (at & 0xffff_ffff) as usize;
-            if let Err(e) = catch_unwind(AssertUnwindSafe(|| (job.f)(i))) {
+        /// A task for `thread`, if any is left.
+        fn take(&self, thread: usize) -> Option<usize> {
+            let count = self.parts.len();
+            let others = (1..count).map(|i| &self.parts[(thread + i) % count]);
+            self.parts[thread]
+                .take(false)
+                .or_else(|| others.into_iter().find_map(|p| p.take(true)))
+        }
+
+        /// Takes part in the loop that is running. False if it has no tasks left.
+        fn join(&self, thread: usize) -> bool {
+            let Some(first) = self.take(thread) else {
+                return false;
+            };
+            // SAFETY: a loop puts its job here before its tasks, and does not end until they are
+            // done. So this is the job of the task just taken, and it stays valid, as does the
+            // loop that any further task comes from, until the tasks count as done below.
+            let job = unsafe { &*self.job.load(SeqCst) };
+            let mut tasks = Taken {
+                pool: self,
+                thread,
+                first: Some(first),
+                count: 0,
+            };
+            if let Err(e) = catch_unwind(AssertUnwindSafe(|| (job.body)(&mut tasks))) {
                 job.panic.lock().unwrap().get_or_insert(e);
             }
-            job.done.fetch_add(1, Release);
+            // `first` is still there if making the memory failed.
+            let count = tasks.count + tasks.first.is_some() as usize;
+            job.done.fetch_add(count, Release);
             true
         }
 
-        fn open(&self) -> bool {
-            self.next.load(SeqCst) & 0xffff_ffff < self.tasks.load(SeqCst)
-        }
-
-        fn help(&self) {
+        fn help(&self, thread: usize) {
+            let mut seen = 0;
             loop {
                 let idle = Instant::now();
                 let mut spins = 0u32;
-                while !self.step() {
+                while self.turn.load(SeqCst) == seen {
                     std::hint::spin_loop();
                     spins += 1;
                     if spins.is_multiple_of(64) && idle.elapsed() > SPIN {
@@ -154,45 +215,47 @@ mod pool {
                         *sleeping += 1;
                         self.sleepers.store(*sleeping, SeqCst);
                         // A loop opened before the count went up did not see this thread.
-                        while !self.open() {
+                        while self.turn.load(SeqCst) == seen {
                             sleeping = self.wake.wait(sleeping).unwrap();
                         }
                         *sleeping -= 1;
                         self.sleepers.store(*sleeping, SeqCst);
-                        break;
                     }
                 }
+                seen = self.turn.load(SeqCst);
+                while self.join(thread) {}
             }
         }
     }
 
     /// False when there is no pool to use or another thread is using it.
-    pub fn run(tasks: usize, f: &(dyn Fn(usize) + Sync)) -> bool {
+    pub fn run(tasks: usize, body: &Body) -> bool {
         let pool = pool();
-        if pool.helpers == 0 || tasks > u32::MAX as usize {
+        let threads = pool.parts.len();
+        if threads == 1 || tasks > u32::MAX as usize {
             return false;
         }
         let Ok(owner) = pool.owner.try_lock() else {
             return false;
         };
         let job = Job {
-            f,
+            body,
             done: AtomicUsize::new(0),
             panic: Mutex::new(None),
         };
-        // Close the last loop before changing what its number stands for: with no tasks, nothing
-        // can be taken until the new number is in place.
-        pool.tasks.store(0, SeqCst);
+        // The last loop has no tasks left, so nobody reads the job until there are some.
         pool.job.store((&raw const job).cast_mut().cast(), SeqCst);
-        let turn = (pool.next.load(SeqCst) >> 32).wrapping_add(1) << 32;
-        pool.next.store(turn, SeqCst);
-        pool.tasks.store(tasks as u64, SeqCst);
+        let start = |i: usize| (i as u64 * tasks as u64).div_ceil(threads as u64) as usize;
+        for (i, part) in pool.parts.iter().enumerate() {
+            part.set(start(i), start(i + 1));
+        }
+        pool.turn.fetch_add(1, SeqCst);
         if pool.sleepers.load(SeqCst) > 0 {
             // The lock orders this with a thread that is about to sleep.
             drop(pool.sleeping.lock().unwrap());
             pool.wake.notify_all();
         }
-        while pool.step() {}
+        while pool.join(0) {}
         let mut spins = 0u32;
         while job.done.load(Acquire) < tasks {
             std::hint::spin_loop();
@@ -227,7 +290,7 @@ mod tests {
                         let tasks = 1 + (round * 7 + t) % 40;
                         let seen: Vec<AtomicUsize> =
                             (0..tasks).map(|_| AtomicUsize::new(0)).collect();
-                        run(tasks, &|i| {
+                        run(tasks, |i: usize| {
                             seen[i].fetch_add(1, Ordering::Relaxed);
                         });
                         assert!(seen.iter().all(|n| n.load(Ordering::Relaxed) == 1));
@@ -243,10 +306,10 @@ mod tests {
 
     #[test]
     fn a_panic_reaches_the_caller() {
-        let r = std::panic::catch_unwind(|| run(64, &|i| assert!(i != 40, "task 40")));
+        let r = std::panic::catch_unwind(|| run(64, |i| assert!(i != 40, "task 40")));
         assert!(r.is_err());
         let n = AtomicUsize::new(0);
-        run(64, &|_| {
+        run(64, |_| {
             n.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(n.into_inner(), 64);

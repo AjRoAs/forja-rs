@@ -8,13 +8,13 @@
 //! Formats whose values come from a table (`IQ4_NL`, `IQ4_XS`, `MXFP4`) store as code the table
 //! value plus `zero`, so the formula still holds. So do those with a grid, in [`iq`].
 
-mod grids;
+pub(crate) mod grids;
 mod iq;
 
 #[cfg(feature = "gpu")]
 pub(crate) use grids::LEVELS;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use iq::{header as grid_header, is_iq1, points as grid_points};
+pub(crate) use iq::{header as grid_header, is_iq1, points as grid_points, word as grid_word};
 
 use crate::DType;
 use half::f16;

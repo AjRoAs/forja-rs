@@ -14,6 +14,7 @@ pub(crate) mod blocks;
 #[cfg_attr(not(any(feature = "native", feature = "gpu")), allow(dead_code))]
 pub mod cache;
 pub mod cpu;
+mod cpu_float;
 mod cpu_packed;
 #[cfg(any(feature = "native", feature = "npu"))]
 pub(crate) mod dynlib;
