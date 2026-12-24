@@ -1,0 +1,294 @@
+elem add	0.9730
+elem mul	0.9838
+elem div	0.7897
+elem add broadcast row	0.6843
+elem add scalar	0.6595
+elem maximum	0.8842
+elem pow tensor	0.8698
+elem greater	1.8186
+elem where	3.0485
+elem masked_fill	2.8828
+elem clamp	0.6507
+elem exp	0.6612
+elem log	0.6373
+elem sqrt	0.6459
+elem reciprocal	0.6645
+elem sin	0.5530
+elem erf	0.6303
+elem powf 2.5	0.6174
+act relu	0.6178
+act gelu	0.5611
+act gelu tanh	0.5923
+act silu	0.9923
+act sigmoid	0.9801
+act tanh	0.9500
+act softplus	13.9852
+act leaky_relu	0.9734
+act elu	0.7779
+act mish	13.3317
+act hard_swish	0.7534
+act celu	7.4922
+act selu	7.3029
+act prelu	6.9473
+act hard_shrink	3.9618
+act soft_shrink	6.6276
+act softsign	0.6871
+act log_sigmoid	13.5194
+act hard_sigmoid	0.9553
+act tanhshrink	0.9890
+act threshold	3.9887
+act glu	0.9841
+act softmin	1.0792
+act swiglu	0.8613
+type f32 to f16	0.8290
+type f16 to f32	0.4383
+type f32 to i32	0.5712
+reduce sum all	0.7189
+reduce sum last axis	0.7021
+reduce sum first axis	0.3139
+reduce mean middle axis	0.3197
+reduce max last axis	0.6564
+reduce argmax last axis	0.7135
+reduce var last axis	1.3980
+reduce prod last axis	0.7153
+reduce norm L2 last axis	0.7877
+reduce logsumexp last axis	4.0659
+norm softmax	0.5515
+norm log_softmax	4.4921
+norm layer_norm	2.5933
+norm rms_norm	0.5179
+norm group_norm 32	6.4545
+reduce max all	0.6168
+reduce mean all	0.8504
+reduce min first axis	0.3058
+reduce argmin middle axis	0.3710
+reduce sum two axes	0.3626
+reduce max with indices	1.3226
+reduce nan_max	5.2474
+reduce norm L1 last axis	0.7072
+reduce norm L3 last axis	0.7265
+reduce median last axis	14.1828
+reduce logsumexp first axis	2.9954
+norm softmax middle axis	1.7575
+norm normalize L2	1.3189
+reduce covariance	14.2675
+norm batch_norm training	5.6841
+norm batch_norm inference	1.4369
+norm instance_norm	6.2593
+norm local_response 5	6.1841
+distance cosine_similarity	2.7808
+distance pairwise L2	1.3420
+trig cos	0.5106
+trig tan	0.5165
+trig asin	0.4825
+trig acos	0.4585
+trig atan	0.4621
+trig atan2	0.6159
+trig sinh	10.8264
+trig cosh	2.4624
+trig asinh	14.0491
+trig acosh	15.3665
+trig atanh	10.8959
+trig hypot	8.8481
+math sub	0.6481
+math neg	0.4511
+math abs	0.4512
+math sign	2.9267
+math square	0.4573
+math erfc	0.4529
+math log1p	6.5522
+math expm1	0.4615
+math floor	0.4524
+math ceil	0.4650
+math round	4.3482
+math trunc	3.2940
+math minimum	0.6100
+math fmod	0.6048
+math remainder	6.9506
+math div_trunc	3.7075
+math logaddexp	4.6827
+logic equal	1.4188
+logic less or equal scalar	1.2380
+logic is_nan	1.2531
+logic is_finite	1.2565
+logic is_close	7.2093
+logic any	0.9218
+logic all	0.9111
+logic all last axis	0.9058
+logic and	1.8102
+logic not	1.3171
+int add	0.6142
+int mul	0.6026
+int add scalar	0.4397
+int div_trunc	11.0263
+int remainder	6.3540
+int maximum	0.6102
+int greater	1.1552
+int and	0.6091
+int or	0.6097
+int xor	0.6095
+int not	0.4575
+int shift left	0.6077
+int shift right	0.6039
+int to f32	0.4462
+int to u8	0.6032
+int sum last axis	0.5750
+int max last axis	0.5802
+int cumsum last axis	12.9737
+int sort last axis	9.2098
+f16 add	1.8568
+f16 mul	1.8671
+f16 add scalar	1.3979
+f16 exp	1.3967
+f16 gelu	4.9377
+f16 silu	2.9327
+f16 sum last axis	0.9486
+f16 softmax	1.4102
+f16 layer_norm	5.1376
+f16 rms_norm	3.0373
+f16 transpose	2.4183
+f16 concat	2.8955
+f16 to f32	0.3797
+f16 from f32	0.6760
+bf16 add	1.8855
+bf16 mul	1.9201
+bf16 add scalar	1.4316
+bf16 exp	1.3958
+bf16 gelu	4.9425
+bf16 silu	2.9516
+bf16 sum last axis	0.9277
+bf16 softmax	1.4094
+bf16 layer_norm	5.1024
+bf16 rms_norm	3.0052
+bf16 transpose	2.4272
+bf16 concat	2.5929
+bf16 to f32	0.3798
+bf16 from f32	0.6729
+bf16 matmul 1024	0.7051
+bf16 matmul 2048	4.5453
+bf16 conv2d 3x3 2x320x64x64	2.2807
+loss mse	0.3567
+loss l1	0.3122
+loss huber	1.4471
+loss smooth_l1	1.4394
+loss gaussian_nll	0.7210
+loss poisson_nll	0.3634
+loss bce	2.4980
+loss bce_with_logits	2.2672
+loss kl_div	0.7101
+loss cross_entropy	1.5185
+loss cross_entropy smoothed	1.8124
+loss cross_entropy soft targets	1.6577
+loss nll	0.5809
+loss hinge_embedding	1.0722
+loss soft_margin	2.2228
+loss margin_ranking	0.0609
+loss multi_margin	1.1798
+loss triplet_margin	0.5778
+loss cosine_embedding	0.6988
+loss CTC 16x500, 50 labels	2.2107
+optim SGD momentum 16.8M	1.0043
+optim Adam 16.8M	1.7435
+optim AdamW 16.8M	1.8223
+optim AdaGrad 16.8M	1.0074
+optim RMSprop 16.8M	0.9977
+optim Adafactor 16.8M	3.4235
+optim LAMB 16.8M	3.8670
+optim Adan 16.8M	5.2339
+optim Lion 16.8M	3.6496
+optim SGD momentum 100 of 256x256	0.1949
+optim Adam 100 of 256x256	0.9849
+optim AdamW 100 of 256x256	1.0114
+optim AdaGrad 100 of 256x256	0.2556
+optim RMSprop 100 of 256x256	0.3032
+optim Adafactor 100 of 256x256	6.4449
+optim Muon 100 of 256x256	53.9693
+optim LAMB 100 of 256x256	9.5347
+optim Adan 100 of 256x256	2.7875
+optim Lion 100 of 256x256	2.8199
+small 100 add 128x10	0.1361
+small 100 mul scalar 128x10	0.1071
+small 100 tanh 128x10	0.1049
+small 100 gelu 128x10	0.3245
+small 100 where 128x10	1.7880
+small 100 softmax 128x10	0.3785
+small 100 log_softmax 128x10	8.8711
+small 100 layer_norm 128x10	2.2726
+small 100 sum and add 128x10	0.4727
+small 100 sum all and add 128x10	1.0030
+small 100 max and add 128x10	0.4738
+small 100 matmul 128x10	0.5412
+small 100 index select 128x10	0.7873
+small 100 concat and narrow 128x10	0.5923
+small grad cross_entropy 128x10	0.2356
+small grad linear and gelu 128x10	0.0959
+small 100 Adam steps 128x10	1.4143
+small 100 add 64x256	0.1306
+small 100 mul scalar 64x256	0.0990
+small 100 tanh 64x256	0.1012
+small 100 gelu 64x256	0.3519
+small 100 where 64x256	1.8559
+small 100 softmax 64x256	0.4513
+small 100 log_softmax 64x256	9.6573
+small 100 layer_norm 64x256	2.8693
+small 100 sum and add 64x256	1.2517
+small 100 sum all and add 64x256	1.4747
+small 100 max and add 64x256	1.4194
+small 100 matmul 64x256	1.8534
+small 100 index select 64x256	0.7788
+small 100 concat and narrow 64x256	0.5974
+small grad cross_entropy 64x256	0.3034
+small grad linear and gelu 64x256	0.1031
+small 100 Adam steps 64x256	1.4326
+move transpose	0.8472
+move concat	0.8061
+move pad	0.4603
+move roll	0.7859
+move flip	0.5124
+move triu	3.4134
+move repeat	104.0262
+move pixel_shuffle	2.4244
+move permute NCHW to NHWC	2.3463
+move narrow	0.3621
+move expand	0.3039
+move stack	0.7920
+move concat last axis	0.7934
+move split	0.2002
+move tril	3.3902
+move diagonal	0.0501
+move flip last axis	52.6674
+move pad reflect	2.3439
+move pad edge	2.5771
+move pad circular	2.5582
+move pixel_unshuffle	2.3945
+move unfold 3x3	6.2895
+move fold 3x3	6.9246
+einsum bij,bjk->bik	0.7083
+einsum bij,bij->b	1.6514
+einsum bii->b	0.1877
+einsum bqhd,bkhd->bhqk	0.9559
+einsum i,j->ij	0.5661
+grad loss mse	0.1986
+grad loss l1	0.9224
+grad loss huber	2.8688
+grad loss smooth_l1	2.8031
+grad loss gaussian_nll	0.7206
+grad loss poisson_nll	0.2030
+grad loss bce	3.0666
+grad loss bce_with_logits	2.2375
+grad loss kl_div	0.5038
+grad loss cross_entropy	2.9743
+grad loss cross_entropy smoothed	3.0928
+grad loss cross_entropy soft targets	3.1723
+grad loss nll	0.4308
+grad loss hinge_embedding	0.8991
+grad loss soft_margin	2.2049
+grad loss margin_ranking	0.0510
+grad loss multi_margin	1.9364
+grad loss triplet_margin	3.2916
+grad loss cosine_embedding	1.0509
+grad loss CTC 16x500, 50 labels	4.4011
+grad batch_norm	0.3961
+grad gelu	2.5885
+grad softmax	2.5002
+grad layer_norm	7.6033

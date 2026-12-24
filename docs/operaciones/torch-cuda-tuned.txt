@@ -1,0 +1,36 @@
+conv2d 3x3 2x320x64x64	0.7339
+conv2d f16 3x3 2x320x64x64	0.3706
+conv2d 3x3 1x512x128x128	3.5016
+conv2d f16 3x3 1x512x128x128	1.8279
+conv2d 3x3 stride 2 2x320x64x64	0.2321
+conv2d f16 3x3 stride 2 2x320x64x64	0.1336
+conv2d 1x1 16x256x56x56	0.9928
+conv2d f16 1x1 16x256x56x56	0.7077
+conv2d 7x7 stride 2 32x3x224x224	1.0461
+conv2d f16 7x7 stride 2 32x3x224x224	0.9022
+conv2d depthwise 7x7 16x384x56x56	2.3313
+conv2d f16 depthwise 7x7 16x384x56x56	2.3862
+conv2d dilated 3x3 8x256x64x64	1.8490
+conv2d f16 dilated 3x3 8x256x64x64	0.9626
+conv1d 3 8x512x3000	1.8870
+conv1d f16 3 8x512x3000	1.0632
+conv3d 3x3x3 1x64x32x64x64	1.6686
+conv3d f16 3x3x3 1x64x32x64x64	0.7941
+conv2d transposed 4x4 stride 2	1.0343
+conv2d groups 32 3x3 16x256x56x56	0.9644
+conv2d 5x5 8x64x128x128	1.4918
+conv2d small 3x3 1x1x28x28	0.0148
+conv1d depthwise 31 8x512x3000	0.8734
+conv1d transposed 16 stride 8	0.9162
+conv2d deformable 3x3 4x64x64x64	0.3334
+grad conv2d 3x3 2x320x64x64	2.1222
+grad conv2d 3x3 1x512x128x128	9.9935
+grad conv2d 3x3 stride 2 2x320x64x64	0.7951
+grad conv2d 1x1 16x256x56x56	3.6795
+grad conv2d 7x7 stride 2 32x3x224x224	4.2763
+grad conv2d depthwise 7x7 16x384x56x56	8.4229
+grad conv2d dilated 3x3 8x256x64x64	6.1220
+grad conv1d 3 8x512x3000	6.7098
+grad conv3d 3x3x3 1x64x32x64x64	7.9568
+bf16 conv2d 3x3 2x320x64x64	0.3689
+grad conv2d transposed 4x4 stride 2	0.2939
