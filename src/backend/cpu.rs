@@ -1092,7 +1092,7 @@ impl Backend for Cpu {
         Some(fused::normalize(data(a), rows, n, eps))
     }
 
-    fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Depthwise) -> Option<Buf> {
+    fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
         Some(fused::depthwise(data(a), data(b), f, pass))
     }
 

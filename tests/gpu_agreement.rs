@@ -1,6 +1,7 @@
 //! Fused GPU operations against the CPU, at sizes that span several tiles and groups.
 
-use forja::{Device, Rng, Status, Tensor};
+use forja::nn::{self, Module};
+use forja::{ConvOptions, Device, PoolOptions, Rng, Status, Tensor, no_grad};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -48,6 +49,15 @@ fn convolutions_agree_with_the_cpu() {
         ([3, 30, 37, 29], [7, 30, 3, 3], 1, 1),
         ([2, 5, 41, 33], [70, 5, 4, 2], 2, 0),
         ([1, 3, 20, 20], [130, 3, 5, 5], 3, 2),
+        // Even and odd sizes at stride 2, where the input gradient takes a product per parity.
+        ([2, 6, 22, 21], [9, 6, 3, 3], 2, 1),
+        ([2, 6, 9, 17], [5, 6, 1, 4], 2, 2),
+        // Pixels in no window: the kernel is shorter than the stride, or windows end early.
+        ([2, 4, 11, 12], [5, 4, 1, 1], 2, 0),
+        ([1, 4, 12, 12], [5, 4, 3, 3], 2, 0),
+        // More padding than the kernel reaches.
+        ([2, 3, 7, 6], [4, 3, 2, 2], 1, 3),
+        ([2, 3, 7, 6], [4, 3, 2, 3], 2, 4),
     ];
     for (xs, ws, stride, padding) in cases {
         let x = Tensor::randn(&xs, &mut rng, &cpu);
@@ -100,6 +110,188 @@ fn softmax_agrees_with_the_cpu() {
         for (i, (g, w)) in run(&dev).iter().zip(&want).enumerate() {
             let e = error(g, w);
             assert!(e < 1e-5, "result {i} on {dev:?}: error {e}");
+        }
+    }
+}
+
+/// `f` on every device against the CPU, result by result.
+fn compare(what: &str, tolerance: f32, f: impl Fn(&Device) -> Vec<Vec<f32>>) {
+    let want = f(&Device::cpu());
+    for dev in devices() {
+        for (i, (g, w)) in f(&dev).iter().zip(&want).enumerate() {
+            let e = error(g, w);
+            assert!(e < tolerance, "{what}, result {i} on {dev:?}: error {e}");
+        }
+    }
+}
+
+/// `y`, and the gradients of its product with random weights with respect to `inputs`.
+fn with_gradients(y: Tensor, inputs: &[&Tensor]) -> Vec<Vec<f32>> {
+    let r = Tensor::randn(y.shape(), &mut Rng::new(12), y.device());
+    let grads = (&y * &r).sum().backward();
+    let mut out = vec![y.to_vec()];
+    out.extend(inputs.iter().map(|x| grads.get(x).unwrap().to_vec()));
+    out
+}
+
+/// Short rows are normalized by an item, longer ones by a group, and the longest by several.
+#[test]
+fn normalizations_agree_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(14);
+    // A mean far from 0, which a careless variance would lose digits to.
+    let sizes = [[3, 6, 4, 1], [40, 6, 5, 7], [2, 6, 100, 27], [1, 6, 190, 191], [70, 6, 33, 1]];
+    for shape in sizes {
+        let x = &Tensor::randn(&shape, &mut rng, &cpu) + 50.0;
+        let [w, b] = [(); 2].map(|_| Tensor::randn(&[6], &mut rng, &cpu));
+        for groups in [1, 3, 6] {
+            compare(&format!("group_norm of {shape:?} in {groups}"), 2e-5, |d| {
+                let [x, w, b] = [&x, &w, &b].map(|t| t.to_device(d));
+                vec![
+                    nn::group_norm_scaled(&x, groups, 1e-5, &w, &b).to_vec(),
+                    nn::group_norm(&x, groups, 1e-5).to_vec(),
+                ]
+            });
+        }
+        compare(&format!("group_norm gradients of {shape:?}"), 1e-4, |d| {
+            let [x, w, b] = [&x, &w, &b].map(|t| t.to_device(d).requires_grad());
+            with_gradients(nn::group_norm_scaled(&x, 2, 1e-5, &w, &b), &[&x, &w, &b])
+        });
+    }
+    for size in [20, 300, 9000] {
+        let x = Tensor::randn(&[5, size], &mut rng, &cpu);
+        let w = Tensor::randn(&[size], &mut rng, &cpu);
+        for bias in [false, true] {
+            compare(&format!("layer norm of {size}"), 2e-5, |d| {
+                let layer = if bias { nn::LayerNorm::new(size, d) } else { nn::LayerNorm::without_bias(size, d) };
+                for (_, p) in layer.params() {
+                    p.set(&w.to_device(d));
+                }
+                vec![no_grad(|| layer.forward(&x.to_device(d))).to_vec()]
+            });
+        }
+    }
+}
+
+/// Several rows per group, one, and rows longer than the registers of a group hold; the last group
+/// is not full.
+#[test]
+fn softmax_of_any_length_agrees_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(18);
+    for n in [1, 7, 33, 64, 65, 200, 256, 257, 512, 700, 1024, 1025] {
+        let x = &Tensor::randn(&[21, n], &mut rng, &cpu) * 3.0;
+        compare(&format!("softmax of {n}"), 1e-5, |d| {
+            let x = x.to_device(d);
+            vec![x.softmax(-1).to_vec(), x.log_softmax(-1).to_vec()]
+        });
+    }
+}
+
+/// Lines within a block, of several, and with an odd number of runs; many equal keys, whose order
+/// must not change.
+#[test]
+fn sorting_agrees_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(19);
+    for (lines, n) in [(9, 40), (3, 257), (3, 1000), (2, 1024), (3, 1025), (2, 5000), (1, 40_000)] {
+        let x = (&Tensor::randn(&[lines, n], &mut rng, &cpu) * 40.0).floor();
+        for descending in [false, true] {
+            compare(&format!("sort of {lines} x {n}"), 0.0f32.next_up(), |d| {
+                let (values, order) = x.to_device(d).sort(-1, descending);
+                vec![values.to_vec(), order.to_vec()]
+            });
+        }
+    }
+}
+
+/// Groups, dilation and strides that differ, which copy no windows on some devices; three axes and
+/// strides above 2, whose gradients do.
+#[test]
+fn grouped_and_dilated_convolutions_agree_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(20);
+    let cases: [(&[usize], &[usize], usize, ConvOptions); 8] = [
+        (&[2, 12, 70], &[20, 3, 9], 4, ConvOptions::default().padding(&[4])),
+        (&[3, 6, 90], &[8, 6, 3], 1, ConvOptions::default().padding(&[3]).dilation(&[3])),
+        (&[2, 6, 31, 28], &[9, 2, 3, 4], 3, ConvOptions::default().stride(&[2, 1]).padding(&[1, 2])),
+        (&[2, 6, 31, 28], &[9, 2, 3, 2], 3, ConvOptions::default().dilation(&[2, 5])),
+        (&[1, 4, 40, 33], &[6, 2, 3, 3], 2, ConvOptions::default().stride(&[2, 2])),
+        // The gradient of the image falls back to copies.
+        (&[2, 4, 40], &[6, 2, 5], 2, ConvOptions::default().stride(&[3])),
+        (&[2, 4, 40], &[6, 4, 3], 1, ConvOptions::default().stride(&[2]).dilation(&[3])),
+        (&[1, 4, 7, 8, 9], &[6, 2, 2, 3, 2], 2, ConvOptions::default().stride(&[1, 2, 1])),
+    ];
+    for (xs, ws, groups, o) in cases {
+        let (x, w) = (Tensor::randn(xs, &mut rng, &cpu), Tensor::randn(ws, &mut rng, &cpu));
+        let o = o.groups(groups);
+        compare(&format!("{xs:?} * {ws:?} in {groups} groups"), 1e-5, |d| {
+            let [x, w] = [&x, &w].map(|t| t.to_device(d).requires_grad());
+            with_gradients(x.conv(&w, &o), &[&x, &w])
+        });
+    }
+}
+
+/// Strides, dilation and padding on 1 to 3 axes, and few channels, whose kernel gradient is summed
+/// in parts.
+#[test]
+fn depthwise_convolutions_agree_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(15);
+    let cases: [(&[usize], &[usize], ConvOptions); 5] = [
+        (&[2, 40, 301], &[40, 1, 9], ConvOptions::default().padding(&[4])),
+        (&[3, 2, 4001], &[2, 1, 4], ConvOptions::default().stride(&[3]).dilation(&[5])),
+        (&[2, 7, 23, 31], &[7, 1, 3, 5], ConvOptions::default().stride(&[2, 1]).dilation(&[1, 2]).padding(&[1, 0])),
+        (&[1, 3, 9, 11, 10], &[3, 1, 2, 3, 4], ConvOptions::default().stride(&[1, 2, 3]).dilation(&[2, 1, 1])),
+        // Pixels in no window.
+        (&[2, 5, 50], &[5, 1, 2], ConvOptions::default().stride(&[4])),
+    ];
+    for (xs, ws, o) in cases {
+        let (x, w) = (Tensor::randn(xs, &mut rng, &cpu), Tensor::randn(ws, &mut rng, &cpu));
+        let o = o.groups(xs[1]);
+        compare(&format!("depthwise {xs:?} * {ws:?}"), 1e-5, |d| {
+            let [x, w] = [&x, &w].map(|t| t.to_device(d).requires_grad());
+            with_gradients(x.conv(&w, &o), &[&x, &w])
+        });
+    }
+}
+
+/// Windows apart, touching, overlapping and with elements left over; with ties.
+#[test]
+fn max_pooling_agrees_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(16);
+    for (size, stride) in [(2, 2), (3, 2), (3, 1), (2, 3), (4, 3)] {
+        let x = (&Tensor::randn(&[3, 5, 19, 22], &mut rng, &cpu) * 2.0).floor();
+        compare(&format!("max_pool2d {size}, stride {stride}"), 1e-6, |d| {
+            let x = x.to_device(d).requires_grad();
+            with_gradients(x.max_pool(&PoolOptions::new(&[size, size]).stride(&[stride, stride])), &[&x])
+        });
+    }
+}
+
+/// Hidden sizes that one group runs whole, up to the largest, and those with a launch per step; both ways, from
+/// states that are not 0. The composed form, which gradients use, must give the same.
+#[test]
+fn lstm_agrees_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(17);
+    for (batch, time, hidden) in [(1, 7, 5), (3, 20, 64), (2, 9, 80), (2, 9, 81), (3, 20, 256), (1, 3, 601)] {
+        let mut r = |shape: &[usize]| &Tensor::randn(shape, &mut rng, &cpu) * 0.3;
+        let x = r(&[batch, time, 11]);
+        let state = [r(&[batch, hidden]), r(&[batch, hidden])];
+        // Larger recurrent weights would amplify the rounding of every step.
+        let weights = [r(&[4 * hidden, 11]), &r(&[4 * hidden, hidden]) * 0.2, r(&[4 * hidden])];
+        let peephole = r(&[3 * hidden]);
+        for reverse in [false, true] {
+            compare(&format!("lstm of {batch} x {time} x {hidden}"), 2e-5, |d| {
+                let on = |t: &Tensor| t.to_device(d);
+                let ([h, c], [wi, wh, b]) = (state.each_ref().map(on), weights.each_ref().map(on));
+                let (y, h1, c1) = nn::lstm(&on(&x), (&h, &c), &wi, &wh, Some(&b), reverse);
+                let (z, h2, c2) = nn::lstm(&on(&x).requires_grad(), (&h, &c), &wi, &wh, Some(&b), reverse);
+                let (p, h3, c3) = nn::lstm_peephole(&on(&x), (&h, &c), &wi, &wh, Some(&b), &on(&peephole), reverse);
+                [y, h1, c1, z, h2, c2, p, h3, c3].iter().map(Tensor::to_vec).collect()
+            });
         }
     }
 }

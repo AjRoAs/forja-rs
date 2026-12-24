@@ -6,6 +6,7 @@
 mod cublas;
 mod cuda_hip;
 mod half;
+mod layers;
 mod opencl;
 
 pub use cuda_hip::{cuda, cuda_devices, hip, hip_devices};
@@ -16,9 +17,9 @@ use crate::Result;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"));
+const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"), include_str!("layers.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 53] = [
+const KERNELS: [&str; 70] = [
     "unary",
     "binary",
     "reduce",
@@ -72,6 +73,23 @@ const KERNELS: [&str; 53] = [
     "iota",
     "last_writer",
     "merge",
+    "norm_stats",
+    "norm_apply",
+    "norm_short",
+    "pad2d",
+    "flip_runs",
+    "depthwise",
+    "depthwise_input",
+    "depthwise_weight",
+    "max_pool",
+    "pool_share",
+    "pool_spread",
+    "lstm_cell",
+    "lstm_weights",
+    "lstm_step",
+    "lstm",
+    "sort_blocks",
+    "merge_blocks",
 ];
 const UNARY: usize = 0;
 const BINARY: usize = 1;
@@ -104,6 +122,10 @@ const GROUP_ROWS: usize = 49;
 const IOTA: usize = 50;
 const LAST_WRITER: usize = 51;
 const MERGE: usize = 52;
+/// Lines up to this long are sorted with a work item per element, instead of a group per block.
+const SHORT_LINE: usize = 256;
+/// Rows up to this long are normalized by one work item each.
+const SHORT_ROW: usize = 32;
 /// Idle bytes kept for reuse, at least: as many as were ever in use at once are kept too.
 const POOL_BYTES: usize = 512 << 20;
 /// Groups a product should have at least; fewer leave much of a large GPU idle.
@@ -174,26 +196,11 @@ impl Grid {
             cols: vec![(cols, 1)],
         }
     }
-    fn height(&self) -> usize {
-        self.rows.iter().map(|a| a.0).product()
-    }
-    fn width(&self) -> usize {
-        self.cols.iter().map(|a| a.0).product()
-    }
     fn transposed(&self) -> Grid {
         Grid {
             offset: self.offset,
             rows: self.cols.clone(),
             cols: self.rows.clone(),
-        }
-    }
-    /// The elements in row-major order.
-    fn view(&self) -> View {
-        let axes = self.rows.iter().chain(&self.cols);
-        View {
-            offset: self.offset,
-            sizes: axes.clone().map(|a| a.0).collect(),
-            strides: axes.map(|a| a.1).collect(),
         }
     }
 }
@@ -404,41 +411,14 @@ impl Native {
         buf
     }
 
-    /// `A B` with all three matrices laid over their buffers by grids; the result is a new buffer
-    /// of `len` values. Operands with more than three separate axes are copied first.
-    fn grid_product(&self, a: &Buf, ga: &Grid, b: &Buf, gb: &Grid, out: &Grid, len: usize) -> Buf {
-        let (m, k, n) = (ga.height(), ga.width(), gb.width());
-        assert!(
-            gb.height() == k && out.height() == m && out.width() == n,
-            "product of grids {ga:?}, {gb:?} into {out:?}"
-        );
-        let fit = |buf: &Buf, g: &Grid| match Operand::new(g, 0) {
-            Some(op) => (buf.clone(), op),
-            None => (
-                self.gather(buf, &g.view()),
-                Operand::new(&Grid::dense(g.height(), g.width()), 0).unwrap(),
-            ),
-        };
-        let (a, sa) = fit(a, ga);
-        // B is read as its transpose, with n as the outer axis.
-        let (b, sb) = fit(b, &gb.transposed());
-        let inputs = [(raw(&a), sa), (raw(&b), sb)];
-        match Operand::new(out, 0).filter(|_| out.offset == 0 && len == m * n) {
-            Some(c) => self.product(inputs, c, [1, m, k, n]),
-            None => {
-                let dense = Operand::new(&Grid::dense(m, n), 0).unwrap();
-                let c = self.product(inputs, dense, [1, m, k, n]);
-                self.scatter(&c, &out.view(), len)
-            }
-        }
-    }
-
-    /// `C[z] = A[z] B[z]` through the operands' grids, with `B` read as `n x k`.
+    /// `C[z] = A[z] B[z]` through the operands' grids, with `B` read as `n x k`. The result is
+    /// written into `into` as `c` says, or else to a new buffer of `[batch, m * n]`.
     fn product(
         &self,
         [(a, sa), (b, sb)]: [(u64, Operand); 2],
         c: Operand,
         [batch, m, k, n]: [usize; 4],
+        into: Option<&Buf>,
     ) -> Buf {
         let side = self.0.driver.group().isqrt();
         let tiles = |t: usize, len: usize| len.div_ceil(side * t);
@@ -451,11 +431,16 @@ impl Native {
         }
         // A small result with a long inner axis would leave the GPU idle: cut the inner axis into
         // parts that run in parallel and are summed afterwards.
-        let parts = (MIN_GROUPS / groups(tm, tn).max(1)).clamp(1, k.div_ceil(MIN_PART).max(1));
+        let parts = match into {
+            Some(_) => 1,
+            None => (MIN_GROUPS / groups(tm, tn).max(1)).clamp(1, k.div_ceil(MIN_PART).max(1)),
+        };
         let step = k.div_ceil(parts);
         let (gx, gy) = (tiles(tn, n), tiles(tm, m));
-        let len = batch * parts * m * n;
-        let out = self.alloc(len);
+        let out = match into {
+            Some(b) => b.clone(),
+            None => Arc::new(self.alloc(batch * parts * m * n)),
+        };
         let flags = sa.along_k as usize | (sb.along_k as usize) << 1;
         let head = [m, k, n, step, parts, gx, gy, flags];
         let p = params(
@@ -463,11 +448,11 @@ impl Native {
                 .chain(sa.words())
                 .chain(sb.words())
                 .chain(c.outer)
-                .chain(c.inner),
+                .chain(c.inner)
+                .chain([c.offset, if into.is_some() { c.batch } else { m * n }]),
         );
         let kernel = MATMUL + 2 * (tm == 8) as usize + (tn == 8) as usize;
-        self.launch(kernel, &[out.mem, a, b], p, batch * parts * gx * gy);
-        let out: Buf = Arc::new(out);
+        self.launch(kernel, &[raw(&out), a, b], p, batch * parts * gx * gy);
         if parts > 1 {
             self.reduce(DType::F32, Reduce::Sum, &out, batch, parts, m * n)
         } else {
@@ -704,6 +689,7 @@ impl Backend for Native {
             [operand(a, m, k, ta), operand(b, n, k, !tb)],
             Operand::new(&Grid::dense(m, n), 0).unwrap(),
             [batch, m, k, n],
+            None,
         )
     }
 
@@ -765,9 +751,12 @@ impl Backend for Native {
         Some(out)
     }
 
-    /// Merges sorted runs, twice as long after each pass.
     fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
         let len = lines * n;
+        if n > SHORT_LINE {
+            return Some(self.sort_lines(keys, lines, n));
+        }
+        // Merges sorted runs, twice as long after each pass.
         let mut order: Option<Buf> = None;
         let mut width = 1;
         while width < n || order.is_none() {
@@ -802,13 +791,17 @@ impl Backend for Native {
         if len == 0 {
             return None;
         }
-        if inner > 1 {
+        // Short rows take one item each: a group for every one would be mostly idle.
+        if inner > 1 || n <= SHORT_ROW {
             let p = params([outer * inner, n, inner, log as usize]);
             return Some(self.run(SOFTMAX_COLS, &[raw(a)], p, len));
         }
         let out = self.alloc(len);
-        let p = params([n, log as usize]);
-        self.launch(SOFTMAX_ROWS, &[out.mem, raw(a)], p, outer);
+        // Teams of a quarter or a sixteenth of a group, where an item can hold its share of the row.
+        let fits = |rows: usize| !log && n * rows <= 4 * self.0.driver.group();
+        let rows = if fits(16) { 16 } else if fits(4) { 4 } else { 1 };
+        let p = params([n, log as usize, outer, rows]);
+        self.launch(SOFTMAX_ROWS, &[out.mem, raw(a)], p, outer.div_ceil(rows));
         Some(Arc::new(out))
     }
 
@@ -874,41 +867,52 @@ impl Backend for Native {
         let dense = |rows: usize, cols: usize| Operand::new(&Grid::dense(rows, cols), rows * cols).unwrap();
         let rows = Grid { offset: 0, rows: vec![(tk, d)], cols: vec![(d, 1)] };
         let kept = |g: &Grid| Operand::new(g, room * d).unwrap();
-        let scores = self.product([(raw(q), dense(m, d)), (raw(&k), kept(&rows))], dense(m, tk), [all, m, d, tk]);
+        let scores = self.product([(raw(q), dense(m, d)), (raw(&k), kept(&rows))], dense(m, tk), [all, m, d, tk], None);
         self.softmax_scores(&scores, a);
         let values = kept(&rows.transposed());
-        Some(self.product([(raw(&scores), dense(m, tk)), (raw(&v), values)], dense(m, d), [all, m, tk, d]))
+        Some(self.product([(raw(&scores), dense(m, tk)), (raw(&v), values)], dense(m, d), [all, m, tk, d], None))
     }
 
     /// An implicit product: the windows are read in place and the result lands as `[n, out, lh, lw]`.
     fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
-        let (pad, s) = (c.padding, c.stride);
-        let (h, w) = (c.h + 2 * pad, c.w + 2 * pad);
-        let x = if pad > 0 {
-            let inside = View {
-                offset: pad * w + pad,
-                sizes: vec![c.n * c.c, c.h, c.w],
-                strides: vec![h * w, w, 1],
-            };
-            self.scatter(x, &inside, c.n * c.c * h * w)
-        } else {
-            x.clone()
-        };
-        let (lh, lw, k) = (c.lh(), c.lw(), c.c * c.kh * c.kw);
-        let plane = lh * lw;
-        let windows = Grid {
-            offset: 0,
-            rows: vec![(c.n, c.c * h * w), (lh, s * w), (lw, s)],
-            cols: vec![(c.c, h * w), (c.kh, w), (c.kw, 1)],
-        };
-        let out = Grid {
-            offset: 0,
-            rows: vec![(c.n, c.out * plane), (plane, 1)],
-            cols: vec![(c.out, plane)],
-        };
-        let len = c.n * c.out * plane;
-        let kernel = Grid::dense(c.out, k).transposed();
-        Some(self.grid_product(&x, &windows, weight, &kernel, &out, len))
+        self.conv_forward(x, weight, c.into())
+    }
+
+    fn conv2d_input_grad(&self, g: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
+        self.conv_input_grad(g, weight, c.into())
+    }
+    fn conv2d_weight_grad(&self, g: &Buf, x: &Buf, c: Conv) -> Option<Buf> {
+        self.conv_weight_grad(g, x, c.into())
+    }
+    fn convolve(&self, a: &Buf, b: &Buf, f: Fold, [out, groups]: [usize; 2], pass: Pass) -> Option<Buf> {
+        // Two spatial axes at most, which leaves three per grid.
+        let c = layers::Planar::from_fold(f, out, groups)?;
+        match pass {
+            Pass::Forward => self.conv_forward(a, b, c),
+            Pass::InputGrad => self.conv_input_grad(a, b, c),
+            Pass::WeightGrad => self.conv_weight_grad(a, b, c),
+        }
+    }
+    fn max_pool2d(&self, x: &Buf, w: Windows) -> Option<Buf> {
+        Some(self.pool_max(x, w))
+    }
+    fn max_pool2d_grad(&self, x: &Buf, y: &Buf, g: &Buf, w: Windows) -> Option<Buf> {
+        Some(self.pool_grad(x, y, g, w))
+    }
+    fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
+        Some(self.depthwise_pass(a, b, f, pass))
+    }
+    fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
+        Some(self.normalize_rows(a, rows, n, eps, None))
+    }
+    fn normalize_scaled(&self, a: &Buf, rows: usize, n: usize, eps: f32, s: Scaling) -> Option<Buf> {
+        Some(self.normalize_rows(a, rows, n, eps, Some(s)))
+    }
+    fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
+        Some(self.lstm_step(gates, c, peephole, batch, hidden))
+    }
+    fn lstm(&self, z: &Buf, w: &Buf, state: [&Buf; 2], s: Sequence) -> Option<Buf> {
+        self.lstm_sequence(z, w, state, s)
     }
 }
 

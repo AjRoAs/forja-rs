@@ -5,7 +5,7 @@
 //! use the fused [`Tensor::conv2d`] path, and 1-D ones run as 2-D ones of height 1.
 
 use super::*;
-use crate::backend::{Depthwise, Fold};
+use crate::backend::{Pass, Fold};
 
 /// Options of [`Tensor::conv`] and [`Tensor::conv_transpose`]. A list of one value applies to every
 /// spatial axis; an empty one takes the default.
@@ -347,6 +347,9 @@ impl Tensor {
         if depthwise && let Some(y) = x.depthwise(weight, &kernel, &stride, &dilation) {
             return y;
         }
+        if let Some(y) = x.convolve(weight, &stride, &dilation, groups) {
+            return y;
+        }
         let win = x.windows_nd(&kernel, &stride, &dilation);
         let windows: Vec<usize> = win.shape()[1..=r].to_vec();
         let (l, k): (usize, usize) = (windows.iter().product(), kernel.iter().product());
@@ -354,7 +357,7 @@ impl Tensor {
         let y = if groups == 1 {
             win.reshape(&[rows, c * k]).mm(&weight.reshape(&[out, c * k]), false, true)
         } else if groups == c && out == c {
-            // Depthwise: one kernel per channel.
+            // Pass: one kernel per channel.
             (&win.reshape(&[rows, c, k]) * &weight.reshape(&[c, k])).sum_axis(-1).reshape(&[rows, c])
         } else {
             let (cg, og) = (c / groups, out / groups);
@@ -370,7 +373,7 @@ impl Tensor {
         y.reshape(&shape).permute(&axes)
     }
 
-    /// Depthwise convolution of the padded `[n, c, *size]` by `[c, 1, *kernel]` in one pass of the
+    /// Pass convolution of the padded `[n, c, *size]` by `[c, 1, *kernel]` in one pass of the
     /// backend, with its gradients; `None` if the backend has no such pass.
     fn depthwise(&self, weight: &Tensor, kernel: &[usize], stride: &[usize], dilation: &[usize]) -> Option<Tensor> {
         let (n, c) = (self.shape()[0], self.shape()[1]);
@@ -386,18 +389,66 @@ impl Tensor {
             stride: three(stride, 1),
             dilation: three(dilation, 1),
         };
-        let buf = self.device().0.depthwise(&self.0.buf, &weight.0.buf, f, Depthwise::Forward)?;
+        let buf = self.device().0.depthwise(&self.0.buf, &weight.0.buf, f, Pass::Forward)?;
         let r = kernel.len();
         let shape = [&[n, c][..], &f.windows()[3 - r..]].concat();
         Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
             let g = g.to_dtype(DType::F32);
-            let pass = |t: &Tensor, p: Depthwise, like: &Tensor| {
+            let pass = |t: &Tensor, p: Pass, like: &Tensor| {
                 let buf = g.device().0.depthwise(&g.0.buf, &t.0.buf, f, p);
                 Tensor::leaf(g.device(), buf.expect("depthwise gradient"), like.shape().to_vec(), false)
             };
             vec![
-                x[0].0.requires_grad.then(|| pass(&x[1], Depthwise::InputGrad, &x[0])),
-                x[1].0.requires_grad.then(|| pass(&x[0], Depthwise::WeightGrad, &x[1])),
+                x[0].0.requires_grad.then(|| pass(&x[1], Pass::InputGrad, &x[0])),
+                x[1].0.requires_grad.then(|| pass(&x[0], Pass::WeightGrad, &x[1])),
+            ]
+        }))
+    }
+
+    /// Convolution of the padded `[n, c, *size]` in groups in one pass of the backend, with its
+    /// gradients; `None` if the backend has no such pass.
+    fn convolve(&self, weight: &Tensor, stride: &[usize], dilation: &[usize], groups: usize) -> Option<Tensor> {
+        let (n, c, out) = (self.shape()[0], self.shape()[1], weight.shape()[0]);
+        let kernel = &weight.shape()[2..];
+        let fits = (0..kernel.len()).all(|d| {
+            stride[d] > 0 && kernel[d] > 0 && dilation[d] * (kernel[d] - 1) < self.shape()[2 + d]
+        });
+        // The windows report what does not fit.
+        if self.dtype() != DType::F32 || self.is_empty() || weight.is_empty() || !fits {
+            return None;
+        }
+        let f = Fold {
+            n,
+            c,
+            size: three(&self.shape()[2..], 1),
+            kernel: three(kernel, 1),
+            stride: three(stride, 1),
+            dilation: three(dilation, 1),
+        };
+        let buf = self.device().0.convolve(&self.0.buf, &weight.0.buf, f, [out, groups], Pass::Forward)?;
+        let shape = [&[n, out][..], &f.windows()[3 - kernel.len()..]].concat();
+        Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
+            let g = g.to_dtype(DType::F32);
+            let pass = |t: &Tensor, p: Pass, like: &Tensor| {
+                let buf = g.device().0.convolve(&g.0.buf, &t.0.buf, f, [out, groups], p)?;
+                Some(Tensor::leaf(g.device(), buf, like.shape().to_vec(), false))
+            };
+            // The gradient of the copied windows, `[groups, rows, channels]`, for a pass that the
+            // backend does not have.
+            let (l, k): (usize, usize) = (f.windows().iter().product(), f.kernel.iter().product());
+            let (cg, og) = (c / groups, out / groups);
+            let rows = || g.reshape(&[n, groups, og, l]).permute(&[1, 0, 3, 2]).reshape(&[groups, n * l, og]);
+            vec![
+                x[0].0.requires_grad.then(|| {
+                    pass(&x[1], Pass::InputGrad, &x[0]).unwrap_or_else(|| {
+                        let cols = rows().mm(&x[1].detach().reshape(&[groups, og, cg * k]), false, false);
+                        let cols = cols.permute(&[1, 0, 2]).reshape(&[n * l, c * k]);
+                        cols.fold_buffer(f, x[0].shape())
+                    })
+                }),
+                x[1].0.requires_grad.then(|| {
+                    pass(&x[0], Pass::WeightGrad, &x[1]).expect("a backend that convolves must have the kernel gradient")
+                }),
             ]
         }))
     }

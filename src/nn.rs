@@ -263,13 +263,12 @@ impl Module for LayerNorm {
             // The squares of ordinary activations overflow in `F16`.
             return self.forward(&x.to_dtype(DType::F32)).to_dtype(x.dtype());
         }
-        let x = x - &x.mean_axis(-1);
-        let std = (x.square().mean_axis(-1) + self.eps).sqrt();
-        let y = &(&x / &std) * &self.weight.get();
-        match &self.bias {
-            Some(b) => &y + &b.get(),
-            None => y,
+        let (w, b) = (self.weight.get(), self.bias.as_ref().map(Param::get));
+        if let Some(y) = x.normalize_scaled(x.len() / w.len(), self.eps, &w, b.as_ref(), 1) {
+            return y;
         }
+        let y = &x.normalize(&[-1], self.eps) * &w;
+        b.map_or(y.clone(), |b| &y + &b)
     }
     fn params(&self) -> Vec<(String, Param)> {
         weight_bias(&self.weight, &self.bias)

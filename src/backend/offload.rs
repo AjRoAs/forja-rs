@@ -167,7 +167,7 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
         Cpu.normalize(a, rows, n, eps)
     }
-    fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Depthwise) -> Option<Buf> {
+    fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
         Cpu.depthwise(a, b, f, pass)
     }
     fn write(&self, dst: &mut Buf, src: &Buf, view: &View) -> bool {

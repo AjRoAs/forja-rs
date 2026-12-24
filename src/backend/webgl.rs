@@ -974,16 +974,16 @@ uint word(int i) {
         Some(self.unpack(out, [c.n, c.out, lh, lw]))
     }
 
-    fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Depthwise) -> Option<Buf> {
+    fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
         let windows = f.windows();
         let (kernel, image) = (f.c * f.kernel.iter().product::<usize>(), f.len());
         let out = f.n * f.c * windows.iter().product::<usize>();
-        if pass != Depthwise::Forward {
+        if pass != Pass::Forward {
             // Gradients go through the host.
-            let second = if pass == Depthwise::InputGrad { kernel } else { image };
+            let second = if pass == Pass::InputGrad { kernel } else { image };
             let up = |b: &Buf, len| cpu::Cpu.upload(self.download(b, len));
             let g = cpu::Cpu.depthwise(&up(a, out), &up(b, second), f, pass)?;
-            let len = if pass == Depthwise::InputGrad { image } else { kernel };
+            let len = if pass == Pass::InputGrad { image } else { kernel };
             return Some(self.upload(cpu::Cpu.download(&g, len)));
         }
         let mut params = vec![f.c as i32];

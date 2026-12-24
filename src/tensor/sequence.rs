@@ -3,10 +3,10 @@
 //! so tensors that track them always take the composition.
 
 use super::*;
-use crate::backend::{Attention, Rotary};
+use crate::backend::{Attention, Rotary, Sequence};
 
 /// Whether every tensor is in `F32` and none needs a gradient.
-fn plain(tensors: &[&Tensor]) -> bool {
+pub(super) fn plain(tensors: &[&Tensor]) -> bool {
     tensors.iter().all(|t| t.dtype() == DType::F32) && !tracked(tensors)
 }
 
@@ -15,6 +15,27 @@ fn tracked(tensors: &[&Tensor]) -> bool {
 }
 
 impl Tensor {
+    /// One direction of an LSTM layer in one pass, when no gradient is wanted: the outputs
+    /// `[batch, time, hidden]` and the last `h` and `c` from the gates `[batch, time, 4 * hidden]`
+    /// (what the input and the biases add to them) and the recurrent weights `[4 * hidden, hidden]`.
+    pub(crate) fn lstm_sequence(
+        gates: &Tensor,
+        w: &Tensor,
+        [h, c]: [&Tensor; 2],
+        reverse: bool,
+    ) -> Option<[Tensor; 3]> {
+        if !plain(&[gates, w, h, c]) {
+            return None;
+        }
+        let (batch, time, hidden) = (gates.shape()[0], gates.shape()[1], w.shape()[1]);
+        let s = Sequence { batch, time, hidden, reverse };
+        let buf = gates.device().0.lstm(&gates.0.buf, &w.0.buf, [&h.0.buf, &c.0.buf], s)?;
+        let all = Tensor::leaf(gates.device(), buf, vec![batch * (time + 2), hidden], false);
+        let part = |from: usize, rows: usize| all.narrow(0, from, rows);
+        let y = part(0, batch * time).reshape(&[batch, time, hidden]);
+        Some([y, part(batch * time, batch), part(batch * (time + 1), batch)])
+    }
+
     /// `x / sqrt(mean(x^2) + eps) * scale` over the last axis, as long as `scale`: RMSNorm.
     pub fn rms_norm(&self, scale: &Tensor, eps: f32) -> Tensor {
         self.same_device(scale);

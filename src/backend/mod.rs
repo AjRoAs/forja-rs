@@ -224,15 +224,36 @@ impl Fold {
     }
 }
 
-/// Which pass of [`Backend::depthwise`]: its inputs and output, with the geometry of a [`Fold`].
+/// Which pass of [`Backend::depthwise`] or [`Backend::convolve`]: its inputs and output, with the geometry of a [`Fold`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Depthwise {
-    /// Image `[n, c, *size]` and kernel `[c, *kernel]` to `[n, c, *windows]`.
+pub enum Pass {
+    /// Image `[n, c, *size]` and kernel `[c, *kernel]` to `[n, c, *windows]`. For `convolve` the
+    /// kernel is `[out, c / groups, *kernel]` and the output has `out` channels.
     Forward,
     /// Output gradient `[n, c, *windows]` and kernel to the image gradient `[n, c, *size]`.
     InputGrad,
     /// Output gradient and image to the kernel gradient `[c, *kernel]`.
     WeightGrad,
+}
+
+/// The scale and shift that [`Backend::normalize_scaled`] applies: element `e` of the whole tensor
+/// takes those of channel `e / inner % channels`.
+#[derive(Clone, Copy)]
+pub struct Scaling<'a> {
+    pub scale: &'a Buf,
+    pub shift: Option<&'a Buf>,
+    pub channels: usize,
+    pub inner: usize,
+}
+
+/// What [`Backend::lstm`] runs through.
+#[derive(Clone, Copy, Debug)]
+pub struct Sequence {
+    pub batch: usize,
+    pub time: usize,
+    pub hidden: usize,
+    /// From the last step to the first.
+    pub reverse: bool,
 }
 
 /// A CPU kernel: input buffers and parameters to the output, all as 32-bit words.
@@ -521,10 +542,21 @@ pub trait Backend: Send + Sync {
     fn normalize(&self, _a: &Buf, _rows: usize, _n: usize, _eps: f32) -> Option<Buf> {
         None
     }
-    /// Depthwise convolution, one kernel per channel, of an already padded `[n, c, *size]` by
-    /// `[c, *kernel]` (the geometry of `f`), or one of its gradients, as [`Depthwise`] says. A
+    /// [`Backend::normalize`] followed by a scale and shift per channel, for inference. `None` as
+    /// for [`Backend::softmax`].
+    fn normalize_scaled(&self, _a: &Buf, _rows: usize, _n: usize, _eps: f32, _s: Scaling) -> Option<Buf> {
+        None
+    }
+    /// Pass convolution, one kernel per channel, of an already padded `[n, c, *size]` by
+    /// `[c, *kernel]` (the geometry of `f`), or one of its gradients, as [`Pass`] says. A
     /// backend that returns the forward pass must also return both gradients.
-    fn depthwise(&self, _a: &Buf, _b: &Buf, _f: Fold, _pass: Depthwise) -> Option<Buf> {
+    fn depthwise(&self, _a: &Buf, _b: &Buf, _f: Fold, _pass: Pass) -> Option<Buf> {
+        None
+    }
+    /// Convolution in groups of the padded image, as [`Pass`] says, or one of its gradients, with the
+    /// channels of the output and the number of groups. `None` makes the caller copy the windows, also
+    /// for the image gradient alone.
+    fn convolve(&self, _a: &Buf, _b: &Buf, _f: Fold, _out_groups: [usize; 2], _pass: Pass) -> Option<Buf> {
         None
     }
     /// One LSTM step after the products, for inference: `gates` `[batch, 4 * hidden]` in
@@ -532,6 +564,14 @@ pub trait Backend: Send + Sync {
     /// `[batch, 2 * hidden]`, the new `h` and then the new `c` of every row. `peephole`
     /// `[3 * hidden]` weighs the cell state in `i`, `f` and `o`. `None` as for [`Backend::softmax`].
     fn lstm_cell(&self, _gates: &Buf, _c: &Buf, _peephole: Option<&Buf>, _batch: usize, _hidden: usize) -> Option<Buf> {
+        None
+    }
+    /// A whole direction of an LSTM layer, for inference: `gates` `[batch, time, 4 * hidden]` holds
+    /// the products with the input, bias included, in PyTorch's order `i, f, g, o`, `w`
+    /// `[4 * hidden, hidden]` the recurrent weights and `state` the first `h` and `c`
+    /// `[batch, hidden]`. Returns the outputs `[batch, time, hidden]` and after them the last `h` and
+    /// the last `c`. `None` as for [`Backend::softmax`].
+    fn lstm(&self, _gates: &Buf, _w: &Buf, _state: [&Buf; 2], _s: Sequence) -> Option<Buf> {
         None
     }
     /// Copies the words of `src` into `dst` through a non-overlapping view, in place. False, with

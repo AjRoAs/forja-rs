@@ -231,8 +231,8 @@ KERNEL clear(GLOBAL idx* o, Params p) {
 //
 // v: m, k, n, step, parts, gx, gy, flags (1: A loads along k, 2: B loads along k)
 //    8..20 A: offset, batch stride, outer grid, k grid; 20..32 B, the same with n as the outer axis
-//    32..42 C: row grid, column grid. A grid is s1, s2, t0, t1, t2: two inner sizes, three strides.
-// Groups run over batch, part of k, rows and columns of tiles. Part z of the output is at z * m * n.
+//    32..42 C: row grid, column grid; 42 C: offset, stride of z. A grid is s1, s2, t0, t1, t2: two inner sizes, three strides.
+// Groups run over batch, part of k, rows and columns of tiles; z counts batches and parts.
 
 #ifdef __OPENCL_VERSION__
 #define SHARED __local
@@ -386,7 +386,7 @@ INLINE void product(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* 
         SYNC;
     }
 
-    o += z * m * n;
+    o += p.v[42] + z * p.v[43];
     idx co[8];
     UNROLL for (int c = 0; c < TN; c++) {
         idx j = j0 + (c / 4 * SIDE + tx) * 4 + c % 4;
@@ -419,24 +419,69 @@ PRODUCT(matmul88, 8, 8)
 
 #define NEG_INF AS_FLOAT(0xFF800000u)
 
-// The maximum (op 1) or sum (op 0) of every item's x, returned to all of them.
-INLINE float group_reduce(LOCAL float* r, float x, int op) {
-    idx t = LOCAL_ID;
+#define JOIN(x, y, op) ((op) ? ((y) > (x) ? (y) : (x)) : (x) + (y))
+// The maximum (op 1) or sum (op 0) of x over every R * R items in a row, returned to all of them.
+// R runs of R items, and then one item joins the runs: a barrier per halving costs more, and so does
+// every item reading all the runs.
+INLINE float team_reduce(const int R, LOCAL float* r, float x, int op) {
+    idx t = LOCAL_ID % (R * R);
+    r += LOCAL_ID - t;
     r[t] = x;
     SYNC;
-    for (idx d = GROUP / 2; d > 0; d /= 2) {
-        if (t < d) r[t] = op ? (r[t + d] > r[t] ? r[t + d] : r[t]) : r[t] + r[t + d];
-        SYNC;
+    if (t < R) {
+        x = r[t * R];
+        UNROLL for (int e = 1; e < R; e++) x = JOIN(x, r[t * R + e], op);
+        r[t * R] = x;
     }
+    SYNC;
+    if (t == 0) {
+        UNROLL for (int e = 1; e < R; e++) x = JOIN(x, r[e * R], op);
+        r[0] = x;
+    }
+    SYNC;
     x = r[0];
     SYNC;
     return x;
 }
+// The same over the group.
+INLINE float group_reduce(LOCAL float* r, float x, int op) { return team_reduce(SIDE, r, x, op); }
 
-// v: n, log. Softmax over contiguous rows of n values, one group per row.
+// Softmax of rows of at most X values per item, which stay in registers: they are read once. Teams
+// of R * R items take a row each.
+INLINE void softmax_once(const int X, const int R, GLOBAL float* o, GLOBAL const float* a, idx rows, idx n,
+                         LOCAL float* r) {
+    idx t = LOCAL_ID % (R * R), row = GROUP_ID * (GROUP / (R * R)) + LOCAL_ID / (R * R);
+    // A team past the last row computes it again and writes nothing.
+    bool real = row < rows;
+    if (!real) row = rows - 1;
+    a += row * n;
+    o += row * n;
+    float x[4], m = NEG_INF, s = 0.0f;
+    UNROLL for (int e = 0; e < X; e++) {
+        x[e] = t + e * R * R < n ? a[t + e * R * R] : NEG_INF;
+        m = x[e] > m ? x[e] : m;
+    }
+    m = team_reduce(R, r, m, 1);
+    UNROLL for (int e = 0; e < X; e++) {
+        x[e] = F(exp)(x[e] - m);
+        s += x[e];
+    }
+    s = 1.0f / team_reduce(R, r, s, 0);
+    UNROLL for (int e = 0; e < X; e++)
+        if (real && t + e * R * R < n) o[t + e * R * R] = x[e] * s;
+}
+
+// v: n, log, rows, rows per group. Softmax over contiguous rows of n values.
 KERNEL softmax_rows(GLOBAL float* o, GLOBAL const float* a, Params p) {
     SHARED float r[GROUP];
     idx n = p.v[0], t = LOCAL_ID;
+    if (n <= 4 * GROUP && !p.v[1]) {
+        if (p.v[3] == 16) softmax_once(4, SIDE / 4, o, a, p.v[2], n, r);
+        else if (p.v[3] == 4) softmax_once(4, SIDE / 2, o, a, p.v[2], n, r);
+        else if (n <= 2 * GROUP) softmax_once(2, SIDE, o, a, p.v[2], n, r);
+        else softmax_once(4, SIDE, o, a, p.v[2], n, r);
+        return;
+    }
     a += GROUP_ID * n;
     o += GROUP_ID * n;
     float m = NEG_INF, s = 0.0f, ties = 0.0f;

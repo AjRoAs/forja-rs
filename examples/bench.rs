@@ -40,8 +40,8 @@ fn speech(d: &Device, rng: &mut Rng) {
     }
     for (shape, groups) in [([1, 512, 3200], 512), ([8, 256, 1000], 32)] {
         let x = Tensor::randn(&shape, rng, d);
-        let (w, b) = (Tensor::randn(&[shape[1], 1], rng, d), Tensor::randn(&[shape[1], 1], rng, d));
-        let ms = time(|| &(&nn::group_norm(&x, groups, 1e-5) * &w) + &b);
+        let (w, b) = (Tensor::randn(&[shape[1]], rng, d), Tensor::randn(&[shape[1]], rng, d));
+        let ms = time(|| nn::group_norm_scaled(&x, groups, 1e-5, &w, &b));
         println!("  group_norm {shape:?}, {groups} groups: {ms:.2} ms");
     }
     let lstm = nn::Lstm::new(60, 128, 4, true, rng, d);
@@ -53,6 +53,42 @@ fn speech(d: &Device, rng: &mut Rng) {
     let window = Tensor::hann_window(400, true, d);
     let ms = time(|| audio.stft(400, 160, Some(&window), true));
     println!("  STFT of 30 s at 16 kHz, 400/160 (Whisper): {ms:.2} ms");
+}
+
+/// Layers of image models and softmax, the same shapes as `scripts/bench_ops.py --layers`.
+fn layers(d: &Device, rng: &mut Rng) {
+    let gradient = |x: &Tensor, y: Tensor| y.sum().backward().get(x).unwrap().clone();
+    for n in [1024, 2048] {
+        let (a, b) = (Tensor::randn(&[n, n], rng, d), Tensor::randn(&[n, n], rng, d));
+        println!("  matmul {n}x{n}: {:.3} ms", time(|| a.matmul(&b)));
+    }
+    let convs = [([16, 32, 56, 56], 64, 3, 1, 1), ([2, 320, 64, 64], 320, 3, 1, 1), ([2, 320, 64, 64], 320, 3, 2, 1), ([2, 640, 32, 32], 1280, 1, 1, 0)];
+    for (shape, out, k, stride, padding) in convs {
+        let (x, w) = (Tensor::randn(&shape, rng, d), Tensor::randn(&[out, shape[1], k, k], rng, d));
+        let forward = time(|| x.conv2d(&w, stride, padding));
+        let (x, w) = (x.requires_grad(), w.requires_grad());
+        let both = time(|| gradient(&x, x.conv2d(&w, stride, padding)));
+        println!("  conv2d {shape:?}, {out} {k}x{k}, stride {stride}: {forward:.3} ms, with gradients {both:.3} ms");
+    }
+    let x = Tensor::randn(&[16, 32, 56, 56], rng, d);
+    for (k, s) in [(2, 2), (3, 2)] {
+        let forward = time(|| x.max_pool2d(k, s));
+        let x = x.detach().requires_grad();
+        println!("  max_pool2d {k}x{k}, stride {s}: {forward:.3} ms, with gradient {:.3} ms", time(|| gradient(&x, x.max_pool2d(k, s))));
+    }
+    for (shape, groups) in [(vec![1, 512, 3200], 512), (vec![8, 256, 1000], 32), (vec![2, 320, 64, 64], 32), (vec![1, 128, 512, 512], 32)] {
+        let x = Tensor::randn(&shape, rng, d);
+        let (w, b) = (Tensor::randn(&[shape[1]], rng, d), Tensor::randn(&[shape[1]], rng, d));
+        println!("  group_norm {shape:?}, {groups} groups: {:.3} ms", time(|| nn::group_norm_scaled(&x, groups, 1e-5, &w, &b)));
+    }
+    let (x, layer) = (Tensor::randn(&[2, 4096, 320], rng, d), nn::LayerNorm::new(320, d));
+    println!("  layer_norm 2x4096x320: {:.3} ms", time(|| forja::no_grad(|| layer.forward(&x))));
+    for shape in [vec![64, 256, 256], vec![16, 1024, 1024], vec![100_000, 10]] {
+        let x = Tensor::randn(&shape, rng, d);
+        println!("  softmax {shape:?}: {:.3} ms", time(|| x.softmax(-1)));
+    }
+    let x = Tensor::randn(&[4_000_000], rng, d);
+    println!("  sum of 4M: {:.3} ms", time(|| &x + &x));
 }
 
 /// CTC and RNN-T from logits, with the gradient of these; the same shapes as `scripts/bench_ops.py`.
@@ -153,13 +189,15 @@ fn blocks(d: &Device, rng: &mut Rng) -> Result<(), forja::Error> {
 
 fn main() -> Result<(), forja::Error> {
     // `--speech` times only the operations of speech models, `--blocks` only block weights,
-    // `--losses` only CTC and RNN-T, and `--linalg` and `--fft` only those.
+    // `--losses` only CTC and RNN-T, `--layers` only layers of image models and softmax, and
+    // `--linalg` and `--fft` only those.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let only_speech = args.iter().any(|a| a == "--speech");
     let only_blocks = args.iter().any(|a| a == "--blocks");
     let only_losses = args.iter().any(|a| a == "--losses");
     let only_linalg = args.iter().any(|a| a == "--linalg");
     let only_fft = args.iter().any(|a| a == "--fft");
+    let only_layers = args.iter().any(|a| a == "--layers");
     let mut names: Vec<String> = args.into_iter().filter(|a| !a.starts_with("--")).collect();
     if names.is_empty() {
         names.push("cpu".into());
@@ -170,6 +208,10 @@ fn main() -> Result<(), forja::Error> {
         println!("{d:?}");
         if only_speech {
             speech(&d, &mut rng);
+            continue;
+        }
+        if only_layers {
+            layers(&d, &mut rng);
             continue;
         }
         if only_losses {

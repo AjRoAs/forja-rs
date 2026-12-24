@@ -198,14 +198,14 @@ pub(super) fn lstm_cell(
     buf(out)
 }
 
-pub(super) fn depthwise(a: &[f32], b: &[f32], f: Fold, pass: Depthwise) -> Buf {
+pub(super) fn depthwise(a: &[f32], b: &[f32], f: Fold, pass: Pass) -> Buf {
     let (plane, out_plane): (usize, usize) =
         (f.size.iter().product(), f.windows().iter().product());
     let taps: usize = f.kernel.iter().product();
     let planes = f.n * f.c;
     match pass {
-        Depthwise::Forward | Depthwise::InputGrad => {
-            let (from, to) = if pass == Depthwise::Forward {
+        Pass::Forward | Pass::InputGrad => {
+            let (from, to) = if pass == Pass::Forward {
                 (plane, out_plane)
             } else {
                 (out_plane, plane)
@@ -216,7 +216,7 @@ pub(super) fn depthwise(a: &[f32], b: &[f32], f: Fold, pass: Depthwise) -> Buf {
                     for (i, o) in chunk.chunks_exact_mut(to).enumerate() {
                         let p = s / to + i;
                         let (a, w) = (&a[p * from..][..from], &b[p % f.c * taps..][..taps]);
-                        if pass == Depthwise::Forward {
+                        if pass == Pass::Forward {
                             dw_forward_best(a, w, o, &f);
                         } else {
                             dw_input_best(a, w, o, &f);
@@ -226,7 +226,7 @@ pub(super) fn depthwise(a: &[f32], b: &[f32], f: Fold, pass: Depthwise) -> Buf {
             }
             buf(out)
         }
-        Depthwise::WeightGrad => {
+        Pass::WeightGrad => {
             let mut out = scratch(f.c * taps);
             let each = |(ch, gw): (usize, &mut [f32])| dw_weight_best(a, b, gw, &f, ch);
             if planes * out_plane * taps >= PAR && taps > 0 {

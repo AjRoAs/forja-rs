@@ -200,10 +200,20 @@ pub fn group_norm(x: &Tensor, groups: usize, eps: f32) -> Tensor {
     x.reshape(&[n, groups, x.len() / n / groups]).normalize(&[-1], eps).reshape(x.shape())
 }
 
+/// [`group_norm`] and then a scale and a shift per channel, both `[c]`.
+pub fn group_norm_scaled(x: &Tensor, groups: usize, eps: f32, scale: &Tensor, shift: &Tensor) -> Tensor {
+    let (n, c) = (x.shape()[0], x.shape()[1]);
+    assert!(scale.len() == c && shift.len() == c, "scale {:?} and shift {:?} for {:?}", scale.shape(), shift.shape(), x.shape());
+    let inner = x.shape()[2..].iter().product();
+    if let Some(y) = x.normalize_scaled(n * groups, eps, scale, Some(shift), inner) {
+        return y;
+    }
+    &(&group_norm(x, groups, eps) * &channels(scale, x.rank())) + &channels(shift, x.rank())
+}
+
 impl Module for GroupNorm {
     fn forward(&self, x: &Tensor) -> Tensor {
-        let y = group_norm(x, self.groups, self.eps);
-        &(&y * &channels(&self.weight.get(), x.rank())) + &channels(&self.bias.get(), x.rank())
+        group_norm_scaled(x, self.groups, self.eps, &self.weight.get(), &self.bias.get())
     }
     fn params(&self) -> Vec<(String, Param)> {
         vec![("weight".into(), self.weight.clone()), ("bias".into(), self.bias.clone())]
@@ -311,6 +321,9 @@ pub(super) fn lstm_cells(
     let mut xs = x.matmul_t(w_ih);
     if let Some(b) = bias {
         xs = &xs + b;
+    }
+    if usual && peephole.is_none() && let Some([y, h, c]) = Tensor::lstm_sequence(&xs, w_hh, [h0, c0], reverse) {
+        return (y, h, c);
     }
     let (mut h, mut c) = (h0.clone(), c0.clone());
     let mut outs = vec![None; time];

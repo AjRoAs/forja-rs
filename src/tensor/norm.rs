@@ -1,6 +1,7 @@
 //! Normalizations. The layers in [`crate::nn`] add their scales and shifts.
 
 use super::*;
+use crate::backend::Scaling;
 
 impl Tensor {
     /// `(x - mean) / sqrt(var + eps)` over `axes`, with the biased variance: the core of layer,
@@ -13,6 +14,33 @@ impl Tensor {
             let centered = x - &x.mean_axes(axes);
             &centered / &(centered.square().mean_axes(axes) + eps).sqrt()
         })
+    }
+
+    /// The `rows` equal parts of this tensor normalized and then scaled and shifted per channel, in
+    /// one pass and without gradients; `None` where that is not possible. Element `e` of the tensor
+    /// belongs to channel `e / inner % scale.len()`.
+    pub(crate) fn normalize_scaled(
+        &self,
+        rows: usize,
+        eps: f32,
+        scale: &Tensor,
+        shift: Option<&Tensor>,
+        inner: usize,
+    ) -> Option<Tensor> {
+        let mut inputs = vec![self, scale];
+        inputs.extend(shift);
+        if self.is_empty() || !sequence::plain(&inputs) {
+            return None;
+        }
+        inputs.iter().for_each(|t| self.same_device(t));
+        let s = Scaling {
+            scale: &scale.0.buf,
+            shift: shift.map(|t| &t.0.buf),
+            channels: scale.len(),
+            inner,
+        };
+        let buf = self.device().0.normalize_scaled(&self.0.buf, rows, self.len() / rows, eps, s)?;
+        Some(Tensor::leaf(self.device(), buf, self.shape().to_vec(), false))
     }
 
     /// [`Tensor::normalize`] in one pass of the backend, when `axes` are the trailing ones.

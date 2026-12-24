@@ -27,26 +27,23 @@ pub fn run(c: &Call) -> Out {
         }
         "InstanceNormalization" => {
             let t = x()?;
-            let y = t.normalize(&spatial(t), eps(1e-5));
-            let y = &y * &channels(c.t(1)?, t.rank());
-            one(&y + &channels(c.t(2)?, t.rank()))
+            one(crate::nn::group_norm_scaled(t, t.shape()[1], eps(1e-5), c.t(1)?, c.t(2)?))
         }
         "GroupNormalization" => {
             let t = x()?;
             let (groups, ch) = (c.int("num_groups", 1) as usize, t.shape()[1]);
             // Opset 18 has one scale per group, 21 one per channel.
             let per_channel = |v: &Tensor| {
-                let v = if v.len() == groups && groups != ch {
+                if v.len() == groups && groups != ch {
                     v.reshape(&[groups, 1])
                         .expand(&[groups, ch / groups])
                         .reshape(&[ch])
                 } else {
                     v.clone()
-                };
-                channels(&v, t.rank())
+                }
             };
-            let y = crate::nn::group_norm(t, groups, eps(1e-5));
-            one(&(&y * &per_channel(c.t(1)?)) + &per_channel(c.t(2)?))
+            let (scale, shift) = (per_channel(c.t(1)?), per_channel(c.t(2)?));
+            one(crate::nn::group_norm_scaled(t, groups, eps(1e-5), &scale, &shift))
         }
         "MeanVarianceNormalization" => {
             let t = x()?;

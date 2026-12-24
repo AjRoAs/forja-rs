@@ -1,7 +1,7 @@
 """PyTorch times of the operations that `examples/bench -- --speech` times in forja, same shapes, or
-with `--losses` those of `examples/bench -- --losses`.
+with `--losses` or `--layers` those of `examples/bench` with the same option.
 
-Usage: python scripts/bench_ops.py [cpu|cuda] [--losses]   (needs torch, and torchaudio for RNN-T)
+Usage: python scripts/bench_ops.py [cpu|cuda] [--losses|--layers]   (needs torch, and torchaudio for RNN-T)
 
 Best of 7 in milliseconds after two warm-up runs; every run ends reading one element of the
 result, as forja's bench does, so GPU times include waiting for the device.
@@ -53,6 +53,40 @@ if "--losses" in sys.argv:
         y, n, m = (torch.as_tensor(v, dtype=torch.int32, device=dev) for v in (labels(batch, count, classes), [steps] * batch, [count] * batch))
         ms = best(lambda: gradient(x, lambda x: rnnt_loss(x, y, n, m)))
         print(f"  RNN-T, {steps} steps, batch {batch}, {classes} classes, {count} labels: {ms:.2f} ms")
+    sys.exit()
+if "--layers" in sys.argv:
+    def gradient(x, f):
+        x.grad = None
+        f().sum().backward()
+        return x.grad
+
+    def forward(f):
+        with torch.no_grad():
+            return best(f)
+
+    for n in (1024, 2048):
+        a, b = r(n, n), r(n, n)
+        print(f"  matmul {n}x{n}: {forward(lambda: a @ b):.3f} ms")
+    for shape, out, k, stride, padding in [((16, 32, 56, 56), 64, 3, 1, 1), ((2, 320, 64, 64), 320, 3, 1, 1),
+                                           ((2, 320, 64, 64), 320, 3, 2, 1), ((2, 640, 32, 32), 1280, 1, 1, 0)]:
+        x, w = r(*shape).requires_grad_(), r(out, shape[1], k, k).requires_grad_()
+        conv = lambda: F.conv2d(x, w, stride=stride, padding=padding)
+        print(f"  conv2d {list(shape)}, {out} {k}x{k}, stride {stride}: {forward(conv):.3f} ms, "
+              f"with gradients {best(lambda: gradient(x, conv)):.3f} ms")
+    x = r(16, 32, 56, 56).requires_grad_()
+    for k, s in [(2, 2), (3, 2)]:
+        pool = lambda: F.max_pool2d(x, k, s)
+        print(f"  max_pool2d {k}x{k}, stride {s}: {forward(pool):.3f} ms, with gradient {best(lambda: gradient(x, pool)):.3f} ms")
+    for shape, groups in [((1, 512, 3200), 512), ((8, 256, 1000), 32), ((2, 320, 64, 64), 32), ((1, 128, 512, 512), 32)]:
+        x, w, b = r(*shape), r(shape[1]), r(shape[1])
+        print(f"  group_norm {list(shape)}, {groups} groups: {forward(lambda: F.group_norm(x, groups, w, b)):.3f} ms")
+    x, w, b = r(2, 4096, 320), r(320), r(320)
+    print(f"  layer_norm 2x4096x320: {forward(lambda: F.layer_norm(x, (320,), w, b)):.3f} ms")
+    for shape in [(64, 256, 256), (16, 1024, 1024), (100_000, 10)]:
+        x = r(*shape)
+        print(f"  softmax {list(shape)}: {forward(lambda: x.softmax(-1)):.3f} ms")
+    x = r(4_000_000)
+    print(f"  sum of 4M: {forward(lambda: x + x):.3f} ms")
     sys.exit()
 for name, xs, ws, kw in [("depthwise 1024x1000, k 9 (Conformer)", (1, 1024, 1000), (1024, 1, 9), dict(padding=4, groups=1024)),
                          ("512x1000, k 3, dilation 3 (ECAPA)", (1, 512, 1000), (512, 512, 3), dict(padding=3, dilation=3)),
