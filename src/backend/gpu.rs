@@ -1967,6 +1967,59 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         }
     }
 
+    /// As [`Gpu::reduce`], but each invocation keeps the position of the best of its part. The
+    /// passes after the first compare the values at the positions the one before found.
+    fn arg_extreme(&self, ty: DType, a: &Buf, outer: usize, n: usize, inner: usize, min: bool) -> Option<Buf> {
+        let float = ty == DType::F32;
+        let ty = wgsl(ty);
+        let cmp = if min { "<" } else { ">" };
+        let better = if float {
+            format!("!is_nan(best) && (is_nan(v) || v {cmp} best)")
+        } else {
+            format!("v {cmp} best")
+        };
+        let key = format!("arg_{ty}_{min}");
+        let (mut found, mut count): (Option<Buf>, usize) = (None, n);
+        loop {
+            let parts = count.div_ceil(REDUCE_FAN);
+            let len = outer * parts * inner;
+            let size = grid(len);
+            let source = || {
+                elementwise(
+                    "u32",
+                    &[("a", ty), ("c", "u32")],
+                    &format!(
+                        "let n = p[2]; let inner = p[3]; let parts = p[4]; let all = p[5];\n\
+                         let col = i % inner; let part = (i / inner) % parts; let row = i / inner / parts;\n\
+                         let first = part * {REDUCE_FAN}u; let last = min(first + {REDUCE_FAN}u, n);\n\
+                         var at = first;\nif (p[6] == 0u) {{ at = c[(row * n + first) * inner + col]; }}\n\
+                         var best = a[(row * all + at) * inner + col];\n\
+                         for (var j = first + 1u; j < last; j++) {{\n\
+                         var k = j;\nif (p[6] == 0u) {{ k = c[(row * n + j) * inner + col]; }}\n\
+                         let v = a[(row * all + k) * inner + col];\n\
+                         if ({better}) {{ best = v; at = k; }}\n}}\no[i] = at;"
+                    ),
+                ) + if float { NAN_FN } else { "" }
+            };
+            let params = vec![
+                size[0] * GROUP as u32,
+                len as u32,
+                count as u32,
+                inner as u32,
+                parts as u32,
+                n as u32,
+                found.is_none() as u32,
+            ];
+            // The first pass has no candidates to read; `a` stands in for them.
+            let candidates = raw(found.as_ref().unwrap_or(a));
+            found = Some(self.run(&key, source, &[raw(a), candidates], params, len, size));
+            count = parts;
+            if count <= 1 {
+                return found;
+            }
+        }
+    }
+
     fn gather(&self, a: &Buf, v: &View) -> Buf {
         let len = v.len();
         let size = grid(len);

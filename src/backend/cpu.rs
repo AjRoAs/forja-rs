@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "cpu_arg.rs"]
+mod arg;
 #[path = "cpu_fused.rs"]
 mod fused;
 #[path = "cpu_sequence.rs"]
@@ -176,15 +178,32 @@ fn fold_i32(
 ) -> Buf {
     let a = view::<i32>(a);
     typed(outer * inner, |out: &mut [i32]| {
-        if inner == 0 {
+        if out.is_empty() {
             return;
         }
-        out.par_chunks_mut(inner).enumerate().for_each(|(o, out)| {
-            out.fill(first);
-            for line in a[o * n * inner..][..n * inner].chunks_exact(inner) {
-                out.iter_mut().zip(line).for_each(|(o, &x)| *o = f(*o, x));
+        let body = |start: usize, c: &mut [i32]| {
+            if inner == 1 {
+                for (i, o) in c.iter_mut().enumerate() {
+                    *o = a[(start + i) * n..][..n].iter().fold(first, |m, &x| f(m, x));
+                }
+                return;
             }
-        });
+            for (i, out) in c.chunks_mut(inner).enumerate() {
+                let o = start / inner + i;
+                out.fill(first);
+                for line in a[o * n * inner..][..n * inner].chunks_exact(inner) {
+                    out.iter_mut().zip(line).for_each(|(o, &x)| *o = f(*o, x));
+                }
+            }
+        };
+        // A task for every row costs far more than folding a short one.
+        if outer * n * inner < PAR {
+            return body(0, out);
+        }
+        let size = (CHUNK / (n * inner).max(1)).max(1) * inner;
+        out.par_chunks_mut(size)
+            .enumerate()
+            .for_each(|(i, c)| body(i * size, c));
     })
 }
 
@@ -1034,6 +1053,26 @@ impl Backend for Cpu {
                 .for_each(|(i, c)| body(i * size, c));
         }
         buf(out)
+    }
+
+    fn arg_extreme(&self, ty: DType, a: &Buf, outer: usize, n: usize, inner: usize, min: bool) -> Option<Buf> {
+        let _span = host("arg_extreme");
+        let len = outer * n * inner;
+        fn run<T: Pod + PartialOrd + Send + Sync>(a: &[T], out: &mut [u32], dims: [usize; 2], min: bool) {
+            if min {
+                arg::arg_extreme::<true, T>(a, out, dims)
+            } else {
+                arg::arg_extreme::<false, T>(a, out, dims)
+            }
+        }
+        Some(typed(outer * inner, |out: &mut [u32]| match ty {
+            DType::F32 => run(&data(a)[..len], out, [n, inner], min),
+            DType::I32 => run(&view::<i32>(a)[..len], out, [n, inner], min),
+            DType::F64 => run(&wide::read::<f64>(a, len), out, [n, inner], min),
+            DType::I64 => run(&wide::read::<i64>(a, len), out, [n, inner], min),
+            DType::U64 => run(&wide::read::<u64>(a, len), out, [n, inner], min),
+            _ => unreachable!("{ty:?} is not a type operations compute in"),
+        }))
     }
 
     fn gather(&self, a: &Buf, v: &View) -> Buf {

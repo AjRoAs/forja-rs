@@ -632,6 +632,9 @@ impl Backend for Fuser {
         let arg = Arg { buf: a.clone(), view: None };
         self.defer(Op::Reduce(FirstPass { ty, op, n, inner }, outer), vec![arg], outer * inner)
     }
+    fn arg_extreme(&self, ty: DType, a: &Buf, outer: usize, n: usize, inner: usize, min: bool) -> Option<Buf> {
+        self.inner.arg_extreme(ty, &self.force(a), outer, n, inner, min)
+    }
     fn gather(&self, a: &Buf, view: &View) -> Buf {
         let (sizes, [strides]) = collapse(&view.sizes, [&view.strides]);
         // Reading across rows is faster in the kernels made for it.

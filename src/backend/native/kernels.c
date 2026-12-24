@@ -193,6 +193,34 @@ KERNEL reduce_int(GLOBAL idx* o, GLOBAL const idx* a, Params p) {
     o[i] = acc;
 }
 
+// v: len, count, inner, parts, fan, n, min, int, first pass. The position along the middle axis of
+// [outer, n, inner] of the first maximum (minimum) of each part; the first NaN beats any number.
+// After the first pass, the count candidates of each column are the positions in c.
+KERNEL arg_extreme(GLOBAL idx* o, GLOBAL const idx* a, GLOBAL const idx* c, Params p) {
+    ITEM;
+    idx count = p.v[1], inner = p.v[2], parts = p.v[3], fan = p.v[4], n = p.v[5];
+    idx col = i % inner, first = (i / inner) % parts * fan, row = i / inner / parts;
+    idx last = first + fan < count ? first + fan : count;
+    idx at = p.v[8] ? first : c[(row * count + first) * inner + col];
+    idx best = a[(row * n + at) * inner + col];
+    for (idx j = first + 1; j < last; j++) {
+        idx k = p.v[8] ? j : c[(row * count + j) * inner + col];
+        idx v = a[(row * n + k) * inner + col];
+        int take;
+        if (p.v[7]) {
+            take = p.v[6] ? (int)v < (int)best : (int)v > (int)best;
+        } else {
+            float x = AS_FLOAT(v), y = AS_FLOAT(best);
+            take = (p.v[6] ? x < y : x > y) || (x != x && y == y);
+        }
+        if (take) {
+            best = v;
+            at = k;
+        }
+    }
+    o[i] = at;
+}
+
 // The next kernels move 32-bit words, whatever they hold.
 
 // v: len, offset, rank

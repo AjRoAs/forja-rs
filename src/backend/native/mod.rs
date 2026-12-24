@@ -25,7 +25,7 @@ use std::sync::Mutex;
 
 const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"), include_str!("layers.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 73] = [
+const KERNELS: [&str; 74] = [
     "unary",
     "binary",
     "reduce",
@@ -99,6 +99,7 @@ const KERNELS: [&str; 73] = [
     "wino_image",
     "wino_kernel",
     "wino_result",
+    "arg_extreme",
 ];
 const UNARY: usize = 0;
 const BINARY: usize = 1;
@@ -133,6 +134,7 @@ const LAST_WRITER: usize = 51;
 const MERGE: usize = 52;
 /// Lines up to this long are sorted with a work item per element, instead of a group per block.
 const SHORT_LINE: usize = 256;
+const ARG_EXTREME: usize = 73;
 /// Rows up to this long are normalized by one work item each.
 const SHORT_ROW: usize = 32;
 /// Idle bytes kept for reuse, at least: twice as many as were ever in use at once are kept too.
@@ -757,6 +759,23 @@ impl Backend for Native {
             n = parts;
             if n == 1 {
                 return cur;
+            }
+        }
+    }
+
+    fn arg_extreme(&self, ty: DType, a: &Buf, outer: usize, n: usize, inner: usize, min: bool) -> Option<Buf> {
+        let int = ty == DType::I32;
+        let (mut found, mut count): (Option<Buf>, usize) = (None, n);
+        loop {
+            let parts = count.div_ceil(REDUCE_FAN);
+            let len = outer * parts * inner;
+            let p = params([len, count, inner, parts, REDUCE_FAN, n, min as usize, int as usize, found.is_none() as usize]);
+            // The first pass has no candidates to read; `a` stands in for them.
+            let candidates = raw(found.as_ref().unwrap_or(a));
+            found = Some(self.run(ARG_EXTREME, &[raw(a), candidates], p, len));
+            count = parts;
+            if count <= 1 {
+                return found;
             }
         }
     }

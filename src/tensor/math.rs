@@ -326,7 +326,17 @@ impl Tensor {
     fn arg_extreme(&self, axis: isize, min: bool) -> Tensor {
         let x = self.detach().to_dtype(self.lane());
         let d = x.axis(axis);
-        let n = x.shape()[d];
+        let (outer, n, inner) = x.split_at_axis(d);
+        // One pass where the backend has it. An empty axis goes on to the panic below.
+        if outer * n * inner > 0 {
+            crate::profile::work(0, 4 * x.len());
+            let backend = &x.device().0;
+            if let Some(buf) = backend.arg_extreme(x.dtype(), &x.0.buf, outer, n, inner, min) {
+                let mut shape = x.shape().to_vec();
+                shape[d] = 1;
+                return Tensor::typed_leaf(x.device(), buf, shape, DType::I32, false);
+            }
+        }
         let best = if min { x.min_axis(axis) } else { x.max_axis(axis) };
         let mut hit = x.mask(Binary::Eq, &best);
         if x.dtype().is_float() {

@@ -509,6 +509,21 @@ pub trait Backend: Send + Sync {
     ) -> Buf;
     /// Reduces the middle axis of `[outer, n, inner]`, of `F32` or `I32`.
     fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf;
+    /// The position of the first maximum (minimum with `min`) along the middle axis of
+    /// `[outer, n, inner]`, `n > 0`, as `outer * inner` words of `I32`, in one pass. The first NaN
+    /// beats any number. `ty` is a type the backend computes in, and no result is empty. `None`
+    /// makes the caller build it from the required operations.
+    fn arg_extreme(
+        &self,
+        _ty: DType,
+        _a: &Buf,
+        _outer: usize,
+        _n: usize,
+        _inner: usize,
+        _min: bool,
+    ) -> Option<Buf> {
+        None
+    }
     /// Copies a view into a dense buffer.
     fn gather(&self, a: &Buf, view: &View) -> Buf;
     /// Writes a dense buffer through a non-overlapping view into `len` zeros.

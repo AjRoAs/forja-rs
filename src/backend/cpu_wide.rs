@@ -8,7 +8,7 @@ use super::*;
 use std::borrow::Cow;
 
 /// The first `len` elements of a buffer.
-fn read<T: Pod>(b: &Buf, len: usize) -> Cow<'_, [T]> {
+pub(super) fn read<T: Pod>(b: &Buf, len: usize) -> Cow<'_, [T]> {
     elements(&data(b)[..len * 2])
 }
 fn elements<T: Pod>(words: &[f32]) -> Cow<'_, [T]> {

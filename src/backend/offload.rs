@@ -127,6 +127,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
         Cpu.reduce(ty, op, a, outer, n, inner)
     }
+    fn arg_extreme(&self, ty: DType, a: &Buf, outer: usize, n: usize, inner: usize, min: bool) -> Option<Buf> {
+        Cpu.arg_extreme(ty, a, outer, n, inner, min)
+    }
     fn gather(&self, a: &Buf, view: &View) -> Buf {
         Cpu.gather(a, view)
     }

@@ -33,6 +33,27 @@ def best(f, reps=7):
 
 r = lambda *s: torch.randn(*s, device=dev)
 print(f"{dev}, {torch.get_num_threads()} threads, torch {torch.__version__}")
+if "--argmax" in sys.argv:
+    def short(f):
+        """10th percentile of 200 runs in microseconds, reading one element back."""
+        times = []
+        for _ in range(220):
+            start = time.perf_counter()
+            f().flatten()[0].item()
+            times.append((time.perf_counter() - start) * 1e6)
+        times = sorted(times[20:])
+        return times[len(times) // 10]
+
+    for shape, axis in [((128, 10), 1), ((64, 1000), 1), ((8, 32000), 1), ((1, 4_000_000), 1), ((1000, 256), 0)]:
+        x = r(*shape)
+        best_us = short(lambda: x.amax(axis, keepdim=True))
+        position = short(lambda: x.argmax(axis, keepdim=True))
+        print(f"  argmax {list(shape)} axis {axis}: {position:.1f} us (max_axis {best_us:.1f} us)")
+    x = (r(128, 10) * 100).to(torch.int32)
+    best_us = short(lambda: x.amax(1, keepdim=True))
+    print(f"  argmax I32 [128, 10]: {short(lambda: x.argmax(1, keepdim=True)):.1f} us (max_axis {best_us:.1f} us)")
+    sys.exit()
+
 if "--losses" in sys.argv:
     def labels(batch, count, classes):
         return (1 + torch.arange(batch * count) * 7919 % (classes - 1)).reshape(batch, count)

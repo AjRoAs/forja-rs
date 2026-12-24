@@ -19,6 +19,39 @@ fn time(f: impl Fn() -> Tensor) -> f64 {
     (0..7).map(|_| run()).fold(f64::MAX, f64::min)
 }
 
+/// Positions of extremes, the same shapes as `scripts/bench_ops.py --argmax`: the 10th percentile
+/// of 200 runs, in microseconds, since single short runs say little.
+fn argmax(d: &Device, rng: &mut Rng) {
+    let short = |f: &dyn Fn() -> Tensor| {
+        let mut all: Vec<f64> = (0..220)
+            .map(|_| {
+                let start = Instant::now();
+                let y = f();
+                y.reshape(&[y.len()]).narrow(0, 0, 1).item();
+                start.elapsed().as_secs_f64() * 1e6
+            })
+            .skip(20)
+            .collect();
+        all.sort_by(f64::total_cmp);
+        all[all.len() / 10]
+    };
+    let cases: [(&[usize], isize); 5] = [
+        (&[128, 10], 1),
+        (&[64, 1000], 1),
+        (&[8, 32000], 1),
+        (&[1, 4_000_000], 1),
+        (&[1000, 256], 0),
+    ];
+    for (shape, axis) in cases {
+        let x = Tensor::randn(shape, rng, d);
+        let (best, position) = (short(&|| x.max_axis(axis)), short(&|| x.argmax_axis(axis)));
+        println!("  argmax {shape:?} axis {axis}: {position:.1} us (max_axis {best:.1} us)");
+    }
+    let x = (Tensor::randn(&[128, 10], rng, d) * 100.0).to_dtype(DType::I32);
+    let (best, position) = (short(&|| x.max_axis(1)), short(&|| x.argmax_axis(1)));
+    println!("  argmax I32 [128, 10]: {position:.1} us (max_axis {best:.1} us)");
+}
+
 /// The phase-2 operations of speech models, at the sizes transcribe-rs runs them; the same shapes
 /// as `scripts/bench_ops.py` for PyTorch.
 fn speech(d: &Device, rng: &mut Rng) {
@@ -197,6 +230,7 @@ fn main() -> Result<(), forja::Error> {
     let only_losses = args.iter().any(|a| a == "--losses");
     let only_linalg = args.iter().any(|a| a == "--linalg");
     let only_fft = args.iter().any(|a| a == "--fft");
+    let only_argmax = args.iter().any(|a| a == "--argmax");
     let only_layers = args.iter().any(|a| a == "--layers");
     let mut names: Vec<String> = args.into_iter().filter(|a| !a.starts_with("--")).collect();
     if names.is_empty() {
@@ -228,6 +262,10 @@ fn main() -> Result<(), forja::Error> {
         }
         if only_linalg {
             linalg(&d, &mut rng);
+            continue;
+        }
+        if only_argmax {
+            argmax(&d, &mut rng);
             continue;
         }
         for n in [256, 1024, 2048] {
