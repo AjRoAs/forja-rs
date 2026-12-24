@@ -14,7 +14,7 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-core](#burn-core) | 23 | 0 | 32 | 3 | 14 | 72 |
 | [burn-nn](#burn-nn) | 0 | 0 | 194 | 10 | 3 | 207 |
 | [burn-optim](#burn-optim) | 3 | 4 | 84 | 0 | 21 | 112 |
-| [burn-train](#burn-train) | 112 | 0 | 97 | 10 | 13 | 232 |
+| [burn-train](#burn-train) | 37 | 0 | 171 | 11 | 13 | 232 |
 | [burn-dataset](#burn-dataset) | 0 | 0 | 48 | 5 | 0 | 53 |
 | [burn-store](#burn-store) | 0 | 0 | 28 | 0 | 10 | 38 |
 | [burn-vision](#burn-vision) | 0 | 0 | 29 | 0 | 8 | 37 |
@@ -34,10 +34,10 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-autodiff](#burn-autodiff) | 0 | 0 | 9 | 0 | 21 | 30 |
 | [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-backend](#burn-backend) | 10 | 0 | 33 | 0 | 98 | 141 |
-| [feature](#feature) | 7 | 0 | 31 | 2 | 8 | 48 |
+| [feature](#feature) | 6 | 0 | 32 | 2 | 8 | 48 |
 | [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
-| **Elementos** | 242 | 9 | 863 | 248 | 564 | 1926 |
-| **Con métodos, campos y variantes** | 1049 | 82 | 4491 | 437 | 2512 | 8571 |
+| **Elementos** | 166 | 9 | 938 | 249 | 564 | 1926 |
+| **Con métodos, campos y variantes** | 774 | 82 | 4764 | 439 | 2512 | 8571 |
 
 - **Igual:** forja-rs lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja-rs hace lo mismo con otro nombre.
@@ -52,7 +52,6 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | Tarjeta | | Filas | Elementos | Métodos y opciones sueltos |
 |---|---|---|---|---|
 | `t_1a6dd5e5` | Estado del optimizador cuantizado y un tipo por estadística | 1 | 4 | 0 |
-| `t_8b1fdcbb` | Métricas | 3 | 76 | 0 |
 | `t_01541d63` | Aprendizaje por refuerzo | 3 | 53 | 0 |
 | `t_b9bfa84e` | Repetir un tramo sin volver a encolar cada operación | 2 | 5 | 0 |
 | `t_bac63bb1` | Varias GPU, colectivas y modelo repartido | 14 | 71 | 20 |
@@ -442,8 +441,6 @@ En el crate `crates/forja-train`, que es opcional: el bucle a mano de `examples/
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `ModuleSharder`, `MultiDeviceOptim`, `Learner::grad_sharded`, `ExecutionStrategy::{DistributedDataParallel, ddp}` | varios procesos, y optimizador repartido | `t_bac63bb1` |
-| falta | `AccuracyInput`, `AccuracyMetric`, `AucPrMetric`, `AurocMetric`, `BleuInput`, `BleuScore`, `BleuSmoothing`, `CerInput`, `CharErrorRate`, `ClassReduction`, `ConfusionStatsInput`, `CpuTemperature`, `CpuUse`, `CudaMetric`, `FBetaScoreMetric`, `HammingScore`, `HammingScoreInput`, `IterationSpeedMetric`, `MaeMetric`, `MatthewsCorrelationCoefficientMetric`, `CpuMemory`, `MseMetric`, `PerplexityInput`, `PerplexityMetric`, `PrecisionMetric`, `R2ScoreMetric`, `RecallMetric`, `RegressionInput`, `RougeLInput`, `RougeLScore`, `ConfusionStatsState`, `TopKAccuracyInput`, `TopKAccuracyMetric`, `WerInput`, `WordErrorRate` | métricas | `t_8b1fdcbb` |
-| falta | `ClipOutput`, `ClipVisualEncoder`, `ClipVisualEncoderConfig`, `AfineDHead`, `AfineDHeadConfig`, `AfineQHead`, `AfineQHeadConfig`, `Afine`, `AfineConfig`, `DiceInput`, `DiceMetric`, `DiceMetricConfig`, `Dists`, `DistsConfig`, `InceptionV3FeatureExtractor`, `Fid`, `FidConfig`, `AlexFeatureExtractor`, `Lpips`, `LpipsAlex`, `LpipsConfig`, `LpipsNet`, `LpipsSqueeze`, `LpipsVgg`, `FireModule`, `SqueezeFeatureExtractor`, `VggFeatureExtractor`, `get_backbone_weights_url`, `get_lpips_weights_url`, `load_pretrained_weights`, `try_load_pretrained_weights`, `MsSsimInput`, `MsSsimMetric`, `MsSsimMetricConfig`, `PsnrInput`, `PsnrMetric`, `PsnrMetricConfig`, `SsimInput`, `SsimMetric`, `SsimMetricConfig` | métricas de imagen | `t_8b1fdcbb` |
 | falta | `RLCheckpointer`, `RLAgentRecord`, `RLComponentsMarker`, `RLComponentsTypes`, `RLEventProcessorType`, `RLPolicyRecord`, `AgentEnvAsyncLoop`, `AsyncAgentEnvLoopConfig`, `MultiAgentEnvLoop`, `AgentEnvBaseLoop`, `AgentEnvLoop`, `TimeStep`, `Trajectory`, `OffPolicyConfig`, `OffPolicyStrategy`, `EpisodeSummary`, `AgentMetricRegistration`, `AgentTextMetricRegistration`, `EpisodeMetricRegistration`, `EpisodeTextMetricRegistration`, `RLResult`, `RLTraining`, `CustomRLStrategy`, `RLComponents`, `RLStrategies`, `RLStrategy`, `AgentEvaluationEvent`, `RLEvent`, `RLEventProcessor`, `CumulativeRewardInput`, `CumulativeRewardMetric`, `EpisodeLengthInput`, `EpisodeLengthMetric`, `ExplorationRateInput`, `ExplorationRateMetric` | aprendizaje por refuerzo | `t_01541d63` |
 | equivalente | `format_float` | `format_float`, que además escribe 0 sin exponente y pasa a notación científica desde 10 millones |  |
 | equivalente | `SupervisedTraining` | `Training`; `Learner` da un paso y `Training` el entrenamiento entero |  |
@@ -484,7 +481,31 @@ En el crate `crates/forja-train`, que es opcional: el bucle a mano de `examples/
 | equivalente | `CliMetricsRenderer`, `default_renderer` | `Plain`, la salida sin terminal; con la feature `tui` y un terminal se usa el panel |  |
 | equivalente | `TuiMetricsRendererWrapper` | `Tui` |  |
 | equivalente | `ItemLazy` | `Metric::measure` deja los valores en el dispositivo y muchos lotes se leen juntos |  |
+| equivalente | `AccuracyMetric` | `Accuracy`, de forja-train |  |
+| equivalente | `TopKAccuracyInput`, `TopKAccuracyMetric` | `TopKAccuracy`, del crate forja-metrics, con `ClassInput`; cada métrica de ese crate es una `Metric` de forja-train |  |
+| equivalente | `FBetaScoreMetric`, `HammingScore`, `HammingScoreInput`, `PrecisionMetric`, `RecallMetric` | `ClassScore`; la decisión es `Decision` y las entradas `ClassInput` |  |
+| equivalente | `ClassReduction`, `ConfusionStatsInput`, `ConfusionStatsState` | `ClassInput`, `ClassScore` y `Average` |  |
+| equivalente | `MatthewsCorrelationCoefficientMetric` | `Mcc` |  |
+| equivalente | `AucPrMetric`, `AurocMetric` | `Curve::auroc` y `Curve::auc_pr` |  |
+| equivalente | `MaeMetric`, `MseMetric`, `RegressionInput` | `MeanError`, con `Pair` |  |
+| equivalente | `R2ScoreMetric` | `R2Score` |  |
+| equivalente | `PerplexityInput`, `PerplexityMetric` | `Perplexity`, con `Logits` |  |
+| equivalente | `BleuInput`, `BleuScore`, `BleuSmoothing` | `Bleu` y `Smoothing`, con `Tokens` o texto |  |
+| equivalente | `RougeLInput`, `RougeLScore` | `RougeL` |  |
+| equivalente | `CerInput`, `CharErrorRate`, `WerInput`, `WordErrorRate` | `ErrorRate::cer` y `ErrorRate::wer` |  |
+| equivalente | `IterationSpeedMetric` | `IterationSpeed` |  |
+| equivalente | `CpuTemperature`, `CpuUse`, `CudaMetric`, `CpuMemory` | `System`: uso y temperatura de la CPU, memoria, y uso, memoria, temperatura y potencia de cualquier GPU |  |
+| equivalente | `DiceInput`, `DiceMetric`, `DiceMetricConfig` | `Dice`, con `Pair` |  |
+| equivalente | `PsnrInput`, `PsnrMetric`, `PsnrMetricConfig` | `psnr` y `Psnr`; la media de un entrenamiento es `ImageMean` |  |
+| equivalente | `SsimInput`, `SsimMetric`, `SsimMetricConfig` | `ssim` y `Ssim`, como torchmetrics: con la imagen reflejada en los bordes |  |
+| equivalente | `MsSsimInput`, `MsSsimMetric`, `MsSsimMetricConfig` | `ms_ssim` y `MsSsim` |  |
+| equivalente | `AlexFeatureExtractor`, `Lpips`, `LpipsAlex`, `LpipsConfig`, `LpipsNet`, `LpipsSqueeze`, `LpipsVgg`, `FireModule`, `SqueezeFeatureExtractor`, `VggFeatureExtractor` | `Lpips` y `LpipsNet`; las redes son internas del crate |  |
+| equivalente | `get_backbone_weights_url`, `get_lpips_weights_url`, `load_pretrained_weights`, `try_load_pretrained_weights` | `fetch`, `Weights` y los `download` de cada métrica, con SHA-256 |  |
+| equivalente | `Dists`, `DistsConfig` | `Dists` |  |
+| equivalente | `InceptionV3FeatureExtractor`, `Fid`, `FidConfig` | `Fid` e `InceptionV3` |  |
+| equivalente | `ClipOutput`, `ClipVisualEncoder`, `ClipVisualEncoderConfig`, `AfineDHead`, `AfineDHeadConfig`, `AfineQHead`, `AfineQHeadConfig`, `Afine`, `AfineConfig` | `Afine`; sus pesos son de uso no comercial |  |
 | igual | `Interrupter`, `Learner`, `ClassificationOutput`, `MultiLabelClassificationOutput`, `RegressionOutput`, `SequenceOutput`, `Adaptor`, `Metric`, `LossInput`, `Split` | mismo nombre |  |
+| igual | `AccuracyInput` | mismo nombre |  |
 | no aplica | `AsyncLogger` | escribir unas líneas unas pocas veces por segundo no frena el entrenamiento; un `Observer` propio puede abrir su hilo |  |
 | no aplica | `SupervisedTrainingEventProcessor`, `AsyncProcessorEvaluation`, `AsyncProcessorTraining`, `EventProcessorEvaluation`, `EventProcessorTraining` | el hilo que calcula las métricas de Burn; en forja-rs se leen por grupos en el del entrenamiento |  |
 | no aplica | `EvaluatorComponentTypes`, `EvaluatorComponentTypesMarker`, `TrainingComponents` | tipos internos que atan los genéricos de Burn |  |
@@ -723,13 +744,13 @@ Las features de `burn/Cargo.toml`. En forja-rs: `gpu`, `webgl`, `native` y `npu`
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `std` | sin ella Burn compila en `no_std`; forja-rs necesita la librería estándar | `t_ab765b00` |
-| falta | `metrics` | uso de CPU, memoria y GPU | `t_8b1fdcbb` |
 | falta | `rl` | aprendizaje por refuerzo | `t_01541d63` |
 | falta | `remote`, `remote-server`, `remote-websocket` | ejecución remota | `t_4edf298c` |
 | falta | `shard` | tensores repartidos | `t_bac63bb1` |
 | equivalente | `instrument`, `persistence` | `profile::Profile` y `backend::cache`, siempre compilados: apagados no cuestan nada medible |  |
 | equivalente | `audio`, `dataset`, `network`, `sqlite` | features `network`, `datasets`, `audio` y `sqlite` de forja-data |  |
 | equivalente | `train`, `tui` | el crate forja-train y su feature `tui` |  |
+| equivalente | `metrics` | `System` de forja-train, siempre compilado: uso de CPU, memoria y GPU |  |
 | equivalente | `optim` | el módulo `optim`, siempre |  |
 | equivalente | `store` | módulo `io`, con `io::Remap` |  |
 | equivalente | `safetensors` | módulo `io`, siempre |  |

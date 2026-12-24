@@ -92,9 +92,13 @@ Leer un valor en cada lote frenaría la GPU. Por eso una métrica tiene dos mita
 
 El coste frente al bucle a mano está medido en [COMPARATIVA.md](../../docs/COMPARATIVA.md#bucle-de-entrenamiento).
 
+Están todas las de [`forja-metrics`](../forja-metrics/README.md) (`forja_train::metrics`), además de
+`Loss`, `Accuracy`, `LearningRate`, `IterationSpeed` y `System` (CPU, memoria y GPU). Las salidas
+ya preparadas dan a cada una sus entradas; a la clasificación le pasan probabilidades.
+
 ## Límites
 
 - Las reglas de checkpoints y de parada se miran al final de cada época, no de cada lote.
 - Una métrica sin `Metric::state` solo cuenta, en la época de una interrupción, los lotes de después.
-- Las demás métricas de Burn son de otra tarjeta (`t_8b1fdcbb`), y entrenar con varios procesos también (`t_bac63bb1`).
+- Entrenar con varios procesos es de otra tarjeta (`t_bac63bb1`).
 - Solo se ha ejecutado en Linux. En el navegador no funciona: usa archivos e hilos.

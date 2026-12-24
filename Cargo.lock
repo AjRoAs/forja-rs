@@ -661,6 +661,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "forja-metrics"
+version = "0.1.0"
+dependencies = [
+ "forja-data",
+ "forja-rs",
+ "serde_json",
+]
+
+[[package]]
 name = "forja-rs"
 version = "0.1.0"
 dependencies = [
@@ -694,6 +703,7 @@ version = "0.1.0"
 dependencies = [
  "ctrlc",
  "forja-data",
+ "forja-metrics",
  "forja-rs",
  "ratatui",
 ]

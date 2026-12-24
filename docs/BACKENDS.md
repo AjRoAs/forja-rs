@@ -467,6 +467,7 @@ w.save("modelo.gguf")?;
 | `assets/cuda/fft.ptx` | `cargo test --lib build_fft_ptx -- --ignored`, con NVRTC 12 |
 | `tests/data/torch_linalg.safetensors`, `torch_signal.safetensors` | `python scripts/gen_linalg_fixtures.py` y `gen_signal_fixtures.py` |
 | `tests/data/torch_nms.safetensors`, `crates/forja-vision/tests/data/vision.safetensors` | `python scripts/gen_vision_fixtures.py`, con OpenCV, SciPy y torchvision |
+| `crates/forja-metrics/tests/data/*` | `python scripts/gen_metric_fixtures.py`, con scikit-learn, torchmetrics, jiwer, sacrebleu, rouge-score y pytorch-fid; `--perceptual PESOS AFINE`, con `lpips`, `DISTS-pytorch` y el código de A-FINE |
 | `src/quant/grids.rs`, `src/backend/native/grids.c` | `python scripts/gen_ggml_grids.py DIR`, con `ggml-common.h` y `ggml-quants.c` de llama.cpp b13548 en `DIR`; después, el PTX |
 | `tests/data/ggml.safetensors` | `python scripts/gen_ggml_fixtures.py DIR`, con las bibliotecas de llama.cpp en `DIR` |
 | `tests/data/calibrate_gptq.safetensors`, `calibrate_awq.safetensors` | `python scripts/gen_calibrate_fixtures.py gptq` y `awq`, cada uno en su entorno; las versiones están al principio del script |

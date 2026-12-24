@@ -99,6 +99,6 @@ codegen-units = 16
 opt-level = 1
 
 [workspace]
-members = ["crates/forja-data", "crates/forja-train", "crates/forja-vision"]
+members = ["crates/forja-data", "crates/forja-metrics", "crates/forja-train", "crates/forja-vision"]
 # A workspace of its own: forja does not depend on Burn.
 exclude = ["crates/burn-forja"]

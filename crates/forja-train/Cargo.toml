@@ -14,6 +14,8 @@ tui = ["dep:ratatui"]
 [dependencies]
 forja = { package = "forja-rs", path = "../..", default-features = false }
 forja-data = { path = "../forja-data" }
+# `download` is left to whoever uses the perceptual metrics
+forja-metrics = { path = "../forja-metrics", default-features = false }
 ctrlc = { version = "3.5", features = ["termination"], optional = true }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
 

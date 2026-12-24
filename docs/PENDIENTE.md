@@ -128,7 +128,9 @@ Detalle en su [README](../crates/forja-data/README.md#límites).
 
 Detalle en su [README](../crates/forja-train/README.md#límites).
 
-- **Más métricas:** solo hay pérdida, acierto y tasa de aprendizaje (tarjeta `t_8b1fdcbb`).
+- **Métricas en el navegador:** las de `forja-metrics` leen tensores al acumular y no tienen versión
+  `_async`, así que no funcionan en WebGPU. BLEU y ROUGE no tokenizan: separan por espacios.
+- **Pesos de A-FINE:** son CC BY-NC-SA 4.0; no hay otros de uso comercial.
 - **Varios procesos y optimizador repartido** (tarjeta `t_bac63bb1`): varios dispositivos solo con `DataParallel`.
 - **`argmax_axis` lanza unas quince operaciones:** con 128x10 cuesta 0,2 ms en CUDA y en CPU, y 0,5 ms en Vulkan. `Accuracy` lo evita leyendo enteros los lotes de hasta 16384 valores. Haría falta un núcleo propio.
 - **Dropout y lotes de longitud variable en CUDA** (tarjeta `t_21b54614`, es del núcleo): el ejemplo de texto tarda 48-74 ms por lote porque la máscara de dropout sale de la CPU y la memoria de cada tamaño nuevo se pide al controlador.

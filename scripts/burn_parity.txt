@@ -430,9 +430,30 @@ no: EvaluatorComponentTypes EvaluatorComponentTypesMarker TrainingComponents | t
 no: SupervisedLearningStrategy CustomLearningStrategy TrainingStrategy | cambiar el bucle por dentro; en forja-rs se escribe otro con `Learner::step` o con `Learner::backward` y `Learner::update`
 no: ApplicationLoggerInstaller | instala un registro global de `tracing`; forja-rs no usa ninguno
 falta gpus: ExecutionStrategy::{DistributedDataParallel,ddp} Learner::{grad_sharded} ModuleSharder MultiDeviceOptim | varios procesos, y optimizador repartido
-falta metricas: Accuracy* AucPrMetric AurocMetric Bleu* Cer* CharErrorRate ClassReduction Confusion* Cpu* CudaMetric FBetaScoreMetric Hamming* IterationSpeedMetric MaeMetric Matthews* MseMetric Perplexity* PrecisionMetric R2ScoreMetric RecallMetric RegressionInput Rouge* TopK* Wer* WordErrorRate
-    | métricas
-falta metricas: Clip* Afine* Dice* Dists* Inception* Fid* Lpips* Alex* Squeeze* Vgg* Fire* MsSsim* Psnr* Ssim* get_* load_pretrained_weights try_load_pretrained_weights | métricas de imagen
+igual: AccuracyInput
+equiv: AccuracyMetric | `Accuracy`, de forja-train
+equiv: TopKAccuracy* | `TopKAccuracy`, del crate forja-metrics, con `ClassInput`; cada métrica de ese crate es una `Metric` de forja-train
+equiv: PrecisionMetric RecallMetric FBetaScoreMetric HammingScore HammingScoreInput | `ClassScore`; la decisión es `Decision` y las entradas `ClassInput`
+equiv: ConfusionStatsInput ConfusionStatsState ClassReduction | `ClassInput`, `ClassScore` y `Average`
+equiv: Matthews* | `Mcc`
+equiv: AurocMetric AucPrMetric | `Curve::auroc` y `Curve::auc_pr`
+equiv: MaeMetric MseMetric RegressionInput | `MeanError`, con `Pair`
+equiv: R2ScoreMetric | `R2Score`
+equiv: Perplexity* | `Perplexity`, con `Logits`
+equiv: Bleu* | `Bleu` y `Smoothing`, con `Tokens` o texto
+equiv: Rouge* | `RougeL`
+equiv: CharErrorRate Cer* WordErrorRate Wer* | `ErrorRate::cer` y `ErrorRate::wer`
+equiv: IterationSpeedMetric | `IterationSpeed`
+equiv: Cpu* CudaMetric | `System`: uso y temperatura de la CPU, memoria, y uso, memoria, temperatura y potencia de cualquier GPU
+equiv: Dice* | `Dice`, con `Pair`
+equiv: Psnr* | `psnr` y `Psnr`; la media de un entrenamiento es `ImageMean`
+equiv: Ssim* | `ssim` y `Ssim`, como torchmetrics: con la imagen reflejada en los bordes
+equiv: MsSsim* | `ms_ssim` y `MsSsim`
+equiv: Lpips* Alex* Squeeze* Vgg* Fire* | `Lpips` y `LpipsNet`; las redes son internas del crate
+equiv: get_* load_pretrained_weights try_load_pretrained_weights | `fetch`, `Weights` y los `download` de cada métrica, con SHA-256
+equiv: Dists* | `Dists`
+equiv: Fid* Inception* | `Fid` e `InceptionV3`
+equiv: Afine* Clip* | `Afine`; sus pesos son de uso no comercial
 falta rl: RL* Agent* AsyncAgent* MultiAgent* Episode* Trajectory TimeStep OffPolicy* CustomRLStrategy CumulativeReward* ExplorationRate* | aprendizaje por refuerzo
 
 [burn-dataset] En el crate `crates/forja-data`, con cada fuente detrás de una feature.
@@ -588,7 +609,7 @@ equiv: instrument persistence | `profile::Profile` y `backend::cache`, siempre c
 equiv: network dataset audio sqlite | features `network`, `datasets`, `audio` y `sqlite` de forja-data
 no: sqlite-bundled | en Burn es ya un alias de `sqlite`; forja-data carga la biblioteca del sistema
 equiv: train tui | el crate forja-train y su feature `tui`
-falta metricas: metrics | uso de CPU, memoria y GPU
+equiv: metrics | `System` de forja-train, siempre compilado: uso de CPU, memoria y GPU
 equiv: optim | el módulo `optim`, siempre
 equiv: store | módulo `io`, con `io::Remap`
 equiv: safetensors | módulo `io`, siempre

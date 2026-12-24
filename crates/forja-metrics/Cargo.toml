@@ -1,0 +1,25 @@
+[package]
+name = "forja-metrics"
+version = "0.1.0"
+edition = "2024"
+description = "Metrics for forja-rs: classification, regression, text, image and perceptual quality"
+
+[features]
+default = ["download"]
+# Fetches the pretrained weights of LPIPS, DISTS, FID and A-FINE (with the system's curl, checked
+# with SHA-256). Without it they load from files that are already there.
+download = ["dep:forja-data"]
+
+[dependencies]
+forja = { package = "forja-rs", path = "../..", default-features = false }
+forja-data = { path = "../forja-data", features = ["network"], optional = true }
+
+[dev-dependencies]
+# Every backend, so that the tests run on each device.
+forja = { package = "forja-rs", path = "../.." }
+serde_json = "1"
+
+# Fetches the weights unless FORJA_METRIC_WEIGHTS has them
+[[test]]
+name = "perceptual"
+required-features = ["download"]

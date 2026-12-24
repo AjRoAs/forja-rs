@@ -58,7 +58,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Renombrar, filtrar y cargar en parte | ✅ `io::Remap`, con expresiones regulares | 🟡 a mano o con `strict=False` | ✅ `burn-store` |
 | Formato de Burn (`.bpk`) | ✅ lee y escribe | ❌ | ✅ |
 | Carga de datos | ✅ `forja-data`: lotes en varios hilos, orden reproducible, reanudación en el mismo lote, carpetas, SQLite, Parquet y Hugging Face sin Python | ✅ `torch.utils.data`; las fuentes, con otras bibliotecas | ✅ `burn-dataset`; Hugging Face con Python |
-| Métricas | 🟡 pérdida, acierto y tasa de aprendizaje, y un trait para las propias (`forja-train`) | 🟡 con otras bibliotecas | ✅ |
+| Métricas | ✅ las de `burn-train`: clasificación, regresión, texto, imagen, LPIPS, DISTS, FID, A-FINE y las del sistema ([crate `forja-metrics`](../crates/forja-metrics/README.md)); iguales por lotes que de una vez | 🟡 con otras bibliotecas (torchmetrics) | ✅ |
 | Bucle de entrenamiento con panel | ✅ crate opcional `forja-train`: checkpoints en segundo plano, reanudación bit a bit a mitad de época, parada temprana, varios dispositivos y panel ([sobrecarga](#bucle-de-entrenamiento)) | 🟡 con otras bibliotecas | ✅ |
 | Álgebra lineal | ✅ LU, QR, SVD, Cholesky, `solve`, `det` y normas, con gradientes; las factorizaciones se calculan en la CPU ([tiempos](#álgebra-lineal)). Sin autovalores ni mínimos cuadrados | ✅ | ✅ |
 | Visión: morfología, NMS, componentes conexas | ✅ crate `forja-vision` ([tiempos](#visión-contra-opencv)) | 🟡 NMS, con torchvision | ✅ |

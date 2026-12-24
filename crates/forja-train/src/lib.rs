@@ -74,11 +74,16 @@ mod metric;
 mod observer;
 mod output;
 mod rules;
+mod scores;
+mod system;
 mod training;
 #[cfg(feature = "tui")]
 mod tui;
 
 pub use checkpoint::{checkpoint_path, saved_epochs};
+/// Precision, recall, AUROC, BLEU, SSIM, FID and the rest: each one is a [`Metric`] here.
+pub use forja_metrics as metrics;
+pub use system::{IterationSpeed, System};
 pub use evaluator::Evaluator;
 pub use history::{History, Info, Row, Split};
 pub use interrupt::Interrupter;
