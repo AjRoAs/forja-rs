@@ -173,6 +173,10 @@ name = "graph"
 required-features = ["std"]
 
 [[test]]
+name = "graph_split"
+required-features = ["std"]
+
+[[test]]
 name = "llm"
 required-features = ["std"]
 

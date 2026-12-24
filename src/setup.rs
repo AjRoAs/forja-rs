@@ -1,5 +1,6 @@
 //! What every program on forja lets its user choose, in one form: [`Setup`].
 
+use crate::graph::{Graph, Session};
 use crate::io::{Imatrix, Recipe, Weights};
 use crate::placement::{self, Block, Blocks, Devices, Placement};
 use crate::{DType, Device, Error, Result, autocast};
@@ -23,7 +24,8 @@ use std::sync::Arc;
 /// A program then opens its weights with [`Setup::open`] and runs its model inside [`Setup::run`].
 ///
 /// To let the user run it on several devices at once, a model made of blocks calls
-/// [`Setup::place`], and a program with several networks gives each one its [`Setup::part`].
+/// [`Setup::place`], one that comes as a graph [`Setup::session`], and a program with several
+/// networks gives each one its [`Setup::part`].
 #[derive(Clone, Debug)]
 pub struct Setup {
     /// The first of [`Setup::devices`].
@@ -218,6 +220,12 @@ impl Setup {
         load: impl Fn(&Weights) -> Result<Block>,
     ) -> Result<(Weights, Placement)> {
         self.run(|| placement::place(weights, &self.devices, model, state, load))
+    }
+
+    /// A graph on [`Setup::devices`]: see [`Session::split`]. Its weights keep the type of the file,
+    /// whatever the recipe says.
+    pub fn session(&self, graph: &Graph) -> Result<Session> {
+        self.run(|| Session::split(graph, &self.devices))
     }
 
     /// Opens weights to read them to the device, stored as the recipe says.

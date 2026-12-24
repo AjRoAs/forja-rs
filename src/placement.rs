@@ -3,7 +3,8 @@
 //! A model that is a run of equal blocks, as a transformer, is cut between blocks: only the state
 //! that goes from one block to the next crosses from a device to another. [`Setup::place`] decides
 //! the cuts from the user's `--device`, and [`Weights`] then reads each tensor to its device. For
-//! models made of different networks, see [`Setup::part`] and [`crate::parallel::stage`].
+//! models made of different networks, see [`Setup::part`] and [`crate::parallel::stage`], and for
+//! graphs, which have no names to go by, [`Session::split`](crate::graph::Session::split).
 //!
 //! To train it, count its memory with [`Blocks::training`] and move the state between runs of blocks
 //! with [`Tensor::to_device`], which gradients cross; [`crate::parallel::Pipeline`] keeps every
@@ -150,7 +151,7 @@ fn product_time(device: &Device) -> f64 {
 
 /// The shortest run, after one that is not counted: other programs only add time. There are at least
 /// `rounds`, and enough to outlast a moment of work of another program.
-fn shortest(rounds: usize, mut f: impl FnMut()) -> f64 {
+pub(crate) fn shortest(rounds: usize, mut f: impl FnMut()) -> f64 {
     const LEAST: Duration = Duration::from_millis(100);
     f();
     let all = Instant::now();
@@ -242,7 +243,9 @@ impl Blocks {
         let count = weights.names().count();
         for name in weights.names() {
             let size = Size::of(weights.bytes(name).unwrap_or(0));
+            let tied = self.tied.as_deref() == Some(name);
             let slot = match self.part(name) {
+                Part::Input if tied => continue,
                 Part::Input => &mut s.input,
                 Part::Output => &mut s.output,
                 Part::Block(i) => {
@@ -266,8 +269,16 @@ impl Blocks {
         for bytes in &self.state {
             s.blocks.iter_mut().for_each(|b| b.add(Size::of(*bytes)));
         }
-        if let Some(bytes) = self.tied.as_ref().and_then(|n| weights.bytes(n)) {
-            (0..self.copies).for_each(|_| s.tied.add(Size::of(bytes)));
+        if let Some(name) = &self.tied
+            && let Some(bytes) = weights.bytes(name)
+            && self.part(name) == Part::Input
+        {
+            let mut size = Size::default();
+            (0..self.copies).for_each(|_| size.add(Size::of(bytes)));
+            s.shared.push(Shared {
+                size,
+                parts: vec![0, s.blocks.len() + 1],
+            });
         }
         s.work = self.work;
         Ok(s)
@@ -283,33 +294,90 @@ enum Part {
 
 /// Bytes in host memory, and on a GPU, whose buffers come in fixed sizes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Size {
-    host: usize,
+pub(crate) struct Size {
+    pub host: usize,
     gpu: usize,
 }
 
 impl Size {
-    fn of(bytes: usize) -> Size {
+    pub fn of(bytes: usize) -> Size {
         #[cfg(any(feature = "gpu", feature = "native"))]
         let gpu = crate::backend::size_class(bytes as u64) as usize;
         #[cfg(not(any(feature = "gpu", feature = "native")))]
         let gpu = bytes;
         Size { host: bytes, gpu }
     }
-    fn add(&mut self, other: Size) {
+    pub fn add(&mut self, other: Size) {
         self.host += other.host;
         self.gpu += other.gpu;
     }
 }
 
+/// A weight that several parts of a model use: each device with any of them holds it once.
+#[derive(Clone, Debug)]
+pub(crate) struct Shared {
+    pub size: Size,
+    /// 0 is the input, `i + 1` is block `i`, and the output comes after the last one.
+    pub parts: Vec<usize>,
+}
+
+/// The memory of each part of a model.
 #[derive(Clone, Debug, Default)]
-struct Sizes {
-    input: Size,
-    blocks: Vec<Size>,
-    output: Size,
-    /// The part of `input` that the output needs too.
-    tied: Size,
-    work: usize,
+pub(crate) struct Sizes {
+    pub input: Size,
+    pub blocks: Vec<Size>,
+    pub output: Size,
+    pub shared: Vec<Shared>,
+    /// Kept free on every device to compute.
+    pub work: usize,
+}
+
+impl Sizes {
+    /// What part `p` has for itself, numbered as in [`Shared::parts`].
+    fn own(&self, p: usize) -> Size {
+        match p {
+            0 => self.input,
+            p if p > self.blocks.len() => self.output,
+            p => self.blocks[p - 1],
+        }
+    }
+    /// Bytes of the blocks of `run` together.
+    pub fn of_blocks(&self, run: Range<usize>, exact: bool) -> usize {
+        let mut all = Size::default();
+        self.blocks[run.clone()].iter().for_each(|b| all.add(*b));
+        for s in &self.shared {
+            if s.parts
+                .iter()
+                .any(|p| (run.start + 1..run.end + 1).contains(p))
+            {
+                all.add(s.size);
+            }
+        }
+        if exact { all.host } else { all.gpu }
+    }
+    /// The whole model on one device.
+    pub fn total(&self) -> Size {
+        let own = (0..self.blocks.len() + 2).map(|p| self.own(p));
+        let mut all = Size::default();
+        own.chain(self.shared.iter().map(|s| s.size))
+            .for_each(|size| all.add(size));
+        all
+    }
+    /// The model from its end to its start.
+    fn reversed(&self) -> Sizes {
+        let last = self.blocks.len() + 1;
+        let turned = self.shared.iter().map(|s| Shared {
+            size: s.size,
+            parts: s.parts.iter().map(|p| last - p).collect(),
+        });
+        Sizes {
+            input: self.output,
+            blocks: self.blocks.iter().rev().copied().collect(),
+            output: self.input,
+            shared: turned.collect(),
+            work: self.work,
+        }
+    }
 }
 
 // ---- where each block goes ----
@@ -408,30 +476,83 @@ impl std::fmt::Display for Placement {
     }
 }
 
-/// What a device offers to [`fill`] and [`choose`].
+/// What a device offers to [`fill`] and [`rank`].
 #[derive(Clone, Debug)]
-struct Seat {
+pub(crate) struct Seat {
     /// The bytes free, if known.
-    room: Option<usize>,
+    pub room: Option<usize>,
     /// Uses the memory of the host, which such devices share.
-    host: bool,
+    pub host: bool,
     /// Buffers are as long as asked for.
-    exact: bool,
+    pub exact: bool,
     /// How many blocks the user wants here.
-    count: Option<usize>,
+    pub count: Option<usize>,
 }
 
 /// Which seat each part takes.
 #[derive(Clone, Debug, PartialEq)]
-struct Seating {
-    input: usize,
-    blocks: Vec<usize>,
-    output: usize,
+pub(crate) struct Seating {
+    pub input: usize,
+    pub blocks: Vec<usize>,
+    pub output: usize,
+}
+
+impl Seating {
+    pub fn is_single(&self) -> bool {
+        self.input == self.output && self.blocks.iter().all(|&d| d == self.output)
+    }
+}
+
+/// The devices as [`fill`] and [`rank`] see them, with their free memory now.
+pub(crate) fn seats(devices: &Devices) -> Vec<Seat> {
+    // The host's memory is counted once for all the devices that use it.
+    let host = Device::cpu().free_memory().map(|m| m.free as usize);
+    let seat = |(device, count): &(Device, Option<usize>)| Seat {
+        room: match on_host(device) {
+            true => host,
+            false => device.free_memory().map(|m| m.free as usize),
+        },
+        host: on_host(device) || device.0.shares_memory(),
+        exact: on_host(device),
+        count: *count,
+    };
+    devices.list.iter().map(seat).collect()
+}
+
+/// The seating that the user asked for, with an error for the user if there is none.
+pub(crate) fn as_told(s: &Sizes, devices: &Devices, seats: &[Seat]) -> Result<Seating> {
+    let gib = |bytes: usize| bytes as f64 / GIB;
+    let name = |i: usize| devices.list[i].0.name();
+    let last = seats.len() - 1;
+    if let Some(i) = (0..last).find(|&i| seats[i].room.is_none() && seats[i].count.is_none()) {
+        return Err(bad(format!(
+            "{} does not tell its free memory: write how many blocks go there, as in 20@ID",
+            name(i)
+        )));
+    }
+    fill(s, seats).map_err(|(at, bytes)| {
+        let (name, work) = (name(at), gib(s.work));
+        match (seats[at].count, seats[at].room) {
+            (None, Some(room)) => bad(format!(
+                "the rest of the model does not fit in {name}: a part of {:.2} GiB is left, of the {:.1} GiB free at the start, of which {work:.1} are kept to compute",
+                gib(bytes), gib(room)
+            )),
+            _ => bad(format!("{} blocks are more than those placed: leave out the number of {name}", s.blocks.len())),
+        }
+    })
+}
+
+/// The error of a model that `auto` finds no place for.
+pub(crate) fn no_room(s: &Sizes) -> Error {
+    bad(format!(
+        "the model needs {:.1} GiB, more than all the devices have free",
+        s.total().host as f64 / GIB
+    ))
 }
 
 /// Fills the seats in order from the end of the model: the output, the blocks from the last to the
 /// first, and the input. The error is the seat that lacks memory and the bytes that did not fit.
-fn fill(s: &Sizes, seats: &[Seat]) -> std::result::Result<Seating, (usize, usize)> {
+pub(crate) fn fill(s: &Sizes, seats: &[Seat]) -> std::result::Result<Seating, (usize, usize)> {
     let n = s.blocks.len();
     let host = seats.iter().filter(|s| s.host).filter_map(|s| s.room).max();
     let mut host = host.map(|room| room.saturating_sub(s.work));
@@ -440,14 +561,14 @@ fn fill(s: &Sizes, seats: &[Seat]) -> std::result::Result<Seating, (usize, usize
         blocks: vec![0; n],
         output: 0,
     };
+    // The last seat that got each shared weight.
+    let mut held: Vec<Option<usize>> = vec![None; s.shared.len()];
     // The next part to place: 0 is the output, `i` is block `n - i` and `n + 1` is the input.
     let mut next = 0;
-    let mut output_at = 0;
     for (at, seat) in seats.iter().enumerate() {
         let last = at + 1 == seats.len();
         let bytes = |size: Size| if seat.exact { size.host } else { size.gpu };
         let mut own = seat.room.map(|room| room.saturating_sub(s.work));
-        // A single seat holds the tied weight once, and the input brings it.
         let mut takes = |bytes: usize| {
             let fits = |left: Option<usize>| left.is_none_or(|left| bytes <= left);
             let ok = fits(own) && (!seat.host || fits(host));
@@ -459,27 +580,22 @@ fn fill(s: &Sizes, seats: &[Seat]) -> std::result::Result<Seating, (usize, usize
             }
             ok
         };
-        if next == 0 && seat.count.is_none() {
-            let all = [s.input, s.output]
-                .into_iter()
-                .chain(s.blocks.iter().copied());
-            if takes(all.map(bytes).sum()) {
-                return Ok(Seating {
-                    input: at,
-                    blocks: vec![at; n],
-                    output: at,
-                });
-            }
+        if next == 0 && seat.count.is_none() && takes(bytes(s.total())) {
+            return Ok(Seating {
+                input: at,
+                blocks: vec![at; n],
+                output: at,
+            });
         }
         let mut blocks = 0;
         while next <= n + 1 {
-            let size = match next {
-                0 => bytes(s.output) + bytes(s.tied),
-                i if i == n + 1 => {
-                    bytes(s.input).saturating_sub(if output_at == at { bytes(s.tied) } else { 0 })
+            let part = n + 1 - next;
+            let mut size = bytes(s.own(part));
+            for (shared, held) in s.shared.iter().zip(&held) {
+                if *held != Some(at) && shared.parts.contains(&part) {
+                    size += bytes(shared.size);
                 }
-                i => bytes(s.blocks[n - i]),
-            };
+            }
             // The user's number of blocks decides, whatever the memory says.
             let wanted = match seat.count {
                 Some(_) if next == 0 => true,
@@ -493,8 +609,13 @@ fn fill(s: &Sizes, seats: &[Seat]) -> std::result::Result<Seating, (usize, usize
                 }
                 break;
             }
+            for (shared, held) in s.shared.iter().zip(&mut held) {
+                if shared.parts.contains(&part) {
+                    *held = Some(at);
+                }
+            }
             match next {
-                0 => (out.output, output_at) = (at, at),
+                0 => out.output = at,
                 i if i == n + 1 => out.input = at,
                 i => {
                     out.blocks[n - i] = at;
@@ -507,18 +628,76 @@ fn fill(s: &Sizes, seats: &[Seat]) -> std::result::Result<Seating, (usize, usize
     Ok(out)
 }
 
+/// A seating and the seconds of one pass with it.
+pub(crate) type Timed = (f64, Seating);
+
+/// The fastest seating on one device and the fastest on several, among those with room, by the
+/// seconds that `time` gives. `order` has the seats from the fastest to the slowest: the first ones
+/// are filled first, from the end of the model and, with `both_ends`, also from the start, for models
+/// whose blocks differ.
+pub(crate) fn rank(
+    s: &Sizes,
+    seats: &[Seat],
+    order: &[usize],
+    both_ends: bool,
+    time: impl Fn(&Seating) -> f64,
+) -> (Option<Timed>, Option<Timed>) {
+    let turned = both_ends.then(|| s.reversed());
+    let (mut single, mut split) = (None::<Timed>, None::<Timed>);
+    for set in 1u32..1 << seats.len().min(12) {
+        let members: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&i| set >> i & 1 == 1)
+            .collect();
+        let chosen: Vec<Seat> = members.iter().map(|&i| seats[i].clone()).collect();
+        let from_end = fill(s, &chosen).ok();
+        let from_start = turned
+            .as_ref()
+            .and_then(|s| fill(s, &chosen).ok())
+            .map(|t| Seating {
+                input: t.output,
+                blocks: t.blocks.into_iter().rev().collect(),
+                output: t.input,
+            });
+        for t in from_end.into_iter().chain(from_start) {
+            let t = Seating {
+                input: members[t.input],
+                blocks: t.blocks.iter().map(|&i| members[i]).collect(),
+                output: members[t.output],
+            };
+            let best = if t.is_single() {
+                &mut single
+            } else {
+                &mut split
+            };
+            let time = time(&t);
+            if best.as_ref().is_none_or(|(b, _)| time < *b) {
+                *best = Some((time, t));
+            }
+        }
+    }
+    (single, split)
+}
+
+/// Whether to split a model that takes `split` seconds that way, and `single` on one device.
+pub(crate) fn worth(split: f64, single: f64) -> bool {
+    split < single * MARGIN
+}
+
 /// The seating with the shortest time for one pass, from the seconds a block takes on each seat and
 /// those of a copy of the state from the host and back. `None` if the model fits nowhere.
 fn choose(s: &Sizes, seats: &[Seat], block: &[f64], copy: &[f64]) -> Option<Seating> {
-    let weigh = |size: Size| size.host as f64;
-    let mean = s.blocks.iter().copied().map(weigh).sum::<f64>() / s.blocks.len() as f64;
+    let mean = s.blocks.iter().map(|b| b.host as f64).sum::<f64>() / s.blocks.len() as f64;
     // The output is as slow as its bytes, compared with those of a block.
-    let output = weigh(s.output) + weigh(s.tied);
+    let last = s.blocks.len() + 1;
+    let tied = s.shared.iter().filter(|s| s.parts.contains(&last));
+    let output = s.output.host + tied.map(|s| s.size.host).sum::<usize>();
     let time = |t: &Seating| {
         let mut used = vec![false; seats.len()];
         used[t.input] = true;
         used[t.output] = true;
-        let mut total = block[t.output] * output / mean.max(1.0);
+        let mut total = block[t.output] * output as f64 / mean.max(1.0);
         for &d in &t.blocks {
             total += block[d];
             used[d] = true;
@@ -528,29 +707,8 @@ fn choose(s: &Sizes, seats: &[Seat], block: &[f64], copy: &[f64]) -> Option<Seat
     };
     let mut order: Vec<usize> = (0..seats.len()).collect();
     order.sort_by(|&a, &b| block[a].total_cmp(&block[b]));
-    let (mut single, mut split) = (None::<(f64, Seating)>, None::<(f64, Seating)>);
-    for set in 1u32..1 << seats.len().min(12) {
-        let members: Vec<usize> = order
-            .iter()
-            .copied()
-            .filter(|&i| set >> i & 1 == 1)
-            .collect();
-        let chosen: Vec<Seat> = members.iter().map(|&i| seats[i].clone()).collect();
-        let Ok(t) = fill(s, &chosen) else { continue };
-        let t = Seating {
-            input: members[t.input],
-            blocks: t.blocks.iter().map(|&i| members[i]).collect(),
-            output: members[t.output],
-        };
-        let one = t.input == t.output && t.blocks.iter().all(|&d| d == t.output);
-        let best = if one { &mut single } else { &mut split };
-        let time = time(&t);
-        if best.as_ref().is_none_or(|(b, _)| time < *b) {
-            *best = Some((time, t));
-        }
-    }
-    match (single, split) {
-        (Some(one), Some(two)) if two.0 < one.0 * MARGIN => Some(two.1),
+    match rank(s, seats, &order, false, time) {
+        (Some(one), Some(two)) if worth(two.0, one.0) => Some(two.1),
         (Some(one), _) => Some(one.1),
         (None, two) => two.map(|t| t.1),
     }
@@ -583,19 +741,7 @@ pub(crate) fn place(
         }
     } else {
         let sizes = model.sizes(&weights)?;
-        // The host's memory is counted once for all the devices that use it.
-        let host = Device::cpu().free_memory().map(|m| m.free as usize);
-        let seat = |(device, count): &(Device, Option<usize>)| Seat {
-            room: match on_host(device) {
-                true => host,
-                false => device.free_memory().map(|m| m.free as usize),
-            },
-            host: on_host(device) || device.0.shares_memory(),
-            exact: on_host(device),
-            count: *count,
-        };
-        let seats: Vec<Seat> = devices.list.iter().map(seat).collect();
-        let gib = |bytes: usize| bytes as f64 / GIB;
+        let seats = seats(devices);
         if devices.auto {
             let mut usable = Vec::new();
             let (mut block, mut copy) = (Vec::new(), Vec::new());
@@ -622,38 +768,14 @@ pub(crate) fn place(
             // The buffers of the measurements, on devices that may not be chosen.
             list.iter().try_for_each(Device::release_memory)?;
             let of: Vec<Seat> = usable.iter().map(|&i| seats[i].clone()).collect();
-            let t = choose(&sizes, &of, &block, &copy).ok_or_else(|| {
-                let total: usize = sizes.blocks.iter().map(|b| b.host).sum();
-                bad(format!(
-                    "the model needs {:.1} GiB, more than all the devices have free",
-                    gib(total)
-                ))
-            })?;
+            let t = choose(&sizes, &of, &block, &copy).ok_or_else(|| no_room(&sizes))?;
             Seating {
                 input: usable[t.input],
                 blocks: t.blocks.iter().map(|&i| usable[i]).collect(),
                 output: usable[t.output],
             }
         } else {
-            let last = seats.len() - 1;
-            if let Some(i) =
-                (0..last).find(|&i| seats[i].room.is_none() && seats[i].count.is_none())
-            {
-                let name = list[i].name();
-                return Err(bad(format!(
-                    "{name} does not tell its free memory: write how many blocks go there, as in 20@ID"
-                )));
-            }
-            fill(&sizes, &seats).map_err(|(at, bytes)| {
-                let (name, work) = (list[at].name(), gib(sizes.work));
-                match (seats[at].count, seats[at].room) {
-                    (None, Some(room)) => bad(format!(
-                        "the rest of the model does not fit in {name}: a part of {:.2} GiB is left, of the {:.1} GiB free at the start, of which {work:.1} are kept to compute",
-                        gib(bytes), gib(room)
-                    )),
-                    _ => bad(format!("{} blocks are more than those placed: leave out the number of {name}", sizes.blocks.len())),
-                }
-            })?
+            as_told(&sizes, devices, &seats)?
         }
     };
     let placement = Placement {
@@ -707,10 +829,13 @@ mod tests {
     fn sizes(input: usize, blocks: usize, output: usize, tied: usize) -> Sizes {
         let size = |n| Size { host: n, gpu: n };
         Sizes {
-            input: size(input),
+            input: size(input - tied),
             blocks: vec![size(10); blocks],
             output: size(output),
-            tied: size(tied),
+            shared: vec![Shared {
+                size: size(tied),
+                parts: vec![0, blocks + 1],
+            }],
             work: 5,
         }
     }
@@ -783,21 +908,69 @@ mod tests {
         let one = blocks.sizes(&weights).unwrap();
         let s = blocks.training(2).sizes(&weights).unwrap();
         assert_eq!(one.blocks[1].host, 4096);
-        for size in [s.input, s.blocks[0], s.blocks[1], s.output, s.tied] {
-            assert_eq!((size.host, size.gpu), (4 * one.input.host, 4 * one.input.gpu));
+        // The table is used at both ends.
+        assert_eq!((s.input.host, &s.shared[0].parts[..]), (0, &[0, 3][..]));
+        let table = one.shared[0].size;
+        for size in [s.shared[0].size, s.blocks[0], s.blocks[1], s.output] {
+            assert_eq!((size.host, size.gpu), (4 * table.host, 4 * table.gpu));
         }
     }
 
     #[test]
     fn a_tied_weight_is_copied_only_when_split() {
         let s = sizes(7, 4, 3, 7);
-        let one = |t: Seating| t.input == t.output && t.blocks.iter().all(|&d| d == t.output);
-        assert!(one(fill(&s, &[gpu(55), cpu(1000)]).unwrap()));
+        assert!(fill(&s, &[gpu(55), cpu(1000)]).unwrap().is_single());
         // 3 + 7 of the output and 40 of the blocks.
         let t = fill(&s, &[gpu(54), cpu(1000)]).unwrap();
         assert_eq!(
             (t.input, &t.blocks[..], t.output),
             (1, &[1, 0, 0, 0][..], 0)
+        );
+    }
+
+    #[test]
+    fn a_weight_shared_by_blocks_counts_once_per_device() {
+        let mut s = sizes(0, 4, 0, 0);
+        s.shared = vec![Shared {
+            size: Size { host: 20, gpu: 20 },
+            // Blocks 0, 2 and 3.
+            parts: vec![1, 3, 4],
+        }];
+        // 40 of the blocks, 20 shared and 5 to compute.
+        assert!(fill(&s, &[gpu(65), cpu(0)]).unwrap().is_single());
+        // The last two and the weight take 45, block 1 the other 10; block 0 needs its own copy.
+        let t = fill(&s, &[gpu(55), cpu(35)]).unwrap();
+        assert_eq!(t.blocks, [1, 0, 0, 0]);
+        assert_eq!(fill(&s, &[gpu(55), cpu(34)]), Err((1, 30)));
+        assert_eq!(fill(&s, &[gpu(34), cpu(1000)]).unwrap().blocks, [1; 4]);
+    }
+
+    #[test]
+    fn blocks_that_differ_can_go_first_on_the_fast_device() {
+        // As a convolutional network: work at the start, weights at the end.
+        let size = |n| Size { host: n, gpu: n };
+        let mut s = sizes(0, 4, 0, 0);
+        s.blocks = [1, 2, 10, 40].map(size).to_vec();
+        let fast = [8.0, 4.0, 2.0, 1.0];
+        let time = |t: &Seating| -> f64 {
+            let one = |(&d, f): (&usize, f64)| if d == 0 { f } else { 10.0 * f };
+            t.blocks.iter().zip(fast).map(one).sum()
+        };
+        let seats = [gpu(50), cpu(1000)];
+        let (single, split) = rank(&s, &seats, &[0, 1], false, time);
+        assert_eq!(single.unwrap().1.blocks, [1; 4]);
+        assert_eq!(split.unwrap().0, 141.0);
+        let (_, split) = rank(&s, &seats, &[0, 1], true, time);
+        assert_eq!(
+            split.unwrap(),
+            (
+                24.0,
+                Seating {
+                    input: 0,
+                    blocks: vec![0, 0, 0, 1],
+                    output: 1
+                }
+            )
         );
     }
 

@@ -171,8 +171,9 @@ pub(crate) fn eval(n: &Node, ins: &Slots, opset: i64, dev: &Device) -> Result<Ve
         let out = out.ok_or_else(|| Error::Format("the operator is not supported".into()))?;
         Ok(out.into_iter().map(Slot::Tensor).collect())
     };
-    let out = catch_unwind(AssertUnwindSafe(|| crate::no_grad(run)));
-    match out {
+    // Failures of the device come as they are, with their own kind of error.
+    let run = || crate::failure::caught(|| crate::no_grad(run))?;
+    match catch_unwind(AssertUnwindSafe(run)) {
         Ok(Ok(v)) if v.len() >= n.outputs.len() => Ok(v),
         Ok(Ok(_)) => Err(err(n, "too few outputs")),
         Ok(Err(Error::Format(what))) => Err(err(n, what)),

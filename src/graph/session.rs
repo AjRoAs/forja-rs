@@ -3,8 +3,11 @@
 use super::control::Slot;
 use super::ops::{Val, upload, working};
 use super::run::eval;
+use super::split::{self, GraphBlock, Times};
 use super::*;
+use crate::placement::Devices;
 use crate::{Calibration, QuantScheme};
+use std::ops::Range;
 use std::sync::Mutex;
 
 /// An input or an output of a graph. Most are tensors; see [`Session::run_items`].
@@ -28,10 +31,29 @@ enum Step {
     },
 }
 
-/// A graph ready to run on one device. On devices with a graph [`Engine`] (the NPUs reached
-/// through QNN and OpenVINO), runs of supported nodes are compiled into one program each; the rest
-/// runs node by node, on the CPU for those devices.
+/// A graph ready to run on one device, or cut in several parts to run on more. On devices with a
+/// graph [`Engine`] (the NPUs reached through QNN and OpenVINO), runs of supported nodes are compiled
+/// into one program each; the rest runs node by node, on the CPU for those devices.
 pub struct Session {
+    /// The one given, if it is cut.
+    whole: Option<Graph>,
+    pieces: Vec<Piece>,
+    parts: Vec<Part>,
+    measured: Vec<Times>,
+}
+
+/// The part of a graph that a device runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    pub device: Device,
+    /// Which of [`Graph::blocks`].
+    pub blocks: Range<usize>,
+    /// Which of the nodes of the graph given.
+    pub nodes: Range<usize>,
+}
+
+/// A graph on one device.
+pub(super) struct Piece {
     graph: Graph,
     device: Device,
     consts: Vec<Option<Slot>>,
@@ -43,16 +65,232 @@ pub struct Session {
 impl Session {
     /// `graph` must come from [`Graph::specialize`].
     pub fn new(graph: &Graph, device: &Device) -> Result<Session> {
-        Session::build(graph, device, true, true)
+        Session::whole(graph, device, true)
+    }
+
+    /// Cuts the graph to run on several devices, as [`Setup::place`](crate::Setup::place) does with
+    /// models written in Rust: only the values that nodes on both sides of a cut use are copied from
+    /// one to the next. What is dealt out are the [`Graph::blocks`], by the text that
+    /// [`Devices::parse`] reads:
+    ///
+    /// - `cuda:0+cpu` fills the first device from the end of the graph, until its memory is full, and
+    ///   goes on in the next. `20@cuda:0+cpu` puts there the last 20 blocks.
+    /// - `auto` times every block and the whole graph on each device, with made-up inputs, and may also
+    ///   put the start of the graph on the fast one. A graph that fits in one device is cut only if
+    ///   that turns out faster. When it cannot run with such inputs, because it takes sequences or
+    ///   refuses zeros, the devices are filled from the fastest one on.
+    ///
+    /// Cutting a graph that fits in the fast device makes it slower. It is for those that do not.
+    ///
+    /// ```
+    /// use forja::graph::{Graph, Session};
+    /// use forja::{Device, Tensor, placement::Devices};
+    /// # let model = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/mnist-12/model.onnx");
+    /// let graph = Graph::load_onnx(model)?.specialize(&[&[1, 1, 28, 28]])?.optimized();
+    /// let session = Session::split(&graph, &Devices::parse("cpu")?)?;
+    /// let y = session.run(&[Tensor::zeros(&[1, 1, 28, 28], &Device::cpu())])?;
+    /// assert_eq!(y[0].shape(), [1, 10]);
+    /// # Ok::<(), forja::Error>(())
+    /// ```
+    pub fn split(graph: &Graph, devices: &Devices) -> Result<Session> {
+        let blocks = graph.blocks();
+        let (runs, measured) = split::place(graph, &blocks, devices)?;
+        let mut session = Session::on(graph, &blocks, &runs, true)?;
+        session.measured = measured;
+        Ok(session)
+    }
+
+    /// Each run of blocks on its device.
+    pub(super) fn on(
+        graph: &Graph,
+        blocks: &[GraphBlock],
+        runs: &[(Device, Range<usize>)],
+        compile: bool,
+    ) -> Result<Session> {
+        if let [(device, _)] = runs {
+            return Session::whole(graph, device, compile);
+        }
+        let mut session = Session {
+            whole: Some(graph.clone()),
+            pieces: Vec::new(),
+            parts: Vec::new(),
+            measured: Vec::new(),
+        };
+        for (device, run) in runs {
+            let nodes = blocks[run.start].nodes.start..blocks[run.end - 1].nodes.end;
+            let section = graph.section(nodes.clone());
+            session.pieces.push(Piece::new(&section, device, compile)?);
+            session.parts.push(Part {
+                device: device.clone(),
+                blocks: run.clone(),
+                nodes,
+            });
+        }
+        Ok(session)
+    }
+
+    fn whole(graph: &Graph, device: &Device, compile: bool) -> Result<Session> {
+        Ok(Session {
+            whole: None,
+            pieces: vec![Piece::new(graph, device, compile)?],
+            parts: vec![Part {
+                device: device.clone(),
+                blocks: 0..graph.blocks().len(),
+                nodes: 0..graph.nodes.len(),
+            }],
+            measured: Vec::new(),
+        })
+    }
+
+    /// The device of each part of the graph, in the order they run.
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+
+    /// The times that `auto` chose by in [`Session::split`]. Empty otherwise.
+    pub fn measured(&self) -> &[Times] {
+        &self.measured
     }
 
     /// The same without the device's graph engine: every node on its own, as on a GPU.
     pub fn node_by_node(graph: &Graph, device: &Device) -> Result<Session> {
-        Session::build(graph, device, false, false)
+        Session::whole(graph, device, false)
     }
 
-    /// With `integers`, a graph in 8 bits computes on the codes where values are in host memory.
-    fn build(graph: &Graph, device: &Device, compile: bool, integers: bool) -> Result<Session> {
+    /// Number of compiled programs. With 1 and [`Session::host_nodes`] 0, the whole model runs on
+    /// the device in one go.
+    pub fn programs(&self) -> usize {
+        self.steps()
+            .filter(|(_, s)| matches!(s, Step::Compiled { .. }))
+            .count()
+    }
+
+    /// Nodes that run one at a time through forja's operations.
+    pub fn host_nodes(&self) -> usize {
+        self.steps()
+            .filter(|(_, s)| matches!(s, Step::Node(_)))
+            .count()
+    }
+
+    /// Operators of the nodes left out of compiled programs.
+    pub fn host_ops(&self) -> Vec<String> {
+        self.steps()
+            .filter_map(|(p, s)| match s {
+                Step::Node(i) => Some(p.graph.nodes[*i].op.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn steps(&self) -> impl Iterator<Item = (&Piece, &Step)> {
+        self.pieces
+            .iter()
+            .flat_map(|p| p.steps.iter().map(move |s| (p, s)))
+    }
+
+    /// The graph that runs: with what was fused for the device, unless it is cut.
+    pub fn graph(&self) -> &Graph {
+        self.whole.as_ref().unwrap_or(&self.pieces[0].graph)
+    }
+
+    /// Runs the graph. Inputs may be on any device; outputs are on the session's device, that of
+    /// the last part if there are several. Those that the file declares in a type of 16 bits or
+    /// fewer have it; the others are `F32` or `I32`.
+    pub fn run(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>> {
+        let items: Vec<Item> = inputs.iter().cloned().map(Item::Tensor).collect();
+        let out = self.run_items(&items)?.into_iter().map(|i| match i {
+            Item::Tensor(t) => Ok(t),
+            _ => Err(Error::Format(
+                "an output is not a tensor: use Session::run_items".into(),
+            )),
+        });
+        out.collect()
+    }
+
+    /// [`Session::run`] for models with inputs or outputs that are sequences or optional values.
+    pub fn run_items(&self, inputs: &[Item]) -> Result<Vec<Item>> {
+        self.run_watched(inputs, &mut |_, _| Ok(()))
+    }
+
+    /// [`Session::run_items`], showing each input and each tensor computed to `watch`.
+    fn run_watched(
+        &self,
+        inputs: &[Item],
+        watch: &mut dyn FnMut(usize, &Tensor) -> Result<()>,
+    ) -> Result<Vec<Item>> {
+        let g = self.graph();
+        if inputs.len() != g.inputs.len() {
+            return Err(Error::Format(format!(
+                "{} inputs given, the graph takes {}",
+                inputs.len(),
+                g.inputs.len()
+            )));
+        }
+        // What goes from one part to another, or is an output.
+        let mut vals: Vec<Option<Slot>> = vec![None; g.values.len()];
+        let input = |v: usize| g.inputs.iter().position(|&i| i == v);
+        for (at, p) in self.pieces.iter().enumerate() {
+            let mut ins = Vec::with_capacity(p.graph.inputs.len());
+            for &v in &p.graph.inputs {
+                let slot = match input(v) {
+                    Some(i) => p.start(v, &inputs[i])?,
+                    None => {
+                        let later = self.pieces[at + 1..].iter();
+                        let mut later = later.flat_map(|p| &p.graph.inputs).chain(&g.outputs);
+                        // What nobody else reads is not held while the part runs.
+                        let slot = if later.any(|&o| o == v) {
+                            vals[v].clone()
+                        } else {
+                            vals[v].take()
+                        };
+                        slot.ok_or_else(|| not_computed(g, v))?.to_device(&p.device)
+                    }
+                };
+                if let Some(x) = slot.val() {
+                    watch(v, &x.t)?;
+                }
+                ins.push(slot);
+            }
+            let outs = p.run_watched(ins, watch)?;
+            for (&v, slot) in p.graph.outputs.iter().zip(outs) {
+                vals[v] = Some(slot);
+            }
+        }
+        let last = &self.pieces[self.pieces.len() - 1];
+        let out = g.outputs.iter().enumerate().map(|(i, &o)| {
+            let slot = match (&vals[o], g.constant(o), input(o)) {
+                (Some(slot), ..) => slot.to_device(&last.device),
+                (None, Some(c), _) => Slot::Tensor(upload(c, &last.device)),
+                (None, None, Some(i)) => last.start(o, &inputs[i])?,
+                _ => return Err(not_computed(g, o)),
+            };
+            Ok(leave(&slot, g.declared.get(i).and_then(|d| d.dtype)))
+        });
+        out.collect()
+    }
+
+    /// One line per step, for logs.
+    pub fn describe(&self) -> String {
+        let mut out = String::new();
+        for (part, p) in self.parts.iter().zip(&self.pieces) {
+            if self.parts.len() > 1 {
+                let Part {
+                    device,
+                    blocks,
+                    nodes,
+                } = part;
+                out += &format!("{}: blocks {blocks:?}, nodes {nodes:?}\n", device.name());
+            }
+            p.describe(&mut out);
+        }
+        out
+    }
+}
+
+impl Piece {
+    /// With `compile`, through the device's graph engine; and where values are in host memory, a
+    /// graph in 8 bits computes on the codes.
+    pub(super) fn new(graph: &Graph, device: &Device, compile: bool) -> Result<Piece> {
         let unknown = |v: &&usize| graph.values[**v].shape.is_none();
         let mut inputs = graph.inputs.iter();
         if let Some(&v) = inputs.find(|v| unknown(v) && !graph.sequences.contains(v)) {
@@ -69,7 +307,7 @@ impl Session {
         };
         if let Some(e) = engine {
             e.check(&g)?;
-        } else if integers && Tensor::zeros(&[], device).as_slice().is_some() {
+        } else if compile && Tensor::zeros(&[], device).as_slice().is_some() {
             g.fuse_integer();
         }
         let mut steps = Vec::new();
@@ -137,63 +375,13 @@ impl Session {
                 }
             }
         }
-        Ok(Session {
+        Ok(Piece {
             graph: g,
             device: device.clone(),
             consts,
             steps,
             done,
         })
-    }
-
-    /// Number of compiled programs. With 1 and [`Session::host_nodes`] 0, the whole model runs on
-    /// the device in one go.
-    pub fn programs(&self) -> usize {
-        self.steps
-            .iter()
-            .filter(|s| matches!(s, Step::Compiled { .. }))
-            .count()
-    }
-
-    /// Nodes that run one at a time through forja's operations.
-    pub fn host_nodes(&self) -> usize {
-        self.steps
-            .iter()
-            .filter(|s| matches!(s, Step::Node(_)))
-            .count()
-    }
-
-    /// Operators of the nodes left out of compiled programs.
-    pub fn host_ops(&self) -> Vec<String> {
-        self.steps
-            .iter()
-            .filter_map(|s| match s {
-                Step::Node(i) => Some(self.graph.nodes[*i].op.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn graph(&self) -> &Graph {
-        &self.graph
-    }
-
-    /// Runs the graph. Inputs may be on any device; outputs are on the session's device. Those that
-    /// the file declares in a type of 16 bits or fewer have it; the others are `F32` or `I32`.
-    pub fn run(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>> {
-        let items: Vec<Item> = inputs.iter().cloned().map(Item::Tensor).collect();
-        let out = self.run_items(&items)?.into_iter().map(|i| match i {
-            Item::Tensor(t) => Ok(t),
-            _ => Err(Error::Format(
-                "an output is not a tensor: use Session::run_items".into(),
-            )),
-        });
-        out.collect()
-    }
-
-    /// [`Session::run`] for models with inputs or outputs that are sequences or optional values.
-    pub fn run_items(&self, inputs: &[Item]) -> Result<Vec<Item>> {
-        self.run_watched(inputs, &mut |_, _| Ok(()))
     }
 
     /// An input as its value while running.
@@ -223,38 +411,43 @@ impl Session {
         }
     }
 
-    /// [`Session::run_items`], showing each input and each tensor computed to `watch`.
+    pub(super) fn inputs(&self) -> &[usize] {
+        &self.graph.inputs
+    }
+    pub(super) fn outputs(&self) -> &[usize] {
+        &self.graph.outputs
+    }
+
+    /// Input `v` as its value while running, if its shape is right.
+    fn start(&self, v: usize, item: &Item) -> Result<Slot> {
+        let value = &self.graph.values[v];
+        let dtype = match (item, &value.shape) {
+            (Item::Tensor(t), Some(shape)) if t.shape() != shape => {
+                return Err(Error::Format(format!(
+                    "input {} has shape {:?}, the graph was specialized for {shape:?}",
+                    value.name,
+                    t.shape(),
+                )));
+            }
+            (_, Some(_)) => Some(value.dtype),
+            _ => None,
+        };
+        Ok(self.enter(item, dtype))
+    }
+
+    pub(super) fn run(&self, inputs: Vec<Slot>) -> Result<Vec<Slot>> {
+        self.run_watched(inputs, &mut |_, _| Ok(()))
+    }
+
+    /// Takes its inputs on the device, in their order, and gives the outputs there.
     fn run_watched(
         &self,
-        inputs: &[Item],
+        inputs: Vec<Slot>,
         watch: &mut dyn FnMut(usize, &Tensor) -> Result<()>,
-    ) -> Result<Vec<Item>> {
+    ) -> Result<Vec<Slot>> {
         let g = &self.graph;
-        if inputs.len() != g.inputs.len() {
-            return Err(Error::Format(format!(
-                "{} inputs given, the graph takes {}",
-                inputs.len(),
-                g.inputs.len()
-            )));
-        }
         let mut vals: Vec<Option<Slot>> = self.consts.clone();
-        for (&v, item) in g.inputs.iter().zip(inputs) {
-            let value = &g.values[v];
-            let dtype = match (item, &value.shape) {
-                (Item::Tensor(t), Some(shape)) if t.shape() != shape => {
-                    return Err(Error::Format(format!(
-                        "input {} has shape {:?}, the graph was specialized for {shape:?}",
-                        value.name,
-                        t.shape(),
-                    )));
-                }
-                (_, Some(_)) => Some(value.dtype),
-                _ => None,
-            };
-            let slot = self.enter(item, dtype);
-            if let Some(x) = slot.val() {
-                watch(v, &x.t)?;
-            }
+        for (&v, slot) in g.inputs.iter().zip(inputs) {
             vals[v] = Some(slot);
         }
         for (s, done) in self.steps.iter().zip(&self.done) {
@@ -308,29 +501,25 @@ impl Session {
             }
             done.iter().for_each(|&v| vals[v] = None);
         }
-        let out = g.outputs.iter().enumerate().map(|(i, &o)| {
-            let slot = vals[o].as_ref().ok_or_else(|| {
-                Error::Format(format!("output {} not computed", g.values[o].name))
-            })?;
-            Ok(leave(slot, g.declared.get(i).and_then(|d| d.dtype)))
-        });
-        out.collect()
+        let out = g.outputs.iter();
+        out.map(|&o| vals[o].clone().ok_or_else(|| not_computed(g, o)))
+            .collect()
     }
 
-    /// One line per step, for logs.
-    pub fn describe(&self) -> String {
+    fn describe(&self, out: &mut String) {
         let g = &self.graph;
-        let mut out = String::new();
         for s in &self.steps {
             match s {
-                Step::Node(i) => out += &format!("host: {} {}\n", g.nodes[*i].op, g.nodes[*i].name),
+                Step::Node(i) => {
+                    *out += &format!("host: {} {}\n", g.nodes[*i].op, g.nodes[*i].name)
+                }
                 Step::Compiled {
                     nodes,
                     inputs,
                     outputs,
                     ..
                 } => {
-                    out += &format!(
+                    *out += &format!(
                         "{}: {} nodes, {} inputs, {} outputs\n",
                         self.device.name(),
                         nodes.len(),
@@ -340,8 +529,11 @@ impl Session {
                 }
             }
         }
-        out
     }
+}
+
+fn not_computed(g: &Graph, v: usize) -> Error {
+    Error::Format(format!("{} not computed", g.values[v].name))
 }
 
 impl Graph {

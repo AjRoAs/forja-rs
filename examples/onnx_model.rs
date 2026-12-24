@@ -4,7 +4,13 @@
 //! ```text
 //! cargo run --release --example onnx_model -- MODEL.onnx [--device ID] [--data DIR]
 //!     [--runs N] [--raw] [--node-by-node] [--calibrate] [--tflite FILE]
+//!     [--blocks] [--limit MIB] [--compare ROUNDS]
 //! ```
+//!
+//! `--device` also takes several: `cuda:0+cpu`, `20@cuda:0+cpu` or `auto` ([`Session::split`]).
+//! `--blocks` lists the blocks that those 20 are, and `--limit` is the memory that the program may
+//! use in each GPU ([`Device::limit_memory`]). `--compare` times it by turns with each of the
+//! devices alone, and with a second copy of itself, which shows the noise.
 //!
 //! `--raw` skips [`Graph::optimize`]; `--node-by-node` keeps the device's graph engine out, so an
 //! NPU computes only the products and the rest runs on the CPU. `--calibrate` takes the ranges for
@@ -12,7 +18,8 @@
 //! arithmetic, not to measure a model. `--tflite` also writes the model in 8 bits to a file.
 
 use forja::graph::{Const, Graph, Session};
-use forja::{Device, Tensor};
+use forja::placement::Devices;
+use forja::{Error, Rng, Tensor, attempt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -39,7 +46,11 @@ fn main() {
         args.first()
             .expect("usage: onnx_model MODEL.onnx [options]"),
     );
-    let device = Device::open(&flag("--device").unwrap_or("cpu".into())).unwrap();
+    let devices = Devices::parse(&flag("--device").unwrap_or("cpu".into())).unwrap();
+    let limit = flag("--limit").map(|mib| mib.parse::<u64>().unwrap() << 20);
+    devices.iter().for_each(|d| {
+        d.limit_memory(limit);
+    });
     let data = flag("--data")
         .map(PathBuf::from)
         .unwrap_or_else(|| model.parent().unwrap().join("test_data_set_0"));
@@ -74,16 +85,45 @@ fn main() {
         println!("{file} written");
     }
 
+    if args.iter().any(|a| a == "--blocks") {
+        for (i, b) in g.blocks().iter().enumerate() {
+            let first = &g.nodes[b.nodes.start];
+            println!(
+                "block {i}: nodes {:?} from {} {}, {:.2} MiB of weights, {:.1} KiB from the one before",
+                b.nodes,
+                first.op,
+                first.name,
+                b.weights as f64 / (1 << 20) as f64,
+                b.crosses as f64 / 1024.0
+            );
+        }
+    }
+
     let t = Instant::now();
     let session = if args.iter().any(|a| a == "--node-by-node") {
-        Session::node_by_node(&g, &device)
+        Session::node_by_node(&g, devices.main())
     } else {
-        Session::new(&g, &device)
+        Session::split(&g, &devices)
     }
     .unwrap();
+    for t in session.measured() {
+        println!(
+            "{}: whole {:?}, blocks {:?}",
+            t.device.name(),
+            t.whole,
+            t.blocks
+        );
+    }
+    for p in session.parts() {
+        println!(
+            "blocks {:?}, nodes {:?} on {}",
+            p.blocks,
+            p.nodes,
+            p.device.name()
+        );
+    }
     println!(
-        "{}: {} compiled programs, {} nodes outside them {:?} (prepared in {:.0} ms)",
-        device.name(),
+        "{} compiled programs, {} nodes outside them {:?} (prepared in {:.0} ms)",
         session.programs(),
         session.host_nodes(),
         session.host_ops(),
@@ -105,6 +145,20 @@ fn main() {
         times[times.len() / 2],
         times.len()
     );
+    if let Some(rounds) = flag("--compare") {
+        compare(&g, &devices, &session, &xs, rounds.parse().unwrap());
+    }
+    for d in devices.iter() {
+        if let Some(m) = d.memory_usage() {
+            let mib = |b: u64| b as f64 / (1 << 20) as f64;
+            println!(
+                "{}: {:.1} MiB in use, {:.1} at most",
+                d.name(),
+                mib(m.used),
+                mib(m.peak)
+            );
+        }
+    }
     for (i, (o, want)) in outs.iter().zip(&expected).enumerate() {
         let (got, want_v) = (o.to_vec(), want.floats());
         assert_eq!(o.shape(), want.shape.as_slice(), "output {i} shape");
@@ -132,6 +186,54 @@ fn main() {
             o.shape(),
             argmax(&got),
             argmax(&want_v)
+        );
+    }
+}
+
+fn compare(g: &Graph, devices: &Devices, session: &Session, xs: &[Tensor], rounds: usize) {
+    let mut all = Vec::new();
+    for d in devices.iter() {
+        // One without room is left out.
+        let alone = attempt(|| {
+            let s = Session::new(g, d)?;
+            s.run(xs)?.iter().for_each(|o| drop(o.to_bytes()));
+            Ok::<_, Error>(s)
+        });
+        match alone.and_then(|r| r) {
+            Ok(s) => all.push((format!("{} alone", d.name()), s)),
+            Err(e) => println!("{} alone: {e}", d.name()),
+        }
+    }
+    let one = session.parts().len() == 1;
+    let copy = one.then(|| Session::new(g, &session.parts()[0].device).unwrap());
+    let mut turns: Vec<(&str, &Session, Vec<f64>)> = vec![("chosen", session, Vec::new())];
+    turns.extend(copy.iter().map(|s| ("the same again", s, Vec::new())));
+    turns.extend(all.iter().map(|(n, s)| (n.as_str(), s, Vec::new())));
+    // In a random order: what ran just before changes the time of the next.
+    let mut rng = Rng::new(1);
+    let mut order: Vec<usize> = (0..turns.len()).collect();
+    for _ in 0..rounds {
+        rng.shuffle(&mut order);
+        for &i in &order {
+            let (_, s, times) = &mut turns[i];
+            let t = Instant::now();
+            s.run(xs).unwrap().iter().for_each(|o| drop(o.to_bytes()));
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    let first = turns[0].2.clone();
+    for (name, _, times) in &turns {
+        let median = |v: &[f64]| {
+            let mut v = v.to_vec();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let ratios: Vec<f64> = first.iter().zip(times).map(|(a, b)| a / b).collect();
+        println!(
+            "{name}: {:.2} ms at best, median {:.2}; the chosen one takes {:.3} of it",
+            times.iter().copied().fold(f64::INFINITY, f64::min),
+            median(times),
+            median(&ratios)
         );
     }
 }

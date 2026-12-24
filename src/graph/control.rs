@@ -20,6 +20,16 @@ impl Slot {
             _ => None,
         }
     }
+    pub fn to_device(&self, device: &Device) -> Slot {
+        match self {
+            Slot::Empty => Slot::Empty,
+            Slot::Sequence(v) => Slot::Sequence(v.iter().map(|s| s.to_device(device)).collect()),
+            Slot::Tensor(v) => Slot::Tensor(Val {
+                t: v.t.detach().to_device(device),
+                ints: v.ints.clone(),
+            }),
+        }
+    }
 }
 
 pub(crate) type Slots = [Option<Slot>];

@@ -10,6 +10,8 @@
 //! let y = session.run(&[x])?;
 //! # Ok::<(), forja::Error>(())
 //! ```
+//!
+//! [`Session::split`] runs one on several devices, when it does not fit in the fast one.
 
 pub(crate) mod capture;
 mod control;
@@ -21,11 +23,13 @@ mod optimize;
 mod proto;
 mod run;
 mod session;
+mod split;
 pub(crate) mod tflite;
 
 pub use integer::QuantConst;
 pub use optimize::Report;
-pub use session::{Item, Session};
+pub use session::{Item, Part, Session};
+pub use split::{GraphBlock, Times};
 
 #[cfg(feature = "npu")]
 pub(crate) use ops::slice_ranges;
