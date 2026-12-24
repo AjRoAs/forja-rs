@@ -146,6 +146,8 @@ pub struct Info {
 struct Origin {
     file: usize,
     layer: Option<Checkpoint>,
+    /// The norms and the directions that [`Weights::weight_norm`] joins, by their names in the files.
+    norm: Option<[String; 2]>,
 }
 
 /// The weights of a model: safetensors, GGUF, PyTorch (`.pt`, `.pth`, `.bin`) or Burn (`.bpk`), in
@@ -258,12 +260,26 @@ impl Weights {
                 .match_indices('.')
                 .any(|(i, _)| layers.contains_key(&name[..i]) && is_piece(&name[i + 1..]));
             if !inside {
-                origins.insert(name.clone(), Origin { file, layer: None });
+                origins.insert(
+                    name.clone(),
+                    Origin {
+                        file,
+                        layer: None,
+                        norm: None,
+                    },
+                );
             }
         }
         for (prefix, (checkpoint, file)) in layers {
             let layer = Some(checkpoint);
-            origins.insert(format!("{prefix}.weight"), Origin { file, layer });
+            origins.insert(
+                format!("{prefix}.weight"),
+                Origin {
+                    file,
+                    layer,
+                    norm: None,
+                },
+            );
         }
         let names = origins.keys().map(|n| (n.clone(), n.clone())).collect();
         Ok(Weights {
@@ -324,6 +340,73 @@ impl Weights {
         Ok(self)
     }
 
+    /// Joins the weights that PyTorch keeps in two halves under weight normalization, `weight_g` and
+    /// `weight_v` (or `parametrizations.weight.original0` and `original1`), into the `weight` that
+    /// the layer multiplies by: each row of the second scaled to the norm in the first, in `F32`.
+    /// Networks of audio are often published like this. [`Weights::remap`] sees the joined names.
+    pub fn weight_norm(mut self) -> Result<Weights> {
+        const HALVES: [[&str; 2]; 2] = [
+            ["weight_g", "weight_v"],
+            [
+                "parametrizations.weight.original0",
+                "parametrizations.weight.original1",
+            ],
+        ];
+        let names: Vec<String> = self.origins.keys().cloned().collect();
+        for [norms, rows] in HALVES {
+            for g in names.iter().filter(|n| n.ends_with(&format!(".{norms}"))) {
+                let layer = &g[..g.len() - norms.len()];
+                let (v, joined) = (format!("{layer}{rows}"), format!("{layer}weight"));
+                let Some(origin) = self.origins.get(&v).cloned() else {
+                    continue;
+                };
+                if self.origins.contains_key(&joined) {
+                    return Err(bad(format!("{joined} is also there as {g} and {v}")));
+                }
+                self.origins.remove(g);
+                self.origins.remove(&v);
+                let norm = Some([g.clone(), v]);
+                self.origins.insert(joined, Origin { norm, ..origin });
+            }
+        }
+        (self.names, _) = self.remap.plan(self.origins.keys().cloned().collect())?;
+        Ok(self)
+    }
+
+    /// Reads the halves of [`Weights::weight_norm`] and joins them.
+    fn join_norm(&self, [g, v]: &[String; 2]) -> Result<Tensor> {
+        let read = |name: &str| {
+            let file = self.files.iter().find(|f| f.shape(name).is_some());
+            file.expect("listed when opened")
+                .tensor(name, &Device::cpu())
+        };
+        let (norms, t) = (read(g)?, read(v)?);
+        let rows = t.shape().first().copied().unwrap_or(0);
+        if norms.len() != rows || norms.shape().first() != Some(&rows) {
+            let (a, b) = (norms.shape(), t.shape());
+            return Err(bad(format!(
+                "{g} {a:?} is not a norm for each row of {v} {b:?}"
+            )));
+        }
+        let mut values = t.to_vec();
+        let row = (values.len() / rows.max(1)).max(1);
+        for (row, g) in values.chunks_exact_mut(row).zip(norms.to_vec()) {
+            let norm = row
+                .iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>()
+                .sqrt();
+            // A row of zeros has no direction to scale: PyTorch gives NaN.
+            let k = if norm == 0.0 {
+                0.0
+            } else {
+                (f64::from(g) / norm) as f32
+            };
+            row.iter_mut().for_each(|x| *x *= k);
+        }
+        Ok(Tensor::from_vec(values, t.shape(), &Device::cpu()))
+    }
+
     /// Tells how the layers with `qweight` are stored, when no `config.json` is at hand.
     pub fn checkpoint(mut self, checkpoint: Checkpoint) -> Weights {
         for origin in self.origins.values_mut() {
@@ -376,6 +459,11 @@ impl Weights {
         let old = self.names.get(name)?;
         let origin = &self.origins[old];
         let (shape, stored) = match origin.layer {
+            None if origin.norm.is_some() => {
+                let [_, v] = origin.norm.as_ref()?;
+                let shape = self.files.iter().find_map(|f| f.shape(v))?;
+                (shape.to_vec(), Some(Storage::Plain(DType::F32)))
+            }
             None => {
                 let f = &self.files[origin.file];
                 (f.shape(old)?.to_vec(), f.dtype(old).map(Storage::Plain))
@@ -444,9 +532,10 @@ impl Weights {
             .ok_or_else(|| bad(format!("no tensor {name}")))?;
         let origin = &self.origins[old];
         let cpu = Device::cpu();
-        let w = match origin.layer {
-            None => Weight::Tensor(self.files[origin.file].tensor(old, &cpu)?),
-            Some(checkpoint) => {
+        let w = match (origin.layer, &origin.norm) {
+            (None, Some(halves)) => Weight::Tensor(self.join_norm(halves)?),
+            (None, None) => Weight::Tensor(self.files[origin.file].tensor(old, &cpu)?),
+            (Some(checkpoint), _) => {
                 let layer = QuantLinear::load(&self.pieces(old)?, prefix(old), checkpoint, &cpu)?;
                 Weight::Blocks(layer.weight)
             }

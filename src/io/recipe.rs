@@ -93,9 +93,9 @@ impl Storage {
         match self {
             Storage::Plain(d) if d.is_float() || d.is_small_float() || d.is_quantized() => Ok(()),
             Storage::Plain(d) => Err(bad(format!("{d:?} holds integers, not weights"))),
-            Storage::Blocks(BlockFormat::Grouped { .. }) => {
-                Err(bad("GPTQ and AWQ need a calibration: see forja::calibrate".into()))
-            }
+            Storage::Blocks(BlockFormat::Grouped { .. }) => Err(bad(
+                "GPTQ and AWQ need a calibration: see forja::calibrate".into(),
+            )),
             Storage::Blocks(_) => Ok(()),
         }
     }
@@ -219,6 +219,12 @@ impl Recipe {
             Regex::new(pattern).map_err(|e| bad(format!("bad pattern {pattern:?}: {e}")))?;
         self.rules.push((regex, to));
         Ok(self)
+    }
+
+    /// What [`Recipe::quantize`] was given. A program whose matrices do not look like those of
+    /// linear layers, such as the kernels of a convolution, can make rules for them with it.
+    pub fn matrices(&self) -> Option<Storage> {
+        self.matrices
     }
 
     /// Whether it keeps every weight as the file has it.

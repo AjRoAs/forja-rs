@@ -663,3 +663,68 @@ fn options_of_a_command_line() {
         assert!(why(parse(line)).contains(part), "{line}");
     }
 }
+
+/// The expected values are the definition worked out by hand: rows of norm 5 and 13 scaled to 10
+/// and 1.
+#[test]
+fn weight_normalization_is_joined() {
+    let cpu = Device::cpu();
+    let dir = Dir::new("norm");
+    let g = Tensor::from_vec(vec![10.0, 1.0], &[2, 1, 1], &cpu);
+    let v = Tensor::from_vec(vec![3.0, 4.0, 5.0, -12.0], &[2, 1, 2], &cpu);
+    let bias = Tensor::from_vec(vec![1.0, 2.0], &[2], &cpu);
+    let old = ["weight_g", "weight_v"];
+    let new = [
+        "parametrizations.weight.original0",
+        "parametrizations.weight.original1",
+    ];
+    for [a, b] in [old, new] {
+        let file = dir.at("model.safetensors");
+        let tensors: Tensors = [
+            (format!("up.0.{a}"), g.clone()),
+            (format!("up.0.{b}"), v.to_dtype(DType::F16)),
+            ("up.0.bias".into(), bias.clone()),
+            // Half of a pair stays as it is.
+            (format!("alone.{b}"), v.clone()),
+        ]
+        .into();
+        io::save(&file, &tensors).unwrap();
+        // Before or after the names change.
+        let remap = || Remap::new().rename("^up", "conv").unwrap();
+        let open = || Weights::open(&file).unwrap();
+        let first = open().weight_norm().unwrap().remap(remap()).unwrap();
+        let last = open().remap(remap()).unwrap().weight_norm().unwrap();
+        for w in [first, last] {
+            let names: Vec<&str> = w.names().collect();
+            assert_eq!(
+                names,
+                [&format!("alone.{b}"), "conv.0.bias", "conv.0.weight"]
+            );
+            let info = w.info("conv.0.weight").unwrap();
+            assert_eq!(
+                (&info.shape[..], info.stored),
+                (&[2, 1, 2][..], Some(DType::F32.into()))
+            );
+            let got = w.tensor("conv.0.weight").unwrap();
+            assert_eq!((got.shape(), got.dtype()), (&[2, 1, 2][..], DType::F32));
+            for (got, want) in got
+                .to_vec()
+                .iter()
+                .zip([6.0, 8.0, 5.0 / 13.0, -12.0 / 13.0])
+            {
+                assert!((got - want).abs() < 1e-6, "{got} {want}");
+            }
+            let w = w.recipe(Recipe::new().float(DType::F16).unwrap());
+            assert_eq!(w.tensor("conv.0.weight").unwrap().dtype(), DType::F16);
+        }
+        // Norms along another axis, and a weight that is there twice.
+        let mut other = tensors.clone();
+        other.insert(format!("up.0.{a}"), Tensor::ones(&[1, 1, 2], &cpu));
+        io::save(&file, &other).unwrap();
+        assert!(why(open().weight_norm().unwrap().tensor("up.0.weight")).contains("each row"));
+        let mut other = tensors;
+        other.insert("up.0.weight".into(), v.clone());
+        io::save(&file, &other).unwrap();
+        assert!(why(open().weight_norm()).contains("also there"));
+    }
+}

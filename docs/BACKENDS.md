@@ -525,6 +525,8 @@ w.save("modelo.gguf")?;
 - **`weight` o `tensor`:** los formatos en bloques (MX, NVFP4, `NF4`, `FP4`, GPTQ, AWQ) solo multiplican, así que `Weights::tensor` los abre y `Weights::weight` los deja como están.
 - **Guardar:** `.gguf` admite los tipos de GGUF; `.safetensors`, los no cuantizados y los bloques que tienen nombre en Hugging Face; `.bpk`, los de Burn. Si el formato no admite un tipo da error antes de escribir. Guardar reúne todos los tensores en memoria.
 - **Cuantizar** corre en la CPU. `Weights::imatrix` o `--imatrix ARCHIVO` dan la [matriz de importancia](#matriz-de-importancia); un peso que no esté en ella se cuantiza sin importancias, o da error en los formatos que la exigen.
+- **Normalización de pesos** (`weight_norm` de PyTorch, habitual en redes de audio): `Weights::weight_norm` une `weight_g` y `weight_v`, o `parametrizations.weight.original0` y `original1`, en `weight`. Solo por filas (`dim=0`).
+- **Convoluciones y `--quant`:** la receta solo cuantiza matrices. Un programa que quiera cuantizar también sus núcleos los pone con los canales al final (`Remap::map`) y añade una regla con `Recipe::matrices`, como hace speak-rs.
 - **GGUF recientes:** `llama-quantize` b13548 escribe cuatro ejes en todos los tensores, con unos de relleno. Al leer se quitan si todos tienen cuatro y alguno es un vector.
 
 ## Archivos generados
