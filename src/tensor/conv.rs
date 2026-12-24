@@ -464,8 +464,26 @@ impl Tensor {
         let ([_, h, w], [k0, kh, kw]) = (c.size, c.kernel);
         let x = self.pad(&[(0, 0), (0, 0), c.padding[0], (0, 0), (0, 0)]);
         let deep = x.shape()[2];
-        let windows = x.reshape(&[c.n, c.c, deep, h * w]).windows_nd(&[k0, h * w], &[c.stride[0], 1], &[c.dilation[0], 1]);
-        let l0 = windows.shape()[1];
+        // Every slice with those that its taps reach: `[n, l0, c, k0, h, w]`.
+        let fold = Fold {
+            n: c.n,
+            c: c.c,
+            size: [deep, h, w],
+            kernel: [k0, 1, 1],
+            stride: [c.stride[0], 1, 1],
+            dilation: [c.dilation[0], 1, 1],
+        };
+        let span = c.dilation[0] * (k0 - 1) + 1;
+        assert!(c.stride[0] > 0 && span <= deep, "kernel of {k0} slices on {deep}");
+        let l0 = fold.windows()[0];
+        let area = h * w;
+        let view = View {
+            offset: 0,
+            sizes: vec![c.n, l0, c.c, k0, h, w],
+            strides: vec![c.c * deep * area, c.stride[0] * area, deep * area, c.dilation[0] * area, w, 1],
+        };
+        // Back, only the taps of the depth land on each pixel.
+        let windows = x.gather(view, move |x, g| g.permute(&[0, 1, 4, 5, 2, 3]).fold_buffer(fold, x.shape()));
         let o = ConvOptions::default().stride(&c.stride[1..]).dilation(&c.dilation[1..]).groups(c.groups);
         let o = ConvOptions { padding: c.padding[1..].to_vec(), ..o };
         let weight = weight.reshape(&[c.out, c.c / c.groups * k0, kh, kw]);

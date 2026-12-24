@@ -373,7 +373,7 @@ fn sorting_agrees_with_the_cpu() {
 fn grouped_and_dilated_convolutions_agree_with_the_cpu() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(20);
-    let cases: [(&[usize], &[usize], usize, ConvOptions); 8] = [
+    let cases: [(&[usize], &[usize], usize, ConvOptions); 10] = [
         (&[2, 12, 70], &[20, 3, 9], 4, ConvOptions::default().padding(&[4])),
         (&[3, 6, 90], &[8, 6, 3], 1, ConvOptions::default().padding(&[3]).dilation(&[3])),
         (&[2, 6, 31, 28], &[9, 2, 3, 4], 3, ConvOptions::default().stride(&[2, 1]).padding(&[1, 2])),
@@ -383,6 +383,9 @@ fn grouped_and_dilated_convolutions_agree_with_the_cpu() {
         (&[2, 4, 40], &[6, 2, 5], 2, ConvOptions::default().stride(&[3])),
         (&[2, 4, 40], &[6, 4, 3], 1, ConvOptions::default().stride(&[2]).dilation(&[3])),
         (&[1, 4, 7, 8, 9], &[6, 2, 2, 3, 2], 2, ConvOptions::default().stride(&[1, 2, 1])),
+        // Slices apart, and more of them than a kernel reaches at the end.
+        (&[2, 6, 12, 9, 8], &[6, 3, 2, 3, 3], 2, ConvOptions::default().stride(&[2, 1, 1]).dilation(&[3, 1, 1])),
+        (&[2, 5, 6, 9, 8], &[4, 5, 3, 1, 2], 1, ConvOptions::default().stride(&[2, 1, 2]).padding(&[2, 0, 1])),
     ];
     for (xs, ws, groups, o) in cases {
         let (x, w) = (Tensor::randn(xs, &mut rng, &cpu), Tensor::randn(ws, &mut rng, &cpu));
