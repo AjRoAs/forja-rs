@@ -113,7 +113,7 @@ pub(super) fn scatter(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     let blocks: Vec<&mut [f32]> = out.chunks_mut(n * inner).collect();
     let shared: Vec<_> = blocks
         .into_iter()
-        .map(|b| std::sync::Mutex::new(b))
+        .map(std::sync::Mutex::new)
         .collect();
     (0..shared.len() * runs).into_par_iter().for_each(|task| {
         let (o, run) = (task / runs, task % runs);
