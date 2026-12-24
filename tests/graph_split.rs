@@ -1,7 +1,7 @@
 //! Graphs cut to run on several devices: the same results wherever the cut goes, and memory for them.
 //! Models and data are those of tests/graph.rs.
 
-use forja::graph::{Const, Data, Graph, Node, Session};
+use forja::graph::{Const, Data, Declared, Graph, Node, Session};
 use forja::placement::Devices;
 use forja::{DType, Device, Error, Rng, Setup, Status, Tensor, attempt};
 use std::collections::BTreeMap;
@@ -257,4 +257,36 @@ fn a_split_that_leaves_blocks_out_is_an_error() {
     let mut args = ["--device", "cpu"].map(String::from).to_vec();
     let setup = Setup::from_args(&mut args).unwrap();
     assert_eq!(setup.session(&g).unwrap().parts()[0].blocks, 0..5);
+}
+
+#[test]
+fn outputs_have_the_type_that_the_file_declares() {
+    let _turn = turn();
+    let (mut g, x) = products();
+    g.declared = vec![Declared {
+        dtype: Some(DType::F16),
+        dims: Vec::new(),
+    }];
+    for (id, _) in devices().into_iter().skip(1) {
+        let s = split(&g, &format!("2@{id}+cpu")).unwrap();
+        let out = s.run(std::slice::from_ref(&x)).unwrap();
+        assert_eq!(out[0].dtype(), DType::F16, "{id}");
+    }
+}
+
+#[test]
+fn a_node_without_memory_is_that_error() {
+    let _turn = turn();
+    let (g, x) = products();
+    for (id, dev) in devices().into_iter().skip(1) {
+        let s = Session::new(&g, &dev).unwrap();
+        let x = [x.to_device(&dev)];
+        if !dev.limit_memory(Some(1)) {
+            continue;
+        }
+        let out = attempt(|| s.run(&x));
+        dev.limit_memory(None);
+        assert!(matches!(out, Ok(Err(Error::OutOfMemory(_)))), "{id}");
+        assert!(s.run(&x).is_ok(), "{id} works again");
+    }
 }

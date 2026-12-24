@@ -688,6 +688,13 @@ mod tests {
         let (time, two) = two.unwrap();
         assert!((time - 0.024).abs() < 1e-9, "{time}");
         assert!(two.blocks == [1, 1, 0, 0] || two.blocks == [0, 0, 1, 1]);
+        // The first block is the slow one in the other: the fast one goes first.
+        let first = [
+            times(&cpu, &[1, 1, 1, 1], None),
+            times(&cpu, &[40, 10, 10, 10], Some(70)),
+        ];
+        let (_, two) = choose(&sizes, &blocks, &[seat(2), seat(100)], &first, &copies);
+        assert_eq!(two.unwrap().1.blocks, [0, 0, 1, 1]);
         // With three, the copy of 1000 bytes costs 101 ms.
         let (_, two) = choose(&sizes, &blocks, &[seat(3), seat(100)], &t, &copies);
         assert!((two.unwrap().0 - 0.114).abs() < 1e-9);

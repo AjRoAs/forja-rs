@@ -946,6 +946,22 @@ mod tests {
     }
 
     #[test]
+    fn shared_weights_count_from_both_ends() {
+        let mut s = sizes(0, 4, 0, 0);
+        // Of blocks 0 and 1.
+        s.shared = vec![Shared {
+            size: Size { host: 20, gpu: 20 },
+            parts: vec![1, 2],
+        }];
+        let of = |run| s.of_blocks(run, true);
+        assert_eq!([of(0..1), of(1..2), of(0..2), of(2..4)], [30, 30, 40, 20]);
+        // Block 0 is slow away from the fast one, where it takes 30 of the 35 bytes.
+        let time = |t: &Seating| if t.blocks[0] == 0 { 1.0 } else { 9.0 };
+        let (_, split) = rank(&s, &[gpu(40), cpu(1000)], &[0, 1], true, time);
+        assert_eq!(split.unwrap().1.blocks, [0, 1, 1, 1]);
+    }
+
+    #[test]
     fn blocks_that_differ_can_go_first_on_the_fast_device() {
         // As a convolutional network: work at the start, weights at the end.
         let size = |n| Size { host: n, gpu: n };
