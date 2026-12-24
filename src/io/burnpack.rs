@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// `BURN` as a little-endian number.
-const MAGIC: u32 = 0x4255_524E;
+pub(super) const MAGIC: u32 = 0x4255_524E;
 const VERSION: u16 = 1;
 const HEADER: u64 = 10;
 const ALIGNMENT: u64 = 256;

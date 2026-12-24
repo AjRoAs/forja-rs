@@ -7,6 +7,8 @@ use crate::{DType, Device, Rng, quant};
 mod activation;
 #[path = "tensor/boxes.rs"]
 mod boxes;
+#[path = "tensor/autocast.rs"]
+pub mod autocast;
 #[path = "tensor/conv.rs"]
 mod conv;
 #[path = "tensor/create.rs"]
@@ -1299,6 +1301,9 @@ impl Tensor {
 
     /// `op(self) op(rhs)` with equal batch axes, where `op` optionally transposes the last two.
     fn mm(&self, rhs: &Tensor, ta: bool, tb: bool) -> Tensor {
+        if let Some(y) = self.mm_half(rhs, ta, tb) {
+            return y;
+        }
         let lane = self.float_lane_with(rhs);
         if self.dtype() != lane || rhs.dtype() != lane {
             let dtype = self.promote(rhs);
@@ -1311,6 +1316,17 @@ impl Tensor {
                 .unwrap_or_else(|| a.mm(&rhs.to_dtype(lane), ta, tb));
             return y.to_dtype(dtype);
         }
+        let (d, shape) = self.product_sizes(rhs, ta, tb);
+        let buf = if lane == DType::F64 {
+            wide::matmul(&self.0.buf, &rhs.0.buf, d)
+        } else {
+            self.device().0.matmul(&self.0.buf, &rhs.0.buf, d)
+        };
+        Tensor::typed_op(buf, shape, lane, &[self, rhs], move |x, _, g| product_grads(x, g, ta, tb))
+    }
+
+    /// The sizes of `op(self) op(rhs)` and the shape of the result.
+    fn product_sizes(&self, rhs: &Tensor, ta: bool, tb: bool) -> (MatMul, Vec<usize>) {
         let r = self.rank();
         let (mut m, mut k) = (self.shape()[r - 2], self.shape()[r - 1]);
         if ta {
@@ -1318,7 +1334,6 @@ impl Tensor {
         }
         let n = rhs.shape()[if tb { r - 2 } else { r - 1 }];
         let batch = &self.shape()[..r - 2];
-        let shape = [batch, &[m, n]].concat();
         let d = MatMul {
             batch: numel(batch),
             m,
@@ -1327,29 +1342,7 @@ impl Tensor {
             ta,
             tb,
         };
-        let buf = if lane == DType::F64 {
-            wide::matmul(&self.0.buf, &rhs.0.buf, d)
-        } else {
-            self.device().0.matmul(&self.0.buf, &rhs.0.buf, d)
-        };
-        Tensor::typed_op(buf, shape, lane, &[self, rhs], move |x, _, g| {
-            let (a, b) = (&x[0], &x[1]);
-            let ga = a.0.requires_grad.then(|| {
-                if ta {
-                    b.mm(g, tb, true)
-                } else {
-                    g.mm(b, false, !tb)
-                }
-            });
-            let gb = b.0.requires_grad.then(|| {
-                if tb {
-                    g.mm(a, true, ta)
-                } else {
-                    a.mm(g, !ta, false)
-                }
-            });
-            vec![ga, gb]
-        })
+        (d, [batch, &[m, n]].concat())
     }
 
     /// Rows `idx` of a `[rows, width]` matrix.
@@ -1377,6 +1370,9 @@ impl Tensor {
     /// 2-D cross-correlation of `[n, c, h, w]` with a `[out, c, kh, kw]` kernel.
     pub fn conv2d(&self, weight: &Tensor, stride: usize, padding: usize) -> Tensor {
         self.same_device(weight);
+        if let Some(y) = self.conv2d_half(weight, stride, padding) {
+            return y;
+        }
         if let Some((x, weight, dtype)) = self.float_pair(weight) {
             return x.conv2d(&weight, stride, padding).to_dtype(dtype);
         }
@@ -1579,6 +1575,20 @@ impl Tensor {
             .square()
             .mean()
     }
+}
+
+/// Gradients of the operands of [`Tensor::mm`], in their types.
+fn product_grads(x: &[Tensor], g: &Tensor, ta: bool, tb: bool) -> Vec<Option<Tensor>> {
+    let (a, b) = (&x[0], &x[1]);
+    let ga = a.0.requires_grad.then(|| {
+        let ga = if ta { b.mm(g, tb, true) } else { g.mm(b, false, !tb) };
+        ga.to_dtype(a.dtype())
+    });
+    let gb = b.0.requires_grad.then(|| {
+        let gb = if tb { g.mm(a, true, ta) } else { a.mm(g, !ta, false) };
+        gb.to_dtype(b.dtype())
+    });
+    vec![ga, gb]
 }
 
 fn argmax_rows<T: PartialOrd>(values: &[T], n: usize) -> Vec<usize> {

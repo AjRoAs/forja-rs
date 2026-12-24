@@ -10,6 +10,7 @@ use crate::backend::dynlib::{self, api};
 use libloading::Library;
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 const PTX: &str = include_str!("../../../assets/cuda/kernels.ptx");
 const GROUP: usize = 256;
@@ -24,6 +25,9 @@ struct Functions {
     alloc: unsafe extern "system" fn(*mut u64, usize) -> Status,
     free: unsafe extern "system" fn(u64) -> Status,
     write: unsafe extern "system" fn(u64, *const c_void, usize) -> Status,
+    /// The same write without waiting for the launches before it, which a stream may order. Only
+    /// for CUDA, which promises to have copied ordinary host memory when it returns.
+    write_later: Option<unsafe extern "system" fn(u64, *const c_void, usize, *mut c_void) -> Status>,
     read: unsafe extern "system" fn(*mut c_void, u64, usize) -> Status,
     load: unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> Status,
     function: unsafe extern "system" fn(*mut *mut c_void, *mut c_void, *const c_char) -> Status,
@@ -68,6 +72,8 @@ struct Gpu {
     rtc: Option<Rtc>,
     /// CUDA compute capability as `major * 10 + minor`, 0 on HIP.
     capability: c_int,
+    /// cuBLAS, looked for once.
+    blas: OnceLock<Option<cublas::Blas>>,
 }
 
 // SAFETY: contexts and functions may be used from any thread once made current there.
@@ -102,6 +108,8 @@ fn functions(lib: &'static Library, cuda: bool) -> Result<Functions> {
         alloc: get!("cuMemAlloc_v2", "hipMalloc"),
         free: get!("cuMemFree_v2", "hipFree"),
         write: get!("cuMemcpyHtoD_v2", "hipMemcpyHtoD"),
+        // SAFETY: the signature of cuda.h.
+        write_later: cuda.then(|| unsafe { lib.get(b"cuMemcpyHtoDAsync_v2").ok().map(|f| *f) }).flatten(),
         read: get!("cuMemcpyDtoH_v2", "hipMemcpyDtoH"),
         load: get!("cuModuleLoadData", "hipModuleLoadData"),
         function: get!("cuModuleGetFunction", "hipModuleGetFunction"),
@@ -312,6 +320,7 @@ impl Gpu {
             custom: Mutex::new(Vec::new()),
             rtc,
             capability: major * 10 + minor,
+            blas: OnceLock::new(),
         })))
     }
 
@@ -363,6 +372,12 @@ impl Driver for Gpu {
         custom.push(function);
         Ok(Some(KERNELS.len() + custom.len() - 1))
     }
+    fn blas(&self) -> Option<&cublas::Blas> {
+        if self.api != "CUDA" || self.current.make().is_err() {
+            return None;
+        }
+        self.blas.get_or_init(|| cublas::Blas::open().ok()).as_ref()
+    }
     fn group(&self) -> usize {
         GROUP
     }
@@ -385,7 +400,10 @@ impl Driver for Gpu {
         self.current.make()?;
         // SAFETY: the buffer holds at least `data.len()` bytes.
         check("write", unsafe {
-            (self.f.write)(mem, data.as_ptr().cast(), data.len())
+            match self.f.write_later {
+                Some(write) => write(mem, data.as_ptr().cast(), data.len(), std::ptr::null_mut()),
+                None => (self.f.write)(mem, data.as_ptr().cast(), data.len()),
+            }
         })
     }
     fn read(&self, mem: u64, data: &mut [u8]) -> Result<()> {
@@ -534,6 +552,27 @@ mod tests {
         let text = text.trim_end_matches('\0');
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/blocks.ptx");
         std::fs::write(path, format!("// blocks.rs {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    /// The same for the windows of half-precision convolutions, in half.rs.
+    #[test]
+    #[ignore = "writes assets/cuda/half.ptx; needs NVRTC"]
+    fn build_half_ptx() {
+        let source = half::source();
+        let ptx = nvrtc()
+            .unwrap()
+            .compile_source(&source, &["--gpu-architecture=compute_50"])
+            .unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/half.ptx");
+        std::fs::write(path, format!("// half.rs {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_half_ptx_is_current() {
+        let want = format!("// half.rs {:016x}", hash(&half::source()));
+        assert!(half::embedded_ptx().starts_with(&want), "run build_half_ptx");
     }
 
     #[test]

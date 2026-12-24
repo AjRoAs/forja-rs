@@ -17,6 +17,7 @@ pub mod optim;
 pub mod parallel;
 mod quant;
 mod rng;
+mod setup;
 mod tensor;
 
 pub use backend::cpu::set_cpu_cache;
@@ -24,6 +25,8 @@ pub use blocks::{BlockFormat, BlockWeight};
 pub use device::{Device, DeviceInfo, DeviceKind, DeviceMemory, Status};
 pub use dtype::DType;
 pub use rng::Rng;
+pub use setup::Setup;
+pub use tensor::autocast::autocast;
 pub use tensor::{custom, loss};
 pub use tensor::{
     ConvOptions, Coordinates, Grads, GridMode, GridPadding, Interpolation, Nearest, Nms, Operand, PadMode,

@@ -3,7 +3,9 @@
 //! The three share one kernel source and this file; a [`Driver`] only allocates, copies and
 //! launches. Drivers run commands in submission order, so released buffers can be reused at once.
 
+mod cublas;
 mod cuda_hip;
+mod half;
 mod opencl;
 
 pub use cuda_hip::{cuda, cuda_devices, hip, hip_devices};
@@ -102,7 +104,7 @@ const GROUP_ROWS: usize = 49;
 const IOTA: usize = 50;
 const LAST_WRITER: usize = 51;
 const MERGE: usize = 52;
-/// Idle bytes kept for reuse.
+/// Idle bytes kept for reuse, at least: as many as were ever in use at once are kept too.
 const POOL_BYTES: usize = 512 << 20;
 /// Groups a product should have at least; fewer leave much of a large GPU idle.
 const MIN_GROUPS: usize = 64;
@@ -252,6 +254,10 @@ pub trait Driver: Send + Sync {
     /// Compiles or loads a kernel from outside forja and returns the number to launch it by, or
     /// `None` without a form this API runs.
     fn load(&self, k: &Kernel) -> Result<Option<usize>>;
+    /// The library for products in half precision, if the machine has one.
+    fn blas(&self) -> Option<&cublas::Blas> {
+        None
+    }
 }
 
 /// A custom kernel with the macros of `kernels.c` before it.
@@ -261,10 +267,46 @@ fn custom_source(c: &str) -> String {
     format!("{}\n{c}\n", &source[..end])
 }
 
+/// Buffers nobody uses, for the next ones of their size. Freeing one waits for the GPU, so doing it
+/// all the time costs more than the work itself.
+#[derive(Default)]
+struct Pool {
+    idle: HashMap<usize, Vec<u64>>,
+    idle_bytes: usize,
+    used_bytes: usize,
+    /// The largest `used_bytes` so far.
+    peak_bytes: usize,
+}
+
+impl Pool {
+    fn take(&mut self, size: usize) -> Option<u64> {
+        let mem = self.idle.get_mut(&size)?.pop()?;
+        self.idle_bytes -= size;
+        Some(mem)
+    }
+    fn used(&mut self, size: usize) {
+        self.used_bytes += size;
+        self.peak_bytes = self.peak_bytes.max(self.used_bytes);
+    }
+    /// Keeps a buffer. Returns those to free: when there are too many, all the others, since most
+    /// are of sizes that are not asked for any more.
+    fn keep(&mut self, size: usize, mem: u64) -> Vec<u64> {
+        self.used_bytes -= size;
+        let full = self.idle_bytes + size > self.peak_bytes.max(POOL_BYTES);
+        let old = if full { self.clear() } else { Vec::new() };
+        self.idle_bytes += size;
+        self.idle.entry(size).or_default().push(mem);
+        old
+    }
+    fn clear(&mut self) -> Vec<u64> {
+        self.idle_bytes = 0;
+        self.idle.drain().flat_map(|(_, mems)| mems).collect()
+    }
+}
+
 struct Memory {
     driver: Box<dyn Driver>,
-    /// Idle buffers by size, and their total size.
-    pool: Mutex<(HashMap<usize, Vec<u64>>, usize)>,
+    pool: Mutex<Pool>,
     /// Custom kernels loaded so far by name, `None` for those this API cannot run.
     custom: Mutex<HashMap<String, Option<usize>>>,
 }
@@ -277,13 +319,8 @@ struct NativeBuf {
 
 impl Drop for NativeBuf {
     fn drop(&mut self) {
-        let mut pool = self.owner.pool.lock().unwrap();
-        if pool.1 + self.size <= POOL_BYTES {
-            pool.1 += self.size;
-            pool.0.entry(self.size).or_default().push(self.mem);
-        } else {
-            self.owner.driver.free(self.mem);
-        }
+        let old = self.owner.pool.lock().unwrap().keep(self.size, self.mem);
+        old.into_iter().for_each(|m| self.owner.driver.free(m));
     }
 }
 
@@ -336,21 +373,18 @@ impl Native {
         // The pool is unlocked before a failure panics: unwinding returns other buffers to it.
         let mem = {
             let mut pool = self.0.pool.lock().unwrap();
-            match pool.0.get_mut(&size).and_then(Vec::pop) {
-                Some(mem) => {
-                    pool.1 -= size;
-                    Ok(mem)
-                }
+            let mem = match pool.take(size) {
+                Some(mem) => Ok(mem),
                 None => self.0.driver.alloc(size).or_else(|_| {
                     // Give idle buffers back before giving up.
-                    pool.0
-                        .drain()
-                        .flat_map(|(_, v)| v)
-                        .for_each(|m| self.0.driver.free(m));
-                    pool.1 = 0;
+                    pool.clear().into_iter().for_each(|m| self.0.driver.free(m));
                     self.0.driver.alloc(size)
                 }),
+            };
+            if mem.is_ok() {
+                pool.used(size);
             }
+            mem
         };
         NativeBuf {
             mem: self.check(&format!("allocating {size} bytes"), mem),
@@ -448,6 +482,24 @@ impl Native {
                 self.0.driver.launch(kernel, mems, &p, groups),
             );
         }
+    }
+
+    /// The number to launch a kernel from outside `kernels.c` by, loaded the first time.
+    fn kernel(&self, k: &Kernel) -> Option<usize> {
+        let mut loaded = self.0.custom.lock().unwrap();
+        if let Some(&i) = loaded.get(&k.name) {
+            return i;
+        }
+        let i = self.check(&format!("kernel {}", k.name), self.0.driver.load(k));
+        loaded.insert(k.name.clone(), i);
+        i
+    }
+
+    /// The softmax of attention scores, scaled and masked, in place.
+    fn softmax_scores(&self, scores: &Buf, a: &Attention) {
+        let mut p = params([a.tk, a.tq, a.visible(0), a.causal as usize]);
+        p[4] = a.scale.to_bits();
+        self.launch(SOFTMAX_SCORES, &[raw(scores)], p, a.batch * a.heads * a.tq);
     }
 
     /// Runs one work item per output element. `p[0]` is the item count.
@@ -655,6 +707,16 @@ impl Backend for Native {
         )
     }
 
+    fn half_products(&self, _ty: DType) -> bool {
+        self.0.driver.blas().is_some()
+    }
+    fn matmul_half(&self, a: &Buf, b: &Buf, ty: DType, d: MatMul) -> Option<Buf> {
+        self.half_matmul(a, b, ty, d)
+    }
+    fn conv2d_half(&self, x: &Buf, weight: &Buf, ty: DType, c: Conv) -> Option<Buf> {
+        self.half_conv2d(x, weight, ty, c)
+    }
+
     fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {
         if widen_packed(ty, m, n * k, self.0.driver.slow_memory()) {
             return None;
@@ -717,17 +779,7 @@ impl Backend for Native {
     }
 
     fn custom(&self, k: &Kernel, inputs: &[&Buf], values: &[u32], out_words: usize) -> Option<Buf> {
-        let index = {
-            let mut loaded = self.0.custom.lock().unwrap();
-            match loaded.get(&k.name) {
-                Some(&i) => i,
-                None => {
-                    let i = self.check(&format!("kernel {}", k.name), self.0.driver.load(k));
-                    loaded.insert(k.name.clone(), i);
-                    i
-                }
-            }
-        }?;
+        let index = self.kernel(k)?;
         assert!(values.len() < 48, "kernel {} has more than 47 parameters", k.name);
         let mut p = params([out_words]);
         p[1..=values.len()].copy_from_slice(values);
@@ -806,6 +858,11 @@ impl Backend for Native {
             self.launch(kernel, &[out.mem, raw(q), raw(k), raw(v)], p, lines);
             return Some(Arc::new(out));
         }
+        if let Some(ty) = a.half
+            && let Some(y) = self.half_attention(q, k, v, a, ty)
+        {
+            return Some(y);
+        }
         let (k, v) = if a.dtype == DType::F16 {
             let wide = |b: &Buf| self.cast(b, DType::F16, DType::F32, batch * kv_heads * room * d);
             (wide(k), wide(v))
@@ -818,9 +875,7 @@ impl Backend for Native {
         let rows = Grid { offset: 0, rows: vec![(tk, d)], cols: vec![(d, 1)] };
         let kept = |g: &Grid| Operand::new(g, room * d).unwrap();
         let scores = self.product([(raw(q), dense(m, d)), (raw(&k), kept(&rows))], dense(m, tk), [all, m, d, tk]);
-        let mut p = params([tk, tq, a.visible(0), a.causal as usize]);
-        p[4] = a.scale.to_bits();
-        self.launch(SOFTMAX_SCORES, &[raw(&scores)], p, all * m);
+        self.softmax_scores(&scores, a);
         let values = kept(&rows.transposed());
         Some(self.product([(raw(&scores), dense(m, tk)), (raw(&v), values)], dense(m, d), [all, m, tk, d]))
     }
@@ -854,5 +909,30 @@ impl Backend for Native {
         let len = c.n * c.out * plane;
         let kernel = Grid::dense(c.out, k).transposed();
         Some(self.grid_product(&x, &windows, weight, &kernel, &out, len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pool_keeps_what_was_in_use() {
+        let mut pool = Pool::default();
+        // Four buffers of a third of the least it keeps, in use at once: all of them are kept.
+        let size = POOL_BYTES / 3;
+        (0..4).for_each(|_| pool.used(size));
+        for mem in 0..4 {
+            assert!(pool.keep(size, mem).is_empty());
+        }
+        assert_eq!(pool.take(size), Some(3));
+        pool.used(size);
+        assert_eq!(pool.take(1), None);
+        assert!(pool.keep(size, 3).is_empty());
+        // A new size does not fit: the old ones go, not the one that comes back.
+        pool.used(4 * size);
+        assert_eq!(pool.keep(4 * size, 9), [0, 1, 2, 3]);
+        assert_eq!((pool.take(size), pool.take(4 * size)), (None, Some(9)));
+        assert_eq!((pool.idle_bytes, pool.used_bytes), (0, 0));
     }
 }

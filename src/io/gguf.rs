@@ -4,11 +4,12 @@
 //! stored as `[input, output]` in GGUF is a `[output, input]` tensor, the layout of
 //! [`Tensor::matmul_t`] and [`crate::nn::Linear`].
 
+use super::pytorch::{Source, position, stream};
 use crate::{DType, Device, Error, Result, Tensor};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufWriter, Read, Seek, Write};
+use std::path::Path;
 
 const MAGIC: &[u8; 4] = b"GGUF";
 const ALIGNMENT: u64 = 32;
@@ -221,13 +222,18 @@ fn bad(m: impl std::fmt::Display) -> Error {
 
 /// An open GGUF file. Tensors are read when asked for, so a large model costs only the
 /// metadata until then.
-#[derive(Debug)]
 pub struct Gguf {
     pub version: u32,
     pub metadata: BTreeMap<String, Value>,
     pub tensors: BTreeMap<String, TensorInfo>,
-    path: PathBuf,
+    source: Source,
     data_start: u64,
+}
+
+impl std::fmt::Debug for Gguf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Gguf({} keys, {} tensors)", self.metadata.len(), self.tensors.len())
+    }
 }
 
 struct Reader<R> {
@@ -291,13 +297,24 @@ impl<R: Read> Reader<R> {
 impl Gguf {
     /// Reads the metadata and the list of tensors. Versions 2 and 3 are supported.
     pub fn open(path: impl AsRef<Path>) -> Result<Gguf> {
-        let path = path.as_ref().to_path_buf();
-        let file = File::open(&path)?;
+        let path = path.as_ref();
+        Gguf::new(Source::open(path)?).map_err(|e| match e {
+            Error::Format(why) => Error::Format(format!("{why} ({})", path.display())),
+            other => other,
+        })
+    }
+
+    /// [`Gguf::open`] from the contents of a file.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Gguf> {
+        Gguf::new(Source::Bytes(bytes))
+    }
+
+    fn new(source: Source) -> Result<Gguf> {
         let mut r = Reader {
-            r: BufReader::new(file),
+            r: stream(&source, 0, source.len()),
         };
         if &r.bytes::<4>()? != MAGIC {
-            return Err(bad(format!("{} is not a GGUF file", path.display())));
+            return Err(bad("not a GGUF file"));
         }
         let version = r.u32()?;
         if !(2..=3).contains(&version) {
@@ -337,12 +354,12 @@ impl Gguf {
         if align == 0 {
             return Err(bad("alignment 0"));
         }
-        let header = r.r.stream_position()?;
+        let header = position(&r.r);
         Ok(Gguf {
             version,
             metadata,
             tensors,
-            path,
+            source,
             data_start: header.div_ceil(align) * align,
         })
     }
@@ -370,10 +387,13 @@ impl Gguf {
                 info.shape
             )));
         }
-        let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(self.data_start + info.offset))?;
-        let mut raw = vec![0u8; dtype.bytes(info.shape.iter().product())];
-        file.read_exact(&mut raw)?;
+        let len = info.shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+        let len = len.filter(|n| n.checked_mul(8).is_some());
+        let start = self.data_start.checked_add(info.offset);
+        let (Some(len), Some(start)) = (len, start) else {
+            return Err(bad(format!("{name}: bad shape or offset")));
+        };
+        let raw = self.source.read(start, dtype.bytes(len) as u64)?;
         Ok(Tensor::from_bytes(&raw, &info.shape, dtype, device))
     }
 

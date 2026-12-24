@@ -28,6 +28,29 @@ pub enum Checkpoint {
     MxFp6,
 }
 
+impl Checkpoint {
+    /// What the `config.json` of a model says in `quantization_config`. `None` for a method that is
+    /// not one of these.
+    pub(crate) fn from_config(config: &serde_json::Value) -> Option<Checkpoint> {
+        let quant = &config["quantization_config"];
+        let text = |key: &str| quant[key].as_str().unwrap_or_default();
+        Some(match text("quant_method") {
+            "gptq" if text("checkpoint_format") == "gptq_v2" => Checkpoint::GptqV2,
+            "gptq" => Checkpoint::Gptq,
+            "awq" => Checkpoint::Awq,
+            "bitsandbytes" if quant["load_in_4bit"] == true => Checkpoint::BitsAndBytes,
+            "modelopt" if text("quant_algo") == "NVFP4" => Checkpoint::NvFp4,
+            "compressed-tensors" => match text("format") {
+                "nvfp4-pack-quantized" => Checkpoint::NvFp4,
+                "mxfp8-quantized" => Checkpoint::MxFp8,
+                "mxfp6-pack-quantized" => Checkpoint::MxFp6,
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+}
+
 /// A linear layer with a [`BlockWeight`]. The weight does not train, but gradients cross it.
 #[derive(Clone)]
 pub struct QuantLinear {

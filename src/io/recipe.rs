@@ -1,0 +1,355 @@
+//! How weights are stored in memory: [`Storage`], [`Recipe`] and [`Weight`].
+
+use crate::{BlockFormat, BlockWeight, DType, Device, Error, Result, Tensor};
+use regex_lite::Regex;
+use std::fmt;
+use std::str::FromStr;
+
+/// Every form a weight can be stored in: a [`DType`], quantized or not, or a [`BlockFormat`].
+///
+/// As text, their names in lowercase, with or without underscores: `f16`, `q4_k`, `iq4_xs`,
+/// `mxfp4`, `mxfp8`, `mxfp8_e5m2`, `mxfp6`, `mxfp6_e3m2`, `mxint8`, `nvfp4`, `nf4`, `fp4`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Storage {
+    Plain(DType),
+    Blocks(BlockFormat),
+}
+
+const BLOCKS: [(&str, BlockFormat); 8] = [
+    ("mxfp8", BlockFormat::MXFP8_E4M3),
+    ("mxfp8_e5m2", BlockFormat::MXFP8_E5M2),
+    ("mxfp6", BlockFormat::MXFP6_E2M3),
+    ("mxfp6_e3m2", BlockFormat::MXFP6_E3M2),
+    ("mxint8", BlockFormat::MXINT8),
+    ("nvfp4", BlockFormat::NVFP4),
+    ("nf4", BlockFormat::NF4),
+    ("fp4", BlockFormat::FP4),
+];
+
+fn bad(why: String) -> Error {
+    Error::Format(why)
+}
+
+impl From<DType> for Storage {
+    fn from(d: DType) -> Storage {
+        Storage::Plain(d)
+    }
+}
+
+impl From<BlockFormat> for Storage {
+    fn from(f: BlockFormat) -> Storage {
+        Storage::Blocks(f)
+    }
+}
+
+impl fmt::Display for Storage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Storage::Plain(d) => {
+                // `Q4K` is `q4_k`, as in llama.cpp.
+                let name = format!("{d:?}").to_lowercase();
+                match name.strip_suffix('k') {
+                    Some(bits) => write!(f, "{bits}_k"),
+                    None => f.write_str(&name),
+                }
+            }
+            Storage::Blocks(BlockFormat::Grouped { bits }) => write!(f, "groups of {bits} bits"),
+            Storage::Blocks(b) => {
+                let name = BLOCKS.iter().find(|(_, format)| format == b);
+                f.write_str(name.map_or("?", |(name, _)| name))
+            }
+        }
+    }
+}
+
+impl FromStr for Storage {
+    type Err = Error;
+    fn from_str(name: &str) -> Result<Storage> {
+        let plain = |s: &str| s.replace(['_', '-'], "").to_lowercase();
+        let wanted = plain(name);
+        let blocks = BLOCKS.iter().find(|(n, _)| plain(n) == wanted);
+        let found = match blocks {
+            Some(&(_, format)) => Some(Storage::Blocks(format)),
+            None => DType::ALL
+                .into_iter()
+                .find(|d| plain(&format!("{d:?}")) == wanted)
+                .map(Storage::Plain),
+        };
+        let found = found.ok_or_else(|| {
+            bad(format!(
+                "unknown storage type {name:?}: use one such as f32, f16, bf16, q8_0, q4_k, iq4_xs, mxfp8, nvfp4 or nf4"
+            ))
+        })?;
+        found.check()?;
+        Ok(found)
+    }
+}
+
+impl Storage {
+    /// Whether weights can be converted to it, and why not.
+    fn check(self) -> Result<()> {
+        match self {
+            Storage::Plain(d) if d.needs_importance() => Err(bad(format!(
+                "{self} needs an importance matrix: see Tensor::quantize"
+            ))),
+            Storage::Plain(d) if d.is_float() || d.is_small_float() || d.is_quantized() => Ok(()),
+            Storage::Plain(d) => Err(bad(format!("{d:?} holds integers, not weights"))),
+            Storage::Blocks(BlockFormat::Grouped { .. }) => {
+                Err(bad("GPTQ and AWQ weights are read, not made".into()))
+            }
+            Storage::Blocks(_) => Ok(()),
+        }
+    }
+
+    fn is_quantized(self) -> bool {
+        !matches!(self, Storage::Plain(d) if !d.is_quantized())
+    }
+
+    /// Whether a tensor of this shape fills the blocks.
+    fn fits(self, shape: &[usize]) -> bool {
+        let row = shape.last().copied().unwrap_or(1);
+        match self {
+            Storage::Plain(d) if d.is_quantized() => {
+                shape.len() > 1 && row.is_multiple_of(d.block().0)
+            }
+            Storage::Plain(_) => true,
+            Storage::Blocks(f) => {
+                let block = match f {
+                    BlockFormat::NF4 | BlockFormat::FP4 => 1,
+                    BlockFormat::NVFP4 => 16,
+                    _ => 32,
+                };
+                shape.len() == 2 && row.is_multiple_of(block)
+            }
+        }
+    }
+}
+
+/// What to convert weights to when they are read. An empty recipe keeps the type of the file.
+///
+/// - [`Recipe::float`] is for every float weight with two or more axes. Vectors (biases, scales of
+///   normalizations) are small and keep their type, unless it is `F32`.
+/// - [`Recipe::quantize`] is for the matrices of linear layers: tensors with two axes and 4096
+///   values or more, whose names end in `weight` and do not mention an embedding or a
+///   normalization.
+/// - [`Recipe::rule`] decides for the tensors whose names match a pattern, before the other two. The
+///   first rule that matches wins.
+///
+/// A tensor that does not fill the blocks of a quantized type is stored as the float type, `F16`
+/// without one; vectors keep theirs. Weights that the file has quantized change only by a rule or
+/// by [`Recipe::quantize`], and integers never change.
+///
+/// ```
+/// use forja::{DType, io::Recipe};
+/// let recipe = Recipe::new()
+///     .float(DType::F16)?
+///     .quantize(DType::Q4K)?
+///     .rule("lm_head", DType::Q8_0)?;
+/// // The same, as a user would write it.
+/// let same = Recipe::parse("q4_k,lm_head=q8_0")?.float(DType::F16)?;
+/// assert_eq!(recipe.to_string(), same.to_string());
+/// # Ok::<(), forja::Error>(())
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct Recipe {
+    float: Option<DType>,
+    matrices: Option<Storage>,
+    rules: Vec<(Regex, Storage)>,
+}
+
+/// Matrices with fewer values are not worth quantizing.
+const SMALL: usize = 4096;
+
+impl Recipe {
+    pub fn new() -> Recipe {
+        Recipe::default()
+    }
+
+    /// `FORMAT`, `PATTERN=FORMAT` or several of them separated by commas: the first form is
+    /// [`Recipe::quantize`] and the second [`Recipe::rule`].
+    pub fn parse(text: &str) -> Result<Recipe> {
+        let mut recipe = Recipe::new();
+        for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            recipe = match part.rsplit_once('=') {
+                Some((pattern, format)) => recipe.rule(pattern, format.parse::<Storage>()?)?,
+                None if recipe.matrices.is_some() => {
+                    return Err(bad(format!("{text:?} has two formats without a pattern")));
+                }
+                None => recipe.quantize(part.parse::<Storage>()?)?,
+            };
+        }
+        Ok(recipe)
+    }
+
+    /// The type of float weights: `F32`, `F16`, `BF16` or `F64`.
+    pub fn float(mut self, dtype: DType) -> Result<Recipe> {
+        if !dtype.is_float() {
+            return Err(bad(format!(
+                "{dtype:?} is not a float type to compute with"
+            )));
+        }
+        self.float = Some(dtype);
+        Ok(self)
+    }
+
+    /// The type of the matrices of linear layers.
+    pub fn quantize(mut self, to: impl Into<Storage>) -> Result<Recipe> {
+        let to = to.into();
+        to.check()?;
+        self.matrices = Some(to);
+        Ok(self)
+    }
+
+    /// The type of the tensors whose names match `pattern`, a regular expression.
+    pub fn rule(mut self, pattern: &str, to: impl Into<Storage>) -> Result<Recipe> {
+        let to = to.into();
+        to.check()?;
+        let regex =
+            Regex::new(pattern).map_err(|e| bad(format!("bad pattern {pattern:?}: {e}")))?;
+        self.rules.push((regex, to));
+        Ok(self)
+    }
+
+    /// Whether it keeps every weight as the file has it.
+    pub fn is_empty(&self) -> bool {
+        self.float.is_none() && self.matrices.is_none() && self.rules.is_empty()
+    }
+
+    /// A tensor in the float type of the recipe, for one that cannot be in blocks.
+    pub(super) fn plain(&self, t: Tensor) -> Tensor {
+        match self.float {
+            Some(d) if t.dtype().is_float() && (t.rank() > 1 || d == DType::F32) => t.to_dtype(d),
+            _ => t,
+        }
+    }
+
+    /// What a tensor stored as `from` is converted to, if anything.
+    pub(super) fn target(&self, name: &str, shape: &[usize], from: Storage) -> Option<Storage> {
+        if matches!(from, Storage::Plain(d) if !d.is_float() && !d.is_small_float() && !d.is_quantized())
+        {
+            return None;
+        }
+        let vector = shape.len() < 2;
+        let float = || {
+            let to = self.float.filter(|&d| !vector || d == DType::F32);
+            to.filter(|_| !from.is_quantized()).map(Storage::Plain)
+        };
+        let to = match self.rules.iter().find(|(r, _)| r.is_match(name)) {
+            Some(&(_, to)) => Some(to),
+            None => self.matrices.filter(|_| is_linear(name, shape)),
+        };
+        let to = match to {
+            Some(to) if to.fits(shape) => Some(to),
+            Some(_) if vector => float(),
+            Some(_) => Some(Storage::Plain(self.float.unwrap_or(DType::F16))),
+            None => float(),
+        };
+        to.filter(|&to| to != from)
+    }
+}
+
+impl fmt::Display for Recipe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        parts.extend(self.float.map(|d| format!("floats {}", Storage::Plain(d))));
+        parts.extend(self.matrices.map(|s| format!("matrices {s}")));
+        parts.extend(self.rules.iter().map(|(r, s)| format!("{r} {s}")));
+        if parts.is_empty() {
+            return f.write_str("as in the file");
+        }
+        f.write_str(&parts.join(", "))
+    }
+}
+
+fn is_linear(name: &str, shape: &[usize]) -> bool {
+    let name = name.to_lowercase();
+    let other = ["emb", "embd", "norm", "wte", "wpe"]
+        .iter()
+        .any(|n| name.contains(n));
+    shape.len() == 2 && shape[0] * shape[1] >= SMALL && name.ends_with("weight") && !other
+}
+
+/// A weight in any [`Storage`]. Cloning shares the data.
+#[derive(Clone, Debug)]
+pub enum Weight {
+    Tensor(Tensor),
+    Blocks(BlockWeight),
+}
+
+impl From<Tensor> for Weight {
+    fn from(t: Tensor) -> Weight {
+        Weight::Tensor(t)
+    }
+}
+
+impl From<BlockWeight> for Weight {
+    fn from(w: BlockWeight) -> Weight {
+        Weight::Blocks(w)
+    }
+}
+
+impl Weight {
+    /// `x W^T`, what a linear layer computes: [`Tensor::matmul_t`] or [`BlockWeight::product`].
+    pub fn product(&self, x: &Tensor) -> Tensor {
+        match self {
+            Weight::Tensor(w) => x.matmul_t(w),
+            Weight::Blocks(w) => w.product(x),
+        }
+    }
+
+    /// The weight as a tensor: itself, or its values in `F32` when it is in blocks.
+    pub fn tensor(&self) -> Tensor {
+        match self {
+            Weight::Tensor(t) => t.clone(),
+            Weight::Blocks(w) => w.dequantize(),
+        }
+    }
+
+    pub fn shape(&self) -> Vec<usize> {
+        match self {
+            Weight::Tensor(t) => t.shape().to_vec(),
+            Weight::Blocks(w) => w.shape().to_vec(),
+        }
+    }
+
+    pub fn storage(&self) -> Storage {
+        match self {
+            Weight::Tensor(t) => Storage::Plain(t.dtype()),
+            Weight::Blocks(w) => Storage::Blocks(w.format()),
+        }
+    }
+
+    /// Memory of the values.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Weight::Tensor(t) => t.dtype().bytes(t.len()),
+            Weight::Blocks(w) => w.bytes(),
+        }
+    }
+
+    pub fn to_device(&self, device: &Device) -> Weight {
+        match self {
+            Weight::Tensor(t) => Weight::Tensor(t.to_device(device)),
+            Weight::Blocks(w) => Weight::Blocks(w.to_device(device)),
+        }
+    }
+
+    /// Converts on the CPU, where quantizing runs.
+    pub fn convert(&self, to: Storage) -> Result<Weight> {
+        to.check()?;
+        if self.storage() == to {
+            return Ok(self.clone());
+        }
+        if !to.fits(&self.shape()) {
+            return Err(bad(format!(
+                "{:?} does not fill the blocks of {to}",
+                self.shape()
+            )));
+        }
+        let t = self.tensor();
+        Ok(match to {
+            Storage::Plain(d) => Weight::Tensor(t.to_dtype(d)),
+            Storage::Blocks(f) => Weight::Blocks(BlockWeight::quantize(&t, f)?),
+        })
+    }
+}

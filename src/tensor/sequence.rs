@@ -114,6 +114,7 @@ impl Tensor {
             causal,
             scale,
             dtype: k.dtype(),
+            half: autocast::active(self.device()),
         };
         let buf = self
             .device()

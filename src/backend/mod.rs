@@ -333,6 +333,9 @@ pub struct Attention {
     pub scale: f32,
     /// How keys and values are stored: `F32` or `F16`.
     pub dtype: DType,
+    /// `F16` or `BF16` to round the operands of the products to it, where
+    /// [`Backend::half_products`] says that it is faster.
+    pub half: Option<DType>,
 }
 
 impl Attention {
@@ -442,6 +445,19 @@ pub trait Backend: Send + Sync {
     /// `A W^T` for `A` of `m x k` in `F32` and `W` of `n x k` stored as `ty`: `F16`, `BF16` or a
     /// quantized type, whose rows are whole blocks. `None` makes the caller widen `W` first.
     fn matmul_packed(&self, _a: &Buf, _w: &Buf, _ty: DType, _mkn: [usize; 3]) -> Option<Buf> {
+        None
+    }
+    /// Whether [`Backend::matmul_half`] and [`Backend::conv2d_half`] run for `ty`, `F16` or
+    /// `BF16`, which means that they are faster than products in `F32`.
+    fn half_products(&self, _ty: DType) -> bool {
+        false
+    }
+    /// [`Backend::matmul`] of operands stored as `ty`, added up and returned in `F32`.
+    fn matmul_half(&self, _a: &Buf, _b: &Buf, _ty: DType, _d: MatMul) -> Option<Buf> {
+        None
+    }
+    /// [`Backend::conv2d`] of operands stored as `ty`, added up and returned in `F32`.
+    fn conv2d_half(&self, _x: &Buf, _weight: &Buf, _ty: DType, _c: Conv) -> Option<Buf> {
         None
     }
     /// Softmax, or its logarithm, over the middle axis of `[outer, n, inner]` in one pass.

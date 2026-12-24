@@ -166,7 +166,7 @@ impl Remap {
     }
 
     /// New name to name in the source, and the names left out.
-    fn plan(&self, names: Vec<String>) -> Result<(BTreeMap<String, String>, Vec<String>)> {
+    pub(super) fn plan(&self, names: Vec<String>) -> Result<(BTreeMap<String, String>, Vec<String>)> {
         let mut renamed: Vec<(String, String)> = names
             .into_iter()
             .map(|old| {
@@ -230,7 +230,16 @@ impl Remap {
         old: &str,
         device: &Device,
     ) -> Result<Tensor> {
-        let mut t = source.tensor(old, device)?;
+        self.change(new, source.tensor(old, device)?)
+    }
+
+    /// Whether [`Remap::change`] does anything to a tensor, by its new name.
+    pub(super) fn changes(&self, new: &str) -> bool {
+        any(&self.transpose, new) || self.changes.iter().any(|(r, _)| r.is_match(new))
+    }
+
+    /// Transposes and maps the values of a tensor.
+    pub(super) fn change(&self, new: &str, mut t: Tensor) -> Result<Tensor> {
         if any(&self.transpose, new) {
             if t.shape().len() != 2 {
                 return Err(Error::Format(format!(

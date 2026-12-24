@@ -1,16 +1,24 @@
-//! Weights in files: safetensors here, GGUF in [`gguf`], PyTorch checkpoints ([`PtFile`]) and
-//! Burn's format ([`burnpack`]). [`Remap`] renames, filters and transposes them.
+//! Weights in files. [`Weights`] opens any of them, converts what it reads as a [`Recipe`] says and
+//! writes the result. Below it are one reader per format: safetensors here and in [`SafeFile`],
+//! GGUF in [`gguf`], PyTorch checkpoints ([`PtFile`]) and Burn's format ([`burnpack`]). [`Remap`]
+//! renames, filters and transposes.
 
 pub mod burnpack;
 pub mod gguf;
 mod pickle;
 mod pytorch;
+mod recipe;
+mod safe;
 mod store;
+mod weights;
 
 pub use burnpack::BurnPack;
 pub use pickle::MAX_PICKLE_SIZE;
 pub use pytorch::{MAX_TENSOR_SIZE, PtFile, PtFormat, load_pt};
+pub use recipe::{Recipe, Storage, Weight};
+pub use safe::SafeFile;
 pub use store::{Remap, Report, TensorSource};
+pub use weights::{Info, Weights};
 
 use crate::nn::Param;
 use crate::optim::Optimizer;
@@ -87,10 +95,7 @@ pub fn save_with_metadata(
 
 /// The metadata of a safetensors file.
 pub fn read_metadata(path: impl AsRef<Path>) -> Result<BTreeMap<String, String>> {
-    let bytes = std::fs::read(path)?;
-    let (_, header) = SafeTensors::read_metadata(&bytes).map_err(format_err)?;
-    let meta = header.metadata().clone().unwrap_or_default();
-    Ok(meta.into_iter().collect())
+    Ok(SafeFile::open(path)?.metadata().clone())
 }
 
 /// Writes a temporary file next to `path` and renames it, so that an interruption never leaves

@@ -43,7 +43,7 @@ impl Source {
         Ok(Source::File(Mutex::new(file), len))
     }
 
-    fn len(&self) -> u64 {
+    pub fn len(&self) -> u64 {
         match self {
             Source::File(_, len) => *len,
             Source::Bytes(b) => b.len() as u64,
@@ -53,13 +53,13 @@ impl Source {
     pub fn check(&self, offset: u64, len: u64) -> Result<()> {
         match offset.checked_add(len) {
             Some(end) if end <= self.len() => Ok(()),
-            _ => Err(bad("truncated file")),
+            _ => Err(Error::Format("truncated file".into())),
         }
     }
 
     pub fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
         self.check(offset, len)?;
-        let len = usize::try_from(len).map_err(|_| bad("too large for this machine"))?;
+        let len = usize::try_from(len).map_err(|_| Error::Format("too large for this machine".into()))?;
         match self {
             Source::File(file, _) => {
                 let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
@@ -74,7 +74,7 @@ impl Source {
 }
 
 /// Reads a range of a [`Source`] in order.
-struct Range<'a> {
+pub(super) struct Range<'a> {
     source: &'a Source,
     at: u64,
     end: u64,
@@ -95,14 +95,14 @@ impl Read for Range<'_> {
     }
 }
 
-type Stream<'a> = BufReader<Range<'a>>;
+pub(super) type Stream<'a> = BufReader<Range<'a>>;
 
-fn stream(source: &Source, at: u64, end: u64) -> Stream<'_> {
+pub(super) fn stream(source: &Source, at: u64, end: u64) -> Stream<'_> {
     BufReader::new(Range { source, at, end })
 }
 
 /// Where the next byte of the stream comes from.
-fn position(s: &Stream) -> u64 {
+pub(super) fn position(s: &Stream) -> u64 {
     s.get_ref().at - s.buffer().len() as u64
 }
 

@@ -531,6 +531,21 @@ impl BlockWeight {
         Some((0..l.n * per).map(byte).collect())
     }
 
+    /// The scale of a whole `NVFP4` matrix.
+    pub(crate) fn global_scale(&self) -> f32 {
+        // The value of the block scale whose code is 1 in E4M3.
+        self.table.to_vec()[256 + 0x38]
+    }
+
+    /// The blocks of an `NF4` or `FP4` matrix and the largest magnitude of each, through the whole
+    /// tensor. They may be smaller than when it was made, so that they fit the rows.
+    pub(crate) fn absmax(&self) -> (usize, Vec<f32>) {
+        let (l, per) = (self.layout, self.layout.row_scales());
+        let stored = words(&self.scales);
+        let scale = |i: usize| f32::from_bits(stored[l.at(i / per, i % per, per)]);
+        (l.block, (0..l.n * per).map(scale).collect())
+    }
+
     /// Copies to another device.
     pub fn to_device(&self, device: &Device) -> BlockWeight {
         if self.device() == device {
