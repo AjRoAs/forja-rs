@@ -353,6 +353,25 @@ impl Weight {
         }
     }
 
+    /// The matrix that gives the outputs `at..at + len`: rows of this one, in the same storage. For
+    /// checkpoints that keep several layers in one matrix, such as queries, keys and values.
+    ///
+    /// The rows of a tensor are copied as they are stored. Those in blocks are quantized again, which
+    /// may change them a little and is an error in the formats of GPTQ and AWQ.
+    pub fn rows(&self, at: usize, len: usize) -> Result<Weight> {
+        let shape = self.shape();
+        if shape.len() < 2 || at + len > shape[shape.len() - 2] {
+            return Err(bad(format!("no rows {at}..{} in {shape:?}", at + len)));
+        }
+        match self {
+            Weight::Tensor(t) => Ok(t.rows(at, len).to_dtype(t.dtype()).into()),
+            Weight::Blocks(w) => {
+                let cpu = Weight::from(w.dequantize().to_device(&crate::Device::cpu()).rows(at, len));
+                Ok(cpu.convert(self.storage())?.to_device(w.device()))
+            }
+        }
+    }
+
     /// Converts on the CPU, where quantizing runs. The types that need an importance matrix are an
     /// error: see [`super::Imatrix::quantize`].
     pub fn convert(&self, to: Storage) -> Result<Weight> {

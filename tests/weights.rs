@@ -399,6 +399,42 @@ fn weights_are_quantized_as_they_are_read_and_saved() {
 }
 
 /// The header is checked without reading the data.
+/// Several layers in one matrix: the products of its parts are the parts of its product.
+#[test]
+fn rows_keep_the_storage() {
+    let mut rng = Rng::new(5);
+    let whole = Tensor::randn(&[24, 256], &mut rng, &Device::cpu());
+    let x = Tensor::randn(&[3, 256], &mut rng, &Device::cpu());
+    let largest = |t: &Tensor| t.to_vec().iter().fold(0.0, |m: f32, v| m.max(v.abs()));
+    for dev in devices() {
+        for (name, tolerance) in [
+            ("f32", 1e-6),
+            ("f16", 1e-6),
+            ("bf16", 1e-6),
+            ("q8_0", 1e-6),
+            ("q4_k", 1e-6),
+            ("iq4_nl", 1e-6),
+            ("nf4", 1e-6),
+            ("mxfp8", 1e-6),
+            // Its scale is one for the whole matrix.
+            ("nvfp4", 0.02),
+        ] {
+            let storage: Storage = name.parse().unwrap();
+            let w = Weight::from(whole.clone()).convert(storage).unwrap().to_device(&dev);
+            let x = x.to_device(&dev);
+            let all = w.product(&x);
+            for (at, len) in [(0, 8), (8, 16), (5, 1)] {
+                let part = w.rows(at, len).unwrap();
+                assert_eq!((part.storage(), part.shape()), (storage, vec![len, 256]));
+                let error = largest(&(&part.product(&x) - &all.narrow(1, at, len)));
+                let limit = tolerance * largest(&all) * 4.0;
+                assert!(error <= limit, "{name} on {}: {error} at {at}", dev.name());
+            }
+            assert!(w.rows(20, 5).is_err());
+        }
+    }
+}
+
 #[test]
 fn damaged_safetensors_are_refused() {
     let file = |header: &str, data: usize| {
