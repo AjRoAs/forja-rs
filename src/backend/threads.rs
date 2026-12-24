@@ -16,7 +16,7 @@ type Body<'a> = dyn Fn(&mut dyn Iterator<Item = usize>) + Sync + 'a;
 ///
 /// Inside a Rayon pool the loop runs on that pool, which the caller chose; also when another
 /// thread is already running a loop here.
-pub(super) fn run(tasks: usize, f: impl Fn(usize) + Sync) {
+pub(crate) fn run(tasks: usize, f: impl Fn(usize) + Sync) {
     run_with(tasks, || (), |_, i| f(i));
 }
 

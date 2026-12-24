@@ -112,7 +112,7 @@ fn reused(len: usize) -> Option<Vec<f32>> {
 }
 
 /// `len` values with arbitrary contents, for results that are written in full.
-fn scratch(len: usize) -> Vec<f32> {
+pub(crate) fn scratch(len: usize) -> Vec<f32> {
     reused(len).unwrap_or_else(|| vec![0.0; len])
 }
 

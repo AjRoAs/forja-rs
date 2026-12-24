@@ -8,44 +8,6 @@
 #define WAIT __syncthreads()
 #endif
 
-// The lower triangle `l` of a `b x b` block and the inverse of `l`, one after the other. A pivot
-// that is not positive and finite becomes 0, which the caller sees on the diagonal.
-KERNEL chol_block(GLOBAL float* o, GLOBAL const float* a, Params p) {
-    const idx b = PARAM(0), lane = LOCAL_ID;
-    if (GROUP_ID != 0) return;
-    SHARED float l[4096];
-    for (idx t = lane; t < b*b; t += GROUP) {
-        const idx i = t/b, j = t%b;
-        l[j*b+i] = i >= j ? a[t] : 0.0f;
-    }
-    WAIT;
-    for (idx k = 0; k < b; ++k) {
-        const idx col = k*b;
-        const float d = l[col+k];
-        const float root = d > 0.0f && AS_BITS(d) < 0x7f800000u ? F(sqrt)(d) : 0.0f;
-        for (idx i = k+1+lane; i < b; i += GROUP)
-            l[col+i] /= root > 0.0f ? root : 1.0f;
-        WAIT;
-        if (lane == 0) l[col+k] = root;
-        for (idx t = col+b+lane; t < b*b; t += GROUP) {
-            const idx i = t%b, j = t/b;
-            if (i >= j) l[t] = FMA(-l[col+i], l[col+j], l[t]);
-        }
-        WAIT;
-    }
-    for (idx t = lane; t < b*b; t += GROUP) o[t] = l[(t%b)*b+t/b];
-    // Column j of the inverse solves l x = e_j; each item keeps its own column.
-    GLOBAL float* inv = o + b*b;
-    for (idx j = lane; j < b; j += GROUP) {
-        for (idx i = 0; i < b; ++i) {
-            if (i < j) { inv[i*b+j] = 0.0f; continue; }
-            float s = i == j ? 1.0f : 0.0f;
-            for (idx k = j; k < i; ++k) s = FMA(-l[k*b+i], inv[k*b+j], s);
-            inv[i*b+j] = s / l[i*b+i];
-        }
-    }
-}
-
 // LU with partial pivoting of an `r x b` panel, row-major. Writes the factored panel, the `b`
 // pivots as row numbers of the panel, and the inverses of its unit lower and of its upper square.
 // Group `g` does panel `g` of `PARAM(2)` (a batch of small matrices is one panel each).
@@ -127,19 +89,4 @@ KERNEL lu_panel(GLOBAL float* o, GLOBAL const float* a, Params p) {
             }
         }
     }
-}
-
-// The `r x n` rows below a panel after its row swaps, with the factored panel in columns
-// `k..k+b`. Inputs: the rows, and the output of `lu_panel`.
-KERNEL lu_swap(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* f, Params p) {
-    ITEM;
-    const idx n = PARAM(0), k = PARAM(1), b = PARAM(2), r = PARAM(3);
-    const idx row = i/n, c = i%n;
-    if (c >= k && c < k+b) { o[i] = f[row*b+c-k]; return; }
-    idx at = row;
-    for (idx j = b; j-- > 0;) {
-        const idx q = (idx)f[r*b+j];
-        if (at == j) at = q; else if (at == q) at = j;
-    }
-    o[i] = a[at*n+c];
 }

@@ -46,7 +46,7 @@ mod known;
 #[cfg(feature = "std")]
 pub(crate) mod shard;
 pub(crate) mod simd;
-mod threads;
+pub(crate) mod threads;
 #[cfg(all(feature = "webgl", target_arch = "wasm32", not(target_feature = "atomics")))]
 pub mod webgl;
 #[cfg(all(feature = "npu", target_os = "linux", target_arch = "x86_64"))]

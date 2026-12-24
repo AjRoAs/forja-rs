@@ -12,8 +12,6 @@ api!(Functions {
     qr = "cusolverDnSgeqrf": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut f32, *mut f32, c_int, *mut c_int) -> c_int,
     q_size = "cusolverDnSorgqr_bufferSize": unsafe extern "C" fn(Handle, c_int, c_int, c_int, *const f32, c_int, *const f32, *mut c_int) -> c_int,
     q = "cusolverDnSorgqr": unsafe extern "C" fn(Handle, c_int, c_int, c_int, *mut f32, c_int, *const f32, *mut f32, c_int, *mut c_int) -> c_int,
-    svd_size = "cusolverDnDgesvd_bufferSize": unsafe extern "C" fn(Handle, c_int, c_int, *mut c_int) -> c_int,
-    svd = "cusolverDnDgesvd": unsafe extern "C" fn(Handle, i8, i8, c_int, c_int, *mut f64, c_int, *mut f64, *mut f64, c_int, *mut f64, c_int, *mut f64, c_int, *mut f64, *mut c_int) -> c_int,
     lu_size = "cusolverDnSgetrf_bufferSize": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut c_int) -> c_int,
     getrf = "cusolverDnSgetrf": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut f32, *mut c_int, *mut c_int) -> c_int,
     getrs = "cusolverDnSgetrs": unsafe extern "C" fn(Handle, c_int, c_int, c_int, *const f32, c_int, *const c_int, *mut f32, c_int, *mut c_int) -> c_int,
@@ -310,58 +308,6 @@ impl Native {
             return None;
         }
         self.concat(&self.gather(&q, &view), &r, 1, len, len)
-    }
-
-    /// Factor the transpose in double precision. Its column-major VT and U are
-    /// already our row-major U and VT, respectively.
-    pub(crate) fn svd_square(&self, input: &Buf, order: usize) -> Option<Buf> {
-        let n = c_int::try_from(order).ok()?;
-        let len = order.checked_mul(order)?;
-        let driver = &self.0.driver;
-        let solver = driver.solver()?;
-        let cast = Kernel { name: "svd_widen".into(), c: Some("KERNEL svd_widen(GLOBAL double* o, GLOBAL const float* a, Params p) { ITEM; if (i < p.v[0]/2) o[i] = (double)a[i]; }".into()), ..Default::default() };
-        let a = self.custom(&cast, &[input], &[], 2 * len)?;
-        driver.flush().ok()?;
-        let guard = lock(&solver.handle);
-        let h = guard.0;
-        let mut words = 0;
-        // SAFETY: writable host size in units of double.
-        if unsafe { (solver.f.svd_size)(h, n, n, &mut words) } != 0 {
-            return None;
-        }
-        let work = self.alloc(2 * usize::try_from(words).ok()?.max(1));
-        let info: Buf = Arc::new(self.alloc(1));
-        let total = 2 * len + order;
-        let all: Buf = Arc::new(self.alloc(2 * total));
-        let vt = raw(&all) as *mut f64;
-        let s = vt.wrapping_add(len);
-        let u = s.wrapping_add(order);
-        // SAFETY: disjoint n*n, n, n*n ranges of all. rwork is optional for real gesvd.
-        let status = unsafe {
-            (solver.f.svd)(
-                h,
-                b'A' as i8,
-                b'A' as i8,
-                n,
-                n,
-                raw(&a) as *mut f64,
-                n,
-                s,
-                u,
-                n,
-                vt,
-                n,
-                work.mem as *mut f64,
-                words,
-                std::ptr::null_mut(),
-                raw(&info) as *mut c_int,
-            )
-        };
-        if status != 0 || self.download(&info, 1)[0] != 0 {
-            return None;
-        }
-        let narrow = Kernel { name: "svd_narrow".into(), c: Some("KERNEL svd_narrow(GLOBAL float* o, GLOBAL const double* a, Params p) { ITEM; o[i] = (float)a[i]; }".into()), ..Default::default() };
-        self.custom(&narrow, &[&all], &[], total)
     }
 
     /// One square factorization and optionally a solve. Both vendor calls mutate

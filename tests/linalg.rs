@@ -599,10 +599,9 @@ fn empty_and_other_types() {
     }
 }
 
-/// One large matrix factors by blocks on GPUs without a vendor solver: sizes that leave a
-/// partial last block, a pivot that must come from a later block, NaN and singular matrices.
+/// One large matrix on every device: sizes that leave a partial last panel, a pivot that must come from a later block, NaN and singular matrices.
 #[test]
-fn blocked_factorizations_match_the_cpu() {
+fn large_factorizations_match_the_cpu() {
     let cpu = Device::cpu();
     for n in [128, 130, 193, 257] {
         let a = random(&[n, n], 300 + n as u64, DType::F32) * (1.0 / (n as f32).sqrt());
@@ -675,6 +674,69 @@ fn blocked_factorizations_match_the_cpu() {
         assert!(nan.lu().2.to_vec().iter().any(|v| v.is_nan()));
         let inf = &Tensor::eye(n, &dev) * f32::INFINITY;
         assert!(inf.cholesky(false).is_err());
+    }
+}
+
+/// Sizes that go through a bidiagonal matrix in their own type, with values that are far apart,
+/// equal, in groups, or 0: the halves then have poles that vanish or coincide.
+#[test]
+fn singular_values_in_halves() {
+    let cpu = Device::cpu();
+    for (dtype, eps) in [(DType::F32, 1.2e-7), (DType::F64, 2.2e-16)] {
+        for n in [257, 290] {
+            let q = random(&[n, n], 31, dtype).qr(true).0;
+            let p = random(&[n, n], 32, dtype).qr(true).0;
+            let with = |f: &dyn Fn(usize) -> f64| {
+                let s = Tensor::from_f64((0..n).map(f).collect(), &[n], &cpu).to_dtype(dtype);
+                (&q * &s).matmul(&p)
+            };
+            let bidiagonal = |d: f64, e: f64| {
+                let at = |i: usize| match (i % n).wrapping_sub(i / n) {
+                    0 => d,
+                    1 => e,
+                    _ => 0.0,
+                };
+                Tensor::from_f64((0..n * n).map(at).collect(), &[n, n], &cpu).to_dtype(dtype)
+            };
+            let cases = [
+                ("random", random(&[n, n], 33, dtype)),
+                ("orthogonal", q.clone()),
+                ("negated", q.neg()),
+                ("identity", eye_like(&q, n)),
+                ("steps", with(&|i| (i / 40) as f64)),
+                ("graded", with(&|i| 10f64.powi(-(i as i32) / 16))),
+                ("rank 7", with(&|i| (i < 7) as usize as f64)),
+                ("one", with(&|i| (i == 0) as usize as f64)),
+                ("ones", Tensor::ones(&[n, n], &cpu).to_dtype(dtype)),
+                ("bidiagonal", bidiagonal(1.0, 1.0)),
+                ("shift", bidiagonal(0.0, 1.0)),
+                ("nearly diagonal", bidiagonal(-1.0, eps)),
+                ("tall", random(&[n + 60, n], 34, dtype)),
+                ("wide", random(&[n, n + 9], 35, dtype)),
+            ];
+            for (name, a) in &cases {
+                let what = format!("{name} {n} {dtype:?}");
+                let (u, s, vt) = a.svd();
+                let top = s.to_vec_f64()[0].max(1.0);
+                // The rounding errors of a sum of equal terms do not cancel.
+                let tol = eps * if *name == "ones" { n as f64 } else { 60.0 };
+                small(&what, &(&(&u * &s).matmul(&vt) - a), tol * top);
+                small(&what, &(&t(&u).matmul(&u) - &eye_like(&u, n)), tol);
+                small(&what, &(&vt.matmul(&t(&vt)) - &eye_like(&u, n)), tol);
+                let s = s.to_vec_f64();
+                assert!(
+                    s.windows(2).all(|w| w[0] >= w[1]) && s[n - 1] >= 0.0,
+                    "{what}"
+                );
+            }
+        }
+    }
+    for bad in [f32::NAN, f32::INFINITY] {
+        let mut v = random(&[300, 300], 36, DType::F32).to_vec();
+        v[300 * 170 + 5] = bad;
+        let a = Tensor::from_vec(v, &[300, 300], &cpu);
+        assert!(a.svd().1.to_vec().iter().all(|v| v.is_nan()));
+        assert!(a.qr(true).1.to_vec().iter().any(|v| v.is_nan()));
     }
 }
 

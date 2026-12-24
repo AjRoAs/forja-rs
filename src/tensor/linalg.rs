@@ -1,11 +1,13 @@
 //! Linear algebra: factorizations, systems, determinants, and products and norms of vectors.
 //!
 //! Matrices are the last two axes, and the axes before them count matrices. The factorizations
-//! normally run on the host. Small Cholesky batches can stay on the GPU apart from pivot checks.
+//! run on the host (dense.rs) unless the device has something faster: cuSOLVER and cuBLAS, or the
+//! kernels of blocked.rs.
 
 use super::*;
 use crate::rayon::prelude::*;
 use crate::{Error, Result};
+use std::borrow::Cow;
 
 #[path = "blocked.rs"]
 mod blocked;
@@ -29,6 +31,10 @@ fn each<T: Real, R: Send>(
     if size == 0 {
         return Vec::new();
     }
+    if a.len() <= size {
+        // One matrix may use all threads by itself.
+        return a.chunks_mut(size).map(f).collect();
+    }
     a.par_chunks_mut(size)
         .with_min_len(few(size))
         .map(f)
@@ -40,7 +46,9 @@ fn each_with<T: Real>(
     (other, part): (&mut [T], usize),
     f: impl Fn(&mut [T], &mut [T]) + Send + Sync,
 ) {
-    if size > 0 && part > 0 {
+    if a.len() == size && other.len() == part {
+        f(a, other);
+    } else if size > 0 && part > 0 {
         let pairs = a.par_chunks_mut(size).zip(other.par_chunks_mut(part));
         pairs.with_min_len(few(size)).for_each(|(a, b)| f(a, b));
     }
@@ -64,27 +72,12 @@ fn blocked_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
     if b.is_some_and(|b| b.is_empty() || b.dtype() != DType::F32) {
         return None;
     }
-    if let Some((lu, rows, solution)) = blocked::lu_batch(x, b) {
-        // A zero pivot: the host names the matrix.
-        if b.is_some() && lu.diagonal().to_vec().contains(&0.0) {
-            return None;
-        }
-        return Some((lu, Arc::new(rows), solution));
+    let (lu, rows, solution) = blocked::lu_batch(x, b)?;
+    // A zero pivot: the host names the matrix.
+    if b.is_some() && lu.diagonal().to_vec().contains(&0.0) {
+        return None;
     }
-    let f = blocked::lu(x)?;
-    let n = f.pivots.len();
-    let rows: Rows = Arc::new(dense::permutation(&f.pivots, n));
-    let solution = match b {
-        None => None,
-        Some(b) => {
-            if f.lu.diagonal().to_vec().contains(&0.0) {
-                return None;
-            }
-            let flat = b.reshape(&[n, b.len() / n]);
-            Some(blocked::solve(&f, &rows, &flat).reshape(b.shape()))
-        }
-    };
-    Some((f.lu, rows, solution))
+    Some((lu, Arc::new(rows), solution))
 }
 
 /// Through cuSOLVER and cuBLAS.
@@ -134,11 +127,10 @@ fn packed_lu(x: &Tensor) -> (Tensor, Rows) {
     if let Some((lu, rows, _)) = device_lu(x, None) {
         return (lu, rows);
     }
-    let host = x.detach().to_device(&Device::cpu());
-    by_type!(host, factor_lu(&host))
+    by_type!(x, factor_lu(x))
 }
 
-/// `l` and `u` in one matrix, and the rows of `p a`, of a tensor on the CPU.
+/// `l` and `u` in one matrix on the CPU, and the rows of `p a`.
 fn factor_lu<T: Real>(x: &Tensor) -> (Tensor, Rows) {
     let (count, m, n) = x.matrices("lu");
     let mut a = T::read(x);
@@ -156,8 +148,8 @@ fn factor_lu<T: Real>(x: &Tensor) -> (Tensor, Rows) {
 /// around to undo it.
 fn move_rows<T: Real>(x: &Tensor, rows: &[usize], undo: bool) -> Tensor {
     let (_, m, n) = x.matrices("rows");
-    let from = T::read(x);
-    let mut to = vec![T::ZERO; from.len()];
+    let from = T::view(x);
+    let mut to = T::spare(from.len());
     for (at, &row) in rows.iter().enumerate() {
         let (a, b) = (at * n, (at / m * m + row) * n);
         let (a, b) = if undo { (b, a) } else { (a, b) };
@@ -169,10 +161,18 @@ fn move_rows<T: Real>(x: &Tensor, rows: &[usize], undo: bool) -> Tensor {
 fn solve_triangles<T: Real>(a: &Tensor, b: &Tensor, how: Triangle) -> Tensor {
     let (_, n, _) = a.matrices("triangle");
     let (_, rows, cols) = b.matrices("right side");
-    let (mut l, mut x) = (T::read(a), T::read(b));
-    each_with((&mut l, n * n), (&mut x, rows * cols), |l, x| {
-        dense::solve_triangle(Mat::new(l, n, n), Mat::new(x, rows, cols), how)
-    });
+    let (l, mut x) = (T::view(a), T::read(b));
+    let size = rows * cols;
+    let solve = |(i, x): (usize, &mut [T])| {
+        let l = Mat::read_only(&l[i * n * n..][..n * n], n, n);
+        dense::solve_triangle(l, Mat::new(x, rows, cols), how);
+    };
+    if size > 0 && x.len() == size {
+        solve((0, &mut x));
+    } else if size > 0 {
+        let all = x.par_chunks_mut(size).with_min_len(few(n * n));
+        all.enumerate().for_each(solve);
+    }
     T::tensor(x, b.shape())
 }
 
@@ -279,9 +279,6 @@ fn batch_cholesky(x: &Tensor) -> Option<Tensor> {
             }
         }
     }
-    if count == 1 {
-        return blocked::cholesky(x);
-    }
     // Native launch rounds the output up to groups of at most 256 items.
     if x.dtype() != DType::F32 || !(16..=64).contains(&n) || !(2..=65535).contains(&count) {
         return None;
@@ -347,25 +344,20 @@ fn factor_svd<T: Real>(x: &Tensor) -> Tensor {
     let k = m.min(n);
     let mut a = T::read(x);
     let each_len = k * (m + 1 + n);
-    let mut out = vec![T::ZERO; count * each_len];
-    // For `f32`, digits enough to round correctly.
-    let tol = if T::EPSILON > 1e-10 {
-        1e-11
-    } else {
-        f64::EPSILON * 4.0 * (m.max(n) as f64).sqrt()
-    };
+    let mut out = T::spare(count * each_len);
     each_with((&mut a, m * n), (&mut out, each_len), |a, out| {
-        let a = a.iter().map(|v| v.wide()).collect();
-        let all = dense::svd(a, m, n, tol).concat();
-        out.iter_mut()
-            .zip(all)
-            .for_each(|(o, v)| *o = T::from_wide(v));
+        let [u, s, vt] = dense::svd(a.to_vec(), m, n);
+        let (to_u, rest) = out.split_at_mut(m * k);
+        let (to_s, to_vt) = rest.split_at_mut(k);
+        to_u.copy_from_slice(&u);
+        to_s.copy_from_slice(&s);
+        to_vt.copy_from_slice(&vt);
     });
     T::tensor(out, &[x.batch(), &[each_len]].concat())
 }
 
-/// Flat factor storage used by the existing QR and SVD backward rules.
-fn orthogonal(x: &Tensor, svd: bool) -> Option<Tensor> {
+/// `q` and `r` of one large square matrix through cuSOLVER, as [`factor_qr`].
+fn vendor_qr(x: &Tensor) -> Option<Tensor> {
     #[cfg(feature = "native")]
     {
         let (count, m, n) = x.matrices("orthogonal");
@@ -375,12 +367,8 @@ fn orthogonal(x: &Tensor, svd: bool) -> Option<Tensor> {
         let dev = x.device();
         let native = dev.native()?;
         let a = dev.settled(x.buffer());
-        let packed = if svd {
-            native.svd_square(&a, n)?
-        } else {
-            native.qr_square(&a, n)?
-        };
-        let len = n * (2 * n + usize::from(svd));
+        let packed = native.qr_square(&a, n)?;
+        let len = 2 * n * n;
         Some(Tensor::leaf(
             dev,
             packed,
@@ -390,7 +378,7 @@ fn orthogonal(x: &Tensor, svd: bool) -> Option<Tensor> {
     }
     #[cfg(not(feature = "native"))]
     {
-        let _ = (x, svd);
+        let _ = x;
         None
     }
 }
@@ -445,9 +433,112 @@ fn cross_kernel(a: &Tensor, b: &Tensor, axis: isize) -> Option<Tensor> {
     Tensor::launch(&kernel, &[a, b], &[inner as u32], a.shape(), DType::F32)
 }
 
+/// The lower triangle below a diagonal of ones, or the upper one with its diagonal. The gradient
+/// is that of the elements that are kept.
+fn triangle(x: &Tensor, lower: bool) -> Tensor {
+    let (_, m, n) = x.matrices("triangle");
+    let slow = || {
+        if lower {
+            let one = Tensor::eye(m.max(n), x.device());
+            let one = one.narrow(0, 0, m).narrow(1, 0, n).to_dtype(x.dtype());
+            &x.tril(-1) + &one
+        } else {
+            x.triu(0)
+        }
+    };
+    if x.dtype() != DType::F32 || x.is_empty() {
+        return slow();
+    }
+    let kernel = custom::Kernel {
+        name: "linalg_triangle".into(),
+        cpu: Some(Arc::new(|x: &[&[u32]], p: &[u32], o: &mut [u32]| {
+            let (m, n, lower) = (p[0] as usize, p[1] as usize, p[2] != 0);
+            let rows = o.par_chunks_mut(n).zip(x[0].par_chunks(n));
+            rows.with_min_len(few(n)).enumerate().for_each(|(i, (o, x))| {
+                let at = (i % m).min(n);
+                if lower {
+                    o[..at].copy_from_slice(&x[..at]);
+                    o[at..].fill(0);
+                    if let Some(o) = o.get_mut(at) {
+                        *o = 1f32.to_bits();
+                    }
+                } else {
+                    o[..at].fill(0);
+                    o[at..].copy_from_slice(&x[at..]);
+                }
+            });
+        })),
+        wgsl: Some(custom::Wgsl {
+            output: "u32".into(),
+            inputs: vec!["u32".into()],
+            body: "let c = i % param(1u); let r = i / param(1u) % param(0u); \
+                   if (param(2u) != 0u) { o[i] = select(select(0u, 0x3f800000u, c == r), a[i], c < r); } \
+                   else { o[i] = select(0u, a[i], c >= r); }"
+                .into(),
+            functions: String::new(),
+        }),
+        c: Some(
+            "KERNEL linalg_triangle(GLOBAL idx* o, GLOBAL const idx* a, Params p) { ITEM; \
+             const idx c = i % PARAM(1), r = i / PARAM(1) % PARAM(0); \
+             if (PARAM(2)) o[i] = c < r ? a[i] : c == r ? 0x3f800000u : 0u; \
+             else o[i] = c >= r ? a[i] : 0u; }"
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let params = [m as u32, n as u32, lower as u32];
+    match Tensor::launch(&kernel, &[x], &params, x.shape(), DType::F32) {
+        Some(y) => x.recorded(&y, &[x], move |_, _, g| {
+            vec![Some(if lower { g.tril(-1) } else { g.triu(0) })]
+        }),
+        None => slow(),
+    }
+}
+
 /// The transpose of the last two axes.
 fn t(x: &Tensor) -> Tensor {
     x.transpose(-1, -2)
+}
+
+/// Values of tensors for the host, which this file calls through [`Real`].
+impl Tensor {
+    /// A copy, in memory that may have been used before.
+    fn copy_f32(&self) -> Vec<f32> {
+        if self.dtype() != DType::F32 || self.device() != &Device::cpu() {
+            return self.to_vec();
+        }
+        let from = &crate::backend::cpu::data(&self.0.buf)[..self.len()];
+        let mut to = crate::backend::cpu::scratch(self.len());
+        let chunks = to.par_chunks_mut(1 << 16).zip(from.par_chunks(1 << 16));
+        chunks.for_each(|(to, from)| to.copy_from_slice(from));
+        to
+    }
+    fn view_f32(&self) -> Cow<'_, [f32]> {
+        if self.dtype() == DType::F32 && self.device() == &Device::cpu() {
+            Cow::Borrowed(&crate::backend::cpu::data(&self.0.buf)[..self.len()])
+        } else {
+            Cow::Owned(self.to_vec())
+        }
+    }
+    fn view_f64(&self) -> Cow<'_, [f64]> {
+        Cow::Owned(self.to_vec_f64())
+    }
+    /// A tensor on the CPU whose memory is used again after it.
+    fn host_f32(v: Vec<f32>, shape: &[usize]) -> Tensor {
+        assert_eq!(v.len(), numel(shape));
+        let buf = crate::backend::cpu::buf(v);
+        Tensor::leaf(&Device::cpu(), buf, shape.to_vec(), false)
+    }
+    fn host_f64(v: Vec<f64>, shape: &[usize]) -> Tensor {
+        Tensor::from_f64(v, shape, &Device::cpu())
+    }
+    /// Values to write over.
+    fn spare_f32(len: usize) -> Vec<f32> {
+        crate::backend::cpu::scratch(len)
+    }
+    fn spare_f64(len: usize) -> Vec<f64> {
+        vec![0.0; len]
+    }
 }
 
 impl Tensor {
@@ -561,11 +652,8 @@ impl Tensor {
             }
             by_type!(out, move_rows(&out, &rows, true))
         });
-        let one = Tensor::eye(m, self.device())
-            .narrow(1, 0, k)
-            .to_dtype(x.dtype());
-        let l = &packed.narrow(-1, 0, k).tril(-1) + &one;
-        let u = packed.narrow(-2, 0, k).triu(0);
+        let l = triangle(&packed.narrow(-1, 0, k), true);
+        let u = triangle(&packed.narrow(-2, 0, k), false);
         let ty = self.float_result();
         (p.to_dtype(ty), l.to_dtype(ty), u.to_dtype(ty))
     }
@@ -582,8 +670,7 @@ impl Tensor {
         let l = if let Some(l) = batch_cholesky(&x) {
             l
         } else {
-            let host = x.detach().to_device(&Device::cpu());
-            by_type!(host, factor_cholesky(&host))?
+            by_type!(x, factor_cholesky(&x))?
         };
         let y = x.on_cpu(l, |l, g| {
             // l^-T low(l^T g) l^-1, half of the diagonal, made symmetric.
@@ -612,10 +699,7 @@ impl Tensor {
         let (_, m, n) = x.matrices("qr");
         let width = if reduced { m.min(n) } else { m };
         let from = x.detach();
-        let both = orthogonal(&x, false).unwrap_or_else(|| {
-            let host = from.to_device(&Device::cpu());
-            by_type!(host, factor_qr(&host, width))
-        });
+        let both = vendor_qr(&x).unwrap_or_else(|| by_type!(x, factor_qr(&x, width)));
         let both = x.on_cpu(both, move |y, g| {
             assert!(width <= n, "no gradient for the full QR factorization of a tall matrix, {m} x {n}: use the reduced one");
             let q = y.matrix_at(0, m, width);
@@ -649,16 +733,13 @@ impl Tensor {
     /// decreasing order and `vt` `[.., k, n]`, where `k` is the smaller of `m` and `n`. As
     /// `torch.linalg.svd(full_matrices=False)`, up to the sign of each pair of singular vectors.
     ///
-    /// Computed in `F64` for every type. The gradient of `u` and `vt` is not finite where two
+    /// Computed in the type of the tensor, small matrices in `F64`. The gradient of `u` and `vt` is not finite where two
     /// singular values are equal, that of `s` always is.
     pub fn svd(&self) -> (Tensor, Tensor, Tensor) {
         let x = self.to_float();
         let (_, m, n) = x.matrices("svd");
         let k = m.min(n);
-        let all = orthogonal(&x, true).unwrap_or_else(|| {
-            let host = x.detach().to_device(&Device::cpu());
-            by_type!(host, factor_svd(&host))
-        });
+        let all = by_type!(x, factor_svd(&x));
         let all = x.on_cpu(all, move |y, g| {
             let part = |y: &Tensor| {
                 (
@@ -733,8 +814,7 @@ impl Tensor {
         let (lu, rows, x) = if let Some((lu, rows, Some(x))) = device_lu(&a, Some(&b)) {
             (lu, rows, x)
         } else {
-            let host = Tensor::read_all(&[&a, &b]);
-            let (lu, rows) = by_type!(host[0], factor_lu(&host[0]));
+            let (lu, rows) = by_type!(a, factor_lu(&a));
             let pivots = lu.diagonal().to_vec_f64();
             if let Some(i) = pivots.iter().position(|p| *p == 0.0) {
                 return Err(Error::Numeric(format!(
@@ -742,7 +822,8 @@ impl Tensor {
                     i / n
                 )));
             }
-            let x = solve_factored(&lu, &rows, &host[1], false).to_device(self.device());
+            let b = b.detach().to_device(&Device::cpu());
+            let x = solve_factored(&lu, &rows, &b, false).to_device(self.device());
             (lu, rows, x)
         };
         let x = a.recorded(&x, &[&a, &b], move |inputs, x, g| {
