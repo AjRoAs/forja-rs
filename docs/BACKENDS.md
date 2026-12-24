@@ -319,6 +319,15 @@ let y = loop {
 
 **Hardware.** `Device::physical` junta las API de una misma tarjeta (`gpu:0` y `cuda:0`) y `Device::telemetry` da uso, temperatura y vatios: NVIDIA con NVML; AMD y la CPU, en Linux. `cargo run --example devices` lo muestra todo.
 
+### HIP: abrirlo antes de crear hilos
+
+**Abre `hip:N`, o llama a `Device::list`, antes de lanzar otros hilos.** Si no, el programa puede terminar con SIGSEGV en código que no tiene ningún error. Es raro: con `tests/tensor_ops`, 8 a la vez, 2 de 800 ejecuciones un día y 0 de 1500 otro.
+
+- **Causa:** un fallo de ROCm (visto en 7.2.4 y en su rama `develop` del 24 de diciembre de 2026). La primera llamada a `hipInit` libera dos veces la misma página: `release_mmio`, en `libhsakmt/src/fmm.c`, llama a `munmap` y luego a `hsakmt_fmm_release`, que repite el `munmap`. Si entre las dos otro hilo recibe esa dirección, pierde la página.
+- **Comprobarlo sin forja-rs:** `scripts/hip_init_race.c`. Cayeron 6 de 500 ejecuciones con `hipInit` a la vez que otros hilos, 0 de 500 sin llamarlo y 0 de 500 llamándolo antes. Repítelo al actualizar ROCm.
+- **forja-rs no lo corrige:** ocurre dentro del runtime, y en sus fuentes no hay variable de entorno que lo quite. Solo quedaría cambiar en memoria la tabla de funciones de la librería de AMD, y eso se descartó. Está avisado en [ROCR-Runtime #360](https://github.com/ROCm/ROCR-Runtime/issues/360).
+- **Al terminar el programa** el runtime repite el doble `munmap`. No se ha visto caer ninguno ahí.
+
 ### Kernels compilados en disco
 
 HIP, OpenCL y Vulkan compilan al arrancar. forja-rs guarda el resultado en `~/.cache/forja` y lo busca por fuente, opciones, tarjeta y versión del driver. `FORJA_CACHE_DIR` cambia el sitio, `FORJA_CACHE=0` lo apaga y `backend::cache::prune` borra lo que nadie usa.
