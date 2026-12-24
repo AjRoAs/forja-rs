@@ -57,13 +57,15 @@ let device = Device::external::<Forja>(ForjaDevice::Cuda(0))?;
 | `cpu` | 4688 | 4 |
 | `cuda:0` | 4690 | 2 |
 | `gpu:0` (Vulkan, NVIDIA) | 4688 | 4 |
+| `gpu:1` (Vulkan, Radeon 880M) | 4688 | 4 |
+| `hip:0`, `opencl:0` | 4690 | 2 |
 
 Los que fallan:
 
 | Test | Dónde | Motivo |
 |---|---|---|
 | `interpolate3d::trilinear_does_not_mix_neighboring_nan_columns`, en `f32` y `f16` | todos | forja-rs interpola con un producto por una matriz de pesos, donde 0 × NaN = NaN: un NaN se extiende a toda su línea |
-| `sign::should_preserve_sign_of_f32_subnormals`, en `f32` y `f16` | `gpu:0` | el controlador de Vulkan trata como 0 los números menores de 1,2e-38 |
+| `sign::should_preserve_sign_of_f32_subnormals`, en `f32` y `f16` | `gpu:0`, `gpu:1` | el controlador de Vulkan trata como 0 los números menores de 1,2e-38 |
 | `powi::should_support_powi_i64_exponents_outside_i32` y `..._u64_exponent_above_i64_max` | `cpu` | Burn recorta el exponente a 32 bits, así que 3^(2^32) le da 1. forja-rs da el resultado exacto módulo 2^64 |
 
 Burn salta otros 21, marcados `ignore` en su código. En las GPU, además, los tests de 64 bits terminan sin comprobar nada, porque forja-rs dice que no calcula en esos tipos.

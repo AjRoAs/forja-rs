@@ -93,7 +93,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
      - Velocidad: Burn no fusiona operaciones en un backend de fuera, y compone él mismo la normalización por lotes al entrenar (`batch_norm_train`) sin preguntarle.
      - Vulkan entrena convoluciones de 2 a 3 veces más despacio que el backend Vulkan de Burn.
      - Los tensores cuantizados viven en la CPU con los formatos de Burn y se abren en `f32` en el dispositivo.
-     - No se ha probado en `hip`, `opencl` ni las NPU con los tests de Burn, solo entrenando una red pequeña en los que hay en esta máquina.
+     - En las NPU no se han ejecutado los tests de Burn, solo el entrenamiento de una red pequeña en la de esta máquina.
    - **Interpolar con NaN:** `Tensor::resize` multiplica por una matriz de pesos, y 0 × NaN extiende un NaN a toda su línea. PyTorch solo toca los vecinos.
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.
 13. **Medir y controlar el dispositivo** ([cómo se usa](BACKENDS.md#medir-errores-y-memoria)). Lo que falta:
