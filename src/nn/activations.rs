@@ -173,6 +173,9 @@ impl Module for RRelu {
     fn set_training(&mut self, training: bool) {
         self.training = training;
     }
+    fn rng(&self) -> Option<&Mutex<Rng>> {
+        Some(&self.rng)
+    }
     fn settings(&self) -> String {
         format!("lower={}, upper={}", self.lower, self.upper)
     }
@@ -186,7 +189,7 @@ pub struct Dropout {
 }
 
 impl Dropout {
-    pub(crate) fn rng(&self) -> std::sync::MutexGuard<'_, Rng> {
+    pub(crate) fn draw(&self) -> std::sync::MutexGuard<'_, Rng> {
         self.rng.lock().unwrap()
     }
 
@@ -213,6 +216,9 @@ impl Module for Dropout {
     }
     fn set_training(&mut self, training: bool) {
         self.training = training;
+    }
+    fn rng(&self) -> Option<&Mutex<Rng>> {
+        Some(&self.rng)
     }
     fn settings(&self) -> String {
         format!("p={}", self.p)
@@ -257,6 +263,9 @@ impl Module for GaussianNoise {
     }
     fn set_training(&mut self, training: bool) {
         self.training = training;
+    }
+    fn rng(&self) -> Option<&Mutex<Rng>> {
+        Some(&self.rng)
     }
     fn settings(&self) -> String {
         format!("std={}", self.std)

@@ -14,7 +14,7 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-core](#burn-core) | 23 | 0 | 32 | 3 | 14 | 72 |
 | [burn-nn](#burn-nn) | 0 | 0 | 194 | 10 | 3 | 207 |
 | [burn-optim](#burn-optim) | 3 | 4 | 84 | 0 | 21 | 112 |
-| [burn-train](#burn-train) | 224 | 8 | 0 | 0 | 0 | 232 |
+| [burn-train](#burn-train) | 112 | 0 | 97 | 10 | 13 | 232 |
 | [burn-dataset](#burn-dataset) | 0 | 0 | 48 | 5 | 0 | 53 |
 | [burn-store](#burn-store) | 0 | 0 | 28 | 0 | 10 | 38 |
 | [burn-vision](#burn-vision) | 0 | 0 | 29 | 0 | 8 | 37 |
@@ -34,10 +34,10 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-autodiff](#burn-autodiff) | 0 | 0 | 9 | 0 | 21 | 30 |
 | [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-backend](#burn-backend) | 11 | 0 | 33 | 0 | 97 | 141 |
-| [feature](#feature) | 13 | 0 | 27 | 2 | 6 | 48 |
+| [feature](#feature) | 11 | 0 | 29 | 2 | 6 | 48 |
 | [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
-| **Elementos** | 408 | 27 | 706 | 238 | 547 | 1926 |
-| **Con métodos, campos y variantes** | 1719 | 319 | 3689 | 382 | 2462 | 8571 |
+| **Elementos** | 294 | 19 | 805 | 248 | 560 | 1926 |
+| **Con métodos, campos y variantes** | 1288 | 289 | 4057 | 437 | 2500 | 8571 |
 
 - **Igual:** forja-rs lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja-rs hace lo mismo con otro nombre.
@@ -52,11 +52,10 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | Tarjeta | | Filas | Elementos | Métodos y opciones sueltos |
 |---|---|---|---|---|
 | `t_1a6dd5e5` | Estado del optimizador cuantizado y un tipo por estadística | 1 | 4 | 0 |
-| `t_96302893` | Bucle de entrenamiento, checkpoints y panel | 5 | 122 | 0 |
 | `t_8b1fdcbb` | Métricas | 3 | 76 | 0 |
 | `t_01541d63` | Aprendizaje por refuerzo | 3 | 53 | 0 |
 | `t_90eb5d8d` | Fusión automática, captura de grafos y autotune | 11 | 67 | 3 |
-| `t_bac63bb1` | Varias GPU, colectivas y modelo repartido | 14 | 71 | 19 |
+| `t_bac63bb1` | Varias GPU, colectivas y modelo repartido | 14 | 71 | 20 |
 | `t_4edf298c` | Ejecución remota y enrutado | 5 | 41 | 1 |
 | `t_ab765b00` | no_std y dispositivos embebidos | 1 | 1 | 0 |
 
@@ -438,18 +437,59 @@ forja-rs tiene los once optimizadores de Burn, grupos de parámetros, precisión
 
 ## burn-train
 
-forja-rs no tiene bucle de entrenamiento: `examples/mnist` lo escribe a mano.
+En el crate `crates/forja-train`, que es opcional: el bucle a mano de `examples/mnist` sigue valiendo.
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `LearnerModel`, `EvaluationResult`, `Evaluator`, `EvalMetricRegistration`, `EvalTextMetricRegistration`, `EvaluatorBuilder`, `EvaluatorComponentTypes`, `EvaluatorComponentTypesMarker`, `ApplicationLoggerInstaller`, `FileApplicationLoggerInstaller`, `Interrupter`, `Interruption`, `Learner`, `ClassificationOutput`, `MultiLabelClassificationOutput`, `CloneEarlyStoppingStrategy`, `EarlyStoppingStrategy`, `MetricEarlyStoppingStrategy`, `StoppingCondition`, `TrainingError`, `RegressionOutput`, `TrainMetricRegistration`, `TrainTextMetricRegistration`, `SequenceOutput`, `LearnerSummary`, `LearnerSummaryConfig`, `summary::MetricEntry`, `MetricSummary`, `SummaryMetrics`, `MetricRegistration`, `OnOptimizerStep`, `SupervisedTraining`, `SupervisedTrainingEventProcessor`, `TextMetricRegistration`, `TrainLoader`, `ValidLoader`, `MultiDeviceStepError`, `WorkerFailure`, `CustomLearningStrategy`, `SupervisedLearningStrategy`, `TrainingComponents`, `TrainingStrategy`, `InferenceStep`, `LearningResult`, `TrainOutput`, `TrainStep`, `AsyncLogger`, `Logger`, `FileLogger`, `InMemoryLogger`, `FileMetricLogger`, `InMemoryMetricLogger`, `MetricLogger`, `EvaluationProgressLogger`, `ProgressSnapshot`, `TrainingProgressLogger`, `Adaptor`, `Metric`, `MetricAttributes`, `MetricDefinition`, `base::MetricEntry`, `MetricId`, `MetricMetadata`, `MetricName`, `Numeric`, `NumericAttributes`, `NumericEntry`, `SerializedEntry`, `format_float`, `LossInput`, `LossMetric`, `OptimizerStepOutput`, `LearningRateMetric`, `AsyncProcessorEvaluation`, `AsyncProcessorTraining`, `EvaluationItem`, `EvaluatorEvent`, `EventProcessorEvaluation`, `EventProcessorTraining`, `ItemLazy`, `LearnerEvent`, `TrainingItem`, `EventProcessorError`, `EventProcessorFailure`, `MetricError`, `FormatOptions`, `NumericMetricState`, `PredictionAccumulatorState`, `Aggregate`, `Direction`, `EpochSummary`, `Event`, `EventStore`, `MetricsUpdate`, `NumericMetricUpdate`, `Split`, `EventStoreClient`, `EvaluationName`, `MetricState`, `MetricsRenderer`, `MetricsRendererEvaluation`, `MetricsRendererTraining`, `CliMetricsRenderer`, `default_renderer`, `TuiMetricsRendererWrapper` | bucle, eventos, registros y panel | `t_96302893` |
-| falta | `AsyncCheckpointer`, `CheckpointingAction`, `CheckpointingStrategy`, `ComposedCheckpointingStrategy`, `ComposedCheckpointingStrategyBuilder`, `KeepLastNCheckpoints`, `MetricCheckpointingStrategy` | qué checkpoints conservar, y guardarlos en segundo plano | `t_96302893` |
-| falta | `ModuleSharder`, `MultiDeviceOptim`, `ExecutionStrategy::{DistributedDataParallel, ddp}` | varios procesos, y optimizador repartido | `t_bac63bb1` |
+| falta | `ModuleSharder`, `MultiDeviceOptim`, `Learner::grad_sharded`, `ExecutionStrategy::{DistributedDataParallel, ddp}` | varios procesos, y optimizador repartido | `t_bac63bb1` |
 | falta | `AccuracyInput`, `AccuracyMetric`, `AucPrMetric`, `AurocMetric`, `BleuInput`, `BleuScore`, `BleuSmoothing`, `CerInput`, `CharErrorRate`, `ClassReduction`, `ConfusionStatsInput`, `CpuTemperature`, `CpuUse`, `CudaMetric`, `FBetaScoreMetric`, `HammingScore`, `HammingScoreInput`, `IterationSpeedMetric`, `MaeMetric`, `MatthewsCorrelationCoefficientMetric`, `CpuMemory`, `MseMetric`, `PerplexityInput`, `PerplexityMetric`, `PrecisionMetric`, `R2ScoreMetric`, `RecallMetric`, `RegressionInput`, `RougeLInput`, `RougeLScore`, `ConfusionStatsState`, `TopKAccuracyInput`, `TopKAccuracyMetric`, `WerInput`, `WordErrorRate` | métricas | `t_8b1fdcbb` |
 | falta | `ClipOutput`, `ClipVisualEncoder`, `ClipVisualEncoderConfig`, `AfineDHead`, `AfineDHeadConfig`, `AfineQHead`, `AfineQHeadConfig`, `Afine`, `AfineConfig`, `DiceInput`, `DiceMetric`, `DiceMetricConfig`, `Dists`, `DistsConfig`, `InceptionV3FeatureExtractor`, `Fid`, `FidConfig`, `AlexFeatureExtractor`, `Lpips`, `LpipsAlex`, `LpipsConfig`, `LpipsNet`, `LpipsSqueeze`, `LpipsVgg`, `FireModule`, `SqueezeFeatureExtractor`, `VggFeatureExtractor`, `get_backbone_weights_url`, `get_lpips_weights_url`, `load_pretrained_weights`, `try_load_pretrained_weights`, `MsSsimInput`, `MsSsimMetric`, `MsSsimMetricConfig`, `PsnrInput`, `PsnrMetric`, `PsnrMetricConfig`, `SsimInput`, `SsimMetric`, `SsimMetricConfig` | métricas de imagen | `t_8b1fdcbb` |
 | falta | `RLCheckpointer`, `RLAgentRecord`, `RLComponentsMarker`, `RLComponentsTypes`, `RLEventProcessorType`, `RLPolicyRecord`, `AgentEnvAsyncLoop`, `AsyncAgentEnvLoopConfig`, `MultiAgentEnvLoop`, `AgentEnvBaseLoop`, `AgentEnvLoop`, `TimeStep`, `Trajectory`, `OffPolicyConfig`, `OffPolicyStrategy`, `EpisodeSummary`, `AgentMetricRegistration`, `AgentTextMetricRegistration`, `EpisodeMetricRegistration`, `EpisodeTextMetricRegistration`, `RLResult`, `RLTraining`, `CustomRLStrategy`, `RLComponents`, `RLStrategies`, `RLStrategy`, `AgentEvaluationEvent`, `RLEvent`, `RLEventProcessor`, `CumulativeRewardInput`, `CumulativeRewardMetric`, `EpisodeLengthInput`, `EpisodeLengthMetric`, `ExplorationRateInput`, `ExplorationRateMetric` | aprendizaje por refuerzo | `t_01541d63` |
-| a medias | `Checkpoint`, `Checkpointer`, `CheckpointerError`, `FileCheckpointer`, `LearningCheckpointer` | `io::save_checkpoint`, `io::load_checkpoint`; falta borrar los viejos y guardar el planificador; el cargador se guarda con `LoaderState` en los metadatos | `t_96302893` |
-| a medias | `MultiDevicesTrainStep`, `MultiTrainOutput`, `ExecutionStrategy` | `parallel::DataParallel`; falta usarlo desde el bucle | `t_96302893` |
+| equivalente | `format_float` | `format_float`, que además escribe 0 sin exponente y pasa a notación científica desde 10 millones |  |
+| equivalente | `SupervisedTraining` | `Training`; `Learner` da un paso y `Training` el entrenamiento entero |  |
+| equivalente | `SupervisedTraining::gradient_checkpointing` | `Tensor::checkpoint`, en las capas que elija el modelo |  |
+| equivalente | `Learner::fork` | `Learner::new` acepta un `DataParallel`, y `Learner::shares` reparte el lote |  |
+| equivalente | `Learner::{load_scheduler, lr_step}` | `Learner::schedule`, `Learner::plateau` y `Learner::rates`; lo que guardan va en el checkpoint |  |
+| equivalente | `LearnerModel`, `InferenceStep`, `TrainStep` | `Step`: el mismo método entrena y valida, y un modelo puede tener uno por cada tipo de lote |  |
+| equivalente | `TrainOutput` | `Step::step` devuelve la salida, y `Learner::backward` calcula los gradientes de su pérdida |  |
+| equivalente | `OnOptimizerStep`, `OptimizerStepOutput` | `Learner::edit_grads` antes del paso; la tasa está en `Context::lr` |  |
+| equivalente | `TrainLoader`, `ValidLoader` | `DataLoader`; `DataLoader::shard` lo corta para varios dispositivos |  |
+| equivalente | `EvaluationResult`, `LearnerSummary`, `LearnerSummaryConfig`, `summary::MetricEntry`, `MetricSummary`, `SummaryMetrics`, `LearningResult`, `EpochSummary` | `Report`, con el `History` de todas las épocas, que se imprime como tabla y se lee de la carpeta con `History::read` |  |
+| equivalente | `Interruption` | `Interrupter::reason` |  |
+| equivalente | `Evaluator`, `EvaluatorBuilder`, `EvaluationName` | `Evaluator`, con un nombre por conjunto de prueba |  |
+| equivalente | `Checkpoint`, `Checkpointer`, `FileCheckpointer`, `LearningCheckpointer` | `Learner::save`, `Learner::load` y `checkpoint_path`: un solo archivo safetensors con modelo, optimizador, planificador, datos, métricas y generadores de dropout |  |
+| equivalente | `AsyncCheckpointer` | `Training` escribe cada checkpoint en otro hilo |  |
+| equivalente | `CheckpointingAction`, `CheckpointingStrategy` | `Keep`, que dice qué épocas conservar |  |
+| equivalente | `KeepLastNCheckpoints`, `MetricCheckpointingStrategy` | `KeepLast` y `KeepBest`; además `KeepEvery` y `KeepAll` |  |
+| equivalente | `ComposedCheckpointingStrategy`, `ComposedCheckpointingStrategyBuilder` | una tupla de `Keep`: se conserva lo que quiera cualquiera de ellas |  |
+| equivalente | `CloneEarlyStoppingStrategy`, `EarlyStoppingStrategy` | `StopRule` |  |
+| equivalente | `MetricEarlyStoppingStrategy`, `StoppingCondition` | `NoImprovement`, con `NoImprovement::warmup` |  |
+| equivalente | `CheckpointerError`, `TrainingError`, `MultiDeviceStepError`, `EventProcessorError`, `EventProcessorFailure`, `MetricError` | un solo `Error` |  |
+| equivalente | `WorkerFailure` | `Failure`, uno por dispositivo en `Error::Step` |  |
+| equivalente | `MultiDevicesTrainStep`, `MultiTrainOutput`, `ExecutionStrategy` | `Learner::new` acepta un `DataParallel`; las métricas reciben cada trozo del lote |  |
+| equivalente | `EvalMetricRegistration`, `EvalTextMetricRegistration`, `TrainMetricRegistration`, `TrainTextMetricRegistration`, `MetricRegistration`, `TextMetricRegistration` | `Training::metric`, `Training::metric_train`, `Training::metric_valid` y `Evaluator::metric`, una llamada por métrica |  |
+| equivalente | `MetricMetadata` | `Context` |  |
+| equivalente | `MetricAttributes`, `MetricDefinition`, `NumericAttributes` | `Metric::unit` y `Metric::higher_is_better`, que `Info` reúne |  |
+| equivalente | `base::MetricEntry`, `NumericEntry`, `SerializedEntry`, `MetricState` | `Reading`, y `Metric::text` para lo que no es un número |  |
+| equivalente | `Numeric`, `FormatOptions`, `NumericMetricState` | `Mean`; `Metric::value` y `Metric::running` dan el valor de la época y el que se enseña a mitad |  |
+| equivalente | `PredictionAccumulatorState` | una métrica guarda los tensores que recibe en `Metric::update` y calcula en `Metric::value` |  |
+| equivalente | `MetricId`, `MetricName` | el nombre de la métrica, que no se puede repetir |  |
+| equivalente | `LossMetric`, `LearningRateMetric` | `Loss` y `LearningRate` |  |
+| equivalente | `Aggregate`, `Direction` | `History::value` da la media de la época y `Info::higher_is_better` el sentido |  |
+| equivalente | `EventStore`, `EventStoreClient` | `History::best`, `History::value` y `History::last` |  |
+| equivalente | `ProgressSnapshot`, `EvaluationItem`, `EvaluatorEvent`, `LearnerEvent`, `TrainingItem`, `Event`, `MetricsUpdate`, `NumericMetricUpdate` | `Event`, con `Position`, `BatchRow` y `Running` |  |
+| equivalente | `Logger`, `MetricLogger`, `EvaluationProgressLogger`, `TrainingProgressLogger`, `MetricsRenderer`, `MetricsRendererEvaluation`, `MetricsRendererTraining` | `Observer`, un trait con un método |  |
+| equivalente | `FileApplicationLoggerInstaller`, `FileLogger`, `FileMetricLogger` | `FileLogger`: dos tablas, por época y por lote, y un registro de texto |  |
+| equivalente | `InMemoryLogger`, `InMemoryMetricLogger` | `MemoryLogger` |  |
+| equivalente | `CliMetricsRenderer`, `default_renderer` | `Plain`, la salida sin terminal; con la feature `tui` y un terminal se usa el panel |  |
+| equivalente | `TuiMetricsRendererWrapper` | `Tui` |  |
+| equivalente | `ItemLazy` | `Metric::measure` deja los valores en el dispositivo y muchos lotes se leen juntos |  |
+| igual | `Interrupter`, `Learner`, `ClassificationOutput`, `MultiLabelClassificationOutput`, `RegressionOutput`, `SequenceOutput`, `Adaptor`, `Metric`, `LossInput`, `Split` | mismo nombre |  |
+| no aplica | `AsyncLogger` | escribir unas líneas unas pocas veces por segundo no frena el entrenamiento; un `Observer` propio puede abrir su hilo |  |
+| no aplica | `SupervisedTrainingEventProcessor`, `AsyncProcessorEvaluation`, `AsyncProcessorTraining`, `EventProcessorEvaluation`, `EventProcessorTraining` | el hilo que calcula las métricas de Burn; en forja-rs se leen por grupos en el del entrenamiento |  |
+| no aplica | `EvaluatorComponentTypes`, `EvaluatorComponentTypesMarker`, `TrainingComponents` | tipos internos que atan los genéricos de Burn |  |
+| no aplica | `CustomLearningStrategy`, `SupervisedLearningStrategy`, `TrainingStrategy` | cambiar el bucle por dentro; en forja-rs se escribe otro con `Learner::step` o con `Learner::backward` y `Learner::update` |  |
+| no aplica | `ApplicationLoggerInstaller` | instala un registro global de `tracing`; forja-rs no usa ninguno |  |
 
 ## burn-dataset
 
@@ -683,7 +723,6 @@ Las features de `burn/Cargo.toml`. En forja-rs: `gpu`, `webgl`, `native` y `npu`
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `std` | sin ella Burn compila en `no_std`; forja-rs necesita la librería estándar | `t_ab765b00` |
-| falta | `train`, `tui` | bucle y panel | `t_96302893` |
 | falta | `metrics` | uso de CPU, memoria y GPU | `t_8b1fdcbb` |
 | falta | `rl` | aprendizaje por refuerzo | `t_01541d63` |
 | falta | `autotune`, `autotune-checks`, `capture`, `fusion` | fusión, captura y elegir kernels midiendo; forja-rs usa reglas fijas | `t_90eb5d8d` |
@@ -691,6 +730,7 @@ Las features de `burn/Cargo.toml`. En forja-rs: `gpu`, `webgl`, `native` y `npu`
 | falta | `shard` | tensores repartidos | `t_bac63bb1` |
 | equivalente | `instrument`, `persistence` | `profile::Profile` y `backend::cache`, siempre compilados: apagados no cuestan nada medible |  |
 | equivalente | `audio`, `dataset`, `network`, `sqlite` | features `network`, `datasets`, `audio` y `sqlite` de forja-data |  |
+| equivalente | `train`, `tui` | el crate forja-train y su feature `tui` |  |
 | equivalente | `optim` | el módulo `optim`, siempre |  |
 | equivalente | `store` | módulo `io`, con `io::Remap` |  |
 | equivalente | `safetensors` | módulo `io`, siempre |  |

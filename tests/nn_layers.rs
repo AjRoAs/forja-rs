@@ -814,6 +814,26 @@ fn initializer_distributions() {
     assert_eq!(linear.bias.unwrap().get().to_vec(), bias);
 }
 
+/// What a resumed training needs of a layer that draws numbers.
+#[test]
+fn random_layers_repeat_from_their_state() {
+    let mut rng = Rng::new(12);
+    let x = Tensor::full(-1.0, &[8, 8], &Device::cpu());
+    let layers: [Box<dyn Module>; 3] = [
+        Box::new(GaussianNoise::new(0.5, &mut rng)),
+        Box::new(Dropout::new(0.25, &mut rng)),
+        Box::new(RRelu::new(0.1, 0.3, &mut rng)),
+    ];
+    for layer in &layers {
+        let own = layer.rng().expect("a generator");
+        let state = own.lock().unwrap().state();
+        let first = layer.forward(&x).to_vec();
+        assert_ne!(first, layer.forward(&x).to_vec(), "{}", layer.kind());
+        *own.lock().unwrap() = Rng::new(state);
+        assert_eq!(first, layer.forward(&x).to_vec(), "{}", layer.kind());
+    }
+}
+
 #[test]
 fn random_layers() {
     for dev in devices() {

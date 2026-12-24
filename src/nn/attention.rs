@@ -432,7 +432,7 @@ impl MultiHeadAttention {
         let (s, hidden) = scores(q, k, mask, o);
         let mut w = weights(s, hidden.as_ref(), self.quiet_softmax);
         if self.drops() {
-            w = dropout(&w, self.dropout.p, &mut self.dropout.rng());
+            w = dropout(&w, self.dropout.p, &mut self.dropout.draw());
         }
         self.join(&w.matmul(&repeat_heads(v, self.heads / self.kv_heads)))
     }

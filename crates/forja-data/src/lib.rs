@@ -37,7 +37,7 @@ mod walk;
 pub use dataset::{Dataset, FromFn, InMemory, Iter};
 pub use frame::{Frame, FrameDataset};
 pub use loader::{
-    Batcher, Batches, DataLoader, DataLoaderBuilder, LoaderState, Progress, split_loader,
+    Batcher, Batches, DataLoader, DataLoaderBuilder, LoaderState, Progress, Shards, split_loader,
 };
 pub use transform::{
     Concat, Mapped, Selection, SizeConfig, Sliced, Transform, Windows, iota, shuffled_indices,

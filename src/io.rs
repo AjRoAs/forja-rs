@@ -209,15 +209,19 @@ pub fn save_checkpoint(
     optimizer: &dyn Optimizer,
     meta: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let path = path.as_ref();
-    let mut tensors: BTreeMap<String, Tensor> =
-        params.iter().map(|(n, p)| (n.clone(), p.get())).collect();
-    for (name, t) in optimizer.state() {
-        tensors.insert(format!("{OPTIM}{name}"), t);
-    }
-    let meta = meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let bytes = serialize(&tensors, Some(meta))?;
-    write_atomically(path, &bytes)
+    save_with_metadata(path, &checkpoint_tensors(params, optimizer), meta)
+}
+
+/// The tensors that [`save_checkpoint`] writes, as they are now: later steps do not change them.
+/// Another thread can write them with [`save_with_metadata`] while the training goes on.
+pub fn checkpoint_tensors(
+    params: &[(String, Param)],
+    optimizer: &dyn Optimizer,
+) -> BTreeMap<String, Tensor> {
+    let params = params.iter().map(|(n, p)| (n.clone(), p.get().detach()));
+    let state = optimizer.state().into_iter();
+    let state = state.map(|(n, t)| (format!("{OPTIM}{n}"), t));
+    params.chain(state).collect()
 }
 
 /// Restores what [`save_checkpoint`] wrote into `params` and `optimizer`, and returns the metadata.

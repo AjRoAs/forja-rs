@@ -58,8 +58,8 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Renombrar, filtrar y cargar en parte | ✅ `io::Remap`, con expresiones regulares | 🟡 a mano o con `strict=False` | ✅ `burn-store` |
 | Formato de Burn (`.bpk`) | ✅ lee y escribe | ❌ | ✅ |
 | Carga de datos | ✅ `forja-data`: lotes en varios hilos, orden reproducible, reanudación en el mismo lote, carpetas, SQLite, Parquet y Hugging Face sin Python | ✅ `torch.utils.data`; las fuentes, con otras bibliotecas | ✅ `burn-dataset`; Hugging Face con Python |
-| Métricas | ❌ | 🟡 con otras bibliotecas | ✅ |
-| Bucle de entrenamiento con panel | ❌ | 🟡 con otras bibliotecas | ✅ |
+| Métricas | 🟡 pérdida, acierto y tasa de aprendizaje, y un trait para las propias (`forja-train`) | 🟡 con otras bibliotecas | ✅ |
+| Bucle de entrenamiento con panel | ✅ crate opcional `forja-train`: checkpoints en segundo plano, reanudación bit a bit a mitad de época, parada temprana, varios dispositivos y panel ([sobrecarga](#bucle-de-entrenamiento)) | 🟡 con otras bibliotecas | ✅ |
 | Álgebra lineal | ✅ LU, QR, SVD, Cholesky, `solve`, `det` y normas, con gradientes; las factorizaciones se calculan en la CPU ([tiempos](#álgebra-lineal)). Sin autovalores ni mínimos cuadrados | ✅ | ✅ |
 | Visión: morfología, NMS, componentes conexas | ✅ crate `forja-vision` ([tiempos](#visión-contra-opencv)) | 🟡 NMS, con torchvision | ✅ |
 | Aprendizaje por refuerzo | ❌ | ✅ con TorchRL | ✅ |
@@ -258,6 +258,27 @@ Desde los logits y con su gradiente. Milisegundos, mediana de 3 rondas alternada
 | RNN-T, 100 pasos, lote 4, 4096 clases, 20 etiquetas | **74** | 1920 | 10 | **4,7** | 65 |
 
 La GPU elige las probabilidades que importan y la recurrencia se hace en la CPU, en `f64` y con un hilo por secuencia. Por eso en CUDA pierde contra PyTorch, que la hace en la GPU: entre 2 y 16 veces en CTC. A cambio es el mismo código en todos los dispositivos. No usa logaritmos en cada paso, sino números con el exponente aparte, que no se quedan en 0 aunque el alineamiento tenga probabilidad `e^-40000`.
+
+### Bucle de entrenamiento
+
+Lo que cuesta `forja-train` frente al bucle a mano, con el mismo modelo, datos y pasos. Una época de MNIST, la mejor ronda de 40 en CUDA y de 15 en CPU, intercaladas (`cargo run --release -p forja-train --example overhead -- cuda:0 40`). La máquina estaba a carga 16-50: por eso se da la mejor ronda y no la mediana, que sale entre un 50 % y un 180 % por encima.
+
+| Bucle | CNN, 469 lotes de 128, CUDA | Una capa lineal, 1875 lotes de 32, CUDA | CNN, CPU | Una capa lineal, CPU |
+|---|---|---|---|---|
+| A mano | 0,500 s | 0,415 s | 4,08 s | 0,109 s |
+| `Learner::step` | 0,491 s | 0,439 s (+12 us por lote) | 3,85 s | 0,121 s (+7 us) |
+| `Training`, sin métricas | 0,487 s | 0,457 s (+22 us) | 3,76 s | 0,112 s (+2 us) |
+| `Training`, con pérdida, acierto y tasa | 0,506 s (+12 us) | 0,503 s (+47 us) | 3,90 s | 0,118 s (+5 us) |
+
+La capa lineal es el peor caso: casi todo su tiempo es preparar el lote. En la CNN la diferencia no se distingue del ruido (de -8 % a +1 %).
+
+Repetido con la CNN en otro momento, a carga 11-27, comparando cada bucle con el de mano de su misma ronda (mediana de los cocientes; 40 rondas en CUDA y 20 en Vulkan, las dos en la RTX 5060 Ti):
+
+| Bucle | CUDA | Vulkan |
+|---|---|---|
+| `Learner::step` | x0,997 | x1,015 |
+| `Training`, sin métricas | x0,991 | x1,028 |
+| `Training`, con pérdida, acierto y tasa | x1,016 | x1,001 |
 
 ### Índices, orden y muestreo en CUDA
 

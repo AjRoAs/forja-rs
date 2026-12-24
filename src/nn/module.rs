@@ -33,8 +33,8 @@
 //! ```
 
 use super::{LoraTarget, Param, ParamGroup};
-use crate::{Device, Tensor};
-use std::sync::Arc;
+use crate::{Device, Error, Result, Rng, Tensor};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub trait Module {
     fn forward(&self, x: &Tensor) -> Tensor;
@@ -58,6 +58,12 @@ pub trait Module {
         for (_, child) in self.children_mut() {
             child.set_training(training);
         }
+    }
+
+    /// The generator that a layer draws from while training, such as that of dropout, so that a
+    /// resumed run draws the same numbers: see [`ModuleExt::rng_states`].
+    fn rng(&self) -> Option<&Mutex<Rng>> {
+        None
     }
 
     /// The name of the layer in a summary: by default that of its type.
@@ -265,6 +271,12 @@ pub trait ModuleExt: Module {
     fn unfreeze_group(&self, group: &ParamGroup) {
         self.set_require_grad_group(group, true);
     }
+    /// The state of the generator of every layer that has one, with the path of the layer. With the
+    /// parameters it is all that a model carries from one step to the next, so a checkpoint of a
+    /// model with dropout needs it.
+    fn rng_states(&self) -> Vec<(String, u64)>;
+    /// Restores [`ModuleExt::rng_states`]. Fails, changing nothing, if the layers are not the same.
+    fn set_rng_states(&self, states: &[(String, u64)]) -> Result<()>;
     /// Dropout, noise and batch statistics as while training.
     fn train(&mut self) {
         self.set_training(true);
@@ -318,6 +330,34 @@ impl<M: Module> ModuleExt for M {
                 .unwrap_or_else(|| panic!("no parameter {name} to copy from"));
             p.replace(&q.get().to_device(p.get().device()));
         }
+    }
+    fn rng_states(&self) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        self.visit(&mut |path, m| {
+            if let Some(rng) = m.rng() {
+                let state = rng.lock().unwrap_or_else(PoisonError::into_inner).state();
+                out.push((path.to_string(), state));
+            }
+        });
+        out
+    }
+    fn set_rng_states(&self, states: &[(String, u64)]) -> Result<()> {
+        let own = self.rng_states();
+        if !own.iter().map(|s| &s.0).eq(states.iter().map(|s| &s.0)) {
+            return Err(Error::Format(format!(
+                "generators of the layers {:?}, but the model has {:?}",
+                states.iter().map(|s| &s.0).collect::<Vec<_>>(),
+                own.iter().map(|s| &s.0).collect::<Vec<_>>()
+            )));
+        }
+        let mut states = states.iter();
+        self.visit(&mut |_, m| {
+            if let Some(rng) = m.rng() {
+                let state = states.next().unwrap().1;
+                *rng.lock().unwrap_or_else(PoisonError::into_inner) = Rng::new(state);
+            }
+        });
+        Ok(())
     }
     fn set_require_grad_group(&self, group: &ParamGroup, require_grad: bool) {
         for (_, p) in group.select(&self.params()) {
@@ -434,6 +474,9 @@ impl<M: Module> Module for Reparameterized<M> {
             }
         }
         out
+    }
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        vec![("inner".to_string(), &self.inner)]
     }
     fn set_training(&mut self, training: bool) {
         self.inner.set_training(training);

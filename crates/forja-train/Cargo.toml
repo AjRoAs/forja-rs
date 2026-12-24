@@ -1,0 +1,31 @@
+[package]
+name = "forja-train"
+version = "0.1.0"
+edition = "2024"
+description = "An optional training loop for forja-rs: metrics, checkpoints, early stopping, logs and a terminal panel"
+
+[features]
+default = ["ctrlc"]
+# `Interrupter::on_ctrl_c`
+ctrlc = ["dep:ctrlc"]
+# The panel in the terminal
+tui = ["dep:ratatui"]
+
+[dependencies]
+forja = { package = "forja-rs", path = "../..", default-features = false }
+forja-data = { path = "../forja-data" }
+ctrlc = { version = "3.5", features = ["termination"], optional = true }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
+
+[[example]]
+name = "mnist"
+required-features = ["ctrlc"]
+
+[[example]]
+name = "text_classification"
+required-features = ["ctrlc"]
+
+[dev-dependencies]
+# Every backend, so that the tests run on each device.
+forja = { package = "forja-rs", path = "../.." }
+forja-data = { path = "../forja-data", features = ["datasets"] }

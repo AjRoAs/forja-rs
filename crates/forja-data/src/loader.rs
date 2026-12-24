@@ -27,6 +27,9 @@ impl<I, O, F: Fn(Vec<I>, &Device) -> O + Send + Sync> Batcher<I, O> for F {
     }
 }
 
+/// The pieces of a batch, one per device, with their numbers of items: see [`DataLoader::shard`].
+pub type Shards<O> = Vec<Option<(O, usize)>>;
+
 /// Cuts the order of an epoch into batches.
 type Strategy = dyn Fn(&[usize]) -> Vec<Vec<usize>> + Send + Sync;
 
@@ -375,6 +378,42 @@ impl<I: Send + 'static, O: Send + 'static> DataLoader<I, O> {
     /// The same loader building its batches on `device`, from the first epoch.
     pub fn to_device(&self, device: &Device) -> Self {
         self.with(self.dataset.clone(), device)
+    }
+
+    /// The same batches in the same order, from the same position, each cut into one piece per
+    /// device in proportion to its weight: `[(cuda, 3), (cpu, 1)]` builds the first three quarters
+    /// of the items on `cuda`. With each piece comes its number of items; it is `None` if the batch
+    /// has too few items for that device. The state of the two loaders is interchangeable.
+    pub fn shard(&self, parts: &[(Device, usize)]) -> DataLoader<I, Shards<O>> {
+        let total: usize = parts.iter().map(|p| p.1).sum();
+        assert!(total > 0, "a loader needs a device with some weight");
+        let (parts, batcher) = (parts.to_vec(), self.batcher.clone());
+        let cut = move |items: Vec<I>, _: &Device| {
+            let (count, mut items) = (items.len(), items.into_iter());
+            let (mut seen, mut start) = (0, 0);
+            let pieces = parts.iter().map(|(device, weight)| {
+                seen += weight;
+                let end = count * seen / total;
+                let own: Vec<I> = items.by_ref().take(end - start).collect();
+                start = end;
+                let n = own.len();
+                (n > 0).then(|| (batcher.batch(own, device), n))
+            });
+            pieces.collect()
+        };
+        DataLoader {
+            dataset: self.dataset.clone(),
+            batcher: Arc::new(cut),
+            batch_size: self.batch_size,
+            drop_last: self.drop_last,
+            strategy: self.strategy.clone(),
+            seed: self.seed,
+            sample: self.sample,
+            workers: self.workers,
+            prefetch: self.prefetch,
+            device: self.device.clone(),
+            position: Mutex::new(self.position()),
+        }
     }
 
     /// The same loader over part of the dataset, from the first epoch.

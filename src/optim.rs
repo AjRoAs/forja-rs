@@ -454,7 +454,7 @@ impl Rule for AdamW {
 /// `torch.nn.utils.clip_grad_norm_` does. Returns the norm before clipping, the only thing it reads
 /// from the device.
 pub fn clip_grad_norm(params: &[(String, Param)], grads: &mut Grads, max_norm: f32) -> f32 {
-    scale_to_norm(params, grads, max_norm).map_or(0.0, |norm| norm.item())
+    clip_grad_norm_unread(params, grads, max_norm).map_or(0.0, |norm| norm.item())
 }
 
 /// [`clip_grad_norm`] for browsers: the gradients are scaled by the call, and the future only reads
@@ -464,7 +464,7 @@ pub fn clip_grad_norm_async(
     grads: &mut Grads,
     max_norm: f32,
 ) -> impl Future<Output = f32> + Send + use<> {
-    let norm = scale_to_norm(params, grads, max_norm).map(|norm| norm.item_async());
+    let norm = clip_grad_norm_unread(params, grads, max_norm).map(|norm| norm.item_async());
     async {
         match norm {
             Some(norm) => norm.await,
@@ -473,8 +473,13 @@ pub fn clip_grad_norm_async(
     }
 }
 
-/// The norm before clipping, or `None` without gradients.
-fn scale_to_norm(params: &[(String, Param)], grads: &mut Grads, max_norm: f32) -> Option<Tensor> {
+/// [`clip_grad_norm`] without waiting for the device: the norm before clipping stays there. `None`
+/// without gradients.
+pub fn clip_grad_norm_unread(
+    params: &[(String, Param)],
+    grads: &mut Grads,
+    max_norm: f32,
+) -> Option<Tensor> {
     let leaves: Vec<Tensor> = params.iter().map(|(_, p)| p.get()).collect();
     no_grad(|| {
         let squares = leaves.iter().filter_map(|p| grads.get(p));
