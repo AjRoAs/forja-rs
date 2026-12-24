@@ -1,4 +1,7 @@
-//! Training on several devices at once: data parallelism.
+//! Several devices at once: a pipeline of networks with [`stage`], and training with data
+//! parallelism. To cut one network into parts, see [`crate::placement`].
+//!
+//! # Data parallelism
 //!
 //! Each device holds a full copy of the model and works on its own share of the batch, in a
 //! thread of its own. The gradients are averaged on the first device, where the optimizer steps,
@@ -6,7 +9,53 @@
 //! kinds (a CUDA card and a Vulkan one, say): the exchange goes through the host.
 
 use crate::nn::{Module, Param};
+use crate::tensor::inherit_modes;
 use crate::{Device, Grads, Tensor, no_grad};
+use std::thread::Scope;
+
+/// One step of a pipeline: runs `f` over `input` in a thread of its own and hands on the results in
+/// order. While the next step works on an item, this one gets the following item ready, so the
+/// networks of a program, each on its device, work at the same time.
+///
+/// At most one result waits for the next step, which bounds the memory. `f` should return tensors
+/// that are already on the device of the next step: [`Tensor::to_device`] is also what makes this
+/// thread wait for its GPU. [`no_grad`] and [`crate::autocast`] hold in the thread if they hold
+/// here. A panic in `f` ends the results and reappears at the end of the scope.
+///
+/// In a browser, which has no threads here, every step runs when its result is asked for.
+///
+/// ```
+/// use forja::{Device, Tensor, parallel::stage};
+/// let (first, second) = (Device::cpu(), Device::cpu());
+/// let sums: Vec<f32> = std::thread::scope(|s| {
+///     let inputs = (1..4).map(|i| Tensor::full(i as f32, &[2], &first));
+///     let encoded = stage(s, inputs, |x| (&x * 2.0).to_device(&second));
+///     encoded.map(|x| x.sum().item()).collect()
+/// });
+/// assert_eq!(sums, [4.0, 8.0, 12.0]);
+/// ```
+pub fn stage<'s, T: 's, U: Send + 's>(
+    scope: &'s Scope<'s, '_>,
+    input: impl Iterator<Item = T> + Send + 's,
+    mut f: impl FnMut(T) -> U + Send + 's,
+) -> impl Iterator<Item = U> + Send + 's {
+    if cfg!(target_arch = "wasm32") {
+        let results: Box<dyn Iterator<Item = U> + Send + 's> = Box::new(input.map(f));
+        return results;
+    }
+    let (send, receive) = std::sync::mpsc::sync_channel(0);
+    let modes = inherit_modes();
+    scope.spawn(move || {
+        modes();
+        for item in input {
+            // Nobody wants the rest once the receiver is gone.
+            if send.send(f(item)).is_err() {
+                break;
+            }
+        }
+    });
+    Box::new(receive.into_iter())
+}
 
 pub struct DataParallel<M> {
     replicas: Vec<Replica<M>>,

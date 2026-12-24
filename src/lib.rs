@@ -20,6 +20,7 @@ pub mod nn;
 pub mod optim;
 pub mod parallel;
 pub mod profile;
+pub mod placement;
 mod quant;
 mod rng;
 pub mod scheme;

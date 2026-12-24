@@ -437,6 +437,29 @@ Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva
 
 La memoria liberada se guarda para reutilizarla: en CUDA, HIP y OpenCL, hasta el doble del máximo que el programa llegó a usar a la vez; en Vulkan, hasta ese máximo (antes, 512 MiB en todos, que sigue siendo el mínimo): cada `cuMemFree` espera a la GPU, y SD Turbo en `bf16` pasaba así 3,0 de cada 5,9 s. A cambio, el proceso no devuelve esa memoria a otros programas hasta que termina o le falta. En Vulkan, un buffer que se suelta sigue ocupando hasta que termina el trabajo en cola que lo usa, y mientras tanto se crean otros: SD Turbo pasaba así de 14 GB, y ahora ronda los 4,4. Si aun así se sueltan más de 512 MiB, forja-rs espera a la GPU antes de pedir otro. En navegadores, que no pueden esperar, se guardan 512 MiB como máximo.
 
+## Un modelo en varios dispositivos
+
+Para inferencia. Dos formas, que se pueden combinar:
+
+| `--device` | Qué hace |
+|---|---|
+| `cuda:0+cpu` | Llena la GPU desde el final del modelo y deja lo que no cabe en la CPU |
+| `20@cuda:0+cpu` | Los 20 últimos bloques y la salida en la GPU, como `-ngl 21` de llama.cpp (que cuenta la salida) |
+| `8@cuda:0+4@gpu:1+cpu` | Los que hagan falta, de cualquier tipo |
+| `auto` | Mide un bloque en cada GPU y en la CPU, y elige |
+| `cuda:0,text=xdna,vae=hip:0` | Cada red del programa en su dispositivo |
+
+**Cortar un modelo por bloques: `Setup::place`.** El programa dice cómo se llaman los pesos de cada bloque (`placement::Blocks`), y a partir de ahí `Weights` lee cada tensor directamente a su dispositivo. El modelo solo tiene que llamar a `x.to_device(..)` antes de cada bloque, que no cuesta nada si no cambia de dispositivo: solo hay copias en las fronteras.
+
+- **Memoria:** cuenta los pesos en el tipo en que se cargan, lo que declare el programa por bloque (la caché) y 512 MiB para calcular, contra `Device::free_memory`, que respeta `Device::limit_memory`. Los dispositivos que usan la memoria del sistema (CPU, NPU y GPU integradas) la comparten, y se cuenta una vez.
+- **Pesos atados:** una tabla que es también la matriz de salida se copia en los dos dispositivos solo si el modelo queda cortado.
+- **Sin memoria conocida** (Metal, DX12) hay que escribir el número de bloques.
+- **`auto`** carga el primer bloque en cada dispositivo, mide lo que tarda y lo que cuesta llevar y traer el estado, y elige el reparto más rápido de los que caben. Si el modelo cabe entero en uno, solo lo corta si espera ganar más de un 5 %. No prueba las NPU, y usa cada tarjeta por una sola API. `Placement::measured` devuelve los tiempos.
+
+**Redes distintas a la vez: `Setup::part` y `parallel::stage`.** `stage` ejecuta cada red en su hilo y pasa los resultados en orden: mientras la segunda trabaja con un elemento, la primera prepara el siguiente. Con un solo elemento no hay nada que solapar. Una red que no se puede cortar pide `Setup::whole`, que rechaza `cuda:0+cpu`.
+
+**Cuándo compensa.** Para meter un modelo que no cabe, siempre que la alternativa sea la CPU sola. Si cabe en la GPU rápida, cortarlo lo hace más lento: los bloques van uno detrás de otro y manda el dispositivo lento. [Tiempos](COMPARATIVA.md#un-modelo-repartido).
+
 ## Pesos de cualquier formato
 
 ```rust

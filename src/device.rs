@@ -187,12 +187,23 @@ impl Device {
     }
 
     /// The memory of the device now: that of the host for the CPU (on Linux) and the NPUs. `None`
-    /// if the driver does not tell, as Metal and DX12. See [`Device::memory`].
+    /// if the driver does not tell, as Metal and DX12. `free` is what this program can still take,
+    /// with its idle buffers and no more than [`Device::limit_memory`] lets it. See
+    /// [`Device::memory`].
     pub fn free_memory(&self) -> Option<DeviceMemory> {
-        self.0.memory().or_else(|| match self.id() {
-            id if id.starts_with("gpu:") => Device::memory(&id),
+        let usage = self.memory_usage().unwrap_or_default();
+        let mut memory = self.0.memory().or_else(|| match self.id() {
+            id if id.starts_with("gpu:") => {
+                let mut m = Device::memory(&id)?;
+                m.free += usage.idle;
+                Some(m)
+            }
             _ => None,
-        })
+        })?;
+        if let Some(limit) = usage.limit {
+            memory.free = memory.free.min(limit.saturating_sub(usage.used));
+        }
+        Some(memory)
     }
 
     /// Memory of a device by its id, when its driver tells. For `gpu:N` it is the local memory, from

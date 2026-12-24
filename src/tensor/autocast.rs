@@ -39,6 +39,13 @@ pub fn autocast<T>(dtype: DType, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+pub(super) fn mode() -> Option<DType> {
+    PRODUCTS.get()
+}
+pub(super) fn set_mode(products: Option<DType>) {
+    PRODUCTS.set(products);
+}
+
 /// The type products on `device` round their operands to, if any.
 pub(crate) fn active(device: &Device) -> Option<DType> {
     PRODUCTS.get().filter(|&ty| device.0.half_products(ty))

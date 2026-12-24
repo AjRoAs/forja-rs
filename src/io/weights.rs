@@ -7,6 +7,7 @@ use super::{
     BurnPack, PtFile, Remap, SafeFile, TensorSource, burnpack, format_err, save_with_metadata,
 };
 use crate::nn::{Checkpoint, QuantLinear, gptq_bits};
+use crate::placement::Placement;
 use crate::{BlockFormat, BlockWeight, DType, Device, Error, Result, Tensor};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
@@ -179,6 +180,7 @@ pub struct Weights {
     recipe: Recipe,
     imatrix: Option<Arc<Imatrix>>,
     device: Device,
+    placement: Option<Placement>,
 }
 
 impl Weights {
@@ -272,13 +274,29 @@ impl Weights {
             recipe: Recipe::new(),
             imatrix: None,
             device: Device::cpu(),
+            placement: None,
         })
     }
 
     /// The device to read tensors to. The CPU at first.
     pub fn to(mut self, device: &Device) -> Weights {
         self.device = device.clone();
+        self.placement = None;
         self
+    }
+
+    /// Reads each tensor to the device that `placement` gives for its name, in place of the one of
+    /// [`Weights::to`]. [`Setup::place`](crate::Setup::place) does it.
+    pub fn place(mut self, placement: Placement) -> Weights {
+        self.placement = Some(placement);
+        self
+    }
+
+    /// The device that a tensor is read to.
+    pub fn device_of(&self, name: &str) -> &Device {
+        self.placement
+            .as_ref()
+            .map_or(&self.device, |p| p.device_of(name))
     }
 
     pub fn device(&self) -> &Device {
@@ -458,16 +476,22 @@ impl Weights {
     /// The matrix of a linear layer, `[outputs, inputs]`, in whatever storage the recipe gives:
     /// only [`Weight::product`] multiplies by all of them.
     pub fn weight(&self, name: &str) -> Result<Weight> {
-        Ok(self.converted(name)?.to_device(&self.device))
+        self.weight_on(name, self.device_of(name))
+    }
+
+    /// [`Weights::weight`] on another device.
+    pub fn weight_on(&self, name: &str, device: &Device) -> Result<Weight> {
+        Ok(self.converted(name)?.to_device(device))
     }
 
     /// A tensor. One in blocks is opened: they are only for [`Weights::weight`], so where the
     /// recipe asks for them it is stored as [`Recipe::float`] says.
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
-        self.tensor_on(name, &self.device)
+        self.tensor_on(name, self.device_of(name))
     }
 
-    fn tensor_on(&self, name: &str, device: &Device) -> Result<Tensor> {
+    /// [`Weights::tensor`] on another device.
+    pub fn tensor_on(&self, name: &str, device: &Device) -> Result<Tensor> {
         let info = self.info(name);
         let t = match info.and_then(|i| i.loads) {
             Some(Storage::Blocks(_)) => self.recipe.plain(self.read(name)?.tensor()),
@@ -488,19 +512,19 @@ impl Weights {
             .collect()
     }
 
+    /// The bytes of a tensor as [`Weights::weight`] returns it, without reading it.
+    pub fn bytes(&self, name: &str) -> Option<usize> {
+        Some(loaded_bytes(&self.info(name)?))
+    }
+
     /// How many tensors [`Weights::weight`] returns in each storage, and their bytes.
     pub fn summary(&self) -> BTreeMap<String, (usize, usize)> {
         let mut out: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         for info in self.names().filter_map(|n| self.info(n)) {
-            let len: usize = info.shape.iter().product();
-            let (name, bytes) = match info.loads {
-                Some(Storage::Plain(d)) => (Storage::Plain(d).to_string(), d.bytes(len)),
-                Some(s @ Storage::Blocks(f)) => (s.to_string(), len * f.bits() / 8),
-                None => ("unsupported".into(), 0),
-            };
+            let name = info.loads.map_or("unsupported".into(), |s| s.to_string());
             let entry = out.entry(name).or_default();
             entry.0 += 1;
-            entry.1 += bytes;
+            entry.1 += loaded_bytes(&info);
         }
         out
     }
@@ -587,6 +611,15 @@ impl TensorSource for Weights {
     /// As [`Weights::tensor`], on another device.
     fn tensor(&self, name: &str, device: &Device) -> Result<Tensor> {
         self.tensor_on(name, device)
+    }
+}
+
+fn loaded_bytes(info: &Info) -> usize {
+    let len: usize = info.shape.iter().product();
+    match info.loads {
+        Some(Storage::Plain(d)) => d.bytes(len),
+        Some(Storage::Blocks(f)) => len * f.bits() / 8,
+        None => 0,
     }
 }
 

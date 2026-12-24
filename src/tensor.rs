@@ -144,6 +144,15 @@ pub fn no_grad<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Gives a new thread the modes of this one: [`no_grad`] and [`autocast::autocast`].
+pub(crate) fn inherit_modes() -> impl FnOnce() + Send {
+    let (no_grad, products) = (NO_GRAD.get(), autocast::mode());
+    move || {
+        NO_GRAD.set(no_grad);
+        autocast::set_mode(products);
+    }
+}
+
 fn numel(shape: &[usize]) -> usize {
     shape.iter().product()
 }

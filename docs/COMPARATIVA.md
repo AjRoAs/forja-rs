@@ -42,7 +42,8 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Perfilado por capa | ✅ por capa y kernel, con gradientes, en el reloj del dispositivo y con el límite de este; se guarda y se compara. Una GPU cada vez | ✅ `torch.profiler` | ✅ `burn-instrument`, también con varias GPU |
 | Errores de la GPU capturables | ✅ `forja::attempt` | ✅ `torch.cuda.OutOfMemoryError` | ✅ `Result` en las lecturas |
 | Kernels compilados en disco | ✅ HIP, OpenCL, Vulkan y los propios de CUDA | ✅ los de `torch.compile`; los demás ya vienen compilados | ✅, y las variantes elegidas midiendo |
-| Varias GPU | 🟡 paralelismo de datos, también entre GPU de distinto tipo; el intercambio pasa por la CPU y el modelo no se reparte | ✅ | ✅ |
+| Varias GPU | 🟡 paralelismo de datos, también entre GPU de distinto tipo; el intercambio pasa por la CPU, y el modelo no se reparte al entrenar | ✅ | ✅ |
+| Un modelo entre CPU, GPU y NPU, para inferencia | ✅ por bloques, a mano, según la memoria libre o midiendo; y redes distintas a la vez, cada una en su dispositivo | 🟡 `device_map` de accelerate, por memoria y sin medir | 🟡 a mano, moviendo módulos y tensores |
 | Reanudar un entrenamiento | ✅ modelo, optimizador y generador en un archivo; reanudado da los mismos pesos, bit a bit | ✅ | ✅ |
 | Recorte de gradientes | ✅ por la norma conjunta, por la de cada parámetro y por valor | ✅ | ✅ |
 | Planificadores de la tasa de aprendizaje | ✅ escalones, exponencial, coseno, lineal, en secuencia, Noam, producto, suma y media, `OneCycleLR` (también el momento) y `ReduceLROnPlateau` (`Plateau`) | ✅ | 🟡 escalones, exponencial, coseno, lineal, en secuencia, Noam y combinados; ❌ `ReduceLROnPlateau`, `OneCycleLR` |
@@ -566,6 +567,22 @@ En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empeza
 - **Lo que queda en SD** está sobre todo en el VAE (0,20 contra 0,09 s): sumas, normalizaciones y ventanas, que siguen en `f32` o pasan por memoria.
 - **Precisión:** en `f16` y `bf16` forja-rs queda más cerca de la imagen de referencia que PyTorch en el mismo tipo ([tabla](../../imagine-rs/README.md#dispositivo-tipo-y-cuantización)), porque solo redondea los operandos de los productos.
 - **LLM:** en inferllm-rs, `--dtype f16` lee un prompt de 512 tokens de 1,6 a 2,6 veces más rápido (Qwen3-0.6B `f32`: de 8.000 a 20.700 tokens/s; Qwen3-4B `Q4_K_M`: de 1.050 a 2.140). Al generar solo gana con pesos sin cuantizar.
+
+### Un modelo repartido
+
+`--device N@cuda:0+cpu` en inferllm-rs contra llama.cpp b13548 con el mismo reparto, en tokens/s y con la proporción de cada ronda. RTX 5060 Ti y CPU, 6 hilos por programa, con otros procesos ocupando 14-19 de los 20 hilos:
+
+| Modelo | Capas en la GPU | Rondas | Leer 128 tokens: inferllm-rs / llama.cpp | Generar: inferllm-rs / llama.cpp |
+|---|---|---:|---|---|
+| Qwen3-8B `f32`, 32,8 GB | 12 de 36 | 2 | 9,4 / 34 y 15 / 40 (0,27 y 0,37) | 0,85 / 2,1 y 1,2 / 2,7 (0,40 y 0,44) |
+| Qwen3-8B `Q8_0` | 18 de 36 | 3 | 32 / 82 (0,23 a 0,42) | 3,7 / 1,8 (1,37 a 2,05) |
+| Llama 3.2 1B `f32` | 8 de 16 | 3 | 60 / 157 (0,27 a 0,43) | 7,5 / 2,5 (1,21 a 2,99) |
+| Llama 3.2 1B `f32`, repetido | 8 de 16 | 3 | 63 / 154 (0,31 a 0,41) | 8,4 / 7,3 (0,51 a 2,89) |
+
+- **llama.cpp lee el prompt 2,5 a 4 veces más rápido,** igual que con todo en la CPU: la causa principal son los productos en CPU, no el reparto. Y con Qwen3-8B en `f32` también genera más del doble de rápido. En las otras filas, generar queda dentro del ruido.
+- **`auto`** va a la par del mejor dispositivo solo (0,99 y 1,03 de mediana, con el control en 1,00), también cuando la CPU y la GPU se llevan un 20 %. [Detalle](../../inferllm-rs/docs/RESULTADOS.md#modelo-repartido-entre-dispositivos).
+- **Las copias cuestan poco:** llevar y traer el estado de un token (4 KB) tarda 42-60 µs en la Radeon por Vulkan, contra 0,3-9 ms por bloque.
+- **Partes a la vez,** SD Turbo, 16 imágenes seguidas, segundos por imagen en 2-3 rondas alternadas: todo en la RTX **0,37-0,46**; con el texto en la XDNA, 0,49-0,70; con el VAE en la Radeon, 2,1-2,2. En esta máquina repartir las partes libera memoria de la RTX, pero no acelera.
 
 ## Productos por dispositivo, cuantización y formato
 
