@@ -1,8 +1,8 @@
 """Runs a timing program alone: one at a time on this machine, with the heavy programs of other cards paused.
 
-Usage: python scripts/bench_quiet.py [--limit SECONDS] [--all] COMMAND...   (output goes through; default limit 180)
-Compilers go on during a run on a GPU; `--all`, or `cpu` among the arguments, pauses them too. After a run the machine
-is left to the others for as long as it took. Keep each run short: everybody else waits. A helper process resumes the others even if this one is killed.
+Usage: python scripts/bench_quiet.py [--limit SECONDS] [--all] COMMAND...   (output goes through; default and longest limit 60)
+Compilers go on during a run on a GPU; `--all`, or `cpu` among the arguments, pauses them too, and
+then the machine is left to them for as long as the run took. Keep each run short: everybody else waits. A helper process resumes the others even if this one is killed.
 """
 import fcntl
 import os
@@ -14,6 +14,7 @@ import time
 BOARDS = os.path.expanduser("~/.hermes/kanban/boards/")
 # Not `forja-bench.lock`: older copies of this script, which paused the agents themselves, fail on that name.
 LOCK = os.path.expanduser("~/.cache/forja-bench-turn.lock")
+LONGEST = 60.0  # seconds; a dozen cards wait in line
 # The interpreter of the agents. One that stands still for 20 s is taken for dead and its card starts again.
 AGENTS = os.path.expanduser("~/.hermes/tools/")
 # Never paused: agents, shells and what they talk through.
@@ -102,14 +103,14 @@ def watch(root, everything):
 
 
 def main():
-    args, limit, everything = sys.argv[1:], 180.0, False
+    args, limit, everything = sys.argv[1:], LONGEST, False
     if args[:1] == ["--watch"]:
         return watch(int(args[1]), args[2] == "all")
     while args and args[0] in ("--limit", "--all"):
         if args.pop(0) == "--all":
             everything = True
         else:
-            limit = float(args.pop(0))
+            limit = min(float(args.pop(0)), LONGEST)
     everything = everything or "cpu" in args
     with open(LOCK, "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -117,7 +118,7 @@ def main():
         lock.seek(0)
         owed = lock.read().strip()
         rest = float(owed) - time.time() if owed.replace(".", "", 1).isdigit() else 0
-        time.sleep(min(max(rest, 0), 180))
+        time.sleep(min(max(rest, 0), LONGEST))
         start = time.time()
         helper = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--watch", str(os.getpid()), "all" if everything else "gpu"],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
@@ -131,7 +132,7 @@ def main():
             helper.stdin.close()
             helper.wait()
             lock.truncate(0)
-            lock.write(f"{2 * time.time() - start:.1f}")
+            lock.write(f"{2 * time.time() - start if everything else time.time():.1f}")
             lock.flush()
 
 
