@@ -8,12 +8,15 @@ use crate::backend::planar::{Planar, Winograd};
 
 /// Work items per side of a workgroup of the product.
 const SIDE: usize = 8;
-/// Tiles that a work item of the product computes, for 8 filters: `SIDE` apart, as in `conv.rs`.
+/// Most tiles that a work item of the product computes, for 8 filters: `SIDE` apart, as in `conv.rs`.
 const ROW: usize = 8;
 /// Fewest input channels.
 const CHANNELS: usize = 48;
-/// Tiles of 4x4 outputs, over all images, from which transforming the kernels pays.
+/// Tiles of 4x4 outputs, over all images, from which transforming the kernels pays. On discrete GPUs
+/// `FEW` are enough for kernels of up to `LIGHT` bytes once transformed.
 const TILES: usize = 64;
+const FEW: usize = 16;
+const LIGHT: u64 = 24 << 20;
 /// Pairs of channels from which the gradient of the kernel goes this way: its products have a
 /// workgroup for 64 by 64 channels, and fewer of them would leave the GPU idle.
 const PAIRS: usize = 64 * 64;
@@ -166,8 +169,8 @@ let at = min(to, vec4<u32>(p[3] - 1u)) * p[5] + min(ch, p[2] - 1u) * p[6];
 
 /// `p`: tiles, blocks of channels, blocks of filters. For each of the 36 values of a tile, which are
 /// the workgroups along z, the product of the image `x` `[36, blocks, tiles]` and the kernels `w`
-/// `[36, fours, blocks, 4]`, as `[36, fours, tiles]`.
-fn product() -> String {
+/// `[36, fours, blocks, 4]`, as `[36, fours, tiles]`. A work item computes `across` tiles.
+fn product(across: usize) -> String {
     let mut s = header("vec4<f32>", &[("x", "vec4<f32>"), ("w", "vec4<f32>")]);
     s += &format!(
         "@compute @workgroup_size({SIDE}, {SIDE})
@@ -180,16 +183,16 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
     let next = select(0u, {SIDE}u * blocks * 4u, four + {SIDE}u < fours);
     var k = (id.z * fours + four) * blocks * 4u;
 ",
-        SIDE * ROW,
+        SIDE * across,
         SIDE * 2
     );
-    s += &(0..ROW)
+    s += &(0..across)
         .map(|j| format!("    var at{j} = start + min(first + {}u, tiles - 1u);\n", j * SIDE))
         .collect::<String>();
-    s += &each(ROW, 2, |j, t| format!("    var r{j}{t} = vec4<f32>();\n"));
+    s += &each(across, 2, |j, t| format!("    var r{j}{t} = vec4<f32>();\n"));
     s += "    for (var b = 0u; b < blocks; b++) {\n";
     s += &each(2, 4, |t, i| format!("        let w{i}{t} = w[k + {t}u * next + {i}u];\n"));
-    for j in 0..ROW {
+    for j in 0..across {
         s += &format!("        let x{j} = x[at{j}];\n        at{j} += tiles;\n");
         s += &each(2, 4, |t, i| {
             let lane = ["xxxx", "yyyy", "zzzz", "wwww"][i];
@@ -197,7 +200,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
         });
     }
     s += "        k += 4u;\n    }\n";
-    s += &each(2, ROW, |t, j| {
+    s += &each(2, across, |t, j| {
         let (j_at, four) = (j * SIDE, t * SIDE);
         format!(
             "    if (first + {j_at}u < tiles && four + {four}u < fours) {{
@@ -305,7 +308,8 @@ impl Gpu {
         }
         let tiles = c.n * c.tiles().iter().product::<usize>();
         let kernels = 36 * 4 * 16 * c.from.div_ceil(4) as u64 * c.to.div_ceil(4) as u64;
-        c.from >= CHANNELS && c.to > 0 && tiles >= TILES && kernels <= self.max_bytes
+        let least = if !self.integrated && kernels <= LIGHT { FEW } else { TILES };
+        c.from >= CHANNELS && c.to > 0 && tiles >= least && kernels <= self.max_bytes
     }
 
     /// Tiles at a time: as many as fill whole workgroups of the product.
@@ -394,10 +398,12 @@ impl Gpu {
                 [down, across],
                 [c.from, h, w, c.padding],
             );
-            let size = [tiles.div_ceil(SIDE * ROW) as u32, fours.div_ceil(2 * SIDE) as u32, 36];
+            // Few tiles would leave half of each workgroup idle.
+            let row = if tiles <= SIDE * ROW / 2 { ROW / 2 } else { ROW };
+            let size = [tiles.div_ceil(SIDE * row) as u32, fours.div_ceil(2 * SIDE) as u32, 36];
             let inputs = [raw(&image_part), raw(&kernels)];
             let p = words(&[tiles, blocks, fours]);
-            self.run_into("winograd_product", product, raw(&product_part), &inputs, p, size);
+            self.run_into(&format!("winograd_product_{row}"), || product(row), raw(&product_part), &inputs, p, size);
             let [h, w] = c.into;
             let source = ("winograd_result", result);
             self.winograd_tiles(source, [&out, &product_part], fours * tiles, at, [down, across], [c.to, h, w, 0]);

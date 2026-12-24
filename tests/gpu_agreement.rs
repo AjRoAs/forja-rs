@@ -104,6 +104,8 @@ fn winograd_convolutions_agree_with_the_cpu() {
         ([2, 48, 33, 40], 53, 2),
         ([2, 52, 31, 33], 60, 4),
         ([1, 64, 130, 127], 64, 1),
+        // So few tiles that WGSL halves the workgroups of the product.
+        ([2, 67, 14, 13], 75, 1),
     ];
     for (xs, out, padding) in cases {
         let x = Tensor::randn(&xs, &mut rng, &Device::cpu());
@@ -116,7 +118,8 @@ fn winograd_convolutions_agree_with_the_cpu() {
 }
 
 /// Which kernels run, since the slow ways give the same values: large 3x3 convolutions and both of
-/// their gradients by Winograd, and nothing that copies the windows.
+/// their gradients by Winograd, and nothing that copies the windows. With many channels and few
+/// pixels, the direct product of a discrete GPU is cut, which takes a sum.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn vulkan_convolutions_take_the_fast_way() {
@@ -130,10 +133,21 @@ fn vulkan_convolutions_take_the_fast_way() {
         };
         let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
         let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
-        for want in ["winograd_product", "winograd_weight_product"] {
+        for want in ["winograd_product_8", "winograd_weight_product"] {
             assert!(names.contains(&want), "{dev:?} ran {names:?} without {want}");
         }
         assert!(!names.iter().any(|n| n.starts_with("conv2d")), "{dev:?} ran {names:?}");
+
+        if dev.name().contains("NVIDIA") {
+            let x = Tensor::randn(&[1, 640, 16, 16], &mut rng, &dev);
+            let w = Tensor::randn(&[640, 640, 3, 3], &mut rng, &dev);
+            let run = || x.conv2d(&w, 1, 1).to_vec().len();
+            let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
+            let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+            for want in ["conv2d_2_plain", "rsum_f32"] {
+                assert!(names.contains(&want), "{dev:?} ran {names:?} without {want}");
+            }
+        }
     }
 }
 
@@ -388,7 +402,7 @@ fn grouped_and_dilated_convolutions_agree_with_the_cpu() {
 fn large_grouped_and_strided_convolutions_agree_with_the_cpu() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(25);
-    let cases: [(&[usize], &[usize], usize, ConvOptions); 17] = [
+    let cases: [(&[usize], &[usize], usize, ConvOptions); 19] = [
         (&[2, 30, 700], &[35, 6, 9], 5, ConvOptions::default().padding(&[4])),
         (&[3, 21, 900], &[13, 21, 3], 1, ConvOptions::default().padding(&[3]).dilation(&[3])),
         (&[2, 18, 61, 58], &[27, 6, 3, 4], 3, ConvOptions::default().stride(&[2, 1]).padding(&[1, 2])),
@@ -407,6 +421,9 @@ fn large_grouped_and_strided_convolutions_agree_with_the_cpu() {
         // Work items with four tiles of filters, going forward and in the gradient of the image.
         (&[2, 150, 21, 23], &[133, 150, 1, 1], 1, ConvOptions::default()),
         (&[1, 131, 33, 35], &[262, 131, 3, 3], 1, ConvOptions::default().stride(&[2, 2]).padding(&[1, 1])),
+        // Few workgroups, whose channels a discrete GPU cuts: also groups, and unequal parts.
+        (&[1, 518, 13, 14], &[39, 518, 3, 3], 1, ConvOptions::default().padding(&[1, 1])),
+        (&[1, 96, 200], &[70, 48, 50], 2, ConvOptions::default().padding(&[7])),
         // The gradient of the image falls back to copies.
         (&[2, 24, 4000], &[6, 12, 5], 2, ConvOptions::default().stride(&[3])),
         (&[2, 24, 4000], &[6, 24, 3], 1, ConvOptions::default().stride(&[2]).dilation(&[3])),

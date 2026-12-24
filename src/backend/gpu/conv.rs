@@ -16,6 +16,13 @@ const SIDE: usize = 8;
 fn pixels(tiles: usize) -> usize {
     if tiles == 4 { 4 } else { 8 }
 }
+/// With fewer workgroups than `FILL`, part of a discrete GPU has nothing to do: its products are then
+/// cut until there are `BUSY`, with at least `BUSY_TAPS` loads of the image for each pixel.
+const FILL: usize = 192;
+const BUSY: usize = 1280;
+const BUSY_TAPS: usize = 256;
+/// Pixels up to which a discrete GPU is faster with 2 tiles of filters by work item than with 4.
+const NARROW: usize = 1024;
 /// Words of windows up to which copying them costs less than packing the image and the kernel.
 const FEW: usize = 1 << 17;
 /// Work items that a kernel gradient should have, and the fewest windows for one of them.
@@ -65,15 +72,16 @@ struct Launch {
 
 impl Launch {
     /// The product of `[images, channels, filters]` for `count` pixels, with the channels cut into
-    /// about `parts`. `None` if it takes more groups than there can be.
-    fn new([n, from, to]: [usize; 3], parts: usize, count: usize) -> Option<Launch> {
+    /// about `parts`, and at most `most` tiles by work item. `None` if it takes more groups than
+    /// there can be.
+    fn new([n, from, to]: [usize; 3], parts: usize, count: usize, most: usize) -> Option<Launch> {
         let (blocks, fours) = (from.div_ceil(4), to.div_ceil(4));
         // As many as fill a workgroup.
         let tiles = match fours {
             _ if to == 1 => 0,
             1 => 1,
             2..32 => 2,
-            _ => 4,
+            _ => most,
         };
         let across = SIDE * pixels(tiles);
         let step = blocks.div_ceil(parts);
@@ -99,6 +107,10 @@ fn split(c: &Planar) -> [usize; 3] {
 }
 
 impl Gpu {
+    fn most_tiles(&self, pixels: usize) -> usize {
+        if !self.integrated && pixels <= NARROW { 2 } else { 4 }
+    }
+
     /// [`Backend::conv2d`], and the same with groups, dilation and any strides, or `None` where
     /// copying the windows is better.
     pub(super) fn conv_in_place(&self, x: &Buf, weight: &Buf, c: Planar) -> Option<Buf> {
@@ -113,7 +125,16 @@ impl Gpu {
         let l = lh * lw;
         // Few pixels and filters leave the GPU idle: the channels are then cut, and summed after.
         let (parts, _) = split_inner(&MatMul { batch: n, m: to, k: c.taps(), n: l, ta: false, tb: false });
-        let launch = Launch::new(sizes, parts, l)?;
+        let tiles = self.most_tiles(l);
+        let mut launch = Launch::new(sizes, parts, l, tiles)?;
+        let groups = launch.size.iter().map(|&g| g as usize).product::<usize>();
+        if !self.integrated && groups < FILL {
+            let most = from.div_ceil(4) * c.kernel[0] * c.kernel[1] / BUSY_TAPS;
+            let wanted = BUSY.div_ceil(groups / launch.parts).min(most);
+            if wanted > launch.parts {
+                launch = Launch::new(sizes, wanted, l, tiles)?;
+            }
+        }
         let walks = Walks {
             pixels: Walk { start: 0, rows: (lh, c.stride[0] * pw), cols: (lw, c.stride[1]) },
             result: Walk::dense([lh, lw]),
@@ -153,7 +174,8 @@ impl Gpu {
                 kernel: Walk { start: y.tap * k[1] + x.tap, rows: (y.taps, s[0] * k[1]), cols: (x.taps, s[1]) },
                 planes: [full[0] * full[1], h * w, k[0] * k[1]],
             };
-            products.push((Launch::new([n, from, to], 1, y.pixels * x.pixels)?, walks));
+            let count = y.pixels * x.pixels;
+            products.push((Launch::new([n, from, to], 1, count, self.most_tiles(count))?, walks));
         }
         let image = self.pack_image(g, [n, from], [lh, lw], full, margin);
         let kernel = self.pack_kernel(weight, &c, true);
