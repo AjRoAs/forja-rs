@@ -71,6 +71,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - Calibrar descartando valores extremos: ahora usa el mínimo y el máximo vistos.
    - Hailo: solo se detecta. Su compilador es cerrado y pide registro.
 10. **Navegador, lo que falta:**
+   - **Firefox con WebGPU** falla a ratos en `scripts/web.py` («GPU readback failed»), en una prueba distinta cada vez, también con versiones anteriores. Causa sin conocer (`t_4dcf42fd`).
    - WebGL 2 solo se ha probado en Linux: faltan Android, Safari y Windows, y Firefox con una GPU real.
    - La división en WebGL 2 no redondea como la de la CPU (`tests/behavior.rs` falla en la Radeon): mueve empates al cuantizar (tarjeta t_fe4b76a9).
    - La división en Vulkan da 0 con divisores mayores de 8,5e37, porque el hardware calcula `1 / y` y ese inverso es subnormal. Tampoco conserva los subnormales.
