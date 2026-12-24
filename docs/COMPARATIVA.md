@@ -519,6 +519,7 @@ Regla 5 de la [hoja de ruta](HOJA_DE_RUTA.md#reglas-de-diseño): todo producto, 
 | Producto | cpu | cuda:0 | gpu:0 | opencl:0 | hip:0 | xdna |
 |---|---|---|---|---|---|---|
 | inferllm-rs (Qwen3-0.6B) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| inferllm-rs, GPTQ, AWQ y bitsandbytes publicados (4) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | imagine-rs, DiT-XL/2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ 34 dB |
 | imagine-rs, SD Turbo | ✅ | ✅ | ❌ el VAE pide un buffer de 2,4 GB | ✅ | ✅ | ✅ |
 | speak-rs, translate-rs (1) | ✅ | ✅ | ✅ | — | ✅ | — |
@@ -547,11 +548,13 @@ En CPU. inferllm-rs se compara con sus pesos `f32`, en las 5 opciones más proba
 
 | Producto | safetensors | GGUF | `.pt`, `.pth`, `.bin` | `.bpk` |
 |---|---|---|---|---|
-| inferllm-rs | ❌ (4) | ✅ | ❌ (4) | ❌ (4) |
+| inferllm-rs | ✅ (4) | ✅ | ✅ (5) | — |
 | imagine-rs | ✅ | — | ✅ DiT original | — |
 | forja-rs, `io::Weights` (`tests/weights.rs`) | ✅ | ✅ | ✅ | ✅ |
 
-(4) La configuración y el tokenizador solo se leen de GGUF.
+(4) Directorios de Hugging Face, con `config.json` y `tokenizer.json`. Qwen3-0.6B y Llama 3.2 1B dan el mismo texto que desde GGUF, y los modelos GPTQ, AWQ y bitsandbytes (NF4), el mismo que transformers en `f32`. NVFP4 y MXFP8 generan texto correcto en CUDA, sin comparar ([resultados](../../inferllm-rs/docs/RESULTADOS.md#directorios-de-hugging-face)).
+
+(5) `pytorch_model.bin` en un directorio de Hugging Face, probado con los pesos de Qwen3-0.6B guardados con `torch.save`.
 
 ## Fuentes
 
