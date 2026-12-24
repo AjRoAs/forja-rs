@@ -128,8 +128,7 @@ pub(super) fn lu_batch(
 ) -> Option<(Tensor, Vec<usize>, Option<Tensor>)> {
     let (count, m, n) = x.matrices("lu");
     let id = x.device().id();
-    if count < 2
-        || count > 65535
+    if !(2..=65535).contains(&count)
         || m != n
         || !(16..=BLOCK).contains(&n)
         || x.dtype() != DType::F32
