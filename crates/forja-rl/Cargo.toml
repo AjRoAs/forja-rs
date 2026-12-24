@@ -1,0 +1,23 @@
+[package]
+name = "forja-rl"
+version = "0.1.0"
+edition = "2024"
+description = "Optional reinforcement learning for forja-rs: environments, policies, replay, off-policy training and DQN"
+
+[features]
+default = ["ctrlc"]
+# `Interrupter::on_ctrl_c`
+ctrlc = ["forja-train/ctrlc"]
+# The panel in the terminal
+tui = ["forja-train/tui"]
+
+[dependencies]
+forja = { package = "forja-rs", path = "../..", default-features = false }
+forja-train = { path = "../forja-train", default-features = false }
+
+[dev-dependencies]
+# Every backend, so that the tests run on each device.
+forja = { package = "forja-rs", path = "../.." }
+
+[[example]]
+name = "cartpole"

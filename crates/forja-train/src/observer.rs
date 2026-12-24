@@ -26,7 +26,7 @@ pub struct Position {
 }
 
 impl Position {
-    pub(crate) fn new(split: Split, epoch: usize, epochs: usize, total: usize) -> Position {
+    pub fn new(split: Split, epoch: usize, epochs: usize, total: usize) -> Position {
         Position {
             split,
             epoch,
@@ -103,8 +103,9 @@ pub trait Observer {
     fn event(&mut self, event: &Event) -> io::Result<()>;
 }
 
+/// Those who follow a run, told in order.
 #[derive(Default)]
-pub(crate) struct Observers(pub Vec<Box<dyn Observer>>);
+pub struct Observers(pub Vec<Box<dyn Observer>>);
 
 impl Observers {
     pub fn emit(&mut self, event: &Event) -> Result<()> {

@@ -20,7 +20,6 @@
 @datos t_b0b56e00 Datasets y carga de datos
 @learner t_96302893 Bucle de entrenamiento, checkpoints y panel
 @metricas t_8b1fdcbb Métricas
-@rl t_01541d63 Aprendizaje por refuerzo
 @senal t_c463a62b Álgebra lineal, señal y visión
 @cuant t_d980e06e Cuantización de activaciones y calibración
 @repetir t_b9bfa84e Repetir un tramo sin volver a encolar cada operación
@@ -454,7 +453,23 @@ equiv: get_* load_pretrained_weights try_load_pretrained_weights | `fetch`, `Wei
 equiv: Dists* | `Dists`
 equiv: Fid* Inception* | `Fid` e `InceptionV3`
 equiv: Afine* Clip* | `Afine`; sus pesos son de uso no comercial
-falta rl: RL* Agent* AsyncAgent* MultiAgent* Episode* Trajectory TimeStep OffPolicy* CustomRLStrategy CumulativeReward* ExplorationRate* | aprendizaje por refuerzo
+igual: TimeStep Trajectory EpisodeSummary CumulativeRewardMetric CumulativeRewardInput EpisodeLengthMetric
+    EpisodeLengthInput ExplorationRateMetric ExplorationRateInput
+equiv: OffPolicyConfig | `OffPolicyConfig`; el intervalo y los episodios de evaluación son `RlTraining::epoch_steps` y
+    `RlTraining::eval_episodes`
+equiv: AgentEnvLoop | `EnvLoop`
+equiv: AgentEnvBaseLoop | `LockstepLoop`, que además sirve a varios entornos con una sola pasada de la política
+equiv: AgentEnvAsyncLoop AsyncAgentEnvLoopConfig MultiAgentEnvLoop | `AsyncEnvLoop`, con uno o varios entornos
+equiv: RLTraining | `RlTraining`, en el crate forja-rl
+equiv: RLStrategies OffPolicyStrategy | `RlTraining::off_policy`
+equiv: RLStrategy CustomRLStrategy | `Strategy` y `RlTraining::strategy`
+equiv: RLResult | `Report`; la política queda en el `PolicyLearner`
+equiv: RLCheckpointer | `RlTraining::checkpoints`, con `PolicyLearner::save` y `PolicyLearner::load`
+equiv: RLEvent AgentEvaluationEvent RLEventProcessor | `Monitor`, y los mismos `Event` que forja-train
+equiv: AgentMetricRegistration AgentTextMetricRegistration EpisodeMetricRegistration EpisodeTextMetricRegistration
+    | `RlTraining::metric_train`, `RlTraining::metric_agent` y `RlTraining::metric_episode`
+no: RLComponents RLComponentsMarker RLComponentsTypes RLAgentRecord RLPolicyRecord RLEventProcessorType
+    | tipos que atan los genéricos de Burn
 
 [burn-dataset] En el crate `crates/forja-data`, con cada fuente detrás de una feature.
 igual: Dataset iota shuffled_indices SizeConfig BoundingBox
@@ -532,8 +547,13 @@ equiv: Norm l0_norm l0_norm_dims l1_norm l1_norm_dims l2_norm l2_norm_dims lp_no
 equiv: vector_normalize | `Tensor::vector_normalize`
 no: LinalgOps | lo que implementa un backend de Burn
 
-[burn-rl]
-falta rl: * | entornos, políticas y memoria de transiciones
+[burn-rl] En el crate opcional `crates/forja-rl`.
+igual: Environment EnvironmentInit StepResult AsyncPolicy ActionContext Batchable Policy PolicyLearner PolicyState
+    Transition TransitionBatch TransitionBuffer
+equiv: LearnerTransitionBatch | `TransitionBatch`
+equiv: RLTrainOutput | `PolicyLearner::train` da su salida, y `PolicyLearner::state`, los pesos
+equiv: ToObservation ToAction | las conversiones de tipos de Rust: la observación sale del estado del entorno, y su acción de la de la política
+equiv: SliceAccess | `Batchable`: la memoria guarda los valores y arma el tensor al sacar el lote
 
 [burn-shard] Experimental también en Burn.
 falta gpus: * | tensores repartidos entre dispositivos
@@ -617,7 +637,7 @@ equiv: pytorch | `io::PtFile`, siempre incluido
 no: cubecl template | kernels en el lenguaje de Burn; en forja-rs, `custom::Kernel`
 equiv: linalg signal | siempre incluidas
 equiv: vision | el crate forja-vision
-falta rl: rl | aprendizaje por refuerzo
+equiv: rl | el crate forja-rl
 no: ir | acceso a la representación interna de Burn
 equiv: autodiff | siempre incluida
 equiv: fusion capture | siempre activos: `Device::set_fusion` y `Graph::capture`

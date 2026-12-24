@@ -670,6 +670,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forja-rl"
+version = "0.1.0"
+dependencies = [
+ "forja-rs",
+ "forja-train",
+]
+
+[[package]]
 name = "forja-rs"
 version = "0.1.0"
 dependencies = [

@@ -136,6 +136,14 @@ Detalle en su [README](../crates/forja-train/README.md#límites).
 - **Dropout y lotes de longitud variable en CUDA** (tarjeta `t_21b54614`, es del núcleo): el ejemplo de texto tarda 48-74 ms por lote porque la máscara de dropout sale de la CPU y la memoria de cada tamaño nuevo se pide al controlador.
 - Probarlo en Windows y macOS: las señales y el panel solo se han ejecutado en Linux.
 
+## Refuerzo: lo que falta en `forja-rl`
+
+Detalle en su [README](../crates/forja-rl/README.md#límites).
+
+- Algoritmos *on-policy* (PPO, A2C) y de acción continua (SAC); memoria con prioridades. Burn tampoco los trae.
+- Los checkpoints no guardan la memoria de transiciones: reanudar no repite bit a bit.
+- **Operaciones diminutas en CPU** (es del núcleo): el DQN de CartPole gasta 43 s de CPU con los hilos de Rayon y 9 s con `RAYON_NUM_THREADS=1`, en el mismo tiempo de reloj.
+
 ## Carga de pesos: lo que no se lee
 
 - `.pt`: archivos big-endian, pickles sueltos sin tensores, tensores dispersos, cuantizados o complejos, módulos enteros (`torch.save(model)`) y TorchScript. Se rechazan con un error.

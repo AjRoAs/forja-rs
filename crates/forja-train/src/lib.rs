@@ -80,7 +80,7 @@ mod training;
 #[cfg(feature = "tui")]
 mod tui;
 
-pub use checkpoint::{checkpoint_path, saved_epochs};
+pub use checkpoint::{Saver, Snapshot, checkpoint_path, saved_epochs};
 /// Precision, recall, AUROC, BLEU, SSIM, FID and the rest: each one is a [`Metric`] here.
 pub use forja_metrics as metrics;
 pub use system::{IterationSpeed, System};
@@ -90,14 +90,16 @@ pub use interrupt::Interrupter;
 pub use learner::{Failure, Learner, Step};
 pub use metric::{
     Accuracy, AccuracyInput, Adaptor, Context, LearningRate, Loss, LossInput, Mean, Metric,
-    Reading, format_float,
+    MetricSet, Reading, format_float,
 };
-pub use observer::{BatchRow, Event, FileLogger, MemoryLogger, Observer, Plain, Position, Running};
+pub use observer::{
+    BatchRow, Event, FileLogger, MemoryLogger, Observer, Observers, Plain, Position, Running,
+};
 pub use output::{
     ClassificationOutput, MultiLabelClassificationOutput, RegressionOutput, SequenceOutput,
 };
 pub use rules::{Keep, KeepAll, KeepBest, KeepEvery, KeepLast, NoImprovement, StopRule};
-pub use training::{Report, Start, Training};
+pub use training::{Report, Start, Training, display};
 #[cfg(feature = "tui")]
 pub use tui::Tui;
 

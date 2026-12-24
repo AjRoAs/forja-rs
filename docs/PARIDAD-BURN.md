@@ -14,13 +14,13 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-core](#burn-core) | 23 | 0 | 32 | 3 | 14 | 72 |
 | [burn-nn](#burn-nn) | 0 | 0 | 194 | 10 | 3 | 207 |
 | [burn-optim](#burn-optim) | 3 | 4 | 84 | 0 | 21 | 112 |
-| [burn-train](#burn-train) | 37 | 0 | 171 | 11 | 13 | 232 |
+| [burn-train](#burn-train) | 2 | 0 | 191 | 20 | 19 | 232 |
 | [burn-dataset](#burn-dataset) | 0 | 0 | 48 | 5 | 0 | 53 |
 | [burn-store](#burn-store) | 0 | 0 | 28 | 0 | 10 | 38 |
 | [burn-vision](#burn-vision) | 0 | 0 | 29 | 0 | 8 | 37 |
 | [burn-signal](#burn-signal) | 0 | 0 | 6 | 4 | 2 | 12 |
 | [burn-linalg](#burn-linalg) | 0 | 0 | 19 | 9 | 1 | 29 |
-| [burn-rl](#burn-rl) | 17 | 0 | 0 | 0 | 0 | 17 |
+| [burn-rl](#burn-rl) | 0 | 0 | 5 | 12 | 0 | 17 |
 | [burn-shard](#burn-shard) | 16 | 0 | 0 | 0 | 0 | 16 |
 | [burn-remote](#burn-remote) | 31 | 0 | 0 | 0 | 11 | 42 |
 | [burn-router](#burn-router) | 4 | 3 | 0 | 0 | 38 | 45 |
@@ -34,10 +34,10 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-autodiff](#burn-autodiff) | 0 | 0 | 9 | 0 | 21 | 30 |
 | [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-backend](#burn-backend) | 10 | 0 | 33 | 0 | 98 | 141 |
-| [feature](#feature) | 6 | 0 | 32 | 2 | 8 | 48 |
+| [feature](#feature) | 5 | 0 | 33 | 2 | 8 | 48 |
 | [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
-| **Elementos** | 166 | 9 | 938 | 249 | 564 | 1926 |
-| **Con métodos, campos y variantes** | 774 | 82 | 4764 | 439 | 2512 | 8571 |
+| **Elementos** | 113 | 9 | 964 | 270 | 570 | 1926 |
+| **Con métodos, campos y variantes** | 559 | 82 | 4879 | 523 | 2528 | 8571 |
 
 - **Igual:** forja-rs lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja-rs hace lo mismo con otro nombre.
@@ -52,7 +52,6 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | Tarjeta | | Filas | Elementos | Métodos y opciones sueltos |
 |---|---|---|---|---|
 | `t_1a6dd5e5` | Estado del optimizador cuantizado y un tipo por estadística | 1 | 4 | 0 |
-| `t_01541d63` | Aprendizaje por refuerzo | 3 | 53 | 0 |
 | `t_b9bfa84e` | Repetir un tramo sin volver a encolar cada operación | 2 | 5 | 0 |
 | `t_bac63bb1` | Varias GPU, colectivas y modelo repartido | 14 | 71 | 20 |
 | `t_4edf298c` | Ejecución remota y enrutado | 5 | 41 | 1 |
@@ -441,7 +440,6 @@ En el crate `crates/forja-train`, que es opcional: el bucle a mano de `examples/
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `ModuleSharder`, `MultiDeviceOptim`, `Learner::grad_sharded`, `ExecutionStrategy::{DistributedDataParallel, ddp}` | varios procesos, y optimizador repartido | `t_bac63bb1` |
-| falta | `RLCheckpointer`, `RLAgentRecord`, `RLComponentsMarker`, `RLComponentsTypes`, `RLEventProcessorType`, `RLPolicyRecord`, `AgentEnvAsyncLoop`, `AsyncAgentEnvLoopConfig`, `MultiAgentEnvLoop`, `AgentEnvBaseLoop`, `AgentEnvLoop`, `TimeStep`, `Trajectory`, `OffPolicyConfig`, `OffPolicyStrategy`, `EpisodeSummary`, `AgentMetricRegistration`, `AgentTextMetricRegistration`, `EpisodeMetricRegistration`, `EpisodeTextMetricRegistration`, `RLResult`, `RLTraining`, `CustomRLStrategy`, `RLComponents`, `RLStrategies`, `RLStrategy`, `AgentEvaluationEvent`, `RLEvent`, `RLEventProcessor`, `CumulativeRewardInput`, `CumulativeRewardMetric`, `EpisodeLengthInput`, `EpisodeLengthMetric`, `ExplorationRateInput`, `ExplorationRateMetric` | aprendizaje por refuerzo | `t_01541d63` |
 | equivalente | `format_float` | `format_float`, que además escribe 0 sin exponente y pasa a notación científica desde 10 millones |  |
 | equivalente | `SupervisedTraining` | `Training`; `Learner` da un paso y `Training` el entrenamiento entero |  |
 | equivalente | `SupervisedTraining::gradient_checkpointing` | `Tensor::checkpoint`, en las capas que elija el modelo |  |
@@ -504,13 +502,26 @@ En el crate `crates/forja-train`, que es opcional: el bucle a mano de `examples/
 | equivalente | `Dists`, `DistsConfig` | `Dists` |  |
 | equivalente | `InceptionV3FeatureExtractor`, `Fid`, `FidConfig` | `Fid` e `InceptionV3` |  |
 | equivalente | `ClipOutput`, `ClipVisualEncoder`, `ClipVisualEncoderConfig`, `AfineDHead`, `AfineDHeadConfig`, `AfineQHead`, `AfineQHeadConfig`, `Afine`, `AfineConfig` | `Afine`; sus pesos son de uso no comercial |  |
+| equivalente | `OffPolicyConfig` | `OffPolicyConfig`; el intervalo y los episodios de evaluación son `RlTraining::epoch_steps` y `RlTraining::eval_episodes` |  |
+| equivalente | `AgentEnvLoop` | `EnvLoop` |  |
+| equivalente | `AgentEnvBaseLoop` | `LockstepLoop`, que además sirve a varios entornos con una sola pasada de la política |  |
+| equivalente | `AgentEnvAsyncLoop`, `AsyncAgentEnvLoopConfig`, `MultiAgentEnvLoop` | `AsyncEnvLoop`, con uno o varios entornos |  |
+| equivalente | `RLTraining` | `RlTraining`, en el crate forja-rl |  |
+| equivalente | `OffPolicyStrategy`, `RLStrategies` | `RlTraining::off_policy` |  |
+| equivalente | `CustomRLStrategy`, `RLStrategy` | `Strategy` y `RlTraining::strategy` |  |
+| equivalente | `RLResult` | `Report`; la política queda en el `PolicyLearner` |  |
+| equivalente | `RLCheckpointer` | `RlTraining::checkpoints`, con `PolicyLearner::save` y `PolicyLearner::load` |  |
+| equivalente | `AgentEvaluationEvent`, `RLEvent`, `RLEventProcessor` | `Monitor`, y los mismos `Event` que forja-train |  |
+| equivalente | `AgentMetricRegistration`, `AgentTextMetricRegistration`, `EpisodeMetricRegistration`, `EpisodeTextMetricRegistration` | `RlTraining::metric_train`, `RlTraining::metric_agent` y `RlTraining::metric_episode` |  |
 | igual | `Interrupter`, `Learner`, `ClassificationOutput`, `MultiLabelClassificationOutput`, `RegressionOutput`, `SequenceOutput`, `Adaptor`, `Metric`, `LossInput`, `Split` | mismo nombre |  |
 | igual | `AccuracyInput` | mismo nombre |  |
+| igual | `TimeStep`, `Trajectory`, `EpisodeSummary`, `CumulativeRewardInput`, `CumulativeRewardMetric`, `EpisodeLengthInput`, `EpisodeLengthMetric`, `ExplorationRateInput`, `ExplorationRateMetric` | mismo nombre |  |
 | no aplica | `AsyncLogger` | escribir unas líneas unas pocas veces por segundo no frena el entrenamiento; un `Observer` propio puede abrir su hilo |  |
 | no aplica | `SupervisedTrainingEventProcessor`, `AsyncProcessorEvaluation`, `AsyncProcessorTraining`, `EventProcessorEvaluation`, `EventProcessorTraining` | el hilo que calcula las métricas de Burn; en forja-rs se leen por grupos en el del entrenamiento |  |
 | no aplica | `EvaluatorComponentTypes`, `EvaluatorComponentTypesMarker`, `TrainingComponents` | tipos internos que atan los genéricos de Burn |  |
 | no aplica | `CustomLearningStrategy`, `SupervisedLearningStrategy`, `TrainingStrategy` | cambiar el bucle por dentro; en forja-rs se escribe otro con `Learner::step` o con `Learner::backward` y `Learner::update` |  |
 | no aplica | `ApplicationLoggerInstaller` | instala un registro global de `tracing`; forja-rs no usa ninguno |  |
+| no aplica | `RLAgentRecord`, `RLComponentsMarker`, `RLComponentsTypes`, `RLEventProcessorType`, `RLPolicyRecord`, `RLComponents` | tipos que atan los genéricos de Burn |  |
 
 ## burn-dataset
 
@@ -613,9 +624,15 @@ Son métodos de `Tensor`. Las factorizaciones se calculan en la CPU.
 
 ## burn-rl
 
+En el crate opcional `crates/forja-rl`.
+
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `Environment`, `EnvironmentInit`, `StepResult`, `AsyncPolicy`, `ActionContext`, `Batchable`, `LearnerTransitionBatch`, `Policy`, `PolicyLearner`, `PolicyState`, `RLTrainOutput`, `ToAction`, `ToObservation`, `Transition`, `TransitionBatch`, `TransitionBuffer`, `SliceAccess` | entornos, políticas y memoria de transiciones | `t_01541d63` |
+| equivalente | `LearnerTransitionBatch` | `TransitionBatch` |  |
+| equivalente | `RLTrainOutput` | `PolicyLearner::train` da su salida, y `PolicyLearner::state`, los pesos |  |
+| equivalente | `ToAction`, `ToObservation` | las conversiones de tipos de Rust: la observación sale del estado del entorno, y su acción de la de la política |  |
+| equivalente | `SliceAccess` | `Batchable`: la memoria guarda los valores y arma el tensor al sacar el lote |  |
+| igual | `Environment`, `EnvironmentInit`, `StepResult`, `AsyncPolicy`, `ActionContext`, `Batchable`, `Policy`, `PolicyLearner`, `PolicyState`, `Transition`, `TransitionBatch`, `TransitionBuffer` | mismo nombre |  |
 
 ## burn-shard
 
@@ -744,7 +761,6 @@ Las features de `burn/Cargo.toml`. En forja-rs: `gpu`, `webgl`, `native` y `npu`
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `std` | sin ella Burn compila en `no_std`; forja-rs necesita la librería estándar | `t_ab765b00` |
-| falta | `rl` | aprendizaje por refuerzo | `t_01541d63` |
 | falta | `remote`, `remote-server`, `remote-websocket` | ejecución remota | `t_4edf298c` |
 | falta | `shard` | tensores repartidos | `t_bac63bb1` |
 | equivalente | `instrument`, `persistence` | `profile::Profile` y `backend::cache`, siempre compilados: apagados no cuestan nada medible |  |
@@ -757,6 +773,7 @@ Las features de `burn/Cargo.toml`. En forja-rs: `gpu`, `webgl`, `native` y `npu`
 | equivalente | `pytorch` | `io::PtFile`, siempre incluido |  |
 | equivalente | `linalg`, `signal` | siempre incluidas |  |
 | equivalente | `vision` | el crate forja-vision |  |
+| equivalente | `rl` | el crate forja-rl |  |
 | equivalente | `autodiff` | siempre incluida |  |
 | equivalente | `capture`, `fusion` | siempre activos: `Device::set_fusion` y `Graph::capture` |  |
 | equivalente | `rayon`, `simd` | siempre activos: el crate `gemm`, núcleos propios y Rayon |  |

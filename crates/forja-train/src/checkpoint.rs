@@ -51,13 +51,13 @@ pub(crate) fn remove(path: &Path) -> Result<()> {
 
 /// Writes checkpoints on another thread, one at a time: a second one waits for the first, so that
 /// at most one copy of old weights stays alive.
-pub(crate) struct Saver {
+pub struct Saver {
     running: Option<JoinHandle<Result<()>>>,
     interrupter: Interrupter,
 }
 
 /// What a checkpoint holds.
-pub(crate) type Snapshot = (BTreeMap<String, Tensor>, BTreeMap<String, String>);
+pub type Snapshot = (BTreeMap<String, Tensor>, BTreeMap<String, String>);
 
 impl Saver {
     /// A write that fails stops the training through `interrupter`.

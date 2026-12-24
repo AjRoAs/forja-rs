@@ -54,7 +54,7 @@ fn cut<I: Send + 'static, B: Send + 'static>(loader: DataLoader<I, B>) -> Cut<B>
 }
 
 /// What shows a run by default: the panel, if it was compiled and there is a terminal, or lines.
-pub(crate) fn display(_interrupter: &Interrupter) -> Box<dyn Observer> {
+pub fn display(_interrupter: &Interrupter) -> Box<dyn Observer> {
     #[cfg(feature = "tui")]
     if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         return Box::new(crate::Tui::new(_interrupter.clone()));

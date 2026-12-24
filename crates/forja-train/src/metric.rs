@@ -385,7 +385,10 @@ impl<Me: Metric, O: Adaptor<Me::Input>> Erased<O> for Adapted<Me, O> {
 type Measured = (Context, Vec<Vec<Tensor>>);
 
 /// The metrics of a split and the batches measured but not read yet.
-pub(crate) struct MetricSet<O> {
+/// The metrics that follow one kind of output, for loops other than [`Training`](crate::Training):
+/// [`MetricSet::measure`] after each batch, [`MetricSet::poll`] to report them a few times per
+/// second, and at the end of a split [`MetricSet::flush`] and [`MetricSet::finish`].
+pub struct MetricSet<O> {
     metrics: Vec<(Arc<str>, Box<dyn Erased<O>>)>,
     pending: Vec<(Position, Vec<Measured>)>,
     read: Instant,
@@ -396,6 +399,12 @@ pub(crate) struct MetricSet<O> {
 const READ_EVERY: Duration = Duration::from_millis(250);
 /// Bounds what stays on the device when batches are very short.
 const MAX_PENDING: usize = 512;
+
+impl<O> Default for MetricSet<O> {
+    fn default() -> MetricSet<O> {
+        MetricSet::new()
+    }
+}
 
 impl<O> MetricSet<O> {
     pub fn new() -> MetricSet<O> {

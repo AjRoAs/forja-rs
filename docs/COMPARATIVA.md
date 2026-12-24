@@ -62,7 +62,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Bucle de entrenamiento con panel | ✅ crate opcional `forja-train`: checkpoints en segundo plano, reanudación bit a bit a mitad de época, parada temprana, varios dispositivos y panel ([sobrecarga](#bucle-de-entrenamiento)) | 🟡 con otras bibliotecas | ✅ |
 | Álgebra lineal | ✅ LU, QR, SVD, Cholesky, `solve`, `det` y normas, con gradientes; las factorizaciones se calculan en la CPU ([tiempos](#álgebra-lineal)). Sin autovalores ni mínimos cuadrados | ✅ | ✅ |
 | Visión: morfología, NMS, componentes conexas | ✅ crate `forja-vision` ([tiempos](#visión-contra-opencv)) | 🟡 NMS, con torchvision | ✅ |
-| Aprendizaje por refuerzo | ❌ | ✅ con TorchRL | ✅ |
+| Aprendizaje por refuerzo | ✅ crate opcional [`forja-rl`](../crates/forja-rl/README.md): entornos, memoria, DQN, entornos en paralelo e inferencia en un hilo; resuelve CartPole con 10 de 10 semillas | ✅ con TorchRL | ✅ |
 | Tensores en otra máquina | ❌ | ✅ RPC | ✅ |
 | Medir el tiempo por capa y por kernel | ❌ | ✅ | ✅ |
 
