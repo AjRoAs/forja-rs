@@ -20,6 +20,9 @@ impl Tensor {
             return Tensor::zeros(&shape, self.device()).to_dtype(self.result());
         }
         let idx = idx.in_range(&[rows], || format!("axis {d} of {:?}", self.shape()));
+        if outer > 1 && let Some(y) = self.direct_select(d, &idx) {
+            return y.reshape(&shape);
+        }
         let idx = if outer == 1 {
             idx
         } else {
@@ -58,6 +61,11 @@ impl Tensor {
             "index out of range for axis {d} of {:?}",
             self.shape()
         );
+        if matches!(op, None | Some(ScatterReduce::Sum))
+            && let Some(y) = self.direct_index_put(d, idx, values, op.is_some())
+        {
+            return y;
+        }
         let all: Vec<u32> = (0..outer)
             .flat_map(|o| idx.iter().map(move |&i| (o * rows) as u32 + i))
             .collect();
@@ -162,6 +170,9 @@ impl Tensor {
     /// `torch.masked_select`. The mask is read on the host.
     pub fn mask_select(&self, mask: &Tensor) -> Tensor {
         self.check_mask(mask);
+        if let Some(y) = self.direct_mask_select(mask) {
+            return y;
+        }
         if let Some([pos]) = compact_on_device(mask, &[1], &[mask.len()]).as_deref() {
             let count = pos.len();
             return self
@@ -181,6 +192,9 @@ impl Tensor {
     /// has one element for each. The mask is read on the host.
     pub fn mask_scatter(&self, mask: &Tensor, src: &Tensor) -> Tensor {
         self.check_mask(mask);
+        if let Some(y) = self.direct_mask_scatter(mask, src) {
+            return y;
+        }
         self.fill_positions(&mask_positions(mask), src)
     }
     /// [`Tensor::mask_scatter`] for browsers, as [`Tensor::to_vec_async`].
@@ -198,11 +212,7 @@ impl Tensor {
         async move { x.fill_positions(&set_positions(&mask.await), &src) }
     }
     fn fill_positions(&self, pos: &[u32], src: &Tensor) -> Tensor {
-        assert_eq!(
-            src.len(),
-            pos.len(),
-            "mask_scatter needs one value for each element of the mask that holds"
-        );
+        direct::check_values(src.len(), pos.len());
         self.put(pos, src, false)
     }
     fn check_mask(&self, mask: &Tensor) {
@@ -221,45 +231,11 @@ fn set_positions(mask: &[i32]) -> Vec<u32> {
 /// On a device whose memory the host cannot read, the columns `(e / steps[d]) % sizes[d]` of the
 /// nonzero elements `e` of `mask`, compacted on the device: only the sums of the groups are read.
 fn compact_on_device(mask: &Tensor, steps: &[usize], sizes: &[usize]) -> Option<Vec<Tensor>> {
-    let device = mask.device();
-    let len = mask.len();
-    if mask.is_empty() || device.0.host(&mask.0.buf).is_some() || u32::try_from(len).is_err() {
-        return None;
-    }
-    let bytes = mask.to_dtype(DType::Bool);
-    let [count, group, compact] = crate::backend::movement::compaction();
-    let (blocks, groups) = (len.div_ceil(32), len.div_ceil(32 * 64));
-    let counts = device
-        .0
-        .custom(count, &[&bytes.0.buf], &[len as u32], blocks)?;
-    let sums = device
-        .0
-        .custom(group, &[&counts], &[blocks as u32], groups)?;
-    let sums = Tensor::typed_leaf(device, sums, vec![groups], DType::I32, false).to_vec_i32();
-    let mut offsets = Vec::with_capacity(groups);
-    let mut total = 0u32;
-    for s in sums {
-        offsets.push(total);
-        total += s as u32;
-    }
-    let (offsets, total) = (device.0.upload(offsets), total as usize);
-    let words = total.max(blocks);
+    let counted = mask.counted()?;
+    let compact = &crate::backend::movement::compaction()[2];
     let columns = steps.iter().zip(sizes).map(|(&step, &size)| {
-        let params = [
-            len as u32,
-            blocks as u32,
-            step.max(1) as u32,
-            size.max(1) as u32,
-        ];
-        let buf = device
-            .0
-            .custom(compact, &[&bytes.0.buf, &offsets, &counts], &params, words)?;
-        let column = Tensor::typed_leaf(device, buf, vec![words], DType::I32, false);
-        Some(if words > total {
-            column.narrow(0, 0, total)
-        } else {
-            column
-        })
+        let params = [step.max(1) as u32, size.max(1) as u32];
+        Tensor::compacted(compact, &counted, &[], &params, DType::I32)
     });
     columns.collect()
 }

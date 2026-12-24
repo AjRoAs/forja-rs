@@ -11,6 +11,9 @@ impl Tensor {
             .max(0)
             .unsigned_abs()
             .div_ceil(step.unsigned_abs() as u64);
+        if let Some(y) = Tensor::line(start as u32, step as u32, &[count as usize], DType::I32, device) {
+            return y;
+        }
         let values = (0..count as i64)
             .map(|i| (start as i64 + i * step as i64) as i32)
             .collect();
@@ -18,31 +21,35 @@ impl Tensor {
     }
     /// The identity matrix of `n` rows.
     pub fn eye(n: usize, device: &Device) -> Tensor {
-        Tensor::diag_mask(n, n, 0, device).to_dtype(DType::F32)
+        Tensor::direct_band(n, n, [0, 0], DType::F32, device)
+            .unwrap_or_else(|| Tensor::diag_mask(n, n, 0, device).to_dtype(DType::F32))
     }
 
-    /// A `Bool` matrix, true where `keep` accepts the column minus the row.
+    /// A `Bool` matrix, true where the column minus the row is in `lo..=hi`.
     pub(super) fn band(
         rows: usize,
         cols: usize,
         device: &Device,
-        keep: impl Fn(i64) -> bool,
+        [lo, hi]: [i64; 2],
     ) -> Tensor {
-        let at = |i: usize| keep((i % cols) as i64 - (i / cols) as i64) as i32;
+        if let Some(y) = Tensor::direct_band(rows, cols, [lo, hi], DType::Bool, device) {
+            return y;
+        }
+        let at = |i: usize| (lo..=hi).contains(&((i % cols) as i64 - (i / cols) as i64)) as i32;
         Tensor::from_i32((0..rows * cols).map(at).collect(), &[rows, cols], device)
             .to_dtype(DType::Bool)
     }
     /// True where [`Tensor::tril`] keeps the element: column minus row at most `k`.
     pub fn tril_mask(rows: usize, cols: usize, k: i64, device: &Device) -> Tensor {
-        Tensor::band(rows, cols, device, |d| d <= k)
+        Tensor::band(rows, cols, device, [i64::MIN, k])
     }
     /// True where [`Tensor::triu`] keeps the element: column minus row at least `k`.
     pub fn triu_mask(rows: usize, cols: usize, k: i64, device: &Device) -> Tensor {
-        Tensor::band(rows, cols, device, |d| d >= k)
+        Tensor::band(rows, cols, device, [k, i64::MAX])
     }
     /// True on the diagonal where column minus row is `k`.
     pub fn diag_mask(rows: usize, cols: usize, k: i64, device: &Device) -> Tensor {
-        Tensor::band(rows, cols, device, |d| d == k)
+        Tensor::band(rows, cols, device, [k, k])
     }
 
     // ---- grids ----
@@ -98,6 +105,9 @@ impl Tensor {
     /// `start + step * i` for `len` elements, wrapping around, as `I32`. Long ones are computed on
     /// the device.
     pub(crate) fn sequence(len: usize, start: u32, step: u32, device: &Device) -> Tensor {
+        if let Some(y) = Tensor::line(start, step, &[len], DType::I32, device) {
+            return y;
+        }
         const SHORT: usize = 1 << 10;
         let line = |n: usize, start: u32, step: u32| {
             let at = |i: usize| (i as u32).wrapping_mul(step).wrapping_add(start) as i32;

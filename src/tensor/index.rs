@@ -43,6 +43,14 @@ impl Tensor {
         let inner: usize = self.shape()[d + 1..].iter().product();
         let mut shape = self.0.shape.clone();
         shape[d] = idx.len();
+        let fit = idx.iter().all(|&i| (i as usize) < rows);
+        assert!(fit, "index out of range for axis {d} of {:?}", self.shape());
+        if outer > 1 && !idx.is_empty() {
+            let at = Tensor::from_i32(idx.iter().map(|&i| i as i32).collect(), &[idx.len()], self.device());
+            if let Some(y) = self.direct_select(d, &at) {
+                return y;
+            }
+        }
         if outer == 1 {
             return self.reshape(&[rows, inner]).select(idx).reshape(&shape);
         }
@@ -55,6 +63,16 @@ impl Tensor {
 
     /// Reverses the order along each of `axes`.
     pub fn flip(&self, axes: &[isize]) -> Tensor {
+        if axes.is_empty() {
+            return self.clone();
+        }
+        if !self.is_wide() {
+            return self.as_words(|x| x.flip(axes));
+        }
+        let along: Vec<usize> = axes.iter().map(|&a| self.axis(a)).collect();
+        if let Some(y) = self.direct_flip(&along) {
+            return y;
+        }
         axes.iter().fold(self.clone(), |t, &a| {
             let n = t.shape()[t.axis(a)] as u32;
             t.index_select(a, &(0..n).rev().collect::<Vec<_>>())
@@ -135,6 +153,9 @@ impl Tensor {
         if add && let Some(y) = self.direct_scatter(self.axis(axis), idx, src, ScatterReduce::Sum) {
             return y;
         }
+        if !add && let Some(y) = self.direct_put(self.axis(axis), idx, src) {
+            return y;
+        }
         let pos = self.positions_along(self.axis(axis), idx);
         let src = src.to_dtype(self.lane()).narrow_to(idx.shape());
         self.put_at(&pos, &src, add)
@@ -211,6 +232,46 @@ impl Tensor {
         Some(y)
     }
 
+    /// Whether one item for each column along `axis` is work enough: a GPU with few long ones would
+    /// go through them almost in series.
+    fn many_columns(&self, axis: usize, idx: &Tensor) -> bool {
+        let (n, m) = (self.shape()[axis], idx.shape().get(axis).copied().unwrap_or(0));
+        n > 0 && (self.len() / n >= 2048 || m <= 256 || self.device().0.host(&self.0.buf).is_some())
+    }
+
+    /// [`Tensor::scatter_along_axis`] without `add` in one pass for 32-bit types: one item per column
+    /// writes its values in order, so the last one stays.
+    fn direct_put(&self, axis: usize, idx: &Tensor, src: &Tensor) -> Option<Tensor> {
+        let words = matches!(self.dtype(), DType::F32 | DType::I32) && src.dtype() == self.dtype();
+        if !words || src.rank() != idx.rank() || (0..idx.rank()).any(|d| src.shape()[d] < idx.shape()[d]) {
+            return None;
+        }
+        self.same_device(src);
+        if !self.many_columns(axis, idx) {
+            return None;
+        }
+        let ([n, m, inner], idx) = self.columns_along(axis, idx)?;
+        let src = src.narrow_to(idx.shape());
+        let params = [n, m, inner, (self.len() / n as usize) as u32];
+        let bufs = [&self.0.buf, &idx.0.buf, &src.0.buf];
+        let buf = self.device().0.custom(crate::backend::movement::put(), &bufs, &params, self.len())?;
+        let a = axis as isize;
+        let y = Tensor::typed_op(buf, self.shape().to_vec(), self.dtype(), &[self, &src], move |x, _, g| {
+            // Which row of the values stayed in each element, from 1 on, or 0 where none landed.
+            let mut line = vec![1; idx.rank()];
+            line[axis] = m as usize;
+            let rows = Tensor::sequence(m as usize, 1, 1, g.device()).reshape(&line).expand(idx.shape());
+            let none = Tensor::zeros(x[0].shape(), g.device()).to_dtype(DType::I32);
+            let last = none.scatter_along_axis(a, &idx, &rows, false);
+            let kept = x[0].0.requires_grad.then(|| g.keep(&last.eq(0)));
+            let written = x[1].0.requires_grad.then(|| {
+                g.take_along_axis(a, &idx).keep(&last.take_along_axis(a, &idx).eq(&rows))
+            });
+            vec![kept, written]
+        });
+        Some(y)
+    }
+
     /// [`Tensor::scatter_reduce`] with `include_self` in one pass for `F32`, one item per column
     /// combining its values in order from the own value, as PyTorch on the CPU, with indices of the
     /// shape of `self` but along `axis`.
@@ -228,14 +289,12 @@ impl Tensor {
             return None;
         }
         self.same_device(src);
+        if !self.many_columns(axis, idx) {
+            return None;
+        }
         let ([n, m, inner], idx) = self.columns_along(axis, idx)?;
         let src = src.narrow_to(idx.shape());
         let columns = (self.len() / n as usize) as u32;
-        // One item per column: a GPU with few long columns would work on them almost in series.
-        let host = self.device().0.host(&self.0.buf).is_some();
-        if !host && columns < 2048 && m > 256 {
-            return None;
-        }
         let kernel = crate::backend::movement::scatter();
         let bufs = [&self.0.buf, &idx.0.buf, &src.0.buf];
         let params = [n, m, inner, code, columns];
@@ -430,7 +489,8 @@ impl Tensor {
         if let Some(y) = self.direct_triangle(rows, cols, k, lower) {
             return y;
         }
-        self.keep(&Tensor::band(rows, cols, self.device(), |d| if lower { d <= k } else { d >= k }))
+        let held = if lower { [i64::MIN, k] } else { [k, i64::MAX] };
+        self.keep(&Tensor::band(rows, cols, self.device(), held))
     }
     /// [`Tensor::triangle`] of `F32` in one pass, without building the band.
     fn direct_triangle(&self, rows: usize, cols: usize, k: i64, lower: bool) -> Option<Tensor> {
@@ -450,6 +510,9 @@ impl Tensor {
 
     /// `[.., classes]`: 1 at the class of each element of an integer tensor, else 0, in `F32`.
     pub fn one_hot(&self, classes: usize) -> Tensor {
+        if let Some(y) = self.detach().to_dtype(DType::I32).direct_one_hot(classes) {
+            return y;
+        }
         let iota = Tensor::from_i32((0..classes as i32).collect(), &[classes], self.device());
         let shape = [self.shape(), &[1]].concat();
         self.to_dtype(DType::I32).reshape(&shape).eq(&iota).to_dtype(DType::F32)

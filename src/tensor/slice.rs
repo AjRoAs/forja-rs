@@ -22,7 +22,7 @@ impl Slice {
         Slice { step, ..self }
     }
     /// Lowest position taken on an axis of size `n`, and how many are.
-    fn resolve(&self, n: usize) -> (usize, usize) {
+    pub(super) fn resolve(&self, n: usize) -> (usize, usize) {
         let at = |p: isize| {
             if p < 0 {
                 n.saturating_sub(p.unsigned_abs())
@@ -203,6 +203,9 @@ impl Tensor {
             return self.clone();
         }
         let ty = self.result();
+        if let Some(y) = self.direct_assign(slices, &values.to_dtype(ty)) {
+            return y;
+        }
         let values = values.to_dtype(ty).expand(&view.sizes).flip(&reversed);
         let kept = self.keep(&!&self.covered(&view));
         (&kept + &values.place(&view, self.shape())).to_dtype(ty)
@@ -211,10 +214,11 @@ impl Tensor {
     pub fn slice_fill(&self, slices: &[Slice], value: f32) -> Tensor {
         let view = self.cut(slices).view;
         if view.is_empty() {
-            self.clone()
-        } else {
-            self.masked_fill(&self.covered(&view), value)
+            return self.clone();
         }
+        let number = Tensor::full(value, &[], self.device()).to_dtype(self.dtype());
+        self.direct_assign(slices, &number)
+            .unwrap_or_else(|| self.masked_fill(&self.covered(&view), value))
     }
     /// Which elements a view of this tensor reaches.
     fn covered(&self, view: &View) -> Tensor {
@@ -371,6 +375,19 @@ impl Tensor {
             "pad needs one pair per axis of {:?}",
             self.shape()
         );
+        let far = |&(&n, &(before, after)): &(&usize, &(usize, usize))| {
+            n == 0 || mode == PadMode::Reflect && before.max(after) >= n
+        };
+        if !self.shape().iter().zip(pads).any(|p| far(&p)) {
+            let code = match mode {
+                PadMode::Reflect => 0,
+                PadMode::Edge => 1,
+                _ => 2,
+            };
+            if let Some(y) = self.direct_pad(pads, code) {
+                return y;
+            }
+        }
         pads.iter().enumerate().filter(|(_, p)| **p != (0, 0)).fold(
             self.clone(),
             |t, (d, &(before, after))| {

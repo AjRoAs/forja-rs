@@ -19,6 +19,8 @@ mod conv_grad;
 mod create;
 #[path = "tensor/custom.rs"]
 pub mod custom;
+#[path = "tensor/direct.rs"]
+mod direct;
 #[path = "tensor/einsum.rs"]
 mod einsum;
 #[path = "tensor/gather.rs"]
@@ -331,7 +333,8 @@ impl Tensor {
         Tensor::typed_leaf(device, buf, shape.to_vec(), dtype, false)
     }
     pub fn full(value: f32, shape: &[usize], device: &Device) -> Tensor {
-        Tensor::from_vec(vec![value; numel(shape)], shape, device)
+        Tensor::line(value.to_bits(), 0, shape, DType::F32, device)
+            .unwrap_or_else(|| Tensor::from_vec(vec![value; numel(shape)], shape, device))
     }
     pub fn zeros(shape: &[usize], device: &Device) -> Tensor {
         Tensor::full(0.0, shape, device)

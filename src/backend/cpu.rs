@@ -1236,7 +1236,12 @@ impl Backend for Cpu {
         let f = k.cpu.as_ref()?;
         let inputs: Vec<&[u32]> = inputs.iter().map(|b| view::<u32>(b)).collect();
         // Only trusted, full writers may see recycled storage.
-        if k.name.starts_with("smooth_") && super::cpu_smooth::kernels().iter().any(|v| std::ptr::eq(v, k)) {
+        let own = match k.name.split_once('_') {
+            Some(("smooth", _)) => super::cpu_smooth::kernels().iter().any(|v| std::ptr::eq(v, k)),
+            Some(("move", _)) => super::movement::named(&k.name).is_some_and(|v| std::ptr::eq(v, k)),
+            _ => false,
+        };
+        if own {
             return Some(typed(out_words, |out| f(&inputs, params, out)));
         }
         let mut out = vec![0u32; out_words];

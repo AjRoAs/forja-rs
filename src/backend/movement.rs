@@ -99,15 +99,18 @@ pub(crate) fn named(name: &str) -> Option<&'static Kernel> {
         "move_count" => Some(&compaction()[0]),
         "move_group" => Some(&compaction()[1]),
         "move_compact" => Some(&compaction()[2]),
-        _ => None,
+        "move_pick" => Some(&compaction()[3]),
+        "move_spread" => Some(&compaction()[4]),
+        _ => listed(name),
     }
 }
 
 /// Mask compaction on GPUs, which a host reads directly instead: nonzero bytes per block of 8
 /// words, their sums per group of 64 blocks, and the writing of `(e / step) % size` for every
-/// nonzero byte `e`, in order, once the host has the offsets of the groups.
-pub(crate) fn compaction() -> &'static [Kernel; 3] {
-    static K: OnceLock<[Kernel; 3]> = OnceLock::new();
+/// nonzero byte `e`, in order, once the host has the offsets of the groups. Then the same that
+/// writes the elements of another buffer, and the one that puts them back.
+pub(crate) fn compaction() -> &'static [Kernel; 5] {
+    static K: OnceLock<[Kernel; 5]> = OnceLock::new();
     K.get_or_init(|| {
         let functions = "
 fn bytes(w: u32) -> u32 {
@@ -139,6 +142,25 @@ fn word(k: u32, len: u32) -> u32 {
                 }
             }
         }";
+
+        let walk = |write: &str| format!("
+        if (i >= param(1u)) {{ return; }}
+        var at = b[i / 64u];
+        for (var k = i / 64u * 64u; k < i; k++) {{ at += c[k]; }}
+        for (var k = 0u; k < 8u; k++) {{
+            let w = word(8u * i + k, param(0u));
+            for (var j = 0u; j < 4u; j++) {{
+                let e = 32u * i + 4u * k + j;
+                let yes = ((w >> (8u * j)) & 0xffu) != 0u;
+                {write}
+            }}
+        }}");
+        let pick = walk("if (yes && at < p[1]) { o[at] = d[e]; at++; }");
+        let spread = walk("if (e >= param(0u)) { return; }
+                if (yes && at < param(2u)) { o[e] = e_[at]; at++; } else { o[e] = d[e]; }");
+        // The fifth input is called `e`, as the element.
+        let spread = spread.replace("e_[at]", "e[at]").replace("let e = 32u", "let to = 32u")
+            .replace("(e >= param", "(to >= param").replace("o[e]", "o[to]").replace("d[e]", "d[to]");
         let gpu = |name: &str, inputs: &[&str], body: &str, functions: &str| {
             let mut k = with_output(name, cpu::take, "u32", inputs, body, functions);
             k.cpu = None;
@@ -148,6 +170,8 @@ fn word(k: u32, len: u32) -> u32 {
             gpu("move_count", &["u32"], count, functions),
             gpu("move_group", &["u32"], group, ""),
             gpu("move_compact", &["u32"; 3], compact, functions),
+            gpu("move_pick", &["u32"; 4], &pick, functions),
+            gpu("move_spread", &["u32"; 5], &spread, functions),
         ]
     })
 }
@@ -267,6 +291,256 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
                 && c >= blocks
                 && p(2)? > 0
                 && p(3)? > 0
+        }
+        ("move_pick", &[a, b, c, d]) if params.len() == 2 => {
+            let blocks = p(1)?;
+            a >= p(0)?.div_ceil(4) && b >= blocks.div_ceil(64) && c >= blocks && d >= p(0)?
+        }
+        ("move_spread", &[a, b, c, d, e]) if params.len() == 3 => {
+            let blocks = p(1)?;
+            a >= p(0)?.div_ceil(4)
+                && b >= blocks.div_ceil(64)
+                && c >= blocks
+                && d >= p(0)?
+                && e >= p(2)?
+                && out >= p(0)?
+        }
+        _ => return listed_fits(name, inputs, params, out),
+    })
+}
+
+macro_rules! kernels {
+    ($($(#[$doc:meta])* $name:ident = $kernel:literal, $cpu:expr, $out:literal, $inputs:expr, $functions:expr, $body:expr;)*) => {
+        $($(#[$doc])*
+        pub(crate) fn $name() -> &'static Kernel {
+            static K: OnceLock<Kernel> = OnceLock::new();
+            K.get_or_init(|| with_output($kernel, $cpu, $out, &$inputs, $body, $functions))
+        })*
+        /// Those of the macro, by name.
+        fn listed(name: &str) -> Option<&'static Kernel> {
+            match name {
+                $($kernel => Some($name()),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+const EDGE: &str = "
+fn edge(j: u32, before: u32, n: u32, mode: u32) -> u32 {
+    var k = i32(j) - i32(before);
+    let m = i32(n);
+    if (k >= 0 && k < m) { return u32(k); }
+    if (mode == 0u) { return u32(select(2 * (m - 1) - k, -k, k < 0)); }
+    if (mode == 1u) { return select(n - 1u, 0u, k < 0); }
+    k = k % m;
+    return u32(select(k, k + m, k < 0));
+}";
+
+kernels! {
+    /// `start + i * step` in 32 bits, wrapping around. Params: `start`, `step`.
+    line = "move_line", cpu::line, "u32", [], "", "o[i] = param(0u) + i * param(1u);";
+
+    /// Where the column minus the row of a matrix is in `lo..=hi`. Params: columns, `lo`, `hi`, 1
+    /// for `F32` instead of `Bool`, and the elements.
+    band = "move_band", cpu::band, "u32", [], "", "
+        let lo = bitcast<i32>(param(1u)); let hi = bitcast<i32>(param(2u));
+        let cols = param(0u);
+        let at = select(4u * i, i, param(3u) != 0u);
+        var col = at % cols;
+        var d = i32(col) - i32(at / cols);
+        if (param(3u) != 0u) {
+            o[i] = select(0u, 0x3f800000u, d >= lo && d <= hi);
+            return;
+        }
+        var bits = 0u;
+        for (var j = 0u; j < 4u; j++) {
+            if (at + j < param(4u) && d >= lo && d <= hi) { bits |= 1u << (8u * j); }
+            col++;
+            d++;
+            if (col == cols) { col = 0u; d -= i32(cols) + 1; }
+        }
+        o[i] = bits;";
+
+    /// Four axes read through strides that may be negative, wrapping around 32 bits. Params: where
+    /// the first element is, 4 sizes, 4 strides.
+    walk = "move_walk", cpu::walk, "u32", ["u32"], "", "
+        var at = param(0u); var rest = i;
+        for (var d = 3u; d > 0u; d--) {
+            at += rest % param(1u + d) * param(5u + d);
+            rest /= param(1u + d);
+        }
+        o[i] = a[at + rest * param(5u)];";
+
+    /// Four axes with a border. Params: 0 mirrors, 1 repeats the edge and 2 goes around; then 4
+    /// sizes of the result, 4 of the input, and how much goes before.
+    pad = "move_pad", cpu::pad, "u32", ["u32"], EDGE, "
+        var at = 0u; var rest = i; var size = 1u;
+        for (var d = 4u; d > 0u; d--) {
+            at += size * edge(rest % param(d), param(8u + d), param(4u + d), param(0u));
+            size *= param(4u + d);
+            rest /= param(d);
+        }
+        o[i] = a[at];";
+
+    /// `a`, of four axes, with `b` in a window. Params, 4 of each: the sizes, where the window
+    /// starts, one of how many it takes, how many, and the strides of `b`, which may be negative;
+    /// then where `b` starts.
+    paste = "move_paste", cpu::paste, "u32", ["u32", "u32"], "", "
+        var rest = i; var at = param(20u); var inside = true;
+        for (var d = 4u; d > 0u; d--) {
+            let j = rest % param(d - 1u) - param(3u + d);
+            let s = param(7u + d);
+            rest /= param(d - 1u);
+            let k = j / s;
+            if (k >= param(11u + d) || k * s != j) { inside = false; }
+            at += k * param(15u + d);
+        }
+        if (inside) { o[i] = b[at]; } else { o[i] = a[i]; }";
+
+    /// Entries `b` of the middle axis of `[outer, n, inner]`. Params: `n`, how many, `inner`.
+    select = "move_select", cpu::select, "u32", ["u32", "i32"], WRAP, "
+        let n = param(0u); let m = param(1u); let inner = param(2u); let q = i / inner;
+        o[i] = a[(q / m * n + wrap(b[q % m], n)) * inner + i % inner];";
+
+    /// `a` of `[outer, n, inner]`, but for the entries `j` with `c[j] > 0`: those are entry
+    /// `c[j] - 1` of `b`, of `[outer, m, inner]`. Params: `n`, `m`, `inner`.
+    merge = "move_merge", cpu::merge, "u32", ["u32"; 3], "", "
+        let n = param(0u); let m = param(1u); let inner = param(2u); let q = i / inner;
+        let k = c[q % n];
+        if (k == 0u || k > m) { o[i] = a[i]; } else { o[i] = b[(q / n * m + k - 1u) * inner + i % inner]; }";
+
+    /// `a` of `[outer, n, inner]` plus the entries of `b`, of `[outer, m, inner]`, that `c` groups
+    /// by entry of `a`: `n + 1` starts and then their numbers. Params: `n`, `m`, `inner`.
+    add = "move_add", cpu::add, "f32", ["f32", "f32", "u32"], "", "
+        let n = param(0u); let m = param(1u); let inner = param(2u); let q = i / inner; let j = q % n;
+        var sum = 0.0;
+        let end = min(c[j + 1u], m);
+        if (c[j] >= end) { o[i] = a[i]; return; }
+        for (var s = c[j]; s < end; s++) { sum += b[(q / n * m + c[n + 1u + s] % m) * inner + i % inner]; }
+        o[i] = a[i] + sum;";
+
+    /// [`scatter`] that writes over what there is, for any 32-bit type. Params: `n`, `m`, `inner`
+    /// and the columns.
+    put = "move_put", cpu::put, "u32", ["u32", "i32", "u32"], WRAP, "
+        let n = param(0u); let m = param(1u); let inner = param(2u);
+        if (i >= param(3u)) { return; }
+        let base = i / inner * n * inner + i % inner;
+        let first = i / inner * m * inner + i % inner;
+        for (var j = 0u; j < n; j++) { o[base + j * inner] = a[base + j * inner]; }
+        for (var k = 0u; k < m; k++) {
+            o[base + wrap(b[first + k * inner], n) * inner] = c[first + k * inner];
+        }";
+
+    /// 1 at the class of each row and 0 elsewhere. Params: the classes.
+    hot = "move_hot", cpu::hot, "f32", ["u32"], "", "
+        o[i] = select(0.0, 1.0, a[i / param(0u)] == i % param(0u));";
+
+    /// Sliding windows of images as columns `[images, window, windows]`. Params, 2 of each: the
+    /// size of the image and of the window, how many windows, stride, dilation, and zeros before.
+    unfold = "move_unfold", cpu::unfold, "u32", ["u32"], "", "
+        var rest = i; var x = rest % param(5u) * param(7u);
+        rest /= param(5u);
+        var y = rest % param(4u) * param(6u);
+        rest /= param(4u);
+        x += rest % param(3u) * param(9u) - param(11u);
+        rest /= param(3u);
+        y += rest % param(2u) * param(8u) - param(10u);
+        rest /= param(2u);
+        if (y < param(0u) && x < param(1u)) {
+            o[i] = a[(rest * param(0u) + y) * param(1u) + x];
+        } else {
+            o[i] = 0u;
+        }";
+
+    /// The adjoint of [`unfold`], with its params.
+    fold = "move_fold", cpu::fold, "f32", ["f32"], "", "
+        let x = i % param(1u) + param(11u); let line = i / param(1u);
+        let y = line % param(0u) + param(10u); let image = line / param(0u);
+        var sum = 0.0;
+        for (var u = 0u; u < param(2u); u++) {
+            let dy = y - u * param(8u);
+            let r = dy / param(6u);
+            if (r >= param(4u) || r * param(6u) != dy) { continue; }
+            for (var v = 0u; v < param(3u); v++) {
+                let dx = x - v * param(9u);
+                let s = dx / param(7u);
+                if (s >= param(5u) || s * param(7u) != dx) { continue; }
+                sum += a[(((image * param(2u) + u) * param(3u) + v) * param(4u) + r) * param(5u) + s];
+            }
+        }
+        o[i] = sum;";
+}
+
+/// How [`fits`] reads four sizes.
+fn product(sizes: &[u32]) -> Option<usize> {
+    sizes.iter().try_fold(1usize, |all, &n| all.checked_mul(n as usize))
+}
+
+/// Whether reading axes of `sizes` from `first` with strides that wrap around stays below `len`.
+fn reads(first: u32, sizes: &[u32], strides: &[u32], len: usize) -> bool {
+    let (mut low, mut high) = (i64::from(first), i64::from(first));
+    for (&n, &s) in sizes.iter().zip(strides) {
+        let far = i64::from(n) - 1;
+        let Some(span) = far.checked_mul(i64::from(s as i32)) else { return false };
+        if span.unsigned_abs() > 1 << 40 {
+            return false;
+        }
+        (low, high) = (low + span.min(0), high + span.max(0));
+    }
+    low >= 0 && high < len.min(1 << 32) as i64
+}
+
+/// [`fits`] for the kernels of the macro.
+fn listed_fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> Option<bool> {
+    let p = |k: usize| params.get(k).map(|&v| v as usize);
+    let positive = |range: std::ops::Range<usize>| params.get(range).map(|v| !v.contains(&0));
+    Some(match (name, inputs) {
+        ("move_line", &[]) => params.len() == 2,
+        ("move_band", &[]) => params.len() == 5 && p(0)? > 0,
+        ("move_walk", &[a]) if params.len() == 9 => {
+            positive(1..5)? && out <= product(&params[1..5])? && reads(params[0], &params[1..5], &params[5..], a)
+        }
+        ("move_pad", &[a]) if params.len() == 13 && p(0)? <= 2 => {
+            let small = params[1..].iter().all(|&v| v < 1 << 30);
+            // A mirror reaches as far as the axis; the others, anywhere.
+            let mirrored = (0..4).all(|d| {
+                let (to, n, before) = (params[1 + d], params[5 + d], params[9 + d]);
+                params[0] != 0 || before < n.max(1) && to.saturating_sub(before + n) < n.max(1)
+            });
+            small && mirrored && positive(1..9)? && out <= product(&params[1..5])? && a >= product(&params[5..9])?
+        }
+        ("move_paste", &[a, b]) if params.len() == 21 => {
+            positive(0..4)? && positive(8..16)? && a >= out && reads(params[20], &params[12..16], &params[16..20], b)
+        }
+        ("move_select", &[a, b]) if params.len() == 3 => {
+            let (n, m) = (p(0)?, p(1)?);
+            let (from, to) = (n.checked_mul(p(2)?)?, m.checked_mul(p(2)?)?);
+            from > 0 && to > 0 && out.is_multiple_of(to) && b >= m && a >= (out / to).checked_mul(from)?
+        }
+        ("move_merge" | "move_add", &[a, b, c]) if params.len() == 3 => {
+            let (n, m) = (p(0)?, p(1)?);
+            let (block, from) = (n.checked_mul(p(2)?)?, m.checked_mul(p(2)?)?);
+            let table = if name == "move_add" { n.checked_add(1)?.checked_add(m)? } else { n };
+            block > 0
+                && m > 0
+                && out.is_multiple_of(block)
+                && a >= out
+                && b >= (out / block).checked_mul(from)?
+                && c >= table
+        }
+        ("move_put", &[a, b, c]) if params.len() == 4 => {
+            let mut as_scatter = [params[0], params[1], params[2], 0, params[3]];
+            as_scatter[3] = 0;
+            return fits("move_scatter", &[a, b, c], &as_scatter, out);
+        }
+        ("move_hot", &[a]) if params.len() == 1 => p(0)? > 0 && a >= out.div_ceil(p(0)?),
+        ("move_unfold" | "move_fold", &[a]) if params.len() == 12 => {
+            let small = params.iter().all(|&v| v < 1 << 28);
+            let image = product(&params[..2])?;
+            let columns = product(&params[2..6])?;
+            let (from, to) = if name == "move_fold" { (columns, image) } else { (image, columns) };
+            small && positive(0..10)? && out.is_multiple_of(to) && a >= (out / to).checked_mul(from)?
         }
         _ => return None,
     })

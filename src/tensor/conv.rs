@@ -309,6 +309,9 @@ impl Tensor {
         let mut pads = vec![(0, 0); 2];
         pads.extend(per_axis(padding, r, (0, 0), "padding"));
         let (stride, dilation) = (per_axis(stride, r, 1, "stride"), per_axis(dilation, r, 1, "dilation"));
+        if let Some(y) = self.direct_unfold(kernel, &stride, &pads[2..], &dilation) {
+            return y;
+        }
         let win = self.pad(&pads).windows_nd(kernel, &stride, &dilation);
         let (l, k): (usize, usize) = (win.shape()[1..=r].iter().product(), kernel.iter().product());
         win.reshape(&[n, l, c * k]).permute(&[0, 2, 1])
@@ -334,6 +337,9 @@ impl Tensor {
             dilation: three(&dilation, 1),
         };
         assert_eq!(fold.windows().iter().product::<usize>(), l, "{l} columns do not tile {size:?}");
+        if let Some(y) = self.direct_fold(size, kernel, &stride, &padding, &dilation) {
+            return y;
+        }
         let cols = self.permute(&[0, 2, 1]).reshape(&[n * l, ck]);
         let mut y = cols.fold_nd(fold, [&[n, c][..], &full].concat());
         for d in 0..r {
