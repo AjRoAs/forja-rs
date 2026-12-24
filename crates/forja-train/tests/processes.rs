@@ -13,7 +13,7 @@ use forja_train::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The work of each process in a batch.
@@ -148,8 +148,12 @@ impl Drop for Folder {
     }
 }
 
+/// One group at a time: an NPU only takes a few programs at once.
+static ALONE: Mutex<()> = Mutex::new(());
+
 /// Runs the test `name` again in a process for each share, with a folder and a device.
 fn spawn(name: &str, dir: &Path, id: &str) {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
