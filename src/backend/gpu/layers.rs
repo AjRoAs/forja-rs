@@ -9,10 +9,16 @@ const SHORT_ROW: usize = 32;
 const NORM_CHUNK: usize = 8192;
 /// Workgroups that a normalization should have: few long rows are cut further to reach them.
 const NORM_GROUPS: usize = 512;
-/// Work items of a workgroup of the LSTM kernels, which every WebGPU device can run.
+/// Work items of a workgroup that runs a whole sequence, which every WebGPU device can have.
 const LSTM_GROUP: usize = 256;
-/// Hidden units that a workgroup of `lstm_step` computes.
-const STEP_UNITS: usize = LSTM_GROUP / 16;
+/// Side of a workgroup of an LSTM step: work items that share each sum, by blocks of 4 hidden units
+/// and groups of sequences.
+const STEP_SIDE: usize = 8;
+/// Most sequences of a work item of an LSTM step, and most work items in a row with the same weights
+/// for other sequences. A GPU runs 32 work items or more together, which then read the weights once:
+/// reading them again for every sequence took most of the time.
+const STEP_BATCH: usize = 4;
+const STEP_TEAMS: usize = 4;
 /// Largest hidden size for which one workgroup runs the whole sequence, on discrete GPUs and on
 /// integrated ones, up to [`LSTM_GROUP`]: above it, a dispatch per step spreads the products over
 /// the GPU. From a sweep on an RTX 5060 Ti and a Radeon 880M.
@@ -311,13 +317,17 @@ if (i % (2u * n) < n) {{ o[i] = th(now) * gate(z[at + 3u * n] + {after}); }} els
     /// `None` where the sequences take more workgroups than a dispatch has, or on a device whose
     /// workgroups are too small.
     pub(super) fn lstm_sequence(&self, z: &Buf, w: &Buf, state: [&Buf; 2], s: Sequence) -> Option<Buf> {
-        let Sequence { batch, time, hidden, reverse, dirs } = s;
+        let Sequence { batch, time, hidden, dirs, .. } = s;
         let count = batch * dirs;
-        let whole = hidden <= LSTM_ONE_GROUP[self.integrated as usize];
-        let groups = if whole { count } else { count * hidden.div_ceil(STEP_UNITS) };
+        if count * time * hidden == 0 || count > MAX_GROUPS || hidden > MAX_GROUPS {
+            return None;
+        }
+        if hidden > LSTM_ONE_GROUP[self.integrated as usize] {
+            return Some(self.lstm_steps(z, w, state, s));
+        }
         let limits = self.device.limits();
         let most = limits.max_compute_invocations_per_workgroup.min(limits.max_compute_workgroup_size_x);
-        if count * time * hidden == 0 || groups > MAX_GROUPS || (most as usize) < LSTM_GROUP {
+        if (most as usize) < LSTM_GROUP {
             return None;
         }
         // `[columns / 4, 4 * hidden, 4]` for each direction, filled up with zeros: neighbouring
@@ -333,40 +343,81 @@ if (j < n) { o[i] = a[(i / p[3] * rows + e / 4u % rows) * n + j]; }";
         };
         let p = [size[0] as usize * GROUP, dirs * weights, hidden, weights].map(|v| v as u32).to_vec();
         let w = self.run("lstm_weights", source, &[raw(w)], p, dirs * weights, size);
+        let out = self.lstm_outputs(state, count, time, [hidden; 2]);
+        let steps = (LSTM_WORK / weights).max(1);
+        for first in (0..time).step_by(steps) {
+            let steps = steps.min(time - first);
+            let p = [count, time, hidden, first, steps, s.reverse as usize, batch, weights / 4];
+            let p = p.map(|v| v as u32).to_vec();
+            self.run_into("lstm", lstm_source, raw(&out), &[raw(z), raw(&w)], p, [count as u32, 1, 1]);
+        }
+        Some(out)
+    }
 
-        let len = count * hidden;
-        let mut out: Buf = Arc::new(self.alloc(len * (time + 2)));
-        let row = |at: usize, len: usize| View { offset: at, sizes: vec![len], strides: vec![1] };
+    /// Room for the outputs `[sequences, time, width]` and then the states h and c
+    /// `[sequences, width]`, with the first states in their place.
+    fn lstm_outputs(&self, state: [&Buf; 2], count: usize, time: usize, [hidden, width]: [usize; 2]) -> Buf {
+        let mut out: Buf = Arc::new(self.alloc(count * width * (time + 2)));
         for (i, part) in state.into_iter().enumerate() {
-            assert!(self.write(&mut out, part, &row(len * (time + i), len)));
+            let offset = count * width * (time + i);
+            let rows = View { offset, sizes: vec![count, hidden], strides: vec![width, 1] };
+            assert!(self.write(&mut out, part, &rows));
         }
-        let run = |out: &Buf, first: usize, steps: usize| {
-            let p = [count, time, hidden, first, steps, reverse as usize, batch, weights / 4];
-            let (key, source): (_, fn() -> String) =
-                if whole { ("lstm", lstm_source) } else { ("lstm_step", lstm_step_source) };
-            self.run_into(key, source, raw(out), &[raw(z), raw(&w)], p.map(|v| v as u32).to_vec(), [groups as u32, 1, 1]);
-        };
-        if whole {
-            let steps = (LSTM_WORK / weights).max(1);
-            for first in (0..time).step_by(steps) {
-                run(&out, first, steps.min(time - first));
-            }
-            return Some(out);
+        out
+    }
+
+    /// A dispatch per step, which spreads the products over the GPU. Hidden units go in fours, with
+    /// zeros up to a multiple of 4.
+    fn lstm_steps(&self, z: &Buf, w: &Buf, state: [&Buf; 2], s: Sequence) -> Buf {
+        let Sequence { batch, time, hidden, reverse, dirs } = s;
+        let (count, blocks) = (batch * dirs, hidden.div_ceil(4));
+        let width = 4 * blocks;
+        let len = dirs * 4 * blocks * blocks * 4;
+        let size = grid(len);
+        let p = [size[0] as usize * GROUP, len, hidden, blocks].map(|v| v as u32).to_vec();
+        let w = self.run("lstm_blocks", lstm_blocks, &[raw(w)], p, 4 * len, size);
+        let mut out = self.lstm_outputs(state, count, time, [hidden, width]);
+        let (each, padded) = (batch.min(STEP_BATCH), width != hidden);
+        let teams = batch.div_ceil(each).next_power_of_two().min(STEP_TEAMS);
+        let key = format!("lstm_step_{each}_{teams}{}", if padded { "_padded" } else { "" });
+        let size = [blocks.div_ceil(STEP_SIDE / teams), batch.div_ceil(each * teams), dirs].map(|v| v as u32);
+        for step in 0..time {
+            let p = [count, time, hidden, blocks, step, reverse as usize, batch, len / dirs];
+            let p = p.map(|v| v as u32).to_vec();
+            self.run_into(&key, || lstm_step_source(each, teams, padded), raw(&out), &[raw(z), raw(&w)], p, size);
         }
-        (0..time).for_each(|step| run(&out, step, 1));
         // The last h, which is also an output, goes with the last c.
         for d in 0..dirs {
             let at = if reverse != (d == 1) { 0 } else { time - 1 };
             let last = View {
-                offset: (d * batch * time + at) * hidden,
-                sizes: vec![batch, hidden],
-                strides: vec![time * hidden, 1],
+                offset: (d * batch * time + at) * width,
+                sizes: vec![batch, width],
+                strides: vec![time * width, 1],
             };
             let last = self.gather(&out, &last);
-            assert!(self.write(&mut out, &last, &row(len * time + d * batch * hidden, batch * hidden)));
+            let len = batch * width;
+            let to = View { offset: count * width * time + d * len, sizes: vec![len], strides: vec![1] };
+            assert!(self.write(&mut out, &last, &to));
         }
-        Some(out)
+        if padded {
+            let rows = View { offset: 0, sizes: vec![count * (time + 2), hidden], strides: vec![width, 1] };
+            return self.gather(&out, &rows);
+        }
+        out
     }
+}
+
+/// `p` after the length: hidden units and blocks of 4 of them. The weights of the recurrence, from
+/// `[directions, gates, hidden, hidden]` to `[directions, gates, blocks, blocks, 4]` vectors of 4
+/// rows, one for each column of a block.
+fn lstm_blocks() -> String {
+    let body = "let n = p[2]; let blocks = p[3];
+let column = i / 4u % blocks * 4u + i % 4u; let row = i / 4u / blocks % blocks * 4u;
+let gate = i / 4u / blocks / blocks;
+var v = vec4<f32>();
+if (column < n) { for (var j = 0u; j < min(4u, n - row); j++) { v[j] = a[(gate * n + row + j) * n + column]; } }
+o[i] = v;";
+    elementwise("vec4<f32>", &[("a", "f32")], body)
 }
 
 /// `p`: sequences, time, hidden, first step, steps, whether time runs backwards, sequences per
@@ -418,47 +469,90 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         )
 }
 
-/// One step, with workgroups over sequences and units. Of the states it updates only c, since h is
-/// the output of the step before. Four invocations add up each row of gates.
-fn lstm_step_source() -> String {
-    let rows = 4 * STEP_UNITS;
-    lstm_header()
-        + &format!(
-            "var<workgroup> r: array<f32, {LSTM_GROUP}>;
-@compute @workgroup_size({LSTM_GROUP})
-fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
-    let time = p[1]; let n = p[2]; let step = p[3];
-    let per = (n + {STEP_UNITS}u - 1u) / {STEP_UNITS}u;
-    let b = id.x / per; let row = t % {rows}u; let lane = t / {rows}u;
-    let unit = id.x % per * {STEP_UNITS}u + row % {STEP_UNITS}u;
-    let q = row / {STEP_UNITS}u * n + unit;
-    let back = (p[5] ^ (b / p[6])) == 1u;
-    let at = b * time + select(step, time - 1u - step, back);
-    var h = select(at - 1u, at + 1u, back) * n;
-    if (step == 0u) {{ h = (p[0] * time + b) * n; }}
-    let first = b / p[6] * p[7];
-    var acc = 0.0;
-    if (unit < n) {{
-        for (var j = 4u * lane; j < n; j += 16u) {{
-            var y = vec4<f32>(o[h + j], 0.0, 0.0, 0.0);
-            if (j + 1u < n) {{ y.y = o[h + j + 1u]; }}
-            if (j + 2u < n) {{ y.z = o[h + j + 2u]; }}
-            if (j + 3u < n) {{ y.w = o[h + j + 3u]; }}
-            acc += dot(w[first + j * n + q], y);
-        }}
+/// One step, with workgroups over blocks of units, sequences and directions. `p`: sequences, time,
+/// hidden, blocks, step, whether time runs backwards, sequences per direction, vectors of weights per
+/// direction. `o` is as in [`lstm_source`], in blocks of units; of the states the step updates only
+/// c, since h is the output of the step before. The work items along x share the sums of all gates of
+/// a block for `each` sequences, and then `each` of them finish one sequence. Those along y have
+/// `teams` groups of sequences for the same block, and then the next block.
+fn lstm_step_source(each: usize, teams: usize, padded: bool) -> String {
+    let sums = each * 4;
+    let pairs = |line: &dyn Fn(usize, usize) -> String| -> String { (0..sums).map(|e| line(e / 4, e % 4)).collect() };
+    let mut s = header("vec4<f32>", &[("z", "f32"), ("w", "vec4<f32>")]) + GATE_FN + TANH_FN;
+    s += &format!(
+        "fn gates(x: vec4<f32>) -> vec4<f32> {{ return vec4<f32>(gate(x.x), gate(x.y), gate(x.z), gate(x.w)); }}
+fn tanhs(x: vec4<f32>) -> vec4<f32> {{ return vec4<f32>(th(x.x), th(x.y), th(x.z), th(x.w)); }}
+var<workgroup> part: array<vec4<f32>, {}>;
+@compute @workgroup_size({STEP_SIDE}, {STEP_SIDE})
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: vec3<u32>) {{
+    let time = p[1]; let n = p[2]; let blocks = p[3]; let step = p[4]; let batch = p[6];
+    let back = (p[5] ^ id.z) == 1u;
+    let now = select(step, time - 1u - step, back);
+    let four = id.x * {}u + t.y / {teams}u;
+    let first = (id.y * {teams}u + t.y % {teams}u) * {each}u;
+",
+        STEP_SIDE * STEP_SIDE * sums,
+        STEP_SIDE / teams
+    );
+    s += &pairs(&|b, q| format!("    var r{b}{q} = vec4<f32>();\n"));
+    s += "    if (four < blocks) {\n        let k = id.z * p[7] + four * blocks * 4u;\n";
+    for b in 0..each {
+        s += &format!(
+            "        let s{b} = id.z * batch + min(first + {b}u, batch - 1u);
+        var h{b} = (s{b} * time + select(now - 1u, now + 1u, back)) * blocks;
+        if (step == 0u) {{ h{b} = (p[0] * time + s{b}) * blocks; }}\n"
+        );
+    }
+    s += &format!("        for (var j = t.x; j < blocks; j += {STEP_SIDE}u) {{\n");
+    if padded {
+        s += "            let has = j * 4u + vec4<u32>(0u, 1u, 2u, 3u) < vec4<u32>(n);\n";
+    }
+    for b in 0..each {
+        s += &if padded {
+            format!("            let y{b} = select(vec4<f32>(), o[h{b} + j], has);\n")
+        } else {
+            format!("            let y{b} = o[h{b} + j];\n")
+        };
+    }
+    for q in 0..4 {
+        s += &format!("            let k{q} = k + ({q}u * blocks * blocks + j) * 4u;\n");
+        for (i, lane) in ["xxxx", "yyyy", "zzzz", "wwww"].iter().enumerate() {
+            s += &format!("            let w{q}{i} = w[k{q} + {i}u];\n");
+            for b in 0..each {
+                s += &format!("            r{b}{q} = fma(w{q}{i}, y{b}.{lane}, r{b}{q});\n");
+            }
+        }
+    }
+    s += "        }\n    }\n";
+    let row = STEP_SIDE * sums;
+    s += &pairs(&|b, q| format!("    part[t.y * {row}u + {}u + t.x] = r{b}{q};\n", (b * 4 + q) * STEP_SIDE));
+    s += &format!(
+        "    workgroupBarrier();
+    if (four >= blocks || t.x >= {each}u || first + t.x >= batch) {{ return; }}
+    let s = id.z * batch + first + t.x;
+    let units = four * 4u + vec4<u32>(0u, 1u, 2u, 3u);
+    var g: array<vec4<f32>, 4>;
+    for (var q = 0u; q < 4u; q++) {{
+        var acc = vec4<f32>();
+        for (var l = 0u; l < {STEP_SIDE}u; l++) {{ acc += part[t.y * {row}u + (t.x * 4u + q) * {STEP_SIDE}u + l]; }}
+        let at = ((s * time + now) * 4u + q) * n + units;
+        g[q] = acc + {};
     }}
-    r[t] = acc;
-    workgroupBarrier();
-    if (lane == 0u && unit < n) {{
-        r[t] += r[t + {rows}u] + (r[t + 2u * {rows}u] + r[t + 3u * {rows}u]) + z[at * 4u * n + q];
-    }}
-    workgroupBarrier();
-    if (t < {STEP_UNITS}u && unit < n) {{
-        let c = (p[0] * (time + 1u) + b) * n + unit;
-        let now = gate(r[t + {STEP_UNITS}u]) * o[c] + gate(r[t]) * th(r[t + 2u * {STEP_UNITS}u]);
-        o[c] = now;
-        o[at * n + unit] = th(now) * gate(r[t + 3u * {STEP_UNITS}u]);
-    }}
-}}"
-        )
+    let c = (p[0] * (time + 1u) + s) * blocks + four;
+    let old = {};
+    let next = gates(g[1]) * old + gates(g[0]) * tanhs(g[2]);
+    o[c] = next;
+    o[(s * time + now) * blocks + four] = tanhs(next) * gates(g[3]);
+}}",
+        if padded {
+            "vec4<f32>(load(at.x, units.x < n), load(at.y, units.y < n), load(at.z, units.z < n), load(at.w, units.w < n))"
+        } else {
+            "vec4<f32>(z[at.x], z[at.y], z[at.z], z[at.w])"
+        },
+        if padded { "select(vec4<f32>(), o[c], units < vec4<u32>(n))" } else { "o[c]" }
+    );
+    if padded {
+        s += "\nfn load(at: u32, has: bool) -> f32 { if (has) { return z[at]; } return 0.0; }";
+    }
+    s
 }

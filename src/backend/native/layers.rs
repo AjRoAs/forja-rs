@@ -1,7 +1,7 @@
 //! Whole layers in a few launches: normalization, the gradients of convolutions, pooling and LSTM.
 
 use super::*;
-use crate::backend::planar::Planar;
+use crate::backend::planar::{Planar, Winograd};
 
 // Positions in [`KERNELS`], in the order of `layers.c`.
 const NORM_STATS: usize = 53;
@@ -46,40 +46,7 @@ const WINO_PART: usize = 8 << 20;
 /// The same for integrated GPUs, where no useful part fits in the cache and larger ones are faster.
 const WINO_PART_SHARED: usize = 64 << 20;
 
-impl Planar {
-    /// The convolution, or the gradient of its image if `back`, for kernels of 3x3 without strides,
-    /// dilation or groups.
-    fn winograd(&self, back: bool) -> Option<Winograd> {
-        let plain = self.kernel == [3; 2] && self.stride == [1; 2] && self.dilation == [1; 2] && self.groups == 1;
-        plain.then(|| {
-            let [mut from, mut to] = [(self.c, self.size), (self.out, self.windows())];
-            let mut padding = self.padding;
-            if back {
-                // The padding that undoes the first one is negative above 2.
-                (from, to, padding) = (to, from, 2usize.wrapping_sub(padding));
-            }
-            Winograd { n: self.n, from: from.0, to: to.0, size: from.1, into: to.1, padding }
-        })
-    }
-}
-
-/// A 3x3 convolution of stride 1, from `[n, from, size]` to `[n, to, into]`, by the method of
-/// Winograd: 4x4 outputs with 36 products instead of 144, after transforming image and kernels.
-struct Winograd {
-    n: usize,
-    from: usize,
-    to: usize,
-    size: [usize; 2],
-    into: [usize; 2],
-    /// Wraps around below 0.
-    padding: usize,
-}
-
 impl Winograd {
-    /// Tiles of 4x4 outputs down and across.
-    fn tiles(&self) -> [usize; 2] {
-        self.into.map(|v| v.div_ceil(4))
-    }
     /// Whether it is faster than the direct product, from sweeps on an RTX 5060 Ti and a Radeon
     /// 880M. Few input channels save fewer products than the transforms cost, and with few tiles
     /// the transform of the kernels does not pay unless they stay in the cache.

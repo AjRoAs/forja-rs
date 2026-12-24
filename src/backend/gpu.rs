@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod conv;
 mod layers;
+mod winograd;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
