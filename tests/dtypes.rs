@@ -102,7 +102,7 @@ fn quantized_formats_match_ggml() {
     let fx = io::from_bytes(FIXTURES, &cpu).unwrap();
     let (w, x) = (&fx["w"], &fx["x"]);
     let importance = [&fx["importance"], &fx["edge_importance"]].map(Tensor::to_vec);
-    let mut misplaced = 0;
+    let (mut misplaced, mut weighted) = (0, 0);
     for (name, dtype) in PACKED {
         let encode = |t: &Tensor, importance: &[f32]| {
             if dtype.is_grid() {
@@ -146,6 +146,20 @@ fn quantized_formats_match_ggml() {
             let ours = all.to_dtype(dtype).to_bytes();
             same(&all, ours, ggml("plain"), "without importances");
         }
+        if fx.contains_key(&format!("{name}.weighted")) {
+            weighted += 1;
+            for (t, q, case) in [
+                (w, &importance[0], "weighted"),
+                (edge, &importance[1], "weighted_edge"),
+            ] {
+                let ours = t.quantize(dtype, Some(q)).to_bytes();
+                same(t, ours, ggml(case), case);
+            }
+        } else if dtype.is_quantized() && !dtype.is_grid() {
+            // Nothing to choose: the matrix changes nothing.
+            let ours = w.quantize(dtype, Some(&importance[0])).to_bytes();
+            assert_eq!(ours, bytes, "{name} with importances");
+        }
         // Up to 8 activation rows take another path on the CPU than more.
         let exact = |x: &Tensor| {
             x.matmul_t(&Tensor::from_vec(values.clone(), w.shape(), &cpu))
@@ -186,6 +200,7 @@ fn quantized_formats_match_ggml() {
         }
     }
     assert_eq!(misplaced, 2, "one block, with and without importances");
+    assert_eq!(weighted, 11, "formats that take importances without a grid");
 }
 
 /// Whether 32 zeros come before other values in a block. ggml then writes what follows in the wrong
@@ -249,8 +264,6 @@ fn importance_matrices_are_checked() {
     assert!(text.contains("a value per element"), "{text}");
     let text = message(&|| w.quantize(DType::IQ2_S, Some(&[f32::NAN; 256])));
     assert!(text.contains("finite"), "{text}");
-    let text = message(&|| w.quantize(DType::Q4K, Some(&ones)));
-    assert!(text.contains("does not use importance"), "{text}");
     let text = message(&|| (&w / 0.0).quantize(DType::IQ3_S, None));
     assert!(text.contains("NaN or infinity"), "{text}");
 

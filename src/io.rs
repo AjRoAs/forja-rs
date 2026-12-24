@@ -1,10 +1,12 @@
 //! Weights in files. [`Weights`] opens any of them, converts what it reads as a [`Recipe`] says and
 //! writes the result. Below it are one reader per format: safetensors here and in [`SafeFile`],
 //! GGUF in [`gguf`], PyTorch checkpoints ([`PtFile`]) and Burn's format ([`burnpack`]). [`Remap`]
-//! renames, filters and transposes.
+//! renames, filters and transposes, and [`Imatrix`] reads and writes the importance matrices of
+//! llama.cpp.
 
 pub mod burnpack;
 pub mod gguf;
+mod imatrix;
 mod pickle;
 mod pytorch;
 mod recipe;
@@ -13,6 +15,7 @@ mod store;
 mod weights;
 
 pub use burnpack::BurnPack;
+pub use imatrix::{Activations, Imatrix};
 pub use pickle::MAX_PICKLE_SIZE;
 pub use pytorch::{MAX_TENSOR_SIZE, PtFile, PtFormat, load_pt};
 pub use recipe::{Recipe, Storage, Weight};

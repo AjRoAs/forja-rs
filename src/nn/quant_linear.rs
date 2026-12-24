@@ -1,4 +1,4 @@
-//! A linear layer read from the quantized checkpoints of Hugging Face.
+//! A linear layer of the quantized checkpoints of Hugging Face.
 
 use super::{Module, Param};
 use crate::blocks::bnb_absmax;
@@ -151,6 +151,104 @@ impl QuantLinear {
         };
         Ok(QuantLinear { weight, bias })
     }
+
+    /// The tensors that [`QuantLinear::load`] reads this layer from, on the CPU and with their
+    /// names in the file. For the weights of [`crate::calibrate`]: GPTQ in 2, 4 or 8 bits, and AWQ
+    /// in 4 bits, for a number of outputs that is a multiple of 8.
+    pub fn save(&self, prefix: &str, checkpoint: Checkpoint) -> Result<BTreeMap<String, Tensor>> {
+        let bad = |why: String| Error::Format(format!("{prefix}: {why}"));
+        let BlockFormat::Grouped { bits } = self.weight.format() else {
+            return Err(bad(format!("{:?} is neither GPTQ nor AWQ", self.weight)));
+        };
+        let mut pieces = match checkpoint {
+            Checkpoint::Gptq => gptq_pieces(&self.weight, bits, 1),
+            Checkpoint::GptqV2 => gptq_pieces(&self.weight, bits, 0),
+            Checkpoint::Awq => awq_pieces(&self.weight, bits).map_err(bad)?,
+            _ => return Err(bad(format!("{checkpoint:?} does not store {:?}", self.weight))),
+        };
+        if let Some(b) = &self.bias {
+            pieces.push(("bias", b.get().detach().to_device(&Device::cpu())));
+        }
+        let named = pieces.into_iter().map(|(n, t)| (format!("{prefix}.{n}"), t));
+        Ok(named.collect())
+    }
+}
+
+/// A tensor of packed codes, as files store them.
+fn packed(words: Vec<u32>, shape: [usize; 2]) -> Tensor {
+    let words = words.into_iter().map(|w| w as i32).collect();
+    Tensor::from_i32(words, &shape, &Device::cpu())
+}
+
+/// Row by group to group by row, in half precision.
+fn group_scales(scales: &[f32], outputs: usize) -> Tensor {
+    let groups = scales.len() / outputs;
+    let all = Tensor::from_vec(scales.to_vec(), &[outputs, groups], &Device::cpu());
+    let all = all.transpose(0, 1);
+    // The ones made here are exact in it. Others may not be.
+    let half = all.to_dtype(DType::F16);
+    if half.to_vec() == all.to_vec() { half } else { all }
+}
+
+/// What [`gptq`] reads.
+fn gptq_pieces(w: &BlockWeight, bits: usize, less: u32) -> Vec<(&'static str, Tensor)> {
+    let ([outputs, inputs], codes, (group, scales, zeros)) = (w.shape(), w.codes(), w.groups());
+    let (per, groups) = (32 / bits, scales.len() / outputs);
+    let mask = (1u32 << bits) - 1;
+    let mut words = vec![0u32; inputs.div_ceil(per) * outputs];
+    let mut g_idx = vec![0i32; inputs];
+    for at in 0..inputs {
+        let l = w.order().map_or(at, |o| o[at] as usize);
+        g_idx[l] = (at / group) as i32;
+        for (o, word) in words[l / per * outputs..][..outputs].iter_mut().enumerate() {
+            *word |= (codes[o * inputs + at] as u32) << (l % per * bits);
+        }
+    }
+    let width = outputs.div_ceil(per);
+    let mut zero_words = vec![0u32; groups * width];
+    for (i, &z) in zeros.iter().enumerate() {
+        let (o, g) = (i / groups, i % groups);
+        let stored = (z as u32).wrapping_sub(less) & mask;
+        zero_words[g * width + o / per] |= stored << (o % per * bits);
+    }
+    vec![
+        ("qweight", packed(words, [inputs.div_ceil(per), outputs])),
+        ("qzeros", packed(zero_words, [groups, width])),
+        ("scales", group_scales(&scales, outputs)),
+        ("g_idx", Tensor::from_i32(g_idx, &[inputs], &Device::cpu())),
+    ]
+}
+
+/// What [`awq`] reads.
+fn awq_pieces(
+    w: &BlockWeight,
+    bits: usize,
+) -> std::result::Result<Vec<(&'static str, Tensor)>, String> {
+    let ([outputs, inputs], codes, (group, scales, zeros)) = (w.shape(), w.codes(), w.groups());
+    if bits != 4 || w.order().is_some() || outputs % 8 != 0 || inputs % group != 0 {
+        return Err(format!(
+            "AWQ stores 4 bits, whole groups, inputs in order and a multiple of 8 outputs, not {w:?}"
+        ));
+    }
+    let groups = scales.len() / outputs;
+    let pack = |rows: usize, code: &dyn Fn(usize, usize) -> u32| {
+        let mut words = vec![0u32; rows * outputs / 8];
+        for row in 0..rows {
+            for o in 0..outputs {
+                let e = o % 8;
+                words[(row * outputs + o) / 8] |= code(o, row) << (4 * (e / 2 + e % 2 * 4));
+            }
+        }
+        packed(words, [rows, outputs / 8])
+    };
+    Ok(vec![
+        (
+            "qweight",
+            pack(inputs, &|o, i| codes[o * inputs + i] as u32),
+        ),
+        ("qzeros", pack(groups, &|o, g| zeros[o * groups + g] as u32)),
+        ("scales", group_scales(&scales, outputs)),
+    ])
 }
 
 /// `scales` as `outputs` rows of one value per group, from the `[groups, outputs]` of the file.
@@ -160,6 +258,19 @@ fn by_output(values: &[f32], groups: usize, outputs: usize) -> Vec<f32> {
         .collect()
 }
 
+/// The bits of the codes of a GPTQ layer, from the shape of `qweight`, the words that the zeros of
+/// a group take, and the inputs if there is a `g_idx`.
+pub(crate) fn gptq_bits(
+    [rows, outputs]: [usize; 2],
+    zero_words: usize,
+    inputs: Option<usize>,
+) -> Option<usize> {
+    [4, 8, 2].into_iter().find(|bits| {
+        let per = 32 / bits;
+        outputs.div_ceil(per) == zero_words && inputs.is_none_or(|k| k.div_ceil(per) == rows)
+    })
+}
+
 /// `qweight` is `[inputs / per, outputs]` with `per` codes per word, along the inputs, and
 /// `qzeros` `[groups, outputs / per]`, along the outputs. `g_idx` gives the group of every input:
 /// with `desc_act` they are not in order, so the columns are sorted by group here.
@@ -167,17 +278,13 @@ fn gptq(layer: &Layer, less: u32, device: &Device) -> Result<BlockWeight> {
     let (words, [rows, outputs]) = layer.packed("qweight")?;
     let (zeros, [zero_groups, zero_words]) = layer.packed("qzeros")?;
     let (scales, [groups, scale_outputs]) = layer.matrix("scales")?;
-    let per = outputs.div_ceil(zero_words.max(1));
-    let bits = match per {
-        16 => 2,
-        8 => 4,
-        4 => 8,
-        _ => {
-            let why =
-                format!("qzeros of {zero_words} words for {outputs} outputs: not 2, 4 or 8 bits");
-            return Err(layer.error(why));
-        }
-    };
+    let inputs = layer.find("g_idx").map(Tensor::len);
+    let bits = gptq_bits([rows, outputs], zero_words, inputs).ok_or_else(|| {
+        layer.error(format!(
+            "qzeros of {zero_words} words for {outputs} outputs: not 2, 4 or 8 bits"
+        ))
+    })?;
+    let per = 32 / bits;
     if zero_groups != groups || scale_outputs != outputs || groups == 0 {
         let why = format!(
             "scales of {:?} for {groups} groups of zeros",

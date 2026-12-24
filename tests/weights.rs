@@ -296,7 +296,7 @@ fn recipes_choose_by_name_and_shape() {
         let float = d.is_float() || d.is_small_float() || d.is_quantized();
         match s.to_string().parse::<Storage>() {
             Ok(back) => assert!(back == s && float, "{d:?}"),
-            Err(e) => assert!(!float || d.needs_importance(), "{d:?}: {e}"),
+            Err(e) => assert!(!float, "{d:?}: {e}"),
         }
     }
     assert_eq!(
@@ -306,7 +306,6 @@ fn recipes_choose_by_name_and_shape() {
     for (text, part) in [
         ("q9", "q9"),
         ("i8", "integers"),
-        ("iq1_s", "importance"),
         ("q8_0,q4_0", "two formats"),
         ("(=q8_0", "pattern"),
     ] {

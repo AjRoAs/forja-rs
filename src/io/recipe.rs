@@ -89,13 +89,10 @@ impl Storage {
     /// Whether weights can be converted to it, and why not.
     fn check(self) -> Result<()> {
         match self {
-            Storage::Plain(d) if d.needs_importance() => Err(bad(format!(
-                "{self} needs an importance matrix: see Tensor::quantize"
-            ))),
             Storage::Plain(d) if d.is_float() || d.is_small_float() || d.is_quantized() => Ok(()),
             Storage::Plain(d) => Err(bad(format!("{d:?} holds integers, not weights"))),
             Storage::Blocks(BlockFormat::Grouped { .. }) => {
-                Err(bad("GPTQ and AWQ weights are read, not made".into()))
+                Err(bad("GPTQ and AWQ need a calibration: see forja::calibrate".into()))
             }
             Storage::Blocks(_) => Ok(()),
         }
@@ -343,7 +340,8 @@ impl Weight {
         }
     }
 
-    /// Converts on the CPU, where quantizing runs.
+    /// Converts on the CPU, where quantizing runs. The types that need an importance matrix are an
+    /// error: see [`super::Imatrix::quantize`].
     pub fn convert(&self, to: Storage) -> Result<Weight> {
         to.check()?;
         if self.storage() == to {
@@ -352,7 +350,10 @@ impl Weight {
         to.check_shape(&self.shape())?;
         let t = self.tensor();
         Ok(match to {
-            Storage::Plain(d) => Weight::Tensor(t.to_dtype(d)),
+            Storage::Plain(d) => {
+                super::imatrix::missing(d)?;
+                Weight::Tensor(t.to_dtype(d))
+            }
             Storage::Blocks(f) => Weight::Blocks(BlockWeight::quantize(&t, f)?),
         })
     }

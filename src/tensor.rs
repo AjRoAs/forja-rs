@@ -555,9 +555,9 @@ impl Tensor {
     ///
     /// `importance` says how much an error in each element of the last axis matters. For the weight
     /// of a linear layer it is the mean of the squares of its inputs over some typical data, what
-    /// llama.cpp calls an importance matrix (imatrix). The grid formats (`IQ1_*`, `IQ2_*`, `IQ3_*`)
-    /// use it, and `IQ1_S`, `IQ2_XXS` and `IQ2_XS` panic without one: with so few bits the result
-    /// would be useless. Other formats do not take one.
+    /// llama.cpp calls an importance matrix (imatrix): see [`crate::io::Imatrix`]. `IQ1_S`,
+    /// `IQ2_XXS` and `IQ2_XS` panic without one: with so few bits the result would be useless.
+    /// `Q8_0`, `MXFP4`, `TQ1_0` and `TQ2_0` give the same with it.
     pub fn quantize(&self, dtype: DType, importance: Option<&[f32]>) -> Tensor {
         self.quantize_values(&self.to_vec(), dtype, importance)
     }

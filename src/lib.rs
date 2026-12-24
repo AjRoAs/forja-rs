@@ -9,6 +9,7 @@
 
 pub mod backend;
 pub mod blocks;
+pub mod calibrate;
 mod device;
 mod dtype;
 mod failure;

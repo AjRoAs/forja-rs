@@ -1,11 +1,12 @@
 //! What every program on forja lets its user choose, in one form: [`Setup`].
 
-use crate::io::{Recipe, Weights};
+use crate::io::{Imatrix, Recipe, Weights};
 use crate::{DType, Device, Error, Result, autocast};
 use std::path::Path;
+use std::sync::Arc;
 
 /// The device, the type to compute in and the storage of the weights, from the options `--device`,
-/// `--dtype` and `--quant` of a command line.
+/// `--dtype`, `--quant` and `--imatrix` of a command line.
 ///
 /// ```
 /// use forja::Setup;
@@ -25,6 +26,8 @@ pub struct Setup {
     pub compute: DType,
     /// How weights are stored.
     pub recipe: Recipe,
+    /// What they are quantized with.
+    pub imatrix: Option<Arc<Imatrix>>,
 }
 
 impl Default for Setup {
@@ -34,13 +37,15 @@ impl Default for Setup {
 }
 
 impl Setup {
-    /// The help of the three options.
+    /// The help of the options.
     pub const HELP: &str = "\
   --device ID      cpu, gpu:0, cuda:0, hip:0, opencl:0, xdna... or best (default: cpu)
   --dtype TYPE     f32, f16 or bf16: float weights are stored in it, and products compute in it
                    where the device is faster that way (default: f32, weights as in the file)
   --quant FORMATS  storage of the weight matrices: q8_0, q4_k, iq4_xs, mxfp4, mxfp8, nvfp4, nf4...
                    PATTERN=FORMAT decides for the names that match: q4_k,output=q8_0
+  --imatrix FILE   importance matrix of llama.cpp for this model: --quant loses less with it, and
+                   iq1_s, iq2_xxs and iq2_xs need it
 ";
 
     /// Weights as in the file and products in `F32`.
@@ -49,10 +54,11 @@ impl Setup {
             device: device.clone(),
             compute: DType::F32,
             recipe: Recipe::new(),
+            imatrix: None,
         }
     }
 
-    /// Takes the three options out of `args`, as `--device ID` or `--device=ID`, and opens the
+    /// Takes the options out of `args`, as `--device ID` or `--device=ID`, and opens the
     /// device. An option given twice counts the last time. What follows `--` is left alone.
     pub fn from_args(args: &mut Vec<String>) -> Result<Setup> {
         let mut take = |option: &str| -> Result<Option<String>> {
@@ -76,6 +82,7 @@ impl Setup {
             Ok(found)
         };
         let (device, dtype, quant) = (take("--device")?, take("--dtype")?, take("--quant")?);
+        let imatrix = take("--imatrix")?.map(Imatrix::open).transpose()?;
         let mut recipe = Recipe::parse(quant.as_deref().unwrap_or_default())?;
         let compute = match dtype.as_deref() {
             None | Some("f32") => DType::F32,
@@ -95,14 +102,19 @@ impl Setup {
             device,
             compute,
             recipe,
+            imatrix: imatrix.map(Arc::new),
         })
     }
 
     /// Opens weights to read them to the device, stored as the recipe says.
     pub fn open(&self, path: impl AsRef<Path>) -> Result<Weights> {
-        Ok(Weights::open(path)?
+        let weights = Weights::open(path)?
             .to(&self.device)
-            .recipe(self.recipe.clone()))
+            .recipe(self.recipe.clone());
+        Ok(match &self.imatrix {
+            Some(matrix) => weights.imatrix(matrix.clone()),
+            None => weights,
+        })
     }
 
     /// Runs `f` with products in [`Setup::compute`].

@@ -1,15 +1,17 @@
 //! One way to open the weights of a model, whatever file they are in: [`Weights`].
 
 use super::gguf::{self, Gguf};
+use super::imatrix::Imatrix;
 use super::recipe::{Recipe, Storage, Weight};
 use super::{
     BurnPack, PtFile, Remap, SafeFile, TensorSource, burnpack, format_err, save_with_metadata,
 };
-use crate::nn::{Checkpoint, QuantLinear};
+use crate::nn::{Checkpoint, QuantLinear, gptq_bits};
 use crate::{BlockFormat, BlockWeight, DType, Device, Error, Result, Tensor};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn bad(why: String) -> Error {
     Error::Format(why)
@@ -175,6 +177,7 @@ pub struct Weights {
     names: BTreeMap<String, String>,
     remap: Remap,
     recipe: Recipe,
+    imatrix: Option<Arc<Imatrix>>,
     device: Device,
 }
 
@@ -267,6 +270,7 @@ impl Weights {
             names,
             remap: Remap::new(),
             recipe: Recipe::new(),
+            imatrix: None,
             device: Device::cpu(),
         })
     }
@@ -284,6 +288,13 @@ impl Weights {
     /// How to store what is read, by the names after [`Weights::remap`].
     pub fn recipe(mut self, recipe: Recipe) -> Weights {
         self.recipe = recipe;
+        self
+    }
+
+    /// What to quantize with, by the names after [`Weights::remap`]. A weight that it lacks is
+    /// quantized without importances, and is an error in the types that need them.
+    pub fn imatrix(mut self, matrix: impl Into<Arc<Imatrix>>) -> Weights {
+        self.imatrix = Some(matrix.into());
         self
     }
 
@@ -431,6 +442,10 @@ impl Weights {
     fn converted(&self, name: &str) -> Result<Weight> {
         let w = self.read(name)?;
         let converted = match self.recipe.target(name, &w.shape(), w.storage()) {
+            Some(Storage::Plain(d)) if d.is_quantized() && self.imatrix.is_some() => {
+                let matrix = self.imatrix.as_ref().unwrap();
+                matrix.quantize(name, &w.tensor(), d).map(Weight::Tensor)
+            }
             Some(to) => w.convert(to),
             None => Ok(w),
         };
@@ -654,9 +669,10 @@ fn layer_info<'a>(
     Some(match checkpoint {
         Checkpoint::Gptq | Checkpoint::GptqV2 => {
             let ([rows, outputs], [_, words]) = (matrix("qweight")?, matrix("qzeros")?);
-            let per = outputs.div_ceil(words.max(1)).max(1);
-            let inputs = shape("g_idx").map_or(rows * per, |g| g.iter().product());
-            ([outputs, inputs], BlockFormat::Grouped { bits: 32 / per })
+            let inputs = shape("g_idx").map(|g| g.iter().product());
+            let bits = gptq_bits([rows, outputs], words, inputs)?;
+            let inputs = inputs.unwrap_or(rows * 32 / bits);
+            ([outputs, inputs], BlockFormat::Grouped { bits })
         }
         Checkpoint::Awq => {
             let [inputs, words] = matrix("qweight")?;

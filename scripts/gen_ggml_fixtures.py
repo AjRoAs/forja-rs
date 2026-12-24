@@ -47,9 +47,11 @@ TYPES = dict(
     iq4_nl=20, iq4_xs=23, tq1_0=34, tq2_0=35, mxfp4=39, f16=1, bf16=30,
     iq1_s=19, iq1_m=29, iq2_xxs=16, iq2_xs=17, iq2_s=22, iq3_xxs=18, iq3_s=21,
 )
-# The formats that take an importance matrix here. ggml refuses to quantize to NEEDED without one.
+# The formats of `bytes` and `edge` with an importance matrix. ggml refuses to quantize to NEEDED
+# without one, and FREE give the same bytes with one or without.
 GRID = [n for n in TYPES if n[:3] in ("iq1", "iq2", "iq3")]
 NEEDED = ["iq1_s", "iq2_xxs", "iq2_xs"]
+FREE = ["q8_0", "mxfp4", "tq1_0", "tq2_0", "f16", "bf16"]
 F32, I32 = 0, 26
 M, K, N = 17, 512, 12
 
@@ -110,6 +112,11 @@ for name, kind in TYPES.items():
     out[f"{name}.edge"] = encode(kind, edge, edge_importance if name in GRID else None)
     if name in GRID and name not in NEEDED:
         out[f"{name}.plain"] = encode(kind, np.concatenate([w, edge]), None)
+    if name in FREE:
+        assert (encode(kind, w, importance) == coded).all()
+    elif name not in GRID:
+        out[f"{name}.weighted"] = encode(kind, w, importance)
+        out[f"{name}.weighted_edge"] = encode(kind, edge, edge_importance)
     out[f"{name}.values"] = array(values, (N, K))
     out[f"{name}.product"] = array(product, (M, N))
     exact = x @ out[f"{name}.values"].T

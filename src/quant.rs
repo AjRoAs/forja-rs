@@ -301,7 +301,8 @@ pub(crate) fn dequantize(dtype: DType, bytes: &[u8], out: &mut [f32]) {
 }
 
 /// Encodes whole blocks, with the same bytes as ggml. `importance` has a weight for each element of
-/// a row; only the grid formats take it, and [`DType::needs_importance`] says which need it.
+/// a row; [`DType::needs_importance`] says which formats need it. `Q8_0`, `MXFP4`, `TQ1_0` and
+/// `TQ2_0` have nothing to choose, so they ignore it.
 pub(crate) fn quantize(dtype: DType, x: &[f32], importance: Option<&[f32]>) -> Vec<u8> {
     use rayon::prelude::*;
     let (group, size) = dtype.block();
@@ -314,38 +315,61 @@ pub(crate) fn quantize(dtype: DType, x: &[f32], importance: Option<&[f32]>) -> V
             x.iter().all(|v| v.is_finite()),
             "{dtype:?} cannot store NaN or infinity"
         );
-        let mut out = vec![0u8; dtype.bytes(x.len())];
-        let blocks = out.par_chunks_mut(size).zip(x.par_chunks(group));
-        blocks.enumerate().for_each(|(i, (out, x))| {
-            let importance = importance.map(|q| &q[i * group % q.len()..][..group]);
-            iq::quantize(dtype, x, importance, out)
-        });
-        return out;
     }
-    assert!(
-        importance.is_none(),
-        "forja does not use importance matrices for {dtype:?}, only for the grid formats"
-    );
+    // In formats with blocks of 32 the mean square is that of the whole row.
+    let squares: Vec<f32> = match (importance, dtype) {
+        (Some(q), DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1) => {
+            x.par_chunks(q.len()).map(mean_square).collect()
+        }
+        _ => Vec::new(),
+    };
     let mut out = vec![0u8; dtype.bytes(x.len())];
-    out.par_chunks_mut(size)
-        .zip(x.par_chunks(group))
-        .with_min_len(64)
-        .for_each(|(out, x)| match dtype {
-            DType::Q8_0 => q8_0(x, out),
-            DType::Q4_0 => symmetric(x, 8, out),
-            DType::Q5_0 => symmetric(x, 16, out),
-            DType::Q4_1 => with_minimum(x, 15, out),
-            DType::Q5_1 => with_minimum(x, 31, out),
-            DType::Q4K | DType::Q5K => k_4_5(x, dtype == DType::Q5K, out),
-            DType::Q6K => k_6(x, out),
-            DType::Q2K => k_2(x, out),
-            DType::Q3K => k_3(x, out),
-            DType::IQ4_NL | DType::IQ4_XS => iq4(x, out),
-            DType::MXFP4 => mxfp4(x, out),
-            DType::TQ1_0 | DType::TQ2_0 => ternary(x, dtype == DType::TQ1_0, out),
-            _ => unreachable!("{dtype:?} is not quantized"),
+    // Blocks with a search take long enough to be tasks of their own.
+    let least = if importance.is_some() || dtype.is_grid() {
+        1
+    } else {
+        64
+    };
+    let blocks = out.par_chunks_mut(size).zip(x.par_chunks(group));
+    blocks
+        .enumerate()
+        .with_min_len(least)
+        .for_each(|(i, (out, x))| {
+            let q = importance.map(|q| &q[i * group % q.len()..][..group]);
+            // The weights of the elements of a block of 32.
+            let weights = || {
+                let q = q?;
+                let mean = squares[i * group / importance?.len()];
+                Some(weigh::<32>(x, q, mean))
+            };
+            match dtype {
+                _ if dtype.is_grid() => iq::quantize(dtype, x, q, out),
+                DType::Q8_0 => q8_0(x, out),
+                DType::Q4_0 => symmetric(x, 8, weights(), out),
+                DType::Q5_0 => symmetric(x, 16, weights(), out),
+                DType::Q4_1 => with_minimum(x, 15, weights(), out),
+                DType::Q5_1 => with_minimum(x, 31, weights(), out),
+                DType::Q4K | DType::Q5K => k_4_5(x, dtype == DType::Q5K, q, out),
+                DType::Q6K => k_6(x, q, out),
+                DType::Q2K => k_2(x, q, out),
+                DType::Q3K => k_3(x, q, out),
+                DType::IQ4_NL | DType::IQ4_XS => iq4(x, q, out),
+                DType::MXFP4 => mxfp4(x, out),
+                DType::TQ1_0 | DType::TQ2_0 => ternary(x, dtype == DType::TQ1_0, out),
+                _ => unreachable!("{dtype:?} is not quantized"),
+            }
         });
     out
+}
+
+fn mean_square(x: &[f32]) -> f32 {
+    x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32
+}
+
+/// How much the error of each element counts: its importance times a mean of its size and that of
+/// the elements around it, whose mean square is `mean`.
+fn weigh<const N: usize>(x: &[f32], importance: &[f32], mean: f32) -> [f32; N] {
+    std::array::from_fn(|i| importance[i] * (mean + x[i] * x[i]).sqrt())
 }
 
 fn put_half(out: &mut [u8], at: usize, v: f32) {
@@ -395,7 +419,12 @@ fn put_pairs(codes: &[u8], out: &mut [u8]) {
 }
 
 /// Q4_0 and Q5_0: codes around `zero`, where the value of largest magnitude is code 0.
-fn symmetric(x: &[f32], zero: u8, out: &mut [u8]) {
+fn symmetric(x: &[f32], zero: u8, weights: Option<[f32; 32]>, out: &mut [u8]) {
+    if let Some(w) = weights {
+        let (d, codes) = fit_scale::<32>(x, zero as i32, |i| w[i]);
+        put_half(out, 0, d);
+        return put_codes(&codes, zero == 16, &mut out[2..]);
+    }
     let mut max = 0.0f32;
     for &v in x {
         if v.abs() > max.abs() {
@@ -413,7 +442,13 @@ fn symmetric(x: &[f32], zero: u8, out: &mut [u8]) {
 }
 
 /// Q4_1 and Q5_1: codes from the minimum to the maximum.
-fn with_minimum(x: &[f32], top: u8, out: &mut [u8]) {
+fn with_minimum(x: &[f32], top: u8, weights: Option<[f32; 32]>, out: &mut [u8]) {
+    if let Some(w) = weights {
+        let (d, min, codes) = fit_scale_min(x, &w, top as i32, SEARCH);
+        put_half(out, 0, d);
+        put_half(out, 2, -min);
+        return put_codes(&codes, top == 31, &mut out[4..]);
+    }
     let min = x.iter().copied().fold(f32::MAX, f32::min);
     let max = x.iter().copied().fold(f32::MIN, f32::max);
     let d = (max - min) / top as f32;
@@ -424,17 +459,34 @@ fn with_minimum(x: &[f32], top: u8, out: &mut [u8]) {
     put_codes(&codes, top == 31, &mut out[4..]);
 }
 
-/// Scale, negated minimum and codes for up to 32 values `x` with weights `w` and codes up to
-/// `top`, by weighted least squares over several candidate scales; `mad` weighs absolute errors
-/// instead of squares. ggml's `make_qkx2_quants`.
-fn fit_scale_min(
-    x: &[f32],
-    w: &[f32],
-    top: i32,
+/// The scales that [`fit_scale_min`] tries: those that spread the values over `top + first`,
+/// `top + first + delta`... codes. `mad` weighs absolute errors instead of squares.
+#[derive(Clone, Copy)]
+struct Search {
     first: f32,
+    delta: f32,
     steps: i32,
     mad: bool,
-) -> (f32, f32, [u8; 32]) {
+}
+
+/// What ggml tries when it has an importance matrix, whatever the format.
+const SEARCH: Search = Search {
+    first: -0.9,
+    delta: 0.05,
+    steps: 36,
+    mad: false,
+};
+
+/// Scale, negated minimum and codes for up to 32 values `x` with weights `w` and codes up to
+/// `top`, by weighted least squares over the candidate scales of `search`. ggml's
+/// `make_qkx2_quants` and `make_qkx3_quants`.
+fn fit_scale_min(x: &[f32], w: &[f32], top: i32, search: Search) -> (f32, f32, [u8; 32]) {
+    let Search {
+        first,
+        delta,
+        steps,
+        mad,
+    } = search;
     let n = x.len();
     let (mut min, mut max) = (x[0], x[0]);
     let mut sum_w = w[0];
@@ -478,7 +530,7 @@ fn fit_scale_min(
     let mut best = error(&best_codes, scale, min);
     for step in 0..=steps {
         // As in ggml, each candidate starts from the best minimum so far.
-        let iscale = (first + 0.1 * step as f32 + top as f32) / (max - min);
+        let iscale = (first + delta * step as f32 + top as f32) / (max - min);
         let codes = encode(iscale, min);
         let (mut sum_l, mut sum_l2, mut sum_xl) = (0.0f32, 0.0f32, 0.0f32);
         for i in 0..n {
@@ -504,14 +556,104 @@ fn fit_scale_min(
     (scale, -min, best_codes)
 }
 
-fn k_4_5(x: &[f32], five: bool, out: &mut [u8]) {
+/// A scale for the values `x`, none negative, with weights `w`, and their codes up to `top`, refined
+/// by moving one code at a time. ggml's `make_qp_quants`.
+fn fit_positive<const N: usize>(x: &[f32; N], w: &[f32; N], top: i32) -> (f32, [u8; N]) {
+    // ggml's macro, which takes the second value when they are equal.
+    let max = x.iter().fold(0.0f32, |m, &v| if m > v { m } else { v });
+    if max < TINY {
+        return (0.0, [0; N]);
+    }
+    let error = |iscale: f32| {
+        let scale = 1.0 / iscale;
+        let mut sum = 0.0f32;
+        for i in 0..N {
+            let diff = x[i] - scale * round(iscale * x[i]).min(top) as f32;
+            sum += w[i] * diff * diff;
+        }
+        sum
+    };
+    let mut iscale = top as f32 / max;
+    let mut best = error(iscale);
+    for step in (-4..=4).filter(|&s| s != 0) {
+        let this = (0.1 * step as f32 + top as f32) / max;
+        let e = error(this);
+        if e < best {
+            (best, iscale) = (e, this);
+        }
+    }
+    let mut l = [0u8; N];
+    let (mut sum_lx, mut sum_l2) = (0.0f32, 0.0f32);
+    for i in 0..N {
+        l[i] = round(iscale * x[i]).min(top) as u8;
+        sum_lx += w[i] * x[i] * l[i] as f32;
+        sum_l2 += w[i] * l[i] as f32 * l[i] as f32;
+    }
+    for _ in 0..5 {
+        let mut changed = false;
+        for i in 0..N {
+            let mut slx = sum_lx - w[i] * x[i] * l[i] as f32;
+            let mut sl2 = sum_l2 - w[i] * l[i] as f32 * l[i] as f32;
+            if slx > 0.0 && sl2 > 0.0 {
+                let new = round(x[i] * sl2 / slx).min(top);
+                if new != l[i] as i32 {
+                    slx += w[i] * x[i] * new as f32;
+                    sl2 += w[i] * new as f32 * new as f32;
+                    if slx * slx * sum_l2 > sum_lx * sum_lx * sl2 {
+                        (l[i], sum_lx, sum_l2) = (new as u8, slx, sl2);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (if sum_l2 > 0.0 { sum_lx / sum_l2 } else { 0.0 }, l)
+}
+
+/// Scales and minimums of the `RUNS` runs of a K block as ggml chooses them with an importance
+/// matrix: their factors, their codes up to `most` and the codes of the elements.
+#[allow(clippy::type_complexity)]
+fn fit_runs<const RUNS: usize, const N: usize>(
+    x: &[f32],
+    importance: &[f32],
+    mean: f32,
+    top: i32,
+    most: i32,
+) -> ([f32; 2], [[u8; RUNS]; 2], [[u8; 32]; RUNS]) {
+    let (mut scales, mut mins, mut sums) = ([0.0f32; RUNS], [0.0f32; RUNS], [0.0f32; RUNS]);
+    let mut codes = [[0u8; 32]; RUNS];
+    for j in 0..RUNS {
+        let at = j * N..(j + 1) * N;
+        let w: [f32; N] = weigh(&x[at.clone()], &importance[at.clone()], mean);
+        sums[j] = w.iter().sum();
+        (scales[j], mins[j], codes[j]) = fit_scale_min(&x[at], &w, top, SEARCH);
+    }
+    let (d, s) = fit_positive(&scales, &sums, most);
+    let (dmin, m) = fit_positive(&mins, &sums, most);
+    ([d, dmin], [s, m], codes)
+}
+
+fn k_4_5(x: &[f32], five: bool, importance: Option<&[f32]>, out: &mut [u8]) {
     let (top, first, steps) = if five { (31, -0.5, 15) } else { (15, -1.0, 20) };
+    if let Some(q) = importance {
+        let ([d, dmin], [s, m], codes) = fit_runs::<8, 32>(x, q, 2.0 * mean_square(x), top, 63);
+        return put_k_4_5(x, five, [d, dmin], [s, m], &codes, out);
+    }
+    let search = Search {
+        first,
+        delta: 0.1,
+        steps,
+        mad: false,
+    };
     let fits: [(f32, f32, [u8; 32]); 8] = std::array::from_fn(|j| {
         let x = &x[j * 32..][..32];
         let sum_x2: f32 = x.iter().map(|v| v * v).sum();
         let average = (sum_x2 / 32.0).sqrt();
         let w: [f32; 32] = std::array::from_fn(|i| average + x[i].abs());
-        fit_scale_min(x, &w, top, first, steps, false)
+        fit_scale_min(x, &w, top, search)
     });
     // ggml's comparisons, which keep +0 over -0.
     let max_scale = fits
@@ -522,12 +664,27 @@ fn k_4_5(x: &[f32], five: bool, out: &mut [u8]) {
         .fold(0.0f32, |m, f| if f.1 > m { f.1 } else { m });
     let inv = |max: f32| if max > 0.0 { 63.0 / max } else { 0.0 };
     let (inv_scale, inv_min) = (inv(max_scale), inv(max_min));
-    put_half(out, 0, max_scale / 63.0);
-    put_half(out, 2, max_min / 63.0);
+    let s = fits.map(|f| (round(inv_scale * f.0) as u8).min(63));
+    let m = fits.map(|f| (round(inv_min * f.1) as u8).min(63));
+    let factors = [max_scale / 63.0, max_min / 63.0];
+    put_k_4_5(x, five, factors, [s, m], &fits.map(|f| f.2), out)
+}
+
+/// Writes a block of Q4_K or Q5_K from its factors and the 6-bit scales and minimums of its runs,
+/// and chooses its codes again for them. `fitted` are the codes before rounding the scales.
+fn put_k_4_5(
+    x: &[f32],
+    five: bool,
+    factors: [f32; 2],
+    [s, m]: [[u8; 8]; 2],
+    fitted: &[[u8; 32]; 8],
+    out: &mut [u8],
+) {
+    let top = if five { 31 } else { 15 };
+    put_half(out, 0, factors[0]);
+    put_half(out, 2, factors[1]);
     let (d, dmin) = (widen(*part(out, 0)), widen(*part(out, 2)));
-    for (j, &(scale, min, _)) in fits.iter().enumerate() {
-        let s = (round(inv_scale * scale) as u8).min(63);
-        let m = (round(inv_min * min) as u8).min(63);
+    for (j, (s, m)) in s.into_iter().zip(m).enumerate() {
         let q = &mut out[4..16];
         if j < 4 {
             (q[j], q[j + 4]) = (s, m);
@@ -545,7 +702,7 @@ fn k_4_5(x: &[f32], five: bool, out: &mut [u8]) {
             let code = if scale != 0.0 {
                 round((x[j * 32 + i] + min) / scale).clamp(0, top) as u8
             } else {
-                fits[j].2[i]
+                fitted[j][i]
             };
             let low = if five { 48 } else { 16 } + j / 2 * 32 + i;
             out[low] |= (code & 15) << (j % 2 * 4);
@@ -557,13 +714,29 @@ fn k_4_5(x: &[f32], five: bool, out: &mut [u8]) {
 }
 
 /// The 2-bit codes of Q2_K: a scale and a minimum per 16 values, both with 4 bits.
-fn k_2(x: &[f32], out: &mut [u8]) {
+fn k_2(x: &[f32], importance: Option<&[f32]>, out: &mut [u8]) {
     let mut codes = [0u8; 256];
+    if let Some(q) = importance {
+        let ([d, dmin], [s, m], fitted) = fit_runs::<16, 16>(x, q, mean_square(x), 3, 15);
+        for j in 0..16 {
+            out[j] = s[j] | m[j] << 4;
+            codes[j * 16..][..16].copy_from_slice(&fitted[j][..16]);
+        }
+        put_half(out, 80, d);
+        put_half(out, 82, dmin);
+        return put_k_2(x, codes, out);
+    }
+    let search = Search {
+        first: -0.5,
+        delta: 0.1,
+        steps: 15,
+        mad: true,
+    };
     let mut fits = [(0.0f32, 0.0f32); 16];
     for (j, fit) in fits.iter_mut().enumerate() {
         let x = &x[j * 16..][..16];
         let w: [f32; 16] = std::array::from_fn(|i| x[i].abs());
-        let (scale, min, c) = fit_scale_min(x, &w, 3, -0.5, 15, true);
+        let (scale, min, c) = fit_scale_min(x, &w, 3, search);
         *fit = (scale, min);
         codes[j * 16..][..16].copy_from_slice(&c[..16]);
     }
@@ -586,6 +759,12 @@ fn k_2(x: &[f32], out: &mut [u8]) {
         }
         put_half(out, 82, max_min / 15.0);
     }
+    put_k_2(x, codes, out)
+}
+
+/// Chooses the codes of a Q2_K block for the scales already in it and writes them. Where a scale is
+/// 0 those of the fit, `codes`, stay.
+fn put_k_2(x: &[f32], mut codes: [u8; 256], out: &mut [u8]) {
     let (d, dmin) = (widen(*part(out, 80)), widen(*part(out, 82)));
     for j in 0..16 {
         let scale = d * (out[j] & 15) as f32;
@@ -648,9 +827,36 @@ fn fit_q3(x: &[f32]) -> (f32, [i8; 16]) {
 }
 
 /// The 3-bit codes of Q3_K: a signed 6-bit scale per 16 values.
-fn k_3(x: &[f32], out: &mut [u8]) {
+fn k_3(x: &[f32], importance: Option<&[f32]>, out: &mut [u8]) {
     let mut codes = [0u8; 256];
     let mut scales = [0.0f32; 16];
+    let put_scale = |out: &mut [u8], j: usize, l: u8| {
+        let q = &mut out[96..108];
+        if j < 8 {
+            q[j] = l & 15;
+        } else {
+            q[j - 8] |= (l & 15) << 4;
+        }
+        q[8 + j % 4] |= (l >> 4) << (2 * (j / 4));
+    };
+    if let Some(q) = importance {
+        let mean = 2.0 * mean_square(x);
+        let mut sums = [0.0f32; 16];
+        for j in 0..16 {
+            let at = j * 16..(j + 1) * 16;
+            let w: [f32; 16] = weigh(&x[at.clone()], &q[at.clone()], mean);
+            sums[j] = w.iter().sum();
+            let (scale, fitted) = fit_scale::<16>(&x[at.clone()], 4, |i| w[i]);
+            scales[j] = scale;
+            codes[at].copy_from_slice(&fitted);
+        }
+        let (d, l) = fit_scale::<16>(&scales, 32, |j| sums[j]);
+        for (j, l) in l.into_iter().enumerate() {
+            put_scale(out, j, l);
+        }
+        put_half(out, 108, d);
+        return put_k_3(x, codes, out);
+    }
     let (mut max_scale, mut amax) = (0.0f32, 0.0f32);
     for (j, scale) in scales.iter_mut().enumerate() {
         let (s, l) = fit_q3(&x[j * 16..][..16]);
@@ -664,19 +870,21 @@ fn k_3(x: &[f32], out: &mut [u8]) {
     }
     if max_scale != 0.0 {
         let iscale = -32.0 / max_scale;
-        let q = &mut out[96..108];
         for (j, s) in scales.iter().enumerate() {
             // ggml keeps the nearest integer in an `int8_t` before clamping it.
-            let l = ((round(iscale * s) as i8).clamp(-32, 31) + 32) as u8;
-            if j < 8 {
-                q[j] = l & 15;
-            } else {
-                q[j - 8] |= (l & 15) << 4;
-            }
-            q[8 + j % 4] |= (l >> 4) << (2 * (j / 4));
+            put_scale(
+                out,
+                j,
+                ((round(iscale * s) as i8).clamp(-32, 31) + 32) as u8,
+            );
         }
         put_half(out, 108, 1.0 / iscale);
     }
+    put_k_3(x, codes, out)
+}
+
+/// As [`put_k_2`], for a Q3_K block.
+fn put_k_3(x: &[f32], mut codes: [u8; 256], out: &mut [u8]) {
     let d = widen(*part(out, 108));
     for (j, s) in q3_scales(part(out, 96)).into_iter().enumerate() {
         let scale = d * s as f32;
@@ -696,9 +904,13 @@ fn k_3(x: &[f32], out: &mut [u8]) {
     put_pairs(&codes, &mut out[32..96]);
 }
 
-/// Scale for 16 values and codes -32..=31, weighted by the squares of the values, and the codes
-/// plus 32. ggml's `make_qx_quants`.
-fn fit_scale(x: &[f32]) -> (f32, [u8; 16]) {
+/// Scale for `N` values and codes `-zero..zero`, with the weights that `weight` tells, and the codes
+/// plus `zero`. ggml's `make_qx_quants`.
+fn fit_scale<const N: usize>(
+    x: &[f32],
+    zero: i32,
+    weight: impl Fn(usize) -> f32,
+) -> (f32, [u8; N]) {
     let mut max = 0.0f32;
     for &v in x {
         if v.abs() > max.abs() {
@@ -706,27 +918,27 @@ fn fit_scale(x: &[f32]) -> (f32, [u8; 16]) {
         }
     }
     if max.abs() < TINY {
-        return (0.0, [0; 16]);
+        return (0.0, [0; N]);
     }
-    let encode = |iscale: f32| -> [u8; 16] {
-        std::array::from_fn(|i| (round(iscale * x[i]).clamp(-32, 31) + 32) as u8)
+    let encode = |iscale: f32| -> [u8; N] {
+        std::array::from_fn(|i| (round(iscale * x[i]).clamp(-zero, zero - 1) + zero) as u8)
     };
-    let sums = |codes: &[u8; 16]| {
+    let sums = |codes: &[u8; N]| {
         let (mut sum_xl, mut sum_l2) = (0.0f32, 0.0f32);
-        for (&v, &c) in x.iter().zip(codes) {
-            let l = (c as i32 - 32) as f32;
-            let w = v * v;
+        for (i, (&v, &c)) in x.iter().zip(codes).enumerate() {
+            let l = (c as i32 - zero) as f32;
+            let w = weight(i);
             sum_xl += w * v * l;
             sum_l2 += w * l * l;
         }
         (sum_xl, sum_l2)
     };
-    let mut codes = encode(-32.0 / max);
+    let mut codes = encode(-zero as f32 / max);
     let (sum_xl, sum_l2) = sums(&codes);
     let mut scale = if sum_l2 != 0.0 { sum_xl / sum_l2 } else { 0.0 };
     let mut best = scale * sum_xl;
     for step in (-9..=9).filter(|&s| s != 0) {
-        let these = encode(-(32.0 + 0.1 * step as f32) / max);
+        let these = encode(-(zero as f32 + 0.1 * step as f32) / max);
         let (sum_xl, sum_l2) = sums(&these);
         if sum_l2 > 0.0 && sum_xl * sum_xl > best * sum_l2 {
             scale = sum_xl / sum_l2;
@@ -738,8 +950,15 @@ fn fit_scale(x: &[f32]) -> (f32, [u8; 16]) {
 }
 const TINY: f32 = 1e-15;
 
-fn k_6(x: &[f32], out: &mut [u8]) {
-    let fits: [(f32, [u8; 16]); 16] = std::array::from_fn(|j| fit_scale(&x[j * 16..][..16]));
+fn k_6(x: &[f32], importance: Option<&[f32]>, out: &mut [u8]) {
+    let fits: [(f32, [u8; 16]); 16] = std::array::from_fn(|j| {
+        let run = &x[j * 16..][..16];
+        match importance {
+            // Without the size of the elements, unlike the other formats.
+            Some(q) => fit_scale(run, 32, |i| q[j * 16 + i]),
+            None => fit_scale(run, 32, |i| run[i] * run[i]),
+        }
+    });
     let mut max = 0.0f32;
     for &(s, _) in &fits {
         if s.abs() > max.abs() {
@@ -802,15 +1021,20 @@ fn nearest_iq4(x: f32) -> u8 {
 }
 
 /// IQ4_NL (one run of 32) and IQ4_XS (8 runs and a 6-bit scale each): ggml's
-/// `quantize_row_iq4_nl_impl` with 7 tries and no importance matrix.
-fn iq4(x: &[f32], out: &mut [u8]) {
+/// `quantize_row_iq4_nl_impl` with 7 tries.
+fn iq4(x: &[f32], importance: Option<&[f32]>, out: &mut [u8]) {
     const TRIES: i32 = 7;
     let runs = x.len() / 32;
     let mut codes = [0u8; 256];
     let mut scales = [0.0f32; 8];
     let (mut max_scale, mut amax_scale) = (0.0f32, 0.0f32);
+    let mean = 2.0 * mean_square(x);
     for (r, scale) in scales[..runs].iter_mut().enumerate() {
         let x = &x[r * 32..][..32];
+        let w: [f32; 32] = match importance {
+            Some(q) => weigh(x, &q[r * 32..], mean),
+            None => std::array::from_fn(|i| x[i] * x[i]),
+        };
         let (mut max, mut amax) = (0.0f32, 0.0f32);
         for &v in x {
             if v.abs() > amax {
@@ -822,9 +1046,8 @@ fn iq4(x: &[f32], out: &mut [u8]) {
         }
         let sums = |id: f32| {
             let (mut sum_qx, mut sum_q2) = (0.0f32, 0.0f32);
-            for &v in x {
+            for (&v, w) in x.iter().zip(w) {
                 let q = IQ4_VALUES[nearest_iq4(id * v) as usize] as f32;
-                let w = v * v;
                 sum_qx += w * q * v;
                 sum_q2 += w * q * q;
             }

@@ -34,7 +34,7 @@ pub enum BlockFormat {
     /// bitsandbytes: 4-bit floats of its own, from 1/192 to 1. Not E2M1.
     FP4,
     /// Unsigned integers of 2, 4 or 8 bits with a scale and a zero point per group: GPTQ and AWQ.
-    /// Only read, since choosing the codes needs calibration data.
+    /// Made with calibration data, by [`crate::calibrate`].
     Grouped {
         bits: usize,
     },
@@ -310,7 +310,8 @@ impl BlockWeight {
     /// - **NVFP4:** the global scale lets the largest block scale use the top of E4M3, as in
     ///   TransformerEngine and torchao.
     ///
-    /// `Grouped` is an error: GPTQ and AWQ choose their codes from calibration data.
+    /// `Grouped` is an error: GPTQ and AWQ choose their codes from calibration data, in
+    /// [`crate::calibrate`].
     pub fn quantize(w: &Tensor, format: BlockFormat) -> Result<BlockWeight> {
         let &[n, k] = w.shape() else {
             return Err(bad(format!(
@@ -321,7 +322,9 @@ impl BlockWeight {
         let (x, device) = (w.to_vec(), w.device());
         let block = match format {
             BlockFormat::Grouped { .. } => {
-                return Err(bad("GPTQ and AWQ weights are read, not made".into()));
+                return Err(bad(
+                    "GPTQ and AWQ need a calibration: see forja::calibrate".into(),
+                ));
             }
             BlockFormat::NF4 | BlockFormat::FP4 => 64,
             BlockFormat::NVFP4 => 16,
@@ -544,6 +547,26 @@ impl BlockWeight {
         let stored = words(&self.scales);
         let scale = |i: usize| f32::from_bits(stored[l.at(i / per, i % per, per)]);
         (l.block, (0..l.n * per).map(scale).collect())
+    }
+
+    /// The inputs that share a scale in a `Grouped` matrix, and the scales and zeros row by row.
+    pub(crate) fn groups(&self) -> (usize, Vec<f32>, Vec<f32>) {
+        let (l, per) = (self.layout, self.layout.row_scales());
+        let stored = words(&self.scales);
+        let at = |i: usize| 2 * l.at(i / per, i % per, per);
+        let scale = |i: usize| f32::from_bits(stored[at(i)]);
+        let zero = |i: usize| f32::from_bits(stored[at(i) + 1]);
+        let count = l.n * per;
+        (
+            l.block,
+            (0..count).map(scale).collect(),
+            (0..count).map(zero).collect(),
+        )
+    }
+
+    /// The input that each stored column multiplies, when they are not in order.
+    pub(crate) fn order(&self) -> Option<&[u32]> {
+        self.order.as_ref().map(|o| &o[..])
     }
 
     /// Copies to another device.
