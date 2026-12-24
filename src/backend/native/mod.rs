@@ -27,7 +27,7 @@ use std::sync::Mutex;
 
 const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"), include_str!("layers.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 75] = [
+const KERNELS: [&str; 78] = [
     "unary",
     "binary",
     "reduce",
@@ -103,6 +103,9 @@ const KERNELS: [&str; 75] = [
     "wino_result",
     "arg_extreme",
     "gated_delta",
+    "attend_rows_f32",
+    "attend_rows_f16",
+    "write_rows",
 ];
 const UNARY: usize = 0;
 const BINARY: usize = 1;
@@ -129,6 +132,9 @@ const SWIGLU: usize = 45;
 /// Attention for few queries, with keys and values in `F32`; the next one has them in `F16`.
 const ATTEND: usize = 46;
 const SOFTMAX_SCORES: usize = 48;
+/// The same for queries with rows of their own, also in the two types.
+const ATTEND_ROWS: usize = 75;
+const WRITE_ROWS: usize = 77;
 /// Queries per head from which attention goes through matrix products.
 const MANY_QUERIES: usize = 8;
 const GROUP_ROWS: usize = 49;
@@ -1031,6 +1037,29 @@ impl Backend for Native {
         let groups = v.len().div_ceil(self.0.driver.group());
         self.launch(SCATTER, &[raw(dst), raw(src)], p, groups);
         true
+    }
+
+    fn write_rows(&self, dst: &mut Buf, src: &Buf, at: &Buf, [heads, n, room, width]: [usize; 4]) -> bool {
+        if Arc::get_mut(dst).is_none() {
+            return false;
+        }
+        let words = heads * n * width;
+        let groups = words.div_ceil(self.0.driver.group());
+        self.launch(WRITE_ROWS, &[raw(dst), raw(src), raw(at)], params([words, n, room, width]), groups);
+        true
+    }
+
+    fn attention_rows(&self, q: &Buf, k: &Buf, v: &Buf, at: &Buf, a: &RowAttention) -> Option<Buf> {
+        let &RowAttention { heads, kv_heads, n, room, d, .. } = a;
+        if !d.is_multiple_of(4) || d / 4 > self.0.driver.group() {
+            return None;
+        }
+        let out = self.alloc(heads * n * d);
+        let mut p = params([n, heads / kv_heads, room, d]);
+        p[4] = a.scale.to_bits();
+        let kernel = ATTEND_ROWS + (a.dtype == DType::F16) as usize;
+        self.launch(kernel, &[out.mem, raw(q), raw(k), raw(v), raw(at)], p, heads * n);
+        Some(Arc::new(out))
     }
 
     fn rms_norm(&self, x: &Buf, scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<Buf> {

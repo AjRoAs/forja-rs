@@ -85,17 +85,16 @@ fn weigh<const FMA: bool>(p: &[f32], v: &[f32], out: &mut [f32]) {
 widest_fma!(dots_best, dots, (q: &[f32], k: &[f32], scale: f32, scores: &mut [f32]));
 widest_fma!(weigh_best, weigh, (p: &[f32], v: &[f32], out: &mut [f32]));
 
-/// Rows `from..to` of key or value head `head`, widened into `wide` if they are stored in `F16`.
+/// Rows `from..to` of `d` keys or values, widened into `wide` if they are stored in `F16`.
 fn rows<'a>(
     b: &'a Buf,
-    a: &Attention,
-    head: usize,
+    (dtype, d): (DType, usize),
     [from, to]: [usize; 2],
     wide: &'a mut Vec<f32>,
 ) -> &'a [f32] {
-    let at = (head * a.room + from) * a.d;
-    let len = (to - from) * a.d;
-    if a.dtype == DType::F32 {
+    let at = from * d;
+    let len = (to - from) * d;
+    if dtype == DType::F32 {
         return &data(b)[at..][..len];
     }
     if wide.len() < len {
@@ -105,17 +104,18 @@ fn rows<'a>(
     &wide[..len]
 }
 
-/// One query over the keys it sees.
+/// One query over the `seen` keys from row `first` on.
 fn one_query(
-    a: &Attention,
+    (dtype, scale): (DType, f32),
     (q, k, v): (&[f32], &Buf, &Buf),
-    (kv, seen): (usize, usize),
+    (first, seen): (usize, usize),
     out: &mut [f32],
     memory: &mut [Vec<f32>; 3],
 ) {
     // Rows that fit in the first-level cache once widened.
     const PART: usize = 64;
-    let step = if a.dtype == DType::F32 {
+    let stored = (dtype, q.len());
+    let step = if dtype == DType::F32 {
         seen.max(1)
     } else {
         PART
@@ -125,14 +125,14 @@ fn one_query(
     p.resize(seen, 0.0);
     for from in (0..seen).step_by(step) {
         let to = (from + step).min(seen);
-        let k = rows(k, a, kv, [from, to], wide);
-        dots_best(q, k, a.scale, &mut scores[from..to]);
+        let k = rows(k, stored, [first + from, first + to], wide);
+        dots_best(q, k, scale, &mut scores[from..to]);
     }
     softmax_best(scores, p, seen, 1, false);
     out.fill(0.0);
     for from in (0..seen).step_by(step) {
         let to = (from + step).min(seen);
-        let v = rows(v, a, kv, [from, to], wide);
+        let v = rows(v, stored, [first + from, first + to], wide);
         weigh_best(&p[from..to], v, out);
     }
 }
@@ -190,7 +190,8 @@ fn many_queries(
     let [wide, scores, p] = memory;
     scores.resize(count * seen, 0.0);
     p.resize(count * seen, 0.0);
-    let k = rows(k, a, kv, [0, seen], wide);
+    let (stored, kept) = ((a.dtype, a.d), [kv * a.room, kv * a.room + seen]);
+    let k = rows(k, stored, kept, wide);
     product(q, k, scores, [count, a.d, seen], a.d, true, a.scale);
     let lines = scores.chunks_exact(seen).zip(p.chunks_exact_mut(seen));
     for (i, (s, p)) in lines.enumerate() {
@@ -198,7 +199,7 @@ fn many_queries(
         softmax_best(&s[..n], &mut p[..n], n, 1, false);
         p[n..].fill(0.0);
     }
-    let v = rows(v, a, kv, [0, seen], wide);
+    let v = rows(v, stored, kept, wide);
     product(p, v, out, [count, seen, a.d], seen, false, 1.0);
 }
 
@@ -234,7 +235,7 @@ pub(super) fn attention(q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf>
         let kv = head / (heads / kv_heads);
         let q = &q[at..][..count * d];
         if few {
-            one_query(a, (q, k, v), (kv, a.visible(first)), out, memory);
+            one_query((a.dtype, a.scale), (q, k, v), (kv * a.room, a.visible(first)), out, memory);
         } else {
             many_queries(a, (q, k, v), (kv, first), out, memory);
         }
@@ -246,6 +247,30 @@ pub(super) fn attention(q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf>
         threads::run_with(tasks, Default::default, task);
     }
     Some(buf(out))
+}
+
+/// Query `i` of every head over `at[2 * i + 1]` rows from `at[2 * i]` on.
+pub(super) fn attention_rows(q: &Buf, k: &Buf, v: &Buf, at: &[i32], a: &RowAttention) -> Buf {
+    let &RowAttention { heads, kv_heads, n, room, d, .. } = a;
+    let q = &data(q)[..heads * n * d];
+    let mut out = scratch(q.len());
+    let ptr = Ptr(out.as_mut_ptr());
+    let task = |memory: &mut [Vec<f32>; 3], t: usize| {
+        let (head, i) = (t / n, t % n);
+        // SAFETY: every task writes a query of its own.
+        let out = unsafe { std::slice::from_raw_parts_mut(ptr.get().add(t * d), d) };
+        let kv = head / (heads / kv_heads);
+        let rows = (kv * room + at[2 * i] as usize, at[2 * i + 1] as usize);
+        one_query((a.dtype, a.scale), (&q[t * d..][..d], k, v), rows, out, memory);
+    };
+    let seen: usize = at.chunks_exact(2).map(|at| at[1] as usize).sum();
+    if heads * seen * d < SERIAL {
+        let mut memory = Default::default();
+        (0..heads * n).for_each(|t| task(&mut memory, t));
+    } else {
+        threads::run_with(heads * n, Default::default, task);
+    }
+    buf(out)
 }
 
 #[inline(always)]

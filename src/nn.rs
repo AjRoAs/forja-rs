@@ -29,6 +29,8 @@ mod quant_linear;
 mod quantizer;
 #[path = "nn/recurrent.rs"]
 mod recurrent;
+#[path = "nn/pool.rs"]
+mod pool;
 #[path = "nn/sequence.rs"]
 mod sequence;
 #[path = "nn/transformer.rs"]
@@ -46,6 +48,7 @@ pub use quant_linear::*;
 use quantizer::Observer;
 pub use quantizer::{QuantWeight, Quantizer};
 pub use recurrent::*;
+pub use pool::*;
 pub use sequence::*;
 #[doc(hidden)]
 pub use serde_json::{Map as JsonMap, Value as JsonValue};

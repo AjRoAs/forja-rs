@@ -3,7 +3,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use forja::Status;
-use forja::nn::{KvCache, Rope, attention, rotary};
+use forja::nn::{AttentionOptions, KvCache, KvPool, Rope, attention, rotary};
 use forja::{DType, Device, Rng, Tensor, no_grad};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -453,5 +453,78 @@ fn gated_delta_matches_plain_loops() {
         let zeros = state.mul_f64(0.0);
         let [a, b] = [None, Some(&zeros)].map(|s| Tensor::gated_delta([&q, &k, &v], [&decay, &gain], s));
         assert!(a.iter().zip(&b).all(|(a, b)| a.to_vec() == b.to_vec()));
+    }
+}
+
+/// Sequences that come, grow and leave in a pool get what each one gets from caches of its own.
+#[test]
+fn a_pool_gives_what_each_cache_gives() {
+    let causal = AttentionOptions::causal();
+    let window = |w| AttentionOptions { window: Some(w), ..causal };
+    // Heads that share keys or not, and a size that no backend has in one pass.
+    let shapes = [(4, 2, 16, causal), (3, 3, 30, causal), (6, 1, 64, window(20)), (4, 4, 8, window(1)), (2, 2, 5, causal)];
+    let capped = AttentionOptions { softcap: Some(5.0), scale: Some(0.7), ..window(9) };
+    let shapes = shapes.into_iter().chain([(2, 1, 32, capped)]);
+    let cpu = Device::cpu();
+    for ((heads, kv, d, options), dtype) in shapes.flat_map(|s| [(s, DType::F32), (s, DType::F16)]) {
+        for dev in devices() {
+            let mut rng = Rng::new(17);
+            let mut rows = |heads: usize, n: usize| Tensor::randn(&[1, heads, n, d], &mut rng, &cpu).to_device(&dev);
+            // Two layers for each sequence, with its number in the pool.
+            let mut alone: Vec<(usize, [KvCache; 2])> = Vec::new();
+            let mut pool = KvPool::new();
+            let mut check = |pool: &mut KvPool, alone: &mut Vec<(usize, [KvCache; 2])>, pick: &[usize]| {
+                let ids: Vec<usize> = pick.iter().map(|&i| alone[i].0).collect();
+                let mut step = pool.step(&ids);
+                let lengths: Vec<usize> = pick.iter().map(|&i| alone[i].1[0].len()).collect();
+                assert_eq!(step.positions().collect::<Vec<_>>(), lengths);
+                for layer in 0..2 {
+                    let n = pick.len();
+                    let (q, k, v) = (rows(heads, n), rows(kv, n), rows(kv, n));
+                    let got = pool.attention(layer, &mut step, &q, &k, &v, &options);
+                    assert_eq!(got.shape(), q.shape());
+                    for (at, &i) in pick.iter().enumerate() {
+                        let one = |t: &Tensor| t.narrow(2, at, 1);
+                        let want = alone[i].1[layer].attention_with(&one(&q), &one(&k), &one(&v), &options);
+                        let e = error(&one(&got).to_vec(), &want.to_vec());
+                        assert!(e < 3e-6, "{heads} {kv} {d} {options:?} {dtype:?} on {}: {e}", dev.name());
+                    }
+                }
+            };
+            for round in 0..5 {
+                let len = [3, 90, 1, 64, 40][round];
+                let mut caches = [KvCache::with_dtype(dtype), KvCache::with_dtype(dtype)];
+                for c in &mut caches {
+                    let mut rng = Rng::new(round as u64);
+                    let mut rows = || Tensor::randn(&[1, kv, len, d], &mut rng, &cpu).to_device(&dev);
+                    c.append(&rows(), &rows());
+                }
+                let id = pool.insert(&caches);
+                assert_eq!(pool.len(id), len);
+                alone.push((id, caches));
+                let all: Vec<usize> = (0..alone.len()).rev().collect();
+                // More than what the room of a new one takes.
+                (0..if round == 1 { 70 } else { 4 }).for_each(|_| check(&mut pool, &mut alone, &all));
+                check(&mut pool, &mut alone, &all[..1]);
+                if round == 2 {
+                    // The place of one that leaves is for the next.
+                    let (id, _) = alone.remove(0);
+                    pool.remove(id);
+                }
+            }
+            for (id, caches) in &alone {
+                let start = pool.get(*id, 2).remove(1).get().unwrap().0;
+                assert!(start.to_vec() == caches[1].get().unwrap().0.narrow(2, 0, 2).to_vec());
+                for (got, want) in pool.get(*id, pool.len(*id)).iter().zip(caches) {
+                    let (got, want) = (got.get().unwrap(), want.get().unwrap());
+                    let bits = |t: &Tensor| t.to_dtype(DType::F32).to_vec();
+                    assert_eq!(got.0.dtype(), dtype);
+                    assert!(bits(&got.0) == bits(&want.0) && bits(&got.1) == bits(&want.1), "{}", dev.name());
+                }
+            }
+            assert!(!pool.is_empty());
+            pool.clear();
+            assert!(pool.is_empty());
+        }
     }
 }

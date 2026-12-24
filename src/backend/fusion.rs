@@ -255,6 +255,18 @@ impl Fuser {
         }
     }
 
+    /// Takes the wrapper off a buffer that is about to be written, so that the backend sees whether
+    /// this is the only handle. False if there are others.
+    fn own(&self, b: &mut Buf) -> bool {
+        if lazy(b).is_some() {
+            if Arc::strong_count(b) > 1 {
+                return false;
+            }
+            *b = self.force(b);
+        }
+        true
+    }
+
     /// [`Fuser::force`] for who holds the lock.
     fn resolved(&self, b: &Buf, counts: &mut Counts) -> Buf {
         match lazy(b).map(|l| l.ready.get()) {
@@ -746,14 +758,14 @@ impl Backend for Fuser {
     }
     fn write(&self, dst: &mut Buf, src: &Buf, view: &View) -> bool {
         let src = self.force(src);
-        if lazy(dst).is_some() {
-            if Arc::strong_count(dst) > 1 {
-                return false;
-            }
-            // Unwrapped, so that the backend sees whether this is the only handle.
-            *dst = self.force(dst);
-        }
-        self.inner.write(dst, &src, view)
+        self.own(dst) && self.inner.write(dst, &src, view)
+    }
+    fn write_rows(&self, dst: &mut Buf, src: &Buf, at: &Buf, sizes: [usize; 4]) -> bool {
+        let (src, at) = (self.force(src), self.force(at));
+        self.own(dst) && self.inner.write_rows(dst, &src, &at, sizes)
+    }
+    fn attention_rows(&self, q: &Buf, k: &Buf, v: &Buf, at: &Buf, a: &RowAttention) -> Option<Buf> {
+        self.inner.attention_rows(&self.force(q), &self.force(k), &self.force(v), &self.force(at), a)
     }
     fn attention(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf> {
         self.inner.attention(&self.force(q), &self.force(k), &self.force(v), a)

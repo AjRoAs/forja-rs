@@ -184,6 +184,12 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn attention(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf> {
         Cpu.attention(q, k, v, a)
     }
+    fn attention_rows(&self, q: &Buf, k: &Buf, v: &Buf, at: &Buf, a: &RowAttention) -> Option<Buf> {
+        Cpu.attention_rows(q, k, v, at, a)
+    }
+    fn write_rows(&self, dst: &mut Buf, src: &Buf, at: &Buf, sizes: [usize; 4]) -> bool {
+        Cpu.write_rows(dst, src, at, sizes)
+    }
     fn rms_norm(&self, x: &Buf, scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<Buf> {
         Cpu.rms_norm(x, scale, rows, n, eps)
     }

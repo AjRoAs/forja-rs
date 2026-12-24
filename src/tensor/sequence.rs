@@ -3,7 +3,7 @@
 //! so tensors that track them always take the composition.
 
 use super::*;
-use crate::backend::{Attention, Delta, Rotary, Sequence};
+use crate::backend::{Attention, Delta, Rotary, RowAttention, Sequence};
 
 /// Whether every tensor is in `F32` and none needs a gradient.
 pub(super) fn plain(tensors: &[&Tensor]) -> bool {
@@ -215,6 +215,42 @@ impl Tensor {
             self.0.shape.clone(),
             false,
         ))
+    }
+
+    /// Attention in one pass of queries `[1, heads, n, d]` that see rows of their own of `k` and `v`,
+    /// `[1, kv_heads, room, d]`: `at` `[n, 2]` has the first one and how many.
+    pub(crate) fn attend_rows(&self, k: &Tensor, v: &Tensor, at: &Tensor, scale: f32) -> Option<Tensor> {
+        let (&[1, heads, n, d], &[1, kv_heads, room, dk]) = (self.shape(), k.shape()) else {
+            return None;
+        };
+        let stored = k.dtype() == DType::F32 || k.dtype() == DType::F16 && d.is_multiple_of(2);
+        let fits = dk == d && kv_heads > 0 && heads % kv_heads == 0 && at.shape() == [n, 2];
+        let same = k.dtype() == v.dtype() && k.shape() == v.shape();
+        if !fits || !stored || !same || self.dtype() != DType::F32 || self.is_empty() || tracked(&[self, k, v]) {
+            return None;
+        }
+        let a = RowAttention { heads, kv_heads, n, room, d, scale, dtype: k.dtype() };
+        let bufs = [self, k, v, at].map(|t| &t.0.buf);
+        let buf = self.device().0.attention_rows(bufs[0], bufs[1], bufs[2], bufs[3], &a)?;
+        Some(Tensor::leaf(self.device(), buf, self.0.shape.clone(), false))
+    }
+
+    /// Writes rows `[1, heads, n, d]` where the last ones that `at` names are, as
+    /// [`Tensor::attend_rows`] reads it. False, and nothing done, as [`Tensor::write_rows`].
+    pub(crate) fn write_last_rows(&mut self, rows: &Tensor, at: &Tensor) -> bool {
+        let (&[1, heads, room, d], &[1, h, n, dr]) = (self.shape(), rows.shape()) else {
+            return false;
+        };
+        assert!(h == heads && dr == d && rows.dtype() == self.dtype() && at.shape() == [n, 2]);
+        let Some(width) = rows.row_words() else {
+            return false;
+        };
+        match Arc::get_mut(&mut self.0) {
+            Some(node) => {
+                node.device.0.write_rows(&mut node.buf, &rows.0.buf, &at.0.buf, [heads, n, room, width])
+            }
+            None => false,
+        }
     }
 
     /// The numbers of 32-bit words of a row along the last axis, if that is a whole number.

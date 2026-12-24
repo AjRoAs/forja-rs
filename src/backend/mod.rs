@@ -426,6 +426,22 @@ pub struct Delta {
     pub dv: usize,
 }
 
+/// Attention of single queries, each over rows of its own: [`Backend::attention_rows`].
+#[derive(Clone, Copy, Debug)]
+pub struct RowAttention {
+    pub heads: usize,
+    /// Divides `heads`, as in [`Attention`].
+    pub kv_heads: usize,
+    /// Queries of each head.
+    pub n: usize,
+    /// Rows of each key head, of all the sequences together.
+    pub room: usize,
+    pub d: usize,
+    pub scale: f32,
+    /// `F32` or `F16`.
+    pub dtype: DType,
+}
+
 /// What [`Backend::rope`] rotates: the first `dims` of `d` values of every row, in pairs of
 /// neighbours if `interleaved`, else the first half of `dims` with the second.
 #[derive(Clone, Copy, Debug)]
@@ -703,6 +719,18 @@ pub trait Backend: Send + Sync {
     /// that shape in `F32`. `None` as for [`Backend::softmax`].
     fn attention(&self, _q: &Buf, _k: &Buf, _v: &Buf, _a: &Attention) -> Option<Buf> {
         None
+    }
+    /// Attention of queries `[heads, n, d]` over keys and values `[kv_heads, room, d]` where query `i`
+    /// of every head sees `at[i][1]` rows from `at[i][0]` on: `at` `[n, 2]` holds integers, and no
+    /// count is 0. `None` as for [`Backend::softmax`].
+    fn attention_rows(&self, _q: &Buf, _k: &Buf, _v: &Buf, _at: &Buf, _a: &RowAttention) -> Option<Buf> {
+        None
+    }
+    /// Writes `[kv_heads, n, width]` words over the last row that each query of
+    /// [`Backend::attention_rows`] sees. The sizes are `[kv_heads, n, room, width]`. As
+    /// [`Backend::write`].
+    fn write_rows(&self, _dst: &mut Buf, _src: &Buf, _at: &Buf, _sizes: [usize; 4]) -> bool {
+        false
     }
     /// `x / sqrt(mean(x^2) + eps)` of every row of `[rows, n]`, times `scale` `[n]` if there is
     /// one. `None` as for [`Backend::softmax`].

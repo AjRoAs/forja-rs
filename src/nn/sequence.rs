@@ -223,6 +223,11 @@ impl KvCache {
             ..KvCache::default()
         }
     }
+    /// With these entries, `[..., time, head]`, in the type they have.
+    pub(super) fn of(k: Tensor, v: Tensor) -> KvCache {
+        let len = k.shape()[k.rank() - 2];
+        KvCache { dtype: Some(k.dtype()), k: Some(k), v: Some(v), len, ..KvCache::default() }
+    }
     /// Makes room for `len` positions in the next allocation. Without it the room doubles as the
     /// cache fills up.
     pub fn reserve(&mut self, len: usize) {

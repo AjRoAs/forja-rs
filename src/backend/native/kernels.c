@@ -1243,13 +1243,10 @@ INLINE float4 cached(const int F16, GLOBAL const ushort* b, idx at) {
 // adds up some of the values for four of the d columns. The sums are kept relative to the largest
 // score so far, so nothing is stored per key.
 //
-// v: heads, kv_heads, tq, tk, room, d, causal, scale
+// `seen` rows of keys and values from `first` on, in values.
 INLINE void attend(const int F16, GLOBAL float* o, GLOBAL const float* q, GLOBAL const ushort* k,
-                   GLOBAL const ushort* v, Params p, LOCAL float* r, LOCAL float* w) {
-    idx g = GROUP_ID, t = LOCAL_ID, heads = p.v[0], kv = p.v[1], tq = p.v[2], d = p.v[5];
-    idx head = g / tq, seen = p.v[6] ? p.v[3] - tq + g % tq + 1 : p.v[3];
-    idx first = (head / heads * kv + head % heads / (heads / kv)) * p.v[4] * d;
-    float scale = AS_FLOAT(p.v[7]);
+                   GLOBAL const ushort* v, idx d, float scale, idx first, idx seen, LOCAL float* r, LOCAL float* w) {
+    idx g = GROUP_ID, t = LOCAL_ID;
     idx quads = d / 4, lanes = GROUP / quads, col = t % quads, lane = t / quads;
     q += g * d;
     o += g * d;
@@ -1309,14 +1306,42 @@ INLINE void attend(const int F16, GLOBAL float* o, GLOBAL const float* q, GLOBAL
         o[4 * col + 3] = a3 / total;
     }
 }
+// v: heads, kv_heads, tq, tk, room, d, causal, scale
 #define ATTEND(name, F16) \
 KERNEL name(GLOBAL float* o, GLOBAL const float* q, GLOBAL const ushort* k, GLOBAL const ushort* v, Params p) { \
     SHARED float r[GROUP]; \
     SHARED float w[4 * GROUP]; \
-    attend(F16, o, q, k, v, p, r, w); \
+    idx g = GROUP_ID, heads = p.v[0], kv = p.v[1], tq = p.v[2], d = p.v[5]; \
+    idx head = g / tq, seen = p.v[6] ? p.v[3] - tq + g % tq + 1 : p.v[3]; \
+    idx first = (head / heads * kv + head % heads / (heads / kv)) * p.v[4] * d; \
+    attend(F16, o, q, k, v, d, AS_FLOAT(p.v[7]), first, seen, r, w); \
 }
 ATTEND(attend_f32, 0)
 ATTEND(attend_f16, 1)
+
+// Each query with rows of its own: `at` says the first one and how many it sees.
+//
+// v: queries of a head, heads that share a key head, room, d, scale
+#define ATTEND_ROWS(name, F16) \
+KERNEL name(GLOBAL float* o, GLOBAL const float* q, GLOBAL const ushort* k, GLOBAL const ushort* v, \
+            GLOBAL const idx* at, Params p) { \
+    SHARED float r[GROUP]; \
+    SHARED float w[4 * GROUP]; \
+    idx g = GROUP_ID, n = p.v[0], d = p.v[3], i = g % n; \
+    idx first = (g / n / p.v[1] * p.v[2] + at[2 * i]) * d; \
+    attend(F16, o, q, k, v, d, AS_FLOAT(p.v[4]), first, at[2 * i + 1], r, w); \
+}
+ATTEND_ROWS(attend_rows_f32, 0)
+ATTEND_ROWS(attend_rows_f16, 1)
+
+// Rows [heads, n, width] over the last one that each query of `attend_rows` sees.
+//
+// v: words, n, room, width
+KERNEL write_rows(GLOBAL idx* o, GLOBAL const idx* a, GLOBAL const idx* at, Params p) {
+    ITEM;
+    idx n = p.v[1], width = p.v[3], row = i / width, r = row % n;
+    o[(row / n * p.v[2] + at[2 * r] + at[2 * r + 1] - 1) * width + i % width] = a[i];
+}
 
 // v: n, tq, keys that the first query sees, causal, scale. Softmax in place of the scores
 // [.., tq, n] times the scale, one group per row, with 0 for the keys a query does not see.

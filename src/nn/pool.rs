@@ -1,0 +1,284 @@
+//! Keys and values of several sequences in the same tensors, so that a step which adds one position
+//! to each of them takes as many operations as a step of a single one.
+
+use super::{AttentionOptions, KvCache, attention_with};
+use crate::{Device, Tensor};
+
+/// Room for a sequence that starts, at least.
+const LEAST: usize = 64;
+
+/// Where the rows of a sequence are.
+#[derive(Clone, Copy, Debug)]
+struct Stretch {
+    base: usize,
+    room: usize,
+    len: usize,
+}
+
+/// The caches of the sequences that are being generated together, for all the attention layers of a
+/// model.
+///
+/// A sequence reads its prompt with a [`KvCache`] for each layer, and [`KvPool::insert`] copies them
+/// here. From then on [`KvPool::step`] adds one position to any of the sequences, whatever their
+/// lengths, and [`KvPool::attention`] computes each layer for all of them at once. Each sequence sees
+/// only its own positions, and gets the values that its [`KvCache`] alone would give.
+///
+/// Every sequence has a stretch of the rows, half as long again each time that it fills up, so the
+/// memory is in proportion to what they hold together.
+///
+/// After an operation cut short, for example by [`attempt`](crate::attempt), the layers may have
+/// different positions: only [`KvPool::clear`] is left.
+#[derive(Clone, Debug, Default)]
+pub struct KvPool {
+    /// Keys and values `[1, kv_heads, rows, head]` of each layer.
+    layers: Vec<[Tensor; 2]>,
+    rows: usize,
+    /// By the number of the sequence.
+    stretches: Vec<Option<Stretch>>,
+}
+
+/// One more position of some sequences: see [`KvPool::step`].
+pub struct PoolStep {
+    /// For each query, the first row of its sequence and how many there are with the new one.
+    at: Vec<[usize; 2]>,
+    /// The same on each device of the layers, for all the positions, and for those that a window
+    /// lets see.
+    on: Vec<(Device, Option<usize>, Tensor)>,
+}
+
+impl PoolStep {
+    /// The position in its sequence of each query.
+    pub fn positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.at.iter().map(|[_, len]| len - 1)
+    }
+
+    /// The first row and how many, for each query.
+    fn seen(&self, window: Option<usize>) -> impl Iterator<Item = [usize; 2]> + '_ {
+        self.at.iter().map(move |&[base, len]| {
+            let seen = window.map_or(len, |w| w.min(len));
+            [base + len - seen, seen]
+        })
+    }
+
+    fn tensor(&mut self, device: &Device, window: Option<usize>) -> Tensor {
+        if let Some((.., t)) = self.on.iter().find(|(d, w, _)| d == device && *w == window) {
+            return t.clone();
+        }
+        let all = self.seen(window).flatten().map(|v| v as i32).collect();
+        let t = Tensor::from_i32(all, &[self.at.len(), 2], device);
+        self.on.push((device.clone(), window, t.clone()));
+        t
+    }
+}
+
+/// Rows `at..` of `t` become `rows`, in place if the backend can.
+fn put(t: &mut Tensor, at: usize, rows: &Tensor) {
+    if !t.write_rows(at, rows) {
+        let end = at + rows.shape()[2];
+        *t = Tensor::cat(&[&t.narrow(2, 0, at), rows, &t.narrow(2, end, t.shape()[2] - end)], 2);
+    }
+}
+
+/// `rows` rows, with the ones of `t` first.
+fn widened(t: &Tensor, rows: usize) -> Tensor {
+    t.with_room(rows).unwrap_or_else(|| {
+        let mut shape = t.shape().to_vec();
+        shape[2] = rows - shape[2];
+        Tensor::cat(&[t, &Tensor::zeros(&shape, t.device()).to_dtype(t.dtype())], 2)
+    })
+}
+
+impl KvPool {
+    pub fn new() -> KvPool {
+        KvPool::default()
+    }
+
+    fn stretch(&self, id: usize) -> Stretch {
+        let found = self.stretches.get(id).copied().flatten();
+        found.unwrap_or_else(|| panic!("the pool has no sequence {id}"))
+    }
+
+    /// Positions of a sequence.
+    pub fn len(&self, id: usize) -> usize {
+        self.stretch(id).len
+    }
+
+    /// Whether it has no sequences.
+    pub fn is_empty(&self) -> bool {
+        self.stretches.iter().all(Option::is_none)
+    }
+
+    /// Copies a sequence, with a cache for each layer that must have something in it and all in the
+    /// same type, and returns its number. Numbers of sequences that left are used again.
+    pub fn insert(&mut self, caches: &[KvCache]) -> usize {
+        let held: Vec<(Tensor, Tensor)> =
+            caches.iter().map(|c| c.get().expect("a cache with something in it")).collect();
+        let len = held.first().expect("a cache for each layer").0.shape()[2];
+        assert!(self.layers.is_empty() || self.layers.len() == held.len(), "caches of another model");
+        for (k, v) in &held {
+            assert!(k.shape().len() == 4 && k.shape()[0] == 1, "a cache of one sequence, not {:?}", k.shape());
+            assert!(k.shape()[2] == len && v.shape()[2] == len, "layers of different lengths");
+        }
+        let new = Stretch { base: 0, room: (len + len / 4 + 1).max(LEAST), len };
+        let id = self.stretches.iter().position(Option::is_none).unwrap_or(self.stretches.len());
+        if id == self.stretches.len() {
+            self.stretches.push(None);
+        }
+        if self.layers.is_empty() {
+            self.rows = new.room;
+            self.layers = held.iter().map(|(k, v)| [widened(k, self.rows), widened(v, self.rows)]).collect();
+            self.stretches[id] = Some(new);
+            return id;
+        }
+        let base = self.gap(new.room).unwrap_or_else(|| {
+            let rooms = self.rooms();
+            // A quarter more than needed, for the next ones.
+            let used: usize = rooms.iter().flatten().sum();
+            self.arrange(&rooms, (used + new.room) * 5 / 4);
+            used
+        });
+        for ([k, v], (new_k, new_v)) in self.layers.iter_mut().zip(&held) {
+            assert_eq!(new_k.dtype(), k.dtype(), "caches of different types");
+            put(k, base, new_k);
+            put(v, base, new_v);
+        }
+        self.stretches[id] = Some(Stretch { base, ..new });
+        id
+    }
+
+    /// A copy of the first `len` positions of a sequence, with a cache for each layer.
+    pub fn get(&self, id: usize, len: usize) -> Vec<KvCache> {
+        let Stretch { base, len: held, .. } = self.stretch(id);
+        assert!((1..=held).contains(&len), "{len} positions of a sequence of {held}");
+        self.layers.iter().map(|[k, v]| KvCache::of(k.rows(base, len), v.rows(base, len))).collect()
+    }
+
+    /// Forgets a sequence. Its rows are for others.
+    pub fn remove(&mut self, id: usize) {
+        self.stretch(id);
+        self.stretches[id] = None;
+    }
+
+    /// Forgets all of them and gives the memory back.
+    pub fn clear(&mut self) {
+        *self = KvPool::new();
+    }
+
+    /// Where `room` rows are free.
+    fn gap(&self, room: usize) -> Option<usize> {
+        let mut all: Vec<Stretch> = self.stretches.iter().flatten().copied().collect();
+        all.sort_by_key(|s| s.base);
+        let mut start = 0;
+        for s in all {
+            if s.base - start >= room {
+                return Some(start);
+            }
+            start = s.base + s.room;
+        }
+        (self.rows - start >= room).then_some(start)
+    }
+
+    fn rooms(&self) -> Vec<Option<usize>> {
+        self.stretches.iter().map(|s| s.map(|s| s.room)).collect()
+    }
+
+    /// New tensors of `rows` rows with the sequences one after another, each with its room.
+    fn arrange(&mut self, rooms: &[Option<usize>], rows: usize) {
+        let mut moved = Vec::new();
+        let mut base = 0;
+        for (stretch, room) in self.stretches.iter_mut().zip(rooms) {
+            if let (Some(s), Some(room)) = (stretch, room) {
+                moved.push((s.base, s.len, base));
+                *s = Stretch { base, room: *room, len: s.len };
+                base += *room;
+            }
+        }
+        assert!(base <= rows, "{rows} rows for {base}");
+        for t in self.layers.iter_mut().flatten() {
+            // One layer at a time: only its rows are twice in memory.
+            let mut new: Option<Tensor> = None;
+            for &(from, len, to) in &moved {
+                let kept = t.rows(from, len);
+                match &mut new {
+                    None => new = Some(widened(&kept, rows)),
+                    Some(new) => put(new, to, &kept),
+                }
+            }
+            if let Some(new) = new {
+                *t = new;
+            } else {
+                let mut shape = t.shape().to_vec();
+                shape[2] = rows;
+                *t = Tensor::zeros(&shape, t.device()).to_dtype(t.dtype());
+            }
+        }
+        self.rows = rows;
+    }
+
+    /// Adds a position to each of these sequences, all different. [`KvPool::attention`] must then
+    /// run once for every layer.
+    pub fn step(&mut self, ids: &[usize]) -> PoolStep {
+        let mut rooms = self.rooms();
+        let mut full = false;
+        for (i, &id) in ids.iter().enumerate() {
+            assert!(!ids[..i].contains(&id), "sequence {id} twice in a step");
+            let s = self.stretch(id);
+            if s.len == s.room {
+                rooms[id] = Some(s.room + s.room / 2);
+                full = true;
+            }
+        }
+        if full {
+            let used: usize = rooms.iter().flatten().sum();
+            self.arrange(&rooms, used * 5 / 4);
+        }
+        let mut one = |&id: &usize| {
+            let s = self.stretches[id].as_mut().expect("seen above");
+            s.len += 1;
+            [s.base, s.len]
+        };
+        PoolStep { at: ids.iter().map(&mut one).collect(), on: Vec::new() }
+    }
+
+    /// Stores the keys and values `[1, kv_heads, n, head]` of the new positions of a layer, in the
+    /// order of the sequences of `step`, and returns the attention of their queries
+    /// `[1, heads, n, head]`, each over its sequence: [`KvCache::attention_with`] of every one. Of the
+    /// options, causality changes nothing here.
+    pub fn attention(
+        &mut self,
+        layer: usize,
+        step: &mut PoolStep,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        o: &AttentionOptions,
+    ) -> Tensor {
+        let device = q.device().clone();
+        let n = step.at.len();
+        assert!(q.shape()[2] == n && k.shape()[2] == n, "{n} sequences in the step, queries {:?}", q.shape());
+        let last = step.tensor(&device, None);
+        for (t, new) in self.layers[layer].iter_mut().zip([k, v]) {
+            let new = new.detach().to_dtype(t.dtype());
+            if !t.write_last_rows(&new, &last) {
+                for (i, &[base, len]) in step.at.iter().enumerate() {
+                    put(t, base + len - 1, &new.narrow(2, i, 1));
+                }
+            }
+        }
+        let [k, v] = &self.layers[layer];
+        if o.softcap.is_none() {
+            let at = step.tensor(&device, o.window);
+            let scale = o.scale.unwrap_or(1.0 / (*q.shape().last().unwrap() as f32).sqrt());
+            if let Some(y) = q.attend_rows(k, v, &at, scale) {
+                return y;
+            }
+        }
+        // The window is already in the rows.
+        let rest = AttentionOptions { window: None, ..*o };
+        let one = |(i, [first, seen]): (usize, [usize; 2])| {
+            attention_with(&q.narrow(2, i, 1), &k.rows(first, seen), &v.rows(first, seen), None, &rest)
+        };
+        let all: Vec<Tensor> = step.seen(o.window).enumerate().map(one).collect();
+        Tensor::cat(&all.iter().collect::<Vec<_>>(), 2)
+    }
+}

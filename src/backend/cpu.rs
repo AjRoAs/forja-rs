@@ -1242,6 +1242,24 @@ impl Backend for Cpu {
         sequence::attention(q, k, v, a)
     }
 
+    fn attention_rows(&self, q: &Buf, k: &Buf, v: &Buf, at: &Buf, a: &RowAttention) -> Option<Buf> {
+        let _span = host("attention_rows");
+        Some(sequence::attention_rows(q, k, v, view(at), a))
+    }
+
+    fn write_rows(&self, dst: &mut Buf, src: &Buf, at: &Buf, [heads, n, room, width]: [usize; 4]) -> bool {
+        let _span = host("write_rows");
+        let Some(dst) = Arc::get_mut(dst).and_then(|d| d.downcast_mut::<Data>()) else {
+            return false;
+        };
+        let at: &[i32] = view(at);
+        for (r, src) in data(src)[..heads * n * width].chunks_exact(width.max(1)).enumerate() {
+            let last = at[2 * (r % n)] + at[2 * (r % n) + 1] - 1;
+            dst.values[(r / n * room + last as usize) * width..][..width].copy_from_slice(src);
+        }
+        true
+    }
+
     fn rms_norm(&self, x: &Buf, scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<Buf> {
         let _span = host("rms_norm");
         Some(sequence::rms_norm(data(x), scale.map(data), rows, n, eps))
