@@ -243,7 +243,12 @@ fn random_chain(seed: u64, d: &Device) -> Vec<Tensor> {
                 let k = rng.below(n);
                 Tensor::cat(&[&x.narrow(axis as isize, k, n - k), &x.narrow(axis as isize, 0, k)][..1 + (k > 0) as usize], axis as isize)
             }
-            _ => Tensor::where_(&x.lt(&y), &x, &y),
+            _ => {
+                // The selection cuts the chain: with tensors of one shape it has a kernel of its own,
+                // faster than what it could join. Then as many operations as it used to be made of.
+                let z = Tensor::where_(&x.lt(&y), &x, &y);
+                &(&(&z - 0.5) * &x).tanh() + &(&y * &z)
+            }
         };
         if rng.below(5) == 0 {
             kept.push(z.clone());
