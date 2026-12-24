@@ -169,6 +169,30 @@ unsafe fn eight_points(dtype: DType, i: &[u16; 8]) -> __m512i {
 #[repr(align(64))]
 struct Numbers([u16; 32]);
 
+/// The points of 64 elements. The low bytes of their numbers are at `low`; `high` has the rest,
+/// `bits` bits for each, of which those of `keep` count. With whole numbers instead of
+/// [`numbers`], one row takes 15 to 30 % less.
+#[inline(always)]
+unsafe fn scalar_points(dtype: DType, low: *const u8, high: u32, bits: u32, keep: usize) -> __m512i {
+    unsafe {
+        let point = |i: usize| {
+            // Volatile, or the compiler joins them in a register to take them out again.
+            let low = std::ptr::read_volatile(low.add(i)) as usize;
+            // The runs of 4 numbers start at bits 0 and 16, or 8 with two bits for each.
+            let start = i as u32 / 4 * if bits == 2 { 8 } else { 16 } + i as u32 % 4 * bits;
+            let high = if start >= 8 { high >> (start - 8) } else { high << (8 - start) };
+            grid_word(dtype, low | high as usize & keep << 8)
+        };
+        let pair = |a: usize| {
+            let v = _mm_loadl_epi64(point(a).cast());
+            _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(v), point(a + 1).cast()))
+        };
+        let a = _mm256_inserti128_si256(_mm256_castsi128_si256(pair(0)), pair(2), 1);
+        let b = _mm256_inserti128_si256(_mm256_castsi128_si256(pair(4)), pair(6), 1);
+        join(a, b)
+    }
+}
+
 /// 32 numbers of points, in memory: a load for each is cheaper than taking them out of a register.
 #[inline(always)]
 unsafe fn numbers(v: __m512i) -> Numbers {
@@ -180,26 +204,6 @@ unsafe fn numbers(v: __m512i) -> Numbers {
         _mm256_store_si256(to.add(16).cast(), _mm512_extracti64x4_epi64(v, 1));
     }
     out
-}
-
-/// Numbers of 16 bits with their low bytes at `low`.
-#[inline(always)]
-unsafe fn join_bytes(low: *const u8, high: __m256i) -> __m512i {
-    unsafe {
-        let low = _mm512_cvtepu8_epi16(_mm256_loadu_si256(low.cast()));
-        _mm512_or_si512(low, _mm512_slli_epi16(_mm512_cvtepu8_epi16(high), 8))
-    }
-}
-
-/// The 4 fields of `bits` bits of each 32-bit number, one per byte, with the bits after them.
-#[inline(always)]
-unsafe fn fields(v: __m256i, bits: i8) -> __m256i {
-    unsafe {
-        let b = bits;
-        let shifts = [0, b, 2 * b, 3 * b, 32, 32 + b, 32 + 2 * b, 32 + 3 * b];
-        let shifts = i64::from_le_bytes(shifts.map(|s| s as u8));
-        _mm256_multishift_epi64_epi8(_mm256_set1_epi64x(shifts), v)
-    }
 }
 
 #[inline(always)]
@@ -376,35 +380,26 @@ unsafe fn codes(dtype: DType, b: *const u8) -> Codes {
                 signs = Some(masks(v));
             }
             DType::IQ2_S => {
-                let top = _mm256_cvtepu8_epi32(_mm_loadl_epi64(b.add(66).cast()));
-                let top = fields(top, 2);
-                let i = numbers(join_bytes(
-                    b.add(2),
-                    _mm256_and_si256(top, _mm256_set1_epi8(3)),
-                ));
                 for q in 0..4 {
-                    u[q] = eight_points(dtype, i.0[q * 8..].first_chunk().unwrap());
+                    let high = b.add(66 + 2 * q).cast::<u16>().read_unaligned() as u32;
+                    u[q] = scalar_points(dtype, b.add(2 + 8 * q), high, 2, 3);
                 }
                 signs = Some(masks(_mm256_loadu_si256(b.add(34).cast())));
             }
             DType::IQ1_S | DType::IQ1_M => {
                 let small = dtype == DType::IQ1_S;
                 let (low, high) = if small { (2, 34) } else { (0, 32) };
-                let high = _mm_loadu_si128(b.add(high).cast());
-                // Three bits of each number, and whether its 8 elements move up.
-                let top = fields(_mm256_cvtepu16_epi32(high), if small { 3 } else { 4 });
-                let up = if small {
-                    _pdep_u32(!(_mm_movepi16_mask(high) as u32), 0x1111_1111) * 15
-                } else {
-                    _mm256_testn_epi8_mask(top, _mm256_set1_epi8(8))
-                };
-                let i = numbers(join_bytes(
-                    b.add(low),
-                    _mm256_and_si256(top, _mm256_set1_epi8(7)),
-                ));
                 for q in 0..4 {
-                    let v = eight_points(dtype, i.0[q * 8..].first_chunk().unwrap());
-                    u[q] = _mm512_mask_add_epi64(v, (up >> (8 * q)) as u8, v, _mm512_set1_epi8(2));
+                    let high = word(high + 4 * q);
+                    let v = scalar_points(dtype, b.add(low + 8 * q), high, if small { 3 } else { 4 }, 7);
+                    // Whether the 8 elements of each number move up.
+                    let up = if small {
+                        let up = !high;
+                        ((up >> 15 & 1) * 15) | ((up >> 31) * 240)
+                    } else {
+                        _pext_u32(!high, 0x8888_8888)
+                    };
+                    u[q] = _mm512_mask_add_epi64(v, up as u8, v, _mm512_set1_epi8(2));
                 }
             }
             _ => unreachable!("{dtype:?} has no blocks of 256"),
