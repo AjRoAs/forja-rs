@@ -3,7 +3,7 @@
 //!
 //! `cargo run --release --example ggml -- DIR [--types Q8_0,BF16] [--rows 1,16,256] [--k 4096]
 //! [--n 4096] [--threads 10] [--rounds 5] [--layers 1]
-//! [--quiet CORES] [--patience 300] [--cpu]`
+//! [--quiet CORES] [--patience 300] [--cpu] [--device cpu]`
 //!
 //! `DIR` is an unpacked llama.cpp release. `--threads` is for both sides. `--cpu` takes the time the
 //! process computes instead of the time that passes: with one thread, a loaded machine then changes
@@ -11,12 +11,16 @@
 //! layers: a single one may stay in the caches from one product to the next. `--quiet` repeats the
 //! measures during which other processes used more cores than that, for up to `--patience` seconds
 //! per product.
+//!
+//! `--device cuda:0` or `gpu:0` compares with ggml on that device instead, which takes a release of
+//! llama.cpp for CUDA or for Vulkan. ggml waits for the device after each graph and forja is made to
+//! do the same, so use `--layers 8` or so to time the products and not the waiting.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod compare {
     use forja::{DType, Device, Rng, Tensor};
     use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
-    use std::ffi::{c_int, c_void};
+    use std::ffi::{CStr, c_char, c_int, c_void};
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -49,6 +53,15 @@ mod compare {
         expand: unsafe extern "C" fn(P, P),
         plan: unsafe extern "C" fn(P, c_int, P) -> Plan,
         compute: unsafe extern "C" fn(P, *mut Plan) -> c_int,
+        get_device: unsafe extern "C" fn(P, usize) -> P,
+        describe: unsafe extern "C" fn(P) -> *const c_char,
+        supports: unsafe extern "C" fn(P, P) -> bool,
+        open_device: unsafe extern "C" fn(P, *const c_char) -> P,
+        allocate: unsafe extern "C" fn(P, P) -> P,
+        release: unsafe extern "C" fn(P),
+        set: unsafe extern "C" fn(P, *const c_void, usize, usize),
+        get: unsafe extern "C" fn(P, P, usize, usize),
+        run: unsafe extern "C" fn(P, P) -> c_int,
         _libraries: [Library; 2],
     }
 
@@ -72,7 +85,49 @@ mod compare {
                     expand: *base.get(b"ggml_build_forward_expand")?,
                     plan: *cpu.get(b"ggml_graph_plan")?,
                     compute: *cpu.get(b"ggml_graph_compute")?,
+                    get_device: *base.get(b"ggml_backend_reg_dev_get")?,
+                    describe: *base.get(b"ggml_backend_dev_description")?,
+                    supports: *base.get(b"ggml_backend_dev_supports_op")?,
+                    open_device: *base.get(b"ggml_backend_dev_init")?,
+                    allocate: *base.get(b"ggml_backend_alloc_ctx_tensors")?,
+                    release: *base.get(b"ggml_backend_buffer_free")?,
+                    set: *base.get(b"ggml_backend_tensor_set")?,
+                    get: *base.get(b"ggml_backend_tensor_get")?,
+                    run: *base.get(b"ggml_backend_graph_compute")?,
                     _libraries: [base, cpu],
+                })
+            }
+        }
+    }
+
+    /// A GPU opened by ggml.
+    struct Gpu {
+        device: P,
+        backend: P,
+        _library: Library,
+    }
+
+    impl Gpu {
+        /// `id` as in forja: `cuda:0` or `gpu:1`.
+        fn open(ggml: &Ggml, dir: &Path, id: &str) -> Result<Gpu, Box<dyn std::error::Error>> {
+            let (kind, index) = id.split_once(':').ok_or("the device needs a number")?;
+            let name = match kind {
+                "cuda" => "libggml-cuda.so",
+                "gpu" => "libggml-vulkan.so",
+                "hip" => "libggml-hip.so",
+                _ => return Err("ggml is compared on cpu, cuda:N, gpu:N and hip:N".into()),
+            };
+            // SAFETY: the signatures are those of ggml-backend.h.
+            unsafe {
+                let library = Library::open(Some(dir.join(name)), RTLD_NOW)?;
+                let registry = library.get::<unsafe extern "C" fn() -> P>(b"ggml_backend_init")?();
+                let device = (ggml.get_device)(registry, index.parse()?);
+                let about = CStr::from_ptr((ggml.describe)(device)).to_string_lossy().into_owned();
+                println!("ggml on {about}");
+                Ok(Gpu {
+                    device,
+                    backend: (ggml.open_device)(device, std::ptr::null()),
+                    _library: library,
                 })
             }
         }
@@ -194,7 +249,13 @@ mod compare {
             .build_global()?;
 
         let ggml = Ggml::open(Path::new(dir))?;
-        let d = Device::cpu();
+        let id = option("--device", "cpu");
+        let d = Device::open(&id)?;
+        let gpu = match &*id {
+            "cpu" => None,
+            id => Some(Gpu::open(&ggml, Path::new(dir), id)?),
+        };
+        println!("forja on {}", d.name());
         let mut rng = Rng::new(0);
         let w = Tensor::randn(&[n, k], &mut rng, &d);
         println!("{n}x{k} weights, {threads} threads: ms of forja / ggml, best (and median)");
@@ -222,24 +283,31 @@ mod compare {
                     let c = (ggml.init)(Init {
                         size,
                         buffer: std::ptr::null_mut(),
-                        no_alloc: false,
+                        no_alloc: gpu.is_some(),
                     });
                     let tx = (ggml.new_2d)(c, 0, k as i64, m as i64);
-                    let copy = |to: P, from: &[u8]| {
-                        std::ptr::copy_nonoverlapping(
-                            from.as_ptr(),
-                            (ggml.data)(to).cast(),
-                            from.len(),
-                        )
-                    };
-                    copy(tx, bytemuck::cast_slice(&values));
                     let graph = (ggml.new_graph)(c);
                     let mut y = tx;
+                    let mut inputs = vec![(tx, bytemuck::cast_slice(&values))];
                     for _ in 0..layers {
                         let tw = (ggml.new_2d)(c, number, k as i64, n as i64);
-                        copy(tw, &bytes);
+                        inputs.push((tw, &bytes[..]));
                         y = (ggml.mul_mat)(c, tw, tx);
                         (ggml.expand)(graph, y);
+                    }
+                    if let Some(gpu) = &gpu
+                        && !(ggml.supports)(gpu.device, y)
+                    {
+                        (ggml.free)(c);
+                        line += &format!(" | {m} rows: not in ggml");
+                        continue;
+                    }
+                    let memory = gpu.as_ref().map(|gpu| (ggml.allocate)(c, gpu.backend));
+                    for (to, from) in inputs {
+                        match gpu {
+                            Some(_) => (ggml.set)(to, from.as_ptr().cast(), 0, from.len()),
+                            None => std::ptr::copy_nonoverlapping(from.as_ptr(), (ggml.data)(to).cast(), from.len()),
+                        }
                     }
                     let mut plan = (ggml.plan)(graph, threads as c_int, std::ptr::null_mut());
                     let mut work = vec![0u64; plan.work_size.div_ceil(8) + 8];
@@ -251,11 +319,18 @@ mod compare {
                                 for w in &ws {
                                     std::hint::black_box(x.matmul_t(w));
                                 }
+                                if gpu.is_some() {
+                                    d.sync().unwrap();
+                                }
                             })
                         });
                         undisturbed(quiet, patience, &mut theirs, &mut |times| {
                             burst(cpu, times, || {
-                                assert_eq!((ggml.compute)(graph, &mut plan), 0);
+                                let failed = match &gpu {
+                                    Some(gpu) => (ggml.run)(gpu.backend, graph),
+                                    None => (ggml.compute)(graph, &mut plan),
+                                };
+                                assert_eq!(failed, 0);
                             })
                         });
                     }
@@ -265,8 +340,16 @@ mod compare {
                         ""
                     };
                     line += late;
-                    let y = (ggml.data)(y).cast::<f32>();
-                    result.copy_from_slice(std::slice::from_raw_parts(y, m * n));
+                    match memory {
+                        Some(memory) => {
+                            (ggml.get)(y, result.as_mut_ptr().cast(), 0, 4 * m * n);
+                            (ggml.release)(memory);
+                        }
+                        None => {
+                            let y = (ggml.data)(y).cast::<f32>();
+                            result.copy_from_slice(std::slice::from_raw_parts(y, m * n));
+                        }
+                    }
                     (ggml.free)(c);
                 }
                 let got = x.matmul_t(&w).to_vec();

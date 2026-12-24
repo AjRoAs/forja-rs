@@ -25,6 +25,8 @@ mod conv;
 mod layers;
 mod resample;
 mod winograd;
+mod few;
+mod packed;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
@@ -565,6 +567,10 @@ fn grid_in(group: usize, len: usize) -> [u32; 3] {
         "tensor of {len} elements is too large for one dispatch"
     );
     [x as u32, y as u32, 1]
+}
+
+fn wide_from() -> usize {
+    std::env::var("WIDE").map_or(1024, |v| v.parse().unwrap())
 }
 
 impl Gpu {
@@ -1532,6 +1538,22 @@ fn unpack_fn(ty: DType) -> String {
             .into(),
         _ => String::new(),
     };
+    // Without branches the compiler sees that neighbours read the same words.
+    let word = match ty {
+        DType::Q2K | DType::IQ4_XS => "return w[i / 2u];",
+        _ => {
+            "let low = w[i / 2u]; let high = w[i / 2u + 1u];
+    return select(low, (low >> 16u) | (high << 16u), i % 2u == 1u);"
+        }
+    };
+    // Only the blocks of MXFP4 have an odd size.
+    let bytes4 = match ty {
+        DType::MXFP4 => {
+            "let i = b + o / 2u; let low = word(i);
+    return select(low, (low >> 8u) | (u16_at(i + 2u) << 24u), o % 2u == 1u);"
+        }
+        _ => "return word(b + o / 2u);",
+    };
     let codes = match ty {
         _ if !codes.is_empty() => codes,
         DType::Q8_0 => "return word(b + 1u + 2u * q) ^ 0x80808080u;",
@@ -1612,10 +1634,7 @@ const ZERO = {:?};
 fn u16_at(i: u32) -> u32 {{ return (w[i / 2u] >> (16u * (i % 2u))) & 0xffffu; }}
 fn f16_at(i: u32) -> f32 {{ return unpack2x16float(u16_at(i)).x; }}
 fn byte(b: u32, i: u32) -> u32 {{ return (u16_at(b + i / 2u) >> (8u * (i % 2u))) & 255u; }}
-fn word(i: u32) -> u32 {{
-    if (i % 2u == 0u) {{ return w[i / 2u]; }}
-    return (w[i / 2u] >> 16u) | (w[i / 2u + 1u] << 16u);
-}}
+fn word(i: u32) -> u32 {{ {word} }}
 fn nibbles(i: u32, q: u32) -> u32 {{
     return (word(i + 2u * (q % 4u)) >> (q / 4u * 4u)) & 0x0f0f0f0fu;
 }}
@@ -1623,9 +1642,7 @@ fn fifth(h: u32) -> u32 {{
     return ((h & 1u) | ((h & 2u) << 7u) | ((h & 4u) << 14u) | ((h & 8u) << 21u)) << 4u;
 }}
 fn bytes4(b: u32, o: u32) -> u32 {{
-    if (o % 2u == 0u) {{ return word(b + o / 2u); }}
-    let i = b + o / 2u;
-    return (u16_at(i) >> 8u) | (u16_at(i + 1u) << 8u) | ((u16_at(i + 2u) & 255u) << 24u);
+    {bytes4}
 }}
 fn lut(n: u32, t0: u32, t1: u32, t2: u32, t3: u32) -> u32 {{
     var y = 0u;
@@ -1894,8 +1911,11 @@ impl Backend for Gpu {
     /// Unpacks every weight once per 4 rows of `a`, so it is for few rows. 32 neighbouring
     /// invocations share a row of `w` and add up what they got.
     fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {
-        if widen_packed(ty, m, n * k, if self.integrated { [32, 32] } else { [4, 64] }) {
+        if widen_packed(ty, m, n * k, [wide_from(), wide_from()]) {
             return None;
+        }
+        if k % 32 == 0 {
+            return Some(self.packed_product(a, w, ty, [m, k, n]));
         }
         // Rows of `a` at a time.
         let rows = if m == 1 { 1 } else { 4 };

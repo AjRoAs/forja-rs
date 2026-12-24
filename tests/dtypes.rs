@@ -311,6 +311,33 @@ fn products_with_packed_weights_agree_with_wide_ones() {
     }
 }
 
+/// GPUs have a kernel for each number of rows up to 4, and others for 8 and 16 at a time; the rows of
+/// `MXFP4` have a whole number of pairs of blocks here, and one block of 256 is a row.
+#[test]
+fn products_with_packed_weights_are_exact_on_gpus() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(24);
+    for (_, dtype) in PACKED {
+        let sizes: &[usize] = match dtype.block().0 {
+            256 => &[256, 2304],
+            32 => &[64, 1344],
+            _ => &[32, 800],
+        };
+        for &k in sizes {
+            let w = pack(&Tensor::randn(&[37, k], &mut rng, &cpu), dtype);
+            let wide = w.to_dtype(DType::F32);
+            for m in [1, 2, 3, 4, 5, 9, 20, 33] {
+                let x = Tensor::randn(&[m, k], &mut rng, &cpu);
+                let want = x.matmul_t(&wide).to_vec();
+                for dev in devices().into_iter().filter(|dev| !on_host(dev)) {
+                    let e = error(&x.to_device(&dev).matmul_t(&w.to_device(&dev)), &want);
+                    assert!(e < 5e-6, "{dtype:?} {m}x{k} on {dev:?}: error {e:e}");
+                }
+            }
+        }
+    }
+}
+
 /// The NPU gets bf16 weights as they are, and must not lose more than with `F32` ones.
 #[test]
 fn large_bf16_products_equal_the_wide_ones() {
