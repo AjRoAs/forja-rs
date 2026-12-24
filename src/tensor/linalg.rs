@@ -170,6 +170,20 @@ fn factor_cholesky<T: Real>(x: &Tensor) -> Result<Tensor> {
 /// Re-run rejected batches on the host for the exact error (and borderline roundoff).
 fn batch_cholesky(x: &Tensor) -> Option<Tensor> {
     let (count, n, _) = x.matrices("cholesky");
+    #[cfg(feature = "native")]
+    if count == 1 && n >= 128 && x.dtype() == DType::F32 {
+        let dev = x.device();
+        let native = dev.native()?;
+        let buf = native.potrf(&dev.settled(&x.0.buf), n)?;
+        let l = Tensor::leaf(dev, buf, x.shape().to_vec(), false);
+        // cuSOLVER can accept a non-finite pivot. Match the host contract.
+        return l
+            .diagonal()
+            .to_vec()
+            .iter()
+            .all(|&d| d > 0.0 && d.is_finite())
+            .then_some(l);
+    }
     // Native launch rounds the output up to groups of at most 256 items.
     if x.dtype() != DType::F32 || !(16..=64).contains(&n) || !(2..=65535).contains(&count) {
         return None;

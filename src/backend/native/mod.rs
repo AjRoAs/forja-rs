@@ -5,6 +5,7 @@
 
 mod ccl;
 mod cublas;
+mod solver;
 mod cuda_hip;
 mod fused;
 mod half;
@@ -331,6 +332,9 @@ pub trait Driver: Send + Sync {
     }
     /// The library for products in half precision, if the machine has one.
     fn blas(&self) -> Option<&cublas::Blas> {
+        None
+    }
+    fn solver(&self) -> Option<&solver::Solver> {
         None
     }
 }

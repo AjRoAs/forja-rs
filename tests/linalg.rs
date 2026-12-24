@@ -336,6 +336,40 @@ fn singular_values_of_awkward_matrices() {
 }
 
 #[test]
+fn cholesky_large_uses_only_its_triangle() {
+    for dev in devices() {
+        let n = 129;
+        let a = random(&[n, n], 123, DType::F32).to_device(&dev);
+        let spd = &a.matmul(&t(&a)) + &(Tensor::eye(n, &dev) * n as f32);
+        let mut data = spd.to_vec();
+        for (i, row) in data.chunks_exact_mut(n).enumerate() {
+            row[i + 1..].fill(f32::NAN);
+        }
+        let x = Tensor::from_vec(data.clone(), &[n, n], &dev).requires_grad();
+        let l = x.cholesky(false).unwrap();
+        small("LLt", &(&l.matmul(&t(&l)) - &spd), 3e-4);
+        assert!(
+            l.sum()
+                .backward()
+                .get(&x)
+                .unwrap()
+                .to_vec()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+        assert_eq!(x.tril(0).to_vec(), spd.tril(0).to_vec());
+        for bad in [0., -1., f32::INFINITY, f32::NAN] {
+            data[0] = bad;
+            assert!(
+                Tensor::from_vec(data.clone(), &[n, n], &dev)
+                    .cholesky(false)
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
 fn cholesky_batches_at_tile_edge() {
     for dev in devices() {
         for n in [31, 64, 65] {

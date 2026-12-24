@@ -166,6 +166,7 @@ struct Gpu {
     capability: c_int,
     /// cuBLAS, looked for once.
     blas: OnceLock<Option<cublas::Blas>>,
+    solver: OnceLock<Option<solver::Solver>>,
 }
 
 // SAFETY: contexts and functions may be used from any thread once made current there.
@@ -503,6 +504,7 @@ impl Gpu {
             held: AtomicU32::new(0),
             capability: major * 10 + minor,
             blas: OnceLock::new(),
+            solver: OnceLock::new(),
         })))
     }
 
@@ -563,6 +565,13 @@ impl Driver for Gpu {
         let mut custom = lock(&self.custom);
         custom.push(function);
         Ok(Some(KERNELS.len() + custom.len() - 1))
+    }
+    fn solver(&self) -> Option<&solver::Solver> {
+        if self.api != "CUDA" || self.current.make().is_err() {
+            return None;
+        }
+        self.let_go();
+        self.solver.get_or_init(solver::Solver::open).as_ref()
     }
     fn blas(&self) -> Option<&cublas::Blas> {
         if self.api != "CUDA" || self.current.make().is_err() {
