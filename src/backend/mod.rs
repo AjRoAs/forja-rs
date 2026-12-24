@@ -415,6 +415,17 @@ impl Attention {
     }
 }
 
+/// What [`Backend::gated_delta`] runs through.
+#[derive(Clone, Copy, Debug)]
+pub struct Delta {
+    /// Heads of all the sequences.
+    pub heads: usize,
+    pub time: usize,
+    /// Values of a key and of a value.
+    pub dk: usize,
+    pub dv: usize,
+}
+
 /// What [`Backend::rope`] rotates: the first `dims` of `d` values of every row, in pairs of
 /// neighbours if `interleaved`, else the first half of `dims` with the second.
 #[derive(Clone, Copy, Debug)]
@@ -705,6 +716,12 @@ pub trait Backend: Send + Sync {
     }
     /// `gate * sigmoid(gate) * up`, element by element. `None` as for [`Backend::softmax`].
     fn swiglu(&self, _gate: &Buf, _up: &Buf, _len: usize) -> Option<Buf> {
+        None
+    }
+    /// The gated delta rule of [`Tensor::gated_delta`](crate::Tensor::gated_delta) from queries,
+    /// keys and values, `decay` and `gain`, and the first state: the outputs `[heads, time, dv]` and
+    /// after them the last state `[heads, dk, dv]`. `None` as for [`Backend::softmax`].
+    fn gated_delta(&self, _qkv: [&Buf; 3], _gates: [&Buf; 2], _state: &Buf, _d: Delta) -> Option<Buf> {
         None
     }
     /// Runs a [`Kernel`] from outside forja over a new buffer of `out_words` words, one work item

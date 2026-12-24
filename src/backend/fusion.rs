@@ -768,6 +768,10 @@ impl Backend for Fuser {
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
         self.inner.swiglu(&self.force(gate), &self.force(up), len)
     }
+    fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
+        let (qkv, gates) = (qkv.map(|b| self.force(b)), gates.map(|b| self.force(b)));
+        self.inner.gated_delta(qkv.each_ref(), gates.each_ref(), &self.force(state), d)
+    }
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
         let bufs: Vec<Buf> = inputs.iter().map(|b| self.force(b)).collect();
         self.inner.custom(k, &bufs.iter().collect::<Vec<_>>(), params, out_words)

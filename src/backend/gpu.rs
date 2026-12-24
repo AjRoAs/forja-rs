@@ -2401,6 +2401,40 @@ else {{ o[i] = x * c[at] - a[i + {step}] * s[at]; }}"
         Some(self.run("swiglu", source, &[raw(gate), raw(up)], params, len, size))
     }
 
+    /// As `gated_delta` in `native/layers.c`: an invocation for each column of the state of a head.
+    fn gated_delta(&self, [q, k, v]: [&Buf; 3], [decay, gain]: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
+        let Delta { heads, time, dk, dv } = d;
+        let size = grid(heads * dv);
+        let source = || {
+            elementwise(
+                "f32",
+                &["q", "k", "x", "decay", "gain", "s0"].map(|name| (name, "f32")),
+                "let time = p[3]; let n = p[4]; let w = p[5];
+let h = i / w; let j = i % w;
+let s = (p[2] * time + h * n) * w + j;
+let y = h * time * w + j;
+for (var e = 0u; e < n; e++) { o[s + e * w] = s0[(h * n + e) * w + j]; }
+for (var t = 0u; t < time; t++) {
+    let row = (h * time + t) * n;
+    let keep = decay[h * time + t];
+    var old = 0.0;
+    for (var e = 0u; e < n; e++) { old += k[row + e] * o[s + e * w]; }
+    old = (x[y + t * w] - keep * old) * gain[h * time + t];
+    var sum = 0.0;
+    for (var e = 0u; e < n; e++) {
+        let now = keep * o[s + e * w] + k[row + e] * old;
+        o[s + e * w] = now;
+        sum += q[row + e] * now;
+    }
+    o[y + t * w] = sum;
+}",
+            )
+        };
+        let params = [size[0] as usize * GROUP, heads * dv, heads, time, dk, dv].map(|v| v as u32).to_vec();
+        let inputs = [q, k, v, decay, gain, state].map(raw);
+        Some(self.run("gated_delta", source, &inputs, params, heads * (time + dk) * dv, size))
+    }
+
     /// A workgroup per query, as `attend` in `kernels.c`: 64 keys at a time, with the sums kept
     /// relative to the largest score so far. Many queries go through matrix products instead.
     fn attention(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf> {

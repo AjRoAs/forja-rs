@@ -27,7 +27,7 @@ use std::sync::Mutex;
 
 const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"), include_str!("layers.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 74] = [
+const KERNELS: [&str; 75] = [
     "unary",
     "binary",
     "reduce",
@@ -102,6 +102,7 @@ const KERNELS: [&str; 74] = [
     "wino_kernel",
     "wino_result",
     "arg_extreme",
+    "gated_delta",
 ];
 const UNARY: usize = 0;
 const BINARY: usize = 1;
@@ -1128,6 +1129,9 @@ impl Backend for Native {
     }
     fn lstm(&self, z: &Buf, w: &Buf, state: [&Buf; 2], s: Sequence) -> Option<Buf> {
         self.lstm_sequence(z, w, state, s)
+    }
+    fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
+        Some(self.delta_sequence(qkv, gates, state, d))
     }
 }
 

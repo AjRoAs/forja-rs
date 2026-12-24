@@ -378,3 +378,80 @@ fn caches_do_not_share_what_they_write() {
         }
     }
 }
+
+/// The gated delta rule with loops: outputs and last state.
+fn delta_reference(x: &[Vec<f32>; 6], [heads, time, dk, dv]: [usize; 4]) -> [Vec<f32>; 2] {
+    let [q, k, v, decay, gain, state] = x;
+    let mut s: Vec<f64> = state.iter().map(|&x| x as f64).collect();
+    let mut y = Vec::new();
+    for h in 0..heads {
+        let s = &mut s[h * dk * dv..][..dk * dv];
+        for t in h * time..(h + 1) * time {
+            s.iter_mut().for_each(|s| *s *= decay[t] as f64);
+            for j in 0..dv {
+                let old: f64 = (0..dk).map(|e| k[t * dk + e] as f64 * s[e * dv + j]).sum();
+                let change = (v[t * dv + j] as f64 - old) * gain[t] as f64;
+                (0..dk).for_each(|e| s[e * dv + j] += k[t * dk + e] as f64 * change);
+                y.push((0..dk).map(|e| q[t * dk + e] as f64 * s[e * dv + j]).sum::<f64>() as f32);
+            }
+        }
+    }
+    [y, s.into_iter().map(|x| x as f32).collect()]
+}
+
+fn delta_inputs(rng: &mut Rng, [heads, time, dk, dv]: [usize; 4]) -> [Tensor; 6] {
+    let cpu = Device::cpu();
+    // Keys of length one, as models make them: longer ones would make the memory grow.
+    let mut unit = || {
+        let x = Tensor::randn(&[heads, time, dk], rng, &cpu);
+        let length = x.square().sum_axis(-1).sqrt();
+        &x / &length
+    };
+    let (q, k) = (unit(), unit());
+    let v = Tensor::randn(&[heads, time, dv], rng, &cpu);
+    let decay = &(&Tensor::randn(&[heads, time], rng, &cpu).sigmoid() * 0.2) + 0.8;
+    let gain = Tensor::randn(&[heads, time], rng, &cpu).sigmoid();
+    [q, k, v, decay, gain, Tensor::randn(&[heads, dk, dv], rng, &cpu)]
+}
+
+#[test]
+fn gated_delta_matches_plain_loops() {
+    let mut rng = Rng::new(31);
+    for dev in devices() {
+        // Lengths that fill neither the lanes nor the unrolled loops, and those of Qwen3.5.
+        for size in [[1, 1, 1, 1], [2, 1, 8, 4], [3, 5, 7, 3], [2, 9, 13, 33], [16, 40, 128, 128], [5, 1, 128, 128]] {
+            let [heads, time, dk, dv] = size;
+            let x = delta_inputs(&mut rng, size);
+            let want = delta_reference(&x.each_ref().map(|t| t.to_vec()), size);
+            let x = x.map(|t| t.to_device(&dev));
+            let [q, k, v, decay, gain, state] = &x;
+            let run = |from: usize, len: usize, state: &Tensor| {
+                let [q, k, v, decay, gain] = [q, k, v, decay, gain].map(|t| t.narrow(1, from, len));
+                Tensor::gated_delta([&q, &k, &v], [&decay, &gain], Some(state))
+            };
+            let check = |got: [Tensor; 2], what: &str| {
+                assert_eq!((got[0].shape(), got[1].shape()), (&[heads, time, dv][..], &[heads, dk, dv][..]));
+                for (got, want) in got.iter().zip(&want) {
+                    let e = error(&got.to_vec(), want);
+                    assert!(e < 3e-6, "{size:?} {what} on {}: {e}", dev.name());
+                }
+            };
+            check(run(0, time, state), "whole");
+            if time > 1 {
+                let [y0, s] = run(0, time / 2, state);
+                let [y1, s] = run(time / 2, time - time / 2, &s);
+                check([Tensor::cat(&[&y0, &y1], 1), s], "in parts");
+            }
+            // Without gradients the operations of the composition are not used: here they are.
+            let q = q.requires_grad();
+            let [y, s] = Tensor::gated_delta([&q, k, v], [decay, gain], Some(state));
+            assert!(y.is_tracked());
+            check([y.detach(), s.detach()], "composed");
+        }
+        // Without a state it starts from zeros.
+        let [q, k, v, decay, gain, state] = delta_inputs(&mut rng, [2, 3, 4, 5]).map(|t| t.to_device(&dev));
+        let zeros = state.mul_f64(0.0);
+        let [a, b] = [None, Some(&zeros)].map(|s| Tensor::gated_delta([&q, &k, &v], [&decay, &gain], s));
+        assert!(a.iter().zip(&b).all(|(a, b)| a.to_vec() == b.to_vec()));
+    }
+}

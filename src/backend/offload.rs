@@ -193,6 +193,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
         Cpu.swiglu(gate, up, len)
     }
+    fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
+        Cpu.gated_delta(qkv, gates, state, d)
+    }
     fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
         Cpu.lstm_cell(gates, c, peephole, batch, hidden)
     }

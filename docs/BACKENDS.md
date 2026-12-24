@@ -375,6 +375,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `rms_norm` | cuadrado, media, raíz, división y escala | ✅ | ✅ | ✅ |
 | `rope` | recortes, cuatro productos, dos sumas y unión | ✅ | ✅ | ✅ |
 | `swiglu` | sigmoide y dos productos | ✅ | ✅ | ✅ |
+| `gated_delta` | por cada paso, siete operaciones: olvidar, leer con la clave, corregir y leer con la consulta | ✅ | ✅ | ✅ |
 | `argsort` | ordenar en la CPU | ✅ | ✅ | ✅ |
 | `arg_extreme` (`argmax_axis`, `argmin_axis`) | máximo, comparaciones y otro máximo sobre las posiciones | ✅ | ✅ | ✅ |
 | `group` y `reduce_groups`, `last_writer` | leer los índices en la CPU para combinar o escribir filas | | ✅ | ✅ |
@@ -390,7 +391,8 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Qué cambia en los valores:** el error se reparte por el bloque. Una salida muy pequeña al lado de otras muy grandes pierde dígitos, y un infinito o NaN en la imagen llena de NaN sus bloques de 4x4, no solo las ventanas que lo tocan. `FORJA_WINOGRAD=0` vuelve al producto directo.
 - **Gradiente de la imagen en una convolución:** es un producto del gradiente de la salida con el núcleo al revés, sin copiar ventanas. Con paso 2 son cuatro, uno por paridad de los píxeles. Con pasos mayores las ventanas se solapan poco: se copian y se suman.
 - **Dónde están:** los núcleos de capas de CUDA, HIP y OpenCL, en `native/layers.c`, que se compila junto a `kernels.c`; quien los lanza, en `native/layers.rs`.
-- **`attention`, `rms_norm`, `rope`, `swiglu`, `normalize_scaled`, `lstm_cell` y `lstm` no tienen gradientes:** un tensor que los pide usa siempre la composición.
+- **`gated_delta`** (`Tensor::gated_delta`) es la atención lineal de Gated DeltaNet y Qwen3.5. En GPU, cada hilo recorre toda la secuencia con una columna de la memoria de una cabeza, porque las columnas no dependen unas de otras. En CPU, una tarea por cabeza.
+- **`attention`, `rms_norm`, `rope`, `swiglu`, `gated_delta`, `normalize_scaled`, `lstm_cell` y `lstm` no tienen gradientes:** un tensor que los pide usa siempre la composición.
 - **Hilos en CPU:** los productos con pesos empaquetados y la atención usan un grupo de hilos propio (`src/backend/threads.rs`), uno por núcleo físico, que sigue atento 200 µs después de cada bucle. Despertar a los de Rayon costaba buena parte de cada producto. `RAYON_NUM_THREADS` también lo limita, y dentro de un grupo de Rayon elegido por el programa se usa ese. Cada hilo empieza por su parte de las tareas y después ayuda a los demás por el final de la suya. Así, un producto repetido con los mismos pesos puede encontrarlos aún en la caché de su núcleo.
 
 ### Productos en CPU con pesos guardados

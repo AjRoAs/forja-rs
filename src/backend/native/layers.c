@@ -526,3 +526,49 @@ KERNEL merge_blocks(GLOBAL int* ok, GLOBAL idx* oo, GLOBAL const int* keys, GLOB
         }
     }
 }
+
+// ---- Gated delta rule ----
+
+// v: items, heads, time, dk, dv. An item runs all the steps of one column of the state of a head: the
+// columns do not depend on each other. q and k [heads, time, dk], x the values [heads, time, dv],
+// decay and gain [heads, time]. o has the outputs [heads, time, dv] and then the state
+// [heads, dk, dv], which starts as s0. DELTA rows are on their way from memory at a time.
+#define DELTA 8
+KERNEL gated_delta(GLOBAL float* o, GLOBAL const float* q, GLOBAL const float* k, GLOBAL const float* x,
+                   GLOBAL const float* decay, GLOBAL const float* gain, GLOBAL const float* s0, Params p) {
+    ITEM;
+    idx time = p.v[2], n = p.v[3], w = p.v[4], h = i / w, j = i % w;
+    GLOBAL float* s = o + (p.v[1] * time + h * n) * w + j;
+    s0 += h * n * w + j;
+    o += h * time * w + j;
+    x += h * time * w + j;
+    q += h * time * n;
+    k += h * time * n;
+    for (idx e = 0; e < n; e++) s[e * w] = s0[e * w];
+    for (idx t = 0; t < time; t++) {
+        float a[DELTA], b[DELTA], c[DELTA], keep = decay[h * time + t], old = 0.0f, y = 0.0f;
+        for (idx e = 0; e < n; e += DELTA) {
+            UNROLL for (idx u = 0; u < DELTA; u++) {
+                a[u] = e + u < n ? s[(e + u) * w] : 0.0f;
+                b[u] = e + u < n ? k[e + u] : 0.0f;
+            }
+            UNROLL for (idx u = 0; u < DELTA; u++) old = FMA(b[u], a[u], old);
+        }
+        old = (x[t * w] - keep * old) * gain[h * time + t];
+        for (idx e = 0; e < n; e += DELTA) {
+            UNROLL for (idx u = 0; u < DELTA; u++) {
+                a[u] = e + u < n ? s[(e + u) * w] : 0.0f;
+                b[u] = e + u < n ? k[e + u] : 0.0f;
+                c[u] = e + u < n ? q[e + u] : 0.0f;
+            }
+            UNROLL for (idx u = 0; u < DELTA; u++) {
+                a[u] = FMA(b[u], old, keep * a[u]);
+                y = FMA(c[u], a[u], y);
+                if (e + u < n) s[(e + u) * w] = a[u];
+            }
+        }
+        o[t * w] = y;
+        q += n;
+        k += n;
+    }
+}

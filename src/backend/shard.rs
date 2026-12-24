@@ -1196,6 +1196,13 @@ impl Backend for Shard {
             m.lstm(b[0], b[1], [b[2], b[3]], s)
         })
     }
+    fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
+        let ([q, k, v], [decay, gain]) = (qkv, gates);
+        let len = d.heads * (d.time + d.dk) * d.dv;
+        self.everywhere("gated_delta", &[q, k, v, decay, gain, state], len, |m, b| {
+            m.gated_delta([b[0], b[1], b[2]], [b[3], b[4]], b[5], d)
+        })
+    }
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
         self.everywhere("custom", inputs, out_words, |m, b| {
             m.custom(k, b, params, out_words)

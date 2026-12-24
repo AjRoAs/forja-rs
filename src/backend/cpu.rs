@@ -1257,6 +1257,11 @@ impl Backend for Cpu {
         Some(sequence::swiglu(data(gate), data(up), len))
     }
 
+    fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
+        let _span = host("gated_delta");
+        Some(sequence::gated_delta(qkv.map(data), gates.map(data), data(state), d))
+    }
+
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
         let _span = host("softmax");
         let a = &data(a)[..outer * n * inner];

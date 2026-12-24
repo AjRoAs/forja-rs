@@ -356,3 +356,61 @@ pub(super) fn swiglu(gate: &[f32], up: &[f32], len: usize) -> Buf {
     });
     buf(out)
 }
+
+/// The gated delta rule of one head: `x` are the values, `s` its state `[dk, dv]`, `old` memory for
+/// a row of it.
+#[inline(always)]
+fn delta_head<const FMA: bool>(
+    [q, k, x]: [&[f32]; 3],
+    [decay, gain]: [&[f32]; 2],
+    s: &mut [f32],
+    out: &mut [f32],
+    old: &mut [f32],
+    dk: usize,
+) {
+    let dv = old.len();
+    for (t, (x, out)) in x.chunks_exact(dv).zip(out.chunks_exact_mut(dv)).enumerate() {
+        let (q, k) = (&q[t * dk..][..dk], &k[t * dk..][..dk]);
+        old.fill(0.0);
+        weigh::<FMA>(k, s, old);
+        for (o, x) in old.iter_mut().zip(x) {
+            *o = (x - decay[t] * *o) * gain[t];
+        }
+        out.fill(0.0);
+        for ((s, k), q) in s.chunks_exact_mut(dv).zip(k).zip(q) {
+            for ((s, o), y) in s.iter_mut().zip(&*old).zip(&mut *out) {
+                *s = madd::<FMA>(*k, *o, decay[t] * *s);
+                *y = madd::<FMA>(*q, *s, *y);
+            }
+        }
+    }
+}
+widest_fma!(delta_best, delta_head, (qkv: [&[f32]; 3], gates: [&[f32]; 2], s: &mut [f32], out: &mut [f32], old: &mut [f32], dk: usize));
+
+pub(super) fn gated_delta(qkv: [&[f32]; 3], gates: [&[f32]; 2], state: &[f32], d: Delta) -> Buf {
+    let Delta { heads, time, dk, dv } = d;
+    let (outputs, size) = (heads * time * dv, dk * dv);
+    let mut out = scratch(outputs + heads * size);
+    out[outputs..].copy_from_slice(&state[..heads * size]);
+    let ptr = Ptr(out.as_mut_ptr());
+    let task = |old: &mut Vec<f32>, h: usize| {
+        old.resize(dv, 0.0);
+        // SAFETY: every head has outputs and a state of its own.
+        let (y, s) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(ptr.get().add(h * time * dv), time * dv),
+                std::slice::from_raw_parts_mut(ptr.get().add(outputs + h * size), size),
+            )
+        };
+        let [q, k, x] = qkv;
+        let own = |n: usize| h * time * n..(h + 1) * time * n;
+        delta_best([&q[own(dk)], &k[own(dk)], &x[own(dv)]], gates.map(|g| &g[own(1)]), s, y, old, dk);
+    };
+    if 3 * heads * time * size < SERIAL {
+        let mut old = Vec::new();
+        (0..heads).for_each(|h| task(&mut old, h));
+    } else {
+        threads::run_with(heads, Vec::new, task);
+    }
+    buf(out)
+}

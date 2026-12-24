@@ -3,7 +3,7 @@
 //! so tensors that track them always take the composition.
 
 use super::*;
-use crate::backend::{Attention, Rotary, Sequence};
+use crate::backend::{Attention, Delta, Rotary, Sequence};
 
 /// Whether every tensor is in `F32` and none needs a gradient.
 pub(super) fn plain(tensors: &[&Tensor]) -> bool {
@@ -65,6 +65,68 @@ impl Tensor {
             return Tensor::leaf(self.device(), buf, self.0.shape.clone(), false);
         }
         &self.silu() * up
+    }
+
+    /// The gated delta rule, the linear attention of Gated DeltaNet and Qwen3.5: a memory `S` per
+    /// head that forgets, corrects what it answers to each key and is read with each query,
+    ///
+    /// ```text
+    /// S = decay[t] * S
+    /// S = S + k[t]^T (v[t] - k[t] S) * gain[t]
+    /// y[t] = q[t] S
+    /// ```
+    ///
+    /// `q` and `k` are `[heads, time, dk]`, `v` `[heads, time, dv]` and `decay` and `gain`
+    /// `[heads, time]`; several sequences are more heads. `state` `[heads, dk, dv]` is what a call
+    /// before returned, or zeros. Returns `y` `[heads, time, dv]` and the last `S`: a sequence in
+    /// parts gives the same as whole.
+    pub fn gated_delta(
+        [q, k, v]: [&Tensor; 3],
+        [decay, gain]: [&Tensor; 2],
+        state: Option<&Tensor>,
+    ) -> [Tensor; 2] {
+        let (&[heads, time, dk], &[_, _, dv]) = (q.shape(), v.shape()) else {
+            panic!("gated_delta of {:?} and {:?}, expected [heads, time, values]", q.shape(), v.shape())
+        };
+        assert_eq!(k.shape(), q.shape(), "keys and queries of gated_delta");
+        assert_eq!(v.shape()[..2], [heads, time], "values of gated_delta");
+        assert!(
+            decay.shape() == [heads, time] && gain.shape() == [heads, time],
+            "gated_delta needs a decay and a gain for each of [{heads}, {time}]"
+        );
+        let shape = [heads, dk, dv];
+        let zeros = state.is_none().then(|| Tensor::zeros(&shape, q.device()));
+        let state = state.or(zeros.as_ref()).unwrap();
+        assert_eq!(state.shape(), shape, "state of gated_delta");
+        let all = [q, k, v, decay, gain, state];
+        all.iter().for_each(|t| q.same_device(t));
+        if plain(&all) && heads * time * dk * dv > 0 {
+            let d = Delta { heads, time, dk, dv };
+            let bufs = [&q.0.buf, &k.0.buf, &v.0.buf];
+            if let Some(buf) = q.device().0.gated_delta(bufs, [&decay.0.buf, &gain.0.buf], &state.0.buf, d) {
+                let steps = heads * time * dk * dv;
+                crate::profile::work(7 * steps, 12 * steps);
+                let all = Tensor::leaf(q.device(), buf, vec![heads * (time + dk), dv], false);
+                let y = all.narrow(0, 0, heads * time).reshape(&[heads, time, dv]);
+                return [y, all.narrow(0, heads * time, heads * dk).reshape(&shape)];
+            }
+        }
+        let mut s = state.clone();
+        let mut ys = Vec::with_capacity(time);
+        for t in 0..time {
+            let row = |x: &Tensor| x.narrow(1, t, 1);
+            let gate = |x: &Tensor| row(x).reshape(&[heads, 1, 1]);
+            s = &s * &gate(decay);
+            let k = row(k);
+            let change = &(&row(v) - &k.matmul(&s)) * &gate(gain);
+            s = &s + &k.transpose(1, 2).matmul(&change);
+            ys.push(row(q).matmul(&s));
+        }
+        let y = match ys.is_empty() {
+            true => v.clone(),
+            false => Tensor::cat(&ys.iter().collect::<Vec<_>>(), 1),
+        };
+        [y, s]
     }
 
     /// The rotary embedding of `[..., time, d]` in one pass, with `cos` and `sin`

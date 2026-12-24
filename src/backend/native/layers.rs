@@ -23,6 +23,7 @@ const MERGE_BLOCKS: usize = 69;
 const WINO_IMAGE: usize = 70;
 const WINO_KERNEL: usize = 71;
 const WINO_RESULT: usize = 72;
+const GATED_DELTA: usize = 74;
 
 /// Longest run of a row that one group normalizes.
 const NORM_CHUNK: usize = 8192;
@@ -396,6 +397,12 @@ impl Native {
             width *= 2;
         }
         Arc::new(sorted.1)
+    }
+
+    pub(super) fn delta_sequence(&self, [q, k, v]: [&Buf; 3], [decay, gain]: [&Buf; 2], state: &Buf, d: Delta) -> Buf {
+        let Delta { heads, time, dk, dv } = d;
+        let mems = [q, k, v, decay, gain, state].map(raw);
+        self.run(GATED_DELTA, &mems, params([heads * dv, heads, time, dk, dv]), heads * (time + dk) * dv)
     }
 
     pub(super) fn lstm_step(&self, z: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Buf {
