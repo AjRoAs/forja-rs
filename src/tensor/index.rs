@@ -231,6 +231,11 @@ impl Tensor {
         let ([n, m, inner], idx) = self.columns_along(axis, idx)?;
         let src = src.narrow_to(idx.shape());
         let columns = (self.len() / n as usize) as u32;
+        // One item per column: a GPU with few long columns would work on them almost in series.
+        let host = self.device().0.host(&self.0.buf).is_some();
+        if !host && columns < 2048 && m > 256 {
+            return None;
+        }
         let kernel = crate::backend::movement::scatter();
         let bufs = [&self.0.buf, &idx.0.buf, &src.0.buf];
         let params = [n, m, inner, code, columns];
