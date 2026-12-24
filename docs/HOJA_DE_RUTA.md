@@ -9,6 +9,8 @@
 3. **Operaciones propias desde fuera.** Un producto debe poder añadir su kernel sin modificar forja.
 4. **Cada fase termina con un modelo real** que coincide con su implementación de referencia, no con una lista de capas.
 
+5. **Todo producto funciona en cualquier dispositivo, cuantización y formato de forja.** Un producto no fija un dispositivo ni `f32`, ni tiene lectores, cuantizadores o kernels propios: abre los pesos con `io::Weights`, multiplica con `io::Weight::product` y toma `--device`, `--dtype` y `--quant` de `forja::Setup`. Si algo falta, se añade en forja y lo heredan todos. Lo probado de verdad está en la [matriz](COMPARATIVA.md#productos-por-dispositivo-cuantización-y-formato).
+
 ## Cómo se mide "cualquier red"
 
 Con los tests oficiales de operadores de ONNX: el porcentaje que pasa es la cobertura de forja. PyTorch y TensorFlow exportan a ese formato, así que cubre casi cualquier arquitectura. Lo que quede fuera se lista, no se esconde.

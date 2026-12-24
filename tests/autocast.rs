@@ -146,8 +146,8 @@ fn convolutions_are_close_to_exact() {
             [2, 2, 10, 5, 3, 2, 4, 1, 2],
             [1, 2, 5, 5, 3, 5, 5, 1, 0],
             [1, 1, 1, 1, 1, 1, 1, 1, 1],
-            // More windows than are multiplied at a time.
-            [1, 2, 131, 130, 3, 3, 3, 1, 1],
+            // More windows than are multiplied at a time: 8192 of 4 KiB or more.
+            [1, 256, 92, 91, 2, 3, 3, 1, 1],
         ] {
             let x = Tensor::randn(&[n, c, h, w], &mut rng, &dev);
             let k = Tensor::randn(&[out, c, kh, kw], &mut rng, &dev);

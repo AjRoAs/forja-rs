@@ -44,10 +44,11 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Recorte de gradientes | ✅ por la norma conjunta, por la de cada parámetro y por valor | ✅ | ✅ |
 | Planificadores de la tasa de aprendizaje | ✅ escalones, exponencial, coseno, lineal, en secuencia, Noam, producto, suma y media, `OneCycleLR` (también el momento) y `ReduceLROnPlateau` (`Plateau`) | ✅ | 🟡 escalones, exponencial, coseno, lineal, en secuencia, Noam y combinados; ❌ `ReduceLROnPlateau`, `OneCycleLR` |
 | Grupos de parámetros | ✅ `Groups` y `ParamGroup`: otro optimizador, tasa o decaimiento por grupo, elegido por nombre, patrón o submódulo | ✅ | ✅ |
-| Precisión mixta | 🟡 copia maestra en `f32`, estado del optimizador en `bf16`/`f16` y escalado dinámico de la pérdida (`LossScaler`); sin *autocast* (el tipo de cada capa lo fija el modelo) y sin estado cuantizado | ✅ AMP | 🟡 copia maestra y estado en otro tipo, también cuantizado; sin escalado de la pérdida |
+| Precisión mixta | 🟡 copia maestra en `f32`, estado del optimizador en `bf16`/`f16` y escalado dinámico de la pérdida (`LossScaler`); `autocast` para productos, solo en CUDA y sin convoluciones al entrenar; sin estado cuantizado | ✅ AMP | 🟡 copia maestra y estado en otro tipo, también cuantizado; sin escalado de la pérdida |
 | Recalcular activaciones (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
 | LoRA | ✅ en `Linear`, `Conv`, `Conv2d` y `Embedding`, también sobre pesos cuantizados (QLoRA), capa a capa o por grupos de nombres | ✅ con PEFT | ✅ LoRA y QLoRA, a todo el modelo o por grupos de parámetros |
 | Importar ONNX | ✅ modelos enteros en cualquier dispositivo, con subgrafos, secuencias y funciones del archivo; todos los operadores que importa Burn. Sin cadenas de texto; el importador pasa los tipos de 64 bits a 32, también en CPU, y el modelo importado no se entrena | ❌ solo exporta | ✅ generando código Rust; el modelo se puede entrenar |
+| Abrir cualquier formato con una sola función | ✅ `io::Weights`: safetensors, GGUF, `.pt` y `.bpk`, también partidos, cuantizando al leer con reglas por nombre | ❌ una función o biblioteca por formato | 🟡 `burn-store`: safetensors, `.pt` y `.bpk`, un tipo por formato |
 | safetensors | ✅ | ✅ con su librería | ✅ |
 | GGUF | ✅ lee y escribe | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |
 | Cargar `.pt` | ✅ zip, *legacy* y TAR, sin ejecutar código; tensores leídos cuando se piden | ✅ | ✅ |
@@ -412,6 +413,62 @@ En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empeza
 - **GPTQModel gana** en CUDA con 256 filas, y en otra ronda también con 16 (0,40 contra 0,45).
 - **Desde 17 filas** las GPU abren los pesos en una copia temporal en `f32`, de hasta 256 MiB. El cruce está hacia 20 filas en la RTX 5060 Ti y 32 en la Radeon 880M.
 
+### Difusión en media precisión
+
+`autocast` en CUDA (RTX 5060 Ti), contra diffusers 0.43.0 con PyTorch 2.16.0, una imagen, en segundos. Tres rondas alternadas con la máquina a carga 28-40; mediana de la última pasada.
+
+| | forja `f32` | forja `f16` | PyTorch `f32` | PyTorch `f16` |
+|---|---:|---:|---:|---:|
+| SD Turbo, 512x512, 1 paso | 0,46 | 0,28 | **0,28** | **0,17** |
+| DiT-XL/2, 256x256, 10 pasos | 0,68 | 0,32 | **0,54** | 0,50 (0,175 sin carga) |
+
+- **PyTorch gana.** En DiT con `f16` parece perder solo porque la CPU ocupada le frena al lanzar los núcleos: con la máquina a carga 4 tardó 0,175 s, y SD Turbo 0,13. forja no se ha medido sin carga con esta versión.
+- **Lo que queda en SD** está sobre todo en el VAE (0,20 contra 0,09 s): sumas, normalizaciones y ventanas, que siguen en `f32` o pasan por memoria.
+- **Precisión:** en `f16` y `bf16` forja queda más cerca de la imagen de referencia que PyTorch en el mismo tipo ([tabla](../../imagine-rs/README.md#dispositivo-tipo-y-cuantización)), porque solo redondea los operandos de los productos.
+- **LLM:** en inferllm-rs, `--dtype f16` lee un prompt de 512 tokens de 1,6 a 2,6 veces más rápido (Qwen3-0.6B `f32`: de 8.000 a 20.700 tokens/s; Qwen3-4B `Q4_K_M`: de 1.050 a 2.140). Al generar solo gana con pesos sin cuantizar.
+
+## Productos por dispositivo, cuantización y formato
+
+Regla 5 de la [hoja de ruta](HOJA_DE_RUTA.md#reglas-de-diseño): todo producto, en cualquier dispositivo, cuantización y formato. Aquí solo cuenta lo ejecutado de verdad con un modelo real. ✅ funciona, ❌ falla, — sin probar.
+
+**Dispositivos.** `gpu:0` es la RTX 5060 Ti por Vulkan y `hip:0` la Radeon 880M.
+
+| Producto | cpu | cuda:0 | gpu:0 | opencl:0 | hip:0 | xdna |
+|---|---|---|---|---|---|---|
+| inferllm-rs (Qwen3-0.6B) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| imagine-rs, DiT-XL/2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ 34 dB |
+| imagine-rs, SD Turbo | ✅ | ✅ | ❌ el VAE pide un buffer de 2,4 GB | ✅ | ✅ | ✅ |
+| speak-rs, translate-rs (1) | ✅ | ✅ | ✅ | — | ✅ | — |
+| view-rs (1) | ✅ | ✅ | ✅ | — | — | — |
+| transcribe-rs (1) | ✅ | — | ✅ | — | — | — |
+
+(1) Según su documentación; no se ha repetido aquí. Estos productos aún no usan `io::Weights` ni `Setup`.
+
+**Tipos y cuantización**, cargando pesos `f32` y convirtiéndolos al leer:
+
+| Producto | `f32` | `f16` | `bf16` | `q8_0` | `q4_k` | `iq4_xs` | `mxfp4` | `mxfp8` | `nvfp4` | `nf4` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| inferllm-rs, diferencia media de log-probabilidad | 0 | 0,001 | 0,008 | 0,04 (2) | 0,60 | 0,53 | 0,62 | 0,15 | 0,63 | 0,53 |
+| imagine-rs, SD Turbo, PSNR en dB | 80 | 65 | 44 | 33 | 19 (3) | — | — | 21 | — | 16 |
+| imagine-rs, DiT-XL/2, PSNR en dB | 70 | 52 | 33 | 21 | 22 (3) | — | — | 15 | — | 18 |
+
+En CPU. inferllm-rs se compara con sus pesos `f32`, en las 5 opciones más probables de cada posición de un texto; imagine-rs, con diffusers en `f32`. Los demás dispositivos dan casi lo mismo, salvo:
+
+- **CUDA con `f16` y `bf16`** calcula además en ese tipo: SD 54 y 37 dB, DiT 49 y 35.
+- **DiT con `q8_0`:** 27 dB en GPU, que no redondean las activaciones a 8 bits.
+- **XDNA** calcula en `bf16`: DiT en `f32` baja de 70 a 34 dB y SD de 80 a 69.
+
+(2) El archivo `f32` sale de uno `Q8_0`, así que volver a ese tipo no pierde nada: en GPU la diferencia es 0. (3) Con el resto en `f16`. Por debajo de unos 30 dB la imagen es correcta, pero con otra composición.
+
+**Formatos de archivo:**
+
+| Producto | safetensors | GGUF | `.pt`, `.pth`, `.bin` | `.bpk` |
+|---|---|---|---|---|
+| inferllm-rs | ❌ (4) | ✅ | ❌ (4) | ❌ (4) |
+| imagine-rs | ✅ | — | ✅ DiT original | — |
+| forja, `io::Weights` (`tests/weights.rs`) | ✅ | ✅ | ✅ | ✅ |
+
+(4) La configuración y el tokenizador solo se leen de GGUF.
 
 ## Fuentes
 

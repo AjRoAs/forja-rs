@@ -274,6 +274,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `softmax` | máximo, exponencial, suma y división | ✅ | ✅ | ✅ último eje, sin logaritmo |
 | `concat` | dos rellenos y una suma | ✅ | | ✅ |
 | `conv2d` | ventanas y producto | ✅ | ✅ | |
+| `matmul_half`, `conv2d_half` | producto en `f16` o `bf16` ([media precisión](#media-precisión-en-cuda)) | | CUDA con cuBLAS | |
 | `conv2d_input_grad`, `conv2d_weight_grad`, `max_pool2d`, `max_pool2d_grad`, `depthwise`, `normalize`, `lstm_cell` | ver el trait | ✅ | | |
 | `write` | escribir filas en un buffer que ya existe | ✅ | ✅ | ✅ |
 | `attention` | productos, escala, máscara causal y softmax; GQA, caché con hueco libre, `f32` o `f16` | ✅ | ✅ | ✅ |
@@ -303,6 +304,34 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 
 Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva en `cholesky`) da `Error::Numeric`.
 
+## Media precisión en CUDA
+
+`autocast(DType::F16, || ...)` redondea a `f16` (o `bf16`) los operandos de productos, convoluciones y atención, y suma en `f32`. Las normalizaciones, sumas y softmax siguen en `f32`, así que el modelo no cambia.
+
+- **Por qué cuBLAS:** las unidades de matrices de las RTX (*tensor cores*) no se alcanzan desde PTX, solo con bibliotecas de NVIDIA. forja la busca al pedir el primer producto en media precisión: `FORJA_CUBLAS_LIB`, la ruta del sistema, `CUDA_PATH` o `/usr/local/cuda`. Probado con la versión 13.
+- **Sin cuBLAS, o en otro dispositivo,** `autocast` no hace nada y se calcula en `f32`. `Device::half_products` lo dice, y `Setup::describe` lo escribe.
+- **`f16` o `bf16`:** la misma velocidad. `f16` es más preciso y se desborda por encima de 65504; `bf16` tiene el rango de `f32` y 8 bits de precisión.
+- **Convoluciones:** solo sin gradientes. Las ventanas se escriben en memoria por partes de 16 MiB, o de 8192 ventanas si ocupan más. Al entrenar siguen en `f32`; los productos de matrices sí usan media precisión, y sus gradientes también si `backward` se llama dentro de `autocast`.
+- **Pesos cuantizados:** con pocas filas se leen empaquetados, como siempre; con muchas se abren en el tipo de `autocast`.
+
+En CUDA, HIP y OpenCL la memoria liberada se guarda para reutilizarla hasta el máximo que el programa llegó a usar a la vez (antes, hasta 512 MiB): cada `cuMemFree` espera a la GPU, y SD Turbo en `bf16` pasaba así 3,0 de cada 5,9 s. A cambio, el proceso no devuelve esa memoria a otros programas hasta que termina o le falta.
+
+## Pesos de cualquier formato
+
+```rust
+let setup = Setup::from_args(&mut args)?;            // --device, --dtype, --quant
+let w = setup.open("modelo/")?;                      // archivo, índice, parte o directorio
+let capa = w.weight("layers.0.mlp.up.weight")?;      // en el tipo que diga la receta
+let y = setup.run(|| capa.product(&x));              // x W^T, con cualquier almacenamiento
+w.save("modelo.gguf")?;
+```
+
+- **Qué abre:** safetensors, GGUF, PyTorch y `.bpk`, reconocidos por su contenido y no por el nombre; índices `*.index.json`; modelos partidos (`-00001-of-00003`), por cualquiera de sus partes. En un directorio busca los nombres habituales de Hugging Face y, si hay varios candidatos, pide elegir. ONNX se abre con `forja::graph`: es un grafo, no una lista de pesos.
+- **`Recipe`:** `--dtype` se aplica a los tensores de dos o más ejes; los vectores (sesgos, normas) conservan su tipo. `--quant` se aplica a las matrices de las capas lineales, por nombre y forma: no toca embeddings ni normas. `PATRÓN=FORMATO` decide por nombre y manda sobre lo anterior. Un tensor que no llena los bloques del formato queda en el tipo de `--dtype`, o en `f16`.
+- **`weight` o `tensor`:** los formatos en bloques (MX, NVFP4, `NF4`, `FP4`, GPTQ, AWQ) solo multiplican, así que `Weights::tensor` los abre y `Weights::weight` los deja como están.
+- **Guardar:** `.gguf` admite los tipos de GGUF; `.safetensors`, los no cuantizados y los bloques que tienen nombre en Hugging Face; `.bpk`, los de Burn. Si el formato no admite un tipo da error antes de escribir. Guardar reúne todos los tensores en memoria.
+- **Cuantizar** corre en la CPU, y los formatos que piden matriz de importancia no se pueden elegir aquí.
+
 ## Archivos generados
 
 | Archivo | Se regenera con |
@@ -310,6 +339,7 @@ Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva
 | `assets/cuda/kernels.ptx` | `FORJA_NVRTC_LIB=/ruta/libnvrtc.so.12 cargo test build_ptx -- --ignored` |
 | `assets/npu/*` | `python scripts/build_npu_kernels.py`, con mlir-aie 1.5.0 y Peano |
 | `tests/data/blocks.safetensors` | `python scripts/gen_block_fixtures.py MICROXCALING GPTQ AWQ`; los paquetes y modelos están al principio del script |
+| `assets/cuda/half.ptx` | `cargo test --lib build_half_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/blocks.ptx` | `cargo test --lib build_blocks_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/fft.ptx` | `cargo test --lib build_fft_ptx -- --ignored`, con NVRTC 12 |
 | `tests/data/torch_linalg.safetensors`, `torch_signal.safetensors` | `python scripts/gen_linalg_fixtures.py` y `gen_signal_fixtures.py` |
