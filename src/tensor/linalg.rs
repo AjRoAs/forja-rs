@@ -55,9 +55,10 @@ fn device_lu(x: &Tensor, b: Option<&Tensor>) -> Option<(Tensor, Rows, Option<Ten
     #[cfg(feature = "native")]
     {
         let (count, m, n) = x.matrices("lu");
-        if count != 1
+        // One large matrix goes to cuSOLVER, many small ones to batched cuBLAS.
+        let batched = count > 1 && (8..128).contains(&n);
+        if !(count == 1 && n >= 128 || batched)
             || n != m
-            || n < 128
             || x.dtype() != DType::F32
             || b.is_some_and(|b| b.is_empty() || b.dtype() != DType::F32)
         {
@@ -65,15 +66,18 @@ fn device_lu(x: &Tensor, b: Option<&Tensor>) -> Option<(Tensor, Rows, Option<Ten
         }
         let dev = x.device();
         let native = dev.native()?;
-        let rhs = b.map(|v| (dev.settled(v.buffer()), v.len() / n));
-        let (lu, pivots, solution) = native.getrf(
-            &dev.settled(x.buffer()),
-            n,
-            rhs.as_ref().map(|(r, c)| (r, *c)),
-        )?;
+        let rhs = b.map(|v| (dev.settled(v.buffer()), v.len() / n / count));
+        let rhs = rhs.as_ref().map(|(r, c)| (r, *c));
+        let a = dev.settled(x.buffer());
+        let (lu, pivots, solution) = if batched {
+            native.getrf_batched(&a, count, n, rhs)?
+        } else {
+            native.getrf(&a, n, rhs)?
+        };
+        let rows = pivots.chunks(n).flat_map(|p| dense::permutation(p, n));
         Some((
             x.with_buffer(lu),
-            dense::permutation(&pivots, n).into(),
+            Arc::new(rows.collect()),
             b.zip(solution).map(|(r, s)| r.with_buffer(s)),
         ))
     }
@@ -212,18 +216,26 @@ fn factor_cholesky<T: Real>(x: &Tensor) -> Result<Tensor> {
 fn batch_cholesky(x: &Tensor) -> Option<Tensor> {
     let (count, n, _) = x.matrices("cholesky");
     #[cfg(feature = "native")]
-    if count == 1 && n >= 128 && x.dtype() == DType::F32 {
+    if x.dtype() == DType::F32 && (count == 1 && n >= 128 || count > 1 && n >= 8) {
         let dev = x.device();
-        let native = dev.native()?;
-        let buf = native.potrf(&dev.settled(&x.0.buf), n)?;
-        let l = Tensor::leaf(dev, buf, x.shape().to_vec(), false);
-        // cuSOLVER can accept a non-finite pivot. Match the host contract.
-        return l
-            .diagonal()
-            .to_vec()
-            .iter()
-            .all(|&d| d > 0.0 && d.is_finite())
-            .then_some(l);
+        if let Some(native) = dev.native() {
+            let a = dev.settled(&x.0.buf);
+            let buf = if count == 1 {
+                native.potrf(&a, n)
+            } else {
+                native.potrf_batched(&a, count, n)
+            };
+            if let Some(buf) = buf {
+                let l = Tensor::leaf(dev, buf, x.shape().to_vec(), false);
+                // cuSOLVER can accept a non-finite pivot. Match the host contract.
+                let good = l
+                    .diagonal()
+                    .to_vec()
+                    .iter()
+                    .all(|&d| d > 0.0 && d.is_finite());
+                return good.then_some(l);
+            }
+        }
     }
     // Native launch rounds the output up to groups of at most 256 items.
     if x.dtype() != DType::F32 || !(16..=64).contains(&n) || !(2..=65535).contains(&count) {
@@ -400,9 +412,10 @@ impl Tensor {
 
         let p = if both.device() != &Device::cpu() {
             // Upload only the inverse permutation, not a dense m by m matrix.
-            let mut inverse = vec![0i32; m];
+            // One permutation per matrix: `rows` holds m entries for each.
+            let mut inverse = vec![0i32; rows.len()];
             for (at, &row) in rows.iter().enumerate() {
-                inverse[row] = at as i32;
+                inverse[at / m * m + row] = (at % m) as i32;
             }
             Tensor::from_i32(inverse, &[x.batch(), &[m]].concat(), self.device()).one_hot(m)
         } else {

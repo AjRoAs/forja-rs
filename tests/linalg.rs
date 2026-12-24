@@ -354,6 +354,56 @@ fn odd_square_orthogonal_factors() {
 }
 
 #[test]
+fn small_batches_match_the_cpu() {
+    let cpu = Device::cpu();
+    for n in [8, 17, 64] {
+        // Scaled so that det stays inside f32 at n = 64.
+        let a = random(&[5, n, n], 77 + n as u64, DType::F32) * (1.0 / (n as f32).sqrt());
+        let spd = &a.matmul(&t(&a)) + &(Tensor::eye(n, &cpu) * n as f32);
+        let b = random(&[5, n, 3], 7, DType::F32);
+        let (p, l, u) = a.lu();
+        let want = [
+            p.matmul(&l.matmul(&u)),
+            a.det(),
+            a.solve(&b).unwrap(),
+            a.inverse().unwrap(),
+            spd.cholesky(false).unwrap(),
+        ];
+        for dev in devices() {
+            let (a, spd, b) = (a.to_device(&dev), spd.to_device(&dev), b.to_device(&dev));
+            let (p, l, u) = a.lu();
+            let got = [
+                p.matmul(&l.matmul(&u)),
+                a.det(),
+                a.solve(&b).unwrap(),
+                a.inverse().unwrap(),
+                spd.cholesky(false).unwrap(),
+            ];
+            for (what, (g, w)) in ["plu", "det", "solve", "inverse", "cholesky"]
+                .iter()
+                .zip(got.iter().zip(&want))
+            {
+                let scale = largest(w).max(1.0);
+                small(
+                    &format!("{what} {n} on {}", dev.id()),
+                    &(&g.to_device(&cpu) - w),
+                    1e-4 * scale,
+                );
+            }
+            small("plu = a", &(&p.matmul(&l.matmul(&u)) - &a), 1e-4);
+        }
+        // One singular matrix among good ones keeps the host's message.
+        let mut v = a.to_vec();
+        v[3 * n * n..4 * n * n].fill(0.0);
+        for dev in devices() {
+            let bad = Tensor::from_vec(v.clone(), &[5, n, n], &dev);
+            let e = bad.solve(&b.to_device(&dev)).unwrap_err().to_string();
+            assert!(e.contains("matrix 3 "), "{e}");
+        }
+    }
+}
+
+#[test]
 fn pivoted_odd_systems() {
     for dev in devices() {
         let n = 129;

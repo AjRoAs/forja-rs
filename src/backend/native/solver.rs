@@ -19,11 +19,26 @@ api!(Functions {
     getrs = "cusolverDnSgetrs": unsafe extern "C" fn(Handle, c_int, c_int, c_int, *const f32, c_int, *const c_int, *mut f32, c_int, *mut c_int) -> c_int,
     size = "cusolverDnSpotrf_bufferSize": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut c_int) -> c_int,
     potrf = "cusolverDnSpotrf": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut f32, c_int, *mut c_int) -> c_int,
+    potrf_batched = "cusolverDnSpotrfBatched": unsafe extern "C" fn(Handle, c_int, c_int, *mut *mut f32, c_int, *mut c_int, c_int) -> c_int,
 });
+
+// Batched LU lives in cuBLAS (cublas_api.h), not in cuSOLVER.
+api!(BlasFunctions {
+    create = "cublasCreate_v2": unsafe extern "C" fn(*mut Handle) -> c_int,
+    destroy = "cublasDestroy_v2": unsafe extern "C" fn(Handle) -> c_int,
+    getrf = "cublasSgetrfBatched": unsafe extern "C" fn(Handle, c_int, *const *mut f32, c_int, *mut c_int, *mut c_int, c_int) -> c_int,
+    getrs = "cublasSgetrsBatched": unsafe extern "C" fn(Handle, c_int, c_int, c_int, *const *const f32, c_int, *const c_int, *const *mut f32, c_int, *mut c_int, c_int) -> c_int,
+});
+
+struct Batched {
+    f: BlasFunctions,
+    handle: Mutex<Context>,
+}
 
 pub struct Solver {
     f: Functions,
     handle: Mutex<Context>,
+    blas: Option<Batched>,
 }
 struct Context(Handle);
 // SAFETY: calls are serialized and Driver::solver makes the owning CUDA context current.
@@ -48,7 +63,38 @@ impl Solver {
         Some(Self {
             f,
             handle: Mutex::new(Context(h)),
+            blas: Batched::open(),
         })
+    }
+}
+impl Batched {
+    fn open() -> Option<Self> {
+        let names = [
+            "libcublas.so.13",
+            "libcublas.so.12",
+            "libcublas.so",
+            "cublas64_13.dll",
+            "cublas64_12.dll",
+        ]
+        .map(PathBuf::from);
+        let f = BlasFunctions::load(dynlib::open("CUBLAS", &names).ok()?).ok()?;
+        let mut h = std::ptr::null_mut();
+        // SAFETY: writable handle, initialized on success.
+        if unsafe { (f.create)(&mut h) } != 0 {
+            return None;
+        }
+        Some(Self {
+            f,
+            handle: Mutex::new(Context(h)),
+        })
+    }
+}
+impl Drop for Batched {
+    fn drop(&mut self) {
+        // SAFETY: unique owner of the handle created above, no calls in flight.
+        unsafe {
+            (self.f.destroy)(lock(&self.handle).0);
+        }
     }
 }
 impl Drop for Solver {
@@ -61,6 +107,161 @@ impl Drop for Solver {
 }
 
 impl Native {
+    /// Device addresses of `count` consecutive matrices of `words` floats.
+    fn addresses(&self, base: &Buf, count: usize, words: usize) -> NativeBuf {
+        let start = raw(base);
+        let all: Vec<u64> = (0..count as u64)
+            .map(|i| start + i * 4 * words as u64)
+            .collect();
+        // `host` sizes its buffer in 32-bit words.
+        self.host::<u32>(bytemuck::cast_slice(&all))
+    }
+
+    /// `[count, n, n]` row-major to column-major and back: the transpose of every matrix.
+    fn turn(&self, x: &Buf, count: usize, rows: usize, cols: usize) -> Buf {
+        let view = View {
+            offset: 0,
+            sizes: vec![count, cols, rows],
+            strides: vec![rows * cols, 1, cols],
+        };
+        self.gather(x, &view)
+    }
+
+    /// Many small LU factorizations in one call, and optionally their solves. `None` if any
+    /// matrix is singular: the host then names it.
+    pub(crate) fn getrf_batched(
+        &self,
+        input: &Buf,
+        count: usize,
+        order: usize,
+        rhs: Option<(&Buf, usize)>,
+    ) -> Option<(Buf, Vec<usize>, Option<Buf>)> {
+        let n = c_int::try_from(order).ok()?;
+        let batch = c_int::try_from(count).ok()?;
+        let driver = &self.0.driver;
+        let blas = driver.solver()?.blas.as_ref()?;
+        let lu = self.turn(input, count, order, order);
+        let pointers = self.addresses(&lu, count, order * order);
+        let pivots: Buf = Arc::new(self.alloc(count * order));
+        let info: Buf = Arc::new(self.alloc(count));
+        driver.flush().ok()?;
+        let guard = lock(&blas.handle);
+        let h = guard.0;
+        let a = pointers.mem as *const *mut f32;
+        let ipiv = raw(&pivots) as *mut c_int;
+        let status = self.timed(
+            false,
+            || "cublasSgetrfBatched".into(),
+            || {
+                // SAFETY: `count` pointers to private n x n copies, count*n pivots, count infos.
+                Ok(unsafe { (blas.f.getrf)(h, n, a, n, ipiv, raw(&info) as *mut c_int, batch) })
+            },
+        );
+        if self.check("cublasSgetrfBatched", status) != 0 {
+            return None;
+        }
+        if self.download(&info, count).iter().any(|&i| i != 0) {
+            return None;
+        }
+        let solution = if let Some((b, cols)) = rhs {
+            let nrhs = c_int::try_from(cols).ok()?;
+            let x = self.turn(b, count, order, cols);
+            let targets = self.addresses(&x, count, order * cols);
+            driver.flush().ok()?;
+            let mut host_info: c_int = 0;
+            let status = self.timed(
+                false,
+                || "cublasSgetrsBatched".into(),
+                || {
+                    // SAFETY: factors and pivots above; targets point at private n x nrhs copies.
+                    // CUBLAS_OP_N is 0, and this call's info is a host integer.
+                    Ok(unsafe {
+                        (blas.f.getrs)(
+                            h,
+                            0,
+                            n,
+                            nrhs,
+                            a as *const *const f32,
+                            n,
+                            ipiv,
+                            targets.mem as *const *mut f32,
+                            n,
+                            &mut host_info,
+                            batch,
+                        )
+                    })
+                },
+            );
+            if self.check("cublasSgetrsBatched", status) != 0 || host_info != 0 {
+                return None;
+            }
+            // The pointer arrays must outlive the queued work.
+            driver.sync().ok()?;
+            Some(self.turn(&x, count, cols, order))
+        } else {
+            None
+        };
+        let pivots = self
+            .download(&pivots, count * order)
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                (i % order + 1..=order)
+                    .contains(&(p as usize))
+                    .then(|| p as usize - 1)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        drop(pointers);
+        Some((self.turn(&lu, count, order, order), pivots, solution))
+    }
+
+    /// Many Cholesky factorizations in one call; the lower triangle of row-major storage is the
+    /// upper one of column-major, so no transpose is needed.
+    pub(crate) fn potrf_batched(&self, input: &Buf, count: usize, order: usize) -> Option<Buf> {
+        let n = c_int::try_from(order).ok()?;
+        let batch = c_int::try_from(count).ok()?;
+        let driver = &self.0.driver;
+        let solver = driver.solver()?;
+        let copy = Kernel {
+            name: "solver_lower_many".into(),
+            // potrfBatched only takes CUBLAS_FILL_MODE_LOWER: mirror the row-major lower
+            // triangle into the column-major lower one (row-major upper).
+            c: Some("KERNEL solver_lower_many(GLOBAL float* o, GLOBAL const float* a, Params p) { ITEM; idx n = PARAM(0); idx k = i % (n * n); idx r = k / n, c = k % n; o[i] = c >= r ? a[i - k + c * n + r] : 0.0f; }".into()),
+            ..Default::default()
+        };
+        let out = self.custom(&copy, &[input], &[n as u32], count * order * order)?;
+        let pointers = self.addresses(&out, count, order * order);
+        let info: Buf = Arc::new(self.alloc(count));
+        driver.flush().ok()?;
+        let guard = lock(&solver.handle);
+        const LOWER: c_int = 0;
+        let status = self.timed(
+            false,
+            || "cusolverDnSpotrfBatched".into(),
+            || {
+                // SAFETY: `count` pointers to private n x n copies and `count` device infos.
+                Ok(unsafe {
+                    (solver.f.potrf_batched)(
+                        guard.0,
+                        LOWER,
+                        n,
+                        pointers.mem as *mut *mut f32,
+                        n,
+                        raw(&info) as *mut c_int,
+                        batch,
+                    )
+                })
+            },
+        );
+        if self.check("cusolverDnSpotrfBatched", status) != 0 {
+            return None;
+        }
+        let ok = self.download(&info, count).iter().all(|&i| i == 0);
+        drop(pointers);
+        // Column-major L back to row-major L.
+        ok.then(|| self.turn(&out, count, order, order))
+    }
+
     /// Square QR. Save R before orgqr replaces the reflectors with explicit Q.
     pub(crate) fn qr_square(&self, input: &Buf, order: usize) -> Option<Buf> {
         let n = c_int::try_from(order).ok()?;
