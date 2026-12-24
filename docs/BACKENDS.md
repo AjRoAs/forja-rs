@@ -502,7 +502,7 @@ Ejemplo de todas, con el mismo modelo: `cargo run --release --example parallel -
 |---|---|
 | Colectivas, tubería y procesos contra `torch.distributed`, con gradientes | ✅ CPU, CUDA, HIP, OpenCL y Vulkan, también mezclados con la CPU |
 | 70 operaciones con sus entradas repartidas de todas las formas, con gradientes, contra un solo dispositivo | ✅ los mismos |
-| NCCL 2.32.7 | 🟡 con cuatro procesos, y con cuatro miembros de un proceso, en una sola RTX (`NCCL_MULTI_RANK_GPU_ENABLE=1`) |
+| NCCL 2.32.7 | 🟡 con cuatro procesos, y con cuatro miembros de un proceso, en una sola RTX (`NCCL_MULTI_RANK_GPU_ENABLE=1`). La prueba con cuatro procesos ocupa unos 7 GB de VRAM; si faltan, NCCL falla con «unhandled cuda error» |
 | Copia de tarjeta a tarjeta | 🟡 con una misma tarjeta abierta dos veces (`cuda:0` y `cuda:00`), en CUDA y en HIP |
 | Dos GPU iguales y el enlace entre ellas | ❌ sin probar |
 | RCCL | ❌ sin probar |
