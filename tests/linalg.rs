@@ -336,6 +336,24 @@ fn singular_values_of_awkward_matrices() {
 }
 
 #[test]
+fn odd_square_orthogonal_factors() {
+    for dev in devices() {
+        let n = 129;
+        let a = random(&[n, n], 53, DType::F32).to_device(&dev);
+        let eye = Tensor::eye(n, &dev);
+        let (q, r) = a.qr(true);
+        small("QR", &(&q.matmul(&r) - &a), 1e-5);
+        small("QtQ", &(&t(&q).matmul(&q) - &eye), 2e-6);
+        assert_eq!(r.tril(-1).to_vec(), vec![0.; n * n]);
+        let (u, s, vt) = a.svd();
+        small("USVt", &(&(&u * &s).matmul(&vt) - &a), 4e-6);
+        small("UtU", &(&t(&u).matmul(&u) - &eye), 1e-6);
+        small("VtV", &(&vt.matmul(&t(&vt)) - &eye), 1e-6);
+        assert!(s.to_vec().windows(2).all(|v| v[0] >= v[1] && v[1] >= 0.));
+    }
+}
+
+#[test]
 fn pivoted_odd_systems() {
     for dev in devices() {
         let n = 129;

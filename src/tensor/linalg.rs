@@ -307,6 +307,37 @@ fn factor_svd<T: Real>(x: &Tensor) -> Tensor {
     T::tensor(out, &[x.batch(), &[each_len]].concat())
 }
 
+/// Flat factor storage used by the existing QR and SVD backward rules.
+fn orthogonal(x: &Tensor, svd: bool) -> Option<Tensor> {
+    #[cfg(feature = "native")]
+    {
+        let (count, m, n) = x.matrices("orthogonal");
+        if count != 1 || n != m || !(128..=16384).contains(&n) || x.dtype() != DType::F32 {
+            return None;
+        }
+        let dev = x.device();
+        let native = dev.native()?;
+        let a = dev.settled(x.buffer());
+        let packed = if svd {
+            native.svd_square(&a, n)?
+        } else {
+            native.qr_square(&a, n)?
+        };
+        let len = n * (2 * n + usize::from(svd));
+        Some(Tensor::leaf(
+            dev,
+            packed,
+            [x.batch(), &[len]].concat(),
+            false,
+        ))
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        let _ = (x, svd);
+        None
+    }
+}
+
 /// The transpose of the last two axes.
 fn t(x: &Tensor) -> Tensor {
     x.transpose(-1, -2)
@@ -472,9 +503,11 @@ impl Tensor {
         let x = self.to_float();
         let (_, m, n) = x.matrices("qr");
         let width = if reduced { m.min(n) } else { m };
-        let host = x.detach().to_device(&Device::cpu());
-        let from = host.clone();
-        let both = by_type!(host, factor_qr(&host, width));
+        let from = x.detach();
+        let both = orthogonal(&x, false).unwrap_or_else(|| {
+            let host = from.to_device(&Device::cpu());
+            by_type!(host, factor_qr(&host, width))
+        });
         let both = x.on_cpu(both, move |y, g| {
             assert!(width <= n, "no gradient for the full QR factorization of a tall matrix, {m} x {n}: use the reduced one");
             let q = y.matrix_at(0, m, width);
@@ -484,7 +517,7 @@ impl Tensor {
             // Columns past the square are q^T times those of the matrix.
             let rest = (n > m).then(|| gr.narrow(-1, m, n - m));
             if let Some(gr) = &rest {
-                gq = &gq + &from.narrow(-1, m, n - m).matmul(&t(gr));
+                gq = &gq + &from.narrow(-1, m, n - m).to_device(&Device::cpu()).matmul(&t(gr));
             }
             // (gq + q sym(gr r^T - q^T gq)) r^-T, with sym copying the upper triangle down.
             let e = &gr.narrow(-1, 0, r.shape()[r.rank() - 1]).matmul(&t(&r)) - &t(&q).matmul(&gq);
@@ -514,8 +547,10 @@ impl Tensor {
         let x = self.to_float();
         let (_, m, n) = x.matrices("svd");
         let k = m.min(n);
-        let host = x.detach().to_device(&Device::cpu());
-        let all = by_type!(host, factor_svd(&host));
+        let all = orthogonal(&x, true).unwrap_or_else(|| {
+            let host = x.detach().to_device(&Device::cpu());
+            by_type!(host, factor_svd(&host))
+        });
         let all = x.on_cpu(all, move |y, g| {
             let part = |y: &Tensor| {
                 (
