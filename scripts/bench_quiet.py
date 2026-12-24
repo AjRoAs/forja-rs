@@ -1,7 +1,8 @@
 """Runs a timing program alone: one at a time on this machine, with the heavy programs of other cards paused.
 
-Usage: python scripts/bench_quiet.py [--limit SECONDS] COMMAND...   (output goes through; default limit 180)
-Keep each run short: everybody else waits. A helper process resumes the others even if this one is killed.
+Usage: python scripts/bench_quiet.py [--limit SECONDS] [--all] COMMAND...   (output goes through; default limit 180)
+Compilers go on during a run on a GPU; `--all`, or `cpu` among the arguments, pauses them too. After a run the machine
+is left to the others for as long as it took. Keep each run short: everybody else waits. A helper process resumes the others even if this one is killed.
 """
 import fcntl
 import os
@@ -14,6 +15,7 @@ BOARDS = os.path.expanduser("~/.hermes/kanban/boards/")
 LOCK = os.path.expanduser("~/.cache/forja-bench.lock")
 # Never paused: agents, shells and what they talk through.
 KEEP = ("hermes", "claude", "codex", "node", "bash", "sh", "git", "ssh", "timeout", "systemd-run", "cargo")
+COMPILERS = ("rustc", "cc", "ld", "lld", "rust-lld", "clippy-driver", "collect2", "gcc", "clang", "rustdoc", "as", "cc1")
 
 
 def text(path):
@@ -39,7 +41,7 @@ def descends(pid, root):
 
 
 def busy():
-    """Processes that hold the NVIDIA GPU or used over 40 % of a core just now."""
+    """Processes that hold the NVIDIA GPU or used over 20 % of a core just now."""
     def ticks():
         found = ((int(p), fields(p)) for p in os.listdir("/proc") if p.isdigit())
         return {p: int(f[11]) + int(f[12]) for p, f in found if f}
@@ -47,10 +49,10 @@ def busy():
     time.sleep(0.25)
     after, took = ticks(), (time.time() - start) * os.sysconf("SC_CLK_TCK")
     smi = subprocess.run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], capture_output=True, text=True)
-    return {p for p, t in after.items() if t - before.get(p, t) > 0.4 * took} | {int(p) for p in smi.stdout.split() if p.isdigit()}
+    return {p for p, t in after.items() if t - before.get(p, t) > 0.2 * took} | {int(p) for p in smi.stdout.split() if p.isdigit()}
 
 
-def foreign(pid, root):
+def foreign(pid, root, everything):
     """Whether this is a program of some kanban workspace that is neither an agent nor part of this run."""
     command = text(f"/proc/{pid}/cmdline").split("\0")
     try:
@@ -58,10 +60,12 @@ def foreign(pid, root):
     except OSError:
         return False
     agent = os.path.basename(command[0]) in KEEP or any("hermes_cli" in c or "hermes-agent" in c for c in command[:4])
+    if not everything and os.path.basename(command[0]) in COMPILERS:
+        return False
     return BOARDS in where + "/ " + " ".join(command) and not agent and not descends(pid, root)
 
 
-def watch(root):
+def watch(root, everything):
     """Pauses until its standard input closes, which happens however the main process ends."""
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -70,7 +74,7 @@ def watch(root):
     try:
         while True:
             for p in busy() - paused:
-                if foreign(p, root):
+                if foreign(p, root, everything):
                     try:
                         os.kill(p, signal.SIGSTOP)
                         paused.add(p)
@@ -93,14 +97,24 @@ def watch(root):
 
 
 def main():
-    args, limit = sys.argv[1:], 180.0
+    args, limit, everything = sys.argv[1:], 180.0, False
     if args[:1] == ["--watch"]:
-        return watch(int(args[1]))
-    if args[:1] == ["--limit"]:
-        limit, args = float(args[1]), args[2:]
-    with open(LOCK, "w") as lock:
+        return watch(int(args[1]), args[2] == "all")
+    while args and args[0] in ("--limit", "--all"):
+        if args.pop(0) == "--all":
+            everything = True
+        else:
+            limit = float(args.pop(0))
+    everything = everything or "cpu" in args
+    with open(LOCK, "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        helper = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--watch", str(os.getpid())],
+        # The rest that the last run owes to the others: until when, in seconds since 1970.
+        lock.seek(0)
+        owed = lock.read().strip()
+        rest = float(owed) - time.time() if owed.replace(".", "", 1).isdigit() else 0
+        time.sleep(min(max(rest, 0), 180))
+        start = time.time()
+        helper = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--watch", str(os.getpid()), "all" if everything else "gpu"],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
         helper.stdout.readline()
         try:
@@ -111,6 +125,9 @@ def main():
         finally:
             helper.stdin.close()
             helper.wait()
+            lock.truncate(0)
+            lock.write(f"{2 * time.time() - start:.1f}")
+            lock.flush()
 
 
 if __name__ == "__main__":
