@@ -273,11 +273,14 @@ const POW_INT_FN: &str = "fn pwi(x: i32, y: i32) -> i32 {
 ";
 
 /// Division rounded to nearest, or nearly: `/` may be 2.5 units off, which moves the ties of a
-/// quantization. The remainder corrects it unless something is infinite, zero or NaN.
+/// quantization. The remainder corrects it unless it is zero (a `-0` quotient would lose its
+/// sign), infinite or NaN. The correction has to be an `fma`: Mesa turns `q + r / y` into
+/// `(x + r) / y`, where `r` is lost.
 const DIV_FN: &str = "fn dv(x: f32, y: f32) -> f32 {\n\
     let q = x / y;\n\
     let r = fma(-q, y, x);\n\
-    return select(q, q + r / y, (bitcast<u32>(r) & 0x7f800000u) != 0x7f800000u);\n}\n";
+    let m = bitcast<u32>(r) & 0x7fffffffu;\n\
+    return select(q, fma(r, 1.0 / y, q), m - 1u < 0x7f7fffffu);\n}\n";
 
 /// `log` may be 2^-21 off between 0.5 and 2, all of the result near 1. There this is the series of
 /// `2 atanh((x - 1) / (x + 1))`, whose first missing term is under 2^-26 of the result.

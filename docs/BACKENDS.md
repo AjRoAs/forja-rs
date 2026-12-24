@@ -171,7 +171,7 @@ La referencia es onnxruntime 1.32 sin optimizar el grafo, con una foto de COCO (
 
 **Por qué no se genera código, como `burn-onnx`.** Un modelo generado se puede leer, editar y entrenar, y sirve sin `std`. Pero hay que compilar un crate por modelo, y no iría más rápido: el intérprete gasta 0,43 µs por nodo, 0,3 ms de los 1200 o más de CPU que cuesta BERT. Con el intérprete el modelo se elige al ejecutar, que es lo que necesitan los productos. Lo que se pierde es entrenar el modelo importado, y para eso basta con que `Session` admita gradientes ([PENDIENTE.md](PENDIENTE.md)).
 
-**Precisión en Vulkan y OpenCL.** Estos modelos destaparon tres fallos de los sombreadores: `powf` daba NaN con bases negativas (GPT-2 entero salía NaN), `log` perdía cifras cerca de 1 y la división no redondeaba al más cercano, lo que movía los empates al cuantizar. OpenCL tenía el último. `tests/behavior.rs` los comprueba en todos los dispositivos.
+**Precisión en Vulkan y OpenCL.** Estos modelos destaparon tres fallos de los sombreadores: `powf` daba NaN con bases negativas (GPT-2 entero salía NaN), `log` perdía cifras cerca de 1 y la división no redondeaba al más cercano, lo que movía los empates al cuantizar. OpenCL tenía el último. La corrección de la división en WGSL va en un `fma`: escrita como `q + r / y`, Mesa la reescribe como `(x + r) / y` y se pierde. `tests/behavior.rs` los comprueba en todos los dispositivos; en WebGL 2 la división aún no pasa.
 
 ### Google Coral (Edge TPU)
 

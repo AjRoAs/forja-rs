@@ -51,9 +51,11 @@ fn elementary_functions_are_as_exact_as_on_the_cpu() {
         // A quantization by 0.05: the quotient of 0.125 and 0.05 is a tie that must stay one.
         let v: Vec<f32> = (0..4096).map(|i| (i as f32 - 2048.0) * 0.0125).collect();
         let x = Tensor::from_vec(v.clone(), &[v.len()], &dev);
-        for s in [0.05f32, 0.1, 0.003_921_569, 3.0] {
+        for s in [0.05f32, 0.1, 0.003_921_569, 3.0, -3.0, 7.0, 255.0] {
             let y = (&x / &Tensor::full(s, &[], &dev)).to_vec();
-            let wrong = y.iter().zip(&v).filter(|&(&y, &x)| y != x / s).count();
+            // Bits, so that the sign of a zero counts.
+            let pairs = y.iter().zip(&v);
+            let wrong = pairs.filter(|&(&y, &x)| y.to_bits() != (x / s).to_bits()).count();
             // An NPU divides on the CPU; nothing here rounds to 16 bits.
             assert_eq!(wrong, 0, "quotients by {s} on {name}");
         }

@@ -77,6 +77,8 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - Hailo: solo se detecta. Su compilador es cerrado y pide registro.
 10. **Navegador, lo que falta:**
    - WebGL 2 solo se ha probado en Linux: faltan Android, Safari y Windows, y Firefox con una GPU real.
+   - La división en WebGL 2 no redondea como la de la CPU (`tests/behavior.rs` falla en la Radeon): mueve empates al cuantizar (tarjeta t_fe4b76a9).
+   - La división en Vulkan da 0 con divisores mayores de 8,5e37, porque el hardware calcula `1 / y` y ese inverso es subnormal. Tampoco conserva los subnormales.
    - `optim::Lbfgs`, `optim::LossScaler` y `Tensor::categorical` leen valores y no tienen versión `_async`: en WebGPU hacen `panic!`. Los dos primeros deciden el paso siguiente con lo que leen.
    - Ordenar `F64`, `I64` y `U64` en la GPU: hoy pasan por la CPU, y en WebGPU hacen `panic!`. Harían falta dos pasadas de `argsort`, una por palabra.
    - WebGL sigue ordenando y agrupando en la CPU. Ordenar por mezclas solo lee, así que cabría en un fragment shader; escribir en posiciones arbitrarias, no.
