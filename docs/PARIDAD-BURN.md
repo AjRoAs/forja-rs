@@ -9,35 +9,35 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | Sección | Falta | A medias | Equivalente | Igual | No aplica | Total |
 |---|---|---|---|---|---|---|
 | [burn](#burn) | 0 | 0 | 0 | 0 | 1 | 1 |
-| [burn-tensor](#burn-tensor) | 5 | 2 | 111 | 15 | 43 | 176 |
-| [burn-std](#burn-std) | 5 | 0 | 45 | 1 | 46 | 97 |
-| [burn-core](#burn-core) | 23 | 0 | 32 | 3 | 14 | 72 |
+| [burn-tensor](#burn-tensor) | 3 | 2 | 113 | 15 | 43 | 176 |
+| [burn-std](#burn-std) | 0 | 0 | 50 | 1 | 46 | 97 |
+| [burn-core](#burn-core) | 0 | 0 | 55 | 3 | 14 | 72 |
 | [burn-nn](#burn-nn) | 0 | 0 | 194 | 10 | 3 | 207 |
-| [burn-optim](#burn-optim) | 3 | 4 | 84 | 0 | 21 | 112 |
-| [burn-train](#burn-train) | 2 | 0 | 191 | 20 | 19 | 232 |
+| [burn-optim](#burn-optim) | 0 | 4 | 87 | 0 | 21 | 112 |
+| [burn-train](#burn-train) | 0 | 0 | 193 | 20 | 19 | 232 |
 | [burn-dataset](#burn-dataset) | 0 | 0 | 48 | 5 | 0 | 53 |
 | [burn-store](#burn-store) | 0 | 0 | 28 | 0 | 10 | 38 |
 | [burn-vision](#burn-vision) | 0 | 0 | 29 | 0 | 8 | 37 |
 | [burn-signal](#burn-signal) | 0 | 0 | 6 | 4 | 2 | 12 |
 | [burn-linalg](#burn-linalg) | 0 | 0 | 19 | 9 | 1 | 29 |
 | [burn-rl](#burn-rl) | 0 | 0 | 5 | 12 | 0 | 17 |
-| [burn-shard](#burn-shard) | 16 | 0 | 0 | 0 | 0 | 16 |
+| [burn-shard](#burn-shard) | 0 | 5 | 11 | 0 | 0 | 16 |
 | [burn-remote](#burn-remote) | 31 | 0 | 0 | 0 | 11 | 42 |
 | [burn-router](#burn-router) | 4 | 3 | 0 | 0 | 38 | 45 |
 | [burn-fusion](#burn-fusion) | 0 | 0 | 28 | 0 | 16 | 44 |
 | [burn-capture](#burn-capture) | 0 | 0 | 11 | 0 | 0 | 11 |
 | [burn-ir](#burn-ir) | 0 | 0 | 15 | 0 | 131 | 146 |
-| [burn-instrument](#burn-instrument) | 9 | 0 | 27 | 0 | 0 | 36 |
+| [burn-instrument](#burn-instrument) | 0 | 9 | 27 | 0 | 0 | 36 |
 | [burn-pack](#burn-pack) | 0 | 0 | 8 | 0 | 14 | 22 |
 | [pytorch-reader](#pytorch-reader) | 0 | 0 | 8 | 2 | 9 | 19 |
 | [burn-dispatch](#burn-dispatch) | 0 | 0 | 0 | 0 | 28 | 28 |
 | [burn-autodiff](#burn-autodiff) | 0 | 0 | 9 | 0 | 21 | 30 |
 | [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
-| [burn-backend](#burn-backend) | 10 | 0 | 33 | 0 | 98 | 141 |
-| [feature](#feature) | 4 | 0 | 34 | 2 | 8 | 48 |
+| [burn-backend](#burn-backend) | 0 | 0 | 43 | 0 | 98 | 141 |
+| [feature](#feature) | 3 | 0 | 35 | 2 | 8 | 48 |
 | [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
-| **Elementos** | 112 | 9 | 965 | 270 | 570 | 1926 |
-| **Con métodos, campos y variantes** | 558 | 82 | 4880 | 523 | 2528 | 8571 |
+| **Elementos** | 41 | 23 | 1022 | 270 | 570 | 1926 |
+| **Con métodos, campos y variantes** | 217 | 131 | 5171 | 524 | 2528 | 8571 |
 
 - **Igual:** forja-rs lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja-rs hace lo mismo con otro nombre.
@@ -53,7 +53,7 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 |---|---|---|---|---|
 | `t_1a6dd5e5` | Estado del optimizador cuantizado y un tipo por estadística | 1 | 4 | 0 |
 | `t_b9bfa84e` | Repetir un tramo sin volver a encolar cada operación | 2 | 5 | 0 |
-| `t_bac63bb1` | Varias GPU, colectivas y modelo repartido | 14 | 71 | 20 |
+| `t_c3bc3d7f` | Varias GPU: tiempos por miembro y reglas de reparto que faltan | 2 | 14 | 0 |
 | `t_4edf298c` | Ejecución remota y enrutado | 5 | 41 | 1 |
 
 Los de una tarjeta: `python scripts/burn_parity.py --card ID`.
@@ -78,12 +78,8 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `Tensor::{all_gather, all_reduce, all_to_all, broadcast, from_shards, into_shards, is_distributed, reduce_scatter, set_distributed, shard_dims, sharding}` | `parallel::DataParallel` promedia gradientes por la CPU y no reparte tensores | `t_bac63bb1` |
 | falta | `Device::remote_options` | dispositivos de otra máquina | `t_4edf298c` |
-| falta | `Device::{shard_members, shard_options}` | un dispositivo hecho de varios | `t_bac63bb1` |
 | falta | `RemoteHost`, `RemoteOptions`, `RemoteServer` | cliente y servidor | `t_4edf298c` |
-| falta | `ShardOptions`, `DistributedContext` | tensores repartidos | `t_bac63bb1` |
-| a medias | `Tensor::to_device` | `Tensor::to_device` copia el valor; falta que el gradiente cruce de un dispositivo a otro, necesario para repartir un modelo | `t_bac63bb1` |
 | a medias | `Graph`, `capture` | `Graph::capture` graba y `Session` repite; falta lanzar el tramo de una vez, como los grafos de CUDA | `t_b9bfa84e` |
 | equivalente | `transaction::Transaction` | `Tensor::read_all` y `Tensor::read_all_async`: varios tensores con una sola espera |  |
 | equivalente | `Tensor::{add_scalar, deg2rad, div_scalar, mul_scalar, rad2deg, sub_scalar}` | los operadores `+ - * /` con un `f32` |  |
@@ -141,6 +137,9 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 | equivalente | `Tensor::{select_assign, select_dim, slice_assign, slice_fill}` | `Tensor::index_put`, con índices del host, `Tensor::slice_assign`, `Tensor::slice_fill` y `Tensor::index_axis` |  |
 | equivalente | `Tensor::{chunk, iter_dim, roll, roll_dim, split, split_with_sizes, stack, sum_dims_squeeze}` | `Tensor::split`, `Tensor::split_sizes`, `Tensor::chunk`, `Tensor::iter_axis`, `Tensor::stack` y `Tensor::roll`; sum_dims_squeeze es `Tensor::sum_axes` y `Tensor::squeeze` |  |
 | equivalente | `Tensor::categorical` | `Tensor::categorical`, que sortea en el host |  |
+| equivalente | `Tensor::{all_gather, all_reduce, all_to_all, broadcast, reduce_scatter}` | `collective::all_gather`, `collective::all_reduce`, `collective::all_to_all`, `collective::broadcast` y `collective::reduce_scatter`, con gradientes; entre procesos, los métodos de `process::Group` |  |
+| equivalente | `Tensor::{from_shards, into_shards, shard_dims, sharding}` | `Tensor::from_shards`, `Tensor::shards`, `Tensor::shard`, `Param::shard` y `Tensor::sharding` |  |
+| equivalente | `Tensor::{is_distributed, set_distributed}` | no se marca cada tensor: `Group::reduce` y `DataParallel::reduce` suman los gradientes al terminar `backward` |  |
 | equivalente | `einsum`, `EinsumOperand` | `Tensor::einsum` |  |
 | equivalente | `Gradients` | `Grads` |  |
 | equivalente | `read_sync`, `try_read_sync` | `Tensor::to_vec` |  |
@@ -184,6 +183,7 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 | equivalente | `Device::measure_telemetry` | `Device::telemetry` |  |
 | equivalente | `Device::{open_profile_window, profile, profile_with}` | `profile::Profile::run` |  |
 | equivalente | `Device::seed` | `Rng::new`: el generador es un valor, no un estado del dispositivo |  |
+| equivalente | `Device::{shard_members, shard_options}` | `Device::members`; se abre con `Device::sharded` |  |
 | equivalente | `Device::wgpu_options` | `backend::gpu::Gpu::from_wgpu` con `backend::gpu::Options` |  |
 | equivalente | `DeviceFilter`, `DeviceIndex`, `DeviceKind`, `DeviceType`, `Devices` | `DeviceKind`, `DeviceInfo` y el identificador de texto |  |
 | equivalente | `AdapterLuid`, `DeviceIdentity`, `PciAddress`, `PciVendor`, `PhysicalDevice`, `PhysicalGpu` | `Physical` y el campo `pci` de `DeviceInfo` |  |
@@ -191,9 +191,11 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 | equivalente | `WgpuInitError`, `WgpuSetup`, `wgpu` | `backend::gpu::Gpu::from_wgpu` calcula en un dispositivo de wgpu que ya abrió el programa, y `Tensor::wgpu_buffer` da el buffer de un tensor sin copiarlo |  |
 | equivalente | `BuildStamp`, `ComputeEnvironment`, `EnvironmentBundle`, `EnvironmentSummary`, `PruneOptions`, `PruneTally`, `Pruned`, `RecordPruning`, `BundleDescription`, `ReadBundle` | `backend::cache`: un directorio con un archivo por programa y dispositivo, que se copia a otra máquina tal cual, y `backend::cache::prune` |  |
 | equivalente | `ProfileDuration`, `ProfileTicks`, `TimingMethod`, `ProfileWindow` | `profile::Profile` y `profile::Report`, siempre con el reloj del dispositivo |  |
+| equivalente | `ShardOptions`, `DistributedContext` | `Device::sharded` recibe la lista de dispositivos, `Device::refuse_gathers` prohíbe reunir, y `DataParallel` lleva la suma de gradientes |  |
 | igual | `Tensor` | `Tensor` |  |
 | igual | `Tensor::{abs, backward, cat, ceil, clamp, cos, cumprod, cumsum, detach, device, dtype, einsum, erf, exp, expand, expm1, flip, floor, full, len, log1p, matmul, mean, narrow, one_hot, ones, permute, rank, recip, repeat, reshape, round, shape, sign, sin, sqrt, square, sum, tanh, tril, triu, trunc, zeros}` | mismo nombre |  |
 | igual | `Tensor::{add, div, mul, neg, sub}` | los operadores `+ - * /` |  |
+| igual | `Tensor::to_device` | mismo nombre |  |
 | igual | `Tensor::{acos, acosh, asin, asinh, atan, atan2, atanh, cosh, hypot, sinh, tan}` | `Tensor::atan2`, `Tensor::hypot` y las demás, con el mismo nombre |  |
 | igual | `Tensor::{cross, dot}` | mismo nombre |  |
 | igual | `bf16`, `f16` | tipos del crate `half`; en un tensor, `DType::F16` y `DType::BF16` |  |
@@ -228,7 +230,6 @@ Tipos básicos que Burn reexporta.
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `DistributedConfig`, `ReduceOperation`, `ReshardingTally`, `Sharding`, `Shards` | tensores repartidos | `t_bac63bb1` |
 | equivalente | `DType::{F64, I64, U64}` | `DType::F64`, `DType::I64` y `DType::U64`; las operaciones calculan en ellos en CPU y NPU, y en 32 bits en GPU: ver `Device::computes` |  |
 | equivalente | `TensorData` | vectores de 32 o 64 bits, o bytes, con `Tensor::from_vec`, `Tensor::from_f64`, `Tensor::to_vec`, `Tensor::to_vec_f64`, `Tensor::from_bytes` |  |
 | equivalente | `Tolerance`, `TensorData::{assert_approx_eq, assert_eq, assert_within_range, assert_within_range_inclusive, check_approx_eq, check_eq}` | `Tolerance`, `Tensor::check_close`, `Tensor::assert_close` y `Tensor::assert_within` |  |
@@ -249,6 +250,7 @@ Tipos básicos que Burn reexporta.
 | equivalente | `PadMode` | `PadMode`, que además tiene `Circular` |  |
 | equivalente | `s`, `SliceOps`, `Slice`, `SliceArg`, `SliceIter` | `Slice` y `s!` |  |
 | equivalente | `IntRange`, `IntRangeArg`, `IntRangeError` | `Tensor::arange` recibe inicio, fin y paso |  |
+| equivalente | `DistributedConfig`, `ReduceOperation`, `ReshardingTally`, `Sharding`, `Shards` | `Sharding` (`Whole`, `Split`, `Shared` y `Sum`), `collective::Combine`, `Tensor::from_shards` y `Device::exchanged` |  |
 | equivalente | `BlockLayout`, `Calibration`, `QParamTensor`, `QParams`, `BlockExtent`, `BlockScale`, `BlockSize`, `QuantScheme`, `QuantStore`, `QuantValue`, `ScaleDtype` | `QuantScheme` con `Granularity` (tensor, eje o bloques de cualquier forma), tipo de los códigos y de la escala, y `Calibration`. Un nivel de escalas; los dos de NVFP4 están en `BlockFormat` |  |
 | igual | `DType` | `DType`, con más tipos |  |
 | no aplica | `DType::{Flex32, QFloat, finfo, is_int, is_uint, name}` | `Flex32` es de CubeCL; los cuantizados son tipos normales en forja-rs y el resto son consultas sobre el `enum` |  |
@@ -269,7 +271,6 @@ Módulos, parámetros, registros y carga de datos.
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `HiddenSignal`, `InputSignal`, `LayerParallelism`, `LayerSequence`, `OutputSignal`, `DistributedLayer`, `DistributedLayeredModel`, `HeldStage`, `StagedLayers`, `InputPart`, `MiddlePart`, `OutputPart`, `PipelineParts`, `InferencePipeline`, `DeviceMemory`, `LayerMemory`, `LayerPlacement`, `LayerStage`, `OutputMemory`, `PipelineSchedule`, `PipelineShape`, `StagePass`, `AutodiffSignal` | modelo repartido por capas entre dispositivos | `t_bac63bb1` |
 | equivalente | `Module` | `nn::Module`: se implementa a mano con `forward` y `params`, sin `derive` |  |
 | equivalente | `Module::{map, visit}` | `Module::params` y `Param::set` |  |
 | equivalente | `Module::{into_record, load_file, load_record, save_file, try_load_file, try_load_record}` | `io::save_params`, `io::load_params` |  |
@@ -306,6 +307,7 @@ Módulos, parámetros, registros y carga de datos.
 | equivalente | `Progress::{aggregate, items_processed, new, resolve_total, total, unit}` | `Progress` con `items` y `total`, que aquí se sabe de antemano |  |
 | equivalente | `DataLoaderIterator` | `Batches`, con `Batches::progress` |  |
 | equivalente | `BatchStrategy`, `FixBatchStrategy` | `DataLoaderBuilder::strategy`, que corta los índices de la época en lotes; lo fijo es `batch_size` y `drop_last` |  |
+| equivalente | `HiddenSignal`, `InputSignal`, `LayerParallelism`, `LayerSequence`, `OutputSignal`, `DistributedLayer`, `DistributedLayeredModel`, `HeldStage`, `StagedLayers`, `InputPart`, `MiddlePart`, `OutputPart`, `PipelineParts`, `InferencePipeline`, `DeviceMemory`, `LayerMemory`, `LayerPlacement`, `LayerStage`, `OutputMemory`, `PipelineSchedule`, `PipelineShape`, `StagePass`, `AutodiffSignal` | `parallel::Pipeline`, con una función por parte en lugar de un trait por tipo de capa: `Pipeline::run` para inferencia y `Pipeline::backward` para entrenar. `placement::Placement` y `placement::Blocks` colocan los bloques según la memoria, y `parallel::Order` y `parallel::Pass` dan el orden. Sin tubería basta `Tensor::to_device` entre capas |  |
 | igual | `Progress`, `Batcher`, `DataLoaderBuilder` | mismo nombre |  |
 | no aplica | `Module::materialize` | los parámetros de forja-rs se crean al construir la capa, no al usarlos |  |
 | no aplica | `Param::{init_mapper, is_initialized, lazy_device, lazy_dtype, lazy_shape, uninitialized}` | inicialización diferida: en forja-rs los parámetros existen desde el principio |  |
@@ -399,9 +401,6 @@ forja-rs tiene los once optimizadores de Burn, grupos de parámetros, precisión
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `GradientsParams::to_device`, `Optimizer::to_device` | mover gradientes y estado del optimizador a otro dispositivo | `t_bac63bb1` |
-| falta | `MultiGradientsParams`, `GradAdaptor`, `ModuleOptimizer::step_multi` | dar el paso con gradientes repartidos en varios dispositivos | `t_bac63bb1` |
-| falta | `TrainingPipeline` | entrenar un modelo repartido por capas | `t_bac63bb1` |
 | a medias | `AccumulatorStorage`, `AdamMomentStorage`, `StatisticCodec`, `OptimizerStateStorage` | `state_dtype` guarda las estadísticas en un tipo flotante, el mismo para todas; falta guardarlas cuantizadas y elegir un tipo por estadística | `t_1a6dd5e5` |
 | equivalente | `GradientClipping`, `GradientClippingConfig` | `optim::clip_grad_norm`, `optim::clip_grad_norm_each`, `optim::clip_grad_value` |  |
 | equivalente | `GradientClipping::Norm`, `GradientClippingConfig::Norm` | `optim::clip_grad_norm_each` |  |
@@ -428,6 +427,9 @@ forja-rs tiene los once optimizadores de Burn, grupos de parámetros, precisión
 | equivalente | `OptimizerGroupSettings`, `ModuleOptimizer`, `OptimizerRecord` | `Groups`, con `Optimizer::state`, `Optimizer::load_state` e `io::save_checkpoint`; cada grupo recorta lo suyo con `optim::clip_grad_norm` sobre sus parámetros |  |
 | equivalente | `OptimizerPrecision`, `OptimizerManagedState`, `DirectWeights`, `FullMasterWeights`, `WeightStorage`, `ModuleOptimizer::with_precision` | `master_weights` y `state_dtype` de cada optimizador; sin ellos el paso se redondea al tipo del parámetro |  |
 | equivalente | `GradientsAccumulator`, `GradientsParams` | `Grads`, con `Grads::add` y `Grads::scale` para acumular |  |
+| equivalente | `GradientsParams::to_device`, `Optimizer::to_device` | `Grads::to_device`; el estado del optimizador sigue a su parámetro en el paso siguiente |  |
+| equivalente | `MultiGradientsParams`, `GradAdaptor`, `ModuleOptimizer::step_multi` | `Optimizer::step` acepta en un mismo `Grads` gradientes de varios dispositivos, y cada parámetro da el paso en el suyo |  |
+| equivalente | `TrainingPipeline` | `Pipeline::backward` |  |
 | no aplica | `LearningRate`, `LrDecayState` | alias de tipos |  |
 | no aplica | `LrSchedulerClone`, `LrSchedulerRecord`, `CosineAnnealingLrSchedulerState`, `ExponentialLrSchedulerState`, `LinearLrSchedulerState`, `NoamLrSchedulerState`, `StepLrSchedulerState` | un planificador sin estado no tiene nada que guardar |  |
 | no aplica | `optim::RecordState`, `optim::StateMappable`, `MappableOptimizer`, `DynOptimizer`, `DynState`, `mappable::StateMappable`, `OptimizerStateMapper`, `state::RecordState`, `StateSink`, `StateSource`, `join_index`, `join_path` | cómo guarda Burn el estado de un optimizador; en forja-rs es `Optimizer::state` |  |
@@ -438,7 +440,6 @@ En el crate `crates/forja-train`, que es opcional: el bucle a mano de `examples/
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `ModuleSharder`, `MultiDeviceOptim`, `Learner::grad_sharded`, `ExecutionStrategy::{DistributedDataParallel, ddp}` | varios procesos, y optimizador repartido | `t_bac63bb1` |
 | equivalente | `format_float` | `format_float`, que además escribe 0 sin exponente y pasa a notación científica desde 10 millones |  |
 | equivalente | `SupervisedTraining` | `Training`; `Learner` da un paso y `Training` el entrenamiento entero |  |
 | equivalente | `SupervisedTraining::gradient_checkpointing` | `Tensor::checkpoint`, en las capas que elija el modelo |  |
@@ -478,6 +479,7 @@ En el crate `crates/forja-train`, que es opcional: el bucle a mano de `examples/
 | equivalente | `CliMetricsRenderer`, `default_renderer` | `Plain`, la salida sin terminal; con la feature `tui` y un terminal se usa el panel |  |
 | equivalente | `TuiMetricsRendererWrapper` | `Tui` |  |
 | equivalente | `ItemLazy` | `Metric::measure` deja los valores en el dispositivo y muchos lotes se leen juntos |  |
+| equivalente | `ModuleSharder`, `MultiDeviceOptim`, `Learner::grad_sharded`, `ExecutionStrategy::{DistributedDataParallel, ddp}` | `Learner::processes` entrena entre procesos, `DataParallel::spread` reparte los parámetros del optimizador, y con `Param::shard` los gradientes y el estado salen ya repartidos |  |
 | equivalente | `AccuracyMetric` | `Accuracy`, de forja-train |  |
 | equivalente | `TopKAccuracyInput`, `TopKAccuracyMetric` | `TopKAccuracy`, del crate forja-metrics, con `ClassInput`; cada métrica de ese crate es una `Metric` de forja-train |  |
 | equivalente | `FBetaScoreMetric`, `HammingScore`, `HammingScoreInput`, `PrecisionMetric`, `RecallMetric` | `ClassScore`; la decisión es `Decision` y las entradas `ClassInput` |  |
@@ -639,7 +641,8 @@ Experimental también en Burn.
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `ShardBackend`, `CollectiveMember`, `CollectiveOpHandler`, `CollectiveOpRegistry`, `CustomOpPlan`, `CustomOpRule`, `ShardCustomOps`, `MemberDevice`, `ShardError`, `ShardedComputeDevice`, `SplitGathers`, `ConvPass`, `Linearity`, `OpKind`, `ReducedDims`, `ReductionKind` | tensores repartidos entre dispositivos | `t_bac63bb1` |
+| a medias | `CollectiveOpHandler`, `CollectiveOpRegistry`, `CustomOpPlan`, `CustomOpRule`, `ShardCustomOps` | los kernels propios corren en `Device::sharded` reuniendo antes sus entradas; falta poder dar una regla de reparto para ellos | `t_c3bc3d7f` |
+| equivalente | `ShardBackend`, `CollectiveMember`, `MemberDevice`, `ShardError`, `ShardedComputeDevice`, `SplitGathers`, `ConvPass`, `Linearity`, `OpKind`, `ReducedDims`, `ReductionKind` | `Device::sharded`: un dispositivo hecho de varios. Las reglas están en su backend, una por operación, y no dependen de un registro |  |
 
 ## burn-remote
 
@@ -687,7 +690,7 @@ Representación intermedia de las operaciones de Burn.
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `CollectiveMemberTime`, `CollectiveOrigin`, `CollectivePath`, `CollectiveTime`, `MemberSchedule`, `MemberTime`, `PerMember`, `Unplaced`, `bounds_at_lead` | repartir el tiempo entre varias GPU | `t_bac63bb1` |
+| a medias | `CollectiveMemberTime`, `CollectiveOrigin`, `CollectivePath`, `CollectiveTime`, `MemberSchedule`, `MemberTime`, `PerMember`, `Unplaced`, `bounds_at_lead` | `Device::exchanged` cuenta los intercambios de cada operación y sus bytes; falta el tiempo de cada miembro | `t_c3bc3d7f` |
 | equivalente | `Bounds`, `Breakdown`, `Component`, `Kernel`, `Variant`, `ComponentPath`, `BoundsScope`, `ComponentObservation`, `ComponentObserver`, `Declaration`, `Observing`, `Tag`, `bounds_scope`, `observing` | `profile::Profile` y `profile::Report`: tiempo de cada capa y kernel, hacia delante y hacia atrás, y qué parte del límite del dispositivo alcanza |  |
 | equivalente | `MEASUREMENT_FILE_VERSION`, `Measurement`, `MeasurementFileError` | `profile::Report::save`, `profile::Report::load` y `profile::Report::compare` |  |
 | equivalente | `ComputePeak`, `PeakFinding`, `Peaks` | `profile::Peaks` |  |
@@ -741,7 +744,7 @@ El contrato que cumple cada backend de Burn. El de forja-rs es el trait `Backend
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `DistributedParamId`, `DistributedParams`, `close_distributed_sync_server`, `get_distributed_sync_client`, `start_distributed_sync_server`, `DistributedOps`, `GradientCallback`, `CollectiveOps`, `DimSplit`, `EmulatedCollectives` | operaciones colectivas | `t_bac63bb1` |
+| equivalente | `DistributedParamId`, `DistributedParams`, `close_distributed_sync_server`, `get_distributed_sync_client`, `start_distributed_sync_server`, `DistributedOps`, `GradientCallback`, `CollectiveOps`, `DimSplit`, `EmulatedCollectives` | el módulo `collective` elige entre NCCL o RCCL, la copia de tarjeta a tarjeta y pasar por el host; no hay servidor de gradientes: `DataParallel::reduce` y `Group::reduce` los suman tras `backward` |  |
 | equivalente | `EnvironmentId`, `EnvironmentOrigin`, `SaveOptions`, `SavedContent`, `EnvironmentError` | `backend::cache` |  |
 | equivalente | `ProfileOptions`, `ProfileToken`, `profile_system_time`, `profile_with_tokens` | `profile::Clock` y `profile::Span` |  |
 | equivalente | `DeviceTelemetry` | `Telemetry` |  |
@@ -760,7 +763,6 @@ Las features de `burn/Cargo.toml`. En forja-rs: `std`, `gpu`, `webgl`, `native` 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `remote`, `remote-server`, `remote-websocket` | ejecución remota | `t_4edf298c` |
-| falta | `shard` | tensores repartidos | `t_bac63bb1` |
 | equivalente | `std` | feature `std`: sin ella compila en `no_std` ([EMBEBIDOS.md](EMBEBIDOS.md)), probado en QEMU. No en Cortex-M0, que Burn sí admite |  |
 | equivalente | `instrument`, `persistence` | `profile::Profile` y `backend::cache`, siempre compilados: apagados no cuestan nada medible |  |
 | equivalente | `audio`, `dataset`, `network`, `sqlite` | features `network`, `datasets`, `audio` y `sqlite` de forja-data |  |
@@ -782,6 +784,7 @@ Las features de `burn/Cargo.toml`. En forja-rs: `std`, `gpu`, `webgl`, `native` 
 | equivalente | `metal`, `wgpu-msl` | feature `gpu`, por wgpu; sin probar en un Mac |  |
 | equivalente | `cpu`, `flex` | `cpu`, siempre incluido |  |
 | equivalente | `extension` | `custom::CustomOp` y `Tensor::launch` |  |
+| equivalente | `shard` | `Device::sharded` se compila siempre |  |
 | igual | `apple-amx` | la feature del mismo nombre; solo se ha comprobado que compila |  |
 | igual | `external` | `Device::external`, sin feature |  |
 | no aplica | `default`, `doc` | composición de otras features |  |

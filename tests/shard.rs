@@ -124,6 +124,8 @@ fn operations() -> Vec<(&'static str, Vec<Vec<usize>>, Operation)> {
         op("product", &[&[4, 6]], |x| x[0].prod_axis(1)),
         op("variance", &[&[4, 6, 8]], |x| x[0].var(1, 1)),
         op("cumsum", &[&[4, 6]], |x| x[0].cumsum(1, false, false)),
+        op("argmax", &[&[4, 6, 8]], |x| x[0].argmax_axis(1)),
+        op("argmin of the last", &[&[4, 6, 8]], |x| x[0].argmin_axis(2)),
         op("softmax", &[&[4, 6, 8]], |x| x[0].softmax(-1)),
         op("softmax middle", &[&[4, 6, 8]], |x| x[0].log_softmax(1)),
         op("normalize", &[&[4, 6, 8]], |x| x[0].normalize(&[-1], 1e-5)),

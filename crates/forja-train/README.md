@@ -60,7 +60,18 @@ cargo run --release -p forja-train --example overhead -- cuda:0
 | `Observer` | Quién sigue el entrenamiento: `FileLogger`, `MemoryLogger`, `Plain` (líneas), `Tui` (panel) |
 | `Interrupter` | Parar desde fuera: otro hilo, Ctrl-C o la tecla `q` del panel |
 
-**Varios dispositivos:** `Learner::new` acepta un `parallel::DataParallel`, y `Learner::shares(&[3, 1])` da tres cuartos de cada lote al primero.
+**Varios dispositivos:** `Learner::new` acepta un `parallel::DataParallel`, y `Learner::shares(&[3, 1])` da tres cuartos de cada lote al primero. Con `DataParallel::spread`, el optimizador también se reparte.
+
+**Varios procesos:** cada uno con su copia del modelo y su parte de los datos. Las métricas son las de todos, y el proceso 0 escribe los archivos, en una carpeta que todos puedan leer:
+
+```rust
+let Some(group) = forja::process::launch(2)? else { return Ok(()) };
+let device = Device::open(&format!("cuda:{}", group.rank()))?;
+let mut learner = Learner::new(modelo(&device), optimizer).processes(group)?;
+training.run(&mut learner)?;
+```
+
+Reanudado con los mismos procesos da los mismos pesos, bit a bit. Con dropout, construye el modelo con otra semilla en cada proceso, o todos apagan las mismas neuronas. `Evaluator` corre en un solo proceso.
 
 ## Features
 

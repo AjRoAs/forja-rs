@@ -23,7 +23,7 @@
 @senal t_c463a62b Álgebra lineal, señal y visión
 @cuant t_d980e06e Cuantización de activaciones y calibración
 @repetir t_b9bfa84e Repetir un tramo sin volver a encolar cada operación
-@gpus t_bac63bb1 Varias GPU, colectivas y modelo repartido
+@gpus t_c3bc3d7f Varias GPU: tiempos por miembro y reglas de reparto que faltan
 @remoto t_4edf298c Ejecución remota y enrutado
 @dispositivo t_88cfe822 Control del dispositivo, errores y perfilado
 @nostd t_ab765b00 no_std y dispositivos embebidos
@@ -79,7 +79,7 @@ equiv: Tensor::{inner,without_autodiff} | `Tensor::detach`
 equiv: Tensor::{is_autodiff,is_require_grad,is_tracked} | `Tensor::is_tracked` y `Tensor::is_leaf`
 equiv: Tensor::{grad,grad_remove,grad_replace} | `Grads::get`, `Grads::remove`, `Grads::insert`
 equiv: Tensor::{gradient_checkpointing_strategy,with_gradient_checkpointing_strategy} | `Tensor::checkpoint`: se elige el tramo a mano, no por operación
-medias gpus: Tensor::{to_device} | `Tensor::to_device` copia el valor; falta que el gradiente cruce de un dispositivo a otro, necesario para repartir un modelo
+igual: Tensor::{to_device}
 equiv: Tensor::{pad} | `Tensor::pad_mode`, `Tensor::pad` y `Tensor::pad_value`
 equiv: Tensor::{slice,slice_dim} | `Tensor::slice` con `s!`; en un solo eje, `Tensor::narrow`
 equiv: Tensor::{take} | `Tensor::take_axis`
@@ -98,8 +98,9 @@ equiv: Tensor::{select_assign,slice_assign,slice_fill,select_dim} | `Tensor::ind
 equiv: Tensor::{split,split_with_sizes,chunk,iter_dim,stack,sum_dims_squeeze,roll,roll_dim} | `Tensor::split`, `Tensor::split_sizes`, `Tensor::chunk`, `Tensor::iter_axis`, `Tensor::stack` y `Tensor::roll`; sum_dims_squeeze es `Tensor::sum_axes` y `Tensor::squeeze`
 equiv: Tensor::{categorical} | `Tensor::categorical`, que sortea en el host
 igual: Tensor::{dot,cross}
-falta gpus: Tensor::{all_gather,all_reduce,all_to_all,broadcast,reduce_scatter,from_shards,into_shards,is_distributed,set_distributed,shard_dims,sharding} |
-    `parallel::DataParallel` promedia gradientes por la CPU y no reparte tensores
+equiv: Tensor::{all_gather,all_reduce,all_to_all,broadcast,reduce_scatter} | `collective::all_gather`, `collective::all_reduce`, `collective::all_to_all`, `collective::broadcast` y `collective::reduce_scatter`, con gradientes; entre procesos, los métodos de `process::Group`
+equiv: Tensor::{from_shards,into_shards,shard_dims,sharding} | `Tensor::from_shards`, `Tensor::shards`, `Tensor::shard`, `Param::shard` y `Tensor::sharding`
+equiv: Tensor::{is_distributed,set_distributed} | no se marca cada tensor: `Group::reduce` y `DataParallel::reduce` suman los gradientes al terminar `backward`
 no: Tensor::{capture_id} | número interno de un tensor en la captura. En forja-rs las salidas son lo que devuelve la función que se captura
 no: Tensor::{can_mut,inplace,extract} | los tensores de forja-rs son inmutables y se toman por referencia, así que no hay que sacar el valor para operar
 no: Tensor::{new,from_bridge,into_bridge,from_dispatch,into_dispatch,from_primitive,try_into_primitive} | paso a los tensores internos del backend; un kernel propio usa `Tensor::launch`
@@ -170,7 +171,7 @@ equiv: Device::{seed} | `Rng::new`: el generador es un valor, no un estado del d
 igual: Device::{external} | `Device::external`
 no: Device::{as_dispatch} | paso a la pieza interna de Burn
 falta remoto: Device::{remote_options} | dispositivos de otra máquina
-falta gpus: Device::{shard_members,shard_options} | un dispositivo hecho de varios
+equiv: Device::{shard_members,shard_options} | `Device::members`; se abre con `Device::sharded`
 equiv: Device::{wgpu_options} | `backend::gpu::Gpu::from_wgpu` con `backend::gpu::Options`
 equiv: DeviceIndex DeviceKind DeviceType DeviceFilter Devices | `DeviceKind`, `DeviceInfo` y el identificador de texto
 equiv: PhysicalGpu PhysicalDevice PciAddress PciVendor AdapterLuid DeviceIdentity | `Physical` y el campo `pci` de `DeviceInfo`
@@ -182,7 +183,7 @@ no: Tune* | guardar en disco las variantes elegidas midiendo, ver `autotune`
 equiv: ProfileWindow ProfileDuration ProfileTicks TimingMethod | `profile::Profile` y `profile::Report`, siempre con el reloj del dispositivo
 no: ExecutionModeGuard ExecutionStatisticsReader | compilar sin ejecutar, ver `Device::mode`
 falta remoto: RemoteHost RemoteOptions RemoteServer | cliente y servidor
-falta gpus: ShardOptions DistributedContext | tensores repartidos
+equiv: ShardOptions DistributedContext | `Device::sharded` recibe la lista de dispositivos, `Device::refuse_gathers` prohíbe reunir, y `DataParallel` lleva la suma de gradientes
 medias repetir: Graph capture | `Graph::capture` graba y `Session` repite; falta lanzar el tramo de una vez, como los grafos de CUDA
 
 [burn-std] Tipos básicos que Burn reexporta.
@@ -216,7 +217,7 @@ equiv: PadMode | `PadMode`, que además tiene `Circular`
 equiv: Slice SliceArg SliceOps SliceIter s | `Slice` y `s!`
 equiv: IntRange IntRangeArg IntRangeError | `Tensor::arange` recibe inicio, fin y paso
 no: shape SmallVec MetadataError calculate_matmul_output | formas de CubeCL; en forja-rs una forma es `&[usize]`
-falta gpus: DistributedConfig ReduceOperation Sharding Shards ReshardingTally | tensores repartidos
+equiv: DistributedConfig ReduceOperation Sharding Shards ReshardingTally | `Sharding` (`Whole`, `Split`, `Shared` y `Sum`), `collective::Combine`, `Tensor::from_shards` y `Device::exchanged`
 equiv: QuantScheme QuantValue QuantStore ScaleDtype Block* Calibration Q*Param* | `QuantScheme` con `Granularity` (tensor, eje o bloques de cualquier forma), tipo de los códigos y de la escala, y `Calibration`. Un nivel de escalas; los dos de NVFP4 están en `BlockFormat`
 no: QuantConfig QuantPropagation QuantAcc | dicen si el resultado de operar con un tensor cuantizado sale cuantizado. En forja-rs siempre sale en `F32`, como con el valor por defecto de Burn
 no: Quantized* DecodedScales QPARAM_ALIGN check_quantized_parts coarser_* inner_level level_shape params_shape quantizable quantized_data_len scale_size scale_to_dtype | disposición en memoria de los cuantizados de Burn; la de forja-rs es la de cada formato
@@ -265,7 +266,7 @@ equiv: Progress::{aggregate,resolve_total,unit,items_processed,total,new} | `Pro
 equiv: DataLoaderIterator | `Batches`, con `Batches::progress`
 equiv: BatchStrategy FixBatchStrategy | `DataLoaderBuilder::strategy`, que corta los índices de la época en lotes; lo fijo es `batch_size` y `drop_last`
 no: Message | mensajes internos entre los hilos de Burn
-falta gpus: Distributed* LayerParallelism LayerSequence LayerPlacement LayerMemory LayerStage StagedLayers HeldStage StagePass Pipeline* InferencePipeline InputPart MiddlePart OutputPart OutputMemory DeviceMemory *Signal | modelo repartido por capas entre dispositivos
+equiv: Distributed* LayerParallelism LayerSequence LayerPlacement LayerMemory LayerStage StagedLayers HeldStage StagePass Pipeline* InferencePipeline InputPart MiddlePart OutputPart OutputMemory DeviceMemory *Signal | `parallel::Pipeline`, con una función por parte en lugar de un trait por tipo de capa: `Pipeline::run` para inferencia y `Pipeline::backward` para entrenar. `placement::Placement` y `placement::Blocks` colocan los bloques según la memoria, y `parallel::Order` y `parallel::Pass` dan el orden. Sin tubería basta `Tensor::to_device` entre capas
 no: ExtensionType Wgpu Cuda cuda Devices empty serde | nombres que Burn reexporta para sus macros y extensiones
 
 [burn-nn] Las capas de forja-rs son `struct` con campos públicos; las opciones que en Burn van en `XConfig` son argumentos de `new` o campos.
@@ -377,9 +378,9 @@ equiv: ModuleOptimizer OptimizerRecord OptimizerGroupSettings | `Groups`, con `O
 equiv: ModuleOptimizer::{with_precision} OptimizerPrecision WeightStorage DirectWeights FullMasterWeights OptimizerManagedState | `master_weights` y `state_dtype` de cada optimizador; sin ellos el paso se redondea al tipo del parámetro
 medias estado: OptimizerStateStorage StatisticCodec AccumulatorStorage AdamMomentStorage | `state_dtype` guarda las estadísticas en un tipo flotante, el mismo para todas; falta guardarlas cuantizadas y elegir un tipo por estadística
 equiv: GradientsParams GradientsAccumulator | `Grads`, con `Grads::add` y `Grads::scale` para acumular
-falta gpus: GradientsParams::{to_device} Optimizer::{to_device} | mover gradientes y estado del optimizador a otro dispositivo
-falta gpus: ModuleOptimizer::{step_multi} MultiGradientsParams GradAdaptor | dar el paso con gradientes repartidos en varios dispositivos
-falta gpus: TrainingPipeline | entrenar un modelo repartido por capas
+equiv: GradientsParams::{to_device} Optimizer::{to_device} | `Grads::to_device`; el estado del optimizador sigue a su parámetro en el paso siguiente
+equiv: ModuleOptimizer::{step_multi} MultiGradientsParams GradAdaptor | `Optimizer::step` acepta en un mismo `Grads` gradientes de varios dispositivos, y cada parámetro da el paso en el suyo
+equiv: TrainingPipeline | `Pipeline::backward`
 no: DynOptimizer DynState MappableOptimizer OptimizerStateMapper *StateMappable *RecordState StateSink StateSource join_index join_path | cómo guarda Burn el estado de un optimizador; en forja-rs es `Optimizer::state`
 
 [burn-train] En el crate `crates/forja-train`, que es opcional: el bucle a mano de `examples/mnist` sigue valiendo.
@@ -428,7 +429,7 @@ no: AsyncProcessorTraining AsyncProcessorEvaluation EventProcessorTraining Event
 no: EvaluatorComponentTypes EvaluatorComponentTypesMarker TrainingComponents | tipos internos que atan los genéricos de Burn
 no: SupervisedLearningStrategy CustomLearningStrategy TrainingStrategy | cambiar el bucle por dentro; en forja-rs se escribe otro con `Learner::step` o con `Learner::backward` y `Learner::update`
 no: ApplicationLoggerInstaller | instala un registro global de `tracing`; forja-rs no usa ninguno
-falta gpus: ExecutionStrategy::{DistributedDataParallel,ddp} Learner::{grad_sharded} ModuleSharder MultiDeviceOptim | varios procesos, y optimizador repartido
+equiv: ExecutionStrategy::{DistributedDataParallel,ddp} Learner::{grad_sharded} ModuleSharder MultiDeviceOptim | `Learner::processes` entrena entre procesos, `DataParallel::spread` reparte los parámetros del optimizador, y con `Param::shard` los gradientes y el estado salen ya repartidos
 igual: AccuracyInput
 equiv: AccuracyMetric | `Accuracy`, de forja-train
 equiv: TopKAccuracy* | `TopKAccuracy`, del crate forja-metrics, con `ClassInput`; cada métrica de ese crate es una `Metric` de forja-train
@@ -556,7 +557,8 @@ equiv: ToObservation ToAction | las conversiones de tipos de Rust: la observaci�
 equiv: SliceAccess | `Batchable`: la memoria guarda los valores y arma el tensor al sacar el lote
 
 [burn-shard] Experimental también en Burn.
-falta gpus: * | tensores repartidos entre dispositivos
+equiv: * | `Device::sharded`: un dispositivo hecho de varios. Las reglas están en su backend, una por operación, y no dependen de un registro
+medias gpus: CustomOpPlan CustomOpRule ShardCustomOps CollectiveOpHandler CollectiveOpRegistry | los kernels propios corren en `Device::sharded` reuniendo antes sus entradas; falta poder dar una regla de reparto para ellos
 
 [burn-remote]
 falta remoto: * | cliente y servidor de tensores
@@ -584,7 +586,7 @@ equiv: * | `profile::Profile` y `profile::Report`: tiempo de cada capa y kernel,
 equiv: Measurement* MEASUREMENT_FILE_VERSION | `profile::Report::save`, `profile::Report::load` y `profile::Report::compare`
 equiv: Peaks ComputePeak PeakFinding | `profile::Peaks`
 equiv: Instrument compute role_label tensor_bytes tensor_dims | `profile::layer`, `profile::scope` y `profile::work`; las capas de `nn` ya se anuncian solas
-falta gpus: Collective* Member* PerMember Unplaced bounds_at_lead | repartir el tiempo entre varias GPU
+medias gpus: Collective* Member* PerMember Unplaced bounds_at_lead | `Device::exchanged` cuenta los intercambios de cada operación y sus bytes; falta el tiempo de cada miembro
 equiv: FusedElsewhere FusedShare | `profile::Report` reparte el tiempo de un kernel fusionado entre las capas de sus operaciones
 
 [burn-pack]
@@ -611,7 +613,7 @@ no: backend_extension | macro para añadir operaciones a los backends de Burn; e
 
 [burn-backend] El contrato que cumple cada backend de Burn. El de forja-rs es el trait `Backend`, con 13 métodos obligatorios; el resto se compone. El crate `crates/burn-forja` implementa este contrato sobre forja-rs, y con él los programas de Burn corren en sus dispositivos: ver `docs/MIGRAR-DE-BURN.md`.
 no: * | contrato interno para autores de backends; `Backend`
-falta gpus: CollectiveOps EmulatedCollectives DimSplit Distributed* *_distributed_sync_* GradientCallback | operaciones colectivas
+equiv: CollectiveOps EmulatedCollectives DimSplit Distributed* *_distributed_sync_* GradientCallback | el módulo `collective` elige entre NCCL o RCCL, la copia de tarjeta a tarjeta y pasar por el host; no hay servidor de gradientes: `DataParallel::reduce` y `Group::reduce` los suman tras `backward`
 equiv: EnvironmentError EnvironmentId EnvironmentOrigin SaveOptions SavedContent | `backend::cache`
 no: AutotuneStatistics | cuántas variantes se han medido, ver `autotune`
 no: CompilationStatistics | cuántos kernels se han compilado: los archivos que aparecen en `backend::cache::dir`
@@ -652,4 +654,4 @@ equiv: metal wgpu-msl | feature `gpu`, por wgpu; sin probar en un Mac
 equiv: flex cpu | `cpu`, siempre incluido
 igual: external | `Device::external`, sin feature
 equiv: extension | `custom::CustomOp` y `Tensor::launch`
-falta gpus: shard | tensores repartidos
+equiv: shard | `Device::sharded` se compila siempre

@@ -68,8 +68,12 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - `adaptive_avg_pool` es un producto de matrices: un NaN se extiende a todo el eje, cosa que en PyTorch no pasa.
 7. **Velocidad de las operaciones de la fase 2** ([tiempos](COMPARATIVA.md#operaciones-de-la-fase-2-en-modelos-de-voz)). En CUDA van a la par de PyTorch. Quedan: en CPU, GroupNorm (6 a 9 veces) y el LSTM (3 veces); entrenar un LSTM en GPU, que se compone paso a paso, y GRU y RNN en GPU, siempre compuestos.
 8. **Entrenar a escala, lo que falta** (la fase 7 está hecha):
-   - **Varias GPU sin pasar por la CPU.** `DataParallel` baja los gradientes a la CPU y los sube a la primera GPU en cada paso, y luego copia los pesos a las demás. Falta copiar entre GPU directamente (CUDA peer-to-peer, NCCL o RCCL, todos cargados en tiempo de ejecución) y solapar el intercambio con el paso siguiente. Con la RTX 5060 Ti y la Radeon 880M de esta máquina no compensa: MNIST pasa de 0,5 s por época en la NVIDIA sola a 2-3 s con las dos, porque la integrada es 7 veces más lenta; repartir 3 a 1 deja 2,0 s. Hace falta una máquina con dos GPU parecidas para medir la ganancia de verdad.
-   - **Repartir el modelo al entrenar** entre GPU (por capas o por tensores, y estados del optimizador repartidos al estilo ZeRO/FSDP) para modelos que no caben en una. Para inferencia está hecho (`Setup::place`), y la colocación sirve también aquí; falta que `Tensor::to_device` deje pasar el gradiente (tarjeta `t_bac63bb1`).
+   - **Varias GPU, lo que falta** ([cómo funciona](BACKENDS.md#entrenar-en-varios-dispositivos), tarjeta `t_c3bc3d7f`):
+     - **Probarlo con dos GPU iguales.** La copia de tarjeta a tarjeta y NCCL solo se han ejecutado con una RTX abierta varias veces, y RCCL nunca. No hay ninguna medida de cuánto acelera el reparto.
+     - Solapar el intercambio de gradientes con la pasada hacia atrás: hoy empieza cuando esta termina.
+     - Tensores repartidos: las convoluciones con grupos, de una o tres dimensiones, las capas recurrentes y los kernels propios reúnen los tensores antes de calcular.
+     - Entre procesos, cada uno guarda el estado entero del optimizador (dentro de un proceso, `DataParallel::spread` lo reparte).
+     - `auto` elige por el tiempo de la pasada hacia delante, también para entrenar.
    - **Repartir en inferencia, lo que queda.** Las copias entre GPU pasan por la CPU. Los modelos ONNX (`graph::Session`) no se reparten. `auto` mide un token por bloque, así que no optimiza la lectura de prompts, y para una red entera (`Setup::whole`) elige por la velocidad de los productos, sin mirar si cabe. Tarjetas: `t_993601e6` (prompts largos de las capas de la CPU, en la GPU) y `t_f475bb9d` (ONNX).
    - **Precisión mixta, lo que queda.** Hay copia maestra en `f32` (`master_weights()`), estado en `bf16`/`f16` (`state_dtype()`) y escalado de la pérdida (`LossScaler`). `autocast` cubre los productos en CUDA; faltan los gradientes de las convoluciones, otros dispositivos y guardar el estado del optimizador cuantizado, en 8 bits por bloques (tarjeta `t_1a6dd5e5`).
    - **Optimizadores de PyTorch que faltan** (Burn tampoco los tiene): ASGD, Adadelta, Adamax, NAdam, RAdam, Rprop y SparseAdam. Ningún producto de forja-rs los pide.
@@ -107,7 +111,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.
 13. **Medir y controlar el dispositivo** ([cómo se usa](BACKENDS.md#medir-errores-y-memoria)). Lo que falta:
    - **Trabajo en la CPU por cuenta de una GPU** (SVD, CTC, lectura de índices): sale como tiempo sin kernels, sin decir de qué capa.
-   - **Varias GPU:** `Profile` mira un dispositivo y un hilo; `DataParallel` hay que perfilarlo réplica a réplica.
+   - **Varias GPU:** `Profile` mira un dispositivo y un hilo; `DataParallel` hay que perfilarlo réplica a réplica, y de un `Device::sharded` solo se sabe cuánto intercambia (`Device::exchanged`), no cuánto tarda (tarjeta `t_c3bc3d7f`).
    - **Vulkan se vuelve hasta 3 veces más lento** mientras se perfila, porque cada kernel va en su propio pase.
    - **Caché de kernels de Vulkan:** es un archivo por tarjeta, que solo crece. Dos programas que escriben a la vez pueden perder kernels, que se vuelven a compilar.
    - **Telemetría** de Intel, y de AMD en Windows.
@@ -140,7 +144,6 @@ Detalle en su [README](../crates/forja-train/README.md#límites).
 - **Métricas en el navegador:** las de `forja-metrics` leen tensores al acumular y no tienen versión
   `_async`, así que no funcionan en WebGPU. BLEU y ROUGE no tokenizan: separan por espacios.
 - **Pesos de A-FINE:** son CC BY-NC-SA 4.0; no hay otros de uso comercial.
-- **Varios procesos y optimizador repartido** (tarjeta `t_bac63bb1`): varios dispositivos solo con `DataParallel`.
 - **Dropout y lotes de longitud variable en CUDA** (tarjeta `t_21b54614`, es del núcleo): el ejemplo de texto tarda 48-74 ms por lote porque la máscara de dropout sale de la CPU y la memoria de cada tamaño nuevo se pide al controlador.
 - Probarlo en Windows y macOS: las señales y el panel solo se han ejecutado en Linux.
 

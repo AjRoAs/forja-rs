@@ -42,7 +42,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Perfilado por capa | ✅ por capa y kernel, con gradientes, en el reloj del dispositivo y con el límite de este; se guarda y se compara. Una GPU cada vez | ✅ `torch.profiler` | ✅ `burn-instrument`, también con varias GPU |
 | Errores de la GPU capturables | ✅ `forja::attempt` | ✅ `torch.cuda.OutOfMemoryError` | ✅ `Result` en las lecturas |
 | Kernels compilados en disco | ✅ HIP, OpenCL, Vulkan y los propios de CUDA | ✅ los de `torch.compile`; los demás ya vienen compilados | ✅, y las variantes elegidas midiendo |
-| Varias GPU | 🟡 paralelismo de datos, también entre GPU de distinto tipo; el intercambio pasa por la CPU, y el modelo no se reparte al entrenar | ✅ | ✅ |
+| Varias GPU | 🟡 por datos, por capas (también en tubería), por tensores y entre procesos, aunque los dispositivos sean de distinto tipo ([cómo](BACKENDS.md#entrenar-en-varios-dispositivos)); sin probar con dos GPU iguales | ✅ | ✅ los tensores repartidos, experimentales |
 | Un modelo entre CPU, GPU y NPU, para inferencia | ✅ por bloques, a mano, según la memoria libre o midiendo; y redes distintas a la vez, cada una en su dispositivo | 🟡 `device_map` de accelerate, por memoria y sin medir | 🟡 a mano, moviendo módulos y tensores |
 | Reanudar un entrenamiento | ✅ modelo, optimizador y generador en un archivo; reanudado da los mismos pesos, bit a bit | ✅ | ✅ |
 | Recorte de gradientes | ✅ por la norma conjunta, por la de cada parámetro y por valor | ✅ | ✅ |
@@ -595,6 +595,33 @@ En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empeza
 - **Lo que queda en SD** está sobre todo en el VAE (0,20 contra 0,09 s): sumas, normalizaciones y ventanas, que siguen en `f32` o pasan por memoria.
 - **Precisión:** en `f16` y `bf16` forja-rs queda más cerca de la imagen de referencia que PyTorch en el mismo tipo ([tabla](../../imagine-rs/README.md#dispositivo-tipo-y-cuantización)), porque solo redondea los operandos de los productos.
 - **LLM:** en inferllm-rs, `--dtype f16` lee un prompt de 512 tokens de 1,6 a 2,6 veces más rápido (Qwen3-0.6B `f32`: de 8.000 a 20.700 tokens/s; Qwen3-4B `Q4_K_M`: de 1.050 a 2.140). Al generar solo gana con pesos sin cuantizar.
+
+### Entrenar en varios dispositivos
+
+**Mismos números.** `examples/parallel` entrena el mismo transformer (8 bloques de 512, lotes de 16 x 64) de siete formas, y todas dan la misma pérdida con cinco decimales al empezar y tras 8 pasos. Probado con tres parejas: la RTX 5060 Ti por CUDA con ella misma, con la RTX por Vulkan y con la Radeon 880M por HIP.
+
+**Memoria máxima en cada dispositivo**, en MiB, con la RTX abierta dos veces (`cuda:0,cuda:00`):
+
+| Forma | Primero | Segundo |
+|---|---:|---:|
+| Todo en uno | 1209 | 0 |
+| `data`: copia del modelo y parte del lote | 799 | 549 |
+| `spread`: igual, con el optimizador repartido | 651 | 651 |
+| `layers`: la mitad de los bloques en cada uno | 602 | 615 |
+| `pipeline`: igual, con el lote en 4 trozos | 523 | 390 |
+| `tensors`: media matriz en cada uno | 777 | 777 |
+| `processes`: como `data`, en dos procesos | 944 | 944 |
+
+**Velocidad: no hay cifra que dar.** Esta máquina no tiene dos GPU parecidas, y con las que hay repartir siempre fue más lento que usar solo la RTX.
+
+**Suma entre procesos por TCP** (`Group::all_reduce`) contra gloo, el de PyTorch 2.16 para CPU. En milisegundos, mediana de 12, rango de tres rondas alternadas con carga de 28 a 35:
+
+| Números `f32` | 2 procesos: forja-rs / gloo | 4 procesos: forja-rs / gloo |
+|---|---|---|
+| 1 | **0,012-0,015** / 0,047-0,058 | **0,018-0,071** / 0,086-0,145 |
+| 65 536 | **0,12-0,18** / 0,17-0,48 | 0,35-4,9 / 0,64-1,3 |
+| 1 048 576 | 1,5-2,0 / **1,2-1,3** | 2,9-3,9 / **2,3-3,4** |
+| 25 000 000 | 48-53 / **29-34** | 79-105 / **63-83** |
 
 ### Un modelo repartido
 

@@ -440,7 +440,7 @@ La memoria liberada se guarda para reutilizarla: en CUDA, HIP y OpenCL, hasta el
 
 ## Un modelo en varios dispositivos
 
-Para inferencia. Dos formas, que se pueden combinar:
+Para inferencia (para entrenar, ver [abajo](#entrenar-en-varios-dispositivos)). Dos formas, que se pueden combinar:
 
 | `--device` | Qué hace |
 |---|---|
@@ -460,6 +460,53 @@ Para inferencia. Dos formas, que se pueden combinar:
 **Redes distintas a la vez: `Setup::part` y `parallel::stage`.** `stage` ejecuta cada red en su hilo y pasa los resultados en orden: mientras la segunda trabaja con un elemento, la primera prepara el siguiente. Con un solo elemento no hay nada que solapar. Una red que no se puede cortar pide `Setup::whole`, que rechaza `cuda:0+cpu`.
 
 **Cuándo compensa.** Para meter un modelo que no cabe, siempre que la alternativa sea la CPU sola. Si cabe en la GPU rápida, cortarlo lo hace más lento: los bloques van uno detrás de otro y manda el dispositivo lento. [Tiempos](COMPARATIVA.md#un-modelo-repartido).
+
+## Entrenar en varios dispositivos
+
+| Si… | Usa | Cada dispositivo guarda |
+|---|---|---|
+| el modelo cabe en cada GPU | `parallel::DataParallel` | el modelo entero, y trabaja con una parte del lote |
+| cabe el modelo, pero no el estado del optimizador | `DataParallel::spread` | además, el estado de algunos parámetros |
+| el modelo no cabe | `parallel::Pipeline` | unas capas; todos trabajan a la vez, cada uno con un trozo del lote |
+| no cabe, y basta con que funcione | `Tensor::to_device` entre capas | unas capas; trabajan por turnos |
+| no caben ni unas pocas capas | `Device::sharded` y `Param::shard` | una parte de cada matriz |
+| hay varias máquinas, o un proceso por GPU | `process::Group` | lo que diga cada proceso; con `Learner::processes`, como `DataParallel` |
+
+Ejemplo de todas, con el mismo modelo: `cargo run --release --example parallel -- pipeline cuda:0,cuda:1`.
+
+**Los gradientes cruzan los dispositivos.** `Tensor::to_device` ya no corta la historia: si quieres el valor suelto, llama antes a `detach()`. El optimizador da el paso de cada parámetro donde este esté, venga de donde venga su gradiente.
+
+**Por dónde van los datos**, de más a menos directo:
+
+1. **NCCL o RCCL**, para `all_reduce`, `reduce_scatter` y `all_gather` entre tarjetas del mismo fabricante. forja-rs las carga al usarlas si están (`FORJA_NCCL_LIB`, `FORJA_RCCL_LIB`). NCCL se instala con `pip install nvidia-nccl-cu12`.
+2. **Copia de tarjeta a tarjeta** (`cuMemcpyPeer`, `hipMemcpyPeer`), entre dos de CUDA o dos de HIP. `Device::is_peer` lo dice.
+3. **Por la memoria del programa**, en los demás casos: CUDA con Vulkan, una GPU con la CPU.
+
+**Tensores repartidos (`forja::shard`).** `Device::sharded(&[a, b])` abre un dispositivo hecho de varios. Lo que se crea en él está entero en todos, y `Param::shard(Sharding::Split { axis })` lo corta. Cada operación corre en cada miembro con su parte. Si no puede, los miembros se pasan antes lo que les falta, así que el resultado siempre es correcto; solo cuesta más.
+
+- **Ver qué se intercambia:** `Device::exchanged` da las operaciones, las veces y los bytes. `Device::refuse_gathers(true)` convierte en error reunir un tensor, para encontrar dónde pasa.
+- **Qué cortar:** el peso de una capa lineal es `[salidas, entradas]`. En un par de capas, corta la primera por salidas y la segunda por entradas: entre ellas no se pasa nada, y al final se suma una vez.
+- **Reúnen siempre:** convoluciones con grupos, de una o tres dimensiones, capas recurrentes y kernels propios.
+- **En `f32`:** `autocast` no hace nada en un dispositivo repartido.
+
+**Varios procesos (`forja::process`).** `process::launch(n)` arranca `n` copias del programa en esta máquina; entre máquinas valen las variables de `torchrun` (`RANK`, `WORLD_SIZE`, `MASTER_ADDR` y `MASTER_PORT`). Se comunican por TCP.
+
+- **Sin cifrar ni identificarse,** como en PyTorch: solo en redes de confianza.
+- **Si un proceso falla o se desvía,** los demás dan un error en vez de quedarse esperando: antes de cada operación comprueban que todos están en la misma. Si uno muere con una operación de NCCL ya lanzada, los otros sí pueden quedarse esperando a la GPU.
+- **Mismos pesos en todos,** bit a bit, con dispositivos del mismo tipo. Con tipos distintos cada uno redondea a su manera: `Training` los iguala al final de cada época, y en un bucle propio hay que llamar a `Group::sync`.
+- **Con `forja-train`:** cada proceso lee solo su parte de los datos, las métricas son las de todos, y el proceso 0 escribe los archivos, en una carpeta que todos puedan leer.
+
+**Qué está probado:**
+
+| | Estado |
+|---|---|
+| Colectivas, tubería y procesos contra `torch.distributed`, con gradientes | ✅ CPU, CUDA, HIP, OpenCL y Vulkan, también mezclados con la CPU |
+| 70 operaciones con sus entradas repartidas de todas las formas, con gradientes, contra un solo dispositivo | ✅ los mismos |
+| NCCL 2.32.7 | 🟡 con cuatro procesos, y con cuatro miembros de un proceso, en una sola RTX (`NCCL_MULTI_RANK_GPU_ENABLE=1`) |
+| Copia de tarjeta a tarjeta | 🟡 con una misma tarjeta abierta dos veces (`cuda:0` y `cuda:00`), en CUDA y en HIP |
+| Dos GPU iguales y el enlace entre ellas | ❌ sin probar |
+| RCCL | ❌ sin probar |
+| Varias máquinas | ❌ sin probar: solo procesos de la misma |
 
 ## Pesos de cualquier formato
 

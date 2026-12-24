@@ -651,6 +651,30 @@ impl Backend for Shard {
         run(self.whole("reduce", a), &|_| sizes, Layout::Whole)
     }
 
+    fn arg_extreme(
+        &self,
+        ty: DType,
+        a: &Buf,
+        outer: usize,
+        n: usize,
+        inner: usize,
+        min: bool,
+    ) -> Option<Buf> {
+        let (sizes, len) = ([outer, n, inner], outer * inner);
+        if let Layout::Split(cut) = &parts(a).layout
+            && let Some((d, axis)) = cut.axis(&sizes, &dense(&sizes))
+            && d != 1
+        {
+            let out = self.each(std::slice::from_ref(&parts(a).bufs), |i, m, b| {
+                let mut own = sizes;
+                own[d] = axis.part(i, sizes[d]);
+                m.arg_extreme(ty, b[0], own[0], n, own[2], min)
+            })?;
+            return Some(put(out, split(&[outer, inner], d / 2, &axis), len));
+        }
+        self.everywhere("argmax", &[a], len, |m, b| m.arg_extreme(ty, b[0], outer, n, inner, min))
+    }
+
     fn gather(&self, a: &Buf, view: &View) -> Buf {
         let p = parts(a);
         let found = match &p.layout {
@@ -1259,5 +1283,43 @@ impl Shard {
             ));
         }
         self.everywhere(operation, &inputs, len, |m, b| f(m, b, c.n, c.out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// One that is missing would work, but never as fast as on the members alone.
+    #[test]
+    fn every_method_reaches_the_members() {
+        // What is of a single device, and half precision, which a sharded one computes in `F32`.
+        const OWN: [&str; 16] = [
+            "limit_memory",
+            "clock",
+            "download_async",
+            "download_many",
+            "computes_64",
+            "half_products",
+            "matmul_half",
+            "conv2d_half",
+            "host",
+            "write",
+            "fusion_limits",
+            "compile",
+            "fused",
+            "fuser",
+            "tape",
+            "graph_engine",
+        ];
+        let methods = |source: &'static str, start: &str| -> Vec<&'static str> {
+            let body = source.split_once(start).expect("the block").1;
+            let body = body.split_once("\n}").expect("its end").0;
+            let names = body.lines().filter_map(|l| l.strip_prefix("    fn "));
+            names.map(|l| l.split(['(', '<']).next().unwrap()).collect()
+        };
+        let all = methods(include_str!("mod.rs"), "\npub trait Backend");
+        let here = methods(include_str!("shard.rs"), "\nimpl Backend for Shard");
+        let known = |m: &&str| here.contains(m) || OWN.contains(m);
+        let lost: Vec<_> = all.into_iter().filter(|m| !known(m)).collect();
+        assert!(lost.is_empty(), "`Shard` does not forward {lost:?}");
     }
 }
