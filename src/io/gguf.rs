@@ -232,7 +232,12 @@ pub struct Gguf {
 
 impl std::fmt::Debug for Gguf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Gguf({} keys, {} tensors)", self.metadata.len(), self.tensors.len())
+        write!(
+            f,
+            "Gguf({} keys, {} tensors)",
+            self.metadata.len(),
+            self.tensors.len()
+        )
     }
 }
 
@@ -346,6 +351,15 @@ impl Gguf {
                     offset,
                 },
             );
+        }
+        // Recent versions of llama.cpp write four axes for every tensor, those left over with size 1.
+        // A vector written like that tells such a file from one with images or kernels only.
+        let padded = |t: &TensorInfo| t.shape.len() == 4 && t.shape[..3] == [1; 3];
+        if tensors.values().all(|t| t.shape.len() == 4) && tensors.values().any(padded) {
+            for t in tensors.values_mut() {
+                let extra = t.shape[..3].iter().take_while(|&&d| d == 1).count();
+                t.shape.drain(..extra);
+            }
         }
         let align = metadata
             .get("general.alignment")

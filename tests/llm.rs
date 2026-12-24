@@ -169,6 +169,33 @@ fn gguf_written_files_read_back() {
     assert!(gguf::save(std::env::temp_dir().join("forja-bad.gguf"), &metadata, &bad).is_err());
 }
 
+/// `llama-quantize` writes four axes for every tensor since b13548 at the latest.
+#[test]
+fn gguf_axes_added_by_llama_cpp_are_dropped() {
+    let read = |shapes: &[&[usize]]| -> Vec<Vec<usize>> {
+        let one = |(i, s): (usize, &&[usize])| (i.to_string(), Tensor::zeros(s, &Device::cpu()));
+        let tensors: BTreeMap<String, Tensor> = shapes.iter().enumerate().map(one).collect();
+        let name = format!("forja-axes-{}-{}.gguf", std::process::id(), shapes.len());
+        let path = std::env::temp_dir().join(name);
+        gguf::save(&path, &BTreeMap::new(), &tensors).unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let read = tensors.keys().map(|n| g.tensor(n, &Device::cpu()).unwrap());
+        let shapes = read.map(|t| t.shape().to_vec()).collect();
+        std::fs::remove_file(path).unwrap();
+        shapes
+    };
+    let padded: &[&[usize]] = &[&[1, 1, 1, 8], &[1, 1, 1, 6], &[1, 3, 2, 4], &[2, 1, 1, 4]];
+    assert_eq!(
+        read(padded),
+        [vec![8], vec![6], vec![3, 2, 4], vec![2, 1, 1, 4]]
+    );
+    // Kernels, and files with other ranks, are as they were written.
+    let kernels: &[&[usize]] = &[&[1, 1, 3, 3], &[1, 2, 3, 3]];
+    assert_eq!(read(kernels), kernels);
+    let mixed: &[&[usize]] = &[&[1, 1, 1, 8], &[1, 1, 2, 4], &[5]];
+    assert_eq!(read(mixed), mixed);
+}
+
 #[test]
 fn rope_matches_ggml() {
     let fx = fixtures();
