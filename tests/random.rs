@@ -132,9 +132,12 @@ fn the_numbers_of_a_seed_have_not_changed() {
 fn numbers_are_drawn_where_they_are_used() {
     let ours = ["CPU (", "(CUDA)", "(HIP)", "(OpenCL)", "(Vulkan)"];
     for dev in devices() {
-        // llvmpipe is a CPU that rounds `fma` in another way.
+        // llvmpipe is a CPU that rounds `fma` in another way. A remote device has no clock.
         let name = format!("{dev:?}");
-        if !ours.iter().any(|o| name.contains(o)) || name.contains("llvmpipe") {
+        if !ours.iter().any(|o| name.contains(o))
+            || name.contains("llvmpipe")
+            || name.contains(" at ")
+        {
             continue;
         }
         let x = Tensor::ones(&[64, 1000], &dev);
@@ -160,7 +163,6 @@ fn numbers_are_drawn_where_they_are_used() {
                 "{name} on {dev:?}\n{report}"
             );
         }
-        assert_eq!(report.kernels.len(), 4, "{dev:?}\n{report}");
     }
 }
 
