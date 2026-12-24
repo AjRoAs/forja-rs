@@ -467,14 +467,14 @@ La memoria liberada se guarda para reutilizarla. En CUDA y HIP los tensores se c
 
 ## Un modelo en varios dispositivos
 
-Para inferencia (para entrenar, ver [abajo](#entrenar-en-varios-dispositivos)). Dos formas, que se pueden combinar:
+Para inferencia (para entrenar, ver [abajo](#entrenar-en-varios-dispositivos)). Se puede cortar un modelo escrito en Rust, cortar un grafo ONNX o dar un dispositivo a cada red, y todo se combina:
 
 | `--device` | Qué hace |
 |---|---|
 | `cuda:0+cpu` | Llena la GPU desde el final del modelo y deja lo que no cabe en la CPU |
 | `20@cuda:0+cpu` | Los 20 últimos bloques y la salida en la GPU, como `-ngl 21` de llama.cpp (que cuenta la salida) |
 | `8@cuda:0+4@gpu:1+cpu` | Los que hagan falta, de cualquier tipo |
-| `auto` | Mide un bloque en cada GPU y en la CPU, y elige |
+| `auto` | Mide los bloques en cada GPU y en la CPU, y elige |
 | `cuda:0,text=xdna,vae=hip:0` | Cada red del programa en su dispositivo |
 
 **Cortar un modelo por bloques: `Setup::place`.** El programa dice cómo se llaman los pesos de cada bloque (`placement::Blocks`), y a partir de ahí `Weights` lee cada tensor directamente a su dispositivo. El modelo solo tiene que llamar a `x.to_device(..)` antes de cada bloque, que no cuesta nada si no cambia de dispositivo: solo hay copias en las fronteras.
@@ -483,6 +483,20 @@ Para inferencia (para entrenar, ver [abajo](#entrenar-en-varios-dispositivos)). 
 - **Pesos atados:** una tabla que es también la matriz de salida se copia en los dos dispositivos solo si el modelo queda cortado.
 - **Sin memoria conocida** (Metal, DX12) hay que escribir el número de bloques.
 - **`auto`** carga el primer bloque en cada dispositivo, mide lo que tarda y lo que cuesta llevar y traer el estado, y elige el reparto más rápido de los que caben. Si el modelo cabe entero en uno, solo lo corta si espera ganar más de un 5 %. No prueba las NPU, y usa cada tarjeta por una sola API. `Placement::measured` devuelve los tiempos.
+
+**Cortar un modelo ONNX: `Session::split`** (o `Setup::session`, con lo que diga `--device`). Un grafo no tiene bloques con nombre, así que forja-rs los busca (`src/graph/split.rs`):
+
+```rust
+let g = Graph::load_onnx("model.onnx")?.specialize(&[&[1, 3, 224, 224]])?.optimized();
+let s = Session::split(&g, &Devices::parse("20@cuda:0+cpu")?)?; // s.parts() dice qué va dónde
+```
+
+- **Qué es un bloque:** nodos seguidos con hasta 1/32 de los pesos, o uno solo si pesa más, cortados donde cruzan menos bytes. `20@` cuenta estos bloques. `Graph::blocks` los lista con sus pesos y lo que cruza, y también `examples/onnx_model --blocks`. BERT sale en 38 y resnet18 en 13. Cambian si se optimiza el grafo.
+- **Dónde no se corta:** donde cruza una secuencia o un valor de tamaño desconocido hasta ejecutar. Un grafo sin pesos es un solo bloque.
+- **Memoria:** cuenta los pesos (los que comparten varios bloques, una vez por dispositivo), el triple de los valores vivos a la vez y 64 MiB. Suma 1 GiB si hay valores de tamaño desconocido: FasterRCNN reserva 448 MiB de una vez para sus regiones. Por eso un detector pequeño puede ir a la CPU aunque quepa en la GPU; con `N@` manda el usuario.
+- **`auto`** mide cada bloque y el modelo entero en cada dispositivo, con entradas inventadas. Prueba a dejar en la GPU rápida el final o el principio, porque en una red convolucional los pesos están al final y el cálculo al principio. Si el modelo cabe en un dispositivo, solo lo corta cuando el reparto, ya montado y medido, gana más de un 5 %. Tarda en preparar entre 1 y 25 s con los modelos de abajo. Si el grafo no corre con esas entradas (pide secuencias), llena los dispositivos por orden de velocidad. `Session::measured` devuelve los tiempos.
+- **Salidas:** en el dispositivo del último trozo.
+- **8 bits:** la CPU junta operaciones enteras y las GPU no, así que un modelo QDQ repartido da valores entre los de una y otra. En `mobilenetv2-12-qdq` la CPU sola ya se separa 1,9 (de 14,7) de la referencia sin optimizar, y repartido también.
 
 **Redes distintas a la vez: `Setup::part` y `parallel::stage`.** `stage` ejecuta cada red en su hilo y pasa los resultados en orden: mientras la segunda trabaja con un elemento, la primera prepara el siguiente. Con un solo elemento no hay nada que solapar. Una red que no se puede cortar pide `Setup::whole`, que rechaza `cuda:0+cpu`.
 

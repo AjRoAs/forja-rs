@@ -51,7 +51,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Precisión mixta | 🟡 copia maestra en `f32`, estado del optimizador en `bf16`/`f16` y escalado dinámico de la pérdida (`LossScaler`); `autocast` para productos, solo en CUDA y sin convoluciones al entrenar; sin estado cuantizado | ✅ AMP | 🟡 copia maestra y estado en otro tipo, también cuantizado; sin escalado de la pérdida |
 | Recalcular activaciones (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
 | LoRA | ✅ en `Linear`, `Conv`, `Conv2d` y `Embedding`, también sobre pesos cuantizados (QLoRA), capa a capa o por grupos de nombres | ✅ con PEFT | ✅ LoRA y QLoRA, a todo el modelo o por grupos de parámetros |
-| Importar ONNX | ✅ modelos enteros en cualquier dispositivo, con subgrafos, secuencias y funciones del archivo; todos los operadores que importa Burn. Sin cadenas de texto; el importador pasa los tipos de 64 bits a 32, también en CPU, y el modelo importado no se entrena | ❌ solo exporta | ✅ generando código Rust; el modelo se puede entrenar |
+| Importar ONNX | ✅ modelos enteros en cualquier dispositivo o [repartidos entre varios](#un-modelo-onnx-repartido), con subgrafos, secuencias y funciones del archivo; todos los operadores que importa Burn. Sin cadenas de texto; el importador pasa los tipos de 64 bits a 32, también en CPU, y el modelo importado no se entrena | ❌ solo exporta | ✅ generando código Rust; el modelo se puede entrenar |
 | Abrir cualquier formato con una sola función | ✅ `io::Weights`: safetensors, GGUF, `.pt` y `.bpk`, también partidos, cuantizando al leer con reglas por nombre | ❌ una función o biblioteca por formato | 🟡 `burn-store`: safetensors, `.pt` y `.bpk`, un tipo por formato |
 | safetensors | ✅ | ✅ con su librería | ✅ |
 | GGUF | ✅ lee y escribe | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |
@@ -648,6 +648,38 @@ Los pesos son los mismos, bit a bit. La mejor época remota tarda 1,5 veces lo q
 - **`auto`** va a la par del mejor dispositivo solo (0,99 y 1,03 de mediana, con el control en 1,00), también cuando la CPU y la GPU se llevan un 20 %. [Detalle](../../inferllm-rs/docs/RESULTADOS.md#modelo-repartido-entre-dispositivos).
 - **Las copias cuestan poco:** llevar y traer el estado de un token (4 KB) tarda 42-60 µs en la Radeon por Vulkan, contra 0,3-9 ms por bloque.
 - **Partes a la vez,** SD Turbo, 16 imágenes seguidas, segundos por imagen en 2-3 rondas alternadas: todo en la RTX **0,37-0,46**; con el texto en la XDNA, 0,49-0,70; con el VAE en la Radeon, 2,1-2,2. En esta máquina repartir las partes libera memoria de la RTX, pero no acelera.
+
+### Un modelo ONNX repartido
+
+`Session::split` ([cómo corta](BACKENDS.md#un-modelo-en-varios-dispositivos)). PyTorch no ejecuta ONNX y Burn genera el código del modelo en un solo dispositivo, así que aquí forja-rs se compara consigo misma.
+
+**Los mismos valores.** Error máximo contra onnxruntime, con la mitad de los bloques en la RTX (CUDA) y la otra mitad en la CPU:
+
+| Modelo | Valores hasta | Repartido | Todo en la RTX |
+|---|---:|---:|---:|
+| resnet18-v1-7 | 14 | 8,6e-6 | 7,7e-6 |
+| bertsquad-12 | 9 | 1,3e-5 | 1,4e-5 |
+| gpt2-10 | 238 | 1,1e-4 (4,5e-7 relativo) | 9,5e-5 |
+
+**Cabe lo que cuenta.** Con `Device::limit_memory` en lo justo que forja-rs calcula, 14 modelos del model zoo corren enteros, y con sitio para el 60 % de los pesos corren repartidos con la CPU o en ella: 112 de 112 ejecuciones en CUDA, HIP, Vulkan y OpenCL.
+
+**Lo que cuesta cortar un modelo que cabe.** Tiempo del reparto dividido por el de cada dispositivo solo, en 3 rondas de 30 pasadas alternadas. La máquina estaba muy cargada, con la RTX compartida, así que solo valen las proporciones:
+
+| Modelo y reparto | Contra la CPU sola | Contra la RTX sola |
+|---|---|---|
+| bertsquad-12, mitad final en la RTX y resto en la CPU | 0,61-0,66 | 2,1-3,8 |
+| resnet18, mitad final en la RTX y resto en la CPU | 0,81-0,90 | 2,5-6,9 |
+| resnet18, principio en la RTX y 3 últimos bloques en la CPU | **0,26-0,50** | 1,3-2,2 |
+| gpt2-10 (8 tokens), mitad final en la RTX y resto en la CPU | 1,15-2,8 | 0,64-0,91 |
+| bertsquad-12, mitad final en la RTX y resto en la Radeon | 0,75-0,90 contra la Radeon | 1,2-1,6 |
+
+- **Repartir solo compensa si el modelo no cabe.** En esas rondas siempre perdió contra el mejor dispositivo solo.
+- **En una red convolucional conviene dar a la GPU el principio,** donde está el cálculo: `auto` lo prueba; `cuda:0+cpu` llena desde el final, como en el resto de modelos, y para lo contrario hay que escribir `3@cpu+cuda:0`.
+- **GPT-2 con 8 tokens** son cientos de operaciones muy pequeñas: con la RTX ocupada por otros programas, la CPU sola fue más rápida que ella.
+
+**`auto` contra el mejor dispositivo solo.** Radeon y CPU, 7 modelos, 20 rondas de 80 pasadas en orden aleatorio: mediana de 1,014 veces el tiempo del mejor, con una segunda copia del mismo modelo como control en 1,014. 18 rondas quedan en 1,04 o menos. Las otras dos dan 1,07: en una el control se va a 1,10, y en la otra la Radeon y la CPU empatan. Siempre eligió un solo dispositivo.
+
+Con la RTX, que otros programas ocupaban a ratos hasta el 100 %, eligió el de mejor mediana en 16 de 19 rondas. En las otras tres el elegido tardó de 1,3 a 1,7 veces más: `auto` mide una vez, al preparar el modelo, y no se entera si la carga cambia después. Sin medir con la RTX libre.
 
 ## Productos por dispositivo, cuantización y formato
 
