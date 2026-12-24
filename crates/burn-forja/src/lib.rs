@@ -57,6 +57,12 @@ impl burn_backend::distributed::DistributedOps<Forja> for Forja {}
 /// Gives each random operation its key.
 static KEYS: Mutex<Option<forja::Rng>> = Mutex::new(None);
 
+fn failed(e: forja::Error) -> ExecutionError {
+    ExecutionError::WithContext {
+        reason: e.to_string(),
+    }
+}
+
 impl Backend for Forja {
     fn name(device: &ForjaDevice) -> String {
         format!("forja<{device}>")
@@ -73,13 +79,14 @@ impl Backend for Forja {
         RandomKey::new(keys.get_or_insert_with(from_clock).next_u64())
     }
     fn sync(device: &ForjaDevice) -> Result<(), ExecutionError> {
-        // Work runs in order, so a value computed now comes back after all of it.
-        let last = forja::Tensor::from_i32(vec![0], &[1], &device.open());
-        (&last + &last).to_vec_i32();
-        Ok(())
+        device.open().sync().map_err(failed)
     }
-    fn flush(_: &ForjaDevice) -> Result<(), ExecutionError> {
-        Ok(())
+    fn flush(device: &ForjaDevice) -> Result<(), ExecutionError> {
+        device.open().flush().map_err(failed)
+    }
+    fn memory_cleanup(device: &ForjaDevice) {
+        // Burn has no way to hear of a failure here, and nothing depends on it.
+        let _ = device.open().release_memory();
     }
     fn dtype_usage(device: &ForjaDevice, dtype: DType) -> DTypeUsageSet {
         let wide = |t| device.open().computes(t);

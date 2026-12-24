@@ -96,7 +96,6 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
      - No se ha probado en `hip`, `opencl` ni las NPU con los tests de Burn, solo entrenando una red pequeña en los que hay en esta máquina.
    - **Interpolar con NaN:** `Tensor::resize` multiplica por una matriz de pesos, y 0 × NaN extiende un NaN a toda su línea. PyTorch solo toca los vecinos.
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.
-   - **Imprimir un tensor** no muestra sus valores.
 13. **Medir y controlar el dispositivo** ([cómo se usa](BACKENDS.md#medir-errores-y-memoria)). Lo que falta:
    - **Trabajo en la CPU por cuenta de una GPU** (SVD, CTC, lectura de índices): sale como tiempo sin kernels, sin decir de qué capa.
    - **Varias GPU:** `Profile` mira un dispositivo y un hilo; `DataParallel` hay que perfilarlo réplica a réplica.
