@@ -70,7 +70,36 @@ Burn salta otros 21, marcados `ignore` en su código. En las GPU, además, los t
 
 `crates/burn-forja/tests/train.rs` entrena la misma red, con los mismos pesos iniciales, en el backend de CPU de Burn y en cada dispositivo de forja: las pérdidas de 12 pasos coinciden con menos de 0,002 de diferencia.
 
-@TIEMPOS@
+## Precisión y tiempos
+
+Los ejemplos de Burn entrenados con cada backend, 23-12-2026. Segundos por época, sin contar la primera, que incluye compilar los núcleos. Ryzen Zen 5 de 10 núcleos y RTX 5060 Ti, también en Vulkan.
+
+| Ejemplo | | forja | Burn |
+|---|---|---|---|
+| `custom-training-loop` (convoluciones, lotes de 64) | CUDA | **4,1-5,3** | 8,6-9,7 |
+| | Vulkan | 20-25 | **7,5-11** |
+| | CPU | **21** | 77 |
+| `mnist` (con normalización por lotes, lotes de 256) | CUDA | 23-25 | **16-19** |
+| | Vulkan | 46-61 | **14-46** |
+| | CPU | **736** | 1322 |
+| `text-classification` (transformer, AG News) | CUDA | 59-64 | **48-63** |
+| | Vulkan | 101-175 | **47-54** |
+| | CPU | sin medir | sin medir |
+
+**Son orientativos.** La máquina compilaba otras cosas durante todas las medidas, con una carga de 7 a 50 para 20 hilos, distinta en cada una. En CPU hay una sola medida por casilla. En `custom-training-loop` con CUDA, otra tanda anterior dio 5,7 a Burn, casi lo mismo que forja.
+
+La precisión en validación es la misma, salvo el azar de cada ejecución:
+
+| Ejemplo | forja | Burn |
+|---|---|---|
+| `custom-training-loop`, 3 épocas en GPU | 97,1-97,2 % | 97,2-97,3 % |
+| `mnist`, 3 épocas en GPU | 97,5-97,9 % | 97,7-97,8 % |
+| `text-classification`, 5 épocas en GPU | 66,3-66,4 % | 67,1-67,7 % |
+
+- **El arranque es más rápido con forja.** Burn compila y afina sus núcleos la primera vez que se ejecuta un programa recién compilado: en `custom-training-loop` con CUDA, una época pasó de 9 a 42-59 s, y la primera de todas tardó 252 s.
+- **Vulkan es el punto flojo de forja:** entrena de 2 a 3 veces más despacio que Burn.
+
+Cambios en los ejemplos: el dispositivo y las dependencias, más `set_device` en los dos cargadores de `custom-training-loop`.
 
 ## Código de Burn anterior a la 0.22
 

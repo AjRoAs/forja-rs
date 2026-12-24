@@ -11,8 +11,9 @@ impl ActivationOps<Forja> for Forja {
         x.like(x.t.maximum(0.0))
     }
     fn relu_backward(x: T, grad: T) -> T {
-        // Burn passes the input or the output: both are above 0 in the same places.
-        grad.like(grad.t.keep(&x.t.gt(0.0)))
+        // Burn passes the input or the output, which are above 0 in the same places. Where they are
+        // NaN it wants the gradient, and shaders only get that right by asking for `<=`.
+        grad.like(grad.t.keep(&x.t.le(0.0).eq(0.0)))
     }
     fn leaky_relu(x: T, slope: Scalar) -> T {
         let low = &x.t * &x.scalar(slope);

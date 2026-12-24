@@ -125,7 +125,7 @@ Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos 
 
 conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada. Las columnas de CUDA son de una medida posterior: la mejor de 600 pasadas en 3 rondas alternadas.
 
-**En CUDA van a la par:** PyTorch queda 1,2 veces por delante en matrices y softmax, y forja-rs gana en max_pool2d. En CPU forja-rs gana en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Los tiempos de Burn no se han medido.
+**En CUDA van a la par:** PyTorch queda 1,2 veces por delante en matrices y softmax, y forja-rs gana en max_pool2d. En CPU forja-rs gana en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Con Burn se han comparado programas enteros: sus ejemplos, cambiando solo el backend, van parecidos en CUDA (de 2 veces más rápidos a 1,5 más lentos), de 2 a 3 veces más lentos en Vulkan y de 2 a 4 más rápidos en CPU, medidos con la máquina cargada ([tabla](MIGRAR-DE-BURN.md#precisión-y-tiempos)).
 
 En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`. Sus gradientes, y las convoluciones con grupos o dilatación, también. Las de 3x3 con paso 1 y 48 canales o más van [por Winograd](#convoluciones-de-3x3-contra-tf32).
 
