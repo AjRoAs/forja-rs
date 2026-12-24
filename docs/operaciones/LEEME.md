@@ -22,6 +22,8 @@ python scripts/ops_table.py --check CUDA matmul       # lo que va por detrás
 python scripts/ops_regress.py forja-cuda cuda:0 elem   # falla si algo empeora más de un 10 %
 ```
 
+- En las GPU, el turno deja seguir a los compiladores. Las filas que dependen de la CPU (`small`, `linalg` en Vulkan y OpenCL,
+  CTC, la primera llamada) necesitan `bench_quiet.py --all`: sin él, `linalg solve 1024` en OpenCL salió en 116 ms, y con él en 10,8.
 - Los nombres que siguen al dispositivo son prefijos. Una familia solo crea sus tensores si se pide.
 - `--sizes` escribe cuántos elementos tiene cada resultado, sin medir: los dos programas deben coincidir. Una fila nueva
   va en los dos, con el mismo nombre: `examples/ops/more.rs` y `scripts/bench_every_op_more.py`.
