@@ -27,13 +27,11 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 3. **Tipos de datos, lo que falta:**
    - De los pesos en bloques (`BlockWeight`):
      - Cuantizar las activaciones, como hacen NVFP4 y MXFP8 en hardware reciente. Hoy se leen los pesos y se ignora `input_scale`.
-     - Calibrar GPTQ y AWQ. Solo se leen.
      - GPTQ de 3 bits, AWQ de llm-awq y grupos que no sean múltiplos de 16 ni la fila entera: dan error.
      - Leer una capa sin pasar por la CPU y guardarla en su formato.
      - Un kernel de WebGL. Hoy abre los pesos en la CPU en cada producto.
      - Comprobar los kernels WGSL con WebGPU en un navegador.
-   - Matriz de importancia (`imatrix`) en los formatos K, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL` e `IQ4_XS`: ggml busca con ella otras escalas. Los de rejilla ya la usan; en los demás, `Tensor::quantize` falla si recibe una.
-   - Leer los archivos de matriz de importancia de llama.cpp y calcularla con datos propios.
+   - **`forja::calibrate`:** la factorización de GPTQ y el redondeo columna a columna corren en la CPU; falta medir modelos de más de 1.000 millones de parámetros.
    - Avisar a llama.cpp del error de `IQ3_S` con tramos de ceros ([detalle](BACKENDS.md#formatos-de-rejilla)).
    - `IQ1_M` en CPU con una fila: ggml va 1,5 veces más rápido.
    - Productos `bf16` en CPU con las instrucciones AVX512-BF16: ggml las usa y va hasta 3 veces más rápido desde 16 filas.
@@ -46,7 +44,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Calcular en `f16` fuera de CUDA.** `autocast` solo cambia algo con cuBLAS. En HIP haría falta rocBLAS; en Vulkan, `cooperative_matrix`; la CPU tiene AVX512-BF16.
    - **SD Turbo en Vulkan:** la convolución copia todas las ventanas y el VAE pide un buffer de 2,4 GB, más de lo que admite wgpu. Hay que partirla o leer las ventanas en su sitio, como en CUDA.
    - **Productos sin `io::Weights` ni `Setup`:** speak-rs, view-rs, translate-rs, upscale-rs y transcribe-rs.
-   - **`io::Weights`:** no lee los 8 bits de bitsandbytes (`SCB`), guarda con todos los tensores en memoria y cuantiza con la CPU, sin matriz de importancia.
+   - **`io::Weights`:** no lee los 8 bits de bitsandbytes (`SCB`), guarda con todos los tensores en memoria y cuantiza con la CPU.
 4. **Grafos enteros, lo que falta** (ver [BACKENDS.md](BACKENDS.md#modelos-enteros-en-la-npu)):
    - **NPU de AMD:** sigue haciendo solo productos. Un grafo entero necesita programas del AI Engine (mlir-aie) para convolución, activaciones y pooling, y encadenarlos sin pasar por la memoria del host.
    - **Core ML:** no recibe grafos; habría que generar un `mlprogram` entero en lugar de un producto suelto.

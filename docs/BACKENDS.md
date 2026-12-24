@@ -382,7 +382,7 @@ En CUDA, HIP y OpenCL la memoria liberada se guarda para reutilizarla hasta el m
 ## Pesos de cualquier formato
 
 ```rust
-let setup = Setup::from_args(&mut args)?;            // --device, --dtype, --quant
+let setup = Setup::from_args(&mut args)?;            // --device, --dtype, --quant, --imatrix
 let w = setup.open("modelo/")?;                      // archivo, índice, parte o directorio
 let capa = w.weight("layers.0.mlp.up.weight")?;      // en el tipo que diga la receta
 let y = setup.run(|| capa.product(&x));              // x W^T, con cualquier almacenamiento
@@ -393,7 +393,8 @@ w.save("modelo.gguf")?;
 - **`Recipe`:** `--dtype` se aplica a los tensores de dos o más ejes; los vectores (sesgos, normas) conservan su tipo. `--quant` se aplica a las matrices de las capas lineales, por nombre y forma: no toca embeddings ni normas. `PATRÓN=FORMATO` decide por nombre y manda sobre lo anterior. Un tensor que no llena los bloques del formato queda en el tipo de `--dtype`, o en `f16`.
 - **`weight` o `tensor`:** los formatos en bloques (MX, NVFP4, `NF4`, `FP4`, GPTQ, AWQ) solo multiplican, así que `Weights::tensor` los abre y `Weights::weight` los deja como están.
 - **Guardar:** `.gguf` admite los tipos de GGUF; `.safetensors`, los no cuantizados y los bloques que tienen nombre en Hugging Face; `.bpk`, los de Burn. Si el formato no admite un tipo da error antes de escribir. Guardar reúne todos los tensores en memoria.
-- **Cuantizar** corre en la CPU, y los formatos que piden matriz de importancia no se pueden elegir aquí.
+- **Cuantizar** corre en la CPU. `Weights::imatrix` o `--imatrix ARCHIVO` dan la [matriz de importancia](#matriz-de-importancia); un peso que no esté en ella se cuantiza sin importancias, o da error en los formatos que la exigen.
+- **GGUF recientes:** `llama-quantize` b13548 escribe cuatro ejes en todos los tensores, con unos de relleno. Al leer se quitan si todos tienen cuatro y alguno es un vector.
 
 ## Archivos generados
 
@@ -410,6 +411,8 @@ w.save("modelo.gguf")?;
 | `tests/data/torch_nms.safetensors`, `crates/forja-vision/tests/data/vision.safetensors` | `python scripts/gen_vision_fixtures.py`, con OpenCV, SciPy y torchvision |
 | `src/quant/grids.rs`, `src/backend/native/grids.c` | `python scripts/gen_ggml_grids.py DIR`, con `ggml-common.h` y `ggml-quants.c` de llama.cpp b13548 en `DIR`; después, el PTX |
 | `tests/data/ggml.safetensors` | `python scripts/gen_ggml_fixtures.py DIR`, con las bibliotecas de llama.cpp en `DIR` |
+| `tests/data/calibrate_gptq.safetensors`, `calibrate_awq.safetensors` | `python scripts/gen_calibrate_fixtures.py gptq` y `awq`, cada uno en su entorno; las versiones están al principio del script |
+| `tests/data/imatrix.gguf`, `imatrix.dat` | `FORJA_IMATRIX_OUT=a.gguf cargo test --test calibrate -- --ignored`; después `llama-imatrix -m MODELO --in-file a.gguf -o imatrix.gguf`, y otra vez con `--output-format dat`. Pide un modelo, cualquiera, aunque no lo usa |
 | `tests/data/torch.safetensors` | `python scripts/gen_fixtures.py`, con PyTorch |
 | `tests/data/torch_ops.safetensors` | `python scripts/gen_ops_fixtures.py`, con PyTorch |
 | `tests/data/torch_tensor.safetensors` | `python scripts/gen_tensor_fixtures.py`, con PyTorch |
@@ -493,8 +496,26 @@ PyTorch 2.16 en CPU satura E4M3FN y usa `0x7f` para NaN positivo en E5M2, mientr
 
 `IQ1_*`, `IQ2_*` e `IQ3_*` guardan, en vez de cada código, el número de una combinación de 8 (o 4) dentro de una tabla. Las seis tablas ocupan 9 KB empaquetadas por niveles, y todos los kernels comparten una copia: memoria global en CUDA y HIP, `__constant` en OpenCL y un buffer de almacenamiento en WebGPU. `ksigns_iq2xs` no se guarda, porque el octavo signo es la paridad de los otros siete.
 
-- **Matriz de importancia:** `Tensor::quantize(tipo, Some(&importancia))` recibe un valor por elemento de la última dimensión. Para una capa lineal es la media de los cuadrados de sus entradas. Como en ggml, `IQ1_S`, `IQ2_XXS` e `IQ2_XS` la exigen y sin ella fallan con un mensaje; los otros cuatro la usan si está.
+- **Matriz de importancia:** `IQ1_S`, `IQ2_XXS` e `IQ2_XS` la exigen, como en ggml, y sin ella fallan con un mensaje; los otros cuatro la usan si está.
 - **Una diferencia con ggml, a propósito:** si un bloque de `IQ3_S` tiene 32 ceros seguidos (un tramo entero) y después otros valores, ggml b13548 escribe el resto del bloque 32 posiciones antes de su sitio y esos pesos se pierden. forja-rs los escribe donde tocan. Los archivos GGUF ya hechos se leen igual que en ggml. Sigue en llama.cpp `70138320c` (2026-12-23); está avisado en el issue [#32401](https://github.com/ggml-org/llama.cpp/issues/32401) y lo corrige el PR [#32676](https://github.com/ggml-org/llama.cpp/pull/32676), sin fusionar.
+
+## Matriz de importancia
+
+Dice cuánto cuenta el error de cada columna de un peso: la media de los cuadrados de la entrada que multiplica, medida con texto típico. `Tensor::quantize(tipo, Some(&importancia))` recibe un valor por elemento de la última dimensión.
+
+- **Formatos:** todos los de GGUF que tienen algo que elegir, con los mismos bytes que ggml b13548. `Q8_0`, `MXFP4`, `TQ1_0` y `TQ2_0` dan lo mismo con ella que sin ella, también en ggml.
+- **Archivos:** `io::Imatrix` lee y escribe los de `llama-imatrix`, en GGUF y en el `.dat` antiguo. El `.dat` guarda textos en vez de filas y no tiene las sumas sin elevar al cuadrado.
+- **Calcularla:** `Imatrix::add(nombre, &entrada)` por cada producto; `merge` junta varias. En un modelo con expertos, cada uno tiene sus importancias.
+
+## Calibrar GPTQ y AWQ
+
+`forja::calibrate` elige los códigos con las entradas de cada capa; `QuantLinear::save` los guarda con los nombres de Hugging Face, y `config()` y `awq_config()` dan el `quantization_config`.
+
+- **GPTQ:** `Gram` acumula `X^T X` en el dispositivo y `Gptq::quantize` redondea en la CPU. Da los pasos de la formulación habitual con una sola factorización: con `H = R R^T` y `R` triangular superior, cada columna compensa los errores de las anteriores. `Order::Groups` (por defecto) es el `act_group_aware` de GPTQModel; `Order::Energy`, `desc_act`.
+- **AWQ:** `awq_scales` y `awq_clip` hacen las dos búsquedas de AutoAWQ. Mover los factores a la capa anterior es cosa del producto, que sabe cuál es.
+- **Escalas en `f16`:** se redondean antes de elegir los códigos, no al guardar. Los archivos las llevan en `f16`.
+- **Límites:** 2, 4 y 8 bits, y grupos múltiplos de 16 o la fila entera. AWQ se guarda solo en 4 bits y con un número de salidas múltiplo de 8.
+- **Comprobado** en `tests/calibrate.rs`: GPTQ contra una versión de libro en `f64` y contra GPTQModel 7.15; AWQ contra AutoAWQ 0.2.9, paso a paso. Con modelos enteros, en `docs/RESULTADOS.md` de inferllm-rs.
 
 ## Código de terceros
 

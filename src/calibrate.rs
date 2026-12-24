@@ -399,7 +399,7 @@ impl Gptq {
     fn factor(&self, h: &[f64], energy: &[f64], perm: &[usize]) -> Result<Vec<f32>> {
         let k = perm.len();
         let mean = energy.iter().sum::<f64>() / k as f64;
-        if !mean.is_finite() || !(self.damp > 0.0) {
+        if !mean.is_finite() || self.damp.is_nan() || self.damp <= 0.0 {
             return Err(Error::Numeric(format!(
                 "GPTQ with damping {} and inputs of mean square {mean}",
                 self.damp
