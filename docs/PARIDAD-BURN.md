@@ -778,7 +778,7 @@ Las features de `burn/Cargo.toml`. En forja-rs: `std`, `gpu`, `webgl`, `native` 
 | equivalente | `autodiff` | siempre incluida |  |
 | equivalente | `capture`, `fusion` | siempre activos: `Device::set_fusion` y `Graph::capture` |  |
 | equivalente | `rayon`, `simd` | siempre activos: el crate `gemm`, núcleos propios y Rayon |  |
-| equivalente | `x86-v4` | núcleos propios con AVX-512 elegidos en ejecución; en `gemm`, AVX2 |  |
+| equivalente | `x86-v4` | siempre activo y elegido en ejecución: el de `gemm` y núcleos propios con AVX-512 |  |
 | equivalente | `cuda`, `rocm` | feature `native`: `cuda:N`, `hip:N` y además `opencl:N`, sin SDK al compilar |  |
 | equivalente | `vulkan`, `webgpu`, `wgpu` | feature `gpu`: `gpu:N` con Vulkan, Metal, DX12 o WebGPU |  |
 | equivalente | `metal`, `wgpu-msl` | feature `gpu`, por wgpu; sin probar en un Mac |  |

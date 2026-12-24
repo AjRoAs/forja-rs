@@ -584,15 +584,15 @@ En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empeza
 
 ### Difusión en media precisión
 
-`autocast` en CUDA (RTX 5060 Ti), contra diffusers 0.43.0 con PyTorch 2.16.0, una imagen, en segundos. Tres rondas alternadas con la máquina a carga 28-40; mediana de la última pasada.
+`autocast` en CUDA (RTX 5060 Ti), contra diffusers 0.43.0 con PyTorch 2.16.0, una imagen. Segundos de la mejor de 24-32 pasadas en 3-4 rondas alternadas (el `f16` de forja-rs, justo después), con otros procesos usando de 7 a 19 núcleos. Entre paréntesis, GB de VRAM del proceso con todas las redes cargadas. Detalle por etapas y en los demás dispositivos, en [imagine-rs](../../imagine-rs/README.md#velocidad-y-memoria).
 
-| | forja-rs `f32` | forja-rs `f16` | PyTorch `f32` | PyTorch `f16` |
-|---|---:|---:|---:|---:|
-| SD Turbo, 512x512, 1 paso | 0,46 | 0,28 | **0,28** | **0,17** |
-| DiT-XL/2, 256x256, 10 pasos | 0,68 | 0,32 | **0,54** | 0,50 (0,175 sin carga) |
+| | forja-rs `f32` | forja-rs `f16` | PyTorch `f32` | PyTorch TF32 (de fábrica) | PyTorch `f16` |
+|---|---:|---:|---:|---:|---:|
+| SD Turbo, 512x512, 1 paso | **0,26** (6,6) | 0,21 (4,3) | 0,53 (8,3) | 0,27 (7,9) | **0,13** (4,0) |
+| DiT-XL/2, 256x256, 10 pasos | 0,57 (4,0) | 0,26 (2,3) | 0,64 (4,1) | **0,54** (4,3) | **0,18** (2,2) |
 
-- **PyTorch gana.** En DiT con `f16` parece perder solo porque la CPU ocupada le frena al lanzar los núcleos: con la máquina a carga 4 tardó 0,175 s, y SD Turbo 0,13. forja-rs no se ha medido sin carga con esta versión. La columna `f32` de SD Turbo es anterior a [Winograd](#convoluciones-de-3x3-contra-tf32): con él tarda 0,285 s.
-- **Lo que queda en SD** está sobre todo en el VAE (0,20 contra 0,09 s): sumas, normalizaciones y ventanas, que siguen en `f32` o pasan por memoria.
+- **En `f32` van a la par, y en `f16` gana PyTorch** por 1,5-1,6 veces.
+- **Lo que queda en SD** está sobre todo en el VAE (0,14 contra 0,09 s): sumas, normalizaciones y ventanas, que siguen en `f32` o pasan por memoria.
 - **Precisión:** en `f16` y `bf16` forja-rs queda más cerca de la imagen de referencia que PyTorch en el mismo tipo ([tabla](../../imagine-rs/README.md#dispositivo-tipo-y-cuantización)), porque solo redondea los operandos de los productos.
 - **LLM:** en inferllm-rs, `--dtype f16` lee un prompt de 512 tokens de 1,6 a 2,6 veces más rápido (Qwen3-0.6B `f32`: de 8.000 a 20.700 tokens/s; Qwen3-4B `Q4_K_M`: de 1.050 a 2.140). Al generar solo gana con pesos sin cuantizar.
 

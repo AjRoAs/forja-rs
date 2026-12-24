@@ -645,7 +645,7 @@ equiv: autodiff | siempre incluida
 equiv: fusion capture | siempre activos: `Device::set_fusion` y `Graph::capture`
 no: autotune autotune-checks | elegir kernels midiendo en cada máquina. Medido: las reglas fijas pierden un 1 % frente a la mejor opción en CUDA y HIP, y con la máquina ocupada la medida elige mal
 equiv: simd rayon | siempre activos: el crate `gemm`, núcleos propios y Rayon
-equiv: x86-v4 | núcleos propios con AVX-512 elegidos en ejecución; en `gemm`, AVX2
+equiv: x86-v4 | siempre activo y elegido en ejecución: el de `gemm` y núcleos propios con AVX-512
 igual: apple-amx | la feature del mismo nombre; solo se ha comprobado que compila
 falta remoto: remote remote-server remote-websocket | ejecución remota
 equiv: cuda rocm | feature `native`: `cuda:N`, `hip:N` y además `opencl:N`, sin SDK al compilar
