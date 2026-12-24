@@ -199,6 +199,7 @@ mod wide_dots;
 mod x86 {
     use super::*;
     use std::arch::x86_64::*;
+    use std::ops::Range;
 
     pub fn has_avx2() -> bool {
         is_x86_feature_detected!("avx2")
@@ -700,8 +701,9 @@ mod x86 {
         }
     }
 
-    /// 8 weight rows, starting at row `r` of `b`, times a band: an outer product, where one
-    /// instruction multiplies 4 weights by the 64 activations they meet.
+    /// Adds to `out` 8 weight rows, starting at row `r` of `b`, times a band, for elements `part` of
+    /// the rows: an outer product, where one instruction multiplies 4 weights by the 64 activations
+    /// they meet.
     ///
     /// The sizes of the format are constants, or the inner loop would divide by them. `MIN`: it has
     /// minimums and no zero point. `UNIT`: all its integer scales are 1.
@@ -712,12 +714,14 @@ mod x86 {
     unsafe fn band8<const GROUP: usize, const SUB: usize, const MIN: bool, const UNIT: bool>(
         zero: i32,
         k: usize,
+        part: Range<usize>,
         b: &Blocks,
         r: usize,
         x: &Band,
         out: &mut [[f32; 16]; 8],
     ) {
         assert!(x.q.len() == k * 16 && x.sums.len() == k && k.is_multiple_of(GROUP));
+        assert!(part.end <= k && part.start.is_multiple_of(GROUP));
         assert!(b.codes.len() >= (r + 8) * k && (!MIN || GROUP == 32 || x.pairs.len() == k / SUB * 16));
         // Groups of 32 with a minimum take it from the rounded sums, as ggml's `Q8_1` blocks do.
         let half_min = MIN && GROUP == 32;
@@ -730,7 +734,10 @@ mod x86 {
             let (subs, groups) = (k / SUB, k / GROUP);
             let load = |at: usize| _mm512_loadu_si512(x.sums.as_ptr().add(at).cast());
             let mut total = [_mm512_setzero_ps(); 8];
-            for g in 0..groups {
+            for (total, out) in total.iter_mut().zip(&*out) {
+                *total = _mm512_loadu_ps(out.as_ptr());
+            }
+            for g in part.start / GROUP..part.end / GROUP {
                 let mut scaled = [none; 8];
                 for s in g * GROUP / SUB..(g + 1) * GROUP / SUB {
                     let mut t = [none; 8];
@@ -802,6 +809,9 @@ mod x86 {
     pub fn bands(job: &Job, wide: bool) {
         /// Weight rows per task, a multiple of 8: unpacked, they stay in the second-level cache.
         const ROWS: usize = 32;
+        /// Elements of the rows at a time: the part of a band stays in the first-level cache while
+        /// all the weight rows of the task pass over it.
+        const PART: usize = 1024;
         let &Job { f, m, k, n, .. } = job;
         let unit = f.group == 32 || matches!(job.dtype, DType::TQ1_0 | DType::TQ2_0);
         let band8 = match (f.group, f.sub, f.zero == 0, unit) {
@@ -838,10 +848,13 @@ mod x86 {
                 };
                 for (i, band) in bands.iter().enumerate() {
                     let mut res = [[[0.0; 16]; 8]; ROWS / 8];
-                    // The last rows of a short group are left over from the previous task and only
-                    // reach results that are not written.
-                    for (r, res) in (0..count).step_by(8).zip(&mut res) {
-                        unsafe { band8(f.zero, k, b, r, band, res) };
+                    for at in (0..k).step_by(PART) {
+                        let part = at..(at + PART).min(k);
+                        // The last rows of a short group are left over from the previous task and
+                        // only reach results that are not written.
+                        for (r, res) in (0..count).step_by(8).zip(&mut res) {
+                            unsafe { band8(f.zero, k, part.clone(), b, r, band, res) };
+                        }
                     }
                     for (c, res) in res.as_flattened()[..count].iter().enumerate() {
                         for (j, &y) in res[..(m - i * 16).min(16)].iter().enumerate() {
