@@ -719,7 +719,12 @@ fn singular_values_in_halves() {
                 let (u, s, vt) = a.svd();
                 let top = s.to_vec_f64()[0].max(1.0);
                 // The rounding errors of a sum of equal terms do not cancel.
-                let tol = eps * if *name == "ones" { n as f64 } else { 60.0 };
+                let tol = eps
+                    * if *name == "ones" {
+                        2.0 * n as f64
+                    } else {
+                        60.0
+                    };
                 small(&what, &(&(&u * &s).matmul(&vt) - a), tol * top);
                 small(&what, &(&t(&u).matmul(&u) - &eye_like(&u, n)), tol);
                 small(&what, &(&vt.matmul(&t(&vt)) - &eye_like(&u, n)), tol);

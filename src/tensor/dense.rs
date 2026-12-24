@@ -546,26 +546,25 @@ fn reflector<T: Real>(x: &mut [T]) -> T {
     let alpha = head[0].wide();
     let squares = T::squares(tail);
     let all = alpha * alpha + squares;
-    let beta = if (1e-280..1e290).contains(&all) && squares > 0.0 || all.is_nan() {
-        -all.root().copysign(alpha)
-    } else {
-        // Scaled, so that squares neither overflow nor vanish.
-        let largest = tail.iter().fold(0.0f64, |m, v| m.max(v.wide().abs()));
-        if largest == 0.0 {
-            return T::ZERO;
-        }
-        let scale = largest.max(alpha.abs());
-        let squares: f64 = tail.iter().map(|v| (v.wide() / scale).powi(2)).sum();
-        -(scale * (squares + (alpha / scale).powi(2)).root()).copysign(alpha)
-    };
-    let d = alpha - beta;
-    if d.abs() > 1e-30 && T::from_wide(d).wide().is_finite() {
-        T::divide(tail, T::from_wide(d));
-    } else {
-        tail.iter_mut()
-            .for_each(|v| *v = T::from_wide(v.wide() / d));
+    if (1e-60..1e290).contains(&all) && squares > 0.0 || all.is_nan() {
+        let beta = -all.root().copysign(alpha);
+        T::divide(tail, T::from_wide(alpha - beta));
+        head[0] = T::from_wide(beta);
+        return T::from_wide((beta - alpha) / beta);
     }
-    head[0] = T::from_wide(beta);
+    // Scaled, so that squares neither overflow nor vanish.
+    let largest = tail.iter().fold(0.0f64, |m, v| m.max(v.wide().abs()));
+    if largest == 0.0 {
+        return T::ZERO;
+    }
+    let scale = largest.max(alpha.abs());
+    let squares: f64 = tail.iter().map(|v| (v.wide() / scale).powi(2)).sum();
+    let alpha = alpha / scale;
+    let beta = -(squares + alpha * alpha).root().copysign(alpha);
+    for v in tail {
+        *v = T::from_wide(v.wide() / scale / (alpha - beta));
+    }
+    head[0] = T::from_wide(beta * scale);
     T::from_wide((beta - alpha) / beta)
 }
 

@@ -71,6 +71,16 @@ fn dot_columns<T: Real>(y: &mut [T], m: &[T], ld: usize, x: &[T]) {
     }
 }
 
+/// [`reflector`] for a matrix whose largest element is about 1. What is left of one without full
+/// rank are rounding errors, and then those of rounding errors, down to numbers without digits:
+/// these count as 0.
+fn reflect<T: Real>(x: &mut [T]) -> T {
+    if T::squares(x) < 1e-60 {
+        x.fill(T::ZERO);
+        return T::ZERO;
+    }
+    reflector(x)
+}
 /// `a = q b p^T` with `b` upper bidiagonal: `d` on the diagonal and `e` right of it. Gives the
 /// reflectors of `q` and of `p`.
 fn reduce<T: Real>(
@@ -101,7 +111,7 @@ fn reduce<T: Real>(
             let c = &mut a[(at + i) * n + at + i..][..r - i];
             add_columns(c, &v[i..], r, &yi[..i], -T::ONE);
             add_columns(c, &x[i..], r, &ui[..i], -T::ONE);
-            let tau = reflector(c);
+            let tau = reflect(c);
             taus[0][i] = tau;
             d[at + i] = c[0].wide();
             let vi = &mut v[i * r..][..r];
@@ -151,7 +161,7 @@ fn reduce<T: Real>(
             let line = &mut row[after..];
             add_columns(line, &y[after..], r, &vi[..i + 1], -T::ONE);
             add_columns(line, &u[after..], r, &xi[..i], -T::ONE);
-            let tau = reflector(line);
+            let tau = reflect(line);
             taus[1][i] = tau;
             e[at + i] = line[0].wide();
             line[0] = T::ONE;
@@ -388,9 +398,11 @@ fn join<T: Real>(p: &Piece, d: &[f64], e: &[f64], s: &mut [f64], u: Mat<T>, v: M
 
     // Values that the row does not change, or so close that a rotation leaves one unchanged.
     let largest = poles[poles.len() - 1].d.max(alpha.abs()).max(beta.abs());
-    let tol = 4.0 * T::EPSILON * largest;
+    // The largest element of the whole matrix is about 1, and the fourth powers below must not
+    // vanish.
+    let tol = (4.0 * T::EPSILON * largest).max(1e-60);
     if zero.abs() <= tol {
-        zero = tol.max(f64::MIN_POSITIVE);
+        zero = tol;
     }
     let mut kept = vec![Pole {
         d: 0.0,
