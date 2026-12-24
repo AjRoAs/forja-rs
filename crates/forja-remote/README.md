@@ -44,23 +44,23 @@ Lo demás no cambia: tensores, gradientes, optimizadores y `Setup --device` func
 
 ## Lo que cuesta la distancia
 
-Las operaciones se envían sin esperar respuesta. **Solo leer un valor cuesta un viaje**, así que entrenar apenas nota la distancia si no se lee la pérdida en cada paso.
+Las operaciones se envían sin esperar respuesta. **Solo leer un valor cuesta un viaje**, así que al entrenar la distancia pesa poco si no se lee la pérdida en cada paso.
 
-Medido con `examples/remote_bench` entre dos procesos de la misma máquina, a carga 26-36. La distancia se simula retrasando los bytes. **Son orientativos: no se ha probado entre dos máquinas ni con una red de verdad.**
+Medido con `examples/remote_bench` entre dos procesos de la misma máquina, a carga 33-44 y con la GPU compartida. La distancia se simula retrasando los bytes. **Son orientativos: no se ha probado entre dos máquinas ni con una red de verdad.**
 
-| RTX 5060 Ti (CUDA) | Local | Otro proceso | A 1 ms | A 10 ms |
-|---|---:|---:|---:|---:|
-| Un viaje, mediana (ms) | | 0,019 | 1,55 | 11,1 |
-| Operación y lectura, la mejor (ms) | 0,33 | 0,11 | 1,77 | 10,6 |
-| Operación sin leer, en cadena (us) | 4,7 | 7,0 | 8,9 | 14,5 |
-| Subir (MiB/s) | 1997 | 403 | 388 | 128 |
-| Bajar (MiB/s) | 3168 | 571 | 602 | 185 |
-| Época de MNIST, 3 rondas (s) | 2,63-2,85 | 2,58-3,08 | 2,11-3,15 | 2,13-3,34 |
+| RTX 5060 Ti (CUDA) | Local | Otro proceso | A 10 ms |
+|---|---:|---:|---:|
+| Un viaje, mediana (ms) | | 0,024 | 10,7 |
+| Operación y lectura, mediana (ms) | 0,015 | 0,108 | 12,7 |
+| Operación sin leer, en cadena (us) | 7,0 | 11,4 | 14,4 |
+| Subir (MiB/s) | 1091 | 181 | 239 |
+| Bajar (MiB/s) | 1685 | 417 | 374 |
+| Época de MNIST, 3 rondas (s) | 0,68-1,21 | 1,01-1,24 | 1,12-1,27 |
 
 - **Los pesos salen idénticos, bit a bit,** a los del mismo dispositivo en local: una época entera en CUDA y en CPU, en las tres rondas.
-- **Una época son 152 000 peticiones y 193 MB subidos,** casi todo imágenes.
-- **Las diferencias de MNIST entre columnas son ruido:** otros programas usaban la GPU. Dentro de él no se ve el coste de la distancia.
-- **Mover tensores grandes sí se nota:** 5 veces más lento que en local, sin contar la red.
+- **Entrenar en remoto cuesta algo:** la mejor época remota tarda 1,5 veces lo que la mejor local. MNIST es un mal caso, porque son operaciones muy cortas; con la GPU muy ocupada la diferencia no se ve.
+- **De 0 a 10 ms de distancia casi no cambia:** 152 000 peticiones y solo 14 esperas por época.
+- **Mover tensores grandes se nota:** de 4 a 6 veces más lento que en local, sin contar la red.
 
 Para repetirlo:
 

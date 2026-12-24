@@ -625,13 +625,13 @@ En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empeza
 
 ### Un dispositivo remoto
 
-Una época de MNIST en la RTX 5060 Ti por CUDA, en local y desde otro proceso de la misma máquina, con la distancia simulada. Segundos en 3 rondas, con otros programas usando la GPU y carga de 26 a 36:
+Una época de MNIST en la RTX 5060 Ti por CUDA, en local y desde otro proceso de la misma máquina, con la distancia simulada. Segundos en 3 rondas, con la GPU compartida y carga de 33 a 44:
 
-| Local | Otro proceso | A 1 ms | A 10 ms |
-|---:|---:|---:|---:|
-| 2,63-2,85 | 2,58-3,08 | 2,11-3,15 | 2,13-3,34 |
+| Local | Otro proceso | A 10 ms |
+|---:|---:|---:|
+| 0,68-1,21 | 1,01-1,24 | 1,12-1,27 |
 
-Los pesos son los mismos, bit a bit. Las diferencias son ruido. Lo que sí cuesta es leer un valor (un viaje) y mover tensores grandes (unos 400 MiB/s al subir contra 2000 en local): [tabla entera](../crates/forja-remote/README.md#lo-que-cuesta-la-distancia). No se ha comparado con `burn-remote` ni con el RPC de PyTorch.
+Los pesos son los mismos, bit a bit. La mejor época remota tarda 1,5 veces lo que la mejor local, y la distancia apenas añade. Cuesta más leer un valor (un viaje) y mover tensores grandes (de 4 a 6 veces más lento): [tabla entera](../crates/forja-remote/README.md#lo-que-cuesta-la-distancia). No se ha comparado con `burn-remote` ni con el RPC de PyTorch.
 
 ### Un modelo repartido
 
