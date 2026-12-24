@@ -293,5 +293,16 @@ fn lstm_agrees_with_the_cpu() {
                 [y, h1, c1, z, h2, c2, p, h3, c3].iter().map(Tensor::to_vec).collect()
             });
         }
+        let layers = nn::Lstm::new(11, hidden, 2, true, &mut Rng::new(21), &cpu);
+        let mut r = |shape: &[usize]| &Tensor::randn(shape, &mut rng, &cpu) * 0.3;
+        let state = [r(&[4, batch, hidden]), r(&[4, batch, hidden])];
+        compare(&format!("both ways, {batch} x {time} x {hidden}"), 2e-5, |d| {
+            let mut on_device = nn::Lstm::new(11, hidden, 2, true, &mut Rng::new(21), d);
+            on_device.weights.iter_mut().flatten().zip(layers.weights.iter().flatten()).for_each(|(p, w)| p.set(&w.get().to_device(d)));
+            let (x, [h, c]) = (x.to_device(d), state.each_ref().map(|s| s.to_device(d)));
+            let run = || on_device.run_from(&x, Some((&h, &c)));
+            let ((y, h1, c1), (z, h2, c2)) = (no_grad(run), run());
+            [y, h1, c1, z, h2, c2].iter().map(Tensor::to_vec).collect()
+        });
     }
 }

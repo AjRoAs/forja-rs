@@ -249,11 +249,14 @@ pub struct Scaling<'a> {
 /// What [`Backend::lstm`] runs through.
 #[derive(Clone, Copy, Debug)]
 pub struct Sequence {
+    /// Sequences of each direction.
     pub batch: usize,
     pub time: usize,
     pub hidden: usize,
     /// From the last step to the first.
     pub reverse: bool,
+    /// 2 for a bidirectional layer, whose second half runs the other way.
+    pub dirs: usize,
 }
 
 /// A CPU kernel: input buffers and parameters to the output, all as 32-bit words.
@@ -566,11 +569,11 @@ pub trait Backend: Send + Sync {
     fn lstm_cell(&self, _gates: &Buf, _c: &Buf, _peephole: Option<&Buf>, _batch: usize, _hidden: usize) -> Option<Buf> {
         None
     }
-    /// A whole direction of an LSTM layer, for inference: `gates` `[batch, time, 4 * hidden]` holds
-    /// the products with the input, bias included, in PyTorch's order `i, f, g, o`, `w`
-    /// `[4 * hidden, hidden]` the recurrent weights and `state` the first `h` and `c`
-    /// `[batch, hidden]`. Returns the outputs `[batch, time, hidden]` and after them the last `h` and
-    /// the last `c`. `None` as for [`Backend::softmax`].
+    /// A whole LSTM layer, for inference: `gates` `[dirs * batch, time, 4 * hidden]` holds the
+    /// products with the input, bias included, in PyTorch's order `i, f, g, o`, `w`
+    /// `[dirs, 4 * hidden, hidden]` the recurrent weights and `state` the first `h` and `c`
+    /// `[dirs * batch, hidden]`. Returns the outputs `[dirs * batch, time, hidden]` and after them
+    /// the last `h` and the last `c`. `None` as for [`Backend::softmax`].
     fn lstm(&self, _gates: &Buf, _w: &Buf, _state: [&Buf; 2], _s: Sequence) -> Option<Buf> {
         None
     }

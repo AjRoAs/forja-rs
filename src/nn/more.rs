@@ -322,7 +322,7 @@ pub(super) fn lstm_cells(
     if let Some(b) = bias {
         xs = &xs + b;
     }
-    if usual && peephole.is_none() && let Some([y, h, c]) = Tensor::lstm_sequence(&xs, w_hh, [h0, c0], reverse) {
+    if usual && peephole.is_none() && let Some([y, h, c]) = Tensor::lstm_sequence(&xs, w_hh, [h0, c0], reverse, 1) {
         return (y, h, c);
     }
     let (mut h, mut c) = (h0.clone(), c0.clone());

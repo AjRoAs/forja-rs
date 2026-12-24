@@ -227,12 +227,12 @@ KERNEL lstm_cell(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* c, 
     o[i] = i % (2 * n) < n ? F(tanh)(now) / (1.0f + F(exp)(-(z[3 * n] + w2 * now))) : now;
 }
 
-// v: len, hidden. Weights [4 * hidden, hidden] as [columns / 4, 4 * hidden, 4], filled up with
-// zeros: items next to each other then read values next to each other, four at a time.
+// v: len, hidden, len of a direction. The weights [4 * hidden, hidden] of each direction as
+// [columns / 4, 4 * hidden, 4], filled up with zeros: items next to each other then read values next to each other, four at a time.
 KERNEL lstm_weights(GLOBAL float* o, GLOBAL const float* w, Params p) {
     ITEM;
-    idx n = p.v[1], rows = 4 * n, j = i / 4 / rows * 4 + i % 4;
-    o[i] = j < n ? w[i / 4 % rows * n + j] : 0.0f;
+    idx n = p.v[1], rows = 4 * n, d = i / p.v[2], e = i % p.v[2], j = e / 4 / rows * 4 + e % 4;
+    o[i] = j < n ? w[(d * rows + e / 4 % rows) * n + j] : 0.0f;
 }
 #define DOT4(u, v, acc) FMA(u.x, v.x, FMA(u.y, v.y, FMA(u.z, v.z, FMA(u.w, v.w, acc))))
 
@@ -240,16 +240,17 @@ KERNEL lstm_weights(GLOBAL float* o, GLOBAL const float* w, Params p) {
 #define STEP_ROWS (GROUP / 4)
 #define STEP_UNITS (GROUP / 16)
 
-// v: batch, time, hidden, position of the step, where the h before it starts in o and how far apart
-// those of two sequences are. One step, with
-// groups over batch and units, for layers with too many weights for a single group. The arguments
-// are those of `lstm`, whose states it updates.
+// v: as `lstm`, without the number of steps. One step, with groups over sequences and units, for
+// layers with too many weights for a single group. The arguments are those of `lstm`; of the
+// states it updates only c, since h is the output of the step before.
 KERNEL lstm_step(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w, Params p) {
     SHARED float r[GROUP];
     idx t = LOCAL_ID, time = p.v[1], n = p.v[2], per = (n + STEP_UNITS - 1) / STEP_UNITS;
     idx b = GROUP_ID / per, row = t % STEP_ROWS, lane = t / STEP_ROWS;
     idx unit = GROUP_ID % per * STEP_UNITS + row % STEP_UNITS, q = row / STEP_UNITS * n + unit;
-    GLOBAL const float* h = o + p.v[4] + b * p.v[5];
+    idx step = p.v[3], back = p.v[5] ^ (b / p.v[6]), at = back ? time - 1 - step : step;
+    GLOBAL const float* h = o + (step == 0 ? p.v[0] * time + b : b * time + (back ? at + 1 : at - 1)) * n;
+    w += b / p.v[6] * p.v[7];
     float acc = 0.0f;
     if (unit < n) {
         for (idx j = 4 * lane; j < n; j += 16) {
@@ -265,7 +266,7 @@ KERNEL lstm_step(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w, 
     SYNC;
     if (lane == 0 && unit < n) {
         acc = r[t] + r[t + STEP_ROWS] + (r[t + 2 * STEP_ROWS] + r[t + 3 * STEP_ROWS]);
-        acc += z[(b * time + p.v[3]) * 4 * n + q];
+        acc += z[(b * time + at) * 4 * n + q];
         r[t] = acc;
     }
     SYNC;
@@ -274,7 +275,7 @@ KERNEL lstm_step(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w, 
         float in = 1.0f / (1.0f + F(exp)(-r[t])), keep = 1.0f / (1.0f + F(exp)(-r[t + STEP_UNITS]));
         float now = keep * *c + in * F(tanh)(r[t + 2 * STEP_UNITS]);
         *c = now;
-        o[(b * time + p.v[3]) * n + unit] = F(tanh)(now) / (1.0f + F(exp)(-r[t + 3 * STEP_UNITS]));
+        o[(b * time + at) * n + unit] = F(tanh)(now) / (1.0f + F(exp)(-r[t + 3 * STEP_UNITS]));
     }
 }
 
@@ -282,10 +283,11 @@ KERNEL lstm_step(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w, 
 #define LSTM_MAX 256
 #define LSTM_OWN (LSTM_MAX / GROUP)
 
-// v: batch, time, hidden, first step, steps, whether time runs backwards. One group runs a whole
-// sequence, since a launch per step costs more than the step. z [batch, time, 4 * hidden] holds the
-// products with the input, w the recurrent weights as `lstm_weights` lays them out. o has the outputs [batch, time, hidden], then the
-// states h and c [batch, hidden], which are read at the start and written at the end.
+// v: sequences, time, hidden, first step, steps, whether time runs backwards, sequences per
+// direction, weights per direction. The second direction runs the other way. One group runs a whole
+// sequence, since a launch per step costs more than the step. z [sequences, time, 4 * hidden] holds the
+// products with the input, w the recurrent weights as `lstm_weights` lays them out. o has the outputs [sequences, time, hidden], then the
+// states h and c [sequences, hidden], which are read at the start and written at the end.
 KERNEL lstm(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w, Params p) {
     SHARED float h[LSTM_MAX] __attribute__((aligned(16)));
     SHARED float gates[4 * LSTM_MAX];
@@ -301,8 +303,10 @@ KERNEL lstm(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w, Param
     SYNC;
     z += g * time * 4 * n;
     o += g * time * n;
+    w += g / p.v[6] * p.v[7];
+    idx back = p.v[5] ^ (g / p.v[6]);
     for (idx step = p.v[3]; step < p.v[3] + p.v[4]; step++) {
-        idx at = p.v[5] ? time - 1 - step : step;
+        idx at = back ? time - 1 - step : step;
         for (idx r = t; r < 4 * n; r += GROUP) {
             float acc = z[at * 4 * n + r];
             // Four blocks on their way at a time: one by one, the item waits for each.

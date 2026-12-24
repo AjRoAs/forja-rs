@@ -139,6 +139,9 @@ impl Lstm {
         x: &Tensor,
         state: Option<(&Tensor, &Tensor)>,
     ) -> (Tensor, Tensor, Tensor) {
+        if let Some(all) = self.run_both_ways(x, state) {
+            return all;
+        }
         let dirs = 1 + self.bidirectional as usize;
         let (y, [h, c]) = stack(x, self.layers, dirs, self.reverse, |x, i, backwards| {
             let [w_ih, w_hh, b_ih, b_hh] = &self.weights[i];
@@ -156,6 +159,30 @@ impl Lstm {
             (y, [h, c])
         });
         (y, h, c)
+    }
+
+    /// [`Lstm::run_from`] with both directions of every layer in one pass of the backend, which
+    /// saves half of the launches; `None` where that is not possible.
+    fn run_both_ways(&self, x: &Tensor, state: Option<(&Tensor, &Tensor)>) -> Option<(Tensor, Tensor, Tensor)> {
+        if !self.bidirectional || self.options != CellOptions::default() {
+            return None;
+        }
+        let &[batch, time, _] = x.shape() else { return None };
+        let (mut x, mut states) = (x.clone(), [Vec::new(), Vec::new()]);
+        for (l, pair) in self.weights.chunks(2).enumerate() {
+            let gates = |[w_ih, _, b_ih, b_hh]: &[Param; 4]| &x.matmul_t(&w_ih.get()) + &(&b_ih.get() + &b_hh.get());
+            let gates = concat(&[gates(&pair[0]), gates(&pair[1])], 0);
+            let w = concat(&[pair[0][1].get(), pair[1][1].get()], 0);
+            let first = |s: Option<&Tensor>| concat(&[0, 1].map(|d| initial(s, 2 * l + d, &x, self.hidden)), 0);
+            let first = [first(state.map(|s| s.0)), first(state.map(|s| s.1))];
+            let [y, h, c] = Tensor::lstm_sequence(&gates, &w, first.each_ref(), false, 2)?;
+            x = y.reshape(&[2, batch, time, self.hidden]).permute(&[1, 2, 0, 3]).reshape(&[batch, time, 2 * self.hidden]);
+            for (all, s) in states.iter_mut().zip([h, c]) {
+                all.push(s.reshape(&[2, batch, self.hidden]));
+            }
+        }
+        let [h, c] = states.map(|s| concat(&s, 0));
+        Some((x, h, c))
     }
 }
 

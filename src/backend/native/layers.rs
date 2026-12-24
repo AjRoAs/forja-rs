@@ -305,39 +305,45 @@ impl Native {
     }
 
     pub(super) fn lstm_sequence(&self, z: &Buf, w: &Buf, state: [&Buf; 2], s: Sequence) -> Option<Buf> {
-        let Sequence { batch, time, hidden, reverse } = s;
-        if batch * time * hidden == 0 {
+        let Sequence { batch, time, hidden, reverse, dirs } = s;
+        let count = batch * dirs;
+        if count * time * hidden == 0 {
             return None;
         }
-        let gates = 4 * hidden;
-        let len = gates * hidden.next_multiple_of(4);
-        let w = self.run(LSTM_WEIGHTS, &[raw(w)], params([len, hidden]), len);
-        let size = batch * hidden;
+        let weights = 4 * hidden * hidden.next_multiple_of(4);
+        let w = self.run(LSTM_WEIGHTS, &[raw(w)], params([dirs * weights, hidden, weights]), dirs * weights);
+        let size = count * hidden;
         let out: Buf = Arc::new(self.alloc(size * (time + 2)));
+        let state_at = |i: usize| view_params([size, size * (time + i), 1], vec![size], [vec![1]]);
+        let copy = size.div_ceil(self.0.driver.group());
         for (i, part) in state.into_iter().enumerate() {
-            let p = view_params([size, size * (time + i), 1], vec![size], [vec![1]]);
-            self.launch(SCATTER, &[raw(&out), raw(part)], p, size.div_ceil(self.0.driver.group()));
+            self.launch(SCATTER, &[raw(&out), raw(part)], state_at(i), copy);
         }
-        if hidden > LSTM_ONE_GROUP {
-            let units = self.0.driver.group() / 16;
-            // Where the h before a step starts, and how far apart those of two sequences are.
-            let mut before = (size * time, hidden);
-            for step in 0..time {
-                let at = if reverse { time - 1 - step } else { step };
-                let p = params([batch, time, hidden, at, before.0, before.1]);
-                self.launch(LSTM_STEP, &[raw(&out), raw(z), raw(&w)], p, batch * hidden.div_ceil(units));
-                before = (at * hidden, time * hidden);
+        let mems = [raw(&out), raw(z), raw(&w)];
+        let run = |first: usize, steps: usize| params([count, time, hidden, first, steps, reverse as usize, batch, weights]);
+        if hidden <= LSTM_ONE_GROUP {
+            let steps = (LSTM_WORK / weights).max(1);
+            for first in (0..time).step_by(steps) {
+                self.launch(LSTM, &mems, run(first, steps.min(time - first)), count);
             }
-            // The last h is also an output.
-            let last = self.gather(&out, &View { offset: before.0, sizes: vec![batch, hidden], strides: vec![before.1, 1] });
-            let p = view_params([size, size * time, 1], vec![size], [vec![1]]);
-            self.launch(SCATTER, &[raw(&out), raw(&last)], p, size.div_ceil(self.0.driver.group()));
             return Some(out);
         }
-        let steps = (LSTM_WORK / (gates * hidden)).max(1);
-        for first in (0..time).step_by(steps) {
-            let p = params([batch, time, hidden, first, steps.min(time - first), reverse as usize]);
-            self.launch(LSTM, &[raw(&out), raw(z), raw(&w)], p, batch);
+        let units = self.0.driver.group() / 16;
+        for step in 0..time {
+            self.launch(LSTM_STEP, &mems, run(step, 1), count * hidden.div_ceil(units));
+        }
+        // The last h, which is also an output, goes with the last c.
+        for d in 0..dirs {
+            let at = if reverse != (d == 1) { 0 } else { time - 1 };
+            let last = View {
+                offset: (d * batch * time + at) * hidden,
+                sizes: vec![batch, hidden],
+                strides: vec![time * hidden, 1],
+            };
+            let last = self.gather(&out, &last);
+            let len = batch * hidden;
+            let p = view_params([len, size * time + d * len, 1], vec![len], [vec![1]]);
+            self.launch(SCATTER, &[raw(&out), raw(&last)], p, len.div_ceil(self.0.driver.group()));
         }
         Some(out)
     }

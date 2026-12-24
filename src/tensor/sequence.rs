@@ -15,25 +15,27 @@ fn tracked(tensors: &[&Tensor]) -> bool {
 }
 
 impl Tensor {
-    /// One direction of an LSTM layer in one pass, when no gradient is wanted: the outputs
-    /// `[batch, time, hidden]` and the last `h` and `c` from the gates `[batch, time, 4 * hidden]`
-    /// (what the input and the biases add to them) and the recurrent weights `[4 * hidden, hidden]`.
+    /// An LSTM layer of `dirs` directions in one pass, when no gradient is wanted: the outputs
+    /// `[dirs * batch, time, hidden]` and the last `h` and `c` from the gates
+    /// `[dirs * batch, time, 4 * hidden]` (what the input and the biases add to them) and the
+    /// recurrent weights `[dirs * 4 * hidden, hidden]`. The second direction runs the other way.
     pub(crate) fn lstm_sequence(
         gates: &Tensor,
         w: &Tensor,
         [h, c]: [&Tensor; 2],
         reverse: bool,
+        dirs: usize,
     ) -> Option<[Tensor; 3]> {
         if !plain(&[gates, w, h, c]) {
             return None;
         }
-        let (batch, time, hidden) = (gates.shape()[0], gates.shape()[1], w.shape()[1]);
-        let s = Sequence { batch, time, hidden, reverse };
+        let (rows, time, hidden) = (gates.shape()[0], gates.shape()[1], w.shape()[1]);
+        let s = Sequence { batch: rows / dirs, time, hidden, reverse, dirs };
         let buf = gates.device().0.lstm(&gates.0.buf, &w.0.buf, [&h.0.buf, &c.0.buf], s)?;
-        let all = Tensor::leaf(gates.device(), buf, vec![batch * (time + 2), hidden], false);
-        let part = |from: usize, rows: usize| all.narrow(0, from, rows);
-        let y = part(0, batch * time).reshape(&[batch, time, hidden]);
-        Some([y, part(batch * time, batch), part(batch * (time + 1), batch)])
+        let all = Tensor::leaf(gates.device(), buf, vec![rows * (time + 2), hidden], false);
+        let part = |from: usize, len: usize| all.narrow(0, from, len);
+        let y = part(0, rows * time).reshape(&[rows, time, hidden]);
+        Some([y, part(rows * time, rows), part(rows * (time + 1), rows)])
     }
 
     /// `x / sqrt(mean(x^2) + eps) * scale` over the last axis, as long as `scale`: RMSNorm.
