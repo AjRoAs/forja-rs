@@ -76,29 +76,6 @@ fn max_grad(x: &T, o: &PoolOptions, g: &T, indices: &T) -> T {
     x.like(g.t.max_pool_input_grad(&indices.t, size, o))
 }
 
-/// Averages over `sizes` bins per spatial axis, as `torch.nn.AdaptiveAvgPool2d`: bin `i` goes from
-/// `floor(i * in / out)` to `ceil((i + 1) * in / out)`.
-fn adaptive_avg(x: &Tensor, sizes: &[usize]) -> Tensor {
-    let input = &x.shape()[2..];
-    if input.iter().zip(sizes).all(|(i, o)| i.is_multiple_of(*o)) {
-        let k: Vec<usize> = input.iter().zip(sizes).map(|(i, o)| i / o).collect();
-        return x.avg_pool(&PoolOptions::new(&k));
-    }
-    sizes.iter().enumerate().fold(x.clone(), |x, (d, &out)| {
-        let n = x.shape()[2 + d];
-        let mut weights = vec![0.0; n * out];
-        for i in 0..out {
-            let (start, end) = (i * n / out, ((i + 1) * n).div_ceil(out));
-            for j in start..end {
-                weights[j * out + i] = 1.0 / (end - start) as f32;
-            }
-        }
-        let weights = Tensor::from_vec(weights, &[n, out], x.device());
-        let axis = 2 + d as isize;
-        x.transpose(axis, -1).matmul(&weights).transpose(axis, -1)
-    })
-}
-
 fn interpolate(x: &Tensor, size: [usize; 2], o: &InterpolateOptions) -> Tensor {
     let at = |c: CoordinateTransformMode| match c {
         CoordinateTransformMode::HalfPixel => Coordinates::HalfPixel,
@@ -321,22 +298,22 @@ impl ModuleOps<Forja> for Forja {
     }
 
     fn adaptive_avg_pool1d(x: T, size: usize) -> T {
-        x.like(adaptive_avg(&x.t, &[size]))
+        x.like(x.t.adaptive_avg_pool(&[size]))
     }
     fn adaptive_avg_pool1d_backward(x: T, grad: T) -> T {
-        pull_back(&x, &grad, |x| adaptive_avg(x, &grad.t.shape()[2..]))
+        pull_back(&x, &grad, |x| x.adaptive_avg_pool(&grad.t.shape()[2..]))
     }
     fn adaptive_avg_pool2d(x: T, size: [usize; 2]) -> T {
-        x.like(adaptive_avg(&x.t, &size))
+        x.like(x.t.adaptive_avg_pool(&size))
     }
     fn adaptive_avg_pool2d_backward(x: T, grad: T) -> T {
-        pull_back(&x, &grad, |x| adaptive_avg(x, &grad.t.shape()[2..]))
+        pull_back(&x, &grad, |x| x.adaptive_avg_pool(&grad.t.shape()[2..]))
     }
     fn adaptive_avg_pool3d(x: T, size: [usize; 3]) -> T {
-        x.like(adaptive_avg(&x.t, &size))
+        x.like(x.t.adaptive_avg_pool(&size))
     }
     fn adaptive_avg_pool3d_backward(x: T, grad: T) -> T {
-        pull_back(&x, &grad, |x| adaptive_avg(x, &grad.t.shape()[2..]))
+        pull_back(&x, &grad, |x| x.adaptive_avg_pool(&grad.t.shape()[2..]))
     }
 
     fn max_pool1d(x: T, k: usize, s: usize, p: usize, d: usize, ceil: bool) -> T {
