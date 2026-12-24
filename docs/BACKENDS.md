@@ -353,7 +353,25 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **Gradiente de la imagen en una convolución:** es un producto del gradiente de la salida con el núcleo al revés, sin copiar ventanas. Con paso 2 son cuatro, uno por paridad de los píxeles. Con pasos mayores las ventanas se solapan poco: se copian y se suman.
 - **Dónde están:** los núcleos de capas de CUDA, HIP y OpenCL, en `native/layers.c`, que se compila junto a `kernels.c`; quien los lanza, en `native/layers.rs`.
 - **`attention`, `rms_norm`, `rope`, `swiglu`, `normalize_scaled`, `lstm_cell` y `lstm` no tienen gradientes:** un tensor que los pide usa siempre la composición.
-- **Hilos en CPU:** los productos con pesos empaquetados y la atención usan un grupo de hilos propio (`src/backend/threads.rs`), uno por núcleo físico, que sigue atento 200 µs después de cada bucle. Despertar a los de Rayon costaba buena parte de cada producto. `RAYON_NUM_THREADS` también lo limita, y dentro de un grupo de Rayon elegido por el programa se usa ese.
+- **Hilos en CPU:** los productos con pesos empaquetados y la atención usan un grupo de hilos propio (`src/backend/threads.rs`), uno por núcleo físico, que sigue atento 200 µs después de cada bucle. Despertar a los de Rayon costaba buena parte de cada producto. `RAYON_NUM_THREADS` también lo limita, y dentro de un grupo de Rayon elegido por el programa se usa ese. Cada hilo empieza por su parte de las tareas y después ayuda a los demás por el final de la suya. Así, un producto repetido con los mismos pesos puede encontrarlos aún en la caché de su núcleo.
+
+### Productos en CPU con pesos guardados
+
+`A W^T`, con los pesos por filas, elige un camino según el tipo, las filas de `A` y las instrucciones del procesador:
+
+| Pesos | Filas de `A` | Con | Cómo | Archivo |
+|---|---|---|---|---|
+| `f32`, `f16`, `bf16` | hasta 256 | AVX-512 | bloques de 4 filas de pesos por 6 de `A`, sin empaquetar | `cpu_float.rs` |
+| `f32`, `f16`, `bf16` | hasta 32 | AVX2 | 1 fila de pesos por 4 de `A` | `cpu_float.rs` |
+| cuantizados | hasta 7 | AVX-512 con VNNI, VBMI y GFNI (Zen 4, Ice Lake) | 256 códigos de cada vez | `cpu_wide_dots.rs` |
+| cuantizados | desde 8 | AVX-512 VNNI | 8 filas de pesos abiertas por 16 de `A` | `cpu_packed.rs` |
+| cuantizados | cualquiera | AVX2 | 32 códigos de cada vez | `cpu_packed.rs` |
+
+En los demás casos, y en ARM y WebAssembly, los de coma flotante van por `gemm` y los cuantizados por un bucle sin instrucciones propias.
+
+- **Con una fila manda abrir los pesos:** `gf2p8affine` saca un campo de bits en un paso, y las rejillas de `IQ2_XXS`, `IQ3_XXS` e `IQ3_S` se leen de registros con `vpermi2b`, sin una lectura por punto. Las de `IQ2_XS`, `IQ2_S`, `IQ1_S` e `IQ1_M`, con números de 9 a 11 bits, se leen de una tabla en memoria.
+- **`bf16` no pierde precisión:** ggml redondea también las activaciones a `bf16` para usar AVX512-BF16, y su resultado se aparta 2e-3 del exacto. Aquí las activaciones siguen en `f32`.
+- **Al tocar `cpu_wide_dots.rs`:** nada de cierres dentro de iteradores (`for_each`, `map`): si se compilan aparte pierden el juego de instrucciones, y cada una pasa a ser una llamada (13 veces más lento).
 
 ## Transformadas de Fourier
 

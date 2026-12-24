@@ -33,9 +33,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
      - Comprobar los kernels WGSL con WebGPU en un navegador.
    - **`forja::calibrate`:** la factorización de GPTQ y el redondeo columna a columna corren en la CPU; falta medir modelos de más de 1.000 millones de parámetros.
    - Avisar a llama.cpp del error de `IQ3_S` con tramos de ceros ([detalle](BACKENDS.md#formatos-de-rejilla)).
-   - `IQ1_M` en CPU con una fila: ggml va 1,5 veces más rápido.
-   - Productos `bf16` en CPU con las instrucciones AVX512-BF16: ggml las usa y va hasta 3 veces más rápido desde 16 filas.
-   - `Q8_0` y `Q4_0` en CPU con pocas filas: ggml va hasta 2 veces más rápido.
+   - Productos en CPU sin AVX-512, y en ARM: los kernels rápidos para pocas filas solo existen para AVX-512, y no se han comparado con ggml en un procesador que no lo tenga.
    - Productos `int8` dentro de las NPU. Hoy la de AMD recibe los pesos `bf16` tal cual; los cuantizados se pasan antes a `f32`.
    - Convolución, atención y demás operaciones con pesos cuantizados sin pasarlos a `f32`.
    - **Calcular en 64 bits en GPU.** La CPU y las NPU ya lo hacen con `F64`, `I64` y `U64` ([BACKENDS.md](BACKENDS.md#calcular-en-64-bits)). CUDA y HIP tienen `double`; OpenCL, solo con `cl_khr_fp64`; WGSL no lo tiene. También en CPU quedan en 32 bits: los pesos de `roi_align`, las ventanas (`hann_window`...), las tablas de `nn::Rope`, los coeficientes de los optimizadores y los productos de matrices de enteros. Los 6 `LogSoftmax` expandidos en `float64` de ONNX no tienen arreglo: escriben `log(1 + 8,5e-18)`, que también en `f64` es 0. `Tensor::log_softmax` sí da el valor correcto.
