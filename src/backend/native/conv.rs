@@ -212,7 +212,9 @@ impl Plan {
         }
         if c.groups == c.c && c.out == c.c && c.c > 1 {
             let plain = c.size[0] == 1 && c.padding[0] == (0, 0) && c.stride == [1; 3] && c.dilation == [1; 3];
-            return Some(if plain && c.kernel[1] <= DEPTH_ROWS { Plan::Depthwise } else { Plan::Channels });
+            // With a single row, seven of every eight that an item computes would be lost.
+            let rows = (2..=DEPTH_ROWS).contains(&c.kernel[1]);
+            return Some(if plain && rows { Plan::Depthwise } else { Plan::Channels });
         }
         let wanted = std::env::var_os("FORJA_WINOGRAD").is_none_or(|v| v != "0");
         if let Some(w) = Winograd::new(c).filter(|w| wanted && w.pays(slow_memory)) {
@@ -603,6 +605,23 @@ mod tests {
             dilation: [1; 3],
             padding: [(0, 0), (1, 1), (1, 1)],
         }
+    }
+
+    #[test]
+    fn kernels_of_one_row_go_by_channels() {
+        let by_rows = |kernel: [usize; 3], size: [usize; 3]| {
+            let c = Convolution { groups: 64, kernel, size, padding: [(0, 0); 3], ..plain(2, 64, 0, 64) };
+            match Plan::new(&c, false) {
+                Some(Plan::Depthwise) => true,
+                Some(Plan::Channels) => false,
+                _ => panic!("another way for {c:?}"),
+            }
+        };
+        assert!(by_rows([1, 7, 7], [1, 56, 56]));
+        assert!(by_rows([1, 2, 1], [1, 56, 56]));
+        // 12 times slower with the kernel for several rows: 13.2 ms instead of 1.08.
+        assert!(!by_rows([1, 1, 31], [1, 1, 3000]));
+        assert!(!by_rows([1, 9, 9], [1, 56, 56]));
     }
 
     #[test]
