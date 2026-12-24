@@ -519,7 +519,7 @@ Los tiempos de CUDA son de una sesión anterior. Lo que tarda en cuantizar la ca
 | `IQ3_XXS` | **0,45** / 0,95 |
 | `IQ3_S` | **0,32** / 0,64 |
 
-- **Ningún formato va más de 1,1 veces más lento que ggml** en el mejor tiempo. Los más justos son `TQ1_0` (1,06) y `Q2_K` y `bf16` (1,04). En medianas solo lo pasa `IQ1_S` con una fila: 1,17, y 1,03 en otra tanda.
+- **Ningún formato va más de 1,1 veces más lento que ggml** en el mejor tiempo. Los más justos son `TQ1_0` (1,06) y `Q2_K` (1,05) con una fila, y `bf16` (1,04) con 256. En medianas solo lo pasa `IQ1_S` con una fila: 1,17, y 1,03 en otra tanda.
 - **Donde más gana:** desde 16 filas en los formatos en bloques de 32 y los ternarios, entre 2 y 6 veces. En los demás, con 256 filas van a la par: ambos hacen el mismo trabajo por peso.
 - **`bf16`:** ggml redondea también las activaciones a `bf16` y su resultado se aparta 2e-3 del exacto. forja-rs las deja en `f32`, y por eso con 256 filas no baja de empatar: hace dos multiplicaciones donde ggml hace una. En huecos sueltos con 10 hilos salió hasta 1,15.
 - **Generar texto** (Qwen3-0.6B, 4 hilos, mediana de 7 rondas con carga 20-25 y mucha dispersión): de 0,83 a 1,04 veces la velocidad de llama.cpp con `Q8_0`, y de 0,86 a 1,07 con `Q4_K_M`. Es de una versión algo anterior de estos kernels.
