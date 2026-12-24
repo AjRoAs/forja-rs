@@ -15,7 +15,13 @@ impl KnownKernel {
     /// only touches what is there. `host`: on a device that runs the CPU form.
     pub fn fits(&self, inputs: &[usize], params: &[u32], out: usize, host: bool) -> bool {
         let name = &self.kernel.name;
-        let fits = if name.starts_with("fft_") {
+        let fits = if name.starts_with("smooth_") {
+            Some(
+                params.is_empty()
+                    && inputs.len() == 1 + usize::from(name.ends_with("_grad"))
+                    && inputs.iter().all(|&n| n >= out),
+            )
+        } else if name.starts_with("fft_") {
             fft::fits(name, inputs, params, out)
         } else if name.starts_with("block_") {
             blocks::fits(name, inputs, params, out, host)
@@ -35,6 +41,8 @@ pub fn known_kernel(name: &str) -> Option<KnownKernel> {
     let probe = crate::blocks::on_host_probe();
     let kernel = if name == probe.name {
         probe
+    } else if name.starts_with("smooth_") {
+        super::cpu_smooth::kernels().iter().find(|k| k.name == name)?
     } else if let Some(bits) = width("block_product_") {
         blocks::product(bits)
     } else if let Some(bits) = width("block_values_") {

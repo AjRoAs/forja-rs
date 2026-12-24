@@ -129,7 +129,7 @@ impl Tensor {
         self * &(self.mul_f64(1.0 / 6.0) + 0.5).clamp(0.0, 1.0)
     }
     pub fn mish(&self) -> Tensor {
-        self * &self.softplus().tanh()
+        self.smooth(true).unwrap_or_else(|| self * &self.softplus().tanh())
     }
     /// Gated linear unit: the first half of `axis` times the sigmoid of the second.
     pub fn glu(&self, axis: isize) -> Tensor {

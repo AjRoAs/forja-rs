@@ -132,7 +132,7 @@ pub(super) fn typed<T: Pod>(len: usize, fill: impl FnOnce(&mut [T])) -> Buf {
 }
 
 /// Calls `f(start, chunk)` over consecutive chunks of whole `row`-sized rows.
-fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+pub(super) fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     if out.is_empty() {
         return;
     }
@@ -318,7 +318,7 @@ fn sum(x: &[f32]) -> f32 {
 /// `e^x` for `x <= 0` to about 1e-7 relative. Results below the smallest normal number are 0 and
 /// NaN stays NaN. Branch-free so that the loops around it vectorize.
 #[inline(always)]
-fn exp_neg(x: f32) -> f32 {
+pub(super) fn exp_neg(x: f32) -> f32 {
     // Adding 1.5 * 2^23 rounds to an integer, which is then also in the low bits of the sum.
     const MAGIC: f32 = 12_582_912.0;
     let c = if x < -87.0 { -87.0 } else { x };
@@ -1228,6 +1228,10 @@ impl Backend for Cpu {
         let _span = host("custom");
         let f = k.cpu.as_ref()?;
         let inputs: Vec<&[u32]> = inputs.iter().map(|b| view::<u32>(b)).collect();
+        // Only trusted, full writers may see recycled storage.
+        if k.name.starts_with("smooth_") && super::cpu_smooth::kernels().iter().any(|v| std::ptr::eq(v, k)) {
+            return Some(typed(out_words, |out| f(&inputs, params, out)));
+        }
         let mut out = vec![0u32; out_words];
         f(&inputs, params, &mut out);
         Some(buf(bytemuck::cast_vec(out)))

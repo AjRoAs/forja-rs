@@ -14,6 +14,50 @@ use cases::CASES;
 
 const FIXTURES: &[u8] = include_bytes!("data/torch.safetensors");
 
+#[test]
+fn softplus_and_mish_tails() {
+    for d in devices() {
+        for n in [0, 257, 65539] {
+            let data: Vec<_> = (0..n)
+                .map(|i| match i {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => f32::NEG_INFINITY,
+                    _ => ((i % 2001) as f32 - 1000.) * 0.1,
+                })
+                .collect();
+            let x = Tensor::from_vec(data.clone(), &[n], &d).requires_grad();
+            for mish in [false, true] {
+                let y = if mish { x.mish() } else { x.softplus() };
+                assert_eq!(y.shape(), &[n]);
+                if n == 0 {
+                    continue;
+                }
+                let dx = (&y * -2.0).sum().backward().get(&x).unwrap().to_vec();
+                for ((&a, b), g) in data.iter().zip(y.to_vec()).zip(dx) {
+                    let v = f64::from(a);
+                    let s = v.exp().ln_1p();
+                    let t = s.tanh();
+                    let p = 1. / (1. + (-v).exp());
+                    let (value, deriv) = if mish {
+                        (v * t, t + v * (1. - t * t) * p)
+                    } else {
+                        (s, p)
+                    };
+                    for (got, want) in [(b, value as f32), (g, (-2. * deriv) as f32)] {
+                        assert!(
+                            got == want
+                                || (got.is_nan() && want.is_nan())
+                                || (want.is_finite() && (got - want).abs() <= 3e-6 * want.abs().max(1e-30)),
+                            "mish={mish} x={v}: {got} vs {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A browser has no environment, so there the variable is read when the test is compiled.
 fn test_devices() -> Option<String> {
     let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));

@@ -9,9 +9,37 @@ fn largest_exp(dtype: DType) -> f32 {
 }
 
 impl Tensor {
+    pub(super) fn smooth(&self, mish: bool) -> Option<Tensor> {
+        if self.dtype() != DType::F32 || self.is_empty() {
+            return None;
+        }
+        let kernels = crate::backend::cpu_smooth::kernels();
+        let i = 2 * usize::from(mish);
+        let buf = self.device().0.custom(&kernels[i], &[&self.0.buf], &[], self.len())?;
+        profile::work(0, 8 * self.len());
+        Some(Tensor::op(buf, self.shape().to_vec(), &[self], move |xs, _, g| {
+            let x = &xs[0];
+            let dx = Tensor::launch(&kernels[i + 1], &[x, g], &[], x.shape(), DType::F32).unwrap_or_else(|| {
+                if mish {
+                    let t = x.softplus().tanh();
+                    g * &(&t + &(x * &(&(t.square().neg() + 1.0) * &x.sigmoid())))
+                } else {
+                    g * &x.sigmoid()
+                }
+            });
+            vec![Some(dx)]
+        }))
+    }
+
     /// `ln(1 + e^(beta x)) / beta`, and `x` itself where `beta x` is above `threshold`, as
     /// `torch.nn.functional.softplus(x, beta, threshold)`.
     pub fn softplus_with(&self, beta: f32, threshold: f32) -> Tensor {
+        if beta == 1.0
+            && threshold >= 88.0
+            && let Some(y) = self.smooth(false)
+        {
+            return y;
+        }
         self.as_float(|x| {
             let scaled = x * beta;
             let over = scaled.gt(threshold.min(largest_exp(x.dtype())));

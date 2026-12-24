@@ -954,6 +954,30 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    #[ignore = "writes assets/cuda/smooth.ptx; needs NVRTC"]
+    fn build_smooth_ptx() {
+        let source = custom_source(crate::backend::cpu_smooth::SOURCE);
+        let ptx = nvrtc()
+            .unwrap()
+            .compile_source(&source, &["--gpu-architecture=compute_50"])
+            .unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/smooth.ptx");
+        std::fs::write(path, format!("// smooth.c {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn smooth_ptx_matches_source() {
+        let source = custom_source(crate::backend::cpu_smooth::SOURCE);
+        let want = format!("// smooth.c {:016x}\n", hash(&source));
+        assert!(
+            include_str!("../../../assets/cuda/smooth.ptx").starts_with(&want),
+            "run build_smooth_ptx"
+        );
+    }
+
     /// The same for the kernels of block weights, after a change in backend/blocks.rs.
     #[test]
     #[ignore = "writes assets/cuda/blocks.ptx; needs NVRTC"]

@@ -17,6 +17,7 @@ pub mod cache;
 pub mod cpu;
 mod cpu_float;
 mod cpu_packed;
+pub(crate) mod cpu_smooth;
 #[cfg(any(feature = "native", feature = "npu"))]
 pub(crate) mod dynlib;
 pub(crate) mod elements;
