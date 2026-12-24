@@ -51,6 +51,7 @@ suite! {
     nms "../../../tests/nms.rs"
     nn_layers "../../../tests/nn_layers.rs"
     optim "../../../tests/optim.rs"
+    random "../../../tests/random.rs"
     signal "../../../tests/signal.rs"
     tensor_ops "../../../tests/tensor_ops.rs"
     torch_ops "../../../tests/torch_ops.rs"

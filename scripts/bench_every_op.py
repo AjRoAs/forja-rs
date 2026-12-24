@@ -130,6 +130,7 @@ for name, f in {
     "random normal": lambda: r(16, 1024, 1024),
     "random uniform": lambda: torch.rand(16, 1024, 1024, device=dev),
     "random bernoulli": lambda: torch.empty(16, 1024, 1024, device=dev).bernoulli_(0.5),
+    "random dropout": lambda: F.dropout(x, 0.1),
 }.items():
     run(name, f)
 del at, y, pos, mask, half, table, flat

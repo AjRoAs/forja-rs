@@ -40,6 +40,7 @@ mod planar;
 #[cfg(feature = "npu")]
 pub mod qnn;
 pub(crate) mod integer;
+pub(crate) mod random;
 #[cfg(feature = "std")]
 mod known;
 #[cfg(feature = "std")]

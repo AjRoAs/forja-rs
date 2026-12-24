@@ -1106,6 +1106,29 @@ mod tests {
         assert!(ptx.starts_with(&want), "run build_fft_ptx");
     }
 
+    /// The same for random numbers, after a change in backend/random.rs.
+    #[test]
+    #[ignore = "writes assets/cuda/random.ptx; needs NVRTC"]
+    fn build_random_ptx() {
+        let source = custom_source(&crate::backend::random::source());
+        let ptx = nvrtc()
+            .unwrap()
+            .compile_source(&source, &["--gpu-architecture=compute_50"])
+            .unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/random.ptx");
+        std::fs::write(path, format!("// random.rs {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_random_ptx_is_current() {
+        let source = custom_source(&crate::backend::random::source());
+        let want = format!("// random.rs {:016x}", hash(&source));
+        let ptx = crate::backend::random::embedded_ptx();
+        assert!(ptx.starts_with(&want), "run build_random_ptx");
+    }
+
     fn fingerprint() -> u64 {
         hash(SOURCE)
     }

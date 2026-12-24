@@ -3,7 +3,7 @@
 //! code, and whoever runs it checks first that the kernel stays inside its buffers, which kernels
 //! on CUDA, HIP and OpenCL do not do by themselves.
 
-use super::{Kernel, blocks, fft};
+use super::{Kernel, blocks, fft, random};
 
 /// A kernel of forja and what it needs.
 pub struct KnownKernel {
@@ -25,6 +25,8 @@ impl KnownKernel {
             fft::fits(name, inputs, params, out)
         } else if name.starts_with("block_") {
             blocks::fits(name, inputs, params, out, host)
+        } else if name.starts_with("random_") {
+            Some(random::fits(name, inputs, params, out))
         } else {
             Some(host && out == 1)
         };
@@ -48,7 +50,7 @@ pub fn known_kernel(name: &str) -> Option<KnownKernel> {
     } else if let Some(bits) = width("block_values_") {
         blocks::values(bits)
     } else {
-        fft::kernel_named(name)?
+        fft::kernel_named(name).or_else(|| random::kernel_named(name))?
     };
     Some(KnownKernel { kernel })
 }
@@ -102,7 +104,17 @@ mod tests {
             p[at] = value;
             assert!(!ok(&[96, 8, 4, 256], &p), "parameter {at} = {value}");
         }
-        for name in ["peak_flops", "fft_6", "block_values_5", ""] {
+        // Random numbers read nothing, and dropout as many words as it writes.
+        for (name, inputs) in [("random_normal", &[][..]), ("random_mask", &[]), ("random_dropout", &[8])] {
+            let draw = known_kernel(name).unwrap();
+            assert!(draw.fits(inputs, &[1; 5], 8, false) && draw.fits(inputs, &[1; 5], 8, true), "{name}");
+            assert!(!draw.fits(inputs, &[1; 4], 8, false), "{name}");
+            assert!(!draw.fits(inputs, &[1; 5], (1 << 31) + 1, false), "{name}");
+            assert!(!draw.fits(&[7], &[1; 5], 8, false), "{name}");
+            assert!(!draw.fits(&[8, 8], &[1; 5], 8, false), "{name}");
+        }
+        assert!(!known_kernel("random_dropout").unwrap().fits(&[], &[1; 5], 8, false));
+        for name in ["random_", "random_words", "peak_flops", "fft_6", "block_values_5", ""] {
             assert!(known_kernel(name).is_none(), "{name}");
         }
     }

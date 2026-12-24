@@ -460,14 +460,10 @@ impl Module for Embedding {
     }
 }
 
-/// Zeroes entries with probability `p` and rescales the rest. Call it only while training.
+/// Zeroes entries with probability `p` and rescales the rest: [`Tensor::dropout_seeded`] with a seed
+/// drawn from `rng`. Call it only while training.
 pub fn dropout(x: &Tensor, p: f32, rng: &mut Rng) -> Tensor {
-    assert!((0.0..1.0).contains(&p), "dropout probability {p}");
-    let keep = 1.0 / (1.0 - p);
-    let mask = (0..x.len())
-        .map(|_| if rng.uniform() < p { 0.0 } else { keep })
-        .collect();
-    x * &Tensor::from_vec(mask, x.shape(), x.device()).to_dtype(x.dtype())
+    x.dropout_seeded(p, rng.next_u64())
 }
 
 /// Multi-head self-attention on `[batch, time, size]`.

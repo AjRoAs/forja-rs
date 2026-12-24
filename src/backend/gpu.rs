@@ -221,6 +221,8 @@ struct State {
 pub struct Gpu {
     name: String,
     integrated: bool,
+    /// The adapter computes on the CPU.
+    software: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     max_bytes: u64,
@@ -615,6 +617,7 @@ impl Gpu {
         Gpu {
             name,
             integrated: info.device_type == wgpu::DeviceType::IntegratedGpu,
+            software: info.device_type == wgpu::DeviceType::Cpu,
             tick: has(wgpu::Features::TIMESTAMP_QUERY).then(|| queue.get_timestamp_period()),
             compiled,
             batch: options.batch.max(1),
@@ -2685,6 +2688,11 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
 
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
         let w = k.wgsl.as_ref()?;
+        // llvmpipe rounds `fma` twice, which changes the numbers of a seed. The host has the same
+        // processor and draws them faster.
+        if self.software && k.name.starts_with("random_") {
+            return None;
+        }
         assert_eq!(w.inputs.len(), inputs.len(), "kernel {} takes {} inputs", k.name, w.inputs.len());
         let size = grid(out_words);
         let mut p = vec![size[0] * GROUP as u32, out_words as u32];

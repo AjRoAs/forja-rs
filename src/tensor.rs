@@ -43,6 +43,8 @@ mod norm;
 mod positions;
 #[path = "tensor/quantize.rs"]
 mod quantize;
+#[path = "tensor/random.rs"]
+mod random;
 #[path = "tensor/read.rs"]
 mod read;
 #[path = "tensor/resize.rs"]
@@ -336,23 +338,6 @@ impl Tensor {
     }
     pub fn ones(shape: &[usize], device: &Device) -> Tensor {
         Tensor::full(1.0, shape, device)
-    }
-    pub fn randn(shape: &[usize], rng: &mut Rng, device: &Device) -> Tensor {
-        Tensor::from_vec(
-            (0..numel(shape)).map(|_| rng.normal()).collect(),
-            shape,
-            device,
-        )
-    }
-    /// Uniform in [lo, hi).
-    pub fn uniform(shape: &[usize], lo: f32, hi: f32, rng: &mut Rng, device: &Device) -> Tensor {
-        Tensor::from_vec(
-            (0..numel(shape))
-                .map(|_| lo + (hi - lo) * rng.uniform())
-                .collect(),
-            shape,
-            device,
-        )
     }
 
     // ---- access ----

@@ -7,7 +7,7 @@ use burn_backend::{
     BoolDType, Distribution, ExecutionError, FloatDType, IntDType, RandomKey, Scalar, Shape, Slice,
     TensorData, TensorMetadata,
 };
-use forja::Tensor;
+use forja::{Rng, Tensor};
 
 type T = ForjaTensor;
 
@@ -18,18 +18,13 @@ pub(crate) fn random(
     device: &ForjaDevice,
     key: RandomKey,
 ) -> T {
-    let (dev, seed) = (device.open(), key.seed());
-    let uniform = || Tensor::uniform_seeded(shape, seed, &dev);
+    let (dev, rng) = (device.open(), &mut Rng::new(key.seed()));
     let t = match distribution {
-        Distribution::Default => uniform(),
-        Distribution::Bernoulli(p) => uniform().lt(p as f32),
-        Distribution::Uniform(lo, hi) => {
-            let (lo, hi) = (lo as f32, hi as f32);
-            // Rounding may reach the upper end, which does not belong.
-            (&(&uniform() * (hi - lo)) + lo).minimum(hi.next_down().max(lo))
-        }
+        Distribution::Default => Tensor::uniform(shape, 0.0, 1.0, rng, &dev),
+        Distribution::Bernoulli(p) => Tensor::bernoulli(shape, p as f32, rng, &dev),
+        Distribution::Uniform(lo, hi) => Tensor::uniform(shape, lo as f32, hi as f32, rng, &dev),
         Distribution::Normal(mean, std) => {
-            &(&Tensor::normal_seeded(shape, seed, &dev) * std as f32) + mean as f32
+            Tensor::normal(shape, mean as f32, std as f32, rng, &dev)
         }
     };
     T { t, device: *device }
