@@ -134,7 +134,7 @@ const MERGE: usize = 52;
 const SHORT_LINE: usize = 256;
 /// Rows up to this long are normalized by one work item each.
 const SHORT_ROW: usize = 32;
-/// Idle bytes kept for reuse, at least: as many as were ever in use at once are kept too.
+/// Idle bytes kept for reuse, at least: twice as many as were ever in use at once are kept too.
 const POOL_BYTES: usize = 512 << 20;
 /// Groups a product should have at least; fewer leave much of a large GPU idle.
 const MIN_GROUPS: usize = 64;
@@ -335,10 +335,12 @@ impl Pool {
         self.peak_bytes = self.peak_bytes.max(self.used_bytes);
     }
     /// Keeps a buffer. Returns those to free: when there are too many, all the others, since most
-    /// are of sizes that are not asked for any more.
+    /// are of sizes that are not asked for any more. A loop that repeats needs more idle bytes than
+    /// it ever uses at once, as a buffer only serves its own size: 1.2 times in the training that
+    /// showed it, which otherwise freed and allocated everything in each step.
     fn keep(&mut self, size: usize, mem: u64) -> Vec<u64> {
         self.used_bytes -= size;
-        let full = self.idle_bytes + size > self.peak_bytes.max(POOL_BYTES);
+        let full = self.idle_bytes + size > (2 * self.peak_bytes).max(POOL_BYTES);
         let old = if full { self.clear() } else { Vec::new() };
         self.idle_bytes += size;
         self.idle.entry(size).or_default().push(mem);
@@ -1071,10 +1073,18 @@ mod tests {
         pool.used(size);
         assert_eq!(pool.take(1), None);
         assert!(pool.keep(size, 3).is_empty());
-        // A new size does not fit: the old ones go, not the one that comes back.
-        pool.used(4 * size);
-        assert_eq!(pool.keep(4 * size, 9), [0, 1, 2, 3]);
-        assert_eq!((pool.take(size), pool.take(4 * size)), (None, Some(9)));
+        // As many of another size, used after those: a loop over both allocates nothing more.
+        let other = size + 1;
+        (0..4).for_each(|_| pool.used(other));
+        for mem in 4..8 {
+            assert!(pool.keep(other, mem).is_empty());
+        }
+        // A third size does not fit: the old ones go, not the one that comes back.
+        pool.used(size + 2);
+        let mut old = pool.keep(size + 2, 9);
+        old.sort();
+        assert_eq!(old, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!((pool.take(size), pool.take(size + 2)), (None, Some(9)));
         assert_eq!((pool.idle_bytes, pool.used_bytes), (0, 0));
     }
 }
