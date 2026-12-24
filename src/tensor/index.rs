@@ -4,6 +4,7 @@
 //! how much it returns depends on the values.
 
 use super::*;
+use crate::rayon::prelude::*;
 
 impl Tensor {
     /// Writes `update` along a non-batch axis starting at `starts[b]` in each batch.
@@ -120,6 +121,9 @@ impl Tensor {
     /// rank of `self`: `torch.gather` and ONNX `GatherElements`. Negative indices count from the end.
     /// Those out of range do as in [`Tensor::take_axis`], here and wherever a tensor holds them.
     pub fn take_along_axis(&self, axis: isize, idx: &Tensor) -> Tensor {
+        if let Some(y) = self.direct_take(self.axis(axis), idx) {
+            return y;
+        }
         let pos = self.positions_along(self.axis(axis), idx);
         self.reshape(&[self.len(), 1]).pick(&pos).reshape(idx.shape())
     }
@@ -128,6 +132,9 @@ impl Tensor {
     /// `add`: `torch.scatter` and `scatter_add`. Without `add`, the last value written to a repeated
     /// position stays.
     pub fn scatter_along_axis(&self, axis: isize, idx: &Tensor, src: &Tensor, add: bool) -> Tensor {
+        if add && let Some(y) = self.direct_scatter(self.axis(axis), idx, src, ScatterReduce::Sum) {
+            return y;
+        }
         let pos = self.positions_along(self.axis(axis), idx);
         let src = src.to_dtype(self.lane()).narrow_to(idx.shape());
         self.put_at(&pos, &src, add)
@@ -154,8 +161,94 @@ impl Tensor {
     /// element combined with `op`, as `torch.Tensor.scatter_reduce` and the reductions of ONNX
     /// `ScatterElements`. With `include_self` the element of `self` takes part.
     pub fn scatter_reduce(&self, axis: isize, idx: &Tensor, src: &Tensor, op: ScatterReduce, include_self: bool) -> Tensor {
+        if include_self && let Some(y) = self.direct_scatter(self.axis(axis), idx, src, op) {
+            return y;
+        }
         let pos = self.positions_along(self.axis(axis), idx);
         self.reduce_at(&pos, &src.narrow_to(idx.shape()), op, include_self)
+    }
+
+    /// For indices of the shape of `self` but along `axis`, the sizes `[n, m, inner]` of the direct
+    /// kernels and the indices as `I32` on this device. Out of range they panic where they are in
+    /// host memory, as [`Tensor::in_range`] does; a GPU takes the nearest valid one.
+    fn columns_along(&self, axis: usize, idx: &Tensor) -> Option<([u32; 3], Tensor)> {
+        let (shape, from) = (idx.shape(), self.shape());
+        let same = shape.len() == from.len() && (0..shape.len()).all(|d| d == axis || shape[d] == from[d]);
+        if !same || idx.is_empty() || self.is_empty() || u32::try_from(self.len().max(idx.len())).is_err() {
+            return None;
+        }
+        let idx = idx.to_device(self.device()).to_dtype(DType::I32);
+        let n = from[axis];
+        if let Some(words) = self.device().0.host(&idx.0.buf) {
+            let wrapped = |&w: &u32| {
+                let j = w as i32;
+                if j < 0 { i64::from(j) + n as i64 } else { i64::from(j) }
+            };
+            let outside = |w: &u32| !(0..n as i64).contains(&wrapped(w));
+            let words = &words[..idx.len()];
+            if words.par_iter().any(outside) {
+                let bad = wrapped(words.iter().find(|w| outside(w)).unwrap());
+                panic!("index {} out of range for axis {axis} of {from:?}", bad as i32);
+            }
+        }
+        let inner: usize = from[axis + 1..].iter().product();
+        Some(([n as u32, shape[axis] as u32, inner as u32], idx))
+    }
+
+    /// [`Tensor::take_along_axis`] in one pass for 32-bit types, with indices of the shape of `self`
+    /// but along `axis`.
+    fn direct_take(&self, axis: usize, idx: &Tensor) -> Option<Tensor> {
+        if !matches!(self.dtype(), DType::F32 | DType::I32) {
+            return None;
+        }
+        let (sizes, idx) = self.columns_along(axis, idx)?;
+        let kernel = crate::backend::movement::take();
+        let buf = self.device().0.custom(kernel, &[&self.0.buf, &idx.0.buf], &sizes, idx.len())?;
+        let y = Tensor::typed_op(buf, idx.shape().to_vec(), self.dtype(), &[self], move |x, _, g| {
+            let zeros = Tensor::zeros(x[0].shape(), g.device()).to_dtype(g.dtype());
+            vec![Some(zeros.scatter_along_axis(axis as isize, &idx, g, true))]
+        });
+        Some(y)
+    }
+
+    /// [`Tensor::scatter_reduce`] with `include_self` in one pass for `F32`, one item per column
+    /// combining its values in order from the own value, as PyTorch on the CPU, with indices of the
+    /// shape of `self` but along `axis`.
+    fn direct_scatter(&self, axis: usize, idx: &Tensor, src: &Tensor, op: ScatterReduce) -> Option<Tensor> {
+        let code = match op {
+            ScatterReduce::Sum => 0,
+            ScatterReduce::Max => 1,
+            ScatterReduce::Min => 2,
+            _ => return None,
+        };
+        if self.dtype() != DType::F32 || src.dtype() != DType::F32 || src.rank() != idx.rank() {
+            return None;
+        }
+        if (0..idx.rank()).any(|d| src.shape()[d] < idx.shape()[d]) {
+            return None;
+        }
+        self.same_device(src);
+        let ([n, m, inner], idx) = self.columns_along(axis, idx)?;
+        let src = src.narrow_to(idx.shape());
+        let columns = (self.len() / n as usize) as u32;
+        let kernel = crate::backend::movement::scatter();
+        let bufs = [&self.0.buf, &idx.0.buf, &src.0.buf];
+        let params = [n, m, inner, code, columns];
+        let buf = self.device().0.custom(kernel, &bufs, &params, self.len())?;
+        let a = axis as isize;
+        let y = Tensor::typed_op(buf, self.shape().to_vec(), DType::F32, &[self, &src], move |x, y, g| {
+            if code == 0 {
+                return vec![Some(g.clone()), Some(g.take_along_axis(a, &idx))];
+            }
+            // Ties share the gradient evenly, as in PyTorch.
+            let hit = |t: &Tensor, y: &Tensor| t.eq(y).to_dtype(DType::F32);
+            let kept = hit(&x[0], y);
+            let landed = hit(&x[1], &y.detach().take_along_axis(a, &idx));
+            let zeros = Tensor::zeros(x[0].shape(), g.device());
+            let share = g / &(&kept + &zeros.scatter_along_axis(a, &idx, &landed, true));
+            vec![Some(&share * &kept), Some(&share.take_along_axis(a, &idx) * &landed)]
+        });
+        Some(y)
     }
 
     /// `src`, flattened, combined with `op` into the flat positions `pos`, as
@@ -329,7 +422,25 @@ impl Tensor {
         let r = self.rank();
         assert!(r >= 2, "triangle of {:?}", self.shape());
         let (rows, cols) = (self.shape()[r - 2], self.shape()[r - 1]);
+        if let Some(y) = self.direct_triangle(rows, cols, k, lower) {
+            return y;
+        }
         self.keep(&Tensor::band(rows, cols, self.device(), |d| if lower { d <= k } else { d >= k }))
+    }
+    /// [`Tensor::triangle`] of `F32` in one pass, without building the band.
+    fn direct_triangle(&self, rows: usize, cols: usize, k: i64, lower: bool) -> Option<Tensor> {
+        if self.dtype() != DType::F32 || self.is_empty() || u32::try_from(self.len()).is_err() {
+            return None;
+        }
+        // In range, the diagonal fits 32 bits; the kernels read it back as `i32`.
+        let k32 = k.clamp(-(rows as i64), cols as i64) as i32 as u32;
+        let params = [rows as u32, cols as u32, k32, u32::from(lower)];
+        let kernel = crate::backend::movement::triangle();
+        let buf = self.device().0.custom(kernel, &[&self.0.buf], &params, self.len())?;
+        let y = Tensor::typed_op(buf, self.shape().to_vec(), DType::F32, &[self], move |_, _, g| {
+            vec![Some(g.triangle(k, lower))]
+        });
+        Some(y)
     }
 
     /// `[.., classes]`: 1 at the class of each element of an integer tensor, else 0, in `F32`.

@@ -328,6 +328,9 @@ impl Tensor {
                 if shift == 0 {
                     return t;
                 }
+                if let Some(y) = t.direct_roll(t.axis(axis), shift) {
+                    return y;
+                }
                 Tensor::cat(
                     &[
                         &t.narrow(axis, n - shift, shift),
@@ -336,6 +339,25 @@ impl Tensor {
                     axis,
                 )
             })
+    }
+
+    /// One axis of [`Tensor::roll`] in one pass for 32-bit types, `0 < shift < n`.
+    fn direct_roll(&self, axis: usize, shift: usize) -> Option<Tensor> {
+        if !matches!(self.dtype(), DType::F32 | DType::I32) || u32::try_from(self.len()).is_err() {
+            return None;
+        }
+        let (n, inner) = (self.shape()[axis], self.shape()[axis + 1..].iter().product::<usize>());
+        if inner == 0 {
+            return None;
+        }
+        let kernel = crate::backend::movement::roll();
+        let params = [n as u32, inner as u32, shift as u32];
+        let buf = self.device().0.custom(kernel, &[&self.0.buf], &params, self.len())?;
+        let back = (n - shift) as isize;
+        let y = Tensor::typed_op(buf, self.shape().to_vec(), self.dtype(), &[self], move |_, _, g| {
+            vec![Some(g.roll(&[back], &[axis as isize]))]
+        });
+        Some(y)
     }
 
     /// Padding, `(before, after)` per axis, filled as `mode` says: `torch.nn.functional.pad`.

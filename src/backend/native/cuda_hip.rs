@@ -1129,6 +1129,29 @@ mod tests {
         assert!(ptx.starts_with(&want), "run build_random_ptx");
     }
 
+    /// The same for the direct indexing kernels, after a change in native/movement.c.
+    #[test]
+    #[ignore = "writes assets/cuda/movement.ptx; needs NVRTC"]
+    fn build_movement_ptx() {
+        let source = custom_source(crate::backend::movement::SOURCE);
+        let ptx = nvrtc()
+            .unwrap()
+            .compile_source(&source, &["--gpu-architecture=compute_50"])
+            .unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/movement.ptx");
+        std::fs::write(path, format!("// movement.c {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_movement_ptx_is_current() {
+        let source = custom_source(crate::backend::movement::SOURCE);
+        let want = format!("// movement.c {:016x}", hash(&source));
+        let ptx = crate::backend::movement::embedded_ptx();
+        assert!(ptx.starts_with(&want), "run build_movement_ptx");
+    }
+
     fn fingerprint() -> u64 {
         hash(SOURCE)
     }
@@ -1144,11 +1167,12 @@ mod tests {
         // Block weights have a product and an opening kernel for each of 4 code widths.
         let blocks = custom_source(&crate::backend::blocks::source());
         let fft = custom_source(&crate::backend::fft::source());
+        let movement = custom_source(crate::backend::movement::SOURCE);
         let convolutions = conv::source();
         // Without the macro that makes some of them.
         let count = |start: &str| convolutions.matches(start).count();
         let own = count("\nKERNEL ") - count("\nKERNEL BOUNDS name(") + count("\nDENSE(");
-        for (source, kernels) in [(SOURCE, KERNELS.len()), (&blocks, 8), (&fft, 11), (&convolutions, own)] {
+        for (source, kernels) in [(SOURCE, KERNELS.len()), (&blocks, 8), (&fft, 11), (&convolutions, own), (&movement, 9)] {
             let code = rtc.compile_source(source, &[HIP_BOUND]).unwrap();
             let key = b".private_segment_fixed_size";
             let sizes: Vec<u8> = (0..code.len().saturating_sub(key.len()))

@@ -1,6 +1,7 @@
 //! Selecting and writing by index tensors and masks.
 
 use super::*;
+use crate::rayon::prelude::*;
 
 impl Tensor {
     /// Entries of `axis` at the positions in `idx`, an integer tensor of any shape, which takes the
@@ -124,10 +125,7 @@ impl Tensor {
     /// The coordinates of the elements that are not 0, in order, as `I32` `[count, rank]`:
     /// `torch.argwhere`. How many there are is only known by reading them.
     pub fn argwhere(&self) -> Tensor {
-        coordinates(
-            self,
-            set_positions(&self.to_dtype(DType::Bool).to_vec_i32()),
-        )
+        coordinates(self, mask_positions(self))
     }
     /// [`Tensor::argwhere`] for browsers, as [`Tensor::to_vec_async`].
     pub fn argwhere_async(&self) -> impl Future<Output = Tensor> + Send + use<> {
@@ -136,7 +134,24 @@ impl Tensor {
     }
     /// [`Tensor::argwhere`] with a 1-D tensor per axis: `torch.nonzero(as_tuple=True)`.
     pub fn nonzero(&self) -> Vec<Tensor> {
-        columns(&self.argwhere())
+        let (shape, st) = (self.shape(), strides(self.shape()));
+        if let Some(columns) = compact_on_device(self, &st, shape) {
+            return columns;
+        }
+        let positions = mask_positions(self);
+        (0..shape.len())
+            .map(|d| {
+                let mut out = vec![0i32; positions.len()];
+                out.par_chunks_mut(1 << 16)
+                    .zip(positions.par_chunks(1 << 16))
+                    .for_each(|(o, p)| {
+                        for (o, &p) in o.iter_mut().zip(p) {
+                            *o = (p as usize / st[d] % shape[d]) as i32;
+                        }
+                    });
+                Tensor::from_i32(out, &[positions.len()], self.device())
+            })
+            .collect()
     }
     /// [`Tensor::nonzero`] for browsers, as [`Tensor::to_vec_async`].
     pub fn nonzero_async(&self) -> impl Future<Output = Vec<Tensor>> + Send + use<> {
@@ -147,7 +162,14 @@ impl Tensor {
     /// `torch.masked_select`. The mask is read on the host.
     pub fn mask_select(&self, mask: &Tensor) -> Tensor {
         self.check_mask(mask);
-        self.take(&set_positions(&mask.to_dtype(DType::Bool).to_vec_i32()))
+        if let Some([pos]) = compact_on_device(mask, &[1], &[mask.len()]).as_deref() {
+            let count = pos.len();
+            return self
+                .reshape(&[self.len(), 1])
+                .pick(&pos.clone().into())
+                .reshape(&[count]);
+        }
+        self.take(&mask_positions(mask))
     }
     /// [`Tensor::mask_select`] for browsers, as [`Tensor::to_vec_async`].
     pub fn mask_select_async(&self, mask: &Tensor) -> impl Future<Output = Tensor> + Send + use<> {
@@ -159,10 +181,7 @@ impl Tensor {
     /// has one element for each. The mask is read on the host.
     pub fn mask_scatter(&self, mask: &Tensor, src: &Tensor) -> Tensor {
         self.check_mask(mask);
-        self.fill_positions(
-            &set_positions(&mask.to_dtype(DType::Bool).to_vec_i32()),
-            src,
-        )
+        self.fill_positions(&mask_positions(mask), src)
     }
     /// [`Tensor::mask_scatter`] for browsers, as [`Tensor::to_vec_async`].
     pub fn mask_scatter_async(
@@ -197,6 +216,85 @@ fn set_positions(mask: &[i32]) -> Vec<u32> {
         .filter(|(_, m)| **m != 0)
         .map(|(i, _)| i as u32)
         .collect()
+}
+
+/// On a device whose memory the host cannot read, the columns `(e / steps[d]) % sizes[d]` of the
+/// nonzero elements `e` of `mask`, compacted on the device: only the sums of the groups are read.
+fn compact_on_device(mask: &Tensor, steps: &[usize], sizes: &[usize]) -> Option<Vec<Tensor>> {
+    let device = mask.device();
+    let len = mask.len();
+    if mask.is_empty() || device.0.host(&mask.0.buf).is_some() || u32::try_from(len).is_err() {
+        return None;
+    }
+    let bytes = mask.to_dtype(DType::Bool);
+    let [count, group, compact] = crate::backend::movement::compaction();
+    let (blocks, groups) = (len.div_ceil(32), len.div_ceil(32 * 64));
+    let counts = device
+        .0
+        .custom(count, &[&bytes.0.buf], &[len as u32], blocks)?;
+    let sums = device
+        .0
+        .custom(group, &[&counts], &[blocks as u32], groups)?;
+    let sums = Tensor::typed_leaf(device, sums, vec![groups], DType::I32, false).to_vec_i32();
+    let mut offsets = Vec::with_capacity(groups);
+    let mut total = 0u32;
+    for s in sums {
+        offsets.push(total);
+        total += s as u32;
+    }
+    let (offsets, total) = (device.0.upload(offsets), total as usize);
+    let words = total.max(blocks);
+    let columns = steps.iter().zip(sizes).map(|(&step, &size)| {
+        let params = [
+            len as u32,
+            blocks as u32,
+            step.max(1) as u32,
+            size.max(1) as u32,
+        ];
+        let buf = device
+            .0
+            .custom(compact, &[&bytes.0.buf, &offsets, &counts], &params, words)?;
+        let column = Tensor::typed_leaf(device, buf, vec![words], DType::I32, false);
+        Some(if words > total {
+            column.narrow(0, 0, total)
+        } else {
+            column
+        })
+    });
+    columns.collect()
+}
+
+/// Reads one byte per element instead of converting the mask to words on the device first.
+fn mask_positions(mask: &Tensor) -> Vec<u32> {
+    let bytes = mask.to_dtype(DType::Bool).to_bytes();
+    const PART: usize = 1 << 16;
+    let counts: Vec<usize> = bytes
+        .par_chunks(PART)
+        .map(|c| c.iter().filter(|&&b| b != 0).count())
+        .collect();
+    let mut out = vec![0u32; counts.iter().sum()];
+    let mut rest = &mut out[..];
+    let mut parts = Vec::with_capacity(counts.len());
+    for &n in &counts {
+        let (head, tail) = rest.split_at_mut(n);
+        parts.push(head);
+        rest = tail;
+    }
+    parts
+        .into_par_iter()
+        .zip(bytes.par_chunks(PART))
+        .enumerate()
+        .for_each(|(k, (dst, src))| {
+            let mut at = 0;
+            for (i, &b) in src.iter().enumerate() {
+                if b != 0 {
+                    dst[at] =
+                        u32::try_from(k * PART + i).expect("mask too large for 32-bit positions");
+                    at += 1;
+                }
+            }
+        });
+    out
 }
 
 fn coordinates(like: &Tensor, positions: Vec<u32>) -> Tensor {

@@ -182,6 +182,9 @@ impl Tensor {
         let dtype = a.promote(b);
         let lane = a.device().lane(dtype);
         let (a, b) = (a.to_dtype(lane), b.to_dtype(lane));
+        if let Some(y) = Tensor::direct_where(cond, &a, &b) {
+            return y.to_dtype(dtype);
+        }
         // In the type of the values, so that each of the two uses does not convert it again.
         let yes = cond.detach().to_dtype(DType::Bool).to_dtype(lane);
         let no = yes.eq(&Tensor::zeros(&[], cond.device()));
@@ -198,6 +201,28 @@ impl Tensor {
             x.iter().map(|x| Some(g.sum_to(x.shape()))).collect()
         });
         y.to_dtype(dtype)
+    }
+    /// [`Tensor::where_`] in one pass for an `F32` result and a `Bool` mask of its shape, with `a`
+    /// of that shape or a number. The chosen words are copied, so -0 and NaN payloads stay.
+    fn direct_where(cond: &Tensor, a: &Tensor, b: &Tensor) -> Option<Tensor> {
+        let number = a.rank() == 0;
+        let fits = cond.shape() == b.shape() && (number || a.shape() == b.shape());
+        let types = b.dtype() == DType::F32 && a.dtype() == DType::F32 && cond.dtype() == DType::Bool;
+        if !fits || !types || b.is_empty() || u32::try_from(b.len()).is_err() {
+            return None;
+        }
+        a.same_device(b);
+        a.same_device(cond);
+        let kernel = crate::backend::movement::choose();
+        let bufs = [&a.0.buf, &b.0.buf, &cond.0.buf];
+        let buf = a.device().0.custom(kernel, &bufs, &[u32::from(number)], b.len())?;
+        let mask = cond.detach();
+        let y = Tensor::typed_op(buf, b.shape().to_vec(), DType::F32, &[a, b], move |x, _, g| {
+            let zero = Tensor::zeros(&[], g.device());
+            let taken = g.keep(&mask).sum_to(x[0].shape());
+            vec![Some(taken), Some(g.masked_fill(&mask, &zero))]
+        });
+        Some(y)
     }
     /// A number, not a larger tensor, in the type arithmetic on this tensor returns.
     fn number(&self, value: impl Operand) -> Tensor {

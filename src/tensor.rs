@@ -978,9 +978,25 @@ impl Tensor {
             .binary(&rhs.detach().to_dtype(lane), op, |_, _, _, _| [None, None])
     }
     fn compare(&self, op: Binary, rhs: &Tensor) -> Tensor {
+        if let Some(mask) = self.direct_lt(op, rhs) {
+            return mask;
+        }
         self.mask(op, rhs)
             .to_dtype(DType::I32)
             .to_dtype(DType::Bool)
+    }
+    /// `self < rhs` of two `F32` tensors of one shape in a single pass, written as packed bytes.
+    fn direct_lt(&self, op: Binary, rhs: &Tensor) -> Option<Tensor> {
+        let n = u32::try_from(self.len()).ok()?;
+        let same = self.dtype() == DType::F32 && rhs.dtype() == DType::F32 && self.shape() == rhs.shape();
+        if op != Binary::Lt || !same || n == 0 {
+            return None;
+        }
+        self.same_device(rhs);
+        let kernel = crate::backend::movement::lt();
+        let bufs = [&self.0.buf, &rhs.0.buf];
+        let buf = self.device().0.custom(kernel, &bufs, &[n], self.len().div_ceil(4))?;
+        Some(Tensor::typed_leaf(self.device(), buf, self.shape().to_vec(), DType::Bool, false))
     }
     /// Comparisons, with a tensor or a number, return `Bool` and are not differentiable.
     pub fn eq(&self, rhs: impl Operand) -> Tensor {
@@ -1043,12 +1059,36 @@ impl Tensor {
         })
     }
 
+    /// For a small window of a packed tensor without gradients, the words that hold it and the
+    /// number of its first element: converting the whole tensor to read a few was the cost.
+    fn words_around(&self, view: &View) -> Option<(Tensor, usize)> {
+        let (dtype, bits) = (self.dtype(), self.dtype().bits()?);
+        if dtype.is_float() || dtype.is_quantized() || !matches!(bits, 8 | 16) || view.is_empty() {
+            return None;
+        }
+        let last: usize = view.sizes.iter().zip(&view.strides).map(|(&n, &s)| (n - 1) * s).sum();
+        let per = 32 / bits;
+        let (first, end) = (view.offset / per, (view.offset + last) / per + 1);
+        if 2 * (end - first) * per > self.len() {
+            return None;
+        }
+        let words = View { offset: first, sizes: vec![end - first], strides: vec![1] };
+        let buf = self.device().0.gather(&self.0.buf, &words);
+        let part = Tensor::typed_leaf(self.device(), buf, vec![(end - first) * per], dtype, false);
+        Some((part, first * per))
+    }
+
     fn gather(
         &self,
         view: View,
         grad: impl Fn(&Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
         if !self.is_wide() {
+            if let Some((part, start)) = self.words_around(&view) {
+                let mut view = view;
+                view.offset -= start;
+                return part.as_words(|x| x.gather(view, grad));
+            }
             return self.as_words(|x| x.gather(view, grad));
         }
         // Moving axes of size 1, or taking everything, leaves the elements where they are.

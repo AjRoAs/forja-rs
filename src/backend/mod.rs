@@ -22,6 +22,7 @@ pub(crate) mod cpu_smooth;
 pub(crate) mod dynlib;
 pub(crate) mod elements;
 pub(crate) mod fft;
+pub(crate) mod movement;
 #[cfg(feature = "std")]
 #[cfg_attr(not(any(feature = "gpu", feature = "native")), allow(dead_code))]
 pub mod fusion;

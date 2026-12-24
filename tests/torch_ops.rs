@@ -39,6 +39,131 @@ fn devices() -> Vec<Device> {
 }
 
 #[test]
+fn packed_mask_tail_and_triangle() {
+    for dev in devices() {
+        let row = vec![f32::NAN, -0., f32::INFINITY, f32::NEG_INFINITY, 3.];
+        let x = Tensor::from_vec(row, &[1, 5], &dev).requires_grad();
+        let y = Tensor::zeros(&[1, 5], &dev).requires_grad();
+        let m = x.gt(&y);
+        assert_eq!(m.to_vec_i32(), [0, 0, 1, 0, 1]);
+        let z = Tensor::where_(&m, &x, &y);
+        assert_eq!(z.to_vec(), [0., 0., f32::INFINITY, 0., 3.]);
+        let g = z.sum().backward();
+        assert_eq!(g.get(&x).unwrap().to_vec(), [0., 0., 1., 0., 1.]);
+        assert_eq!(g.get(&y).unwrap().to_vec(), [1., 1., 0., 1., 0.]);
+        let filled = x.masked_fill(&m, -4.).to_vec();
+        assert!(filled[0].is_nan());
+        assert_eq!(filled[1].to_bits(), (-0f32).to_bits());
+        assert_eq!(filled[2..], [-4., f32::NEG_INFINITY, -4.]);
+        let upper = [0., 0., f32::INFINITY, f32::NEG_INFINITY, 3.];
+        assert_eq!(x.triu(2).to_vec(), upper);
+        let g = x.tril(1).sum().backward();
+        assert_eq!(g.get(&x).unwrap().to_vec(), [1., 1., 0., 0., 0.]);
+        assert_eq!(x.triu(i64::MAX).to_vec(), [0.; 5]);
+
+        let values = (0..203).map(|i| (i % 7) as f32 - 3.).collect();
+        let wide = Tensor::from_vec(values, &[7, 29], &dev);
+        let mask = wide.gt(0.0);
+        let window = mask.narrow(1, 3, 5).narrow(0, 6, 1);
+        assert_eq!(window.to_vec_i32(), [0, 0, 1, 1, 1]);
+        let want: Vec<i32> = (0..203).filter(|i| i % 7 > 3).collect();
+        let found = mask.nonzero();
+        let rows: Vec<i32> = want.iter().map(|i| i / 29).collect();
+        let cols: Vec<i32> = want.iter().map(|i| i % 29).collect();
+        assert_eq!(found[0].to_vec_i32(), rows);
+        assert_eq!(found[1].to_vec_i32(), cols);
+        assert_eq!(wide.mask_select(&mask).len(), want.len());
+        assert_eq!(wide.gt(9.0).nonzero()[0].shape(), [0]);
+        let rolled = x.roll(&[-2], &[1]);
+        let bits: Vec<u32> = rolled.to_vec().iter().map(|v| v.to_bits()).collect();
+        let want = [f32::INFINITY, f32::NEG_INFINITY, 3., f32::NAN, -0.];
+        assert_eq!(bits, want.map(f32::to_bits));
+        let w = Tensor::from_vec(vec![1., 2., 3., 4., 5.], &[1, 5], &dev);
+        let g = (&rolled * &w).sum().backward();
+        assert_eq!(g.get(&x).unwrap().to_vec(), [4., 5., 1., 2., 3.]);
+    }
+}
+
+fn wrap_index(j: i32, n: usize) -> usize {
+    (if j < 0 { j + n as i32 } else { j }) as usize
+}
+
+#[test]
+fn gather_and_scatter_along_columns() {
+    // [3, 5, 2] read and written through indices [3, 4, 2], some negative, with repeats and ties.
+    let (n, m, inner) = (5usize, 4usize, 2usize);
+    let mut xs: Vec<f32> = (0..30).map(|i| ((i * 7) % 11) as f32 - 5.0).collect();
+    xs[7] = f32::NAN;
+    xs[12] = -0.0;
+    let idx: Vec<i32> = (0..24).map(|i| (i * 3 % 9) as i32 - 4).collect();
+    let src: Vec<f32> = (0..24).map(|i| ((i * 5) % 7) as f32 - 2.0).collect();
+    let at = |o: usize, k: usize, c: usize| (o * m + k) * inner + c;
+    let to = |o: usize, j: usize, c: usize| (o * n + j) * inner + c;
+    let mut take = vec![0.0; 24];
+    // In order from the own value, as PyTorch on the CPU.
+    let (mut added, mut largest) = (xs.clone(), xs.clone());
+    for o in 0..3 {
+        for k in 0..m {
+            for c in 0..inner {
+                let j = wrap_index(idx[at(o, k, c)], n);
+                take[at(o, k, c)] = xs[to(o, j, c)];
+                added[to(o, j, c)] += src[at(o, k, c)];
+                let (b, v) = (&mut largest[to(o, j, c)], src[at(o, k, c)]);
+                if v > *b || v.is_nan() {
+                    *b = v;
+                }
+            }
+        }
+    }
+    let same = |got: Vec<f32>, want: &[f32], what: &str, dev: &Device| {
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!(g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()), "{what}[{i}] on {dev:?}: {g} != {w}");
+        }
+    };
+    for dev in devices() {
+        let x = Tensor::from_vec(xs.clone(), &[3, n, inner], &dev).requires_grad();
+        let i = Tensor::from_i32(idx.clone(), &[3, m, inner], &dev);
+        let s = Tensor::from_vec(src.clone(), &[3, m, inner], &dev).requires_grad();
+        same(x.take_along_axis(1, &i).to_vec(), &take, "take", &dev);
+        same(x.scatter_along_axis(1, &i, &s, true).to_vec(), &added, "sum", &dev);
+        let y = x.scatter_reduce(1, &i, &s, forja::ScatterReduce::Max, true);
+        same(y.to_vec(), &largest, "max", &dev);
+
+        // Gradients: what each element of `x` was read for, and the share of ties.
+        let w = Tensor::from_vec((0..24).map(|v| v as f32).collect(), &[3, m, inner], &dev);
+        let g = (&x.take_along_axis(1, &i) * &w).sum().backward();
+        let mut want = vec![0.0; 30];
+        for o in 0..3 {
+            for k in 0..m {
+                for c in 0..inner {
+                    want[to(o, wrap_index(idx[at(o, k, c)], n), c)] += (at(o, k, c)) as f32;
+                }
+            }
+        }
+        same(g.get(&x).unwrap().to_vec(), &want, "take gradient", &dev);
+        let g = x.scatter_along_axis(1, &i, &s, true).sum().backward();
+        same(g.get(&s).unwrap().to_vec(), &[1.0; 24], "sum gradient", &dev);
+        let g = y.sum().backward();
+        let ys = y.to_vec();
+        let mut ties = vec![0.0f32; 30];
+        let kept: Vec<f32> = xs.iter().zip(&ys).map(|(a, b)| f32::from(u8::from(a == b))).collect();
+        for o in 0..3 {
+            for k in 0..m {
+                for c in 0..inner {
+                    let p = to(o, wrap_index(idx[at(o, k, c)], n), c);
+                    ties[p] += f32::from(u8::from(src[at(o, k, c)] == ys[p]));
+                }
+            }
+        }
+        let own: Vec<f32> = (0..30).map(|p| kept[p] / (kept[p] + ties[p])).collect();
+        let got = g.get(&x).unwrap().to_vec();
+        for p in 0..30 {
+            assert!(got[p] == own[p] || (got[p].is_nan() && own[p].is_nan()), "max gradient[{p}] on {dev:?}: {} != {}", got[p], own[p]);
+        }
+    }
+}
+
+#[test]
 fn repeat_tiles_and_sums_copies() {
     for dev in devices() {
         let row = [f32::NAN, -0.0, f32::INFINITY, f32::NEG_INFINITY, 3.0];
