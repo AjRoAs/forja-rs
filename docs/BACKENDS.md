@@ -399,11 +399,17 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **`attention`** tiene dos caminos en GPU. Con pocas consultas (menos de 8 por cabeza en CUDA, HIP y OpenCL; menos de 32 en WGSL), un grupo de trabajo por consulta. Con más, dos productos de matrices que leen la caché donde está y un softmax entre ellos.
 - **Convoluciones en WGSL** (`src/backend/gpu/conv.rs`), con grupos, dilatación, pasos y gradientes: la imagen se copia una vez, con su relleno y los canales de 4 en 4, y las ventanas se leen ahí. Copiarlas todas ocupaba `kh * kw` veces la imagen: 2,4 GB en el VAE de SD Turbo, más de lo que admite wgpu.
   - **Cuándo:** desde 131.072 valores de ventana. En la RTX, con 119.000 copiarlas costaba menos y con 295.000 ya no; entre medias no se ha medido. Por debajo se copian las ventanas, también en los gradientes.
-  - **Tamaño del bloque:** 4 píxeles por 8 filtros en cada hilo. De los ocho probados es el mejor equilibrio entre la RTX 5060 Ti y la Radeon 880M; otros ganan en algún tamaño y pierden más en otros.
+  - **Tamaño del bloque:** cada hilo calcula 8 píxeles por 8 filtros, o 4 por 16 si hay 125 filtros o más. Los píxeles y los filtros de un hilo van de 8 en 8, para que los hilos que corren juntos lean vectores contiguos: con eso el producto pasa de 7,5 a unos 10 TFLOPS en la RTX 5060 Ti.
+  - **Pasos fijos:** si ni las ventanas ni el núcleo ni el resultado tienen huecos se usa una variante sin pasos variables. Con ellos, las imágenes grandes tardaban hasta un 20 % más.
   - **Grupos:** cada grupo es una imagen aparte con su núcleo, en el mismo lanzamiento.
   - **Gradiente de la imagen:** la misma convolución, con el gradiente de la salida como imagen y el núcleo al revés. Con paso 2, un lanzamiento por paridad de los píxeles.
-  - **Gradiente del núcleo:** cada hilo suma, sobre las ventanas de todas las imágenes, un peso de 4 canales por 8 filtros. Si el núcleo es pequeño, las ventanas se reparten entre más hilos y se suman después.
+  - **Gradiente del núcleo:** cada hilo suma, sobre las ventanas de todas las imágenes, un peso de 8 canales por hasta 16 filtros. Si el núcleo es pequeño, las ventanas se reparten entre más hilos y se suman después.
   - **Un solo filtro** (o un solo canal, en el gradiente de la imagen) tiene su variante: la de 4 filtros haría cuatro veces el trabajo.
+- **Winograd en WGSL** (`src/backend/gpu/winograd.rs`): las mismas transformadas que en CUDA, sobre vectores de 4 canales, y también para el gradiente del núcleo, con las transformadas traspuestas.
+  - **Cuándo:** desde 48 canales de entrada y 64 bloques de 4x4 salidas entre todas las imágenes. El gradiente del núcleo pide además 4096 pares de canales.
+  - **Memoria:** partes de 16 MiB en GPU con memoria propia y de 64 en las integradas. En la RTX se probaron 4, 8, 16 y 32.
+  - **Valores:** error de 1e-6 a 5e-6 contra `f64`. Vale lo dicho abajo sobre infinitos y NaN, y `FORJA_WINOGRAD=0` también la apaga.
+- **LSTM en WGSL, un lanzamiento por paso:** los hilos que corren juntos llevan los mismos pesos para varias secuencias y los leen una sola vez. Releerlos para cada secuencia era casi todo el tiempo.
 - **Winograd en CUDA, HIP y OpenCL:** las convoluciones de 3x3 con paso 1, sin grupos ni dilatación, y su gradiente de la imagen van por F(4x4, 3x3) ([tiempos y precisión](COMPARATIVA.md#convoluciones-de-3x3-contra-tf32)).
   - **Cuándo:** desde 48 canales de entrada y 64 bloques de 4x4 salidas entre todas las imágenes. En GPU con memoria propia, también con menos bloques si los núcleos transformados ocupan hasta 24 MiB. Los umbrales salen de una RTX 5060 Ti y una Radeon 880M; con otras cachés pueden no ser los mejores.
   - **Memoria:** la imagen se transforma por partes de unos 8 MiB, que caben en la caché de la GPU (3,3 ms en vez de 4,3 con 128 canales de 512x512), o de 64 en las integradas. Los núcleos transformados ocupan 4 veces los originales mientras dura la operación.

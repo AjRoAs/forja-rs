@@ -113,6 +113,28 @@ fn winograd_convolutions_agree_with_the_cpu() {
     }
 }
 
+/// Which kernels run, since the slow ways give the same values: large 3x3 convolutions and both of
+/// their gradients by Winograd, and nothing that copies the windows.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn vulkan_convolutions_take_the_fast_way() {
+    for dev in devices().into_iter().filter(|d| d.id().starts_with("gpu")) {
+        let mut rng = Rng::new(26);
+        let x = Tensor::randn(&[1, 64, 40, 40], &mut rng, &dev).requires_grad();
+        let w = Tensor::randn(&[64, 64, 3, 3], &mut rng, &dev).requires_grad();
+        let run = || {
+            let grads = x.conv2d(&w, 1, 1).sum().backward();
+            [&x, &w].map(|t| grads.get(t).unwrap().to_vec().len())
+        };
+        let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
+        let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+        for want in ["winograd_product", "winograd_weight_product"] {
+            assert!(names.contains(&want), "{dev:?} ran {names:?} without {want}");
+        }
+        assert!(!names.iter().any(|n| n.starts_with("conv2d")), "{dev:?} ran {names:?}");
+    }
+}
+
 /// The Winograd path of the CPU against the direct products in `f64`: sides that end inside a tile,
 /// any padding, several images, few tiles for the threads to share and rows of tiles for each one.
 #[test]
