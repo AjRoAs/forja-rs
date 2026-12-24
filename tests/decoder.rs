@@ -294,6 +294,37 @@ fn rms_norm_and_swiglu_match_plain_loops() {
 }
 
 #[test]
+fn silu_and_gelu_keep_their_digits_with_and_without_gradients() {
+    let silu = |x: f64| x / (1.0 + (-x).exp());
+    let gelu = |x: f64| x / 2.0 * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2);
+    // The square in the tail of GELU loses digits as it grows.
+    keeps_its_digits(Tensor::silu, silu, 4e-6);
+    keeps_its_digits(Tensor::gelu_erf, gelu, 2e-5);
+}
+
+fn keeps_its_digits(f: fn(&Tensor) -> Tensor, exact: fn(f64) -> f64, tolerance: f32) {
+    let mut x: Vec<f32> = (-4000..4000).map(|i| i as f32 * 0.025).collect();
+    x.extend([-0.0, 1e-30, -1e-30, 1e30, f32::MAX, f32::INFINITY, -1e-3, 1e-3, 3.0]);
+    let want: Vec<f32> = x.iter().map(|&v| exact(v as f64) as f32).collect();
+    for dev in devices() {
+        // More than a register, less than one and a task per thread.
+        for copies in [1, 40] {
+            let all = x.repeat(copies);
+            let t = Tensor::from_vec(all.clone(), &[all.len()], &dev);
+            for t in [t.clone(), t.requires_grad()] {
+                for ((x, y), want) in all.iter().zip(f(&t).to_vec()).zip(want.iter().cycle()) {
+                    // Below, shaders may flush to 0.
+                    let near = (y - want).abs() <= tolerance * want.abs() + 1e-30;
+                    assert!(near || y == *want, "{x}: {y} instead of {want} on {}", dev.name());
+                }
+            }
+        }
+        let nan = f(&Tensor::from_vec(vec![f32::NAN; 20], &[20], &dev)).to_vec();
+        assert!(nan.iter().all(|v| v.is_nan()), "{}", dev.name());
+    }
+}
+
+#[test]
 fn rope_in_one_pass_equals_the_composition() {
     let mut rng = Rng::new(13);
     for dev in devices() {

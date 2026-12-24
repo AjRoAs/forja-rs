@@ -18,6 +18,9 @@ mod fused;
 mod sequence;
 #[path = "cpu_wide.rs"]
 pub(crate) mod wide;
+#[cfg(feature = "std")]
+#[path = "cpu_winograd.rs"]
+mod winograd;
 
 /// Below this many elements threads cost more than they save.
 const PAR: usize = 32 * 1024;
@@ -267,6 +270,29 @@ fn zip_into<T: Pod + Send + Sync>(
                     .iter_mut()
                     .enumerate()
                     .for_each(|(j, o)| *o = f(pa[j * ia], pb[j * ib])),
+            }
+        }
+    });
+}
+
+/// `a = f(a, b)` with `b` through the strides `sb`.
+fn update(a: &mut [f32], b: &[f32], shape: &[usize], sb: &[usize], f: impl Fn(f32, f32) -> f32 + Sync) {
+    let (sizes, [sb]) = collapse(shape, [sb]);
+    let last = sizes.len() - 1;
+    let (row, step) = (sizes[last], sb[last]);
+    if last == 0 && step == 1 {
+        return for_rows(a, 1, |s, c| {
+            let n = c.len();
+            c.iter_mut().zip(&b[s..s + n]).for_each(|(o, &y)| *o = f(*o, y));
+        });
+    }
+    for_rows(a, row, |s, c| {
+        for (i, line) in c.chunks_mut(row).enumerate() {
+            let b = &b[row_offset(s / row + i, &sizes[..last], &sb[..last])..];
+            match step {
+                1 => line.iter_mut().zip(b).for_each(|(o, &y)| *o = f(*o, y)),
+                0 => line.iter_mut().for_each(|o| *o = f(*o, b[0])),
+                _ => line.iter_mut().zip(b.iter().step_by(step)).for_each(|(o, &y)| *o = f(*o, y)),
             }
         }
     });
@@ -995,6 +1021,22 @@ impl Backend for Cpu {
         }
     }
 
+    fn binary_into(&self, op: Binary, a: &mut Buf, b: &Buf, shape: &[usize], sb: &[usize]) -> bool {
+        let _span = host("binary");
+        let Some(a) = Arc::get_mut(a).and_then(|a| a.downcast_mut::<Data>()) else {
+            return false;
+        };
+        let (a, b) = (&mut a.values[..shape.iter().product()], data(b));
+        match op {
+            Binary::Add => update(a, b, shape, sb, |x, y| x + y),
+            Binary::Sub => update(a, b, shape, sb, |x, y| x - y),
+            Binary::Mul => update(a, b, shape, sb, |x, y| x * y),
+            Binary::Div => update(a, b, shape, sb, |x, y| x / y),
+            _ => return false,
+        }
+        true
+    }
+
     fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
         let _span = host("reduce");
         if ty.bits() == Some(64) {
@@ -1270,6 +1312,16 @@ impl Backend for Cpu {
         Some(sequence::rope(data(x), data(cos), data(sin), r))
     }
 
+    fn silu(&self, x: &Buf, len: usize) -> Option<Buf> {
+        let _span = host("silu");
+        Some(sequence::silu(data(x), len))
+    }
+
+    fn gelu_erf(&self, x: &Buf, len: usize) -> Option<Buf> {
+        let _span = host("gelu_erf");
+        Some(sequence::gelu_erf(data(x), len))
+    }
+
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
         let _span = host("swiglu");
         Some(sequence::swiglu(data(gate), data(up), len))
@@ -1298,6 +1350,10 @@ impl Backend for Cpu {
         assert!(x.len() >= c.n * image && weight.len() >= c.out * k);
         if k == 0 {
             return Some(buf(vec![0.0; c.n * c.out * l]));
+        }
+        #[cfg(feature = "std")]
+        if winograd::pays(&c) {
+            return Some(winograd::conv2d(&x[..c.n * image], &weight[..c.out * k], &c));
         }
         let mut out = scratch(c.n * c.out * l);
         // A block is a few output rows of one image. Its windows are packed as `[k, positions]`,

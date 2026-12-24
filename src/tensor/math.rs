@@ -87,11 +87,25 @@ impl Tensor {
 
     /// `x * sigmoid(x)`, also called swish.
     pub fn silu(&self) -> Tensor {
+        if !self.is_empty()
+            && sequence::plain(&[self])
+            && let Some(buf) = self.device().0.silu(&self.0.buf, self.len())
+        {
+            profile::work(0, 8 * self.len());
+            return Tensor::leaf(self.device(), buf, self.0.shape.clone(), false);
+        }
         self * &self.sigmoid()
     }
     /// GELU with the error function, PyTorch's default (`approximate="none"`).
     /// Written with `erfc`, so that it keeps its digits for negative `x`, where `1 + erf` cancels.
     pub fn gelu_erf(&self) -> Tensor {
+        if !self.is_empty()
+            && sequence::plain(&[self])
+            && let Some(buf) = self.device().0.gelu_erf(&self.0.buf, self.len())
+        {
+            profile::work(0, 8 * self.len());
+            return Tensor::leaf(self.device(), buf, self.0.shape.clone(), false);
+        }
         &(self * 0.5) * &self.mul_f64(-FRAC_1_SQRT_2).erfc()
     }
     /// `ln(1 + e^x)`, without overflowing for large `x`: [`Tensor::softplus_with`] with a

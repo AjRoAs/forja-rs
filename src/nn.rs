@@ -361,6 +361,26 @@ impl LayerNorm {
     }
 }
 
+/// The last axis of `x` normalized and then scaled and shifted, both as long as that axis: what
+/// [`LayerNorm`] computes, for weights that are not parameters.
+pub fn layer_norm_scaled(x: &Tensor, eps: f32, scale: &Tensor, shift: Option<&Tensor>) -> Tensor {
+    let n = x.shape().last().copied().unwrap_or(1);
+    assert!(
+        scale.len() == n && shift.is_none_or(|s| s.len() == n),
+        "a scale of {:?} for {:?}",
+        scale.shape(),
+        x.shape()
+    );
+    if let Some(y) = x.normalize_scaled(x.len() / n.max(1), eps, scale, shift, 1) {
+        return y;
+    }
+    let y = &x.normalize(&[-1], eps) * scale;
+    match shift {
+        Some(shift) => &y + shift,
+        None => y,
+    }
+}
+
 impl Module for LayerNorm {
     fn forward(&self, x: &Tensor) -> Tensor {
         let _layer = crate::profile::layer(self);
@@ -369,11 +389,7 @@ impl Module for LayerNorm {
             return self.forward(&x.to_dtype(DType::F32)).to_dtype(x.dtype());
         }
         let (w, b) = (self.weight.get(), self.bias.as_ref().map(Param::get));
-        if let Some(y) = x.normalize_scaled(x.len() / w.len(), self.eps, &w, b.as_ref(), 1) {
-            return y;
-        }
-        let y = &x.normalize(&[-1], self.eps) * &w;
-        b.map_or(y.clone(), |b| &y + &b)
+        layer_norm_scaled(x, self.eps, &w, b.as_ref())
     }
     fn params(&self) -> Vec<(String, Param)> {
         weight_bias(&self.weight, &self.bias)

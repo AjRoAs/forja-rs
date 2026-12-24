@@ -27,7 +27,7 @@ apple-amx = ["std", "gemm/experimental-apple-amx"]
 [dependencies]
 bytemuck = { version = "1.25", features = ["extern_crate_alloc"] }
 forja-nostd = { path = "crates/forja-nostd" }
-gemm = { version = "0.19", optional = true }
+gemm = { version = "0.19", optional = true, features = ["x86-v4"] }
 # Already a dependency of gemm; for the error function in `f64`.
 libm = "0.2"
 half = { version = "2.7", default-features = false, features = ["alloc", "bytemuck"] }

@@ -366,10 +366,52 @@ pub(super) fn rope(x: &[f32], cos: &[f32], sin: &[f32], r: &Rotary) -> Buf {
 
 /// The exponential is that of [`exp_neg`], so both signs go through `e^-|x|`.
 #[inline(always)]
+fn silu_of(x: f32) -> f32 {
+    let e = exp_neg(-x.abs());
+    x * ((if x > 0.0 { 1.0 } else { e }) / (1.0 + e))
+}
+
+#[inline(always)]
+fn silu_row<const FMA: bool>(x: &[f32], out: &mut [f32]) {
+    for (o, &x) in out.iter_mut().zip(x) {
+        *o = silu_of(x);
+    }
+}
+widest_fma!(silu_best, silu_row, (x: &[f32], out: &mut [f32]));
+
+pub(super) fn silu(x: &[f32], len: usize) -> Buf {
+    let mut out = scratch(len);
+    for_rows(&mut out, 1, |s, c| silu_best(&x[s..s + c.len()], c));
+    buf(out)
+}
+
+/// `x / 2 * erfc(-x / sqrt(2))` with the formula of [`erfc`](super::erfc), without branches and with
+/// an exponential that vectorizes.
+#[inline(always)]
+fn gelu_erf_row<const FMA: bool>(x: &[f32], out: &mut [f32]) {
+    for (o, &x) in out.iter_mut().zip(x) {
+        let z = (x * std::f32::consts::FRAC_1_SQRT_2).abs();
+        let t = 1.0 / (1.0 + 0.5 * z);
+        let mut poly = 0.0;
+        for c in ERFC {
+            poly = poly * t + c;
+        }
+        let tail = t * exp_neg(poly - z * z);
+        *o = 0.5 * x * (if x > 0.0 { 2.0 - tail } else { tail });
+    }
+}
+widest_fma!(gelu_erf_best, gelu_erf_row, (x: &[f32], out: &mut [f32]));
+
+pub(super) fn gelu_erf(x: &[f32], len: usize) -> Buf {
+    let mut out = scratch(len);
+    for_rows(&mut out, 1, |s, c| gelu_erf_best(&x[s..s + c.len()], c));
+    buf(out)
+}
+
+#[inline(always)]
 fn swiglu_rows<const FMA: bool>(gate: &[f32], up: &[f32], out: &mut [f32]) {
     for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
-        let e = exp_neg(-g.abs());
-        *o = g * ((if g > 0.0 { 1.0 } else { e }) / (1.0 + e)) * u;
+        *o = silu_of(g) * u;
     }
 }
 widest_fma!(swiglu_best, swiglu_rows, (gate: &[f32], up: &[f32], out: &mut [f32]));

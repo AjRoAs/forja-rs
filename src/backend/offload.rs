@@ -178,6 +178,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
         Cpu.depthwise(a, b, f, pass)
     }
+    fn binary_into(&self, op: Binary, a: &mut Buf, b: &Buf, shape: &[usize], sb: &[usize]) -> bool {
+        Cpu.binary_into(op, a, b, shape, sb)
+    }
     fn write(&self, dst: &mut Buf, src: &Buf, view: &View) -> bool {
         Cpu.write(dst, src, view)
     }
@@ -195,6 +198,12 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     }
     fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {
         Cpu.rope(x, cos, sin, r)
+    }
+    fn silu(&self, x: &Buf, len: usize) -> Option<Buf> {
+        Cpu.silu(x, len)
+    }
+    fn gelu_erf(&self, x: &Buf, len: usize) -> Option<Buf> {
+        Cpu.gelu_erf(x, len)
     }
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
         Cpu.swiglu(gate, up, len)

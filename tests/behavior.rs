@@ -29,6 +29,61 @@ fn devices() -> Vec<Device> {
     std::iter::once(Device::cpu()).chain(others).collect()
 }
 
+/// Operators that own their operands may reuse the memory of one, which nobody else may notice.
+#[test]
+fn owned_operands_give_the_same_and_touch_nobody() {
+    let mut rng = Rng::new(5);
+    for dev in devices() {
+        let shapes: [(&[usize], &[usize]); 8] = [
+            (&[3, 5, 7], &[3, 5, 7]),
+            (&[3, 5, 7], &[1, 5, 1]),
+            (&[3, 5, 7], &[7]),
+            (&[3, 1, 7], &[3, 5, 1]),
+            (&[1, 40, 70, 60], &[1, 40, 1, 1]),
+            (&[7], &[3, 5, 7]),
+            (&[2, 3], &[]),
+            (&[70_000], &[70_000]),
+        ];
+        for (sa, sb) in shapes {
+            let a = Tensor::randn(sa, &mut rng, &dev);
+            let b = Tensor::randn(sb, &mut rng, &dev);
+            let (va, vb) = (a.to_vec(), b.to_vec());
+            let own = |t: &Tensor, v: &[f32]| Tensor::from_vec(v.to_vec(), t.shape(), &dev);
+            type Op = [(fn(&Tensor, &Tensor) -> Tensor, fn(Tensor, Tensor) -> Tensor); 4];
+            let ops: Op = [
+                (|a, b| a + b, |a, b| a + b),
+                (|a, b| a - b, |a, b| a - b),
+                (|a, b| a * b, |a, b| a * b),
+                (|a, b| a / b, |a, b| a / b),
+            ];
+            for (i, (by_ref, owned)) in ops.into_iter().enumerate() {
+                let want = by_ref(&a, &b);
+                // Both alone, each one shared with another tensor or with a view, and with gradients.
+                let views = (a.reshape(&[a.len()]).reshape(sa), b.reshape(&[b.len()]).reshape(sb));
+                let all = [
+                    owned(own(&a, &va), own(&b, &vb)),
+                    owned(a.clone(), own(&b, &vb)),
+                    owned(own(&a, &va), b.clone()),
+                    owned(views.0, views.1),
+                    owned(own(&a, &va).requires_grad(), own(&b, &vb)),
+                    owned(own(&a, &va), own(&b, &vb).requires_grad()),
+                    no_grad(|| owned(own(&a, &va).requires_grad(), own(&b, &vb))),
+                ];
+                for (j, y) in all.iter().enumerate() {
+                    let at = format!("{sa:?} {sb:?}, operator {i}, case {j} on {}", dev.name());
+                    assert_eq!(y.shape(), want.shape(), "{at}");
+                    assert_eq!(y.to_vec(), want.to_vec(), "{at}");
+                }
+                assert_eq!((a.to_vec(), b.to_vec()), (va.clone(), vb.clone()), "{sa:?} {sb:?}, {i}");
+            }
+            // The same tensor on both sides.
+            let x = own(&a, &va);
+            let twice = x.clone() + x;
+            assert_eq!(twice.to_vec(), va.iter().map(|v| v + v).collect::<Vec<_>>());
+        }
+    }
+}
+
 /// Where shader languages promise less than C: powers of negative numbers, quotients rounded to
 /// nearest and logarithms near 1.
 #[test]

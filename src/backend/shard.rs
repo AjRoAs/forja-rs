@@ -416,6 +416,30 @@ enum Role {
     Inner,
 }
 
+impl Shard {
+    /// A function of each element by itself. The parts of a sum are added first, unless `linear`.
+    fn by_element(
+        &self,
+        name: &'static str,
+        a: &Buf,
+        len: usize,
+        linear: bool,
+        f: impl Fn(&dyn Backend, &Buf, usize) -> Option<Buf> + Sync,
+    ) -> Option<Buf> {
+        let p = parts(a);
+        let (bufs, layout) = match &p.layout {
+            Layout::Sum if !linear => (self.whole(name, a), Layout::Whole),
+            layout => (p.bufs.clone(), layout.clone()),
+        };
+        let own = |i: usize| match &layout {
+            Layout::Split(c) => c.part(i, len),
+            _ => len,
+        };
+        let out = self.each(&[bufs], |i, m, b| f(m, b[0], own(i)))?;
+        Some(put(out, layout, len))
+    }
+}
+
 impl Backend for Shard {
     fn name(&self) -> String {
         let names: Vec<String> = self.members.iter().map(Device::name).collect();
@@ -523,21 +547,15 @@ impl Backend for Shard {
     }
 
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
-        let p = parts(a);
         let linear = matches!(op, Unary::Neg | Unary::MulScalar(_));
-        let (bufs, layout) = match &p.layout {
-            Layout::Sum if !linear => (self.whole("unary", a), Layout::Whole),
-            layout => (p.bufs.clone(), layout.clone()),
-        };
-        let own = |i: usize| {
-            if let Layout::Split(c) = &layout {
-                c.part(i, len)
-            } else {
-                len
-            }
-        };
-        let out = self.each(&[bufs], |i, m, b| Some(m.unary(op, b[0], own(i))));
-        put(out.expect("every backend has it"), layout, len)
+        let out = self.by_element("unary", a, len, linear, |m, a, len| Some(m.unary(op, a, len)));
+        out.expect("every backend has it")
+    }
+    fn silu(&self, x: &Buf, len: usize) -> Option<Buf> {
+        self.by_element("silu", x, len, false, |m, x, len| m.silu(x, len))
+    }
+    fn gelu_erf(&self, x: &Buf, len: usize) -> Option<Buf> {
+        self.by_element("gelu_erf", x, len, false, |m, x, len| m.gelu_erf(x, len))
     }
 
     fn binary(
@@ -1305,7 +1323,7 @@ mod tests {
     #[test]
     fn every_method_reaches_the_members() {
         // What is of a single device, and half precision, which a sharded one computes in `F32`.
-        const OWN: [&str; 17] = [
+        const OWN: [&str; 18] = [
             "limit_memory",
             "clock",
             "download_async",
@@ -1317,6 +1335,7 @@ mod tests {
             "host",
             "write",
             "write_rows",
+            "binary_into",
             "fusion_limits",
             "compile",
             "fused",

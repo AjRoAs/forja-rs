@@ -709,6 +709,12 @@ pub trait Backend: Send + Sync {
     fn lstm(&self, _gates: &Buf, _w: &Buf, _state: [&Buf; 2], _s: Sequence) -> Option<Buf> {
         None
     }
+    /// `a = a op b` in `F32`, in place, with `a` of `shape` and `b` read through the strides `sb`.
+    /// False, with `a` untouched, as for [`Backend::write`], and for operations other than the four
+    /// of arithmetic.
+    fn binary_into(&self, _op: Binary, _a: &mut Buf, _b: &Buf, _shape: &[usize], _sb: &[usize]) -> bool {
+        false
+    }
     /// Copies the words of `src` into `dst` through a non-overlapping view, in place. False, with
     /// `dst` untouched, when somebody else holds the buffer or the backend cannot write to one that
     /// exists; the caller then builds a new one. What was launched before still sees the old words.
@@ -740,6 +746,15 @@ pub trait Backend: Send + Sync {
     /// Rotary embedding of `[outer, time, d]` with `cos` and `sin` `[time, dims / 2]`. `None` as
     /// for [`Backend::softmax`].
     fn rope(&self, _x: &Buf, _cos: &Buf, _sin: &Buf, _r: &Rotary) -> Option<Buf> {
+        None
+    }
+    /// `x * sigmoid(x)`, element by element, without a buffer for the sigmoid. `None` as for
+    /// [`Backend::softmax`]: GPUs fuse the composition.
+    fn silu(&self, _x: &Buf, _len: usize) -> Option<Buf> {
+        None
+    }
+    /// GELU with the error function, element by element. `None` as for [`Backend::silu`].
+    fn gelu_erf(&self, _x: &Buf, _len: usize) -> Option<Buf> {
         None
     }
     /// `gate * sigmoid(gate) * up`, element by element. `None` as for [`Backend::softmax`].

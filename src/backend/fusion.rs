@@ -799,8 +799,9 @@ mod tests {
     /// without any wrong result to show it.
     #[test]
     fn every_method_reaches_the_backend() {
-        // What only the layer itself calls, and what no GPU has.
-        const OWN: [&str; 4] = ["fusion_limits", "compile", "fused", "tape"];
+        // What only the layer itself calls, and what no GPU has: fusion joins the operations of the
+        // last three, and forwarding them would run what is pending.
+        const OWN: [&str; 7] = ["fusion_limits", "compile", "fused", "tape", "silu", "gelu_erf", "binary_into"];
         let methods = |source: &'static str, start: &str| -> Vec<&'static str> {
             let body = source.split_once(start).expect("the block").1;
             let body = body.split_once("\n}").expect("its end").0;

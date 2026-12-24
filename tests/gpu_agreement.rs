@@ -113,6 +113,37 @@ fn winograd_convolutions_agree_with_the_cpu() {
     }
 }
 
+/// The Winograd path of the CPU against the direct products in `f64`: sides that end inside a tile,
+/// any padding, several images, few tiles for the threads to share and rows of tiles for each one.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn winograd_on_the_cpu_agrees_with_direct_products() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(25);
+    let cases = [
+        ([1, 96, 31, 33], 97, 1),
+        ([2, 100, 34, 35], 96, 0),
+        ([3, 97, 29, 38], 101, 2),
+        ([1, 96, 130, 127], 96, 1),
+        ([1, 96, 5, 300], 96, 4),
+        ([1, 96, 300, 5], 96, 4),
+        ([4, 96, 64, 64], 130, 1),
+    ];
+    for (xs, out, padding) in cases {
+        let x = Tensor::randn(&xs, &mut rng, &cpu);
+        let w = Tensor::randn(&[out, xs[1], 3, 3], &mut rng, &cpu);
+        let wide = x.to_dtype(DType::F64).conv2d(&w.to_dtype(DType::F64), 1, padding);
+        // Tasks depend on how many threads there are; the result may not.
+        for threads in [1, 3, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let y = pool.install(|| x.conv2d(&w, 1, padding));
+            assert_eq!(y.shape(), wide.shape());
+            let e = error(&y.to_vec(), &wide.to_vec());
+            assert!(e < 4e-6, "{xs:?} to {out}, padding {padding}, {threads} threads: error {e}");
+        }
+    }
+}
+
 /// Winograd loses digits: on centred images the error is 2e-6 of the largest result, and it would be
 /// 1e-5 with the usual points 0, 1, -1, 2 and -2. The mean of the image must not add to it.
 #[test]

@@ -99,6 +99,8 @@ fn operations() -> Vec<(&'static str, Vec<Vec<usize>>, Operation)> {
     let i = |x: &Tensor, v: Vec<i32>, shape: &[usize]| Tensor::from_i32(v, shape, x.device());
     vec![
         op("tanh", &[&[4, 6, 8]], |x| x[0].tanh()),
+        op("silu", &[&[4, 6, 8]], |x| x[0].silu()),
+        op("gelu_erf", &[&[4, 6, 8]], |x| x[0].gelu_erf()),
         op("scaled", &[&[4, 6, 8]], |x| &x[0] * 3.0),
         op("shifted", &[&[4, 6, 8]], |x| &x[0] + 3.0),
         op("negated", &[&[5, 6]], |x| x[0].neg()),

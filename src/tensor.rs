@@ -963,6 +963,26 @@ impl Tensor {
         })
     }
 
+    /// `self op rhs` in the memory of `self`, if nobody else can see it: neither another tensor nor
+    /// the graph of gradients. `None` where a new buffer is needed.
+    fn binary_in_place(&mut self, rhs: &Tensor, op: Binary) -> Option<Tensor> {
+        if self.is_empty()
+            || !sequence::plain(&[&*self, rhs])
+            || self.device() != rhs.device()
+            || broadcast_shape(self.shape(), rhs.shape()) != self.shape()
+        {
+            return None;
+        }
+        let node = Arc::get_mut(&mut self.0).filter(|n| !n.requires_grad)?;
+        let strides = broadcast_strides(rhs.shape(), &node.shape);
+        if !node.device.0.binary_into(op, &mut node.buf, &rhs.0.buf, &node.shape, &strides) {
+            return None;
+        }
+        profile::work(0, 4 * (2 * numel(&node.shape) + rhs.len()));
+        // Another tensor from now on.
+        Some(Tensor::leaf(&node.device, node.buf.clone(), node.shape.clone(), false))
+    }
+
     /// 1 where the comparison holds, else 0, in the type it was computed in.
     fn mask(&self, op: Binary, rhs: &Tensor) -> Tensor {
         let lane = self.device().lane(self.promote(rhs));
@@ -1753,7 +1773,15 @@ macro_rules! operator {
         }
         impl std::ops::$trait<Tensor> for Tensor {
             type Output = Tensor;
-            fn $method(self, rhs: Tensor) -> Tensor {
+            fn $method(mut self, mut rhs: Tensor) -> Tensor {
+                if let Some(y) = self.binary_in_place(&rhs, $op) {
+                    return y;
+                }
+                if matches!($op, Binary::Add | Binary::Mul)
+                    && let Some(y) = rhs.binary_in_place(&self, $op)
+                {
+                    return y;
+                }
                 std::ops::$trait::$method(&self, &rhs)
             }
         }
