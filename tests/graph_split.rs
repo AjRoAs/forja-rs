@@ -281,6 +281,8 @@ fn a_node_without_memory_is_that_error() {
     for (id, dev) in devices().into_iter().skip(1) {
         let s = Session::new(&g, &dev).unwrap();
         let x = [x.to_device(&dev)];
+        // Vulkan reuses released buffers whatever the limit.
+        dev.release_memory().unwrap();
         if !dev.limit_memory(Some(1)) {
             continue;
         }
