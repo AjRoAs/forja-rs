@@ -51,7 +51,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **QNN y OpenVINO en hardware real:** solo se han ejecutado en el emulador x86 de QNN y en el plugin de CPU de OpenVINO. En el chip de Qualcomm el grafo calcula en `fp16`.
    - **Modelos de lenguaje:** `Gather` de embeddings, `Where`, máscaras y la caché KV se quedan en la CPU; un transformer entero aún no va de una pieza a la NPU.
    - **Formas variables:** cada forma de entrada es otro grafo especializado y otra compilación.
-   - **Velocidad:** el intérprete de forja va nodo a nodo, de 2 a 11 veces por detrás de onnxruntime en CPU ([COMPARATIVA.md](COMPARATIVA.md#modelos-onnx-enteros-contra-onnxruntime)); faltan fusiones como convolución + activación.
+   - **Velocidad:** el intérprete de forja-rs va nodo a nodo, de 2 a 11 veces por detrás de onnxruntime en CPU ([COMPARATIVA.md](COMPARATIVA.md#modelos-onnx-enteros-contra-onnxruntime)); faltan fusiones como convolución + activación.
    - **Modelos ONNX en 8 bits:** se leen y dan el resultado de onnxruntime, pero unas 30 veces más despacio en CPU: faltan productos y convoluciones en enteros que sustituyan a `DequantizeLinear` → operación → `QuantizeLinear`. Los operadores de `com.microsoft` (`QLinearAdd` y otros, que escribe el cuantizador de onnxruntime en su formato antiguo) no se importan.
    - **Entrenar un modelo importado:** `Session` ejecuta sin gradientes y los pesos son constantes. En Burn el modelo generado es un módulo normal.
    - **Subgrafos en las NPU:** `If`, `Loop` y `Scan` se ejecutan nodo a nodo; solo se compila lo que queda fuera de ellos y tiene forma conocida.
@@ -64,13 +64,13 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Varias GPU sin pasar por la CPU.** `DataParallel` baja los gradientes a la CPU y los sube a la primera GPU en cada paso, y luego copia los pesos a las demás. Falta copiar entre GPU directamente (CUDA peer-to-peer, NCCL o RCCL, todos cargados en tiempo de ejecución) y solapar el intercambio con el paso siguiente. Con la RTX 5060 Ti y la Radeon 880M de esta máquina no compensa: MNIST pasa de 0,5 s por época en la NVIDIA sola a 2-3 s con las dos, porque la integrada es 7 veces más lenta; repartir 3 a 1 deja 2,0 s. Hace falta una máquina con dos GPU parecidas para medir la ganancia de verdad.
    - **Repartir el modelo** entre GPU (por capas o por tensores, y estados del optimizador repartidos al estilo ZeRO/FSDP) para modelos que no caben en una.
    - **Precisión mixta, lo que queda.** Hay copia maestra en `f32` (`master_weights()`), estado en `bf16`/`f16` (`state_dtype()`) y escalado de la pérdida (`LossScaler`). `autocast` cubre los productos en CUDA; faltan los gradientes de las convoluciones, otros dispositivos y guardar el estado del optimizador cuantizado, en 8 bits por bloques (tarjeta `t_1a6dd5e5`).
-   - **Optimizadores de PyTorch que faltan** (Burn tampoco los tiene): ASGD, Adadelta, Adamax, NAdam, RAdam, Rprop y SparseAdam. Ningún producto de forja los pide.
+   - **Optimizadores de PyTorch que faltan** (Burn tampoco los tiene): ASGD, Adadelta, Adamax, NAdam, RAdam, Rprop y SparseAdam. Ningún producto de forja-rs los pide.
    - **LoRA** solo en `Linear`: falta en convoluciones y embeddings, y el dropout propio del adaptador (`lora_dropout` de PEFT). Los adaptadores se guardan con `io::save_params(lora_params(...))`, con los nombres de PEFT dentro de cada capa, pero sin su `adapter_config.json`.
    - **CTC y RNN-T en la GPU** (tarjeta `t_0408a9ab`). La recurrencia se hace en la CPU: con un modelo en CUDA, CTC cuesta de 5 a 13 ms por paso y en PyTorch de 0,65 a 2,7 ([tiempos](COMPARATIVA.md#ctc-y-rnn-t)).
    - **Pérdidas de PyTorch que faltan** (Burn tampoco las tiene): `multilabel_margin_loss`, `multilabel_soft_margin_loss`, `triplet_margin_with_distance_loss` y `AdaptiveLogSoftmaxWithLoss`.
 9. **Aceleradores externos, lo que falta** (Google Coral está implementado sin probar: [BACKENDS.md](BACKENDS.md#google-coral-edge-tpu)):
    - Pasar un modelo por `edgetpu_compiler` y ver qué operaciones deja en la CPU. No necesita el chip.
-   - Pasar a Coral modelos ONNX ya cuantizados con sus propias escalas: hoy forja los ejecuta, pero para TensorFlow Lite cuantiza a partir del modelo en `f32`.
+   - Pasar a Coral modelos ONNX ya cuantizados con sus propias escalas: hoy forja-rs los ejecuta, pero para TensorFlow Lite cuantiza a partir del modelo en `f32`.
    - Calibrar descartando valores extremos: ahora usa el mínimo y el máximo vistos.
    - Hailo: solo se detecta. Su compilador es cerrado y pide registro.
 10. **Navegador, lo que falta:**
@@ -85,7 +85,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Productos con pesos empaquetados en CUDA, con una sola fila:** son el 78 % del tiempo de GPU al generar. Una matriz `Q8_0` de 1024x1024 se lee a unos 130 GB/s, y la de salida (151936x1024) a unos 260, de los 448 de la tarjeta.
    - **WebGL:** no tiene ninguno de los núcleos nuevos, y la caché se copia entera en cada token.
    - **Ventana deslizante y tope de puntuaciones (Gemma 2 y 3):** `KvCache::attention_with` usa la composición de operaciones, no la atención en una pasada, cuando la ventana recorta o hay tope. La caché guarda todas las posiciones, también las que la ventana ya no alcanza.
-12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn, su estado en forja y la tarjeta que la cierra. Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
+12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn, su estado en forja-rs y la tarjeta que la cierra. Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
    - **Backends de fuera:** `Backend` es público, pero no se puede crear un `Device` con uno escrito en otro crate.
    - **Errores de la GPU:** quedarse sin memoria hace `panic!`; no hay forma de capturarlo.
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.
@@ -116,7 +116,7 @@ Detalle en su [README](../crates/forja-data/README.md#límites).
 - `.pt`: archivos big-endian, pickles sueltos sin tensores, tensores dispersos, cuantizados o complejos, módulos enteros (`torch.save(model)`) y TorchScript. Se rechazan con un error.
 - `.pt`: un global que no sea de tensores (un `argparse.Namespace` guardado con los pesos, por ejemplo) hace fallar el archivo entero, como con `weights_only=True`.
 - `.bpk`: los tipos cuantizados de Burn. Al escribir, los tipos que Burn no tiene (8 bits en coma flotante, 4 y 2 bits, GGUF) son un error.
-- `.pt`: forja no escribe el formato de PyTorch.
+- `.pt`: forja-rs no escribe el formato de PyTorch.
 
 ## Sin explicar
 

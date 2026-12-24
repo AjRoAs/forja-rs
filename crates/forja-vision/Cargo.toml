@@ -2,7 +2,7 @@
 name = "forja-vision"
 version = "0.1.0"
 edition = "2024"
-description = "Image operations for forja: morphology, filters, colour, affine transforms, connected components and saving pictures"
+description = "Image operations for forja-rs: morphology, filters, colour, affine transforms, connected components and saving pictures"
 
 [features]
 default = []
@@ -10,13 +10,13 @@ default = []
 image = ["dep:image"]
 
 [dependencies]
-forja = { path = "../..", default-features = false }
+forja = { package = "forja-rs", path = "../..", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"], optional = true }
 rayon = "1.12"
 
 [dev-dependencies]
 # Every backend, so that the tests run on each device.
-forja = { path = "../.." }
+forja = { package = "forja-rs", path = "../.." }
 
 [[test]]
 name = "picture"

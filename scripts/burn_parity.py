@@ -1,4 +1,4 @@
-"""Write docs/PARIDAD-BURN.md: the state in forja of every entry of Burn's public API.
+"""Write docs/PARIDAD-BURN.md: the state in forja-rs of every entry of Burn's public API.
 
     python scripts/burn_parity.py            # writes the document
     python scripts/burn_parity.py --check    # fails if the document is out of date
@@ -6,7 +6,7 @@
 
 `scripts/burn_api.tsv` is the list of entries (see burn_api.py) and `scripts/burn_parity.txt` the
 states, written by hand; its head explains the format. The script fails if an entry has no state, a
-rule matches nothing, a gap has no card, or a rule names something that forja does not define.
+rule matches nothing, a gap has no card, or a rule names something that forja-rs does not define.
 """
 
 import re
@@ -28,7 +28,7 @@ STATES = {
 GAPS = ("falta", "medias")
 # Types whose methods are functions of their own: each one needs a rule.
 EXPLICIT = ("Tensor", "Device")
-# Names in backticks that are not from forja: Rust, crates, device names and what a gap lacks.
+# Names in backticks that are not from forja-rs: Rust, crates, device names and what a gap lacks.
 NOT_FORJA = """panic Debug derive struct f32 i32 Vec x no_std half gemm safetensors burn linalg pt pth DepthToSpace LRN
     cuda:N hip:N opencl:N gpu:N tan arange""".split()
 # ONNX operators that the table of burn-onnx names in its own way.
@@ -70,7 +70,7 @@ def read_rules():
             if state not in STATES or (state in GAPS) != bool(card) or (card and card not in cards):
                 sys.exit(f"{RULES.name}:{number}: bad state or card: {head!r}")
             if state != "igual" and not text.strip():
-                sys.exit(f"{RULES.name}:{number}: say what forja has, or why it does not apply")
+                sys.exit(f"{RULES.name}:{number}: say what forja-rs has, or why it does not apply")
             # Braces may hold spaces.
             names = re.sub(r"\{[^{}]*\}", lambda m: m[0].replace(" ", ""), names)
             patterns = [p for n in names.split() for p in expand(n)]
@@ -109,8 +109,8 @@ def onnx_rules(operators):
     rules = {
         "igual": Rule(0, "igual", "", [], "`graph::Graph` lo importa y ejecuta; lo que falla de cada uno está en [ONNX.md](ONNX.md)"),
         "falta": Rule(0, "falta", "onnx", [], "el importador no lo tiene"),
-        "ambos": Rule(0, "no", "", [], "burn-onnx no lo importa; forja tampoco"),
-        "ventaja": Rule(0, "no", "", [], "burn-onnx no lo importa; forja sí"),
+        "ambos": Rule(0, "no", "", [], "burn-onnx no lo importa; forja-rs tampoco"),
+        "ventaja": Rule(0, "no", "", [], "burn-onnx no lo importa; forja-rs sí"),
     }
     for op, state in operators:
         name = ONNX_NAMES.get(op, op)
@@ -146,7 +146,7 @@ def forja_names():
 
 
 def check_names(sections, api):
-    """The names in backticks of what forja has must exist in its sources."""
+    """The names in backticks of what forja-rs has must exist in its sources."""
     (known, methods), bad = forja_names(), []
 
     def defined(path):
@@ -161,10 +161,10 @@ def check_names(sections, api):
             for code in re.findall(r"`([^`]+)`", r.text.split("falta")[0]):
                 for path in re.findall(r"[A-Za-z_][\w:]*", re.sub(r"\([^)]*\)", "", code)):
                     if not defined(path):
-                        bad.append(f"{RULES.name}:{r.line}: forja does not define `{path}`")
+                        bad.append(f"{RULES.name}:{r.line}: forja-rs does not define `{path}`")
             if r.state == "igual" and not r.text:
                 bad += [
-                    f"{RULES.name}:{r.line}: forja does not define `{p}`"
+                    f"{RULES.name}:{r.line}: forja-rs does not define `{p}`"
                     for p in r.patterns if not defined(p)
                 ]
     if bad:
@@ -270,9 +270,9 @@ def document():
         row("**Elementos**", items),
         row("**Con métodos, campos y variantes**", entries),
         "",
-        "- **Igual:** forja lo tiene con el mismo nombre o el del operador de Rust.",
-        "- **Equivalente:** una sola llamada, operador o tipo de forja hace lo mismo con otro nombre.",
-        "- **A medias:** forja cubre parte; la fila dice qué falta.",
+        "- **Igual:** forja-rs lo tiene con el mismo nombre o el del operador de Rust.",
+        "- **Equivalente:** una sola llamada, operador o tipo de forja-rs hace lo mismo con otro nombre.",
+        "- **A medias:** forja-rs cubre parte; la fila dice qué falta.",
         "- **Falta:** no hay una función que lo haga, aunque se pueda componer con varias.",
         "- **No aplica:** pieza interna de Burn o decisión de diseño distinta; la fila da el motivo.",
         "",
@@ -295,7 +295,7 @@ def document():
         "## Cómo se actualiza",
         "",
         "- **Al cerrar un hueco:** mover sus nombres en `scripts/burn_parity.txt` de `falta` o `medias` a `igual` o `equiv` y ejecutar `python scripts/burn_parity.py`. "
-        "Falla si algo se queda sin estado, si un hueco no tiene tarjeta o si se cita un nombre que forja no define.",
+        "Falla si algo se queda sin estado, si un hueco no tiene tarjeta o si se cita un nombre que forja-rs no define.",
         "- **Con otra versión de Burn:** `scripts/burn_api.py` vuelve a sacar la lista del JSON de rustdoc (`build` y luego `list`), y el comparador señala lo que cambió.",
         "- **No salen en la lista:** los métodos de traits de Rust implementados (`Add`, `Clone`, `From`), lo marcado `doc(hidden)` y lo que depende de features que no se compilan aquí "
         "(`rocm`, `metal`, `wgpu-msl`, `cpu`, `x86-v4`, `apple-amx`), que están en la sección [feature](#feature).",
@@ -304,7 +304,7 @@ def document():
         out += ["", f"## {section}", ""]
         if intro.get(section):
             out += [intro[section], ""]
-        out += ["| Estado | En Burn | En forja | Tarjeta |", "|---|---|---|---|"]
+        out += ["| Estado | En Burn | En forja-rs | Tarjeta |", "|---|---|---|---|"]
         for state in order:
             for r in rules:
                 if r.state == state and (r.items or r.members):

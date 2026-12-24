@@ -1,8 +1,12 @@
 [package]
-name = "forja"
+name = "forja-rs"
 version = "0.1.0"
 edition = "2024"
 description = "Small pure-Rust tensor, autograd and neural network library for CPUs, GPUs and NPUs"
+
+[lib]
+# The package is `forja-rs`; code says `forja::`.
+name = "forja"
 
 [features]
 default = ["gpu", "native", "npu", "webgl"]

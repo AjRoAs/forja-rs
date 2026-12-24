@@ -1,4 +1,4 @@
-# forja
+# forja-rs
 
 Librería pequeña de tensores, autograd y redes neuronales en Rust. El mismo modelo entrena e infiere en CPU, GPU y NPU.
 
@@ -13,6 +13,13 @@ let mut opt = AdamW::new(model.params(), 1e-3, 1e-2);
 let x = Tensor::randn(&[8, 4], &mut rng, &device);
 let loss = model.forward(&x).cross_entropy(&[0, 1, 0, 1, 0, 1, 0, 1]);
 opt.step(&loss.backward());
+```
+
+El paquete se llama `forja-rs` y en el código se usa como `forja`:
+
+```toml
+[dependencies]
+forja = { package = "forja-rs", path = "../forja-rs" }
 ```
 
 ## Hardware
@@ -69,7 +76,7 @@ opt.step(&loss.backward());
 - La atención en una pasada solo cubre las llamadas sin máscara explícita (causal o no) y sin gradientes; con máscara o al entrenar se compone. En WebGL, además, la caché se copia entera en cada token.
 - `Conv2d` no tiene grupos ni dilatación. En GPU sus gradientes copian todas las ventanas (en Vulkan, también hacia delante): gastan mucha memoria con imágenes grandes.
 - `Tensor::gelu` es la aproximación tanh; la exacta, la de PyTorch por defecto, es `gelu_erf` (o `nn::Activation::Gelu`). `nn::TransformerBlock` usa la aproximada; `nn::TransformerEncoder`, la exacta.
-- En las máscaras booleanas de forja `true` es visible, como en PyTorch y al revés que en Burn.
+- En las máscaras booleanas de forja-rs `true` es visible, como en PyTorch y al revés que en Burn.
 - Las formas incompatibles hacen `panic!`; abrir un dispositivo o leer un archivo devuelve `Result`.
 
 ## Pruebas
@@ -87,7 +94,7 @@ cargo test --no-default-features                # solo CPU
 
 - [Backends](docs/BACKENDS.md): requisitos, estado y cómo probar cada uno.
 - [Comparativa con PyTorch y Burn](docs/COMPARATIVA.md): funciones y tiempos.
-- [Paridad con Burn](docs/PARIDAD-BURN.md): cada función de Burn y su estado en forja.
+- [Paridad con Burn](docs/PARIDAD-BURN.md): cada función de Burn y su estado en forja-rs.
 - [Pendiente](docs/PENDIENTE.md).
 
 ## Añadir hardware

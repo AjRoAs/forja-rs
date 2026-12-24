@@ -1,6 +1,6 @@
 # forja-data
 
-Conjuntos de datos y carga de lotes para forja. La paridad con `burn-dataset` y el `DataLoader` de Burn está en [PARIDAD-BURN.md](../../docs/PARIDAD-BURN.md).
+Conjuntos de datos y carga de lotes para forja-rs. La paridad con `burn-dataset` y el `DataLoader` de Burn está en [PARIDAD-BURN.md](../../docs/PARIDAD-BURN.md).
 
 ```rust
 use forja::{Device, Tensor};

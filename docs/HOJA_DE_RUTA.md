@@ -1,19 +1,19 @@
 # Hoja de ruta
 
-**Objetivo:** ejecutar y entrenar cualquier tipo de red neuronal, en cualquier hardware. forja es la base; los productos (transcribe-rs, difusión, LLM) se construyen encima, en sus propios repositorios.
+**Objetivo:** ejecutar y entrenar cualquier tipo de red neuronal, en cualquier hardware. forja-rs es la base; los productos (transcribe-rs, difusión, LLM) se construyen encima, en sus propios repositorios.
 
 ## Reglas de diseño
 
-1. **Nada de productos en forja.** Ni Whisper ni Stable Diffusion: solo tensores, operaciones, capas, formatos y backends.
+1. **Nada de productos en forja-rs.** Ni Whisper ni Stable Diffusion: solo tensores, operaciones, capas, formatos y backends.
 2. **Pocas operaciones obligatorias, muchas opcionales.** Un backend nuevo implementa el mínimo y ya ejecuta todo. Las versiones rápidas (atención, convolución, softmax) son opcionales y, si faltan, se componen con las básicas.
-3. **Operaciones propias desde fuera.** Un producto debe poder añadir su kernel sin modificar forja.
+3. **Operaciones propias desde fuera.** Un producto debe poder añadir su kernel sin modificar forja-rs.
 4. **Cada fase termina con un modelo real** que coincide con su implementación de referencia, no con una lista de capas.
 
-5. **Todo producto funciona en cualquier dispositivo, cuantización y formato de forja.** Un producto no fija un dispositivo ni `f32`, ni tiene lectores, cuantizadores o kernels propios: abre los pesos con `io::Weights`, multiplica con `io::Weight::product` y toma `--device`, `--dtype` y `--quant` de `forja::Setup`. Si algo falta, se añade en forja y lo heredan todos. Lo probado de verdad está en la [matriz](COMPARATIVA.md#productos-por-dispositivo-cuantización-y-formato).
+5. **Todo producto funciona en cualquier dispositivo, cuantización y formato de forja-rs.** Un producto no fija un dispositivo ni `f32`, ni tiene lectores, cuantizadores o kernels propios: abre los pesos con `io::Weights`, multiplica con `io::Weight::product` y toma `--device`, `--dtype` y `--quant` de `forja::Setup`. Si algo falta, se añade en forja-rs y lo heredan todos. Lo probado de verdad está en la [matriz](COMPARATIVA.md#productos-por-dispositivo-cuantización-y-formato).
 
 ## Cómo se mide "cualquier red"
 
-Con los tests oficiales de operadores de ONNX: el porcentaje que pasa es la cobertura de forja. PyTorch y TensorFlow exportan a ese formato, así que cubre casi cualquier arquitectura. Lo que quede fuera se lista, no se esconde.
+Con los tests oficiales de operadores de ONNX: el porcentaje que pasa es la cobertura de forja-rs. PyTorch y TensorFlow exportan a ese formato, así que cubre casi cualquier arquitectura. Lo que quede fuera se lista, no se esconde.
 
 ## Fases
 
@@ -27,7 +27,7 @@ Con los tests oficiales de operadores de ONNX: el porcentaje que pasa es la cobe
 | 6. Grafos 🟡 | Capturar el modelo entero: importar ONNX, fusionar operaciones y enviarlo completo a NPU y Coral | Un modelo completo corre en una NPU sin volver a la CPU en cada paso. Hoy: el importador lee subgrafos y ejecuta detectores (SSD, FasterRCNN, MaskRCNN), BERT y GPT-2 en CPU y GPU; mnist, squeezenet, resnet18 y mobilenetv2 del model zoo corren como un solo programa en QNN (emulador de la NPU de Qualcomm) y en OpenVINO (plugin de CPU); para Coral se generan en 8 bits y corren en la CPU con TensorFlow Lite; falta hardware real y la NPU de AMD ([BACKENDS.md](BACKENDS.md#modelos-enteros-en-la-npu)) |
 | 7. Entrenar a escala ✅ | Reanudar, recorte de gradientes, planificadores, checkpointing, LoRA, varias GPU | Un entrenamiento interrumpido y reanudado da los mismos pesos. Hoy: bit a bit en todos los dispositivos (`tests/training.rs`) y con MNIST en una GPU y en dos a la vez (`examples/mnist --checkpoint`) |
 
-La fase 1 fue primero porque cambiaba el trait `Backend`: cuantos más backends y operaciones haya, más caro sale. Las fases 3, 4 y 5 son la prueba de que la base es genérica: si una obliga a meter algo suyo en forja, el diseño está mal.
+La fase 1 fue primero porque cambiaba el trait `Backend`: cuantos más backends y operaciones haya, más caro sale. Las fases 3, 4 y 5 son la prueba de que la base es genérica: si una obliga a meter algo suyo en forja-rs, el diseño está mal.
 
 ## Por qué no basta con lo que hay
 

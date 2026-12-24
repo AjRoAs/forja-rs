@@ -39,9 +39,9 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | **Elementos** | 494 | 62 | 602 | 236 | 532 | 1926 |
 | **Con métodos, campos y variantes** | 2040 | 428 | 3332 | 377 | 2394 | 8571 |
 
-- **Igual:** forja lo tiene con el mismo nombre o el del operador de Rust.
-- **Equivalente:** una sola llamada, operador o tipo de forja hace lo mismo con otro nombre.
-- **A medias:** forja cubre parte; la fila dice qué falta.
+- **Igual:** forja-rs lo tiene con el mismo nombre o el del operador de Rust.
+- **Equivalente:** una sola llamada, operador o tipo de forja-rs hace lo mismo con otro nombre.
+- **A medias:** forja-rs cubre parte; la fila dice qué falta.
 - **Falta:** no hay una función que lo haga, aunque se pueda componer con varias.
 - **No aplica:** pieza interna de Burn o decisión de diseño distinta; la fila da el motivo.
 
@@ -66,7 +66,7 @@ Los de una tarjeta: `python scripts/burn_parity.py --card ID`.
 
 ## Cómo se actualiza
 
-- **Al cerrar un hueco:** mover sus nombres en `scripts/burn_parity.txt` de `falta` o `medias` a `igual` o `equiv` y ejecutar `python scripts/burn_parity.py`. Falla si algo se queda sin estado, si un hueco no tiene tarjeta o si se cita un nombre que forja no define.
+- **Al cerrar un hueco:** mover sus nombres en `scripts/burn_parity.txt` de `falta` o `medias` a `igual` o `equiv` y ejecutar `python scripts/burn_parity.py`. Falla si algo se queda sin estado, si un hueco no tiene tarjeta o si se cita un nombre que forja-rs no define.
 - **Con otra versión de Burn:** `scripts/burn_api.py` vuelve a sacar la lista del JSON de rustdoc (`build` y luego `list`), y el comparador señala lo que cambió.
 - **No salen en la lista:** los métodos de traits de Rust implementados (`Add`, `Clone`, `From`), lo marcado `doc(hidden)` y lo que depende de features que no se compilan aquí (`rocm`, `metal`, `wgpu-msl`, `cpu`, `x86-v4`, `apple-amx`), que están en la sección [feature](#feature).
 
@@ -74,17 +74,17 @@ Los de una tarjeta: `python scripts/burn_parity.py --card ID`.
 
 Solo reexporta los demás crates; aquí queda lo que es suyo.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| no aplica | `cubecl/*` | CubeCL es el lenguaje de kernels de Burn. En forja un kernel propio se da en Rust, WGSL y C: `custom::Kernel` y `Tensor::launch` |  |
+| no aplica | `cubecl/*` | CubeCL es el lenguaje de kernels de Burn. En forja-rs un kernel propio se da en Rust, WGSL y C: `custom::Kernel` y `Tensor::launch` |  |
 
 ## burn-tensor
 
-En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman referencias.
+En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones toman referencias.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `Tensor::{try_into_data, try_into_data_as, try_into_data_dtype, try_into_scalar, try_into_scalar_async, try_into_vec_as, try_to_data, try_to_data_as, try_to_data_dtype, try_to_vec_as}` | si la GPU falla al leer, forja hace `panic!` | `t_88cfe822` |
+| falta | `Tensor::{try_into_data, try_into_data_as, try_into_data_dtype, try_into_scalar, try_into_scalar_async, try_into_vec_as, try_to_data, try_to_data_as, try_to_data_dtype, try_to_vec_as}` | si la GPU falla al leer, forja-rs hace `panic!` | `t_88cfe822` |
 | falta | `Tensor::{all_gather, all_reduce, all_to_all, broadcast, from_shards, into_shards, is_distributed, reduce_scatter, set_distributed, shard_dims, sharding}` | `parallel::DataParallel` promedia gradientes por la CPU y no reparte tensores | `t_bac63bb1` |
 | falta | `Tensor::capture_id` | identifica un tensor en un grafo capturado | `t_90eb5d8d` |
 | falta | `Device::{capture, capture_scope}` | grafo a partir de tensores | `t_90eb5d8d` |
@@ -102,11 +102,11 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | falta | `Graph`, `capture` | grabar un tramo y repetirlo sin volver a encolar cada operación (grafos de CUDA) | `t_90eb5d8d` |
 | a medias | `Tensor::to_device` | `Tensor::to_device` copia el valor; falta que el gradiente cruce de un dispositivo a otro, necesario para repartir un modelo | `t_bac63bb1` |
 | a medias | `Tensor::{quantize, quantize_dynamic}` | `Tensor::quantize` (formatos de GGUF), `BlockWeight::quantize` y `Tensor::quantize_linear`; falta elegir escala y tipo con un esquema general y cuantizar activaciones | `t_d980e06e` |
-| a medias | `TensorCreationOptions` | cada constructor de forja toma el dispositivo; falta dar el tipo al crear, hoy con `Tensor::to_dtype` después | `t_88cfe822` |
+| a medias | `TensorCreationOptions` | cada constructor de forja-rs toma el dispositivo; falta dar el tipo al crear, hoy con `Tensor::to_dtype` después | `t_88cfe822` |
 | a medias | `CalibrationRange`, `QuantizationParameters`, `compute_q_params`, `compute_range` | `Session::calibrate` da el rango de cada valor de un grafo; falta para un tensor suelto y pasarlo a escala y cero | `t_d980e06e` |
 | a medias | `Device::{capabilities, description, enumerate_physical, hardware_identities, supports_dtype}` | `Device::list` y `Device::name`; falta saber que `gpu:0` y `cuda:0` son la misma tarjeta, y arquitectura, controlador y tipos admitidos | `t_88cfe822` |
 | a medias | `Device::measure_memory` | `Device::memory` da total y libre, solo en Vulkan; falta lo reservado y lo usado, y las demás API | `t_88cfe822` |
-| a medias | `Device::external` | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja | `t_88cfe822` |
+| a medias | `Device::external` | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja-rs | `t_88cfe822` |
 | a medias | `Device::wgpu_options` | `Device::open`; faltan opciones de memoria y de tareas por envío | `t_88cfe822` |
 | a medias | `AdapterLuid`, `DeviceIdentity`, `PciAddress`, `PciVendor`, `PhysicalDevice`, `PhysicalGpu` | `DeviceInfo`; falta agrupar las API de una misma tarjeta | `t_88cfe822` |
 | a medias | `MemoryConfiguration`, `WgpuBackend`, `WgpuOptions`, `WgpuSetupOptions` | `Device::open`; faltan opciones de memoria, API gráfica y tareas por envío | `t_88cfe822` |
@@ -158,7 +158,7 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | equivalente | `Tensor::{max, max_abs, max_abs_dim, max_abs_dims, max_dims, min, min_dims, nan_max, nan_max_dim, nan_min, nan_min_dim, prod, prod_dims}` | `Tensor::max`, `Tensor::max_axes`, `Tensor::nan_max`, `Tensor::nan_max_axis` y sus parejas; max_abs es `Tensor::abs` y el máximo |  |
 | equivalente | `Tensor::{max_dim_with_indices, min_dim_with_indices}` | `Tensor::max_with_indices` y `Tensor::min_with_indices` |  |
 | equivalente | `Tensor::{cov, cummax, cummin, median, median_with_indices, var, var_mean, var_mean_bias}` | `Tensor::cummax`, `Tensor::cummin` y `Tensor::median` devuelven valores e índices; `Tensor::var`, `Tensor::var_mean` y `Tensor::cov` reciben la corrección (1 o 0) |  |
-| equivalente | `Tensor::{arange, arange_step, cartesian_grid, diag_mask, eye, one_hot_fill, tril_mask, triu_mask}` | `Tensor::arange`, `Tensor::eye`, `Tensor::tril_mask`, `Tensor::triu_mask`, `Tensor::diag_mask`, `Tensor::cartesian_grid` y `Tensor::one_hot_fill`. En las máscaras de forja es cierto lo que se conserva; en las de Burn, lo que se tapa |  |
+| equivalente | `Tensor::{arange, arange_step, cartesian_grid, diag_mask, eye, one_hot_fill, tril_mask, triu_mask}` | `Tensor::arange`, `Tensor::eye`, `Tensor::tril_mask`, `Tensor::triu_mask`, `Tensor::diag_mask`, `Tensor::cartesian_grid` y `Tensor::one_hot_fill`. En las máscaras de forja-rs es cierto lo que se conserva; en las de Burn, lo que se tapa |  |
 | equivalente | `Tensor::{argwhere, argwhere_async, gather_nd, mask_scatter, mask_scatter_async, mask_select, mask_select_async, nonzero, nonzero_async, scatter_nd}` | `Tensor::argwhere`, `Tensor::nonzero`, `Tensor::mask_select`, `Tensor::mask_scatter` (con versión asíncrona), `Tensor::gather_nd` y `Tensor::scatter_nd` |  |
 | equivalente | `Tensor::{select_assign, select_dim, slice_assign, slice_fill}` | `Tensor::index_put`, con índices del host, `Tensor::slice_assign`, `Tensor::slice_fill` y `Tensor::index_axis` |  |
 | equivalente | `Tensor::{chunk, iter_dim, roll, roll_dim, split, split_with_sizes, stack, sum_dims_squeeze}` | `Tensor::split`, `Tensor::split_sizes`, `Tensor::chunk`, `Tensor::iter_axis`, `Tensor::stack` y `Tensor::roll`; sum_dims_squeeze es `Tensor::sum_axes` y `Tensor::squeeze` |  |
@@ -204,24 +204,24 @@ En forja el rango y el tipo de un tensor son dinámicos, y las operaciones toman
 | igual | `Tensor::{cross, dot}` | mismo nombre |  |
 | igual | `bf16`, `f16` | tipos del crate `half`; en un tensor, `DType::F16` y `DType::BF16` |  |
 | igual | `elu`, `glu`, `hard_sigmoid`, `hard_swish`, `leaky_relu`, `log_softmax`, `mish`, `relu`, `sigmoid`, `silu`, `softmax`, `tanh` | mismo nombre |  |
-| no aplica | `Tensor::{can_mut, extract, inplace}` | los tensores de forja son inmutables y se toman por referencia, así que no hay que sacar el valor para operar |  |
+| no aplica | `Tensor::{can_mut, extract, inplace}` | los tensores de forja-rs son inmutables y se toman por referencia, así que no hay que sacar el valor para operar |  |
 | no aplica | `Tensor::{from_bridge, from_dispatch, from_primitive, into_bridge, into_dispatch, new, try_into_primitive}` | paso a los tensores internos del backend; un kernel propio usa `Tensor::launch` |  |
-| no aplica | `Bool`, `BridgeTensor`, `Float`, `Int`, `Kind`, `TensorKind`, `Cast`, `Autodiff`, `Basic`, `FloatMath`, `Numeric`, `Ordered`, `kind::Transaction` | tipos y traits que marcan la clase de tensor en compilación; en forja el tipo es un valor, `DType` |  |
-| no aplica | `BroadcastArgs`, `MovedimArgs`, `ReshapeArgs`, `ZeroDimPlaceholders`, `IntoPadding`, `indexing/*` | conversiones de argumentos; forja toma `&[usize]` e `isize` |  |
+| no aplica | `Bool`, `BridgeTensor`, `Float`, `Int`, `Kind`, `TensorKind`, `Cast`, `Autodiff`, `Basic`, `FloatMath`, `Numeric`, `Ordered`, `kind::Transaction` | tipos y traits que marcan la clase de tensor en compilación; en forja-rs el tipo es un valor, `DType` |  |
+| no aplica | `BroadcastArgs`, `MovedimArgs`, `ReshapeArgs`, `ZeroDimPlaceholders`, `IntoPadding`, `indexing/*` | conversiones de argumentos; forja-rs toma `&[usize]` e `isize` |  |
 | no aplica | `BackendPrimitive`, `PrimitiveConversionError` | acceso a los tensores internos de un backend de Burn |  |
 | no aplica | `AllocationProperty`, `BackTrace`, `DeviceId` | piezas internas de CubeCL |  |
-| no aplica | `flex32` | tipo de CubeCL para que la GPU elija precisión; en forja se elige `F16`, `BF16` o `F32` |  |
+| no aplica | `flex32` | tipo de CubeCL para que la GPU elija precisión; en forja-rs se elige `F16`, `BF16` o `F32` |  |
 | no aplica | `assert_shape`, `debug_assert_shape` | con rango dinámico basta `assert_eq!(x.shape(), ..)` |  |
-| no aplica | `avg_pool2d_backward`, `avg_pool3d_backward`, `conv2d_weight_backward`, `max_pool2d_with_indices_backward`, `max_pool3d_with_indices_backward` | gradientes que forja calcula dentro de `Tensor::backward` |  |
-| no aplica | `avg_pool_output_size`, `conv_output_size`, `conv_transpose_output_size`, `interpolate3d_output_size`, `interpolate_output_size`, `max_pool_output_size` | cálculo de formas; en forja lo hacen `ConvOptions` y `PoolOptions` por dentro |  |
-| no aplica | `Device::{autodiff, gradient_checkpointing, gradient_checkpointing_strategy, inner, is_autodiff, without_autodiff}` | en forja la derivación se activa en el tensor, con `Tensor::requires_grad`, no en el dispositivo |  |
+| no aplica | `avg_pool2d_backward`, `avg_pool3d_backward`, `conv2d_weight_backward`, `max_pool2d_with_indices_backward`, `max_pool3d_with_indices_backward` | gradientes que forja-rs calcula dentro de `Tensor::backward` |  |
+| no aplica | `avg_pool_output_size`, `conv_output_size`, `conv_transpose_output_size`, `interpolate3d_output_size`, `interpolate_output_size`, `max_pool_output_size` | cálculo de formas; en forja-rs lo hacen `ConvOptions` y `PoolOptions` por dentro |  |
+| no aplica | `Device::{autodiff, gradient_checkpointing, gradient_checkpointing_strategy, inner, is_autodiff, without_autodiff}` | en forja-rs la derivación se activa en el tensor, con `Tensor::requires_grad`, no en el dispositivo |  |
 | no aplica | `Device::as_dispatch` | paso a la pieza interna de Burn |  |
 
 ## burn-std
 
 Tipos básicos que Burn reexporta.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `ExecutionError` | recuperarse de un fallo de la GPU, como quedarse sin memoria | `t_88cfe822` |
 | falta | `DeviceSettings` | tipo por defecto del dispositivo | `t_88cfe822` |
@@ -247,21 +247,21 @@ Tipos básicos que Burn reexporta.
 | equivalente | `s`, `SliceOps`, `Slice`, `SliceArg`, `SliceIter` | `Slice` y `s!` |  |
 | equivalente | `IntRange`, `IntRangeArg`, `IntRangeError` | `Tensor::arange` recibe inicio, fin y paso |  |
 | igual | `DType` | `DType`, con más tipos |  |
-| no aplica | `DType::{Flex32, QFloat, finfo, is_int, is_uint, name}` | `Flex32` es de CubeCL; los cuantizados son tipos normales en forja y el resto son consultas sobre el `enum` |  |
+| no aplica | `DType::{Flex32, QFloat, finfo, is_int, is_uint, name}` | `Flex32` es de CubeCL; los cuantizados son tipos normales en forja-rs y el resto son consultas sobre el `enum` |  |
 | no aplica | `BoolDType`, `BoolStore`, `FloatDType`, `IntDType` | subconjuntos de `DType` para distinguirlos en compilación |  |
-| no aplica | `DataError`, `TensorReadError`, `DeviceError`, `ShardingError`, `ShardsError` | errores de operaciones que en forja son `panic!` o no existen; ver `ExecutionError` |  |
-| no aplica | `BurnConfig`, `config` | configuración global desde un archivo; forja no tiene estado global que configurar |  |
-| no aplica | `Element`, `ElementAdd`, `ElementComparison`, `ElementConversion`, `ElementEq`, `ElementLimits`, `ElementOrdered`, `ElementRandom`, `ToElement`, `Scalar` | conversión genérica de números; forja usa `f32`, `i32` y bytes |  |
+| no aplica | `DataError`, `TensorReadError`, `DeviceError`, `ShardingError`, `ShardsError` | errores de operaciones que en forja-rs son `panic!` o no existen; ver `ExecutionError` |  |
+| no aplica | `BurnConfig`, `config` | configuración global desde un archivo; forja-rs no tiene estado global que configurar |  |
+| no aplica | `Element`, `ElementAdd`, `ElementComparison`, `ElementConversion`, `ElementEq`, `ElementLimits`, `ElementOrdered`, `ElementRandom`, `ToElement`, `Scalar` | conversión genérica de números; forja-rs usa `f32`, `i32` y bytes |  |
 | no aplica | `ParamId` | los parámetros se identifican por su nombre |  |
 | no aplica | `TensorContainer` | contenedor interno de gradientes; `Grads` |  |
-| no aplica | `MetadataError`, `SmallVec`, `calculate_matmul_output`, `shape` | formas de CubeCL; en forja una forma es `&[usize]` |  |
-| no aplica | `DecodedScales`, `QPARAM_ALIGN`, `QuantizedBytes`, `QuantizedPart`, `QuantizedPartsError`, `check_quantized_parts`, `coarser_scales_size`, `coarser_shape`, `inner_level`, `level_shape`, `params_shape`, `quantizable`, `quantized_data_len`, `scale_size`, `scale_to_dtype` | disposición en memoria de los cuantizados de Burn; la de forja es la de cada formato |  |
+| no aplica | `MetadataError`, `SmallVec`, `calculate_matmul_output`, `shape` | formas de CubeCL; en forja-rs una forma es `&[usize]` |  |
+| no aplica | `DecodedScales`, `QPARAM_ALIGN`, `QuantizedBytes`, `QuantizedPart`, `QuantizedPartsError`, `check_quantized_parts`, `coarser_scales_size`, `coarser_shape`, `inner_level`, `level_shape`, `params_shape`, `quantizable`, `quantized_data_len`, `scale_size`, `scale_to_dtype` | disposición en memoria de los cuantizados de Burn; la de forja-rs es la de cada formato |  |
 
 ## burn-core
 
 Módulos, parámetros, registros y carga de datos.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `HiddenSignal`, `InputSignal`, `LayerParallelism`, `LayerSequence`, `OutputSignal`, `DistributedLayer`, `DistributedLayeredModel`, `HeldStage`, `StagedLayers`, `InputPart`, `MiddlePart`, `OutputPart`, `PipelineParts`, `InferencePipeline`, `DeviceMemory`, `LayerMemory`, `LayerPlacement`, `LayerStage`, `OutputMemory`, `PipelineSchedule`, `PipelineShape`, `StagePass`, `AutodiffSignal` | modelo repartido por capas entre dispositivos | `t_bac63bb1` |
 | a medias | `Module::{quantize_weights, quantize_weights_group}` | `Param::quantize` y `Param::convert`, parámetro a parámetro; falta aplicarlo al modelo entero, eligiendo por nombre | `t_d980e06e` |
@@ -301,19 +301,19 @@ Módulos, parámetros, registros y carga de datos.
 | equivalente | `DataLoaderIterator` | `Batches`, con `Batches::progress` |  |
 | equivalente | `BatchStrategy`, `FixBatchStrategy` | `DataLoaderBuilder::strategy`, que corta los índices de la época en lotes; lo fijo es `batch_size` y `drop_last` |  |
 | igual | `Progress`, `Batcher`, `DataLoaderBuilder` | mismo nombre |  |
-| no aplica | `Module::materialize` | los parámetros de forja se crean al construir la capa, no al usarlos |  |
-| no aplica | `Param::{init_mapper, is_initialized, lazy_device, lazy_dtype, lazy_shape, uninitialized}` | inicialización diferida: en forja los parámetros existen desde el principio |  |
+| no aplica | `Module::materialize` | los parámetros de forja-rs se crean al construir la capa, no al usarlos |  |
+| no aplica | `Param::{init_mapper, is_initialized, lazy_device, lazy_dtype, lazy_shape, uninitialized}` | inicialización diferida: en forja-rs los parámetros existen desde el principio |  |
 | no aplica | `Param::{from_mapped_value, id}` | se identifican por nombre |  |
 | no aplica | `Parameter`, `ParameterValue`, `Ignored`, `Flag`, `list_param_ids` | piezas del `derive` de Burn |  |
-| no aplica | `ParamGroupError` | forja no compila expresiones regulares: `ParamGroup::matching` recibe la función que las evalúa |  |
+| no aplica | `ParamGroupError` | forja-rs no compila expresiones regulares: `ParamGroup::matching` recibe la función que las evalúa |  |
 | no aplica | `Message` | mensajes internos entre los hilos de Burn |  |
 | no aplica | `Cuda`, `ExtensionType`, `Wgpu`, `cuda`, `empty`, `Devices`, `serde` | nombres que Burn reexporta para sus macros y extensiones |  |
 
 ## burn-nn
 
-Las capas de forja son `struct` con campos públicos; las opciones que en Burn van en `XConfig` son argumentos de `new` o campos.
+Las capas de forja-rs son `struct` con campos públicos; las opciones que en Burn van en `XConfig` son argumentos de `new` o campos.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | equivalente | `Elu`, `EluConfig`, `GLU`, `HardSigmoid`, `HardSigmoidConfig`, `HardSwish`, `LeakyRelu`, `LeakyReluConfig`, `Mish`, `Relu`, `Sigmoid`, `SiLU`, `Tanh` | el método de `Tensor` del mismo nombre; no hay una capa para cada activación |  |
 | equivalente | `Gelu` | `Tensor::gelu_erf` y, aproximada, `Tensor::gelu` |  |
@@ -343,7 +343,7 @@ Las capas de forja son `struct` con campos públicos; las opciones que en Burn v
 | equivalente | `SoftMarginLoss` | `loss::soft_margin` |  |
 | equivalente | `TripletMarginLoss`, `TripletMarginLossConfig` | `loss::triplet_margin`; suma 1e-6 a las diferencias, como PyTorch, y Burn no |  |
 | equivalente | `CosineEmbeddingLoss`, `CosineEmbeddingLossConfig` | `loss::cosine_embedding` |  |
-| equivalente | `MhaInput`, `MhaOutput`, `MultiHeadAttention`, `MultiHeadAttentionConfig` | `nn::MultiHeadAttention` y `nn::Masks`; en las máscaras de forja true es visible, al revés que en Burn |  |
+| equivalente | `MhaInput`, `MhaOutput`, `MultiHeadAttention`, `MultiHeadAttentionConfig` | `nn::MultiHeadAttention` y `nn::Masks`; en las máscaras de forja-rs true es visible, al revés que en Burn |  |
 | equivalente | `CrossAttention`, `CrossAttentionCache`, `CrossAttentionConfig` | `nn::MultiHeadAttention::with_sizes`, `MultiHeadAttention::cross` y `nn::CrossCache` |  |
 | equivalente | `MhaCache` | `nn::KvCache` (propia) y `nn::CrossCache` (cruzada) |  |
 | equivalente | `TensorCache` | `nn::KvCache` |  |
@@ -383,15 +383,15 @@ Las capas de forja son `struct` con campos públicos; las opciones que en Burn v
 | igual | `GroupNorm`, `GroupNormConfig` | `nn::GroupNorm`; sin parámetros, `nn::group_norm` |  |
 | igual | `LayerNorm`, `LayerNormConfig` | `nn::LayerNorm` |  |
 | igual | `RmsNorm`, `RmsNormConfig` | `nn::RmsNorm` |  |
-| no aplica | `LinearLayout`, `SwiGluConfig::{layout, with_layout}`, `LinearConfig::{layout, with_layout}` | forja guarda siempre `[salida, entrada]`, como PyTorch |  |
+| no aplica | `LinearLayout`, `SwiGluConfig::{layout, with_layout}`, `LinearConfig::{layout, with_layout}` | forja-rs guarda siempre `[salida, entrada]`, como PyTorch |  |
 | no aplica | `Identity` | con `struct` normales basta no llamar a la capa |  |
 | no aplica | `GateController` | pieza interna de las capas recurrentes de Burn |  |
 
 ## burn-optim
 
-forja tiene los once optimizadores de Burn, grupos de parámetros, precisión mixta y escalado de la pérdida; `tests/optim.rs` compara cada uno con PyTorch, timm o transformers.
+forja-rs tiene los once optimizadores de Burn, grupos de parámetros, precisión mixta y escalado de la pérdida; `tests/optim.rs` compara cada uno con PyTorch, timm o transformers.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `GradientsParams::to_device`, `Optimizer::to_device` | mover gradientes y estado del optimizador a otro dispositivo | `t_bac63bb1` |
 | falta | `MultiGradientsParams`, `GradAdaptor`, `ModuleOptimizer::step_multi` | dar el paso con gradientes repartidos en varios dispositivos | `t_bac63bb1` |
@@ -424,13 +424,13 @@ forja tiene los once optimizadores de Burn, grupos de parámetros, precisión mi
 | equivalente | `GradientsAccumulator`, `GradientsParams` | `Grads`, con `Grads::add` y `Grads::scale` para acumular |  |
 | no aplica | `LearningRate`, `LrDecayState` | alias de tipos |  |
 | no aplica | `LrSchedulerClone`, `LrSchedulerRecord`, `CosineAnnealingLrSchedulerState`, `ExponentialLrSchedulerState`, `LinearLrSchedulerState`, `NoamLrSchedulerState`, `StepLrSchedulerState` | un planificador sin estado no tiene nada que guardar |  |
-| no aplica | `optim::RecordState`, `optim::StateMappable`, `MappableOptimizer`, `DynOptimizer`, `DynState`, `mappable::StateMappable`, `OptimizerStateMapper`, `state::RecordState`, `StateSink`, `StateSource`, `join_index`, `join_path` | cómo guarda Burn el estado de un optimizador; en forja es `Optimizer::state` |  |
+| no aplica | `optim::RecordState`, `optim::StateMappable`, `MappableOptimizer`, `DynOptimizer`, `DynState`, `mappable::StateMappable`, `OptimizerStateMapper`, `state::RecordState`, `StateSink`, `StateSource`, `join_index`, `join_path` | cómo guarda Burn el estado de un optimizador; en forja-rs es `Optimizer::state` |  |
 
 ## burn-train
 
-forja no tiene bucle de entrenamiento: `examples/mnist` lo escribe a mano.
+forja-rs no tiene bucle de entrenamiento: `examples/mnist` lo escribe a mano.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `LearnerModel`, `EvaluationResult`, `Evaluator`, `EvalMetricRegistration`, `EvalTextMetricRegistration`, `EvaluatorBuilder`, `EvaluatorComponentTypes`, `EvaluatorComponentTypesMarker`, `ApplicationLoggerInstaller`, `FileApplicationLoggerInstaller`, `Interrupter`, `Interruption`, `Learner`, `ClassificationOutput`, `MultiLabelClassificationOutput`, `CloneEarlyStoppingStrategy`, `EarlyStoppingStrategy`, `MetricEarlyStoppingStrategy`, `StoppingCondition`, `TrainingError`, `RegressionOutput`, `TrainMetricRegistration`, `TrainTextMetricRegistration`, `SequenceOutput`, `LearnerSummary`, `LearnerSummaryConfig`, `summary::MetricEntry`, `MetricSummary`, `SummaryMetrics`, `MetricRegistration`, `OnOptimizerStep`, `SupervisedTraining`, `SupervisedTrainingEventProcessor`, `TextMetricRegistration`, `TrainLoader`, `ValidLoader`, `MultiDeviceStepError`, `WorkerFailure`, `CustomLearningStrategy`, `SupervisedLearningStrategy`, `TrainingComponents`, `TrainingStrategy`, `InferenceStep`, `LearningResult`, `TrainOutput`, `TrainStep`, `AsyncLogger`, `Logger`, `FileLogger`, `InMemoryLogger`, `FileMetricLogger`, `InMemoryMetricLogger`, `MetricLogger`, `EvaluationProgressLogger`, `ProgressSnapshot`, `TrainingProgressLogger`, `Adaptor`, `Metric`, `MetricAttributes`, `MetricDefinition`, `base::MetricEntry`, `MetricId`, `MetricMetadata`, `MetricName`, `Numeric`, `NumericAttributes`, `NumericEntry`, `SerializedEntry`, `format_float`, `LossInput`, `LossMetric`, `OptimizerStepOutput`, `LearningRateMetric`, `AsyncProcessorEvaluation`, `AsyncProcessorTraining`, `EvaluationItem`, `EvaluatorEvent`, `EventProcessorEvaluation`, `EventProcessorTraining`, `ItemLazy`, `LearnerEvent`, `TrainingItem`, `EventProcessorError`, `EventProcessorFailure`, `MetricError`, `FormatOptions`, `NumericMetricState`, `PredictionAccumulatorState`, `Aggregate`, `Direction`, `EpochSummary`, `Event`, `EventStore`, `MetricsUpdate`, `NumericMetricUpdate`, `Split`, `EventStoreClient`, `EvaluationName`, `MetricState`, `MetricsRenderer`, `MetricsRendererEvaluation`, `MetricsRendererTraining`, `CliMetricsRenderer`, `default_renderer`, `TuiMetricsRendererWrapper` | bucle, eventos, registros y panel | `t_96302893` |
 | falta | `AsyncCheckpointer`, `CheckpointingAction`, `CheckpointingStrategy`, `ComposedCheckpointingStrategy`, `ComposedCheckpointingStrategyBuilder`, `KeepLastNCheckpoints`, `MetricCheckpointingStrategy` | qué checkpoints conservar, y guardarlos en segundo plano | `t_96302893` |
@@ -445,7 +445,7 @@ forja no tiene bucle de entrenamiento: `examples/mnist` lo escribe a mano.
 
 En el crate `crates/forja-data`, con cada fuente detrás de una feature.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | equivalente | `Dataset::{get, get_many, is_empty, iter, len}` | `Dataset::get`, `Dataset::get_many`, `Dataset::len`, `Dataset::iter`; un índice fuera de rango es un error y no un `panic` |  |
 | equivalente | `SizeConfig::{Default, source}` | `SizeConfig::Source` |  |
@@ -475,20 +475,20 @@ En el crate `crates/forja-data`, con cada fuente detrás de una feature.
 | equivalente | `ImageFolderDataset::{new_coco_detection, new_multilabel_classification_with_items, new_segmentation_with_items}` | `ImageFolder::multilabel_items`, `ImageFolder::segmentation_items`, `ImageFolder::coco_detection` |  |
 | igual | `Dataset`, `SizeConfig`, `iota`, `shuffled_indices`, `BoundingBox` | mismo nombre |  |
 | no aplica | `HuggingfaceDatasetLoader::{with_huggingface_cache_dir, with_huggingface_data_dir, with_trust_remote_code, with_use_python_venv}` | opciones de la biblioteca de Python |  |
-| no aplica | `ImporterError::{FailToDownloadPythonDependencies, PythonNotInstalled, VenvNotInitialized}` | Burn descarga de Hugging Face con Python; forja lee el Parquet sin él |  |
+| no aplica | `ImporterError::{FailToDownloadPythonDependencies, PythonNotInstalled, VenvNotInitialized}` | Burn descarga de Hugging Face con Python; forja-rs lee el Parquet sin él |  |
 | no aplica | `SpeechCommandClass::{Other, Silence}`, `SpeechItemRaw::is_unknown` | clases de la versión de Hugging Face, que ya no se publica en Parquet; el archivo oficial solo trae las 35 palabras |  |
 
 ## burn-store
 
 Carga y guardado de pesos.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | equivalente | `SafetensorsEntry`, `SafetensorsStore`, `SafetensorsStoreError` | `io::load`, `io::save` e `io::Remap` para renombrar, filtrar, transponer y cargar en parte |  |
 | equivalente | `SafetensorsStore::{File, Memory, from_bytes, from_file, get_bytes, overwrite}` | `io::load`, `io::save`, `io::from_bytes`, `io::to_bytes` |  |
 | equivalente | `SafetensorsStore::{clear_metadata, default_metadata, metadata}` | `io::save_with_metadata` e `io::read_metadata` |  |
 | equivalente | `from_pytorch`, `PytorchStore`, `PytorchStoreError` | `io::PtFile` con `io::Remap` |  |
-| equivalente | `BurnToPyTorchAdapter`, `PyTorchToBurnAdapter` | los nombres y formas de forja ya son los de PyTorch; hacia y desde Burn, `io::Remap::rename` e `io::Remap::transpose` |  |
+| equivalente | `BurnToPyTorchAdapter`, `PyTorchToBurnAdapter` | los nombres y formas de forja-rs ya son los de PyTorch; hacia y desde Burn, `io::Remap::rename` e `io::Remap::transpose` |  |
 | equivalente | `BurnpackStore` | `io::BurnPack` e `io::burnpack::save` |  |
 | equivalente | `PathFilter`, `KeyRemapper`, `map_indices_contiguous`, `map_indices_contiguous_except` | `io::Remap::include`, `io::Remap::exclude`, `io::Remap::rename`, `io::Remap::contiguous_indices` e `io::Remap::contiguous_indices_except` |  |
 | equivalente | `ChainAdapter`, `IdentityAdapter`, `ModuleAdapter`, `ModuleContext` | `io::Remap::map`, por patrón del nombre y encadenable |  |
@@ -497,13 +497,13 @@ Carga y guardado de pesos.
 | equivalente | `Collector`, `ModuleSnapshot`, `ModuleStore` | `Module::params` con `io::save_params` y `io::load_params` |  |
 | equivalente | `NoGrouping`, `QuantizedGroup`, `TensorGrouping` | `nn::QuantLinear` junta códigos y escalas de GPTQ, AWQ, bitsandbytes y NVFP4; no hay un mecanismo para agrupaciones propias |  |
 | no aplica | `SafetensorsDtype` | tipo del crate `safetensors` |  |
-| no aplica | `MaybeSendSync`, `data_len`, `deferred`, `from_data`, `from_tensor`, `into_data`, `map_data`, `to_data`, `StoreTensor` | lectura diferida interna; en forja `io::gguf` lee cada tensor cuando se pide |  |
+| no aplica | `MaybeSendSync`, `data_len`, `deferred`, `from_data`, `from_tensor`, `into_data`, `map_data`, `to_data`, `StoreTensor` | lectura diferida interna; en forja-rs `io::gguf` lee cada tensor cuando se pide |  |
 
 ## burn-vision
 
 En el crate `crates/forja-vision`, salvo `Tensor::nms`, que también usa el importador de ONNX.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | equivalente | `ColorConversion` | `color::rgb_to_gray`, `gray_to_rgb`, `rgb_to_hsv` y `hsv_to_rgb` |  |
 | equivalente | `BoxBlur`, `BoxBlurConfig`, `MedianBlur`, `MedianBlurConfig`, `filter2d`, `median` | `filter2d`, `box_blur`, `median_blur` y `Blur`, que los aplica al azar a un lote entero con el `Rng` que se le pase |  |
@@ -513,12 +513,12 @@ En el crate `crates/forja-vision`, salvo `Tensor::nms`, que también usa el impo
 | equivalente | `NmsOptions`, `Nms` | `Tensor::nms` y `Nms`, en el núcleo; se calcula en la CPU |  |
 | equivalente | `BatchDisplayOpts`, `ColorDisplayOpts`, `ImageDimOrder`, `TensorDisplayOptions`, `save_tensor_as_image` | `Picture`, con `Layout`, `Colors` y `Batch`, y la feature `image`. Un canal sale en gris y no en rojo, y sin `range` los valores van de 0 a 1 en vez de normalizarse |  |
 | equivalente | `Transform2D` | `Affine::warp`, con las mismas coordenadas de -1 a 1, y `Affine::warp_pixels`, en píxeles |  |
-| equivalente | `GramMatrixLoss`, `GramMatrixLossConfig` | `loss::gram_matrix`, la pérdida de una capa. La red (VGG-19) y los pesos de cada capa los pone quien la usa: un modelo no va en forja |  |
+| equivalente | `GramMatrixLoss`, `GramMatrixLossConfig` | `loss::gram_matrix`, la pérdida de una capa. La red (VGG-19) y los pesos de cada capa los pone quien la usa: un modelo no va en forja-rs |  |
 | no aplica | `dispatch_bool_dtype`, `dispatch_int_dtype`, `BoolVisionOps`, `ConnectedStatsPrimitive`, `ConnectedStatsPrimitiveMetadata`, `FloatVisionOps`, `IntVisionOps`, `VisionBackend` | lo que implementa un backend de Burn |  |
 
 ## burn-signal
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | equivalente | `cfft`, `ifft`, `irfft`, `rfft` | `Tensor::dft`, de cualquier longitud y sobre cualquier eje |  |
 | equivalente | `StftOptions`, `stft` | `Tensor::stft_with` y `Stft`; `Tensor::stft` es el caso sin centrar |  |
@@ -530,7 +530,7 @@ En el crate `crates/forja-vision`, salvo `Tensor::nms`, que también usa el impo
 
 Son métodos de `Tensor`. Las factorizaciones se calculan en la CPU.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | equivalente | `cosine_similarity` | `Tensor::cosine_similarity`, que quita el eje, como PyTorch |  |
 | equivalente | `diag` | `Tensor::diagonal` |  |
@@ -542,7 +542,7 @@ Son métodos de `Tensor`. Las factorizaciones se calculan en la CPU.
 
 ## burn-rl
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `Environment`, `EnvironmentInit`, `StepResult`, `AsyncPolicy`, `ActionContext`, `Batchable`, `LearnerTransitionBatch`, `Policy`, `PolicyLearner`, `PolicyState`, `RLTrainOutput`, `ToAction`, `ToObservation`, `Transition`, `TransitionBatch`, `TransitionBuffer`, `SliceAccess` | entornos, políticas y memoria de transiciones | `t_01541d63` |
 
@@ -550,13 +550,13 @@ Son métodos de `Tensor`. Las factorizaciones se calculan en la CPU.
 
 Experimental también en Burn.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `ShardBackend`, `CollectiveMember`, `CollectiveOpHandler`, `CollectiveOpRegistry`, `CustomOpPlan`, `CustomOpRule`, `ShardCustomOps`, `MemberDevice`, `ShardError`, `ShardedComputeDevice`, `SplitGathers`, `ConvPass`, `Linearity`, `OpKind`, `ReducedDims`, `ReductionKind` | tensores repartidos entre dispositivos | `t_bac63bb1` |
 
 ## burn-remote
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `RemoteBackend`, `RemoteChannel`, `CustomOpClient`, `ConnectError`, `DeviceQueryError`, `RemoteDevice`, `Credential`, `AllowAll`, `AuthorizationRequest`, `ClientId`, `EmptyToken`, `PeerAuthorizer`, `TokenAuthorizer`, `BackendServer`, `ServeError`, `ServerLogging`, `Transport`, `DeviceQueryId`, `DrainStatus`, `FusionSnapshot`, `GraphOp`, `OpClass`, `TelemetryEvent`, `TelemetryProbe`, `TelemetrySubscription`, `TensorRef`, `TrafficAggregator`, `TransferPhase`, `TransferScope`, `classify`, `WebSocketTransport` | cliente y servidor de tensores | `t_4edf298c` |
 | no aplica | `Endpoint`, `EndpointAddr`, `EndpointId`, `RelayUrl`, `IrohHost`, `IrohIdentity`, `BURN_REMOTE_ALPN`, `RemoteProtocol`, `InvalidRelays`, `IrohRelays`, `IrohTransport` | transporte entre pares de Iroh: depende de una biblioteca muy grande; decidir en la tarjeta si TCP o WebSocket bastan |  |
@@ -565,25 +565,25 @@ Experimental también en Burn.
 
 Pieza con la que Burn mezcla dispositivos: reenvía cada operación a su backend.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `BackendRouter`, `MultiBackendBridge`, `RouterChannel`, `RouterClient` | cliente que envía las operaciones a otro proceso | `t_4edf298c` |
 | falta | `RouterGraph`, `Graph`, `TensorInterpreter` | grabar y repetir un grafo de operaciones | `t_90eb5d8d` |
-| no aplica | `binary_bool_ops`, `binary_float_cmp_ops`, `binary_float_ops`, `binary_int_cmp_ops`, `binary_int_ops`, `TensorHandle`, `Client`, `RouterClientRegistration`, `get_client`, `register_scoped_client`, `ExternalBridge`, `ExternalChannel`, `ExternalClient`, `ExternalDevice`, `ExternalDeviceError`, `RouterFuser`, `RouterFusionRuntime`, `RouterGraphExecution`, `RouterGraphExecutionState`, `InterpreterContext`, `reduce_float2int_dim_ops`, `reduce_float_dim_ops`, `reduce_int_dim_ops`, `scalar_float2int_ops`, `scalar_float_cmp_ops`, `scalar_float_dim_ops`, `scalar_float_ops`, `scalar_int_cmp_ops`, `scalar_int_dim_ops`, `scalar_int_ops`, `RouterTensor`, `unary_float_ops`, `unary_int_ops` | infraestructura interna; en forja cada tensor lleva su `Device` y llama directamente al trait `Backend` |  |
+| no aplica | `binary_bool_ops`, `binary_float_cmp_ops`, `binary_float_ops`, `binary_int_cmp_ops`, `binary_int_ops`, `TensorHandle`, `Client`, `RouterClientRegistration`, `get_client`, `register_scoped_client`, `ExternalBridge`, `ExternalChannel`, `ExternalClient`, `ExternalDevice`, `ExternalDeviceError`, `RouterFuser`, `RouterFusionRuntime`, `RouterGraphExecution`, `RouterGraphExecutionState`, `InterpreterContext`, `reduce_float2int_dim_ops`, `reduce_float_dim_ops`, `reduce_int_dim_ops`, `scalar_float2int_ops`, `scalar_float_cmp_ops`, `scalar_float_dim_ops`, `scalar_float_ops`, `scalar_int_cmp_ops`, `scalar_int_dim_ops`, `scalar_int_ops`, `RouterTensor`, `unary_float_ops`, `unary_int_ops` | infraestructura interna; en forja-rs cada tensor lleva su `Device` y llama directamente al trait `Backend` |  |
 | no aplica | `CustomOpConflict`, `CustomOpHandler`, `CustomOpRegistry`, `HandlerSource`, `CustomOperation` | operaciones propias a través del enrutador; `custom::register` y `custom::lookup` |  |
 
 ## burn-fusion
 
-Los traits son internos, pero la función que dan, fusionar operaciones sueltas, no existe en forja.
+Los traits son internos, pero la función que dan, fusionar operaciones sueltas, no existe en forja-rs.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `Client`, `FuserProperties`, `FuserStatus`, `Fusion`, `FusionBackend`, `FusionDevice`, `FusionHandle`, `FusionRuntime`, `NumOperations`, `OperationFuser`, `OperationRan`, `Optimization`, `get_client`, `GlobalFusionClient`, `TensorSpec`, `BlockOperations`, `FusionObservation`, `FusionObserver`, `UnfusedOp`, `Collective`, `CollectivePart`, `Context`, `ScalarId`, `Operation`, `FallbackOp`, `OrderedExecution`, `MultiStream`, `FusionTensor` | cola perezosa y kernels generados | `t_90eb5d8d` |
 | no aplica | `binary_float_cmp_ops`, `binary_float_ops`, `binary_int_cmp_ops`, `binary_int_ops`, `IrBackend`, `memory_checks`, `NoOp`, `reduce_ops`, `scalar_float2int_ops`, `scalar_float_cmp_ops`, `scalar_float_ops`, `scalar_int_cmp_ops`, `scalar_int_ops`, `StreamId`, `unary_float_ops`, `unary_int_ops` | macros y piezas para escribir la fusión de Burn |  |
 
 ## burn-capture
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `CaptureBackend`, `CaptureBridge`, `CaptureChannel`, `CaptureClient`, `CaptureDevice`, `CaptureError`, `CaptureScope`, `CaptureTensor`, `CapturedGraph`, `CompletedCaptureScope`, `IntoCaptureOutputs` | grafo a partir de operaciones de tensores; hoy `graph::Graph` solo sale de ONNX | `t_90eb5d8d` |
 
@@ -591,63 +591,63 @@ Los traits son internos, pero la función que dan, fusionar operaciones sueltas,
 
 Representación intermedia de las operaciones de Burn.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | a medias | `CapturedGraphId`, `GraphBindings`, `GraphBoundary`, `GraphId`, `GraphIr`, `ActivationOperationIr`, `BaseOperationIr`, `BoolOperationIr`, `FloatOperationIr`, `InitOperationIr`, `IntOperationIr`, `ModuleOperationIr`, `NumericOperationIr`, `OperationIr`, `TensorIr` | `graph::Graph`, `graph::Node` y `graph::Value`, con nombres de ONNX; falta crearlos a partir de tensores | `t_90eb5d8d` |
-| no aplica | `HandleKind`, `IrBackend`, `TensorHandle`, `IrError`, `Handle`, `HandleContainer`, `TensorError`, `AdaptiveAvgPool1dBackwardOpIr`, `AdaptiveAvgPool1dOpIr`, `AdaptiveAvgPool2dBackwardOpIr`, `AdaptiveAvgPool2dOpIr`, `AdaptiveAvgPool3dBackwardOpIr`, `AdaptiveAvgPool3dOpIr`, `ArangeOpIr`, `AttentionBackwardOpIr`, `AttentionOpIr`, `AttentionOptionsIr`, `AttentionWithLogsumexpOpIr`, `AvgPool1dBackwardOpIr`, `AvgPool1dOpIr`, `AvgPool2dBackwardOpIr`, `AvgPool2dOpIr`, `AvgPool3dBackwardOpIr`, `AvgPool3dOpIr`, `BatchNormOpIr`, `BinaryOpIr`, `CastOpIr`, `CatOpIr`, `ClampOpIr`, `Conv1dBiasBackwardOpIr`, `Conv1dOpIr`, `Conv1dOptionsIr`, `Conv1dWeightBackwardOpIr`, `Conv1dXBackwardOpIr`, `Conv2dBiasBackwardOpIr`, `Conv2dOpIr`, `Conv2dOptionsIr`, `Conv2dWeightBackwardOpIr`, `Conv2dXBackwardOpIr`, `Conv3dBiasBackwardOpIr`, `Conv3dOpIr`, `Conv3dOptionsIr`, `Conv3dWeightBackwardOpIr`, `Conv3dXBackwardOpIr`, `ConvTranspose1dBiasBackwardOpIr`, `ConvTranspose1dOpIr`, `ConvTranspose1dOptionsIr`, `ConvTranspose1dWeightBackwardOpIr`, `ConvTranspose2dBiasBackwardOpIr`, `ConvTranspose2dOpIr`, `ConvTranspose2dOptionsIr`, `ConvTranspose2dWeightBackwardOpIr`, `ConvTranspose3dBiasBackwardOpIr`, `ConvTranspose3dOpIr`, `ConvTranspose3dOptionsIr`, `ConvTranspose3dWeightBackwardOpIr`, `CoordinateTransformModeIr`, `CreationOpIr`, `CrossOpIr`, `CtcLossBackwardOpIr`, `CtcLossOpIr`, `CustomOpIr`, `DeformConv2dBackwardOpIr`, `DeformConv2dOpIr`, `DeformableConv2dOptionsIr`, `DequantizeOpIr`, `DimOpIr`, `EmbeddingBackwardOpIr`, `EmbeddingOpIr`, `FlipOpIr`, `FullOpIr`, `GatherNdOpIr`, `GatherOpIr`, `GridSample2dOpIr`, `GridSampleModeIr`, `GridSampleOptionsIr`, `GridSamplePaddingModeIr`, `HardSigmoidOpIr`, `InterpolateBackwardOpIr`, `InterpolateModeIr`, `InterpolateOpIr`, `InterpolateOptionsIr`, `IrVisitorMut`, `LayerNormOpIr`, `LinearBiasBackwardOpIr`, `LinearOpIr`, `LinearWeightBackwardOpIr`, `LinearXBackwardOpIr`, `MaskFillOpIr`, `MaskWhereOpIr`, `MatmulOpIr`, `MaxPool1dOpIr`, `MaxPool1dWithIndicesBackwardOpIr`, `MaxPool1dWithIndicesOpIr`, `MaxPool2dOpIr`, `MaxPool2dWithIndicesBackwardOpIr`, `MaxPool2dWithIndicesOpIr`, `MaxPool3dOpIr`, `MaxPool3dWithIndicesBackwardOpIr`, `MaxPool3dWithIndicesOpIr`, `OperationOutput`, `PadModeIr`, `PadOpIr`, `PermuteOpIr`, `QuantizationParametersIr`, `QuantizeOpIr`, `RandomOpIr`, `ReduceDimOpIr`, `ReduceDimWithIndicesOpIr`, `ReduceDimsOpIr`, `ReduceOpIr`, `RepeatDimOpIr`, `ScalarOpIr`, `ScatterNdOpIr`, `ScatterOpIr`, `SelectAssignOpIr`, `SelectOpIr`, `ShapeOpIr`, `SliceAssignOpIr`, `SliceOpIr`, `SortOpIr`, `SortWithIndicesOpIr`, `SwapDimsOpIr`, `TopKWithIndicesOpIr`, `UnaryOpIr`, `Unfold4dOpIr`, `Unfold4dOptionsIr`, `UnfoldOpIr`, `ScalarIr`, `TensorId`, `TensorStatus` | un tipo por operación de Burn. forja guarda el nombre y los atributos en `graph::Node` |  |
+| no aplica | `HandleKind`, `IrBackend`, `TensorHandle`, `IrError`, `Handle`, `HandleContainer`, `TensorError`, `AdaptiveAvgPool1dBackwardOpIr`, `AdaptiveAvgPool1dOpIr`, `AdaptiveAvgPool2dBackwardOpIr`, `AdaptiveAvgPool2dOpIr`, `AdaptiveAvgPool3dBackwardOpIr`, `AdaptiveAvgPool3dOpIr`, `ArangeOpIr`, `AttentionBackwardOpIr`, `AttentionOpIr`, `AttentionOptionsIr`, `AttentionWithLogsumexpOpIr`, `AvgPool1dBackwardOpIr`, `AvgPool1dOpIr`, `AvgPool2dBackwardOpIr`, `AvgPool2dOpIr`, `AvgPool3dBackwardOpIr`, `AvgPool3dOpIr`, `BatchNormOpIr`, `BinaryOpIr`, `CastOpIr`, `CatOpIr`, `ClampOpIr`, `Conv1dBiasBackwardOpIr`, `Conv1dOpIr`, `Conv1dOptionsIr`, `Conv1dWeightBackwardOpIr`, `Conv1dXBackwardOpIr`, `Conv2dBiasBackwardOpIr`, `Conv2dOpIr`, `Conv2dOptionsIr`, `Conv2dWeightBackwardOpIr`, `Conv2dXBackwardOpIr`, `Conv3dBiasBackwardOpIr`, `Conv3dOpIr`, `Conv3dOptionsIr`, `Conv3dWeightBackwardOpIr`, `Conv3dXBackwardOpIr`, `ConvTranspose1dBiasBackwardOpIr`, `ConvTranspose1dOpIr`, `ConvTranspose1dOptionsIr`, `ConvTranspose1dWeightBackwardOpIr`, `ConvTranspose2dBiasBackwardOpIr`, `ConvTranspose2dOpIr`, `ConvTranspose2dOptionsIr`, `ConvTranspose2dWeightBackwardOpIr`, `ConvTranspose3dBiasBackwardOpIr`, `ConvTranspose3dOpIr`, `ConvTranspose3dOptionsIr`, `ConvTranspose3dWeightBackwardOpIr`, `CoordinateTransformModeIr`, `CreationOpIr`, `CrossOpIr`, `CtcLossBackwardOpIr`, `CtcLossOpIr`, `CustomOpIr`, `DeformConv2dBackwardOpIr`, `DeformConv2dOpIr`, `DeformableConv2dOptionsIr`, `DequantizeOpIr`, `DimOpIr`, `EmbeddingBackwardOpIr`, `EmbeddingOpIr`, `FlipOpIr`, `FullOpIr`, `GatherNdOpIr`, `GatherOpIr`, `GridSample2dOpIr`, `GridSampleModeIr`, `GridSampleOptionsIr`, `GridSamplePaddingModeIr`, `HardSigmoidOpIr`, `InterpolateBackwardOpIr`, `InterpolateModeIr`, `InterpolateOpIr`, `InterpolateOptionsIr`, `IrVisitorMut`, `LayerNormOpIr`, `LinearBiasBackwardOpIr`, `LinearOpIr`, `LinearWeightBackwardOpIr`, `LinearXBackwardOpIr`, `MaskFillOpIr`, `MaskWhereOpIr`, `MatmulOpIr`, `MaxPool1dOpIr`, `MaxPool1dWithIndicesBackwardOpIr`, `MaxPool1dWithIndicesOpIr`, `MaxPool2dOpIr`, `MaxPool2dWithIndicesBackwardOpIr`, `MaxPool2dWithIndicesOpIr`, `MaxPool3dOpIr`, `MaxPool3dWithIndicesBackwardOpIr`, `MaxPool3dWithIndicesOpIr`, `OperationOutput`, `PadModeIr`, `PadOpIr`, `PermuteOpIr`, `QuantizationParametersIr`, `QuantizeOpIr`, `RandomOpIr`, `ReduceDimOpIr`, `ReduceDimWithIndicesOpIr`, `ReduceDimsOpIr`, `ReduceOpIr`, `RepeatDimOpIr`, `ScalarOpIr`, `ScatterNdOpIr`, `ScatterOpIr`, `SelectAssignOpIr`, `SelectOpIr`, `ShapeOpIr`, `SliceAssignOpIr`, `SliceOpIr`, `SortOpIr`, `SortWithIndicesOpIr`, `SwapDimsOpIr`, `TopKWithIndicesOpIr`, `UnaryOpIr`, `Unfold4dOpIr`, `Unfold4dOptionsIr`, `UnfoldOpIr`, `ScalarIr`, `TensorId`, `TensorStatus` | un tipo por operación de Burn. forja-rs guarda el nombre y los atributos en `graph::Node` |  |
 
 ## burn-instrument
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `Bounds`, `tensor_bytes`, `tensor_dims`, `Breakdown`, `CollectiveMemberTime`, `CollectiveOrigin`, `CollectivePath`, `CollectiveTime`, `Component`, `Kernel`, `MemberSchedule`, `MemberTime`, `PerMember`, `Unplaced`, `Variant`, `MEASUREMENT_FILE_VERSION`, `Measurement`, `MeasurementFileError`, `FusedElsewhere`, `FusedShare`, `ComponentPath`, `Instrument`, `compute`, `role_label`, `BoundsScope`, `ComponentObservation`, `ComponentObserver`, `Declaration`, `Observing`, `Tag`, `bounds_at_lead`, `bounds_scope`, `observing`, `ComputePeak`, `PeakFinding`, `Peaks` | tiempo y límite teórico de cada capa y kernel | `t_88cfe822` |
 
 ## burn-pack
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | equivalente | `EXTENSION`, `AtomicFile`, `Error`, `Scalar`, `ScalarConversionError`, `Reader`, `Tensor`, `Writer` | `io::BurnPack`, `io::burnpack::save`, `io::burnpack::to_bytes`, `io::burnpack::Scalar` y `Error::Format`; escribe siempre a través de un archivo temporal |  |
-| no aplica | `FORMAT_VERSION`, `HEADER_SIZE`, `Header`, `MAGIC_NUMBER`, `MAX_CBOR_RECURSION_DEPTH`, `MAX_FILE_SIZE`, `MAX_METADATA_SIZE`, `MAX_TENSOR_COUNT`, `MAX_TENSOR_SIZE`, `TENSOR_ALIGNMENT`, `aligned_data_section_start`, `ReaderLimits` | detalles del formato; forja aplica sus límites, que son fijos |  |
+| no aplica | `FORMAT_VERSION`, `HEADER_SIZE`, `Header`, `MAGIC_NUMBER`, `MAX_CBOR_RECURSION_DEPTH`, `MAX_FILE_SIZE`, `MAX_METADATA_SIZE`, `MAX_TENSOR_COUNT`, `MAX_TENSOR_SIZE`, `TENSOR_ALIGNMENT`, `aligned_data_section_start`, `ReaderLimits` | detalles del formato; forja-rs aplica sus límites, que son fijos |  |
 | no aplica | `Bytes`, `Shape` | tipos de CubeCL |  |
 
 ## pytorch-reader
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | equivalente | `Error`, `FileFormat`, `PickleValue`, `PytorchError`, `PytorchMetadata`, `PytorchReader`, `DType`, `Tensor` | `io::PtFile` (`format`, `names`, `shape`, `dtype`, `tensor`, `data`), `io::PtFormat` y `Error::Format`; no lee un pickle suelto |  |
 | igual | `MAX_PICKLE_SIZE`, `MAX_TENSOR_SIZE` | mismo nombre |  |
-| no aplica | `OpCode`, `PickleError`, `ByteOrder` | interior del lector; forja solo lee archivos little-endian |  |
+| no aplica | `OpCode`, `PickleError`, `ByteOrder` | interior del lector; forja-rs solo lee archivos little-endian |  |
 | no aplica | `BurnModuleAdapter`, `DefaultAdapter`, `NestedValue`, `DefaultMapAccess`, `DefaultSeqAccess`, `Deserializer` | cómo convierte Burn el contenido en sus módulos |  |
 
 ## burn-dispatch
 
 Elige en ejecución el backend de cada tensor.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| no aplica | `Dispatch`, `DispatchGraph`, `Cube`, `Flex`, `flex`, `AutoCompiler`, `CubeDevice`, `CudaDevice`, `FlexDevice`, `WgpuDeviceKind`, `init_setup_async`, `AutoGraphicsApi`, `RuntimeOptions`, `WgpuDevice`, `try_init_device`, `try_init_setup`, `try_init_setup_async`, `External`, `AutodiffDevice`, `CAPABILITIES_QUERY`, `DispatchDevice`, `DispatchDeviceId`, `GradientCheckpointingStrategy`, `BackendTensor`, `DispatchAutodiffContext`, `DispatchKindConversion`, `DispatchTensor`, `DispatchTensorKind` | infraestructura interna; en forja lo hace `Device`, que guarda un `Arc<dyn Backend>` |  |
+| no aplica | `Dispatch`, `DispatchGraph`, `Cube`, `Flex`, `flex`, `AutoCompiler`, `CubeDevice`, `CudaDevice`, `FlexDevice`, `WgpuDeviceKind`, `init_setup_async`, `AutoGraphicsApi`, `RuntimeOptions`, `WgpuDevice`, `try_init_device`, `try_init_setup`, `try_init_setup_async`, `External`, `AutodiffDevice`, `CAPABILITIES_QUERY`, `DispatchDevice`, `DispatchDeviceId`, `GradientCheckpointingStrategy`, `BackendTensor`, `DispatchAutodiffContext`, `DispatchKindConversion`, `DispatchTensor`, `DispatchTensorKind` | infraestructura interna; en forja-rs lo hace `Device`, que guarda un `Arc<dyn Backend>` |  |
 
 ## burn-autodiff
 
 Derivación como capa sobre cualquier backend, y la forma de escribir gradientes propios.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | equivalente | `Backward`, `binary`, `unary`, `Ops`, `OpsKind`, `OpsPrep` | `custom::CustomOp`, una operación propia con su gradiente |  |
 | equivalente | `BalancedCheckpointing`, `CheckpointStrategy`, `NoCheckpointing` | `Tensor::checkpoint` |  |
-| no aplica | `Autodiff`, `Checkpointer`, `RetroForward`, `BackwardStates`, `CheckpointingError`, `DistributedRegistration`, `GradID`, `Gradients`, `NodeId`, `ComputePropertyDone`, `Init`, `MemoryBound`, `MemoryBoundRetroForward`, `NodeGuard`, `Tracked`, `UnTracked`, `broadcast_shape`, `DifferentiableTransfer`, `retro_binary`, `retro_unary`, `retro_unary_scalar` | piezas del grafo de Burn; el de forja está dentro de `Tensor` |  |
+| no aplica | `Autodiff`, `Checkpointer`, `RetroForward`, `BackwardStates`, `CheckpointingError`, `DistributedRegistration`, `GradID`, `Gradients`, `NodeId`, `ComputePropertyDone`, `Init`, `MemoryBound`, `MemoryBoundRetroForward`, `NodeGuard`, `Tracked`, `UnTracked`, `broadcast_shape`, `DifferentiableTransfer`, `retro_binary`, `retro_unary`, `retro_unary_scalar` | piezas del grafo de Burn; el de forja-rs está dentro de `Tensor` |  |
 
 ## burn-backend-extension
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| no aplica | `backend_extension` | macro para añadir operaciones a los backends de Burn; en forja, `custom::CustomOp` |  |
+| no aplica | `backend_extension` | macro para añadir operaciones a los backends de Burn; en forja-rs, `custom::CustomOp` |  |
 
 ## burn-backend
 
-El contrato que cumple cada backend de Burn. El de forja es el trait `Backend`, con 13 métodos obligatorios; el resto se compone. La tarjeta `t_ba7f99a1` implementa este contrato sobre forja.
+El contrato que cumple cada backend de Burn. El de forja-rs es el trait `Backend`, con 13 métodos obligatorios; el resto se compone. La tarjeta `t_ba7f99a1` implementa este contrato sobre forja-rs.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `DistributedParamId`, `DistributedParams`, `close_distributed_sync_server`, `get_distributed_sync_client`, `start_distributed_sync_server`, `DistributedOps`, `GradientCallback`, `CollectiveOps`, `DimSplit`, `EmulatedCollectives` | operaciones colectivas | `t_bac63bb1` |
 | falta | `EnvironmentId`, `EnvironmentOrigin`, `SaveOptions`, `SavedContent`, `EnvironmentError`, `AutotuneStatistics`, `CompilationStatistics` | guardar en disco los kernels compilados | `t_88cfe822` |
@@ -657,20 +657,20 @@ El contrato que cumple cada backend de Burn. El de forja es el trait `Backend`, 
 
 ## feature
 
-Las features de `burn/Cargo.toml`. En forja: `gpu`, `webgl`, `native` y `npu`, todas activas por defecto porque ninguna pide un SDK.
+Las features de `burn/Cargo.toml`. En forja-rs: `gpu`, `webgl`, `native` y `npu`, todas activas por defecto porque ninguna pide un SDK.
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `std` | sin ella Burn compila en `no_std`; forja necesita la librería estándar | `t_ab765b00` |
+| falta | `std` | sin ella Burn compila en `no_std`; forja-rs necesita la librería estándar | `t_ab765b00` |
 | falta | `instrument`, `persistence` | medir por capa, y guardar en disco lo compilado | `t_88cfe822` |
 | falta | `train`, `tui` | bucle y panel | `t_96302893` |
 | falta | `metrics` | uso de CPU, memoria y GPU | `t_8b1fdcbb` |
 | falta | `rl` | aprendizaje por refuerzo | `t_01541d63` |
-| falta | `autotune`, `autotune-checks`, `capture`, `fusion` | fusión, captura y elegir kernels midiendo; forja usa reglas fijas | `t_90eb5d8d` |
+| falta | `autotune`, `autotune-checks`, `capture`, `fusion` | fusión, captura y elegir kernels midiendo; forja-rs usa reglas fijas | `t_90eb5d8d` |
 | falta | `apple-amx` | instrucciones AMX de Apple; `gemm` tiene la opción, sin probar aquí | `t_88cfe822` |
 | falta | `remote`, `remote-server`, `remote-websocket` | ejecución remota | `t_4edf298c` |
 | falta | `shard` | tensores repartidos | `t_bac63bb1` |
-| a medias | `external` | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja | `t_88cfe822` |
+| a medias | `external` | el trait `Backend` es público; falta poder crear un `Device` con uno escrito fuera de forja-rs | `t_88cfe822` |
 | equivalente | `audio`, `dataset`, `network`, `sqlite` | features `network`, `datasets`, `audio` y `sqlite` de forja-data |  |
 | equivalente | `optim` | el módulo `optim`, siempre |  |
 | equivalente | `store` | módulo `io`, con `io::Remap` |  |
@@ -688,13 +688,13 @@ Las features de `burn/Cargo.toml`. En forja: `gpu`, `webgl`, `native` y `npu`, t
 | equivalente | `extension` | `custom::CustomOp` y `Tensor::launch` |  |
 | no aplica | `default`, `doc` | composición de otras features |  |
 | no aplica | `sqlite-bundled` | en Burn es ya un alias de `sqlite`; forja-data carga la biblioteca del sistema |  |
-| no aplica | `cubecl`, `template` | kernels en el lenguaje de Burn; en forja, `custom::Kernel` |  |
+| no aplica | `cubecl`, `template` | kernels en el lenguaje de Burn; en forja-rs, `custom::Kernel` |  |
 | no aplica | `ir` | acceso a la representación interna de Burn |  |
 
 ## onnx
 
-| Estado | En Burn | En forja | Tarjeta |
+| Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | igual | `Abs`, `Acos`, `Acosh`, `Add`, `AffineGrid`, `And`, `ArgMax`, `ArgMin`, `Asin`, `Asinh`, `Atan`, `Atanh`, `Attention`, `AveragePool1d`, `AveragePool2d`, `AveragePool3d`, `BatchNormalization`, `Bernoulli`, `BitShift`, `BitwiseAnd`, `BitwiseNot`, `BitwiseOr`, `BitwiseXor`, `BlackmanWindow`, `Cast`, `CastLike`, `Ceil`, `Celu`, `CenterCropPad`, `Clip`, `Col2Im`, `Compress`, `Concat`, `Constant`, `ConstantOfShape`, `Conv1d`, `Conv2d`, `Conv3d`, `ConvInteger`, `ConvTranspose1d`, `ConvTranspose2d`, `ConvTranspose3d`, `Cos`, `Cosh`, `CumProd`, `CumSum`, `DeformConv`, `DepthToSpace`, `DequantizeLinear`, `Det`, `DFT`, `Div`, `Dropout`, `DynamicQuantizeLinear`, `Einsum`, `Elu`, `Equal`, `Erf`, `Exp`, `Expand`, `EyeLike`, `Flatten`, `Floor`, `Gather`, `GatherElements`, `GatherND`, `Gelu`, `Gemm`, `GlobalAveragePool`, `GlobalLpPool`, `GlobalMaxPool`, `Greater`, `GreaterOrEqual`, `GridSample`, `GroupNormalization`, `GRU`, `HammingWindow`, `HannWindow`, `Hardmax`, `HardSigmoid`, `HardSwish`, `Identity`, `If`, `ImageScaler`, `Imputer`, `InstanceNormalization`, `IsInf`, `IsNaN`, `LayerNormalization`, `LeakyRelu`, `Less`, `LessOrEqual`, `Linear`, `Log`, `LogSoftmax`, `Loop`, `LpNormalization`, `LpPool1d`, `LpPool2d`, `LRN`, `LSTM`, `MatMul`, `MatMulInteger`, `Max`, `MaxPool1d`, `MaxPool2d`, `Mean`, `MeanVarianceNormalization`, `MelWeightMatrix`, `Min`, `Mish`, `Mod`, `Mul`, `Multinomial`, `Neg`, `NonMaxSuppression`, `NonZero`, `Not`, `OneHot`, `OneHotEncoder`, `Or`, `Pad`, `Pow`, `PRelu`, `QLinearConv`, `QLinearMatMul`, `QuantizeLinear`, `RMSNormalization`, `RNN`, `RandomNormal`, `RandomNormalLike`, `RandomUniform`, `RandomUniformLike`, `Range`, `Reciprocal`, `ReduceL`, `ReduceLogSum`, `ReduceLogSumExp`, `ReduceMax`, `ReduceMean`, `ReduceMin`, `ReduceProd`, `ReduceSum`, `ReduceSumSquare`, `Relu`, `Reshape`, `Resize`, `ReverseSequence`, `Round`, `Scaler`, `Scan`, `Scatter`, `ScatterElements`, `ScatterND`, `Selu`, `Shape`, `Shrink`, `Sigmoid`, `Sign`, `Sin`, `Sinh`, `Size`, `Slice`, `Softmax`, `Softplus`, `Softsign`, `SpaceToDepth`, `Split`, `Sqrt`, `Squeeze`, `STFT`, `Sub`, `Sum`, `SVMRegressor`, `SwiGLU`, `Swish`, `Tan`, `Tanh`, `ThresholdedRelu`, `Tile`, `TopK`, `Transpose`, `Trilu`, `Upsample`, `Where`, `Xor`, `Unsqueeze` | `graph::Graph` lo importa y ejecuta; lo que falla de cada uno está en [ONNX.md](ONNX.md) |  |
-| no aplica | `Im`, `ImageDecoder`, `MaxRoiPool`, `RegexFullMatch`, `StringConcat`, `StringNormalizer`, `StringSplit` | burn-onnx no lo importa; forja tampoco |  |
-| no aplica | `ConcatFromSequence`, `MaxUnpool`, `NegativeLogLikelihoodLoss`, `Optional`, `OptionalGetElement`, `OptionalHasElement`, `RoiAlign`, `RotaryEmbedding`, `SequenceAt`, `SequenceConstruct`, `SequenceEmpty`, `SequenceErase`, `SequenceInsert`, `SequenceLength`, `SequenceMap`, `SoftmaxCrossEntropyLoss`, `SplitToSequence`, `TensorScatter`, `TfIdfVectorizer`, `Unique` | burn-onnx no lo importa; forja sí |  |
+| no aplica | `Im`, `ImageDecoder`, `MaxRoiPool`, `RegexFullMatch`, `StringConcat`, `StringNormalizer`, `StringSplit` | burn-onnx no lo importa; forja-rs tampoco |  |
+| no aplica | `ConcatFromSequence`, `MaxUnpool`, `NegativeLogLikelihoodLoss`, `Optional`, `OptionalGetElement`, `OptionalHasElement`, `RoiAlign`, `RotaryEmbedding`, `SequenceAt`, `SequenceConstruct`, `SequenceEmpty`, `SequenceErase`, `SequenceInsert`, `SequenceLength`, `SequenceMap`, `SoftmaxCrossEntropyLoss`, `SplitToSequence`, `TensorScatter`, `TfIdfVectorizer`, `Unique` | burn-onnx no lo importa; forja-rs sí |  |

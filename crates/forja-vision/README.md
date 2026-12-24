@@ -1,6 +1,6 @@
 # forja-vision
 
-Operaciones de imagen para forja. La paridad con `burn-vision` está en [PARIDAD-BURN.md](../../docs/PARIDAD-BURN.md), y los tiempos contra OpenCV en [COMPARATIVA.md](../../docs/COMPARATIVA.md#visión-contra-opencv).
+Operaciones de imagen para forja-rs. La paridad con `burn-vision` está en [PARIDAD-BURN.md](../../docs/PARIDAD-BURN.md), y los tiempos contra OpenCV en [COMPARATIVA.md](../../docs/COMPARATIVA.md#visión-contra-opencv).
 
 ```rust
 use forja::{GridMode, GridPadding, Tensor};
@@ -38,10 +38,10 @@ fn ejemplo(x: &Tensor) -> forja::Result<()> {
 | Bordes | `pad` con los cinco de OpenCV | |
 | Guardar | `Picture` (feature `image`) | |
 
-La supresión de no máximos es `Tensor::nms`, en forja.
+La supresión de no máximos es `Tensor::nms`, en forja-rs.
 
 - **Gradientes:** todas menos las componentes conexas.
-- **Dispositivos:** se componen de operaciones de forja, así que van donde esté la imagen. En CPU, la morfología, la mediana y HSV tienen además bucles propios, que se usan cuando no se piden gradientes.
+- **Dispositivos:** se componen de operaciones de forja-rs, así que van donde esté la imagen. En CPU, la morfología, la mediana y HSV tienen además bucles propios, que se usan cuando no se piden gradientes.
 - **Tipos:** la morfología y la mediana aceptan cualquiera, también `U8` y `Bool`, y devuelven el mismo.
 
 ## Límites

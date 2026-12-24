@@ -1,6 +1,6 @@
-# forja frente a PyTorch y Burn
+# forja-rs frente a PyTorch y Burn
 
-Diciembre de 2026: PyTorch 2.16.0 y Burn 0.23.0-pre.4. forja es mucho más pequeña que las dos; esta tabla dice qué falta. La lista completa de la API de Burn, función a función, está en [PARIDAD-BURN.md](PARIDAD-BURN.md).
+Diciembre de 2026: PyTorch 2.16.0 y Burn 0.23.0-pre.4. forja-rs es mucho más pequeña que las dos; esta tabla dice qué falta. La lista completa de la API de Burn, función a función, está en [PARIDAD-BURN.md](PARIDAD-BURN.md).
 
 - ✅ incluido
 - 🟡 parcial o sin probar en ese hardware
@@ -8,7 +8,7 @@ Diciembre de 2026: PyTorch 2.16.0 y Burn 0.23.0-pre.4. forja es mucho más peque
 
 ## Hardware
 
-| | forja | PyTorch | Burn |
+| | forja-rs | PyTorch | Burn |
 |---|---|---|---|
 | CPU | ✅ | ✅ | ✅ |
 | CUDA | ✅ | ✅ | ✅ |
@@ -31,7 +31,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 
 ## Funciones
 
-| | forja | PyTorch | Burn |
+| | forja-rs | PyTorch | Burn |
 |---|---|---|---|
 | Autograd | ✅ | ✅ | ✅ |
 | Segundas derivadas | ❌ | ✅ | ❌ su documentación dice que solo hay de primer orden |
@@ -65,7 +65,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 
 ## Capas y optimizadores
 
-| | forja | PyTorch | Burn |
+| | forja-rs | PyTorch | Burn |
 |---|---|---|---|
 | Lineal, embedding, dropout | ✅ | ✅ | ✅ |
 | Activaciones | ✅ todas las de Burn, con los valores y gradientes de PyTorch también en los bordes | ✅ | ✅ |
@@ -97,21 +97,21 @@ Los tests oficiales de operadores de ONNX 1.24.0: 2228, de 206 operadores. Cada 
 
 Los 72 que fallan en CPU (en Vulkan, CUDA y HIP son 76, y en OpenCL, 74; la diferencia son otros `DFT`):
 
-- **26 usan cadenas de texto,** que forja no tiene: `StringConcat`, `StringSplit`, `StringNormalizer`, `RegexFullMatch`, `LabelEncoder` y dos de `Equal`. Burn tampoco importa los cuatro primeros.
+- **26 usan cadenas de texto,** que forja-rs no tiene: `StringConcat`, `StringSplit`, `StringNormalizer`, `RegexFullMatch`, `LabelEncoder` y dos de `Equal`. Burn tampoco importa los cuatro primeros.
 - **12 son `LogSoftmax` desarrollado en operaciones sueltas,** en `f32` y `f64`: `1 + 8,5e-18` redondea a 1 incluso en doble precisión. El operador `LogSoftmax` sí pasa.
-- **11 son de `Attention` en `bf16` y `f16`:** forja calcula en `f32` y la referencia redondea en cada paso, así que difieren en el último bit.
+- **11 son de `Attention` en `bf16` y `f16`:** forja-rs calcula en `f32` y la referencia redondea en cada paso, así que difieren en el último bit.
 - **9 son de `ImageDecoder`** (JPEG, PNG, WebP...): exige descodificadores que el núcleo no va a llevar.
 - **6 necesitan 64 bits o enteros sin signo de 32:** `BitCast`, `BitShift` y `Pack` con valores que no caben en `i32`, y `Log1p` en `f64` cerca de -1. En CPU los tensores ya calculan en 64 bits y `Tensor::log1p` da el valor correcto; falta que el importador deje de pasarlos a 32.
-- **4 son de `float8e8m0`,** un tipo que forja no tiene.
+- **4 son de `float8e8m0`,** un tipo que forja-rs no tiene.
 - **4 son `DFT` de 10 puntos:** esperan un 0 con una tolerancia de 1e-7 y la FFT en `f32` da entre 2e-7 y 2e-6, con salidas de hasta 945. La FFT de SciPy en `f32` falla en los mismos casos; la de PyTorch los pasa y falla en el inverso. El producto de matrices que había antes daba el 0 exacto en esos, y no en los dos inversos, que ahora pasan en CPU.
 
 La precisión importa: `log_softmax` y `logsumexp` dejan fuera de la suma el término del máximo y usan `ln_1p`, así que `log_softmax([0, -18, -20])` da `-1,7e-8` como en `float64`; PyTorch en `f32` da 0.
 
 ## Tiempos
 
-Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos y RTX 5060 Ti. Cada medida termina leyendo un elemento del resultado, así que incluye esperar a la GPU, en forja (`examples/bench`) y en PyTorch (sin TF32).
+Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos y RTX 5060 Ti. Cada medida termina leyendo un elemento del resultado, así que incluye esperar a la GPU, en forja-rs (`examples/bench`) y en PyTorch (sin TF32).
 
-| Operación | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA | forja Vulkan |
+| Operación | forja-rs CPU | PyTorch CPU | forja-rs CUDA | PyTorch CUDA | forja-rs Vulkan |
 |---|---|---|---|---|---|
 | Matrices 2048x2048 | **20** | 26 | 1,39 | **1,13** | 4,3 |
 | conv2d, 64 filtros 3x3 | **2,1** | 2,5 | 0,21 | 0,22 | 1,8 |
@@ -122,7 +122,7 @@ Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos 
 
 conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada. Las columnas de CUDA son de una medida posterior: la mejor de 600 pasadas en 3 rondas alternadas.
 
-**En CUDA van a la par:** PyTorch queda 1,2 veces por delante en matrices y softmax, y forja gana en max_pool2d. En CPU forja gana en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Los tiempos de Burn no se han medido.
+**En CUDA van a la par:** PyTorch queda 1,2 veces por delante en matrices y softmax, y forja-rs gana en max_pool2d. En CPU forja-rs gana en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Los tiempos de Burn no se han medido.
 
 En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`. Sus gradientes, y las convoluciones con grupos o dilatación, también.
 
@@ -130,7 +130,7 @@ En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto
 
 Milisegundos en la RTX 5060 Ti: mediana de 3 rondas alternadas del percentil 10 de 200 pasadas, con carga de 17 a 37 en la CPU y otros procesos usando la GPU a ratos. PyTorch 2.16 en `f32`, sin TF32. Tamaños de redes de imagen y difusión (`examples/bench -- --layers` y `scripts/bench_ops.py --layers` miden casi los mismos).
 
-| Operación | forja | PyTorch | forja / PyTorch |
+| Operación | forja-rs | PyTorch | forja-rs / PyTorch |
 |---|---|---|---|
 | conv2d 3x3, 2x320x64x64 a 320 | **1,66** | 2,04 | 0,82 |
 | la misma, con el gradiente de la imagen | **3,36** | 3,68 | 0,91 |
@@ -149,7 +149,7 @@ Milisegundos en la RTX 5060 Ti: mediana de 3 rondas alternadas del percentil 10 
 | softmax 100000x10 | 0,038 | **0,028** | 1,36 |
 | LSTM de 512, 20 pasos | **0,14** | 0,37 | 0,39 |
 
-- **TF32:** PyTorch lo trae activado de fábrica en las convoluciones: usa los tensor cores con 10 bits de mantisa. Así tarda 4,0 ms donde en `f32` tarda 10,5 y forja 6,6 (128 canales de 512x512): entre 1,6 y 1,9 veces menos que forja en las grandes. forja no lo tiene; la vía para acercarse en `f32` es Winograd (tarjeta `t_8ef7a0fa`).
+- **TF32:** PyTorch lo trae activado de fábrica en las convoluciones: usa los tensor cores con 10 bits de mantisa. Así tarda 4,0 ms donde en `f32` tarda 10,5 y forja-rs 6,6 (128 canales de 512x512): entre 1,6 y 1,9 veces menos que forja-rs en las grandes. forja-rs no lo tiene; la vía para acercarse en `f32` es Winograd (tarjeta `t_8ef7a0fa`).
 - **En un modelo entero se nota menos:** SD Turbo en CUDA baja cerca de un 10 % (U-Net de 0,19 a 0,175 s, VAE de 0,41 a 0,37) y DiT no cambia, porque casi todo es producto de matrices. MNIST entrena entre un 10 y un 25 % más rápido en CUDA, OpenCL y HIP.
 - **HIP (Radeon 880M), antes y ahora:** convolución por canales 3,8 y 0,46 ms; con grupos, 42 y 5,2; GroupNorm 4,9 y 0,33; LSTM de pyannote, 509 y 27.
 
@@ -157,7 +157,7 @@ Milisegundos en la RTX 5060 Ti: mediana de 3 rondas alternadas del percentil 10 
 
 `examples/bench -- --fft` y `scripts/bench_fft.py`, en `f32` y milisegundos. Mínimo de 7 repeticiones en 3 rondas alternadas (2 en CUDA). La CPU va con **un solo hilo** en los dos, sobre el mismo núcleo, porque la máquina tenía entre 7 y 19 de carga.
 
-| | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA |
+| | forja-rs CPU | PyTorch CPU | forja-rs CUDA | PyTorch CUDA |
 |---|---|---|---|---|
 | 3000 complejas de 400 | 6,2 | **2,6** | 0,12 | **0,04** |
 | 3000 reales de 400 | 2,5 | **1,1** | 0,07 | **0,03** |
@@ -176,9 +176,9 @@ Milisegundos en la RTX 5060 Ti: mediana de 3 rondas alternadas del percentil 10 
 
 ### Álgebra lineal
 
-`examples/bench -- --linalg` y `scripts/bench_linalg.py`, en `f32` y milisegundos. En CPU, un hilo y el mínimo de 2 o 3 rondas alternadas. Las columnas de CUDA son otra medida, de una ronda: forja factoriza en la CPU, con 20 hilos y contando el viaje de ida y vuelta.
+`examples/bench -- --linalg` y `scripts/bench_linalg.py`, en `f32` y milisegundos. En CPU, un hilo y el mínimo de 2 o 3 rondas alternadas. Las columnas de CUDA son otra medida, de una ronda: forja-rs factoriza en la CPU, con 20 hilos y contando el viaje de ida y vuelta.
 
-| | forja CPU | PyTorch CPU | tensor de forja en CUDA | PyTorch CUDA |
+| | forja-rs CPU | PyTorch CPU | tensor de forja-rs en CUDA | PyTorch CUDA |
 |---|---|---|---|---|
 | LU de 10000 de 4x4 | 3,4 | 3,9 | 0,90 | **0,06** |
 | `solve`, 10000 de 4x4 | 3,2 | **1,0** | 1,1 | **0,07** |
@@ -193,15 +193,15 @@ Milisegundos en la RTX 5060 Ti: mediana de 3 rondas alternadas del percentil 10 
 | LU de 4096x4096 | **1002** | 1435 | 605 | **15** |
 | Cholesky de 4096x4096 | **295** | 796 | 290 | **4,5** |
 
-- **¿Un kernel de GPU?** Con matrices grandes sí compensaría: a 4096, PyTorch en CUDA es de 40 a 65 veces más rápido. Con lotes de matrices pequeñas también gana, pero son milisegundos. Hoy ningún producto de forja factoriza matrices, así que se queda en la CPU ([PENDIENTE.md](PENDIENTE.md)).
+- **¿Un kernel de GPU?** Con matrices grandes sí compensaría: a 4096, PyTorch en CUDA es de 40 a 65 veces más rápido. Con lotes de matrices pequeñas también gana, pero son milisegundos. Hoy ningún producto de forja-rs factoriza matrices, así que se queda en la CPU ([PENDIENTE.md](PENDIENTE.md)).
 - **SVD:** es el punto débil. Usa rotaciones de Jacobi, precisas y sencillas pero lentas con una matriz grande: 41-43 veces más que LAPACK con un hilo.
-- **Ruido:** la columna de forja en CUDA depende de la CPU, que otros procesos cargaban (entre 10 y 20). Las filas de lotes pequeños son de una versión anterior del código, medida con menos carga; repetidas al final salieron entre 1,5 y 7 veces más lentas.
+- **Ruido:** la columna de forja-rs en CUDA depende de la CPU, que otros procesos cargaban (entre 10 y 20). Las filas de lotes pequeños son de una versión anterior del código, medida con menos carga; repetidas al final salieron entre 1,5 y 7 veces más lentas.
 
 ### Visión contra OpenCV
 
 `forja-vision` (`--example vision_bench`) y `scripts/bench_vision.py`: imagen `f32` de 1080x1920 con 3 canales, en milisegundos. En CPU, un hilo y el mínimo de 3 rondas alternadas; la columna de CUDA es una ronda. OpenCV 5.1.0; la NMS es de torchvision.
 
-| | forja CPU | OpenCV | forja CUDA |
+| | forja-rs CPU | OpenCV | forja-rs CUDA |
 |---|---|---|---|
 | Dilatar con un rectángulo de 3 | 11 | **3,3** | 2,3 |
 | Dilatar con una elipse de 15 | 52 | **33** | 14 |
@@ -222,7 +222,7 @@ Milisegundos en la RTX 5060 Ti: mediana de 3 rondas alternadas del percentil 10 
 
 Desde los logits y con su gradiente. Milisegundos, mediana de 3 rondas alternadas con carga de 7 a 8 (`examples/bench -- --losses` y `scripts/bench_ops.py --losses`). RNN-T en PyTorch es el de torchaudio.
 
-| Pérdida | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA | forja Vulkan |
+| Pérdida | forja-rs CPU | PyTorch CPU | forja-rs CUDA | PyTorch CUDA | forja-rs Vulkan |
 |---|---|---|---|---|---|
 | CTC, 500 pasos, lote 16, 32 clases, 100 etiquetas | **11** | 16 | 11 | **0,65** | 13 |
 | CTC, 1500 pasos, lote 1, 32 clases, 200 etiquetas | **10** | 33 | 13 | **1,3** | 12 |
@@ -234,9 +234,9 @@ La GPU elige las probabilidades que importan y la recurrencia se hace en la CPU,
 
 ### Índices, orden y muestreo en CUDA
 
-Antes pasaban por la CPU; ahora se quedan en la GPU. Milisegundos en la RTX 5060 Ti, mediana de 3 rondas alternadas (forja antes, forja y PyTorch 2.16), con otros procesos cargando la CPU.
+Antes pasaban por la CPU; ahora se quedan en la GPU. Milisegundos en la RTX 5060 Ti, mediana de 3 rondas alternadas (forja-rs antes, forja-rs y PyTorch 2.16), con otros procesos cargando la CPU.
 
-| Operación | forja antes | forja | PyTorch |
+| Operación | forja-rs antes | forja-rs | PyTorch |
 |---|---|---|---|
 | `topk` 40 de 151936 | 95 | 0,31 | **0,11** |
 | `topk` 300 de 27300 | 15 | 0,23 (sin repetir) | **0,11** |
@@ -253,14 +253,14 @@ Antes pasaban por la CPU; ahora se quedan en la GPU. Milisegundos en la RTX 5060
 | la misma con gradientes | 3,2 | 1,4 | **0,62** |
 | `max_unpool` 8x64x32x32 a 64x64 | 7,3 | 1,7 | **0,05** |
 
-- **PyTorch gana en todas menos una.** Desde 256 elementos por línea forja ordena bloques de 1024 en memoria local y luego los mezcla, una pasada por cada potencia de dos: 1 millón baja de 3,3 a 1,2 ms. PyTorch usa un radix sort cuyos grupos se esperan unos a otros, algo que OpenCL y HIP no garantizan. `topk` ordena la línea entera. `take_along_axis` y `scatter` calculan las posiciones con unas nueve operaciones encadenadas, un caso para la fusión de operaciones (`t_90eb5d8d`). Para combinar filas repetidas ordena primero los índices, y así el resultado no depende del reparto entre hilos.
-- **Con muy pocos índices, forja es ahora más lenta que antes** (fila de 64x10): calcular las posiciones en la GPU son varias pasadas.
+- **PyTorch gana en todas menos una.** Desde 256 elementos por línea forja-rs ordena bloques de 1024 en memoria local y luego los mezcla, una pasada por cada potencia de dos: 1 millón baja de 3,3 a 1,2 ms. PyTorch usa un radix sort cuyos grupos se esperan unos a otros, algo que OpenCL y HIP no garantizan. `topk` ordena la línea entera. `take_along_axis` y `scatter` calculan las posiciones con unas nueve operaciones encadenadas, un caso para la fusión de operaciones (`t_90eb5d8d`). Para combinar filas repetidas ordena primero los índices, y así el resultado no depende del reparto entre hilos.
+- **Con muy pocos índices, forja-rs es ahora más lenta que antes** (fila de 64x10): calcular las posiciones en la GPU son varias pasadas.
 
 ### Operaciones de la fase 2 en modelos de voz
 
-Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scripts/bench_ops.py`). Milisegundos, mínimo de 7 repeticiones tras 2 de calentamiento. En CPU se tomó el mínimo de 5 rondas alternadas (2 para wav2vec2 tras descartar una variante); en CUDA, una ronda. El LSTM de forja se volvió a medir sin gradientes (3 rondas en CPU, 1 en CUDA); se omite su dato anterior porque registraba el grafo. Con carga de 26 a 41 en 10 núcleos, los tiempos de CPU son orientativos: las diferencias pequeñas no demuestran una mejora.
+Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scripts/bench_ops.py`). Milisegundos, mínimo de 7 repeticiones tras 2 de calentamiento. En CPU se tomó el mínimo de 5 rondas alternadas (2 para wav2vec2 tras descartar una variante); en CUDA, una ronda. El LSTM de forja-rs se volvió a medir sin gradientes (3 rondas en CPU, 1 en CUDA); se omite su dato anterior porque registraba el grafo. Con carga de 26 a 41 en 10 núcleos, los tiempos de CPU son orientativos: las diferencias pequeñas no demuestran una mejora.
 
-| Operación | forja CPU antes | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA |
+| Operación | forja-rs CPU antes | forja-rs CPU | PyTorch CPU | forja-rs CUDA | PyTorch CUDA |
 |---|---|---|---|---|---|
 | conv1d por canales 1024x1000, k 9 (Conformer) | 7,5 | **0,94** | 0,64 | 0,06 | 0,06 |
 | la misma con los dos gradientes | 23 | **1,9** | 2,8 | **0,23** | 0,35 |
@@ -279,7 +279,7 @@ Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scrip
 - **LSTM:** sin gradientes, `Backend::lstm` ejecuta la capa entera con sus dos direcciones: de 337 a 8,1 ms, a la par de cuDNN. Hasta 80 unidades, un solo grupo recorre toda la secuencia; por encima, un lanzamiento por paso reparte el producto por la GPU. Con mirillas usa `lstm_cell`; con gradientes, otras activaciones o recorte se sigue componiendo, y es mucho más lento.
 - **Columnas de CUDA:** medianas de 5 rondas alternadas, con carga de 16 a 46 y la GPU libre al empezar cada una.
 
-### Entre dispositivos, con forja
+### Entre dispositivos, con forja-rs
 
 | | CPU | CUDA | OpenCL | Vulkan (RTX) | HIP (Radeon) | Vulkan (Radeon) | NPU AMD |
 |---|---|---|---|---|---|---|---|
@@ -333,19 +333,19 @@ Entre el 10 y el 17 % de los navegadores no tiene WebGPU, y la mayoría sí tien
 
 Mediana de 20 ejecuciones con una imagen, en milisegundos; mejor de dos rondas alternadas, con la máquina cargada (carga media de 22 a 40), así que son aproximados. `forja → OpenVINO` es `forja::graph` compilando el modelo entero con el plugin de CPU de OpenVINO 2026 en `f32`.
 
-| Modelo | forja CPU | forja → OpenVINO | onnxruntime CPU | OpenVINO directo |
+| Modelo | forja-rs CPU | forja-rs → OpenVINO | onnxruntime CPU | OpenVINO directo |
 |---|---|---|---|---|
 | mnist-12 | 0,09 | 0,06 | **0,05** | 0,09 |
 | squeezenet1.1 | 14,5 | 2,2 | 5,1 | **1,6** |
 | resnet18-v1 | 28 | 9,5 | 14 | **9,0** |
 | mobilenetv2-12 | 43 | 2,0 | 3,9 | **1,9** |
 
-- **Pasar el grafo entero a OpenVINO no cuesta casi nada:** forja queda a menos de un 40 % de OpenVINO directo, y por delante de onnxruntime.
-- **El intérprete de forja en CPU pierde** de 2 a 11 veces frente a onnxruntime. Va nodo a nodo y no fusiona activaciones con la convolución.
+- **Pasar el grafo entero a OpenVINO no cuesta casi nada:** forja-rs queda a menos de un 40 % de OpenVINO directo, y por delante de onnxruntime.
+- **El intérprete de forja-rs en CPU pierde** de 2 a 11 veces frente a onnxruntime. Va nodo a nodo y no fusiona activaciones con la convolución.
 
 Otros modelos del model zoo, en tiempo de CPU del proceso con un hilo (en milisegundos), que la carga de la máquina altera menos que el tiempo real: entre 45 y 85 durante la medida. Dos rondas; con diferencias de hasta un 50 % entre ellas, son aproximados.
 
-| Modelo | forja | onnxruntime | Veces |
+| Modelo | forja-rs | onnxruntime | Veces |
 |---|---|---|---|
 | BERT-SQuAD (256 tokens) | 1217-1781 | 923-933 | 1,3-1,9 |
 | super-resolution | 187-226 | 156-177 | 1,2-1,3 |
@@ -357,14 +357,14 @@ Otros modelos del model zoo, en tiempo de CPU del proceso con un hilo (en milise
 | MaskRCNN (una ronda) | 7274 | 3958 | 1,8 |
 | mobilenetv2 en 8 bits (`QuantizeLinear`) | 256-287 | **9** | **28-32** |
 
-- **Los modelos ya cuantizados son el punto débil:** onnxruntime los calcula en enteros de 8 bits; forja pasa cada tensor a `f32`, multiplica y vuelve a cuantizar.
+- **Los modelos ya cuantizados son el punto débil:** onnxruntime los calcula en enteros de 8 bits; forja-rs pasa cada tensor a `f32`, multiplica y vuelve a cuantizar.
 - **El intérprete no es el freno:** 0,43 µs por nodo, operación incluida (5000 nodos de un elemento). En BERT son 0,3 ms.
 
 ### Pesos cuantizados, contra ggml
 
 Una capa de 4096x4096 con 1, 16 y 256 filas de activaciones, en milisegundos. CPU: ggml con 10 hilos (llama.cpp b13548), en la misma sesión; peor de dos rondas.
 
-| Pesos | MiB | forja CPU | ggml CPU | forja CUDA |
+| Pesos | MiB | forja-rs CPU | ggml CPU | forja-rs CUDA |
 |---|---|---|---|---|
 | `f32` | 64 | 1,10 / 3,2 / 12,9 | **0,73 / 0,93 / 9,4** | 0,29 / 0,29 / 0,70 |
 | `f16` | 32 | 0,39 / 1,1 / 11,1 | **0,26 / 0,57 / 9,2** | 0,06 / 0,36 / 0,94 |
@@ -375,9 +375,9 @@ Una capa de 4096x4096 con 1, 16 y 256 filas de activaciones, en milisegundos. CP
 | `Q5_K` | 11 | **0,13 / 0,45 / 3,6** | 0,25 / 0,70 / 4,1 | 0,07 / 0,48 / 0,87 |
 | `Q6_K` | 13 | **0,14 / 0,48 / 4,0** | 0,32 / 0,90 / 4,5 | 0,07 / 0,48 / 0,88 |
 
-Los formatos de 2 y 3 bits, los de tabla y los ternarios se midieron con otros procesos cargando la máquina (carga 18-36): forja y ggml alternados por formato, mejor de tres rondas. Valen para comparar dentro de la fila, no con las filas de arriba.
+Los formatos de 2 y 3 bits, los de tabla y los ternarios se midieron con otros procesos cargando la máquina (carga 18-36): forja-rs y ggml alternados por formato, mejor de tres rondas. Valen para comparar dentro de la fila, no con las filas de arriba.
 
-| Pesos | MiB | forja CPU | ggml CPU | forja CUDA |
+| Pesos | MiB | forja-rs CPU | ggml CPU | forja-rs CUDA |
 |---|---|---|---|---|
 | `Q2_K` | 5,3 | **0,10 / 0,69 / 6,8** | 0,17 / 1,10 / 7,0 | 0,07 / 0,47 / 0,86 |
 | `Q3_K` | 6,9 | 0,28 / **0,87** / 7,2 | **0,20** / 1,25 / **6,4** | 0,08 / 0,48 / 0,87 |
@@ -387,9 +387,9 @@ Los formatos de 2 y 3 bits, los de tabla y los ternarios se midieron con otros p
 | `TQ1_0` | 3,4 | 0,15 / **0,67 / 5,5** | **0,11** / 1,45 / 23,9 | 0,07 / 0,46 / 0,85 |
 | `TQ2_0` | 4,1 | 0,08 / 0,58 / **5,7** | **0,06 / 0,55** / 11,2 | 0,06 / 0,46 / 0,85 |
 
-Los formatos de rejilla, con una matriz de importancia de unos: forja y ggml alternados, mejor de tres rondas, con carga 5-20. La última columna es lo que tarda en cuantizar la capa con 20 hilos.
+Los formatos de rejilla, con una matriz de importancia de unos: forja-rs y ggml alternados, mejor de tres rondas, con carga 5-20. La última columna es lo que tarda en cuantizar la capa con 20 hilos.
 
-| Pesos | MiB | forja CPU | ggml CPU | forja CUDA | Cuantizar, forja / ggml (s) |
+| Pesos | MiB | forja-rs CPU | ggml CPU | forja-rs CUDA | Cuantizar, forja-rs / ggml (s) |
 |---|---|---|---|---|---|
 | `IQ1_S` | 3,1 | 0,28 / **0,72 / 4,4** | **0,24** / 1,09 / 5,9 | 0,06 / 0,46 / 0,85 | **0,25** / 0,32 |
 | `IQ1_M` | 3,5 | 0,34 / **0,90** / 6,4 | **0,22** / 1,17 / 6,4 | 0,07 / 0,46 / 0,85 | **0,31** / 0,36 |
@@ -399,8 +399,8 @@ Los formatos de rejilla, con una matriz de importancia de unos: forja y ggml alt
 | `IQ3_XXS` | 6,1 | 0,27 / **0,72 / 4,2** | 0,26 / 0,94 / 5,4 | 0,07 / 0,47 / 0,86 | **0,45** / 0,95 |
 | `IQ3_S` | 6,9 | **0,27 / 0,71 / 4,2** | 0,30 / 0,88 / 5,4 | 0,07 / 0,47 / 0,86 | **0,32** / 0,64 |
 
-- **forja gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. De los nuevos, en todos desde 16 filas salvo `Q3_K` con 256 y `TQ2_0` con 16, y con una fila en `Q2_K` e `IQ4_XS`. ggml gana con una fila en `Q3_K`, los de tabla y los ternarios. En los de rejilla ggml gana con una fila (hasta 1,5 veces, en `IQ1_M`) salvo en los tres últimos, donde forja empata o gana, y con más filas forja gana o empata. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
-- **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0; la única excepción es [un error de ggml en `IQ3_S`](BACKENDS.md#formatos-de-rejilla) que forja no copia. En CPU, los productos también redondean las activaciones a 8 bits, con la escala de los bloques de 32 en `f16` como ggml: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml), y el resultado coincide con el de ggml hasta 1e-6 en todos los formatos (antes de redondear esa escala a `f16`, hasta 1,5e-3 en los de bloques de 32). En GPU no se redondean.
+- **forja-rs gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. De los nuevos, en todos desde 16 filas salvo `Q3_K` con 256 y `TQ2_0` con 16, y con una fila en `Q2_K` e `IQ4_XS`. ggml gana con una fila en `Q3_K`, los de tabla y los ternarios. En los de rejilla ggml gana con una fila (hasta 1,5 veces, en `IQ1_M`) salvo en los tres últimos, donde forja-rs empata o gana, y con más filas forja-rs gana o empata. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
+- **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0; la única excepción es [un error de ggml en `IQ3_S`](BACKENDS.md#formatos-de-rejilla) que forja-rs no copia. En CPU, los productos también redondean las activaciones a 8 bits, con la escala de los bloques de 32 en `f16` como ggml: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml), y el resultado coincide con el de ggml hasta 1e-6 en todos los formatos (antes de redondear esa escala a `f16`, hasta 1,5e-3 en los de bloques de 32). En GPU no se redondean.
 - **CUDA** no se ha comparado con ggml. Desde 9 filas cuantizadas (17 en `f16` y `bf16`) pasa los pesos a `f32` en una copia temporal de hasta 256 MiB.
 
 ### Pesos en bloques de fuera de GGUF
@@ -409,7 +409,7 @@ La misma capa de 4096x4096, por 1, 4, 16 y 256 filas de activaciones, en miliseg
 
 En CUDA (RTX 5060 Ti), mejor de dos rondas alternadas:
 
-| Pesos | MiB | forja | Referencia |
+| Pesos | MiB | forja-rs | Referencia |
 |---|---|---|---|
 | `f32` | 64 | 0,30 / 0,30 / **0,30 / 0,70** | **0,18 / 0,20** / 0,35 / 0,94 |
 | `NF4` | 9,0 | **0,05 / 0,15 / 0,46 / 1,01** | 0,10 / 0,22 / 0,63 / 1,17 |
@@ -424,7 +424,7 @@ En CUDA (RTX 5060 Ti), mejor de dos rondas alternadas:
 
 En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empezar cada una:
 
-| Pesos | forja, 10 hilos | Referencia, 10 hilos | forja, 1 hilo | Referencia, 1 hilo |
+| Pesos | forja-rs, 10 hilos | Referencia, 10 hilos | forja-rs, 1 hilo | Referencia, 1 hilo |
 |---|---|---|---|---|
 | `f32` | **1,44** / 2,36 / **3,42** / 19,1 | 1,93 / **2,26** / 4,29 / **18,0** | **1,42** / 8,21 / 12,6 / **85,0** | 2,07 / **4,96** / **8,78** / 97,8 |
 | `NF4` | **0,30** / **0,59** / **1,23** / **12,6** | 6,21 / 7,02 / 8,35 / 25,9 | **2,22** / **5,69** / **11,0** / **87,8** | 7,00 / 9,92 / 14,2 / 107 |
@@ -445,14 +445,14 @@ En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empeza
 
 `autocast` en CUDA (RTX 5060 Ti), contra diffusers 0.43.0 con PyTorch 2.16.0, una imagen, en segundos. Tres rondas alternadas con la máquina a carga 28-40; mediana de la última pasada.
 
-| | forja `f32` | forja `f16` | PyTorch `f32` | PyTorch `f16` |
+| | forja-rs `f32` | forja-rs `f16` | PyTorch `f32` | PyTorch `f16` |
 |---|---:|---:|---:|---:|
 | SD Turbo, 512x512, 1 paso | 0,46 | 0,28 | **0,28** | **0,17** |
 | DiT-XL/2, 256x256, 10 pasos | 0,68 | 0,32 | **0,54** | 0,50 (0,175 sin carga) |
 
-- **PyTorch gana.** En DiT con `f16` parece perder solo porque la CPU ocupada le frena al lanzar los núcleos: con la máquina a carga 4 tardó 0,175 s, y SD Turbo 0,13. forja no se ha medido sin carga con esta versión.
+- **PyTorch gana.** En DiT con `f16` parece perder solo porque la CPU ocupada le frena al lanzar los núcleos: con la máquina a carga 4 tardó 0,175 s, y SD Turbo 0,13. forja-rs no se ha medido sin carga con esta versión.
 - **Lo que queda en SD** está sobre todo en el VAE (0,20 contra 0,09 s): sumas, normalizaciones y ventanas, que siguen en `f32` o pasan por memoria.
-- **Precisión:** en `f16` y `bf16` forja queda más cerca de la imagen de referencia que PyTorch en el mismo tipo ([tabla](../../imagine-rs/README.md#dispositivo-tipo-y-cuantización)), porque solo redondea los operandos de los productos.
+- **Precisión:** en `f16` y `bf16` forja-rs queda más cerca de la imagen de referencia que PyTorch en el mismo tipo ([tabla](../../imagine-rs/README.md#dispositivo-tipo-y-cuantización)), porque solo redondea los operandos de los productos.
 - **LLM:** en inferllm-rs, `--dtype f16` lee un prompt de 512 tokens de 1,6 a 2,6 veces más rápido (Qwen3-0.6B `f32`: de 8.000 a 20.700 tokens/s; Qwen3-4B `Q4_K_M`: de 1.050 a 2.140). Al generar solo gana con pesos sin cuantizar.
 
 ## Productos por dispositivo, cuantización y formato
@@ -494,7 +494,7 @@ En CPU. inferllm-rs se compara con sus pesos `f32`, en las 5 opciones más proba
 |---|---|---|---|---|
 | inferllm-rs | ❌ (4) | ✅ | ❌ (4) | ❌ (4) |
 | imagine-rs | ✅ | — | ✅ DiT original | — |
-| forja, `io::Weights` (`tests/weights.rs`) | ✅ | ✅ | ✅ | ✅ |
+| forja-rs, `io::Weights` (`tests/weights.rs`) | ✅ | ✅ | ✅ | ✅ |
 
 (4) La configuración y el tokenizador solo se leen de GGUF.
 

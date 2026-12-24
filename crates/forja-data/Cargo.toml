@@ -2,7 +2,7 @@
 name = "forja-data"
 version = "0.1.0"
 edition = "2024"
-description = "Datasets and data loading for forja: batches, reproducible shuffling, transforms and ready-made datasets"
+description = "Datasets and data loading for forja-rs: batches, reproducible shuffling, transforms and ready-made datasets"
 
 [features]
 default = []
@@ -25,7 +25,7 @@ datasets = ["network", "audio"]
 full = ["vision", "audio", "text", "sqlite", "network", "parquet", "huggingface", "datasets"]
 
 [dependencies]
-forja = { path = "../..", default-features = false }
+forja = { package = "forja-rs", path = "../..", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 csv = "1.4"
@@ -40,7 +40,7 @@ parquet = { version = "60", default-features = false, features = ["snap", "flate
 
 [dev-dependencies]
 # Every backend, so that the tests run on each device.
-forja = { path = "../.." }
+forja = { package = "forja-rs", path = "../.." }
 
 [[test]]
 name = "sources"

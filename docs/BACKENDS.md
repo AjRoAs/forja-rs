@@ -55,7 +55,7 @@ Si falta una GPU en Vulkan, mira si `VK_ICD_FILENAMES` limita los drivers.
 
 ## Navegador
 
-forja compila a WebAssembly y usa WebGPU con los mismos kernels WGSL que Vulkan. Sin WebGPU usa [WebGL 2](#webgl-2-sin-webgpu), y sin ninguno de los dos, la CPU en WebAssembly. `Device::open_async("best")` elige en ese orden.
+forja-rs compila a WebAssembly y usa WebGPU con los mismos kernels WGSL que Vulkan. Sin WebGPU usa [WebGL 2](#webgl-2-sin-webgpu), y sin ninguno de los dos, la CPU en WebAssembly. `Device::open_async("best")` elige en ese orden.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -125,7 +125,7 @@ FORJA_TEST_DEVICES=webgl cargo test --release --target wasm32-unknown-unknown \
 
 ### Modelos enteros en la NPU
 
-`forja::graph` lee un modelo ONNX, fija la forma de las entradas, calcula en la CPU todo lo que solo depende de constantes, simplifica el grafo y lo ejecuta. En QNN y OpenVINO, que compilan grafos, cada tramo de nodos que el runtime admite se compila en **un solo programa**: los valores intermedios no vuelven a la CPU entre operaciones. Lo que no admite se ejecuta con las operaciones de forja.
+`forja::graph` lee un modelo ONNX, fija la forma de las entradas, calcula en la CPU todo lo que solo depende de constantes, simplifica el grafo y lo ejecuta. En QNN y OpenVINO, que compilan grafos, cada tramo de nodos que el runtime admite se compila en **un solo programa**: los valores intermedios no vuelven a la CPU entre operaciones. Lo que no admite se ejecuta con las operaciones de forja-rs.
 
 ```rust
 let g = Graph::load_onnx("model.onnx")?.specialize(&[&[1, 3, 224, 224]])?.optimized();
@@ -141,15 +141,15 @@ let y = s.run(&[x])?;
 | mobilenetv2-12 | 105 (100) | 1 programa | 1 programa | 1,3e-5 |
 
 - **Operaciones que se compilan:** `Conv` (también por grupos y en profundidad), `Gemm`, `MatMul`, `MaxPool`, `AveragePool`, `GlobalAveragePool`, `ReduceMean`, `Relu`, `Clip`, `Sigmoid`, `Tanh`, `HardSwish`, `Gelu`, `Exp`, `Log`, `Sqrt`, `Abs`, `Neg`, las aritméticas con broadcasting, `Max`, `Min`, `Concat`, `Reshape` y parientes, `Transpose`, `Softmax` en el último eje y `LayerNormalization`. OpenVINO además `Erf` y convoluciones y pooling 1D y 3D, sin probar.
-- **En CPU y GPU** el grafo va nodo a nodo con las operaciones de forja. Los 4 modelos coinciden con la referencia (error ≤ 3e-5) en `cpu`, `gpu:0` (Vulkan), `cuda:0` y en el resto de dispositivos de `tests/graph.rs`.
+- **En CPU y GPU** el grafo va nodo a nodo con las operaciones de forja-rs. Los 4 modelos coinciden con la referencia (error ≤ 3e-5) en `cpu`, `gpu:0` (Vulkan), `cuda:0` y en el resto de dispositivos de `tests/graph.rs`.
 - **QNN trabaja en NHWC.** Cada imagen se guarda en la disposición en que se produce y se traspone solo donde un consumidor necesita la otra.
-- **El emulador de QNN** rellena con ceros los bordes de `MaxPool`: forja añade el relleno aparte con el menor `f32`. Tampoco tiene `Gelu` ni `Erf` en coma flotante: forja los compone (`erf` con el polinomio 7.1.26 de Abramowitz y Stegun, error < 1,5e-7). Y rechaza al finalizar algunos grafos que admite por partes (un producto de dos activaciones que salen de `Exp` o `Sqrt`); entonces forja parte el tramo en mitades hasta que compilan. `FORJA_GRAPH_LOG=1` muestra los rechazos.
-- **OpenVINO en CPU** calcula en `bf16` si el procesador lo tiene (Zen 5 sí): error de 0,2 en resnet18. forja le pide `f32`. En NPU y GPU usa su precisión por defecto.
+- **El emulador de QNN** rellena con ceros los bordes de `MaxPool`: forja-rs añade el relleno aparte con el menor `f32`. Tampoco tiene `Gelu` ni `Erf` en coma flotante: forja-rs los compone (`erf` con el polinomio 7.1.26 de Abramowitz y Stegun, error < 1,5e-7). Y rechaza al finalizar algunos grafos que admite por partes (un producto de dos activaciones que salen de `Exp` o `Sqrt`); entonces forja-rs parte el tramo en mitades hasta que compilan. `FORJA_GRAPH_LOG=1` muestra los rechazos.
+- **OpenVINO en CPU** calcula en `bf16` si el procesador lo tiene (Zen 5 sí): error de 0,2 en resnet18. forja-rs le pide `f32`. En NPU y GPU usa su precisión por defecto.
 - **Sin probar en hardware:** QNN solo en el emulador x86 (calcula en `f32`; el chip, en `fp16`) y OpenVINO solo con su plugin de CPU. La NPU de AMD sigue haciendo solo productos: para grafos enteros hacen falta programas del AI Engine para cada operación.
 
 ### Modelos ONNX en CPU y GPU
 
-El importador (`src/graph/onnx.rs`) lee todos los operadores que importa `burn-onnx` y algunos más. Cada operador está en `src/graph/ops/`, compuesto con las operaciones de forja, y los que ejecutan subgrafos o secuencias en `src/graph/control.rs`.
+El importador (`src/graph/onnx.rs`) lee todos los operadores que importa `burn-onnx` y algunos más. Cada operador está en `src/graph/ops/`, compuesto con las operaciones de forja-rs, y los que ejecutan subgrafos o secuencias en `src/graph/control.rs`.
 
 - **Subgrafos:** `If`, `Loop`, `Scan` y `SequenceMap` leen valores de fuera como entradas del nodo. Un `If` con condición constante se sustituye por su rama. Lo que depende de los datos (el número de cajas de un detector) no tiene forma fija y se resuelve al ejecutar.
 - **Enteros:** los que se conocen en el host se calculan ahí, exactos en 64 bits: formas, índices y contadores no esperan a la GPU. En el dispositivo van en `i32`.
@@ -188,7 +188,7 @@ let s = Session::new(&g, &Device::open("coral:0")?)?; // o "tflite", sin el chip
 **Cómo llega un modelo al chip**
 
 1. `Graph::calibrate` ejecuta el modelo en `f32` con las muestras y anota el rango de cada valor.
-2. forja escribe el modelo en 8 bits como archivo de TensorFlow Lite (`src/graph/tflite.rs`, sin dependencias).
+2. forja-rs escribe el modelo en 8 bits como archivo de TensorFlow Lite (`src/graph/tflite.rs`, sin dependencias).
 3. `edgetpu_compiler` lo traduce. Es de Google, cerrado, y solo existe para Linux x86-64.
 4. TensorFlow Lite lo ejecuta, con `libedgetpu` para hablar con el chip por USB o PCIe.
 
@@ -241,7 +241,7 @@ Es el error máximo respecto a la referencia en `f32`, relativo a su mayor valor
 - **`libedgetpu` y no USB directo.** Ya hay drivers en Rust puro ([coral-usb](https://docs.rs/crate/coral-usb/latest), [cay](https://github.com/rayanht/cay)), pero son solo para USB y dicen estar probados en hardware que aquí no tenemos. `libedgetpu` cubre también PCIe y M.2. Si hiciera falta quitar las librerías de Google, el cambio se limita a `coral::Model`.
 - **El compilador de Google y no uno propio.** [tinycoral](https://github.com/frederikrogalski/tinycoral) ha descifrado las instrucciones del chip y genera productos y convoluciones; seguir ese camino es un proyecto aparte.
 
-**Hailo y otros:** forja reconoce un Hailo en el bus PCIe y lo lista, sin poder usarlo. Su runtime (HailoRT) es libre, con API en C y encajaría en `graph::Engine` igual que el Coral. El problema es el compilador: cerrado, solo x86-64 y con registro en su web, así que no se puede automatizar ni probar aquí.
+**Hailo y otros:** forja-rs reconoce un Hailo en el bus PCIe y lo lista, sin poder usarlo. Su runtime (HailoRT) es libre, con API en C y encajaría en `graph::Engine` igual que el Coral. El problema es el compilador: cerrado, solo x86-64 y con registro en su web, así que no se puede automatizar ni probar aquí.
 
 ### AMD XDNA 2
 
@@ -253,7 +253,7 @@ Es el error máximo respecto a la referencia en `f32`, relativo a su mayor valor
 
 ## Kernels propios
 
-Un producto añade su kernel sin tocar forja: `forja::custom::Kernel` lleva el mismo cálculo en las formas que tenga, y `Tensor::launch` usa la del dispositivo o devuelve `None` para que el producto componga la operación con las de forja. `CustomOp` le añade el gradiente, `Tensor::custom` la mete en el grafo y `custom::register` la deja disponible por nombre. El ejemplo completo está en `examples/custom_kernel`.
+Un producto añade su kernel sin tocar forja-rs: `forja::custom::Kernel` lleva el mismo cálculo en las formas que tenga, y `Tensor::launch` usa la del dispositivo o devuelve `None` para que el producto componga la operación con las de forja-rs. `CustomOp` le añade el gradiente, `Tensor::custom` la mete en el grafo y `custom::register` la deja disponible por nombre. El ejemplo completo está en `examples/custom_kernel`.
 
 | Forma | Dispositivos |
 |---|---|
@@ -313,7 +313,7 @@ Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva
 
 `autocast(DType::F16, || ...)` redondea a `f16` (o `bf16`) los operandos de productos, convoluciones y atención, y suma en `f32`. Las normalizaciones, sumas y softmax siguen en `f32`, así que el modelo no cambia.
 
-- **Por qué cuBLAS:** las unidades de matrices de las RTX (*tensor cores*) no se alcanzan desde PTX, solo con bibliotecas de NVIDIA. forja la busca al pedir el primer producto en media precisión: `FORJA_CUBLAS_LIB`, la ruta del sistema, `CUDA_PATH` o `/usr/local/cuda`. Probado con la versión 13.
+- **Por qué cuBLAS:** las unidades de matrices de las RTX (*tensor cores*) no se alcanzan desde PTX, solo con bibliotecas de NVIDIA. forja-rs la busca al pedir el primer producto en media precisión: `FORJA_CUBLAS_LIB`, la ruta del sistema, `CUDA_PATH` o `/usr/local/cuda`. Probado con la versión 13.
 - **Sin cuBLAS, o en otro dispositivo,** `autocast` no hace nada y se calcula en `f32`. `Device::half_products` lo dice, y `Setup::describe` lo escribe.
 - **`f16` o `bf16`:** la misma velocidad. `f16` es más preciso y se desborda por encima de 65504; `bf16` tiene el rango de `f32` y 8 bits de precisión.
 - **Convoluciones:** solo sin gradientes. Las ventanas se escriben en memoria por partes de 16 MiB, o de 8192 ventanas si ocupan más. Al entrenar siguen en `f32`; los productos de matrices sí usan media precisión, y sus gradientes también si `backward` se llama dentro de `autocast`.
@@ -403,7 +403,7 @@ PyTorch 2.16 en CPU satura E4M3FN y usa `0x7f` para NaN positivo en E5M2, mientr
 `IQ1_*`, `IQ2_*` e `IQ3_*` guardan, en vez de cada código, el número de una combinación de 8 (o 4) dentro de una tabla. Las seis tablas ocupan 9 KB empaquetadas por niveles, y todos los kernels comparten una copia: memoria global en CUDA y HIP, `__constant` en OpenCL y un buffer de almacenamiento en WebGPU. `ksigns_iq2xs` no se guarda, porque el octavo signo es la paridad de los otros siete.
 
 - **Matriz de importancia:** `Tensor::quantize(tipo, Some(&importancia))` recibe un valor por elemento de la última dimensión. Para una capa lineal es la media de los cuadrados de sus entradas. Como en ggml, `IQ1_S`, `IQ2_XXS` e `IQ2_XS` la exigen y sin ella fallan con un mensaje; los otros cuatro la usan si está.
-- **Una diferencia con ggml, a propósito:** si un bloque de `IQ3_S` tiene 32 ceros seguidos (un tramo entero) y después otros valores, ggml b13548 escribe el resto del bloque 32 posiciones antes de su sitio y esos pesos se pierden. forja los escribe donde tocan. Los archivos GGUF ya hechos se leen igual que en ggml. Sigue en llama.cpp `70138320c` (2026-12-23); está avisado en el issue [#32401](https://github.com/ggml-org/llama.cpp/issues/32401) y lo corrige el PR [#32676](https://github.com/ggml-org/llama.cpp/pull/32676), sin fusionar.
+- **Una diferencia con ggml, a propósito:** si un bloque de `IQ3_S` tiene 32 ceros seguidos (un tramo entero) y después otros valores, ggml b13548 escribe el resto del bloque 32 posiciones antes de su sitio y esos pesos se pierden. forja-rs los escribe donde tocan. Los archivos GGUF ya hechos se leen igual que en ggml. Sigue en llama.cpp `70138320c` (2026-12-23); está avisado en el issue [#32401](https://github.com/ggml-org/llama.cpp/issues/32401) y lo corrige el PR [#32676](https://github.com/ggml-org/llama.cpp/pull/32676), sin fusionar.
 
 ## Código de terceros
 
