@@ -1227,6 +1227,11 @@ impl Backend for Cpu {
     }
 
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
+        // Into memory that need not be 0 first.
+        if let Some(draw) = super::random::Draw::of(k) {
+            let input = inputs.first().map(|b| view::<u32>(b)).unwrap_or_default();
+            return Some(super::random::on_host(draw, input, params, out_words));
+        }
         let _span = host("custom");
         let f = k.cpu.as_ref()?;
         let inputs: Vec<&[u32]> = inputs.iter().map(|b| view::<u32>(b)).collect();

@@ -6,12 +6,8 @@ use super::*;
 use crate::backend::random::{self, Draw, Pick, Stream};
 
 /// Numbers of a seed with the parameters `p`, drawn on `device`. `input` is what [`Draw::Dropout`]
-/// takes. `None` if the device has neither its buffers in the host nor these kernels.
+/// takes. `None` if the device does not have these kernels.
 fn draw(what: Draw, p: &[u32], len: usize, input: Option<&Buf>, device: &Device) -> Option<Buf> {
-    if device.0.host(&device.0.upload(vec![0])).is_some() {
-        let input = input.and_then(|b| device.0.host(b)).unwrap_or_default();
-        return Some(random::on_host(what, input, p, len));
-    }
     let inputs: Vec<&Buf> = input.into_iter().collect();
     device.0.custom(what.kernel(), &inputs, p, len)
 }

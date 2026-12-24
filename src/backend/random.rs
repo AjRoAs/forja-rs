@@ -276,6 +276,10 @@ impl Draw {
             Draw::Dropout => "random_dropout",
         }
     }
+    /// Which one `k` is, if it is one of these and not another with its name.
+    pub fn of(k: &Kernel) -> Option<Draw> {
+        ALL.into_iter().find(|d| core::ptr::eq(d.kernel(), k))
+    }
     pub fn kernel(self) -> &'static Kernel {
         static KERNELS: OnceLock<Vec<Kernel>> = OnceLock::new();
         let make = |draw: Draw| Kernel {

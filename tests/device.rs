@@ -91,7 +91,9 @@ fn random_numbers_are_drawn_where_they_are_used() {
                 "{launches} of {name} on {id}\n{r}"
             );
         }
-        assert_eq!(r.kernels.len(), 5, "{id}\n{r}");
+        // `categorical` reads its result, to refuse wrong weights.
+        let others = r.kernels.iter().filter(|k| k.kernel != "download");
+        assert_eq!(others.count(), 5, "{id}\n{r}");
     }
 }
 
