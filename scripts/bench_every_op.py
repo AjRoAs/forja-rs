@@ -1,7 +1,10 @@
 """The operations of forja's `examples/ops.rs` in PyTorch: same names, shapes and method.
 
-Usage: python scripts/bench_every_op.py <cpu|cuda> [--tf32] [filter]...   Prints `name<TAB>milliseconds`, best of up to 15 runs.
-Products and convolutions run in real f32 unless `--tf32`; forja has no such mode.
+Usage: python scripts/bench_every_op.py <cpu|cuda> [--tf32] [--tuned] [--first] [--sizes] [filter]...
+Prints `name<TAB>milliseconds`, best of up to 15 runs. Products and convolutions run in real f32 unless `--tf32`; forja has
+no such mode. `--tuned` lets cuDNN or MIOpen try its algorithms and keep the fastest. `cuda` is also the name of ROCm.
+`--first` prints the time of the first call instead, and `--sizes` how many elements each result has.
+The families of `examples/ops/more.rs` are in `bench_every_op_more.py`.
 """
 import sys
 import time
@@ -14,6 +17,7 @@ dev, only = (args or ["cpu"])[0], args[1:]
 tf32 = "--tf32" in sys.argv
 torch.backends.cuda.matmul.allow_tf32 = tf32
 torch.backends.cudnn.allow_tf32 = tf32
+torch.backends.cudnn.benchmark = "--tuned" in sys.argv
 torch.manual_seed(0)
 r = lambda *s: torch.randn(*s, device=dev)
 
@@ -29,7 +33,11 @@ def run(name, f, grad=False):
 
     try:
         with torch.set_grad_enabled(grad):
-            once()
+            if "--sizes" in sys.argv:
+                return print(f"{name}\t{f().numel():.4f}", flush=True)
+            first = once()
+            if "--first" in sys.argv:
+                return print(f"{name}\t{first:.4f}", flush=True)
             once()
             begin, best = time.perf_counter(), 1e30
             for i in range(15):
@@ -37,7 +45,7 @@ def run(name, f, grad=False):
                 if i >= 2 and time.perf_counter() - begin > 1.5:
                     break
         print(f"{name}\t{best:.4f}", flush=True)
-    except RuntimeError as e:
+    except (RuntimeError, NotImplementedError, TypeError) as e:  # TypeError: float64 on some devices
         print(f"{name}\tnan", flush=True)
         print(name, str(e)[:200], file=sys.stderr)
 
@@ -249,3 +257,7 @@ for n in (64, 512, 1024, 2048, 4096):
         run(f"linalg qr {size}", lambda: torch.linalg.qr(a)[0])
     if n != 512:
         run(f"linalg svd {size}", lambda: torch.linalg.svd(a, full_matrices=False)[1])
+del x, w, logits, img, lstm, seq, audio, z
+import bench_every_op_more  # noqa: E402
+
+bench_every_op_more.main(dev, only, run, ids)

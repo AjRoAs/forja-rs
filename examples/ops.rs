@@ -1,17 +1,32 @@
 //! Times every operation by itself at the sizes of an ordinary network; `scripts/bench_every_op.py` is the
-//! same for PyTorch. Usage: FORJA_FUSION=off cargo run --release --example ops -- <device> [filter]
-//! Prints `name<TAB>milliseconds`, the best of up to 15 runs.
+//! same for PyTorch. Usage: FORJA_FUSION=off cargo run --release --example ops -- <device> [--first] [filter]...
+//! Prints `name<TAB>milliseconds`, the best of up to 15 runs, or with `--first` the first one, which also compiles.
+//! `--sizes` prints how many elements each result has instead, to compare with the other program.
 
 use forja::{ConvOptions, DType, Device, PoolOptions, Rng, ScatterReduce, Tensor, nn, no_grad};
 use std::time::Instant;
 
+#[path = "ops/more.rs"]
+mod more;
+
 struct Bench {
     filter: Vec<String>,
+    first: bool,
+    sizes: bool,
 }
 
 impl Bench {
     fn wants(&self, name: &str) -> bool {
         self.filter.is_empty() || self.filter.iter().any(|f| name.starts_with(f.as_str()))
+    }
+    /// Whether some row that starts with one of these may be wanted.
+    fn family(&self, names: &[&str]) -> bool {
+        self.filter.is_empty()
+            || (self.filter.iter()).any(|f| {
+                names
+                    .iter()
+                    .any(|n| f.starts_with(n) || n.starts_with(f.as_str()))
+            })
     }
     fn run(&self, name: &str, f: impl Fn() -> Tensor) {
         if !self.wants(name) {
@@ -27,7 +42,13 @@ impl Bench {
             start.elapsed().as_secs_f64() * 1e3
         };
         let work = || {
-            once();
+            if self.sizes {
+                return f().len() as f64;
+            }
+            let first = once();
+            if self.first {
+                return first;
+            }
             once();
             let (begin, mut best) = (Instant::now(), f64::MAX);
             for i in 0..15 {
@@ -46,11 +67,17 @@ impl Bench {
 }
 
 fn main() -> Result<(), forja::Error> {
-    let mut args = std::env::args().skip(1);
+    let (flags, args): (Vec<String>, Vec<String>) =
+        std::env::args().skip(1).partition(|a| a.starts_with("--"));
+    let mut args = args.into_iter();
     let d = Device::open(&args.next().unwrap_or("cpu".into()))?;
+    let flag = |name: &str| flags.iter().any(|f| f == name);
     let b = Bench {
         filter: args.collect(),
+        first: flag("--first"),
+        sizes: flag("--sizes"),
     };
+    eprintln!("{}", d.name());
     let rng = &mut Rng::new(0);
     let r = |shape: &[usize], rng: &mut Rng| Tensor::randn(shape, rng, &d);
     let ids = |n: usize, m: usize, shape: &[usize]| {
@@ -58,7 +85,13 @@ fn main() -> Result<(), forja::Error> {
     };
     let gradient = |x: &Tensor, y: Tensor| y.sum().backward().get(x).unwrap().clone();
 
+    // A family makes its tensors only when the filter wants one of its rows.
     no_grad(|| {
+        if !b.family(&[
+            "0", "elem", "act", "type", "reduce", "scan", "norm", "move", "index", "sort", "random",
+        ]) {
+            return;
+        }
         let one = r(&[1], rng);
         b.run("0 read back only", || one.clone());
 
@@ -161,6 +194,9 @@ fn main() -> Result<(), forja::Error> {
     });
 
     no_grad(|| {
+        if !b.family(&["matmul", "attention"]) {
+            return;
+        }
         for n in [1024, 2048, 4096] {
             let (p, q) = (r(&[n, n], rng), r(&[n, n], rng));
             b.run(&format!("matmul {n}"), || p.matmul(&q));
@@ -249,6 +285,9 @@ fn main() -> Result<(), forja::Error> {
         ),
     ];
     for (name, x, w, o) in &conv {
+        if !b.family(&["conv", &format!("grad {name}")]) {
+            continue;
+        }
         let (x, w) = (r(x, rng), r(w, rng));
         no_grad(|| {
             b.run(name, || x.conv(&w, o));
@@ -264,6 +303,18 @@ fn main() -> Result<(), forja::Error> {
         });
     }
     no_grad(|| {
+        if !b.family(&[
+            "conv2d transposed",
+            "pool",
+            "norm",
+            "resize",
+            "move",
+            "recurrent",
+            "fft",
+            "linalg",
+        ]) {
+            return;
+        }
         let (x, w) = (r(&[4, 256, 64, 64], rng), r(&[256, 128, 4, 4], rng));
         b.run("conv2d transposed 4x4 stride 2", || {
             x.conv_transpose(&w, &o().padding(&[1, 1]).stride(&[2, 2]))
@@ -322,31 +373,6 @@ fn main() -> Result<(), forja::Error> {
         b.run("linalg svd 512", || a.svd().1);
     });
 
-    let x = r(&[16, 1024, 1024], rng).requires_grad();
-    let w = r(&[1024, 1024], rng).requires_grad();
-    b.run("grad linear 1024", || {
-        let g = x.matmul(&w).sum().backward();
-        g.get(&w).unwrap().reshape(&[w.len()]).narrow(0, 0, 1)
-            + g.get(&x).unwrap().reshape(&[x.len()]).narrow(0, 0, 1)
-    });
-    b.run("grad gelu", || gradient(&x, x.gelu_erf()));
-    b.run("grad softmax", || gradient(&x, x.softmax(-1).square()));
-    let (s, t) = (r(&[1024], rng), r(&[1024], rng));
-    b.run("grad layer_norm", || {
-        gradient(&x, nn::layer_norm_scaled(&x, 1e-5, &s, Some(&t)).square())
-    });
-    let logits = r(&[2048, 32000], rng).requires_grad();
-    let y: Vec<u32> = (0..2048).map(|i| i * 7919 % 32000).collect();
-    b.run("grad cross_entropy 2048x32000", || {
-        logits
-            .cross_entropy(&y)
-            .backward()
-            .get(&logits)
-            .unwrap()
-            .clone()
-    });
-    let img = r(&[16, 64, 112, 112], rng).requires_grad();
-    b.run("grad max_pool 2x2", || gradient(&img, img.max_pool2d(2, 2)));
     no_grad(|| {
         for n in [64, 512, 1024, 2048, 4096] {
             let batch = if n == 64 { vec![256] } else { vec![] };
@@ -392,5 +418,34 @@ fn main() -> Result<(), forja::Error> {
             }
         }
     });
+    more::run(&b, &d);
+    if !b.family(&["grad"]) {
+        return Ok(());
+    }
+    let x = r(&[16, 1024, 1024], rng).requires_grad();
+    let w = r(&[1024, 1024], rng).requires_grad();
+    b.run("grad linear 1024", || {
+        let g = x.matmul(&w).sum().backward();
+        g.get(&w).unwrap().reshape(&[w.len()]).narrow(0, 0, 1)
+            + g.get(&x).unwrap().reshape(&[x.len()]).narrow(0, 0, 1)
+    });
+    b.run("grad gelu", || gradient(&x, x.gelu_erf()));
+    b.run("grad softmax", || gradient(&x, x.softmax(-1).square()));
+    let (s, t) = (r(&[1024], rng), r(&[1024], rng));
+    b.run("grad layer_norm", || {
+        gradient(&x, nn::layer_norm_scaled(&x, 1e-5, &s, Some(&t)).square())
+    });
+    let logits = r(&[2048, 32000], rng).requires_grad();
+    let y: Vec<u32> = (0..2048).map(|i| i * 7919 % 32000).collect();
+    b.run("grad cross_entropy 2048x32000", || {
+        logits
+            .cross_entropy(&y)
+            .backward()
+            .get(&logits)
+            .unwrap()
+            .clone()
+    });
+    let img = r(&[16, 64, 112, 112], rng).requires_grad();
+    b.run("grad max_pool 2x2", || gradient(&img, img.max_pool2d(2, 2)));
     Ok(())
 }
