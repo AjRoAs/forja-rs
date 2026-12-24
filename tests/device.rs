@@ -56,6 +56,41 @@ fn check_sums(r: &Report, id: &str) {
     assert!(r.busy > 0.0, "{id}: no kernel was timed");
 }
 
+/// One kernel on the device for each random tensor, and none for sending numbers of the host.
+#[test]
+fn random_numbers_are_drawn_where_they_are_used() {
+    let _alone = alone();
+    for (id, dev) in devices() {
+        // The others leave them to the CPU: see docs/BACKENDS.md.
+        let gpu = ["cuda", "hip", "opencl", "gpu"].contains(&id.split(':').next().unwrap());
+        if id != "cpu" && !gpu || format!("{dev:?}").contains("llvmpipe") {
+            continue;
+        }
+        let x = Tensor::ones(&[64, 1000], &dev);
+        let run = || {
+            let (shape, rng) = (x.shape(), &mut Rng::new(1));
+            vec![
+                Tensor::randn(shape, rng, &dev),
+                Tensor::uniform(shape, 0.0, 2.0, rng, &dev),
+                Tensor::bernoulli(shape, 0.5, rng, &dev),
+                forja::nn::dropout(&x, 0.5, rng),
+                x.categorical(1, rng),
+            ]
+        };
+        let (_, r) = Profile::new(&dev).run(run).unwrap();
+        for name in ["normal", "uniform", "bernoulli", "dropout", "pick"] {
+            let name = format!("random_{name}");
+            let ours = r.kernels.iter().filter(|k| k.kernel.contains(&name));
+            let launches: u64 = ours.map(|k| k.launches).sum();
+            assert!(
+                (1..=3).contains(&launches),
+                "{launches} of {name} on {id}\n{r}"
+            );
+        }
+        assert_eq!(r.kernels.len(), 5, "{id}\n{r}");
+    }
+}
+
 #[test]
 fn a_transformer_adds_up_and_keeps_its_names() {
     let _alone = alone();

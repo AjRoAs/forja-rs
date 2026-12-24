@@ -1,9 +1,9 @@
 //! Random tensors and dropout: the same bits from a seed on every device, the right distributions, and
 //! one draw of the generator for each tensor.
 
-use forja::{DType, Device, Rng, Tensor, nn};
 #[cfg(not(target_arch = "wasm32"))]
-use forja::{Status, profile::Profile};
+use forja::Status;
+use forja::{DType, Device, Rng, Tensor, nn};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -124,46 +124,6 @@ fn the_numbers_of_a_seed_have_not_changed() {
             "f5942593392dc8c5"
         ]
     );
-}
-
-/// One kernel on the device for each tensor, and nothing drawn on the host.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn numbers_are_drawn_where_they_are_used() {
-    let ours = ["CPU (", "(CUDA)", "(HIP)", "(OpenCL)", "(Vulkan)"];
-    for dev in devices() {
-        // llvmpipe is a CPU that rounds `fma` in another way. A remote device has no clock.
-        let name = format!("{dev:?}");
-        if !ours.iter().any(|o| name.contains(o))
-            || name.contains("llvmpipe")
-            || name.contains(" at ")
-        {
-            continue;
-        }
-        let x = Tensor::ones(&[64, 1000], &dev);
-        let run = || {
-            let rng = &mut Rng::new(1);
-            let shape = x.shape();
-            vec![
-                Tensor::randn(shape, rng, &dev),
-                Tensor::uniform(shape, 0.0, 2.0, rng, &dev),
-                Tensor::bernoulli(shape, 0.5, rng, &dev),
-                nn::dropout(&x, 0.5, rng),
-            ]
-        };
-        let (_, report) = Profile::new(&dev).run(run).unwrap();
-        for name in ["normal", "uniform", "bernoulli", "dropout"] {
-            let ours = report
-                .kernels
-                .iter()
-                .filter(|k| k.kernel.contains(&format!("random_{name}")));
-            assert_eq!(
-                ours.map(|k| k.launches).sum::<u64>(),
-                1,
-                "{name} on {dev:?}\n{report}"
-            );
-        }
-    }
 }
 
 /// Every normal number there is comes from two words. Many of them, on every device, against the CPU:
