@@ -372,6 +372,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `lstm` | una capa entera, con sus dos direcciones | | ✅ | |
 | `write` | escribir filas en un buffer que ya existe | ✅ | ✅ | ✅ |
 | `attention` | productos, escala, máscara causal y softmax; GQA, caché con hueco libre, `f32` o `f16` | ✅ | ✅ | ✅ |
+| `attention_rows` y `write_rows` | lo mismo, y escribir en la caché, para una consulta de cada secuencia, cada una con sus propias filas | ✅ | ✅ | ✅ |
 | `rms_norm` | cuadrado, media, raíz, división y escala | ✅ | ✅ | ✅ |
 | `rope` | recortes, cuatro productos, dos sumas y unión | ✅ | ✅ | ✅ |
 | `swiglu` | sigmoide y dos productos | ✅ | ✅ | ✅ |
@@ -381,6 +382,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `group` y `reduce_groups`, `last_writer` | leer los índices en la CPU para combinar o escribir filas | | ✅ | ✅ |
 
 - **`write`** es la única operación que cambia un buffer. Solo lo hace si nadie más lo tiene: si no, devuelve `false` y `KvCache` crea otro. Así los tensores siguen siendo inmutables para quien los usa.
+- **`attention_rows` y `write_rows`** son para generar varias secuencias a la vez (`nn::KvPool`). Las cachés de todas comparten dos tensores por capa y cada una ocupa un tramo de filas, que crece a la mitad más cuando se llena. Un paso son los mismos lanzamientos con 16 secuencias que con una. La ventana deslizante va dentro; el tope de puntuaciones y WebGL usan la composición.
 - **`attention`** tiene dos caminos en GPU. Con pocas consultas (menos de 8 por cabeza en CUDA, HIP y OpenCL; menos de 32 en WGSL), un grupo de trabajo por consulta. Con más, dos productos de matrices que leen la caché donde está y un softmax entre ellos.
 - **`conv2d` en WGSL** (`src/backend/gpu/conv.rs`) copia la imagen una vez, con su relleno y los canales de 4 en 4, y lee ahí las ventanas. Copiarlas todas ocupaba `kh * kw` veces la imagen: 2,4 GB en el VAE de SD Turbo, más de lo que admite wgpu.
   - **Cuándo:** desde 131.072 valores de ventana. En la RTX, con 119.000 copiarlas costaba menos y con 295.000 ya no; entre medias no se ha medido. Los gradientes siguen copiando.
