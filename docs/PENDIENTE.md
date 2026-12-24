@@ -22,7 +22,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 1. **Velocidad en CUDA** ([tiempos](COMPARATIVA.md#capas-en-cuda)): las capas van a la par de PyTorch en `f32`. Quedan por detrás `sort` (de 3 a 7 veces), `topk`, `take_along_axis` y `scatter` (de 3 a 16 veces).
    - **Convoluciones contra TF32:** Winograd gana en las de 3x3 menos cuando hay muchos canales y pocos píxeles (1280 canales a 16x16: 1,8 veces más lenta). El gradiente del núcleo sigue siendo directo.
    - **`autocast` a `f16`** no elige entre cuBLAS y Winograd en `f32`, que es más rápido con imágenes grandes.
-2. **Capas en una pasada en Vulkan y WebGPU** (`t_747fc705`): conv2d, sus gradientes y los de max_pool2d copian todas las ventanas, y normalización, convolución por canales y LSTM se componen. En CPU, CUDA, HIP y OpenCL ya van en una pasada. En CPU softmax queda 1,3 veces por detrás de PyTorch, limitado por la memoria y no por el cálculo. En las tres API de GPU, el gradiente de la imagen con paso mayor que 2 y las convoluciones de 3 ejes siguen copiando.
+2. **Capas en una pasada en Vulkan y WebGPU** (`t_747fc705`): los gradientes de conv2d y de max_pool2d, y las convoluciones con grupos, dilatación o pasos distintos, copian todas las ventanas (conv2d hacia delante ya no), y normalización, convolución por canales y LSTM se componen. En CPU, CUDA, HIP y OpenCL ya van en una pasada. En CPU softmax queda 1,3 veces por detrás de PyTorch, limitado por la memoria y no por el cálculo. En las tres API de GPU, el gradiente de la imagen con paso mayor que 2 y las convoluciones de 3 ejes siguen copiando.
    - **`max_pool2d` con NaN:** la CPU los ignora y las GPU los propagan.
 3. **Tipos de datos, lo que falta:**
    - De los pesos en bloques (`BlockWeight`):
@@ -42,7 +42,6 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **El importador de ONNX en 64 bits.** `forja::graph` pasa `double`, `int64` y `uint64` a `f32` e `i32` en todos los dispositivos, aunque la CPU ya calcule en 64. De los tests de ONNX lo necesitan 6 ([lista](COMPARATIVA.md#operadores-de-onnx)).
    - Productos con pesos `float8`/`float4` sin ensancharlos (hoy `matmul_t` los pasa a `f32`), y el tipo `float8e8m0` (4 pruebas de `Cast`).
    - **Calcular en `f16` fuera de CUDA.** `autocast` solo cambia algo con cuBLAS. En HIP haría falta rocBLAS; en Vulkan, `cooperative_matrix`; la CPU tiene AVX512-BF16.
-   - **SD Turbo en Vulkan:** la convolución copia todas las ventanas y el VAE pide un buffer de 2,4 GB, más de lo que admite wgpu. Hay que partirla o leer las ventanas en su sitio, como en CUDA.
    - **Productos sin `io::Weights` ni `Setup`:** speak-rs, view-rs, translate-rs, upscale-rs y transcribe-rs.
    - **`io::Weights`:** no lee los 8 bits de bitsandbytes (`SCB`), guarda con todos los tensores en memoria y cuantiza con la CPU.
 4. **Grafos enteros, lo que falta** (ver [BACKENDS.md](BACKENDS.md#modelos-enteros-en-la-npu)):

@@ -79,7 +79,7 @@ forja = { package = "forja-rs", path = "../forja-rs" }
 - `f64`, `i64` y `u64` calculan en 64 bits en la CPU y en las NPU. Las GPU los guardan enteros pero calculan en `f32` o `i32`: avisan una vez al cargar valores que pierden precisión, y los enteros que no caben saturan. `Device::computes` dice cuál es el caso. Los números de `x * 0.1` son `f32`: con tensores `f64`, usa `x.mul_f64(0.1)`. `matmul_t` lee directamente pesos `f16`, `bf16` y cuantizados.
 - Los pesos cuantizados no se entrenan, aunque los gradientes los atraviesan.
 - La atención en una pasada solo cubre las llamadas sin máscara explícita (causal o no) y sin gradientes; con máscara o al entrenar se compone. En WebGL, además, la caché se copia entera en cada token.
-- `Conv2d` no tiene grupos ni dilatación. En GPU sus gradientes copian todas las ventanas (en Vulkan, también hacia delante): gastan mucha memoria con imágenes grandes.
+- `Conv2d` no tiene grupos ni dilatación. En Vulkan y WebGPU sus gradientes copian todas las ventanas: gastan mucha memoria con imágenes grandes.
 - `Tensor::gelu` es la aproximación tanh; la exacta, la de PyTorch por defecto, es `gelu_erf` (o `nn::Activation::Gelu`). `nn::TransformerBlock` usa la aproximada; `nn::TransformerEncoder`, la exacta.
 - En las máscaras booleanas de forja-rs `true` es visible, como en PyTorch y al revés que en Burn.
 - Las formas incompatibles hacen `panic!`; abrir un dispositivo o leer un archivo devuelve `Result`. Si la GPU se queda sin memoria, la operación hace `panic!` salvo dentro de `forja::attempt`, que devuelve el error.

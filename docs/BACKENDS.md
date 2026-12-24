@@ -327,7 +327,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `matmul_packed` | desempaquetar los pesos y multiplicar | ✅ | ✅ | ✅ |
 | `softmax` | máximo, exponencial, suma y división | ✅ | ✅ | ✅ último eje, sin logaritmo |
 | `concat` | dos rellenos y una suma | ✅ | | ✅ |
-| `conv2d` | ventanas y producto | ✅ | ✅ | |
+| `conv2d` | ventanas y producto | ✅ | ✅ | ✅ |
 | `matmul_half`, `conv2d_half` | producto en `f16` o `bf16` ([media precisión](#media-precisión-en-cuda)) | | CUDA con cuBLAS | |
 | `conv2d_input_grad`, `conv2d_weight_grad`, `max_pool2d`, `max_pool2d_grad`, `depthwise`, `normalize`, `lstm_cell` | ver el trait | ✅ | ✅ | |
 | `convolve` | convolución con grupos, dilatación o pasos distintos, y sus gradientes, hasta 2 ejes | | ✅ | |
@@ -343,6 +343,9 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 
 - **`write`** es la única operación que cambia un buffer. Solo lo hace si nadie más lo tiene: si no, devuelve `false` y `KvCache` crea otro. Así los tensores siguen siendo inmutables para quien los usa.
 - **`attention`** tiene dos caminos en GPU. Con pocas consultas (menos de 8 por cabeza en CUDA, HIP y OpenCL; menos de 32 en WGSL), un grupo de trabajo por consulta. Con más, dos productos de matrices que leen la caché donde está y un softmax entre ellos.
+- **`conv2d` en WGSL** (`src/backend/gpu/conv.rs`) copia la imagen una vez, con su relleno y los canales de 4 en 4, y lee ahí las ventanas. Copiarlas todas ocupaba `kh * kw` veces la imagen: 2,4 GB en el VAE de SD Turbo, más de lo que admite wgpu.
+  - **Cuándo:** desde 131.072 valores de ventana. En la RTX, con 119.000 copiarlas costaba menos y con 295.000 ya no; entre medias no se ha medido. Los gradientes siguen copiando.
+  - **Tamaño del bloque:** 4 píxeles por 8 filtros en cada hilo. De los ocho probados es el mejor equilibrio entre la RTX 5060 Ti y la Radeon 880M; otros ganan en algún tamaño y pierden más en otros.
 - **Winograd en CUDA, HIP y OpenCL:** las convoluciones de 3x3 con paso 1, sin grupos ni dilatación, y su gradiente de la imagen van por F(4x4, 3x3) ([tiempos y precisión](COMPARATIVA.md#convoluciones-de-3x3-contra-tf32)).
   - **Cuándo:** desde 48 canales de entrada y 64 bloques de 4x4 salidas entre todas las imágenes. En GPU con memoria propia, también con menos bloques si los núcleos transformados ocupan hasta 24 MiB. Los umbrales salen de una RTX 5060 Ti y una Radeon 880M; con otras cachés pueden no ser los mejores.
   - **Memoria:** la imagen se transforma por partes de unos 8 MiB, que caben en la caché de la GPU (3,3 ms en vez de 4,3 con 128 canales de 512x512), o de 64 en las integradas. Los núcleos transformados ocupan 4 veces los originales mientras dura la operación.
@@ -377,7 +380,7 @@ Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva
 - **Convoluciones:** solo sin gradientes. Las ventanas se escriben en memoria por partes de 16 MiB, o de 8192 ventanas si ocupan más. Al entrenar siguen en `f32`; los productos de matrices sí usan media precisión, y sus gradientes también si `backward` se llama dentro de `autocast`.
 - **Pesos cuantizados:** con pocas filas se leen empaquetados, como siempre; con muchas se abren en el tipo de `autocast`.
 
-En CUDA, HIP y OpenCL la memoria liberada se guarda para reutilizarla hasta el máximo que el programa llegó a usar a la vez (antes, hasta 512 MiB): cada `cuMemFree` espera a la GPU, y SD Turbo en `bf16` pasaba así 3,0 de cada 5,9 s. A cambio, el proceso no devuelve esa memoria a otros programas hasta que termina o le falta.
+En CUDA, HIP, OpenCL y WGSL la memoria liberada se guarda para reutilizarla hasta el máximo que el programa llegó a usar a la vez (antes, hasta 512 MiB): cada `cuMemFree` espera a la GPU, y SD Turbo en `bf16` pasaba así 3,0 de cada 5,9 s. A cambio, el proceso no devuelve esa memoria a otros programas hasta que termina o le falta. En Vulkan, un buffer que se suelta sigue ocupando hasta que termina el trabajo en cola que lo usa, y mientras tanto se crean otros: SD Turbo pasaba así de 14 GB, y ahora ronda los 4,4. Si aun así se sueltan más de 512 MiB, forja-rs espera a la GPU antes de pedir otro.
 
 ## Pesos de cualquier formato
 

@@ -117,8 +117,8 @@ Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos 
 | Operación | forja-rs CPU | PyTorch CPU | forja-rs CUDA | PyTorch CUDA | forja-rs Vulkan |
 |---|---|---|---|---|---|
 | Matrices 2048x2048 | **20** | 26 | 1,39 | **1,13** | 4,3 |
-| conv2d, 64 filtros 3x3 | **2,1** | 2,5 | 0,21 | 0,22 | 1,8 |
-| conv2d con los dos gradientes | **9,0** | 9,6 | 0,97 | **0,84** | |
+| conv2d, 64 filtros 3x3 | **2,1** | 2,5 | 0,21 | 0,22 | 0,39 |
+| conv2d con los dos gradientes | **9,0** | 9,6 | 0,97 | **0,84** | 5,0 |
 | max_pool2d 2x2 con gradiente | **0,95** | 0,96 | **0,07** | 0,11 | |
 | softmax 64x256x256 | 0,45 | **0,34** | 0,034 | **0,028** | 0,86 |
 | Suma de 4 millones | 0,85 | **0,24** | 0,035 | **0,024** | 0,17 |
@@ -128,6 +128,21 @@ conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada. Las columnas de CUD
 **En CUDA van a la par:** PyTorch queda 1,2 veces por delante en matrices y softmax, y forja-rs gana en max_pool2d. En CPU forja-rs gana en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Con Burn se han comparado programas enteros: sus ejemplos, cambiando solo el backend, van parecidos en CUDA (de 2 veces más rápidos a 1,5 más lentos), de 2 a 3 veces más lentos en Vulkan y de 2 a 4 más rápidos en CPU, medidos con la máquina cargada ([tabla](MIGRAR-DE-BURN.md#precisión-y-tiempos)).
 
 En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`. Sus gradientes, y las convoluciones con grupos o dilatación, también. Las de 3x3 con paso 1 y 48 canales o más van [por Winograd](#convoluciones-de-3x3-contra-tf32).
+
+### Convoluciones en Vulkan
+
+Milisegundos, antes (copiando las ventanas) y ahora (leyéndolas en su sitio). Mínimo de 6 rondas alternadas en la RTX y 3 en la Radeon, con carga de 32 a 44 en la CPU: los tiempos absolutos son orientativos. El producto de matrices, que no cambia, dio lo mismo en las dos versiones (4,34 y 4,36 en la RTX; 18,5 y 19,3 en la Radeon). `examples/bench -- --layers gpu:0`.
+
+| conv2d | RTX antes | RTX ahora | Radeon antes | Radeon ahora |
+|---|---|---|---|---|
+| 3x3, 16x32x56x56 a 64 | 1,69 | **0,39** | 6,1 | **1,4** |
+| la misma, con los dos gradientes | 5,9 | **5,0** | 23,1 | **19,8** |
+| 3x3, 2x320x64x64 a 320 | 5,0 | **2,3** | 34,1 | **8,3** |
+| la misma, con los dos gradientes | 15,8 | **13,7** | 90,4 | **73,9** |
+| 3x3 con paso 2, 2x320x64x64 a 320 | 1,54 | **0,97** | 6,7 | **2,9** |
+| 1x1, 2x640x32x32 a 1280 | 1,06 | **0,62** | 5,9 | **2,4** |
+
+MNIST entrena igual que antes, dentro del ruido: casi todo su tiempo son los gradientes.
 
 ### Capas en CUDA
 
@@ -542,7 +557,7 @@ Regla 5 de la [hoja de ruta](HOJA_DE_RUTA.md#reglas-de-diseño): todo producto, 
 | inferllm-rs (Qwen3-0.6B) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | inferllm-rs, GPTQ, AWQ y bitsandbytes publicados (4) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | imagine-rs, DiT-XL/2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ 34 dB |
-| imagine-rs, SD Turbo | ✅ | ✅ | ❌ el VAE pide un buffer de 2,4 GB | ✅ | ✅ | ✅ |
+| imagine-rs, SD Turbo | ✅ | ✅ | ✅ 81 dB | ✅ | ✅ | ✅ |
 | speak-rs, translate-rs (1) | ✅ | ✅ | ✅ | — | ✅ | — |
 | view-rs (1) | ✅ | ✅ | ✅ | — | — | — |
 | transcribe-rs (1) | ✅ | — | ✅ | — | — | — |
