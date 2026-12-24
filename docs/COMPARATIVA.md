@@ -113,18 +113,45 @@ Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos 
 
 | Operación | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA | forja Vulkan |
 |---|---|---|---|---|---|
-| Matrices 2048x2048 | **20** | 26 | 1,37 | **1,09** | 4,3 |
-| conv2d, 64 filtros 3x3 | **2,1** | 2,5 | 0,22 | **0,16** | 1,8 |
-| conv2d con los dos gradientes | **9,0** | 9,6 | | | |
-| max_pool2d 2x2 con gradiente | **0,95** | 0,96 | | | |
-| softmax 64x256x256 | 0,45 | **0,34** | 0,15 | **0,055** | 0,86 |
-| Suma de 4 millones | 0,85 | **0,24** | **0,09** | 0,10 | 0,17 |
+| Matrices 2048x2048 | **20** | 26 | 1,39 | **1,13** | 4,3 |
+| conv2d, 64 filtros 3x3 | **2,1** | 2,5 | 0,21 | 0,22 | 1,8 |
+| conv2d con los dos gradientes | **9,0** | 9,6 | 0,97 | **0,84** | |
+| max_pool2d 2x2 con gradiente | **0,95** | 0,96 | **0,07** | 0,11 | |
+| softmax 64x256x256 | 0,45 | **0,34** | 0,034 | **0,028** | 0,86 |
+| Suma de 4 millones | 0,85 | **0,24** | 0,035 | **0,024** | 0,17 |
 
-conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada.
+conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada. Las columnas de CUDA son de una medida posterior: la mejor de 600 pasadas en 3 rondas alternadas.
 
-**PyTorch gana en casi todo.** En CUDA va 1,3 veces por delante en productos de matrices, 1,4 en conv2d y 2,7 en softmax. forja gana en CPU en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Los tiempos de Burn no se han medido.
+**En CUDA van a la par:** PyTorch queda 1,2 veces por delante en matrices y softmax, y forja gana en max_pool2d. En CPU forja gana en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Los tiempos de Burn no se han medido.
 
-En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`.
+En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`. Sus gradientes, y las convoluciones con grupos o dilatación, también.
+
+### Capas en CUDA
+
+Milisegundos en la RTX 5060 Ti: mediana de 3 rondas alternadas del percentil 10 de 200 pasadas, con carga de 17 a 37 en la CPU y otros procesos usando la GPU a ratos. PyTorch 2.16 en `f32`, sin TF32. Tamaños de redes de imagen y difusión (`examples/bench -- --layers` y `scripts/bench_ops.py --layers` miden casi los mismos).
+
+| Operación | forja | PyTorch | forja / PyTorch |
+|---|---|---|---|
+| conv2d 3x3, 2x320x64x64 a 320 | **1,66** | 2,04 | 0,82 |
+| la misma, con el gradiente de la imagen | **3,36** | 3,68 | 0,91 |
+| la misma, con el gradiente del núcleo | 3,42 | **2,98** | 1,15 |
+| conv2d 3x3 con paso 2, 2x320x64x64 a 320 | 0,62 | 0,62 | 1,00 |
+| la misma, con el gradiente de la imagen | 1,35 | **1,02** | 1,32 |
+| conv2d 1x1, 2x640x32x32 a 1280 | **0,33** | 0,42 | 0,79 |
+| conv2d 3x3, 1x256x512x512 a 256 | 28,9 | **25,6** | 1,13 |
+| conv2d 3x3, 2x1280x16x16 a 1280 | **2,07** | 4,97 | 0,42 |
+| conv2d 3x3, 16x64x56x56 a 64 | 0,52 | **0,38** | 1,36 |
+| max_pool2d 3x3 con paso 2, 16x32x56x56 | **0,018** | 0,032 | 0,56 |
+| la misma con gradiente | **0,10** | 0,20 | 0,49 |
+| GroupNorm 2x320x64x64, 32 grupos | **0,038** | 0,053 | 0,72 |
+| GroupNorm 1x128x512x512, 32 grupos | 1,16 | 1,14 | 1,02 |
+| softmax 16x1024x1024 | 0,50 | **0,37** | 1,37 |
+| softmax 100000x10 | 0,038 | **0,028** | 1,36 |
+| LSTM de 512, 20 pasos | **0,14** | 0,37 | 0,39 |
+
+- **TF32:** PyTorch lo trae activado de fábrica en las convoluciones: usa los tensor cores con 10 bits de mantisa. Así tarda 4,0 ms donde en `f32` tarda 10,5 y forja 6,6 (128 canales de 512x512): entre 1,6 y 1,9 veces menos que forja en las grandes. forja no lo tiene; la vía para acercarse en `f32` es Winograd (tarjeta `t_8ef7a0fa`).
+- **En un modelo entero se nota menos:** SD Turbo en CUDA baja cerca de un 10 % (U-Net de 0,19 a 0,175 s, VAE de 0,41 a 0,37) y DiT no cambia, porque casi todo es producto de matrices. MNIST entrena entre un 10 y un 25 % más rápido en CUDA, OpenCL y HIP.
+- **HIP (Radeon 880M), antes y ahora:** convolución por canales 3,8 y 0,46 ms; con grupos, 42 y 5,2; GroupNorm 4,9 y 0,33; LSTM de pyannote, 509 y 27.
 
 ### Transformadas de Fourier
 
@@ -211,22 +238,22 @@ Antes pasaban por la CPU; ahora se quedan en la GPU. Milisegundos en la RTX 5060
 
 | Operación | forja antes | forja | PyTorch |
 |---|---|---|---|
-| `topk` 40 de 151936 | 95 | 0,48 | **0,12** |
-| `topk` 300 de 27300 | 15 | 0,23 | **0,11** |
-| `sort` de 1048576 | 747 | 3,3 | **0,18** |
-| `sort` de 1000 filas de 1000 | 204 | 0,62 | **0,13** |
+| `topk` 40 de 151936 | 95 | 0,31 | **0,11** |
+| `topk` 300 de 27300 | 15 | 0,23 (sin repetir) | **0,11** |
+| `sort` de 1048576 | 747 | 1,2 | **0,18** |
+| `sort` de 1000 filas de 1000 | 204 | 0,62 | **0,11** |
 | `take_along_axis` 1024x1024 | 17 | 0,16 | **0,03** |
 | `take_along_axis` 64x10 | 0,027 | 0,069 | **0,020** |
 | `scatter_along_axis` 1024x1024 | 20 | 0,24 | **0,05** |
-| la misma, sumando | 21 | 1,4 | **0,06** |
+| la misma, sumando | 21 | 1,0 | **0,06** |
 | `scatter_reduce` con máximo, 1024x1024 | 358 | 1,4 | **0,09** |
-| `take_along_axis` 1024x1024 con gradiente | 19 | 1,4 | **0,30** |
+| `take_along_axis` 1024x1024 con gradiente | 19 | 1,1 | **0,11** |
 | `take_axis` 2048 filas de 50000x512 con gradiente | 0,52 | **0,45** | 0,68 |
 | `grid_sample` 2x32x128x128 | 2,2 | 0,67 | **0,06** |
 | la misma con gradientes | 3,2 | 1,4 | **0,62** |
 | `max_unpool` 8x64x32x32 a 64x64 | 7,3 | 1,7 | **0,05** |
 
-- **PyTorch gana en todas menos una.** forja ordena por mezclas, una pasada por cada potencia de dos. Para combinar filas repetidas ordena primero los índices, y así el resultado no depende del reparto entre hilos.
+- **PyTorch gana en todas menos una.** Desde 256 elementos por línea forja ordena bloques de 1024 en memoria local y luego los mezcla, una pasada por cada potencia de dos: 1 millón baja de 3,3 a 1,2 ms. PyTorch usa un radix sort cuyos grupos se esperan unos a otros, algo que OpenCL y HIP no garantizan. `topk` ordena la línea entera. `take_along_axis` y `scatter` calculan las posiciones con unas nueve operaciones encadenadas, un caso para la fusión de operaciones (`t_90eb5d8d`). Para combinar filas repetidas ordena primero los índices, y así el resultado no depende del reparto entre hilos.
 - **Con muy pocos índices, forja es ahora más lenta que antes** (fila de 64x10): calcular las posiciones en la GPU son varias pasadas.
 
 ### Operaciones de la fase 2 en modelos de voz
@@ -235,21 +262,22 @@ Las que usa transcribe-rs, a sus tamaños (`examples/bench -- --speech` y `scrip
 
 | Operación | forja CPU antes | forja CPU | PyTorch CPU | forja CUDA | PyTorch CUDA |
 |---|---|---|---|---|---|
-| conv1d por canales 1024x1000, k 9 (Conformer) | 7,5 | **0,94** | 0,64 | 0,44 | **0,06** |
-| la misma con los dos gradientes | 23 | **1,9** | 2,8 | 1,4 | **0,29** |
-| conv1d 512x1000, k 3, dilatación 3 (ECAPA) | 7,9 | 6,7 | **4,7** | **0,21** | 0,36 |
-| la misma con los dos gradientes | 22 | 19 | **16** | **0,62** | 1,8 |
-| conv1d 768x500, k 128, 16 grupos (wav2vec2) | 77 | 32 | 33 | 3,3 | 3,2 |
-| la misma con los dos gradientes | 322 | 140 | **124** | 9,6 | **7,0** |
-| GroupNorm 512x3200, 512 grupos | 1,9 | 0,77 | **0,09** | 0,44 | **0,05** |
-| GroupNorm 8x256x1000, 32 grupos | 3,3 | 1,2 | **0,20** | 0,57 | **0,06** |
-| LSTM de 4 capas bidireccionales de 128, 589 pasos (pyannote) | — | 78 | **23** | 288 | **9,6** |
+| conv1d por canales 1024x1000, k 9 (Conformer) | 7,5 | **0,94** | 0,64 | 0,06 | 0,06 |
+| la misma con los dos gradientes | 23 | **1,9** | 2,8 | **0,23** | 0,35 |
+| conv1d 512x1000, k 3, dilatación 3 (ECAPA) | 7,9 | 6,7 | **4,7** | **0,18** | 0,26 |
+| la misma con los dos gradientes | 22 | 19 | **16** | **0,58** | 0,62 |
+| conv1d 768x500, k 128, 16 grupos (wav2vec2) | 77 | 32 | 33 | **0,61** | 1,4 |
+| la misma con los dos gradientes | 322 | 140 | **124** | **2,2** | 3,6 |
+| GroupNorm 512x3200, 512 grupos | 1,9 | 0,77 | **0,09** | **0,03** | 0,05 |
+| GroupNorm 8x256x1000, 32 grupos | 3,3 | 1,2 | **0,20** | **0,04** | 0,05 |
+| LSTM de 4 capas bidireccionales de 128, 589 pasos (pyannote) | — | 78 | **23** | 8,1 | 7,9 |
 
 - **Convolución por canales:** la CPU tiene ahora un núcleo propio para ella y sus dos gradientes (`Backend::depthwise`, opcional), sin copiar ventanas. Es 8 veces más rápida que antes y, con gradientes, más que PyTorch.
-- **Normalización:** `Backend::normalize` fusiona la normalización por filas en CPU. La escala y el sesgo se aplican aparte. PyTorch sigue entre 6 y 9 veces por delante.
+- **Normalización:** `Backend::normalize` fusiona la normalización por filas, y en CUDA, HIP y OpenCL `normalize_scaled` aplica también la escala y el sesgo en la misma pasada si no hay gradientes. En CPU se aplican aparte y PyTorch sigue entre 6 y 9 veces por delante.
 - **STFT:** ahora usa la [FFT rápida](#transformadas-de-fourier).
-- **Convolución con grupos o dilatación:** sigue copiando sus ventanas. La variante grupo a grupo fue más lenta y se descartó. El código de estas dos filas no cambió; la variación entre rondas refleja la carga.
-- **LSTM:** `Backend::lstm_cell` fusiona las puertas en CPU durante la inferencia. En CUDA sigue compuesto y tarda 30 veces más que PyTorch con cuDNN.
+- **Convolución con grupos o dilatación:** en CPU sigue copiando sus ventanas. En CUDA, HIP y OpenCL `Backend::convolve` las lee en su sitio, también para los gradientes: la de wav2vec2 baja de 3,3 a 0,61 ms.
+- **LSTM:** sin gradientes, `Backend::lstm` ejecuta la capa entera con sus dos direcciones: de 337 a 8,1 ms, a la par de cuDNN. Hasta 80 unidades, un solo grupo recorre toda la secuencia; por encima, un lanzamiento por paso reparte el producto por la GPU. Con mirillas usa `lstm_cell`; con gradientes, otras activaciones o recorte se sigue componiendo, y es mucho más lento.
+- **Columnas de CUDA:** medianas de 5 rondas alternadas, con carga de 16 a 46 y la GPU libre al empezar cada una.
 
 ### Entre dispositivos, con forja
 

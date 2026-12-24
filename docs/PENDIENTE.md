@@ -19,8 +19,9 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 
 ## Por implementar
 
-1. **Velocidad en CUDA:** respecto a PyTorch, el producto de matrices va 1,3 veces más lento, conv2d 1,4 y softmax 2,7. Softmax usa un grupo de 256 por fila; falta probar varias filas por grupo.
-2. **Gradientes de conv2d y max_pool2d en GPU:** copian todas las ventanas (y en Vulkan también conv2d hacia delante). En CPU ya van en una pasada y ganan a PyTorch; allí softmax queda 1,3 veces por detrás, limitado por la memoria y no por el cálculo.
+1. **Velocidad en CUDA** ([tiempos](COMPARATIVA.md#capas-en-cuda)): las capas van a la par de PyTorch en `f32`. Quedan por detrás `sort` (de 3 a 7 veces), `topk`, `take_along_axis` y `scatter` (de 3 a 16 veces). Contra las convoluciones en TF32, que PyTorch usa si no se le dice otra cosa, falta Winograd (`t_8ef7a0fa`).
+2. **Capas en una pasada en Vulkan y WebGPU** (`t_747fc705`): conv2d, sus gradientes y los de max_pool2d copian todas las ventanas, y normalización, convolución por canales y LSTM se componen. En CPU, CUDA, HIP y OpenCL ya van en una pasada. En CPU softmax queda 1,3 veces por detrás de PyTorch, limitado por la memoria y no por el cálculo. En las tres API de GPU, el gradiente de la imagen con paso mayor que 2 y las convoluciones de 3 ejes siguen copiando.
+   - **`max_pool2d` con NaN:** la CPU los ignora y las GPU los propagan.
 3. **Tipos de datos, lo que falta:**
    - De los pesos en bloques (`BlockWeight`):
      - Cuantizar las activaciones, como hacen NVFP4 y MXFP8 en hardware reciente. Hoy se leen los pesos y se ignora `input_scale`.
@@ -58,7 +59,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). La fase 2 está completa; de ONNX faltan las cadenas de texto, `ImageDecoder` y lo que exige 64 bits.
    - De `nn`, lo que queda sin camino rápido: la atención con máscara (relleno, ventana, `softcap`) siempre se compone, y `MultiHeadAttention` usa tres proyecciones separadas. Las capas recurrentes con otras activaciones o recorte no usan `lstm_cell`. No se ha medido la velocidad de las capas nuevas.
    - `adaptive_avg_pool` es un producto de matrices: un NaN se extiende a todo el eje, cosa que en PyTorch no pasa.
-7. **Velocidad de las operaciones de la fase 2** ([tiempos](COMPARATIVA.md#operaciones-de-la-fase-2-en-modelos-de-voz)). La convolución por canales, la normalización y la STFT ya tienen camino rápido en CPU. Quedan: el LSTM en GPU, 30 veces más lento que PyTorch porque cada paso lanza una docena de núcleos; GroupNorm, 6 a 9 veces; la convolución con grupos o dilatación, que copia sus ventanas, y `topk`, `sort` y los índices, que pasan por la CPU. Los núcleos de `normalize`, `depthwise` y `lstm_cell` solo existen en CPU.
+7. **Velocidad de las operaciones de la fase 2** ([tiempos](COMPARATIVA.md#operaciones-de-la-fase-2-en-modelos-de-voz)). En CUDA van a la par de PyTorch. Quedan: en CPU, GroupNorm (6 a 9 veces) y el LSTM (3 veces); entrenar un LSTM en GPU, que se compone paso a paso, y GRU y RNN en GPU, siempre compuestos.
 8. **Entrenar a escala, lo que falta** (la fase 7 está hecha):
    - **Varias GPU sin pasar por la CPU.** `DataParallel` baja los gradientes a la CPU y los sube a la primera GPU en cada paso, y luego copia los pesos a las demás. Falta copiar entre GPU directamente (CUDA peer-to-peer, NCCL o RCCL, todos cargados en tiempo de ejecución) y solapar el intercambio con el paso siguiente. Con la RTX 5060 Ti y la Radeon 880M de esta máquina no compensa: MNIST pasa de 0,5 s por época en la NVIDIA sola a 2-3 s con las dos, porque la integrada es 7 veces más lenta; repartir 3 a 1 deja 2,0 s. Hace falta una máquina con dos GPU parecidas para medir la ganancia de verdad.
    - **Repartir el modelo** entre GPU (por capas o por tensores, y estados del optimizador repartidos al estilo ZeRO/FSDP) para modelos que no caben en una.

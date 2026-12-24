@@ -262,7 +262,7 @@ Un producto añade su kernel sin tocar forja: `forja::custom::Kernel` lleva el m
 | C con las macros de `kernels.c` | `hip:N` y `opencl:N`, compilado al usarlo; `cuda:N` si encuentra NVRTC (`FORJA_NVRTC_LIB`) |
 | PTX | `cuda:N` |
 
-Las operaciones nuevas del trait `Backend` son variantes de `Unary` (`Sin`, `Cos`, `Erf`, `Erfc`, `Floor`), `Binary` (`Max`, `Min`, `Pow`, `Keep`) y `Reduce` (`Min`, `Prod`). `fold` recibe ahora ventanas de 1 a 3 ejes con dilatación (`Fold`), y `custom` es opcional. También son opcionales `normalize` (media y varianza de cada fila en una pasada), `depthwise` (convolución por canales y sus dos gradientes) y `lstm_cell` (un paso del LSTM sin gradientes): de momento solo los tiene la CPU, y sin ellos se compone. Todo lo demás de la fase 2 (convoluciones de cualquier rango, pooling, normalizaciones, interpolación, índices, recurrentes, FFT) se compone con eso.
+Las operaciones nuevas del trait `Backend` son variantes de `Unary` (`Sin`, `Cos`, `Erf`, `Erfc`, `Floor`), `Binary` (`Max`, `Min`, `Pow`, `Keep`) y `Reduce` (`Min`, `Prod`). `fold` recibe ahora ventanas de 1 a 3 ejes con dilatación (`Fold`), y `custom` es opcional. Los demás métodos opcionales están en la tabla siguiente: sin ellos se compone. Todo lo demás de la fase 2 (convoluciones de cualquier rango, pooling, normalizaciones, interpolación, índices, recurrentes, FFT) se compone con eso.
 
 ## Operaciones en una pasada
 
@@ -275,7 +275,10 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `concat` | dos rellenos y una suma | ✅ | | ✅ |
 | `conv2d` | ventanas y producto | ✅ | ✅ | |
 | `matmul_half`, `conv2d_half` | producto en `f16` o `bf16` ([media precisión](#media-precisión-en-cuda)) | | CUDA con cuBLAS | |
-| `conv2d_input_grad`, `conv2d_weight_grad`, `max_pool2d`, `max_pool2d_grad`, `depthwise`, `normalize`, `lstm_cell` | ver el trait | ✅ | | |
+| `conv2d_input_grad`, `conv2d_weight_grad`, `max_pool2d`, `max_pool2d_grad`, `depthwise`, `normalize`, `lstm_cell` | ver el trait | ✅ | ✅ | |
+| `convolve` | convolución con grupos, dilatación o pasos distintos, y sus gradientes, hasta 2 ejes | | ✅ | |
+| `normalize_scaled` | normalizar, escala y sesgo por canal | | ✅ | |
+| `lstm` | una capa entera, con sus dos direcciones | | ✅ | |
 | `write` | escribir filas en un buffer que ya existe | ✅ | ✅ | ✅ |
 | `attention` | productos, escala, máscara causal y softmax; GQA, caché con hueco libre, `f32` o `f16` | ✅ | ✅ | ✅ |
 | `rms_norm` | cuadrado, media, raíz, división y escala | ✅ | ✅ | ✅ |
@@ -286,7 +289,9 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 
 - **`write`** es la única operación que cambia un buffer. Solo lo hace si nadie más lo tiene: si no, devuelve `false` y `KvCache` crea otro. Así los tensores siguen siendo inmutables para quien los usa.
 - **`attention`** tiene dos caminos en GPU. Con pocas consultas (menos de 8 por cabeza en CUDA, HIP y OpenCL; menos de 32 en WGSL), un grupo de trabajo por consulta. Con más, dos productos de matrices que leen la caché donde está y un softmax entre ellos.
-- **`attention`, `rms_norm`, `rope` y `swiglu` no tienen gradientes:** un tensor que los pide usa siempre la composición.
+- **Gradiente de la imagen en una convolución:** es un producto del gradiente de la salida con el núcleo al revés, sin copiar ventanas. Con paso 2 son cuatro, uno por paridad de los píxeles. Con pasos mayores las ventanas se solapan poco: se copian y se suman.
+- **Dónde están:** los núcleos de capas de CUDA, HIP y OpenCL, en `native/layers.c`, que se compila junto a `kernels.c`; quien los lanza, en `native/layers.rs`.
+- **`attention`, `rms_norm`, `rope`, `swiglu`, `normalize_scaled`, `lstm_cell` y `lstm` no tienen gradientes:** un tensor que los pide usa siempre la composición.
 - **Hilos en CPU:** los productos con pesos empaquetados y la atención usan un grupo de hilos propio (`src/backend/threads.rs`), uno por núcleo físico, que sigue atento 200 µs después de cada bucle. Despertar a los de Rayon costaba buena parte de cada producto. `RAYON_NUM_THREADS` también lo limita, y dentro de un grupo de Rayon elegido por el programa se usa ese.
 
 ## Transformadas de Fourier
@@ -356,7 +361,7 @@ w.save("modelo.gguf")?;
 | `tests/data/mnist-12/` | Copiado de `mnist-12` del [model zoo de ONNX](https://github.com/onnx/models), con su `test_data_set_0` |
 | `docs/ONNX.md` | `python scripts/onnx_node_tests.py DIR` (con `onnx`, `ml_dtypes` y `pillow`) y `cargo run --release --example onnx_ops -- DIR --report docs/ONNX.md` |
 
-Un test falla si `kernels.c` cambia y el PTX no. Lo mismo con `backend/blocks.rs` y `blocks.ptx`.
+Un test falla si `kernels.c` o `layers.c` cambian y el PTX no. Lo mismo con `backend/blocks.rs` y `blocks.ptx`.
 
 ## Pesos en bloques de fuera de GGUF
 
