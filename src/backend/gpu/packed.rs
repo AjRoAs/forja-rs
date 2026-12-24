@@ -39,8 +39,12 @@ impl Gpu {
         // What the workgroup memory holds besides a table: the sums of this many rows of each invocation.
         let round = ((limits.max_compute_workgroup_storage_size as usize - 64) / (16 * group)).clamp(1, rows);
         let round = 1 << round.ilog2();
-        let along_m = m.div_ceil(rows);
-        let groups = along_m * n.div_ceil(TEAM_COLUMNS);
+        // Tiles of rows that pass over all the weights before the next ones do: their activations have
+        // to stay in the cache, of 2 MiB in an integrated GPU.
+        let cache = if self.integrated { 1 << 18 } else { 1 << 22 };
+        let tiles = m.div_ceil(rows);
+        let along_m = (cache / (rows * k)).clamp(1, tiles);
+        let groups = tiles.next_multiple_of(along_m) * n.div_ceil(TEAM_COLUMNS);
         let across = groups.min(MAX_GROUPS);
         let size = [across as u32, groups.div_ceil(across) as u32, 1];
         let params = [m, k, n, along_m, across].map(|v| v as u32).to_vec();
@@ -120,15 +124,17 @@ fn four(run: u32, q: u32) -> vec4<f32> {{
 @compute @workgroup_size({group})
 fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
     let m = p[0]; let k = p[1]; let n = p[2];
-    let g = id.x + id.y * p[4];
-    if (g >= p[3] * ((n + {}u) / {TEAM_COLUMNS}u)) {{ return; }}
+    let teams = (n + {}u) / {TEAM_COLUMNS}u;
+    let whole = id.x + id.y * p[4];
+    let g = whole % (p[3] * teams);
+    let i0 = (whole / (p[3] * teams) * p[3] + g % p[3]) * {rows}u;
+    if (i0 >= m) {{ return; }}
 {fill}    let q = t % 8u;
     let team = t / 8u % 4u;
     let share = t / 32u;
     // The first of those that add up with this one, and its place among them.
     let base = team * 8u;
     let adder = share * 8u + q;
-    let i0 = g % p[3] * {rows}u;
     let j0 = g / p[3] * {TEAM_COLUMNS}u + team * {COLUMNS}u;
 {first}    if (j0 < n) {{
         // Rows past the end read the last one: their results are not written.
