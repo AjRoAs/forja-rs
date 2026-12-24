@@ -95,7 +95,7 @@ fn gather_and_scatter_along_columns() {
     let mut xs: Vec<f32> = (0..30).map(|i| ((i * 7) % 11) as f32 - 5.0).collect();
     xs[7] = f32::NAN;
     xs[12] = -0.0;
-    let idx: Vec<i32> = (0..24).map(|i| (i * 3 % 9) as i32 - 4).collect();
+    let idx: Vec<i32> = (0..24).map(|i| i * 3 % 9 - 4).collect();
     let src: Vec<f32> = (0..24).map(|i| ((i * 5) % 7) as f32 - 2.0).collect();
     let at = |o: usize, k: usize, c: usize| (o * m + k) * inner + c;
     let to = |o: usize, j: usize, c: usize| (o * n + j) * inner + c;
@@ -145,7 +145,7 @@ fn gather_and_scatter_along_columns() {
         same(g.get(&s).unwrap().to_vec(), &[1.0; 24], "sum gradient", &dev);
         let g = y.sum().backward();
         let ys = y.to_vec();
-        let mut ties = vec![0.0f32; 30];
+        let mut ties = [0.0f32; 30];
         let kept: Vec<f32> = xs.iter().zip(&ys).map(|(a, b)| f32::from(u8::from(a == b))).collect();
         for o in 0..3 {
             for k in 0..m {
