@@ -59,7 +59,7 @@ fn device_lu(x: &Tensor, b: Option<&Tensor>) -> Option<(Tensor, Rows, Option<Ten
             || n != m
             || n < 128
             || x.dtype() != DType::F32
-            || b.is_some_and(|b| b.len() == 0 || b.dtype() != DType::F32)
+            || b.is_some_and(|b| b.is_empty() || b.dtype() != DType::F32)
         {
             return None;
         }
