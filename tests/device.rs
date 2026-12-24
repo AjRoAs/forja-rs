@@ -79,7 +79,11 @@ fn random_numbers_are_drawn_where_they_are_used() {
         };
         let (_, r) = Profile::new(&dev).run(run).unwrap();
         for name in ["normal", "uniform", "bernoulli", "dropout", "pick"] {
-            let name = format!("random_{name}");
+            // The CPU times every kernel launched by name as one.
+            let name = match (name, id.as_str()) {
+                ("pick", "cpu") => "custom".into(),
+                _ => format!("random_{name}"),
+            };
             let ours = r.kernels.iter().filter(|k| k.kernel.contains(&name));
             let launches: u64 = ours.map(|k| k.launches).sum();
             assert!(
