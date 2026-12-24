@@ -12,7 +12,10 @@ import sys
 import time
 
 BOARDS = os.path.expanduser("~/.hermes/kanban/boards/")
-LOCK = os.path.expanduser("~/.cache/forja-bench.lock")
+# Not `forja-bench.lock`: older copies of this script, which paused the agents themselves, fail on that name.
+LOCK = os.path.expanduser("~/.cache/forja-bench-turn.lock")
+# The interpreter of the agents. One that stands still for 20 s is taken for dead and its card starts again.
+AGENTS = os.path.expanduser("~/.hermes/tools/")
 # Never paused: agents, shells and what they talk through.
 KEEP = ("hermes", "claude", "codex", "node", "bash", "sh", "git", "ssh", "timeout", "systemd-run", "cargo")
 COMPILERS = ("rustc", "cc", "ld", "lld", "rust-lld", "clippy-driver", "collect2", "gcc", "clang", "rustdoc", "as", "cc1")
@@ -59,7 +62,9 @@ def foreign(pid, root, everything):
         where = os.readlink(f"/proc/{pid}/cwd")
     except OSError:
         return False
-    agent = os.path.basename(command[0]) in KEEP or any("hermes_cli" in c or "hermes-agent" in c for c in command[:4])
+    modules = ("hermes", "agent.", "gateway", "tui_gateway")
+    agent = (os.path.basename(command[0]) in KEEP or command[0].startswith(AGENTS) or any("hermes-agent" in c for c in command[:4])
+             or any(flag == "-m" and name.startswith(modules) for flag, name in zip(command, command[1:])))
     if not everything and os.path.basename(command[0]) in COMPILERS:
         return False
     return BOARDS in where + "/ " + " ".join(command) and not agent and not descends(pid, root)
