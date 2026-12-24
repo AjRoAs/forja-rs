@@ -3,7 +3,7 @@
 //!
 //! `cargo run --release --example ggml -- DIR [--types Q8_0,BF16] [--rows 1,16,256] [--k 4096]
 //! [--n 4096] [--threads 10] [--rounds 5] [--layers 1]
-//! [--quiet CORES] [--patience 300] [--cpu] [--device cpu]`
+//! [--quiet CORES] [--patience 300] [--cpu] [--device cpu] [--chain]`
 //!
 //! `DIR` is an unpacked llama.cpp release. `--threads` is for both sides. `--cpu` takes the time the
 //! process computes instead of the time that passes: with one thread, a loaded machine then changes
@@ -14,7 +14,9 @@
 //!
 //! `--device cuda:0` or `gpu:0` compares with ggml on that device instead, which takes a release of
 //! llama.cpp for CUDA or for Vulkan. ggml waits for the device after each graph and forja is made to
-//! do the same, so use `--layers 8` or so to time the products and not the waiting.
+//! do the same, so use `--layers 8` or so to time the products and not the waiting. `--chain` gives
+//! each layer the result of the one before, as in a model: ggml runs products that do not depend on
+//! each other at the same time.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod compare {
@@ -239,6 +241,10 @@ mod compare {
         let patience = number("--patience", "300")? as u64;
         let quiet: f64 = option("--quiet", "1000").parse()?;
         let cpu = args.iter().any(|a| a == "--cpu");
+        let chain = args.iter().any(|a| a == "--chain");
+        if chain && n != k {
+            return Err("a chain needs square weights".into());
+        }
         let rows: Vec<usize> = option("--rows", "1,16,256")
             .split(',')
             .map(str::parse)
@@ -257,7 +263,8 @@ mod compare {
         };
         println!("forja on {}", d.name());
         let mut rng = Rng::new(0);
-        let w = Tensor::randn(&[n, k], &mut rng, &d);
+        // Of this size, a chain neither grows nor vanishes.
+        let w = Tensor::randn(&[n, k], &mut rng, &d) * (k as f32).sqrt().recip();
         println!("{n}x{k} weights, {threads} threads: ms of forja / ggml, best (and median)");
         for (dtype, number) in TYPES {
             if !types.is_empty() && !types.split(',').any(|t| t == format!("{dtype:?}")) {
@@ -271,6 +278,13 @@ mod compare {
             let bytes = w.to_bytes();
             let copy = |_| Tensor::from_bytes(&bytes, &[n, k], dtype, &d);
             let ws: Vec<Tensor> = (0..layers).map(copy).collect();
+            let forward = |x: &Tensor| {
+                let mut y = x.clone();
+                for w in &ws {
+                    y = if chain { y.matmul_t(w) } else { x.matmul_t(w) };
+                }
+                y
+            };
             let mut line = format!("{:8}", format!("{dtype:?}"));
             for &m in &rows {
                 let x = Tensor::randn(&[m, k], &mut rng, &d);
@@ -292,7 +306,7 @@ mod compare {
                     for _ in 0..layers {
                         let tw = (ggml.new_2d)(c, number, k as i64, n as i64);
                         inputs.push((tw, &bytes[..]));
-                        y = (ggml.mul_mat)(c, tw, tx);
+                        y = (ggml.mul_mat)(c, tw, if chain { y } else { tx });
                         (ggml.expand)(graph, y);
                     }
                     if let Some(gpu) = &gpu
@@ -316,9 +330,7 @@ mod compare {
                     for _ in 0..rounds {
                         undisturbed(quiet, patience, &mut ours, &mut |times| {
                             burst(cpu, times, || {
-                                for w in &ws {
-                                    std::hint::black_box(x.matmul_t(w));
-                                }
+                                std::hint::black_box(forward(&x));
                                 if gpu.is_some() {
                                     d.sync().unwrap();
                                 }
@@ -352,7 +364,7 @@ mod compare {
                     }
                     (ggml.free)(c);
                 }
-                let got = x.matmul_t(&w).to_vec();
+                let got = forward(&x).to_vec();
                 let max = result.iter().fold(0.0f32, |m, v| m.max(v.abs()));
                 let error = got
                     .iter()

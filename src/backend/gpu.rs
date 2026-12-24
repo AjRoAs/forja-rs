@@ -569,10 +569,6 @@ fn grid_in(group: usize, len: usize) -> [u32; 3] {
     [x as u32, y as u32, 1]
 }
 
-fn wide_from() -> usize {
-    std::env::var("WIDE").map_or(1024, |v| v.parse().unwrap())
-}
-
 impl Gpu {
     fn grids(&self) -> &wgpu::Buffer {
         self.grids.get_or_init(|| {
@@ -1908,101 +1904,8 @@ impl Backend for Gpu {
         )
     }
 
-    /// Unpacks every weight once per 4 rows of `a`, so it is for few rows. 32 neighbouring
-    /// invocations share a row of `w` and add up what they got.
-    fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {
-        if widen_packed(ty, m, n * k, [wide_from(), wide_from()]) {
-            return None;
-        }
-        if k % 32 == 0 {
-            return Some(self.packed_product(a, w, ty, [m, k, n]));
-        }
-        // Rows of `a` at a time.
-        let rows = if m == 1 { 1 } else { 4 };
-        let along_m = m.div_ceil(rows);
-        let groups = along_m * n.div_ceil(GROUP / 32);
-        let size = grid(groups * GROUP);
-        let source = || {
-            // Every row of `a` has a component of `acc`.
-            let each = |term: &str| -> String {
-                let terms = ["x", "y", "z", "w"].iter().take(rows);
-                terms
-                    .map(|c| format!("acc.{c} += {};", term.replace("AT", &format!("at.{c}"))))
-                    .collect()
-            };
-            let sum = if ty.is_quantized() {
-                format!(
-                    "for (var run = lane; run < k / 32u; run += 32u) {{
-        // Counted from the start of the matrix: a row of MXFP4 may start in a pair of blocks.
-        let g = j * (k / 32u) + run;
-        let b = g / RUNS * WORDS;
-        let s = g % RUNS;
-        let d = vec2<f32>(scale(b, s, 0u), scale(b, s, 1u));
-        let add = vec2<f32>(shift(b, s, 0u), shift(b, s, 1u));
-        for (var q = 0u; q < 8u; q++) {{
-            let c = codes(b, s, q);
-            let y = (vec4<f32>(vec4<u32>(c, c >> 8u, c >> 16u, c >> 24u) & vec4<u32>(255u)) - ZERO) * d[q / 4u] + add[q / 4u];
-            let at = rows + run * 32u + q * 4u;
-            {}
-        }}
-    }}",
-                    each("dot(load(AT), y)")
-                )
-            } else {
-                format!(
-                    "for (var l = lane; l < k; l += 32u) {{
-        let at = rows + l;
-        let y = half(j * k + l);
-        {}
-    }}",
-                    each("a[AT] * y")
-                )
-            };
-            format!(
-                "{}{}
-var<workgroup> part: array<vec4<f32>, {GROUP}>;
-fn load(i: u32) -> vec4<f32> {{ return vec4<f32>(a[i], a[i + 1u], a[i + 2u], a[i + 3u]); }}
-@compute @workgroup_size({GROUP})
-fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
-    let m = p[0]; let k = p[1]; let n = p[2];
-    let g = id.x + id.y * p[4];
-    let lane = t % 32u;
-    let i0 = g % p[3] * {rows}u;
-    let j = g / p[3] * {}u + t / 32u;
-    let rows = min(vec4<u32>(i0, i0 + 1u, i0 + 2u, i0 + 3u), vec4<u32>(m - 1u)) * k;
-    var acc = vec4<f32>();
-    if (j < n) {{ {sum} }}
-    part[t] = acc;
-    workgroupBarrier();
-    for (var d = 16u; d > 0u; d /= 2u) {{
-        if (lane < d) {{ part[t] += part[t + d]; }}
-        workgroupBarrier();
-    }}
-    if (lane == 0u && j < n) {{
-        for (var i = 0u; i < min(4u, m - min(i0, m)); i++) {{ o[(i0 + i) * n + j] = part[t][i]; }}
-    }}
-}}",
-                header(
-                    "f32",
-                    &[("a", "f32"), ("w", "u32"), ("points", "u32")][..2 + ty.is_grid() as usize]
-                ),
-                unpack_fn(ty),
-                GROUP / 32,
-            )
-        };
-        let params = [m, k, n, along_m, size[0] as usize].map(|v| v as u32);
-        let mut inputs = vec![raw(a), raw(w)];
-        if ty.is_grid() {
-            inputs.push(self.grids());
-        }
-        Some(self.run(
-            &format!("packed_{ty:?}_{rows}"),
-            source,
-            &inputs,
-            params.to_vec(),
-            m * n,
-            size,
-        ))
+    fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, mkn: [usize; 3]) -> Option<Buf> {
+        self.packed_product(a, w, ty, mkn)
     }
 
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {

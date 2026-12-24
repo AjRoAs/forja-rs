@@ -429,6 +429,16 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **`attention`, `rms_norm`, `rope`, `swiglu`, `gated_delta`, `normalize_scaled`, `lstm_cell` y `lstm` no tienen gradientes:** un tensor que los pide usa siempre la composición.
 - **Hilos en CPU:** los productos con pesos empaquetados y la atención usan un grupo de hilos propio (`src/backend/threads.rs`), uno por núcleo físico, que sigue atento 200 µs después de cada bucle. Despertar a los de Rayon costaba buena parte de cada producto. `RAYON_NUM_THREADS` también lo limita, y dentro de un grupo de Rayon elegido por el programa se usa ese. Cada hilo empieza por su parte de las tareas y después ayuda a los demás por el final de la suya. Así, un producto repetido con los mismos pesos puede encontrarlos aún en la caché de su núcleo.
 
+### Productos en Vulkan y WebGPU con pesos guardados
+
+`src/backend/gpu/few.rs` (hasta 2 filas de activaciones, o 4 con `Q2_K` a `Q6_K` y los ternarios) y `src/backend/gpu/packed.rs` (más filas). Los pesos nunca se abren antes en `f32`: con 16 filas o más, en la Radeon tardaba entre 1,4 y 60 veces más.
+
+- **Con una fila manda leer los pesos.** Cada hilo se lleva todos los valores que salen de las mismas palabras, lee cada escala una vez y multiplica por ella después de sumar.
+- **Las tablas (`IQ4_NL`, `IQ4_XS`, `MXFP4`) van en memoria de grupo.** Como constante de WGSL eran 4 o 5 veces más lentas.
+- **Palabras sin alinear, sin saltos:** con un `if` el compilador no ve que dos lecturas vecinas usan la misma palabra.
+- **Con muchas filas** las activaciones se recorren en tramos que caben en la caché de la GPU. Sin eso, en la Radeon 256 filas tardaban 11 veces más que 64.
+- **El resultado es exacto en `f32`.** llama.cpp redondea las activaciones a `f16` o a 8 bits: por eso con muchas filas va más rápido (matrices cooperativas) y se aparta entre 2e-3 y 6e-3.
+
 ### Productos en CPU con pesos guardados
 
 `A W^T`, con los pesos por filas, elige un camino según el tipo, las filas de `A` y las instrucciones del procesador:

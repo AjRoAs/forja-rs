@@ -11,8 +11,8 @@ use std::fmt::Write;
 pub(super) fn most_rows(ty: DType, k: usize) -> usize {
     match Unit::of(ty, k) {
         _ if !ty.is_quantized() => 0,
-        Unit::Run => 2,
-        _ => 4,
+        Unit::Planes => 4,
+        _ => 2,
     }
 }
 /// Rows of weights per workgroup.

@@ -137,6 +137,26 @@ fn vulkan_convolutions_take_the_fast_way() {
     }
 }
 
+/// Also which kernels run: with weights as they are stored, products never widen them first.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn vulkan_products_read_stored_weights() {
+    use forja::DType;
+    for dev in devices().into_iter().filter(|d| d.id().starts_with("gpu")) {
+        let mut rng = Rng::new(27);
+        let w = Tensor::randn(&[96, 512], &mut rng, &dev);
+        for ty in [DType::Q8_0, DType::Q2K, DType::Q3K, DType::IQ4_NL, DType::IQ4_XS, DType::MXFP4, DType::TQ2_0] {
+            let w = w.to_dtype(ty);
+            for (m, want) in [(1, "few"), (16, "tiles"), (300, "tiles")] {
+                let x = Tensor::randn(&[m, 512], &mut rng, &dev);
+                let (_, report) = forja::profile::Profile::new(&dev).run(|| x.matmul_t(&w).to_vec()).unwrap();
+                let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+                assert!(names.len() == 1 && names[0].starts_with(want), "{ty:?} x{m} on {dev:?} ran {names:?}");
+            }
+        }
+    }
+}
+
 /// The Winograd path of the CPU against the direct products in `f64`: sides that end inside a tile,
 /// any padding, several images, few tiles for the threads to share and rows of tiles for each one.
 #[test]

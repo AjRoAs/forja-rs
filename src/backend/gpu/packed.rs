@@ -23,14 +23,19 @@ fn rows_at_once(m: usize) -> usize {
 }
 
 impl Gpu {
-    /// [`Backend::matmul_packed`] for rows that are whole runs of 32.
-    pub(super) fn packed_product(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Buf {
+    /// [`Backend::matmul_packed`]. Widening the weights first never was faster for rows that are whole
+    /// runs of 32.
+    pub(super) fn packed_product(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {
+        if !k.is_multiple_of(32) {
+            let most = if self.integrated { 32 } else { 64 };
+            return (!crate::backend::widen_packed(ty, m, n * k, [most; 2])).then(|| self.halves(a, w, ty, [m, k, n]));
+        }
         let mut inputs = vec![raw(a), raw(w)];
         if ty.is_grid() {
             inputs.push(self.grids());
         }
         if m <= most_rows(ty, k) {
-            return self.few_rows(&inputs, ty, [m, k, n]);
+            return Some(self.few_rows(&inputs, ty, [m, k, n]));
         }
         let rows = rows_at_once(m);
         let limits = self.device.limits();
@@ -49,7 +54,50 @@ impl Gpu {
         let size = [across as u32, groups.div_ceil(across) as u32, 1];
         let params = [m, k, n, along_m, across].map(|v| v as u32).to_vec();
         let source = || product(ty, group, rows, round);
-        self.run(&format!("tiles_{ty:?}_{rows}"), source, &inputs, params, m * n, size)
+        Some(self.run(&format!("tiles_{ty:?}_{rows}"), source, &inputs, params, m * n, size))
+    }
+
+    /// The product with `F16` or `BF16` weights in rows of any length, 4 rows of `a` at a time. 32
+    /// neighbouring invocations share a row of `w` and add up what they got.
+    fn halves(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Buf {
+        let along_m = m.div_ceil(4);
+        let size = grid(along_m * n.div_ceil(GROUP / 32) * GROUP);
+        let params = [m, k, n, along_m, size[0] as usize].map(|v| v as u32).to_vec();
+        let source = || {
+            format!(
+                "{}{}
+var<workgroup> part: array<vec4<f32>, {GROUP}>;
+@compute @workgroup_size({GROUP})
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let m = p[0]; let k = p[1]; let n = p[2];
+    let g = id.x + id.y * p[4];
+    let lane = t % 32u;
+    let i0 = g % p[3] * 4u;
+    let j = g / p[3] * {}u + t / 32u;
+    let rows = min(vec4<u32>(i0, i0 + 1u, i0 + 2u, i0 + 3u), vec4<u32>(m - 1u)) * k;
+    var acc = vec4<f32>();
+    if (j < n) {{
+        for (var l = lane; l < k; l += 32u) {{
+            let at = rows + l;
+            acc += vec4<f32>(a[at.x], a[at.y], a[at.z], a[at.w]) * half(j * k + l);
+        }}
+    }}
+    part[t] = acc;
+    workgroupBarrier();
+    for (var d = 16u; d > 0u; d /= 2u) {{
+        if (lane < d) {{ part[t] += part[t + d]; }}
+        workgroupBarrier();
+    }}
+    if (lane == 0u && j < n) {{
+        for (var i = 0u; i < min(4u, m - min(i0, m)); i++) {{ o[(i0 + i) * n + j] = part[t][i]; }}
+    }}
+}}",
+                header("f32", &[("a", "f32"), ("w", "u32")]),
+                unpack_fn(ty),
+                GROUP / 32,
+            )
+        };
+        self.run(&format!("halves_{ty:?}"), source, &[raw(a), raw(w)], params, m * n, size)
     }
 }
 
