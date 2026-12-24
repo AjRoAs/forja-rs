@@ -1,9 +1,9 @@
 //! Random tensors and dropout: the same bits from a seed on every device, the right distributions, and
 //! one draw of the generator for each tensor.
 
-#[cfg(not(target_arch = "wasm32"))]
-use forja::Status;
 use forja::{DType, Device, Rng, Tensor, nn};
+#[cfg(not(target_arch = "wasm32"))]
+use forja::{Status, profile::Profile};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -92,6 +92,75 @@ fn a_seed_gives_the_same_bits_everywhere() {
                 assert_eq!(rng.state(), one.state(), "{name}");
             }
         }
+    }
+}
+
+/// The numbers of a seed are part of what a version promises: a resumed run and a saved experiment
+/// count on them. Changing them needs a word in docs/BACKENDS.md.
+#[test]
+fn the_numbers_of_a_seed_have_not_changed() {
+    let of = |t: Tensor| {
+        let start = 0xCBF2_9CE4_8422_2325u64;
+        let mix = |h: u64, &w: &u32| (h ^ w as u64).wrapping_mul(0x100_0000_01B3);
+        bits(&t).iter().fold(start, mix)
+    };
+    let (d, s) = (&Device::cpu(), &[1001][..]);
+    let rng = || Rng::new(5);
+    let weights = Tensor::uniform(&[100, 50], 0.0, 1.0, &mut rng(), d);
+    let got = [
+        of(Tensor::randn(s, &mut rng(), d)),
+        of(Tensor::uniform(s, -1.0, 1.0, &mut rng(), d)),
+        of(Tensor::bernoulli(s, 0.4, &mut rng(), d)),
+        of(nn::dropout(&Tensor::ones(s, d), 0.4, &mut rng())),
+        of(weights.categorical(2, &mut rng()).to_dtype(DType::F32)),
+    ];
+    assert_eq!(
+        got.map(|h| format!("{h:016x}")),
+        [
+            "a6c6fb6c7aeb7890",
+            "94cb0d07157b8103",
+            "4026820844313a3f",
+            "906f21e448e6105a",
+            "f5942593392dc8c5"
+        ]
+    );
+}
+
+/// One kernel on the device for each tensor, and nothing drawn on the host.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn numbers_are_drawn_where_they_are_used() {
+    let ours = ["CPU (", "(CUDA)", "(HIP)", "(OpenCL)", "(Vulkan)"];
+    for dev in devices() {
+        // llvmpipe is a CPU that rounds `fma` in another way.
+        let name = format!("{dev:?}");
+        if !ours.iter().any(|o| name.contains(o)) || name.contains("llvmpipe") {
+            continue;
+        }
+        let x = Tensor::ones(&[64, 1000], &dev);
+        let run = || {
+            let rng = &mut Rng::new(1);
+            let shape = x.shape();
+            vec![
+                Tensor::randn(shape, rng, &dev),
+                Tensor::uniform(shape, 0.0, 2.0, rng, &dev),
+                Tensor::bernoulli(shape, 0.5, rng, &dev),
+                nn::dropout(&x, 0.5, rng),
+            ]
+        };
+        let (_, report) = Profile::new(&dev).run(run).unwrap();
+        for name in ["normal", "uniform", "bernoulli", "dropout"] {
+            let ours = report
+                .kernels
+                .iter()
+                .filter(|k| k.kernel.contains(&format!("random_{name}")));
+            assert_eq!(
+                ours.map(|k| k.launches).sum::<u64>(),
+                1,
+                "{name} on {dev:?}\n{report}"
+            );
+        }
+        assert_eq!(report.kernels.len(), 4, "{dev:?}\n{report}");
     }
 }
 

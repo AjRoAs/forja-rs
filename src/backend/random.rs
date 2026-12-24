@@ -260,6 +260,7 @@ fn cpu(draw: Draw, input: &[f32], p: &[u32], out: &mut [f32]) {
 
 /// The result of a kernel in a buffer of the CPU backend.
 pub(crate) fn on_host(draw: Draw, input: &[u32], p: &[u32], len: usize) -> Buf {
+    let _time = crate::profile::host(draw.name());
     typed(len, |out| cpu(draw, bytemuck::cast_slice(input), p, out))
 }
 
@@ -599,8 +600,8 @@ fn pick<const FMA: bool>(weights: &[f32], from: &[u32], p: &[u32], at: usize, ou
             let len = BLOCK.min(end - j);
             let (mut c, mut x) = ([0u32; BLOCK], [0u32; BLOCK]);
             if p[8] == 1 {
-                for l in 0..BLOCK {
-                    c[l] = (j + l) as u32;
+                for (l, c) in c.iter_mut().enumerate() {
+                    *c = (j + l) as u32;
                 }
                 x[..len].copy_from_slice(bytemuck::cast_slice(&row[j..j + len]));
             } else {

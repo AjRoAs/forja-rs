@@ -382,7 +382,9 @@ fn inputs_of_a_model(dev: &Device) -> Imatrix {
     let mut m = Imatrix::new(16);
     m.datasets.push("some.txt".into());
     for _ in 0..3 {
-        let x = Tensor::randn(&[2, 8, 32], &mut rng, &Device::cpu());
+        // Not `Tensor::randn`, whose numbers may change and leave the files of llama.cpp behind.
+        let values = (0..2 * 8 * 32).map(|_| rng.normal()).collect();
+        let x = Tensor::from_vec(values, &[2, 8, 32], &Device::cpu());
         m.add("blk.0.attn_q.weight", &x.to_device(dev)).unwrap();
         let x = &x.to_device(dev) * 3.0;
         m.add("blk.1.attn_q.weight", &x).unwrap();

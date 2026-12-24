@@ -447,6 +447,17 @@ En los demás casos, y en ARM y WebAssembly, los de coma flotante van por `gemm`
 - **`bf16` no pierde precisión:** ggml redondea también las activaciones a `bf16` para usar AVX512-BF16, y su resultado se aparta 2e-3 del exacto. Aquí las activaciones siguen en `f32`.
 - **Al tocar `cpu_wide_dots.rs`:** nada de cierres dentro de iteradores (`for_each`, `map`): si se compilan aparte pierden el juego de instrucciones, y cada una pasa a ser una llamada (13 veces más lento).
 
+## Números aleatorios
+
+`Tensor::{randn, normal, uniform, bernoulli, categorical}`, `uniform_seeded`, `normal_seeded` y `nn::dropout` sacan los números en el dispositivo, en un solo kernel (`src/backend/random.rs`; en CUDA, `assets/cuda/random.ptx`). El elemento `i` depende de la semilla y de `i`, nada más.
+
+- **Mismos bits en todos los dispositivos** con la misma semilla, también en la normal: el logaritmo, la raíz, el seno y el coseno están escritos con sumas, productos y `fma`, que todos redondean igual. Un controlador que redondee `fma` dos veces daría otros últimos dígitos: llvmpipe lo hace, y por eso allí los calcula la CPU.
+- **`Rng` da solo la semilla:** cada tensor gasta un número suyo, sea cual sea su tamaño.
+- **Cambio de diciembre de 2026:** una semilla da números distintos que en versiones anteriores, también en los pesos iniciales de las capas y en el dropout. Un entrenamiento reanudado desde un checkpoint anterior sigue, pero no repite el que se habría hecho sin parar. Los pesos guardados no cambian.
+- **`categorical`:** hasta 8 clases por fila, en el dispositivo: cada clase espera un tiempo al azar, más corto cuanto mayor es su peso, y gana la primera. Con más, en la CPU. Lee el resultado para rechazar pesos negativos o no finitos.
+- **Pesos menores de 1,2e-38** cuentan como 0 en `categorical`, porque algunas GPU los toman por 0.
+- **No sirven para criptografía.** El generador es el final de MurmurHash3 sobre una sucesión aritmética; pasa SmallCrush de TestU01 en 7 configuraciones. BigCrush no se ha ejecutado.
+
 ## Transformadas de Fourier
 
 `src/backend/fft.rs` genera un kernel por pasada y factor, en Rust, WGSL y C (`assets/cuda/fft.ptx` para CUDA).
@@ -598,6 +609,7 @@ w.save("modelo.gguf")?;
 | `assets/cuda/blocks.ptx` | `cargo test --lib build_blocks_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/peaks.ptx` | `cargo test --lib build_peaks_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/fft.ptx` | `cargo test --lib build_fft_ptx -- --ignored`, con NVRTC 12 |
+| `assets/cuda/random.ptx` | `cargo test --lib build_random_ptx -- --ignored`, con NVRTC 12 |
 | `tests/data/torch_linalg.safetensors`, `torch_signal.safetensors` | `python scripts/gen_linalg_fixtures.py` y `gen_signal_fixtures.py` |
 | `tests/data/torch_nms.safetensors`, `crates/forja-vision/tests/data/vision.safetensors` | `python scripts/gen_vision_fixtures.py`, con OpenCV, SciPy y torchvision |
 | `crates/forja-metrics/tests/data/*` | `python scripts/gen_metric_fixtures.py`, con scikit-learn, torchmetrics, jiwer, sacrebleu, rouge-score y pytorch-fid; `--perceptual PESOS AFINE`, con `lpips`, `DISTS-pytorch` y el código de A-FINE |
@@ -615,7 +627,7 @@ w.save("modelo.gguf")?;
 | `tests/data/mnist-12/` | Copiado de `mnist-12` del [model zoo de ONNX](https://github.com/onnx/models), con su `test_data_set_0` |
 | `docs/ONNX.md` | `python scripts/onnx_node_tests.py DIR` (con `onnx`, `ml_dtypes` y `pillow`) y `cargo run --release --example onnx_ops -- DIR --report docs/ONNX.md` |
 
-Un test falla si `kernels.c` o `layers.c` cambian y el PTX no. Lo mismo con `backend/blocks.rs` y `blocks.ptx`.
+Un test falla si `kernels.c` o `layers.c` cambian y el PTX no. Lo mismo con `backend/blocks.rs` y `blocks.ptx`, y con `backend/random.rs` y `random.ptx`.
 
 ## Pesos en bloques de fuera de GGUF
 
