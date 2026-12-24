@@ -703,6 +703,7 @@ dependencies = [
  "half",
  "hmac",
  "js-sys",
+ "libm",
  "pollster",
  "rayon",
  "safetensors",
