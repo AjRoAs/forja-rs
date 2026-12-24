@@ -395,6 +395,56 @@ fn orthogonal(x: &Tensor, svd: bool) -> Option<Tensor> {
     }
 }
 
+/// `a x b` in one pass for two `F32` tensors of the same shape that record no gradient: each item
+/// reads its two partners, `inner` apart. GPU compilers may fuse a product into the subtraction.
+fn cross_kernel(a: &Tensor, b: &Tensor, axis: isize) -> Option<Tensor> {
+    if a.shape() != b.shape()
+        || a.dtype() != DType::F32
+        || b.dtype() != DType::F32
+        || a.0.requires_grad
+        || b.0.requires_grad
+        || a.is_empty()
+    {
+        return None;
+    }
+    let inner: usize = a.shape()[a.axis(axis) + 1..].iter().product();
+    let kernel = custom::Kernel {
+        name: "linalg_cross".into(),
+        cpu: Some(Arc::new(|x: &[&[u32]], p: &[u32], o: &mut [u32]| {
+            let inner = p[0] as usize;
+            let f = |v: u32| f32::from_bits(v);
+            let (a, b) = (x[0], x[1]);
+            let chunks = o.par_chunks_mut(3 * inner).with_min_len(few(3 * inner));
+            chunks.enumerate().for_each(|(n, o)| {
+                let base = n * 3 * inner;
+                for (at, o) in o.iter_mut().enumerate() {
+                    let j = base + (at + inner) % (3 * inner);
+                    let k = base + (at + 2 * inner) % (3 * inner);
+                    *o = (f(a[j]) * f(b[k]) - f(a[k]) * f(b[j])).to_bits();
+                }
+            });
+        })),
+        wgsl: Some(custom::Wgsl {
+            output: "f32".into(),
+            inputs: vec!["f32".into(), "f32".into()],
+            body: "let n = param(0u); let c = i / n % 3u; let base = i - c * n; \
+                   let j = base + (c + 1u) % 3u * n; let k = base + (c + 2u) % 3u * n; \
+                   let p = a[j] * b[k]; let q = a[k] * b[j]; o[i] = p - q;"
+                .into(),
+            functions: String::new(),
+        }),
+        c: Some(
+            "KERNEL linalg_cross(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, \
+             Params p) { ITEM; const idx n = PARAM(0), c = i / n % 3, base = i - c * n; \
+             const idx j = base + (c + 1) % 3 * n, k = base + (c + 2) % 3 * n; \
+             o[i] = a[j] * b[k] - a[k] * b[j]; }"
+                .into(),
+        ),
+        ..Default::default()
+    };
+    Tensor::launch(&kernel, &[a, b], &[inner as u32], a.shape(), DType::F32)
+}
+
 /// The transpose of the last two axes.
 fn t(x: &Tensor) -> Tensor {
     x.transpose(-1, -2)
@@ -821,6 +871,9 @@ impl Tensor {
                 "cross over axis {axis} of {:?}",
                 x.shape()
             );
+        }
+        if let Some(y) = cross_kernel(self, rhs, axis) {
+            return y;
         }
         // (a2 b3 - a3 b2, a3 b1 - a1 b3, a1 b2 - a2 b1)
         let at = |x: &Tensor, by: &[u32; 3]| x.index_select(axis, by);

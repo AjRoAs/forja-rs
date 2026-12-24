@@ -678,6 +678,39 @@ fn blocked_factorizations_match_the_cpu() {
     }
 }
 
+/// The one-pass `cross` against the composition, which a tracked tensor still takes, over the
+/// first, a middle and the last axis, with NaN and infinity.
+#[test]
+fn cross_in_one_pass_matches_the_composition() {
+    let cpu = Device::cpu();
+    for (shape, axis) in [
+        (vec![5, 3], 1),
+        (vec![2, 3, 4], 1),
+        (vec![3, 7], 0),
+        (vec![1000, 3], -1),
+    ] {
+        let mut a = random(&shape, 21, DType::F32).to_vec();
+        let b = random(&shape, 22, DType::F32);
+        a[0] = f32::NAN;
+        a[2] = f32::INFINITY;
+        let a = Tensor::from_vec(a, &shape, &cpu);
+        let want = a.requires_grad().cross(&b, axis);
+        for dev in devices() {
+            let got = a.to_device(&dev).cross(&b.to_device(&dev), axis);
+            assert_eq!(got.shape(), &shape[..]);
+            for (g, w) in got.to_vec().iter().zip(want.to_vec()) {
+                assert!(
+                    g == &w
+                        || (g.is_nan() && w.is_nan())
+                        || (g - w).abs() <= 1e-6 * w.abs().max(1.0),
+                    "{shape:?} on {}: {g} against {w}",
+                    dev.id()
+                );
+            }
+        }
+    }
+}
+
 /// A product of 200 pivots leaves the range of the type halfway, and the determinant does not.
 #[test]
 fn determinants_do_not_overflow_on_the_way() {
