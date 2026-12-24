@@ -5,7 +5,7 @@ Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_t
 
 | Fichero | Qué es |
 |---|---|
-| `forja-*` | `examples/ops`, con `FORJA_FUSION=off`; `forja-cuda-fusion`, con `wait` |
+| `forja-*` | `examples/ops`, con `FORJA_FUSION=off`; `forja-*-fusion`, con `wait`. Cuenta el más rápido de los dos |
 | `torch-cuda`, `-tf32`, `-tuned` | PyTorch 2.16.0+cu132 en la RTX 5060 Ti: `f32` de verdad, con TF32, y con TF32 y cuDNN probando algoritmos |
 | `torch-hip-880m`, `-tuned` | PyTorch 2.11.0+rocm7.13.0 en la Radeon 880M; `-tuned` deja que MIOpen busque |
 | `torch-cpu` | PyTorch 2.16.0 en la CPU, 10 hilos |
