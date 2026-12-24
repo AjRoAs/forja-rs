@@ -440,7 +440,7 @@ mod tests {
     fn every_path_gives_the_exact_product() {
         let mut rng = crate::Rng::new(3);
         for (m, k, n) in [
-            (1, 64, 9),
+            (1, 64, 9), (1, 87, 9),
             (5, 71, 6),
             (7, 200, 19),
             (17, 131, 34),

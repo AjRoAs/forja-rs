@@ -888,14 +888,17 @@ mod tests {
     fn every_instruction_set_gives_the_same_products() {
         let mut rng = crate::Rng::new(6);
         let mut normal = |len: usize| -> Vec<f32> { (0..len).map(|_| rng.normal()).collect() };
-        let (m, k, n) = (19, 512, 37);
-        let (a, w) = (normal(m * k), normal(n * k));
-        for dtype in DType::ALL.into_iter().filter(|t| t.is_quantized()) {
+        let (m, n) = (19, 37);
+        let (all_a, all_w) = (normal(m * 768), normal(n * 768));
+        let quantized = DType::ALL.into_iter().filter(|t| t.is_quantized());
+        // Blocks of 32 go 8 at a time: 288 leaves one alone.
+        for (dtype, k) in quantized.flat_map(|t| [(t, 512), (t, if t.block().0 == 32 { 288 } else { 768 })]) {
+            let (a, w) = (&all_a[..m * k], &all_w[..n * k]);
             let importance = dtype.is_grid().then_some(&a[..k]);
             let squares = importance.map(|a| a.iter().map(|v| v * v).collect::<Vec<_>>());
-            let w = quant::quantize(dtype, &w, squares.as_deref());
+            let w = quant::quantize(dtype, w, squares.as_deref());
             let f = quant::format(dtype);
-            let x = Activations::new(&a, dtype);
+            let x = Activations::new(a, dtype);
             let product = |run: &dyn Fn(&Job)| {
                 let mut out = vec![f32::NAN; m * n];
                 run(&Job {
@@ -939,6 +942,33 @@ mod tests {
                     let near = (g - w).abs() <= 1e-6 * scale;
                     assert!(near, "{dtype:?} with {name}, value {i}: {g}, not {w}");
                 }
+            }
+        }
+    }
+
+    /// Also for bytes that no quantizer writes.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn any_bytes_unpack_the_same() {
+        if !wide_dots::detected() {
+            return;
+        }
+        let mut rng = crate::Rng::new(8);
+        for dtype in DType::ALL.into_iter().filter(|t| t.is_quantized()) {
+            let (f, len) = (quant::format(dtype), 256 * 40);
+            let bytes: Vec<u8> = (0..dtype.bytes(len)).map(|_| (rng.uniform() * 256.0) as u8).collect();
+            let (mut want, mut got) = (Blocks::new(f, len), Blocks::new(f, len));
+            quant::unpack(dtype, &bytes, &mut want, quant::codes);
+            // SAFETY: the instructions were detected.
+            unsafe { wide_dots::unpack(dtype, &bytes, &mut got) };
+            assert!(got.codes == want.codes, "codes of {dtype:?}");
+            let same = |a: &[f32], b: &[f32]| {
+                let mut pairs = a.iter().zip(b);
+                pairs.all(|(a, b)| a == b || a.is_nan() && b.is_nan())
+            };
+            assert!(same(&got.d, &want.d) && same(&got.o, &want.o), "header of {dtype:?}");
+            if f.group == 256 {
+                assert!(got.scale == want.scale && got.min == want.min, "scales of {dtype:?}");
             }
         }
     }
