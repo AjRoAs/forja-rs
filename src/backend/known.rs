@@ -105,16 +105,63 @@ mod tests {
             assert!(!ok(&[96, 8, 4, 256], &p), "parameter {at} = {value}");
         }
         // Random numbers read nothing, and dropout as many words as it writes.
-        for (name, inputs) in [("random_normal", &[][..]), ("random_mask", &[]), ("random_dropout", &[8])] {
+        for (name, inputs) in [
+            ("random_normal", &[][..]),
+            ("random_mask", &[]),
+            ("random_dropout", &[8]),
+        ] {
             let draw = known_kernel(name).unwrap();
-            assert!(draw.fits(inputs, &[1; 5], 8, false) && draw.fits(inputs, &[1; 5], 8, true), "{name}");
+            assert!(
+                draw.fits(inputs, &[1; 5], 8, false) && draw.fits(inputs, &[1; 5], 8, true),
+                "{name}"
+            );
             assert!(!draw.fits(inputs, &[1; 4], 8, false), "{name}");
             assert!(!draw.fits(inputs, &[1; 5], (1 << 31) + 1, false), "{name}");
             assert!(!draw.fits(&[7], &[1; 5], 8, false), "{name}");
             assert!(!draw.fits(&[8, 8], &[1; 5], 8, false), "{name}");
         }
-        assert!(!known_kernel("random_dropout").unwrap().fits(&[], &[1; 5], 8, false));
-        for name in ["random_", "random_words", "peak_flops", "fft_6", "block_values_5", ""] {
+        assert!(
+            !known_kernel("random_dropout")
+                .unwrap()
+                .fits(&[], &[1; 5], 8, false)
+        );
+        // 3 rows of 10 weights, 2 draws of each, in parts of 4.
+        let pick = known_kernel("random_pick").unwrap();
+        let p = [1, 1, 1, 10, 2, 10, 3, 4, 1];
+        assert!(pick.fits(&[30, 0], &p, 18, false));
+        assert!(!pick.fits(&[29, 60], &p, 18, false) && !pick.fits(&[30], &p, 18, false));
+        assert!(!pick.fits(&[30, 60], &p, 17, false) && !pick.fits(&[30, 60], &p, 15, false));
+        for (at, value) in [
+            (3, 0),
+            (3, 11),
+            (4, 0),
+            (5, 0),
+            (5, 11),
+            (6, 0),
+            (6, 2),
+            (7, 0),
+            (7, 5),
+            (7, u32::MAX),
+            (8, 2),
+        ] {
+            let mut p = p;
+            p[at] = value;
+            assert!(
+                !pick.fits(&[30, 60], &p, 18, false),
+                "parameter {at} = {value}"
+            );
+        }
+        // The next pass, among the winners of those parts.
+        let p = [1, 1, 1, 10, 2, 3, 1, 32, 0];
+        assert!(pick.fits(&[30, 18], &p, 6, false) && !pick.fits(&[30, 17], &p, 6, false));
+        for name in [
+            "random_",
+            "random_words",
+            "peak_flops",
+            "fft_6",
+            "block_values_5",
+            "",
+        ] {
             assert!(known_kernel(name).is_none(), "{name}");
         }
     }

@@ -9,12 +9,12 @@
 //! sums, products and `fma`, which every device rounds alike, instead of taken from its library. No
 //! product is added to anything outside an `fma`: compilers may join those two or not.
 
-use std::prelude::v1::*;
 use super::cpu::typed;
 use super::simd::widest_fma;
 use super::{Buf, CpuKernel, Kernel, Wgsl};
 use crate::Rng;
 use crate::rayon::prelude::*;
+use std::prelude::v1::*;
 use std::sync::{Arc, OnceLock};
 
 /// Values of a task of the CPU: even, because normal numbers come in pairs.
@@ -32,8 +32,15 @@ const LN: f32 = -2.0 * std::f32::consts::LN_2;
 /// `-2 ln(1 + t) / t` between `sqrt(0.5) - 1` and `sqrt(2) - 1`, highest power first, to 6e-8.
 #[allow(clippy::excessive_precision)]
 const LOG: [f32; 9] = [
-    -0.1744471, 0.28733686, -0.29904532, 0.33124787, -0.39913666, 0.5000415, -0.66668373,
-    0.99999976, -2.0,
+    -0.1744471,
+    0.28733686,
+    -0.29904532,
+    0.33124787,
+    -0.39913666,
+    0.5000415,
+    -0.66668373,
+    0.99999976,
+    -2.0,
 ];
 /// `1 / sqrt(s)` from its bits, with a first step whose constants make up for the guess.
 const ROOT: u32 = 0x5F1F_FFF9;
@@ -64,7 +71,13 @@ pub(crate) enum Draw {
     Dropout,
 }
 
-const ALL: [Draw; 5] = [Draw::Uniform, Draw::Bernoulli, Draw::Normal, Draw::Mask, Draw::Dropout];
+const ALL: [Draw; 5] = [
+    Draw::Uniform,
+    Draw::Bernoulli,
+    Draw::Normal,
+    Draw::Mask,
+    Draw::Dropout,
+];
 
 /// The numbers of a seed.
 #[derive(Clone, Copy, Debug)]
@@ -78,7 +91,11 @@ impl Stream {
     pub fn new(seed: u64) -> Stream {
         let mut words = Rng::new(seed);
         let [start, step, twist] = std::array::from_fn(|_| (words.next_u64() >> 32) as u32);
-        Stream { start, step: step | 1, twist }
+        Stream {
+            start,
+            step: step | 1,
+            twist,
+        }
     }
     pub fn params(&self, [x, y]: [f32; 2]) -> [u32; 5] {
         [self.start, self.step, self.twist, x.to_bits(), y.to_bits()]
@@ -116,13 +133,25 @@ fn horner<const N: usize>(c: &[f32; N], x: f32) -> f32 {
     y
 }
 
-/// `sqrt(-2 ln u)` for `u = (a + 0.5) / 2^32`.
+/// `-2 ln(x / 2^shift)` from the bits of a positive `x`.
+#[inline(always)]
+fn fall(x: u32, shift: i32) -> f32 {
+    let e = x.wrapping_sub(HALF_ROOT) as i32 >> 23;
+    let t = f32::from_bits(x.wrapping_sub((e as u32) << 23)) - 1.0;
+    fma((e - shift) as f32, LN, t * horner(&LOG, t))
+}
+
+/// `-2 ln u` for `u = (a + 0.5) / 2^32`: a waiting time, with exponential distribution.
+#[inline(always)]
+fn wait(a: u32) -> f32 {
+    let f = fma((a >> 8) as i32 as f32, 256.0, (a & 255) as i32 as f32 + 0.5);
+    fall(f.to_bits(), 32)
+}
+
+/// `sqrt(-2 ln u)`, as above.
 #[inline(always)]
 fn radius(a: u32) -> f32 {
-    let f = fma((a >> 8) as i32 as f32, 256.0, (a & 255) as i32 as f32 + 0.5);
-    let e = f.to_bits().wrapping_sub(HALF_ROOT) as i32 >> 23;
-    let t = f32::from_bits(f.to_bits().wrapping_sub((e as u32) << 23)) - 1.0;
-    let s = fma((e - 32) as f32, LN, t * horner(&LOG, t));
+    let s = wait(a);
     let y = f32::from_bits(ROOT.wrapping_sub(s.to_bits() >> 1));
     let y = ROOT_STEP[0] * y * fma(-(s * y), y, ROOT_STEP[1]);
     let y = y * fma(-(0.5 * s * y), y, 1.5);
@@ -146,7 +175,15 @@ fn circle(b: u32) -> [f32; 2] {
 
 /// Values `at..at + out.len()` of a draw. `a` holds as many inputs, or none.
 #[inline(always)]
-fn fill<const FMA: bool>(draw: Draw, s: Stream, x: f32, y: f32, at: usize, a: &[f32], out: &mut [f32]) {
+fn fill<const FMA: bool>(
+    draw: Draw,
+    s: Stream,
+    x: f32,
+    y: f32,
+    at: usize,
+    a: &[f32],
+    out: &mut [f32],
+) {
     let first = at as u32;
     let of = |i: usize| first.wrapping_add(i as u32);
     match draw {
@@ -188,7 +225,9 @@ fn fill<const FMA: bool>(draw: Draw, s: Stream, x: f32, y: f32, at: usize, a: &[
                         out[2 * l + 1] = pairs[1][l];
                     }
                 } else {
-                    out.iter_mut().enumerate().for_each(|(i, o)| *o = pairs[i % 2][i / 2]);
+                    out.iter_mut()
+                        .enumerate()
+                        .for_each(|(i, o)| *o = pairs[i % 2][i / 2]);
                 }
             }
         }
@@ -197,16 +236,26 @@ fn fill<const FMA: bool>(draw: Draw, s: Stream, x: f32, y: f32, at: usize, a: &[
 widest_fma!(fill_best, fill, (draw: Draw, s: Stream, x: f32, y: f32, at: usize, a: &[f32], out: &mut [f32]));
 
 fn cpu(draw: Draw, input: &[f32], p: &[u32], out: &mut [f32]) {
-    let s = Stream { start: p[0], step: p[1], twist: p[2] };
+    let s = Stream {
+        start: p[0],
+        step: p[1],
+        twist: p[2],
+    };
     let (x, y) = (f32::from_bits(p[3]), f32::from_bits(p[4]));
     let part = |at: usize, out: &mut [f32]| {
-        let input = if draw == Draw::Dropout { &input[at..at + out.len()] } else { &[] };
+        let input = if draw == Draw::Dropout {
+            &input[at..at + out.len()]
+        } else {
+            &[]
+        };
         fill_best(draw, s, x, y, at, input, out);
     };
     if out.len() <= CHUNK {
         return part(0, out);
     }
-    out.par_chunks_mut(CHUNK).enumerate().for_each(|(i, out)| part(i * CHUNK, out));
+    out.par_chunks_mut(CHUNK)
+        .enumerate()
+        .for_each(|(i, out)| part(i * CHUNK, out));
 }
 
 /// The result of a kernel in a buffer of the CPU backend.
@@ -230,13 +279,24 @@ impl Draw {
         static KERNELS: OnceLock<Vec<Kernel>> = OnceLock::new();
         let make = |draw: Draw| Kernel {
             name: draw.name().into(),
-            cpu: Some(Arc::new(move |inputs: &[&[u32]], p: &[u32], out: &mut [u32]| {
-                let input = inputs.first().copied().unwrap_or_default();
-                cpu(draw, bytemuck::cast_slice(input), p, bytemuck::cast_slice_mut(out));
-            }) as CpuKernel),
+            cpu: Some(
+                Arc::new(move |inputs: &[&[u32]], p: &[u32], out: &mut [u32]| {
+                    let input = inputs.first().copied().unwrap_or_default();
+                    cpu(
+                        draw,
+                        bytemuck::cast_slice(input),
+                        p,
+                        bytemuck::cast_slice_mut(out),
+                    );
+                }) as CpuKernel,
+            ),
             wgsl: Some(Wgsl {
                 output: "f32".into(),
-                inputs: if draw == Draw::Dropout { vec!["f32".into()] } else { Vec::new() },
+                inputs: if draw == Draw::Dropout {
+                    vec!["f32".into()]
+                } else {
+                    Vec::new()
+                },
                 body: draw.wgsl(),
                 functions: wgsl_functions(),
             }),
@@ -247,7 +307,11 @@ impl Draw {
     }
 
     fn c(self) -> String {
-        let input = if self == Draw::Dropout { "GLOBAL const float* a, " } else { "" };
+        let input = if self == Draw::Dropout {
+            "GLOBAL const float* a, "
+        } else {
+            ""
+        };
         let value = match self {
             Draw::Uniform => {
                 "float x = AS_FLOAT(PARAM(3)), y = AS_FLOAT(PARAM(4));\n\
@@ -268,7 +332,10 @@ impl Draw {
                  o[i] = a[i] * (drop ? 0.0f : AS_FLOAT(PARAM(4)));"
             }
         };
-        format!("KERNEL {}(GLOBAL float* o, {input}Params p) {{\nITEM;\n{value}\n}}\n", self.name())
+        format!(
+            "KERNEL {}(GLOBAL float* o, {input}Params p) {{\nITEM;\n{value}\n}}\n",
+            self.name()
+        )
     }
 
     fn wgsl(self) -> String {
@@ -298,7 +365,9 @@ impl Draw {
 /// Horner's rule as an expression in C (`f` after the numbers) or WGSL.
 fn poly(c: &[f32], x: &str, fma: &str, f: &str) -> String {
     let first = format!("{:?}{f}", c[0]);
-    c[1..].iter().fold(first, |y, k| format!("{fma}({y}, {x}, {k:?}{f})"))
+    c[1..]
+        .iter()
+        .fold(first, |y, k| format!("{fma}({y}, {x}, {k:?}{f})"))
 }
 
 fn c_functions() -> String {
@@ -320,13 +389,18 @@ fn c_functions() -> String {
          FN float random_unit(idx i, idx start, idx step, idx twist) {{\n\
              return (float)(int)(random_mix(i * step + start, twist) >> 8) * {UNIT:?}f;\n\
          }}\n\
+         FN float random_fall(idx x, int shift) {{\n\
+             int e = (int)(x - {HALF_ROOT:#x}u) >> 23;\n\
+             float t = AS_FLOAT(x - ((idx)e << 23)) - 1.0f;\n\
+             return ONCE((float)(e - shift), {LN:?}f, t * {log});\n\
+         }}\n\
+         FN float random_wait(idx a) {{\n\
+             return random_fall(AS_BITS(ONCE((float)(int)(a >> 8), 256.0f, (float)(int)(a & 255u) + 0.5f)), 32);\n\
+         }}\n\
          FN float random_gauss(idx i, idx start, idx step, idx twist) {{\n\
              idx odd = i & 1u, at = (i - odd) * step + start;\n\
-             idx a = random_mix(at, twist), b = random_mix(at + step, twist);\n\
-             float f = ONCE((float)(int)(a >> 8), 256.0f, (float)(int)(a & 255u) + 0.5f);\n\
-             int e = (int)(AS_BITS(f) - {HALF_ROOT:#x}u) >> 23;\n\
-             float t = AS_FLOAT(AS_BITS(f) - ((idx)e << 23)) - 1.0f;\n\
-             float s = ONCE((float)(e - 32), {LN:?}f, t * {log});\n\
+             idx b = random_mix(at + step, twist);\n\
+             float s = random_wait(random_mix(at, twist));\n\
              float y = AS_FLOAT({ROOT:#x}u - (AS_BITS(s) >> 1));\n\
              y = {r0:?}f * y * ONCE(-(s * y), y, {r1:?}f);\n\
              y = y * ONCE(-(0.5f * s * y), y, 1.5f);\n\
@@ -358,13 +432,18 @@ fn wgsl_functions() -> String {
          fn random_unit(i: u32) -> f32 {{\n\
              return f32(random_mix(i * param(1u) + param(0u)) >> 8u) * {UNIT:?};\n\
          }}\n\
+         fn random_fall(x: u32, shift: i32) -> f32 {{\n\
+             let e = bitcast<i32>(x - {HALF_ROOT:#x}u) >> 23u;\n\
+             let t = bitcast<f32>(x - (bitcast<u32>(e) << 23u)) - 1.0;\n\
+             return fma(f32(e - shift), {LN:?}, t * {log});\n\
+         }}\n\
+         fn random_wait(a: u32) -> f32 {{\n\
+             return random_fall(bitcast<u32>(fma(f32(a >> 8u), 256.0, f32(a & 255u) + 0.5)), 32);\n\
+         }}\n\
          fn random_gauss(i: u32) -> f32 {{\n\
              let odd = i & 1u; let at = (i - odd) * param(1u) + param(0u);\n\
-             let a = random_mix(at); let b = random_mix(at + param(1u));\n\
-             let f = fma(f32(a >> 8u), 256.0, f32(a & 255u) + 0.5);\n\
-             let e = bitcast<i32>(bitcast<u32>(f) - {HALF_ROOT:#x}u) >> 23u;\n\
-             let t = bitcast<f32>(bitcast<u32>(f) - (bitcast<u32>(e) << 23u)) - 1.0;\n\
-             let s = fma(f32(e - 32), {LN:?}, t * {log});\n\
+             let b = random_mix(at + param(1u));\n\
+             let s = random_wait(random_mix(at));\n\
              var y = bitcast<f32>({ROOT:#x}u - (bitcast<u32>(s) >> 1u));\n\
              y = {r0:?} * y * fma(-(s * y), y, {r1:?});\n\
              y = y * fma(-(0.5 * s * y), y, 1.5);\n\
@@ -383,10 +462,190 @@ fn wgsl_functions() -> String {
     )
 }
 
+// ---- classes ----
+
+/// Draws a class for each of several lines, with the weights of its row as probabilities.
+///
+/// Every class of a line waits for a random time, shorter on average the larger its weight, and the
+/// first one wins: `-ln(u) / weight`, compared by its logarithm. Nothing has to be added up, so a line
+/// can be cut into parts of any size, whose winners compete again in the next pass, and the result does
+/// not depend on it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pick {
+    pub classes: usize,
+    /// Lines that share each row of weights.
+    pub draws: usize,
+    /// Competitors in a line: all the classes in the first pass.
+    pub n: usize,
+    pub fan: usize,
+    pub first: bool,
+}
+
+/// What a part gives instead of a class: a weight that is negative, infinite or NaN, or all 0.
+pub(crate) const WRONG: i32 = -1;
+pub(crate) const NOBODY: i32 = -2;
+
+impl Pick {
+    pub fn parts(&self) -> usize {
+        self.n.div_ceil(self.fan)
+    }
+    pub fn params(&self, s: Stream) -> [u32; 9] {
+        let [classes, draws, n, parts, fan] =
+            [self.classes, self.draws, self.n, self.parts(), self.fan]
+                .map(|v| u32::try_from(v).expect("too many classes for 32-bit indices"));
+        [
+            s.start,
+            s.step,
+            s.twist,
+            classes,
+            draws,
+            n,
+            parts,
+            fan,
+            self.first as u32,
+        ]
+    }
+
+    pub fn kernel() -> &'static Kernel {
+        static KERNEL: OnceLock<Kernel> = OnceLock::new();
+        KERNEL.get_or_init(|| Kernel {
+            name: "random_pick".into(),
+            cpu: Some(Arc::new(|inputs: &[&[u32]], p: &[u32], out: &mut [u32]| {
+                let work = p[7] as usize * out.len();
+                let part = |at: usize, out: &mut [u32]| {
+                    pick_best(bytemuck::cast_slice(inputs[0]), inputs[1], p, at, out)
+                };
+                if work <= CHUNK {
+                    return part(0, out);
+                }
+                let size = (CHUNK / p[7] as usize).max(1);
+                out.par_chunks_mut(size)
+                    .enumerate()
+                    .for_each(|(i, out)| part(i * size, out));
+            }) as CpuKernel),
+            wgsl: Some(Wgsl {
+                output: "i32".into(),
+                inputs: vec!["f32".into(), "i32".into()],
+                body: PICK_WGSL.into(),
+                functions: wgsl_functions(),
+            }),
+            c: Some(c_functions() + PICK_C),
+            ptx: Some(PTX.into()),
+        })
+    }
+}
+
+const PICK_C: &str = "KERNEL random_pick(GLOBAL int* o, GLOBAL const float* a, GLOBAL const int* b, Params p) {
+    ITEM;
+    idx classes = PARAM(3), n = PARAM(5), line = i / PARAM(6), j = i % PARAM(6) * PARAM(7);
+    idx end = n - j < PARAM(7) ? n : j + PARAM(7), first = line * classes;
+    GLOBAL const float* w = a + line / PARAM(4) * classes;
+    int best = -2;
+    float least = 0.0f;
+    for (; j < end; j++) {
+        int c = PARAM(8) ? (int)j : b[line * n + j];
+        if (c == -2) continue;
+        if ((idx)c >= classes) { best = -1; break; }
+        idx x = AS_BITS(w[c]);
+        if (x < 0x00800000u || x == 0x80000000u) continue;
+        if (x >= 0x7f800000u) { best = -1; break; }
+        idx s = AS_BITS(random_wait(random_mix((first + (idx)c) * PARAM(1) + PARAM(0), PARAM(2)))) & 0x7fffffffu;
+        float key = random_fall(x, 0) - random_fall(s, 0);
+        if (best < 0 || key < least) { best = c; least = key; }
+    }
+    o[i] = best;
+}
+";
+
+const PICK_WGSL: &str = "let classes = param(3u); let n = param(5u); let line = i / param(6u);
+    var j = i % param(6u) * param(7u);
+    let end = select(j + param(7u), n, n - j < param(7u));
+    let row = line / param(4u) * classes;
+    var best = -2;
+    var least = 0.0;
+    for (; j < end; j++) {
+        var c = i32(j);
+        if (param(8u) == 0u) { c = b[line * n + j]; }
+        if (c == -2) { continue; }
+        if (u32(c) >= classes) { best = -1; break; }
+        let x = bitcast<u32>(a[row + u32(c)]);
+        if (x < 0x00800000u || x == 0x80000000u) { continue; }
+        if (x >= 0x7f800000u) { best = -1; break; }
+        let s = bitcast<u32>(random_wait(random_mix((line * classes + u32(c)) * param(1u) + param(0u)))) & 0x7fffffffu;
+        let key = random_fall(x, 0) - random_fall(s, 0);
+        if (best < 0 || key < least) { best = c; least = key; }
+    }
+    o[i] = best;";
+
+/// Parts `at..at + out.len()` of the lines. A weight below the smallest normal number counts as 0,
+/// because some GPUs take it for that.
+#[inline(always)]
+fn pick<const FMA: bool>(weights: &[f32], from: &[u32], p: &[u32], at: usize, out: &mut [u32]) {
+    const BLOCK: usize = 64;
+    let s = Stream {
+        start: p[0],
+        step: p[1],
+        twist: p[2],
+    };
+    let [classes, draws, n, parts, fan] = std::array::from_fn(|i| p[3 + i] as usize);
+    for (i, out) in (at..).zip(out) {
+        let (line, start) = (i / parts, i % parts * fan);
+        let end = n.min(start + fan);
+        let row = &weights[line / draws * classes..][..classes];
+        let first = (line as u32).wrapping_mul(p[3]);
+        let (mut best, mut least) = (NOBODY, f32::INFINITY);
+        let mut j = start;
+        while j < end {
+            let len = BLOCK.min(end - j);
+            let (mut c, mut x) = ([0u32; BLOCK], [0u32; BLOCK]);
+            if p[8] == 1 {
+                for l in 0..BLOCK {
+                    c[l] = (j + l) as u32;
+                }
+                x[..len].copy_from_slice(bytemuck::cast_slice(&row[j..j + len]));
+            } else {
+                for l in 0..len {
+                    c[l] = from[line * n + j + l];
+                    x[l] = match c[l] as i32 {
+                        NOBODY => 0,
+                        c => row.get(c as u32 as usize).map_or(u32::MAX, |w| w.to_bits()),
+                    };
+                }
+            }
+            let mut keys = [0.0f32; BLOCK];
+            let mut wrong = 0;
+            for l in 0..BLOCK {
+                let none = x[l] < 0x0080_0000 || x[l] == 0x8000_0000;
+                wrong |= (!none && x[l] >= 0x7F80_0000) as u32;
+                let time = wait(s.bits(first.wrapping_add(c[l]))).to_bits() & 0x7FFF_FFFF;
+                let key = fall(x[l], 0) - fall(time, 0);
+                keys[l] = if none { f32::INFINITY } else { key };
+            }
+            if wrong != 0 {
+                best = WRONG;
+                break;
+            }
+            let low = keys
+                .iter()
+                .fold(f32::INFINITY, |a, &b| if b < a { b } else { a });
+            if low < least {
+                let l = keys
+                    .iter()
+                    .position(|&k| k == low)
+                    .expect("the least of them");
+                (best, least) = (c[l] as i32, low);
+            }
+            j += len;
+        }
+        *out = best as u32;
+    }
+}
+widest_fma!(pick_best, pick, (weights: &[f32], from: &[u32], p: &[u32], at: usize, out: &mut [u32]));
+
 /// The C source of all kernels, that `assets/cuda/random.ptx` is compiled from.
 #[cfg(all(test, feature = "native"))]
 pub(crate) fn source() -> String {
-    c_functions() + &ALL.map(Draw::c).concat()
+    c_functions() + &ALL.map(Draw::c).concat() + PICK_C
 }
 #[cfg(all(test, feature = "native"))]
 pub(crate) fn embedded_ptx() -> &'static str {
@@ -395,12 +654,43 @@ pub(crate) fn embedded_ptx() -> &'static str {
 
 #[cfg(feature = "std")]
 pub(crate) fn kernel_named(name: &str) -> Option<&'static Kernel> {
+    if name == Pick::kernel().name {
+        return Some(Pick::kernel());
+    }
     ALL.into_iter().find(|d| d.name() == name).map(Draw::kernel)
 }
 
 /// Whether a launch of the kernel called `name` stays inside buffers of so many words.
 #[cfg(feature = "std")]
 pub(crate) fn fits(name: &str, inputs: &[usize], p: &[u32], out: usize) -> bool {
+    if name == Pick::kernel().name {
+        let (&[weights, from], &[_, _, _, classes, draws, n, parts, fan, first]) = (inputs, p)
+        else {
+            return false;
+        };
+        if [classes, draws, n, parts, fan].contains(&0)
+            || first > 1
+            || !out.is_multiple_of(parts as usize)
+        {
+            return false;
+        }
+        // The kernels count in 32 bits, and multiply lines by classes and by competitors.
+        let lines = out as u128 / parts as u128;
+        let [classes, draws, n, fan] = [classes, draws, n, fan].map(u128::from);
+        return out < 1 << 31
+            && lines.is_multiple_of(draws)
+            && lines * classes < 1 << 32
+            && lines * n < 1 << 32
+            && classes < 1 << 31
+            && n + fan < 1 << 32
+            && u128::from(parts) == n.div_ceil(fan)
+            && weights as u128 >= lines / draws * classes
+            && if first == 1 {
+                n == classes
+            } else {
+                from as u128 >= lines * n
+            };
+    }
     let input = match inputs {
         [] => name != Draw::Dropout.name(),
         &[words] => name == Draw::Dropout.name() && words >= out,
@@ -416,8 +706,24 @@ mod tests {
     /// Against `f64` formulas: also for the words that random ones hardly ever hit.
     #[test]
     fn normal_numbers_keep_their_digits() {
-        let edges = [0, 1, 2, 127, 128, 255, 256, 1 << 24, 1 << 29, (1 << 29) - 1, 1 << 30, 1 << 31];
-        let mut words: Vec<u32> = edges.into_iter().flat_map(|w: u32| [w, w.wrapping_neg(), !w]).collect();
+        let edges = [
+            0,
+            1,
+            2,
+            127,
+            128,
+            255,
+            256,
+            1 << 24,
+            1 << 29,
+            (1 << 29) - 1,
+            1 << 30,
+            1 << 31,
+        ];
+        let mut words: Vec<u32> = edges
+            .into_iter()
+            .flat_map(|w: u32| [w, w.wrapping_neg(), !w])
+            .collect();
         // Both sides of the points where the logarithm changes its exponent.
         words.extend((0..32).flat_map(|e| {
             let at = (2f64.powi(e) * 0.5f64.sqrt()) as u32;
@@ -429,11 +735,23 @@ mod tests {
             // The word as `f32` keeps it, which is what the radius is computed from.
             let u = (w as f64 + 0.5) as f32 as f64 / 2f64.powi(32);
             let want = (-2.0 * u.ln()).sqrt();
-            assert!((radius(w) as f64 - want).abs() <= 3e-7 * want, "radius of {w:#x}: {} {want}", radius(w));
+            assert!(
+                (radius(w) as f64 - want).abs() <= 3e-7 * want,
+                "radius of {w:#x}: {} {want}",
+                radius(w)
+            );
             let turn = ((w as i32 >> 6) as f64 + 0.5) / 2f64.powi(26) * std::f64::consts::TAU;
             let [c, s] = circle(w);
-            assert!((c as f64 - turn.cos()).abs() < 1.5e-7, "cosine of {w:#x}: {c} {}", turn.cos());
-            assert!((s as f64 - turn.sin()).abs() < 1.5e-7, "sine of {w:#x}: {s} {}", turn.sin());
+            assert!(
+                (c as f64 - turn.cos()).abs() < 1.5e-7,
+                "cosine of {w:#x}: {c} {}",
+                turn.cos()
+            );
+            assert!(
+                (s as f64 - turn.sin()).abs() < 1.5e-7,
+                "sine of {w:#x}: {s} {}",
+                turn.sin()
+            );
         }
         assert_eq!(radius(u32::MAX), 0.0);
         assert!((6.7..6.8).contains(&radius(0)));

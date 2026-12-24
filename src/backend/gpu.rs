@@ -541,8 +541,10 @@ const TO_INT: &str = "select(i32(w[i]), 2147483647, w[i] >= 2147483648.0)";
 
 fn grid(len: usize) -> [u32; 3] {
     let groups = len.div_ceil(GROUP).max(1);
-    let x = groups.min(MAX_GROUPS);
-    let y = groups.div_ceil(x);
+    // Rows as equal as they can be: a second one for the last group alone would start as many again
+    // for nothing, which took a third of the time of a sum of 2^24 elements.
+    let y = groups.div_ceil(MAX_GROUPS);
+    let x = groups.div_ceil(y);
     assert!(
         y <= MAX_GROUPS,
         "tensor of {len} elements is too large for one dispatch"

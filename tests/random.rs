@@ -61,14 +61,20 @@ fn a_seed_gives_the_same_bits_everywhere() {
         ("randn", |s, r, d| Tensor::randn(s, r, d)),
         ("normal", |s, r, d| Tensor::normal(s, -3.0, 0.7, r, d)),
         ("uniform", |s, r, d| Tensor::uniform(s, 0.0, 1.0, r, d)),
-        ("uniform between", |s, r, d| Tensor::uniform(s, -0.3, 17.0, r, d)),
+        ("uniform between", |s, r, d| {
+            Tensor::uniform(s, -0.3, 17.0, r, d)
+        }),
         ("bernoulli", |s, r, d| Tensor::bernoulli(s, 0.3, r, d)),
         ("dropout", |s, r, d| {
             let ones: Vec<f32> = (0..s.iter().product()).map(|i| i as f32 + 0.1).collect();
             nn::dropout(&Tensor::from_vec(ones, s, d), 0.3, r)
         }),
-        ("uniform_seeded", |s, r, d| Tensor::uniform_seeded(s, r.next_u64(), d)),
-        ("normal_seeded", |s, r, d| Tensor::normal_seeded(s, r.next_u64(), d)),
+        ("uniform_seeded", |s, r, d| {
+            Tensor::uniform_seeded(s, r.next_u64(), d)
+        }),
+        ("normal_seeded", |s, r, d| {
+            Tensor::normal_seeded(s, r.next_u64(), d)
+        }),
     ];
     let devices = devices();
     for (name, draw) in draws {
@@ -126,8 +132,14 @@ fn bounds_and_probabilities_hold() {
             let x = Tensor::bernoulli(&[N], p, rng, &dev).to_vec();
             assert!(x.iter().all(|&v| v == 0.0 || v == 1.0));
             let hits = x.iter().filter(|&&v| v == 1.0).count() as f64;
-            let (want, spread) = (N as f64 * p as f64, (N as f64 * (p * (1.0 - p)) as f64).sqrt());
-            assert!((hits - want).abs() <= 5.0 * spread, "{hits} of {want} on {dev:?}");
+            let (want, spread) = (
+                N as f64 * p as f64,
+                (N as f64 * (p * (1.0 - p)) as f64).sqrt(),
+            );
+            assert!(
+                (hits - want).abs() <= 5.0 * spread,
+                "{hits} of {want} on {dev:?}"
+            );
         }
     }
 }
@@ -150,7 +162,10 @@ fn normal_numbers_are_normal() {
     x.sort_by(f32::total_cmp);
     let below = |v: f64| 0.5 * (2.0 - erfc(v / 2f64.sqrt()));
     // Kolmogorov-Smirnov: 1.95 is exceeded once in a thousand seeds.
-    let gap = x.iter().enumerate().map(|(i, &v)| (below(v as f64) - i as f64 / N as f64).abs());
+    let gap = x
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (below(v as f64) - i as f64 / N as f64).abs());
     let gap = gap.fold(0.0, f64::max) * (N as f64).sqrt();
     assert!(gap < 1.95, "{gap}");
     // 66 of a million are further than 4 deviations.
@@ -163,11 +178,98 @@ fn erfc(x: f64) -> f64 {
     let z = x.abs();
     let t = 1.0 / (1.0 + 0.5 * z);
     let c = [
-        0.17087277, -0.82215223, 1.48851587, -1.13520398, 0.27886807, -0.18628806, 0.09678418,
-        0.37409196, 1.00002368, -1.26551223,
+        0.17087277,
+        -0.82215223,
+        1.48851587,
+        -1.13520398,
+        0.27886807,
+        -0.18628806,
+        0.09678418,
+        0.37409196,
+        1.00002368,
+        -1.26551223,
     ];
     let y = t * (c.iter().fold(0.0, |acc, k| acc * t + k) - z * z).exp();
     if x >= 0.0 { y } else { 2.0 - y }
+}
+
+/// Short and long rows, which take one pass or several, against the CPU, and the shares against the
+/// weights.
+#[test]
+fn classes_follow_their_weights() {
+    let devices = devices();
+    let shapes = [[1, 1], [5, 3], [2, 33], [7, 1025], [1, 40_003], [600, 129]];
+    for [rows, classes] in shapes {
+        let weights: Vec<f32> = (0..rows * classes)
+            .map(|i| ((i * 7919 % 13) as f32 - 3.0).max(0.0) * 1e-3)
+            .collect();
+        for count in [1, 3, 9] {
+            // A row with a single class of weight above 0 would be a poor test, and one with none fails.
+            let of = |d: &Device| Tensor::from_vec(weights.clone(), &[rows, classes], d) + 1e-9;
+            let want = of(&devices[0]).categorical(count, &mut Rng::new(6));
+            assert_eq!(
+                (want.shape(), want.dtype()),
+                (&[rows, count][..], DType::I32)
+            );
+            let want = want.to_vec_i32();
+            assert!(want.iter().all(|&c| (0..classes as i32).contains(&c)));
+            for dev in &devices[1..] {
+                let mut rng = Rng::new(6);
+                let got = of(dev).categorical(count, &mut rng).to_vec_i32();
+                assert_eq!(got, want, "{rows} rows of {classes} on {dev:?}");
+            }
+        }
+    }
+    for dev in &devices {
+        let row = [0.0, 1.0, 0.0, 3.0, 1e-20, 4.0, -0.0];
+        const ROWS: usize = 40_000;
+        let weights = Tensor::from_vec(row.repeat(ROWS), &[ROWS, 7], dev);
+        let drawn = weights.categorical(2, &mut Rng::new(1)).to_vec_i32();
+        for (class, weight) in row.iter().enumerate() {
+            let n = drawn.iter().filter(|&&c| c == class as i32).count() as f64;
+            let (all, p) = (2.0 * ROWS as f64, *weight as f64 / 8.0);
+            let spread = (all * p * (1.0 - p)).sqrt();
+            assert!(
+                (n - all * p).abs() <= 5.0 * spread,
+                "class {class}: {n} on {dev:?}"
+            );
+        }
+        // The two draws of a row have nothing to do with each other.
+        let equal = drawn
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|d| d[0] == d[1])
+            .count() as f64;
+        let p = (1.0 + 9.0 + 16.0) / 64.0;
+        assert!((equal - ROWS as f64 * p).abs() < 5.0 * (ROWS as f64 * p * (1.0 - p)).sqrt());
+        let none = Tensor::from_vec(Vec::new(), &[0, 3], dev);
+        assert_eq!(none.categorical(2, &mut Rng::new(1)).shape(), [0, 2]);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wrong_weights_are_refused() {
+    for dev in devices() {
+        for (bad, count) in [f32::NAN, f32::INFINITY, -1.0, -1e-40, 0.0]
+            .into_iter()
+            .flat_map(|b| [(b, 1), (b, 9)])
+        {
+            for classes in [3, 5000] {
+                let mut row = vec![if bad == 0.0 { 0.0 } else { 1.0 }; 2 * classes];
+                row[..classes].fill(1.0);
+                row[2 * classes - 1] = bad;
+                let weights = Tensor::from_vec(row, &[2, classes], &dev);
+                let run =
+                    std::panic::AssertUnwindSafe(|| weights.categorical(count, &mut Rng::new(1)));
+                assert!(
+                    std::panic::catch_unwind(run).is_err(),
+                    "{bad} among {classes} on {dev:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -177,14 +279,27 @@ fn dropout_and_its_gradient_use_one_mask() {
             let values: Vec<f32> = (0..len).map(|i| i as f32 - 2.5).collect();
             let x = Tensor::from_vec(values.clone(), &[len], &dev).requires_grad();
             let y = x.dropout_seeded(0.25, 9);
-            let weights = Tensor::from_vec((0..len).map(|i| 1.0 + i as f32).collect(), &[len], &dev);
+            let weights =
+                Tensor::from_vec((0..len).map(|i| 1.0 + i as f32).collect(), &[len], &dev);
             let g = (&y * &weights).sum().backward();
             let (y, g) = (y.to_vec(), g.get(&x).unwrap().to_vec());
             let keep = 1.0 / 0.75;
             for i in 0..len {
                 let kept = y[i] != 0.0;
-                assert_eq!(y[i], if kept { values[i] * keep } else { 0.0 }, "{i} on {dev:?}");
-                assert_eq!(g[i], if kept { weights.to_vec()[i] * keep } else { 0.0 }, "{i} on {dev:?}");
+                assert_eq!(
+                    y[i],
+                    if kept { values[i] * keep } else { 0.0 },
+                    "{i} on {dev:?}"
+                );
+                assert_eq!(
+                    g[i],
+                    if kept {
+                        weights.to_vec()[i] * keep
+                    } else {
+                        0.0
+                    },
+                    "{i} on {dev:?}"
+                );
             }
             if len > 1000 {
                 let dropped = y.iter().filter(|&&v| v == 0.0).count();
@@ -216,7 +331,11 @@ fn dropout_does_not_hide_what_is_not_finite() {
             for i in 0..N {
                 let want = values[i] * mask[i];
                 let same = y[i] == want || y[i].is_nan() && want.is_nan();
-                assert!(same, "{} times {} gave {} as {dtype:?} on {dev:?}", values[i], mask[i], y[i]);
+                assert!(
+                    same,
+                    "{} times {} gave {} as {dtype:?} on {dev:?}",
+                    values[i], mask[i], y[i]
+                );
             }
         }
     }

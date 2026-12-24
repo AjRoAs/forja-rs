@@ -191,7 +191,6 @@ fn main() -> Result<(), forja::Error> {
         b.run("random bernoulli", || {
             Tensor::bernoulli(&[16, 1024, 1024], 0.5, &mut Rng::new(1), &d)
         });
-        b.run("random dropout", || nn::dropout(&x, 0.1, &mut Rng::new(1)));
     });
 
     no_grad(|| {

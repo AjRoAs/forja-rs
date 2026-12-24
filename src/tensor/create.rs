@@ -112,34 +112,4 @@ impl Tensor {
         let all = &down + &line(SHORT, 0, step);
         all.reshape(&[rows * SHORT]).narrow(0, 0, len)
     }
-    /// `count` classes drawn, with repetition, for each row of weights along the last axis, which
-    /// need not add up to 1: `torch.multinomial(replacement=True)`, as `I32`. Runs on the host.
-    pub fn categorical(&self, count: usize, rng: &mut Rng) -> Tensor {
-        let classes = *self.shape().last().expect("categorical of a scalar");
-        let weights = self.to_vec();
-        let mut out = Vec::with_capacity(weights.len() / classes.max(1) * count);
-        for row in weights.chunks(classes.max(1)) {
-            assert!(
-                row.iter().all(|w| w.is_finite() && *w >= 0.0),
-                "weights are finite and not negative"
-            );
-            let mut total = 0.0;
-            let ends: Vec<f64> = row
-                .iter()
-                .map(|&w| {
-                    total += w as f64;
-                    total
-                })
-                .collect();
-            assert!(total > 0.0, "a row of weights that are all 0");
-            // The first class whose end is past the point: one of weight 0 never is.
-            for _ in 0..count {
-                let point = rng.uniform() as f64 * total;
-                out.push(ends.partition_point(|&end| end <= point) as i32);
-            }
-        }
-        let mut shape = self.0.shape.clone();
-        shape[self.rank() - 1] = count;
-        Tensor::from_i32(out, &shape, self.device())
-    }
 }
