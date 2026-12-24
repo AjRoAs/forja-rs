@@ -1,6 +1,7 @@
 //! Choosing parameters by name: for an optimizer or learning rate of their own
 //! ([`crate::optim::Groups`]), for freezing, for quantizing.
 
+use std::prelude::v1::*;
 use super::{Module, Param};
 use std::sync::Arc;
 

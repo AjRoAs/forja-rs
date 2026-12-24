@@ -27,6 +27,7 @@ forja = { package = "forja-rs", path = "../forja-rs" }
 | Dispositivo | Id | Estado |
 |---|---|---|
 | CPU | `cpu` | Probado en x86-64 |
+| Microcontroladores, sin sistema operativo | `cpu` | Probado solo en QEMU, un Cortex-M4F: [EMBEBIDOS.md](docs/EMBEBIDOS.md) |
 | GPU por Vulkan | `gpu:N` | Probado en NVIDIA y AMD |
 | Navegador, por WebGPU | `gpu:0` | Probado en Chrome y Firefox sobre Linux, con [lecturas asíncronas](docs/BACKENDS.md#navegador) |
 | Navegador, por WebGL 2 | `webgl` | Probado en Chrome (GPU real) y Firefox (por software) sobre Linux, para inferencia |
@@ -95,13 +96,15 @@ forja = { package = "forja-rs", path = "../forja-rs" }
 cargo test                                      # todos los dispositivos visibles
 cargo test --profile quick                      # lo mismo, compila unas 10 veces antes; no sirve para medir velocidad
 FORJA_TEST_DEVICES=cuda:0,xdna cargo test       # solo algunos; falla si no existen
-cargo test --no-default-features                # solo CPU
+cargo test --no-default-features --features std # solo CPU
+cargo test --no-default-features                # sin la biblioteca estándar, como en un microcontrolador
 ```
 
 `tests/dtypes.rs` compara los formatos cuantizados con ggml. `tests/calibrate.rs` compara GPTQ y AWQ con GPTQModel y AutoAWQ, y las matrices de importancia con los archivos de llama.cpp. `tests/blocks.rs` compara los de fuera de GGUF con torchao, microxcaling, bitsandbytes, GPTQModel y ONNX, y ejecuta capas de modelos reales. `tests/quantization.rs` compara los esquemas con torchao y los modelos en 8 bits con onnxruntime. `tests/llm.rs` lee un GGUF escrito por gguf-py con todos los tipos y compara sus valores y la RoPE, también con YaRN, con ggml (`scripts/gen_llm_fixtures.py`), y la atención con caché con la atención entera. `tests/decoder.rs` compara la atención, RMSNorm, SwiGLU y la RoPE en una pasada con bucles en `f64`, y comprueba que escribir en la caché no cambia lo leído antes ni sus clones. `tests/torch_parity.rs` compara con PyTorch cada operación, sus gradientes y 8 pasos de entrenamiento de un transformer. `tests/training.rs` comprueba que reanudar da los mismos pesos y compara con PyTorch planificadores, recorte de gradientes y LoRA.
 
 ## Documentación
 
+- [Microcontroladores y `no_std`](docs/EMBEBIDOS.md): qué funciona, cuánto ocupa y cómo probarlo en QEMU.
 - [Backends](docs/BACKENDS.md): requisitos, estado y cómo probar cada uno.
 - [Comparativa con PyTorch y Burn](docs/COMPARATIVA.md): funciones y tiempos.
 - [Paridad con Burn](docs/PARIDAD-BURN.md): cada función de Burn y su estado en forja-rs.

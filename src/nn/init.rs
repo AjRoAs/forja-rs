@@ -11,6 +11,7 @@
 //! Init::XavierNormal { gain: 1.0 }.apply_to(&layer.params(), &mut rng);
 //! ```
 
+use std::prelude::v1::*;
 use super::Param;
 use crate::{Device, Rng, Tensor};
 

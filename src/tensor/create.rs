@@ -126,7 +126,7 @@ impl Tensor {
         let len = numel(shape);
         assert!(len <= 1 << 31, "{len} random numbers");
         if len == 0 || device.0.host(&device.0.upload(vec![0])).is_some() {
-            use rayon::prelude::*;
+            use crate::rayon::prelude::*;
             let one = |i: usize| {
                 let mut x = (i as u32).wrapping_mul(step).wrapping_add(start);
                 x = (x ^ (x >> 16)).wrapping_mul(MIX[0]) ^ twist;

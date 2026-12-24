@@ -1,11 +1,14 @@
 //! Safetensors files read one tensor at a time: [`SafeFile`].
 
-use super::pytorch::Source;
+use std::prelude::v1::*;
+use super::source::Source;
 use super::{SAME, format_err};
 use crate::{DType, Device, Error, Result, Tensor};
 use safetensors::Dtype;
 use safetensors::tensor::Metadata;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+#[cfg(feature = "std")]
 use std::path::Path;
 
 /// The limit of the format's own library.
@@ -27,13 +30,15 @@ pub struct SafeFile {
 }
 
 impl SafeFile {
+    #[cfg(feature = "std")]
     pub fn open(path: impl AsRef<Path>) -> Result<SafeFile> {
         SafeFile::new(Source::open(path.as_ref())?)
     }
 
-    /// [`SafeFile::open`] from the contents of a file.
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<SafeFile> {
-        SafeFile::new(Source::Bytes(bytes))
+    /// [`SafeFile::open`] from the contents of a file: a `Vec`, or a `&'static [u8]` that the program
+    /// carries, of which only the tensors asked for are copied.
+    pub fn from_bytes(bytes: impl Into<Cow<'static, [u8]>>) -> Result<SafeFile> {
+        SafeFile::new(Source::Bytes(bytes.into()))
     }
 
     fn new(source: Source) -> Result<SafeFile> {

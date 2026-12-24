@@ -11,6 +11,7 @@ pub mod coral;
 #[cfg(feature = "npu")]
 pub mod coreml;
 pub(crate) mod blocks;
+#[cfg(feature = "std")]
 #[cfg_attr(not(any(feature = "native", feature = "gpu")), allow(dead_code))]
 pub mod cache;
 pub mod cpu;
@@ -20,6 +21,7 @@ mod cpu_packed;
 pub(crate) mod dynlib;
 pub(crate) mod elements;
 pub(crate) mod fft;
+#[cfg(feature = "std")]
 #[cfg_attr(not(any(feature = "gpu", feature = "native")), allow(dead_code))]
 pub mod fusion;
 #[cfg(feature = "gpu")]
@@ -42,6 +44,7 @@ pub mod webgl;
 #[cfg(all(feature = "npu", target_os = "linux", target_arch = "x86_64"))]
 pub mod xdna;
 
+use std::prelude::v1::*;
 use crate::{DType, Result};
 use std::any::Any;
 #[cfg(any(feature = "gpu", feature = "native"))]
@@ -462,6 +465,7 @@ pub trait Backend: Send + Sync {
     }
     /// What times the kernels of this device. `None` for those that compute in the host, whose
     /// operations are timed there, and for those that cannot tell.
+    #[cfg(feature = "std")]
     fn clock(&self) -> Option<&dyn crate::profile::Clock> {
         None
     }
@@ -687,28 +691,34 @@ pub trait Backend: Send + Sync {
         None
     }
     /// What generated kernels can take, for a backend that has [`Backend::fused`].
+    #[cfg(feature = "std")]
     fn fusion_limits(&self) -> Option<fusion::Limits> {
         None
     }
     /// Builds the kernel of a chain of operations, to be found by `key`. False when this device has
     /// no compiler.
+    #[cfg(feature = "std")]
     fn compile(&self, _key: &str, _p: &fusion::Program) -> crate::Result<bool> {
         Ok(false)
     }
     /// Runs a kernel that [`Backend::compile`] built, with a new buffer for each output.
+    #[cfg(feature = "std")]
     fn fused(&self, _key: &str, _p: &fusion::Program, _inputs: &[&Buf]) -> Option<Vec<Buf>> {
         None
     }
     /// The layer that puts operations off, if the device has one.
+    #[cfg(feature = "std")]
     fn fuser(&self) -> Option<&fusion::Fuser> {
         None
     }
     /// What records operations as a graph, on the device of [`crate::Device::capture`].
+    #[cfg(feature = "std")]
     fn tape(&self) -> Option<&crate::graph::capture::Tape> {
         None
     }
     /// The runtime that compiles whole graphs for this device, used by
     /// [`crate::graph::Session`]. `None`: graphs run node by node.
+    #[cfg(feature = "std")]
     fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
         None
     }

@@ -622,9 +622,9 @@ equiv: HostTransfer Link* Peak* Throughput* measure* MatmulTile transfer_route |
 equiv: MemoryPoolUsage MemoryReport SlicedPoolReport | `MemoryUsage`
 equiv: DeviceDescription HardwareKind DTypeUsage DTypeUsageSet | `DeviceInfo`, `DeviceKind` y `Device::computes`
 
-[feature] Las features de `burn/Cargo.toml`. En forja-rs: `gpu`, `webgl`, `native` y `npu`, todas activas por defecto porque ninguna pide un SDK.
+[feature] Las features de `burn/Cargo.toml`. En forja-rs: `std`, `gpu`, `webgl`, `native` y `npu`, todas activas por defecto porque ninguna pide un SDK.
 no: default doc | composición de otras features
-falta nostd: std | sin ella Burn compila en `no_std`; forja-rs necesita la librería estándar
+equiv: std | feature `std`: sin ella compila en `no_std` ([EMBEBIDOS.md](EMBEBIDOS.md)), probado en QEMU. No en Cortex-M0, que Burn sí admite
 equiv: instrument persistence | `profile::Profile` y `backend::cache`, siempre compilados: apagados no cuestan nada medible
 equiv: network dataset audio sqlite | features `network`, `datasets`, `audio` y `sqlite` de forja-data
 no: sqlite-bundled | en Burn es ya un alias de `sqlite`; forja-data carga la biblioteca del sistema

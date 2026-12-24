@@ -4,6 +4,7 @@
 //! except that attention keeps `query`, `key` and `value` apart (PyTorch joins them in
 //! `in_proj_weight`) and calls `out_proj` `output`.
 
+use std::prelude::v1::*;
 use super::{
     Activation, CrossCache, Dropout, KvCache, LayerNorm, Linear, Masks, Module, MultiHeadAttention,
     Param, scoped,

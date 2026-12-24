@@ -670,6 +670,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forja-nostd"
+version = "0.1.0"
+dependencies = [
+ "hashbrown 0.16.1",
+ "libm",
+]
+
+[[package]]
 name = "forja-rl"
 version = "0.1.0"
 dependencies = [
@@ -683,6 +691,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "bytemuck",
+ "forja-nostd",
  "gemm",
  "half",
  "js-sys",

@@ -14,6 +14,7 @@ El seguimiento está en el tablero `forja`: `hermes kanban --board forja list`.
 | DX12 y HIP en Windows | PC con Windows | Nunca se han ejecutado |
 | Google Coral | Coral USB, M.2 o PCIe, y `edgetpu_compiler` | Nunca se ha ejecutado, ni compilado un modelo: que el compilador deje operaciones en la CPU, versiones de las librerías |
 | ARM64 | Cualquier placa o Mac | Solo compila |
+| Microcontroladores | Placa con Cortex-M4F o M7F, 1 MB de flash y 128 KB de RAM | Solo se ha ejecutado en QEMU: tiempos, pila y memoria de verdad |
 
 Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 
@@ -55,6 +56,12 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Subgrafos en las NPU:** `If`, `Loop` y `Scan` se ejecutan nodo a nodo; solo se compila lo que queda fuera de ellos y tiene forma conocida.
    - **Fusión automática, lo que falta** ([cómo funciona](BACKENDS.md#fusión-automática)): solo existe en CUDA, HIP, OpenCL y wgpu, no en CPU ni en WebGL. Un producto o una convolución no absorben la activación que los sigue, y los tipos de 8, 16 y 64 bits cortan la cadena. Lanzar de una vez un tramo repetido es la tarjeta `t_b9bfa84e`.
 5. **Integración continua** en Windows, macOS y Linux ARM64.
+   - **Sin `std`, lo que falta** ([EMBEBIDOS.md](EMBEBIDOS.md)):
+     - Cortex-M0 y M0+, que no tienen las operaciones atómicas de `Arc`. Burn usa `portable-atomic`.
+     - Ocupar menos flash: con un `dyn Backend` se enlazan todas las operaciones, unos 660 KB.
+     - Leer los pesos desde la flash sin copiarlos a la RAM.
+     - GGUF y grafos ONNX.
+     - Núcleos con las instrucciones DSP de Arm para pesos de 8 bits.
 6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). La fase 2 está completa; de ONNX faltan las cadenas de texto, `ImageDecoder` y lo que exige 64 bits.
    - De `nn`, lo que queda sin camino rápido: la atención con máscara (relleno, ventana, `softcap`) siempre se compone, y `MultiHeadAttention` usa tres proyecciones separadas. Las capas recurrentes con otras activaciones o recorte no usan `lstm_cell`. No se ha medido la velocidad de las capas nuevas.
    - `adaptive_avg_pool` es un producto de matrices: un NaN se extiende a todo el eje, cosa que en PyTorch no pasa.

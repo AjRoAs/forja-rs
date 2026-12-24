@@ -1,5 +1,6 @@
 //! Loss scaling for training in `F16`.
 
+use std::prelude::v1::*;
 use super::Optimizer;
 use crate::{DType, Device, Error, Grads, Result, Tensor};
 use std::collections::BTreeMap;

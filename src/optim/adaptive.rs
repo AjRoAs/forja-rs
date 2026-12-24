@@ -2,6 +2,7 @@
 //! Adan, Lion and Muon. Each follows the reference named in its documentation, which the tests
 //! compare against.
 
+use std::prelude::v1::*;
 use super::{Rule, Slots, l2, per_parameter};
 use crate::nn::Param;
 use crate::{DType, Tensor};

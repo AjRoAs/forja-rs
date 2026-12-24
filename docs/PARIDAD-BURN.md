@@ -34,10 +34,10 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-autodiff](#burn-autodiff) | 0 | 0 | 9 | 0 | 21 | 30 |
 | [burn-backend-extension](#burn-backend-extension) | 0 | 0 | 0 | 0 | 1 | 1 |
 | [burn-backend](#burn-backend) | 10 | 0 | 33 | 0 | 98 | 141 |
-| [feature](#feature) | 5 | 0 | 33 | 2 | 8 | 48 |
+| [feature](#feature) | 4 | 0 | 34 | 2 | 8 | 48 |
 | [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
-| **Elementos** | 113 | 9 | 964 | 270 | 570 | 1926 |
-| **Con métodos, campos y variantes** | 559 | 82 | 4879 | 523 | 2528 | 8571 |
+| **Elementos** | 112 | 9 | 965 | 270 | 570 | 1926 |
+| **Con métodos, campos y variantes** | 558 | 82 | 4880 | 523 | 2528 | 8571 |
 
 - **Igual:** forja-rs lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja-rs hace lo mismo con otro nombre.
@@ -55,7 +55,6 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | `t_b9bfa84e` | Repetir un tramo sin volver a encolar cada operación | 2 | 5 | 0 |
 | `t_bac63bb1` | Varias GPU, colectivas y modelo repartido | 14 | 71 | 20 |
 | `t_4edf298c` | Ejecución remota y enrutado | 5 | 41 | 1 |
-| `t_ab765b00` | no_std y dispositivos embebidos | 1 | 1 | 0 |
 
 Los de una tarjeta: `python scripts/burn_parity.py --card ID`.
 
@@ -756,13 +755,13 @@ El contrato que cumple cada backend de Burn. El de forja-rs es el trait `Backend
 
 ## feature
 
-Las features de `burn/Cargo.toml`. En forja-rs: `gpu`, `webgl`, `native` y `npu`, todas activas por defecto porque ninguna pide un SDK.
+Las features de `burn/Cargo.toml`. En forja-rs: `std`, `gpu`, `webgl`, `native` y `npu`, todas activas por defecto porque ninguna pide un SDK.
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `std` | sin ella Burn compila en `no_std`; forja-rs necesita la librería estándar | `t_ab765b00` |
 | falta | `remote`, `remote-server`, `remote-websocket` | ejecución remota | `t_4edf298c` |
 | falta | `shard` | tensores repartidos | `t_bac63bb1` |
+| equivalente | `std` | feature `std`: sin ella compila en `no_std` ([EMBEBIDOS.md](EMBEBIDOS.md)), probado en QEMU. No en Cortex-M0, que Burn sí admite |  |
 | equivalente | `instrument`, `persistence` | `profile::Profile` y `backend::cache`, siempre compilados: apagados no cuestan nada medible |  |
 | equivalente | `audio`, `dataset`, `network`, `sqlite` | features `network`, `datasets`, `audio` y `sqlite` de forja-data |  |
 | equivalente | `train`, `tui` | el crate forja-train y su feature `tui` |  |

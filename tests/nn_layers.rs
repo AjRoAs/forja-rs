@@ -1008,8 +1008,9 @@ fn configurations() {
             Activation::Selu,
         ],
     );
-    let path = std::env::temp_dir().join(format!("forja-config-{}.json", std::process::id()));
-    if cfg!(not(target_arch = "wasm32")) {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    {
+        let path = std::env::temp_dir().join(format!("forja-config-{}.json", std::process::id()));
         outer.save(&path).unwrap();
         assert_eq!(Outer::load(&path).unwrap(), outer);
         std::fs::remove_file(&path).unwrap();

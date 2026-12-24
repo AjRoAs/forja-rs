@@ -1,5 +1,6 @@
 //! Model configurations kept as JSON, through the [`config!`](crate::config) macro.
 
+use std::prelude::v1::*;
 use super::{Activation, Init};
 use crate::{Error, Result};
 use serde_json::{Value, json};
@@ -241,15 +242,7 @@ macro_rules! config {
                 <Self as $crate::nn::ConfigValue>::from_value(&value)
             }
 
-            #[allow(dead_code)]
-            pub fn save(&self, path: impl AsRef<std::path::Path>) -> $crate::Result<()> {
-                Ok(std::fs::write(path, self.to_json())?)
-            }
-
-            #[allow(dead_code)]
-            pub fn load(path: impl AsRef<std::path::Path>) -> $crate::Result<Self> {
-                Self::from_json(&std::fs::read_to_string(path)?)
-            }
+            $crate::__config_files!();
         }
 
         impl $crate::nn::ConfigValue for $name {
@@ -290,6 +283,31 @@ macro_rules! config {
     (@new [$($args:tt)*] [$($init:tt)*] $field:ident : $type:ty, $($rest:tt)*) => {
         $crate::config!(@new [$($args)* $field: $type,] [$($init)* $field,] $($rest)*);
     };
+}
+
+/// The methods of [`config!`](crate::config) that use files. A macro, because the features of forja
+/// are not those of the crate that calls the other one.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __config_files {
+    () => {
+        #[allow(dead_code)]
+        pub fn save(&self, path: impl AsRef<std::path::Path>) -> $crate::Result<()> {
+            Ok(std::fs::write(path, self.to_json())?)
+        }
+
+        #[allow(dead_code)]
+        pub fn load(path: impl AsRef<std::path::Path>) -> $crate::Result<Self> {
+            Self::from_json(&std::fs::read_to_string(path)?)
+        }
+    };
+}
+#[cfg(not(feature = "std"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __config_files {
+    () => {};
 }
 
 /// Reads the text of a configuration.

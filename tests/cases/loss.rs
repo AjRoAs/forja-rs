@@ -2,6 +2,8 @@
 
 use forja::loss::{self, CrossEntropy, Ctc, Reduction, Rnnt};
 use forja::{Device, Tensor};
+// For examples/embedded, which has no prelude with it.
+use std::vec::Vec;
 
 const NONE: Reduction = Reduction::None;
 const MEAN: Reduction = Reduction::Mean;

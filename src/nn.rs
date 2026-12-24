@@ -1,5 +1,6 @@
 //! Layers. Parameter names and layouts follow PyTorch, so its state dicts load directly.
 
+use std::prelude::v1::*;
 use crate::{ConvOptions, DType, Device, Rng, Tensor};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};

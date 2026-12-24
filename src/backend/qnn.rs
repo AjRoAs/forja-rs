@@ -9,7 +9,7 @@ use super::dynlib;
 use super::offload::{MatMulEngine, large_product};
 use crate::{Error, Result};
 use qnn_sys::*;
-use rayon::prelude::*;
+use crate::rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};

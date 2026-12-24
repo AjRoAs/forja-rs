@@ -8,9 +8,12 @@
 //! `[input, output]`, and its normalizations have `gamma` and `beta`. [`super::Remap`] renames
 //! and transposes them.
 
-use super::pytorch::{MAX_TENSOR_SIZE, Source};
+use std::prelude::v1::*;
+use super::source::{MAX_TENSOR_SIZE, Source};
 use crate::{DType, Device, Error, Result, Tensor};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+#[cfg(feature = "std")]
 use std::path::Path;
 
 /// `BURN` as a little-endian number.
@@ -233,12 +236,13 @@ pub struct BurnPack {
 }
 
 impl BurnPack {
+    #[cfg(feature = "std")]
     pub fn open(path: impl AsRef<Path>) -> Result<BurnPack> {
         BurnPack::new(Source::open(path.as_ref())?)
     }
 
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<BurnPack> {
-        BurnPack::new(Source::Bytes(bytes))
+    pub fn from_bytes(bytes: impl Into<Cow<'static, [u8]>>) -> Result<BurnPack> {
+        BurnPack::new(Source::Bytes(bytes.into()))
     }
 
     fn new(source: Source) -> Result<BurnPack> {
@@ -516,6 +520,7 @@ pub fn to_bytes(
 }
 
 /// Writes a `.bpk` file, through a temporary file so that it is never half-written.
+#[cfg(feature = "std")]
 pub fn save(path: impl AsRef<Path>, tensors: &BTreeMap<String, Tensor>) -> Result<()> {
     let bytes = to_bytes(tensors, &BTreeMap::new(), &BTreeMap::new())?;
     super::write_atomically(path.as_ref(), &bytes)

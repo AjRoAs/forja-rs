@@ -1,0 +1,36 @@
+# A workspace of its own: it is built for a microcontroller, with panics that stop the program.
+[package]
+name = "forja-embedded"
+version = "0.1.0"
+edition = "2024"
+description = "MNIST on a Cortex-M4F without the standard library"
+
+[[bin]]
+name = "forja-embedded"
+test = false
+bench = false
+
+[[bin]]
+name = "cases"
+test = false
+bench = false
+
+[dependencies]
+cortex-m-rt = "0.7"
+cortex-m-semihosting = "0.5"
+embedded-alloc = { version = "0.6", default-features = false, features = ["llff"] }
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+forja-nostd = { path = "../../crates/forja-nostd" }
+forja = { package = "forja-rs", path = "../..", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# The matrix products, where most of the time goes.
+[profile.release.package.forja-nostd]
+opt-level = 3
+
+[workspace]

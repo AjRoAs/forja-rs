@@ -4,7 +4,8 @@
 //! stored as `[input, output]` in GGUF is a `[output, input]` tensor, the layout of
 //! [`Tensor::matmul_t`] and [`crate::nn::Linear`].
 
-use super::pytorch::{Source, position, stream};
+use super::pytorch::{position, stream};
+use super::source::Source;
 use crate::{DType, Device, Error, Result, Tensor};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -311,7 +312,7 @@ impl Gguf {
 
     /// [`Gguf::open`] from the contents of a file.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Gguf> {
-        Gguf::new(Source::Bytes(bytes))
+        Gguf::new(Source::Bytes(bytes.into()))
     }
 
     fn new(source: Source) -> Result<Gguf> {

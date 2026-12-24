@@ -1,5 +1,6 @@
 //! A linear layer of the quantized checkpoints of Hugging Face.
 
+use std::prelude::v1::*;
 use super::{Module, Param};
 use crate::blocks::bnb_absmax;
 use crate::{BlockFormat, BlockWeight, DType, Device, Error, Result, Tensor};

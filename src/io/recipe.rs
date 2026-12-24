@@ -1,8 +1,10 @@
 //! How weights are stored in memory: [`Storage`], [`Recipe`] and [`Weight`].
 
 use crate::{BlockFormat, BlockWeight, DType, Device, Error, Result, Tensor};
+#[cfg(feature = "std")]
 use regex_lite::Regex;
 use std::fmt;
+use std::prelude::v1::*;
 use std::str::FromStr;
 
 /// Every form a weight can be stored in: a [`DType`], quantized or not, or a [`BlockFormat`].
@@ -156,6 +158,7 @@ impl Storage {
 /// assert_eq!(recipe.to_string(), same.to_string());
 /// # Ok::<(), forja::Error>(())
 /// ```
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, Default)]
 pub struct Recipe {
     float: Option<DType>,
@@ -164,8 +167,10 @@ pub struct Recipe {
 }
 
 /// Matrices with fewer values are not worth quantizing.
+#[cfg(feature = "std")]
 const SMALL: usize = 4096;
 
+#[cfg(feature = "std")]
 impl Recipe {
     pub fn new() -> Recipe {
         Recipe::default()
@@ -254,6 +259,7 @@ impl Recipe {
     }
 }
 
+#[cfg(feature = "std")]
 impl fmt::Display for Recipe {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut parts = Vec::new();
@@ -267,6 +273,7 @@ impl fmt::Display for Recipe {
     }
 }
 
+#[cfg(feature = "std")]
 fn is_linear(name: &str, shape: &[usize]) -> bool {
     let name = name.to_lowercase();
     let other = ["emb", "embd", "norm", "wte", "wpe"]
@@ -351,10 +358,20 @@ impl Weight {
         let t = self.tensor();
         Ok(match to {
             Storage::Plain(d) => {
-                super::imatrix::missing(d)?;
+                missing(d)?;
                 Weight::Tensor(t.to_dtype(d))
             }
             Storage::Blocks(f) => Weight::Blocks(BlockWeight::quantize(&t, f)?),
         })
     }
+}
+
+/// An error if `dtype` cannot do without importances.
+pub(super) fn missing(dtype: DType) -> Result<()> {
+    if dtype.needs_importance() {
+        return Err(Error::Format(format!(
+            "{dtype:?} needs an importance matrix (`Imatrix`), and there is none for this weight"
+        )));
+    }
+    Ok(())
 }

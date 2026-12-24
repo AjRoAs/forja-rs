@@ -2,6 +2,7 @@
 //! weights frozen, even when they are quantized. Linear, convolution and embedding layers take
 //! them, one at a time or by name with [`apply_lora`].
 
+use std::prelude::v1::*;
 use super::{Conv, Conv2d, Embedding, Init, Linear, Module, Param, ParamGroup};
 use crate::{DType, Rng, Tensor, no_grad};
 

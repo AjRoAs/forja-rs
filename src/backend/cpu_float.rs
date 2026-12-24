@@ -4,6 +4,7 @@
 //! Every value is a dot product of two rows that already are contiguous. Several rows of `W` and of
 //! `A` go together, so that one load serves many of them.
 
+use std::prelude::v1::*;
 #[cfg(target_arch = "x86_64")]
 use super::cpu::Aligned;
 use super::cpu::Ptr;
@@ -407,7 +408,7 @@ pub(super) fn product<T: Stored>(a: &[f32], w: &[T], [m, k, n]: [usize; 3], out:
         // SAFETY: the assert above bounds `a` and `out`; `wide` holds `count` rows, and only
         // this task writes their columns.
         unsafe {
-            gemm::gemm(
+            crate::gemm::gemm(
                 m,
                 count,
                 k,
@@ -426,7 +427,7 @@ pub(super) fn product<T: Stored>(a: &[f32], w: &[T], [m, k, n]: [usize; 3], out:
                 false,
                 false,
                 false,
-                gemm::Parallelism::None,
+                crate::gemm::Parallelism::None,
             )
         }
     });

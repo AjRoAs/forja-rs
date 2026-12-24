@@ -179,8 +179,8 @@ fn quantized_formats_match_ggml() {
                 let ggml = error(&y, &product[..y.len()]);
                 let loose = loose(dtype);
                 let limit = match (on_host(&dev), dtype) {
-                    // WebAssembly has no fused multiply-add.
-                    (_, DType::F16) => if cfg!(target_arch = "wasm32") { 2e-6 } else { 1e-6 },
+                    // WebAssembly has no fused multiply-add, and without `std` none is used.
+                    (_, DType::F16) => if cfg!(any(target_arch = "wasm32", not(feature = "std"))) { 2e-6 } else { 1e-6 },
                     (_, DType::BF16) => 5e-3,
                     (true, _) => 1e-6,
                     _ => 1e-2 * loose,
@@ -652,6 +652,7 @@ fn layers_convert_and_half_precision_ones_train() {
 }
 
 #[cfg(not(target_arch = "wasm32"))] // Browsers have no files.
+#[cfg(feature = "std")]
 #[test]
 fn files_keep_types() {
     let cpu = Device::cpu();

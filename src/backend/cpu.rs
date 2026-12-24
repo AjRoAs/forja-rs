@@ -5,7 +5,7 @@ use crate::profile::host;
 use crate::quant;
 use bytemuck::Pod;
 use half::{bf16, f16, slice::HalfFloatSliceExt};
-use rayon::prelude::*;
+use crate::rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -441,8 +441,9 @@ impl<T: Pod> std::ops::DerefMut for Aligned<T> {
     }
 }
 
-/// Windows are packed for about this many values at a time, to stay in the cache.
-const CONV_BLOCK: usize = 64 * 1024;
+/// Windows are packed for about this many values at a time, to stay in the cache. Without `std` the
+/// memory is likely to be scarcer than any cache.
+const CONV_BLOCK: usize = if cfg!(feature = "std") { 64 * 1024 } else { 1024 };
 
 pub(super) struct Ptr<T = f32>(pub *mut T);
 unsafe impl<T: Send> Send for Ptr<T> {}
@@ -677,10 +678,10 @@ fn product<T: Pod + Send + Sync>(a: &[T], b: &[T], out: &mut [T], d: MatMul, zer
     let (a_rs, a_cs) = if ta { (1, m) } else { (k, 1) };
     let (b_rs, b_cs) = if tb { (1, k) } else { (n, 1) };
     let ptr = Ptr(out.as_mut_ptr());
-    let run = |i: usize, par: gemm::Parallelism| {
+    let run = |i: usize, par: crate::gemm::Parallelism| {
         // SAFETY: the assert above bounds both inputs; batches write disjoint m*n blocks of `out`.
         unsafe {
-            gemm::gemm(
+            crate::gemm::gemm(
                 m,
                 n,
                 k,
@@ -707,12 +708,12 @@ fn product<T: Pod + Send + Sync>(a: &[T], b: &[T], out: &mut [T], d: MatMul, zer
     if batch >= 4 && batch * work > PAR {
         (0..batch)
             .into_par_iter()
-            .for_each(|i| run(i, gemm::Parallelism::None));
+            .for_each(|i| run(i, crate::gemm::Parallelism::None));
     } else {
         let par = if work > 64 * PAR / 8 {
-            gemm::Parallelism::Rayon(0)
+            crate::gemm::Parallelism::Rayon(0)
         } else {
-            gemm::Parallelism::None
+            crate::gemm::Parallelism::None
         };
         (0..batch).for_each(|i| run(i, par));
     }
@@ -776,9 +777,10 @@ impl Backend for Cpu {
         format!(
             "CPU ({}, {} threads)",
             std::env::consts::ARCH,
-            rayon::current_num_threads()
+            crate::rayon::current_num_threads()
         )
     }
+    #[cfg(feature = "std")]
     fn memory(&self) -> Option<crate::DeviceMemory> {
         // Without the file, on other systems, nobody knows.
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -1251,7 +1253,7 @@ impl Backend for Cpu {
                 // SAFETY: the assert above bounds the kernel, `cols` holds `k * p` values, and
                 // blocks write disjoint `out x p` parts of `out`.
                 unsafe {
-                    gemm::gemm(
+                    crate::gemm::gemm(
                         p,
                         c.out,
                         k,
@@ -1270,7 +1272,7 @@ impl Backend for Cpu {
                         false,
                         false,
                         false,
-                        gemm::Parallelism::None,
+                        crate::gemm::Parallelism::None,
                     )
                 }
             },
@@ -1293,7 +1295,7 @@ impl Backend for Cpu {
         // would leave threads idle on small batches. A block of output rows multiplies its part
         // of the gradient by the kernel, `[lines, positions] = W^T G`, and adds the windows back
         // into the image. Blocks of one image overlap, so they run in order.
-        let groups = (2 * rayon::current_num_threads())
+        let groups = (2 * crate::rayon::current_num_threads())
             .div_ceil(c.n)
             .clamp(1, c.c);
         let per = c.c.div_ceil(groups);
@@ -1322,7 +1324,7 @@ impl Backend for Cpu {
                     // SAFETY: the assert above bounds `g` and the kernel; `cols` holds
                     // `lines * p` values.
                     unsafe {
-                        gemm::gemm(
+                        crate::gemm::gemm(
                             p,
                             lines.len(),
                             c.out,
@@ -1341,7 +1343,7 @@ impl Backend for Cpu {
                             false,
                             false,
                             false,
-                            gemm::Parallelism::None,
+                            crate::gemm::Parallelism::None,
                         )
                     }
                     conv_unpack_add(&c, img, base, y0, p / lw, lines.clone(), cols);
@@ -1365,16 +1367,16 @@ impl Backend for Cpu {
         // part. Parts are fixed runs of blocks, so the sum does not depend on scheduling.
         let (rows, blocks) = conv_rows(&c, k);
         let items = c.n * blocks;
-        let parts = rayon::current_num_threads()
+        let parts = crate::rayon::current_num_threads()
             .min(items)
             .min((1 << 24) / size)
             .max(1);
         let per = items.div_ceil(parts);
         let parts = items.div_ceil(per);
         let par = if parts == 1 {
-            gemm::Parallelism::Rayon(0)
+            crate::gemm::Parallelism::Rayon(0)
         } else {
-            gemm::Parallelism::None
+            crate::gemm::Parallelism::None
         };
         let partial: Vec<Buf> = (0..parts)
             .into_par_iter()
@@ -1389,7 +1391,7 @@ impl Backend for Cpu {
                     // SAFETY: the assert above bounds `g`; `acc` holds `out * k` values and
                     // `cols` `k * p`. The first block overwrites `acc`, the others add to it.
                     unsafe {
-                        gemm::gemm(
+                        crate::gemm::gemm(
                             k,
                             c.out,
                             p,

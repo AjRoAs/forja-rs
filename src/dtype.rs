@@ -1,3 +1,5 @@
+use std::prelude::v1::*;
+
 /// How the elements of a tensor are stored.
 ///
 /// Operations compute in `F32` or `I32`, the *lane* of a type. The other types save memory or

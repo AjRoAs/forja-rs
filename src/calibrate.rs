@@ -15,7 +15,7 @@
 
 use crate::{BlockWeight, DType, Device, Error, Result, Tensor, no_grad};
 use half::f16;
-use rayon::prelude::*;
+use crate::rayon::prelude::*;
 use serde_json::{Value as Json, json};
 
 fn bad(why: String) -> Error {

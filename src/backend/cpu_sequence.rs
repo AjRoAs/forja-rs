@@ -153,7 +153,7 @@ fn product(
     assert!(stride >= k && a.len() >= (m - 1) * stride + k && b.len() >= k * n && c.len() >= m * n);
     // SAFETY: the assert bounds the three matrices.
     unsafe {
-        gemm::gemm(
+        crate::gemm::gemm(
             m,
             n,
             k,
@@ -172,7 +172,7 @@ fn product(
             false,
             false,
             false,
-            gemm::Parallelism::None,
+            crate::gemm::Parallelism::None,
         )
     }
 }

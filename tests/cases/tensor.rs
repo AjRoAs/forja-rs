@@ -1,6 +1,8 @@
 //! The cases of tests/tensor_ops.rs, which the browser check (examples/web) also runs.
 
 use forja::{Coordinates, DType, Device, Interpolation, PadMode, Resize, ScatterReduce, Tensor, s};
+// For examples/embedded, which has no prelude with it.
+use std::vec::Vec;
 
 fn ints(values: &[i32], shape: &[usize], dev: &Device) -> Tensor {
     Tensor::from_i32(values.to_vec(), shape, dev)

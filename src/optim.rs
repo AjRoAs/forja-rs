@@ -11,6 +11,7 @@
 //! the optimizer's statistics in a narrower type, and [`LossScaler`] scales the loss so that small
 //! `F16` gradients do not underflow.
 
+use std::prelude::v1::*;
 use crate::nn::Param;
 use crate::{DType, Error, Grads, Result, Tensor, no_grad};
 use std::collections::{BTreeMap, BTreeSet};

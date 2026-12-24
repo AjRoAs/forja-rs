@@ -1,5 +1,6 @@
 //! Optimizers, schedules and mixed precision against their reference implementations, on every
 //! device, and resuming each from a checkpoint. Fixtures come from scripts/gen_optim_fixtures.py.
+#![cfg_attr(not(feature = "std"), allow(dead_code, unused_imports))]
 
 use forja::nn::{Linear, Module, Param, ParamGroup, scoped};
 use forja::optim::{
@@ -34,7 +35,7 @@ fn devices() -> Vec<Device> {
 }
 
 fn fixtures(dev: &Device) -> BTreeMap<String, Tensor> {
-    io::load(FIXTURES, dev).unwrap()
+    io::from_bytes(&std::fs::read(FIXTURES).unwrap(), dev).unwrap()
 }
 
 #[track_caller]
@@ -561,6 +562,7 @@ fn train(model: &Mlp, opt: &mut dyn Optimizer, x: &Tensor, y: &Tensor, steps: us
 }
 
 /// The condition of phase 7 for every optimizer: interrupted and resumed, the same weights.
+#[cfg(feature = "std")]
 #[test]
 fn every_optimizer_resumes_bit_for_bit() {
     for dev in devices() {

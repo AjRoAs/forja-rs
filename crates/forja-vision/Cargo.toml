@@ -10,7 +10,7 @@ default = []
 image = ["dep:image"]
 
 [dependencies]
-forja = { package = "forja-rs", path = "../..", default-features = false }
+forja = { package = "forja-rs", path = "../..", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"], optional = true }
 rayon = "1.12"
 

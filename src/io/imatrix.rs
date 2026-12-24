@@ -148,7 +148,7 @@ impl Imatrix {
     /// mixture of experts are `[experts, outputs, inputs]`, each expert with its own.
     pub fn quantize(&self, name: &str, w: &Tensor, dtype: DType) -> Result<Tensor> {
         let Some(q) = self.importance(name) else {
-            return missing(dtype).map(|()| w.quantize(dtype, None));
+            return super::recipe::missing(dtype).map(|()| w.quantize(dtype, None));
         };
         let width = w.shape().last().copied().unwrap_or(1);
         if q.len() == width {
@@ -266,16 +266,6 @@ impl Imatrix {
         text(&mut out, self.datasets.last().map_or("", String::as_str));
         out
     }
-}
-
-/// An error if `dtype` cannot do without importances.
-pub(super) fn missing(dtype: DType) -> Result<()> {
-    if dtype.needs_importance() {
-        return Err(Error::Format(format!(
-            "{dtype:?} needs an importance matrix (`Imatrix`), and there is none for this weight"
-        )));
-    }
-    Ok(())
 }
 
 fn from_gguf(g: &Gguf) -> Result<Imatrix> {

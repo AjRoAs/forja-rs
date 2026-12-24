@@ -1,3 +1,5 @@
+use std::prelude::v1::*;
+
 /// SplitMix64. Seeded explicitly, so runs are reproducible on every platform.
 #[derive(Clone, Debug)]
 pub struct Rng(u64);

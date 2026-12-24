@@ -6,11 +6,12 @@
 //!
 //! `value = scale[block] * (table[code] - zero[block])`
 
+use std::prelude::v1::*;
 use crate::backend::blocks::{self as kernels, GPU_LANES, Layout, RUN, Scales, TABLE};
 use crate::backend::elements::{Minifloat, Special};
 use crate::custom::{CustomOp, Kernel};
 use crate::{DType, Device, Error, Result, Tensor, no_grad};
-use rayon::prelude::*;
+use crate::rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
 
 /// A format of [`BlockWeight`]. `DType::MXFP4` is the one Microscaling format that is a [`DType`].

@@ -17,6 +17,7 @@
 //! assert_eq!(q.codes().to_vec_i32(), [-127, 0, 21, 127]);
 //! ```
 
+use std::prelude::v1::*;
 use crate::backend::elements::Minifloat;
 use crate::backend::integer::{Output, Steps};
 use crate::tensor::integer::IntWeights;

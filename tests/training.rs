@@ -1,8 +1,10 @@
 //! Training at scale: resuming, clipping, schedules, LoRA, gradient checkpointing and several
 //! devices. Fixtures come from scripts/gen_train_fixtures.py.
+#![cfg_attr(not(feature = "std"), allow(dead_code, unused_imports))]
 
 use forja::nn::{Linear, Module, Param, TransformerBlock, dropout, lora_params, scoped};
 use forja::optim::{AdamW, Optimizer, Schedule, Sgd, clip_grad_norm, clip_grad_value};
+#[cfg(feature = "std")]
 use forja::parallel::DataParallel;
 use forja::{DType, Device, Rng, Status, Tensor, io};
 use std::collections::BTreeMap;
@@ -32,7 +34,7 @@ fn devices() -> Vec<Device> {
 }
 
 fn fixtures(dev: &Device) -> BTreeMap<String, Tensor> {
-    io::load(FIXTURES, dev).unwrap()
+    io::from_bytes(&std::fs::read(FIXTURES).unwrap(), dev).unwrap()
 }
 
 #[track_caller]
@@ -346,6 +348,7 @@ fn train(
 
 /// The condition of phase 7: an interrupted and resumed run ends with the same weights, bit for
 /// bit.
+#[cfg(feature = "std")]
 #[test]
 fn resumed_training_gives_the_same_weights() {
     for dev in devices() {
@@ -428,6 +431,7 @@ fn checkpointed_blocks_give_the_same_gradients() {
 }
 
 /// Several devices: the gradients of a split batch are those of the whole batch on one device.
+#[cfg(feature = "std")]
 #[test]
 fn data_parallel_matches_one_device() {
     let cpu = Device::cpu();

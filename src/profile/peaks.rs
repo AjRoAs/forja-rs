@@ -3,7 +3,7 @@
 use crate::backend::simd::widest_fma;
 use crate::backend::{Binary, Kernel, MatMul, Reduce, Wgsl};
 use crate::{DType, Device, Result, attempt};
-use rayon::prelude::*;
+use crate::rayon::prelude::*;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
@@ -126,7 +126,7 @@ impl Peaks {
         // The widest loop there is, and a product of matrices, which on some devices is faster.
         let kernel = kernel();
         let (items, lanes) = if on_host {
-            (4 * rayon::current_num_threads(), LANES)
+            (4 * crate::rayon::current_num_threads(), LANES)
         } else {
             (1 << 18, SUMS)
         };

@@ -8,7 +8,7 @@
 
 use super::MatMul;
 use super::offload::MatMulEngine;
-use rayon::prelude::*;
+use crate::rayon::prelude::*;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;

@@ -1,6 +1,7 @@
 //! Layers around activation functions, regularization, and the choice of an activation or a norm
 //! as a value.
 
+use std::prelude::v1::*;
 use super::{BatchNorm, GroupNorm, LayerNorm, Linear, Module, Param, RmsNorm, dropout};
 use crate::{Device, Rng, Tensor};
 use std::sync::Mutex;

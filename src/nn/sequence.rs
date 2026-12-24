@@ -1,6 +1,7 @@
 //! Pieces of autoregressive sequence models: rotary position tables and a key/value cache.
 //! Attention itself, grouped-query included, is [`attention`](super::attention).
 
+use std::prelude::v1::*;
 use super::{AttentionOptions, CausalAlignment, attention_with};
 use crate::{DType, Device, Tensor};
 

@@ -6,7 +6,7 @@
 //! gradient, so the graph holds one operation instead of one for every time step.
 
 use super::*;
-use rayon::prelude::*;
+use crate::rayon::prelude::*;
 use std::pin::Pin;
 
 /// A probability `m * 2^(512 k)`, with `m` between 2^-256 and 2^256, or 0 with `k = -inf`. The

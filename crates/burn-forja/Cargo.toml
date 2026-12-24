@@ -13,7 +13,7 @@ native = ["forja/native"]
 npu = ["forja/npu"]
 
 [dependencies]
-forja = { package = "forja-rs", path = "../..", default-features = false }
+forja = { package = "forja-rs", path = "../..", default-features = false, features = ["std"] }
 # `Device::external` is not in 0.22, the last stable release. A prerelease promises no
 # compatibility with the next one, so the version is exact.
 burn-backend = { version = "=0.23.0-pre.4", default-features = false, features = ["std"] }

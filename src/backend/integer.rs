@@ -7,6 +7,7 @@
 //!
 //! Zero points come out of the sum: `S (x - zx)(w - zw) = S xw - zx S w - zw S x + k zx zw`.
 
+use std::prelude::v1::*;
 use super::cpu::Ptr;
 use super::simd::widest_fma;
 use super::threads;

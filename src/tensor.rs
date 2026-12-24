@@ -1,3 +1,4 @@
+use std::prelude::v1::*;
 use crate::backend::{Binary, Buf, Conv, Download, Fold, MatMul, Reduce, Unary, View, Windows};
 use crate::backend::cpu::wide;
 use crate::failure::{caught, fail};

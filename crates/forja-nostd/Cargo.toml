@@ -1,0 +1,15 @@
+[package]
+name = "forja-nostd"
+version = "0.1.0"
+edition = "2024"
+description = "The part of the standard library that forja uses, for targets without it"
+
+[features]
+# One value of `thread_local!` per thread, for programs that do have the standard library. The tests
+# of forja without `std` need it, because they run in threads.
+threads = []
+
+[dependencies]
+# Both are already dependencies of forja.
+hashbrown = "0.16"
+libm = "0.2"

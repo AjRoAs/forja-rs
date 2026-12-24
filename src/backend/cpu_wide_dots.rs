@@ -12,6 +12,7 @@
 // apart and without the instruction set.
 #![allow(clippy::needless_range_loop)]
 
+use std::prelude::v1::*;
 use super::Job;
 use super::x86::{half_at, has_vnni, sum};
 use crate::DType;

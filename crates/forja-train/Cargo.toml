@@ -12,7 +12,7 @@ ctrlc = ["dep:ctrlc"]
 tui = ["dep:ratatui"]
 
 [dependencies]
-forja = { package = "forja-rs", path = "../..", default-features = false }
+forja = { package = "forja-rs", path = "../..", default-features = false, features = ["std"] }
 forja-data = { path = "../forja-data" }
 # `download` is left to whoever uses the perceptual metrics
 forja-metrics = { path = "../forja-metrics", default-features = false }

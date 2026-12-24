@@ -8,18 +8,11 @@
 use super::pickle::{
     Ids, MAX_PICKLE_SIZE, Object, Pickle, Storage, TensorSpec, Value, storage_dtype,
 };
+use super::source::{MAX_TENSOR_SIZE, Source};
 use crate::{DType, Device, Error, Result, Tensor};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read};
 use std::path::Path;
-use std::sync::Mutex;
-
-/// The largest tensor that is read, as in Burn's reader.
-#[cfg(target_pointer_width = "32")]
-pub const MAX_TENSOR_SIZE: u64 = 2 * 1024 * 1024 * 1024;
-/// The largest tensor that is read, as in Burn's reader.
-#[cfg(not(target_pointer_width = "32"))]
-pub const MAX_TENSOR_SIZE: u64 = 10 * 1024 * 1024 * 1024;
 
 /// Containers nested deeper than this, or more items than this, are refused.
 const MAX_DEPTH: usize = 32;
@@ -28,49 +21,6 @@ const MAX_NAME_BYTES: usize = 64 * 1024 * 1024;
 
 fn bad(why: impl std::fmt::Display) -> Error {
     Error::Format(format!("pt: {why}"))
-}
-
-/// A file or its contents, read by position.
-pub(super) enum Source {
-    File(Mutex<std::fs::File>, u64),
-    Bytes(Vec<u8>),
-}
-
-impl Source {
-    pub fn open(path: &Path) -> Result<Source> {
-        let file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
-        Ok(Source::File(Mutex::new(file), len))
-    }
-
-    pub fn len(&self) -> u64 {
-        match self {
-            Source::File(_, len) => *len,
-            Source::Bytes(b) => b.len() as u64,
-        }
-    }
-
-    pub fn check(&self, offset: u64, len: u64) -> Result<()> {
-        match offset.checked_add(len) {
-            Some(end) if end <= self.len() => Ok(()),
-            _ => Err(Error::Format("truncated file".into())),
-        }
-    }
-
-    pub fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
-        self.check(offset, len)?;
-        let len = usize::try_from(len).map_err(|_| Error::Format("too large for this machine".into()))?;
-        match self {
-            Source::File(file, _) => {
-                let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
-                file.seek(SeekFrom::Start(offset))?;
-                let mut out = vec![0; len];
-                file.read_exact(&mut out)?;
-                Ok(out)
-            }
-            Source::Bytes(b) => Ok(b[offset as usize..][..len].to_vec()),
-        }
-    }
 }
 
 /// Reads a range of a [`Source`] in order.
@@ -176,7 +126,7 @@ impl PtFile {
 
     /// [`PtFile::open`] from the contents of a file.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<PtFile> {
-        PtFile::new(Source::Bytes(bytes))
+        PtFile::new(Source::Bytes(bytes.into()))
     }
 
     fn new(source: Source) -> Result<PtFile> {

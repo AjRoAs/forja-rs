@@ -2,6 +2,7 @@
 //! one or two directions, with PyTorch's parameter names. The single-direction functions are
 //! [`rnn`], [`gru`](super::gru) and [`lstm`](super::lstm).
 
+use std::prelude::v1::*;
 use super::more::{CellOptions, gru_cells, lstm_cells};
 use super::{Activation, Module, Param, init, rnn};
 use crate::{Device, Rng, Tensor};

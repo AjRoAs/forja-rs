@@ -32,6 +32,7 @@
 //! assert_eq!(model.params()[0].0, "hidden.0.weight");
 //! ```
 
+use std::prelude::v1::*;
 use super::{LoraTarget, Param, ParamGroup};
 use crate::{Device, Error, Result, Rng, Tensor};
 use std::sync::{Arc, Mutex, PoisonError};

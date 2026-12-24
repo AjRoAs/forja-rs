@@ -4,6 +4,7 @@
 //! native/kernels.c follow the same steps. Values move as bits: a code of up to 32 bits, or two
 //! words for the 64-bit types, and lane values as the bits of an `f32` or an `i32`.
 
+use std::prelude::v1::*;
 use crate::DType;
 
 /// An 8- or 4-bit float: exponent and mantissa bits, bias, and what the top codes mean.

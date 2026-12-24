@@ -16,9 +16,10 @@
 //! rows of `W` into parts: the result is then `parts x m x n`, to be added up. Two more parameters:
 //! `m n` and the groups of 16 per part, whole blocks. The CPU makes one part.
 
+use std::prelude::v1::*;
 use super::cpu::Ptr;
 use super::{CpuKernel, Kernel, Wgsl};
-use rayon::prelude::*;
+use crate::rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
 
 /// Codes per group.
@@ -757,7 +758,7 @@ fn cpu_product(l: &Layout, a: &[f32], w: Stored, out: &mut [f32]) {
         // SAFETY: the assert above bounds `a`; `wide` holds `count` rows of `k`, and only this
         // task writes their columns of `out`.
         unsafe {
-            gemm::gemm(
+            crate::gemm::gemm(
                 m,
                 count,
                 k,
@@ -776,7 +777,7 @@ fn cpu_product(l: &Layout, a: &[f32], w: Stored, out: &mut [f32]) {
                 false,
                 false,
                 false,
-                gemm::Parallelism::None,
+                crate::gemm::Parallelism::None,
             )
         }
     };

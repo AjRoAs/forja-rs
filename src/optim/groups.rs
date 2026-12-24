@@ -1,5 +1,6 @@
 //! Parameter groups: a different optimizer, rate or decay for each part of a model.
 
+use std::prelude::v1::*;
 use super::Optimizer;
 use crate::nn::{Param, ParamGroup};
 use crate::{Error, Grads, Result, Tensor};

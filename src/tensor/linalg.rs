@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::{Error, Result};
-use rayon::prelude::*;
+use crate::rayon::prelude::*;
 
 #[path = "dense.rs"]
 mod dense;

@@ -9,37 +9,41 @@ description = "Small pure-Rust tensor, autograd and neural network library for C
 name = "forja"
 
 [features]
-default = ["gpu", "native", "npu", "webgl"]
+default = ["std", "gpu", "native", "npu", "webgl"]
+# Files, threads, SIMD chosen at run time, profiles and graphs. Without it forja needs only `alloc`, for
+# microcontrollers: see docs/EMBEBIDOS.md
+std = ["dep:gemm", "dep:rayon", "dep:regex-lite", "half/std", "safetensors/std", "serde_json/std"]
 # Vulkan, Metal, DX12 and the browser's WebGPU through wgpu
-gpu = ["dep:wgpu", "dep:pollster", "dep:ash"]
+gpu = ["std", "dep:wgpu", "dep:pollster", "dep:ash"]
 # Browsers without WebGPU; does nothing on other targets
-webgl = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
+webgl = ["std", "dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 # CUDA, HIP and OpenCL; drivers are loaded at run time
-native = ["dep:libloading"]
+native = ["std", "dep:libloading"]
 # AMD XDNA, Intel (OpenVINO), Apple (Core ML) and Qualcomm (QNN) NPUs, and Google Coral
-npu = ["dep:libloading", "dep:libc", "dep:nxrt-qnn-sys", "dep:objc2", "dep:objc2-foundation", "dep:objc2-core-ml"]
+npu = ["std", "dep:libloading", "dep:libc", "dep:nxrt-qnn-sys", "dep:objc2", "dep:objc2-foundation", "dep:objc2-core-ml"]
 # The matrix unit of Apple's CPUs, through instructions that Apple does not document. Never run here
-apple-amx = ["gemm/experimental-apple-amx"]
+apple-amx = ["std", "gemm/experimental-apple-amx"]
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["extern_crate_alloc"] }
-gemm = "0.19"
+forja-nostd = { path = "crates/forja-nostd" }
+gemm = { version = "0.19", optional = true }
 # Already a dependency of gemm; for the error function in `f64`.
 libm = "0.2"
-half = { version = "2.7", features = ["bytemuck"] }
+half = { version = "2.7", default-features = false, features = ["alloc", "bytemuck"] }
 libloading = { version = "0.9", optional = true }
 nxrt-qnn-sys = { version = "=0.1.0-dev.8", optional = true }
-rayon = "1.12"
+rayon = { version = "1.12", optional = true }
 # Without dependencies of its own; for the patterns of `io::Remap`.
-regex-lite = "0.1"
-safetensors = "0.8"
+regex-lite = { version = "0.1", optional = true }
+safetensors = { version = "0.8", default-features = false, features = ["alloc"] }
 # Already a dependency of safetensors; for the metadata of bitsandbytes weights.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", default-features = false, features = ["alloc", "float_roundtrip"] }
 wgpu = { version = "31", optional = true }
 
 # Browsers run one thread, so there the GPU handles can count as Send and Sync, as `Backend` needs.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-gemm = { version = "0.19", features = ["wasm-simd128-enable"] }
+gemm = { version = "0.19", optional = true, features = ["wasm-simd128-enable"] }
 js-sys = { version = "0.3", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 wgpu = { version = "31", optional = true, features = ["fragile-send-sync-non-atomic-wasm"] }
@@ -64,6 +68,11 @@ objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", optional = true }
 objc2-core-ml = { version = "0.3", optional = true }
 
+[dev-dependencies]
+# Tests run in threads, also those without `std`.
+forja-nostd = { path = "crates/forja-nostd", features = ["threads"] }
+rayon = "1.12"
+
 # For examples/web, which is asynchronous: natively and in a browser.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster = "1"
@@ -80,6 +89,91 @@ required-features = ["npu"]
 [[example]]
 name = "ggml"
 required-features = ["native", "npu"]
+
+# What the feature `std` brings: files, graphs, profiles and several devices.
+[[example]]
+name = "devices"
+required-features = ["std"]
+
+[[example]]
+name = "fusion"
+required-features = ["std"]
+
+[[example]]
+name = "mnist"
+required-features = ["std"]
+
+[[example]]
+name = "mnist_small"
+required-features = ["std"]
+
+[[example]]
+name = "onnx_model"
+required-features = ["std"]
+
+[[example]]
+name = "onnx_ops"
+required-features = ["std"]
+
+[[example]]
+name = "onnx_quantized"
+required-features = ["std"]
+
+[[example]]
+name = "profile"
+required-features = ["std"]
+
+[[example]]
+name = "pt"
+required-features = ["std"]
+
+[[example]]
+name = "web"
+required-features = ["std"]
+
+[[example]]
+name = "weights"
+required-features = ["std"]
+
+[[test]]
+name = "calibrate"
+required-features = ["std"]
+
+[[test]]
+name = "capture"
+required-features = ["std"]
+
+[[test]]
+name = "device"
+required-features = ["std"]
+
+[[test]]
+name = "fusion"
+required-features = ["std"]
+
+[[test]]
+name = "graph"
+required-features = ["std"]
+
+[[test]]
+name = "llm"
+required-features = ["std"]
+
+[[test]]
+name = "placement"
+required-features = ["std"]
+
+[[test]]
+name = "quantization"
+required-features = ["std"]
+
+[[test]]
+name = "store"
+required-features = ["std"]
+
+[[test]]
+name = "weights"
+required-features = ["std"]
 
 [[test]]
 name = "xdna_bursts"
@@ -99,6 +193,6 @@ codegen-units = 16
 opt-level = 1
 
 [workspace]
-members = ["crates/forja-data", "crates/forja-metrics", "crates/forja-rl", "crates/forja-train", "crates/forja-vision"]
-# A workspace of its own: forja does not depend on Burn.
-exclude = ["crates/burn-forja"]
+members = ["crates/forja-data", "crates/forja-metrics", "crates/forja-nostd", "crates/forja-rl", "crates/forja-train", "crates/forja-vision"]
+# Workspaces of their own: forja does not depend on Burn, and the other is for a microcontroller.
+exclude = ["crates/burn-forja", "examples/embedded"]

@@ -4,6 +4,7 @@
 //! Masks say what a query **may see**: `true` is visible (PyTorch's `attn_mask` convention; Burn's
 //! boolean masks mean the opposite).
 
+use std::prelude::v1::*;
 use super::{Dropout, KvCache, Linear, Module, Param, attention, dropout};
 use crate::{DType, Device, Rng, Tensor};
 

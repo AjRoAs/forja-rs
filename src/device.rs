@@ -1,4 +1,6 @@
+use std::prelude::v1::*;
 use crate::backend::{Backend, cpu::Cpu};
+#[cfg(feature = "std")]
 use crate::backend::fusion::{self, Fusion};
 use crate::{DType, Error, Result};
 use std::collections::HashMap;
@@ -124,6 +126,7 @@ impl Device {
 
     /// A device that turns models into graphs: it computes on the CPU, and
     /// [`crate::graph::Graph::capture`] records what runs on it. Every call makes another one.
+    #[cfg(feature = "std")]
     pub fn capture() -> Device {
         Device(Arc::new(crate::graph::capture::Tape::default()))
     }
@@ -395,7 +398,10 @@ impl Device {
     /// see [`Gpu::from_wgpu`](crate::backend::gpu::Gpu::from_wgpu). [`Device::open`] does not know
     /// it, so tensors have to share clones of this one.
     pub fn external(backend: impl Backend + 'static) -> Device {
-        Device(fusion::Fuser::wrap(Arc::new(backend)))
+        #[cfg(feature = "std")]
+        return Device(fusion::Fuser::wrap(Arc::new(backend)));
+        #[cfg(not(feature = "std"))]
+        Device(Arc::new(backend))
     }
 
     /// Starts the operations that wait in a queue of the program, also those put off by
@@ -433,10 +439,12 @@ impl Device {
     /// Sets how this device runs chains of element-by-element operations, for all its users, and
     /// returns how it did. GPUs start with [`Fusion::On`], unless the environment variable
     /// `FORJA_FUSION` is `off` or `wait`. Other devices are always [`Fusion::Off`].
+    #[cfg(feature = "std")]
     pub fn set_fusion(&self, mode: Fusion) -> Fusion {
         self.0.fuser().map_or(Fusion::Off, |f| f.set(mode))
     }
     /// What fusion has done on this device, if it has any.
+    #[cfg(feature = "std")]
     pub fn fusion_counts(&self) -> Option<fusion::Counts> {
         self.0.fuser().map(|f| f.counts())
     }

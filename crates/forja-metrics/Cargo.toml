@@ -11,7 +11,7 @@ default = ["download"]
 download = ["dep:forja-data"]
 
 [dependencies]
-forja = { package = "forja-rs", path = "../..", default-features = false }
+forja = { package = "forja-rs", path = "../..", default-features = false, features = ["std"] }
 forja-data = { path = "../forja-data", features = ["network"], optional = true }
 
 [dev-dependencies]

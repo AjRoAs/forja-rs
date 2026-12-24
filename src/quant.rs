@@ -16,6 +16,7 @@ pub(crate) use grids::LEVELS;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use iq::{header as grid_header, is_iq1, points as grid_points, word as grid_word};
 
+use std::prelude::v1::*;
 use crate::DType;
 use half::f16;
 
@@ -304,7 +305,7 @@ pub(crate) fn dequantize(dtype: DType, bytes: &[u8], out: &mut [f32]) {
 /// a row; [`DType::needs_importance`] says which formats need it. `Q8_0`, `MXFP4`, `TQ1_0` and
 /// `TQ2_0` have nothing to choose, so they ignore it.
 pub(crate) fn quantize(dtype: DType, x: &[f32], importance: Option<&[f32]>) -> Vec<u8> {
-    use rayon::prelude::*;
+    use crate::rayon::prelude::*;
     let (group, size) = dtype.block();
     if dtype.is_grid() {
         assert!(

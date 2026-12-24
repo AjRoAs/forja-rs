@@ -5,29 +5,46 @@
 //! llama.cpp.
 
 pub mod burnpack;
+#[cfg(feature = "std")]
 pub mod gguf;
+#[cfg(feature = "std")]
 mod imatrix;
+#[cfg(feature = "std")]
 mod pickle;
+#[cfg(feature = "std")]
 mod pytorch;
 mod recipe;
 mod safe;
+mod source;
+#[cfg(feature = "std")]
 mod store;
+#[cfg(feature = "std")]
 mod weights;
 
 pub use burnpack::BurnPack;
+#[cfg(feature = "std")]
 pub use imatrix::{Activations, Imatrix};
+#[cfg(feature = "std")]
 pub use pickle::MAX_PICKLE_SIZE;
-pub use pytorch::{MAX_TENSOR_SIZE, PtFile, PtFormat, load_pt};
-pub use recipe::{Recipe, Storage, Weight};
+#[cfg(feature = "std")]
+pub use pytorch::{PtFile, PtFormat, load_pt};
+#[cfg(feature = "std")]
+pub use recipe::Recipe;
+pub use recipe::{Storage, Weight};
 pub use safe::SafeFile;
+pub use source::MAX_TENSOR_SIZE;
+#[cfg(feature = "std")]
 pub use store::{Remap, Report, TensorSource};
+#[cfg(feature = "std")]
 pub use weights::{Info, Weights};
 
+use std::prelude::v1::*;
 use crate::nn::Param;
 use crate::optim::Optimizer;
 use crate::{DType, Device, Error, Result, Tensor};
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "std")]
 use std::path::Path;
 
 fn format_err(e: impl std::fmt::Display) -> Error {
@@ -59,6 +76,7 @@ const SAME: [(Dtype, DType); 18] = [
 
 /// Reads every tensor in the type it is stored in. 64-bit types are stored whole and computed in
 /// 32 bits (see [`DType`]).
+#[cfg(feature = "std")]
 pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<BTreeMap<String, Tensor>> {
     from_bytes(&std::fs::read(path)?, device)
 }
@@ -80,12 +98,14 @@ pub fn from_bytes(bytes: &[u8], device: &Device) -> Result<BTreeMap<String, Tens
 
 /// Writes every tensor in its type. The format has no quantized types nor 4- and 2-bit
 /// integers, and an `F4E2M1` tensor must fill whole bytes: others are an error.
+#[cfg(feature = "std")]
 pub fn save(path: impl AsRef<Path>, tensors: &BTreeMap<String, Tensor>) -> Result<()> {
     std::fs::write(path, to_bytes(tensors)?)?;
     Ok(())
 }
 
 /// [`save`] with key-value pairs that describe the file, which [`read_metadata`] returns.
+#[cfg(feature = "std")]
 pub fn save_with_metadata(
     path: impl AsRef<Path>,
     tensors: &BTreeMap<String, Tensor>,
@@ -97,12 +117,14 @@ pub fn save_with_metadata(
 }
 
 /// The metadata of a safetensors file.
+#[cfg(feature = "std")]
 pub fn read_metadata(path: impl AsRef<Path>) -> Result<BTreeMap<String, String>> {
     Ok(SafeFile::open(path)?.metadata().clone())
 }
 
 /// Writes a temporary file next to `path` and renames it, so that an interruption never leaves
 /// a half-written file.
+#[cfg(feature = "std")]
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -147,6 +169,7 @@ fn serialize(
     safetensors::serialize(views, metadata).map_err(format_err)
 }
 
+#[cfg(feature = "std")]
 pub fn save_params(path: impl AsRef<Path>, params: &[(String, Param)]) -> Result<()> {
     save(
         path,
@@ -156,6 +179,7 @@ pub fn save_params(path: impl AsRef<Path>, params: &[(String, Param)]) -> Result
 
 /// Loads every parameter by name, converted to the parameter's type. A missing name or a different shape is an error, and then no
 /// parameter is changed.
+#[cfg(feature = "std")]
 pub fn load_params(path: impl AsRef<Path>, params: &[(String, Param)]) -> Result<()> {
     load_params_from_bytes(&std::fs::read(path)?, params)
 }
@@ -203,6 +227,7 @@ const OPTIM: &str = "optim.";
 ///
 /// It writes a temporary file next to `path` and renames it, so an interruption never leaves a
 /// half-written checkpoint.
+#[cfg(feature = "std")]
 pub fn save_checkpoint(
     path: impl AsRef<Path>,
     params: &[(String, Param)],
@@ -226,6 +251,7 @@ pub fn checkpoint_tensors(
 
 /// Restores what [`save_checkpoint`] wrote into `params` and `optimizer`, and returns the metadata.
 /// On any error neither changes.
+#[cfg(feature = "std")]
 pub fn load_checkpoint(
     path: impl AsRef<Path>,
     params: &[(String, Param)],

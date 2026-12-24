@@ -12,7 +12,7 @@ ctrlc = ["forja-train/ctrlc"]
 tui = ["forja-train/tui"]
 
 [dependencies]
-forja = { package = "forja-rs", path = "../..", default-features = false }
+forja = { package = "forja-rs", path = "../..", default-features = false, features = ["std"] }
 forja-train = { path = "../forja-train", default-features = false }
 
 [dev-dependencies]

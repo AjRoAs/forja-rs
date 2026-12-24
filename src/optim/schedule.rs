@@ -1,5 +1,6 @@
 //! Learning rate as a function of the step, and [`Plateau`], which follows a metric instead.
 
+use std::prelude::v1::*;
 use crate::{Error, Result};
 use std::f64::consts::PI;
 

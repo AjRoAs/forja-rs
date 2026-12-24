@@ -3,6 +3,7 @@
 //! They multiply in integers, as in ggml: every group of activations is rounded to 8 bits with one
 //! scale, so the result differs from the product with the dequantized weights by about 0.5 %.
 
+use std::prelude::v1::*;
 use super::cpu::{Aligned, Ptr};
 use super::threads;
 use crate::DType;

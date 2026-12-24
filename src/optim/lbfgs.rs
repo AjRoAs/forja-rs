@@ -1,5 +1,6 @@
 //! L-BFGS, a quasi-Newton method for full-batch problems.
 
+use std::prelude::v1::*;
 use super::Optimizer;
 use crate::nn::Param;
 use crate::{DType, Device, Error, Grads, Result, Tensor, no_grad};

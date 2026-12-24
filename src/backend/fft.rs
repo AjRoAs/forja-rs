@@ -13,11 +13,12 @@
 //! columns and rows of a matrix, which are short signals. GPUs run one [`Kernel`] per pass, whose
 //! source is generated here for each radix.
 
+use std::prelude::v1::*;
 use super::cpu::{self, Ptr};
 use super::simd::widest_fma;
 use super::{Backend, Buf, Kernel, Wgsl};
 use bytemuck::Zeroable;
-use rayon::prelude::*;
+use crate::rayon::prelude::*;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::f64::consts::TAU;

@@ -1,9 +1,13 @@
 //! Failures of a device, such as a GPU that runs out of memory, as errors: [`attempt`].
 
+use std::prelude::v1::*;
 use crate::{Error, Result};
+#[cfg(feature = "std")]
 use std::cell::Cell;
+#[cfg(feature = "std")]
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
+#[cfg(feature = "std")]
 thread_local!(static ATTEMPTING: Cell<bool> = const { Cell::new(false) });
 
 /// Runs `f` and returns the failures of a device in it as an [`Error`], where they would otherwise
@@ -34,17 +38,20 @@ thread_local!(static ATTEMPTING: Cell<bool> = const { Cell::new(false) });
 ///   there. So do failures in threads that `f` starts, unless they call `attempt` themselves.
 /// - Operations that a GPU has [put off](crate::Fusion) run before it returns, as far as somebody
 ///   still holds their results.
-/// - It needs `panic = "unwind"`, the default everywhere but in WebAssembly.
+/// - It needs `panic = "unwind"`, the default everywhere but in WebAssembly, and the feature `std`:
+///   without it `attempt` only runs `f`.
 /// - The CPU has no such error: when the memory of the host ends, the system stops the program.
 pub fn attempt<T>(f: impl FnOnce() -> T) -> Result<T> {
     caught(|| {
         let out = f();
+        #[cfg(feature = "std")]
         crate::backend::fusion::settle_all();
         out
     })
 }
 
 /// [`attempt`] for a backend, which does not know what was put off before it was called.
+#[cfg(feature = "std")]
 pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T> {
     let before = ATTEMPTING.replace(true);
     let result = catch_unwind(AssertUnwindSafe(f));
@@ -55,9 +62,16 @@ pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T> {
     })
 }
 
+/// Nothing stops a panic here.
+#[cfg(not(feature = "std"))]
+pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T> {
+    Ok(f())
+}
+
 /// Ends an operation that the device could not do.
 #[track_caller]
 pub(crate) fn fail(e: Error) -> ! {
+    #[cfg(feature = "std")]
     if ATTEMPTING.get() {
         // Without the message that a panic prints: the caller of `attempt` has the error.
         resume_unwind(Box::new(e));
@@ -70,7 +84,7 @@ pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 

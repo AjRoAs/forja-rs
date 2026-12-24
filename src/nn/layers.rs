@@ -1,6 +1,7 @@
 //! Pooling, shuffling, local response normalization, distances and deformable convolution as
 //! layers. The operations are methods of [`Tensor`].
 
+use std::prelude::v1::*;
 use super::{Module, Param, init};
 use crate::{ConvOptions, Device, PoolOptions, Rng, Tensor};
 

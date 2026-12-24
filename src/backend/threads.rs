@@ -5,9 +5,10 @@
 //! works too and only waits for tasks that another thread has already taken, so that on a loaded
 //! machine a thread without a core does not hold up the loop.
 
-use rayon::prelude::*;
+use std::prelude::v1::*;
+use crate::rayon::prelude::*;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 /// What each thread runs: a loop over the tasks it gets, with memory of its own around it.
 type Body<'a> = dyn Fn(&mut dyn Iterator<Item = usize>) + Sync + 'a;
 
@@ -29,11 +30,11 @@ pub(super) fn run_with<T>(
         let mut memory = init();
         tasks.for_each(|i| f(&mut memory, i));
     };
-    if tasks <= 1 || rayon::current_num_threads() == 1 {
+    if tasks <= 1 || crate::rayon::current_num_threads() == 1 {
         return body(&mut (0..tasks));
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    if rayon::current_thread_index().is_none() && pool::run(tasks, &body) {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    if crate::rayon::current_thread_index().is_none() && pool::run(tasks, &body) {
         return;
     }
     (0..tasks)
@@ -41,7 +42,7 @@ pub(super) fn run_with<T>(
         .for_each_init(&init, |memory, i| f(memory, i));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod pool {
     use super::Body;
     use std::any::Any;
@@ -148,7 +149,7 @@ mod pool {
     fn pool() -> &'static Pool {
         static POOL: OnceLock<&'static Pool> = OnceLock::new();
         POOL.get_or_init(|| {
-            let threads = cores().min(rayon::current_num_threads());
+            let threads = cores().min(crate::rayon::current_num_threads());
             let pool: &'static Pool = Box::leak(Box::new(Pool {
                 parts: (0..threads).map(|_| Part(AtomicU64::new(0))).collect(),
                 owner: Mutex::new(()),
@@ -274,7 +275,7 @@ mod pool {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

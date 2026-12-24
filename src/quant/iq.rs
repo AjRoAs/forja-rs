@@ -6,6 +6,7 @@
 //! only 7 of 8 signs are stored, the number of negative ones is even. The `IQ1` grid holds -1, 0
 //! and 1, and each group moves them up or down by 1/8.
 
+use std::prelude::v1::*;
 use super::{TINY, grids, part, put_half, widen};
 use crate::DType;
 use std::sync::OnceLock;

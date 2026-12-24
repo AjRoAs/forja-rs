@@ -1,5 +1,6 @@
 //! Quantizing the layers of a whole model: [`Quantizer`].
 
+use std::prelude::v1::*;
 use super::{Module, Param, ParamGroup};
 use crate::io::{Storage, Weight};
 use crate::scheme::Inputs;

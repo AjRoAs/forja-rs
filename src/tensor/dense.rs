@@ -26,7 +26,7 @@ pub(super) trait Real:
     const ONE: Self;
     const EPSILON: f64;
     fn abs(self) -> Self;
-    fn sqrt(self) -> Self;
+    fn root(self) -> Self;
     fn wide(self) -> f64;
     fn from_wide(v: f64) -> Self;
     /// The values of a tensor of this type.
@@ -88,7 +88,7 @@ macro_rules! real {
             fn abs(self) -> $t {
                 self.abs()
             }
-            fn sqrt(self) -> $t {
+            fn root(self) -> $t {
                 self.sqrt()
             }
             fn wide(self) -> f64 {
@@ -249,13 +249,13 @@ pub(super) fn product<T: Real>(c: Mat<T>, add: bool, alpha: T, a: Mat<T>, b: Mat
         return;
     }
     let par = if c.m * c.n * a.n > 1 << 18 {
-        gemm::Parallelism::Rayon(0)
+        crate::gemm::Parallelism::Rayon(0)
     } else {
-        gemm::Parallelism::None
+        crate::gemm::Parallelism::None
     };
     // SAFETY: windows are inside of their matrices, and the assert makes their sizes agree.
     unsafe {
-        gemm::gemm(
+        crate::gemm::gemm(
             c.m,
             c.n,
             a.n,
@@ -440,7 +440,7 @@ pub(super) fn cholesky<T: Real>(a: Mat<T>) -> std::result::Result<(), usize> {
             if i > j {
                 a.set(i, j, v / a.at(j, j));
             } else if v > T::ZERO && v.wide().is_finite() {
-                a.set(j, j, v.sqrt());
+                a.set(j, j, v.root());
             } else {
                 return Err(j);
             }
@@ -460,7 +460,7 @@ fn reflector<T: Real>(x: Mat<T>) -> T {
     // Scaled, so that squares neither overflow nor vanish.
     let scale = largest.max(alpha.abs());
     let squares: f64 = (0..x.m).map(|i| (x.at(i, 0).wide() / scale).powi(2)).sum();
-    let beta = -(scale * squares.sqrt()).copysign(alpha);
+    let beta = -(scale * squares.root()).copysign(alpha);
     for i in 1..x.m {
         x.set(i, 0, T::from_wide(x.at(i, 0).wide() / (alpha - beta)));
     }
@@ -613,7 +613,7 @@ fn orthogonalize_few(w: Mat<f64>, g: Mat<f64>, tol: f64) -> bool {
                 }
                 let (a, b) = (squares[i], squares[j]);
                 let c = dot(w.row(i, 0), w.row(j, 0));
-                if c.abs() <= tol * (a.sqrt() * b.sqrt()) || b == 0.0 {
+                if c.abs() <= tol * (a.root() * b.root()) || b == 0.0 {
                     continue;
                 }
                 done = false;
@@ -653,7 +653,7 @@ fn orthogonalize_pair(w: [Mat<f64>; 2], g: [Mat<f64>; 2], tol: f64) -> bool {
     let near = |i: usize, j: usize| {
         let (a, b) = (gram.at(i, i), gram.at(j, j));
         // Rows of equal length are in order whichever comes first.
-        gram.at(i, j).abs() <= tol * (a.sqrt() * b.sqrt()) && a * (1.0 + 1e-6) >= b
+        gram.at(i, j).abs() <= tol * (a.root() * b.root()) && a * (1.0 + 1e-6) >= b
     };
     if (0..rows).all(|i| (i + 1..rows).all(|j| near(i, j))) {
         return false;
@@ -713,7 +713,7 @@ fn orthogonalize(w: Mat<f64>, g: Mat<f64>, tol: f64) {
                 }
                 orthogonalize_pair([block(w, a), block(w, b)], [block(g, a), block(g, b)], tol)
             });
-            turned |= pairs.reduce(|| false, |a, b| a | b);
+            turned |= pairs.filter(|&turned| turned).count() > 0;
         }
         if !turned {
             return;
@@ -751,7 +751,7 @@ pub(super) fn svd(mut a: Vec<f64>, m: usize, n: usize, tol: f64) -> [Vec<f64>; 3
     let (w, g) = (Mat::new(&mut w, k, n), Mat::new(&mut g, k, k));
     (0..k).for_each(|i| g.set(i, i, 1.0));
     orthogonalize(w, g, tol);
-    let length = |i: usize| dot(w.row(i, 0), w.row(i, 0)).sqrt();
+    let length = |i: usize| dot(w.row(i, 0), w.row(i, 0)).root();
     let lengths: Vec<f64> = (0..k).map(length).collect();
     let mut order: Vec<usize> = (0..k).collect();
     order.sort_by(|&i, &j| lengths[j].total_cmp(&lengths[i]));

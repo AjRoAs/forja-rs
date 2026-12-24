@@ -25,7 +25,7 @@ Diciembre de 2026: PyTorch 2.16.0 y Burn 0.23.0-pre.4. forja-rs es mucho más pe
 | NPU Qualcomm | 🟡 solo en emulador; modelos ONNX enteros | 🟡 solo inferencia, con ExecuTorch | ❌ |
 | Google Coral (Edge TPU) | 🟡 nunca ejecutado; modelos ONNX enteros en 8 bits | 🟡 solo exportando a TensorFlow Lite con otras herramientas | ❌ |
 | Compila sin SDK ni C++ | ✅ | ❌ | 🟡 según el backend: ROCm pide las cabeceras de HIP |
-| Dispositivos sin sistema operativo (`no_std`) | ❌ | 🟡 con ExecuTorch | ✅ en CPU, con `burn-flex` |
+| Dispositivos sin sistema operativo (`no_std`) | 🟡 en CPU, con [entrenamiento y todos los tipos](EMBEBIDOS.md); probado solo en QEMU, y no en Cortex-M0 | 🟡 con ExecuTorch | ✅ en CPU, con `burn-flex`, también en Cortex-M0; sus pruebas compilan para ARM pero se ejecutan en el PC |
 
 ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados. ❌ significa que no aparece en la documentación oficial; puede haber extensiones de terceros.
 
