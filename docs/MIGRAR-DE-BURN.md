@@ -45,7 +45,7 @@ let device = Device::external::<Forja>(ForjaDevice::Cuda(0))?;
   Con `SupervisedTraining` no hace falta: el `Learner` ya lo pone.
 - **64 bits.** La CPU y las NPU calculan en `f64`, `i64` y `u64`. Las GPU guardan esos tipos enteros, pero calculan en 32 bits: `f64` se redondea y los enteros saturan. `device.supports_dtype` responde que no.
 - **Pesos cuantizados.** Funcionan, con los formatos y el redondeo de Burn, pero no ahorran nada: los códigos se quedan en la CPU y el dispositivo recibe los valores en `f32`. Para eso, usa forja-rs directamente (`Tensor::quantize`, GGUF).
-- **Fusión:** Burn no fusiona operaciones en un backend de fuera. En GPU las junta forja-rs por dentro ([cómo](BACKENDS.md#fusión-automática)); los tiempos de abajo son de antes.
+- **Fusión.** Burn no fusiona operaciones en un backend de fuera. Lo hace forja-rs por su cuenta en CUDA, HIP, OpenCL y Vulkan ([cómo](BACKENDS.md#fusión-automática)).
 - **Normalización por lotes al entrenar.** Burn la compone él mismo en un backend de fuera, con unas 20 pasadas por los datos.
 
 ## Qué se ha comprobado
@@ -74,34 +74,45 @@ Burn salta otros 21, marcados `ignore` en su código. En las GPU, además, los t
 
 ## Precisión y tiempos
 
-Los ejemplos de Burn entrenados con cada backend, 23-12-2026. Segundos por época, sin contar la primera, que incluye compilar los núcleos. Ryzen Zen 5 de 10 núcleos y RTX 5060 Ti, también en Vulkan.
+Los ejemplos de Burn entrenados con cada backend, 24-12-2026. Segundos por época, sin contar la primera, que incluye compilar los núcleos. Ryzen Zen 5 de 10 núcleos y RTX 5060 Ti, también en Vulkan. En GPU, dos rondas alternas de 3 épocas: la primera / la segunda.
 
 | Ejemplo | | forja-rs | Burn |
 |---|---|---|---|
-| `custom-training-loop` (convoluciones, lotes de 64) | CUDA | **4,1-5,3** | 8,6-9,7 |
-| | Vulkan | 20-25 | **7,5-11** |
+| `custom-training-loop` (convoluciones, lotes de 64) | CUDA | **2,2-2,6** / **5,4** | 5,2-5,4 / 10-13 |
+| | Vulkan | **6,6-10** / 28-31 | 12-13 / **12-26** |
 | | CPU | **21** | 77 |
-| `mnist` (con normalización por lotes, lotes de 256) | CUDA | 23-25 | **16-19** |
-| | Vulkan | 46-61 | **14-46** |
+| `mnist` (con normalización por lotes, lotes de 256) | CUDA | 17-20 / 23-30 | **13-20** / **13-20** |
+| | Vulkan | 29-37 / 60-99 | **13-14** / **26-30** |
 | | CPU | **736** | 1322 |
-| `text-classification` (transformer, AG News) | CUDA | 59-64 | **48-63** |
-| | Vulkan | 101-175 | **47-54** |
-| | CPU | sin medir | sin medir |
+| `text-classification` (transformer, AG News) | CUDA | **27-28** / 59-76 | 35-44 / sin memoria |
+| | Vulkan | 97-98 / 109-117 | sin memoria / **46-89** |
+| | CPU, segundos por paso | **2,0-4,2** | 5,9-6,1 |
 
-**Son orientativos.** Se midieron antes de que forja-rs hiciera en CUDA las convoluciones con grupos, sus gradientes y las normalizaciones en una pasada. La máquina compilaba otras cosas durante todas las medidas, con una carga de 7 a 50 para 20 hilos, distinta en cada una. En CPU hay una sola medida por casilla. En `custom-training-loop` con CUDA, otra tanda anterior dio 5,7 a Burn, casi lo mismo que forja-rs.
+**Son orientativos.** La máquina y la GPU trabajaban a la vez para otros programas, con una carga de 7 a 36 para 20 hilos. La segunda ronda pilló más carga que la primera, así que solo se comparan casillas de la misma ronda. «Sin memoria» es una ejecución de Burn que falló porque otro programa ocupaba la tarjeta. Las épocas de CPU son del 23-12, con una sola medida.
 
-Precisión en validación, con una o dos ejecuciones por casilla y sin fijar la semilla. En los dos primeros ejemplos los rangos se solapan o casi; en `text-classification` forja-rs queda alrededor de 1 punto por debajo, y con una ejecución por dispositivo no se sabe si es azar:
+- **CUDA:** forja-rs va unas 2 veces más rápido en `custom-training-loop`, 1,3 en `text-classification` (una sola ronda) y hasta 1,8 veces más lento en `mnist`.
+- **Vulkan es el punto flojo de forja-rs:** `mnist` va de 2 a 3 veces más despacio que con Burn, y en `text-classification` también pierde. En `custom-training-loop` ganó una ronda y perdió la otra.
+- **El arranque es más rápido con forja-rs.** Burn compila y afina sus núcleos la primera vez que se ejecuta un programa recién compilado: el primer `mnist` en CUDA tardó 224 s en total, con épocas de 13-20.
+
+### Precisión en validación
 
 | Ejemplo | forja-rs | Burn |
 |---|---|---|
-| `custom-training-loop`, 3 épocas en GPU | 97,1-97,2 % | 97,2-97,3 % |
-| `mnist`, 3 épocas en GPU | 97,5-97,9 % | 97,7-97,8 % |
-| `text-classification`, 5 épocas en GPU | 66,3-66,4 % | 67,1-67,7 % |
+| `custom-training-loop`, 3 épocas en GPU | 97,0-97,3 % | 97,2-97,3 % |
+| `mnist`, 3 épocas en GPU | 97,7-97,8 % | 97,6-97,9 % |
+| `text-classification`, 3 épocas en GPU | 60,4-62,8 % | 57,0-60,7 % |
 
-- **El arranque es más rápido con forja-rs.** Burn compila y afina sus núcleos la primera vez que se ejecuta un programa recién compilado: en `custom-training-loop` con CUDA, una época pasó de 9 a 42-59 s, y la primera de todas tardó 252 s.
-- **Vulkan es el punto flojo de forja-rs:** entrena de 2 a 3 veces más despacio que Burn.
+`text-classification` cambia varios puntos de una ejecución a otra, porque el ejemplo no fija la semilla. Con 5 épocas, tres ejecuciones en CUDA y Vulkan dieron 64,2-66,4 % con forja-rs y otras tres, 67,1-69,4 % con Burn. Para saber si era azar se entrenó el mismo modelo con los mismos lotes en el mismo orden:
 
-Cambios en los ejemplos: el dispositivo y las dependencias, más `set_device` en los dos cargadores de `custom-training-loop`.
+| Prueba, en CUDA | Resultado |
+|---|---|
+| Mismos pesos iniciales, sin dropout, 300 pasos, 2 semillas | la pérdida de cada paso difiere en menos de 0,01 |
+| Mismos pesos iniciales, con dropout, 3000 pasos, 2 semillas | 64,4 y 64,8 % con forja-rs; 64,7 y 64,6 % con Burn |
+| Cada uno con sus pesos iniciales, 3000 pasos, 7 semillas | media de 67,6 % los dos; de 64,4 a 69,1 % y de 65,1 a 70,6 % |
+
+### Cambios en los ejemplos
+
+El dispositivo y las dependencias, más `set_device` en los dos cargadores de `custom-training-loop`.
 
 ## Código de Burn anterior a la 0.22
 

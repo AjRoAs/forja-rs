@@ -99,8 +99,8 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn, su estado en forja-rs y la tarjeta que la cierra. Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
    - **`burn-forja`, el backend para programas de Burn** ([guía](MIGRAR-DE-BURN.md)):
      - Pasar a Burn 0.23 estable cuando salga. Hoy pide exactamente la 0.23.0-pre.4: la 0.22.1 no admite backends de fuera.
-     - Velocidad: Burn no fusiona operaciones en un backend de fuera (en GPU lo hace forja-rs por dentro, sin medir desde Burn), y compone él mismo la normalización por lotes al entrenar (`batch_norm_train`) sin preguntarle.
-     - Vulkan entrena convoluciones de 2 a 3 veces más despacio que el backend Vulkan de Burn.
+     - Normalización por lotes al entrenar: Burn la compone él mismo (`batch_norm_train`) sin preguntarle al backend. En CUDA, su ejemplo `mnist` va hasta 1,8 veces más lento que con el backend de Burn.
+     - Vulkan: `mnist` va de 2 a 3 veces más despacio que con el backend Vulkan de Burn. Puede influir la reserva de buffers, que se vacía entera al pasarse del tope: sin confirmar (tarjeta `t_fff5980f`).
      - Los tensores cuantizados viven en la CPU con los formatos de Burn y se abren en `f32` en el dispositivo.
      - En las NPU no se han ejecutado los tests de Burn, solo el entrenamiento de una red pequeña en la de esta máquina.
    - **Interpolar con NaN:** `Tensor::resize` multiplica por una matriz de pesos, y 0 × NaN extiende un NaN a toda su línea. PyTorch solo toca los vecinos.
