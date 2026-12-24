@@ -473,46 +473,56 @@ Los modelos en 8 bits tienen [su propia tabla](#modelos-en-8-bits).
 
 Para repetirlo: `scripts/bench_quantized.py` y `examples/onnx_quantized.rs`.
 
-### Pesos cuantizados, contra ggml
+### Pesos guardados, contra ggml
 
-Una capa de 4096x4096 con 1, 16 y 256 filas de activaciones, en milisegundos. CPU: ggml con 10 hilos (llama.cpp b13548), en la misma sesión; peor de dos rondas.
+Una capa de 4096x4096 por 1, 16 y 256 filas de activaciones, en milisegundos. CPU: forja-rs y ggml (llama.cpp b13548) por turnos dentro del mismo programa, con 4 hilos cada uno; los de rejilla, con una matriz de importancia de unos. Se reproduce con `cargo run --release --example ggml -- DIR --threads 4 --quiet 5`.
 
-| Pesos | MiB | forja-rs CPU | ggml CPU | forja-rs CUDA |
-|---|---|---|---|---|
-| `f32` | 64 | 1,10 / 3,2 / 12,9 | **0,73 / 0,93 / 9,4** | 0,29 / 0,29 / 0,70 |
-| `f16` | 32 | 0,39 / 1,1 / 11,1 | **0,26 / 0,57 / 9,2** | 0,06 / 0,36 / 0,94 |
-| `bf16` | 32 | 0,42 / 1,2 / 10,6 | **0,28 / 0,42 / 5,1** | 0,05 / 0,26 / 0,94 |
-| `Q8_0` | 17 | 0,15 / 0,61 / **4,3** | **0,11 / 0,45** / 7,2 | 0,07 / 0,49 / 0,89 |
-| `Q4_0` | 9 | 0,14 / 0,59 / **4,5** | **0,09 / 0,54** / 8,7 | 0,06 / 0,47 / 0,86 |
-| `Q4_K` | 9 | **0,11 / 0,44 / 3,4** | 0,22 / 0,62 / 3,9 | 0,06 / 0,48 / 0,87 |
-| `Q5_K` | 11 | **0,13 / 0,45 / 3,6** | 0,25 / 0,70 / 4,1 | 0,07 / 0,48 / 0,87 |
-| `Q6_K` | 13 | **0,14 / 0,48 / 4,0** | 0,32 / 0,90 / 4,5 | 0,07 / 0,48 / 0,88 |
+La máquina no estaba en reposo. Solo cuentan las ráfagas en las que los demás procesos usaron menos de 5 de los 10 núcleos: 8 por lado, de 60 ms cada una. Con 10 hilos no hubo huecos bastantes para la tabla entera. El cociente es forja-rs entre ggml: menos de 1, gana forja-rs.
 
-Los formatos de 2 y 3 bits, los de tabla y los ternarios se midieron con otros procesos cargando la máquina (carga 18-36): forja-rs y ggml alternados por formato, mejor de tres rondas. Valen para comparar dentro de la fila, no con las filas de arriba.
+| Pesos | MiB | forja-rs CPU | ggml CPU | Cociente, mejor tiempo | Cociente, medianas | forja-rs CUDA |
+|---|---|---|---|---|---|---|
+| `f32` | 64 | 0,82 / 2,07 / 28 | 0,92 / 3,42 / 53 | 0,89 / 0,61 / 0,54 | 0,87 / 0,61 / 0,59 | 0,29 / 0,29 / 0,70 |
+| `f16` | 32 | 0,29 / 1,70 / 25 | 0,40 / 3,34 / 47 | 0,74 / 0,51 / 0,53 | 0,81 / 0,58 / 0,54 | 0,06 / 0,36 / 0,94 |
+| `bf16` | 32 | 0,24 / 1,41 / 25 | 0,30 / 1,55 / 24 | 0,80 / 0,91 / 1,04 | 0,72 / 1,00 / 1,02 | 0,05 / 0,26 / 0,94 |
+| `Q8_0` | 17 | 0,17 / 0,73 / 10 | 0,18 / 1,26 / 31 | 0,94 / 0,58 / 0,33 | 1,03 / 0,39 / 0,28 | 0,07 / 0,49 / 0,89 |
+| `Q4_0` | 9 | 0,13 / 0,62 / 9,20 | 0,18 / 1,43 / 46 | 0,72 / 0,44 / 0,20 | 0,72 / 0,37 / 0,22 | 0,06 / 0,47 / 0,86 |
+| `Q4_1` | 10 | 0,14 / 0,71 / 9,73 | 0,18 / 2,96 / 58 | 0,80 / 0,24 / 0,17 | 0,80 / 0,24 / 0,18 | sin medir |
+| `Q5_0` | 11 | 0,15 / 0,68 / 8,90 | 0,22 / 1,63 / 29 | 0,71 / 0,41 / 0,31 | 0,73 / 0,35 / 0,20 | sin medir |
+| `Q5_1` | 12 | 0,17 / 0,73 / 9,74 | 0,24 / 3,44 / 59 | 0,73 / 0,21 / 0,16 | 0,83 / 0,21 / 0,17 | sin medir |
+| `Q2_K` | 5,3 | 0,11 / 0,69 / 9,04 | 0,11 / 0,77 / 12 | 1,05 / 0,90 / 0,77 | 1,00 / 0,82 / 0,96 | 0,07 / 0,47 / 0,86 |
+| `Q3_K` | 6,9 | 0,13 / 0,60 / 10 | 0,15 / 1,11 / 10 | 0,86 / 0,54 / 0,99 | 0,92 / 0,52 / 1,00 | 0,08 / 0,48 / 0,87 |
+| `IQ4_NL` | 9,0 | 0,14 / 0,65 / 9,49 | 0,19 / 1,72 / 35 | 0,75 / 0,38 / 0,27 | 0,72 / 0,28 / 0,25 | 0,06 / 0,48 / 0,87 |
+| `IQ4_XS` | 8,5 | 0,13 / 0,56 / 8,35 | 0,17 / 0,68 / 9,22 | 0,73 / 0,83 / 0,91 | 0,75 / 0,81 / 0,91 | 0,07 / 0,48 / 0,87 |
+| `MXFP4` | 8,5 | 0,15 / 0,63 / 9,15 | 0,19 / 3,02 / 51 | 0,81 / 0,21 / 0,18 | 0,82 / 0,21 / 0,18 | 0,07 / 0,48 / 0,87 |
+| `TQ1_0` | 3,4 | 0,15 / 0,57 / 6,94 | 0,15 / 2,35 / 37 | 1,06 / 0,24 / 0,19 | 0,99 / 0,23 / 0,19 | 0,07 / 0,46 / 0,85 |
+| `TQ2_0` | 4,1 | 0,06 / 0,49 / 7,13 | 0,06 / 0,94 / 16 | 0,93 / 0,53 / 0,46 | 0,87 / 0,47 / 0,44 | 0,06 / 0,46 / 0,85 |
+| `IQ1_S` | 3,1 | 0,26 / 0,74 / 7,70 | 0,25 / 1,02 / 8,13 | 1,02 / 0,72 / 0,95 | 1,17 / 0,66 / 0,80 | 0,06 / 0,46 / 0,85 |
+| `IQ1_M` | 3,5 | 0,19 / 0,61 / 10 | 0,22 / 1,47 / 9,80 | 0,85 / 0,41 / 1,02 | 0,81 / 0,44 / 0,82 | 0,07 / 0,46 / 0,85 |
+| `IQ2_XXS` | 4,1 | 0,21 / 0,58 / 7,38 | 0,24 / 0,98 / 7,66 | 0,85 / 0,59 / 0,96 | 0,79 / 0,54 / 0,85 | 0,06 / 0,46 / 0,85 |
+| `IQ2_XS` | 4,6 | 0,25 / 0,75 / 9,43 | 0,27 / 1,22 / 11 | 0,92 / 0,61 / 0,88 | 0,90 / 0,62 / 0,97 | 0,06 / 0,46 / 0,85 |
+| `IQ2_S` | 5,1 | 0,19 / 0,77 / 9,11 | 0,22 / 1,22 / 11 | 0,86 / 0,63 / 0,84 | 0,85 / 0,56 / 0,98 | 0,06 / 0,47 / 0,86 |
+| `IQ3_XXS` | 6,1 | 0,18 / 0,56 / 8,10 | 0,36 / 1,04 / 9,71 | 0,51 / 0,55 / 0,83 | 0,53 / 0,49 / 0,93 | 0,07 / 0,47 / 0,86 |
+| `IQ3_S` | 6,9 | 0,19 / 0,52 / 6,54 | 0,44 / 0,98 / 6,67 | 0,43 / 0,53 / 0,98 | 0,43 / 0,50 / 0,79 | 0,07 / 0,47 / 0,86 |
+| `Q4_K` | 9 | 0,08 / 0,55 / 7,74 | 0,10 / 0,62 / 11 | 0,85 / 0,88 / 0,73 | 0,93 / 0,78 / 0,75 | 0,06 / 0,48 / 0,87 |
+| `Q5_K` | 11 | 0,14 / 0,59 / 7,91 | 0,18 / 0,74 / 8,18 | 0,81 / 0,79 / 0,97 | 0,73 / 0,69 / 0,86 | 0,07 / 0,48 / 0,87 |
+| `Q6_K` | 13 | 0,12 / 0,73 / 8,92 | 0,14 / 1,10 / 9,09 | 0,89 / 0,66 / 0,98 | 0,98 / 0,60 / 0,96 | 0,07 / 0,48 / 0,88 |
 
-| Pesos | MiB | forja-rs CPU | ggml CPU | forja-rs CUDA |
-|---|---|---|---|---|
-| `Q2_K` | 5,3 | **0,10 / 0,69 / 6,8** | 0,17 / 1,10 / 7,0 | 0,07 / 0,47 / 0,86 |
-| `Q3_K` | 6,9 | 0,28 / **0,87** / 7,2 | **0,20** / 1,25 / **6,4** | 0,08 / 0,48 / 0,87 |
-| `IQ4_NL` | 9,0 | 0,17 / **0,79 / 8,1** | **0,11** / 1,32 / 20,1 | 0,06 / 0,48 / 0,87 |
-| `IQ4_XS` | 8,5 | **0,13 / 0,63 / 5,5** | 0,31 / 1,54 / 7,3 | 0,07 / 0,48 / 0,87 |
-| `MXFP4` | 8,5 | 0,17 / **0,77 / 7,6** | **0,16** / 2,80 / 42,9 | 0,07 / 0,48 / 0,87 |
-| `TQ1_0` | 3,4 | 0,15 / **0,67 / 5,5** | **0,11** / 1,45 / 23,9 | 0,07 / 0,46 / 0,85 |
-| `TQ2_0` | 4,1 | 0,08 / 0,58 / **5,7** | **0,06 / 0,55** / 11,2 | 0,06 / 0,46 / 0,85 |
+Los tiempos de CUDA son de una sesión anterior. Lo que tarda en cuantizar la capa con 20 hilos también:
 
-Los formatos de rejilla, con una matriz de importancia de unos: forja-rs y ggml alternados, mejor de tres rondas, con carga 5-20. La última columna es lo que tarda en cuantizar la capa con 20 hilos.
+| Pesos | Cuantizar, forja-rs / ggml (s) |
+|---|---|
+| `IQ1_S` | **0,25** / 0,32 |
+| `IQ1_M` | **0,31** / 0,36 |
+| `IQ2_XXS` | 0,41 / **0,37** |
+| `IQ2_XS` | 0,68 / **0,46** |
+| `IQ2_S` | 0,25 / 0,25 |
+| `IQ3_XXS` | **0,45** / 0,95 |
+| `IQ3_S` | **0,32** / 0,64 |
 
-| Pesos | MiB | forja-rs CPU | ggml CPU | forja-rs CUDA | Cuantizar, forja-rs / ggml (s) |
-|---|---|---|---|---|---|
-| `IQ1_S` | 3,1 | 0,28 / **0,72 / 4,4** | **0,24** / 1,09 / 5,9 | 0,06 / 0,46 / 0,85 | **0,25** / 0,32 |
-| `IQ1_M` | 3,5 | 0,34 / **0,90** / 6,4 | **0,22** / 1,17 / 6,4 | 0,07 / 0,46 / 0,85 | **0,31** / 0,36 |
-| `IQ2_XXS` | 4,1 | 0,26 / **0,72 / 5,0** | **0,20** / 0,76 / 5,3 | 0,06 / 0,46 / 0,85 | 0,41 / **0,37** |
-| `IQ2_XS` | 4,6 | 0,25 / 0,82 / 5,5 | **0,22** / 0,83 / 5,5 | 0,06 / 0,46 / 0,85 | 0,68 / **0,46** |
-| `IQ2_S` | 5,1 | 0,18 / 0,74 / **5,3** | 0,19 / 0,72 / 5,8 | 0,06 / 0,47 / 0,86 | 0,25 / 0,25 |
-| `IQ3_XXS` | 6,1 | 0,27 / **0,72 / 4,2** | 0,26 / 0,94 / 5,4 | 0,07 / 0,47 / 0,86 | **0,45** / 0,95 |
-| `IQ3_S` | 6,9 | **0,27 / 0,71 / 4,2** | 0,30 / 0,88 / 5,4 | 0,07 / 0,47 / 0,86 | **0,32** / 0,64 |
-
-- **forja-rs gana** en los formatos K, y en `Q8_0` y `Q4_0` con muchas filas. De los nuevos, en todos desde 16 filas salvo `Q3_K` con 256 y `TQ2_0` con 16, y con una fila en `Q2_K` e `IQ4_XS`. ggml gana con una fila en `Q3_K`, los de tabla y los ternarios. En los de rejilla ggml gana con una fila (hasta 1,5 veces, en `IQ1_M`) salvo en los tres últimos, donde forja-rs empata o gana, y con más filas forja-rs gana o empata. **ggml gana** en `f32`, `f16` y `bf16`, y en `Q8_0` y `Q4_0` con pocas.
+- **Ningún formato va más de 1,1 veces más lento que ggml** en el mejor tiempo. Los más justos son `TQ1_0` (1,06) y `Q2_K` y `bf16` (1,04). En medianas solo lo pasa `IQ1_S` con una fila: 1,17, y 1,03 en otra tanda.
+- **Donde más gana:** desde 16 filas en los formatos en bloques de 32 y los ternarios, entre 2 y 6 veces. En los demás, con 256 filas van a la par: ambos hacen el mismo trabajo por peso.
+- **`bf16`:** ggml redondea también las activaciones a `bf16` y su resultado se aparta 2e-3 del exacto. forja-rs las deja en `f32`, y por eso con 256 filas no baja de empatar: hace dos multiplicaciones donde ggml hace una. En huecos sueltos con 10 hilos salió hasta 1,15.
+- **Generar texto** (Qwen3-0.6B, 4 hilos, mediana de 7 rondas con carga 20-25 y mucha dispersión): de 0,83 a 1,04 veces la velocidad de llama.cpp con `Q8_0`, y de 0,86 a 1,07 con `Q4_K_M`. Es de una versión algo anterior de estos kernels.
 - **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0; la única excepción es [un error de ggml en `IQ3_S`](BACKENDS.md#formatos-de-rejilla) que forja-rs no copia. En CPU, los productos también redondean las activaciones a 8 bits, con la escala de los bloques de 32 en `f16` como ggml: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml), y el resultado coincide con el de ggml hasta 1e-6 en todos los formatos (antes de redondear esa escala a `f16`, hasta 1,5e-3 en los de bloques de 32). En GPU no se redondean.
 - **CUDA** no se ha comparado con ggml. Desde 9 filas cuantizadas (17 en `f16` y `bf16`) pasa los pesos a `f32` en una copia temporal de hasta 256 MiB.
 

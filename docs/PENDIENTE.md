@@ -34,6 +34,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
      - Comprobar los kernels WGSL con WebGPU en un navegador.
    - **`forja::calibrate`:** la factorización de GPTQ y el redondeo columna a columna corren en la CPU; falta medir modelos de más de 1.000 millones de parámetros.
    - Avisar a llama.cpp del error de `IQ3_S` con tramos de ceros ([detalle](BACKENDS.md#formatos-de-rejilla)).
+   - Repetir con la máquina en reposo y 10 hilos la [tabla contra ggml](COMPARATIVA.md#pesos-guardados-contra-ggml): se midió con 4, entre otros procesos.
    - Productos en CPU sin AVX-512, y en ARM: los kernels rápidos para pocas filas solo existen para AVX-512, y no se han comparado con ggml en un procesador que no lo tenga.
    - Productos `int8` dentro de las NPU. Hoy la de AMD recibe los pesos `bf16` tal cual; los cuantizados se pasan antes a `f32`.
    - Convolución, atención y demás operaciones con pesos cuantizados sin pasarlos a `f32`.
