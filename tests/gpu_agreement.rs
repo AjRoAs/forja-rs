@@ -341,7 +341,7 @@ fn grouped_and_dilated_convolutions_agree_with_the_cpu() {
 fn large_grouped_and_strided_convolutions_agree_with_the_cpu() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(25);
-    let cases: [(&[usize], &[usize], usize, ConvOptions); 15] = [
+    let cases: [(&[usize], &[usize], usize, ConvOptions); 17] = [
         (&[2, 30, 700], &[35, 6, 9], 5, ConvOptions::default().padding(&[4])),
         (&[3, 21, 900], &[13, 21, 3], 1, ConvOptions::default().padding(&[3]).dilation(&[3])),
         (&[2, 18, 61, 58], &[27, 6, 3, 4], 3, ConvOptions::default().stride(&[2, 1]).padding(&[1, 2])),
@@ -357,6 +357,9 @@ fn large_grouped_and_strided_convolutions_agree_with_the_cpu() {
         (&[2, 11, 90, 91], &[1, 11, 3, 2], 1, ConvOptions::default().padding(&[1, 1])),
         (&[2, 1, 122, 121], &[14, 1, 3, 3], 1, ConvOptions::default().stride(&[2, 2])),
         (&[2, 6, 122, 121], &[3, 2, 3, 3], 3, ConvOptions::default()),
+        // Work items with four tiles of filters, going forward and in the gradient of the image.
+        (&[2, 150, 21, 23], &[133, 150, 1, 1], 1, ConvOptions::default()),
+        (&[1, 131, 33, 35], &[262, 131, 3, 3], 1, ConvOptions::default().stride(&[2, 2]).padding(&[1, 1])),
         // The gradient of the image falls back to copies.
         (&[2, 24, 4000], &[6, 12, 5], 2, ConvOptions::default().stride(&[3])),
         (&[2, 24, 4000], &[6, 24, 3], 1, ConvOptions::default().stride(&[2]).dilation(&[3])),
@@ -415,7 +418,7 @@ fn max_pooling_agrees_with_the_cpu() {
 fn lstm_agrees_with_the_cpu() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(17);
-    for (batch, time, hidden) in [(1, 7, 5), (3, 20, 64), (2, 9, 80), (2, 9, 81), (2, 9, 128), (2, 9, 129), (3, 20, 256), (1, 3, 601)] {
+    for (batch, time, hidden) in [(1, 7, 5), (3, 20, 64), (2, 9, 80), (2, 9, 81), (2, 9, 128), (2, 9, 129), (3, 20, 256), (1, 3, 601), (7, 4, 130), (17, 4, 132)] {
         let mut r = |shape: &[usize]| &Tensor::randn(shape, &mut rng, &cpu) * 0.3;
         let x = r(&[batch, time, 11]);
         let state = [r(&[batch, hidden]), r(&[batch, hidden])];

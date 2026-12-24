@@ -10,10 +10,12 @@ use crate::backend::planar::Planar;
 
 /// Work items per side of a workgroup.
 const SIDE: usize = 8;
-/// Pixels of the output that a work item computes, for one or two tiles of filters. They are `SIDE`
-/// apart, and so are its tiles: then every load of the work items that run together reads
-/// neighbouring vectors, which makes the product a third faster.
-const PIXELS: usize = 8;
+/// Pixels of the output that a work item computes, by its tiles of filters. They are `SIDE` apart,
+/// and so are the tiles: then every load of the work items that run together reads neighbouring
+/// vectors, which makes the product a third faster.
+fn pixels(tiles: usize) -> usize {
+    if tiles == 4 { 4 } else { 8 }
+}
 /// Words of windows up to which copying them costs less than packing the image and the kernel.
 const FEW: usize = 1 << 17;
 /// Work items that a kernel gradient should have, and the fewest windows for one of them.
@@ -62,17 +64,24 @@ struct Launch {
 }
 
 impl Launch {
-    /// The product of `[images, channels, filters]` for `pixels` pixels, with the channels cut into
+    /// The product of `[images, channels, filters]` for `count` pixels, with the channels cut into
     /// about `parts`. `None` if it takes more groups than there can be.
-    fn new([n, from, to]: [usize; 3], parts: usize, pixels: usize) -> Option<Launch> {
+    fn new([n, from, to]: [usize; 3], parts: usize, count: usize) -> Option<Launch> {
         let (blocks, fours) = (from.div_ceil(4), to.div_ceil(4));
-        let tiles = if to == 1 { 0 } else { fours.min(2) };
+        // As many as fill a workgroup.
+        let tiles = match fours {
+            _ if to == 1 => 0,
+            1 => 1,
+            2..32 => 2,
+            _ => 4,
+        };
+        let across = SIDE * pixels(tiles);
         let step = blocks.div_ceil(parts);
         let parts = blocks.div_ceil(step);
         // Images past what one axis of a dispatch covers are cut into slabs.
-        let slab = pixels.min(MAX_GROUPS * SIDE * PIXELS);
-        let slabs = pixels.div_ceil(slab);
-        let size = [slab.div_ceil(SIDE * PIXELS), fours.div_ceil(SIDE * tiles.max(1)), n * parts * slabs];
+        let slab = count.min(MAX_GROUPS * across);
+        let slabs = count.div_ceil(slab);
+        let size = [slab.div_ceil(across), fours.div_ceil(SIDE * tiles.max(1)), n * parts * slabs];
         let fits = size.iter().all(|&g| g <= MAX_GROUPS);
         fits.then(|| Launch { size: size.map(|g| g as u32), tiles, slab, slabs, parts, step })
     }
@@ -163,8 +172,8 @@ impl Gpu {
     }
 
     /// The kernel `[out, c / groups, kh, kw]` from the output gradient and the image. A work item
-    /// adds up, over a part of the windows of all images, the products of one tap for 4 channels and
-    /// one or two tiles of filters. Never `None` where [`Gpu::conv_in_place`] is not.
+    /// adds up, over a part of the windows of all images, the products of one tap for 8 channels and
+    /// up to 4 tiles of filters. Never `None` where [`Gpu::conv_in_place`] is not.
     pub(super) fn conv_weight_grad(&self, g: &Buf, x: &Buf, c: Planar) -> Option<Buf> {
         if is_small(&c) {
             return None;
@@ -175,10 +184,14 @@ impl Gpu {
         let [n, from, to] = split(&c);
         let ([ph, pw], [lh, lw]) = (c.padded_size(), c.windows());
         let (blocks, fours, taps) = (from.div_ceil(4), to.div_ceil(4), c.kernel[0] * c.kernel[1]);
-        let tiles = fours.min(2);
+        let tiles = match fours {
+            1 => 1,
+            2..4 => 2,
+            _ => 4,
+        };
         let image = self.pack_image(x, [n, from], c.size, [ph, pw], [c.padding; 2]);
         let grad = self.pack_image(g, [n, to], [lh, lw], [lh, lw], [0; 2]);
-        let items = c.groups * fours.div_ceil(tiles) * blocks * taps;
+        let items = c.groups * fours.div_ceil(tiles) * blocks.div_ceil(2) * taps;
         let count = c.n * lh * lw;
         // A small kernel leaves the GPU idle: the windows are then cut, and summed after.
         let parts = (GRAD_ITEMS / items).clamp(1, count.div_ceil(GRAD_PART));
@@ -289,12 +302,13 @@ impl Gpu {
     }
 }
 
-/// The product of the packed image `x` and kernel `w`: a work item computes [`PIXELS`] pixels of
+/// The product of the packed image `x` and kernel `w`: a work item computes [`pixels`] of
 /// `tiles` times 4 filters, `r` pixel by tile, from a part of the channels. With 0 tiles there is a
 /// single filter, and `r` has a value per pixel. `plain` if the taps, the kernel and the result have
 /// no gaps: large images take up to a fifth less time without those steps.
 fn product(tiles: usize, plain: bool) -> String {
     let single = tiles == 0;
+    let count = pixels(tiles);
     let tiles = tiles.max(1);
     let mut s = header("f32", &[("x", "vec4<f32>"), ("w", "vec4<f32>")]);
     s += &format!(
@@ -312,10 +326,10 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
     let next = select(0u, {SIDE}u * taps, tile + {SIDE}u < fours);
     let start = (img % p[6] * fours + tile) * taps + p[25] * 4u;
 ",
-        SIDE * PIXELS,
+        SIDE * count,
         SIDE * tiles
     );
-    for h in 0..PIXELS / 4 {
+    for h in 0..count / 4 {
         let step = |j: usize| (4 * h + j) * SIDE;
         s += &format!(
             "    let pixel{h} = min(first + vec4<u32>({}u, {}u, {}u, {}u), vec4<u32>(l - 1u));
@@ -327,7 +341,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
             step(3)
         );
     }
-    for j in 0..PIXELS {
+    for j in 0..count {
         for t in 0..tiles {
             s += &format!("    var r{j}{t} = {}();\n", if single { "f32" } else { "vec4<f32>" });
         }
@@ -336,7 +350,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
         s += "    var k = start + low * p[9] * 4u;\n";
     }
     s += "    for (var b = low; b < min(blocks, low + p[3]); b++) {\n    for (var u = 0u; u < kh; u++) {\n";
-    let halves = |line: &dyn Fn(usize) -> String| (0..PIXELS / 4).map(line).collect::<String>();
+    let halves = |line: &dyn Fn(usize) -> String| (0..count / 4).map(line).collect::<String>();
     if !plain {
         s += "    var k = start + (b * p[9] + u * p[27]) * 4u;\n";
         s += &halves(&|h| format!("    var at{h} = corner{h} + b * p[7] + u * p[22];\n"));
@@ -350,7 +364,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
             s += &format!("        let w{i}{t} = w[k + {t}u * next + {i}u];\n");
         }
     }
-    for j in 0..PIXELS {
+    for j in 0..count {
         s += &format!("        let x{j} = x[at{}[{}]];\n", j / 4, j % 4);
         if single {
             s += &format!("        r{j}0 += dot(w00, x{j});\n");
@@ -369,7 +383,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
         s += &halves(&|h| format!("        at{h} += vec4<u32>(p[24]);\n"));
     }
     s += "    }\n    }\n    }\n    let base = whole * out * p[8] + p[15];\n    let count = min(p[0] - across, l - first);\n";
-    for j in 0..PIXELS {
+    for j in 0..count {
         let (h, lane) = (j / 4, j % 4);
         let to = if plain {
             format!("pixel{h}[{lane}]")
@@ -394,26 +408,37 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
     s + "}"
 }
 
-/// The kernel gradient from the packed image `x` and output gradient `grad`: `r` tile by filter
-/// holds the sums for 4 channels.
+/// The kernel gradient from the packed image `x` and output gradient `grad`: `r` tile by filter by
+/// block holds the sums for 4 channels.
 fn weight_grad(tiles: usize) -> String {
-    let each =
-        |line: &dyn Fn(usize, usize) -> String| -> String { (0..4 * tiles).map(|f| line(f / 4, f % 4)).collect() };
-    let sums = each(&|t, f| format!("var r{t}{f} = vec4<f32>();\n"));
-    let loads: String = (0..tiles).map(|t| format!("let g{t} = grad[to + {t}u * next];\n")).collect();
-    let adds = each(&|t, f| format!("r{t}{f} = fma(vec4<f32>(g{t}[{f}]), v, r{t}{f});\n"));
-    let rows = each(&|t, f| format!("r{t}{f}, "));
     let filters = 4 * tiles;
+    let each = |line: &dyn Fn(usize, usize, usize) -> String| -> String {
+        (0..2 * filters).map(|e| line(e / 2 / 4, e / 2 % 4, e % 2)).collect()
+    };
+    let sums = each(&|t, f, b| format!("var r{t}{f}{b} = vec4<f32>();\n"));
+    let more: String = (1..tiles)
+        .map(|t| format!("// Past the last filter, a tile repeats the first one and is not written.\nlet next{t} = select(0u, {t}u * area, tile + {t}u < p[4]);\n"))
+        .collect();
+    let loads: String = (0..tiles)
+        .map(|t| format!("let g{t} = grad[to{}];\n", if t > 0 { format!(" + next{t}") } else { String::new() }))
+        .collect();
+    let adds = each(&|t, f, b| format!("r{t}{f}{b} = fma(vec4<f32>(g{t}[{f}]), v{b}, r{t}{f}{b});\n"));
+    let writes: String = (0..filters)
+        .map(|f| {
+            format!("put(row + {f}u * step, tile * 4u + {f}u, block * 4u, r{t}{e}0, r{t}{e}1);\n", t = f / 4, e = f % 4)
+        })
+        .collect();
     elementwise(
         "f32",
         &[("x", "vec4<f32>"), ("grad", "vec4<f32>")],
         &format!(
-            "let tap = i % p[2]; let block = i / p[2] % p[3]; let rest = i / p[2] / p[3];
+            "let pairs = (p[3] + 1u) / 2u;
+let tap = i % p[2]; let block = i / p[2] % pairs * 2u; let rest = i / p[2] / pairs;
 let across = (p[4] + {tiles}u - 1u) / {tiles}u;
 let tile = rest % across * {tiles}u; let group = rest / across % p[5]; let part = rest / across / p[5];
 let lh = p[8]; let lw = p[9]; let area = lh * lw;
-// Past the last filter, a tile repeats the first one and is not written.
-let next = select(0u, area, tile + 1u < p[4]);
+{more}// The same for the second block of channels.
+let second = select(0u, p[12], block + 1u < p[3]);
 let corner = block * p[12] + tap / p[13] * p[14] + tap % p[13] * p[15];
 {sums}var win = part * p[6];
 let last = min(win + p[6], p[7]);
@@ -424,21 +449,21 @@ while (win < last) {{
     var at = img * p[3] * p[12] + corner + line % lh * p[10] + col * p[11];
     var to = (img * p[4] + tile) * area + line % lh * lw + col;
     for (var e = 0u; e < run; e++) {{
-        let v = x[at];
+        let v0 = x[at]; let v1 = x[at + second];
         {loads}{adds}at += p[11];
         to++;
     }}
     win += run;
 }}
-let rows = array<vec4<f32>, {filters}>({rows});
-for (var j = 0u; j < {filters}u; j++) {{
-    let f = tile * 4u + j;
-    if (f >= p[16]) {{ break; }}
-    let four = rows[j];
-    for (var e = 0u; e < min(4u, p[17] - block * 4u); e++) {{
-        o[part * p[18] + ((group * p[16] + f) * p[17] + block * 4u + e) * p[2] + tap] = four[e];
-    }}
-}}"
+let step = p[17] * p[2];
+let row = part * p[18] + (group * p[16] + tile * 4u) * step + tap;
+{writes}"
         ),
-    )
+    ) + "fn put(at: u32, f: u32, first: u32, a: vec4<f32>, b: vec4<f32>) {
+    if (f >= p[16]) { return; }
+    for (var e = 0u; e < min(4u, p[17] - first); e++) { o[at + (first + e) * p[2]] = a[e]; }
+    if (first + 4u < p[17]) {
+        for (var e = 0u; e < min(4u, p[17] - first - 4u); e++) { o[at + (first + 4u + e) * p[2]] = b[e]; }
+    }
+}\n"
 }
