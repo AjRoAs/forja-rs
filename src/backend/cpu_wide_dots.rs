@@ -146,13 +146,16 @@ unsafe fn open(
     }
 }
 
-/// 64 elements of a grid whose points have 8, read one by one.
+/// 64 elements of a grid whose points have 8, read one by one. The 8 numbers are below the count of
+/// points: every caller masks them to 9, 10 or 11 bits.
 #[inline(always)]
 unsafe fn eight_points(dtype: DType, i: &[u16; 8]) -> __m512i {
     unsafe {
+        // Volatile, or the compiler takes them out of the register that was stored, one by one.
+        let at = |a: usize| std::ptr::read_volatile(&i[a]) as usize;
         let pair = |a: usize| {
-            let low = _mm_loadl_epi64(grid_word(dtype, i[a] as usize).cast());
-            let high = grid_word(dtype, i[a + 1] as usize);
+            let low = _mm_loadl_epi64(grid_word(dtype, at(a)).cast());
+            let high = grid_word(dtype, at(a + 1));
             _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(low), high.cast()))
         };
         let a = _mm256_inserti128_si256(_mm256_castsi128_si256(pair(0)), pair(2), 1);
@@ -161,11 +164,20 @@ unsafe fn eight_points(dtype: DType, i: &[u16; 8]) -> __m512i {
     }
 }
 
+/// In one cache line, or the loads would wait for a store in two parts.
+#[repr(align(64))]
+struct Numbers([u16; 32]);
+
 /// 32 numbers of points, in memory: a load for each is cheaper than taking them out of a register.
 #[inline(always)]
-unsafe fn numbers(v: __m512i) -> [[u16; 8]; 4] {
-    let mut out = [[0; 8]; 4];
-    unsafe { _mm512_storeu_si512(out.as_mut_ptr().cast(), v) };
+unsafe fn numbers(v: __m512i) -> Numbers {
+    let mut out = Numbers([0; 32]);
+    // By halves: some processors store 32 bytes at a time, and pass them on to the loads sooner.
+    unsafe {
+        let to = out.0.as_mut_ptr();
+        _mm256_store_si256(to.cast(), _mm512_castsi512_si256(v));
+        _mm256_store_si256(to.add(16).cast(), _mm512_extracti64x4_epi64(v, 1));
+    }
     out
 }
 
@@ -356,7 +368,7 @@ unsafe fn codes(dtype: DType, b: *const u8) -> Codes {
                 let v = load(b.add(2));
                 let i = numbers(_mm512_and_si512(v, _mm512_set1_epi16(511)));
                 for q in 0..4 {
-                    u[q] = eight_points(dtype, &i[q]);
+                    u[q] = eight_points(dtype, i.0[q * 8..].first_chunk().unwrap());
                 }
                 let v = _mm512_cvtepi16_epi8(_mm512_srli_epi16(v, 9));
                 let v = _mm256_gf2p8affine_epi64_epi8::<0>(v, _mm256_set1_epi64x(EVEN as i64));
@@ -370,7 +382,7 @@ unsafe fn codes(dtype: DType, b: *const u8) -> Codes {
                     _mm256_and_si256(top, _mm256_set1_epi8(3)),
                 ));
                 for q in 0..4 {
-                    u[q] = eight_points(dtype, &i[q]);
+                    u[q] = eight_points(dtype, i.0[q * 8..].first_chunk().unwrap());
                 }
                 signs = Some(masks(_mm256_loadu_si256(b.add(34).cast())));
             }
@@ -390,7 +402,7 @@ unsafe fn codes(dtype: DType, b: *const u8) -> Codes {
                     _mm256_and_si256(top, _mm256_set1_epi8(7)),
                 ));
                 for q in 0..4 {
-                    let v = eight_points(dtype, &i[q]);
+                    let v = eight_points(dtype, i.0[q * 8..].first_chunk().unwrap());
                     u[q] = _mm512_mask_add_epi64(v, (up >> (8 * q)) as u8, v, _mm512_set1_epi8(2));
                 }
             }
@@ -517,7 +529,7 @@ unsafe fn header(dtype: DType, b: *const u8) -> Header {
 #[inline(always)]
 unsafe fn dots_256<const R: usize>(dtype: DType, w: *const u8, job: &Job, i: usize) -> [f32; R] {
     let (size, groups) = (dtype.block().1, job.k / 256);
-    let zero = job.f.zero;
+    let zero = quant::format(dtype).zero;
     let ternary = matches!(dtype, DType::TQ1_0 | DType::TQ2_0);
     // SAFETY: the row has `groups` blocks, and the activation rows as many groups.
     unsafe {

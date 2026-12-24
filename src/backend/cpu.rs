@@ -407,6 +407,40 @@ fn softmax_best(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool) {
     softmax(x, out, n, inner, log)
 }
 
+/// Zeros that start at a cache line, for 64-byte loads not to straddle two.
+pub(super) struct Aligned<T> {
+    lines: Vec<Line>,
+    len: usize,
+    kind: std::marker::PhantomData<T>,
+}
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct Line(#[allow(dead_code)] [u8; 64]);
+
+impl<T: Pod> Aligned<T> {
+    pub fn zeros(len: usize) -> Aligned<T> {
+        let lines = (len * size_of::<T>()).div_ceil(64);
+        Aligned {
+            lines: vec![Line([0; 64]); lines],
+            len,
+            kind: std::marker::PhantomData,
+        }
+    }
+}
+impl<T: Pod> std::ops::Deref for Aligned<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        // SAFETY: `len` values fit in the lines, which are initialized, and any bytes are a `T`.
+        unsafe { std::slice::from_raw_parts(self.lines.as_ptr().cast(), self.len) }
+    }
+}
+impl<T: Pod> std::ops::DerefMut for Aligned<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts_mut(self.lines.as_mut_ptr().cast(), self.len) }
+    }
+}
+
 /// Windows are packed for about this many values at a time, to stay in the cache.
 const CONV_BLOCK: usize = 64 * 1024;
 

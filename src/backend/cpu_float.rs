@@ -4,13 +4,13 @@
 //! Every value is a dot product of two rows that already are contiguous. Several rows of `W` and of
 //! `A` go together, so that one load serves many of them.
 
-use super::cpu::Ptr;
+use super::cpu::{Aligned, Ptr};
 use super::threads;
 use half::{bf16, f16, slice::HalfFloatSliceExt};
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 #[cfg(target_arch = "x86_64")]
-use std::borrow::Cow;
+use std::ops::Deref;
 
 /// Products with fewer multiplications run on the calling thread.
 const SERIAL: usize = 1 << 17;
@@ -111,14 +111,14 @@ impl Stored for bf16 {
 }
 
 /// `a` as [`tile`] reads it: rows of a multiple of 32 values, in the order of
-/// [`Stored::load_wide`].
+/// [`Stored::load_wide`]. A copy also starts at a cache line, so a few rows are always copied.
 #[cfg(target_arch = "x86_64")]
-fn arrange<T: Stored>(a: &[f32], k: usize) -> Cow<'_, [f32]> {
-    if !T::SPLIT && k.is_multiple_of(32) {
-        return Cow::Borrowed(a);
+fn arrange<'a, T: Stored>(a: &'a [f32], k: usize) -> Box<dyn Deref<Target = [f32]> + 'a> {
+    if !T::SPLIT && k.is_multiple_of(32) && a.len() > 16 * k {
+        return Box::new(a);
     }
     let wide = k.next_multiple_of(32);
-    let mut out = vec![0.0; a.len() / k * wide];
+    let mut out = Aligned::zeros(a.len() / k * wide);
     for (a, out) in a.chunks_exact(k).zip(out.chunks_exact_mut(wide)) {
         for (a, out) in a.chunks(32).zip(out.as_chunks_mut::<32>().0) {
             let mut all = [0.0; 32];
@@ -130,7 +130,7 @@ fn arrange<T: Stored>(a: &[f32], k: usize) -> Cow<'_, [f32]> {
             };
         }
     }
-    Cow::Owned(out)
+    Box::new(out)
 }
 
 /// `A W^T`, as the tasks see it: `a` is `m x k` and `w` has `n` rows.

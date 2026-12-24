@@ -71,13 +71,19 @@ fn entry<T: Copy, const P: usize>(table: &'static [T; P], i: usize) -> T {
 
 /// Where the 8 elements of point `i` are, for the grids that have 8 and whose indices need more than a
 /// byte: as [`points`] gives them.
+///
+/// # Safety
+/// There is a point `i`: below 512 in `IQ2_XS`, 1024 in `IQ2_S` and 2048 in the `IQ1` ones.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(crate) fn word(dtype: DType, i: usize) -> *const u64 {
-    match dtype {
-        DType::IQ2_XS => &IQ2XS[i & 511],
-        DType::IQ2_S => &IQ2S[i & 1023],
-        _ => &IQ1S[i & 2047],
+pub(crate) unsafe fn word(dtype: DType, i: usize) -> *const u64 {
+    // SAFETY: the caller's.
+    unsafe {
+        match dtype {
+            DType::IQ2_XS => IQ2XS.as_ptr().add(i),
+            DType::IQ2_S => IQ2S.as_ptr().add(i),
+            _ => IQ1S.as_ptr().add(i),
+        }
     }
 }
 

@@ -3,7 +3,7 @@
 //! They multiply in integers, as in ggml: every group of activations is rounded to 8 bits with one
 //! scale, so the result differs from the product with the dequantized weights by about 0.5 %.
 
-use super::cpu::Ptr;
+use super::cpu::{Aligned, Ptr};
 use super::threads;
 use crate::DType;
 use crate::quant::{self, Blocks, Format};
@@ -28,7 +28,7 @@ fn for_tasks<T>(
 
 /// Activations rounded to -127..=127.
 struct Activations {
-    q: Vec<i8>,
+    q: Aligned<i8>,
     /// One scale per group of the weight format.
     d: Vec<f32>,
     /// Sums of 16 consecutive codes.
@@ -46,7 +46,7 @@ impl Activations {
         let half_scales = group == 32;
         let half_sums = matches!(dtype, DType::Q4_1 | DType::Q5_1);
         let mut out = Activations {
-            q: vec![0; x.len()],
+            q: Aligned::zeros(x.len()),
             d: vec![0.0; x.len() / group],
             sums: vec![0; x.len() / 16],
             totals: vec![0.0; x.len() / group],
@@ -657,7 +657,7 @@ mod x86 {
 
     /// 16 activation rows side by side: for every 4 values along `k`, the 4 of each row.
     pub struct Band {
-        q: Vec<i8>,
+        q: Aligned<i8>,
         d: Vec<f32>,
         totals: Vec<f32>,
         sums: Vec<i32>,
@@ -670,7 +670,7 @@ mod x86 {
             let Format { group, sub, zero } = f;
             let with_pairs = group == 256 && zero == 0;
             let mut out = Band {
-                q: vec![0; k * 16],
+                q: Aligned::zeros(k * 16),
                 d: vec![0.0; k / group * 16],
                 totals: vec![0.0; k / group * 16],
                 sums: vec![0; k],
