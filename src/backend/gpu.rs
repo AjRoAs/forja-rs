@@ -44,8 +44,8 @@ const PENDING: usize = 1 << 14;
 pub struct Options {
     /// Kernels sent to the GPU at a time. Fewer start it earlier; more cost the CPU less.
     pub batch: usize,
-    /// Idle bytes kept for reuse, or as many as the results have taken at once if that is more. 0
-    /// keeps none.
+    /// Idle bytes kept for reuse, or as many as the results have taken at once if that is more,
+    /// except in browsers. 0 keeps none.
     pub idle_bytes: u64,
     /// Keeps compiled kernels on disk: see [`crate::backend::cache`]. Only on Vulkan.
     pub cache: bool,
@@ -111,19 +111,23 @@ impl<B> Pool<B> {
         self.most = self.most.max(self.lent);
     }
     /// Takes back a reusable buffer. When there are too many, gives up all the others, since most
-    /// are of sizes that are not asked for any more.
+    /// are of sizes that are not asked for any more. A browser gives up the new one instead: it
+    /// cannot wait until the memory of many is free.
     fn give_back(&mut self, size: u64, buf: B) {
         self.lent -= size;
-        let room = if self.keep == 0 { 0 } else { self.keep.max(self.most) };
-        if self.bytes + size > room {
-            self.clear();
-        }
-        if size > room {
-            self.dying += size;
-            if WEB {
-                self.retired.push(buf);
+        if WEB {
+            if self.bytes + size > self.keep {
+                return self.retired.push(buf);
             }
-            return;
+        } else {
+            let room = if self.keep == 0 { 0 } else { self.keep.max(self.most) };
+            if self.bytes + size > room {
+                self.clear();
+            }
+            if size > room {
+                self.dying += size;
+                return;
+            }
         }
         self.bytes += size;
         self.free.entry(size).or_default().push(buf);
