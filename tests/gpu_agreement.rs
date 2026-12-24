@@ -1,7 +1,9 @@
 //! Fused GPU operations against the CPU, at sizes that span several tiles and groups.
 
 use forja::nn::{self, Module};
-use forja::{ConvOptions, DType, Device, PoolOptions, Rng, Status, Tensor, no_grad};
+use forja::{
+    ConvOptions, Coordinates, DType, Device, Interpolation, Nearest, PoolOptions, Resize, Rng, Status, Tensor, no_grad,
+};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -468,5 +470,105 @@ fn lstm_agrees_with_the_cpu() {
             let ((y, h1, c1), (z, h2, c2)) = (no_grad(run), run());
             [y, h1, c1, z, h2, c2].iter().map(Tensor::to_vec).collect()
         });
+    }
+}
+
+/// Every way that a convolution runs, with its padding: tiles that end outside of the image, strides
+/// of 2 with even and odd kernels, dilation, one and three axes, sides of different padding.
+#[test]
+fn convolutions_of_every_shape_agree_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(31);
+    let o = ConvOptions::default;
+    let cases: [(&[usize], &[usize], ConvOptions); 11] = [
+        (&[2, 50, 33, 47], &[52, 50, 3, 3], o().padding(&[1, 1])),
+        (&[2, 50, 33, 47], &[49, 50, 2, 3], o().padding(&[0, 2])),
+        (&[2, 50, 41, 46], &[52, 50, 3, 3], o().padding(&[2, 2]).dilation(&[2, 2])),
+        (&[1, 50, 61, 58], &[51, 50, 4, 4], o().padding(&[1, 1]).stride(&[2, 2])),
+        (&[3, 50, 45, 45], &[51, 50, 3, 3], o().padding(&[1, 1]).stride(&[2, 2])),
+        (&[2, 50, 601], &[53, 50, 3], o().padding(&[1])),
+        (&[2, 50, 601], &[53, 50, 3], o().padding(&[4]).dilation(&[4])),
+        (&[1, 17, 9, 21, 22], &[18, 17, 3, 3, 3], o().padding(&[1, 1, 1])),
+        (&[2, 60, 30, 31], &[70, 60, 1, 1], o()),
+        (&[2, 3, 90, 91], &[17, 3, 7, 7], o().padding(&[3, 3]).stride(&[2, 2])),
+        // More padding than the kernel reaches.
+        (&[2, 50, 30, 31], &[50, 50, 3, 3], o().padding(&[4, 5])),
+    ];
+    for (xs, ws, o) in cases {
+        let (x, w) = (Tensor::randn(xs, &mut rng, &cpu), Tensor::randn(ws, &mut rng, &cpu));
+        compare(&format!("{xs:?} * {ws:?}"), 1e-5, |d| {
+            let [x, w] = [&x, &w].map(|t| t.to_device(d).requires_grad());
+            with_gradients(x.conv(&w, &o), &[&x, &w])
+        });
+    }
+}
+
+/// The case that ran out of buffer on Vulkan: large windows of many channels, which must not be
+/// copied, in both precisions.
+#[test]
+fn a_large_depthwise_convolution_fits() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(32);
+    let x = Tensor::randn(&[16, 384, 56, 56], &mut rng, &cpu);
+    let w = Tensor::randn(&[384, 1, 7, 7], &mut rng, &cpu);
+    let o = ConvOptions::default().padding(&[3, 3]).groups(384);
+    compare("depthwise 7x7", 1e-5, |d| {
+        let [x, w] = [&x, &w].map(|t| t.to_device(d).requires_grad());
+        with_gradients(x.conv(&w, &o), &[&x, &w])
+    });
+    compare("depthwise 7x7 in half precision", 5e-3, |d| {
+        let [x, w] = [&x, &w].map(|t| t.to_device(d).to_dtype(DType::F16));
+        vec![no_grad(|| x.conv(&w, &o)).to_dtype(DType::F32).to_vec()]
+    });
+}
+
+/// Average pooling and resizing in one pass, up and down, of odd sizes; with their gradients.
+#[test]
+fn resampling_agrees_with_the_cpu() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(33);
+    let x = Tensor::randn(&[2, 3, 37, 29], &mut rng, &cpu);
+    for (kernel, stride, padding) in [([2, 2], [2, 2], [0, 0]), ([3, 5], [1, 2], [1, 2]), ([7, 1], [3, 1], [0, 0])] {
+        compare(&format!("avg_pool {kernel:?}"), 1e-5, |d| {
+            let x = x.to_device(d).requires_grad();
+            with_gradients(x.avg_pool(&PoolOptions::new(&kernel).stride(&stride).padding(&padding)), &[&x])
+        });
+    }
+    for output in [[1, 1], [5, 7], [37, 3], [50, 40]] {
+        compare(&format!("adaptive_avg_pool {output:?}"), 1e-5, |d| {
+            let x = x.to_device(d).requires_grad();
+            with_gradients(x.adaptive_avg_pool(&output), &[&x])
+        });
+    }
+    for mode in [Interpolation::Nearest(Nearest::Floor), Interpolation::Linear, Interpolation::Cubic(-0.75)] {
+        for size in [[74, 58], [51, 90], [11, 13]] {
+            for antialias in [false, true] {
+                let r = Resize { antialias, ..Resize::new(mode, Coordinates::HalfPixel) };
+                compare(&format!("{mode:?} to {size:?}, antialias {antialias}"), 1e-5, |d| {
+                    let x = x.to_device(d).requires_grad();
+                    let y = x.resize_axes(&[(2, size[0], None), (3, size[1], None)], &r);
+                    with_gradients(y, &[&x])
+                });
+            }
+        }
+    }
+}
+
+/// A value that is not finite reaches the outputs that read it and no other.
+#[test]
+fn resampling_keeps_what_is_not_finite_in_place() {
+    for d in devices().iter().chain([&Device::cpu()]) {
+        let mut v = vec![1.0f32; 8 * 8];
+        v[2 * 8 + 3] = f32::NAN;
+        v[6 * 8 + 6] = f32::INFINITY;
+        let x = Tensor::from_vec(v, &[1, 1, 8, 8], d);
+        let pooled = x.avg_pool(&PoolOptions::new(&[2, 2]).stride(&[2, 2])).to_vec();
+        for (i, p) in pooled.iter().enumerate() {
+            match i {
+                5 => assert!(p.is_nan(), "{d:?}: {pooled:?}"),
+                15 => assert_eq!(*p, f32::INFINITY, "{d:?}"),
+                _ => assert_eq!(*p, 1.0, "{d:?}: {pooled:?}"),
+            }
+        }
     }
 }

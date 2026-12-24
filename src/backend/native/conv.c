@@ -1,0 +1,572 @@
+// Kernels of convolutions, pooling and resampling, compiled after the prelude of kernels.c. HIP and
+// OpenCL compile each section, which a line with ==== starts, when its kernels are first used, with
+// the part before the first one.
+
+#ifdef __OPENCL_VERSION__
+#define SHARED __local
+#define LOCAL __local
+#define SYNC barrier(CLK_LOCAL_MEM_FENCE)
+#define INLINE inline __attribute__((always_inline))
+#else
+#define SHARED __shared__
+#define LOCAL
+#define SYNC __syncthreads()
+#define INLINE static __device__ __forceinline__
+#endif
+#define UNROLL _Pragma("unroll")
+
+// ---- Winograd convolution ----
+//
+// The product of a kernel of R taps with a run of the image, through the values of both as
+// polynomials at the points 0, 3/4, -3/4, 3/2, -3/2 and infinity: 6 products give M = 7 - R outputs.
+// With the usual points 0, 1, -1, 2, -2 the error is several times larger. The divisors of the
+// interpolation go with the kernel, so that the factors of the other transforms are exact.
+//
+// Lines of tiles along an axis. Value e of tile t is at STEP * (M * (t / RES) + e) + t % RES + phase
+// - OFF: with dilation the tiles of the RES residues alternate, and with a stride the values at every
+// position modulo it, the phases, are channels of their own.
+#define AXIS(at) p.v[at], p.v[at + 1], p.v[at + 2], p.v[at + 3]
+FN idx first_of(idx t, idx phase, idx step, idx res, idx off, idx m) {
+    // Before the start wraps around to a large number.
+    return step * (m * (t / res)) + t % res + phase - off;
+}
+
+// v: 0 len, 1 channels with their phases, 2 depth, 3 first tile, 4 tiles, 5 tiles down, 6 across,
+// 7 h, 8 w, 9 phases down, 10 across, 11 step, residues, offset and M down, 15 the same across,
+// 19 slices of depth, 20 depth offset, 21 images. Tiles past the last image are left out.
+// Item i is tile i % tiles of slice i / tiles % depth of channel i / tiles / depth.
+#define WINO_PLACE \
+    idx tile = p.v[3] + i % p.v[4], area = p.v[5] * p.v[6], h = p.v[7], w = p.v[8]; \
+    idx phases = p.v[9] * p.v[10], ch = i / p.v[4] / p.v[2], slice = i / p.v[4] % p.v[2] - p.v[20]; \
+    idx y = first_of(tile % area / p.v[6], ch % phases / p.v[10], AXIS(11)); \
+    idx x = first_of(tile % p.v[6], ch % p.v[10], AXIS(15)); \
+    idx sy = p.v[11], sx = p.v[15]; \
+    idx plane = ((tile / area * (p.v[1] / phases) + ch / phases) * p.v[19] + slice) * h * w;
+
+// Six values, `s` apart, of a run of the image.
+#define WINO_IN(v, at, s) { \
+        float d0 = v[at], d1 = v[at + s], d2 = v[at + 2 * s]; \
+        float d3 = v[at + 3 * s], d4 = v[at + 4 * s], d5 = v[at + 5 * s]; \
+        float e1 = FMA(-2.25f, d2, d4), f1 = 0.75f * FMA(-2.25f, d1, d3); \
+        float e2 = FMA(-0.5625f, d2, d4), f2 = 1.5f * FMA(-0.5625f, d1, d3); \
+        v[at] = FMA(1.265625f, d0, FMA(-2.8125f, d2, d4)); \
+        v[at + s] = e1 + f1; \
+        v[at + 2 * s] = e1 - f1; \
+        v[at + 3 * s] = e2 + f2; \
+        v[at + 4 * s] = e2 - f2; \
+        v[at + 5 * s] = FMA(1.265625f, d1, FMA(-2.8125f, d3, d5)); \
+    }
+// Six products to M outputs, 4 or 5, the last of which takes the point at infinity.
+#define WINO_OUT(v, at, s, m) { \
+        float a1 = v[at + s] + v[at + 2 * s], b1 = v[at + s] - v[at + 2 * s]; \
+        float a2 = v[at + 3 * s] + v[at + 4 * s], b2 = v[at + 3 * s] - v[at + 4 * s], far = v[at + 5 * s]; \
+        v[at] += a1 + a2; \
+        v[at + s] = FMA(0.75f, b1, 1.5f * b2); \
+        v[at + 2 * s] = FMA(0.5625f, a1, 2.25f * a2); \
+        v[at + 3 * s] = FMA(0.421875f, b1, 3.375f * b2); \
+        v[at + 4 * s] = FMA(0.31640625f, a1, FMA(5.0625f, a2, far)); \
+        if (m == 4) v[at + 3 * s] += far; \
+    }
+// The way back of WINO_OUT: M values of a gradient, with zeros up to 5, to the six points.
+#define WINO_BACK(v, at, s, m) { \
+        float g0 = v[at], g1 = v[at + s], g2 = v[at + 2 * s], g3 = v[at + 3 * s], g4 = v[at + 4 * s]; \
+        float e1 = FMA(0.5625f, g2, FMA(0.31640625f, g4, g0)), o1 = FMA(0.75f, g1, 0.421875f * g3); \
+        float e2 = FMA(2.25f, g2, FMA(5.0625f, g4, g0)), o2 = FMA(1.5f, g1, 3.375f * g3); \
+        v[at + s] = e1 + o1; \
+        v[at + 2 * s] = e1 - o1; \
+        v[at + 3 * s] = e2 + o2; \
+        v[at + 4 * s] = e2 - o2; \
+        v[at + 5 * s] = m == 4 ? g3 : g4; \
+    }
+// Up to three taps at the six points, over the divisors. The last of the R taps goes to infinity.
+#define WINO_AT(g0, g1, g2, last, r) { \
+        float even = FMA(0.5625f, g2, g0), odd = 0.75f * g1; \
+        r[0] = g0 * (64.0f / 81.0f); \
+        r[1] = (even + odd) * (-128.0f / 243.0f); \
+        r[2] = (even - odd) * (-128.0f / 243.0f); \
+        even = FMA(2.25f, g2, g0); \
+        odd = 1.5f * g1; \
+        r[3] = (even + odd) * (32.0f / 243.0f); \
+        r[4] = (even - odd) * (32.0f / 243.0f); \
+        r[5] = last; \
+    }
+// And the way back, from the six points to the taps.
+#define WINO_TAPS(r, g0, g1, g2) { \
+        float a1 = (r[1] + r[2]) * (-128.0f / 243.0f), b1 = (r[1] - r[2]) * (-128.0f / 243.0f); \
+        float a2 = (r[3] + r[4]) * (32.0f / 243.0f), b2 = (r[3] - r[4]) * (32.0f / 243.0f); \
+        g0 = FMA(64.0f / 81.0f, r[0], a1 + a2); \
+        g1 = FMA(0.75f, b1, 1.5f * b2); \
+        g2 = FMA(0.5625f, a1, 2.25f * a2); \
+    }
+
+// ==== wino_image
+// Tiles of an image [n, c, slices, h, w] to [36, channels, depth, tiles].
+KERNEL wino_image(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    ITEM;
+    WINO_PLACE
+    if (slice >= p.v[19] || tile / area >= p.v[21]) h = 0;
+    a += plane;
+    float v[36];
+    UNROLL for (int r = 0; r < 6; r++)
+        UNROLL for (int c = 0; c < 6; c++) {
+            idx yy = y + r * sy, xx = x + c * sx;
+            v[r * 6 + c] = yy < h && xx < w ? a[yy * w + xx] : 0.0f;
+        }
+    UNROLL for (int e = 0; e < 6; e++) WINO_IN(v, e, 6)
+    UNROLL for (int e = 0; e < 6; e++) WINO_IN(v, e * 6, 1)
+    UNROLL for (int e = 0; e < 36; e++) o[e * p.v[0] + i] = v[e];
+}
+
+// ==== wino_result
+// Products [36, channels, depth, tiles] back to images [n, c, slices, h, w].
+KERNEL wino_result(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    ITEM;
+    WINO_PLACE
+    if (tile / area >= p.v[21]) return;
+    o += plane;
+    float v[36];
+    UNROLL for (int e = 0; e < 36; e++) v[e] = a[e * p.v[0] + i];
+    UNROLL for (int e = 0; e < 6; e++) WINO_OUT(v, e, 6, p.v[14])
+    UNROLL for (int e = 0; e < 5; e++) WINO_OUT(v, e * 6, 1, p.v[18])
+    UNROLL for (int r = 0; r < 5; r++)
+        UNROLL for (int c = 0; c < 5; c++) {
+            idx yy = y + r * sy, xx = x + c * sx;
+            if (r < p.v[14] && c < p.v[18] && yy < h && xx < w) o[yy * w + xx] = v[r * 6 + c];
+        }
+}
+
+// ==== wino_grad
+// The gradient of a result [n, c, slices, h, w] to [36, channels, depth, tiles].
+KERNEL wino_grad(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    ITEM;
+    WINO_PLACE
+    if (tile / area >= p.v[21]) h = 0;
+    a += plane;
+    float v[36];
+    UNROLL for (int r = 0; r < 5; r++)
+        UNROLL for (int c = 0; c < 5; c++) {
+            idx yy = y + r * sy, xx = x + c * sx;
+            v[r * 6 + c] = r < p.v[14] && c < p.v[18] && yy < h && xx < w ? a[yy * w + xx] : 0.0f;
+        }
+    UNROLL for (int e = 0; e < 5; e++) WINO_BACK(v, e, 6, p.v[14])
+    UNROLL for (int e = 0; e < 6; e++) WINO_BACK(v, e * 6, 1, p.v[18])
+    UNROLL for (int e = 0; e < 36; e++) o[e * p.v[0] + i] = v[e];
+}
+
+// ==== wino_line_image
+// The same three for kernels of a single row: [6, channels, depth, tiles]. The rows are tiles.
+KERNEL wino_line_image(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    ITEM;
+    WINO_PLACE
+    if (slice >= p.v[19] || tile / area >= p.v[21] || y >= h) w = 0;
+    a += plane + y * p.v[8];
+    float v[6];
+    UNROLL for (int c = 0; c < 6; c++) v[c] = x + c * sx < w ? a[x + c * sx] : 0.0f;
+    WINO_IN(v, 0, 1)
+    UNROLL for (int e = 0; e < 6; e++) o[e * p.v[0] + i] = v[e];
+}
+
+// ==== wino_line_result
+KERNEL wino_line_result(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    ITEM;
+    WINO_PLACE
+    if (tile / area >= p.v[21] || y >= h) return;
+    o += plane + y * w;
+    float v[6];
+    UNROLL for (int e = 0; e < 6; e++) v[e] = a[e * p.v[0] + i];
+    WINO_OUT(v, 0, 1, p.v[18])
+    UNROLL for (int c = 0; c < 5; c++)
+        if (c < p.v[18] && x + c * sx < w) o[x + c * sx] = v[c];
+}
+
+// ==== wino_line_grad
+KERNEL wino_line_grad(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    ITEM;
+    WINO_PLACE
+    if (tile / area >= p.v[21] || y >= h) w = 0;
+    a += plane + y * p.v[8];
+    float v[6];
+    UNROLL for (int c = 0; c < 5; c++) v[c] = c < p.v[18] && x + c * sx < w ? a[x + c * sx] : 0.0f;
+    WINO_BACK(v, 0, 1, p.v[18])
+    UNROLL for (int e = 0; e < 6; e++) o[e * p.v[0] + i] = v[e];
+}
+
+// ==== wino_kernel
+// v: 0 len, 1 out, 2 channels with phases, 3 depth, 4 phases down, 5 across,
+// 6 taps down, 7 across, 8 R down, 9 across, 10 whether turned around, 11 points down (1 or 6).
+// Kernels [out, c, depth, taps] to [points, channels, depth, out], or [points, out, depth, channels]
+// turned around, with rows of a multiple of 4.
+KERNEL wino_kernel(GLOBAL float* o, GLOBAL const float* w, Params p) {
+    ITEM;
+    idx back = p.v[10], wide = back ? p.v[2] : p.v[1], row = (wide + 3) / 4 * 4, to = i % row;
+    idx d = i / row % p.v[3], from = i / row / p.v[3], out = back ? from : to, ch = back ? to : from;
+    idx phases = p.v[4] * p.v[5], py = ch % phases / p.v[5], px = ch % p.v[5], kh = p.v[6], kw = p.v[7];
+    if (to >= wide) return;
+    if (back) d = p.v[3] - 1 - d;
+    w += ((out * (p.v[2] / phases) + ch / phases) * p.v[3] + d) * kh * kw;
+    float g[9], m[3][6], r[6];
+    UNROLL for (int a = 0; a < 3; a++)
+        UNROLL for (int b = 0; b < 3; b++) {
+            idx y = (back ? p.v[8] - 1 - a : a) * p.v[4] + py, x = (back ? p.v[9] - 1 - b : b) * p.v[5] + px;
+            g[a * 3 + b] = a < p.v[8] && b < p.v[9] && y < kh && x < kw ? w[y * kw + x] : 0.0f;
+        }
+    UNROLL for (int e = 0; e < 3; e++)
+        WINO_AT(g[3 * e], g[3 * e + 1], g[3 * e + 2], (p.v[9] == 3 ? g[3 * e + 2] : g[3 * e + 1]), m[e])
+    if (p.v[11] == 1) {
+        UNROLL for (int e = 0; e < 6; e++) o[e * p.v[0] + i] = m[0][e];
+        return;
+    }
+    UNROLL for (int c = 0; c < 6; c++) {
+        WINO_AT(m[0][c], m[1][c], m[2][c], (p.v[8] == 3 ? m[2][c] : m[1][c]), r)
+        UNROLL for (int e = 0; e < 6; e++) o[(e * 6 + c) * p.v[0] + i] = r[e];
+    }
+}
+
+// ==== wino_weights
+// v as wino_kernel, with len the taps of all kernels and 12 the items there. The gradient of a kernel
+// from its points. An item gives one tap.
+KERNEL wino_weights(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    ITEM;
+    idx kh = p.v[6], kw = p.v[7], tap = i % (kh * kw), y = tap / kw, x = tap % kw;
+    idx rest = i / (kh * kw), d = rest % p.v[3], c = rest / p.v[3] % (p.v[2] / (p.v[4] * p.v[5]));
+    idx out = rest / p.v[3] / (p.v[2] / (p.v[4] * p.v[5]));
+    idx ch = (c * p.v[4] + y % p.v[4]) * p.v[5] + x % p.v[5], ty = y / p.v[4], tx = x / p.v[5];
+    a += (out * p.v[2] + ch) * p.v[3] + d;
+    int lines = p.v[11] == 1 ? 1 : 6;
+    float m[6], r[6], g0, g1, g2;
+    UNROLL for (int e = 0; e < 6; e++) {
+        if (e >= lines) break;
+        UNROLL for (int c = 0; c < 6; c++) r[c] = a[(e * 6 + c) * p.v[12]];
+        WINO_TAPS(r, g0, g1, g2)
+        m[e] = (tx == 0 ? g0 : tx == 1 ? g1 : g2) + (tx + 1 == p.v[9] ? r[5] : 0.0f);
+    }
+    if (lines == 1) {
+        o[i] = m[0];
+        return;
+    }
+    WINO_TAPS(m, g0, g1, g2)
+    o[i] = (ty == 0 ? g0 : ty == 1 ? g1 : g2) + (ty + 1 == p.v[8] ? m[5] : 0.0f);
+}
+
+// ==== resample
+// Sums of a run of the values of every line and column: resizing, average pooling and their gradients.
+// v: 0 items, 1 oh, 2 ow, 3 h, 4 w, 5 taps down, 6 across, 7 blocks of rows, 8 the factor.
+// Tables: the first position of every line and then of every column, and their weights in the same
+// order. One of 0 is no tap, whatever the value there, also outside of the image.
+KERNEL resample(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* at, GLOBAL const float* w, Params p) {
+    ITEM;
+    idx oh = p.v[1], ow = p.v[2], ky = p.v[5], kx = p.v[6], y = i / ow % oh, x = i % ow;
+    a += (i / ow / oh * p.v[3] + at[y]) * p.v[4] + at[oh + x];
+    GLOBAL const float* wx = w + oh * ky + x * kx;
+    w += y * ky;
+    float acc = 0.0f;
+    for (idx u = 0; u < ky; u++) {
+        if (w[u] == 0.0f) continue;
+        float sum = 0.0f;
+        for (idx v = 0; v < kx; v++)
+            if (wx[v] != 0.0f) sum = FMA(wx[v], a[u * p.v[4] + v], sum);
+        acc = FMA(w[u], sum, acc);
+    }
+    o[i] = acc * AS_FLOAT(p.v[8]);
+}
+
+// ==== resample_short
+// The same with 1, 2 or 4 taps on both axes, and 4 weights for each position. An item gives LINES
+// outputs, one above the other, and keeps the lines that the next one also reads.
+#define LINES 4
+#define TAKE(w, e, acc) if ((w) != 0.0f) acc = FMA(w, e, acc)
+INLINE void short_taps(const int K, GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* at,
+                       GLOBAL const float4* w, Params p, idx i) {
+    idx oh = p.v[1], ow = p.v[2], blocks = p.v[7];
+    idx x = i % ow, y = i / ow % blocks * LINES, plane = i / ow / blocks;
+    a += plane * p.v[3] * p.v[4] + at[oh + x];
+    o += (plane * oh + y) * ow + x;
+    float4 wx = w[oh + x];
+    float line[4], factor = AS_FLOAT(p.v[8]);
+    UNROLL for (int k = 0; k < 4; k++) line[k] = 0.0f;
+    // The lines at hand are the K before `next`.
+    idx next = at[y];
+    UNROLL for (int q = 0; q < LINES; q++) {
+        if (y + q >= oh) break;
+        idx first = at[y + q];
+        // Going back, which happens when an image is turned around, reads all of them again.
+        if (next < first || next > first + K) next = first;
+        while (next < first + K) {
+            UNROLL for (int k = 0; k < K - 1; k++) line[k] = line[k + 1];
+            float s = 0.0f;
+            if (next < p.v[3]) {
+                GLOBAL const float* e = a + next * p.v[4];
+                TAKE(wx.x, e[0], s);
+                if (K > 1) TAKE(wx.y, e[1], s);
+                if (K > 2) TAKE(wx.z, e[2], s);
+                if (K > 2) TAKE(wx.w, e[3], s);
+            }
+            line[K - 1] = s;
+            next++;
+        }
+        float4 wy = w[y + q];
+        float s = 0.0f;
+        TAKE(wy.x, line[0], s);
+        if (K > 1) TAKE(wy.y, line[1], s);
+        if (K > 2) TAKE(wy.z, line[2], s);
+        if (K > 2) TAKE(wy.w, line[3], s);
+        o[q * ow] = s * factor;
+    }
+}
+KERNEL resample_short(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* at, GLOBAL const float4* w,
+                      Params p) {
+    ITEM;
+    if (p.v[5] == 1) short_taps(1, o, a, at, w, p, i);
+    else if (p.v[5] == 2) short_taps(2, o, a, at, w, p, i);
+    else short_taps(4, o, a, at, w, p, i);
+}
+
+// ==== depth_forward
+// Convolution by channels with stride and dilation 1. An item gives ROWS outputs, one above the
+// other, which share most of what they read.
+// v: 0 items, 1 c, 2 h, 3 w, 4 kh, 5 kw, 6 top, 7 left, 8 lh, 9 lw, 10 blocks of rows, 11 whether the
+// kernel is turned around.
+#define ROWS 8
+KERNEL depth_forward(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* w, Params p) {
+    ITEM;
+    idx h = p.v[2], wd = p.v[3], kh = p.v[4], kw = p.v[5], lh = p.v[8], lw = p.v[9];
+    idx x = i % lw, y = i / lw % p.v[10] * ROWS, plane = i / lw / p.v[10];
+    a += plane * h * wd;
+    w += plane % p.v[1] * (kh * kw);
+    float acc[ROWS];
+    UNROLL for (int q = 0; q < ROWS; q++) acc[q] = 0.0f;
+    for (idx v = 0; v < kw; v++) {
+        idx xx = x + v - p.v[7];
+        float tap[ROWS];
+        UNROLL for (int q = 0; q < ROWS; q++) tap[q] = 0.0f;
+        for (idx r = 0; r < kh + ROWS - 1; r++) {
+            idx yy = y + r - p.v[6];
+            float e = yy < h && xx < wd ? a[yy * wd + xx] : 0.0f;
+            UNROLL for (int q = ROWS - 1; q > 0; q--) tap[q] = tap[q - 1];
+            if (r < kh) tap[0] = w[p.v[11] ? kh * kw - 1 - (r * kw + v) : r * kw + v];
+            // Output q takes this row with tap r - q, if there is one.
+            UNROLL for (int q = 0; q < ROWS; q++)
+                if (r - q < kh) acc[q] = FMA(e, tap[q], acc[q]);
+        }
+    }
+    o += (plane * lh + y) * lw + x;
+    UNROLL for (int q = 0; q < ROWS; q++)
+        if (y + q < lh) o[q * lw] = acc[q];
+}
+
+// ==== depth_weight
+// The gradient of its kernels of at most 8 rows. A group gives a column of taps of one channel from up
+// to GROUP columns of outputs, going down each one with the last 8 values of the image in registers.
+// v: as before, 10 parts, 12 images. o: [c, kh, kw, parts].
+KERNEL depth_weight(GLOBAL float* o, GLOBAL const float* g, GLOBAL const float* a, Params p) {
+    SHARED float r[8 * GROUP];
+    idx t = LOCAL_ID, h = p.v[2], w = p.v[3], kh = p.v[4], kw = p.v[5], lh = p.v[8], lw = p.v[9];
+    idx part = GROUP_ID % p.v[10], v = GROUP_ID / p.v[10] % kw, c = GROUP_ID / p.v[10] / kw;
+    idx col = part * GROUP + t, img = col / lw, x = col % lw + v - p.v[7];
+    float acc[8], ring[8];
+    UNROLL for (int e = 0; e < 8; e++) acc[e] = 0.0f;
+    if (img < p.v[12]) {
+        a += (img * p.v[1] + c) * h * w + x;
+        g += (img * p.v[1] + c) * lh * lw + col % lw;
+        bool in = x < w;
+        UNROLL for (int e = 0; e < 7; e++) {
+            idx y = e - p.v[6];
+            ring[e + 1] = in && y < h ? a[y * w] : 0.0f;
+        }
+        for (idx l = 0; l < lh; l++) {
+            idx y = l + 7 - p.v[6];
+            UNROLL for (int e = 0; e < 7; e++) ring[e] = ring[e + 1];
+            ring[7] = in && y < h ? a[y * w] : 0.0f;
+            float d = g[l * lw];
+            UNROLL for (int e = 0; e < 8; e++) acc[e] = FMA(d, ring[e], acc[e]);
+        }
+    }
+    UNROLL for (int e = 0; e < 8; e++) r[e * GROUP + t] = acc[e];
+    SYNC;
+    // Runs of 16, and then their sums.
+    if (t < GROUP / 2) {
+        float s = r[t * 16];
+        UNROLL for (int e = 1; e < 16; e++) s += r[t * 16 + e];
+        r[t * 16] = s;
+    }
+    SYNC;
+    if (t < kh) {
+        float s = r[t * GROUP];
+        for (int e = 16; e < GROUP; e += 16) s += r[t * GROUP + e];
+        o[((c * kh + t) * kw + v) * p.v[10] + part] = s;
+    }
+}
+
+// ==== pool_scatter
+// The gradient of max pooling with windows that do not overlap, one per item.
+// v: 0 len, 1 h, 2 w, 3 kh, 4 kw, 5 stride, 6 lh, 7 lw
+KERNEL pool_scatter(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* m, GLOBAL const float* g, Params p) {
+    ITEM;
+    idx at = (i / p.v[7] / p.v[6] * p.v[1] + i / p.v[7] % p.v[6] * p.v[5]) * p.v[2] + i % p.v[7] * p.v[5];
+    idx n = p.v[3] * p.v[4], w = p.v[2], kw = p.v[4];
+    float top = m[i], ties = 0.0f;
+    a += at;
+    o += at;
+    for (idx e = 0; e < n; e++)
+        if (a[e / kw * w + e % kw] == top) ties += 1.0f;
+    float share = ties > 0.0f ? g[i] / ties : 0.0f;
+    for (idx e = 0; e < n; e++) o[e / kw * w + e % kw] = a[e / kw * w + e % kw] == top ? share : 0.0f;
+}
+
+// ==== product_dense44
+// C = A B with every operand in rows next to each other: A [z, k, m], B [z, k, n], C [z, n, m].
+// v: 0 m, 1 k, 2 n, 3 tiles across, 4 down, 5 second size of z, 6 of k, 7 A: z1, 8 z2, 9 k1, 10 k2,
+// 11 B: z1, 12 row, 13 C: z1, 14 z2, 15 row. Rows and strides are multiples of 4, and the values up
+// to the next multiple are read and written too. The tiles are those of `product` in kernels.c.
+#ifdef __OPENCL_VERSION__
+#define LOAD4(p) vload4(0, p)
+#define STORE4(v, p) vstore4(v, 0, p)
+#define FLOAT4(x, y, z, w) (float4)(x, y, z, w)
+#define BOUNDS
+#else
+#define LOAD4(p) (*(const float4*)(p))
+#define STORE4(v, p) *(float4*)(p) = v
+#define FLOAT4(x, y, z, w) make_float4(x, y, z, w)
+#define BOUNDS __launch_bounds__(GROUP, 2)
+#endif
+#ifdef __HIP__
+#define BK 8
+#else
+#define BK 16
+#endif
+#define SPAN (8 * SIDE + 4)
+#define MAX_LOADS ((8 * SIDE * BK / 4 + GROUP - 1) / GROUP)
+// Whether an item has the vector q of a slab: with small tiles there are fewer than items.
+#define HAS(q, B) (B * BK / 4 % GROUP == 0 || q < B * BK / 4)
+// Not a variable: choosing between it and an element would take its address, in slow memory.
+#define NOTHING FLOAT4(0.0f, 0.0f, 0.0f, 0.0f)
+#define DENSE_FETCH(slab) { \
+        UNROLL for (int e = 0; e < LA; e++) { \
+            idx q = t + e * GROUP, l = (slab) * BK + q / (BM / 4); \
+            va[e] = HAS(q, BM) && l < k ? *(GLOBAL const float4*)(a + l / k2 * p.v[9] + l % k2 * p.v[10] + q % (BM / 4) * 4) : NOTHING; \
+        } \
+        UNROLL for (int e = 0; e < LB; e++) { \
+            idx q = t + e * GROUP, l = (slab) * BK + q / (BN / 4); \
+            vb[e] = HAS(q, BN) && l < k ? *(GLOBAL const float4*)(b + l * p.v[12] + q % (BN / 4) * 4) : NOTHING; \
+        } \
+    }
+#define DENSE_STORE(buf) { \
+        UNROLL for (int e = 0; e < LA; e++) { \
+            idx q = t + e * GROUP; \
+            if (HAS(q, BM)) STORE4(va[e], as + ((buf) * BK + q / (BM / 4)) * SPAN + q % (BM / 4) * 4); \
+        } \
+        UNROLL for (int e = 0; e < LB; e++) { \
+            idx q = t + e * GROUP; \
+            if (HAS(q, BN)) STORE4(vb[e], bs + ((buf) * BK + q / (BN / 4)) * SPAN + q % (BN / 4) * 4); \
+        } \
+    }
+INLINE void product_dense(const int TM, const int TN, GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b,
+                          Params p, LOCAL float* as, LOCAL float* bs) {
+    const int BM = SIDE * TM, BN = SIDE * TN;
+    const int LA = (BM * BK / 4 + GROUP - 1) / GROUP, LB = (BN * BK / 4 + GROUP - 1) / GROUP;
+    idx m = p.v[0], k = p.v[1], n = p.v[2], gx = p.v[3], gy = p.v[4], z2 = p.v[5], k2 = p.v[6];
+    idx g = GROUP_ID, t = LOCAL_ID, w = t / 32, z = g / (gx * gy), i0 = g / gx % gy * BM, j0 = g % gx * BN;
+    idx tx = w % (SIDE / 8) * 8 + t % 8, ty = w / (SIDE / 8) * 4 + t % 32 / 8;
+    a += z / z2 * p.v[7] + z % z2 * p.v[8] + i0;
+    b += z / z2 * p.v[11] + j0;
+    o += z / z2 * p.v[13] + z % z2 * p.v[14];
+    float acc[64];
+    float4 va[MAX_LOADS], vb[MAX_LOADS];
+    UNROLL for (int e = 0; e < 64; e++) acc[e] = 0.0f;
+    idx slabs = (k + BK - 1) / BK;
+    // The columns that a tile has past the end read the next row, and never get to the result.
+    DENSE_FETCH(0)
+    DENSE_STORE(0)
+    SYNC;
+    for (idx s = 0; s < slabs; s++) {
+        idx cur = s & 1;
+        bool more = s + 1 < slabs;
+        if (more) DENSE_FETCH(s + 1)
+        LOCAL const float* ta = as + cur * BK * SPAN + ty * 4;
+        LOCAL const float* tb = bs + cur * BK * SPAN + tx * 4;
+        UNROLL for (int kk = 0; kk < BK; kk++) {
+            float x[8], y[8];
+            UNROLL for (int q = 0; q < TM / 4; q++) {
+                float4 v = LOAD4(ta + kk * SPAN + q * SIDE * 4);
+                x[q * 4] = v.x; x[q * 4 + 1] = v.y; x[q * 4 + 2] = v.z; x[q * 4 + 3] = v.w;
+            }
+            UNROLL for (int q = 0; q < TN / 4; q++) {
+                float4 v = LOAD4(tb + kk * SPAN + q * SIDE * 4);
+                y[q * 4] = v.x; y[q * 4 + 1] = v.y; y[q * 4 + 2] = v.z; y[q * 4 + 3] = v.w;
+            }
+            UNROLL for (int r = 0; r < TM; r++)
+                UNROLL for (int c = 0; c < TN; c++) acc[c * TM + r] = FMA(x[r], y[c], acc[c * TM + r]);
+        }
+        if (more) DENSE_STORE(cur ^ 1)
+        SYNC;
+    }
+    UNROLL for (int c = 0; c < TN; c++) {
+        idx j = j0 + (c / 4 * SIDE + tx) * 4 + c % 4;
+        UNROLL for (int r = 0; r < TM; r += 4) {
+            idx i = i0 + (r / 4 * SIDE + ty) * 4;
+            if (j < n && i < m)
+                *(GLOBAL float4*)(o + j * p.v[15] + i) =
+                    FLOAT4(acc[c * TM + r], acc[c * TM + r + 1], acc[c * TM + r + 2], acc[c * TM + r + 3]);
+        }
+    }
+}
+#define DENSE(name, TM, TN) \
+KERNEL BOUNDS name(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) { \
+    SHARED float as[2 * BK * SPAN] __attribute__((aligned(16))); \
+    SHARED float bs[2 * BK * SPAN] __attribute__((aligned(16))); \
+    product_dense(TM, TN, o, a, b, p, as, bs); \
+}
+DENSE(product_dense44, 4, 4)
+DENSE(product_dense48, 4, 8)
+DENSE(product_dense84, 8, 4)
+DENSE(product_dense88, 8, 8)
+
+// ==== product_narrow
+// C = A B^T with at most 4 columns, for which a tile of `product` would be mostly empty. An item has
+// 8 rows and reads what it needs straight from memory. The parameters and grids are those of
+// `product`: v: 0 m, 1 k, 2 n, 3 groups per z, 8 A: offset, z, rows, along k, 20 B, 32 C: rows,
+// columns, offset, z.
+#define KT 256
+FN idx grid(idx i, idx s1, idx s2, idx t0, idx t1, idx t2) {
+    idx i2 = i % s2;
+    i /= s2;
+    return i / s1 * t0 + i % s1 * t1 + i2 * t2;
+}
+#define GRID(i, at) grid(i, p.v[at], p.v[at + 1], p.v[at + 2], p.v[at + 3], p.v[at + 4])
+KERNEL product_narrow(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) {
+    SHARED idx ka[KT];
+    SHARED idx kb[KT];
+    idx m = p.v[0], k = p.v[1], n = p.v[2], z = GROUP_ID / p.v[3], t = LOCAL_ID;
+    idx first = GROUP_ID % p.v[3] * (8 * GROUP) + t;
+    a += p.v[8] + z * p.v[9];
+    b += p.v[20] + z * p.v[21];
+    o += p.v[42] + z * p.v[43];
+    idx oa[8], ob[4];
+    float acc[32];
+    UNROLL for (int e = 0; e < 8; e++) oa[e] = GRID(first + e * GROUP < m ? first + e * GROUP : m - 1, 10);
+    UNROLL for (int e = 0; e < 4; e++) ob[e] = GRID((idx)e < n ? (idx)e : n - 1, 22);
+    UNROLL for (int e = 0; e < 32; e++) acc[e] = 0.0f;
+    for (idx from = 0; from < k; from += KT) {
+        for (idx j = t; j < KT; j += GROUP) {
+            ka[j] = from + j < k ? GRID(from + j, 15) : 0;
+            kb[j] = from + j < k ? GRID(from + j, 27) : 0;
+        }
+        SYNC;
+        idx count = k - from < KT ? k - from : KT;
+        for (idx l = 0; l < count; l++) {
+            idx at = ka[l], bt = kb[l];
+            float x[8], y[4];
+            UNROLL for (int e = 0; e < 8; e++) x[e] = a[oa[e] + at];
+            UNROLL for (int e = 0; e < 4; e++) y[e] = b[ob[e] + bt];
+            UNROLL for (int e = 0; e < 32; e++) acc[e] = FMA(x[e / 4], y[e % 4], acc[e]);
+        }
+        SYNC;
+    }
+    UNROLL for (int e = 0; e < 8; e++) {
+        idx i = first + e * GROUP;
+        if (i >= m) break;
+        i = GRID(i, 32);
+        UNROLL for (int c = 0; c < 4; c++)
+            if ((idx)c < n) o[i + GRID((idx)c, 37)] = acc[e * 4 + c];
+    }
+}

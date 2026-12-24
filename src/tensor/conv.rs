@@ -5,7 +5,7 @@
 //! use the fused [`Tensor::conv2d`] path, and 1-D ones run as 2-D ones of height 1.
 
 use super::*;
-use crate::backend::{Pass, Fold};
+use crate::backend::{Convolution, Fold, Pass, Taps};
 
 /// Options of [`Tensor::conv`] and [`Tensor::conv_transpose`]. A list of one value applies to every
 /// spatial axis; an empty one takes the default.
@@ -153,6 +153,18 @@ impl Pool {
         pads.extend(self.padding.iter().zip(&self.extra).map(|(&(b, e), &x)| (b, e + x)));
         pads
     }
+    /// The positions of axis `d`, of `size`, in each window, without those of the padding.
+    fn taps(&self, size: usize, d: usize) -> Taps {
+        let (k, s, dilation, (before, after)) = (self.kernel[d], self.stride[d], self.dilation[d], self.padding[d]);
+        let span = dilation * (k - 1) + 1;
+        let full = size + before + after + self.extra[d];
+        assert!(s > 0 && span <= full, "window of {k}, dilation {dilation}, on an axis of {full}");
+        let window = |l: usize| {
+            let at = (0..k).filter_map(move |u| (l * s + u * dilation).checked_sub(before));
+            at.filter(|&i| i < size).map(|i| (i, 1.0)).collect()
+        };
+        Taps::new(size, &(0..=(full - span) / s).map(window).collect::<Vec<_>>())
+    }
     /// Where every window starts in the flattened plane of `size`, as `I32` `[1, *windows, 1]`, and
     /// how far from there each of its elements is, `[kernel]`. A start inside the leading padding
     /// only makes sense added to the offset of an element that is not.
@@ -185,6 +197,9 @@ pub(super) fn per_axis<T: Copy>(v: &[T], rank: usize, default: T, what: &str) ->
 
 /// Three entries with leading `fill`s.
 pub(super) fn three(v: &[usize], fill: usize) -> [usize; 3] {
+    three_of(v, fill)
+}
+fn three_of<T: Copy>(v: &[T], fill: T) -> [T; 3] {
     let mut out = [fill; 3];
     out[3 - v.len()..].copy_from_slice(v);
     out
@@ -372,9 +387,32 @@ impl Tensor {
         let stride = per_axis(&o.stride, r, 1, "stride");
         let dilation = per_axis(&o.dilation, r, 1, "dilation");
         let padding = per_axis(&o.padding, r, (0, 0), "padding");
+        let whole = Convolution {
+            n,
+            c,
+            out,
+            groups,
+            size: three(&self.shape()[2..], 1),
+            kernel: three(&kernel, 1),
+            stride: three(&stride, 1),
+            dilation: three(&dilation, 1),
+            padding: three_of(&padding, (0, 0)),
+        };
+        if let Some(y) = self.convolution(weight, whole, r) {
+            return y;
+        }
+        let depthwise = groups == c && out == c && self.dtype() == DType::F32;
+        if r == 3 && !depthwise {
+            return self.conv_slices(weight, &whole);
+        }
         let mut pads = vec![(0, 0); 2];
         pads.extend(&padding);
         let x = self.pad(&pads);
+        // The CPU has a faster way without dilation, for which GPUs would only copy more.
+        let spread = kernel.iter().zip(&dilation).all(|(&k, &d)| k == 3 && d > 1) && stride.iter().all(|&s| s == 1);
+        if spread && r == 2 && groups == 1 && self.device().0.host(&self.0.buf).is_some() {
+            return x.conv_phases(weight, [dilation[0], dilation[1]]);
+        }
         let plain = groups == 1 && dilation.iter().all(|&d| d == 1);
         if plain && r == 1 {
             let x = x.reshape(&[n, c, 1, x.shape()[2]]);
@@ -385,7 +423,6 @@ impl Tensor {
         if plain && r == 2 && stride[0] == stride[1] {
             return x.conv2d(weight, stride[0], 0);
         }
-        let depthwise = groups == c && out == c && self.dtype() == DType::F32;
         if depthwise && let Some(y) = x.depthwise(weight, &kernel, &stride, &dilation) {
             return y;
         }
@@ -413,6 +450,64 @@ impl Tensor {
         let mut axes = vec![0, r + 1];
         axes.extend(1..=r);
         y.reshape(&shape).permute(&axes)
+    }
+
+    /// A convolution over three axes as one over the last two, where the taps along the first one are
+    /// more channels: it copies the image that many times, and not all of its windows.
+    fn conv_slices(&self, weight: &Tensor, c: &Convolution) -> Tensor {
+        let ([_, h, w], [k0, kh, kw]) = (c.size, c.kernel);
+        let x = self.pad(&[(0, 0), (0, 0), c.padding[0], (0, 0), (0, 0)]);
+        let deep = x.shape()[2];
+        let windows = x.reshape(&[c.n, c.c, deep, h * w]).windows_nd(&[k0, h * w], &[c.stride[0], 1], &[c.dilation[0], 1]);
+        let l0 = windows.shape()[1];
+        let o = ConvOptions::default().stride(&c.stride[1..]).dilation(&c.dilation[1..]).groups(c.groups);
+        let o = ConvOptions { padding: c.padding[1..].to_vec(), ..o };
+        let weight = weight.reshape(&[c.out, c.c / c.groups * k0, kh, kw]);
+        let y = windows.reshape(&[c.n * l0, c.c * k0, h, w]).conv(&weight, &o);
+        let (lh, lw) = (y.shape()[2], y.shape()[3]);
+        y.reshape(&[c.n, l0, c.out, lh, lw]).permute(&[0, 2, 1, 3, 4])
+    }
+
+    /// A convolution of two axes with dilation as one without it: pixels at the same position modulo
+    /// the dilation make images of their own.
+    fn conv_phases(&self, weight: &Tensor, [dh, dw]: [usize; 2]) -> Tensor {
+        let [n, c, h, w] = [0, 1, 2, 3].map(|d| self.shape()[d]);
+        let (th, tw) = (h.div_ceil(dh), w.div_ceil(dw));
+        let x = self.pad(&[(0, 0), (0, 0), (0, th * dh - h), (0, tw * dw - w)]);
+        let x = x.reshape(&[n, c, th, dh, tw, dw]).permute(&[0, 3, 5, 1, 2, 4]);
+        let y = x.reshape(&[n * dh * dw, c, th, tw]).conv2d(weight, 1, 0);
+        let [_, out, lh, lw] = [0, 1, 2, 3].map(|d| y.shape()[d]);
+        let y = y.reshape(&[n, dh, dw, out, lh, lw]).permute(&[0, 3, 4, 1, 5, 2]);
+        let taps = [weight.shape()[2], weight.shape()[3]];
+        y.reshape(&[n, out, lh * dh, lw * dw])
+            .narrow(2, 0, h - dh * (taps[0] - 1))
+            .narrow(3, 0, w - dw * (taps[1] - 1))
+    }
+
+    /// A convolution over `r` axes in one pass of the backend, padding included, with its gradients.
+    /// `None` if it has none for this one, or if products are in half precision.
+    pub(super) fn convolution(&self, weight: &Tensor, c: Convolution, r: usize) -> Option<Tensor> {
+        let single = self.dtype() == DType::F32 && weight.dtype() == DType::F32;
+        let windows = c.windows().filter(|_| single && autocast::active(self.device()).is_none())?;
+        let buf = self.device().0.convolution(&self.0.buf, &weight.0.buf, &c, Pass::Forward)?;
+        let shape = [&[c.n, c.out][..], &windows[3 - r..]].concat();
+        let work = c.work();
+        crate::profile::work(work[0], work[1]);
+        Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
+            let g = g.to_dtype(DType::F32);
+            vec![
+                x[0].0.requires_grad.then(|| g.convolution_pass(&x[1], &c, Pass::InputGrad, x[0].shape())),
+                x[1].0.requires_grad.then(|| g.convolution_pass(&x[0], &c, Pass::WeightGrad, x[1].shape())),
+            ]
+        }))
+    }
+
+    /// One pass of a convolution that the backend has, without history.
+    fn convolution_pass(&self, other: &Tensor, c: &Convolution, pass: Pass, shape: &[usize]) -> Tensor {
+        let buf = self.device().0.convolution(&self.0.buf, &other.0.buf, c, pass);
+        let work = c.work();
+        crate::profile::work(work[0], work[1]);
+        Tensor::leaf(self.device(), buf.expect("a backend that convolves has all the passes"), shape.to_vec(), false)
     }
 
     /// Pass convolution of the padded `[n, c, *size]` by `[c, 1, *kernel]` in one pass of the
@@ -533,6 +628,9 @@ impl Tensor {
                 (size[d] - 1) * stride[d] + dilation[d] * (kernel[d] - 1) + 1
             })
             .collect();
+        if let Some(y) = self.transposed(weight, [&stride, &dilation], &padding, &extra, groups) {
+            return y;
+        }
         let (s, k): (usize, usize) = (size.iter().product(), kernel.iter().product());
         let mut axes = vec![0];
         axes.extend(2..r + 2);
@@ -572,6 +670,51 @@ impl Tensor {
         if zeros.iter().any(|z| z.1 > 0) { y.pad(&zeros) } else { y }
     }
 
+    /// [`Tensor::conv_transpose`] as the gradient that it is, in one pass of the backend. Its own
+    /// gradients are the other two passes.
+    fn transposed(
+        &self,
+        weight: &Tensor,
+        [stride, dilation]: [&[usize]; 2],
+        padding: &[(usize, usize)],
+        extra: &[usize],
+        groups: usize,
+    ) -> Option<Tensor> {
+        let r = stride.len();
+        let (n, out, kernel) = (self.shape()[0], weight.shape()[1] * groups, &weight.shape()[2..]);
+        let mut size = Vec::new();
+        for d in 0..r {
+            let full = (self.shape()[2 + d].checked_sub(1)?) * stride[d] + dilation[d] * (kernel[d] - 1) + 1 + extra[d];
+            size.push(full.checked_sub(padding[d].0 + padding[d].1).filter(|&s| s > 0)?);
+        }
+        let c = Convolution {
+            n,
+            c: out,
+            out: self.shape()[1],
+            groups,
+            size: three(&size, 1),
+            kernel: three(kernel, 1),
+            stride: three(stride, 1),
+            dilation: three(dilation, 1),
+            padding: three_of(padding, (0, 0)),
+        };
+        let single = self.dtype() == DType::F32 && weight.dtype() == DType::F32;
+        if !single || autocast::active(self.device()).is_some() || c.windows() != Some(three(&self.shape()[2..], 1)) {
+            return None;
+        }
+        let buf = self.device().0.convolution(&self.0.buf, &weight.0.buf, &c, Pass::InputGrad)?;
+        let work = c.work();
+        crate::profile::work(work[0], work[1]);
+        let shape = [&[n, out][..], &size].concat();
+        Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
+            let g = g.to_dtype(DType::F32);
+            vec![
+                x[0].0.requires_grad.then(|| g.convolution_pass(&x[1], &c, Pass::Forward, x[0].shape())),
+                x[1].0.requires_grad.then(|| x[0].detach().convolution_pass(&g, &c, Pass::WeightGrad, x[1].shape())),
+            ]
+        }))
+    }
+
     fn pool_geometry(&self, o: &PoolOptions) -> Pool {
         self.spatial("pooling");
         Pool::new(&self.shape()[2..], o)
@@ -607,6 +750,9 @@ impl Tensor {
             return self.max_pool2d(k[0], s[0]);
         }
         let x = self.pad_value(&pads, f32::NEG_INFINITY);
+        if square && p.dilation.iter().all(|&d| d == 1) {
+            return x.max_pool2d(k[0], s[0]);
+        }
         self.pool(&x, k, s, &p.dilation, |w| w.max_axis(-1))
     }
 
@@ -664,9 +810,17 @@ impl Tensor {
         }
         let p = self.pool_geometry(o);
         let (kernel, stride, dilation, pads) = (&p.kernel, &p.stride, &p.dilation, p.pads());
-        let sums = self.pool(&self.pad(&pads), kernel, stride, dilation, |w| w.sum_axis(-1));
-        if pads.iter().all(|&p| p == (0, 0)) {
-            return sums.mul_f64(1.0 / kernel.iter().product::<usize>() as f64);
+        let bare = pads.iter().all(|&p| p == (0, 0));
+        let scale = 1.0 / kernel.iter().product::<usize>() as f64;
+        let factor = if bare { scale as f32 } else { 1.0 };
+        let direct = self.by_axes(kernel.len(), |d| p.taps(self.shape()[2 + d], d), factor);
+        if bare && let Some(y) = direct {
+            return y;
+        }
+        let sums = direct
+            .unwrap_or_else(|| self.pool(&self.pad(&pads), kernel, stride, dilation, |w| w.sum_axis(-1)));
+        if bare {
+            return sums.mul_f64(scale);
         }
         // Elements that count, as an image of one channel: the input, plus the explicit padding
         // with `count_include_pad`; the extra of `ceil_mode` is zeros either way.

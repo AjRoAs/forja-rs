@@ -3,12 +3,13 @@
 //! composed from basic operations, with PyTorch's definitions.
 
 use super::*;
+use crate::backend::Taps;
 use crate::PoolOptions;
 
 impl Tensor {
     /// Averages each spatial axis of `[n, c, *size]` down (or up) to `output` positions, as
     /// PyTorch's `adaptive_avg_pool1d` to `3d`: position `i` of `o` averages inputs
-    /// `floor(i * size / o)..ceil((i + 1) * size / o)`. A NaN spreads over the whole axis.
+    /// `floor(i * size / o)..ceil((i + 1) * size / o)`.
     pub fn adaptive_avg_pool(&self, output: &[usize]) -> Tensor {
         let r = output.len();
         assert!(
@@ -17,6 +18,15 @@ impl Tensor {
             self.shape()
         );
         self.as_float(|x| {
+            assert!(!x.shape()[2..].contains(&0), "adaptive_avg_pool of an empty axis");
+            if output.iter().all(|&o| o == 1) {
+                let (n, c) = (x.shape()[0], x.shape()[1]);
+                let whole = x.reshape(&[n, c, numel(&x.shape()[2..])]).mean_axis(-1);
+                return whole.reshape(&[&[n, c][..], output].concat());
+            }
+            if let Some(y) = x.averaged(output) {
+                return y;
+            }
             let mut y = x.clone();
             for (d, &o) in output.iter().enumerate() {
                 let axis = 2 + d as isize;
@@ -35,6 +45,32 @@ impl Tensor {
             }
             y
         })
+    }
+
+    /// [`Tensor::adaptive_avg_pool`] where the backend resamples.
+    fn averaged(&self, output: &[usize]) -> Option<Tensor> {
+        let taps = |d: usize| {
+            let (size, o) = (self.shape()[2 + d], output[d]);
+            let lists: Vec<Vec<(usize, f64)>> = (0..o)
+                .map(|i| {
+                    let (start, end) = (i * size / o, ((i + 1) * size).div_ceil(o));
+                    (start..end).map(|at| (at, 1.0 / (end - start) as f64)).collect()
+                })
+                .collect();
+            Taps::new(size, &lists)
+        };
+        self.by_axes(output.len(), taps, 1.0)
+    }
+
+    /// Resamples the `r` last axes with the taps of each one, the last two in one pass, times
+    /// `factor`.
+    pub(super) fn by_axes(&self, r: usize, taps: impl Fn(usize) -> Taps, factor: f32) -> Option<Tensor> {
+        let first = self.rank() - r;
+        match r {
+            1 => self.resampled(first, vec![taps(0)], factor),
+            2 => self.resampled(first, vec![taps(0), taps(1)], factor),
+            _ => self.resampled(first + 1, vec![taps(1), taps(2)], factor)?.resampled(first, vec![taps(0)], 1.0),
+        }
     }
 
     /// `(sum x^p)^(1/p)` over the windows of `o`, as `torch.nn.functional.lp_pool1d` and `2d`

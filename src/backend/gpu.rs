@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod conv;
 mod layers;
+mod resample;
 mod winograd;
 
 const GROUP: usize = 64;
@@ -2609,6 +2610,9 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
             Pass::InputGrad => self.conv_input_grad(a, b, c),
             Pass::WeightGrad => self.conv_weight_grad(a, b, c),
         }
+    }
+    fn resample(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Option<Buf> {
+        Some(self.resampled(a, planes, axes, factor))
     }
     fn max_pool2d(&self, x: &Buf, w: Windows) -> Option<Buf> {
         Some(self.pool_max(x, w))

@@ -666,6 +666,25 @@ impl Backend for Remote {
             _ => self.ask(&[a, b], call),
         }
     }
+    fn convolution(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
+        let call = Call::Convolution { c: *c, pass };
+        match pass {
+            Pass::Forward => self.ask(&[a, b], call),
+            // A device that has the first pass has the gradients too.
+            _ => Some(self.run(&[a, b], call)),
+        }
+    }
+    fn resample(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Option<Buf> {
+        let axes = axes.map(Clone::clone);
+        self.ask(
+            &[a],
+            Call::Resample {
+                planes,
+                axes,
+                factor,
+            },
+        )
+    }
     fn lstm_cell(
         &self,
         gates: &Buf,

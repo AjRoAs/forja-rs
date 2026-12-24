@@ -109,6 +109,47 @@ fn convolution(c: &Conv) -> Option<[usize; 3]> {
     ])
 }
 
+/// The same for one with groups, dilation and up to three axes.
+fn general(c: &Convolution) -> Option<[usize; 3]> {
+    let even =
+        c.groups > 0 && c.c.is_multiple_of(c.groups) && c.out.is_multiple_of(c.groups);
+    even.then_some(())?;
+    let mut size = [0; 3];
+    for (d, full) in size.iter_mut().enumerate() {
+        let (before, after) = c.padding[d];
+        *full = c.size[d].checked_add(before)?.checked_add(after)?;
+        // Kernels count padding with a sign.
+        (*full <= i32::MAX as usize).then_some(())?;
+    }
+    let f = Fold {
+        n: c.n,
+        c: c.c,
+        size,
+        kernel: c.kernel,
+        stride: c.stride,
+        dilation: c.dilation,
+    };
+    let [l0, l1, l2] = windows(&f)?;
+    let [k0, k1, k2] = c.kernel;
+    mul([c.n, c.c, size[0], size[1], size[2]])?;
+    Some([
+        mul([c.n, c.c, c.size[0], c.size[1], c.size[2]])?,
+        mul([c.out, c.c / c.groups, k0, k1, k2])?,
+        mul([c.n, c.out, l0, l1, l2])?,
+    ])
+}
+
+/// Whether every weight that is not 0 is of a position of the input: those are the ones read.
+fn inside(t: &Taps) -> bool {
+    let whole = mul([t.first.len(), t.taps]) == Some(t.weights.len());
+    let size = t.input <= i32::MAX as usize && t.taps <= i32::MAX as usize;
+    let row = |(row, &first): (&[f32], &u32)| {
+        let last = row.iter().rposition(|w| *w != 0.0);
+        first as usize + last.map_or(0, |k| k + 1) <= t.input
+    };
+    whole && size && t.taps > 0 && t.weights.chunks(t.taps).zip(&t.first).all(row)
+}
+
 /// Elements of the image and of the result of a pooling.
 fn pooling(w: &Windows) -> Option<[usize; 2]> {
     if w.stride == 0 || w.kh == 0 || w.kw == 0 || w.kh > w.h || w.kw > w.w {
@@ -349,6 +390,15 @@ impl Call {
                 let x = mul([f.n, f.c, f.size[0], f.size[1], f.size[2]])?;
                 let w = mul([*out, f.c / groups, k0, k1, k2])?;
                 passed(*pass, x, w, mul([f.n, *out, l0, l1, l2])?, have)?
+            }
+            Call::Convolution { c, pass } => {
+                let [x, w, y] = general(c)?;
+                passed(*pass, x, w, y, have)?
+            }
+            Call::Resample { planes, axes, .. } => {
+                axes.iter().all(inside).then_some(())?;
+                have(&[mul([*planes, axes[0].input, axes[1].input])])?;
+                mul([*planes, axes[0].first.len(), axes[1].first.len()])?
             }
             Call::LstmCell { batch, hidden } => {
                 let needs = [
@@ -632,6 +682,12 @@ impl Call {
                 out_groups,
                 pass,
             } => b.convolve(x[0], x[1], f, out_groups, pass)?,
+            Call::Convolution { c, pass } => b.convolution(x[0], x[1], c, *pass)?,
+            Call::Resample {
+                planes,
+                axes,
+                factor,
+            } => b.resample(x[0], *planes, axes.each_ref(), *factor)?,
             &Call::LstmCell { batch, hidden } => {
                 b.lstm_cell(x[0], x[1], x.get(2).copied(), batch, hidden)?
             }
@@ -703,6 +759,24 @@ mod tests {
             kernel: [1, 3, 3],
             stride: [1, 1, 2],
             dilation: [1, 2, 1],
+        };
+        // 6 x 5 windows.
+        let whole = Convolution {
+            n: 2,
+            c: 4,
+            out: 6,
+            groups: 2,
+            size: f.size,
+            kernel: f.kernel,
+            stride: f.stride,
+            dilation: f.dilation,
+            padding: [(0, 0), (1, 1), (2, 0)],
+        };
+        let pairs = |input: usize| Taps {
+            input,
+            first: (0..input as u32).step_by(2).collect(),
+            taps: 2,
+            weights: vec![1.0; input],
         };
         // 4 x 4 windows.
         let (image, windows) = (2 * 4 * 72, 2 * 4 * 16);
@@ -944,6 +1018,39 @@ mod tests {
                 192,
             ),
             (
+                Call::Convolution {
+                    c: whole,
+                    pass: Pass::Forward,
+                },
+                vec![W(image), W(108)],
+                2 * 6 * 30,
+            ),
+            (
+                Call::Convolution {
+                    c: whole,
+                    pass: Pass::InputGrad,
+                },
+                vec![W(2 * 6 * 30), W(108)],
+                image,
+            ),
+            (
+                Call::Convolution {
+                    c: whole,
+                    pass: Pass::WeightGrad,
+                },
+                vec![W(2 * 6 * 30), W(image)],
+                108,
+            ),
+            (
+                Call::Resample {
+                    planes: 3,
+                    axes: [pairs(4), pairs(6)],
+                    factor: 0.25,
+                },
+                vec![W(72)],
+                18,
+            ),
+            (
                 Call::LstmCell {
                     batch: 2,
                     hidden: 3,
@@ -1069,6 +1176,46 @@ mod tests {
             }
         }
         assert!(refused > 300, "{refused}");
+    }
+
+    #[test]
+    fn taps_outside_of_the_input_are_refused() {
+        let taps = |first: u32, weights: [f32; 2]| Taps {
+            input: 4,
+            first: vec![0, first],
+            taps: 2,
+            weights: [[1.0; 2], weights].concat(),
+        };
+        let gives = |t: Taps| {
+            let one = Taps {
+                input: 1,
+                first: vec![0],
+                taps: 1,
+                weights: vec![1.0],
+            };
+            [[t.clone(), one.clone()], [one, t]].map(|axes| {
+                let call = Call::Resample {
+                    planes: 1,
+                    axes,
+                    factor: 1.0,
+                };
+                call.check(&[W(4)])
+            })
+        };
+        assert_eq!(gives(taps(2, [1.0; 2])), [Some(W(2)); 2]);
+        // A weight of 0 reads nothing.
+        assert_eq!(gives(taps(3, [1.0, 0.0])), [Some(W(2)); 2]);
+        for (first, weights) in [
+            (3, [1.0; 2]),
+            (3, [0.0, f32::NAN]),
+            (4, [1.0, 0.0]),
+            (u32::MAX, [0.0; 2]),
+        ] {
+            assert_eq!(gives(taps(first, weights)), [None; 2], "{first} {weights:?}");
+        }
+        let mut short = taps(2, [1.0; 2]);
+        short.weights.pop();
+        assert_eq!(gives(short), [None; 2]);
     }
 
     #[test]

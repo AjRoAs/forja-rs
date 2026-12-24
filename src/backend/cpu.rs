@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod arg;
 #[path = "cpu_fused.rs"]
 mod fused;
+#[path = "cpu_resample.rs"]
+mod resample;
 #[path = "cpu_sequence.rs"]
 mod sequence;
 #[path = "cpu_wide.rs"]
@@ -1550,6 +1552,11 @@ impl Backend for Cpu {
             }
         });
         Some(buf(out))
+    }
+
+    fn resample(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Option<Buf> {
+        let _span = host("resample");
+        Some(resample::resample(data(a), planes, axes, factor))
     }
 
     fn max_pool2d(&self, x: &Buf, w: Windows) -> Option<Buf> {

@@ -7,7 +7,9 @@ use forja::nn::{
     AttentionOptions, Embedding, KvCache, KvPool, LayerNorm, Linear, Module, MultiHeadAttention, Param,
 };
 use forja::optim::{AdamW, Muon, Optimizer, Sgd};
-use forja::{ConvOptions, DType, Device, PoolOptions, Rng, Sharding, Status, Tensor, no_grad};
+use forja::{
+    ConvOptions, Coordinates, DType, Device, Interpolation, PoolOptions, Resize, Rng, Sharding, Status, Tensor, no_grad,
+};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Groups of devices to split over, with the plain device to compare with.
@@ -215,6 +217,13 @@ fn operations() -> Vec<(&'static str, Vec<Vec<usize>>, Operation)> {
         }),
         op("conv of one axis", &[&[4, 4, 12], &[6, 4, 5]], |x| {
             x[0].conv(&x[1], &ConvOptions::default())
+        }),
+        op("resize", &[&[4, 4, 8, 6]], |x| {
+            let r = Resize::new(Interpolation::Linear, Coordinates::HalfPixel);
+            x[0].resize_axes(&[(2, 13, None), (3, 9, None)], &r)
+        }),
+        op("transposed conv", &[&[4, 6, 5, 4], &[6, 4, 3, 3]], |x| {
+            x[0].conv_transpose(&x[1], &ConvOptions::default().stride(&[2, 2]))
         }),
         op("max_pool2d", &[&[4, 4, 8, 6]], |x| x[0].max_pool2d(2, 2)),
         op("avg_pool", &[&[4, 4, 8, 6]], |x| {

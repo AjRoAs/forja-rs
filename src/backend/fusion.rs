@@ -749,6 +749,12 @@ impl Backend for Fuser {
     fn convolve(&self, a: &Buf, b: &Buf, f: Fold, out_groups: [usize; 2], pass: Pass) -> Option<Buf> {
         self.inner.convolve(&self.force(a), &self.force(b), f, out_groups, pass)
     }
+    fn convolution(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
+        self.inner.convolution(&self.force(a), &self.force(b), c, pass)
+    }
+    fn resample(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Option<Buf> {
+        self.inner.resample(&self.force(a), planes, axes, factor)
+    }
     fn lstm(&self, gates: &Buf, w: &Buf, state: [&Buf; 2], s: Sequence) -> Option<Buf> {
         let [h, c] = state.map(|b| self.force(b));
         self.inner.lstm(&self.force(gates), &self.force(w), [&h, &c], s)

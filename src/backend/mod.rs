@@ -289,6 +289,94 @@ pub enum Pass {
     WeightGrad,
 }
 
+/// A cross-correlation over up to three spatial axes, unused ones first and of size 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Convolution {
+    pub n: usize,
+    pub c: usize,
+    pub out: usize,
+    /// Divides `c` and `out`.
+    pub groups: usize,
+    pub size: [usize; 3],
+    pub kernel: [usize; 3],
+    pub stride: [usize; 3],
+    pub dilation: [usize; 3],
+    /// Zeros before and after each axis.
+    pub padding: [(usize, usize); 3],
+}
+
+impl Convolution {
+    /// The image with its padding.
+    pub fn padded(&self) -> [usize; 3] {
+        std::array::from_fn(|d| self.size[d] + self.padding[d].0 + self.padding[d].1)
+    }
+    /// Outputs along each axis, or `None` if the kernel does not fit.
+    pub fn windows(&self) -> Option<[usize; 3]> {
+        let size = self.padded();
+        let mut out = [0; 3];
+        for d in 0..3 {
+            let span = self.dilation[d] * self.kernel[d].checked_sub(1)?;
+            out[d] = size[d].checked_sub(span + 1)?.checked_div(self.stride[d])? + 1;
+        }
+        Some(out)
+    }
+    /// That of an image that already has its padding.
+    #[cfg(feature = "native")]
+    pub(crate) fn unpadded(f: Fold, out: usize, groups: usize) -> Convolution {
+        let Fold { n, c, size, kernel, stride, dilation } = f;
+        Convolution { n, c, out, groups, size, kernel, stride, dilation, padding: [(0, 0); 3] }
+    }
+    /// The same over an image that already has its padding.
+    #[cfg(feature = "native")]
+    pub(crate) fn fold(&self) -> Fold {
+        let Convolution { n, c, kernel, stride, dilation, .. } = *self;
+        Fold { n, c, size: self.padded(), kernel, stride, dilation }
+    }
+    /// Operations and bytes of any of its passes, for a profile.
+    pub(crate) fn work(&self) -> [usize; 2] {
+        let [image, kernels, result] = self.lens();
+        [2 * result * (kernels / self.out.max(1)), 4 * (image + kernels + result)]
+    }
+    /// Elements of the image, of the kernels and of the result.
+    pub fn lens(&self) -> [usize; 3] {
+        let all = |v: [usize; 3]| v.iter().product::<usize>();
+        [
+            self.n * self.c * all(self.size),
+            self.out * (self.c / self.groups) * all(self.kernel),
+            self.n * self.out * self.windows().map_or(0, all),
+        ]
+    }
+}
+
+impl From<Conv> for Convolution {
+    fn from(c: Conv) -> Convolution {
+        Convolution {
+            n: c.n,
+            c: c.c,
+            out: c.out,
+            groups: 1,
+            size: [1, c.h, c.w],
+            kernel: [1, c.kh, c.kw],
+            stride: [1, c.stride, c.stride],
+            dilation: [1; 3],
+            padding: [(0, 0), (c.padding, c.padding), (c.padding, c.padding)],
+        }
+    }
+}
+
+/// What every position of an axis of the result of [`Backend::resample`] adds up: a run of `taps`
+/// positions of the input from `first` on, by their weights. A weight of 0 reads nothing, also past
+/// the end of the input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taps {
+    /// Length of the axis in the input.
+    pub input: usize,
+    pub first: Vec<u32>,
+    pub taps: usize,
+    /// `[first.len(), taps]`.
+    pub weights: Vec<f32>,
+}
+
 /// The scale and shift that [`Backend::normalize_scaled`] applies: element `e` of the whole tensor
 /// takes those of channel `e / inner % channels`.
 #[derive(Clone, Copy)]
@@ -708,6 +796,17 @@ pub trait Backend: Send + Sync {
     /// channels of the output and the number of groups. `None` makes the caller copy the windows, also
     /// for the image gradient alone.
     fn convolve(&self, _a: &Buf, _b: &Buf, _f: Fold, _out_groups: [usize; 2], _pass: Pass) -> Option<Buf> {
+        None
+    }
+    /// A convolution, padding included, or one of its gradients, as [`Pass`] says: what the methods
+    /// above do and more. `None` as for [`Backend::softmax`]. A backend that returns the forward pass
+    /// must also return both gradients.
+    fn convolution(&self, _a: &Buf, _b: &Buf, _c: &Convolution, _pass: Pass) -> Option<Buf> {
+        None
+    }
+    /// Sums of the values of `[planes, h, w]` near every position of `[planes, oh, ow]`, times
+    /// `factor`: resizing, average pooling and their gradients. `None` as for [`Backend::softmax`].
+    fn resample(&self, _a: &Buf, _planes: usize, _axes: [&Taps; 2], _factor: f32) -> Option<Buf> {
         None
     }
     /// One LSTM step after the products, for inference: `gates` `[batch, 4 * hidden]` in

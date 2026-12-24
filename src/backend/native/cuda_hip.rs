@@ -153,6 +153,8 @@ struct Gpu {
     kernels: Vec<*mut c_void>,
     /// Kernels from outside forja, numbered after [`KERNELS`].
     custom: Mutex<Vec<*mut c_void>>,
+    /// The modules loaded from the PTX of those kernels, by its hash: it may have several.
+    modules: Mutex<HashMap<u64, usize>>,
     /// HIP's compiler, kept for those kernels, and what it compiles for: the card and the version
     /// of the runtime.
     rtc: Option<(Rtc, String)>,
@@ -498,6 +500,7 @@ impl Gpu {
             current,
             kernels,
             custom: Mutex::new(Vec::new()),
+            modules: Default::default(),
             rtc,
             empty: Default::default(),
             hold: Default::default(),
@@ -512,10 +515,14 @@ impl Gpu {
     fn load_function(&self, code: &[u8], name: &str) -> Result<*mut c_void> {
         self.let_go();
         self.current.make()?;
-        let module = self.f.module(code)?;
+        self.function(self.f.module(code)?, name)
+    }
+
+    fn function(&self, module: *mut c_void, name: &str) -> Result<*mut c_void> {
+        self.current.make()?;
         let mut function = std::ptr::null_mut();
         let symbol = CString::new(name).map_err(|e| Error::Device(e.to_string()))?;
-        // SAFETY: the module loaded above.
+        // SAFETY: a module of this device.
         check(name, unsafe {
             (self.f.function)(&mut function, module, symbol.as_ptr())
         })?;
@@ -534,7 +541,21 @@ impl Driver for Gpu {
     fn load(&self, k: &Kernel) -> Result<Option<usize>> {
         let load = |code: &[u8]| self.load_function(code, &k.name);
         let function = match (self.api, &k.ptx, &k.c) {
-            ("CUDA", Some(ptx), _) => load(&[ptx.as_bytes(), &[0]].concat())?,
+            ("CUDA", Some(ptx), _) => {
+                let mut modules = lock(&self.modules);
+                let key = hash(ptx);
+                let module = match modules.get(&key) {
+                    Some(&m) => m as *mut c_void,
+                    None => {
+                        self.let_go();
+                        self.current.make()?;
+                        let m = self.f.module(&[ptx.as_bytes(), &[0]].concat())?;
+                        modules.insert(key, m as usize);
+                        m
+                    }
+                };
+                self.function(module, &k.name)?
+            }
             ("CUDA", None, Some(c)) => {
                 let Ok(rtc) = nvrtc() else { return Ok(None) };
                 // The device's own target, or an older one this NVRTC knows: PTX runs on newer
@@ -978,6 +999,24 @@ mod tests {
         );
     }
 
+    /// The same for convolutions, pooling and resizing, after a change in conv.c.
+    #[test]
+    #[ignore = "writes assets/cuda/conv.ptx; needs NVRTC"]
+    fn build_conv_ptx() {
+        let source = conv::source();
+        let ptx = nvrtc().unwrap().compile_source(&source, &["--gpu-architecture=compute_50"]).unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/conv.ptx");
+        std::fs::write(path, format!("// conv.c {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_conv_ptx_is_current() {
+        let want = format!("// conv.c {:016x}", hash(&conv::source()));
+        assert!(conv::embedded_ptx().starts_with(&want), "run build_conv_ptx");
+    }
+
     /// The same for the kernels of block weights, after a change in backend/blocks.rs.
     #[test]
     #[ignore = "writes assets/cuda/blocks.ptx; needs NVRTC"]
@@ -1082,7 +1121,11 @@ mod tests {
         // Block weights have a product and an opening kernel for each of 4 code widths.
         let blocks = custom_source(&crate::backend::blocks::source());
         let fft = custom_source(&crate::backend::fft::source());
-        for (source, kernels) in [(SOURCE, KERNELS.len()), (&blocks, 8), (&fft, 11)] {
+        let convolutions = conv::source();
+        // Without the macro that makes some of them.
+        let count = |start: &str| convolutions.matches(start).count();
+        let own = count("\nKERNEL ") - count("\nKERNEL BOUNDS name(") + count("\nDENSE(");
+        for (source, kernels) in [(SOURCE, KERNELS.len()), (&blocks, 8), (&fft, 11), (&convolutions, own)] {
             let code = rtc.compile_source(source, &[HIP_BOUND]).unwrap();
             let key = b".private_segment_fixed_size";
             let sizes: Vec<u8> = (0..code.len().saturating_sub(key.len()))

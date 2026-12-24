@@ -378,6 +378,8 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `matmul_half`, `conv2d_half` | producto en `f16` o `bf16` ([media precisión](#media-precisión-en-cuda)) | | CUDA con cuBLAS | |
 | `conv2d_input_grad`, `conv2d_weight_grad`, `max_pool2d`, `max_pool2d_grad`, `depthwise`, `normalize`, `lstm_cell` | ver el trait | ✅ | ✅ | ✅ |
 | `convolve` | convolución con grupos, dilatación o pasos distintos, y sus gradientes, hasta 2 ejes | | ✅ | ✅ |
+| `convolution` | cualquier convolución de 1 a 3 ejes con su relleno, y sus dos gradientes; la traspuesta es uno de ellos | | ✅ | |
+| `resample` | ampliar o reducir una imagen por los dos ejes, media por ventanas y sus gradientes | ✅ | ✅ | ✅ |
 | `normalize_scaled` | normalizar, escala y sesgo por canal | | ✅ | ✅ |
 | `lstm` | una capa entera, con sus dos direcciones | | ✅ | ✅ |
 | `write` | escribir filas en un buffer que ya existe | ✅ | ✅ | ✅ |
@@ -414,6 +416,9 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Cuándo:** desde 48 canales de entrada y 64 bloques de 4x4 salidas entre todas las imágenes. En GPU con memoria propia, también con menos bloques si los núcleos transformados ocupan hasta 24 MiB. Los umbrales salen de una RTX 5060 Ti y una Radeon 880M; con otras cachés pueden no ser los mejores.
   - **Memoria:** la imagen se transforma por partes de unos 8 MiB, que caben en la caché de la GPU (3,3 ms en vez de 4,3 con 128 canales de 512x512), o de 64 en las integradas. Los núcleos transformados ocupan 4 veces los originales mientras dura la operación.
   - **Qué cambia en los valores:** el error se reparte por el bloque. Una salida muy pequeña al lado de otras muy grandes pierde dígitos, y un infinito o NaN en la imagen llena de NaN sus bloques de 4x4, no solo las ventanas que lo tocan. `FORJA_WINOGRAD=0` vuelve al producto directo.
+  - **Más formas** (`native/conv.c` y `native/conv.rs`): también con dilatación, de una y de tres dimensiones, con núcleos de 2 o 3 por eje, y con paso 2 si el núcleo es de 4. Los dos gradientes van igual. Con paso 2, los píxeles pares y los impares son canales distintos. La 3x3 con paso 2 sigue siendo un producto directo: en la RTX tardaba 0,38 ms contra 0,64.
+- **`resample`:** cada posición de salida suma un tramo de posiciones de entrada con sus pesos, que se calculan en la CPU. Un peso de 0 no lee nada, así que un NaN solo llega a las salidas que lo usan. En GPU, hasta 4 pesos por eje, cada hilo calcula 4 filas seguidas y reutiliza las que comparten. `Tensor::resize_axes` amplía los dos ejes de una vez; `Tensor::resize` sigue siendo de uno.
+- **Tres dimensiones sin `convolution`** (CPU, Vulkan): los pesos de la profundidad pasan a ser más canales de una convolución de dos. La imagen se copia una vez por cada uno, no por cada ventana.
 - **Winograd en CPU** (`src/backend/cpu_winograd.rs`): lo mismo en las convoluciones de 3x3 con paso 1, desde 96 canales de entrada y de salida y 64 bloques por imagen. Los gradientes siguen siendo directos.
   - **Velocidad contra la directa:** con un hilo, de 1,7 a 3,2 veces más rápida desde 256 canales y de 1,2 a 1,7 con 96-192. Con 10 hilos y la máquina ocupada (carga 40-50), entre 1,1 y 2,3. Con 64 canales gana con un hilo y pierde con diez.
   - **Reparto:** si hay filas de bloques de sobra, cada hilo hace los tres pasos con las suyas, sin esperar a los demás. Si no, los hilos se reparten cada paso, para leer una sola vez los núcleos transformados.

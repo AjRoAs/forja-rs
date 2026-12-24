@@ -1092,7 +1092,7 @@ impl Backend for Shard {
             [Some(0), None, Some(0)],
             [None, Some(0), Some(1)],
             |m, b, n, o| m.conv2d(b[0], b[1], Conv { n, out: o, ..c }),
-            c,
+            [c.n, c.out],
         )
     }
     fn conv2d_input_grad(&self, g: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
@@ -1106,7 +1106,7 @@ impl Backend for Shard {
             [Some(0), None, Some(0)],
             [Some(1), Some(0), None],
             |m, b, n, o| m.conv2d_input_grad(b[0], b[1], Conv { n, out: o, ..c }),
-            c,
+            [c.n, c.out],
         )
     }
     fn conv2d_weight_grad(&self, g: &Buf, x: &Buf, c: Conv) -> Option<Buf> {
@@ -1120,7 +1120,7 @@ impl Backend for Shard {
             [Some(0), Some(0), None],
             [Some(1), None, Some(0)],
             |m, b, n, o| m.conv2d_weight_grad(b[0], b[1], Conv { n, out: o, ..c }),
-            c,
+            [c.n, c.out],
         )
     }
     fn max_pool2d(&self, x: &Buf, w: Windows) -> Option<Buf> {
@@ -1199,6 +1199,36 @@ impl Backend for Shard {
         self.everywhere("depthwise", &[a, b], len, |m, x| {
             m.depthwise(x[0], x[1], f, pass)
         })
+    }
+    fn convolution(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
+        let [x, w, y] = c.lens();
+        let rows = |len: usize, n: usize| [n, len / n.max(1)];
+        let (x, w, y) = (rows(x, c.n), rows(w, c.out), [c.n, c.out, y / (c.n * c.out).max(1)]);
+        // Filters of a group go with its channels, so that only a single one can be split by them.
+        let own = |axes: [Option<usize>; 3]| if c.groups == 1 { axes } else { [None; 3] };
+        let run = |m: &dyn Backend, b: &[&Buf], n: usize, out: usize| {
+            m.convolution(b[0], b[1], &Convolution { n, out, ..*c }, pass)
+        };
+        let (shapes, out, images, kernels): ([&[usize]; 2], &[usize], _, _) = match pass {
+            Pass::Forward => ([&x, &w], &y, [Some(0), None, Some(0)], own([None, Some(0), Some(1)])),
+            Pass::InputGrad => ([&y, &w], &x, [Some(0), None, Some(0)], own([Some(1), Some(0), None])),
+            Pass::WeightGrad => ([&y, &x], &w, [Some(0), Some(0), None], own([Some(1), None, Some(0)])),
+        };
+        self.convolved("convolution", [a, b], shapes, out, images, kernels, run, [c.n, c.out])
+    }
+    fn resample(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Option<Buf> {
+        let [h, w] = axes.map(|t| t.input);
+        let [oh, ow] = axes.map(|t| t.first.len());
+        let (shape, out) = ([planes, h * w], [planes, oh * ow]);
+        let len = planes * oh * ow;
+        if let Layout::Split(cut) = &parts(a).layout
+            && let Some((0, axis)) = cut.axis(&shape, &dense(&shape))
+        {
+            let run = |i: usize, m: &dyn Backend, b: &[&Buf]| m.resample(b[0], axis.part(i, planes), axes, factor);
+            let bufs = self.each(std::slice::from_ref(&parts(a).bufs), run)?;
+            return Some(put(bufs, split(&out, 0, &axis), len));
+        }
+        self.everywhere("resample", &[a], len, |m, b| m.resample(b[0], planes, axes, factor))
     }
     fn lstm_cell(
         &self,
@@ -1287,7 +1317,7 @@ impl Shard {
         images: [Option<usize>; 3],
         kernels: [Option<usize>; 3],
         f: impl Fn(&dyn Backend, &[&Buf], usize, usize) -> Option<Buf>,
-        c: Conv,
+        [n, filters]: [usize; 2],
     ) -> Option<Buf> {
         let len = out.iter().product();
         for (axes, by_image) in [(images, true), (kernels, false)] {
@@ -1304,8 +1334,8 @@ impl Shard {
             let layout = |i: usize| axes[i].map_or(Layout::Whole, |d| split(shapes[i], d, &axis));
             let own = [0, 1].map(|i| self.arranged(operation, inputs[i], &layout(i)));
             let bufs = self.each(&own, |i, m, b| match by_image {
-                true => f(m, b, axis.part(i, c.n), c.out),
-                false => f(m, b, c.n, axis.part(i, c.out)),
+                true => f(m, b, axis.part(i, n), filters),
+                false => f(m, b, n, axis.part(i, filters)),
             })?;
             return Some(put(
                 bufs,
@@ -1313,7 +1343,7 @@ impl Shard {
                 len,
             ));
         }
-        self.everywhere(operation, &inputs, len, |m, b| f(m, b, c.n, c.out))
+        self.everywhere(operation, &inputs, len, |m, b| f(m, b, n, filters))
     }
 }
 

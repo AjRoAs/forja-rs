@@ -47,6 +47,8 @@ mod quantize;
 mod read;
 #[path = "tensor/resize.rs"]
 mod resize;
+#[path = "tensor/resample.rs"]
+mod resample;
 #[path = "tensor/sample.rs"]
 mod sample;
 #[path = "tensor/sequence.rs"]
@@ -1525,6 +1527,9 @@ impl Tensor {
             stride,
             padding,
         };
+        if let Some(y) = self.convolution(weight, conv.into(), 2) {
+            return y;
+        }
         let (lh, lw, k) = (conv.lh(), conv.lw(), c * kh * kw);
         // Each gradient takes as much as the convolution.
         let work = [2 * n * out * lh * lw * k, 4 * (self.len() + weight.len() + n * out * lh * lw)];

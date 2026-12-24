@@ -1,12 +1,13 @@
 //! Resampling along an axis: nearest, linear, cubic and Lanczos interpolation.
 //!
-//! Each axis is a product with a `[out, in]` matrix built on the host, so it runs on every device
-//! and has gradients. The modes are those of ONNX `Resize`, which covers PyTorch's `interpolate`:
+//! Each output adds up a few positions of the input, whose weights are worked out on the host. Backends
+//! without [`Backend::resample`](crate::backend::Backend::resample) multiply by them as a matrix. The modes are those of ONNX `Resize`, which covers PyTorch's `interpolate`:
 //! `align_corners=True` is [`Coordinates::AlignCorners`], the default is
 //! [`Coordinates::PytorchHalfPixel`], and its `nearest` is [`Nearest::Floor`] with
 //! [`Coordinates::Asymmetric`].
 
 use super::*;
+use crate::backend::Taps;
 use std::f64::consts::PI;
 
 /// How a fractional source position picks its pixel.
@@ -64,10 +65,10 @@ impl Resize {
         Resize { mode, coordinates, antialias: false, exclude_outside: false, extrapolation: 0.0 }
     }
 
-    /// Weights of the `[out, in]` matrix and the output positions that extrapolate.
-    fn matrix(&self, input: usize, out: usize, scale: f64) -> (Vec<f64>, Vec<bool>) {
+    /// Positions of the input and their weights for each output, and the outputs that extrapolate.
+    fn taps(&self, input: usize, out: usize, scale: f64) -> (Vec<Vec<(usize, f64)>>, Vec<bool>) {
         let (n_in, n_out) = (input as f64, out as f64);
-        let mut m = vec![0.0f64; out * input];
+        let mut lists = vec![Vec::new(); out];
         let mut outside = vec![false; out];
         for x in 0..out {
             let xf = x as f64;
@@ -113,11 +114,9 @@ impl Resize {
                 let sum: f64 = taps.iter().map(|t| t.1).sum();
                 taps.iter_mut().for_each(|t| t.1 /= sum);
             }
-            for (i, c) in taps {
-                m[x * input + i.clamp(0, input as i64 - 1) as usize] += c;
-            }
+            lists[x] = taps.into_iter().map(|(i, c)| (i.clamp(0, input as i64 - 1) as usize, c)).collect();
         }
-        (m, outside)
+        (lists, outside)
     }
 
     fn coefficients(&self, r: f64, (scale, antialias): (f64, bool)) -> Vec<f64> {
@@ -186,15 +185,65 @@ impl Tensor {
         let d = self.axis(axis);
         let input = self.shape()[d];
         let scale = scale.map_or(size as f64 / input as f64, f64::from);
-        let (m, outside) = r.matrix(input, size, scale);
-        let last = self.rank() - 1;
-        let x = if d == last { self.clone() } else { self.transpose(d as isize, -1) };
-        let m = self.constants(&m, &[size, input]);
-        let mut y = x.matmul_t(&m);
-        if outside.contains(&true) {
-            let mask = Tensor::from_i32(outside.iter().map(|&o| o as i32).collect(), &[size], self.device());
-            y = y.masked_fill(&mask, r.extrapolation);
+        let (lists, outside) = r.taps(input, size, scale);
+        let y = self.resampled(d, vec![Taps::new(input, &lists)], 1.0).unwrap_or_else(|| {
+            let mut m = vec![0.0f64; size * input];
+            for (row, list) in m.chunks_mut(input.max(1)).zip(&lists) {
+                list.iter().for_each(|&(i, c)| row[i] += c);
+            }
+            self.along(d, &self.constants(&m, &[size, input]))
+        });
+        y.extrapolated(d, &outside, r)
+    }
+
+    /// [`Tensor::resize`] of several axes, each to a size and with a scale, or `None`. Two neighbours
+    /// go in a single pass where the device can, as in PyTorch's `interpolate`.
+    pub fn resize_axes(&self, axes: &[(isize, usize, Option<f32>)], r: &Resize) -> Tensor {
+        if self.dtype() != self.float_lane() {
+            return self.as_float(|x| x.resize_axes(axes, r));
         }
-        if d == last { y } else { y.transpose(d as isize, -1) }
+        let (mut y, mut rest) = (self.clone(), axes);
+        while let [.., (a, h, sh), (b, w, sw)] = *rest {
+            let (d, e) = (y.axis(a), y.axis(b));
+            let sizes = [(d, h, sh), (e, w, sw)].map(|(d, size, scale)| {
+                let input = y.shape()[d];
+                let scale = scale.map_or(size as f64 / input as f64, f64::from);
+                (input, r.taps(input, size, scale))
+            });
+            // Only the two last axes: what follows them would be a third one.
+            let both = (e == d + 1 && e == y.rank() - 1)
+                .then(|| y.resampled(d, sizes.iter().map(|(n, t)| Taps::new(*n, &t.0)).collect(), 1.0));
+            let Some(joint) = both.flatten() else {
+                y = y.resize(b, w, sw, r);
+                rest = &rest[..rest.len() - 1];
+                continue;
+            };
+            let [(_, (_, down)), (_, (_, across))] = &sizes;
+            y = joint.extrapolated(d, down, r).extrapolated(e, across, r);
+            rest = &rest[..rest.len() - 2];
+        }
+        match *rest {
+            [(d, size, scale)] => y.resize(d, size, scale, r),
+            _ => y,
+        }
+    }
+
+    /// The product of axis `d` with a matrix `[out, in]`.
+    pub(super) fn along(&self, d: usize, m: &Tensor) -> Tensor {
+        if d == self.rank() - 1 {
+            return self.matmul_t(m);
+        }
+        self.transpose(d as isize, -1).matmul_t(m).transpose(d as isize, -1)
+    }
+
+    /// With the value of the positions of axis `d` that are outside of the input.
+    fn extrapolated(self, d: usize, outside: &[bool], r: &Resize) -> Tensor {
+        if !outside.contains(&true) {
+            return self;
+        }
+        let mut shape = vec![1; self.rank()];
+        shape[d] = outside.len();
+        let mask = Tensor::from_i32(outside.iter().map(|&o| o as i32).collect(), &shape, self.device());
+        self.masked_fill(&mask, r.extrapolation)
     }
 }

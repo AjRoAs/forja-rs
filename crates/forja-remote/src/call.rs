@@ -51,6 +51,8 @@ messages! {
         38 AttentionRows { a: RowAttention }
         39 Silu { len: usize }
         40 GeluErf { len: usize }
+        41 Convolution { c: Convolution, pass: Pass }
+        42 Resample { planes: usize, axes: [Taps; 2], factor: f32 }
     }
 }
 

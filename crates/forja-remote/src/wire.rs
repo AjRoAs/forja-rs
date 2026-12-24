@@ -2,7 +2,7 @@
 //! Reading never trusts a length: it takes memory only for bytes that have arrived.
 
 use forja::backend::{
-    Attention, Binary, Conv, Delta, Fold, MatMul, Pass, Reduce, Rotary, RowAttention, Sequence,
+    Attention, Binary, Conv, Convolution, Delta, Fold, MatMul, Pass, Reduce, Rotary, RowAttention, Sequence, Taps,
     Unary, View, Windows,
 };
 use forja::{DType, Error, Result};
@@ -134,6 +134,16 @@ impl<T: Wire> Wire for Option<T> {
     }
 }
 
+impl<A: Wire, B: Wire> Wire for (A, B) {
+    fn put(&self, to: &mut Vec<u8>) {
+        self.0.put(to);
+        self.1.put(to);
+    }
+    fn take(from: &mut Input) -> Result<Self> {
+        Ok((A::take(from)?, B::take(from)?))
+    }
+}
+
 impl<T: Wire, const N: usize> Wire for [T; N] {
     fn put(&self, to: &mut Vec<u8>) {
         self.iter().for_each(|v| v.put(to));
@@ -194,6 +204,8 @@ structs! {
     Fold { n, c, size, kernel, stride, dilation }
     Sequence { batch, time, hidden, reverse, dirs }
     Conv { n, c, h, w, out, kh, kw, stride, padding }
+    Convolution { n, c, out, groups, size, kernel, stride, dilation, padding }
+    Taps { input, first, taps, weights }
     Attention { batch, heads, kv_heads, tq, tk, room, d, causal, scale, dtype, half }
     Rotary { outer, time, d, dims, interleaved }
     Delta { heads, time, dk, dv }

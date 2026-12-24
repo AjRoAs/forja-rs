@@ -101,8 +101,7 @@ fn interpolate(x: &Tensor, size: [usize; 2], o: &InterpolateOptions) -> Tensor {
     let mut r = Resize::new(mode, coordinates);
     r.exclude_outside = mode == Interpolation::Lanczos;
     let scale = |d: usize| o.scale_factor.map(|s| s[d]);
-    x.resize(2, size[0], scale(0), &r)
-        .resize(3, size[1], scale(1), &r)
+    x.resize_axes(&[(2, size[0], scale(0)), (3, size[1], scale(1))], &r)
 }
 
 fn deform_options(o: &DeformConvOptions<2>) -> forja::ConvOptions {

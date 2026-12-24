@@ -166,6 +166,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn conv2d_weight_grad(&self, g: &Buf, x: &Buf, c: Conv) -> Option<Buf> {
         Cpu.conv2d_weight_grad(g, x, c)
     }
+    fn resample(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Option<Buf> {
+        Cpu.resample(a, planes, axes, factor)
+    }
     fn max_pool2d(&self, x: &Buf, w: Windows) -> Option<Buf> {
         Cpu.max_pool2d(x, w)
     }

@@ -21,7 +21,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 ## Por implementar
 
 1. **Velocidad en CUDA** ([tiempos](COMPARATIVA.md#capas-en-cuda)): las capas van a la par de PyTorch en `f32`. Quedan por detrás `sort` (de 3 a 7 veces), `topk`, `take_along_axis` y `scatter` (de 3 a 16 veces).
-   - **Convoluciones contra TF32:** Winograd gana en las de 3x3 menos cuando hay muchos canales y pocos píxeles (1280 canales a 16x16: 1,8 veces más lenta). El gradiente del núcleo sigue siendo directo.
+   - **Convoluciones contra TF32:** Winograd gana en las de 3x3 menos cuando hay muchos canales y pocos píxeles (1280 canales a 16x16: 1,8 veces más lenta). La 3x3 con paso 2 (1,85 veces) y la 1x1 (1,16) también pierden contra TF32, no contra `f32` exacto; el gradiente de la 7x7 con paso 2 pierde contra los dos.
    - **`autocast` a `f16`** no elige entre cuBLAS y Winograd en `f32`, que es más rápido con imágenes grandes.
 2. **Velocidad de las convoluciones en Vulkan y WebGPU** (`t_747fc705`): las de 3x3 con paso 1, sus gradientes y el LSTM van por Winograd o en una pasada. Quedan por detrás de PyTorch las de 1x1, con paso 2, 1-D, 3-D y dilatadas ([tabla](OPERACIONES.md)). El gradiente de la imagen con paso mayor que 2 y las de 3 ejes siguen copiando ventanas. En CPU softmax queda 1,3 veces por detrás de PyTorch, limitado por la memoria y no por el cálculo.
    - **`max_pool2d` con NaN:** la CPU los ignora y las GPU los propagan.
@@ -109,7 +109,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
      - Vulkan: `mnist` va de 2 a 3 veces más despacio que con el backend Vulkan de Burn. Puede influir la reserva de buffers, que se vacía entera al pasarse del tope: sin confirmar (tarjeta `t_fff5980f`).
      - Los tensores cuantizados viven en la CPU con los formatos de Burn y se abren en `f32` en el dispositivo.
      - En las NPU no se han ejecutado los tests de Burn, solo el entrenamiento de una red pequeña en la de esta máquina.
-   - **Interpolar con NaN:** `Tensor::resize` multiplica por una matriz de pesos, y 0 × NaN extiende un NaN a toda su línea. PyTorch solo toca los vecinos.
+   - **Interpolar con NaN en `f64` y en WebGL:** ahí `Tensor::resize` multiplica por una matriz de pesos, y 0 × NaN extiende un NaN a toda su línea. En `f32` en los demás dispositivos solo toca los vecinos, como PyTorch.
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.
 13. **Medir y controlar el dispositivo** ([cómo se usa](BACKENDS.md#medir-errores-y-memoria)). Lo que falta:
    - **Trabajo en la CPU por cuenta de una GPU** (SVD, CTC, lectura de índices): sale como tiempo sin kernels, sin decir de qué capa.

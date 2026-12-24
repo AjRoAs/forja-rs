@@ -4,6 +4,7 @@
 //! launches. Drivers run commands in submission order, so released buffers can be reused at once.
 
 mod ccl;
+mod conv;
 mod cublas;
 mod solver;
 mod cuda_hip;
@@ -1083,16 +1084,21 @@ impl Backend for Native {
 
     /// An implicit product: the windows are read in place and the result lands as `[n, out, lh, lw]`.
     fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
-        self.conv_forward(x, weight, c.into())
+        self.convolution_pass(x, weight, &c.into(), Pass::Forward).or_else(|| self.conv_forward(x, weight, c.into()))
     }
 
     fn conv2d_input_grad(&self, g: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
-        self.conv_input_grad(g, weight, c.into())
+        self.convolution_pass(g, weight, &c.into(), Pass::InputGrad)
+            .or_else(|| self.conv_input_grad(g, weight, c.into()))
     }
     fn conv2d_weight_grad(&self, g: &Buf, x: &Buf, c: Conv) -> Option<Buf> {
-        self.conv_weight_grad(g, x, c.into())
+        self.convolution_pass(g, x, &c.into(), Pass::WeightGrad).or_else(|| self.conv_weight_grad(g, x, c.into()))
     }
     fn convolve(&self, a: &Buf, b: &Buf, f: Fold, [out, groups]: [usize; 2], pass: Pass) -> Option<Buf> {
+        let whole = Convolution::unpadded(f, out, groups);
+        if let Some(y) = self.convolution_pass(a, b, &whole, pass) {
+            return Some(y);
+        }
         // Two spatial axes at most, which leaves three per grid.
         let c = super::planar::Planar::from_fold(f, out, groups)?;
         match pass {
@@ -1115,6 +1121,12 @@ impl Backend for Native {
     }
     fn normalize_scaled(&self, a: &Buf, rows: usize, n: usize, eps: f32, s: Scaling) -> Option<Buf> {
         Some(self.normalize_rows(a, rows, n, eps, Some(s)))
+    }
+    fn convolution(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
+        self.convolution_pass(a, b, c, pass)
+    }
+    fn resample(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Option<Buf> {
+        Some(self.resampled(a, planes, axes, factor))
     }
     fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
         Some(self.lstm_step(gates, c, peephole, batch, hidden))

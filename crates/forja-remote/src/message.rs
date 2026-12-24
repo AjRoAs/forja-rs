@@ -11,7 +11,7 @@ use forja::backend::View;
 use forja::{DType, DeviceMemory, Error, Result};
 
 /// Changes with anything in the messages; `the_format_has_not_changed` tells when.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// What a client sends before its first frame, which no HTTP request begins with.
 #[cfg(not(target_arch = "wasm32"))]
 pub const MAGIC: [u8; 8] = *b"\x00forja\r\n";
@@ -230,7 +230,7 @@ mod tests {
         }
         assert_eq!(
             (VERSION, format!("{hash:016x}").as_str()),
-            (1, "8866ee451487f04d")
+            (2, "74924922126e7559")
         );
     }
 

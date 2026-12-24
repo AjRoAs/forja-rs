@@ -335,7 +335,7 @@ fn main() -> Result<(), forja::Error> {
         use forja::{Coordinates, Interpolation, Nearest, Resize};
         let twice = |m: Interpolation, c: Coordinates| {
             let o = Resize::new(m, c);
-            x.resize(2, 448, None, &o).resize(3, 448, None, &o)
+            x.resize_axes(&[(2, 448, None), (3, 448, None)], &o)
         };
         b.run("resize nearest x2", || {
             twice(
