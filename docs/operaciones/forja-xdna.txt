@@ -1,0 +1,9 @@
+matmul 1024	2.7065
+matmul f16 1024	3.6746
+matmul 2048	15.7308
+matmul f16 2048	19.6347
+matmul 4096	92.5369
+matmul linear 16x1024, 1024 to 4096	198.1601
+matmul f16 linear 16x1024, 1024 to 4096	223.4696
+bf16 matmul 1024	2.3085
+bf16 matmul 2048	22.9033

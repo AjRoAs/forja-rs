@@ -1,0 +1,4 @@
+xrt plain one block	0.2168
+xrt plain block with 8 queued	0.1457
+xrt bfp one block	0.2013
+xrt bfp block with 8 queued	0.1238

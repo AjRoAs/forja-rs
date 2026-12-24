@@ -10,6 +10,7 @@ Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_t
 | `torch-hip-880m`, `-tuned` | PyTorch 2.11.0+rocm7.13.0 en la Radeon 880M; `-tuned` deja que MIOpen busque |
 | `torch-cpu` | PyTorch 2.16.0 en la CPU, 10 hilos |
 | `first-*` | La primera llamada de cada operación en un proceso (`--first`) |
+| `forja-xdna`, `xrt-xdna` | La NPU con forja, y un bloque de 512 con el runtime de AMD |
 
 ## Medir
 
@@ -50,3 +51,43 @@ las hace como producto de matrices.
 - `f64` en las GPU: forja lo calcula en `f32` ahí, y PyTorch en `f64`.
 - `matmul i32` en CUDA y ROCm: PyTorch no lo tiene.
 - LAMB, Adan y Lion no están en PyTorch; Muon con una matriz de 4096 son seis productos, que ya tienen fila.
+
+## NPU de AMD (XDNA 2) contra el runtime de AMD
+
+El kernel de `assets/npu` es el producto `whole_array` de mlir-aie 1.5.0. Compilado otra vez sale igual byte a byte, así que
+se puede ejecutar el mismo programa con XRT 2.25 y ver cuánto pone el chip y cuánto forja. Milisegundos, el mejor de dos rondas:
+
+| Producto `f32` | Solo el chip | forja en la NPU | forja en la CPU |
+|---|---|---|---|
+| 1024 | 1,2 | 2,7 | 2,7 |
+| 2048 | 9,6 | 15,7 | 29,1 |
+| 4096 | 77 | 92,5 | 228 |
+| 16x1024x1024 por 1024x4096 | 77 | 198 | 219 |
+
+- «Solo el chip» son 0,15 ms por bloque de 512 (medidos con 8 órdenes en cola) por el número de bloques: es un cálculo,
+  no una medida de punta a punta.
+- La variante con `bfp16` baja a 0,12-0,13 ms por bloque, con cuatro veces el error (8,7e-3 contra 2,2e-3).
+- `bf16 matmul 2048` tarda 23-24 ms, más que en `f32`, aunque `bf16` es el tipo del chip.
+
+## Kernels que los productos aún tienen fuera
+
+Cada uno contra la operación de forja, en la CPU, alternando y con el turno. La razón es tiempo de forja / tiempo del
+producto: por debajo de 1, el kernel del producto ya sobra.
+
+| Kernel | Razón | Qué falta en forja |
+|---|---|---|
+| transcribe-rs `quant_cpu.rs`: Q8_0, Q6_K; y Q4_K, Q5_K de `fast_linear.rs` | 0,16-0,89 | Nada: se pueden quitar |
+| transcribe-rs, `f32` y `f16` con 1 a 16 filas | 0,09-0,88 | Nada |
+| transcribe-rs `gemm_cpu`, 375 filas | 1,16-1,78 (`f32`), 0,92-1,15 (`f16`) | `matmul_t` de muchas filas |
+| transcribe-rs `layer_norm`, `softmax`, `gelu`, `silu`, `sigmoid`, `glu` | 0,23-0,85 | Nada |
+| transcribe-rs `conv2d_host` | 0,08-0,83 | Nada |
+| transcribe-rs `attention`, 8 cabezas | 1,35-2,1 | Atención sin transponer las cabezas |
+| transcribe-rs `depthwise_conv_rows` | 1,3-3,1 | Convolución por canales sobre `[tiempo, canales]` |
+| transcribe-rs `add_scaled` | 1,1-1,5 | `a + b * s` en una pasada |
+| speak-rs `qwen3/encoder.rs`, 15 diccionarios | 0,5 | Nada: `matmul_t`, `argmin_axis` y `take_axis` |
+| speak-rs `dsp.rs`, `spectrum` | 2,1-2,5 | `hypot`, casi la mitad del tiempo |
+| speak-rs `dsp.rs`, `inverse` | 1,6-2,7 | `istft` con tramas de 20 muestras |
+| speak-rs `dsp.rs`, `harmonic_source` | 94-98 | `resize`: monta una matriz `[salida, entrada]` |
+
+No se midieron los demás usos de Rayon de transcribe-rs (`parakeet.rs`, `gigaam.rs`, `voxtral_realtime.rs`, `qwen3_asr.rs`) ni
+los de view-rs y translate-rs.
