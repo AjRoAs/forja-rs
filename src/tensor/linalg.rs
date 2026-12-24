@@ -64,6 +64,13 @@ fn blocked_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
     if b.is_some_and(|b| b.is_empty() || b.dtype() != DType::F32) {
         return None;
     }
+    if let Some((lu, rows, solution)) = blocked::lu_batch(x, b) {
+        // A zero pivot: the host names the matrix.
+        if b.is_some() && lu.diagonal().to_vec().contains(&0.0) {
+            return None;
+        }
+        return Some((lu, Arc::new(rows), solution));
+    }
     let f = blocked::lu(x)?;
     let n = f.pivots.len();
     let rows: Rows = Arc::new(dense::permutation(&f.pivots, n));

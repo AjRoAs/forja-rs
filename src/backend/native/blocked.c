@@ -48,9 +48,12 @@ KERNEL chol_block(GLOBAL float* o, GLOBAL const float* a, Params p) {
 
 // LU with partial pivoting of an `r x b` panel, row-major. Writes the factored panel, the `b`
 // pivots as row numbers of the panel, and the inverses of its unit lower and of its upper square.
+// Group `g` does panel `g` of `PARAM(2)` (a batch of small matrices is one panel each).
 KERNEL lu_panel(GLOBAL float* o, GLOBAL const float* a, Params p) {
-    const idx r = PARAM(0), b = PARAM(1), lane = LOCAL_ID;
-    if (GROUP_ID != 0) return;
+    const idx r = PARAM(0), b = PARAM(1), lane = LOCAL_ID, g = GROUP_ID;
+    if (g >= PARAM(2)) return;
+    a += g*r*b;
+    o += g*(r*b + b + 2*b*b);
     SHARED float best[GROUP];
     SHARED idx where[GROUP];
     SHARED idx pick;

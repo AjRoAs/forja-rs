@@ -18,7 +18,8 @@ fn takes(x: &Tensor, n: usize) -> bool {
         && matches!(kind, "gpu" | "cuda" | "hip" | "opencl")
 }
 
-/// Runs a kernel of this family into a flat tensor of `len` values.
+/// Runs a kernel of this family into a flat tensor of `len` values. `lu_panel` and `lu_inverse`
+/// do one panel per workgroup, as many as their last parameter says.
 fn run(name: &'static str, inputs: &[&Tensor], params: &[u32], len: usize) -> Option<Tensor> {
     if inputs[0].device().id().starts_with("gpu") {
         let (source, types): (&'static str, &'static [&'static str]) = match name {
@@ -30,8 +31,10 @@ fn run(name: &'static str, inputs: &[&Tensor], params: &[u32], len: usize) -> Op
         let groups = if name == "lu_swap" {
             let g = len.div_ceil(256) as u32;
             [g.min(32768), g.div_ceil(32768), 1]
-        } else {
+        } else if name == "chol_block" {
             [1, 1, 1]
+        } else {
+            [params[params.len() - 1], 1, 1]
         };
         let shader = custom::Shader {
             name,
@@ -104,6 +107,64 @@ pub(super) struct Lu {
     blocks: Vec<(usize, Tensor, Tensor)>,
 }
 
+/// The inverses of the triangles of `count` outputs of `lu_panel`, `[count, 2 b b]`. In WGSL by
+/// another dispatch, which sees the panel's stores (see lu_panel.wgsl).
+fn inverses(out: &Tensor, r: usize, b: usize, count: usize) -> Option<Tensor> {
+    let each = r * b + b + 2 * b * b;
+    if out.device().id().starts_with("gpu") {
+        let params = [b, r, count].map(|v| v as u32);
+        let both = run("lu_inverse", &[out], &params, count * 2 * b * b)?;
+        return Some(both.reshape(&[count, 2 * b * b]));
+    }
+    Some(out.reshape(&[count, each]).narrow(1, r * b + b, 2 * b * b))
+}
+
+/// Many small matrices at once, one workgroup each: `lu` (with the shape of `x`), the rows of
+/// `p a` for every matrix, and `x` with `a x = b` if `b` is given, through the inverses of the
+/// triangles. `None` unless `x` is `[.., n, n]` with `n` from 16 to 64 on a GPU without cuBLAS.
+pub(super) fn lu_batch(
+    x: &Tensor,
+    b: Option<&Tensor>,
+) -> Option<(Tensor, Vec<usize>, Option<Tensor>)> {
+    let (count, m, n) = x.matrices("lu");
+    let id = x.device().id();
+    if count < 2
+        || count > 65535
+        || m != n
+        || !(16..=BLOCK).contains(&n)
+        || x.dtype() != DType::F32
+        || !(id.starts_with("gpu") || id.starts_with("hip") || id.starts_with("opencl"))
+    {
+        return None;
+    }
+    let each = n * n + n + 2 * n * n;
+    let params = [n, n, count].map(|v| v as u32);
+    let out = run("lu_panel", &[&x.detach()], &params, count * each)?.reshape(&[count, each]);
+    let lu = out.narrow(1, 0, n * n).reshape(x.shape());
+    let local = out.narrow(1, n * n, n).to_vec();
+    let rows: Vec<usize> = local
+        .chunks(n)
+        .flat_map(|p| {
+            let p: Vec<usize> = p.iter().map(|&v| v as usize).collect();
+            dense::permutation(&p, n)
+        })
+        .collect();
+    let solution = match b {
+        None => None,
+        Some(b) => {
+            let both = inverses(&out.reshape(&[count * each]), n, n, count)?;
+            let inv_l = both.narrow(1, 0, n * n).reshape(&[count, n, n]);
+            let inv_u = both.narrow(1, n * n, n * n).reshape(&[count, n, n]);
+            let order: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
+            let p = Tensor::from_i32(order, &[count, n], x.device()).one_hot(n);
+            let flat = b.reshape(&[count, n, b.len() / count / n]);
+            let x = inv_u.matmul(&inv_l.matmul(&p.to_dtype(DType::F32).matmul(&flat)));
+            Some(x.reshape(b.shape()))
+        }
+    };
+    Some((lu, rows, solution))
+}
+
 pub(super) fn lu(x: &Tensor) -> Option<Lu> {
     let n = x.shape()[x.rank() - 1];
     if !takes(x, n) || x.shape()[x.rank() - 2] != n {
@@ -119,19 +180,14 @@ pub(super) fn lu(x: &Tensor) -> Option<Lu> {
         let out = run(
             "lu_panel",
             &[&panel],
-            &[r as u32, b as u32],
+            &[r as u32, b as u32, 1],
             r * b + b + 2 * b * b,
         )?;
         let params = [n, k, b, r].map(|v| v as u32);
         let swapped = run("lu_swap", &[&rest, &out], &params, r * n)?.reshape(&[r, n]);
         pivots.push(out.narrow(0, r * b, b));
-        // In WGSL by another dispatch, which sees the panel's stores (see lu_panel.wgsl).
-        let both = if x.device().id().starts_with("gpu") {
-            run("lu_inverse", &[&out], &[b as u32], 2 * b * b)?
-        } else {
-            out.narrow(0, r * b + b, 2 * b * b)
-        };
-        let inverse = |at: usize| both.narrow(0, at, b * b).reshape(&[b, b]);
+        let both = inverses(&out, r, b, 1)?;
+        let inverse = |at: usize| both.narrow(-1, at, b * b).reshape(&[b, b]);
         blocks.push((k, inverse(0), inverse(b * b)));
         if r == b {
             done.push(swapped);
