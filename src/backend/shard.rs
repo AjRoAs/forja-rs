@@ -1055,6 +1055,12 @@ impl Backend for Shard {
             m.attention(b[0], b[1], b[2], a)
         })
     }
+    fn attention_rows(&self, q: &Buf, k: &Buf, v: &Buf, at: &Buf, a: &RowAttention) -> Option<Buf> {
+        let words = a.heads * a.n * a.d;
+        self.everywhere("attention_rows", &[q, k, v, at], words, |m, b| {
+            m.attention_rows(b[0], b[1], b[2], b[3], a)
+        })
+    }
 
     // A convolution is a product of images by kernels: it splits as one.
     fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
@@ -1299,7 +1305,7 @@ mod tests {
     #[test]
     fn every_method_reaches_the_members() {
         // What is of a single device, and half precision, which a sharded one computes in `F32`.
-        const OWN: [&str; 16] = [
+        const OWN: [&str; 17] = [
             "limit_memory",
             "clock",
             "download_async",
@@ -1310,6 +1316,7 @@ mod tests {
             "conv2d_half",
             "host",
             "write",
+            "write_rows",
             "fusion_limits",
             "compile",
             "fused",

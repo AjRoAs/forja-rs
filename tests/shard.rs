@@ -3,7 +3,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use forja::collective::piece;
-use forja::nn::{Embedding, LayerNorm, Linear, Module, MultiHeadAttention, Param};
+use forja::nn::{
+    AttentionOptions, Embedding, KvCache, KvPool, LayerNorm, Linear, Module, MultiHeadAttention, Param,
+};
 use forja::optim::{AdamW, Muon, Optimizer, Sgd};
 use forja::{ConvOptions, DType, Device, PoolOptions, Rng, Sharding, Status, Tensor, no_grad};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -558,6 +560,39 @@ fn split_layers_only_exchange_what_they_must() {
             grads.get(&p.get()).unwrap().sharding(),
             Some(Sharding::Split { axis })
         );
+    }
+}
+
+/// Sequences of different lengths generated together, with everything split by heads.
+#[test]
+fn a_pool_of_caches_works_split() {
+    let options = AttentionOptions::causal();
+    for (plain, members) in groups() {
+        let device = Device::sharded(&members).unwrap();
+        let mut rng = Rng::new(3);
+        let mut rows = |heads: usize, n: usize| {
+            let t = Tensor::randn(&[1, heads, n, 8], &mut rng, &plain);
+            let split = t.shard(&device, Sharding::Split { axis: 1 }).unwrap();
+            [t, split]
+        };
+        let mut pools = [KvPool::new(), KvPool::new()];
+        // The second one fills its room on the way.
+        for len in [5, 63] {
+            let (k, v) = (rows(4, len), rows(4, len));
+            for i in 0..2 {
+                let mut cache = KvCache::new();
+                cache.append(&k[i], &v[i]);
+                pools[i].insert(&[cache]);
+            }
+        }
+        for step in 0..20 {
+            let (q, k, v) = (rows(4, 2), rows(4, 2), rows(4, 2));
+            let [whole, split] = [0, 1].map(|i| {
+                let mut next = pools[i].step(&[1, 0]);
+                pools[i].attention(0, &mut next, &q[i], &k[i], &v[i], &options)
+            });
+            close(&split, &whole, &format!("step {step} on {}", device.name()));
+        }
     }
 }
 
