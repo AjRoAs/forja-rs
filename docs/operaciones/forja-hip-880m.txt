@@ -443,3 +443,4 @@ grad softmax	25.4578
 grad layer_norm	47.1270
 grad cross_entropy 2048x32000	105.3557
 grad max_pool 2x2	5.3766
+index mask_scatter	89.6167

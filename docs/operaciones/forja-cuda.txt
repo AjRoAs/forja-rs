@@ -444,3 +444,4 @@ grad attention 4x8 heads, 512	2.0865
 grad embedding	0.3316
 grad LSTM 1x128, 16x64	8.6575
 grad GRU 1x128, 16x64	11.3418
+index mask_scatter	117.0023
