@@ -101,6 +101,15 @@ impl Storage {
         }
     }
 
+    /// Whether a weight of this shape can be converted to it, and why not.
+    pub(crate) fn check_shape(self, shape: &[usize]) -> Result<()> {
+        self.check()?;
+        if self.fits(shape) {
+            return Ok(());
+        }
+        Err(bad(format!("{shape:?} does not fill the blocks of {self}")))
+    }
+
     fn is_quantized(self) -> bool {
         !matches!(self, Storage::Plain(d) if !d.is_quantized())
     }
@@ -340,12 +349,7 @@ impl Weight {
         if self.storage() == to {
             return Ok(self.clone());
         }
-        if !to.fits(&self.shape()) {
-            return Err(bad(format!(
-                "{:?} does not fill the blocks of {to}",
-                self.shape()
-            )));
-        }
+        to.check_shape(&self.shape())?;
         let t = self.tensor();
         Ok(match to {
             Storage::Plain(d) => Weight::Tensor(t.to_dtype(d)),

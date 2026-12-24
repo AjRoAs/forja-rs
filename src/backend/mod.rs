@@ -31,6 +31,7 @@ pub mod offload;
 pub mod openvino;
 #[cfg(feature = "npu")]
 pub mod qnn;
+pub(crate) mod integer;
 pub(crate) mod simd;
 mod threads;
 #[cfg(all(feature = "webgl", target_arch = "wasm32", not(target_feature = "atomics")))]

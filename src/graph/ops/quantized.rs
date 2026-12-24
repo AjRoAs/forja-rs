@@ -1,7 +1,10 @@
-//! Operators on 8-bit and packed values. Products of integers go through `F32`, which holds sums
-//! up to 2^24 exactly.
+//! Operators on 8-bit and packed values. Products of integers are computed as such where values are
+//! in host memory, and go through `F32` elsewhere, which holds sums up to 2^24 exactly.
 
 use super::*;
+use crate::ConvOptions;
+use crate::backend::integer::{Output, Steps};
+use crate::tensor::integer::{IntWeights, limits};
 
 pub fn run(c: &Call) -> Out {
     match c.op.as_str() {
@@ -17,6 +20,9 @@ pub fn run(c: &Call) -> Out {
                 return Err(c.fail("saturate 0 is not supported"));
             }
             let (axis, block) = (c.int("axis", 1), c.int("block_size", 0));
+            if let Some(y) = rounded(c.t(0)?, c.t(1)?, zero, to) {
+                return one(y);
+            }
             one(c
                 .t(0)?
                 .quantize_linear(c.t(1)?, zero, axis as isize, block as usize, to))
@@ -30,6 +36,24 @@ pub fn run(c: &Call) -> Out {
         }
         "DynamicQuantizeLinear" => {
             let x = c.t(0)?;
+            let flat = x.reshape(&[x.len()]);
+            let steps = |lo: f32, hi: f32| {
+                let scale = if hi == lo { 1.0 } else { (hi - lo) / 255.0 };
+                (
+                    scale,
+                    (-lo / scale).clamp(0.0, 255.0).round_ties_even() as i32,
+                )
+            };
+            if let Some((y, scale, zero)) =
+                flat.int_round(Steps::PerRow(&steps), DType::U8, [0, 255])
+            {
+                let zero = Val::from_ints(vec![zero[0] as i64], &[], DType::U8, c.dev);
+                return Ok(Some(vec![
+                    Val::new(y.reshape(x.shape())),
+                    Val::new(c.full(scale[0], &[])),
+                    zero,
+                ]));
+            }
             let v = x.to_vec();
             // The range always holds 0.
             let hi = v.iter().fold(0f32, |m, &x| m.max(x));
@@ -58,6 +82,12 @@ pub fn run(c: &Call) -> Out {
         "ConvInteger" => {
             let (x, w) = (c.t(0)?, c.t(1)?);
             let o = window::conv_options(c, x, w);
+            let sides = [side(x, None, c.opt(2)), side(w, None, c.opt(3))];
+            if let [Some(x), Some(w)] = sides
+                && let Some(y) = in_integers(x, w, None, Some(&o), Output::I32)
+            {
+                return one(y);
+            }
             let w0 = c.opt(3).map(|z| per_output(&z.t, w.rank()));
             let (x, w) = (
                 centered(x, c.opt(2).map(|z| &z.t)),
@@ -77,6 +107,9 @@ pub fn run(c: &Call) -> Out {
             let (x, w) = (c.t(0)?, c.t(3)?);
             let r = x.rank();
             let o = window::conv_options(c, x, w);
+            if let Some(y) = fused(c, x, w, Some(&o))? {
+                return one(y);
+            }
             let w0 = c.opt(5).map(|z| per_output(&z.t, r));
             let x = centered(x, c.opt(2).map(|z| &z.t));
             let mut y = x.conv(&centered(w, w0.as_ref()), &o);
@@ -89,6 +122,113 @@ pub fn run(c: &Call) -> Out {
             };
             let scale = &(&w_scale * c.t(1)?) / c.t(6)?;
             one(requantize(&(&y * &scale), c.t(7)?))
+        }
+        // The product by a `[outputs, inputs]` matrix with the inputs of `QLinearConv`, which
+        // `Graph::fuse_integer` makes. Without a scale for the result it is a float, or the sums if
+        // `integer` is 1.
+        "forja.QLinear" => match fused(c, c.t(0)?, c.t(3)?, None)? {
+            Some(y) => one(y),
+            None => Err(c.fail("only for devices with values in host memory")),
+        },
+        // Each code through a table with the results for the 256 bytes.
+        "forja.Lookup" => {
+            let table = c
+                .t(1)?
+                .to_bytes()
+                .try_into()
+                .map_err(|_| c.fail("a table of 256"))?;
+            let to = if c.int("signed", 0) == 1 {
+                DType::I8
+            } else {
+                DType::U8
+            };
+            let y = c.t(0)?.int_lookup(&table, to);
+            one(y.ok_or_else(|| c.fail("only for devices with values in host memory"))?)
+        }
+        "com.microsoft.QLinearAdd" => {
+            let (a, b) = (c.t(0)?, c.t(3)?);
+            let (sides, zero) = (
+                [side(a, c.opt(1), c.opt(2)), side(b, c.opt(4), c.opt(5))],
+                c.opt(7),
+            );
+            let to = zero.map_or(DType::U8, |z| z.t.dtype());
+            if let [Some(l), Some(r)] = sides
+                && let ([ls], [lz], [rs], [rz]) =
+                    (&l.scale[..], &l.zero[..], &r.scale[..], &r.zero[..])
+            {
+                let (y, zero) = (c.t(6)?.item(), zero.map_or(0, |z| z.t.to_vec_i32()[0]));
+                if let Some(y) = a.int_add((*lz, ls / y), b, (*rz, rs / y), zero, to) {
+                    return one(y);
+                }
+            }
+            let sum = &opened(c, 0)? + &opened(c, 3)?;
+            one(sum.quantize_linear(c.t(6)?, zero.map(|z| &z.t), 0, 0, to))
+        }
+        "com.microsoft.QLinearMul" => {
+            let y = &opened(c, 0)? * &opened(c, 3)?;
+            closed(c, &y, 6)
+        }
+        "com.microsoft.QLinearSigmoid" => closed(c, &opened(c, 0)?.sigmoid(), 3),
+        "com.microsoft.QLinearLeakyRelu" => {
+            let y = opened(c, 0)?.leaky_relu(c.float("alpha", 0.01));
+            closed(c, &y, 3)
+        }
+        "com.microsoft.QLinearConcat" => {
+            let parts = (2..c.ins.len())
+                .step_by(3)
+                .map(|i| opened(c, i))
+                .collect::<Result<Vec<_>>>()?;
+            let y = Tensor::cat(&parts.iter().collect::<Vec<_>>(), c.int("axis", 0) as isize);
+            closed(c, &y, 0)
+        }
+        "com.microsoft.QLinearGlobalAveragePool" => {
+            let x = c.t(0)?;
+            if c.int("channels_last", 0) == 1 {
+                return Err(c.fail("channels_last 1 is not supported"));
+            }
+            let planes = x
+                .shape()
+                .get(2..)
+                .unwrap_or_default()
+                .iter()
+                .product::<usize>();
+            if let Some(sums) = x.int_plane_sums() {
+                let zero = c.opt(2).map_or(0, |z| z.t.to_vec_i32()[0]);
+                let sums = &sums - &Tensor::from_i32(vec![zero * planes as i32], &[], c.dev);
+                let y = &sums.to_dtype(DType::F32)
+                    * (c.t(1)?.item() / (c.t(3)?.item() * planes as f32));
+                return one(requantize(&y, c.t(4)?));
+            }
+            let y = opened(c, 0)?;
+            closed(c, &y.mean_axes(&window::spatial(&y)), 3)
+        }
+        "com.microsoft.QGemm" => {
+            let turned = |t: Tensor, name: &str| {
+                if c.int(name, 0) == 1 {
+                    t.transpose(0, 1)
+                } else {
+                    t
+                }
+            };
+            let b0 = c.opt(5).map(|z| &z.t);
+            let (a, b) = (
+                turned(centered(c.t(0)?, c.opt(2).map(|z| &z.t)), "transA"),
+                c.t(3)?,
+            );
+            // The scales of `B` are one per output, its last axis after the transposition.
+            let mut y = a.matmul(&turned(b.to_dtype(DType::F32), "transB"));
+            if let Some(z) = b0 {
+                y = &y - &(&a.sum_axis(1) * &z.to_dtype(DType::F32));
+            }
+            if let Some(bias) = c.opt(6) {
+                y = &y + &(&bias.t.to_dtype(DType::F32) * (1.0 / c.float("alpha", 1.0)));
+            }
+            let y = &y * &(&(c.t(1)? * c.t(4)?) * c.float("alpha", 1.0));
+            if c.opt(7).is_none() {
+                one(y)
+            } else {
+                closed(c, &y, 7)
+            }
         }
         "DequantizePacked" => {
             let shape = usizes(&c.ints("shape").unwrap_or_default());
@@ -103,6 +243,103 @@ pub fn run(c: &Call) -> Out {
         "Unpack" => unpack(c),
         _ => Ok(None),
     }
+}
+
+/// `QuantizeLinear` to bytes with one scale, where values are in host memory.
+fn rounded(x: &Tensor, scale: &Tensor, zero: Option<&Tensor>, to: DType) -> Option<Tensor> {
+    let one = scale.len() == 1 && zero.is_none_or(|z| z.len() == 1);
+    if !one || !matches!(to, DType::I8 | DType::U8) || x.is_empty() || x.rank() == 0 {
+        return None;
+    }
+    x.as_slice()?;
+    let zero = zero.map_or(0, |z| z.to_vec_i32()[0]);
+    Some(
+        x.int_round(Steps::Fixed(scale.to_vec()[0], zero), to, limits(to))?
+            .0,
+    )
+}
+
+/// A factor with its scales and zero points on the host.
+struct Side<'a> {
+    codes: &'a Tensor,
+    scale: Vec<f32>,
+    zero: Vec<i32>,
+}
+
+/// `None` where reading them would wait for a device.
+fn side<'a>(codes: &'a Tensor, scale: Option<&Val>, zero: Option<&Val>) -> Option<Side<'a>> {
+    Tensor::zeros(&[], codes.device()).as_slice()?;
+    Some(Side {
+        codes,
+        scale: scale.map_or(vec![1.0], |s| s.t.to_vec()),
+        zero: zero.map_or(vec![0], |z| z.t.to_vec_i32()),
+    })
+}
+
+/// A convolution, or without options a product by `[outputs, inputs]` weights, in integers.
+fn in_integers(
+    x: Side,
+    w: Side,
+    bias: Option<&Tensor>,
+    o: Option<&ConvOptions>,
+    to: Output,
+) -> Option<Tensor> {
+    let outputs = w.codes.shape()[0];
+    let fits = |n: usize| n == 1 || n == outputs;
+    let ([x_scale], [x_zero]) = (&x.scale[..], &x.zero[..]) else {
+        return None;
+    };
+    if !fits(w.scale.len()) || !fits(w.zero.len()) {
+        return None;
+    }
+    let bias = bias.map_or(Vec::new(), Tensor::to_vec_i32);
+    let scale: Vec<f32> = w.scale.iter().map(|s| s * x_scale).collect();
+    let weights = IntWeights {
+        codes: w.codes,
+        zero: &w.zero,
+        scale: &scale,
+        bias: &bias,
+    };
+    match o {
+        Some(o) => x.codes.int_conv(*x_zero, &weights, o, to),
+        None => x.codes.int_product(&[*x_zero], &[1.0], &weights, to),
+    }
+}
+
+/// `QLinearConv`, or the product with the same inputs. Without a scale for the result, input 6, it
+/// is in `F32`, or in `I32` if `integer` is 1.
+fn fused(c: &Call, x: &Tensor, w: &Tensor, o: Option<&ConvOptions>) -> Result<Option<Tensor>> {
+    let (Some(mut x), Some(mut w)) = (side(x, c.opt(1), c.opt(2)), side(w, c.opt(4), c.opt(5)))
+    else {
+        return Ok(None);
+    };
+    let to = match c.opt(6) {
+        Some(y) => {
+            // In the order of onnxruntime, for the same rounding.
+            let (y, by) = (y.t.item(), std::mem::replace(&mut x.scale, vec![1.0])[0]);
+            w.scale.iter_mut().for_each(|s| *s = by * *s / y);
+            let zero = c.opt(7);
+            Output::Codes {
+                signed: zero.is_some_and(|z| z.t.dtype() == DType::I8),
+                zero: zero.map_or(0, |z| z.t.to_vec_i32()[0]),
+            }
+        }
+        None if c.int("integer", 0) == 1 => Output::I32,
+        None => Output::F32,
+    };
+    Ok(in_integers(x, w, c.opt(8).map(|b| &b.t), o, to))
+}
+
+/// Codes with their scale and zero point in the inputs from `i` on, in `F32`.
+fn opened(c: &Call, i: usize) -> Result<Tensor> {
+    Ok(c.t(i)?
+        .dequantize_linear(c.t(i + 1)?, c.opt(i + 2).map(|z| &z.t), 0, 0))
+}
+
+/// `y` as codes with the scale and zero point in the inputs from `i` on.
+fn closed(c: &Call, y: &Tensor, i: usize) -> Out {
+    let zero = c.opt(i + 1).map(|z| &z.t);
+    one(y.quantize_linear(c.t(i)?, zero, 0, 0, zero.map_or(DType::U8, Tensor::dtype)))
 }
 
 /// `x - zero` in `F32`.

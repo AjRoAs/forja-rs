@@ -97,6 +97,7 @@ pub(crate) fn specialize(g: &mut Graph) -> Result<()> {
         }
         let ins: Vec<Option<Slot>> = n.inputs.iter().map(|v| vals[(*v)?].clone()).collect();
         let outs = eval(n, &ins, g.opset, &dev)?;
+        let quant = QuantConst::from_node(g, n).filter(|_| fixed).map(Arc::new);
         let fixed = fixed || matches!(n.op.as_str(), "Shape" | "Size");
         for (o, s) in n.outputs.clone().into_iter().zip(outs) {
             // Sequences are left for the run.
@@ -106,6 +107,7 @@ pub(crate) fn specialize(g: &mut Graph) -> Result<()> {
             value.dtype = v.t.dtype();
             if fixed {
                 value.data = Some(Arc::new(download(&v)));
+                value.quant = quant.clone();
             }
             vals[o] = Some(Slot::Tensor(v));
         }

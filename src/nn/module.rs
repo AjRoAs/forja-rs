@@ -213,7 +213,11 @@ fn print(m: &dyn Module, name: &str, depth: usize, out: &mut String) {
     let children = m.children();
     let indent = "  ".repeat(depth);
     let settings = m.settings();
-    let count: usize = m.params().iter().map(|(_, p)| p.get().len()).sum();
+    let count: usize = m
+        .params()
+        .iter()
+        .map(|(_, p)| p.shape().iter().product::<usize>())
+        .sum();
     let label = if name.is_empty() {
         String::new()
     } else {
@@ -285,7 +289,7 @@ impl<M: Module> ModuleExt for M {
         let mut count = 0;
         for (_, p) in self.params() {
             if !seen.iter().any(|q| q.same(&p)) {
-                count += p.get().len();
+                count += p.shape().iter().product::<usize>();
                 seen.push(p);
             }
         }

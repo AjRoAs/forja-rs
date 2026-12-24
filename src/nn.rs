@@ -1,8 +1,8 @@
 //! Layers. Parameter names and layouts follow PyTorch, so its state dicts load directly.
 
-use crate::{DType, Device, Rng, Tensor};
+use crate::{ConvOptions, DType, Device, Rng, Tensor};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[path = "nn/activations.rs"]
 mod activations;
@@ -24,6 +24,8 @@ mod module;
 mod more;
 #[path = "nn/quant_linear.rs"]
 mod quant_linear;
+#[path = "nn/quantizer.rs"]
+mod quantizer;
 #[path = "nn/recurrent.rs"]
 mod recurrent;
 #[path = "nn/sequence.rs"]
@@ -40,44 +42,116 @@ pub use lora::*;
 pub use module::*;
 pub use more::*;
 pub use quant_linear::*;
+use quantizer::Observer;
+pub use quantizer::{QuantWeight, Quantizer};
 pub use recurrent::*;
 pub use sequence::*;
-pub use transformer::*;
 #[doc(hidden)]
 pub use serde_json::{Map as JsonMap, Value as JsonValue};
+pub use transformer::*;
 
 /// A tensor shared between a layer and its optimizer. It is trainable if its type is a float one
-/// and it is not frozen.
+/// and it is not frozen. A [`Quantizer`] can leave a [`QuantWeight`] in its place.
 #[derive(Clone)]
 pub struct Param(Arc<ParamState>);
 
 struct ParamState {
-    value: RwLock<Tensor>,
+    value: RwLock<Held>,
     frozen: AtomicBool,
+    /// Records the inputs of the layer during a calibration. The flag says that there is one, to
+    /// look without the lock.
+    watched: AtomicBool,
+    observer: Mutex<Option<Arc<Observer>>>,
+}
+
+enum Held {
+    Tensor(Tensor),
+    Quantized(Arc<QuantWeight>),
 }
 
 impl Param {
     pub fn new(t: &Tensor) -> Param {
         Param(Arc::new(ParamState {
-            value: RwLock::new(trainable(t)),
+            value: RwLock::new(Held::Tensor(trainable(t))),
             frozen: AtomicBool::new(false),
+            watched: AtomicBool::new(false),
+            observer: Mutex::new(None),
         }))
     }
+    /// The value. That of a [`QuantWeight`] is opened to `F32` in every call.
     pub fn get(&self) -> Tensor {
-        self.0.value.read().unwrap().clone()
+        match &*self.0.value.read().unwrap() {
+            Held::Tensor(t) => t.clone(),
+            Held::Quantized(q) => q.dequantize(),
+        }
+    }
+    /// What a [`Quantizer`] left here, if it did.
+    pub fn quantized(&self) -> Option<Arc<QuantWeight>> {
+        match &*self.0.value.read().unwrap() {
+            Held::Tensor(_) => None,
+            Held::Quantized(q) => Some(q.clone()),
+        }
+    }
+    fn put_quantized(&self, w: QuantWeight) {
+        *self.0.value.write().unwrap() = Held::Quantized(Arc::new(w));
+    }
+    /// Whether it holds a tensor of floats.
+    fn holds_floats(&self) -> bool {
+        match &*self.0.value.read().unwrap() {
+            Held::Tensor(t) => t.dtype().is_float(),
+            // It can be quantized again.
+            Held::Quantized(_) => true,
+        }
+    }
+    fn shape(&self) -> Vec<usize> {
+        match &*self.0.value.read().unwrap() {
+            Held::Tensor(t) => t.shape().to_vec(),
+            Held::Quantized(q) => q.shape(),
+        }
+    }
+    fn observe(&self, observer: Option<Arc<Observer>>) {
+        self.0.watched.store(observer.is_some(), Ordering::Release);
+        *self.0.observer.lock().unwrap() = observer;
+    }
+    fn record(&self, x: &Tensor) {
+        if self.0.watched.load(Ordering::Acquire) {
+            let observer = self.0.observer.lock().unwrap().clone();
+            observer.inspect(|o| o.record(x));
+        }
+    }
+    /// `x W^T`, reading a quantized weight as it is. With `frozen`, without gradient for `W`.
+    fn product(&self, x: &Tensor, frozen: bool) -> Tensor {
+        self.record(x);
+        match self.quantized() {
+            Some(q) => q.product(x),
+            None if frozen => x.matmul_t(&self.get().detach()),
+            None => x.matmul_t(&self.get()),
+        }
+    }
+    /// The convolution of `x` with a quantized weight; `None` if it is not.
+    fn quantized_conv(&self, x: &Tensor, o: impl FnOnce() -> ConvOptions) -> Option<Tensor> {
+        self.record(x);
+        Some(self.quantized()?.convolve(x, &o()))
     }
     /// Stores the value `f` makes from the current one, tracked unless frozen.
     fn change(&self, f: impl FnOnce(&Tensor) -> Tensor) {
         let mut cur = self.0.value.write().unwrap();
-        let new = f(&cur);
-        *cur = if self.0.frozen.load(Ordering::Relaxed) {
+        let new = match &*cur {
+            Held::Tensor(t) => f(t),
+            Held::Quantized(q) => f(&q.dequantize()),
+        };
+        *cur = Held::Tensor(if self.0.frozen.load(Ordering::Relaxed) {
             new.detach()
         } else {
             trainable(&new)
-        };
+        });
     }
-    /// Changes the value. The type stays.
+    /// Changes the value. The type stays, and a quantized one is quantized again.
     pub fn set(&self, t: &Tensor) {
+        if let Some(q) = self.quantized() {
+            assert_eq!(q.shape(), t.shape(), "parameter shape changed");
+            return self.put_quantized(q.with_values(&t.detach()));
+        }
         self.change(|cur| {
             assert_eq!(cur.shape(), t.shape(), "parameter shape changed");
             t.detach().to_dtype(cur.dtype())
@@ -92,21 +166,26 @@ impl Param {
     }
     /// Holds a computed value with its history, for [`Reparameterized`].
     pub(crate) fn assign(&self, t: Tensor) {
-        let mut cur = self.0.value.write().unwrap();
-        assert_eq!(cur.shape(), t.shape(), "parameter shape changed");
-        *cur = t;
+        assert_eq!(self.shape(), t.shape(), "parameter shape changed");
+        *self.0.value.write().unwrap() = Held::Tensor(t);
     }
     /// With `false` the parameter gets no gradient, so optimizers leave it alone and
     /// [`Tensor::backward`] skips the work that only led to it.
     pub fn set_require_grad(&self, require_grad: bool) {
         self.0.frozen.store(!require_grad, Ordering::Relaxed);
-        self.change(Tensor::detach);
+        if self.quantized().is_none() {
+            self.change(Tensor::detach);
+        }
     }
     pub fn requires_grad(&self) -> bool {
-        !self.0.frozen.load(Ordering::Relaxed) && self.get().dtype().is_float()
+        let trains = self.quantized().is_none() && self.get().dtype().is_float();
+        trains && !self.0.frozen.load(Ordering::Relaxed)
     }
     /// Moves the value to `device`. Every holder of this parameter sees the move.
     pub fn to_device(&self, device: &Device) {
+        if let Some(q) = self.quantized() {
+            return self.put_quantized(q.to_device(device));
+        }
         self.change(|cur| cur.detach().to_device(device));
     }
     /// Changes the type, for example to quantize the weight of a [`Linear`] or [`Embedding`].
@@ -115,8 +194,8 @@ impl Param {
     }
     /// Quantizes with an importance matrix: see [`Tensor::quantize`].
     pub fn quantize(&self, dtype: DType, importance: Option<&[f32]>) {
-        let mut cur = self.0.value.write().unwrap();
-        *cur = cur.detach().quantize(dtype, importance);
+        let new = self.get().detach().quantize(dtype, importance);
+        *self.0.value.write().unwrap() = Held::Tensor(new);
     }
     /// Whether both are the same parameter, not merely equal values.
     pub fn same(&self, other: &Param) -> bool {
@@ -165,11 +244,14 @@ impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Tensor {
         let _layer = crate::profile::layer(self);
         let Some(lora) = &self.lora else {
-            let y = x.matmul_t(&self.weight.get());
+            let y = self.weight.product(x, false);
             return self.bias.as_ref().map_or(y.clone(), |b| &y + &b.get());
         };
-        let y = x.matmul_t(&self.weight.get().detach());
-        let y = self.bias.as_ref().map_or(y.clone(), |b| &y + &b.get().detach());
+        let y = self.weight.product(x, true);
+        let y = self
+            .bias
+            .as_ref()
+            .map_or(y.clone(), |b| &y + &b.get().detach());
         &y + &lora.forward(x)
     }
     fn params(&self) -> Vec<(String, Param)> {
@@ -217,8 +299,20 @@ impl Conv2d {
 impl Module for Conv2d {
     fn forward(&self, x: &Tensor) -> Tensor {
         let _layer = crate::profile::layer(self);
-        let w = adapted(&self.weight, self.lora.as_ref());
-        let y = x.conv2d(&w, self.stride, self.padding);
+        let options = || {
+            ConvOptions::default()
+                .stride(&[self.stride; 2])
+                .padding(&[self.padding; 2])
+        };
+        // An adapter needs the values of the weight.
+        let quantized = self
+            .lora
+            .is_none()
+            .then(|| self.weight.quantized_conv(x, options));
+        let y = quantized.flatten().unwrap_or_else(|| {
+            let w = adapted(&self.weight, self.lora.as_ref());
+            x.conv2d(&w, self.stride, self.padding)
+        });
         self.bias.as_ref().map_or(y.clone(), |b| {
             let b = b.get();
             let b = if self.lora.is_some() { b.detach() } else { b };
@@ -294,6 +388,9 @@ impl Embedding {
     /// `[idx.len(), size]`.
     pub fn forward(&self, idx: &[u32]) -> Tensor {
         let _layer = crate::profile::layer(self);
+        if let (Some(q), None) = (self.weight.quantized(), &self.lora) {
+            return q.rows(|t| t.select(idx));
+        }
         let w = self.weight.get();
         let Some(l) = &self.lora else {
             return w.select(idx);
@@ -305,6 +402,9 @@ impl Embedding {
     /// [`Tensor::take_axis`].
     pub fn lookup(&self, idx: &Tensor) -> Tensor {
         let _layer = crate::profile::layer(self);
+        if let (Some(q), None) = (self.weight.quantized(), &self.lora) {
+            return q.rows(|t| t.take_axis(0, idx));
+        }
         let w = self.weight.get();
         let Some(l) = &self.lora else {
             return w.take_axis(0, idx);

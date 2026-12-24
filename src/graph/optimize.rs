@@ -280,6 +280,11 @@ impl Graph {
             }
             let name = self.nodes[i].name.clone();
             let wt = self.add_const(format!("{name}.weight_t"), Const::float(vec![cols, k], t));
+            self.values[wt].quant = self.values[w]
+                .quant
+                .as_ref()
+                .and_then(|q| q.transposed())
+                .map(Arc::new);
             let bv = self.add_const(format!("{name}.bias"), Const::float(vec![cols], b));
             let new_out = self.nodes[j].outputs[0];
             let n = &mut self.nodes[i];

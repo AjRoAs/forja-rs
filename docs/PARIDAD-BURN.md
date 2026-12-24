@@ -9,9 +9,9 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | Sección | Falta | A medias | Equivalente | Igual | No aplica | Total |
 |---|---|---|---|---|---|---|
 | [burn](#burn) | 0 | 0 | 0 | 0 | 1 | 1 |
-| [burn-tensor](#burn-tensor) | 8 | 4 | 107 | 15 | 42 | 176 |
-| [burn-std](#burn-std) | 5 | 14 | 34 | 1 | 43 | 97 |
-| [burn-core](#burn-core) | 23 | 1 | 31 | 3 | 14 | 72 |
+| [burn-tensor](#burn-tensor) | 8 | 0 | 111 | 15 | 42 | 176 |
+| [burn-std](#burn-std) | 5 | 0 | 45 | 1 | 46 | 97 |
+| [burn-core](#burn-core) | 23 | 0 | 32 | 3 | 14 | 72 |
 | [burn-nn](#burn-nn) | 0 | 0 | 194 | 10 | 3 | 207 |
 | [burn-optim](#burn-optim) | 3 | 4 | 84 | 0 | 21 | 112 |
 | [burn-train](#burn-train) | 224 | 8 | 0 | 0 | 0 | 232 |
@@ -36,8 +36,8 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-backend](#burn-backend) | 11 | 0 | 33 | 0 | 97 | 141 |
 | [feature](#feature) | 13 | 0 | 27 | 2 | 6 | 48 |
 | [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
-| **Elementos** | 408 | 46 | 690 | 238 | 544 | 1926 |
-| **Con métodos, campos y variantes** | 1719 | 369 | 3650 | 382 | 2451 | 8571 |
+| **Elementos** | 408 | 27 | 706 | 238 | 547 | 1926 |
+| **Con métodos, campos y variantes** | 1719 | 319 | 3689 | 382 | 2462 | 8571 |
 
 - **Igual:** forja-rs lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja-rs hace lo mismo con otro nombre.
@@ -55,7 +55,6 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | `t_96302893` | Bucle de entrenamiento, checkpoints y panel | 5 | 122 | 0 |
 | `t_8b1fdcbb` | Métricas | 3 | 76 | 0 |
 | `t_01541d63` | Aprendizaje por refuerzo | 3 | 53 | 0 |
-| `t_d980e06e` | Cuantización de activaciones y calibración | 5 | 19 | 4 |
 | `t_90eb5d8d` | Fusión automática, captura de grafos y autotune | 11 | 67 | 3 |
 | `t_bac63bb1` | Varias GPU, colectivas y modelo repartido | 14 | 71 | 19 |
 | `t_4edf298c` | Ejecución remota y enrutado | 5 | 41 | 1 |
@@ -93,8 +92,6 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 | falta | `ShardOptions`, `DistributedContext` | tensores repartidos | `t_bac63bb1` |
 | falta | `Graph`, `capture` | grabar un tramo y repetirlo sin volver a encolar cada operación (grafos de CUDA) | `t_90eb5d8d` |
 | a medias | `Tensor::to_device` | `Tensor::to_device` copia el valor; falta que el gradiente cruce de un dispositivo a otro, necesario para repartir un modelo | `t_bac63bb1` |
-| a medias | `Tensor::{quantize, quantize_dynamic}` | `Tensor::quantize` (formatos de GGUF), `BlockWeight::quantize` y `Tensor::quantize_linear`; falta elegir escala y tipo con un esquema general y cuantizar activaciones | `t_d980e06e` |
-| a medias | `CalibrationRange`, `QuantizationParameters`, `compute_q_params`, `compute_range` | `Session::calibrate` da el rango de cada valor de un grafo; falta para un tensor suelto y pasarlo a escala y cero | `t_d980e06e` |
 | equivalente | `transaction::Transaction` | `Tensor::read_all` y `Tensor::read_all_async`: varios tensores con una sola espera |  |
 | equivalente | `Tensor::{add_scalar, deg2rad, div_scalar, mul_scalar, rad2deg, sub_scalar}` | los operadores `+ - * /` con un `f32` |  |
 | equivalente | `Tensor::log` | `Tensor::ln` |  |
@@ -138,6 +135,7 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 | equivalente | `Tensor::pad` | `Tensor::pad_mode`, `Tensor::pad` y `Tensor::pad_value` |  |
 | equivalente | `Tensor::{slice, slice_dim}` | `Tensor::slice` con `s!`; en un solo eje, `Tensor::narrow` |  |
 | equivalente | `Tensor::take` | `Tensor::take_axis` |  |
+| equivalente | `Tensor::{quantize, quantize_dynamic}` | `Tensor::quantize_with` y `Tensor::quantize_dynamic` con un `QuantScheme`, para pesos y activaciones; dan un `Quantized`, no un `Tensor` |  |
 | equivalente | `Tensor::{fmod, fmod_scalar, remainder, remainder_scalar, round_to}` | `Tensor::fmod`, `Tensor::remainder` (con un tensor o un número) y `Tensor::round_to` |  |
 | equivalente | `Tensor::{bitwise_and, bitwise_and_scalar, bitwise_left_shift, bitwise_left_shift_scalar, bitwise_not, bitwise_or, bitwise_or_scalar, bitwise_right_shift, bitwise_right_shift_scalar, bitwise_xor, bitwise_xor_scalar}` | los operadores `& \| ^ ! << >>`, con un tensor o un `i32` |  |
 | equivalente | `Tensor::{all, all_dim, any, any_dim, bool_and, bool_not, bool_or, bool_xor}` | los operadores `& \| ^ !` sobre `Bool`; `Tensor::any`, `Tensor::all`, `Tensor::any_axis` y `Tensor::all_axis` |  |
@@ -179,6 +177,7 @@ En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones to
 | equivalente | `adaptive_avg_pool1d`, `adaptive_avg_pool2d`, `adaptive_avg_pool3d` | `Tensor::adaptive_avg_pool`, un solo método para 1, 2 y 3 ejes |  |
 | equivalente | `cross_entropy_with_logits` | `CrossEntropy::forward_soft` |  |
 | equivalente | `ctc_loss` | `loss::Ctc` |  |
+| equivalente | `CalibrationRange`, `QuantizationParameters`, `compute_q_params`, `compute_range` | `QuantRange`, `QuantParams`, `QuantScheme::params` y `QuantScheme::range` |  |
 | equivalente | `Device` | `Device` |  |
 | equivalente | `Device::{cuda, flex, new, vulkan, webgpu, wgpu}` | `Device::open` con `cuda:N`, `gpu:N` o `cpu` |  |
 | equivalente | `Device::enumerate` | `Device::list` |  |
@@ -234,7 +233,6 @@ Tipos básicos que Burn reexporta.
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `DistributedConfig`, `ReduceOperation`, `ReshardingTally`, `Sharding`, `Shards` | tensores repartidos | `t_bac63bb1` |
-| a medias | `BlockLayout`, `Calibration`, `QParamTensor`, `QParams`, `QuantAcc`, `QuantConfig`, `QuantPropagation`, `BlockExtent`, `BlockScale`, `BlockSize`, `QuantScheme`, `QuantStore`, `QuantValue`, `ScaleDtype` | `BlockFormat` y los `DType` de GGUF cubren pesos de 2 a 8 bits, NVFP4 y MX; falta un esquema con bloques de cualquier forma, a lo largo de cualquier eje, que valga también para activaciones | `t_d980e06e` |
 | equivalente | `DType::{F64, I64, U64}` | `DType::F64`, `DType::I64` y `DType::U64`; las operaciones calculan en ellos en CPU y NPU, y en 32 bits en GPU: ver `Device::computes` |  |
 | equivalente | `TensorData` | vectores de 32 o 64 bits, o bytes, con `Tensor::from_vec`, `Tensor::from_f64`, `Tensor::to_vec`, `Tensor::to_vec_f64`, `Tensor::from_bytes` |  |
 | equivalente | `Tolerance`, `TensorData::{assert_approx_eq, assert_eq, assert_within_range, assert_within_range_inclusive, check_approx_eq, check_eq}` | `Tolerance`, `Tensor::check_close`, `Tensor::assert_close` y `Tensor::assert_within` |  |
@@ -255,6 +253,7 @@ Tipos básicos que Burn reexporta.
 | equivalente | `PadMode` | `PadMode`, que además tiene `Circular` |  |
 | equivalente | `s`, `SliceOps`, `Slice`, `SliceArg`, `SliceIter` | `Slice` y `s!` |  |
 | equivalente | `IntRange`, `IntRangeArg`, `IntRangeError` | `Tensor::arange` recibe inicio, fin y paso |  |
+| equivalente | `BlockLayout`, `Calibration`, `QParamTensor`, `QParams`, `BlockExtent`, `BlockScale`, `BlockSize`, `QuantScheme`, `QuantStore`, `QuantValue`, `ScaleDtype` | `QuantScheme` con `Granularity` (tensor, eje o bloques de cualquier forma), tipo de los códigos y de la escala, y `Calibration`. Un nivel de escalas; los dos de NVFP4 están en `BlockFormat` |  |
 | igual | `DType` | `DType`, con más tipos |  |
 | no aplica | `DType::{Flex32, QFloat, finfo, is_int, is_uint, name}` | `Flex32` es de CubeCL; los cuantizados son tipos normales en forja-rs y el resto son consultas sobre el `enum` |  |
 | no aplica | `BoolDType`, `BoolStore`, `FloatDType`, `IntDType` | subconjuntos de `DType` para distinguirlos en compilación |  |
@@ -265,6 +264,7 @@ Tipos básicos que Burn reexporta.
 | no aplica | `ParamId` | los parámetros se identifican por su nombre |  |
 | no aplica | `TensorContainer` | contenedor interno de gradientes; `Grads` |  |
 | no aplica | `MetadataError`, `SmallVec`, `calculate_matmul_output`, `shape` | formas de CubeCL; en forja-rs una forma es `&[usize]` |  |
+| no aplica | `QuantAcc`, `QuantConfig`, `QuantPropagation` | dicen si el resultado de operar con un tensor cuantizado sale cuantizado. En forja-rs siempre sale en `F32`, como con el valor por defecto de Burn |  |
 | no aplica | `DecodedScales`, `QPARAM_ALIGN`, `QuantizedBytes`, `QuantizedPart`, `QuantizedPartsError`, `check_quantized_parts`, `coarser_scales_size`, `coarser_shape`, `inner_level`, `level_shape`, `params_shape`, `quantizable`, `quantized_data_len`, `scale_size`, `scale_to_dtype` | disposición en memoria de los cuantizados de Burn; la de forja-rs es la de cada formato |  |
 
 ## burn-core
@@ -274,8 +274,6 @@ Módulos, parámetros, registros y carga de datos.
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
 | falta | `HiddenSignal`, `InputSignal`, `LayerParallelism`, `LayerSequence`, `OutputSignal`, `DistributedLayer`, `DistributedLayeredModel`, `HeldStage`, `StagedLayers`, `InputPart`, `MiddlePart`, `OutputPart`, `PipelineParts`, `InferencePipeline`, `DeviceMemory`, `LayerMemory`, `LayerPlacement`, `LayerStage`, `OutputMemory`, `PipelineSchedule`, `PipelineShape`, `StagePass`, `AutodiffSignal` | modelo repartido por capas entre dispositivos | `t_bac63bb1` |
-| a medias | `Module::{quantize_weights, quantize_weights_group}` | `Param::quantize` y `Param::convert`, parámetro a parámetro; falta aplicarlo al modelo entero, eligiendo por nombre | `t_d980e06e` |
-| a medias | `Quantizer` | `Param::quantize`; falta un esquema general para el modelo entero | `t_d980e06e` |
 | equivalente | `Module` | `nn::Module`: se implementa a mano con `forward` y `params`, sin `derive` |  |
 | equivalente | `Module::{map, visit}` | `Module::params` y `Param::set` |  |
 | equivalente | `Module::{into_record, load_file, load_record, save_file, try_load_file, try_load_record}` | `io::save_params`, `io::load_params` |  |
@@ -283,6 +281,7 @@ Módulos, parámetros, registros y carga de datos.
 | equivalente | `Module::{collect_devices, devices, fork, num_params, to_device}` | métodos `to_device`, `devices` y `num_params` de `ModuleExt`; fork es crear otro modelo en el dispositivo y `copy_params_from` |  |
 | equivalente | `Module::{freeze, freeze_group, no_grad, set_require_grad, set_require_grad_group, unfreeze, unfreeze_group}` | `ModuleExt` (`freeze`, `unfreeze`, `set_require_grad_group`...): el parámetro congelado no recibe gradiente |  |
 | equivalente | `Module::{train, valid}` | métodos `train` y `eval` de `ModuleExt`, para todas las capas a la vez |  |
+| equivalente | `Module::{quantize_weights, quantize_weights_group}` | `nn::Quantizer`, con `Quantizer::group` para elegir por nombre; también redondea las entradas de las capas, al vuelo o con escalas calibradas |  |
 | equivalente | `Module::{apply_lora, apply_qlora}` | `nn::apply_lora` con `LoraConfig` (grupo de nombres y `quantize`) en `Linear`, `Conv`, `Conv2d` y `Embedding` |  |
 | equivalente | `Module::apply_reparameterization` | `nn::Reparameterized`, que envuelve el modelo |  |
 | equivalente | `Lora`, `QLora`, `LoraAdapter` | `nn::Lora`, `nn::LoraConfig` (rango, `std`, grupo de nombres, `quantize`) y `nn::LoraTarget` |  |
@@ -299,6 +298,7 @@ Módulos, parámetros, registros y carga de datos.
 | equivalente | `ParamMapper`, `Param::{load_mapper, save_mapper, transform_for_load, transform_for_save}` | `io::Remap::map` al cargar (`io::Remap::load`) y antes de guardar (`io::Remap::apply`); no va unido al parámetro |  |
 | equivalente | `RunningState` | un `Param` fuera del optimizador, como `BatchNorm::running_mean` |  |
 | equivalente | `ParamGroup` | `nn::ParamGroup`: por nombre (`ParamGroup::names`), por partes del nombre (`ParamGroup::containing`), por patrón con `*` (`ParamGroup::glob`), por función (`ParamGroup::matching`) y por identidad (`ParamGroup::of`, `ParamGroup::params`), con `ParamGroup::or` y `ParamGroup::except` |  |
+| equivalente | `Quantizer` | `nn::Quantizer` |  |
 | equivalente | `ModuleRecord`, `RecordError` | `io::load_params`, y `io::Remap::allow_partial` si faltan o sobran claves |  |
 | equivalente | `ModuleRecord::{cast_to_module_dtype, from_bytes, into_bytes, is_empty, len, load, save}` | `io::from_bytes`, `io::to_bytes`, `io::load`, `io::save`; al cargar se convierte al tipo del parámetro |  |
 | equivalente | `DTypePolicy` | `io::Remap::keep_file_dtype`; sin él se convierte al tipo del parámetro |  |

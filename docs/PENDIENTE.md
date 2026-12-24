@@ -54,7 +54,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Modelos de lenguaje:** `Gather` de embeddings, `Where`, máscaras y la caché KV se quedan en la CPU; un transformer entero aún no va de una pieza a la NPU.
    - **Formas variables:** cada forma de entrada es otro grafo especializado y otra compilación.
    - **Velocidad:** el intérprete de forja-rs va nodo a nodo, de 2 a 11 veces por detrás de onnxruntime en CPU ([COMPARATIVA.md](COMPARATIVA.md#modelos-onnx-enteros-contra-onnxruntime)); faltan fusiones como convolución + activación.
-   - **Modelos ONNX en 8 bits:** se leen y dan el resultado de onnxruntime, pero unas 30 veces más despacio en CPU: faltan productos y convoluciones en enteros que sustituyan a `DequantizeLinear` → operación → `QuantizeLinear`. Los operadores de `com.microsoft` (`QLinearAdd` y otros, que escribe el cuantizador de onnxruntime en su formato antiguo) no se importan.
+   - **Modelos en 8 bits:** en CPU ya se calculan en enteros, de 1,8 a 2,8 veces por detrás de onnxruntime ([tiempos](COMPARATIVA.md#modelos-en-8-bits), tarjeta `t_b8994898`). Falta un núcleo para ARM (`sdot`), otro para GPU, y guardar en archivo los códigos de un `QuantScheme`. `QLinearAveragePool`, `QLinearSoftmax` y los demás operadores de `com.microsoft` que no están en [la lista](BACKENDS.md#cuantizar-pesos-y-activaciones) no se importan.
    - **Entrenar un modelo importado:** `Session` ejecuta sin gradientes y los pesos son constantes. En Burn el modelo generado es un módulo normal.
    - **Subgrafos en las NPU:** `If`, `Loop` y `Scan` se ejecutan nodo a nodo; solo se compila lo que queda fuera de ellos y tiene forma conocida.
 5. **Integración continua** en Windows, macOS y Linux ARM64.

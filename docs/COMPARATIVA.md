@@ -37,7 +37,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Segundas derivadas | ❌ | ✅ | ❌ su documentación dice que solo hay de primer orden |
 | Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32`, y en `f64`/`i64`/`u64` en CPU y NPU, no en GPU | ✅ | ✅ |
 | Pesos GPTQ, AWQ, bitsandbytes, NVFP4 y MX | ✅ lee los de Hugging Face; no calibra GPTQ ni AWQ | ✅ con una biblioteca por formato | 🟡 cuantiza en MXFP4 y NVFP4; no lee GPTQ, AWQ ni bitsandbytes |
-| Cuantización | 🟡 pesos en 22 formatos cuantizados de GGUF, solo inferencia; matriz de importancia solo en los IQ de rejilla | ✅ | ✅ |
+| Cuantización | 🟡 pesos en 22 formatos de GGUF; esquema propio para pesos y activaciones, calibración y modelos enteros, sin guardar sus códigos en archivo; productos enteros solo en CPU; sin QAT | ✅ | 🟡 esquema propio, calibración y modelos enteros; sin QAT ni productos enteros, según su libro |
 | Compilación o fusión de operaciones | 🟡 grafos ONNX: plegado de constantes y de normalizaciones, `MatMul`+`Add` y traspuestas fusionadas; compilados enteros por QNN y OpenVINO | ✅ | ✅ |
 | Perfilado por capa | ✅ por capa y kernel, con gradientes, en el reloj del dispositivo y con el límite de este; se guarda y se compara. Una GPU cada vez | ✅ `torch.profiler` | ✅ `burn-instrument`, también con varias GPU |
 | Errores de la GPU capturables | ✅ `forja::attempt` | ✅ `torch.cuda.OutOfMemoryError` | ✅ `Result` en las lecturas |
@@ -382,10 +382,38 @@ Otros modelos del model zoo, en tiempo de CPU del proceso con un hilo (en milise
 | SSD-MobileNet v1 (con `Loop`) | 128-177 | 66-73 | 1,8-2,7 |
 | FasterRCNN (una ronda) | 6679 | 3065 | 2,2 |
 | MaskRCNN (una ronda) | 7274 | 3958 | 1,8 |
-| mobilenetv2 en 8 bits (`QuantizeLinear`) | 256-287 | **9** | **28-32** |
 
-- **Los modelos ya cuantizados son el punto débil:** onnxruntime los calcula en enteros de 8 bits; forja-rs pasa cada tensor a `f32`, multiplica y vuelve a cuantizar.
+Los modelos en 8 bits tienen [su propia tabla](#modelos-en-8-bits).
+
 - **El intérprete no es el freno:** 0,43 µs por nodo, operación incluida (5000 nodos de un elemento). En BERT son 0,3 ms.
+
+### Modelos en 8 bits
+
+**Velocidad.** Milisegundos de CPU por imagen con un hilo, forja-rs y onnxruntime 1.32 alternados en 12 rondas, con carga de 20 a 28. Mínimo de cada uno, y mediana del cociente de cada ronda:
+
+| Modelo | forja-rs | onnxruntime | Veces |
+|---|---|---|---|
+| mobilenetv2 del model zoo, `QuantizeLinear` | 12,0 | **4,4** | 2,5 (antes, 28-32) |
+| mobilenetv2 del model zoo, `QLinearConv` | 9,2 | **4,5** | 2,6 |
+| mobilenetv2, cuantizado por onnxruntime | 11,1 | **3,2** | 2,8 |
+| resnet18, cuantizado por onnxruntime | 22,8 | **13,2** | 1,8 |
+| mobilenetv2 en `f32` | 18,5 | **8,7** | 2,7 |
+| resnet18 en `f32` | 88,1 | **46,3** | 2,2 |
+
+**Precisión.** Acierto en 500 fotos de la validación de Imagenette (10 clases de ImageNet, elegidas entre las 1000), con 100 de entrenamiento para calibrar:
+
+| Modelo | `f32` | 8 bits, forja-rs | sin atípicos (`1e-4`) | 8 bits, onnxruntime |
+|---|---|---|---|---|
+| mobilenetv2 | 64,0 % | 64,4 % | 64,6 % | 64,2 % |
+| resnet18 | 64,8 % | 64,8 % | 65,6 % | 65,0 % |
+
+- **Las diferencias no significan nada:** con 500 fotos, el error típico de cada cifra es de 2 puntos. Sí dicen que pasar a 8 bits no cuesta acierto medible.
+- **Mismos resultados que onnxruntime:** con el mismo archivo en 8 bits, las 24 salidas comparadas (12 fotos por modelo) son iguales, y el acierto en las 500 también.
+- **Dejar fuera los atípicos** sube la coincidencia con `f32` en mobilenetv2 (del 90,0 al 93,4 % de las fotos) y no en resnet18 (del 95,8 al 95,2 %). Calibrar tarda de 8 a 11 veces más.
+- **Contra torchao:** mismas escalas (hasta el redondeo de `f32`) y mismos códigos en 48 combinaciones de tipo y bloques, salvo en empates, porque torchao multiplica por el inverso de la escala.
+- **En GPU no compensa por velocidad:** se calcula en `f32` con los valores redondeados.
+
+Para repetirlo: `scripts/bench_quantized.py` y `examples/onnx_quantized.rs`.
 
 ### Pesos cuantizados, contra ggml
 

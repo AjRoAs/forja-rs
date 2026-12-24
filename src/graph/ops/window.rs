@@ -56,7 +56,9 @@ pub fn run(c: &Call) -> Out {
                 let (y, i) = t.max_pool_global_indices(&o, by_columns);
                 return many([y, i]);
             }
-            one(t.max_pool(&o))
+            let mut whole = o.clone();
+            whole_windows(&mut whole, &t.shape()[2..]);
+            one(t.int_max_pool(&whole).unwrap_or_else(|| t.max_pool(&o)))
         }
         "AveragePool" => {
             let t = x()?;

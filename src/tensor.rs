@@ -22,6 +22,8 @@ mod einsum;
 mod gather;
 #[path = "tensor/index.rs"]
 mod index;
+#[path = "tensor/integer.rs"]
+pub(crate) mod integer;
 #[path = "tensor/layers.rs"]
 mod layers;
 #[path = "tensor/linalg.rs"]

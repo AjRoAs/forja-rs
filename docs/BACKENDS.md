@@ -431,6 +431,38 @@ MX, NVFP4, bitsandbytes, GPTQ y AWQ no son un `DType`: guardan códigos, escalas
 - **`desc_act` de GPTQ:** las columnas se ordenan por grupo al cargar, y el producto ordena la entrada igual.
 - **WebGPU:** carga los pesos en la CPU y pásalos con `to_device`. `codes`, `scale_bytes` y copiar desde la GPU leen valores, y allí hacen `panic!`.
 
+## Cuantizar pesos y activaciones
+
+Para formatos fijos están los `DType` de GGUF y `BlockWeight`. Para elegir uno mismo, `QuantScheme` (`src/scheme.rs`).
+
+```rust
+// Un tensor: rango, escalas y códigos. `quantize_dynamic` hace los tres pasos.
+let esquema = QuantScheme::symmetric(DType::I8).per_axis(0);   // o affine, per_block(&[32])...
+let rango = esquema.range(&w, Calibration::MinMax);
+let q = w.quantize_with(&esquema, &esquema.params(&rango));
+
+// Un modelo: pesos en I8 y entradas en U8, con escalas sacadas de muestras.
+Quantizer::new(QuantScheme::symmetric(DType::I8).per_axis(0))
+    .inputs(QuantScheme::affine(DType::U8))
+    .group(ParamGroup::glob("encoder.*weight"))                // opcional
+    .calibrate(&modelo, || muestras.iter().for_each(|x| drop(modelo.forward(x))))?;
+
+// Un modelo ONNX.
+g.optimize();
+g.calibrate(&muestras)?;
+let s = Session::new(&g.quantize(|nodo| nodo.op == "Gemm")?, &cpu)?;  // los `Gemm` se quedan en F32
+```
+
+- **Entradas:** `quantize` calcula sus escalas en cada pasada (dinámica); `calibrate` las fija con muestras (estática), y lo que se salga de su rango se recorta.
+- **Valores atípicos:** `Calibration::Outliers(1e-4)` deja fuera esa parte de los valores. Ordena todos en la CPU, así que calibrar tarda varias veces más. En grafos, `Graph::calibrate_by`; sirve también para Coral.
+- **En enteros, solo en CPU y NPU**, y con 8 bits en los dos lados: pesos con una escala por salida o para todo, y entrada con una para todo o, en productos, por fila. Lo demás se abre a `F32`: mismo resultado, sin ganar velocidad. **En GPU cuantizar solo ahorra memoria.**
+- **Capas:** `Linear`, `Conv`, `Conv2d` y `Embedding` leen los códigos. Cualquier otra abre su peso a `F32` en cada pasada, más lento que sin cuantizar.
+- **Entrenar:** un peso cuantizado no se entrena, y el gradiente lo atraviesa. Burn tampoco tiene entrenamiento con cuantización (QAT).
+- **Guardar:** `io::save_params` escribe el peso abierto en `F32`, y al cargarlo en un modelo cuantizado se cuantiza otra vez. Los códigos de un `QuantScheme` no tienen formato de archivo propio.
+- **Grafos:** `Session` cambia en CPU cada `DequantizeLinear` → operación → `QuantizeLinear` por una operación entera (`src/graph/integer.rs`). También lee los operadores de `com.microsoft` del formato antiguo de onnxruntime: `QLinearAdd`, `QLinearMul`, `QLinearConcat`, `QLinearSigmoid`, `QLinearLeakyRelu`, `QLinearGlobalAveragePool` y `QGemm`.
+
+Los núcleos están en `src/backend/integer.rs`: AVX-512 VNNI si lo hay, y si no, un bucle portable que se compila para AVX2. No hay versión propia para ARM. Precisión y tiempos, en la [comparativa](COMPARATIVA.md#modelos-en-8-bits).
+
 ## Tipos elementales
 
 CPU, Vulkan, CUDA, HIP y OpenCL convierten los 22 tipos elementales. Los de 2 y 4 bits empiezan por los bits bajos de cada byte. `to_dtype` sigue `ml_dtypes`; `to_dtype_saturated` limita el rango de float8 y float4 como `Cast` de ONNX. `F64`, `I64` y `U64` ocupan dos palabras.

@@ -21,6 +21,7 @@ pub mod parallel;
 pub mod profile;
 mod quant;
 mod rng;
+pub mod scheme;
 mod setup;
 mod tensor;
 
@@ -33,6 +34,7 @@ pub use failure::attempt;
 pub use wgpu;
 pub use hardware::{Physical, Telemetry};
 pub use rng::Rng;
+pub use scheme::{Calibration, Granularity, QuantParams, QuantRange, QuantScheme, Quantized};
 pub use setup::Setup;
 pub use tensor::autocast::autocast;
 pub use tensor::{custom, loss};

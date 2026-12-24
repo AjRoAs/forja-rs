@@ -49,8 +49,15 @@ fn add_channels(y: Tensor, bias: Option<Tensor>) -> Tensor {
 impl Module for Conv {
     fn forward(&self, x: &Tensor) -> Tensor {
         let _layer = crate::profile::layer(self);
-        let w = adapted(&self.weight, self.lora.as_ref());
-        let y = x.conv(&w, &self.options);
+        // An adapter needs the values of the weight.
+        let quantized = self
+            .lora
+            .is_none()
+            .then(|| self.weight.quantized_conv(x, || self.options.clone()));
+        let y = quantized.flatten().unwrap_or_else(|| {
+            let w = adapted(&self.weight, self.lora.as_ref());
+            x.conv(&w, &self.options)
+        });
         let bias = self.bias.as_ref().map(Param::get);
         // With an adapter the layer's own bias is frozen too.
         let bias = bias.map(|b| if self.lora.is_some() { b.detach() } else { b });

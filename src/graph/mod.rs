@@ -13,6 +13,7 @@
 
 mod control;
 pub(crate) mod flatbuffer;
+mod integer;
 mod onnx;
 mod ops;
 mod optimize;
@@ -21,6 +22,7 @@ mod run;
 mod session;
 pub(crate) mod tflite;
 
+pub use integer::QuantConst;
 pub use optimize::Report;
 pub use session::{Item, Session};
 
@@ -265,6 +267,8 @@ pub struct Value {
     pub data: Option<Arc<Const>>,
     /// Smallest and largest elements seen by [`Graph::calibrate`].
     pub range: Option<(f32, f32)>,
+    /// The codes that a constant came from, if it was quantized.
+    pub quant: Option<Arc<QuantConst>>,
 }
 
 impl Value {
@@ -325,6 +329,7 @@ impl Graph {
             shape,
             data: None,
             range: None,
+            quant: None,
         });
         self.values.len() - 1
     }
@@ -341,6 +346,7 @@ impl Graph {
             shape: Some(c.shape.clone()),
             data: Some(c),
             range: None,
+            quant: None,
         });
         self.values.len() - 1
     }

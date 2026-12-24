@@ -84,7 +84,7 @@ medias gpus: Tensor::{to_device} | `Tensor::to_device` copia el valor; falta que
 equiv: Tensor::{pad} | `Tensor::pad_mode`, `Tensor::pad` y `Tensor::pad_value`
 equiv: Tensor::{slice,slice_dim} | `Tensor::slice` con `s!`; en un solo eje, `Tensor::narrow`
 equiv: Tensor::{take} | `Tensor::take_axis`
-medias cuant: Tensor::{quantize,quantize_dynamic} | `Tensor::quantize` (formatos de GGUF), `BlockWeight::quantize` y `Tensor::quantize_linear`; falta elegir escala y tipo con un esquema general y cuantizar activaciones
+equiv: Tensor::{quantize,quantize_dynamic} | `Tensor::quantize_with` y `Tensor::quantize_dynamic` con un `QuantScheme`, para pesos y activaciones; dan un `Quantized`, no un `Tensor`
 igual: Tensor::{acos,acosh,asin,asinh,atan,atan2,atanh,cosh,sinh,tan,hypot} | `Tensor::atan2`, `Tensor::hypot` y las demás, con el mismo nombre
 equiv: Tensor::{fmod,fmod_scalar,remainder,remainder_scalar,round_to} | `Tensor::fmod`, `Tensor::remainder` (con un tensor o un número) y `Tensor::round_to`
 equiv: Tensor::{bitwise_and,bitwise_and_scalar,bitwise_left_shift,bitwise_left_shift_scalar,bitwise_not,bitwise_or,bitwise_or_scalar,bitwise_right_shift,bitwise_right_shift_scalar,bitwise_xor,bitwise_xor_scalar} | los operadores `& | ^ ! << >>`, con un tensor o un `i32`
@@ -147,7 +147,7 @@ no: *_backward | gradientes que forja-rs calcula dentro de `Tensor::backward`
 no: *_output_size | cálculo de formas; en forja-rs lo hacen `ConvOptions` y `PoolOptions` por dentro
 equiv: cross_entropy_with_logits | `CrossEntropy::forward_soft`
 equiv: ctc_loss | `loss::Ctc`
-medias cuant: CalibrationRange QuantizationParameters compute_q_params compute_range | `Session::calibrate` da el rango de cada valor de un grafo; falta para un tensor suelto y pasarlo a escala y cero
+equiv: CalibrationRange QuantizationParameters compute_q_params compute_range | `QuantRange`, `QuantParams`, `QuantScheme::params` y `QuantScheme::range`
 
 equiv: Device | `Device`
 equiv: Device::{new,cuda,vulkan,webgpu,wgpu,flex} | `Device::open` con `cuda:N`, `gpu:N` o `cpu`
@@ -218,7 +218,8 @@ equiv: Slice SliceArg SliceOps SliceIter s | `Slice` y `s!`
 equiv: IntRange IntRangeArg IntRangeError | `Tensor::arange` recibe inicio, fin y paso
 no: shape SmallVec MetadataError calculate_matmul_output | formas de CubeCL; en forja-rs una forma es `&[usize]`
 falta gpus: DistributedConfig ReduceOperation Sharding Shards ReshardingTally | tensores repartidos
-medias cuant: QuantScheme QuantValue QuantStore QuantConfig QuantPropagation QuantAcc ScaleDtype Block* Calibration Q*Param* | `BlockFormat` y los `DType` de GGUF cubren pesos de 2 a 8 bits, NVFP4 y MX; falta un esquema con bloques de cualquier forma, a lo largo de cualquier eje, que valga también para activaciones
+equiv: QuantScheme QuantValue QuantStore ScaleDtype Block* Calibration Q*Param* | `QuantScheme` con `Granularity` (tensor, eje o bloques de cualquier forma), tipo de los códigos y de la escala, y `Calibration`. Un nivel de escalas; los dos de NVFP4 están en `BlockFormat`
+no: QuantConfig QuantPropagation QuantAcc | dicen si el resultado de operar con un tensor cuantizado sale cuantizado. En forja-rs siempre sale en `F32`, como con el valor por defecto de Burn
 no: Quantized* DecodedScales QPARAM_ALIGN check_quantized_parts coarser_* inner_level level_shape params_shape quantizable quantized_data_len scale_size scale_to_dtype | disposición en memoria de los cuantizados de Burn; la de forja-rs es la de cada formato
 
 [burn-core] Módulos, parámetros, registros y carga de datos.
@@ -229,7 +230,7 @@ equiv: Module::{into_record_group} | `io::Remap::include` sobre `Module::params`
 equiv: Module::{to_device,fork,devices,collect_devices,num_params} | métodos `to_device`, `devices` y `num_params` de `ModuleExt`; fork es crear otro modelo en el dispositivo y `copy_params_from`
 equiv: Module::{freeze,unfreeze,freeze_group,unfreeze_group,set_require_grad,set_require_grad_group,no_grad} | `ModuleExt` (`freeze`, `unfreeze`, `set_require_grad_group`...): el parámetro congelado no recibe gradiente
 equiv: Module::{train,valid} | métodos `train` y `eval` de `ModuleExt`, para todas las capas a la vez
-medias cuant: Module::{quantize_weights,quantize_weights_group} | `Param::quantize` y `Param::convert`, parámetro a parámetro; falta aplicarlo al modelo entero, eligiendo por nombre
+equiv: Module::{quantize_weights,quantize_weights_group} | `nn::Quantizer`, con `Quantizer::group` para elegir por nombre; también redondea las entradas de las capas, al vuelo o con escalas calibradas
 equiv: Module::{apply_lora,apply_qlora} | `nn::apply_lora` con `LoraConfig` (grupo de nombres y `quantize`) en `Linear`, `Conv`, `Conv2d` y `Embedding`
 equiv: Module::{apply_reparameterization} | `nn::Reparameterized`, que envuelve el modelo
 no: Module::{materialize} | los parámetros de forja-rs se crean al construir la capa, no al usarlos
@@ -251,7 +252,7 @@ no: Parameter ParameterValue Ignored Flag list_param_ids | piezas del `derive` d
 equiv: RunningState | un `Param` fuera del optimizador, como `BatchNorm::running_mean`
 equiv: ParamGroup | `nn::ParamGroup`: por nombre (`ParamGroup::names`), por partes del nombre (`ParamGroup::containing`), por patrón con `*` (`ParamGroup::glob`), por función (`ParamGroup::matching`) y por identidad (`ParamGroup::of`, `ParamGroup::params`), con `ParamGroup::or` y `ParamGroup::except`
 no: ParamGroupError | forja-rs no compila expresiones regulares: `ParamGroup::matching` recibe la función que las evalúa
-medias cuant: Quantizer | `Param::quantize`; falta un esquema general para el modelo entero
+equiv: Quantizer | `nn::Quantizer`
 equiv: ModuleRecord RecordError | `io::load_params`, y `io::Remap::allow_partial` si faltan o sobran claves
 equiv: ModuleRecord::{from_bytes,into_bytes,load,save,is_empty,len,cast_to_module_dtype} | `io::from_bytes`, `io::to_bytes`, `io::load`, `io::save`; al cargar se convierte al tipo del parámetro
 equiv: DTypePolicy | `io::Remap::keep_file_dtype`; sin él se convierte al tipo del parámetro

@@ -4,6 +4,7 @@ use super::control::Slot;
 use super::ops::{Val, upload, working};
 use super::run::eval;
 use super::*;
+use crate::{Calibration, QuantScheme};
 use std::sync::Mutex;
 
 /// An input or an output of a graph. Most are tensors; see [`Session::run_items`].
@@ -42,15 +43,16 @@ pub struct Session {
 impl Session {
     /// `graph` must come from [`Graph::specialize`].
     pub fn new(graph: &Graph, device: &Device) -> Result<Session> {
-        Session::build(graph, device, true)
+        Session::build(graph, device, true, true)
     }
 
     /// The same without the device's graph engine: every node on its own, as on a GPU.
     pub fn node_by_node(graph: &Graph, device: &Device) -> Result<Session> {
-        Session::build(graph, device, false)
+        Session::build(graph, device, false, false)
     }
 
-    fn build(graph: &Graph, device: &Device, compile: bool) -> Result<Session> {
+    /// With `integers`, a graph in 8 bits computes on the codes where values are in host memory.
+    fn build(graph: &Graph, device: &Device, compile: bool, integers: bool) -> Result<Session> {
         let unknown = |v: &&usize| graph.values[**v].shape.is_none();
         let mut inputs = graph.inputs.iter();
         if let Some(&v) = inputs.find(|v| unknown(v) && !graph.sequences.contains(v)) {
@@ -59,7 +61,7 @@ impl Session {
                 graph.values[v].name
             )));
         }
-        let g = graph.clone();
+        let mut g = graph.clone();
         let engine = if compile {
             device.0.graph_engine()
         } else {
@@ -67,6 +69,8 @@ impl Session {
         };
         if let Some(e) = engine {
             e.check(&g)?;
+        } else if integers && Tensor::zeros(&[], device).as_slice().is_some() {
+            g.fuse_integer();
         }
         let mut steps = Vec::new();
         let mut run: Vec<usize> = Vec::new();
@@ -346,6 +350,20 @@ impl Graph {
     /// it, so the samples have to look like the real inputs: values outside the ranges seen here
     /// saturate. Call it after [`Graph::optimize`]; further calls widen the ranges.
     pub fn calibrate(&mut self, samples: &[Vec<Tensor>]) -> Result<()> {
+        self.calibrate_by(samples, Calibration::MinMax)
+    }
+
+    /// [`Graph::calibrate`] with [`Calibration::Outliers`]: values far from the others are left out
+    /// of the range of each sample, and the mean of the ranges is kept. It costs a sort of every
+    /// value. Of further calls the last one counts.
+    pub fn calibrate_by(&mut self, samples: &[Vec<Tensor>], how: Calibration) -> Result<()> {
+        if how == Calibration::AbsMean {
+            return Err(Error::Format(
+                "AbsMean is for ternary weights, not for the values of a graph".into(),
+            ));
+        }
+        // How many samples the mean holds, for each value.
+        let mut seen = vec![0; self.values.len()];
         let Some(first) = samples.iter().flatten().next() else {
             return Err(Error::Format("no samples to calibrate with".into()));
         };
@@ -360,6 +378,15 @@ impl Graph {
                 let data = t.to_vec();
                 if let Some(bad) = data.iter().find(|x| !x.is_finite()) {
                     return Err(Error::Format(format!("{} contains {bad}", value.name)));
+                }
+                if how != Calibration::MinMax {
+                    let r = QuantScheme::affine(DType::U8).range(t, how);
+                    let new = (r.min.item(), r.max.item());
+                    let old = value.range.filter(|_| seen[v] > 0).unwrap_or(new);
+                    seen[v] += 1;
+                    let mean = |a: f32, b: f32| a + (b - a) / seen[v] as f32;
+                    value.range = Some((mean(old.0, new.0), mean(old.1, new.1)));
+                    return Ok(());
                 }
                 let start = value.range.unwrap_or((f32::INFINITY, f32::NEG_INFINITY));
                 let range = data
