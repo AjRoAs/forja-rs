@@ -7,6 +7,7 @@ use forja::profile::{self, Phase, Profile, Report};
 use forja::{Device, DeviceKind, Error, Rng, Status, Tensor, attempt};
 use std::collections::BTreeMap;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -174,6 +175,124 @@ fn scopes_name_what_is_not_a_layer() {
             "{id}\n{r}"
         );
         assert!(r.kernels.iter().all(|k| k.phase == Phase::Forward), "{id}");
+    }
+}
+
+/// Ends the program if `f` hangs, which a test cannot do with a thread that never comes back. Only
+/// turns of its own count, so that a machine that pauses the program does not end it.
+fn within_a_minute<T: Send>(what: &str, f: impl FnOnce() -> T + Send) -> T {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..600 {
+                std::thread::sleep(Duration::from_millis(100));
+                if done.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            eprintln!("{what}: no end in a minute");
+            std::process::exit(1);
+        });
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        done.store(true, Ordering::Relaxed);
+        out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
+/// Sets it when dropped, also by a panic.
+struct Tell<'a>(&'a AtomicBool);
+
+impl Drop for Tell<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A profile holds launches back on CUDA and HIP. One thread that waits for the GPU, or fills its
+/// queue, must not wait for them for ever.
+#[test]
+fn a_profile_does_not_stop_other_threads() {
+    let _alone = alone();
+    for (id, dev) in devices() {
+        within_a_minute(&id, || {
+            let x = Tensor::randn(&[64, 64], &mut Rng::new(0), &dev);
+            let want = x.matmul(&x).relu().sum().item();
+            let profile = || {
+                let run = || {
+                    let mut y = x.clone();
+                    for i in 0..50 {
+                        y = profile::scope(&i.to_string(), || x.matmul(&y)).tanh();
+                    }
+                    y.sum().item()
+                };
+                let (_, r) = Profile::new(&dev).run(run).unwrap();
+                check_sums(&r, &id);
+                let products = (0..50).map(|i| r.layer(&i.to_string()).unwrap().forward);
+                (products.fold(f64::MAX, f64::min), r)
+            };
+            let own_clock = id.starts_with("cuda") || id.starts_with("hip");
+            let alone = (0..10).map(|_| profile().0).fold(f64::MAX, f64::min);
+            let done = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let work = |read: usize| {
+                    let (x, dev, done) = (&x, &dev, &done);
+                    move || {
+                        let mut i = 0;
+                        while !done.load(Ordering::Relaxed) {
+                            i += 1;
+                            let y = x.matmul(x).relu().sum();
+                            if i % read == 0 {
+                                assert_eq!(y.item(), want);
+                                // Memory that is asked for and given back waits for the GPU too.
+                                let _new = Tensor::from_vec(vec![1.0; 1 << (i % 20)], &[1 << (i % 20)], dev);
+                            }
+                        }
+                    }
+                };
+                s.spawn(work(1));
+                s.spawn(work(1000));
+                // The others end also when something here fails.
+                let _tell = Tell(&done);
+                for _ in 0..20 {
+                    let (shortest, r) = profile();
+                    let ours = r.kernels.iter().filter(|k| k.kernel != "download");
+                    assert!(ours.map(|k| k.launches).sum::<u64>() >= 50, "{id}\n{r}");
+                    // Their kernels make ours longer, never shorter.
+                    if own_clock {
+                        assert!(shortest > 0.5 * alone, "{id}: {shortest} s, and {alone} s alone");
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// The events of HIP gave some of these kernels less than no time, and others milliseconds.
+#[test]
+fn a_short_kernel_takes_some_time() {
+    let _alone = alone();
+    for (id, dev) in devices() {
+        // The others have a clock that is not ours, or time the host.
+        if !id.starts_with("cuda") && !id.starts_with("hip") {
+            continue;
+        }
+        let x = Tensor::randn(&[128, 128], &mut Rng::new(0), &dev);
+        let run = || {
+            let work = || {
+                for i in 0..200 {
+                    profile::scope(&i.to_string(), || x.matmul(&x));
+                }
+            };
+            let (_, r) = Profile::new(&dev).run(work).unwrap();
+            let times = (0..200).map(|i| r.layer(&i.to_string()).unwrap().forward);
+            let mut times: Vec<f64> = times.collect();
+            times.sort_by(f64::total_cmp);
+            times
+        };
+        run();
+        let times = run();
+        // Other programs on the GPU make some of them longer, and none shorter.
+        assert!(times[0] > 0.0 && times[20] < 4.0 * times[0], "{id}: {times:?}");
     }
 }
 

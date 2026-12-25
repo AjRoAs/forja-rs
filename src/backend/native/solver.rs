@@ -137,7 +137,7 @@ impl Native {
         let pointers = self.addresses(lu, count, order * order);
         let pivots: Buf = Arc::new(self.alloc(count * order));
         let info: Buf = Arc::new(self.alloc(count));
-        driver.flush().ok()?;
+        let _free = driver.unheld();
         let guard = lock(&blas.handle);
         let status = self.timed(
             false,
@@ -234,7 +234,7 @@ impl Native {
         let (pointers, pivots) = self.factor_many(&lu, count, order)?;
         let x = self.turn(b, count, order, cols);
         let targets = self.addresses(&x, count, order * cols);
-        driver.flush().ok()?;
+        let _free = driver.unheld();
         let mut host_info: c_int = 0;
         let guard = lock(&blas.handle);
         let status = self.timed(
@@ -304,7 +304,7 @@ impl Native {
         let pointers = self.addresses(&lu, count, order * order);
         let pivots: Buf = Arc::new(self.alloc(count * order));
         let info: Buf = Arc::new(self.alloc(count));
-        driver.flush().ok()?;
+        let _free = driver.unheld();
         let guard = lock(&blas.handle);
         let h = guard.0;
         let a = pointers.mem as *const *mut f32;
@@ -327,7 +327,7 @@ impl Native {
             let nrhs = c_int::try_from(cols).ok()?;
             let x = self.turn(b, count, order, cols);
             let targets = self.addresses(&x, count, order * cols);
-            driver.flush().ok()?;
+            let _free = driver.unheld();
             let mut host_info: c_int = 0;
             let status = self.timed(
                 false,
@@ -392,7 +392,7 @@ impl Native {
         let out = self.custom(&copy, &[input], &[n as u32], count * order * order)?;
         let pointers = self.addresses(&out, count, order * order);
         let info: Buf = Arc::new(self.alloc(count));
-        driver.flush().ok()?;
+        let _free = driver.unheld();
         let guard = lock(&solver.handle);
         const LOWER: c_int = 0;
         let status = self.timed(
@@ -434,7 +434,7 @@ impl Native {
             strides: vec![1, order],
         };
         let q = self.gather(input, &view);
-        driver.flush().ok()?;
+        let _free = driver.unheld();
         let guard = lock(&solver.handle);
         let h = guard.0;
         let a = raw(&q) as *mut f32;
@@ -462,7 +462,7 @@ impl Native {
         }
         let upper = Kernel { name: "qr_upper".into(), c: Some("KERNEL qr_upper(GLOBAL float* o, GLOBAL const float* a, Params p) { ITEM; idx n = PARAM(0); o[i] = i%n >= i/n ? a[(i%n)*n+i/n] : 0.0f; }".into()), ..Default::default() };
         let r = self.custom(&upper, &[&q], &[n as u32], len)?;
-        driver.flush().ok()?;
+        let _free = driver.unheld();
         // SAFETY: geqrf initialized tau and A; the default stream preserves the R copy.
         if unsafe { (solver.f.q)(h, n, n, n, a, n, t, w, words, i) } != 0
             || self.download(&info, 1)[0] != 0
@@ -494,7 +494,7 @@ impl Native {
             )
         };
         let lu = transpose(input, order, order);
-        driver.flush().ok()?;
+        let _free = driver.unheld();
         let guard = lock(&solver.handle);
         let h = guard.0;
         let a = raw(&lu) as *mut f32;
@@ -532,7 +532,7 @@ impl Native {
         let solution = if let Some((b, cols)) = rhs {
             let nrhs = c_int::try_from(cols).ok()?;
             let x = transpose(b, order, cols);
-            driver.flush().ok()?;
+            let _free = driver.unheld();
             let status = self.timed(
                 false,
                 || "cusolverDnSgetrs".into(),
@@ -587,7 +587,7 @@ impl Native {
             ..Default::default()
         };
         let out = self.custom(&copy, &[input], &[n as u32], len)?;
-        driver.flush().ok()?;
+        let _free = driver.unheld();
         let guard = lock(&solver.handle);
         let h = guard.0;
         let a = raw(&out) as *mut f32;

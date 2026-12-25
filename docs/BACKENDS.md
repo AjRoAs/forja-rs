@@ -296,13 +296,15 @@ report.save("antes.json")?;                           // y luego report.compare(
 | Dispositivo | De dónde salen los tiempos |
 |---|---|
 | `cuda:N` | Eventos alrededor de cada kernel. Los lanzamientos se retienen de 64 en 64 para que corran seguidos: si no, el tiempo que la GPU espera al programa contaría como cálculo |
-| `hip:N` | El inicio y el fin que da `hipExtModuleLaunchKernel` |
+| `hip:N` | El reloj de la GPU, que un kernel mínimo apunta antes y después de cada uno. También se retienen de 64 en 64 |
 | `opencl:N` | Los eventos de una segunda cola, que solo existe mientras se perfila |
 | `gpu:N` | Marcas de tiempo de Vulkan, con un pase por kernel |
 | `cpu` y las NPU | El reloj del programa, en cada operación del backend |
 
+- **Por qué HIP no usa sus eventos:** `hipEventElapsedTime` da otra respuesta cada vez que se le pregunta por los mismos dos eventos, a veces negativa y a veces de varios milisegundos (`scripts/hip_event_clock.c` lo enseña sin forja-rs). Salían capas a 0,000 ms.
+- **Otros hilos pueden usar la GPU mientras se perfila.** Nada se retiene mientras alguno espera a la GPU. Todo código nuevo del backend que pueda esperar (copiar, reservar, liberar, cargar un kernel, llamar a una biblioteca) empieza con `let _free = self.unheld();`: sin eso, los dos hilos se quedan parados para siempre. Un kernel suyo que caiga entre las marcas de uno del perfil sí cuenta en el tiempo de este. Lo que cuestan las propias marcas (2,7 µs en una RTX 5060 Ti) se mide al empezar y se resta; con otros hilos o programas en la GPU sale algo menor, y los kernels hasta unos 2 µs más largos.
 - **La suma cuadra:** los kernels suman `busy`, y con `idle` (sin kernels) dan `wall`.
-- **Precisión en CUDA:** contra `nsys`, en la misma ejecución de un transformer (15.000 kernels), la suma sale un 3 % corta. Con otros programas usando la GPU salió un 14 % y un 25 % larga: para medir en serio, la GPU sola. En los demás dispositivos no se ha comparado con otra herramienta.
+- **Precisión en CUDA:** contra `nsys`, en la misma ejecución de un transformer (15.000 kernels), la suma sale un 3 % corta. Con otros programas usando la GPU salió un 14 % y un 25 % larga: para medir en serio, la GPU sola. En los demás dispositivos no se ha comparado con otra herramienta. El 25 de diciembre de 2026, con la máquina muy cargada, 5 rondas dieron de un 8 % a un 24 % de más.
 - **Con marcas el programa va más lento**, sobre todo en Vulkan. El tiempo bueno del total es `clean`.
 
 **Errores.** Una operación que la GPU no puede hacer termina en `panic!`. Dentro de `forja::attempt` devuelve `Error::OutOfMemory` o `Error::Device`, y los tensores y el dispositivo se pueden seguir usando. Antes de rendirse, forja-rs suelta los buffers que guardaba y lo intenta otra vez. Los errores de forma siguen siendo `panic!`.

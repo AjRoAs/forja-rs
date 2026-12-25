@@ -18,13 +18,6 @@ fn test_devices() -> Option<String> {
         .or(fixed.map(String::from))
 }
 
-/// A profile also sees what other tests launch, and on CUDA it holds launches back: another thread that
-/// waits for the GPU meanwhile never ends.
-fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    ONE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn devices() -> Vec<Device> {
     let ids: Vec<String> = match test_devices() {
         Some(only) => only.split(',').map(String::from).collect(),
@@ -339,7 +332,6 @@ fn near(got: f32, want: f64, relative: f64, absolute: f64) -> bool {
 
 #[test]
 fn every_function_is_near_the_exact_one() {
-    let _one = one_at_a_time();
     for d in devices() {
         for c in cases() {
             for n in [0, 1, 257, 65_539] {
@@ -448,7 +440,6 @@ fn pairs() -> [PairCase; 5] {
 
 #[test]
 fn functions_of_two_tensors_broadcast_and_are_near_the_exact_ones() {
-    let _one = one_at_a_time();
     for d in devices() {
         for (name, f, exact, slopes) in pairs() {
             for (sx, sy) in [([1, 71], [1, 71]), ([33, 70], [1, 70]), ([33, 70], [1, 1])] {
@@ -524,7 +515,6 @@ fn functions_of_two_tensors_broadcast_and_are_near_the_exact_ones() {
 
 #[test]
 fn half_of_an_axis_gates_the_other() {
-    let _one = one_at_a_time();
     for d in devices() {
         for shape in [vec![6, 5, 4], vec![2, 1000], vec![70, 1026]] {
             let n: usize = shape.iter().product();
@@ -578,7 +568,6 @@ fn comparisons_and_choices_broadcast() {
         [&[3, 1], &[1, 2049], &[3, 2049]],
     ];
     let words = |t: &Tensor| t.to_vec().into_iter().map(f32::to_bits).collect::<Vec<_>>();
-    let _one = one_at_a_time();
     for d in devices() {
         for [sx, sy, all] in shapes {
             let make = |shape: &[usize], skip: usize| {
@@ -697,7 +686,6 @@ fn comparisons_and_choices_broadcast() {
 /// The same bits as the two operations, whose gradients it has.
 #[test]
 fn adding_a_multiple_is_a_product_and_a_sum() {
-    let _one = one_at_a_time();
     for d in devices() {
         for (sa, sb) in [
             (vec![0], vec![0]),
@@ -741,7 +729,6 @@ fn adding_a_multiple_is_a_product_and_a_sum() {
 /// Bounds that are tensors or no numbers take another path, and integers another one.
 #[test]
 fn clamping_takes_any_kind_of_bound() {
-    let _one = one_at_a_time();
     for d in devices() {
         let x = Tensor::from_vec(vec![-3.0, -1.0, 0.0, 1.0, 3.0, f32::NAN], &[6], &d);
         let want = [-1.0, -1.0, 0.0, 1.0, 2.0];
@@ -780,7 +767,6 @@ fn clamping_takes_any_kind_of_bound() {
 #[test]
 fn parts_of_small_types_are_the_same_as_of_wide_ones() {
     let (rows, columns) = (31, 1003);
-    let _one = one_at_a_time();
     for d in devices() {
         let v: Vec<f32> = (0..rows * columns)
             .map(|i| (i * 7919 % 251) as f32 - 100.0)
@@ -1056,7 +1042,6 @@ fn half_precision_has_the_bits_of_three_passes() {
         ("add scalar", |x| x + 1.5),
         ("mul scalar", |x| x * -0.3),
     ];
-    let _one = one_at_a_time();
     for d in devices() {
         for ty in [DType::F16, DType::BF16] {
             let bits = |i: u32| match ty {
@@ -1121,7 +1106,6 @@ fn half_precision_has_the_bits_of_three_passes() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn each_takes_one_pass_from_the_first_call() {
-    let _one = one_at_a_time();
     for d in devices() {
         let old = d.fusion_counts().map(|_| d.set_fusion(Fusion::Off));
         let x = Tensor::from_vec(arguments(1000, 0.9), &[10, 100], &d);

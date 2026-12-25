@@ -5,12 +5,6 @@ use forja::nn::Param;
 use forja::optim::{AdaGrad, Adafactor, Adam, AdamW, Muon, Optimizer, RmsProp, Sgd};
 use forja::{DType, Device, Grads, Rng, Status, Tensor};
 
-/// Profiling on CUDA holds the launches back, and hangs if another thread waits for the device meanwhile.
-fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    ONE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn devices() -> Vec<Device> {
     let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
         Ok(only) => only.split(',').map(String::from).collect(),
@@ -92,7 +86,6 @@ fn near(what: &str, got: &Tensor, want: &Tensor) {
 
 #[test]
 fn the_same_numbers_as_in_f64() {
-    let _one = one_at_a_time();
     let cpu = Device::cpu();
     for dev in devices() {
         for n in [1, 37, 50001] {
@@ -121,7 +114,6 @@ fn the_same_numbers_as_in_f64() {
 
 #[test]
 fn who_holds_an_old_value_keeps_it() {
-    let _one = one_at_a_time();
     for dev in devices() {
         for (name, make) in kinds() {
             let what = format!("{name} on {dev:?}");
@@ -160,7 +152,6 @@ fn who_holds_an_old_value_keeps_it() {
 /// not: the bits must be the same with and without somebody who holds them.
 #[test]
 fn the_same_bits_whoever_holds_the_buffers() {
-    let _one = one_at_a_time();
     for dev in devices() {
         for n in [1, 37, 50001] {
             let rng = &mut Rng::new(9);
@@ -192,7 +183,6 @@ fn the_same_bits_whoever_holds_the_buffers() {
 /// Its kernels against basic operations in `F64`, on vectors, matrices and stacks of them.
 #[test]
 fn adafactor_in_few_passes() {
-    let _one = one_at_a_time();
     let cpu = Device::cpu();
     let shapes: [&[usize]; 7] = [&[1], &[1000], &[1, 1], &[5, 7], &[129, 257], &[3, 31, 33], &[2, 2, 9, 40]];
     for dev in devices() {
@@ -240,7 +230,6 @@ fn adafactor_in_few_passes() {
 /// Products in `BF16` change the direction of a step by less than their precision.
 #[test]
 fn muon_with_products_in_half_precision() {
-    let _one = one_at_a_time();
     for dev in devices() {
         let rng = &mut Rng::new(12);
         let (start, g) = (Tensor::randn(&[40, 64], rng, &dev), Tensor::randn(&[40, 64], rng, &dev));
@@ -261,7 +250,6 @@ fn muon_with_products_in_half_precision() {
 /// Matrices of one shape go together: the same as each with an optimizer of its own.
 #[test]
 fn muon_together_and_apart() {
-    let _one = one_at_a_time();
     for dev in devices() {
         let rng = &mut Rng::new(7);
         let shapes = [[8, 8], [33, 5], [8, 8], [5, 33], [33, 5], [8, 8], [5, 70]];
@@ -302,7 +290,6 @@ fn muon_together_and_apart() {
 /// Gradients belong to the weights they were taken from, also if the new ones are in the same memory.
 #[test]
 fn old_gradients_do_not_count_again() {
-    let _one = one_at_a_time();
     for dev in devices() {
         for (name, make) in kinds() {
             let w = Param::new(&Tensor::from_vec(vec![1.0, -2.0], &[2], &dev));
@@ -325,7 +312,6 @@ fn old_gradients_do_not_count_again() {
 /// The composed update gives the same numbers, so only the kernels tell whether it ran.
 #[test]
 fn one_pass_per_step() {
-    let _one = one_at_a_time();
     let kernels = ["cuda", "hip", "opencl", "gpu"];
     for dev in devices()
         .into_iter()

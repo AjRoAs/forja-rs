@@ -176,7 +176,7 @@ impl Native {
     ) -> Result<Buf> {
         let out = self.alloc(what.out_words(words, comm.size));
         // What the profiler holds back has to run first.
-        self.0.driver.flush()?;
+        let _free = self.0.driver.unheld();
         let f = &self.ccl()?.0;
         let (from, to, handle, stream) = (raw(a), out.mem, comm.handle, comm.stream);
         const SUM: c_int = 0;

@@ -72,12 +72,15 @@ struct Functions {
     drop_event: unsafe extern "system" fn(*mut c_void) -> Status,
     copy_peer: Option<CopyPeer>,
     new_stream: Option<unsafe extern "system" fn(*mut *mut c_void, c_uint) -> Status>,
-    /// HIP only: `launch` in work items, with an event for the start of the kernel and one for its
-    /// end.
-    launch_timed: Option<LaunchTimed>,
-    /// CUDA only: memory of the host that the GPU sees, its address there, and making the GPU wait
-    /// for a value in it.
-    hold: Option<(HostAlloc, HostAddress, WaitValue)>,
+    hold: Option<HoldBack>,
+}
+
+/// Memory of the host that the GPU sees, and making the GPU wait for a value in it. CUDA also has to
+/// tell the address that the GPU knows it by.
+#[derive(Clone, Copy)]
+enum HoldBack {
+    Cuda(HostAlloc, HostAddress, WaitValue),
+    Hip(HostAlloc, WaitMasked),
 }
 
 /// Destination and source, each an address with the context of CUDA or the device of HIP that it is
@@ -88,27 +91,12 @@ enum CopyPeer {
     Hip(unsafe extern "system" fn(u64, c_int, u64, c_int, usize) -> Status),
 }
 
-type LaunchTimed = unsafe extern "system" fn(
-    *mut c_void,
-    c_uint,
-    c_uint,
-    c_uint,
-    c_uint,
-    c_uint,
-    c_uint,
-    usize,
-    *mut c_void,
-    *mut *mut c_void,
-    *mut *mut c_void,
-    *mut c_void,
-    *mut c_void,
-    c_uint,
-) -> Status;
 type HostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> Status;
 type HostAddress = unsafe extern "system" fn(*mut u64, *mut c_void, c_uint) -> Status;
 type WaitValue = unsafe extern "system" fn(*mut c_void, u64, c_uint, c_uint) -> Status;
+type WaitMasked = unsafe extern "system" fn(*mut c_void, u64, c_uint, c_uint, c_uint) -> Status;
 
-/// Launches that CUDA holds back while they are timed. The start of a kernel is noted when the GPU
+/// Launches that the GPU holds back while they are timed. The start of a kernel is noted when the GPU
 /// gets there, so one without other work would count the time until the program launches the kernel.
 /// Held back, they run one right after another.
 #[derive(Default)]
@@ -120,17 +108,34 @@ struct Hold {
     ticket: u32,
 }
 
-/// Launches held back at most. The driver keeps about a thousand commands, and stops the program
-/// when there are more.
+/// Launches held back at most, of all threads. The driver keeps about a thousand commands, and stops
+/// the program when there are more.
 const HELD: u32 = 64;
 
 /// Empty kernels in a row, to know what one takes.
 const EMPTY: u32 = 9;
+/// Times that this is measured, about half a millisecond each.
+const ROUNDS: usize = 8;
 
-thread_local! {
-    /// The events for the next launch of this thread on HIP.
-    static EVENTS: std::cell::Cell<Option<Stamp>> = const { std::cell::Cell::new(None) };
+/// What HIP times kernels with: the GPU writes the count of its own clock before and after each one.
+/// The events of HIP do not serve. It translates their times to the clock of the host again in every
+/// query, and `hipEventElapsedTime` gives another answer each time for the same two events, up to
+/// milliseconds away: see `scripts/hip_event_clock.c`.
+struct Marks {
+    /// The kernel that writes the count to an address.
+    function: usize,
+    /// Counts per second.
+    rate: f64,
+    /// Memory for [`MARKS`] counts each, while somebody is timing, and the places not in use.
+    chunks: Vec<u64>,
+    idle: Vec<u64>,
 }
+
+const MARKS: usize = 4096;
+const MARK: &str = "extern \"C\" __global__ void mark(unsigned long long* o) { *o = wall_clock64(); }";
+/// `hipDeviceAttributeCanUseStreamWaitValue` and `hipDeviceAttributeWallClockRate`, in kHz.
+const CAN_WAIT: c_int = 10013;
+const CLOCK_RATE: c_int = 10017;
 
 /// Makes the device current on the calling thread, which both APIs track per thread.
 enum Current {
@@ -158,12 +163,16 @@ struct Gpu {
     /// HIP's compiler, kept for those kernels, and what it compiles for: the card and the version
     /// of the runtime.
     rtc: Option<(Rtc, String)>,
-    /// Seconds that two events add to the kernel between them, about 2 us of an RTX 5060 Ti: the
-    /// time of an empty kernel between events, less that of one in a row of them.
-    empty: Mutex<f64>,
+    /// Seconds from event to event with an empty kernel in between, and with [`EMPTY`] of them: the
+    /// shortest since the device was opened. See [`Gpu::time_empty`].
+    empty: Mutex<Option<[f64; 2]>>,
     hold: Mutex<Hold>,
-    /// Launches held back now.
+    /// Launches since the GPU was told to hold back, counting that as one. 0 while it does not.
     held: AtomicU32,
+    /// Threads inside a call that may wait for the GPU, during which nothing is held back.
+    waiting: AtomicU32,
+    /// HIP only, from the first profile on.
+    marks: Mutex<Option<Marks>>,
     /// CUDA compute capability as `major * 10 + minor`, 0 on HIP.
     capability: c_int,
     /// cuBLAS or rocBLAS, looked for once.
@@ -238,18 +247,19 @@ fn functions(lib: &'static Library, cuda: bool) -> Result<Functions> {
             false => symbol(lib, "hipMemcpyPeer").ok().map(CopyPeer::Hip),
         },
         new_stream: symbol(lib, if cuda { "cuStreamCreate" } else { "hipStreamCreateWithFlags" }).ok(),
-        launch_timed: if cuda { None } else { symbol(lib, "hipExtModuleLaunchKernel").ok() },
-        hold: if cuda {
-            let all = || {
-                Ok::<_, Error>((
+        hold: {
+            let all = || match cuda {
+                true => Ok::<_, Error>(HoldBack::Cuda(
                     symbol(lib, "cuMemHostAlloc")?,
                     symbol(lib, "cuMemHostGetDevicePointer_v2")?,
                     symbol(lib, "cuStreamWaitValue32_v2")?,
-                ))
+                )),
+                false => Ok(HoldBack::Hip(
+                    symbol(lib, "hipExtMallocWithFlags")?,
+                    symbol(lib, "hipStreamWaitValue32")?,
+                )),
             };
             all().ok()
-        } else {
-            None
         },
     })
 }
@@ -465,7 +475,7 @@ impl Current {
 
 impl Gpu {
     fn open(
-        f: Functions,
+        mut f: Functions,
         api: &'static str,
         (name, index): (String, usize),
         current: Current,
@@ -484,6 +494,13 @@ impl Gpu {
             unsafe {
                 (f.attribute)(&mut major, CAPABILITY_MAJOR, index as c_int);
                 (f.attribute)(&mut minor, CAPABILITY_MAJOR + 1, index as c_int);
+            }
+        }
+        if api == "HIP" {
+            let mut can = 0;
+            // SAFETY: a valid out pointer. An older HIP does not know the question.
+            if unsafe { (f.attribute)(&mut can, CAN_WAIT, index as c_int) } != 0 || can != 1 {
+                f.hold = None;
             }
         }
         let mut kernels = Vec::new();
@@ -508,6 +525,8 @@ impl Gpu {
             empty: Default::default(),
             hold: Default::default(),
             held: AtomicU32::new(0),
+            waiting: AtomicU32::new(0),
+            marks: Default::default(),
             capability: major * 10 + minor,
             blas: OnceLock::new(),
             solver: OnceLock::new(),
@@ -518,7 +537,7 @@ impl Gpu {
 
     /// Loads one function from a module: PTX (NUL-terminated) or a HIP code object.
     fn load_function(&self, code: &[u8], name: &str) -> Result<*mut c_void> {
-        self.let_go();
+        let _free = self.unheld();
         self.current.make()?;
         self.function(self.f.module(code)?, name)
     }
@@ -553,7 +572,7 @@ impl Driver for Gpu {
                 let module = match modules.get(&key) {
                     Some(&m) => m as *mut c_void,
                     None => {
-                        self.let_go();
+                        let _free = self.unheld();
                         self.current.make()?;
                         let m = self.f.module(&[ptx.as_bytes(), &[0]].concat())?;
                         modules.insert(key, m as usize);
@@ -598,7 +617,7 @@ impl Driver for Gpu {
         if self.api != "CUDA" || self.current.make().is_err() {
             return None;
         }
-        self.let_go();
+        let _free = self.unheld();
         self.solver.get_or_init(solver::Solver::open).as_ref()
     }
     fn instruction(&self) -> Option<Instruction> {
@@ -615,19 +634,20 @@ impl Driver for Gpu {
             }
             Some(Box::new(rocblas::Blas::open().ok()?))
         };
-        // Opening a library waits for the GPU, which never ends while launches are held back.
-        if self.blas.get().is_none() {
-            self.let_go();
+        if let Some(known) = self.blas.get() {
+            return known.as_deref();
         }
+        let _free = self.unheld();
         self.blas.get_or_init(open).as_deref()
     }
     fn dnn(&self) -> Option<&cudnn::Dnn> {
         if self.api != "CUDA" || self.current.make().is_err() {
             return None;
         }
-        if self.dnn.get().is_none() {
-            self.let_go();
+        if let Some(known) = self.dnn.get() {
+            return known.as_ref();
         }
+        let _free = self.unheld();
         self.dnn.get_or_init(|| cudnn::Dnn::open().ok()).as_ref()
     }
     fn marks(&self) -> bool {
@@ -643,7 +663,7 @@ impl Driver for Gpu {
         }
     }
     fn read_parts(&self, mem: u64, parts: &early::Parts, data: &mut [u32]) -> Result<()> {
-        self.let_go();
+        let _free = self.unheld();
         self.current.make()?;
         self.early().expect("it made the marks").read(mem, parts, data)
     }
@@ -660,8 +680,7 @@ impl Driver for Gpu {
             return Ok(false);
         };
         // What the profiler holds back has to run first.
-        from.flush()?;
-        self.let_go();
+        let _free = (from.unheld(), self.unheld());
         let status = match copy {
             // It waits for all the work of both contexts.
             CopyPeer::Cuda(copy) => {
@@ -713,7 +732,7 @@ impl Driver for Gpu {
         (status == 0).then_some((total as u64, Some(free as u64)))
     }
     fn alloc(&self, bytes: usize) -> Result<u64> {
-        self.let_go();
+        let _free = self.unheld();
         self.current.make()?;
         let mut p = 0;
         // SAFETY: valid out pointer.
@@ -721,13 +740,13 @@ impl Driver for Gpu {
         Ok(p)
     }
     fn free(&self, mem: u64) {
-        self.let_go();
+        let _free = self.unheld();
         // Failure means the context is gone, and the memory with it.
         // SAFETY: allocated above and freed once.
         let _ = self.current.make().map(|_| unsafe { (self.f.free)(mem) });
     }
     fn write(&self, mem: u64, data: &[u8]) -> Result<()> {
-        self.let_go();
+        let _free = self.unheld();
         self.current.make()?;
         // SAFETY: the buffer holds at least `data.len()` bytes.
         check("write", unsafe {
@@ -738,7 +757,7 @@ impl Driver for Gpu {
         })
     }
     fn read(&self, mem: u64, data: &mut [u8]) -> Result<()> {
-        self.let_go();
+        let _free = self.unheld();
         self.current.make()?;
         // SAFETY: as above. The copy follows all work on the default stream.
         check("read", unsafe {
@@ -759,18 +778,8 @@ impl Driver for Gpu {
             Some(&k) => k,
             None => lock(&self.custom)[kernel - KERNELS.len()],
         };
-        if let Some(([start, end], launch)) = EVENTS.take().zip(self.f.launch_timed) {
-            let items = groups
-                .checked_mul(GROUP as c_uint)
-                .ok_or_else(|| Error::Device("dispatch too large to time".into()))?;
-            let (start, end) = (start as *mut c_void, end as *mut c_void);
-            // SAFETY: as below, with events that `open_stamp` made.
-            return check("launch", unsafe {
-                launch(function, items, 1, 1, GROUP as c_uint, 1, 1, 0, null, args.as_mut_ptr(), null.cast(), start, end, 0)
-            });
-        }
         // SAFETY: arguments match the kernel; the driver copies them before returning.
-        check("launch", unsafe {
+        let done = check("launch", unsafe {
             (self.f.launch)(
                 function,
                 groups,
@@ -784,67 +793,60 @@ impl Driver for Gpu {
                 args.as_mut_ptr(),
                 null.cast(),
             )
-        })
+        });
+        self.count_held();
+        done
+    }
+    fn unheld(&self) -> Unheld<'_> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        // Always through the lock: a launch that was about to be held back did not see the count.
+        self.release(&lock(&self.hold));
+        Unheld(Some(&self.waiting))
     }
     fn flush(&self) -> Result<()> {
         self.let_go();
         Ok(())
     }
     fn sync(&self) -> Result<()> {
-        self.let_go();
+        let _free = self.unheld();
         self.current.make()?;
         // SAFETY: the device is current.
         check("waiting", unsafe { (self.f.sync)() })
     }
     fn watch(&self, on: bool) -> Result<()> {
-        *lock(&self.empty) = 0.0;
-        // HIP gives the times of the kernel itself.
-        if on && self.f.launch_timed.is_none() {
-            // Of length 0, so every work item leaves at once.
-            let mem = self.alloc(4)?;
-            let launch = |count: u32| {
-                let start = self.open_stamp(true)?;
-                for _ in 0..count {
-                    self.launch(UNARY, &[mem, mem], &[0; 48], 1)?;
-                }
-                self.close_stamp(start)
-            };
-            let counts = (0..HELD).map(|i| if i % 2 == 0 { 1 } else { EMPTY });
-            let stamps = counts.map(launch).collect::<Result<Vec<Stamp>>>();
-            let done = self.sync();
-            self.free(mem);
-            let stamps = stamps.and_then(|s| done.map(|()| s))?;
-            let times: Vec<f64> = self.times(&stamps)?.iter().map(|t| t.1 - t.0).collect();
-            let middle = |odd: usize| {
-                let mut t: Vec<f64> = times.iter().skip(odd).step_by(2).copied().collect();
-                t.sort_by(f64::total_cmp);
-                t[t.len() / 2]
-            };
-            let (one, many) = (middle(0), middle(1));
-            // What each one takes in a row stays in the times: a program without events pays it.
-            *lock(&self.empty) = (one - (many - one) / f64::from(EMPTY - 1)).max(0.0);
+        if self.api == "HIP" {
+            self.watch_marks(on)?;
+        }
+        if on {
+            self.time_empty()?;
         }
         Ok(())
     }
     fn open_stamp(&self, kernel: bool) -> Result<Stamp> {
-        if kernel && self.f.launch_timed.is_some() {
-            let stamp = [self.event(false)?, self.event(false)?];
-            EVENTS.set(Some(stamp));
-            return Ok(stamp);
-        }
+        // Both now, so that nothing but the launch comes between them.
+        let stamp = [self.event()?, self.event()?];
         if kernel { self.hold_back()? } else { self.let_go() }
-        Ok([self.event(true)?, 0])
+        self.record(stamp[0])?;
+        Ok(stamp)
     }
-    fn close_stamp(&self, start: Stamp) -> Result<Stamp> {
-        // A launch that failed did not take them.
-        EVENTS.set(None);
-        if start[1] != 0 {
-            return Ok(start);
-        }
-        Ok([start[0], self.event(true)?])
+    fn close_stamp(&self, stamp: Stamp) -> Result<Stamp> {
+        self.record(stamp[1]).map(|()| stamp)
     }
     fn times(&self, stamps: &[Stamp]) -> Result<Vec<(f64, f64)>> {
+        // What each empty kernel takes in a row stays in the times: a program without events pays it.
+        let empty = lock(&self.empty).map_or(0.0, |[one, many]| one - (many - one) / f64::from(EMPTY - 1));
+        let clean = |(start, end): (f64, f64)| (start, start + (end - start - empty.max(0.0)).max(0.0));
+        Ok(self.raw_times(stamps)?.into_iter().map(clean).collect())
+    }
+}
+
+impl Gpu {
+    /// The times with what the events add.
+    fn raw_times(&self, stamps: &[Stamp]) -> Result<Vec<(f64, f64)>> {
         self.current.make()?;
+        if self.api == "HIP" {
+            return self.read_marks(stamps);
+        }
         let between = |a: usize, b: usize| {
             let mut ms = 0.0;
             // SAFETY: events that have been recorded and waited for.
@@ -853,17 +855,15 @@ impl Driver for Gpu {
             })?;
             Ok::<_, Error>(f64::from(ms) / 1e3)
         };
-        let empty = *lock(&self.empty);
         let mut now = 0.0;
         let mut last = None;
         // From each event to the next, since the times come in `f32`.
         let times = stamps.iter().map(|&[start, end]| {
             now += last.map_or(Ok(0.0), |l| between(l, start))?;
             let from = now;
-            let kernel = between(start, end)?;
-            now += kernel;
+            now += between(start, end)?;
             last = Some(end);
-            Ok((from, from + (kernel - empty).max(0.0)))
+            Ok((from, now))
         });
         let times = times.collect();
         for &e in stamps.as_flattened() {
@@ -875,70 +875,206 @@ impl Driver for Gpu {
 }
 
 impl Gpu {
+    /// Measures what events add to the time of a kernel, about 2.6 us of an RTX 5060 Ti. Other threads
+    /// and programs that use the GPU make samples longer, up to ten times. Taking too much away would
+    /// leave the shortest kernels without any time, so it keeps the round that they disturbed least, for
+    /// as long as the device is open. In each round the one in the middle: the lowest are half as long.
+    fn time_empty(&self) -> Result<()> {
+        // Of length 0, so every work item leaves at once.
+        let mem = self.alloc(4)?;
+        let launch = |count: u32| {
+            let start = self.open_stamp(true)?;
+            for _ in 0..count {
+                self.launch(UNARY, &[mem, mem], &[0; 48], 1)?;
+            }
+            self.close_stamp(start)
+        };
+        let known = *lock(&self.empty);
+        let mut least = known.unwrap_or([f64::INFINITY; 2]);
+        let mut measure = || -> Result<()> {
+            for _ in 0..ROUNDS {
+                let counts = (0..HELD).map(|i| if i % 2 == 0 { 1 } else { EMPTY });
+                let stamps = counts.map(launch).collect::<Result<Vec<Stamp>>>();
+                self.sync()?;
+                let times: Vec<f64> = self.raw_times(&stamps?)?.iter().map(|t| t.1 - t.0).collect();
+                for (odd, least) in least.iter_mut().enumerate() {
+                    let mut t: Vec<f64> = times.iter().skip(odd).step_by(2).copied().collect();
+                    t.sort_by(f64::total_cmp);
+                    *least = least.min(t[t.len() / 2]);
+                }
+            }
+            Ok(())
+        };
+        let done = measure();
+        self.free(mem);
+        done?;
+        *lock(&self.empty) = Some(least);
+        Ok(())
+    }
+
     fn early(&self) -> Option<&early::Early> {
         let open = || cuda_library().ok().and_then(early::Early::open);
         self.early.get_or_init(|| if self.api == "CUDA" { open() } else { None }).as_ref()
     }
 
-    /// Makes the GPU wait with what is launched from now on, until [`Gpu::let_go`] or the next
-    /// time that there are enough. Whatever waits for the GPU has to let go first.
+    /// Makes the GPU wait with what is launched from now on, until [`Gpu::let_go`] or until there is
+    /// enough. Not while a thread waits for the GPU, which would wait for what is held back too, maybe
+    /// with a lock of the driver that this one needs to go on. Then a kernel launched to an idle GPU
+    /// counts the few microseconds of its launch.
+    ///
+    /// So whatever may wait for the GPU has to do it with [`Driver::unheld`].
     fn hold_back(&self) -> Result<()> {
-        let Some((alloc, address, wait)) = self.f.hold else { return Ok(()) };
-        if self.held.load(Ordering::Acquire) >= HELD {
-            self.let_go();
-        }
+        let Some(with) = self.f.hold else { return Ok(()) };
         let mut hold = lock(&self.hold);
-        if self.held.fetch_add(1, Ordering::AcqRel) > 0 {
+        if self.waiting.load(Ordering::SeqCst) > 0 || self.held.load(Ordering::Acquire) > 0 {
             return Ok(());
         }
         self.current.make()?;
-        let mut start = || -> Result<()> {
-            // SAFETY: valid out pointers; the word lives as long as the device.
-            unsafe {
-                if hold.word == 0 {
-                    let mut word = std::ptr::null_mut();
-                    // CU_MEMHOSTALLOC_DEVICEMAP
-                    check("memory of the host", alloc(&mut word, 4, 2))?;
-                    word.cast::<u32>().write_volatile(0);
-                    check("address of the host", address(&mut hold.address, word, 0))?;
-                    hold.word = word as usize;
+        // SAFETY: valid out pointers; the word lives as long as the device.
+        unsafe {
+            if hold.word == 0 {
+                let (mut word, mut address) = (std::ptr::null_mut(), 0);
+                match with {
+                    HoldBack::Cuda(alloc, find, _) => {
+                        // CU_MEMHOSTALLOC_DEVICEMAP
+                        check("memory of the host", alloc(&mut word, 4, 2))?;
+                        check("address of the host", find(&mut address, word, 0))?;
+                    }
+                    HoldBack::Hip(alloc, _) => {
+                        // hipMallocSignalMemory, which has to be 8 bytes.
+                        check("memory of the host", alloc(&mut word, 8, 2))?;
+                        address = word as u64;
+                    }
                 }
-                hold.ticket = hold.ticket.wrapping_add(1);
-                // CU_STREAM_WAIT_VALUE_GEQ, on the default stream.
-                check("holding launches", wait(std::ptr::null_mut(), hold.address, hold.ticket, 0))
+                word.cast::<u32>().write_volatile(0);
+                (hold.word, hold.address) = (word as usize, address);
             }
-        };
-        let result = start();
-        if result.is_err() {
-            self.held.store(0, Ordering::Release);
+            hold.ticket = hold.ticket.wrapping_add(1);
+            // On the default stream, until the word is not less than the ticket.
+            let (stream, address, ticket) = (std::ptr::null_mut(), hold.address, hold.ticket);
+            check(
+                "holding launches",
+                match with {
+                    HoldBack::Cuda(.., wait) => wait(stream, address, ticket, 0),
+                    HoldBack::Hip(_, wait) => wait(stream, address, ticket, 0, u32::MAX),
+                },
+            )?;
         }
-        result
+        self.held.store(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Counts a launch of any thread, and lets go when there are enough.
+    fn count_held(&self) {
+        let more = |n: u32| (n > 0).then_some(n + 1);
+        let before = self.held.try_update(Ordering::AcqRel, Ordering::Relaxed, more);
+        if before.is_ok_and(|n| n >= HELD) {
+            self.let_go();
+        }
     }
 
     /// Lets the GPU run what [`Gpu::hold_back`] kept.
     fn let_go(&self) {
-        if self.held.load(Ordering::Acquire) == 0 {
-            return;
+        if self.held.load(Ordering::Acquire) > 0 {
+            self.release(&lock(&self.hold));
         }
-        let hold = lock(&self.hold);
-        if self.held.swap(0, Ordering::AcqRel) > 0 && hold.word != 0 {
+    }
+
+    fn release(&self, hold: &Hold) {
+        if self.held.swap(0, Ordering::AcqRel) > 0 {
             // SAFETY: a word allocated by `hold_back`, which the GPU only reads.
             unsafe { (hold.word as *mut u32).write_volatile(hold.ticket) };
         }
     }
 
-    /// An event, which with `record` the GPU reaches after what has been launched.
-    fn event(&self, record: bool) -> Result<usize> {
+    /// An event of CUDA, or a place for a mark on HIP.
+    fn event(&self) -> Result<usize> {
+        if self.api == "HIP" {
+            let mut marks = lock(&self.marks);
+            let marks = marks.as_mut().expect("a profile that has started");
+            if marks.idle.is_empty() {
+                let chunk = self.alloc(8 * MARKS)?;
+                marks.chunks.push(chunk);
+                marks.idle.extend((0..MARKS as u64).map(|i| chunk + 8 * i));
+            }
+            return Ok(marks.idle.pop().expect("just added") as usize);
+        }
         self.current.make()?;
         let mut e = std::ptr::null_mut();
-        // SAFETY: a valid out pointer, and the default stream, where every launch goes.
-        unsafe {
-            check("making an event", (self.f.event)(&mut e, 0))?;
-            if record {
-                check("recording an event", (self.f.record)(e, std::ptr::null_mut()))?;
-            }
-        }
+        // SAFETY: a valid out pointer.
+        check("making an event", unsafe { (self.f.event)(&mut e, 0) })?;
         Ok(e as usize)
+    }
+
+    /// Makes the GPU note the time in `event` once it has done what has been launched.
+    fn record(&self, event: usize) -> Result<()> {
+        self.current.make()?;
+        let null = std::ptr::null_mut();
+        if self.api != "HIP" {
+            // SAFETY: a live event, and the default stream, where every launch goes.
+            return check("recording an event", unsafe { (self.f.record)(event as *mut c_void, null) });
+        }
+        let mark = lock(&self.marks).as_ref().expect("a profile that has started").function;
+        let mut args = [std::ptr::from_ref(&event) as *mut c_void];
+        // SAFETY: one item, which writes 8 bytes to a place in a chunk.
+        check("noting the time", unsafe {
+            (self.f.launch)(mark as *mut c_void, 1, 1, 1, 1, 1, 1, 0, null, args.as_mut_ptr(), null.cast())
+        })
+    }
+
+    /// Gets ready for marks, or frees their memory.
+    fn watch_marks(&self, on: bool) -> Result<()> {
+        let mut marks = lock(&self.marks);
+        if !on {
+            if let Some(m) = marks.as_mut() {
+                m.idle.clear();
+                m.chunks.drain(..).for_each(|c| self.free(c));
+            }
+            return Ok(());
+        }
+        if marks.is_none() {
+            let Current::Hip { device, .. } = self.current else { unreachable!("only HIP has marks") };
+            let mut rate = 0;
+            // SAFETY: a valid out pointer.
+            let known = unsafe { (self.f.attribute)(&mut rate, CLOCK_RATE, device) } == 0;
+            if !known || rate <= 0 {
+                return Err(Error::Device("this version of ROCm does not tell the rate of the GPU's clock".into()));
+            }
+            let (rtc, target) = self.rtc.as_ref().expect("HIP keeps its compiler");
+            let compile = || rtc.compile_source(MARK, &[HIP_BOUND]);
+            let function = compiled("hip", target, MARK, compile, |code| self.load_function(code, "mark"))?;
+            *marks = Some(Marks {
+                function: function as usize,
+                rate: f64::from(rate) * 1e3,
+                chunks: Vec::new(),
+                idle: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The times of finished marks, in seconds from the first one.
+    fn read_marks(&self, stamps: &[Stamp]) -> Result<Vec<(f64, f64)>> {
+        let mut marks = lock(&self.marks);
+        let marks = marks.as_mut().expect("a profile that has started");
+        let mut counts = Vec::new();
+        for &c in &marks.chunks {
+            let mut all = vec![0u64; MARKS];
+            self.read(c, bytemuck::cast_slice_mut(&mut all))?;
+            counts.push(all);
+        }
+        let count = |at: usize| {
+            let at = at as u64;
+            let inside = |&c: &u64| (c..c + 8 * MARKS as u64).contains(&at);
+            let chunk = marks.chunks.iter().position(inside).expect("a place in a chunk");
+            counts[chunk][(at - marks.chunks[chunk]) as usize / 8]
+        };
+        let first = stamps.first().map_or(0, |s| count(s[0]));
+        // Two threads may have launched theirs in another order.
+        let seconds = |at: usize| count(at).wrapping_sub(first) as i64 as f64 / marks.rate;
+        let times = stamps.iter().map(|&[start, end]| (seconds(start), seconds(end))).collect();
+        marks.idle.extend(stamps.as_flattened().iter().map(|&s| s as u64));
+        Ok(times)
     }
 }
 

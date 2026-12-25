@@ -117,7 +117,6 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Trabajo en la CPU por cuenta de una GPU** (SVD, CTC, lectura de índices): sale como tiempo sin kernels, sin decir de qué capa.
    - **Varias GPU:** `Profile` mira un dispositivo y un hilo; `DataParallel` hay que perfilarlo réplica a réplica, y de un `Device::sharded` solo se sabe cuánto intercambia (`Device::exchanged`), no cuánto tarda (tarjeta `t_c3bc3d7f`).
    - **Vulkan se vuelve hasta 3 veces más lento** mientras se perfila, porque cada kernel va en su propio pase.
-   - **Caché de kernels de Vulkan:** es un archivo por tarjeta, que solo crece. Dos programas que escriben a la vez pueden perder kernels, que se vuelven a compilar.
    - **Telemetría** de Intel, y de AMD en Windows.
    - **Sin ejecutar:** `apple-amx`, y los errores de memoria en Metal, DX12 y navegadores.
 

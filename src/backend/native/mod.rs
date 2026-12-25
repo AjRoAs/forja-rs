@@ -37,7 +37,7 @@ pub(crate) use cuda_hip::{cuda_devices, hip_devices};
 pub use opencl::opencl;
 pub(crate) use opencl::opencl_devices;
 pub(crate) use ccl::{Comm, Exchange, exchange_all};
-pub use timing::Stamp;
+pub use timing::{Stamp, Unheld};
 pub use units::Instruction;
 
 use super::*;
@@ -310,6 +310,11 @@ pub trait Driver: Send + Sync {
     /// Starts what is waiting in a queue of the program.
     fn flush(&self) -> Result<()> {
         Ok(())
+    }
+    /// Keeps a profile from holding back launches until the result is dropped. Whatever may wait for
+    /// the GPU does it with this, or it waits for ever for a launch that another thread holds back.
+    fn unheld(&self) -> Unheld<'_> {
+        Unheld(None)
     }
     /// Called with `true` before the first stamp and with `false` after the last one.
     fn watch(&self, _on: bool) -> Result<()> {

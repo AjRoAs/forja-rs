@@ -4,9 +4,22 @@ use super::*;
 use crate::failure::lock;
 use crate::profile::{Clock, Mark, Span, address, mark};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Handles of the driver for the start and the end of a launch.
 pub type Stamp = [usize; 2];
+
+/// See [`Driver::unheld`]: one less of those that wait, when dropped.
+#[must_use = "launches may be held back again when this is dropped"]
+pub struct Unheld<'a>(pub(super) Option<&'a AtomicU32>);
+
+impl Drop for Unheld<'_> {
+    fn drop(&mut self) {
+        if let Some(waiting) = self.0 {
+            waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 
 /// Launches timed before their times are read, which waits for the GPU. Each holds two events.
 const PENDING: usize = 1 << 15;
@@ -26,6 +39,8 @@ impl Native {
         name: impl FnOnce() -> Cow<'static, str>,
         launch: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        // A copy or a library may wait for the GPU.
+        let _free = (!kernel).then(|| self.0.driver.unheld());
         let Some(mark) = mark(address(self)) else {
             return launch();
         };
