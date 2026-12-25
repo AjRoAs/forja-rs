@@ -229,18 +229,18 @@ pub(crate) fn groups(k: &Kernel, values: &[u32]) -> Option<usize> {
 }
 
 /// Whether `a` is `b` or a copy of it, like the one that a server launches for a client.
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", feature = "gpu"))]
 fn same(a: &Kernel, b: &Kernel) -> bool {
     std::ptr::eq(a, b) || (a.name == b.name && a.c.is_some() && a.c == b.c)
 }
 /// Whether `k` is [`attend_tiles`], which is launched with a group for each tile.
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", feature = "gpu"))]
 pub(crate) fn is_attend_tiles(k: &Kernel) -> bool {
     same(k, attend_tiles())
 }
 
 /// Queries that a group of [`attend_tiles`] takes.
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", feature = "gpu"))]
 pub(crate) const TILE: usize = 64;
 
 /// The parameters of [`attend_masked`] and [`attend_tiles`] for keys and values in `F32`, or `None` for

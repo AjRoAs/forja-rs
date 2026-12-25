@@ -28,9 +28,12 @@ mod aggregate;
 mod conv;
 mod layers;
 mod recurrent;
+mod recurrent_tiles;
+mod recurrent_whole;
 mod product;
 mod resample;
 mod softmax;
+mod tiles;
 mod units;
 #[cfg(not(target_arch = "wasm32"))]
 mod upload;
@@ -295,6 +298,8 @@ pub struct Gpu {
     integrated: bool,
     /// The adapter computes on the CPU.
     software: bool,
+    /// Whether groups have as many registers as the cards of NVIDIA.
+    roomy: bool,
     /// See [`order::takes_turns`] and [`order::fits`].
     turns: bool,
     orders: bool,
@@ -756,6 +761,7 @@ impl Gpu {
             name,
             integrated: info.device_type == wgpu::DeviceType::IntegratedGpu,
             software: info.device_type == wgpu::DeviceType::Cpu,
+            roomy: info.vendor == 0x10de && info.backend == wgpu::Backend::Vulkan,
             turns: order::takes_turns(info),
             orders: order::fits(&limits),
             factors: factor::fits(info, &device),
@@ -913,7 +919,8 @@ impl Gpu {
 
     fn pipeline(&self, key: &str, source: String) -> wgpu::ComputePipeline {
         let fourier = key.strip_prefix("shader_").is_some_and(|k| k.starts_with(super::fft::wgsl::LOCAL));
-        let own = key.starts_with(product::PRODUCT) || key.starts_with(implicit::IMPLICIT) || fourier;
+        let trusted = [product::PRODUCT, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES];
+        let own = trusted.iter().any(|&start| key.starts_with(start)) || fourier;
         let factor = key.starts_with(factor::FACTOR);
         let zeroed = !factor && !key.starts_with(order::ORDER) && !own;
         let kept = self.compiled.as_ref().map(|[card, driver, version]| {
@@ -2884,7 +2891,7 @@ for (var t = 0u; t < time; t++) {
             return None;
         }
         if tq >= MANY_QUERIES || !d.is_multiple_of(4) || d / 4 > GROUP {
-            return Some(self.attention_products(q, k, v, a));
+            return Some(self.attention_many(q, k, v, a));
         }
         let rows = "let heads = p[4]; let kv = p[5]; let tq = p[6];
     let head = line / tq;
@@ -2974,6 +2981,11 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
         self.recurrent_slopes(kept, w, grad, r)
     }
     fn lstm(&self, z: &Buf, w: &Buf, state: [&Buf; 2], s: Sequence) -> Option<Buf> {
+        let Sequence { batch, time, hidden, dirs, reverse } = s;
+        if self.fits_whole(Recurrence { cell: Cell::Lstm, batch, time, hidden, reverse, dirs, keep: false }) {
+            // `Backend::recurrent` takes one dispatch.
+            return None;
+        }
         self.lstm_sequence(z, w, state, s)
     }
 
@@ -3039,6 +3051,9 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     }
 
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
+        if super::sequences::is_attend_tiles(k) {
+            return self.attention_tiles(inputs, params, out_words);
+        }
         let w = k.wgsl.as_ref()?;
         // llvmpipe rounds `fma` twice, which changes the numbers of a seed. The host has the same
         // processor and draws them faster.

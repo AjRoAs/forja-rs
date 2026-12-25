@@ -201,16 +201,24 @@ impl Gpu {
         let (n, gates) = (r.hidden, r.cell.gates());
         let limits = self.device.limits();
         let most = limits.max_compute_invocations_per_workgroup.min(limits.max_compute_workgroup_size_x);
-        let (units, inputs) = if turned { (SLOTS, gates * n) } else { (SLOTS / gates.next_power_of_two(), n) };
-        let (parts, wide) = (n.div_ceil(units), inputs.next_multiple_of(DEEP));
+        let tiled = self.steps_in_tiles(r);
+        let (mut units, inputs) = if turned { (SLOTS, gates * n) } else { (SLOTS / gates.next_power_of_two(), n) };
+        let mut whole = DEEP;
+        if tiled {
+            [units, whole] = Gpu::tile_sizes(r, turned);
+        }
+        let (parts, wide) = (n.div_ceil(units), inputs.next_multiple_of(whole));
         let groups = r.dirs * r.batch.div_ceil(BATCH) * parts;
         if r.sequences() * n * r.time == 0 || groups > MAX_GROUPS || (most as usize) < ITEMS {
             return None;
         }
-        let len = r.dirs * parts * wide * SLOTS;
-        let size = grid(len);
-        let source = || {
-            let body = "let n = p[3]; let units = p[5]; let slot = i % 64u; let j = i / 64u % p[4]; let part = i / 64u / p[4];
+        let w = if tiled && turned {
+            self.turned_weights(w, r, [wide, parts])
+        } else {
+            let len = r.dirs * parts * wide * SLOTS;
+            let size = grid(len);
+            let source = || {
+                let body = "let n = p[3]; let units = p[5]; let slot = i % 64u; let j = i / 64u % p[4]; let part = i / 64u / p[4];
 o[i] = 0.0;
 if (p[7] == 1u) {
     let unit = part % p[6] * units + slot; let rows = p[2] * n;
@@ -219,10 +227,11 @@ if (p[7] == 1u) {
 }
 let unit = part % p[6] * units + slot % units; let gate = slot / units;
 if (gate < p[2] && unit < n && j < n) { o[i] = a[((part / p[6] * p[2] + gate) * n + unit) * n + j]; }";
-            elementwise("f32", &[("a", "f32")], body)
+                elementwise("f32", &[("a", "f32")], body)
+            };
+            let p = [size[0] as usize * GROUP, len, gates, n, wide, units, parts, turned as usize];
+            self.run("recurrent_weights", source, &[raw(w)], p.map(|v| v as u32).to_vec(), len, size)
         };
-        let p = [size[0] as usize * GROUP, len, gates, n, wide, units, parts, turned as usize];
-        let w = self.run("recurrent_weights", source, &[raw(w)], p.map(|v| v as u32).to_vec(), len, size);
         let step = [
             r.sequences(),
             r.time,
@@ -241,6 +250,9 @@ if (gate < p[2] && unit < n && j < n) { o[i] = a[((part / p[6] * p[2] + gate) * 
     }
 
     pub(super) fn recurrent_layer(&self, z: &Buf, w: &Buf, bias: &Buf, [h, c]: [&Buf; 2], r: Recurrence) -> Option<Buf> {
+        if self.fits_whole(r) {
+            return Some(self.whole_layer(z, w, bias, [h, c], r));
+        }
         let (w, mut p, groups) = self.recurrent_plan(w, r, false)?;
         let size = r.sequences() * r.hidden;
         let mut out: Buf = Arc::new(self.alloc(r.words()));
@@ -251,18 +263,31 @@ if (gate < p[2] && unit < n && j < n) { o[i] = a[((part / p[6] * p[2] + gate) * 
         for step in 0..r.time {
             p[4] = step;
             let p = p.map(|v| v as u32).to_vec();
-            self.run_into("recurrent_step", step_source, raw(&out), &[raw(z), raw(&w), raw(bias)], p, [groups, 1, 1]);
+            let inputs = [raw(z), raw(&w), raw(bias)];
+            if self.steps_in_tiles(r) {
+                self.tile_step(r, false, &out, &inputs, p, groups);
+            } else {
+                self.run_into("recurrent_step", step_source, raw(&out), &inputs, p, [groups, 1, 1]);
+            }
         }
         Some(out)
     }
 
     pub(super) fn recurrent_slopes(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
+        if self.fits_whole(r) {
+            return Some(self.whole_slopes(kept, w, grad, r));
+        }
         let (w, mut p, groups) = self.recurrent_plan(w, r, true)?;
         let out: Buf = Arc::new(self.alloc(r.grad_words()));
         for step in (0..=r.time).rev() {
             p[4] = step;
             let p = p.map(|v| v as u32).to_vec();
-            self.run_into("recurrent_back", back_source, raw(&out), &[raw(kept), raw(&w), raw(grad)], p, [groups, 1, 1]);
+            let inputs = [raw(kept), raw(&w), raw(grad)];
+            if self.steps_in_tiles(r) {
+                self.tile_step(r, true, &out, &inputs, p, groups);
+            } else {
+                self.run_into("recurrent_back", back_source, raw(&out), &inputs, p, [groups, 1, 1]);
+            }
         }
         Some(out)
     }
