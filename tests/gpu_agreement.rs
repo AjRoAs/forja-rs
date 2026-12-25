@@ -121,6 +121,40 @@ fn winograd_convolutions_agree_with_the_cpu() {
 /// Which kernels run, since the slow ways give the same values: large 3x3 convolutions and both of
 /// their gradients by Winograd, and nothing that copies the windows. With many channels and few
 /// pixels, the direct product of a discrete GPU is cut, which takes a sum.
+/// Sequences, transforms and attention in as few launches as there can be: with a launch for each step or pass, or with the
+/// scores in memory, they took from 1.6 to 6 times as long.
+#[test]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn sequences_take_few_launches_on_nvidia() {
+    let own = |d: &Device| ["cuda:", "opencl:", "gpu:"].iter().any(|k| d.id().starts_with(k)) && d.name().contains("NVIDIA");
+    for dev in devices().into_iter().filter(own) {
+        let rng = &mut Rng::new(27);
+        // How many times each kernel whose name has `part` ran.
+        let launches = |part: &str, run: &dyn Fn() -> Tensor| -> usize {
+            let (_, report) = forja::profile::Profile::new(&dev).run(|| run().to_vec()).unwrap();
+            report.kernels.iter().filter(|k| k.kernel.contains(part)).map(|k| k.launches as usize).sum()
+        };
+        let x = Tensor::randn(&[4, 32, 24], rng, &dev).requires_grad();
+        let small = forja::nn::Gru::new(24, 64, 1, false, rng, &dev);
+        let grad = || small.run(&x, None).0.sum().backward().get(&x).unwrap().clone();
+        assert_eq!(launches("whole_", &grad), 2, "{dev:?}: a sequence and its gradient");
+        let large = forja::nn::Lstm::new(24, 256, 1, false, rng, &dev);
+        let run = || forja::no_grad(|| large.run(&x).0);
+        assert_eq!(launches("tiles_", &run), 32, "{dev:?}: a launch for each step");
+
+        let long = Tensor::randn(&[1, 1 << 18, 2], rng, &dev);
+        assert_eq!(launches("fft_", &|| long.dft(1, None, false, false)), 2, "{dev:?}: columns and rows");
+        let prime = Tensor::randn(&[4, 1021, 2], rng, &dev);
+        let run = || prime.dft(1, None, false, false);
+        run();
+        assert_eq!(launches("fft_", &run), 1, "{dev:?}: a prime length");
+
+        let q = Tensor::randn(&[1, 2, 96, 32], rng, &dev);
+        let run = || forja::nn::attention(&q, &q, &q, None, true, None);
+        assert_eq!(launches("attend_tiles", &run), 1, "{dev:?}: attention");
+    }
+}
+
 #[test]
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn vulkan_convolutions_take_the_fast_way() {
