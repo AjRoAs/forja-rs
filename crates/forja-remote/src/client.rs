@@ -668,11 +668,16 @@ impl Backend for Remote {
     }
     fn convolution(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
         let call = Call::Convolution { c: *c, pass };
-        match pass {
-            Pass::Forward => self.ask(&[a, b], call),
-            // A device that has the first pass has the gradients too.
-            _ => Some(self.run(&[a, b], call)),
+        // The gradient of the weights always comes after one of the others.
+        if pass == Pass::WeightGrad {
+            return Some(self.run(&[a, b], call));
         }
+        // A transposed convolution begins with the gradient of the image. A device has both or none, so
+        // they share the question.
+        let forward = Call::Convolution { c: *c, pass: Pass::Forward };
+        let key = [encoded(&(self.device as usize)), encoded(&forward)].concat();
+        let bytes = encoded(&call);
+        self.ask_with(&[a, b], &key, &bytes, || call)
     }
     fn resample(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Option<Buf> {
         let axes = axes.map(Clone::clone);
