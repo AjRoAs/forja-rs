@@ -424,6 +424,36 @@ fn edge(j: u32, before: u32, n: u32, mode: u32) -> u32 {
     return u32(select(k, k + m, k < 0));
 }";
 
+const SMALL_LINE: &str = "
+fn small_line(line: u32) -> u32 {
+    var rest = line;
+    var at = param(2u) + rest % param(5u) * param(9u);
+    rest /= param(5u);
+    at += rest % param(4u) * param(8u);
+    return at + rest / param(4u) * param(7u);
+}";
+
+/// Which axis of a view of elements of `bits` bits is contiguous in its source, if [`turn`] can make the
+/// view: squares of whole words, and no more tiles than groups that a result of this size launches.
+/// Sizes and strides of four axes.
+pub(crate) fn turns(bits: usize, first: usize, sizes: &[u32], strides: &[u32]) -> Option<usize> {
+    let per = 32 / bits;
+    let whole = |v: u32| (v as usize).is_multiple_of(per);
+    let row = (0..3).find(|&d| strides[d] == 1 && sizes[d] as usize >= per)?;
+    let lines = (0..4).all(|d| d == row || sizes[d] == 1 || whole(strides[d]));
+    if !(first.is_multiple_of(per) && lines && strides[3] != 0 && whole(sizes[3]) && whole(sizes[row])) {
+        return None;
+    }
+    let len: usize = sizes.iter().map(|&n| n as usize).product();
+    let (n, m) = (sizes[3] as usize, sizes[row] as usize);
+    // WebGPU has groups of 128 and the others of 256.
+    let enough = [128, 256].into_iter().all(|group| {
+        let tiles = n.div_ceil(16 * per) * m.div_ceil(group / 16 * per) * (len / n / m);
+        tiles * group <= len / per
+    });
+    enough.then_some(row)
+}
+
 kernels! {
     /// `start + i * step` in 32 bits, wrapping around. Params: `start`, `step`.
     line = "move_line", cpu::line, "u32", [], "", "o[i] = param(0u) + i * param(1u);";
@@ -484,6 +514,75 @@ kernels! {
             at += k * param(15u + d);
         }
         if (inside) { o[i] = b[at]; } else { o[i] = a[i]; }";
+
+    /// [`walk`] for elements of 8 or 16 bits. Params: the bits, the elements of the result, where the
+    /// first one is, 4 sizes, 4 strides.
+    small = "move_small", cpu::small, "u32", ["u32"], SMALL_LINE, "
+        let bits = param(0u); let per = 32u / bits; let shift = select(2u, 1u, bits == 16u);
+        let mask = (1u << bits) - 1u; let e = per * i; let n = param(6u);
+        var line = e / n; var c = e - line * n; var word = 0u;
+        var at = small_line(line) + c * param(10u);
+        for (var k = 0u; k < per && e + k < param(1u); k++) {
+            word |= ((a[at >> shift] >> ((at & (per - 1u)) * bits)) & mask) << (k * bits);
+            at += param(10u);
+            c++;
+            if (c == n) { c = 0u; line++; at = small_line(line); }
+        }
+        o[i] = word;";
+
+    /// [`small`] for a transposition whose lines are whole words, a square of elements at a time.
+    /// Params: those, and which axis of the result is contiguous in `a`. See [`turns`].
+    turn = "move_turn", cpu::small, "u32", ["u32"], "", "
+        let bits = param(0u); let per = 32u / bits; let shift = select(2u, 1u, bits == 16u);
+        let row = param(11u); let n = param(6u); let m = param(3u + row); let s = param(10u) >> shift;
+        let across = (n + 16u * per - 1u) / (16u * per); let down = (m + 8u * per - 1u) / (8u * per);
+        let tile = i / 128u; let rest = tile / across; var plane = rest / down;
+        let c = (tile % across * 16u + i % 16u) * per; let r = (rest % down * 8u + i % 128u / 16u) * per;
+        if (c >= n || r >= m) { return; }
+        var src = param(2u) + c * param(10u) + r; var dst = c; var step = n; var next = 0u;
+        for (var d = 3u; d > 0u; d--) {
+            let size = param(2u + d);
+            if (d - 1u == row) {
+                dst += r * step;
+                next = step >> shift;
+            } else {
+                let k = plane % size;
+                plane /= size;
+                src += k * param(6u + d);
+                dst += k * step;
+            }
+            step *= size;
+        }
+        if (plane != 0u) { return; }
+        src = src >> shift;
+        dst = dst >> shift;
+        let x = a[src]; let y = a[src + s];
+        if (bits == 16u) {
+            o[dst] = (x & 0xffffu) | (y << 16u);
+            o[dst + next] = (x >> 16u) | (y & 0xffff0000u);
+            return;
+        }
+        let z = a[src + 2u * s]; let w = a[src + 3u * s];
+        let pairs = vec2(0x00ff00ffu);
+        let low = (vec2(x, z) & pairs) | ((vec2(y, w) & pairs) << vec2(8u));
+        let high = ((vec2(x, z) >> vec2(8u)) & pairs) | (vec2(y, w) & vec2(0xff00ff00u));
+        o[dst] = (low.x & 0xffffu) | (low.y << 16u);
+        o[dst + next] = (high.x & 0xffffu) | (high.y << 16u);
+        o[dst + 2u * next] = (low.x >> 16u) | (low.y & 0xffff0000u);
+        o[dst + 3u * next] = (high.x >> 16u) | (high.y & 0xffff0000u);";
+
+    /// [`join`] for elements of 8 or 16 bits. Params: the bits, the elements of the result, `n`, `m`.
+    join_small = "move_join_small", cpu::join_small, "u32", ["u32"; 2], "", "
+        let bits = param(0u); let per = 32u / bits; let shift = select(2u, 1u, bits == 16u);
+        let mask = (1u << bits) - 1u; let n = param(2u); let m = param(3u); var word = 0u;
+        for (var k = 0u; k < per && per * i + k < param(1u); k++) {
+            let e = per * i + k; let row = e / (n + m); let c = e - row * (n + m);
+            var at = row * n + c;
+            var w = 0u;
+            if (c < n) { w = a[at >> shift]; } else { at = row * m + c - n; w = b[at >> shift]; }
+            word |= ((w >> ((at & (per - 1u)) * bits)) & mask) << (k * bits);
+        }
+        o[i] = word;";
 
     /// Rows of `n` words of `a`, each followed by one of `m` of `b`. Params: `n`, `m`.
     join = "move_join", cpu::join, "u32", ["u32"; 2], "", "
@@ -601,6 +700,26 @@ fn listed_fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> Opti
         }
         ("move_paste", &[a, b]) if params.len() == 21 => {
             positive(0..4)? && positive(8..16)? && a >= out && reads(params[20], &params[12..16], &params[16..20], b)
+        }
+        ("move_small" | "move_turn", &[a]) if params.len() == 11 + usize::from(name == "move_turn") => {
+            let (bits, len) = (p(0)?, p(1)?);
+            if !matches!(bits, 8 | 16) || !positive(3..7)? {
+                return Some(false);
+            }
+            let (sizes, strides) = (&params[3..7], &params[7..11]);
+            let turned = || product(sizes) == Some(len) && turns(bits, params[2] as usize, sizes, strides) == p(11);
+            len <= product(sizes)?
+                && out == len.div_ceil(32 / bits)
+                && reads(params[2], sizes, strides, a.checked_mul(32 / bits)?)
+                && (name == "move_small" || turned())
+        }
+        ("move_join_small", &[a, b]) if params.len() == 4 => {
+            let (bits, len, row) = (p(0)?, p(1)?, p(2)?.checked_add(p(3)?)?);
+            if !matches!(bits, 8 | 16) || row == 0 || u32::try_from(row).is_err() || !len.is_multiple_of(row) {
+                return Some(false);
+            }
+            let has = |words: usize, n: usize| words >= (len / row * n).div_ceil(32 / bits);
+            out == len.div_ceil(32 / bits) && has(a, p(2)?) && has(b, p(3)?)
         }
         ("move_join", &[a, b]) if params.len() == 2 => {
             let row = p(0)?.checked_add(p(1)?)?;

@@ -245,7 +245,7 @@ fn at_line(mut r: usize, first: u32, sizes: &[u32], strides: &[u32]) -> u32 {
 }
 
 /// Reads a line from `at` on with a stride that may be negative.
-fn copy_line(dst: &mut [u32], a: &[u32], at: u32, stride: u32) {
+fn copy_line<T: Copy>(dst: &mut [T], a: &[T], at: u32, stride: u32) {
     let (at, n) = (at as usize, dst.len());
     match stride as i32 {
         0 => dst.fill(a[at]),
@@ -331,6 +331,48 @@ pub(super) fn paste(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
                 *v = xs[1][from.wrapping_add((k as u32).wrapping_mul(p[19])) as usize];
             }
         }
+    });
+}
+
+/// [`walk`] for elements of 8 or 16 bits.
+pub(super) fn small(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
+    if p[0] == 16 {
+        small_of::<u16>(xs[0], p, out);
+    } else {
+        small_of::<u8>(xs[0], p, out);
+    }
+}
+
+fn small_of<T: bytemuck::Pod + Send + Sync>(a: &[u32], p: &[u32], out: &mut [u32]) {
+    let (a, first, sizes, strides) = (bytemuck::cast_slice::<u32, T>(a), p[2], &p[3..7], &p[7..11]);
+    let (out, tail) = bytemuck::cast_slice_mut::<u32, T>(out).split_at_mut(p[1] as usize);
+    tail.fill(T::zeroed());
+    if strides.iter().all(|&s| s as i32 >= 0) {
+        let wide = |v: &[u32]| v.iter().map(|&v| v as usize).collect::<Vec<_>>();
+        let (sizes, [st]) = crate::backend::collapse(&wide(sizes), [&wide(strides)]);
+        return crate::backend::cpu::gather_into(&a[first as usize..], &sizes, &st, out);
+    }
+    lines(out, sizes[3] as usize, |r, dst| copy_line(dst, a, at_line(r, first, sizes, strides), strides[3]));
+}
+
+/// [`join`] for elements of 8 or 16 bits.
+pub(super) fn join_small(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
+    if p[0] == 16 {
+        join_of::<u16>(xs, p, out);
+    } else {
+        join_of::<u8>(xs, p, out);
+    }
+}
+
+fn join_of<T: bytemuck::Pod + Send + Sync>(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
+    let (a, b) = (bytemuck::cast_slice::<u32, T>(xs[0]), bytemuck::cast_slice::<u32, T>(xs[1]));
+    let (n, m) = (p[2] as usize, p[3] as usize);
+    let (out, tail) = bytemuck::cast_slice_mut::<u32, T>(out).split_at_mut(p[1] as usize);
+    tail.fill(T::zeroed());
+    lines(out, n + m, |row, dst| {
+        let (x, y) = dst.split_at_mut(n);
+        x.copy_from_slice(&a[row * n..][..n]);
+        y.copy_from_slice(&b[row * m..][..m]);
     });
 }
 

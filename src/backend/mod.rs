@@ -275,8 +275,26 @@ impl View {
                 dense
             })
     }
+    /// The window in words of `per` elements, if it is made of whole ones: a run that starts at a word,
+    /// or lines of whole words that all start at one.
+    pub(crate) fn in_whole_words(&self, per: usize) -> Option<View> {
+        if let Some(run) = self.run_of_words(per) {
+            return Some(run);
+        }
+        let mut axes: Vec<(usize, usize)> =
+            self.sizes.iter().copied().zip(self.strides.iter().copied()).filter(|a| a.0 != 1).collect();
+        let last = axes.pop().filter(|&(n, s)| s == 1 && n.is_multiple_of(per))?;
+        let whole = self.offset.is_multiple_of(per) && axes.iter().all(|a| a.1.is_multiple_of(per));
+        if !whole || self.is_empty() {
+            return None;
+        }
+        let (mut sizes, mut strides): (Vec<usize>, Vec<usize>) = axes.iter().map(|&(n, s)| (n, s / per)).unzip();
+        sizes.push(last.0 / per);
+        strides.push(1);
+        Some(View { offset: self.offset / per, sizes, strides })
+    }
     /// The window in words of `per` elements, if it is a run of elements that starts at a word.
-    pub(crate) fn run_of_words(&self, per: usize) -> Option<View> {
+    fn run_of_words(&self, per: usize) -> Option<View> {
         let run = View { offset: 0, ..self.clone() }.is_whole(self.len());
         (run && !self.is_empty() && self.offset.is_multiple_of(per)).then(|| View {
             offset: self.offset / per,

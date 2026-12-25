@@ -66,12 +66,12 @@ impl Tensor {
         if axes.is_empty() {
             return self.clone();
         }
-        if !self.is_wide() {
-            return self.as_words(|x| x.flip(axes));
-        }
         let along: Vec<usize> = axes.iter().map(|&a| self.axis(a)).collect();
         if let Some(y) = self.direct_flip(&along) {
             return y;
+        }
+        if !self.is_wide() {
+            return self.as_words(|x| x.flip(axes));
         }
         axes.iter().fold(self.clone(), |t, &a| {
             let n = t.shape()[t.axis(a)] as u32;

@@ -36,6 +36,18 @@ fn four(values: impl ExactSizeIterator<Item = i64>, fill: u32) -> Option<[u32; 4
     Some(out)
 }
 
+/// Sizes and strides without the axes of one element, and with those that follow each other as one.
+fn joined(sizes: &[usize], strides: &[i64]) -> Vec<(usize, i64)> {
+    let mut axes: Vec<(usize, i64)> = Vec::new();
+    for (&n, &s) in sizes.iter().zip(strides).filter(|(n, _)| **n != 1) {
+        match axes.last_mut() {
+            Some((size, stride)) if *stride == s * n as i64 => (*size, *stride) = (*size * n, s),
+            _ => axes.push((n, s)),
+        }
+    }
+    axes
+}
+
 /// A mask that the device has gone through: [`Tensor::counted`].
 pub(super) struct Counted {
     /// For each 32 elements, where the first that holds goes and a bit for each.
@@ -56,6 +68,61 @@ impl Tensor {
     /// Whether every element is one 32-bit word that kernels may copy.
     fn is_word(&self) -> bool {
         matches!(self.dtype(), DType::F32 | DType::I32) && u32::try_from(self.len()).is_ok()
+    }
+
+    /// How many elements share a word, if they have 8 or 16 bits and are not in blocks.
+    pub(super) fn per_word(&self) -> Option<usize> {
+        let bits = self.dtype().bits().filter(|bits| matches!(bits, 8 | 16))?;
+        (!self.dtype().is_quantized()).then_some(32 / bits)
+    }
+
+    /// The words that `inner` neighbours take, where kernels for words may move them together.
+    fn units(&self, inner: usize) -> Option<usize> {
+        if self.is_word() {
+            return Some(inner);
+        }
+        let per = self.per_word()?;
+        (inner.is_multiple_of(per) && u32::try_from(self.len()).is_ok()).then_some(inner / per)
+    }
+
+    /// The elements of 8 or 16 bits in a window, without converting them.
+    pub(super) fn small_view(&self, view: &View) -> Option<Buf> {
+        let strides: Vec<i64> = view.strides.iter().map(|&s| s as i64).collect();
+        self.small_walk(view.offset, &view.sizes, &strides)
+    }
+
+    /// [`Tensor::walk`] for elements of 8 or 16 bits.
+    fn small_walk(&self, offset: usize, sizes: &[usize], strides: &[i64]) -> Option<Buf> {
+        let (per, len) = (self.per_word()?, numel(sizes));
+        if len == 0 || u32::try_from(len.max(self.len())).is_err() {
+            return None;
+        }
+        let axes = joined(sizes, strides);
+        let sizes = four(axes.iter().map(|a| a.0 as i64), 1)?;
+        let strides = four(axes.iter().map(|a| a.1), 0)?;
+        let bits = 32 / per;
+        let mut params = vec![bits as u32, len as u32, offset as u32];
+        params.extend(sizes);
+        params.extend(strides);
+        let turned = kernels::turns(bits, offset, &sizes, &strides);
+        let kernel = if turned.is_some() { kernels::turn() } else { kernels::small() };
+        params.extend(turned.map(|row| row as u32));
+        self.device().0.custom(kernel, &[&self.0.buf], &params, len.div_ceil(per))
+    }
+
+    /// `outer` rows of `n` elements of this tensor, each followed by `m` of `rhs`, for elements of 8 or
+    /// 16 bits of one type.
+    pub(super) fn join_small(&self, rhs: &Tensor, outer: usize, n: usize, m: usize) -> Option<Buf> {
+        let (per, len) = (self.per_word()?, outer.checked_mul(n + m)?);
+        if len == 0 || u32::try_from(len).is_err() {
+            return None;
+        }
+        let (backend, inputs) = (&self.device().0, [&self.0.buf, &rhs.0.buf]);
+        if n.is_multiple_of(per) && m.is_multiple_of(per) {
+            return backend.concat(inputs[0], inputs[1], outer, n / per, m / per);
+        }
+        let params = [32 / per, len, n, m].map(|v| v as u32);
+        backend.custom(kernels::join_small(), &inputs, &params, len.div_ceil(per))
     }
 
     /// `start + i * step` in the bits of `dtype`, a 32-bit type, made on the device if it is long.
@@ -85,17 +152,14 @@ impl Tensor {
     /// The elements at `offset + sum(i[d] * strides[d])`, all inside, with strides of either sign.
     /// Without history.
     fn walk(&self, offset: usize, sizes: &[usize], strides: &[i64]) -> Option<Buf> {
+        if self.per_word().is_some() {
+            return self.small_walk(offset, sizes, strides);
+        }
         let len = numel(sizes);
         if !self.is_word() || len == 0 || u32::try_from(len).is_err() {
             return None;
         }
-        let mut axes: Vec<(usize, i64)> = Vec::new();
-        for (&n, &s) in sizes.iter().zip(strides).filter(|(n, _)| **n != 1) {
-            match axes.last_mut() {
-                Some((size, stride)) if *stride == s * n as i64 => (*size, *stride) = (*size * n, s),
-                _ => axes.push((n, s)),
-            }
-        }
+        let axes = joined(sizes, strides);
         let mut params = vec![offset as u32];
         params.extend(four(axes.iter().map(|a| a.0 as i64), 1)?);
         params.extend(four(axes.iter().map(|a| a.1), 0)?);
@@ -215,11 +279,12 @@ impl Tensor {
     /// then take the nearest one.
     pub(super) fn direct_select(&self, d: usize, idx: &Tensor, nearest: bool) -> Option<Tensor> {
         let (outer, n, inner) = self.split_at_axis(d);
-        let len = outer.checked_mul(idx.len())?.checked_mul(inner)?;
-        if !self.is_word() || self.is_empty() || len == 0 || u32::try_from(len).is_err() {
+        let unit = self.units(inner)?;
+        let len = outer.checked_mul(idx.len())?.checked_mul(unit)?;
+        if self.is_empty() || len == 0 || u32::try_from(len).is_err() {
             return None;
         }
-        let params = [n as u32, idx.len() as u32, inner as u32, u32::from(nearest)];
+        let params = [n as u32, idx.len() as u32, unit as u32, u32::from(nearest)];
         let buf = self.device().0.custom(kernels::select(), &[&self.0.buf, &idx.0.buf], &params, len)?;
         let mut shape = self.shape().to_vec();
         shape[d] = idx.len();
@@ -229,8 +294,8 @@ impl Tensor {
             // Row by row, as if there were no axes before.
             let starts = Tensor::sequence(outer, 0, n as u32, g.device()).reshape(&[outer, 1]);
             let rows = (&starts + &idx.reshape(&[1, idx.len()])).reshape(&[outer * idx.len()]);
-            let sum = g.reshape(&[outer * idx.len(), inner]).sum_rows(&rows.into(), outer * n);
-            vec![Some(sum.reshape(x[0].shape()))]
+            let wide = g.to_dtype(g.lane()).reshape(&[outer * idx.len(), inner]);
+            vec![Some(wide.sum_rows(&rows.into(), outer * n).reshape(x[0].shape()).to_dtype(g.dtype()))]
         }))
     }
 

@@ -2874,19 +2874,7 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     }
 
     fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {
-        let len = outer * (na + nb);
-        let size = grid(len);
-        let source = || {
-            elementwise(
-                "u32",
-                &[("a", "u32"), ("b", "u32")],
-                "let row = i / (p[2] + p[3]); let col = i % (p[2] + p[3]);\n\
-                 if (col < p[2]) { o[i] = a[row * p[2] + col]; }\n\
-                 else { o[i] = b[row * p[3] + col - p[2]]; }",
-            )
-        };
-        let params = vec![size[0] * GROUP as u32, len as u32, na as u32, nb as u32];
-        Some(self.run("concat", source, &[raw(a), raw(b)], params, len, size))
+        self.custom(super::movement::join(), &[a, b], &[na as u32, nb as u32], outer * (na + nb))
     }
 
     fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {

@@ -1171,12 +1171,13 @@ impl Tensor {
         grad: impl Fn(&Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
         if !self.is_wide() {
-            if let Some(bits @ (8 | 16)) = self.dtype().bits()
-                && !self.dtype().is_quantized()
-                && let Some(words) = view.run_of_words(32 / bits)
+            if let Some(per) = self.per_word()
+                && let Some(buf) = match view.in_whole_words(per) {
+                    // Two or four elements to a word: whole words need no conversion.
+                    Some(words) => Some(self.device().0.gather(&self.0.buf, &words)),
+                    None => self.small_view(&view),
+                }
             {
-                // Two or four elements to a word: a run of whole words needs no conversion.
-                let buf = self.device().0.gather(&self.0.buf, &words);
                 return Tensor::typed_op(buf, view.sizes, self.dtype(), &[self], move |x, _, g| {
                     vec![Some(grad(&x[0], g).to_dtype(x[0].dtype()))]
                 });
@@ -1246,7 +1247,8 @@ impl Tensor {
             sizes: shape.to_vec(),
             strides: broadcast_strides(self.shape(), shape),
         };
-        self.gather(view, |x, g| g.sum_to(x.shape()))
+        // In words, so that a sum over several axes is rounded once.
+        self.gather(view, |x, g| g.to_dtype(g.lane()).sum_to(x.shape()))
     }
 
     /// A copy of the strided window whose element `i` is the one at `offset + sum(i[d] *
@@ -1273,7 +1275,8 @@ impl Tensor {
             for (&n, &s) in window.sizes.iter().zip(&window.strides) {
                 pos = pos.iter().flat_map(|&p| (0..n).map(move |i| p + (i * s) as u32)).collect();
             }
-            g.reshape(&[g.len(), 1]).sum_rows(&pos[..].into(), x.len()).reshape(x.shape())
+            let g = g.to_dtype(g.lane()).reshape(&[g.len(), 1]);
+            g.sum_rows(&pos[..].into(), x.len()).reshape(x.shape())
         })
     }
 
@@ -1355,6 +1358,14 @@ impl Tensor {
             a.same_device(b);
             let ((outer, na, inner), (outer_b, nb, inner_b)) = (a.split_at_axis(d), b.split_at_axis(d));
             assert_eq!((outer, inner), (outer_b, inner_b), "cat of {:?} and {:?} along axis {d}", a.shape(), b.shape());
+            if same && let Some(buf) = a.join_small(b, outer, na * inner, nb * inner) {
+                let mut shape = a.0.shape.clone();
+                shape[d] = total;
+                let axis = d as isize;
+                return Tensor::typed_op(buf, shape, dtype, &[a, b], move |_, _, g| {
+                    vec![Some(g.narrow(axis, 0, na)), Some(g.narrow(axis, na, nb))]
+                });
+            }
             let (x, y) = (a.to_dtype(lane), b.to_dtype(lane));
             let row = inner * lane.words(1);
             if let Some(buf) = x.device().0.concat(&x.0.buf, &y.0.buf, outer, na * row, nb * row) {

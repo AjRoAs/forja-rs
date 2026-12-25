@@ -452,6 +452,106 @@ fn runs_of_bytes_need_no_conversion() {
     }
 }
 
+/// Elements of 8 and 16 bits move as they are stored, whole words or not: views, flips, entries of an axis
+/// and joins against loops, with the gradients of the floats.
+#[test]
+fn small_elements_of_every_view() {
+    let (_one, devices) = devices();
+    let types = [DType::F16, DType::BF16, DType::I16, DType::U16, DType::I8, DType::U8, DType::Bool];
+    let shapes: [&[usize]; 14] = [
+        &[7],
+        &[2, 3],
+        &[64, 64],
+        &[68, 100],
+        &[33, 66],
+        &[3, 130, 34],
+        &[2, 128, 36, 3],
+        &[1, 3, 40, 72],
+        &[2, 36, 1, 132],
+        &[3, 2, 5, 4, 6],
+        &[2, 3, 2, 3, 2, 3],
+        &[257, 4],
+        &[4, 4],
+        &[2, 32, 512],
+    ];
+    for dev in &devices {
+        let mut rng = Rng::new(7);
+        for (case, from) in shapes.into_iter().enumerate() {
+            for dtype in types {
+                let len: usize = from.iter().product();
+                let host = if dtype.is_float() {
+                    Tensor::from_vec(awkward(len, case as u64), from, &Device::cpu())
+                } else {
+                    Tensor::from_i32((0..len as i32).map(|i| i * 29 % 113).collect(), from, &Device::cpu())
+                };
+                let host = host.to_dtype(dtype);
+                let values = host.to_vec();
+                let x = host.to_device(dev);
+                let x = if dtype.is_float() { x.requires_grad() } else { x };
+                let check = |what: String, y: Tensor, to: &[usize], from: &dyn Fn(usize) -> usize| {
+                    let what = format!("{what} of {:?} {dtype:?} on {dev:?}", x.shape());
+                    assert_eq!(y.shape(), to, "{what}");
+                    let got = y.to_device(&Device::cpu()).to_vec();
+                    for (i, g) in got.iter().enumerate() {
+                        assert_eq!(g.to_bits(), values[from(i)].to_bits(), "{what}, element {i}");
+                    }
+                    if dtype.is_float() {
+                        assert_eq!(y.dtype(), dtype, "{what}");
+                        let w: Vec<f32> = (0..got.len()).map(|i| (i % 7) as f32 - 3.0).collect();
+                        let slope = Tensor::from_vec(w.clone(), to, dev).to_dtype(dtype);
+                        let mut want = vec![0.0; len];
+                        w.iter().enumerate().for_each(|(i, w)| want[from(i)] += w);
+                        assert_eq!(y.backward_with(&slope).get(&x).unwrap().to_vec(), want, "gradient of {what}");
+                    }
+                };
+                let rank = from.len();
+                let mut axes: Vec<usize> = (0..rank).collect();
+                for _ in 0..3 {
+                    (0..rank).for_each(|d| axes.swap(d, rng.below(rank)));
+                    let to: Vec<usize> = axes.iter().map(|&a| from[a]).collect();
+                    let source = |i| {
+                        let mut own = vec![0; rank];
+                        axes.iter().zip(coords(i, &to)).for_each(|(&a, c)| own[a] = c);
+                        at(&own, from)
+                    };
+                    check(format!("permute {axes:?}"), x.permute(&axes), &to, &source);
+                }
+                for d in 0..rank {
+                    let n = from[d];
+                    let start = rng.below(n);
+                    let count = 1 + rng.below(n - start);
+                    let along = |to: &[usize], i: usize, f: &dyn Fn(usize) -> usize| {
+                        let mut c = coords(i, to);
+                        c[d] = f(c[d]);
+                        at(&c, from)
+                    };
+                    let mut to = from.to_vec();
+                    to[d] = count;
+                    let part = x.narrow(d as isize, start, count);
+                    check(format!("narrow {d} {start}+{count}"), part, &to, &|i| along(&to, i, &|c| c + start));
+                    check(format!("flip {d}"), x.flip(&[d as isize]), from, &|i| along(from, i, &|c| n - 1 - c));
+                    let entries: Vec<u32> = (0..5).map(|_| rng.below(n) as u32).collect();
+                    to[d] = 5;
+                    let chosen = x.index_select(d as isize, &entries);
+                    check(format!("entries {entries:?} of {d}"), chosen, &to, &|i| along(&to, i, &|c| entries[c] as usize));
+                    to[d] = 2 * n;
+                    let twice = Tensor::cat(&[&x, &x], d as isize);
+                    check(format!("cat {d}"), twice, &to, &|i| along(&to, i, &|c| c % n));
+                    to[d] = n + count;
+                    let more = Tensor::cat(&[&x, &x.narrow(d as isize, start, count)], d as isize);
+                    let from_both = |c: usize| if c < n { c } else { c - n + start };
+                    check(format!("cat {d} and {start}+{count}"), more, &to, &|i| along(&to, i, &from_both));
+                }
+                let to = [&[3], from].concat();
+                check("expand".into(), x.expand(&to), &to, &|i| i % len);
+                let line = [from, &[5]].concat();
+                let spread = x.reshape(&[from, &[1]].concat()).expand(&line);
+                check("expand of the last axis".into(), spread, &line, &|i| i / 5);
+            }
+        }
+    }
+}
+
 #[test]
 fn ranges_diagonals_and_classes() {
     let (_one, devices) = devices();
@@ -531,6 +631,10 @@ fn every_operation_is_one_kernel() {
         let at = Tensor::from_i32((0..x.len() as i32).map(|i| i % 64).collect(), x.shape(), &dev);
         let border = [(0, 0), (3, 3), (3, 3)];
         let class = Tensor::from_i32(vec![1; 64], &[64], &dev);
+        let small = x.to_dtype(DType::F16);
+        let line = small.reshape(&[1 << 14]);
+        let odd = line.narrow(0, 0, 1001);
+        odd.device().sync().unwrap();
         type Case<'a> = (&'a str, &'a dyn Fn() -> Tensor);
         let cases: &[Case] = &[
             ("move_choose", &|| Tensor::where_(&mask, &x, &y)),
@@ -554,6 +658,13 @@ fn every_operation_is_one_kernel() {
             ("move_merge", &|| x.index_put(1, &every, &half, None)),
             ("move_add", &|| x.index_put(1, &every, &half, Some(ScatterReduce::Sum))),
             ("move_hot", &|| class.one_hot(8)),
+            ("move_turn", &|| small.transpose(1, 2)),
+            ("move_turn", &|| mask.transpose(1, 2)),
+            ("move_small", &|| small.narrow(2, 1, 40)),
+            ("move_small", &|| small.flip(&[2])),
+            ("move_join", &|| Tensor::cat(&[&small, &small], 1)),
+            ("move_join_small", &|| Tensor::cat(&[&line, &odd], 0)),
+            ("move_select", &|| small.take_axis(1, &few)),
             ("move_unfold", &|| image.unfold(&[3, 3], &[1, 1], &[(1, 1)], &[1, 1])),
             ("move_fold", &|| columns.fold(&[64, 64], &[3, 3], &[1, 1], &[(1, 1)], &[1, 1])),
         ];

@@ -781,7 +781,7 @@ fn product_by_parts(a: &[f32], w: &[f32], [m, k, n]: [usize; 3], out: &mut [f32]
 }
 
 /// [`Backend::gather`] for elements of any size, with `collapse`d axes.
-fn gather_into<T: Pod + Send + Sync>(a: &[T], sizes: &[usize], st: &[usize], out: &mut [T]) {
+pub(super) fn gather_into<T: Pod + Send + Sync>(a: &[T], sizes: &[usize], st: &[usize], out: &mut [T]) {
     for_rows(out, sizes[sizes.len() - 1], |s, c| gather_rows(a, sizes, st, s, c));
 }
 

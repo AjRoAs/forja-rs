@@ -238,6 +238,93 @@ KERNEL move_paste(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const idx *b, Param
     o[i] = inside ? b[at] : a[i];
 }
 
+// ---- elements of 8 and 16 bits ----
+
+// Where line `line` of the first three axes of a view starts. PARAM: bits of an element, elements of the
+// result, the first one, 4 sizes and 4 strides, which may be negative.
+#define SMALL_LINE(at, line) { \
+        idx rest_ = line; \
+        at = PARAM(2) + rest_ % PARAM(5) * PARAM(9); \
+        rest_ /= PARAM(5); \
+        at += rest_ % PARAM(4) * PARAM(8) + rest_ / PARAM(4) * PARAM(7); \
+    }
+KERNEL move_small(GLOBAL idx *o, GLOBAL const idx *a, Params p) {
+    ITEM;
+    idx bits = PARAM(0), per = 32 / bits, shift = bits == 16 ? 1 : 2, mask = (1u << bits) - 1;
+    idx e = per * i, n = PARAM(6), line = e / n, c = e - line * n, at, word = 0;
+    SMALL_LINE(at, line)
+    at += c * PARAM(10);
+    for (idx k = 0; k < per && e + k < PARAM(1); ++k) {
+        word |= ((a[at >> shift] >> ((at & (per - 1)) * bits)) & mask) << (k * bits);
+        at += PARAM(10);
+        if (++c == n) {
+            c = 0;
+            ++line;
+            SMALL_LINE(at, line)
+        }
+    }
+    o[i] = word;
+}
+
+// The same for a transposition: axis PARAM(11) of the result is contiguous in a. An item turns a square of
+// 2x2 or 4x4 elements, so that every word is read and written once, and a group a tile of 16 by GROUP / 16
+// squares. The strides of the other axes and all that begins a line are whole words.
+KERNEL move_turn(GLOBAL idx *o, GLOBAL const idx *a, Params p) {
+    idx bits = PARAM(0), per = 32 / bits, shift = bits == 16 ? 1 : 2, row = PARAM(11), high = GROUP / 16;
+    idx n = PARAM(6), s = PARAM(10) >> shift, m = row == 2 ? PARAM(5) : row == 1 ? PARAM(4) : PARAM(3);
+    idx across = (n + 16 * per - 1) / (16 * per), down = (m + high * per - 1) / (high * per);
+    idx g = GROUP_ID, rest = g / across, plane = rest / down;
+    idx c = (g % across * 16 + LOCAL_ID % 16) * per, r = (rest % down * high + LOCAL_ID / 16) * per;
+    if (c >= n || r >= m) return;
+    idx from = PARAM(2) + c * PARAM(10) + r, to = c, step = n, next = 0;
+    for (int d = 2; d >= 0; --d) {
+        // Constant places, so that no copy of the parameters is made.
+        idx size = d == 2 ? PARAM(5) : d == 1 ? PARAM(4) : PARAM(3);
+        idx stride = d == 2 ? PARAM(9) : d == 1 ? PARAM(8) : PARAM(7);
+        if ((idx)d == row) {
+            to += r * step;
+            next = step >> shift;
+        } else {
+            idx k = plane % size;
+            plane /= size;
+            from += k * stride;
+            to += k * step;
+        }
+        step *= size;
+    }
+    if (plane) return;
+    from >>= shift;
+    to >>= shift;
+    if (bits == 16) {
+        idx x = a[from], y = a[from + s];
+        o[to] = (x & 0xffffu) | y << 16;
+        o[to + next] = x >> 16 | (y & 0xffff0000u);
+        return;
+    }
+    idx x = a[from], y = a[from + s], z = a[from + 2 * s], w = a[from + 3 * s];
+    // Pairs of bytes first, then pairs of those.
+    idx xy = (x & 0x00ff00ffu) | (y & 0x00ff00ffu) << 8, yx = (x >> 8 & 0x00ff00ffu) | (y & 0xff00ff00u);
+    idx zw = (z & 0x00ff00ffu) | (w & 0x00ff00ffu) << 8, wz = (z >> 8 & 0x00ff00ffu) | (w & 0xff00ff00u);
+    o[to] = (xy & 0xffffu) | zw << 16;
+    o[to + next] = (yx & 0xffffu) | wz << 16;
+    o[to + 2 * next] = xy >> 16 | (zw & 0xffff0000u);
+    o[to + 3 * next] = yx >> 16 | (wz & 0xffff0000u);
+}
+
+// move_join for elements of PARAM(0) bits: PARAM(1) in all, rows of PARAM(2) of a and of PARAM(3) of b.
+KERNEL move_join_small(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const idx *b, Params p) {
+    ITEM;
+    idx bits = PARAM(0), per = 32 / bits, shift = bits == 16 ? 1 : 2, mask = (1u << bits) - 1;
+    idx n = PARAM(2), m = PARAM(3), word = 0;
+    for (idx k = 0; k < per && per * i + k < PARAM(1); ++k) {
+        idx e = per * i + k, row = e / (n + m), c = e - row * (n + m);
+        idx at = c < n ? row * n + c : row * m + c - n;
+        idx w = c < n ? a[at >> shift] : b[at >> shift];
+        word |= ((w >> ((at & (per - 1)) * bits)) & mask) << (k * bits);
+    }
+    o[i] = word;
+}
+
 // ---- entries of an axis ----
 
 // Rows of PARAM(0) words of a, each followed by one of PARAM(1) of b.

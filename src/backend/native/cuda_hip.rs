@@ -1418,7 +1418,7 @@ mod tests {
             (&blocks, 8),
             (&fft, 21),
             (&convolutions, own),
-            (&movement, 26),
+            (&movement, 29),
             (&window, 13),
             (&sequences, 12),
         ];
