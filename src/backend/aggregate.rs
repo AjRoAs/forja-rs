@@ -42,6 +42,7 @@ pub enum Statistic {
 }
 
 impl Statistic {
+    #[cfg(feature = "native")]
     pub(crate) const ALL: [Statistic; 15] = {
         use Statistic::*;
         [
@@ -144,6 +145,7 @@ mod plan {
     use super::*;
 
     impl Stored {
+        #[cfg(feature = "native")]
         pub(crate) const ALL: [Stored; 7] = {
             use Stored::*;
             [F32, F16, BF16, I32, Bytes, States, IntStates]
@@ -169,6 +171,7 @@ mod plan {
             matches!(self, Stored::States | Stored::IntStates)
         }
         /// Whether some launch reads this for `op`.
+        #[cfg(feature = "native")]
         pub(crate) fn takes(self, op: Statistic) -> bool {
             use Statistic::*;
             match self {

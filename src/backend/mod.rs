@@ -553,6 +553,7 @@ pub enum NormKind {
     LogSoftmax,
 }
 
+#[cfg(feature = "native")]
 impl NormKind {
     pub(crate) const COUNT: usize = 4;
 }
