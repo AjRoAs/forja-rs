@@ -118,9 +118,9 @@ Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos 
 | Operación | forja-rs CPU | PyTorch CPU | forja-rs CUDA | PyTorch CUDA | forja-rs Vulkan |
 |---|---|---|---|---|---|
 | Matrices 2048x2048 | **20** | 26 | 1,39 | **1,13** | 4,3 |
-| conv2d, 64 filtros 3x3 | **2,1** | 2,5 | 0,21 | 0,22 | 0,39 |
-| conv2d con los dos gradientes | **9,0** | 9,6 | 0,97 | **0,84** | 5,0 |
-| max_pool2d 2x2 con gradiente | **0,95** | 0,96 | **0,07** | 0,11 | |
+| conv2d, 64 filtros 3x3 | **2,1** | 2,5 | 0,21 | 0,22 | 0,24 |
+| conv2d con los dos gradientes | **9,0** | 9,6 | 0,97 | **0,84** | 0,98 |
+| max_pool2d 2x2 con gradiente | **0,95** | 0,96 | **0,07** | 0,11 | 0,17 |
 | softmax 64x256x256 | 0,45 | **0,34** | 0,034 | **0,028** | 0,86 |
 | Suma de 4 millones | 0,85 | **0,24** | 0,035 | **0,024** | 0,17 |
 
@@ -130,20 +130,28 @@ conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada. Las columnas de CUD
 
 En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`. Sus gradientes, y las convoluciones con grupos o dilatación, también. Las de 3x3 con paso 1 y 48 canales o más van [por Winograd](#convoluciones-de-3x3-contra-tf32).
 
-### Convoluciones en Vulkan
+### Capas en Vulkan
 
-Milisegundos, antes (copiando las ventanas) y ahora (leyéndolas en su sitio). Mínimo de 6 rondas alternadas en la RTX y 3 en la Radeon, con carga de 32 a 44 en la CPU: los tiempos absolutos son orientativos. El producto de matrices, que no cambia, dio lo mismo en las dos versiones (4,34 y 4,36 en la RTX; 18,5 y 19,3 en la Radeon). `examples/bench -- --layers gpu:0`.
+Milisegundos en la RTX 5060 Ti, antes (convoluciones con los productos directos y todo lo demás compuesto) y ahora (`src/backend/gpu/{conv,winograd,layers}.rs`). El mejor de 2 rondas por turnos, con una segunda copia de la versión anterior como control; «antes» es la mejor de las dos copias. `examples/bench -- --layers gpu:0`; contra PyTorch, en [la tabla de operaciones](OPERACIONES.md).
 
-| conv2d | RTX antes | RTX ahora | Radeon antes | Radeon ahora |
+| Operación | Antes | Ahora | Con gradientes, antes | Con gradientes, ahora |
 |---|---|---|---|---|
-| 3x3, 16x32x56x56 a 64 | 1,69 | **0,39** | 6,1 | **1,4** |
-| la misma, con los dos gradientes | 5,9 | **5,0** | 23,1 | **19,8** |
-| 3x3, 2x320x64x64 a 320 | 5,0 | **2,3** | 34,1 | **8,3** |
-| la misma, con los dos gradientes | 15,8 | **13,7** | 90,4 | **73,9** |
-| 3x3 con paso 2, 2x320x64x64 a 320 | 1,54 | **0,97** | 6,7 | **2,9** |
-| 1x1, 2x640x32x32 a 1280 | 1,06 | **0,62** | 5,9 | **2,4** |
+| conv2d 3x3, 16x32x56x56 a 64 | 0,40 | **0,24** | 4,8 | **0,98** |
+| conv2d 3x3, 2x320x64x64 a 320 | 2,1 | **0,68** | 13,4 | **2,2** |
+| conv2d 3x3 con paso 2, 2x320x64x64 a 320 | 0,93 | **0,56** | 4,1 | **2,0** |
+| conv2d 1x1, 2x640x32x32 a 1280 | 0,60 | **0,42** | 2,9 | **1,7** |
+| conv2d 3x3, 1x128x512x512 a 128 | 10,6 | **3,7** | 167 | **14,0** |
+| conv2d 3x3, 1x512x256x256 a 512 | 40,4 | **10,4** | 256 | **39,7** |
+| conv2d 3x3, 2x1280x16x16 a 1280 | 2,07 | **1,87** | 11,1 | **5,4** |
+| max_pool2d 2x2, 16x32x56x56 | 0,10 | **0,06** | 0,40 | **0,17** |
+| max_pool2d 3x3 con paso 2, 16x32x56x56 | 0,13 | **0,08** | 0,47 | **0,17** |
+| GroupNorm 2x320x64x64, 32 grupos | 0,53 | **0,11** | | |
+| GroupNorm 1x128x512x512, 32 grupos | 5,9 | **1,2** | | |
+| LayerNorm 2x4096x320 | 0,47 | **0,09** | | |
 
-MNIST entrena igual que antes, dentro del ruido: casi todo su tiempo son los gradientes.
+- **Voz** (una ronda en silencio, antes de los últimos ajustes): convolución por canales de Conformer 0,59 -> 0,11 ms, la de 16 grupos de wav2vec2 6,8 -> 1,0, y los 4 LSTM bidireccionales de pyannote 208 -> 11,8.
+- **MNIST** (`examples/mnist`): de 0,7 a 0,6 s por época, sin contar la primera, que compila.
+- **Radeon 880M:** una ronda, antes de los últimos ajustes, que casi no le afectan: 2x320x64x64 con gradientes 63 -> 22 ms, 1x128x512x512 con gradientes 1880 -> 329, wav2vec2 51 -> 4,8 y los LSTM de pyannote 775 -> 29. La versión anterior perdía el dispositivo en las imágenes grandes.
 
 ### Capas en CUDA
 
