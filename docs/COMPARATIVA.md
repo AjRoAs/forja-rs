@@ -263,10 +263,11 @@ Winograd F(4x4, 3x3) en CUDA, HIP y OpenCL: cada bloque de 4x4 salidas cuesta 36
 | `solve` de 4096x4096 | **124** | 173 | 13,4 | 13,3 |
 | QR de 4096x4096 | **488** | 1081 | 33,1 | **31,7** |
 | Cholesky de 256 de 64x64 | **0,33** | 1,64 | **0,10** | 0,16 |
-| LU de 256 de 64x64 | 1,40 | **1,31** | **0,16** | 0,33 |
+| LU de 256 de 64x64 | **0,49** (b) | 1,31 | **0,16** | 0,33 |
 | SVD de 256 de 32x32 | **6,17** | 29,8 | 0,97 | **0,94** |
 
 (a) La calcula en gran parte la CPU: medida con la máquina en silencio.
+(b) Con la máquina cargada; por turnos con PyTorch, que tardó 1,38.
 
 - **SVD:** pasa por una matriz bidiagonal que se resuelve por mitades (`src/tensor/bidiagonal.rs`). Con las rotaciones de Jacobi de antes, la de 1024 tardaba 11,8 s con un hilo. En las GPU la calcula la CPU, salvo los lotes de hasta 32x32 y las matrices grandes en CUDA, que van con cuSOLVER.
 - **RTX por OpenCL:** como CUDA. **Por Vulkan,** igual hasta 2048; en 4096, LU, `det` y `solve` tardan entre 1,1 y 1,3 veces lo que PyTorch con CUDA, y QR 1,3, porque los productos van más despacio que en CUDA (`matmul` de 4096: 11,8 contra 8,2 ms).

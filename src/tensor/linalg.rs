@@ -235,6 +235,54 @@ fn factor_lu<T: Real>(x: &Tensor) -> (Tensor, Rows) {
     (T::tensor(a, x.shape()), rows.concat().into())
 }
 
+/// `p`, `l` and `u` of many matrices on the CPU, without the way back. The thread that factors a matrix
+/// also writes its three parts, while it still has them in its cache.
+fn many_lu(x: &Tensor) -> Option<[Tensor; 3]> {
+    let (count, m, n) = x.matrices("lu");
+    let k = m.min(n);
+    if count < 2 || k == 0 || x.dtype() != DType::F32 || x.device() != &Device::cpu() {
+        return None;
+    }
+    let from = f32::view(x);
+    let [mut p, mut l, mut u] = [m * m, m * k, k * n].map(|size| f32::spare(count * size));
+    let parts = p
+        .par_chunks_mut(m * m)
+        .zip(l.par_chunks_mut(m * k))
+        .zip(u.par_chunks_mut(k * n));
+    parts
+        .zip(from.par_chunks(m * n))
+        .with_min_len(few(m * n))
+        .for_each_init(
+            || (vec![0.0; m * n], vec![0; k]),
+            |(a, pivots), (((p, l), u), from)| {
+                a.copy_from_slice(from);
+                dense::lu(Mat::new(a, m, n), pivots);
+                p.fill(0.0);
+                for (i, &row) in dense::permutation(pivots, m).iter().enumerate() {
+                    p[row * m + i] = 1.0;
+                }
+                for (i, (l, a)) in l.chunks_mut(k).zip(a.chunks(n)).enumerate() {
+                    let below = i.min(k);
+                    l[..below].copy_from_slice(&a[..below]);
+                    l[below..].fill(0.0);
+                    if let Some(one) = l.get_mut(i) {
+                        *one = 1.0;
+                    }
+                }
+                for (i, (u, a)) in u.chunks_mut(n).zip(a.chunks(n)).enumerate() {
+                    u[..i].fill(0.0);
+                    u[i..].copy_from_slice(&a[i..]);
+                }
+            },
+        );
+    let shape = |rows: usize, cols: usize| [x.batch(), &[rows, cols]].concat();
+    Some([
+        f32::tensor(p, &shape(m, m)),
+        f32::tensor(l, &shape(m, k)),
+        f32::tensor(u, &shape(k, n)),
+    ])
+}
+
 /// Copies the rows of every matrix of `x`: row `i` of the result is row `rows[i]`, or the other way
 /// around to undo it.
 fn move_rows<T: Real>(x: &Tensor, rows: &[usize], undo: bool) -> Tensor {
@@ -714,7 +762,7 @@ impl Tensor {
         let k = m.min(n);
         let ty = self.float_result();
         if !x.0.requires_grad
-            && let Some(parts) = small::split_lu(&x)
+            && let Some(parts) = small::split_lu(&x).or_else(|| many_lu(&x))
         {
             let [p, l, u] = parts.map(|part| part.to_dtype(ty));
             return (p, l, u);

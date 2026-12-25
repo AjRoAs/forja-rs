@@ -601,6 +601,33 @@ fn small_batches_in_several_groups() {
     }
 }
 
+/// The CPU makes the three parts of a batch in one pass: the same bits as matrix by matrix, also for
+/// those that are not square, a column of zeros, and NaN.
+#[test]
+fn lu_of_a_batch_on_the_cpu_is_that_of_each_matrix() {
+    let bits = |x: &Tensor| x.to_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for (m, n) in [(1, 1), (5, 5), (9, 4), (4, 9), (1, 7), (7, 1), (33, 33), (70, 41), (41, 70)] {
+        let (count, size) = (6, m * n);
+        let mut data = random(&[count, m, n], 5 + size as u64, DType::F32).to_vec();
+        // Every matrix but these two is regular.
+        (0..m).for_each(|row| data[2 * size + row * n + n / 2] = 0.0);
+        data[4 * size + size / 2] = f32::NAN;
+        let x = Tensor::from_vec(data, &[2, 3, m, n], &Device::cpu());
+        let (p, l, u) = x.lu();
+        let k = m.min(n);
+        assert_eq!(p.shape(), [2, 3, m, m]);
+        assert_eq!(l.shape(), [2, 3, m, k]);
+        assert_eq!(u.shape(), [2, 3, k, n]);
+        for i in 0..count {
+            let one = |x: &Tensor| x.narrow(0, i / 3, 1).narrow(1, i % 3, 1);
+            let (p1, l1, u1) = one(&x).lu();
+            for (what, all, alone) in [("p", &p, p1), ("l", &l, l1), ("u", &u, u1)] {
+                assert_eq!(bits(&one(all)), bits(&alone), "{what} {m}x{n}, matrix {i}");
+            }
+        }
+    }
+}
+
 /// Batches of small matrices, which CUDA leaves to cuSOLVER: every shape around its limits, and
 /// batches with a matrix that it must not get, because its vectors would not be orthogonal.
 #[test]
