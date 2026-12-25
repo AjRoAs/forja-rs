@@ -30,6 +30,7 @@ pub(crate) mod factor;
 pub(crate) mod fft;
 pub mod halves;
 pub(crate) mod movement;
+pub(crate) mod window;
 pub(crate) mod optimize;
 pub(crate) mod paired;
 #[cfg(feature = "std")]

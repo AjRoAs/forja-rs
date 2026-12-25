@@ -805,6 +805,11 @@ impl Tensor {
         let p = self.pool_geometry(o);
         let (kernel, stride, dilation, pads) = (&p.kernel, &p.stride, &p.dilation, p.pads());
         let r = kernel.len();
+        if let Some(at) = self.max_positions(&p) {
+            let (planes, plane) = (self.shape()[0] * self.shape()[1], numel(&self.shape()[2..]));
+            let y = self.reshape(&[planes, plane]).take_along_axis(-1, &at.reshape(&[planes, at.len() / planes]));
+            return (y.reshape(at.shape()), at);
+        }
         let x = self.to_float().pad_value(&pads, f32::NEG_INFINITY);
         let win = x.windows_nd(kernel, stride, dilation);
         let windows = win.shape()[1..=r].to_vec();
@@ -821,6 +826,34 @@ impl Tensor {
         let (starts, offsets) = p.positions(&self.shape()[2..], &windows, self.device());
         let index = &offsets.take_axis(0, &best).reshape(&shape) + &starts;
         (values.reshape(&shape).permute(&axes).to_dtype(self.dtype()), index.permute(&axes))
+    }
+
+    /// The positions of [`Tensor::max_pool_with_indices`] in one pass, over one or two axes.
+    fn max_positions(&self, p: &Pool) -> Option<Tensor> {
+        let (size, r) = (&self.shape()[2..], p.kernel.len());
+        if self.dtype() != DType::F32 || r > 2 || self.is_empty() || u32::try_from(self.len()).is_err() {
+            return None;
+        }
+        let pads = p.pads();
+        let mut windows = vec![];
+        for d in 0..r {
+            let ((b, e), k, s, step) = (pads[2 + d], p.kernel[d], p.stride[d], p.dilation[d]);
+            let l = (size[d] + b + e).checked_sub(step * (k - 1) + 1)? / s + 1;
+            // A window that only sees padding has no position.
+            let sees = |l: usize| (0..k).any(|t| (b..b + size[d]).contains(&(l * s + t * step)));
+            if !(0..l).all(sees) {
+                return None;
+            }
+            windows.push(l);
+        }
+        let two = |v: &[usize], fill: usize| three(v, fill)[1..].iter().map(|&v| v as u32).collect::<Vec<_>>();
+        let before: Vec<usize> = pads[2..].iter().map(|p| p.0).collect();
+        let lists = [(size, 1), (&p.kernel, 1), (&p.stride, 1), (&p.dilation, 1), (&before, 0), (&windows, 1)];
+        let params: Vec<u32> = lists.iter().flat_map(|&(v, fill)| two(v, fill)).collect();
+        let shape = [&self.shape()[..2], &windows].concat();
+        let device = &self.device().0;
+        let buf = device.custom(crate::backend::window::arg(), &[&self.0.buf], &params, numel(&shape))?;
+        Some(Tensor::typed_leaf(self.device(), buf, shape, DType::I32, false))
     }
 
     /// Inverse of [`Tensor::max_pool_with_indices`]: every value of `[n, c, *windows]` written at
@@ -841,8 +874,15 @@ impl Tensor {
         }
         let indices = indices.to_device(self.device()).to_dtype(DType::I32);
         let indices = indices.in_range(&[plane], || format!("planes of {size:?}"));
-        let pos = &indices.reshape(&[n * c, self.len() / (n * c)]) + &self.plane_starts(plane);
-        y.put_at(&pos.into(), self, false)
+        let lines = [n * c, self.len() / (n * c)];
+        // A GPU has too few planes for an item each to write its own: 55 ms instead of 41 for 1024
+        // of them on a Radeon 880M.
+        if self.device().0.host(&self.0.buf).is_none() {
+            let pos = &indices.reshape(&lines) + &self.plane_starts(plane);
+            return y.put_at(&pos.into(), self, false);
+        }
+        let y = y.reshape(&[n * c, plane]).scatter_along_axis(1, &indices.reshape(&lines), &self.reshape(&lines), false);
+        y.reshape(&[&[n, c][..], size].concat()).to_dtype(self.result())
     }
 
     /// Average pooling. With `count_include_pad` the explicit padding counts in the divisor; the

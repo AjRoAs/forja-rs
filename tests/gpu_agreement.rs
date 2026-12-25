@@ -729,3 +729,65 @@ fn max_pooling_agrees_with_a_loop() {
         }
     }
 }
+
+/// The position of the largest value of every window against a loop, and its value with the gradient:
+/// strides and kernels that differ by axis, dilation, padding, ties, NaN; and the way back, where of
+/// the values that land on the same place the last stays.
+#[test]
+fn positions_of_the_largest_agree_with_a_loop() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(36);
+    // Kernel, stride, dilation and padding.
+    let cases: [([usize; 4], [[usize; 2]; 4]); 6] = [
+        ([2, 3, 12, 14], [[2, 2], [2, 2], [1, 1], [0, 0]]),
+        ([2, 3, 13, 11], [[3, 3], [2, 1], [1, 1], [1, 1]]),
+        ([1, 2, 13, 11], [[3, 2], [1, 3], [2, 3], [1, 0]]),
+        ([1, 2, 7, 9], [[7, 9], [1, 1], [1, 1], [0, 0]]),
+        ([1, 40, 5, 6], [[5, 1], [1, 1], [1, 1], [2, 0]]),
+        ([2, 2, 1, 300], [[1, 5], [1, 3], [1, 2], [0, 2]]),
+    ];
+    for (shape, [k, s, dl, pad]) in cases {
+        let [n, c, h, w] = shape;
+        let mut v = (&Tensor::randn(&shape, &mut rng, &cpu) * 2.0).floor().to_vec();
+        let middle = v.len() / 2;
+        (v[3], v[4], v[middle]) = (f32::NAN, f32::NAN, f32::INFINITY);
+        let count = |d: usize, size: usize| (size + 2 * pad[d] - dl[d] * (k[d] - 1) - 1) / s[d] + 1;
+        let (lh, lw) = (count(0, h), count(1, w));
+        let (mut at, mut grad) = (vec![], vec![0.0f32; v.len()]);
+        let mut back = vec![0.0f32; v.len()];
+        for i in 0..n * c * lh * lw {
+            let plane = i / (lh * lw) * h * w;
+            let mut best: Option<usize> = None;
+            for t in 0..k[0] * k[1] {
+                let y = (i / lw % lh * s[0] + t / k[1] * dl[0]).wrapping_sub(pad[0]);
+                let x = (i % lw * s[1] + t % k[1] * dl[1]).wrapping_sub(pad[1]);
+                if y < h && x < w {
+                    let (e, j) = (v[plane + y * w + x], y * w + x);
+                    if best.is_none_or(|b| e > v[plane + b] || e.is_nan() && !v[plane + b].is_nan()) {
+                        best = Some(j);
+                    }
+                }
+            }
+            let j = best.unwrap();
+            grad[plane + j] += (i % 5) as f32;
+            back[plane + j] = i as f32;
+            at.push(j as f32);
+        }
+        for d in devices() {
+            let x = Tensor::from_vec(v.clone(), &shape, &d).requires_grad();
+            let (y, i) = x.max_pool_with_indices(&PoolOptions::new(&k).stride(&s).dilation(&dl).padding(&pad));
+            assert_eq!(i.shape(), [n, c, lh, lw]);
+            assert_eq!(i.to_vec(), at, "positions of {k:?} by {s:?} on {shape:?}, {d:?}");
+            let values = y.to_vec();
+            let same = |i: usize| {
+                let want = v[i / (lh * lw) * h * w + at[i] as usize];
+                values[i] == want || values[i].is_nan() && want.is_nan()
+            };
+            assert!((0..at.len()).all(same), "values of {k:?} by {s:?} on {shape:?}, {d:?}");
+            let g = Tensor::from_vec((0..at.len()).map(|i| (i % 5) as f32).collect(), y.shape(), &d);
+            assert_eq!(y.backward_with(&g).get(&x).unwrap().to_vec(), grad, "gradient of {k:?} by {s:?} on {shape:?}, {d:?}");
+            let numbers = Tensor::from_vec((0..at.len()).map(|i| i as f32).collect(), y.shape(), &d);
+            assert_eq!(numbers.max_unpool(&i, &[h, w]).to_vec(), back, "back from {k:?} by {s:?} on {shape:?}, {d:?}");
+        }
+    }
+}

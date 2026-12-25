@@ -1292,6 +1292,29 @@ mod tests {
         assert!(ptx.starts_with(&want), "run build_movement_ptx");
     }
 
+    /// The same for the kernels over windows, after a change in native/window.c.
+    #[test]
+    #[ignore = "writes assets/cuda/window.ptx; needs NVRTC"]
+    fn build_window_ptx() {
+        let source = custom_source(crate::backend::window::SOURCE);
+        let ptx = nvrtc()
+            .unwrap()
+            .compile_source(&source, &["--gpu-architecture=compute_50"])
+            .unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/window.ptx");
+        std::fs::write(path, format!("// window.c {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_window_ptx_is_current() {
+        let source = custom_source(crate::backend::window::SOURCE);
+        let want = format!("// window.c {:016x}", hash(&source));
+        let ptx = crate::backend::window::embedded_ptx();
+        assert!(ptx.starts_with(&want), "run build_window_ptx");
+    }
+
     fn fingerprint() -> u64 {
         hash(SOURCE)
     }
@@ -1308,6 +1331,7 @@ mod tests {
         let blocks = custom_source(&crate::backend::blocks::source());
         let fft = custom_source(&crate::backend::fft::source());
         let movement = custom_source(crate::backend::movement::SOURCE);
+        let window = custom_source(crate::backend::window::SOURCE);
         let convolutions = conv::source();
         // Without the macro that makes some of them.
         let count = |start: &str| convolutions.matches(start).count();
@@ -1321,6 +1345,7 @@ mod tests {
             (&fft, 13),
             (&convolutions, own),
             (&movement, 25),
+            (&window, 1),
             (&sequences, 11),
         ];
         for (source, kernels) in shared.into_iter().chain(one) {
