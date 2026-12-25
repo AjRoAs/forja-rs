@@ -100,10 +100,11 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - WebGL sigue ordenando y agrupando en la CPU. Ordenar por mezclas solo lee, así que cabría en un fragment shader; escribir en posiciones arbitrarias, no.
    - Hilos en la CPU: hacen falta `SharedArrayBuffer`, las cabeceras COOP y COEP y compilar la biblioteca estándar con atómicos. La opción de wgpu que usamos no vale con atómicos.
    - Probar Safari, Windows, macOS y Android.
-11. **Modelos de lenguaje, lo que falta de velocidad (fase 3b hecha).** Con Qwen3-0.6B `Q8_0` inferllm-rs genera a unas 0,8-0,9 veces la velocidad de llama.cpp en CPU y a 1,03 en CUDA (con Qwen3-4B `Q4_K_M` eran 0,52 antes de los cambios de diciembre, sin repetir) ([resultados](../../inferllm-rs/docs/RESULTADOS.md#velocidad)). La caché se escribe en su sitio, y la atención, RMSNorm, SwiGLU y RoPE van en una pasada ([lista de núcleos fusionados](BACKENDS.md#operaciones-en-una-pasada)). Queda:
-   - **Leer el prompt en CUDA:** con 512 tokens, 3 veces más lento que llama.cpp en el modelo de 0,6B y 5 en el de 4B.
-   - **Generar en CUDA:** con `Q8_0` va entre 1,03 y 1,24 veces la velocidad de llama.cpp, con 1, 4 o 16 textos a la vez ([tabla](../../inferllm-rs/docs/RESULTADOS.md#sin-servidor)). Faltan modelos más grandes y otros formatos. Con 16 textos aún se ganaría algo en los productos con activaciones en `f16`, que cambian los valores y esperan una decisión (tarjeta `t_3f53b140`).
-   - **Desde cuántas filas se abren los pesos:** un solo límite por API para todos los formatos y tamaños. En CUDA, `Q8_0` pierde algo entre 129 y 192 filas, donde aún convendría leerlo como está. En OpenCL solo se ha medido en la RTX.
+11. **Modelos de lenguaje, lo que falta de velocidad (fase 3b hecha).** Con Qwen3-0.6B `Q8_0` inferllm-rs genera a unas 0,8-0,9 veces la velocidad de llama.cpp en CPU y a 1,08 en CUDA ([resultados](../../inferllm-rs/docs/RESULTADOS.md#velocidad)). La caché se escribe en su sitio, y la atención, RMSNorm, SwiGLU y RoPE van en una pasada ([lista de núcleos fusionados](BACKENDS.md#operaciones-en-una-pasada)). Queda:
+   - **Leer el prompt en CUDA:** con 512 tokens, 2 veces más lento que llama.cpp en el modelo de 0,6B y 2,6 en los de 4B y 8B.
+   - **Generar en CUDA:** va entre 1,00 y 1,34 veces la velocidad de llama.cpp, de 0,5B a 8B y con 1, 4 o 16 textos a la vez ([tabla](../../inferllm-rs/docs/RESULTADOS.md#sin-servidor)). Falta medir modelos enteros en otros formatos además de `Q8_0` y `Q4_K_M`.
+   - **NaN en la CPU:** un producto con pesos empaquetados redondea las activaciones a 8 bits, y un NaN o un infinito en ellas puede dar un resultado finito. En CUDA da NaN (`what_is_not_finite_stays_in_its_row`).
+   - **Desde cuántas filas se abren los pesos:** un solo límite por API para todos los formatos y tamaños. Las NVIDIA con tensor cores ya no los abren en matrices grandes. En OpenCL solo se ha medido en la RTX.
    - **Varias secuencias a la vez (`nn::KvPool`, hecho):** el tope de puntuaciones (Gemma 2) se compone secuencia a secuencia. Los tramos de la caché no se encogen hasta que se vacía entera o hace falta sitio.
    - **llvmpipe (Vulkan por software):** `swiglu` de -1000 da -6e-36 y no 0, así que `rms_norm_and_swiglu_match_plain_loops` falla en ese dispositivo. El bucle habitual por dispositivos no lo prueba.
    - **WebGL:** no tiene ninguno de los núcleos nuevos, y la caché se copia entera en cada token.
@@ -124,7 +125,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Telemetría** de Intel, y de AMD en Windows.
    - **Sin ejecutar:** `apple-amx`, y los errores de memoria en Metal, DX12 y navegadores.
 14. **Donde otra librería va más rápida** ([tabla](OPERACIONES-LIBRERIAS.md), 25-12-2026; la meta se cuenta contra PyTorch):
-   - **Productos con pesos guardados contra ggml, en la RTX:** detrás en casi todos, 2,7 veces de media en CUDA y 1,7 en Vulkan. Con 256 filas en CUDA, `Q8_0` tarda 4 veces más y `f16` 4,9, más incluso que `f32` con TF32 (`t_3f53b140`).
+   - **Productos con pesos guardados contra ggml, en la RTX:** detrás en casi todos, 2,7 veces de media en CUDA y 1,7 en Vulkan. Esa media de CUDA es anterior a `stream.c` y hay que repetirla. Con 256 filas en CUDA, `Q8_0` tardaba 4 veces más y `f16` 4,9, más incluso que `f32` con TF32 (`t_3f53b140`).
    - **JAX en CUDA:** gradientes que XLA junta en una pasada (`layer_norm`, `softmax`), GRU de 1024 y `svd` de 2048 y 4096.
    - **JAX en la CPU:** Adan y Lion (de 4,6 a 7 veces), `svd` de muchas matrices pequeñas (unas 3) y transponer `f16` y `bf16` (2,5).
    - **CuPy:** ordenar 4 millones (2,5 veces) y `solve`, `det` e `inverse` de 512 a 4096 (de 1,2 a 1,7).

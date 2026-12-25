@@ -426,6 +426,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **En las NVIDIA con tensor cores** (`src/backend/native/stream.c`; las demás GPU siguen con `packed.c`):
   - **Lecturas adelantadas:** cada hilo pide los pesos siguientes antes de multiplicar los que ya tiene, y lee una sola vez la cabecera de cada bloque.
   - **Con una fila** multiplica en `f32`.
+  - **`Q8_0` con filas de 4096 o más y hasta 4 de activaciones:** cada hilo lee un bloque entero, en vez de 4 bytes de muchos. Así se piden seguidos 1088 bytes de la misma fila, y la lectura llega a 400-415 GB/s de los 448 de la tarjeta.
   - **Con más filas** pasa cada activación a un entero de 24 bits, relativo al mayor valor de su fila, y lo corta en tres bytes. Los tensor cores multiplican bytes con signo sin redondear, cuatro veces más por ciclo que en `f16`. No es media precisión: el error frente a `f64` es del orden del de un producto en `f32`, y `large_products_keep_the_precision_of_f32` lo comprueba con todos los formatos. Los bits sí cambian. Una fila con un infinito o un NaN da NaN entera.
   - **Los pesos no se abren a `f32`** con ningún número de filas: los tensor cores los multiplican más rápido como están.
   - **Los tres bytes se guardan** mientras el buffer de las activaciones no cambie: q, k y v usan las mismas.
