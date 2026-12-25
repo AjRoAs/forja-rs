@@ -613,10 +613,10 @@ impl Xdna {
                 idle.append(&mut done);
             };
             // The NPU may still write to the buffers of a failure, so they must never be freed.
-            failed.map(|e| {
+            if failed.is_some() {
                 std::mem::forget((running, done));
-                e
-            })
+            }
+            failed
         });
         let used = blocks.into_iter().filter_map(OnceLock::into_inner);
         if let Some(e) = result {
