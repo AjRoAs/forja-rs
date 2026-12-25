@@ -249,17 +249,13 @@ KERNEL __launch_bounds__(G, BY) name(GLOBAL float* o, GLOBAL float* o1, GLOBAL f
         : SUM4(c) : "r"((a)[0]), "r"((a)[1]), "r"(b))
 FN int nearest(float a) { int x; asm("cvt.rni.s32.f32 %0, %1;" : "=r"(x) : "f"(a)); return x; }
 
-// Each row of A as integers of 24 bits, relative to its largest value, in three digits: a = 65536 a2 + 256 a1 + a0, signed bytes.
-// v: m, k. o: [rows / 8][k / 32][32 lanes] of uint4, a2 of 4 elements, of the 4 that are 16 further, and the same of a1; then those
-// of uint2 with a0; then sums [k / 32][rows] of the runs, others of the first half of each, and a scale per row.
-KERNEL BOUNDS digits(GLOBAL idx* o, GLOBAL const float* a, Params p) {
-    SHARED idx r[GROUP / 32];
-    idx m = p.v[0], k = p.v[1], i = GROUP_ID, t = LOCAL_ID, rows = PADDED(m);
-    GLOBAL idx* o0 = o + rows * k / 2;
-    GLOBAL float* sums = (GLOBAL float*)(o0 + rows * k / 4);
-    idx most = 0;
-    if (i < m) {
-        a += i * k;
+// Rows of A as integers of 24 bits, relative to the largest value of each, in three digits: 65536 a2 + 256 a1 + a0, signed bytes.
+// The largest one becomes RANGE, a little under 127 * (65536 + 256 + 1), or a2 would not fit.
+#define RANGE 8355700.0f
+struct Range { float up, down; bool finite; };
+INLINE Range range(GLOBAL const float* a, idx k, bool some, LOCAL idx* r) {
+    idx t = LOCAL_ID, most = 0;
+    if (some) {
         for (idx l = t * 4; l < k; l += 4 * GROUP) {
             uint4 x = *(GLOBAL const uint4*)(a + l);
             idx u = x.x & 0x7FFFFFFFu, v = x.y & 0x7FFFFFFFu, y = x.z & 0x7FFFFFFFu, z = x.w & 0x7FFFFFFFu;
@@ -276,37 +272,165 @@ KERNEL BOUNDS digits(GLOBAL idx* o, GLOBAL const float* a, Params p) {
     if (t % 32 == 0) r[t / 32] = most;
     SYNC;
     UNROLL for (int f = 0; f < GROUP / 32; f++) most = most > r[f] ? most : r[f];
-    // The largest one becomes RANGE, a little under 127 * (65536 + 256 + 1), or a2 would not fit.
-#define RANGE 8355700.0f
-    bool finite = most < 0x7F800000u;
-    float top = most > 0x0D800000u ? AS_FLOAT(most) : AS_FLOAT(0x0D800000u), up = finite ? RANGE / top : 0.0f;
+    Range y;
+    y.finite = most < 0x7F800000u;
+    float top = AS_FLOAT(most > 0x0D800000u ? most : 0x0D800000u);
+    // A row with an infinity or a NaN gives NaN.
+    y.up = y.finite ? RANGE / top : 0.0f;
+    y.down = y.finite ? top / RANGE : AS_FLOAT(0x7FC00000u);
+    return y;
+}
+// The digits of four values, a word for each: d[0] of a2.
+INLINE void cut(const float (&v)[4], idx (&d)[3]) {
+    d[0] = d[1] = d[2] = 0;
+    UNROLL for (int f = 0; f < 4; f++) {
+        int n = nearest(v[f]), low = (signed char)n;
+        n = (n - low) >> 8;
+        int mid = (signed char)n;
+        n = (n - mid) >> 8;
+        d[0] |= (idx)(n & 255) << (8 * f);
+        d[1] |= (idx)(mid & 255) << (8 * f);
+        d[2] |= (idx)(low & 255) << (8 * f);
+    }
+}
+
+// For SPLIT. v: m, k. o: [rows / 8][k / 32][32 lanes] of uint4, a2 of 4 elements, of the 4 that are 16 further, and the same of a1;
+// then those of uint2 with a0; then sums [k / 32][rows] of the runs, others of the first half of each, and a scale per row.
+KERNEL BOUNDS digits(GLOBAL idx* o, GLOBAL const float* a, Params p) {
+    SHARED idx r[GROUP / 32];
+    idx m = p.v[0], k = p.v[1], i = GROUP_ID, t = LOCAL_ID, rows = PADDED(m);
+    GLOBAL idx* o0 = o + rows * k / 2;
+    GLOBAL float* sums = (GLOBAL float*)(o0 + rows * k / 4);
+    a += i * k;
+    Range y = range(a, k, i < m, r);
     for (idx l = t * 4; l < k; l += 4 * GROUP) {
         float4 x = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (i < m && finite) x = *(GLOBAL const float4*)(a + l);
-        float v[4] = {x.x * up, x.y * up, x.z * up, x.w * up};
-        idx d2 = 0, d1 = 0, d0 = 0;
-        UNROLL for (int f = 0; f < 4; f++) {
-            int n = nearest(v[f]), low = (signed char)n;
-            n = (n - low) >> 8;
-            int mid = (signed char)n;
-            n = (n - mid) >> 8;
-            d2 |= (idx)(n & 255) << (8 * f);
-            d1 |= (idx)(mid & 255) << (8 * f);
-            d0 |= (idx)(low & 255) << (8 * f);
-        }
+        if (i < m && y.finite) x = *(GLOBAL const float4*)(a + l);
+        float v[4] = {x.x * y.up, x.y * y.up, x.z * y.up, x.w * y.up};
+        idx d[3];
+        cut(v, d);
         idx half_ = l / 16 % 2, at = (i / 8 * (k / 32) + l / 32) * 32 + i % 8 * 4 + l / 4 % 4;
-        o[at * 4 + half_] = d2;
-        o[at * 4 + half_ + 2] = d1;
-        o0[at * 2 + half_] = d0;
+        o[at * 4 + half_] = d[0];
+        o[at * 4 + half_ + 2] = d[1];
+        o0[at * 2 + half_] = d[2];
         float s = v[0] + v[1] + (v[2] + v[3]);
-        UNROLL for (int d = 1; d < 4; d *= 2) s += __shfl_xor_sync(0xFFFFFFFFu, s, d);
+        UNROLL for (int f = 1; f < 4; f *= 2) s += __shfl_xor_sync(0xFFFFFFFFu, s, f);
         if (t % 8 == 0) sums[(k / 32 + l / 32) * rows + i] = s;
         s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
         if (t % 8 == 0) sums[l / 32 * rows + i] = s;
     }
-    // A row with an infinity or a NaN gives NaN.
-    if (t == 0) sums[rows * (k / 16) + i] = finite ? top / RANGE : AS_FLOAT(0x7FC00000u);
+    if (t == 0) sums[rows * (k / 16) + i] = y.down;
 }
+// For BYTES. o: of each row, a2 of all its elements, then a1 and a0; then a scale per row.
+KERNEL BOUNDS digit_rows(GLOBAL idx* o, GLOBAL const float* a, Params p) {
+    SHARED idx r[GROUP / 32];
+    idx m = p.v[0], k = p.v[1], i = GROUP_ID, t = LOCAL_ID;
+    GLOBAL float* scales = (GLOBAL float*)(o + m * (k / 4 * 3));
+    a += i * k;
+    o += i * (k / 4 * 3);
+    Range y = range(a, k, true, r);
+    for (idx l = t * 4; l < k; l += 4 * GROUP) {
+        float4 x = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (y.finite) x = *(GLOBAL const float4*)(a + l);
+        float v[4] = {x.x * y.up, x.y * y.up, x.z * y.up, x.w * y.up};
+        idx d[3];
+        cut(v, d);
+        UNROLL for (int f = 0; f < 3; f++) o[k / 4 * f + l / 4] = d[f];
+    }
+    if (t == 0) scales[i] = y.down;
+}
+
+// A block of Q8_0 as whole words: it starts at one or in the middle of one.
+struct Block8 {
+    idx a[9], odd;
+    DO void load(GLOBAL const ushort* w, idx b) {
+        odd = b % 2;
+        GLOBAL const idx* q = (GLOBAL const idx*)(w + (b * 17 - odd));
+        UNROLL for (int i = 0; i < 9; i++) a[i] = q[i];
+    }
+    DO float scale() const { return wide((ushort)(odd ? a[0] >> 16 : a[0])); }
+    DO idx codes(int i) const { return __funnelshift_rc(a[i], a[i + 1], odd ? 32 : 16); }
+};
+FN int dot4(idx a, idx b, int c) { int y; asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(y) : "r"(a), "r"(b), "r"(c)); return y; }
+// c[j] += the product of 16 elements of a row of A and those of each row of W, whose words start at `from`.
+template <int J> INLINE void dot16(int (&c)[J], GLOBAL const uint4* a, const Block8 (&w)[J], int from) {
+    uint4 x = *a;
+    UNROLL for (int j = 0; j < J; j++)
+        c[j] = dot4(x.x, w[j].codes(from), dot4(x.y, w[j].codes(from + 1), dot4(x.z, w[j].codes(from + 2), dot4(x.w, w[j].codes(from + 3), c[j]))));
+}
+
+// X rows of A, in F32 or in the digits of `digit_rows`, by those of Q8_0, with a block for each item: a warp reads 1088 bytes in a row of
+// J rows of W. For long rows, which are read up to a fifth faster than in pieces of 68 bytes. S warps share J rows.
+template <bool DIGITS, int X, int J, int S, int G>
+INLINE void lines(GLOBAL float* o, GLOBAL const float* a, GLOBAL const ushort* w, Params p, idx n, idx g, float* r) {
+    idx m = p.v[0], k = p.v[1], t = LOCAL_ID, lane = t % 32, share = t / 32 % S, team = t / 32 / S, blocks = k / 32;
+    idx i0 = g % p.v[3] * X, j0 = (g / p.v[3] * (G / 32 / S) + team) * J, line = DIGITS ? k / 4 * 3 : k;
+    GLOBAL const float* scales = a + m * line;
+    a += i0 * line;
+    float acc[J][X];
+    UNROLL for (int e = 0; e < J * X; e++) acc[e / X][e % X] = 0.0f;
+    if (j0 < n) {
+        idx down[J];
+        UNROLL for (int j = 0; j < J; j++) down[j] = (j0 + j < n ? j : 0) * (blocks * 17);
+        w += j0 * (blocks * 17);
+        Block8 now[J], next[J];
+        idx b = share * 32 + lane;
+        if (b < blocks) UNROLL for (int j = 0; j < J; j++) now[j].load(w + down[j], b);
+        while (b < blocks) {
+            idx later = b + 32 * S;
+            if (later < blocks) UNROLL for (int j = 0; j < J; j++) next[j].load(w + down[j], later);
+            UNROLL for (int i = 0; i < X; i++) {
+                GLOBAL const float* from = a + (i0 + i < m ? i : 0) * line;
+                float s[J];
+                if (DIGITS) {
+                    GLOBAL const uint4* x = (GLOBAL const uint4*)(from + b * 8);
+                    int hi[J], lo[J];
+                    UNROLL for (int j = 0; j < J; j++) hi[j] = lo[j] = 0;
+                    UNROLL for (int f = 0; f < 2; f++) dot16(hi, x + f, now, 4 * f);
+                    UNROLL for (int f = 0; f < 2; f++) dot16(lo, x + k / 16 + f, now, 4 * f);
+                    UNROLL for (int j = 0; j < J; j++) lo[j] <<= 8;
+                    UNROLL for (int f = 0; f < 2; f++) dot16(lo, x + k / 8 + f, now, 4 * f);
+                    UNROLL for (int j = 0; j < J; j++) s[j] = FMA((float)hi[j], 65536.0f, (float)lo[j]);
+                } else {
+                    UNROLL for (int j = 0; j < J; j++) s[j] = 0.0f;
+                    UNROLL for (int f = 0; f < 8; f++) {
+                        float4 x = *(GLOBAL const float4*)(from + b * 32 + 4 * f);
+                        UNROLL for (int j = 0; j < J; j++) {
+                            idx c = now[j].codes(f);
+                            s[j] = DOT4(x, c, s[j]);
+                        }
+                    }
+                }
+                UNROLL for (int j = 0; j < J; j++) acc[j][i] = FMA(s[j], now[j].scale(), acc[j][i]);
+            }
+            UNROLL for (int j = 0; j < J; j++) now[j] = next[j];
+            b = later;
+        }
+    }
+    UNROLL for (int e = 0; e < J * X; e++) {
+        float s = acc[e / X][e % X];
+        UNROLL for (int d = 16; d > 0; d /= 2) s += __shfl_xor_sync(0xFFFFFFFFu, s, d);
+        acc[e / X][e % X] = s;
+        if (lane == 0) r[t / 32 * (J * X) + e] = s;
+    }
+    SYNC;
+    if (lane != 0 || share != 0) return;
+    UNROLL for (int e = 0; e < J * X; e++) {
+        float s = acc[e / X][e % X];
+        UNROLL for (int f = 1; f < S; f++) s += r[(team * S + f) * (J * X) + e];
+        idx i = i0 + e % X, j = j0 + e / X;
+        if (i < m && j < n) o[i * n + j] = DIGITS ? s * scales[i] : s;
+    }
+}
+// U is the blocks between two that start at a word, which `lines` knows.
+#define LINES_OF(DIGITS, name, T, X, J, U, S, G, BY) \
+KERNEL __launch_bounds__(G, BY) name(GLOBAL float* o, GLOBAL float* o1, GLOBAL float* o2, GLOBAL const float* a, WEIGHTS, Params p) { \
+    SHARED float r[G / 32 * J * X]; \
+    PICK \
+    lines<DIGITS, X, J, S, G>(o, a, w, p, n, g, r); \
+}
+#define LINES(name, T, X, J, U, S, G, BY) LINES_OF(false, name, T, X, J, U, S, G, BY)
+#define BYTES(name, T, X, J, U, S, G, BY) LINES_OF(true, name, T, X, J, U, S, G, BY)
 
 template <int E> struct Side { uint4 hi[E]; uint2 lo[E]; float2 s[E][2]; };
 

@@ -40,7 +40,9 @@ const PACKED: [(&str, DType); 24] = [
 /// A browser has no environment, so there the variable is read when the test is compiled.
 fn test_devices() -> Option<String> {
     let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));
-    std::env::var("FORJA_TEST_DEVICES").ok().or(fixed.map(String::from))
+    std::env::var("FORJA_TEST_DEVICES")
+        .ok()
+        .or(fixed.map(String::from))
 }
 
 /// `t` in this type, with an importance matrix of ones where the format needs one.
@@ -181,7 +183,13 @@ fn quantized_formats_match_ggml() {
                 let loose = loose(dtype);
                 let limit = match (on_host(&dev), dtype) {
                     // WebAssembly has no fused multiply-add, and without `std` none is used.
-                    (_, DType::F16) => if cfg!(any(target_arch = "wasm32", not(feature = "std"))) { 2e-6 } else { 1e-6 },
+                    (_, DType::F16) => {
+                        if cfg!(any(target_arch = "wasm32", not(feature = "std"))) {
+                            2e-6
+                        } else {
+                            1e-6
+                        }
+                    }
                     (_, DType::BF16) => 5e-3,
                     (true, _) => 1e-6,
                     _ => 1e-2 * loose,
@@ -350,8 +358,10 @@ fn large_products_keep_the_precision_of_f32() {
     if gpus.is_empty() {
         return;
     }
-    let (k, n) = (2560, 419);
-    for (_, dtype) in PACKED {
+    let n = 419;
+    // Long rows of `Q8_0` have their own kernels. 4160 gives some items one block more than others.
+    let long = std::iter::once((DType::Q8_0, 4160));
+    for (dtype, k) in PACKED.iter().map(|&(_, dtype)| (dtype, 2560)).chain(long) {
         let some = pack(&Tensor::randn(&[32, k], &mut rng, &cpu), dtype);
         // Neighbours differ, so that a row of another place shows.
         let order: Vec<u32> = (0..n as u32).map(|j| (j * 7 + j / 32) % 32).collect();
@@ -377,11 +387,16 @@ fn large_products_keep_the_precision_of_f32() {
                 let check = |y: &[f32], first: usize, count: usize| {
                     for (i, row) in rows.chunks(k).enumerate() {
                         for (r, base) in wide.chunks(k).enumerate() {
-                            let exact: f64 = row.iter().zip(base).map(|(&a, &b)| a as f64 * b as f64).sum();
+                            let exact: f64 = row
+                                .iter()
+                                .zip(base)
+                                .map(|(&a, &b)| a as f64 * b as f64)
+                                .sum();
                             let bound = 2e-7 * size(row) * size(base);
                             for j in (0..count).filter(|&j| order[first + j] as usize == r) {
                                 let got = y[i * count + j] as f64;
-                                let place = format!("{dtype:?} {m} rows on {dev:?}, [{i}, {first} + {j}]");
+                                let place =
+                                    format!("{dtype:?} {m} rows on {dev:?}, [{i}, {first} + {j}]");
                                 assert!((got - exact).abs() <= bound, "{place}: {got} for {exact}");
                             }
                         }
@@ -391,12 +406,20 @@ fn large_products_keep_the_precision_of_f32() {
                 // Several matrices at once. The large one gives the same bits as alone; small ones alone may
                 // go through another kernel, which adds in another order.
                 if m == 1 || m == 9 {
-                    let parts = [b.narrow(0, 0, 200), b.narrow(0, 200, 19), b.narrow(0, 219, 200)];
+                    let parts = [
+                        b.narrow(0, 0, 200),
+                        b.narrow(0, 200, 19),
+                        b.narrow(0, 219, 200),
+                    ];
                     let each = a.matmul_t_each(&[&b, &parts[0], &parts[1]]);
                     assert_eq!(each[0].to_vec(), y, "{dtype:?} {m} rows on {dev:?}");
                     let again = a.matmul_t_each(&[&b, &parts[2]]);
                     assert_eq!(again[0].to_vec(), y, "{dtype:?} {m} rows on {dev:?}");
-                    for (part, first, count) in [(&each[1], 0, 200), (&each[2], 200, 19), (&again[1], 219, 200)] {
+                    for (part, first, count) in [
+                        (&each[1], 0, 200),
+                        (&each[2], 200, 19),
+                        (&again[1], 219, 200),
+                    ] {
                         check(&part.to_vec(), first, count);
                     }
                 }
@@ -405,25 +428,38 @@ fn large_products_keep_the_precision_of_f32() {
     }
 }
 
-/// An infinity or a NaN spoils its row of the product, as in floats, and no other one.
+/// An infinity or a NaN spoils its row of the product, as in floats, and no other one. Not on the CPU, which
+/// rounds the activations to 8 bits and may lose it.
 #[test]
 fn what_is_not_finite_stays_in_its_row() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(26);
-    let (k, n) = (2560, 512);
-    let w = pack(&Tensor::randn(&[n, k], &mut rng, &cpu), DType::Q4K);
-    for m in [4, 16, 40] {
+    let n = 512;
+    for (dtype, k, m) in [
+        (DType::Q4K, 2560, 4),
+        (DType::Q4K, 2560, 16),
+        (DType::Q4K, 2560, 40),
+        (DType::Q8_0, 4160, 4),
+    ] {
+        let w = pack(&Tensor::randn(&[n, k], &mut rng, &cpu), dtype);
         let x = Tensor::randn(&[m, k], &mut rng, &cpu).to_vec();
         for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
             let mut y = x.clone();
             y[2 * k + 77] = bad;
-            for dev in devices() {
+            for dev in devices().into_iter().filter(|d| d.id() != "cpu") {
                 let w = w.to_device(&dev);
-                let product = |v: &[f32]| Tensor::from_vec(v.to_vec(), &[m, k], &dev).matmul_t(&w).to_vec();
+                let product = |v: &[f32]| {
+                    Tensor::from_vec(v.to_vec(), &[m, k], &dev)
+                        .matmul_t(&w)
+                        .to_vec()
+                };
                 let (good, got) = (product(&x), product(&y));
                 for (i, (good, got)) in good.chunks(n).zip(got.chunks(n)).enumerate() {
                     if i == 2 {
-                        assert!(got.iter().all(|v| !v.is_finite()), "{bad} in {m} rows on {dev:?}");
+                        assert!(
+                            got.iter().all(|v| !v.is_finite()),
+                            "{bad} in {m} rows on {dev:?}"
+                        );
                     } else {
                         assert_eq!(good, got, "row {i} of {m} with {bad} on {dev:?}");
                     }
@@ -1081,7 +1117,11 @@ fn operations_on_element_types() {
                 "on {dev:?}"
             );
             let sum = t.sum();
-            let result = if dev.computes(dtype) { dtype } else { DType::I32 };
+            let result = if dev.computes(dtype) {
+                dtype
+            } else {
+                DType::I32
+            };
             assert_eq!(sum.dtype(), result);
             assert_eq!(
                 sum.item() as i32,

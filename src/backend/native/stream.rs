@@ -12,13 +12,22 @@ pub(super) const MOST: usize = 3;
 /// Weights, with up to 16 rows of activations, from which cutting the activations in digits, a launch of 3 us, pays off.
 const WORTH: usize = 1 << 20;
 
+/// The macros of `stream.c`, which say what each one is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Few,
+    Lines,
+    Split,
+    Bytes,
+}
+
 /// The parameters of a kernel of `stream.c`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Form {
-    split: bool,
+    kind: Kind,
     /// Rows of activations of a tile.
     rows: usize,
-    /// Tiles of 16 rows of weights of 32 items; of 8 without `split`.
+    /// Tiles of rows of weights of 32 items: of 8 in `Few`, 16 in `Split` and one in the others.
     tall: usize,
     /// Runs of 32 weights that are read together.
     runs: usize,
@@ -31,7 +40,7 @@ struct Form {
 
 const fn few(tall: usize, runs: usize, shares: usize, group: usize, fit: usize) -> Form {
     Form {
-        split: false,
+        kind: Kind::Few,
         rows: 1,
         tall,
         runs,
@@ -49,7 +58,7 @@ const fn split(
     fit: usize,
 ) -> Form {
     Form {
-        split: true,
+        kind: Kind::Split,
         rows,
         tall,
         runs,
@@ -59,17 +68,39 @@ const fn split(
     }
 }
 
+/// `Lines` for a row and `Bytes` for more.
+const fn lines(rows: usize, tall: usize, shares: usize, group: usize, fit: usize) -> Form {
+    let kind = if rows == 1 { Kind::Lines } else { Kind::Bytes };
+    Form {
+        kind,
+        rows,
+        tall,
+        runs: 2,
+        shares,
+        group,
+        fit,
+    }
+}
+
 impl Form {
     fn name(&self, ty: &str) -> String {
-        let kind = if self.split { "split" } else { "few" };
-        format!("{kind}_{ty}_{}_{}", self.rows, self.tall).to_lowercase()
+        format!("{:?}_{ty}_{}_{}", self.kind, self.rows, self.tall).to_lowercase()
+    }
+    /// The kernel that prepares the activations.
+    fn digits(&self) -> Option<&'static str> {
+        match self.kind {
+            Kind::Few | Kind::Lines => None,
+            Kind::Split => Some("digits"),
+            Kind::Bytes => Some("digit_rows"),
+        }
     }
     /// The program, without the prelude.
     fn source(&self, ty: &str) -> String {
-        let (kind, rows) = if self.split {
-            ("SPLIT", self.rows / 8)
-        } else {
-            ("FEW", self.rows)
+        let (kind, rows) = match self.kind {
+            Kind::Few => ("FEW", self.rows),
+            Kind::Lines => ("LINES", self.rows),
+            Kind::Split => ("SPLIT", self.rows / 8),
+            Kind::Bytes => ("BYTES", self.rows),
         };
         let Form {
             tall,
@@ -87,7 +118,12 @@ impl Form {
     }
     /// Rows of weights of a group.
     fn across(&self) -> usize {
-        self.group / 32 / self.shares * self.tall * if self.split { 16 } else { 8 }
+        let tile = match self.kind {
+            Kind::Few => 8,
+            Kind::Split => 16,
+            Kind::Lines | Kind::Bytes => 1,
+        };
+        self.group / 32 / self.shares * self.tall * tile
     }
 }
 
@@ -121,20 +157,37 @@ fn forms(ty: DType) -> Option<[Option<Form>; 4]> {
     })
 }
 
+/// Elements of a row of `Q8_0` from which an item reads whole blocks, and the kernels that do so for a row and for up to 4.
+/// With rows of 2560 a single one gains nothing.
+const LONG: usize = 4096;
+const LONG_ROWS: [Form; 2] = [lines(1, 2, 4, 128, 4), lines(4, 2, 2, 64, 5)];
+
 fn plan(ty: DType, m: usize, k: usize, weights: usize) -> Option<Form> {
+    if ty == DType::Q8_0
+        && m <= 4
+        && k >= LONG
+        && k.is_multiple_of(64)
+        && (m == 1 || weights >= WORTH)
+    {
+        return Some(LONG_ROWS[(m > 1) as usize]);
+    }
     let form = forms(ty)?[match m {
         1 => 0,
         2..=8 => 1,
         9..=32 => 2,
         _ => 3,
     }]?;
-    (k.is_multiple_of(32 * form.runs) && (!form.split || weights.max(weights * m / 16) >= WORTH)).then_some(form)
+    (k.is_multiple_of(32 * form.runs)
+        && (form.digits().is_none() || weights.max(weights * m / 16) >= WORTH))
+        .then_some(form)
 }
 
 /// The digits of some activations, for the next product that reads them: where these are, their rows
 /// and columns, and the memory of the digits.
 pub(super) struct Digits {
     of: u64,
+    /// The kernel that made them, which decides their order.
+    by: &'static str,
     shape: [usize; 2],
     size: usize,
     mem: u64,
@@ -157,25 +210,32 @@ impl Memory {
 
 impl Native {
     /// The digits of `a`, taken out of the memory while they are used.
-    fn digits(&self, a: u64, shape: [usize; 2]) -> Option<Digits> {
-        if let Some(h) = lock(&self.0.digits).take_if(|h| h.of == a && h.shape == shape) {
+    fn digits(&self, by: &'static str, a: u64, shape: [usize; 2]) -> Option<Digits> {
+        if let Some(h) =
+            lock(&self.0.digits).take_if(|h| h.of == a && h.by == by && h.shape == shape)
+        {
             return Some(h);
         }
         let [m, k] = shape;
-        let index = self.kernel_named("digits", |name| Kernel {
+        let index = self.kernel_named(by, |name| Kernel {
             name: name.into(),
             c: Some(digits_source()),
             ptx: packed::embedded(PTX, name).map(String::from),
             ..Default::default()
         })?;
-        let rows = m.next_multiple_of(if m > 32 { 32 } else { 16 });
-        let out = self.alloc(rows * k / 4 * 3 + rows * (k / 16) + rows);
+        // `digits` fills whole tiles and adds up the runs.
+        let (rows, sums) = match by {
+            "digits" => (m.next_multiple_of(if m > 32 { 32 } else { 16 }), k / 16),
+            _ => (m, 0),
+        };
+        let out = self.alloc(rows * (k / 4 * 3 + sums + 1));
         self.launch(index, &[out.mem, a], params([m, k]), rows);
         let out = std::mem::ManuallyDrop::new(out);
         // SAFETY: the owner is not used again; `Digits` gives the memory back.
         drop(unsafe { std::ptr::read(&out.owner) });
         Some(Digits {
             of: a,
+            by,
             shape,
             size: out.size,
             mem: out.mem,
@@ -197,7 +257,8 @@ impl Native {
     /// Whether [`Native::streamed`] multiplies `m` rows by so many weights. Then nobody has to open them
     /// first: that is slower with any number of rows.
     pub(super) fn streams(&self, ty: DType, m: usize, k: usize, weights: usize) -> bool {
-        self.0.driver.instruction() == Some(Instruction::Tensor) && plan(ty, m, k, weights).is_some()
+        self.0.driver.instruction() == Some(Instruction::Tensor)
+            && plan(ty, m, k, weights).is_some()
     }
 
     /// The products of the same activations with up to [`MOST`] matrices, in one launch.
@@ -224,10 +285,9 @@ impl Native {
             .downcast_ref::<NativeBuf>()
             .expect("a buffer of this device")
             .mem;
-        let digits = if form.split {
-            Some(self.digits(from, [m, k])?)
-        } else {
-            None
+        let digits = match form.digits() {
+            Some(by) => Some(self.digits(by, from, [m, k])?),
+            None => None,
         };
         let from = digits.as_ref().map_or_else(|| raw(a), |h| h.mem);
         let along = m.div_ceil(form.rows);
@@ -236,7 +296,13 @@ impl Native {
                 self.in_columns(m, *n, along, form.across(), |out, first, groups| {
                     let w = raw(ws[0]) + ty.bytes(first * k) as u64;
                     let p = params([m, k, *n, along, u32::MAX as usize, 0, u32::MAX as usize, 0]);
-                    self.launch_of(form.group, index, &[out, out, out, from, w, w, w], p, groups);
+                    self.launch_of(
+                        form.group,
+                        index,
+                        &[out, out, out, from, w, w, w],
+                        p,
+                        groups,
+                    );
                 }),
             ],
             _ => {
@@ -355,7 +421,9 @@ mod tests {
 
     /// Every kernel there is: name and program.
     fn all() -> Vec<(String, String)> {
-        let mut all = vec![("digits".into(), custom_source(&digits_source()))];
+        let digits = |name: &str| (name.into(), custom_source(&digits_source()));
+        let mut all = vec![digits("digits"), digits("digit_rows")];
+        all.extend(LONG_ROWS.map(|form| (form.name("Q8_0"), custom_source(&form.source("Q8_0")))));
         for (ty, id) in packed::TYPES {
             for form in forms(ty).into_iter().flatten().flatten() {
                 all.push((form.name(id), custom_source(&form.source(id))));
