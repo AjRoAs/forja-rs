@@ -266,7 +266,8 @@ mod text {
 
 /// The names of the formulas in the C dialect of `native/kernels.c`. The logarithms of ROCm carry twice
 /// the digits and took a Radeon 880M longer than its memory does, so there they are those of
-/// `cpu_curve.rs`.
+/// `cpu_curve.rs`. The `erfc` of NVIDIA's OpenCL took a third longer than the memory of an RTX 5060 Ti
+/// with `F16`, so OpenCL has the one of the shaders.
 #[cfg(feature = "native")]
 pub(crate) const C_FN: &str = "\
 #define sel(c, a, b) ((c) ? (a) : (b))
@@ -278,7 +279,24 @@ pub(crate) const C_FN: &str = "\
 #define f_sqrt(x) F(sqrt)(x)
 #define f_tanh(x) F(tanh)(x)
 #define f_gelu_tanh(x) gelu_tanh(x)
+#ifdef __OPENCL_VERSION__
+FN float f_erfc(float x) {
+    float z = fabs(x), t = 1.0f / FMA(0.5f, z, 1.0f), y = 0.17087277f;
+    y = fma(y, t, -0.82215223f);
+    y = fma(y, t, 1.48851587f);
+    y = fma(y, t, -1.13520398f);
+    y = fma(y, t, 0.27886807f);
+    y = fma(y, t, -0.18628806f);
+    y = fma(y, t, 0.09678418f);
+    y = fma(y, t, 0.37409196f);
+    y = fma(y, t, 1.00002368f);
+    y = fma(y, t, -1.26551223f);
+    y = z > 11.0f ? 0.0f : t * exp(fma(-z, z, y));
+    return x != x ? x : x < 0.0f ? 2.0f - y : y;
+}
+#else
 #define f_erfc(x) F(erfc)(x)
+#endif
 #define f_round(x) F(rint)(x)
 #define f_trunc(x) F(trunc)(x)
 #define f_ceil(x) F(ceil)(x)
