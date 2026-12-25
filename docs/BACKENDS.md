@@ -496,7 +496,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **LSTM en WGSL, un lanzamiento por paso:** los hilos que corren juntos llevan los mismos pesos para varias secuencias y los leen una sola vez. Releerlos para cada secuencia era casi todo el tiempo.
 - **Recurrentes en NVIDIA** (CUDA, OpenCL y Vulkan). Las demás GPU siguen con un lanzamiento por paso y los pesos en memoria de grupo.
   - **Capas pequeñas, una secuencia entera por lanzamiento** (`native/recurrent_whole.c`, `gpu/recurrent_whole.rs`): hasta 128 unidades y 384 filas de pesos entre todas las secuencias. Un grupo por secuencia; cada elemento guarda sus filas de pesos en registros de un paso al siguiente, como hace cuDNN. En Vulkan las unidades tienen que ser múltiplo de 4.
-  - **Capas grandes, un lanzamiento por paso** (`native/recurrent_tiles.c`, `gpu/recurrent_tiles.rs`): cada elemento multiplica bloques de 4 filas por 4 secuencias y lee pesos y estados de la caché, sin copiarlos a memoria de grupo. Unidades múltiplo de 4.
+  - **Capas grandes, un lanzamiento por paso** (`native/recurrent_tiles.c`, `gpu/recurrent_tiles.rs`): cada elemento multiplica bloques de 4 filas por 4 secuencias y lee pesos y estados de la caché, sin copiarlos a memoria de grupo. Unidades múltiplo de 4. Más allá de la última columna los pesos son 0 y el índice se recorta: con una condición por lectura, un paso en OpenCL tardaba 1,3 veces más.
   - **En WGSL sin condiciones en el bucle:** con una por lectura, un paso tardaba unas 2,6 veces más. Los pesos se rellenan con ceros y los índices se recortan.
 - **FFT en memoria de grupo** (`src/backend/fft/`):
   - **Longitudes comunes** (`fixed.rs`, solo CUDA, HIP y OpenCL): un kernel por longitud y modo, con los sitios ya calculados.

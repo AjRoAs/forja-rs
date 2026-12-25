@@ -49,8 +49,27 @@ impl Tensor {
             grad.into_iter().map(Some).collect()
         });
         let part = |from: usize, len: usize| all.narrow(0, from, len);
-        let y = part(0, rows * time).reshape(&[rows, time, hidden]);
+        let y = if keep || z.device().0.host(&all.0.buf).is_some() {
+            part(0, rows * time).reshape(&[rows, time, hidden])
+        } else {
+            // The start of a buffer needs no copy.
+            Tensor::leaf(z.device(), all.0.buf.clone(), vec![rows, time, hidden], false)
+        };
         Some([y, part(rows * time, rows), part(rows * (time + 1), rows)])
+    }
+
+    /// From outputs `[dirs * batch, time, hidden]`, the input of the next layer once for each direction,
+    /// `[dirs, batch * time, dirs * hidden]`, in one copy. `None` with gradients or on the CPU.
+    pub(crate) fn next_inputs(&self, dirs: usize) -> Option<Tensor> {
+        let &[rows, time, hidden] = self.shape() else { return None };
+        let device = &self.device().0;
+        if self.0.requires_grad || self.dtype() != DType::F32 || self.len() == 0 || device.host(&self.0.buf).is_some() {
+            return None;
+        }
+        let steps = rows / dirs * time;
+        let view = View { offset: 0, sizes: vec![dirs, steps, dirs, hidden], strides: vec![0, hidden, steps * hidden, 1] };
+        let buf = device.gather(&self.0.buf, &view);
+        Some(Tensor::leaf(self.device(), buf, vec![dirs, steps, dirs * hidden], false))
     }
 }
 

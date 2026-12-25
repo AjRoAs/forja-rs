@@ -109,10 +109,12 @@ fn whole(
     let &[batch, time, _] = x.shape() else { return None };
     let hidden = weights.first()?[1].get().shape()[1];
     let (mut x, mut states) = (x.clone(), [Vec::new(), Vec::new()]);
+    // The input of a layer once for each direction, if the one before left it so.
+    let mut twice: Option<Tensor> = None;
     for (l, layer) in weights.chunks(dirs).enumerate() {
         let all = |i: usize| concat(&layer.iter().map(|w| w[i].get()).collect::<Vec<_>>(), 0);
         // The products with the input, of one direction after the other.
-        let (wide, input) = (cell.gates() * hidden, x.shape()[2]);
+        let (wide, input) = (cell.gates() * hidden, layer[0][0].get().shape()[1]);
         let z = if dirs == 1 {
             x.matmul_t(&all(0))
         } else if x.device() == &Device::cpu() {
@@ -120,7 +122,8 @@ fn whole(
             z.reshape(&[batch, time, dirs, wide]).permute(&[2, 0, 1, 3]).reshape(&[dirs * batch, time, wide])
         } else {
             // A batch saves a GPU turning the result, which is much larger than two copies of the input.
-            let x = x.reshape(&[1, batch * time, input]).expand(&[dirs, batch * time, input]);
+            let once = || x.reshape(&[1, batch * time, input]).expand(&[dirs, batch * time, input]);
+            let x = twice.take().unwrap_or_else(once);
             x.matmul_transposed(&all(0).reshape(&[dirs, wide, input]), false, true).reshape(&[dirs * batch, time, wide])
         };
         let first = state.map(|s| concat(&(0..dirs).map(|d| initial(s, dirs * l + d, &x, hidden)).collect::<Vec<_>>(), 0));
@@ -128,7 +131,11 @@ fn whole(
         let bias = Tensor::cat(&[&state_bias, &input_bias], 1);
         let w = all(1).reshape(&[dirs, wide, hidden]);
         let [y, h, c] = Tensor::recurrent(cell, &z, &w, &bias, first.each_ref(), reverse && dirs == 1)?;
-        x = if dirs > 1 {
+        let last = (l + 1) * dirs == weights.len();
+        twice = if dirs > 1 && !last { y.next_inputs(dirs) } else { None };
+        x = if twice.is_some() {
+            x
+        } else if dirs > 1 {
             y.reshape(&[dirs, batch, time, hidden]).permute(&[1, 2, 0, 3]).reshape(&[batch, time, dirs * hidden])
         } else {
             y
