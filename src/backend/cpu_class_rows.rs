@@ -231,3 +231,54 @@ pub(super) fn softmax_grad(inputs: &[&[u32]], p: &[u32], out: &mut [u32]) {
         softmax_slopes_best(&y[start..][..len], &g[start..][..len], n, p[2] != 0, part);
     });
 }
+
+/// `norm_grad` of `native/class_rows.c` for some rows of `n` values `x`, with `scale` empty if there is none.
+#[inline(always)]
+fn norm_slopes<const FMA: bool>(x: &[f32], g: &[f32], scale: &[f32], n: usize, eps: f32, out: &mut [f32]) {
+    // The sums of `f` of the two rows, a register of lanes at a time.
+    #[inline(always)]
+    fn sums(x: &[f32], h: &[f32], f: impl Fn(f32, f32) -> [f32; 2]) -> [f32; 2] {
+        let (mut a, mut b) = ([0.0f32; LANES], [0.0f32; LANES]);
+        let ((xs, x_tail), (hs, h_tail)) = (x.as_chunks::<LANES>(), h.as_chunks::<LANES>());
+        for (x, h) in xs.iter().zip(hs) {
+            for i in 0..LANES {
+                let [p, q] = f(x[i], h[i]);
+                a[i] += p;
+                b[i] += q;
+            }
+        }
+        for (i, (&x, &h)) in x_tail.iter().zip(h_tail).enumerate() {
+            let [p, q] = f(x, h);
+            a[i] += p;
+            b[i] += q;
+        }
+        [a, b].map(|v| v.iter().sum::<f32>() / x.len() as f32)
+    }
+    for ((x, g), o) in x.chunks_exact(n).zip(g.chunks_exact(n)).zip(out.chunks_exact_mut(n)) {
+        if scale.is_empty() {
+            o.copy_from_slice(g);
+        } else {
+            for ((o, &g), &w) in o.iter_mut().zip(g).zip(scale) {
+                *o = g * w;
+            }
+        }
+        let [mean, d] = sums(x, o, |x, h| [x, h]);
+        let [var, k] = sums(x, o, |x, h| [(x - mean) * (x - mean), (x - mean) * h]);
+        let v = 1.0 / (var + eps);
+        let (k, inv) = (k * v, v.sqrt());
+        for (o, &x) in o.iter_mut().zip(x) {
+            *o = (*o - d - (x - mean) * k) * inv;
+        }
+    }
+}
+widest_fma!(norm_slopes_best, norm_slopes, (x: &[f32], g: &[f32], scale: &[f32], n: usize, eps: f32, out: &mut [f32]));
+
+pub(super) fn norm_grad(inputs: &[&[u32]], p: &[u32], out: &mut [u32]) {
+    let (x, g, n) = (floats(inputs[0]), floats(inputs[1]), p[1] as usize);
+    let scale = if p[3] != 0 { &floats(inputs[2])[..n] } else { &[] };
+    let out: &mut [f32] = bytemuck::cast_slice_mut(out);
+    for_rows(out, n, |start, part| {
+        let len = part.len();
+        norm_slopes_best(&x[start..][..len], &g[start..][..len], scale, n, f32::from_bits(p[2]), part);
+    });
+}

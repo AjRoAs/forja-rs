@@ -110,6 +110,32 @@ impl Tensor {
         Some(Tensor::leaf(self.device(), buf, self.shape().to_vec(), false))
     }
 
+    /// The last axis normalized, times `scale` plus `shift`, for tensors that want gradients: one pass, and
+    /// another for the gradient of this tensor. `None` where the device or the types do not allow it.
+    pub(crate) fn normalize_tracked(&self, eps: f32, scale: &Tensor, shift: Option<&Tensor>) -> Option<Tensor> {
+        let n = *self.shape().last()?;
+        let (own, by) = (shift.map(Tensor::detach), scale.detach());
+        let y = self.detach().normalize_scaled(self.len() / n.max(1), eps, &by, own.as_ref(), 1)?;
+        let mut parents = vec![self, scale];
+        parents.extend(shift);
+        let wanted: Vec<bool> = parents.iter().map(|t| t.0.requires_grad).collect();
+        Some(Tensor::op(y.0.buf.clone(), self.shape().to_vec(), &parents, move |p, _, g| {
+            let (x, scale) = (&p[0], &p[1]);
+            let gx = wanted[0].then(|| {
+                sequence::norm_slope(x, g, Some(scale), n, eps).unwrap_or_else(|| {
+                    // With h = g scale and z the normalized x: (h - mean(h) - z mean(h z)) / std.
+                    let (h, z) = (g * scale, x.normalize(&[-1], eps));
+                    let inv = (x.var_axes(&[-1]) + eps).sqrt().recip();
+                    &(&(&h - &h.mean_axis(-1)) - &(&z * &(&h * &z).mean_axis(-1))) * &inv
+                })
+            });
+            let by = wanted[1].then(|| (g * &x.normalize(&[-1], eps)).sum_to(scale.shape()));
+            let mut all = vec![gx, by];
+            all.extend(p.get(2).map(|s| wanted[2].then(|| g.sum_to(s.shape()))));
+            all
+        }))
+    }
+
     /// The last axis normalized without leaving the type of this tensor, which is a narrow one.
     /// Without gradients: those are computed in `F32`. The scale and the shift are in `F32` or in
     /// that type.
@@ -163,6 +189,9 @@ impl Tensor {
         crate::profile::work(0, 8 * self.len());
         let shape = self.shape().to_vec();
         Some(Tensor::op(buf, shape.clone(), &[self], move |x, y, g| {
+            if let Some(gx) = sequence::norm_slope(&x[0], g, None, n, eps) {
+                return vec![Some(gx)];
+            }
             // (g - mean(g) - y mean(g y)) / std, per row.
             let (x, y, g) = (x[0].reshape(&[rows, n]), y.reshape(&[rows, n]), g.reshape(&[rows, n]));
             let inv = (x.var_axes(&[1]) + eps).sqrt().recip();

@@ -488,3 +488,36 @@ pub(super) fn softmax_slope(y: &Tensor, g: &Tensor, n: usize, log: bool) -> Opti
         Tensor::dispatch(&shader, &inputs, &[across, r, w, log as u32], [across, down, 1], y.shape(), DType::F32)
     })
 }
+
+/// The gradient of the rows of `n` values of `x` normalized, `(x - mean) / sqrt(var + eps)`, and then scaled,
+/// from that of the result, in one pass. `None` where the caller has to compose it.
+pub(super) fn norm_slope(x: &Tensor, g: &Tensor, scale: Option<&Tensor>, n: usize, eps: f32) -> Option<Tensor> {
+    let scale = scale.unwrap_or(x);
+    let floats = [x, g, scale].iter().all(|t| t.dtype() == DType::F32);
+    if !floats || x.is_empty() || tracked(&[g]) || x.len() != g.len() {
+        return None;
+    }
+    let rows = x.len() / n;
+    let [Ok(r), Ok(w), Ok(_)] = [rows, n, x.len()].map(u32::try_from) else { return None };
+    let fits = |k: usize| n * k <= 4 * sequences::ROWS;
+    let together = if fits(16) { 16 } else if fits(4) { 4 } else { 1 };
+    let scaled = !Arc::ptr_eq(&scale.0, &x.0) as u32;
+    let inputs = [&x.detach(), &g.detach(), &scale.detach()];
+    let p = [r, w, eps.to_bits(), scaled, together];
+    Tensor::launch(sequences::norm_grad(), &inputs, &p, x.shape(), DType::F32).or_else(|| {
+        let shader = custom::Shader {
+            name: "norm_grad",
+            output: "f32",
+            inputs: &["f32", "f32", "f32"],
+            source: &|| include_str!("../backend/gpu/norm_grad.wgsl").into(),
+        };
+        let across = r.min(65535);
+        let down = r.div_ceil(across);
+        // As in `softmax_slope`.
+        if down > 65535 || n < 16 {
+            return None;
+        }
+        let p = [across, r, w, eps.to_bits(), scaled];
+        Tensor::dispatch(&shader, &inputs, &p, [across, down, 1], x.shape(), DType::F32)
+    })
+}

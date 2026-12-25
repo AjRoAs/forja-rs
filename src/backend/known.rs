@@ -165,6 +165,13 @@ mod tests {
         // Teams whose items cannot hold their part of a row, and sizes of teams that there are not.
         assert!(!slope(&[3000, 3000], &[2, 1500, 0, 4], 3000) && !slope(&[24, 24], &[6, 4, 1, 0], 24));
 
+        let norm = |inputs: &[usize], p: &[u32], out| of("norm_grad").fits(inputs, p, out, false);
+        assert!(norm(&[24, 24, 4], &[6, 4, 0, 1, 16], 24) && norm(&[24, 24, 1], &[6, 4, 0, 0, 1], 24));
+        assert!(!norm(&[23, 24, 4], &[6, 4, 0, 1, 16], 24) && !norm(&[24, 23, 4], &[6, 4, 0, 1, 16], 24));
+        assert!(!norm(&[24, 24, 3], &[6, 4, 0, 1, 16], 24) && !norm(&[24, 24, 4], &[6, 4, 0, 2, 16], 24));
+        assert!(!norm(&[24, 24, 4], &[6, 4, 0, 1, 0], 24) && !norm(&[24, 24, 4], &[6, 4, 0, 1, 1], 20));
+        assert!(!norm(&[3000, 3000, 1500], &[2, 1500, 0, 1, 4], 3000));
+
         // 3 signals of 67 points through transforms of 256, 8 in a group, with radices 16 and 16.
         let p = [3, 256, 8, 0, 0, 1, 4, 67, 2, 0xff];
         let chirp = |inputs: &[usize], p: &[u32], out| of("fft_chirp").fits(inputs, p, out, false);

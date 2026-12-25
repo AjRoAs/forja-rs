@@ -1128,6 +1128,15 @@ fn each_takes_one_pass_from_the_first_call() {
         for (name, f, ..) in pairs().into_iter().filter(|p| counts && p.0 != "prelu") {
             assert_eq!(launches(&|| f(&x, &one)), 1, "{name} on {d:?}");
         }
+        if counts {
+            // Composed, a layer normalization with gradients took three passes, and twelve back.
+            let (x, scale) = (x.requires_grad(), Tensor::ones(&[100], &d));
+            let run = || forja::nn::layer_norm_scaled(&x, 1e-5, &scale, None);
+            assert_eq!(launches(&run), 1, "layer_norm on {d:?}");
+            let y = run();
+            let back = launches(&|| y.backward_with(&one).get(&x).unwrap().clone());
+            assert_eq!(back, 1, "gradient of layer_norm on {d:?}");
+        }
         for ty in [DType::F16, DType::BF16] {
             let x = x.to_dtype(ty);
             for (name, f) in [

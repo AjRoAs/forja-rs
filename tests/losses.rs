@@ -651,6 +651,49 @@ fn cross_entropy_of_rows_matches_double_precision() {
     }
 }
 
+/// The gradients of a layer normalization, which a kernel computes by rows, against `F64`.
+#[test]
+fn layer_norm_gradients_match_double_precision() {
+    let cpu = Device::cpu();
+    for dev in devices() {
+        let mut rng = Rng::new(13);
+        for (rows, n) in [(1, 1), (100, 3), (5, 15), (17, 16), (33, 63), (18, 64), (7, 65), (5, 256), (6, 257), (3, 1024), (2, 1025), (3, 5000), (70000, 17)] {
+            // Rows with different scales, away from 0.
+            let x = &(&Tensor::randn(&[rows, n], &mut rng, &cpu) * &Tensor::uniform(&[rows, 1], 0.1, 1.0, &mut rng, &cpu)) + 2.0;
+            let g = Tensor::randn(&[rows, n], &mut rng, &cpu);
+            let (w, b) = (Tensor::randn(&[n], &mut rng, &cpu), Tensor::randn(&[n], &mut rng, &cpu));
+            let run = |d: &Device, ty: DType, shifted: bool| {
+                let [x, w, b] = [&x, &w, &b].map(|t| t.to_device(d).to_dtype(ty).requires_grad());
+                let y = forja::nn::layer_norm_scaled(&x, 1e-2, &w, shifted.then_some(&b));
+                let grads = y.backward_with(&g.to_device(d).to_dtype(ty));
+                let mut all = vec![y.detach()];
+                all.extend([&x, &w, &b][..2 + shifted as usize].iter().map(|t| grads.get(t).unwrap().clone()));
+                all.iter().map(|t| t.to_device(&cpu).to_dtype(DType::F32)).collect::<Vec<_>>()
+            };
+            for shifted in [false, true] {
+                let (got, want) = (run(&dev, DType::F32, shifted), run(&cpu, DType::F64, shifted));
+                for (what, (got, want)) in ["result", "x", "scale", "shift"].iter().zip(got.iter().zip(&want)) {
+                    close(&format!("{what} of {rows}x{n}, {shifted}"), got, want, 1e-5);
+                }
+            }
+            // Without a scale.
+            let run = |d: &Device, ty: DType| {
+                let x = x.to_device(d).to_dtype(ty).requires_grad();
+                let y = x.normalize(&[-1], 1e-2);
+                let g = y.backward_with(&g.to_device(d).to_dtype(ty)).get(&x).unwrap().clone();
+                g.to_device(&cpu).to_dtype(DType::F32)
+            };
+            let (got, want) = (run(&dev, DType::F32), run(&cpu, DType::F64));
+            close(&format!("{rows}x{n} without a scale"), &got, &want, 1e-5);
+        }
+        // A row that is not a number spoils no other.
+        let x = Tensor::from_vec([vec![f32::NAN; 40], (0..40).map(|i| i as f32).collect()].concat(), &[2, 40], &dev);
+        let (x, w) = (x.requires_grad(), Tensor::ones(&[40], &dev));
+        let g = forja::nn::layer_norm_scaled(&x, 1e-5, &w, None).square().sum().backward().get(&x).unwrap().to_vec();
+        assert!(g[..40].iter().all(|v| v.is_nan()) && g[40..].iter().all(|v| v.is_finite()), "{dev:?}: {g:?}");
+    }
+}
+
 /// The gradients of softmax and its logarithm, which a kernel computes by rows, against `F64`.
 #[test]
 fn softmax_gradients_match_double_precision() {

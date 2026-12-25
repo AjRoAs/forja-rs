@@ -54,8 +54,8 @@ fn make(name: &str, c: &str, cpu: CpuKernel, inputs: &[&str], functions: &str, b
     }
 }
 
-fn all() -> &'static [Kernel; 7] {
-    static ALL: OnceLock<[Kernel; 7]> = OnceLock::new();
+fn all() -> &'static [Kernel; 8] {
+    static ALL: OnceLock<[Kernel; 8]> = OnceLock::new();
     let rows = |name: &str| Kernel {
         name: name.into(),
         cpu: Some(Arc::new(class_rows::class_rows)),
@@ -106,6 +106,13 @@ fn all() -> &'static [Kernel; 7] {
                 ..Kernel::default()
             },
             rows("class_rows_plain"),
+            Kernel {
+                name: "norm_grad".into(),
+                cpu: Some(Arc::new(class_rows::norm_grad)),
+                c: Some(CLASS_ROWS.into()),
+                ptx: Some(PTX.into()),
+                ..Kernel::default()
+            },
         ]
     })
 }
@@ -138,6 +145,13 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
         let all = mul(&[rows, n])?;
         let teams = together == 1 || ([4, 16].contains(&together) && n * together <= 4 * ROWS);
         return Some(all > 0 && log <= 1 && teams && out == all && have(&[all, all]));
+    }
+    if name == "norm_grad" {
+        let &[rows, n, _, scaled, together] = &p[..] else { return None };
+        let all = mul(&[rows, n])?;
+        let teams = together == 1 || ([4, 16].contains(&together) && n * together <= 4 * ROWS);
+        let scale = if scaled == 1 { n } else { 1 };
+        return Some(all > 0 && scaled <= 1 && teams && out == all && have(&[all, all, scale]));
     }
     if name.starts_with("class_rows") {
         let &[rows, n, smoothing, flags, ignored, ..] = &p[..] else { return None };
@@ -203,6 +217,9 @@ pub(crate) fn groups(k: &Kernel, values: &[u32]) -> Option<usize> {
     // Short rows go several in a group: CR_TEAM and CR_DEEP of class_rows.c.
     if rows && values[1] <= 64 * 16 {
         return Some(values[0].div_ceil(4) as usize);
+    }
+    if same(k, norm_grad()) {
+        return Some(values[0].div_ceil(values[4]) as usize);
     }
     match own {
         true => Some(values[0] as usize),
@@ -319,6 +336,11 @@ pub(crate) fn class_rows_grad() -> &'static Kernel {
 /// `native/class_rows.c`.
 pub(crate) fn softmax_grad() -> &'static Kernel {
     &all()[5]
+}
+/// The gradient of a normalization of rows, from its input, the gradient of the result and a scale of that
+/// result, any buffer if there is none. Parameters as in `native/class_rows.c`.
+pub(crate) fn norm_grad() -> &'static Kernel {
+    &all()[7]
 }
 
 fn floats(words: &[u32]) -> &[f32] {

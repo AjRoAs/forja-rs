@@ -381,6 +381,9 @@ pub fn layer_norm_scaled(x: &Tensor, eps: f32, scale: &Tensor, shift: Option<&Te
     if let Some(y) = x.normalize_scaled(x.len() / n.max(1), eps, scale, shift, 1) {
         return y;
     }
+    if let Some(y) = x.normalize_tracked(eps, scale, shift) {
+        return y;
+    }
     if scale.dtype() == x.dtype()
         && let Some(y) = x.narrow_norm(crate::backend::NormKind::Layer, eps, Some(&scale.reshape(&[n])), shift)
     {

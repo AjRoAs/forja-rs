@@ -257,3 +257,82 @@ KERNEL softmax_grad(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* 
     CR_REDUCE(1, sum, 0)
     for (idx j = t; j < n; j += GROUP) o[j] = SG_SLOPE(a[j], b[j]);
 }
+
+// The gradient of (x - mean) / sqrt(var + eps) over rows of n values, a, from that of the result, b, times
+// c if it is scaled: with h that product and z the result, (h - mean(h) - z mean(h z)) / sqrt(var + eps).
+// Parameters: rows, n, eps, whether scaled, and rows that a group takes, as in `softmax_grad`.
+// Joins the two sums of each team.
+#define NG_JOIN(TEAM, SIDE_) { \
+        CR_LOCAL float *q = r + (t - u), *w = r + GROUP + (t - u); \
+        q[u] = s[0]; \
+        w[u] = s[1]; \
+        CR_SYNC; \
+        if (u < (SIDE_)) { \
+            float s_ = 0.0f, t_ = 0.0f; \
+            CR_UNROLL for (int l = 0; l < (SIDE_); l++) { s_ += q[u * (SIDE_) + l]; t_ += w[u * (SIDE_) + l]; } \
+            q[u * (SIDE_)] = s_; \
+            w[u * (SIDE_)] = t_; \
+        } \
+        CR_SYNC; \
+        if (u == 0) { \
+            float s_ = 0.0f, t_ = 0.0f; \
+            CR_UNROLL for (int l = 0; l < (SIDE_); l++) { s_ += q[l * (SIDE_)]; t_ += w[l * (SIDE_)]; } \
+            q[0] = s_; \
+            w[0] = t_; \
+        } \
+        CR_SYNC; \
+        s[0] = q[0]; \
+        s[1] = w[0]; \
+        CR_SYNC; \
+    }
+// From the sums of x and h to their means, and from those of (x - mean)^2 and (x - mean) h to what multiplies.
+#define NG_MEANS float m = s[0] / (float)n, d = s[1] / (float)n; s[0] = s[1] = 0.0f;
+#define NG_FACTORS float v = 1.0f / (s[0] / (float)n + eps), k = s[1] / (float)n * v; v = F(sqrt)(v);
+#define NG_TEAM(TEAM, SIDE_) { \
+        idx u = t % (TEAM), row = GROUP_ID * (GROUP / (TEAM)) + t / (TEAM); \
+        bool in = row < rows; \
+        CR_UNROLL for (int e = 0; e < CR_KEPT; e++) { \
+            idx j = u + e * (TEAM); \
+            bool there = in && j < n; \
+            x[e] = there ? a[row * n + j] : 0.0f; \
+            y[e] = there ? b[row * n + j] * (scaled ? c[j] : 1.0f) : 0.0f; \
+            s[0] += x[e]; \
+            s[1] += y[e]; \
+        } \
+        NG_JOIN(TEAM, SIDE_) \
+        NG_MEANS \
+        CR_UNROLL for (int e = 0; e < CR_KEPT; e++) { \
+            x[e] = u + e * (TEAM) < n ? x[e] - m : 0.0f; \
+            s[0] += x[e] * x[e]; \
+            s[1] += x[e] * y[e]; \
+        } \
+        NG_JOIN(TEAM, SIDE_) \
+        NG_FACTORS \
+        if (in) CR_UNROLL for (int e = 0; e < CR_KEPT; e++) \
+            if (u + e * (TEAM) < n) o[row * n + u + e * (TEAM)] = (y[e] - d - x[e] * k) * v; \
+    }
+KERNEL norm_grad(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, GLOBAL const float* c, Params p) {
+    CR_SHARED float r[2 * GROUP];
+    idx t = LOCAL_ID, rows = PARAM(0), n = PARAM(1), scaled = PARAM(3), together = PARAM(4);
+    float eps = AS_FLOAT(PARAM(2)), x[CR_KEPT], y[CR_KEPT], s[2];
+    s[0] = s[1] = 0.0f;
+    if (together == 16) { NG_TEAM(GROUP / 16, SIDE / 4) return; }
+    if (together == 4) { NG_TEAM(GROUP / 4, SIDE / 2) return; }
+    if (n <= CR_KEPT * GROUP) { NG_TEAM(GROUP, SIDE) return; }
+    if (GROUP_ID >= rows) return;
+    idx u = t;
+    a += GROUP_ID * n;
+    b += GROUP_ID * n;
+    o += GROUP_ID * n;
+    for (idx j = t; j < n; j += GROUP) { s[0] += a[j]; s[1] += b[j] * (scaled ? c[j] : 1.0f); }
+    NG_JOIN(GROUP, SIDE)
+    NG_MEANS
+    for (idx j = t; j < n; j += GROUP) {
+        float z = a[j] - m;
+        s[0] += z * z;
+        s[1] += z * b[j] * (scaled ? c[j] : 1.0f);
+    }
+    NG_JOIN(GROUP, SIDE)
+    NG_FACTORS
+    for (idx j = t; j < n; j += GROUP) o[j] = (b[j] * (scaled ? c[j] : 1.0f) - d - (a[j] - m) * k) * v;
+}
