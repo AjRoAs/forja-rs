@@ -465,6 +465,7 @@ fn every_operation_is_one_kernel() {
         let at = Tensor::from_i32((0..x.len() as i32).map(|i| i % 64).collect(), x.shape(), &dev);
         let border = [(0, 0), (3, 3), (3, 3)];
         let class = Tensor::from_i32(vec![1; 64], &[64], &dev);
+        let tiles = (!dev.name().contains("NVIDIA")).then_some("move_tile");
         type Case<'a> = (&'a str, &'a dyn Fn() -> Tensor);
         let cases: &[Case] = &[
             ("move_choose", &|| Tensor::where_(&mask, &x, &y)),
@@ -472,8 +473,8 @@ fn every_operation_is_one_kernel() {
             ("move_triangle", &|| x.tril(0)),
             ("move_take", &|| x.take_along_axis(1, &at)),
             ("move_roll", &|| x.roll(&[3], &[1])),
-            ("move_tile", &|| x.scatter_along_axis(1, &at, &y, true)),
-            ("move_tile", &|| x.scatter_along_axis(1, &at, &y, false)),
+            (tiles.unwrap_or("move_scatter"), &|| x.scatter_along_axis(1, &at, &y, true)),
+            (tiles.unwrap_or("move_put"), &|| x.scatter_along_axis(1, &at, &y, false)),
             ("move_compact", &|| mask.nonzero()[0].clone()),
             ("move_pick", &|| x.mask_select(&mask)),
             ("move_spread", &|| x.mask_scatter(&mask, &values)),
