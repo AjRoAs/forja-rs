@@ -321,6 +321,32 @@ impl Fuser {
         new
     }
 
+    /// The normalization of a sum that has not been computed, and the sum with it.
+    fn sum_and_norm(&self, x: &Buf, scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<Buf> {
+        let node = lazy(x)?;
+        node.pending()?;
+        let mut counts = lock(&self.running);
+        // Again: another thread may have computed it since.
+        let expr = node.pending()?;
+        let (Op::Binary(DType::F32, Binary::Add), [a, b]) = (expr.op, &expr.args[..]) else {
+            return None;
+        };
+        if a.view.is_some() || b.view.is_some() || node.len != rows * n {
+            return None;
+        }
+        let bufs = [a, b].map(|a| self.resolved(&a.buf, &mut counts));
+        let [sum, y] = {
+            let _place = charge([expr.place, place()]);
+            self.inner.add_rms_norm(bufs.each_ref(), scale, rows, n, eps)?
+        };
+        node.finish(sum);
+        counts.kernels += 1;
+        counts.fused += 2;
+        // There is nothing to build, so from now on putting operations off pays.
+        self.kernels.paid();
+        Some(y)
+    }
+
     /// An operand read through strides over `shape`, which has `len` elements.
     fn arg(&self, b: &Buf, shape: &[usize], strides: &[usize], len: usize) -> Arg {
         // The usual case, without the work of the other one.
@@ -800,6 +826,10 @@ impl Backend for Fuser {
     fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, mkn: [usize; 3]) -> Option<Buf> {
         self.inner.matmul_packed(&self.force(a), &self.force(w), ty, mkn)
     }
+    fn matmul_packed_each(&self, a: &Buf, ws: &[&Buf], ty: DType, mk: [usize; 2], rows: &[usize]) -> Option<Vec<Buf>> {
+        let ws: Vec<Buf> = ws.iter().map(|w| self.force(w)).collect();
+        self.inner.matmul_packed_each(&self.force(a), &ws.iter().collect::<Vec<_>>(), ty, mk, rows)
+    }
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
         self.inner.softmax(&self.force(a), outer, n, inner, log)
     }
@@ -907,11 +937,37 @@ impl Backend for Fuser {
     fn attention_rows(&self, q: &Buf, k: &Buf, v: &Buf, at: &Buf, a: &RowAttention) -> Option<Buf> {
         self.inner.attention_rows(&self.force(q), &self.force(k), &self.force(v), &self.force(at), a)
     }
+    fn attention_step(&self, s: &AttentionStep, [keys, values]: [&mut Buf; 2]) -> Option<Buf> {
+        if !self.own(keys) || !self.own(values) {
+            return None;
+        }
+        let qkv = s.qkv.map(|b| self.force(b));
+        let places = if let Places::Each(at) = s.at { Some(self.force(at)) } else { None };
+        let biases = s.biases.map(|b| b.map(|b| self.force(b)));
+        let norms = s.norms.map(|(w, eps)| (w.map(|b| self.force(b)), eps));
+        let tables = s.rope.map(|r| r.tables.map(|b| self.force(b)));
+        let ready = AttentionStep {
+            rows: s.rows,
+            qkv: qkv.each_ref(),
+            at: places.as_ref().map_or(s.at, Places::Each),
+            biases: biases.as_ref().map(|b| b.each_ref()),
+            norms: norms.as_ref().map(|(w, eps)| (w.each_ref(), *eps)),
+            rope: s.rope.zip(tables.as_ref()).map(|(r, t)| RowRope { tables: t.each_ref(), ..r }),
+        };
+        self.inner.attention_step(&ready, [keys, values])
+    }
+    fn add_rms_norm(&self, ab: [&Buf; 2], scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<[Buf; 2]> {
+        let (ab, scale) = (ab.map(|b| self.force(b)), scale.map(|s| self.force(s)));
+        self.inner.add_rms_norm(ab.each_ref(), scale.as_ref(), rows, n, eps)
+    }
     fn attention(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf> {
         self.inner.attention(&self.force(q), &self.force(k), &self.force(v), a)
     }
     fn rms_norm(&self, x: &Buf, scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<Buf> {
         let scale = scale.map(|s| self.force(s));
+        if let Some(y) = self.sum_and_norm(x, scale.as_ref(), rows, n, eps) {
+            return Some(y);
+        }
         self.inner.rms_norm(&self.force(x), scale.as_ref(), rows, n, eps)
     }
     fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {

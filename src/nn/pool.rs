@@ -1,7 +1,7 @@
 //! Keys and values of several sequences in the same tensors, so that a step which adds one position
 //! to each of them takes as many operations as a step of a single one.
 
-use super::{AttentionOptions, KvCache, attention_with};
+use super::{AttentionOptions, KvCache, Projected, attention_with};
 use crate::{Device, Tensor};
 use std::prelude::v1::*;
 
@@ -34,6 +34,8 @@ pub struct KvPool {
     /// Keys and values `[1, kv_heads, rows, head]` of each layer.
     layers: Vec<[Tensor; 2]>,
     rows: usize,
+    /// Room for each sequence that enters, at least.
+    least: usize,
     /// By the number of the sequence.
     stretches: Vec<Option<Stretch>>,
 }
@@ -94,6 +96,12 @@ impl KvPool {
         KvPool::default()
     }
 
+    /// Makes room for `len` positions of each sequence that enters from now on, when their number is
+    /// known. Without it the sequences are moved to a larger place as they grow.
+    pub fn reserve(&mut self, len: usize) {
+        self.least = len;
+    }
+
     fn stretch(&self, id: usize) -> Stretch {
         let found = self.stretches.get(id).copied().flatten();
         found.unwrap_or_else(|| panic!("the pool has no sequence {id}"))
@@ -120,7 +128,7 @@ impl KvPool {
             assert!(k.shape().len() == 4 && k.shape()[0] == 1, "a cache of one sequence, not {:?}", k.shape());
             assert!(k.shape()[2] == len && v.shape()[2] == len, "layers of different lengths");
         }
-        let new = Stretch { base: 0, room: (len + len / 4 + 1).max(LEAST), len };
+        let new = Stretch { base: 0, room: (len + len / 4 + 1).max(LEAST).max(self.least), len };
         let id = self.stretches.iter().position(Option::is_none).unwrap_or(self.stretches.len());
         if id == self.stretches.len() {
             self.stretches.push(None);
@@ -162,7 +170,7 @@ impl KvPool {
 
     /// Forgets all of them and gives the memory back.
     pub fn clear(&mut self) {
-        *self = KvPool::new();
+        *self = KvPool { least: self.least, ..KvPool::new() };
     }
 
     /// Where `room` rows are free.
@@ -239,6 +247,22 @@ impl KvPool {
             [s.base, s.len]
         };
         PoolStep { at: ids.iter().map(&mut one).collect(), on: Vec::new() }
+    }
+
+    /// [`KvPool::attention`] from what the products give, as `[n, heads * head]`.
+    pub fn attention_of(&mut self, layer: usize, step: &mut PoolStep, p: &Projected, o: &AttentionOptions) -> Tensor {
+        let n = step.at.len();
+        assert!(p.q.shape()[0] == n && p.k.shape()[0] == n, "{n} sequences in the step, queries {:?}", p.q.shape());
+        if o.softcap.is_none() {
+            // The new row is the last one with a window and without.
+            let at = step.tensor(p.q.device(), o.window);
+            let [k, v] = &mut self.layers[layer];
+            if let Some(y) = Tensor::attend_step(p, [k, v], Err(&at), p.scale(o)) {
+                return y;
+            }
+        }
+        let [q, k, v] = p.split();
+        p.join(&self.attention(layer, step, &q, &k, &v, o))
     }
 
     /// Stores the keys and values `[1, kv_heads, n, head]` of the new positions of a layer, in the

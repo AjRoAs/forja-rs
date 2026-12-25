@@ -767,6 +767,42 @@ pub struct RowAttention {
     pub dtype: DType,
 }
 
+/// Where the rows of the queries of an [`AttentionStep`] are: the first one and how many, with the new
+/// one last.
+#[derive(Clone, Copy)]
+pub enum Places<'a> {
+    /// Of the only query of each head.
+    One([usize; 2]),
+    /// `[n, 2]` integers, as for [`Backend::attention_rows`].
+    Each(&'a Buf),
+}
+
+/// Rotary positions of an [`AttentionStep`].
+#[derive(Clone, Copy)]
+pub struct RowRope<'a> {
+    /// `cos` and `sin`, `[n, pairs]`.
+    pub tables: [&'a Buf; 2],
+    pub pairs: usize,
+    pub interleaved: bool,
+    /// Before the normalization, instead of after it.
+    pub first: bool,
+}
+
+/// What [`Backend::attention_step`] computes, all in `F32` except for the cache.
+#[derive(Clone, Copy)]
+pub struct AttentionStep<'a> {
+    pub rows: RowAttention,
+    /// Queries `[n, heads * d]`, keys and values `[n, kv_heads * d]` of the new positions, as the
+    /// products give them.
+    pub qkv: [&'a Buf; 3],
+    pub at: Places<'a>,
+    /// Added to the three first, each as long as a row.
+    pub biases: Option<[&'a Buf; 3]>,
+    /// Weights `[d]` and epsilon of the RMSNorm of each query and key head.
+    pub norms: Option<([&'a Buf; 2], f32)>,
+    pub rope: Option<RowRope<'a>>,
+}
+
 /// What [`Backend::rope`] rotates: the first `dims` of `d` values of every row, in pairs of
 /// neighbours if `interleaved`, else the first half of `dims` with the second.
 #[derive(Clone, Copy, Debug)]
@@ -977,6 +1013,11 @@ pub trait Backend: Send + Sync {
     fn matmul_packed(&self, _a: &Buf, _w: &Buf, _ty: DType, _mkn: [usize; 3]) -> Option<Buf> {
         None
     }
+    /// [`Backend::matmul_packed`] of the same `a` `[m, k]` and several matrices of one type, which have
+    /// `rows` rows. `None` where it is no better than one by one.
+    fn matmul_packed_each(&self, _a: &Buf, _ws: &[&Buf], _ty: DType, _mk: [usize; 2], _rows: &[usize]) -> Option<Vec<Buf>> {
+        None
+    }
     /// Rounds the operands of large `F32` products and convolutions to TF32 from now on, where that
     /// is faster: see [`Device::set_tf32`](crate::Device::set_tf32). False if this backend never
     /// does.
@@ -1165,6 +1206,19 @@ pub trait Backend: Send + Sync {
     /// [`Backend::write`].
     fn write_rows(&self, _dst: &mut Buf, _src: &Buf, _at: &Buf, _sizes: [usize; 4]) -> bool {
         false
+    }
+    /// Attention when each sequence gets one more position, from the products on: the queries, keys and
+    /// values get their biases, normalization and rotation, the keys and values are written to the
+    /// cache `[kv_heads, room, d]` as [`Backend::write_rows`] does, and the result is
+    /// [`Backend::attention_rows`] as `[n, heads * d]`. The values are those of the operations one by
+    /// one. `None`, with nothing written, when somebody else holds the cache or there is no kernel.
+    fn attention_step(&self, _s: &AttentionStep, _cache: [&mut Buf; 2]) -> Option<Buf> {
+        None
+    }
+    /// The sum of two buffers `[rows, n]` and its [`Backend::rms_norm`]. `None` as for
+    /// [`Backend::softmax`].
+    fn add_rms_norm(&self, _ab: [&Buf; 2], _scale: Option<&Buf>, _rows: usize, _n: usize, _eps: f32) -> Option<[Buf; 2]> {
+        None
     }
     /// `x / sqrt(mean(x^2) + eps)` of every row of `[rows, n]`, times `scale` `[n]` if there is
     /// one. `None` as for [`Backend::softmax`].

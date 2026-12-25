@@ -191,6 +191,57 @@ impl Rope {
     }
 }
 
+/// Queries, keys and values of new positions as their products leave them, and what they still need
+/// before attention. Giving it all at once to [`KvCache::attention_of`] or [`KvPool::attention_of`](super::KvPool::attention_of)
+/// lets a GPU do in one pass what would take a dozen, with the same values.
+#[derive(Clone, Copy)]
+pub struct Projected<'a> {
+    /// `[positions, heads * head]`.
+    pub q: &'a Tensor,
+    /// `[positions, kv_heads * head]`.
+    pub k: &'a Tensor,
+    pub v: &'a Tensor,
+    pub heads: usize,
+    pub kv_heads: usize,
+    /// Added to `q`, `k` and `v`.
+    pub biases: Option<[&'a Tensor; 3]>,
+    /// The RMSNorm of each head of the queries and of the keys: weights `[head]` and epsilon.
+    pub norms: Option<([&'a Tensor; 2], f32)>,
+    /// The rotation of queries and keys, with its [`Rope::tables`].
+    pub rope: Option<(&'a Rope, &'a Tensor, &'a Tensor)>,
+    /// Rotates before normalizing.
+    pub rotate_first: bool,
+}
+
+impl Projected<'_> {
+    /// Queries, keys and values ready for attention, `[1, heads, positions, head]`.
+    pub fn split(&self) -> [Tensor; 3] {
+        let n = self.q.shape()[0];
+        let biased = |i: usize, x: &Tensor| self.biases.map_or_else(|| x.clone(), |b| x + b[i]);
+        let split = |x: Tensor, heads: usize| {
+            let head = x.shape()[1] / heads;
+            x.reshape(&[1, n, heads, head]).permute(&[0, 2, 1, 3])
+        };
+        let ready = |x: Tensor, i: usize| {
+            let norm = |x: Tensor| self.norms.map_or_else(|| x.clone(), |(w, eps)| x.rms_norm(w[i], eps));
+            let rotate = |x: Tensor| self.rope.map_or_else(|| x.clone(), |(r, cos, sin)| r.rotate(&x, cos, sin));
+            if self.rotate_first { norm(rotate(x)) } else { rotate(norm(x)) }
+        };
+        let q = split(biased(0, self.q), self.heads);
+        let k = split(biased(1, self.k), self.kv_heads);
+        [ready(q, 0), ready(k, 1), split(biased(2, self.v), self.kv_heads)]
+    }
+
+    /// The result `[1, heads, positions, head]` of attention, as `[positions, heads * head]`.
+    pub(super) fn join(&self, y: &Tensor) -> Tensor {
+        y.permute(&[0, 2, 1, 3]).reshape(self.q.shape())
+    }
+
+    pub(super) fn scale(&self, o: &AttentionOptions) -> f32 {
+        o.scale.unwrap_or(1.0 / ((self.q.shape()[1] / self.heads) as f32).sqrt())
+    }
+}
+
 /// Keys and values of the positions already seen, for one attention layer.
 ///
 /// Tensors are `[..., time, head]`, the layout [`attention`](super::attention) takes; new entries
@@ -352,6 +403,26 @@ impl KvCache {
         }
         let rows = |t: &Option<Tensor>| t.as_ref().unwrap().rows(self.len - reach, reach);
         attention_with(q, &rows(&self.k), &rows(&self.v), None, &o)
+    }
+
+    /// [`KvCache::attention_with`] from what the products give, as `[positions, heads * head]`.
+    pub fn attention_of(&mut self, p: &Projected, o: &AttentionOptions) -> Tensor {
+        if o.softcap.is_none()
+            && !self.fixed
+            && p.q.shape()[0] == 1
+            && self.dtype.is_none_or(|d| self.k.as_ref().is_some_and(|k| k.dtype() == d))
+            && let (Some(k), Some(v)) = (&mut self.k, &mut self.v)
+            && self.len < k.shape()[k.rank() - 2]
+        {
+            let len = self.len + 1;
+            let seen = o.window.map_or(len, |w| w.min(len));
+            if let Some(y) = Tensor::attend_step(p, [k, v], Ok([len - seen, seen]), p.scale(o)) {
+                self.len = len;
+                return y;
+            }
+        }
+        let [q, k, v] = p.split();
+        p.join(&self.attention_with(&q, &k, &v, o))
     }
 
     /// A copy of the keys and values held, if any.

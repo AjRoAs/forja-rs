@@ -316,6 +316,15 @@ impl Weight {
         }
     }
 
+    /// [`Weight::product`] of the same `x` and each of these: see [`Tensor::matmul_t_each`].
+    pub fn products(all: &[&Weight], x: &Tensor) -> Vec<Tensor> {
+        let plain = |w: &&Weight| if let Weight::Tensor(t) = *w { Some(t.clone()) } else { None };
+        match all.iter().map(plain).collect::<Option<Vec<_>>>() {
+            Some(all) => x.matmul_t_each(&all.iter().collect::<Vec<_>>()),
+            None => all.iter().map(|w| w.product(x)).collect(),
+        }
+    }
+
     /// The weight as a tensor: itself, or its values in `F32` when it is in blocks.
     pub fn tensor(&self) -> Tensor {
         match self {

@@ -1519,6 +1519,35 @@ impl Tensor {
             .reshape(&shape)
     }
 
+    /// [`Tensor::matmul_t`] of each of these weights, such as those of queries, keys and values. A GPU
+    /// takes less time for all of them together than one by one, if they have the same type.
+    pub fn matmul_t_each(&self, weights: &[&Tensor]) -> Vec<Tensor> {
+        self.joined(weights).unwrap_or_else(|| weights.iter().map(|w| self.matmul_t(w)).collect())
+    }
+
+    fn joined(&self, weights: &[&Tensor]) -> Option<Vec<Tensor>> {
+        let ty = weights.first()?.dtype();
+        let k = *self.shape().last()?;
+        let fits = |w: &&Tensor| w.dtype() == ty && w.rank() == 2 && w.shape()[1] == k && w.device() == self.device() && !w.is_empty();
+        let tracked = !NO_GRAD.get() && (self.0.requires_grad || weights.iter().any(|w| w.0.requires_grad));
+        let packed = self.dtype() == DType::F32 && ty.has_packed_product() && autocast::active(self.device()).is_none();
+        if weights.len() < 2 || tracked || !packed || self.is_empty() || !weights.iter().all(fits) {
+            return None;
+        }
+        let m = self.len() / k;
+        let rows: Vec<usize> = weights.iter().map(|w| w.shape()[0]).collect();
+        let bufs: Vec<_> = weights.iter().map(|w| &w.0.buf).collect();
+        let done = self.device().0.matmul_packed_each(&self.0.buf, &bufs, ty, [m, k], &rows)?;
+        let n: usize = rows.iter().sum();
+        profile::work(2 * m * k * n, 4 * (m * k + m * n) + ty.bytes(k * n));
+        let shaped = |(buf, n): (_, usize)| {
+            let mut shape = self.0.shape.clone();
+            shape[self.rank() - 1] = n;
+            Tensor::leaf(self.device(), buf, shape, false)
+        };
+        Some(done.into_iter().zip(rows).map(shaped).collect())
+    }
+
     /// [`Tensor::matmul`] of matrices read transposed, the first if `ta` and the second if `tb`,
     /// without copying them first. Both have the same leading axes.
     pub fn matmul_transposed(&self, rhs: &Tensor, ta: bool, tb: bool) -> Tensor {

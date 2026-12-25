@@ -67,6 +67,13 @@ impl Kernels {
         (mix(mix(1, seen / BURST), 1) >> 32).is_multiple_of(SPARSE)
     }
 
+    /// Notes that some operations ran together.
+    pub(super) fn paid(&self) {
+        if self.seen.load(Ordering::Relaxed) != PAID {
+            self.seen.store(PAID, Ordering::Relaxed);
+        }
+    }
+
     /// Whether to run this chain of `steps` operations over `len` elements in a kernel. Notes the
     /// time that it loses if not.
     pub(super) fn pays(&self, tree: u64, steps: usize, len: usize) -> bool {

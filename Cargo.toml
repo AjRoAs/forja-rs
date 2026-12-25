@@ -145,6 +145,10 @@ name = "weights"
 required-features = ["std"]
 
 [[test]]
+name = "launches"
+required-features = ["std"]
+
+[[test]]
 name = "shard"
 required-features = ["std"]
 

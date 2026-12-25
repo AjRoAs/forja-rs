@@ -901,7 +901,11 @@ mod tests {
         // which callers have another way, and `computes_64` is in the documentation of the crate.
         // `binary_into` gives the same values and only saves a buffer, which the server reuses.
         // TF32 holds for the whole device: one client would take digits from the others.
-        const OWN: [&str; 17] = [
+        const OWN: [&str; 20] = [
+            "matmul_packed_each",
+            // The operations one by one go to the server, whose device may join them.
+            "attention_step",
+            "add_rms_norm",
             // Uploaded each time: the server cannot know which one it is.
             "table",
             "shared_memory",

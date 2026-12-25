@@ -3,7 +3,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use forja::Status;
-use forja::nn::{AttentionOptions, KvCache, KvPool, Rope, attention, rotary};
+use forja::nn::{AttentionOptions, KvCache, KvPool, Projected, Rope, attention, rotary};
 use forja::{DType, Device, Rng, Tensor, no_grad};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -615,5 +615,161 @@ fn masked_attention_matches_double_precision() {
         for (i, y) in y.iter().enumerate() {
             assert_eq!(y.is_nan(), i / 16 == 7, "value {i} is {y} on {dev:?}");
         }
+    }
+}
+
+/// From the products to the result of attention, all at once and one operation after another: the same
+/// bits, in the result and in the cache.
+#[test]
+fn a_step_in_one_launch_keeps_its_bits() {
+    let causal = AttentionOptions::causal();
+    let window = AttentionOptions { window: Some(9), ..causal };
+    // Heads, key heads, head, rotated values and texts; the size 6 has no kernel.
+    let shapes = [(14, 2, 64, 64, 1), (16, 8, 128, 128, 5), (3, 3, 12, 8, 2), (4, 1, 256, 256, 3), (2, 2, 6, 4, 3)];
+    let cpu = Device::cpu();
+    for dev in devices() {
+        for (case, (heads, kv, d, dims, n)) in shapes.into_iter().enumerate() {
+            for (dtype, kind) in [DType::F32, DType::F16].into_iter().flat_map(|t| (0..4).map(move |k| (t, k))) {
+                let mut rng = Rng::new((8 * case + kind) as u64);
+                let mut random = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu).to_device(&dev);
+                let biases = [heads, kv, kv].map(|h| random(&[h * d]));
+                let norms = [(); 2].map(|_| random(&[d]));
+                let mut rope = Rope::new(dims, 1e4);
+                rope.interleaved = kind % 2 == 1;
+                let options = if kind == 2 { window } else { causal };
+                // The same caches three times: alone, and in a pool for each way.
+                let lens: Vec<usize> = (0..n).map(|i| [3, 270, 1, 40, 64][i]).collect();
+                let caches: Vec<KvCache> = lens
+                    .iter()
+                    .map(|&len| {
+                        let mut c = KvCache::with_dtype(dtype);
+                        c.append(&random(&[1, kv, len, d]), &random(&[1, kv, len, d]));
+                        c
+                    })
+                    .collect();
+                let mut pools = [KvPool::new(), KvPool::new()];
+                let ids: Vec<usize> = caches.iter().map(|c| pools.each_mut().map(|p| p.insert(std::slice::from_ref(c)))[0]).collect();
+                let mut alone = [caches[0].clone(), caches[0].clone()];
+                for round in 0..3 {
+                    let at: Vec<usize> = lens.iter().map(|l| l + round).collect();
+                    let (cos, sin) = rope.tables(&at, &dev);
+                    let [q, k, v] = [heads, kv, kv].map(|h| random(&[n, h * d]));
+                    let p = Projected {
+                        q: &q,
+                        k: &k,
+                        v: &v,
+                        heads,
+                        kv_heads: kv,
+                        biases: (kind != 1).then_some(biases.each_ref()),
+                        norms: (kind > 0).then_some((norms.each_ref(), 1e-6)),
+                        rope: (kind != 2).then_some((&rope, &cos, &sin)),
+                        rotate_first: kind == 3,
+                    };
+                    let what = format!("{heads} {kv} {d} {dtype:?} kind {kind} round {round} on {}", dev.name());
+                    no_grad(|| {
+                        let [one, other] = &mut pools;
+                        let mut step = one.step(&ids);
+                        let got = one.attention_of(0, &mut step, &p, &options).to_vec();
+                        let [a, b, c] = p.split();
+                        let mut step = other.step(&ids);
+                        let want = other.attention(0, &mut step, &a, &b, &c, &options);
+                        let want = want.permute(&[0, 2, 1, 3]).reshape(&[n, heads * d]).to_vec();
+                        assert!(got == want, "pool, {what}: {}", error(&got, &want));
+                        if n == 1 {
+                            let [one, other] = &mut alone;
+                            let got = one.attention_of(&p, &options).to_vec();
+                            let want = other.attention_with(&a, &b, &c, &options).to_vec();
+                            assert!(got == want, "alone, {what}: {}", error(&got, &want));
+                        }
+                    });
+                }
+                for (i, &id) in ids.iter().enumerate() {
+                    let [a, b] = pools.each_ref().map(|p| p.get(id, lens[i] + 3).remove(0).get().unwrap());
+                    let bits = |t: &Tensor| t.to_dtype(DType::F32).to_vec();
+                    assert!(bits(&a.0) == bits(&b.0) && bits(&a.1) == bits(&b.1), "{dtype:?} on {}", dev.name());
+                }
+                if n == 1 {
+                    let [a, b] = alone.each_ref().map(|c| c.get().unwrap());
+                    let bits = |t: &Tensor| t.to_dtype(DType::F32).to_vec();
+                    assert!(bits(&a.0) == bits(&b.0) && bits(&a.1) == bits(&b.1), "{dtype:?} on {}", dev.name());
+                }
+            }
+        }
+    }
+}
+
+/// A sum and its normalization, together and apart, also when somebody else reads the sum.
+#[test]
+fn a_sum_and_its_norm_keep_their_bits() {
+    let cpu = Device::cpu();
+    for dev in devices() {
+        let mut rng = Rng::new(5);
+        for (rows, n) in [(1, 896), (16, 1024), (3, 7), (2, 5000)] {
+            let mut random = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu).to_device(&dev);
+            let (a, b, w) = (random(&[rows, n]), random(&[rows, n]), random(&[n]));
+            let both = || {
+                no_grad(|| {
+                    let sum = &a + &b;
+                    let y = sum.rms_norm(&w, 1e-5);
+                    (sum.to_vec(), y.to_vec())
+                })
+            };
+            let old = dev.set_fusion(forja::Fusion::Off);
+            let want = both();
+            dev.set_fusion(forja::Fusion::Wait);
+            let got = both();
+            dev.set_fusion(old);
+            assert!(got == want, "{rows} x {n} on {}", dev.name());
+        }
+    }
+}
+
+/// Several products of the same activations give what each one gives.
+#[test]
+fn products_together_keep_their_bits() {
+    let cpu = Device::cpu();
+    for dev in devices() {
+        let mut rng = Rng::new(21);
+        for ty in [DType::Q8_0, DType::F16, DType::Q4K, DType::Q5_0, DType::F32] {
+            let k = 256;
+            for (m, rows) in [(1, vec![64, 8, 8]), (3, vec![200, 7]), (16, vec![50, 4, 130]), (20, vec![16, 16]), (2, vec![3, 40, 5, 6])] {
+                let ws = rows.iter().map(|&n| Tensor::randn(&[n, k], &mut rng, &cpu).to_dtype(ty).to_device(&dev));
+                let ws: Vec<Tensor> = ws.collect();
+                let x = Tensor::randn(&[m, k], &mut rng, &cpu).to_device(&dev);
+                no_grad(|| {
+                    let got = x.matmul_t_each(&ws.iter().collect::<Vec<_>>());
+                    assert_eq!(got.len(), rows.len());
+                    for (y, w) in got.iter().zip(&ws) {
+                        assert_eq!(y.shape(), [m, w.shape()[0]]);
+                        assert!(y.to_vec() == x.matmul_t(w).to_vec(), "{ty:?} {m} {rows:?} on {}", dev.name());
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// The host gets the first columns of a large product while the last ones are computed: all of them
+/// have to be those of this product, also when the buffer is used again and changes in between.
+#[test]
+fn a_large_product_arrives_whole() {
+    let cpu = Device::cpu();
+    for dev in devices() {
+        let mut rng = Rng::new(22);
+        let w = Tensor::randn(&[40_000, 64], &mut rng, &cpu).to_dtype(DType::Q8_0).to_device(&dev);
+        no_grad(|| {
+            for round in 0..12 {
+                let m = [4, 16, 5][round % 3];
+                let x = Tensor::randn(&[m, 64], &mut rng, &cpu).to_device(&dev);
+                let y = x.matmul_t(&w);
+                let got = y.to_vec();
+                // On its way through another operation it is read whole.
+                let want = (&x.matmul_t(&w) + &Tensor::zeros(&[1], &dev)).to_vec();
+                assert!(got == want, "round {round} on {}", dev.name());
+                let twice = (&y * 2.0).to_vec();
+                assert!(twice.iter().zip(&want).all(|(a, b)| *a == 2.0 * b));
+                assert!(y.to_vec() == want, "read again on {}", dev.name());
+            }
+        });
     }
 }

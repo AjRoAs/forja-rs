@@ -11,11 +11,14 @@ mod conv;
 mod cublas;
 mod solver;
 mod cuda_hip;
+mod decoder;
+mod early;
 mod factor;
 mod cudnn;
 mod fused;
 pub(super) use fused::{binary_text, unary_text, whole_text};
 mod half;
+mod joined;
 mod layers;
 mod vector;
 mod opencl;
@@ -342,6 +345,20 @@ pub trait Driver: Send + Sync {
     fn solver(&self) -> Option<&solver::Solver> {
         None
     }
+    /// Whether it has [`Driver::mark`] and [`Driver::read_parts`].
+    fn marks(&self) -> bool {
+        false
+    }
+    /// Marks what has been launched so far.
+    fn mark(&self) -> Result<usize> {
+        Err(Error::Device("this API has no marks".into()))
+    }
+    /// The marks of a buffer that nobody will read by parts any more.
+    fn forget(&self, _parts: &early::Parts) {}
+    /// Copies each part of a buffer as soon as its mark is reached.
+    fn read_parts(&self, _mem: u64, _parts: &early::Parts, _data: &mut [u32]) -> Result<()> {
+        Err(Error::Device("this API reads no parts".into()))
+    }
     /// Up to how many rows of activations a product reads its weights as they are stored, as
     /// `widen_packed` takes them. Measured with matrices of 896x128 to 9728x2560 and with prompts of
     /// Qwen2.5-0.5B: `Q8_0` still gains at 192 rows, and `Q4_K` loses from about 128.
@@ -382,10 +399,15 @@ struct NativeBuf {
     mem: u64,
     size: usize,
     owner: Arc<Memory>,
+    /// How to read it before all of it is there.
+    parts: Option<Box<early::Parts>>,
 }
 
 impl Drop for NativeBuf {
     fn drop(&mut self) {
+        if let Some(parts) = &self.parts {
+            self.owner.driver.forget(parts);
+        }
         let old = lock(&self.owner.pool).keep(self.size, self.mem);
         old.into_iter().for_each(|m| self.owner.driver.free(m));
     }
@@ -394,9 +416,12 @@ impl Drop for NativeBuf {
 pub struct Native(Arc<Memory>, Words);
 
 fn raw(b: &Buf) -> u64 {
-    b.downcast_ref::<NativeBuf>()
-        .expect("buffer does not belong to this kind of device")
-        .mem
+    let buf = b.downcast_ref::<NativeBuf>().expect("buffer does not belong to this kind of device");
+    if let Some(parts) = &buf.parts {
+        // Whoever asks may write to it.
+        parts.stale.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    buf.mem
 }
 
 fn params(values: impl IntoIterator<Item = usize>) -> Params {
@@ -528,6 +553,7 @@ impl Native {
             mem: self.check(&format!("allocating {size} bytes"), mem),
             size,
             owner: self.0.clone(),
+            parts: None,
         }
     }
 
@@ -682,6 +708,14 @@ impl Native {
     }
 }
 
+/// The part of `kernels.c` between two marks.
+fn part(from: &str, to: &str) -> &'static str {
+    let all = include_str!("kernels.c");
+    let start = all.find(from).expect("kernels.c has the start of the part");
+    let len = all[start..].find(to).expect("kernels.c has the end of the part");
+    &all[start..start + len]
+}
+
 impl Backend for Native {
     fn name(&self) -> String {
         self.0.driver.name()
@@ -738,8 +772,11 @@ impl Backend for Native {
     fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
         let mut out = vec![0; words];
         if words > 0 {
-            let to = bytemuck::cast_slice_mut(&mut out);
-            self.check("download", self.timed(false, || "download".into(), || self.0.driver.read(raw(a), to)));
+            let read = |out: &mut [u32]| match self.read_early(a, out)? {
+                true => Ok(()),
+                false => self.0.driver.read(raw(a), bytemuck::cast_slice_mut(out)),
+            };
+            self.check("download", self.timed(false, || "download".into(), || read(&mut out)));
         }
         out
     }
@@ -1005,6 +1042,10 @@ impl Backend for Native {
         self.packed_product(a, w, ty, [m, k, n])
     }
 
+    fn matmul_packed_each(&self, a: &Buf, ws: &[&Buf], ty: DType, mk: [usize; 2], rows: &[usize]) -> Option<Vec<Buf>> {
+        self.joined_products(a, ws, ty, mk, rows)
+    }
+
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {
         let len = idx.len() * width;
         let table = self.host(idx);
@@ -1197,6 +1238,13 @@ impl Backend for Native {
         let kernel = ATTEND_ROWS + (a.dtype == DType::F16) as usize;
         self.launch(kernel, &[out.mem, raw(q), raw(k), raw(v), raw(at)], p, heads * n);
         Some(Arc::new(out))
+    }
+
+    fn attention_step(&self, s: &AttentionStep, cache: [&mut Buf; 2]) -> Option<Buf> {
+        self.step_attention(s, cache)
+    }
+    fn add_rms_norm(&self, ab: [&Buf; 2], scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<[Buf; 2]> {
+        self.sum_and_norm(ab, scale, rows, n, eps)
     }
 
     fn rms_norm(&self, x: &Buf, scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<Buf> {

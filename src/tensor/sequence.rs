@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::backend::sequences;
-use crate::backend::{Attention, Delta, NormKind, Rotary, RowAttention, Sequence};
+use crate::backend::{Attention, AttentionStep, Delta, NormKind, Places, Rotary, RowAttention, RowRope, Sequence};
 
 /// Whether every tensor is in `F32` and none needs a gradient.
 pub(super) fn plain(tensors: &[&Tensor]) -> bool {
@@ -297,6 +297,61 @@ impl Tensor {
         let bufs = [self, k, v, at].map(|t| &t.0.buf);
         let buf = self.device().0.attention_rows(bufs[0], bufs[1], bufs[2], bufs[3], &a)?;
         Some(Tensor::leaf(self.device(), buf, self.0.shape.clone(), false))
+    }
+
+    /// [`crate::nn::Projected`] after `cache`, the keys and values `[1, kv_heads, room, d]`, which get
+    /// the new ones in place: `[n, heads * d]`, or `None` with nothing done if it has to be composed.
+    pub(crate) fn attend_step(
+        p: &crate::nn::Projected,
+        [k, v]: [&mut Tensor; 2],
+        at: std::result::Result<[usize; 2], &Tensor>,
+        scale: f32,
+    ) -> Option<Tensor> {
+        let (&[n, width], &[1, kv_heads, room, d]) = (p.q.shape(), k.shape()) else {
+            return None;
+        };
+        let dtype = k.dtype();
+        let stored = dtype == DType::F32 || dtype == DType::F16 && d.is_multiple_of(2);
+        let fits = width == p.heads * d && kv_heads == p.kv_heads && p.k.shape() == [n, kv_heads * d];
+        if !stored || !fits || v.dtype() != dtype || v.shape() != k.shape() || p.v.shape() != p.k.shape() || p.q.is_empty() {
+            return None;
+        }
+        let mut all = vec![p.q, p.k, p.v];
+        all.extend(p.biases.iter().flatten());
+        all.extend(p.norms.iter().flat_map(|(w, _)| w));
+        all.extend(p.rope.iter().flat_map(|(_, cos, sin)| [cos, sin]));
+        if !plain(&all) || all.iter().any(|t| t.device() != k.device()) {
+            return None;
+        }
+        let lengths = |ts: &[&Tensor], want: &[usize]| ts.iter().zip(want).all(|(t, &len)| t.len() == len);
+        let whole = p.biases.is_none_or(|b| lengths(&b, &[width, kv_heads * d, kv_heads * d]))
+            && p.norms.is_none_or(|(w, _)| lengths(&w, &[d, d]))
+            && p.rope.is_none_or(|(_, cos, sin)| {
+                let half = cos.len() / n;
+                cos.shape() == [n, half] && sin.shape() == [n, half] && 2 * half <= d
+            });
+        if !whole {
+            return None;
+        }
+        let step = AttentionStep {
+            rows: RowAttention { heads: p.heads, kv_heads, n, room, d, scale, dtype },
+            qkv: [p.q, p.k, p.v].map(|t| &t.0.buf),
+            at: match at {
+                Ok(one) => Places::One(one),
+                Err(each) => Places::Each(&each.0.buf),
+            },
+            biases: p.biases.map(|b| b.map(|t| &t.0.buf)),
+            norms: p.norms.map(|(w, eps)| (w.map(|t| &t.0.buf), eps)),
+            rope: p.rope.map(|(rope, cos, sin)| RowRope {
+                tables: [&cos.0.buf, &sin.0.buf],
+                pairs: cos.len() / n,
+                interleaved: rope.interleaved,
+                first: p.rotate_first,
+            }),
+        };
+        let (k, v) = (Arc::get_mut(&mut k.0)?, Arc::get_mut(&mut v.0)?);
+        let buf = p.q.device().0.attention_step(&step, [&mut k.buf, &mut v.buf])?;
+        Some(Tensor::leaf(p.q.device(), buf, vec![n, width], false))
     }
 
     /// Writes rows `[1, heads, n, d]` where the last ones that `at` names are, as

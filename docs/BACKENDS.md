@@ -387,7 +387,10 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `write` | escribir filas en un buffer que ya existe | ✅ | ✅ | ✅ |
 | `attention` | productos, escala, máscara causal y softmax; GQA, caché con hueco libre, `f32` o `f16` | ✅ | ✅ | ✅ |
 | `attention_rows` y `write_rows` | lo mismo, y escribir en la caché, para una consulta de cada secuencia, cada una con sus propias filas | ✅ | ✅ | ✅ |
+| `attention_step` | un paso de `attention_rows` desde los productos: sesgos, normas por cabeza, rotación y escribir en la caché | | ✅ | |
 | `rms_norm` | cuadrado, media, raíz, división y escala | ✅ | ✅ | ✅ |
+| `add_rms_norm` | la suma residual y la `rms_norm` que la lee; lo pide la fusión, no el modelo | | ✅ | |
+| `matmul_packed_each` | hasta 3 productos de las mismas activaciones, como q, k y v | | CUDA y GPU con memoria propia | |
 | `rope` | recortes, cuatro productos, dos sumas y unión | ✅ | ✅ | ✅ |
 | `swiglu` | sigmoide y dos productos | ✅ | ✅ | ✅ |
 | `gated_delta` | por cada paso, siete operaciones: olvidar, leer con la clave, corregir y leer con la consulta | ✅ | ✅ | ✅ |
@@ -425,6 +428,11 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **Seno en Vulkan:** es el del driver. WGSL solo lo garantiza entre -π y π: la Radeon 880M da 0 para `sin(1e10)`.
 - **`write`** es la única operación que cambia un buffer. Solo lo hace si nadie más lo tiene: si no, devuelve `false` y `KvCache` crea otro. Así los tensores siguen siendo inmutables para quien los usa.
 - **`attention_rows` y `write_rows`** son para generar varias secuencias a la vez (`nn::KvPool`). Las cachés de todas comparten dos tensores por capa y cada una ocupa un tramo de filas, que crece a la mitad más cuando se llena. Un paso son los mismos lanzamientos con 16 secuencias que con una. La ventana deslizante va dentro; el tope de puntuaciones y WebGL usan la composición.
+- **Pocos lanzamientos por paso** (`src/backend/native/decoder.c`, `joined.c`, `early.rs`). Cada lanzamiento cuesta alrededor de 1 µs aunque no haga casi nada. Una capa de Qwen2.5 pasa de 22-26 a 8, con los mismos bits:
+  - **`nn::Projected`** con `KvCache::attention_of` o `KvPool::attention_of` da a la GPU todo lo que va de los productos a la atención. Donde no hay kernel, se compone.
+  - **`Tensor::matmul_t_each`** e `io::Weight::products` multiplican varios pesos por las mismas activaciones. Una matriz pequeña ocupa pocos grupos y deja libre casi toda la GPU; juntas la llenan. Los kernels son los de `packed.c`. Los que faltan en `joined.ptx` se compilan si hay NVRTC; si no, van uno a uno.
+  - **Los resultados grandes viajan mientras se calculan,** solo en CUDA. Un producto de 512 KiB o más se lanza en 8 partes, y al leerlo cada parte se copia en cuanto termina. Con 16 textos, los logits son 9,7 MB por paso.
+  - **`tests/launches.rs`** falla si una capa vuelve a lanzar de más.
 - **`attention`** tiene dos caminos en GPU. Con pocas consultas (menos de 8 por cabeza en CUDA, HIP y OpenCL; menos de 32 en WGSL), un grupo de trabajo por consulta. Con más, dos productos de matrices que leen la caché donde está y un softmax entre ellos.
 - **`softmax` en CPU con AVX-512** (`src/backend/cpu_softmax.rs`; sin él, el mismo cálculo vectorizado por el compilador): las filas de hasta 16 valores caben en un registro y no pasan por memoria, y el resto de las demás se hace con máscaras en vez de valor a valor, que con 10 clases era la fila entera (5 veces más lento). Desde 5·2²⁰ valores el resultado se escribe sin pasar por la caché, juntando el final de cada fila con el principio de la siguiente para no dejar líneas a medias: lo leído y lo escrito ya no caben en ella, y escribir por la vía normal trae antes de memoria cada línea que se va a pisar. Con 16 millones de valores tarda 1,9 ms en vez de 2,9.
 - **Acumulados** (`native/order.c`, `gpu/order_shaders.rs`, `cpu_scan.rs`). En GPU cada grupo toma 16 elementos por hilo de una línea, y las líneas cortas comparten grupo. Las largas necesitan el total de lo anterior:
@@ -700,6 +708,8 @@ w.save("modelo.gguf")?;
 | Archivo | Se regenera con |
 |---|---|
 | `assets/cuda/kernels.ptx` | `FORJA_NVRTC_LIB=/ruta/libnvrtc.so.12 cargo test build_ptx -- --ignored` |
+| `assets/cuda/decoder.ptx` | `cargo test --lib build_decoder_ptx -- --ignored`, con NVRTC 12, tras cambiar `decoder.c` o lo que toma de `kernels.c` |
+| `assets/cuda/joined.ptx` | `cargo test --lib build_joined_ptx -- --ignored`, con NVRTC 12, tras cambiar `joined.c` o lo mismo que para `packed.ptx` |
 | `assets/cuda/packed.ptx` | `cargo test --lib build_packed_ptx -- --ignored`, con NVRTC 12, tras cambiar `packed.c`, `grids.c` o los tipos de `kernels.c` |
 | `assets/npu/*` | `python scripts/build_npu_kernels.py`, con mlir-aie 1.5.0 y Peano |
 | `tests/data/blocks.safetensors` | `python scripts/gen_block_fixtures.py MICROXCALING GPTQ AWQ`; los paquetes y modelos están al principio del script |

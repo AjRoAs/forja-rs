@@ -171,6 +171,7 @@ struct Gpu {
     solver: OnceLock<Option<solver::Solver>>,
     /// The same for cuDNN.
     dnn: OnceLock<Option<cudnn::Dnn>>,
+    early: OnceLock<Option<early::Early>>,
 }
 
 // SAFETY: contexts and functions may be used from any thread once made current there.
@@ -511,6 +512,7 @@ impl Gpu {
             blas: OnceLock::new(),
             solver: OnceLock::new(),
             dnn: OnceLock::new(),
+            early: OnceLock::new(),
         })))
     }
 
@@ -613,6 +615,23 @@ impl Driver for Gpu {
             return None;
         }
         self.dnn.get_or_init(|| cudnn::Dnn::open().ok()).as_ref()
+    }
+    fn marks(&self) -> bool {
+        self.early().is_some()
+    }
+    fn mark(&self) -> Result<usize> {
+        self.current.make()?;
+        self.early().expect("it makes marks").mark()
+    }
+    fn forget(&self, parts: &early::Parts) {
+        if let Some(early) = self.early() {
+            early.forget(parts);
+        }
+    }
+    fn read_parts(&self, mem: u64, parts: &early::Parts, data: &mut [u32]) -> Result<()> {
+        self.let_go();
+        self.current.make()?;
+        self.early().expect("it made the marks").read(mem, parts, data)
     }
     fn peer(&self) -> Option<Peer> {
         self.f.copy_peer?;
@@ -837,6 +856,11 @@ impl Driver for Gpu {
 }
 
 impl Gpu {
+    fn early(&self) -> Option<&early::Early> {
+        let open = || cuda_library().ok().and_then(early::Early::open);
+        self.early.get_or_init(|| if self.api == "CUDA" { open() } else { None }).as_ref()
+    }
+
     /// Makes the GPU wait with what is launched from now on, until [`Gpu::let_go`] or the next
     /// time that there are enough. Whatever waits for the GPU has to let go first.
     fn hold_back(&self) -> Result<()> {
