@@ -600,6 +600,9 @@ impl Driver for Gpu {
         self.let_go();
         self.solver.get_or_init(solver::Solver::open).as_ref()
     }
+    fn pairs(&self) -> bool {
+        self.api == "HIP"
+    }
     fn blas(&self) -> Option<&dyn cublas::Products> {
         self.current.make().ok()?;
         let open = || -> Option<Box<dyn cublas::Products>> {

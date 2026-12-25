@@ -19,6 +19,7 @@ mod fused;
 pub(super) use fused::{binary_text, unary_text, whole_text};
 mod half;
 mod joined;
+mod implicit;
 mod layers;
 mod vector;
 mod opencl;
@@ -368,6 +369,10 @@ pub trait Driver: Send + Sync {
     /// The library for convolutions, if the machine has one.
     fn dnn(&self) -> Option<&cudnn::Dnn> {
         None
+    }
+    /// Whether an instruction multiplies two pairs of `F16` and adds them up in `F32`.
+    fn pairs(&self) -> bool {
+        false
     }
 }
 

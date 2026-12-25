@@ -615,6 +615,10 @@ fn windows_of_whole_numbers_are_exact() {
                 let wrong = got.iter().zip(&want).find(|(g, w)| (*g - *w).abs() > most || g.is_nan());
                 assert_eq!(wrong, None, "{image:?} by {filters:?} in {ty:?} on {dev:?} with {names:?}");
                 let far = filters[1..].iter().product::<usize>() > 9 || o.dilation.iter().any(|&d| d > 1);
+                // The same on HIP, with a kernel of its own: rocBLAS needs a copy of the windows.
+                if dev.id().starts_with("hip") && !tf32 && far {
+                    assert!(names.iter().any(|n| n.starts_with("implicit_")), "{image:?} {ty:?} on {dev:?} ran {names:?}");
+                }
                 if dev.id().starts_with("gpu") && (!tf32 || *wide) && (far || discrete) {
                     assert!(names.iter().any(|n| n.starts_with("implicit_")), "{image:?} {ty:?} on {dev:?} ran {names:?}");
                 }
