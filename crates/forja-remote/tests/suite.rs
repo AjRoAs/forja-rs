@@ -48,6 +48,7 @@ suite! {
     gpu_agreement "../../../tests/gpu_agreement.rs"
     linalg "../../../tests/linalg.rs"
     losses "../../../tests/losses.rs"
+    movement "../../../tests/movement.rs"
     nms "../../../tests/nms.rs"
     nn_layers "../../../tests/nn_layers.rs"
     optim "../../../tests/optim.rs"
