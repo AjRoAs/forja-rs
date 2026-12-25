@@ -13,6 +13,8 @@ mod shaders;
 /// How the names of these shaders begin: they write the memory of a group before they read it, so
 /// nobody has to clear it for them.
 pub(super) const ORDER: &str = "order_";
+/// Elements that a group of these shaders goes through, more or less: from 1024 to 4096.
+pub(super) const ELEMENTS: usize = DIGIT_BLOCK;
 
 /// Lines along a stride from which each takes a work item. Fewer leave most of the GPU idle, so they
 /// are laid out as rows first.
@@ -127,7 +129,7 @@ impl Gpu {
     }
 
     /// Work items for each line and groups, as in `native/order.rs`.
-    fn teams(lines: usize, n: usize) -> (usize, usize) {
+    pub(super) fn teams(lines: usize, n: usize) -> (usize, usize) {
         if n > PART {
             return (ITEMS, lines * n.div_ceil(PART));
         }

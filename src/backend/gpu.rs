@@ -574,6 +574,13 @@ fn binary_formula(ty: DType, op: Binary) -> (String, String, &'static str) {
 /// largest `i32`.
 const TO_INT: &str = "select(i32(w[i]), 2147483647, w[i] >= 2147483648.0)";
 
+/// Whether a kernel takes long enough to be sent at once: see [`LARGE`].
+fn is_large(key: &str, size: [u32; 3]) -> bool {
+    // A group that scans or sorts goes through many more elements than one with an element per item.
+    let each = if key.starts_with(order::ORDER) { order::ELEMENTS } else { GROUP };
+    size.iter().map(|&n| n as usize).product::<usize>() * each >= LARGE
+}
+
 fn grid(len: usize) -> [u32; 3] {
     grid_in(GROUP, len)
 }
@@ -917,8 +924,7 @@ impl Gpu {
             size,
             mark: mark.map(|m| (m, fusion::label(key))),
         });
-        let items = size.iter().map(|&n| n as usize).product::<usize>() * GROUP;
-        if st.queued.len() >= self.batch || Gpu::is_idle(st) && items >= LARGE {
+        if st.queued.len() >= self.batch || Gpu::is_idle(st) && is_large(key, size) {
             Gpu::flush(self, st, None);
             if st.timed.len() * self.batch >= PENDING {
                 self.settle(st).unwrap_or_else(|e| fail(e));
@@ -3103,6 +3109,15 @@ mod tests {
         assert_eq!((pool.bytes, pool.dying), (4 * size, 4 * size));
         assert!(pool.must_wait() && !pool.must_wait());
         assert_eq!((pool.take(size), pool.take(4 * size)), (None, Some(9)));
+    }
+
+    /// On a loaded machine, running totals of 16.8 M took 10 % longer when they waited for their reading.
+    #[test]
+    fn large_scans_and_sorts_go_at_once() {
+        let scan = [Gpu::teams(16 * 1024, 1024).1 as u32, 1, 1];
+        assert!(is_large("order_SumF32_Rows", scan) && !is_large("elementwise", scan));
+        assert!(!is_large("order_SumF32_Rows", [Gpu::teams(64, 10).1 as u32, 1, 1]));
+        assert!(is_large("elementwise", grid(LARGE)) && !is_large("elementwise", grid(LARGE / 2)));
     }
 
     #[test]
