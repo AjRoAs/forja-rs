@@ -39,7 +39,7 @@ pub(crate) mod sort;
 mod norms;
 pub(crate) use norms::channel_affine;
 #[path = "cpu_sequence.rs"]
-mod sequence;
+pub(super) mod sequence;
 #[cfg(target_arch = "x86_64")]
 #[path = "cpu_softmax.rs"]
 mod wide_softmax;

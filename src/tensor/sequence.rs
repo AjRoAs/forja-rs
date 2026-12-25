@@ -272,9 +272,13 @@ impl Tensor {
             half: None,
         };
         let kind = if mask.dtype() == DType::Bool { 1 } else { 2 };
-        let p = sequences::tiles(&a, kind, steps)?;
+        let p = sequences::masked(&a, kind, steps)?;
         let mask = mask.to_dtype(DType::F32);
-        Tensor::launch(sequences::attend_tiles(), &[self, k, v, &mask], &p, self.shape(), DType::F32)
+        let inputs = [self, k, v, &mask];
+        Tensor::launch(sequences::attend_masked(), &inputs, &p, self.shape(), DType::F32).or_else(|| {
+            let p = sequences::tiles(&a, kind, steps)?;
+            Tensor::launch(sequences::attend_tiles(), &inputs, &p, self.shape(), DType::F32)
+        })
     }
 
     /// Attention in one pass of queries `[1, heads, n, d]` that see rows of their own of `k` and `v`,

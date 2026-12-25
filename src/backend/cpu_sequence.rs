@@ -249,6 +249,62 @@ pub(super) fn attention(q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf>
     Some(buf(out))
 }
 
+/// Attention with a mask, in blocks of queries like [`attention`]. Inputs and parameters as in
+/// `native/attention.c`, for any `d`.
+pub(crate) fn attention_masked(inputs: &[&[u32]], p: &[u32], out: &mut [u32]) {
+    let [heads, kv_heads, tq, tk, room, d] = [0, 1, 2, 3, 4, 5].map(|i| p[i] as usize);
+    let (causal, scale, kind) = (p[6] != 0, f32::from_bits(p[7]), p[8]);
+    let steps = [9, 10, 11, 12].map(|i| p[i] as usize);
+    let [q, k, v] = [0, 1, 2].map(|i| bytemuck::cast_slice::<u32, f32>(inputs[i]));
+    let mask = inputs[3];
+    let hides = |word: u32| if kind == 1 { word == 0 } else { f32::from_bits(word) == f32::NEG_INFINITY };
+    let lines = out.len() / d;
+    let per_head = tq.div_ceil(BLOCK);
+    let ptr = Ptr(bytemuck::cast_slice_mut::<u32, f32>(out).as_mut_ptr());
+    let task = |memory: &mut [Vec<f32>; 2], t: usize| {
+        let (head, first) = (t / per_head, t % per_head * BLOCK);
+        let count = BLOCK.min(tq - first);
+        let mask = &mask[head / heads * steps[0] + head % heads * steps[1] + first * steps[2]..];
+        // Keys up to the last one that each query sees, or all if it sees none: the result is NaN then.
+        let mut ends = [0; BLOCK];
+        for (i, end) in ends[..count].iter_mut().enumerate() {
+            let all = if causal { (tk + first + i + 1).saturating_sub(tq).min(tk) } else { tk };
+            let last = (0..all).rev().find(|j| !hides(mask[i * steps[2] + j * steps[3]]));
+            *end = last.map_or(all, |j| j + 1);
+        }
+        let seen = ends.into_iter().max().unwrap();
+        let [scores, p] = memory;
+        scores.resize(count * seen, 0.0);
+        p.resize(count * seen, 0.0);
+        let at = (head * tq + first) * d;
+        let from = (head / heads * kv_heads + head % heads / (heads / kv_heads)) * room * d;
+        product(&q[at..][..count * d], &k[from..][..seen * d], scores, [count, d, seen], d, true, scale);
+        for (i, (s, p)) in scores.chunks_exact_mut(seen).zip(p.chunks_exact_mut(seen)).enumerate() {
+            let n = ends[i];
+            for (j, s) in s[..n].iter_mut().enumerate() {
+                let word = mask[i * steps[2] + j * steps[3]];
+                *s = match kind {
+                    1 if word == 0 => f32::NEG_INFINITY,
+                    1 => *s,
+                    _ => *s + f32::from_bits(word),
+                };
+            }
+            softmax_best(&s[..n], &mut p[..n], n, 1, false);
+            p[n..].fill(0.0);
+        }
+        // SAFETY: every task writes queries of its own.
+        let out = unsafe { std::slice::from_raw_parts_mut(ptr.get().add(at), count * d) };
+        product(p, &v[from..][..seen * d], out, [count, seen, d], seen, false, 1.0);
+    };
+    let tasks = lines / tq * per_head;
+    if lines * tk * d < SERIAL {
+        let mut memory = Default::default();
+        (0..tasks).for_each(|t| task(&mut memory, t));
+    } else {
+        threads::run_with(tasks, Default::default, task);
+    }
+}
+
 /// Query `i` of every head over `at[2 * i + 1]` rows from `at[2 * i]` on.
 pub(super) fn attention_rows(q: &Buf, k: &Buf, v: &Buf, at: &[i32], a: &RowAttention) -> Buf {
     let &RowAttention { heads, kv_heads, n, room, d, .. } = a;

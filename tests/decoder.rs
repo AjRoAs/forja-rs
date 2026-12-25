@@ -560,3 +560,60 @@ fn a_pool_gives_what_each_cache_gives() {
         }
     }
 }
+
+/// Masked attention against the composition in `F64`, which no kernel takes.
+#[test]
+fn masked_attention_matches_double_precision() {
+    let cpu = Device::cpu();
+    for dev in devices() {
+        let rng = &mut Rng::new(21);
+        for (batch, heads, kv, tq, tk, d) in [
+            (1, 1, 1, 1, 1, 16),
+            (2, 4, 4, 33, 33, 10),
+            (2, 4, 2, 70, 70, 32),
+            (1, 6, 2, 5, 90, 64),
+            (3, 2, 1, 65, 130, 80),
+            (1, 2, 2, 64, 200, 48),
+        ] {
+            let q = Tensor::randn(&[batch, heads, tq, d], rng, &cpu);
+            let k = Tensor::randn(&[batch, kv, tk, d], rng, &cpu);
+            let v = Tensor::randn(&[batch, kv, tk, d], rng, &cpu);
+            for (shape, causal) in [
+                (vec![tq, tk], false),
+                (vec![tq, tk], true),
+                (vec![batch, 1, 1, tk], false),
+                (vec![batch, heads, tq, tk], true),
+                (vec![heads, 1, tk], false),
+            ] {
+                // The first key is always seen, so that every query sees one.
+                let n: usize = shape.iter().product();
+                let given = Tensor::randn(&[n], rng, &cpu).to_vec();
+                let sees: Vec<bool> = given.iter().enumerate().map(|(i, &x)| i % tk == 0 || x > 0.3).collect();
+                let bias: Vec<f32> = given.iter().zip(&sees).map(|(&x, &s)| if s { x } else { f32::NEG_INFINITY }).collect();
+                let on = Tensor::from_i32(sees.iter().map(|&s| s as i32).collect(), &shape, &cpu).to_dtype(DType::Bool);
+                let bias = Tensor::from_vec(bias, &shape, &cpu);
+                for mask in [on, bias] {
+                    let run = |d: &Device, ty: DType| {
+                        let [q, k, v] = [&q, &k, &v].map(|t| t.to_device(d).to_dtype(ty));
+                        let m = mask.to_device(d);
+                        let m = if m.dtype() == DType::Bool { m } else { m.to_dtype(ty) };
+                        no_grad(|| attention(&q, &k, &v, Some(&m), causal, None)).to_device(&cpu).to_dtype(DType::F32).to_vec()
+                    };
+                    let (got, want) = (run(&dev, DType::F32), run(&cpu, DType::F64));
+                    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                        let what = format!("{batch} {heads} {kv} {tq} {tk} {d}, mask {:?} {shape:?} causal {causal}", mask.dtype());
+                        assert!((a - b).abs() < 3e-6, "{what} on {dev:?} at {i}: {a}, not {b}");
+                    }
+                }
+            }
+        }
+        // A query that sees nothing gives NaN and leaves the others alone.
+        let x = Tensor::randn(&[1, 1, 40, 16], rng, &dev);
+        let sees: Vec<i32> = (0..1600).map(|i| (i / 40 != 7) as i32).collect();
+        let mask = Tensor::from_i32(sees, &[40, 40], &dev).to_dtype(DType::Bool);
+        let y = no_grad(|| attention(&x, &x, &x, Some(&mask), false, None)).to_vec();
+        for (i, y) in y.iter().enumerate() {
+            assert_eq!(y.is_nan(), i / 16 == 7, "value {i} is {y} on {dev:?}");
+        }
+    }
+}

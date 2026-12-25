@@ -216,11 +216,11 @@ pub(crate) fn is_attend_tiles(k: &Kernel) -> bool {
 #[cfg(feature = "native")]
 pub(crate) const TILE: usize = 64;
 
-/// The parameters of [`attend_tiles`] for keys and values in `F32`, or `None` for sizes that it does
-/// not take. `mask`: 0 for none, 1 if it is not 0 where a query sees a key, 2 to add it to the
+/// The parameters of [`attend_masked`] and [`attend_tiles`] for keys and values in `F32`, or `None` for
+/// sizes that no kernel takes. `mask`: 0 for none, 1 if it is not 0 where a query sees a key, 2 to add it to the
 /// scores. Its strides are along batch, heads, queries and keys.
-pub(crate) fn tiles(a: &Attention, mask: u32, strides: [usize; 4]) -> Option<[u32; 13]> {
-    let fits = a.d.is_multiple_of(16) && (16..=64).contains(&a.d) && a.tq > 0 && a.visible(0) > 0;
+pub(crate) fn masked(a: &Attention, mask: u32, strides: [usize; 4]) -> Option<[u32; 13]> {
+    let fits = a.d > 0 && a.tq > 0 && a.visible(0) > 0;
     let sizes = [a.heads, a.kv_heads, a.tq, a.tk, a.room, a.d, a.causal as usize];
     let words = a.batch.checked_mul(a.heads.max(a.kv_heads))?.checked_mul(a.room.max(a.tq))?.checked_mul(a.d)?;
     if !fits || u32::try_from(words).is_err() {
@@ -231,6 +231,21 @@ pub(crate) fn tiles(a: &Attention, mask: u32, strides: [usize; 4]) -> Option<[u3
     (p[7], p[8]) = (a.scale.to_bits(), mask);
     strides.iter().zip(&mut p[9..]).for_each(|(&v, p)| *p = v as u32);
     Some(p)
+}
+
+/// [`masked`] for the sizes that [`attend_tiles`] takes.
+pub(crate) fn tiles(a: &Attention, mask: u32, strides: [usize; 4]) -> Option<[u32; 13]> {
+    (a.d.is_multiple_of(16) && (16..=64).contains(&a.d)).then(|| masked(a, mask, strides))?
+}
+
+/// Attention with a mask on the CPU, where it takes any size. Only there: a GPU has [`attend_tiles`].
+pub(crate) fn attend_masked() -> &'static Kernel {
+    static KERNEL: OnceLock<Kernel> = OnceLock::new();
+    KERNEL.get_or_init(|| Kernel {
+        name: "attend_masked".into(),
+        cpu: Some(Arc::new(cpu::sequence::attention_masked)),
+        ..Kernel::default()
+    })
 }
 
 /// Attention in tiles that never leave a group: queries, keys, values and a mask, or any buffer if
