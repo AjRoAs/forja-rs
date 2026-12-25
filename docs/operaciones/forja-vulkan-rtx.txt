@@ -57,13 +57,13 @@ index gather	4.3711
 index scatter_add	109.6934
 index scatter amax	109.7875
 index embedding	0.5120
-index nonzero	167.7974
+index nonzero	278.4457
 sort sort last axis	19.8256
 sort topk 50	15.8300
 sort sort 4M	24.1453
 random normal	217.0420
-random uniform	29.9987
-random bernoulli	29.8109
+random uniform	38.6454
+random bernoulli	38.8128
 matmul 1024	0.6859
 matmul f16 1024	0.7008
 matmul 2048	4.3004
@@ -118,9 +118,9 @@ move permute NCHW to NHWC	2.2575
 recurrent LSTM 2x512 bidirectional	81.4460
 fft STFT 8x30 s	2.2082
 fft complex 4096x1024	1.2625
-linalg cholesky 1024	7.4438
+linalg cholesky 1024	8.3352
 linalg solve 1024	9.2965
-linalg lu 1024	19.8915
+linalg lu 1024	22.0101
 linalg qr 1024	39.5065
 linalg svd 512	207.3543
 grad linear 1024	30.0110
@@ -271,7 +271,7 @@ make arange 16.8M	28.8332
 make eye 4096	50.9628
 make tril_mask 4096	51.1105
 make meshgrid 4096	1.9080
-make from host memory	13.7681
+make from host memory	29.1884
 move pixel_unshuffle	4.3453
 move unfold 3x3	6.2238
 move fold 3x3	6.6790
@@ -284,14 +284,14 @@ index select last axis	0.9288
 index copy middle axis	1.9102
 index add middle axis	1.8198
 index scatter replace	6.6532
-index mask_select	79.4407
+index mask_select	91.3939
 index one_hot	1.4809
 index slice step 2	0.3213
 index slice_assign	10.1600
 random seeded uniform	7.4033
 random seeded normal	17.8059
-random dropout	32.2537
-random categorical 4096x1024	8.3477
+random dropout	44.0023
+random categorical 4096x1024	9.9548
 sample grid bilinear	10.9736
 sample grid nearest	3.7307
 sample grid bicubic	62.9954
@@ -305,7 +305,7 @@ matmul i32 1024	0.6296
 fft inverse 4096x1024	2.2933
 fft real 4096x1024	1.3509
 fft complex 1024x1000	0.9821
-fft complex prime 64x1021	0.7662
+fft complex prime 64x1021	0.8101
 fft complex 1M points	0.5440
 fft inverse STFT 8x30 s	12.6022
 einsum bij,bjk->bik	0.8838
@@ -333,13 +333,13 @@ resize bilinear antialias half	11.4963
 recurrent GRU 2x512 bidirectional	203.9263
 recurrent RNN 2x512 bidirectional	50.3823
 recurrent LSTM 1x128 batch 1	11.4561
-linalg cholesky 256 of 32	0.4336
-linalg solve 256 of 32	0.6747
-linalg det 256 of 32	0.5035
-linalg qr 256 of 32	0.9627
-linalg svd 256 of 32	6.8731
+linalg cholesky 256 of 32	1.2132
+linalg solve 256 of 32	1.0155
+linalg det 256 of 32	1.1320
+linalg qr 256 of 32	1.6795
+linalg svd 256 of 32	10.7664
 linalg trace	0.0677
-linalg cross 4M	131.4461
+linalg cross 4M	174.6184
 distance cosine_similarity	3.7106
 distance pairwise L2	1.8578
 loss mse	0.5324
@@ -361,7 +361,7 @@ loss margin_ranking	0.0809
 loss multi_margin	2.0071
 loss triplet_margin	1.5007
 loss cosine_embedding	1.0878
-loss CTC 16x500, 50 labels	2.6422
+loss CTC 16x500, 50 labels	3.0858
 optim SGD momentum 16.8M	1.9703
 optim Adam 16.8M	5.9918
 optim AdamW 16.8M	6.2737
@@ -381,38 +381,38 @@ optim Muon 100 of 256x256	60.9074
 optim LAMB 100 of 256x256	11.7857
 optim Adan 100 of 256x256	6.5627
 optim Lion 100 of 256x256	5.2940
-small 100 add 128x10	0.2447
-small 100 mul scalar 128x10	0.2274
-small 100 tanh 128x10	0.2310
-small 100 gelu 128x10	0.9033
+small 100 add 128x10	0.3060
+small 100 mul scalar 128x10	0.2742
+small 100 tanh 128x10	0.2749
+small 100 gelu 128x10	1.0065
 small 100 where 128x10	2.7176
-small 100 softmax 128x10	0.3315
+small 100 softmax 128x10	0.3720
 small 100 log_softmax 128x10	13.7944
-small 100 layer_norm 128x10	2.6533
-small 100 sum and add 128x10	0.5068
+small 100 layer_norm 128x10	2.9335
+small 100 sum and add 128x10	0.5810
 small 100 sum all and add 128x10	1.0412
-small 100 max and add 128x10	0.5113
+small 100 max and add 128x10	0.5675
 small 100 matmul 128x10	0.5542
-small 100 index select 128x10	0.7835
-small 100 concat and narrow 128x10	0.5124
+small 100 index select 128x10	0.8984
+small 100 concat and narrow 128x10	0.5632
 small grad cross_entropy 128x10	0.2854
-small grad linear and gelu 128x10	0.1115
-small 100 Adam steps 128x10	3.6868
+small grad linear and gelu 128x10	0.1226
+small 100 Adam steps 128x10	3.9988
 small 100 add 64x256	0.3178
 small 100 mul scalar 64x256	0.2885
 small 100 tanh 64x256	0.2767
 small 100 gelu 64x256	1.0393
 small 100 where 64x256	2.8183
 small 100 softmax 64x256	0.4419
-small 100 log_softmax 64x256	14.5731
+small 100 log_softmax 64x256	15.8657
 small 100 layer_norm 64x256	3.6702
 small 100 sum and add 64x256	1.0691
 small 100 sum all and add 64x256	1.5223
 small 100 max and add 64x256	1.1944
 small 100 matmul 64x256	1.9005
-small 100 index select 64x256	0.8221
+small 100 index select 64x256	0.9022
 small 100 concat and narrow 64x256	0.5899
-small grad cross_entropy 64x256	0.3373
+small grad cross_entropy 64x256	0.3756
 small grad linear and gelu 64x256	0.1391
 small 100 Adam steps 64x256	4.2171
 grad loss mse	1.4939
@@ -434,7 +434,7 @@ grad loss margin_ranking	0.1662
 grad loss multi_margin	3.5312
 grad loss triplet_margin	5.5481
 grad loss cosine_embedding	2.3445
-grad loss CTC 16x500, 50 labels	5.6315
+grad loss CTC 16x500, 50 labels	10.8872
 grad batch_norm	0.8292
 grad avg_pool 2x2	0.2341
 grad grid_sample	1.1690
