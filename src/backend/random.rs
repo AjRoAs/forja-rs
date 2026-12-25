@@ -347,19 +347,28 @@ impl Draw {
         match self {
             Draw::Uniform => {
                 "let x = bitcast<f32>(param(3u)); let y = bitcast<f32>(param(4u));\n\
-                 let v = fma(random_unit(i), y - x, x);\n\
+                 let v = fma(random_unit(i, param(0u), param(1u), param(2u)), y - x, x);\n\
                  o[i] = select(v, x, v == y);"
             }
-            Draw::Bernoulli => "o[i] = select(0.0, 1.0, random_unit(i) < bitcast<f32>(param(3u)));",
+            Draw::Bernoulli => {
+                "let hit = random_unit(i, param(0u), param(1u), param(2u)) < bitcast<f32>(param(3u));\n\
+                 o[i] = select(0.0, 1.0, hit);"
+            }
+            // Of a pair, `i`: the backend starts half as many, and adds the length of the result. Not
+            // with an `fma` of vectors, which gives other bits on an RTX 5060 Ti.
             Draw::Normal => {
-                "o[i] = fma(random_gauss(i), bitcast<f32>(param(4u)), bitcast<f32>(param(3u)));"
+                "let at = 2u * i; let mean = bitcast<f32>(param(3u)); let spread = bitcast<f32>(param(4u));\n\
+                 let v = random_pair(at, param(0u), param(1u), param(2u));\n\
+                 o[at] = fma(v.x, spread, mean);\n\
+                 if (at + 1u < param(5u)) { o[at + 1u] = fma(v.y, spread, mean); }"
             }
             Draw::Mask => {
-                "o[i] = bitcast<f32>(select(param(4u), 0u, random_unit(i) < bitcast<f32>(param(3u))));"
+                "let drop = random_unit(i, param(0u), param(1u), param(2u)) < bitcast<f32>(param(3u));\n\
+                 o[i] = bitcast<f32>(select(param(4u), 0u, drop));"
             }
             // Chosen as bits: a compiler that sees a product with 0 may forget infinity and NaN.
             Draw::Dropout => {
-                "let drop = random_unit(i) < bitcast<f32>(param(3u));\n\
+                "let drop = random_unit(i, param(0u), param(1u), param(2u)) < bitcast<f32>(param(3u));\n\
                  o[i] = a[i] * bitcast<f32>(select(param(4u), 0u, drop));"
             }
         }
@@ -429,13 +438,13 @@ fn wgsl_functions() -> String {
     let [r0, r1] = ROOT_STEP;
     let of = |c: &[f32], x: &str| poly(c, x, "fma", "");
     format!(
-        "fn random_mix(x0: u32) -> u32 {{\n\
-             var x = ((x0 ^ (x0 >> 16u)) * {m0:#x}u) ^ param(2u);\n\
+        "fn random_mix(x0: u32, twist: u32) -> u32 {{\n\
+             var x = ((x0 ^ (x0 >> 16u)) * {m0:#x}u) ^ twist;\n\
              x = (x ^ (x >> 13u)) * {m1:#x}u;\n\
              return x ^ (x >> 16u);\n\
          }}\n\
-         fn random_unit(i: u32) -> f32 {{\n\
-             return f32(random_mix(i * param(1u) + param(0u)) >> 8u) * {UNIT:?};\n\
+         fn random_unit(i: u32, start: u32, pace: u32, twist: u32) -> f32 {{\n\
+             return f32(random_mix(i * pace + start, twist) >> 8u) * {UNIT:?};\n\
          }}\n\
          fn random_fall(x: u32, shift: i32) -> f32 {{\n\
              let e = bitcast<i32>(x - {HALF_ROOT:#x}u) >> 23u;\n\
@@ -445,21 +454,22 @@ fn wgsl_functions() -> String {
          fn random_wait(a: u32) -> f32 {{\n\
              return random_fall(bitcast<u32>(fma(f32(a >> 8u), 256.0, f32(a & 255u) + 0.5)), 32);\n\
          }}\n\
-         fn random_gauss(i: u32) -> f32 {{\n\
-             let odd = i & 1u; let at = (i - odd) * param(1u) + param(0u);\n\
-             let b = random_mix(at + param(1u));\n\
-             let s = random_wait(random_mix(at));\n\
+         fn random_pair(i: u32, start: u32, pace: u32, twist: u32) -> vec2<f32> {{\n\
+             let at = i * pace + start;\n\
+             let b = random_mix(at + pace, twist);\n\
+             let s = random_wait(random_mix(at, twist));\n\
              var y = bitcast<f32>({ROOT:#x}u - (bitcast<u32>(s) >> 1u));\n\
              y = {r0:?} * y * fma(-(s * y), y, {r1:?});\n\
              y = y * fma(-(0.5 * s * y), y, 1.5);\n\
              var g = s * y;\n\
              g = fma(fma(-g, g, s), 0.5 * y, g);\n\
-             var q = (b + 0x20000000u) >> 30u;\n\
+             let q = (b + 0x20000000u) >> 30u;\n\
              let x = (f32(bitcast<i32>(b - (q << 30u)) >> 6u) + 0.5) * {TURN:?};\n\
              let z = x * x;\n\
-             q += 3u * odd;\n\
-             let v = select({cos}, x * {sin}, (q & 1u) == 1u);\n\
-             return g * bitcast<f32>(bitcast<u32>(v) ^ (((q + 1u) & 2u) << 30u));\n\
+             let v = vec2(x * {sin}, {cos});\n\
+             let w = select(v.yx, v, (q & 1u) == 1u);\n\
+             let signs = vec2((q + 1u) & 2u, q & 2u) << vec2(30u);\n\
+             return g * bitcast<vec2<f32>>(bitcast<vec2<u32>>(w) ^ signs);\n\
          }}\n",
         log = of(&LOG, "t"),
         sin = of(&SIN, "z"),
@@ -563,6 +573,7 @@ const PICK_C: &str = "KERNEL random_pick(GLOBAL int* o, GLOBAL const float* a, G
 ";
 
 const PICK_WGSL: &str = "let classes = param(3u); let n = param(5u); let line = i / param(6u);
+    let start = param(0u); let pace = param(1u); let twist = param(2u); let first = param(8u) == 1u;
     var j = i % param(6u) * param(7u);
     let end = select(j + param(7u), n, n - j < param(7u));
     let row = line / param(4u) * classes;
@@ -570,13 +581,13 @@ const PICK_WGSL: &str = "let classes = param(3u); let n = param(5u); let line = 
     var least = 0.0;
     for (; j < end; j++) {
         var c = i32(j);
-        if (param(8u) == 0u) { c = b[line * n + j]; }
+        if (!first) { c = b[line * n + j]; }
         if (c == -2) { continue; }
         if (u32(c) >= classes) { best = -1; break; }
         let x = bitcast<u32>(a[row + u32(c)]);
         if (x < 0x00800000u || x == 0x80000000u) { continue; }
         if (x >= 0x7f800000u) { best = -1; break; }
-        let s = bitcast<u32>(random_wait(random_mix((line * classes + u32(c)) * param(1u) + param(0u)))) & 0x7fffffffu;
+        let s = bitcast<u32>(random_wait(random_mix((line * classes + u32(c)) * pace + start, twist))) & 0x7fffffffu;
         let key = random_fall(x, 0) - random_fall(s, 0);
         if (best < 0 || key < least) { best = c; least = key; }
     }
@@ -646,6 +657,12 @@ fn pick<const FMA: bool>(weights: &[f32], from: &[u32], p: &[u32], at: usize, ou
     }
 }
 widest_fma!(pick_best, pick, (weights: &[f32], from: &[u32], p: &[u32], at: usize, out: &mut [u32]));
+
+/// Whether `k` is one of the kernels of this file, and not another with its name.
+#[cfg(feature = "gpu")]
+pub(crate) fn has(k: &Kernel) -> bool {
+    Draw::of(k).is_some() || core::ptr::eq(k, Pick::kernel())
+}
 
 /// The C source of all kernels, that `assets/cuda/random.ptx` is compiled from.
 #[cfg(all(test, feature = "native"))]

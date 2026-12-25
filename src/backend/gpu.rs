@@ -28,6 +28,12 @@ mod winograd;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
+/// Size of the workgroups of kernels that only write. With 64 an RTX 5060 Ti takes 0.19 ms to fill 2^24
+/// words, because it cannot start groups fast enough; with 128, the 0.16 that its memory takes. A
+/// Radeon 880M does not mind.
+const WIDE_GROUP: usize = 128;
+/// How long a wait for the GPU looks for its end before it sleeps.
+const SPIN: std::time::Duration = std::time::Duration::from_micros(300);
 const MAX_IN_FLIGHT: usize = 8;
 /// Bytes of buffers given up between waits for the GPU. One lives on until the work queued on it
 /// ends, while others are made in its place.
@@ -335,8 +341,13 @@ fn header(out: &str, inputs: &[(&str, &str)]) -> String {
 }
 
 fn elementwise(out: &str, inputs: &[(&str, &str)], body: &str) -> String {
+    elementwise_in(GROUP, out, inputs, body)
+}
+
+/// [`elementwise`] in workgroups of another size, for a dispatch of [`grid_in`].
+fn elementwise_in(group: usize, out: &str, inputs: &[(&str, &str)], body: &str) -> String {
     format!(
-        "{}@compute @workgroup_size({GROUP})\n\
+        "{}@compute @workgroup_size({group})\n\
          fn main(@builtin(global_invocation_id) g: vec3<u32>) {{\n\
          let i = g.x + g.y * p[0];\n if (i >= p[1]) {{ return; }}\n{body}\n}}",
         header(out, inputs)
@@ -540,7 +551,11 @@ fn binary_formula(ty: DType, op: Binary) -> (String, String, &'static str) {
 const TO_INT: &str = "select(i32(w[i]), 2147483647, w[i] >= 2147483648.0)";
 
 fn grid(len: usize) -> [u32; 3] {
-    let groups = len.div_ceil(GROUP).max(1);
+    grid_in(GROUP, len)
+}
+
+fn grid_in(group: usize, len: usize) -> [u32; 3] {
+    let groups = len.div_ceil(group).max(1);
     // Rows as equal as they can be: a second one for the last group alone would start as many again
     // for nothing, which took a third of the time of a sum of 2^24 elements.
     let y = groups.div_ceil(MAX_GROUPS);
@@ -670,6 +685,15 @@ impl Gpu {
     fn wait(&self) -> Result<()> {
         if WEB {
             return Err(Error::Device("a browser cannot wait for the GPU".into()));
+        }
+        // Waking up from a sleep takes longer than many kernels, so it looks for a while first.
+        let start = std::time::Instant::now();
+        while start.elapsed() < SPIN {
+            match self.device.poll(wgpu::PollType::Poll) {
+                Ok(status) if status.is_queue_empty() => return Ok(()),
+                Ok(_) => std::hint::spin_loop(),
+                Err(_) => break,
+            }
         }
         let done = self.device.poll(wgpu::PollType::wait_indefinitely());
         done.map(drop).map_err(|e| Error::Device(format!("{}: {e}", self.name)))
@@ -2692,20 +2716,28 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
         let w = k.wgsl.as_ref()?;
         // llvmpipe rounds `fma` twice, which changes the numbers of a seed. The host has the same
         // processor and draws them faster.
-        if self.software && k.name.starts_with("random_") {
+        let random = super::random::has(k);
+        if self.software && random {
             return None;
         }
+        let group = if random { WIDE_GROUP } else { GROUP };
         assert_eq!(w.inputs.len(), inputs.len(), "kernel {} takes {} inputs", k.name, w.inputs.len());
-        let size = grid(out_words);
-        let mut p = vec![size[0] * GROUP as u32, out_words as u32];
+        // Normal numbers come in pairs, and each invocation writes both.
+        let pairs = super::random::Draw::of(k) == Some(super::random::Draw::Normal);
+        let items = if pairs { out_words.div_ceil(2) } else { out_words };
+        let size = grid_in(group, items);
+        let mut p = vec![size[0] * group as u32, items as u32];
         p.extend(params);
+        if pairs {
+            p.push(out_words as u32);
+        }
         let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
         let decl: Vec<(&str, &str)> = names.iter().copied().zip(w.inputs.iter().map(String::as_str)).collect();
         let source = || {
             format!(
                 "fn param(k: u32) -> u32 {{ return p[2u + k]; }}\n{}\n{}",
                 w.functions,
-                elementwise(&w.output, &decl, &w.body)
+                elementwise_in(group, &w.output, &decl, &w.body)
             )
         };
         let bufs: Vec<&wgpu::Buffer> = inputs.iter().map(|b| raw(b)).collect();
