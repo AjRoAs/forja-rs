@@ -1387,7 +1387,7 @@ mod tests {
             (&fft, 13),
             (&convolutions, own),
             (&movement, 25),
-            (&window, 1),
+            (&window, 4),
             (&sequences, 11),
         ];
         for (source, kernels) in shared.into_iter().chain(one) {

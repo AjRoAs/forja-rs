@@ -156,6 +156,22 @@ fn gather_taps(x: &Tensor, axes: &[Taps], size: &[usize]) -> Tensor {
 }
 
 
+/// [`gather_taps`] for two axes read bilinearly at rows `ys` and columns `xs`, in one pass where the
+/// backend can and nothing tracks gradients.
+fn bilinear(x: &Tensor, [ys, xs]: [&Tensor; 2], [h, w]: [usize; 2]) -> Option<Tensor> {
+    let all = [x, ys, xs];
+    let (n, c) = (x.shape()[0], x.shape()[1]);
+    if x.is_empty() || ys.is_empty() || all.iter().any(|t| t.dtype() != DType::F32 || t.0.requires_grad) {
+        return None;
+    }
+    let p = ys.len() / n;
+    let params = [h as u32, w as u32, c as u32, p as u32];
+    u32::try_from(x.len().max(n * c * p)).ok()?;
+    let device = &x.device().0;
+    let buf = device.custom(crate::backend::window::sample(), &all.map(|t| &t.0.buf), &params, n * c * p)?;
+    Some(Tensor::leaf(x.device(), buf, vec![n, c, p], false))
+}
+
 /// Bounds of the reflection of a coordinate: `(min, span)`, as PyTorch's `reflect_coordinates`.
 fn reflection_bounds(size: usize, align_corners: bool) -> (f32, f32) {
     let (lo, hi) = if align_corners {
@@ -207,15 +223,37 @@ impl Tensor {
         let p: usize = out.iter().product();
         let lane = self.float_lane_with(grid);
         let g = grid.to_dtype(lane).reshape(&[n * p, r]);
+        let place = |d: usize| {
+            let s = size[d] as f32;
+            let coord = g.narrow(1, r - 1 - d, 1).reshape(&[n * p]);
+            if align_corners {
+                &(&coord + 1.0) * ((s - 1.0) / 2.0)
+            } else {
+                &(&(&coord + 1.0) * (s / 2.0)) - 0.5
+            }
+        };
+        let inside = |d: usize, pos: Tensor| match padding {
+            GridPadding::Zeros => pos,
+            GridPadding::Border => pos.clamp(0.0, size[d] as f32 - 1.0),
+            GridPadding::Reflection => reflect(&pos, size[d], align_corners),
+        };
+        let l: usize = size.iter().product();
+        let shape = [&[n, c][..], &out].concat();
+        let finish = |y: Tensor| {
+            let y = y.reshape(&shape);
+            if self.dtype().is_float() { y.to_dtype(self.dtype()) } else { y }
+        };
+        let plain = !self.0.requires_grad && !grid.0.requires_grad && !self.is_empty();
+        if let (true, GridMode::Linear, &[h, w]) = (plain, mode, &size[..]) {
+            let x = self.to_dtype(lane).reshape(&[n, c, l]);
+            if let Some(y) = bilinear(&x, [&inside(0, place(0)), &inside(1, place(1))], [h, w]) {
+                return finish(y);
+            }
+        }
         let axes: Vec<Taps> = (0..r)
             .map(|d| {
                 let s = size[d] as f32;
-                let coord = g.narrow(1, r - 1 - d, 1).reshape(&[n * p]);
-                let pos = if align_corners {
-                    &(&coord + 1.0) * ((s - 1.0) / 2.0)
-                } else {
-                    &(&(&coord + 1.0) * (s / 2.0)) - 0.5
-                };
+                let pos = place(d);
                 if mode == GridMode::Cubic {
                     // Cubic pads every tap, not the position.
                     return taps(&pos, size[d], mode, |at| match padding {
@@ -224,22 +262,10 @@ impl Tensor {
                         GridPadding::Reflection => reflect(at, size[d], align_corners),
                     });
                 }
-                let pos = match padding {
-                    GridPadding::Zeros => pos,
-                    GridPadding::Border => pos.clamp(0.0, s - 1.0),
-                    GridPadding::Reflection => reflect(&pos, size[d], align_corners),
-                };
-                taps(&pos, size[d], mode, Tensor::clone)
+                taps(&inside(d, pos), size[d], mode, Tensor::clone)
             })
             .collect();
-        let l: usize = size.iter().product();
-        let y = gather_taps(&self.to_dtype(lane).reshape(&[n, c, l]), &axes, &size);
-        let y = y.reshape(&[&[n, c][..], &out].concat());
-        if self.dtype().is_float() {
-            y.to_dtype(self.dtype())
-        } else {
-            y
-        }
+        finish(gather_taps(&self.to_dtype(lane).reshape(&[n, c, l]), &axes, &size))
     }
 
     /// The sampling grid of an affine transform `theta` `[n, r, r + 1]` for an output of `size`
@@ -352,13 +378,13 @@ impl Tensor {
         let points = n * og * k * oh * ow;
         let ys = (&part(0) + &base_y).reshape(&[points]);
         let xs = (&part(1) + &base_x).reshape(&[points]);
-        let axes = [
-            taps(&ys, h, GridMode::Linear, Tensor::clone),
-            taps(&xs, w, GridMode::Linear, Tensor::clone),
-        ];
         let cg = c / og;
         let x = self.to_dtype(lane).reshape(&[n * og, cg, h * w]);
-        let mut cols = gather_taps(&x, &axes, &[h, w]).reshape(&[n, og, cg, k, oh * ow]);
+        let cols = bilinear(&x, [&ys, &xs], [h, w]).unwrap_or_else(|| {
+            let axes = [(&ys, h), (&xs, w)].map(|(pos, size)| taps(pos, size, GridMode::Linear, Tensor::clone));
+            gather_taps(&x, &axes, &[h, w])
+        });
+        let mut cols = cols.reshape(&[n, og, cg, k, oh * ow]);
         if let Some(m) = mask {
             cols = &cols * &m.to_dtype(lane).reshape(&[n, og, 1, k, oh * ow]);
         }
@@ -403,11 +429,46 @@ impl Tensor {
             self.shape()
         );
     }
+    /// [`Tensor::roi_align_at`] in one pass, where the backend can and nothing tracks gradients.
+    fn boxes_direct(&self, coords: &[f32], batch: &[usize], o: &RoiAlign) -> Option<Tensor> {
+        let &[n, c, h, w] = self.shape() else { return None };
+        let (ph, pw) = o.output;
+        let len = batch.len() * c * ph * pw;
+        if o.max || self.0.requires_grad || self.dtype() != DType::F32 || self.is_empty() || len == 0 {
+            return None;
+        }
+        let shift = if o.aligned { 0.5 } else { 0.0 };
+        let (mut words, mut most) = (Vec::with_capacity(7 * batch.len()), 1);
+        for (at, &b) in coords.as_chunks::<4>().0.iter().zip(batch) {
+            let [x0, y0, x1, y1] = [0, 1, 2, 3].map(|k| at[k] * o.spatial_scale - shift);
+            let least = if o.aligned { f32::NEG_INFINITY } else { 1.0 };
+            let (rh, rw) = ((y1 - y0).max(least), (x1 - x0).max(least));
+            let count = |len: f32, bins: usize| match o.sampling_ratio {
+                0 => (len / bins as f32).ceil() as usize,
+                some => some,
+            };
+            let (gh, gw) = (count(rh, ph), count(rw, pw));
+            most = most.max(gh).max(gw);
+            words.extend([b, gh, gw].map(|v| v as u32));
+            words.extend([y0, x0, rh / ph as f32, rw / pw as f32].map(f32::to_bits));
+        }
+        if most > crate::backend::window::MOST || u32::try_from(self.len().max(len)).is_err() {
+            return None;
+        }
+        let device = &self.device().0;
+        let params = [n, c, h, w, ph, pw, most].map(|v| v as u32);
+        let words = device.upload(words);
+        let buf = device.custom(crate::backend::window::boxes(), &[&self.0.buf, &words], &params, len)?;
+        Some(Tensor::leaf(self.device(), buf, vec![batch.len(), c, ph, pw], false))
+    }
     fn roi_align_at(&self, coords: &[f32], batch: &[usize], o: &RoiAlign) -> Tensor {
         let (c, h, w) = (self.shape()[1], self.shape()[2], self.shape()[3]);
         let rois = batch.len();
         let (ph, pw) = o.output;
         let bins = rois * ph * pw;
+        if let Some(y) = self.boxes_direct(coords, batch, o) {
+            return y;
+        }
         // Per bin, its neighbours: (row of the input, weight); a sample has 4.
         let mut per_bin: Vec<Vec<(usize, f32)>> = Vec::with_capacity(bins);
         for (r, &b) in batch.iter().enumerate() {

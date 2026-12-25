@@ -2,7 +2,8 @@
 
 use forja::nn::{self, Module};
 use forja::{
-    ConvOptions, Coordinates, DType, Device, Interpolation, Nearest, PoolOptions, Resize, Rng, Status, Tensor, no_grad,
+    ConvOptions, Coordinates, DType, Device, GridMode, GridPadding, Interpolation, Nearest, PoolOptions, Resize, Rng, RoiAlign, Status,
+    Tensor, no_grad,
 };
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -870,5 +871,55 @@ fn vulkan_products_go_through_shared_memory() {
         let (_, report) = forja::profile::Profile::new(&dev).run(|| x.matmul_transposed(&x, true, false).to_vec()).unwrap();
         let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
         assert!(names.iter().any(|n| n.starts_with("product_")), "{dev:?} ran {names:?}");
+    }
+}
+
+/// What reads images at fractional positions in one pass against the composition that gradients use:
+/// points on elements, on the edges, outside, far away and not finite; boxes with samples outside, with
+/// none, and with as many as their size asks for.
+#[test]
+fn samples_in_one_pass_agree_with_the_composition() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(37);
+    let mut r = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu);
+    let x = r(&[2, 6, 9, 13]);
+    let mut grid = (&r(&[2, 11, 7, 2]) * 0.8).to_vec();
+    let odd = [-1.0, 1.0, 0.0, 1e30, -1e30, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.2, -1.2, 1.0769231, -1.1111112];
+    grid[..odd.len()].copy_from_slice(&odd);
+    let grid = Tensor::from_vec(grid, &[2, 11, 7, 2], &cpu);
+    let (w, offset, mask) = (r(&[4, 3, 3, 2]), &r(&[2, 24, 9, 14]) * 3.0, r(&[2, 12, 9, 14]));
+    #[rustfmt::skip]
+    let boxes = [0.0, 0.0, 12.0, 8.0, 3.3, 2.1, 9.7, 4.4, -5.0, -3.0, 4.0, 20.0, 6.0, 5.0, 6.0, 5.0, 30.0, 30.0, 40.0, 41.0, 8.0, 7.0, 2.0, 1.0];
+    let boxes = Tensor::from_vec(boxes.to_vec(), &[6, 4], &cpu);
+    for d in devices() {
+        let near = |what: &str, y: Tensor, z: Tensor| {
+            assert_eq!(y.shape(), z.shape());
+            let (y, z) = (y.to_vec(), z.to_vec());
+            // `error` does not see them.
+            assert!(y.iter().chain(&z).all(|v| v.is_finite()), "{what} on {d:?} is not finite");
+            let e = error(&y, &z);
+            assert!(e < 2e-5, "{what} on {d:?}: error {e}");
+        };
+        let on = |t: &Tensor| t.to_device(&d);
+        let (x, grid) = (on(&x), on(&grid));
+        for padding in [GridPadding::Zeros, GridPadding::Border, GridPadding::Reflection] {
+            for corners in [false, true] {
+                let run = |x: &Tensor| x.grid_sample(&grid, GridMode::Linear, padding, corners);
+                near(&format!("grid_sample {padding:?} {corners}"), run(&x), run(&x.requires_grad()));
+            }
+        }
+        let o = ConvOptions::default().padding(&[1, 1]).groups(2);
+        let run = |x: &Tensor| x.deform_conv(&on(&w), &on(&offset), Some(&on(&mask)), &o);
+        near("deform_conv", run(&x), run(&x.requires_grad()));
+        for (sampling_ratio, aligned) in [(2, true), (0, true), (0, false), (3, false)] {
+            let o = RoiAlign { sampling_ratio, aligned, spatial_scale: 0.9, ..RoiAlign::new((3, 2)) };
+            let run = |x: &Tensor| x.roi_align(&on(&boxes), &[0, 1, 1, 0, 1, 0], &o);
+            near(&format!("roi_align {sampling_ratio} {aligned}"), run(&x), run(&x.requires_grad()));
+        }
+        // Several values on the same place, and places without any.
+        let (n, at) = (48, (0..48).map(|i| (i * 7 + i / 9) % 40).collect::<Vec<i32>>());
+        let v = on(&Tensor::from_vec((1..=n).map(|i| i as f32).collect(), &[2, 2, 3, 4], &cpu));
+        let at = Tensor::from_i32(at, &[2, 2, 3, 4], &d);
+        near("max_unpool", v.max_unpool(&at, &[5, 8]), v.requires_grad().max_unpool(&at, &[5, 8]));
     }
 }

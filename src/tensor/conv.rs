@@ -879,7 +879,17 @@ impl Tensor {
         // of them on a Radeon 880M.
         if self.device().0.host(&self.0.buf).is_none() {
             let pos = &indices.reshape(&lines) + &self.plane_starts(plane);
-            return y.put_at(&pos.into(), self, false);
+            let (pos, rows) = (Index::from(pos), n * c * plane);
+            let words = matches!(self.dtype(), DType::F32 | DType::I32) && y.dtype() == self.dtype();
+            if words && !self.0.requires_grad {
+                let from = pos.last_writer(self.device(), rows);
+                let (params, bufs) = ([rows as u32, self.len() as u32], [&from.0.buf, &self.0.buf]);
+                let land = crate::backend::window::land();
+                if let Some(buf) = self.device().0.custom(land, &bufs, &params, rows) {
+                    return Tensor::typed_leaf(self.device(), buf, y.shape().to_vec(), self.dtype(), false);
+                }
+            }
+            return y.put_at(&pos, self, false);
         }
         let y = y.reshape(&[n * c, plane]).scatter_along_axis(1, &indices.reshape(&lines), &self.reshape(&lines), false);
         y.reshape(&[&[n, c][..], size].concat()).to_dtype(self.result())

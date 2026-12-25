@@ -85,7 +85,7 @@ impl Index {
 
     /// For each of `rows` rows, `rows + i` if entry `i` is the last one written there, or else its
     /// own number.
-    fn last_writer(&self, device: &Device, rows: usize) -> Tensor {
+    pub(super) fn last_writer(&self, device: &Device, rows: usize) -> Tensor {
         let on_device = match self {
             Index::Device(idx, _) if !idx.is_empty() => {
                 device.0.last_writer(&idx.0.buf, idx.len(), rows)
