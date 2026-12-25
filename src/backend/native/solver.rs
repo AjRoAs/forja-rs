@@ -642,15 +642,16 @@ impl Native {
         Some((transpose(&lu, order, order), pivots, solution))
     }
 
-    /// Copy only the lower triangle into private storage: potrf overwrites its input.
+    /// Cholesky of one large matrix. If a pivot is not positive, the diagonal has a NaN.
     pub(crate) fn potrf(&self, input: &Buf, order: usize) -> Option<Buf> {
         let n = c_int::try_from(order).ok()?;
         let len = order.checked_mul(order)?;
         let driver = &self.0.driver;
         let solver = driver.solver()?;
+        // The lower triangle of rows as the lower one of columns, with zeros in the other.
         let copy = Kernel {
-            name: "solver_lower".into(),
-            c: Some("KERNEL solver_lower(GLOBAL float* o, GLOBAL const float* a, Params p) { ITEM; idx n = PARAM(0); o[i] = i%n <= i/n ? a[i] : 0.0f; }".into()),
+            name: "solver_mirror".into(),
+            c: Some("KERNEL solver_mirror(GLOBAL float* o, GLOBAL const float* a, Params p) { ITEM; const idx n = PARAM(0), r = i / n, c = i % n; o[i] = c >= r ? a[c * n + r] : 0.0f; }".into()),
             ..Default::default()
         };
         let out = self.custom(&copy, &[input], &[n as u32], len)?;
@@ -658,9 +659,9 @@ impl Native {
         let guard = lock(&solver.handle);
         let h = guard.0;
         let a = raw(&out) as *mut f32;
-        // Row-major lower is column-major upper (cublasFillMode_t). The 64-bit interface does all
-        // the steps in one kernel, where cusolverDnSpotrf launches about a hundred.
-        const UPPER: c_int = 1;
+        // The 64-bit interface factors a lower triangle in one kernel. For an upper one it launches
+        // about a hundred, as cusolverDnSpotrf does for both, and takes more than twice as long.
+        const LOWER: c_int = 0; // cublasFillMode_t
         const REAL: c_int = 0; // CUDA_R_32F
         let (mut on_device, mut on_host) = (0, 0);
         let mut params = std::ptr::null_mut();
@@ -673,7 +674,7 @@ impl Native {
             (solver.f.size)(
                 h,
                 params,
-                UPPER,
+                LOWER,
                 n as i64,
                 REAL,
                 a as *const c_void,
@@ -699,7 +700,7 @@ impl Native {
                     (solver.f.potrf)(
                         h,
                         params,
-                        UPPER,
+                        LOWER,
                         n as i64,
                         REAL,
                         a as *mut c_void,
@@ -718,11 +719,21 @@ impl Native {
         unsafe {
             (solver.f.drop_params)(params);
         }
+        if on_host > 0 {
+            // The queued work may still read it.
+            driver.sync().ok()?;
+        }
+        drop(host);
         if self.check("cusolverDnXpotrf", status) != 0 {
             return None;
         }
-        let good = self.download(&info, 1)[0] == 0;
-        drop(host);
-        good.then_some(out)
+        // Back to rows. What the library leaves in the other triangle does not count. The caller
+        // reads the diagonal anyway, so a failure is a NaN there and costs no wait of its own.
+        let back = Kernel {
+            name: "solver_unmirror".into(),
+            c: Some("KERNEL solver_unmirror(GLOBAL float* o, GLOBAL const float* a, GLOBAL const int* info, Params p) { ITEM; const idx n = PARAM(0), r = i / n, c = i % n; o[i] = c > r ? 0.0f : c == r && info[0] ? AS_FLOAT(0x7fc00000u) : a[c * n + r]; }".into()),
+            ..Default::default()
+        };
+        self.custom(&back, &[&out, &info], &[n as u32], len)
     }
 }
