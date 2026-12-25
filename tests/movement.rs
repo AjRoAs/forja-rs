@@ -395,6 +395,11 @@ fn sliding_windows_and_their_sums() {
 fn ranges_diagonals_and_classes() {
     let (_one, devices) = devices();
     for dev in &devices {
+        // Long zeros may take another way, also after others used the memory.
+        for value in [3.0, 0.0, -0.0, 0.0] {
+            let long = Tensor::full(value, &[(1 << 22) + 1], dev).to_vec();
+            assert!(long.iter().all(|v| v.to_bits() == f32::to_bits(value)), "{value} on {dev:?}");
+        }
         // Short ones come from the host.
         for len in [0, 1, 5, 4095, 4096, 70003] {
             assert_eq!(Tensor::full(-0.0, &[len], dev).to_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), vec![1 << 31; len]);

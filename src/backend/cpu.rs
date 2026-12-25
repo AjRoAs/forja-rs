@@ -1315,6 +1315,12 @@ impl Backend for Cpu {
             Some(("move", _)) => super::movement::named(&k.name).is_some_and(|v| std::ptr::eq(v, k)),
             _ => false,
         };
+        // The system gives pages that are 0 already, and larger results leave the cache anyway: zeros
+        // of 2^24 values and a sum with them take 4.6 ms, against 10.8 writing them. Up to 2^21 it is
+        // faster to write memory that was used before.
+        if own && k.name == "move_line" && params == [0, 0] && out_words >= 1 << 22 {
+            return Some(buf(vec![0.0; out_words]));
+        }
         if own {
             return Some(typed(out_words, |out| f(&inputs, params, out)));
         }
