@@ -1,9 +1,11 @@
 //! What a device tells and does besides computing: times, memory, failures and compiled kernels.
 #![cfg(not(target_arch = "wasm32"))]
 
+use forja::backend::cache;
 use forja::nn::{Linear, Module, ModuleExt, TransformerConfig, TransformerEncoder};
 use forja::profile::{self, Phase, Profile, Report};
 use forja::{Device, DeviceKind, Error, Rng, Status, Tensor, attempt};
+use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -349,38 +351,61 @@ fn a_program_shares_its_wgpu_device() {
     }
 }
 
-/// Not a test by itself: the program that the next one starts.
+/// Not a test by itself: the program that the next one starts, with how many kernels to use besides a
+/// product. It prints how many bytes it wrote.
 #[test]
 fn child_of_the_cache_test() {
     let Ok(id) = std::env::var("FORJA_CACHE_CHILD") else {
         return;
     };
+    let more: usize = std::env::var("FORJA_CACHE_MORE").unwrap().parse().unwrap();
     let dev = Device::open(&id).unwrap();
+    if dev.fusion_counts().is_some() {
+        dev.set_fusion(forja::Fusion::Off);
+    }
     let x = Tensor::ones(&[8, 8], &dev);
     // Only the product: reductions are programs of their own, and the next test counts one file.
     assert_eq!(x.matmul(&x).to_vec(), [8.0; 64]);
-    dev.sync().unwrap();
+    let others: [fn(&Tensor) -> Tensor; 6] = [
+        Tensor::exp,
+        Tensor::sin,
+        Tensor::cos,
+        Tensor::tanh,
+        Tensor::sqrt,
+        Tensor::square,
+    ];
+    for f in &others[..more] {
+        // A profile waits for the device after each kernel, which once wrote all of them again.
+        f(&x).to_vec();
+        dev.sync().unwrap();
+        cache::settle();
+    }
+    cache::settle();
+    println!("wrote {}", cache::written());
 }
 
 #[test]
 fn compiled_kernels_come_from_the_disk() {
     let _alone = alone();
     let dir = std::env::temp_dir().join(format!("forja-kernels-{}", std::process::id()));
+    // Each with what is in it, but for the mark of the last look at the directory.
     let files = || {
         let list = std::fs::read_dir(&dir).into_iter().flatten().flatten();
-        let mut all: Vec<_> = list.map(|e| e.path()).collect();
-        all.sort();
-        all
+        let all = list.map(|e| e.path()).filter(|p| !p.ends_with("tidied"));
+        all.map(|p| (std::fs::read(&p).unwrap(), p))
+            .map(|(data, p)| (p, data))
+            .collect::<BTreeMap<_, _>>()
     };
     for (id, _) in devices() {
         let api = id.split(':').next().unwrap().to_string();
         if !["hip", "opencl", "gpu"].contains(&api.as_str()) {
             continue;
         }
-        let run = |cache: &str| {
+        let run = |cache: &str, more: usize| {
             let out = Command::new(std::env::current_exe().unwrap())
                 .args(["child_of_the_cache_test", "--exact", "--nocapture"])
                 .env("FORJA_CACHE_CHILD", &id)
+                .env("FORJA_CACHE_MORE", more.to_string())
                 .env("FORJA_CACHE_DIR", &dir)
                 .env("FORJA_CACHE", cache)
                 .output()
@@ -390,24 +415,55 @@ fn compiled_kernels_come_from_the_disk() {
                 "{id}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            let text = String::from_utf8(out.stdout).unwrap();
+            let wrote = text
+                .split("wrote ")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next();
+            wrote.unwrap().parse::<usize>().unwrap()
         };
-        run("0");
+        assert_eq!(run("0", 0), 0);
         assert!(files().is_empty(), "{id}: FORJA_CACHE=0 wrote");
-        run("1");
+        run("1", 0);
         let made = files();
-        assert_eq!(made.len(), 1, "{id}: {made:?}");
-        let good = std::fs::read(&made[0]).unwrap();
-        run("1");
-        assert_eq!(files(), made, "{id}: a second program compiled again");
+        assert_eq!(made.len(), 1, "{id}: {:?}", made.keys());
+        assert_eq!(run("1", 0), 0, "{id}: a second program compiled again");
+        assert!(files() == made, "{id}");
         // One that is damaged is made again.
-        std::fs::write(&made[0], &good[..good.len() / 2]).unwrap();
-        run("1");
+        let (path, good) = made.first_key_value().unwrap();
+        std::fs::write(path, &good[..good.len() / 2]).unwrap();
+        assert!(run("1", 0) > good.len() / 2, "{id}");
         assert!(
-            std::fs::metadata(&made[0]).unwrap().len() as usize > good.len() / 2,
+            std::fs::metadata(path).unwrap().len() as usize > good.len() / 2,
             "{id}"
         );
+
+        // Each kernel is written once and alone, however many there are.
+        run("1", 5);
+        let before = files();
+        let wrote = run("1", 6);
+        let after = files();
+        assert!(
+            before.iter().all(|(p, data)| after.get(p) == Some(data)),
+            "{id}: an old file changed"
+        );
+        let new = after.iter().filter(|(p, _)| !before.contains_key(*p));
+        let new: Vec<usize> = new.map(|(_, data)| data.len()).collect();
+        assert_eq!(wrote, new.iter().sum::<usize>(), "{id}: {new:?}");
+        // The others have those functions in the program of the product.
+        if api == "gpu" {
+            assert_eq!((before.len(), new.len()), (6, 1), "{id}");
+            // One that the driver does not recognize, like those of another wgpu, is kept again.
+            let [(a, x), (b, y)] = [0, 1].map(|i| after.iter().nth(i).unwrap());
+            std::fs::write(a, y).unwrap();
+            std::fs::write(b, x).unwrap();
+            assert!(run("1", 6) > x.len() + y.len(), "{id}");
+            assert_eq!(run("1", 6), 0, "{id}: compiled again each time");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
     // Nothing of the user's is this old.
-    forja::backend::cache::prune(Duration::from_secs(100 * 365 * 86400)).unwrap();
+    cache::prune(Duration::from_secs(100 * 365 * 86400)).unwrap();
 }

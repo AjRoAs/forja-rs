@@ -306,7 +306,7 @@ fn build(cl: &Cl, context: Handle, device: Handle, side: usize, source: &str) ->
             let mut to = code.as_mut_ptr();
             let size = size_of::<*mut u8>();
             if (cl.program_info)(program, BINARIES, size, (&raw mut to).cast(), null.cast()) == 0 {
-                entry.store(&code);
+                entry.store(code);
             }
         }
         Ok(program)

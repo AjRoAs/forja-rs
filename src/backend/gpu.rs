@@ -233,6 +233,40 @@ struct Timed {
     ticks: wgpu::Buffer,
 }
 
+/// One compiled kernel and its file. All in one cache of Vulkan would be one file, of which a new
+/// kernel writes everything again.
+struct Kept {
+    cache: wgpu::PipelineCache,
+    entry: Entry,
+    /// Bytes that the file had, if it was there.
+    known: Option<usize>,
+}
+
+impl Kept {
+    fn open(device: &wgpu::Device, entry: Entry) -> Kept {
+        let data = entry.load();
+        let desc = wgpu::PipelineCacheDescriptor {
+            label: Some("forja"),
+            data: data.as_deref(),
+            fallback: true,
+        };
+        // SAFETY: the data came from `get_data` on this card and driver, and its hash is right.
+        let cache = unsafe { device.create_pipeline_cache(&desc) };
+        Kept { cache, entry, known: data.map(|d| d.len()) }
+    }
+
+    /// Puts the kernel on disk once it is compiled, if it was not there. One that the driver did not
+    /// recognize, as after a change of wgpu, comes on top of what the file had. Mesa gives a few bytes
+    /// more or less each time.
+    fn store(self) {
+        const SAME: usize = 256;
+        let is_new = |d: &Vec<u8>| self.known.is_none_or(|k| d.len() > k + SAME);
+        if let Some(data) = self.cache.get_data().filter(is_new) {
+            self.entry.store(data);
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     pipelines: HashMap<String, wgpu::ComputePipeline>,
@@ -242,9 +276,6 @@ struct State {
     watchers: usize,
     timed: Vec<Timed>,
     spans: Vec<Span>,
-    /// Kernels compiled since the disk had them all, and when it last got them.
-    fresh: usize,
-    stored: Option<(std::time::Instant, std::time::Duration)>,
     /// Ticks at the first timestamp of the running profiles.
     origin: Option<u64>,
 }
@@ -266,8 +297,8 @@ pub struct Gpu {
     batch: usize,
     /// Nanoseconds per tick of the timestamps, if there are any.
     tick: Option<f32>,
-    /// The compiled kernels, and where they are on disk.
-    compiled: Option<(wgpu::PipelineCache, Entry)>,
+    /// The card and its driver, if compiled kernels are kept on disk.
+    compiled: Option<[String; 3]>,
     pool: Arc<Mutex<Pool<wgpu::Buffer>>>,
     state: Mutex<State>,
     staging: Mutex<Option<wgpu::Buffer>>,
@@ -693,15 +724,7 @@ impl Gpu {
         let has = |f| device.features().contains(f);
         let compiled = (options.cache && has(wgpu::Features::PIPELINE_CACHE)).then(|| {
             let card = format!("{:x}:{:x} {}", info.vendor, info.device, info.name);
-            let entry = Entry::new("wgpu", &[&card, &info.driver, &info.driver_info]);
-            let data = entry.load();
-            let desc = wgpu::PipelineCacheDescriptor {
-                label: Some("forja"),
-                data: data.as_deref(),
-                fallback: true,
-            };
-            // SAFETY: the data came from `get_data` on this card and driver, and its hash is right.
-            (unsafe { device.create_pipeline_cache(&desc) }, entry)
+            [card, info.driver.clone(), info.driver_info.clone()]
         });
         let pool = Pool {
             keep: options.idle_bytes,
@@ -861,12 +884,17 @@ impl Gpu {
     }
 
     fn pipeline(&self, key: &str, source: String) -> wgpu::ComputePipeline {
+        let own = key.starts_with(product::PRODUCT) || key.starts_with(implicit::IMPLICIT);
+        let factor = key.starts_with(factor::FACTOR);
+        let zeroed = !factor && !key.starts_with(order::ORDER) && !own;
+        let kept = self.compiled.as_ref().map(|[card, driver, version]| {
+            let options = format!("{} {zeroed}", own || factor);
+            Kept::open(&self.device, Entry::new("wgpu", &[card, driver, version, &options, &source]))
+        });
         let desc = wgpu::ShaderModuleDescriptor {
             label: Some(key),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
         };
-        let own = key.starts_with(product::PRODUCT) || key.starts_with(implicit::IMPLICIT);
-        let factor = key.starts_with(factor::FACTOR);
         let module = if own || factor {
             let checks = wgpu::ShaderRuntimeChecks::unchecked();
             // SAFETY: see `PRODUCT` and `FACTOR`.
@@ -881,17 +909,21 @@ impl Gpu {
                 immediate_size: 0,
             })
         });
-        self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(key),
             layout: layout.as_ref(),
             module: &module,
             entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory: !factor && !key.starts_with(order::ORDER) && !own,
+                zero_initialize_workgroup_memory: zeroed,
                 ..Default::default()
             },
-            cache: self.compiled.as_ref().map(|c| &c.0),
-        })
+            cache: kept.as_ref().map(|k| &k.cache),
+        });
+        if let Some(kept) = kept {
+            kept.store();
+        }
+        pipeline
     }
 
     fn run(
@@ -957,7 +989,6 @@ impl Gpu {
             return p.clone();
         }
         let p = self.pipeline(key, source());
-        st.fresh += 1;
         st.pipelines.insert(key.to_string(), p.clone());
         p
     }
@@ -1308,21 +1339,6 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             }));
         }
         Ok(())
-    }
-
-    /// Puts newly compiled kernels on disk. All of them are one file, so unless `now` it waits
-    /// until that is a small part of the time of the program.
-    fn store(&self, st: &mut State, now: bool) {
-        let Some((cache, entry)) = self.compiled.as_ref().filter(|_| st.fresh > 0) else { return };
-        if !now && st.stored.is_some_and(|(at, took)| at.elapsed() < 20 * took) {
-            return;
-        }
-        let start = std::time::Instant::now();
-        if let Some(data) = cache.get_data() {
-            entry.store(&data);
-        }
-        st.fresh = 0;
-        st.stored = Some((std::time::Instant::now(), start.elapsed()));
     }
 
     /// The buffer of a tensor on this backend.
@@ -1887,9 +1903,7 @@ impl Backend for Gpu {
     fn sync(&self) -> Result<()> {
         Backend::flush(self)?;
         self.wait()?;
-        let mut st = lock(&self.state);
-        st.in_flight.clear();
-        self.store(&mut st, true);
+        lock(&self.state).in_flight.clear();
         Ok(())
     }
     fn clock(&self) -> Option<&dyn Clock> {
@@ -1945,7 +1959,6 @@ impl Backend for Gpu {
         if rx.iter().any(|r| r.is_err()) {
             self.lost();
         }
-        self.store(&mut lock(&self.state), false);
         let take = |(staging, &(_, words)): (Option<wgpu::Buffer>, &(&Buf, usize))| {
             let Some(staging) = staging else { return Vec::new() };
             let out = read(&staging, words).unwrap_or_else(|e| fail(e));
@@ -2967,9 +2980,7 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     }
     fn compile(&self, key: &str, program: &fusion::Program) -> Result<bool> {
         let pipeline = self.pipeline(key, fused::source(program));
-        let mut st = lock(&self.state);
-        st.pipelines.insert(key.to_string(), pipeline);
-        st.fresh += 1;
+        lock(&self.state).pipelines.insert(key.to_string(), pipeline);
         Ok(true)
     }
 

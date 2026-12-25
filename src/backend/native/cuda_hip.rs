@@ -410,7 +410,7 @@ fn compiled<T>(
     }
     let code = compile()?;
     let program = load(&code)?;
-    entry.store(&code);
+    entry.store(code);
     Ok(program)
 }
 
