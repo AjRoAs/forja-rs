@@ -470,7 +470,7 @@ fn depthwise_convolutions_agree_with_the_cpu() {
 fn max_pooling_agrees_with_the_cpu() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(16);
-    for (size, stride) in [(2, 2), (3, 2), (3, 1), (2, 3), (4, 3)] {
+    for (size, stride) in [(2, 2), (3, 2), (3, 1), (2, 3), (4, 3), (4, 1), (5, 1), (19, 1)] {
         let x = (&Tensor::randn(&[3, 5, 19, 22], &mut rng, &cpu) * 2.0).floor();
         compare(&format!("max_pool2d {size}, stride {stride}"), 1e-6, |d| {
             let x = x.to_device(d).requires_grad();
@@ -657,6 +657,75 @@ fn groups_on_the_cpu_agree_with_each_one_alone() {
                     }
                 }
             });
+        }
+    }
+}
+
+/// Every way to take the largest value of a window against a loop, with its gradient: one axis, kernels
+/// that are not square, windows apart and overlapping, padding, ties, NaN and infinities.
+#[test]
+fn max_pooling_agrees_with_a_loop() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(35);
+    let cases: [(&[usize], &[usize], usize, usize); 10] = [
+        (&[2, 3, 1, 50], &[1, 2], 2, 0),
+        (&[2, 3, 1, 51], &[1, 5], 1, 2),
+        (&[1, 2, 1, 40], &[1, 3], 4, 1),
+        (&[1, 1, 1, 7], &[1, 7], 1, 0),
+        (&[2, 2, 13, 17], &[5, 5], 1, 2),
+        (&[2, 2, 13, 17], &[2, 9], 1, 0),
+        (&[2, 2, 13, 17], &[7, 3], 1, 1),
+        (&[2, 2, 13, 17], &[3, 2], 2, 1),
+        (&[1, 2, 6, 5], &[6, 5], 1, 0),
+        (&[1, 2, 9, 9], &[1, 1], 1, 0),
+    ];
+    for (shape, kernel, stride, pad) in cases {
+        let line = kernel[0] == 1 && shape[2] == 1;
+        for special in [false, true] {
+            let mut v = (&Tensor::randn(shape, &mut rng, &cpu) * 2.0).floor().to_vec();
+            if special {
+                let last = v.len() - 1;
+                (v[1], v[last / 2]) = (f32::NAN, f32::INFINITY);
+                // Beside padding it would tie with it.
+                if pad == 0 {
+                    v[last] = f32::NEG_INFINITY;
+                }
+            }
+            let (h, w) = (shape[2], shape[3]);
+            let ph = if line { 0 } else { pad };
+            let (lh, lw) = ((h + 2 * ph - kernel[0]) / stride + 1, (w + 2 * pad - kernel[1]) / stride + 1);
+            let (mut want, mut grad) = (vec![], vec![0.0f32; v.len()]);
+            for plane in 0..shape[0] * shape[1] {
+                for l in 0..lh * lw {
+                    let (y0, x0) = (l / lw * stride, l % lw * stride);
+                    let inside: Vec<usize> = (0..kernel[0] * kernel[1])
+                        .map(|k| (y0 + k / kernel[1], x0 + k % kernel[1]))
+                        .filter(|&(y, x)| y >= ph && y < h + ph && x >= pad && x < w + pad)
+                        .map(|(y, x)| (plane * h + y - ph) * w + x - pad)
+                        .collect();
+                    let nan = inside.iter().any(|&i| v[i].is_nan());
+                    let m = inside.iter().map(|&i| v[i]).fold(f32::NEG_INFINITY, f32::max);
+                    let m = if nan { f32::NAN } else { m };
+                    let ties: Vec<usize> = inside.into_iter().filter(|&i| v[i] == m).collect();
+                    ties.iter().for_each(|&i| grad[i] += (want.len() % 7) as f32 / ties.len() as f32);
+                    want.push(m);
+                }
+            }
+            for d in devices() {
+                let o = PoolOptions::new(if line { &kernel[1..] } else { kernel });
+                let o = if line { o.stride(&[stride]).padding(&[pad]) } else { o.stride(&[stride; 2]).padding(&[pad; 2]) };
+                let x = Tensor::from_vec(v.clone(), shape, &d).requires_grad();
+                let y = if line { x.reshape(&[shape[0], shape[1], w]).max_pool(&o) } else { x.max_pool(&o) };
+                let what = format!("{shape:?}, kernel {kernel:?}, stride {stride}, padding {pad} on {d:?}");
+                let same = |a: &[f32], b: &[f32], tolerance: f32| {
+                    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b || (a.is_nan() && b.is_nan()) || (a - b).abs() < tolerance)
+                };
+                assert!(same(&y.to_vec(), &want, 0.0), "values of {what}: {:?} instead of {want:?}", y.to_vec());
+                let g = Tensor::from_vec((0..want.len()).map(|i| (i % 7) as f32).collect(), y.shape(), &d);
+                // Without the product of a NaN by its weight: only the gradient counts.
+                let got = y.backward_with(&g).get(&x).unwrap().to_vec();
+                assert!(same(&got, &grad, 1e-4), "gradient of {what}: {got:?} instead of {grad:?}");
+            }
         }
     }
 }

@@ -1733,18 +1733,32 @@ impl Backend for Cpu {
         let (plane, l) = (w.h * w.w, w.lh() * w.lw());
         assert!(x.len() >= w.n * w.c * plane);
         let mut out = scratch(w.n * w.c * l);
+        // NaN wins, as on the other devices and in PyTorch.
+        let larger = |m: f32, v: f32| if v <= m || m.is_nan() { m } else { v };
+        let (lw, stride) = (w.lw(), w.stride);
+        // The rows of a window go into one, and then its columns, so that both loops vectorize and
+        // neighbouring windows share the first.
         for_rows(&mut out, l.max(1), |s, chunk| {
+            let mut line = vec![0.0f32; w.w];
             for (j, y) in chunk.chunks_exact_mut(l).enumerate() {
                 let img = &x[(s / l + j) * plane..][..plane];
-                pool_windows(&w, |o, at| {
-                    let mut m = f32::NEG_INFINITY;
-                    for r in 0..w.kh {
-                        for &v in &img[at + r * w.w..][..w.kw] {
-                            m = m.max(v);
+                for (ly, y) in y.chunks_exact_mut(lw).enumerate() {
+                    let mut rows = img[ly * stride * w.w..].chunks_exact(w.w).take(w.kh);
+                    line.copy_from_slice(rows.next().expect("a window has rows"));
+                    for row in rows {
+                        line.iter_mut().zip(row).for_each(|(m, &v)| *m = larger(*m, v));
+                    }
+                    if stride == 1 {
+                        y.copy_from_slice(&line[..lw]);
+                        for k in 1..w.kw {
+                            y.iter_mut().zip(&line[k..]).for_each(|(m, &v)| *m = larger(*m, v));
+                        }
+                    } else {
+                        for (m, window) in y.iter_mut().zip(line.windows(w.kw).step_by(stride)) {
+                            *m = window[1..].iter().fold(window[0], |m, &v| larger(m, v));
                         }
                     }
-                    y[o] = m;
-                });
+                }
             }
         });
         Some(buf(out))

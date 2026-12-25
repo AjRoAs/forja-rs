@@ -1728,29 +1728,30 @@ impl Tensor {
             kw: size,
             stride,
         };
-        let (lh, lw) = (planes.lh(), planes.lw());
-        if self.dtype() == DType::F32
-            && let Some(buf) = self.device().0.max_pool2d(&self.0.buf, planes)
-        {
-            return Tensor::op(buf, vec![n, c, lh, lw], &[self], move |x, y, g| {
-                let gx = g
-                    .device()
-                    .0
-                    .max_pool2d_grad(&x[0].0.buf, &y.0.buf, &g.0.buf, planes)
-                    .expect("a backend that pools must also return the gradient");
-                vec![Some(Tensor::leaf(
-                    g.device(),
-                    gx,
-                    x[0].shape().to_vec(),
-                    false,
-                ))]
-            });
+        if let Some(y) = self.max_windows(planes, vec![n, c, planes.lh(), planes.lw()]) {
+            return y;
         }
         let win = self.reshape(&[n * c, 1, h, w]).windows(size, size, stride);
         let (lh, lw) = (win.shape()[1], win.shape()[2]);
         win.reshape(&[n, c, lh, lw, size * size])
             .max_axis(-1)
             .reshape(&[n, c, lh, lw])
+    }
+
+    /// The largest value of every window, in `shape`, where the backend does it in one pass.
+    pub(crate) fn max_windows(&self, w: Windows, shape: Vec<usize>) -> Option<Tensor> {
+        if self.dtype() != DType::F32 {
+            return None;
+        }
+        let buf = self.device().0.max_pool2d(&self.0.buf, w)?;
+        Some(Tensor::op(buf, shape, &[self], move |x, y, g| {
+            let gx = g
+                .device()
+                .0
+                .max_pool2d_grad(&x[0].0.buf, &y.0.buf, &g.0.buf, w)
+                .expect("a backend that pools must also return the gradient");
+            vec![Some(Tensor::leaf(g.device(), gx, x[0].shape().to_vec(), false))]
+        }))
     }
 
     // ---- losses ----

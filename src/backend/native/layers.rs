@@ -164,6 +164,11 @@ impl Native {
         params([len, w.h, w.w, w.kh, w.kw, w.stride, w.lh(), w.lw()])
     }
     pub(super) fn pool_max(&self, x: &Buf, w: Windows) -> Buf {
+        // A window of many values that overlaps the next: down, and then across what that left.
+        if w.stride == 1 && w.kh.min(w.kw) > 1 && w.kh * w.kw >= 16 {
+            let down = self.pool_max(x, Windows { kw: 1, ..w });
+            return self.pool_max(&down, Windows { h: w.lh(), kh: 1, ..w });
+        }
         let len = w.n * w.c * w.lh() * w.lw();
         self.run(MAX_POOL, &[raw(x)], Self::pool_params(&w, len), len)
     }

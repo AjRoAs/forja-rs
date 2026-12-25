@@ -366,7 +366,9 @@ impl Tensor {
         if value == 0.0 || pads.iter().all(|&p| p == (0, 0)) {
             return self.pad(pads);
         }
-        let inside = Tensor::ones(self.shape(), self.device()).to_dtype(DType::I32).pad(pads);
+        // The border is the same along the axes without one: a line of each is enough.
+        let one = self.shape().iter().zip(pads).map(|(&n, &p)| if p == (0, 0) { n.min(1) } else { n });
+        let inside = Tensor::ones(&one.collect::<Vec<_>>(), self.device()).to_dtype(DType::I32).pad(pads);
         let border = inside.eq(&Tensor::zeros(&[], self.device()));
         let fill = Tensor::full(value, &[], self.device()).to_dtype(self.result());
         &self.pad(pads) + &fill.keep(&border)
@@ -776,6 +778,20 @@ impl Tensor {
         let x = self.pad_value(&pads, f32::NEG_INFINITY);
         if square && p.dilation.iter().all(|&d| d == 1) {
             return x.max_pool2d(k[0], s[0]);
+        }
+        // One axis is an image of one row.
+        let apart = p.dilation.iter().any(|&d| d != 1) || s.iter().any(|&d| d != s[0]);
+        let size = &x.shape()[2..];
+        if let (false, [.., w], [.., kw]) = (apart || k.len() > 2 || x.is_empty(), size, &k[..])
+            && k.iter().zip(size).all(|(k, n)| k <= n)
+        {
+            let [h, kh] = if k.len() == 2 { [size[0], k[0]] } else { [1, 1] };
+            let w = Windows { n: x.shape()[0] * x.shape()[1], c: 1, h, w: *w, kh, kw: *kw, stride: s[0] };
+            let rows = if k.len() == 2 { vec![w.lh()] } else { vec![] };
+            let shape = [&x.shape()[..2], &rows, &[w.lw()]].concat();
+            if let Some(y) = x.max_windows(w, shape) {
+                return y;
+            }
         }
         self.pool(&x, k, s, &p.dilation, |w| w.max_axis(-1))
     }

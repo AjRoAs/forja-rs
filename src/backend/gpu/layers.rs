@@ -175,6 +175,11 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) t:
     }
 
     pub(super) fn pool_max(&self, x: &Buf, w: Windows) -> Buf {
+        // A window of many values that overlaps the next: down, and then across what that left.
+        if w.stride == 1 && w.kh.min(w.kw) > 1 && w.kh * w.kw >= 16 {
+            let down = self.pool_max(x, Windows { kw: 1, ..w });
+            return self.pool_max(&down, Windows { h: w.lh(), kh: 1, ..w });
+        }
         let body = "let corner = (i / p[8] / p[7] * p[2] + i / p[8] % p[7] * p[6]) * p[3] + i % p[8] * p[6];
 var m = a[corner];
 for (var u = 0u; u < p[4]; u++) {
