@@ -144,6 +144,8 @@ fn main() -> Result<(), forja::Error> {
         b.run("reduce norm L2 last axis", || x.vector_norm(2.0, &[-1]));
         b.run("reduce logsumexp last axis", || x.logsumexp_axis(-1));
         b.run("scan cumsum last axis", || x.cumsum(-1, false, false));
+        let line = x.reshape(&[1 << 24]);
+        b.run("scan cumsum 16.8M", || line.cumsum(0, false, false));
 
         b.run("norm softmax", || x.softmax(-1));
         b.run("norm log_softmax", || x.log_softmax(-1));

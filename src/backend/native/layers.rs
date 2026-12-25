@@ -19,8 +19,6 @@ const LSTM_CELL: usize = position("lstm_cell");
 const LSTM_WEIGHTS: usize = position("lstm_weights");
 const LSTM_STEP: usize = position("lstm_step");
 const LSTM: usize = position("lstm");
-const SORT_BLOCKS: usize = position("sort_blocks");
-const MERGE_BLOCKS: usize = position("merge_blocks");
 const GATED_DELTA: usize = position("gated_delta");
 
 /// Longest run of a row that one group normalizes.
@@ -205,24 +203,6 @@ impl Native {
                 self.reduce(DType::F32, Reduce::Sum, &sums, f.c, parts, taps)
             }
         }
-    }
-
-    /// Sorted blocks, and then runs twice as long after each pass.
-    pub(super) fn sort_lines(&self, keys: &Buf, lines: usize, n: usize) -> Buf {
-        let block = 4 * self.0.driver.group();
-        let groups = lines * n.div_ceil(block);
-        let pair = || (self.alloc(lines * n), self.alloc(lines * n));
-        let mut sorted = pair();
-        self.launch(SORT_BLOCKS, &[sorted.0.mem, sorted.1.mem, raw(keys)], params([n]), groups);
-        let mut width = block;
-        while width < n {
-            let next = pair();
-            let mems = [next.0.mem, next.1.mem, sorted.0.mem, sorted.1.mem];
-            self.launch(MERGE_BLOCKS, &mems, params([n, width]), groups);
-            sorted = next;
-            width *= 2;
-        }
-        Arc::new(sorted.1)
     }
 
     pub(super) fn delta_sequence(&self, [q, k, v]: [&Buf; 3], [decay, gain]: [&Buf; 2], state: &Buf, d: Delta) -> Buf {

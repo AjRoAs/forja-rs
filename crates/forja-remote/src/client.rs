@@ -337,6 +337,13 @@ impl Remote {
     }
 }
 
+impl Remote {
+    /// The two results of `len` words that came as one.
+    fn halves(&self, both: &Buf, len: usize) -> [Buf; 2] {
+        [0, len].map(|offset| self.gather(both, &View { offset, sizes: vec![len], strides: vec![1] }))
+    }
+}
+
 impl Backend for Remote {
     fn name(&self) -> String {
         self.name.clone()
@@ -565,6 +572,25 @@ impl Backend for Remote {
     }
     fn reduce_groups(&self, op: Reduce, a: &Buf, groups: &Buf, rows: usize, width: usize) -> Buf {
         self.run(&[a, groups], Call::ReduceGroups { op, rows, width })
+    }
+    fn sort(&self, a: &Buf, s: &Sort) -> Option<[Buf; 2]> {
+        let both = self.ask(&[a], Call::Sort { s: *s })?;
+        Some(self.halves(&both, s.lines * s.count))
+    }
+    fn number_runs(&self, ty: DType, sorted: &Buf, n: usize) -> Option<Buf> {
+        self.ask(&[sorted], Call::NumberRuns { ty, n })
+    }
+    fn undo_sort(&self, order: &Buf, run: &Buf, n: usize, runs: usize) -> Option<[Buf; 2]> {
+        let both = self.ask(&[order, run], Call::UndoSort { n, runs })?;
+        let part = |offset, len| self.gather(&both, &View { offset, sizes: vec![len], strides: vec![1] });
+        Some([part(0, n), part(n, runs)])
+    }
+    fn scan(&self, a: &Buf, s: &Scan) -> Option<Buf> {
+        self.ask(&[a], Call::Scan { s: *s })
+    }
+    fn running_extreme(&self, ty: DType, a: &Buf, shape: [usize; 3], min: bool) -> Option<[Buf; 2]> {
+        let both = self.ask(&[a], Call::RunningExtreme { ty, shape, min })?;
+        Some(self.halves(&both, shape.iter().product()))
     }
     fn fold(&self, a: &Buf, f: Fold) -> Buf {
         self.run(&[a], Call::Fold { f })

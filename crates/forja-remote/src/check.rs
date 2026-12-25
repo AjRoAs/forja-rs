@@ -322,6 +322,34 @@ impl Call {
                 have(&[mul([*lines, *n])])?;
                 lines * n
             }
+            Call::Sort { s } => {
+                let fits = s.first.checked_add(s.count)? <= s.n;
+                have(&[mul([s.lines, s.n])])?;
+                let ty = matches!(s.ty, DType::F32 | DType::I32 | DType::U32);
+                let len = mul([2, s.lines, s.count])?;
+                (fits && ty && s.lines > 0 && s.count > 0).then_some(len)?
+            }
+            Call::NumberRuns { ty, n } => {
+                have(&[Some(*n)])?;
+                let ty = matches!(ty, DType::F32 | DType::I32 | DType::U32);
+                (ty && *n > 0).then_some(*n)?
+            }
+            Call::UndoSort { n, runs } => {
+                have(&[Some(*n), Some(*n)])?;
+                let fits = *n > 0 && *runs > 0 && *runs <= *n;
+                fits.then_some(n.checked_add(*runs)?)?
+            }
+            Call::Scan { s } => {
+                let len = mul([s.outer, s.n, s.inner])?;
+                have(&[Some(len)])?;
+                let ty = lane(s.ty) && (s.ty == DType::F32 || s.op != Accumulate::LogSumExp);
+                (ty && len > 0).then_some(len)?
+            }
+            Call::RunningExtreme { ty, shape, .. } => {
+                let len = mul(*shape)?;
+                have(&[Some(len)])?;
+                (lane(*ty) && len > 0).then_some(mul([2, len])?)?
+            }
             Call::Fold { f } => {
                 let [l0, l1, l2] = windows(f)?;
                 let [k0, k1, k2] = f.kernel;
@@ -599,6 +627,19 @@ pub enum Groups {
     Host(std::sync::Arc<Vec<u32>>),
 }
 
+/// Two results of `len` words as one.
+fn pair(b: &dyn Backend, x: &Buf, y: &Buf, len: usize) -> Buf {
+    join(b, [x, y], [len, len])
+}
+/// Two results of so many words as one.
+fn join(b: &dyn Backend, [x, y]: [&Buf; 2], [n, m]: [usize; 2]) -> Buf {
+    b.concat(x, y, 1, n, m).unwrap_or_else(|| {
+        let mut words = b.download(x, n);
+        words.extend(b.download(y, m));
+        b.upload(words)
+    })
+}
+
 /// Groups `count` indices of the device.
 pub fn group(b: &dyn Backend, idx: &Buf, count: usize, rows: usize) -> Groups {
     let idx = in_range(b, idx, count, rows);
@@ -671,6 +712,21 @@ impl Call {
                 }
                 b.upload(order)
             }),
+            Call::Sort { s } => {
+                let [values, order] = b.sort(x[0], s)?;
+                pair(b, &values, &order, s.lines * s.count)
+            }
+            &Call::NumberRuns { ty, n } => b.number_runs(ty, x[0], n)?,
+            &Call::UndoSort { n, runs } => {
+                let (order, run) = (in_range(b, x[0], n, n), in_range(b, x[1], n, runs));
+                let [each, starts] = b.undo_sort(&order, &run, n, runs)?;
+                join(b, [&each, &starts], [n, runs])
+            }
+            Call::Scan { s } => b.scan(x[0], s)?,
+            &Call::RunningExtreme { ty, shape, min } => {
+                let [values, at] = b.running_extreme(ty, x[0], shape, min)?;
+                pair(b, &values, &at, shape.iter().product())
+            }
             &Call::Fold { f } => b.fold(x[0], f),
             &Call::MatMulPacked { ty, mkn } => b.matmul_packed(x[0], x[1], ty, mkn)?,
             &Call::MatMulHalf { ty, d } => b.matmul_half(x[0], x[1], ty, d)?,
@@ -949,6 +1005,31 @@ mod tests {
             ),
             (Call::LastWriter { count: 4, rows: 5 }, vec![W(4)], 5),
             (Call::ArgSort { lines: 3, n: 4 }, vec![W(12)], 12),
+            (
+                Call::Sort {
+                    s: Sort { ty: DType::F32, lines: 3, n: 4, first: 1, count: 2, descending: true },
+                },
+                vec![W(12)],
+                12,
+            ),
+            (
+                Call::Scan {
+                    s: Scan {
+                        ty: DType::F32,
+                        op: Accumulate::Sum,
+                        outer: 2,
+                        n: 3,
+                        inner: 4,
+                        exclusive: false,
+                        reverse: true,
+                    },
+                },
+                vec![W(24)],
+                24,
+            ),
+            (Call::NumberRuns { ty: DType::F32, n: 5 }, vec![W(5)], 5),
+            (Call::UndoSort { n: 5, runs: 3 }, vec![W(5), W(5)], 8),
+            (Call::RunningExtreme { ty: DType::I32, shape: [2, 3, 4], min: true }, vec![W(24)], 48),
             (Call::Fold { f }, vec![W(windows * 9)], image),
             (
                 Call::MatMulPacked {

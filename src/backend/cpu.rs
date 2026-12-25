@@ -23,6 +23,10 @@ mod fused;
 mod resample;
 #[path = "cpu_pending.rs"]
 mod pending;
+#[path = "cpu_scan.rs"]
+mod scan;
+#[path = "cpu_sort.rs"]
+pub(crate) mod sort;
 #[path = "cpu_sequence.rs"]
 mod sequence;
 #[cfg(target_arch = "x86_64")]
@@ -1253,14 +1257,41 @@ impl Backend for Cpu {
 
     fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
         let _span = host("argsort");
-        let keys = &view::<i32>(keys)[..lines * n];
-        Some(typed(lines * n, |out: &mut [u32]| {
-            let lines = out.par_chunks_mut(n.max(1)).zip(keys.par_chunks(n.max(1)));
-            lines.for_each(|(out, keys)| {
-                out.iter_mut().zip(0..).for_each(|(o, i)| *o = i);
-                out.sort_by_key(|&i| keys[i as usize]);
-            });
-        }))
+        let s = Sort { ty: DType::I32, lines, n, first: 0, count: n, descending: false };
+        let [_, order] = sort::sort(keys, &s, false);
+        Some(order)
+    }
+
+    fn sort(&self, a: &Buf, s: &Sort) -> Option<[Buf; 2]> {
+        let _span = host("sort");
+        Some(sort::sort(a, s, true))
+    }
+
+    fn number_runs(&self, ty: DType, sorted: &Buf, n: usize) -> Option<Buf> {
+        let _span = host("number_runs");
+        Some(sort::number_runs(ty, sorted, n))
+    }
+    fn undo_sort(&self, order: &Buf, run: &Buf, n: usize, runs: usize) -> Option<[Buf; 2]> {
+        let _span = host("undo_sort");
+        let (order, run) = (&view::<u32>(order)[..n], &view::<u32>(run)[..n]);
+        let (mut each, mut starts) = (vec![0u32; n], vec![0u32; runs]);
+        for (i, (&at, &r)) in order.iter().zip(run).enumerate() {
+            each[at as usize] = r;
+            if i == 0 || run[i - 1] != r {
+                starts[r as usize] = i as u32;
+            }
+        }
+        Some([each, starts].map(|words| self.upload(words)))
+    }
+
+    fn scan(&self, a: &Buf, s: &Scan) -> Option<Buf> {
+        let _span = host("scan");
+        Some(scan::scan(a, s))
+    }
+
+    fn running_extreme(&self, ty: DType, a: &Buf, shape: [usize; 3], min: bool) -> Option<[Buf; 2]> {
+        let _span = host("running_extreme");
+        Some(scan::running_extreme(ty, a, shape, min))
     }
 
     fn fold(&self, a: &Buf, f: Fold) -> Buf {

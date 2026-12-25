@@ -148,6 +148,21 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
         Cpu.argsort(keys, lines, n)
     }
+    fn sort(&self, a: &Buf, s: &Sort) -> Option<[Buf; 2]> {
+        Cpu.sort(a, s)
+    }
+    fn number_runs(&self, ty: DType, sorted: &Buf, n: usize) -> Option<Buf> {
+        Cpu.number_runs(ty, sorted, n)
+    }
+    fn undo_sort(&self, order: &Buf, run: &Buf, n: usize, runs: usize) -> Option<[Buf; 2]> {
+        Cpu.undo_sort(order, run, n, runs)
+    }
+    fn scan(&self, a: &Buf, s: &Scan) -> Option<Buf> {
+        Cpu.scan(a, s)
+    }
+    fn running_extreme(&self, ty: DType, a: &Buf, shape: [usize; 3], min: bool) -> Option<[Buf; 2]> {
+        Cpu.running_extreme(ty, a, shape, min)
+    }
     fn fold(&self, a: &Buf, f: Fold) -> Buf {
         Cpu.fold(a, f)
     }

@@ -337,8 +337,13 @@ impl Tensor {
     }
 
     /// The distinct values of `self`, or with `axis` its distinct slices along that axis, in
-    /// order of first appearance or sorted: `torch.unique` and ONNX `Unique`. Runs on the host.
+    /// order of first appearance or sorted: `torch.unique` and ONNX `Unique`. Slices, types of 64
+    /// bits and short tensors are compared on the host.
     pub fn unique(&self, sorted: bool, axis: Option<isize>) -> Unique {
+        let one = axis.is_none() || self.rank() == 1;
+        if let Some(u) = one.then(|| self.reshape(&[self.len()]).unique_on_device(sorted)).flatten() {
+            return u;
+        }
         self.unique_of(&self.sort_keys(), sorted, axis)
     }
     /// [`Tensor::unique`] for browsers, as [`Tensor::to_vec_async`].
@@ -353,6 +358,9 @@ impl Tensor {
             None => (self.reshape(&[self.len()]), 0),
         };
         let (outer, n, inner) = x.split_at_axis(d);
+        if outer * inner == 1 {
+            return x.unique_values(values, sorted);
+        }
         let slice = |j: usize| -> Vec<i64> {
             (0..outer).flat_map(|o| (0..inner).map(move |i| (o, i))).map(|(o, i)| values[(o * n + j) * inner + i]).collect()
         };
@@ -388,6 +396,89 @@ impl Tensor {
         }
     }
 
+    /// [`Tensor::unique`] of a line without its values leaving the device: only their number does.
+    /// `None` for types of 64 bits, for short lines of a GPU, or if it cannot sort.
+    fn unique_on_device(&self, sorted: bool) -> Option<Unique> {
+        let (n, device) = (self.len(), self.device());
+        let wide = self.dtype().bits().is_none_or(|bits| bits == 64);
+        if wide || self.is_empty() {
+            return None;
+        }
+        let x = self.keyed();
+        if let Some(words) = device.0.host(&x.0.buf) {
+            return Some(self.unique_runs(&words[..n], x.dtype(), sorted));
+        }
+        if n < UNIQUE_ON_DEVICE {
+            return None;
+        }
+        let (values, order) = x.sort_with(0, 0, n, false)?;
+        let line = |buf: Buf, len: usize| Tensor::typed_leaf(device, buf, vec![len], DType::I32, false);
+        // The number of the run that each place of the sorted line is in.
+        let run = line(device.0.number_runs(x.dtype(), &values.0.buf, n)?, n);
+        let runs = run.narrow(0, n - 1, 1).to_vec_i32()[0] as usize + 1;
+        let [each, starts] = device.0.undo_sort(&order.0.buf, &run.0.buf, n, runs)?;
+        let (mut inverse, starts) = (line(each, n), line(starts, runs));
+        let ends = Tensor::cat(&[&starts.narrow(0, 1, runs - 1), &self.int(n).reshape(&[1])], 0);
+        let mut counts = &ends - &starts;
+        let pick = |t: &Tensor, at: &Tensor| t.reshape(&[t.len(), 1]).pick(&at.clone().into()).reshape(&[at.len()]);
+        // Equal ones keep their order, so the first of a run is where its value first appears.
+        let mut firsts = pick(&order, &starts);
+        if !sorted {
+            let (by_place, by) = firsts.sort(0, false);
+            let rank = &line(device.0.last_writer(&by.0.buf, runs, runs)?, runs) - &self.int(runs);
+            (firsts, counts, inverse) = (by_place, pick(&counts, &by), pick(&rank, &inverse));
+        }
+        let values = self.detach().take_along_axis(0, &firsts);
+        Some(Unique { values, indices: firsts, inverse, counts })
+    }
+
+    /// The same from the `words` of the line, which are those of `ty`.
+    fn unique_runs(&self, words: &[u32], ty: DType, sorted: bool) -> Unique {
+        let found = crate::backend::cpu::sort::distinct(words, ty, sorted);
+        let ints = |v: Vec<u32>| {
+            let n = v.len();
+            Tensor::typed_leaf(self.device(), self.device().0.upload(v), vec![n], DType::I32, false)
+        };
+        Unique {
+            values: self.detach().index_select(0, &found.firsts),
+            indices: ints(found.firsts),
+            inverse: ints(found.inverse),
+            counts: ints(found.counts),
+        }
+    }
+
+    /// [`Tensor::unique`] of a line, whose keys are `keys`, by sorting it.
+    fn unique_values(&self, keys: &[i64], sorted: bool) -> Unique {
+        let order = crate::backend::cpu::sort::sort_wide(keys, keys.len(), false);
+        // Equal ones are in order, so the first of a run is where its value first appears.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (place, &at) in order.iter().enumerate() {
+            if place == 0 || keys[at as usize] != keys[order[place - 1] as usize] {
+                runs.push((at as usize, place));
+            }
+        }
+        let ends: Vec<usize> = runs.iter().skip(1).map(|r| r.1).chain([keys.len()]).collect();
+        let mut by: Vec<usize> = (0..runs.len()).collect();
+        if !sorted {
+            by.sort_unstable_by_key(|&r| runs[r].0);
+        }
+        let mut inverse = vec![0i32; keys.len()];
+        for (rank, &r) in by.iter().enumerate() {
+            order[runs[r].1..ends[r]].iter().for_each(|&at| inverse[at as usize] = rank as i32);
+        }
+        let ints = |v: Vec<i32>| {
+            let n = v.len();
+            Tensor::from_i32(v, &[n], self.device())
+        };
+        let firsts: Vec<u32> = by.iter().map(|&r| runs[r].0 as u32).collect();
+        Unique {
+            values: self.detach().index_select(0, &firsts),
+            indices: ints(firsts.iter().map(|&i| i as i32).collect()),
+            inverse: ints(inverse),
+            counts: ints(by.iter().map(|&r| (ends[r] - runs[r].1) as i32).collect()),
+        }
+    }
+
     /// The leading part of `self` of `shape`, axis by axis.
     fn narrow_to(&self, shape: &[usize]) -> Tensor {
         if self.shape() == shape {
@@ -402,8 +493,48 @@ impl Tensor {
         let d = self.axis(axis);
         let n = self.shape()[d];
         assert!(k <= n, "top {k} of {n}");
-        let idx = self.sort_order(d, !largest).narrow(d as isize, 0, k);
-        (self.take_along_axis(d as isize, &idx), idx)
+        self.sorted_part(d, 0, k, largest)
+    }
+
+    /// `count` elements along `d` from place `first` of the sorted order on, and their indices.
+    pub(super) fn sorted_part(&self, d: usize, first: usize, count: usize, descending: bool) -> (Tensor, Tensor) {
+        let axis = d as isize;
+        if let Some(both) = self.sort_with(d, first, count, descending) {
+            return both;
+        }
+        let idx = self.sort_order(d, !descending).narrow(axis, first, count);
+        (self.take_along_axis(axis, &idx), idx)
+    }
+
+    /// The values and the indices in one operation, where the backend has it for the type.
+    fn sort_with(&self, d: usize, first: usize, count: usize, descending: bool) -> Option<(Tensor, Tensor)> {
+        let dtype = self.dtype();
+        // Types that are widened to sort come back with the same bits, but for those of a NaN.
+        let stored = dtype.bits().filter(|&bits| bits < 64)?;
+        if self.is_empty() || count == 0 {
+            return None;
+        }
+        let x = if stored == 32 { self.detach() } else { self.detach().to_dtype(dtype.lane()) };
+        let (last, n) = (self.rank() - 1, self.shape()[d]);
+        let turned = |t: Tensor| if d == last { t } else { t.transpose(d as isize, -1) };
+        let x = turned(x);
+        let s = Sort { ty: x.dtype(), lines: x.len() / n, n, first, count, descending };
+        profile::work(0, 4 * x.len());
+        let [values, order] = self.device().0.sort(&x.0.buf, &s)?;
+        let mut shape = x.shape().to_vec();
+        shape[last] = count;
+        let values = turned(Tensor::typed_leaf(self.device(), values, shape.clone(), x.dtype(), false));
+        let order = turned(Tensor::typed_leaf(self.device(), order, shape, DType::I32, false));
+        Some((self.picked(&values.to_dtype(dtype), d, &order), order))
+    }
+
+    /// `values`, the elements of `self` that `idx` picks along `d`, as recorded results.
+    pub(super) fn picked(&self, values: &Tensor, d: usize, idx: &Tensor) -> Tensor {
+        let idx = idx.clone();
+        self.recorded(values, &[self], move |x, _, g| {
+            let zeros = Tensor::zeros(x[0].shape(), g.device()).to_dtype(g.float_lane());
+            vec![Some(zeros.scatter_along_axis(d as isize, &idx, g, true).to_dtype(x[0].dtype()))]
+        })
     }
 
     /// Sorted along `axis`, with the indices that sort it. Stable.
@@ -436,15 +567,7 @@ impl Tensor {
         let (last, n) = (self.rank() - 1, shape[d]);
         if self.dtype().bits() == Some(64) {
             let lines = if d == last { self.detach() } else { self.detach().transpose(d as isize, -1) };
-            let mut order = Vec::with_capacity(self.len());
-            for line in lines.sort_keys().chunks(n) {
-                let mut at: Vec<i32> = (0..n as i32).collect();
-                at.sort_by(|&a, &b| {
-                    let c = line[a as usize].cmp(&line[b as usize]);
-                    if ascending { c } else { c.reverse() }
-                });
-                order.extend(at);
-            }
+            let order = crate::backend::cpu::sort::sort_wide(&lines.sort_keys(), n, !ascending);
             let order = Tensor::from_i32(order, lines.shape(), device);
             return if d == last { order } else { order.transpose(d as isize, -1) };
         }
@@ -533,6 +656,9 @@ pub enum ScatterReduce {
     Max,
     Min,
 }
+
+/// Elements from which [`Tensor::unique`] stays on the device.
+const UNIQUE_ON_DEVICE: usize = 1 << 14;
 
 /// What [`Tensor::unique`] returns. The index tensors are `I32` and 1-D.
 pub struct Unique {

@@ -57,6 +57,13 @@ messages! {
         43 Compare { ty: DType, how: Relation, shape: Vec<usize>, sa: Vec<usize>, sb: Vec<usize> }
         /// The condition and the two sides.
         44 Choose { shape: Vec<usize>, strides: [Vec<usize>; 3] }
+        /// The values and after them the positions, as one tensor. The same for the next one but one.
+        45 Sort { s: Sort }
+        46 Scan { s: Scan }
+        47 RunningExtreme { ty: DType, shape: [usize; 3], min: bool }
+        /// The runs of the elements and after them the starts, as one tensor.
+        48 UndoSort { n: usize, runs: usize }
+        49 NumberRuns { ty: DType, n: usize }
     }
 }
 

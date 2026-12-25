@@ -186,6 +186,43 @@ impl Reduce {
     }
 }
 
+/// What [`Backend::scan`] accumulates. All are associative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accumulate {
+    Sum,
+    Prod,
+    /// `ln(e^a + e^b)`, only on floats.
+    LogSumExp,
+}
+
+/// What [`Backend::scan`] runs along: the middle axis of `[outer, n, inner]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scan {
+    /// A type the backend computes in.
+    pub ty: DType,
+    pub op: Accumulate,
+    pub outer: usize,
+    pub n: usize,
+    pub inner: usize,
+    /// Leaves each element out of its own result, so that the first one is what no element gives.
+    pub exclusive: bool,
+    /// From the last element to the first.
+    pub reverse: bool,
+}
+
+/// What [`Backend::sort`] gives of each of `lines` lines of `n` elements: from place `first` of the
+/// sorted line on, `count` of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sort {
+    /// `F32`, `I32` or `U32`.
+    pub ty: DType,
+    pub lines: usize,
+    pub n: usize,
+    pub first: usize,
+    pub count: usize,
+    pub descending: bool,
+}
+
 /// A strided window over a buffer: element `i` is at `offset + sum(i[d] * strides[d])`.
 #[derive(Clone, Debug)]
 pub struct View {
@@ -669,6 +706,35 @@ pub trait Backend: Send + Sync {
         _inner: usize,
         _min: bool,
     ) -> Option<Buf> {
+        None
+    }
+    /// The running total of every line of [`Scan`], in one pass or two, and always the same for the
+    /// same input. No size is 0. `None` as for [`Backend::softmax`].
+    fn scan(&self, _a: &Buf, _s: &Scan) -> Option<Buf> {
+        None
+    }
+    /// The maximum so far (minimum with `min`) along the middle axis of `[outer, n, inner]`, and its
+    /// position in `I32`, the last one if it repeats. From the first NaN on it is NaN, with the
+    /// position of the last one so far. No size is 0. `None` as for [`Backend::softmax`].
+    fn running_extreme(&self, _ty: DType, _a: &Buf, _shape: [usize; 3], _min: bool) -> Option<[Buf; 2]> {
+        None
+    }
+    /// Of a sorted line of `n` elements of a type of [`Sort`], how many different ones come before
+    /// each, in `I32`: equal ones are in runs, which this numbers. Equal means what it does for
+    /// [`Backend::sort`]. `None` as for [`Backend::softmax`].
+    fn number_runs(&self, _ty: DType, _sorted: &Buf, _n: usize) -> Option<Buf> {
+        None
+    }
+    /// Of a sorted line of `n` elements, whose positions before sorting are `order` and which are in
+    /// runs of equal ones numbered from 0 in `run`: the run of every element by its position before,
+    /// and where in the line each of the `runs` runs starts. `None` as for [`Backend::softmax`].
+    fn undo_sort(&self, _order: &Buf, _run: &Buf, _n: usize, _runs: usize) -> Option<[Buf; 2]> {
+        None
+    }
+    /// The elements that [`Sort`] asks for, with their bits, and their positions within the line in
+    /// `I32`. Equal ones keep their order, also downwards. Both zeros are equal, and so are all NaN,
+    /// which are above infinity. No size is 0. `None` makes the caller use [`Backend::argsort`].
+    fn sort(&self, _a: &Buf, _s: &Sort) -> Option<[Buf; 2]> {
         None
     }
     /// Copies a view into a dense buffer.

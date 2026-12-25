@@ -108,6 +108,7 @@ for name, f in {
     "reduce norm L2 last axis": lambda: torch.linalg.vector_norm(x, 2, -1),
     "reduce logsumexp last axis": lambda: x.logsumexp(-1),
     "scan cumsum last axis": lambda: x.cumsum(-1),
+    "scan cumsum 16.8M": lambda: x.reshape(-1).cumsum(0),
     "norm softmax": lambda: x.softmax(-1),
     "norm log_softmax": lambda: x.log_softmax(-1),
     "norm layer_norm": lambda: F.layer_norm(x, (1024,), w, s),

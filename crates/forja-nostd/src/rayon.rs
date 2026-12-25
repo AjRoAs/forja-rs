@@ -34,6 +34,7 @@ pub trait ParallelSlice<T> {
     fn par_iter_mut(&mut self) -> IterMut<'_, T>;
     fn par_chunks(&self, size: usize) -> Chunks<'_, T>;
     fn par_chunks_mut(&mut self, size: usize) -> ChunksMut<'_, T>;
+    fn par_sort_by(&mut self, compare: impl FnMut(&T, &T) -> core::cmp::Ordering);
 }
 impl<T> ParallelSlice<T> for [T] {
     fn par_iter(&self) -> Iter<'_, T> {
@@ -47,5 +48,8 @@ impl<T> ParallelSlice<T> for [T] {
     }
     fn par_chunks_mut(&mut self, size: usize) -> ChunksMut<'_, T> {
         self.chunks_mut(size)
+    }
+    fn par_sort_by(&mut self, compare: impl FnMut(&T, &T) -> core::cmp::Ordering) {
+        self.sort_by(compare)
     }
 }

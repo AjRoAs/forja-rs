@@ -648,6 +648,9 @@ impl Driver for Gpu {
     fn group(&self) -> usize {
         GROUP
     }
+    fn takes_turns(&self) -> bool {
+        self.api == "CUDA"
+    }
     fn slow_memory(&self) -> bool {
         self.integrated
     }
@@ -1090,6 +1093,24 @@ mod tests {
         let text = text.trim_end_matches('\0');
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/half.ptx");
         std::fs::write(path, format!("// half.rs {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    /// The same for running totals and sorting, in order.c.
+    #[test]
+    #[ignore = "writes assets/cuda/order.ptx; needs NVRTC"]
+    fn build_order_ptx() {
+        let source = order::source();
+        let ptx = nvrtc().unwrap().compile_source(&source, &["--gpu-architecture=compute_50"]).unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/order.ptx");
+        std::fs::write(path, format!("// order.c {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_order_ptx_is_current() {
+        let want = format!("// order.c {:016x}", hash(&order::source()));
+        assert!(order::embedded_ptx().starts_with(&want), "run build_order_ptx");
     }
 
     #[test]

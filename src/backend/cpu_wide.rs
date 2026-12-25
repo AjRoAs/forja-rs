@@ -19,7 +19,7 @@ fn elements<T: Pod>(words: &[f32]) -> Cow<'_, [T]> {
 }
 
 /// A result of `len` elements, all of which `fill` writes.
-fn write<T: Pod>(len: usize, fill: impl FnOnce(&mut [T])) -> Buf {
+pub(super) fn write<T: Pod>(len: usize, fill: impl FnOnce(&mut [T])) -> Buf {
     let mut out = scratch(len * 2);
     fill_words(&mut out, fill);
     buf(out)

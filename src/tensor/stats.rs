@@ -86,16 +86,20 @@ impl Tensor {
     /// The maximum so far along `axis` and its index, the last one if it repeats, as
     /// `torch.cummax`. From the first NaN on, it is NaN.
     pub fn cummax(&self, axis: isize) -> (Tensor, Tensor) {
-        self.running(axis, |a, b| a.maximum(b))
+        self.running(axis, false)
     }
     pub fn cummin(&self, axis: isize) -> (Tensor, Tensor) {
-        self.running(axis, |a, b| a.minimum(b))
+        self.running(axis, true)
     }
-    fn running(&self, axis: isize, op: fn(&Tensor, &Tensor) -> Tensor) -> (Tensor, Tensor) {
+    fn running(&self, axis: isize, min: bool) -> (Tensor, Tensor) {
         if self.dtype().is_quantized() {
-            return self.to_dtype(DType::F32).running(axis, op);
+            return self.to_dtype(DType::F32).running(axis, min);
         }
         let d = self.axis(axis);
+        if let Some(both) = self.running_with(d, min) {
+            return both;
+        }
+        let op = if min { |a: &Tensor, b: &Tensor| a.minimum(b) } else { |a: &Tensor, b: &Tensor| a.maximum(b) };
         let (axis, n) = (d as isize, self.shape()[d]);
         // Doubling: after step `s` each element covers the `2^s` up to it.
         let scan = |x: Tensor, op: fn(&Tensor, &Tensor) -> Tensor| {
@@ -122,23 +126,23 @@ impl Tensor {
             });
             (best, idx)
         });
-        // The gradient of each value goes back to where it was picked from.
-        let (buf, from) = (best.0.buf.clone(), idx.clone());
-        let values = Tensor::typed_op(
-            buf,
-            best.0.shape.clone(),
-            best.dtype(),
-            &[self],
-            move |x, _, g| {
-                let zeros = Tensor::zeros(x[0].shape(), g.device()).to_dtype(g.float_lane());
-                vec![Some(
-                    zeros
-                        .scatter_along_axis(axis, &from, g, true)
-                        .to_dtype(x[0].dtype()),
-                )]
-            },
-        );
-        (values, idx)
+        (self.picked(&best, d, &idx), idx)
+    }
+    /// [`Tensor::running`] in one operation of the backend, if it has it.
+    fn running_with(&self, d: usize, min: bool) -> Option<(Tensor, Tensor)> {
+        if self.is_empty() {
+            return None;
+        }
+        let x = self.detach().to_dtype(self.lane());
+        let (outer, n, inner) = self.split_at_axis(d);
+        profile::work(x.len(), 4 * x.len());
+        let both = self.device().0.running_extreme(x.dtype(), &x.0.buf, [outer, n, inner], min)?;
+        let [best, idx] = both;
+        let shape = || self.shape().to_vec();
+        let best = Tensor::typed_leaf(self.device(), best, shape(), x.dtype(), false);
+        let idx = Tensor::typed_leaf(self.device(), idx, shape(), DType::I32, false);
+        // The type of `maximum`.
+        Some((self.picked(&best.to_dtype(self.result()), d, &idx), idx))
     }
 
     // ---- statistics ----
@@ -149,11 +153,14 @@ impl Tensor {
         let d = self.axis(axis);
         let n = self.shape()[d];
         assert!(n > 0, "median over an empty axis");
-        let nans = self.is_nan().to_dtype(DType::I32).sum_axis(axis);
-        // Sorting leaves NaN at the end, in order.
-        let first_nan = &nans.int(n) - &nans;
-        let at = Tensor::where_(&nans.gt(0), &first_nan, &nans.int((n - 1) / 2));
-        let idx = self.sort_order(d, true).take_along_axis(axis, &at);
+        let (value, idx) = self.sorted_part(d, (n - 1) / 2, 1, false);
+        if !self.dtype().is_float() {
+            return (value, idx);
+        }
+        // The first NaN counts as the maximum.
+        let top = self.argmax_axis(axis);
+        let nan = self.detach().take_along_axis(axis, &top).is_nan();
+        let idx = Tensor::where_(&nan, &top, &idx);
         (self.take_along_axis(axis, &idx), idx)
     }
     /// Variance over one axis, kept with size 1, dividing by the count minus `correction`: 1 for a

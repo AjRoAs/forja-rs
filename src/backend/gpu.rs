@@ -29,6 +29,7 @@ mod resample;
 mod winograd;
 mod few;
 mod packed;
+mod order;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
@@ -233,6 +234,9 @@ pub struct Gpu {
     integrated: bool,
     /// The adapter computes on the CPU.
     software: bool,
+    /// See [`order::takes_turns`] and [`order::fits`].
+    turns: bool,
+    orders: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     max_bytes: u64,
@@ -644,6 +648,8 @@ impl Gpu {
             name,
             integrated: info.device_type == wgpu::DeviceType::IntegratedGpu,
             software: info.device_type == wgpu::DeviceType::Cpu,
+            turns: order::takes_turns(info),
+            orders: order::fits(&limits),
             tick: has(wgpu::Features::TIMESTAMP_QUERY).then(|| queue.get_timestamp_period()),
             compiled,
             batch: options.batch.max(1),
@@ -791,7 +797,10 @@ impl Gpu {
             layout: None,
             module: &module,
             entry_point: Some("main"),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: !key.starts_with(order::ORDER),
+                ..Default::default()
+            },
             cache: self.compiled.as_ref().map(|c| &c.0),
         })
     }
@@ -2228,6 +2237,9 @@ impl Backend for Gpu {
     /// As [`Gpu::reduce`], but each invocation keeps the position of the best of its part. The
     /// passes after the first compare the values at the positions the one before found.
     fn arg_extreme(&self, ty: DType, a: &Buf, outer: usize, n: usize, inner: usize, min: bool) -> Option<Buf> {
+        if self.orders && inner == 1 && outer * n > 0 {
+            return Some(self.arg_lines(ty, a, outer, n, min));
+        }
         let float = ty == DType::F32;
         let ty = wgsl(ty);
         let cmp = if min { "<" } else { ">" };
@@ -2498,9 +2510,30 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         Some(out)
     }
 
-    /// Merges sorted runs, twice as long after each pass. Every invocation finds the element that
-    /// lands on its position by bisection.
+    fn sort(&self, a: &Buf, s: &Sort) -> Option<[Buf; 2]> {
+        self.orders.then(|| self.sort_lines(a, s, true))
+    }
+    fn number_runs(&self, ty: DType, sorted: &Buf, n: usize) -> Option<Buf> {
+        (self.orders && n > 0).then(|| self.run_numbers(ty, sorted, n))
+    }
+    fn undo_sort(&self, order: &Buf, run: &Buf, n: usize, runs: usize) -> Option<[Buf; 2]> {
+        (self.orders && n > 0 && runs > 0).then(|| self.run_places(order, run, n, runs))
+    }
+    fn scan(&self, a: &Buf, s: &Scan) -> Option<Buf> {
+        self.orders.then(|| self.scan_lines(a, s))
+    }
+    fn running_extreme(&self, ty: DType, a: &Buf, shape: [usize; 3], min: bool) -> Option<[Buf; 2]> {
+        self.orders.then(|| self.extreme_lines(ty, a, shape, min))
+    }
+
+    /// Without room for the shaders of [`order`], merges sorted runs, twice as long after each pass.
+    /// Every invocation finds the element that lands on its position by bisection.
     fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
+        if self.orders && lines * n > 0 {
+            let s = Sort { ty: DType::I32, lines, n, first: 0, count: n, descending: false };
+            let [_, order] = self.sort_lines(keys, &s, false);
+            return Some(order);
+        }
         let len = lines * n;
         let size = grid(len);
         let source = || {

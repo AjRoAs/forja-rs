@@ -12,6 +12,7 @@ mod fused;
 mod half;
 mod layers;
 mod opencl;
+mod order;
 mod packed;
 mod pool;
 mod timing;
@@ -133,9 +134,6 @@ const MANY_QUERIES: usize = 8;
 const GROUP_ROWS: usize = position("group_rows");
 const IOTA: usize = position("iota");
 const LAST_WRITER: usize = position("last_writer");
-const MERGE: usize = position("merge");
-/// Lines up to this long are sorted with a work item per element, instead of a group per block.
-const SHORT_LINE: usize = 256;
 const ARG_EXTREME: usize = position("arg_extreme");
 /// Rows up to this long are normalized by one work item each.
 const SHORT_ROW: usize = 32;
@@ -264,6 +262,11 @@ pub trait Driver: Send + Sync {
     /// Operations that a kernel built now computes with other bits than [`KERNELS`].
     fn alone(&self) -> (&'static [Binary], &'static [Curve], &'static [Pair]) {
         (&[], &[], &[])
+    }
+    /// Whether groups start in order and go on while later ones wait for them, so that a kernel may
+    /// make a group wait for what an earlier one tells.
+    fn takes_turns(&self) -> bool {
+        false
     }
     /// Whether the GPU shares the memory of the host.
     fn slow_memory(&self) -> bool;
@@ -958,19 +961,27 @@ impl Backend for Native {
     }
 
     fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
-        let len = lines * n;
-        if n > SHORT_LINE {
-            return Some(self.sort_lines(keys, lines, n));
+        if lines * n == 0 {
+            return Some(Arc::new(self.alloc(0)));
         }
-        // Merges sorted runs, twice as long after each pass.
-        let mut order: Option<Buf> = None;
-        let mut width = 1;
-        while width < n || order.is_none() {
-            let from = raw(order.as_ref().unwrap_or(keys));
-            order = Some(self.run(MERGE, &[from, raw(keys)], params([len, n, width]), len));
-            width *= 2;
-        }
-        order
+        let s = Sort { ty: DType::I32, lines, n, first: 0, count: n, descending: false };
+        let [_, order] = self.sort_lines(keys, &s, false);
+        Some(order)
+    }
+    fn sort(&self, a: &Buf, s: &Sort) -> Option<[Buf; 2]> {
+        Some(self.sort_lines(a, s, true))
+    }
+    fn number_runs(&self, ty: DType, sorted: &Buf, n: usize) -> Option<Buf> {
+        (n > 0).then(|| self.run_numbers(ty, sorted, n))
+    }
+    fn undo_sort(&self, order: &Buf, run: &Buf, n: usize, runs: usize) -> Option<[Buf; 2]> {
+        (n > 0 && runs > 0).then(|| self.run_places(order, run, n, runs))
+    }
+    fn scan(&self, a: &Buf, s: &Scan) -> Option<Buf> {
+        Some(self.scan_lines(a, s))
+    }
+    fn running_extreme(&self, ty: DType, a: &Buf, shape: [usize; 3], min: bool) -> Option<[Buf; 2]> {
+        Some(self.extreme_lines(ty, a, shape, min))
     }
 
     fn fusion_limits(&self) -> Option<fusion::Limits> {

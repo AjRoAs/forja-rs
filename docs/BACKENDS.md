@@ -395,6 +395,10 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `choose` (`where_`, `masked_fill`) | dos máscaras, su contraria y la unión de bits | ✅ | ✅ | ✅ |
 | `binary_into` | un tensor nuevo en `x + y`, `x - y`, `x * y` y `x / y` cuando el programa cede `x` y nadie más lo usa | ✅ | — | — |
 | `argsort` | ordenar en la CPU | ✅ | ✅ | ✅ |
+| `sort` (`sort`, `topk`, `median`) | claves, posiciones y volver a leer los valores; solo da los elementos pedidos | ✅ | ✅ | ✅ |
+| `scan` (`cumsum`, `cumprod`, `logcumsumexp`) | `log2(n)` pasadas de recorte, relleno y suma | ✅ | ✅ | ✅ |
+| `running_extreme` (`cummax`, `cummin`) | lo mismo, con las posiciones | ✅ | ✅ | ✅ |
+| `number_runs` y `undo_sort` (`unique`) | leer en la CPU la línea ordenada y numerar los distintos | ✅ | ✅ | ✅ |
 | `arg_extreme` (`argmax_axis`, `argmin_axis`) | máximo, comparaciones y otro máximo sobre las posiciones | ✅ | ✅ | ✅ |
 | `group` y `reduce_groups`, `last_writer` | leer los índices en la CPU para combinar o escribir filas | | ✅ | ✅ |
 
@@ -408,6 +412,11 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **`attention_rows` y `write_rows`** son para generar varias secuencias a la vez (`nn::KvPool`). Las cachés de todas comparten dos tensores por capa y cada una ocupa un tramo de filas, que crece a la mitad más cuando se llena. Un paso son los mismos lanzamientos con 16 secuencias que con una. La ventana deslizante va dentro; el tope de puntuaciones y WebGL usan la composición.
 - **`attention`** tiene dos caminos en GPU. Con pocas consultas (menos de 8 por cabeza en CUDA, HIP y OpenCL; menos de 32 en WGSL), un grupo de trabajo por consulta. Con más, dos productos de matrices que leen la caché donde está y un softmax entre ellos.
 - **`softmax` en CPU con AVX-512** (`src/backend/cpu_softmax.rs`; sin él, el mismo cálculo vectorizado por el compilador): las filas de hasta 16 valores caben en un registro y no pasan por memoria, y el resto de las demás se hace con máscaras en vez de valor a valor, que con 10 clases era la fila entera (5 veces más lento). Desde 5·2²⁰ valores el resultado se escribe sin pasar por la caché, juntando el final de cada fila con el principio de la siguiente para no dejar líneas a medias: lo leído y lo escrito ya no caben en ella, y escribir por la vía normal trae antes de memoria cada línea que se va a pisar. Con 16 millones de valores tarda 1,9 ms en vez de 2,9.
+- **Acumulados** (`native/order.c`, `gpu/order_shaders.rs`, `cpu_scan.rs`). En GPU cada grupo toma 16 elementos por hilo de una línea, y las líneas cortas comparten grupo. Las largas necesitan el total de lo anterior:
+  - **En una pasada**, donde los grupos arrancan en orden y siguen mientras otros los esperan: CUDA, y Vulkan en NVIDIA y AMD. Cada parte publica su total y suma los de las 31 anteriores siempre en el mismo orden, así que el resultado no cambia de una vez a otra. Ninguna API lo promete, aunque los programas de ordenación más usados cuentan con ello.
+  - **En dos pasadas** en HIP, OpenCL y el resto: los totales de cada parte, su acumulado y otra vuelta.
+- **Ordenar.** Hasta 1024 elementos por línea, mezclas en la memoria del grupo. Si se piden pocos de una línea larga (hasta 512), primero los mejores de cada bloque de 1024 y luego los mejores de esos. Hasta 8192, los bloques ordenados se mezclan de dos en dos. El resto, por dígitos de 8 bits en cuatro pasadas. Los empates conservan su orden, los dos ceros son iguales y todos los NaN van después de infinito. En la CPU, `topk` no ordena la línea: guarda los mejores y salta de 32 en 32 los que no pueden entrar.
+- **Navegadores:** estos shaders piden 34 KB de memoria de grupo, y WebGPU solo garantiza 16. Donde no caben, todo vuelve a la composición y a la mezcla de antes.
 - **Convoluciones en WGSL** (`src/backend/gpu/conv.rs`), con grupos, dilatación, pasos y gradientes: la imagen se copia una vez, con su relleno y los canales de 4 en 4, y las ventanas se leen ahí. Copiarlas todas ocupaba `kh * kw` veces la imagen: 2,4 GB en el VAE de SD Turbo, más de lo que admite wgpu.
   - **Cuándo:** desde 131.072 valores de ventana. En la RTX, con 119.000 copiarlas costaba menos y con 295.000 ya no; entre medias no se ha medido. Por debajo se copian las ventanas, también en los gradientes.
   - **Tamaño del bloque:** cada hilo calcula 8 píxeles por 8 filtros, o 4 por 16 si hay 125 filtros o más y, en GPU con memoria propia, más de 1024 píxeles. Los píxeles y los filtros de un hilo van de 8 en 8, para que los hilos que corren juntos lean vectores contiguos: con eso el producto pasa de 7,5 a unos 10 TFLOPS en la RTX 5060 Ti.
@@ -644,6 +653,7 @@ w.save("modelo.gguf")?;
 | `assets/cuda/half.ptx` | `cargo test --lib build_half_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/blocks.ptx` | `cargo test --lib build_blocks_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/curves.ptx`, `choices.ptx` | `cargo test --lib build_parted_ptx -- --ignored`, con NVRTC 12 |
+| `assets/cuda/order.ptx` | `cargo test --lib build_order_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/peaks.ptx` | `cargo test --lib build_peaks_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/fft.ptx` | `cargo test --lib build_fft_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/random.ptx` | `cargo test --lib build_random_ptx -- --ignored`, con NVRTC 12 |
@@ -664,7 +674,7 @@ w.save("modelo.gguf")?;
 | `tests/data/mnist-12/` | Copiado de `mnist-12` del [model zoo de ONNX](https://github.com/onnx/models), con su `test_data_set_0` |
 | `docs/ONNX.md` | `python scripts/onnx_node_tests.py DIR` (con `onnx`, `ml_dtypes` y `pillow`) y `cargo run --release --example onnx_ops -- DIR --report docs/ONNX.md` |
 
-Un test falla si `kernels.c` o `layers.c` cambian y el PTX no. Lo mismo con `backend/blocks.rs` y `blocks.ptx`, y con `backend/random.rs` y `random.ptx`.
+Un test falla si `kernels.c` o `layers.c` cambian y el PTX no. Lo mismo con `backend/blocks.rs` y `blocks.ptx`, y con `backend/random.rs` y `random.ptx`, y con `order.c` y `order.ptx`.
 
 ## Pesos en bloques de fuera de GGUF
 

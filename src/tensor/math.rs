@@ -414,17 +414,17 @@ impl Tensor {
     /// Running sum along `axis`. `exclusive` leaves each element out of its own sum; `reverse`
     /// sums from the end.
     pub fn cumsum(&self, axis: isize, exclusive: bool, reverse: bool) -> Tensor {
-        self.scan(axis, exclusive, reverse, 0.0, |a, b| a + b)
+        self.scan(Accumulate::Sum, axis, exclusive, reverse, 0.0, |a, b| a + b)
     }
     /// Running product along `axis`, as [`Tensor::cumsum`]. The gradient is exact where the input
     /// has zeros: it never divides.
     pub fn cumprod(&self, axis: isize, exclusive: bool, reverse: bool) -> Tensor {
-        self.scan(axis, exclusive, reverse, 1.0, |a, b| a * b)
+        self.scan(Accumulate::Prod, axis, exclusive, reverse, 1.0, |a, b| a * b)
     }
     /// `ln(cumsum(exp(x)))` along `axis` without overflowing, as `torch.logcumsumexp` and ONNX
     /// `LogCumSumExp`. An exclusive scan starts at `-inf`.
     pub fn logcumsumexp(&self, axis: isize, exclusive: bool, reverse: bool) -> Tensor {
-        self.as_float(|x| x.scan(axis, exclusive, reverse, f32::NEG_INFINITY, Tensor::logaddexp))
+        self.as_float(|x| x.scan(Accumulate::LogSumExp, axis, exclusive, reverse, f32::NEG_INFINITY, Tensor::logaddexp))
     }
     /// `ln(e^self + e^rhs)` without overflowing, as `torch.logaddexp`.
     pub fn logaddexp(&self, rhs: &Tensor) -> Tensor {
@@ -461,9 +461,21 @@ impl Tensor {
         let both = Tensor::leaf(gates.device(), buf, vec![batch, 2 * hidden], false);
         Some((both.narrow(1, 0, hidden), both.narrow(1, hidden, hidden)))
     }
-    /// An inclusive scan with `op`, an associative operation whose identity is `identity`, in
-    /// `log2(n)` doubling steps: after step `s` each element holds the `2^s` up to it.
-    fn scan(&self, axis: isize, exclusive: bool, reverse: bool, identity: f32, op: impl Fn(&Tensor, &Tensor) -> Tensor) -> Tensor {
+    /// A scan in one operation of the backend, or else with `op`, an associative operation whose
+    /// identity is `identity`, in `log2(n)` doubling steps: after step `s` each element holds the
+    /// `2^s` up to it.
+    fn scan(
+        &self,
+        kind: Accumulate,
+        axis: isize,
+        exclusive: bool,
+        reverse: bool,
+        identity: f32,
+        op: impl Fn(&Tensor, &Tensor) -> Tensor,
+    ) -> Tensor {
+        if let Some(y) = self.scan_with(kind, self.axis(axis), exclusive, reverse) {
+            return y;
+        }
         let d = self.axis(axis);
         let mut x = if reverse { self.flip(&[d as isize]) } else { self.clone() };
         let n = x.shape()[d];
@@ -481,5 +493,30 @@ impl Tensor {
             step *= 2;
         }
         if reverse { x.flip(&[d as isize]) } else { x }
+    }
+
+    /// `None` where the backend has no scan, and for a gradient other than the one of the sum, which
+    /// comes from the composition.
+    fn scan_with(&self, op: Accumulate, d: usize, exclusive: bool, reverse: bool) -> Option<Tensor> {
+        let tracked = self.0.requires_grad && !NO_GRAD.get();
+        if self.is_empty() || tracked && op != Accumulate::Sum {
+            return None;
+        }
+        // The type of `self + self`, which is what the composition gives.
+        let dtype = self.promote(self);
+        let x = self.detach().to_dtype(self.device().lane(dtype));
+        let (outer, n, inner) = self.split_at_axis(d);
+        let s = Scan { ty: x.dtype(), op, outer, n, inner, exclusive, reverse };
+        profile::work(x.len(), 4 * x.len());
+        let buf = self.device().0.scan(&x.0.buf, &s)?;
+        let y = Tensor::typed_leaf(self.device(), buf, self.shape().to_vec(), x.dtype(), false).to_dtype(dtype);
+        if !tracked {
+            return Some(y);
+        }
+        let grad = move |x: &[Tensor], _: &Tensor, g: &Tensor| {
+            // Every element is in the sums from its own on.
+            vec![Some(g.cumsum(d as isize, exclusive, !reverse).to_dtype(x[0].dtype()))]
+        };
+        Some(Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), dtype, &[self], grad))
     }
 }

@@ -403,6 +403,42 @@ impl Shard {
     }
 }
 
+impl Shard {
+    /// [`Shard::along`] for one input and two results, whose axis `changed.0` has size `changed.1`.
+    fn pair_along(
+        &self,
+        operation: &'static str,
+        a: &Buf,
+        shape: &[usize],
+        free: &[usize],
+        changed: (usize, usize),
+        f: impl Fn(&dyn Backend, &Buf, &[usize]) -> Option<[Buf; 2]>,
+    ) -> Option<[Buf; 2]> {
+        let mut to = shape.to_vec();
+        to[changed.0] = changed.1;
+        let words = to.iter().product();
+        let cut = match &parts(a).layout {
+            Layout::Split(cut) => cut.axis(shape, &dense(shape)).filter(|(d, _)| free.contains(d)),
+            _ => None,
+        };
+        let (own, layout) = match &cut {
+            Some((d, axis)) => (self.arranged(operation, a, &split(shape, *d, axis)), split(&to, *d, axis)),
+            None => (self.whole(operation, a), Layout::Whole),
+        };
+        let (mut one, mut two) = (Vec::new(), Vec::new());
+        for (i, (m, a)) in self.members.iter().zip(&own).enumerate() {
+            let mut local = shape.to_vec();
+            if let Some((d, axis)) = &cut {
+                local[*d] = axis.part(i, shape[*d]);
+            }
+            let [x, y] = f(&*m.0, a, &local)?;
+            one.push(x);
+            two.push(y);
+        }
+        Some([one, two].map(|bufs| put(bufs, layout.clone(), words)))
+    }
+}
+
 fn buffers(tensors: &[Tensor]) -> Vec<Buf> {
     tensors.iter().map(|t| t.buffer().clone()).collect()
 }
@@ -985,6 +1021,34 @@ impl Backend for Shard {
     fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
         self.along("argsort", &[keys], &[lines, n], &[0], |_, m, b, s| {
             m.argsort(b[0], s[0], n)
+        })
+    }
+    fn sort(&self, a: &Buf, s: &Sort) -> Option<[Buf; 2]> {
+        self.pair_along("sort", a, &[s.lines, s.n], &[0], (1, s.count), |m, a, sizes| {
+            m.sort(a, &Sort { lines: sizes[0], ..*s })
+        })
+    }
+    fn number_runs(&self, ty: DType, sorted: &Buf, n: usize) -> Option<Buf> {
+        self.everywhere("number_runs", &[sorted], n, |m, b| m.number_runs(ty, b[0], n))
+    }
+    fn undo_sort(&self, order: &Buf, run: &Buf, n: usize, runs: usize) -> Option<[Buf; 2]> {
+        let inputs = [order, run].map(|b| self.whole("undo_sort", b));
+        let (mut one, mut two) = (Vec::new(), Vec::new());
+        for (i, m) in self.members.iter().enumerate() {
+            let [x, y] = m.0.undo_sort(&inputs[0][i], &inputs[1][i], n, runs)?;
+            one.push(x);
+            two.push(y);
+        }
+        Some([put(one, Layout::Whole, n), put(two, Layout::Whole, runs)])
+    }
+    fn scan(&self, a: &Buf, s: &Scan) -> Option<Buf> {
+        self.along("scan", &[a], &[s.outer, s.n, s.inner], &[0, 2], |_, m, b, sizes| {
+            m.scan(b[0], &Scan { outer: sizes[0], inner: sizes[2], ..*s })
+        })
+    }
+    fn running_extreme(&self, ty: DType, a: &Buf, shape: [usize; 3], min: bool) -> Option<[Buf; 2]> {
+        self.pair_along("running_extreme", a, &shape, &[0, 2], (1, shape[1]), |m, a, sizes| {
+            m.running_extreme(ty, a, [sizes[0], shape[1], sizes[2]], min)
         })
     }
     fn fold(&self, a: &Buf, f: Fold) -> Buf {

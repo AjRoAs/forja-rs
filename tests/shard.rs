@@ -134,6 +134,10 @@ fn operations() -> Vec<(&'static str, Vec<Vec<usize>>, Operation)> {
         op("product", &[&[4, 6]], |x| x[0].prod_axis(1)),
         op("variance", &[&[4, 6, 8]], |x| x[0].var(1, 1)),
         op("cumsum", &[&[4, 6]], |x| x[0].cumsum(1, false, false)),
+        op("cumprod middle", &[&[4, 6, 8]], |x| x[0].cumprod(1, true, true)),
+        op("cummax", &[&[4, 6, 8]], |x| x[0].cummax(1).0),
+        op("cummin index", &[&[4, 6]], |x| x[0].cummin(1).1.to_dtype(DType::F32)),
+        op("median", &[&[4, 6]], |x| x[0].median(1).0),
         op("argmax", &[&[4, 6, 8]], |x| x[0].argmax_axis(1)),
         op("argmin of the last", &[&[4, 6, 8]], |x| x[0].argmin_axis(2)),
         op("softmax", &[&[4, 6, 8]], |x| x[0].softmax(-1)),
@@ -210,6 +214,8 @@ fn operations() -> Vec<(&'static str, Vec<Vec<usize>>, Operation)> {
             )
         }),
         op("sort", &[&[4, 6]], |x| x[0].sort(1, false).0),
+        op("topk", &[&[4, 6]], |x| x[0].topk(2, 1, true).0),
+        op("topk index", &[&[4, 6, 8]], |x| x[0].topk(3, 1, false).1.to_dtype(DType::F32)),
         op("cross_entropy", &[&[6, 5]], |x| {
             x[0].cross_entropy(&[0, 4, 2, 2, 1, 3])
         }),

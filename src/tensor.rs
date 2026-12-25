@@ -1,5 +1,7 @@
 use std::prelude::v1::*;
-use crate::backend::{Binary, Buf, Conv, Curve, Relation, Download, Fold, MatMul, Reduce, Unary, View, Windows};
+use crate::backend::{
+    Accumulate, Binary, Buf, Conv, Curve, Download, Fold, MatMul, Reduce, Relation, Scan, Sort, Unary, View, Windows,
+};
 use crate::backend::cpu::wide;
 use crate::failure::{caught, fail};
 use crate::{DType, Device, Result, Rng, profile, quant};

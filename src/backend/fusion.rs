@@ -774,6 +774,21 @@ impl Backend for Fuser {
     fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
         self.inner.argsort(&self.force(keys), lines, n)
     }
+    fn sort(&self, a: &Buf, s: &Sort) -> Option<[Buf; 2]> {
+        self.inner.sort(&self.force(a), s)
+    }
+    fn number_runs(&self, ty: DType, sorted: &Buf, n: usize) -> Option<Buf> {
+        self.inner.number_runs(ty, &self.force(sorted), n)
+    }
+    fn undo_sort(&self, order: &Buf, run: &Buf, n: usize, runs: usize) -> Option<[Buf; 2]> {
+        self.inner.undo_sort(&self.force(order), &self.force(run), n, runs)
+    }
+    fn scan(&self, a: &Buf, s: &Scan) -> Option<Buf> {
+        self.inner.scan(&self.force(a), s)
+    }
+    fn running_extreme(&self, ty: DType, a: &Buf, shape: [usize; 3], min: bool) -> Option<[Buf; 2]> {
+        self.inner.running_extreme(ty, &self.force(a), shape, min)
+    }
     fn fold(&self, a: &Buf, f: Fold) -> Buf {
         self.inner.fold(&self.force(a), f)
     }
