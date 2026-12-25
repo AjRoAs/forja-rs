@@ -446,7 +446,8 @@ fn what_is_not_finite_stays_in_its_row() {
         for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
             let mut y = x.clone();
             y[2 * k + 77] = bad;
-            for dev in devices().into_iter().filter(|d| d.id() != "cpu") {
+            // By name, which also tells the CPU of a server.
+            for dev in devices().into_iter().filter(|d| !d.name().starts_with("CPU")) {
                 let w = w.to_device(&dev);
                 let product = |v: &[f32]| {
                     Tensor::from_vec(v.to_vec(), &[m, k], &dev)

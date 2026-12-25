@@ -48,6 +48,8 @@ fn of<const LEAST: bool>(x: &[f32], n: usize, out: &mut [f32]) {
 
 #[cfg(test)]
 mod tests {
+    use std::prelude::v1::*;
+
     /// Every length, with a NaN, an infinity or the extreme itself in every place.
     #[test]
     fn extremes_of_rows_of_every_length() {

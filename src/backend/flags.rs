@@ -420,6 +420,7 @@ mod host {
 mod tests {
     use super::*;
 
+    #[cfg(any(feature = "native", feature = "gpu"))]
     #[test]
     fn items_of_copies_too() {
         let mut copy = bits_not().clone();
