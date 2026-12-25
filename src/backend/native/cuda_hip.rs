@@ -1287,10 +1287,10 @@ mod tests {
         let shared = [
             (SOURCE, KERNELS.len()),
             (&blocks, 8),
-            (&fft, 12),
+            (&fft, 13),
             (&convolutions, own),
             (&movement, 25),
-            (&sequences, 8),
+            (&sequences, 11),
         ];
         for (source, kernels) in shared.into_iter().chain(one) {
             let code = rtc.compile_source(source, &[HIP_BOUND]).unwrap();

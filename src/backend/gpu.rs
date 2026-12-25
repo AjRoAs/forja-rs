@@ -1870,6 +1870,9 @@ impl Backend for Gpu {
         Arc::new(buf)
     }
 
+    fn table(&self, key: [u32; 4], make: &dyn Fn() -> Vec<u32>) -> Buf {
+        self.words.table(key, make, |words| Arc::new(self.host(bytemuck::cast_slice(&words))))
+    }
     fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
         if WEB {
             panic!(

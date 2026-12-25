@@ -390,3 +390,32 @@ impl Tensor {
         Tensor::typed_leaf(self.device(), buf, shape, self.dtype(), false)
     }
 }
+
+/// The gradient of a softmax `y` over rows of `n` values, or of its logarithm, from that of the result, in
+/// one pass: composed, it went through memory three times. `None` where the caller has to compose it.
+pub(super) fn softmax_slope(y: &Tensor, g: &Tensor, n: usize, log: bool) -> Option<Tensor> {
+    if g.dtype() != DType::F32 || y.is_empty() || tracked(&[y, g]) || y.shape() != g.shape() {
+        return None;
+    }
+    let rows = y.len() / n;
+    let [Ok(r), Ok(w), Ok(_)] = [rows, n, y.len()].map(u32::try_from) else { return None };
+    let fits = |k: usize| n * k <= 4 * sequences::ROWS;
+    let together = if fits(16) { 16 } else if fits(4) { 4 } else { 1 };
+    let inputs = [&y.detach(), &g.detach()];
+    let p = [r, w, log as u32, together];
+    Tensor::launch(sequences::softmax_grad(), &inputs, &p, y.shape(), DType::F32).or_else(|| {
+        let shader = custom::Shader {
+            name: "softmax_grad",
+            output: "f32",
+            inputs: &["f32", "f32"],
+            source: &|| include_str!("../backend/gpu/softmax_grad.wgsl").into(),
+        };
+        let across = r.min(65535);
+        let down = r.div_ceil(across);
+        // A group for each short row would be mostly idle.
+        if down > 65535 || n < 16 {
+            return None;
+        }
+        Tensor::dispatch(&shader, &inputs, &[across, r, w, log as u32], [across, down, 1], y.shape(), DType::F32)
+    })
+}

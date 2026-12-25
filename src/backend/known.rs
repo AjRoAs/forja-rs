@@ -128,6 +128,50 @@ mod tests {
             assert!(!grad(&[24, 6, 5, 6], &p, 24), "parameter {at} = {value}");
         }
 
+        // The same by rows: 6 rows of 4 classes. The flag 8 asks for a target for each class.
+        let p = [6, 4, 0, 1, 1, 9];
+        let loss = |inputs: &[usize], p: &[u32], out| of("class_rows").fits(inputs, p, out, false);
+        let grad = |inputs: &[usize], p: &[u32], out| of("class_rows_grad").fits(inputs, p, out, false);
+        assert!(loss(&[24, 6, 5], &p, 18) && grad(&[24, 6, 5, 18, 6], &p, 24));
+        for i in 0..5 {
+            let mut inputs = [24, 6, 5, 18, 6];
+            inputs[i] -= 1;
+            assert!(!grad(&inputs, &p, 24), "input {i}");
+            assert!(i > 2 || !loss(&inputs[..3], &p, 18), "input {i}");
+        }
+        let soft = [6, 4, 0, 8, 0];
+        assert!(loss(&[24, 24, 1], &soft, 18) && !loss(&[24, 23, 1], &soft, 18) && !loss(&[24, 6, 1], &soft, 18));
+        assert!(!loss(&[24, 6, 5], &p, 24) && !grad(&[24, 6, 5, 18, 6], &p, 20));
+        for (at, value) in [(0, 0), (1, 0), (3, 2), (3, 9), (4, 0), (4, 3), (0, u32::MAX), (1, u32::MAX)] {
+            let mut p = p;
+            p[at] = value;
+            assert!(!loss(&[24, 6, 5], &p, 18), "parameter {at} = {value}");
+            assert!(!grad(&[24, 6, 5, 18, 6], &p, 24), "parameter {at} = {value}");
+        }
+        let slope = |inputs: &[usize], p: &[u32], out| of("softmax_grad").fits(inputs, p, out, false);
+        assert!(slope(&[24, 24], &[6, 4, 1, 16], 24) && slope(&[3000, 3000], &[2, 1500, 0, 1], 3000));
+        assert!(!slope(&[23, 24], &[6, 4, 1, 16], 24) && !slope(&[24, 23], &[6, 4, 1, 16], 24));
+        assert!(!slope(&[24, 24], &[6, 4, 1, 16], 23) && !slope(&[24, 24], &[6, 4, 2, 16], 24));
+        // Teams whose items cannot hold their part of a row, and sizes of teams that there are not.
+        assert!(!slope(&[3000, 3000], &[2, 1500, 0, 4], 3000) && !slope(&[24, 24], &[6, 4, 1, 0], 24));
+
+        // 3 signals of 67 points through transforms of 256, 8 in a group, with radices 16 and 16.
+        let p = [3, 256, 8, 0, 0, 1, 4, 67, 2, 0xff];
+        let chirp = |inputs: &[usize], p: &[u32], out| of("fft_chirp").fits(inputs, p, out, false);
+        let table = 2 * (16 + 15) + 2;
+        assert!(chirp(&[402, table, 646], &p, 402));
+        for i in 0..3 {
+            let mut inputs = [402, table, 646];
+            inputs[i] -= 1;
+            assert!(!chirp(&inputs, &p, 402), "input {i}");
+        }
+        assert!(!chirp(&[402, table, 646], &p, 400));
+        for (at, value) in [(0, u32::MAX), (1, 128), (2, 0), (2, 9), (7, 0), (7, 257), (8, 1), (9, 0xfe)] {
+            let mut p = p;
+            p[at] = value;
+            assert!(!chirp(&[402, table, 646], &p, 402), "parameter {at} = {value}");
+        }
+
         // 2 signals of 3 frames of 8 samples every 4, without the first 2.
         let p = [3, 8, 4, 12, 2];
         let whole = |inputs: &[usize], p: &[u32], out| of("istft_overlap").fits(inputs, p, out, false);

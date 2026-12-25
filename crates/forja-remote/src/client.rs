@@ -866,7 +866,9 @@ mod tests {
         // What belongs to the process of the device. `dispatch` is a kernel in WGSL alone, for
         // which callers have another way, and `computes_64` is in the documentation of the crate.
         // `binary_into` gives the same values and only saves a buffer, which the server reuses.
-        const OWN: [&str; 14] = [
+        const OWN: [&str; 15] = [
+            // Uploaded each time: the server cannot know which one it is.
+            "table",
             "shared_memory",
             "binary_into",
             "shares_memory",

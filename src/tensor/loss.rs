@@ -388,6 +388,12 @@ impl CrossEntropy {
             self.ignore.is_empty(),
             "with probabilities there is no class to ignore"
         );
+        if self.weight.is_none()
+            && (0.0..=1.0).contains(&self.smoothing)
+            && let Some(loss) = class_loss::soft(logits, p, self.smoothing)
+        {
+            return self.reduction.apply(&loss);
+        }
         let (x, classes, weight) = self.prepare(&logits.log_softmax(1));
         let (x, mut p) = pair(&x, p);
         if self.smoothing > 0.0 {

@@ -1784,6 +1784,11 @@ impl Tensor {
         let axis = axis as isize;
         let shape = self.0.shape.clone();
         Some(Tensor::op(buf, shape, &[self], move |_, y, g| {
+            if inner == 1
+                && let Some(slope) = sequence::softmax_slope(y, g, n, log)
+            {
+                return vec![Some(slope)];
+            }
             vec![Some(if log {
                 g - &(&y.exp() * &g.sum_axis(axis))
             } else {

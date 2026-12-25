@@ -740,6 +740,11 @@ pub trait Backend: Send + Sync {
         None
     }
     fn upload(&self, words: Vec<u32>) -> Buf;
+    /// A table that `make` gives, such as the roots of a Fourier transform. GPUs keep the last ones, by a
+    /// key that no other table has: writing and uploading one took longer than a short transform.
+    fn table(&self, _key: [u32; 4], make: &dyn Fn() -> Vec<u32>) -> Buf {
+        self.upload(make())
+    }
     /// Waits for pending work and copies the first `words` words to the host.
     fn download(&self, a: &Buf, words: usize) -> Vec<u32>;
     /// The same without blocking, for browsers. The work is submitted by the call, not when the
@@ -1239,7 +1244,7 @@ pub(crate) fn size_class(bytes: u64) -> u64 {
 /// step uses hundreds. Nothing changes a buffer that is shared, so everybody gets the same one.
 #[cfg(any(feature = "gpu", feature = "native"))]
 #[derive(Default)]
-struct Words(std::sync::Mutex<HashMap<u32, Buf>>);
+struct Words(std::sync::Mutex<HashMap<u32, Buf>>, std::sync::Mutex<HashMap<[u32; 4], Buf>>);
 
 #[cfg(any(feature = "gpu", feature = "native"))]
 impl Words {
@@ -1252,7 +1257,28 @@ impl Words {
         known.entry(word).or_insert_with(make).clone()
     }
 
+    /// [`Backend::table`]. Long ones are not kept.
+    fn table(&self, key: [u32; 4], make: &dyn Fn() -> Vec<u32>, upload: impl FnOnce(Vec<u32>) -> Buf) -> Buf {
+        const MOST: usize = 64;
+        const LONGEST: usize = 1 << 17;
+        if let Some(b) = crate::failure::lock(&self.1).get(&key) {
+            return b.clone();
+        }
+        let words = make();
+        let short = words.len() <= LONGEST;
+        let b = upload(words);
+        if short {
+            let mut known = crate::failure::lock(&self.1);
+            if known.len() >= MOST {
+                known.clear();
+            }
+            known.insert(key, b.clone());
+        }
+        b
+    }
+
     fn clear(&self) {
         crate::failure::lock(&self.0).clear();
+        crate::failure::lock(&self.1).clear();
     }
 }

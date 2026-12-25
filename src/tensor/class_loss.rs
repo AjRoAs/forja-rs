@@ -3,7 +3,7 @@
 //! mask of every class, and one with targets on the host uploaded it: 262 MB for 2048 x 32000.
 
 use super::*;
-use crate::backend::sequences::{self, LOGITS, MAX_IGNORED, SHARES, WEIGHTED};
+use crate::backend::sequences::{self, LOGITS, MAX_IGNORED, SHARES, SOFT, WEIGHTED};
 
 /// The options that change the loss of an element.
 pub(super) struct Options<'a> {
@@ -39,6 +39,22 @@ pub(super) fn losses(
         None => Tensor::zeros(&[1], x.device()),
     };
     let inner: usize = shape[1..].iter().product();
+    if logits && inner == 1 {
+        let p = [(o.smoothing as f32).to_bits(), if o.weight.is_some() { WEIGHTED } else { 0 }, ignored.len() as u32];
+        let p = [&p[..], &ignored[..]].concat();
+        let rows = x.reshape(&[shape[0], classes]);
+        if let Some(loss) = by_rows(&rows, targets.clone(), weights.clone(), p) {
+            let shares = shares.then(|| {
+                let word = |v: usize| u32::try_from(v).expect("class loss too large");
+                let head = [word(classes), 1, 0, SHARES | if o.weight.is_some() { WEIGHTED } else { 0 }];
+                let p = [&head[..], &[word(ignored.len())], &ignored[..]].concat();
+                let inputs = [&x.detach(), &targets, &weights];
+                Tensor::launch(sequences::class_loss(), &inputs, &p, &shape, DType::F32)
+                    .expect("a device with class_rows has class_loss")
+            });
+            return Some((loss.reshape(&shape), shares));
+        }
+    }
     let flags = if o.weight.is_some() { WEIGHTED } else { 0 };
     let params = move |flag: u32| {
         let word = |v: usize| u32::try_from(v).expect("class loss too large");
@@ -59,4 +75,56 @@ pub(super) fn losses(
         vec![Some(grad.expect("a device with the kernel of the loss has that of its gradient"))]
     });
     Some((loss, shares))
+}
+
+/// The cross-entropy `[rows]` of logits `[rows, classes]`, without their `log_softmax` in memory.
+/// `rest` are the parameters of `native/class_rows.c` after the two sizes.
+fn by_rows(x: &Tensor, targets: Tensor, weights: Tensor, rest: Vec<u32>) -> Option<Tensor> {
+    let &[rows, classes] = x.shape() else { return None };
+    let words = [rows, classes, rows.checked_mul(classes.max(3))?].map(u32::try_from);
+    let [Ok(n), Ok(c), Ok(_)] = words else { return None };
+    let p = [&[n, c][..], &rest].concat();
+    let read = x.detach();
+    let inputs = [&read, &targets, &weights];
+    // Never by where the memory is: a client of a server would get other bits than the device itself.
+    let all = Tensor::launch(sequences::class_rows(), &inputs, &p, &[3 * rows], DType::F32);
+    let all = all.or_else(|| {
+        let shader = custom::Shader {
+            name: "class_rows",
+            output: "f32",
+            inputs: &["f32", "u32", "f32"],
+            source: &|| include_str!("../backend/gpu/class_rows.wgsl").into(),
+        };
+        let across = n.min(65535);
+        let down = n.div_ceil(across);
+        // A group for each short row would be mostly idle. A client of a server never gets here: from 16
+        // classes on, the last bits of a loss on Vulkan may differ between the two.
+        if down > 65535 || classes < 16 {
+            return None;
+        }
+        let p = [&[across], &p[..]].concat();
+        Tensor::dispatch(&shader, &inputs, &p, [across, down, 1], &[3 * rows], DType::F32)
+    })?;
+    // The losses are the first of the three numbers of each row.
+    let buf = all.0.buf.clone();
+    Some(Tensor::op(buf, vec![rows], &[x], move |xs, _, g| {
+        let inputs = [&read, &targets, &weights, &all, g];
+        let grad = Tensor::launch(sequences::class_rows_grad(), &inputs, &p, xs[0].shape(), DType::F32);
+        vec![Some(grad.expect("a device with the kernel of the loss has that of its gradient"))]
+    }))
+}
+
+/// The cross-entropy `[rows]` of logits `[rows, classes]` against probabilities of the same shape, or
+/// `None` where the composition has to do it.
+pub(super) fn soft(x: &Tensor, p: &Tensor, smoothing: f64) -> Option<Tensor> {
+    let f32s = x.dtype() == DType::F32 && p.dtype() == DType::F32;
+    if !f32s || x.rank() != 2 || x.shape() != p.shape() || x.is_empty() {
+        return None;
+    }
+    if p.0.requires_grad && !NO_GRAD.get() {
+        return None;
+    }
+    x.same_device(p);
+    let rest = vec![(smoothing as f32).to_bits(), SOFT, 0];
+    by_rows(x, p.detach(), Tensor::zeros(&[1], x.device()), rest)
 }

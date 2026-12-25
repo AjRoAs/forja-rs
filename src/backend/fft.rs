@@ -126,8 +126,11 @@ struct Roots {
     high: Vec<(f64, f64)>,
 }
 impl Roots {
+    fn shift(n: usize) -> u32 {
+        n.next_power_of_two().ilog2().div_ceil(2)
+    }
     fn new(n: usize) -> Roots {
-        let shift = n.next_power_of_two().ilog2().div_ceil(2);
+        let shift = Roots::shift(n);
         let low = (0..1 << shift).map(|k| root(k, n)).collect();
         let high = (0..=n >> shift).map(|k| root(k << shift, n)).collect();
         Roots { shift, low, high }
@@ -1162,12 +1165,17 @@ fn local_radices(h: usize) -> Option<Vec<usize>> {
     (h <= LOCAL_POINTS && widest <= LOCAL_ITEMS).then_some(radices)
 }
 
-/// The whole transform of a few signals per group in local memory: one read and one write of
-/// global memory instead of one of each per pass, which made passes of 16 points bound by memory.
-/// Each item has one butterfly of a pass in registers, so that the results replace the points.
-/// Parameters: signals, `h`, signals per group, swap, scale, root multiplier, root table bits, mode
-/// (0 complex, 1 [`Kind::Real`], 2 [`Kind::Half`]), passes and their radices minus one, 4 bits each.
-fn local_c() -> String {
+/// What the kernels in local memory need before them.
+fn local_macros() -> String {
+    format!(
+        "#define LOCAL_EACH ({LOCAL_POINTS} / GROUP)\n#define LOCAL_UNROLL _Pragma(\"unroll\")\n\
+         #ifdef __OPENCL_VERSION__\n#define SYNC_FFT barrier(CLK_LOCAL_MEM_FENCE)\n\
+         #else\n#define SYNC_FFT __syncthreads()\n#endif\n"
+    )
+}
+
+/// The passes over `here` signals of `h` points in `s`, for the kernels that work in local memory.
+fn local_passes() -> String {
     let cases: String = (2..=16)
         .map(|r| {
             let read = |u: usize| (format!("g[{u}].x"), format!("g[{u}].y"));
@@ -1175,6 +1183,32 @@ fn local_c() -> String {
             format!("case {r}u: {{\n{}}} break;\n", butterfly(r, read, write))
         })
         .collect();
+    format!(
+        "@U l = 1u;\n\
+         for (idx q = 0u; q < passes; q++) {{\n\
+         SYNC_FFT;\n\
+         @U r = ((radices >> (4u * q)) & 15u) + 1u;\n\
+         l *= r;\n@U per = h / r;\n@U m = h / l;\n\
+         @U t = LOCAL_ID;\n@U sig = t / per;\n@U j = t % per;\n@U k = j / m;\n\
+         @U x = sig * h + k * m * r + j % m;\n@U y = sig * h + j;\n\
+         float2 g[16];\n\
+         LOCAL_UNROLL for (idx e = 0u; e < 16u; e++) {{\n\
+         g[e].x = g[e].y = 0.0f;\nif (sig < here && e < r) g[e] = s[x + e * m];\n\
+         }}\n\
+         if (sig < here) switch (r) {{\n{cases}}}\n\
+         SYNC_FFT;\n\
+         LOCAL_UNROLL for (idx e = 0u; e < 16u; e++) if (sig < here && e < r) s[y + e * per] = g[e];\n\
+         }}\n"
+    )
+}
+
+/// The whole transform of a few signals per group in local memory: one read and one write of
+/// global memory instead of one of each per pass, which made passes of 16 points bound by memory.
+/// Each item has one butterfly of a pass in registers, so that the results replace the points.
+/// Parameters: signals, `h`, signals per group, swap, scale, root multiplier, root table bits, mode
+/// (0 complex, 1 [`Kind::Real`], 2 [`Kind::Half`]), passes and their radices minus one, 4 bits each.
+fn local_c() -> String {
+    let passes = local_passes();
     // All reads of global memory go before the first use of any, so that they wait together: one by one
     // they took as long as all the passes. An item has up to `LOCAL_POINTS / GROUP` points.
     let body = format!(
@@ -1210,21 +1244,7 @@ fn local_c() -> String {
          s[t] = u[e];\n\
          }}\n\
          }}\n\
-         @U l = 1u;\n\
-         for (idx q = 0u; q < passes; q++) {{\n\
-         SYNC_FFT;\n\
-         @U r = ((radices >> (4u * q)) & 15u) + 1u;\n\
-         l *= r;\n@U per = h / r;\n@U m = h / l;\n\
-         @U t = LOCAL_ID;\n@U sig = t / per;\n@U j = t % per;\n@U k = j / m;\n\
-         @U x = sig * h + k * m * r + j % m;\n@U y = sig * h + j;\n\
-         float2 g[16];\n\
-         LOCAL_UNROLL for (idx e = 0u; e < 16u; e++) {{\n\
-         g[e].x = g[e].y = 0.0f;\nif (sig < here && e < r) g[e] = s[x + e * m];\n\
-         }}\n\
-         if (sig < here) switch (r) {{\n{cases}}}\n\
-         SYNC_FFT;\n\
-         LOCAL_UNROLL for (idx e = 0u; e < 16u; e++) if (sig < here && e < r) s[y + e * per] = g[e];\n\
-         }}\n\
+         {passes}\
          SYNC_FFT;\n\
          if (mode == 1u) {{\n\
          @F half_scale = scale * 0.5f;\n\
@@ -1250,10 +1270,62 @@ fn local_c() -> String {
         take_root("k", "c", "s_"),
     );
     format!(
-        "#define LOCAL_EACH ({LOCAL_POINTS} / GROUP)\n#define LOCAL_UNROLL _Pragma(\"unroll\")\n\
-         #ifdef __OPENCL_VERSION__\n#define SYNC_FFT barrier(CLK_LOCAL_MEM_FENCE)\n\
-         #else\n#define SYNC_FFT __syncthreads()\n#endif\n\
-         KERNEL fft_local(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) {{\n\
+        "KERNEL fft_local(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) {{\n\
+         #ifdef __OPENCL_VERSION__\n__local float2 s[{LOCAL_POINTS}];\n#else\n__shared__ float2 s[{LOCAL_POINTS}];\n#endif\n\
+         {}}}\n",
+        in_c(&body)
+    )
+}
+
+/// A transform of any `n` points as a convolution of `h`, by Bluestein's algorithm, all of it in local
+/// memory: with one kernel for each step it took ten launches. Parameters: signals, `h`, signals per group,
+/// swap, scale, root multiplier, root table bits, `n`, passes and their radices as in `fft_local`. `c` has
+/// the `n` numbers that multiply the signal and the result, and then the `h` that multiply the transform.
+fn chirp_c() -> String {
+    let passes = local_passes();
+    let body = format!(
+        "@U count = @P0;\n@U h = @P1;\n@U per_group = @P2;\n@U n = @P7;\n@F scale = @R4;\n\
+         @U passes = @P8;\n@U radices = @P9;\n\
+         @U sig0 = GROUP_ID * per_group;\n\
+         if (sig0 >= count) {{ return; }}\n\
+         @U here = count - sig0 < per_group ? count - sig0 : per_group;\n\
+         @U points = here * h;\n\
+         float2 u[LOCAL_EACH], v[LOCAL_EACH];\n\
+         LOCAL_UNROLL for (idx e = 0u; e < LOCAL_EACH; e++) {{\n\
+         @U t = LOCAL_ID + e * GROUP;\n@U k = t % h;\n\
+         u[e].x = u[e].y = v[e].x = v[e].y = 0.0f;\n\
+         if (t < points && k < n) {{\n\
+         u[e] = *(GLOBAL const float2*)(a + 2u * ((sig0 + t / h) * n + k));\n\
+         v[e] = *(GLOBAL const float2*)(c + 2u * k);\n\
+         }}\n\
+         }}\n\
+         LOCAL_UNROLL for (idx e = 0u; e < LOCAL_EACH; e++) {{\n\
+         @U t = LOCAL_ID + e * GROUP;\n\
+         float2 w_;\nw_.x = u[e].x * v[e].x - u[e].y * v[e].y;\nw_.y = u[e].x * v[e].y + u[e].y * v[e].x;\n\
+         if (t < points) s[t] = w_;\n\
+         }}\n\
+         for (idx way = 0u; way < 2u; way++) {{\n\
+         {passes}\
+         SYNC_FFT;\n\
+         if (way == 1u) break;\n\
+         LOCAL_UNROLL for (idx e = 0u; e < LOCAL_EACH; e++) {{\n\
+         @U t = LOCAL_ID + e * GROUP;\n\
+         if (t < points) {{\n\
+         float2 x_ = s[t], y_ = *(GLOBAL const float2*)(c + 2u * (n + t % h)), w_;\n\
+         w_.y = x_.x * y_.x - x_.y * y_.y;\nw_.x = x_.x * y_.y + x_.y * y_.x;\n\
+         s[t] = w_;\n\
+         }}\n\
+         }}\n\
+         }}\n\
+         for (idx t = LOCAL_ID; t < here * n; t += GROUP) {{\n\
+         @U k = t % n;\n\
+         float2 x_ = s[t / n * h + k], y_ = *(GLOBAL const float2*)(c + 2u * k), w_;\n\
+         w_.x = (x_.y * y_.x - x_.x * y_.y) * scale;\nw_.y = (x_.y * y_.y + x_.x * y_.x) * scale;\n\
+         *(GLOBAL float2*)(o + 2u * (sig0 * n + t)) = w_;\n\
+         }}\n"
+    );
+    format!(
+        "KERNEL fft_chirp(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, GLOBAL const float* c, Params p) {{\n\
          #ifdef __OPENCL_VERSION__\n__local float2 s[{LOCAL_POINTS}];\n#else\n__shared__ float2 s[{LOCAL_POINTS}];\n#endif\n\
          {}}}\n",
         in_c(&body)
@@ -1303,7 +1375,7 @@ pub(crate) fn source() -> String {
         .iter()
         .map(|(name, body)| c_kernel(name, body))
         .collect();
-    passes + &local_c()
+    passes + &local_macros() + &local_c() + &chirp_c()
 }
 #[cfg(all(test, feature = "native"))]
 pub(crate) fn embedded_ptx() -> &'static str {
@@ -1338,14 +1410,10 @@ pub(crate) fn kernel_named(name: &str) -> Option<&'static Kernel> {
     KERNELS
         .get_or_init(|| {
             let mut all: HashMap<String, Kernel> = bodies().into_iter().map(make).collect();
-            let local = Kernel {
-                name: "fft_local".into(),
-                cpu: None,
-                wgsl: None,
-                c: Some(local_c()),
-                ptx: Some(PTX.into()),
-            };
-            all.insert(local.name.clone(), local);
+            for (name, c) in [("fft_local", local_c()), ("fft_chirp", chirp_c())] {
+                let c = Some(local_macros() + &c);
+                all.insert(name.into(), Kernel { name: name.into(), c, ptx: Some(PTX.into()), ..Kernel::default() });
+            }
             all
         })
         .get(name)
@@ -1357,6 +1425,9 @@ pub(crate) fn kernel_named(name: &str) -> Option<&'static Kernel> {
 pub(crate) fn fits(name: &str, inputs: &[usize], p: &[u32], out: usize) -> Option<bool> {
     if name == "fft_local" {
         return fits_local(inputs, p, out);
+    }
+    if name == "fft_chirp" {
+        return fits_chirp(inputs, p, out);
     }
     let (&[x, table], &[results, per, m, swap, _, times, shift]) = (inputs, p) else {
         return Some(false);
@@ -1442,8 +1513,79 @@ fn fits_local(inputs: &[usize], p: &[u32], out: usize) -> Option<bool> {
     Some(product == h && small && x >= 2 * reads && out == 2 * writes && table >= last)
 }
 
+/// [`fits`] for `fft_chirp`: a transform of `h` points in local memory, which reads and writes `n` of them.
+#[cfg(feature = "std")]
+fn fits_chirp(inputs: &[usize], p: &[u32], out: usize) -> Option<bool> {
+    let (&[x, table, chirp], &[count, h, per_group, _, _, _, _, n, ..]) = (inputs, p) else {
+        return Some(false);
+    };
+    let mut inner = p.to_vec();
+    // The local transform of as many signals, whose sizes are those of the points in the group.
+    (inner[0], inner[7]) = (per_group, 0);
+    let points = 2 * (per_group as usize).checked_mul(h as usize)?;
+    if !fits_local(&[points, table], &inner, points)? {
+        return Some(false);
+    }
+    let len = 2 * (count as usize).checked_mul(n as usize)?;
+    Some(n > 0 && n <= h && len < 1 << 31 && x >= len && out == len && chirp >= 2 * (n as usize + h as usize))
+}
+
 fn on_gpu(b: &dyn Backend, x: &Buf, t: &Transform) -> Option<Buf> {
     on_gpu_with(b, x, t, Path::Any)
+}
+
+/// The roots of [`Roots`] on the device, and the bits of the first table.
+fn root_table(b: &dyn Backend, n: usize) -> (Buf, u32) {
+    let make = || {
+        let roots = Roots::new(n);
+        let table = roots.low.iter().chain(&roots.high);
+        table.flat_map(|r| [r.0, r.1]).map(|v| (v as f32).to_bits()).collect()
+    };
+    let key = [ROOTS, n as u32, (n as u64 >> 32) as u32, 0];
+    (b.table(key, &make), Roots::shift(n))
+}
+/// The first words of the keys of tables on a device.
+const ROOTS: u32 = 1;
+const CHIRP: u32 = 2;
+
+/// The radices of a transform, 4 bits each, as `fft_local` takes them.
+fn pack(radices: &[usize]) -> u32 {
+    radices.iter().rev().fold(0, |p, &r| (p << 4) | (r as u32 - 1))
+}
+
+/// The longest signal of [`chirp`].
+pub(crate) const CHIRP_POINTS: usize = LOCAL_POINTS / 2;
+
+/// `count` complex signals of any `n` points up to [`CHIRP_POINTS`], times `scale`, through transforms of `h`
+/// points, a power of 2 from `2 n - 1` on. `tables` gives the `n` numbers that multiply the signal and the
+/// result and the `h` that multiply its transform. `None` without the kernel.
+pub(crate) fn chirp(
+    b: &dyn Backend,
+    x: &Buf,
+    [n, h, count]: [usize; 3],
+    inverse: bool,
+    scale: f64,
+    tables: &dyn Fn() -> Vec<f64>,
+) -> Option<Buf> {
+    let radices = local_radices(h).filter(|_| n <= CHIRP_POINTS && 2 * n - 1 <= h)?;
+    let items = LOCAL_ITEMS * radices.last().copied()?;
+    let (table, shift) = root_table(b, h);
+    let make = || tables().iter().map(|&v| (v as f32).to_bits()).collect();
+    let tables = b.table([CHIRP, n as u32, h as u32, inverse as u32], &make);
+    let word = |v: usize| u32::try_from(v).expect("transform too large for 32-bit indices");
+    let p = [
+        word(count),
+        word(h),
+        word(LOCAL_POINTS.min(items) / h),
+        0,
+        ((scale / h as f64) as f32).to_bits(),
+        1,
+        shift,
+        word(n),
+        word(radices.len()),
+        pack(&radices),
+    ];
+    b.custom(kernel("fft_chirp"), &[x, &table, &tables], &p, 2 * count * n)
 }
 
 /// How [`on_gpu_with`] transforms.
@@ -1463,13 +1605,7 @@ fn on_gpu_with(b: &dyn Backend, x: &Buf, t: &Transform, path: Path) -> Option<Bu
     let real = !matches!(t.kind, Kind::Complex { .. });
     // The roots of the whole length serve half of it too, two by two.
     let double = if real { 2 } else { 1 };
-    let roots = Roots::new(h * double);
-    let table = roots.low.iter().chain(&roots.high);
-    let table: Vec<u32> = table
-        .flat_map(|r| [r.0, r.1])
-        .map(|v| (v as f32).to_bits())
-        .collect();
-    let table = b.upload(table);
+    let (table, shift) = root_table(b, h * double);
     let word = |v: usize| u32::try_from(v).expect("transform too large for 32-bit indices");
     let launch = |name: &str, x: &Buf, p: [usize; 4], scale: f64, words: usize| {
         let scale = (scale as f32).to_bits();
@@ -1480,17 +1616,14 @@ fn on_gpu_with(b: &dyn Backend, x: &Buf, t: &Transform, path: Path) -> Option<Bu
             word(p[3]),
             scale,
             double as u32,
-            roots.shift,
+            shift,
         ];
         b.custom(kernel(name), &[x, &table], &p, words)
     };
     let mut x = x.clone();
     let local = local_radices(h).filter(|_| path != Path::Passes && t.count > 0);
     if let Some(radices) = local {
-        let packed = radices
-            .iter()
-            .rev()
-            .fold(0u32, |p, &r| (p << 4) | (r as u32 - 1));
+        let packed = pack(&radices);
         // As many signals as there is room and items for.
         let items = LOCAL_ITEMS * radices.last().copied().unwrap_or(LOCAL_POINTS);
         let per_group = LOCAL_POINTS.min(items) / h;
@@ -1506,7 +1639,7 @@ fn on_gpu_with(b: &dyn Backend, x: &Buf, t: &Transform, path: Path) -> Option<Bu
             t.backwards() as u32,
             (t.scale as f32).to_bits(),
             double as u32,
-            roots.shift,
+            shift,
             mode,
             word(radices.len()),
             packed,

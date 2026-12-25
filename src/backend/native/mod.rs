@@ -691,6 +691,9 @@ impl Backend for Native {
         }
         Arc::new(self.host(&words))
     }
+    fn table(&self, key: [u32; 4], make: &dyn Fn() -> Vec<u32>) -> Buf {
+        self.1.table(key, make, |words| Arc::new(self.host(&words)))
+    }
     fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
         let mut out = vec![0; words];
         if words > 0 {

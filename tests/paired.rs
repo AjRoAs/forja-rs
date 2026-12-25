@@ -2,7 +2,7 @@
 //! lengths, zeros, infinities and NaN, on every device.
 #![cfg_attr(target_arch = "wasm32", allow(unused_imports, dead_code))]
 
-use forja::loss::{self, Reduction};
+use forja::loss::{self, CrossEntropy, Reduction};
 use forja::{DType, Device, Rng, Status, Tensor, no_grad};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -550,5 +550,22 @@ fn softmax_along_any_axis_matches_f64() {
                 assert!(error < 1e-6 * want.abs(), "{} for {want} on {dev:?}", y[i]);
             }
         }
+    }
+}
+
+/// The way through `log_softmax` gives the same values, but writes and reads all of it.
+#[test]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn cross_entropy_takes_two_kernels() {
+    let _one = one_at_a_time();
+    let gpu = |d: &Device| ["gpu", "cuda", "hip", "opencl"].iter().any(|p| d.id().starts_with(p));
+    for dev in devices().into_iter().filter(gpu) {
+        let x = Tensor::randn(&[64, 100], &mut Rng::new(1), &dev);
+        let t = Tensor::from_i32(vec![5; 64], &[64], &dev);
+        let run = || no_grad(|| CrossEntropy::default().forward(&x, &t)).item();
+        let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
+        let names: Vec<String> = report.kernels.iter().map(|k| k.kernel.to_string()).collect();
+        assert!(names.iter().any(|n| n.contains("class_rows")), "{dev:?}: {names:?}");
+        assert!(!names.iter().any(|n| n.contains("softmax") || n.contains("exp")), "{dev:?}: {names:?}");
     }
 }

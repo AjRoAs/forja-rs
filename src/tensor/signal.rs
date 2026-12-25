@@ -396,6 +396,17 @@ impl Tensor {
         let &[_, n, 2] = self.shape() else {
             unreachable!()
         };
+        let count = self.shape()[0];
+        if self.dtype() == DType::F32 && n <= fft::CHIRP_POINTS && count > 0 {
+            let h = (2 * n - 1).next_power_of_two();
+            let tables = || {
+                let t = chirp_tables(n, h, inverse);
+                [&t.0[..], &t.1].concat()
+            };
+            if let Some(buf) = fft::chirp(&*self.device().0, &self.0.buf, [n, h, count], inverse, scale, &tables) {
+                return Tensor::typed_leaf(self.device(), buf, vec![count, n, 2], DType::F32, false);
+            }
+        }
         let m = smooth_from(2 * n - 1);
         let tables = chirp_tables(n, m, inverse);
         let chirp = self.constants(&tables.0, &[1, n, 2]);
@@ -485,9 +496,9 @@ fn twins(n: usize, v: f64, like: &Tensor) -> Tensor {
 /// For a transform of `n` points through ones of `m`: the chirp, and the transform of what it is
 /// convolved with. The last ones are kept, since they cost more than the transforms.
 fn chirp_tables(n: usize, m: usize, inverse: bool) -> Arc<(Vec<f64>, Vec<f64>)> {
-    type Kept = Vec<((usize, bool), Arc<(Vec<f64>, Vec<f64>)>)>;
+    type Kept = Vec<((usize, usize, bool), Arc<(Vec<f64>, Vec<f64>)>)>;
     static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
-    let key = (n, inverse);
+    let key = (n, m, inverse);
     if let Some((_, t)) = KEPT.lock().unwrap().iter().find(|t| t.0 == key) {
         return t.clone();
     }

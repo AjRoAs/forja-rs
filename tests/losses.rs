@@ -589,3 +589,90 @@ fn wrong_arguments_panic() {
         "-100 without ignore"
     );
 }
+
+/// Cross-entropy by rows, which writes no `log_softmax`: short, long and many rows, with every option,
+/// against `F64`, whose losses are composed.
+#[test]
+fn cross_entropy_of_rows_matches_double_precision() {
+    let cpu = Device::cpu();
+    let grad = |y: &Tensor, x: &Tensor| y.backward_with(&Tensor::ones(y.shape(), x.device()).to_dtype(y.dtype())).get(x).unwrap().clone();
+    for dev in devices() {
+        let mut rng = Rng::new(11);
+        for (rows, classes) in [(1, 1), (5, 10), (3, 33), (7, 255), (2, 1000), (3, 1024), (2, 1025), (3, 5000), (66000, 34)] {
+            // Far from 0, where a loss made from large sums would lose its digits.
+            let x = &(&Tensor::randn(&[rows, classes], &mut rng, &cpu) * 4.0) + 300.0;
+            let p = Tensor::randn(&[rows, classes], &mut rng, &cpu).softmax(1);
+            let w = Tensor::uniform(&[classes], 0.1, 2.0, &mut rng, &cpu);
+            let t: Vec<i32> = (0..rows).map(|i| if i % 4 == 3 { -100 } else { (i * 7919 % classes) as i32 }).collect();
+            for (smoothing, weighted) in [(0.0, false), (0.1, false), (0.0, true), (0.2, true)] {
+                let run = |d: &Device, ty: DType| {
+                    let o = CrossEntropy {
+                        weight: weighted.then(|| w.to_device(d)),
+                        smoothing,
+                        ignore: vec![-100],
+                        reduction: Reduction::None,
+                    };
+                    let x = x.to_device(d).to_dtype(ty).requires_grad();
+                    let y = o.forward(&x, &Tensor::from_i32(t.clone(), &[rows], d));
+                    let mean = CrossEntropy { reduction: Reduction::Mean, ..o.clone() };
+                    let mean = no_grad(|| mean.forward(&x, &Tensor::from_i32(t.clone(), &[rows], d)));
+                    [grad(&y, &x), y, mean]
+                };
+                let want = run(&cpu, DType::F64);
+                for (i, (got, want)) in run(&dev, DType::F32).iter().zip(&want).enumerate() {
+                    let what = format!("{rows}x{classes}, smoothing {smoothing}, weights {weighted}, {i}");
+                    close(&what, &got.to_device(&cpu), &want.to_dtype(DType::F32), 1e-6 * 8.0);
+                }
+            }
+            for smoothing in [0.0, 0.1] {
+                let run = |d: &Device, ty: DType| {
+                    let o = CrossEntropy { smoothing, reduction: Reduction::None, ..Default::default() };
+                    let x = x.to_device(d).to_dtype(ty).requires_grad();
+                    let y = o.forward_soft(&x, &p.to_device(d).to_dtype(ty));
+                    [grad(&y, &x), y]
+                };
+                let want = run(&cpu, DType::F64);
+                for (i, (got, want)) in run(&dev, DType::F32).iter().zip(&want).enumerate() {
+                    let what = format!("soft {rows}x{classes}, smoothing {smoothing}, {i}");
+                    close(&what, &got.to_device(&cpu), &want.to_dtype(DType::F32), 1e-6 * 8.0);
+                }
+            }
+        }
+        // A class of probability 0 counts nothing, and one of almost 1 keeps the digits of its loss.
+        let x = Tensor::from_vec(vec![f32::NEG_INFINITY, 0.0, 1.0], &[1, 3], &dev);
+        let p = Tensor::from_vec(vec![0.0, 0.5, 0.5], &[1, 3], &dev);
+        let y = CrossEntropy::default().forward_soft(&x, &p).item();
+        assert!((y - 0.813_261_7).abs() < 1e-6, "{dev:?}: {y}");
+        let mut row = vec![0.0; 40];
+        row[7] = 20.0;
+        let y = Tensor::from_vec(row, &[1, 40], &dev).cross_entropy(&[7]).item();
+        let want = (39.0 * (-20f64).exp()).ln_1p();
+        assert!((f64::from(y) / want - 1.0).abs() < 1e-5, "{dev:?}: {y}, not {want}");
+    }
+}
+
+/// The gradients of softmax and its logarithm, which a kernel computes by rows, against `F64`.
+#[test]
+fn softmax_gradients_match_double_precision() {
+    let cpu = Device::cpu();
+    for dev in devices() {
+        let mut rng = Rng::new(12);
+        for (rows, n) in [(1, 1), (100, 3), (5, 15), (17, 16), (33, 63), (18, 64), (7, 65), (5, 256), (6, 257), (3, 1024), (2, 1025), (3, 5000), (70000, 17)] {
+            let x = &Tensor::randn(&[rows, n], &mut rng, &cpu) * 3.0;
+            let g = Tensor::randn(&[rows, n], &mut rng, &cpu);
+            for log in [false, true] {
+                let run = |d: &Device, ty: DType| {
+                    let x = x.to_device(d).to_dtype(ty).requires_grad();
+                    let y = if log { x.log_softmax(1) } else { x.softmax(1) };
+                    y.backward_with(&g.to_device(d).to_dtype(ty)).get(&x).unwrap().to_device(&cpu)
+                };
+                let what = format!("{rows}x{n}, logarithm {log}");
+                close(&what, &run(&dev, DType::F32), &run(&cpu, DType::F64).to_dtype(DType::F32), 3e-6);
+            }
+        }
+        // A row that is not a number spoils no other.
+        let x = Tensor::from_vec([vec![f32::NAN; 40], vec![1.0; 40]].concat(), &[2, 40], &dev).requires_grad();
+        let g = x.softmax(1).square().sum().backward().get(&x).unwrap().to_vec();
+        assert!(g[..40].iter().all(|v| v.is_nan()) && g[40..].iter().all(|v| v.abs() < 1e-8), "{dev:?}: {g:?}");
+    }
+}

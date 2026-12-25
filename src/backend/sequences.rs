@@ -7,8 +7,12 @@ use crate::rayon::prelude::*;
 use std::prelude::v1::*;
 use std::sync::{Arc, OnceLock};
 
+#[path = "cpu_class_rows.rs"]
+mod class_rows;
+
 const PTX: &str = include_str!("../../assets/cuda/sequences.ptx");
 const LOSSES: &str = include_str!("native/losses.c");
+const CLASS_ROWS: &str = include_str!("native/class_rows.c");
 const ISTFT: &str = include_str!("native/istft.c");
 const ATTENTION: &str = include_str!("native/attention.c");
 #[cfg(feature = "native")]
@@ -18,7 +22,7 @@ const LATTICE: &str = include_str!("native/lattice.c");
 /// What the PTX is compiled from.
 #[cfg(all(test, feature = "native"))]
 pub(crate) fn source() -> String {
-    [LOSSES, ISTFT, ATTENTION, RECURRENT, LATTICE].concat()
+    [LOSSES, CLASS_ROWS, ISTFT, ATTENTION, RECURRENT, LATTICE].concat()
 }
 #[cfg(all(test, feature = "native"))]
 pub(crate) fn embedded_ptx() -> &'static str {
@@ -29,6 +33,8 @@ pub(crate) fn embedded_ptx() -> &'static str {
 pub(crate) const WEIGHTED: u32 = 1;
 pub(crate) const LOGITS: u32 = 2;
 pub(crate) const SHARES: u32 = 4;
+/// The targets are probabilities. Only for [`class_rows`].
+pub(crate) const SOFT: u32 = 8;
 /// Ignored targets that the kernels take.
 pub(crate) const MAX_IGNORED: usize = 2;
 
@@ -48,8 +54,8 @@ fn make(name: &str, c: &str, cpu: CpuKernel, inputs: &[&str], functions: &str, b
     }
 }
 
-fn all() -> &'static [Kernel; 3] {
-    static ALL: OnceLock<[Kernel; 3]> = OnceLock::new();
+fn all() -> &'static [Kernel; 6] {
+    static ALL: OnceLock<[Kernel; 6]> = OnceLock::new();
     ALL.get_or_init(|| {
         [
             make(
@@ -76,13 +82,35 @@ fn all() -> &'static [Kernel; 3] {
                 DIVIDE_WGSL,
                 OVERLAP_WGSL,
             ),
+            Kernel {
+                name: "class_rows".into(),
+                cpu: Some(Arc::new(class_rows::class_rows)),
+                c: Some(CLASS_ROWS.into()),
+                ptx: Some(PTX.into()),
+                ..Kernel::default()
+            },
+            make(
+                "class_rows_grad",
+                CLASS_ROWS,
+                Arc::new(class_rows::class_rows_grad),
+                &["f32", "u32", "f32", "f32", "f32"],
+                "",
+                CLASS_ROWS_GRAD_WGSL,
+            ),
+            Kernel {
+                name: "softmax_grad".into(),
+                cpu: Some(Arc::new(class_rows::softmax_grad)),
+                c: Some(CLASS_ROWS.into()),
+                ptx: Some(PTX.into()),
+                ..Kernel::default()
+            },
         ]
     })
 }
 
 /// The kernel with this name, if another process may launch it: those whose bounds [`fits`] knows.
 pub(crate) fn kernel_named(name: &str) -> Option<&'static Kernel> {
-    [class_loss(), class_loss_grad(), overlap()].into_iter().find(|k| k.name == name)
+    all().iter().find(|k| k.name == name)
 }
 
 /// Whether a launch of one of [`kernel_named`] with inputs of so many words stays inside of them. The
@@ -102,6 +130,28 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
         }
         u32::try_from(start + used + frame).ok()?;
         return Some(have(&[mul(&[out / used, count, frame])?, frame]));
+    }
+    if name == "softmax_grad" {
+        let &[rows, n, log, together] = &p[..] else { return None };
+        let all = mul(&[rows, n])?;
+        let teams = together == 1 || ([4, 16].contains(&together) && n * together <= 4 * ROWS);
+        return Some(all > 0 && log <= 1 && teams && out == all && have(&[all, all]));
+    }
+    if name.starts_with("class_rows") {
+        let &[rows, n, _, flags, ignored, ..] = &p[..] else { return None };
+        let known = [0, WEIGHTED, SOFT].contains(&(flags as u32)) && ignored <= MAX_IGNORED && p.len() == 5 + ignored;
+        let all = mul(&[rows, n])?;
+        if !known || all == 0 {
+            return None;
+        }
+        let targets = if flags as u32 == SOFT { all } else { rows };
+        let weights = if flags as u32 == WEIGHTED { n + 1 } else { 1 };
+        let three = mul(&[rows, 3])?;
+        return Some(if name == "class_rows" {
+            out == three && have(&[all, targets, weights])
+        } else {
+            out == all && have(&[all, targets, weights, three, rows])
+        });
     }
     let &[classes, inner, _, flags, ignored, ..] = &p[..] else { return None };
     let known = flags <= (WEIGHTED | LOGITS | SHARES) as usize && ignored <= MAX_IGNORED && p.len() == 5 + ignored;
@@ -137,8 +187,13 @@ pub(crate) const ROWS: usize = 256;
 /// took half of the time of some transforms.
 #[cfg(feature = "native")]
 pub(crate) fn groups(k: &Kernel, values: &[u32]) -> Option<usize> {
-    let own = ["ctc_lattice", "rnnt_lattice"].into_iter().any(|name| same(k, lattice(name)));
-    let local = || super::fft::kernel_named("fft_local").is_some_and(|local| same(k, local));
+    let own = same(k, class_rows())
+        || ["ctc_lattice", "rnnt_lattice"].into_iter().any(|name| same(k, lattice(name)));
+    let is = |name: &str| super::fft::kernel_named(name).is_some_and(|local| same(k, local));
+    let local = || is("fft_local") || is("fft_chirp");
+    if same(k, softmax_grad()) {
+        return Some(values[0].div_ceil(values[3]) as usize);
+    }
     match own {
         true => Some(values[0] as usize),
         // So many signals, and so many in each group.
@@ -224,6 +279,22 @@ pub(crate) fn overlap() -> &'static Kernel {
     &all()[2]
 }
 
+/// The cross-entropy of each row of logits. Inputs: `[rows, classes]`, the class of each row or a
+/// probability for each logit, and the weights with their sum. Parameters and result as in
+/// `native/class_rows.c`.
+pub(crate) fn class_rows() -> &'static Kernel {
+    &all()[3]
+}
+/// Its gradient, with what [`class_rows`] gave and the gradient of the losses as more inputs.
+pub(crate) fn class_rows_grad() -> &'static Kernel {
+    &all()[4]
+}
+/// The gradient of a softmax over rows, from the result and its gradient. Parameters as in
+/// `native/class_rows.c`.
+pub(crate) fn softmax_grad() -> &'static Kernel {
+    &all()[5]
+}
+
 fn floats(words: &[u32]) -> &[f32] {
     bytemuck::cast_slice(words)
 }
@@ -246,6 +317,10 @@ impl Classes<'_> {
             flags: p[3],
             ignored: &p[5..5 + p[4] as usize],
         }
+    }
+    /// Those of [`class_rows`], which start with the number of rows.
+    fn of_rows(p: &[u32]) -> Classes<'_> {
+        Classes { classes: p[1] as usize, inner: 1, ..Classes::of(p) }
     }
     fn has(&self, flag: u32) -> bool {
         self.flags & flag != 0
@@ -433,6 +508,19 @@ const CLASS_LOSS_GRAD_WGSL: &str = "
     } else {
         o[i] = -share * d[k];
     }";
+
+const CLASS_ROWS_GRAD_WGSL: &str = "
+    let rows = param(0u); let n = param(1u); let flags = param(3u); let k = i / n; let j = i % n;
+    let s = bitcast<f32>(param(2u)); var share = s / f32(n);
+    if ((flags & 8u) != 0u) {
+        share += bitcast<f32>(b[i]) * (1.0 - s);
+    } else {
+        let t = b[k];
+        if ((param(4u) > 0u && t == param(5u)) || (param(4u) > 1u && t == param(6u))) { o[i] = 0.0; return; }
+        if (t == j) { share += 1.0 - s; }
+        if ((flags & 1u) != 0u) { share *= c[j]; }
+    }
+    o[i] = (exp(a[i] - d[rows + k]) * d[2u * rows + k] - share) * e[k];";
 
 fn cpu_overlap(inputs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     let [count, frame, step, used, start] = [p[0], p[1], p[2], p[3], p[4]].map(|v| v as usize);
