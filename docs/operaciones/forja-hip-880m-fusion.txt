@@ -196,49 +196,49 @@ optim Adafactor 16.8M	14.9620
 optim LAMB 16.8M	19.3612
 optim Adan 16.8M	27.0384
 optim Lion 16.8M	18.5253
-optim SGD momentum 100 of 256x256	0.2165
+optim SGD momentum 100 of 256x256	0.2038
 optim Adam 100 of 256x256	2.6218
-optim AdamW 100 of 256x256	2.6461
+optim AdamW 100 of 256x256	2.6403
 optim AdaGrad 100 of 256x256	0.2761
-optim RMSprop 100 of 256x256	0.3182
-optim Adafactor 100 of 256x256	8.2915
+optim RMSprop 100 of 256x256	0.3076
+optim Adafactor 100 of 256x256	7.6557
 optim Muon 100 of 256x256	79.8106
 optim LAMB 100 of 256x256	12.6147
 optim Adan 100 of 256x256	8.5538
 optim Lion 100 of 256x256	4.7267
 small 100 add 128x10	0.0724
 small 100 mul scalar 128x10	0.0522
-small 100 tanh 128x10	0.0570
+small 100 tanh 128x10	0.0536
 small 100 gelu 128x10	0.2160
 small 100 where 128x10	0.9888
-small 100 softmax 128x10	0.4231
+small 100 softmax 128x10	0.4195
 small 100 log_softmax 128x10	0.4437
 small 100 layer_norm 128x10	0.5161
 small 100 sum and add 128x10	0.3226
 small 100 sum all and add 128x10	0.9224
 small 100 max and add 128x10	0.3248
-small 100 matmul 128x10	0.4907
+small 100 matmul 128x10	0.4823
 small 100 index select 128x10	0.4271
-small 100 concat and narrow 128x10	0.6371
+small 100 concat and narrow 128x10	0.6308
 small grad cross_entropy 128x10	0.0305
 small grad linear and gelu 128x10	0.0366
-small 100 Adam steps 128x10	0.7889
-small 100 add 64x256	0.0704
-small 100 mul scalar 64x256	0.0508
-small 100 tanh 64x256	0.0503
-small 100 gelu 64x256	0.2197
+small 100 Adam steps 128x10	0.7375
+small 100 add 64x256	0.0677
+small 100 mul scalar 64x256	0.0501
+small 100 tanh 64x256	0.0497
+small 100 gelu 64x256	0.2192
 small 100 where 64x256	1.1387
-small 100 softmax 64x256	0.3167
+small 100 softmax 64x256	0.3117
 small 100 log_softmax 64x256	0.6616
-small 100 layer_norm 64x256	0.5589
-small 100 sum and add 64x256	0.9585
+small 100 layer_norm 64x256	0.5413
+small 100 sum and add 64x256	0.9569
 small 100 sum all and add 64x256	1.3321
-small 100 max and add 64x256	0.9831
-small 100 matmul 64x256	1.7366
+small 100 max and add 64x256	0.9741
+small 100 matmul 64x256	1.7265
 small 100 index select 64x256	0.4350
 small 100 concat and narrow 64x256	0.7005
 small grad cross_entropy 64x256	0.0479
-small grad linear and gelu 64x256	0.0598
+small grad linear and gelu 64x256	0.0594
 small 100 Adam steps 64x256	0.7939
 move transpose	14.1597
 move concat	5.2723

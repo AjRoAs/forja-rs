@@ -56,7 +56,7 @@ index gather	27.3347
 index scatter_add	182.3039
 index scatter amax	183.8243
 index embedding	2.7040
-index nonzero	259.9889
+index nonzero	150.2136
 sort sort last axis	85.3430
 sort topk 50	62.6663
 sort sort 4M	38.5844
@@ -247,7 +247,7 @@ make arange 16.8M	6.4384
 make eye 4096	38.8196
 make tril_mask 4096	37.1792
 make meshgrid 4096	4.8638
-make from host memory	6.8520
+make from host memory	5.5977
 move pixel_unshuffle	12.5716
 move unfold 3x3	243.6951
 move fold 3x3	115.5078
@@ -285,7 +285,7 @@ matmul i32 1024	1.5538
 fft inverse 4096x1024	4.9917
 fft real 4096x1024	3.0009
 fft complex 1024x1000	1.4959
-fft complex prime 64x1021	0.5770
+fft complex prime 64x1021	0.5658
 fft complex 1M points	1.9401
 fft inverse STFT 8x30 s	40.2304
 einsum bij,bjk->bik	1.8001
@@ -325,13 +325,13 @@ recurrent RNN 2x512 bidirectional	77.9279
 recurrent LSTM 1x128 batch 1	0.4873
 linalg cholesky 1024	6.9922
 linalg solve 1024	9.7914
-linalg lu 1024	16.5639
-linalg qr 1024	46.9904
-linalg svd 512	236.9188
-linalg cholesky 256 of 32	0.3536
-linalg solve 256 of 32	0.6651
-linalg det 256 of 32	0.5129
-linalg qr 256 of 32	0.8925
+linalg lu 1024	16.4885
+linalg qr 1024	44.9889
+linalg svd 512	234.4033
+linalg cholesky 256 of 32	0.3136
+linalg solve 256 of 32	0.6251
+linalg det 256 of 32	0.4525
+linalg qr 256 of 32	0.8144
 linalg svd 256 of 32	6.9590
 linalg trace	0.0507
 linalg cross 4M	82.9751
@@ -367,47 +367,47 @@ optim LAMB 16.8M	41.6986
 optim Adan 16.8M	54.5020
 optim Lion 16.8M	38.4515
 optim SGD momentum 100 of 256x256	3.1432
-optim Adam 100 of 256x256	8.3968
-optim AdamW 100 of 256x256	8.7280
+optim Adam 100 of 256x256	8.1719
+optim AdamW 100 of 256x256	8.7012
 optim AdaGrad 100 of 256x256	4.8895
-optim RMSprop 100 of 256x256	5.7528
-optim Adafactor 100 of 256x256	17.3062
-optim Muon 100 of 256x256	98.6151
+optim RMSprop 100 of 256x256	5.6997
+optim Adafactor 100 of 256x256	16.2530
+optim Muon 100 of 256x256	93.1335
 optim LAMB 100 of 256x256	19.3460
 optim Adan 100 of 256x256	17.3916
-optim Lion 100 of 256x256	10.1806
+optim Lion 100 of 256x256	10.0776
 small 100 add 128x10	0.2137
 small 100 mul scalar 128x10	0.2108
 small 100 tanh 128x10	0.2185
-small 100 gelu 128x10	0.8365
-small 100 where 128x10	1.9983
+small 100 gelu 128x10	0.8299
+small 100 where 128x10	1.8695
 small 100 softmax 128x10	0.3816
-small 100 log_softmax 128x10	0.4260
-small 100 layer_norm 128x10	0.5130
+small 100 log_softmax 128x10	0.4123
+small 100 layer_norm 128x10	0.5116
 small 100 sum and add 128x10	0.4792
 small 100 sum all and add 128x10	1.0866
 small 100 max and add 128x10	0.4915
 small 100 matmul 128x10	0.4547
 small 100 index select 128x10	0.6148
 small 100 concat and narrow 128x10	0.5679
-small grad cross_entropy 128x10	0.0548
+small grad cross_entropy 128x10	0.0517
 small grad linear and gelu 128x10	0.0662
 small 100 Adam steps 128x10	2.4899
-small 100 add 64x256	0.2614
-small 100 mul scalar 64x256	0.2539
-small 100 tanh 64x256	0.2549
+small 100 add 64x256	0.2583
+small 100 mul scalar 64x256	0.2530
+small 100 tanh 64x256	0.2508
 small 100 gelu 64x256	1.0370
-small 100 where 64x256	2.2812
-small 100 softmax 64x256	0.2853
+small 100 where 64x256	2.2691
+small 100 softmax 64x256	0.2851
 small 100 log_softmax 64x256	0.6240
-small 100 layer_norm 64x256	0.5115
+small 100 layer_norm 64x256	0.5102
 small 100 sum and add 64x256	1.1499
 small 100 sum all and add 64x256	1.6687
-small 100 max and add 64x256	1.2388
-small 100 matmul 64x256	1.8665
-small 100 index select 64x256	0.7806
-small 100 concat and narrow 64x256	0.7081
-small grad cross_entropy 64x256	0.0854
+small 100 max and add 64x256	1.2280
+small 100 matmul 64x256	1.7371
+small 100 index select 64x256	0.6837
+small 100 concat and narrow 64x256	0.7036
+small grad cross_entropy 64x256	0.0752
 small grad linear and gelu 64x256	0.1017
 small 100 Adam steps 64x256	2.8215
 grad loss mse	4.7795
@@ -429,7 +429,7 @@ grad loss margin_ranking	0.0530
 grad loss multi_margin	12.5798
 grad loss triplet_margin	22.8341
 grad loss cosine_embedding	7.6327
-grad loss CTC 16x500, 50 labels	3.8777
+grad loss CTC 16x500, 50 labels	3.4947
 grad batch_norm	5.4934
 grad avg_pool 2x2	1.4168
 grad grid_sample	4.1992

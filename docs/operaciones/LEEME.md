@@ -16,8 +16,8 @@ Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_t
 
 ```
 unset VK_ICD_FILENAMES
-FORJA_FUSION=off python scripts/bench_quiet.py target/release/examples/ops cuda:0 elem act
-python scripts/bench_quiet.py python scripts/bench_every_op.py cuda --tf32 matmul
+FORJA_FUSION=off python scripts/bench_quiet.py --final target/release/examples/ops cuda:0 elem act
+python scripts/bench_quiet.py --final python scripts/bench_every_op.py cuda --tf32 matmul
 python scripts/ops_table.py --check CUDA matmul       # lo que va por detrás
 python scripts/ops_regress.py forja-cuda cuda:0 elem   # falla si algo empeora más de un 10 %
 ```

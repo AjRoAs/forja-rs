@@ -219,42 +219,42 @@ optim AdamW 100 of 256x256	0.8474
 optim AdaGrad 100 of 256x256	0.2234
 optim RMSprop 100 of 256x256	0.2571
 optim Adafactor 100 of 256x256	4.6859
-optim Muon 100 of 256x256	17.2823
+optim Muon 100 of 256x256	17.2256
 optim LAMB 100 of 256x256	6.4717
 optim Adan 100 of 256x256	2.1039
 optim Lion 100 of 256x256	2.1609
-small 100 add 128x10	0.0822
+small 100 add 128x10	0.0813
 small 100 mul scalar 128x10	0.0551
 small 100 tanh 128x10	0.0542
-small 100 gelu 128x10	0.2781
-small 100 where 128x10	1.4063
-small 100 softmax 128x10	0.2228
-small 100 log_softmax 128x10	0.2209
-small 100 layer_norm 128x10	0.2354
-small 100 sum and add 128x10	0.3363
+small 100 gelu 128x10	0.2744
+small 100 where 128x10	1.3397
+small 100 softmax 128x10	0.1992
+small 100 log_softmax 128x10	0.1979
+small 100 layer_norm 128x10	0.2343
+small 100 sum and add 128x10	0.3299
 small 100 sum all and add 128x10	0.4941
-small 100 max and add 128x10	0.3724
-small 100 matmul 128x10	0.3019
-small 100 index select 128x10	0.6367
+small 100 max and add 128x10	0.3581
+small 100 matmul 128x10	0.2997
+small 100 index select 128x10	0.6179
 small 100 concat and narrow 128x10	0.5911
-small grad cross_entropy 128x10	0.0386
+small grad cross_entropy 128x10	0.0266
 small grad linear and gelu 128x10	0.0294
 small 100 Adam steps 128x10	0.9628
-small 100 add 64x256	0.0828
-small 100 mul scalar 64x256	0.0560
-small 100 tanh 64x256	0.0547
-small 100 gelu 64x256	0.2794
-small 100 where 64x256	1.4553
-small 100 softmax 64x256	0.2277
-small 100 log_softmax 64x256	0.2038
-small 100 layer_norm 64x256	0.2074
-small 100 sum and add 64x256	0.8456
-small 100 sum all and add 64x256	0.9829
-small 100 max and add 64x256	0.8517
-small 100 matmul 64x256	0.8252
-small 100 index select 64x256	0.6054
-small 100 concat and narrow 64x256	0.5980
-small grad cross_entropy 64x256	0.0305
+small 100 add 64x256	0.0800
+small 100 mul scalar 64x256	0.0554
+small 100 tanh 64x256	0.0529
+small 100 gelu 64x256	0.2619
+small 100 where 64x256	1.3474
+small 100 softmax 64x256	0.1966
+small 100 log_softmax 64x256	0.1947
+small 100 layer_norm 64x256	0.2059
+small 100 sum and add 64x256	0.8426
+small 100 sum all and add 64x256	0.9808
+small 100 max and add 64x256	0.8462
+small 100 matmul 64x256	0.8167
+small 100 index select 64x256	0.5919
+small 100 concat and narrow 64x256	0.5866
+small grad cross_entropy 64x256	0.0304
 small grad linear and gelu 64x256	0.0296
 small 100 Adam steps 64x256	0.8690
 move narrow	0.2807

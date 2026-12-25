@@ -6,7 +6,7 @@ Usage:
 Options: --bin PATH (default target/release/examples/ops), --limit PERCENT (default 10), --save (writes the new times).
 
 Rows that look slower are measured again, up to twice, and their best time counts: one run on a shared machine proves
-nothing. A row that is missing from the new times, or that failed, counts as worse; one that was never saved does not.
+nothing. A run lasts a minute at most, so filter by family. A row that is missing from the new times, or that failed, counts as worse; one that was never saved does not.
 """
 import argparse
 import os
@@ -40,7 +40,7 @@ def worse(saved, new, limit):
 
 
 def measure(args, filters):
-    quiet = [sys.executable, str(ROOT / "scripts/bench_quiet.py")]
+    quiet = [sys.executable, str(ROOT / "scripts/bench_quiet.py"), "--final", "--all"]
     env = {k: v for k, v in os.environ.items() if k != "VK_ICD_FILENAMES"} | {"FORJA_FUSION": os.environ.get("FORJA_FUSION", "off")}
     run = subprocess.run([*quiet, args.bin, args.device, *filters], env=env, stdout=subprocess.PIPE, text=True)
     if run.returncode:
