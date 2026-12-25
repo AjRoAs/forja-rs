@@ -1,6 +1,9 @@
 """Runs a timing program alone: one at a time on this machine, with the heavy programs of other cards paused.
 
-Usage: python scripts/bench_quiet.py [--limit SECONDS] [--all] COMMAND...   (output goes through; default and longest limit 60)
+Without `--final` a run is only a hint: it waits for its own processor (RTX, Radeon or CPU) and pauses nobody. The times
+of the tables, and what `--all` and the rest say below, need `--final`.
+
+Usage: python scripts/bench_quiet.py [--final] [--limit SECONDS] [--all] COMMAND...   (output goes through; default and longest limit 60)
 Compilers go on during a run on a GPU; `--all`, or `cpu` among the arguments, pauses them too, and
 then the machine is left to them for as long as the run took. Keep each run short: everybody else waits. A helper process resumes the others even if this one is killed.
 """
@@ -102,15 +105,38 @@ def watch(root, everything):
                 pass
 
 
+def line(args):
+    """The processor a command measures, from its arguments; the RTX when they do not say."""
+    if "cpu" in args:
+        return "cpu"
+    return "radeon" if any(a in ("gpu:1", "hip:0", "hip") or "vrocm" in a for a in args) else "rtx"
+
+
+def hint(args, limit):
+    with open(f"{LOCK}-{line(args)}", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        print("bench_quiet: a hint, other programs are running (--final for the tables)", file=sys.stderr)
+        try:
+            return subprocess.run(args, timeout=limit).returncode
+        except subprocess.TimeoutExpired:
+            print(f"bench_quiet: stopped after {limit:.0f} s", file=sys.stderr)
+            return 124
+
+
 def main():
-    args, limit, everything = sys.argv[1:], LONGEST, False
+    args, limit, everything, final = sys.argv[1:], LONGEST, False, False
     if args[:1] == ["--watch"]:
         return watch(int(args[1]), args[2] == "all")
-    while args and args[0] in ("--limit", "--all"):
-        if args.pop(0) == "--all":
+    while args and args[0] in ("--limit", "--all", "--final"):
+        option = args.pop(0)
+        if option == "--all":
             everything = True
+        elif option == "--final":
+            final = True
         else:
             limit = min(float(args.pop(0)), LONGEST)
+    if not final:
+        return hint(args, limit)
     everything = everything or "cpu" in args
     with open(LOCK, "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
