@@ -104,5 +104,5 @@ pub(super) fn source(p: &Program) -> String {
         let given = Elements { reads: names.clone(), functions: functions + &element };
         return aggregate::source(f.op, &passes(f, GROUP.isqrt())[0], Some(&given));
     }
-    s + &functions + &elementwise("u32", &reads, &p.body(&Wgsl(2)))
+    s + &functions + &elementwise_in(WIDE_GROUP, "u32", &reads, &p.body(&Wgsl(2)))
 }

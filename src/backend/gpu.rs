@@ -2977,8 +2977,8 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
             let first: (&str, &dyn Fn() -> String) = (key, &|| fused::source(program));
             return Some(vec![self.aggregate_from(Some(first), inputs, s, &program.params())?]);
         }
-        let size = grid(program.len);
-        let mut params = vec![size[0] * GROUP as u32, program.len as u32];
+        let size = grid_in(WIDE_GROUP, program.len);
+        let mut params = vec![size[0] * WIDE_GROUP as u32, program.len as u32];
         params.extend(program.params());
         let outputs: Vec<GpuBuf> = program.outputs.iter().map(|_| self.alloc(program.len)).collect();
         let made: Vec<&wgpu::Buffer> = outputs.iter().flat_map(|o| &o.buf).collect();
@@ -2995,7 +2995,8 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
         if self.software && random {
             return None;
         }
-        let group = if random { WIDE_GROUP } else { GROUP };
+        // Those that move elements do little else than read and write, too.
+        let group = if random || k.name.starts_with("move_") { WIDE_GROUP } else { GROUP };
         assert_eq!(w.inputs.len(), inputs.len(), "kernel {} takes {} inputs", k.name, w.inputs.len());
         // Normal numbers come in pairs, and each invocation writes both.
         let pairs = super::random::Draw::of(k) == Some(super::random::Draw::Normal);
