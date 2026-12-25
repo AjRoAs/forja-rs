@@ -4,24 +4,24 @@ use super::*;
 use crate::backend::planar::Planar;
 
 // Positions in [`KERNELS`], in the order of `layers.c`.
-const NORM_STATS: usize = 53;
-const NORM_APPLY: usize = 54;
-const NORM_SHORT: usize = 55;
-const PAD_2D: usize = 56;
-const FLIP_RUNS: usize = 57;
-const DEPTHWISE: usize = 58;
-const DEPTHWISE_INPUT: usize = 59;
-const DEPTHWISE_WEIGHT: usize = 60;
-const MAX_POOL: usize = 61;
-const POOL_SHARE: usize = 62;
-const POOL_SPREAD: usize = 63;
-const LSTM_CELL: usize = 64;
-const LSTM_WEIGHTS: usize = 65;
-const LSTM_STEP: usize = 66;
-const LSTM: usize = 67;
-const SORT_BLOCKS: usize = 68;
-const MERGE_BLOCKS: usize = 69;
-const GATED_DELTA: usize = 74;
+const NORM_STATS: usize = position("norm_stats");
+const NORM_APPLY: usize = position("norm_apply");
+const NORM_SHORT: usize = position("norm_short");
+const PAD_2D: usize = position("pad2d");
+const FLIP_RUNS: usize = position("flip_runs");
+const DEPTHWISE: usize = position("depthwise");
+const DEPTHWISE_INPUT: usize = position("depthwise_input");
+const DEPTHWISE_WEIGHT: usize = position("depthwise_weight");
+const MAX_POOL: usize = position("max_pool");
+const POOL_SHARE: usize = position("pool_share");
+const POOL_SPREAD: usize = position("pool_spread");
+const LSTM_CELL: usize = position("lstm_cell");
+const LSTM_WEIGHTS: usize = position("lstm_weights");
+const LSTM_STEP: usize = position("lstm_step");
+const LSTM: usize = position("lstm");
+const SORT_BLOCKS: usize = position("sort_blocks");
+const MERGE_BLOCKS: usize = position("merge_blocks");
+const GATED_DELTA: usize = position("gated_delta");
 
 /// Longest run of a row that one group normalizes.
 const NORM_CHUNK: usize = 8192;

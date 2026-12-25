@@ -951,6 +951,14 @@ impl Rtc {
     }
 }
 
+/// PTX of a whole program for the oldest cards.
+#[cfg(test)]
+pub(super) fn ptx(source: &str) -> Result<String> {
+    let ptx = nvrtc()?.compile_source(source, &["--gpu-architecture=compute_50"])?;
+    let text = String::from_utf8(ptx).map_err(|e| Error::Device(e.to_string()))?;
+    Ok(text.trim_end_matches('\0').into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1172,7 +1180,10 @@ mod tests {
         // Without the macro that makes some of them.
         let count = |start: &str| convolutions.matches(start).count();
         let own = count("\nKERNEL ") - count("\nKERNEL BOUNDS name(") + count("\nDENSE(");
-        for (source, kernels) in [(SOURCE, KERNELS.len()), (&blocks, 8), (&fft, 11), (&convolutions, own), (&movement, 24)] {
+        let packed: Vec<String> = packed::all().map(|(_, source)| source).collect();
+        let one = packed.iter().map(|source| (&source[..], 1));
+        let shared = [(SOURCE, KERNELS.len()), (&blocks, 8), (&fft, 11), (&convolutions, own), (&movement, 24)];
+        for (source, kernels) in shared.into_iter().chain(one) {
             let code = rtc.compile_source(source, &[HIP_BOUND]).unwrap();
             let key = b".private_segment_fixed_size";
             let sizes: Vec<u8> = (0..code.len().saturating_sub(key.len()))

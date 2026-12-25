@@ -12,6 +12,7 @@ mod fused;
 mod half;
 mod layers;
 mod opencl;
+mod packed;
 mod pool;
 mod timing;
 
@@ -31,7 +32,7 @@ use std::sync::Mutex;
 
 const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"), include_str!("layers.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 78] = [
+const KERNELS: [&str; 54] = [
     "unary",
     "binary",
     "reduce",
@@ -51,30 +52,6 @@ const KERNELS: [&str; 78] = [
     "reduce_int",
     "unpack",
     "convert",
-    "packed_f16",
-    "packed_bf16",
-    "packed_q8_0",
-    "packed_q4_0",
-    "packed_q4_1",
-    "packed_q5_0",
-    "packed_q5_1",
-    "packed_q4_k",
-    "packed_q5_k",
-    "packed_q6_k",
-    "packed_q2_k",
-    "packed_q3_k",
-    "packed_iq4_nl",
-    "packed_iq4_xs",
-    "packed_mxfp4",
-    "packed_tq1_0",
-    "packed_tq2_0",
-    "packed_iq1_s",
-    "packed_iq1_m",
-    "packed_iq2_xxs",
-    "packed_iq2_xs",
-    "packed_iq2_s",
-    "packed_iq3_xxs",
-    "packed_iq3_s",
     "rms_norm",
     "rope",
     "swiglu",
@@ -111,43 +88,55 @@ const KERNELS: [&str; 78] = [
     "attend_rows_f16",
     "write_rows",
 ];
-const UNARY: usize = 0;
-const BINARY: usize = 1;
-const REDUCE: usize = 2;
-const GATHER: usize = 3;
-const SCATTER: usize = 4;
-const CLEAR: usize = 5;
-const SELECT: usize = 6;
-const REDUCE_GROUPS: usize = 7;
-const FOLD: usize = 8;
+/// The number of a kernel. One that is not in the list does not compile.
+const fn position(name: &str) -> usize {
+    let (name, mut i) = (name.as_bytes(), 0);
+    loop {
+        let (other, mut same) = (KERNELS[i].as_bytes(), 0);
+        while same < name.len() && same < other.len() && name[same] == other[same] {
+            same += 1;
+        }
+        if same == name.len() && same == other.len() {
+            return i;
+        }
+        i += 1;
+    }
+}
+const UNARY: usize = position("unary");
+const BINARY: usize = position("binary");
+const REDUCE: usize = position("reduce");
+const GATHER: usize = position("gather");
+const SCATTER: usize = position("scatter");
+const CLEAR: usize = position("clear");
+const SELECT: usize = position("select_rows");
+const REDUCE_GROUPS: usize = position("reduce_groups");
+const FOLD: usize = position("fold");
 /// The first of the four tile sizes of the product: 4 or 8 values per work item down, then across.
-const MATMUL: usize = 9;
-const SOFTMAX_ROWS: usize = 13;
-const SOFTMAX_COLS: usize = 14;
-const BINARY_INT: usize = 15;
-const REDUCE_INT: usize = 16;
-const UNPACK: usize = 17;
-const CONVERT: usize = 18;
-/// The first of the products with packed weights, in the order of [`packed_code`] without bytes.
-const PACKED: usize = 19;
-const RMS_NORM: usize = 43;
-const ROPE: usize = 44;
-const SWIGLU: usize = 45;
+const MATMUL: usize = position("matmul44");
+const SOFTMAX_ROWS: usize = position("softmax_rows");
+const SOFTMAX_COLS: usize = position("softmax_cols");
+const BINARY_INT: usize = position("binary_int");
+const REDUCE_INT: usize = position("reduce_int");
+const UNPACK: usize = position("unpack");
+const CONVERT: usize = position("convert");
+const RMS_NORM: usize = position("rms_norm");
+const ROPE: usize = position("rope");
+const SWIGLU: usize = position("swiglu");
 /// Attention for few queries, with keys and values in `F32`; the next one has them in `F16`.
-const ATTEND: usize = 46;
-const SOFTMAX_SCORES: usize = 48;
+const ATTEND: usize = position("attend_f32");
+const SOFTMAX_SCORES: usize = position("softmax_scores");
 /// The same for queries with rows of their own, also in the two types.
-const ATTEND_ROWS: usize = 75;
-const WRITE_ROWS: usize = 77;
+const ATTEND_ROWS: usize = position("attend_rows_f32");
+const WRITE_ROWS: usize = position("write_rows");
 /// Queries per head from which attention goes through matrix products.
 const MANY_QUERIES: usize = 8;
-const GROUP_ROWS: usize = 49;
-const IOTA: usize = 50;
-const LAST_WRITER: usize = 51;
-const MERGE: usize = 52;
+const GROUP_ROWS: usize = position("group_rows");
+const IOTA: usize = position("iota");
+const LAST_WRITER: usize = position("last_writer");
+const MERGE: usize = position("merge");
 /// Lines up to this long are sorted with a work item per element, instead of a group per block.
 const SHORT_LINE: usize = 256;
-const ARG_EXTREME: usize = 73;
+const ARG_EXTREME: usize = position("arg_extreme");
 /// Rows up to this long are normalized by one work item each.
 const SHORT_ROW: usize = 32;
 /// Groups a product should have at least; fewer leave much of a large GPU idle.
@@ -337,6 +326,12 @@ pub trait Driver: Send + Sync {
     }
     fn solver(&self) -> Option<&solver::Solver> {
         None
+    }
+    /// Up to how many rows of activations a product reads its weights as they are stored, as
+    /// `widen_packed` takes them. Measured with matrices of 896x128 to 9728x2560 and with prompts of
+    /// Qwen2.5-0.5B: `Q8_0` still gains at 192 rows, and `Q4_K` loses from about 128.
+    fn packed_rows(&self) -> [usize; 2] {
+        if self.slow_memory() { [32, 32] } else { [128, 48] }
     }
 }
 
@@ -598,12 +593,17 @@ impl Native {
 
     /// The number to launch a kernel from outside `kernels.c` by, loaded the first time.
     fn kernel(&self, k: &Kernel) -> Option<usize> {
+        self.kernel_named(&k.name, |_| k.clone())
+    }
+
+    /// The same for a kernel that `make` writes if it is not loaded.
+    fn kernel_named(&self, name: &str, make: impl FnOnce(&str) -> Kernel) -> Option<usize> {
         let mut loaded = lock(&self.0.custom);
-        if let Some(&i) = loaded.get(&k.name) {
+        if let Some(&i) = loaded.get(name) {
             return i;
         }
-        let i = self.check(&format!("kernel {}", k.name), self.0.driver.load(k));
-        loaded.insert(k.name.clone(), i);
+        let i = self.check(&format!("kernel {name}"), self.0.driver.load(&make(name)));
+        loaded.insert(name.into(), i);
         i
     }
 
@@ -867,18 +867,10 @@ impl Backend for Native {
     }
 
     fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {
-        let rows = if self.0.driver.slow_memory() { [32, 32] } else { [8, 16] };
-        if widen_packed(ty, m, n * k, rows) {
+        if widen_packed(ty, m, n * k, self.0.driver.packed_rows()) {
             return None;
         }
-        let code = packed_code(ty);
-        let kernel = PACKED + if code > 2 { code - 1 } else { code };
-        let out = self.alloc(m * n);
-        let along_m = m.div_ceil(4);
-        let groups = along_m * n.div_ceil(self.0.driver.group() / 32);
-        let p = params([m, k, n, along_m]);
-        self.launch(kernel, &[out.mem, raw(a), raw(w)], p, groups);
-        Some(Arc::new(out))
+        self.packed_product(a, w, ty, [m, k, n])
     }
 
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {

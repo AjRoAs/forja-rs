@@ -345,6 +345,10 @@ impl Driver for OpenCl {
     fn slow_memory(&self) -> bool {
         self.unified
     }
+    // Its products pass sums through the memory of the group, which CUDA and HIP do in registers.
+    fn packed_rows(&self) -> [usize; 2] {
+        [32, 32]
+    }
     fn memory(&self) -> Option<(u64, Option<u64>)> {
         let ask = |what: c_uint, out: &mut [u64]| {
             // SAFETY: a live device and a buffer of the stated size.

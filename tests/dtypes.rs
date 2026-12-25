@@ -294,7 +294,8 @@ fn products_with_packed_weights_agree_with_wide_ones() {
         };
         let w = pack(&Tensor::randn(&[131, k], &mut rng, &cpu), dtype);
         let wide = w.to_dtype(DType::F32);
-        for m in [1, 2, 6, 40, 150] {
+        // GPUs take 1, 4, 8 or 16 rows at a time, and open the weights for many.
+        for m in [1, 2, 6, 13, 19, 40, 150] {
             let x = Tensor::randn(&[m, k], &mut rng, &cpu);
             let want = x.matmul_t(&wide).to_vec();
             for dev in devices() {

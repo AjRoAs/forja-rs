@@ -1010,7 +1010,7 @@ pub(crate) fn split_inner(d: &MatMul) -> (usize, usize) {
 }
 
 /// Whether a GPU should widen `weights` packed values and use its plain product for `m` rows of
-/// activations: the kernels for packed ones unpack them again every 4 rows. `rows` tells up to how
+/// activations: the kernels for packed ones unpack them again every 4 rows, or 16. `rows` tells up to how
 /// many of them those are faster on this backend, for quantized types and for the others. Never
 /// when the copy would take more than 256 MiB, since the type was chosen to save memory.
 ///
