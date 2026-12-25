@@ -4,6 +4,8 @@
 //! launches. Drivers run commands in submission order, so released buffers can be reused at once.
 
 mod attention;
+mod aggregate;
+mod norms;
 mod ccl;
 mod conv;
 mod cublas;
@@ -113,7 +115,6 @@ const fn position(name: &str) -> usize {
 }
 const UNARY: usize = position("unary");
 const BINARY: usize = position("binary");
-const REDUCE: usize = position("reduce");
 const GATHER: usize = position("gather");
 const SCATTER: usize = position("scatter");
 const CLEAR: usize = position("clear");
@@ -125,7 +126,6 @@ const MATMUL: usize = position("matmul44");
 const SOFTMAX_ROWS: usize = position("softmax_rows");
 const SOFTMAX_COLS: usize = position("softmax_cols");
 const BINARY_INT: usize = position("binary_int");
-const REDUCE_INT: usize = position("reduce_int");
 const UNPACK: usize = position("unpack");
 const CONVERT: usize = position("convert");
 const RMS_NORM: usize = position("rms_norm");
@@ -893,28 +893,9 @@ impl Backend for Native {
     }
 
     fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
-        if n == 0 {
-            return self.upload(vec![0; outer * inner]);
-        }
-        let kernel = if ty == DType::I32 { REDUCE_INT } else { REDUCE };
-        let (mut cur, mut n) = (a.clone(), n);
-        loop {
-            let parts = n.div_ceil(REDUCE_FAN);
-            let len = outer * parts * inner;
-            let p = params([
-                len,
-                op as usize,
-                n,
-                inner,
-                parts,
-                REDUCE_FAN,
-            ]);
-            cur = self.run(kernel, &[raw(&cur)], p, len);
-            n = parts;
-            if n == 1 {
-                return cur;
-            }
-        }
+        let done = self.aggregate_lines(a, &Aggregate::of(ty, op, [outer, n, inner]));
+        // Lines without elements.
+        done.unwrap_or_else(|| self.upload(vec![0; outer * inner]))
     }
 
     fn arg_extreme(&self, ty: DType, a: &Buf, outer: usize, n: usize, inner: usize, min: bool) -> Option<Buf> {
@@ -932,6 +913,10 @@ impl Backend for Native {
                 return found;
             }
         }
+    }
+
+    fn aggregate(&self, a: &Buf, s: &Aggregate) -> Option<Buf> {
+        self.aggregate_lines(a, s)
     }
 
     fn gather(&self, a: &Buf, v: &View) -> Buf {
@@ -1092,6 +1077,9 @@ impl Backend for Native {
 
     fn fused(&self, key: &str, program: &fusion::Program, inputs: &[&Buf]) -> Option<Vec<Buf>> {
         let index = lock(&self.0.custom).get(key).copied()??;
+        if let Some(s) = &program.fold {
+            return Some(vec![self.aggregate_from(Some(index), inputs, s, &program.params())?]);
+        }
         let mut p = params([program.len]);
         let values = program.params();
         p[1..=values.len()].copy_from_slice(&values);
@@ -1292,6 +1280,9 @@ impl Backend for Native {
     }
     fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
         Some(self.depthwise_pass(a, b, f, pass))
+    }
+    fn norm_rows(&self, a: &Buf, s: &RowNorm) -> Option<Buf> {
+        self.narrow_norm(a, s)
     }
     fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
         Some(self.normalize_rows(a, rows, n, eps, None))

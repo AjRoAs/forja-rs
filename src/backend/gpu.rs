@@ -24,6 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+mod aggregate;
 mod conv;
 mod layers;
 mod recurrent;
@@ -37,6 +38,7 @@ mod packed;
 mod order;
 mod factor;
 mod packed_units;
+mod norms;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
@@ -2298,48 +2300,9 @@ impl Backend for Gpu {
     }
 
     fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
-        let functions = if ty == DType::F32 && matches!(op, Reduce::Max | Reduce::Min) { NAN_FN } else { "" };
-        let ty = wgsl(ty);
-        let (name, init, step) = match op {
-            Reduce::Max if ty == "f32" => ("rmax_f32".into(), "a[base]".into(), "acc = mx(acc, v);"),
-            Reduce::Min if ty == "f32" => ("rmin_f32".into(), "a[base]".into(), "acc = mn(acc, v);"),
-            Reduce::Sum => (format!("rsum_{ty}"), format!("{ty}(0)"), "acc += v;"),
-            Reduce::Max => (format!("rmax_{ty}"), "a[base]".into(), "acc = max(acc, v);"),
-            Reduce::Min => (format!("rmin_{ty}"), "a[base]".into(), "acc = min(acc, v);"),
-            Reduce::Prod => (format!("rprod_{ty}"), format!("{ty}(1)"), "acc *= v;"),
-        };
-        let (mut cur, mut n) = (a.clone(), n);
-        loop {
-            let parts = n.div_ceil(REDUCE_FAN);
-            let len = outer * parts * inner;
-            let size = grid(len);
-            let source = || {
-                elementwise(
-                    ty,
-                    &[("a", ty)],
-                    &format!(
-                        "let n = p[2]; let inner = p[3]; let parts = p[4];\n\
-                         let col = i % inner; let part = (i / inner) % parts; let row = i / inner / parts;\n\
-                         let first = part * {REDUCE_FAN}u; let last = min(first + {REDUCE_FAN}u, n);\n\
-                         let base = (row * n + first) * inner + col;\nvar acc = {init};\n\
-                         for (var j = first; j < last; j++) {{ let v = a[(row * n + j) * inner + col]; {step} }}\n\
-                         o[i] = acc;"
-                    ),
-                ) + functions
-            };
-            let params = vec![
-                size[0] * GROUP as u32,
-                len as u32,
-                n as u32,
-                inner as u32,
-                parts as u32,
-            ];
-            cur = self.run(&name, source, &[raw(&cur)], params, len, size);
-            n = parts;
-            if n <= 1 {
-                return cur;
-            }
-        }
+        let done = self.aggregate_lines(a, &Aggregate::of(ty, op, [outer, n, inner]));
+        // Lines without elements.
+        done.unwrap_or_else(|| self.upload(vec![0; outer * inner]))
     }
 
     /// As [`Gpu::reduce`], but each invocation keeps the position of the best of its part. The
@@ -2396,6 +2359,10 @@ impl Backend for Gpu {
                 return found;
             }
         }
+    }
+
+    fn aggregate(&self, a: &Buf, s: &Aggregate) -> Option<Buf> {
+        self.aggregate_lines(a, s)
     }
 
     fn gather(&self, a: &Buf, v: &View) -> Buf {
@@ -2711,6 +2678,22 @@ fn key(line: u32, at: u32) -> i32 { return keys[line + item(line, at)]; }
         if outer * n * inner == 0 {
             return None;
         }
+        let row = RowNorm {
+            kind: NormKind::Softmax,
+            ty: DType::F32,
+            rows: outer,
+            n,
+            eps: 0.0,
+            scale: None,
+            shift: None,
+            weights: DType::F32,
+        };
+        if inner == 1
+            && !log
+            && let Some(y) = self.norm_teams(a, &row)
+        {
+            return Some(y);
+        }
         if inner != 1 {
             return self.softmax_columns(a, [outer, n, inner], log);
         }
@@ -2982,6 +2965,9 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
         Some(self.depthwise_pass(a, b, f, pass))
     }
+    fn norm_rows(&self, a: &Buf, s: &RowNorm) -> Option<Buf> {
+        self.norm_teams(a, s)
+    }
     fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
         Some(self.normalize_rows(a, rows, n, eps, None))
     }
@@ -3050,6 +3036,10 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     }
 
     fn fused(&self, key: &str, program: &fusion::Program, inputs: &[&Buf]) -> Option<Vec<Buf>> {
+        if let Some(s) = &program.fold {
+            let first: (&str, &dyn Fn() -> String) = (key, &|| fused::source(program));
+            return Some(vec![self.aggregate_from(Some(first), inputs, s, &program.params())?]);
+        }
         let size = grid(program.len);
         let mut params = vec![size[0] * GROUP as u32, program.len as u32];
         params.extend(program.params());

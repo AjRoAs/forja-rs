@@ -268,7 +268,8 @@ impl Tensor {
             return self.max_axis(axis);
         }
         if !self.is_wide() {
-            return self.as_words(|x| x.extreme_axis(axis, op));
+            let fast = self.narrow_extreme(Statistic::Min, self.axis(axis));
+            return fast.unwrap_or_else(|| self.as_words(|x| x.extreme_axis(axis, op)));
         }
         let d = self.axis(axis);
         let (outer, n, inner) = self.split_at_axis(d);
@@ -307,9 +308,16 @@ impl Tensor {
     }
     /// Sum over several axes, each kept with size 1.
     pub fn sum_axes(&self, axes: &[isize]) -> Tensor {
+        // Neighbouring axes are one line, added up in one pass and rounded once.
+        if let Some((x, d)) = self.joined_axes(axes) {
+            return x.sum_axis(d as isize).reshape(&self.reduced(axes));
+        }
         axes.iter().fold(self.clone(), |t, &a| t.sum_axis(a))
     }
     pub fn mean_axes(&self, axes: &[isize]) -> Tensor {
+        if let Some((x, d)) = self.joined_axes(axes) {
+            return x.mean_axis(d as isize).reshape(&self.reduced(axes));
+        }
         self.as_float(|x| {
             let count: usize = axes.iter().map(|&a| x.shape()[x.axis(a)]).product();
             x.sum_axes(axes).mul_f64(1.0 / count as f64)
@@ -317,11 +325,19 @@ impl Tensor {
     }
     /// Biased variance (divided by the count) over several axes, kept with size 1.
     pub fn var_axes(&self, axes: &[isize]) -> Tensor {
+        if let Some((x, d)) = self.joined_axes(axes)
+            && let Some(y) = x.variance(d, x.shape()[d] as f64)
+        {
+            return y.reshape(&self.reduced(axes));
+        }
         self.as_float(|x| (x - &x.mean_axes(axes)).square().mean_axes(axes))
     }
     /// `ln(sum(exp(x)))` over one axis, kept with size 1, without overflowing. The maxima stay out
     /// of the sum, `m + ln_1p(rest + maxima - 1)`, so that a sum of 1 plus tiny terms keeps them.
     pub fn logsumexp_axis(&self, axis: isize) -> Tensor {
+        if let Some(y) = self.log_sum_exp(self.axis(axis)) {
+            return y;
+        }
         self.as_float(|x| {
             let m = x.max_axis(axis);
             // An axis of infinities would give NaN; their shift is 0 instead.
@@ -383,6 +399,10 @@ impl Tensor {
         self.arg_extreme(axis, true)
     }
     fn arg_extreme(&self, axis: isize, min: bool) -> Tensor {
+        let op = if min { Statistic::ArgMin } else { Statistic::ArgMax };
+        if let Some(y) = self.aggregated(op, self.axis(axis), 1.0) {
+            return y;
+        }
         let x = self.detach().to_dtype(self.lane());
         let d = x.axis(axis);
         let (outer, n, inner) = x.split_at_axis(d);

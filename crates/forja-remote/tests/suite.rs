@@ -39,6 +39,7 @@ macro_rules! suite {
     )*};
 }
 suite! {
+    aggregate "../../../tests/aggregate.rs"
     arg_extreme "../../../tests/arg_extreme.rs"
     behavior "../../../tests/behavior.rs"
     blocks "../../../tests/blocks.rs"
@@ -53,6 +54,7 @@ suite! {
     losses "../../../tests/losses.rs"
     movement "../../../tests/movement.rs"
     nms "../../../tests/nms.rs"
+    narrow_norms "../../../tests/narrow_norms.rs"
     nn_layers "../../../tests/nn_layers.rs"
     optim "../../../tests/optim.rs"
     paired "../../../tests/paired.rs"

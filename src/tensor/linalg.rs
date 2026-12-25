@@ -1184,6 +1184,12 @@ impl Tensor {
             };
             return one.sum_axes(axes);
         }
+        if let Some((x, d)) = self.joined_axes(axes)
+            && self.dtype().is_float()
+            && let Some(y) = x.norm_of(p, d)
+        {
+            return y.reshape(&self.reduced(axes));
+        }
         self.as_float(|x| {
             if p == 0.0 {
                 return x.ne(0.0).to_dtype(x.dtype()).sum_axes(axes);

@@ -1014,6 +1014,31 @@ mod tests {
         format!("// made from {:016x}\n", hash(&all))
     }
 
+    /// The same for native/aggregate.c, whose kernels are compiled apart.
+    #[test]
+    #[ignore = "writes assets/cuda/aggregate.ptx; needs NVRTC"]
+    fn build_aggregate_ptx() {
+        build_many("aggregate", super::super::aggregate::tests::sources());
+    }
+    #[test]
+    #[ignore = "writes assets/cuda/norms.ptx; needs NVRTC"]
+    fn build_norms_ptx() {
+        build_many("norms", super::super::norms::tests::sources());
+    }
+    fn build_many(file: &str, sources: Vec<(String, String)>) {
+        let rtc = nvrtc().unwrap();
+        let mut all = super::super::aggregate::tests::heading(&format!("{file}.c"), &sources);
+        for (name, source) in sources {
+            let ptx = rtc.compile_source(&source, &["--gpu-architecture=compute_50"]).unwrap();
+            let text = String::from_utf8(ptx).unwrap();
+            // Without comments and empty lines, which are a tenth of it.
+            let lines = text.trim_end_matches('\0').lines().filter(|l| !l.is_empty() && !l.starts_with("//"));
+            all += &format!("//# {name}\n");
+            lines.for_each(|l| all += &format!("{l}\n"));
+        }
+        std::fs::write(format!("{}/assets/cuda/{file}.ptx", env!("CARGO_MANIFEST_DIR")), all).unwrap();
+    }
+
     /// The same for the kernels of backend/curve.rs, backend/choice.rs and backend/halves.rs.
     #[test]
     #[ignore = "writes assets/cuda/curves.ptx, choices.ptx and halves.ptx; needs NVRTC"]
@@ -1041,6 +1066,21 @@ mod tests {
         for (ptx, (file, _, sources)) in files.iter().zip(parted()) {
             assert!(ptx.starts_with(&parted_mark(sources)), "{file}: run the test build_parted_ptx");
         }
+    }
+
+    #[test]
+    #[ignore = "writes assets/cuda/flags.ptx; needs NVRTC"]
+    fn build_flags_ptx() {
+        let source = custom_source(crate::backend::flags::source());
+        let ptx = nvrtc().unwrap().compile_source(&source, &["--gpu-architecture=compute_50"]).unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/flags.ptx");
+        std::fs::write(path, format!("// flags {:016x}\n{}", hash(&source), text.trim_end_matches('\0'))).unwrap();
+    }
+    #[test]
+    fn flags_ptx_matches_source() {
+        let want = format!("// flags {:016x}\n", hash(&custom_source(crate::backend::flags::source())));
+        assert!(crate::backend::flags::embedded_ptx().starts_with(&want), "run build_flags_ptx");
     }
 
     /// The same for convolutions, pooling and resizing, after a change in conv.c.
@@ -1337,7 +1377,9 @@ mod tests {
         let count = |start: &str| convolutions.matches(start).count();
         let own = count("\nKERNEL ") - count("\nKERNEL BOUNDS name(") + count("\nDENSE(");
         let packed: Vec<String> = packed::all().map(|(_, source)| source).collect();
-        let one = packed.iter().map(|source| (&source[..], 1));
+        let mut alone = super::super::aggregate::tests::sources();
+        alone.extend(super::super::norms::tests::sources());
+        let one = packed.iter().chain(alone.iter().map(|(_, source)| source)).map(|source| (&source[..], 1));
         let sequences = custom_source(&crate::backend::sequences::source());
         let shared = [
             (SOURCE, KERNELS.len()),

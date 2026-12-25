@@ -350,7 +350,7 @@ En CUDA, HIP, OpenCL y wgpu, las operaciones elemento a elemento no se ejecutan 
 
 | Entra en la cadena | Corta la cadena |
 |---|---|
-| aritmética, funciones, comparaciones, máscaras, `f32` ↔ `i32`, broadcasting, copias de vistas y la primera pasada de una reducción | productos, convoluciones, softmax, kernels propios, índices, leer valores, 32 operaciones o quedarse sin buffers |
+| aritmética, funciones, comparaciones, máscaras, `f32` ↔ `i32`, broadcasting, copias de vistas y una reducción al final | productos, convoluciones, softmax, kernels propios, índices, leer valores, 32 operaciones o quedarse sin buffers |
 
 - **Da los mismos bits que sin fusión**, y `tests/fusion.rs` lo comprueba operación a operación y con cadenas al azar. Para eso el kernel impide que el compilador junte un producto y una suma con un solo redondeo. Excepción: `atan2`, `asinh` y `acosh` van sueltos en CUDA, porque NVRTC 12 (el del PTX de forja-rs) y el 13 los calculan distinto.
 - **Un resultado que nadie lee no se calcula.** Si alguien guarda un valor intermedio, lo escribe el mismo kernel.
@@ -372,7 +372,9 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | Método | Qué junta | CPU | CUDA, HIP, OpenCL | WGSL |
 |---|---|---|---|---|
 | `matmul_packed` | desempaquetar los pesos y multiplicar | ✅ | ✅ | ✅ |
-| `softmax` | máximo, exponencial, suma y división | ✅ | ✅ | ✅ último eje, sin logaritmo |
+| `aggregate` | cualquier número por línea: sumas, extremos, producto, normas, varianza, `logsumexp`, posiciones, `any` y `all`, en el tipo guardado | ✅ | ✅ | ✅ |
+| `norm_rows` | `layer_norm`, `rms_norm`, `softmax` y su logaritmo en `f16` y `bf16`, sin pasar por `f32` | ✅ | ✅ | ✅ |
+| `softmax` | máximo, exponencial, suma y división | ✅ | ✅ | ✅ último eje |
 | `concat` | dos rellenos y una suma | ✅ | | ✅ |
 | `conv2d` | ventanas y producto | ✅ | ✅ | ✅ |
 | `matmul_half`, `conv` | productos y convoluciones en `f16`, `bf16` o TF32 ([media precisión](#media-precisión-y-tf32)) | | CUDA con cuBLAS y cuDNN, HIP con rocBLAS | Vulkan con matrices cooperativas |
@@ -380,7 +382,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `convolve` | convolución con grupos, dilatación o pasos distintos, y sus gradientes, hasta 2 ejes | | ✅ | ✅ |
 | `convolution` | cualquier convolución de 1 a 3 ejes con su relleno, y sus dos gradientes; la traspuesta es uno de ellos | | ✅ | |
 | `resample` | ampliar o reducir una imagen por los dos ejes, media por ventanas y sus gradientes | ✅ | ✅ | ✅ |
-| `normalize_scaled` | normalizar, escala y sesgo por canal | | ✅ | ✅ |
+| `normalize_scaled` | normalizar, escala y sesgo por canal | ✅ | ✅ | ✅ |
 | `lstm` | una capa entera, con sus dos direcciones | | ✅ | ✅ |
 | `write` | escribir filas en un buffer que ya existe | ✅ | ✅ | ✅ |
 | `attention` | productos, escala, máscara causal y softmax; GQA, caché con hueco libre, `f32` o `f16` | ✅ | ✅ | ✅ |
@@ -407,6 +409,13 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Lo que decide la velocidad** es cuántas líneas de caché toca cada lectura. Los hilos que corren juntos se reparten el mismo tramo de 32 pesos en vez de leer un tramo cada uno.
   - **Con una sola fila en GPU integradas** se usa el recorrido contrario, un tramo por hilo: en la Radeon 880M genera de un 11 a un 14 % más rápido.
   - **Cuándo se abren los pesos a `f32`:** desde 129 filas de activaciones en CUDA (49 en `f16` y `bf16`) y desde 33 en OpenCL y en GPU integradas. Son límites de compromiso: en CUDA, `Q8_0` aún gana con 192 filas y `Q4_K` ya pierde hacia 128.
+- **Reducciones** (`src/backend/aggregate.rs`, `native/aggregate.c`, `gpu/aggregate.rs`, `cpu_aggregate.rs`): una pasada que lee `f32`, `f16`, `bf16`, `i32` o `Bool` como están guardados. Cada hilo reúne un estado y los estados se juntan en cualquier orden, así que una línea larga se parte y otro lanzamiento junta las partes.
+  - **Los hilos vecinos leen palabras vecinas.** Antes cada uno sumaba 64 elementos seguidos, y los de un grupo leían a la vez de 64 líneas de caché distintas: en la Radeon 880M, unas 25 veces más lento.
+  - **Un kernel por estadística, tipo y sentido**, para no decidir nada dentro del bucle. El precio es compilar más: la primera reducción de cada clase cuesta más que antes, sobre todo en HIP. Después salen de la [caché de disco](#kernels-compilados-en-disco).
+  - **Con fusión, los mismos bits:** la cadena que acaba en una reducción usa ese mismo kernel, que calcula los elementos en vez de leerlos.
+  - **Una estadística nueva** es una variante de `Statistic`, al final, y su `add`, `join` y `finish` en C, WGSL y Rust. Los kernels la conocen por su posición.
+- **`BatchNorm` entrenando** lee los datos una vez para la media y la varianza, y junta después las de cada imagen. Con menos de 16 posiciones por canal usa la composición.
+- **Lógica de `Bool`** (`src/backend/flags.rs`): `&`, `|`, `^` y `!` van por palabras de cuatro elementos; `is_nan`, `is_inf`, `is_finite` e `is_close` miran los bits en una pasada.
 - **`curve` y `pair`:** las fórmulas están una sola vez, en `src/backend/curve.rs`, para CUDA, HIP, OpenCL, WGSL y los kernels fusionados. La CPU tiene las suyas en `cpu_curve.rs`, sin saltos, para que se calculen 16 números a la vez. Una función nueva es una línea en la tabla, una rama en la CPU y un caso en `tests/curves.rs`. Hay que regenerar `curves.ptx`.
   - **Logaritmos en HIP:** los de ROCm calculan con el doble de cifras, y en la Radeon 880M tardaban más que su memoria. `log1p`, `asinh`, `acosh` y `atanh` usan allí las fórmulas de la CPU.
 - **`halves`:** operaciones elemento a elemento sobre `f16` y `bf16` sin convertir antes el tensor: se abre cada valor, se calcula en `f32` y se redondea una vez. Da los mismos bits que convertir, calcular y convertir, que eran tres o cuatro pasadas. Cubre las funciones de un tensor y, entre dos de la misma forma, suma, resta, producto, cociente, máximo y mínimo. Con otras formas, con gradiente o en WebGL se sigue convirtiendo. Cada hilo hace dos elementos: con uno, la RTX 5060 Ti tardaba 0,27 ms en vez de 0,20 en `gelu`. Los kernels están en `src/backend/halves.rs`, y hay que regenerar `halves.ptx`.
@@ -450,7 +459,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **Gradiente de la imagen en una convolución:** es un producto del gradiente de la salida con el núcleo al revés, sin copiar ventanas. Con paso 2 son cuatro, uno por paridad de los píxeles. Con pasos mayores las ventanas se solapan poco: se copian y se suman.
 - **Dónde están:** los núcleos de capas de CUDA, HIP y OpenCL, en `native/layers.c`, que se compila junto a `kernels.c`; quien los lanza, en `native/layers.rs`. Los de WGSL, en `gpu/conv.rs` y `gpu/layers.rs`. La geometría de las convoluciones es común a todos: `planar.rs`.
 - **`gated_delta`** (`Tensor::gated_delta`) es la atención lineal de Gated DeltaNet y Qwen3.5. En GPU, cada hilo recorre toda la secuencia con una columna de la memoria de una cabeza, porque las columnas no dependen unas de otras. En CPU, una tarea por cabeza.
-- **`attention`, `rms_norm`, `rope`, `swiglu`, `gated_delta`, `normalize_scaled`, `lstm_cell` y `lstm` no tienen gradientes:** un tensor que los pide usa siempre la composición.
+- **`attention`, `rms_norm`, `rope`, `swiglu`, `gated_delta`, `normalize_scaled`, `norm_rows`, `lstm_cell` y `lstm` no tienen gradientes:** un tensor que los pide usa siempre la composición.
 - **Hilos en CPU:** los productos con pesos empaquetados y la atención usan un grupo de hilos propio (`src/backend/threads.rs`), uno por núcleo físico, que sigue atento 200 µs después de cada bucle. Despertar a los de Rayon costaba buena parte de cada producto. `RAYON_NUM_THREADS` también lo limita, y dentro de un grupo de Rayon elegido por el programa se usa ese. Cada hilo empieza por su parte de las tareas y después ayuda a los demás por el final de la suya. Así, un producto repetido con los mismos pesos puede encontrarlos aún en la caché de su núcleo. Las operaciones elemento a elemento, las conversiones de tipo y softmax siguen en los hilos de Rayon, pero con ese mismo reparto (`threads::spread`): el hilo `i` empieza siempre por el tramo `i` del tensor. Con el reparto de Rayon, lo que una operación dejaba en la caché de un núcleo lo leía otro en la siguiente, y en un procesador con dos grupos de núcleos que no comparten caché (4 + 6 en este Zen 5) eso es ir a memoria: sumar 4 millones de valores tardaba 1,4 veces más, y softmax, 2.
 
 ### Productos en Vulkan y WebGPU con pesos guardados
@@ -683,6 +692,7 @@ w.save("modelo.gguf")?;
 | `assets/cuda/vector.ptx` | `cargo test --lib build_vector_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/blocks.ptx` | `cargo test --lib build_blocks_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/curves.ptx`, `choices.ptx`, `halves.ptx` | `cargo test --lib build_parted_ptx -- --ignored`, con NVRTC 12 |
+| `assets/cuda/aggregate.ptx`, `norms.ptx`, `flags.ptx` | `cargo test --lib build_aggregate_ptx -- --ignored`, y `build_norms_ptx` y `build_flags_ptx`, con NVRTC 12. `norms.c` usa el principio de `aggregate.c`: al cambiarlo, los dos |
 | `assets/cuda/order.ptx` | `cargo test --lib build_order_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/peaks.ptx` | `cargo test --lib build_peaks_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/fft.ptx` | `cargo test --lib build_fft_ptx -- --ignored`, con NVRTC 12 |
@@ -704,7 +714,7 @@ w.save("modelo.gguf")?;
 | `tests/data/mnist-12/` | Copiado de `mnist-12` del [model zoo de ONNX](https://github.com/onnx/models), con su `test_data_set_0` |
 | `docs/ONNX.md` | `python scripts/onnx_node_tests.py DIR` (con `onnx`, `ml_dtypes` y `pillow`) y `cargo run --release --example onnx_ops -- DIR --report docs/ONNX.md` |
 
-Un test falla si `kernels.c` o `layers.c` cambian y el PTX no. Lo mismo con `backend/blocks.rs` y `blocks.ptx`, y con `backend/random.rs` y `random.ptx`, y con `order.c` y `order.ptx`.
+Un test falla si `kernels.c` o `layers.c` cambian y el PTX no. Lo mismo con `backend/blocks.rs` y `blocks.ptx`, y con `backend/random.rs` y `random.ptx`, con `order.c` y `order.ptx`, y con `aggregate.c`, `norms.c` y `backend/flags.rs` y los suyos.
 
 ## Pesos en bloques de fuera de GGUF
 

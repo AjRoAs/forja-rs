@@ -381,6 +381,18 @@ pub fn layer_norm_scaled(x: &Tensor, eps: f32, scale: &Tensor, shift: Option<&Te
     if let Some(y) = x.normalize_scaled(x.len() / n.max(1), eps, scale, shift, 1) {
         return y;
     }
+    if scale.dtype() == x.dtype()
+        && let Some(y) = x.narrow_norm(crate::backend::NormKind::Layer, eps, Some(&scale.reshape(&[n])), shift)
+    {
+        return y;
+    }
+    let same = scale.dtype() == x.dtype() && shift.is_none_or(|s| s.dtype() == x.dtype());
+    if same && x.dtype().is_float() && x.dtype() != x.float_lane() {
+        // Rounded once, not after each step.
+        let [x32, scale] = [x, scale].map(|t| t.to_dtype(DType::F32));
+        let shift = shift.map(|t| t.to_dtype(DType::F32));
+        return layer_norm_scaled(&x32, eps, &scale, shift.as_ref()).to_dtype(x.dtype());
+    }
     let y = &x.normalize(&[-1], eps) * scale;
     match shift {
         Some(shift) => &y + shift,
@@ -392,6 +404,10 @@ impl Module for LayerNorm {
     fn forward(&self, x: &Tensor) -> Tensor {
         let _layer = crate::profile::layer(self);
         if x.dtype().is_float() && x.dtype() != x.float_lane() {
+            let (w, b) = (self.weight.get(), self.bias.as_ref().map(Param::get));
+            if let Some(y) = x.narrow_norm(crate::backend::NormKind::Layer, self.eps, Some(&w), b.as_ref()) {
+                return y;
+            }
             // The squares of ordinary activations overflow in `F16`.
             return self.forward(&x.to_dtype(DType::F32)).to_dtype(x.dtype());
         }

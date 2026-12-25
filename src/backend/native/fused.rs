@@ -1,10 +1,12 @@
 //! Generated kernels in the C dialect of `kernels.c`.
 
 use super::*;
+use crate::backend::aggregate::PARAMS;
 use crate::backend::fusion::{Language, Program, Step};
 
 /// Inputs are called `a0`, `a1`... and outputs `o0`, `o1`..., all of 32-bit words.
-struct C;
+/// Holds where the parameters of the program start.
+struct C(usize);
 
 fn c(ty: DType) -> &'static str {
     if ty == DType::I32 { "int" } else { "float" }
@@ -17,17 +19,11 @@ impl Language for C {
     fn value(&self, name: &str, ty: DType, value: &str) -> String {
         format!("const {} {name} = {value};\n", c(ty))
     }
-    fn accumulator(&self, ty: DType, start: &str) -> String {
-        format!("{} acc = {start};\n", c(ty))
-    }
     fn masked(&self, x: &str, zero: &str) -> String {
         format!("AS_FLOAT(AS_BITS({x}) ^ {zero})")
     }
-    fn each(&self, from: &str, condition: &str) -> String {
-        format!("for (idx j = {from}; {condition}; j++) {{\n")
-    }
     fn param(&self, k: usize) -> String {
-        format!("PARAM({k})")
+        format!("p.v[{}]", self.0 + k)
     }
     fn number(&self, v: f32) -> String {
         format!("{v:?}f")
@@ -117,31 +113,19 @@ impl Language for C {
     fn bits(&self, to: DType, x: &str) -> String {
         if to == DType::I32 { format!("(int)AS_BITS({x})") } else { format!("AS_FLOAT((idx){x})") }
     }
-    fn seed(&self, _op: Reduce) -> Option<&'static str> {
-        None
-    }
-    fn join(&self, ty: DType, op: Reduce, acc: &str, v: &str) -> String {
-        let nan = if ty == DType::I32 { String::new() } else { format!(" || {v} != {v}") };
-        match op {
-            Reduce::Sum => self.binary(ty, Binary::Add, acc, v),
-            Reduce::Prod => self.binary(ty, Binary::Mul, acc, v),
-            Reduce::Max => format!("{v} > {acc}{nan} ? {v} : {acc}"),
-            Reduce::Min => format!("{v} < {acc}{nan} ? {v} : {acc}"),
-        }
-    }
 }
 
 /// The formula of an operation on `x` with the constant `k0`.
 pub(in crate::backend) fn unary_text(op: Unary) -> String {
-    C.unary(op, "x", "k0")
+    C(0).unary(op, "x", "k0")
 }
 /// That of an operation on the integers `x` and `y`.
 pub(in crate::backend) fn whole_text(op: Binary) -> String {
-    C.binary(DType::I32, op, "x", "y")
+    C(0).binary(DType::I32, op, "x", "y")
 }
 /// That of an operation on the floats `x` and `w`.
 pub(in crate::backend) fn binary_text(op: Binary) -> String {
-    C.binary(DType::F32, op, "x", "w")
+    C(0).binary(DType::F32, op, "x", "w")
 }
 
 /// The function of that name in `kernels.c`, which is not in its prelude.
@@ -153,11 +137,8 @@ fn pow_int() -> &'static str {
 }
 
 /// The kernel `name` for `p`, whose buffers are the outputs and then the inputs.
-pub(super) fn source(p: &Program, name: &str) -> String {
-    let outputs = (0..p.outputs.len()).map(|o| format!("GLOBAL idx* o{o}, "));
-    let reads = (0..p.inputs()).map(|a| format!("GLOBAL const idx* a{a}, "));
-    let buffers: String = outputs.chain(reads).collect();
-    let body = p.body(&C);
+/// The functions that the statements of a program call.
+fn helpers(p: &Program, body: &str) -> String {
     let mut helpers = if body.contains("pow_int") { pow_int().to_string() } else { String::new() };
     let mut functions: Vec<String> = Vec::new();
     for step in &p.steps {
@@ -173,5 +154,24 @@ pub(super) fn source(p: &Program, name: &str) -> String {
     if !functions.is_empty() {
         helpers = helpers + curve::C_FN + &functions.concat();
     }
+    helpers
+}
+
+pub(super) fn source(p: &Program, name: &str) -> String {
+    if let Some(f) = &p.fold {
+        // `aggregate.c` with a function for its elements.
+        let names: Vec<String> = (0..p.inputs()).map(|a| format!("a{a}")).collect();
+        let reads: String = names.iter().map(|a| format!("GLOBAL const idx* {a}, ")).collect();
+        let body = p.element(&C(PARAMS));
+        let helpers = helpers(p, &body);
+        let given = format!("#define SOURCES {reads}\n#define AT(i) element(i, {}, p)\n", names.join(", "));
+        let element = format!("{helpers}FN {} element(idx i, {reads}Params p) {{\n{body}}}\n", c(f.from));
+        return given + &element + &super::aggregate::text(name, f);
+    }
+    let outputs = (0..p.outputs.len()).map(|o| format!("GLOBAL idx* o{o}, "));
+    let reads = (0..p.inputs()).map(|a| format!("GLOBAL const idx* a{a}, "));
+    let buffers: String = outputs.chain(reads).collect();
+    let body = p.body(&C(1));
+    let helpers = helpers(p, &body);
     format!("{helpers}KERNEL {name}({buffers}Params p) {{\nITEM;\n{body}}}\n")
 }

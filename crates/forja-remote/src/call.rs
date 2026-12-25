@@ -67,6 +67,9 @@ messages! {
         50 Recurrent { r: Recurrence }
         51 RecurrentGrad { r: Recurrence }
         52 Halves { f: Small, ty: DType, len: usize }
+        53 Aggregate { s: Aggregate }
+        /// Rows, and then the scale and the shift if there are.
+        54 NormRows { kind: NormKind, ty: DType, rows: usize, n: usize, eps: f32, scale: bool, shift: bool, weights: DType }
     }
 }
 

@@ -524,6 +524,26 @@ impl Call {
                 have(&[queries, keys, keys])?;
                 queries?
             }
+            Call::Aggregate { s } => {
+                // The product first: everything else multiplies the same numbers.
+                let all = mul([s.outer, s.n, s.inner])?;
+                have(&[stored(s.from, all)])?;
+                s.is_defined().then_some(())?;
+                let lines = mul([s.outer, s.inner])?;
+                let one = if matches!(s.op, Statistic::ArgMax | Statistic::ArgMin) { lines } else { stored(s.to, lines)? };
+                mul([one, 1 + s.both as usize])?
+            }
+            Call::NormRows { ty, rows, n, scale, shift, weights, .. } => {
+                let narrow = |t: DType| matches!(t, DType::F16 | DType::BF16);
+                if !(narrow(*ty) || *ty == DType::F32) || !(*weights == DType::F32 || weights == ty) {
+                    return None;
+                }
+                let all = stored(*ty, mul([*rows, *n])?);
+                let mut needs = vec![all];
+                needs.extend([scale, shift].iter().filter(|b| ***b).map(|_| stored(*weights, *n)));
+                have(&needs)?;
+                all?
+            }
             Call::RmsNorm { rows, n, .. } => {
                 let all = mul([*rows, *n]);
                 have(
@@ -821,6 +841,13 @@ impl Call {
             &Call::RecurrentGrad { r } => b.recurrent_grad(x[0], x[1], x[2], r)?,
             Call::Attention { a } => b.attention(x[0], x[1], x[2], a)?,
             &Call::RmsNorm { rows, n, eps } => b.rms_norm(x[0], x.get(1).copied(), rows, n, eps)?,
+            Call::Aggregate { s } => b.aggregate(x[0], s)?,
+            &Call::NormRows { kind, ty, rows, n, eps, scale, shift, weights } => {
+                let scale_at = scale.then(|| x[1]);
+                let shift_at = shift.then(|| x[1 + scale as usize]);
+                let s = RowNorm { kind, ty, rows, n, eps, scale: scale_at, shift: shift_at, weights };
+                b.norm_rows(x[0], &s)?
+            }
             Call::Rope { r } => b.rope(x[0], x[1], x[2], r)?,
             &Call::SwiGlu { len } => b.swiglu(x[0], x[1], len)?,
             Call::Compare { ty, how, shape, sa, sb } => b.compare(*ty, *how, [x[0], x[1]], shape, sa, sb)?,
@@ -1265,6 +1292,52 @@ mod tests {
             (Call::Recurrent { r }, vec![W(240), W(72), W(24), W(12), W(12)], 408),
             (Call::RecurrentGrad { r }, vec![W(408), W(72), W(84)], 276),
             (Call::Attention { a }, vec![W(192), W(192), W(192)], 192),
+            (
+                Call::Aggregate {
+                    s: Aggregate {
+                        op: Statistic::Var,
+                        from: DType::F16,
+                        to: DType::F16,
+                        outer: 3,
+                        n: 6,
+                        inner: 1,
+                        by: 6.0,
+                        both: false,
+                    },
+                },
+                vec![W(9)],
+                2,
+            ),
+            (
+                Call::Aggregate {
+                    s: Aggregate {
+                        op: Statistic::ArgMax,
+                        from: DType::F32,
+                        to: DType::F32,
+                        outer: 2,
+                        n: 5,
+                        inner: 3,
+                        by: 1.0,
+                        both: true,
+                    },
+                },
+                vec![W(30)],
+                12,
+            ),
+            (
+                Call::NormRows {
+                    kind: NormKind::Layer,
+                    ty: DType::BF16,
+                    rows: 3,
+                    n: 8,
+                    eps: 0.1,
+                    scale: true,
+                    shift: true,
+                    weights: DType::F32,
+                },
+                vec![W(12), W(8), W(8)],
+                12,
+            ),
             (
                 Call::RmsNorm {
                     rows: 2,

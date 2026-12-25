@@ -33,16 +33,6 @@ pub enum Step {
     Cast(DType, usize),
 }
 
-/// The first pass of a reduction of the middle axis of `[_, n, inner]`, in parts of
-/// [`REDUCE_FAN`] elements.
-#[derive(Clone, Copy, Debug)]
-pub struct FirstPass {
-    pub ty: DType,
-    pub op: Reduce,
-    pub n: usize,
-    pub inner: usize,
-}
-
 /// A chain of operations as a kernel.
 #[derive(Clone, Debug, Default)]
 pub struct Program {
@@ -51,8 +41,9 @@ pub struct Program {
     pub grids: Vec<View>,
     /// The steps to store, each in a buffer of its own.
     pub outputs: Vec<usize>,
-    /// Reduces the only output.
-    pub fold: Option<FirstPass>,
+    /// Reduces the only output, in the kernels of [`Aggregate`] and with their order, so that the
+    /// bits are those of the reduction alone.
+    pub fold: Option<Aggregate>,
     /// Elements of every output.
     pub len: usize,
 }
@@ -81,17 +72,11 @@ pub(crate) trait Language {
     fn index(&self, name: &str, value: &str) -> String;
     /// The same for a value of type `ty`, `F32` or `I32`.
     fn value(&self, name: &str, ty: DType, value: &str) -> String;
-    /// Declares `acc`, which changes.
-    fn accumulator(&self, ty: DType, start: &str) -> String;
     /// The float `x` with its bits combined with `zero`, which is 0 but only at run time. Compilers
     /// then treat it as they treat a value read from memory. Without it they may join operations
     /// (a product and a sum with a single rounding, for one), and the result would differ from
     /// that of running them one by one.
     fn masked(&self, x: &str, zero: &str) -> String;
-    /// What a reduction starts from, if that is not its first element.
-    fn seed(&self, op: Reduce) -> Option<&'static str>;
-    /// The start of a loop over the unsigned `j`.
-    fn each(&self, from: &str, condition: &str) -> String;
     /// The word at `k` of [`Program::params`].
     fn param(&self, k: usize) -> String;
     /// A number of type `F32`.
@@ -107,13 +92,16 @@ pub(crate) trait Language {
     fn cast(&self, to: DType, x: &str) -> String;
     /// The same bits as the other type of 32.
     fn bits(&self, to: DType, x: &str) -> String;
-    /// Two values of a reduction joined.
-    fn join(&self, ty: DType, op: Reduce, acc: &str, v: &str) -> String;
 }
 
 /// The type a conversion to `to` starts from.
 fn other(to: DType) -> DType {
     if to == DType::I32 { DType::F32 } else { DType::I32 }
+}
+
+/// The launch that reads the elements. What tells kernels apart does not depend on the device.
+fn first(s: &Aggregate) -> crate::backend::aggregate::Pass {
+    crate::backend::aggregate::passes(s, 16)[0]
 }
 
 impl Program {
@@ -141,7 +129,9 @@ impl Program {
             let _ = write!(k, "o{o}");
         }
         if let Some(f) = self.fold {
-            let _ = write!(k, "f{}{}", int(f.ty), f.op as u8);
+            let p = first(&f);
+            let flags = [p.rows, p.aligned, p.raw].map(|b| b as u8);
+            let _ = write!(k, "f{}{}_{}{}{}", int(f.from), f.op as u8, flags[0], flags[1], flags[2]);
         }
         k
     }
@@ -164,9 +154,6 @@ impl Program {
     /// [`Language::masked`].
     pub fn params(&self) -> Vec<u32> {
         let mut out: Vec<usize> = vec![0];
-        if let Some(f) = self.fold {
-            out.extend([f.n, f.inner, f.n.div_ceil(REDUCE_FAN)]);
-        }
         for (g, view) in self.grids.iter().enumerate() {
             if self.coordinates(g) == g {
                 out.extend(&view.sizes[1..]);
@@ -192,25 +179,27 @@ impl Program {
 
     /// The statements that compute and store the element `i` of every output.
     pub(crate) fn body(&self, l: &dyn Language) -> String {
+        let mut s = self.values(l);
+        for (o, &k) in self.outputs.iter().enumerate() {
+            s += &l.store(o, self.ty(k), &format!("v{k}"));
+        }
+        s
+    }
+    /// Those that return the element `i` of what `fold` reduces.
+    pub(crate) fn element(&self, l: &dyn Language) -> String {
+        let ty = self.fold.expect("a reduction").from;
+        format!("{}return {};\n", self.values(l), self.operand(l, self.outputs[0], ty))
+    }
+
+    /// The statements that compute the value of every step for the element `i`.
+    fn values(&self, l: &dyn Language) -> String {
         let mut next = 0;
         let mut param = || {
             next += 1;
             l.param(next - 1)
         };
         let mut s = l.index("zero", &param());
-        if let Some(f) = &self.fold {
-            let [n, inner, parts] = [param(), param(), param()];
-            s += &l.index("n", &n);
-            s += &l.index("inner", &inner);
-            s += &l.index("parts", &parts);
-            s += &l.index("row", "i / inner / parts");
-            s += &l.index("first", &format!("i / inner % parts * {REDUCE_FAN}u"));
-            s += &l.accumulator(f.ty, l.seed(f.op).unwrap_or("0"));
-            s += &l.each("first", &format!("j < n && j < first + {REDUCE_FAN}u"));
-            s += &l.index("e", "(row * n + j) * inner + i % inner");
-        } else {
-            s += &l.index("e", "i");
-        }
+        s += &l.index("e", "i");
         for (g, view) in self.grids.iter().enumerate() {
             let shared = self.coordinates(g);
             if shared == g {
@@ -263,16 +252,6 @@ impl Program {
             s += &l.value(&format!("v{k}"), ty, &value);
             if self.rounds(k) {
                 s += &l.value(&format!("m{k}"), ty, &l.masked(&format!("v{k}"), "zero"));
-            }
-        }
-        if let Some(f) = &self.fold {
-            let v = self.operand(l, self.outputs[0], f.ty);
-            let first = l.seed(f.op).map(|_| l.join(f.ty, f.op, "acc", &v)).unwrap_or(v.clone());
-            s += &format!("if (j == first) {{ acc = {first}; }} else {{ acc = {}; }}\n}}\n", l.join(f.ty, f.op, "acc", &v));
-            s += &l.store(0, f.ty, "acc");
-        } else {
-            for (o, &k) in self.outputs.iter().enumerate() {
-                s += &l.store(o, self.ty(k), &format!("v{k}"));
             }
         }
         s

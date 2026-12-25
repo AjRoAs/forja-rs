@@ -19,7 +19,7 @@ mod program;
 use kernels::Kernels;
 #[cfg(any(feature = "gpu", feature = "native"))]
 pub(crate) use program::{Language, label};
-pub use program::{FirstPass, Limits, Program, Step};
+pub use program::{Limits, Program, Step};
 
 use super::*;
 use crate::failure::{caught, lock};
@@ -46,7 +46,7 @@ enum Op {
     /// A view of the only operand.
     Copy,
     /// Of `[outer, n, inner]`, with `outer` last.
-    Reduce(FirstPass, usize),
+    Reduce(Aggregate),
 }
 
 struct Arg {
@@ -118,7 +118,7 @@ impl Op {
             Op::Binary(ty, op) => [2, int(ty), op as u64],
             Op::Cast(to) => [3, int(to), 0],
             Op::Copy => [4, 0, 0],
-            Op::Reduce(f, _) => [5, int(f.ty), f.op as u64],
+            Op::Reduce(f) => [5, int(f.from), f.op as u64],
             Op::Curve(c) => [6, 0, c.curve as u64],
             Op::Pair(f) => [7, 0, f as u64],
         };
@@ -227,7 +227,9 @@ impl Fuser {
 
     /// Runs `p` as one kernel, if it can be built.
     fn fused(&self, p: &Program, inputs: &[Buf], places: impl IntoIterator<Item = Place>) -> Option<Vec<Buf>> {
-        if inputs.len() >= self.limits.buffers || p.params().len() > self.limits.params {
+        // The kernels of reductions have parameters of their own.
+        let own = if p.fold.is_some() { crate::backend::aggregate::PARAMS } else { 0 };
+        if inputs.len() >= self.limits.buffers || p.params().len() + own > self.limits.params {
             return None;
         }
         let key = p.key();
@@ -345,7 +347,7 @@ impl Fuser {
         if expr.steps == 1 || !(wait || self.kernels.pays(expr.tree, expr.steps, self.elements(&expr, node))) {
             return self.alone(node, &expr, counts);
         }
-        let Op::Reduce(f, outer) = expr.op else {
+        let Op::Reduce(f) = expr.op else {
             return self.chain(root, None, counts).unwrap_or_else(|| self.alone(node, &expr, counts));
         };
         // Somebody may have needed the operand since.
@@ -355,20 +357,13 @@ impl Fuser {
             self.resolved(&expr.args[0].buf, counts);
             return self.alone(node, &expr, counts);
         };
-        let parts = f.n.div_ceil(REDUCE_FAN);
-        let done = if parts == 1 {
-            y
-        } else {
-            let _place = charge([expr.place]);
-            self.inner.reduce(f.ty, f.op, &y, outer, parts, f.inner)
-        };
-        node.finish(done.clone());
-        done
+        node.finish(y.clone());
+        y
     }
 
     /// The elements that the operations of a chain go over.
     fn elements(&self, e: &Expr, node: &Lazy) -> usize {
-        if let Op::Reduce(f, _) = e.op { node.len * f.n } else { node.len }
+        if let Op::Reduce(f) = e.op { node.len * f.n } else { node.len }
     }
 
     /// Computes `node`, whose operation is `e`, and the pending results it needs one by one, as
@@ -410,9 +405,9 @@ impl Fuser {
     }
 
     /// Runs the chain that ends in `root` in one kernel, if there can be one. With `fold`, returns
-    /// the first pass of that reduction and stores nothing else, so then there is no kernel either
-    /// if somebody holds a part of the chain.
-    fn chain(&self, root: &Buf, fold: Option<(FirstPass, Place)>, counts: &mut Counts) -> Option<Buf> {
+    /// that reduction and stores nothing else, so then there is no kernel either if somebody holds a
+    /// part of the chain.
+    fn chain(&self, root: &Buf, fold: Option<(Aggregate, Place)>, counts: &mut Counts) -> Option<Buf> {
         let mut order: Vec<Link> = Vec::new();
         self.visit(root, &mut order, counts);
         // Handles to a result: one in `order`, one per use in the chain, and those of others. The
@@ -454,7 +449,7 @@ impl Fuser {
         }
         p.outputs = outputs.iter().map(|&i| at[i]).collect();
         if let Some(f) = p.fold {
-            p.len = p.len / f.n * f.n.div_ceil(REDUCE_FAN);
+            p.len = f.lines();
         }
         let places = order.iter().map(|l| l.expr.place).chain(fold.map(|f| f.1));
         let done = self.fused(&p, &inputs, places)?;
@@ -521,7 +516,7 @@ impl Fuser {
                 let out = self.inner.pair(f, [&bufs[0], &bufs[1]], [a.offset, b.offset], &sizes, &sa, &sb);
                 out.expect("a deferred pair has a kernel")
             }
-            Op::Reduce(f, outer) => self.inner.reduce(f.ty, f.op, &bufs[0], outer, f.n, f.inner),
+            Op::Reduce(f) => self.inner.aggregate(&bufs[0], &f).expect("a GPU has every statistic"),
         }
     }
 }
@@ -698,9 +693,7 @@ impl Backend for Fuser {
         if !self.on() || !pending || len == 0 {
             return self.inner.reduce(ty, op, &self.force(a), outer, n, inner);
         }
-        // Not now: by the time somebody needs the result, nobody else may hold the operand.
-        let arg = Arg { buf: a.clone(), view: None };
-        self.defer(Op::Reduce(FirstPass { ty, op, n, inner }, outer), vec![arg], outer * inner)
+        self.aggregate(a, &Aggregate::of(ty, op, [outer, n, inner])).expect("a reduction")
     }
     // A `Bool` is no value of a chain, so these are their own kernels.
     fn compare(&self, ty: DType, how: Relation, [x, y]: [&Buf; 2], shape: &[usize], sx: &[usize], sy: &[usize]) -> Option<Buf> {
@@ -739,6 +732,17 @@ impl Backend for Fuser {
     }
     fn arg_extreme(&self, ty: DType, a: &Buf, outer: usize, n: usize, inner: usize, min: bool) -> Option<Buf> {
         self.inner.arg_extreme(ty, &self.force(a), outer, n, inner, min)
+    }
+    fn aggregate(&self, a: &Buf, s: &Aggregate) -> Option<Buf> {
+        let len = s.lines() * s.n;
+        let pending = lazy(a).is_some_and(|l| l.len == len && l.pending().is_some());
+        let one = matches!(s.from, DType::F32 | DType::I32) && s.to == s.from && !s.both;
+        if !self.on() || !pending || !one || !s.is_defined() {
+            return self.inner.aggregate(&self.force(a), s);
+        }
+        // Not now: by the time somebody needs the result, nobody else may hold the operand.
+        let arg = Arg { buf: a.clone(), view: None };
+        Some(self.defer(Op::Reduce(*s), vec![arg], s.lines()))
     }
     fn gather(&self, a: &Buf, view: &View) -> Buf {
         let (sizes, [strides]) = collapse(&view.sizes, [&view.strides]);
@@ -827,6 +831,10 @@ impl Backend for Fuser {
     ) -> Option<Buf> {
         let bufs: Vec<Buf> = inputs.iter().map(|b| self.force(b)).collect();
         self.inner.dispatch(s, &bufs.iter().collect::<Vec<_>>(), params, out_words, groups)
+    }
+    fn norm_rows(&self, a: &Buf, s: &RowNorm) -> Option<Buf> {
+        let [scale, shift] = [s.scale, s.shift].map(|b| b.map(|b| self.force(b)));
+        self.inner.norm_rows(&self.force(a), &RowNorm { scale: scale.as_ref(), shift: shift.as_ref(), ..*s })
     }
     fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
         self.inner.normalize(&self.force(a), rows, n, eps)

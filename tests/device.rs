@@ -357,7 +357,8 @@ fn child_of_the_cache_test() {
     };
     let dev = Device::open(&id).unwrap();
     let x = Tensor::ones(&[8, 8], &dev);
-    assert_eq!(x.matmul(&x).sum().item(), 512.0);
+    // Only the product: reductions are programs of their own, and the next test counts one file.
+    assert_eq!(x.matmul(&x).to_vec(), [8.0; 64]);
     dev.sync().unwrap();
 }
 

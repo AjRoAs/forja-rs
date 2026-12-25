@@ -4,14 +4,17 @@
 /// takes whether there is a fused multiply-add as a constant.
 macro_rules! widest_fma {
     ($vis:vis $name:ident, $f:ident, ($($a:ident: $t:ty),*)) => {
+        #[allow(clippy::too_many_arguments)]
         $vis fn $name($($a: $t),*) {
             #[cfg(target_arch = "x86_64")]
             {
                 #[target_feature(enable = "avx512f")]
+                #[allow(clippy::too_many_arguments)]
                 fn wide($($a: $t),*) {
                     $f::<true>($($a),*)
                 }
                 #[target_feature(enable = "avx2,fma")]
+                #[allow(clippy::too_many_arguments)]
                 fn narrow($($a: $t),*) {
                     $f::<true>($($a),*)
                 }

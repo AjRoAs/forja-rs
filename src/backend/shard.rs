@@ -762,6 +762,29 @@ impl Backend for Shard {
         self.everywhere("argmax", &[a], len, |m, b| m.arg_extreme(ty, b[0], outer, n, inner, min))
     }
 
+    fn aggregate(&self, a: &Buf, s: &Aggregate) -> Option<Buf> {
+        let words = [s.from, s.to].iter().all(|t| t.bits() == Some(32));
+        // `reduce` leaves a sum along the cut in parts, without an exchange.
+        if words && matches!(s.op, Statistic::Sum | Statistic::Max | Statistic::Min | Statistic::Prod) {
+            return None;
+        }
+        let sizes = [s.outer, s.n, s.inner];
+        if words
+            && !s.both
+            && let Layout::Split(cut) = &parts(a).layout
+            && let Some((d, axis)) = cut.axis(&sizes, &dense(&sizes))
+            && d != 1
+        {
+            let out = self.each(std::slice::from_ref(&parts(a).bufs), |i, m, b| {
+                let mut own = sizes;
+                own[d] = axis.part(i, sizes[d]);
+                m.aggregate(b[0], &Aggregate { outer: own[0], inner: own[2], ..*s })
+            })?;
+            return Some(put(out, split(&[s.outer, s.inner], d / 2, &axis), s.lines()));
+        }
+        self.everywhere("aggregate", &[a], s.words(), |m, b| m.aggregate(b[0], s))
+    }
+
     fn gather(&self, a: &Buf, view: &View) -> Buf {
         let p = parts(a);
         let found = match &p.layout {
@@ -1120,6 +1143,18 @@ impl Backend for Shard {
         let scale = scale.map(|s| self.whole("rms_norm", s));
         self.along("rms_norm", &[x], &[rows, n], &[0], |i, m, b, s| {
             m.rms_norm(b[0], scale.as_ref().map(|s| &s[i]), s[0], n, eps)
+        })
+    }
+    fn norm_rows(&self, a: &Buf, s: &RowNorm) -> Option<Buf> {
+        let whole = |b: Option<&Buf>| b.map(|b| self.whole("norm_rows", b));
+        let (scale, shift) = (whole(s.scale), whole(s.shift));
+        // Rows of whole words can be apart.
+        let words = s.ty.words(s.n);
+        let free: &[usize] = if s.ty.words(2 * s.n) == 2 * words { &[0] } else { &[] };
+        self.along("norm_rows", &[a], &[s.ty.words(s.rows * s.n).div_ceil(words.max(1)), words], free, |i, m, b, sizes| {
+            let rows = if free.is_empty() { s.rows } else { sizes[0] };
+            let [scale, shift] = [&scale, &shift].map(|w| w.as_ref().map(|w| &w[i]));
+            m.norm_rows(b[0], &RowNorm { rows, scale, shift, ..*s })
         })
     }
     fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {

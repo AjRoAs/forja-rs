@@ -1,12 +1,16 @@
 use std::prelude::v1::*;
 use crate::backend::{
-    Accumulate, Binary, Buf, Conv, Curve, Download, Fold, MatMul, Reduce, Relation, Scan, Small, Sort, Unary, View, Windows,
+    Accumulate, Binary, Buf, Conv, Curve, Download, Fold, MatMul, NormKind, Reduce, Relation, Scan, Small, Sort, Statistic,
+    Unary, View, Windows,
 };
 use crate::backend::cpu::wide;
+use crate::backend::flags::Test;
 use crate::failure::{caught, fail};
 use crate::{DType, Device, Result, Rng, profile, quant};
 
 // Operations by topic, in files of their own.
+#[path = "tensor/aggregate.rs"]
+mod aggregate;
 #[path = "tensor/activation.rs"]
 mod activation;
 #[path = "tensor/boxes.rs"]
@@ -1387,6 +1391,9 @@ impl Tensor {
     /// Sum over one axis, kept with size 1.
     pub fn sum_axis(&self, axis: isize) -> Tensor {
         if !self.is_wide() {
+            if let Some(y) = self.scaled_sum(self.axis(axis), 1.0) {
+                return y;
+            }
             let y = self.to_dtype(self.lane()).sum_axis(axis);
             return y.to_dtype(self.result());
         }
@@ -1403,13 +1410,19 @@ impl Tensor {
         })
     }
     pub fn mean_axis(&self, axis: isize) -> Tensor {
+        if let Some(y) = self.dtype().is_float().then(|| self.axis(axis)).and_then(|d| {
+            self.scaled_sum(d, 1.0 / self.shape()[d] as f32)
+        }) {
+            return y;
+        }
         // In one go, so that a sum too large for `F16` does not overflow.
         self.as_float(|x| x.sum_axis(axis).mul_f64(1.0 / x.shape()[x.axis(axis)] as f64))
     }
     /// Maximum over one axis, kept with size 1. Ties share the gradient evenly.
     pub fn max_axis(&self, axis: isize) -> Tensor {
         if !self.is_wide() {
-            return self.as_words(|x| x.max_axis(axis));
+            let fast = self.narrow_extreme(Statistic::Max, self.axis(axis));
+            return fast.unwrap_or_else(|| self.as_words(|x| x.max_axis(axis)));
         }
         let d = self.axis(axis);
         let (outer, n, inner) = self.split_at_axis(d);
@@ -1427,7 +1440,7 @@ impl Tensor {
         self.reshape(&[self.len()]).sum_axis(0).reshape(&[])
     }
     pub fn mean(&self) -> Tensor {
-        self.as_float(|x| x.sum().mul_f64(1.0 / x.len() as f64))
+        self.reshape(&[self.len()]).mean_axis(0).reshape(&[])
     }
     /// Adjoint of broadcasting: sums down to `shape`.
     fn sum_to(&self, shape: &[usize]) -> Tensor {
@@ -1769,14 +1782,16 @@ impl Tensor {
 
     pub fn log_softmax(&self, axis: isize) -> Tensor {
         if self.dtype() != self.float_lane() {
-            return self.as_float(|x| x.log_softmax(axis));
+            let fast = (self.axis(axis) + 1 == self.rank()).then(|| self.narrow_norm(NormKind::LogSoftmax, 0.0, None, None));
+            return fast.flatten().unwrap_or_else(|| self.as_float(|x| x.log_softmax(axis)));
         }
         self.fused_softmax(axis, true)
             .unwrap_or_else(|| self - &self.logsumexp_axis(axis))
     }
     pub fn softmax(&self, axis: isize) -> Tensor {
         if self.dtype() != self.float_lane() {
-            return self.as_float(|x| x.softmax(axis));
+            let fast = (self.axis(axis) + 1 == self.rank()).then(|| self.narrow_norm(NormKind::Softmax, 0.0, None, None));
+            return fast.flatten().unwrap_or_else(|| self.as_float(|x| x.softmax(axis)));
         }
         self.fused_softmax(axis, false).unwrap_or_else(|| {
             let e = (self - &self.detach().max_axis(axis)).exp();

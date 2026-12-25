@@ -11,6 +11,8 @@ use std::sync::Mutex;
 use pending::Source;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "cpu_aggregate.rs"]
+mod aggregate;
 #[path = "cpu_arg.rs"]
 mod arg;
 #[path = "cpu_choice.rs"]
@@ -33,6 +35,9 @@ mod pending;
 mod scan;
 #[path = "cpu_sort.rs"]
 pub(crate) mod sort;
+#[path = "cpu_norms.rs"]
+mod norms;
+pub(crate) use norms::channel_affine;
 #[path = "cpu_sequence.rs"]
 mod sequence;
 #[cfg(target_arch = "x86_64")]
@@ -167,14 +172,18 @@ pub(super) fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mu
         return f(0, out);
     }
     let size = CHUNK.div_ceil(row) * row;
-    // Each thread starts at its own part of the chunks, the same one every time: an operation
-    // that is repeated, or follows another over the same values, finds them in the caches of its
-    // core.
+    near_chunks(out, size, |i, c| f(i * size, c));
+}
+
+/// Calls `f(i, chunk i)` for the chunks of `size` elements. Each thread starts at its own part of the
+/// chunks, the same one every time: an operation that is repeated, or follows another over the same
+/// values, finds them in the caches of its core.
+fn near_chunks<T: Send>(out: &mut [T], size: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let (len, out) = (out.len(), Ptr(out.as_mut_ptr()));
     let task = |i: usize| {
         let at = i * size;
         // SAFETY: each task has its own chunk of `out`.
-        f(at, unsafe { out.part(at, size.min(len - at)) })
+        f(i, unsafe { out.part(at, size.min(len - at)) })
     };
     threads::spread(len.div_ceil(size), task);
 }
@@ -669,12 +678,6 @@ fn larger(x: f32, y: f32) -> f32 {
 fn smaller(x: f32, y: f32) -> f32 {
     if x < y || x.is_nan() { x } else { y }
 }
-/// Folds a row with `f32::max` or `f32::min`, which skip NaN, and looks for it apart: the compiler
-/// does not vectorize a fold with the two above.
-fn extreme(row: &[f32], identity: f32, f: impl Fn(f32, f32) -> f32) -> f32 {
-    let best = row.iter().copied().fold(identity, f);
-    if row.iter().fold(false, |nan, x| nan | x.is_nan()) { f32::NAN } else { best }
-}
 fn pow_int(x: i32, y: i32) -> i32 {
     match (x, y) {
         (_, 0..) => x.wrapping_pow(y as u32),
@@ -1154,51 +1157,22 @@ impl Backend for Cpu {
                 Reduce::Prod => fold_i32(a, [outer, n, inner], 1, i32::wrapping_mul),
             };
         }
-        let a = data(a);
-        let mut out = scratch(outer * inner);
-        let body = |start: usize, c: &mut [f32]| {
-            if inner == 1 {
-                for (i, o) in c.iter_mut().enumerate() {
-                    let row = &a[(start + i) * n..][..n];
-                    *o = match op {
-                        Reduce::Sum => sum(row),
-                        Reduce::Max => extreme(row, f32::NEG_INFINITY, f32::max),
-                        Reduce::Min => extreme(row, f32::INFINITY, f32::min),
-                        Reduce::Prod => row.iter().product(),
-                    };
-                }
-                return;
-            }
-            // A chunk is either a run of whole rows or, when outer == 1, part of the only row.
-            let row = inner.min(c.len());
-            for (i, line) in c.chunks_mut(row).enumerate() {
-                let pos = start + i * row;
-                let (o, first) = (pos / inner, pos % inner);
-                line.copy_from_slice(&a[o * n * inner + first..][..line.len()]);
-                for j in 1..n {
-                    let src = &a[(o * n + j) * inner + first..][..line.len()];
-                    match op {
-                        Reduce::Sum => line.iter_mut().zip(src).for_each(|(l, &v)| *l += v),
-                        Reduce::Max => line.iter_mut().zip(src).for_each(|(l, &v)| *l = larger(*l, v)),
-                        Reduce::Min => line.iter_mut().zip(src).for_each(|(l, &v)| *l = smaller(*l, v)),
-                        Reduce::Prod => line.iter_mut().zip(src).for_each(|(l, &v)| *l *= v),
-                    }
-                }
-            }
-        };
-        if outer * n * inner < PAR || out.is_empty() {
-            body(0, &mut out);
-        } else {
-            let size = if outer == 1 {
-                (CHUNK / n).max(256)
-            } else {
-                (CHUNK / (n * inner)).max(1) * inner
-            };
-            out.par_chunks_mut(size)
-                .enumerate()
-                .for_each(|(i, c)| body(i * size, c));
+        if let Some(y) = aggregate::aggregate(a, &Aggregate::of(ty, op, [outer, n, inner])) {
+            return y;
         }
-        buf(out)
+        // Lines without elements.
+        let empty = match op {
+            Reduce::Sum => 0.0,
+            Reduce::Max => f32::NEG_INFINITY,
+            Reduce::Min => f32::INFINITY,
+            Reduce::Prod => 1.0,
+        };
+        buf(vec![empty; outer * inner])
+    }
+
+    fn aggregate(&self, a: &Buf, s: &Aggregate) -> Option<Buf> {
+        let _span = host("aggregate");
+        aggregate::aggregate(a, s)
     }
 
     fn arg_extreme(&self, ty: DType, a: &Buf, outer: usize, n: usize, inner: usize, min: bool) -> Option<Buf> {
@@ -1392,7 +1366,7 @@ impl Backend for Cpu {
         let own = match k.name.split_once('_') {
             Some(("move", _)) => super::movement::named(&k.name).is_some_and(|v| std::ptr::eq(v, k)),
             Some(("paired", _)) => super::paired::has(k),
-            _ => super::sequences::own(k),
+            _ => super::sequences::own(k) || super::flags::is_own(k) || std::ptr::eq(k, channel_affine()),
         };
         // The system gives pages that are 0 already, and larger results leave the cache anyway: zeros
         // of 2^24 values and a sum with them take 4.6 ms, against 10.8 writing them. Up to 2^21 it is
@@ -1419,6 +1393,14 @@ impl Backend for Cpu {
         }))
     }
 
+    fn norm_rows(&self, a: &Buf, s: &RowNorm) -> Option<Buf> {
+        let _span = host("norm_rows");
+        norms::norm_rows(a, s)
+    }
+    fn normalize_scaled(&self, a: &Buf, rows: usize, n: usize, eps: f32, s: Scaling) -> Option<Buf> {
+        let _span = host("normalize_scaled");
+        Some(norms::normalize_scaled(data(a), rows, n, eps, s))
+    }
     fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
         let _span = host("normalize");
         Some(fused::normalize(data(a), rows, n, eps))

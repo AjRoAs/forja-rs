@@ -139,6 +139,16 @@ impl BatchNorm {
     }
 }
 
+impl BatchNorm {
+    /// Moves the running statistics towards those of a batch.
+    fn follow(&self, mean: &Tensor, var: &Tensor) {
+        let m = self.momentum;
+        let blend = |p: &Param, v: &Tensor| p.set(&(&(&p.get().to_float() * (1.0 - m)) + &(v * m)));
+        blend(&self.running_mean, mean);
+        blend(&self.running_var, var);
+    }
+}
+
 /// `t` of `[c]` shaped to broadcast along axis 1 of a tensor of rank `rank`.
 fn channels(t: &Tensor, rank: usize) -> Tensor {
     let mut shape = vec![1; rank];
@@ -151,16 +161,26 @@ impl Module for BatchNorm {
         let _layer = crate::profile::layer(self);
         let r = x.rank();
         let axes: Vec<isize> = std::iter::once(0).chain(2..r as isize).collect();
+        let (w, b) = (self.weight.get(), self.bias.get());
+        let same = [&w, &b, &self.running_mean.get(), &self.running_var.get()].iter().all(|t| t.dtype() == x.dtype());
+        if same && x.dtype() == crate::DType::F32 && !self.training {
+            let var = self.running_var.get().detach();
+            let scale = &(&var + self.eps).sqrt().recip() * &w;
+            return x.channel_affine(&self.running_mean.get().detach(), &scale, &b);
+        }
+        let known = if same && self.training { x.normalize_channels(self.eps, &w, &b) } else { None };
+        if let Some([y, mean, var]) = known {
+            let count = x.len() / x.shape()[1];
+            no_grad(|| self.follow(&mean, &var.mul_f64(count as f64 / (count.max(2) - 1) as f64)));
+            return y;
+        }
         let y = if self.training {
             let count: usize = axes.iter().map(|&a| x.shape()[a as usize]).product();
             no_grad(|| {
                 let x = x.to_float();
                 let mean = x.mean_axes(&axes).reshape(&[x.shape()[1]]);
                 let var = x.var_axes(&axes).reshape(&[x.shape()[1]]).mul_f64(count as f64 / (count.max(2) - 1) as f64);
-                let m = self.momentum;
-                let blend = |p: &Param, v: &Tensor| p.set(&(&(&p.get().to_float() * (1.0 - m)) + &(v * m)));
-                blend(&self.running_mean, &mean);
-                blend(&self.running_var, &var);
+                self.follow(&mean, &var);
             });
             x.normalize(&axes, self.eps)
         } else {
@@ -168,7 +188,7 @@ impl Module for BatchNorm {
             let var = channels(&self.running_var.get().detach(), r);
             &(x - &mean) / &(var + self.eps).sqrt()
         };
-        &(&y * &channels(&self.weight.get(), r)) + &channels(&self.bias.get(), r)
+        &(&y * &channels(&w, r)) + &channels(&b, r)
     }
     fn params(&self) -> Vec<(String, Param)> {
         vec![

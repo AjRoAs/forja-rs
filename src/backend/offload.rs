@@ -130,6 +130,12 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn arg_extreme(&self, ty: DType, a: &Buf, outer: usize, n: usize, inner: usize, min: bool) -> Option<Buf> {
         Cpu.arg_extreme(ty, a, outer, n, inner, min)
     }
+    fn norm_rows(&self, a: &Buf, s: &RowNorm) -> Option<Buf> {
+        Cpu.norm_rows(a, s)
+    }
+    fn aggregate(&self, a: &Buf, s: &Aggregate) -> Option<Buf> {
+        Cpu.aggregate(a, s)
+    }
     fn gather(&self, a: &Buf, view: &View) -> Buf {
         Cpu.gather(a, view)
     }

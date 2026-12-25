@@ -2,10 +2,13 @@
 //! runs it alone.
 
 use super::*;
+use super::aggregate::Elements;
+use crate::backend::aggregate::{PARAMS, passes};
 use crate::backend::fusion::{Language, Program};
 
 /// Inputs are called `a0`, `a1`... and outputs `o`, `o1`, `o2`..., all of 32-bit words.
-struct Wgsl;
+/// Holds where the parameters of the program start.
+struct Wgsl(usize);
 
 impl Language for Wgsl {
     fn index(&self, name: &str, value: &str) -> String {
@@ -14,24 +17,11 @@ impl Language for Wgsl {
     fn value(&self, name: &str, ty: DType, value: &str) -> String {
         format!("let {name}: {} = {value};\n", wgsl(ty))
     }
-    fn accumulator(&self, ty: DType, start: &str) -> String {
-        format!("var acc = {}({start});\n", wgsl(ty))
-    }
     fn masked(&self, x: &str, zero: &str) -> String {
         format!("bitcast<f32>(bitcast<u32>({x}) ^ {zero})")
     }
-    fn seed(&self, op: Reduce) -> Option<&'static str> {
-        match op {
-            Reduce::Sum => Some("0"),
-            Reduce::Prod => Some("1"),
-            Reduce::Max | Reduce::Min => None,
-        }
-    }
-    fn each(&self, from: &str, condition: &str) -> String {
-        format!("for (var j = {from}; {condition}; j++) {{\n")
-    }
     fn param(&self, k: usize) -> String {
-        format!("p[{}]", k + 2)
+        format!("p[{}]", k + self.0)
     }
     fn number(&self, v: f32) -> String {
         format!("{v:?}")
@@ -55,16 +45,6 @@ impl Language for Wgsl {
     }
     fn bits(&self, to: DType, x: &str) -> String {
         format!("bitcast<{}>({x})", wgsl(to))
-    }
-    fn join(&self, ty: DType, op: Reduce, acc: &str, v: &str) -> String {
-        match (op, ty) {
-            (Reduce::Sum, _) => format!("{acc} + {v}"),
-            (Reduce::Prod, _) => format!("{acc} * {v}"),
-            (Reduce::Max, DType::I32) => format!("max({acc}, {v})"),
-            (Reduce::Min, DType::I32) => format!("min({acc}, {v})"),
-            (Reduce::Max, _) => format!("mx({acc}, {v})"),
-            (Reduce::Min, _) => format!("mn({acc}, {v})"),
-        }
     }
 }
 
@@ -118,12 +98,11 @@ pub(super) fn source(p: &Program) -> String {
             helpers.push(helper);
         }
     }
-    if let Some(f) = p.fold
-        && f.ty == DType::F32
-        && matches!(f.op, Reduce::Max | Reduce::Min)
-        && !helpers.iter().any(|h| h == NAN_FN)
-    {
-        helpers.push(NAN_FN.to_string());
+    let functions = helpers.concat() + &functions.concat();
+    if let Some(f) = &p.fold {
+        let element = format!("fn element(i: u32) -> {} {{\n{}}}\n", wgsl(f.from), p.element(&Wgsl(PARAMS)));
+        let given = Elements { reads: names.clone(), functions: functions + &element };
+        return aggregate::source(f.op, &passes(f, GROUP.isqrt())[0], Some(&given));
     }
-    s + &helpers.concat() + &functions.concat() + &elementwise("u32", &reads, &p.body(&Wgsl))
+    s + &functions + &elementwise("u32", &reads, &p.body(&Wgsl(2)))
 }

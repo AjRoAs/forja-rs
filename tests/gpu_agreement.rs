@@ -144,8 +144,9 @@ fn vulkan_convolutions_take_the_fast_way() {
             let run = || x.conv2d(&w, 1, 1).to_vec().len();
             let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
             let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
-            for want in ["conv2d_2_plain", "rsum_f32"] {
-                assert!(names.contains(&want), "{dev:?} ran {names:?} without {want}");
+            // The parts of the cut product are added up by a reduction.
+            for want in ["conv2d_2_plain", "agg_F32_Sum"] {
+                assert!(names.iter().any(|n| n.starts_with(want)), "{dev:?} ran {names:?} without {want}");
             }
         }
     }

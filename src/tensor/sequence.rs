@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::backend::sequences;
-use crate::backend::{Attention, Delta, Rotary, RowAttention, Sequence};
+use crate::backend::{Attention, Delta, NormKind, Rotary, RowAttention, Sequence};
 
 /// Whether every tensor is in `F32` and none needs a gradient.
 pub(super) fn plain(tensors: &[&Tensor]) -> bool {
@@ -44,6 +44,16 @@ impl Tensor {
         self.same_device(scale);
         let n = *self.shape().last().expect("rms_norm of a scalar");
         assert_eq!(scale.shape(), [n], "rms_norm scale for {:?}", self.shape());
+        if scale.dtype() == self.dtype()
+            && let Some(y) = self.narrow_norm(NormKind::Rms, eps, Some(scale), None)
+        {
+            return y;
+        }
+        if scale.dtype() == self.dtype() && self.dtype().is_float() && self.dtype() != self.float_lane() {
+            // Rounded once, not after each step.
+            let [x, w] = [self, scale].map(|t| t.to_dtype(DType::F32));
+            return x.rms_norm(&w, eps).to_dtype(self.dtype());
+        }
         if plain(&[self, scale]) && !self.is_empty() {
             let backend = &self.device().0;
             if let Some(buf) =

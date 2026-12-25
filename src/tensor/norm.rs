@@ -1,7 +1,7 @@
 //! Normalizations. The layers in [`crate::nn`] add their scales and shifts.
 
 use super::*;
-use crate::backend::Scaling;
+use crate::backend::{NormKind, RowNorm, Scaling, Statistic};
 
 impl Tensor {
     /// `(x - mean) / sqrt(var + eps)` over `axes`, with the biased variance: the core of layer,
@@ -14,6 +14,73 @@ impl Tensor {
             let centered = x - &x.mean_axes(axes);
             &centered / &(centered.square().mean_axes(axes) + eps).sqrt()
         })
+    }
+
+    /// The mean of every channel of `[n, c, ...]`, as `[c]`.
+    fn channel_means(&self) -> Tensor {
+        let (n, c) = (self.shape()[0], self.shape()[1]);
+        self.reshape(&[n, c, self.len() / n / c]).mean_axis(2).mean_axis(0).reshape(&[c])
+    }
+
+    /// `(self - mean) * scale + shift`, all of them `[c]` for the channels of `[n, c, ...]`.
+    pub(crate) fn channel_affine(&self, mean: &Tensor, scale: &Tensor, shift: &Tensor) -> Tensor {
+        let c = self.shape()[1];
+        let inputs = [self, mean, scale, shift];
+        let inner = self.len() / (self.shape()[0] * c).max(1);
+        if !self.is_empty() && sequence::plain(&inputs) && inputs[1..].iter().all(|t| t.len() == c) {
+            inputs[1..].iter().for_each(|t| self.same_device(t));
+            let bufs = inputs.map(|t| &t.0.buf);
+            // Devices that fuse operations make one kernel of the three below.
+            let kernel = crate::backend::cpu::channel_affine();
+            if let Some(buf) = self.device().0.custom(kernel, &bufs, &[inner as u32, c as u32], self.len()) {
+                profile::work(0, 8 * self.len());
+                return Tensor::leaf(self.device(), buf, self.shape().to_vec(), false);
+            }
+        }
+        let mut shape = vec![1; self.rank()];
+        shape[1] = c;
+        let [mean, scale, shift] = [mean, scale, shift].map(|t| t.reshape(&shape));
+        &(&(self - &mean) * &scale) + &shift
+    }
+
+    /// `[n, c, ...]` normalized per channel, times `scale` plus `shift` (both `[c]`), and the mean and
+    /// the biased variance of each channel: the data is read once for both. `None` where the device
+    /// cannot, and for short channels.
+    pub(crate) fn normalize_channels(&self, eps: f32, scale: &Tensor, shift: &Tensor) -> Option<[Tensor; 3]> {
+        let (n, c) = (self.shape()[0], self.shape()[1]);
+        let inner = self.len() / (n * c).max(1);
+        if self.dtype() != DType::F32 || inner < 16 {
+            return None;
+        }
+        let x = self.detach();
+        let [var, mean] = x.reshape(&[n, c, inner]).aggregated_both(Statistic::Var, 2, inner as f32)?;
+        // Those of the whole channel from those of its `n` parts of the same size.
+        let var = (&var.mean_axis(0) + &mean.var_axes(&[0])).reshape(&[c]);
+        let mean = mean.mean_axis(0).reshape(&[c]);
+        let inv = (&var + eps).sqrt().recip();
+        let y = x.channel_affine(&mean, &(&inv * &scale.detach()), &shift.detach());
+        let parents = [self, scale, shift];
+        if NO_GRAD.get() || !parents.iter().any(|t| t.0.requires_grad) {
+            return Some([y, mean, var]);
+        }
+        let (m, wanted) = (mean.clone(), parents.map(|t| t.0.requires_grad));
+        let y = Tensor::op(y.0.buf.clone(), self.shape().to_vec(), &parents, move |p, _, g| {
+            // With z = (x - mean) / std and h = g scale, per channel:
+            // x: (h - mean(h) - z mean(h z)) / std, scale: sum(g z), shift: sum(g).
+            let count = (n * inner) as f32;
+            let zero = Tensor::zeros(&[c], g.device());
+            let z = p[0].channel_affine(&m, &inv, &zero);
+            let (g1, gz) = (g.channel_means(), (g * &z).channel_means());
+            let gx = wanted[0].then(|| {
+                let mut shape = vec![1; g.rank()];
+                shape[1] = c;
+                let by = &inv * &p[1];
+                let [a, b, by] = [&g1, &gz, &by].map(|t| t.reshape(&shape));
+                &(&(g - &a) - &(&z * &b)) * &by
+            });
+            vec![gx, wanted[1].then(|| &gz * count), wanted[2].then(|| &g1 * count)]
+        });
+        Some([y, mean, var])
     }
 
     /// The `rows` equal parts of this tensor normalized and then scaled and shifted per channel, in
@@ -41,6 +108,43 @@ impl Tensor {
         };
         let buf = self.device().0.normalize_scaled(&self.0.buf, rows, self.len() / rows, eps, s)?;
         Some(Tensor::leaf(self.device(), buf, self.shape().to_vec(), false))
+    }
+
+    /// The last axis normalized without leaving the type of this tensor, which is a narrow one.
+    /// Without gradients: those are computed in `F32`. The scale and the shift are in `F32` or in
+    /// that type.
+    pub(crate) fn narrow_norm(
+        &self,
+        kind: NormKind,
+        eps: f32,
+        scale: Option<&Tensor>,
+        shift: Option<&Tensor>,
+    ) -> Option<Tensor> {
+        let weights = scale.or(shift).map_or(DType::F32, |w| w.dtype());
+        let mut inputs = vec![self];
+        inputs.extend(scale);
+        inputs.extend(shift);
+        let narrow = |t: DType| matches!(t, DType::F16 | DType::BF16);
+        let typed = inputs[1..].iter().all(|w| w.dtype() == weights) && (weights == DType::F32 || weights == self.dtype());
+        let tracked = !NO_GRAD.get() && inputs.iter().any(|t| t.0.requires_grad);
+        if !narrow(self.dtype()) || !typed || tracked || self.is_empty() {
+            return None;
+        }
+        inputs.iter().for_each(|t| self.same_device(t));
+        let n = *self.shape().last()?;
+        let s = RowNorm {
+            kind,
+            ty: self.dtype(),
+            rows: self.len() / n,
+            n,
+            eps,
+            scale: scale.map(|t| &t.0.buf),
+            shift: shift.map(|t| &t.0.buf),
+            weights,
+        };
+        let buf = self.device().0.norm_rows(&self.0.buf, &s)?;
+        crate::profile::work(0, 4 * self.len());
+        Some(Tensor::typed_leaf(self.device(), buf, self.0.shape.clone(), self.dtype(), false))
     }
 
     /// [`Tensor::normalize`] in one pass of the backend, when `axes` are the trailing ones.

@@ -180,6 +180,36 @@ fn operations_keep_their_bits_in_a_chain() {
     }
 }
 
+/// Reductions read a chain in the order in which they read a tensor: rows of whole registers and
+/// others, long lines in parts, and columns.
+#[test]
+fn reductions_keep_their_bits_in_a_chain() {
+    type Reduction = (&'static str, fn(&Tensor) -> Tensor);
+    let (_one, devices) = devices();
+    for d in &devices {
+        for shape in [[33, 1024, 1], [7, 131, 1], [1, 100_000, 1], [2, 300, 5], [3, 50, 40], [4, 9, 1]] {
+            let x = Tensor::randn(&shape, &mut Rng::new(5), d);
+            let y = Tensor::randn(&[shape[0], 1, 1], &mut Rng::new(6), d);
+            let reduce: [Reduction; 9] = [
+                ("sum", |t| t.sum_axis(1)),
+                ("mean", |t| t.mean_axis(1)),
+                ("max", |t| t.max_axis(1)),
+                ("min", |t| t.min_axis(1)),
+                ("prod", |t| t.prod_axis(1)),
+                ("L2", |t| t.vector_norm(2.0, &[1])),
+                ("L2.5", |t| t.vector_norm(2.5, &[1])),
+                ("var", |t| t.var(1, 1)),
+                ("logsumexp", |t| t.logsumexp_axis(1)),
+            ];
+            for (name, f) in reduce {
+                // A product before a sum, which a compiler would like to join.
+                let ran = check(d, &format!("{name} of {shape:?}"), |_| no_grad(|| vec![f(&(&(&x * &y) * 1.1))]));
+                assert!(ran.single == 0 && ran.fused >= 3, "{name} of {shape:?} on {d:?} ran alone: {ran:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn integers_keep_their_bits_in_a_chain() {
     type Op = (&'static str, fn(&Tensor, &Tensor) -> Tensor);

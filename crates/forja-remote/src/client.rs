@@ -818,6 +818,29 @@ impl Backend for Remote {
         inputs.extend(scale);
         self.ask(&inputs, Call::RmsNorm { rows, n, eps })
     }
+    fn aggregate(&self, a: &Buf, s: &Aggregate) -> Option<Buf> {
+        // Known here, which spares a trip.
+        if !s.is_defined() {
+            return None;
+        }
+        self.ask(&[a], Call::Aggregate { s: *s })
+    }
+    fn norm_rows(&self, a: &Buf, s: &RowNorm) -> Option<Buf> {
+        let mut inputs = vec![a];
+        inputs.extend(s.scale);
+        inputs.extend(s.shift);
+        let call = Call::NormRows {
+            kind: s.kind,
+            ty: s.ty,
+            rows: s.rows,
+            n: s.n,
+            eps: s.eps,
+            scale: s.scale.is_some(),
+            shift: s.shift.is_some(),
+            weights: s.weights,
+        };
+        self.ask(&inputs, call)
+    }
     fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {
         self.ask(&[x, cos, sin], Call::Rope { r: *r })
     }

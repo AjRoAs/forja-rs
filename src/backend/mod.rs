@@ -10,7 +10,9 @@
 pub mod coral;
 #[cfg(feature = "npu")]
 pub mod coreml;
+pub mod aggregate;
 pub(crate) mod blocks;
+pub(crate) mod flags;
 #[cfg(feature = "std")]
 #[cfg_attr(not(any(feature = "native", feature = "gpu")), allow(dead_code))]
 pub mod cache;
@@ -73,6 +75,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub use aggregate::{Aggregate, Statistic};
 pub use crate::failure::fail;
 pub use choice::Relation;
 pub use curve::{Bent, Curve, Pair};
@@ -519,6 +522,36 @@ pub struct Scaling<'a> {
     pub inner: usize,
 }
 
+/// What [`Backend::norm_rows`] computes. The kernels know them by their position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormKind {
+    /// `(x - mean) / sqrt(var + eps)`, with the biased variance.
+    Layer,
+    /// `x / sqrt(mean(x^2) + eps)`.
+    Rms,
+    Softmax,
+    LogSoftmax,
+}
+
+impl NormKind {
+    pub(crate) const COUNT: usize = 4;
+}
+
+/// Rows of `[rows, n]` in the type `ty`, normalized into the same type.
+#[derive(Clone, Copy)]
+pub struct RowNorm<'a> {
+    pub kind: NormKind,
+    pub ty: DType,
+    pub rows: usize,
+    pub n: usize,
+    pub eps: f32,
+    /// What to multiply and then to add at each place of a row, for the first two kinds.
+    pub scale: Option<&'a Buf>,
+    pub shift: Option<&'a Buf>,
+    /// The type of those two: `F32` or `ty`.
+    pub weights: DType,
+}
+
 /// What [`Backend::lstm`] runs through.
 #[derive(Clone, Copy, Debug)]
 pub struct Sequence {
@@ -893,6 +926,12 @@ pub trait Backend: Send + Sync {
     fn sort(&self, _a: &Buf, _s: &Sort) -> Option<[Buf; 2]> {
         None
     }
+    /// A statistic of every line along the middle axis, in one pass over the stored type. `None` makes
+    /// the caller build it from the required operations: always where [`Aggregate::is_defined`] is
+    /// false.
+    fn aggregate(&self, _a: &Buf, _s: &Aggregate) -> Option<Buf> {
+        None
+    }
     /// Copies a view into a dense buffer.
     fn gather(&self, a: &Buf, view: &View) -> Buf;
     /// Writes a dense buffer through a non-overlapping view into `len` zeros.
@@ -1018,6 +1057,11 @@ pub trait Backend: Send + Sync {
         _out_words: usize,
         _groups: [u32; 3],
     ) -> Option<Buf> {
+        None
+    }
+    /// Rows normalized in the type they are stored in, for inference: `F16`, `BF16` and, where it
+    /// gains something, `F32`. `None` makes the caller convert, or use the methods for `F32`.
+    fn norm_rows(&self, _a: &Buf, _s: &RowNorm) -> Option<Buf> {
         None
     }
     /// `(x - mean) / sqrt(var + eps)` of every row of `[rows, n]`, with the biased variance, in one

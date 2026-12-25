@@ -2,8 +2,8 @@
 //! Reading never trusts a length: it takes memory only for bytes that have arrived.
 
 use forja::backend::{
-    Accumulate, Attention, Bent, Binary, Cell, Conv, Convolution, Curve, Delta, Fold, MatMul, Pair, Pass, Recurrence, Reduce, Relation,
-    Rotary, RowAttention, Scan, Sequence, Small, Sort, Taps, Unary, View, Windows,
+    Accumulate, Aggregate, Attention, Bent, Binary, Cell, Conv, Convolution, Curve, Delta, Fold, MatMul, NormKind, Pair,
+    Pass, Recurrence, Reduce, Relation, Rotary, RowAttention, Scan, Sequence, Small, Sort, Statistic, Taps, Unary, View, Windows,
 };
 use forja::{DType, Error, Result};
 
@@ -230,6 +230,7 @@ structs! {
     RowAttention { heads, kv_heads, n, room, d, scale, dtype }
     Scan { ty, op, outer, n, inner, exclusive, reverse }
     Sort { ty, lines, n, first, count, descending }
+    Aggregate { op, from, to, outer, n, inner, by, both }
 }
 
 /// A number for each variant, with what it carries.
@@ -271,6 +272,11 @@ enums! {
     Accumulate { 0 Sum, 1 Prod, 2 LogSumExp }
     Cell { 0 Tanh, 1 Gru, 2 Lstm }
     Small { 0 Unary(op), 1 Curve(c), 2 Binary(op) }
+    Statistic {
+        0 Sum, 1 Max, 2 Min, 3 Prod, 4 Norm1, 5 Norm2, 6 NormP, 7 Var, 8 LogSumExp, 9 NanMax, 10 NanMin,
+        11 ArgMax, 12 ArgMin, 13 Any, 14 All,
+    }
+    NormKind { 0 Layer, 1 Rms, 2 Softmax, 3 LogSoftmax }
 }
 
 /// An enum of messages, written as a number and the fields in order.

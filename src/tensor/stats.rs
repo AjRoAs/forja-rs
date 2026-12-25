@@ -5,6 +5,12 @@ use super::*;
 impl Tensor {
     /// Runs `f`, a reduction of the last axis, over all of `axes` at once, each kept with size 1.
     /// One reduction after another would share the gradient of ties unevenly.
+    /// The shape that reducing these axes leaves.
+    pub(super) fn reduced(&self, axes: &[isize]) -> Vec<usize> {
+        let mut shape = self.0.shape.clone();
+        axes.iter().for_each(|&a| shape[self.axis(a)] = 1);
+        shape
+    }
     fn over_axes(&self, axes: &[isize], f: impl FnOnce(&Tensor) -> Tensor) -> Tensor {
         if self.dtype().is_quantized() {
             return self.to_dtype(DType::F32).over_axes(axes, f);
@@ -69,16 +75,32 @@ impl Tensor {
         if !self.dtype().is_float() {
             return f(self);
         }
+        let op = if identity < 0.0 { Statistic::NanMax } else { Statistic::NanMin };
+        if let Some(y) = self.extreme_but_nan(op, self.axis(axis)) {
+            return y;
+        }
         let nan = self.is_nan();
         f(&self.masked_fill(&nan, identity)).masked_fill(&nan.all_axis(axis), f32::NAN)
     }
     /// [`Tensor::max_axis`] and [`Tensor::argmax_axis`]: the values and the index of the first
     /// maximum.
     pub fn max_with_indices(&self, axis: isize) -> (Tensor, Tensor) {
-        (self.max_axis(axis), self.argmax_axis(axis))
+        self.extreme_with_indices(axis, false)
     }
     pub fn min_with_indices(&self, axis: isize) -> (Tensor, Tensor) {
-        (self.min_axis(axis), self.argmin_axis(axis))
+        self.extreme_with_indices(axis, true)
+    }
+    fn extreme_with_indices(&self, axis: isize, min: bool) -> (Tensor, Tensor) {
+        let op = if min { Statistic::ArgMin } else { Statistic::ArgMax };
+        let d = self.axis(axis);
+        if let Some([y, at]) = self.aggregated_both(op, d, 1.0) {
+            return (self.with_extreme_gradient(y, d), at);
+        }
+        if min {
+            (self.min_axis(axis), self.argmin_axis(axis))
+        } else {
+            (self.max_axis(axis), self.argmax_axis(axis))
+        }
     }
 
     // ---- running extremes ----
@@ -166,12 +188,19 @@ impl Tensor {
     /// Variance over one axis, kept with size 1, dividing by the count minus `correction`: 1 for a
     /// sample, as PyTorch does by default, or 0 for the whole population.
     pub fn var(&self, axis: isize, correction: usize) -> Tensor {
+        let d = self.axis(axis);
+        if let Some(y) = self.variance(d, self.shape()[d] as f64 - correction as f64) {
+            return y;
+        }
         self.var_mean(axis, correction).0
     }
     /// [`Tensor::var`] and the mean.
     pub fn var_mean(&self, axis: isize, correction: usize) -> (Tensor, Tensor) {
         let mean = self.mean_axis(axis);
         let n = self.shape()[self.axis(axis)] as f64;
+        if let Some(var) = self.variance(self.axis(axis), n - correction as f64) {
+            return (var, mean);
+        }
         let var = self.as_float(|x| {
             let centered = x - &mean.to_dtype(x.dtype());
             centered

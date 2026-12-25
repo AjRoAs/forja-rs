@@ -84,7 +84,62 @@ impl Operand for i64 {
 }
 
 impl Tensor {
+    // ---- flags ----
+
+    /// `test` of this tensor and of `rhs`, both of 32 bits.
+    fn flags_of(&self, test: Test, rhs: Option<&Tensor>, shape: &[usize], tolerance: [f32; 2]) -> Option<Tensor> {
+        let len = numel(shape);
+        let stride = |t: &Tensor| match t.shape() {
+            s if s == shape => Some(1),
+            _ if t.len() == 1 => Some(0),
+            _ => None,
+        };
+        let strides = [stride(self)?, rhs.map_or(Some(0), stride)?];
+        let count = u32::try_from(len).ok().filter(|&n| n > 0 && n <= u32::MAX - 4)?;
+        let [rtol, atol] = tolerance.map(f32::to_bits);
+        let mut inputs = vec![&self.0.buf];
+        inputs.extend(rhs.map(|t| &t.0.buf));
+        let kernel = crate::backend::flags::kernel(test);
+        let params = [count, strides[0], strides[1], rtol, atol];
+        let buf = self.device().0.custom(kernel, &inputs, &params, len.div_ceil(4))?;
+        profile::work(0, 4 * (self.len() + rhs.map_or(0, |t| t.len())) + len);
+        Some(Tensor::typed_leaf(self.device(), buf, shape.to_vec(), DType::Bool, false))
+    }
+    fn float_flags(&self, test: Test) -> Option<Tensor> {
+        let x = self.detach().to_dtype(DType::F32);
+        x.flags_of(test, None, self.shape(), [0.0; 2])
+    }
+
     // ---- bits ----
+
+    /// `&`, `|` and `^` of integers of 8 or 16 bits and of `Bool`, on the words that hold several.
+    fn packed_bits(&self, rhs: &Tensor, op: Binary) -> Option<Tensor> {
+        let ty = self.dtype();
+        let packed = matches!(ty.bits(), Some(8 | 16)) && self.is_integer();
+        if !packed || ty != rhs.dtype() || self.shape() != rhs.shape() || self.is_empty() {
+            return None;
+        }
+        self.same_device(rhs);
+        let at = [Binary::And, Binary::Or, Binary::Xor].iter().position(|&o| o == op)?;
+        let fast = self.word_kernel(crate::backend::flags::bits(at), &[&self.0.buf, &rhs.0.buf], &[]);
+        fast.or_else(|| Some(self.on_words(|x| x.binary(&rhs.as_i32_words(), op, |_, _, _, _| [None, None]))))
+    }
+    /// A kernel over the words of tensors like this one.
+    fn word_kernel(&self, k: &crate::backend::Kernel, inputs: &[&Buf], params: &[u32]) -> Option<Tensor> {
+        let words = self.dtype().words(self.len());
+        let buf = (words < 1 << 30).then(|| self.device().0.custom(k, inputs, params, words))??;
+        Some(Tensor::typed_leaf(self.device(), buf, self.0.shape.clone(), self.dtype(), false))
+    }
+    /// The words of the buffer, as `I32`.
+    fn as_i32_words(&self) -> Tensor {
+        let shape = vec![self.dtype().words(self.len())];
+        Tensor::typed_leaf(self.device(), self.0.buf.clone(), shape, DType::I32, false)
+    }
+    /// `f` of those words, as a tensor like this one.
+    fn on_words(&self, f: impl FnOnce(&Tensor) -> Tensor) -> Tensor {
+        let y = f(&self.as_i32_words());
+        Tensor::typed_leaf(self.device(), y.0.buf.clone(), self.0.shape.clone(), self.dtype(), false)
+    }
 
     /// The same words read as another type of the same size, without history.
     pub(super) fn reinterpret(&self, dtype: DType) -> Tensor {
@@ -114,6 +169,9 @@ impl Tensor {
                 t.to_dtype(DType::I32)
             }
         };
+        if !shift && let Some(y) = self.packed_bits(rhs, op) {
+            return y;
+        }
         let raw = ty == DType::U32 && (same || shift);
         if !raw {
             let y = self.binary(rhs, op, |_, _, _, _| [None, None]);
@@ -163,6 +221,10 @@ impl Tensor {
             return Tensor::full(all as u8 as f32, &shape, self.device()).to_dtype(DType::Bool);
         }
         let x = self.detach().to_dtype(DType::Bool);
+        let op = if all { Statistic::All } else { Statistic::Any };
+        if let Some(y) = x.aggregated(op, d, 1.0) {
+            return y;
+        }
         if all {
             x.min_axis(axis)
         } else {
@@ -181,21 +243,24 @@ impl Tensor {
         if self.float_lane() == DType::F64 {
             return self.ne(self);
         }
-        self.magnitude_bits().gt(f32::INFINITY.to_bits() as i32)
+        self.float_flags(Test::Nan)
+            .unwrap_or_else(|| self.magnitude_bits().gt(f32::INFINITY.to_bits() as i32))
     }
     /// True for both infinities.
     pub fn is_inf(&self) -> Tensor {
         if self.float_lane() == DType::F64 {
             return self.detach().abs().eq(f64::INFINITY);
         }
-        self.magnitude_bits().eq(f32::INFINITY.to_bits() as i32)
+        self.float_flags(Test::Infinite)
+            .unwrap_or_else(|| self.magnitude_bits().eq(f32::INFINITY.to_bits() as i32))
     }
     /// Neither infinite nor NaN.
     pub fn is_finite(&self) -> Tensor {
         if self.float_lane() == DType::F64 {
             return self.detach().abs().lt(f64::INFINITY);
         }
-        self.magnitude_bits().lt(f32::INFINITY.to_bits() as i32)
+        self.float_flags(Test::Finite)
+            .unwrap_or_else(|| self.magnitude_bits().lt(f32::INFINITY.to_bits() as i32))
     }
     /// Where `|self - rhs| <= atol + rtol * |rhs|`, as `torch.isclose`. Equal infinities are close,
     /// and NaN is close to nothing.
@@ -203,6 +268,11 @@ impl Tensor {
         let rhs = rhs.operand(self);
         let lane = self.float_lane_with(&rhs);
         let (a, b) = (self.detach().to_dtype(lane), rhs.detach().to_dtype(lane));
+        if lane == DType::F32
+            && let Some(y) = a.flags_of(Test::Close, Some(&b), &broadcast_shape(a.shape(), b.shape()), [rtol, atol])
+        {
+            return y;
+        }
         let near = (&a - &b).abs().le(&(&(&b.abs() * rtol) + atol));
         &a.eq(&b) | &(&near & &b.is_finite())
     }
@@ -253,6 +323,13 @@ bit_operator!(Shr, shr, Binary::Shr, false);
 impl std::ops::Not for &Tensor {
     type Output = Tensor;
     fn not(self) -> Tensor {
+        // Whole words, so that the bytes after the last element stay 0.
+        let bytes = matches!(self.dtype().bits(), Some(8)) && self.is_integer();
+        if bytes && self.len().is_multiple_of(4) && !self.is_empty() {
+            let ones = if self.dtype() == DType::Bool { 0x0101_0101 } else { -1 };
+            let fast = self.word_kernel(crate::backend::flags::bits_not(), &[&self.0.buf], &[ones as u32]);
+            return fast.unwrap_or_else(|| self.on_words(|x| x ^ ones));
+        }
         // As a `Bool`, -1 is true.
         self ^ -1
     }
