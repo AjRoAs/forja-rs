@@ -37,7 +37,10 @@ pub(crate) mod native {
 
     const PTX: &str = include_str!("../../assets/cuda/halves.ptx");
 
-    pub(crate) const NAMES: [&str; 2] = ["halves_one", "halves_two"];
+    pub(crate) const NAMES: [&str; 3] = ["halves_one", "halves_two", "halves_turn"];
+
+    /// Where the parameters of the turn start in the third kernel.
+    pub(crate) const TURN: usize = 8;
 
     /// In the first kernel the unary operations come after the curves.
     pub(crate) const UNARY: usize = 128;
@@ -109,8 +112,8 @@ FN idx rounded(float x, idx brain) {
     /// An item takes a word, two elements, or [`WORDS`] of them with one operand: with an item for
     /// each element an RTX 5060 Ti took half as long again.
     /// `v`: items, function, three constants, whether the type is `BF16`, elements, words.
-    pub(crate) fn sources() -> &'static [String; 2] {
-        static SOURCES: OnceLock<[String; 2]> = OnceLock::new();
+    pub(crate) fn sources() -> &'static [String; 3] {
+        static SOURCES: OnceLock<[String; 3]> = OnceLock::new();
         SOURCES.get_or_init(|| {
             // The rest of the last word is 0.
             let end = "    o[i] = 2 * i + 1 < p.v[6] ? r : r & 0xFFFF;\n}\n";
@@ -128,12 +131,28 @@ FN idx rounded(float x, idx brain) {
                 let i = UNARY + op.code().0;
                 cases += &format!("        case {i}: y = {}; break;\n", unary_text(op));
             }
-            let one = format!(
+            let function = format!(
                 "{C_FN}{CONVERT}{functions}FN float one(idx f, float x, float k0, float k1, float k2) {{\n    \
                  float y = 0;\n    \
                  switch (f) {{\n{cases}    }}\n    \
-                 return y;\n}}\n\
-                 KERNEL halves_one(GLOBAL idx* o, GLOBAL const idx* a, Params p) {{\n    \
+                 return y;\n}}\n"
+            );
+            // The square of `move_turn`, whose four elements go through the function on their way.
+            let turn = format!(
+                "{function}{}\
+                 #define LATER(k) p.v[{TURN} + (k)]\n\
+                 FN idx through(idx h, idx f, float k0, float k1, float k2, idx brain) {{\n    \
+                 return rounded(one(f, widened(h, brain), k0, k1, k2), brain);\n}}\n\
+                 KERNEL halves_turn(GLOBAL idx* o, GLOBAL const idx* a, Params p) {{\n    \
+                 TURN(LATER)\n    \
+                 float k0 = AS_FLOAT(p.v[2]), k1 = AS_FLOAT(p.v[3]), k2 = AS_FLOAT(p.v[4]);\n    \
+                 idx f = p.v[1], brain = p.v[5], x = a[from], y = a[from + s];\n    \
+                 o[to] = through(x & 0xFFFF, f, k0, k1, k2, brain) | through(y & 0xFFFF, f, k0, k1, k2, brain) << 16;\n    \
+                 o[to + next] = through(x >> 16, f, k0, k1, k2, brain) | through(y >> 16, f, k0, k1, k2, brain) << 16;\n}}\n",
+                crate::backend::movement::turn_places(),
+            );
+            let one = format!(
+                "{function}KERNEL halves_one(GLOBAL idx* o, GLOBAL const idx* a, Params p) {{\n    \
                  ITEM;\n    \
                  float k0 = AS_FLOAT(p.v[2]), k1 = AS_FLOAT(p.v[3]), k2 = AS_FLOAT(p.v[4]);\n    \
                  for (idx k = {WORDS} * i; k < {WORDS} * i + {WORDS} && k < p.v[7]; k++) {{\n        \
@@ -156,12 +175,12 @@ FN idx rounded(float x, idx brain) {
                  for (idx e = 0; e < 32; e += 16)\n        \
                  r |= rounded(two(p.v[1], widened(u >> e & 0xFFFF, p.v[5]), widened(v >> e & 0xFFFF, p.v[5])), p.v[5]) << e;\n{end}"
             );
-            [one, two]
+            [one, two, turn]
         })
     }
 
-    pub(crate) fn kernels() -> &'static [Kernel; 2] {
-        static ALL: OnceLock<[Kernel; 2]> = OnceLock::new();
+    pub(crate) fn kernels() -> &'static [Kernel; 3] {
+        static ALL: OnceLock<[Kernel; 3]> = OnceLock::new();
         ALL.get_or_init(|| {
             std::array::from_fn(|i| Kernel {
                 name: NAMES[i].into(),

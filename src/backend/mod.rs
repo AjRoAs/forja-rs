@@ -1279,6 +1279,11 @@ pub trait Backend: Send + Sync {
     fn halves(&self, _f: Small, _ty: DType, _x: &Buf, _y: Option<&Buf>, _len: usize) -> Option<Buf> {
         None
     }
+    /// [`Backend::halves`] of the `len` elements that the kernel `move_turn` makes of `x` with these
+    /// parameters. Only for the layer that joins operations: `None` leaves them apart.
+    fn halves_turned(&self, _f: Small, _ty: DType, _x: &Buf, _turn: &[u32; 12], _len: usize) -> Option<Buf> {
+        None
+    }
     /// `gate * sigmoid(gate) * up`, element by element. `None` as for [`Backend::softmax`].
     fn swiglu(&self, _gate: &Buf, _up: &Buf, _len: usize) -> Option<Buf> {
         None

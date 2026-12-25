@@ -269,32 +269,36 @@ KERNEL move_small(GLOBAL idx *o, GLOBAL const idx *a, Params p) {
 // The same for a transposition: axis PARAM(11) of the result is contiguous in a. An item turns a square of
 // 2x2 or 4x4 elements, so that every word is read and written once, and a group a tile of 16 by GROUP / 16
 // squares. The strides of the other axes and all that begins a line are whole words.
-KERNEL move_turn(GLOBAL idx *o, GLOBAL const idx *a, Params p) {
-    idx bits = PARAM(0), per = 32 / bits, shift = bits == 16 ? 1 : 2, row = PARAM(11), high = GROUP / 16;
-    idx n = PARAM(6), s = PARAM(10) >> shift, m = row == 2 ? PARAM(5) : row == 1 ? PARAM(4) : PARAM(3);
-    idx across = (n + 16 * per - 1) / (16 * per), down = (m + high * per - 1) / (high * per);
-    idx g = GROUP_ID, rest = g / across, plane = rest / down;
-    idx c = (g % across * 16 + LOCAL_ID % 16) * per, r = (rest % down * high + LOCAL_ID / 16) * per;
-    if (c >= n || r >= m) return;
-    idx from = PARAM(2) + c * PARAM(10) + r, to = c, step = n, next = 0;
-    for (int d = 2; d >= 0; --d) {
-        // Constant places, so that no copy of the parameters is made.
-        idx size = d == 2 ? PARAM(5) : d == 1 ? PARAM(4) : PARAM(3);
-        idx stride = d == 2 ? PARAM(9) : d == 1 ? PARAM(8) : PARAM(7);
-        if ((idx)d == row) {
-            to += r * step;
-            next = step >> shift;
-        } else {
-            idx k = plane % size;
-            plane /= size;
-            from += k * stride;
-            to += k * step;
-        }
-        step *= size;
-    }
-    if (plane) return;
-    from >>= shift;
+// ---- places of a turn, which halves.rs takes too ----
+// T: the parameters. Declares where the square is read, s apart, and written, next apart, in words.
+#define TURN(T) \
+    idx bits = T(0), per = 32 / bits, shift = bits == 16 ? 1 : 2, row = T(11), high = GROUP / 16; \
+    idx n = T(6), s = T(10) >> shift, m = row == 2 ? T(5) : row == 1 ? T(4) : T(3); \
+    idx across = (n + 16 * per - 1) / (16 * per), down = (m + high * per - 1) / (high * per); \
+    idx g = GROUP_ID, rest = g / across, plane = rest / down; \
+    idx c = (g % across * 16 + LOCAL_ID % 16) * per, r = (rest % down * high + LOCAL_ID / 16) * per; \
+    if (c >= n || r >= m) return; \
+    idx from = T(2) + c * T(10) + r, to = c, step = n, next = 0; \
+    TURN_AXIS(2, T(5), T(9)) \
+    TURN_AXIS(1, T(4), T(8)) \
+    TURN_AXIS(0, T(3), T(7)) \
+    if (plane) return; \
+    from >>= shift; \
     to >>= shift;
+#define TURN_AXIS(d, size, stride) \
+    if (d == row) { \
+        to += r * step; \
+        next = step >> shift; \
+    } else { \
+        idx k = plane % (size); \
+        plane /= (size); \
+        from += k * (stride); \
+        to += k * step; \
+    } \
+    step *= (size);
+// ---- end of the places ----
+KERNEL move_turn(GLOBAL idx *o, GLOBAL const idx *a, Params p) {
+    TURN(PARAM)
     if (bits == 16) {
         idx x = a[from], y = a[from + s];
         o[to] = (x & 0xffffu) | y << 16;

@@ -433,6 +433,40 @@ fn small_line(line: u32) -> u32 {
     return at + rest / param(4u) * param(7u);
 }";
 
+/// Where the square of an invocation is read, `s` apart, and written, `next` apart, in words.
+pub(crate) const TURN: &str = "
+        let bits = param(0u); let per = 32u / bits; let shift = select(2u, 1u, bits == 16u);
+        let row = param(11u); let n = param(6u); let m = param(3u + row); let s = param(10u) >> shift;
+        let across = (n + 16u * per - 1u) / (16u * per); let down = (m + 8u * per - 1u) / (8u * per);
+        let tile = i / 128u; let rest = tile / across; var plane = rest / down;
+        let c = (tile % across * 16u + i % 16u) * per; let r = (rest % down * 8u + i % 128u / 16u) * per;
+        if (c >= n || r >= m) { return; }
+        var src = param(2u) + c * param(10u) + r; var dst = c; var step = n; var next = 0u;
+        for (var d = 3u; d > 0u; d--) {
+            let size = param(2u + d);
+            if (d - 1u == row) {
+                dst += r * step;
+                next = step >> shift;
+            } else {
+                let k = plane % size;
+                plane /= size;
+                src += k * param(6u + d);
+                dst += k * step;
+            }
+            step *= size;
+        }
+        if (plane != 0u) { return; }
+        src = src >> shift;
+        dst = dst >> shift;";
+
+/// The same in C: the macro `TURN`.
+#[cfg(feature = "native")]
+pub(crate) fn turn_places() -> &'static str {
+    let rest = SOURCE.split_once("// ---- places of a turn").expect("the mark").1;
+    let text = rest.split_once('\n').expect("a line").1;
+    text.split_once("// ---- end of the places").expect("the end").0
+}
+
 /// Which axis of a view of elements of `bits` bits is contiguous in its source, if [`turn`] can make the
 /// view: squares of whole words, and no more tiles than groups that a result of this size launches.
 /// Sizes and strides of four axes.
@@ -532,36 +566,13 @@ kernels! {
 
     /// [`small`] for a transposition whose lines are whole words, a square of elements at a time.
     /// Params: those, and which axis of the result is contiguous in `a`. See [`turns`].
-    turn = "move_turn", cpu::small, "u32", ["u32"], "", "
-        let bits = param(0u); let per = 32u / bits; let shift = select(2u, 1u, bits == 16u);
-        let row = param(11u); let n = param(6u); let m = param(3u + row); let s = param(10u) >> shift;
-        let across = (n + 16u * per - 1u) / (16u * per); let down = (m + 8u * per - 1u) / (8u * per);
-        let tile = i / 128u; let rest = tile / across; var plane = rest / down;
-        let c = (tile % across * 16u + i % 16u) * per; let r = (rest % down * 8u + i % 128u / 16u) * per;
-        if (c >= n || r >= m) { return; }
-        var src = param(2u) + c * param(10u) + r; var dst = c; var step = n; var next = 0u;
-        for (var d = 3u; d > 0u; d--) {
-            let size = param(2u + d);
-            if (d - 1u == row) {
-                dst += r * step;
-                next = step >> shift;
-            } else {
-                let k = plane % size;
-                plane /= size;
-                src += k * param(6u + d);
-                dst += k * step;
-            }
-            step *= size;
-        }
-        if (plane != 0u) { return; }
-        src = src >> shift;
-        dst = dst >> shift;
+    turn = "move_turn", cpu::small, "u32", ["u32"], "", &format!("{TURN}
         let x = a[src]; let y = a[src + s];
-        if (bits == 16u) {
+        if (bits == 16u) {{
             o[dst] = (x & 0xffffu) | (y << 16u);
             o[dst + next] = (x >> 16u) | (y & 0xffff0000u);
             return;
-        }
+        }}
         let z = a[src + 2u * s]; let w = a[src + 3u * s];
         let pairs = vec2(0x00ff00ffu);
         let low = (vec2(x, z) & pairs) | ((vec2(y, w) & pairs) << vec2(8u));
@@ -569,7 +580,7 @@ kernels! {
         o[dst] = (low.x & 0xffffu) | (low.y << 16u);
         o[dst + next] = (high.x & 0xffffu) | (high.y << 16u);
         o[dst + 2u * next] = (low.x >> 16u) | (low.y & 0xffff0000u);
-        o[dst + 3u * next] = (high.x >> 16u) | (high.y & 0xffff0000u);";
+        o[dst + 3u * next] = (high.x >> 16u) | (high.y & 0xffff0000u);");
 
     /// [`join`] for elements of 8 or 16 bits. Params: the bits, the elements of the result, `n`, `m`.
     join_small = "move_join_small", cpu::join_small, "u32", ["u32"; 2], "", "

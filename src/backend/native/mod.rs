@@ -384,6 +384,28 @@ pub struct Peer {
     handle: usize,
 }
 
+/// What the kernels of [`Backend::halves`] need, but for the items of `v[0]`.
+fn halves_params(f: Small, ty: DType, len: usize) -> Option<[u32; 48]> {
+    let words = ty.words(len);
+    let mut p = params([words]);
+    match f {
+        Small::Unary(op) => {
+            let (code, c) = op.code();
+            p[1] = (halves::native::UNARY + code) as u32;
+            p[2] = c.unwrap_or(0.0).to_bits();
+        }
+        Small::Curve(c) => {
+            p[1] = c.curve as u32;
+            p[2..5].copy_from_slice(&c.k.map(f32::to_bits));
+        }
+        Small::Binary(op) => p[1] = Small::TWO.iter().position(|&t| t == op)? as u32,
+    }
+    p[5] = (ty == DType::BF16) as u32;
+    p[6] = len as u32;
+    p[7] = words as u32;
+    Some(p)
+}
+
 /// A custom kernel with the macros of `kernels.c` before it.
 fn custom_source(c: &str) -> String {
     let source = include_str!("kernels.c");
@@ -900,24 +922,17 @@ impl Backend for Native {
     fn halves(&self, f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Option<Buf> {
         let index = self.kernel(&halves::native::kernels()[y.is_some() as usize])?;
         let words = ty.words(len);
-        let mut p = params([if y.is_some() { words } else { words.div_ceil(halves::native::WORDS) }]);
-        match f {
-            Small::Unary(op) => {
-                let (code, c) = op.code();
-                p[1] = (halves::native::UNARY + code) as u32;
-                p[2] = c.unwrap_or(0.0).to_bits();
-            }
-            Small::Curve(c) => {
-                p[1] = c.curve as u32;
-                p[2..5].copy_from_slice(&c.k.map(f32::to_bits));
-            }
-            Small::Binary(op) => p[1] = Small::TWO.iter().position(|&t| t == op)? as u32,
-        }
-        p[5] = (ty == DType::BF16) as u32;
-        p[6] = len as u32;
-        p[7] = words as u32;
+        let mut p = halves_params(f, ty, len)?;
+        p[0] = if y.is_some() { words } else { words.div_ceil(halves::native::WORDS) } as u32;
         let mems: Vec<u64> = std::iter::once(x).chain(y).map(raw).collect();
         Some(self.run(index, &mems, p, words))
+    }
+
+    fn halves_turned(&self, f: Small, ty: DType, x: &Buf, turn: &[u32; 12], len: usize) -> Option<Buf> {
+        let index = self.kernel(&halves::native::kernels()[2])?;
+        let mut p = halves_params(f, ty, len)?;
+        p[halves::native::TURN..][..turn.len()].copy_from_slice(turn);
+        Some(self.run(index, &[raw(x)], p, ty.words(len)))
     }
 
     fn pair(&self, f: Pair, [a, b]: [&Buf; 2], at: [usize; 2], shape: &[usize], sa: &[usize], sb: &[usize]) -> Option<Buf> {

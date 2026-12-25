@@ -2284,6 +2284,9 @@ impl Backend for Gpu {
     fn halves(&self, f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Option<Buf> {
         self.small(f, ty, x, y, len)
     }
+    fn halves_turned(&self, f: Small, ty: DType, x: &Buf, turn: &[u32; 12], len: usize) -> Option<Buf> {
+        self.small_turned(f, ty, x, turn, len)
+    }
 
     fn pair(&self, f: Pair, [a, b]: [&Buf; 2], at: [usize; 2], shape: &[usize], sa: &[usize], sb: &[usize]) -> Option<Buf> {
         let name = f.function();

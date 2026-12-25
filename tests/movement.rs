@@ -686,6 +686,55 @@ fn every_operation_is_one_kernel() {
     }
 }
 
+/// A function of elements of 16 bits that were just turned is computed by the kernel that turns them, with
+/// the bits of doing one after the other, and the turn is still there for whoever else needs it.
+#[test]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn functions_of_what_was_turned() {
+    use forja::Fusion;
+    let (_one, devices) = devices();
+    for dev in devices.into_iter().filter(|d| d.fusion_counts().is_some()) {
+        for (shape, axes) in [
+            (vec![64, 64], vec![1, 0]),
+            (vec![3, 68, 100], vec![0, 2, 1]),
+            (vec![2, 5, 130, 36], vec![0, 3, 1, 2]),
+            (vec![2, 96, 6, 64], vec![2, 0, 3, 1]),
+        ] {
+            let len = shape.iter().product();
+            for dtype in [DType::F16, DType::BF16] {
+                let x = Tensor::from_vec(awkward(len, 3), &shape, &dev).to_dtype(dtype);
+                type Case<'a> = (&'a str, &'a dyn Fn(&Tensor) -> Tensor);
+                let cases: &[Case] = &[
+                    ("add 0", &|t| t + 0.0),
+                    ("mul", &|t| t * -2.5),
+                    ("neg", &|t| t.neg()),
+                    ("exp", &|t| t.exp()),
+                    ("tanh", &|t| t.tanh()),
+                    ("gelu", &|t| t.gelu_erf()),
+                    ("silu", &|t| t.silu()),
+                ];
+                let run = |mode: Fusion, f: &dyn Fn(&Tensor) -> Tensor| {
+                    let old = dev.set_fusion(mode);
+                    let turned = x.permute(&axes);
+                    let got = [f(&turned).to_bytes(), turned.to_bytes(), f(&turned).to_bytes()];
+                    dev.set_fusion(old);
+                    got
+                };
+                for (name, f) in cases {
+                    let (apart, joined) = (run(Fusion::Off, f), run(Fusion::Wait, f));
+                    assert!(apart == joined, "{name} of {axes:?} of {shape:?} {dtype:?} on {dev:?}");
+                }
+                let old = dev.set_fusion(Fusion::Wait);
+                let one = || (x.permute(&axes) + 1.0).device().sync().unwrap();
+                let (_, report) = forja::profile::Profile::new(&dev).run(one).unwrap();
+                dev.set_fusion(old);
+                let ran: usize = report.kernels.iter().map(|k| k.launches as usize).sum();
+                assert_eq!(ran, 1, "{:?} for {axes:?} of {shape:?} on {dev:?}", report.kernels);
+            }
+        }
+    }
+}
+
 /// Indices out of range cannot stop a GPU, which takes the nearest entry, also for their gradient.
 #[test]
 fn indices_out_of_range_take_the_nearest() {

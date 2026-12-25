@@ -47,6 +47,8 @@ enum Op {
     Copy,
     /// Of `[outer, n, inner]`, with `outer` last.
     Reduce(Aggregate),
+    /// The kernel `move_turn` for elements of 16 bits: only [`Backend::halves`] joins it.
+    Turn([u32; 12]),
 }
 
 struct Arg {
@@ -57,14 +59,14 @@ struct Arg {
 
 impl Arg {
     /// The operand, if it is pending and joins the kernel of its user. Results read out of order
-    /// and those of reductions get a kernel of their own.
+    /// and those of reductions and turns get a kernel of their own.
     fn inline(&self) -> Option<Arc<Expr>> {
         let pending = lazy(&self.buf).filter(|_| self.view.is_none()).and_then(Lazy::pending);
         pending.filter(|e| self.takes(e))
     }
     /// The same for an operand that is known to be pending.
     fn takes(&self, e: &Expr) -> bool {
-        self.view.is_none() && !matches!(e.op, Op::Reduce(..))
+        self.view.is_none() && !matches!(e.op, Op::Reduce(..) | Op::Turn(..))
     }
 }
 
@@ -121,6 +123,7 @@ impl Op {
             Op::Reduce(f) => [5, int(f.from), f.op as u64],
             Op::Curve(c) => [6, 0, c.curve as u64],
             Op::Pair(f) => [7, 0, f as u64],
+            Op::Turn(..) => [8, 0, 0],
         };
         mix(mix(kind, ty), code)
     }
@@ -465,7 +468,7 @@ impl Fuser {
                 Op::Pair(f) => p.push(Step::Pair(f, x, y)),
                 Op::Cast(to) => p.push(Step::Cast(to, x)),
                 Op::Copy => x,
-                Op::Reduce(..) => unreachable!("a reduction ends its chain"),
+                Op::Reduce(..) | Op::Turn(..) => unreachable!("they have kernels of their own"),
             });
         }
         let mut outputs = vec![last];
@@ -543,6 +546,10 @@ impl Fuser {
                 out.expect("a deferred pair has a kernel")
             }
             Op::Reduce(f) => self.inner.aggregate(&bufs[0], &f).expect("a GPU has every statistic"),
+            Op::Turn(p) => {
+                let turn = crate::backend::movement::turn();
+                self.inner.custom(turn, &[&bufs[0]], &p, len).expect("a deferred turn has a kernel")
+            }
         }
     }
 }
@@ -978,7 +985,26 @@ impl Backend for Fuser {
     }
     fn halves(&self, f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Option<Buf> {
         let y = y.map(|y| self.force(y));
+        // Also if somebody else needs what was turned: this takes no longer than turning it alone.
+        if y.is_none()
+            && let Some(e) = lazy(x).and_then(Lazy::pending)
+            && let Op::Turn(turn) = e.op
+            && let Some(out) = {
+                let _place = charge([e.place, place()]);
+                self.inner.halves_turned(f, ty, &e.args[0].buf, &turn, len)
+            }
+        {
+            let mut counts = lock(&self.running);
+            counts.kernels += 1;
+            counts.fused += 2;
+            self.kernels.paid();
+            return Some(out);
+        }
         self.inner.halves(f, ty, &self.force(x), y.as_ref(), len)
+    }
+    /// Only this layer puts turns off.
+    fn halves_turned(&self, _f: Small, _ty: DType, _x: &Buf, _turn: &[u32; 12], _len: usize) -> Option<Buf> {
+        None
     }
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
         self.inner.swiglu(&self.force(gate), &self.force(up), len)
@@ -989,6 +1015,10 @@ impl Backend for Fuser {
     }
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
         let bufs: Vec<Buf> = inputs.iter().map(|b| self.force(b)).collect();
+        if k.name == "move_turn" && params[0] == 16 && self.on() {
+            let args = vec![Arg { buf: bufs[0].clone(), view: None }];
+            return Some(self.defer(Op::Turn(params.try_into().expect("its parameters")), args, out_words));
+        }
         self.inner.custom(k, &bufs.iter().collect::<Vec<_>>(), params, out_words)
     }
     fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
