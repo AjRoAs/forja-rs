@@ -757,12 +757,16 @@ fn a_large_product_arrives_whole() {
     for dev in devices() {
         let mut rng = Rng::new(22);
         let w = Tensor::randn(&[40_000, 64], &mut rng, &cpu).to_dtype(DType::Q8_0).to_device(&dev);
+        let big = Tensor::randn(&[2048, 2048], &mut rng, &cpu).to_device(&dev);
         no_grad(|| {
             for round in 0..12 {
                 let m = [4, 16, 5][round % 3];
                 let x = Tensor::randn(&[m, 64], &mut rng, &cpu).to_device(&dev);
+                // Something long before it, or the product ends before anybody can read too early.
+                let busy = big.matmul(&big);
                 let y = x.matmul_t(&w);
                 let got = y.to_vec();
+                drop(busy);
                 // On its way through another operation it is read whole.
                 let want = (&x.matmul_t(&w) + &Tensor::zeros(&[1], &dev)).to_vec();
                 assert!(got == want, "round {round} on {}", dev.name());
