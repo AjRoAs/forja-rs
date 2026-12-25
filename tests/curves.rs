@@ -844,6 +844,51 @@ fn parts_of_small_types_are_the_same_as_of_wide_ones() {
     }
 }
 
+/// A number for each index of one axis, on either side, against the same tensor written in full.
+#[test]
+fn one_number_per_channel() {
+    for d in devices() {
+        // Rows of elements after the axis that lie in fours, and others.
+        for shape in [
+            [2, 3, 4, 4],
+            [3, 5, 2, 2],
+            [2, 3, 5, 3],
+            [1, 7, 1, 1],
+            [4, 1, 3, 8],
+        ] {
+            for axis in 0..4 {
+                let len = shape.iter().product();
+                let x = Tensor::from_vec(arguments(len, 3.0), &shape, &d);
+                let mut one = [1; 4];
+                one[axis] = shape[axis];
+                let y: Vec<f32> = (0..shape[axis]).map(|i| 0.5 - i as f32).collect();
+                let after: usize = shape[axis + 1..].iter().product();
+                let full = (0..len).map(|i| y[i / after % shape[axis]]).collect();
+                let (y, full) = (
+                    Tensor::from_vec(y, &one, &d),
+                    Tensor::from_vec(full, &shape, &d),
+                );
+                let same = |got: Tensor, want: Tensor, what: &str| {
+                    for (i, (g, w)) in got.to_vec().iter().zip(want.to_vec()).enumerate() {
+                        assert!(
+                            *g == w || (g.is_nan() && w.is_nan()),
+                            "{what}, axis {axis} of {shape:?}, number {i} on {d:?}: {g}, not {w}"
+                        );
+                    }
+                };
+                same(&x - &y, &x - &full, "sub");
+                same(&y - &x, &full - &x, "sub from it");
+                same(x.maximum(&y), x.maximum(&full), "maximum");
+                same(x.remainder(&y), x.remainder(&full), "remainder");
+                same(y.remainder(&x), full.remainder(&x), "remainder of it");
+                let greater = |a: &Tensor, b: &Tensor| a.gt(b).to_dtype(DType::F32);
+                same(greater(&x, &y), greater(&x, &full), "greater");
+                same(greater(&y, &x), greater(&full, &x), "greater than");
+            }
+        }
+    }
+}
+
 /// Quotients and remainders of integers, against those in 64 bits.
 #[test]
 fn integers_divide_exactly() {

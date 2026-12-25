@@ -19,6 +19,13 @@ pub(super) enum Of<'a> {
     Bytes,
     /// The same number for everybody, the first of the buffer.
     Same(&'a str),
+    /// One of `count` numbers for each `run` invocations, and from the first again after the last,
+    /// like a number per channel of an image.
+    Each {
+        ty: &'a str,
+        run: usize,
+        count: usize,
+    },
 }
 
 impl Of<'_> {
@@ -27,7 +34,7 @@ impl Of<'_> {
             Of::Four(ty) => format!("vec4<{ty}>"),
             Of::Halves => "vec2<u32>".into(),
             Of::Bytes => "u32".into(),
-            Of::Same(ty) => ty.into(),
+            Of::Same(ty) | Of::Each { ty, .. } => ty.into(),
         }
     }
     /// Bytes of an element of the buffer.
@@ -35,14 +42,15 @@ impl Of<'_> {
         match self {
             Of::Four(_) => 16,
             Of::Halves => 8,
-            Of::Bytes | Of::Same(_) => 4,
+            Of::Bytes | Of::Same(_) | Of::Each { .. } => 4,
         }
     }
-    fn index(self) -> &'static str {
-        if matches!(self, Of::Same(_)) {
-            "0"
-        } else {
-            "i"
+    /// Which one it reads. The two numbers of [`Of::Each`] are in `p[at]` and the next.
+    fn index(self, at: usize) -> String {
+        match self {
+            Of::Same(_) => "0".into(),
+            Of::Each { .. } => format!("i / p[{at}] % p[{}]", at + 1),
+            _ => "i".into(),
         }
     }
 }
@@ -84,8 +92,10 @@ impl Gpu {
                 .into_iter()
                 .zip(types.iter().map(String::as_str))
                 .collect();
-            let reads: String = (named.iter().zip(inputs))
-                .map(|((n, _), (of, _))| format!("let {n}{n} = {n}[{}];\n", of.index()))
+            let reads: String = (named.iter().zip(inputs).enumerate())
+                .map(|(k, ((n, _), (of, _)))| {
+                    format!("let {n}{n} = {n}[{}];\n", of.index(3 + params.len() + 2 * k))
+                })
                 .collect();
             format!(
                 "{}{}@compute @workgroup_size({WIDE})\n\
@@ -97,6 +107,12 @@ impl Gpu {
         };
         let mut all = vec![(columns * WIDE) as u32, items as u32, len as u32];
         all.extend(params);
+        if inputs.iter().any(|(of, _)| matches!(of, Of::Each { .. })) {
+            all.extend(inputs.iter().flat_map(|(of, _)| match *of {
+                Of::Each { run, count, .. } => [run as u32, count as u32],
+                _ => [0; 2],
+            }));
+        }
         let buffers: Vec<_> = inputs.iter().map(|i| i.1).collect();
         let size = [columns as u32, rows as u32, 1];
         self.run_into(&format!("{key}_fours"), source, buffer, &buffers, all, size);
@@ -124,24 +140,35 @@ pub(super) fn packed(each: &str) -> String {
     format!("o[i] = {};", bits.join(" | "))
 }
 
-/// How [`Gpu::fours`] reads two operands: in order, or always the first number. `None` for others.
+/// How [`Gpu::fours`] reads two operands: in order, always the first number, or one of an axis whose
+/// elements lie in fours. `None` for others.
 pub(super) fn in_fours<'a>(
     sizes: &[usize],
     strides: [&[usize]; 2],
     types: [&'a str; 2],
 ) -> Option<[Of<'a>; 2]> {
-    let of = |k: usize| match strides[k] {
-        [1] => Some(Of::Four(types[k])),
-        [0] => Some(Of::Same(types[k])),
-        _ => None,
+    let of = |k: usize| {
+        let after = |d: usize| sizes[d + 1..].iter().product::<usize>();
+        let mut moves = (0..sizes.len()).filter(|&d| strides[k][d] != 0);
+        if (0..sizes.len()).all(|d| strides[k][d] == after(d)) {
+            return Some(Of::Four(types[k]));
+        }
+        let Some(d) = moves.next() else {
+            return Some(Of::Same(types[k]));
+        };
+        let one = moves.next().is_none() && strides[k][d] == 1 && after(d).is_multiple_of(4);
+        one.then(|| Of::Each {
+            ty: types[k],
+            run: after(d) / 4,
+            count: sizes[d],
+        })
     };
-    (sizes.len() == 1).then_some(())?;
     Some([of(0)?, of(1)?])
 }
 
 /// The number of lane `$` in what was read as `name`.
 pub(super) fn lane(name: &str, of: Of) -> String {
-    if let Of::Same(_) = of {
+    if let Of::Same(_) | Of::Each { .. } = of {
         name.into()
     } else {
         format!("{name}.$")
@@ -149,11 +176,14 @@ pub(super) fn lane(name: &str, of: Of) -> String {
 }
 
 /// What tells the kernels of [`in_fours`] apart in their names.
-pub(super) fn shape_of(operands: [Of; 2]) -> &'static str {
-    match operands {
-        [Of::Same(_), Of::Same(_)] => "_ss",
-        [Of::Same(_), _] => "_s4",
-        [_, Of::Same(_)] => "_4s",
-        _ => "",
+pub(super) fn shape_of(operands: [Of; 2]) -> String {
+    let letters = operands.map(|of| match of {
+        Of::Same(_) => 's',
+        Of::Each { .. } => 'e',
+        _ => '4',
+    });
+    match letters {
+        ['4', '4'] => String::new(),
+        [a, b] => format!("_{a}{b}"),
     }
 }
