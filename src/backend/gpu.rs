@@ -22,13 +22,15 @@ use crate::profile::{Clock, Mark, Span, address, mark};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod conv;
 mod layers;
 mod recurrent;
 mod resample;
 mod softmax;
+mod units;
+mod vector;
 mod winograd;
 mod few;
 mod packed;
@@ -269,6 +271,10 @@ pub struct Gpu {
     /// The grids of the IQ formats, made for the first one used.
     grids: std::sync::OnceLock<wgpu::Buffer>,
     words: Words,
+    /// What multiplies matrices in half precision, if anything does.
+    units: Option<units::Units>,
+    /// Whether large products of `F32` matrices go there too.
+    tf32: AtomicBool,
 }
 
 fn instance() -> wgpu::Instance {
@@ -624,17 +630,24 @@ impl Gpu {
     pub(crate) async fn open(adapter: &wgpu::Adapter) -> Result<Gpu> {
         let info = adapter.get_info();
         let name = adapter_name(&info);
-        let desc = wgpu::DeviceDescriptor {
+        let units = units::Units::of(adapter);
+        let mut desc = wgpu::DeviceDescriptor {
             label: Some("forja"),
             required_limits: adapter.limits(),
             required_features: adapter.features() & Gpu::FEATURES,
             ..Default::default()
         };
+        if units.is_some() {
+            desc.required_features |= units::Units::FEATURES;
+            // SAFETY: an acknowledgement that wgpu may have bugs there. The tests check the results
+            // of `units.rs`, whose shaders only touch tiles inside their buffers.
+            desc.experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
+        }
         let (device, queue) = adapter
             .request_device(&desc)
             .await
             .map_err(|e| Error::Device(format!("{name}: {e}")))?;
-        Ok(Gpu::from_wgpu(&info, device, queue, Options::default()))
+        Ok(Gpu { units, ..Gpu::from_wgpu(&info, device, queue, Options::default()) })
     }
 
     /// What forja uses of a device if it has it: timestamps, for [`crate::profile`], compiled
@@ -701,6 +714,8 @@ impl Gpu {
             error,
             grids: Default::default(),
             words: Default::default(),
+            units: None,
+            tf32: Default::default(),
         }
     }
 
@@ -2427,7 +2442,34 @@ impl Backend for Gpu {
         self.run("scatter", source, &[raw(a)], params, len, size)
     }
 
+    fn set_tf32(&self, on: bool) -> bool {
+        self.tf32.store(on && self.units.is_some(), Ordering::Relaxed);
+        self.units.is_some()
+    }
+    fn tf32(&self) -> bool {
+        self.tf32.load(Ordering::Relaxed)
+    }
+    fn half_products(&self, _ty: DType) -> bool {
+        self.units.is_some()
+    }
+    fn matmul_half(&self, a: &Buf, b: &Buf, types: [DType; 2], d: MatMul) -> Option<Buf> {
+        self.units_matmul(a, b, types, d)
+    }
+    fn conv(&self, a: &Buf, b: &Buf, types: [DType; 2], c: &Convolution, pass: Pass) -> Option<Buf> {
+        let whole = pass == Pass::Forward && (types[0] != DType::F32 || self.tf32());
+        if whole { self.units_conv(a, b, types, c) } else { None }
+    }
+
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
+        if let Some(y) = self.vector_product(a, b, &d) {
+            return y;
+        }
+        if self.tf32()
+            && units::pays(&d)
+            && let Some(y) = self.units_matmul(a, b, [DType::F32; 2], d)
+        {
+            return y;
+        }
         let MatMul {
             batch,
             m,

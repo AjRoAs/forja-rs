@@ -113,10 +113,11 @@ fn it_changes_products_only_where_it_is_faster() {
         let a = Tensor::randn(&[40, 64], &mut rng, &dev);
         let x = Tensor::randn(&[1, 4, 16, 16], &mut rng, &dev);
         let k = Tensor::randn(&[8, 4, 3, 3], &mut rng, &dev);
+        // With a stride: without one, 3x3 kernels of few channels are faster in `F32`, by Winograd.
         let run = || {
             [
                 a.matmul_t(&a).to_vec(),
-                no_grad(|| x.conv2d(&k, 1, 1)).to_vec(),
+                no_grad(|| x.conv2d(&k, 2, 1)).to_vec(),
             ]
         };
         let wide = run();

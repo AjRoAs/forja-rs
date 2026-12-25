@@ -166,9 +166,11 @@ struct Gpu {
     held: AtomicU32,
     /// CUDA compute capability as `major * 10 + minor`, 0 on HIP.
     capability: c_int,
-    /// cuBLAS, looked for once.
-    blas: OnceLock<Option<cublas::Blas>>,
+    /// cuBLAS or rocBLAS, looked for once.
+    blas: OnceLock<Option<Box<dyn cublas::Products>>>,
     solver: OnceLock<Option<solver::Solver>>,
+    /// The same for cuDNN.
+    dnn: OnceLock<Option<cudnn::Dnn>>,
 }
 
 // SAFETY: contexts and functions may be used from any thread once made current there.
@@ -508,6 +510,7 @@ impl Gpu {
             capability: major * 10 + minor,
             blas: OnceLock::new(),
             solver: OnceLock::new(),
+            dnn: OnceLock::new(),
         })))
     }
 
@@ -595,11 +598,21 @@ impl Driver for Gpu {
         self.let_go();
         self.solver.get_or_init(solver::Solver::open).as_ref()
     }
-    fn blas(&self) -> Option<&cublas::Blas> {
+    fn blas(&self) -> Option<&dyn cublas::Products> {
+        self.current.make().ok()?;
+        let open = || -> Option<Box<dyn cublas::Products>> {
+            if self.api == "CUDA" {
+                return Some(Box::new(cublas::Blas::open().ok()?));
+            }
+            Some(Box::new(rocblas::Blas::open().ok()?))
+        };
+        self.blas.get_or_init(open).as_deref()
+    }
+    fn dnn(&self) -> Option<&cudnn::Dnn> {
         if self.api != "CUDA" || self.current.make().is_err() {
             return None;
         }
-        self.blas.get_or_init(|| cublas::Blas::open().ok()).as_ref()
+        self.dnn.get_or_init(|| cudnn::Dnn::open().ok()).as_ref()
     }
     fn peer(&self) -> Option<Peer> {
         self.f.copy_peer?;
@@ -1158,6 +1171,24 @@ mod tests {
     fn embedded_half_ptx_is_current() {
         let want = format!("// half.rs {:016x}", hash(&half::source()));
         assert!(half::embedded_ptx().starts_with(&want), "run build_half_ptx");
+    }
+
+    /// The same for the products with vectors, in vector.c.
+    #[test]
+    #[ignore = "writes assets/cuda/vector.ptx; needs NVRTC"]
+    fn build_vector_ptx() {
+        let source = vector::source();
+        let ptx = nvrtc().unwrap().compile_source(&source, &["--gpu-architecture=compute_50"]).unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/vector.ptx");
+        std::fs::write(path, format!("// vector.rs {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_vector_ptx_is_current() {
+        let want = format!("// vector.rs {:016x}", hash(&vector::source()));
+        assert!(vector::embedded_ptx().starts_with(&want), "run build_vector_ptx");
     }
 
     #[test]

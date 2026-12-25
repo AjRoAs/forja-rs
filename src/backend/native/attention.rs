@@ -53,6 +53,7 @@ impl Native {
         let out: Buf = Arc::new(self.alloc(all * m * d));
         let dense = |rows: usize, cols: usize| Operand::new(&Grid::dense(rows, cols), rows * cols).unwrap();
         let at = |rows: usize, offset: usize, batch: usize| Operand { offset, ..Operand::new(&Grid::dense(rows, d), batch).unwrap() };
+        let tf32 = self.tf32();
         let mut first = 0;
         while first < m {
             // Queries of one head only, so that the last one sees the most keys.
@@ -64,14 +65,14 @@ impl Native {
                 let queries = at(count, (z * m + first) * d, m * d);
                 let keys = Operand { offset: z * room * d, ..at(seen, 0, room * d) };
                 let place = || dense(count, seen);
-                self.product([(raw(q), queries), (raw(k), keys)], place(), [n, count, d, seen], Some(&scores));
+                self.product([(raw(q), queries), (raw(k), keys)], place(), [n, count, d, seen], Some(&scores), tf32);
                 let mut p = params([seen, count, a.visible(first % tq), a.causal as usize]);
                 p[4] = a.scale.to_bits();
                 self.launch(SOFTMAX_SCORES, &[raw(&scores)], p, n * count);
                 let values = Grid { offset: z * room * d, rows: vec![(d, 1)], cols: vec![(seen, d)] };
                 let values = Operand::new(&values, room * d).unwrap();
                 let result = at(count, (z * m + first) * d, m * d);
-                self.product([(raw(&scores), place()), (raw(v), values)], result, [n, count, seen, d], Some(&out));
+                self.product([(raw(&scores), place()), (raw(v), values)], result, [n, count, seen, d], Some(&out), tf32);
             }
             first += count;
         }

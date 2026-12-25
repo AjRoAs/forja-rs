@@ -1155,7 +1155,17 @@ impl Tensor {
             self.shape(),
             rhs.shape()
         );
-        (self * rhs).sum()
+        if self.dtype() != DType::F32 || rhs.dtype() != DType::F32 || self.is_empty() {
+            return (self * rhs).sum();
+        }
+        self.same_device(rhs);
+        // In one pass, without the products in memory.
+        let d = MatMul { batch: 1, m: 1, k: self.len(), n: 1, ta: false, tb: false };
+        let buf = self.device().0.matmul(&self.0.buf, &rhs.0.buf, d);
+        profile::work(2 * d.k, 8 * d.k);
+        Tensor::op(buf, vec![], &[self, rhs], |x, _, g| {
+            vec![x[0].0.requires_grad.then(|| g * &x[1]), x[1].0.requires_grad.then(|| g * &x[0])]
+        })
     }
     /// The cross product of the vectors of 3 elements along `axis`.
     pub fn cross(&self, rhs: &Tensor, axis: isize) -> Tensor {

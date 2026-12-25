@@ -1,9 +1,9 @@
-//! Products of half-precision matrices through cuBLAS, NVIDIA's own library.
+//! Products of matrices through cuBLAS, NVIDIA's own library.
 //!
-//! The matrix units of an RTX card (tensor cores) multiply `F16` and `BF16` several times faster
-//! than its ordinary cores multiply `F32`, but no public instruction of PTX reaches them: only
-//! NVIDIA's libraries do. cuBLAS is opened when a product first asks for it. Without it CUDA works
-//! as before, in `F32`.
+//! The matrix units of an RTX card (tensor cores) multiply `F16`, `BF16` and TF32 several times
+//! faster than its ordinary cores multiply `F32`, but no public instruction of PTX reaches them:
+//! only NVIDIA's libraries do. cuBLAS is opened when a product first asks for it. Without it CUDA
+//! works in `F32` with the kernels of forja.
 
 use super::*;
 use crate::Error;
@@ -38,8 +38,32 @@ type GemmEx = unsafe extern "C" fn(
     c_int,
 ) -> c_int;
 
+/// `cublasGemmEx`, the same for one product.
+type OneGemmEx = unsafe extern "C" fn(
+    *mut c_void,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    *const c_void,
+    *const c_void,
+    c_int,
+    c_int,
+    *const c_void,
+    c_int,
+    c_int,
+    *const c_void,
+    *mut c_void,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+) -> c_int;
+
 api!(Functions {
     create = "cublasCreate_v2": unsafe extern "C" fn(*mut *mut c_void) -> c_int,
+    one = "cublasGemmEx": OneGemmEx,
     gemm = "cublasGemmStridedBatchedEx": GemmEx,
 });
 
@@ -53,6 +77,24 @@ struct Handle(*mut c_void);
 
 // SAFETY: a cuBLAS handle may move between threads that have its context current.
 unsafe impl Send for Handle {}
+
+/// The types of a product: of its operands, of its result, which is the same or `F32`, and whether
+/// `F32` operands may be rounded to TF32. Sums are in `F32`.
+#[derive(Clone, Copy)]
+pub struct Types {
+    pub of: DType,
+    pub to: DType,
+    pub tf32: bool,
+}
+
+/// A vendor's library of matrix products.
+pub trait Products: Send + Sync {
+    /// Whether it multiplies matrices of `F32` faster than the kernels of forja, and in TF32.
+    fn wide(&self) -> bool;
+    /// `C = A B` for `batch` products of `m x k` by `k x n`. It runs after the launches before it, as
+    /// they do.
+    fn product(&self, types: Types, a: Dense, b: Dense, c: Dense, sizes: [usize; 4]) -> Result<()>;
+}
 
 /// A dense matrix, one per batch entry, in row-major order.
 #[derive(Clone, Copy)]
@@ -105,24 +147,32 @@ impl Blas {
         })
     }
 
-    /// `C = A B` for `batch` products of `m x k` by `k x n`, both stored as `ty` (`F16` or `BF16`),
-    /// added up in `F32` and written in `F32`. It runs after the launches before it, as they do.
-    pub fn product(
+}
+
+impl Products for Blas {
+    fn wide(&self) -> bool {
+        true
+    }
+
+    fn product(
         &self,
-        ty: DType,
+        types: Types,
         a: Dense,
         b: Dense,
         c: Dense,
         [batch, m, k, n]: [usize; 4],
     ) -> Result<()> {
-        const FLOAT: c_int = 0;
         const COMPUTE_32F: c_int = 68;
+        const COMPUTE_32F_FAST_TF32: c_int = 77;
         const DEFAULT_ALGORITHM: c_int = -1;
-        let ty = match ty {
+        let code = |ty: DType| match ty {
+            DType::F32 => 0,
             DType::F16 => 2,
             DType::BF16 => 14,
-            _ => unreachable!("{ty:?} is not a half-precision type"),
+            _ => unreachable!("{ty:?} is not a type of cuBLAS products"),
         };
+        let (ty, to) = (code(types.of), code(types.to));
+        let compute = if types.tf32 { COMPUTE_32F_FAST_TF32 } else { COMPUTE_32F };
         let int = |v: usize| {
             c_int::try_from(v)
                 .map_err(|_| Error::Device(format!("product too large for cuBLAS: {v}")))
@@ -130,6 +180,32 @@ impl Blas {
         let (one, zero) = (1.0f32, 0.0f32);
         let handle = self.handle.lock().unwrap();
         // cuBLAS stores by columns: there these buffers hold the transposes, and C^T = B^T A^T.
+        if batch == 1 {
+            // SAFETY: as below.
+            return check("cublasGemmEx", unsafe {
+                (self.f.one)(
+                    handle.0,
+                    b.flip as c_int,
+                    a.flip as c_int,
+                    int(n)?,
+                    int(m)?,
+                    int(k)?,
+                    (&raw const one).cast(),
+                    b.mem as *const c_void,
+                    ty,
+                    int(b.row)?,
+                    a.mem as *const c_void,
+                    ty,
+                    int(a.row)?,
+                    (&raw const zero).cast(),
+                    c.mem as *mut c_void,
+                    to,
+                    int(c.row)?,
+                    compute,
+                    DEFAULT_ALGORITHM,
+                )
+            });
+        }
         // SAFETY: the signature of cublas_api.h; the buffers hold the matrices described, and the
         // scalars are read before the call returns.
         check("cublasGemmStridedBatchedEx", unsafe {
@@ -151,11 +227,11 @@ impl Blas {
                 a.batch as c_longlong,
                 (&raw const zero).cast(),
                 c.mem as *mut c_void,
-                FLOAT,
+                to,
                 int(c.row)?,
                 c.batch as c_longlong,
                 int(batch)?,
-                COMPUTE_32F,
+                compute,
                 DEFAULT_ALGORITHM,
             )
         })

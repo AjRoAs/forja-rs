@@ -1,5 +1,5 @@
 //! Times every operation by itself at the sizes of an ordinary network; `scripts/bench_every_op.py` is the
-//! same for PyTorch. Usage: FORJA_FUSION=off cargo run --release --example ops -- <device> [--first] [filter]...
+//! same for PyTorch. Usage: FORJA_FUSION=off cargo run --release --example ops -- <device> [--tf32] [--first] [filter]...
 //! Prints `name<TAB>milliseconds`, the best of up to 15 runs, or with `--first` the first one, which also compiles.
 //! `--sizes` prints how many elements each result has instead, to compare with the other program.
 
@@ -72,6 +72,9 @@ fn main() -> Result<(), forja::Error> {
     let mut args = args.into_iter();
     let d = Device::open(&args.next().unwrap_or("cpu".into()))?;
     let flag = |name: &str| flags.iter().any(|f| f == name);
+    if flag("--tf32") && !d.set_tf32(true) {
+        eprintln!("{} has no TF32", d.name());
+    }
     let b = Bench {
         filter: args.collect(),
         first: flag("--first"),

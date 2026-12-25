@@ -1,0 +1,513 @@
+//! Products and convolutions on the matrix units of a GPU, which Vulkan reaches through
+//! `VK_KHR_cooperative_matrix`: the subgroup multiplies tiles of 16 x 16 `F16` values and adds them
+//! up in `F32`.
+//!
+//! The operands are first copied to tiles, each one contiguous in memory. That costs a pass over
+//! them and saves more than it costs, since a tile read from rows that are far apart touches 16
+//! cache lines. It also takes care of transposed operands, of the windows of an image and of sizes
+//! that are no multiple of 16.
+//!
+//! `BF16` and `F32` values do not fit in the range of `F16`. Every row of the first matrix and
+//! every column of the second is therefore divided by a power of two that brings its largest value
+//! to between 1 and 2, and the result multiplied by it. A value keeps 11 bits, as in TF32, unless
+//! it is over 2^15 times smaller than the largest of its row: its error is then 2^-26 of that one.
+
+use super::*;
+
+/// Side of a tile.
+const T: usize = 16;
+/// Workgroups a product should have at least; fewer leave much of a large GPU idle.
+const MIN_GROUPS: usize = 64;
+/// Shortest part of the inner axis when a product cuts it.
+const MIN_PART: usize = 256;
+/// Bytes of windows that a convolution copies at a time, and the fewest windows.
+const CHUNK: usize = 16 << 20;
+const COLUMNS: usize = 4096;
+/// Values of a column that an invocation looks through for the largest one.
+const COLUMN_PART: usize = 256;
+/// Products, each with its sum, from which `F32` operands go to the matrix units.
+const WORK: usize = 1 << 24;
+
+/// The matrix units of a device.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Units {
+    /// Invocations of a subgroup, which work on one block of the result.
+    subgroup: usize,
+    /// Tiles of a block, down and across.
+    block: [usize; 2],
+    /// Loads the next tiles before multiplying the present ones, which hides the latency of the
+    /// memory of a discrete GPU.
+    ahead: bool,
+}
+
+impl Units {
+    /// What the device must be opened with, besides [`Gpu::FEATURES`].
+    pub(super) const FEATURES: wgpu::Features =
+        wgpu::Features::SHADER_F16.union(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX);
+
+    /// `None` for an adapter without them, or with tiles of other sizes or types.
+    pub(super) fn of(adapter: &wgpu::Adapter) -> Option<Units> {
+        use wgpu::CooperativeScalarType::{F16, F32};
+        let info = adapter.get_info();
+        if info.backend != wgpu::Backend::Vulkan || !adapter.features().contains(Units::FEATURES) {
+            return None;
+        }
+        let tile = |p: &wgpu::CooperativeMatrixProperties| {
+            [p.m_size, p.n_size, p.k_size] == [T as u32; 3] && p.ab_type == F16 && p.cr_type == F32
+        };
+        let subgroup = info.subgroup_max_size as usize;
+        if !adapter.cooperative_matrix_properties().iter().any(tile) || !matches!(subgroup, 16 | 32 | 64) {
+            return None;
+        }
+        // From sweeps on an RTX 5060 Ti and a Radeon 880M.
+        let shared = info.device_type == wgpu::DeviceType::IntegratedGpu;
+        Some(Units { subgroup, block: if shared { [4, 4] } else { [4, 2] }, ahead: !shared })
+    }
+}
+
+/// Whether copying `F32` operands to tiles costs less than it saves: each value has to be used in
+/// enough products.
+pub(super) fn pays(d: &MatMul) -> bool {
+    d.batch * d.m * d.k * d.n >= WORK && d.k >= 32 && d.m.min(d.n) >= 128
+}
+
+/// How an operand is stored: `outer` rows (or columns) of `k` values, one matrix after another.
+#[derive(Clone, Copy)]
+struct Stored {
+    ty: DType,
+    batch: usize,
+    outer: usize,
+    k: usize,
+    /// The values of an outer index are contiguous, instead of those of an inner one.
+    along_k: bool,
+}
+
+/// An operand in tiles, each with its contiguous axis across.
+struct Tiled {
+    buf: Buf,
+    /// The powers of two that its outer indices were divided by.
+    scale: Option<Buf>,
+    along_k: bool,
+}
+
+/// Where the result of a product goes: element `(z, i, j)` to `z * matrix + i * row + first + j`.
+struct Place<'a> {
+    out: &'a wgpu::Buffer,
+    /// `F16` or `F32`.
+    ty: DType,
+    matrix: usize,
+    row: usize,
+    first: usize,
+}
+
+/// The WGSL type that an input of `ty` is bound as, and the function that reads element `i` of `a`.
+fn reader(ty: DType) -> (&'static str, &'static str) {
+    match ty {
+        DType::F32 => ("f32", "fn read_at(i: u32) -> f32 { return a[i]; }\n"),
+        DType::F16 => ("f16", "fn read_at(i: u32) -> f16 { return a[i]; }\n"),
+        DType::BF16 => (
+            "u32",
+            "fn read_at(i: u32) -> f32 { return bitcast<f32>((a[i / 2u] >> (16u * (i % 2u))) << 16u); }\n",
+        ),
+        _ => unreachable!("{ty:?} has no products on matrix units"),
+    }
+}
+
+/// `count` groups over three axes of a dispatch, and the numbers of groups along the first two.
+fn spread(count: usize) -> Option<[u32; 3]> {
+    let x = count.clamp(1, MAX_GROUPS);
+    let y = count.div_ceil(x).max(1);
+    (y <= MAX_GROUPS).then_some([x as u32, y as u32, 1])
+}
+
+impl Gpu {
+    /// For every outer index, the power of two that divides its largest finite value to between 1
+    /// and 2, or the smallest one without any.
+    fn scales(&self, a: &Buf, s: &Stored) -> Option<Buf> {
+        let (binding, read) = reader(s.ty);
+        // Along k a group takes a row. Across, an invocation takes a part of a column: a whole long
+        // one would leave the rest of the GPU idle.
+        let step = if s.along_k { s.k } else { s.k.min(COLUMN_PART) }.max(1);
+        let parts = s.k.div_ceil(step).max(1);
+        let rows = s.batch * parts * s.outer;
+        let source = || {
+            let body = if s.along_k {
+                "var<workgroup> part: array<u32, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {
+    let row = id.x + id.y * p[0];
+    var m = 0u;
+    if (row < p[1]) {
+        for (var l = t; l < p[3]; l += 64u) { m = max(m, size_of(row * p[3] + l)); }
+    }
+    part[t] = m;
+    workgroupBarrier();
+    for (var h = 32u; h > 0u; h /= 2u) {
+        if (t < h) { part[t] = max(part[t], part[t + h]); }
+        workgroupBarrier();
+    }
+    if (t == 0u && row < p[1]) { o[row] = scale(part[0]); }
+}"
+            } else {
+                "@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {
+    let i = (id.x + id.y * p[0]) * 64u + t;
+    if (i >= p[1]) { return; }
+    let part = i / p[2];
+    let first = part / p[5] * p[2] * p[3] + i % p[2];
+    let start = part % p[5] * p[4];
+    var m = 0u;
+    for (var l = start; l < min(p[3], start + p[4]); l++) { m = max(m, size_of(first + l * p[2])); }
+    o[i] = scale(m);
+}"
+            };
+            format!(
+                "{}{read}
+// The bits of a magnitude, which sort as the numbers do. Infinity and NaN do not count: they stay
+// what they are at any scale, and the other values of the row still have to fit.
+fn size_of(i: u32) -> u32 {{
+    let m = bitcast<u32>(read_at(i)) & 0x7fffffffu;
+    return select(m, 0u, m >= 0x7f800000u);
+}}
+fn scale(m: u32) -> f32 {{ return bitcast<f32>(max(m & 0x7f800000u, 0x800000u)); }}
+{body}",
+                header("f32", &[("a", binding)])
+            )
+        };
+        let size = spread(if s.along_k { rows } else { rows.div_ceil(64) })?;
+        let params = [size[0] as usize, rows, s.outer, s.k, step, parts].map(|v| v as u32).to_vec();
+        let key = format!("units_scale_{:?}_{}", s.ty, s.along_k);
+        let y = self.run(&key, source, &[raw(a)], params, rows, size);
+        let whole = parts == 1;
+        Some(if whole { y } else { self.reduce(DType::F32, Reduce::Max, &y, s.batch, parts, s.outer) })
+    }
+
+    /// Runs a kernel that writes tiles, two values of `F16` at a time. `body` reads value `l` along
+    /// the inner axis of the outer index `x` of matrix `z` as `f16`, from `inputs`, with the
+    /// parameters from `p[6]` on.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_tiles(
+        &self,
+        key: &str,
+        [batch, outer, k]: [usize; 3],
+        along_k: bool,
+        inputs: &[(&str, &str)],
+        body: impl FnOnce() -> String,
+        buffers: &[&Buf],
+        more: &[usize],
+    ) -> Option<Buf> {
+        let [outer_up, k_up] = [outer, k].map(|v| v.next_multiple_of(T));
+        let words = batch * outer_up * k_up / 2;
+        let source = || {
+            // Of the whole matrix: `row` along the far axis and `col` along the contiguous one.
+            let (x, l) = if along_k { ("row", "col") } else { ("col", "row") };
+            format!(
+                "enable f16;\n{head}{body}
+fn inside(z: u32, x: u32, l: u32) -> f16 {{
+    if (x >= p[2] || l >= p[3]) {{ return 0.0h; }}
+    return value(z, x, l);
+}}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let i = (id.x + id.y * p[0]) * 64u + t;
+    if (i >= p[1]) {{ return; }}
+    let tile = i / 128u;
+    let along = p[5] / 16u;
+    let across = tile / along;
+    let blocks = p[4] / 16u;
+    let row = i % 128u / 8u + 16u * {down};
+    let col = i % 8u * 2u + 16u * {right};
+    let z = across / blocks;
+    o[i] = vec2<f16>(inside(z, {x}, {l}), inside(z, {x} + {dx}u, {l} + {dl}u));
+}}",
+                head = header("vec2<f16>", inputs),
+                body = body(),
+                down = if along_k { "(across % blocks)" } else { "(tile % along)" },
+                right = if along_k { "(tile % along)" } else { "(across % blocks)" },
+                dx = !along_k as usize,
+                dl = along_k as usize,
+            )
+        };
+        let size = spread(words.div_ceil(64))?;
+        let params = [size[0] as usize, words, outer, k, outer_up, k_up];
+        let params = params.iter().chain(more).map(|&v| v as u32).collect();
+        let buffers: Vec<_> = buffers.iter().map(|b| raw(b)).collect();
+        Some(self.run(key, source, &buffers, params, words, size))
+    }
+
+    /// Copies an operand to tiles.
+    fn tiled(&self, a: &Buf, s: Stored) -> Option<Tiled> {
+        let scale = if s.ty == DType::F16 { None } else { Some(self.scales(a, &s)?) };
+        let (binding, read) = reader(s.ty);
+        let body = || {
+            let at = if s.along_k { "x * p[3] + l" } else { "l * p[2] + x" };
+            let scaled = if s.ty == DType::F16 { "v" } else { "f32(v) / s[z * p[2] + x]" };
+            format!(
+                "{read}fn value(z: u32, x: u32, l: u32) -> f16 {{
+    let v = read_at(z * p[2] * p[3] + {at});
+    return f16({scaled});
+}}"
+            )
+        };
+        let (inputs, buffers) = ([("a", binding), ("s", "f32")], [Some(a), scale.as_ref()]);
+        let buffers: Vec<&Buf> = buffers.into_iter().flatten().collect();
+        let key = format!("units_tiles_{:?}_{}", s.ty, s.along_k);
+        let sizes = [s.batch, s.outer, s.k];
+        let buf = self.copy_tiles(&key, sizes, s.along_k, &inputs[..buffers.len()], body, &buffers, &[])?;
+        Some(Tiled { buf, scale, along_k: s.along_k })
+    }
+
+    /// Copies `count` windows of every image from `first` on to tiles, as the columns of a matrix
+    /// with a row for each channel and position of the kernel. `sizes` are the scales of every
+    /// position of the images.
+    fn tiled_windows(
+        &self,
+        x: &Buf,
+        ty: DType,
+        c: &Convolution,
+        [first, count]: [usize; 2],
+        sizes: Option<&Buf>,
+    ) -> Option<Tiled> {
+        // Position `q` of the image under tap `l` of window `w`, or one past its end.
+        const AT: &str = "
+fn axis(at: u32, d: u32) -> u32 { return p[8u + 3u * at + d]; }
+fn under(w: u32, tap: u32) -> u32 {
+    let line = w / axis(2u, 2u);
+    // Before the image these wrap around, to numbers past its end.
+    let z = line / axis(2u, 1u) * axis(3u, 0u) + tap / (axis(1u, 1u) * axis(1u, 2u)) * axis(4u, 0u) - axis(5u, 0u);
+    let y = line % axis(2u, 1u) * axis(3u, 1u) + tap / axis(1u, 2u) % axis(1u, 1u) * axis(4u, 1u) - axis(5u, 1u);
+    let x = w % axis(2u, 2u) * axis(3u, 2u) + tap % axis(1u, 2u) * axis(4u, 2u) - axis(5u, 2u);
+    if (z >= axis(0u, 0u) || y >= axis(0u, 1u) || x >= axis(0u, 2u)) { return p[7]; }
+    return (z * axis(0u, 1u) + y) * axis(0u, 2u) + x;
+}
+";
+        let volume: usize = c.size.iter().product();
+        let taps: usize = c.kernel.iter().product();
+        let axes = c.axes()?;
+        let scale = match sizes {
+            None => None,
+            Some(sizes) => {
+                let source = || {
+                    format!(
+                        "{}{AT}@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let i = (id.x + id.y * p[0]) * 64u + t;
+    if (i >= p[1]) {{ return; }}
+    var m = bitcast<f32>(0x800000u);
+    for (var tap = 0u; tap < p[3]; tap++) {{
+        let q = under(p[6] + i % p[2], tap);
+        if (q < p[7]) {{ m = max(m, a[i / p[2] * p[7] + q]); }}
+    }}
+    o[i] = m;
+}}",
+                        header("f32", &[("a", "f32")])
+                    )
+                };
+                let rows = c.n * count;
+                let size = spread(rows.div_ceil(64))?;
+                let params = [size[0] as usize, rows, count, taps, 0, 0, first, volume];
+                let params = params.into_iter().chain(axes).map(|v| v as u32).collect();
+                Some(self.run("units_scale_windows", source, &[raw(sizes)], params, rows, size))
+            }
+        };
+        let (binding, read) = reader(ty);
+        let body = || {
+            let scaled = if ty == DType::F16 { "v" } else { "f32(v) / s[z * p[2] + x]" };
+            format!(
+                "{read}{AT}fn value(z: u32, x: u32, l: u32) -> f16 {{
+    let taps = axis(1u, 0u) * axis(1u, 1u) * axis(1u, 2u);
+    let q = under(p[6] + x, l % taps);
+    if (q >= p[7]) {{ return 0.0h; }}
+    let v = read_at((z * (p[3] / taps) + l / taps) * p[7] + q);
+    return f16({scaled});
+}}"
+            )
+        };
+        let (inputs, buffers) = ([("a", binding), ("s", "f32")], [Some(x), scale.as_ref()]);
+        let buffers: Vec<&Buf> = buffers.into_iter().flatten().collect();
+        let more: Vec<usize> = [first, volume].into_iter().chain(axes).collect();
+        let key = format!("units_windows_{ty:?}");
+        let sizes = [c.n, count, c.taps()];
+        let buf = self.copy_tiles(&key, sizes, false, &inputs[..buffers.len()], body, &buffers, &more)?;
+        Some(Tiled { buf, scale, along_k: false })
+    }
+
+    /// `C = A B` of tiles for `batch` matrices, or a single `A` for all of them. The inner axis goes
+    /// in parts of `step`, each to a matrix of its own.
+    fn tile_product(
+        &self,
+        units: &Units,
+        [a, b]: [&Tiled; 2],
+        shared: bool,
+        [batch, m, k, n]: [usize; 4],
+        step: usize,
+        to: Place,
+    ) -> Option<()> {
+        let [bm, bn] = units.block.map(|v| v * T);
+        let k = k.next_multiple_of(T);
+        let parts = k.div_ceil(step);
+        let size = [n.div_ceil(bn), m.div_ceil(bm), batch * parts];
+        if size.iter().any(|&g| g > MAX_GROUPS) {
+            return None;
+        }
+        let scaled = a.scale.is_some();
+        let source = || product(units, [a.along_k, b.along_k], scaled, to.ty);
+        let params = [m, n, k, step, parts, !shared as usize, to.matrix, to.row, to.first];
+        let key = format!("units_{}_{}_{scaled}_{:?}", a.along_k, b.along_k, to.ty);
+        let inputs: Vec<_> = [&a.buf, &b.buf].into_iter().chain(&a.scale).chain(&b.scale).map(raw).collect();
+        self.run_into(&key, source, to.out, &inputs, params.map(|v| v as u32).to_vec(), size.map(|v| v as u32));
+        Some(())
+    }
+
+    /// `C = A B` of operands stored as `of`, `F16`, `BF16` or `F32`, with the result in `to`, the same
+    /// or `F32`. `None` without matrix units.
+    pub(super) fn units_matmul(&self, a: &Buf, b: &Buf, [of, to]: [DType; 2], d: MatMul) -> Option<Buf> {
+        let units = self.units?;
+        let MatMul { batch, m, k, n, ta, tb } = d;
+        if batch * m * k * n == 0 {
+            return None;
+        }
+        let [bm, bn] = units.block.map(|v| v * T);
+        let groups = batch * m.div_ceil(bm) * n.div_ceil(bn);
+        // A small result with a long inner axis would leave the GPU idle: its parts are summed after.
+        let parts = (MIN_GROUPS / groups).clamp(1, k.div_ceil(MIN_PART));
+        let step = k.div_ceil(parts).next_multiple_of(T);
+        let parts = k.next_multiple_of(T).div_ceil(step);
+        let a = self.tiled(a, Stored { ty: of, batch, outer: m, k, along_k: !ta })?;
+        let b = self.tiled(b, Stored { ty: of, batch, outer: n, k, along_k: tb })?;
+        // Two `BF16` values share a word, which different groups would write.
+        let made = if parts > 1 || to == DType::BF16 { DType::F32 } else { to };
+        let out = self.alloc(made.words(batch * parts * m * n));
+        let place = Place { out: out.buf.as_ref()?, ty: made, matrix: m * n, row: n, first: 0 };
+        self.tile_product(&units, [&a, &b], false, [batch, m, k, n], step, place)?;
+        let y: Buf = Arc::new(out);
+        let y = if parts > 1 { self.reduce(DType::F32, Reduce::Sum, &y, batch, parts, m * n) } else { y };
+        Some(if to == made { y } else { self.cast(&y, DType::F32, to, batch * m * n) })
+    }
+
+    /// [`Backend::conv`] forward, as a product of the copied windows. `None` without matrix units and
+    /// where `F32` is faster.
+    pub(super) fn units_conv(&self, x: &Buf, weight: &Buf, [of, to]: [DType; 2], c: &Convolution) -> Option<Buf> {
+        let units = self.units?;
+        if !c.fits() || !c.worth_copying() || c.plain_3x3() || of == DType::F32 && c.products() < WORK {
+            return None;
+        }
+        let (k, plane) = (c.taps(), c.plane());
+        let volume = c.size.iter().product();
+        let a = self.tiled(weight, Stored { ty: of, batch: 1, outer: c.out, k, along_k: true })?;
+        let positions = Stored { ty: of, batch: c.n, outer: volume, k: c.c, along_k: false };
+        let sizes = if of == DType::F16 { None } else { Some(self.scales(x, &positions)?) };
+        let made = if to == DType::BF16 { DType::F32 } else { to };
+        let len = c.n * c.out * plane;
+        let out = self.alloc(made.words(len));
+        let step = (CHUNK / (2 * k * c.n)).max(COLUMNS).next_multiple_of(units.block[1] * T);
+        for first in (0..plane).step_by(step) {
+            let count = step.min(plane - first);
+            let b = self.tiled_windows(x, of, c, [first, count], sizes.as_ref())?;
+            let place = Place { out: out.buf.as_ref()?, ty: made, matrix: c.out * plane, row: plane, first };
+            self.tile_product(&units, [&a, &b], true, [c.n, c.out, k, count], k.next_multiple_of(T), place)?;
+        }
+        let y: Buf = Arc::new(out);
+        Some(if to == made { y } else { self.cast(&y, DType::F32, to, len) })
+    }
+}
+
+/// The product of tiles: a subgroup makes a block of the result, over a part of k.
+///
+/// Parameters: m, n, k in whole tiles, k of a part, parts, whether there is an A for each matrix, and
+/// [`Place`].
+fn product(u: &Units, along: [bool; 2], scaled: bool, to: DType) -> String {
+    let [down, across] = u.block;
+    let mut inputs = vec![("a", "f16"), ("b", "f16")];
+    if scaled {
+        inputs.extend([("sa", "f32"), ("sb", "f32")]);
+    }
+    let (out, narrow) = if to == DType::F16 { ("f16", "f16") } else { ("f32", "") };
+    let mut s = format!(
+        "enable f16;\nenable wgpu_cooperative_matrix;\n{}
+var<workgroup> w: array<f32, 256>;
+// By two powers of two whose product may not be a number of this type.
+fn grown(v: f32, x: f32, y: f32) -> f32 {{
+    if ((x > 1.0) == (y > 1.0)) {{ return v * x * y; }}
+    return v * (x * y);
+}}
+@compute @workgroup_size({})
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let m = p[0]; let n = p[1]; let k = p[2];
+    let z = id.z / p[4];
+    let za = z * p[5];
+    let start = id.z % p[4] * p[3];
+    let end = min(k, start + p[3]);
+    let tm = (m + 15u) / 16u; let tn = (n + 15u) / 16u;
+    let i = id.y * {down}u; let j = id.x * {across}u;\n",
+        header(out, &inputs),
+        u.subgroup,
+    );
+    // Tiles past the end repeat the last one and are not written.
+    for r in 0..down {
+        s += &format!("    let ia{r} = (za * tm + min(i + {r}u, tm - 1u)) * k * 16u;\n");
+    }
+    for c in 0..across {
+        s += &format!("    let ib{c} = (z * tn + min(j + {c}u, tn - 1u)) * k * 16u;\n");
+    }
+    for r in 0..down {
+        for c in 0..across {
+            s += &format!("    var r{r}_{c} = coop_mat16x16<f32, C>();\n");
+        }
+    }
+    // Rows across: A is stored by rows if its tiles run along k, B if they do not.
+    let load = |to: &str, keep: &str, l: &str| {
+        let mut s = String::new();
+        let sides = [("a", "A", down, along[0]), ("b", "B", across, !along[1])];
+        for (name, role, count, by_rows) in sides {
+            let turned = if by_rows { "T" } else { "" };
+            for x in 0..count {
+                s += &format!("        let {to}i{name}{x} = i{name}{x} + {l} * 16u;\n");
+                s += &format!(
+                    "        {keep} {to}{name}{x} = coopLoad{turned}<coop_mat16x16<f16, {role}>>(&{name}[{to}i{name}{x}], 16u);\n"
+                );
+            }
+        }
+        s
+    };
+    if u.ahead {
+        s += &load("t", "var", "start");
+    }
+    s += "    for (var l = start; l < end; l += 16u) {\n";
+    if u.ahead {
+        s += "        let next = select(l, l + 16u, l + 16u < end);\n";
+        s += &load("n", "let", "next");
+    } else {
+        s += &load("t", "let", "l");
+    }
+    for r in 0..down {
+        for c in 0..across {
+            s += &format!("        r{r}_{c} = coopMultiplyAdd(ta{r}, tb{c}, r{r}_{c});\n");
+        }
+    }
+    if u.ahead {
+        for (name, count) in [("a", down), ("b", across)] {
+            for x in 0..count {
+                s += &format!("        t{name}{x} = n{name}{x};\n");
+            }
+        }
+    }
+    s += "    }\n    let to = id.z * p[6] + p[8];\n";
+    let value = if scaled { "grown(w[e], sa[za * m + row], sb[z * n + col])" } else { "w[e]" };
+    for r in 0..down {
+        for c in 0..across {
+            s += &format!(
+                "    coopStoreT(r{r}_{c}, &w[0], 16u);
+    workgroupBarrier();
+    for (var e = t; e < 256u; e += {}u) {{
+        let row = (i + {r}u) * 16u + e / 16u;
+        let col = (j + {c}u) * 16u + e % 16u;
+        if (row < m && col < n) {{ o[to + row * p[7] + col] = {narrow}({value}); }}
+    }}
+    workgroupBarrier();\n",
+                u.subgroup
+            );
+        }
+    }
+    s + "}"
+}

@@ -839,11 +839,17 @@ impl Backend for Fuser {
     fn half_products(&self, ty: DType) -> bool {
         self.inner.half_products(ty)
     }
-    fn matmul_half(&self, a: &Buf, b: &Buf, ty: DType, d: MatMul) -> Option<Buf> {
-        self.inner.matmul_half(&self.force(a), &self.force(b), ty, d)
+    fn set_tf32(&self, on: bool) -> bool {
+        self.inner.set_tf32(on)
     }
-    fn conv2d_half(&self, x: &Buf, weight: &Buf, ty: DType, c: Conv) -> Option<Buf> {
-        self.inner.conv2d_half(&self.force(x), &self.force(weight), ty, c)
+    fn tf32(&self) -> bool {
+        self.inner.tf32()
+    }
+    fn matmul_half(&self, a: &Buf, b: &Buf, types: [DType; 2], d: MatMul) -> Option<Buf> {
+        self.inner.matmul_half(&self.force(a), &self.force(b), types, d)
+    }
+    fn conv(&self, a: &Buf, b: &Buf, types: [DType; 2], c: &Convolution, pass: Pass) -> Option<Buf> {
+        self.inner.conv(&self.force(a), &self.force(b), types, c, pass)
     }
     fn convolve(&self, a: &Buf, b: &Buf, f: Fold, out_groups: [usize; 2], pass: Pass) -> Option<Buf> {
         self.inner.convolve(&self.force(a), &self.force(b), f, out_groups, pass)

@@ -1,37 +1,50 @@
-//! Products, convolutions and attention on `F16` or `BF16` operands, for a driver that has a
-//! library for them ([`cublas`]). Sums and results are in `F32`.
+//! Products and convolutions through the libraries of the vendor ([`cublas`], [`cudnn`]), and
+//! those of `F16` or `BF16` operands, which only they compute faster than `F32`.
 
-use super::cublas::{Blas, Dense};
+use super::cublas::{Dense, Products, Types};
 use super::*;
 
-/// The windows of an image `[c, h, w]` as the columns of a matrix, some at a time, with zeros around
-/// the image. A row of the matrix is a channel shifted by one position of the kernel, so both reads
-/// and writes run along memory.
+/// The windows of an image `[c, *size]` as the columns of a matrix, some at a time, with zeros
+/// around the image. A row of the matrix is a channel shifted by one position of the kernel, so both
+/// reads and writes run along memory. Elements of 2 bytes go in pairs, those of 4 one by one.
 ///
-/// Parameters: words per row, groups per row, columns, first window, first element of the image,
-/// `h`, `w`, `kh`, `kw`, windows across, stride, padding.
+/// Parameters: words per row, groups per row, columns, first window, first element of the image, and
+/// then by axis its size, the kernel, the windows, stride, dilation and padding.
 const WINDOWS: &str = "\
-FN idx window_at(GLOBAL const ushort* a, Params p, idx y, idx x) {
-    // Before the image these wrap around, to numbers past its end.
-    return y < p.v[5] && x < p.v[6] ? a[y * p.v[6] + x] : 0;
+#define AXIS(at, d) p.v[5 + 3 * (at) + (d)]
+#define WINDOWS_KERNEL(name, T, PER) \\
+KERNEL name(GLOBAL idx* o, GLOBAL const T* a, Params p) { \\
+    idx words = p.v[0]; \\
+    idx row = GROUP_ID / p.v[1], i = GROUP_ID % p.v[1] * (GROUP * 8) + LOCAL_ID; \\
+    idx k1 = AXIS(1, 1), k2 = AXIS(1, 2), taps = AXIS(1, 0) * k1 * k2, tap = row % taps; \\
+    /* Before the image these wrap around, to numbers past its end. */ \\
+    idx z0 = tap / (k1 * k2) * AXIS(4, 0) - AXIS(5, 0); \\
+    idx y0 = tap / k2 % k1 * AXIS(4, 1) - AXIS(5, 1); \\
+    idx x0 = tap % k2 * AXIS(4, 2) - AXIS(5, 2); \\
+    a += p.v[4] + row / taps * AXIS(0, 0) * AXIS(0, 1) * AXIS(0, 2); \\
+    o += row * words; \\
+    for (int j = 0; j < 8 && i < words; j++, i += GROUP) { \\
+        idx at = p.v[3] + PER * i, line = at / AXIS(2, 2), lx = at - line * AXIS(2, 2), v = 0; \\
+        for (int e = 0; e < PER; e++) { \\
+            idx z = line / AXIS(2, 1) * AXIS(3, 0) + z0, y = line % AXIS(2, 1) * AXIS(3, 1) + y0; \\
+            idx x = lx * AXIS(3, 2) + x0; \\
+            bool in = PER * i + e < p.v[2] && z < AXIS(0, 0) && y < AXIS(0, 1) && x < AXIS(0, 2); \\
+            if (in) v |= (idx)a[(z * AXIS(0, 1) + y) * AXIS(0, 2) + x] << (16 * e); \\
+            if (++lx == AXIS(2, 2)) { lx = 0; line++; } \\
+        } \\
+        o[i] = v; \\
+    } \\
 }
-KERNEL windows_half(GLOBAL idx* o, GLOBAL const ushort* a, Params p) {
-    idx words = p.v[0], kh = p.v[7], kw = p.v[8], across = p.v[9], stride = p.v[10];
-    idx row = GROUP_ID / p.v[1], i = GROUP_ID % p.v[1] * (GROUP * 8) + LOCAL_ID;
-    idx y0 = row / kw % kh - p.v[11], x0 = row % kw - p.v[11];
-    a += p.v[4] + row / (kh * kw) * p.v[5] * p.v[6];
-    o += row * words;
-    for (int j = 0; j < 8 && i < words; j++, i += GROUP) {
-        idx at = p.v[3] + 2 * i, ly = at / across, lx = at - ly * across;
-        idx v = window_at(a, p, ly * stride + y0, lx * stride + x0);
-        if (++lx == across) { lx = 0; ly++; }
-        if (2 * i + 1 < p.v[2]) v |= window_at(a, p, ly * stride + y0, lx * stride + x0) << 16;
-        o[i] = v;
-    }
-}
+WINDOWS_KERNEL(windows_half, ushort, 2)
+WINDOWS_KERNEL(windows_word, idx, 1)
 ";
 /// PTX of [`WINDOWS`] for `compute_50`, built by the test `build_half_ptx`.
 const PTX: &str = include_str!("../../../assets/cuda/half.ptx");
+/// Products, each with its sum, from which a convolution in `F32` goes to cuDNN: opening it takes
+/// as long as thousands of smaller ones.
+const CONV_WORK: usize = 1 << 24;
+/// The same for products of `F32` matrices and cuBLAS.
+const PRODUCT_WORK: usize = 1 << 24;
 /// Windows multiplied at a time: at least so many, and otherwise as many as fit in these bytes.
 /// cuBLAS is up to twice slower with much longer matrices.
 const COLUMNS: usize = 8192;
@@ -46,100 +59,189 @@ fn dense(mem: u64, rows: usize, cols: usize, flip: bool) -> Dense {
     }
 }
 
+/// Whether the method of Winograd in `F32` beats the matrix units: it loses with many channels and
+/// few pixels.
+fn winograd_wins(c: &Convolution) -> bool {
+    c.c.max(c.out) <= 320 || c.n * c.plane() >= 2048
+}
+
+/// Whether the kernels of forja beat cuDNN, from sweeps on an RTX 5060 Ti. Its engines that may give
+/// other bits each time do not count: see [`cudnn`].
+fn own_is_faster(c: &Convolution, pass: Pass, ty: DType, tf32: bool) -> bool {
+    let depthwise = c.groups > 1 && c.groups == c.c && c.groups == c.out;
+    // Kernels of 3 have the method of Winograd, which in exact `F32` always wins.
+    let short = c.groups == 1 && c.stride == [1; 3] && c.kernel.iter().all(|k| [1, 3].contains(k)) && c.taps() > c.c;
+    let winograd = short && winograd_wins(c);
+    match (ty, tf32) {
+        // Two axes by channels are the only ones where cuDNN is much faster.
+        (DType::F32, false) => !(depthwise && pass == Pass::Forward && c.kernel[1].min(c.kernel[2]) > 1),
+        (DType::F32, true) => match pass {
+            Pass::Forward => winograd,
+            Pass::InputGrad => winograd || depthwise || c.stride != [1; 3] && c.kernel.iter().any(|&k| k >= 5),
+            Pass::WeightGrad => winograd && c.kernel[0] == 3 || depthwise,
+        },
+        // The only one that takes longer in half precision, 20 times.
+        _ => pass == Pass::WeightGrad && depthwise,
+    }
+}
+
 impl Native {
-    fn half_product(&self, blas: &Blas, ty: DType, [a, b, c]: [Dense; 3], sizes: [usize; 4]) {
+    fn library_product(&self, blas: &dyn Products, types: Types, [a, b, c]: [Dense; 3], sizes: [usize; 4]) {
         let launch = || {
             // The library may wait for the GPU.
             self.0.driver.flush()?;
-            blas.product(ty, a, b, c, sizes)
+            blas.product(types, a, b, c, sizes)
         };
         let done = self.with_room(|| self.timed(false, || "cublas product".into(), launch));
-        self.check("half-precision product", done);
+        self.check("product", done);
     }
 
-    pub(super) fn half_matmul(&self, a: &Buf, b: &Buf, ty: DType, d: MatMul) -> Option<Buf> {
+
+    /// Whether cuBLAS, if there is one, multiplies matrices of `F32` sooner than the kernels of forja.
+    /// Those win while the inner axis is short, unless the matrix units do the work.
+    pub(super) fn library_pays(&self, [batch, m, k, n]: [usize; 4], tf32: bool) -> bool {
+        // Vectors have kernels of their own.
+        batch * m * k * n >= PRODUCT_WORK && m.min(n) >= 32 && k >= if tf32 { 32 } else { 128 }
+    }
+
+    /// [`Native::product`] through cuBLAS, for matrices whose rows or columns are contiguous. False,
+    /// with nothing done, for others, for small ones and without the library.
+    pub(super) fn library_grids(
+        &self,
+        [(a, sa), (b, sb)]: [(u64, &Operand); 2],
+        (out, c): (u64, &Operand),
+        sizes: [usize; 4],
+        tf32: bool,
+    ) -> bool {
+        let [batch, m, k, n] = sizes;
+        if !self.library_pays(sizes, tf32) {
+            return false;
+        }
+        let Some(blas) = self.0.driver.blas().filter(|b| b.wide()) else { return false };
+        // B comes as `n x k`: reading it as `k x n` is the transpose.
+        let matrix = |mem: u64, o: &Operand, turned: bool| {
+            let one = |axes: &[usize; 5]| axes[0] == 1 && axes[2] == 0 && axes[3] == 0;
+            if !one(&o.outer) || !one(&o.inner) {
+                return None;
+            }
+            let (row, col) = (o.outer[4], o.inner[4]);
+            let (step, flip) = match (row, col) {
+                (row, 1) => (row, turned),
+                (1, col) => (col, !turned),
+                _ => return None,
+            };
+            Some(Dense { mem: mem + 4 * o.offset as u64, row: step, batch: o.batch, flip })
+        };
+        let (Some(a), Some(b), Some(c)) = (matrix(a, sa, false), matrix(b, sb, true), matrix(out, c, false)) else {
+            return false;
+        };
+        let types = Types { of: DType::F32, to: DType::F32, tf32 };
+        if c.flip {
+            // C^T = B^T A^T.
+            let turn = |x: Dense| Dense { flip: !x.flip, ..x };
+            self.library_product(blas, types, [turn(b), turn(a), turn(c)], [batch, n, k, m]);
+        } else {
+            self.library_product(blas, types, [a, b, c], sizes);
+        }
+        true
+    }
+
+    pub(super) fn half_matmul(&self, a: &Buf, b: &Buf, [of, to]: [DType; 2], d: MatMul) -> Option<Buf> {
         let blas = self.0.driver.blas()?;
-        let MatMul {
-            batch,
-            m,
-            k,
-            n,
-            ta,
-            tb,
-        } = d;
-        let out = self.alloc(batch * m * n);
+        let MatMul { batch, m, k, n, ta, tb } = d;
+        let out = self.alloc(to.words(batch * m * n));
         let sides = |rows, cols, flip| if flip { (cols, rows) } else { (rows, cols) };
         let ((ar, ac), (br, bc)) = (sides(m, k, ta), sides(k, n, tb));
-        let matrices = [
-            dense(raw(a), ar, ac, ta),
-            dense(raw(b), br, bc, tb),
-            dense(out.mem, m, n, false),
-        ];
-        self.half_product(blas, ty, matrices, [batch, m, k, n]);
+        let matrices = [dense(raw(a), ar, ac, ta), dense(raw(b), br, bc, tb), dense(out.mem, m, n, false)];
+        self.library_product(blas, Types { of, to, tf32: false }, matrices, [batch, m, k, n]);
         Some(Arc::new(out))
     }
 
-    /// The windows go through memory, some at a time, except for 1x1 kernels: the image is then
-    /// already the matrix.
-    pub(super) fn half_conv2d(&self, x: &Buf, weight: &Buf, ty: DType, c: Conv) -> Option<Buf> {
+    /// [`Backend::conv`]: through cuDNN if it is there and returns the type asked for, or else, for
+    /// the matrix units alone, as a product of the copied windows.
+    pub(super) fn library_conv(
+        &self,
+        a: &Buf,
+        b: &Buf,
+        [of, to]: [DType; 2],
+        c: &Convolution,
+        pass: Pass,
+    ) -> Option<Buf> {
+        let wide = of == DType::F32;
+        let tf32 = wide && self.tf32();
+        if !c.fits() || wide && c.products() < CONV_WORK {
+            return None;
+        }
+        if own_is_faster(c, pass, of, tf32) {
+            return None;
+        }
+        if of == to && let Some(dnn) = self.0.driver.dnn() {
+            let [image, kernel, result] = c.lens();
+            let len = match pass {
+                Pass::Forward => result,
+                Pass::InputGrad => image,
+                Pass::WeightGrad => kernel,
+            };
+            let out = self.alloc(to.words(len));
+            let key = cudnn::Key { ty: of, tf32, shape: *c, pass };
+            let launch = || {
+                self.0.driver.flush()?;
+                dnn.run(&key, [raw(a), raw(b), out.mem], |bytes| self.alloc(bytes.div_ceil(4)))
+            };
+            let done = self.with_room(|| self.timed(false, || "cudnn convolution".into(), launch));
+            if self.check("convolution", done) {
+                return Some(Arc::new(out));
+            }
+        }
+        let matrix_units = (!wide || tf32) && c.worth_copying();
+        (matrix_units && pass == Pass::Forward).then(|| self.conv_windows(a, b, [of, to], c))?
+    }
+
+    /// The windows go through memory, some at a time, except for kernels of one element: the image is
+    /// then already the matrix.
+    fn conv_windows(&self, x: &Buf, weight: &Buf, [of, into]: [DType; 2], c: &Convolution) -> Option<Buf> {
         let blas = self.0.driver.blas()?;
-        let (lh, lw, k) = (c.lh(), c.lw(), c.c * c.kh * c.kw);
-        let (plane, image) = (lh * lw, c.c * c.h * c.w);
-        let plain = c.kh * c.kw == 1 && c.stride == 1 && c.padding == 0;
-        let windows = Kernel {
-            name: "windows_half".into(),
-            c: Some(WINDOWS.into()),
-            ptx: Some(PTX.into()),
-            ..Default::default()
-        };
-        let windows = self.kernel(&windows)?;
-        let out = self.alloc(c.n * c.out * plane);
+        if blas.wide() && c.plain_3x3() && winograd_wins(c) {
+            return None;
+        }
+        // cuBLAS cuts long inner axes and keeps what it has so far in the type of the result.
+        let to = if blas.wide() { DType::F32 } else { into };
+        let types = Types { of, to, tf32: of == DType::F32 };
+        let bytes = |ty: DType| if ty == DType::F32 { 4 } else { 2 };
+        let (k, plane, axes) = (c.taps(), c.plane(), c.axes()?);
+        let image = c.c * c.size.iter().product::<usize>();
+        let plain = k == c.c && c.stride == [1; 3] && c.padding == [(0, 0); 3];
+        let name = if of == DType::F32 { "windows_word" } else { "windows_half" };
+        let copy = Kernel { name: name.into(), c: Some(WINDOWS.into()), ptx: Some(PTX.into()), ..Default::default() };
+        let copy = self.kernel(&copy)?;
+        let out = self.alloc(to.words(c.n * c.out * plane));
         let kernel = dense(raw(weight), c.out, k, false);
-        let step = (CHUNK / (2 * k)).max(COLUMNS).min(plane);
+        let per = 4 / bytes(of);
+        let step = (CHUNK / (bytes(of) * k)).max(COLUMNS).min(plane);
         for i in 0..c.n {
             for first in (0..plane).step_by(step) {
                 let columns = step.min(plane - first);
-                let words = columns.div_ceil(2);
+                let words = columns.div_ceil(per);
                 // Kept until the product is launched: then its memory can be used again.
                 let part;
                 let matrix = if plain {
-                    Dense {
-                        mem: raw(x) + 2 * (i * image + first) as u64,
-                        row: plane,
-                        batch: 0,
-                        flip: false,
-                    }
+                    let mem = raw(x) + (bytes(of) * (i * image + first)) as u64;
+                    Dense { mem, row: plane, batch: 0, flip: false }
                 } else {
                     let groups = words.div_ceil(self.0.driver.group() * 8);
-                    let p = [
-                        words,
-                        groups,
-                        columns,
-                        first,
-                        i * image,
-                        c.h,
-                        c.w,
-                        c.kh,
-                        c.kw,
-                        lw,
-                        c.stride,
-                        c.padding,
-                    ];
+                    let head = [words, groups, columns, first, i * image];
                     part = self.alloc(k * words);
-                    self.launch(windows, &[part.mem, raw(x)], params(p), k * groups);
-                    dense(part.mem, k, 2 * words, false)
+                    let p = params(head.into_iter().chain(axes));
+                    self.launch(copy, &[part.mem, raw(x)], p, k * groups);
+                    dense(part.mem, k, per * words, false)
                 };
-                let to = out.mem + 4 * (i * c.out * plane + first) as u64;
-                let result = Dense {
-                    mem: to,
-                    row: plane,
-                    batch: 0,
-                    flip: false,
-                };
-                self.half_product(blas, ty, [kernel, matrix, result], [1, c.out, k, columns]);
+                let mem = out.mem + (bytes(to) * (i * c.out * plane + first)) as u64;
+                let result = Dense { mem, row: plane, batch: 0, flip: false };
+                self.library_product(blas, types, [kernel, matrix, result], [1, c.out, k, columns]);
             }
         }
-        Some(Arc::new(out))
+        let out: Buf = Arc::new(out);
+        Some(if to == into { out } else { self.cast(&out, to, into, c.n * c.out * plane) })
     }
 
     /// [`Backend::attention`] for many queries, with both products in `ty`.
@@ -163,6 +265,7 @@ impl Native {
             ..
         } = a;
         let (all, m) = (batch * kv_heads, heads / kv_heads * tq);
+        let types = Types { of: ty, to: DType::F32, tf32: false };
         let stored = |b: &Buf, from: DType, len: usize| {
             if from == ty {
                 return b.clone();
@@ -183,7 +286,7 @@ impl Native {
             kept(&k, true),
             dense(scores.mem, m, tk, false),
         ];
-        self.half_product(blas, ty, matrices, [all, m, d, tk]);
+        self.library_product(blas, types, matrices, [all, m, d, tk]);
         let scores: Buf = Arc::new(scores);
         self.softmax_scores(&scores, a);
         let scores = stored(&scores, DType::F32, all * m * tk);
@@ -193,7 +296,7 @@ impl Native {
             kept(&v, false),
             dense(out.mem, m, d, false),
         ];
-        self.half_product(blas, ty, matrices, [all, m, tk, d]);
+        self.library_product(blas, types, matrices, [all, m, tk, d]);
         Some(Arc::new(out))
     }
 }

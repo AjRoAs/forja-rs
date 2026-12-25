@@ -440,7 +440,7 @@ impl Native {
             let c = Grid { offset: i * points * pairs, ..Grid::dense(w.out, from.channels * taps) };
             let operand = |g: &Grid, batch: usize| Operand::new(g, batch).expect("at most two axes");
             let inputs = [(grad.mem, operand(&a, w.out * k)), (image.mem, operand(&b, from.channels * from.depth * part))];
-            self.product(inputs, operand(&c, pairs), [points, w.out, k, from.channels * taps], Some(&sums));
+            self.product(inputs, operand(&c, pairs), [points, w.out, k, from.channels * taps], Some(&sums), false);
         }
         if parts > 1 {
             sums = self.reduce(DType::F32, Reduce::Sum, &sums, 1, parts, points * pairs);

@@ -48,6 +48,7 @@ suite! {
     dtypes "../../../tests/dtypes.rs"
     gpu_agreement "../../../tests/gpu_agreement.rs"
     in_place "../../../tests/in_place.rs"
+    half "../../../tests/half.rs"
     linalg "../../../tests/linalg.rs"
     losses "../../../tests/losses.rs"
     movement "../../../tests/movement.rs"

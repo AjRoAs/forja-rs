@@ -1262,8 +1262,11 @@ impl Backend for Cpu {
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
         let _span = host("matmul");
         let (a, b) = (data(a), data(b));
-        let mut out = scratch(d.batch * d.m * d.n);
         let mkn = [d.m, d.k, d.n];
+        if d.batch * d.m * d.n == 1 {
+            return buf(vec![cpu_vector::dot(&a[..d.k], &b[..d.k])]);
+        }
+        let mut out = scratch(d.batch * d.m * d.n);
         if d.batch == 1 && !d.ta && d.tb && cpu_float::wins(mkn) {
             cpu_float::product(&a[..d.m * d.k], b, mkn, &mut out);
         } else if d.batch == 1 && !d.ta && d.tb && d.m * d.k * d.n > 8 * PAR {

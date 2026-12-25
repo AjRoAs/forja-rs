@@ -20,6 +20,7 @@ mod cpu_packed;
 mod cpu_recurrent;
 pub mod choice;
 pub mod curve;
+mod cpu_vector;
 #[cfg(any(feature = "native", feature = "npu"))]
 pub(crate) mod dynlib;
 pub(crate) mod elements;
@@ -56,6 +57,8 @@ mod known;
 pub(crate) mod shard;
 pub(crate) mod simd;
 pub(crate) mod threads;
+#[cfg(any(feature = "gpu", feature = "native"))]
+mod vectors;
 #[cfg(all(feature = "webgl", target_arch = "wasm32", not(target_feature = "atomics")))]
 pub mod webgl;
 #[cfg(all(feature = "npu", target_os = "linux", target_arch = "x86_64"))]
@@ -263,6 +266,15 @@ impl View {
                 dense
             })
     }
+    /// The window in pairs of elements, if it is a run of them that starts at a pair.
+    pub(crate) fn run_of_pairs(&self) -> Option<View> {
+        let run = View { offset: 0, ..self.clone() }.is_whole(self.len());
+        (run && !self.is_empty() && self.offset.is_multiple_of(2)).then(|| View {
+            offset: self.offset / 2,
+            sizes: vec![self.len().div_ceil(2)],
+            strides: vec![1],
+        })
+    }
 }
 
 /// Batched product `C[b] = op(A[b]) op(B[b])`, with `C[b]` of `m x n` and `k` the inner size.
@@ -333,8 +345,9 @@ impl Fold {
     }
 }
 
-/// Which pass of [`Backend::depthwise`] or [`Backend::convolve`]: its inputs and output, with the geometry of a [`Fold`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Which pass of [`Backend::depthwise`], [`Backend::convolve`] or [`Backend::conv`]: its inputs and
+/// output, with the geometry of a [`Fold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pass {
     /// Image `[n, c, *size]` and kernel `[c, *kernel]` to `[n, c, *windows]`. For `convolve` the
     /// kernel is `[out, c / groups, *kernel]` and the output has `out` channels.
@@ -346,7 +359,7 @@ pub enum Pass {
 }
 
 /// A cross-correlation over up to three spatial axes, unused ones first and of size 1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Convolution {
     pub n: usize,
     pub c: usize,
@@ -375,6 +388,47 @@ impl Convolution {
             out[d] = size[d].checked_sub(span + 1)?.checked_div(self.stride[d])? + 1;
         }
         Some(out)
+    }
+    /// Whether the kernel fits, the groups divide the channels and nothing is empty.
+    pub(crate) fn fits(&self) -> bool {
+        let groups = self.groups > 0 && self.c.is_multiple_of(self.groups) && self.out.is_multiple_of(self.groups);
+        let sizes = [self.n, self.c, self.out].into_iter().chain(self.size).chain(self.kernel).chain(self.dilation);
+        groups && sizes.min() > Some(0) && self.windows().is_some()
+    }
+    /// Weights of a filter.
+    pub(crate) fn taps(&self) -> usize {
+        self.c / self.groups * self.kernel.iter().product::<usize>()
+    }
+    /// Outputs of a channel.
+    #[cfg(any(feature = "gpu", feature = "native"))]
+    pub(crate) fn plane(&self) -> usize {
+        self.windows().map_or(0, |w| w.iter().product())
+    }
+    /// Products of a pass, each with its sum.
+    #[cfg(any(feature = "gpu", feature = "native"))]
+    pub(crate) fn products(&self) -> usize {
+        self.n * self.out * self.plane() * self.taps()
+    }
+    /// Whether matrix units gain more than it costs to copy the windows, which takes as many passes
+    /// over the image as the kernel has positions. From sweeps on an RTX 5060 Ti and a Radeon 880M.
+    #[cfg(any(feature = "gpu", feature = "native"))]
+    pub(crate) fn worth_copying(&self) -> bool {
+        self.groups == 1 && self.kernel.iter().product::<usize>() <= 9
+    }
+    /// 3x3 without stride or dilation, which the method of Winograd computes in `F32` sooner than
+    /// most matrix units.
+    #[cfg(any(feature = "gpu", feature = "native"))]
+    pub(crate) fn plain_3x3(&self) -> bool {
+        self.kernel == [1, 3, 3] && self.stride == [1; 3] && self.dilation == [1; 3]
+    }
+    /// What a kernel that copies windows has to know: the sizes of the image, the kernel and the
+    /// result, stride, dilation and the padding before each axis. That after it only decides how
+    /// many windows there are.
+    #[cfg(any(feature = "gpu", feature = "native"))]
+    pub(crate) fn axes(&self) -> Option<[usize; 18]> {
+        let before = self.padding.map(|p| p.0);
+        let axes = [self.size, self.kernel, self.windows()?, self.stride, self.dilation, before];
+        Some(std::array::from_fn(|i| axes[i / 3][i % 3]))
     }
     /// That of an image that already has its padding.
     #[cfg(feature = "native")]
@@ -878,17 +932,30 @@ pub trait Backend: Send + Sync {
     fn matmul_packed(&self, _a: &Buf, _w: &Buf, _ty: DType, _mkn: [usize; 3]) -> Option<Buf> {
         None
     }
-    /// Whether [`Backend::matmul_half`] and [`Backend::conv2d_half`] run for `ty`, `F16` or
-    /// `BF16`, which means that they are faster than products in `F32`.
+    /// Rounds the operands of large `F32` products and convolutions to TF32 from now on, where that
+    /// is faster: see [`Device::set_tf32`](crate::Device::set_tf32). False if this backend never
+    /// does.
+    fn set_tf32(&self, _on: bool) -> bool {
+        false
+    }
+    fn tf32(&self) -> bool {
+        false
+    }
+    /// Whether [`Backend::matmul_half`] runs for `ty`, `F16` or `BF16`, which means that it is
+    /// faster than products in `F32`.
     fn half_products(&self, _ty: DType) -> bool {
         false
     }
-    /// [`Backend::matmul`] of operands stored as `ty`, added up and returned in `F32`.
-    fn matmul_half(&self, _a: &Buf, _b: &Buf, _ty: DType, _d: MatMul) -> Option<Buf> {
+    /// [`Backend::matmul`] of operands stored as the first type, `F16` or `BF16`, added up in `F32`
+    /// and returned as the second: the same or `F32`.
+    fn matmul_half(&self, _a: &Buf, _b: &Buf, _types: [DType; 2], _d: MatMul) -> Option<Buf> {
         None
     }
-    /// [`Backend::conv2d`] of operands stored as `ty`, added up and returned in `F32`.
-    fn conv2d_half(&self, _x: &Buf, _weight: &Buf, _ty: DType, _c: Conv) -> Option<Buf> {
+    /// A convolution or one of its gradients, as [`Pass`] says, in one pass and without copying a
+    /// padded image. The operands are stored as the first type, `F32`, `F16` or `BF16`, and the
+    /// result as the second: the same or `F32`. `None` as for [`Backend::softmax`], also for a
+    /// gradient alone.
+    fn conv(&self, _a: &Buf, _b: &Buf, _types: [DType; 2], _c: &Convolution, _pass: Pass) -> Option<Buf> {
         None
     }
     /// Softmax, or its logarithm, over the middle axis of `[outer, n, inner]` in one pass.

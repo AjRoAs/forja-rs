@@ -375,7 +375,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `softmax` | máximo, exponencial, suma y división | ✅ | ✅ | ✅ último eje, sin logaritmo |
 | `concat` | dos rellenos y una suma | ✅ | | ✅ |
 | `conv2d` | ventanas y producto | ✅ | ✅ | ✅ |
-| `matmul_half`, `conv2d_half` | producto en `f16` o `bf16` ([media precisión](#media-precisión-en-cuda)) | | CUDA con cuBLAS | |
+| `matmul_half`, `conv` | productos y convoluciones en `f16`, `bf16` o TF32 ([media precisión](#media-precisión-y-tf32)) | | CUDA con cuBLAS y cuDNN, HIP con rocBLAS | Vulkan con matrices cooperativas |
 | `conv2d_input_grad`, `conv2d_weight_grad`, `max_pool2d`, `max_pool2d_grad`, `depthwise`, `normalize`, `lstm_cell` | ver el trait | ✅ | ✅ | ✅ |
 | `convolve` | convolución con grupos, dilatación o pasos distintos, y sus gradientes, hasta 2 ejes | | ✅ | ✅ |
 | `convolution` | cualquier convolución de 1 a 3 ejes con su relleno, y sus dos gradientes; la traspuesta es uno de ellos | | ✅ | |
@@ -519,14 +519,31 @@ Tiempos en [COMPARATIVA.md](COMPARATIVA.md#álgebra-lineal).
 
 Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva en `cholesky`) da `Error::Numeric`.
 
-## Media precisión en CUDA
+## Media precisión y TF32
 
-`autocast(DType::F16, || ...)` redondea a `f16` (o `bf16`) los operandos de productos, convoluciones y atención, y suma en `f32`. Las normalizaciones, sumas y softmax siguen en `f32`, así que el modelo no cambia.
+**Tensores en `f16` o `bf16`.** Los productos y convoluciones entre ellos se calculan en ese tipo, sin pedir nada, donde el dispositivo es más rápido así. Se suma en `f32` y el resultado sale en el tipo de los operandos. `Device::half_products` dice si lo es, y `Setup::describe` lo escribe.
 
-- **Por qué cuBLAS:** las unidades de matrices de las RTX (*tensor cores*) no se alcanzan desde PTX, solo con bibliotecas de NVIDIA. forja-rs la busca al pedir el primer producto en media precisión: `FORJA_CUBLAS_LIB`, la ruta del sistema, `CUDA_PATH` o `/usr/local/cuda`. Probado con la versión 13.
-- **Sin cuBLAS, o en otro dispositivo,** `autocast` no hace nada y se calcula en `f32`. `Device::half_products` lo dice, y `Setup::describe` lo escribe.
-- **`f16` o `bf16`:** la misma velocidad. `f16` es más preciso y se desborda por encima de 65504; `bf16` tiene el rango de `f32` y 8 bits de precisión.
-- **Convoluciones:** solo sin gradientes. Las ventanas se escriben en memoria por partes de 16 MiB, o de 8192 ventanas si ocupan más. Al entrenar siguen en `f32`; los productos de matrices sí usan media precisión, y sus gradientes también si `backward` se llama dentro de `autocast`.
+**`autocast(DType::F16, || ...)`** hace lo mismo con tensores en `f32`: redondea a `f16` (o `bf16`) los operandos de productos, convoluciones y atención, y devuelve `f32`. Las normalizaciones, sumas y softmax siguen en `f32`, así que el modelo no cambia.
+
+**TF32** redondea a 10 bits de mantisa los operandos `f32` de productos y convoluciones grandes, y suma en `f32`. Se enciende por dispositivo con `Device::set_tf32(true)` o con `--dtype tf32` en los programas que usan `Setup`.
+
+- **Apagado por defecto,** en matrices y en convoluciones. PyTorch lo tiene apagado en matrices y encendido en convoluciones (`torch.backends.cudnn.allow_tf32`).
+- **Precisión:** cada producto conserva unos 3 dígitos en vez de 7. `tests/half.rs` admite un error de 2,5 · 2⁻¹¹ de la suma de los valores absolutos en matrices, y de 3 · 2⁻¹¹ en convoluciones.
+- **Vale para todo el programa,** porque hay un solo dispositivo por identificador. Por eso un cliente de `forja-remote` no puede encenderlo.
+
+| Dispositivo | Con qué | `f16`, `bf16` | TF32 |
+|---|---|---|---|
+| CUDA | cuBLAS (productos) y cuDNN (convoluciones y gradientes) | ✅ | ✅ |
+| HIP | rocBLAS: productos, y convoluciones sin grupos hacia delante con núcleos de hasta 9 posiciones | ✅ | |
+| Vulkan | matrices cooperativas (`VK_KHR_cooperative_matrix`): productos, y convoluciones como en HIP, menos las de 3x3 con paso 1, que van por Winograd en `f32` | ✅ | ✅ |
+| Los demás | se calcula en `f32` | | |
+
+- **Bibliotecas:** se cargan al usarlas por primera vez y ninguna es obligatoria. Se buscan en `FORJA_CUBLAS_LIB`, `FORJA_CUDNN_LIB` y `FORJA_ROCBLAS_LIB`, en la ruta del sistema y en la carpeta de CUDA o de ROCm. Sin ellas se usan los kernels de forja-rs.
+- **Por qué hacen falta:** las unidades de matrices de NVIDIA (*tensor cores*) no se alcanzan desde PTX, solo con sus bibliotecas o por Vulkan.
+- **`f32` exacto en CUDA:** los productos grandes con un eje interior de 128 o más van por cuBLAS. En convoluciones casi siempre ganan los kernels de forja-rs; cuDNN hace las de un canal por grupo en dos ejes, hacia delante. Con TF32 y en media precisión es al revés: cuDNN hace todas menos las de núcleo 3 en las que gana Winograd (TF32) y algunos gradientes.
+- **Siempre los mismos bits:** cuDNN tiene motores que pueden dar otros en cada ejecución. forja-rs no los usa, porque un entrenamiento reanudado tiene que coincidir con uno seguido. PyTorch sí los usa, y por eso algunos gradientes en `f32` con paso mayor que 1 son más lentos aquí.
+- **Vulkan:** hacen falta teselas de 16x16 con operandos `f16` y suma `f32`. Probado en una RTX 5060 Ti y en una Radeon 880M. Los valores de `bf16` y `f32` no caben en `f16`, así que cada fila y cada columna se divide por una potencia de dos y el resultado se multiplica por ella.
+- **`f16` o `bf16`:** `f16` es más preciso y se desborda por encima de 65504; `bf16` tiene el rango de `f32` y 8 bits de precisión.
 - **Pesos cuantizados:** con pocas filas se leen empaquetados, como siempre; con muchas se abren en el tipo de `autocast`.
 
 La memoria liberada se guarda para reutilizarla. En CUDA y HIP los tensores se cortan de segmentos (2 MiB para los de hasta 1 MiB, 64 MiB para los de hasta 8 MiB, y uno propio para los mayores), y al soltarse se unen con sus vecinos libres, así que el hueco sirve para cualquier tamaño (`src/backend/native/pool.rs`). Antes un buffer solo servía para otro de su tamaño, y SD Turbo en `f32` ocupaba 10,1 GB en vez de 6,7. `Device::release_memory` devuelve los segmentos sin ningún tensor vivo: `MemoryUsage::idle` puede no llegar a 0. En OpenCL un buffer no se puede partir y sigue sirviendo solo para su tamaño. El límite de lo guardado es, en CUDA, HIP y OpenCL, el doble del máximo que el programa llegó a usar a la vez; en Vulkan, hasta ese máximo (antes, 512 MiB en todos, que sigue siendo el mínimo): cada `cuMemFree` espera a la GPU, y SD Turbo en `bf16` pasaba así 3,0 de cada 5,9 s. A cambio, el proceso no devuelve esa memoria a otros programas hasta que termina o le falta. En Vulkan, un buffer que se suelta sigue ocupando hasta que termina el trabajo en cola que lo usa, y mientras tanto se crean otros: SD Turbo pasaba así de 14 GB, y ahora ronda los 4,4. Si aun así se sueltan más de 512 MiB, forja-rs espera a la GPU antes de pedir otro. En navegadores, que no pueden esperar, se guardan 512 MiB como máximo.
@@ -651,6 +668,7 @@ w.save("modelo.gguf")?;
 | `assets/npu/*` | `python scripts/build_npu_kernels.py`, con mlir-aie 1.5.0 y Peano |
 | `tests/data/blocks.safetensors` | `python scripts/gen_block_fixtures.py MICROXCALING GPTQ AWQ`; los paquetes y modelos están al principio del script |
 | `assets/cuda/half.ptx` | `cargo test --lib build_half_ptx -- --ignored`, con NVRTC 12 |
+| `assets/cuda/vector.ptx` | `cargo test --lib build_vector_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/blocks.ptx` | `cargo test --lib build_blocks_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/curves.ptx`, `choices.ptx` | `cargo test --lib build_parted_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/order.ptx` | `cargo test --lib build_order_ptx -- --ignored`, con NVRTC 12 |

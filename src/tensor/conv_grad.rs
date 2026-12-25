@@ -1,9 +1,10 @@
 //! Gradients of convolutions and max pooling by themselves, from the gradient of the output and
 //! without the forward pass: for whoever keeps a graph of its own, as `torch.nn.grad` does.
 
+use super::autocast::conv_geometry;
 use super::conv::{Pool, per_axis, three};
 use super::*;
-use crate::backend::{Fold, Pass};
+use crate::backend::{Convolution, Fold, Pass};
 
 /// [`ConvOptions`] resolved for an input of some size.
 struct Geometry {
@@ -88,17 +89,39 @@ fn floats(a: &Tensor, b: &Tensor) -> (Tensor, Tensor, DType) {
 }
 
 impl Tensor {
+    /// A gradient through [`Backend::convolution`](crate::backend::Backend::convolution), from
+    /// `self`, that of the result, and the operand that stays. `None` if the backend has none.
+    fn pass_alone(&self, other: &Tensor, c: &Convolution, pass: Pass) -> Option<Tensor> {
+        let [image, kernel, result] = c.lens();
+        let [stays, len] = if pass == Pass::WeightGrad { [image, kernel] } else { [kernel, image] };
+        if self.dtype() != DType::F32 || self.len() != result || other.len() != stays {
+            return None;
+        }
+        let buf = self.device().0.convolution(&self.0.buf, &other.0.buf, c, pass)?;
+        let work = c.work();
+        crate::profile::work(work[0], work[1]);
+        Some(Tensor::leaf(self.device(), buf, vec![len], false))
+    }
+
     /// The gradient of `x.conv(weight, o)` with respect to `x`, of spatial axes `size`, where
     /// `self` is the gradient of the result: `torch.nn.grad.conv2d_input`, for 1 to 3 axes. Not
     /// differentiable.
     pub fn conv_input_grad(&self, weight: &Tensor, size: &[usize], o: &ConvOptions) -> Tensor {
-        let (g, w, dtype) = floats(self, weight);
         assert!(
-            w.rank() >= 3 && g.rank() == w.rank() && g.shape()[1] == w.shape()[0],
+            weight.rank() >= 3 && self.rank() == weight.rank() && self.shape()[1] == weight.shape()[0],
             "conv_input_grad of {:?} with {:?}",
             self.shape(),
             weight.shape()
         );
+        let sizes = [self.shape()[0], weight.shape()[1] * o.groups.max(1), weight.shape()[0]];
+        let whole = conv_geometry(sizes, size, &weight.shape()[2..], o);
+        if let Some(y) = self.conv_whole_grad(weight, whole, Pass::InputGrad) {
+            return y.reshape(&[&sizes[..2], size].concat());
+        }
+        let (g, w, dtype) = floats(self, weight);
+        if let Some(y) = whole.and_then(|c| g.pass_alone(&w, &c, Pass::InputGrad)) {
+            return y.reshape(&[&sizes[..2], size].concat()).to_dtype(dtype);
+        }
         let geo = Geometry::new(&w.shape()[2..], size, o);
         let (n, out) = (g.shape()[0], w.shape()[0]);
         let c = w.shape()[1] * geo.groups;
@@ -141,7 +164,6 @@ impl Tensor {
     /// where `grad` is the gradient of the result: `torch.nn.grad.conv2d_weight`, for 1 to 3 axes.
     /// Not differentiable.
     pub fn conv_weight_grad(&self, grad: &Tensor, kernel: &[usize], o: &ConvOptions) -> Tensor {
-        let (mut x, g, dtype) = floats(self, grad);
         let r = kernel.len();
         assert!(
             self.rank() == r + 2 && grad.rank() == r + 2,
@@ -149,6 +171,15 @@ impl Tensor {
             self.shape(),
             grad.shape()
         );
+        let sizes = [self.shape()[0], self.shape()[1], grad.shape()[1]];
+        let whole = conv_geometry(sizes, &self.shape()[2..], kernel, o);
+        if let Some(y) = grad.conv_whole_grad(self, whole, Pass::WeightGrad) {
+            return y.reshape(&[&[sizes[2], sizes[1] / o.groups.max(1)][..], kernel].concat());
+        }
+        let (mut x, g, dtype) = floats(self, grad);
+        if let Some(y) = whole.and_then(|c| g.pass_alone(&x, &c, Pass::WeightGrad)) {
+            return y.reshape(&[&[sizes[2], sizes[1] / o.groups.max(1)][..], kernel].concat()).to_dtype(dtype);
+        }
         let geo = Geometry::new(kernel, &self.shape()[2..], o);
         let mut pads = vec![(0, 0); 2];
         pads.extend(&geo.padding);

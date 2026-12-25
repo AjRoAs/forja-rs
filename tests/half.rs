@@ -1,0 +1,493 @@
+//! Products and convolutions of tensors stored in `F16` and `BF16`, those of `F32` in TF32, and
+//! products with vectors, against the same ones in `F64` on the CPU.
+
+use forja::{ConvOptions, DType, Device, Rng, Tensor, no_grad};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+fn devices() -> Vec<Device> {
+    // FORJA_TEST_DEVICES=cuda:0 limits a run to some devices, which must then exist. A browser has no
+    // environment, so there the variable is read when the test is compiled.
+    let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));
+    let only = std::env::var("FORJA_TEST_DEVICES").ok();
+    let ids: Vec<String> = match only.or(fixed.map(String::from)) {
+        Some(only) => only.split(',').map(String::from).collect(),
+        None => {
+            let usable = Device::list()
+                .into_iter()
+                .filter(|d| d.status != forja::Status::DetectedOnly);
+            usable.map(|d| d.id).collect()
+        }
+    };
+    ids.iter().map(|id| Device::open(id).unwrap()).collect()
+}
+
+const HALVES: [DType; 2] = [DType::F16, DType::BF16];
+
+/// Relative rounding to a type.
+fn unit(ty: DType) -> f64 {
+    match ty {
+        DType::F16 => 2f64.powi(-11),
+        DType::BF16 => 2f64.powi(-8),
+        _ => 2f64.powi(-24),
+    }
+}
+
+/// `t` in `F64` on the CPU.
+fn exact(t: &Tensor) -> Tensor {
+    t.detach().to_device(&Device::cpu()).to_dtype(DType::F64)
+}
+
+/// Every value of `got` within `sums` times the sum of the magnitudes of its terms and `own` times
+/// itself. Infinities and NaN have to be the same.
+fn check(what: &str, got: &Tensor, want: &Tensor, size: &Tensor, sums: f64, own: f64) {
+    assert_eq!(got.shape(), want.shape(), "{what}");
+    let (got, want, size) = (exact(got).to_vec_f64(), want.to_vec_f64(), size.to_vec_f64());
+    for (i, (&g, (&w, &s))) in got.iter().zip(want.iter().zip(&size)).enumerate() {
+        if !w.is_finite() {
+            assert!(g == w || g.is_nan() && w.is_nan(), "{what} at {i}: {g} for {w}");
+            continue;
+        }
+        let limit = sums * s + own * w.abs() + 1e-30;
+        assert!((g - w).abs() <= limit, "{what} at {i}: {g} for {w}, {:.1e} of {s}", (g - w).abs() / s);
+    }
+}
+
+/// For tests that turn TF32 on, or that need it off: it holds for all the users of a device.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a product in `ty` may lose of the magnitudes it adds up. cuBLAS and rocBLAS cut the inner
+/// axis and keep what they have so far in the type of the result; the rest adds up in `F32`.
+fn sums(dev: &Device, ty: DType) -> f64 {
+    // The name also tells it of a device behind a server.
+    let library = ["(CUDA)", "(HIP)"].iter().any(|api| dev.name().contains(api));
+    if library { unit(ty).max(2e-6) } else { 4e-6 }
+}
+
+/// Runs `f` with TF32 on, where the device has it, and off again.
+fn with_tf32<T>(dev: &Device, f: impl FnOnce() -> T) -> T {
+    let on = dev.set_tf32(true);
+    assert_eq!(dev.tf32(), on);
+    let y = f();
+    dev.set_tf32(false);
+    y
+}
+
+fn product_case(what: &str, a: &Tensor, b: &Tensor, [ta, tb]: [bool; 2], sums: f64) {
+    let turn = |t: &Tensor, flip: bool| if flip { t.transpose(-1, -2) } else { t.clone() };
+    // `matmul_t` keeps the second operand as it is stored.
+    let y = match (ta, tb) {
+        (false, true) if b.rank() == 2 || b.shape()[0] == 1 => {
+            let stored = b.reshape(&b.shape()[b.rank() - 2..]);
+            let y = a.matmul_t(&stored);
+            y.reshape(&[&a.shape()[..a.rank() - 1], &stored.shape()[..1]].concat())
+        }
+        _ => turn(a, ta).matmul(&turn(b, tb)),
+    };
+    let (ea, eb) = (turn(&exact(a), ta), turn(&exact(b), tb));
+    assert_eq!(y.dtype(), a.dtype(), "{what}");
+    check(what, &y, &ea.matmul(&eb), &ea.abs().matmul(&eb.abs()), sums, unit(a.dtype()));
+}
+
+const SHAPES: [[usize; 4]; 9] = [
+    [1, 1, 7, 5],
+    [1, 33, 64, 17],
+    [3, 16, 16, 16],
+    [2, 65, 31, 130],
+    [1, 257, 100, 63],
+    [1, 40, 1500, 24],
+    [1, 5, 3000, 3],
+    [70, 9, 20, 11],
+    [1, 300, 260, 290],
+];
+
+#[test]
+fn products_keep_their_type_and_digits() {
+    let mut rng = Rng::new(1);
+    for dev in devices() {
+        for ty in HALVES {
+            for [batch, m, k, n] in SHAPES {
+                for flips in [[false, false], [false, true], [true, false], [true, true]] {
+                    let sides = |r, c, flip| if flip { [batch, c, r] } else { [batch, r, c] };
+                    let a = Tensor::randn(&sides(m, k, flips[0]), &mut rng, &dev).to_dtype(ty);
+                    let b = Tensor::randn(&sides(k, n, flips[1]), &mut rng, &dev).to_dtype(ty);
+                    let what = format!("{batch}x{m}x{k}x{n} {flips:?} {ty:?} on {}", dev.name());
+                    product_case(&what, &a, &b, flips, sums(&dev, a.dtype()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tf32_keeps_three_digits_and_is_off_at_first() {
+    let _alone = alone();
+    let mut rng = Rng::new(2);
+    for dev in devices() {
+        assert!(!dev.tf32(), "{}", dev.name());
+        for ([batch, m, k, n], flips) in [
+            ([1, 300, 260, 290], [false, false]),
+            ([2, 257, 400, 130], [false, true]),
+            ([1, 300, 260, 290], [true, false]),
+            ([1, 263, 511, 301], [true, true]),
+        ] {
+            let sides = |r, c, flip| if flip { [batch, c, r] } else { [batch, r, c] };
+            let a = Tensor::randn(&sides(m, k, flips[0]), &mut rng, &dev);
+            let b = Tensor::randn(&sides(k, n, flips[1]), &mut rng, &dev);
+            let what = format!("{batch}x{m}x{k}x{n} {flips:?} on {}", dev.name());
+            product_case(&what, &a, &b, flips, sums(&dev, a.dtype()));
+            with_tf32(&dev, || product_case(&format!("TF32 {what}"), &a, &b, flips, 2.5 * unit(DType::F16)));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_command_line_turns_tf32_on() {
+    let _alone = alone();
+    for dev in devices() {
+        let setup = |dtype: &str| {
+            let mut args = vec![format!("--device={}", dev.id()), format!("--dtype={dtype}")];
+            forja::Setup::from_args(&mut args).unwrap().describe()
+        };
+        let can = dev.set_tf32(true);
+        dev.set_tf32(false);
+        assert!(setup("f32").contains("products in F32"));
+        assert!(!dev.tf32());
+        let what = setup("tf32");
+        assert_eq!(dev.tf32(), can, "{what}");
+        assert!(what.contains(if can { "products in TF32" } else { "products in F32" }), "{what}");
+        dev.set_tf32(false);
+    }
+}
+
+/// Rows and columns from 1e-15 to 1e15, which no single scale brings to the range of `F16`, and
+/// rows of zeros.
+#[test]
+fn every_row_keeps_its_scale() {
+    let _alone = alone();
+    let mut rng = Rng::new(3);
+    let (m, k, n) = (300, 257, 301);
+    for dev in devices() {
+        let grown = |len: usize, axis: usize, rng: &mut Rng| {
+            let shape = if axis == 0 { [len, k] } else { [k, len] };
+            let powers = (0..len).map(|i| if i % 7 == 6 { 0.0 } else { 10f32.powi(i as i32 % 31 - 15) }).collect();
+            let powers = Tensor::from_vec(powers, &if axis == 0 { [len, 1] } else { [1, len] }, &dev);
+            &Tensor::randn(&shape, rng, &dev) * &powers
+        };
+        let (a, b) = (grown(m, 0, &mut rng), grown(n, 1, &mut rng));
+        let what = format!("rows of all sizes on {}", dev.name());
+        product_case(&format!("BF16 {what}"), &a.to_dtype(DType::BF16), &b.to_dtype(DType::BF16), [false; 2], sums(&dev, DType::BF16));
+        with_tf32(&dev, || product_case(&format!("TF32 {what}"), &a, &b, [false; 2], 2.5 * unit(DType::F16)));
+    }
+}
+
+/// The largest value of a row or column decides its scale wherever it is, also when several parts
+/// of the GPU look for it.
+#[test]
+fn a_late_value_sets_the_scale() {
+    let _alone = alone();
+    let mut rng = Rng::new(13);
+    let (m, k, n) = (140, 1000, 150);
+    for dev in devices() {
+        for at in [0, 255, 256, 700, k - 1] {
+            let spike = |shape: &[usize]| {
+                let v = (0..k).map(|l| if l == at { 1e9 } else { 1.0 }).collect();
+                Tensor::from_vec(v, shape, &dev)
+            };
+            let a = &Tensor::randn(&[m, k], &mut rng, &dev) * &spike(&[1, k]);
+            let b = &Tensor::randn(&[k, n], &mut rng, &dev) * &spike(&[k, 1]);
+            // By rows and by columns, both operands.
+            for flips in [[false, false], [true, true]] {
+                let turn = |t: &Tensor, flip: bool| if flip { t.transpose(0, 1) + 0.0 } else { t.clone() };
+                let (a, b) = (turn(&a, flips[0]), turn(&b, flips[1]));
+                let what = format!("{at} {flips:?} on {}", dev.name());
+                let half = [&a, &b].map(|t| t.to_dtype(DType::BF16));
+                product_case(&format!("BF16 {what}"), &half[0], &half[1], flips, sums(&dev, DType::BF16));
+                let limit = 2.5 * unit(DType::F16);
+                with_tf32(&dev, || product_case(&format!("TF32 {what}"), &a, &b, flips, limit));
+            }
+        }
+    }
+}
+
+#[test]
+fn infinities_and_nan_stay_in_their_row() {
+    let _alone = alone();
+    let mut rng = Rng::new(4);
+    for dev in devices() {
+        for ty in [DType::F16, DType::BF16, DType::F32] {
+            let mut a = Tensor::randn(&[300, 260], &mut rng, &dev).to_vec();
+            a[3 * 260 + 5] = f32::INFINITY;
+            a[70 * 260 + 9] = f32::NAN;
+            a[299 * 260 + 259] = f32::NEG_INFINITY;
+            let a = Tensor::from_vec(a, &[300, 260], &dev).to_dtype(ty);
+            let b = Tensor::randn(&[260, 290], &mut rng, &dev).to_dtype(ty);
+            let limit = if ty == DType::F32 { 2.5 * unit(DType::F16) } else { sums(&dev, ty) };
+            with_tf32(&dev, || product_case(&format!("{ty:?} on {}", dev.name()), &a, &b, [false; 2], limit));
+        }
+    }
+}
+
+#[test]
+fn empty_products_and_convolutions() {
+    for dev in devices() {
+        for ty in [DType::F16, DType::BF16, DType::F32] {
+            let zeros = |shape: &[usize]| Tensor::zeros(shape, &dev).to_dtype(ty);
+            let y = zeros(&[0, 4]).matmul(&zeros(&[4, 3]));
+            assert_eq!((y.shape(), y.dtype()), (&[0, 3][..], ty));
+            let y = zeros(&[2, 0]).matmul(&zeros(&[0, 3]));
+            assert_eq!((y.shape(), y.to_vec()), (&[2, 3][..], vec![0.0; 6]));
+            let y = zeros(&[0, 2, 8, 8]).conv2d(&zeros(&[4, 2, 3, 3]), 1, 1);
+            assert_eq!((y.shape(), y.dtype()), (&[0, 4, 8, 8][..], ty));
+        }
+        assert_eq!(Tensor::zeros(&[0], &dev).dot(&Tensor::zeros(&[0], &dev)).item(), 0.0);
+    }
+}
+
+/// Image, kernel and options: every one goes over the least work that a library is asked for in
+/// `F32` unless it says so.
+fn convolutions() -> Vec<(&'static str, Vec<usize>, Vec<usize>, ConvOptions)> {
+    let o = ConvOptions::default;
+    vec![
+        ("3x3", vec![2, 33, 40, 37], vec![70, 33, 3, 3], o().padding(&[1, 1])),
+        ("3x3 small", vec![1, 3, 9, 7], vec![5, 3, 3, 3], o()),
+        ("1x1", vec![3, 65, 50, 41], vec![67, 65, 1, 1], o()),
+        ("1x1 stride 2", vec![3, 65, 90, 81], vec![67, 65, 1, 1], o().stride(&[2, 2])),
+        ("7x5 stride 2x3", vec![2, 9, 200, 151], vec![31, 9, 7, 5], o().padding(&[3, 2]).stride(&[2, 3])),
+        ("dilated 2x3", vec![2, 33, 60, 47], vec![40, 33, 3, 3], o().padding(&[2, 3]).dilation(&[2, 3])),
+        ("groups", vec![2, 48, 60, 61], vec![96, 16, 3, 3], o().padding(&[1, 1]).groups(3)),
+        ("depthwise", vec![2, 60, 81, 80], vec![60, 1, 7, 7], o().padding(&[3, 3]).groups(60)),
+        ("1 axis", vec![3, 65, 801], vec![90, 65, 5], o().padding(&[2]).stride(&[2])),
+        ("3 axes", vec![2, 7, 11, 40, 39], vec![37, 7, 3, 3, 2], o().padding(&[1, 1, 0]).stride(&[1, 2, 1])),
+    ]
+}
+
+/// The three passes in `ty` and their limits as [`check`] takes them.
+fn passes(what: &str, x: &Tensor, w: &Tensor, o: &ConvOptions, sums: f64) {
+    let (size, kernel) = (&x.shape()[2..], &w.shape()[2..]);
+    let (ex, ew) = (exact(x), exact(w));
+    let own = unit(x.dtype());
+    let y = no_grad(|| x.conv(w, o));
+    assert_eq!(y.dtype(), x.dtype(), "{what}");
+    check(what, &y, &ex.conv(&ew, o), &ex.abs().conv(&ew.abs(), o), sums, own);
+    let ey = exact(&y);
+    let g = y.conv_input_grad(w, size, o);
+    assert_eq!(g.dtype(), x.dtype(), "{what}");
+    let want = [ey.conv_input_grad(&ew, size, o), ey.abs().conv_input_grad(&ew.abs(), size, o)];
+    check(&format!("image of {what}"), &g, &want[0], &want[1], sums, own);
+    let g = x.conv_weight_grad(&y, kernel, o);
+    let want = [ex.conv_weight_grad(&ey, kernel, o), ex.abs().conv_weight_grad(&ey.abs(), kernel, o)];
+    check(&format!("kernel of {what}"), &g, &want[0], &want[1], sums, own);
+}
+
+#[test]
+fn convolutions_keep_their_type_and_digits() {
+    let _alone = alone();
+    let mut rng = Rng::new(5);
+    for dev in devices() {
+        for (name, x, w, o) in convolutions() {
+            // Results of `F16` stay far from its largest number.
+            let x = &Tensor::randn(&x, &mut rng, &dev) * 0.1;
+            let w = &Tensor::randn(&w, &mut rng, &dev) * 0.1;
+            for ty in HALVES {
+                let what = format!("{name} {ty:?} on {}", dev.name());
+                passes(&what, &x.to_dtype(ty), &w.to_dtype(ty), &o, 4e-6);
+            }
+            // The transforms of Winograd lose a digit.
+            passes(&format!("{name} on {}", dev.name()), &x, &w, &o, 2e-5);
+            with_tf32(&dev, || passes(&format!("{name} TF32 on {}", dev.name()), &x, &w, &o, 3.0 * unit(DType::F16)));
+        }
+    }
+}
+
+/// Vendor libraries have kernels that give other bits each time, which would make a training that
+/// resumes differ from one that did not stop. cuDNN proposes one first for this gradient.
+#[test]
+fn convolutions_repeat_bit_for_bit() {
+    let _alone = alone();
+    let mut rng = Rng::new(12);
+    for dev in devices() {
+        for ty in [DType::F16, DType::BF16, DType::F32] {
+            let o = ConvOptions::default().padding(&[1, 1]);
+            let x = Tensor::randn(&[3, 49, 34, 35], &mut rng, &dev).to_dtype(ty);
+            let w = Tensor::randn(&[48, 49, 3, 3], &mut rng, &dev).to_dtype(ty);
+            let run = || {
+                let y = no_grad(|| x.conv(&w, &o));
+                let grads = [y.conv_input_grad(&w, &[34, 35], &o), x.conv_weight_grad(&y, &[3, 3], &o)];
+                let bits = |t: &Tensor| t.to_vec().into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                [bits(&y), bits(&grads[0]), bits(&grads[1])]
+            };
+            let first = run();
+            for _ in 0..20 {
+                assert!(run() == first, "{ty:?} on {}", dev.name());
+            }
+        }
+    }
+}
+
+/// A gradient through the convolution is that of the operation by itself.
+#[test]
+fn convolutions_in_half_precision_have_gradients() {
+    let mut rng = Rng::new(6);
+    for dev in devices() {
+        for ty in HALVES {
+            let o = ConvOptions::default().padding(&[1, 1]);
+            let x = Tensor::randn(&[2, 6, 20, 19], &mut rng, &dev).to_dtype(ty).requires_grad();
+            let w = Tensor::randn(&[8, 6, 3, 3], &mut rng, &dev).to_dtype(ty).requires_grad();
+            let y = x.conv(&w, &o);
+            let ones = Tensor::ones(y.shape(), &dev).to_dtype(ty);
+            let grads = y.sum().backward();
+            for (t, want) in [
+                (&x, ones.conv_input_grad(&w, &[20, 19], &o)),
+                (&w, x.conv_weight_grad(&ones, &[3, 3], &o)),
+            ] {
+                let got = grads.get(t).unwrap();
+                assert_eq!(got.dtype(), ty);
+                let want = exact(&want);
+                check(&format!("{ty:?} on {}", dev.name()), got, &want, &want.abs(), 0.0, 4.0 * unit(ty));
+            }
+        }
+    }
+}
+
+/// An image with regions 1e9 times apart: each keeps the digits of its own on matrix units, which
+/// scale every window apart. Other devices may use the method of Winograd, which mixes them.
+#[test]
+fn dark_regions_keep_their_digits() {
+    let _alone = alone();
+    let mut rng = Rng::new(7);
+    for dev in devices().into_iter().filter(|d| d.half_products(DType::F16)) {
+        let (h, w) = (61, 64);
+        let light = (0..h * w).map(|i| if i % w < 30 { 1e-9 } else { 1.0 }).collect();
+        let light = Tensor::from_vec(light, &[1, 1, h, w], &dev);
+        let mut x = (&Tensor::randn(&[2, 40, h, w], &mut rng, &dev) * &light).to_vec();
+        x[5 * h * w + 33] = f32::NAN;
+        x[7 * h * w + 45 * w + 50] = f32::INFINITY;
+        let x = Tensor::from_vec(x, &[2, 40, h, w], &dev);
+        let k = Tensor::randn(&[50, 40, 3, 3], &mut rng, &dev);
+        let o = ConvOptions::default().padding(&[1, 1]).stride(&[2, 2]);
+        for (ty, sums) in [(DType::BF16, 4e-6), (DType::F32, 3.0 * unit(DType::F16))] {
+            let (x, k) = (x.to_dtype(ty), k.to_dtype(ty));
+            let (ex, ek) = (exact(&x), exact(&k));
+            // With a stride, or else Winograd would mix the values of a tile.
+            let y = with_tf32(&dev, || no_grad(|| x.conv(&k, &o)));
+            let what = format!("{ty:?} on {}", dev.name());
+            check(&what, &y, &ex.conv(&ek, &o), &ex.abs().conv(&ek.abs(), &o), sums, unit(ty));
+        }
+    }
+}
+
+#[test]
+fn vectors_and_matrices() {
+    let mut rng = Rng::new(8);
+    for dev in devices() {
+        for (batch, count, k) in [
+            (1, 1, 1),
+            (1, 1, 65_537),
+            (1, 1, 1_000_003),
+            (1, 300, 1021),
+            (1, 1024, 512),
+            (1, 1023, 4097),
+            (1, 3, 70_000),
+            (2, 5, 9001),
+            (3, 1030, 700),
+            (1, 40_000, 7),
+        ] {
+            let matrix = Tensor::randn(&[batch, count, k], &mut rng, &dev);
+            let vector = Tensor::randn(&[batch, k, 1], &mut rng, &dev);
+            let what = format!("{batch}x{count}x{k} on {}", dev.name());
+            let turned = matrix.transpose(1, 2) + 0.0;
+            let row = vector.transpose(1, 2) + 0.0;
+            product_case(&format!("rows {what}"), &matrix, &vector, [false, false], 1e-6);
+            product_case(&format!("columns {what}"), &turned, &vector, [true, false], 1e-6);
+            product_case(&format!("by columns {what}"), &row, &turned, [false, false], 1e-6);
+            product_case(&format!("by rows {what}"), &row, &matrix, [false, true], 1e-6);
+        }
+        // A NaN only reaches its own sum.
+        let mut m = Tensor::randn(&[300, 1021], &mut rng, &dev).to_vec();
+        m[17 * 1021 + 1020] = f32::NAN;
+        let m = Tensor::from_vec(m, &[300, 1021], &dev);
+        product_case("NaN", &m, &Tensor::randn(&[1021, 1], &mut rng, &dev), [false; 2], 1e-6);
+    }
+}
+
+#[test]
+fn dot_products_and_their_gradients() {
+    let mut rng = Rng::new(9);
+    for dev in devices() {
+        for n in [1, 5, 4096, 70_001, 1_000_003] {
+            let a = Tensor::randn(&[n], &mut rng, &dev).requires_grad();
+            let b = Tensor::randn(&[n], &mut rng, &dev).requires_grad();
+            let y = a.dot(&b);
+            let (ea, eb) = (exact(&a), exact(&b));
+            let size = (&ea * &eb).abs().sum();
+            check(&format!("{n} on {}", dev.name()), &y, &(&ea * &eb).sum(), &size, 1e-6, 0.0);
+            let grads = (&y * 2.0).backward();
+            assert_eq!(grads.get(&a).unwrap().to_vec(), (&b.detach() * 2.0).to_vec());
+            assert_eq!(grads.get(&b).unwrap().to_vec(), (&a.detach() * 2.0).to_vec());
+        }
+    }
+}
+
+/// Runs of a tensor with 16 bits to an element, from odd and even places.
+#[test]
+fn slices_of_half_precision() {
+    let mut rng = Rng::new(10);
+    for dev in devices() {
+        for ty in [DType::F16, DType::BF16, DType::I16] {
+            let x = &Tensor::randn(&[7, 9], &mut rng, &dev) * 50.0;
+            let x = x.to_dtype(ty);
+            let all = x.to_vec();
+            for (start, len) in [(0, 1), (0, 7), (1, 1), (2, 3), (1, 5), (6, 1)] {
+                let y = x.narrow(0, start, len);
+                assert_eq!((y.dtype(), y.shape()), (ty, &[len, 9][..]));
+                assert_eq!(y.to_vec(), all[start * 9..][..len * 9], "{start}+{len} {ty:?} on {}", dev.name());
+                let flat = x.reshape(&[63]).narrow(0, start, len);
+                assert_eq!(flat.to_vec(), all[start..][..len]);
+            }
+        }
+        let x = Tensor::randn(&[8, 3], &mut rng, &dev).to_dtype(DType::F16).requires_grad();
+        let g = x.narrow(0, 2, 3).sum().backward().get(&x).unwrap().clone();
+        let want: Vec<f32> = (0..24).map(|i| if (6..15).contains(&i) { 1.0 } else { 0.0 }).collect();
+        assert_eq!((g.dtype(), g.to_vec()), (DType::F16, want));
+    }
+}
+
+/// Where a device says that it multiplies in half precision, tensors of that type take that way by
+/// themselves, and `F32` does with TF32 on. Results rounded to 11 bits give it away.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_fast_way_is_taken_without_asking() {
+    use forja::profile::Profile;
+    let _alone = alone();
+    let mut rng = Rng::new(11);
+    for dev in devices() {
+        if !dev.half_products(DType::F16) {
+            continue;
+        }
+        let o = ConvOptions::default().padding(&[1, 1]);
+        for ty in HALVES {
+            let a = Tensor::randn(&[300, 260], &mut rng, &dev).to_dtype(ty);
+            let x = Tensor::randn(&[2, 40, 61, 64], &mut rng, &dev).to_dtype(ty);
+            let k = Tensor::randn(&[50, 40, 3, 3], &mut rng, &dev).to_dtype(ty);
+            let o = o.clone().stride(&[2, 2]);
+            let run = || no_grad(|| (a.matmul_t(&a), x.conv(&k, &o)));
+            let (_, report) = Profile::new(&dev).run(run).unwrap();
+            let report = report.to_string();
+            let own = ["matmul 8", "matmul 4", "conv_", "wino", "product_", "unpack"];
+            let slow: Vec<&str> = report.lines().filter(|l| own.iter().any(|o| l.contains(o))).collect();
+            assert!(slow.is_empty(), "{ty:?} on {}: {slow:?} in\n{report}", dev.name());
+        }
+        let a = Tensor::randn(&[300, 260], &mut rng, &dev);
+        let wide = a.matmul_t(&a).to_vec();
+        if dev.set_tf32(true) {
+            assert_ne!(a.matmul_t(&a).to_vec(), wide, "{}", dev.name());
+        }
+        dev.set_tf32(false);
+        assert_eq!(a.matmul_t(&a).to_vec(), wide);
+    }
+}

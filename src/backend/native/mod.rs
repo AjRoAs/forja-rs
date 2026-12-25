@@ -10,15 +10,18 @@ mod cublas;
 mod solver;
 mod cuda_hip;
 mod factor;
+mod cudnn;
 mod fused;
 pub(super) use fused::{binary_text, unary_text, whole_text};
 mod half;
 mod layers;
+mod vector;
 mod opencl;
 mod order;
 mod packed;
 mod pool;
 mod recurrent;
+mod rocblas;
 mod timing;
 
 pub use cuda_hip::{cuda, hip};
@@ -34,6 +37,7 @@ use crate::failure::{fail, lock};
 use pool::Pool;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"), include_str!("layers.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
@@ -332,7 +336,7 @@ pub trait Driver: Send + Sync {
         Err(Error::Device("this API has no streams".into()))
     }
     /// The library for products in half precision, if the machine has one.
-    fn blas(&self) -> Option<&cublas::Blas> {
+    fn blas(&self) -> Option<&dyn cublas::Products> {
         None
     }
     fn solver(&self) -> Option<&solver::Solver> {
@@ -343,6 +347,10 @@ pub trait Driver: Send + Sync {
     /// Qwen2.5-0.5B: `Q8_0` still gains at 192 rows, and `Q4_K` loses from about 128.
     fn packed_rows(&self) -> [usize; 2] {
         if self.slow_memory() { [32, 32] } else { [128, 48] }
+    }
+    /// The library for convolutions, if the machine has one.
+    fn dnn(&self) -> Option<&cudnn::Dnn> {
+        None
     }
 }
 
@@ -365,6 +373,8 @@ struct Memory {
     pool: Mutex<Pool>,
     /// Custom kernels loaded so far by name, `None` for those this API cannot run.
     custom: Mutex<HashMap<String, Option<usize>>>,
+    /// Whether large products round `F32` operands to TF32.
+    tf32: AtomicBool,
     timing: Mutex<timing::Timing>,
 }
 
@@ -419,6 +429,7 @@ impl Native {
             driver,
             pool: Mutex::new(pool),
             custom: Default::default(),
+            tf32: Default::default(),
             timing: Default::default(),
         };
         Native(Arc::new(memory), Words::default())
@@ -534,8 +545,38 @@ impl Native {
     }
 
     /// `C[z] = A[z] B[z]` through the operands' grids, with `B` read as `n x k`. The result is
-    /// written into `into` as `c` says, or else to a new buffer of `[batch, m * n]`.
+    /// written into `into` as `c` says, or else to a new buffer of `[batch, m * n]`. With `tf32` a
+    /// library may round the operands.
     fn product(
+        &self,
+        [(a, sa), (b, sb)]: [(u64, Operand); 2],
+        c: Operand,
+        [batch, m, k, n]: [usize; 4],
+        into: Option<&Buf>,
+        tf32: bool,
+    ) -> Buf {
+        let sizes = [batch, m, k, n];
+        match into {
+            Some(out) => {
+                if self.library_grids([(a, &sa), (b, &sb)], (raw(out), &c), sizes, tf32) {
+                    return out.clone();
+                }
+            }
+            None if self.library_pays(sizes, tf32) => {
+                let out = self.alloc(batch * m * n);
+                let whole = Operand { batch: m * n, ..c };
+                if self.library_grids([(a, &sa), (b, &sb)], (out.mem, &whole), sizes, tf32) {
+                    return Arc::new(out);
+                }
+                return self.own_product([(a, sa), (b, sb)], whole, sizes, into);
+            }
+            None => {}
+        }
+        self.own_product([(a, sa), (b, sb)], c, sizes, into)
+    }
+
+    /// [`Native::product`] with the kernels of forja.
+    fn own_product(
         &self,
         [(a, sa), (b, sb)]: [(u64, Operand); 2],
         c: Operand,
@@ -925,6 +966,9 @@ impl Backend for Native {
     }
 
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
+        if let Some(y) = self.vector_product(a, b, &d) {
+            return y;
+        }
         let MatMul {
             batch,
             m,
@@ -947,17 +991,26 @@ impl Backend for Native {
             Operand::new(&Grid::dense(m, n), 0).unwrap(),
             [batch, m, k, n],
             None,
+            self.tf32(),
         )
     }
 
     fn half_products(&self, _ty: DType) -> bool {
         self.0.driver.blas().is_some()
     }
-    fn matmul_half(&self, a: &Buf, b: &Buf, ty: DType, d: MatMul) -> Option<Buf> {
-        self.half_matmul(a, b, ty, d)
+    fn set_tf32(&self, on: bool) -> bool {
+        let can = self.0.driver.blas().is_some_and(|b| b.wide());
+        self.0.tf32.store(on && can, Ordering::Relaxed);
+        can
     }
-    fn conv2d_half(&self, x: &Buf, weight: &Buf, ty: DType, c: Conv) -> Option<Buf> {
-        self.half_conv2d(x, weight, ty, c)
+    fn tf32(&self) -> bool {
+        self.0.tf32.load(Ordering::Relaxed)
+    }
+    fn matmul_half(&self, a: &Buf, b: &Buf, types: [DType; 2], d: MatMul) -> Option<Buf> {
+        self.half_matmul(a, b, types, d)
+    }
+    fn conv(&self, a: &Buf, b: &Buf, types: [DType; 2], c: &Convolution, pass: Pass) -> Option<Buf> {
+        self.library_conv(a, b, types, c, pass)
     }
 
     fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {

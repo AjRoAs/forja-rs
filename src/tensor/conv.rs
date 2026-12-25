@@ -199,7 +199,7 @@ pub(super) fn per_axis<T: Copy>(v: &[T], rank: usize, default: T, what: &str) ->
 pub(super) fn three(v: &[usize], fill: usize) -> [usize; 3] {
     three_of(v, fill)
 }
-fn three_of<T: Copy>(v: &[T], fill: T) -> [T; 3] {
+pub(super) fn three_of<T: Copy>(v: &[T], fill: T) -> [T; 3] {
     let mut out = [fill; 3];
     out[3 - v.len()..].copy_from_slice(v);
     out
@@ -378,6 +378,9 @@ impl Tensor {
     /// spatial axes: `torch.nn.functional.conv1d`, `conv2d` and `conv3d`.
     pub fn conv(&self, weight: &Tensor, o: &ConvOptions) -> Tensor {
         self.same_device(weight);
+        if let Some(y) = self.conv_whole(weight, o) {
+            return y;
+        }
         if let Some((x, weight, dtype)) = self.float_pair(weight) {
             return x.conv(&weight, o).to_dtype(dtype);
         }

@@ -24,9 +24,9 @@ messages! {
         14 ArgSort { lines: usize, n: usize }
         15 Fold { f: Fold }
         16 MatMulPacked { ty: DType, mkn: [usize; 3] }
-        17 MatMulHalf { ty: DType, d: MatMul }
+        17 MatMulHalf { types: [DType; 2], d: MatMul }
         18 Conv2d { c: Conv }
-        19 Conv2dHalf { ty: DType, c: Conv }
+        19 Conv { types: [DType; 2], c: Convolution, pass: Pass }
         20 Conv2dInputGrad { c: Conv }
         21 Conv2dWeightGrad { c: Conv }
         22 MaxPool2d { w: Windows }

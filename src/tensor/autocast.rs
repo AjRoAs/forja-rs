@@ -1,6 +1,8 @@
-//! Products in half precision: [`autocast`].
+//! Products in half precision, that of the operands or [`autocast`], and in TF32.
 
+use super::conv::{per_axis, three, three_of};
 use super::*;
+use crate::backend::{Convolution, Pass};
 
 thread_local!(static PRODUCTS: Cell<Option<DType>> = const { Cell::new(None) });
 
@@ -57,12 +59,24 @@ fn single(t: &Tensor) -> bool {
 }
 
 impl Tensor {
-    /// [`Tensor::mm`] inside [`autocast`]. `None` where it changes nothing.
+    /// The type that a product or convolution with `rhs` computes in instead of `F32`, and the one
+    /// its result is made in: that of [`autocast`], or that of both operands, where rounding them
+    /// is not needed.
+    fn half_types(&self, rhs: &Tensor) -> Option<[DType; 2]> {
+        if let Some(ty) = active(self.device()) {
+            return (single(self) && single(rhs)).then_some([ty, DType::F32]);
+        }
+        let ty = self.dtype();
+        (ty == rhs.dtype() && self.device().half_products(ty)).then_some([ty, ty])
+    }
+
+    /// [`Tensor::mm`] of operands in half precision, their own or that of [`autocast`]. `None`
+    /// where the device computes in `F32`.
     pub(super) fn mm_half(&self, rhs: &Tensor, ta: bool, tb: bool) -> Option<Tensor> {
-        let ty = active(self.device())?;
-        if !single(self) || !single(rhs) || self.is_empty() || rhs.is_empty() {
+        if self.is_empty() || rhs.is_empty() {
             return None;
         }
+        let types = self.half_types(rhs)?;
         if rhs.dtype().is_quantized() && self.rank() == 2 && !ta && tb {
             // With few rows, reading the weights as they are stored costs less than opening them.
             if let Some(y) = self.to_dtype(DType::F32).mm_packed(rhs) {
@@ -70,63 +84,127 @@ impl Tensor {
             }
         }
         let dtype = self.promote(rhs);
-        let (a, b) = (self.to_dtype(ty), rhs.to_dtype(ty));
+        let (a, b) = (self.to_dtype(types[0]), rhs.to_dtype(types[0]));
         let (d, shape) = a.product_sizes(&b, ta, tb);
-        let buf = a.device().0.matmul_half(&a.0.buf, &b.0.buf, ty, d)?;
-        let y = Tensor::op(buf, shape, &[&a, &b], move |x, _, g| {
+        let buf = a.device().0.matmul_half(&a.0.buf, &b.0.buf, types, d)?;
+        let bytes = types[0].bytes(a.len() + b.len()) + types[1].bytes(numel(&shape));
+        profile::work(2 * d.batch * d.m * d.k * d.n, bytes);
+        let y = Tensor::typed_op(buf, shape, types[1], &[&a, &b], move |x, _, g| {
             product_grads(x, g, ta, tb)
         });
         Some(y.to_dtype(dtype))
     }
 
-    /// [`Tensor::conv2d`] inside [`autocast`], without gradients.
-    pub(super) fn conv2d_half(
-        &self,
-        weight: &Tensor,
-        stride: usize,
-        padding: usize,
-    ) -> Option<Tensor> {
-        let ty = active(self.device())?;
-        let tracked = !NO_GRAD.get() && (self.0.requires_grad || weight.0.requires_grad);
-        let (&[n, c, h, w], &[out, cw, kh, kw]) = (self.shape(), weight.shape()) else {
-            return None;
-        };
-        let fits = c == cw && stride > 0 && kh <= h + 2 * padding && kw <= w + 2 * padding;
-        if tracked
-            || !fits
-            || !single(self)
-            || !single(weight)
-            || self.is_empty()
-            || weight.is_empty()
-        {
+    /// [`Tensor::conv`] in one pass of the backend, with its gradients. `None` if it has no such
+    /// pass, or if the options are wrong, which the caller reports.
+    pub(super) fn conv_whole(&self, weight: &Tensor, o: &ConvOptions) -> Option<Tensor> {
+        let r = self.rank().checked_sub(2).filter(|r| (1..=3).contains(r))?;
+        if weight.rank() != r + 2 || self.is_empty() || weight.is_empty() {
             return None;
         }
-        let conv = Conv {
-            n,
-            c,
-            h,
-            w,
-            out,
-            kh,
-            kw,
-            stride,
-            padding,
+        let types = match self.half_types(weight) {
+            Some(types) => types,
+            None if self.dtype() == DType::F32 && weight.dtype() == DType::F32 => [DType::F32; 2],
+            None => return None,
         };
-        let (x, k) = (self.to_dtype(ty), weight.to_dtype(ty));
-        let buf = self.device().0.conv2d_half(&x.0.buf, &k.0.buf, ty, conv)?;
-        let y = Tensor::leaf(
-            self.device(),
-            buf,
-            vec![n, out, conv.lh(), conv.lw()],
-            false,
-        );
+        let tracked = !NO_GRAD.get() && (self.0.requires_grad || weight.0.requires_grad);
+        if tracked && types[0] != types[1] {
+            return None;
+        }
+        let (size, kernel) = (&self.shape()[2..], &weight.shape()[2..]);
+        let c = conv_geometry([self.shape()[0], self.shape()[1], weight.shape()[0]], size, kernel, o)?;
+        if weight.shape()[1] * c.groups != c.c {
+            return None;
+        }
+        let (x, k) = (self.to_dtype(types[0]), weight.to_dtype(types[0]));
+        let buf = x.device().0.conv(&x.0.buf, &k.0.buf, types, &c, Pass::Forward)?;
+        let shape = [&[c.n, c.out][..], &c.windows()?[3 - r..]].concat();
+        conv_work(&c, types);
+        let o = o.clone();
+        let y = Tensor::typed_op(buf, shape, types[1], &[&x, &k], move |x, _, g| {
+            let (size, kernel) = (&x[0].shape()[2..], &x[1].shape()[2..]);
+            vec![
+                x[0].0.requires_grad.then(|| g.conv_input_grad(&x[1], size, &o)),
+                x[1].0.requires_grad.then(|| x[0].conv_weight_grad(g, kernel, &o)),
+            ]
+        });
         Some(y.to_dtype(self.promote(weight)))
+    }
+
+    /// A gradient of [`Tensor::conv_whole`] by itself, from `self`, the gradient of the result, and
+    /// `other`, the operand that stays. `None` as there.
+    pub(super) fn conv_whole_grad(&self, other: &Tensor, c: Option<Convolution>, pass: Pass) -> Option<Tensor> {
+        let ty = self.dtype();
+        let fast = ty == DType::F32 || self.device().half_products(ty);
+        let c = c.filter(|_| ty == other.dtype() && fast)?;
+        let [image, kernel, result] = c.lens();
+        if self.len() != result || other.len() != if pass == Pass::WeightGrad { image } else { kernel } {
+            return None;
+        }
+        let buf = self.device().0.conv(&self.0.buf, &other.0.buf, [ty; 2], &c, pass)?;
+        conv_work(&c, [ty; 2]);
+        let len = if pass == Pass::WeightGrad { kernel } else { image };
+        Some(Tensor::typed_leaf(self.device(), buf, vec![len], ty, false))
     }
 }
 
+/// The convolution of images `[n, c, *size]` to `out` channels as the backend takes it. `None` if it
+/// does not fit.
+pub(super) fn conv_geometry(
+    [n, c, out]: [usize; 3],
+    size: &[usize],
+    kernel: &[usize],
+    o: &ConvOptions,
+) -> Option<Convolution> {
+    let r = size.len();
+    let axis = |v: &[usize], default: usize, what: &str| three(&per_axis(v, r, default, what), default);
+    let padding = per_axis(&o.padding, r, (0, 0), "padding");
+    if kernel.len() != r {
+        return None;
+    }
+    let c = Convolution {
+        n,
+        c,
+        out,
+        groups: o.groups.max(1),
+        size: three(size, 1),
+        kernel: three(kernel, 1),
+        stride: axis(&o.stride, 1, "stride"),
+        dilation: axis(&o.dilation, 1, "dilation"),
+        padding: three_of(&padding, (0, 0)),
+    };
+    c.fits().then_some(c)
+}
+
+/// Each gradient takes as much as the convolution.
+fn conv_work(c: &Convolution, [of, to]: [DType; 2]) {
+    let [image, kernel, result] = c.lens();
+    profile::work(2 * result * c.taps(), of.bytes(image + kernel) + to.bytes(result));
+}
+
 impl Device {
-    /// Whether [`autocast`] to `dtype`, `F16` or `BF16`, changes how this device computes: on CUDA
-    /// when cuBLAS is found. The first call opens it.
+    /// Lets large products of `F32` matrices and convolutions round their operands to TF32 from now
+    /// on, where the device is faster that way: with CUDA, on cards with tensor cores and with
+    /// cuBLAS and cuDNN installed. Returns whether it can; the others go on in `F32`.
+    ///
+    /// TF32 has the range of `F32` and the precision of `F16`, 10 bits of mantissa: a product keeps
+    /// about 3 decimal digits instead of 7, though sums are still made in `F32` and errors that
+    /// cancel out make a long one better than that. It is off until somebody asks. PyTorch has it
+    /// off for matrices and on for convolutions (`torch.backends.cudnn.allow_tf32`).
+    ///
+    /// It holds for the whole program, since there is one device by id. Small products, `F64`, and
+    /// the convolutions that forja computes faster by the method of Winograd are not affected.
+    pub fn set_tf32(&self, on: bool) -> bool {
+        self.0.set_tf32(on)
+    }
+    /// Whether [`Device::set_tf32`] is on.
+    pub fn tf32(&self) -> bool {
+        self.0.tf32()
+    }
+
+    /// Whether this device multiplies matrices in `dtype`, `F16` or `BF16`, faster than in `F32`:
+    /// then [`autocast`] uses it, and so do operands that already are of that type. On CUDA, when
+    /// cuBLAS is found; the first call opens it.
     pub fn half_products(&self, dtype: DType) -> bool {
         matches!(dtype, DType::F16 | DType::BF16) && self.0.half_products(dtype)
     }

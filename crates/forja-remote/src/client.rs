@@ -250,6 +250,17 @@ impl Remote {
         self.ask_with(inputs, &key, &bytes, || call)
     }
 
+    /// The same for a pass of an operation of which a device has all or none: they share the question
+    /// of `forward`. Any may come first, since the gradients can be asked for by themselves, and in a
+    /// browser the answer may come between two of them.
+    fn ask_pass(&self, inputs: &[&Buf], forward: Call, call: Call) -> Option<Buf> {
+        let mut key = encoded(&(self.device as usize));
+        inputs.len().put(&mut key);
+        key.extend(encoded(&forward));
+        let bytes = encoded(&call);
+        self.ask_with(inputs, &key, &bytes, || call)
+    }
+
     /// The same for an operation that is remembered as `key`, and that the question tells in more
     /// detail than later launches do.
     fn ask_with(
@@ -608,11 +619,18 @@ impl Backend for Remote {
             .knows(&key, |ask| Request::Half { device, ty, ask });
         matches!(known, Ok(Some(true)))
     }
-    fn matmul_half(&self, a: &Buf, b: &Buf, ty: DType, d: MatMul) -> Option<Buf> {
-        self.ask(&[a, b], Call::MatMulHalf { ty, d })
+    fn matmul_half(&self, a: &Buf, b: &Buf, types: [DType; 2], d: MatMul) -> Option<Buf> {
+        self.ask(&[a, b], Call::MatMulHalf { types, d })
     }
-    fn conv2d_half(&self, x: &Buf, weight: &Buf, ty: DType, c: Conv) -> Option<Buf> {
-        self.ask(&[x, weight], Call::Conv2dHalf { ty, c })
+    fn conv(
+        &self,
+        a: &Buf,
+        b: &Buf,
+        types: [DType; 2],
+        c: &Convolution,
+        pass: Pass,
+    ) -> Option<Buf> {
+        self.ask(&[a, b], Call::Conv { types, c: *c, pass })
     }
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
         let call = Call::Softmax {
@@ -666,12 +684,8 @@ impl Backend for Remote {
         self.ask(&inputs, call)
     }
     fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
-        let call = Call::Depthwise { f, pass };
-        match pass {
-            Pass::Forward => self.ask(&[a, b], call),
-            // As the gradient of a pooling.
-            _ => Some(self.run(&[a, b], call)),
-        }
+        let call = |pass| Call::Depthwise { f, pass };
+        self.ask_pass(&[a, b], call(Pass::Forward), call(pass))
     }
     fn convolve(
         &self,
@@ -681,29 +695,20 @@ impl Backend for Remote {
         out_groups: [usize; 2],
         pass: Pass,
     ) -> Option<Buf> {
-        let call = Call::Convolve {
+        let call = |pass| Call::Convolve {
             f,
             out_groups,
             pass,
         };
         match pass {
-            // As the gradient of a pooling. The one of the image may be missing.
-            Pass::WeightGrad => Some(self.run(&[a, b], call)),
-            _ => self.ask(&[a, b], call),
+            // This one may be missing.
+            Pass::InputGrad => self.ask(&[a, b], call(pass)),
+            _ => self.ask_pass(&[a, b], call(Pass::Forward), call(pass)),
         }
     }
     fn convolution(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
-        let call = Call::Convolution { c: *c, pass };
-        // The gradient of the weights always comes after one of the others.
-        if pass == Pass::WeightGrad {
-            return Some(self.run(&[a, b], call));
-        }
-        // A transposed convolution begins with the gradient of the image. A device has both or none, so
-        // they share the question.
-        let forward = Call::Convolution { c: *c, pass: Pass::Forward };
-        let key = [encoded(&(self.device as usize)), encoded(&forward)].concat();
-        let bytes = encoded(&call);
-        self.ask_with(&[a, b], &key, &bytes, || call)
+        let call = |pass| Call::Convolution { c: *c, pass };
+        self.ask_pass(&[a, b], call(Pass::Forward), call(pass))
     }
     fn resample(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Option<Buf> {
         let axes = axes.map(Clone::clone);
@@ -866,10 +871,13 @@ mod tests {
         // What belongs to the process of the device. `dispatch` is a kernel in WGSL alone, for
         // which callers have another way, and `computes_64` is in the documentation of the crate.
         // `binary_into` gives the same values and only saves a buffer, which the server reuses.
-        const OWN: [&str; 15] = [
+        // TF32 holds for the whole device: one client would take digits from the others.
+        const OWN: [&str; 17] = [
             // Uploaded each time: the server cannot know which one it is.
             "table",
             "shared_memory",
+            "set_tf32",
+            "tf32",
             "binary_into",
             "shares_memory",
             "limit_memory",

@@ -1163,6 +1163,13 @@ impl Tensor {
         grad: impl Fn(&Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
         if !self.is_wide() {
+            if self.dtype().bits() == Some(16) && let Some(words) = view.run_of_pairs() {
+                // Two elements to a word: a run of whole words needs no conversion.
+                let buf = self.device().0.gather(&self.0.buf, &words);
+                return Tensor::typed_op(buf, view.sizes, self.dtype(), &[self], move |x, _, g| {
+                    vec![Some(grad(&x[0], g).to_dtype(x[0].dtype()))]
+                });
+            }
             if let Some((part, start)) = self.words_around(&view) {
                 let mut view = view;
                 view.offset -= start;
@@ -1599,7 +1606,7 @@ impl Tensor {
     /// 2-D cross-correlation of `[n, c, h, w]` with a `[out, c, kh, kw]` kernel.
     pub fn conv2d(&self, weight: &Tensor, stride: usize, padding: usize) -> Tensor {
         self.same_device(weight);
-        if let Some(y) = self.conv2d_half(weight, stride, padding) {
+        if let Some(y) = self.conv_whole(weight, &ConvOptions::default().stride(&[stride]).padding(&[padding])) {
             return y;
         }
         if let Some((x, weight, dtype)) = self.float_pair(weight) {

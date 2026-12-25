@@ -56,7 +56,8 @@ impl Setup {
                    there 20 blocks, and auto measures which are faster. PART=ID decides for a
                    part of the program: cuda:0,vae=gpu:1
   --dtype TYPE     f32, f16 or bf16: float weights are stored in it, and products compute in it
-                   where the device is faster that way (default: f32, weights as in the file)
+                   where the device is faster that way (default: f32, weights as in the file).
+                   tf32 is f32 with large products rounded to 3 digits, where that is faster
   --quant FORMATS  storage of the weight matrices: q8_0, q4_k, iq4_xs, mxfp4, mxfp8, nvfp4, nf4...
                    PATTERN=FORMAT decides for the names that match: q4_k,output=q8_0
   --imatrix FILE   importance matrix of llama.cpp for this model: --quant loses less with it, and
@@ -102,12 +103,12 @@ impl Setup {
         let imatrix = take("--imatrix")?.map(Imatrix::open).transpose()?;
         let mut recipe = Recipe::parse(quant.as_deref().unwrap_or_default())?;
         let compute = match dtype.as_deref() {
-            None | Some("f32") => DType::F32,
+            None | Some("f32" | "tf32") => DType::F32,
             Some("f16") => DType::F16,
             Some("bf16") => DType::BF16,
             Some(other) => {
                 return Err(Error::Format(format!(
-                    "--dtype {other}: use f32, f16 or bf16"
+                    "--dtype {other}: use f32, tf32, f16 or bf16"
                 )));
             }
         };
@@ -129,6 +130,12 @@ impl Setup {
             }
         }
         let devices = devices.unwrap_or_else(|| (&Device::cpu()).into());
+        if dtype.as_deref() == Some("tf32") {
+            // Those that cannot go on in `F32`.
+            for device in devices.iter().chain(parts.values().flat_map(Devices::iter)) {
+                device.set_tf32(true);
+            }
+        }
         Ok(Setup {
             device: devices.main().clone(),
             devices,
@@ -248,14 +255,19 @@ impl Setup {
     /// half precision uses `F32`.
     pub fn describe(&self) -> String {
         let half = self.devices.iter().any(|d| d.half_products(self.compute));
-        let compute = if half { self.compute } else { DType::F32 };
+        let rounded = self.devices.iter().any(Device::tf32);
+        let compute = match (half, rounded) {
+            (true, _) => format!("{:?}", self.compute),
+            (_, true) => "TF32".into(),
+            _ => "F32".into(),
+        };
         let mut names: Vec<String> = self.devices.iter().map(Device::name).collect();
         for (part, devices) in &self.parts {
             let of: Vec<String> = devices.iter().map(Device::name).collect();
             names.push(format!("{part} on {}", of.join(" + ")));
         }
         format!(
-            "{}, products in {compute:?}, weights {}",
+            "{}, products in {compute}, weights {}",
             names.join(" + "),
             self.recipe
         )

@@ -111,8 +111,7 @@ fn convolution(c: &Conv) -> Option<[usize; 3]> {
 
 /// The same for one with groups, dilation and up to three axes.
 fn general(c: &Convolution) -> Option<[usize; 3]> {
-    let even =
-        c.groups > 0 && c.c.is_multiple_of(c.groups) && c.out.is_multiple_of(c.groups);
+    let even = c.groups > 0 && c.c.is_multiple_of(c.groups) && c.out.is_multiple_of(c.groups);
     even.then_some(())?;
     let mut size = [0; 3];
     for (d, full) in size.iter_mut().enumerate() {
@@ -287,11 +286,11 @@ impl Call {
                 have(&[mul([d.batch, d.m, d.k]), mul([d.batch, d.k, d.n])])?;
                 mul([d.batch, d.m, d.n])?
             }
-            Call::MatMulHalf { ty, d } => {
+            Call::MatMulHalf { types: [ty, to], d } => {
                 let of = |len: Option<usize>| stored(*ty, len?);
                 have(&[of(mul([d.batch, d.m, d.k])), of(mul([d.batch, d.k, d.n]))])?;
-                half(*ty).then_some(())?;
-                mul([d.batch, d.m, d.n])?
+                (half(*ty) && (to == ty || *to == DType::F32)).then_some(())?;
+                stored(*to, mul([d.batch, d.m, d.n])?)?
             }
             Call::Select { idx, width } => {
                 let count = idx.iter().max().map_or(0, |last| *last as usize + 1);
@@ -382,10 +381,21 @@ impl Call {
                 have(&[Some(x), Some(w)])?;
                 y
             }
-            Call::Conv2dHalf { ty, c } => {
-                let [x, w, y] = convolution(c)?;
-                have(&[stored(*ty, x), stored(*ty, w)])?;
-                half(*ty).then_some(y)?
+            Call::Conv {
+                types: [ty, to],
+                c,
+                pass,
+            } => {
+                let types = (half(*ty) || *ty == DType::F32) && (to == ty || *to == DType::F32);
+                types.then_some(())?;
+                let [x, w, y] = general(c)?;
+                let (needs, gives) = match pass {
+                    Pass::Forward => ([x, w], y),
+                    Pass::InputGrad => ([y, w], x),
+                    Pass::WeightGrad => ([y, x], w),
+                };
+                have(&needs.map(|n| stored(*ty, n)))?;
+                stored(*to, gives)?
             }
             Call::Conv2dInputGrad { c } => {
                 let [x, w, y] = convolution(c)?;
@@ -761,9 +771,9 @@ impl Call {
             }
             &Call::Fold { f } => b.fold(x[0], f),
             &Call::MatMulPacked { ty, mkn } => b.matmul_packed(x[0], x[1], ty, mkn)?,
-            &Call::MatMulHalf { ty, d } => b.matmul_half(x[0], x[1], ty, d)?,
+            &Call::MatMulHalf { types, d } => b.matmul_half(x[0], x[1], types, d)?,
             &Call::Conv2d { c } => b.conv2d(x[0], x[1], c)?,
-            &Call::Conv2dHalf { ty, c } => b.conv2d_half(x[0], x[1], ty, c)?,
+            Call::Conv { types, c, pass } => b.conv(x[0], x[1], *types, c, *pass)?,
             &Call::Conv2dInputGrad { c } => b.conv2d_input_grad(x[0], x[1], c)?,
             &Call::Conv2dWeightGrad { c } => b.conv2d_weight_grad(x[0], x[1], c)?,
             &Call::MaxPool2d { w } => b.max_pool2d(x[0], w)?,
@@ -864,6 +874,17 @@ mod tests {
             kw: 3,
             stride: 2,
             padding: 1,
+        };
+        let typed = Convolution {
+            n: 2,
+            c: 3,
+            out: 4,
+            groups: 1,
+            size: [1, 8, 7],
+            kernel: [1, 3, 3],
+            stride: [1, 2, 2],
+            dilation: [1; 3],
+            padding: [(0, 0), (1, 1), (1, 1)],
         };
         let w = Windows {
             n: 2,
@@ -1011,7 +1032,10 @@ mod tests {
             ),
             (Call::MatMul { d }, vec![W(24), W(40)], 30),
             (
-                Call::MatMulHalf { ty: DType::BF16, d },
+                Call::MatMulHalf {
+                    types: [DType::BF16, DType::F32],
+                    d,
+                },
                 vec![W(12), W(20)],
                 30,
             ),
@@ -1093,9 +1117,31 @@ mod tests {
             ),
             (Call::Conv2d { c }, vec![W(336), W(108)], 128),
             (
-                Call::Conv2dHalf { ty: DType::F16, c },
+                Call::Conv {
+                    types: [DType::F16, DType::F32],
+                    c: typed,
+                    pass: Pass::Forward,
+                },
                 vec![W(168), W(54)],
                 128,
+            ),
+            (
+                Call::Conv {
+                    types: [DType::BF16; 2],
+                    c: typed,
+                    pass: Pass::InputGrad,
+                },
+                vec![W(64), W(54)],
+                168,
+            ),
+            (
+                Call::Conv {
+                    types: [DType::F32; 2],
+                    c: typed,
+                    pass: Pass::WeightGrad,
+                },
+                vec![W(128), W(336)],
+                108,
             ),
             (Call::Conv2dInputGrad { c }, vec![W(128), W(108)], 336),
             (Call::Conv2dWeightGrad { c }, vec![W(128), W(336)], 108),
@@ -1429,7 +1475,11 @@ mod tests {
             (4, [1.0, 0.0]),
             (u32::MAX, [0.0; 2]),
         ] {
-            assert_eq!(gives(taps(first, weights)), [None; 2], "{first} {weights:?}");
+            assert_eq!(
+                gives(taps(first, weights)),
+                [None; 2],
+                "{first} {weights:?}"
+            );
         }
         let mut short = taps(2, [1.0; 2]);
         short.weights.pop();
@@ -1500,5 +1550,72 @@ mod tests {
         let cast = |from, to| Call::Cast { from, to, len: 8 }.check(&big[..1]);
         assert_eq!(cast(DType::F16, DType::BF16), None);
         assert_eq!(cast(DType::F32, DType::Q8_0), None);
+        let fair = Convolution {
+            n: 1,
+            c: 4,
+            out: 6,
+            groups: 2,
+            size: [1, 9, 9],
+            kernel: [1, 3, 3],
+            stride: [1; 3],
+            dilation: [1; 3],
+            padding: [(0, 0); 3],
+        };
+        let conv = |types, c| {
+            let passes = [Pass::Forward, Pass::InputGrad, Pass::WeightGrad];
+            passes.map(|pass| Call::Conv { types, c, pass }.check(&big).is_some())
+        };
+        let f32s = [DType::F32; 2];
+        assert_eq!(conv(f32s, fair), [true; 3]);
+        let huge = usize::MAX / 2 + 1;
+        for c in [
+            Convolution { groups: 0, ..fair },
+            Convolution { groups: 3, ..fair },
+            Convolution { groups: 4, ..fair },
+            Convolution {
+                stride: [1, 0, 1],
+                ..fair
+            },
+            Convolution {
+                dilation: [1, 1, 0],
+                ..fair
+            },
+            Convolution {
+                dilation: [1, 5, 1],
+                ..fair
+            },
+            Convolution {
+                dilation: [1, huge, 1],
+                ..fair
+            },
+            Convolution {
+                kernel: [1, 10, 3],
+                ..fair
+            },
+            Convolution {
+                kernel: [0, 3, 3],
+                ..fair
+            },
+            Convolution {
+                padding: [(0, 0), (huge, 0), (0, 0)],
+                ..fair
+            },
+            // Few elements, but more positions than a kernel counts.
+            Convolution {
+                padding: [(0, 0), (1 << 20, 0), (0, 1 << 20)],
+                stride: [1, 1 << 20, 1 << 20],
+                ..fair
+            },
+        ] {
+            assert_eq!(conv(f32s, c), [false; 3], "{c:?}");
+        }
+        for types in [
+            [DType::F16, DType::BF16],
+            [DType::F32, DType::F16],
+            [DType::I32, DType::I32],
+            [DType::Q8_0, DType::F32],
+        ] {
+            assert_eq!(conv(types, fair), [false; 3], "{types:?}");
+        }
     }
 }

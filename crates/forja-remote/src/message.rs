@@ -276,7 +276,7 @@ mod tests {
         }
         assert_eq!(
             (VERSION, format!("{hash:016x}").as_str()),
-            (2, "2ba000a5f5404542")
+            (2, "b1752244f4949e15")
         );
     }
 
