@@ -212,11 +212,11 @@ fn packed_lu(x: &Tensor) -> (Tensor, Rows) {
     if let Some((lu, rows)) = small::lu(x) {
         return (lu, Arc::new(rows));
     }
-    if let Some((lu, rows, _)) = vendor_lu(x, None) {
-        return (lu, rows);
-    }
     if let Some(f) = blocked::lu(x, None, false) {
         return (f.factors().reshape(x.shape()), f.rows().to_vec().into());
+    }
+    if let Some((lu, rows, _)) = vendor_lu(x, None) {
+        return (lu, rows);
     }
     by_type!(x, factor_lu(x))
 }
@@ -414,6 +414,11 @@ fn batch_cholesky(x: &Tensor) -> Option<Tensor> {
     {
         return Some(l);
     }
+    if count == 1
+        && let Some(l) = blocked::cholesky(x)
+    {
+        return Some(l);
+    }
     #[cfg(feature = "native")]
     if x.dtype() == DType::F32 && (count == 1 && n >= 128 || count > 1 && n >= 8) {
         let dev = x.device();
@@ -436,7 +441,7 @@ fn batch_cholesky(x: &Tensor) -> Option<Tensor> {
             }
         }
     }
-    if count == 1 { blocked::cholesky(x) } else { None }
+    None
 }
 
 /// `q` and `r` of every matrix, one after the other in a flat row per matrix.
@@ -963,14 +968,14 @@ impl Tensor {
         let (lu, rows, x) = if let Some(x) = direct {
             let (lu, rows) = packed_lu(&a);
             (lu, rows, x)
-        } else if let Some((lu, rows, Some(x))) = vendor_lu(&a, Some(&b)) {
-            (lu, rows, x)
         } else if let Some(f) = blocked::lu(&a, Some(&b), false) {
             let x = f.solution().reshape(b.shape());
             if !tracked {
                 return Ok(x.to_dtype(dtype));
             }
             (f.factors().reshape(a.shape()), f.rows().to_vec().into(), x)
+        } else if let Some((lu, rows, Some(x))) = vendor_lu(&a, Some(&b)) {
+            (lu, rows, x)
         } else if !tracked && !b.is_empty() {
             let x = by_type!(a, solve_only(&a, &b)).map_err(error)?;
             return Ok(x.to_device(self.device()).to_dtype(dtype));
@@ -1007,12 +1012,12 @@ impl Tensor {
         };
         let y = if let Some(y) = small::inverse(&x) {
             y
+        } else if let Some(f) = blocked::lu(&x, None, true) {
+            f.solution().reshape(x.shape())
         } else if let Some((_, _, Some(y))) =
             identities(&x).and_then(|eye| vendor_lu(&x, Some(&eye)))
         {
             y
-        } else if let Some(f) = blocked::lu(&x, None, true) {
-            f.solution().reshape(x.shape())
         } else {
             let (lu, rows) = by_type!(x, factor_lu(&x));
             if let Some(i) = singular(&lu) {

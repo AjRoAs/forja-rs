@@ -1,11 +1,12 @@
-//! Cholesky and LU of one large matrix on GPUs without a vendor library, by the kernels of
-//! `backend/factor.rs`. Everything here gives `None` where they do not run, and also if a pivot is 0
-//! or not finite: the host then names the matrix, or spreads the NaN as it does.
+//! Cholesky, LU and QR of one large matrix on GPUs, by the kernels of `backend/factor.rs`. On CUDA they
+//! come before cuSOLVER, which needs from 1.05 to 1.8 times as long and may not be installed. Everything
+//! here gives `None` where they do not run, and also if a pivot is 0 or not finite: the host then names
+//! the matrix, or spreads the NaN as it does.
 
 use super::*;
 use crate::backend::{
     Buf,
-    factor::{BLOCK, MOST_ROWS, MOST_TILED, Right, right_at, row_length, rows_of},
+    factor::{BLOCK, GAVE_UP, MOST_ROWS, MOST_TILED, Right, right_at, row_length, rows_of},
 };
 
 /// Smaller matrices are as fast on the host.
@@ -191,6 +192,9 @@ pub(super) fn lu(x: &Tensor, b: Option<&Tensor>, invert: bool) -> Option<Lu> {
         return None;
     }
     let chosen: Vec<u32> = read[1].to_vec_i32().iter().map(|&r| r as u32).collect();
+    if chosen[0] == GAVE_UP {
+        return None;
+    }
     let rows = rows_of(&chosen);
     Some(Lu {
         n,

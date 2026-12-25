@@ -1,12 +1,20 @@
-//! Launches the kernels of [`crate::backend::factor`] with OpenCL.
+//! Launches the kernels of [`crate::backend::factor`] with OpenCL and CUDA.
 
 use super::*;
 use crate::backend::factor::{Right, Step, qr_room, qr_steps, room, steps, tiled, tiled_room};
 
 impl Native {
-    /// Whether [`Native::cholesky`] and [`Native::lu`] work here.
+    /// Whether [`Native::cholesky`], [`Native::lu`] and [`Native::qr`] work here. CUDA compiles the
+    /// kernels with a library that may not be there.
     pub(crate) fn factors(&self) -> bool {
-        self.0.driver.factors()
+        self.0.driver.factors() && self.factor_kernel(tiled(4).kernel).is_some()
+    }
+    fn factor_kernel(&self, kernel: crate::backend::factor::Kernel) -> Option<usize> {
+        self.kernel_named(&kernel.name(), |name| Kernel {
+            name: name.into(),
+            c: Some(kernel.source(false).c(name)),
+            ..Kernel::default()
+        })
     }
 
     /// `l` of the lower triangle of `a`, `[n, n]` with `n` a multiple of 4. A pivot that is not
@@ -41,14 +49,10 @@ impl Native {
 
     fn steps(&self, mems: [u64; 4], steps: &[Step]) {
         for s in steps {
-            let kernel = self.kernel_named(&s.kernel.name(), |name| Kernel {
-                name: name.into(),
-                c: Some(s.kernel.source(false).c(name)),
-                ..Kernel::default()
-            });
+            let kernel = self.factor_kernel(s.kernel);
             // Custom kernels have their parameters after the first word.
             let p = params(std::iter::once(0).chain(s.params.iter().copied()));
-            self.launch(kernel.expect("OpenCL compiles C"), &mems, p, s.groups);
+            self.launch(kernel.expect("the first one was compiled"), &mems, p, s.groups);
         }
     }
 }

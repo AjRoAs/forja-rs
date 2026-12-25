@@ -686,6 +686,11 @@ impl Driver for Gpu {
     fn takes_turns(&self) -> bool {
         self.api == "CUDA"
     }
+    // They have been tried on one card of 2025: older than Turing goes on with cuSOLVER, and HIP with
+    // the host.
+    fn factors(&self) -> bool {
+        self.api == "CUDA" && !self.integrated && self.capability >= 75
+    }
     fn slow_memory(&self) -> bool {
         self.integrated
     }
