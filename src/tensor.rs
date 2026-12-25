@@ -1005,7 +1005,8 @@ impl Tensor {
     }
 
     /// One step of an optimizer for this leaf, which becomes another one, with `states` updated in
-    /// place. False, with nothing changed, where that is not possible.
+    /// place, or in new buffers where somebody else holds them. False, with nothing changed, where the
+    /// device cannot.
     pub(crate) fn optimize(&mut self, s: &crate::backend::Step, states: &mut [Tensor], g: &Tensor) -> bool {
         let fits = |t: &Tensor| t.dtype() == DType::F32 && t.len() == self.len() && t.device() == self.device();
         if self.is_empty() || states.len() != s.states() || !states.iter().chain([&*self, g]).all(fits) {
@@ -1013,8 +1014,11 @@ impl Tensor {
         }
         let mut own = Vec::with_capacity(states.len());
         for t in states.iter_mut() {
-            let Some(node) = Arc::get_mut(&mut t.0) else { return false };
-            own.push(&mut node.buf);
+            if Arc::get_mut(&mut t.0).is_none() {
+                // With a handle of its own, so that the backend sees that the buffer is shared.
+                *t = Tensor::leaf(t.device(), t.0.buf.clone(), t.shape().to_vec(), false);
+            }
+            own.push(&mut Arc::get_mut(&mut t.0).expect("nobody else has it").buf);
         }
         let (device, len) = (self.device().clone(), self.len());
         // Reads the weights and the gradient, and reads and writes the state.

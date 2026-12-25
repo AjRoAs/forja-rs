@@ -1106,10 +1106,13 @@ impl Backend for Cpu {
         let _span = host("optimize");
         let mut own: Vec<&mut [f32]> = Vec::with_capacity(states.len());
         for b in states {
-            let Some(data) = Arc::get_mut(b).and_then(|b| b.downcast_mut::<Data>()) else {
-                return false;
-            };
-            own.push(&mut data.values[..len]);
+            if Arc::get_mut(b).is_none_or(|b| !b.is::<Data>()) {
+                let mut copy = scratch(len);
+                gather_into(&data(b)[..len], &[len], &[1], &mut copy);
+                **b = buf(copy);
+            }
+            let own_data = Arc::get_mut(b).and_then(|b| b.downcast_mut::<Data>());
+            own.push(&mut own_data.expect("a buffer made here").values[..len]);
         }
         let g = &data(g)[..len];
         if let Some(w) = Arc::get_mut(w).and_then(|w| w.downcast_mut::<Data>()) {

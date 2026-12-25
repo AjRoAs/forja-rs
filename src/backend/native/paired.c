@@ -9,6 +9,12 @@ FN float paired_sigmoid(float x) {
     return (x > 0 ? 1.0f : e) / (1.0f + e);
 }
 FN float paired_floor(float x, float least) { return x < least ? least : x; }
+// t - (a - b)^2, with the digits that are left where both are nearly equal: also those that a - b lost.
+FN float paired_left(float t, float a, float b) {
+    float e = a - b, y = e - a, lost = (a - (e - y)) + (-b - y);
+    float left = F(fma)(-e, e, t);
+    return F(fabs)(e) < 1e18f ? left - 2 * e * lost : left;
+}
 
 FN float paired_value(idx kind, float a, float b, float c, float p, float q) {
     float e = a - b, s = F(fabs)(e), t;
@@ -41,7 +47,7 @@ FN float paired_slope(idx kind, idx third, float a, float b, float c, float p) {
         case 1: return paired_sign(e);
         case 2: return s <= p ? e : p * paired_sign(e);
         case 3: return s < p ? e / p : paired_sign(e);
-        case 4: t = paired_floor(c, p); return third ? 0.5f * (1 - e * e / t) / t : e / t;
+        case 4: t = paired_floor(c, p); return third ? 0.5f * paired_left(t, a, b) / t / t : e / t;
         case 5: return F(exp)(a) - b;
         case 6: return 1 - b / (a + p);
         case 7: return (1 - b) / paired_floor(1 - a, 1e-12f) - b / paired_floor(a, 1e-12f);

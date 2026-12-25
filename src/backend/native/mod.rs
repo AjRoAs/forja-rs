@@ -1165,13 +1165,15 @@ impl Backend for Native {
     }
 
     fn optimize(&self, s: &super::Step, w: &mut Buf, states: &mut [&mut Buf], g: &Buf, len: usize) -> bool {
-        // Launches run in order, so only a handle somebody else keeps could see a change.
-        if states.iter_mut().any(|b| Arc::get_mut(b).is_none()) {
-            return false;
-        }
         let Some(kernel) = self.kernel(s.kernel()) else {
             return false;
         };
+        // Launches run in order, so only a handle somebody else keeps could see a change.
+        for b in states.iter_mut() {
+            if Arc::get_mut(b).is_none() {
+                **b = self.gather(b, &View::whole(len));
+            }
+        }
         let new = Arc::get_mut(w).is_none().then(|| self.alloc(len));
         let mut mems = vec![new.as_ref().map_or(raw(w), |b| b.mem)];
         mems.extend(states.iter().map(|b| raw(b)));

@@ -59,6 +59,9 @@ enum Of {
     Variances,
 }
 
+/// Of a variance, and the same number in `F32`: near a gradient of 0 it counts 500 times.
+const LEAST: f64 = 1.0 / 1024.0;
+
 const LOSSES: &[(&str, Of, Loss)] = &[
     ("mse", Of::Numbers, |a, b, _, r| loss::mse(a, b, r)),
     ("l1", Of::Numbers, |a, b, _, r| loss::lp(a, b, 1.0, r)),
@@ -67,10 +70,10 @@ const LOSSES: &[(&str, Of, Loss)] = &[
         loss::smooth_l1(a, b, 0.3, r)
     }),
     ("gaussian", Of::Variances, |a, b, c, r| {
-        loss::gaussian_nll(a, b, c, false, 1e-3, r)
+        loss::gaussian_nll(a, b, c, false, LEAST, r)
     }),
     ("gaussian full", Of::Variances, |a, b, c, r| {
-        loss::gaussian_nll(a, b, c, true, 1e-3, r)
+        loss::gaussian_nll(a, b, c, true, LEAST, r)
     }),
     ("poisson", Of::Counts, |a, b, _, r| {
         loss::poisson_nll(a, b, true, false, 1e-8, r)
@@ -236,13 +239,36 @@ fn losses_match_their_composition_in_f64() {
     }
 }
 
+/// The gradient of a variance is what is left of two numbers that are often nearly equal.
+#[test]
+fn a_variance_that_is_nearly_right() {
+    let _one = one_at_a_time();
+    let rng = &mut Rng::new(11);
+    let [a, b, off] = [0; 3].map(|_| Tensor::randn(&[200_000], rng, &Device::cpu()).to_vec());
+    let square = |i: usize| (a[i] - b[i]).powi(2);
+    let var: Vec<f32> = (0..a.len()).map(|i| square(i) * (1.0 + 0.1 * off[i])).collect();
+    let grad = |x: [&Tensor; 2], var: Tensor| {
+        let var = var.requires_grad();
+        let y = loss::gaussian_nll(x[0], x[1], &var, false, LEAST, Reduction::Sum);
+        y.backward().get(&var).unwrap().clone()
+    };
+    let shape = [a.len()];
+    let want = grad([&wide(&a, &shape), &wide(&b, &shape)], wide(&var, &shape));
+    for dev in devices() {
+        let of = |v: &[f32]| Tensor::from_vec(v.to_vec(), &shape, &dev);
+        near("variance", &grad([&of(&a), &of(&b)], of(&var)), &want, 2e-6);
+    }
+}
+
 /// A NaN in the prediction reaches its loss and the mean, and infinities give what they should.
 #[test]
 fn losses_of_nan_and_infinity() {
     let _one = one_at_a_time();
     for dev in devices() {
         // Shaders may take for granted that there are none.
-        if dev.id().starts_with("gpu") || dev.id() == "webgl" {
+        // Behind a server only the name tells what the device is.
+        let shader = dev.id().starts_with("gpu") || dev.name().contains("Vulkan");
+        if shader || dev.id() == "webgl" {
             continue;
         }
         for &(name, of, f) in LOSSES {

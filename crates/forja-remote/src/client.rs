@@ -771,8 +771,10 @@ impl Backend for Remote {
         })
     }
     fn optimize(&self, s: &Step, w: &mut Buf, states: &mut [&mut Buf], g: &Buf, len: usize) -> bool {
-        if states.iter_mut().any(|b| Arc::get_mut(b).is_none()) {
-            return false;
+        for b in states.iter_mut() {
+            if Arc::get_mut(b).is_none() {
+                **b = self.gather(b, &View::whole(len));
+            }
         }
         let (device, from, g) = (self.device, self.id(w), self.id(g));
         let states: Vec<u64> = states.iter().map(|b| self.id(b)).collect();

@@ -113,6 +113,16 @@ fn least(x: f32, m: f32) -> f32 {
     sel(x < m, m, x)
 }
 
+/// `t - (a - b)^2`, with the digits that are left where both are nearly equal: also those that `a - b` lost.
+#[inline(always)]
+fn left<const F: bool>(t: f32, a: f32, b: f32) -> f32 {
+    let e = a - b;
+    let y = e - a;
+    let lost = (a - (e - y)) + (-b - y);
+    let left = ma::<F>(-e, e, t);
+    sel(e.abs() < 1e18, left - 2.0 * e * lost, left)
+}
+
 // ---- losses ----
 
 /// The constants of a loss.
@@ -177,7 +187,7 @@ fn slope<const F: bool, const KIND: usize, const THIRD: bool>(
         4 => {
             let t = least(c, p);
             if THIRD {
-                0.5 * (1.0 - e * e / t) / t
+                0.5 * left::<F>(t, a, b) / t / t
             } else {
                 e / t
             }

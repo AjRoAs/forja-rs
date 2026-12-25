@@ -251,6 +251,10 @@ pub struct View {
 }
 
 impl View {
+    /// All of a buffer of `len` elements.
+    pub fn whole(len: usize) -> View {
+        View { offset: 0, sizes: vec![len], strides: vec![1] }
+    }
     pub fn len(&self) -> usize {
         self.sizes.iter().product()
     }
@@ -1089,8 +1093,9 @@ pub trait Backend: Send + Sync {
         false
     }
     /// One step of an optimizer over `len` weights in `F32`, with the state in place and the weights
-    /// too, or in a new buffer if somebody else holds theirs. False, with everything untouched, when
-    /// somebody holds a buffer of `states` or the backend has no kernel for it.
+    /// too. A buffer that somebody else holds stays as it is, and a new one takes its place. False, with
+    /// everything untouched, only when the backend has no kernel for it, never for who holds what: basic
+    /// operations round in other places, and a training that continues from a file must give the same bits.
     fn optimize(&self, _s: &Step, _w: &mut Buf, _states: &mut [&mut Buf], _g: &Buf, _len: usize) -> bool {
         false
     }

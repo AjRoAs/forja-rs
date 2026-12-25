@@ -156,6 +156,39 @@ fn who_holds_an_old_value_keeps_it() {
     }
 }
 
+/// A checkpoint holds the state and the weights for a while, and a training that continues from a file does
+/// not: the bits must be the same with and without somebody who holds them.
+#[test]
+fn the_same_bits_whoever_holds_the_buffers() {
+    let _one = one_at_a_time();
+    for dev in devices() {
+        for n in [1, 37, 50001] {
+            let rng = &mut Rng::new(9);
+            let [start, target] = [0; 2].map(|_| Tensor::randn(&[n], rng, &dev));
+            for (name, make) in kinds() {
+                // Who holds what before each step: nobody, the state, the weights, both, or a view of the state.
+                let runs = [0, 1, 2, 3, 4].map(|held| {
+                    let w = Param::new(&start.detach());
+                    let mut o = make(vec![("w".into(), w.clone())]);
+                    for _ in 0..7 {
+                        let state = (held & 1 == 1).then(|| o.state());
+                        let weights = (held & 2 == 2).then(|| w.get());
+                        let later = (held == 4).then(|| o.state().into_values().map(|t| t * 3.0).collect::<Vec<_>>());
+                        step(&mut *o, &w, &target);
+                        drop((state, weights, later));
+                    }
+                    let state = o.state();
+                    let all = state.into_values().filter(|t| t.dtype() == DType::F32).chain([w.get()]);
+                    all.map(|t| t.to_vec().into_iter().map(f32::to_bits).collect()).collect::<Vec<Vec<u32>>>()
+                });
+                for (held, got) in runs.iter().enumerate() {
+                    assert!(*got == runs[0], "{name} of {n} on {dev:?}: other bits if held as in {held}");
+                }
+            }
+        }
+    }
+}
+
 /// Matrices of one shape go together: the same as each with an optimizer of its own.
 #[test]
 fn muon_together_and_apart() {

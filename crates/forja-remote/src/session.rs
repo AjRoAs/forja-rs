@@ -382,18 +382,10 @@ impl<'a> Shelf<'a> {
         let mut lifted: Vec<(Buf, usize)> = states.iter().map(|&id| lift(id)).collect();
         let b = self.backend();
         let done = guarded(|| {
-            let mut run = |lifted: &mut [(Buf, usize)]| {
-                b.optimize(step, &mut w, &mut lifted.iter_mut().map(|s| &mut s.0).collect::<Vec<_>>(), &g, len)
-            };
-            if !run(&mut lifted) {
-                // The device may share them, as in [`Session::overwrite`].
-                for (buf, words) in &mut lifted {
-                    let whole = View { offset: 0, sizes: vec![*words], strides: vec![1] };
-                    *buf = b.gather(buf, &whole);
-                }
-                if !run(&mut lifted) {
-                    std::panic::panic_any(String::from("the device does not have this optimizer any more"));
-                }
+            // One that the device shares, as it does with single words, becomes a copy.
+            let mut own: Vec<&mut Buf> = lifted.iter_mut().map(|s| &mut s.0).collect();
+            if !b.optimize(step, &mut w, &mut own, &g, len) {
+                std::panic::panic_any(String::from("the device does not have this optimizer any more"));
             }
             (w, lifted)
         });

@@ -884,12 +884,11 @@ impl Backend for Fuser {
     }
     fn optimize(&self, s: &optimize::Step, w: &mut Buf, states: &mut [&mut Buf], g: &Buf, len: usize) -> bool {
         let g = self.force(g);
-        if !states.iter_mut().all(|b| self.own(b)) {
-            return false;
-        }
-        if !self.own(w) {
-            // The wrapper keeps the buffer, so the backend sees that it is shared.
-            *w = self.force(w);
+        for b in states.iter_mut().map(|b| &mut **b).chain([&mut *w]) {
+            if !self.own(b) {
+                // The wrapper keeps the buffer, so the backend sees that it is shared.
+                *b = self.force(b);
+            }
         }
         self.inner.optimize(s, w, states, &g, len)
     }

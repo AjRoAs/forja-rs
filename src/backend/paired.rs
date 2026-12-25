@@ -133,25 +133,36 @@ fn value(kind: u32, a: f32, b: f32, c: f32, p: f32, q: f32) -> f32 {
         default: { return least(p - e * c, 0.0); }
     }
 }
-fn slope(kind: u32, third: bool, a: f32, b: f32, c: f32, p: f32) -> f32 {
+fn slope(kind: u32, third: bool, a: f32, b: f32, c: f32, k: f32) -> f32 {
     let e = a - b;
     let s = abs(e);
     switch (kind) {
         case 0u: { return 2.0 * e; }
         case 1u: { return sgn(e); }
-        case 2u: { return select(p * sgn(e), e, s <= p); }
-        case 3u: { return select(sgn(e), e / p, s < p); }
-        case 4u: { let t = least(c, p); return select(e / t, 0.5 * (1.0 - e * e / t) / t, third); }
+        case 2u: { return select(k * sgn(e), e, s <= k); }
+        case 3u: { return select(sgn(e), e / k, s < k); }
+        case 4u: { let t = least(c, k); return select(e / t, 0.5 * left(t, a, b) / t / t, third); }
         case 5u: { return exp(a) - b; }
-        case 6u: { return 1.0 - b / (a + p); }
+        case 6u: { return 1.0 - b / (a + k); }
         case 7u: { return (1.0 - b) / least(1.0 - a, 1e-12) - b / least(a, 1e-12); }
         case 8u: { if (a > 0.0) { return (1.0 - b) - sigmoid(-a); } return sigmoid(a) - b; }
         case 9u: { return -b; }
         case 10u: { return -exp(b); }
-        case 11u: { return select(select(0.0, -1.0, p - a > 0.0), 1.0, b > 0.0); }
+        case 11u: { return select(select(0.0, -1.0, k - a > 0.0), 1.0, b > 0.0); }
         case 12u: { return -b * sigmoid(-(a * b)); }
-        default: { return select(0.0, -c, p - e * c > 0.0); }
+        default: { return select(0.0, -c, k - e * c > 0.0); }
     }
+}
+// t - (a - b)^2, with the digits that are left where both are nearly equal: also those that a - b lost.
+// Compilers would simplify it to nothing, so it goes through bits that they cannot see through: there are
+// never 2^31 elements.
+fn hidden(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ (p[1] >> 31u)); }
+fn left(t: f32, a: f32, b: f32) -> f32 {
+    let e = hidden(a - b);
+    let y = hidden(e - a);
+    let lost = hidden(a - hidden(e - y)) + hidden(-b - y);
+    let rest = hidden(fma(-e, e, t));
+    return select(rest, rest - 2.0 * e * lost, abs(e) < 1e18);
 }
 fn over(what: u32, v: f32) -> f32 {
     if (v <= 0.0) { return 0.0; }
