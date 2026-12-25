@@ -515,7 +515,7 @@ impl<'a> Shelf<'a> {
                     let gone = || {
                         let name = format!("{call:?}");
                         let name = name.split([' ', '{', '(']).next().unwrap_or_default();
-                        Failure::new(&format!("the device does not have the operation {name} any more"))
+                        Failure::new(format!("the device does not have the operation {name} any more"))
                     };
                     self.settle(to, result.and_then(|held| held.ok_or_else(gone)));
                     return Ok(());
