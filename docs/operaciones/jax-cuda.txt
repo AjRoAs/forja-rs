@@ -2,23 +2,23 @@
 elem add	0.5631
 elem mul	0.5471
 elem div	0.5502
-elem add broadcast row	0.3910
+elem add broadcast row	0.3861
 elem add scalar	0.3943
 elem maximum	0.5457
-elem pow tensor	0.5525
+elem pow tensor	0.5473
 elem greater	0.3771
-elem where	0.6213
-elem masked_fill	0.4386
+elem where	0.6008
+elem masked_fill	0.4365
 elem clamp	0.3955
-elem exp	0.3983
+elem exp	0.3962
 elem log	0.3961
-elem sqrt	0.3961
-elem reciprocal	0.3967
-elem sin	0.3983
-elem erf	0.4001
+elem sqrt	0.3935
+elem reciprocal	0.3961
+elem sin	0.3976
+elem erf	0.3971
 elem powf 2.5	0.3972
 act relu	0.3907
-act gelu	0.4047
+act gelu	0.3972
 act gelu tanh	0.3889
 act silu	0.3934
 act sigmoid	0.3841
@@ -29,9 +29,9 @@ act elu	0.3832
 act mish	0.3869
 act hard_swish	0.3848
 type f32 to f16	0.2854
-type f16 to f32	0.3096
+type f16 to f32	0.3049
 type f32 to i32	0.3839
-reduce sum all	0.2039
+reduce sum all	0.2037
 reduce sum last axis	0.1989
 reduce sum first axis	0.2067
 reduce mean middle axis	0.2006
@@ -42,7 +42,7 @@ reduce prod last axis	0.2021
 reduce norm L2 last axis	0.1995
 reduce logsumexp last axis	0.3617
 scan cumsum last axis	0.3841
-scan cumsum 16.8M	0.6161
+scan cumsum 16.8M	0.5991
 norm softmax	0.3820
 norm log_softmax	0.3816
 norm layer_norm	0.3839
@@ -54,35 +54,35 @@ move roll	0.3855
 move flip	0.3873
 move triu	0.3837
 move repeat	0.7362
-index gather	0.4143
+index gather	0.3976
 index scatter_add	0.9264
 index scatter amax	0.8766
-index embedding	0.4325
-index nonzero	5.9820
+index embedding	0.3953
+index nonzero	5.9628
 sort sort last axis	4.5385
 sort topk 50	0.9983
-sort sort 4M	0.7483
+sort sort 4M	0.7474
 random normal	0.3071
 random seeded uniform	no existe
 random seeded normal	no existe
-random uniform	0.2087
-random bernoulli	0.2036
-matmul 1024	0.2030
-matmul f16 1024	0.0951
+random uniform	0.2071
+random bernoulli	0.1978
+matmul 1024	0.1933
+matmul f16 1024	0.0849
 matmul 2048	1.0927
 matmul f16 2048	0.4279
 matmul 4096	7.7472
-matmul linear 16x1024, 1024 to 4096	7.7309
+matmul linear 16x1024, 1024 to 4096	7.6742
 matmul f16 linear 16x1024, 1024 to 4096	2.8237
 matmul matrix by vector 4096	0.2001
 matmul batch 4096 of 64	0.5533
 matmul scores 8x16 heads, 1024	1.7028
 attention 8x16 heads, 1024	6.8765
-attention causal 8x16 heads, 1024	6.9069
-matmul dot 16.8M	0.3684
+attention causal 8x16 heads, 1024	6.8747
+matmul dot 16.8M	0.3569
 conv2d 3x3 2x320x64x64	1.9878
 conv2d f16 3x3 2x320x64x64	0.3839
-grad conv2d 3x3 2x320x64x64	2.1962
+grad conv2d 3x3 2x320x64x64	2.1936
 conv2d 3x3 1x512x128x128	6.9086
 conv2d f16 3x3 1x512x128x128	1.8889
 grad conv2d 3x3 1x512x128x128	10.0392
@@ -99,148 +99,148 @@ conv2d depthwise 7x7 16x384x56x56	1.9158
 conv2d f16 depthwise 7x7 16x384x56x56	0.7499
 grad conv2d depthwise 7x7 16x384x56x56	5.3116
 conv2d dilated 3x3 8x256x64x64	201.3753
-conv2d f16 dilated 3x3 8x256x64x64	0.9974
+conv2d f16 dilated 3x3 8x256x64x64	0.9761
 grad conv2d dilated 3x3 8x256x64x64	204.8999
-conv1d 3 8x512x3000	3.7614
+conv1d 3 8x512x3000	3.6860
 conv1d f16 3 8x512x3000	1.0789
 grad conv1d 3 8x512x3000	7.2446
 conv3d 3x3x3 1x64x32x64x64	5.3572
 conv3d f16 3x3x3 1x64x32x64x64	0.8366
 grad conv3d 3x3x3 1x64x32x64x64	10.6888
-conv2d transposed 4x4 stride 2	2.2875
+conv2d transposed 4x4 stride 2	2.2182
 pool max 2x2	0.7124
-pool max 3x3 stride 2	0.7045
+pool max 3x3 stride 2	0.6767
 pool avg 2x2	0.6849
 pool global average	0.5392
-norm group_norm 32	2.1772
-resize nearest x2	2.9406
-resize bilinear x2	8.8505
+norm group_norm 32	2.1233
+resize nearest x2	2.9062
+resize bilinear x2	8.8223
 resize bicubic x2	no existe
 move pixel_shuffle	1.1518
 move permute NCHW to NHWC	1.1421
 recurrent LSTM 2x512 bidirectional	24.7128
-fft STFT 8x30 s	0.6121
-fft complex 4096x1024	0.2128
-linalg cholesky 1024	0.3021
+fft STFT 8x30 s	0.5816
+fft complex 4096x1024	0.2031
+linalg cholesky 1024	0.2985
 linalg solve 1024	1.4561
 linalg lu 1024	1.3369
 linalg qr 1024	5.2754
-linalg svd 512	15.4532
-linalg cholesky 256x64	0.1181
+linalg svd 512	15.3990
+linalg cholesky 256x64	0.1178
 linalg solve 256x64	0.2724
-linalg inverse 256x64	0.4704
-linalg det 256x64	0.1918
+linalg inverse 256x64	0.4564
+linalg det 256x64	0.1853
 linalg lu 256x64	0.2289
-linalg qr 256x64	2.9262
+linalg qr 256x64	2.8743
 linalg svd 256x64	194.2758
-linalg cholesky 512	0.1682
-linalg solve 512	0.7039
-linalg inverse 512	0.8731
-linalg det 512	0.6171
-linalg lu 512	0.6201
-linalg qr 512	1.5025
-linalg inverse 1024	2.1422
-linalg det 1024	1.2877
-linalg svd 1024	53.2833
+linalg cholesky 512	0.1659
+linalg solve 512	0.6989
+linalg inverse 512	0.8663
+linalg det 512	0.6162
+linalg lu 512	0.6091
+linalg qr 512	1.4684
+linalg inverse 1024	2.1382
+linalg det 1024	1.2747
+linalg svd 1024	52.8092
 linalg cholesky 2048	0.7727
 linalg solve 2048	3.5903
 linalg inverse 2048	7.2113
 linalg det 2048	3.2480
-linalg lu 2048	3.5074
+linalg lu 2048	3.4502
 linalg qr 2048	13.7036
 linalg svd 2048	149.4521
 linalg cholesky 4096	4.5270
 linalg solve 4096	11.8128
 linalg inverse 4096	30.0324
 linalg det 4096	10.8589
-linalg lu 4096	13.4497
+linalg lu 4096	13.4023
 linalg qr 4096	28.5265
 linalg svd 4096	809.8702
 trig cos	0.3915
-trig tan	0.3873
-trig asin	0.3899
+trig tan	0.3866
+trig asin	0.3852
 trig acos	0.3780
-trig atan	0.3834
+trig atan	0.3763
 trig atan2	0.5556
-trig sinh	0.3818
-trig cosh	0.3809
+trig sinh	0.3744
+trig cosh	0.3722
 trig asinh	1.0621
 trig acosh	1.1070
 trig atanh	1.0489
 trig hypot	0.5562
 math sub	0.5577
 math neg	0.3872
-math abs	0.3885
-math sign	0.3847
-math square	0.3865
+math abs	0.3745
+math sign	0.3763
+math square	0.3753
 math erfc	0.3885
-math log1p	0.3875
-math expm1	0.3849
-math floor	0.3842
-math ceil	0.3824
-math round	0.3885
-math trunc	0.3877
+math log1p	0.3769
+math expm1	0.3783
+math floor	0.3799
+math ceil	0.3745
+math round	0.3715
+math trunc	0.3760
 math minimum	0.5452
-math fmod	0.5614
-math remainder	0.5538
-math div_trunc	0.5487
+math fmod	0.5443
+math remainder	0.5405
+math div_trunc	0.5400
 math logaddexp	0.5524
 logic equal	0.3868
 logic less or equal scalar	0.2113
 logic is_nan	0.2147
 logic is_finite	0.2128
-logic is_close	0.4012
-logic any	0.0458
-logic all	0.0440
-logic all last axis	0.0452
-logic and	0.1380
-logic not	0.0523
-act celu	0.3853
-act selu	0.3851
-act prelu	0.3939
+logic is_close	0.3803
+logic any	0.0423
+logic all	0.0405
+logic all last axis	0.0423
+logic and	0.1350
+logic not	0.0473
+act celu	0.3791
+act selu	0.3849
+act prelu	0.3836
 act hard_shrink	0.3827
 act soft_shrink	0.3854
 act softsign	0.3867
 act log_sigmoid	0.3846
 act hard_sigmoid	0.3848
-act tanhshrink	0.3971
+act tanhshrink	0.3965
 act threshold	0.3954
 act glu	0.2928
 act softmin	0.3856
-act swiglu	0.5506
+act swiglu	0.5389
 int add	0.5614
 int mul	0.5506
-int add scalar	0.3953
+int add scalar	0.3889
 int div_trunc	0.5492
 int remainder	0.5538
-int maximum	0.5582
-int greater	0.3877
+int maximum	0.5492
+int greater	0.3861
 int and	0.5472
 int or	0.5489
-int xor	0.5606
-int not	0.3960
-int shift left	0.5585
-int shift right	0.5572
-int to f32	0.3956
-int to u8	0.2248
+int xor	0.5519
+int not	0.3896
+int shift left	0.5526
+int shift right	0.5509
+int to f32	0.3882
+int to u8	0.2219
 int sum last axis	0.2023
 int max last axis	0.2019
 int cumsum last axis	0.3824
 int sort last axis	3.5526
 f16 add	0.2912
-f16 mul	0.2931
+f16 mul	0.2890
 f16 add scalar	0.2039
-f16 exp	0.2121
-f16 gelu	0.2076
-f16 silu	0.2110
-f16 sum last axis	0.0542
-f16 softmax	0.2066
-f16 layer_norm	0.2127
-f16 rms_norm	0.2123
-f16 transpose	0.2125
-f16 concat	0.3924
-f16 to f32	0.3052
-f16 from f32	0.2946
+f16 exp	0.2046
+f16 gelu	0.2037
+f16 silu	0.2027
+f16 sum last axis	0.0493
+f16 softmax	0.2012
+f16 layer_norm	0.2012
+f16 rms_norm	0.2059
+f16 transpose	0.2073
+f16 concat	0.3817
+f16 to f32	0.2962
+f16 from f32	0.2933
 bf16 add	0.2916
 bf16 mul	0.2926
 bf16 add scalar	0.2045
@@ -256,7 +256,7 @@ bf16 concat	0.3834
 bf16 to f32	0.2991
 bf16 from f32	0.2958
 bf16 matmul 1024	0.0887
-bf16 matmul 2048	0.3992
+bf16 matmul 2048	0.3918
 bf16 conv2d 3x3 2x320x64x64	0.4031
 reduce max all	0.2012
 reduce mean all	0.1979
@@ -275,46 +275,46 @@ scan cummax last axis	0.5842
 scan cummin first axis	1.4803
 scan logcumsumexp last axis	1.7676
 sort argsort last axis	4.4160
-sort sort descending middle axis	4.1350
+sort sort descending middle axis	4.1267
 sort topk 5	0.5948
 sort unique 4M	4.8438
-norm softmax middle axis	0.4190
+norm softmax middle axis	0.4112
 norm normalize L2	0.3788
 reduce covariance	2.3786
-index select middle axis	0.2146
-index select last axis	0.2257
+index select middle axis	0.2023
+index select last axis	0.2222
 index copy middle axis	0.8930
 index add middle axis	0.9690
-index scatter replace	0.8448
+index scatter replace	0.8295
 index gather random	0.6875
 index scatter_add random	1.4539
-index scatter amax random	1.6958
+index scatter amax random	1.6753
 index scatter replace random	1.1001
 index mask_select	181.8896
 index mask_scatter	3.0600
 index gather_nd	10.6183
-index one_hot	0.2080
+index one_hot	0.1977
 index slice step 2	0.1373
 index slice_assign	0.4743
 move narrow	0.3109
 move expand	0.2029
 move stack	0.7407
 move concat last axis	0.7432
-move split	0.1357
+move split	0.1349
 move tril	0.3887
 move diagonal	0.0294
-move flip last axis	0.3857
+move flip last axis	0.3840
 move pad reflect	0.3946
 move pad edge	0.4021
 move pad circular	0.3958
-make zeros	0.1935
+make zeros	0.1925
 make full	0.1921
 make arange 16.8M	0.1932
-make eye 4096	0.1960
+make eye 4096	0.1948
 make tril_mask 4096	0.0467
 make meshgrid 4096	0.1941
 make from host memory	16.7053
-random dropout	0.4031
+random dropout	0.4019
 random categorical 4096x1024	0.1079
 norm batch_norm training	2.1054
 norm batch_norm inference	1.1299
@@ -351,13 +351,13 @@ sample roi_align 1000 boxes	no existe
 sample nms 1000 boxes	no existe
 fft inverse 4096x1024	0.3728
 fft real 4096x1024	0.0648
-fft real inverse 4096x1024	0.1888
+fft real inverse 4096x1024	0.1850
 fft complex 1024x1000	0.0495
 fft complex prime 64x1021	0.0430
-fft complex 1M points	0.0801
+fft complex 1M points	0.0787
 fft inverse STFT 8x30 s	1.1647
 einsum bij,bjk->bik	0.1872
-einsum bij,bij->b	0.0534
+einsum bij,bij->b	0.0524
 einsum bii->b	0.0406
 einsum bqhd,bkhd->bhqk	0.3265
 einsum i,j->ij	0.1911
@@ -370,10 +370,10 @@ linalg trace	0.1987
 linalg cross 4M	0.4257
 distance cosine_similarity	0.3577
 distance pairwise L2	0.3562
-attention masked 8x16 heads, 1024	6.9618
-attention 1 token against 2048	0.0561
+attention masked 8x16 heads, 1024	6.9589
+attention 1 token against 2048	0.0551
 matmul vector by matrix 4096	0.2142
-matmul thin 4096x32x4096	0.2031
+matmul thin 4096x32x4096	0.2010
 matmul long inner 32x65536x32	0.0590
 matmul i32 1024	1.9928
 loss mse	0.0575
@@ -386,13 +386,13 @@ loss bce	0.0585
 loss bce_with_logits	0.0546
 loss kl_div	0.0530
 loss cross_entropy	0.0541
-loss cross_entropy smoothed	0.0609
+loss cross_entropy smoothed	0.0590
 loss cross_entropy soft targets	0.1221
 loss nll	0.0203
 loss hinge_embedding	0.0505
 loss soft_margin	0.0538
 loss margin_ranking	0.0220
-loss multi_margin	0.0409
+loss multi_margin	0.0389
 loss triplet_margin	0.1614
 loss cosine_embedding	0.0504
 loss CTC 16x500, 50 labels	3.1408
@@ -422,39 +422,39 @@ grad loss CTC 16x250x5000, 50 labels	5.8797
 grad loss RNN-T 8x200x512, 40 labels	no existe
 grad loss RNN-T 4x100x4096, 20 labels	no existe
 grad batch_norm	0.0374
-grad avg_pool 2x2	0.0319
+grad avg_pool 2x2	0.0298
 grad conv2d transposed 4x4 stride 2	2.6485
 grad grid_sample	0.1135
-grad attention 4x8 heads, 512	1.1275
+grad attention 4x8 heads, 512	1.1076
 grad embedding	0.2123
-grad LSTM 1x128, 16x64	0.8695
+grad LSTM 1x128, 16x64	0.8602
 grad GRU 1x128, 16x64	1.5454
-optim SGD momentum 16.8M	0.9949
-optim Adam 16.8M	1.3487
+optim SGD momentum 16.8M	0.9705
+optim Adam 16.8M	1.3082
 optim AdamW 16.8M	1.2824
-optim AdaGrad 16.8M	0.9355
+optim AdaGrad 16.8M	0.9257
 optim RMSprop 16.8M	0.9406
 optim Adafactor 16.8M	1.2930
 optim LAMB 16.8M	2.0332
-optim Adan 16.8M	2.2296
+optim Adan 16.8M	2.2016
 optim Lion 16.8M	0.9350
 optim SGD momentum 100 of 256x256	0.5551
 optim Adam 100 of 256x256	0.6555
-optim AdamW 100 of 256x256	0.6828
-optim AdaGrad 100 of 256x256	0.5457
-optim RMSprop 100 of 256x256	0.5704
-optim Adafactor 100 of 256x256	1.6956
-optim Muon 100 of 256x256	12.1968
+optim AdamW 100 of 256x256	0.6403
+optim AdaGrad 100 of 256x256	0.5407
+optim RMSprop 100 of 256x256	0.5693
+optim Adafactor 100 of 256x256	1.6590
+optim Muon 100 of 256x256	11.8772
 optim LAMB 100 of 256x256	1.4563
-optim Adan 100 of 256x256	1.0306
+optim Adan 100 of 256x256	1.0170
 optim Lion 100 of 256x256	0.5327
 small 100 add 128x10	1.1931
-small 100 mul scalar 128x10	1.3385
-small 100 tanh 128x10	1.4368
-small 100 gelu 128x10	1.3777
+small 100 mul scalar 128x10	1.3124
+small 100 tanh 128x10	1.3783
+small 100 gelu 128x10	1.3652
 small 100 where 128x10	1.5433
-small 100 softmax 128x10	1.4587
-small 100 log_softmax 128x10	1.4420
+small 100 softmax 128x10	1.4183
+small 100 log_softmax 128x10	1.3582
 small 100 layer_norm 128x10	1.5348
 small 100 sum and add 128x10	1.5094
 small 100 sum all and add 128x10	1.6839
@@ -464,27 +464,27 @@ small 100 index select 128x10	1.3238
 small 100 concat and narrow 128x10	1.5641
 small grad cross_entropy 128x10	0.0294
 small grad linear and gelu 128x10	0.0276
-small 100 Adam steps 128x10	2.0553
-small 100 add 64x256	1.5735
-small 100 mul scalar 64x256	1.4839
-small 100 tanh 64x256	1.4870
+small 100 Adam steps 128x10	2.0075
+small 100 add 64x256	1.4898
+small 100 mul scalar 64x256	1.2529
+small 100 tanh 64x256	1.3805
 small 100 gelu 64x256	1.4773
 small 100 where 64x256	1.5657
 small 100 softmax 64x256	1.6058
-small 100 log_softmax 64x256	1.6384
+small 100 log_softmax 64x256	1.5269
 small 100 layer_norm 64x256	1.6186
-small 100 sum and add 64x256	1.8803
-small 100 sum all and add 64x256	1.9390
-small 100 max and add 64x256	1.7579
-small 100 matmul 64x256	1.8152
-small 100 index select 64x256	1.4943
-small 100 concat and narrow 64x256	1.6487
+small 100 sum and add 64x256	1.8459
+small 100 sum all and add 64x256	1.6548
+small 100 max and add 64x256	1.6422
+small 100 matmul 64x256	1.6674
+small 100 index select 64x256	1.4102
+small 100 concat and narrow 64x256	1.4072
 small grad cross_entropy 64x256	0.0286
 small grad linear and gelu 64x256	0.0293
 small 100 Adam steps 64x256	2.0813
 grad linear 1024	4.4585
 grad gelu	0.4111
-grad softmax	0.4082
-grad layer_norm	0.3959
+grad softmax	0.3817
+grad layer_norm	0.3884
 grad cross_entropy 2048x32000	4.5692
 grad max_pool 2x2	0.8545

@@ -12,6 +12,9 @@ Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_t
 | `first-*` | La primera llamada de cada operación en un proceso (`--first`) |
 | `jax-*`, `jax-cuda-tf32` | JAX 0.12.2 con optax 0.2.9, `scripts/bench_ops_jax.py`; en `f32` de verdad y con TF32 |
 | `ort-*`, `ort-cuda-tf32` | ONNX Runtime 1.32.0, `scripts/bench_ops_ort.py`; igual |
+| `burn-*` | Burn 0.23.0-pre.4 (no hay 0.23 final), `scripts/burn_ops`, con fusión y autoajuste. En la CPU, Flex, su opción por defecto |
+| `cupy-cuda`, `scipy-cpu` | CuPy 14.3.0; SciPy 1.18.1 y NumPy 2.5.5, `scripts/bench_ops_scipy.py` |
+| `ggml-*`, `forja-ggml-*` | Productos con pesos cuantizados: ggml de llama.cpp b13548 y forja, por turnos en el mismo programa, `scripts/ops_ggml.py` |
 | `forja-xdna`, `xrt-xdna` | La NPU con forja, y un bloque de 512 con el runtime de AMD |
 
 ## Medir
@@ -41,8 +44,13 @@ python scripts/ops_regress.py forja-cuda cuda:0 elem   # falla si algo empeora m
 uv venv vjax && uv pip install --python vjax/bin/python "jax[cuda13]==0.12.2" optax
 uv venv vort && uv pip install --python vort/bin/python "onnxruntime-gpu[cuda,cudnn]==1.32.0" onnx numpy
 target/release/examples/ops cpu --values > forja.txt                                     # los resultados de forja
+uv venv vcupy && uv pip install --python vcupy/bin/python "cupy-cuda13x[ctk]==14.3.0" scipy
+(cd scripts/burn_ops && cargo build --release)                                           # espacio de trabajo propio
 vjax/bin/python scripts/bench_ops_jax.py cuda --check forja.txt > jax.txt                # nombre<TAB>ok, o la diferencia
 python scripts/ops_turns.py docs/operaciones/jax-cuda.txt jax.txt --all -- vjax/bin/python scripts/bench_ops_jax.py cuda
+scripts/burn_ops/target/release/burn_ops cuda --values > burn.txt                        # Burn no lee ficheros: se compara aparte
+python scripts/ops_common.py compare forja.txt burn.txt 10                               # 10: usa TF32
+python scripts/ops_ggml.py LLAMA_CPP target/release/examples/ggml cuda:0 cuda
 ```
 
 - **Nada se mide sin comprobarlo antes.** Con `--check` los scripts repiten las entradas de forja (`scripts/ops_common.py` copia
@@ -61,6 +69,16 @@ python scripts/ops_turns.py docs/operaciones/jax-cuda.txt jax.txt --all -- vjax/
   kernel para CUDA y la haría en la CPU. No hay gradientes ni optimizadores.
 - **`grad layer_norm` en JAX con CPU está mal calculado** con `jit`: se aparta 4,09 del valor en `f64`, y falla en los 64 valores
   mirados. Sin `jit`, y en forja, el error es menor de 1e-6. Sale como «distinto».
+- **Burn** usa TF32 en CUDA y en Vulkan si nadie lo cambia (`allow_tf32: true` en `cubek`), y así se mide. Su `linalg lu` elige por eso
+  otros pivotes, y P·L·U se aparta de la matriz 0,07 con 1024 y 0,18 con 4096: sale como «distinto». En Vulkan sobre la RTX sus
+  operaciones en `bf16` dan otros valores o tiran el programa. `gather_nd` pide un buffer de 4 GiB y falla.
+- **CuPy, SciPy y NumPy:** solo aquello para lo que se usan (productos, álgebra lineal y Fourier; en CUDA también ordenar,
+  acumulados, índices y aleatorios). «–» en las demás filas no quiere decir que no las tengan.
+- **Hilos en la CPU:** cada librería con los suyos por defecto (forja, JAX y Burn, 20; ONNX Runtime, 10), y SciPy con 10, como PyTorch.
+- **ggml:** pesos de 4096x4096. En las GPU, 8 capas encadenadas, como en un modelo; en la CPU, una capa y 10 hilos en los dos lados.
+  En CUDA y en Vulkan sobre la RTX, forja se mide en `f32` exacto y con TF32, y cuenta la más rápida. ggml redondea las activaciones a 8 bits
+  con pesos cuantizados, así que los resultados se comparan con un margen del 5 % del mayor.
+- **Falta la Radeon 880M:** su controlador se colgó el 25-12-2026 a las 10:37 y hace falta reiniciar. Sin medir: Burn y ggml en Vulkan.
 
 ## PyTorch en la Radeon 880M
 

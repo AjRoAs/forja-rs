@@ -41,35 +41,45 @@ def main():
         if not old.replace(".", "", 1).isdigit() or ms < float(old):
             best[side][row] = f"{ms:.4f}"
 
-    def run(kind, *more):
+    def run(kinds, *more):
+        """One turn. Gives the types that came out of it before its time was over."""
         gpu = ["--layers", "8", "--chain"] if a.device != "cpu" else ["--threads", "10"]
-        order = [sys.executable, QUIET, "--final", "--all", a.bin, a.dir, "--device", a.device, "--types", kind, "--rounds", "4", *gpu, *more]
-        out = subprocess.run(order, stdout=subprocess.PIPE, text=True).stdout
-        found = False
+        order = [sys.executable, QUIET, "--final", "--all", a.bin, a.dir, "--device", a.device, "--types", ",".join(kinds), "--rounds", "4", *gpu, *more]
+        out, found = subprocess.run(order, stdout=subprocess.PIPE, text=True).stdout, set()
         for line in out.splitlines():
-            if line.split() and line.split()[0] == kind:
-                for m, ours, theirs, gap in ROW.findall(line):
-                    found, row = True, f"{kind}, {m} rows"
-                    if not ours:
-                        best[1][row] = "no existe"
-                        continue
-                    keep(0, row, float(ours))
-                    if float(gap) > APART:
-                        best[1][row] = "distinto"
-                        print(f"{row}: differs by {gap}", file=sys.stderr)
-                    else:
-                        keep(1, row, float(theirs))
-            elif " on " in line:
-                print(line, file=sys.stderr)
-        print(kind, *more, "" if found else "NOTHING: " + out[-200:], file=sys.stderr, flush=True)
+            kind = (line.split() or [""])[0]
+            if kind not in kinds:
+                if " on " in line:
+                    print(line, file=sys.stderr)
+                continue
+            for m, ours, theirs, gap in ROW.findall(line):
+                found.add(kind)
+                row = f"{kind}, {m} rows"
+                if not ours:
+                    best[1][row] = "no existe"
+                    continue
+                keep(0, row, float(ours))
+                if float(gap) > APART:
+                    best[1][row] = "distinto"
+                    print(f"{row}: differs by {gap}", file=sys.stderr)
+                else:
+                    keep(1, row, float(theirs))
+        print(*kinds, *more, "gave", len(found), file=sys.stderr, flush=True)
+        for f, rows in zip(files, best):
+            f.write_text("".join(f"{r}\t{rows[r]}\n" for r in known if r in rows))
+        return found
 
     for _ in range(a.rounds):
-        for kind in a.types.split(","):
-            run(kind)
-            if a.name in ("cuda", "vulkan-rtx"):
-                run(kind, "--tf32")
-            for f, rows in zip(files, best):
-                f.write_text("".join(f"{r}\t{rows[r]}\n" for r in known if r in rows))
+        for more in [(), ("--tf32",)] if a.name in ("cuda", "vulkan-rtx") else [()]:
+            left, per = a.types.split(","), 8
+            while left:
+                found = run(left[:per], *more)
+                if not found:
+                    if per == 1:
+                        print("does not fit in a turn:", left.pop(0), file=sys.stderr)
+                    per = 1
+                    continue
+                left, per = [k for k in left if k not in found], max(len(found), 1)
 
 
 if __name__ == "__main__":

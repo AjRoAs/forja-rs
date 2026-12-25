@@ -1,15 +1,15 @@
-matmul 1024	0.1671
-matmul f16 1024	0.1096
+matmul 1024	0.1495
+matmul f16 1024	0.0959
 matmul 2048	0.8302
 matmul f16 2048	0.4300
 matmul 4096	5.8255
 matmul linear 16x1024, 1024 to 4096	5.6999
 matmul f16 linear 16x1024, 1024 to 4096	2.9082
 matmul matrix by vector 4096	0.2031
-matmul batch 4096 of 64	0.5838
+matmul batch 4096 of 64	0.5801
 matmul scores 8x16 heads, 1024	1.6044
-attention 8x16 heads, 1024	6.0836
-attention causal 8x16 heads, 1024	6.0160
+attention 8x16 heads, 1024	5.9932
+attention causal 8x16 heads, 1024	5.9938
 matmul dot 16.8M	0.3601
 conv2d 3x3 2x320x64x64	0.8087
 conv2d f16 3x3 2x320x64x64	0.3827
@@ -29,9 +29,9 @@ grad conv2d 7x7 stride 2 32x3x224x224	3.6240
 conv2d depthwise 7x7 16x384x56x56	1.9165
 conv2d f16 depthwise 7x7 16x384x56x56	0.7510
 grad conv2d depthwise 7x7 16x384x56x56	5.3777
-conv2d dilated 3x3 8x256x64x64	2.2730
+conv2d dilated 3x3 8x256x64x64	2.2623
 conv2d f16 dilated 3x3 8x256x64x64	0.9798
-grad conv2d dilated 3x3 8x256x64x64	5.1318
+grad conv2d dilated 3x3 8x256x64x64	5.0422
 conv1d 3 8x512x3000	4.4364
 conv1d f16 3 8x512x3000	1.0984
 grad conv1d 3 8x512x3000	10.3458
@@ -43,29 +43,29 @@ recurrent LSTM 2x512 bidirectional	8.6321
 bf16 matmul 1024	0.0922
 bf16 matmul 2048	0.3971
 bf16 conv2d 3x3 2x320x64x64	0.3804
-recurrent GRU 2x512 bidirectional	9.7039
-recurrent RNN 2x512 bidirectional	9.4928
+recurrent GRU 2x512 bidirectional	9.1856
+recurrent RNN 2x512 bidirectional	7.9529
 recurrent GRU 2x1024 bidirectional	19.9554
 recurrent LSTM 2x1024 bidirectional	48.3121
-recurrent LSTM 1x128 batch 1	0.7173
-conv2d groups 32 3x3 16x256x56x56	2.1579
-conv2d 5x5 8x64x128x128	1.8004
-conv2d small 3x3 1x1x28x28	0.0303
-conv1d depthwise 31 8x512x3000	1.0866
-conv1d transposed 16 stride 8	1.6345
+recurrent LSTM 1x128 batch 1	0.5244
+conv2d groups 32 3x3 16x256x56x56	2.0575
+conv2d 5x5 8x64x128x128	1.7822
+conv2d small 3x3 1x1x28x28	0.0211
+conv1d depthwise 31 8x512x3000	1.0697
+conv1d transposed 16 stride 8	1.5727
 conv2d deformable 3x3 4x64x64x64	no existe
-einsum bij,bjk->bik	0.1619
-einsum bij,bij->b	0.0673
-einsum bii->b	0.0384
-einsum bqhd,bkhd->bhqk	0.2832
-einsum i,j->ij	0.2137
+einsum bij,bjk->bik	0.1470
+einsum bij,bij->b	0.0490
+einsum bii->b	0.0371
+einsum bqhd,bkhd->bhqk	0.2818
+einsum i,j->ij	0.1919
 attention masked 8x16 heads, 1024	5.8537
 attention 1 token against 2048	0.0654
-matmul vector by matrix 4096	0.2563
-matmul thin 4096x32x4096	0.2162
+matmul vector by matrix 4096	0.2138
+matmul thin 4096x32x4096	0.2118
 matmul long inner 32x65536x32	0.0623
 matmul i32 1024	2.0159
-grad conv2d transposed 4x4 stride 2	0.2029
-grad LSTM 1x128, 16x64	1.8768
+grad conv2d transposed 4x4 stride 2	0.1913
+grad LSTM 1x128, 16x64	1.3275
 grad GRU 1x128, 16x64	1.4457
-grad linear 1024	2.9809
+grad linear 1024	2.9277

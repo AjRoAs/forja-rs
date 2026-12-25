@@ -558,11 +558,11 @@ def compare(name, size, ours, theirs, tolerance=1.0):
 
 
 if __name__ == "__main__":
-    # python scripts/ops_common.py compare FORJA OTHER: two files of `--values`.
+    # python scripts/ops_common.py compare FORJA OTHER [10]: two files of `--values`, with TF32 ten times the tolerance.
     reference, other = (dict(line.rstrip("\n").split("\t") for line in open(f)) for f in sys.argv[2:4])
     for name, row in other.items():
         if row in ("no existe", "nan"):
             print(f"{name}\t{row}")
             continue
         size, *numbers = row.split()
-        print(f"{name}\t{compare(name, int(size), np.array(numbers, np.float64), reference.get(name))}")
+        print(f"{name}\t{compare(name, int(size), np.array(numbers, np.float64), reference.get(name), float((sys.argv[4:] or [1])[0]))}")

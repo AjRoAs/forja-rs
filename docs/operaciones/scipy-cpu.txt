@@ -1,0 +1,68 @@
+matmul 1024	2.4098
+matmul 2048	31.3234
+matmul 4096	271.6340
+matmul linear 16x1024, 1024 to 4096	312.5043
+matmul matrix by vector 4096	0.7143
+matmul batch 4096 of 64	24.5802
+matmul scores 8x16 heads, 1024	80.7958
+matmul dot 16.8M	2.4470
+fft STFT 8x30 s	22.5104
+fft complex 4096x1024	2.6979
+linalg cholesky 1024	2.9381
+linalg solve 1024	10.0379
+linalg lu 1024	19.3003
+linalg qr 1024	49.8708
+linalg svd 512	32.1170
+linalg cholesky 256x64	2.9059
+linalg solve 256x64	5.6602
+linalg inverse 256x64	16.0934
+linalg det 256x64	4.1820
+linalg lu 256x64	5.1878
+linalg qr 256x64	11.1920
+linalg svd 256x64	89.7390
+linalg cholesky 512	0.6679
+linalg solve 512	2.3652
+linalg inverse 512	3.3299
+linalg det 512	2.1813
+linalg lu 512	2.7646
+linalg qr 512	7.3097
+linalg inverse 1024	18.9759
+linalg det 1024	9.9230
+linalg svd 1024	230.0438
+linalg cholesky 2048	9.1237
+linalg solve 2048	50.2219
+linalg inverse 2048	88.6938
+linalg det 2048	43.5779
+linalg lu 2048	78.5524
+linalg qr 2048	241.6228
+linalg svd 2048	1182.7524
+linalg cholesky 4096	74.6670
+linalg solve 4096	250.8164
+linalg inverse 4096	534.5915
+linalg det 4096	249.0095
+linalg lu 4096	456.2890
+linalg qr 4096	1829.4848
+linalg svd 4096	8902.6612
+fft inverse 4096x1024	2.6062
+fft real 4096x1024	0.7084
+fft real inverse 4096x1024	0.5901
+fft complex 1024x1000	0.2547
+fft complex prime 64x1021	0.1021
+fft complex 1M points	7.6886
+fft inverse STFT 8x30 s	56.9426
+einsum bij,bjk->bik	4.1954
+einsum bij,bij->b	0.5906
+einsum bii->b	0.0218
+einsum bqhd,bkhd->bhqk	16.8148
+einsum i,j->ij	3.1255
+linalg cholesky 256 of 32	0.3718
+linalg solve 256 of 32	2.1944
+linalg det 256 of 32	1.2454
+linalg qr 256 of 32	3.1252
+linalg svd 256 of 32	15.9831
+linalg trace	0.0138
+linalg cross 4M	38.8805
+matmul vector by matrix 4096	1.2430
+matmul thin 4096x32x4096	7.0221
+matmul long inner 32x65536x32	1.6805
+matmul i32 1024	3375.5543

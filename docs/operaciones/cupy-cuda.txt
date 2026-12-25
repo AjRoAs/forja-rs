@@ -1,0 +1,111 @@
+scan cumsum last axis	1.2575
+scan cumsum 16.8M	0.6970
+index gather	3.0834
+index scatter_add	3.4498
+index scatter amax	4.2196
+index embedding	0.4248
+index nonzero	0.7453
+sort sort last axis	20.0629
+sort topk 50	no existe
+sort sort 4M	0.3154
+random normal	0.2009
+random uniform	0.1938
+random bernoulli	0.6420
+matmul 1024	0.1665
+matmul f16 1024	0.0594
+matmul 2048	1.0419
+matmul f16 2048	0.3631
+matmul 4096	7.7618
+matmul linear 16x1024, 1024 to 4096	13.1169
+matmul f16 linear 16x1024, 1024 to 4096	2.8043
+matmul matrix by vector 4096	0.1680
+matmul batch 4096 of 64	0.5338
+matmul scores 8x16 heads, 1024	2.1450
+matmul dot 16.8M	0.6290
+fft STFT 8x30 s	1.1135
+fft complex 4096x1024	0.1781
+linalg cholesky 1024	0.6309
+linalg solve 1024	1.4375
+linalg lu 1024	1.5734
+linalg qr 1024	5.1618
+linalg svd 512	21.7824
+linalg cholesky 256x64	0.1138
+linalg solve 256x64	0.2246
+linalg inverse 256x64	0.4066
+linalg det 256x64	0.1817
+linalg lu 256x64	no existe
+linalg qr 256x64	28.8550
+linalg svd 256x64	359.5343
+linalg cholesky 512	0.2364
+linalg solve 512	0.6750
+linalg inverse 512	0.8419
+linalg det 512	0.6146
+linalg lu 512	0.7797
+linalg qr 512	1.4277
+linalg inverse 1024	2.1096
+linalg det 1024	1.2916
+linalg svd 1024	71.3815
+linalg cholesky 2048	1.9186
+linalg solve 2048	3.5514
+linalg inverse 2048	6.7755
+linalg det 2048	3.1746
+linalg lu 2048	4.0554
+linalg qr 2048	13.8549
+linalg svd 2048	330.0842
+linalg cholesky 4096	6.9767
+linalg solve 4096	11.4591
+linalg inverse 4096	28.4176
+linalg det 4096	10.6680
+linalg lu 4096	16.6592
+linalg qr 4096	30.1258
+linalg svd 4096	2646.6860
+reduce median last axis	20.0636
+scan cumsum middle axis	1.7996
+scan cumprod last axis	1.2564
+scan cummax last axis	no existe
+scan cummin first axis	no existe
+scan logcumsumexp last axis	no existe
+sort argsort last axis	33.8213
+sort sort descending middle axis	21.4268
+sort topk 5	no existe
+sort unique 4M	4.2187
+index select middle axis	0.1941
+index select last axis	0.2012
+index copy middle axis	0.5235
+index add middle axis	0.6093
+index scatter replace	3.3879
+index gather random	3.3100
+index scatter_add random	3.9968
+index scatter amax random	4.5006
+index scatter replace random	3.7723
+index mask_select	0.9497
+index mask_scatter	1.4574
+index gather_nd	18.9626
+index one_hot	no existe
+index slice step 2	0.1003
+index slice_assign	0.4291
+random dropout	no existe
+random categorical 4096x1024	no existe
+fft inverse 4096x1024	0.3368
+fft real 4096x1024	0.0318
+fft real inverse 4096x1024	0.1373
+fft complex 1024x1000	0.0194
+fft complex prime 64x1021	0.0133
+fft complex 1M points	0.0481
+fft inverse STFT 8x30 s	67.9721
+einsum bij,bjk->bik	0.3480
+einsum bij,bij->b	0.1093
+einsum bii->b	0.0195
+einsum bqhd,bkhd->bhqk	0.4055
+einsum i,j->ij	0.2352
+linalg cholesky 256 of 32	0.0570
+linalg solve 256 of 32	0.0834
+linalg det 256 of 32	0.1242
+linalg qr 256 of 32	13.4414
+linalg svd 256 of 32	0.9007
+linalg trace	0.0152
+linalg cross 4M	3.3504
+matmul vector by matrix 4096	0.1766
+matmul thin 4096x32x4096	0.1659
+matmul long inner 32x65536x32	0.0530
+matmul i32 1024	0.3532

@@ -42,7 +42,7 @@ def main():
         for name, said in checks.items():
             if said == "ok":
                 said = best.get(name)
-            elif said != "no existe":
+            elif said not in ("no existe", LONG):
                 said = "distinto" if said.startswith(("VALUES", "SIZE")) else "falla"
             lines += [f"{name}\t{said}\n"] if said else []
         pathlib.Path(a.out).write_text("".join(lines))
