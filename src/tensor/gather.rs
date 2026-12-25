@@ -146,20 +146,18 @@ impl Tensor {
         if let Some(columns) = compact_on_device(self, &st, shape) {
             return columns;
         }
-        let positions = mask_positions(self);
-        (0..shape.len())
-            .map(|d| {
-                let mut out = vec![0i32; positions.len()];
-                out.par_chunks_mut(1 << 16)
-                    .zip(positions.par_chunks(1 << 16))
-                    .for_each(|(o, p)| {
-                        for (o, &p) in o.iter_mut().zip(p) {
-                            *o = (p as usize / st[d] % shape[d]) as i32;
-                        }
-                    });
-                Tensor::from_i32(out, &[positions.len()], self.device())
-            })
-            .collect()
+        let bits = self.to_dtype(DType::Bool);
+        let copy;
+        let bytes: &[u8] = match self.device().0.host(&bits.0.buf) {
+            Some(words) => &bytemuck::cast_slice(words)[..self.len()],
+            None => {
+                copy = bits.to_bytes();
+                &copy
+            }
+        };
+        let columns = held_coordinates(bytes, shape);
+        let count = columns.first().map_or(0, Vec::len);
+        columns.into_iter().map(|c| Tensor::from_i32(c, &[count], self.device())).collect()
     }
     /// [`Tensor::nonzero`] for browsers, as [`Tensor::to_vec_async`].
     pub fn nonzero_async(&self) -> impl Future<Output = Vec<Tensor>> + Send + use<> {
@@ -238,6 +236,47 @@ fn compact_on_device(mask: &Tensor, steps: &[usize], sizes: &[usize]) -> Option<
         Tensor::compacted(compact, &counted, &[], &params, DType::I32)
     });
     columns.collect()
+}
+
+/// A column per axis with the coordinates of the bytes that are not 0, in order.
+fn held_coordinates(bytes: &[u8], shape: &[usize]) -> Vec<Vec<i32>> {
+    const PART: usize = 1 << 16;
+    let Some((&row, before)) = shape.split_last() else { return Vec::new() };
+    let counts: Vec<usize> = (bytes.par_chunks(PART)).map(|c| c.iter().map(|&b| usize::from(b != 0)).sum()).collect();
+    let total = counts.iter().sum();
+    let mut out: Vec<Vec<i32>> = shape.iter().map(|_| vec![0; total]).collect();
+    // The piece of every column that each part writes.
+    let mut pieces: Vec<Vec<&mut [i32]>> = counts.iter().map(|_| Vec::with_capacity(shape.len())).collect();
+    for column in &mut out {
+        let mut rest = &mut column[..];
+        for (&n, piece) in counts.iter().zip(&mut pieces) {
+            let (head, tail) = rest.split_at_mut(n);
+            piece.push(head);
+            rest = tail;
+        }
+    }
+    pieces.into_par_iter().zip(bytes.par_chunks(PART)).enumerate().for_each(|(k, (mut columns, bytes))| {
+        let (last, others) = columns.split_last_mut().expect("a column per axis");
+        let (mut done, mut at) = (0, 0);
+        while at < bytes.len() && done < last.len() {
+            let (line, first) = ((k * PART + at) / row, (k * PART + at) % row);
+            let part = &bytes[at..bytes.len().min(at + row - first)];
+            let start = done;
+            for (j, &b) in part.iter().enumerate() {
+                // Written always and kept only if it holds: no branch to guess.
+                let Some(o) = last.get_mut(done) else { break };
+                *o = (first + j) as i32;
+                done += usize::from(b != 0);
+            }
+            let mut rest = line;
+            for (column, &n) in others.iter_mut().zip(before).rev() {
+                column[start..done].fill((rest % n) as i32);
+                rest /= n;
+            }
+            at += part.len();
+        }
+    });
+    out
 }
 
 /// Reads one byte per element instead of converting the mask to words on the device first.

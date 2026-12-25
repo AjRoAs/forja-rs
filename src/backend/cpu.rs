@@ -8,6 +8,7 @@ use half::{bf16, f16, slice::HalfFloatSliceExt};
 use crate::rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use pending::Source;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "cpu_arg.rs"]
@@ -16,6 +17,8 @@ mod arg;
 mod fused;
 #[path = "cpu_resample.rs"]
 mod resample;
+#[path = "cpu_pending.rs"]
+mod pending;
 #[path = "cpu_sequence.rs"]
 mod sequence;
 #[path = "cpu_wide.rs"]
@@ -90,9 +93,10 @@ pub(crate) fn buf(data: Vec<f32>) -> Buf {
 }
 
 pub(crate) fn data(b: &Buf) -> &[f32] {
-    &b.downcast_ref::<Data>()
-        .expect("buffer does not belong to the CPU backend")
-        .values
+    match b.downcast_ref::<Data>() {
+        Some(d) => &d.values,
+        None => pending::values(b),
+    }
 }
 
 /// The contents as values of another type.
@@ -148,7 +152,11 @@ pub(super) fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mu
     }
 }
 
-fn map(a: &[f32], f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
+fn map<'a>(a: impl Into<Source<'a>>, f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
+    let a = match a.into() {
+        Source::Dense(a) => a,
+        Source::View(a, v) => return pending::map(&a, &v, f),
+    };
     let mut out = scratch(a.len());
     for_rows(&mut out, 1, |s, c| {
         let n = c.len();
@@ -231,6 +239,10 @@ fn zip<T: Pod + Send + Sync>(
     f: impl Fn(T, T) -> T + Sync,
 ) -> Buf {
     let len = shape.iter().product();
+    if let Some(o) = pending::operands([a, b], shape, [sa, sb]) {
+        let [x, y] = [0, 1].map(|k| &view(&o.bufs[k])[o.offsets[k]..]);
+        return typed(len, |out| zip_into(x, y, out, &o.shape, &o.strides[0], &o.strides[1], f));
+    }
     typed(len, |out| zip_into(view(a), view(b), out, shape, sa, sb, f))
 }
 
@@ -768,21 +780,24 @@ fn product<T: Pod + Send + Sync>(a: &[T], b: &[T], out: &mut [T], d: MatMul, zer
 
 /// [`Backend::gather`] for elements of any size, with `collapse`d axes.
 fn gather_into<T: Pod + Send + Sync>(a: &[T], sizes: &[usize], st: &[usize], out: &mut [T]) {
+    for_rows(out, sizes[sizes.len() - 1], |s, c| gather_rows(a, sizes, st, s, c));
+}
+
+/// The rows of [`gather_into`] from element `s` on.
+fn gather_rows<T: Pod>(a: &[T], sizes: &[usize], st: &[usize], s: usize, out: &mut [T]) {
     let last = sizes.len() - 1;
     let (row, step) = (sizes[last], st[last]);
-    for_rows(out, row, |s, c| {
-        for (i, line) in c.chunks_mut(row).enumerate() {
-            let src = &a[row_offset(s / row + i, &sizes[..last], &st[..last])..];
-            match step {
-                1 => line.copy_from_slice(&src[..row]),
-                0 => line.fill(src[0]),
-                _ => line
-                    .iter_mut()
-                    .zip(src.iter().step_by(step))
-                    .for_each(|(o, &x)| *o = x),
-            }
+    for (i, line) in out.chunks_mut(row).enumerate() {
+        let src = &a[row_offset(s / row + i, &sizes[..last], &st[..last])..];
+        match step {
+            1 => line.copy_from_slice(&src[..row]),
+            0 => line.fill(src[0]),
+            _ => line
+                .iter_mut()
+                .zip(src.iter().step_by(step))
+                .for_each(|(o, &x)| *o = x),
         }
-    });
+    }
 }
 
 /// [`Backend::fold`] in `f32` or `f64`.
@@ -945,7 +960,7 @@ impl Backend for Cpu {
 
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
         let _span = host("unary");
-        let a = &data(a)[..len];
+        let a = Source::of(a, len);
         buf(match op {
             Unary::Neg => map(a, |x| -x),
             Unary::Exp => map(a, f32::exp),
@@ -1121,10 +1136,14 @@ impl Backend for Cpu {
 
     fn gather(&self, a: &Buf, v: &View) -> Buf {
         let _span = host("gather");
-        let a = &data(a)[v.offset..];
         let (mut sizes, [mut st]) = collapse(&v.sizes, [&v.strides]);
+        let pairs = wide::is_pairs(&sizes, &st, v.offset);
+        if !pairs && let Some(later) = pending::gather(a, v, sizes.clone(), st.clone()) {
+            return later;
+        }
+        let a = &data(a)[v.offset..];
         let mut out = scratch(v.len());
-        if wide::is_pairs(&sizes, &st, v.offset) {
+        if pairs {
             sizes.pop();
             st.pop();
             st.iter_mut().for_each(|s| *s /= 2);
@@ -1172,9 +1191,15 @@ impl Backend for Cpu {
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {
         let _span = host("select");
         let a = data(a);
-        let mut out = Vec::with_capacity(idx.len() * width);
-        for &i in idx {
-            out.extend_from_slice(&a[i as usize * width..][..width]);
+        let mut out = scratch(idx.len() * width);
+        if width == 1 {
+            for_rows(&mut out, 1, |s, c| c.iter_mut().zip(&idx[s..]).for_each(|(o, &i)| *o = a[i as usize]));
+        } else {
+            for_rows(&mut out, width.max(1), |s, c| {
+                for (line, &i) in c.chunks_mut(width).zip(&idx[s / width..]) {
+                    line.copy_from_slice(&a[i as usize * width..][..width]);
+                }
+            });
         }
         buf(out)
     }
@@ -1186,11 +1211,20 @@ impl Backend for Cpu {
 
     fn select_reduce(&self, op: Reduce, a: &Buf, idx: &[u32], rows: usize, width: usize) -> Buf {
         let _span = host("select_reduce");
-        fn run(a: &[f32], idx: &[u32], out: &mut [f32], width: usize, f: impl Fn(f32, f32) -> f32) {
-            for (src, &i) in a.chunks(width).zip(idx) {
-                let out = &mut out[i as usize * width..][..width];
-                out.iter_mut().zip(src).for_each(|(o, &x)| *o = f(*o, x));
-            }
+        fn run(a: &[f32], idx: &[u32], out: &mut [f32], width: usize, f: impl Fn(f32, f32) -> f32 + Sync) {
+            let rows = out.len() / width;
+            assert!(idx.iter().all(|&i| (i as usize) < rows), "a row out of the {rows}");
+            // Each task owns some rows and looks for them in all the indices, which pays if the rows
+            // are long. The entries of a row are combined in order.
+            let tasks = if a.len() < PAR || width < 16 { 1 } else { crate::rayon::current_num_threads() };
+            let per = rows.div_ceil(tasks);
+            out.par_chunks_mut(per * width).enumerate().for_each(|(t, out)| {
+                let own = t * per..t * per + out.len() / width;
+                for (src, &i) in a.chunks(width).zip(idx).filter(|(_, i)| own.contains(&(**i as usize))) {
+                    let out = &mut out[(i as usize - own.start) * width..][..width];
+                    out.iter_mut().zip(src).for_each(|(o, &x)| *o = f(*o, x));
+                }
+            });
         }
         let a = data(a);
         let mut out = vec![op.identity(); rows * width];
