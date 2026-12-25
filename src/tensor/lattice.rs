@@ -159,8 +159,9 @@ struct Job {
     /// In the type the loss computes in.
     x: Tensor,
     batch: usize,
-    /// The elements of `x` that matter, as many for each sequence.
-    at: Vec<u32>,
+    /// The elements of `x` that matter, as many for each sequence. Only the host needs the list, which
+    /// takes it longer than a GPU all the rest.
+    at: Box<dyn Fn() -> Vec<u32> + Send + Sync>,
     zero_infinity: bool,
     solve: Box<Solve>,
     /// The gradient of `x` from those of the values, a row per sequence.
@@ -226,12 +227,12 @@ type Pending = Pin<Box<dyn Future<Output = Tensor> + Send>>;
 
 impl Job {
     /// The values that matter, if reading them does not need the device.
-    fn on_host(&self) -> Option<Vec<f64>> {
+    fn on_host(&self, at: &[u32]) -> Option<Vec<f64>> {
         if let Some(x) = self.x.as_slice() {
-            return Some(self.at.iter().map(|&i| f64::from(x[i as usize])).collect());
+            return Some(at.iter().map(|&i| f64::from(x[i as usize])).collect());
         }
         let host = self.x.device().0.host(&self.x.0.buf).is_some();
-        (host || self.at.is_empty()).then(|| self.x.detach().take(&self.at).to_vec_f64())
+        (host || at.is_empty()).then(|| self.x.detach().take(at).to_vec_f64())
     }
     /// All of it on the device, or the job back.
     fn on_device(mut self) -> std::result::Result<Tensor, Box<Job>> {
@@ -253,8 +254,9 @@ impl Job {
         job.run_on_host()
     }
     fn run_on_host(self) -> Tensor {
-        let values = self.on_host();
-        let values = values.unwrap_or_else(|| self.x.detach().take(&self.at).to_vec_f64());
+        let at = (self.at)();
+        let values = self.on_host(&at);
+        let values = values.unwrap_or_else(|| self.x.detach().take(&at).to_vec_f64());
         self.finish(values)
     }
     fn run_async(self) -> Pending {
@@ -265,12 +267,13 @@ impl Job {
         job.run_on_host_async()
     }
     fn run_on_host_async(self) -> Pending {
-        if let Some(values) = self.on_host() {
+        let at = (self.at)();
+        if let Some(values) = self.on_host(&at) {
             return Box::pin(std::future::ready(self.finish(values)));
         }
         // Whether to record a graph is decided now, not when the values arrive.
         let recording = !NO_GRAD.get();
-        let values = self.x.detach().take(&self.at).to_vec_async();
+        let values = self.x.detach().take(&at).to_vec_async();
         Box::pin(async move {
             let values = values.await.into_iter().map(f64::from).collect();
             if recording {
@@ -285,7 +288,6 @@ impl Job {
         let Job {
             x,
             batch,
-            at,
             zero_infinity,
             solve,
             spread,
@@ -295,8 +297,7 @@ impl Job {
         if batch == 0 {
             return reduce(&Tensor::zeros(&[0], x.device()).to_dtype(x.dtype()));
         }
-        let each = at.len() / batch;
-        drop(at);
+        let each = values.len() / batch;
         let tracked = x.0.requires_grad && !NO_GRAD.get();
         let mut grads = vec![0.0; if tracked { values.len() } else { 0 }];
         let mut found = vec![0.0; batch];
@@ -399,10 +400,11 @@ impl Ctc {
             .flat_map(|i| (0..width).map(move |k| (i, k)))
             .map(|(i, k)| (i * classes) as u32 + class(i, k))
             .collect();
-        let at = rows
-            .iter()
-            .flat_map(|&r| (0..time).map(move |t| (t * batch * classes) as u32 + r))
-            .collect();
+        let places = rows.clone();
+        let at = move || {
+            let every = |&r: &u32| (0..time).map(move |t| (t * batch * classes) as u32 + r);
+            places.iter().flat_map(every).collect()
+        };
         let spread = move |g: &Tensor| {
             g.reshape(&[batch * width, time])
                 .sum_rows(&rows[..].into(), batch * classes)
@@ -425,7 +427,7 @@ impl Ctc {
             lattice,
             x: log_p.to_float(),
             batch,
-            at,
+            at: Box::new(at),
             zero_infinity: self.zero_infinity,
             solve: Box::new(move |i, v, grad| ctc(v, time, lengths[i], &targets[i], grad)),
             spread: Box::new(spread),
@@ -583,13 +585,17 @@ impl Rnnt {
             .iter()
             .flat_map(|t| (0..width).map(|u| t.get(u).copied().unwrap_or(blank)))
             .collect();
-        let mut at = Vec::with_capacity(2 * batch * time * width);
-        for i in 0..batch {
-            for p in 0..time * width {
-                let start = ((i * time * width + p) * classes) as u32;
-                at.extend([start + blank, start + next[i * width + p % width]]);
+        let labels = next.clone();
+        let at = move || {
+            let mut at = Vec::with_capacity(2 * batch * time * width);
+            for i in 0..batch {
+                for p in 0..time * width {
+                    let start = ((i * time * width + p) * classes) as u32;
+                    at.extend([start + blank, start + labels[i * width + p % width]]);
+                }
             }
-        }
+            at
+        };
         let spread = move |g: &Tensor| {
             let g = g.reshape(&[batch, time, width, 2]);
             let next: Vec<i32> = next.iter().map(|&c| c as i32).collect();
@@ -610,7 +616,7 @@ impl Rnnt {
             lattice,
             x,
             batch,
-            at,
+            at: Box::new(at),
             zero_infinity: false,
             solve: Box::new(move |i, v, grad| rnnt(v, width, lengths[i], labels[i], grad)),
             spread: Box::new(spread),
