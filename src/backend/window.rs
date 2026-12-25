@@ -230,6 +230,14 @@ pub(crate) fn boxes() -> &'static Kernel {
     })
 }
 
+/// [`boxes`] from the corners `[r, 4]` themselves, so that nobody waits for them, and the image of each.
+/// Parameters `[n, c, h, w, ph, pw, samples, scale, shift]`, the last two of them `f32`, for boxes with as many
+/// samples in every bin. Only for Vulkan, in `gpu/windows.rs`.
+pub(crate) fn rois() -> &'static Kernel {
+    static K: OnceLock<Kernel> = OnceLock::new();
+    K.get_or_init(|| Kernel { name: "window_rois".into(), ..Kernel::default() })
+}
+
 /// Value `a[i] - param(0)` of the `param(1)` of `b`, or 0 where there is none.
 pub(crate) fn land() -> &'static Kernel {
     static K: OnceLock<Kernel> = OnceLock::new();
@@ -674,6 +682,7 @@ pub(crate) fn named(name: &str) -> Option<&'static Kernel> {
         "window_sample" => Some(sample()),
         "window_weighed" => Some(weighed()),
         "window_boxes" => Some(boxes()),
+        "window_rois" => Some(rois()),
         "window_grid" => Some(grid()),
         "window_cubic" => Some(cubic()),
         "window_affine" => Some(affine()),
@@ -688,6 +697,19 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
     let p = |k: usize| params[k] as usize;
     let product = |v: &[usize]| v.iter().try_fold(1usize, |n, &v| n.checked_mul(v));
     let filled = !params.contains(&0) && params.iter().all(|&v| v < 1 << 30);
+    if let ("window_rois", &[a, b, images], 9) = (name, inputs, params.len()) {
+        // The image of each box, the kernel checks.
+        let sizes = &params[..7];
+        let one = product(&[p(1), p(4), p(5)])?;
+        return Some(
+            sizes.iter().all(|&v| v > 0 && v < 1 << 30)
+                && p(6) <= MOST
+                && out.is_multiple_of(one)
+                && a >= product(&[p(0), p(1), p(2), p(3)])?
+                && b >= product(&[out / one, 4])?
+                && images >= out / one,
+        );
+    }
     let (name, inputs) = match (name, inputs) {
         // One more input, as long as the coordinates.
         ("window_weighed", &[a, b, c, d]) => ("window_sample", &[a, b, c.min(d)][..]),

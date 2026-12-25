@@ -812,7 +812,7 @@ fn groups_on_the_cpu_agree_with_each_one_alone() {
 fn max_pooling_agrees_with_a_loop() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(35);
-    let cases: [(&[usize], &[usize], usize, usize); 13] = [
+    let cases: [(&[usize], &[usize], usize, usize); 16] = [
         (&[2, 3, 1, 50], &[1, 2], 2, 0),
         (&[2, 3, 1, 51], &[1, 5], 1, 2),
         (&[1, 2, 1, 40], &[1, 3], 4, 1),
@@ -827,6 +827,10 @@ fn max_pooling_agrees_with_a_loop() {
         (&[2, 2, 13, 17], &[7, 7], 1, 3),
         (&[2, 3, 14, 11], &[3, 3], 1, 1),
         (&[1, 2, 40, 33], &[9, 5], 1, 2),
+        // Side by side to the end of the image, and with a rest that is in none.
+        (&[2, 3, 12, 18], &[2, 2], 2, 0),
+        (&[2, 3, 12, 18], &[3, 3], 3, 0),
+        (&[2, 3, 13, 18], &[2, 2], 2, 0),
     ];
     for (shape, kernel, stride, pad) in cases {
         let line = kernel[0] == 1 && shape[2] == 1;
@@ -1126,6 +1130,33 @@ fn unpooling_keeps_the_last_of_repeated_places() {
             let shape = [2, planes / 2, 20, n / 20];
             let (at, v) = (Tensor::from_i32(at.clone(), &shape, &d), Tensor::from_vec(v.clone(), &shape, &d));
             assert_eq!(v.max_unpool(&at, &[30, plane / 30]).to_vec(), want, "repeats {repeats} on {d:?}");
+        }
+    }
+}
+
+/// Averages of whole blocks, with sizes on both sides of what takes a launch of its own.
+#[test]
+fn averages_of_blocks_agree_with_a_loop() {
+    let mut rng = Rng::new(43);
+    let cases = [([4, 60, 32, 48], [1, 1]), ([2, 30, 56, 80], [7, 5]), ([2, 30, 56, 82], [7, 1]), ([1, 3, 64, 64], [2, 2]), ([3, 70, 1, 512], [1, 2])];
+    for (shape, [oh, ow]) in cases {
+        let v = (&Tensor::randn(&shape, &mut rng, &Device::cpu()) + 0.3).to_vec();
+        let [n, c, h, w] = shape;
+        let (kh, kw) = (h / oh, w / ow);
+        let mean = |i: usize| {
+            let corner = (i / ow / oh * h + i / ow % oh * kh) * w + i % ow * kw;
+            let sum: f64 = (0..kh * kw).map(|k| v[corner + k / kw * w + k % kw] as f64).sum();
+            (sum / (kh * kw) as f64) as f32
+        };
+        let want: Vec<f32> = (0..n * c * oh * ow).map(mean).collect();
+        for d in devices() {
+            let x = Tensor::from_vec(v.clone(), &shape, &d).requires_grad();
+            let y = x.adaptive_avg_pool(&[oh, ow]);
+            let e = error(&y.to_vec(), &want);
+            assert!(e < 1e-5, "averages {shape:?} to {oh}x{ow} on {d:?}: error {e}");
+            let g = y.sum().backward().get(&x).unwrap().to_vec();
+            let part = 1.0 / (kh * kw) as f32;
+            assert!(g.iter().all(|g| (g - part).abs() < 1e-6 * part.max(1e-3)), "gradient of {shape:?} on {d:?}");
         }
     }
 }

@@ -502,6 +502,9 @@ impl Tensor {
     /// host, and may be there already.
     pub fn roi_align(&self, boxes: &Tensor, batch: &[usize], o: &RoiAlign) -> Tensor {
         self.check_rois(boxes, batch);
+        if let Some(y) = self.boxes_there(boxes, batch, o) {
+            return y;
+        }
         self.roi_align_at(&boxes.to_vec(), batch, o)
     }
     /// [`Tensor::roi_align`] for browsers, as [`Tensor::to_vec_async`].
@@ -512,8 +515,15 @@ impl Tensor {
         o: &RoiAlign,
     ) -> impl Future<Output = Tensor> + Send + use<> {
         self.check_rois(boxes, batch);
-        let (x, boxes, batch, o) = (self.clone(), boxes.to_vec_async(), batch.to_vec(), *o);
-        async move { x.roi_align_at(&boxes.await, &batch, &o) }
+        let there = self.boxes_there(boxes, batch, o);
+        let (x, boxes, batch, o) = (self.clone(), there.is_none().then(|| boxes.to_vec_async()), batch.to_vec(), *o);
+        async move {
+            match (there, boxes) {
+                (Some(y), _) => y,
+                (None, Some(boxes)) => x.roi_align_at(&boxes.await, &batch, &o),
+                (None, None) => unreachable!(),
+            }
+        }
     }
     fn check_rois(&self, boxes: &Tensor, batch: &[usize]) {
         assert!(self.rank() == 4, "roi_align of {:?}", self.shape());
@@ -523,6 +533,29 @@ impl Tensor {
             boxes.shape(),
             self.shape()
         );
+    }
+    /// [`Tensor::roi_align_at`] without reading the boxes, where the backend can.
+    fn boxes_there(&self, boxes: &Tensor, batch: &[usize], o: &RoiAlign) -> Option<Tensor> {
+        let &[n, c, h, w] = self.shape() else { return None };
+        let (ph, pw) = o.output;
+        let len = batch.len() * c * ph * pw;
+        let plain = self.dtype() == DType::F32 && boxes.dtype() == DType::F32 && self.device() == boxes.device();
+        let tracked = self.0.requires_grad || boxes.0.requires_grad;
+        if o.max || tracked || !plain || o.sampling_ratio == 0 || self.is_empty() || len == 0 {
+            return None;
+        }
+        if o.sampling_ratio > crate::backend::window::MOST || u32::try_from(self.len().max(len)).is_err() {
+            return None;
+        }
+        let device = &self.device().0;
+        if !self.device().id().starts_with("gpu") {
+            return None;
+        }
+        let mut params = [n, c, h, w, ph, pw, o.sampling_ratio].map(|v| v as u32).to_vec();
+        params.extend([o.spatial_scale, if o.aligned { 0.5 } else { 0.0 }].map(f32::to_bits));
+        let images = device.upload(batch.iter().map(|&b| b as u32).collect());
+        let buf = device.custom(crate::backend::window::rois(), &[&self.0.buf, &boxes.0.buf, &images], &params, len)?;
+        Some(Tensor::leaf(self.device(), buf, vec![batch.len(), c, ph, pw], false))
     }
     /// [`Tensor::roi_align_at`] in one pass, where the backend can and nothing tracks gradients.
     fn boxes_direct(&self, coords: &[f32], batch: &[usize], o: &RoiAlign) -> Option<Tensor> {

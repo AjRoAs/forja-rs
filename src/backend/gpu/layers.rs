@@ -30,7 +30,7 @@ const LSTM_WORK: usize = 1 << 28;
 pub(super) const GATE_FN: &str = "fn gate(x: f32) -> f32 { return 1.0 / (1.0 + exp(min(-x, 88.0))); }\n";
 
 /// Adds up `v` over a workgroup.
-fn total_fn() -> String {
+pub(super) fn total_fn() -> String {
     format!(
         "var<workgroup> part: array<f32, {GROUP}>;
 fn total(t: u32, v: f32) -> f32 {{
@@ -192,6 +192,24 @@ o[i] = m;";
     /// First the gradient of every window over how many elements tie for its maximum, and then what
     /// every element gets from the windows whose maximum it is.
     pub(super) fn pool_grad(&self, x: &Buf, y: &Buf, g: &Buf, w: Windows) -> Buf {
+        let count = w.n * w.c * w.lh() * w.lw();
+        if w.stride == w.kh && w.stride == w.kw && w.h == w.lh() * w.kh && w.w == w.lw() * w.kw && count > 0 {
+            // Windows side by side: each one writes its own elements.
+            let body = "let corner = (i / p[8] / p[7] * p[2] + i / p[8] % p[7] * p[6]) * p[3] + i % p[8] * p[6];
+let most = m[i];
+var ties = 0.0;
+for (var k = 0u; k < p[4] * p[5]; k++) { ties += select(0.0, 1.0, a[corner + k / p[5] * p[3] + k % p[5]] == most); }
+let share = grad[i] / max(ties, 1.0);
+for (var k = 0u; k < p[4] * p[5]; k++) {
+    let at = corner + k / p[5] * p[3] + k % p[5];
+    o[at] = select(0.0, share, a[at] == most);
+}";
+            let size = grid(count);
+            let shape = [size[0] as usize * GROUP, count, w.h, w.w, w.kh, w.kw, w.stride, w.lh(), w.lw()];
+            let source = || elementwise("f32", &[("a", "f32"), ("m", "f32"), ("grad", "f32")], body);
+            let p = shape.map(|v| v as u32).to_vec();
+            return self.run("pool_back", source, &[raw(x), raw(y), raw(g)], p, w.n * w.c * w.h * w.w, size);
+        }
         let share = "let corner = (i / p[8] / p[7] * p[2] + i / p[8] % p[7] * p[6]) * p[3] + i % p[8] * p[6];
 var ties = 0.0;
 for (var u = 0u; u < p[4]; u++) {

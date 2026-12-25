@@ -56,6 +56,37 @@ for (var j = 0u; j < far; j++) {
     o[plane * n + i % n] = sumWEIGHT;
 }";
 
+/// `window_rois`, with its parameters from `p[2]` on and the places as in `window_boxes`. An item for each
+/// channel: four that share the places take a sixth longer.
+const ROIS: &str = "let c = p[3]; let h = p[4]; let w = p[5]; let ph = p[6]; let pw = p[7]; let each = p[8];
+let bin = i % (ph * pw); let r = i / (ph * pw) / c;
+let image = select(0u, images[r], images[r] < p[2]);
+let scale = bitcast<f32>(p[9]); let shift = bitcast<f32>(p[10]);
+let left = b[4u * r] * scale - shift; let top = b[4u * r + 1u] * scale - shift;
+var bh = b[4u * r + 3u] * scale - shift - top; var bw = b[4u * r + 2u] * scale - shift - left;
+if (shift == 0.0) { bh = max(bh, 1.0); bw = max(bw, 1.0); }
+bh /= f32(ph); bw /= f32(pw);
+let base = (image * c + i / (ph * pw) % c) * h * w;
+var sum = 0.0;
+for (var u = 0u; u < each; u++) {
+    var y = top + f32(bin / pw) * bh + (f32(u) + 0.5) * bh / f32(each);
+    if (!(y >= -1.0 && y <= f32(h))) { continue; }
+    y = max(y, 0.0);
+    var y0 = u32(y); var dy = w; var ty = y - f32(y0);
+    if (y0 >= h - 1u) { y0 = h - 1u; dy = 0u; ty = 0.0; }
+    for (var v = 0u; v < each; v++) {
+        var x = left + f32(bin % pw) * bw + (f32(v) + 0.5) * bw / f32(each);
+        if (!(x >= -1.0 && x <= f32(w))) { continue; }
+        x = max(x, 0.0);
+        var x0 = u32(x); var dx = 1u; var tx = x - f32(x0);
+        if (x0 >= w - 1u) { x0 = w - 1u; dx = 0u; tx = 0.0; }
+        let at = base + y0 * w + x0;
+        sum += a[at] * ((1.0 - ty) * (1.0 - tx)) + a[at + dx] * ((1.0 - ty) * tx)
+             + a[at + dy] * (ty * (1.0 - tx)) + a[at + dy + dx] * (ty * tx);
+    }
+}
+o[i] = sum / f32(each * each);";
+
 /// `[places, values]` straight to `o`, and a bit in `seen` for every place: its last word is not 0 after
 /// two values on the same one. `p[2]`: places of a line that are given, of a line, words of the bits.
 const PLACE: &str = "let k = i / p[2] * p[3] + min(u32(max(at[i], 0)), p[3] - 1u);
@@ -97,6 +128,14 @@ impl Gpu {
             ("window_max", &[x]) if k.wgsl.is_some() => self.window_peaks(x, params.try_into().ok()?, len),
             ("window_sample" | "window_weighed", _) if k.wgsl.is_some() && len > 0 => {
                 Some(self.window_points(&k.name, inputs, params, len))
+            }
+            ("window_rois", &[a, boxes, images]) => {
+                let size = grid_in(WIDE_GROUP, len);
+                let mut v = vec![size[0] * WIDE_GROUP as u32, len as u32];
+                v.extend(params);
+                let inputs = [("a", "f32"), ("b", "f32"), ("images", "u32")];
+                let source = || elementwise_in(WIDE_GROUP, "f32", &inputs, ROIS);
+                Some(self.run("window_rois", source, &[raw(a), raw(boxes), raw(images)], v, len, size))
             }
             ("window_unpool", &[at, v]) => Some(self.window_unpool([at, v], params.try_into().ok()?, len)),
             _ => None,

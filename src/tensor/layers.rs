@@ -19,7 +19,9 @@ impl Tensor {
         );
         self.as_float(|x| {
             assert!(!x.shape()[2..].contains(&0), "adaptive_avg_pool of an empty axis");
-            if output.iter().all(|&o| o == 1) {
+            // Vulkan has a launch for whole blocks.
+            let whole = r == 2 && x.device().id().starts_with("gpu");
+            if output.iter().all(|&o| o == 1) && !whole {
                 let (n, c) = (x.shape()[0], x.shape()[1]);
                 // The last axis at the end, on what little is left: a work item for each of its lines
                 // would read far from the others, which integrated GPUs pay with several times the time.

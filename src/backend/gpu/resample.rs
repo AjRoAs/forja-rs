@@ -12,6 +12,9 @@ impl Gpu {
     /// every column, and `w` their weights in the same order. One of 0 reads nothing.
     pub(super) fn resampled(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Buf {
         if Taps::are_wide(axes) {
+            if let Some(y) = self.block_means(a, planes, axes, factor) {
+                return y;
+            }
             let [down, across] = axes;
             // Down first: neighbouring work items then read neighbouring values, and little is left.
             let lines = self.resampled(a, planes, [down, &Taps::same(across.input)], 1.0);
@@ -47,6 +50,46 @@ impl Gpu {
         };
         let key = short.map_or("resample".into(), |taps| format!("resample_{taps}"));
         self.run(&key, source, &[raw(a), raw(&first), raw(&weights)], params, planes * oh * ow, size)
+    }
+}
+
+/// Groups from which [`Gpu::block_means`] keeps a GPU busy, and the fewest values for each of them.
+const CELLS: usize = 192;
+const CELL: usize = 4 * GROUP;
+
+impl Gpu {
+    /// Averages of blocks side by side, a workgroup for each. Reading is nearly all of the time, so that a
+    /// second pass, however small, costs a tenth more.
+    fn block_means(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Option<Buf> {
+        let even = |t: &Taps| {
+            let side_by_side = t.first.iter().enumerate().all(|(i, &at)| at as usize == i * t.taps);
+            side_by_side && t.input == t.first.len() * t.taps && t.weights.iter().all(|&w| w == t.weights[0])
+        };
+        let [oh, ow] = axes.map(|t| t.first.len());
+        let ([kh, kw], cells) = (axes.map(|t| t.taps), planes * oh * ow);
+        if self.integrated || cells < CELLS || kh * kw < CELL || !kw.is_multiple_of(4) || !axes.into_iter().all(even) {
+            return None;
+        }
+        let across = cells.min(MAX_GROUPS);
+        let size = [across as u32, cells.div_ceil(across) as u32, 1];
+        let mut p = [across, cells, oh, ow, kh, kw / 4].map(|v| v as u32).to_vec();
+        p.push((axes[0].weights[0] * axes[1].weights[0] * factor).to_bits());
+        let source = || {
+            header("f32", &[("a", "vec4<f32>")])
+                + &super::layers::total_fn()
+                + &format!(
+                    "@compute @workgroup_size({GROUP})
+fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let i = g.x + g.y * p[0]; let kw = p[5]; let line = p[3] * kw;
+    let corner = i / p[3] * p[4] * line + i % p[3] * kw;
+    var sum = vec4<f32>();
+    if (i < p[1]) {{ for (var k = t; k < p[4] * kw; k += {GROUP}u) {{ sum += a[corner + k / kw * line + k % kw]; }} }}
+    let all = total(t, dot(sum, vec4<f32>(1.0)));
+    if (t == 0u && i < p[1]) {{ o[i] = all * bitcast<f32>(p[6]); }}
+}}"
+                )
+        };
+        Some(self.run("block_means", source, &[raw(a)], p, cells, size))
     }
 }
 
