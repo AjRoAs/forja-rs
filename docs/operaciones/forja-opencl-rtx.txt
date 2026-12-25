@@ -5,9 +5,9 @@ elem add broadcast row	0.3673
 elem add scalar	0.3482
 elem maximum	0.5158
 elem pow tensor	0.5091
-elem greater	0.3699
-elem where	0.5788
-elem masked_fill	0.4292
+elem greater	0.3447
+elem where	0.5547
+elem masked_fill	0.4185
 elem clamp	0.7026
 elem exp	0.3472
 elem log	0.3483
@@ -40,11 +40,11 @@ act threshold	4.2652
 act glu	0.7811
 act softmin	0.6958
 act swiglu	0.5139
-index gather	0.3674
-index scatter_add	1.5243
-index scatter amax	1.7465
-index embedding	0.4115
-index nonzero	0.7125
+index gather	0.3621
+index scatter_add	1.4475
+index scatter amax	1.6639
+index embedding	0.4144
+index nonzero	0.7130
 attention 8x16 heads, 1024	7.0107
 attention causal 8x16 heads, 1024	6.4499
 conv2d 3x3 2x320x64x64	0.6030
@@ -127,17 +127,17 @@ bf16 from f32	0.5394
 bf16 matmul 1024	0.2372
 bf16 matmul 2048	1.5672
 bf16 conv2d 3x3 2x320x64x64	0.6892
-index select middle axis	0.1974
-index select last axis	0.2104
-index copy middle axis	0.3678
-index add middle axis	0.4673
-index scatter replace	1.3512
-index mask_select	0.4025
-index mask_scatter	0.5923
-index gather_nd	15.8515
-index one_hot	0.2476
-index slice step 2	0.1694
-index slice_assign	0.3742
+index select middle axis	0.2005
+index select last axis	0.2154
+index copy middle axis	0.3610
+index add middle axis	0.4534
+index scatter replace	1.2716
+index mask_select	0.3918
+index mask_scatter	0.5742
+index gather_nd	15.7322
+index one_hot	0.2496
+index slice step 2	0.1712
+index slice_assign	0.3743
 conv2d groups 32 3x3 16x256x56x56	2.2627
 conv2d 5x5 8x64x128x128	2.4605
 conv2d small 3x3 1x1x28x28	0.0193
@@ -188,13 +188,13 @@ norm softmax	0.3613
 norm log_softmax	0.3623
 norm layer_norm	0.3666
 norm rms_norm	0.3653
-move transpose	0.9207
-move concat	0.7020
-move pad	0.5301
-move roll	0.3589
-move flip	0.3590
-move triu	0.2811
-move repeat	0.7040
+move transpose	0.8791
+move concat	0.6841
+move pad	0.5225
+move roll	0.3529
+move flip	0.3567
+move triu	0.2749
+move repeat	0.6868
 sort sort last axis	1.0761
 sort topk 50	1.0281
 sort sort 4M	0.9142
@@ -222,8 +222,8 @@ norm group_norm 32	1.6003
 resize nearest x2	17.6586
 resize bilinear x2	20.2808
 resize bicubic x2	17.8851
-move pixel_shuffle	2.1829
-move permute NCHW to NHWC	2.3354
+move pixel_shuffle	2.1684
+move permute NCHW to NHWC	2.3403
 recurrent LSTM 2x512 bidirectional	39.7843
 linalg cholesky 1024	7.7180
 linalg solve 1024	10.7891
@@ -292,23 +292,23 @@ sort unique 4M	1.2214
 norm softmax middle axis	0.8215
 norm normalize L2	0.9150
 reduce covariance	4.7487
-move narrow	0.5532
-move expand	0.5310
-move stack	0.7048
-move concat last axis	0.6843
-move split	0.4372
-move tril	0.2749
-move diagonal	0.0167
-move flip last axis	0.3458
-move pad reflect	0.3810
-move pad edge	0.3816
-move pad circular	0.3817
-make zeros	0.5106
-make full	0.5097
-make arange 16.8M	0.1652
-make eye 4096	0.1637
-make tril_mask 4096	0.0458
-make meshgrid 4096	0.9097
+move narrow	0.5528
+move expand	0.5350
+move stack	0.7026
+move concat last axis	0.7032
+move split	0.4382
+move tril	0.2742
+move diagonal	0.0158
+move flip last axis	0.3381
+move pad reflect	0.3777
+move pad edge	0.3741
+move pad circular	0.3795
+make zeros	0.5085
+make full	0.5087
+make arange 16.8M	0.1646
+make eye 4096	0.1655
+make tril_mask 4096	0.0496
+make meshgrid 4096	0.9050
 make from host memory	40.3985
 random dropout	28.7983
 random categorical 4096x1024	9.3499
@@ -323,9 +323,9 @@ pool max 5x5 stride 1	147.7149
 pool adaptive avg 7x7	2.2625
 pool L2 2x2	5.9291
 pool max 1d 2	4.4766
-move pixel_unshuffle	2.1308
-move unfold 3x3	1.4817
-move fold 3x3	1.2790
+move pixel_unshuffle	2.1328
+move unfold 3x3	1.4777
+move fold 3x3	1.2766
 resize bilinear half	4.2148
 resize bilinear antialias half	4.2194
 recurrent GRU 2x512 bidirectional	172.6605
@@ -445,7 +445,7 @@ type f32 to f16	0.5488
 type f16 to f32	0.2840
 type f32 to i32	0.3582
 scan cumsum 16.8M	0.5161
-index gather random	0.6956
-index scatter_add random	1.5373
-index scatter amax random	1.8808
-index scatter replace random	1.3492
+index gather random	0.6626
+index scatter_add random	1.4570
+index scatter amax random	1.7803
+index scatter replace random	1.2779

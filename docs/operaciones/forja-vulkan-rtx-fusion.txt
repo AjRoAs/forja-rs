@@ -5,9 +5,9 @@ elem add broadcast row	0.6843
 elem add scalar	0.6595
 elem maximum	0.8842
 elem pow tensor	0.8698
-elem greater	1.8186
-elem where	3.0485
-elem masked_fill	2.8828
+elem greater	0.4319
+elem where	1.1443
+elem masked_fill	0.8462
 elem clamp	0.6507
 elem exp	0.6612
 elem log	0.6373
@@ -240,29 +240,29 @@ small 100 concat and narrow 64x256	0.5974
 small grad cross_entropy 64x256	0.3034
 small grad linear and gelu 64x256	0.1031
 small 100 Adam steps 64x256	1.4326
-move transpose	0.5414
-move concat	0.7473
-move pad	0.4202
-move roll	0.3957
-move flip	0.3966
-move triu	0.3030
-move repeat	0.7542
-move pixel_shuffle	1.1618
-move permute NCHW to NHWC	2.0969
-move narrow	0.3024
-move expand	0.2444
-move stack	0.7517
-move concat last axis	0.7517
-move split	0.1239
-move tril	0.3913
-move diagonal	0.0356
-move flip last axis	0.3977
-move pad reflect	0.4322
-move pad edge	0.4327
-move pad circular	0.4304
-move pixel_unshuffle	1.1678
-move unfold 3x3	1.8863
-move fold 3x3	1.4497
+move transpose	0.5436
+move concat	0.7522
+move pad	0.4242
+move roll	0.3987
+move flip	0.4027
+move triu	0.3205
+move repeat	0.7560
+move pixel_shuffle	1.1941
+move permute NCHW to NHWC	2.0489
+move narrow	0.3149
+move expand	0.2651
+move stack	0.7439
+move concat last axis	0.7307
+move split	0.1498
+move tril	0.3194
+move diagonal	0.0548
+move flip last axis	0.4042
+move pad reflect	0.4303
+move pad edge	0.4303
+move pad circular	0.4329
+move pixel_unshuffle	1.1423
+move unfold 3x3	1.9253
+move fold 3x3	1.4748
 einsum bij,bjk->bik	0.7083
 einsum bij,bij->b	1.6514
 einsum bii->b	0.1877
@@ -292,7 +292,28 @@ grad batch_norm	0.3961
 grad gelu	2.5885
 grad softmax	2.5002
 grad layer_norm	7.6033
-index embedding	0.4369
-index slice step 2	0.1257
-index slice_assign	0.4787
-make meshgrid 4096	0.2220
+index embedding	0.4639
+index slice step 2	0.1624
+index slice_assign	0.5050
+make meshgrid 4096	0.3763
+index gather	0.4407
+index scatter_add	1.8350
+index scatter amax	1.7432
+index nonzero	1.2005
+index select middle axis	0.2575
+index select last axis	0.2817
+index copy middle axis	0.4776
+index add middle axis	0.5968
+index scatter replace	1.4191
+index gather random	0.7726
+index scatter_add random	1.8813
+index scatter amax random	1.8356
+index scatter replace random	1.4709
+index mask_select	0.6016
+index mask_scatter	0.8948
+index one_hot	0.3203
+make zeros	1.0892
+make full	1.0812
+make arange 16.8M	0.3699
+make eye 4096	0.3825
+make tril_mask 4096	0.0855

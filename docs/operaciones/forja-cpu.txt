@@ -5,7 +5,7 @@ elem add broadcast row	6.1710
 elem add scalar	6.2959
 elem maximum	8.4648
 elem pow tensor	9.1475
-elem greater	2.6964
+elem greater	2.4006
 elem where	4.7378
 elem masked_fill	3.4443
 elem clamp	11.5868
@@ -53,8 +53,8 @@ move flip	3.0390
 move triu	2.4568
 move repeat	3.7989
 index gather	4.6621
-index scatter_add	12.6066
-index scatter amax	13.8031
+index scatter_add	10.5456
+index scatter amax	12.2441
 index embedding	3.0622
 index nonzero	5.4401
 sort sort last axis	11.6346
@@ -245,7 +245,7 @@ index select middle axis	1.2564
 index select last axis	1.9625
 index copy middle axis	3.1265
 index add middle axis	3.8563
-index scatter replace	13.2946
+index scatter replace	9.7689
 index mask_select	4.8058
 index mask_scatter	29.3948
 index gather_nd	277.1971
@@ -333,7 +333,7 @@ move narrow	2.2837
 move expand	4.0304
 move stack	6.7231
 move concat last axis	6.3834
-move split	1.0221
+move split	0.7807
 move tril	2.5255
 move diagonal	0.0142
 move flip last axis	3.1961
@@ -455,6 +455,6 @@ trig atanh	217.3511
 trig hypot	154.0339
 scan cumsum 16.8M	4.4670
 index gather random	15.9348
-index scatter_add random	14.3481
-index scatter amax random	20.6941
-index scatter replace random	13.8385
+index scatter_add random	10.7277
+index scatter amax random	18.8105
+index scatter replace random	8.8836

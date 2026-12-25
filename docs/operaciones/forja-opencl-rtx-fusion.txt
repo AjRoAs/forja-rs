@@ -1,0 +1,52 @@
+index gather	0.3602
+index scatter_add	1.4418
+index scatter amax	1.6616
+index embedding	0.3937
+index nonzero	0.6797
+index select middle axis	0.1795
+index select last axis	0.2026
+index copy middle axis	0.3529
+index add middle axis	0.4441
+index scatter replace	1.2692
+index gather random	0.6618
+index scatter_add random	1.4505
+index scatter amax random	1.7710
+index scatter replace random	1.2677
+index mask_select	0.3888
+index mask_scatter	0.5674
+index gather_nd	15.6098
+index one_hot	0.2468
+index slice step 2	0.1006
+index slice_assign	0.3728
+move transpose	0.5503
+move concat	0.6841
+move pad	0.5233
+move roll	0.3579
+move flip	0.3570
+move triu	0.2745
+move repeat	0.7066
+move pixel_shuffle	1.0963
+move permute NCHW to NHWC	1.2551
+move narrow	0.2851
+move expand	0.1736
+move stack	0.6993
+move concat last axis	0.7046
+move split	0.1038
+move tril	0.2754
+move diagonal	0.0129
+move flip last axis	0.3457
+move pad reflect	0.3775
+move pad edge	0.3777
+move pad circular	0.3817
+move pixel_unshuffle	1.0639
+move unfold 3x3	1.4792
+move fold 3x3	1.2769
+make zeros	0.5102
+make full	0.5098
+make arange 16.8M	0.1639
+make eye 4096	0.1633
+make tril_mask 4096	0.0438
+make meshgrid 4096	0.1657
+elem where	0.5425
+elem masked_fill	0.4187
+elem greater	0.3455
