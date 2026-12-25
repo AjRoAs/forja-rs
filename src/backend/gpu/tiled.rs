@@ -125,7 +125,7 @@ let y = first(tile % area / v(6u), ch % phases / v(10u), 11u); let x = first(til
 let sy = v(11u); let sx = v(15u);
 let plane = ((tile / area * (v(1u) / phases) + ch / phases) * v(19u) + slice) * h * w;
 let has = slice < v(19u) && tile / area < v(21u);\n";
-const FIRST: &str = "fn v(k: u32) -> u32 { return p[k + 1u]; }
+pub(super) const FIRST: &str = "fn v(k: u32) -> u32 { return p[k + 1u]; }
 fn first(t: u32, phase: u32, at: u32) -> u32 {
     let residues = v(at + 1u);
     return v(at) * (v(at + 3u) * (t / residues)) + t % residues + phase - v(at + 2u);
@@ -292,22 +292,22 @@ fn put(row: vec4<u32>, col: vec4<u32>, v: f32) { o[row.x + col.x] = v; }\n";
 
 /// A convolution as one product of its filters and its windows, or the gradient of its image, whose
 /// filters are the channels of the image at each position modulo the stride.
-struct Direct {
+pub(super) struct Direct {
     /// Channels of a group that it reads, and of a group that it gives.
-    from: usize,
-    to: usize,
+    pub(super) from: usize,
+    pub(super) to: usize,
     /// Of the image that it reads.
-    size: [usize; 3],
+    pub(super) size: [usize; 3],
     /// Positions along each axis, and what they read: `start + position * step + tap * delta`.
-    count: [usize; 3],
-    start: [usize; 3],
-    step: [usize; 3],
-    delta: [usize; 3],
-    taps: [usize; 3],
+    pub(super) count: [usize; 3],
+    pub(super) start: [usize; 3],
+    pub(super) step: [usize; 3],
+    pub(super) delta: [usize; 3],
+    pub(super) taps: [usize; 3],
     /// Position `q` of phase `r` gives `q * phases + r - shift` of a result of size `into`.
-    into: [usize; 3],
-    phases: [usize; 3],
-    shift: [usize; 3],
+    pub(super) into: [usize; 3],
+    pub(super) phases: [usize; 3],
+    pub(super) shift: [usize; 3],
 }
 
 impl Direct {
@@ -346,7 +346,7 @@ impl Direct {
         })
     }
     /// Rows of the product: channels that it gives, with their phases.
-    fn filters(&self) -> usize {
+    pub(super) fn filters(&self) -> usize {
         self.to * self.phases.iter().product::<usize>()
     }
     fn plane(&self) -> usize {
@@ -963,6 +963,10 @@ o[i] = a[((((group * v(6u) + row) * v(5u) + ci) * v(14u) + t0) * v(15u) + t1) * 
     /// The convolution, or the gradient of its image if `back`, as a product.
     fn direct(&self, x: &Buf, weight: &Buf, c: &Convolution, back: bool) -> Option<Buf> {
         let d = Direct::new(c, back)?;
+        let filters = || self.pack_filters(weight, c, &d, back, d.from);
+        if let Some(y) = self.patches(x, &d, c.n * c.groups, c.groups, filters) {
+            return Some(y);
+        }
         let [q0, q1, q2] = d.count;
         // Channels in fours cost a copy of the image. It pays where four neighbours of the result do not
         // read neighbours of the image, and for the phases of a discrete GPU.

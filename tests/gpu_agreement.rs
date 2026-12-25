@@ -174,6 +174,14 @@ fn vulkan_convolutions_take_the_fast_way() {
         assert!(!names.iter().any(|n| n.starts_with("conv2d")), "{dev:?} ran {names:?}");
 
         if dev.name().contains("NVIDIA") {
+            // Few filters, with their phases: the gradient of the image shares what it reads.
+            let x = Tensor::randn(&[2, 3, 96, 96], &mut rng, &dev).requires_grad();
+            let w = Tensor::randn(&[64, 3, 7, 7], &mut rng, &dev);
+            let run = || x.conv2d(&w, 2, 3).sum().backward().get(&x).unwrap().to_vec().len();
+            let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
+            let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+            assert!(names.iter().any(|n| n.starts_with("conv_patches")), "{dev:?} ran {names:?}");
+
             let x = Tensor::randn(&[1, 640, 16, 16], &mut rng, &dev);
             let w = Tensor::randn(&[640, 640, 3, 3], &mut rng, &dev);
             let run = || x.conv2d(&w, 1, 1).to_vec().len();

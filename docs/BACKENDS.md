@@ -484,6 +484,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Un núcleo por canal**, con paso y dilatación 1 y hasta 8 filas: cada hilo da 8 filas (o 4 columnas, si el núcleo tiene una sola fila) y comparte lo que lee.
   - **Winograd**, con las transformadas de `native/conv.c`: de 2 a 5 coeficientes por eje, paso 1 o 2, con dilatación, y conv1d y conv3d. Desde 48 canales y 64 bloques, o menos bloques si los núcleos transformados ocupan hasta 24 MiB en una GPU con memoria propia. Trabaja en partes de 16 MiB, y de 64 en las integradas.
   - **Producto directo:** núcleos de 1x1, y donde un lado tiene menos de 64 canales. Con 64 o más y núcleos mayores van por `gpu/conv.rs`, que con paso 2 tarda 0,54 ms donde el directo tarda 0,69 (3x3, 2x320x64x64, RTX 5060 Ti).
+  - **Pocos filtros** (`gpu/patches.rs`, hasta 16 contando las fases, solo en GPUs con memoria propia): cada grupo lee una vez un trozo de 8x32 posiciones, de dos en dos canales, y lo comparte. El gradiente de la imagen en 7x7 con paso 2 baja de 3,3 a 1,6 ms. Con 8 canales a la vez tardaba 4,5: lo que ocupa un grupo decide cuántos corren a la vez.
   - **Probado y descartado:** copiar antes las ventanas, para que el producto lea filas seguidas. No ganó en ninguna forma.
   - **Valores de Winograd:** error de 1e-6 a 5e-6 contra `f64`. Vale lo dicho abajo sobre infinitos y NaN, y `FORJA_WINOGRAD=0` también la apaga.
   - **Sin probar en la Radeon 880M** en su forma final: se quedó colgada el 25-12-2026. Versiones anteriores del mismo código pasaron ahí los tests ese día.

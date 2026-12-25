@@ -30,6 +30,7 @@ mod layers;
 mod recurrent;
 mod recurrent_tiles;
 mod recurrent_whole;
+mod patches;
 mod product;
 mod resample;
 mod softmax;
