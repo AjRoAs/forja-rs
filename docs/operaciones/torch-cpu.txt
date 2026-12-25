@@ -239,7 +239,7 @@ index select middle axis	2.6142
 index select last axis	33.9311
 index copy middle axis	6.3450
 index add middle axis	7.4388
-index scatter replace	11.3386
+index scatter replace	11.1906
 index mask_select	34.0335
 index mask_scatter	61.1822
 index gather_nd	273.2395
@@ -443,3 +443,7 @@ grad attention 4x8 heads, 512	23.2541
 grad embedding	4.6495
 grad LSTM 1x128, 16x64	2.3331
 grad GRU 1x128, 16x64	10.0443
+index gather random	22.2720
+index scatter_add random	29.9450
+index scatter amax random	42.1997
+index scatter replace random	23.0676

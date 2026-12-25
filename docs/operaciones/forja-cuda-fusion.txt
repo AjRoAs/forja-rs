@@ -52,8 +52,6 @@ move flip	0.3552
 move triu	0.2776
 move repeat	0.6872
 index gather	1.6391
-index scatter_add	18.4562
-index scatter amax	19.8285
 index embedding	0.3918
 index nonzero	264.5931
 norm group_norm 32	1.5688

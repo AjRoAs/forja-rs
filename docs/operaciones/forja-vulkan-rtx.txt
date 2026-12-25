@@ -54,8 +54,8 @@ move flip	0.3897
 move triu	0.3945
 move repeat	0.7551
 index gather	0.4195
-index scatter_add	1.5006
-index scatter amax	1.4953
+index scatter_add	2.0226
+index scatter amax	1.9997
 index embedding	0.4438
 index nonzero	0.9750
 sort sort last axis	1.2642
@@ -283,7 +283,7 @@ index select middle axis	0.2162
 index select last axis	0.2509
 index copy middle axis	0.4012
 index add middle axis	0.4945
-index scatter replace	1.4344
+index scatter replace	1.5924
 index mask_select	0.5576
 index one_hot	0.2821
 index slice step 2	0.2037
@@ -444,3 +444,7 @@ grad LSTM 1x128, 16x64	12.3555
 grad GRU 1x128, 16x64	22.6549
 index mask_scatter	0.7414
 scan cumsum 16.8M	0.3883
+index gather random	0.9301
+index scatter_add random	2.0234
+index scatter amax random	1.9814
+index scatter replace random	1.5970

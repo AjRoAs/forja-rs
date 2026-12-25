@@ -435,3 +435,7 @@ grad attention 4x8 heads, 512	16.4531
 grad embedding	2.1704
 grad LSTM 1x128, 16x64	3.9277
 grad GRU 1x128, 16x64	5.6580
+index gather random	26.6991
+index scatter_add random	56.2812
+index scatter amax random	66.1152
+index scatter replace random	40.9779

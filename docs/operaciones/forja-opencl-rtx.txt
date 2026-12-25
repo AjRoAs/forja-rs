@@ -41,8 +41,8 @@ act glu	0.7811
 act softmin	0.6958
 act swiglu	0.5139
 index gather	3.7633
-index scatter_add	20.8854
-index scatter amax	22.3010
+index scatter_add	1.5327
+index scatter amax	1.7538
 index embedding	0.4090
 index nonzero	159.3293
 attention 8x16 heads, 1024	7.0107
@@ -131,7 +131,7 @@ index select middle axis	0.2175
 index select last axis	0.4437
 index copy middle axis	0.9401
 index add middle axis	0.9225
-index scatter replace	5.2593
+index scatter replace	1.3439
 index mask_select	77.2443
 index mask_scatter	112.5449
 index gather_nd	15.7725
@@ -445,3 +445,7 @@ type f32 to f16	0.5488
 type f16 to f32	0.2840
 type f32 to i32	0.3582
 scan cumsum 16.8M	0.5161
+index gather random	0.6862
+index scatter_add random	1.5301
+index scatter amax random	1.8634
+index scatter replace random	1.3599

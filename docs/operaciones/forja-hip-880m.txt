@@ -445,3 +445,7 @@ grad cross_entropy 2048x32000	105.3557
 grad max_pool 2x2	5.3766
 index mask_scatter	3.5555
 scan cumsum 16.8M	3.6774
+index gather random	23.6119
+index scatter_add random	10.7019
+index scatter amax random	11.3396
+index scatter replace random	8.5747

@@ -442,3 +442,7 @@ conv2d depthwise 7x7 16x384x56x56	14.9828
 conv2d f16 depthwise 7x7 16x384x56x56	19.7068
 index mask_scatter	3.4699
 scan cumsum 16.8M	2.0818
+index gather random	24.4003
+index scatter_add random	12.3674
+index scatter amax random	12.6194
+index scatter replace random	12.2769

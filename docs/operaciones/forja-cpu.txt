@@ -245,7 +245,7 @@ index select middle axis	1.2564
 index select last axis	1.9625
 index copy middle axis	3.1265
 index add middle axis	3.8563
-index scatter replace	13.3093
+index scatter replace	13.2946
 index mask_select	4.8058
 index mask_scatter	29.3948
 index gather_nd	277.1971
@@ -454,3 +454,7 @@ trig asinh	274.0754
 trig atanh	217.3511
 trig hypot	154.0339
 scan cumsum 16.8M	4.4670
+index gather random	15.9348
+index scatter_add random	14.3481
+index scatter amax random	20.6941
+index scatter replace random	13.8385
