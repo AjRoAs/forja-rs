@@ -540,7 +540,7 @@ fn reads(first: u32, sizes: &[u32], strides: &[u32], len: usize) -> bool {
         }
         (low, high) = (low + span.min(0), high + span.max(0));
     }
-    low >= 0 && high < len.min(1 << 32) as i64
+    low >= 0 && high < (len as i64).min(1 << 32)
 }
 
 /// [`fits`] for the kernels of the macro.
