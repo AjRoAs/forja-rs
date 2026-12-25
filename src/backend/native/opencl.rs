@@ -342,6 +342,10 @@ impl Driver for OpenCl {
     fn group(&self) -> usize {
         self.group
     }
+    // Only where they have been tried.
+    fn factors(&self) -> bool {
+        !self.unified && self.group == 256 && self.name.contains("NVIDIA")
+    }
     fn slow_memory(&self) -> bool {
         self.unified
     }

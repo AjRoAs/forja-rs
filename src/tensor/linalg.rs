@@ -9,11 +9,11 @@ use crate::rayon::prelude::*;
 use crate::{Error, Result};
 use std::borrow::Cow;
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", feature = "native"))]
 #[path = "blocked.rs"]
 mod blocked;
-/// Without wgpu there is nobody to ask.
-#[cfg(not(feature = "gpu"))]
+/// Without GPUs there is nobody to ask.
+#[cfg(not(any(feature = "gpu", feature = "native")))]
 mod blocked {
     use super::*;
     pub enum Lu {}

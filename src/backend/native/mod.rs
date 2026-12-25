@@ -8,6 +8,7 @@ mod conv;
 mod cublas;
 mod solver;
 mod cuda_hip;
+mod factor;
 mod fused;
 mod half;
 mod layers;
@@ -266,6 +267,10 @@ pub trait Driver: Send + Sync {
     /// Whether groups start in order and go on while later ones wait for them, so that a kernel may
     /// make a group wait for what an earlier one tells.
     fn takes_turns(&self) -> bool {
+        false
+    }
+    /// Whether the kernels of [`crate::backend::factor`] work here and are faster than the host.
+    fn factors(&self) -> bool {
         false
     }
     /// Whether the GPU shares the memory of the host.

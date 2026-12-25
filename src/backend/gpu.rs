@@ -30,7 +30,7 @@ mod winograd;
 mod few;
 mod packed;
 mod order;
-pub(crate) mod factor;
+mod factor;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;

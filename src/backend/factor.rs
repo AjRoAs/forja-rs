@@ -1,0 +1,1295 @@
+//! Cholesky and LU of one large matrix, in the memory of the GPU from beginning to end.
+//!
+//! Cholesky is one launch ([`cholesky`]). Each group makes a tile of 64 x 64 and waits for the tiles
+//! that it needs, as cuSOLVER's groups do. No API promises that a group goes on while others wait, so
+//! the wait has an end: then the diagonal is left with zeros and the host does the work.
+//!
+//! LU has a pivot to find in every column, over all the rows left, and that is for a single group.
+//! The matrix goes by blocks of [`BLOCK`] columns, and each block is:
+//!
+//! 1. Panels of 16 columns or fewer ([`panel`]), whose rows are in the registers of one group. Rows
+//!    do not move: `origin` says which ones are pivots already. After each panel, [`others`] brings
+//!    the other columns of the block up to date in many groups.
+//! 2. The inverses of both triangles of the block, and which rows have to move ([`inverses`]).
+//! 3. Those moves in all columns, and the rows of `u` to the right ([`rows`]).
+//! 4. The products for the columns of the next block ([`product`]). Those of the columns after it
+//!    run next to the panels of that block, which leave the rest of the GPU idle.
+//!
+//! Right sides are more columns of the same matrix, so only the way back is left at the end.
+//!
+//! The kernels are written once, in C with a few macros, and [`Source::wgsl`] turns them into WGSL.
+
+use std::fmt::Write;
+
+pub const BLOCK: usize = 64;
+/// Bytes of memory that a group shares in the largest kernel.
+pub const MEMORY: u32 = 34 << 10;
+/// The most rows that a Cholesky takes, with a group for each tile.
+pub const MOST_TILED: usize = 300 * BLOCK;
+/// The most rows of a panel.
+pub const MOST_ROWS: usize = 8192;
+/// Values of a panel that the registers of a group hold.
+const PANEL: usize = 2048 * 16;
+const AXES: [&str; 4] = ["x", "y", "z", "w"];
+
+/// What the right sides of an LU are.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Right {
+    None,
+    Columns(usize),
+    /// The identity, for an inverse. Its rows are not moved, so the columns of the result are those
+    /// of the inverse in the order of the pivots.
+    Identity,
+}
+
+/// A kernel, its parameters and how many groups run it.
+pub struct Step {
+    pub kernel: Kernel,
+    pub params: Vec<usize>,
+    pub groups: usize,
+}
+
+#[derive(Clone, Copy)]
+pub enum Kernel {
+    Cholesky,
+    /// Rows for each item, columns, and items of a group.
+    Panel(usize, usize, usize),
+    /// Columns of the panel.
+    Others(usize),
+    Inverses,
+    Rows,
+    Product,
+}
+
+impl Kernel {
+    pub fn name(self) -> String {
+        match self {
+            Kernel::Cholesky => "factor_cholesky".into(),
+            Kernel::Panel(rows, width, _) => format!("factor_panel_{rows}_{width}"),
+            Kernel::Others(width) => format!("factor_others_{width}"),
+            Kernel::Inverses => "factor_inverses".into(),
+            Kernel::Rows => "factor_rows".into(),
+            Kernel::Product => "factor_product".into(),
+        }
+    }
+    /// `teams`: whether the language has subgroups.
+    pub fn source(self, teams: bool) -> Source {
+        match self {
+            Kernel::Cholesky => cholesky(),
+            Kernel::Panel(per_item, width, items) => panel(per_item, width, items, teams),
+            Kernel::Others(width) => others(width),
+            Kernel::Inverses => inverses(),
+            Kernel::Rows => rows(),
+            Kernel::Product => product(),
+        }
+    }
+}
+
+/// The only step of a Cholesky of order `n`.
+pub fn tiled(n: usize) -> Step {
+    let tiles = n.div_ceil(BLOCK);
+    Step {
+        kernel: Kernel::Cholesky,
+        params: vec![n, tiles],
+        groups: tiles * (tiles + 1) / 2,
+    }
+}
+
+/// Words for the inverses of the diagonal tiles in a Cholesky, and for its state, which begins as
+/// zeros.
+pub fn tiled_room(n: usize) -> [usize; 2] {
+    let tiles = n.div_ceil(BLOCK);
+    [tiles * BLOCK * BLOCK, 2 + tiles * tiles]
+}
+
+/// Words for the inverses of the blocks, for `origin` and for `chosen` in an LU. After the pivots
+/// come the moves of each block: where to, and from where.
+pub fn room(n: usize) -> [usize; 3] {
+    let blocks = n.div_ceil(BLOCK);
+    [2 * blocks * BLOCK * BLOCK, n, n + 2 * blocks * BLOCK]
+}
+
+/// Where the right sides begin: after the last block.
+pub fn right_at(n: usize) -> usize {
+    n.next_multiple_of(BLOCK)
+}
+
+/// The columns of a row in memory for an LU.
+pub fn row_length(n: usize, right: Right) -> usize {
+    match right {
+        Right::None => n.next_multiple_of(4),
+        Right::Columns(cols) => (right_at(n) + cols).next_multiple_of(4),
+        Right::Identity => (right_at(n) + n).next_multiple_of(4),
+    }
+}
+
+/// `[rows from, to, columns from, to]` of a product, or none.
+type Area = [usize; 4];
+
+/// The steps that change a matrix for `l` and `u` in one, with its rows moved, and its right sides
+/// for the solutions, with panels in groups of `items`. Where a pivot is too small to divide by, `u`
+/// has a 0.
+pub fn steps(n: usize, right: Right, items: usize) -> Vec<Step> {
+    let stride = row_length(n, right) / 4;
+    let first = right_at(n);
+    let end = match right {
+        Right::None => n,
+        Right::Columns(cols) => first + cols,
+        Right::Identity => first + n,
+    };
+    let mut steps = Vec::new();
+    let mut push = |kernel, params: &[usize], groups| {
+        if groups > 0 {
+            let params = [&[n, stride], params].concat();
+            steps.push(Step {
+                kernel,
+                params,
+                groups,
+            });
+        }
+    };
+    let whole = |[top, bottom, left, end]: Area, k: usize| {
+        let (down, across) = ((bottom - top).div_ceil(64), (end - left).div_ceil(64));
+        (vec![k, 0, top, bottom, left, end, across], down * across)
+    };
+    // The products of the block before that are left for the time of the panels.
+    let mut late: Area = [0; 4];
+    for k in (0..n).step_by(BLOCK) {
+        let (left, b) = (n - k, BLOCK.min(n - k));
+        let tall = left.next_power_of_two().max(1024);
+        let width = (PANEL / tall).min(16);
+        let [top, bottom, from, to] = late;
+        let across = (to - from).div_ceil(64);
+        let tiles = across * (bottom - top).div_ceil(items / 4);
+        let panels = b.div_ceil(width);
+        for i in 0..panels {
+            let (some, next) = (tiles * i / panels, tiles * (i + 1) / panels);
+            let tile = [
+                top,
+                bottom,
+                from,
+                to,
+                across.max(1),
+                some,
+                k.saturating_sub(BLOCK),
+            ];
+            let kernel = Kernel::Panel(tall / items, width, items);
+            push(
+                kernel,
+                &[&[k, i * width], &tile[..]].concat(),
+                1 + next - some,
+            );
+            if i + 1 < panels {
+                push(Kernel::Others(width), &[k, i * width], left.div_ceil(256));
+            }
+        }
+        push(Kernel::Inverses, &[k], 1);
+        let next = k + BLOCK;
+        // The identity fills up from the left, and only that part is worth computing.
+        let (to, moved) = match right {
+            Right::Identity => (first + next.min(n), first + k),
+            _ => (end, end + BLOCK),
+        };
+        push(Kernel::Rows, &[k, 0, 0, next, moved, 0], to.div_ceil(32));
+        late = [0; 4];
+        if next < n {
+            let ahead = (next + BLOCK).min(n);
+            let (params, groups) = whole([next, n, next, ahead], k);
+            push(Kernel::Product, &params, groups);
+            // Between the matrix and its right sides there is nothing.
+            let from = if ahead == n { first } else { ahead };
+            if from < to {
+                late = [next, n, from, to];
+            }
+        }
+    }
+    if right != Right::None {
+        for k in (0..n).step_by(BLOCK).rev() {
+            push(
+                Kernel::Rows,
+                &[k, 0, first / 32, first, 0, 1],
+                (end - first).div_ceil(32),
+            );
+            if k > 0 {
+                let (params, groups) = whole([0, k, first, end], k);
+                push(Kernel::Product, &params, groups);
+            }
+        }
+    }
+    steps
+}
+
+/// The rows of `p a`, from the first `n` words of `chosen`.
+pub fn rows_of(chosen: &[u32]) -> Vec<usize> {
+    let n = chosen.len();
+    let mut rows: Vec<usize> = (0..n).collect();
+    for k in (0..n).step_by(BLOCK) {
+        let b = BLOCK.min(n - k);
+        let old = rows[k..].to_vec();
+        let mut taken = [false; BLOCK];
+        chosen[k..k + b].iter().for_each(|&r| {
+            if let Some(t) = taken.get_mut(r as usize) {
+                *t = true;
+            }
+        });
+        // The rows of the block that nobody chose go where those from below were.
+        let mut spare = (0..b).filter(|&r| !taken[r]);
+        for (i, &r) in chosen[k..k + b].iter().enumerate() {
+            rows[k + i] = old[r as usize];
+            if r as usize >= b {
+                rows[k + r as usize] = old[spare.next().expect("as many rows leave as come")];
+            }
+        }
+    }
+    rows
+}
+
+/// A kernel in C with the macros of [`C`], over four buffers and up to 16 parameters. `lane` is the
+/// item in its group and `team` the group.
+pub struct Source {
+    items: usize,
+    /// Name, whether it holds vectors, and length, in the memory of the group.
+    shared: Vec<(&'static str, bool, usize)>,
+    /// The names of the buffers: two of vectors, one of numbers that may be atomic, and one that is
+    /// of vectors for Cholesky.
+    buffers: [&'static str; 4],
+    atomic: bool,
+    body: String,
+}
+
+/// What the C of these kernels needs besides the beginning of `kernels.c`. It is for OpenCL: with
+/// CUDA there is cuSOLVER.
+const C: &str = "
+#define SHARED __local
+#define WAIT barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE)
+#define FENCE mem_fence(CLK_GLOBAL_MEM_FENCE)
+#define TOGETHER
+#define FLOAT4(a, b, c, d) ((float4)(a, b, c, d))
+#define POPCOUNT(x) popcount(x)
+#define LOWEST(x) (31u - clz((x) & (0u - (x))))
+#define ATOMIC_ADD(at, x) atomic_add(at, x)
+#define ATOMIC_OR(at, x) atomic_or(at, x)
+#define LOOK(at) (*(volatile GLOBAL idx*)(at))
+#define PEEK(at) (*(at))
+#define SELECT(no, yes, which) ((which) ? (yes) : (no))
+#define TELL(at, x) LOOK(at) = x
+#define PUT(at, x) (*(at)) = x
+#define ZERO4 FLOAT4(0.0f, 0.0f, 0.0f, 0.0f)
+#define SQRT(x) sqrt(x)
+#define ABS(x) fabs(x)
+";
+
+impl Source {
+    pub fn c(&self, name: &str) -> String {
+        let [a, b, c, d] = self.buffers;
+        // Groups that run at the same time read what others have just written: not from a cache.
+        let (shared_type, last) = if self.atomic {
+            ("volatile float4", "float4")
+        } else {
+            ("float4", "idx")
+        };
+        let shared: String = (self.shared.iter())
+            .map(|&(name, vectors, len)| {
+                format!(
+                    "SHARED {} {name}[{len}];\n",
+                    if vectors { "float4" } else { "idx" }
+                )
+            })
+            .collect();
+        format!(
+            "{C}KERNEL {name}(GLOBAL {shared_type}* {a}, GLOBAL {shared_type}* {b}, GLOBAL idx* {c}, GLOBAL {last}* {d}, Params p) {{
+const idx lane = LOCAL_ID, team = GROUP_ID;
+{shared}{}}}
+",
+            self.body
+        )
+    }
+
+    pub fn wgsl(&self) -> String {
+        let [a, b, c, d] = self.buffers;
+        let (state, last) = if self.atomic {
+            ("atomic<u32>", "vec4<f32>")
+        } else {
+            ("u32", "u32")
+        };
+        let mut s = format!(
+            "@group(0) @binding(0) @coherent var<storage, read_write> {a}: array<vec4<f32>>;
+@group(0) @binding(1) @coherent var<storage, read_write> {b}: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> {c}: array<{state}>;
+@group(0) @binding(3) var<storage, read_write> {d}: array<{last}>;
+@group(0) @binding(4) var<uniform> p: array<vec4<u32>, 4>;
+"
+        );
+        for &(name, vectors, len) in &self.shared {
+            // The only counters in the memory of a group.
+            let ty = match (vectors, name) {
+                (true, _) => "vec4<f32>",
+                (false, "taken" | "far") => "atomic<u32>",
+                _ => "u32",
+            };
+            writeln!(s, "var<workgroup> {name}: array<{ty}, {len}>;").unwrap();
+        }
+        let mut body = self.body.clone();
+        for k in 0..16 {
+            body = body.replace(&format!("PARAM({k})"), &format!("p[{}][{}]", k / 4, k % 4));
+        }
+        for (c, wgsl) in [
+            ("float4 ", "var "),
+            ("float ", "var "),
+            ("bool ", "var "),
+            ("idx ", "var "),
+            ("WAIT;", "workgroupBarrier();"),
+            // Here it is a barrier for the whole group, so it goes with the next one.
+            ("FENCE;", ""),
+            ("TOGETHER;", "storageBarrier();"),
+            ("ZERO4", "vec4<f32>()"),
+            ("FLOAT4(", "vec4<f32>("),
+            ("FMA(", "fma("),
+            ("SELECT(", "select("),
+            ("AS_BITS(", "bitcast<u32>("),
+            ("SQRT(", "sqrt("),
+            ("ABS(", "abs("),
+            ("POPCOUNT(", "countOneBits("),
+            ("LOWEST(", "firstTrailingBit("),
+            ("ATOMIC_ADD(", "atomicAdd("),
+            ("ATOMIC_OR(", "atomicOr("),
+            ("LOOK(", "atomicLoad("),
+            ("PEEK(", "atomicLoad("),
+            ("TELL(", "atomicStore("),
+            ("PUT(", "atomicStore("),
+        ] {
+            body = body.replace(c, wgsl);
+        }
+        let teams = if body.contains("subgroup") {
+            ", @builtin(subgroup_id) squad: u32, @builtin(subgroup_invocation_id) seat: u32, @builtin(num_subgroups) squads: u32"
+        } else {
+            ""
+        };
+        s + &format!(
+            "@compute @workgroup_size({})
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32{teams}) {{
+let team = id.x;
+{body}}}
+",
+            self.items
+        )
+    }
+}
+
+macro_rules! put {
+    ($s:ident, $($t:tt)*) => { writeln!($s, $($t)*).unwrap() };
+}
+
+/// `f` of 0 to 3, one after the other.
+fn four(f: impl Fn(usize) -> String) -> String {
+    (0..4).map(f).collect()
+}
+
+/// Names of a block of 4 x 4, by rows.
+fn block(name: &str) -> String {
+    four(|q| format!("float4 {name}{q} = ZERO4; "))
+}
+
+/// Changes the block `a` for its transpose.
+fn transpose(a: &str) -> String {
+    let row = |q: usize| {
+        format!(
+            "float4 r{q} = FLOAT4({}); ",
+            four(|i| format!("{a}{i}.{}{}", AXES[q], if i < 3 { ", " } else { "" }))
+        )
+    };
+    format!(
+        "{{ {}{} }}",
+        four(row),
+        four(|q| format!("{a}{q} = r{q}; "))
+    )
+}
+
+/// `m = m op y^T x`, where `y` has four values of each of the rows of `m`, and `x` a row.
+fn accumulate(m: &str, op: &str, y: &str, x: &str) -> String {
+    four(|r| format!("{m}{r} {op} {y}.{} * {x}; ", AXES[r]))
+}
+
+/// Writes the block `from` at `at`, where its rows are `apart`.
+fn store(to: &str, at: &str, apart: &str, from: &str) -> String {
+    four(|q| format!("{to}[{at} + {q}u * {apart}] = {from}{q}; "))
+}
+
+/// Cholesky of `[n, n]`: `o` gets l, and zeros above it. Groups take tiles column by column and
+/// subtract the products of the tiles to the left as they become ready. In this order each tile only
+/// needs earlier ones, so a group that has begun never waits for one that has not. `state` has the
+/// next tile, whether somebody gave up, and which tiles are ready; `d`, by columns, the inverses of
+/// the tiles on the diagonal. `p`: `n`, a multiple of 4, and the tiles in a row.
+fn cholesky() -> Source {
+    let mut s = String::new();
+    // How often to look before giving up, which takes seconds.
+    const PATIENCE: usize = 4_000_000;
+    let ready = |i: &str, j: &str| {
+        format!(
+            "if (lane == 0u) {{
+good[0] = 0u;
+for (idx tries = 0u; tries < {PATIENCE}u; tries++) {{
+if (LOOK(&state[2u + {i} * tiles + {j}]) == 1u) {{ good[0] = 1u; break; }}
+if ((tries & 1023u) == 1023u && LOOK(&state[1]) != 0u) {{ break; }}
+}}
+if (good[0] == 0u) {{ TELL(&state[1], 1u); }}
+FENCE;
+}}
+WAIT;
+TOGETHER;
+if (good[0] == 0u) {{ return; }}
+WAIT;
+"
+        )
+    };
+    s += "idx n = PARAM(0);
+idx tiles = PARAM(1);
+idx stride = n / 4u;
+if (lane == 0u) { task[0] = ATOMIC_ADD(&state[0], 1u); }
+WAIT;
+idx i = task[0];
+WAIT;
+idx j = 0u;
+while (j < tiles && i >= tiles - j) { i -= tiles - j; j++; }
+if (j >= tiles) { return; }
+i += j;
+idx i0 = i * 64u;
+idx j0 = j * 64u;
+idx bi = lane / 16u;
+idx bj = lane % 16u;
+idx row = i0 + bi * 4u;
+idx col = j0 + bj * 4u;
+bool inside = row < n && col < n;
+idx at = row * stride + col / 4u;
+";
+    // What the host finds if nobody gets to the end.
+    put!(
+        s,
+        "if (inside && row == col) {{ {}}}",
+        four(|q| format!("o[at + {q}u * stride] = ZERO4; "))
+    );
+    // An item has a block of 4 x 4 of the tile.
+    put!(s, "{}", block("m"));
+    put!(
+        s,
+        "idx e = lane % 16u;\nidx c4 = lane / 16u % 8u;\nbool left = lane < 128u;\nidx to = c4 * 64u + e;"
+    );
+    put!(s, "for (idx k = 0u; k < j; k++) {{");
+    s += &ready("j", "k");
+    put!(s, "if (i != j) {{\n{}}}", ready("i", "k"));
+    put!(s, "for (idx part = 0u; part < 64u; part += 32u) {{");
+    put!(s, "idx r = SELECT(j0, i0, left) + e * 4u;");
+    put!(s, "if (i != j || left) {{\n{}", block("b"));
+    put!(
+        s,
+        "if (r < n) {{ idx from_at = r * stride + (k * 64u + part) / 4u + c4; {} {} }}",
+        four(|q| format!("b{q} = o[from_at + {q}u * stride]; ")),
+        transpose("b")
+    );
+    put!(
+        s,
+        "if (left) {{ {}}} else {{ {}}}\n}}\nWAIT;",
+        store("x", "to", "16u", "b"),
+        store("y", "to", "16u", "b")
+    );
+    for (condition, other) in [("if (i == j)", "x"), ("else", "y")] {
+        put!(
+            s,
+            "{condition} {{ for (idx c = 0u; c < 512u; c += 16u) {{ float4 v = x[c + bi]; float4 u = {other}[c + bj]; {}}} }}",
+            accumulate("m", "+=", "v", "u")
+        );
+    }
+    put!(s, "WAIT;\n}}\n}}");
+    // The sum of the products is small next to the diagonal: subtracted once, it rounds once.
+    put!(s, "{}", block("g"));
+    put!(
+        s,
+        "if (inside) {{ {}}}",
+        four(|q| format!("g{q} = a[at + {q}u * stride]; "))
+    );
+    put!(
+        s,
+        "else if (row == col) {{ {}}}",
+        four(|q| format!("g{q}.{} = 1.0f; ", AXES[q]))
+    );
+    put!(s, "{}", four(|q| format!("m{q} = g{q} - m{q}; ")));
+    put!(s, "if (i == j) {{");
+    // l where bi >= bj, and the block (bj, bi) of its inverse where bi < bj.
+    put!(s, "{}", block("v"));
+    put!(
+        s,
+        "if (bi < bj) {{ {}}}",
+        four(|q| format!("m{q} = ZERO4; "))
+    );
+    put!(
+        s,
+        "for (idx c = 0u; c < 16u; c++) {{\nif (bi == c && bj == c) {{"
+    );
+    for q in 0..4 {
+        let ax = AXES[q];
+        put!(
+            s,
+            "float d{q} = m{q}.{ax}; bool ok{q} = d{q} > 0.0f && AS_BITS(d{q}) < 0x7f800000u;"
+        );
+        // The square root of a driver may be several units off.
+        put!(
+            s,
+            "float root{q} = SELECT(0.0f, SQRT(SELECT(1.0f, d{q}, ok{q})), ok{q}); float over{q} = SELECT(0.0f, 1.0f / SELECT(1.0f, root{q}, ok{q}), ok{q});"
+        );
+        put!(
+            s,
+            "root{q} = root{q} + FMA(-root{q}, root{q}, SELECT(0.0f, d{q}, ok{q})) * 0.5f * over{q}; m{q}.{ax} = root{q};"
+        );
+        (q + 1..4).for_each(|r| put!(s, "m{r}.{ax} *= over{q};"));
+        for r in q + 1..4 {
+            (q + 1..=r).for_each(|c| put!(s, "m{r}.{} -= m{r}.{ax} * m{c}.{ax};", AXES[c]));
+        }
+        let one = (0..4)
+            .map(|c| if c == q { "1.0f" } else { "0.0f" })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let before: String = (0..q)
+            .map(|r| format!(" - m{q}.{} * v{r}", AXES[r]))
+            .collect();
+        put!(s, "v{q} = (FLOAT4({one}){before}) * over{q};");
+    }
+    put!(
+        s,
+        "m0.y = 0.0f; m0.z = 0.0f; m0.w = 0.0f; m1.z = 0.0f; m1.w = 0.0f; m2.w = 0.0f;"
+    );
+    put!(
+        s,
+        "{}{}}}\nWAIT;",
+        store("pivot", "0u", "1u", "v"),
+        store("y", "bi", "16u", "v")
+    );
+    // Rows of l times the inverse transposed, or the inverse times rows of its columns so far.
+    put!(s, "if (bj == c && bi != c) {{");
+    put!(s, "{}", four(|q| format!("float4 i{q} = pivot[{q}]; ")));
+    put!(s, "if (bi > c) {{");
+    for r in 0..4 {
+        let terms = four(|q| format!("DOT(m{r}, i{q}){}", if q < 3 { ", " } else { "" }));
+        put!(s, "m{r} = FLOAT4({terms});");
+    }
+    put!(
+        s,
+        "{}{}{}}} else {{",
+        block("u"),
+        four(|q| format!("u{q} = m{q}; ")),
+        transpose("u") + &store("x", "bi", "16u", "u")
+    );
+    put!(
+        s,
+        "{}",
+        four(|q| format!(
+            "float4 n{q} = {}; ",
+            four(|r| format!("{}i{q}.{} * m{r}", if r > 0 { " + " } else { "" }, AXES[r]))
+        ))
+    );
+    put!(
+        s,
+        "{}{}}}\n}}\nWAIT;",
+        four(|q| format!("m{q} = n{q}; ")),
+        store("y", "bi", "16u", "m")
+    );
+    put!(s, "if (bj > c) {{");
+    put!(
+        s,
+        "if (bi >= bj) {{ for (idx q = 0u; q < 64u; q += 16u) {{ float4 f = x[q + bi]; float4 u = x[q + bj]; {}}} }}",
+        accumulate("m", "-=", "f", "u")
+    );
+    put!(
+        s,
+        "else if (bi <= c) {{ for (idx q = 0u; q < 64u; q += 16u) {{ float4 f = x[q + bj]; float4 u = y[q + bi]; {}}} }}",
+        accumulate("m", "-=", "f", "u")
+    );
+    put!(s, "}}\n}}");
+    // The inverse for the tiles below.
+    put!(
+        s,
+        "{}",
+        four(|q| format!(
+            "float4 h{q} = SELECT4(ZERO4, SELECT4(m{q}, v{q}, bi == bj), bi <= bj); "
+        ))
+    );
+    put!(
+        s,
+        "{} {}",
+        transpose("h"),
+        store("d", "j * 1024u + bi * 64u + bj", "16u", "h")
+    );
+    put!(
+        s,
+        "if (bi < bj) {{ {}}}\n}} else {{",
+        four(|q| format!("m{q} = ZERO4; "))
+    );
+    s += &ready("j", "j");
+    put!(
+        s,
+        "{}{}{}",
+        block("u"),
+        four(|q| format!("u{q} = m{q}; m{q} = ZERO4; ")),
+        transpose("u")
+    );
+    put!(s, "for (idx part = 0u; part < 64u; part += 32u) {{");
+    put!(
+        s,
+        "if (bj / 8u == part / 32u) {{ {}}}",
+        store("x", "bj % 8u * 64u + bi", "16u", "u")
+    );
+    put!(
+        s,
+        "y[lane] = d[j * 1024u + part * 16u + lane]; y[lane + 256u] = d[j * 1024u + part * 16u + lane + 256u];\nWAIT;"
+    );
+    put!(
+        s,
+        "for (idx c = 0u; c < 512u; c += 16u) {{ float4 v = x[c + bi]; float4 u = y[c + bj]; {}}}\nWAIT;\n}}",
+        accumulate("m", "+=", "v", "u")
+    );
+    put!(
+        s,
+        "if (i0 + bj * 4u < n) {{ idx above = (j0 + bi * 4u) * stride + (i0 + bj * 4u) / 4u; {}}}\n}}",
+        four(|q| format!("o[above + {q}u * stride] = ZERO4; "))
+    );
+    put!(s, "if (inside) {{ {}}}", store("o", "at", "stride", "m"));
+    put!(
+        s,
+        "TOGETHER;\nWAIT;\nif (lane == 0u) {{ FENCE; TELL(&state[2u + i * tiles + j], 1u); }}"
+    );
+    Source {
+        items: 256,
+        shared: vec![
+            ("x", true, 512),
+            ("y", true, 512),
+            ("pivot", true, 4),
+            ("task", false, 1),
+            ("good", false, 1),
+        ],
+        buffers: ["o", "d", "state", "a"],
+        atomic: true,
+        body: dots(&s),
+    }
+}
+
+/// Writes out `DOT(a, b)` and `SELECT4(a, b, c)`, which the languages have under other names or not
+/// at all.
+fn dots(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("DOT(") {
+        out += &rest[..i];
+        let end = i + rest[i..].find(')').unwrap();
+        let (a, b) = rest[i + 4..end].split_once(", ").unwrap();
+        let sum: Vec<String> = AXES.iter().map(|x| format!("{a}.{x} * {b}.{x}")).collect();
+        write!(out, "({})", sum.join(" + ")).unwrap();
+        rest = &rest[end + 1..];
+    }
+    (out + rest).replace("SELECT4(", "SELECT(")
+}
+
+/// The matrix by rows, the inverses of the triangles of each block, for each row the place of its
+/// pivot in the block plus 1, and the pivots with the moves. Their parameters begin with `n`, the
+/// vectors in a row and the first column of the block.
+const BUFFERS: [&str; 4] = ["w", "t", "origin", "chosen"];
+
+/// The columns `m..m + width` of a block, with `per_item` rows for each of `items` items. Groups
+/// after the first run [`tile`]. Parameters: `n, stride, k, m`, then for the tiles rows from and to,
+/// columns from and to, tiles in a row, the first one and the block that they multiply.
+fn panel(per_item: usize, width: usize, items: usize, teams: bool) -> Source {
+    let v = width / 4;
+    // Subgroups have 16 items or more.
+    let most_teams = items / 16;
+    let mut shared = vec![
+        ("head", true, width * v),
+        ("x", true, 2 * items),
+        ("y", true, 512),
+    ];
+    if teams {
+        shared.extend([
+            ("best", false, 4 * most_teams),
+            ("up", true, 2 * most_teams * v),
+        ]);
+    } else {
+        shared.extend([
+            ("best", false, 2 * items),
+            ("lead", false, 32),
+            ("up", true, v),
+        ]);
+    }
+    let mut s = String::new();
+    put!(s, "if (team > 0u) {{\n{}return;\n}}", tile(items));
+    put!(
+        s,
+        "idx n = PARAM(0); idx stride = PARAM(1); idx k = PARAM(2); idx m = PARAM(3); idx left = n - k; idx ends = (n + 3u) / 4u; idx col = (k + m) / 4u;"
+    );
+    for r in 0..per_item {
+        // e: 0 for a row that is not a pivot yet, the place of the pivot + 1, or no row at all.
+        put!(
+            s,
+            "idx q{r} = lane + {}u; bool in{r} = q{r} < left; idx e{r} = 0xffffffffu;",
+            r * items
+        );
+        put!(
+            s,
+            "if (in{r}) {{ e{r} = 0u; if (m > 0u) {{ e{r} = origin[k + q{r}]; }} }}"
+        );
+        (0..v).for_each(|c| put!(s, "float4 a{r}_{c} = ZERO4;"));
+        put!(s, "if (in{r}) {{ idx at = (k + q{r}) * stride + col;");
+        (0..v).for_each(|c| put!(s, "if (col + {c}u < ends) {{ a{r}_{c} = w[at + {c}u]; }}"));
+        put!(s, "}}");
+    }
+    for c in 0..width {
+        let (cv, cl) = (c / 4, AXES[c % 4]);
+        put!(
+            s,
+            "if (m + {c}u < left) {{ idx g = m + {c}u; idx top = 0u; idx at = 0u;"
+        );
+        // One more than the bits, so that a row with a 0 is a candidate and a pivot is not.
+        for r in 0..per_item {
+            put!(
+                s,
+                "{{ idx b = SELECT(0u, (AS_BITS(a{r}_{cv}.{cl}) & 0x7fffffffu) + 1u, e{r} == 0u); if (b > top) {{ top = b; at = {r}u; }} }}"
+            );
+        }
+        if teams {
+            // Each subgroup offers its row, and all read all the offers, one for each item. The rows
+            // of one column stay readable while those of the next are offered.
+            let base = c % 2 * most_teams;
+            put!(
+                s,
+                "let most = subgroupMax(top); let votes = subgroupBallot(top == most);"
+            );
+            put!(
+                s,
+                "let first = select(firstTrailingBit(votes.y) + 32u, firstTrailingBit(votes.x), votes.x != 0u);"
+            );
+            put!(
+                s,
+                "if (seat == first) {{ let to = (squad + {base}u) * {v}u; let mine = (squad + {base}u) * 2u; best[mine] = most; best[mine + 1u] = lane + at * {items}u;"
+            );
+            for i in cv..v {
+                let pick = (1..per_item).fold(format!("a0_{i}"), |s, r| {
+                    format!("select({s}, a{r}_{i}, at == {r}u)")
+                });
+                put!(s, "up[to + {i}u] = {pick};");
+            }
+            put!(s, "}}\nWAIT;");
+            put!(
+                s,
+                "var offer = 0u; if (seat < squads) {{ offer = best[(seat + {base}u) * 2u]; }}"
+            );
+            put!(
+                s,
+                "let peak = subgroupMax(offer); let ayes = subgroupBallot(offer == peak);"
+            );
+            put!(
+                s,
+                "let whose = {base}u + select(firstTrailingBit(ayes.y) + 32u, firstTrailingBit(ayes.x), ayes.x != 0u);"
+            );
+            put!(
+                s,
+                "let win = best[whose * 2u + 1u]; let from_up = whose * {v}u;"
+            );
+        } else {
+            put!(
+                s,
+                "best[lane] = top; best[lane + {items}u] = lane + at * {items}u;\nWAIT;"
+            );
+            let each = items / 16;
+            put!(
+                s,
+                "if (lane < 16u) {{ idx most = 0u; idx which = 0u; for (idx f = lane * {each}u; f < (lane + 1u) * {each}u; f++) {{ idx b = best[f]; if (b > most) {{ most = b; which = best[f + {items}u]; }} }} lead[lane] = most; lead[lane + 16u] = which; }}\nWAIT;"
+            );
+            put!(
+                s,
+                "idx peak = 0u; idx win = 0u; idx from_up = 0u; for (idx f = 0u; f < 16u; f++) {{ idx b = lead[f]; if (b > peak) {{ peak = b; win = lead[f + 16u]; }} }}"
+            );
+            for r in 0..per_item {
+                put!(
+                    s,
+                    "if (q{r} == win) {{ {} }}",
+                    (cv..v)
+                        .map(|i| format!("up[{i}] = a{r}_{i}; "))
+                        .collect::<String>()
+                );
+            }
+            put!(s, "WAIT;");
+        }
+        put!(s, "if (lane == 0u) {{ chosen[k + g] = win; }}");
+        (cv..v).for_each(|i| put!(s, "float4 u{i} = up[from_up + {i}u];"));
+        put!(
+            s,
+            "bool good = ABS(u{cv}.{cl}) > 1e-36f; float over = SELECT(0.0f, 1.0f / u{cv}.{cl}, good);"
+        );
+        for r in 0..per_item {
+            put!(
+                s,
+                "if (q{r} == win) {{ e{r} = g + 1u; if (!good) {{ a{r}_{cv}.{cl} = 0.0f; }} }}"
+            );
+            put!(
+                s,
+                "{{ float f = SELECT(0.0f, a{r}_{cv}.{cl} * over, e{r} == 0u);"
+            );
+            for j in c % 4 + 1..4 {
+                put!(s, "a{r}_{cv}.{0} -= f * u{cv}.{0};", AXES[j]);
+            }
+            put!(s, "a{r}_{cv}.{cl} = SELECT(a{r}_{cv}.{cl}, f, e{r} == 0u);");
+            (cv + 1..v).for_each(|i| put!(s, "a{r}_{i} -= f * u{i};"));
+            put!(s, "}}");
+        }
+        put!(s, "}}");
+    }
+    for r in 0..per_item {
+        put!(
+            s,
+            "if (in{r}) {{ origin[k + q{r}] = e{r}; idx at = (k + q{r}) * stride + col;"
+        );
+        (0..v).for_each(|c| put!(s, "if (col + {c}u < ends) {{ w[at + {c}u] = a{r}_{c}; }}"));
+        put!(s, "if (e{r} > m) {{ idx to = (e{r} - 1u - m) * {v}u;");
+        (0..v).for_each(|c| put!(s, "head[to + {c}u] = a{r}_{c};"));
+        put!(s, "}} }}");
+    }
+    // The same rows of the other columns of the block, solved for u: an item for four columns.
+    put!(s, "WAIT;\nidx mine = col + {v}u + lane;");
+    put!(
+        s,
+        "if (mine < SELECT(ends, k / 4u + {0}u, k / 4u + {0}u < ends)) {{",
+        BLOCK / 4
+    );
+    for i in 0..width {
+        let terms: String = (0..i)
+            .map(|j| format!(" - head[{}].{} * b{j}", i * v + j / 4, AXES[j % 4]))
+            .collect();
+        put!(
+            s,
+            "idx at{i} = (k + chosen[k + m + {i}u]) * stride + mine; float4 b{i} = w[at{i}]{terms};"
+        );
+    }
+    (0..width).for_each(|i| put!(s, "w[at{i}] = b{i};"));
+    put!(s, "}}");
+    Source {
+        items,
+        shared,
+        buffers: BUFFERS,
+        atomic: false,
+        body: s,
+    }
+}
+
+/// A tile of `items / 4` rows and 64 columns of `w[i, j] -= w[i, k..k + 64] w[k..k + 64, j]`, for the
+/// groups that a panel does not need. While one half is multiplied the other one is on its way.
+fn tile(items: usize) -> String {
+    let down = items / 16;
+    let mut s = String::new();
+    put!(
+        s,
+        "idx stride = PARAM(1); idx k = PARAM(10); idx number = team - 1u + PARAM(9); idx ends = (PARAM(7) + 3u) / 4u;"
+    );
+    put!(
+        s,
+        "idx i0 = PARAM(4) + number / PARAM(8) * {}u; idx j0 = (PARAM(6) + number % PARAM(8) * 64u) / 4u;",
+        4 * down
+    );
+    put!(
+        s,
+        "idx bi = lane / 16u; idx bj = lane % 16u;\n{}",
+        block("m")
+    );
+    // Blocks of 4 x 4 of both sides.
+    let rows = 8 * down;
+    put!(
+        s,
+        "bool above = lane < {rows}u; bool aside = lane >= {rows}u && lane < {}u && j0 + lane % 16u < ends;",
+        rows + 128
+    );
+    put!(
+        s,
+        "idx r = i0 + lane % {down}u * 4u; idx x_at = lane / {down}u * {}u + lane % {down}u; idx y_at = lane / 16u % 8u * 64u + lane % 16u;",
+        4 * down
+    );
+    let fetch = |b: &str, half: usize| {
+        let mut s = String::new();
+        put!(
+            s,
+            "if (above) {{ idx at = r * stride + (k + {half}u) / 4u + lane / {down}u;"
+        );
+        put!(
+            s,
+            "{}{} }}",
+            four(|q| format!("if (r + {q}u < PARAM(5)) {{ {b}{q} = w[at + {q}u * stride]; }}\n")),
+            transpose(b)
+        );
+        put!(
+            s,
+            "if (aside) {{ idx at = (k + {half}u + lane / 16u % 8u * 4u) * stride + j0 + lane % 16u; {}}}",
+            four(|q| format!("{b}{q} = w[at + {q}u * stride]; "))
+        );
+        s
+    };
+    let share = |b: &str| {
+        let y = store("y", "y_at", "16u", b);
+        format!(
+            "if (above) {{ {}}} else if (lane < {}u) {{ {y}}}\nWAIT;\n",
+            store("x", "x_at", &format!("{down}u"), b),
+            rows + 128
+        )
+    };
+    let multiply = format!(
+        "for (idx c = 0u; c < 32u; c++) {{ float4 v = x[c * {down}u + bi]; float4 u = y[c * 16u + bj]; {}}}\nWAIT;\n",
+        accumulate("m", "+=", "v", "u")
+    );
+    put!(
+        s,
+        "{}{}{}{}{}{multiply}{}{multiply}",
+        block("b"),
+        fetch("b", 0),
+        share("b"),
+        block("h"),
+        fetch("h", 32),
+        share("h")
+    );
+    put!(
+        s,
+        "idx row = i0 + bi * 4u; idx to = row * stride + j0 + bj;"
+    );
+    put!(
+        s,
+        "if (j0 + bj < ends) {{ {}}}",
+        four(|q| format!("if (row + {q}u < PARAM(5)) {{ w[to + {q}u * stride] -= m{q}; }} "))
+    );
+    s
+}
+
+/// What a panel takes from the columns of the block after it: a row for each item. Parameters: `n,
+/// stride, k, m` as in the panel.
+fn others(width: usize) -> Source {
+    let v = width / 4;
+    let cols = (BLOCK - width) / 4;
+    let size = cols * width;
+    let mut s = String::new();
+    put!(
+        s,
+        "idx n = PARAM(0); idx stride = PARAM(1); idx k = PARAM(2); idx m = PARAM(3);"
+    );
+    put!(
+        s,
+        "idx first = (k + m) / 4u + {v}u; idx ends = (n + 3u) / 4u; if (ends > k / 4u + {0}u) {{ ends = k / 4u + {0}u; }}",
+        BLOCK / 4
+    );
+    put!(
+        s,
+        "if (lane < {size}u && first + lane / {width}u < ends) {{ u[lane] = w[(k + chosen[k + m + lane % {width}u]) * stride + first + lane / {width}u]; }}"
+    );
+    put!(
+        s,
+        "idx q = k + team * 256u + lane; bool waits = false; if (q < n) {{ waits = origin[q] == 0u; }}\nWAIT;"
+    );
+    put!(s, "if (waits) {{ idx at = q * stride + first;");
+    (0..v).for_each(|c| put!(s, "float4 l{c} = w[at - {}u];", v - c));
+    for c in 0..cols {
+        let terms: String = (0..width)
+            .map(|i| format!(" a -= l{}.{} * u[{}];", i / 4, AXES[i % 4], c * width + i))
+            .collect();
+        put!(
+            s,
+            "if (first + {c}u < ends) {{ float4 a = w[at + {c}u];{terms} w[at + {c}u] = a; }}"
+        );
+    }
+    put!(s, "}}");
+    Source {
+        items: 256,
+        shared: vec![("u", true, size)],
+        buffers: BUFFERS,
+        atomic: false,
+        body: s,
+    }
+}
+
+/// `l^-1` and `u^-1` of a block in `t`, by blocks of 4 x 4, one of each for an item. `x` and `xu`
+/// have the rows of the inverses that are ready, and `y` and `yu` the columns of the triangles that
+/// multiply them. It also writes the moves of the rows for [`rows`].
+fn inverses() -> Source {
+    let mut s = String::new();
+    put!(
+        s,
+        "idx n = PARAM(0); idx stride = PARAM(1); idx k = PARAM(2); idx nb = SELECT(64u, n - k, n - k < 64u);"
+    );
+    put!(
+        s,
+        "idx bi = lane / 16u; idx bj = lane % 16u; idx r0 = bi * 4u; idx col = k / 4u + bj;"
+    );
+    // l and u in one.
+    put!(s, "{}", block("m"));
+    for r in 0..4 {
+        put!(
+            s,
+            "if (r0 + {r}u < nb && bj * 4u < nb) {{ m{r} = w[(k + chosen[k + r0 + {r}u]) * stride + col]; }}"
+        );
+    }
+    put!(s, "{}{}if (bi == bj) {{", block("v"), block("z"));
+    // A block that is not full goes on as an identity.
+    for (r, axis) in AXES.iter().enumerate() {
+        put!(s, "if (r0 + {r}u >= nb) {{ m{r}.{axis} = 1.0f; }}");
+        put!(
+            s,
+            "float d{r} = m{r}.{axis}; float over{r} = SELECT(0.0f, 1.0f / SELECT(1.0f, d{r}, d{r} != 0.0f), d{r} != 0.0f);"
+        );
+    }
+    let one = |q: usize| {
+        (0..4)
+            .map(|c| if c == q { "1.0f" } else { "0.0f" })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for r in 0..4 {
+        let before: String = (0..r)
+            .map(|j| format!(" - m{r}.{} * v{j}", AXES[j]))
+            .collect();
+        put!(s, "v{r} = FLOAT4({}){before};", one(r));
+    }
+    for r in (0..4).rev() {
+        let after: String = (r + 1..4)
+            .map(|j| format!(" - m{r}.{} * z{j}", AXES[j]))
+            .collect();
+        put!(s, "z{r} = (FLOAT4({}){after}) * over{r};", one(r));
+    }
+    put!(
+        s,
+        "{}{}}}",
+        store("low", "bi * 4u", "1u", "v"),
+        store("high", "bi * 4u", "1u", "z")
+    );
+    put!(
+        s,
+        "{}{}{}",
+        block("c"),
+        four(|q| format!("c{q} = m{q}; ")),
+        transpose("c")
+    );
+    s += "if (lane < 2u) { PUT(&taken[lane], 0u); PUT(&far[lane], 0u); }
+if (lane < 64u) { picked[lane] = 0xffffffffu; if (lane < nb) { picked[lane] = chosen[k + lane]; } }
+WAIT;
+if (lane < nb) {
+idx r = picked[lane];
+if (r < nb) { ATOMIC_OR(&taken[r / 32u], 1u << (r & 31u)); } else { ATOMIC_OR(&far[lane / 32u], 1u << (lane & 31u)); }
+}
+WAIT;
+if (lane < 64u) {
+idx f0 = PEEK(&far[0]); idx f1 = PEEK(&far[1]); idx to = 0xffffffffu; idx at = 0u;
+if (lane < nb && ((SELECT(f1, f0, lane < 32u) >> (lane & 31u)) & 1u) == 1u) {
+to = picked[lane];
+idx below = (1u << (lane & 31u)) - 1u;
+idx skip = SELECT(POPCOUNT(f0) + POPCOUNT(f1 & below), POPCOUNT(f0 & below), lane < 32u);
+idx spare = ~PEEK(&taken[0]);
+idx some = POPCOUNT(spare);
+if (skip >= some) { skip -= some; spare = ~PEEK(&taken[1]); at = 32u; }
+for (; skip > 0u; skip--) { spare &= spare - 1u; }
+at += LOWEST(spare);
+}
+idx base = n + k * 2u;
+chosen[base + lane] = to; chosen[base + 64u + lane] = at;
+}
+bool lower = bi > bj; bool upper = bi < bj;
+";
+    put!(
+        s,
+        "{}",
+        four(|q| format!(
+            "float4 i{q} = SELECT(high[bi * 4u + {q}u], low[bi * 4u + {q}u], lower); "
+        ))
+    );
+    put!(
+        s,
+        "for (idx step = 0u; step < 16u; step++) {{\nidx odd = step % 2u * 64u; idx c = step; idx d = 15u - step;"
+    );
+    put!(
+        s,
+        "if (lower && bi == c || upper && bi == d) {{ {}{}}}",
+        four(|q| format!(
+            "float4 n{q} = {}; ",
+            four(|r| format!("{}i{q}.{} * v{r}", if r > 0 { " + " } else { "" }, AXES[r]))
+        )),
+        four(|q| format!("v{q} = n{q}; "))
+    );
+    for (condition, to, at, from) in [
+        ("bi == c && bj <= c", "x", "bj", "v"),
+        ("bi == d && bj > d", "xu", "bj", "v"),
+        ("bi == d && bj == d", "xu", "bj", "z"),
+        ("lower && bj == c", "y", "bi", "c"),
+        ("upper && bj == d", "yu", "bi", "c"),
+    ] {
+        put!(
+            s,
+            "if ({condition}) {{ {}}}",
+            store(to, &format!("odd + {at}"), "16u", from)
+        );
+    }
+    put!(s, "WAIT;");
+    for (condition, y, x) in [
+        ("lower && bi > c && bj <= c", "y", "x"),
+        ("upper && bi < d && bj >= d", "yu", "xu"),
+    ] {
+        put!(
+            s,
+            "if ({condition}) {{ for (idx q = odd; q < odd + 64u; q += 16u) {{ float4 a = {y}[q + bi]; float4 b = {x}[q + bj]; {}}} }}",
+            accumulate("v", "-=", "a", "b")
+        );
+    }
+    put!(s, "}}\nidx place = k / 64u * 2048u + r0 * 16u + bj;");
+    for r in 0..4 {
+        put!(
+            s,
+            "t[place + {}u] = SELECT(v{r}, ZERO4, upper); t[place + {}u] = SELECT(SELECT(v{r}, z{r}, bi == bj), ZERO4, lower);",
+            r * 16,
+            r * 16 + 1024
+        );
+    }
+    let shared = vec![
+        ("low", true, 64),
+        ("high", true, 64),
+        ("x", true, 128),
+        ("y", true, 128),
+        ("xu", true, 128),
+        ("yu", true, 128),
+        ("picked", false, 64),
+        ("taken", false, 2),
+        ("far", false, 2),
+    ];
+    Source {
+        items: 256,
+        shared,
+        buffers: BUFFERS,
+        atomic: false,
+        body: s,
+    }
+}
+
+/// 32 columns for each group: moves their rows and multiplies those of the block by one of its
+/// inverses. Parameters 4 to 7: the first column / 32, the first one to multiply, the first one whose
+/// rows stay, and 1 for `u^-1` without moves.
+fn rows() -> Source {
+    let mut s = String::from(
+        "idx n = PARAM(0); idx stride = PARAM(1); idx k = PARAM(2); idx nb = SELECT(64u, n - k, n - k < 64u);
+idx col = (PARAM(4) + team) * 32u;
+bool solved = col >= PARAM(5);
+bool moves = PARAM(7) == 0u && col < PARAM(6);
+idx to = k + lane; idx at = to; bool valid = lane < nb;
+if (lane >= 64u) {
+valid = false;
+if (moves && lane < 128u) {
+idx place = n + k * 2u + lane - 64u;
+to = chosen[place];
+valid = to != 0xffffffffu;
+if (valid) { to += k; at = k + chosen[place + 64u]; }
+}
+} else if (moves && valid) { at = k + chosen[to]; }
+at = at * stride + col / 4u;
+to = to * stride + col / 4u;
+",
+    );
+    let columns = |f: &dyn Fn(usize) -> String| (0..8).map(f).collect::<String>();
+    put!(
+        s,
+        "{}",
+        columns(&|c| format!(
+            "float4 a{c} = ZERO4; if (valid && col / 4u + {c}u < stride) {{ a{c} = w[at + {c}u]; }}\n"
+        ))
+    );
+    put!(
+        s,
+        "if (solved && lane < 64u) {{ {}}}",
+        columns(&|c| format!("y[lane * 8u + {c}u] = a{c}; a{c} = ZERO4; "))
+    );
+    put!(s, "TOGETHER;\nWAIT;");
+    put!(
+        s,
+        "if (solved && lane < 64u) {{ for (idx c = 0u; c < 16u; c++) {{ float4 l = t[(k / 64u * 128u + PARAM(7) * 64u + lane) * 16u + c]; idx o = c * 32u;"
+    );
+    put!(
+        s,
+        "{}}} }}",
+        columns(&|c| format!(
+            "a{c} += l.x * y[o + {c}u] + l.y * y[o + {}u] + l.z * y[o + {}u] + l.w * y[o + {}u];\n",
+            c + 8,
+            c + 16,
+            c + 24
+        ))
+    );
+    put!(
+        s,
+        "{}",
+        columns(&|c| format!(
+            "if (valid && col / 4u + {c}u < stride) {{ w[to + {c}u] = a{c}; }}\n"
+        ))
+    );
+    Source {
+        items: 256,
+        shared: vec![("y", true, 512)],
+        buffers: BUFFERS,
+        atomic: false,
+        body: s,
+    }
+}
+
+/// Tiles of 64 x 64 of `w[i, j] -= w[i, k..k + 64] w[k..k + 64, j]`. Parameters 4 to 8: rows from and
+/// to, columns from and to, and tiles in a row.
+fn product() -> Source {
+    let mut s = String::new();
+    put!(
+        s,
+        "idx n = PARAM(0); idx stride = PARAM(1); idx k = PARAM(2); idx ends = (PARAM(7) + 3u) / 4u;"
+    );
+    put!(
+        s,
+        "idx i0 = PARAM(4) + team / PARAM(8) * 64u; idx j0 = (PARAM(6) + team % PARAM(8) * 64u) / 4u;"
+    );
+    put!(
+        s,
+        "idx bi = lane / 16u; idx bj = lane % 16u; idx e = lane % 16u; idx c4 = lane / 16u % 8u; idx to = c4 * 64u + e;\n{}",
+        block("m")
+    );
+    put!(
+        s,
+        "for (idx part = 0u; part < 64u; part += 32u) {{\n{}",
+        block("b")
+    );
+    put!(
+        s,
+        "if (lane < 128u) {{ idx r = i0 + e * 4u; idx at = r * stride + (k + part) / 4u + c4;"
+    );
+    put!(
+        s,
+        "{}{} {}}}",
+        four(|q| format!("if (r + {q}u < PARAM(5)) {{ b{q} = w[at + {q}u * stride]; }}\n")),
+        transpose("b"),
+        store("x", "to", "16u", "b")
+    );
+    put!(
+        s,
+        "else {{ idx r = k + part + c4 * 4u; idx at = r * stride + j0 + e;"
+    );
+    put!(
+        s,
+        "if (j0 + e < ends) {{ {}}}\n{}}}\nWAIT;",
+        four(|q| format!("if (r + {q}u < n) {{ b{q} = w[at + {q}u * stride]; }}\n")),
+        store("y", "to", "16u", "b")
+    );
+    put!(
+        s,
+        "for (idx c = 0u; c < 512u; c += 16u) {{ float4 v = x[c + bi]; float4 u = y[c + bj]; {}}}\nWAIT;\n}}",
+        accumulate("m", "+=", "v", "u")
+    );
+    put!(s, "idx r = i0 + bi * 4u; idx at = r * stride + j0 + bj;");
+    put!(
+        s,
+        "if (j0 + bj < ends) {{ {}}}",
+        four(|q| format!("if (r + {q}u < PARAM(5)) {{ w[at + {q}u * stride] -= m{q}; }} "))
+    );
+    Source {
+        items: 256,
+        shared: vec![("x", true, 512), ("y", true, 512)],
+        buffers: BUFFERS,
+        atomic: false,
+        body: s,
+    }
+}

@@ -1,28 +1,92 @@
-//! Cholesky and LU of one large matrix on GPUs without a vendor library, by the shaders of
-//! `backend/gpu/factor.rs`. Everything here gives `None` where they do not run, and also if a pivot
-//! is 0 or not finite: the host then names the matrix, or spreads the NaN as it does.
+//! Cholesky and LU of one large matrix on GPUs without a vendor library, by the kernels of
+//! `backend/factor.rs`. Everything here gives `None` where they do not run, and also if a pivot is 0
+//! or not finite: the host then names the matrix, or spreads the NaN as it does.
 
 use super::*;
-use crate::backend::gpu::{
-    Gpu,
+use crate::backend::{
+    Buf,
     factor::{BLOCK, MOST_ROWS, MOST_TILED, Right, right_at, row_length, rows_of},
 };
 
 /// Smaller matrices are as fast on the host.
 const LEAST: usize = 128;
 
-/// The GPU of one square matrix that is for these shaders, and its order.
-fn takes(x: &Tensor, most: usize) -> Option<(&Gpu, usize)> {
+/// A GPU that runs those kernels.
+enum Engine<'a> {
+    #[cfg(feature = "gpu")]
+    Wgpu(&'a crate::backend::gpu::Gpu),
+    #[cfg(feature = "native")]
+    Native(&'a crate::backend::native::Native),
+}
+
+impl Engine<'_> {
+    fn of(device: &Device) -> Option<Engine<'_>> {
+        #[cfg(feature = "gpu")]
+        if let Some(g) = device.wgpu().filter(|g| g.factors()) {
+            return Some(Engine::Wgpu(g));
+        }
+        #[cfg(feature = "native")]
+        if let Some(n) = device.native().filter(|n| n.factors()) {
+            return Some(Engine::Native(n));
+        }
+        None
+    }
+    fn cholesky(&self, a: &Buf, n: usize) -> Buf {
+        match self {
+            #[cfg(feature = "gpu")]
+            Engine::Wgpu(g) => g.cholesky(a, n),
+            #[cfg(feature = "native")]
+            Engine::Native(e) => e.cholesky(a, n),
+        }
+    }
+    fn lu(&self, w: &Buf, n: usize, right: Right) -> Buf {
+        match self {
+            #[cfg(feature = "gpu")]
+            Engine::Wgpu(g) => g.lu(w, n, right),
+            #[cfg(feature = "native")]
+            Engine::Native(e) => e.lu(w, n, right),
+        }
+    }
+}
+
+/// The GPU of one square matrix that is for these kernels, and its order.
+fn takes(x: &Tensor, most: usize) -> Option<(Engine<'_>, usize)> {
     let (count, m, n) = x.matrices("blocked");
     let fits = count == 1 && m == n && (LEAST..=most).contains(&n) && x.dtype() == DType::F32;
-    let gpu = fits.then(|| x.device().wgpu()).flatten()?;
-    gpu.factors().then_some((gpu, n))
+    fits.then(|| Engine::of(x.device()))
+        .flatten()
+        .map(|e| (e, n))
 }
 
 /// The matrix in `rows` rows of `length`, with an identity below and to the right of it if it is
 /// for a Cholesky, or its right sides from column `from` on.
-fn lay_out(x: &Tensor, b: Option<&Tensor>, [rows, length, from, cols]: [usize; 4]) -> Option<Tensor> {
+fn lay_out(
+    x: &Tensor,
+    b: Option<&Tensor>,
+    [rows, length, from, cols]: [usize; 4],
+) -> Option<Tensor> {
     let n = x.shape()[x.rank() - 1];
+    let inputs = [&x.detach(), &b.unwrap_or(x).detach()];
+    let params = [n, rows, length, from, cols, b.is_some() as usize].map(|v| v as u32);
+    if !x.device().id().starts_with("gpu") {
+        let kernel = custom::Kernel {
+            name: "factor_matrix".into(),
+            c: Some(
+                "KERNEL factor_matrix(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) {
+    ITEM;
+    idx n = PARAM(0), r = i / PARAM(2), k = i % PARAM(2);
+    float v = 0.0f;
+    if (k < n && r < n) v = a[r * n + k];
+    else if (k >= PARAM(3) && k - PARAM(3) < PARAM(4))
+        v = PARAM(5) ? b[r * PARAM(4) + k - PARAM(3)] : k - PARAM(3) == r ? 1.0f : 0.0f;
+    o[i] = v;
+}"
+                .into(),
+            ),
+            ..Default::default()
+        };
+        return Tensor::launch(&kernel, &inputs, &params, &[rows, length], DType::F32);
+    }
     let shader = custom::Shader {
         name: "factor_matrix",
         output: "vec4<f32>",
@@ -47,10 +111,16 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) la
     };
     let groups = (rows * length).div_ceil(4 * 256);
     let across = groups.min(1 << 15);
-    let params = [n, rows, length, from, cols, b.is_some() as usize, across].map(|v| v as u32);
+    let params = [&params[..], &[across as u32]].concat();
     let groups = [across as u32, groups.div_ceil(across) as u32, 1];
-    let inputs = [&x.detach(), &b.unwrap_or(x).detach()];
-    Tensor::dispatch(&shader, &inputs, &params, groups, &[rows, length], DType::F32)
+    Tensor::dispatch(
+        &shader,
+        &inputs,
+        &params,
+        groups,
+        &[rows, length],
+        DType::F32,
+    )
 }
 
 /// `l` of one symmetric positive definite matrix, reading only its lower triangle.
@@ -70,7 +140,11 @@ pub(super) fn cholesky(x: &Tensor) -> Option<Tensor> {
     if !l.diagonal().to_vec().iter().all(good) {
         return None;
     }
-    let l = if n == whole { l } else { l.narrow(0, 0, n).narrow(1, 0, n) };
+    let l = if n == whole {
+        l
+    } else {
+        l.narrow(0, 0, n).narrow(1, 0, n)
+    };
     Some(l.reshape(x.shape()))
 }
 
@@ -110,7 +184,13 @@ pub(super) fn lu(x: &Tensor, b: Option<&Tensor>, invert: bool) -> Option<Lu> {
     }
     let chosen: Vec<u32> = read[1].to_vec_i32().iter().map(|&r| r as u32).collect();
     let rows = rows_of(&chosen);
-    Some(Lu { n, packed, rows, pivots, right })
+    Some(Lu {
+        n,
+        packed,
+        rows,
+        pivots,
+        right,
+    })
 }
 
 impl Lu {
@@ -134,7 +214,10 @@ impl Lu {
             Right::Columns(cols) => self.packed.narrow(1, first, cols),
             Right::Identity => {
                 let mut place = vec![0; self.n];
-                self.rows.iter().enumerate().for_each(|(i, &r)| place[r] = i as u32);
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .for_each(|(i, &r)| place[r] = i as u32);
                 self.packed.narrow(1, first, self.n).index_select(1, &place)
             }
         }

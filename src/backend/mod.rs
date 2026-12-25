@@ -22,6 +22,8 @@ pub mod curve;
 #[cfg(any(feature = "native", feature = "npu"))]
 pub(crate) mod dynlib;
 pub(crate) mod elements;
+#[cfg(any(feature = "gpu", feature = "native"))]
+pub(crate) mod factor;
 pub(crate) mod fft;
 pub(crate) mod movement;
 #[cfg(feature = "std")]
