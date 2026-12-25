@@ -120,7 +120,7 @@ impl<T: Real> Mat<T> {
     fn column<'a>(self, j: usize, from: usize) -> &'a mut [T] {
         self.t().row(j, from)
     }
-    fn swap_rows(self, i: usize, j: usize) {
+    pub fn swap_rows(self, i: usize, j: usize) {
         if i != j {
             self.row(i, 0).swap_with_slice(self.row(j, 0));
         }

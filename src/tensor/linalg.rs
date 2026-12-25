@@ -203,6 +203,62 @@ fn solve_factored(lu: &Tensor, rows: &[usize], b: &Tensor, transposed: bool) -> 
     lu.solve_triangle(&lu.solve_triangle(&pb, l), u)
 }
 
+/// The product of some pivots and a sign.
+fn multiplied<T: Real>(pivots: impl Iterator<Item = f64>, sign: f64) -> T {
+    // Mantissa and exponent apart: partial products may leave the range of `f64`.
+    let (mut mantissa, mut exponent) = (sign, 0i64);
+    for v in pivots {
+        let (m, e) = libm::frexp(mantissa * v);
+        (mantissa, exponent) = (m, exponent + e as i64);
+    }
+    T::from_wide(libm::scalbn(mantissa, exponent.clamp(-5000, 5000) as i32))
+}
+
+/// The determinants where no gradient needs the factors: a thread ends each matrix while it is in
+/// its cache.
+fn det_only<T: Real>(x: &Tensor) -> Tensor {
+    let (_, n, _) = x.matrices("det");
+    let mut a = T::read(x);
+    let d = each(&mut a, n * n, |a| {
+        let mut pivots = vec![0; n];
+        dense::lu(Mat::new(a, n, n), &mut pivots);
+        let swaps = pivots.iter().enumerate().filter(|(i, p)| i != *p).count();
+        let sign = if swaps % 2 == 0 { 1.0 } else { -1.0 };
+        multiplied((0..n).map(|k| a[k * (n + 1)].wide()), sign)
+    });
+    T::tensor(d, x.batch())
+}
+
+/// `x` with `a x = b` in the same way. The error is the first matrix with a pivot of 0.
+fn solve_only<T: Real>(a: &Tensor, b: &Tensor) -> std::result::Result<Tensor, usize> {
+    let (_, n, cols) = b.matrices("right side");
+    let (mut lu, mut x) = (T::read(a), T::read(b));
+    each_with((&mut lu, n * n), (&mut x, n * cols), |a, x| {
+        let (a, x) = (Mat::new(a, n, n), Mat::new(x, n, cols));
+        let mut pivots = vec![0; n];
+        dense::lu(a, &mut pivots);
+        if (0..n).any(|k| a.at(k, k) == T::ZERO) {
+            return;
+        }
+        for (i, &p) in pivots.iter().enumerate() {
+            x.swap_rows(i, p);
+        }
+        for (upper, unit) in [(false, true), (true, false)] {
+            let how = Triangle {
+                upper,
+                unit,
+                ..Default::default()
+            };
+            dense::solve_triangle(a, x, how);
+        }
+    });
+    let zero = |a: &[T]| (0..n).any(|k| a[k * (n + 1)] == T::ZERO);
+    match lu.chunks(n * n).position(zero) {
+        Some(i) => Err(i),
+        None => Ok(T::tensor(x, b.shape())),
+    }
+}
+
 /// The determinant of every matrix, and whether it has an inverse to speak of.
 fn determinants<T: Real>(lu: &Tensor, rows: &[usize]) -> (Vec<T>, Vec<bool>) {
     let (count, n, _) = lu.matrices("det");
@@ -226,13 +282,7 @@ fn determinants<T: Real>(lu: &Tensor, rows: &[usize]) -> (Vec<T>, Vec<bool>) {
                 sign = -sign;
             }
         }
-        // Mantissa and exponent apart: partial products may leave the range of `f64`.
-        let (mut mantissa, mut exponent) = (sign, 0i64);
-        for v in pivots() {
-            let (m, e) = libm::frexp(mantissa * v);
-            (mantissa, exponent) = (m, exponent + e as i64);
-        }
-        T::from_wide(libm::scalbn(mantissa, exponent.clamp(-5000, 5000) as i32))
+        multiplied(pivots(), sign)
     };
     ((0..count).map(one).collect(), regular)
 }
@@ -609,20 +659,24 @@ impl Tensor {
         let k = m.min(n);
         let (both, rows) = packed_lu(&x);
 
+        // Where the 1 of every row of `p` is: `rows` holds m entries for each matrix.
+        let mut inverse = vec![0i32; rows.len()];
+        for (at, &row) in rows.iter().enumerate() {
+            inverse[at / m * m + row] = (at % m) as i32;
+        }
         let p = if both.device() != &Device::cpu() {
-            // Upload only the inverse permutation, not a dense m by m matrix.
-            // One permutation per matrix: `rows` holds m entries for each.
-            let mut inverse = vec![0i32; rows.len()];
-            for (at, &row) in rows.iter().enumerate() {
-                inverse[at / m * m + row] = (at % m) as i32;
-            }
+            // Upload only that, not a dense m by m matrix.
             Tensor::from_i32(inverse, &[x.batch(), &[m]].concat(), self.device()).one_hot(m)
         } else {
-            let mut p = vec![0.0f32; rows.len() * m];
-            for (at, &row) in rows.iter().enumerate() {
-                p[at / m * m * m + row * m + at % m] = 1.0;
+            let mut p = Tensor::spare_f32(rows.len() * m);
+            if m > 0 {
+                let lines = p.par_chunks_mut(m).with_min_len(few(m));
+                lines.enumerate().for_each(|(i, line)| {
+                    line.fill(0.0);
+                    line[inverse[i] as usize] = 1.0;
+                });
             }
-            Tensor::from_vec(p, &[x.batch(), &[m, m]].concat(), self.device())
+            Tensor::host_f32(p, &[x.batch(), &[m, m]].concat()).to_device(self.device())
         };
 
         let packed = x.on_cpu(both, move |lu, g| {
@@ -829,23 +883,23 @@ impl Tensor {
         if let (false, Some(x)) = (tracked, &direct) {
             return Ok(x.to_dtype(dtype));
         }
-        let (lu, rows, x) = match (direct, vendor_lu(&a, Some(&b))) {
-            (Some(x), _) => {
-                let (lu, rows) = packed_lu(&a);
-                (lu, rows, x)
+        let error = |i| Error::Numeric(format!("solve: matrix {i} of {batch:?} is singular"));
+        let (lu, rows, x) = if let Some(x) = direct {
+            let (lu, rows) = packed_lu(&a);
+            (lu, rows, x)
+        } else if let Some((lu, rows, Some(x))) = vendor_lu(&a, Some(&b)) {
+            (lu, rows, x)
+        } else if !tracked && !b.is_empty() {
+            let x = by_type!(a, solve_only(&a, &b)).map_err(error)?;
+            return Ok(x.to_device(self.device()).to_dtype(dtype));
+        } else {
+            let (lu, rows) = by_type!(a, factor_lu(&a));
+            if let Some(i) = singular(&lu) {
+                return Err(error(i));
             }
-            (_, Some((lu, rows, Some(x)))) => (lu, rows, x),
-            _ => {
-                let (lu, rows) = by_type!(a, factor_lu(&a));
-                if let Some(i) = singular(&lu) {
-                    return Err(Error::Numeric(format!(
-                        "solve: matrix {i} of {batch:?} is singular"
-                    )));
-                }
-                let b = b.detach().to_device(&Device::cpu());
-                let x = solve_factored(&lu, &rows, &b, false).to_device(self.device());
-                (lu, rows, x)
-            }
+            let b = b.detach().to_device(&Device::cpu());
+            let x = solve_factored(&lu, &rows, &b, false).to_device(self.device());
+            (lu, rows, x)
         };
         let x = a.recorded(&x, &[&a, &b], move |inputs, x, g| {
             let lu = lu.to_device(&Device::cpu());
@@ -900,6 +954,12 @@ impl Tensor {
             && let Some((d, _)) = small::det(&x)
         {
             let d = Tensor::from_vec(d, x.batch(), self.device());
+            return d.to_dtype(self.float_result());
+        }
+        // One large matrix on CUDA has its own LU. Everything else ends on the host.
+        let vendor = x.device().id().starts_with("cuda") && x.dtype() == DType::F32;
+        if !x.0.requires_grad && !x.is_empty() && !vendor {
+            let d = by_type!(x, det_only(&x)).to_device(self.device());
             return d.to_dtype(self.float_result());
         }
         let (lu, rows) = packed_lu(&x);
