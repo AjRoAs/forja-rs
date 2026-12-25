@@ -396,6 +396,10 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `arg_extreme` (`argmax_axis`, `argmin_axis`) | máximo, comparaciones y otro máximo sobre las posiciones | ✅ | ✅ | ✅ |
 | `group` y `reduce_groups`, `last_writer` | leer los índices en la CPU para combinar o escribir filas | | ✅ | ✅ |
 
+- **`matmul_packed` en CUDA, HIP y OpenCL** (`src/backend/native/packed.c`): cada peso se lee y se abre una vez para hasta 16 filas de activaciones. Hay un programa por formato y número de filas (1, 4, 8 o 16), y solo se carga al usarlo.
+  - **Lo que decide la velocidad** es cuántas líneas de caché toca cada lectura. Los hilos que corren juntos se reparten el mismo tramo de 32 pesos en vez de leer un tramo cada uno.
+  - **Con una sola fila en GPU integradas** se usa el recorrido contrario, un tramo por hilo: en la Radeon 880M genera de un 11 a un 14 % más rápido.
+  - **Cuándo se abren los pesos a `f32`:** desde 129 filas de activaciones en CUDA (49 en `f16` y `bf16`) y desde 33 en OpenCL y en GPU integradas. Son límites de compromiso: en CUDA, `Q8_0` aún gana con 192 filas y `Q4_K` ya pierde hacia 128.
 - **`write`** es la única operación que cambia un buffer. Solo lo hace si nadie más lo tiene: si no, devuelve `false` y `KvCache` crea otro. Así los tensores siguen siendo inmutables para quien los usa.
 - **`attention_rows` y `write_rows`** son para generar varias secuencias a la vez (`nn::KvPool`). Las cachés de todas comparten dos tensores por capa y cada una ocupa un tramo de filas, que crece a la mitad más cuando se llena. Un paso son los mismos lanzamientos con 16 secuencias que con una. La ventana deslizante va dentro; el tope de puntuaciones y WebGL usan la composición.
 - **`attention`** tiene dos caminos en GPU. Con pocas consultas (menos de 8 por cabeza en CUDA, HIP y OpenCL; menos de 32 en WGSL), un grupo de trabajo por consulta. Con más, dos productos de matrices que leen la caché donde está y un softmax entre ellos.
@@ -616,6 +620,7 @@ w.save("modelo.gguf")?;
 | Archivo | Se regenera con |
 |---|---|
 | `assets/cuda/kernels.ptx` | `FORJA_NVRTC_LIB=/ruta/libnvrtc.so.12 cargo test build_ptx -- --ignored` |
+| `assets/cuda/packed.ptx` | `cargo test --lib build_packed_ptx -- --ignored`, con NVRTC 12, tras cambiar `packed.c`, `grids.c` o los tipos de `kernels.c` |
 | `assets/npu/*` | `python scripts/build_npu_kernels.py`, con mlir-aie 1.5.0 y Peano |
 | `tests/data/blocks.safetensors` | `python scripts/gen_block_fixtures.py MICROXCALING GPTQ AWQ`; los paquetes y modelos están al principio del script |
 | `assets/cuda/half.ptx` | `cargo test --lib build_half_ptx -- --ignored`, con NVRTC 12 |
