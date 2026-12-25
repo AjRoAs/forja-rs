@@ -76,7 +76,9 @@ impl Tensor {
         if self.is_empty() || rhs.is_empty() {
             return None;
         }
-        let types = self.half_types(rhs)?;
+        // An NPU does only the large ones, so it is asked with each.
+        let same = self.dtype() == rhs.dtype() && matches!(self.dtype(), DType::F16 | DType::BF16);
+        let types = self.half_types(rhs).or_else(|| same.then_some([self.dtype(); 2]))?;
         if rhs.dtype().is_quantized() && self.rank() == 2 && !ta && tb {
             // With few rows, reading the weights as they are stored costs less than opening them.
             if let Some(y) = self.to_dtype(DType::F32).mm_packed(rhs) {

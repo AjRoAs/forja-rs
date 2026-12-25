@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const BLOCK: usize = 512;
 const IN_BYTES: usize = BLOCK * BLOCK * 2;
@@ -251,6 +251,8 @@ struct Heap(*mut libc::c_void);
 
 // SAFETY: only an address, unmapped once.
 unsafe impl Send for Heap {}
+// SAFETY: as above.
+unsafe impl Sync for Heap {}
 
 impl Drop for Heap {
     fn drop(&mut self) {
@@ -496,7 +498,7 @@ impl Xdna {
         Ok(Xdna(Mutex::new(Array::open(node)?)))
     }
 
-    fn run(&self, a: &[f32], b: &[impl Element], d: MatMul, out: &mut [f32]) -> io::Result<()> {
+    fn run<T: Target>(&self, a: &[impl Element], b: &[impl Element], d: MatMul, out: &mut [T]) -> io::Result<()> {
         let MatMul {
             m, k, n, ta, tb, ..
         } = d;
@@ -508,89 +510,154 @@ impl Xdna {
         };
         let (ms, ks, ns) = (m.div_ceil(BLOCK), k.div_ceil(BLOCK), n.div_ceil(BLOCK));
         let size = |i: usize, total: usize| (total - i * BLOCK).min(BLOCK);
+        // Results that are added up at once.
+        let group = ks.min(T::GROUP);
 
         let mut array = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut blocks = array.take_inputs(ks * (ms + ns))?;
-        blocks.par_iter_mut().enumerate().for_each(|(i, buf)| {
-            let (row, l) = (i / ks, i % ks);
-            if row < ms {
-                pack(buf, &a[start(row, l, a_step, ta)..], size(row, m), size(l, k), a_step, ta);
-            } else {
-                let j = row - ms;
-                pack(buf, &b[start(l, j, b_step, tb)..], size(l, k), size(j, n), b_step, tb);
-            }
-        });
-
-        // Rows of a result handled by one task.
-        const ROWS: usize = 32;
-        while array.outputs.len() < IN_FLIGHT {
+        while array.outputs.len() < IN_FLIGHT + group {
             let c = Shared::new(&array.file, abi::BO_SHARED, OUT_BYTES)?;
             let command = Shared::new(&array.file, abi::BO_CMD, COMMAND_BYTES)?;
             array.outputs.push((c, command));
         }
         let mut idle = std::mem::take(&mut array.outputs);
-        let mut running: VecDeque<(u64, usize, usize, usize, Shared, Shared)> = VecDeque::new();
-        let mut jobs = (0..ms)
-            .flat_map(|i| (0..ns).flat_map(move |j| (0..ks).map(move |l| (i, j, l))))
-            .peekable();
-        let result = loop {
-            if let (Some(&(i, j, l)), true) = (jobs.peek(), !idle.is_empty()) {
-                jobs.next();
-                let (mut c, mut command) = idle.pop().unwrap();
-                // Needed although the host never writes here: without it the first line of the block
-                // sometimes keeps old values when products run back to back.
-                let lines: &[f32] = c.as_mut();
-                lines
-                    .par_chunks(ROWS * BLOCK)
-                    .for_each(|part| flush(part.as_ptr().cast(), size_of_val(part)));
-                match array.submit(
-                    &blocks[i * ks + l],
-                    &blocks[(ms + j) * ks + l],
-                    &c,
-                    &mut command,
-                ) {
-                    Ok(seq) => running.push_back((seq, i, j, l, c, command)),
-                    Err(e) => break Err(e),
+        let mut empty = array.take_inputs(ks * (ms + ns))?.into_iter();
+        // Blocks of the first matrix by row and then of the second by column, once they are packed.
+        let blocks: Vec<OnceLock<Shared>> = (0..empty.len()).map(|_| OnceLock::new()).collect();
+        let array = &mut *array;
+        let result = rayon::scope(|scope| {
+            // In the order in which the products need them, while the NPU does the first ones.
+            let firsts = (0..ns).flat_map(|j| (0..ks).map(move |l| (ms + j, l)));
+            let mut order: Vec<(usize, usize)> = (0..ks).map(|l| (0, l)).chain(firsts).collect();
+            order.extend((1..ms).flat_map(|i| (0..ks).map(move |l| (i, l))));
+            for (row, l) in order {
+                let (mut buf, to) = (empty.next().expect("a buffer for each block"), &blocks[row * ks + l]);
+                scope.spawn(move |_| {
+                    if row < ms {
+                        pack(&mut buf, &a[start(row, l, a_step, ta)..], size(row, m), size(l, k), a_step, ta);
+                    } else {
+                        let j = row - ms;
+                        pack(&mut buf, &b[start(l, j, b_step, tb)..], size(l, k), size(j, n), b_step, tb);
+                    }
+                    let _ = to.set(buf);
+                });
+            }
+            let packed = |at: usize| loop {
+                match blocks[at].get() {
+                    Some(b) => break b,
+                    // Packs one meanwhile, if there is any left.
+                    None => drop(rayon::yield_now()),
                 }
-                continue;
-            }
-            let Some((seq, i, j, l, mut c, mut command)) = running.pop_front() else {
-                break Ok(());
             };
-            if let Err(e) = array.wait(seq, &mut command) {
-                running.push_front((seq, i, j, l, c, command));
-                break Err(e);
-            }
-            let cols = size(j, n);
-            // Each task drops the stale cache lines of its own rows, then adds them up.
-            let block: &[f32] = c.as_mut();
-            let lines = out[i * BLOCK * n..]
-                .par_chunks_mut(ROWS * n)
-                .zip(block.par_chunks(ROWS * BLOCK));
-            lines
-                .take(size(i, m).div_ceil(ROWS))
-                .for_each(|(lines, src)| {
-                    flush(src.as_ptr().cast(), size_of_val(src));
-                    for (line, src) in lines.chunks_mut(n).zip(src.chunks(BLOCK)) {
-                        let line = &mut line[j * BLOCK..][..cols];
-                        if l == 0 {
-                            line.copy_from_slice(&src[..cols]);
+
+            let mut running: VecDeque<(u64, Shared, Shared)> = VecDeque::new();
+            let mut done: Vec<(Shared, Shared)> = Vec::new();
+            let job = |t: usize| (t / ks / ns, t / ks % ns, t % ks);
+            let (jobs, mut asked, mut ended) = (ms * ns * ks, 0, 0);
+            let failed = loop {
+                if asked < jobs && running.len() < IN_FLIGHT && !idle.is_empty() {
+                    let (i, j, l) = job(asked);
+                    let (x, y) = (packed(i * ks + l), packed((ms + j) * ks + l));
+                    let (mut c, mut command) = idle.pop().expect("there is one");
+                    // Needed although the host never writes here: without it the first line of the block
+                    // sometimes keeps old values when products run back to back.
+                    let lines: &[f32] = c.as_mut();
+                    lines
+                        .par_chunks(ROWS * BLOCK)
+                        .for_each(|part| flush(part.as_ptr().cast(), size_of_val(part)));
+                    match array.submit(x, y, &c, &mut command) {
+                        Ok(seq) => running.push_back((seq, c, command)),
+                        Err(e) => break Some(e),
+                    }
+                    asked += 1;
+                    continue;
+                }
+                let Some((seq, c, mut command)) = running.pop_front() else {
+                    break None;
+                };
+                if let Err(e) = array.wait(seq, &mut command) {
+                    running.push_front((seq, c, command));
+                    break Some(e);
+                }
+                done.push((c, command));
+                let (i, j, l) = job(ended);
+                ended += 1;
+                if done.len() < group && l + 1 < ks {
+                    continue;
+                }
+                let first = l + 1 == done.len();
+                let sources: Vec<&[f32]> = done.iter_mut().map(|(c, _)| &*c.as_mut::<f32>()).collect();
+                let lines = out[i * BLOCK * n..].par_chunks_mut(ROWS * n);
+                lines.take(size(i, m).div_ceil(ROWS)).enumerate().for_each(|(t, lines)| {
+                    let mut sum = [0.0f32; BLOCK];
+                    // Each task drops the stale cache lines of its own rows, then adds them up.
+                    for src in &sources {
+                        flush(src[t * ROWS * BLOCK..].as_ptr().cast(), ROWS * BLOCK * size_of::<f32>());
+                    }
+                    for (r, line) in lines.chunks_mut(n).enumerate() {
+                        let line = &mut line[j * BLOCK..][..size(j, n)];
+                        let row = |src: &'_ [f32]| -> *const f32 { src[(t * ROWS + r) * BLOCK..][..BLOCK].as_ptr() };
+                        // SAFETY: the slice above has a whole line.
+                        let row = |s: usize| unsafe { std::slice::from_raw_parts(row(sources[s]), line.len()) };
+                        let sum = &mut sum[..line.len()];
+                        let from = if first {
+                            sum.copy_from_slice(row(0));
+                            1
                         } else {
-                            add_line(&src[..cols], line);
-                        }
+                            T::read(line, sum);
+                            0
+                        };
+                        (from..sources.len()).for_each(|s| add_line(row(s), sum));
+                        T::write(sum, line);
                     }
                 });
-            idle.push((c, command));
-        };
-        if result.is_err() {
-            // The NPU may still write to these buffers, so they must never be freed.
-            std::mem::forget((running, blocks));
-            return result;
+                idle.append(&mut done);
+            };
+            // The NPU may still write to the buffers of a failure, so they must never be freed.
+            failed.map(|e| {
+                std::mem::forget((running, done));
+                e
+            })
+        });
+        let used = blocks.into_iter().filter_map(OnceLock::into_inner);
+        if let Some(e) = result {
+            used.for_each(std::mem::forget);
+            return Err(e);
         }
         array.outputs = idle;
-        blocks.truncate(POOL_BUFFERS.saturating_sub(array.inputs.len()));
-        array.inputs.append(&mut blocks);
+        array.inputs.extend(used);
+        array.inputs.truncate(POOL_BUFFERS);
         Ok(())
+    }
+}
+
+/// Rows of a result handled by one task.
+const ROWS: usize = 32;
+
+/// What the sums are stored as.
+trait Target: Copy + Send + Sync {
+    /// Blocks added up before they are stored.
+    const GROUP: usize;
+    /// What is stored, to go on adding.
+    fn read(from: &[Self], sum: &mut [f32]);
+    fn write(sum: &[f32], to: &mut [Self]);
+}
+impl Target for f32 {
+    const GROUP: usize = 8;
+    fn read(from: &[f32], sum: &mut [f32]) {
+        sum.copy_from_slice(from);
+    }
+    fn write(sum: &[f32], to: &mut [f32]) {
+        to.copy_from_slice(sum);
+    }
+}
+impl Target for half::bf16 {
+    /// All of them: a sum is rounded only once.
+    const GROUP: usize = usize::MAX;
+    fn read(_: &[half::bf16], _: &mut [f32]) {
+        unreachable!("every sum is whole")
+    }
+    fn write(sum: &[f32], to: &mut [half::bf16]) {
+        round_line(sum, bytemuck::cast_slice_mut(to));
     }
 }
 
@@ -615,6 +682,17 @@ impl MatMulEngine for Xdna {
         out: &mut [f32],
     ) -> Option<crate::Result<()>> {
         Some(self.run(a, b, d, out).map_err(crate::Error::Io))
+    }
+    fn product_all_bf16(
+        &self,
+        a: &[half::bf16],
+        b: &[half::bf16],
+        d: MatMul,
+        out: &mut [half::bf16],
+    ) -> Option<crate::Result<()>> {
+        /// The blocks of a sum wait for the last one.
+        const LONGEST: usize = 32;
+        (d.k <= LONGEST * BLOCK).then(|| self.run(a, b, d, out).map_err(crate::Error::Io))
     }
 }
 

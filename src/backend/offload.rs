@@ -26,6 +26,10 @@ pub trait MatMulEngine: Send + Sync {
     ) -> Option<Result<()>> {
         None
     }
+    /// The same with both matrices and the result in bf16, whose sums are rounded once.
+    fn product_all_bf16(&self, _a: &[bf16], _b: &[bf16], _d: MatMul, _out: &mut [bf16]) -> Option<Result<()>> {
+        None
+    }
     /// The engine compiling whole graphs, for runtimes that take them.
     fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
         None
@@ -88,6 +92,21 @@ impl<E: MatMulEngine> Backend for Offload<E> {
         let mut out = scratch(m * n);
         self.0
             .product_bf16(a, &w[..n * k], d, &mut out)?
+            .unwrap_or_else(|e| crate::failure::fail(crate::Error::Device(format!("{} failed on {d:?}: {e}", self.0.name()))));
+        Some(buf(out))
+    }
+    fn matmul_half(&self, a: &Buf, b: &Buf, types: [DType; 2], d: MatMul) -> Option<Buf> {
+        if types != [DType::BF16; 2] || d.batch != 1 || !self.0.accepts(&d) {
+            return None;
+        }
+        let _span = crate::profile::host("matmul_half");
+        fn bf16s(b: &Buf, len: usize) -> &[bf16] {
+            &bytemuck::cast_slice(data(b))[..len]
+        }
+        let mut out = scratch(DType::BF16.words(d.m * d.n));
+        let to = &mut bytemuck::cast_slice_mut(&mut out)[..d.m * d.n];
+        self.0
+            .product_all_bf16(bf16s(a, d.m * d.k), bf16s(b, d.k * d.n), d, to)?
             .unwrap_or_else(|e| crate::failure::fail(crate::Error::Device(format!("{} failed on {d:?}: {e}", self.0.name()))));
         Some(buf(out))
     }
