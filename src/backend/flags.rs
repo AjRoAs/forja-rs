@@ -204,12 +204,11 @@ fn all() -> &'static [Kernel] {
             }),
         };
         let mut all: Vec<Kernel> = Test::ALL.map(kernel).into();
-        let each: [fn(u32, u32) -> u32; 3] = [|a, b| a & b, |a, b| a | b, |a, b| a ^ b];
-        for (k, f) in each.into_iter().enumerate() {
-            let cpu = move |x: &[&[u32]], _: &[u32], out: &mut [u32]| host::words(x[0], Some(x[1]), 0, out, f);
+        for k in 0..BITS.len() {
+            let cpu = move |x: &[&[u32]], _: &[u32], out: &mut [u32]| host::words(k, x[0], x[1], out);
             all.push(words(BIT_NAMES[k], 2, &format!("{} b[w]", BITS[k]), Arc::new(cpu)));
         }
-        let not = |x: &[&[u32]], p: &[u32], out: &mut [u32]| host::words(x[0], None, p[0], out, |a, b| a ^ b);
+        let not = |x: &[&[u32]], p: &[u32], out: &mut [u32]| host::flip(x[0], p[0], out);
         all.push(words(BYTES_NOT, 1, "^ param(0u)", Arc::new(not)));
         all.push(Kernel {
             name: TO_FLOATS.into(),
@@ -345,18 +344,32 @@ mod host {
     }
     widest_fma!(blocks_best, blocks, (t: Test, a: &[u32], b: &[u32], s: [usize; 2], tolerance: [f32; 2], out: &mut [u8]));
 
+    /// The operator number `k` of [`BITS`](super::BITS). A loop for each: a table of functions would be
+    /// called for every word, ten times slower.
     #[inline(always)]
-    pub(super) fn words(a: &[u32], b: Option<&[u32]>, c: u32, out: &mut [u32], f: impl Fn(u32, u32) -> u32 + Sync) {
-        for_blocks(out, 1, |first, o| {
-            let a = &a[first..first + o.len()];
-            match b {
-                Some(b) => {
-                    let b = &b[first..first + o.len()];
-                    o.iter_mut().zip(a).zip(b).for_each(|((o, &a), &b)| *o = f(a, b));
-                }
-                None => o.iter_mut().zip(a).for_each(|(o, &a)| *o = f(a, c)),
-            }
+    fn bits_of<const FMA: bool>(k: usize, a: &[u32], b: &[u32], out: &mut [u32]) {
+        let all = out.iter_mut().zip(a).zip(b);
+        match k {
+            0 => all.for_each(|((o, a), b)| *o = a & b),
+            1 => all.for_each(|((o, a), b)| *o = a | b),
+            _ => all.for_each(|((o, a), b)| *o = a ^ b),
+        }
+    }
+    widest_fma!(bits_best, bits_of, (k: usize, a: &[u32], b: &[u32], out: &mut [u32]));
+    #[inline(always)]
+    fn flip_of<const FMA: bool>(a: &[u32], c: u32, out: &mut [u32]) {
+        out.iter_mut().zip(a).for_each(|(o, a)| *o = a ^ c);
+    }
+    widest_fma!(flip_best, flip_of, (a: &[u32], c: u32, out: &mut [u32]));
+
+    pub(super) fn words(k: usize, a: &[u32], b: &[u32], out: &mut [u32]) {
+        for_blocks(out, 1, |at, o| {
+            let end = at + o.len();
+            bits_best(k, &a[at..end], &b[at..end], o)
         });
+    }
+    pub(super) fn flip(a: &[u32], c: u32, out: &mut [u32]) {
+        for_blocks(out, 1, |at, o| flip_best(&a[at..at + o.len()], c, o));
     }
 
     pub(super) fn to_floats(a: &[u32], out: &mut [u32]) {

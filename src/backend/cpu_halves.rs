@@ -47,12 +47,38 @@ fn two_row<const F: bool>(op: Binary, x: &[f32], y: &[f32], out: &mut [f32]) {
 }
 widest_fma!(two_best, two_row, (op: Binary, x: &[f32], y: &[f32], out: &mut [f32]));
 
-fn widen(ty: DType, x: &[u16], out: &mut [f32]) {
-    if ty == DType::F16 {
-        bytemuck::cast_slice::<u16, f16>(x).convert_to_f32_slice(out)
-    } else {
-        brain_wide_best(x, out)
+/// `f16` in `f32`. `half` does 8 at a time and asks each time what the CPU has.
+pub(super) fn open_f16(x: &[f16], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx512f")]
+        fn wide(x: &[[f16; 16]], out: &mut [[f32; 16]]) {
+            use std::arch::x86_64::*;
+            for (o, x) in out.iter_mut().zip(x) {
+                // SAFETY: both have 16 elements, and neither needs an alignment.
+                unsafe { _mm512_storeu_ps(o.as_mut_ptr(), _mm512_cvtph_ps(_mm256_loadu_si256(x.as_ptr().cast()))) };
+            }
+        }
+        if is_x86_feature_detected!("avx512f") {
+            assert_eq!(x.len(), out.len());
+            let ((x, rest), (out, last)) = (x.as_chunks(), out.as_chunks_mut());
+            // SAFETY: the CPU has the instruction set.
+            unsafe { wide(x, out) };
+            return rest.convert_to_f32_slice(last);
+        }
     }
+    x.convert_to_f32_slice(out)
+}
+pub(super) fn open_bf16(x: &[bf16], out: &mut [f32]) {
+    brain_wide_best(bytemuck::cast_slice(x), out)
+}
+
+pub(super) fn round_bf16(x: &[f32], out: &mut [bf16]) {
+    brain_round_best(x, bytemuck::cast_slice_mut(out))
+}
+
+fn widen(ty: DType, x: &[u16], out: &mut [f32]) {
+    if ty == DType::F16 { open_f16(bytemuck::cast_slice(x), out) } else { brain_wide_best(x, out) }
 }
 
 pub(super) fn halves(f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Buf {

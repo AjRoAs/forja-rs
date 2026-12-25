@@ -4,7 +4,7 @@
 use super::*;
 use crate::backend::aggregate::{Aggregate, Statistic};
 use crate::backend::simd::widest_fma;
-use half::{bf16, f16, slice::HalfFloatSliceExt};
+use half::{bf16, f16};
 
 /// Elements of a line at a time. Some statistics read a block twice.
 const BLOCK: usize = 2048;
@@ -148,7 +148,17 @@ fn fused<const FMA: bool>(a: f32, b: f32, c: f32) -> f32 {
 
 #[inline(always)]
 fn has_nan(x: &[f32]) -> bool {
-    lanes!(x, 0u32, |l, v| l | v.is_nan() as u32, |a, b| a | b) != 0
+    // The largest exponent and digits: comparing floats was compiled into pieces of 8, five times slower.
+    let most = lanes!(
+        x,
+        0u32,
+        |l, v| {
+            let size = v.to_bits() & 0x7fff_ffff;
+            if size > l { size } else { l }
+        },
+        |a, b| if b > a { b } else { a }
+    );
+    most > f32::INFINITY.to_bits()
 }
 
 /// The state of the block `x`, whose first element is number `at` of its line.
@@ -324,13 +334,13 @@ impl Source for f32 {
 }
 impl Source for f16 {
     fn open<'a>(x: &'a [f16], room: &'a mut [f32]) -> &'a [f32] {
-        x.convert_to_f32_slice(&mut room[..x.len()]);
+        halves::open_f16(x, &mut room[..x.len()]);
         &room[..x.len()]
     }
 }
 impl Source for bf16 {
     fn open<'a>(x: &'a [bf16], room: &'a mut [f32]) -> &'a [f32] {
-        x.convert_to_f32_slice(&mut room[..x.len()]);
+        halves::open_bf16(x, &mut room[..x.len()]);
         &room[..x.len()]
     }
 }

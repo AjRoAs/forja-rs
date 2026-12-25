@@ -4,7 +4,7 @@
 use super::*;
 use crate::backend::simd::widest_fma;
 use crate::backend::{NormKind, RowNorm};
-use half::{bf16, f16, slice::HalfFloatSliceExt};
+use half::{bf16, f16};
 
 /// Sum of `$f` over a slice in 4 registers.
 macro_rules! total {
@@ -153,14 +153,14 @@ pub(super) fn norm_rows(a: &Buf, s: &RowNorm) -> Option<Buf> {
         DType::F16 => Some(narrow::<f16>(
             &view(a)[..len],
             s,
-            |x, y| x.convert_to_f32_slice(y),
-            |x, y| y.convert_from_f32_slice(x),
+            halves::open_f16,
+            curve::to_half,
         )),
         DType::BF16 => Some(narrow::<bf16>(
             &view(a)[..len],
             s,
-            |x, y| x.convert_to_f32_slice(y),
-            |x, y| y.convert_from_f32_slice(x),
+            halves::open_bf16,
+            halves::round_bf16,
         )),
         _ => None,
     }
