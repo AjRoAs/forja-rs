@@ -692,11 +692,11 @@ impl Gpu {
         let start = std::time::Instant::now();
         while start.elapsed() < SPIN {
             match self.device.poll(wgpu::PollType::Poll) {
-                Ok(status) if status.is_queue_empty() => return Ok(()),
-                Ok(_) => std::hint::spin_loop(),
-                Err(_) => break,
+                Ok(status) if !status.is_queue_empty() => std::hint::spin_loop(),
+                _ => break,
             }
         }
+        // Also at the end of the work, because this is what tells that the device was lost.
         let done = self.device.poll(wgpu::PollType::wait_indefinitely());
         done.map(drop).map_err(|e| Error::Device(format!("{}: {e}", self.name)))
     }

@@ -510,7 +510,11 @@ fn wgsl_functions() -> String {
 /// Every class of a line waits for a random time, shorter on average the larger its weight, and the
 /// first one wins: `-ln(u) / weight`, compared by [`turn`]. Nothing has to be added up, so a line
 /// can be cut into parts of any size, whose winners compete again in the next pass, and the result does
-/// not depend on it.
+/// not depend on it: of two equal times, the lower class wins.
+///
+/// On a GPU part `k` of `m` takes the competitors `k`, `k + m`, `k + 2 m`..., so that the threads of a
+/// group read one cache line together. With a stretch for each, those in flight filled the cache of a
+/// Radeon 880M, and drawing from 4096 rows of 1024 took 10 times as long. On the CPU they are stretches.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Pick {
     pub classes: usize,
@@ -578,11 +582,11 @@ impl Pick {
 
 const PICK_C: &str = "KERNEL random_pick(GLOBAL int* o, GLOBAL const float* a, GLOBAL const int* b, Params p) {
     ITEM;
-    idx classes = PARAM(3), n = PARAM(5), line = i / PARAM(6), j = i % PARAM(6) * PARAM(7);
-    idx end = n - j < PARAM(7) ? n : j + PARAM(7), first = line * classes;
+    idx classes = PARAM(3), n = PARAM(5), line = i / PARAM(6), j = i % PARAM(6);
+    idx first = line * classes;
     GLOBAL const float* w = a + line / PARAM(4) * classes;
     int best = -2, least = 0;
-    for (; j < end; j++) {
+    for (; j < n; j += PARAM(6)) {
         int c = PARAM(8) ? (int)j : b[line * n + j];
         if (c == -2) continue;
         if ((idx)c >= classes) { best = -1; break; }
@@ -590,20 +594,18 @@ const PICK_C: &str = "KERNEL random_pick(GLOBAL int* o, GLOBAL const float* a, G
         if (x < 0x00800000u || x == 0x80000000u) continue;
         if (x >= 0x7f800000u) { best = -1; break; }
         int key = random_turn(random_wait(random_mix((first + (idx)c) * PARAM(1) + PARAM(0), PARAM(2))), x);
-        if (best < 0 || key < least) { best = c; least = key; }
+        if (best < 0 || key < least || (key == least && c < best)) { best = c; least = key; }
     }
     o[i] = best;
 }
 ";
 
-const PICK_WGSL: &str = "let classes = param(3u); let n = param(5u); let line = i / param(6u);
+const PICK_WGSL: &str = "let classes = param(3u); let n = param(5u); let parts = param(6u); let line = i / parts;
     let start = param(0u); let pace = param(1u); let twist = param(2u); let first = param(8u) == 1u;
-    var j = i % param(6u) * param(7u);
-    let end = select(j + param(7u), n, n - j < param(7u));
     let row = line / param(4u) * classes;
     var best = -2;
     var least = 0;
-    for (; j < end; j++) {
+    for (var j = i % parts; j < n; j += parts) {
         var c = i32(j);
         if (!first) { c = b[line * n + j]; }
         if (c == -2) { continue; }
@@ -612,7 +614,7 @@ const PICK_WGSL: &str = "let classes = param(3u); let n = param(5u); let line = 
         if (x < 0x00800000u || x == 0x80000000u) { continue; }
         if (x >= 0x7f800000u) { best = -1; break; }
         let key = random_turn(random_wait(random_mix((line * classes + u32(c)) * pace + start, twist)), x);
-        if (best < 0 || key < least) { best = c; least = key; }
+        if (best < 0 || key < least || (key == least && c < best)) { best = c; least = key; }
     }
     o[i] = best;";
 
@@ -724,7 +726,7 @@ pub(crate) fn fits(name: &str, inputs: &[usize], p: &[u32], out: usize) -> bool 
             && lines * classes < 1 << 32
             && lines * n < 1 << 32
             && classes < 1 << 31
-            && n + fan < 1 << 32
+            && n + fan < 1 << 31
             && u128::from(parts) == n.div_ceil(fan)
             && weights as u128 >= lines / draws * classes
             && if first == 1 {
