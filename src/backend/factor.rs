@@ -23,6 +23,7 @@ use std::fmt::Write;
 
 pub const BLOCK: usize = 64;
 /// Bytes of memory that a group shares in the largest kernel.
+#[cfg(feature = "gpu")]
 pub const MEMORY: u32 = 34 << 10;
 /// The most rows that a Cholesky takes, with a group for each tile.
 pub const MOST_TILED: usize = 300 * BLOCK;
@@ -247,6 +248,7 @@ pub fn rows_of(chosen: &[u32]) -> Vec<usize> {
 /// A kernel in C with the macros of [`C`], over four buffers and up to 16 parameters. `lane` is the
 /// item in its group and `team` the group.
 pub struct Source {
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     items: usize,
     /// Name, whether it holds vectors, and length, in the memory of the group.
     shared: Vec<(&'static str, bool, usize)>,
@@ -259,6 +261,7 @@ pub struct Source {
 
 /// What the C of these kernels needs besides the beginning of `kernels.c`. It is for OpenCL: with
 /// CUDA there is cuSOLVER.
+#[cfg(feature = "native")]
 const C: &str = "
 #define SHARED __local
 #define WAIT barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE)
@@ -280,6 +283,7 @@ const C: &str = "
 ";
 
 impl Source {
+    #[cfg(feature = "native")]
     pub fn c(&self, name: &str) -> String {
         let [a, b, c, d] = self.buffers;
         // Groups that run at the same time read what others have just written: not from a cache.
@@ -305,6 +309,7 @@ const idx lane = LOCAL_ID, team = GROUP_ID;
         )
     }
 
+    #[cfg(feature = "gpu")]
     pub fn wgsl(&self) -> String {
         let [a, b, c, d] = self.buffers;
         let (state, last) = if self.atomic {
@@ -525,8 +530,7 @@ idx at = row * stride + col / 4u;
         s,
         "for (idx c = 0u; c < 16u; c++) {{\nif (bi == c && bj == c) {{"
     );
-    for q in 0..4 {
-        let ax = AXES[q];
+    for (q, ax) in AXES.iter().enumerate() {
         put!(
             s,
             "float d{q} = m{q}.{ax}; bool ok{q} = d{q} > 0.0f && AS_BITS(d{q}) < 0x7f800000u;"
@@ -830,8 +834,8 @@ fn panel(per_item: usize, width: usize, items: usize, teams: bool) -> Source {
                 s,
                 "{{ float f = SELECT(0.0f, a{r}_{cv}.{cl} * over, e{r} == 0u);"
             );
-            for j in c % 4 + 1..4 {
-                put!(s, "a{r}_{cv}.{0} -= f * u{cv}.{0};", AXES[j]);
+            for axis in &AXES[c % 4 + 1..] {
+                put!(s, "a{r}_{cv}.{axis} -= f * u{cv}.{axis};");
             }
             put!(s, "a{r}_{cv}.{cl} = SELECT(a{r}_{cv}.{cl}, f, e{r} == 0u);");
             (cv + 1..v).for_each(|i| put!(s, "a{r}_{i} -= f * u{i};"));
