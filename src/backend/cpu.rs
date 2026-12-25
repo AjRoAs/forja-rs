@@ -17,6 +17,8 @@ mod aggregate;
 mod arg;
 #[path = "cpu_choice.rs"]
 mod choice;
+#[path = "cpu_cross.rs"]
+pub(crate) mod cross;
 #[path = "cpu_curve.rs"]
 pub(crate) mod curve;
 #[path = "cpu_fused.rs"]

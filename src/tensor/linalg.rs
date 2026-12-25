@@ -516,21 +516,14 @@ fn cross_kernel(a: &Tensor, b: &Tensor, axis: isize) -> Option<Tensor> {
         return None;
     }
     let inner: usize = a.shape()[a.axis(axis) + 1..].iter().product();
+    if a.device() == &Device::cpu() && b.device() == a.device() {
+        let y = crate::backend::cpu::cross::whole(a.buffer(), b.buffer(), inner, a.len());
+        return Some(Tensor::leaf(a.device(), y, a.shape().to_vec(), false));
+    }
     let kernel = custom::Kernel {
         name: "linalg_cross".into(),
         cpu: Some(Arc::new(|x: &[&[u32]], p: &[u32], o: &mut [u32]| {
-            let inner = p[0] as usize;
-            let f = |v: u32| f32::from_bits(v);
-            let (a, b) = (x[0], x[1]);
-            let chunks = o.par_chunks_mut(3 * inner).with_min_len(few(3 * inner));
-            chunks.enumerate().for_each(|(n, o)| {
-                let base = n * 3 * inner;
-                for (at, o) in o.iter_mut().enumerate() {
-                    let j = base + (at + inner) % (3 * inner);
-                    let k = base + (at + 2 * inner) % (3 * inner);
-                    *o = (f(a[j]) * f(b[k]) - f(a[k]) * f(b[j])).to_bits();
-                }
-            });
+            crate::backend::cpu::cross::cross(x[0], x[1], p[0] as usize, o)
         })),
         wgsl: Some(custom::Wgsl {
             output: "f32".into(),

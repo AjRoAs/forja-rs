@@ -521,12 +521,31 @@ fn small_batches_with_awkward_pivots() {
 #[test]
 fn small_batches_of_singular_values_keep_their_digits() {
     let cpu = Device::cpu();
-    for (m, n) in [(8, 8), (32, 16), (13, 30), (32, 32)] {
-        let a = random(&[256, m, n], 43, DType::F32);
+    let sizes = [(8, 8), (32, 16), (13, 30), (32, 32)];
+    for ((m, n), kind) in sizes.into_iter().flat_map(|s| (0..3).map(move |k| (s, k))) {
+        let mut a = random(&[256, m, n], 43, DType::F32);
+        // Close to a matrix without full rank, from nearly regular to a copy of another row and
+        // column, and with a few that are empty in part or whole: these go to the host.
+        if kind > 0 {
+            let mut v = a.to_vec();
+            for (i, v) in v.chunks_exact_mut(m * n).enumerate() {
+                let far = if i % 9 == 8 { 0.0 } else { 10f32.powi(-3 - (i % 9) as i32) };
+                (0..n).for_each(|c| v[n + c] = v[c] + far * v[n + c]);
+                (0..m).for_each(|r| v[r * n + 1] = v[r * n] + far * v[r * n + 1]);
+                match i {
+                    _ if kind == 1 => {}
+                    7 => v.fill(0.0),
+                    100 => v[..n].fill(0.0),
+                    255 => (0..m).for_each(|r| v[r * n + 3] = 0.0),
+                    _ => {}
+                }
+            }
+            a = Tensor::from_vec(v, &[256, m, n], &cpu);
+        }
         for dev in devices() {
             let (u, s, vt) = a.to_device(&dev).svd();
             let [u, s, vt] = [u, s, vt].map(|x| x.to_device(&cpu));
-            let what = |part: &str| format!("{part} {m}x{n} on {}", dev.id());
+            let what = |part: &str| format!("{part} {m}x{n} kind {kind} on {}", dev.id());
             let left = &(&u * &s.unsqueeze(-2)).matmul(&vt) - &a;
             small(&what("u s v^T"), &left, 1e-6 * largest(&s));
             let k = m.min(n);
@@ -1116,6 +1135,10 @@ fn cross_in_one_pass_matches_the_composition() {
         (vec![2, 3, 4], 1),
         (vec![3, 7], 0),
         (vec![1000, 3], -1),
+        // Long enough for several threads, and the last one for writes around the caches.
+        (vec![5, 3, 2111], 1),
+        (vec![3, 70001], 0),
+        (vec![1_100_001, 3], 1),
     ] {
         let mut a = random(&shape, 21, DType::F32).to_vec();
         let b = random(&shape, 22, DType::F32);

@@ -537,8 +537,7 @@ fn run(x: &Tensor, b: Option<&Tensor>, mode: Mode, words: usize) -> Option<Tenso
     start(
         name,
         &shared(vn + vr),
-        &body,
-        fours,
+        (&body, fours),
         &inputs,
         &params,
         groups,
@@ -551,8 +550,7 @@ fn run(x: &Tensor, b: Option<&Tensor>, mode: Mode, words: usize) -> Option<Tenso
 fn start(
     name: String,
     shared: &Shared,
-    body: &dyn Fn() -> String,
-    fours: [bool; 2],
+    (body, fours): (&dyn Fn() -> String, [bool; 2]),
     inputs: &[&Tensor],
     params: &[u32],
     groups: usize,
@@ -870,8 +868,7 @@ fn jacobi(vp: usize, vk: usize, many: usize) -> String {
     s
 }
 
-/// `u`, `s` and `v^T` of each matrix, one after the other in a flat row. `None` as well for matrices
-/// close to one without full rank, whose vectors would not be orthogonal.
+/// `u`, `s` and `v^T` of each matrix, one after the other in a flat row.
 pub(super) fn svd(x: &Tensor) -> Option<Tensor> {
     let (count, m, n) = x.matrices("svd");
     let k = m.min(n);
@@ -896,18 +893,24 @@ pub(super) fn svd(x: &Tensor) -> Option<Tensor> {
     let y = start(
         name,
         &shared,
-        &body,
-        [false; 2],
+        (&body, [false; 2]),
         &[&x],
         &params,
         count.div_ceil(many),
         &[count, each],
     )?;
     let values = y.narrow(1, m * k, k).to_vec();
-    let least = f32::EPSILON * m.max(n) as f32 * 4.0;
-    let sound = |s: &[f32]| s[0].is_finite() && s[k - 1] > s[0] * least;
-    values
-        .chunks_exact(k)
-        .all(sound)
-        .then(|| y.narrow(1, 0, words))
+    // Rotations go on until the vectors are orthogonal, also those of values that are only rounding
+    // errors. Not where the squares of a column are too small to have digits, or it is empty.
+    let sound = |s: &[f32]| s[0].is_finite() && s[k - 1] > s[0] * 1e-10;
+    let bad: Vec<u32> = (values.chunks_exact(k).zip(0..))
+        .filter_map(|(s, i)| (!sound(s)).then_some(i))
+        .collect();
+    let y = trimmed(y, words);
+    if bad.is_empty() {
+        return Some(y);
+    }
+    // The host does those, and only those.
+    let rest = factor_svd::<f32>(&x.reshape(&[count, m, n]).index_select(0, &bad));
+    Some(y.index_put(0, &bad, &rest.to_device(x.device()), None))
 }
