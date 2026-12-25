@@ -58,13 +58,14 @@ pub struct Step {
 #[derive(Clone, Copy)]
 pub enum Kernel {
     Cholesky,
-    /// Rows for each item, columns, and items of a group.
-    Panel(usize, usize, usize),
+    /// Rows for each item, columns, items of a group, and blocks in the products next to it.
+    Panel(usize, usize, usize, usize),
     /// Columns of the panel.
     Others(usize),
     Inverses,
     Rows,
-    Product,
+    /// Blocks that multiply.
+    Product(usize),
     /// As `Panel`, for a QR.
     Reflect(usize, usize, usize),
     /// For one block of reflectors, or for two.
@@ -85,11 +86,13 @@ impl Kernel {
     pub fn name(self) -> String {
         match self {
             Kernel::Cholesky => "factor_cholesky".into(),
-            Kernel::Panel(rows, width, _) => format!("factor_panel_{rows}_{width}"),
+            Kernel::Panel(rows, width, _, blocks) => {
+                format!("factor_panel_{rows}_{width}_{blocks}")
+            }
             Kernel::Others(width) => format!("factor_others_{width}"),
             Kernel::Inverses => "factor_inverses".into(),
             Kernel::Rows => "factor_rows".into(),
-            Kernel::Product => "factor_product".into(),
+            Kernel::Product(blocks) => format!("factor_product_{blocks}"),
             Kernel::Reflect(rows, width, _) => format!("factor_reflect_{rows}_{width}"),
             Kernel::Gather(blocks) => format!("factor_gather_{blocks}"),
             Kernel::Join => "factor_join".into(),
@@ -105,11 +108,13 @@ impl Kernel {
     pub fn source(self, teams: bool) -> Source {
         match self {
             Kernel::Cholesky => cholesky(),
-            Kernel::Panel(per_item, width, items) => panel(per_item, width, items, teams),
+            Kernel::Panel(per_item, width, items, blocks) => {
+                panel(per_item, width, items, blocks, teams)
+            }
             Kernel::Others(width) => others(width),
             Kernel::Inverses => inverses(),
             Kernel::Rows => rows(),
-            Kernel::Product => product(),
+            Kernel::Product(blocks) => product(blocks),
             Kernel::Reflect(per_item, width, items) => reflect(per_item, width, items),
             Kernel::Gather(blocks) => gather(blocks),
             Kernel::Join => join(),
@@ -196,8 +201,8 @@ pub fn steps(n: usize, right: Right, items: usize) -> Vec<Step> {
     // Subtracts what `blocks` blocks from `k` on have to do with an area.
     let subtract = |push: Push, [top, bottom, left, end]: Area, k: usize, blocks: usize| {
         let (down, across) = ((bottom - top).div_ceil(64), (end - left).div_ceil(64));
-        let params = [k, 0, top, bottom, left, end, across, blocks];
-        push(Kernel::Product, &params, down * across);
+        let params = [k, 0, top, bottom, left, end, across];
+        push(Kernel::Product(blocks), &params, down * across);
     };
     // Factors the columns of a block, next to the products that are late.
     let factor = |push: Push, k: usize, late: Late| {
@@ -210,8 +215,8 @@ pub fn steps(n: usize, right: Right, items: usize) -> Vec<Step> {
         let panels = b.div_ceil(width);
         for i in 0..panels {
             let (some, next) = (tiles * i / panels, tiles * (i + 1) / panels);
-            let tile = [top, bottom, from, to, across.max(1), some, late_k, blocks];
-            let kernel = Kernel::Panel(tall / items, width, items);
+            let tile = [top, bottom, from, to, across.max(1), some, late_k];
+            let kernel = Kernel::Panel(tall / items, width, items, blocks);
             let groups = 1 + next - some;
             push(kernel, &[&[k, i * width], &tile[..]].concat(), groups);
             if i + 1 < panels {
@@ -924,7 +929,7 @@ const BUFFERS: [&str; 4] = ["w", "t", "origin", "chosen"];
 /// The columns `m..m + width` of a block, with `per_item` rows for each of `items` items. Groups
 /// after the first run [`tile`]. Parameters: `n, stride, k, m`, then for the tiles rows from and to,
 /// columns from and to, tiles in a row, the first one and the block that they multiply.
-fn panel(per_item: usize, width: usize, items: usize, teams: bool) -> Source {
+fn panel(per_item: usize, width: usize, items: usize, blocks: usize, teams: bool) -> Source {
     let v = width / 4;
     // Subgroups have 16 items or more.
     let most_teams = items / 16;
@@ -946,7 +951,7 @@ fn panel(per_item: usize, width: usize, items: usize, teams: bool) -> Source {
         ]);
     }
     let mut s = String::new();
-    put!(s, "if (team > 0u) {{\n{}return;\n}}", tile(items));
+    put!(s, "if (team > 0u) {{\n{}return;\n}}", tile(items, blocks));
     put!(
         s,
         "idx n = PARAM(0); idx stride = PARAM(1); idx k = PARAM(2); idx m = PARAM(3); idx left = n - k; idx ends = (n + 3u) / 4u; idx col = (k + m) / 4u;"
@@ -1109,7 +1114,7 @@ fn panel(per_item: usize, width: usize, items: usize, teams: bool) -> Source {
 /// blocks and for the groups that a panel does not need. While one half of a block is multiplied the
 /// other one is on its way. Items with 8 x 8 values instead of 4 x 4 were faster for 4096 columns,
 /// but slower for 2048 and fewer.
-fn tile(items: usize) -> String {
+fn tile(items: usize, blocks: usize) -> String {
     let down = items / 16;
     let mut s = String::new();
     put!(
@@ -1137,10 +1142,6 @@ fn tile(items: usize) -> String {
         s,
         "idx r = i0 + lane % {down}u * 4u; idx x_at = lane / {down}u * {}u + lane % {down}u; idx y_at = lane / 16u % 8u * 64u + lane % 16u;",
         4 * down
-    );
-    put!(
-        s,
-        "for (idx block = 0u; block < PARAM(11); block++) {{ idx k = PARAM(10) + block * 64u;"
     );
     let fetch = |b: &str, half: usize| {
         let mut s = String::new();
@@ -1173,16 +1174,20 @@ fn tile(items: usize) -> String {
         "for (idx c = 0u; c < 32u; c++) {{ float4 v = x[c * {down}u + bi]; float4 u = y[c * 16u + bj]; {}}}\nWAIT;\n",
         accumulate("m", "+=", "v", "u")
     );
-    put!(
-        s,
-        "{}{}{}{}{}{multiply}{}{multiply}}}",
-        block("b"),
-        fetch("b", 0),
-        share("b"),
-        block("h"),
-        fetch("h", 32),
-        share("h")
-    );
+    // Written out: with a loop around them, even of one turn, everything was slower on Vulkan.
+    for b in 0..blocks {
+        put!(
+            s,
+            "{{ idx k = PARAM(10) + {}u; {}{}{}{}{}{multiply}{}{multiply}}}",
+            b * BLOCK,
+            block("b"),
+            fetch("b", 0),
+            share("b"),
+            block("h"),
+            fetch("h", 32),
+            share("h")
+        );
+    }
     put!(
         s,
         "idx row = i0 + bi * 4u; idx to = row * stride + j0 + bj;"
@@ -1466,9 +1471,9 @@ to = to * stride + col / 4u;
     }
 }
 
-/// Tiles of 64 x 64 of `w[i, j] -= w[i, k..e] w[k..e, j]`. Parameters 4 to 9: rows from and to,
-/// columns from and to, tiles in a row, and blocks between `k` and `e`.
-fn product() -> Source {
+/// Tiles of 64 x 64 of `w[i, j] -= w[i, k..e] w[k..e, j]`. Parameters 4 to 8: rows from and to,
+/// columns from and to, and tiles in a row.
+fn product(blocks: usize) -> Source {
     let mut s = String::new();
     put!(
         s,
@@ -1485,7 +1490,8 @@ fn product() -> Source {
     );
     put!(
         s,
-        "for (idx part = 0u; part < PARAM(9) * 64u; part += 32u) {{\n{}",
+        "for (idx part = 0u; part < {}u; part += 32u) {{\n{}",
+        blocks * BLOCK,
         block("b")
     );
     put!(
