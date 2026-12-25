@@ -265,8 +265,8 @@ Winograd F(4x4, 3x3) en CUDA, HIP y OpenCL: cada bloque de 4x4 salidas cuesta 36
 | SVD de 256 de 64x64 | **41,4** | 104 | **43,6** | 193 |
 
 - **Sin rellenar:** Cholesky e inversa de 1024 en CUDA cambiaron después de esta medida. Con la máquina cargada, y PyTorch por turnos, dieron 0,43 contra 0,30 y 2,86 contra 2,81.
-- **SVD:** pasa por una matriz bidiagonal que se resuelve por mitades (`src/tensor/bidiagonal.rs`). Con las rotaciones de Jacobi de antes, la de 1024 tardaba 11,8 s con un hilo. La SVD en CUDA se calcula en la CPU, salvo los lotes de hasta 32x32.
-- **RTX por Vulkan u OpenCL:** lejos de CUDA con una matriz grande. La inversa de 2048 tarda de 34 a 39 ms, contra 8,1 de PyTorch, medido con la máquina cargada.
+- **SVD:** pasa por una matriz bidiagonal que se resuelve por mitades (`src/tensor/bidiagonal.rs`). Con las rotaciones de Jacobi de antes, la de 1024 tardaba 11,8 s con un hilo. En las GPU, la SVD se calcula en la CPU, salvo los lotes de hasta 32x32.
+- **RTX por Vulkan u OpenCL:** una matriz grande se factoriza en la GPU. Con la máquina cargada, la inversa de 2048 tarda 6,8 y 6,1 ms, contra 8,1 de PyTorch con CUDA.
 
 ### Visión contra OpenCV
 

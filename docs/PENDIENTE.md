@@ -125,9 +125,9 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 
 Tiempos en [COMPARATIVA.md](COMPARATIVA.md#transformadas-de-fourier).
 
-- **Una matriz grande en la RTX por Vulkan u OpenCL:** Cholesky, `solve`, `det` e inversa de 2048 van entre 4 y 15 veces por detrás de PyTorch con CUDA. `lu`, `qr` y `svd` se calculan en la CPU.
+- **Una matriz grande en la RTX por Vulkan u OpenCL:** `qr` de 4096 va entre 1,4 y 2,3 veces por detrás de PyTorch con CUDA, y `solve` y `det` de 4096 entre 1,2 y 1,5 (con la máquina cargada). `svd` y `qr` de matrices rectangulares se calculan en la CPU.
 - **Factorizar en la GPU** (`src/backend/factor.rs`): solo probado en una NVIDIA, y solo ahí se usa. Faltan otras GPU dedicadas, y elegir en silencio el orden mínimo (`LEAST` en `src/tensor/blocked.rs`).
-- **`lu` y `cholesky` de lotes de 64x64 en CUDA:** entre 1,2 y 1,3 veces por detrás de PyTorch.
+- **Lotes de `cholesky` de 32x32 en CUDA y Vulkan:** unas 1,6 veces por detrás de PyTorch, también con la máquina cargada.
 - **Autovalores y mínimos cuadrados** (`eigh`, `lstsq`): no están. Burn tampoco los tiene.
 - **FFT en WebGL:** no tiene kernels; es un producto con matrices hasta 1024 y se hace en la CPU desde ahí.
 - **`grid_sample`**, y con él `Affine::warp`: en CPU va 16 veces por detrás de OpenCV con un hilo, y más con 20.

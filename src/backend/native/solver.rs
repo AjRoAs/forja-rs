@@ -19,10 +19,6 @@ api!(Functions {
     drop_params = "cusolverDnDestroyParams": unsafe extern "C" fn(Handle) -> c_int,
     size = "cusolverDnXpotrf_bufferSize": unsafe extern "C" fn(Handle, Handle, c_int, i64, c_int, *const c_void, i64, c_int, *mut usize, *mut usize) -> c_int,
     potrf = "cusolverDnXpotrf": unsafe extern "C" fn(Handle, Handle, c_int, i64, c_int, *mut c_void, i64, c_int, *mut c_void, usize, *mut c_void, usize, *mut c_int) -> c_int,
-    svd_info = "cusolverDnCreateGesvdjInfo": unsafe extern "C" fn(*mut Handle) -> c_int,
-    drop_svd_info = "cusolverDnDestroyGesvdjInfo": unsafe extern "C" fn(Handle) -> c_int,
-    svd_size = "cusolverDnSgesvdjBatched_bufferSize": unsafe extern "C" fn(Handle, c_int, c_int, c_int, *const f32, c_int, *const f32, *const f32, c_int, *const f32, c_int, *mut c_int, Handle, c_int) -> c_int,
-    svd = "cusolverDnSgesvdjBatched": unsafe extern "C" fn(Handle, c_int, c_int, c_int, *mut f32, c_int, *mut f32, *mut f32, c_int, *mut f32, c_int, *mut f32, c_int, *mut c_int, Handle, c_int) -> c_int,
     potrf_batched = "cusolverDnSpotrfBatched": unsafe extern "C" fn(Handle, c_int, c_int, *mut *mut f32, c_int, *mut c_int, c_int) -> c_int,
 });
 
@@ -377,98 +373,6 @@ impl Native {
             .collect::<Option<Vec<_>>>()?;
         drop(pointers);
         Some((self.turn(&lu, count, order, order), pivots, solution))
-    }
-
-    /// Singular values of many matrices of up to 32 by 32, by rotations: for each one `u`
-    /// `[m, k]`, `s` in decreasing order and `v^T` `[k, n]`, one after the other. `None` if one did
-    /// not converge or is close to one without full rank, whose vectors would not be orthogonal.
-    pub(crate) fn svd_batched(&self, input: &Buf, count: usize, m: usize, n: usize) -> Option<Buf> {
-        let (rows, cols) = (c_int::try_from(m).ok()?, c_int::try_from(n).ok()?);
-        let batch = c_int::try_from(count).ok()?;
-        let k = m.min(n);
-        let driver = &self.0.driver;
-        let solver = driver.solver()?;
-        let a = self.turn(input, count, m, n);
-        let s: Buf = Arc::new(self.alloc(count * k));
-        let u: Buf = Arc::new(self.alloc(count * m * m));
-        let v: Buf = Arc::new(self.alloc(count * n * n));
-        let info: Buf = Arc::new(self.alloc(count));
-        driver.flush().ok()?;
-        let guard = lock(&solver.handle);
-        let h = guard.0;
-        let mut params = std::ptr::null_mut();
-        // SAFETY: writable handle, initialized on success and destroyed below.
-        if unsafe { (solver.f.svd_info)(&mut params) } != 0 {
-            return None;
-        }
-        const VECTORS: c_int = 1; // CUSOLVER_EIG_MODE_VECTOR
-        let [a, s_at, u_at, v_at] = [&a, &s, &u, &v].map(|b| raw(b) as *mut f32);
-        let mut words = 0;
-        // SAFETY: `count` column-major matrices in every buffer, sized above, and a host integer.
-        let sized = unsafe {
-            (solver.f.svd_size)(
-                h, VECTORS, rows, cols, a, rows, s_at, u_at, rows, v_at, cols, &mut words, params,
-                batch,
-            )
-        };
-        let work = self.alloc(usize::try_from(words).unwrap_or(0).max(1));
-        let status = self.timed(
-            false,
-            || "cusolverDnSgesvdjBatched".into(),
-            || {
-                if sized != 0 {
-                    return Ok(sized);
-                }
-                // SAFETY: the same buffers, the workspace just asked for and `count` infos.
-                Ok(unsafe {
-                    (solver.f.svd)(
-                        h,
-                        VECTORS,
-                        rows,
-                        cols,
-                        a,
-                        rows,
-                        s_at,
-                        u_at,
-                        rows,
-                        v_at,
-                        cols,
-                        work.mem as *mut f32,
-                        words,
-                        raw(&info) as *mut c_int,
-                        params,
-                        batch,
-                    )
-                })
-            },
-        );
-        // SAFETY: created above; the call that used it has returned.
-        unsafe {
-            (solver.f.drop_svd_info)(params);
-        }
-        drop(guard);
-        if self.check("cusolverDnSgesvdjBatched", status) != 0 {
-            return None;
-        }
-        // Rows of `u`, `s`, and the columns of `v`, which are the rows of its transpose.
-        let join = Kernel {
-            name: "solver_svd".into(),
-            c: Some("KERNEL solver_svd(GLOBAL float* o, GLOBAL const float* u, GLOBAL const float* s, GLOBAL const float* v, Params p) { ITEM; const idx m = PARAM(0), n = PARAM(1), k = PARAM(2), each = PARAM(3); const idx g = i / each; idx t = i % each; if (t < m * k) { o[i] = u[g * m * m + t % k * m + t / k]; return; } t -= m * k; if (t < k) { o[i] = s[g * k + t]; return; } o[i] = v[g * n * n + t - k]; }".into()),
-            ..Default::default()
-        };
-        let each = k * (m + 1 + n);
-        let params = [m, n, k, each].map(|v| v as u32);
-        let all = self.custom(&join, &[&u, &s, &v], &params, count * each)?;
-        if self.download(&info, count).iter().any(|&i| i != 0) {
-            return None;
-        }
-        let least = f32::EPSILON * m.max(n) as f32 * 4.0;
-        let s = self.download(&s, count * k);
-        let sound = |s: &[u32]| {
-            let (top, last) = (f32::from_bits(s[0]), f32::from_bits(s[k - 1]));
-            top.is_finite() && last > top * least
-        };
-        s.chunks_exact(k).all(sound).then_some(all)
     }
 
     /// Many Cholesky factorizations in one call; the lower triangle of row-major storage is the

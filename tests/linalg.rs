@@ -492,6 +492,26 @@ fn small_batches_with_awkward_pivots() {
     }
 }
 
+/// The digits of many small singular values. The two items that turn a pair of columns have to agree
+/// on the angle: where they did not, one matrix in some hundreds lost two digits.
+#[test]
+fn small_batches_of_singular_values_keep_their_digits() {
+    let cpu = Device::cpu();
+    for (m, n) in [(8, 8), (32, 16), (13, 30), (32, 32)] {
+        let a = random(&[256, m, n], 43, DType::F32);
+        for dev in devices() {
+            let (u, s, vt) = a.to_device(&dev).svd();
+            let [u, s, vt] = [u, s, vt].map(|x| x.to_device(&cpu));
+            let what = |part: &str| format!("{part} {m}x{n} on {}", dev.id());
+            let left = &(&u * &s.unsqueeze(-2)).matmul(&vt) - &a;
+            small(&what("u s v^T"), &left, 1e-6 * largest(&s));
+            let k = m.min(n);
+            small(&what("u^T u"), &(&t(&u).matmul(&u) - &eye_like(&u, k)), 4e-6);
+            small(&what("v^T v"), &(&vt.matmul(&t(&vt)) - &eye_like(&u, k)), 4e-6);
+        }
+    }
+}
+
 /// More small matrices than a GPU puts in one group, with the last group part full, more columns on
 /// the right than one launch takes, and only the lower triangle of those for a Cholesky.
 #[test]
@@ -583,7 +603,7 @@ fn small_batches_of_singular_values() {
                 let (u, s, vt) = (u.to_device(&cpu), s.to_device(&cpu), vt.to_device(&cpu));
                 let k = m.min(n);
                 let top = largest(&want);
-                // As in the other tests of `f32`: cuSOLVER rotates in that type.
+                // As in the other tests of `f32`: GPUs rotate in that type.
                 let tol = 1.2e-7 * 60.0 * (m.max(n) as f64).sqrt();
                 small(&what, &(&s - &want), tol * top);
                 small(

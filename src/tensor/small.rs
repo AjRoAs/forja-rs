@@ -354,6 +354,9 @@ const C: &str = "
 #define TO_FLOAT(x) ((float)(x))
 #ifndef __HIP__
 FN float4 operator*(float a, float4 b) { return make_float4(a * b.x, a * b.y, a * b.z, a * b.w); }
+FN float4 operator*(float4 a, float4 b) { return make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w); }
+FN float4 operator+(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
+FN void operator+=(float4& a, float4 b) { a = a + b; }
 FN void operator-=(float4& a, float4 b) { a.x -= b.x; a.y -= b.y; a.z -= b.z; a.w -= b.w; }
 #endif
 #endif
@@ -362,7 +365,9 @@ FN void operator-=(float4& a, float4 b) { a.x -= b.x; a.y -= b.y; a.z -= b.z; a.
 #define ABS(x) F(fabs)(x)
 ";
 
-/// The memory that a group shares: name, whether it has vectors, and length.
+/// What a group shares: name, whether it has vectors, and length.
+type Shared = [(&'static str, bool, usize)];
+
 fn shared(v: usize) -> [(&'static str, bool, usize); 3] {
     let many = GROUP / 32;
     [
@@ -372,16 +377,17 @@ fn shared(v: usize) -> [(&'static str, bool, usize); 3] {
     ]
 }
 
-fn c(name: &str, v: usize, right: bool, body: &str) -> String {
+fn c(name: &str, shared: &Shared, right: bool, body: &str) -> String {
     let right = if right { "GLOBAL const float* b, " } else { "" };
-    let memory: String = shared(v)
-        .map(|(name, vectors, len)| {
+    let memory: String = shared
+        .iter()
+        .map(|&(name, vectors, len)| {
             format!(
                 "SHARED {} {name}[{len}];\n",
                 if vectors { "float4" } else { "idx" }
             )
         })
-        .concat();
+        .collect();
     format!(
         "{C}KERNEL {name}(GLOBAL float* o, GLOBAL const float* a, {right}Params p) {{
 const idx lane = LOCAL_ID, team = GROUP_ID;
@@ -390,15 +396,16 @@ const idx lane = LOCAL_ID, team = GROUP_ID;
     )
 }
 
-fn wgsl(v: usize, body: &str) -> String {
-    let memory: String = shared(v)
-        .map(|(name, vectors, len)| {
+fn wgsl(shared: &Shared, body: &str) -> String {
+    let memory: String = shared
+        .iter()
+        .map(|&(name, vectors, len)| {
             format!(
                 "var<workgroup> {name}: array<{}, {len}>;\n",
                 if vectors { "vec4<f32>" } else { "u32" }
             )
         })
-        .concat();
+        .collect();
     let mut body = body.to_string();
     for k in 0..4 {
         body = body.replace(&format!("PARAM({k})"), &format!("p[{k}]"));
@@ -450,18 +457,46 @@ fn run(x: &Tensor, b: Option<&Tensor>, mode: Mode, words: usize) -> Option<Tenso
     // Only inputs that a kernel reads: wgpu leaves the others out of the layout.
     let inputs: Vec<&Tensor> = [Some(&x), b].into_iter().flatten().collect();
     let name = format!("small_{}_{}_{vn}_{vr}", mode as usize, items(n));
+    let groups = count.div_ceil(GROUP / items(n));
     let body = || body(mode, items(n), vn, vr);
-    match x.device().id().split(':').next()? {
+    start(
+        name,
+        &shared(vn + vr),
+        &body,
+        &inputs,
+        &params,
+        groups,
+        &shape,
+    )
+}
+
+/// Runs the kernel of that name, whose body is only written the first time.
+fn start(
+    name: String,
+    shared: &Shared,
+    body: &dyn Fn() -> String,
+    inputs: &[&Tensor],
+    params: &[u32],
+    groups: usize,
+    shape: &[usize],
+) -> Option<Tensor> {
+    match inputs[0].device().id().split(':').next()? {
         "gpu" => {
-            let source = || wgsl(vn + vr, &body());
+            let source = || wgsl(shared, &body());
             let shader = custom::Shader {
                 name: &name,
                 output: "f32",
                 inputs: &["f32", "f32"][..inputs.len()],
                 source: &source,
             };
-            let groups = [count.div_ceil(GROUP / items(n)) as u32, 1, 1];
-            Tensor::dispatch(&shader, &inputs, &params, groups, &shape, DType::F32)
+            Tensor::dispatch(
+                &shader,
+                inputs,
+                params,
+                [groups as u32, 1, 1],
+                shape,
+                DType::F32,
+            )
         }
         "cuda" | "hip" | "opencl" => {
             // Writing the source takes longer than running it.
@@ -469,7 +504,7 @@ fn run(x: &Tensor, b: Option<&Tensor>, mode: Mode, words: usize) -> Option<Tenso
                 Mutex::new(BTreeMap::new());
             let written = lock(&WRITTEN).get(&name).cloned();
             let kernel = written.unwrap_or_else(|| {
-                let c = Some(c(&name, vn + vr, vr > 0, &body()));
+                let c = Some(c(&name, shared, inputs.len() > 1, &body()));
                 let kernel = Arc::new(custom::Kernel {
                     name: name.clone(),
                     c,
@@ -478,7 +513,7 @@ fn run(x: &Tensor, b: Option<&Tensor>, mode: Mode, words: usize) -> Option<Tenso
                 lock(&WRITTEN).insert(name, kernel.clone());
                 kernel
             });
-            Tensor::launch(&kernel, &inputs, &params, &shape, DType::F32)
+            Tensor::launch(&kernel, inputs, params, shape, DType::F32)
         }
         _ => None,
     }
@@ -564,4 +599,238 @@ pub(super) fn lu(x: &Tensor) -> Option<(Tensor, Vec<usize>)> {
         rows.extend(v[..n].iter().map(|&v| v as usize));
     }
     Some((y.narrow(1, 0, m * n).reshape(x.shape()), rows))
+}
+
+/// Sweeps over all pairs of columns before giving up. Random matrices of 32 x 32 take 6 to 8.
+const SWEEPS: usize = 14;
+
+/// One-sided Jacobi: an item has a column of the matrix, or of its transpose if that is the taller
+/// one, and the column of the rotations that goes with it. In each round every column meets another
+/// one and both items work out the same rotation. In the end the lengths are the singular values.
+///
+/// Columns of `4 * vp` values, up to `4 * vk` of them, `many` matrices in a group. Parameters: `m`,
+/// `n`, matrices, words for each one. The values are NaN if it did not converge.
+fn jacobi(vp: usize, vk: usize, many: usize) -> String {
+    let v = vp + vk;
+    let mut s = String::new();
+    put!(
+        s,
+        "idx m = PARAM(0); idx n = PARAM(1); idx count = PARAM(2); idx each = PARAM(3);"
+    );
+    put!(
+        s,
+        "bool wide = m < n; idx rows = SELECT(m, n, wide); idx k = SELECT(n, m, wide);"
+    );
+    put!(s, "if (team * {many}u >= count) {{ return; }}");
+    put!(
+        s,
+        "idx which = lane / 32u; idx q = lane % 32u; idx me = team * {many}u + which;"
+    );
+    put!(
+        s,
+        "bool mine = which < {many}u && me < count && q < k; idx from_a = me * m * n;"
+    );
+    let all = |f: &dyn Fn(usize) -> String| (0..v).map(f).collect::<String>();
+    put!(s, "{}", all(&|c| format!("float4 a{c} = ZERO4; ")));
+    put!(s, "float top = 0.0f; if (mine) {{");
+    for j in 0..4 * vp {
+        put!(
+            s,
+            "if ({j}u < rows) {{ float e = a[from_a + SELECT({j}u * n + q, q * n + {j}u, wide)]; a{}.{} = e; top = SELECT(top, ABS(e), !(ABS(e) <= top)); }}",
+            j / 4,
+            AXES[j % 4]
+        );
+    }
+    for j in 0..4 * vk {
+        put!(
+            s,
+            "if (q == {j}u) {{ a{}.{} = 1.0f; }}",
+            vp + j / 4,
+            AXES[j % 4]
+        );
+    }
+    put!(s, "}}");
+    // Squares of the largest value have to fit.
+    put!(
+        s,
+        "if (which < {many}u) {{ best[lane] = AS_BITS(top); }}\nWAIT;"
+    );
+    put!(
+        s,
+        "for (idx i = 0u; i < k; i++) {{ if (which < {many}u) {{ float e = AS_FLOAT(best[which * 32u + i]); top = SELECT(top, e, !(e <= top)); }} }}"
+    );
+    put!(
+        s,
+        "bool usable = top > 0.0f && AS_BITS(top) < 0x7f800000u; float down = SELECT(0.0f, 1.0f / top, usable && top > 1e-37f);"
+    );
+    put!(
+        s,
+        "{}",
+        (0..vp)
+            .map(|c| format!("a{c} = down * a{c}; "))
+            .collect::<String>()
+    );
+    // An odd number of columns has one that rests.
+    put!(
+        s,
+        "idx even = k + (k & 1u); idx last = even - 1u; bool done = false; idx calm = 0u;"
+    );
+    put!(
+        s,
+        "for (idx sweep = 0u; sweep < {SWEEPS}u; sweep++) {{ if (calm == 0u) {{\nidx moved = 0u;"
+    );
+    put!(s, "for (idx round = 0u; round < last; round++) {{");
+    // i + j = round modulo even - 1, and who would meet itself meets the last one.
+    put!(
+        s,
+        "idx other = (round + last - q % last) % last; if (other == q) {{ other = last; }} if (q == last) {{ other = round * (even / 2u) % last; }}"
+    );
+    put!(s, "bool meets = mine && other < k;");
+    let dot = |a: &str, b: &str| -> String {
+        let sum: String = (0..vp).map(|c| format!("t += {a}{c} * {b}{c}; ")).collect();
+        format!("t = ZERO4; {sum}")
+    };
+    // Both items have to find the same angle to the last bit, or the rotations are not orthogonal. A
+    // compiler may round two sums of the same numbers in different ways, so each length is made once.
+    put!(
+        s,
+        "float4 t = ZERO4; {}float own = t.x + t.y + t.z + t.w;",
+        dot("a", "a")
+    );
+    put!(
+        s,
+        "if (mine) {{ best[lane] = AS_BITS(own); {}}}\nWAIT;",
+        all(&|c| format!("up[lane * {v}u + {c}u] = a{c}; "))
+    );
+    put!(
+        s,
+        "if (meets) {{ idx at = (which * 32u + other) * {v}u; float theirs = AS_FLOAT(best[which * 32u + other]);\n{}",
+        all(&|c| format!("float4 b{c} = up[at + {c}u]; "))
+    );
+    put!(s, "{}float both = t.x + t.y + t.z + t.w;", dot("a", "b"));
+    // The first of the two is x and the second y: x' = c x - s y, y' = s x + c y.
+    put!(
+        s,
+        "bool first = q < other; float size = SQRT(own) * SQRT(theirs);"
+    );
+    put!(s, "if (ABS(both) > 6e-8f * size && size > 0.0f) {{");
+    put!(s, "if (ABS(both) > 4e-7f * size) {{ moved = 1u; }}");
+    put!(
+        s,
+        "float zeta = SELECT(own - theirs, theirs - own, first) / (2.0f * both);"
+    );
+    // Its square may leave the range, and then the angle is 1 / (2 zeta).
+    put!(
+        s,
+        "float big = ABS(zeta); float tangent = SELECT(1.0f / (big + SQRT(1.0f + big * big)), 0.5f / big, big > 1e9f);"
+    );
+    put!(
+        s,
+        "tangent = SELECT(-tangent, tangent, zeta >= 0.0f); float cosine = 1.0f / SQRT(1.0f + tangent * tangent); float sine = cosine * tangent;"
+    );
+    put!(s, "float cross = SELECT(sine, -sine, first);");
+    put!(
+        s,
+        "{}}} }}\nWAIT;\n}}",
+        all(&|c| format!("a{c} = cosine * a{c} + cross * b{c}; "))
+    );
+    // The group goes on until all its matrices rest.
+    put!(s, "if (which < {many}u) {{ best[lane] = moved; }}\nWAIT;");
+    put!(
+        s,
+        "idx rest = 0u; idx busy = 0u; for (idx i = 0u; i < {}u; i++) {{ if (best[i] != 0u) {{ busy = 1u; if (i / 32u == which) {{ rest = 1u; }} }} }}\nWAIT;",
+        32 * many
+    );
+    put!(s, "done = rest == 0u; calm = 1u - busy;\n}} }}");
+    // A cosine and a sine are not exactly of length 1, and hundreds of them add up. That scales a
+    // column and its rotations alike, so the length of the second tells how much.
+    put!(
+        s,
+        "float4 t = ZERO4; {}float turned = SQRT(t.x + t.y + t.z + t.w);",
+        (vp..v)
+            .map(|c| format!("t += a{c} * a{c}; "))
+            .collect::<String>()
+    );
+    put!(
+        s,
+        "{}float reach = SQRT(t.x + t.y + t.z + t.w); float back = SELECT(0.0f, 1.0f / turned, turned > 0.0f); float length = reach * back;",
+        dot("a", "a")
+    );
+    put!(
+        s,
+        "if (which < {many}u) {{ best[lane] = AS_BITS(length); }}\nWAIT;"
+    );
+    put!(
+        s,
+        "if (mine) {{ idx rank = 0u; for (idx i = 0u; i < k; i++) {{ float e = AS_FLOAT(best[which * 32u + i]); if (e > length || (e == length && i < q)) {{ rank++; }} }}"
+    );
+    put!(
+        s,
+        "float over = SELECT(0.0f, 1.0f / reach, reach > 0.0f); idx out = me * each; idx to_v = out + m * k + k;"
+    );
+    put!(
+        s,
+        "o[out + m * k + rank] = SELECT(AS_FLOAT(0x7fc00000u + rank), length * top, done && usable);"
+    );
+    // The unit columns are those of u, or of v where the transpose was the taller one.
+    for (j, from) in (0..4 * vp)
+        .map(|j| (j, 0))
+        .chain((0..4 * vk).map(|j| (j, vp)))
+    {
+        let (limit, value) = if from == 0 {
+            ("rows", "over * ")
+        } else {
+            ("k", "back * ")
+        };
+        let to_u = if from == 0 { "!wide" } else { "wide" };
+        put!(
+            s,
+            "if ({j}u < {limit}) {{ o[SELECT(to_v + rank * n + {j}u, out + {j}u * k + rank, {to_u})] = {value}a{}.{}; }}",
+            from + j / 4,
+            AXES[j % 4]
+        );
+    }
+    put!(s, "}}");
+    s
+}
+
+/// `u`, `s` and `v^T` of each matrix, one after the other in a flat row. `None` as well for matrices
+/// close to one without full rank, whose vectors would not be orthogonal.
+pub(super) fn svd(x: &Tensor) -> Option<Tensor> {
+    let (count, m, n) = x.matrices("svd");
+    let k = m.min(n);
+    let sizes = 2..=32;
+    let fits = (8..=65535).contains(&count) && sizes.contains(&m) && sizes.contains(&n);
+    if !fits || x.dtype() != DType::F32 || count * (k * (m + 1 + n)) > 1 << 28 {
+        return None;
+    }
+    let (vp, vk) = (m.max(n).div_ceil(4), k.div_ceil(4));
+    // At most 32 KiB for the group.
+    let many = if vp + vk <= 8 { 8 } else { 4 };
+    let shared = [
+        ("up", true, 32 * many * (vp + vk)),
+        ("best", false, 32 * many),
+    ];
+    let words = k * (m + 1 + n);
+    let each = words.max(GROUP / many);
+    let params = [m, n, count, each].map(|v| v as u32);
+    let name = format!("small_svd_{vp}_{vk}");
+    let x = x.detach();
+    let body = || jacobi(vp, vk, many);
+    let y = start(
+        name,
+        &shared,
+        &body,
+        &[&x],
+        &params,
+        count.div_ceil(many),
+        &[count, each],
+    )?;
+    let values = y.narrow(1, m * k, k).to_vec();
+    let least = f32::EPSILON * m.max(n) as f32 * 4.0;
+    let sound = |s: &[f32]| s[0].is_finite() && s[k - 1] > s[0] * least;
+    values
+        .chunks_exact(k)
+        .all(sound)
+        .then(|| y.narrow(1, 0, words))
 }
