@@ -32,6 +32,8 @@ mod product;
 mod resample;
 mod softmax;
 mod units;
+#[cfg(not(target_arch = "wasm32"))]
+mod upload;
 mod vector;
 mod winograd;
 mod few;
@@ -303,6 +305,8 @@ pub struct Gpu {
     state: Mutex<State>,
     staging: Mutex<Option<wgpu::Buffer>>,
     uploaded: AtomicU64,
+    #[cfg(not(target_arch = "wasm32"))]
+    stages: Mutex<upload::Stages>,
     /// Browser only: the first error since the device was opened.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     error: Arc<Mutex<Option<String>>>,
@@ -752,6 +756,8 @@ impl Gpu {
             state: Default::default(),
             staging: Default::default(),
             uploaded: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            stages: Default::default(),
             error,
             grids: Default::default(),
             words: Default::default(),
@@ -867,6 +873,10 @@ impl Gpu {
 
     /// A buffer with these bytes, which are a whole number of words.
     fn host_buffer(&self, bytes: &[u8]) -> Result<wgpu::Buffer> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if bytes.len() >= upload::LARGE_UPLOAD {
+            return self.upload_in_parts(bytes);
+        }
         self.host_buffer_for(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, bytes)
     }
 
@@ -1896,6 +1906,8 @@ impl Backend for Gpu {
     }
     fn release_memory(&self) -> Result<()> {
         *lock(&self.staging) = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        lock(&self.stages).clear();
         self.words.clear();
         self.release()
     }
@@ -1918,7 +1930,9 @@ impl Backend for Gpu {
         }
         let buf = self.host(bytemuck::cast_slice(&words));
         let bytes = words.len() as u64 * 4;
-        if !WEB && self.uploaded.fetch_add(bytes, Ordering::Relaxed) + bytes >= UPLOAD_BYTES {
+        // Larger data shares a few staging buffers.
+        let small = cfg!(target_arch = "wasm32") || bytes < 2 << 20;
+        if !WEB && small && self.uploaded.fetch_add(bytes, Ordering::Relaxed) + bytes >= UPLOAD_BYTES {
             self.uploaded.store(0, Ordering::Relaxed);
             let copies = self.queue.submit([]).unwrap_or_else(|| self.lost());
             let wait = wgpu::PollType::Wait { submission_index: Some(copies), timeout: None };
