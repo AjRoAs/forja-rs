@@ -391,6 +391,67 @@ fn sliding_windows_and_their_sums() {
     }
 }
 
+/// Results too large for the caches of a CPU are written another way. The end of each is odd.
+#[test]
+fn large_masks_and_scatters() {
+    let (_one, devices) = devices();
+    for dev in &devices {
+        let len = (1 << 22) + 4099;
+        let mut rng = Rng::new(21);
+        // WGSL may take a subnormal number for 0, which compares otherwise.
+        let normal = |seed| awkward(len, seed).into_iter().map(|v| if v == 1e-42 { 1.0 } else { v }).collect();
+        let (a, b): (Vec<f32>, Vec<f32>) = (normal(22), normal(23));
+        let mask = Tensor::from_vec(a.clone(), &[len], dev).gt(&Tensor::from_vec(b.clone(), &[len], dev));
+        assert!(mask.to_vec_i32().iter().zip(a.iter().zip(&b)).all(|(&m, (a, b))| m == i32::from(a > b)), "{dev:?}");
+        let (n, inner) = (67, 65537);
+        let own: Vec<f32> = (0..n * inner).map(|_| rng.below(100) as f32).collect();
+        let src: Vec<f32> = (0..5 * inner).map(|_| rng.below(100) as f32).collect();
+        let at: Vec<i32> = (0..5 * inner).map(|_| rng.below(n) as i32).collect();
+        for add in [true, false] {
+            let mut want = own.clone();
+            for (i, (&j, &v)) in at.iter().zip(&src).enumerate() {
+                let w = &mut want[j as usize * inner + i % inner];
+                *w = if add { *w + v } else { v };
+            }
+            let (own, src) = (Tensor::from_vec(own.clone(), &[n, inner], dev), Tensor::from_vec(src.clone(), &[5, inner], dev));
+            let got = own.scatter_along_axis(0, &Tensor::from_i32(at.clone(), &[5, inner], dev), &src, add);
+            assert!(got.to_vec() == want, "add {add} on {dev:?}");
+        }
+    }
+}
+
+/// Part of a mask or of bytes is taken by words where it can be, and has the same values where not.
+#[test]
+fn runs_of_bytes_need_no_conversion() {
+    let (_one, devices) = devices();
+    for dev in &devices {
+        let host: Vec<i32> = (0..4 * 37).map(|i| i * 29 % 23 - 11).collect();
+        let all = Tensor::from_i32(host.clone(), &[4, 37], dev);
+        for dtype in [DType::Bool, DType::I8, DType::U8, DType::I16] {
+            let x = all.to_dtype(dtype);
+            let want = x.to_vec_i32();
+            let flat = x.reshape(&[4 * 37]);
+            for (start, len) in [(0, 1), (0, 5), (4, 3), (8, 100), (5, 9), (147, 1), (144, 4), (0, 148)] {
+                let part = flat.narrow(0, start, len);
+                assert_eq!(part.dtype(), dtype);
+                let name = format!("{dtype:?} {start}+{len} on {dev:?}");
+                assert_eq!(part.to_vec_i32(), want[start..start + len], "{name}");
+                // What follows the last element in its word is not part of the result.
+                assert_eq!(part.to_dtype(DType::F32).sum().item(), want[start..start + len].iter().sum::<i32>() as f32, "{name}");
+                assert_eq!(Tensor::cat(&[&part, &part], 0).to_vec_i32(), want[start..start + len].repeat(2), "{name}");
+            }
+            // Of a middle axis: not a run.
+            assert_eq!(x.narrow(1, 4, 8).to_vec_i32(), (0..4).flat_map(|r| want[r * 37 + 4..][..8].to_vec()).collect::<Vec<_>>());
+        }
+        let mask = all.reshape(&[148]).to_dtype(DType::Bool);
+        if ["cuda", "hip", "opencl", "gpu"].iter().any(|k| dev.id().starts_with(k)) {
+            let (_, report) = forja::profile::Profile::new(dev).run(|| mask.narrow(0, 8, 5).device().sync().unwrap()).unwrap();
+            let ran: usize = report.kernels.iter().map(|k| k.launches as usize).sum();
+            assert_eq!(ran, 1, "{:?} on {dev:?}", report.kernels);
+        }
+    }
+}
+
 #[test]
 fn ranges_diagonals_and_classes() {
     let (_one, devices) = devices();

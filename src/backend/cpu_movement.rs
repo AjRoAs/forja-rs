@@ -1,3 +1,4 @@
+use crate::backend::cpu::curve;
 use crate::rayon::prelude::*;
 use std::prelude::v1::*;
 
@@ -26,6 +27,7 @@ pub(super) fn lt(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     let n = p[0] as usize;
     let a = bytemuck::cast_slice::<u32, f32>(xs[0]);
     let b = bytemuck::cast_slice::<u32, f32>(xs[1]);
+    let around = n >= AROUND;
     let (out, tail) = bytemuck::cast_slice_mut::<u32, u8>(out).split_at_mut(n);
     tail.fill(0);
     out
@@ -33,10 +35,20 @@ pub(super) fn lt(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
         .enumerate()
         .for_each(|(chunk, dst)| {
             let start = chunk * 16384;
-            let end = start + dst.len();
-            for ((v, &x), &y) in dst.iter_mut().zip(&a[start..end]).zip(&b[start..end]) {
-                *v = u8::from(x < y);
+            let less = |dst: &mut [u8], at: usize| {
+                let pairs = a[at..at + dst.len()].iter().zip(&b[at..]);
+                dst.iter_mut().zip(pairs).for_each(|(v, (x, y))| *v = u8::from(x < y));
+            };
+            if !around {
+                return less(dst, start);
             }
+            let mut near = [0u8; 4096];
+            for (k, dst) in dst.chunks_mut(4096).enumerate() {
+                let near = &mut near[..dst.len()];
+                less(near, start + k * 4096);
+                curve::stream(near, dst);
+            }
+            curve::settle();
         });
 }
 
@@ -53,7 +65,10 @@ pub(super) fn triangle(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
 
 const PART: usize = 1 << 14;
 /// Words that fit well in the second cache of a core.
-const CACHED: usize = 1 << 16;
+const CACHED: usize = 1 << 17;
+/// From this many elements on, results are written around the caches: they would not stay there, and
+/// bringing the memory first only to overwrite it takes a tenth more time.
+const AROUND: usize = 1 << 22;
 
 /// Element `i` of `[outer, n, inner]` moved `p[2]` places along the middle axis, wrapping around.
 pub(super) fn roll(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
@@ -118,7 +133,7 @@ pub(super) fn scatter(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
 }
 
 /// What [`scatter`] and [`put`] share.
-fn columns<T: Copy + Send + Sync>(
+fn columns<T: bytemuck::Pod + Send + Sync>(
     own: &[T],
     idx: &[i32],
     src: &[T],
@@ -130,6 +145,7 @@ fn columns<T: Copy + Send + Sync>(
     // Tasks own a run of columns of one block, so writes never overlap, and as few as fit in the
     // cache next to the thread, since they land on any row.
     let width = (CACHED / n).max(16).min(inner);
+    let around = out.len() >= AROUND;
     let runs = inner.div_ceil(width);
     let few = (PART / (n.max(m) * width)).max(1);
     assert!(out.len() == own.len() && own.len().is_multiple_of(n * inner));
@@ -154,7 +170,14 @@ fn columns<T: Copy + Send + Sync>(
         for (j, values) in acc.chunks(cols.len()).enumerate() {
             // SAFETY: inside `out`, as asserted, and no other task has these columns of this block.
             let line = unsafe { out.part(base + j * inner + cols.start, cols.len()) };
-            line.copy_from_slice(values);
+            if around {
+                curve::stream(bytemuck::cast_slice(values), bytemuck::cast_slice_mut(line));
+            } else {
+                line.copy_from_slice(values);
+            }
+        }
+        if around {
+            curve::settle();
         }
     });
 }

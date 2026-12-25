@@ -14,13 +14,22 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, LN_2, PI};
 /// Elements computed at a time: few enough for the results to stay in the first cache until they are
 /// written to memory.
 pub(super) const BLOCK: usize = 1024;
-/// Results of so many bytes do not fit in the caches. They are written around them, which saves
+/// Results of so many bytes do not fit in the caches together with what they are made of. They are written around them, which saves
 /// reading the memory that is about to be overwritten: a third of the traffic of `y = f(x)`.
-const STREAM: usize = 24 << 20;
+const STREAM: usize = 12 << 20;
+/// After [`stream`], before other threads are told: orders those writes before the next ones.
+#[inline]
+pub(crate) fn settle() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: every x86-64 has SSE, and it only orders writes.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+}
 
 /// Copies `from` to `to` without bringing `to` to the cache.
 #[inline]
-fn stream(from: &[u8], to: &mut [u8]) {
+pub(crate) fn stream(from: &[u8], to: &mut [u8]) {
     assert_eq!(from.len(), to.len());
     #[cfg(target_arch = "x86_64")]
     {
@@ -67,10 +76,8 @@ pub(super) fn for_blocks<T: Pod + Send>(
                 }
             }
         }
-        #[cfg(target_arch = "x86_64")]
         if around {
-            // SAFETY: only orders the writes above before those that tell other threads of them.
-            unsafe { std::arch::x86_64::_mm_sfence() };
+            settle();
         }
     });
 }

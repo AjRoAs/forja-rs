@@ -1171,8 +1171,11 @@ impl Tensor {
         grad: impl Fn(&Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
         if !self.is_wide() {
-            if self.dtype().bits() == Some(16) && let Some(words) = view.run_of_pairs() {
-                // Two elements to a word: a run of whole words needs no conversion.
+            if let Some(bits @ (8 | 16)) = self.dtype().bits()
+                && !self.dtype().is_quantized()
+                && let Some(words) = view.run_of_words(32 / bits)
+            {
+                // Two or four elements to a word: a run of whole words needs no conversion.
                 let buf = self.device().0.gather(&self.0.buf, &words);
                 return Tensor::typed_op(buf, view.sizes, self.dtype(), &[self], move |x, _, g| {
                     vec![Some(grad(&x[0], g).to_dtype(x[0].dtype()))]

@@ -275,12 +275,12 @@ impl View {
                 dense
             })
     }
-    /// The window in pairs of elements, if it is a run of them that starts at a pair.
-    pub(crate) fn run_of_pairs(&self) -> Option<View> {
+    /// The window in words of `per` elements, if it is a run of elements that starts at a word.
+    pub(crate) fn run_of_words(&self, per: usize) -> Option<View> {
         let run = View { offset: 0, ..self.clone() }.is_whole(self.len());
-        (run && !self.is_empty() && self.offset.is_multiple_of(2)).then(|| View {
-            offset: self.offset / 2,
-            sizes: vec![self.len().div_ceil(2)],
+        (run && !self.is_empty() && self.offset.is_multiple_of(per)).then(|| View {
+            offset: self.offset / per,
+            sizes: vec![self.len().div_ceil(per)],
             strides: vec![1],
         })
     }
