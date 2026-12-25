@@ -25,9 +25,11 @@ use std::ops::{Add, Mul, Sub};
 use std::prelude::v1::*;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod alone;
 mod fixed;
 pub(crate) mod wgsl;
 
+use alone::Alone;
 use fixed::{CHIRPS, COLUMN_POINTS, COLUMNS, FIXED};
 
 const PRIMES: [usize; 6] = [2, 3, 5, 7, 11, 13];
@@ -289,6 +291,11 @@ impl<V: Vector<Num: Num>> Point<V> {
     fn swap(self, yes: bool) -> Self {
         if yes { Point { re: self.im, im: self.re } } else { self }
     }
+    /// The last lane first.
+    #[inline(always)]
+    fn reverse(self) -> Self {
+        Point { re: self.re.reverse(), im: self.im.reverse() }
+    }
     /// From as many numbers one after the other as lanes, or fewer: the missing ones are 0.
     #[inline(always)]
     fn split(v: &[V::Num]) -> Self {
@@ -483,26 +490,31 @@ fn odd<V: Vector<Num: Num>, const R: usize>(y: &mut [Point<V>; R], circle: &[(V:
     }
 }
 
+/// Points from which a signal goes alone.
+const LEAST: usize = 256;
 /// Points beyond which one signal no longer fits in the cache next to its neighbours.
 const LONG: usize = 4096;
 
-/// What a thread reuses from one task to the next: two buffers of points.
-type Memory = [Vec<Line>; 2];
+/// What a thread reuses from one task to the next.
+type Memory = [Vec<Line>; 4];
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 struct Line([u64; 8]);
 
 /// The first buffer and the second as `n` points each.
 fn points<V: Vector<Num: Num>>(m: &mut Memory, n: usize) -> [&mut [Point<V>]; 2] {
+    let [a, b, ..] = m;
+    [room(a, n), room(b, n)]
+}
+/// `n` points in a buffer, with whatever was there.
+fn room<V: Vector<Num: Num>>(v: &mut Vec<Line>, n: usize) -> &mut [Point<V>] {
     const { assert!(align_of::<V>() <= align_of::<Line>()) };
     let lines = (n * size_of::<Point<V>>()).div_ceil(size_of::<Line>());
-    m.each_mut().map(|v| {
-        if v.len() < lines {
-            v.resize(lines, Line([0; 8]));
-        }
-        // SAFETY: there is room for them, aligned, and any bits are numbers.
-        unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), n) }
-    })
+    if v.len() < lines {
+        v.resize(lines, Line([0; 8]));
+    }
+    // SAFETY: there is room for them, aligned, and any bits are numbers.
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), n) }
 }
 
 /// Work cut into tasks. Pointers, because tasks write places that alternate.
@@ -514,6 +526,7 @@ struct Job<'a, T> {
     out_len: usize,
     step: Step<'a, T>,
 }
+#[derive(Clone, Copy)]
 enum Step<'a, T> {
     /// Task `i` transforms `W` whole signals from the `i W`-th on.
     Whole {
@@ -523,6 +536,10 @@ enum Step<'a, T> {
     /// Task `i` transforms `W` whole signals of any `n` points as convolutions of `plan.n`, with the
     /// `tables` of [`chirp`].
     Chirp { plan: &'a Plan<T>, n: usize, tables: &'a [T] },
+    /// Task `i` transforms the `i`-th signal, without leaving the first cache.
+    Alone(&'a Alone<T>),
+    /// The same for signals of any `n` points, with the `tables` of [`chirp`].
+    AloneChirp { plan: &'a Alone<T>, n: usize, tables: &'a [T] },
     /// The complex signal `x` is a matrix `[plan.n, across]`. Task `i` transforms `W` columns,
     /// multiplies them and leaves them where `Rows` reads them: `W` rows together, column by
     /// column, all real parts before all imaginary ones.
@@ -539,6 +556,7 @@ enum Step<'a, T> {
 impl<T: Num> Job<'_, T> {
     fn tasks(&self) -> usize {
         match self.step {
+            Step::Alone(_) | Step::AloneChirp { .. } => return self.t.count,
             Step::Whole { .. } | Step::Chirp { .. } => self.t.count,
             Step::Columns { across, .. } => across,
             Step::Rows { down, .. } => down,
@@ -549,13 +567,14 @@ impl<T: Num> Job<'_, T> {
         let points = match self.step {
             // There and back.
             Step::Chirp { plan, .. } => 2 * self.t.count * plan.n,
+            Step::AloneChirp { n, .. } => 2 * self.t.count * (2 * n - 1).next_power_of_two(),
             _ => self.x.len() / 2,
         };
         let all = self.tasks();
         // Pieces of 2^15 points or more.
         let least = (all << 15).div_ceil(points.max(1)).max(1);
         let piece = |from: usize| {
-            let mut memory = [Vec::new(), Vec::new()];
+            let mut memory = Memory::default();
             (from..(from + least).min(all)).for_each(|i| T::work(self, i, &mut memory));
         };
         threads::spread(all.div_ceil(least), |i| piece(i * least));
@@ -576,6 +595,14 @@ impl<T: Num> Job<'_, T> {
         let zero = V::splat(T::default());
         match self.step {
             Step::Whole { plan, halves } => self.whole::<V>(first, plan, halves, memory),
+            Step::Alone(plan) => {
+                let (size, size_out) = self.t.sizes();
+                plan.signal::<V>(&self.t, &self.x[i * size..][..size], self.place(i * size_out, size_out), memory)
+            }
+            Step::AloneChirp { plan, n, tables } => {
+                let x = &self.x[2 * n * i..][..2 * n];
+                plan.chirp::<V>(x, self.place(2 * n * i, 2 * n), tables, self.t.scale, memory)
+            }
             Step::Chirp { plan, n, tables } => {
                 let (around, along) = tables.split_at(2 * n);
                 let pair = |t: &[T], k: usize| Point::splat((t[2 * k], t[2 * k + 1]));
@@ -752,21 +779,44 @@ struct Split<T> {
 struct Tables<T> {
     /// For one long signal.
     split: Option<Split<T>>,
+    alone: Option<Alone<T>>,
     whole: Option<Plan<T>>,
     /// The first `points / 2 + 1` roots of twice the points.
     halves: Vec<(T, T)>,
 }
 
-fn tables<T: Num>(points: usize, w: usize, split: bool, real: bool) -> Arc<Tables<T>> {
-    type Cache = Mutex<HashMap<(TypeId, usize, usize, bool, bool), Arc<dyn Any + Send + Sync>>>;
+/// How the CPU transforms signals.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Way {
+    /// As many together as lanes.
+    Together,
+    /// One by one, in the first cache.
+    Alone,
+    /// One by one, each with all the threads.
+    Shared,
+}
+impl Way {
+    fn new(points: usize, count: usize, w: usize) -> Way {
+        // A matrix of one row is no help: only lengths of small factors get here.
+        if points > LONG {
+            return if divisor(points) > 1 { Way::Shared } else { Way::Together };
+        }
+        let few = count < w / 2 && divisor(points) >= w;
+        // Two passes over the points, and no more than half as many in lanes without a row or a column.
+        if few || points >= LEAST && alone::shape(points, w).1 <= 3 * points { Way::Alone } else { Way::Together }
+    }
+}
+
+fn tables<T: Num>(points: usize, w: usize, way: Way, real: bool) -> Arc<Tables<T>> {
+    type Cache = Mutex<HashMap<(TypeId, usize, usize, Way, bool), Arc<dyn Any + Send + Sync>>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    let key = (TypeId::of::<T>(), points, w, split, real);
+    let key = (TypeId::of::<T>(), points, w, way, real);
     if let Some(t) = cache.lock().unwrap().get(&key) {
         return t.clone().downcast().unwrap();
     }
     let num = |(c, s): (f64, f64)| (T::from_wide(c), T::from_wide(s));
-    let pair = split.then(|| {
+    let pair = (way == Way::Shared).then(|| {
         let down = divisor(points);
         let along = (0..down * w).flat_map(|i| {
             let (c, s) = num(root(i / w * (i % w), points));
@@ -779,14 +829,15 @@ fn tables<T: Num>(points: usize, w: usize, split: bool, real: bool) -> Arc<Table
             roots: Roots::new(points),
         }
     });
-    let halves = if real {
+    let halves = if real && way != Way::Alone {
         (0..=points / 2).map(|k| num(root(k, 2 * points))).collect()
     } else {
         vec![]
     };
     let t = Arc::new(Tables {
         split: pair,
-        whole: (!split).then(|| Plan::new(points)),
+        alone: (way == Way::Alone).then(|| Alone::new(points, w, real)),
+        whole: (way == Way::Together).then(|| Plan::new(points)),
         halves,
     });
     let mut cache = cache.lock().unwrap();
@@ -821,26 +872,12 @@ fn on_cpu_with<T: Num>(words: &[u32], t: &Transform, isa: Isa) -> Buf {
     let fill = |out: &mut [T]| {
         let h = t.points();
         let w = isa.lanes::<T>();
-        let few = t.count < w / 2 && divisor(h) >= w;
-        // A matrix of one row is no help: only lengths of small factors get here.
-        let split = (h > LONG && divisor(h) > 1) || few;
         let real = !matches!(t.kind, Kind::Complex { .. });
-        let tables = tables::<T>(h, w, split, real);
-        if let Some(plan) = &tables.whole {
-            let step = Step::Whole {
-                plan,
-                halves: &tables.halves,
-            };
+        let tables = tables::<T>(h, w, Way::new(h, t.count, w), real);
+        let whole = tables.whole.as_ref().map(|plan| Step::Whole { plan, halves: &tables.halves });
+        if let Some(step) = whole.or(tables.alone.as_ref().map(Step::Alone)) {
             let (out_len, out) = (out.len(), Ptr(out.as_mut_ptr()));
-            return Job {
-                t: *t,
-                isa,
-                x: &x,
-                out,
-                out_len,
-                step,
-            }
-            .all();
+            return Job { t: *t, isa, x: &x, out, out_len, step }.all();
         }
         for (x, out) in x.chunks_exact(size).zip(out.chunks_exact_mut(size_out)) {
             long(x, out, t, &tables, isa);
@@ -869,8 +906,11 @@ fn chirp_on_cpu<T: Num>(words: &[u32], [n, h, count]: [usize; 3], scale: f64, ta
         Err(_) => bytemuck::pod_collect_to_vec(words).into(),
     };
     let tables: Vec<T> = tables.iter().map(|&v| T::from_wide(v)).collect();
-    let all = self::tables::<T>(h, isa.lanes::<T>(), false, false);
-    let plan = all.whole.as_ref().unwrap();
+    let way = Way::new(h, count, isa.lanes::<T>());
+    let all = self::tables::<T>(h, isa.lanes::<T>(), way, false);
+    let whole = all.whole.as_ref().map(|plan| Step::Chirp { plan, n, tables: &tables });
+    let alone = || all.alone.as_ref().map(|plan| Step::AloneChirp { plan, n, tables: &tables });
+    let step = whole.or_else(alone).expect("a length that fits in the cache");
     filled(words.len(), |out: &mut [T]| {
         Job {
             t: Transform { kind: Kind::Complex { inverse: false }, n, count, scale: scale / h as f64 },
@@ -878,7 +918,7 @@ fn chirp_on_cpu<T: Num>(words: &[u32], [n, h, count]: [usize; 3], scale: f64, ta
             x: &x,
             out_len: out.len(),
             out: Ptr(out.as_mut_ptr()),
-            step: Step::Chirp { plan, n, tables: &tables },
+            step,
         }
         .all()
     })

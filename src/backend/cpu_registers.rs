@@ -26,6 +26,8 @@ pub(super) trait Vector: Copy {
     fn mul_sub(self, b: Self, c: Self) -> Self;
     /// Rows to columns, of the first [`Vector::LEN`] rows.
     fn transpose(m: &mut [Self; MOST]);
+    /// The last lane first.
+    fn reverse(self) -> Self;
     /// The numbers at even and at odd places of `a` and then `b`.
     fn unzip(a: Self, b: Self) -> (Self, Self);
     /// The inverse of [`Vector::unzip`].
@@ -100,6 +102,11 @@ macro_rules! lanes {
                 }
             }
             #[inline(always)]
+            fn reverse(mut self) -> Self {
+                self.0.reverse();
+                self
+            }
+            #[inline(always)]
             fn unzip(a: Self, b: Self) -> (Self, Self) {
                 let (mut even, mut odd) = (a, b);
                 for i in 0..$w / 2 {
@@ -131,7 +138,7 @@ mod x86 {
     macro_rules! vector {
         (
             $v:ident, $t:ident, $len:literal, $splat:ident, $load:ident, $store:ident, $add:ident, $sub:ident,
-            $mul:ident, $mul_add:ident, $mul_sub:ident, $transpose:ident, $unzip:ident, $zip:ident
+            $mul:ident, $mul_add:ident, $mul_sub:ident, $transpose:ident, $reverse:ident, $unzip:ident, $zip:ident
         ) => {
             // SAFETY of all: a function with the instructions calls them, as the trait asks, and the
             // slices are checked.
@@ -175,6 +182,10 @@ mod x86 {
                     unsafe { $transpose(m) }
                 }
                 #[inline(always)]
+                fn reverse(self) -> Self {
+                    unsafe { $reverse(self) }
+                }
+                #[inline(always)]
                 fn unzip(a: Self, b: Self) -> (Self, Self) {
                     unsafe { $unzip(a, b) }
                 }
@@ -187,19 +198,19 @@ mod x86 {
     }
     vector!(
         __m512, f32, 16, _mm512_set1_ps, _mm512_loadu_ps, _mm512_storeu_ps, _mm512_add_ps, _mm512_sub_ps,
-        _mm512_mul_ps, _mm512_fmadd_ps, _mm512_fmsub_ps, transpose_512, unzip_512, zip_512
+        _mm512_mul_ps, _mm512_fmadd_ps, _mm512_fmsub_ps, transpose_512, reverse_512, unzip_512, zip_512
     );
     vector!(
         __m512d, f64, 8, _mm512_set1_pd, _mm512_loadu_pd, _mm512_storeu_pd, _mm512_add_pd, _mm512_sub_pd,
-        _mm512_mul_pd, _mm512_fmadd_pd, _mm512_fmsub_pd, transpose_512d, unzip_512d, zip_512d
+        _mm512_mul_pd, _mm512_fmadd_pd, _mm512_fmsub_pd, transpose_512d, reverse_512d, unzip_512d, zip_512d
     );
     vector!(
         __m256, f32, 8, _mm256_set1_ps, _mm256_loadu_ps, _mm256_storeu_ps, _mm256_add_ps, _mm256_sub_ps,
-        _mm256_mul_ps, _mm256_fmadd_ps, _mm256_fmsub_ps, transpose_256, unzip_256, zip_256
+        _mm256_mul_ps, _mm256_fmadd_ps, _mm256_fmsub_ps, transpose_256, reverse_256, unzip_256, zip_256
     );
     vector!(
         __m256d, f64, 4, _mm256_set1_pd, _mm256_loadu_pd, _mm256_storeu_pd, _mm256_add_pd, _mm256_sub_pd,
-        _mm256_mul_pd, _mm256_fmadd_pd, _mm256_fmsub_pd, transpose_256d, unzip_256d, zip_256d
+        _mm256_mul_pd, _mm256_fmadd_pd, _mm256_fmsub_pd, transpose_256d, reverse_256d, unzip_256d, zip_256d
     );
 
     /// Rows `from`, `from + by`... of four quarters each, to columns `at`, `at + to`...
@@ -215,6 +226,22 @@ mod x86 {
         };
     }
 
+    #[inline(always)]
+    unsafe fn reverse_512(a: __m512) -> __m512 {
+        unsafe { _mm512_permutexvar_ps(_mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0), a) }
+    }
+    #[inline(always)]
+    unsafe fn reverse_512d(a: __m512d) -> __m512d {
+        unsafe { _mm512_permutexvar_pd(_mm512_setr_epi64(7, 6, 5, 4, 3, 2, 1, 0), a) }
+    }
+    #[inline(always)]
+    unsafe fn reverse_256(a: __m256) -> __m256 {
+        unsafe { _mm256_permutevar8x32_ps(a, _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0)) }
+    }
+    #[inline(always)]
+    unsafe fn reverse_256d(a: __m256d) -> __m256d {
+        unsafe { _mm256_permute4x64_pd::<0x1B>(a) }
+    }
     #[inline(always)]
     unsafe fn transpose_512(m: &mut [__m512; MOST]) {
         unsafe {
