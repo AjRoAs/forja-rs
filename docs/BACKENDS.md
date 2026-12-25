@@ -466,6 +466,8 @@ En los demás casos, y en ARM y WebAssembly, los de coma flotante van por `gemm`
 - **`Rng` da solo la semilla:** cada tensor gasta un número suyo, sea cual sea su tamaño.
 - **Cambio de diciembre de 2026:** una semilla da números distintos que en versiones anteriores, también en los pesos iniciales de las capas y en el dropout. Un entrenamiento reanudado desde un checkpoint anterior sigue, pero no repite el que se habría hecho sin parar. Los pesos guardados no cambian.
 - **`categorical`:** hasta 8 clases por fila, en el dispositivo: cada clase espera un tiempo al azar, más corto cuanto mayor es su peso, y gana la primera. Con más, en la CPU. Lee el resultado para rechazar pesos negativos o no finitos.
+- **`categorical` por partes:** cada fila se reparte en trozos de hasta 1024 clases y sus ganadoras compiten otra vez. En GPU, trozos vecinos leen clases vecinas: con un tramo seguido para cada uno, la caché de la Radeon 880M no daba abasto y tardaba 10 veces más.
+- **Vulkan en la RTX 5060 Ti:** estos kernels usan grupos de 128 hilos, no de 64. Llenar 16,8 millones de valores baja de 0,19 a 0,16 ms, lo mismo que tarda en escribir una constante: ahí manda la memoria. Lo que queda por encima de CUDA es enviar el trabajo y esperarlo, unos 0,02 ms.
 - **Pesos menores de 1,2e-38** cuentan como 0 en `categorical`, porque algunas GPU los toman por 0.
 - **No sirven para criptografía.** El generador es el final de MurmurHash3 sobre una sucesión aritmética; pasa SmallCrush de TestU01 en 7 configuraciones. BigCrush no se ha ejecutado.
 

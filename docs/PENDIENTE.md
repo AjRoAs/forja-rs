@@ -146,7 +146,6 @@ Detalle en su [README](../crates/forja-train/README.md#límites).
 - **Métricas en el navegador:** las de `forja-metrics` leen tensores al acumular y no tienen versión
   `_async`, así que no funcionan en WebGPU. BLEU y ROUGE no tokenizan: separan por espacios.
 - **Pesos de A-FINE:** son CC BY-NC-SA 4.0; no hay otros de uso comercial.
-- **Dropout y lotes de longitud variable en CUDA** (tarjeta `t_21b54614`, es del núcleo): el ejemplo de texto tarda 48-74 ms por lote porque la máscara de dropout sale de la CPU y la memoria de cada tamaño nuevo se pide al controlador.
 - Probarlo en Windows y macOS: las señales y el panel solo se han ejecutado en Linux.
 
 ## Refuerzo: lo que falta en `forja-rl`
