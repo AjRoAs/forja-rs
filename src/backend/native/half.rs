@@ -45,6 +45,9 @@ const PTX: &str = include_str!("../../../assets/cuda/half.ptx");
 const CONV_WORK: usize = 1 << 24;
 /// The same for products of `F32` matrices and cuBLAS.
 const PRODUCT_WORK: usize = 1 << 24;
+/// Values of the results of several matrices from which the kernels of forja win again, by 10 to 30 %
+/// on an RTX 5060 Ti: cuBLAS gets nothing from the batch. One matrix alone stays with cuBLAS.
+const BATCH_RESULTS: usize = 1 << 19;
 /// Windows multiplied at a time: at least so many, and otherwise as many as fit in these bytes.
 /// cuBLAS is up to twice slower with much longer matrices.
 const COLUMNS: usize = 8192;
@@ -100,6 +103,9 @@ impl Native {
     /// Whether cuBLAS, if there is one, multiplies matrices of `F32` sooner than the kernels of forja.
     /// Those win while the inner axis is short, unless the matrix units do the work.
     pub(super) fn library_pays(&self, [batch, m, k, n]: [usize; 4], tf32: bool) -> bool {
+        if !tf32 && batch > 1 && n >= 128 && batch * m * n >= BATCH_RESULTS {
+            return false;
+        }
         // Vectors have kernels of their own.
         batch * m * k * n >= PRODUCT_WORK && m.min(n) >= 32 && k >= if tf32 { 32 } else { 128 }
     }
