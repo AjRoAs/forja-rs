@@ -230,7 +230,8 @@ pub fn steps(n: usize, right: Right, items: usize) -> Vec<Step> {
     // Subtracts what `blocks` blocks from `k` on have to do with an area.
     let subtract = |push: Push, [top, bottom, left, end]: Area, k: usize, blocks: usize| {
         let (high, wide) = (bottom - top, end - left);
-        if high.min(wide) >= LARGE {
+        // Those tiles read whole blocks: rows past the end would bring what is in memory after them.
+        if high.min(wide) >= LARGE && k + blocks * BLOCK <= n {
             let (down, across) = (high.div_ceil(128), wide.div_ceil(128));
             // As those that run next to a panel, whose number begins with the second group.
             let params = [0, 0, top, bottom, left, end, across, 1, k];
@@ -2351,5 +2352,31 @@ idx bi = lane / 16u; idx bj = lane % 16u;
         atomic: false,
         swapped: false,
         body: s,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`tile`] reads whole blocks. With the last one, which may have fewer rows, it read past the
+    /// end of the matrix: 0 times what was there, and so NaN now and then.
+    #[test]
+    fn large_tiles_only_read_whole_blocks() {
+        let mut seen = 0;
+        for n in [1088, 1100, 2049, 2112, 2113, 3000, 4096, 4099] {
+            for right in [Right::None, Right::Columns(1), Right::Columns(2000), Right::Identity] {
+                for step in steps(n, right, 256) {
+                    let blocks = match step.kernel {
+                        Kernel::Large(blocks) => blocks,
+                        Kernel::Panel(_, _, _, Tile { blocks, .. }) if step.groups > 1 => blocks,
+                        _ => continue,
+                    };
+                    assert!(step.params[10] + blocks * BLOCK <= n, "order {n}");
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 0);
     }
 }
