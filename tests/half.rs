@@ -492,6 +492,38 @@ fn the_fast_way_is_taken_without_asking() {
     }
 }
 
+/// Large results, long inner axes and sizes that fill no tile, with whole numbers: a value from a wrong
+/// place is off by one or more, and no route rounds these sums.
+#[test]
+fn products_of_whole_numbers_are_exact() {
+    let _alone = alone();
+    let mut rng = Rng::new(77);
+    let cpu = Device::cpu();
+    let mut whole = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu).round().clamp(-1.0, 1.0);
+    let sizes = [[1, 1500, 130, 1411], [1, 37, 3001, 50], [3, 129, 70, 257], [1, 512, 256, 512], [2, 16, 1024, 8], [1, 1, 40, 900]];
+    for [batch, m, k, n] in sizes {
+        for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
+            let side = |rows: usize, cols: usize, t: bool| if t { [batch, cols, rows] } else { [batch, rows, cols] };
+            let (a, b) = (whole(&side(m, k, ta)), whole(&side(k, n, tb)));
+            let want = a.matmul_transposed(&b, ta, tb).to_vec();
+            for dev in devices() {
+                for ty in [DType::F16, DType::BF16, DType::F32] {
+                    if ty == DType::F32 && !dev.set_tf32(true) {
+                        continue;
+                    }
+                    let [a, b] = [&a, &b].map(|t| t.to_device(&dev).to_dtype(ty));
+                    let got = a.matmul_transposed(&b, ta, tb);
+                    dev.set_tf32(false);
+                    let got = got.to_dtype(DType::F32).to_vec();
+                    let off = got.iter().zip(&want).position(|(x, y)| !((x - y).abs() < 1e-3));
+                    let at = off.map(|i| (i, got[i], want[i]));
+                    assert_eq!(at, None, "{batch}x{m}x{k}x{n} {ta} {tb} {ty:?} on {}", dev.name());
+                }
+            }
+        }
+    }
+}
+
 /// Weights as they are stored go to the matrix units of Vulkan without a copy of them: any number of
 /// rows, blocks that share scales, and values far from 1 on both sides.
 #[test]

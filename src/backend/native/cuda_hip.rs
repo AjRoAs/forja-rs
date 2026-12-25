@@ -570,14 +570,15 @@ impl Driver for Gpu {
                 let mut targets = vec![self.capability, 75, 50];
                 targets.dedup();
                 let compile = || {
-                    let mut result = Err(Error::Device("no target".into()));
+                    let mut first = None;
                     for t in targets {
-                        result = rtc.compile_source(&source, &[&format!("--gpu-architecture=compute_{t}")]);
-                        if result.is_ok() {
-                            break;
+                        match rtc.compile_source(&source, &[&format!("--gpu-architecture=compute_{t}")]) {
+                            Ok(code) => return Ok(code),
+                            // Those after it may only say that the target is too old.
+                            Err(e) => first = first.or(Some(e)),
                         }
                     }
-                    result
+                    Err(first.expect("there is a target"))
                 };
                 let target = format!("compute {}", self.capability);
                 compiled("cuda", &target, &source, compile, load)?
@@ -600,8 +601,11 @@ impl Driver for Gpu {
         self.let_go();
         self.solver.get_or_init(solver::Solver::open).as_ref()
     }
-    fn pairs(&self) -> bool {
-        self.api == "HIP"
+    fn instruction(&self) -> Option<Instruction> {
+        match self.api {
+            "HIP" => Some(Instruction::Pairs),
+            _ => (self.capability >= 80).then_some(Instruction::Tensor),
+        }
     }
     fn blas(&self) -> Option<&dyn cublas::Products> {
         self.current.make().ok()?;
@@ -611,11 +615,18 @@ impl Driver for Gpu {
             }
             Some(Box::new(rocblas::Blas::open().ok()?))
         };
+        // Opening a library waits for the GPU, which never ends while launches are held back.
+        if self.blas.get().is_none() {
+            self.let_go();
+        }
         self.blas.get_or_init(open).as_deref()
     }
     fn dnn(&self) -> Option<&cudnn::Dnn> {
         if self.api != "CUDA" || self.current.make().is_err() {
             return None;
+        }
+        if self.dnn.get().is_none() {
+            self.let_go();
         }
         self.dnn.get_or_init(|| cudnn::Dnn::open().ok()).as_ref()
     }
@@ -1003,7 +1014,12 @@ impl Rtc {
 /// PTX of a whole program for the oldest cards.
 #[cfg(test)]
 pub(super) fn ptx(source: &str) -> Result<String> {
-    let ptx = nvrtc()?.compile_source(source, &["--gpu-architecture=compute_50"])?;
+    ptx_for(50, source)
+}
+
+/// The same for GPUs from the compute capability `target / 10` on.
+pub(super) fn ptx_for(target: usize, source: &str) -> Result<String> {
+    let ptx = nvrtc()?.compile_source(source, &[&format!("--gpu-architecture=compute_{target}")])?;
     let text = String::from_utf8(ptx).map_err(|e| Error::Device(e.to_string()))?;
     Ok(text.trim_end_matches('\0').into())
 }

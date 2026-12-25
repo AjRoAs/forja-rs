@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 /// PTX of every kernel for `compute_50`, each after a line with its name: the test
 /// `build_aggregate_ptx` writes it.
 const PTX: &str = include_str!("../../../assets/cuda/aggregate.ptx");
-const MARK: &str = "//# ";
+pub(super) const MARK: &str = "//# ";
 
 /// The kernels, by stored type, statistic and direction.
 fn kernels() -> &'static [Option<Kernel>] {

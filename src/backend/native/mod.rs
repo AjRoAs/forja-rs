@@ -30,6 +30,7 @@ mod pool;
 mod recurrent;
 mod rocblas;
 mod timing;
+mod units;
 
 pub use cuda_hip::{cuda, hip};
 pub(crate) use cuda_hip::{cuda_devices, hip_devices};
@@ -37,6 +38,7 @@ pub use opencl::opencl;
 pub(crate) use opencl::opencl_devices;
 pub(crate) use ccl::{Comm, Exchange, exchange_all};
 pub use timing::Stamp;
+pub use units::Instruction;
 
 use super::*;
 use crate::Error;
@@ -371,9 +373,13 @@ pub trait Driver: Send + Sync {
     fn dnn(&self) -> Option<&cudnn::Dnn> {
         None
     }
+    /// Its instruction for products in half precision, which the kernels of [`units`] use.
+    fn instruction(&self) -> Option<Instruction> {
+        None
+    }
     /// Whether an instruction multiplies two pairs of `F16` and adds them up in `F32`.
     fn pairs(&self) -> bool {
-        false
+        self.instruction() == Some(Instruction::Pairs)
     }
 }
 
@@ -1032,10 +1038,10 @@ impl Backend for Native {
     }
 
     fn half_products(&self, _ty: DType) -> bool {
-        self.0.driver.blas().is_some()
+        self.units().is_some()
     }
     fn set_tf32(&self, on: bool) -> bool {
-        let can = self.0.driver.blas().is_some_and(|b| b.wide());
+        let can = self.units().is_some_and(|u| u.tf32());
         self.0.tf32.store(on && can, Ordering::Relaxed);
         can
     }

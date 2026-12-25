@@ -49,6 +49,8 @@ const HOST_UNIFIED_MEMORY: c_uint = 0x1035;
 const GLOBAL_MEM_SIZE: c_uint = 0x101F;
 /// `cl_amd_device_attribute_query`: the KiB free, and those of the largest block.
 const GLOBAL_FREE_MEMORY_AMD: c_uint = 0x4039;
+/// `cl_nv_device_attribute_query`: the first number of the compute capability, 8 since Ampere.
+const COMPUTE_CAPABILITY_MAJOR_NV: c_uint = 0x4000;
 const SINGLE_FP_CONFIG: c_uint = 0x101B;
 /// Bit of `SINGLE_FP_CONFIG`: division and square root can round as IEEE 754 asks.
 const EXACT_DIVISION: u64 = 1 << 7;
@@ -177,6 +179,8 @@ struct OpenCl {
     name: String,
     group: usize,
     unified: bool,
+    /// Whether it has tensor cores with the instructions of [`units`].
+    tensor: bool,
     context: Handle,
     device: Handle,
     side: usize,
@@ -217,6 +221,9 @@ pub fn opencl(index: usize) -> Result<Native> {
             (&raw mut unified).cast(),
             null.cast(),
         );
+        let mut major: c_uint = 0;
+        // Only NVIDIA answers.
+        (cl.device_info)(device, COMPUTE_CAPABILITY_MAJOR_NV, size_of::<c_uint>(), (&raw mut major).cast(), null.cast());
         let side = if max_group >= 256 { 16 } else { 8 };
         let context = (cl.context)(std::ptr::null(), 1, &device, null, null, &mut status);
         check("clCreateContext", status)?;
@@ -241,6 +248,7 @@ pub fn opencl(index: usize) -> Result<Native> {
             name,
             group: side * side,
             unified: unified != 0,
+            tensor: major >= 8 && max_group >= 256,
             context,
             device,
             side,
@@ -345,6 +353,9 @@ impl Driver for OpenCl {
     // Only where they have been tried.
     fn factors(&self) -> bool {
         !self.unified && self.group == 256 && self.name.contains("NVIDIA")
+    }
+    fn instruction(&self) -> Option<Instruction> {
+        self.tensor.then_some(Instruction::Tensor)
     }
     fn slow_memory(&self) -> bool {
         self.unified

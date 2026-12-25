@@ -78,6 +78,13 @@ struct Handle(*mut c_void);
 // SAFETY: a cuBLAS handle may move between threads that have its context current.
 unsafe impl Send for Handle {}
 
+impl Dense {
+    /// The address of the first element, of type `ty`, where buffers are addresses.
+    pub fn first(&self, ty: DType) -> u64 {
+        self.mem + self.at as u64 * if ty == DType::F32 { 4 } else { 2 }
+    }
+}
+
 /// The types of a product: of its operands, of its result, which is the same or `F32`, and whether
 /// `F32` operands may be rounded to TF32. Sums are in `F32`.
 #[derive(Clone, Copy)]
@@ -100,6 +107,8 @@ pub trait Products: Send + Sync {
 #[derive(Clone, Copy)]
 pub struct Dense {
     pub mem: u64,
+    /// Elements before the first one.
+    pub at: usize,
     /// Elements from one row to the next, and from one matrix of the batch to the next.
     pub row: usize,
     pub batch: usize,
@@ -191,14 +200,14 @@ impl Products for Blas {
                     int(m)?,
                     int(k)?,
                     (&raw const one).cast(),
-                    b.mem as *const c_void,
+                    b.first(types.of) as *const c_void,
                     ty,
                     int(b.row)?,
-                    a.mem as *const c_void,
+                    a.first(types.of) as *const c_void,
                     ty,
                     int(a.row)?,
                     (&raw const zero).cast(),
-                    c.mem as *mut c_void,
+                    c.first(types.to) as *mut c_void,
                     to,
                     int(c.row)?,
                     compute,
@@ -217,16 +226,16 @@ impl Products for Blas {
                 int(m)?,
                 int(k)?,
                 (&raw const one).cast(),
-                b.mem as *const c_void,
+                b.first(types.of) as *const c_void,
                 ty,
                 int(b.row)?,
                 b.batch as c_longlong,
-                a.mem as *const c_void,
+                a.first(types.of) as *const c_void,
                 ty,
                 int(a.row)?,
                 a.batch as c_longlong,
                 (&raw const zero).cast(),
-                c.mem as *mut c_void,
+                c.first(types.to) as *mut c_void,
                 to,
                 int(c.row)?,
                 c.batch as c_longlong,

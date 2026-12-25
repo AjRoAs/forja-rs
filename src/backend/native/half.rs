@@ -2,6 +2,7 @@
 //! those of `F16` or `BF16` operands, which only they compute faster than `F32`.
 
 use super::cublas::{Dense, Products, Types};
+use super::units::Units;
 use super::*;
 
 /// The windows of an image `[c, *size]` as the columns of a matrix, some at a time, with zeros
@@ -53,9 +54,10 @@ const BATCH_RESULTS: usize = 1 << 19;
 const COLUMNS: usize = 8192;
 const CHUNK: usize = 16 << 20;
 
-fn dense(mem: u64, rows: usize, cols: usize, flip: bool) -> Dense {
+pub(super) fn dense(mem: u64, rows: usize, cols: usize, flip: bool) -> Dense {
     Dense {
         mem,
+        at: 0,
         row: cols,
         batch: rows * cols,
         flip,
@@ -99,6 +101,28 @@ impl Native {
         self.check("product", done);
     }
 
+    /// `C = A B` where `c` says.
+    fn product_into(&self, units: Units, types: Types, [a, b, c]: [Dense; 3], sizes: [usize; 4]) {
+        match units {
+            Units::Library(blas) => self.library_product(blas, types, [a, b, c], sizes),
+            Units::Own => {
+                self.units_product(types, [a, b], Some(c), sizes);
+            }
+        }
+    }
+
+    /// `C = A B`, dense, in a buffer of its own.
+    fn half_product(&self, units: Units, types: Types, [a, b]: [Dense; 2], sizes: [usize; 4]) -> Buf {
+        let [batch, m, _, n] = sizes;
+        match units {
+            Units::Library(blas) => {
+                let out = self.alloc(types.to.words(batch * m * n));
+                self.library_product(blas, types, [a, b, dense(out.mem, m, n, false)], sizes);
+                Arc::new(out)
+            }
+            Units::Own => self.units_product(types, [a, b], None, sizes).expect("a new buffer was asked for"),
+        }
+    }
 
     /// Whether cuBLAS, if there is one, multiplies matrices of `F32` sooner than the kernels of forja.
     /// Those win while the inner axis is short, unless the matrix units do the work.
@@ -123,7 +147,12 @@ impl Native {
         if !self.library_pays(sizes, tf32) {
             return false;
         }
-        let Some(blas) = self.0.driver.blas().filter(|b| b.wide()) else { return false };
+        let units = match self.units() {
+            Some(Units::Library(blas)) if blas.wide() => Units::Library(blas),
+            // In exact `F32` the matrix units do nothing, and a small result would leave the GPU idle.
+            Some(Units::Own) if tf32 && batch * m * n >= 1 << 16 => Units::Own,
+            _ => return false,
+        };
         // B comes as `n x k`: reading it as `k x n` is the transpose.
         let matrix = |mem: u64, o: &Operand, turned: bool| {
             let one = |axes: &[usize; 5]| axes[0] == 1 && axes[2] == 0 && axes[3] == 0;
@@ -136,31 +165,27 @@ impl Native {
                 (1, col) => (col, !turned),
                 _ => return None,
             };
-            Some(Dense { mem: mem + 4 * o.offset as u64, row: step, batch: o.batch, flip })
+            Some(Dense { mem, at: o.offset, row: step, batch: o.batch, flip })
         };
         let (Some(a), Some(b), Some(c)) = (matrix(a, sa, false), matrix(b, sb, true), matrix(out, c, false)) else {
             return false;
         };
         let types = Types { of: DType::F32, to: DType::F32, tf32 };
-        if c.flip {
-            // C^T = B^T A^T.
-            let turn = |x: Dense| Dense { flip: !x.flip, ..x };
-            self.library_product(blas, types, [turn(b), turn(a), turn(c)], [batch, n, k, m]);
-        } else {
-            self.library_product(blas, types, [a, b, c], sizes);
-        }
+        // C^T = B^T A^T.
+        let turn = |x: Dense| Dense { flip: !x.flip, ..x };
+        let (matrices, sizes) =
+            if c.flip { ([turn(b), turn(a), turn(c)], [batch, n, k, m]) } else { ([a, b, c], sizes) };
+        self.product_into(units, types, matrices, sizes);
         true
     }
 
     pub(super) fn half_matmul(&self, a: &Buf, b: &Buf, [of, to]: [DType; 2], d: MatMul) -> Option<Buf> {
-        let blas = self.0.driver.blas()?;
+        let units = self.units()?;
         let MatMul { batch, m, k, n, ta, tb } = d;
-        let out = self.alloc(to.words(batch * m * n));
         let sides = |rows, cols, flip| if flip { (cols, rows) } else { (rows, cols) };
         let ((ar, ac), (br, bc)) = (sides(m, k, ta), sides(k, n, tb));
-        let matrices = [dense(raw(a), ar, ac, ta), dense(raw(b), br, bc, tb), dense(out.mem, m, n, false)];
-        self.library_product(blas, Types { of, to, tf32: false }, matrices, [batch, m, k, n]);
-        Some(Arc::new(out))
+        let matrices = [dense(raw(a), ar, ac, ta), dense(raw(b), br, bc, tb)];
+        Some(self.half_product(units, Types { of, to, tf32: false }, matrices, [batch, m, k, n]))
     }
 
     /// [`Backend::conv`]: through cuDNN if it is there and returns the type asked for, or else, for
@@ -210,12 +235,13 @@ impl Native {
     /// The windows go through memory, some at a time, except for kernels of one element: the image is
     /// then already the matrix.
     fn conv_windows(&self, x: &Buf, weight: &Buf, [of, into]: [DType; 2], c: &Convolution) -> Option<Buf> {
-        let blas = self.0.driver.blas()?;
-        if blas.wide() && c.plain_3x3() && winograd_wins(c) {
+        let units = self.units()?;
+        let nvidia = !self.0.driver.pairs();
+        if nvidia && c.plain_3x3() && winograd_wins(c) {
             return None;
         }
         // cuBLAS cuts long inner axes and keeps what it has so far in the type of the result.
-        let to = if blas.wide() { DType::F32 } else { into };
+        let to = if nvidia && units.library() { DType::F32 } else { into };
         let types = Types { of, to, tf32: of == DType::F32 };
         let bytes = |ty: DType| if ty == DType::F32 { 4 } else { 2 };
         let (k, plane, axes) = (c.taps(), c.plane(), c.axes()?);
@@ -235,8 +261,7 @@ impl Native {
                 // Kept until the product is launched: then its memory can be used again.
                 let part;
                 let matrix = if plain {
-                    let mem = raw(x) + (bytes(of) * (i * image + first)) as u64;
-                    Dense { mem, row: plane, batch: 0, flip: false }
+                    Dense { mem: raw(x), at: i * image + first, row: plane, batch: 0, flip: false }
                 } else {
                     let groups = words.div_ceil(self.0.driver.group() * 8);
                     let head = [words, groups, columns, first, i * image];
@@ -245,9 +270,9 @@ impl Native {
                     self.launch(copy, &[part.mem, raw(x)], p, k * groups);
                     dense(part.mem, k, per * words, false)
                 };
-                let mem = out.mem + (bytes(to) * (i * c.out * plane + first)) as u64;
-                let result = Dense { mem, row: plane, batch: 0, flip: false };
-                self.library_product(blas, types, [kernel, matrix, result], [1, c.out, k, columns]);
+                let result = Dense { mem: out.mem, at: i * c.out * plane + first, row: plane, batch: 0, flip: false };
+                let sizes = [1, c.out, k, columns];
+                self.product_into(units, types, [kernel, matrix, result], sizes);
             }
         }
         let out: Buf = Arc::new(out);
@@ -263,7 +288,7 @@ impl Native {
         a: &Attention,
         ty: DType,
     ) -> Option<Buf> {
-        let blas = self.0.driver.blas()?;
+        let units = self.units()?;
         let &Attention {
             batch,
             heads,
@@ -290,24 +315,12 @@ impl Native {
         let q = stored(q, DType::F32, all * m * d);
         let [k, v] = [k, v].map(|b| stored(b, a.dtype, all * room * d));
         let kept = |b: &Buf, flip| dense(raw(b), room, d, flip);
-        let scores = self.alloc(all * m * tk);
-        let matrices = [
-            dense(raw(&q), m, d, false),
-            kept(&k, true),
-            dense(scores.mem, m, tk, false),
-        ];
-        self.library_product(blas, types, matrices, [all, m, d, tk]);
-        let scores: Buf = Arc::new(scores);
+        let matrices = [dense(raw(&q), m, d, false), kept(&k, true)];
+        let scores = self.half_product(units, types, matrices, [all, m, d, tk]);
         self.softmax_scores(&scores, a);
         let scores = stored(&scores, DType::F32, all * m * tk);
-        let out = self.alloc(all * m * d);
-        let matrices = [
-            dense(raw(&scores), m, tk, false),
-            kept(&v, false),
-            dense(out.mem, m, d, false),
-        ];
-        self.library_product(blas, types, matrices, [all, m, tk, d]);
-        Some(Arc::new(out))
+        let matrices = [dense(raw(&scores), m, tk, false), kept(&v, false)];
+        Some(self.half_product(units, types, matrices, [all, m, tk, d]))
     }
 }
 
