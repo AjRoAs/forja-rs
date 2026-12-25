@@ -839,6 +839,9 @@ pub(crate) fn hash(text: &str) -> u64 {
     bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
+/// Writes the piece of some data that starts at a byte.
+pub type Fill<'a> = &'a mut dyn FnMut(usize, &mut [u8]) -> Result<()>;
+
 pub trait Backend: Send + Sync {
     fn name(&self) -> String;
     /// The backend itself, for one that recognizes others of its kind to copy straight between
@@ -887,6 +890,12 @@ pub trait Backend: Send + Sync {
         None
     }
     fn upload(&self, words: Vec<u32>) -> Buf;
+    /// A buffer of `bytes` bytes that `fill` writes in pieces, each given by where it starts and the place for
+    /// it, in order. For what comes from a file: it is copied to the device while the next piece is read.
+    /// `None` without a shorter way than [`Backend::upload`].
+    fn upload_with(&self, _bytes: usize, _fill: Fill) -> Option<Result<Buf>> {
+        None
+    }
     /// A table that `make` gives, such as the roots of a Fourier transform. GPUs keep the last ones, by a
     /// key that no other table has: writing and uploading one took longer than a short transform.
     fn table(&self, _key: [u32; 4], make: &dyn Fn() -> Vec<u32>) -> Buf {

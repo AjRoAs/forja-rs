@@ -51,8 +51,11 @@ impl Native {
         rows: &[usize],
     ) -> Option<Vec<Buf>> {
         let s = shape(m, k, self.0.driver.slow_memory());
-        let widens = |n: usize| widen_packed(ty, m, n * k, self.0.driver.packed_rows());
         let few = (2..=MOST).contains(&ws.len()) && ws.len() == rows.len();
+        let widens = |n: usize| widen_packed(ty, m, n * k, self.0.driver.packed_rows());
+        if few && !rows.iter().any(|&n| widens(n)) && let Some(done) = self.streamed(a, ws, ty, [m, k], rows) {
+            return Some(done);
+        }
         // The GPUs that share the memory of the host are small: one product fills them.
         if !few
             || s.form != "PACKED"
@@ -137,7 +140,7 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/joined.ptx");
         std::fs::write(
             path,
-            fingerprint() + &packed::programs(&all().collect::<Vec<_>>()),
+            fingerprint() + &packed::programs(50, &all().collect::<Vec<_>>()),
         )
         .unwrap();
     }

@@ -85,7 +85,8 @@ fn a_layer_takes_few_launches() {
                 .collect();
             let count: u64 = kernels.iter().map(|k| k.1).sum();
             // Small GPUs that share the memory of the host do not join products.
-            let most = if kernels.iter().any(|k| k.0.starts_with("joined")) {
+            let joins = |name: &str| ["joined", "few", "split"].iter().any(|s| name.starts_with(s));
+            let most = if kernels.iter().any(|k| joins(&k.0)) {
                 8
             } else {
                 11

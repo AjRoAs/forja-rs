@@ -339,6 +339,72 @@ fn products_with_packed_weights_are_exact_on_gpus() {
     }
 }
 
+/// Matrices from a million weights on, which CUDA multiplies with the tensor cores after cutting every
+/// activation in two halves: no worse than `F32`, also when an activation is much larger than the others
+/// of its row, or all are tiny. The bound is relative to the sizes of both rows, as rounding is.
+#[test]
+fn large_products_keep_the_precision_of_f32() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(25);
+    let gpus: Vec<Device> = devices().into_iter().filter(|dev| !on_host(dev)).collect();
+    if gpus.is_empty() {
+        return;
+    }
+    let (k, n) = (2560, 419);
+    for (_, dtype) in PACKED {
+        let some = pack(&Tensor::randn(&[32, k], &mut rng, &cpu), dtype);
+        // Neighbours differ, so that a row of another place shows.
+        let order: Vec<u32> = (0..n as u32).map(|j| (j * 7 + j / 32) % 32).collect();
+        let w = some.select(&order);
+        let wide = some.to_dtype(DType::F32).to_vec();
+        for m in [1, 3, 8, 9, 17, 40] {
+            let mut x = Tensor::randn(&[m, k], &mut rng, &cpu).to_vec();
+            x[k / 3] *= 3e4;
+            for (i, row) in x.chunks_mut(k).enumerate() {
+                let by = [1.0, 1e-30, 1e25, 3.0][i % 4];
+                row.iter_mut().for_each(|v| *v *= by);
+            }
+            if m > 8 {
+                x[8 * k..9 * k].fill(0.0);
+            }
+            let x = Tensor::from_vec(x, &[m, k], &cpu);
+            let rows = x.to_vec();
+            let size = |v: &[f32]| v.iter().map(|&v| v as f64 * v as f64).sum::<f64>().sqrt();
+            for dev in &gpus {
+                let (a, b) = (x.to_device(dev), w.to_device(dev));
+                let y = a.matmul_t(&b).to_vec();
+                // `y` is the product with `count` rows of `w` from `first` on.
+                let check = |y: &[f32], first: usize, count: usize| {
+                    for (i, row) in rows.chunks(k).enumerate() {
+                        for (r, base) in wide.chunks(k).enumerate() {
+                            let exact: f64 = row.iter().zip(base).map(|(&a, &b)| a as f64 * b as f64).sum();
+                            let bound = 2e-7 * size(row) * size(base);
+                            for j in (0..count).filter(|&j| order[first + j] as usize == r) {
+                                let got = y[i * count + j] as f64;
+                                let place = format!("{dtype:?} {m} rows on {dev:?}, [{i}, {first} + {j}]");
+                                assert!((got - exact).abs() <= bound, "{place}: {got} for {exact}");
+                            }
+                        }
+                    }
+                };
+                check(&y, 0, n);
+                // Several matrices at once. The large one gives the same bits as alone; small ones alone may
+                // go through another kernel, which adds in another order.
+                if m == 1 || m == 9 {
+                    let parts = [b.narrow(0, 0, 200), b.narrow(0, 200, 19), b.narrow(0, 219, 200)];
+                    let each = a.matmul_t_each(&[&b, &parts[0], &parts[1]]);
+                    assert_eq!(each[0].to_vec(), y, "{dtype:?} {m} rows on {dev:?}");
+                    let again = a.matmul_t_each(&[&b, &parts[2]]);
+                    assert_eq!(again[0].to_vec(), y, "{dtype:?} {m} rows on {dev:?}");
+                    for (part, first, count) in [(&each[1], 0, 200), (&each[2], 200, 19), (&again[1], 219, 200)] {
+                        check(&part.to_vec(), first, count);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The NPU gets bf16 weights as they are, and must not lose more than with `F32` ones.
 #[test]
 fn large_bf16_products_equal_the_wide_ones() {

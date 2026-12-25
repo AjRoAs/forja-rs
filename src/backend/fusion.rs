@@ -658,6 +658,9 @@ impl Backend for Fuser {
     fn upload(&self, words: Vec<u32>) -> Buf {
         self.inner.upload(words)
     }
+    fn upload_with(&self, bytes: usize, fill: Fill) -> Option<Result<Buf>> {
+        self.inner.upload_with(bytes, fill)
+    }
     fn table(&self, key: [u32; 4], make: &dyn Fn() -> Vec<u32>) -> Buf {
         self.inner.table(key, make)
     }

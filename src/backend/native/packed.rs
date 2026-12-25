@@ -10,7 +10,7 @@ const PTX: &str = include_str!("../../../assets/cuda/packed.ptx");
 pub(super) const MARK: &str = "// ==== ";
 
 /// Names of the types in `packed.c`, and what `kernels.c` calls them.
-const TYPES: [(DType, &str); 24] = [
+pub(super) const TYPES: [(DType, &str); 24] = [
     (DType::F16, "F16"),
     (DType::BF16, "BF16"),
     (DType::Q8_0, "Q8_0"),
@@ -72,8 +72,8 @@ pub(super) fn name(ty: &str, s: Shape) -> String {
     format!("{}_{}_{}", s.form, ty, s.rows).to_lowercase()
 }
 
-/// The program of one kernel, without the prelude.
-pub(super) fn source(ty: &str, s: Shape) -> String {
+/// What a program that reads a storage type needs of `kernels.c`.
+pub(super) fn types_source(ty: &str) -> String {
     let macros = part("#ifdef __OPENCL_VERSION__\n#define SHARED", "#ifdef __HIP__\n// AMD gives");
     let types = part("// ---- Storage types ----", "// ---- Element types without blocks ----");
     // The table of the grids is long, and the other types only need its name.
@@ -85,7 +85,12 @@ pub(super) fn source(ty: &str, s: Shape) -> String {
         format!("{names}#define LEVELS ((GLOBAL const ushort*)0)\n")
     };
     let unroll = "#define UNROLL _Pragma(\"unroll\")\n";
-    format!("{macros}{unroll}{grids}{types}{SOURCE}\n{}({}, T_{ty}, {})\n", s.form, name(ty, s), s.rows)
+    format!("{macros}{unroll}{grids}{types}")
+}
+
+/// The program of one kernel, without the prelude.
+pub(super) fn source(ty: &str, s: Shape) -> String {
+    format!("{}{SOURCE}\n{}({}, T_{ty}, {})\n", types_source(ty), s.form, name(ty, s), s.rows)
 }
 
 /// The PTX of a kernel in a file with many.
@@ -97,6 +102,9 @@ pub(super) fn embedded(ptx: &'static str, name: &str) -> Option<&'static str> {
 
 impl Native {
     pub(super) fn packed_product(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {
+        if let Some(mut done) = self.streamed(a, &[w], ty, [m, k], &[n]) {
+            return done.pop();
+        }
         let s = shape(m, k, self.0.driver.slow_memory());
         // An item of `packed` takes 4 rows of weights.
         if s.form == "PACKED" && n < 4 {
@@ -110,23 +118,12 @@ impl Native {
             ..Default::default()
         })?;
         let across = across(self.0.driver.group(), s);
-        let out = self.alloc(m * n);
         let along = m.div_ceil(s.rows);
         let p = params([m, k, n, along]);
-        // Large results are mostly read by the host, which can start with the first columns.
-        let large = 4 * m * n >= early::LARGE && n.is_multiple_of(across) && s.form == "PACKED" && self.0.driver.marks();
-        let step = if large { n.div_ceil(early::PARTS).next_multiple_of(across) } else { n };
-        let (a, w) = (raw(a), raw(w));
-        let mut ends = Vec::new();
-        for from in (0..n).step_by(step) {
-            let to = (from + step).min(n);
-            let mems = [out.mem + 4 * from as u64, a, w + ty.bytes(from * k) as u64];
-            self.launch(index, &mems, p, along * (to - from).div_ceil(across));
-            if large {
-                ends.push((to, self.check("a mark", self.0.driver.mark())));
-            }
-        }
-        Some(Arc::new(if ends.is_empty() { out } else { self.in_parts(out, m, n, ends) }))
+        Some(self.in_columns(m, n, along, across, |out, from, groups| {
+            let mems = [out, raw(a), raw(w) + ty.bytes(from * k) as u64];
+            self.launch(index, &mems, p, groups);
+        }))
     }
 }
 
@@ -142,11 +139,12 @@ pub(super) fn all() -> impl Iterator<Item = (String, String)> {
     })
 }
 
-/// Compiles kernels, given by name and source, to the text that [`embedded`] reads.
+/// Compiles kernels, given by name and source, for the compute capability `target / 10` to the text
+/// that [`embedded`] reads.
 #[cfg(test)]
-pub(super) fn programs(all: &[(String, String)]) -> String {
+pub(super) fn programs(target: usize, all: &[(String, String)]) -> String {
     use rayon::prelude::*;
-    let programs: Vec<String> = all.par_iter().map(|(_, source)| cuda_hip::ptx(source).unwrap()).collect();
+    let programs: Vec<String> = all.par_iter().map(|(_, source)| cuda_hip::ptx_for(target, source).unwrap()).collect();
     let mut text = String::new();
     for ((name, _), ptx) in all.iter().zip(&programs) {
         // Comments are a tenth of it.
@@ -184,7 +182,9 @@ mod tests {
         use crate::Device;
         for info in Device::list() {
             let api = info.id.split(':').next().unwrap();
-            if !["cuda", "hip", "opencl"].contains(&api) {
+            // Opening a GPU that hangs would hang the test.
+            let wanted = std::env::var("FORJA_TEST_DEVICES").map_or(true, |ids| ids.split(',').any(|id| id == info.id));
+            if !wanted || !["cuda", "hip", "opencl"].contains(&api) {
                 continue;
             }
             let Ok(dev) = Device::open(&info.id) else { continue };
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     #[ignore = "writes assets/cuda/packed.ptx; needs NVRTC"]
     fn build_packed_ptx() {
-        let text = fingerprint() + &programs(&all().collect::<Vec<_>>());
+        let text = fingerprint() + &programs(50, &all().collect::<Vec<_>>());
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/packed.ptx");
         std::fs::write(path, text).unwrap();
     }

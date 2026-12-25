@@ -45,6 +45,36 @@ impl Source {
         }
     }
 
+    /// Reads `out.len()` bytes. Long pieces by several threads: one alone copies what the system already has
+    /// in memory slower than a GPU takes it.
+    pub fn read_into(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.check(offset, out.len() as u64)?;
+        match self {
+            #[cfg(feature = "std")]
+            Source::File(file, _) => {
+                let file = file.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(unix)]
+                {
+                    use crate::rayon::prelude::*;
+                    use std::os::unix::fs::FileExt;
+                    const PIECE: usize = 1 << 20;
+                    let file = &*file;
+                    out.par_chunks_mut(PIECE)
+                        .enumerate()
+                        .try_for_each(|(i, part)| file.read_exact_at(part, offset + (i * PIECE) as u64))?;
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut file = file;
+                    file.seek(SeekFrom::Start(offset))?;
+                    file.read_exact(out)?;
+                }
+            }
+            Source::Bytes(b) => out.copy_from_slice(&b[offset as usize..][..out.len()]),
+        }
+        Ok(())
+    }
+
     pub fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
         self.check(offset, len)?;
         let len =

@@ -1,0 +1,377 @@
+//! Products with packed weights on the GPUs of NVIDIA with tensor cores: `stream.c`. The others, and
+//! the types and shapes that [`plan`] leaves out, go through `packed.rs`.
+
+use super::packed::{type_name, types_source};
+use super::*;
+
+const SOURCE: &str = include_str!("stream.c");
+/// PTX of [`all`] for `compute_80`, in the form of `packed.ptx`. The test `build_stream_ptx` makes it.
+const PTX: &str = include_str!("../../../assets/cuda/stream.ptx");
+/// Matrices of a launch at most.
+pub(super) const MOST: usize = 3;
+/// Weights from which cutting the activations in halves, a launch of 3 us, pays off.
+const WORTH: usize = 1 << 20;
+
+/// The parameters of a kernel of `stream.c`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Form {
+    split: bool,
+    /// Rows of activations of a tile.
+    rows: usize,
+    /// Tiles of 16 rows of weights of 32 items; of 8 without `split`.
+    tall: usize,
+    /// Runs of 32 weights that are read together.
+    runs: usize,
+    /// Warps that share the runs of the same rows.
+    shares: usize,
+    /// Items of a group, and groups that a core of the GPU holds.
+    group: usize,
+    fit: usize,
+}
+
+const fn few(tall: usize, runs: usize, shares: usize, group: usize, fit: usize) -> Form {
+    Form {
+        split: false,
+        rows: 1,
+        tall,
+        runs,
+        shares,
+        group,
+        fit,
+    }
+}
+const fn split(
+    rows: usize,
+    tall: usize,
+    runs: usize,
+    shares: usize,
+    group: usize,
+    fit: usize,
+) -> Form {
+    Form {
+        split: true,
+        rows,
+        tall,
+        runs,
+        shares,
+        group,
+        fit,
+    }
+}
+
+impl Form {
+    fn name(&self, ty: &str) -> String {
+        let kind = if self.split { "split" } else { "few" };
+        format!("{kind}_{ty}_{}_{}", self.rows, self.tall).to_lowercase()
+    }
+    /// The program, without the prelude.
+    fn source(&self, ty: &str) -> String {
+        let (kind, rows) = if self.split {
+            ("SPLIT", self.rows / 8)
+        } else {
+            ("FEW", self.rows)
+        };
+        let Form {
+            tall,
+            runs,
+            shares,
+            group,
+            fit,
+            ..
+        } = self;
+        let name = self.name(ty);
+        format!(
+            "{}{SOURCE}\n{kind}({name}, T_{ty}, {rows}, {tall}, {runs}, {shares}, {group}, {fit})\n",
+            types_source(ty)
+        )
+    }
+    /// Rows of weights of a group.
+    fn across(&self) -> usize {
+        self.group / 32 / self.shares * self.tall * if self.split { 16 } else { 8 }
+    }
+}
+
+/// The fastest kernels of a type for a row, up to 8 and more, by what was measured on an RTX 5060 Ti
+/// with matrices of 2560x9728, 9728x2560 and 4096x4096. What decides is how much the registers hold:
+/// short codes leave room for two tiles of weights. `Q8_0` with few rows is as fast as the memory in
+/// `packed.c`, which cuts nothing.
+fn forms(ty: DType) -> Option<[Option<Form>; 3]> {
+    Some(match ty {
+        DType::F16 | DType::BF16 => return None,
+        DType::Q8_0 => [
+            Some(few(1, 2, 8, 256, 2)),
+            None,
+            Some(split(16, 1, 1, 8, 256, 2)),
+        ],
+        DType::Q6K => [
+            Some(few(1, 4, 4, 128, 8)),
+            Some(split(8, 1, 2, 4, 128, 4)),
+            Some(split(16, 1, 4, 4, 128, 5)),
+        ],
+        _ => [
+            Some(few(2, 2, 4, 128, 4)),
+            Some(split(8, 1, 2, 4, 128, 4)),
+            Some(split(16, 2, 2, 4, 128, 3)),
+        ],
+    })
+}
+
+fn plan(ty: DType, m: usize, k: usize, weights: usize) -> Option<Form> {
+    let form = forms(ty)?[match m {
+        1 => 0,
+        2..=8 => 1,
+        _ => 2,
+    }]?;
+    (k.is_multiple_of(32 * form.runs) && (!form.split || weights >= WORTH)).then_some(form)
+}
+
+/// The halves of some activations, for the next product that reads them: where these are, their rows
+/// and columns, and the memory of the halves.
+pub(super) struct Halved {
+    of: u64,
+    shape: [usize; 2],
+    size: usize,
+    mem: u64,
+}
+
+impl Memory {
+    /// Forgets the halves of a buffer that goes away, or that somebody may write to.
+    pub(super) fn forget_halves(&self, of: u64) {
+        if self.halved_of.load(Ordering::Relaxed) != of {
+            return;
+        }
+        let old = lock(&self.halved).take_if(|h| h.of == of);
+        if let Some(h) = old {
+            self.halved_of.store(0, Ordering::Relaxed);
+            let old = lock(&self.pool).keep(h.size, h.mem);
+            old.into_iter().for_each(|m| self.driver.free(m));
+        }
+    }
+}
+
+impl Native {
+    /// The halves of `a`, taken out of the memory while they are used.
+    fn halves(&self, a: u64, shape: [usize; 2]) -> Option<Halved> {
+        if let Some(h) = lock(&self.0.halved).take_if(|h| h.of == a && h.shape == shape) {
+            return Some(h);
+        }
+        let [m, k] = shape;
+        let index = self.kernel_named("halves", |name| Kernel {
+            name: name.into(),
+            c: Some(halves_source()),
+            ptx: packed::embedded(PTX, name).map(String::from),
+            ..Default::default()
+        })?;
+        let rows = m.next_multiple_of(16);
+        let out = self.alloc(rows * k + rows * (k / 16) + rows);
+        self.launch(index, &[out.mem, a], params([m, k]), rows);
+        let out = std::mem::ManuallyDrop::new(out);
+        // SAFETY: the owner is not used again; `Halved` gives the memory back.
+        drop(unsafe { std::ptr::read(&out.owner) });
+        Some(Halved {
+            of: a,
+            shape,
+            size: out.size,
+            mem: out.mem,
+        })
+    }
+
+    fn keep_halves(&self, h: Halved) {
+        let old = {
+            let mut slot = lock(&self.0.halved);
+            self.0.halved_of.store(h.of, Ordering::Relaxed);
+            slot.replace(h)
+        };
+        if let Some(h) = old {
+            let old = lock(&self.0.pool).keep(h.size, h.mem);
+            old.into_iter().for_each(|m| self.0.driver.free(m));
+        }
+    }
+
+    /// The products of the same activations with up to [`MOST`] matrices, in one launch.
+    pub(super) fn streamed(
+        &self,
+        a: &Buf,
+        ws: &[&Buf],
+        ty: DType,
+        [m, k]: [usize; 2],
+        rows: &[usize],
+    ) -> Option<Vec<Buf>> {
+        if self.0.driver.instruction() != Some(Instruction::Tensor) || rows.contains(&0) {
+            return None;
+        }
+        let form = plan(ty, m, k, k * rows.iter().sum::<usize>())?;
+        let id = type_name(ty)?;
+        let index = self.kernel_named(&form.name(id), |name| Kernel {
+            name: name.into(),
+            c: Some(form.source(id)),
+            ptx: packed::embedded(PTX, name).map(String::from),
+            ..Default::default()
+        })?;
+        let from = a
+            .downcast_ref::<NativeBuf>()
+            .expect("a buffer of this device")
+            .mem;
+        let halves = if form.split {
+            Some(self.halves(from, [m, k])?)
+        } else {
+            None
+        };
+        let from = halves.as_ref().map_or_else(|| raw(a), |h| h.mem);
+        let along = m.div_ceil(form.rows);
+        let done = match rows {
+            [n] => vec![
+                self.in_columns(m, *n, along, form.across(), |out, first, groups| {
+                    let w = raw(ws[0]) + ty.bytes(first * k) as u64;
+                    let p = params([m, k, *n, along, u32::MAX as usize, 0, u32::MAX as usize, 0]);
+                    self.launch_of(form.group, index, &[out, out, out, from, w, w, w], p, groups);
+                }),
+            ],
+            _ => {
+                let groups: Vec<usize> = rows
+                    .iter()
+                    .map(|n| along * n.div_ceil(form.across()))
+                    .collect();
+                let outs: Vec<NativeBuf> = rows.iter().map(|n| self.alloc(m * n)).collect();
+                // Without a third one no group gets there, and its arguments are not read.
+                let third = |of: &dyn Fn(usize) -> u64| of(if ws.len() == MOST { 2 } else { 0 });
+                let (out, weight) = (|i: usize| outs[i].mem, |i: usize| raw(ws[i]));
+                let mems = [
+                    out(0),
+                    out(1),
+                    third(&out),
+                    from,
+                    weight(0),
+                    weight(1),
+                    third(&weight),
+                ];
+                let (start, n) = if ws.len() == MOST {
+                    (groups[0] + groups[1], rows[2])
+                } else {
+                    (u32::MAX as usize, 0)
+                };
+                let p = params([m, k, rows[0], along, groups[0], rows[1], start, n]);
+                self.launch_of(form.group, index, &mems, p, groups.iter().sum());
+                outs.into_iter().map(|o| Arc::new(o) as Buf).collect()
+            }
+        };
+        if let Some(h) = halves {
+            self.keep_halves(h);
+        }
+        Some(done)
+    }
+
+    /// A result of `m x n` that `launch` computes in tiles of `across` columns, given where to write, the
+    /// first column and the groups. Large ones are mostly read by the host, which can start with the first
+    /// columns.
+    pub(super) fn in_columns(
+        &self,
+        m: usize,
+        n: usize,
+        along: usize,
+        across: usize,
+        launch: impl Fn(u64, usize, usize),
+    ) -> Buf {
+        let out = self.alloc(m * n);
+        let large = 4 * m * n >= early::LARGE && n.is_multiple_of(across) && self.0.driver.marks();
+        let step = if large {
+            n.div_ceil(early::PARTS).next_multiple_of(across)
+        } else {
+            n
+        };
+        let mut ends = Vec::new();
+        for from in (0..n).step_by(step) {
+            let to = (from + step).min(n);
+            launch(
+                out.mem + 4 * from as u64,
+                from,
+                along * (to - from).div_ceil(across),
+            );
+            if large {
+                ends.push((to, self.check("a mark", self.0.driver.mark())));
+            }
+        }
+        Arc::new(if ends.is_empty() {
+            out
+        } else {
+            self.in_parts(out, m, n, ends)
+        })
+    }
+}
+
+fn halves_source() -> String {
+    // Any type: the program of the kernel does not read weights.
+    format!("{}{SOURCE}", types_source("Q8_0"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A buffer may change in place, or go away and leave its address to another one.
+    #[test]
+    fn halves_belong_to_what_the_buffer_holds_now() {
+        let Ok(dev) = crate::Device::open("cuda:0") else {
+            return;
+        };
+        let (m, k, n) = (16, 2560, 512);
+        let words = DType::Q8_0.bytes(n * k) / 4;
+        let w = dev.0.upload(vec![0x3C01_3C01; words]);
+        let product = |a: &Buf| {
+            dev.0.download(
+                &dev.0.matmul_packed(a, &w, DType::Q8_0, [m, k, n]).unwrap(),
+                m * n,
+            )
+        };
+        let ones = |v: f32| vec![v.to_bits(); m * k];
+        let mut a = dev.0.upload(ones(1.0));
+        let one = product(&a);
+        assert_eq!(product(&a), one);
+        let two = dev.0.upload(ones(2.0));
+        assert!(dev.0.write(&mut a, &two, &View::whole(m * k)));
+        let twice = product(&a);
+        assert_ne!(twice, one);
+        assert_eq!(twice, product(&two));
+        for v in [1.0, 2.0, 1.0, 1.0] {
+            let b = dev.0.upload(ones(v));
+            assert_eq!(
+                product(&b),
+                if v == 1.0 { one.clone() } else { twice.clone() }
+            );
+        }
+    }
+
+    /// Every kernel there is: name and program.
+    fn all() -> Vec<(String, String)> {
+        let mut all = vec![("halves".into(), custom_source(&halves_source()))];
+        for (ty, id) in packed::TYPES {
+            for form in forms(ty).into_iter().flatten().flatten() {
+                all.push((form.name(id), custom_source(&form.source(id))));
+            }
+        }
+        all
+    }
+
+    fn fingerprint() -> String {
+        let all: Vec<String> = all().into_iter().map(|(_, source)| source).collect();
+        format!("// stream.c {:016x}\n", hash(&all.concat()))
+    }
+
+    #[test]
+    fn embedded_stream_ptx_is_current() {
+        assert!(PTX.starts_with(&fingerprint()), "run build_stream_ptx");
+        for (name, _) in all() {
+            let ptx = packed::embedded(PTX, &name).unwrap_or_else(|| panic!("no PTX for {name}"));
+            assert!(ptx.contains(&format!(".entry {name}(")), "{name}");
+        }
+    }
+
+    /// After a change in `stream.c` or the storage types of `kernels.c`:
+    /// `FORJA_NVRTC_LIB=/path/libnvrtc.so.12 cargo test build_stream_ptx -- --ignored`.
+    #[test]
+    #[ignore = "writes assets/cuda/stream.ptx; needs NVRTC"]
+    fn build_stream_ptx() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/stream.ptx");
+        std::fs::write(path, fingerprint() + &packed::programs(80, &all())).unwrap();
+    }
+}

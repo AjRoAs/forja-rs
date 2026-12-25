@@ -408,8 +408,9 @@ impl Gguf {
         let (Some(len), Some(start)) = (len, start) else {
             return Err(bad(format!("{name}: bad shape or offset")));
         };
-        let raw = self.source.read(start, dtype.bytes(len) as u64)?;
-        Ok(Tensor::from_bytes(&raw, &info.shape, dtype, device))
+        // Before there is memory for it.
+        self.source.check(start, dtype.bytes(len) as u64)?;
+        Tensor::from_pieces(&info.shape, dtype, device, &mut |at, out| self.source.read_into(start + at as u64, out))
     }
 
     /// Reads every tensor.

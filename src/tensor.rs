@@ -350,6 +350,27 @@ impl Tensor {
         let buf = device.0.upload(words);
         Tensor::typed_leaf(device, buf, shape.to_vec(), dtype, false)
     }
+    /// [`Tensor::from_bytes`] of what `fill` writes, given where each piece starts: for files, which then go to
+    /// the device without another copy in between.
+    pub(crate) fn from_pieces(shape: &[usize], dtype: DType, device: &Device, fill: crate::backend::Fill) -> Result<Tensor> {
+        let bytes = dtype.bytes(numel(shape));
+        // The others have values to check or to change.
+        if !(dtype.is_quantized() || matches!(dtype, DType::F32 | DType::F16 | DType::BF16)) {
+            let mut data = vec![0; bytes];
+            fill(0, &mut data)?;
+            return Ok(Tensor::from_bytes(&data, shape, dtype, device));
+        }
+        check_blocks(shape, dtype);
+        let buf = match device.0.upload_with(bytes, fill) {
+            Some(buf) => buf?,
+            None => {
+                let mut words = vec![0u32; bytes.div_ceil(4)];
+                fill(0, &mut bytemuck::cast_slice_mut(&mut words)[..bytes])?;
+                device.0.upload(words)
+            }
+        };
+        Ok(Tensor::typed_leaf(device, buf, shape.to_vec(), dtype, false))
+    }
     pub fn full(value: f32, shape: &[usize], device: &Device) -> Tensor {
         Tensor::line(value.to_bits(), 0, shape, DType::F32, device)
             .unwrap_or_else(|| Tensor::from_vec(vec![value; numel(shape)], shape, device))

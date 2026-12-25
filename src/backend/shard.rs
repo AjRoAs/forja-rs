@@ -1509,6 +1509,7 @@ mod tests {
             "add_rms_norm",
             // Uploaded to every member each time.
             "table",
+            "upload_with",
             // `Device::receive` splits what arrives before asking.
             "shared_memory",
             "receive",

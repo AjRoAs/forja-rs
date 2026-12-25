@@ -568,8 +568,25 @@ impl Weights {
         self.weight_on(name, self.device_of(name))
     }
 
+    /// A tensor that nothing changes on its way to the device, if this is one. Devices made of several split
+    /// what they get from the host.
+    fn as_stored(&self, name: &str, device: &Device) -> Option<Result<Tensor>> {
+        let old = self.names.get(name)?;
+        let origin = &self.origins[old];
+        if origin.layer.is_some() || origin.norm.is_some() || self.remap.changes(name) || device.members().is_some() {
+            return None;
+        }
+        let file = &self.files[origin.file];
+        let stored = Storage::Plain(file.dtype(old)?);
+        let same = self.recipe.target(name, file.shape(old)?, stored).is_none_or(|to| to == stored);
+        same.then(|| file.tensor(old, device))
+    }
+
     /// [`Weights::weight`] on another device.
     pub fn weight_on(&self, name: &str, device: &Device) -> Result<Weight> {
+        if let Some(t) = self.as_stored(name, device) {
+            return t.map(Weight::Tensor);
+        }
         Ok(self.converted(name)?.to_device(device))
     }
 
@@ -581,6 +598,9 @@ impl Weights {
 
     /// [`Weights::tensor`] on another device.
     pub fn tensor_on(&self, name: &str, device: &Device) -> Result<Tensor> {
+        if let Some(t) = self.as_stored(name, device) {
+            return t;
+        }
         let info = self.info(name);
         let t = match info.and_then(|i| i.loads) {
             Some(Storage::Blocks(_)) => self.recipe.plain(self.read(name)?.tensor()),

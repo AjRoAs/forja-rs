@@ -181,6 +181,7 @@ struct Gpu {
     /// The same for cuDNN.
     dnn: OnceLock<Option<cudnn::Dnn>>,
     early: OnceLock<Option<early::Early>>,
+    staged: OnceLock<Option<staged::Staged>>,
 }
 
 // SAFETY: contexts and functions may be used from any thread once made current there.
@@ -532,6 +533,7 @@ impl Gpu {
             solver: OnceLock::new(),
             dnn: OnceLock::new(),
             early: OnceLock::new(),
+            staged: OnceLock::new(),
         })))
     }
 
@@ -758,6 +760,14 @@ impl Driver for Gpu {
                 None => (self.f.write)(mem, data.as_ptr().cast(), data.len()),
             }
         })
+    }
+    fn write_with(&self, mem: u64, bytes: usize, fill: Fill) -> Option<Result<()>> {
+        if self.api != "CUDA" {
+            return None;
+        }
+        let staged = self.staged.get_or_init(|| cuda_library().ok().and_then(staged::Staged::open)).as_ref()?;
+        let _free = self.unheld();
+        Some(self.current.make().and_then(|()| staged.write(mem, bytes, fill)))
     }
     fn read(&self, mem: u64, at: usize, data: &mut [u8]) -> Result<()> {
         let _free = self.unheld();

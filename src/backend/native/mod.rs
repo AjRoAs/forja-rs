@@ -26,6 +26,8 @@ mod window;
 mod opencl;
 mod order;
 mod packed;
+mod staged;
+mod stream;
 mod pool;
 mod recurrent;
 mod rocblas;
@@ -47,7 +49,7 @@ use crate::failure::{fail, lock};
 use pool::Pool;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"), include_str!("layers.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
@@ -295,6 +297,10 @@ pub trait Driver: Send + Sync {
     fn alloc(&self, bytes: usize) -> Result<u64>;
     fn free(&self, mem: u64);
     fn write(&self, mem: u64, data: &[u8]) -> Result<()>;
+    /// Writes what `fill` gives in pieces, as [`Backend::upload_with`]. `None` if this API has no way for it.
+    fn write_with(&self, _mem: u64, _bytes: usize, _fill: Fill) -> Option<Result<()>> {
+        None
+    }
     /// Waits for earlier work, then copies.
     /// From byte `at` on.
     fn read(&self, mem: u64, at: usize, data: &mut [u8]) -> Result<()>;
@@ -443,6 +449,9 @@ struct Memory {
     /// Whether large products round `F32` operands to TF32.
     tf32: AtomicBool,
     timing: Mutex<timing::Timing>,
+    /// What [`stream`] made of the last activations, and where these are, or 0.
+    halved: Mutex<Option<stream::Halved>>,
+    halved_of: AtomicU64,
 }
 
 struct NativeBuf {
@@ -458,6 +467,7 @@ impl Drop for NativeBuf {
         if let Some(parts) = &self.parts {
             self.owner.driver.forget(parts);
         }
+        self.owner.forget_halves(self.mem);
         let old = lock(&self.owner.pool).keep(self.size, self.mem);
         old.into_iter().for_each(|m| self.owner.driver.free(m));
     }
@@ -471,6 +481,7 @@ fn raw(b: &Buf) -> u64 {
         // Whoever asks may write to it.
         parts.stale.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    buf.owner.forget_halves(buf.mem);
     buf.mem
 }
 
@@ -504,6 +515,8 @@ impl Native {
             driver,
             pool: Mutex::new(pool),
             custom: Default::default(),
+            halved: Default::default(),
+            halved_of: Default::default(),
             tf32: Default::default(),
             timing: Default::default(),
         };
@@ -812,6 +825,11 @@ impl Backend for Native {
     }
     fn clock(&self) -> Option<&dyn crate::profile::Clock> {
         Some(self)
+    }
+    fn upload_with(&self, bytes: usize, fill: Fill) -> Option<Result<Buf>> {
+        let buf = self.alloc(bytes.div_ceil(4));
+        let done = self.0.driver.write_with(buf.mem, bytes, fill)?;
+        Some(done.map(|()| Arc::new(buf) as Buf))
     }
     fn upload(&self, words: Vec<u32>) -> Buf {
         if let &[word] = &words[..] {
