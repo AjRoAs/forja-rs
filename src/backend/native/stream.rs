@@ -101,7 +101,7 @@ fn forms(ty: DType) -> Option<[Option<Form>; 3]> {
         DType::Q8_0 => [
             Some(few(1, 2, 8, 256, 2)),
             None,
-            Some(split(16, 1, 1, 8, 256, 2)),
+            Some(split(16, 1, 2, 8, 256, 2)),
         ],
         DType::Q6K => [
             Some(few(1, 4, 4, 128, 8)),

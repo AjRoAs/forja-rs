@@ -397,6 +397,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `attention_step` | un paso de `attention_rows` desde los productos: sesgos, normas por cabeza, rotación y escribir en la caché | | ✅ | |
 | `rms_norm` | cuadrado, media, raíz, división y escala | ✅ | ✅ | ✅ |
 | `add_rms_norm` | la suma residual y la `rms_norm` que la lee; lo pide la fusión, no el modelo | | ✅ | |
+| `upload_with` | subir lo que llega por trozos, como los pesos de un archivo, sin copias intermedias | | CUDA | |
 | `matmul_packed_each` | hasta 3 productos de las mismas activaciones, como q, k y v | | CUDA y GPU con memoria propia | |
 | `rope` | recortes, cuatro productos, dos sumas y unión | ✅ | ✅ | ✅ |
 | `swiglu` | sigmoide y dos productos | ✅ | ✅ | ✅ |
@@ -419,6 +420,12 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Lo que decide la velocidad** es cuántas líneas de caché toca cada lectura. Los hilos que corren juntos se reparten el mismo tramo de 32 pesos en vez de leer un tramo cada uno.
   - **Con una sola fila en GPU integradas** se usa el recorrido contrario, un tramo por hilo: en la Radeon 880M genera de un 11 a un 14 % más rápido.
   - **Cuándo se abren los pesos a `f32`:** desde 129 filas de activaciones en CUDA (49 en `f16` y `bf16`) y desde 33 en OpenCL y en GPU integradas. Son límites de compromiso: en CUDA, `Q8_0` aún gana con 192 filas y `Q4_K` ya pierde hacia 128.
+- **En las NVIDIA con tensor cores** (`src/backend/native/stream.c`; las demás GPU siguen con `packed.c`):
+  - **Lecturas adelantadas:** cada hilo pide los pesos siguientes antes de multiplicar los que ya tiene, y lee una sola vez la cabecera de cada bloque.
+  - **Con una fila** multiplica en `f32`.
+  - **Con más filas** corta cada activación en dos mitades `f16`, que juntas guardan 22 bits y un signo, y los tensor cores multiplican las dos. No es media precisión: el error frente a `f64` es el de un producto en `f32`, y `large_products_keep_the_precision_of_f32` lo comprueba con todos los formatos. Los bits sí cambian.
+  - **Las mitades se guardan** mientras el buffer de las activaciones no cambie: q, k y v usan las mismas.
+  - **Matrices de menos de un millón de pesos** con varias filas: siguen en `packed.c`, porque cortar las activaciones cuesta unos 3 µs.
 - **Reducciones** (`src/backend/aggregate.rs`, `native/aggregate.c`, `gpu/aggregate.rs`, `cpu_aggregate.rs`): una pasada que lee `f32`, `f16`, `bf16`, `i32` o `Bool` como están guardados. Cada hilo reúne un estado y los estados se juntan en cualquier orden, así que una línea larga se parte y otro lanzamiento junta las partes.
   - **Los hilos vecinos leen palabras vecinas.** Antes cada uno sumaba 64 elementos seguidos, y los de un grupo leían a la vez de 64 líneas de caché distintas: en la Radeon 880M, unas 25 veces más lento.
   - **Un kernel por estadística, tipo y sentido**, para no decidir nada dentro del bucle. El precio es compilar más: la primera reducción de cada clase cuesta más que antes, sobre todo en HIP. Después salen de la [caché de disco](#kernels-compilados-en-disco).
@@ -745,6 +752,7 @@ w.save("modelo.gguf")?;
 | `assets/cuda/kernels.ptx` | `FORJA_NVRTC_LIB=/ruta/libnvrtc.so.12 cargo test build_ptx -- --ignored` |
 | `assets/cuda/decoder.ptx` | `cargo test --lib build_decoder_ptx -- --ignored`, con NVRTC 12, tras cambiar `decoder.c` o lo que toma de `kernels.c` |
 | `assets/cuda/joined.ptx` | `cargo test --lib build_joined_ptx -- --ignored`, con NVRTC 12, tras cambiar `joined.c` o lo mismo que para `packed.ptx` |
+| `assets/cuda/stream.ptx` | `cargo test --lib build_stream_ptx -- --ignored`, con NVRTC 12, tras cambiar `stream.c` o lo mismo que para `packed.ptx` |
 | `assets/cuda/packed.ptx` | `cargo test --lib build_packed_ptx -- --ignored`, con NVRTC 12, tras cambiar `packed.c`, `grids.c` o los tipos de `kernels.c` |
 | `assets/npu/*` | `python scripts/build_npu_kernels.py`, con mlir-aie 1.5.0 y Peano |
 | `tests/data/blocks.safetensors` | `python scripts/gen_block_fixtures.py MICROXCALING GPTQ AWQ`; los paquetes y modelos están al principio del script |
