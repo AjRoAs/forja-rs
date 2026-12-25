@@ -611,7 +611,7 @@ En el crate `crates/forja-vision`, salvo `Tensor::nms`, que también usa el impo
 
 ## burn-linalg
 
-Son métodos de `Tensor`. Las factorizaciones se calculan en la CPU.
+Son métodos de `Tensor`. Dónde se calcula cada factorización: docs/BACKENDS.md.
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|

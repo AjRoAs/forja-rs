@@ -539,7 +539,7 @@ igual: istft
 igual: hann_window hamming_window blackman_window
 no: SignalOps register_fft_ops | lo que implementa un backend de Burn
 
-[burn-linalg] Son métodos de `Tensor`. Las factorizaciones se calculan en la CPU.
+[burn-linalg] Son métodos de `Tensor`. Dónde se calcula cada factorización: docs/BACKENDS.md.
 igual: cholesky det lu matvec qr solve svd trace vector_norm
 equiv: cosine_similarity | `Tensor::cosine_similarity`, que quita el eje, como PyTorch
 equiv: diag | `Tensor::diagonal`

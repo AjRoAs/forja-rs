@@ -124,8 +124,9 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 
 Tiempos en [COMPARATIVA.md](COMPARATIVA.md#transformadas-de-fourier).
 
-- **SVD de matrices grandes:** Jacobi va unas 40 veces por detrás de LAPACK desde 512x512, con un hilo. Haría falta pasar antes a bidiagonal.
-- **Factorizar en la GPU:** hoy se hace en la CPU. Ningún producto factoriza matrices todavía.
+- **Una matriz grande en la RTX por Vulkan u OpenCL:** Cholesky, `solve`, `det` e inversa de 2048 van entre 4 y 15 veces por detrás de PyTorch con CUDA. `lu`, `qr` y `svd` se calculan en la CPU.
+- **Umbrales entre CPU y GPU** (`src/tensor/blocked.rs`): elegidos con la máquina cargada. Falta repetirlos en silencio.
+- **`lu` y `cholesky` de lotes de 64x64 en CUDA:** entre 1,2 y 1,3 veces por detrás de PyTorch.
 - **Autovalores y mínimos cuadrados** (`eigh`, `lstsq`): no están. Burn tampoco los tiene.
 - **FFT en WebGL:** no tiene kernels; es un producto con matrices hasta 1024 y se hace en la CPU desde ahí.
 - **`grid_sample`**, y con él `Affine::warp`: en CPU va 16 veces por detrás de OpenCV con un hilo, y más con 20.

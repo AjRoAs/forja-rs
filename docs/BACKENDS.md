@@ -491,9 +491,22 @@ En los demás casos, y en ARM y WebAssembly, los de coma flotante van por `gemm`
 
 ## Álgebra lineal
 
-`lu`, `qr`, `svd`, `solve`, `inverse` (resuelve contra la identidad) y `det` leen la matriz, calculan en la CPU (`src/tensor/dense.rs`) y devuelven el resultado al dispositivo. Véase [COMPARATIVA.md](COMPARATIVA.md#álgebra-lineal).
+Dónde se calcula cada cosa en `f32`. Lo que no está en la tabla, `f64` y los gradientes van en la CPU (`src/tensor/dense.rs`, `bidiagonal.rs`), y el resultado vuelve al dispositivo.
 
-`cholesky` en `f32` usa un grupo por matriz en lotes de 2 a 65535 matrices de orden 16 a 64: 16 KiB de memoria compartida por grupo en Vulkan, CUDA con NVRTC, HIP y OpenCL. Lee la diagonal para comprobar los pivotes. Si hay un pivote inválido, repite en CPU para identificar la matriz y la fila. Para una sola matriz `f32` de orden ≥128 en CUDA, copia el triángulo en la GPU con NVRTC y llama a `cusolverDnSpotrf` (cuSOLVER cargado en ejecución, `FORJA_CUSOLVER_LIB`). Comprueba el estado y la diagonal, ya que un pivote infinito no siempre da error. Los demás tamaños, los dispositivos sin kernel o sin las bibliotecas y el gradiente siguen en CPU.
+| | Una matriz grande | Muchas pequeñas |
+|---|---|---|
+| **CUDA**, con cuSOLVER y cuBLAS | `lu`, `solve`, `inverse`, `det`, `qr` y `cholesky` desde orden 128 | `lu`, `solve`, `det` y `cholesky` de orden 8 a 127 con cuBLAS o cuSOLVER; `inverse` hasta 64 con el kernel propio; `svd` hasta 32x32 (`gesvdjBatched`) |
+| **RTX por Vulkan u OpenCL** | `inverse` desde 1024; `cholesky`, `solve` y `det` desde 2048 | `lu`, `solve`, `inverse` y `det` de orden 8 a 64, y `cholesky` de 16 a 64 |
+| **GPU que comparte memoria con la CPU** | en la CPU, que es más rápida | igual que la fila anterior |
+
+- **Kernel propio para lotes** (`src/tensor/small.rs`, `gauss.wgsl`, `gauss.c`): elimina una matriz por grupo, en la memoria compartida del grupo.
+- **Una matriz grande sin bibliotecas** (`src/tensor/blocked.rs`): `cholesky` factoriza en la GPU cada bloque de 64 columnas. En `inverse`, `solve` y `det` la CPU factoriza las columnas y la GPU hace los productos.
+- **Si un pivote es 0 o no es finito,** se repite en la CPU, que dice qué matriz falla. Los lotes de `svd` con una matriz casi sin rango completo también van a la CPU: los vectores de `gesvdjBatched` no serían ortogonales.
+- **Precisión de `svd` por lotes en CUDA:** es `f32`, como en PyTorch; en los demás casos las matrices pequeñas se calculan en `f64`. En los tests los vectores se apartan hasta 8e-6 de ser ortogonales.
+- **Versión de cuSOLVER:** `cholesky` de 1024 tarda 0,44 ms con la 12.0.4.66 y 0,30 con la que trae PyTorch 2.16. `FORJA_CUSOLVER_LIB` elige otra; sus dependencias tienen que estar en `LD_LIBRARY_PATH`.
+- **Rendimiento con la CPU ocupada:** lo que va en la CPU usa todos los hilos y puede tardar cinco veces más si otros programas la cargan.
+
+Tiempos en [COMPARATIVA.md](COMPARATIVA.md#álgebra-lineal).
 
 Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva en `cholesky`) da `Error::Numeric`.
 
