@@ -60,14 +60,42 @@ FN float paired_slope(idx kind, idx third, float a, float b, float c, float p) {
     }
 }
 
-// Item i adds up every len-th element from i on, times PARAM(2). PARAM: kind, elements, scale, p, q.
+#ifdef __OPENCL_VERSION__
+#define SHARED __local
+#define SYNC barrier(CLK_LOCAL_MEM_FENCE)
+#else
+#define SHARED __shared__
+#define SYNC __syncthreads()
+#endif
+// The items of a group, which is a team of 256, leave what they have in r, and the first one adds it up into y.
+#define TEAM_SUM(r, y) \
+    SYNC; \
+    if (LOCAL_ID < 16) { \
+        for (idx k = 1; k < 16; k++) r[LOCAL_ID] += r[LOCAL_ID + 16 * k]; \
+    } \
+    SYNC; \
+    if (LOCAL_ID == 0) { \
+        y = r[0]; \
+        for (idx k = 1; k < 16; k++) y += r[k]; \
+    }
+
+// Item i adds up every len-th element from i on, times PARAM(2). PARAM: kind, elements, scale, p, q, and whether
+// each team adds up its items and writes one number, next to that of the team before.
 KERNEL paired_sum(GLOBAL float *o, GLOBAL const float *a, GLOBAL const float *b, GLOBAL const float *c, Params p) {
-    ITEM;
+    SHARED float r[GROUP];
+    idx i = GROUP_ID * GROUP + LOCAL_ID;
     idx kind = PARAM(0), n = PARAM(1), step = p.v[0];
     float x = AS_FLOAT(PARAM(3)), y = AS_FLOAT(PARAM(4)), sum = 0;
     int three = kind == 4 || kind == 13;
-    for (idx e = i; e < n; e += step) sum += paired_value(kind, a[e], b[e], three ? c[e] : 0.0f, x, y);
-    o[i] = sum * AS_FLOAT(PARAM(2));
+    if (i < step) for (idx e = i; e < n; e += step) sum += paired_value(kind, a[e], b[e], three ? c[e] : 0.0f, x, y);
+    sum *= AS_FLOAT(PARAM(2));
+    if (PARAM(5)) {
+        r[LOCAL_ID] = sum;
+        TEAM_SUM(r, sum);
+        if (LOCAL_ID == 0) o[GROUP_ID] = sum;
+    } else if (i < step) {
+        o[i] = sum;
+    }
 }
 
 // PARAM: kind, scale, p, whether the gradient has an element for each, whether it is that of c.
@@ -136,21 +164,29 @@ FN float paired_over(idx what, float v) {
     return what == 0 ? v : what == 1 ? v * v : what == 2 ? 1.0f : 2 * v;
 }
 
-// Their sum over the other classes of a row. PARAM: rows, classes, lanes, what, margin, scale, and whether the
-// sums of the slopes, without the scale, come after.
+// Their sum over the other classes of a row. PARAM: rows, classes, lanes, what, margin, scale, whether the
+// sums of the slopes, without the scale, come after, and whether each team writes one sum, as in paired_sum.
 KERNEL paired_margin(GLOBAL float *o, GLOBAL const float *x, GLOBAL const int *t, Params p) {
-    ITEM;
-    idx n = PARAM(1), lanes = PARAM(2), row = i / lanes, right = row < PARAM(0) ? (idx)t[row] : 0, what = PARAM(3);
-    if (row >= PARAM(0)) return;
+    SHARED float r[GROUP];
+    idx i = GROUP_ID * GROUP + LOCAL_ID;
+    idx rows = PARAM(0), n = PARAM(1), lanes = PARAM(2), row = i / lanes, what = PARAM(3);
+    idx right = row < rows ? (idx)t[row] : n;
     float least = right < n ? x[row * n + right] : 0.0f, margin = AS_FLOAT(PARAM(4)), sum = 0, slope = 0;
-    for (idx j = i % lanes; j < n; j += lanes) {
+    for (idx j = row < rows ? i % lanes : n; j < n; j += lanes) {
         float v = margin - least + x[row * n + j];
         if (j == right) continue;
         sum += paired_over(what, v);
         slope += paired_over(what + 2, v);
     }
-    o[i] = sum * AS_FLOAT(PARAM(5));
-    if (PARAM(6)) o[PARAM(0) * lanes + i] = slope;
+    sum *= AS_FLOAT(PARAM(5));
+    if (PARAM(6) && row < rows) o[rows * lanes + i] = slope;
+    if (PARAM(7)) {
+        r[LOCAL_ID] = sum;
+        TEAM_SUM(r, sum);
+        if (LOCAL_ID == 0 && row < rows) o[GROUP_ID] = sum;
+    } else if (row < rows) {
+        o[i] = sum;
+    }
 }
 
 // The gradient, with the sum of the slopes of each row. PARAM: classes, what, margin, scale, whether there is a

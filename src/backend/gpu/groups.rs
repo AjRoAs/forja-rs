@@ -8,7 +8,7 @@ use super::WEB;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 
-/// Groups kept at most. All go when there is one more.
+/// Groups made before all of them go.
 const MOST: usize = 2048;
 
 struct Kept<P, B, G> {
@@ -20,12 +20,15 @@ struct Kept<P, B, G> {
 /// Groups `G` of buffers `B` for pipelines `P`.
 pub(super) struct Groups<P = wgpu::ComputePipeline, B = wgpu::Buffer, G = wgpu::BindGroup> {
     kept: HashMap<u64, Kept<P, B, G>>,
+    /// The keys of the groups made with each buffer, also of some that are gone.
+    of: HashMap<B, Vec<u64>>,
+    made: usize,
     hasher: RandomState,
 }
 
 impl<P, B, G> Default for Groups<P, B, G> {
     fn default() -> Self {
-        Groups { kept: HashMap::new(), hasher: RandomState::new() }
+        Groups { kept: HashMap::new(), of: HashMap::new(), made: 0, hasher: RandomState::new() }
     }
 }
 
@@ -43,10 +46,14 @@ impl<P: std::hash::Hash + Eq + Clone, B: std::hash::Hash + Eq + Clone, G: Clone>
         {
             return k.group.clone();
         }
-        if self.kept.len() >= MOST {
-            self.kept.clear();
+        if self.made >= MOST {
+            self.clear();
         }
+        self.made += 1;
         let group = make();
+        for &b in buffers {
+            self.of.entry(b.clone()).or_default().push(key);
+        }
         let buffers = buffers.iter().map(|&b| b.clone()).collect();
         self.kept.insert(key, Kept { pipeline: pipeline.clone(), buffers, group: group.clone() });
         group
@@ -54,10 +61,15 @@ impl<P: std::hash::Hash + Eq + Clone, B: std::hash::Hash + Eq + Clone, G: Clone>
 
     /// Lets go of a buffer that nobody will use again.
     pub(super) fn forget(&mut self, buffer: &B) {
-        self.kept.retain(|_, k| !k.buffers.contains(buffer));
+        // Going through all the groups would take longer than most uploads.
+        for key in self.of.remove(buffer).unwrap_or_default() {
+            self.kept.remove(&key);
+        }
     }
 
     pub(super) fn clear(&mut self) {
+        self.made = 0;
+        self.of.clear();
         self.kept.clear();
     }
 }
@@ -90,6 +102,8 @@ mod tests {
         (0..3 * MOST as u32).for_each(|b| {
             get(&mut groups, 0, &[&b]);
         });
-        assert!(groups.kept.len() <= MOST);
+        assert!(groups.kept.len() <= MOST && groups.of.len() <= MOST);
+        groups.clear();
+        assert!(groups.kept.is_empty() && groups.of.is_empty());
     }
 }

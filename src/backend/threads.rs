@@ -20,6 +20,20 @@ pub(crate) fn run(tasks: usize, f: impl Fn(usize) + Sync) {
     run_with(tasks, || (), |_, i| f(i));
 }
 
+/// [`run`] for loops of 5 to 50 us, which gain nothing from Rayon: the calling thread does all of it
+/// inside a Rayon pool, or while another one runs a loop here.
+pub(super) fn few(tasks: usize, f: impl Fn(usize) + Sync) {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    if tasks > 1
+        && crate::rayon::current_num_threads() > 1
+        && crate::rayon::current_thread_index().is_none()
+        && pool::run(tasks, &|tasks: &mut dyn Iterator<Item = usize>| tasks.for_each(&f))
+    {
+        return;
+    }
+    (0..tasks).for_each(f);
+}
+
 /// [`run`] with memory that `init` makes once for each thread that takes part.
 pub(super) fn run_with<T>(
     tasks: usize,

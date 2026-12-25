@@ -97,7 +97,7 @@ pub(super) fn normalize_scaled(a: &[f32], rows: usize, n: usize, eps: f32, s: Sc
     let scale = &data(s.scale)[..s.channels];
     let shift = s.shift.map_or(&[][..], |b| &data(b)[..s.channels]);
     let mut out = scratch(a.len());
-    for_rows(&mut out, n, |at, c| {
+    for_rows_worth(&mut out, n, 400, |at, c| {
         for (k, o) in c.chunks_exact_mut(n).enumerate() {
             let first = at + k * n;
             row_best(false, &a[first..first + n], o, eps, scale, shift, s.inner, first);

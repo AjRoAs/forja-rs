@@ -6,11 +6,11 @@ use super::loss::Reduction;
 use super::*;
 pub(super) use crate::backend::paired::{Kind, Rows};
 use crate::backend::Statistic;
-use crate::backend::paired::{Over, Which, kernel};
+use crate::backend::paired::{Over, TEAM, Which, kernel};
 
 /// Values that one item of a GPU adds up, where there are many. They are far apart, so that the items
-/// of a group read neighbours.
-const EACH: usize = 64;
+/// of a group read neighbours. With 64, 4 M values took 22 us of an RTX 5060 Ti instead of 16.
+const EACH: usize = 32;
 /// Items that keep a GPU busy.
 const BUSY: usize = 1 << 15;
 /// Items next to each other that share a row at least. Reading one row each, they go through memory in steps
@@ -39,6 +39,13 @@ impl Tensor {
         shape: &[usize],
     ) -> Option<Tensor> {
         Tensor::launch(kernel(which), inputs, params, shape, DType::F32)
+    }
+    /// The sums that the teams of a kernel left at the start of this result, one for each [`TEAM`] of the
+    /// `items`, added up.
+    fn of_teams(&self, items: usize) -> Tensor {
+        let teams = items.div_ceil(TEAM);
+        let sums = Tensor::typed_leaf(self.device(), self.0.buf.clone(), vec![teams], DType::F32, false);
+        if teams == 1 { sums.reshape(&[]) } else { no_grad(|| sums.sum()) }
     }
     /// Whether kernels run in this process, over memory of its own.
     fn in_host_memory(&self) -> bool {
@@ -76,8 +83,9 @@ pub(super) fn loss(
     } else if a.in_host_memory() {
         vec![1]
     } else {
-        vec![n.div_ceil(EACH)]
+        vec![n.div_ceil(EACH).next_multiple_of(TEAM)]
     };
+    let teams = !each && shape[0] > 1;
     let [p, q] = [p as f32, q as f32];
     let params = [
         kind as u32,
@@ -85,12 +93,13 @@ pub(super) fn loss(
         scale.to_bits(),
         p.to_bits(),
         q.to_bits(),
+        teams as u32,
     ];
     let parts = Tensor::paired_kernel(Which::Sum, &[a, b, third], &params, &shape)?;
-    let y = match (each, parts.len()) {
+    let y = match (each, teams) {
         (true, _) => parts,
-        (false, 1) => parts.reshape(&[]),
-        (false, _) => no_grad(|| parts.sum()),
+        (false, false) => parts.reshape(&[]),
+        (false, true) => parts.of_teams(parts.len()),
     };
     profile::work(0, 8 * n);
     Some(Tensor::op(
@@ -323,12 +332,13 @@ pub(super) fn margin(
         margin.to_bits(),
         scale.to_bits(),
         both as u32,
+        !each as u32,
     ];
     let shape = [1 + both as usize, rows, lanes];
     let sums = Tensor::paired_kernel(Which::Margin, &[x, &targets], &params, &shape)?;
     let part = |k: usize| no_grad(|| sums.narrow(0, k, 1).reshape(&[rows, lanes]));
     let slopes = both.then(|| part(1));
-    let y = no_grad(|| if each { by_row(part(0)) } else { part(0).sum() });
+    let y = if each { no_grad(|| by_row(part(0))) } else { sums.of_teams(rows * lanes) };
     profile::work(0, 4 * x.len());
     Some(Tensor::op(
         y.0.buf.clone(),

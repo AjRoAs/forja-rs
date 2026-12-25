@@ -19,6 +19,11 @@ pub(super) enum Of<'a> {
     Bytes,
     /// The same number for everybody, the first of the buffer.
     Same(&'a str),
+    /// The same `count` fours for each row.
+    Row {
+        ty: &'a str,
+        count: usize,
+    },
     /// One of `count` numbers for each `run` invocations, and from the first again after the last,
     /// like a number per channel of an image.
     Each {
@@ -31,7 +36,7 @@ pub(super) enum Of<'a> {
 impl Of<'_> {
     fn declared(self) -> String {
         match self {
-            Of::Four(ty) => format!("vec4<{ty}>"),
+            Of::Four(ty) | Of::Row { ty, .. } => format!("vec4<{ty}>"),
             Of::Halves => "vec2<u32>".into(),
             Of::Bytes => "u32".into(),
             Of::Same(ty) | Of::Each { ty, .. } => ty.into(),
@@ -40,15 +45,17 @@ impl Of<'_> {
     /// Bytes of an element of the buffer.
     fn size(self) -> u64 {
         match self {
-            Of::Four(_) => 16,
+            Of::Four(_) | Of::Row { .. } => 16,
             Of::Halves => 8,
             Of::Bytes | Of::Same(_) | Of::Each { .. } => 4,
         }
     }
-    /// Which one it reads. The two numbers of [`Of::Each`] are in `p[at]` and the next.
+    /// Which one it reads. The two numbers of [`Of::Each`] are in `p[at]` and the next,
+    /// where [`Of::Row`] has its own.
     fn index(self, at: usize) -> String {
         match self {
             Of::Same(_) => "0".into(),
+            Of::Row { .. } => format!("i % p[{}]", at + 1),
             Of::Each { .. } => format!("i / p[{at}] % p[{}]", at + 1),
             _ => "i".into(),
         }
@@ -107,9 +114,10 @@ impl Gpu {
         };
         let mut all = vec![(columns * WIDE) as u32, items as u32, len as u32];
         all.extend(params);
-        if inputs.iter().any(|(of, _)| matches!(of, Of::Each { .. })) {
+        if inputs.iter().any(|(of, _)| matches!(of, Of::Each { .. } | Of::Row { .. })) {
             all.extend(inputs.iter().flat_map(|(of, _)| match *of {
                 Of::Each { run, count, .. } => [run as u32, count as u32],
+                Of::Row { count, .. } => [1, count as u32],
                 _ => [0; 2],
             }));
         }
@@ -156,6 +164,10 @@ pub(super) fn in_fours<'a>(
         let Some(d) = moves.next() else {
             return Some(Of::Same(types[k]));
         };
+        // In order along the last axes, and the same for the ones before.
+        if after(d).saturating_mul(sizes[d]).is_multiple_of(4) && (d..sizes.len()).all(|e| strides[k][e] == after(e)) {
+            return Some(Of::Row { ty: types[k], count: after(d) * sizes[d] / 4 });
+        }
         let one = moves.next().is_none() && strides[k][d] == 1 && after(d).is_multiple_of(4);
         one.then(|| Of::Each {
             ty: types[k],
@@ -180,6 +192,7 @@ pub(super) fn shape_of(operands: [Of; 2]) -> String {
     let letters = operands.map(|of| match of {
         Of::Same(_) => 's',
         Of::Each { .. } => 'e',
+        Of::Row { .. } => 'r',
         _ => '4',
     });
     match letters {

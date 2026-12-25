@@ -759,12 +759,12 @@ impl Driver for Gpu {
             }
         })
     }
-    fn read(&self, mem: u64, data: &mut [u8]) -> Result<()> {
+    fn read(&self, mem: u64, at: usize, data: &mut [u8]) -> Result<()> {
         let _free = self.unheld();
         self.current.make()?;
         // SAFETY: as above. The copy follows all work on the default stream.
         check("read", unsafe {
-            (self.f.read)(data.as_mut_ptr().cast(), mem, data.len())
+            (self.f.read)(data.as_mut_ptr().cast(), mem + at as u64, data.len())
         })
     }
     fn launch_of(&self, items: usize, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()> {
@@ -1063,7 +1063,7 @@ impl Gpu {
         let mut counts = Vec::new();
         for &c in &marks.chunks {
             let mut all = vec![0u64; MARKS];
-            self.read(c, bytemuck::cast_slice_mut(&mut all))?;
+            self.read(c, 0, bytemuck::cast_slice_mut(&mut all))?;
             counts.push(all);
         }
         let count = |at: usize| {

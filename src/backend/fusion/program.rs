@@ -132,6 +132,10 @@ impl Program {
             let p = first(&f);
             let flags = [p.rows, p.aligned, p.raw].map(|b| b as u8);
             let _ = write!(k, "f{}{}_{}{}{}", int(f.from), f.op as u8, flags[0], flags[1], flags[2]);
+            // Shaders have the size of their groups in them.
+            if p.side == 16 {
+                k.push('t');
+            }
         }
         k
     }

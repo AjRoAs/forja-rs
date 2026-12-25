@@ -296,7 +296,8 @@ pub trait Driver: Send + Sync {
     fn free(&self, mem: u64);
     fn write(&self, mem: u64, data: &[u8]) -> Result<()>;
     /// Waits for earlier work, then copies.
-    fn read(&self, mem: u64, data: &mut [u8]) -> Result<()>;
+    /// From byte `at` on.
+    fn read(&self, mem: u64, at: usize, data: &mut [u8]) -> Result<()>;
     /// Whether groups may have 384 items, or 256 with 255 registers each: the cards of NVIDIA.
     fn roomy(&self) -> bool {
         false
@@ -826,11 +827,17 @@ impl Backend for Native {
         if words > 0 {
             let read = |out: &mut [u32]| match self.read_early(a, out)? {
                 true => Ok(()),
-                false => self.0.driver.read(raw(a), bytemuck::cast_slice_mut(out)),
+                false => self.0.driver.read(raw(a), 0, bytemuck::cast_slice_mut(out)),
             };
             self.check("download", self.timed(false, || "download".into(), || read(&mut out)));
         }
         out
+    }
+    fn download_part(&self, a: &Buf, at: usize, words: usize) -> Option<Vec<u32>> {
+        let mut out = vec![0; words];
+        let mut read = || self.0.driver.read(raw(a), 4 * at, bytemuck::cast_slice_mut(&mut out));
+        self.check("download", self.timed(false, || "download".into(), &mut read));
+        Some(out)
     }
 
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
@@ -1022,7 +1029,7 @@ impl Backend for Native {
     }
 
     fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {
-        self.custom(crate::backend::movement::join(), &[a, b], &[na as u32, nb as u32], outer * (na + nb))
+        self.custom(crate::backend::movement::join(), &[a, b], &[na as u32, nb as u32, 0, 0], outer * (na + nb))
     }
 
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {

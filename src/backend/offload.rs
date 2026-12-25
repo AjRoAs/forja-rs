@@ -119,6 +119,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
         Cpu.download(a, words)
     }
+    fn download_part(&self, a: &Buf, at: usize, words: usize) -> Option<Vec<u32>> {
+        Cpu.download_part(a, at, words)
+    }
     fn host<'a>(&self, a: &'a Buf) -> Option<&'a [u32]> {
         Cpu.host(a)
     }

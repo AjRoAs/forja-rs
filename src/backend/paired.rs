@@ -47,6 +47,15 @@ impl Kind {
     }
 }
 
+/// Items that [`Which::Sum`] and [`Which::Margin`] can add up together: a group of every device.
+pub(crate) const TEAM: usize = 256;
+
+/// Whether the shader `name` has groups of [`TEAM`] items that wait for each other, so that none may leave.
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+pub(crate) fn in_teams(name: &str) -> bool {
+    matches!(name, "paired_sum" | "paired_margin")
+}
+
 /// What is added up over each pair of rows, by its number in the kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rows {
@@ -174,6 +183,22 @@ fn over(what: u32, v: f32) -> f32 {
     }
 }
 fn real(k: u32) -> f32 { return bitcast<f32>(param(k)); }
+var<workgroup> shared_sums: array<f32, 256>;
+// The sum of the items of a group, for the first one.
+fn team_sum(t: u32, x: f32) -> f32 {
+    shared_sums[t] = x;
+    workgroupBarrier();
+    if (t < 16u) {
+        var y = x;
+        for (var k = 1u; k < 16u; k++) { y += shared_sums[t + 16u * k]; }
+        shared_sums[t] = y;
+    }
+    workgroupBarrier();
+    if (t != 0u) { return 0.0; }
+    var y = shared_sums[0];
+    for (var k = 1u; k < 16u; k++) { y += shared_sums[k]; }
+    return y;
+}
 ";
 
 /// The kernels, in the order of [`Which`].
@@ -205,12 +230,16 @@ fn all() -> &'static [Kernel; 10] {
         let kind = param(0u); let n = param(1u); let x = real(3u); let y = real(4u);
         let three = kind == 4u || kind == 13u;
         var sum = 0.0;
-        for (var e = i; e < n; e += p[1]) {
+        for (var e = select(n, i, i < p[1]); e < n; e += p[1]) {
             var z = 0.0;
             if (three) { z = c[e]; }
             sum += value(kind, a[e], b[e], z, x, y);
         }
-        o[i] = sum * real(2u);",
+        sum *= real(2u);
+        if (param(5u) != 0u) {
+            sum = team_sum(i % 256u, sum);
+            if (i % 256u == 0u && i < p[1]) { o[i / 256u] = sum; }
+        } else if (i < p[1]) { o[i] = sum; }",
             ),
             make(
                 "paired_grad",
@@ -260,19 +289,24 @@ fn all() -> &'static [Kernel; 10] {
                 &["f32", "u32"],
                 "
         let n = param(1u); let lanes = param(2u); let row = i / lanes;
-        if (row >= param(0u)) { return; }
-        let right = b[row];
+        let ours = row < param(0u);
+        var right = n;
+        if (ours) { right = b[row]; }
         var low = 0.0;
         if (right < n) { low = a[row * n + right]; }
         var sum = 0.0; var slopes = 0.0;
-        for (var j = i % lanes; j < n; j += lanes) {
+        for (var j = select(n, i % lanes, ours); j < n; j += lanes) {
             if (j == right) { continue; }
             let v = real(4u) - low + a[row * n + j];
             sum += over(param(3u), v);
             slopes += over(param(3u) + 2u, v);
         }
-        o[i] = sum * real(5u);
-        if (param(6u) != 0u) { o[param(0u) * lanes + i] = slopes; }",
+        sum *= real(5u);
+        if (param(6u) != 0u && ours) { o[param(0u) * lanes + i] = slopes; }
+        if (param(7u) != 0u) {
+            sum = team_sum(i % 256u, sum);
+            if (i % 256u == 0u && ours) { o[i / 256u] = sum; }
+        } else if (ours) { o[i] = sum; }",
             ),
             make(
                 "paired_margin_grad",
@@ -342,7 +376,8 @@ fn all() -> &'static [Kernel; 10] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Which {
     /// Of `a`, `b` and `c`: parts whose sum is that of the losses times a scale, or each loss with as
-    /// many parts as elements. Params: kind, elements, scale, `p`, `q`.
+    /// many parts as elements. Params: kind, elements, scale, `p`, `q`, 1 to add up the parts by teams of
+    /// [`TEAM`], whose sums are then the first numbers of the result.
     Sum,
     /// Of `g`, `a`, `b`, `c`. Params: kind, scale, `p`, 1 if `g` has an element for each and not one
     /// for all, 1 for the gradient of `c`.
@@ -353,7 +388,8 @@ pub(crate) enum Which {
     /// of a row, [`Rows`], `eps`.
     RowsGrad,
     /// Of `[rows, classes]` and the right class of each to `[rows, lanes]`. Params: rows, classes,
-    /// lanes, [`Over`] without a slope, margin, scale, 1 for the sums of its slopes after them.
+    /// lanes, [`Over`] without a slope, margin, scale, 1 for the sums of its slopes after them, 1 to add up
+    /// the others by teams, as in [`Which::Sum`].
     Margin,
     /// Of `g`, the scores, the classes and the sum of the slopes of each row. Params: classes, [`Over`],
     /// margin, scale, 1 if `g` has an element for each row.
@@ -397,7 +433,7 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
         step > 0 && n.checked_add(step).is_some_and(|v| v <= u32::MAX as usize)
     };
     Some(match (name, inputs.len(), params.len()) {
-        ("paired_sum", 3, 5) => p(0)? < KINDS && out > 0 && steps(p(1)?, out) && each(p(1)?),
+        ("paired_sum", 3, 6) => p(0)? < KINDS && p(5)? <= 1 && out > 0 && steps(p(1)?, out) && each(p(1)?),
         ("paired_grad", 4, 5) => {
             p(0)? < KINDS
                 && p(4)? <= 1
@@ -419,9 +455,11 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
                 && inputs[..3].iter().all(|&len| len >= out)
                 && inputs[3..].iter().all(|&len| len >= out.div_ceil(n))
         }
-        ("paired_margin", 2, 7) => {
+        ("paired_margin", 2, 8) => {
             let (rows, n, lanes, both) = (p(0)?, p(1)?, p(2)?, p(6)?);
             lanes <= n
+                && lanes > 0
+                && p(7)? <= 1
                 && p(3)? <= 1
                 && both <= 1
                 && steps(rows.checked_mul(n)?, lanes)

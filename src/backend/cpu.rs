@@ -41,6 +41,9 @@ mod pending;
 mod scan;
 #[path = "cpu_sort.rs"]
 pub(crate) mod sort;
+#[cfg(target_arch = "x86_64")]
+#[path = "cpu_extremes.rs"]
+mod extremes;
 #[path = "cpu_norms.rs"]
 mod norms;
 pub(crate) use norms::channel_affine;
@@ -179,6 +182,28 @@ pub(super) fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mu
     }
     let size = CHUNK.div_ceil(row) * row;
     near_chunks(out, size, |i, c| f(i * size, c));
+}
+
+/// Work of a loop with fewer than [`PAR`] elements from which threads that are awake take part, and
+/// least work of each part, in picoseconds of one core.
+const WORTH: usize = 5_000_000;
+const SHARE: usize = 2_000_000;
+
+/// [`for_rows`] where an element takes about `cost` picoseconds: a function of a few thousand of them
+/// is already worth several threads.
+pub(super) fn for_rows_worth<T: Send>(out: &mut [T], row: usize, cost: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let (len, work) = (out.len(), out.len().saturating_mul(cost));
+    if len >= PAR || work < WORTH {
+        return for_rows(out, row, f);
+    }
+    // Parts end at a cache line, if the rows let them.
+    let size = len.div_ceil(work / SHARE).next_multiple_of(16).div_ceil(row) * row;
+    let out = Ptr(out.as_mut_ptr());
+    threads::few(len.div_ceil(size), |i| {
+        let at = i * size;
+        // SAFETY: each task has its own part of `out`.
+        f(at, unsafe { out.part(at, size.min(len - at)) })
+    });
 }
 
 /// Calls `f(i, chunk i)` for the chunks of `size` elements. Each thread starts at its own part of the
@@ -1493,7 +1518,7 @@ impl Backend for Cpu {
         let a = &data(a)[..outer * n * inner];
         let mut out = scratch(a.len());
         let stream = a.len() >= SOFTMAX_STREAM;
-        for_rows(&mut out, n * inner, |s, c| {
+        for_rows_worth(&mut out, n * inner, 400, |s, c| {
             softmax_to(&a[s..s + c.len()], c, n, inner, log, stream)
         });
         Some(buf(out))

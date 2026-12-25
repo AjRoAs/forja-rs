@@ -894,6 +894,10 @@ pub trait Backend: Send + Sync {
     }
     /// Waits for pending work and copies the first `words` words to the host.
     fn download(&self, a: &Buf, words: usize) -> Vec<u32>;
+    /// `words` words from word `at` on, where the backend can copy them without the ones before.
+    fn download_part(&self, _a: &Buf, _at: usize, _words: usize) -> Option<Vec<u32>> {
+        None
+    }
     /// The same without blocking, for browsers. The work is submitted by the call, not when the
     /// future is first polled. Elsewhere it blocks and returns a finished future.
     fn download_async(&self, a: &Buf, words: usize) -> Download {

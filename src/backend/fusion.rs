@@ -368,6 +368,14 @@ impl Fuser {
         Arg { buf: b.clone(), view: (!whole).then_some(View { offset: 0, sizes, strides }) }
     }
 
+    /// Where the values of a view that has not been copied are, if they are next to each other.
+    fn in_place(&self, b: &Buf) -> Option<(Buf, usize)> {
+        let expr = lazy(b)?.pending().filter(|e| matches!(e.op, Op::Copy))?;
+        let from = &expr.args[0];
+        let view = from.view.as_ref().filter(|v| in_a_row(&v.sizes, &v.strides))?;
+        Some((self.force(&from.buf), view.offset))
+    }
+
     /// Computes `root`, which is pending, and what others hold of the chain that leads to it.
     fn run(&self, root: &Buf, counts: &mut Counts) -> Buf {
         let node = lazy(root).expect("only pending results run");
@@ -561,6 +569,11 @@ struct Link {
     uses: usize,
 }
 
+/// Whether a view with these joined axes is a run of its buffer.
+fn in_a_row(sizes: &[usize], strides: &[usize]) -> bool {
+    matches!((sizes, strides), ([], _) | ([1], _) | ([_], [1]))
+}
+
 /// The buffer inside one that is not pending.
 fn settled(b: &Buf) -> Buf {
     match lazy(b) {
@@ -649,7 +662,12 @@ impl Backend for Fuser {
         self.inner.table(key, make)
     }
     fn download(&self, a: &Buf, words: usize) -> Vec<u32> {
-        self.inner.download(&self.force(a), words)
+        let part = self.in_place(a).filter(|_| words > 0);
+        let part = part.and_then(|(from, at)| self.inner.download_part(&from, at, words));
+        part.unwrap_or_else(|| self.inner.download(&self.force(a), words))
+    }
+    fn download_part(&self, a: &Buf, at: usize, words: usize) -> Option<Vec<u32>> {
+        self.inner.download_part(&self.force(a), at, words)
     }
     fn download_async(&self, a: &Buf, words: usize) -> Download {
         match caught(|| self.force(a)) {
@@ -779,7 +797,9 @@ impl Backend for Fuser {
     }
     fn gather(&self, a: &Buf, view: &View) -> Buf {
         let (sizes, [strides]) = collapse(&view.sizes, [&view.strides]);
-        if !self.on() || view.is_empty() {
+        // A run of the buffer waits whatever is being fused: reading it or joining it to others needs no copy.
+        let run = in_a_row(&sizes, &strides) && self.mode.load(Ordering::Relaxed) != Fusion::Off as u8;
+        if view.is_empty() || !run && !self.on() {
             return self.inner.gather(&self.force(a), view);
         }
         let arg = Arg { buf: a.clone(), view: Some(View { offset: view.offset, sizes, strides }) };
@@ -859,6 +879,16 @@ impl Backend for Fuser {
         self.inner.max_pool2d_grad(&self.force(x), &self.force(y), &self.force(g), w)
     }
     fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {
+        let [x, y] = [a, b].map(|b| self.in_place(b));
+        if (x.is_some() || y.is_some()) && outer * (na + nb) > 0 {
+            let [(x, at), (y, by)] = [(x, a), (y, b)].map(|(part, b)| part.unwrap_or_else(|| (self.force(b), 0)));
+            if let [Ok(n), Ok(m), Ok(at), Ok(by)] = [na, nb, at, by].map(u32::try_from) {
+                let join = crate::backend::movement::join();
+                if let Some(y) = self.inner.custom(join, &[&x, &y], &[n, m, at, by], outer * (na + nb)) {
+                    return Some(y);
+                }
+            }
+        }
         self.inner.concat(&self.force(a), &self.force(b), outer, na, nb)
     }
     fn dispatch(

@@ -377,11 +377,11 @@ fn join_of<T: bytemuck::Pod + Send + Sync>(xs: &[&[u32]], p: &[u32], out: &mut [
 }
 
 pub(super) fn join(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
-    let (n, m) = (p[0] as usize, p[1] as usize);
+    let [n, m, first_a, first_b] = [0, 1, 2, 3].map(|k| p[k] as usize);
     lines(out, n + m, |row, dst| {
         let (a, b) = dst.split_at_mut(n);
-        a.copy_from_slice(&xs[0][row * n..][..n]);
-        b.copy_from_slice(&xs[1][row * m..][..m]);
+        a.copy_from_slice(&xs[0][first_a + row * n..][..n]);
+        b.copy_from_slice(&xs[1][first_b + row * m..][..m]);
     });
 }
 

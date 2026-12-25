@@ -601,6 +601,24 @@ pub(super) fn aggregate(a: &Buf, s: &Aggregate) -> Option<Buf> {
                 _ => arg::arg_extreme::<false, f32>(&data(a)[..len], out, [s.n, 1]),
             }))
         }
+        #[cfg(target_arch = "x86_64")]
+        DType::F32
+            if matches!(s.op, Statistic::Max | Statistic::Min)
+                && !s.both
+                && s.inner == 1
+                && s.to == DType::F32
+                && s.n < 2 * CHUNK
+                && is_x86_feature_detected!("avx512f") =>
+        {
+            let x = &data(a)[..len];
+            Some(typed(s.lines(), |out: &mut [f32]| {
+                let size = if len < PAR { out.len() } else { (CHUNK / s.n).max(1) };
+                near_chunks(out, size.max(1), |i, o| {
+                    // SAFETY: the processor has the instructions.
+                    unsafe { extremes::rows(s.op == Statistic::Min, &x[i * size * s.n..], s.n, o) }
+                });
+            }))
+        }
         DType::F32 => Some(floats(s, &data(a)[..len])),
         DType::F16 => Some(floats(s, &view::<f16>(a)[..len])),
         DType::BF16 => Some(floats(s, &view::<bf16>(a)[..len])),

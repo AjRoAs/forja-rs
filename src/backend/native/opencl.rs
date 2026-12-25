@@ -435,7 +435,7 @@ impl Driver for OpenCl {
         self.keep(event);
         Ok(())
     }
-    fn read(&self, mem: u64, data: &mut [u8]) -> Result<()> {
+    fn read(&self, mem: u64, at: usize, data: &mut [u8]) -> Result<()> {
         let null: Handle = std::ptr::null_mut();
         let mut event = null;
         // SAFETY: a blocking copy within the buffer.
@@ -444,7 +444,7 @@ impl Driver for OpenCl {
                 self.queue(),
                 mem as Handle,
                 1,
-                0,
+                at,
                 data.len(),
                 data.as_mut_ptr().cast(),
                 0,

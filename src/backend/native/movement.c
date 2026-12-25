@@ -331,11 +331,11 @@ KERNEL move_join_small(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const idx *b, 
 
 // ---- entries of an axis ----
 
-// Rows of PARAM(0) words of a, each followed by one of PARAM(1) of b.
+// Rows of PARAM(0) words of a, each followed by one of PARAM(1) of b, from words PARAM(2) and PARAM(3) on.
 KERNEL move_join(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const idx *b, Params p) {
     ITEM;
     idx n = PARAM(0), m = PARAM(1), row = i / (n + m), at = i - row * (n + m);
-    o[i] = at < n ? a[row * n + at] : b[row * m + at - n];
+    o[i] = at < n ? a[PARAM(2) + row * n + at] : b[PARAM(3) + row * m + at - n];
 }
 
 // Entry b[j] of the middle axis of [outer, PARAM(0), PARAM(2)] as entry j of PARAM(1). A negative one counts from

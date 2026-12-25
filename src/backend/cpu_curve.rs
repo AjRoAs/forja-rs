@@ -60,8 +60,18 @@ pub(crate) fn for_blocks<T: Pod + Send>(
     row: usize,
     f: impl Fn(usize, &mut [T]) + Sync,
 ) {
+    for_blocks_worth(out, row, 0, f)
+}
+
+/// [`for_blocks`] where an element takes about `cost` picoseconds.
+fn for_blocks_worth<T: Pod + Send>(
+    out: &mut [T],
+    row: usize,
+    cost: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
     let around = cfg!(target_arch = "x86_64") && size_of::<T>() <= 4 && size_of_val(out) >= STREAM;
-    for_rows(out, row, |start, chunk| {
+    for_rows_worth(out, row, cost, |start, chunk| {
         let mut near = [0.0f32; BLOCK];
         let line = if row == 1 { chunk.len() } else { row };
         for (l, line_out) in chunk.chunks_mut(line).enumerate() {
@@ -813,11 +823,14 @@ pub(super) fn to_half(x: &[f32], out: &mut [f16]) {
 
 // ---- what the backend calls ----
 
+/// Picoseconds for an element of most functions here.
+const CURVE: usize = 600;
+
 /// `f(x, y)` for blocks of the operand and of the result.
-fn one(a: Source, f: impl Fn(&[f32], &mut [f32]) + Sync) -> Buf {
+fn one(a: Source, cost: usize, f: impl Fn(&[f32], &mut [f32]) + Sync) -> Buf {
     match a {
         Source::Dense(a) => typed(a.len(), |out| {
-            for_blocks(out, 1, |s, c| f(&a[s..s + c.len()], c))
+            for_blocks_worth(out, 1, cost, |s, c| f(&a[s..s + c.len()], c))
         }),
         Source::View(a, v) => buf(pending::map(&a, &v, |rows| {
             let mut near = [0.0f32; BLOCK];
@@ -831,17 +844,23 @@ fn one(a: Source, f: impl Fn(&[f32], &mut [f32]) + Sync) -> Buf {
 }
 
 pub(super) fn unary(op: Unary, a: Source) -> Buf {
-    one(a, |x, y| unary_best(op, x, y))
+    use Unary::*;
+    let cost = match op {
+        Neg | Sqrt | Abs | Relu | Step | AddScalar(_) | MulScalar(_) | Floor => 0,
+        Erf | Erfc | GeluGrad | PowScalar(_) => 1200,
+        _ => CURVE,
+    };
+    one(a, cost, |x, y| unary_best(op, x, y))
 }
 
 pub(super) fn curve(c: Bent, a: Source) -> Buf {
-    one(a, |x, y| curve_best(c, x, y))
+    one(a, CURVE, |x, y| curve_best(c, x, y))
 }
 
 /// The curve `c`, a slope, by `g`.
 pub(super) fn slope(c: Bent, a: &[f32], g: &[f32]) -> Buf {
     typed(a.len(), |out| {
-        for_blocks(out, 1, |s, o| {
+        for_blocks_worth(out, 1, CURVE, |s, o| {
             slope_best(c, &a[s..s + o.len()], &g[s..s + o.len()], o)
         })
     })

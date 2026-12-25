@@ -334,14 +334,14 @@ fn total(n: usize, f: impl Fn(usize, usize) -> f32 + Sync) -> f64 {
     sums.into_iter().map(f64::from).sum()
 }
 
-/// With as many parts as elements, each loss. Otherwise the first part has the whole sum.
+/// With as many parts as elements, each loss. Otherwise the first part has the whole sum, also by teams.
 pub(super) fn sum(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
     let (kind, n) = (params[0] as usize, params[1] as usize);
     let [scale, p, q] = [2, 3, 4].map(|i| f32::from_bits(params[i]));
     let x = [0, 1, 2].map(|i| &floats(inputs[i])[..n]);
     let out: &mut [f32] = bytemuck::cast_slice_mut(out);
     let part = |from: usize, to: usize| x.map(|x| &x[from..to]);
-    if out.len() == n {
+    if out.len() == n && params[5] == 0 {
         return in_parts(out, 1, |at, out| {
             each_best(
                 kind,
@@ -629,6 +629,15 @@ pub(super) fn margin(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
             }
         }
     });
+    if params[7] == 1 {
+        // The first team has it all.
+        let values = &mut out[..n_rows * lanes];
+        let sum: f64 = values.iter().map(|&v| f64::from(v)).sum();
+        values.fill(0.0);
+        if let Some(first) = values.first_mut() {
+            *first = sum as f32;
+        }
+    }
 }
 
 pub(super) fn margin_grad(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {

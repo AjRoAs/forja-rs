@@ -595,10 +595,11 @@ kernels! {
         }
         o[i] = word;";
 
-    /// Rows of `n` words of `a`, each followed by one of `m` of `b`. Params: `n`, `m`.
+    /// Rows of `n` words of `a`, each followed by one of `m` of `b`. Params: `n`, `m`, and the words before the first
+    /// row in `a` and in `b`.
     join = "move_join", cpu::join, "u32", ["u32"; 2], "", "
         let n = param(0u); let m = param(1u); let row = i / (n + m); let at = i - row * (n + m);
-        if (at < n) { o[i] = a[row * n + at]; } else { o[i] = b[row * m + at - n]; }";
+        if (at < n) { o[i] = a[param(2u) + row * n + at]; } else { o[i] = b[param(3u) + row * m + at - n]; }";
 
     /// Entries `b` of the middle axis of `[outer, n, inner]`. Params: `n`, how many, `inner`.
     select = "move_select", cpu::select, "u32", ["u32", "i32"], WRAP, "
@@ -732,10 +733,11 @@ fn listed_fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> Opti
             let has = |words: usize, n: usize| words >= (len / row * n).div_ceil(32 / bits);
             out == len.div_ceil(32 / bits) && has(a, p(2)?) && has(b, p(3)?)
         }
-        ("move_join", &[a, b]) if params.len() == 2 => {
+        ("move_join", &[a, b]) if params.len() == 4 => {
             let row = p(0)?.checked_add(p(1)?)?;
             let whole = row > 0 && u32::try_from(row).is_ok() && out.is_multiple_of(row);
-            whole && a >= out / row * p(0)? && b >= out / row * p(1)?
+            let ends = |k: usize| (out / row).checked_mul(p(k)?)?.checked_add(p(2 + k)?).filter(|&n| n <= u32::MAX as usize);
+            whole && a >= ends(0)? && b >= ends(1)?
         }
         ("move_select", &[a, b]) if params.len() == 4 => {
             let (n, m) = (p(0)?, p(1)?);

@@ -4,6 +4,15 @@
 use super::*;
 use crate::backend::aggregate::{Aggregate, Pass, Statistic, Stored, passes};
 
+/// Items on a side of the largest team, which reads a line of thousands of elements alone. 256 items are
+/// what every device has; 64 took 14 us of an RTX 5060 Ti for 16384 elements, all waiting for memory.
+pub(super) const SIDE: usize = 16;
+
+/// Items of the groups of a pass: those of the largest team, or the usual ones.
+fn items(pass: &Pass) -> usize {
+    if pass.rows { GROUP.max(pass.side * pass.side) } else { GROUP }
+}
+
 /// Infinity and NaN, which WGSL refuses as constants, are parameters.
 const HEAD: &str = "\
 fn infinity() -> f32 { return bitcast<f32>(p[10]); }
@@ -232,6 +241,7 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) t:
 
 fn rows_main(op: Statistic, pass: &Pass, states: bool, computed: bool) -> String {
     let (lines, per) = (Pass::lines(op), pass.stored.per());
+    let group = items(pass);
     let each = per / 4;
     let [kind, keep, open] = kept(op.state());
     let read = if states {
@@ -282,11 +292,11 @@ fn rows_main(op: Statistic, pass: &Pass, states: bool, computed: bool) -> String
 fn keep(s: State) -> Kept {{ return {keep}; }}
 fn open(k: Kept) -> State {{ return {open}; }}
 var<workgroup> r: array<Kept, {}>;
-@compute @workgroup_size({GROUP})
+@compute @workgroup_size({group})
 fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) local: u32) {{
     let n = p[1]; let inner = p[8]; let side = p[4]; let team = side * side;
     let t = local % team; let ours = (local - t) * {lines}u;
-    let head = ((g.x + g.y * p[12]) * ({GROUP}u / team) + local / team) * {lines}u;
+    let head = ((g.x + g.y * p[12]) * ({group}u / team) + local / team) * {lines}u;
     for (var q = 0u; q < {lines}u; q++) {{
         let id = head + q; let line = id / p[3]; let first = id % p[3] * p[2];
         var s = none();
@@ -312,7 +322,7 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) lo
         finish(head + t, s);
     }}
 }}",
-        lines * GROUP
+        lines * group
     )
 }
 
@@ -334,15 +344,15 @@ impl Gpu {
             return None;
         }
         let mut from: Option<Buf> = None;
-        for pass in passes(s, GROUP.isqrt()) {
-            let groups = pass.groups(s.op, GROUP);
+        for pass in passes(s, SIDE) {
+            let groups = pass.groups(s.op, items(&pass));
             let across = groups.min(MAX_GROUPS);
             let size = [across as u32, groups.div_ceil(across) as u32, 1];
             if size[1] as usize > MAX_GROUPS {
                 return None;
             }
             let Pass { stored, rows, parts, n, chunk, cut, side, aligned, raw: states, inner } = pass;
-            let key = format!("agg_{stored:?}_{:?}_{rows}_{aligned}_{states}", s.op);
+            let key = format!("agg_{stored:?}_{:?}_{rows}_{aligned}_{states}_{}", s.op, items(&pass));
             let words = if states {
                 parts * s.op.state()
             } else {

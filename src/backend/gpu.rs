@@ -436,10 +436,13 @@ fn elementwise_in(group: usize, out: &str, inputs: &[(&str, &str)], body: &str) 
     format!(
         "{}@compute @workgroup_size({group})\n\
          fn main(@builtin(global_invocation_id) g: vec3<u32>) {{\n\
-         let i = g.x + g.y * p[0];\n if (i >= p[1]) {{ return; }}\n{body}\n}}",
+         let i = g.x + g.y * p[0];\n{LEAVE}{body}\n}}",
         header(out, inputs)
     )
 }
+
+/// What an item of [`elementwise_in`] without an element does.
+const LEAVE: &str = " if (i >= p[1]) { return; }\n";
 
 /// WGSL has no `erf` or `erfc`: the formulas of `cpu_curve.rs`.
 fn erf_wgsl() -> String {
@@ -1256,7 +1259,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         self.run(&key, source, &inputs, params, lines * d, size)
     }
 
-    fn flush(&self, st: &mut State, copy: Option<(&wgpu::Buffer, &wgpu::Buffer, u64)>) {
+    fn flush(&self, st: &mut State, copy: Option<(&wgpu::Buffer, u64, &wgpu::Buffer, u64)>) {
         let mut enc = self.device.create_command_encoder(&Default::default());
         let launch = |pass: &mut wgpu::ComputePass, d: &Dispatch| {
             pass.set_pipeline(&d.pipeline);
@@ -1269,8 +1272,8 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             let mut pass = enc.begin_compute_pass(&Default::default());
             st.queued.drain(..).for_each(|d| launch(&mut pass, &d));
         }
-        if let Some((src, dst, bytes)) = copy {
-            enc.copy_buffer_to_buffer(src, 0, dst, 0, bytes);
+        if let Some((src, at, dst, bytes)) = copy {
+            enc.copy_buffer_to_buffer(src, at, dst, 0, bytes);
         }
         let submission = self.queue.submit([enc.finish()]);
         if WEB {
@@ -1374,7 +1377,35 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
 
     /// Submits the queued work and a copy of the first `words` words of `a` to a buffer to
     /// read them from, the one of the last download if it is large enough.
-    fn staging(&self, a: &Buf, words: usize) -> wgpu::Buffer {
+    /// Waits for the GPU and reads the first words of each copy.
+    fn read_back(&self, copies: Vec<Option<wgpu::Buffer>>, words: &[usize]) -> Vec<Vec<u32>> {
+        lock(&self.state).in_flight.clear();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for staging in copies.iter().flatten() {
+            let tx = tx.clone();
+            staging.map_async(wgpu::MapMode::Read, .., move |r| {
+                let _ = tx.send(r);
+            });
+        }
+        drop(tx);
+        self.wait().unwrap_or_else(|e| fail(e));
+        if rx.iter().any(|r| r.is_err()) {
+            self.lost();
+        }
+        let take = |(staging, &words): (Option<wgpu::Buffer>, &usize)| {
+            let Some(staging) = staging else { return Vec::new() };
+            let out = read(&staging, words).unwrap_or_else(|e| fail(e));
+            staging.unmap();
+            if staging.size() <= STAGING_BYTES {
+                *lock(&self.staging) = Some(staging);
+            }
+            out
+        };
+        copies.into_iter().zip(words).map(take).collect()
+    }
+
+    /// A copy of `words` words from word `at` on, where the host will read them.
+    fn staging(&self, a: &Buf, at: usize, words: usize) -> wgpu::Buffer {
         let bytes = words as u64 * 4;
         // Mapping memory for the first time costs more than a small copy.
         let kept = lock(&self.staging).take();
@@ -1388,7 +1419,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             self.create(&desc).unwrap_or_else(|e| fail(e))
         });
         let mut st = lock(&self.state);
-        Gpu::flush(self, &mut st, Some((raw(a), &staging, bytes)));
+        Gpu::flush(self, &mut st, Some((raw(a), 4 * at as u64, &staging, bytes)));
         staging
     }
 }
@@ -1972,33 +2003,15 @@ impl Backend for Gpu {
         if WEB {
             return parts.iter().map(|&(a, words)| self.download(a, words)).collect();
         }
-        let copies: Vec<_> = parts.iter().map(|&(a, words)| (words > 0).then(|| self.staging(a, words))).collect();
+        let copies: Vec<_> = parts.iter().map(|&(a, words)| (words > 0).then(|| self.staging(a, 0, words))).collect();
         if copies.iter().all(Option::is_none) {
             return vec![Vec::new(); parts.len()];
         }
-        lock(&self.state).in_flight.clear();
-        let (tx, rx) = std::sync::mpsc::channel();
-        for staging in copies.iter().flatten() {
-            let tx = tx.clone();
-            staging.map_async(wgpu::MapMode::Read, .., move |r| {
-                let _ = tx.send(r);
-            });
-        }
-        drop(tx);
-        self.wait().unwrap_or_else(|e| fail(e));
-        if rx.iter().any(|r| r.is_err()) {
-            self.lost();
-        }
-        let take = |(staging, &(_, words)): (Option<wgpu::Buffer>, &(&Buf, usize))| {
-            let Some(staging) = staging else { return Vec::new() };
-            let out = read(&staging, words).unwrap_or_else(|e| fail(e));
-            staging.unmap();
-            if staging.size() <= STAGING_BYTES {
-                *lock(&self.staging) = Some(staging);
-            }
-            out
-        };
-        copies.into_iter().zip(parts).map(take).collect()
+        self.read_back(copies, &parts.iter().map(|p| p.1).collect::<Vec<_>>())
+    }
+
+    fn download_part(&self, a: &Buf, at: usize, words: usize) -> Option<Vec<u32>> {
+        (!WEB && words > 0).then(|| self.read_back(vec![Some(self.staging(a, at, words))], &[words]).remove(0))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -2006,7 +2019,7 @@ impl Backend for Gpu {
         if words == 0 {
             return Box::pin(std::future::ready(Ok(Vec::new())));
         }
-        let staging = self.staging(a, words);
+        let staging = self.staging(a, 0, words);
         let (mapped, error) = (Mapped::default(), self.error.clone());
         let done = mapped.clone();
         staging.map_async(wgpu::MapMode::Read, .., move |r| done.set(r.is_ok()));
@@ -2250,7 +2263,7 @@ impl Backend for Gpu {
         if strides[0] == [1]
             && let Some([x, y]) = in_fours(&sizes, [&strides[1], &strides[2]], ["u32"; 2])
         {
-            let side = |name: &str, of: Of| if let Of::Same(_) = of { format!("vec4<u32>({name})") } else { name.into() };
+            let side = |name: &str, of: Of| if let Of::Same(_) | Of::Each { .. } = of { format!("vec4<u32>({name})") } else { name.into() };
             let body = format!(
                 "o[i] = select({}, {}, (vec4<u32>(aa) & vec4<u32>(255u, 65280u, 16711680u, 4278190080u)) != vec4<u32>(0u));",
                 side("cc", y),
@@ -2498,6 +2511,11 @@ impl Backend for Gpu {
     }
 
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
+        if d.k == 1 && d.batch == 1 && d.m > 1 && d.n > 1 {
+            // Every number by every other: four at a time, which is as fast as memory.
+            let [sa, sb] = [[1, 0], [0, 1]];
+            return Backend::binary(self, DType::F32, Binary::Mul, a, b, &[d.m, d.n], &sa, &sb);
+        }
         if let Some(y) = self.vector_product(a, b, &d) {
             return y;
         }
@@ -2905,7 +2923,7 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     }
 
     fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {
-        self.custom(super::movement::join(), &[a, b], &[na as u32, nb as u32], outer * (na + nb))
+        self.custom(super::movement::join(), &[a, b], &[na as u32, nb as u32, 0, 0], outer * (na + nb))
     }
 
     fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
@@ -3034,7 +3052,14 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
         let flags = super::flags::items(k, out_words, true);
         // Those that move elements do little else than read and write, too.
         let wide = random || flags.is_some() || k.name.starts_with("move_");
-        let group = if wide { WIDE_GROUP } else { GROUP };
+        let teams = super::paired::in_teams(&k.name);
+        let group = if teams {
+            super::paired::TEAM
+        } else if wide {
+            WIDE_GROUP
+        } else {
+            GROUP
+        };
         assert_eq!(w.inputs.len(), inputs.len(), "kernel {} takes {} inputs", k.name, w.inputs.len());
         // Normal numbers come in pairs, and each invocation writes both.
         let pairs = super::random::Draw::of(k) == Some(super::random::Draw::Normal);
@@ -3048,11 +3073,12 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
         let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
         let decl: Vec<(&str, &str)> = names.iter().copied().zip(w.inputs.iter().map(String::as_str)).collect();
         let source = || {
-            format!(
-                "fn param(k: u32) -> u32 {{ return p[2u + k]; }}\n{}\n{}",
-                w.functions,
-                elementwise_in(group, &w.output, &decl, &w.body)
-            )
+            let mut main = elementwise_in(group, &w.output, &decl, &w.body);
+            if teams {
+                // Its items wait for each other: those without an element go through the body too.
+                main = main.replace(LEAVE, "");
+            }
+            format!("fn param(k: u32) -> u32 {{ return p[2u + k]; }}\n{}\n{main}", w.functions)
         };
         let bufs: Vec<&wgpu::Buffer> = inputs.iter().map(|b| raw(b)).collect();
         let out = self.run(&format!("custom_{}", k.name), source, &bufs, p, out_words, size);
