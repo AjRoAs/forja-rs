@@ -99,7 +99,8 @@ impl Native {
         if self.tiled(r) {
             // The groups of the gradient have rows of 16 units, which is how `recurrent_weights` writes with 4 lanes.
             let (units, inputs, lanes) = if turned { (SLOTS / 4, gates * n, 4) } else { (SLOTS / gates.next_power_of_two(), n, 1) };
-            let (parts, wide) = (n.div_ceil(units), inputs.next_multiple_of(4 * DEEP));
+            // What `recurrent_tiles.c` reads in a turn: TL_AHEAD * TL_LANES * 4 columns, at most.
+            let (parts, wide) = (n.div_ceil(units), inputs.next_multiple_of(8 * DEEP));
             let len = r.dirs * parts * wide * SLOTS / lanes;
             let p = params([len, gates, n, wide / lanes, units, parts, turned as usize, lanes]);
             let w = self.run(self.sequence_kernel("recurrent_weights"), &[raw(w)], p, len);

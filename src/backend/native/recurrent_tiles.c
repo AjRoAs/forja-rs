@@ -21,7 +21,7 @@
 #define TL_BATCH 16
 #define TL_LANES (GROUP / TL_SLOTS)
 // Blocks of 4 columns that an item asks for before it uses the first.
-#define TL_AHEAD 4
+#define TL_AHEAD 8
 #define TL_SIGMOID(x) (1.0f / (1.0f + F(exp)(-(x))))
 
 // What both kernels start with. v: as `recurrent_step`; `lanes` is not read.
@@ -35,7 +35,8 @@
     idx tx = t % (TL_SLOTS / 4), ty = t / (TL_SLOTS / 4) % 4 * 4, lane = t / TL_SLOTS;
 
 // The product of the weights by `columns` inputs of each sequence, into `sums`: [lanes, sequences, slots].
-// TL_INPUT(b, j) is where inputs j..j + 4 of sequence b are.
+// TL_INPUT(b, j) is where inputs j..j + 4 of sequence b are. Beyond the last column the weights are 0 and the inputs
+// repeat: a branch for each read made a step 1.3 times as long in OpenCL.
 #define TL_PRODUCT(columns) { \
         GLOBAL const float4* w4 = (GLOBAL const float4*)w + (dir * parts + g % parts) * wide * (TL_SLOTS / 4) + lane * 4 * (TL_SLOTS / 4) + tx; \
         float a[16]; \
@@ -43,11 +44,11 @@
         for (idx j0 = lane * 4; j0 < (columns); j0 += TL_AHEAD * TL_LANES * 4) { \
             float4 u[TL_AHEAD * 4], v[TL_AHEAD * 4]; \
             TL_UNROLL for (idx k = 0; k < TL_AHEAD; k++) { \
-                idx j = j0 + k * TL_LANES * 4; \
+                idx j = j0 + k * TL_LANES * 4, i = j < (columns) ? j : (columns) - 4; \
                 TL_UNROLL for (idx e = 0; e < 4; e++) { \
                     u[k * 4 + e] = v[k * 4 + e] = TL_ZERO; \
-                    if (j < (columns)) u[k * 4 + e] = w4[(j - lane * 4 + e) * (TL_SLOTS / 4)]; \
-                    if (j < (columns) && ty + e < rows) v[k * 4 + e] = *(GLOBAL const float4*)(TL_INPUT(ty + e, j)); \
+                    u[k * 4 + e] = w4[(j - lane * 4 + e) * (TL_SLOTS / 4)]; \
+                    if (ty + e < rows) v[k * 4 + e] = *(GLOBAL const float4*)(TL_INPUT(ty + e, i)); \
                 } \
             } \
             TL_UNROLL for (idx k = 0; k < TL_AHEAD; k++) TL_UNROLL for (idx e = 0; e < 4; e++) { \
@@ -130,6 +131,8 @@ KERNEL TL_BOUNDS tiles_step(GLOBAL float* o, GLOBAL const float* z, GLOBAL const
 // As `recurrent_back`.
 #undef TL_SLOTS
 #define TL_SLOTS 16
+#undef TL_AHEAD
+#define TL_AHEAD 4
 #define TL_INPUT(b_, j_) \
     (cell == 1 && (j_) >= 2 * n ? o + (extra + (seq + (b_)) * time + after - 2) * n + (j_) \
                                 : o + ((seq + (b_)) * time + after) * gates * n + (j_))
