@@ -75,6 +75,8 @@ pub enum Kernel {
     Rows,
     /// Blocks that multiply.
     Product(usize),
+    /// The same with tiles of 128 x 128, for areas that have many of them.
+    Large(usize),
     Back,
     /// As `Panel`, for a QR.
     Reflect(usize, usize, usize),
@@ -103,6 +105,7 @@ impl Kernel {
             Kernel::Inverses => "factor_inverses".into(),
             Kernel::Rows => "factor_rows".into(),
             Kernel::Product(blocks) => format!("factor_product_{blocks}"),
+            Kernel::Large(blocks) => format!("factor_large_{blocks}"),
             Kernel::Back => "factor_back".into(),
             Kernel::Reflect(rows, width, _) => format!("factor_reflect_{rows}_{width}"),
             Kernel::Gather(blocks) => format!("factor_gather_{blocks}"),
@@ -126,6 +129,7 @@ impl Kernel {
             Kernel::Inverses => inverses(),
             Kernel::Rows => rows(),
             Kernel::Product(blocks) => product(blocks),
+            Kernel::Large(blocks) => large(blocks),
             Kernel::Back => back(),
             Kernel::Reflect(per_item, width, items) => reflect(per_item, width, items),
             Kernel::Gather(blocks) => gather(blocks),
@@ -177,7 +181,10 @@ pub fn right_at(n: usize) -> usize {
 pub fn row_length(n: usize, right: Right) -> usize {
     match right {
         Right::None => n.next_multiple_of(4),
-        Right::Columns(cols) => (right_at(n) + cols).next_multiple_of(4),
+        // Whole lines of the cache: 5 % less for a system of 4096, and 7 % more for one of 2048.
+        Right::Columns(cols) => {
+            (right_at(n) + cols).next_multiple_of(if n > LU_BY_TWO { 32 } else { 4 })
+        }
         Right::Identity => (right_at(n) + n).next_multiple_of(4),
     }
 }
@@ -190,6 +197,9 @@ type Late = (Area, usize, usize);
 /// With more rows left than this, an LU multiplies by two blocks at a time: it reads and writes the
 /// rest of the matrix half as often. By four gained 1 % more in 4096 on CUDA and lost on Vulkan.
 const LU_BY_TWO: usize = 2048;
+fn lu_blocks(left: usize) -> usize {
+    1 + (left > LU_BY_TWO) as usize
+}
 /// With so many columns to multiply next to the panels, their tiles have a side of 2: 9 % less for a
 /// whole LU of 4096, and nothing for 2048.
 const LARGE: usize = 1024;
@@ -219,12 +229,19 @@ pub fn steps(n: usize, right: Right, items: usize) -> Vec<Step> {
     type Push<'a> = &'a mut dyn FnMut(Kernel, &[usize], usize);
     // Subtracts what `blocks` blocks from `k` on have to do with an area.
     let subtract = |push: Push, [top, bottom, left, end]: Area, k: usize, blocks: usize| {
-        let (down, across) = ((bottom - top).div_ceil(64), (end - left).div_ceil(64));
+        let (high, wide) = (bottom - top, end - left);
+        if high.min(wide) >= LARGE {
+            let (down, across) = (high.div_ceil(128), wide.div_ceil(128));
+            // As those that run next to a panel, whose number begins with the second group.
+            let params = [0, 0, top, bottom, left, end, across, 1, k];
+            return push(Kernel::Large(blocks), &params, down * across);
+        }
+        let (down, across) = (high.div_ceil(64), wide.div_ceil(64));
         let params = [k, 0, top, bottom, left, end, across];
         push(Kernel::Product(blocks), &params, down * across);
     };
-    // Factors the columns of a block, next to the products that are late.
-    let factor = |push: Push, k: usize, late: Late| {
+    // Factors the columns of a block, next to a part of the products that are late: `of.0 / of.1`.
+    let factor = |push: Push, k: usize, late: Late, of: (usize, usize)| {
         let (left, b) = (n - k, BLOCK.min(n - k));
         let tall = left.next_power_of_two().max(1024);
         let width = (PANEL / tall).min(16);
@@ -233,8 +250,9 @@ pub fn steps(n: usize, right: Right, items: usize) -> Vec<Step> {
         let across = (to - from).div_ceil(64 * side);
         let tiles = across * (bottom - top).div_ceil(items / 4 * side);
         let panels = b.div_ceil(width);
+        let until = |i: usize| tiles * (of.0 * panels + i) / (of.1 * panels);
         for i in 0..panels {
-            let (some, next) = (tiles * i / panels, tiles * (i + 1) / panels);
+            let (some, next) = (until(i), until(i + 1));
             let tile = [top, bottom, from, to, across.max(1), some, late_k];
             let kernel = Kernel::Panel(tall / items, width, items, Tile { blocks, side });
             let groups = 1 + next - some;
@@ -255,32 +273,37 @@ pub fn steps(n: usize, right: Right, items: usize) -> Vec<Step> {
     let mut late: Late = ([0; 4], 0, 1);
     let mut k = 0;
     while k < n {
-        factor(&mut push, k, late);
         let mut next = k + BLOCK;
         let (mut to, stay) = ends(k);
-        push(Kernel::Rows, &[k, 0, 0, next, stay, 0], to.div_ceil(32));
-        let blocks = 1 + (n - k > LU_BY_TWO) as usize;
-        for done in 1..blocks {
-            // The columns after this block have not seen the ones before it yet, except for their own
-            // rows. Those of this one have to before they can be solved.
-            let block = next;
+        let blocks = lu_blocks(n - k);
+        if blocks == 1 {
+            factor(&mut push, k, late, (0, 1));
+            push(Kernel::Rows, &[k, 0, 0, next, stay, 0], to.div_ceil(32));
+        } else {
+            let second = next;
             next += BLOCK;
-            subtract(&mut push, [block, n, block, next], k, done);
-            factor(&mut push, block, ([0; 4], 0, 1));
-            let (end, stay) = ends(block);
+            factor(&mut push, k, late, (0, 2));
+            let rows = |push: Push, k: usize, from: usize, to: usize, solve: usize, stay: usize| {
+                let params = [k, 0, from / 32, solve, stay, 0];
+                push(Kernel::Rows, &params, to.saturating_sub(from).div_ceil(32));
+            };
+            // Until the products that are late end, they need the rows of the other columns where
+            // they are.
+            rows(&mut push, k, k, next, second, stay);
+            subtract(&mut push, [second, n, second, next], k, 1);
+            factor(&mut push, second, late, (1, 2));
+            rows(&mut push, k, 0, k, NEVER, stay);
+            rows(&mut push, k, next, to, next, stay);
+            let (end, stay) = ends(second);
             to = end;
-            push(
-                Kernel::Rows,
-                &[block, 0, 0, NEVER, stay, 0],
-                to.div_ceil(32),
-            );
-            subtract(&mut push, [block, next, next, to], k, done);
-            let params = [block, 0, next / 32, next, 0, 0];
-            push(Kernel::Rows, &params, (to - next).div_ceil(32));
+            rows(&mut push, second, 0, to, NEVER, stay);
+            // In the columns after both, the rows of the second block have not seen the first one.
+            subtract(&mut push, [second, next, next, to], k, 1);
+            rows(&mut push, second, next, to, next, 0);
         }
         late.0 = [0; 4];
         if next < n {
-            let ahead = (next + BLOCK).min(n);
+            let ahead = (next + lu_blocks(n - next) * BLOCK).min(n);
             subtract(&mut push, [next, n, next, ahead], k, blocks);
             // Between the matrix and its right sides there is nothing.
             let from = if ahead == n { first } else { ahead };
@@ -293,15 +316,25 @@ pub fn steps(n: usize, right: Right, items: usize) -> Vec<Step> {
     if matches!(right, Right::Columns(1..=4)) {
         push(Kernel::Back, &[first / 4], n.div_ceil(BLOCK));
     } else if right != Right::None {
-        for k in (0..n).step_by(BLOCK).rev() {
-            push(
-                Kernel::Rows,
-                &[k, 0, first / 32, first, 0, 1],
-                (end - first).div_ceil(32),
-            );
-            if k > 0 {
-                subtract(&mut push, [0, k, first, end], k, 1);
+        let solve = |push: Push, k: usize| {
+            let params = [k, 0, first / 32, first, 0, 1];
+            push(Kernel::Rows, &params, (end - first).div_ceil(32));
+        };
+        let mut below = n;
+        while below > 0 {
+            let k = (below - 1) / BLOCK * BLOCK;
+            solve(&mut push, k);
+            // The product with two blocks takes whole ones.
+            let two = k > LARGE && k + BLOCK <= n;
+            let top = if two { k - BLOCK } else { k };
+            if two {
+                subtract(&mut push, [top, k, first, end], k, 1);
+                solve(&mut push, top);
             }
+            if top > 0 {
+                subtract(&mut push, [0, top, first, end], top, 1 + two as usize);
+            }
+            below = top;
         }
     }
     steps
@@ -1278,6 +1311,18 @@ fn tile(items: usize, Tile { blocks, side }: Tile) -> String {
         );
     }
     s
+}
+
+/// [`tile`] for groups without a panel.
+fn large(blocks: usize) -> Source {
+    Source {
+        items: 256,
+        shared: vec![("x", true, 512), ("y", true, 512)],
+        buffers: BUFFERS,
+        atomic: false,
+        swapped: false,
+        body: tile(256, Tile { blocks, side: 2 }),
+    }
 }
 
 /// What a panel takes from the columns of the block after it: a row for each item. Parameters: `n,

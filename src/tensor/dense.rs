@@ -345,7 +345,14 @@ pub(super) fn lu<T: Real>(a: Mat<T>, pivots: &mut [usize]) {
         let all = unsafe { std::slice::from_raw_parts_mut(a.p, m * n) };
         return T::lu_rows(all, n, pivots);
     }
-    let block = if k <= 2048 { PANEL } else { 2 * PANEL };
+    // While a panel is made the other threads multiply, and in a small matrix they end first and wait
+    // for it. Swept with widths from 8 to 128: 512 takes a third less than with 64 columns.
+    let block = match k {
+        ..=768 => PANEL / 4,
+        769..=1536 => PANEL / 2,
+        1537..=2048 => PANEL / 4 * 3,
+        _ => 2 * PANEL,
+    };
     let whole = k <= PANEL && n <= 2 * PANEL;
     let first = if whole { n } else { block.min(k) };
     let mut now = vec![T::ZERO; m * first];
