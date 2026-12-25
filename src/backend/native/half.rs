@@ -237,7 +237,8 @@ impl Native {
     fn conv_windows(&self, x: &Buf, weight: &Buf, [of, into]: [DType; 2], c: &Convolution) -> Option<Buf> {
         let units = self.units()?;
         let nvidia = !self.0.driver.pairs();
-        if nvidia && c.plain_3x3() && winograd_wins(c) {
+        // Winograd in `F32`, dilated or not.
+        if nvidia && c.kernel == [1, 3, 3] && c.stride == [1; 3] && winograd_wins(c) {
             return None;
         }
         // cuBLAS cuts long inner axes and keeps what it has so far in the type of the result.

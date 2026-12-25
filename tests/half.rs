@@ -515,7 +515,7 @@ fn products_of_whole_numbers_are_exact() {
                     let got = a.matmul_transposed(&b, ta, tb);
                     dev.set_tf32(false);
                     let got = got.to_dtype(DType::F32).to_vec();
-                    let off = got.iter().zip(&want).position(|(x, y)| !((x - y).abs() < 1e-3));
+                    let off = got.iter().zip(&want).position(|(x, y)| x.is_nan() || (x - y).abs() > 1e-3);
                     let at = off.map(|i| (i, got[i], want[i]));
                     assert_eq!(at, None, "{batch}x{m}x{k}x{n} {ta} {tb} {ty:?} on {}", dev.name());
                 }

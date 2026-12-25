@@ -571,10 +571,13 @@ Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva
 | CUDA | cuBLAS (productos) y cuDNN (convoluciones y gradientes) | ✅ | ✅ |
 | HIP | rocBLAS: productos, y convoluciones sin grupos hacia delante ([cuáles](#convoluciones-en-f16-en-hip)) | ✅ | |
 | Vulkan | matrices cooperativas (`VK_KHR_cooperative_matrix`): productos, y convoluciones sin grupos hacia delante ([cuáles](#convoluciones-en-las-unidades-de-matrices-de-vulkan)) | ✅ | ✅ |
+| OpenCL en NVIDIA (Ampere o posterior), y CUDA sin cuBLAS | kernels propios (`native/units.c`): productos, y convoluciones sin grupos hacia delante | ✅ | ✅ |
 | Los demás | se calcula en `f32` | | |
 
 - **Bibliotecas:** se cargan al usarlas por primera vez y ninguna es obligatoria. Se buscan en `FORJA_CUBLAS_LIB`, `FORJA_CUDNN_LIB` y `FORJA_ROCBLAS_LIB`, en la ruta del sistema y en la carpeta de CUDA o de ROCm. Sin ellas se usan los kernels de forja-rs.
-- **Por qué hacen falta:** las unidades de matrices de NVIDIA (*tensor cores*) no se alcanzan desde PTX, solo con sus bibliotecas o por Vulkan.
+- **Kernels propios para los *tensor cores*:** `native/units.c` usa la instrucción `mma.sync` escrita en ensamblador, que aceptan NVRTC y el compilador de OpenCL de NVIDIA. El PTX va incrustado (`assets/cuda/units.ptx`, para `compute_80`; lo rehace `build_units_ptx`), porque sin cuBLAS casi nunca hay NVRTC.
+  - **Velocidad:** en matrices `f16` y `bf16` de 2048 tarda 1,25-1,3 veces lo que cuBLAS; en una de 16384x1024 por 1024x4096, 1,07 veces (RTX 5060 Ti, medida orientativa). Por eso cuBLAS va primero si está.
+  - **`FORJA_OWN_PRODUCTS=1`** los elige aunque haya biblioteca, para probarlos o medirlos. En HIP activa los de AMD, que por ahora no están probados en su forma actual y sin esa variable no se usan.
 - **`f32` exacto en CUDA:** los productos grandes con un eje interior de 128 o más van por cuBLAS, salvo los lotes de varias matrices con 2^19 valores de resultado o más y al menos 128 columnas, en los que ganan los kernels de forja-rs. En convoluciones casi siempre ganan los kernels de forja-rs; cuDNN hace las de un canal por grupo en dos ejes, hacia delante. Con TF32 y en media precisión es al revés: cuDNN hace todas menos las de núcleo 3 en las que gana Winograd (TF32) y algunos gradientes.
 - **Siempre los mismos bits:** cuDNN tiene motores que pueden dar otros en cada ejecución. forja-rs no los usa, porque un entrenamiento reanudado tiene que coincidir con uno seguido. PyTorch sí los usa, y por eso algunos gradientes en `f32` con paso mayor que 1 son más lentos aquí.
 - **Vulkan:** hacen falta teselas de 16x16 con operandos `f16` y suma `f32`. Probado en una RTX 5060 Ti y en una Radeon 880M. Los valores de `bf16` y `f32` no caben en `f16`, así que cada fila y cada columna se divide por una potencia de dos y el resultado se multiplica por ella.

@@ -1018,6 +1018,7 @@ pub(super) fn ptx(source: &str) -> Result<String> {
 }
 
 /// The same for GPUs from the compute capability `target / 10` on.
+#[cfg(test)]
 pub(super) fn ptx_for(target: usize, source: &str) -> Result<String> {
     let ptx = nvrtc()?.compile_source(source, &[&format!("--gpu-architecture=compute_{target}")])?;
     let text = String::from_utf8(ptx).map_err(|e| Error::Device(e.to_string()))?;

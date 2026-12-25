@@ -2,8 +2,8 @@
 //! library of the vendor, which few have installed: those of NVIDIA reach the tensor cores through
 //! assembly, also from OpenCL, and those of AMD use the instruction that adds two products.
 
-use super::cublas::{Dense, Products, Types};
 use super::aggregate::embedded;
+use super::cublas::{Dense, Products, Types};
 use super::half::dense;
 use super::*;
 
@@ -80,38 +80,80 @@ impl Native {
         let part = k.div_ceil(parts).next_multiple_of(16);
         let parts = k.div_ceil(part);
         let to = if parts > 1 { DType::F32 } else { types.to };
-        let made: Option<Buf> = into.is_none().then(|| Arc::new(self.alloc(to.words(batch * parts * m * n))) as Buf);
+        let made: Option<Buf> = into
+            .is_none()
+            .then(|| Arc::new(self.alloc(to.words(batch * parts * m * n))) as Buf);
         let out = match (&made, into) {
             (Some(b), _) => dense(raw(b), m, n, false),
             (None, c) => c.expect("a place or a new buffer"),
         };
         // The first runs along the inner axis when it is stored by rows, the second when by columns.
         let along = [!a.flip, b.flip];
-        let (a, kept_a) = self.aligned(types, a, if along[0] { [batch, m, k] } else { [batch, k, m] }, along[0]);
-        let (b, kept_b) = self.aligned(types, b, if along[1] { [batch, n, k] } else { [batch, k, n] }, along[1]);
+        let (a, kept_a) = self.aligned(
+            types,
+            a,
+            if along[0] {
+                [batch, m, k]
+            } else {
+                [batch, k, m]
+            },
+            along[0],
+        );
+        let (b, kept_b) = self.aligned(
+            types,
+            b,
+            if along[1] {
+                [batch, n, k]
+            } else {
+                [batch, k, n]
+            },
+            along[1],
+        );
         let (gx, gy) = (n.div_ceil(tile.cols), m.div_ceil(tile.rows));
         let all = batch * parts * gx * gy;
         let head = [m, n, k, part, parts, gx, gy, (to != DType::F32) as usize];
-        let places = [&a, &b, &out].into_iter().flat_map(|d| [d.at, d.row, d.batch]);
+        let places = [&a, &b, &out]
+            .into_iter()
+            .flat_map(|d| [d.at, d.row, d.batch]);
         let kernel = self.kernel_named(&name(types, &tile, along), |_| tile.kernel(types, along));
         let kernel = kernel.expect("a card with the instruction has its kernels");
         let groups = all.div_ceil(self.0.driver.group() / tile.team);
-        self.launch(kernel, &[out.mem, a.mem, b.mem], params(head.into_iter().chain(places).chain([all])), groups);
+        self.launch(
+            kernel,
+            &[out.mem, a.mem, b.mem],
+            params(head.into_iter().chain(places).chain([all])),
+            groups,
+        );
         drop((kept_a, kept_b));
         if parts == 1 {
             return made;
         }
         let y = self.reduce(DType::F32, Reduce::Sum, &made?, batch, parts, m * n);
-        Some(if types.to == DType::F32 { y } else { self.cast(&y, DType::F32, types.to, batch * m * n) })
+        Some(if types.to == DType::F32 {
+            y
+        } else {
+            self.cast(&y, DType::F32, types.to, batch * m * n)
+        })
     }
 
     /// `batch` matrices of `rows` rows of `len` elements as the kernels read them, 16 bytes at a time: as they
     /// are if they allow it, or else a copy, which the second value keeps. `along` the inner axis a row
     /// has to end with zeros; across it nobody uses what comes after its end.
-    fn aligned(&self, types: Types, d: Dense, [batch, rows, len]: [usize; 3], along: bool) -> (Dense, Option<NativeBuf>) {
+    fn aligned(
+        &self,
+        types: Types,
+        d: Dense,
+        [batch, rows, len]: [usize; 3],
+        along: bool,
+    ) -> (Dense, Option<NativeBuf>) {
         let four = if types.tf32 { 4 } else { 8 };
         let fits = |v: usize| v.is_multiple_of(four);
-        if fits(d.at) && (fits(d.row) || rows == 1 && batch == 1) && fits(d.batch) && (!along || fits(len)) && d.row >= len.next_multiple_of(four) {
+        if fits(d.at)
+            && (fits(d.row) || rows == 1 && batch == 1)
+            && fits(d.batch)
+            && (!along || fits(len))
+            && d.row >= len.next_multiple_of(four)
+        {
             return (d, None);
         }
         // One matrix for the whole batch stays one.
@@ -122,9 +164,23 @@ impl Native {
         let kernel = self.kernel_named(&format!("units_align_{}", kind(types)), |_| align(types));
         let kernel = kernel.expect("a card with the instruction has its kernels");
         let p = params([words, rows, count, len, d.at, d.row, d.batch]);
-        self.launch(kernel, &[copy.mem, d.mem], p, (count * rows * words).div_ceil(self.0.driver.group()));
+        self.launch(
+            kernel,
+            &[copy.mem, d.mem],
+            p,
+            (count * rows * words).div_ceil(self.0.driver.group()),
+        );
         let batch = if count == 1 { 0 } else { rows * row };
-        (Dense { mem: copy.mem, at: 0, row, batch, flip: d.flip }, Some(copy))
+        (
+            Dense {
+                mem: copy.mem,
+                at: 0,
+                row,
+                batch,
+                flip: d.flip,
+            },
+            Some(copy),
+        )
     }
 }
 
@@ -136,8 +192,30 @@ struct Tile {
     team: usize,
 }
 /// Large and small tiles for each instruction, from sweeps on an RTX 5060 Ti and a Radeon 880M.
-const TENSOR: [Tile; 2] = [Tile { rows: 128, cols: 128, team: 256 }, Tile { rows: 64, cols: 64, team: 128 }];
-const PAIRS: [Tile; 2] = [Tile { rows: 128, cols: 64, team: 256 }, Tile { rows: 64, cols: 64, team: 256 }];
+const TENSOR: [Tile; 2] = [
+    Tile {
+        rows: 128,
+        cols: 128,
+        team: 256,
+    },
+    Tile {
+        rows: 64,
+        cols: 64,
+        team: 128,
+    },
+];
+const PAIRS: [Tile; 2] = [
+    Tile {
+        rows: 128,
+        cols: 64,
+        team: 256,
+    },
+    Tile {
+        rows: 64,
+        cols: 64,
+        team: 256,
+    },
+];
 
 impl Tile {
     fn kernel(&self, types: Types, along: [bool; 2]) -> Kernel {
@@ -156,7 +234,12 @@ fn align(types: Types) -> Kernel {
 }
 
 fn kernel(name: String, c: String) -> Kernel {
-    Kernel { ptx: embedded(PTX, &name), c: Some(c), name, ..Kernel::default() }
+    Kernel {
+        ptx: embedded(PTX, &name),
+        c: Some(c),
+        name,
+        ..Kernel::default()
+    }
 }
 
 fn kind(types: Types) -> &'static str {
@@ -187,13 +270,22 @@ mod tests {
     use super::*;
 
     fn sources() -> Vec<(String, String)> {
-        let each = [DType::F16, DType::BF16, DType::F32].map(|of| Types { of, to: of, tf32: of == DType::F32 });
+        let each = [DType::F16, DType::BF16, DType::F32].map(|of| Types {
+            of,
+            to: of,
+            tf32: of == DType::F32,
+        });
         let tiles = |types| {
             let ways = [[true, true], [true, false], [false, true], [false, false]];
-            TENSOR.iter().flat_map(move |t| ways.map(|along| t.kernel(types, along)))
+            TENSOR
+                .iter()
+                .flat_map(move |t| ways.map(|along| t.kernel(types, along)))
         };
-        let all = each.into_iter().flat_map(|types| tiles(types).chain([align(types)]));
-        all.map(|k| (k.name, custom_source(k.c.as_ref().unwrap()))).collect()
+        let all = each
+            .into_iter()
+            .flat_map(|types| tiles(types).chain([align(types)]));
+        all.map(|k| (k.name, custom_source(k.c.as_ref().unwrap())))
+            .collect()
     }
 
     /// `FORJA_NVRTC_LIB=/path/libnvrtc.so.12 cargo test build_units_ptx -- --ignored`.
@@ -204,18 +296,30 @@ mod tests {
         let mut text = heading("units.c", &all);
         for (name, source) in &all {
             let ptx = cuda_hip::ptx_for(80, source).unwrap();
-            let lines = ptx.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//"));
+            let lines = ptx
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//"));
             text += &format!("{MARK}{name}\n{}\n", lines.collect::<Vec<_>>().join("\n"));
         }
-        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/units.ptx"), text).unwrap();
+        std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/units.ptx"),
+            text,
+        )
+        .unwrap();
     }
 
     #[test]
     fn embedded_units_ptx_is_current() {
         let all = sources();
-        assert!(PTX.starts_with(&heading("units.c", &all)), "run build_units_ptx");
+        assert!(
+            PTX.starts_with(&heading("units.c", &all)),
+            "run build_units_ptx"
+        );
         for (name, _) in all {
-            assert!(embedded(PTX, &name).is_some_and(|p| p.contains(&format!(".entry {name}("))), "{name}");
+            assert!(
+                embedded(PTX, &name).is_some_and(|p| p.contains(&format!(".entry {name}("))),
+                "{name}"
+            );
         }
     }
 }
