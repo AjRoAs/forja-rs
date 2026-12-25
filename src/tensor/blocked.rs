@@ -8,18 +8,18 @@ use super::*;
 /// The order of a diagonal block, which fits a workgroup array of 16 KiB.
 const BLOCK: usize = 64;
 
-/// The least order for this path, on a card of its own and on a GPU that shares the memory of the
-/// CPU. Below it the host is as fast or faster, copies included.
-const LEAST: [usize; 2] = [1024, 2048];
-
-fn takes(x: &Tensor, n: usize) -> bool {
-    let (count, _, _) = x.matrices("blocked");
+/// Whether one matrix of order `least` or more is for this file. Not on a GPU that shares the memory
+/// of the CPU: there the host is up to four times as fast, at every order up to 4096.
+fn takes(x: &Tensor, least: usize) -> bool {
+    let (count, m, n) = x.matrices("blocked");
     let id = x.device().id();
     let kind = id.split(':').next().unwrap_or("");
     count == 1
-        && n >= LEAST[x.device().0.shares_memory() as usize]
+        && m == n
+        && n >= least
         && x.dtype() == DType::F32
         && matches!(kind, "gpu" | "hip" | "opencl")
+        && !x.device().0.shares_memory()
 }
 
 fn run(name: &'static str, inputs: &[&Tensor], params: &[u32], len: usize) -> Option<Tensor> {
@@ -48,7 +48,8 @@ fn square(x: &Tensor, at: usize, rows: usize, cols: usize) -> Tensor {
 /// pivot is not positive: the host then names the matrix.
 pub(super) fn cholesky(x: &Tensor) -> Option<Tensor> {
     let n = x.shape()[x.rank() - 1];
-    if !takes(x, n) {
+    // At 1024 the host takes as long.
+    if !takes(x, 2048) {
         return None;
     }
     let dev = x.device();
@@ -106,23 +107,13 @@ pub(super) struct Lu {
     steps: Vec<Step>,
 }
 
-/// The least orders to invert and for the rest, on a card of its own and on a GPU that shares the
-/// memory of the CPU, where only the products of an inverse make up for the way there and back.
-const LEAST_LU: [[usize; 2]; 2] = [[1024, 2048], [2048, usize::MAX]];
-
 /// `None` where the host alone is as fast, or if a pivot is 0 or not finite.
 pub(super) fn lu(x: &Tensor, invert: bool) -> Option<Lu> {
-    let (count, m, n) = x.matrices("lu");
-    let id = x.device().id();
-    let kind = id.split(':').next().unwrap_or("");
-    if count != 1
-        || m != n
-        || n < LEAST_LU[x.device().0.shares_memory() as usize][!invert as usize]
-        || x.dtype() != DType::F32
-        || !matches!(kind, "gpu" | "hip" | "opencl")
-    {
+    // An inverse has more products to win with.
+    if !takes(x, if invert { 1024 } else { 2048 }) {
         return None;
     }
+    let (_, _, n) = x.matrices("lu");
     let dev = x.device();
     let mut rest = x.detach().reshape(&[n, n]);
     let mut steps = Vec::new();
