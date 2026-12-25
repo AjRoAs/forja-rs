@@ -137,13 +137,24 @@ pub(crate) const ROWS: usize = 256;
 /// took half of the time of some transforms.
 #[cfg(feature = "native")]
 pub(crate) fn groups(k: &Kernel, values: &[u32]) -> Option<usize> {
-    let own = ["ctc_lattice", "rnnt_lattice"].into_iter().any(|name| std::ptr::eq(k, lattice(name)));
-    let local = || super::fft::kernel_named("fft_local").is_some_and(|local| std::ptr::eq(k, local));
+    let own = ["ctc_lattice", "rnnt_lattice"].into_iter().any(|name| same(k, lattice(name)));
+    let local = || super::fft::kernel_named("fft_local").is_some_and(|local| same(k, local));
     match own {
         true => Some(values[0] as usize),
         // So many signals, and so many in each group.
         false => local().then(|| values[0].div_ceil(values[2]) as usize),
     }
+}
+
+/// Whether `a` is `b` or a copy of it, like the one that a server launches for a client.
+#[cfg(feature = "native")]
+fn same(a: &Kernel, b: &Kernel) -> bool {
+    std::ptr::eq(a, b) || (a.name == b.name && a.c.is_some() && a.c == b.c)
+}
+/// Whether `k` is [`attend_tiles`], which is launched with a group for each tile.
+#[cfg(feature = "native")]
+pub(crate) fn is_attend_tiles(k: &Kernel) -> bool {
+    same(k, attend_tiles())
 }
 
 /// Queries that a group of [`attend_tiles`] takes.

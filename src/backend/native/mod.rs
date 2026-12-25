@@ -1015,7 +1015,7 @@ impl Backend for Native {
     }
 
     fn custom(&self, k: &Kernel, inputs: &[&Buf], values: &[u32], out_words: usize) -> Option<Buf> {
-        if std::ptr::eq(k, crate::backend::sequences::attend_tiles()) {
+        if crate::backend::sequences::is_attend_tiles(k) {
             return self.attention_tiles(inputs, values, out_words);
         }
         let index = self.kernel(k)?;
