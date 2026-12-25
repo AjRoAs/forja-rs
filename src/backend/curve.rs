@@ -184,15 +184,23 @@ impl Curve {
     }
 }
 
+impl Curve {
+    /// The name of its function in kernels.
+    pub(crate) fn function(self) -> String {
+        format!("c_{}", self.label())
+    }
+}
+impl Pair {
+    pub(crate) fn function(self) -> String {
+        format!("p_{}", self.label())
+    }
+}
+
 #[cfg(any(feature = "gpu", feature = "native"))]
 mod text {
     use super::*;
 
     impl Curve {
-        /// The name of its function in kernels.
-        pub(crate) fn function(self) -> String {
-            format!("c_{}", self.label())
-        }
         #[cfg(feature = "native")]
         pub(crate) fn c(self) -> String {
             c_function(
@@ -212,9 +220,6 @@ mod text {
     }
 
     impl Pair {
-        pub(crate) fn function(self) -> String {
-            format!("p_{}", self.label())
-        }
         #[cfg(feature = "native")]
         pub(crate) fn c(self) -> String {
             c_function(&self.function(), "float x, float y", self.text())

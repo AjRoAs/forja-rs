@@ -755,6 +755,37 @@ impl Backend for Remote {
             ask,
         })
     }
+    fn optimize(&self, s: &Step, w: &mut Buf, states: &mut [&mut Buf], g: &Buf, len: usize) -> bool {
+        if states.iter_mut().any(|b| Arc::get_mut(b).is_none()) {
+            return false;
+        }
+        let (device, from, g) = (self.device, self.id(w), self.id(g));
+        let states: Vec<u64> = states.iter().map(|b| self.id(b)).collect();
+        let request = |to, ask| Request::Optimize {
+            device,
+            update: (*s).into(),
+            to,
+            from,
+            states: states.clone(),
+            g,
+            len,
+            ask,
+        };
+        // The question changes nothing: a browser goes on without the answer and does the step itself.
+        let key = [&[251, states.len() as u8][..], &encoded(&(device as usize))].concat();
+        match self.link.knows(&key, |ask| request(from, ask)) {
+            Err(e) => fail(e),
+            Ok(Some(true)) => {}
+            Ok(_) => return false,
+        }
+        // Whoever holds the old weights keeps them.
+        let to = if Arc::get_mut(w).is_some() { from } else { self.link.id() };
+        sent(self.link.send(&request(to, 0)));
+        if to != from {
+            *w = self.held(to);
+        }
+        true
+    }
     fn attention(&self, q: &Buf, k: &Buf, v: &Buf, a: &Attention) -> Option<Buf> {
         self.ask(&[q, k, v], Call::Attention { a: *a })
     }
@@ -824,11 +855,10 @@ mod tests {
     fn every_method_reaches_the_server() {
         // What belongs to the process of the device. `dispatch` is a kernel in WGSL alone, for
         // which callers have another way, and `computes_64` is in the documentation of the crate.
-        // `binary_into` and `optimize` give the same values and only save buffers and passes.
-        const OWN: [&str; 15] = [
+        // `binary_into` gives the same values and only saves a buffer, which the server reuses.
+        const OWN: [&str; 14] = [
             "shared_memory",
             "binary_into",
-            "optimize",
             "shares_memory",
             "limit_memory",
             "clock",

@@ -8,7 +8,7 @@ use crate::message::*;
 use crate::server::Rules;
 use crate::socket::{Socket, Writer};
 use crate::wire::{Input, Wire, malformed, put_words};
-use forja::backend::{Backend, Buf, Kernel, View, Wgsl, caught, known_kernel};
+use forja::backend::{Backend, Buf, Kernel, Step, View, Wgsl, caught, known_kernel};
 use forja::{Device, Error};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -336,6 +336,83 @@ impl<'a> Shelf<'a> {
         self.overwrite(to, words, |dst| b.write_rows(dst, &src, &at, sizes))
     }
 
+    /// Whether the device has a step of an optimizer, tried on tensors of its own.
+    fn optimizes(&self, step: &Step) -> Result<bool, Failure> {
+        let b = self.backend();
+        guarded(|| {
+            let one = || b.upload(vec![1f32.to_bits(); 2]);
+            let mut states: Vec<Buf> = (0..step.states()).map(|_| one()).collect();
+            b.optimize(step, &mut one(), &mut states.iter_mut().collect::<Vec<_>>(), &one(), 2)
+        })
+    }
+
+    /// One step over `len` weights. If it fails, so do the weights and the state from then on.
+    fn optimize(
+        &mut self,
+        step: &Step,
+        [to, from, g]: [u64; 3],
+        states: &[u64],
+        len: usize,
+    ) -> Result<(), Failure> {
+        let mut written = states.to_vec();
+        written.push(to);
+        written.sort_unstable();
+        let twice = written.windows(2).any(|w| w[0] == w[1]) || states.contains(&from);
+        if twice || len == 0 || states.len() != step.states() {
+            return Err(Failure::new("a step of an optimizer that does not fit its tensors"));
+        }
+        for &id in states.iter().chain([&from, &g]) {
+            self.tensor(id, len)?;
+        }
+        if to != from {
+            self.room(len)?;
+        }
+        let g = self.tensor(g, len)?.clone();
+        let mut w = self.tensor(from, len)?.clone();
+        // Out of the shelf, so that the device sees that nobody else has them.
+        let mut lift = |id: u64| {
+            let held = self.held.remove(&id).expect("it was found");
+            self.used -= held.bytes();
+            let Held::Words { buf, words } = held else { unreachable!("it was found") };
+            (buf, words)
+        };
+        if to == from {
+            w = lift(from).0;
+        }
+        let mut lifted: Vec<(Buf, usize)> = states.iter().map(|&id| lift(id)).collect();
+        let b = self.backend();
+        let done = guarded(|| {
+            let mut run = |lifted: &mut [(Buf, usize)]| {
+                b.optimize(step, &mut w, &mut lifted.iter_mut().map(|s| &mut s.0).collect::<Vec<_>>(), &g, len)
+            };
+            if !run(&mut lifted) {
+                // The device may share them, as in [`Session::overwrite`].
+                for (buf, words) in &mut lifted {
+                    let whole = View { offset: 0, sizes: vec![*words], strides: vec![1] };
+                    *buf = b.gather(buf, &whole);
+                }
+                if !run(&mut lifted) {
+                    std::panic::panic_any(String::from("the device does not have this optimizer any more"));
+                }
+            }
+            (w, lifted)
+        });
+        match done {
+            Ok((w, lifted)) => {
+                for (&id, (buf, words)) in states.iter().zip(lifted) {
+                    self.keep(id, Held::Words { buf, words });
+                }
+                // A new buffer has room for just the weights.
+                self.keep(to, Held::Words { buf: w, words: len });
+                Ok(())
+            }
+            Err(f) => {
+                states.iter().for_each(|&id| self.keep(id, Held::Failed(f.clone())));
+                Err(f)
+            }
+        }
+    }
+
     /// Lets `write` change a tensor of so many words.
     fn overwrite(
         &mut self,
@@ -478,6 +555,23 @@ impl<'a> Shelf<'a> {
                 if ask != 0 {
                     done(ask, result.map(|yes| Reply::Has { ask, yes }))?;
                 } else if let Err(f) = result {
+                    self.settle(to, Err(f));
+                }
+            }
+            Request::Optimize {
+                update,
+                to,
+                from,
+                states,
+                g,
+                len,
+                ask,
+                ..
+            } => {
+                let step = update.into();
+                if ask != 0 {
+                    done(ask, self.optimizes(&step).map(|yes| Reply::Has { ask, yes }))?;
+                } else if let Err(f) = self.optimize(&step, [to, from, g], &states, len) {
                     self.settle(to, Err(f));
                 }
             }
@@ -720,6 +814,7 @@ fn place(request: &Request) -> Option<(usize, usize)> {
         Request::Free { device, .. }
         | Request::Write { device, .. }
         | Request::WriteRows { device, .. }
+        | Request::Optimize { device, .. }
         | Request::Read { device, .. }
         | Request::Sync { device, .. }
         | Request::Flush { device }
@@ -1120,6 +1215,67 @@ mod tests {
             },
         );
         assert!(raw.read(8, 1).is_err() && raw.read(6, 1).is_err());
+    }
+
+    #[test]
+    fn optimizer_steps_stay_inside_their_tensors() {
+        let serving = serve();
+        let mut raw = Raw::new(&serving, false);
+        let floats = |v: f32, n: usize| vec![v.to_bits(); n];
+        let update = Update::Momentum { lr: 0.5, decay: 0.0, momentum: 0.5, gain: 1.0, nesterov: false };
+        let step = |to, from, states: &[u64], g, len, ask| Request::Optimize {
+            device: 0,
+            update,
+            to,
+            from,
+            states: states.into(),
+            g,
+            len,
+            ask,
+        };
+        let fill = |raw: &mut Raw| {
+            raw.upload(1, floats(3.0, 8));
+            raw.upload(2, floats(2.0, 8));
+            raw.upload(3, floats(1.0, 8));
+            raw.upload(4, floats(1.0, 5));
+        };
+        fill(&mut raw);
+        let Some(Reply::Has { yes: true, .. }) = raw.ask(&step(1, 1, &[2], 3, 8, 9)) else {
+            panic!("the CPU has it");
+        };
+        assert_eq!(raw.read(1, 8).unwrap(), floats(3.0, 8), "a question changes nothing");
+        // Too long, nothing, short states and gradients, the same tensor twice, too few and too many states,
+        // and tensors that do not exist.
+        let wrong = [
+            step(1, 1, &[2], 3, 9, 0),
+            step(1, 1, &[2], 3, 0, 0),
+            step(1, 1, &[4], 3, 8, 0),
+            step(1, 1, &[2], 4, 8, 0),
+            step(1, 1, &[2], 3, usize::MAX, 0),
+            step(1, 1, &[1], 3, 8, 0),
+            step(2, 1, &[2], 3, 8, 0),
+            step(7, 2, &[2], 3, 8, 0),
+            step(1, 1, &[], 3, 8, 0),
+            step(1, 1, &[2, 3], 3, 8, 0),
+            step(1, 1, &[2], 99, 8, 0),
+            step(1, 99, &[2], 3, 8, 0),
+        ];
+        for request in wrong {
+            fill(&mut raw);
+            raw.send(&encoded(&request));
+            let Request::Optimize { to, .. } = request else { unreachable!() };
+            assert!(raw.read(to, 1).is_err(), "{request:?}");
+            assert_eq!(raw.read(3, 8).unwrap(), floats(1.0, 8), "{request:?}");
+        }
+        // v = 0.5 * 2 + 1 = 2 and w = 3 - 0.5 * 2, in place and in a new tensor, also from the state itself.
+        fill(&mut raw);
+        raw.send(&encoded(&step(1, 1, &[2], 3, 8, 0)));
+        assert_eq!(raw.read(1, 8).unwrap(), floats(2.0, 8));
+        assert_eq!(raw.read(2, 8).unwrap(), floats(2.0, 8));
+        raw.send(&encoded(&step(5, 1, &[2], 3, 6, 0)));
+        assert_eq!(raw.read(5, 6).unwrap(), floats(1.0, 6));
+        assert!(raw.read(5, 7).is_err(), "no more than it has");
+        assert_eq!(raw.read(1, 8).unwrap(), floats(2.0, 8), "the old weights stay");
     }
 
     #[test]

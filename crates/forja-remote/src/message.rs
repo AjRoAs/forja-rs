@@ -7,7 +7,7 @@
 use crate::auth::Nonce;
 use crate::call::Call;
 use crate::wire::{Input, Wire, Words, malformed, messages};
-use forja::backend::View;
+use forja::backend::{Step, View};
 use forja::{DType, DeviceMemory, Error, Result};
 
 /// Changes with anything in the messages; `the_format_has_not_changed` tells when.
@@ -99,6 +99,47 @@ messages! {
         13 Ping { ask: u32 }
         /// [`Backend::write_rows`](forja::backend::Backend::write_rows).
         14 WriteRows { device: u32, to: u64, from: u64, at: u64, sizes: [usize; 4], ask: u32 }
+        /// [`Backend::optimize`](forja::backend::Backend::optimize) of the weights `from`, which become `to`:
+        /// over them if it is the same number. With `ask` it only says whether the device has it, and
+        /// changes nothing.
+        15 Optimize {
+            device: u32, update: Update, to: u64, from: u64, states: Vec<u64>, g: u64, len: usize, ask: u32,
+        }
+    }
+}
+
+messages! {
+    /// A [`Step`].
+    #[derive(Clone, Copy, Debug)]
+    pub enum Update {
+        0 Plain { lr: f32, decay: f32 }
+        1 Momentum { lr: f32, decay: f32, momentum: f32, gain: f32, nesterov: bool }
+        2 AdaGrad { lr: f32, decay: f32, eps: f32 }
+        3 RmsProp { lr: f32, decay: f32, alpha: f32, eps: f32 }
+        4 Adam { lr: f32, decay: f32, beta1: f32, beta2: f32, root: f32, eps: f32, keep: f32 }
+    }
+}
+
+impl From<Step> for Update {
+    fn from(s: Step) -> Update {
+        match s {
+            Step::Plain { lr, decay } => Update::Plain { lr, decay },
+            Step::Momentum { lr, decay, momentum, gain, nesterov } => Update::Momentum { lr, decay, momentum, gain, nesterov },
+            Step::AdaGrad { lr, decay, eps } => Update::AdaGrad { lr, decay, eps },
+            Step::RmsProp { lr, decay, alpha, eps } => Update::RmsProp { lr, decay, alpha, eps },
+            Step::Adam { lr, decay, beta1, beta2, root, eps, keep } => Update::Adam { lr, decay, beta1, beta2, root, eps, keep },
+        }
+    }
+}
+impl From<Update> for Step {
+    fn from(u: Update) -> Step {
+        match u {
+            Update::Plain { lr, decay } => Step::Plain { lr, decay },
+            Update::Momentum { lr, decay, momentum, gain, nesterov } => Step::Momentum { lr, decay, momentum, gain, nesterov },
+            Update::AdaGrad { lr, decay, eps } => Step::AdaGrad { lr, decay, eps },
+            Update::RmsProp { lr, decay, alpha, eps } => Step::RmsProp { lr, decay, alpha, eps },
+            Update::Adam { lr, decay, beta1, beta2, root, eps, keep } => Step::Adam { lr, decay, beta1, beta2, root, eps, keep },
+        }
     }
 }
 
@@ -235,7 +276,7 @@ mod tests {
         }
         assert_eq!(
             (VERSION, format!("{hash:016x}").as_str()),
-            (2, "41ed598bd19ee488")
+            (2, "e91152ecaaac9e37")
         );
     }
 
