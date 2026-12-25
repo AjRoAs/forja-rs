@@ -558,6 +558,7 @@ const C: &str = "
 #define FLOAT4(a, b, c, d) ((float4)(a, b, c, d))
 #define POPCOUNT(x) popcount(x)
 #define LOWEST(x) (31u - clz((x) & (0u - (x))))
+#define RSQRT(x) rsqrt(x)
 #define ATOMIC_ADD(at, x) atomic_add(at, x)
 #define ATOMIC_OR(at, x) atomic_or(at, x)
 #else
@@ -568,6 +569,7 @@ const C: &str = "
 #define FLOAT4(a, b, c, d) make_float4(a, b, c, d)
 #define POPCOUNT(x) __popc(x)
 #define LOWEST(x) ((idx)__ffs(x) - 1u)
+#define RSQRT(x) rsqrtf(x)
 #define ATOMIC_ADD(at, x) atomicAdd(at, x)
 #define ATOMIC_OR(at, x) atomicOr(at, x)
 FN float4 operator*(float a, float4 b) { return make_float4(a * b.x, a * b.y, a * b.z, a * b.w); }
@@ -682,6 +684,7 @@ const idx lane = LOCAL_ID, team = GROUP_ID;
             ("SELECT(", "select("),
             ("AS_BITS(", "bitcast<u32>("),
             ("AS_FLOAT(", "bitcast<f32>("),
+            ("RSQRT(", "inverseSqrt("),
             ("SQRT(", "sqrt("),
             ("ABS(", "abs("),
             ("POPCOUNT(", "countOneBits("),
@@ -868,14 +871,15 @@ idx at = row * stride + col / 4u;
             s,
             "float d{q} = m{q}.{ax}; bool ok{q} = d{q} > 0.0f && AS_BITS(d{q}) < 0x7f800000u;"
         );
-        // The square root of a driver may be several units off.
+        // One inverse square root, a unit or two off, and a step of Newton for the root and for its
+        // inverse: a whole Cholesky of 1024 takes an eighth less on CUDA than with a root and a division.
         put!(
             s,
-            "float root{q} = SELECT(0.0f, SQRT(SELECT(1.0f, d{q}, ok{q})), ok{q}); float over{q} = SELECT(0.0f, 1.0f / SELECT(1.0f, root{q}, ok{q}), ok{q});"
+            "float x{q} = SELECT(1.0f, d{q}, ok{q}); float r{q} = RSQRT(x{q}); float root{q} = x{q} * r{q}; root{q} = root{q} + FMA(-root{q}, root{q}, x{q}) * 0.5f * r{q};"
         );
         put!(
             s,
-            "root{q} = root{q} + FMA(-root{q}, root{q}, SELECT(0.0f, d{q}, ok{q})) * 0.5f * over{q}; m{q}.{ax} = root{q};"
+            "float over{q} = SELECT(0.0f, r{q} + r{q} * FMA(-root{q}, r{q}, 1.0f), ok{q}); m{q}.{ax} = SELECT(0.0f, root{q}, ok{q});"
         );
         (q + 1..4).for_each(|r| put!(s, "m{r}.{ax} *= over{q};"));
         for r in q + 1..4 {
