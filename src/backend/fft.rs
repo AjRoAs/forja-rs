@@ -14,10 +14,10 @@
 //! source is generated here for each radix.
 
 use super::cpu::{self, Ptr};
-use super::simd::widest_fma;
+use super::cpu_registers::{Lanes, MOST, Vector};
+use super::threads;
 use super::{Backend, Buf, Kernel, Wgsl};
 use crate::rayon::prelude::*;
-use bytemuck::Zeroable;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::f64::consts::TAU;
@@ -147,228 +147,168 @@ impl Roots {
 // ---- CPU ----
 
 trait Num:
-    bytemuck::Pod + Send + Sync + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self>
+    bytemuck::Pod
+    + Default
+    + Send
+    + Sync
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
 {
     fn from_wide(v: f64) -> Self;
-    fn fma(self, b: Self, c: Self) -> Self;
     fn work(job: &Job<Self>, i: usize, memory: &mut Memory);
 }
 macro_rules! num {
-    ($t:ident, $lanes:literal, $work:ident, $best:ident) => {
+    ($t:ident, $arrays:ty, $wide:ident, $narrow:ident) => {
         impl Num for $t {
             fn from_wide(v: f64) -> $t {
                 v as $t
             }
-            #[inline(always)]
-            fn fma(self, b: $t, c: $t) -> $t {
-                self.mul_add(b, c)
-            }
             fn work(job: &Job<$t>, i: usize, memory: &mut Memory) {
-                $best(job, i, memory)
+                #[cfg(target_arch = "x86_64")]
+                {
+                    #[target_feature(enable = "avx512f")]
+                    fn wide(job: &Job<$t>, i: usize, memory: &mut Memory) {
+                        job.run::<std::arch::x86_64::$wide>(i, memory)
+                    }
+                    #[target_feature(enable = "avx2,fma")]
+                    fn narrow(job: &Job<$t>, i: usize, memory: &mut Memory) {
+                        job.run::<std::arch::x86_64::$narrow>(i, memory)
+                    }
+                    match job.isa {
+                        // SAFETY: `Isa::all` only has those of the running CPU.
+                        Isa::Avx512 => return unsafe { wide(job, i, memory) },
+                        // SAFETY: as above.
+                        Isa::Avx2 => return unsafe { narrow(job, i, memory) },
+                        Isa::Arrays => {}
+                    }
+                }
+                job.run::<$arrays>(i, memory)
             }
         }
-        #[inline(always)]
-        fn $work<const FMA: bool>(job: &Job<$t>, i: usize, memory: &mut Memory) {
-            job.run::<$lanes, FMA>(i, memory)
-        }
-        widest_fma!($best, $work, (job: &Job<$t>, i: usize, memory: &mut Memory));
     };
 }
-num!(f32, 16, work_f32, best_f32);
-num!(f64, 8, work_f64, best_f64);
+num!(f32, Lanes<f32, 16>, __m512, __m256);
+num!(f64, Lanes<f64, 8>, __m512d, __m256d);
 
-/// Signals that go together, one per lane of the widest vectors.
-fn lanes<T>() -> usize {
-    64 / size_of::<T>()
+/// The registers that a transform uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Isa {
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    Arrays,
 }
-
-/// One value of each of `W` signals. Loops over it are functions that are always inlined, never
-/// closures, which would be compiled apart without the instructions of their caller.
-#[derive(Clone, Copy)]
-#[repr(C, align(64))]
-struct Lanes<T, const W: usize>([T; W]);
-// SAFETY: `W` numbers that fill 64 bytes, without padding.
-unsafe impl<T: Num, const W: usize> Zeroable for Lanes<T, W> {}
-unsafe impl<T: Num, const W: usize> bytemuck::Pod for Lanes<T, W> {}
-
-impl<T: Num, const W: usize> Lanes<T, W> {
-    #[inline(always)]
-    fn add(mut self, b: Self) -> Self {
-        for i in 0..W {
-            self.0[i] = self.0[i] + b.0[i];
-        }
-        self
+impl Isa {
+    /// Those of this CPU, the best first.
+    fn all() -> impl Iterator<Item = Isa> {
+        #[cfg(target_arch = "x86_64")]
+        let own = [
+            is_x86_feature_detected!("avx512f").then_some(Isa::Avx512),
+            (is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")).then_some(Isa::Avx2),
+        ];
+        #[cfg(not(target_arch = "x86_64"))]
+        let own = [None; 2];
+        own.into_iter().flatten().chain([Isa::Arrays])
     }
-    #[inline(always)]
-    fn sub(mut self, b: Self) -> Self {
-        for i in 0..W {
-            self.0[i] = self.0[i] - b.0[i];
-        }
-        self
-    }
-    #[inline(always)]
-    fn mul(mut self, by: T) -> Self {
-        for v in &mut self.0 {
-            *v = *v * by;
-        }
-        self
-    }
-    #[inline(always)]
-    fn mul_each(mut self, b: Self) -> Self {
-        for i in 0..W {
-            self.0[i] = self.0[i] * b.0[i];
-        }
-        self
-    }
-    /// `self * by + c`.
-    #[inline(always)]
-    fn mul_add<const FMA: bool>(mut self, by: T, c: Self) -> Self {
-        for i in 0..W {
-            self.0[i] = if FMA {
-                self.0[i].fma(by, c.0[i])
-            } else {
-                self.0[i] * by + c.0[i]
-            };
-        }
-        self
-    }
-    #[inline(always)]
-    fn neg(self) -> Self {
-        Self::zeroed().sub(self)
-    }
-}
-
-/// Rows to columns. Every round interleaves the rows of both halves, two by two.
-#[inline(always)]
-fn transpose<T: Num, const W: usize>(m: &mut [Lanes<T, W>; W]) {
-    for _ in 0..W.ilog2() {
-        let from = *m;
-        for i in 0..W / 2 {
-            let (a, b) = (from[i], from[i + W / 2]);
-            for k in 0..W / 2 {
-                m[2 * i].0[2 * k] = a.0[k];
-                m[2 * i].0[2 * k + 1] = b.0[k];
-            }
-            for k in 0..W / 2 {
-                m[2 * i + 1].0[2 * k] = a.0[k + W / 2];
-                m[2 * i + 1].0[2 * k + 1] = b.0[k + W / 2];
-            }
-        }
+    /// Signals that go together, one per lane.
+    fn lanes<T>(self) -> usize {
+        let bytes = match self {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => 32,
+            _ => 64,
+        };
+        bytes / size_of::<T>()
     }
 }
 
 /// A complex number for each lane.
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct Point<T, const W: usize> {
-    re: Lanes<T, W>,
-    im: Lanes<T, W>,
+struct Point<V> {
+    re: V,
+    im: V,
 }
-// SAFETY: two fields of the same type.
-unsafe impl<T: Num, const W: usize> Zeroable for Point<T, W> {}
-unsafe impl<T: Num, const W: usize> bytemuck::Pod for Point<T, W> {}
 
-impl<T: Num, const W: usize> Point<T, W> {
+impl<V: Vector<Num: Num>> Point<V> {
+    #[inline(always)]
+    fn zero() -> Self {
+        Self::splat((V::Num::default(), V::Num::default()))
+    }
+    /// The same number in every lane.
+    #[inline(always)]
+    fn splat((re, im): (V::Num, V::Num)) -> Self {
+        Point { re: V::splat(re), im: V::splat(im) }
+    }
     #[inline(always)]
     fn add(self, b: Self) -> Self {
-        Point {
-            re: self.re.add(b.re),
-            im: self.im.add(b.im),
-        }
+        Point { re: self.re.add(b.re), im: self.im.add(b.im) }
     }
     #[inline(always)]
     fn sub(self, b: Self) -> Self {
-        Point {
-            re: self.re.sub(b.re),
-            im: self.im.sub(b.im),
-        }
+        Point { re: self.re.sub(b.re), im: self.im.sub(b.im) }
     }
+    /// `self - i b`.
     #[inline(always)]
-    fn mul(self, by: T) -> Self {
-        Point {
-            re: self.re.mul(by),
-            im: self.im.mul(by),
-        }
+    fn add_turned(self, b: Self) -> Self {
+        Point { re: self.re.add(b.im), im: self.im.sub(b.re) }
     }
-    /// Times `-i`.
+    /// `self + i b`.
     #[inline(always)]
-    fn turn(self) -> Self {
-        Point {
-            re: self.im,
-            im: self.re.neg(),
-        }
+    fn sub_turned(self, b: Self) -> Self {
+        Point { re: self.re.sub(b.im), im: self.im.add(b.re) }
+    }
+    /// Times a real number.
+    #[inline(always)]
+    fn scale(self, by: V) -> Self {
+        Point { re: self.re.mul(by), im: self.im.mul(by) }
     }
     /// `self * by + c`, for a real `by`.
     #[inline(always)]
-    fn mul_add<const FMA: bool>(self, by: T, c: Self) -> Self {
-        Point {
-            re: self.re.mul_add::<FMA>(by, c.re),
-            im: self.im.mul_add::<FMA>(by, c.im),
-        }
+    fn scale_add(self, by: V, c: Self) -> Self {
+        Point { re: self.re.mul_add(by, c.re), im: self.im.mul_add(by, c.im) }
     }
-    /// Times the same number in every lane.
     #[inline(always)]
-    fn times<const FMA: bool>(self, (c, s): (T, T)) -> Self {
-        let minus = T::from_wide(0.0) - s;
+    fn times(self, b: Self) -> Self {
         Point {
-            re: self.re.mul_add::<FMA>(c, self.im.mul(minus)),
-            im: self.im.mul_add::<FMA>(c, self.re.mul(s)),
-        }
-    }
-    /// Times one number per lane.
-    #[inline(always)]
-    fn times_each(self, b: Self) -> Self {
-        Point {
-            re: self.re.mul_each(b.re).sub(self.im.mul_each(b.im)),
-            im: self.re.mul_each(b.im).add(self.im.mul_each(b.re)),
+            re: self.re.mul_sub(b.re, self.im.mul(b.im)),
+            im: self.re.mul_add(b.im, self.im.mul(b.re)),
         }
     }
     #[inline(always)]
     fn conj(self) -> Self {
-        Point {
-            re: self.re,
-            im: self.im.neg(),
-        }
+        Point { re: self.re, im: V::splat(V::Num::default()).sub(self.im) }
     }
     #[inline(always)]
     fn swap(self, yes: bool) -> Self {
-        if yes {
-            Point {
-                re: self.im,
-                im: self.re,
-            }
-        } else {
-            self
-        }
+        if yes { Point { re: self.im, im: self.re } } else { self }
     }
-    /// From up to `W` numbers one after the other. The missing ones are 0.
+    /// From as many numbers one after the other as lanes, or fewer: the missing ones are 0.
     #[inline(always)]
-    fn split(v: &[T]) -> Self {
-        let mut p = Self::zeroed();
-        if v.len() == 2 * W {
-            for w in 0..W {
-                p.re.0[w] = v[2 * w];
-                p.im.0[w] = v[2 * w + 1];
-            }
+    fn split(v: &[V::Num]) -> Self {
+        let mut all = [V::Num::default(); 2 * MOST];
+        let v = if v.len() == 2 * V::LEN {
+            v
         } else {
-            for (w, v) in v.as_chunks::<2>().0.iter().enumerate() {
-                (p.re.0[w], p.im.0[w]) = (v[0], v[1]);
-            }
-        }
-        p
+            all[..v.len()].copy_from_slice(v);
+            &all[..]
+        };
+        let (re, im) = V::unzip(V::load(v), V::load(&v[V::LEN..]));
+        Point { re, im }
     }
     /// The first ones, as many as `v` has room for, back to that order.
     #[inline(always)]
-    fn join(self, v: &mut [T]) {
-        if v.len() == 2 * W {
-            for w in 0..W {
-                v[2 * w] = self.re.0[w];
-                v[2 * w + 1] = self.im.0[w];
-            }
+    fn join(self, v: &mut [V::Num]) {
+        let (low, high) = V::zip(self.re, self.im);
+        if v.len() == 2 * V::LEN {
+            low.store(v);
+            high.store(&mut v[V::LEN..]);
         } else {
-            for (w, v) in v.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                (v[0], v[1]) = (self.re.0[w], self.im.0[w]);
-            }
+            let mut all = [V::Num::default(); 2 * MOST];
+            low.store(&mut all);
+            high.store(&mut all[V::LEN..]);
+            v.copy_from_slice(&all[..v.len()]);
         }
     }
 }
@@ -385,7 +325,7 @@ struct Plan<T> {
 
 impl<T: Num> Plan<T> {
     fn new(n: usize) -> Plan<T> {
-        let radices = radices(n, &[4, 2]);
+        let radices = passes(n);
         let num = |(c, s): (f64, f64)| (T::from_wide(c), T::from_wide(s));
         let mut l = 1;
         let mut factors = Vec::new();
@@ -410,19 +350,20 @@ impl<T: Num> Plan<T> {
     }
     /// The transforms of the first `n` points of `a`, which end up there. `b` is as long.
     #[inline(always)]
-    fn run<const W: usize, const FMA: bool>(&self, a: &mut [Point<T, W>], b: &mut [Point<T, W>]) {
+    fn run<V: Vector<Num = T>>(&self, a: &mut [Point<V>], b: &mut [Point<V>]) {
         let (mut from, mut to) = (&mut a[..self.n], &mut b[..self.n]);
         let mut l = 1;
         for (i, &r) in self.radices.iter().enumerate() {
             let (f, c) = (&self.factors[i][..], &self.circles[i][..]);
             match r {
-                2 => pass::<T, W, 2, FMA>(from, to, l, f, c),
-                3 => pass::<T, W, 3, FMA>(from, to, l, f, c),
-                4 => pass::<T, W, 4, FMA>(from, to, l, f, c),
-                5 => pass::<T, W, 5, FMA>(from, to, l, f, c),
-                7 => pass::<T, W, 7, FMA>(from, to, l, f, c),
-                11 => pass::<T, W, 11, FMA>(from, to, l, f, c),
-                _ => pass::<T, W, 13, FMA>(from, to, l, f, c),
+                2 => pass::<V, 2>(from, to, l, f, c),
+                3 => pass::<V, 3>(from, to, l, f, c),
+                4 => pass::<V, 4>(from, to, l, f, c),
+                5 => pass::<V, 5>(from, to, l, f, c),
+                7 => pass::<V, 7>(from, to, l, f, c),
+                8 => pass::<V, 8>(from, to, l, f, c),
+                11 => pass::<V, 11>(from, to, l, f, c),
+                _ => pass::<V, 13>(from, to, l, f, c),
             }
             std::mem::swap(&mut from, &mut to);
             l *= r;
@@ -433,32 +374,54 @@ impl<T: Num> Plan<T> {
     }
 }
 
+/// The radices of the passes on the CPU: as many of 8 as leave no pass of 2 next to them.
+fn passes(n: usize) -> Vec<usize> {
+    let twos = n.trailing_zeros() as usize;
+    let fours = match twos % 3 {
+        0 => 0,
+        1 if twos > 1 => 2,
+        1 => return radices(n, &[2]),
+        _ => 1,
+    };
+    let mut out = vec![8; (twos - 2 * fours) / 3];
+    out.extend(vec![4; fours]);
+    out.extend(radices(n >> twos, &[]));
+    out
+}
+
 #[inline(always)]
-fn pass<T: Num, const W: usize, const R: usize, const FMA: bool>(
-    from: &[Point<T, W>],
-    to: &mut [Point<T, W>],
+fn pass<V: Vector<Num: Num>, const R: usize>(
+    from: &[Point<V>],
+    to: &mut [Point<V>],
     l: usize,
-    factors: &[(T, T)],
-    circle: &[(T, T)],
+    factors: &[(V::Num, V::Num)],
+    circle: &[(V::Num, V::Num)],
 ) {
     let step = from.len() / R;
     let m = step / l;
     assert!(from.len() == l * m * R && to.len() == from.len() && factors.len() == l * (R - 1));
     for k in 0..l {
-        let f = &factors[k * (R - 1)..][..R - 1];
+        let mut f = [Point::<V>::zero(); R];
+        for (f, &by) in f[1..].iter_mut().zip(&factors[k * (R - 1)..]) {
+            *f = Point::splat(by);
+        }
         for p in 0..m {
-            let mut x = [Point::<T, W>::zeroed(); R];
+            let mut x = [f[0]; R];
             for u in 0..R {
                 // SAFETY: at most m R (l - 1) + m - 1 + m (R - 1) = n - 1.
                 x[u] = unsafe { *from.get_unchecked(m * R * k + p + m * u) };
                 if k > 0 && u > 0 {
-                    x[u] = x[u].times::<FMA>(f[u - 1]);
+                    x[u] = x[u].times(f[u]);
                 }
             }
             match R {
-                2 => dft2(&mut x),
-                4 => dft4(&mut x),
-                _ => odd::<T, W, R, FMA>(&mut x, circle),
+                2 => (x[0], x[1]) = (x[0].add(x[1]), x[0].sub(x[1])),
+                4 => [x[0], x[1], x[2], x[3]] = dft4([x[0], x[1], x[2], x[3]]),
+                8 => {
+                    let y = dft8([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]);
+                    x.copy_from_slice(&y[..R]);
+                }
+                _ => odd(&mut x, circle),
             }
             for (q, x) in x.iter().enumerate() {
                 // SAFETY: at most m - 1 + m (l - 1) + step (R - 1) = n - 1.
@@ -469,37 +432,49 @@ fn pass<T: Num, const W: usize, const R: usize, const FMA: bool>(
 }
 
 #[inline(always)]
-fn dft2<T: Num, const W: usize>(x: &mut [Point<T, W>]) {
-    (x[0], x[1]) = (x[0].add(x[1]), x[0].sub(x[1]));
-}
-#[inline(always)]
-fn dft4<T: Num, const W: usize>(x: &mut [Point<T, W>]) {
+fn dft4<V: Vector<Num: Num>>(x: [Point<V>; 4]) -> [Point<V>; 4] {
     let (s, t) = (x[0].add(x[2]), x[0].sub(x[2]));
-    let (u, v) = (x[1].add(x[3]), x[1].sub(x[3]).turn());
-    (x[0], x[1], x[2], x[3]) = (s.add(u), t.add(v), s.sub(u), t.sub(v));
+    let (u, v) = (x[1].add(x[3]), x[1].sub(x[3]));
+    [s.add(u), t.add_turned(v), s.sub(u), t.sub_turned(v)]
+}
+/// Those of the even and of the odd points.
+#[inline(always)]
+fn dft8<V: Vector<Num: Num>>(x: [Point<V>; 8]) -> [Point<V>; 8] {
+    let a = dft4([x[0], x[2], x[4], x[6]]);
+    let b = dft4([x[1], x[3], x[5], x[7]]);
+    let half = V::splat(V::Num::from_wide(std::f64::consts::FRAC_1_SQRT_2));
+    // Times (1 - i) / sqrt(2), and minus (1 + i) / sqrt(2).
+    let b1 = Point { re: b[1].re.add(b[1].im), im: b[1].im.sub(b[1].re) }.scale(half);
+    let b3 = Point { re: b[3].re.sub(b[3].im), im: b[3].im.add(b[3].re) }.scale(half);
+    [
+        a[0].add(b[0]),
+        a[1].add(b1),
+        a[2].add_turned(b[2]),
+        a[3].sub(b3),
+        a[0].sub(b[0]),
+        a[1].sub(b1),
+        a[2].sub_turned(b[2]),
+        a[3].add(b3),
+    ]
 }
 /// The definition for an odd `R`, with the terms `j` and `R - j` together.
 #[inline(always)]
-fn odd<T: Num, const W: usize, const R: usize, const FMA: bool>(
-    y: &mut [Point<T, W>; R],
-    circle: &[(T, T)],
-) {
+fn odd<V: Vector<Num: Num>, const R: usize>(y: &mut [Point<V>; R], circle: &[(V::Num, V::Num)]) {
     let x = *y;
     // Up to 6 pairs: R is at most 13.
-    let (mut sum, mut dif) = ([Point::<T, W>::zeroed(); 8], [Point::<T, W>::zeroed(); 8]);
+    let (mut sum, mut dif) = ([Point::<V>::zero(); 8], [Point::<V>::zero(); 8]);
     for j in 1..=R / 2 {
         (sum[j], dif[j]) = (x[j].add(x[R - j]), x[j].sub(x[R - j]));
         y[0] = y[0].add(sum[j]);
     }
     for k in 1..=R / 2 {
-        let (mut a, mut b) = (x[0], Point::zeroed());
+        let (mut a, mut b) = (x[0], Point::zero());
         for j in 1..=R / 2 {
             let (c, s) = circle[j * k % R];
-            a = sum[j].mul_add::<FMA>(c, a);
-            b = dif[j].mul_add::<FMA>(s, b);
+            a = sum[j].scale_add(V::splat(c), a);
+            b = dif[j].scale_add(V::splat(s), b);
         }
-        let b = b.turn();
-        (y[k], y[R - k]) = (a.add(b), a.sub(b));
+        (y[k], y[R - k]) = (a.add_turned(b), a.sub_turned(b));
     }
 }
 
@@ -507,21 +482,28 @@ fn odd<T: Num, const W: usize, const R: usize, const FMA: bool>(
 const LONG: usize = 4096;
 
 /// What a thread reuses from one task to the next: two buffers of points.
-type Memory = [Vec<Lanes<f32, 16>>; 2];
+type Memory = [Vec<Line>; 2];
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Line([u64; 8]);
 
 /// The first buffer and the second as `n` points each.
-fn points<T: Num, const W: usize>(m: &mut Memory, n: usize) -> [&mut [Point<T, W>]; 2] {
+fn points<V: Vector<Num: Num>>(m: &mut Memory, n: usize) -> [&mut [Point<V>]; 2] {
+    const { assert!(align_of::<V>() <= align_of::<Line>()) };
+    let lines = (n * size_of::<Point<V>>()).div_ceil(size_of::<Line>());
     m.each_mut().map(|v| {
-        if v.len() < 2 * n {
-            v.resize(2 * n, Zeroable::zeroed());
+        if v.len() < lines {
+            v.resize(lines, Line([0; 8]));
         }
-        &mut bytemuck::cast_slice_mut(v)[..n]
+        // SAFETY: there is room for them, aligned, and any bits are numbers.
+        unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), n) }
     })
 }
 
 /// Work cut into tasks. Pointers, because tasks write places that alternate.
 struct Job<'a, T> {
     t: Transform,
+    isa: Isa,
     x: &'a [T],
     out: Ptr<T>,
     out_len: usize,
@@ -533,6 +515,9 @@ enum Step<'a, T> {
         plan: &'a Plan<T>,
         halves: &'a [(T, T)],
     },
+    /// Task `i` transforms `W` whole signals of any `n` points as convolutions of `plan.n`, with the
+    /// `tables` of [`chirp`].
+    Chirp { plan: &'a Plan<T>, n: usize, tables: &'a [T] },
     /// The complex signal `x` is a matrix `[plan.n, across]`. Task `i` transforms `W` columns,
     /// multiplies them and leaves them where `Rows` reads them: `W` rows together, column by
     /// column, all real parts before all imaginary ones.
@@ -549,22 +534,26 @@ enum Step<'a, T> {
 impl<T: Num> Job<'_, T> {
     fn tasks(&self) -> usize {
         match self.step {
-            Step::Whole { .. } => self.t.count,
+            Step::Whole { .. } | Step::Chirp { .. } => self.t.count,
             Step::Columns { across, .. } => across,
             Step::Rows { down, .. } => down,
         }
-        .div_ceil(lanes::<T>())
+        .div_ceil(self.isa.lanes::<T>())
     }
     fn all(&self) {
-        let points = self.x.len() / 2;
-        let memory = || [Vec::new(), Vec::new()];
-        if points < 1 << 14 {
-            let mut m = memory();
-            return (0..self.tasks()).for_each(|i| T::work(self, i, &mut m));
-        }
-        let least = (self.tasks() << 13).div_ceil(points).max(1);
-        let tasks = (0..self.tasks()).into_par_iter().with_min_len(least);
-        tasks.for_each_init(memory, |m, i| T::work(self, i, m));
+        let points = match self.step {
+            // There and back.
+            Step::Chirp { plan, .. } => 2 * self.t.count * plan.n,
+            _ => self.x.len() / 2,
+        };
+        let all = self.tasks();
+        // Pieces of 2^15 points or more.
+        let least = (all << 15).div_ceil(points.max(1)).max(1);
+        let piece = |from: usize| {
+            let mut memory = [Vec::new(), Vec::new()];
+            (from..(from + least).min(all)).for_each(|i| T::work(self, i, &mut memory));
+        };
+        threads::spread(all.div_ceil(least), |i| piece(i * least));
     }
     /// `len` values of the result from `at` on.
     #[inline(always)]
@@ -576,57 +565,75 @@ impl<T: Num> Job<'_, T> {
     }
 
     #[inline(always)]
-    fn run<const W: usize, const FMA: bool>(&self, i: usize, memory: &mut Memory) {
-        let first = i * W;
+    fn run<V: Vector<Num = T>>(&self, i: usize, memory: &mut Memory) {
+        let w = V::LEN;
+        let first = i * w;
+        let zero = V::splat(T::default());
         match self.step {
-            Step::Whole { plan, halves } => self.whole::<W, FMA>(first, plan, halves, memory),
-            Step::Columns {
-                plan,
-                across,
-                roots,
-                along,
-            } => {
-                let [a, b] = points::<T, W>(memory, plan.n);
-                let here = W.min(across - first);
+            Step::Whole { plan, halves } => self.whole::<V>(first, plan, halves, memory),
+            Step::Chirp { plan, n, tables } => {
+                let (around, along) = tables.split_at(2 * n);
+                let pair = |t: &[T], k: usize| Point::splat((t[2 * k], t[2 * k + 1]));
+                let here = w.min(self.t.count - first);
+                let [a, b] = points::<V>(memory, plan.n);
+                let x = &self.x[2 * n * first..][..2 * n * here];
+                load_signals(&mut a[..n], x, 2 * n);
+                for (k, a) in a[..n].iter_mut().enumerate() {
+                    *a = a.times(pair(around, k));
+                }
+                a[n..].fill(Point::zero());
+                plan.run::<V>(a, b);
+                // With both parts swapped, the same transform goes back.
+                for (k, a) in a.iter_mut().enumerate() {
+                    *a = a.times(pair(along, k)).swap(true);
+                }
+                plan.run::<V>(a, b);
+                let scale = V::splat(T::from_wide(self.t.scale));
+                for (k, a) in a[..n].iter_mut().enumerate() {
+                    *a = a.swap(true).times(pair(around, k)).scale(scale);
+                }
+                store_signals(&a[..n], self.place(2 * n * first, 2 * n * here), 2 * n);
+            }
+            Step::Columns { plan, across, roots, along } => {
+                let [a, b] = points::<V>(memory, plan.n);
+                let here = w.min(across - first);
                 let swap = self.t.backwards();
                 for (j, a) in a.iter_mut().enumerate() {
                     let row = &self.x[2 * (j * across + first)..][..2 * here];
                     *a = Point::split(row).swap(swap);
                 }
-                plan.run::<W, FMA>(a, b);
+                plan.run::<V>(a, b);
                 for (k, a) in a.iter_mut().enumerate() {
                     // w^((first + lane) k) as w^(first k) w^(lane k).
                     let (c, s) = roots.at(first * k);
-                    let each = Point::split(&along[2 * k * W..][..2 * W]);
-                    let f = each.times::<FMA>((T::from_wide(c), T::from_wide(s)));
-                    *a = a.times_each(f);
+                    let each = Point::split(&along[2 * k * w..][..2 * w]);
+                    *a = a.times(each.times(Point::splat((T::from_wide(c), T::from_wide(s)))));
                 }
-                for (g, a) in a.chunks(W).enumerate() {
-                    let (mut re, mut im) = ([Lanes::zeroed(); W], [Lanes::zeroed(); W]);
+                for (g, a) in a.chunks(w).enumerate() {
+                    let (mut re, mut im) = ([zero; MOST], [zero; MOST]);
                     for (k, a) in a.iter().enumerate() {
                         (re[k], im[k]) = (a.re, a.im);
                     }
-                    transpose(&mut re);
-                    transpose(&mut im);
-                    let to = self.place(2 * W * (g * across + first), 2 * W * here);
-                    for (w, to) in to.chunks_exact_mut(2 * W).enumerate() {
-                        to[..W].copy_from_slice(&re[w].0);
-                        to[W..].copy_from_slice(&im[w].0);
+                    V::transpose(&mut re);
+                    V::transpose(&mut im);
+                    let to = self.place(2 * w * (g * across + first), 2 * w * here);
+                    for (i, to) in to.chunks_exact_mut(2 * w).enumerate() {
+                        re[i].store(to);
+                        im[i].store(&mut to[w..]);
                     }
                 }
             }
             Step::Rows { plan, down } => {
-                let [a, b] = points::<T, W>(memory, plan.n);
-                let from = &self.x[2 * first * plan.n..][..2 * W * plan.n];
-                for (a, from) in a.iter_mut().zip(from.chunks_exact(2 * W)) {
-                    a.re.0.copy_from_slice(&from[..W]);
-                    a.im.0.copy_from_slice(&from[W..]);
+                let [a, b] = points::<V>(memory, plan.n);
+                let from = &self.x[2 * first * plan.n..][..2 * w * plan.n];
+                for (a, from) in a.iter_mut().zip(from.chunks_exact(2 * w)) {
+                    *a = Point { re: V::load(from), im: V::load(&from[w..]) };
                 }
-                plan.run::<W, FMA>(a, b);
-                let scale = T::from_wide(self.t.scale);
-                let here = W.min(down - first);
+                plan.run::<V>(a, b);
+                let scale = V::splat(T::from_wide(self.t.scale));
+                let here = w.min(down - first);
                 for (k, a) in a.iter().enumerate() {
-                    let y = a.swap(self.t.backwards()).mul(scale);
+                    let y = a.swap(self.t.backwards()).scale(scale);
                     y.join(self.place(2 * (k * down + first), 2 * here));
                 }
             }
@@ -634,48 +641,24 @@ impl<T: Num> Job<'_, T> {
     }
 
     #[inline(always)]
-    fn whole<const W: usize, const FMA: bool>(
-        &self,
-        first: usize,
-        plan: &Plan<T>,
-        halves: &[(T, T)],
-        memory: &mut Memory,
-    ) {
+    fn whole<V: Vector<Num = T>>(&self, first: usize, plan: &Plan<T>, halves: &[(T, T)], memory: &mut Memory) {
         let t = &self.t;
-        let h = plan.n;
+        let (h, w) = (plan.n, V::LEN);
         let (size, size_out) = t.sizes();
-        let here = W.min(t.count - first);
+        let here = w.min(t.count - first);
+        let zero = V::splat(T::default());
         let x = &self.x[first * size..][..here * size];
-        let [a, b] = points::<T, W>(memory, h + 1);
+        let [a, b] = points::<V>(memory, h + 1);
         let given = if t.kind == Kind::Half { h + 1 } else { h };
-        // `W / 2` points of `W` signals are a square, whose columns are real and imaginary parts.
-        for (g, a) in a[..given].chunks_mut(W / 2).enumerate() {
-            let mut m = [Lanes::<T, W>::zeroed(); W];
-            for (m, x) in m.iter_mut().zip(x.chunks_exact(size)) {
-                let x = &x[g * W..][..2 * a.len()];
-                if x.len() == W {
-                    m.0.copy_from_slice(x);
-                } else {
-                    m.0[..x.len()].copy_from_slice(x);
-                }
-            }
-            transpose(&mut m);
-            for (k, a) in a.iter_mut().enumerate() {
-                *a = Point {
-                    re: m[2 * k],
-                    im: m[2 * k + 1],
-                };
-            }
-        }
+        load_signals(&mut a[..given], x, size);
         if t.kind == Kind::Half {
-            (a[0].im, a[h].im) = (Zeroable::zeroed(), Zeroable::zeroed());
+            (a[0].im, a[h].im) = (zero, zero);
             // Both ends at once, since each needs the other.
             for k in 0..=h / 2 {
                 let (y, z) = (a[k], a[h - k].conj());
                 let (sum, dif) = (y.add(z), y.sub(z));
-                let (c, s) = halves[k];
-                let odd = dif.times::<FMA>((c, T::from_wide(0.0) - s)).turn();
-                (a[k], a[h - k]) = (sum.sub(odd), sum.add(odd).conj());
+                let odd = dif.times(Point::splat(halves[k]).conj());
+                (a[k], a[h - k]) = (sum.sub_turned(odd), sum.add_turned(odd).conj());
             }
         }
         if t.backwards() {
@@ -683,33 +666,68 @@ impl<T: Num> Job<'_, T> {
                 *a = a.swap(true);
             }
         }
-        plan.run::<W, FMA>(a, b);
+        plan.run::<V>(a, b);
         if t.kind == Kind::Real {
             a[h] = a[0];
-            let half = T::from_wide(0.5);
+            let half = V::splat(T::from_wide(0.5));
             for k in 0..=h / 2 {
                 let (y, z) = (a[k], a[h - k].conj());
                 let (sum, dif) = (y.add(z), y.sub(z));
-                let odd = dif.times::<FMA>(halves[k]).turn();
-                (a[k], a[h - k]) = (sum.add(odd).mul(half), sum.sub(odd).conj().mul(half));
+                let odd = dif.times(Point::splat(halves[k]));
+                (a[k], a[h - k]) = (sum.add_turned(odd).scale(half), sum.sub_turned(odd).conj().scale(half));
             }
         }
-        let scale = T::from_wide(t.scale);
+        let scale = V::splat(T::from_wide(t.scale));
         let out = self.place(first * size_out, here * size_out);
-        for (g, a) in a[..size_out / 2].chunks(W / 2).enumerate() {
-            let mut m = [Lanes::<T, W>::zeroed(); W];
-            for (k, a) in a.iter().enumerate() {
-                let y = a.swap(t.backwards()).mul(scale);
-                (m[2 * k], m[2 * k + 1]) = (y.re, y.im);
-            }
-            transpose(&mut m);
-            for (m, out) in m.iter().zip(out.chunks_exact_mut(size_out)) {
-                let out = &mut out[g * W..][..2 * a.len()];
-                if out.len() == W {
-                    out.copy_from_slice(&m.0);
-                } else {
-                    out.copy_from_slice(&m.0[..out.len()]);
-                }
+        let a = &mut a[..size_out / 2];
+        for a in a.iter_mut() {
+            *a = a.swap(t.backwards()).scale(scale);
+        }
+        store_signals(a, out, size_out);
+    }
+}
+
+/// The points of up to as many signals as lanes, each of `size` numbers in `x`. Lanes without one are 0.
+#[inline(always)]
+fn load_signals<V: Vector<Num: Num>>(a: &mut [Point<V>], x: &[V::Num], size: usize) {
+    let w = V::LEN;
+    // `w / 2` points of `w` signals are a square, whose columns are real and imaginary parts.
+    for (g, a) in a.chunks_mut(w / 2).enumerate() {
+        let mut m = [V::splat(V::Num::default()); MOST];
+        for (m, x) in m.iter_mut().zip(x.chunks_exact(size)) {
+            let x = &x[g * w..][..2 * a.len()];
+            *m = if x.len() == w {
+                V::load(x)
+            } else {
+                let mut all = [V::Num::default(); MOST];
+                all[..x.len()].copy_from_slice(x);
+                V::load(&all)
+            };
+        }
+        V::transpose(&mut m);
+        for (k, a) in a.iter_mut().enumerate() {
+            *a = Point { re: m[2 * k], im: m[2 * k + 1] };
+        }
+    }
+}
+/// The inverse of [`load_signals`].
+#[inline(always)]
+fn store_signals<V: Vector<Num: Num>>(a: &[Point<V>], out: &mut [V::Num], size: usize) {
+    let w = V::LEN;
+    for (g, a) in a.chunks(w / 2).enumerate() {
+        let mut m = [V::splat(V::Num::default()); MOST];
+        for (k, a) in a.iter().enumerate() {
+            (m[2 * k], m[2 * k + 1]) = (a.re, a.im);
+        }
+        V::transpose(&mut m);
+        for (m, out) in m.iter().zip(out.chunks_exact_mut(size)) {
+            let out = &mut out[g * w..][..2 * a.len()];
+            if out.len() == w {
+                m.store(out);
+            } else {
+                let mut all = [V::Num::default(); MOST];
+                m.store(&mut all);
+                out.copy_from_slice(&all[..out.len()]);
             }
         }
     }
@@ -734,18 +752,17 @@ struct Tables<T> {
     halves: Vec<(T, T)>,
 }
 
-fn tables<T: Num>(points: usize, split: bool, real: bool) -> Arc<Tables<T>> {
-    type Cache = Mutex<HashMap<(TypeId, usize, bool, bool), Arc<dyn Any + Send + Sync>>>;
+fn tables<T: Num>(points: usize, w: usize, split: bool, real: bool) -> Arc<Tables<T>> {
+    type Cache = Mutex<HashMap<(TypeId, usize, usize, bool, bool), Arc<dyn Any + Send + Sync>>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    let key = (TypeId::of::<T>(), points, split, real);
+    let key = (TypeId::of::<T>(), points, w, split, real);
     if let Some(t) = cache.lock().unwrap().get(&key) {
         return t.clone().downcast().unwrap();
     }
     let num = |(c, s): (f64, f64)| (T::from_wide(c), T::from_wide(s));
     let pair = split.then(|| {
         let down = divisor(points);
-        let w = lanes::<T>();
         let along = (0..down * w).flat_map(|i| {
             let (c, s) = num(root(i / w * (i % w), points));
             [c, s]
@@ -784,6 +801,10 @@ fn divisor(n: usize) -> usize {
 }
 
 fn on_cpu<T: Num>(words: &[u32], t: &Transform) -> Buf {
+    on_cpu_with::<T>(words, t, Isa::all().next().unwrap())
+}
+
+fn on_cpu_with<T: Num>(words: &[u32], t: &Transform, isa: Isa) -> Buf {
     let (size, size_out) = t.sizes();
     let len = t.count * size * size_of::<T>() / 4;
     // Nothing promises that the words are aligned as `f64`.
@@ -791,13 +812,15 @@ fn on_cpu<T: Num>(words: &[u32], t: &Transform) -> Buf {
         Ok(x) => x.into(),
         Err(_) => bytemuck::pod_collect_to_vec(&words[..len]).into(),
     };
+    let words = t.count * size_out * size_of::<T>() / 4;
     let fill = |out: &mut [T]| {
         let h = t.points();
-        let few = t.count < lanes::<T>() / 2 && divisor(h) >= lanes::<T>();
+        let w = isa.lanes::<T>();
+        let few = t.count < w / 2 && divisor(h) >= w;
         // A matrix of one row is no help: only lengths of small factors get here.
         let split = (h > LONG && divisor(h) > 1) || few;
         let real = !matches!(t.kind, Kind::Complex { .. });
-        let tables = tables::<T>(h, split, real);
+        let tables = tables::<T>(h, w, split, real);
         if let Some(plan) = &tables.whole {
             let step = Step::Whole {
                 plan,
@@ -806,6 +829,7 @@ fn on_cpu<T: Num>(words: &[u32], t: &Transform) -> Buf {
             let (out_len, out) = (out.len(), Ptr(out.as_mut_ptr()));
             return Job {
                 t: *t,
+                isa,
                 x: &x,
                 out,
                 out_len,
@@ -814,17 +838,44 @@ fn on_cpu<T: Num>(words: &[u32], t: &Transform) -> Buf {
             .all();
         }
         for (x, out) in x.chunks_exact(size).zip(out.chunks_exact_mut(size_out)) {
-            long(x, out, t, &tables);
+            long(x, out, t, &tables, isa);
         }
     };
-    let words = t.count * size_out * size_of::<T>() / 4;
+    filled(words, fill)
+}
+
+/// A buffer of so many words, written by `fill`.
+fn filled<T: Num>(words: usize, fill: impl Fn(&mut [T])) -> Buf {
     cpu::typed::<u32>(words, |out| match bytemuck::try_cast_slice_mut(out) {
         Ok(out) => fill(out),
         Err(_) => {
-            let mut v = vec![T::zeroed(); t.count * size_out];
+            let mut v = vec![T::default(); words * 4 / size_of::<T>()];
             fill(&mut v);
             out.copy_from_slice(bytemuck::cast_slice(&v));
         }
+    })
+}
+
+/// [`chirp`] in host memory, scale included.
+fn chirp_on_cpu<T: Num>(words: &[u32], [n, h, count]: [usize; 3], scale: f64, tables: &[f64], isa: Isa) -> Buf {
+    let words = &words[..2 * count * n * size_of::<T>() / 4];
+    let x: std::borrow::Cow<[T]> = match bytemuck::try_cast_slice(words) {
+        Ok(x) => x.into(),
+        Err(_) => bytemuck::pod_collect_to_vec(words).into(),
+    };
+    let tables: Vec<T> = tables.iter().map(|&v| T::from_wide(v)).collect();
+    let all = self::tables::<T>(h, isa.lanes::<T>(), false, false);
+    let plan = all.whole.as_ref().unwrap();
+    filled(words.len(), |out: &mut [T]| {
+        Job {
+            t: Transform { kind: Kind::Complex { inverse: false }, n, count, scale: scale / h as f64 },
+            isa,
+            x: &x,
+            out_len: out.len(),
+            out: Ptr(out.as_mut_ptr()),
+            step: Step::Chirp { plan, n, tables: &tables },
+        }
+        .all()
     })
 }
 
@@ -843,7 +894,7 @@ fn fill_pairs<T: Num>(out: &mut [T], f: impl Fn(usize) -> (T, T) + Sync) {
     }
 }
 
-fn long<T: Num>(x: &[T], out: &mut [T], t: &Transform, tables: &Tables<T>) {
+fn long<T: Num>(x: &[T], out: &mut [T], t: &Transform, tables: &Tables<T>, isa: Isa) {
     let Split {
         down,
         across,
@@ -889,10 +940,11 @@ fn long<T: Num>(x: &[T], out: &mut [T], t: &Transform, tables: &Tables<T>) {
             t.scale
         },
     };
-    let mut between = vec![zero; 2 * down.n.next_multiple_of(lanes::<T>()) * across.n];
+    let mut between = vec![zero; 2 * down.n.next_multiple_of(isa.lanes::<T>()) * across.n];
     let job = |x, out: &mut [T], step| {
         Job {
             t: inner,
+            isa,
             x,
             out: Ptr(out.as_mut_ptr()),
             out_len: out.len(),
@@ -1553,21 +1605,27 @@ fn pack(radices: &[usize]) -> u32 {
     radices.iter().rev().fold(0, |p, &r| (p << 4) | (r as u32 - 1))
 }
 
-/// The longest signal of [`chirp`].
-pub(crate) const CHIRP_POINTS: usize = LOCAL_POINTS / 2;
-
-/// `count` complex signals of any `n` points up to [`CHIRP_POINTS`], times `scale`, through transforms of `h`
+/// `count` complex signals of any `n` points, times `scale`, through transforms of `h`
 /// points, a power of 2 from `2 n - 1` on. `tables` gives the `n` numbers that multiply the signal and the
-/// result and the `h` that multiply its transform. `None` without the kernel.
+/// result and the `h` that multiply its transform. `None` if `h` points do not fit in the cache of the CPU or
+/// in local memory, and without the kernel.
 pub(crate) fn chirp(
     b: &dyn Backend,
     x: &Buf,
+    wide: bool,
     [n, h, count]: [usize; 3],
     inverse: bool,
     scale: f64,
     tables: &dyn Fn() -> Vec<f64>,
 ) -> Option<Buf> {
-    let radices = local_radices(h).filter(|_| n <= CHIRP_POINTS && 2 * n - 1 <= h)?;
+    if let Some(words) = b.host(x) {
+        let isa = Isa::all().next().unwrap();
+        return (h <= LONG).then(|| match wide {
+            true => chirp_on_cpu::<f64>(words, [n, h, count], scale, &tables(), isa),
+            false => chirp_on_cpu::<f32>(words, [n, h, count], scale, &tables(), isa),
+        });
+    }
+    let radices = local_radices(h).filter(|_| !wide)?;
     let items = LOCAL_ITEMS * radices.last().copied()?;
     let (table, shift) = root_table(b, h);
     let make = || tables().iter().map(|&v| (v as f32).to_bits()).collect();
@@ -1774,5 +1832,136 @@ mod local_tests {
         assert_eq!(local_radices(1000), Some(vec![10, 10, 10]));
         assert_eq!(local_radices(1024), Some(vec![16, 8, 8]));
         assert_eq!(local_radices(17), None);
+    }
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::*;
+
+    /// The definition, without any fast algorithm: the forward transform of complex numbers.
+    fn slow(x: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        let n = x.len();
+        let roots: Vec<_> = (0..n).map(|k| root(k, n)).collect();
+        let one = |k: usize| {
+            let mut at = 0;
+            let mut sum = (0.0, 0.0);
+            for x in x {
+                let r = roots[at];
+                sum = (sum.0 + (x.0 * r.0 - x.1 * r.1), sum.1 + (x.0 * r.1 + x.1 * r.0));
+                at = (at + k) % n;
+            }
+            sum
+        };
+        (0..n).into_par_iter().map(one).collect()
+    }
+
+    fn slowly(x: &[f64], t: &Transform) -> Vec<f64> {
+        let pairs = |x: &[f64]| x.as_chunks::<2>().0.iter().map(|v| (v[0], v[1])).collect::<Vec<_>>();
+        let flat = |y: &[(f64, f64)]| y.iter().flat_map(|v| [v.0 * t.scale, v.1 * t.scale]).collect::<Vec<_>>();
+        let swap = |y: Vec<(f64, f64)>| y.into_iter().map(|v| (v.1, v.0)).collect::<Vec<_>>();
+        match t.kind {
+            Kind::Complex { inverse: false } => flat(&slow(&pairs(x))),
+            Kind::Complex { inverse: true } => flat(&swap(slow(&swap(pairs(x))))),
+            Kind::Real => {
+                let x: Vec<_> = x.iter().map(|&v| (v, 0.0)).collect();
+                flat(&slow(&x)[..t.n / 2 + 1])
+            }
+            Kind::Half => {
+                let mut x = pairs(x);
+                (x[0].1, x[t.n / 2].1) = (0.0, 0.0);
+                let rest: Vec<_> = (1..t.n / 2).rev().map(|k| (x[k].0, -x[k].1)).collect();
+                x.extend(rest);
+                swap(slow(&swap(x))).iter().map(|v| v.0 * t.scale).collect()
+            }
+        }
+    }
+
+    /// With the registers of every instruction set that this CPU has, not only the best.
+    #[test]
+    fn transforms_match_their_definition() {
+        let mut seed = 777u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            f64::from((seed >> 8) as f32 / (1 << 23) as f32 - 1.0)
+        };
+        let smooth = (1..=66).filter(|&h| is_smooth(h));
+        // The last three go as a matrix, whatever the number of signals.
+        for h in smooth.chain([128, 200, 256, 343, 512, 1000, 1024, 2048, 4096, 5000, 6144, 8192]) {
+            let kinds = [
+                Kind::Complex { inverse: false },
+                Kind::Complex { inverse: true },
+                Kind::Real,
+                Kind::Half,
+            ];
+            let counts: &[usize] = if h > 1024 { &[1, 2] } else { &[1, 3, 17] };
+            for (kind, &count) in kinds.into_iter().flat_map(|k| counts.iter().map(move |c| (k, c))) {
+                let n = if matches!(kind, Kind::Complex { .. }) { h } else { 2 * h };
+                let t = Transform { kind, n, count, scale: 0.37 };
+                let (before, after) = t.sizes();
+                let x: Vec<f64> = (0..count * before).map(|_| next()).collect();
+                let want: Vec<f64> = x.chunks(before).flat_map(|x| slowly(x, &t)).collect();
+                assert_eq!(want.len(), count * after);
+                let size = want.iter().fold(1e-9f64, |m, v| m.max(v.abs()));
+                let narrow: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+                for isa in Isa::all() {
+                    let close = |got: &[f64], limit: f64| {
+                        for (i, (y, want)) in got.iter().zip(&want).enumerate() {
+                            let what = format!("h {h} count {count} {kind:?}");
+                            assert!((y - want).abs() <= limit * size, "{what} {isa:?} at {i}: {y}, not {want}");
+                        }
+                    };
+                    let words = |y: &Buf| crate::backend::cpu::Cpu.host(y).unwrap().to_vec();
+                    let y = words(&on_cpu_with::<f32>(bytemuck::cast_slice(&narrow), &t, isa));
+                    let y: Vec<f64> = y[..count * after].iter().map(|&v| f64::from(f32::from_bits(v))).collect();
+                    close(&y, 1e-6);
+                    let y = words(&on_cpu_with::<f64>(bytemuck::cast_slice(&x), &t, isa));
+                    let y: Vec<f64> = bytemuck::pod_collect_to_vec(&y[..2 * count * after]);
+                    close(&y, 1e-13);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chirps_match_their_definition() {
+        for (n, count) in [(1, 1), (2, 5), (17, 1), (17, 40), (67, 3), (509, 17), (1021, 2), (2039, 1)] {
+            let x: Vec<f64> = (0..2 * n * count).map(|i| f64::from((i * 7919 % 1009) as u16) / 504.0 - 1.0).collect();
+            let t = Transform { kind: Kind::Complex { inverse: false }, n, count, scale: 0.37 };
+            let want: Vec<f64> = x.chunks(2 * n).flat_map(|x| slowly(x, &t)).collect();
+            let size = want.iter().fold(1e-9f64, |m, v| m.max(v.abs()));
+            let h = (2 * n - 1).next_power_of_two();
+            // exp(-pi i k^2 / n), and the transform of its conjugate around 0.
+            let around: Vec<_> = (0..n).map(|k| root(k * k % (2 * n), 2 * n)).collect();
+            let mut filter = vec![(0.0, 0.0); h];
+            for (k, r) in around.iter().enumerate() {
+                (filter[k], filter[(h - k) % h]) = ((r.0, -r.1), (r.0, -r.1));
+            }
+            let tables: Vec<f64> = around.iter().chain(&slow(&filter)).flat_map(|r| [r.0, r.1]).collect();
+            for isa in Isa::all() {
+                let words = |y: &Buf| crate::backend::cpu::Cpu.host(y).unwrap()[..].to_vec();
+                let narrow: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+                let y = chirp_on_cpu::<f32>(bytemuck::cast_slice(&narrow), [n, h, count], t.scale, &tables, isa);
+                for (i, (y, want)) in words(&y).iter().zip(&want).enumerate() {
+                    let y = f64::from(f32::from_bits(*y));
+                    assert!((y - want).abs() <= 2e-6 * size, "n {n} x {count} {isa:?} at {i}: {y}, not {want}");
+                }
+                let y = chirp_on_cpu::<f64>(bytemuck::cast_slice(&x), [n, h, count], t.scale, &tables, isa);
+                let y: Vec<f64> = bytemuck::pod_collect_to_vec(&words(&y)[..4 * n * count]);
+                for (i, (y, want)) in y.iter().zip(&want).enumerate() {
+                    assert!((y - want).abs() <= 1e-12 * size, "n {n} x {count} {isa:?} at {i}: {y}, not {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn passes_multiply_to_the_length() {
+        for n in (1..5000).filter(|&n| is_smooth(n)) {
+            let all = passes(n);
+            assert_eq!(all.iter().product::<usize>(), n, "{all:?}");
+            assert!(all.iter().filter(|&&r| r == 2).count() <= usize::from(n % 4 == 2), "{n}: {all:?}");
+        }
+        assert_eq!(passes(1024), [8, 8, 4, 4]);
     }
 }

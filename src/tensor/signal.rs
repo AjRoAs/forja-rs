@@ -397,14 +397,15 @@ impl Tensor {
             unreachable!()
         };
         let count = self.shape()[0];
-        if self.dtype() == DType::F32 && n <= fft::CHIRP_POINTS && count > 0 {
+        let wide = self.dtype() == DType::F64;
+        if count > 0 {
             let h = (2 * n - 1).next_power_of_two();
             let tables = || {
                 let t = chirp_tables(n, h, inverse);
                 [&t.0[..], &t.1].concat()
             };
-            if let Some(buf) = fft::chirp(&*self.device().0, &self.0.buf, [n, h, count], inverse, scale, &tables) {
-                return Tensor::typed_leaf(self.device(), buf, vec![count, n, 2], DType::F32, false);
+            if let Some(buf) = fft::chirp(&*self.device().0, &self.0.buf, wide, [n, h, count], inverse, scale, &tables) {
+                return Tensor::typed_leaf(self.device(), buf, vec![count, n, 2], self.dtype(), false);
             }
         }
         let m = smooth_from(2 * n - 1);

@@ -18,6 +18,7 @@ pub mod cpu;
 mod cpu_float;
 mod cpu_packed;
 mod cpu_recurrent;
+mod cpu_registers;
 pub mod choice;
 pub mod curve;
 mod cpu_vector;
