@@ -1233,11 +1233,18 @@ impl Backend for Native {
         if let ("window_unpool", &[at, v]) = (&k.name[..], inputs) {
             return self.window_unpool([at, v], values, out_words);
         }
-        let index = self.kernel(k)?;
+        let spots = crate::backend::sequences::class_loss_spots(k, values).filter(|_| out_words > 0);
+        let index = self.kernel(spots.unwrap_or(k))?;
         assert!(values.len() < 48, "kernel {} has more than 47 parameters", k.name);
         let mut p = params([out_words]);
         p[1..=values.len()].copy_from_slice(values);
         let mems: Vec<u64> = inputs.iter().map(|b| raw(b)).collect();
+        if spots.is_some() {
+            let out = self.run(CLEAR, &[], params([out_words]), out_words);
+            let mems: Vec<u64> = std::iter::once(raw(&out)).chain(mems).collect();
+            self.launch(index, &mems, p, (out_words / values[0] as usize).div_ceil(self.0.driver.group()));
+            return Some(out);
+        }
         let groups = crate::backend::sequences::groups(k, values);
         if let Some(groups) = groups.or_else(|| crate::backend::activations::groups(k, values)) {
             // Their items count on groups of this size.

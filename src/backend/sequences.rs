@@ -316,6 +316,14 @@ pub(crate) fn class_loss() -> &'static Kernel {
 pub(crate) fn class_loss_grad() -> &'static Kernel {
     &all()[1]
 }
+/// What [`class_loss_grad`] writes besides zeros, if that is one value at most for each row. For a device that clears
+/// the result first: with zeros and values in one kernel it took twice as long.
+#[cfg(feature = "native")]
+pub(crate) fn class_loss_spots(k: &Kernel, p: &[u32]) -> Option<&'static Kernel> {
+    static SPOTS: OnceLock<Kernel> = OnceLock::new();
+    let sparse = k.name == "class_loss_grad" && p[1] == 1 && f32::from_bits(p[2]) == 0.0 && p[3] & LOGITS == 0;
+    sparse.then(|| SPOTS.get_or_init(|| Kernel { name: "class_loss_spots".into(), ..class_loss_grad().clone() }))
+}
 /// Parameters: frames per signal, samples per frame, step, samples kept, first sample kept.
 pub(crate) fn overlap() -> &'static Kernel {
     &all()[2]
