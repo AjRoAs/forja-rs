@@ -485,6 +485,35 @@ KERNEL conv_grouped(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* 
     }
 }
 
+// ==== conv_rows
+// Rows of N values with zeros up to ROW: v: 0 len, 1 n, 2 row.
+KERNEL conv_rows(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    ITEM;
+    idx j = i % p.v[2];
+    o[i] = j < p.v[1] ? a[i / p.v[2] * p.v[1] + j] : 0.0f;
+}
+
+// ==== conv_fold
+// Windows [planes, kh * kw, outputs] added where they lie in the image.
+// v: 0 len, 1 h, 2 w, 3 kh, 4 kw, 5 stride down, 6 across, 7 top, 8 left, 9 lh, 10 lw, 11 outputs with
+// their padding.
+KERNEL conv_fold(GLOBAL float* o, GLOBAL const float* a, Params p) {
+    ITEM;
+    idx w = p.v[2], kw = p.v[4], sh = p.v[5], sw = p.v[6], lw = p.v[10], row = p.v[11];
+    idx x = i % w + p.v[8], y = i / w % p.v[1] + p.v[7];
+    a += i / w / p.v[1] * p.v[3] * kw * row;
+    float sum = 0.0f;
+    for (idx u = y % sh; u < p.v[3] && u <= y; u += sh) {
+        idx ly = (y - u) / sh;
+        if (ly >= p.v[9]) continue;
+        for (idx v = x % sw; v < kw && v <= x; v += sw) {
+            idx lx = (x - v) / sw;
+            if (lx < lw) sum += a[(u * kw + v) * row + ly * lw + lx];
+        }
+    }
+    o[i] = sum;
+}
+
 // ==== pool_scatter
 // The gradient of max pooling with windows that do not overlap, one per item.
 // v: 0 len, 1 h, 2 w, 3 kh, 4 kw, 5 stride, 6 lh, 7 lw
@@ -529,11 +558,11 @@ KERNEL pool_scatter(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* 
 #define DENSE_FETCH(slab) { \
         UNROLL for (int e = 0; e < LA; e++) { \
             idx q = t + e * GROUP, l = (slab) * BK + q / (BM / 4); \
-            va[e] = HAS(q, BM) && l < k ? *(GLOBAL const float4*)(a + l / k2 * p.v[9] + l % k2 * p.v[10] + q % (BM / 4) * 4) : NOTHING; \
+            va[e] = HAS(q, BM) && l < k && i0 + q % (BM / 4) * 4 < m ? *(GLOBAL const float4*)(a + l / k2 * p.v[9] + l % k2 * p.v[10] + q % (BM / 4) * 4) : NOTHING; \
         } \
         UNROLL for (int e = 0; e < LB; e++) { \
             idx q = t + e * GROUP, l = (slab) * BK + q / (BN / 4); \
-            vb[e] = HAS(q, BN) && l < k ? *(GLOBAL const float4*)(b + l * p.v[12] + q % (BN / 4) * 4) : NOTHING; \
+            vb[e] = HAS(q, BN) && l < k && j0 + q % (BN / 4) * 4 < n ? *(GLOBAL const float4*)(b + l * p.v[12] + q % (BN / 4) * 4) : NOTHING; \
         } \
     }
 #define DENSE_STORE(buf) { \
@@ -560,7 +589,7 @@ INLINE void product_dense(const int TM, const int TN, GLOBAL float* o, GLOBAL co
     float4 va[MAX_LOADS], vb[MAX_LOADS];
     UNROLL for (int e = 0; e < 64; e++) acc[e] = 0.0f;
     idx slabs = (k + BK - 1) / BK;
-    // The columns that a tile has past the end read the next row, and never get to the result.
+    // The columns that a tile has past the end are zeros: after the last row there may be no memory.
     DENSE_FETCH(0)
     DENSE_STORE(0)
     SYNC;

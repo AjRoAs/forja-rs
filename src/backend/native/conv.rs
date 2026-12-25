@@ -28,6 +28,8 @@ const NARROW_ROWS: usize = 1 << 14;
 /// Values of the image and vectors of four taps that `conv_grouped` has room for.
 const GROUPED_IMAGE: usize = 6144;
 const GROUPED_TAPS: usize = 1024;
+/// Times that all the windows may be larger than the image for `folded_pass`.
+const FOLDED: usize = 16;
 /// Groups that a convolution should have on a discrete GPU: about three for each place there is.
 const BUSY_GROUPS: usize = 192;
 
@@ -287,6 +289,7 @@ impl Native {
                 Pass::WeightGrad => self.winograd_weights(a, b, &w),
             }),
             Plan::Product(_) if let Some(y) = self.flat_pass(a, b, c, pass) => Some(y),
+            Plan::Product(_) if pass == Pass::InputGrad && let Some(y) = self.folded_pass(a, b, c) => Some(y),
             Plan::Product(_) if let Some(y) = self.grouped_pass(a, b, c, pass) => Some(y),
             Plan::Product(p) => match pass {
                 Pass::Forward => self.conv_forward(&self.grown(a, c), b, p),
@@ -328,7 +331,51 @@ impl Native {
         Some(Arc::new(out))
     }
 
-    /// Few channels, or few in each of several groups, over one or two axes.
+    /// `rows` of `n` values, with zeros after each one up to a multiple of 4.
+    fn in_rows(&self, a: &Buf, rows: usize, n: usize) -> Buf {
+        if n.is_multiple_of(4) {
+            return a.clone();
+        }
+        let out: Buf = Arc::new(self.alloc(rows * row(n)));
+        let len = rows * row(n);
+        self.launch(self.conv_kernel("conv_rows"), &[raw(&out), raw(a)], params([len, n, row(n)]), len.div_ceil(self.0.driver.group()));
+        out
+    }
+
+    /// The gradient of the image, for strides: that of the output and the kernel are already the
+    /// matrices of a product, whose result are the windows, which are then added. It takes memory for
+    /// all of them, a few times that of the image.
+    fn folded_pass(&self, g: &Buf, weight: &Buf, c: &Convolution) -> Option<Buf> {
+        let flat = c.size[0] == 1 && c.kernel[0] == 1 && c.padding[0] == (0, 0);
+        let [_, lh, lw] = c.windows()?;
+        let (kk, l, len) = (c.kernel[1] * c.kernel[2], lh * lw, c.n * c.c * c.size[1] * c.size[2]);
+        let to = c.c * kk;
+        let windows = c.n * to * row(l);
+        let few = c.stride[1] * c.stride[2] > 1 && windows <= FOLDED * len;
+        let busy = c.n * self.tiles(8, l) * self.tiles(8, to) >= MIN_GROUPS;
+        if !flat || !few || !busy || c.groups != 1 || c.dilation != [1; 3] {
+            return None;
+        }
+        let g = self.in_rows(g, c.n * c.out, l);
+        let kernel = self.in_rows(weight, c.out, to);
+        let cols = self.alloc(windows);
+        let d = Dense {
+            size: [l, c.out, to],
+            batch: [c.n, 1],
+            split: c.out,
+            a: [c.out * row(l), 0, 0, row(l)],
+            b: [0, row(to)],
+            c: [to * row(l), 0, row(l)],
+        };
+        self.dense_product(&cols, [raw(&g), raw(&kernel)], d);
+        let out: Buf = Arc::new(self.alloc(len));
+        let p = [len, c.size[1], c.size[2], c.kernel[1], c.kernel[2], c.stride[1], c.stride[2]];
+        let p = params(p.into_iter().chain([c.padding[1].0, c.padding[2].0, lh, lw, row(l)]));
+        self.launch(self.conv_kernel("conv_fold"), &[raw(&out), cols.mem], p, len.div_ceil(self.0.driver.group()));
+        Some(out)
+    }
+
+    /// Groups of few channels, over one or two axes.
     fn grouped_pass(&self, x: &Buf, weight: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
         let back = pass == Pass::InputGrad;
         let image = c.size[0] == 1 && c.kernel[0] == 1 && c.padding[0] == (0, 0);
@@ -348,8 +395,8 @@ impl Native {
         }
         let piece = [0, 1].map(|d| (side - 1) * stride[d] + dilation[d] * (kernel[d] - 1) + 1);
         let taps = cg * kernel[0] * kernel[1];
-        let many = if c.groups == 1 { cg > 4 } else { cg.min(og) > 32 };
-        if many || cg * piece[0] * piece[1] > GROUPED_IMAGE || taps > GROUPED_TAPS {
+        // Without groups the products are full, and take half the time.
+        if c.groups == 1 || cg.min(og) > 32 || cg * piece[0] * piece[1] > GROUPED_IMAGE || taps > GROUPED_TAPS {
             return None;
         }
         let blocks = (GROUPED_TAPS / taps).min(og.div_ceil(4));

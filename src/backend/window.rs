@@ -85,11 +85,13 @@ pub(crate) fn unpool() -> &'static Kernel {
         name: "window_unpool".into(),
         cpu: Some(Arc::new(|xs: &[&[u32]], p: &[u32], out: &mut [u32]| {
             let (n, plane) = (p[0] as usize, p[1] as usize);
-            out.fill(0);
-            for (line, (at, v)) in xs[0].chunks(n).zip(xs[1].chunks(n)).enumerate() {
-                let out = &mut out[line * plane..][..plane];
-                at.iter().zip(v).for_each(|(&k, &v)| out[(k as i32).clamp(0, plane as i32 - 1) as usize] = v);
-            }
+            super::cpu::for_rows(out, plane, |s, out| {
+                for (i, out) in out.chunks_exact_mut(plane).enumerate() {
+                    let [at, v] = [0, 1].map(|k| &xs[k][(s / plane + i) * n..][..n]);
+                    out.fill(0);
+                    at.iter().zip(v).for_each(|(&k, &v)| out[(k as i32).clamp(0, plane as i32 - 1) as usize] = v);
+                }
+            });
         })),
         c: Some(SOURCE.into()),
         ptx: Some(PTX.into()),

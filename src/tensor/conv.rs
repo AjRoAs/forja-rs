@@ -915,9 +915,12 @@ impl Tensor {
         let (n, c) = (self.shape()[0], self.shape()[1]);
         let plane: usize = size.iter().product();
         let shape = [&[n, c][..], size].concat();
-        let indices = indices.to_device(self.device()).to_dtype(DType::I32);
-        let on_gpu = !self.is_empty() && self.device().0.host(&self.0.buf).is_none();
-        if on_gpu && matches!(self.dtype(), DType::F32 | DType::I32) && !self.0.requires_grad
+        let mut indices = indices.to_device(self.device()).to_dtype(DType::I32);
+        let on_host = self.device().0.host(&self.0.buf).is_some();
+        if on_host && !self.is_empty() {
+            indices = indices.in_range(&[plane], || format!("planes of {size:?}"));
+        }
+        if !self.is_empty() && matches!(self.dtype(), DType::F32 | DType::I32) && !self.0.requires_grad
             && let (Ok(plane), Ok(_)) = (u32::try_from(plane), u32::try_from(n * c * plane))
         {
             let params = [(self.len() / (n * c)) as u32, plane];
@@ -930,11 +933,13 @@ impl Tensor {
         if self.is_empty() {
             return y;
         }
-        let indices = indices.in_range(&[plane], || format!("planes of {size:?}"));
+        if !on_host {
+            indices = indices.in_range(&[plane], || format!("planes of {size:?}"));
+        }
         let lines = [n * c, self.len() / (n * c)];
         // A GPU has too few planes for an item each to write its own: 55 ms instead of 41 for 1024
         // of them on a Radeon 880M.
-        if self.device().0.host(&self.0.buf).is_none() {
+        if !on_host {
             let pos = &indices.reshape(&lines) + &self.plane_starts(plane);
             let (pos, rows) = (Index::from(pos), n * c * plane);
             let words = matches!(self.dtype(), DType::F32 | DType::I32) && y.dtype() == self.dtype();
