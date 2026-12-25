@@ -39,6 +39,14 @@ impl Engine<'_> {
             Engine::Native(e) => e.cholesky(a, n),
         }
     }
+    fn qr(&self, w: &Buf, n: usize) {
+        match self {
+            #[cfg(feature = "gpu")]
+            Engine::Wgpu(g) => g.qr(w, n),
+            #[cfg(feature = "native")]
+            Engine::Native(e) => e.qr(w, n),
+        }
+    }
     fn lu(&self, w: &Buf, n: usize, right: Right) -> Buf {
         match self {
             #[cfg(feature = "gpu")]
@@ -222,4 +230,21 @@ impl Lu {
             }
         }
     }
+}
+
+/// `q` and `r` of one matrix, one after the other in a flat row.
+pub(super) fn qr(x: &Tensor) -> Option<Tensor> {
+    let (gpu, n) = takes(x, MOST_ROWS)?;
+    let first = right_at(n);
+    let w = lay_out(x, None, [n, row_length(n, Right::Identity), first, n])?;
+    gpu.qr(&x.device().settled(w.buffer()), n);
+    let r = w.narrow(1, 0, n);
+    // Squares of very large or very small values leave the range of `f32`: the host scales them.
+    let fine = |d: &f32| (1e-12..1e18).contains(&d.abs());
+    if !r.diagonal().to_vec().iter().all(fine) {
+        return None;
+    }
+    let parts = [w.narrow(1, first, n), r.triu(0)].map(|p| p.reshape(&[n * n]));
+    let shape = [x.batch(), &[2 * n * n]].concat();
+    Some(Tensor::cat(&[&parts[0], &parts[1]], 0).reshape(&shape))
 }

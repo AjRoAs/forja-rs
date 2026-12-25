@@ -828,6 +828,44 @@ fn cholesky_by_blocks() {
     }
 }
 
+/// QR of one large matrix on every device: the signs of LAPACK, part full last blocks and panels, a
+/// column of zeros, values whose squares leave `f32`, and NaN.
+#[test]
+fn large_orthogonal_factors() {
+    let cpu = Device::cpu();
+    for n in [128, 150, 191, 257, 1030, 2049] {
+        let a = random(&[n, n], 700 + n as u64, DType::F32);
+        let zero = {
+            let mut v = a.to_vec();
+            (0..n).for_each(|r| v[r * n + 70] = 0.0);
+            Tensor::from_vec(v, &[n, n], &cpu)
+        };
+        for dev in devices() {
+            for (name, a) in [("random", a.clone()), ("zeros", zero.clone()), ("large", &a * 1e25), ("tiny", &a * 1e-25)] {
+                if n > 1030 && name != "random" {
+                    continue;
+                }
+                let what = |part: &str| format!("{part} of {name} {n} on {}", dev.id());
+                let (q, r) = a.to_device(&dev).qr(true);
+                let (q, r) = (q.to_device(&cpu), r.to_device(&cpu));
+                let top = largest(&a);
+                let tol = 1.2e-7 * 60.0 * (n as f64).sqrt();
+                small(&what("q r"), &(&q.matmul(&r) - &a), tol * top);
+                small(&what("q^T q"), &(&t(&q).matmul(&q) - &Tensor::eye(n, &cpu)), tol);
+                assert_eq!(largest(&r.tril(-1)), 0.0, "{}", what("below r"));
+                if name == "random" {
+                    let signs = |x: &Tensor| -> Vec<bool> { x.diagonal().to_vec().iter().map(|d| *d < 0.0).collect() };
+                    assert_eq!(signs(&r), signs(&a.qr(true).1), "{}", what("signs"));
+                }
+            }
+            let mut v = a.to_vec();
+            v[n + 3] = f32::NAN;
+            let (_, r) = Tensor::from_vec(v, &[n, n], &dev).qr(true);
+            assert!(r.to_vec()[n * n - 1].is_nan());
+        }
+    }
+}
+
 /// Orders from which GPUs without a vendor library leave the products of an LU to the device, with a
 /// partial last panel, pivots that are far away, and matrices without an inverse.
 #[test]

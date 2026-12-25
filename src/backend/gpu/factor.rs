@@ -1,12 +1,15 @@
 //! Launches the kernels of [`crate::backend::factor`] on wgpu.
 
 use super::*;
-use crate::backend::factor::{MEMORY, Right, Step, room, steps, tiled, tiled_room};
+use crate::backend::factor::{
+    MEMORY, Right, Step, qr_room, qr_steps, room, steps, tiled, tiled_room,
+};
 
 /// How the names of these shaders begin: as those of [`order::ORDER`], they need no cleared memory.
 pub(super) const FACTOR: &str = "factor_";
-/// Items of a group with a panel.
+/// Items of a group with a panel of an LU, and of a QR.
 const TALL: usize = 512;
+const WIDE: usize = 256;
 /// Bytes between the parameters of two steps, which is a multiple of what any device asks for.
 const SPACING: usize = 256;
 
@@ -52,6 +55,13 @@ impl Gpu {
         let [inverses, origin, chosen] = room(n).map(|len| -> Buf { Arc::new(self.alloc(len)) });
         self.steps([w, &inverses, &origin, &chosen], &steps(n, right, TALL));
         chosen
+    }
+
+    /// Changes the matrix in `w`, with an identity to the right of it, for `r` and `q`. What is below
+    /// the diagonal of `r` is left over.
+    pub(crate) fn qr(&self, w: &Buf, n: usize) {
+        let [t, tau, none] = qr_room(n).map(|len| -> Buf { Arc::new(self.alloc(len)) });
+        self.steps([w, &t, &tau, &none], &qr_steps(n, WIDE));
     }
 
     fn steps(&self, bufs: [&Buf; 4], steps: &[Step]) {

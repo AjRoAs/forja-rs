@@ -1,7 +1,7 @@
 //! Launches the kernels of [`crate::backend::factor`] with OpenCL.
 
 use super::*;
-use crate::backend::factor::{Right, Step, room, steps, tiled, tiled_room};
+use crate::backend::factor::{Right, Step, qr_room, qr_steps, room, steps, tiled, tiled_room};
 
 impl Native {
     /// Whether [`Native::cholesky`] and [`Native::lu`] work here.
@@ -27,6 +27,16 @@ impl Native {
         let all = steps(n, right, self.0.driver.group());
         self.steps([raw(w), inverses.mem, origin.mem, chosen.mem], &all);
         Arc::new(chosen)
+    }
+
+    /// Changes the matrix in `w`, with an identity to the right of it, for `r` and `q`. What is below
+    /// the diagonal of `r` is left over.
+    pub(crate) fn qr(&self, w: &Buf, n: usize) {
+        let [t, tau, none] = qr_room(n).map(|len| self.alloc(len));
+        self.steps(
+            [raw(w), t.mem, tau.mem, none.mem],
+            &qr_steps(n, self.0.driver.group()),
+        );
     }
 
     fn steps(&self, mems: [u64; 4], steps: &[Step]) {

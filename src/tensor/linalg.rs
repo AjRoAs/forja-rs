@@ -20,6 +20,9 @@ mod blocked {
     pub fn cholesky(_: &Tensor) -> Option<Tensor> {
         None
     }
+    pub fn qr(_: &Tensor) -> Option<Tensor> {
+        None
+    }
     pub fn lu(_: &Tensor, _: Option<&Tensor>, _: bool) -> Option<Lu> {
         None
     }
@@ -848,7 +851,9 @@ impl Tensor {
         let (_, m, n) = x.matrices("qr");
         let width = if reduced { m.min(n) } else { m };
         let from = x.detach();
-        let both = vendor_qr(&x).unwrap_or_else(|| by_type!(x, factor_qr(&x, width)));
+        let both = vendor_qr(&x)
+            .or_else(|| blocked::qr(&x))
+            .unwrap_or_else(|| by_type!(x, factor_qr(&x, width)));
         let both = x.on_cpu(both, move |y, g| {
             assert!(width <= n, "no gradient for the full QR factorization of a tall matrix, {m} x {n}: use the reduced one");
             let q = y.matrix_at(0, m, width);
