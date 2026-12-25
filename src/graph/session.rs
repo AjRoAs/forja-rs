@@ -1,5 +1,7 @@
 //! Running a specialized graph on a device.
 
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+use super::blocked::{self, Blocked};
 use super::control::Slot;
 use super::ops::{Val, upload, working};
 use super::run::eval;
@@ -29,6 +31,9 @@ enum Step {
         inputs: Vec<usize>,
         outputs: Vec<usize>,
     },
+    /// Consecutive nodes that the CPU computes with the channels in blocks.
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    Blocked(Blocked),
 }
 
 /// A graph ready to run on one device, or cut in several parts to run on more. On devices with a
@@ -152,7 +157,8 @@ impl Session {
         &self.measured
     }
 
-    /// The same without the device's graph engine: every node on its own, as on a GPU.
+    /// The same without the device's graph engine nor blocks of channels: every node on its own, as
+    /// on a GPU.
     pub fn node_by_node(graph: &Graph, device: &Device) -> Result<Session> {
         Session::whole(graph, device, false)
     }
@@ -289,7 +295,7 @@ impl Session {
 
 impl Piece {
     /// With `compile`, through the device's graph engine; and where values are in host memory, a
-    /// graph in 8 bits computes on the codes.
+    /// graph in 8 bits computes on the codes and convolutions work with their channels in blocks.
     pub(super) fn new(graph: &Graph, device: &Device, compile: bool) -> Result<Piece> {
         let unknown = |v: &&usize| graph.values[**v].shape.is_none();
         let mut inputs = graph.inputs.iter();
@@ -307,14 +313,22 @@ impl Piece {
         };
         if let Some(e) = engine {
             e.check(&g)?;
-        } else if compile && Tensor::zeros(&[], device).as_slice().is_some() {
+        }
+        let host = engine.is_none() && compile && Tensor::zeros(&[], device).as_slice().is_some();
+        if host {
             g.fuse_integer();
         }
+        let blocked = host && in_blocks();
         let mut steps = Vec::new();
         let mut run: Vec<usize> = Vec::new();
         let float = |v: usize| g.values[v].kind() == Kind::Float;
+        let end = |run: Vec<usize>, steps: &mut Vec<Step>| match engine {
+            _ if run.is_empty() => {}
+            Some(e) => compile_or_split(&g, e, run, steps),
+            None => block_or_not(&g, run, steps),
+        };
         for (i, n) in g.nodes.iter().enumerate() {
-            let ok = engine.is_some_and(|e| {
+            let ok = (blocked && fits_blocks(&g, n)) || engine.is_some_and(|e| {
                 g.has_shapes(n)
                     && n.inputs
                         .iter()
@@ -327,14 +341,10 @@ impl Piece {
                 run.push(i);
                 continue;
             }
-            if !run.is_empty() {
-                compile_or_split(&g, engine.unwrap(), std::mem::take(&mut run), &mut steps);
-            }
+            end(std::mem::take(&mut run), &mut steps);
             steps.push(Step::Node(i));
         }
-        if !run.is_empty() {
-            compile_or_split(&g, engine.unwrap(), run, &mut steps);
-        }
+        end(run, &mut steps);
         // Constants that nodes run by forja read, uploaded once.
         let mut consts = vec![None; g.values.len()];
         for s in &steps {
@@ -368,6 +378,8 @@ impl Piece {
                 Step::Compiled {
                     inputs, outputs, ..
                 } => inputs.iter().chain(outputs).copied().collect(),
+                #[cfg(all(target_arch = "x86_64", feature = "std"))]
+                Step::Blocked(b) => b.inputs.iter().chain(&b.outputs).copied().collect(),
             };
             for v in used {
                 if !std::mem::replace(&mut kept[v], true) {
@@ -498,6 +510,22 @@ impl Piece {
                         vals[v] = Some(Slot::Tensor(Val::new(t)));
                     }
                 }
+                #[cfg(all(target_arch = "x86_64", feature = "std"))]
+                Step::Blocked(b) => {
+                    let host = b.inputs.iter().map(|&v| {
+                        let x = vals[v].as_ref().and_then(Slot::val);
+                        let x = x.and_then(|x| x.t.as_slice());
+                        x.ok_or_else(|| {
+                            let name = &g.values[v].name;
+                            Error::Format(format!("{name} is not a tensor of floats"))
+                        })
+                    });
+                    let outs = b.run(&host.collect::<Result<Vec<_>>>()?);
+                    for (&v, data) in b.outputs.iter().zip(outs) {
+                        let t = Tensor::from_vec(data, g.shape(v), &self.device);
+                        vals[v] = Some(Slot::Tensor(Val::new(t)));
+                    }
+                }
             }
             done.iter().for_each(|&v| vals[v] = None);
         }
@@ -527,6 +555,8 @@ impl Piece {
                         outputs.len()
                     )
                 }
+                #[cfg(all(target_arch = "x86_64", feature = "std"))]
+                Step::Blocked(b) => *out += &format!("{}: {}\n", self.device.name(), b.describe()),
             }
         }
     }
@@ -632,16 +662,43 @@ fn compile_or_split(g: &Graph, e: &dyn Engine, run: Vec<usize>, steps: &mut Vec<
     }
 }
 
-/// Compiles consecutive nodes `run` of `g`.
-fn compile_run(g: &Graph, e: &dyn Engine, run: Vec<usize>) -> Result<Step> {
+/// Whether this CPU computes better with the channels in blocks.
+fn in_blocks() -> bool {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    return crate::backend::cpu_blocked::available();
+    #[cfg(not(all(target_arch = "x86_64", feature = "std")))]
+    false
+}
+
+fn fits_blocks(_g: &Graph, _n: &Node) -> bool {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    return blocked::supports(_g, _n);
+    #[cfg(not(all(target_arch = "x86_64", feature = "std")))]
+    false
+}
+
+/// Consecutive nodes that fit in blocks as one step, if it is worth it, or else one by one.
+fn block_or_not(_g: &Graph, run: Vec<usize>, steps: &mut Vec<Step>) {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    {
+        let (inputs, outputs) = boundary(_g, &run);
+        if let Some(b) = Blocked::new(_g, run.clone(), inputs, outputs) {
+            return steps.push(Step::Blocked(b));
+        }
+    }
+    steps.extend(run.into_iter().map(Step::Node));
+}
+
+/// The values that nodes `run` take from the others, and those that they give them.
+fn boundary(g: &Graph, run: &[usize]) -> (Vec<usize>, Vec<usize>) {
     let mut made = vec![false; g.values.len()];
-    for &i in &run {
+    for &i in run {
         for &o in &g.nodes[i].outputs {
             made[o] = true;
         }
     }
     let mut inputs = Vec::new();
-    for &i in &run {
+    for &i in run {
         for &v in g.nodes[i].inputs.iter().flatten() {
             if !made[v] && g.constant(v).is_none() && !inputs.contains(&v) {
                 inputs.push(v);
@@ -665,6 +722,12 @@ fn compile_run(g: &Graph, e: &dyn Engine, run: Vec<usize>) -> Result<Step> {
             outputs.push(o);
         }
     }
+    (inputs, outputs)
+}
+
+/// Compiles consecutive nodes `run` of `g`.
+fn compile_run(g: &Graph, e: &dyn Engine, run: Vec<usize>) -> Result<Step> {
+    let (inputs, outputs) = boundary(g, &run);
     let program = e.compile(g, &run, &inputs, &outputs)?;
     Ok(Step::Compiled {
         program: Mutex::new(program),

@@ -24,6 +24,8 @@ pub(crate) use random::is_random;
 pub(crate) use shape::cut;
 #[cfg(feature = "npu")]
 pub(crate) use window::slice_ranges;
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+pub(crate) use window::pool_windows;
 pub(crate) use window::{per_axis, window_pads};
 
 use super::onnx::dtype_of;

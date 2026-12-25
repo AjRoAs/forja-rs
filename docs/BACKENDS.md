@@ -142,11 +142,22 @@ let y = s.run(&[x])?;
 | mobilenetv2-12 | 105 (100) | 1 programa | 1 programa | 1,3e-5 |
 
 - **Operaciones que se compilan:** `Conv` (también por grupos y en profundidad), `Gemm`, `MatMul`, `MaxPool`, `AveragePool`, `GlobalAveragePool`, `ReduceMean`, `Relu`, `Clip`, `Sigmoid`, `Tanh`, `HardSwish`, `Gelu`, `Exp`, `Log`, `Sqrt`, `Abs`, `Neg`, las aritméticas con broadcasting, `Max`, `Min`, `Concat`, `Reshape` y parientes, `Transpose`, `Softmax` en el último eje y `LayerNormalization`. OpenVINO además `Erf` y convoluciones y pooling 1D y 3D, sin probar.
-- **En CPU y GPU** el grafo va nodo a nodo con las operaciones de forja-rs. Los 4 modelos coinciden con la referencia (error ≤ 3e-5) en `cpu`, `gpu:0` (Vulkan), `cuda:0` y en el resto de dispositivos de `tests/graph.rs`.
+- **En CPU y GPU** el grafo va nodo a nodo con las operaciones de forja-rs, salvo las redes de convoluciones en CPU ([bloques de canales](#convoluciones-en-bloques-de-canales-en-cpu)). Los 4 modelos coinciden con la referencia (error ≤ 3e-5) en `cpu`, `gpu:0` (Vulkan), `cuda:0` y en el resto de dispositivos de `tests/graph.rs`.
 - **QNN trabaja en NHWC.** Cada imagen se guarda en la disposición en que se produce y se traspone solo donde un consumidor necesita la otra.
 - **El emulador de QNN** rellena con ceros los bordes de `MaxPool`: forja-rs añade el relleno aparte con el menor `f32`. Tampoco tiene `Gelu` ni `Erf` en coma flotante: forja-rs los compone (`erf` con el polinomio 7.1.26 de Abramowitz y Stegun, error < 1,5e-7). Y rechaza al finalizar algunos grafos que admite por partes (un producto de dos activaciones que salen de `Exp` o `Sqrt`); entonces forja-rs parte el tramo en mitades hasta que compilan. `FORJA_GRAPH_LOG=1` muestra los rechazos.
 - **OpenVINO en CPU** calcula en `bf16` si el procesador lo tiene (Zen 5 sí): error de 0,2 en resnet18. forja-rs le pide `f32`. En NPU y GPU usa su precisión por defecto.
 - **Sin probar en hardware:** QNN solo en el emulador x86 (calcula en `f32`; el chip, en `fp16`) y OpenVINO solo con su plugin de CPU. La NPU de AMD sigue haciendo solo productos: para grafos enteros hacen falta programas del AI Engine para cada operación.
+
+### Convoluciones en bloques de canales, en CPU
+
+Con AVX-512, `Session` calcula los tramos de convoluciones con la imagen en bloques de 16 canales, como onnxruntime (NCHWc): cada píxel de un bloque es un registro y una línea de caché. El paso está en `src/graph/blocked.rs` y los núcleos en `src/backend/cpu_blocked.rs`.
+
+- **Qué entra:** nodos seguidos de `Conv` (normal o por canales, con pesos constantes y dos ejes), `Relu`, `Clip`, `LeakyRelu`, `Add` y `Mul` de imágenes iguales, `MaxPool`, `AveragePool`, `GlobalAveragePool` y `Concat` de canales. resnet18, squeezenet y mobilenetv2 van en un solo tramo, menos la capa final. `Session::describe()` los enumera.
+- **Qué se gana:** los pesos se ordenan una vez, al crear la sesión. La imagen solo cambia de disposición al entrar y al salir. El sesgo, la suma de un atajo y la activación se hacen con los resultados aún en registros. La memoria intermedia es del paso, alineada a 64 bytes, y se guarda de una ejecución a otra: una por cada hilo que use la sesión a la vez.
+- **Cuándo no:** si el tramo hace menos de 24 productos por cada valor que entra o sale, contando bloques enteros. Ahí cambiar la disposición cuesta más de lo que ahorra: una convolución suelta de 8 canales de 1x1 iba 8 veces más lenta.
+- **Sin AVX-512** (AVX2, ARM, wasm), con `Session::node_by_node` y fuera de los grafos, todo sigue como antes. `Tensor` no conoce esta disposición.
+- **Valores:** los mismos hasta 1e-6 del mayor en los modelos de [la comparativa](COMPARATIVA.md#modelos-onnx-enteros-contra-onnxruntime). `tests/blocked.rs` lo compara con el camino nodo a nodo, con tamaños impares, NaN e infinitos.
+- **Al tocar los núcleos,** mirar `objdump`: un bucle con iteradores en lugar de índices mandó los registros a la pila y costó un 9 % en mobilenetv2 sin que fallara nada.
 
 ### Modelos escritos en forja-rs, como grafo
 

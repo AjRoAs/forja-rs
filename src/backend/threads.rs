@@ -20,6 +20,16 @@ pub(crate) fn run(tasks: usize, f: impl Fn(usize) + Sync) {
     run_with(tasks, || (), |_, i| f(i));
 }
 
+/// Threads that [`run`] takes from here.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+pub(crate) fn count() -> usize {
+    let rayon = crate::rayon::current_num_threads();
+    if rayon == 1 || crate::rayon::current_thread_index().is_some() {
+        return rayon;
+    }
+    pool::threads()
+}
+
 /// [`run`] for loops of 5 to 50 us, which gain nothing from Rayon: the calling thread does all of it
 /// inside a Rayon pool, or while another one runs a loop here.
 pub(super) fn few(tasks: usize, f: impl Fn(usize) + Sync) {
@@ -216,6 +226,11 @@ mod pool {
             }
             pool
         })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn threads() -> usize {
+        pool().parts.len()
     }
 
     impl Pool {

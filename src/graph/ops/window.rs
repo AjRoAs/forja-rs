@@ -212,6 +212,27 @@ fn pool_options(c: &Call, t: &Tensor) -> Result<PoolOptions> {
     Ok(o)
 }
 
+/// The padding of a pooling, `auto_pad` and `ceil_mode` included. `None` if its attributes are not
+/// those of `size`.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+pub(crate) fn pool_windows(n: &Node, size: &[usize], kernel: &[usize]) -> Option<Vec<(usize, usize)>> {
+    let r = size.len();
+    let (stride, dilation) = (per_axis(n, "strides", r), per_axis(n, "dilations", r));
+    if [kernel.len(), stride.len(), dilation.len()] != [r; 3] || stride.contains(&0) {
+        return None;
+    }
+    let mut o = PoolOptions {
+        padding: window_pads(n, size, kernel, &stride, &dilation),
+        kernel: kernel.to_vec(),
+        stride,
+        dilation,
+        ceil_mode: n.int("ceil_mode", 0) == 1,
+        count_include_pad: false,
+    };
+    whole_windows(&mut o, size);
+    Some(o.padding)
+}
+
 /// Turns `ceil_mode` into padding at the end. When padding counts, ONNX divides by the whole
 /// window even if it goes past it, unlike PyTorch, which forja follows.
 fn whole_windows(o: &mut PoolOptions, size: &[usize]) {

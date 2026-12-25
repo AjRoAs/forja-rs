@@ -281,7 +281,7 @@ impl Graph {
     }
 
     /// The limits that a `Relu` or a `Clip` with constant ones sets.
-    fn bounds(&self, n: &Node) -> Option<(f32, f32)> {
+    pub(super) fn bounds(&self, n: &Node) -> Option<(f32, f32)> {
         let limit = |i: usize, name: &str, none: f32| match n.input(i) {
             Some(v) => Some(self.scalar(Some(v))?.floats()[0]),
             None => Some(n.float(name, none)),

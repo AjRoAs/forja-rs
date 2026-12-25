@@ -481,7 +481,26 @@ Entre el 10 y el 17 % de los navegadores no tiene WebGPU, y la mayoría sí tien
 
 ### Modelos ONNX enteros, contra onnxruntime
 
-Mediana de 20 ejecuciones con una imagen, en milisegundos; mejor de dos rondas alternadas, con la máquina cargada (carga media de 22 a 40), así que son aproximados. `forja → OpenVINO` es `forja::graph` compilando el modelo entero con el plugin de CPU de OpenVINO 2026 en `f32`.
+**Redes de convoluciones en CPU, con los canales en bloques** ([cómo](BACKENDS.md#convoluciones-en-bloques-de-canales-en-cpu)). Mejor tiempo por imagen en milisegundos, con el turno de `bench_quiet.py --final --all`: de 4 a 10 rondas alternadas de forja-rs, una copia suya de control (que da lo mismo, ±0,04 en la razón), la versión anterior y onnxruntime 1.32. Procesador Zen 5 de 4 + 6 núcleos, 25-12-2026:
+
+| Modelo | Hilos | Antes | Ahora | onnxruntime | Veces |
+|---|---|---|---|---|---|
+| resnet18-v1-7 | 1 | 36,9 | 25,9 | 25,9 | 1,00 |
+| resnet18-v1-7 | 10 | 11,7 | **4,1** | 4,2 | 0,98 |
+| mobilenetv2-12 | 1 | 10,7 | **5,0** | 5,4 | 0,93 |
+| mobilenetv2-12 | 10 | 8,6 | **1,3** | 1,4 | 0,92 |
+| squeezenet1.1 | 1 | 7,5 | 5,1 | 5,1 | 1,01 |
+| squeezenet1.1 | 10 | 5,6 | **1,1** | 1,15 | 0,95 |
+| emotion-ferplus-8 | 1 | 15,6 | **11,9** | 12,2 | 0,98 |
+| emotion-ferplus-8 | 10 | 5,1 | 2,4 | 2,3 | 1,02 |
+| super-resolution-10 | 1 | 56,9 | **46,0** | 57,4 | 0,80 |
+| super-resolution-10 | 10 | 12,0 | **7,3** | 10,6 | 0,68 |
+| shufflenet-v2-12 | 1 | 4,6 | 3,6 | **3,0** | 1,18 |
+| shufflenet-v2-12 | 10 | 5,5 | 3,0 | **1,35** | 2,2 |
+
+shufflenet mezcla los canales con `Reshape` y `Transpose` entre convoluciones, y cada mezcla corta el tramo en bloques: la imagen entra y sale 15 veces.
+
+**Las tablas que siguen son anteriores a los bloques.** Mediana de 20 ejecuciones con una imagen, en milisegundos; mejor de dos rondas alternadas, con la máquina cargada (carga media de 22 a 40), así que son aproximados. `forja → OpenVINO` es `forja::graph` compilando el modelo entero con el plugin de CPU de OpenVINO 2026 en `f32`.
 
 | Modelo | forja-rs CPU | forja-rs → OpenVINO | onnxruntime CPU | OpenVINO directo |
 |---|---|---|---|---|
@@ -491,7 +510,7 @@ Mediana de 20 ejecuciones con una imagen, en milisegundos; mejor de dos rondas a
 | mobilenetv2-12 | 43 | 2,0 | 3,9 | **1,9** |
 
 - **Pasar el grafo entero a OpenVINO no cuesta casi nada:** forja-rs queda a menos de un 40 % de OpenVINO directo, y por delante de onnxruntime.
-- **El intérprete de forja-rs en CPU pierde** de 2 a 11 veces frente a onnxruntime. Va nodo a nodo y no fusiona activaciones con la convolución.
+- **El intérprete de forja-rs en CPU perdía** de 2 a 11 veces frente a onnxruntime, porque iba nodo a nodo. Con los bloques ya no (tabla de arriba).
 
 Otros modelos del model zoo, en tiempo de CPU del proceso con un hilo (en milisegundos), que la carga de la máquina altera menos que el tiempo real: entre 45 y 85 durante la medida. Dos rondas; con diferencias de hasta un 50 % entre ellas, son aproximados.
 
@@ -520,8 +539,8 @@ Los modelos en 8 bits tienen [su propia tabla](#modelos-en-8-bits).
 | mobilenetv2 del model zoo, `QLinearConv` | 9,2 | **4,5** | 2,6 |
 | mobilenetv2, cuantizado por onnxruntime | 11,1 | **3,2** | 2,8 |
 | resnet18, cuantizado por onnxruntime | 22,8 | **13,2** | 1,8 |
-| mobilenetv2 en `f32` | 18,5 | **8,7** | 2,7 |
-| resnet18 en `f32` | 88,1 | **46,3** | 2,2 |
+| mobilenetv2 en `f32`, antes de [los bloques](#modelos-onnx-enteros-contra-onnxruntime) | 18,5 | **8,7** | 2,7 |
+| resnet18 en `f32`, antes de los bloques | 88,1 | **46,3** | 2,2 |
 
 **Precisión.** Acierto en 500 fotos de la validación de Imagenette (10 clases de ImageNet, elegidas entre las 1000), con 100 de entrenamiento para calibrar:
 

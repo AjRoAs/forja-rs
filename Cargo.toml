@@ -177,6 +177,10 @@ name = "fusion"
 required-features = ["std"]
 
 [[test]]
+name = "blocked"
+required-features = ["std"]
+
+[[test]]
 name = "graph"
 required-features = ["std"]
 
