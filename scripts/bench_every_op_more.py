@@ -189,6 +189,7 @@ def indices(dev, family, rows, r, ids):
     x, y = r(*BIG), r(*BIG)
     few, half, mask = ids(512, 1024, 512), y[:, :512].clone(), x > 0
     at = ids(1 << 24, 1024, *BIG)
+    any_row = torch.randint(0, 1024, BIG, device=dev)
     i, j = ids(1 << 20, 16, 1 << 20), ids(1 << 20, 1024, 1 << 20)
     classes, part = ids(1 << 16, 256, 1 << 16), y[:, :512, :512].clone()
     grid = torch.arange(4096, device=dev, dtype=torch.int32)
@@ -213,6 +214,11 @@ def indices(dev, family, rows, r, ids):
         "index copy middle axis": lambda: x.index_copy(1, few, half),
         "index add middle axis": lambda: x.index_add(1, few, half),
         "index scatter replace": lambda: x.scatter(1, at, y),
+        # In the rows above all the values of a column go to one row, which caches like.
+        "index gather random": lambda: x.gather(1, any_row),
+        "index scatter_add random": lambda: x.scatter_add(1, any_row, y),
+        "index scatter amax random": lambda: x.scatter_reduce(1, any_row, y, "amax"),
+        "index scatter replace random": lambda: x.scatter(1, any_row, y),
         "index mask_select": lambda: x.masked_select(mask),
         "index mask_scatter": lambda: x.masked_scatter(mask, y),
         "index gather_nd": lambda: x[i, j],

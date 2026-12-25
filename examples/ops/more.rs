@@ -237,6 +237,19 @@ fn indices(b: &Bench, d: &Device) {
         b.run("index scatter replace", || {
             x.scatter_along_axis(1, &at, &y, false)
         });
+        // In the rows above all the values of a column go to one row, which caches like.
+        let any = (0..1 << 24).map(|_| rng.below(1024) as i32).collect();
+        let any = Tensor::from_i32(any, &BIG, d);
+        b.run("index gather random", || x.take_along_axis(1, &any));
+        b.run("index scatter_add random", || {
+            x.scatter_along_axis(1, &any, &y, true)
+        });
+        b.run("index scatter amax random", || {
+            x.scatter_reduce(1, &any, &y, ScatterReduce::Max, true)
+        });
+        b.run("index scatter replace random", || {
+            x.scatter_along_axis(1, &any, &y, false)
+        });
         b.run("index mask_select", || x.mask_select(&mask));
         // PyTorch takes a source with values to spare.
         let values = y.mask_select(&mask);

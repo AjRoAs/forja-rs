@@ -306,11 +306,11 @@ fn tile() -> &'static Kernel {
 /// Runs [`tile`] with the params of [`scatter`], if the columns fit in the shared memory of a GPU.
 pub(crate) fn by_tiles(device: &dyn Backend, inputs: &[&Buf], params: [u32; 5], out: usize) -> Option<Buf> {
     let [n, _, _, _, columns] = params;
-    // Fewer rows would leave fewer launched groups than tiles. NVIDIA's cards are faster with an item
-    // for each column: 1.04 ms against 1.78 for 16 M values on an RTX 5060 Ti. On a Radeon 880M it is
-    // 39 against 13.
+    // Fewer rows would leave fewer launched groups than tiles. An item for each column is faster only
+    // if its values land on few rows: 16 M values take an RTX 5060 Ti 0.8 ms if those of a column go to
+    // one row, and 8.5 at random positions, against 1.4 here.
     let fits = (16..=TILE as u32).contains(&n);
-    if !fits || device.host(inputs[0]).is_some() || device.name().contains("NVIDIA") {
+    if !fits || device.host(inputs[0]).is_some() {
         return None;
     }
     let mut width = 16;
