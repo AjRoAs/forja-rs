@@ -281,6 +281,34 @@ fn random_chain(seed: u64, d: &Device) -> Vec<Tensor> {
     kept
 }
 
+/// Views that read across rows go in the kernel of what uses them: a copy first is a second pass over
+/// the memory.
+#[test]
+fn views_across_rows_need_no_copy() {
+    let (_one, devices) = devices();
+    for d in devices {
+        let x = Tensor::randn(&[3, 70, 90, 4], &mut Rng::new(8), &d);
+        type View = (&'static str, fn(&Tensor) -> Tensor);
+        let views: [View; 5] = [
+            ("transpose", |x| x.transpose(1, 2)),
+            ("permute", |x| x.permute(&[0, 3, 1, 2])),
+            ("pixel shuffle", |x| x.reshape(&[3, 40, 90, 7]).pixel_shuffle(2)),
+            ("every other", |x| x.slice(&forja::s![.., 1..;2, 0..;2, 3])),
+            ("diagonal", |x| x.diagonal()),
+        ];
+        for (name, view) in views {
+            let ran = check(&d, name, |d| vec![view(&x.to_device(d)) * 2.0]);
+            assert_eq!(ran, Counts { kernels: 1, fused: 2, single: 0 }, "{name} on {d:?}");
+            // The same view twice, and with another operand.
+            let ran = check(&d, name, |d| {
+                let v = view(&x.to_device(d));
+                vec![&v.tanh() + &(&v * &v)]
+            });
+            assert_eq!(ran.kernels, 1, "{name} on {d:?}: {ran:?}");
+        }
+    }
+}
+
 #[test]
 fn reductions_take_the_chain_before_them() {
     let (_one, devices) = devices();

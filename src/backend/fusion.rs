@@ -739,9 +739,7 @@ impl Backend for Fuser {
     }
     fn gather(&self, a: &Buf, view: &View) -> Buf {
         let (sizes, [strides]) = collapse(&view.sizes, [&view.strides]);
-        // Reading across rows is faster in the kernels made for it.
-        let across = strides.last().is_some_and(|&s| s > 1);
-        if !self.on() || view.is_empty() || across {
+        if !self.on() || view.is_empty() {
             return self.inner.gather(&self.force(a), view);
         }
         let arg = Arg { buf: a.clone(), view: Some(View { offset: view.offset, sizes, strides }) };
