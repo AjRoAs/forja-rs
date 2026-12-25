@@ -9,6 +9,8 @@ use crate::rayon::prelude::*;
 use crate::{Error, Result};
 use std::borrow::Cow;
 
+#[path = "blocked.rs"]
+mod blocked;
 #[path = "dense.rs"]
 mod dense;
 #[path = "small.rs"]
@@ -392,6 +394,9 @@ fn batch_cholesky(x: &Tensor) -> Option<Tensor> {
                 return good.then_some(l);
             }
         }
+    }
+    if count == 1 {
+        return blocked::cholesky(x);
     }
     // Native launch rounds the output up to groups of at most 256 items.
     if x.dtype() != DType::F32 || !(16..=64).contains(&n) || !(2..=65535).contains(&count) {

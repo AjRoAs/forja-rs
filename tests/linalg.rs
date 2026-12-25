@@ -752,6 +752,36 @@ fn empty_and_other_types() {
     }
 }
 
+/// Orders from which GPUs without a vendor library do Cholesky by blocks, on both kinds of card, with
+/// a partial last block, and what must go back to the host: a bad pivot in the last block, and NaN.
+#[test]
+fn cholesky_by_blocks() {
+    let cpu = Device::cpu();
+    for n in [1024, 1061, 2049] {
+        let a = random(&[n, 64], 300 + n as u64, DType::F32);
+        // Not a multiple of the identity plus little: columns of every block depend on all before.
+        let spd = &a.matmul(&t(&a)) + &(&Tensor::eye(n, &cpu) * 8.0);
+        let want = spd.cholesky(false).unwrap();
+        for dev in devices() {
+            let what = format!("cholesky {n} on {}", dev.id());
+            // Nobody may read the triangle above the diagonal.
+            let above = Tensor::full(f32::NAN, &[n, n], &cpu).triu(1);
+            let input = &spd.tril(0) + &above.keep(&Tensor::triu_mask(n, n, 1, &cpu));
+            let l = input.to_device(&dev).cholesky(false).unwrap();
+            assert_eq!(largest(&l.triu(1)), 0.0, "{what}");
+            let l = l.to_device(&cpu);
+            small(&what, &(&l - &want), 2e-5 * largest(&want));
+            small(&what, &(&l.matmul(&t(&l)) - &spd), 4e-6 * largest(&spd));
+            for bad in [-1.0, f32::NAN] {
+                let mut v = spd.to_vec();
+                v[n * n - 1] = bad;
+                let e = Tensor::from_vec(v, &[n, n], &dev).cholesky(false);
+                assert!(e.is_err(), "{what} with {bad}");
+            }
+        }
+    }
+}
+
 /// One large matrix on every device: sizes that leave a partial last panel, a pivot that must come from a later block, NaN and singular matrices.
 #[test]
 fn large_factorizations_match_the_cpu() {
