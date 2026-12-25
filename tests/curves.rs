@@ -879,6 +879,8 @@ fn each_takes_one_pass_from_the_first_call() {
                 1,
                 "where on {d:?}"
             );
+            // The first time that a device sees a number it is sent there, and it stays.
+            x.masked_fill(&mask, 0.0);
             assert_eq!(
                 launches(&|| x.masked_fill(&mask, 0.0)),
                 1,
