@@ -25,6 +25,8 @@ use std::ops::{Add, Mul, Sub};
 use std::prelude::v1::*;
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub(crate) mod wgsl;
+
 const PRIMES: [usize; 6] = [2, 3, 5, 7, 11, 13];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1019,8 +1021,8 @@ impl Writer {
     /// `a * (c + i s)`, with names or numbers.
     fn mul(&mut self, a: &Name, c: &str, s: &str) -> Name {
         (
-            self.let_(format!("{} * {c} - {} * {s}", a.0, a.1)),
-            self.let_(format!("{} * {s} + {} * {c}", a.0, a.1)),
+            self.let_(products([&a.0, c], '-', [&a.1, s])),
+            self.let_(products([&a.0, s], '+', [&a.1, c])),
         )
     }
     fn dft(&mut self, x: &[Name]) -> Vec<Name> {
@@ -1077,6 +1079,22 @@ impl Writer {
     }
 }
 
+/// The sum of two products, or their difference, as C and then as WGSL: C compilers join a product and a sum in
+/// one rounding by themselves, and in WGSL it has to be asked for.
+fn products([a, b]: [&str; 2], sign: char, [c, d]: [&str; 2]) -> String {
+    let minus = if sign == '-' { "-" } else { "" };
+    format!("@[{a} * {b} {sign} {c} * {d}@|fma({a}, {b}, {minus}({c} * {d}))@]")
+}
+/// `body` with the `part` of each [`products`], 0 for C and 1 for WGSL.
+fn only(body: &str, part: usize) -> String {
+    let mut pieces = body.split("@[");
+    let first = pieces.next().unwrap_or_default().to_string();
+    pieces.fold(first, |all, piece| {
+        let (both, rest) = piece.split_once("@]").expect("the end of a sum of products");
+        all + both.split("@|").nth(part).expect("both ways to write it") + rest
+    })
+}
+
 /// A literal with a mark that becomes the suffix of C.
 fn number(v: f64) -> String {
     format!("({:.9e}@f)", v as f32)
@@ -1088,8 +1106,9 @@ fn take_root(e: &str, c: &str, s: &str) -> String {
         "@U {c}e = {e};\n\
          @U {c}l = 2u * ({c}e & ((1u << @P6) - 1u));\n\
          @U {c}h = 2u * ((1u << @P6) + ({c}e >> @P6));\n\
-         @F {c} = b[{c}l] * b[{c}h] - b[{c}l + 1u] * b[{c}h + 1u];\n\
-         @F {s} = b[{c}l] * b[{c}h + 1u] + b[{c}l + 1u] * b[{c}h];\n"
+         @F {c} = {};\n@F {s} = {};\n",
+        products([&format!("b[{c}l]"), &format!("b[{c}h]")], '-', [&format!("b[{c}l + 1u]"), &format!("b[{c}h + 1u]")]),
+        products([&format!("b[{c}l]"), &format!("b[{c}h + 1u]")], '+', [&format!("b[{c}l + 1u]"), &format!("b[{c}h]")]),
     )
 }
 
@@ -1422,7 +1441,7 @@ fn chirp_c() -> String {
 }
 
 fn in_c(body: &str) -> String {
-    let mut s = body
+    let mut s = only(body, 0)
         .replace("@U", "idx")
         .replace("@F", "float")
         .replace("@f", "f");
@@ -1433,7 +1452,7 @@ fn in_c(body: &str) -> String {
     s.replace("@Z(k == 0u, ", "(k == 0u ? 0.0f : ")
 }
 fn in_wgsl(body: &str) -> String {
-    let mut s = body
+    let mut s = only(body, 1)
         .replace("@U", "let")
         .replace("@F", "let")
         .replace("@f", "");
@@ -1691,6 +1710,7 @@ pub(crate) fn chirp(
         pack(&radices),
     ];
     b.custom(kernel("fft_chirp"), &[x, &table, &tables], &p, 2 * count * n)
+        .or_else(|| wgsl::chirp(b, [x, &table, &tables], shift, [n, h, count], f32::from_bits(p[4])))
 }
 
 /// How [`on_gpu_with`] transforms.
@@ -1747,6 +1767,7 @@ fn on_gpu_with(b: &dyn Backend, x: &Buf, t: &Transform, path: Path) -> Option<Bu
         ];
         let fixed = if FIXED.contains(&h) { kernel(&format!("fft_local_{h}")) } else { kernel("fft_local") };
         let y = b.custom(fixed, &[&x, &table], &p, words);
+        let y = y.or_else(|| wgsl::local(b, &x, &table, shift, t));
         if y.is_some() || path == Path::Local {
             return y;
         }
@@ -1781,14 +1802,14 @@ fn on_gpu_with(b: &dyn Backend, x: &Buf, t: &Transform, path: Path) -> Option<Bu
 mod local_tests {
     use super::*;
 
-    /// CUDA, HIP and OpenCL devices to test: those named in `FORJA_TEST_DEVICES`, or all found.
-    fn native_devices() -> Vec<crate::Device> {
+    /// GPUs to test: those named in `FORJA_TEST_DEVICES`, or all found.
+    fn gpus() -> Vec<crate::Device> {
         let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
             Ok(only) => only.split(',').map(String::from).collect(),
             Err(_) => crate::Device::list().into_iter().map(|d| d.id).collect(),
         };
         let native = |id: &String| {
-            ["cuda:", "hip:", "opencl:"]
+            ["cuda:", "hip:", "opencl:", "gpu:"]
                 .iter()
                 .any(|p| id.starts_with(p))
         };
@@ -1812,7 +1833,7 @@ mod local_tests {
         let sizes = [
             1, 2, 3, 4, 5, 7, 11, 13, 16, 60, 200, 256, 500, 512, 686, 1000, 1014, 1024, 1458, 2048, 4096,
         ];
-        for dev in native_devices() {
+        for dev in gpus() {
             let b = dev.backend();
             for h in sizes {
                 for count in [1, 5, 33] {

@@ -896,7 +896,8 @@ impl Gpu {
     }
 
     fn pipeline(&self, key: &str, source: String) -> wgpu::ComputePipeline {
-        let own = key.starts_with(product::PRODUCT) || key.starts_with(implicit::IMPLICIT);
+        let fourier = key.strip_prefix("shader_").is_some_and(|k| k.starts_with(super::fft::wgsl::LOCAL));
+        let own = key.starts_with(product::PRODUCT) || key.starts_with(implicit::IMPLICIT) || fourier;
         let factor = key.starts_with(factor::FACTOR);
         let zeroed = !factor && !key.starts_with(order::ORDER) && !own;
         let kept = self.compiled.as_ref().map(|[card, driver, version]| {
@@ -909,7 +910,7 @@ impl Gpu {
         };
         let module = if own || factor {
             let checks = wgpu::ShaderRuntimeChecks::unchecked();
-            // SAFETY: see `PRODUCT` and `FACTOR`.
+            // SAFETY: see `PRODUCT`, `FACTOR` and `LOCAL`.
             unsafe { self.device.create_shader_module_trusted(desc, checks) }
         } else {
             self.device.create_shader_module(desc)
