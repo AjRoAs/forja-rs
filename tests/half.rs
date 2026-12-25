@@ -133,6 +133,8 @@ fn tf32_keeps_three_digits_and_is_off_at_first() {
             ([2, 257, 400, 130], [false, true]),
             ([1, 300, 260, 290], [true, false]),
             ([1, 263, 511, 301], [true, true]),
+            // Vulkan on NVIDIA only takes its matrix units from about this size.
+            ([1, 701, 523, 643], [false, true]),
         ] {
             let sides = |r, c, flip| if flip { [batch, c, r] } else { [batch, r, c] };
             let a = Tensor::randn(&sides(m, k, flips[0]), &mut rng, &dev);
@@ -482,7 +484,8 @@ fn the_fast_way_is_taken_without_asking() {
             let slow: Vec<&str> = report.lines().filter(|l| own.iter().any(|o| l.contains(o))).collect();
             assert!(slow.is_empty(), "{ty:?} on {}: {slow:?} in\n{report}", dev.name());
         }
-        let a = Tensor::randn(&[300, 260], &mut rng, &dev);
+        // Large enough for TF32 to be the fastest everywhere.
+        let a = Tensor::randn(&[1100, 400], &mut rng, &dev);
         let wide = a.matmul_t(&a).to_vec();
         if dev.set_tf32(true) {
             assert_ne!(a.matmul_t(&a).to_vec(), wide, "{}", dev.name());
