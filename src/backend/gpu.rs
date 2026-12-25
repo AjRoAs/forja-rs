@@ -35,6 +35,7 @@ mod units;
 mod vector;
 mod winograd;
 mod few;
+mod implicit;
 mod packed;
 mod order;
 mod factor;
@@ -864,7 +865,7 @@ impl Gpu {
             label: Some(key),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
         };
-        let own = key.starts_with(product::PRODUCT);
+        let own = key.starts_with(product::PRODUCT) || key.starts_with(implicit::IMPLICIT);
         let module = if own {
             // SAFETY: see `PRODUCT`.
             unsafe { self.device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }

@@ -15,7 +15,7 @@
 use super::*;
 
 /// Side of a tile.
-const T: usize = 16;
+pub(super) const T: usize = 16;
 /// Workgroups a product should have at least; fewer leave much of a large GPU idle.
 const MIN_GROUPS: usize = 64;
 /// Shortest part of the inner axis when a product cuts it.
@@ -73,20 +73,20 @@ pub(super) fn pays(d: &MatMul) -> bool {
 
 /// How an operand is stored: `outer` rows (or columns) of `k` values, one matrix after another.
 #[derive(Clone, Copy)]
-struct Stored {
-    ty: DType,
-    batch: usize,
-    outer: usize,
-    k: usize,
+pub(super) struct Stored {
+    pub(super) ty: DType,
+    pub(super) batch: usize,
+    pub(super) outer: usize,
+    pub(super) k: usize,
     /// The values of an outer index are contiguous, instead of those of an inner one.
-    along_k: bool,
+    pub(super) along_k: bool,
 }
 
 /// An operand in tiles, each with its contiguous axis across.
-struct Tiled {
-    buf: Buf,
+pub(super) struct Tiled {
+    pub(super) buf: Buf,
     /// The powers of two that its outer indices were divided by.
-    scale: Option<Buf>,
+    pub(super) scale: Option<Buf>,
     along_k: bool,
 }
 
@@ -101,7 +101,7 @@ struct Place<'a> {
 }
 
 /// The WGSL type that an input of `ty` is bound as, and the function that reads element `i` of `a`.
-fn reader(ty: DType) -> (&'static str, &'static str) {
+pub(super) fn reader(ty: DType) -> (&'static str, &'static str) {
     match ty {
         DType::F32 => ("f32", "fn read_at(i: u32) -> f32 { return a[i]; }\n"),
         DType::F16 => ("f16", "fn read_at(i: u32) -> f16 { return a[i]; }\n"),
@@ -120,10 +120,24 @@ fn spread(count: usize) -> Option<[u32; 3]> {
     (y <= MAX_GROUPS).then_some([x as u32, y as u32, 1])
 }
 
+/// Position `q` of the image under tap `l` of window `w`, or one past its end.
+pub(super) const AT: &str = "
+fn axis(at: u32, d: u32) -> u32 { return p[8u + 3u * at + d]; }
+fn under(w: u32, tap: u32) -> u32 {
+    let line = w / axis(2u, 2u);
+    // Before the image these wrap around, to numbers past its end.
+    let z = line / axis(2u, 1u) * axis(3u, 0u) + tap / (axis(1u, 1u) * axis(1u, 2u)) * axis(4u, 0u) - axis(5u, 0u);
+    let y = line % axis(2u, 1u) * axis(3u, 1u) + tap / axis(1u, 2u) % axis(1u, 1u) * axis(4u, 1u) - axis(5u, 1u);
+    let x = w % axis(2u, 2u) * axis(3u, 2u) + tap % axis(1u, 2u) * axis(4u, 2u) - axis(5u, 2u);
+    if (z >= axis(0u, 0u) || y >= axis(0u, 1u) || x >= axis(0u, 2u)) { return p[7]; }
+    return (z * axis(0u, 1u) + y) * axis(0u, 2u) + x;
+}
+";
+
 impl Gpu {
     /// For every outer index, the power of two that divides its largest finite value to between 1
     /// and 2, or the smallest one without any.
-    fn scales(&self, a: &Buf, s: &Stored) -> Option<Buf> {
+    pub(super) fn scales(&self, a: &Buf, s: &Stored) -> Option<Buf> {
         let (binding, read) = reader(s.ty);
         // Along k a group takes a row. Across, an invocation takes a part of a column: a whole long
         // one would leave the rest of the GPU idle.
@@ -186,7 +200,7 @@ fn scale(m: u32) -> f32 {{ return bitcast<f32>(max(m & 0x7f800000u, 0x800000u));
     /// the inner axis of the outer index `x` of matrix `z` as `f16`, from `inputs`, with the
     /// parameters from `p[6]` on.
     #[allow(clippy::too_many_arguments)]
-    fn copy_tiles(
+    pub(super) fn copy_tiles(
         &self,
         key: &str,
         [batch, outer, k]: [usize; 3],
@@ -236,7 +250,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     }
 
     /// Copies an operand to tiles.
-    fn tiled(&self, a: &Buf, s: Stored) -> Option<Tiled> {
+    pub(super) fn tiled(&self, a: &Buf, s: Stored) -> Option<Tiled> {
         let scale = if s.ty == DType::F16 { None } else { Some(self.scales(a, &s)?) };
         let (binding, read) = reader(s.ty);
         let body = || {
@@ -257,6 +271,31 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         Some(Tiled { buf, scale, along_k: s.along_k })
     }
 
+    /// The largest of the scales `sizes` of every position under each of the windows.
+    pub(super) fn window_scales(&self, sizes: &Buf, c: &Convolution, [first, count]: [usize; 2]) -> Option<Buf> {
+        let source = || {
+            format!(
+                "{}{AT}@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let i = (id.x + id.y * p[0]) * 64u + t;
+    if (i >= p[1]) {{ return; }}
+    var m = bitcast<f32>(0x800000u);
+    for (var tap = 0u; tap < p[3]; tap++) {{
+        let q = under(p[6] + i % p[2], tap);
+        if (q < p[7]) {{ m = max(m, a[i / p[2] * p[7] + q]); }}
+    }}
+    o[i] = m;
+}}",
+                header("f32", &[("a", "f32")])
+            )
+        };
+        let (rows, taps, volume) = (c.n * count, c.kernel.iter().product(), c.size.iter().product());
+        let size = spread(rows.div_ceil(64))?;
+        let params = [size[0] as usize, rows, count, taps, 0, 0, first, volume];
+        let params = params.into_iter().chain(c.axes()?).map(|v| v as u32).collect();
+        Some(self.run("units_scale_windows", source, &[raw(sizes)], params, rows, size))
+    }
+
     /// Copies `count` windows of every image from `first` on to tiles, as the columns of a matrix
     /// with a row for each channel and position of the kernel. `sizes` are the scales of every
     /// position of the images.
@@ -268,47 +307,11 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         [first, count]: [usize; 2],
         sizes: Option<&Buf>,
     ) -> Option<Tiled> {
-        // Position `q` of the image under tap `l` of window `w`, or one past its end.
-        const AT: &str = "
-fn axis(at: u32, d: u32) -> u32 { return p[8u + 3u * at + d]; }
-fn under(w: u32, tap: u32) -> u32 {
-    let line = w / axis(2u, 2u);
-    // Before the image these wrap around, to numbers past its end.
-    let z = line / axis(2u, 1u) * axis(3u, 0u) + tap / (axis(1u, 1u) * axis(1u, 2u)) * axis(4u, 0u) - axis(5u, 0u);
-    let y = line % axis(2u, 1u) * axis(3u, 1u) + tap / axis(1u, 2u) % axis(1u, 1u) * axis(4u, 1u) - axis(5u, 1u);
-    let x = w % axis(2u, 2u) * axis(3u, 2u) + tap % axis(1u, 2u) * axis(4u, 2u) - axis(5u, 2u);
-    if (z >= axis(0u, 0u) || y >= axis(0u, 1u) || x >= axis(0u, 2u)) { return p[7]; }
-    return (z * axis(0u, 1u) + y) * axis(0u, 2u) + x;
-}
-";
         let volume: usize = c.size.iter().product();
-        let taps: usize = c.kernel.iter().product();
         let axes = c.axes()?;
         let scale = match sizes {
             None => None,
-            Some(sizes) => {
-                let source = || {
-                    format!(
-                        "{}{AT}@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
-    let i = (id.x + id.y * p[0]) * 64u + t;
-    if (i >= p[1]) {{ return; }}
-    var m = bitcast<f32>(0x800000u);
-    for (var tap = 0u; tap < p[3]; tap++) {{
-        let q = under(p[6] + i % p[2], tap);
-        if (q < p[7]) {{ m = max(m, a[i / p[2] * p[7] + q]); }}
-    }}
-    o[i] = m;
-}}",
-                        header("f32", &[("a", "f32")])
-                    )
-                };
-                let rows = c.n * count;
-                let size = spread(rows.div_ceil(64))?;
-                let params = [size[0] as usize, rows, count, taps, 0, 0, first, volume];
-                let params = params.into_iter().chain(axes).map(|v| v as u32).collect();
-                Some(self.run("units_scale_windows", source, &[raw(sizes)], params, rows, size))
-            }
+            Some(sizes) => Some(self.window_scales(sizes, c, [first, count])?),
         };
         let (binding, read) = reader(ty);
         let body = || {
@@ -389,7 +392,13 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     /// where `F32` is faster.
     pub(super) fn units_conv(&self, x: &Buf, weight: &Buf, [of, to]: [DType; 2], c: &Convolution) -> Option<Buf> {
         let units = self.units?;
-        if !c.fits() || !c.worth_copying() || c.plain_3x3() || of == DType::F32 && c.products() < WORK {
+        if !c.fits() || of == DType::F32 && c.products() < WORK {
+            return None;
+        }
+        if let Some(y) = self.implicit_conv(x, weight, [of, to], c) {
+            return Some(y);
+        }
+        if !c.worth_copying() || c.plain_3x3() {
             return None;
         }
         let (k, plane) = (c.taps(), c.plane());

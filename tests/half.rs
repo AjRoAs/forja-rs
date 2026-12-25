@@ -548,3 +548,68 @@ fn quantized_weights_in_tf32_keep_nan() {
         }
     }
 }
+
+/// Convolutions of whole numbers, which come out whole: numbers of filters that change how a group
+/// shares the work, channels that fill a tile or do not, one to three axes, and windows that hang over
+/// the borders. With the kernels that ran, which must not have copied the windows where that is slower.
+#[test]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn windows_of_whole_numbers_are_exact() {
+    let _alone = alone();
+    let o = ConvOptions::default;
+    // Channels and sizes of the image, filters, kernel, options, and whether TF32 takes the same way.
+    let cases: [(&[usize], &[usize], ConvOptions, bool); 11] = [
+        (&[2, 48, 41, 37], &[128, 3, 3], o().padding(&[1, 1]).stride(&[2, 1]), true),
+        (&[1, 32, 64, 64], &[160, 3, 3], o().padding(&[2, 2]).dilation(&[2, 2]), true),
+        (&[2, 16, 33, 50], &[257, 5, 3], o().padding(&[3, 0]), true),
+        (&[3, 3, 40, 43], &[64, 7, 7], o().padding(&[3, 3]).stride(&[2, 2]), false),
+        (&[1, 20, 30, 31], &[70, 3, 3], o().dilation(&[1, 3]), false),
+        (&[1, 64, 17, 9], &[17, 1, 1], o(), false),
+        (&[2, 48, 301], &[320, 3], o().padding(&[1]).stride(&[3]).dilation(&[2]), false),
+        (&[1, 16, 9, 20, 21], &[96, 3, 3, 3], o().padding(&[1, 1, 1]), true),
+        (&[1, 5, 1, 1], &[33, 1, 1], o().padding(&[4, 2]), false),
+        (&[1, 16, 200, 3], &[40, 11, 2], o().padding(&[5, 1]), false),
+        (&[1, 400, 40, 40], &[130, 3, 3], o().padding(&[1, 1]), true),
+    ];
+    let cpu = Device::cpu();
+    for dev in devices().into_iter().filter(|d| d.half_products(DType::F16)) {
+        for (image, filters, o, wide) in &cases {
+            let c = image[1];
+            let whole = |shape: &[usize], step: usize, keep: usize| {
+                let len = shape.iter().product::<usize>();
+                // Sums stay under 2048, up to which `F16` holds every whole number.
+                let v = (0..len).map(|i| if (i * step + i / 11).is_multiple_of(keep) { (i * 7 % 5) as f32 - 2.0 } else { 0.0 });
+                Tensor::from_vec(v.collect(), shape, &cpu)
+            };
+            let taps = c * filters[1..].iter().product::<usize>();
+            let x = whole(image, 5, 1);
+            let kernel: Vec<usize> = [filters[0], c].into_iter().chain(filters[1..].iter().copied()).collect();
+            let w = whole(&kernel, 3, taps.div_ceil(400));
+            // The CPU may go through the transforms of Winograd, which round.
+            let want: Vec<f32> = no_grad(|| x.conv(&w, o)).to_vec().iter().map(|v| v.round()).collect();
+            let (x, w) = (x.to_device(&dev), w.to_device(&dev));
+            for tf32 in [false, true] {
+                let ty = if tf32 { DType::F32 } else { DType::F16 };
+                let (x, w) = (x.to_dtype(ty), w.to_dtype(ty));
+                if tf32 {
+                    dev.set_tf32(true);
+                }
+                let run = || no_grad(|| x.conv(&w, o)).to_dtype(DType::F32).to_vec();
+                let got = run();
+                let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
+                dev.set_tf32(false);
+                // The matrix units of AMD round what they add up, and a driver may round TF32 as it scales. An
+                // index that is wrong changes a sum by 1 or more.
+                let discrete = dev.name().contains("NVIDIA");
+                let most = if tf32 || !discrete { 1e-4 } else { 0.0 };
+                let wrong = got.iter().zip(&want).find(|(g, w)| (*g - *w).abs() > most || g.is_nan());
+                let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+                assert_eq!(wrong, None, "{image:?} by {filters:?} in {ty:?} on {dev:?} with {names:?}");
+                let far = filters[1..].iter().product::<usize>() > 9 || o.dilation.iter().any(|&d| d > 1);
+                if dev.id().starts_with("gpu") && (!tf32 || *wide) && (far || discrete) {
+                    assert!(names.iter().any(|n| n.starts_with("implicit_")), "{image:?} {ty:?} on {dev:?} ran {names:?}");
+                }
+            }
+        }
+    }
+}

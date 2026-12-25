@@ -182,7 +182,7 @@ fn farthest(ty: DType, zero: i32) -> i32 {
 }
 
 /// Products by two powers of two whose product may not be a number of this type.
-const GROWN: &str = "fn grown(v: f32, x: f32, y: f32) -> f32 {
+pub(super) const GROWN: &str = "fn grown(v: f32, x: f32, y: f32) -> f32 {
     if ((x > 1.0) == (y > 1.0)) { return v * x * y; }
     return v * (x * y);
 }
