@@ -436,7 +436,7 @@ fn grid_on_host(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     let [down, across] = places(p);
     let (h, w) = (p[0] as usize, p[1] as usize);
     let read = |img: &[f32], k: u32| img.get(k as usize).copied().unwrap_or(0.0);
-    if (p[4] - 1) % 2 == 0 {
+    if (p[4] - 1).is_multiple_of(2) {
         let tap = |y: f32, x: f32| {
             let at = |place: Place, g: f32| place.element(place.padded(place.at(g)).round_ties_even());
             at(down, y).zip(at(across, x)).map_or(OUT, |(y, x)| (y * w + x) as u32)
