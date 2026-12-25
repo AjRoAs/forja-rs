@@ -33,6 +33,29 @@ for (var q = 0u; q < min(4u, lh - y); q++) { o[(plane * lh + y + q) * lw + i % l
 
 const NANS: &str = "fn nans(x: vec4<f32>) -> vec4<bool> { return (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u); }\n";
 
+/// `window_sample` and `window_weighed` for 4 channels, which share the place of the point. `p[2]` on: h, w,
+/// channels, points, blocks of channels. The points of a grid go one channel at a time instead: anywhere in
+/// the image, they read a single plane faster (0.94 ms against 1.11 for 8x32x256x256 on an RTX 5060 Ti).
+const POINTS: &str = "let h = p[2]; let w = p[3]; let n = p[5];
+let image = i / n / p[6]; let first = i / n % p[6] * 4u; let q = image * n + i % n;
+let y = b[q]; let x = c[q];
+let far = min(4u, p[4] - first);
+let has = y > -1.0 && y < f32(h) && x > -1.0 && x < f32(w);
+let fy = floor(y); let fx = floor(x); let ty = y - fy; let tx = x - fx;
+let y0 = select(0, i32(fy), has); let x0 = select(0, i32(fx), has);
+let up = has && y0 >= 0; let down = has && y0 + 1 < i32(h); let left = x0 >= 0; let right = x0 + 1 < i32(w);
+let s00 = (1.0 - ty) * (1.0 - tx); let s01 = (1.0 - ty) * tx; let s10 = ty * (1.0 - tx); let s11 = ty * tx;
+for (var j = 0u; j < far; j++) {
+    let plane = image * p[4] + first + j;
+    let at = i32(plane * h * w) + y0 * i32(w) + x0;
+    var sum = 0.0;
+    if (up && left) { sum += a[at] * s00; }
+    if (up && right) { sum += a[at + 1] * s01; }
+    if (down && left) { sum += a[at + i32(w)] * s10; }
+    if (down && right) { sum += a[at + i32(w) + 1] * s11; }
+    o[plane * n + i % n] = sumWEIGHT;
+}";
+
 /// `[places, values]` straight to `o`, and a bit in `seen` for every place: its last word is not 0 after
 /// two values on the same one. `p[2]`: places of a line that are given, of a line, words of the bits.
 const PLACE: &str = "let k = i / p[2] * p[3] + min(u32(max(at[i], 0)), p[3] - 1u);
@@ -72,6 +95,9 @@ impl Gpu {
     pub(super) fn windows(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], len: usize) -> Option<Buf> {
         match (&*k.name, inputs) {
             ("window_max", &[x]) if k.wgsl.is_some() => self.window_peaks(x, params.try_into().ok()?, len),
+            ("window_sample" | "window_weighed", _) if k.wgsl.is_some() && len > 0 => {
+                Some(self.window_points(&k.name, inputs, params, len))
+            }
             ("window_unpool", &[at, v]) => Some(self.window_unpool([at, v], params.try_into().ok()?, len)),
             _ => None,
         }
@@ -99,6 +125,25 @@ impl Gpu {
         }
         let rest = [lh, w, 1, p[3], 1, sw, 1, dw, 0, left, lh, lw];
         self.custom(crate::backend::window::max(), &[&y], &rest, len)
+    }
+
+    fn window_points(&self, name: &str, inputs: &[&Buf], params: &[u32], len: usize) -> Buf {
+        let (c, n) = (params[2] as usize, params[3] as usize);
+        let blocks = c.div_ceil(4);
+        let items = len / c * blocks;
+        let size = grid(items);
+        let mut v = vec![size[0] * GROUP as u32, items as u32];
+        v.extend(&params[..4]);
+        v.push(blocks as u32);
+        debug_assert!(len.is_multiple_of(c * n));
+        let source = || {
+            let names = ["a", "b", "c", "d"];
+            let decl: Vec<_> = names.iter().take(inputs.len()).map(|&name| (name, "f32")).collect();
+            let weight = if name == "window_weighed" { " * d[q]" } else { "" };
+            elementwise("f32", &decl, &POINTS.replace("WEIGHT", weight))
+        };
+        let bufs: Vec<&wgpu::Buffer> = inputs.iter().map(|b| raw(b)).collect();
+        self.run(&format!("{name}_fours"), source, &bufs, v, len, size)
     }
 
     /// The values go straight to their places, which only gives the last one of each if none repeats.

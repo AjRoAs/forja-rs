@@ -257,6 +257,21 @@ fn grid_direct(x: &Tensor, grid: &Tensor, mode: GridMode, padding: GridPadding, 
             }
         }
         // Several points add to a pixel: rows added in order, for the same bits every time.
+        if mode != GridMode::Cubic && i32::try_from(n * h * w).is_ok() {
+            let combos = if mode == GridMode::Linear { 4 } else { 1 };
+            let taps = |what: u32| {
+                let params = [h as u32, w as u32, (n * p) as u32, p as u32, way, what];
+                g.device().0.custom(crate::backend::window::taps(), &[&grid.0.buf], &params, combos * n * p)
+            };
+            if let (Some(rows), Some(shares)) = (taps(1), taps(2)) {
+                let rows = Tensor::typed_leaf(g.device(), rows, vec![combos * n * p], DType::I32, false);
+                let shares = Tensor::leaf(g.device(), shares, vec![combos, n * p, 1], false);
+                let g = g.reshape(&[n, c, p]).permute(&[0, 2, 1]).reshape(&[1, n * p, c]);
+                let each = (&g * &shares).reshape(&[combos * n * p, c]);
+                let sum = each.sum_rows(&rows.into(), n * h * w).reshape(&[n, h * w, c]).permute(&[0, 2, 1]);
+                return vec![Some(sum.reshape(x.shape()))];
+            }
+        }
         let axes = taps_of_grid(&grid.reshape(&[n * p, 2]), &[h, w], mode, padding, align);
         let flat = x.detach().reshape(&[n, c, h * w]);
         vec![Some(spread_taps(&g.reshape(&[n, c, p]), &flat, &axes, &[h, w]).reshape(x.shape()))]

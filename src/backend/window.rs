@@ -320,6 +320,45 @@ pub(crate) fn grid() -> &'static Kernel {
     })
 }
 
+/// What each point of a grid `[n, points, 2]` reads of its image in [`grid`], for the way back: the rows of
+/// `[n * h * w, c]` or, if `weights`, how much of them. `[taps, n * points]`, with 1 tap for the nearest
+/// element and 4 bilinearly. Parameters `[h, w, n * points, points, way, 1 or, for weights, 2]`. Only for
+/// Vulkan: others compose it.
+pub(crate) fn taps() -> &'static Kernel {
+    static K: OnceLock<Kernel> = OnceLock::new();
+    K.get_or_init(|| Kernel {
+        name: "window_taps".into(),
+        wgsl: Some(Wgsl {
+            output: "u32".into(),
+            inputs: vec!["f32".into()],
+            functions: PLACE.into(),
+            body: "
+        let h = param(0u); let w = param(1u); let how = param(4u) - 1u;
+        let pad = how / 2u % 3u; let corners = how >= 6u; let linear = how % 2u == 1u;
+        let point = i % param(2u); let tap = i / param(2u);
+        let y = window_pad(window_place(a[2u * point + 1u], f32(h), corners), f32(h), pad, corners);
+        let x = window_pad(window_place(a[2u * point], f32(w), corners), f32(w), pad, corners);
+        var row = 0u; var share = 0.0;
+        if (window_finite(y) && window_finite(x)) {
+            let fy = select(round(y), floor(y), linear); let fx = select(round(x), floor(x), linear);
+            let dy = f32(tap / 2u); let dx = f32(tap % 2u);
+            let yy = fy + dy; let xx = fx + dx;
+            if (yy >= 0.0 && yy < f32(h) && xx >= 0.0 && xx < f32(w)) {
+                row = u32(yy) * w + u32(xx);
+                share = 1.0;
+                if (linear) {
+                    let ty = y - fy; let tx = x - fx;
+                    share = select(1.0 - ty, ty, dy == 1.0) * select(1.0 - tx, tx, dx == 1.0);
+                }
+            }
+        }
+        o[i] = select(point / param(3u) * h * w + row, bitcast<u32>(share), param(5u) == 2u);"
+                .into(),
+        }),
+        ..Kernel::default()
+    })
+}
+
 /// [`grid`] with cubic convolution.
 pub(crate) fn cubic() -> &'static Kernel {
     static K: OnceLock<Kernel> = OnceLock::new();
@@ -638,6 +677,7 @@ pub(crate) fn named(name: &str) -> Option<&'static Kernel> {
         "window_grid" => Some(grid()),
         "window_cubic" => Some(cubic()),
         "window_affine" => Some(affine()),
+        "window_taps" => Some(taps()),
         "window_land" => Some(land()),
         _ => None,
     }
@@ -673,6 +713,9 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
                 Some(a >= product(&[images, p(2), p(0), p(1)])? && b >= product(&[images, p(3), 2])?)
             };
             return Some(filled && p(4) <= 12 && out.is_multiple_of(line) && inside(out / line)?);
+        }
+        ("window_taps", &[a], 6) => {
+            return Some(filled && p(4) <= 12 && out.is_multiple_of(p(2)) && a >= product(&[p(2), 2])?);
         }
         ("window_affine", &[a], 3) => {
             let one = product(&[p(0), p(1), 2])?;
