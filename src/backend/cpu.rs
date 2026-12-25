@@ -33,6 +33,8 @@ mod groups;
 mod resample;
 #[path = "cpu_conv.rs"]
 mod conv;
+#[path = "cpu_depthwise.rs"]
+mod depthwise;
 #[path = "cpu_pending.rs"]
 mod pending;
 #[path = "cpu_scan.rs"]
@@ -1508,7 +1510,7 @@ impl Backend for Cpu {
             Pass::InputGrad => "convolution_input_grad",
             Pass::WeightGrad => "convolution_weight_grad",
         });
-        conv::convolution(a, b, c, pass)
+        conv::convolution(a, b, c, pass).or_else(|| depthwise::convolution(data(a), data(b), c, pass))
     }
 
     fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {

@@ -58,6 +58,8 @@ struct Whole<'a> {
     across: Vec<Across>,
     /// Consecutive rows of the output read consecutive rows of the image, whole.
     runs: bool,
+    /// The image is the matrix of its windows as it is.
+    flat: bool,
 }
 
 impl<'a> Whole<'a> {
@@ -86,6 +88,7 @@ impl<'a> Whole<'a> {
             l: windows.iter().product(),
             across,
             runs: whole && stride == 1 && c.stride[1] == 1,
+            flat: c.kernel == [1; 3] && c.stride == [1; 3] && c.padding == [(0, 0); 3],
         })
     }
 
@@ -191,16 +194,21 @@ impl<'a> Whole<'a> {
         let blocks = self.blocks(k);
         let ptr = Ptr(y.as_mut_ptr());
         (0..n * blocks.count).into_par_iter().for_each_init(
-            || vec![0.0f32; k * blocks.rows * blocks.wide],
+            || vec![0.0f32; if self.flat { 0 } else { k * blocks.rows * blocks.wide }],
             |cols, b| {
                 let (i, block) = (b / blocks.count, self.block(blocks, b % blocks.count));
-                let p = block.len();
-                self.pack(&x[i * self.image..][..self.image], block, 0..k, &mut cols[..k * p]);
-                // SAFETY: the assert above bounds the kernel, `cols` has `k * p` values, and blocks
-                // write to their own positions of `y`.
+                let (p, img) = (block.len(), &x[i * self.image..][..self.image]);
+                let mut from = (cols.as_ptr(), p, 1);
+                if self.flat {
+                    from = (img[block.from * lw + block.left..].as_ptr(), l, 1);
+                } else {
+                    self.pack(img, block, 0..k, &mut cols[..k * p]);
+                }
+                // SAFETY: the assert above bounds the kernel, `cols` has `k * p` values and the image
+                // `l` of each channel, and blocks write to their own positions of `y`.
                 unsafe {
                     let to = ptr.get().add(i * out * l + block.from * lw + block.left);
-                    groups::product([p, out, k], (to, l, 1), false, (cols.as_ptr(), p, 1), (weight.as_ptr(), k, 1));
+                    groups::product([p, out, k], (to, l, 1), false, from, (weight.as_ptr(), k, 1));
                 }
             },
         );
@@ -218,17 +226,32 @@ impl<'a> Whole<'a> {
         let per = c.div_ceil(parts);
         let parts = c.div_ceil(per);
         let blocks = self.blocks(per * taps);
+        let own = if self.flat { 0 } else { per * taps * blocks.rows * blocks.wide };
         let ptr = Ptr(x.as_mut_ptr());
         (0..n * parts).into_par_iter().for_each_init(
-            || vec![0.0f32; per * taps * blocks.rows * blocks.wide],
+            || vec![0.0f32; own],
             |cols, t| {
                 let (i, first) = (t / parts, t % parts * per);
                 let last = (first + per).min(c);
                 let base = first * volume;
                 // SAFETY: tasks have channels of their own.
                 let img = unsafe { ptr.part(i * self.image + base, (last - first) * volume) };
-                img.fill(0.0);
                 let lines = first * taps..last * taps;
+                if self.flat {
+                    for block in (0..blocks.count).map(|b| self.block(blocks, b)) {
+                        let at = block.from * lw + block.left;
+                        // SAFETY: the assert above bounds `g` and the kernel, and `img` has `l`
+                        // values of each of its channels.
+                        unsafe {
+                            let to = (img[at..].as_mut_ptr(), l, 1);
+                            let g = g.as_ptr().add(i * out * l + at);
+                            let w = weight.as_ptr().add(lines.start);
+                            groups::product([block.len(), lines.len(), out], to, false, (g, l, 1), (w, 1, k));
+                        }
+                    }
+                    return;
+                }
+                img.fill(0.0);
                 for block in (0..blocks.count).map(|b| self.block(blocks, b)) {
                     let p = block.len();
                     let cols = &mut cols[..lines.len() * p];
@@ -259,16 +282,21 @@ impl<'a> Whole<'a> {
         [outs, lines]: [std::ops::Range<usize>; 2],
         cols: &mut [f32],
     ) {
-        let p = block.len();
-        let cols = &mut cols[..lines.len() * p];
-        self.pack(&x[i * self.image..][..self.image], block, lines.clone(), cols);
+        let (p, img) = (block.len(), &x[i * self.image..][..self.image]);
+        let at = block.from * self.windows[2] + block.left;
+        let from = if self.flat {
+            (img[lines.start * self.l + at..].as_ptr(), 1, self.l)
+        } else {
+            let cols = &mut cols[..lines.len() * p];
+            self.pack(img, block, lines.clone(), cols);
+            (cols.as_ptr(), 1, p)
+        };
         let g = &g[(i * self.c.out + outs.start) * self.l..][..outs.len() * self.l];
         // SAFETY: `g` has `l` values of each output, and the caller answers for `to`.
         unsafe {
             let to = to.add(outs.start * self.k + lines.start);
-            let g = g.as_ptr().add(block.from * self.windows[2] + block.left);
-            let cols = (cols.as_ptr(), 1, p);
-            groups::product([lines.len(), outs.len(), p], (to, self.k, 1), add, cols, (g, self.l, 1));
+            let g = g.as_ptr().add(at);
+            groups::product([lines.len(), outs.len(), p], (to, self.k, 1), add, from, (g, self.l, 1));
         }
     }
 
@@ -467,9 +495,17 @@ mod tests {
             // Whole rows, with padding that some taps of the kernel never leave.
             Convolution { size: [1, 40, 1], kernel: [1, 16, 1], padding: around((20, 18), (0, 0)), ..plain },
             Convolution { size: [1, 1, 90], kernel: [1, 1, 16], stride: [1, 1, 8], padding: around((0, 0), (4, 4)), ..plain },
+            // A kernel for each channel, with rows shorter and longer than a register.
+            Convolution { out: 3, groups: 3, ..plain },
+            Convolution { out: 3, groups: 3, size: [1, 12, 90], kernel: [1, 7, 7], padding: around((3, 3), (3, 3)), ..plain },
+            Convolution { out: 3, groups: 3, size: [1, 9, 170], stride: [1, 2, 2], padding: around((1, 0), (2, 1)), ..plain },
+            Convolution { out: 3, groups: 3, size: [1, 9, 70], stride: [1, 1, 3], dilation: [1, 2, 3], ..plain },
             // Rows long enough to cut them, with taps that read padding on both sides.
             Convolution { c: 100, size: [1, 3, 700], kernel: [1, 3, 9], padding: around((1, 1), (100, 90)), ..plain },
             Convolution { c: 70, size: [1, 1, 900], kernel: [1, 1, 15], stride: [1, 1, 3], padding: around((0, 0), (7, 7)), ..plain },
+            // Images that are matrices as they are.
+            Convolution { c: 70, kernel: [1; 3], ..plain },
+            Convolution { c: 330, out: 400, size: [2, 1, 3], kernel: [1; 3], ..plain },
             // Enough weights to split them.
             Convolution { c: 160, out: 96, size: [1, 5, 6], padding: around((1, 1), (1, 1)), ..plain },
         ];
@@ -484,6 +520,7 @@ mod tests {
             let l = l0 * lh * lw;
             for at in 0..c.n * c.out * l {
                 let (i, o, z, y, x0) = (at / l / c.out, at / l % c.out, at / lw / lh % l0, at / lw % lh, at % lw);
+                // With groups, output `o` reads channel `o` alone.
                 for tap in 0..kernel / c.out {
                     let (ch, t) = (tap / (k0 * kh * kw), [tap / (kh * kw) % k0, tap / kw % kh, tap % kw]);
                     let pixel = |a: usize, o: usize| (o * c.stride[a] + t[a] * c.dilation[a]).wrapping_sub(c.padding[a].0);
@@ -491,6 +528,7 @@ mod tests {
                     if iz >= d || iy >= h || ix >= wide {
                         continue;
                     }
+                    let ch = if c.groups > 1 { o } else { ch };
                     let (from, tap) = ((((i * c.c + ch) * d + iz) * h + iy) * wide + ix, o * kernel / c.out + tap);
                     want[0][at] += x[from] * w[tap];
                     want[1][from] += g[at] * w[tap];
@@ -500,7 +538,7 @@ mod tests {
             let [x, w, g] = [x, w, g].map(buf);
             for threads in [1, 3] {
                 let pool = crate::rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-                let run = |a: &Buf, b: &Buf, pass| pool.install(|| convolution(a, b, &c, pass)).expect("it has all");
+                let run = |a: &Buf, b: &Buf, pass| pool.install(|| Cpu.convolution(a, b, &c, pass)).expect("it has all");
                 assert_eq!(data(&run(&x, &w, Pass::Forward)), want[0], "forward {c:?}");
                 assert_eq!(data(&run(&g, &w, Pass::InputGrad)), want[1], "image {c:?}");
                 assert_eq!(data(&run(&g, &x, Pass::WeightGrad)), want[2], "kernel {c:?}");

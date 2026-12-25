@@ -5,8 +5,8 @@ use super::*;
 /// `$best(args)` runs `$f` compiled for AVX-512 or AVX2 when the CPU has them: the compiler only
 /// vectorizes for instruction sets it is told about.
 macro_rules! widest {
-    ($best:ident, $f:ident, ($($a:ident: $t:ty),*)) => {
-        fn $best($($a: $t),*) {
+    ($vis:vis $best:ident, $f:ident, ($($a:ident: $t:ty),*)) => {
+        $vis fn $best($($a: $t),*) {
             #[cfg(target_arch = "x86_64")]
             {
                 #[target_feature(enable = "avx512f")]
@@ -135,7 +135,7 @@ fn dw_input(g: &[f32], w: &[f32], gx: &mut [f32], f: &Fold) {
         }
     });
 }
-widest!(dw_input_best, dw_input, (g: &[f32], w: &[f32], gx: &mut [f32], f: &Fold));
+widest!(pub(super) dw_input_best, dw_input, (g: &[f32], w: &[f32], gx: &mut [f32], f: &Fold));
 
 /// The kernel gradient of one channel, summed over the images: `planes` yields the output
 /// gradient and the input of each image.
@@ -167,7 +167,7 @@ fn dw_weight(g: &[f32], x: &[f32], gw: &mut [f32], f: &Fold, channel: usize) {
         });
     }
 }
-widest!(dw_weight_best, dw_weight, (g: &[f32], x: &[f32], gw: &mut [f32], f: &Fold, channel: usize));
+widest!(pub(super) dw_weight_best, dw_weight, (g: &[f32], x: &[f32], gw: &mut [f32], f: &Fold, channel: usize));
 
 pub(super) fn lstm_cell(
     gates: &[f32],
