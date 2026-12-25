@@ -69,7 +69,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - `adaptive_avg_pool` es un producto de matrices: un NaN se extiende a todo el eje, cosa que en PyTorch no pasa.
 7. **Velocidad de las operaciones de la fase 2** ([tiempos](COMPARATIVA.md#operaciones-de-la-fase-2-en-modelos-de-voz)). En CUDA van a la par de PyTorch. Queda, en CPU, GroupNorm (6 a 9 veces). De las FFT, las recurrentes, la atención y las pérdidas, frente al modo más rápido de PyTorch (medidas orientativas del 25-12-2026):
    - **CUDA en la RTX:** GRU de 2x512, 1,08 veces; FFT de 1 M de puntos y de 1000, 1,1; gradiente de `nll`, 1,15.
-   - **Vulkan en la RTX, filas de menos de 0,1 ms:** hasta unas 4 veces. La FFT de longitud prima ocupa a la GPU 7-8 µs, lo mismo que cuFFT o poco más, y tarda unos 50: el resto es enviar el trabajo y leer el resultado con wgpu.
+   - **Vulkan en la RTX, filas de menos de 0,1 ms:** hasta unas 4 veces. La FFT de longitud prima ocupa a la GPU 7-8 µs (cuFFT, 5) y tarda unos 50: el resto es enviar el trabajo y leer el resultado con wgpu.
    - **Vulkan en la RTX, recurrentes:** gradientes de LSTM y GRU de 128, de 1,6 a 2,3 veces; LSTM y GRU de 2x512, 1,15 y 1,36.
    - **Radeon 880M:** los kernels de recurrentes y FFT de ese día están sin probar en HIP y en Vulkan, porque la tarjeta dejó de responder.
 8. **Entrenar a escala, lo que falta** (la fase 7 está hecha):
