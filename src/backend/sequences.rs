@@ -54,8 +54,15 @@ fn make(name: &str, c: &str, cpu: CpuKernel, inputs: &[&str], functions: &str, b
     }
 }
 
-fn all() -> &'static [Kernel; 6] {
-    static ALL: OnceLock<[Kernel; 6]> = OnceLock::new();
+fn all() -> &'static [Kernel; 7] {
+    static ALL: OnceLock<[Kernel; 7]> = OnceLock::new();
+    let rows = |name: &str| Kernel {
+        name: name.into(),
+        cpu: Some(Arc::new(class_rows::class_rows)),
+        c: Some(CLASS_ROWS.into()),
+        ptx: Some(PTX.into()),
+        ..Kernel::default()
+    };
     ALL.get_or_init(|| {
         [
             make(
@@ -82,13 +89,7 @@ fn all() -> &'static [Kernel; 6] {
                 DIVIDE_WGSL,
                 OVERLAP_WGSL,
             ),
-            Kernel {
-                name: "class_rows".into(),
-                cpu: Some(Arc::new(class_rows::class_rows)),
-                c: Some(CLASS_ROWS.into()),
-                ptx: Some(PTX.into()),
-                ..Kernel::default()
-            },
+            rows("class_rows"),
             make(
                 "class_rows_grad",
                 CLASS_ROWS,
@@ -104,6 +105,7 @@ fn all() -> &'static [Kernel; 6] {
                 ptx: Some(PTX.into()),
                 ..Kernel::default()
             },
+            rows("class_rows_plain"),
         ]
     })
 }
@@ -138,7 +140,7 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
         return Some(all > 0 && log <= 1 && teams && out == all && have(&[all, all]));
     }
     if name.starts_with("class_rows") {
-        let &[rows, n, _, flags, ignored, ..] = &p[..] else { return None };
+        let &[rows, n, smoothing, flags, ignored, ..] = &p[..] else { return None };
         let known = [0, WEIGHTED, SOFT].contains(&(flags as u32)) && ignored <= MAX_IGNORED && p.len() == 5 + ignored;
         let all = mul(&[rows, n])?;
         if !known || all == 0 {
@@ -147,7 +149,10 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
         let targets = if flags as u32 == SOFT { all } else { rows };
         let weights = if flags as u32 == WEIGHTED { n + 1 } else { 1 };
         let three = mul(&[rows, 3])?;
-        return Some(if name == "class_rows" {
+        if name == "class_rows_plain" && (smoothing != 0 || flags as u32 == SOFT) {
+            return None;
+        }
+        return Some(if name != "class_rows_grad" {
             out == three && have(&[all, targets, weights])
         } else {
             out == all && have(&[all, targets, weights, three, rows])
@@ -187,12 +192,17 @@ pub(crate) const ROWS: usize = 256;
 /// took half of the time of some transforms.
 #[cfg(feature = "native")]
 pub(crate) fn groups(k: &Kernel, values: &[u32]) -> Option<usize> {
-    let own = same(k, class_rows())
+    let rows = same(k, class_rows(false)) || same(k, class_rows(true));
+    let own = rows
         || ["ctc_lattice", "rnnt_lattice"].into_iter().any(|name| same(k, lattice(name)));
     let is = |name: &str| super::fft::kernel_named(name).is_some_and(|local| same(k, local));
     let local = || (k.name.starts_with("fft_local") || k.name == "fft_chirp") && is(&k.name);
     if same(k, softmax_grad()) {
         return Some(values[0].div_ceil(values[3]) as usize);
+    }
+    // Short rows go several in a group: CR_TEAM and CR_DEEP of class_rows.c.
+    if rows && values[1] <= 64 * 16 {
+        return Some(values[0].div_ceil(4) as usize);
     }
     match own {
         true => Some(values[0] as usize),
@@ -297,8 +307,9 @@ pub(crate) fn overlap() -> &'static Kernel {
 /// The cross-entropy of each row of logits. Inputs: `[rows, classes]`, the class of each row or a
 /// probability for each logit, and the weights with their sum. Parameters and result as in
 /// `native/class_rows.c`.
-pub(crate) fn class_rows() -> &'static Kernel {
-    &all()[3]
+/// `plain` is for no smoothing and no probabilities.
+pub(crate) fn class_rows(plain: bool) -> &'static Kernel {
+    &all()[if plain { 6 } else { 3 }]
 }
 /// Its gradient, with what [`class_rows`] gave and the gradient of the losses as more inputs.
 pub(crate) fn class_rows_grad() -> &'static Kernel {

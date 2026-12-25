@@ -86,8 +86,9 @@ fn by_rows(x: &Tensor, targets: Tensor, weights: Tensor, rest: Vec<u32>) -> Opti
     let p = [&[n, c][..], &rest].concat();
     let read = x.detach();
     let inputs = [&read, &targets, &weights];
+    let plain = rest[0] == 0 && rest[1] != SOFT;
     // Never by where the memory is: a client of a server would get other bits than the device itself.
-    let all = Tensor::launch(sequences::class_rows(), &inputs, &p, &[3 * rows], DType::F32);
+    let all = Tensor::launch(sequences::class_rows(plain), &inputs, &p, &[3 * rows], DType::F32);
     let all = all.or_else(|| {
         let shader = custom::Shader {
             name: "class_rows",

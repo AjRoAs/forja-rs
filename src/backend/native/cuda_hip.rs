@@ -1412,7 +1412,7 @@ mod tests {
             (&convolutions, own),
             (&movement, 25),
             (&window, 4),
-            (&sequences, 11),
+            (&sequences, 12),
         ];
         for (source, kernels) in shared.into_iter().chain(one) {
             let code = rtc.compile_source(source, &[HIP_BOUND]).unwrap();

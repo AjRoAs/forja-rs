@@ -147,6 +147,8 @@ mod tests {
             assert!(!grad(&inputs, &p, 24), "input {i}");
             assert!(i > 2 || !loss(&inputs[..3], &p, 18), "input {i}");
         }
+        let plain = |p: &[u32]| of("class_rows_plain").fits(&[24, 24, 5], p, 18, false);
+        assert!(plain(&p) && !plain(&[6, 4, 1, 1, 1, 9]) && !plain(&[6, 4, 0, 8, 0]));
         let soft = [6, 4, 0, 8, 0];
         assert!(loss(&[24, 24, 1], &soft, 18) && !loss(&[24, 23, 1], &soft, 18) && !loss(&[24, 6, 1], &soft, 18));
         assert!(!loss(&[24, 6, 5], &p, 24) && !grad(&[24, 6, 5, 18, 6], &p, 20));

@@ -5,10 +5,12 @@
 #define CR_SHARED __local
 #define CR_LOCAL __local
 #define CR_SYNC barrier(CLK_LOCAL_MEM_FENCE)
+#define CR_INLINE inline __attribute__((always_inline))
 #else
 #define CR_SHARED __shared__
 #define CR_LOCAL
 #define CR_SYNC __syncthreads()
+#define CR_INLINE static __device__ __forceinline__
 #endif
 #define CR_UNROLL _Pragma("unroll")
 #define CR_WEIGHTED 1u /* c holds a weight per class and then their sum */
@@ -17,6 +19,10 @@
 #define CR_JOIN(x, y, op) ((op) ? ((y) > (x) ? (y) : (x)) : (x) + (y))
 // Values of a row that an item keeps in registers, so that they are read once.
 #define CR_KEPT 4
+// Items of a team, a square number, and values that each of them keeps then.
+#define CR_TEAM 64
+#define CR_ROOT 8
+#define CR_DEEP 16
 // Joins COUNT values of every item of the group: their sums, or the largest with `op`.
 #define CR_REDUCE(COUNT, v, op) { \
         CR_UNROLL for (int e = 0; e < COUNT; e++) r[t * 4 + e] = v[e]; \
@@ -48,37 +54,109 @@
         } \
     }
 
+// The largest of some values, how many are equal to it, the sum of e^(value - largest) of the others, and with
+// FAR what they count for in all and that times how far they are from the largest. Joins those of CR_ROOT
+// parts of r, STEP items apart from item FROM on, into the first.
+#define CR_JOIN_TOPS(FROM, STEP) { \
+        float m_ = r[(FROM) * 5], ties_ = 0.0f, rest_ = 0.0f, mass_ = 0.0f, far_ = 0.0f; \
+        CR_UNROLL for (int l = 1; l < CR_ROOT; l++) { \
+            float y_ = r[((FROM) + l * (STEP)) * 5]; \
+            m_ = y_ > m_ ? y_ : m_; \
+        } \
+        CR_UNROLL for (int l = 0; l < CR_ROOT; l++) { \
+            CR_LOCAL const float* q_ = r + ((FROM) + l * (STEP)) * 5; \
+            bool top_ = q_[0] == m_; \
+            ties_ += top_ ? q_[1] : 0.0f; \
+            rest_ += top_ ? q_[2] : (q_[1] + q_[2]) * F(exp)(q_[0] - m_); \
+            if (far) { \
+                mass_ += q_[3]; \
+                far_ += q_[4] + (top_ || q_[3] == 0.0f ? 0.0f : q_[3] * (m_ - q_[0])); \
+            } \
+        } \
+        r[(FROM) * 5] = m_; \
+        r[(FROM) * 5 + 1] = ties_; \
+        r[(FROM) * 5 + 2] = rest_; \
+        r[(FROM) * 5 + 3] = mass_; \
+        r[(FROM) * 5 + 4] = far_; \
+    }
+
 // o has three numbers for each row, first all of the first: the loss, the largest logit, and what the gradient
 // multiplies e^(logit - largest) by.
-KERNEL class_rows(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* b, GLOBAL const float* c, Params p) {
-    CR_SHARED float r[4 * GROUP];
+CR_INLINE void cr_rows(const bool plain, CR_LOCAL float* r, GLOBAL float* o, GLOBAL const float* a,
+                       GLOBAL const idx* b, GLOBAL const float* c, Params p) {
     idx g = GROUP_ID, t = LOCAL_ID, rows = PARAM(0), n = PARAM(1), flags = PARAM(3);
-    if (g >= rows) return;
     float s = AS_FLOAT(PARAM(2));
-    bool soft = (flags & CR_SOFT) != 0, far = soft || s > 0.0f, few = n <= CR_KEPT * GROUP;
+    bool soft = !plain && (flags & CR_SOFT) != 0, far = !plain && (soft || s > 0.0f);
+    if (n <= CR_TEAM * CR_DEEP) {
+        // Several rows, each for a team of items that keep more values. A group for each row took twice as
+        // long: a GPU does not start so many groups as fast as they end.
+        idx u = t % CR_TEAM, first = t - u;
+        g = g * (GROUP / CR_TEAM) + t / CR_TEAM;
+        bool there = g < rows;
+        idx own = there && !soft ? b[g] : n;
+        bool counts = there && (soft || !CR_IGNORED(own));
+        float x[CR_DEEP], m = AS_FLOAT(0xFF800000u), ties = 0.0f, rest = 0.0f, mass = 0.0f, away = 0.0f;
+        CR_UNROLL for (int e = 0; e < CR_DEEP; e++) {
+            idx j = u + e * CR_TEAM;
+            x[e] = there && j < n ? a[g * n + j] : AS_FLOAT(0xFF800000u);
+        }
+        float of = u == 0 && counts && own < n ? a[g * n + own] : 0.0f;
+        CR_UNROLL for (int e = 0; e < CR_DEEP; e++) m = x[e] > m ? x[e] : m;
+        CR_UNROLL for (int e = 0; e < CR_DEEP; e++) {
+            idx j = u + e * CR_TEAM;
+            bool in = there && j < n, tie = x[e] == m;
+            ties += in && tie ? 1.0f : 0.0f;
+            rest += in && !tie ? F(exp)(x[e] - m) : 0.0f;
+            if (far && in) {
+                float q = soft ? AS_FLOAT(b[g * n + j]) * (1.0f - s) + s / (float)n : flags & CR_WEIGHTED ? c[j] : 1.0f;
+                mass += q;
+                away += q != 0.0f ? q * (m - x[e]) : 0.0f;
+            }
+        }
+        r[t * 5] = m;
+        r[t * 5 + 1] = ties;
+        r[t * 5 + 2] = rest;
+        r[t * 5 + 3] = mass;
+        r[t * 5 + 4] = away;
+        CR_SYNC;
+        if (u < CR_ROOT) CR_JOIN_TOPS(t, CR_ROOT)
+        CR_SYNC;
+        if (u != 0 || !there) return;
+        CR_JOIN_TOPS(first, 1)
+        CR_LOCAL const float* q = r + first * 5;
+        float lift = F(log1p)(q[2] + (q[1] - 1.0f)), loss = 0.0f, total = 0.0f;
+        if (soft) {
+            total = q[3];
+            loss = q[4] + total * lift;
+        } else if (counts) {
+            if (own < n) {
+                total = (1.0f - s) * (flags & CR_WEIGHTED ? c[own] : 1.0f);
+                loss = total * ((q[0] - of) + lift);
+            }
+            if (s > 0.0f) {
+                float every = flags & CR_WEIGHTED ? c[n] : (float)n;
+                loss += s / (float)n * (q[4] + every * lift);
+                total += s / (float)n * every;
+            }
+        }
+        o[g] = loss;
+        o[rows + g] = counts ? q[0] : 0.0f;
+        o[2 * rows + g] = counts ? total / (q[2] + q[1]) : 0.0f;
+        return;
+    }
+    if (g >= rows) return;
     idx own = soft ? n : b[g];
     if (!soft && CR_IGNORED(own)) {
         if (t == 0) o[g] = o[rows + g] = o[2 * rows + g] = 0.0f;
         return;
     }
     a += g * n;
-    float x[CR_KEPT], top[1], v[4];
+    float top[1], v[4];
     top[0] = AS_FLOAT(0xFF800000u);
     v[0] = v[1] = v[2] = v[3] = 0.0f;
-    if (few) {
-        CR_UNROLL for (int e = 0; e < CR_KEPT; e++) {
-            x[e] = t + e * GROUP < n ? a[t + e * GROUP] : AS_FLOAT(0xFF800000u);
-            top[0] = x[e] > top[0] ? x[e] : top[0];
-        }
-    } else {
-        for (idx j = t; j < n; j += GROUP) top[0] = a[j] > top[0] ? a[j] : top[0];
-    }
+    for (idx j = t; j < n; j += GROUP) top[0] = a[j] > top[0] ? a[j] : top[0];
     CR_REDUCE(1, top, 1)
-    if (few) {
-        CR_UNROLL for (int e = 0; e < CR_KEPT; e++) if (t + e * GROUP < n) CR_ADD(x[e], t + e * GROUP)
-    } else {
-        for (idx j = t; j < n; j += GROUP) CR_ADD(a[j], j)
-    }
+    for (idx j = t; j < n; j += GROUP) CR_ADD(a[j], j)
     if (far) CR_REDUCE(4, v, 0) else CR_REDUCE(2, v, 0)
     if (t != 0) return;
     float lift = F(log1p)(v[0] + (v[1] - 1.0f)), loss = 0.0f, total = 0.0f;
@@ -99,6 +177,17 @@ KERNEL class_rows(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* b, G
     o[g] = loss;
     o[rows + g] = top[0];
     o[2 * rows + g] = total / (v[0] + v[1]);
+}
+
+KERNEL class_rows(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* b, GLOBAL const float* c, Params p) {
+    CR_SHARED float r[5 * GROUP];
+    cr_rows(false, r, o, a, b, c, p);
+}
+// Without smoothing nor probabilities. Apart because the registers of a kernel are those of its worst case,
+// also for who does not need them.
+KERNEL class_rows_plain(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* b, GLOBAL const float* c, Params p) {
+    CR_SHARED float r[5 * GROUP];
+    cr_rows(true, r, o, a, b, c, p);
 }
 
 // The gradient of the logits a from d, what `class_rows` gives, and that of the losses, e.
