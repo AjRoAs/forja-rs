@@ -52,6 +52,8 @@ pub(super) fn triangle(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
 }
 
 const PART: usize = 1 << 14;
+/// Words that fit well in the second cache of a core.
+const CACHED: usize = 1 << 16;
 
 /// Element `i` of `[outer, n, inner]` moved `p[2]` places along the middle axis, wrapping around.
 pub(super) fn roll(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
@@ -67,26 +69,27 @@ pub(super) fn roll(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
 
 /// Index `j` of an axis of `n`, counted from the end when negative, and clamped as GPUs do.
 fn wrap(j: i32, n: usize) -> usize {
-    let j = if j < 0 {
-        i64::from(j) + n as i64
-    } else {
-        i64::from(j)
-    };
-    j.clamp(0, n as i64 - 1) as usize
+    let n = n as i32;
+    (j + (n & (j >> 31))).clamp(0, n - 1) as usize
 }
 
 /// Element `idx[i]` along the middle axis of `[outer, n, inner]`, for indices `[outer, m, inner]`.
 pub(super) fn take(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     let (n, m, inner) = (p[0] as usize, p[1] as usize, p[2] as usize);
     let (a, idx) = (xs[0], bytemuck::cast_slice::<u32, i32>(xs[1]));
-    out.par_chunks_mut(PART)
-        .enumerate()
-        .for_each(|(part, dst)| {
-            for (k, v) in dst.iter_mut().enumerate() {
-                let i = part * PART + k;
-                *v = a[(i / (m * inner) * n + wrap(idx[i], n)) * inner + i % inner];
+    // A whole column at once, or a row of all the columns.
+    let (line, per) = if inner == 1 { (m, 1) } else { (inner, m) };
+    lines(out, line, |l, dst| {
+        let block = &a[l / per * n * inner..][..n * inner];
+        let idx = &idx[l * line..][..line];
+        if inner == 1 {
+            dst.iter_mut().zip(idx).for_each(|(v, &j)| *v = block[wrap(j, n)]);
+        } else {
+            for (c, (v, &j)) in dst.iter_mut().zip(idx).enumerate() {
+                *v = block[wrap(j, n) * inner + c];
             }
-        });
+        }
+    });
 }
 
 /// How [`scatter`] combines one more value `v` into `w`.
@@ -124,32 +127,34 @@ fn columns<T: Copy + Send + Sync>(
     f: impl Fn(T, T) -> T + Sync,
 ) {
     let [n, m, inner] = sizes.map(|v| v as usize);
-    // Tasks own a run of columns of one block, so writes never overlap.
-    let width = inner.min(PART);
+    // Tasks own a run of columns of one block, so writes never overlap, and as few as fit in the
+    // cache next to the thread, since they land on any row.
+    let width = (CACHED / n).max(16).min(inner);
     let runs = inner.div_ceil(width);
-    let blocks: Vec<&mut [T]> = out.chunks_mut(n * inner).collect();
-    let shared: Vec<_> = blocks
-        .into_iter()
-        .map(std::sync::Mutex::new)
-        .collect();
-    (0..shared.len() * runs).into_par_iter().for_each(|task| {
+    let few = (PART / (n.max(m) * width)).max(1);
+    assert!(out.len() == own.len() && own.len().is_multiple_of(n * inner));
+    let tasks = out.len() / (n * inner) * runs;
+    let out = crate::backend::cpu::Ptr(out.as_mut_ptr());
+    (0..tasks).into_par_iter().with_min_len(few).for_each_init(Vec::new, |acc, task| {
         let (o, run) = (task / runs, task % runs);
         let cols = run * width..((run + 1) * width).min(inner);
         let base = o * n * inner;
-        let mut acc = Vec::with_capacity(n * cols.len());
+        acc.clear();
         for j in 0..n {
             acc.extend_from_slice(&own[base + j * inner..][cols.clone()]);
         }
         for k in 0..m {
             let row = (o * m + k) * inner;
-            for (c, col) in cols.clone().enumerate() {
-                let w = &mut acc[wrap(idx[row + col], n) * cols.len() + c];
-                *w = f(*w, src[row + col]);
+            let (idx, src) = (&idx[row..][cols.clone()], &src[row..][cols.clone()]);
+            for (c, (&j, &v)) in idx.iter().zip(src).enumerate() {
+                let w = &mut acc[wrap(j, n) * cols.len() + c];
+                *w = f(*w, v);
             }
         }
-        let mut block = shared[o].lock().unwrap();
         for (j, values) in acc.chunks(cols.len()).enumerate() {
-            block[j * inner..][cols.clone()].copy_from_slice(values);
+            // SAFETY: inside `out`, as asserted, and no other task has these columns of this block.
+            let line = unsafe { out.part(base + j * inner + cols.start, cols.len()) };
+            line.copy_from_slice(values);
         }
     });
 }

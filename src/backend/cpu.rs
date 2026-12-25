@@ -737,10 +737,58 @@ fn gather_into<T: Pod + Send + Sync>(a: &[T], sizes: &[usize], st: &[usize], out
     for_rows(out, sizes[sizes.len() - 1], |s, c| gather_rows(a, sizes, st, s, c));
 }
 
+/// Transposes: element `c` of row `r` of `out` is `a[c * step + r]`.
+fn turn<T: Pod>(a: &[T], step: usize, out: &mut [T], row: usize) {
+    fn few<T: Pod, const N: usize>(a: &[T], step: usize, out: &mut [T]) {
+        let rows = out.len() / N;
+        let from: [&[T]; N] = std::array::from_fn(|c| &a[c * step..][..rows]);
+        for (r, line) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
+            for (o, a) in line.iter_mut().zip(from) {
+                *o = a[r];
+            }
+        }
+    }
+    match row {
+        2 => return few::<T, 2>(a, step, out),
+        3 => return few::<T, 3>(a, step, out),
+        4 => return few::<T, 4>(a, step, out),
+        _ => {}
+    }
+    // Lines a power of two apart fall in the same few places of the cache, so each is read once, into
+    // a block next to the others.
+    const N: usize = 16;
+    let mut block = [T::zeroed(); N * N];
+    for (r, lines) in out.chunks_mut(N * row).enumerate() {
+        let rows = lines.len() / row;
+        for c in (0..row).step_by(N) {
+            let columns = N.min(row - c);
+            for k in 0..columns {
+                block[k * N..][..rows].copy_from_slice(&a[(c + k) * step + r * N..][..rows]);
+            }
+            for (i, line) in lines.chunks_exact_mut(row).enumerate() {
+                let line = &mut line[c..c + columns];
+                line.iter_mut().zip(block[i..].iter().step_by(N)).for_each(|(o, &x)| *o = x);
+            }
+        }
+    }
+}
+
 /// The rows of [`gather_into`] from element `s` on.
 fn gather_rows<T: Pod>(a: &[T], sizes: &[usize], st: &[usize], s: usize, out: &mut [T]) {
     let last = sizes.len() - 1;
     let (row, step) = (sizes[last], st[last]);
+    if last > 0 && st[last - 1] == 1 && step > 1 {
+        // Consecutive rows are the columns of the source.
+        let (mut line, mut rest) = (s / row, out);
+        while !rest.is_empty() {
+            let run = (sizes[last - 1] - line % sizes[last - 1]).min(rest.len() / row);
+            let (part, after) = rest.split_at_mut(run * row);
+            turn(&a[row_offset(line, &sizes[..last], &st[..last])..], step, part, row);
+            line += run;
+            rest = after;
+        }
+        return;
+    }
     for (i, line) in out.chunks_mut(row).enumerate() {
         let src = &a[row_offset(s / row + i, &sizes[..last], &st[..last])..];
         match step {

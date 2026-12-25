@@ -164,6 +164,20 @@ fn common_axes(a: &View, b: &View) -> Option<(Vec<usize>, Vec<usize>, Vec<usize>
 mod tests {
     use super::*;
 
+    /// Rows and columns around the blocks of 16, alone and after other axes, against an index.
+    #[test]
+    fn transposed_views_agree_with_an_index() {
+        for (outer, rows, row) in [(1, 1, 5), (3, 17, 2), (2, 40, 3), (2, 33, 4), (3, 15, 16), (2, 16, 17), (3, 100, 31), (2, 300, 257), (1, 1024, 512)] {
+            let n = outer * rows * row;
+            let a: Vec<u32> = (0..n as u32).collect();
+            let (sizes, st) = ([outer, rows, row], [rows * row, 1, rows]);
+            let mut out = vec![0; n];
+            gather_into(&a, &sizes, &st, &mut out);
+            let want = (0..n).map(|i| (i / (rows * row) * st[0] + i / row % rows + i % row * rows) as u32);
+            assert!(out.iter().copied().eq(want), "{outer} {rows} {row}");
+        }
+    }
+
     fn is_pending(b: &Buf) -> bool {
         b.downcast_ref::<Pending>().is_some_and(|p| p.ready.get().is_none())
     }
