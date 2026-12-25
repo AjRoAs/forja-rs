@@ -1,0 +1,152 @@
+//! The kernels of `backend/window.rs` that take another form here than an item for each result: an item
+//! of a maximum gives several lines, which share what they read, and others have two results or take
+//! several launches.
+
+use super::*;
+
+/// Lines of the result that an item of [`peaks`] gives, one above the other.
+const LINES: usize = 4;
+/// Most values of a window for a single pass over both axes. Longer ones go down and then across.
+const WHOLE: usize = 36;
+
+/// The largest values of windows with stride 1 down. The parameters of `window_max` from `p[2]` on:
+/// h, w, kh, kw, sh, sw, dh, dw, top, left, lh, lw. Before the image positions wrap around to large ones.
+const PEAKS: &str = "let h = p[2]; let w = p[3]; let kh = p[4]; let lh = p[12]; let lw = p[13]; let blocks = p[14];
+let x0 = i % lw * p[7] - p[11]; let y = i / lw % blocks * 4u; let plane = i / lw / blocks;
+let base = plane * h * w; let line = vec4<u32>(0u, 1u, 2u, 3u);
+// Chrome takes no infinity that it can compute itself.
+var r = vec4<f32>(bitcast<f32>(p[15]));
+for (var u = 0u; u < kh + 3u; u++) {
+    let yy = y + u - p[10];
+    if (yy >= h) { continue; }
+    var m = bitcast<f32>(p[15]);
+    for (var v = 0u; v < p[5]; v++) {
+        let xx = x0 + v * p[9];
+        if (xx < w) { m = mx(a[base + yy * w + xx], m); }
+    }
+    // Line q reads from its own row on.
+    let sees = (vec4<u32>(u) >= line) & (vec4<u32>(u) < line + kh);
+    if (is_nan(m)) { r = select(r, vec4<f32>(m), sees); }
+    else { r = select(r, vec4<f32>(m), sees & ((r < vec4<f32>(m)) & !nans(r))); }
+}
+for (var q = 0u; q < min(4u, lh - y); q++) { o[(plane * lh + y + q) * lw + i % lw] = r[q]; }";
+
+const NANS: &str = "fn nans(x: vec4<f32>) -> vec4<bool> { return (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u); }\n";
+
+/// `[places, values]` straight to `o`, and a bit in `seen` for every place: its last word is not 0 after
+/// two values on the same one. `p[2]`: places of a line that are given, of a line, words of the bits.
+const PLACE: &str = "let k = i / p[2] * p[3] + min(u32(max(at[i], 0)), p[3] - 1u);
+o[k] = v[i];
+let bit = 1u << (k % 32u);
+if ((atomicOr(&seen[k / 32u], bit) & bit) != 0u) { atomicStore(&seen[p[4]], 1u); }";
+
+/// After [`PLACE`], if a place was taken twice: the words of `o` to 0, the largest `i + 1` of each place,
+/// and then its value. Otherwise they end at once, and take so few items that it costs nothing.
+const AGAIN: [&str; 3] = [
+    "for (var k = i * RUN; k < min((i + 1u) * RUN, p[5]); k++) { atomicStore(&o[k], 0u); }",
+    "for (var j = i * RUN; j < min((i + 1u) * RUN, p[5]); j++) {
+    atomicMax(&o[j / p[2] * p[3] + min(u32(max(at[j], 0)), p[3] - 1u)], j + 1u);
+}",
+    "for (var k = i * RUN; k < min((i + 1u) * RUN, p[5]); k++) {
+    let j = atomicLoad(&o[k]);
+    if (j != 0u) { atomicStore(&o[k], v[j - 1u]); }
+}",
+];
+/// Words that an item of [`AGAIN`] goes through.
+const RUN: usize = 32;
+
+/// A shader over the read and write buffer `o` and `bufs`, for the items of [`grid`].
+fn shader(out: &str, bufs: &[(&str, &str, &str)], functions: &str, body: &str) -> String {
+    let mut s = header(out, &[]);
+    for (k, (access, name, ty)) in bufs.iter().enumerate() {
+        s += &format!("@group(0) @binding({}) var<storage, {access}> {name}: array<{ty}>;\n", k + 2);
+    }
+    s + functions
+        + &format!(
+            "@compute @workgroup_size({GROUP})\nfn main(@builtin(global_invocation_id) g: vec3<u32>) {{\nlet i = g.x + g.y * p[0];\n{LEAVE}{body}\n}}"
+        )
+}
+
+impl Gpu {
+    /// The kernels of `window.rs` that go another way here, or `None`.
+    pub(super) fn windows(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], len: usize) -> Option<Buf> {
+        match (&*k.name, inputs) {
+            ("window_max", &[x]) if k.wgsl.is_some() => self.window_peaks(x, params.try_into().ok()?, len),
+            ("window_unpool", &[at, v]) => Some(self.window_unpool([at, v], params.try_into().ok()?, len)),
+            _ => None,
+        }
+    }
+
+    fn window_peaks(&self, x: &Buf, p: [u32; 12], len: usize) -> Option<Buf> {
+        let [h, w, kh, kw, sh, sw, dh, dw, top, left, lh, lw] = p;
+        let whole = (kh * kw) as usize <= WHOLE;
+        if sh != 1 || dh != 1 || kh == 1 || len == 0 {
+            return None;
+        }
+        let (kw, across, left_now, dw_now) = if whole { (kw, lw, left, dw) } else { (1, w, 0, 1) };
+        let sw_now = if whole { sw } else { 1 };
+        let lines = len / lw as usize * across as usize;
+        let blocks = (lh as usize).div_ceil(LINES);
+        let items = lines / lh as usize * blocks;
+        let size = grid(items);
+        let mut v = vec![size[0] * GROUP as u32, items as u32];
+        v.extend([h, w, kh, kw, sh, sw_now, dh, dw_now, top, left_now, lh, across]);
+        v.extend([blocks as u32, f32::NEG_INFINITY.to_bits()]);
+        let source = || elementwise("f32", &[("a", "f32")], PEAKS) + NAN_FN + NANS;
+        let y = self.run("window_peaks", source, &[raw(x)], v, lines, size);
+        if whole {
+            return Some(y);
+        }
+        let rest = [lh, w, 1, p[3], 1, sw, 1, dw, 0, left, lh, lw];
+        self.custom(crate::backend::window::max(), &[&y], &rest, len)
+    }
+
+    /// The values go straight to their places, which only gives the last one of each if none repeats.
+    /// Nothing is read to find out, because browsers cannot wait for it.
+    fn window_unpool(&self, [at, v]: [&Buf; 2], [n, plane]: [u32; 2], len: usize) -> Buf {
+        let count = len / plane as usize * n as usize;
+        let words = len.div_ceil(32);
+        let clear = |len: usize| {
+            let size = grid_in(WIDE_GROUP, len);
+            let source = || elementwise_in(WIDE_GROUP, "u32", &[], "o[i] = 0u;");
+            self.run("clear_wide", source, &[], vec![size[0] * WIDE_GROUP as u32, len as u32], len, size)
+        };
+        let (out, seen) = (clear(len), clear(words + 1));
+        let run = |key: &str, items: usize, last: usize, inputs: &[&wgpu::Buffer], source: &dyn Fn() -> String| {
+            let size = grid(items);
+            let p = vec![size[0] * GROUP as u32, items as u32, n, plane, words as u32, last as u32];
+            self.run_into(key, source, raw(&out), inputs, p, size);
+        };
+        run("window_place", count, 0, &[raw(&seen), raw(at), raw(v)], &|| {
+            let bufs = [("read_write", "seen", "atomic<u32>"), ("read", "at", "i32"), ("read", "v", "u32")];
+            shader("u32", &bufs, "", PLACE)
+        });
+        // What each step goes through, and what it reads besides `seen`.
+        let steps = [(len, None), (count, Some((at, ("read", "at", "i32")))), (len, Some((v, ("read", "v", "u32"))))];
+        for (step, (all, other)) in steps.into_iter().enumerate() {
+            let bufs: Vec<_> = std::iter::once(raw(&seen)).chain(other.map(|o| raw(o.0))).collect();
+            run(&format!("window_again_{step}"), all.div_ceil(RUN), all, &bufs, &|| {
+                let names: Vec<_> = std::iter::once(("read", "seen", "u32")).chain(other.map(|o| o.1)).collect();
+                let body = AGAIN[step].replace("RUN", &format!("{RUN}u"));
+                shader("atomic<u32>", &names, "", &format!("if (seen[p[4]] == 0u) {{ return; }}\n{body}"))
+            });
+        }
+        out
+    }
+
+    /// [`Backend::max_positions`].
+    pub(super) fn window_both(&self, a: &Buf, windows: &[u32; 12], len: usize) -> Option<[Buf; 2]> {
+        let w = crate::backend::window::arg().wgsl.as_ref()?;
+        let at: Buf = Arc::new(self.alloc(len));
+        let size = grid(len);
+        let mut p = vec![size[0] * GROUP as u32, len as u32];
+        p.extend(windows);
+        let source = || {
+            let functions = format!("fn param(k: u32) -> u32 {{ return p[2u + k]; }}\n{}\n", w.functions);
+            let bufs = [("read", "a", "f32"), ("read_write", "place", "u32")];
+            shader("f32", &bufs, &functions, &w.body.replace("o[i] = at;", "o[i] = m; place[i] = at;"))
+        };
+        let values = self.run("window_both", source, &[raw(a), raw(&at)], p, len, size);
+        Some([values, at])
+    }
+}

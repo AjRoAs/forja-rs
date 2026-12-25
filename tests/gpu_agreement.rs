@@ -812,7 +812,7 @@ fn groups_on_the_cpu_agree_with_each_one_alone() {
 fn max_pooling_agrees_with_a_loop() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(35);
-    let cases: [(&[usize], &[usize], usize, usize); 10] = [
+    let cases: [(&[usize], &[usize], usize, usize); 13] = [
         (&[2, 3, 1, 50], &[1, 2], 2, 0),
         (&[2, 3, 1, 51], &[1, 5], 1, 2),
         (&[1, 2, 1, 40], &[1, 3], 4, 1),
@@ -823,6 +823,10 @@ fn max_pooling_agrees_with_a_loop() {
         (&[2, 2, 13, 17], &[3, 2], 2, 1),
         (&[1, 2, 6, 5], &[6, 5], 1, 0),
         (&[1, 2, 9, 9], &[1, 1], 1, 0),
+        // Down and then across, and more lines than an item gives.
+        (&[2, 2, 13, 17], &[7, 7], 1, 3),
+        (&[2, 3, 14, 11], &[3, 3], 1, 1),
+        (&[1, 2, 40, 33], &[9, 5], 1, 2),
     ];
     for (shape, kernel, stride, pad) in cases {
         let line = kernel[0] == 1 && shape[2] == 1;
@@ -1092,5 +1096,36 @@ fn samples_in_one_pass_agree_with_the_composition() {
         let v = on(&Tensor::from_vec((1..=n).map(|i| i as f32).collect(), &[2, 2, 3, 4], &cpu));
         let at = Tensor::from_i32(at, &[2, 2, 3, 4], &d);
         near("max_unpool", v.max_unpool(&at, &[5, 8]), v.requires_grad().max_unpool(&at, &[5, 8]));
+    }
+}
+
+/// Places that repeat take the last of their values, also next to planes where none does, and places out of
+/// the plane count as its ends.
+#[test]
+fn unpooling_keeps_the_last_of_repeated_places() {
+    let mut rng = Rng::new(41);
+    let (planes, n, plane) = (6, 500, 1200);
+    for repeats in [false, true] {
+        let draw = Tensor::uniform(&[planes, plane], 0.0, 1.0, &mut rng, &Device::cpu()).to_vec();
+        let mut at = vec![];
+        for line in draw.chunks(plane) {
+            // The order of random numbers: places that are all different.
+            let mut order: Vec<i32> = (0..plane as i32).collect();
+            order.sort_by(|&a, &b| line[a as usize].total_cmp(&line[b as usize]));
+            at.extend_from_slice(&order[..n]);
+        }
+        if repeats {
+            (0..n).for_each(|k| at[3 * n + k] /= 7);
+        }
+        let v: Vec<f32> = (0..planes * n).map(|k| k as f32 + 1.0).collect();
+        let mut want = vec![0.0; planes * plane];
+        for (k, (&p, &v)) in at.iter().zip(&v).enumerate() {
+            want[k / n * plane + p as usize] = v;
+        }
+        for d in devices() {
+            let shape = [2, planes / 2, 20, n / 20];
+            let (at, v) = (Tensor::from_i32(at.clone(), &shape, &d), Tensor::from_vec(v.clone(), &shape, &d));
+            assert_eq!(v.max_unpool(&at, &[30, plane / 30]).to_vec(), want, "repeats {repeats} on {d:?}");
+        }
     }
 }

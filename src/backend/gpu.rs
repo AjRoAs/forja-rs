@@ -39,6 +39,7 @@ mod units;
 #[cfg(not(target_arch = "wasm32"))]
 mod upload;
 mod vector;
+mod windows;
 mod few;
 mod implicit;
 mod packed;
@@ -2962,6 +2963,9 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     fn max_pool2d_grad(&self, x: &Buf, y: &Buf, g: &Buf, w: Windows) -> Option<Buf> {
         Some(self.pool_grad(x, y, g, w))
     }
+    fn max_positions(&self, a: &Buf, windows: &[u32; 12], len: usize) -> Option<[Buf; 2]> {
+        self.window_both(a, windows, len)
+    }
     fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
         Some(self.depthwise_pass(a, b, f, pass))
     }
@@ -3056,6 +3060,9 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
         if super::sequences::is_attend_tiles(k) {
             return self.attention_tiles(inputs, params, out_words);
+        }
+        if let Some(y) = self.windows(k, inputs, params, out_words) {
+            return Some(y);
         }
         let w = k.wgsl.as_ref()?;
         // llvmpipe rounds `fma` twice, which changes the numbers of a seed. The host has the same

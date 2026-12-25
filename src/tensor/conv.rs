@@ -866,7 +866,9 @@ impl Tensor {
         };
         let [h, w, kh, kw, sh, sw, dh, dw, ph, pw, lh, lw] = params;
         let len = numel(&shape);
-        let buf = if kh.min(kw) > 1 && kh * kw >= 16 && sh == 1 {
+        // Vulkan has a pass for both, which gives several lines at a time.
+        let whole = self.device().id().starts_with("gpu") && kh * kw <= 36 && dh == 1;
+        let buf = if kh.min(kw) > 1 && kh * kw >= 16 && sh == 1 && !whole {
             let lines = len / lw as usize * w as usize;
             let down = run(&self.0.buf, [h, w, kh, 1, sh, 1, dh, 1, ph, 0, lh, w], lines)?;
             run(&down, [lh, w, 1, kw, 1, sw, 1, dw, 0, pw, lh, lw], len)?
