@@ -27,7 +27,7 @@ fn is_split(device: &Device) -> bool {
 fn race(weights: &Tensor, classes: usize, draws: usize, s: Stream) -> Option<Buf> {
     /// Parts competing at once below which much of a large GPU is idle, and the most that one of
     /// them goes through.
-    const ITEMS: usize = 4096;
+    const ITEMS: usize = 16384;
     const LONGEST: usize = 1024;
     let lines = weights.len() / classes * draws;
     let (mut n, mut from) = (classes, None);

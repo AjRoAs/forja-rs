@@ -279,6 +279,28 @@ fn classes_follow_their_weights() {
     }
 }
 
+/// Weights with every exponent there is, from the least normal number to the largest.
+#[test]
+fn classes_of_any_weight() {
+    const ROWS: usize = 20_000;
+    let row: Vec<f32> = (-126..=127).map(|e| 2f32.powi(e)).collect();
+    let devices = devices();
+    let of = |d: &Device| {
+        let weights = Tensor::from_vec(row.repeat(ROWS), &[ROWS, row.len()], d);
+        weights.categorical(1, &mut Rng::new(8)).to_vec_i32()
+    };
+    let want = of(&devices[0]);
+    for (below, p) in [(0, 0.5), (1, 0.25), (2, 0.125), (3, 0.0625)] {
+        let class = (row.len() - 1 - below) as i32;
+        let n = want.iter().filter(|&&c| c == class).count() as f64;
+        let spread = (ROWS as f64 * p * (1.0 - p)).sqrt();
+        assert!((n - ROWS as f64 * p).abs() < 5.0 * spread, "{n} of {class}");
+    }
+    for dev in &devices[1..] {
+        assert!(of(dev) == want, "{dev:?}");
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn wrong_weights_are_refused() {

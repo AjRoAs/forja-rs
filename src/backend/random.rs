@@ -27,6 +27,8 @@ const MIX: [u32; 2] = [0x85EB_CA6B, 0xC2B2_AE35];
 const UNIT: f32 = 1.0 / (1 << 24) as f32;
 /// Bits of `sqrt(0.5)`.
 const HALF_ROOT: u32 = 0x3F35_04F3;
+/// Less the bits of a number, those of about its inverse.
+const INVERSE: u32 = 0x7EF3_11C7;
 /// `-2 ln 2`.
 const LN: f32 = -2.0 * std::f32::consts::LN_2;
 /// `-2 ln(1 + t) / t` between `sqrt(0.5) - 1` and `sqrt(2) - 1`, highest power first, to 6e-8.
@@ -133,19 +135,29 @@ fn horner<const N: usize>(c: &[f32; N], x: f32) -> f32 {
     y
 }
 
-/// `-2 ln(x / 2^shift)` from the bits of a positive `x`.
-#[inline(always)]
-fn fall(x: u32, shift: i32) -> f32 {
-    let e = x.wrapping_sub(HALF_ROOT) as i32 >> 23;
-    let t = f32::from_bits(x.wrapping_sub((e as u32) << 23)) - 1.0;
-    fma((e - shift) as f32, LN, t * horner(&LOG, t))
-}
-
 /// `-2 ln u` for `u = (a + 0.5) / 2^32`: a waiting time, with exponential distribution.
 #[inline(always)]
 fn wait(a: u32) -> f32 {
-    let f = fma((a >> 8) as i32 as f32, 256.0, (a & 255) as i32 as f32 + 0.5);
-    fall(f.to_bits(), 32)
+    let x = fma((a >> 8) as i32 as f32, 256.0, (a & 255) as i32 as f32 + 0.5).to_bits();
+    let e = x.wrapping_sub(HALF_ROOT) as i32 >> 23;
+    let t = f32::from_bits(x.wrapping_sub((e as u32) << 23)) - 1.0;
+    fma((e - 32) as f32, LN, t * horner(&LOG, t))
+}
+
+/// A number that grows with `time / weight`, from the bits of a positive normal `weight`: the bits of
+/// the quotient by its mantissa, less its exponent. Those of a positive float have its order, and there
+/// is room for any exponent.
+#[inline(always)]
+fn turn(time: f32, weight: u32) -> i32 {
+    let m = f32::from_bits(weight & 0x7F_FFFF | 0x3F80_0000);
+    // The inverse of `m`: 12 % off, 2e-3, and then all its digits.
+    let y = f32::from_bits(INVERSE.wrapping_sub(m.to_bits()));
+    let e = fma(-m, y, 1.0);
+    let y = fma(y, fma(e, e, e), y);
+    let e = fma(-m, y, 1.0);
+    let y = fma(y, fma(e, e, e), y);
+    let quotient = (time * y).to_bits() & 0x7FFF_FFFF;
+    quotient.wrapping_sub(weight & 0x7F80_0000) as i32
 }
 
 /// `sqrt(-2 ln u)`, as above.
@@ -403,13 +415,20 @@ fn c_functions() -> String {
          FN float random_unit(idx i, idx start, idx step, idx twist) {{\n\
              return (float)(int)(random_mix(i * step + start, twist) >> 8) * {UNIT:?}f;\n\
          }}\n\
-         FN float random_fall(idx x, int shift) {{\n\
+         FN float random_wait(idx a) {{\n\
+             idx x = AS_BITS(ONCE((float)(int)(a >> 8), 256.0f, (float)(int)(a & 255u) + 0.5f));\n\
              int e = (int)(x - {HALF_ROOT:#x}u) >> 23;\n\
              float t = AS_FLOAT(x - ((idx)e << 23)) - 1.0f;\n\
-             return ONCE((float)(e - shift), {LN:?}f, t * {log});\n\
+             return ONCE((float)(e - 32), {LN:?}f, t * {log});\n\
          }}\n\
-         FN float random_wait(idx a) {{\n\
-             return random_fall(AS_BITS(ONCE((float)(int)(a >> 8), 256.0f, (float)(int)(a & 255u) + 0.5f)), 32);\n\
+         FN int random_turn(float time, idx weight) {{\n\
+             float m = AS_FLOAT((weight & 0x7fffffu) | 0x3f800000u);\n\
+             float y = AS_FLOAT({INVERSE:#x}u - AS_BITS(m));\n\
+             float e = ONCE(-m, y, 1.0f);\n\
+             y = ONCE(y, ONCE(e, e, e), y);\n\
+             e = ONCE(-m, y, 1.0f);\n\
+             y = ONCE(y, ONCE(e, e, e), y);\n\
+             return (int)((AS_BITS(time * y) & 0x7fffffffu) - (weight & 0x7f800000u));\n\
          }}\n\
          FN float random_gauss(idx i, idx start, idx step, idx twist) {{\n\
              idx odd = i & 1u, at = (i - odd) * step + start;\n\
@@ -446,13 +465,20 @@ fn wgsl_functions() -> String {
          fn random_unit(i: u32, start: u32, pace: u32, twist: u32) -> f32 {{\n\
              return f32(random_mix(i * pace + start, twist) >> 8u) * {UNIT:?};\n\
          }}\n\
-         fn random_fall(x: u32, shift: i32) -> f32 {{\n\
+         fn random_wait(a: u32) -> f32 {{\n\
+             let x = bitcast<u32>(fma(f32(a >> 8u), 256.0, f32(a & 255u) + 0.5));\n\
              let e = bitcast<i32>(x - {HALF_ROOT:#x}u) >> 23u;\n\
              let t = bitcast<f32>(x - (bitcast<u32>(e) << 23u)) - 1.0;\n\
-             return fma(f32(e - shift), {LN:?}, t * {log});\n\
+             return fma(f32(e - 32), {LN:?}, t * {log});\n\
          }}\n\
-         fn random_wait(a: u32) -> f32 {{\n\
-             return random_fall(bitcast<u32>(fma(f32(a >> 8u), 256.0, f32(a & 255u) + 0.5)), 32);\n\
+         fn random_turn(time: f32, weight: u32) -> i32 {{\n\
+             let m = bitcast<f32>((weight & 0x7fffffu) | 0x3f800000u);\n\
+             var y = bitcast<f32>({INVERSE:#x}u - bitcast<u32>(m));\n\
+             var e = fma(-m, y, 1.0);\n\
+             y = fma(y, fma(e, e, e), y);\n\
+             e = fma(-m, y, 1.0);\n\
+             y = fma(y, fma(e, e, e), y);\n\
+             return bitcast<i32>((bitcast<u32>(time * y) & 0x7fffffffu) - (weight & 0x7f800000u));\n\
          }}\n\
          fn random_pair(i: u32, start: u32, pace: u32, twist: u32) -> vec2<f32> {{\n\
              let at = i * pace + start;\n\
@@ -482,7 +508,7 @@ fn wgsl_functions() -> String {
 /// Draws a class for each of several lines, with the weights of its row as probabilities.
 ///
 /// Every class of a line waits for a random time, shorter on average the larger its weight, and the
-/// first one wins: `-ln(u) / weight`, compared by its logarithm. Nothing has to be added up, so a line
+/// first one wins: `-ln(u) / weight`, compared by [`turn`]. Nothing has to be added up, so a line
 /// can be cut into parts of any size, whose winners compete again in the next pass, and the result does
 /// not depend on it.
 #[derive(Clone, Copy, Debug)]
@@ -555,8 +581,7 @@ const PICK_C: &str = "KERNEL random_pick(GLOBAL int* o, GLOBAL const float* a, G
     idx classes = PARAM(3), n = PARAM(5), line = i / PARAM(6), j = i % PARAM(6) * PARAM(7);
     idx end = n - j < PARAM(7) ? n : j + PARAM(7), first = line * classes;
     GLOBAL const float* w = a + line / PARAM(4) * classes;
-    int best = -2;
-    float least = 0.0f;
+    int best = -2, least = 0;
     for (; j < end; j++) {
         int c = PARAM(8) ? (int)j : b[line * n + j];
         if (c == -2) continue;
@@ -564,8 +589,7 @@ const PICK_C: &str = "KERNEL random_pick(GLOBAL int* o, GLOBAL const float* a, G
         idx x = AS_BITS(w[c]);
         if (x < 0x00800000u || x == 0x80000000u) continue;
         if (x >= 0x7f800000u) { best = -1; break; }
-        idx s = AS_BITS(random_wait(random_mix((first + (idx)c) * PARAM(1) + PARAM(0), PARAM(2)))) & 0x7fffffffu;
-        float key = random_fall(x, 0) - random_fall(s, 0);
+        int key = random_turn(random_wait(random_mix((first + (idx)c) * PARAM(1) + PARAM(0), PARAM(2))), x);
         if (best < 0 || key < least) { best = c; least = key; }
     }
     o[i] = best;
@@ -578,7 +602,7 @@ const PICK_WGSL: &str = "let classes = param(3u); let n = param(5u); let line = 
     let end = select(j + param(7u), n, n - j < param(7u));
     let row = line / param(4u) * classes;
     var best = -2;
-    var least = 0.0;
+    var least = 0;
     for (; j < end; j++) {
         var c = i32(j);
         if (!first) { c = b[line * n + j]; }
@@ -587,8 +611,7 @@ const PICK_WGSL: &str = "let classes = param(3u); let n = param(5u); let line = 
         let x = bitcast<u32>(a[row + u32(c)]);
         if (x < 0x00800000u || x == 0x80000000u) { continue; }
         if (x >= 0x7f800000u) { best = -1; break; }
-        let s = bitcast<u32>(random_wait(random_mix((line * classes + u32(c)) * pace + start, twist))) & 0x7fffffffu;
-        let key = random_fall(x, 0) - random_fall(s, 0);
+        let key = random_turn(random_wait(random_mix((line * classes + u32(c)) * pace + start, twist)), x);
         if (best < 0 || key < least) { best = c; least = key; }
     }
     o[i] = best;";
@@ -609,7 +632,7 @@ fn pick<const FMA: bool>(weights: &[f32], from: &[u32], p: &[u32], at: usize, ou
         let end = n.min(start + fan);
         let row = &weights[line / draws * classes..][..classes];
         let first = (line as u32).wrapping_mul(p[3]);
-        let (mut best, mut least) = (NOBODY, f32::INFINITY);
+        let (mut best, mut least) = (NOBODY, i32::MAX);
         let mut j = start;
         while j < end {
             let len = BLOCK.min(end - j);
@@ -628,22 +651,19 @@ fn pick<const FMA: bool>(weights: &[f32], from: &[u32], p: &[u32], at: usize, ou
                     };
                 }
             }
-            let mut keys = [0.0f32; BLOCK];
+            let mut keys = [0i32; BLOCK];
             let mut wrong = 0;
             for l in 0..BLOCK {
                 let none = x[l] < 0x0080_0000 || x[l] == 0x8000_0000;
                 wrong |= (!none && x[l] >= 0x7F80_0000) as u32;
-                let time = wait(s.bits(first.wrapping_add(c[l]))).to_bits() & 0x7FFF_FFFF;
-                let key = fall(x[l], 0) - fall(time, 0);
-                keys[l] = if none { f32::INFINITY } else { key };
+                let key = turn(wait(s.bits(first.wrapping_add(c[l]))), x[l]);
+                keys[l] = if none { i32::MAX } else { key };
             }
             if wrong != 0 {
                 best = WRONG;
                 break;
             }
-            let low = keys
-                .iter()
-                .fold(f32::INFINITY, |a, &b| if b < a { b } else { a });
+            let low = keys.iter().copied().fold(i32::MAX, i32::min);
             if low < least {
                 let l = keys
                     .iter()
