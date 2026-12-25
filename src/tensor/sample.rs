@@ -172,6 +172,24 @@ fn bilinear(x: &Tensor, [ys, xs]: [&Tensor; 2], [h, w]: [usize; 2]) -> Option<Te
     Some(Tensor::leaf(x.device(), buf, vec![n, c, p], false))
 }
 
+/// [`Tensor::grid_sample`] of an image of two axes in one pass, as `[n, c, points]`.
+fn grid_direct(x: &Tensor, grid: &Tensor, mode: GridMode, padding: GridPadding, align: bool) -> Option<Tensor> {
+    let &[n, c, h, w] = x.shape() else { return None };
+    let p = grid.len() / 2 / n.max(1);
+    let plain = |t: &Tensor| t.dtype() == DType::F32 && !t.0.requires_grad && !t.is_empty();
+    if !(plain(x) && plain(grid)) || u32::try_from(x.len().max(grid.len()).max(n * c * p)).is_err() {
+        return None;
+    }
+    let way = crate::backend::window::way(mode == GridMode::Linear, padding as usize, align);
+    let kernel = match mode {
+        GridMode::Cubic => crate::backend::window::cubic(),
+        _ => crate::backend::window::grid(),
+    };
+    let params = [h as u32, w as u32, c as u32, p as u32, way];
+    let buf = x.device().0.custom(kernel, &[&x.0.buf, &grid.0.buf], &params, n * c * p)?;
+    Some(Tensor::leaf(x.device(), buf, vec![n, c, p], false))
+}
+
 /// Bounds of the reflection of a coordinate: `(min, span)`, as PyTorch's `reflect_coordinates`.
 fn reflection_bounds(size: usize, align_corners: bool) -> (f32, f32) {
     let (lo, hi) = if align_corners {
@@ -186,9 +204,10 @@ fn reflection_bounds(size: usize, align_corners: bool) -> (f32, f32) {
 fn reflect(pos: &Tensor, size: usize, align_corners: bool) -> Tensor {
     let (min, span) = reflection_bounds(size, align_corners);
     if span <= 0.0 {
-        return pos * 0.0;
+        return pos.clamp(0.0, 0.0);
     }
-    let a = (pos - min).abs();
+    // Beyond 2^22 no fraction is left to mirror; below, `flips * span` is exact.
+    let a = (pos.clamp(-4194304.0, 4194304.0) - min).abs();
     let flips = (&a.detach() / span).floor();
     let extra = &a - &(&flips * span);
     let even = (&(&flips * 0.5).floor() * 2.0).eq(&flips);
@@ -221,6 +240,9 @@ impl Tensor {
         let size = self.shape()[2..].to_vec();
         let out = grid.shape()[1..=r].to_vec();
         let p: usize = out.iter().product();
+        if let Some(y) = grid_direct(self, grid, mode, padding, align_corners) {
+            return y.reshape(&[&[n, c][..], &out].concat());
+        }
         let lane = self.float_lane_with(grid);
         let g = grid.to_dtype(lane).reshape(&[n * p, r]);
         let place = |d: usize| {
@@ -279,6 +301,17 @@ impl Tensor {
             theta.shape()
         );
         let spatial = &size[2..];
+        let plain = theta.dtype() == DType::F32 && !theta.0.requires_grad;
+        if let (true, &[h, w]) = (plain, spatial) {
+            let (len, how) = (size[0] * h * w * 2, 1 + u32::from(align_corners));
+            if len > 0 && u32::try_from(len).is_ok() {
+                let kernel = crate::backend::window::affine();
+                let buf = theta.device().0.custom(kernel, &[&theta.0.buf], &[h as u32, w as u32, how], len);
+                if let Some(buf) = buf {
+                    return Tensor::leaf(theta.device(), buf, vec![size[0], h, w, 2], false);
+                }
+            }
+        }
         let line = |s: usize| -> Vec<f64> {
             if s <= 1 {
                 return vec![0.0; s];

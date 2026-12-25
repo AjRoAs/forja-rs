@@ -176,27 +176,290 @@ fn land_on_host(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     out.par_iter_mut().zip(xs[0]).for_each(|(o, &a)| *o = at(a).map_or(0, |k| xs[1][k as usize]));
 }
 
+/// How [`grid`] and [`cubic`] read an image, as their last parameter.
+pub(crate) fn way(linear: bool, padding: usize, align: bool) -> u32 {
+    1 + u32::from(linear) + 2 * padding as u32 + 6 * u32::from(align)
+}
+
+/// The functions of `native/window.c` that place a point.
+const PLACE: &str = "
+fn window_place(g: f32, size: f32, corners: bool) -> f32 {
+    if (corners) { return (g + 1.0) * ((size - 1.0) * 0.5); }
+    return (g + 1.0) * (size * 0.5) - 0.5;
+}
+fn window_clip(v: f32, least: f32, most: f32) -> f32 {
+    if (v < least) { return least; }
+    if (v > most) { return most; }
+    return v;
+}
+fn window_pad(at: f32, size: f32, pad: u32, corners: bool) -> f32 {
+    var v = at;
+    if (pad == 0u) { return v; }
+    if (pad == 2u) {
+        let least = select(-0.5, 0.0, corners); let span = select(size, size - 1.0, corners);
+        if (span <= 0.0) { return window_clip(v, 0.0, 0.0); }
+        let far = abs(window_clip(v, -4194304.0, 4194304.0) - least);
+        let flips = floor(far / span); let extra = far - flips * span;
+        v = select(span - extra + least, extra + least, floor(flips * 0.5) * 2.0 == flips);
+    }
+    return window_clip(v, 0.0, size - 1.0);
+}
+fn window_finite(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) < 0x7f800000u; }
+";
+
+/// Where the point of element `i` falls.
+const POINT: &str = "
+        let h = param(0u); let w = param(1u); let n = param(3u); let how = param(4u) - 1u;
+        let pad = how / 2u % 3u; let corners = how >= 6u;
+        let q = 2u * (i / n / param(2u) * n + i % n);
+        let base = i / n * h * w;
+        var y = window_place(b[q + 1u], f32(h), corners); var x = window_place(b[q], f32(w), corners);
+        var sum = 0.0;";
+
+fn placed(name: &str, cpu: Host, functions: &str, body: &str) -> Kernel {
+    let mut kernel = make(name, cpu, "f32", &["f32"; 2], &format!("{POINT}{body}"));
+    kernel.wgsl.as_mut().unwrap().functions = format!("{PLACE}{functions}");
+    kernel
+}
+
+/// Images `[n, c, h, w]` at the points of a grid `[n, points, 2]`, the nearest element or bilinearly:
+/// `[n, c, points]`. Parameters `[h, w, c, points, way]`.
+pub(crate) fn grid() -> &'static Kernel {
+    static K: OnceLock<Kernel> = OnceLock::new();
+    K.get_or_init(|| {
+        placed("window_grid", grid_on_host, "", "
+        y = window_pad(y, f32(h), pad, corners); x = window_pad(x, f32(w), pad, corners);
+        if (window_finite(y) && window_finite(x)) {
+            if (how % 2u == 0u) {
+                y = round(y); x = round(x);
+                if (y >= 0.0 && y < f32(h) && x >= 0.0 && x < f32(w)) { sum = a[base + u32(y) * w + u32(x)]; }
+            } else if (y > -1.0 && y < f32(h) && x > -1.0 && x < f32(w)) {
+                let fy = floor(y); let fx = floor(x);
+                let ty = y - fy; let tx = x - fx;
+                let y0 = i32(fy); let x0 = i32(fx);
+                let up = y0 >= 0; let down = y0 + 1 < i32(h); let left = x0 >= 0; let right = x0 + 1 < i32(w);
+                let at = i32(base) + y0 * i32(w) + x0;
+                if (up && left) { sum += a[at] * ((1.0 - ty) * (1.0 - tx)); }
+                if (up && right) { sum += a[at + 1] * ((1.0 - ty) * tx); }
+                if (down && left) { sum += a[at + i32(w)] * (ty * (1.0 - tx)); }
+                if (down && right) { sum += a[at + i32(w) + 1] * (ty * tx); }
+            }
+        }
+        o[i] = sum;")
+    })
+}
+
+/// [`grid`] with cubic convolution.
+pub(crate) fn cubic() -> &'static Kernel {
+    static K: OnceLock<Kernel> = OnceLock::new();
+    K.get_or_init(|| {
+        placed("window_cubic", cubic_on_host, "
+fn window_tap(at: f32, size: f32, pad: u32, corners: bool) -> i32 {
+    let v = window_pad(at, size, pad, corners);
+    if (v >= 0.0 && v < size) { return i32(v); }
+    return -1;
+}
+fn window_near(t: f32) -> f32 { return ((1.25 * t - 2.25) * t) * t + 1.0; }
+fn window_far(t: f32) -> f32 { return ((-0.75 * t + 3.75) * t - 6.0) * t + 3.0; }
+fn window_weights(t: f32) -> vec4<f32> {
+    return vec4<f32>(window_far(t + 1.0), window_near(t), window_near(1.0 - t), window_far(2.0 - t));
+}
+", "
+        // The bits as they were read: one driver takes those of a computed infinity for finite.
+        if (window_finite(b[q]) && window_finite(b[q + 1u]) && abs(y) < 3.4e38 && abs(x) < 3.4e38) {
+            let top = floor(y); let left = floor(x);
+            let down = window_weights(y - top); let across = window_weights(x - left);
+            let x0 = window_tap(left - 1.0, f32(w), pad, corners); let x1 = window_tap(left, f32(w), pad, corners);
+            let x2 = window_tap(left + 1.0, f32(w), pad, corners); let x3 = window_tap(left + 2.0, f32(w), pad, corners);
+            for (var u = 0u; u < 4u; u++) {
+                let row = window_tap(top + (f32(u) - 1.0), f32(h), pad, corners);
+                if (row < 0) { continue; }
+                let line = i32(base + u32(row) * w);
+                var part = 0.0;
+                if (x0 >= 0) { part += a[line + x0] * across.x; }
+                if (x1 >= 0) { part += a[line + x1] * across.y; }
+                if (x2 >= 0) { part += a[line + x2] * across.z; }
+                if (x3 >= 0) { part += a[line + x3] * across.w; }
+                sum += part * down[u];
+            }
+        }
+        o[i] = sum;")
+    })
+}
+
+/// The grid of the transforms `[n, 2, 3]` for images of `h` by `w`: `[n, h, w, 2]`. Parameters
+/// `[h, w, 1 or, with aligned corners, 2]`.
+pub(crate) fn affine() -> &'static Kernel {
+    static K: OnceLock<Kernel> = OnceLock::new();
+    K.get_or_init(|| {
+        make("window_affine", affine_on_host, "f32", &["f32"], "
+        let h = param(0u); let w = param(1u); let less = param(2u) - 1u;
+        let k = i / 2u; let line = k / w;
+        var x = 0.0; var y = 0.0;
+        if (w > 1u) { x = f32(i32(2u * (k % w)) - i32(w - 1u)) / f32(w - less); }
+        if (h > 1u) { y = f32(i32(2u * (line % h)) - i32(h - 1u)) / f32(h - less); }
+        let t = line / h * 6u + i % 2u * 3u;
+        o[i] = a[t] * x + a[t + 1u] * y + a[t + 2u];")
+    })
+}
+
+fn affine_on_host(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
+    let theta: &[f32] = bytemuck::cast_slice(xs[0]);
+    let (h, w, less) = (p[0] as usize, p[1] as usize, p[2] as usize - 1);
+    let line = |k: usize, size: usize| match size {
+        1 => 0.0,
+        _ => (2 * k as i64 - (size as i64 - 1)) as f32 / (size - less) as f32,
+    };
+    let across: Vec<f32> = (0..w).map(|k| line(k, w)).collect();
+    out.par_chunks_mut(2 * w).with_min_len((1usize << 14).div_ceil(w)).enumerate().for_each(|(row, out)| {
+        let t = &theta[row / h * 6..][..6];
+        let y = line(row % h, h);
+        let (u, v) = (t[1] * y + t[2], t[4] * y + t[5]);
+        for (o, &x) in out.as_chunks_mut::<2>().0.iter_mut().zip(&across) {
+            *o = [(t[0] * x + u).to_bits(), (t[3] * x + v).to_bits()];
+        }
+    });
+}
+
+/// What `native/window.c` calls `window_place` and `window_pad`, for one axis.
+#[derive(Clone, Copy)]
+struct Place {
+    size: f32,
+    pad: u32,
+    align: bool,
+}
+
+impl Place {
+    fn at(self, g: f32) -> f32 {
+        if self.align { (g + 1.0) * ((self.size - 1.0) * 0.5) } else { (g + 1.0) * (self.size * 0.5) - 0.5 }
+    }
+    fn padded(self, mut v: f32) -> f32 {
+        if self.pad == 0 {
+            return v;
+        }
+        if self.pad == 2 {
+            let (least, span) = if self.align { (0.0, self.size - 1.0) } else { (-0.5, self.size) };
+            if span <= 0.0 {
+                return v.clamp(0.0, 0.0);
+            }
+            let far = (v.clamp(-4194304.0, 4194304.0) - least).abs();
+            let flips = (far / span).floor();
+            let extra = far - flips * span;
+            v = if (flips * 0.5).floor() * 2.0 == flips { extra + least } else { span - extra + least };
+        }
+        v.clamp(0.0, self.size - 1.0)
+    }
+    /// The element at `v`, already whole.
+    fn element(self, v: f32) -> Option<usize> {
+        (v >= 0.0 && v < self.size).then_some(v as usize)
+    }
+}
+
+/// Rows and columns of the last parameter of [`grid`].
+fn places(p: &[u32]) -> [Place; 2] {
+    let how = p[4] - 1;
+    [p[0], p[1]].map(|size| Place { size: size as f32, pad: how / 2 % 3, align: how >= 6 })
+}
+
+const OUT: u32 = u32::MAX;
+
+/// Every plane of `a` read at the points of its image: `value(plane, tap)`, `tap` made once of the
+/// `(y, x)` of each point.
+fn planes<T: Send + Sync>(
+    grid: &[f32],
+    p: &[u32],
+    out: &mut [u32],
+    a: &[f32],
+    tap: impl Fn(f32, f32) -> T + Sync,
+    value: impl Fn(&[f32], &T) -> f32 + Sync,
+) {
+    let [h, w, c, n] = [0, 1, 2, 3].map(|k| p[k] as usize);
+    let points = grid[..2 * (out.len() / c)].as_chunks::<2>().0;
+    let taps: Vec<T> = points.par_iter().with_min_len(1 << 12).map(|&[x, y]| tap(y, x)).collect();
+    out.par_chunks_mut(n).enumerate().for_each(|(plane, out)| {
+        let img = &a[plane * h * w..][..h * w];
+        for (o, tap) in out.iter_mut().zip(&taps[plane / c * n..][..n]) {
+            *o = value(img, tap).to_bits();
+        }
+    });
+}
+
+fn grid_on_host(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
+    let [a, grid]: [&[f32]; 2] = [0, 1].map(|k| bytemuck::cast_slice(xs[k]));
+    let [down, across] = places(p);
+    let (h, w) = (p[0] as usize, p[1] as usize);
+    let read = |img: &[f32], k: u32| img.get(k as usize).copied().unwrap_or(0.0);
+    if (p[4] - 1) % 2 == 0 {
+        let tap = |y: f32, x: f32| {
+            let at = |place: Place, g: f32| place.element(place.padded(place.at(g)).round_ties_even());
+            at(down, y).zip(at(across, x)).map_or(OUT, |(y, x)| (y * w + x) as u32)
+        };
+        return planes(grid, p, out, a, tap, |img, &k| read(img, k));
+    }
+    let tap = |y: f32, x: f32| between(down.padded(down.at(y)), across.padded(across.at(x)), h, w);
+    planes(grid, p, out, a, tap, |img, (at, weight)| (0..4).fold(0.0, |sum, k| sum + read(img, at[k]) * weight[k]));
+}
+
+fn cubic_on_host(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
+    let [a, grid]: [&[f32]; 2] = [0, 1].map(|k| bytemuck::cast_slice(xs[k]));
+    let [down, across] = places(p);
+    let (h, w) = (p[0] as usize, p[1] as usize);
+    // Four elements of an axis and their weights; those outside read the first one, with weight 0.
+    let axis = |v: f32, place: Place| {
+        let first = v.floor();
+        let near = |t: f32| ((1.25 * t - 2.25) * t) * t + 1.0;
+        let far = |t: f32| ((-0.75 * t + 3.75) * t - 6.0) * t + 3.0;
+        let t = v - first;
+        let weights = [far(t + 1.0), near(t), near(1.0 - t), far(2.0 - t)];
+        let mut taps = ([0u32; 4], [0.0f32; 4]);
+        for k in 0..4 {
+            if let Some(at) = place.element(place.padded(first + (k as f32 - 1.0))) {
+                (taps.0[k], taps.1[k]) = (at as u32, weights[k]);
+            }
+        }
+        taps
+    };
+    let tap = |y: f32, x: f32| {
+        let (y, x) = (down.at(y), across.at(x));
+        if y.is_finite() && x.is_finite() { (axis(y, down), axis(x, across)) } else { Default::default() }
+    };
+    planes(grid, p, out, a, tap, |img, ((ys, down), (xs, across))| {
+        assert!(img.len() == h * w);
+        let mut sum = 0.0;
+        for u in 0..4 {
+            if down[u] != 0.0 {
+                let line = &img[ys[u] as usize * w..][..w];
+                let part = |v: usize| if across[v] != 0.0 { line[xs[v] as usize] * across[v] } else { 0.0 };
+                sum += (part(0) + part(1) + part(2) + part(3)) * down[u];
+            }
+        }
+        sum
+    });
+}
+
+/// The neighbours of a point of an image of `h` by `w` read bilinearly, [`OUT`] outside, and their
+/// weights.
+fn between(y: f32, x: f32, h: usize, w: usize) -> ([u32; 4], [f32; 4]) {
+    if !(y > -1.0 && y < h as f32 && x > -1.0 && x < w as f32) {
+        return ([OUT; 4], [0.0; 4]);
+    }
+    let floor = |v: f32| if v < 0.0 { -1 } else { v as i64 };
+    let (y0, x0) = (floor(y), floor(x));
+    let (ty, tx) = (y - y0 as f32, x - x0 as f32);
+    let at = |y: i64, x: i64| {
+        let inside = (0..h as i64).contains(&y) && (0..w as i64).contains(&x);
+        if inside { (y * w as i64 + x) as u32 } else { OUT }
+    };
+    let places = [at(y0, x0), at(y0, x0 + 1), at(y0 + 1, x0), at(y0 + 1, x0 + 1)];
+    (places, [(1.0 - ty) * (1.0 - tx), (1.0 - ty) * tx, ty * (1.0 - tx), ty * tx])
+}
+
 fn sample_on_host(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     let [a, ys, xs]: [&[f32]; 3] = [0, 1, 2].map(|k| bytemuck::cast_slice(xs[k]));
     let [h, w, c, n] = [0, 1, 2, 3].map(|k| p[k] as usize);
-    const OUT: u32 = u32::MAX;
-    // The neighbours of a point and their weights, for all the channels.
-    let taps = |(&y, &x): (&f32, &f32)| {
-        if !(y > -1.0 && y < h as f32 && x > -1.0 && x < w as f32) {
-            return ([OUT; 4], [0.0f32; 4]);
-        }
-        let floor = |v: f32| if v < 0.0 { -1 } else { v as i64 };
-        let (y0, x0) = (floor(y), floor(x));
-        let (ty, tx) = (y - y0 as f32, x - x0 as f32);
-        let at = |y: i64, x: i64| {
-            let inside = (0..h as i64).contains(&y) && (0..w as i64).contains(&x);
-            if inside { (y * w as i64 + x) as u32 } else { OUT }
-        };
-        let places = [at(y0, x0), at(y0, x0 + 1), at(y0 + 1, x0), at(y0 + 1, x0 + 1)];
-        (places, [(1.0 - ty) * (1.0 - tx), (1.0 - ty) * tx, ty * (1.0 - tx), ty * tx])
-    };
     let points = out.len() / c;
-    let taps: Vec<_> = ys[..points].par_iter().zip(&xs[..points]).with_min_len(1 << 12).map(taps).collect();
+    let taps: Vec<_> =
+        ys[..points].par_iter().zip(&xs[..points]).with_min_len(1 << 12).map(|(&y, &x)| between(y, x, h, w)).collect();
     out.par_chunks_mut(n).enumerate().for_each(|(plane, out)| {
         let img = &a[plane * h * w..][..h * w];
         let read = |k: u32| img.get(k as usize).copied().unwrap_or(0.0);
@@ -252,6 +515,9 @@ pub(crate) fn named(name: &str) -> Option<&'static Kernel> {
         "window_arg" => Some(arg()),
         "window_sample" => Some(sample()),
         "window_boxes" => Some(boxes()),
+        "window_grid" => Some(grid()),
+        "window_cubic" => Some(cubic()),
+        "window_affine" => Some(affine()),
         "window_land" => Some(land()),
         _ => None,
     }
@@ -270,6 +536,17 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
                 Some(a >= product(&[images, p(2), p(0), p(1)])? && b.min(c) >= product(&[images, p(3)])?)
             };
             return Some(filled && out.is_multiple_of(line) && inside(out / line)?);
+        }
+        ("window_grid" | "window_cubic", &[a, b], 5) => {
+            let line = product(&[p(2), p(3)])?;
+            let inside = |images: usize| {
+                Some(a >= product(&[images, p(2), p(0), p(1)])? && b >= product(&[images, p(3), 2])?)
+            };
+            return Some(filled && p(4) <= 12 && out.is_multiple_of(line) && inside(out / line)?);
+        }
+        ("window_affine", &[a], 3) => {
+            let one = product(&[p(0), p(1), 2])?;
+            return Some(filled && p(2) <= 2 && out.is_multiple_of(one) && a >= product(&[out / one, 6])?);
         }
         // What the boxes hold, the kernel checks.
         ("window_boxes", &[a, b], 7) => {

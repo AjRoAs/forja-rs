@@ -896,7 +896,8 @@ fn samples_in_one_pass_agree_with_the_composition() {
             assert_eq!(y.shape(), z.shape());
             let (y, z) = (y.to_vec(), z.to_vec());
             // `error` does not see them.
-            assert!(y.iter().chain(&z).all(|v| v.is_finite()), "{what} on {d:?} is not finite");
+            let odd = [&y, &z].map(|v| (0..v.len()).filter(|&i| !v[i].is_finite()).take(9).collect::<Vec<_>>());
+            assert!(odd.iter().all(Vec::is_empty), "{what} on {d:?} is not finite: {odd:?}");
             let e = error(&y, &z);
             assert!(e < 2e-5, "{what} on {d:?}: error {e}");
         };
@@ -904,8 +905,13 @@ fn samples_in_one_pass_agree_with_the_composition() {
         let (x, grid) = (on(&x), on(&grid));
         for padding in [GridPadding::Zeros, GridPadding::Border, GridPadding::Reflection] {
             for corners in [false, true] {
-                let run = |x: &Tensor| x.grid_sample(&grid, GridMode::Linear, padding, corners);
-                near(&format!("grid_sample {padding:?} {corners}"), run(&x), run(&x.requires_grad()));
+                for mode in [GridMode::Nearest, GridMode::Linear, GridMode::Cubic] {
+                    let run = |x: &Tensor| x.grid_sample(&grid, mode, padding, corners);
+                    near(&format!("grid_sample {mode:?} {padding:?} {corners}"), run(&x), run(&x.requires_grad()));
+                    // An axis of one element.
+                    let run = |x: &Tensor| run(&x.narrow(2, 4, 1));
+                    near(&format!("grid_sample of a row {mode:?} {padding:?} {corners}"), run(&x), run(&x.requires_grad()));
+                }
             }
         }
         let o = ConvOptions::default().padding(&[1, 1]).groups(2);
@@ -915,6 +921,11 @@ fn samples_in_one_pass_agree_with_the_composition() {
             let o = RoiAlign { sampling_ratio, aligned, spatial_scale: 0.9, ..RoiAlign::new((3, 2)) };
             let run = |x: &Tensor| x.roi_align(&on(&boxes), &[0, 1, 1, 0, 1, 0], &o);
             near(&format!("roi_align {sampling_ratio} {aligned}"), run(&x), run(&x.requires_grad()));
+        }
+        for (corners, size) in [(false, [2, 1, 5, 8]), (true, [2, 1, 5, 8]), (false, [2, 1, 1, 3]), (true, [2, 1, 7, 1])] {
+            let run = |t: &Tensor| Tensor::affine_grid(t, &size, corners);
+            let theta = x.narrow(2, 0, 1).reshape(&[2, 6 * 13]).narrow(1, 0, 6).reshape(&[2, 2, 3]);
+            near(&format!("affine_grid {size:?} {corners}"), run(&theta), run(&theta.detach().requires_grad()));
         }
         // Several values on the same place, and places without any.
         let (n, at) = (48, (0..48).map(|i| (i * 7 + i / 9) % 40).collect::<Vec<i32>>());
