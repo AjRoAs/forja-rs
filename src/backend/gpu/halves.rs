@@ -38,8 +38,14 @@ fn formula(f: Small, first: usize) -> (String, String, String, Vec<u32>) {
         }
         Small::Curve(c) => {
             let name = c.curve.function();
-            let each = format!("{name}(xx.$, {}, {}, {})", k(0), k(1), k(2));
-            (name, curve_helpers().concat() + &c.curve.wgsl(), each, c.k.map(f32::to_bits).to_vec())
+            let mut each = format!("{name}(xx.$, {}, {}, {})", k(0), k(1), k(2));
+            let mut params = c.k.map(f32::to_bits).to_vec();
+            if c.curve.is_slope() {
+                // As in `Gpu::curve`: no compiler joins the slope with the product.
+                each = format!("(bitcast<f32>(bitcast<u32>({each}) ^ p[{}]) * yy.$)", first + 3);
+                params.push(0);
+            }
+            (name, curve_helpers().concat() + &c.curve.wgsl(), each, params)
         }
         Small::Binary(op) => {
             let (name, expr, helpers) = binary_formula(DType::F32, op);

@@ -2,6 +2,7 @@
 //! also on the boundaries. [`crate::nn::Activation`] names them for layers and configurations.
 
 use super::*;
+use crate::backend::activations::Slope;
 use crate::backend::{Curve, Pair};
 
 /// `e^-x` still fits below this argument of `e^x`.
@@ -13,14 +14,16 @@ impl Tensor {
     /// `ln(1 + e^(beta x)) / beta`, and `x` itself where `beta x` is above `threshold`, as
     /// `torch.nn.functional.softplus(x, beta, threshold)`.
     pub fn softplus_with(&self, beta: f32, threshold: f32) -> Tensor {
-        if beta == 1.0
-            && threshold >= 88.0
-        {
-            return self.curved(Curve::Softplus, Some(Curve::SoftplusSlope), &[], |x| {
-                x.softplus_composed(beta, threshold)
-            });
-        }
-        self.softplus_composed(beta, threshold)
+        // From 18 on `x` and the sum are the same number of 24 bits, and the slope is 1.
+        let plain = beta == 1.0 && threshold >= 18.0 && self.float_lane() != DType::F64;
+        let (curve, slope) = if plain {
+            (Curve::Softplus, Curve::SoftplusSlope)
+        } else {
+            (Curve::SoftplusWith, Curve::SoftplusWithSlope)
+        };
+        let of = f64::from(beta);
+        let k = [of, f64::from(threshold), 1.0 / of];
+        self.curved(curve, Some(slope), if plain { &[] } else { &k }, |x| x.softplus_composed(beta, threshold))
     }
 
     fn softplus_composed(&self, beta: f32, threshold: f32) -> Tensor {
@@ -46,22 +49,21 @@ impl Tensor {
 
     /// `x` for positive `x`, else `alpha (e^(x / alpha) - 1)`.
     pub fn celu(&self, alpha: f32) -> Tensor {
-        let k = [alpha, 1.0, (1.0 / f64::from(alpha)) as f32];
-        self.as_float(|x| {
-            x.one_pass(Curve::Elu, Some(Curve::EluSlope), &k)
-                .unwrap_or_else(|| x.exponential_tail(f64::from(alpha)))
-        })
+        if !self.dtype().is_float() {
+            return self.to_float().celu(alpha);
+        }
+        let alpha = f64::from(alpha);
+        self.curved(Curve::Elu, Some(Curve::EluSlope), &[alpha, 1.0, 1.0 / alpha], |x| x.exponential_tail(alpha))
     }
 
     /// The self-normalizing `scale * elu(x, alpha)` with the constants of the paper.
     pub fn selu(&self) -> Tensor {
         const ALPHA: f64 = 1.673_263_242_354_377_2;
         const SCALE: f64 = 1.050_700_987_355_480_5;
-        let k = [(ALPHA * SCALE) as f32, SCALE as f32, 1.0];
-        self.as_float(|x| {
-            if let Some(y) = x.one_pass(Curve::Elu, Some(Curve::EluSlope), &k) {
-                return y;
-            }
+        if !self.dtype().is_float() {
+            return self.to_float().selu();
+        }
+        self.curved(Curve::Elu, Some(Curve::EluSlope), &[ALPHA * SCALE, SCALE, 1.0], |x| {
             let positive = x.gt(0.0);
             let tail = x.masked_fill(&positive, 0.0).expm1().mul_f64(ALPHA);
             Tensor::where_(&positive, x, &tail).mul_f64(SCALE)
@@ -94,12 +96,17 @@ impl Tensor {
     /// `x` and a weight that broadcasts to it, both in the type they compute in.
     fn prelu_with(&self, weight: &Tensor) -> Tensor {
         if let Some(y) = self.paired(Pair::Prelu, weight) {
-            return Tensor::op(y.0.buf.clone(), y.0.shape.clone(), &[self, weight], |x, _, g| {
-                let inside = x[0].step();
-                let outside = inside.neg() + 1.0;
-                let gx = &g.keep(&inside) + &(g * &x[1]).keep(&outside);
-                let gw = (g * &x[0]).keep(&outside);
-                vec![Some(gx), Some(gw.sum_to(x[1].shape()))]
+            return Tensor::typed_op(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &[self, weight], |x, _, g| {
+                let outside = || x[0].step().neg() + 1.0;
+                let gx = x[0].0.requires_grad.then(|| {
+                    g.times_three(Slope::Prelu, &x[0], &x[1])
+                        .unwrap_or_else(|| &g.keep(&x[0].step()) + &(g * &x[1]).keep(&outside()))
+                });
+                let gw = x[1].0.requires_grad.then(|| {
+                    let each = x[0].paired(Pair::PreluWeight, g);
+                    each.unwrap_or_else(|| (g * &x[0]).keep(&outside())).sum_to(x[1].shape())
+                });
+                vec![gx, gw]
             });
         }
         let positive = self.gt(0.0);
@@ -109,7 +116,7 @@ impl Tensor {
 
     /// `x - bias sign(x)` where `|x| > lambda`, else 0: ONNX `Shrink`.
     pub fn shrink(&self, lambda: f32, bias: f32) -> Tensor {
-        self.curved(Curve::Shrink, Some(Curve::ShrinkSlope), &[lambda, bias], |x| {
+        self.curved(Curve::Shrink, Some(Curve::ShrinkSlope), &[lambda.into(), bias.into()], |x| {
             let small = x.abs().le(lambda);
             (x - &(&x.sign() * bias)).masked_fill(&small, 0.0)
         })
@@ -117,7 +124,7 @@ impl Tensor {
 
     /// `x` where `|x| > lambda`, else 0.
     pub fn hard_shrink(&self, lambda: f32) -> Tensor {
-        self.curved(Curve::Shrink, Some(Curve::ShrinkSlope), &[lambda, 0.0], |x| {
+        self.curved(Curve::Shrink, Some(Curve::ShrinkSlope), &[lambda.into(), 0.0], |x| {
             x.masked_fill(&x.abs().le(lambda), 0.0)
         })
     }
@@ -144,7 +151,7 @@ impl Tensor {
 
     /// `x` above `threshold`, else `value`.
     pub fn threshold(&self, threshold: f32, value: f32) -> Tensor {
-        self.curved(Curve::Threshold, Some(Curve::ThresholdSlope), &[threshold, value], |x| {
+        self.curved(Curve::Threshold, Some(Curve::ThresholdSlope), &[threshold.into(), value.into()], |x| {
             let value = Tensor::full(value, &[], x.device()).to_dtype(x.dtype());
             Tensor::where_(&x.gt(threshold), x, &value)
         })
@@ -162,7 +169,13 @@ impl Tensor {
 
     /// `e^x / (1 + sum e^x)` along `axis`: a softmax that may give every entry little weight.
     pub fn quiet_softmax(&self, axis: isize) -> Tensor {
+        if self.is_empty() {
+            return self.to_dtype(self.result());
+        }
         self.as_float(|x| {
+            if let Some(y) = x.quiet(x.axis(axis)) {
+                return y;
+            }
             // The largest value is factored out; a row of -inf keeps 0 instead.
             let top = x.detach().max_axis(axis);
             let top = top.masked_fill(&top.eq(f32::NEG_INFINITY), 0.0);

@@ -1,7 +1,7 @@
 //! [`Small`] operations on the CPU, a block of elements at a time: widened, computed and rounded while
 //! they are in the first cache.
 
-use super::curve::{BLOCK, curve_best, for_blocks, to_half, unary_best};
+use super::curve::{BLOCK, curve_best, for_blocks, slope_best, to_half, unary_best};
 use super::*;
 use crate::backend::halves::Small;
 use crate::backend::simd::widest_fma;
@@ -81,6 +81,20 @@ fn widen(ty: DType, x: &[u16], out: &mut [f32]) {
     if ty == DType::F16 { open_f16(bytemuck::cast_slice(x), out) } else { brain_wide_best(x, out) }
 }
 
+/// `f` of a block and of the same block of `y`. On its own, so that functions of one tensor do not clear
+/// the room for a second one in each block.
+#[inline(never)]
+fn with_second(f: Small, ty: DType, a: &[f32], y: &[u16], out: &mut [f32]) {
+    let mut b = [0.0f32; BLOCK];
+    let b = &mut b[..a.len()];
+    widen(ty, y, b);
+    match f {
+        Small::Binary(op) => two_best(op, a, b, out),
+        Small::Curve(slope) => slope_best(slope, a, b, out),
+        Small::Unary(op) => unreachable!("{op:?} takes one tensor"),
+    }
+}
+
 pub(super) fn halves(f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Buf {
     let x = &view::<u16>(x)[..len];
     let y = y.map(|y| &view::<u16>(y)[..len]);
@@ -91,16 +105,14 @@ pub(super) fn halves(f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) 
         let out = &mut bytemuck::cast_slice_mut::<u32, u16>(words)[..len];
         for_blocks(out, 1, |s, out| {
             let n = out.len();
-            let (mut a, mut b, mut c) = ([0.0f32; BLOCK], [0.0f32; BLOCK], [0.0f32; BLOCK]);
-            let (a, b, c) = (&mut a[..n], &mut b[..n], &mut c[..n]);
+            let (mut a, mut c) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+            let (a, c) = (&mut a[..n], &mut c[..n]);
             widen(ty, &x[s..s + n], a);
-            match f {
-                Small::Unary(op) => unary_best(op, a, c),
-                Small::Curve(bent) => curve_best(bent, a, c),
-                Small::Binary(op) => {
-                    widen(ty, &y.expect("two operands")[s..s + n], b);
-                    two_best(op, a, b, c)
-                }
+            match (f, y) {
+                (_, Some(y)) => with_second(f, ty, a, &y[s..s + n], c),
+                (Small::Unary(op), None) => unary_best(op, a, c),
+                (Small::Curve(bent), None) => curve_best(bent, a, c),
+                (Small::Binary(op), None) => unreachable!("{op:?} takes two tensors"),
             }
             if ty == DType::F16 {
                 to_half(c, bytemuck::cast_slice_mut(out))

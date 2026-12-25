@@ -109,6 +109,18 @@ fn cases() -> Vec<Case> {
     vec![
         case("softplus", |x| x.softplus(), softplus, sigmoid),
         case(
+            "softplus of PyTorch",
+            |x| x.softplus_with(1.0, 20.0),
+            |x| if x > 20.0 { x } else { softplus(x) },
+            |x| if x > 20.0 { 1.0 } else { sigmoid(x) },
+        ),
+        case(
+            "softplus with beta",
+            |x| x.softplus_with(2.0, 3.0),
+            |x| if 2.0 * x > 3.0 { x } else { softplus(2.0 * x) / 2.0 },
+            |x| if 2.0 * x > 3.0 { 1.0 } else { sigmoid(2.0 * x) },
+        ),
+        case(
             "mish",
             |x| x.mish(),
             |x| x * softplus(x).tanh(),
@@ -379,6 +391,40 @@ fn every_function_is_near_the_exact_one() {
     }
 }
 
+/// The same in `F64`, with the digits of that type, on the devices that compute in it.
+#[test]
+fn every_function_keeps_the_digits_of_f64() {
+    for d in devices().into_iter().filter(|d| d.computes(DType::F64)) {
+        for c in cases() {
+            // Constants that arrive as `f32` are other numbers here, and three subtract near 0.
+            let single = ["hard_sigmoid", "leaky_relu", "elu", "celu", "threshold", "shrink", "clamp"];
+            let loose = if single.iter().any(|s| c.name.contains(s)) { 1e-6 } else { 4e-13 };
+            for n in [0, 1, 7, 40_003] {
+                let data: Vec<f64> = arguments(n, c.reach).iter().map(|&x| f64::from(x) * 1.000_000_123).collect();
+                let x = Tensor::from_f64(data.clone(), &[n], &d).requires_grad();
+                let y = (c.f)(&x);
+                assert_eq!((y.shape(), y.dtype()), (&[n][..], DType::F64), "{}", c.name);
+                if n == 0 {
+                    continue;
+                }
+                let dx = (&y * -2.0).sum().backward().get(&x).unwrap().to_vec_f64();
+                let close = |got: f64, want: f64, least: f64| {
+                    got == want || got.is_nan() && want.is_nan() || (got - want).abs() <= loose * want.abs() + least
+                };
+                for ((&x, y), dx) in data.iter().zip(y.to_vec_f64()).zip(dx) {
+                    let want = (c.exact)(x);
+                    // Next to a zero of the sine, `x` itself has few digits.
+                    assert!(close(y, want, 1e-15), "{} of {x:e} on {d:?}: {y:e}, not {want:e}", c.name);
+                    if x.is_finite() && want.is_finite() {
+                        let want = -2.0 * (c.slope)(x);
+                        assert!(close(dx, want, 1e-12), "slope of {} at {x:e} on {d:?}: {dx:e}, not {want:e}", c.name);
+                    }
+                }
+            }
+        }
+    }
+}
+
 type ExactPair = fn(f64, f64) -> f64;
 type PairCase = (
     &'static str,
@@ -547,6 +593,165 @@ type Compare = (
 );
 
 /// Four conditions share a word, so the lengths are not multiples of 4.
+/// The types that a device computes these in, with the error to allow.
+fn float_types(d: &Device) -> Vec<(DType, f64)> {
+    let wide = d.computes(DType::F64).then_some((DType::F64, 1e-13));
+    [(DType::F32, 1e-5)].into_iter().chain(wide).collect()
+}
+
+#[test]
+fn the_gradient_of_a_gated_unit_reaches_both_halves() {
+    for d in devices() {
+        for shape in [vec![6, 5, 4], vec![7, 3], vec![2, 1000], vec![70, 1026], vec![1, 2]] {
+            let n: usize = shape.iter().product();
+            let v = arguments(n + 16, 5.0)[16..].to_vec();
+            for (axis, &len) in shape.iter().enumerate().filter(|a| *a.1 > 1) {
+                let (half, inner) = (len / 2, shape[axis + 1..].iter().product::<usize>());
+                for (ty, tol) in float_types(&d) {
+                    let x = Tensor::from_vec(v.clone(), &shape, &d).to_dtype(ty).requires_grad();
+                    let y = x.glu(axis as isize);
+                    let g = Tensor::from_vec(arguments(y.len() + 16, 2.0)[16..].to_vec(), y.shape(), &d).to_dtype(ty);
+                    let got = y.backward_with(&g).get(&x).unwrap().to_vec_f64();
+                    let g = g.to_vec_f64();
+                    for (i, got) in got.into_iter().enumerate() {
+                        let (r, j, first) = (i % inner, i / inner % len, i / inner / len);
+                        let k = j % half;
+                        let at = |j: usize| f64::from(v[(first * len + j) * inner + r]);
+                        let g = if j < 2 * half { g[(first * half + k) * inner + r] } else { 0.0 };
+                        let s = sigmoid(at(half + k));
+                        // An odd axis has a last part that nothing reads.
+                        let want = g * if j < half { s } else { at(k) * s * sigmoid(-at(half + k)) };
+                        assert!(
+                            (got - want).abs() <= tol * want.abs() + 1e-30,
+                            "{i} of {shape:?} along {axis} in {ty:?} on {d:?}: {got:e}, not {want:e}"
+                        );
+                    }
+                }
+            }
+        }
+        let none = Tensor::from_vec(vec![], &[0, 4], &d).requires_grad();
+        assert_eq!(none.glu(1).shape(), [0, 2]);
+    }
+}
+
+/// `e^x / (1 + sum e^x)` and its gradient over every axis, with rows that items share out in every way.
+#[test]
+fn quiet_softmax_and_softmax_of_any_axis() {
+    let shapes = [
+        vec![3, 1],
+        vec![5, 7, 3],
+        vec![2, 33],
+        vec![3, 257],
+        vec![2, 1025],
+        vec![70, 40],
+        vec![300, 5],
+    ];
+    for d in devices() {
+        for shape in &shapes {
+            let n: usize = shape.iter().product();
+            // The largest value of some lines is below 0, and the numbers of others are far apart.
+            let v: Vec<f32> = (arguments(n + 16, 1.0)[16..].iter().enumerate())
+                .map(|(i, x)| x * [2.0, 100.0, 9.0][i * 7 / n % 3] - [0.0, 6.0][i * 5 / n % 2])
+                .collect();
+            for axis in 0..shape.len() {
+                let (len, inner) = (shape[axis], shape[axis + 1..].iter().product::<usize>());
+                for (ty, tol) in float_types(&d) {
+                    for (quiet, log) in [(true, false), (false, false), (false, true)] {
+                        let x = Tensor::from_vec(v.clone(), shape, &d).to_dtype(ty).requires_grad();
+                        let axis = axis as isize;
+                        let y = match (quiet, log) {
+                            (true, _) => x.quiet_softmax(axis),
+                            (_, true) => x.log_softmax(axis),
+                            _ => x.softmax(axis),
+                        };
+                        let g = Tensor::from_vec(arguments(n + 16, 2.0)[16..].to_vec(), shape, &d).to_dtype(ty);
+                        let got = y.backward_with(&g).get(&x).unwrap().to_vec_f64();
+                        let (y, g) = (y.to_vec_f64(), g.to_vec_f64());
+                        for line in 0..n / len {
+                            let place = |j: usize| (line / inner * len + j) * inner + line % inner;
+                            let x = |j: usize| f64::from(v[place(j)]);
+                            let least = if quiet { 0.0 } else { f64::NEG_INFINITY };
+                            let m = (0..len).map(x).fold(least, f64::max);
+                            let sum: f64 = (0..len).map(|j| (x(j) - m).exp()).sum();
+                            let sum = sum + if quiet { (-m).exp() } else { 0.0 };
+                            let p = |j: usize| (x(j) - m).exp() / sum;
+                            let of = |j: usize| if log { 1.0 } else { p(j) } * g[place(j)];
+                            let all: f64 = (0..len).map(of).sum();
+                            let size: f64 = (0..len).map(|j| of(j).abs()).sum();
+                            for j in 0..len {
+                                let want = if log { x(j) - m - sum.ln() } else { p(j) };
+                                let at = format!("{j} of line {line} of {shape:?} along {axis} in {ty:?} on {d:?}");
+                                let far = (x(j) - m).abs();
+                                let fine = (y[place(j)] - want).abs() <= tol * (1.0 + far) * want.abs() + 1e-37;
+                                assert!(fine || log && (y[place(j)] - want).abs() < tol, "{at}: {:e}, not {want:e}", y[place(j)]);
+                                let want = of(j) - p(j) * all;
+                                let off = (got[place(j)] - want).abs();
+                                // Both terms may cancel.
+                                assert!(
+                                    off <= 40.0 * tol * (of(j).abs() + p(j) * size) + 1e-37,
+                                    "gradient {at}: {:e}, not {want:e}",
+                                    got[place(j)]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Lines of nothing but -inf have no weight, and what is no number spoils its own line alone.
+        let (inf, nan) = (f32::INFINITY, f32::NAN);
+        let special = [vec![-inf, -inf, -inf], vec![0.0, -inf, 0.0], vec![1.0, nan, 2.0], vec![-300.0, -300.0, -301.0]];
+        for wide in [3, 80] {
+            let v: Vec<f32> = special.iter().flat_map(|l| (0..wide).map(|j| l[j.min(2)])).collect();
+            let x = Tensor::from_vec(v, &[4, wide], &d);
+            for y in [x.quiet_softmax(1).to_vec(), x.transpose(0, 1).quiet_softmax(0).transpose(0, 1).to_vec()] {
+                let zeros = (wide - 1) as f32;
+                assert!(y[..wide].iter().all(|&v| v == 0.0), "{y:?} on {d:?}");
+                let want = |j: usize| if j == 1 { 0.0 } else { 1.0 / (1.0 + zeros) };
+                assert!((0..wide).all(|j| (y[wide + j] - want(j)).abs() < 1e-6), "{y:?} on {d:?}");
+                assert!(y[2 * wide..3 * wide].iter().all(|v| v.is_nan()), "{y:?} on {d:?}");
+                assert!(y[3 * wide..].iter().all(|&v| v == 0.0), "{y:?} on {d:?}");
+            }
+        }
+        for shape in [[0, 3], [3, 0]] {
+            assert_eq!(Tensor::from_vec(vec![], &shape, &d).quiet_softmax(0).shape(), shape);
+        }
+    }
+}
+
+/// A weight for each of the middle axis, and the gradients of the values alone and of the weights alone.
+#[test]
+fn gradients_of_what_leaks_through_weights_of_channels() {
+    for d in devices() {
+        for (shape, count) in [([3, 5, 7], 5), ([2, 3, 1030], 3), ([4, 6, 1], 6), ([3, 5, 7], 1)] {
+            let n: usize = shape.iter().product();
+            let v = arguments(n + 16, 5.0)[16..].to_vec();
+            let w: Vec<f32> = (0..count).map(|i| 0.1 + i as f32 * 0.3).collect();
+            for (ty, tol) in float_types(&d) {
+                let x = Tensor::from_vec(v.clone(), &shape, &d).to_dtype(ty);
+                let weight = Tensor::from_vec(w.clone(), &[count], &d).to_dtype(ty);
+                let g = Tensor::from_vec(arguments(n + 16, 2.0)[16..].to_vec(), &shape, &d).to_dtype(ty);
+                let gs = g.to_vec_f64();
+                let of = |i: usize| i / shape[2] % shape[1] % count;
+                let a = x.requires_grad();
+                let gx = a.prelu(&weight).backward_with(&g).get(&a).unwrap().to_vec_f64();
+                let b = weight.requires_grad();
+                let gw = x.prelu(&b).backward_with(&g).get(&b).unwrap().to_vec_f64();
+                let mut sums = vec![0.0; count];
+                for i in 0..n {
+                    let slope = if v[i] > 0.0 { 1.0 } else { f64::from(w[of(i)]) };
+                    let want = gs[i] * slope;
+                    assert!((gx[i] - want).abs() <= tol * want.abs(), "{i} of {shape:?} in {ty:?} on {d:?}: {}", gx[i]);
+                    sums[of(i)] += if v[i] > 0.0 { 0.0 } else { f64::from(v[i]) * gs[i] };
+                }
+                for (got, want) in gw.iter().zip(&sums) {
+                    assert!((got - want).abs() <= 10.0 * tol * n as f64, "weight of {shape:?} in {ty:?} on {d:?}: {got}, not {want}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn comparisons_and_choices_broadcast() {
     let relations: [Compare; 6] = [
@@ -1042,6 +1247,11 @@ fn half_precision_has_the_bits_of_three_passes() {
         ("add scalar", |x| x + 1.5),
         ("mul scalar", |x| x * -0.3),
     ];
+    // The gradient of `f` at `x` for that of the result.
+    let slope = |f: One, x: &Tensor, g: &Tensor| {
+        let x = x.requires_grad();
+        f(&x).backward_with(g).get(&x).unwrap().clone()
+    };
     for d in devices() {
         for ty in [DType::F16, DType::BF16] {
             let bits = |i: u32| match ty {
@@ -1071,6 +1281,11 @@ fn half_precision_has_the_bits_of_three_passes() {
                 }
                 for c in cases() {
                     same((c.f)(&x), (c.f)(&wx).to_dtype(ty), c.name);
+                    same(slope(c.f, &x, &y), slope(c.f, &wx, &wy).to_dtype(ty), c.name);
+                }
+                let sloped = ["neg", "abs", "relu", "sigmoid", "tanh", "gelu tanh", "erf", "erfc", "add scalar", "mul scalar"];
+                for (name, f) in one.into_iter().filter(|o| sloped.contains(&o.0)) {
+                    same(slope(f, &x, &y), slope(f, &wx, &wy).to_dtype(ty), name);
                 }
                 for (name, f) in two {
                     same(f(&x, &y), f(&wx, &wy).to_dtype(ty), name);
@@ -1118,15 +1333,56 @@ fn each_takes_one_pass_from_the_first_call() {
         };
         // Nothing is counted on a device without a clock.
         let counts = launches(&|| x.relu()) == 1;
-        for c in cases().into_iter().filter(|_| counts) {
-            assert_eq!(launches(&|| (c.f)(&x)), 1, "{} on {d:?}", c.name);
-            let x = x.requires_grad();
-            let y = (c.f)(&x);
-            let back = launches(&|| y.backward_with(&one).get(&x).unwrap().clone());
-            assert!(back <= 2, "gradient of {} on {d:?}: {back} passes", c.name);
+        let types = [DType::F32, DType::F16, DType::BF16, DType::F64];
+        for ty in types.into_iter().filter(|&ty| ty != DType::F64 || d.computes(ty)) {
+            let (x, one) = (x.to_dtype(ty), one.to_dtype(ty));
+            for c in cases().into_iter().filter(|_| counts) {
+                assert_eq!(launches(&|| (c.f)(&x)), 1, "{} of {ty:?} on {d:?}", c.name);
+                let x = x.requires_grad();
+                assert_eq!(launches(&|| (c.f)(&x)), 1, "{} of {ty:?} with a gradient on {d:?}", c.name);
+                let y = (c.f)(&x);
+                let back = launches(&|| y.backward_with(&one).get(&x).unwrap().clone());
+                assert_eq!(back, 1, "gradient of {} of {ty:?} on {d:?}", c.name);
+            }
         }
-        for (name, f, ..) in pairs().into_iter().filter(|p| counts && p.0 != "prelu") {
-            assert_eq!(launches(&|| f(&x, &one)), 1, "{name} on {d:?}");
+        // Shards compose what takes tensors that are cut in several ways.
+        let whole_device = !d.name().contains(" + ");
+        for (name, f, ..) in pairs().into_iter().filter(|_| counts) {
+            let y = if name == "prelu" { Tensor::full(1.0, &[100], &d) } else { one.clone() };
+            assert_eq!(launches(&|| f(&x, &y)), 1, "{name} on {d:?}");
+        }
+        type Gate = fn(&Tensor, &Tensor) -> Tensor;
+        let several: [(&str, Gate); 8] = [
+            ("prelu", |x, y| x.prelu(&y.narrow(0, 0, 1).reshape(&[100]))),
+            ("prelu of one weight", |x, y| x.prelu(&y.narrow(0, 0, 1).narrow(1, 0, 1).reshape(&[1]))),
+            ("logaddexp", |x, y| x.logaddexp(y)),
+            ("logaddexp of the second", |x, y| y.logaddexp(x)),
+            ("glu", |x, _| x.glu(-1)),
+            ("quiet_softmax", |x, _| x.quiet_softmax(-1)),
+            ("quiet_softmax of columns", |x, _| x.quiet_softmax(0)),
+            ("softmax of columns", |x, _| x.softmax(0)),
+        ];
+        let types = [DType::F32, DType::F64];
+        for ty in types.into_iter().filter(|&ty| counts && whole_device && (ty == DType::F32 || d.computes(ty))) {
+            let (x, one) = (x.to_dtype(ty).requires_grad(), one.to_dtype(ty));
+            for (name, f) in several {
+                // In `F64` these two are composed.
+                if ty == DType::F64 && ["glu", "softmax of columns"].contains(&name) {
+                    continue;
+                }
+                let y = f(&x, &one);
+                let g = Tensor::ones(y.shape(), &d).to_dtype(ty);
+                let back = launches(&|| y.backward_with(&g).get(&x).unwrap().clone());
+                assert_eq!(back, 1, "gradient of {name} of {ty:?} on {d:?}");
+                if name.contains("softmax") || name == "glu" {
+                    assert_eq!(launches(&|| f(&x, &one)), 1, "{name} of {ty:?} on {d:?}");
+                }
+            }
+            let bounds = [-0.5, 0.5].map(|v| Tensor::full(v, &[], &d).to_dtype(ty));
+            assert_eq!(launches(&|| x.clamp(&bounds[0], &bounds[1])), 1, "clamp of {ty:?} on {d:?}");
+            let y = x.clamp(&bounds[0], &bounds[1]);
+            let back = launches(&|| y.backward_with(&one).get(&x).unwrap().clone());
+            assert_eq!(back, 1, "gradient of clamp of {ty:?} on {d:?}");
         }
         if counts {
             // Composed, a layer normalization with gradients took three passes, and twelve back.

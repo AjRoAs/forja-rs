@@ -11,6 +11,8 @@ use std::sync::Mutex;
 use pending::Source;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "cpu_activations.rs"]
+pub(crate) mod activations;
 #[path = "cpu_aggregate.rs"]
 mod aggregate;
 #[path = "cpu_arg.rs"]
@@ -54,6 +56,8 @@ pub(super) mod sequence;
 mod wide_softmax;
 #[path = "cpu_wide.rs"]
 pub(crate) mod wide;
+#[path = "cpu_wide_curve.rs"]
+pub(crate) mod wide_curve;
 #[cfg(feature = "std")]
 #[path = "cpu_winograd.rs"]
 mod winograd;
@@ -1391,6 +1395,7 @@ impl Backend for Cpu {
         let own = match k.name.split_once('_') {
             Some(("move", _)) => super::movement::named(&k.name).is_some_and(|v| std::ptr::eq(v, k)),
             Some(("paired", _)) => super::paired::has(k),
+            Some(("act", _)) => super::activations::has(k),
             Some(("channel", _)) => [channel_affine(), channel_slope(), channel_slope_sums()].iter().any(|v| std::ptr::eq(*v, k)),
             _ => super::sequences::own(k) || super::flags::is_own(k),
         };

@@ -40,6 +40,9 @@ table! {
     Curve:
     Softplus 0 "V e = f_exp(-f_abs(x)); return sel(x > 0.0, x, 0.0) + f_log1p(e);";
     SoftplusSlope 0 "V e = f_exp(-f_abs(x)); return sel(x > 0.0, 1.0, e) / (1.0 + e);";
+    /// `ln(1 + e^(k0 x)) k2`, and `x` where `k0 x` is above `k1`. `k2` is the inverse of `k0`.
+    SoftplusWith 3 "V z = k0 * x; V e = f_exp(-f_abs(z)); return sel(z > k1, x, (sel(z > 0.0, z, 0.0) + f_log1p(e)) * k2);";
+    SoftplusWithSlope 3 "V z = k0 * x; V e = f_exp(-f_abs(z)); return sel(z > k1, 1.0, sel(z > 0.0, 1.0, e) / (1.0 + e));";
     // e = exp(-|x|) stays in [0, 1], and the logarithm cancels:
     // tanh(log(1 + u)) = u (2 + u) / (2 + u (2 + u)).
     Mish 0 "V e = f_exp(-f_abs(x)); V n = sel(x > 0.0, 1.0 + 2.0 * e, e * (2.0 + e));
@@ -96,7 +99,9 @@ table! {
     Sign 0 "return sel(x > 0.0, 1.0, sel(x < 0.0, -1.0, 0.0));";
     SignSlope 0 "return sel(x > 0.0, 1.0, sel(x < 0.0, -1.0, 0.0));";
     Log1p 0 "return f_log1p(x);";
+    Log1pSlope 0 "return 1.0 / (1.0 + x);";
     Expm1 0 "return f_expm1(x);";
+    Expm1Slope 0 "return f_exp(x);";
     Tan 0 "return f_tan(x);";
     TanSlope 0 "V t = f_tan(x); return 1.0 + t * t;";
     Asin 0 "return f_asin(x);";
@@ -131,6 +136,9 @@ table! {
         V hi = sel(x > y, x, y); V lo = sel(x > y, y, x); return hi + f_log1p(f_exp(lo - hi));";
     /// `x` for positive `x`, else `y x`.
     Prelu 0 "return sel(x > 0.0, x, y * x);";
+    /// `x y` where `x` is not positive, else 0: the gradient of the weight of [`Pair::Prelu`] from that of
+    /// the result.
+    PreluWeight 0 "return sel(x > 0.0, 0.0, x * y);";
     /// `x sigmoid(y)`.
     Gate 0 "V e = f_exp(-f_abs(y)); return x * (sel(y > 0.0, 1.0, e) / (1.0 + e));";
 }
@@ -149,6 +157,9 @@ impl Curve {
         matches!(
             self,
             SoftplusSlope
+                | SoftplusWithSlope
+                | Log1pSlope
+                | Expm1Slope
                 | MishSlope
                 | LogSigmoidSlope
                 | EluSlope

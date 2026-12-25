@@ -183,14 +183,11 @@ impl Call {
             }
             Call::Halves { f, ty, len } => {
                 matches!(ty, DType::F16 | DType::BF16).then_some(())?;
-                let two = match f {
-                    Small::Unary(_) => false,
-                    Small::Curve(c) if c.curve.is_slope() => return None,
-                    Small::Curve(_) => false,
-                    Small::Binary(op) => Small::TWO.contains(op).then_some(true)?,
-                };
+                if let Small::Binary(op) = f {
+                    Small::TWO.contains(op).then_some(())?;
+                }
                 let words = len.div_ceil(2);
-                have(&[Some(words); 2][..1 + usize::from(two)])?;
+                have(&[Some(words); 2][..f.operands()])?;
                 words
             }
             Call::Compare { ty, shape, sa, sb, .. } => {
@@ -1369,6 +1366,11 @@ mod tests {
             (
                 Call::Halves { f: Small::Curve(Bent { curve: Curve::Elu, k: [1.0; 3] }), ty: DType::BF16, len: 6 },
                 vec![W(3)],
+                3,
+            ),
+            (
+                Call::Halves { f: Small::Curve(Bent { curve: Curve::EluSlope, k: [1.0; 3] }), ty: DType::F16, len: 5 },
+                vec![W(3), W(3)],
                 3,
             ),
             (

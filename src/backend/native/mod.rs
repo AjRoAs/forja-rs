@@ -987,7 +987,8 @@ impl Backend for Native {
     }
 
     fn halves(&self, f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Option<Buf> {
-        let index = self.kernel(&halves::native::kernels()[y.is_some() as usize])?;
+        let slope = matches!(f, Small::Curve(c) if c.curve.is_slope());
+        let index = self.kernel(&halves::native::kernels()[if slope { 3 } else { y.is_some() as usize }])?;
         let words = ty.words(len);
         let mut p = halves_params(f, ty, len)?;
         p[0] = if y.is_some() { words } else { words.div_ceil(halves::native::WORDS) } as u32;
@@ -1237,7 +1238,8 @@ impl Backend for Native {
         let mut p = params([out_words]);
         p[1..=values.len()].copy_from_slice(values);
         let mems: Vec<u64> = inputs.iter().map(|b| raw(b)).collect();
-        if let Some(groups) = crate::backend::sequences::groups(k, values) {
+        let groups = crate::backend::sequences::groups(k, values);
+        if let Some(groups) = groups.or_else(|| crate::backend::activations::groups(k, values)) {
             // Their items count on groups of this size.
             if self.0.driver.group() != crate::backend::sequences::ROWS {
                 return None;

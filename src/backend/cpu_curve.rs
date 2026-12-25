@@ -166,7 +166,7 @@ fn small_expm1<const F: bool>(r: f32) -> f32 {
 }
 
 #[inline(always)]
-fn exp<const F: bool>(x: f32) -> f32 {
+pub(super) fn exp<const F: bool>(x: f32) -> f32 {
     let c = sel(x < -104.0, -104.0, x);
     let c = sel(c > 89.0, 89.0, c);
     let (n, r) = split_exp::<F>(c);
@@ -548,6 +548,11 @@ fn curve_row<const F: bool>(c: Bent, x: &[f32], out: &mut [f32]) {
     match c.curve {
         Curve::Softplus => each!(x, out, |x| sel(x > 0.0, x, 0.0)
             + log1p::<F>(exp::<F>(-x.abs()))),
+        Curve::SoftplusWith => each!(x, out, |x| {
+            let z = k0 * x;
+            let y = (sel(z > 0.0, z, 0.0) + log1p::<F>(exp::<F>(-z.abs()))) * k2;
+            sel(z > k1, x, y)
+        }),
         Curve::Mish => each!(x, out, |x| {
             let e = exp::<F>(-x.abs());
             let n = sel(x > 0.0, 1.0 + 2.0 * e, e * (2.0 + e));
@@ -627,6 +632,13 @@ fn slope_row<const F: bool>(c: Bent, x: &[f32], g: &[f32], out: &mut [f32]) {
             let (e, r) = logistic::<F>(x);
             g * (sel(x > 0.0, 1.0, e) * r)
         }),
+        Curve::SoftplusWithSlope => both!(x, g, out, |x, g| {
+            let z = k0 * x;
+            let (e, r) = logistic::<F>(z);
+            g * sel(z > k1, 1.0, sel(z > 0.0, 1.0, e) * r)
+        }),
+        Curve::Log1pSlope => both!(x, g, out, |x, g| g / (1.0 + x)),
+        Curve::Expm1Slope => both!(x, g, out, |x, g| g * exp::<F>(x)),
         Curve::MishSlope => both!(x, g, out, |x, g| {
             let e = exp::<F>(-x.abs());
             let n = 1.0 + 2.0 * e;
@@ -729,7 +741,7 @@ fn slope_row<const F: bool>(c: Bent, x: &[f32], g: &[f32], out: &mut [f32]) {
         value => unreachable!("{value:?} is no slope"),
     }
 }
-widest_fma!(slope_best, slope_row, (c: Bent, x: &[f32], g: &[f32], out: &mut [f32]));
+widest_fma!(pub(super) slope_best, slope_row, (c: Bent, x: &[f32], g: &[f32], out: &mut [f32]));
 
 /// The functions of two numbers that take more than an instruction.
 #[derive(Clone, Copy)]
@@ -789,6 +801,7 @@ fn two_row<const F: bool>(f: Two, x: &[f32], y: &[f32], out: &mut [f32]) {
             sel(x == y, x + LN_2, hi + log1p::<F>(exp::<F>(lo - hi)))
         }),
         Two::Pair(Pair::Prelu) => both!(x, y, out, |x, y| sel(x > 0.0, x, y * x)),
+        Two::Pair(Pair::PreluWeight) => both!(x, y, out, |x, y| sel(x > 0.0, 0.0, x * y)),
         Two::Pair(Pair::Gate) => both!(x, y, out, |x, y| {
             let (e, r) = logistic::<F>(y);
             x * (sel(y > 0.0, 1.0, e) * r)

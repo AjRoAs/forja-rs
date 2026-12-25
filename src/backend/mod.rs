@@ -22,6 +22,7 @@ mod cpu_packed;
 mod cpu_recurrent;
 mod cpu_registers;
 pub mod choice;
+pub(crate) mod activations;
 pub mod curve;
 mod cpu_vector;
 #[cfg(any(feature = "native", feature = "npu"))]
@@ -1299,7 +1300,8 @@ pub trait Backend: Send + Sync {
     fn pair(&self, _f: Pair, _xy: [&Buf; 2], _at: [usize; 2], _shape: &[usize], _sx: &[usize], _sy: &[usize]) -> Option<Buf> {
         None
     }
-    /// An operation on every element of `x`, of type `F16` or `BF16`, or of `x` and `y`: the bits
+    /// An operation on every element of `x`, of type `F16` or `BF16`, or of `x` and `y`, which a slope has
+    /// as the gradient that it multiplies: the bits
     /// that converting to `F32`, computing and converting back gives. `None` as for
     /// [`Backend::softmax`].
     fn halves(&self, _f: Small, _ty: DType, _x: &Buf, _y: Option<&Buf>, _len: usize) -> Option<Buf> {

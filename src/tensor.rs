@@ -29,6 +29,8 @@ pub mod custom;
 mod direct;
 #[path = "tensor/choice.rs"]
 mod choice;
+#[path = "tensor/activate.rs"]
+mod activate;
 #[path = "tensor/curve.rs"]
 mod curve;
 #[path = "tensor/einsum.rs"]
@@ -841,8 +843,22 @@ impl Tensor {
     ) -> Tensor {
         let lane = self.float_lane();
         if self.dtype() != lane {
-            if let Some(y) = self.in_halves(Small::Unary(op), None) {
-                return y;
+            // With a gradient, those whose own comes in one pass from the input, with the same bits.
+            use Unary::*;
+            let slope = matches!(
+                op,
+                Neg | Abs | Tanh | Sigmoid | Relu | Gelu | AddScalar(_) | MulScalar(_) | Sin | Cos | Erf | Erfc
+            );
+            let tracked = self.0.requires_grad && !NO_GRAD.get();
+            if (slope || !tracked)
+                && let Some(y) = self.detach().in_halves(Small::Unary(op), None)
+            {
+                if !tracked {
+                    return y;
+                }
+                return Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], move |x, y, g| {
+                    vec![Some(grad(&x[0], y, g))]
+                });
             }
             return self.as_float(|x| x.unary(op, grad));
         }
@@ -1938,9 +1954,7 @@ impl Tensor {
         let axis = axis as isize;
         let shape = self.0.shape.clone();
         Some(Tensor::op(buf, shape, &[self], move |_, y, g| {
-            if inner == 1
-                && let Some(slope) = sequence::softmax_slope(y, g, n, log)
-            {
+            if let Some(slope) = y.softmax_slope([outer, n, inner], g, log) {
                 return vec![Some(slope)];
             }
             vec![Some(if log {

@@ -1,6 +1,7 @@
 //! Elementwise functions, selection by masks and reductions beyond sums and maxima.
 
 use super::*;
+use crate::backend::activations::{Slope, Which};
 use crate::backend::{Curve, Pair};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
@@ -110,20 +111,20 @@ impl Tensor {
         self.softplus_with(1.0, 709.0)
     }
     pub fn leaky_relu(&self, slope: f32) -> Tensor {
-        self.curved(Curve::LeakyRelu, Some(Curve::LeakyReluSlope), &[slope], |x| {
+        self.curved(Curve::LeakyRelu, Some(Curve::LeakyReluSlope), &[slope.into()], |x| {
             &x.relu() - &(&x.neg().relu() * slope)
         })
     }
     /// `x` for positive `x`, else `alpha * (e^x - 1)`.
     pub fn elu(&self, alpha: f32) -> Tensor {
-        self.curved(Curve::Elu, Some(Curve::EluSlope), &[alpha, 1.0, 1.0], |x| {
+        self.curved(Curve::Elu, Some(Curve::EluSlope), &[alpha.into(), 1.0, 1.0], |x| {
             let neg = x.neg().relu().neg();
             &x.relu() + &(&(neg.exp() - 1.0) * alpha)
         })
     }
     /// `clamp(alpha * x + beta, 0, 1)`; PyTorch's `hardsigmoid` has `alpha = 1/6`, `beta = 0.5`.
     pub fn hard_sigmoid(&self, alpha: f32, beta: f32) -> Tensor {
-        self.curved(Curve::HardSigmoid, Some(Curve::HardSigmoidSlope), &[alpha, beta], |x| {
+        self.curved(Curve::HardSigmoid, Some(Curve::HardSigmoidSlope), &[alpha.into(), beta.into()], |x| {
             (&(x * alpha) + beta).clamp(0.0, 1.0)
         })
     }
@@ -242,15 +243,25 @@ impl Tensor {
             && !lo.is_nan()
             && !hi.is_nan()
         {
-            return self.curved(Curve::Clamp, Some(Curve::ClampSlope), &[lo as f32, hi as f32], |x| {
+            return self.curved(Curve::Clamp, Some(Curve::ClampSlope), &[lo, hi], |x| {
                 x.clamp_to(x.number(lo), x.number(hi))
             });
         }
         self.clamp_to(self.number(lo), self.number(hi))
     }
     fn clamp_to(&self, lo: Tensor, hi: Tensor) -> Tensor {
-        let y = no_grad(|| self.maximum(&lo).minimum(&hi));
+        let lane = self.float_lane();
+        if self.dtype().is_float() && self.dtype() != lane {
+            return self.as_float(|x| x.clamp_to(lo.to_dtype(lane), hi.to_dtype(lane)));
+        }
+        let y = no_grad(|| {
+            let one = Tensor::activation(Which::Clamp, &[self, &lo, &hi], &[], self.shape());
+            one.unwrap_or_else(|| self.maximum(&lo).minimum(&hi))
+        });
         Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], move |x, _, g| {
+            if let Some(slope) = Tensor::activation(Which::ClampSlope, &[g, &x[0], &lo, &hi], &[], g.shape()) {
+                return vec![Some(slope)];
+            }
             let inside = &x[0].mask(Binary::Lt, &hi).to_dtype(DType::I32)
                 * &lo.mask(Binary::Lt, &x[0]).to_dtype(DType::I32);
             vec![Some(g * &inside.to_dtype(g.dtype()))]
@@ -353,14 +364,18 @@ impl Tensor {
     }
     /// `ln(1 + x)`, precise for small `x`.
     pub fn log1p(&self) -> Tensor {
+        let slope = |x: &Tensor, g: &Tensor| {
+            x.times_slope(Curve::Log1pSlope, [0.0; 3], g).unwrap_or_else(|| g / &(x + 1.0))
+        };
         if self.float_lane() == DType::F64 {
-            return self.native(f64::ln_1p, |x, _, g| g / &(x + 1.0));
+            return self.native(f64::ln_1p, move |x, _, g| slope(x, g));
         }
-        let y = no_grad(|| {
-            self.as_float(|x| {
-                if let Some(y) = x.one_pass(Curve::Log1p, None, &[]) {
-                    return y;
-                }
+        if !self.dtype().is_float() {
+            return self.to_float().log1p();
+        }
+        self.curved(Curve::Log1p, Some(Curve::Log1pSlope), &[], |input| {
+            let y = no_grad(|| {
+                let x = input;
                 // Near 0, as `2 atanh(s)`. WGSL bounds the error of `log` near 1 by an absolute
                 // 2^-21, so no formula with `ln(1 + x)` is precise there.
                 let s = x / &(x + 2.0);
@@ -370,25 +385,27 @@ impl Tensor {
                     p = &p * &z + c;
                 }
                 Tensor::where_(&x.abs().lt(0.25), &(&(&s * 2.0) * &p), &(x + 1.0).ln())
+            });
+            Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[input], move |x, _, g| {
+                vec![Some(slope(&x[0], g))]
             })
-        });
-        Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], |x, _, g| {
-            vec![Some(g / &(&x[0] + 1.0))]
         })
     }
     /// `e^x - 1`, precise for small `x`.
     pub fn expm1(&self) -> Tensor {
         if self.float_lane() == DType::F64 {
-            return self.native(f64::exp_m1, |_, y, g| g * &(y + 1.0));
+            return self.native(f64::exp_m1, |x, y, g| {
+                x.times_slope(Curve::Expm1Slope, [0.0; 3], g).unwrap_or_else(|| g * &(y + 1.0))
+            });
         }
-        let y = no_grad(|| {
-            self.as_float(|x| {
-                x.one_pass(Curve::Expm1, None, &[])
-                    .unwrap_or_else(|| &(x * 0.5).tanh() * &(x.exp() + 1.0))
+        if !self.dtype().is_float() {
+            return self.to_float().expm1();
+        }
+        self.curved(Curve::Expm1, Some(Curve::Expm1Slope), &[], |x| {
+            let y = no_grad(|| &(x * 0.5).tanh() * &(x.exp() + 1.0));
+            Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[x], |_, y, g| {
+                vec![Some(g * &(y + 1.0))]
             })
-        });
-        Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], |_, y, g| {
-            vec![Some(g * &(y + 1.0))]
         })
     }
     /// Index of the first maximum along `axis`, as `I32` of the same rank with size 1 there.
@@ -454,10 +471,14 @@ impl Tensor {
         self.as_float(|a| {
             let b = rhs;
             if let Some(y) = a.paired(Pair::LogAddExp, b) {
-                return Tensor::op(y.0.buf.clone(), y.0.shape.clone(), &[a, b], |x, _, g| {
-                    let part = (&x[0] - &x[1]).sigmoid();
-                    let (ga, gb) = (g * &part, g * &(part.neg() + 1.0));
-                    vec![Some(ga.sum_to(x[0].shape())), Some(gb.sum_to(x[1].shape()))]
+                return Tensor::typed_op(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &[a, b], |x, _, g| {
+                    let part = |a: &Tensor, b: &Tensor| {
+                        a.0.requires_grad.then(|| {
+                            let each = g.times_three(Slope::LogAddExp, a, b);
+                            each.unwrap_or_else(|| g * &(a - b).sigmoid()).sum_to(a.shape())
+                        })
+                    };
+                    vec![part(&x[0], &x[1]), part(&x[1], &x[0])]
                 });
             }
             // The larger one is factored out; infinities and NaN shift by 0 instead.

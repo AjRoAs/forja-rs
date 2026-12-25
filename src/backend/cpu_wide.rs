@@ -172,7 +172,7 @@ pub(crate) fn binary(
 }
 
 /// [`super::zip`] for 8-byte elements.
-fn zip<T: Pod + Send + Sync>(
+pub(super) fn zip<T: Pod + Send + Sync>(
     [a, b]: [&Buf; 2],
     shape: &[usize],
     sa: &[usize],

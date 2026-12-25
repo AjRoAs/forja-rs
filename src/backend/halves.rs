@@ -7,8 +7,8 @@ use super::{Bent, Binary, Unary};
 #[cfg(feature = "native")]
 use std::prelude::v1::*;
 
-/// What [`Backend::halves`](super::Backend::halves) computes. A curve is not a slope, and the
-/// operation on two tensors is one of [`Small::TWO`].
+/// What [`Backend::halves`](super::Backend::halves) computes. A slope takes a gradient as its second
+/// tensor, which it multiplies, and the operation on two tensors is one of [`Small::TWO`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Small {
     Unary(Unary),
@@ -25,6 +25,15 @@ impl Small {
         Binary::Max,
         Binary::Min,
     ];
+
+    /// How many tensors it takes.
+    pub fn operands(self) -> usize {
+        match self {
+            Small::Unary(_) => 1,
+            Small::Curve(c) => 1 + usize::from(c.curve.is_slope()),
+            Small::Binary(_) => 2,
+        }
+    }
 }
 
 #[cfg(feature = "native")]
@@ -37,7 +46,7 @@ pub(crate) mod native {
 
     const PTX: &str = include_str!("../../assets/cuda/halves.ptx");
 
-    pub(crate) const NAMES: [&str; 3] = ["halves_one", "halves_two", "halves_turn"];
+    pub(crate) const NAMES: [&str; 4] = ["halves_one", "halves_two", "halves_turn", "halves_slope"];
 
     /// Where the parameters of the turn start in the third kernel.
     pub(crate) const TURN: usize = 8;
@@ -112,8 +121,8 @@ FN idx rounded(float x, idx brain) {
     /// An item takes a word, two elements, or [`WORDS`] of them with one operand: with an item for
     /// each element an RTX 5060 Ti took half as long again.
     /// `v`: items, function, three constants, whether the type is `BF16`, elements, words.
-    pub(crate) fn sources() -> &'static [String; 3] {
-        static SOURCES: OnceLock<[String; 3]> = OnceLock::new();
+    pub(crate) fn sources() -> &'static [String; 4] {
+        static SOURCES: OnceLock<[String; 4]> = OnceLock::new();
         SOURCES.get_or_init(|| {
             // The rest of the last word is 0.
             let end = "    o[i] = 2 * i + 1 < p.v[6] ? r : r & 0xFFFF;\n}\n";
@@ -175,12 +184,31 @@ FN idx rounded(float x, idx brain) {
                  for (idx e = 0; e < 32; e += 16)\n        \
                  r |= rounded(two(p.v[1], widened(u >> e & 0xFFFF, p.v[5]), widened(v >> e & 0xFFFF, p.v[5])), p.v[5]) << e;\n{end}"
             );
-            [one, two, turn]
+            // As `curve_slope`, whose slope no compiler joins with the product.
+            let slopes = || Curve::ALL.iter().enumerate().filter(|c| c.1.is_slope());
+            let functions: String = slopes().map(|c| c.1.c()).collect();
+            let cases: String = slopes()
+                .map(|(i, c)| format!("        case {i}: y = {}(x, k0, k1, k2); break;\n", c.function()))
+                .collect();
+            let slope = format!(
+                "{C_FN}{CONVERT}{functions}FN float slope(idx f, float x, float k0, float k1, float k2) {{\n    \
+                 float y = 0;\n    \
+                 switch (f) {{\n{cases}    }}\n    \
+                 return y;\n}}\n\
+                 KERNEL halves_slope(GLOBAL idx* o, GLOBAL const idx* a, GLOBAL const idx* b, Params p) {{\n    \
+                 ITEM;\n    \
+                 float k0 = AS_FLOAT(p.v[2]), k1 = AS_FLOAT(p.v[3]), k2 = AS_FLOAT(p.v[4]);\n    \
+                 idx u = a[i], v = b[i], r = 0;\n    \
+                 for (idx e = 0; e < 32; e += 16) {{\n        \
+                 float y = slope(p.v[1], widened(u >> e & 0xFFFF, p.v[5]), k0, k1, k2);\n        \
+                 r |= rounded(AS_FLOAT(AS_BITS(y) ^ p.v[8]) * widened(v >> e & 0xFFFF, p.v[5]), p.v[5]) << e;\n    }}\n{end}"
+            );
+            [one, two, turn, slope]
         })
     }
 
-    pub(crate) fn kernels() -> &'static [Kernel; 3] {
-        static ALL: OnceLock<[Kernel; 3]> = OnceLock::new();
+    pub(crate) fn kernels() -> &'static [Kernel; 4] {
+        static ALL: OnceLock<[Kernel; 4]> = OnceLock::new();
         ALL.get_or_init(|| {
             std::array::from_fn(|i| Kernel {
                 name: NAMES[i].into(),

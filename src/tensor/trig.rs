@@ -18,12 +18,14 @@ impl Tensor {
         grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
         if self.float_lane() == DType::F64 {
-            return self.native(native, grad);
+            return self.native(native, move |x, y, g| {
+                x.times_slope(curve[1], [0.0; 3], g).unwrap_or_else(|| grad(x, y, g))
+            });
         }
-        self.as_float(|x| {
-            if let Some(y) = x.one_pass(curve[0], Some(curve[1]), &[]) {
-                return y;
-            }
+        if !self.dtype().is_float() {
+            return self.to_float().closed(curve, native, f, grad);
+        }
+        self.curved(curve[0], Some(curve[1]), &[], |x| {
             let y = no_grad(|| f(x));
             Tensor::op(y.0.buf.clone(), y.0.shape.clone(), &[x], move |x, y, g| {
                 vec![Some(grad(&x[0], y, g))]

@@ -1358,6 +1358,24 @@ mod tests {
         assert!(crate::backend::small_product::PTX.starts_with(&want), "run build_small_product_ptx");
     }
 
+    /// The same for activations of several tensors, after a change in activations.c.
+    #[test]
+    #[ignore = "writes assets/cuda/activations.ptx; needs NVRTC"]
+    fn build_activations_ptx() {
+        let source = custom_source(crate::backend::activations::SOURCE);
+        let ptx = nvrtc().unwrap().compile_source(&source, &["--gpu-architecture=compute_50"]).unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/activations.ptx");
+        std::fs::write(path, format!("// activations.c {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_activations_ptx_is_current() {
+        let want = format!("// activations.c {:016x}", hash(&custom_source(crate::backend::activations::SOURCE)));
+        assert!(crate::backend::activations::PTX.starts_with(&want), "run build_activations_ptx");
+    }
+
     /// The same for the optimizers, after a change in optimize.c.
     #[test]
     #[ignore = "writes assets/cuda/optimize.ptx; needs NVRTC"]

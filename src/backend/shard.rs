@@ -1401,7 +1401,7 @@ impl Backend for Shard {
     }
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
         // Composed from basic operations, these stay split.
-        if super::paired::has(k) {
+        if super::paired::has(k) || super::activations::has(k) {
             return None;
         }
         self.everywhere("custom", inputs, out_words, |m, b| {

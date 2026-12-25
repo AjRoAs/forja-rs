@@ -277,7 +277,7 @@ mod tests {
         }
         assert_eq!(
             (VERSION, format!("{hash:016x}").as_str()),
-            (3, "b59a9a7bb1e36bb4")
+            (3, "ecc14e434f55c207")
         );
     }
 

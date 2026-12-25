@@ -3,7 +3,7 @@
 //! code, and whoever runs it checks first that the kernel stays inside its buffers, which kernels
 //! on CUDA, HIP and OpenCL do not do by themselves.
 
-use super::{Kernel, blocks, fft, flags, movement, paired, random, sequences, window};
+use super::{Kernel, activations, blocks, fft, flags, movement, paired, random, sequences, window};
 
 /// A kernel of forja and what it needs.
 pub struct KnownKernel {
@@ -25,6 +25,8 @@ impl KnownKernel {
             movement::fits(name, inputs, params, out)
         } else if name.starts_with("window_") {
             window::fits(name, inputs, params, out)
+        } else if name.starts_with("act_") {
+            activations::fits(name, inputs, params, out)
         } else if name.starts_with("paired_") {
             paired::fits(name, inputs, params, out)
         } else if sequences::kernel_named(name).is_some() {
@@ -53,6 +55,7 @@ pub fn known_kernel(name: &str) -> Option<KnownKernel> {
         blocks::values(bits)
     } else if let Some(kernel) = movement::named(name)
         .or_else(|| paired::named(name))
+        .or_else(|| activations::named(name))
         .or_else(|| window::named(name))
         .or_else(|| flags::named(name))
     {
