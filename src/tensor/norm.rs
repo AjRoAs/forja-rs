@@ -3,6 +3,34 @@
 use super::*;
 use crate::backend::{NormKind, RowNorm, Scaling, Statistic};
 
+/// The gradients of `(x - mean) inv scale + shift` per channel of `[n, c, ...]`, with the statistics of `x`
+/// itself, for `x` (if `wanted`), `scale` and `shift`, from that of the result: two passes over the data.
+/// `None` on devices that fuse the operations of the formula.
+fn channel_slopes(x: &Tensor, g: &Tensor, [mean, inv, scale]: [&Tensor; 3], wanted: bool) -> Option<[Option<Tensor>; 3]> {
+    let (n, c) = (x.shape()[0], x.shape()[1]);
+    let inner = x.len() / (n * c);
+    if !sequence::plain(&[g]) || x.len() != g.len() {
+        return None;
+    }
+    let p = [inner as u32, c as u32];
+    let (x, scale) = (x.detach(), scale.detach());
+    let sums = Tensor::launch(crate::backend::cpu::channel_slope_sums(), &[&x, g, mean], &p, &[c, 2], DType::F32)?;
+    profile::work(0, 8 * x.len());
+    let part = |i: usize| sums.narrow(1, i, 1).reshape(&[c]);
+    let (first, second) = (part(0), part(1));
+    let gx = if wanted {
+        // With h = g scale and z = (x - mean) inv: (h - mean(h) - z mean(h z)) inv.
+        let each = 1.0 / (n * inner) as f32;
+        let of = [mean.clone(), &first * each, &(&second * each) * &inv.square(), inv * &scale];
+        let of = Tensor::cat(&of.each_ref(), 0);
+        profile::work(0, 12 * x.len());
+        Some(Tensor::launch(crate::backend::cpu::channel_slope(), &[&x, g, &of], &p, x.shape(), DType::F32)?)
+    } else {
+        None
+    };
+    Some([gx, Some(&second * inv), Some(first)])
+}
+
 impl Tensor {
     /// `(x - mean) / sqrt(var + eps)` over `axes`, with the biased variance: the core of layer,
     /// instance, group and batch normalization. Half types are computed in `F32`.
@@ -68,6 +96,9 @@ impl Tensor {
             // With z = (x - mean) / std and h = g scale, per channel:
             // x: (h - mean(h) - z mean(h z)) / std, scale: sum(g z), shift: sum(g).
             let count = (n * inner) as f32;
+            if let Some([gx, gz, g1]) = channel_slopes(&p[0], g, [&m, &inv, &p[1]], wanted[0]) {
+                return vec![gx, gz.filter(|_| wanted[1]), g1.filter(|_| wanted[2])];
+            }
             let zero = Tensor::zeros(&[c], g.device());
             let z = p[0].channel_affine(&m, &inv, &zero);
             let (g1, gz) = (g.channel_means(), (g * &z).channel_means());

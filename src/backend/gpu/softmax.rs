@@ -53,20 +53,26 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) t:
     if (row >= p[1]) {{ return; }}
     let shift = ln1p(total.x + (total.y - 1.0));
     for (var j = t; j < n; j += {GROUP}u) {{
-        // Apart, because a compiler may add `m` to `shift` first, which loses a small one.
+        // Compilers add `m` to `shift` first if they may, which loses a small one. They cannot through a
+        // factor that they do not know.
         let v = a[at + j];
-        o[at + j] = select((v - m.x) - shift, -shift, v == m.x);
+        o[at + j] = select(fma(v - m.x, bitcast<f32>(p[3]), -shift), -shift, v == m.x);
     }}
 }}"
         )
 }
 
-/// One item for each column of `[outer, n, inner]`, so that neighbours read neighbouring values.
+/// One item for each column of `[outer, n, inner]`, so that neighbours read neighbouring values. The
+/// columns at work together do not fit in the cache, so the maximum and the sum come from one reading: a
+/// new maximum scales what was added below the old one.
 fn columns(log: bool) -> String {
-    let value = match log {
-        true => "select((a[k] - m) - shift, -shift, a[k] == m)",
-        false => "exp(a[k] - m) * scale",
+    let value = |v: &str| match log {
+        // As in `log_rows`.
+        true => format!("select(fma({v} - m, vec4(bitcast<f32>(p[5])), vec4(-shift)), vec4(-shift), {v} == vec4(m))"),
+        false => format!("exp({v} - m) * scale"),
     };
+    let four = "let v = vec4(a[k], a[k + inner], a[k + 2u * inner], a[k + 3u * inner]);";
+    let (all, last) = (value("v"), value("vec4(a[k])"));
     header("f32", &[("a", "f32")])
         + LN_FN
         + LN1P_FN
@@ -77,14 +83,34 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     if (i >= p[1]) {{ return; }}
     let at = i / inner * n * inner + i % inner;
     let end = at + n * inner;
-    var m = a[at];
-    for (var k = at; k < end; k += inner) {{ m = max(m, a[k]); }}
-    var s = 0.0; var ties = 0.0;
-    for (var k = at; k < end; k += inner) {{
+    let fours = at + n / 4u * 4u * inner;
+    let step = 4u * inner;
+    // The largest so far of each lane, how many there are, and the sum of the others relative to it.
+    var tops = vec4(bitcast<f32>(p[4])); var many = vec4(0.0); var sums = vec4(0.0);
+    for (var k = at; k < fours; k += step) {{
+        {four}
+        let up = v > tops; let same = v == tops;
+        let e = exp(select(v - tops, tops - v, up));
+        sums = select(sums + select(e, vec4(0.0), same), (sums + many) * e, up);
+        many = select(many + select(vec4(0.0), vec4(1.0), same), vec4(1.0), up);
+        tops = select(tops, v, up);
+    }}
+    var m = max(max(tops.x, tops.y), max(tops.z, tops.w));
+    for (var k = fours; k < end; k += inner) {{ m = max(m, a[k]); }}
+    let level = tops == vec4(m);
+    let down = select(exp(tops - m), vec4(1.0), level);
+    sums = select((sums + many) * down, sums, level); many = select(vec4(0.0), many, level);
+    var s = (sums.x + sums.y) + (sums.z + sums.w); var ties = (many.x + many.y) + (many.z + many.w);
+    for (var k = fours; k < end; k += inner) {{
         if (a[k] == m) {{ ties += 1.0; }} else {{ s += exp(a[k] - m); }}
     }}
     let shift = ln1p(s + (ties - 1.0)); let scale = 1.0 / (s + ties);
-    for (var k = at; k < end; k += inner) {{ o[k] = {value}; }}
+    for (var k = at; k < fours; k += step) {{
+        {four}
+        let y = {all};
+        o[k] = y.x; o[k + inner] = y.y; o[k + 2u * inner] = y.z; o[k + 3u * inner] = y.w;
+    }}
+    for (var k = fours; k < end; k += inner) {{ o[k] = ({last}).x; }}
 }}"
         )
 }
@@ -93,11 +119,11 @@ impl Gpu {
     pub(super) fn log_softmax_rows(&self, a: &Buf, rows: usize, n: usize) -> Buf {
         let x = rows.min(MAX_GROUPS);
         let size = [x as u32, rows.div_ceil(x) as u32, 1];
-        let params = vec![x as u32, rows as u32, n as u32];
+        let params = vec![x as u32, rows as u32, n as u32, 1f32.to_bits()];
         self.run("log_softmax", log_rows, &[raw(a)], params, rows * n, size)
     }
 
-    /// `None` if the last offset and a step more do not fit in 32 bits.
+    /// `None` if the last offset and a step of four more do not fit in 32 bits.
     pub(super) fn softmax_columns(
         &self,
         a: &Buf,
@@ -105,7 +131,7 @@ impl Gpu {
         log: bool,
     ) -> Option<Buf> {
         let len = outer * n * inner;
-        if len.checked_add(inner)? > u32::MAX as usize {
+        if len.checked_add(4 * inner)? > u32::MAX as usize {
             return None;
         }
         let size = grid(outer * inner);
@@ -114,6 +140,8 @@ impl Gpu {
             (outer * inner) as u32,
             n as u32,
             inner as u32,
+            f32::NEG_INFINITY.to_bits(),
+            1f32.to_bits(),
         ];
         let name = if log {
             "log_softmax_columns"

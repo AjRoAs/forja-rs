@@ -412,7 +412,7 @@ fn batch_norm_matches_the_composition() {
     use forja::nn::{BatchNorm, Module};
     for dev in devices() {
         // Channels of one part, long and odd ones, and short ones, which keep the old way.
-        for shape in [[1usize, 3, 16, 5], [4, 5, 9, 7], [3, 2, 60, 41], [6, 4, 1, 2]] {
+        for shape in [[1usize, 3, 16, 5], [4, 5, 9, 7], [3, 2, 60, 41], [3, 7, 41, 45], [6, 4, 1, 2]] {
             let c = shape[1];
             let make = |seed: u64, shape: &[usize]| Tensor::randn(shape, &mut Rng::new(seed), &dev);
             let x = (&(&make(1, &shape) * 2.0) + 3.0).requires_grad();

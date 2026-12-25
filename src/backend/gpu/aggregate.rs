@@ -276,11 +276,28 @@ fn rows_main(op: Statistic, pass: &Pass, states: bool, computed: bool) -> String
                 .collect(),
         };
         let word = if computed { "" } else { "let w = a[base + j];" };
+        // Four loads under way at a time: a loop that waits for each spends a short launch waiting. The same
+        // elements in the same order, so that the bits do not depend on it.
+        let ahead: String = if computed {
+            String::new()
+        } else {
+            let loads: String = (0..4).map(|k| format!("let w{k} = a[base + i + {k}u * team];\n                ")).collect();
+            let bodies: String = (0..4)
+                .map(|k| format!("{{ let w = w{k}; let j = i + {k}u * team;\n                {body} }}\n                "))
+                .collect();
+            format!(
+                "for (; i + 3u * team < len / {per}u; i += 4u * team) {{
+                {loads}{bodies}
+            }}"
+            )
+        };
         format!(
             "let base = (line * n + first) / {per}u;
             var r: f32;
             var l0 = none(); var l1 = none(); var l2 = none(); var l3 = none();
-            for (var j = t; j < len / {per}u; j += team) {{
+            var i = t;
+            {ahead}
+            for (var j = i; j < len / {per}u; j += team) {{
                 {word}
                 {body}
             }}

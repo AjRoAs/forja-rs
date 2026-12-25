@@ -278,6 +278,53 @@ fn softmax_agrees_with_the_cpu() {
     }
 }
 
+/// A kernel that finds the maximum and the sum in one reading has to scale the sum at each new maximum:
+/// columns that rise all the way, that fall, whose maximum repeats or comes last and far above, and with
+/// infinities, against sums in `f64`. A NaN fills its column and no other.
+#[test]
+fn softmax_of_columns_whose_maximum_moves() {
+    let columns: [fn(usize, usize) -> f32; 8] = [
+        |j, _| j as f32 * 0.01,
+        |j, _| j as f32 * 7.0,
+        |j, _| j as f32 * -0.03,
+        |j, _| [2.0, 5.0, 5.0, -1.0, 5.0][j % 5],
+        |j, n| if j + 1 == n { 200.0 } else { (j % 7) as f32 },
+        |j, _| if j % 3 == 1 { f32::NEG_INFINITY } else { (j % 11) as f32 },
+        |j, n| if j == n / 2 { f32::NAN } else { j as f32 },
+        |j, _| 1e6 + (j % 4) as f32,
+    ];
+    let c = columns.len();
+    for n in [1, 2, 3, 4, 5, 6, 7, 9, 130] {
+        let x: Vec<f32> = (0..2 * n * c).map(|i| columns[i % c](i / c % n, n)).collect();
+        let mut want = [vec![0.0f64; x.len()], vec![0.0f64; x.len()]];
+        for first in (0..2).flat_map(|o| (0..c).map(move |k| o * n * c + k)) {
+            let line = || (0..n).map(|j| x[first + j * c] as f64);
+            let top = line().fold(f64::NEG_INFINITY, |m, v| if v.is_nan() || m.is_nan() { f64::NAN } else { m.max(v) });
+            let ties = line().filter(|v| *v == top).count() as f64;
+            let rest: f64 = line().filter(|v| *v != top).map(|v| (v - top).exp()).sum();
+            for (j, v) in line().enumerate() {
+                let log = if v == top { 0.0 } else { v - top } - (ties - 1.0 + rest).ln_1p();
+                want[0][first + j * c] = log.exp();
+                want[1][first + j * c] = log;
+            }
+        }
+        for dev in devices().into_iter().chain([Device::cpu()]) {
+            let t = Tensor::from_vec(x.clone(), &[2, n, c], &dev);
+            let rows = t.transpose(1, 2);
+            let turned = [rows.softmax(-1), rows.log_softmax(-1)].map(|y| y.transpose(1, 2).to_vec());
+            let columns = [t.softmax(1).to_vec(), t.log_softmax(1).to_vec()];
+            for (k, got) in columns.iter().chain(&turned).enumerate() {
+                let log = k % 2;
+                for (i, (&g, &w)) in got.iter().zip(&want[log]).enumerate() {
+                    let near = (g as f64 - w).abs() <= 2e-6 * w.abs().max(1.0);
+                    let ok = near || g as f64 == w || (g.is_nan() && w.is_nan());
+                    assert!(ok, "column {} of {n}, element {i}, way {k} on {dev:?}: {g} for {w}", i % c);
+                }
+            }
+        }
+    }
+}
+
 /// `f` on every device against the CPU, result by result.
 fn compare(what: &str, tolerance: f32, f: impl Fn(&Device) -> Vec<Vec<f32>>) {
     let want = f(&Device::cpu());

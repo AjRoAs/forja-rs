@@ -890,7 +890,15 @@ impl Tensor {
         x.unary(Unary::Step, |_, _, _| unreachable!("detached input"))
     }
     pub fn square(&self) -> Tensor {
-        self * self
+        if NO_GRAD.get() || !self.0.requires_grad || !self.dtype().is_float() {
+            return self * self;
+        }
+        let x = self.detach();
+        let y = &x * &x;
+        // As a product it would pass over the data once more, to add its two equal halves.
+        Tensor::typed_op(y.0.buf.clone(), self.shape().to_vec(), y.dtype(), &[self], |x, _, g| {
+            vec![Some(&(g * &x[0]) * 2.0)]
+        })
     }
     /// x^c, NaN for negative x unless `c` is an integer.
     pub fn powf(&self, c: f32) -> Tensor {

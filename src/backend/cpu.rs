@@ -46,7 +46,7 @@ pub(crate) mod sort;
 mod extremes;
 #[path = "cpu_norms.rs"]
 mod norms;
-pub(crate) use norms::channel_affine;
+pub(crate) use norms::{channel_affine, channel_slope, channel_slope_sums};
 #[path = "cpu_sequence.rs"]
 pub(super) mod sequence;
 #[cfg(target_arch = "x86_64")]
@@ -1391,7 +1391,8 @@ impl Backend for Cpu {
         let own = match k.name.split_once('_') {
             Some(("move", _)) => super::movement::named(&k.name).is_some_and(|v| std::ptr::eq(v, k)),
             Some(("paired", _)) => super::paired::has(k),
-            _ => super::sequences::own(k) || super::flags::is_own(k) || std::ptr::eq(k, channel_affine()),
+            Some(("channel", _)) => [channel_affine(), channel_slope(), channel_slope_sums()].iter().any(|v| std::ptr::eq(*v, k)),
+            _ => super::sequences::own(k) || super::flags::is_own(k),
         };
         // The system gives pages that are 0 already, and larger results leave the cache anyway: zeros
         // of 2^24 values and a sum with them take 4.6 ms, against 10.8 writing them. Up to 2^21 it is

@@ -527,7 +527,9 @@ KERNEL softmax_rows(GLOBAL float* o, GLOBAL const float* a, Params p) {
 }
 
 // v: len (outer * inner), n, inner, log. Softmax over the middle axis of [outer, n, inner], one
-// work item per column, so neighbouring items read neighbouring values.
+// work item per column, so neighbouring items read neighbouring values. The columns at work together do not
+// fit in the cache, so the maximum and the sum come from one reading: a new maximum scales what was added
+// below the old one.
 KERNEL softmax_cols(GLOBAL float* o, GLOBAL const float* a, Params p) {
     ITEM;
     idx n = p.v[1], inner = p.v[2];
@@ -535,9 +537,16 @@ KERNEL softmax_cols(GLOBAL float* o, GLOBAL const float* a, Params p) {
     a += at;
     o += at;
     float m = NEG_INF, s = 0.0f, ties = 0.0f;
-    for (idx j = 0; j < n; j++) m = a[j * inner] > m ? a[j * inner] : m;
     for (idx j = 0; j < n; j++) {
-        if (a[j * inner] == m) ties += 1.0f; else s += F(exp)(a[j * inner] - m);
+        float v = a[j * inner];
+        int up = v > m;
+        float e = F(exp)(up ? m - v : v - m);
+        if (up) {
+            s = (s + ties) * e;
+            ties = 1.0f;
+            m = v;
+        } else if (v == m) ties += 1.0f;
+        else s += e;
     }
     float shift = p.v[3] ? F(log1p)(s + (ties - 1.0f)) : 0.0f, scale = 1.0f / (s + ties);
     for (idx j = 0; j < n; j++)

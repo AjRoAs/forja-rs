@@ -195,3 +195,85 @@ pub(crate) fn channel_affine() -> &'static Kernel {
         ..Kernel::default()
     })
 }
+
+/// Adds to `sums` those of `g` and of `g (x - mean)`.
+#[inline(always)]
+fn slope_sums_of<const FMA: bool>(x: &[f32], g: &[f32], mean: f32, sums: &mut [f32; 2]) {
+    let (mut a, mut b) = ([0.0f32; 64], [0.0f32; 64]);
+    let ((xs, x_rest), (gs, g_rest)) = (x.as_chunks::<64>(), g.as_chunks::<64>());
+    for (x, g) in xs.iter().zip(gs) {
+        for i in 0..64 {
+            a[i] += g[i];
+        }
+        for i in 0..64 {
+            b[i] += g[i] * (x[i] - mean);
+        }
+    }
+    for (i, (&x, &g)) in x_rest.iter().zip(g_rest).enumerate() {
+        a[i] += g;
+        b[i] += g * (x - mean);
+    }
+    for (sum, lanes) in sums.iter_mut().zip([a, b]) {
+        *sum += total!(lanes, |v| v);
+    }
+}
+widest_fma!(slope_sums_best, slope_sums_of, (x: &[f32], g: &[f32], mean: f32, sums: &mut [f32; 2]));
+
+/// The way back of a normalization per channel. Inputs: `x`, the gradient `g` of the result and the mean of
+/// each channel. Parameters: elements of a channel next to each other, and channels. For each channel, the
+/// sums of `g` and of `g (x - mean)`: `[channels, 2]`. Only for the CPU, like [`channel_affine`].
+pub(crate) fn channel_slope_sums() -> &'static Kernel {
+    static K: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+    K.get_or_init(|| Kernel {
+        name: "channel_slope_sums".into(),
+        cpu: Some(Arc::new(|inputs: &[&[u32]], p: &[u32], out: &mut [u32]| {
+            let [x, g, mean]: [&[f32]; 3] = std::array::from_fn(|i| bytemuck::cast_slice(inputs[i]));
+            let (inner, channels) = (p[0] as usize, p[1] as usize);
+            let out: &mut [[f32; 2]] = bytemuck::cast_slice_mut(out);
+            let body = |c: usize, sums: &mut [[f32; 2]]| {
+                sums[0] = [0.0; 2];
+                for (x, g) in x.chunks_exact(inner * channels).zip(g.chunks_exact(inner * channels)) {
+                    let part = c * inner..(c + 1) * inner;
+                    slope_sums_best(&x[part.clone()], &g[part], mean[c], &mut sums[0]);
+                }
+            };
+            if x.len() < PAR {
+                out.chunks_mut(1).enumerate().for_each(|(c, sums)| body(c, sums));
+            } else {
+                near_chunks(out, 1, body);
+            }
+        })),
+        ..Kernel::default()
+    })
+}
+
+#[inline(always)]
+fn slope_of<const FMA: bool>(x: &[f32], g: &[f32], out: &mut [f32], [mean, first, second, by]: [f32; 4]) {
+    for ((o, &x), &g) in out.iter_mut().zip(x).zip(g) {
+        *o = ((g - first) - (x - mean) * second) * by;
+    }
+}
+widest_fma!(slope_best, slope_of, (x: &[f32], g: &[f32], out: &mut [f32], of: [f32; 4]));
+
+/// `(g - first - (x - mean) second) by` with those four per channel, as `[4, channels]`. Inputs: `x`, `g`
+/// and them. Parameters as in [`channel_slope_sums`].
+pub(crate) fn channel_slope() -> &'static Kernel {
+    static K: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+    K.get_or_init(|| Kernel {
+        name: "channel_slope".into(),
+        cpu: Some(Arc::new(|inputs: &[&[u32]], p: &[u32], out: &mut [u32]| {
+            let [x, g, of]: [&[f32]; 3] = std::array::from_fn(|i| bytemuck::cast_slice(inputs[i]));
+            let (inner, channels) = (p[0] as usize, p[1] as usize);
+            let out: &mut [f32] = bytemuck::cast_slice_mut(out);
+            for_rows(out, inner, |at, o| {
+                for (k, o) in o.chunks_exact_mut(inner).enumerate() {
+                    let first = at + k * inner;
+                    let c = first / inner % channels;
+                    let part = first..first + inner;
+                    slope_best(&x[part.clone()], &g[part], o, std::array::from_fn(|i| of[i * channels + c]));
+                }
+            });
+        })),
+        ..Kernel::default()
+    })
+}
