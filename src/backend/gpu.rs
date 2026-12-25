@@ -722,7 +722,9 @@ impl Gpu {
             }));
         }
         let has = |f| device.features().contains(f);
-        let compiled = (options.cache && has(wgpu::Features::PIPELINE_CACHE)).then(|| {
+        // llvmpipe has nothing to give.
+        let keeps = options.cache && info.device_type != wgpu::DeviceType::Cpu;
+        let compiled = (keeps && has(wgpu::Features::PIPELINE_CACHE)).then(|| {
             let card = format!("{:x}:{:x} {}", info.vendor, info.device, info.name);
             [card, info.driver.clone(), info.driver_info.clone()]
         });

@@ -396,9 +396,10 @@ fn compiled_kernels_come_from_the_disk() {
             .map(|(data, p)| (p, data))
             .collect::<BTreeMap<_, _>>()
     };
-    for (id, _) in devices() {
+    for (id, dev) in devices() {
         let api = id.split(':').next().unwrap().to_string();
-        if !["hip", "opencl", "gpu"].contains(&api.as_str()) {
+        let software = format!("{dev:?}").contains("llvmpipe");
+        if software || !["hip", "opencl", "gpu"].contains(&api.as_str()) {
             continue;
         }
         let run = |cache: &str, more: usize| {
