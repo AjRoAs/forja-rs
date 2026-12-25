@@ -121,7 +121,7 @@ fn winograd_convolutions_agree_with_the_cpu() {
 /// their gradients by Winograd, and nothing that copies the windows. With many channels and few
 /// pixels, the direct product of a discrete GPU is cut, which takes a sum.
 #[test]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn vulkan_convolutions_take_the_fast_way() {
     for dev in devices().into_iter().filter(|d| d.id().starts_with("gpu")) {
         let mut rng = Rng::new(26);
@@ -153,7 +153,7 @@ fn vulkan_convolutions_take_the_fast_way() {
 
 /// Also which kernels run: with weights as they are stored, products never widen them first.
 #[test]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn vulkan_products_read_stored_weights() {
     use forja::DType;
     for dev in devices().into_iter().filter(|d| d.id().starts_with("gpu")) {

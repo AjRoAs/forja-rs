@@ -2,7 +2,7 @@
 //! ranges) against loops on the host, bit for bit, with their gradients, on every device.
 #![cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 
-use forja::{DType, Device, PadMode, Rng, ScatterReduce, Slice, Status, Tensor, no_grad, s};
+use forja::{DType, Device, PadMode, Rng, ScatterReduce, Slice, Status, Tensor, s};
 use std::sync::{Mutex, MutexGuard};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -447,7 +447,7 @@ fn nothing_to_move() {
 /// Which kernels run on a GPU, since the slow ways give the same values: one for each operation, and
 /// nothing read by the host but how many elements of a mask hold.
 #[test]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn every_operation_is_one_kernel() {
     let gpu = |d: &Device| ["gpu", "cuda", "hip", "opencl"].iter().any(|p| d.id().starts_with(p));
     let (_one, devices) = devices();
@@ -493,7 +493,7 @@ fn every_operation_is_one_kernel() {
             ("move_fold", &|| columns.fold(&[64, 64], &[3, 3], &[1, 1], &[(1, 1)], &[1, 1])),
         ];
         for (want, f) in cases {
-            let run = || no_grad(|| f().device().sync().unwrap());
+            let run = || forja::no_grad(|| f().device().sync().unwrap());
             let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
             let bare = |k: &str| k.trim_start_matches("custom_").trim_start_matches("shader_").to_string();
             let names: Vec<String> = report.kernels.iter().map(|k| bare(&k.kernel)).collect();
