@@ -264,7 +264,9 @@ mod text {
     }
 }
 
-/// The names of the formulas in the C dialect of `native/kernels.c`.
+/// The names of the formulas in the C dialect of `native/kernels.c`. The logarithms of ROCm carry twice
+/// the digits and took a Radeon 880M longer than its memory does, so there they are those of
+/// `cpu_curve.rs`.
 #[cfg(feature = "native")]
 pub(crate) const C_FN: &str = "\
 #define sel(c, a, b) ((c) ? (a) : (b))
@@ -273,7 +275,6 @@ pub(crate) const C_FN: &str = "\
 #define f_fma(x, y, z) FMA(x, y, z)
 #define f_exp(x) F(exp)(x)
 #define f_expm1(x) F(expm1)(x)
-#define f_log1p(x) F(log1p)(x)
 #define f_sqrt(x) F(sqrt)(x)
 #define f_tanh(x) F(tanh)(x)
 #define f_gelu_tanh(x) gelu_tanh(x)
@@ -289,12 +290,52 @@ pub(crate) const C_FN: &str = "\
 #define f_atan(x) F(atan)(x)
 #define f_sinh(x) F(sinh)(x)
 #define f_cosh(x) F(cosh)(x)
-#define f_asinh(x) F(asinh)(x)
-#define f_acosh(x) F(acosh)(x)
-#define f_atanh(x) F(atanh)(x)
 #define f_hypot(x, y) F(hypot)(x, y)
 #define f_fmod(x, y) F(fmod)(x, y)
 #define f_div(x, y) ((x) / (y))
+#if defined(__HIP__) || defined(__HIPCC_RTC__)
+FN float f_ln(float x) {
+    int e = (int)(AS_BITS(x) - 0x3f3504f3u) >> 23;
+    float m = AS_FLOAT(AS_BITS(x) - ((idx)e << 23)) - 1.0f, z = m * m, n = (float)e;
+    float y = 7.0376836e-2f;
+    y = FMA(y, m, -1.151461e-1f);
+    y = FMA(y, m, 1.1676999e-1f);
+    y = FMA(y, m, -1.2420141e-1f);
+    y = FMA(y, m, 1.4249323e-1f);
+    y = FMA(y, m, -1.6668057e-1f);
+    y = FMA(y, m, 2.0000715e-1f);
+    y = FMA(y, m, -2.4999994e-1f);
+    y = FMA(y, m, 3.333333e-1f);
+    y = FMA(z, -0.5f, FMA(m * z, y, n * -2.1219444e-4f));
+    return FMA(n, 0.6933594f, m + y);
+}
+FN float f_log1p(float x) {
+    float u = 1.0f + x;
+    float y = f_ln(u) + (x < 1e8f ? (x - (u - 1.0f)) * __builtin_amdgcn_rcpf(u) : 0.0f);
+    if (!(x > -1.0f && x <= 3.4028235e38f)) y = x == -1.0f ? -AS_FLOAT(0x7f800000) : x < -1.0f ? AS_FLOAT(0x7fc00000) : x;
+    return x == 0.0f ? x : y;
+}
+FN float f_asinh(float x) {
+    float a = fabsf(x), s = a * a;
+    float y = a > 1e4f ? f_log1p(a) + 0.6931472f : f_log1p(a + s / (sqrtf(s + 1.0f) + 1.0f));
+    return copysignf(y, x);
+}
+FN float f_acosh(float x) {
+    float t = x - 1.0f;
+    float y = x > 1e4f ? f_log1p(x) + 0.6931472f : f_log1p(t + sqrtf(t * (t + 2.0f)));
+    return x < 1.0f ? AS_FLOAT(0x7fc00000) : y;
+}
+FN float f_atanh(float x) {
+    float a = fabsf(x);
+    float y = 0.5f * f_log1p(2.0f * a / (1.0f - a));
+    return a > 1.0f ? AS_FLOAT(0x7fc00000) : copysignf(y, x);
+}
+#else
+#define f_log1p(x) F(log1p)(x)
+#define f_asinh(x) F(asinh)(x)
+#define f_acosh(x) F(acosh)(x)
+#define f_atanh(x) F(atanh)(x)
+#endif
 ";
 
 /// The names of the formulas in WGSL, on top of the functions of `gpu.rs`. WGSL has few of them, and
