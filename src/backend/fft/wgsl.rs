@@ -27,7 +27,8 @@ fn passes(h: usize, radices: &[usize]) -> String {
              let x = sig * {h}u + k * {}u + j % m;\nlet y = sig * {h}u + j;\n\
              if (sig < here) {{\n{load}{}}}\nworkgroupBarrier();\nif (sig < here) {{\n{store}}}\n}}\n",
             m * r,
-            butterfly(r, read, write)
+            // The roots of the first pass are all 1. A lone pass reads them, because a binding must be in use.
+            butterfly((l > r || l == h).then(twiddle).flatten(), r, read, write)
         );
     }
     code + "workgroupBarrier();\n"

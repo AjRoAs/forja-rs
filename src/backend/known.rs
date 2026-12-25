@@ -189,6 +189,17 @@ mod tests {
             assert!(!chirp(&[402, table, 646], &p, 402), "parameter {at} = {value}");
         }
 
+        // The same with the kernel of that length: 16 in a group.
+        let p = [3, 256, 16, 0, 0, 1, 4, 67, 2, 0xff];
+        let chirp = |inputs: &[usize], p: &[u32], out| of("fft_chirp_256").fits(inputs, p, out, false);
+        assert!(chirp(&[402, 1024, 646], &p, 402) && !chirp(&[402, 1024, 646], &p, 400));
+        assert!(!chirp(&[401, 1024, 646], &p, 402) && !chirp(&[402, 1023, 646], &p, 402) && !chirp(&[402, 1024, 645], &p, 402));
+        for (at, value) in [(0, u32::MAX), (1, 128), (2, 0), (2, 8), (7, 0), (7, 257)] {
+            let mut p = p;
+            p[at] = value;
+            assert!(!chirp(&[402, 1024, 646], &p, 402), "parameter {at} = {value}");
+        }
+
         // 2 signals of 3 frames of 8 samples every 4, without the first 2.
         let p = [3, 8, 4, 12, 2];
         let whole = |inputs: &[usize], p: &[u32], out| of("istft_overlap").fits(inputs, p, out, false);

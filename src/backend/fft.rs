@@ -25,7 +25,10 @@ use std::ops::{Add, Mul, Sub};
 use std::prelude::v1::*;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod fixed;
 pub(crate) mod wgsl;
+
+use fixed::{CHIRPS, COLUMN_POINTS, COLUMNS, FIXED};
 
 const PRIMES: [usize; 6] = [2, 3, 5, 7, 11, 13];
 
@@ -1135,20 +1138,25 @@ fn pass_body(r: usize) -> String {
          @U x = 2u * (first + k * m * {r}u + j % m);\n\
          @U y = 2u * (first + j);\n@U step = 2u * per;\n\
          {}",
-        butterfly(r, read, write)
+        butterfly(twiddle(), r, read, write)
     )
 }
 
-/// The twiddles and transform of one group of `r` points, from `read(u)` to `write(q, re, im)`.
-/// `k` and `m` must be in scope.
+/// The code that takes the first twiddle of a pass, whose `k` and `m` must be in scope.
+fn twiddle() -> Option<String> {
+    Some(take_root("k * m * @P5", "c1", "s1"))
+}
+/// The twiddles and transform of one group of `r` points, from `read(u)` to `write(q, re, im)`. `root` gives
+/// the first twiddle as `c1` and `s1`; without it all are 1.
 fn butterfly(
+    root: Option<String>,
     r: usize,
     read: impl Fn(usize) -> (String, String),
     write: impl Fn(usize, &str, &str) -> String,
 ) -> String {
     let mut w = Writer::default();
     let mut f = vec![Name::default(), ("c1".into(), "s1".into())];
-    for u in 2..r {
+    for u in 2..if root.is_some() { r } else { 0 } {
         // By squares, so that rounding does not pile up.
         let half = f[u / 2].clone();
         let with = if u % 2 == 0 {
@@ -1163,7 +1171,7 @@ fn butterfly(
         .map(|u| {
             let (re, im) = read(u);
             let v = (w.let_(re), w.let_(im));
-            if u == 0 {
+            if u == 0 || root.is_none() {
                 v
             } else {
                 w.mul(&v, &f[u].0, &f[u].1)
@@ -1176,7 +1184,7 @@ fn butterfly(
         .enumerate()
         .map(|(q, y)| write(q, &y.0, &y.1))
         .collect();
-    format!("{}{}{store}", take_root("k * m * @P5", "c1", "s1"), w.code)
+    root.unwrap_or_default() + &w.code + &store
 }
 
 /// [`Kind::Real`] after the transform of `h` points. Parameters: results, `h`, three unused, the
@@ -1236,9 +1244,6 @@ fn local_radices(h: usize) -> Option<Vec<usize>> {
     (h <= LOCAL_POINTS && widest <= LOCAL_ITEMS).then_some(radices)
 }
 
-/// Lengths with an `fft_local` of their own: powers of two, and the halves of common windows.
-const FIXED: [usize; 8] = [128, 200, 256, 500, 512, 1000, 1024, 2048];
-
 /// How `fft_local` transforms signals of a length.
 struct LocalPlan {
     per_group: u32,
@@ -1263,7 +1268,10 @@ fn local_macros() -> String {
         "#define LOCAL_AT(i) ((i) + ((i) >> 4))\n\
          #define LOCAL_EACH ({LOCAL_POINTS} / GROUP)\n#define LOCAL_UNROLL _Pragma(\"unroll\")\n\
          #ifdef __OPENCL_VERSION__\n#define SYNC_FFT barrier(CLK_LOCAL_MEM_FENCE)\n\
-         #else\n#define SYNC_FFT __syncthreads()\n#endif\n"
+         #else\n#define SYNC_FFT __syncthreads()\n#endif\n\
+         #ifdef __OPENCL_VERSION__\n#define FFT_INLINE inline\n#else\n#define FFT_INLINE static __device__ __forceinline__\n#endif\n\
+         FFT_INLINE float2 fft_times(float2 x, float2 y) {{\nfloat2 z;\nz.x = x.x * y.x - x.y * y.y;\nz.y = x.x * y.y + x.y * y.x;\nreturn z;\n}}\n\
+         #define FFT_TIMES(x, y) fft_times(x, y)\n"
     )
 }
 
@@ -1273,7 +1281,7 @@ fn local_passes() -> String {
         .map(|r| {
             let read = |u: usize| (format!("g[{u}].x"), format!("g[{u}].y"));
             let write = |q: usize, re: &str, im: &str| format!("g[{q}].x = {re};\ng[{q}].y = {im};\n");
-            format!("case {r}u: {{\n{}}} break;\n", butterfly(r, read, write))
+            format!("case {r}u: {{\n{}}} break;\n", butterfly(twiddle(), r, read, write))
         })
         .collect();
     format!(
@@ -1300,7 +1308,7 @@ fn local_passes() -> String {
 /// Each item has one butterfly of a pass in registers, so that the results replace the points.
 /// Parameters: signals, `h`, signals per group, swap, scale, root multiplier, root table bits, mode
 /// (0 complex, 1 [`Kind::Real`], 2 [`Kind::Half`]), passes and their radices minus one, 4 bits each.
-fn local_c(fixed: Option<usize>) -> String {
+fn local_c() -> String {
     let passes = local_passes();
     // All reads of global memory go before the first use of any, so that they wait together: one by one
     // they took as long as all the passes. An item has up to `LOCAL_POINTS / GROUP` points.
@@ -1367,18 +1375,8 @@ fn local_c(fixed: Option<usize>) -> String {
         take_root("k", "c", "s_"),
         take_root("k", "c", "s_"),
     );
-    // With the sizes known the compiler drops the divisions and the radices of other lengths, whose registers
-    // left room for fewer groups at a time.
-    let (body, name) = match fixed.map(|h| (h, LocalPlan::new(h).expect("a length for local memory"))) {
-        None => (body, "fft_local".into()),
-        Some((h, plan)) => {
-            let fixed = [(1, h as u32), (2, plan.per_group), (8, plan.passes), (9, plan.packed)];
-            let body = fixed.iter().fold(body, |b, (i, v)| b.replace(&format!("@P{i};"), &format!("{v}u;")));
-            (body.replace("for (idx q = 0u;", "LOCAL_UNROLL for (idx q = 0u;"), format!("fft_local_{h}"))
-        }
-    };
     format!(
-        "KERNEL {name}(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) {{\n\
+        "KERNEL fft_local(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) {{\n\
          #ifdef __OPENCL_VERSION__\n__local float2 s[LOCAL_AT({LOCAL_POINTS})];\n#else\n__shared__ float2 s[LOCAL_AT({LOCAL_POINTS})];\n#endif\n\
          {}}}\n",
         in_c(&body)
@@ -1483,8 +1481,16 @@ pub(crate) fn source() -> String {
         .iter()
         .map(|(name, body)| c_kernel(name, body))
         .collect();
-    let fixed: String = FIXED.iter().map(|&h| local_c(Some(h))).collect();
-    passes + &local_macros() + &local_c(None) + &fixed + &chirp_c()
+    let own: String = own_kernels().into_iter().map(|(_, c)| c).collect();
+    passes + &local_macros() + &own
+}
+/// The kernels in local memory, by name, which exist only in C and need [`local_macros`].
+fn own_kernels() -> Vec<(String, String)> {
+    let fixed = FIXED.iter().flat_map(|&h| [0, 1, 2].map(|mode| (fixed::name(h, mode), fixed::source(h, mode))));
+    let columns = COLUMNS.iter().map(|&h| (format!("fft_columns_{h}"), fixed::columns(h)));
+    let any = [("fft_local".into(), local_c()), ("fft_chirp".into(), chirp_c())];
+    let chirps = CHIRPS.iter().map(|&h| (format!("fft_chirp_{h}"), fixed::chirp(h)));
+    any.into_iter().chain(fixed).chain(columns).chain(chirps).collect()
 }
 #[cfg(all(test, feature = "native"))]
 pub(crate) fn embedded_ptx() -> &'static str {
@@ -1519,8 +1525,7 @@ pub(crate) fn kernel_named(name: &str) -> Option<&'static Kernel> {
     KERNELS
         .get_or_init(|| {
             let mut all: HashMap<String, Kernel> = bodies().into_iter().map(make).collect();
-            let fixed = FIXED.iter().map(|&h| (format!("fft_local_{h}"), local_c(Some(h))));
-            for (name, c) in fixed.chain([("fft_local".into(), local_c(None)), ("fft_chirp".into(), chirp_c())]) {
+            for (name, c) in own_kernels() {
                 let c = Some(local_macros() + &c);
                 all.insert(name.clone(), Kernel { name, c, ptx: Some(PTX.into()), ..Kernel::default() });
             }
@@ -1537,12 +1542,23 @@ pub(crate) fn fits(name: &str, inputs: &[usize], p: &[u32], out: usize) -> Optio
         return fits_local(inputs, p, out);
     }
     if let Some(h) = name.strip_prefix("fft_local_") {
+        let (h, mode) = h.split_once('_').unwrap_or((h, ""));
+        let mode = ["", "real", "half"].iter().position(|&m| m == mode)?;
+        return if p.get(7) == Some(&(mode as u32)) { fits_fixed(h.parse().ok()?, inputs, p, out) } else { Some(false) };
+    }
+    if let Some(h) = name.strip_prefix("fft_columns_") {
+        return fits_columns(h.parse().ok()?, inputs, p, out);
+    }
+    if let Some(h) = name.strip_prefix("fft_chirp_") {
         let h: usize = h.parse().ok()?;
-        let plan = LocalPlan::new(h)?;
-        // The kernel reads none of these.
-        let own = [(1, h as u32), (2, plan.per_group), (8, plan.passes), (9, plan.packed)];
-        let same = own.iter().all(|&(i, v)| p.get(i) == Some(&v));
-        return if same { fits_local(inputs, p, out) } else { Some(false) };
+        let (&[x, table, chirp], &[count, points, per_group, _, _, _, _, n, ..]) = (inputs, p) else {
+            return Some(false);
+        };
+        // The launch counts its groups with `per_group`.
+        let own = [points as usize, per_group as usize] == [h, COLUMN_POINTS / h];
+        let len = 2 * (count as usize).checked_mul(n as usize)?;
+        let n = n as usize;
+        return Some(own && n > 0 && n <= h && len < 1 << 31 && x >= len && out == len && table >= 4 * h && chirp >= 2 * (n + h));
     }
     if name == "fft_chirp" {
         return fits_chirp(inputs, p, out);
@@ -1578,6 +1594,48 @@ pub(crate) fn fits(name: &str, inputs: &[usize], p: &[u32], out: usize) -> Optio
     // The kernels count in 32 bits.
     let small = reads.max(writes).max(out).max(roots) < 1 << 31;
     Some(small && x >= 2 * reads && out == 2 * writes && table >= last)
+}
+
+/// [`fits`] for the kernel of `fixed.rs` for `h` points.
+#[cfg(feature = "std")]
+fn fits_fixed(h: usize, inputs: &[usize], p: &[u32], out: usize) -> Option<bool> {
+    let plan = LocalPlan::new(h).filter(|_| FIXED.contains(&h))?;
+    let (&[x, table], &[count, points, per_group, swap, _, times, shift, mode, passes, packed]) = (inputs, p) else {
+        return Some(false);
+    };
+    // The launch counts its groups with `per_group`, and the kernel reads none of these.
+    let own = [points, per_group, times, shift, passes, packed] == [h as u32, plan.per_group, 2, 0, plan.passes, plan.packed];
+    // The last group goes back to have all of its signals, so there must be as many.
+    if !own || swap > 1 || mode > 2 || count < per_group {
+        return Some(false);
+    }
+    let (reads, writes) = match mode {
+        0 => (h, h),
+        1 => (h, h + 1),
+        _ => (h + 1, h),
+    };
+    let words = |points: usize| (count as usize).checked_mul(2 * points);
+    let (reads, writes) = (words(reads)?, words(writes)?);
+    Some(reads.max(writes) < 1 << 31 && x >= reads && out == writes && table >= 4 * h)
+}
+
+/// [`fits`] for the kernel that transforms columns of `h` points.
+#[cfg(feature = "std")]
+fn fits_columns(h: usize, inputs: &[usize], p: &[u32], out: usize) -> Option<bool> {
+    let (&[x, table, roots], &[groups, wide, swap, _, shift]) = (inputs, p) else {
+        return Some(false);
+    };
+    let (groups, wide) = (groups as usize, wide as usize);
+    let per = COLUMN_POINTS / h;
+    // Whole signals, and columns enough for a group.
+    if swap > 1 || wide == 0 || !wide.is_multiple_of(per) || !groups.is_multiple_of(wide / per) || wide * h > 1 << 22 {
+        return Some(false);
+    }
+    let words = groups.checked_mul(2 * COLUMN_POINTS)?;
+    // The largest root is below that of the whole signal.
+    let last = |shift: u32| 2 * ((1usize << shift) + ((wide * h - 1) >> shift)) + 2;
+    let rooted = shift == 32 || shift < 22 && roots >= last(shift);
+    Some(words < 1 << 31 && rooted && x >= words && out == words && table >= 4 * h)
 }
 
 /// [`fits`] for `fft_local`.
@@ -1662,9 +1720,15 @@ fn root_table(b: &dyn Backend, n: usize) -> (Buf, u32) {
     let key = [ROOTS, n as u32, (n as u64 >> 32) as u32, 0];
     (b.table(key, &make), Roots::shift(n))
 }
+/// The roots of `n`, one after the other.
+fn all_roots(b: &dyn Backend, n: usize) -> Buf {
+    let make = || (0..n).map(|k| root(k, n)).flat_map(|r| [r.0, r.1]).map(|v| (v as f32).to_bits()).collect();
+    b.table([ALL_ROOTS, n as u32, 0, 0], &make)
+}
 /// The first words of the keys of tables on a device.
 const ROOTS: u32 = 1;
 const CHIRP: u32 = 2;
+const ALL_ROOTS: u32 = 3;
 
 /// The radices of a transform, 4 bits each, as `fft_local` takes them.
 fn pack(radices: &[usize]) -> u32 {
@@ -1709,7 +1773,13 @@ pub(crate) fn chirp(
         word(radices.len()),
         pack(&radices),
     ];
-    b.custom(kernel("fft_chirp"), &[x, &table, &tables], &p, 2 * count * n)
+    let own = || {
+        let mut p = p;
+        p[2] = word(COLUMN_POINTS / h);
+        b.custom(kernel(&format!("fft_chirp_{h}")), &[x, &all_roots(b, 2 * h), &tables], &p, 2 * count * n)
+    };
+    let own = if CHIRPS.contains(&h) { own() } else { None };
+    own.or_else(|| b.custom(kernel("fft_chirp"), &[x, &table, &tables], &p, 2 * count * n))
         .or_else(|| wgsl::chirp(b, [x, &table, &tables], shift, [n, h, count], f32::from_bits(p[4])))
 }
 
@@ -1753,20 +1823,25 @@ fn on_gpu_with(b: &dyn Backend, x: &Buf, t: &Transform, path: Path) -> Option<Bu
             Kind::Real => (1, 2 * t.count * (h + 1)),
             Kind::Half => (2, 2 * t.count * h),
         };
-        let p = [
-            word(t.count),
-            word(h),
-            plan.per_group,
-            t.backwards() as u32,
-            (t.scale as f32).to_bits(),
-            double as u32,
-            shift,
-            mode,
-            plan.passes,
-            plan.packed,
-        ];
-        let fixed = if FIXED.contains(&h) { kernel(&format!("fft_local_{h}")) } else { kernel("fft_local") };
-        let y = b.custom(fixed, &[&x, &table], &p, words);
+        let p = |times: usize, shift: u32| {
+            [
+                word(t.count),
+                word(h),
+                plan.per_group,
+                t.backwards() as u32,
+                (t.scale as f32).to_bits(),
+                times as u32,
+                shift,
+                mode,
+                plan.passes,
+                plan.packed,
+            ]
+        };
+        let y = if FIXED.contains(&h) && t.count >= plan.per_group as usize {
+            b.custom(kernel(&fixed::name(h, mode as usize)), &[&x, &all_roots(b, 2 * h)], &p(2, 0), words)
+        } else {
+            b.custom(kernel("fft_local"), &[&x, &table], &p(double, shift), words)
+        };
         let y = y.or_else(|| wgsl::local(b, &x, &table, shift, t));
         if y.is_some() || path == Path::Local {
             return y;
@@ -1775,7 +1850,22 @@ fn on_gpu_with(b: &dyn Backend, x: &Buf, t: &Transform, path: Path) -> Option<Bu
     if t.kind == Kind::Half {
         x = launch("fft_half", &x, [t.count * h, h, 0, 0], 1.0, 2 * t.count * h)?;
     }
-    let radices = radices(h, &[16, 8, 4, 2]);
+    let long = || {
+        let [n1, n2] = fixed::split(h).filter(|_| path != Path::Passes)?;
+        let words = 2 * t.count * h;
+        let (roots, shift) = root_table(b, h);
+        // The scale goes with the last launch of all.
+        let scale = if t.kind == Kind::Real { 1.0 } else { t.scale };
+        let launch = |x: &Buf, [h, wide]: [usize; 2], swap: bool, scale: f64, shift: u32| {
+            let p = [word(words / (2 * COLUMN_POINTS)), word(wide), swap as u32, (scale as f32).to_bits(), shift];
+            b.custom(kernel(&format!("fft_columns_{h}")), &[x, &all_roots(b, 2 * h), &roots], &p, words)
+        };
+        let y = launch(&x, [n1, n2], t.backwards(), 1.0, shift)?;
+        launch(&y, [n2, n1], t.backwards(), scale, 32)
+    };
+    let long = if t.count > 0 { long() } else { None };
+    let radices = if long.is_some() { vec![] } else { radices(h, &[16, 8, 4, 2]) };
+    x = long.unwrap_or(x);
     let mut l = 1;
     for &r in &radices {
         l *= r;
@@ -1836,7 +1926,7 @@ mod local_tests {
         for dev in gpus() {
             let b = dev.backend();
             for h in sizes {
-                for count in [1, 5, 33] {
+                for count in [1, 2, 4, 5, 33] {
                     let kinds = [
                         Kind::Complex { inverse: false },
                         Kind::Complex { inverse: true },
@@ -1890,20 +1980,65 @@ mod local_tests {
     fn fixed_lengths_take_no_other() {
         for h in FIXED {
             let plan = LocalPlan::new(h).expect("it fits in a group");
-            let name = format!("fft_local_{h}");
-            let shift = Roots::shift(h);
-            let p = [3, h as u32, plan.per_group, 0, 0, 1, shift, 0, plan.passes, plan.packed];
-            let table = 2 * ((1usize << shift) + ((h - 1) >> shift)) + 2;
+            let name = fixed::name(h, 0);
+            let count = plan.per_group as usize + 1;
+            let words = 2 * h * count;
+            let p = [count as u32, h as u32, plan.per_group, 0, 0, 2, 0, 0, plan.passes, plan.packed];
             let runs = |p: &[u32], x: usize, table: usize, out: usize| fits(&name, &[x, table], p, out) == Some(true);
-            assert!(runs(&p, 6 * h, table, 6 * h), "{h}");
-            assert!(!runs(&p, 6 * h - 1, table, 6 * h) && !runs(&p, 6 * h, table - 1, 6 * h), "{h}");
-            assert!(!runs(&p, 6 * h, table, 6 * h - 2) && !runs(&p[..9], 6 * h, table, 6 * h), "{h}");
-            for at in [1, 2, 8, 9] {
+            assert!(runs(&p, words, 4 * h, words), "{h}");
+            assert!(!runs(&p, words - 1, 4 * h, words) && !runs(&p, words, 4 * h - 1, words), "{h}");
+            assert!(!runs(&p, words, 4 * h, words - 2) && !runs(&p[..9], words, 4 * h, words), "{h}");
+            for at in [1, 2, 5, 8, 9] {
                 let mut p = p;
                 p[at] -= 1;
-                assert!(!runs(&p, 6 * h, table, 6 * h), "{h}, parameter {at}");
+                assert!(!runs(&p, words, 4 * h, words), "{h}, parameter {at}");
             }
+            // Fewer signals than a group takes.
+            let (few, words) = (plan.per_group - 1, 2 * h * (count - 2));
+            let p = [few, h as u32, plan.per_group, 0, 0, 2, 0, 0, plan.passes, plan.packed];
+            assert!(!runs(&p, words, 4 * h, words), "{h}");
             assert!(kernel_named(&name).is_some_and(|k| k.c.as_ref().unwrap().contains(&name)));
+        }
+    }
+
+    /// Long signals in two launches, against the kernel for each pass, which another test checks.
+    #[test]
+    fn columns_match_the_passes() {
+        for dev in gpus() {
+            let b = dev.backend();
+            for (bits, count) in [(12, 1), (12, 3), (13, 2), (15, 1), (16, 3), (17, 1), (19, 1), (20, 2), (21, 1), (22, 1)] {
+                let h: usize = 1 << bits;
+                for kind in [Kind::Complex { inverse: false }, Kind::Complex { inverse: true }, Kind::Real, Kind::Half] {
+                    let n = if matches!(kind, Kind::Complex { .. }) { h } else { 2 * h };
+                    let t = Transform { kind, n, count, scale: 0.37 };
+                    let (before, after) = t.sizes();
+                    let x = crate::Tensor::randn(&[count * before], &mut crate::Rng::new(bits), &crate::Device::cpu()).to_vec();
+                    let x = b.upload(x.iter().map(|v| v.to_bits()).collect());
+                    let ways = [Path::Any, Path::Passes].map(|way| {
+                        let y = on_gpu_with(b, &x, &t, way).expect("it runs");
+                        b.download(&y, count * after).into_iter().map(f32::from_bits).collect::<Vec<f32>>()
+                    });
+                    let size = ways[1].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    let off = ways[0].iter().zip(&ways[1]).fold(0.0f32, |m, (a, b)| if (a - b).abs() <= m { m } else { (a - b).abs() });
+                    assert!(size > 0.0 && off <= 2e-6 * size, "{dev:?} {h} points, {count} signals, {kind:?}: {off} of {size}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn columns_stay_in_their_buffers() {
+        // 3 signals of 16384 points, as 128 columns of 128.
+        let (words, p) = (6 * 16384, [12, 128, 0, 0, 7]);
+        let roots = 2 * (128 + 127) + 2;
+        let runs = |x, table, roots, p: &[u32], out| fits("fft_columns_128", &[x, table, roots], p, out) == Some(true);
+        assert!(runs(words, 512, roots, &p, words) && runs(words, 512, 0, &[12, 128, 1, 0, 32], words));
+        assert!(!runs(words - 1, 512, roots, &p, words) && !runs(words, 511, roots, &p, words));
+        assert!(!runs(words, 512, roots - 1, &p, words) && !runs(words, 512, roots, &p, words - 2));
+        for (at, to) in [(0, 11), (0, 13), (1, 0), (1, 16), (1, 1 << 20), (2, 2), (4, 31), (4, 33)] {
+            let mut p = p;
+            p[at] = to;
+            assert!(!runs(words, 512, roots, &p, words), "parameter {at} as {to}");
         }
     }
 

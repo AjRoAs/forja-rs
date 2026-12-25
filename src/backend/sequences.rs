@@ -210,7 +210,7 @@ pub(crate) fn groups(k: &Kernel, values: &[u32]) -> Option<usize> {
     let own = rows
         || ["ctc_lattice", "rnnt_lattice"].into_iter().any(|name| same(k, lattice(name)));
     let is = |name: &str| super::fft::kernel_named(name).is_some_and(|local| same(k, local));
-    let local = || (k.name.starts_with("fft_local") || k.name == "fft_chirp") && is(&k.name);
+    let local = || (k.name.starts_with("fft_local") || k.name.starts_with("fft_chirp")) && is(&k.name);
     if same(k, softmax_grad()) {
         return Some(values[0].div_ceil(values[3]) as usize);
     }
@@ -221,11 +221,11 @@ pub(crate) fn groups(k: &Kernel, values: &[u32]) -> Option<usize> {
     if same(k, norm_grad()) {
         return Some(values[0].div_ceil(values[4]) as usize);
     }
-    match own {
-        true => Some(values[0] as usize),
-        // So many signals, and so many in each group.
-        false => local().then(|| values[0].div_ceil(values[2]) as usize),
+    if own || (k.name.starts_with("fft_columns_") && is(&k.name)) {
+        return Some(values[0] as usize);
     }
+    // So many signals, and so many in each group.
+    local().then(|| values[0].div_ceil(values[2]) as usize)
 }
 
 /// Whether `a` is `b` or a copy of it, like the one that a server launches for a client.
