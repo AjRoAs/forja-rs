@@ -16,6 +16,11 @@ const MIN_GROUPS: usize = 64;
 const MIN_PART: usize = 128;
 /// The same where [`Gpu::cut_long`] keeps large tiles.
 const LONG_PART: usize = 1024;
+/// Inner axis of a convolution up to which its tiles are not as deep, and how deep they are then.
+const SHORT: usize = 192;
+const SHALLOW: usize = 8;
+/// Columns of an invocation in a group of 160 of them.
+const COLUMNS: usize = 20;
 /// Groups of 32 KiB of shared memory that a large GPU runs at once; more of them wait for the first ones.
 const AT_ONCE: usize = 64;
 
@@ -181,7 +186,14 @@ impl Gpu {
     /// The same, for `narrow` with fewer invocations down a group where the result has few rows: most of
     /// them would have nothing to do.
     pub(super) fn cut_with(&self, d: &MatMul, split: bool, narrow: bool) -> Cut {
-        let shape = self.shape(d, MIN_GROUPS, narrow);
+        let mut shape = self.shape(d, MIN_GROUPS, narrow);
+        // The first tile comes alone, before its products, which shows when there are few. Items with 8 rows
+        // are slower that way.
+        let group = shape.side[0] * shape.side[1];
+        let whole = (0..2).all(|x| (shape.block(x) * SHALLOW).is_multiple_of(4 * group));
+        if narrow && !self.integrated && shape.tile[0] == 4 && d.k <= SHORT && whole {
+            shape.depth = SHALLOW;
+        }
         let most = if split { d.k.div_ceil(MIN_PART).max(1) } else { 1 };
         Self::cut_into(d, shape, (MIN_GROUPS / shape.groups(d).max(1)).clamp(1, most))
     }
@@ -195,6 +207,12 @@ impl Gpu {
             while shape.tile[x] > 4 && 5 * len.next_multiple_of(shape.block(x) / 2) <= 4 * len.next_multiple_of(shape.block(x)) {
                 shape.tile[x] /= 2;
             }
+        }
+        // A single group for all columns, where two of the usual size would leave a quarter of them empty.
+        let one = Shape { tile: [4, COLUMNS], ..shape };
+        let room = self.device.limits().max_compute_workgroup_storage_size as usize;
+        if shape.tile[0] == 4 && shape.side == [16, 8] && (129..=one.block(1)).contains(&d.n) && one.shared() <= room {
+            shape = one;
         }
         let groups = shape.groups(d);
         let most = (AT_ONCE * ((32 << 10) / shape.shared()).clamp(1, 2) / groups).max(1);
@@ -216,7 +234,8 @@ impl Gpu {
         let size = [d.n.div_ceil(s.block(1)), d.m.div_ceil(s.block(0)), d.batch * parts];
         assert!(size.iter().all(|&g| g <= MAX_GROUPS), "matmul {d:?} is too large for one dispatch");
         let ([down, across], [p, q]) = (s.tile, s.side);
-        let key = format!("{PRODUCT}{down}x{across}_{p}x{q}_{}", form.key);
+        let shallow = if s.depth == SHALLOW { "_shallow" } else { "" };
+        let key = format!("{PRODUCT}{down}x{across}_{p}x{q}{shallow}_{}", form.key);
         let params = [d.m, d.k, d.n, step, parts].iter().chain(more).map(|&v| v as u32).collect();
         let inputs = [raw(a), raw(b)];
         self.run_into(&key, || source(s, form), raw(out), &inputs, params, size.map(|v| v as u32));

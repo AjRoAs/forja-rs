@@ -11,10 +11,10 @@ const FEW_FILTERS: usize = 16;
 /// Positions of a group, down and across: an item gives 4 of a line, for all filters. What a group shares
 /// decides how many run at once, so that it holds few channels at a time: with 8 of them, and items of 8
 /// positions, the gradient of 7x7 with stride 2 took 4.5 ms, and 1.6 like this (RTX 5060 Ti).
+const CHANNELS: usize = 2;
 const DOWN: usize = 8;
 const ACROSS: usize = 32;
 const ITEMS: usize = DOWN * ACROSS / 4;
-const CHANNELS: usize = 2;
 
 /// `v(1..)`: groups of channels, channels, size of the image (3, 4), positions (5, 6), where the patch of
 /// position 0 starts (7, 8), filters, 10 filters by channel, size of the result (11, 12), phases (13, 14),

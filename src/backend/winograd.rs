@@ -59,8 +59,8 @@ impl Axis {
 }
 
 /// A convolution without groups by the method of Winograd: 6 products along an axis give 4 outputs
-/// of 3 taps, 5 of 2, 3 of 4 or 2 of 5. With stride 2 the even and the odd pixels are channels of
-/// their own, each with its half of the kernel. Kernels of one row are transformed along the other
+/// of 3 taps, 5 of 2, 3 of 4 or 2 of 5. With a stride the pixels at each position modulo it
+/// are channels of their own, each with its part of the kernel. Kernels of one row are transformed along the other
 /// axis alone. A third axis stays as it is: its taps are more channels of the products.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Winograd {
@@ -89,7 +89,7 @@ impl Winograd {
         let axis = |d: usize| {
             let (kernel, stride, dilation) = (c.kernel[d], c.stride[d], c.dilation[d]);
             let taps = kernel.div_ceil(stride);
-            let fits = stride <= 2 && (stride == 1 || dilation == 1) && taps <= 5;
+            let fits = (stride == 1 || dilation == 1) && taps <= 5;
             // A lone tap on the phase of one stays a kernel of two.
             let taps = if d == 1 && kernel == 1 && stride == 1 { 1 } else { taps.max(2) };
             fits.then_some(Axis {

@@ -10,7 +10,7 @@ use crate::backend::planar::Planar;
 use crate::backend::winograd::{Side, Winograd};
 
 /// Fewest channels, on both sides, for a Winograd convolution.
-const CHANNELS: usize = 48;
+const CHANNELS: usize = 24;
 /// Tiles, over all images, from which it always pays to transform the kernels.
 const TILES: usize = 64;
 /// Bytes of transformed kernels that a discrete GPU keeps in its cache.
@@ -734,7 +734,7 @@ impl Gpu {
         let kernels = 4 * w.points() * w.c * w.phases() * w.out * w.depth[3];
         let cached = !self.integrated && kernels <= CACHED;
         let channels = w.c.min(w.out) * w.depth[3];
-        w.share() <= 0.55
+        w.share() <= 0.61
             && channels >= CHANNELS
             && tiles > 0
             && (tiles >= TILES || cached)

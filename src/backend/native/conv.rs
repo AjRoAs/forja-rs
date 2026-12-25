@@ -42,7 +42,8 @@ fn pays(w: &Winograd, slow_memory: bool) -> bool {
     let kernels = 4 * w.points() * w.c * w.phases() * w.out * w.depth[3];
     let cached = !slow_memory && kernels <= WINO_CACHED;
     let channels = w.c.min(w.out) * w.depth[3];
-    w.share() <= 0.55 && channels >= WINO_CHANNELS && tiles > 0 && (tiles >= WINO_TILES || cached)
+    let near = w.axes.iter().all(|a| a.stride <= 2);
+    near && w.share() <= 0.55 && channels >= WINO_CHANNELS && tiles > 0 && (tiles >= WINO_TILES || cached)
 }
 
 /// How a convolution runs. All its passes run the same way.
