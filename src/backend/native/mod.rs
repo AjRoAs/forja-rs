@@ -1068,6 +1068,15 @@ impl Backend for Native {
         if let Some(y) = self.vector_product(a, b, &d) {
             return y;
         }
+        // Their items count on groups of this size.
+        let whole = self.0.driver.group() == small_product::TILE * small_product::TILE;
+        if whole
+            && !self.shares_memory()
+            && small_product::pays(&d)
+            && let Some(y) = self.custom(small_product::kernel(), &[a, b], &small_product::params(&d), d.m * d.n)
+        {
+            return y;
+        }
         let MatMul {
             batch,
             m,

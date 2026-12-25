@@ -160,6 +160,52 @@ fn rows_and_columns_repeat() {
     }
 }
 
+/// Small products in both orders of each matrix, around the shapes that a single launch takes: sides that are and
+/// are not multiples of 16, short and long inner axes. NaN and infinity reach their row or column only.
+#[test]
+fn small_products_match_their_definition() {
+    for d in devices() {
+        for [m, k, n] in
+            [[16, 32, 16], [64, 256, 256], [16, 33, 48], [48, 300, 32], [128, 31, 64], [32, 512, 16], [16, 513, 16], [64, 100, 40], [17, 64, 16], [1, 64, 16], [256, 64, 256], [256, 65, 256]]
+        {
+            let rng = &mut Rng::new((m + k + n) as u64);
+            let (a, b) = (Tensor::randn(&[m, k], rng, &d), Tensor::randn(&[k, n], rng, &d));
+            let (x, y) = (a.to_vec(), b.to_vec());
+            // Each sum, and that of the sizes of what it adds, which bounds its error.
+            let mut want = vec![(0f64, 0f64); m * n];
+            for (i, row) in want.chunks_mut(n).enumerate() {
+                for l in 0..k {
+                    for (w, &v) in row.iter_mut().zip(&y[l * n..]) {
+                        let term = f64::from(x[i * k + l]) * f64::from(v);
+                        *w = (w.0 + term, w.1 + term.abs());
+                    }
+                }
+            }
+            for (ta, tb) in [(false, false), (true, false), (false, true), (true, true)] {
+                let turn = |t: &Tensor, yes: bool| if yes { &t.transpose(0, 1) * 1.0 } else { t.clone() };
+                let got = turn(&a, ta).matmul_transposed(&turn(&b, tb), ta, tb);
+                assert_eq!(got.shape(), [m, n]);
+                for (g, (w, size)) in got.to_vec().iter().zip(&want) {
+                    let far = (f64::from(*g) - w).abs();
+                    assert!(far <= 1e-6 * size, "{m}x{k}x{n} {ta} {tb} on {}: {g} for {w}", d.name());
+                }
+            }
+        }
+        let mut x = vec![1f32; 32 * 64];
+        x[5 * 64 + 63] = f32::NAN;
+        x[20 * 64] = f32::INFINITY;
+        let y = Tensor::from_vec(x, &[32, 64], &d).matmul(&Tensor::ones(&[64, 48], &d)).to_vec();
+        for (i, row) in y.chunks(48).enumerate() {
+            let right = |v: &f32| match i {
+                5 => v.is_nan(),
+                20 => *v == f32::INFINITY,
+                _ => *v == 64.0,
+            };
+            assert!(row.iter().all(right), "row {i} on {}: {row:?}", d.name());
+        }
+    }
+}
+
 /// Functions of a few thousand numbers go to several threads: the same numbers as one by one, for lengths
 /// around the parts, and also from inside a pool and from several threads at once.
 #[test]

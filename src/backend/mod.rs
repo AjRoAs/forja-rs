@@ -35,6 +35,8 @@ pub(crate) mod movement;
 pub(crate) mod window;
 pub(crate) mod optimize;
 pub(crate) mod paired;
+#[cfg(any(feature = "gpu", feature = "native"))]
+pub(crate) mod small_product;
 #[cfg(feature = "std")]
 #[cfg_attr(not(any(feature = "gpu", feature = "native")), allow(dead_code))]
 pub mod fusion;

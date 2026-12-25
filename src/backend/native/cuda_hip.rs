@@ -1337,6 +1337,24 @@ mod tests {
         assert!(crate::backend::paired::PTX.starts_with(&want), "run build_paired_ptx");
     }
 
+    /// The same for small products, after a change in small_product.c.
+    #[test]
+    #[ignore = "writes assets/cuda/small_product.ptx; needs NVRTC"]
+    fn build_small_product_ptx() {
+        let source = custom_source(crate::backend::small_product::SOURCE);
+        let ptx = nvrtc().unwrap().compile_source(&source, &["--gpu-architecture=compute_50"]).unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/small_product.ptx");
+        std::fs::write(path, format!("// small_product.c {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_small_product_ptx_is_current() {
+        let want = format!("// small_product.c {:016x}", hash(&custom_source(crate::backend::small_product::SOURCE)));
+        assert!(crate::backend::small_product::PTX.starts_with(&want), "run build_small_product_ptx");
+    }
+
     /// The same for the optimizers, after a change in optimize.c.
     #[test]
     #[ignore = "writes assets/cuda/optimize.ptx; needs NVRTC"]

@@ -3,12 +3,15 @@
 //! Making one takes about 0.8 us, a quarter of what the program spends on a small operation. The pool gives
 //! the same buffers out in the same order when a program repeats what it does, so most are found again.
 //! A group keeps its buffers alive: those of a buffer that is given up go with it.
+//!
+//! Only what is asked for twice is kept. The step of an optimizer has other parameters each time, and what the
+//! host sends is always in a new buffer: keeping those groups took longer than making them.
 
 use super::WEB;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 
-/// Groups made before all of them go.
+/// Groups kept, and those asked for once, before all of them go.
 const MOST: usize = 2048;
 
 struct Kept<P, B, G> {
@@ -22,13 +25,14 @@ pub(super) struct Groups<P = wgpu::ComputePipeline, B = wgpu::Buffer, G = wgpu::
     kept: HashMap<u64, Kept<P, B, G>>,
     /// The keys of the groups made with each buffer, also of some that are gone.
     of: HashMap<B, Vec<u64>>,
-    made: usize,
+    /// The keys of groups that were asked for once.
+    once: HashSet<u64>,
     hasher: RandomState,
 }
 
 impl<P, B, G> Default for Groups<P, B, G> {
     fn default() -> Self {
-        Groups { kept: HashMap::new(), of: HashMap::new(), made: 0, hasher: RandomState::new() }
+        Groups { kept: HashMap::new(), of: HashMap::new(), once: HashSet::new(), hasher: RandomState::new() }
     }
 }
 
@@ -46,10 +50,16 @@ impl<P: std::hash::Hash + Eq + Clone, B: std::hash::Hash + Eq + Clone, G: Clone>
         {
             return k.group.clone();
         }
-        if self.made >= MOST {
+        if !self.once.remove(&key) {
+            if self.once.len() >= MOST {
+                self.once.clear();
+            }
+            self.once.insert(key);
+            return make();
+        }
+        if self.kept.len() >= MOST || self.of.len() >= MOST {
             self.clear();
         }
-        self.made += 1;
         let group = make();
         for &b in buffers {
             self.of.entry(b.clone()).or_default().push(key);
@@ -68,7 +78,7 @@ impl<P: std::hash::Hash + Eq + Clone, B: std::hash::Hash + Eq + Clone, G: Clone>
     }
 
     pub(super) fn clear(&mut self) {
-        self.made = 0;
+        self.once.clear();
         self.of.clear();
         self.kept.clear();
     }
@@ -89,20 +99,25 @@ mod tests {
                 made.get()
             })
         };
-        assert_eq!(get(&mut groups, 0, &[&1, &2, &3]), 1);
-        assert_eq!(get(&mut groups, 0, &[&1, &2, &3]), 1);
+        // Kept from the second time on.
+        assert_eq!([(); 4].map(|()| get(&mut groups, 0, &[&1, &2, &3])), [1, 2, 2, 2]);
         // Another order, another pipeline, or fewer buffers are others.
-        assert_eq!(get(&mut groups, 0, &[&2, &1, &3]), 2);
-        assert_eq!(get(&mut groups, 1, &[&1, &2, &3]), 3);
-        assert_eq!(get(&mut groups, 0, &[&1, &2]), 4);
+        assert_eq!([(); 3].map(|()| get(&mut groups, 0, &[&2, &1, &3])), [3, 4, 4]);
+        assert_eq!([(); 3].map(|()| get(&mut groups, 1, &[&1, &2, &3])), [5, 6, 6]);
+        assert_eq!([(); 3].map(|()| get(&mut groups, 0, &[&1, &2])), [7, 8, 8]);
         groups.forget(&3);
         assert_eq!(groups.kept.len(), 1);
-        assert_eq!(get(&mut groups, 0, &[&1, &2]), 4);
-        assert_eq!(get(&mut groups, 0, &[&1, &2, &3]), 5);
-        (0..3 * MOST as u32).for_each(|b| {
+        assert_eq!(get(&mut groups, 0, &[&1, &2]), 8);
+        assert_eq!(get(&mut groups, 0, &[&1, &2, &3]), 9);
+        for b in 0..3 * MOST as u32 {
             get(&mut groups, 0, &[&b]);
-        });
-        assert!(groups.kept.len() <= MOST && groups.of.len() <= MOST);
+            assert!(groups.kept.len() <= 2 && groups.once.len() <= MOST);
+        }
+        for b in 0..3 * MOST as u32 {
+            get(&mut groups, 0, &[&b]);
+            get(&mut groups, 0, &[&b]);
+            assert!(groups.kept.len() <= MOST && groups.of.len() <= MOST);
+        }
         groups.clear();
         assert!(groups.kept.is_empty() && groups.of.is_empty());
     }

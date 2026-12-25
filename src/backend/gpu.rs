@@ -923,6 +923,8 @@ impl Gpu {
         let trusted = [product::PRODUCT, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES];
         let own = trusted.iter().any(|&start| key.starts_with(start)) || fourier;
         let factor = key.starts_with(factor::FACTOR);
+        // Its groups write all of their memory before they read it, and `pays` keeps it inside the matrices.
+        let own = own || key.strip_prefix("custom_") == Some(small_product::NAME);
         let zeroed = !factor && !key.starts_with(order::ORDER) && !own;
         let kept = self.compiled.as_ref().map(|[card, driver, version]| {
             let options = format!("{} {zeroed}", own || factor);
@@ -2530,6 +2532,13 @@ impl Backend for Gpu {
         if self.tf32()
             && units::pays(&d)
             && let Some(y) = self.units_matmul(a, b, [DType::F32; 2], d)
+        {
+            return y;
+        }
+        if !self.integrated
+            && !self.software
+            && small_product::pays(&d)
+            && let Some(y) = self.custom(small_product::kernel(), &[a, b], &small_product::params(&d), d.m * d.n)
         {
             return y;
         }

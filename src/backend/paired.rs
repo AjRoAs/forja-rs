@@ -53,7 +53,7 @@ pub(crate) const TEAM: usize = 256;
 /// Whether the shader `name` has groups of [`TEAM`] items that wait for each other, so that none may leave.
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn in_teams(name: &str) -> bool {
-    matches!(name, "paired_sum" | "paired_margin")
+    matches!(name, "paired_sum" | "paired_margin" | "product_tiles")
 }
 
 /// What is added up over each pair of rows, by its number in the kernels.
