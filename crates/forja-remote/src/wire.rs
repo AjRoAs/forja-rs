@@ -3,7 +3,7 @@
 
 use forja::backend::{
     Accumulate, Attention, Bent, Binary, Cell, Conv, Convolution, Curve, Delta, Fold, MatMul, Pair, Pass, Recurrence, Reduce, Relation,
-    Rotary, RowAttention, Scan, Sequence, Sort, Taps, Unary, View, Windows,
+    Rotary, RowAttention, Scan, Sequence, Small, Sort, Taps, Unary, View, Windows,
 };
 use forja::{DType, Error, Result};
 
@@ -264,11 +264,13 @@ enums! {
     Binary {
         0 Add, 1 Sub, 2 Mul, 3 Div, 4 Eq, 5 Lt, 6 Le, 7 Max, 8 Min, 9 Pow, 10 Keep, 11 Atan2, 12 Rem,
         13 And, 14 Or, 15 Xor, 16 Shl, 17 Shr,
+        18 Quotient, 19 Modulo,
     }
     Reduce { 0 Sum, 1 Max, 2 Min, 3 Prod }
     Pass { 0 Forward, 1 InputGrad, 2 WeightGrad }
     Accumulate { 0 Sum, 1 Prod, 2 LogSumExp }
     Cell { 0 Tanh, 1 Gru, 2 Lstm }
+    Small { 0 Unary(op), 1 Curve(c), 2 Binary(op) }
 }
 
 /// An enum of messages, written as a number and the fields in order.

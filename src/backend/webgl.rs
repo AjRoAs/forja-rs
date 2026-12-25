@@ -750,6 +750,8 @@ impl Backend for WebGl {
             Binary::Xor => "x ^ y",
             Binary::Shl => "uint(y) < 32u ? x << (y & 31) : 0",
             Binary::Shr => "x >> min(uint(y), 31u)",
+            Binary::Quotient => "y == 0 ? 0 : y == -1 ? -x : x / y",
+            Binary::Modulo => "rem(x, y) != 0 && (rem(x, y) < 0) != (y < 0) ? rem(x, y) + y : rem(x, y)",
         };
         let len: usize = shape.iter().product();
         let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
@@ -760,7 +762,7 @@ impl Backend for WebGl {
                 Binary::Pow => POW_FN,
                 Binary::Max | Binary::Min => NAN_FN,
                 Binary::Atan2 => ATAN2_FN,
-                Binary::Rem => REM_FN,
+                Binary::Rem | Binary::Modulo => REM_FN,
                 _ => "",
             };
             format!("{}{functions}uint f(uint u, uint v) {{ T x = LOAD(u); T y = LOAD(v); return SAVE({expr}); }}\n", glsl(ty))

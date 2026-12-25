@@ -988,10 +988,11 @@ mod tests {
     }
 
     /// The files with a module for each kernel, and what is in them: names and sources.
-    fn parted() -> [(&'static str, &'static [&'static str], &'static [String]); 2] {
+    fn parted() -> [(&'static str, &'static [&'static str], &'static [String]); 3] {
         [
             ("curves", &curve::native::NAMES, curve::native::sources()),
             ("choices", &choice::native::NAMES, choice::native::sources()),
+            ("halves", &halves::native::NAMES, halves::native::sources()),
         ]
     }
 
@@ -1000,9 +1001,9 @@ mod tests {
         format!("// made from {:016x}\n", hash(&all))
     }
 
-    /// The same for the kernels of backend/curve.rs and backend/choice.rs.
+    /// The same for the kernels of backend/curve.rs, backend/choice.rs and backend/halves.rs.
     #[test]
-    #[ignore = "writes assets/cuda/curves.ptx and choices.ptx; needs NVRTC"]
+    #[ignore = "writes assets/cuda/curves.ptx, choices.ptx and halves.ptx; needs NVRTC"]
     fn build_parted_ptx() {
         let rtc = nvrtc().unwrap();
         for (file, names, sources) in parted() {
@@ -1019,7 +1020,11 @@ mod tests {
 
     #[test]
     fn parted_ptx_matches_its_source() {
-        let files = [include_str!("../../../assets/cuda/curves.ptx"), include_str!("../../../assets/cuda/choices.ptx")];
+        let files = [
+            include_str!("../../../assets/cuda/curves.ptx"),
+            include_str!("../../../assets/cuda/choices.ptx"),
+            include_str!("../../../assets/cuda/halves.ptx"),
+        ];
         for (ptx, (file, _, sources)) in files.iter().zip(parted()) {
             assert!(ptx.starts_with(&parted_mark(sources)), "{file}: run the test build_parted_ptx");
         }

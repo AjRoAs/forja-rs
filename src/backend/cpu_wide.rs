@@ -207,7 +207,7 @@ fn binary_f64(op: Binary, a: &Buf, b: &Buf, shape: &[usize], sa: &[usize], sb: &
         ),
         Binary::Atan2 => zip(ab, shape, sa, sb, f64::atan2),
         Binary::Rem => zip(ab, shape, sa, sb, |x: f64, y| x % y),
-        Binary::And | Binary::Or | Binary::Xor | Binary::Shl | Binary::Shr => {
+        Binary::And | Binary::Or | Binary::Xor | Binary::Shl | Binary::Shr | Binary::Quotient | Binary::Modulo => {
             unreachable!("{op:?} of floats")
         }
     }
@@ -247,6 +247,7 @@ fn binary_int<T: Int>(
         Binary::Shl => zip(ab, shape, sa, sb, T::shl),
         Binary::Shr => zip(ab, shape, sa, sb, T::shr),
         Binary::Div | Binary::Atan2 => unreachable!("integers {op:?} as floats"),
+        Binary::Quotient | Binary::Modulo => unreachable!("{op:?} is only of `I32`"),
     }
 }
 

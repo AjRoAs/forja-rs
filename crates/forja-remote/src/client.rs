@@ -830,6 +830,10 @@ impl Backend for Remote {
         let (shape, sa, sb) = (shape.to_vec(), sa.to_vec(), sb.to_vec());
         self.ask(&xy, Call::Pair { f, at, shape, sa, sb })
     }
+    fn halves(&self, f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Option<Buf> {
+        let inputs: Vec<&Buf> = std::iter::once(x).chain(y).collect();
+        self.ask(&inputs, Call::Halves { f, ty, len })
+    }
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
         self.ask(&[gate, up], Call::SwiGlu { len })
     }

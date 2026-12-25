@@ -26,6 +26,7 @@ pub(crate) mod elements;
 #[cfg(any(feature = "gpu", feature = "native"))]
 pub(crate) mod factor;
 pub(crate) mod fft;
+pub mod halves;
 pub(crate) mod movement;
 pub(crate) mod optimize;
 pub(crate) mod paired;
@@ -70,6 +71,7 @@ use std::sync::Arc;
 pub use crate::failure::fail;
 pub use choice::Relation;
 pub use curve::{Bent, Curve, Pair};
+pub use halves::Small;
 pub use optimize::Step;
 #[cfg(feature = "std")]
 pub use crate::failure::caught;
@@ -170,6 +172,11 @@ pub enum Binary {
     Shl,
     /// The same to the right, copying the sign bit: a shift out of range leaves 0 or -1.
     Shr,
+    /// The quotient rounded toward zero, only of `I32`: 0 for a divisor of 0, and that of the
+    /// least number by -1 wraps around.
+    Quotient,
+    /// The remainder with the sign of `y`, only of `I32`: 0 for a divisor of 0.
+    Modulo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1064,6 +1071,12 @@ pub trait Backend: Send + Sync {
     /// A [`Pair`] of the elements of two buffers, read from the positions `at` on with broadcasting as
     /// in [`Backend::binary`]. `None` as for [`Backend::softmax`].
     fn pair(&self, _f: Pair, _xy: [&Buf; 2], _at: [usize; 2], _shape: &[usize], _sx: &[usize], _sy: &[usize]) -> Option<Buf> {
+        None
+    }
+    /// An operation on every element of `x`, of type `F16` or `BF16`, or of `x` and `y`: the bits
+    /// that converting to `F32`, computing and converting back gives. `None` as for
+    /// [`Backend::softmax`].
+    fn halves(&self, _f: Small, _ty: DType, _x: &Buf, _y: Option<&Buf>, _len: usize) -> Option<Buf> {
         None
     }
     /// `gate * sigmoid(gate) * up`, element by element. `None` as for [`Backend::softmax`].

@@ -1,0 +1,157 @@
+//! Operations on the elements of `F16` and `BF16` tensors in one pass: an element is widened, the
+//! function is computed in `F32` and the result is rounded once. The bits are those of a conversion,
+//! the operation and another conversion, which move the whole tensor through memory three or four
+//! times. A backend without them returns `None`, and the caller does that.
+
+use super::{Bent, Binary, Unary};
+#[cfg(feature = "native")]
+use std::prelude::v1::*;
+
+/// What [`Backend::halves`](super::Backend::halves) computes. A curve is not a slope, and the
+/// operation on two tensors is one of [`Small::TWO`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Small {
+    Unary(Unary),
+    Curve(Bent),
+    Binary(Binary),
+}
+
+impl Small {
+    pub const TWO: [Binary; 6] = [
+        Binary::Add,
+        Binary::Sub,
+        Binary::Mul,
+        Binary::Div,
+        Binary::Max,
+        Binary::Min,
+    ];
+}
+
+#[cfg(feature = "native")]
+pub(crate) mod native {
+    use super::*;
+    use crate::backend::Kernel;
+    use crate::backend::curve::{C_FN, Curve, native::part};
+    use crate::backend::native::{binary_text, unary_text};
+    use std::sync::OnceLock;
+
+    const PTX: &str = include_str!("../../assets/cuda/halves.ptx");
+
+    pub(crate) const NAMES: [&str; 2] = ["halves_one", "halves_two"];
+
+    /// In the first kernel the unary operations come after the curves.
+    pub(crate) const UNARY: usize = 128;
+
+    /// Between the two types and `F32`. CUDA and HIP have instructions for `F16`, whose NaN is not ours.
+    const CONVERT: &str = "\
+FN float widened(idx h, idx brain) {
+    if (brain) return AS_FLOAT(h << 16);
+#if defined(__OPENCL_VERSION__)
+    ushort s = (ushort)h;
+    return vload_half(0, (const half*)&s);
+#elif defined(__HIP__) || defined(__HIPCC_RTC__)
+    union { _Float16 h; ushort b; } u;
+    u.b = (ushort)h;
+    return (float)u.h;
+#else
+    float x;
+    asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(x) : \"h\"((ushort)h));
+    return x;
+#endif
+}
+FN idx rounded(float x, idx brain) {
+    idx b = AS_BITS(x);
+    if (x != x) return ((b >> 16) & 0x8000) | (brain ? 0x7FC0 : 0x7E00);
+    if (brain) return (b + 0x7FFF + ((b >> 16) & 1)) >> 16;
+#if defined(__OPENCL_VERSION__)
+    ushort h;
+    vstore_half_rte(x, 0, (half*)&h);
+#elif defined(__HIP__) || defined(__HIPCC_RTC__)
+    union { _Float16 h; ushort b; } u;
+    u.h = (_Float16)x;
+    ushort h = u.b;
+#else
+    ushort h;
+    asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(x));
+#endif
+    return h;
+}
+";
+
+    fn unary() -> [Unary; 19] {
+        use Unary::*;
+        [
+            Neg,
+            Exp,
+            Ln,
+            Sqrt,
+            Abs,
+            Tanh,
+            Sigmoid,
+            Relu,
+            Step,
+            Gelu,
+            GeluGrad,
+            AddScalar(0.0),
+            MulScalar(0.0),
+            PowScalar(0.0),
+            Sin,
+            Cos,
+            Erf,
+            Floor,
+            Erfc,
+        ]
+    }
+
+    /// `v`: elements, function, three constants, whether the type is `BF16`.
+    pub(crate) fn sources() -> &'static [String; 2] {
+        static SOURCES: OnceLock<[String; 2]> = OnceLock::new();
+        SOURCES.get_or_init(|| {
+            // The rest of the last word is 0.
+            let end = "    o[i] = rounded(y, p.v[5]);\n    if (i + 1 == p.v[0] && !(i & 1)) o[i + 1] = 0;\n}\n";
+            let curves = || {
+                Curve::ALL
+                    .iter()
+                    .enumerate()
+                    .filter(|c| !c.1.is_slope())
+            };
+            let functions: String = curves().map(|c| c.1.c()).collect();
+            let mut cases: String = curves()
+                .map(|(i, c)| format!("        case {i}: y = {}(x, k0, k1, k2); break;\n", c.function()))
+                .collect();
+            for op in unary() {
+                let i = UNARY + op.code().0;
+                cases += &format!("        case {i}: y = {}; break;\n", unary_text(op));
+            }
+            let one = format!(
+                "{C_FN}{CONVERT}{functions}KERNEL halves_one(GLOBAL ushort* o, GLOBAL const ushort* a, Params p) {{\n    \
+                 ITEM;\n    \
+                 float x = widened(a[i], p.v[5]), y = 0;\n    \
+                 float k0 = AS_FLOAT(p.v[2]), k1 = AS_FLOAT(p.v[3]), k2 = AS_FLOAT(p.v[4]);\n    \
+                 switch (p.v[1]) {{\n{cases}    }}\n{end}"
+            );
+            let cases: String = (Small::TWO.iter().enumerate())
+                .map(|(i, &op)| format!("        case {i}: y = {}; break;\n", binary_text(op)))
+                .collect();
+            let two = format!(
+                "{CONVERT}KERNEL halves_two(GLOBAL ushort* o, GLOBAL const ushort* a, GLOBAL const ushort* b, Params p) {{\n    \
+                 ITEM;\n    \
+                 float x = widened(a[i], p.v[5]), w = widened(b[i], p.v[5]), y = 0;\n    \
+                 switch (p.v[1]) {{\n{cases}    }}\n{end}"
+            );
+            [one, two]
+        })
+    }
+
+    pub(crate) fn kernels() -> &'static [Kernel; 2] {
+        static ALL: OnceLock<[Kernel; 2]> = OnceLock::new();
+        ALL.get_or_init(|| {
+            std::array::from_fn(|i| Kernel {
+                name: NAMES[i].into(),
+                c: Some(sources()[i].clone()),
+                ptx: Some(part(PTX, NAMES[i])),
+                ..Kernel::default()
+            })
+        })
+    }
+}

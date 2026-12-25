@@ -220,6 +220,9 @@ impl Tensor {
             let other_side = &(&r.lt(0) ^ &b.lt(0)) & &r.ne(0);
             &r + &b.keep(&other_side)
         };
+        if self.dtype() == DType::I32 && rhs.dtype() == DType::I32 {
+            return self.binary(&rhs, Binary::Modulo, |_, _, _, _| [None, None]);
+        }
         if !self.promote(&rhs).is_float() {
             return floored(self, &rhs);
         }
@@ -236,13 +239,13 @@ impl Tensor {
             let one = (a.dtype() == ty && b.dtype() == ty).then(|| a.paired(Pair::DivTrunc, &b));
             return one.flatten().unwrap_or_else(|| (&a / &b).trunc());
         }
+        if ty == DType::I32 {
+            return a.binary(&b, Binary::Quotient, |_, _, _, _| [None, None]);
+        }
         // Without the remainder the quotient is whole. A float finds its first digits, 24 or 53
         // bits, and what is left of the dividend the others.
         let (a, b) = (a.to_dtype(ty), b.to_dtype(ty));
-        let (float, signed) = match ty {
-            DType::I32 => (DType::F32, DType::I32),
-            _ => (DType::F64, DType::I64),
-        };
+        let (float, signed) = (DType::F64, DType::I64);
         let divisor = b.to_dtype(float);
         let part = |x: &Tensor| (&x.to_dtype(float) / &divisor).round();
         let whole = &a - &a.fmod(&b);

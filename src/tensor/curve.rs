@@ -1,7 +1,14 @@
 //! Functions that a backend computes in one pass, with their gradients: [`Curve`] and [`Pair`].
 
 use super::*;
-use crate::backend::{Bent, Curve, Pair};
+use crate::backend::{Bent, Curve, Pair, Small};
+
+/// `curve` with its constants and 0 for those it does not take.
+fn bent(curve: Curve, k: &[f32]) -> Bent {
+    let mut all = [0.0; 3];
+    all[..k.len()].copy_from_slice(k);
+    Bent { curve, k: all }
+}
 
 impl Tensor {
     /// `curve` with the constants `k` in one pass, or what `compose` makes of basic operations where
@@ -17,6 +24,9 @@ impl Tensor {
         if !self.dtype().is_float() {
             return compose(self);
         }
+        if let Some(y) = self.in_halves(Small::Curve(bent(curve, k)), None) {
+            return y;
+        }
         self.as_float(|x| x.one_pass(curve, slope, k).unwrap_or_else(|| compose(x)))
     }
 
@@ -24,9 +34,9 @@ impl Tensor {
         if self.dtype() != DType::F32 || self.is_empty() {
             return None;
         }
-        let mut all = [0.0; 3];
-        all[..k.len()].copy_from_slice(k);
-        let buf = (self.device().0).curve(Bent { curve, k: all }, &self.0.buf, None, self.len())?;
+        let c = bent(curve, k);
+        let all = c.k;
+        let buf = (self.device().0).curve(c, &self.0.buf, None, self.len())?;
         profile::work(0, 8 * self.len());
         Some(Tensor::op(
             buf,

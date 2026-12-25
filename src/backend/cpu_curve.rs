@@ -502,7 +502,7 @@ fn unary_row<const F: bool>(op: Unary, x: &[f32], out: &mut [f32]) {
         Unary::Floor => each!(x, out, |x| x.floor()),
     }
 }
-widest_fma!(unary_best, unary_row, (op: Unary, x: &[f32], out: &mut [f32]));
+widest_fma!(pub(super) unary_best, unary_row, (op: Unary, x: &[f32], out: &mut [f32]));
 
 #[inline(always)]
 fn gelu_tanh_slope<const F: bool>(x: f32) -> f32 {
@@ -600,7 +600,7 @@ fn curve_row<const F: bool>(c: Bent, x: &[f32], out: &mut [f32]) {
         slope => unreachable!("{slope:?} without a gradient"),
     }
 }
-widest_fma!(curve_best, curve_row, (c: Bent, x: &[f32], out: &mut [f32]));
+widest_fma!(pub(super) curve_best, curve_row, (c: Bent, x: &[f32], out: &mut [f32]));
 
 #[inline(always)]
 fn slope_row<const F: bool>(c: Bent, x: &[f32], g: &[f32], out: &mut [f32]) {

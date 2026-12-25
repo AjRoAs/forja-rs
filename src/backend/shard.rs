@@ -1464,7 +1464,7 @@ mod tests {
     #[test]
     fn every_method_reaches_the_members() {
         // What is of a single device, and half precision, which a sharded one computes in `F32`.
-        const OWN: [&str; 23] = [
+        const OWN: [&str; 24] = [
             // `Device::receive` splits what arrives before asking.
             "shared_memory",
             "receive",
@@ -1476,6 +1476,7 @@ mod tests {
             "half_products",
             "matmul_half",
             "conv2d_half",
+            "halves",
             "host",
             "write",
             "write_rows",

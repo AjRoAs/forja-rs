@@ -901,6 +901,10 @@ impl Backend for Fuser {
     fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {
         self.inner.rope(&self.force(x), &self.force(cos), &self.force(sin), r)
     }
+    fn halves(&self, f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Option<Buf> {
+        let y = y.map(|y| self.force(y));
+        self.inner.halves(f, ty, &self.force(x), y.as_ref(), len)
+    }
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
         self.inner.swiglu(&self.force(gate), &self.force(up), len)
     }

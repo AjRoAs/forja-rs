@@ -11,6 +11,7 @@ mod solver;
 mod cuda_hip;
 mod factor;
 mod fused;
+pub(super) use fused::{binary_text, unary_text, whole_text};
 mod half;
 mod layers;
 mod opencl;
@@ -762,13 +763,21 @@ impl Backend for Native {
             Binary::Xor => 15,
             Binary::Shl => 16,
             Binary::Shr => 17,
+            Binary::Quotient => 0,
+            Binary::Modulo => 1,
         };
         let len = shape.iter().product();
         let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
         let dense = sizes.len() == 1 && sa[0] == 1 && sb[0] == 1;
         let head = [len, code, if dense { 0 } else { sizes.len() }];
         let p = view_params(head, sizes, [sa, sb]);
-        let kernel = if ty == DType::I32 { BINARY_INT } else { BINARY };
+        let kernel = match op {
+            Binary::Quotient | Binary::Modulo => {
+                self.kernel(&curve::native::kernels()[4]).expect("every one of these APIs runs C kernels")
+            }
+            _ if ty == DType::I32 => BINARY_INT,
+            _ => BINARY,
+        };
         self.run(kernel, &[raw(a), raw(b)], p, len)
     }
 
@@ -799,6 +808,26 @@ impl Backend for Native {
         p[2..5].copy_from_slice(&c.k.map(f32::to_bits));
         let mems: Vec<u64> = std::iter::once(x).chain(g).map(raw).collect();
         Some(self.run(index, &mems, p, len))
+    }
+
+    fn halves(&self, f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Option<Buf> {
+        let index = self.kernel(&halves::native::kernels()[y.is_some() as usize])?;
+        let mut p = params([len]);
+        match f {
+            Small::Unary(op) => {
+                let (code, c) = op.code();
+                p[1] = (halves::native::UNARY + code) as u32;
+                p[2] = c.unwrap_or(0.0).to_bits();
+            }
+            Small::Curve(c) => {
+                p[1] = c.curve as u32;
+                p[2..5].copy_from_slice(&c.k.map(f32::to_bits));
+            }
+            Small::Binary(op) => p[1] = Small::TWO.iter().position(|&t| t == op)? as u32,
+        }
+        p[5] = (ty == DType::BF16) as u32;
+        let mems: Vec<u64> = std::iter::once(x).chain(y).map(raw).collect();
+        Some(self.run(index, &mems, p, ty.words(len)))
     }
 
     fn pair(&self, f: Pair, [a, b]: [&Buf; 2], at: [usize; 2], shape: &[usize], sa: &[usize], sb: &[usize]) -> Option<Buf> {

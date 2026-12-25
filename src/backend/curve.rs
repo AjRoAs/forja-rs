@@ -405,7 +405,8 @@ fn f_div(x: f32, y: f32) -> f32 { return dv(x, y); }
 #[cfg(feature = "native")]
 pub(crate) mod native {
     use super::*;
-    use crate::backend::Kernel;
+    use crate::backend::native::whole_text;
+    use crate::backend::{Binary, Kernel};
     use std::sync::OnceLock;
 
     const PTX: &str = include_str!("../../assets/cuda/curves.ptx");
@@ -415,8 +416,8 @@ pub(crate) mod native {
     /// generated kernel, so that no compiler joins it with the product.
     ///
     /// [`Language::masked`]: crate::backend::fusion::Language::masked
-    pub(crate) fn sources() -> &'static [String; 4] {
-        static SOURCES: OnceLock<[String; 4]> = OnceLock::new();
+    pub(crate) fn sources() -> &'static [String; 5] {
+        static SOURCES: OnceLock<[String; 5]> = OnceLock::new();
         SOURCES.get_or_init(|| {
             let kernel = |slope: bool| {
                 let of = || (Curve::ALL.iter().enumerate()).filter(move |c| c.1.is_slope() == slope);
@@ -450,7 +451,17 @@ pub(crate) mod native {
                  float x = a[ia], y = b[ib];\n    \
                  switch (p.v[1]) {{\n{cases}    }}\n}}\n"
             );
-            [kernel(false), kernel(true), pairs, TO_HALF.into()]
+            // As `binary_int` of kernels.c.
+            let [quotient, modulo] = [Binary::Quotient, Binary::Modulo].map(whole_text);
+            let whole = format!(
+                "KERNEL whole_pair(GLOBAL int* o, GLOBAL const int* a, GLOBAL const int* b, Params p) {{\n    \
+                 ITEM;\n    \
+                 idx rank = p.v[2], ia = i, ib = i;\n    \
+                 if (rank) {{ ia = ib = 0; OFFSET(ia, i, 0) OFFSET(ib, i, 1) }}\n    \
+                 int x = a[ia], y = b[ib];\n    \
+                 if (p.v[1]) o[i] = {modulo}; else o[i] = {quotient};\n}}\n"
+            );
+            [kernel(false), kernel(true), pairs, TO_HALF.into(), whole]
         })
     }
 
@@ -477,7 +488,7 @@ KERNEL to_half(GLOBAL ushort* o, GLOBAL const float* a, Params p) {
 }
 ";
 
-    pub(crate) const NAMES: [&str; 4] = ["curve", "curve_slope", "curve_pair", "to_half"];
+    pub(crate) const NAMES: [&str; 5] = ["curve", "curve_slope", "curve_pair", "to_half", "whole_pair"];
 
     /// The module of a kernel in a file that has one for each, after a line with its name: loading a
     /// module compiles all that it has.
@@ -488,8 +499,8 @@ KERNEL to_half(GLOBAL ushort* o, GLOBAL const float* a, Params p) {
         text[..text.find("// kernel ").unwrap_or(text.len())].to_string()
     }
 
-    pub(crate) fn kernels() -> &'static [Kernel; 4] {
-        static ALL: OnceLock<[Kernel; 4]> = OnceLock::new();
+    pub(crate) fn kernels() -> &'static [Kernel; 5] {
+        static ALL: OnceLock<[Kernel; 5]> = OnceLock::new();
         ALL.get_or_init(|| {
             std::array::from_fn(|i| Kernel {
                 name: NAMES[i].into(),

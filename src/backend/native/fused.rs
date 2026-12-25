@@ -103,6 +103,11 @@ impl Language for C {
             Binary::Xor => format!("{x} ^ {y}"),
             Binary::Shl => format!("(idx){y} < 32u ? (int)((idx){x} << {y}) : 0"),
             Binary::Shr => format!("{x} >> ((idx){y} < 32u ? {y} : 31)"),
+            Binary::Quotient => format!("{y} == 0 ? 0 : {y} == -1 ? (int)(0u - (idx){x}) : {x} / {y}"),
+            Binary::Modulo => {
+                let r = format!("({y} == 0 || {y} == -1 ? 0 : {x} % {y})");
+                format!("{r} != 0 && ({r} < 0) != ({y} < 0) ? {r} + {y} : {r}")
+            }
             Binary::Div | Binary::Atan2 => unreachable!("{op:?} on integers"),
         }
     }
@@ -124,6 +129,19 @@ impl Language for C {
             Reduce::Min => format!("{v} < {acc}{nan} ? {v} : {acc}"),
         }
     }
+}
+
+/// The formula of an operation on `x` with the constant `k0`.
+pub(in crate::backend) fn unary_text(op: Unary) -> String {
+    C.unary(op, "x", "k0")
+}
+/// That of an operation on the integers `x` and `y`.
+pub(in crate::backend) fn whole_text(op: Binary) -> String {
+    C.binary(DType::I32, op, "x", "y")
+}
+/// That of an operation on the floats `x` and `w`.
+pub(in crate::backend) fn binary_text(op: Binary) -> String {
+    C.binary(DType::F32, op, "x", "w")
 }
 
 /// The function of that name in `kernels.c`, which is not in its prelude.

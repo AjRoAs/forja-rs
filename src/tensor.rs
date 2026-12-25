@@ -1,6 +1,6 @@
 use std::prelude::v1::*;
 use crate::backend::{
-    Accumulate, Binary, Buf, Conv, Curve, Download, Fold, MatMul, Reduce, Relation, Scan, Sort, Unary, View, Windows,
+    Accumulate, Binary, Buf, Conv, Curve, Download, Fold, MatMul, Reduce, Relation, Scan, Small, Sort, Unary, View, Windows,
 };
 use crate::backend::cpu::wide;
 use crate::failure::{caught, fail};
@@ -31,6 +31,8 @@ mod curve;
 mod einsum;
 #[path = "tensor/gather.rs"]
 mod gather;
+#[path = "tensor/halves.rs"]
+mod halves;
 #[path = "tensor/index.rs"]
 mod index;
 #[path = "tensor/integer.rs"]
@@ -808,6 +810,9 @@ impl Tensor {
     ) -> Tensor {
         let lane = self.float_lane();
         if self.dtype() != lane {
+            if let Some(y) = self.in_halves(Small::Unary(op), None) {
+                return y;
+            }
             return self.as_float(|x| x.unary(op, grad));
         }
         profile::work(0, 8 * self.len());
@@ -947,6 +952,11 @@ impl Tensor {
             self.device().lane(dtype)
         };
         if self.dtype() != lane || rhs.dtype() != lane {
+            if Small::TWO.contains(&op)
+                && let Some(y) = self.in_halves(Small::Binary(op), Some(rhs))
+            {
+                return y;
+            }
             let y = self.to_dtype(lane).binary(&rhs.to_dtype(lane), op, grad);
             return if dtype.is_float() {
                 y.to_dtype(dtype)

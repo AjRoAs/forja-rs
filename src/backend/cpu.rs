@@ -19,6 +19,10 @@ mod choice;
 pub(crate) mod curve;
 #[path = "cpu_fused.rs"]
 mod fused;
+#[path = "cpu_halves.rs"]
+mod halves;
+#[path = "cpu_whole.rs"]
+mod whole;
 #[path = "cpu_groups.rs"]
 mod groups;
 #[path = "cpu_resample.rs"]
@@ -1026,6 +1030,11 @@ impl Backend for Cpu {
         })
     }
 
+    fn halves(&self, f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Option<Buf> {
+        let _span = host("halves");
+        Some(halves::halves(f, ty, x, y, len))
+    }
+
     fn pair(
         &self,
         f: Pair,
@@ -1065,7 +1074,7 @@ impl Backend for Cpu {
                 Binary::Min => zip(a, b, shape, sa, sb, i32::min),
                 Binary::Keep => zip(a, b, shape, sa, sb, |x: i32, y| if y != 0 { x } else { 0 }),
                 Binary::Pow => zip(a, b, shape, sa, sb, pow_int),
-                Binary::Rem => zip(a, b, shape, sa, sb, |x: i32, y| if y == 0 { 0 } else { x.wrapping_rem(y) }),
+                Binary::Rem | Binary::Quotient | Binary::Modulo => whole::divide(op, a, b, shape, sa, sb),
                 Binary::And => zip(a, b, shape, sa, sb, |x: i32, y| x & y),
                 Binary::Or => zip(a, b, shape, sa, sb, |x: i32, y| x | y),
                 Binary::Xor => zip(a, b, shape, sa, sb, |x: i32, y| x ^ y),
@@ -1087,7 +1096,9 @@ impl Backend for Cpu {
             Binary::Min => zip(a, b, shape, sa, sb, smaller),
             Binary::Pow | Binary::Atan2 | Binary::Rem => curve::binary(op, data(a), data(b), shape, sa, sb),
             Binary::Keep => zip(a, b, shape, sa, sb, |x: f32, y| if y != 0.0 { x } else { 0.0 }),
-            Binary::And | Binary::Or | Binary::Xor | Binary::Shl | Binary::Shr => unreachable!("{op:?} of floats"),
+            Binary::And | Binary::Or | Binary::Xor | Binary::Shl | Binary::Shr | Binary::Quotient | Binary::Modulo => {
+                unreachable!("{op:?} of floats")
+            }
         }
     }
 

@@ -10,6 +10,7 @@
 
 mod dense;
 mod fused;
+mod halves;
 
 use dense::{Of, in_fours, lane, lanes, packed, shape_of};
 use super::cache::Entry;
@@ -528,6 +529,14 @@ fn curve_helpers() -> [String; 5] {
     [unary_helpers(), ATAN2_FN.into(), DIV_FN.into(), REM_FN.into(), curve::WGSL_FN.into()]
 }
 
+const MODULO_FN: &str = "
+fn modulo(x: i32, y: i32) -> i32 {
+    if (y == 0 || y == -1) { return 0; }
+    let r = x % y;
+    return select(r, r + y, r != 0 && (r < 0) != (y < 0));
+}
+";
+
 /// Its name in kernels, its value for `x` and `y` as a number of type `ty`, also from the
 /// comparisons, and the functions that this calls.
 fn binary_formula(ty: DType, op: Binary) -> (String, String, &'static str) {
@@ -552,6 +561,8 @@ fn binary_formula(ty: DType, op: Binary) -> (String, String, &'static str) {
         Binary::Xor => ("xor", "x ^ y"),
         Binary::Shl => ("shl", "select(0, x << (u32(y) & 31u), u32(y) < 32u)"),
         Binary::Shr => ("shr", "x >> min(u32(y), 31u)"),
+        Binary::Quotient => ("quotient", "select(x / y, 0, y == 0)"),
+        Binary::Modulo => ("modulo", "modulo(x, y)"),
     };
     let functions = match op {
         Binary::Pow if float => POW_FN,
@@ -560,6 +571,7 @@ fn binary_formula(ty: DType, op: Binary) -> (String, String, &'static str) {
         Binary::Max | Binary::Min if float => NAN_FN,
         Binary::Atan2 => ATAN2_FN,
         Binary::Rem if float => REM_FN,
+        Binary::Modulo => MODULO_FN,
         _ => "",
     };
     let ty = wgsl(ty);
@@ -2206,6 +2218,10 @@ impl Backend for Gpu {
         params.extend(c.k.map(f32::to_bits));
         let inputs: Vec<_> = std::iter::once(x).chain(g).map(raw).collect();
         Some(self.run(&name, source, &inputs, params, len, size))
+    }
+
+    fn halves(&self, f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Option<Buf> {
+        self.small(f, ty, x, y, len)
     }
 
     fn pair(&self, f: Pair, [a, b]: [&Buf; 2], at: [usize; 2], shape: &[usize], sa: &[usize], sb: &[usize]) -> Option<Buf> {

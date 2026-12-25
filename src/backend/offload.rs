@@ -235,6 +235,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn pair(&self, f: Pair, xy: [&Buf; 2], at: [usize; 2], shape: &[usize], sx: &[usize], sy: &[usize]) -> Option<Buf> {
         Cpu.pair(f, xy, at, shape, sx, sy)
     }
+    fn halves(&self, f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Option<Buf> {
+        Cpu.halves(f, ty, x, y, len)
+    }
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
         Cpu.swiglu(gate, up, len)
     }

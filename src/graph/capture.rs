@@ -555,6 +555,8 @@ impl Backend for Tape {
                 Binary::And => "BitwiseAnd",
                 Binary::Or => "BitwiseOr",
                 Binary::Xor => "BitwiseXor",
+                Binary::Quotient => "Div",
+                Binary::Modulo => return Ok(r.node("Mod", &[x, y], &[("fmod", Attr::Int(0))], ty, &shape)),
                 Binary::Rem => {
                     let y = r.node("Mod", &[x, y], &[("fmod", Attr::Int(1))], ty, &shape);
                     return Ok(y);

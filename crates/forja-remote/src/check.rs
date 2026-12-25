@@ -182,6 +182,18 @@ impl Call {
                 have(&[Some(*len), Some(*len)][..1 + usize::from(c.curve.is_slope())])?;
                 *len
             }
+            Call::Halves { f, ty, len } => {
+                matches!(ty, DType::F16 | DType::BF16).then_some(())?;
+                let two = match f {
+                    Small::Unary(_) => false,
+                    Small::Curve(c) if c.curve.is_slope() => return None,
+                    Small::Curve(_) => false,
+                    Small::Binary(op) => Small::TWO.contains(op).then_some(true)?,
+                };
+                let words = len.div_ceil(2);
+                have(&[Some(words); 2][..1 + usize::from(two)])?;
+                words
+            }
             Call::Compare { ty, shape, sa, sb, .. } => {
                 matches!(ty, DType::F32 | DType::I32).then_some(())?;
                 let read = |strides: &Vec<usize>| {
@@ -218,6 +230,9 @@ impl Call {
                     Binary::And | Binary::Or | Binary::Xor | Binary::Shl | Binary::Shr
                 );
                 if !lane(*ty) || float_only && *ty == DType::I32 || int_only && *ty == DType::F32 {
+                    return None;
+                }
+                if matches!(op, Binary::Quotient | Binary::Modulo) && *ty != DType::I32 {
                     return None;
                 }
                 let read = |strides: &Vec<usize>| {
@@ -802,6 +817,7 @@ impl Call {
             Call::Choose { shape, strides } => {
                 b.choose(x[0], [x[1], x[2]], shape, strides.each_ref().map(Vec::as_slice))?
             }
+            &Call::Halves { f, ty, len } => b.halves(f, ty, x[0], x.get(1).copied(), len)?,
             &Call::Curve { c, len } => b.curve(c, x[0], x.get(1).copied(), len)?,
             Call::Pair { f, at, shape, sa, sb } => b.pair(*f, [x[0], x[1]], *at, shape, sa, sb)?,
             &Call::GatedDelta { d } => b.gated_delta([x[0], x[1], x[2]], [x[3], x[4]], x[5], d)?,
@@ -1226,6 +1242,21 @@ mod tests {
                 48,
             ),
             (Call::SwiGlu { len: 5 }, vec![W(5), W(5)], 5),
+            (
+                Call::Halves { f: Small::Unary(Unary::AddScalar(1.5)), ty: DType::F16, len: 5 },
+                vec![W(3)],
+                3,
+            ),
+            (
+                Call::Halves { f: Small::Curve(Bent { curve: Curve::Elu, k: [1.0; 3] }), ty: DType::BF16, len: 6 },
+                vec![W(3)],
+                3,
+            ),
+            (
+                Call::Halves { f: Small::Binary(Binary::Mul), ty: DType::BF16, len: 5 },
+                vec![W(3), W(3)],
+                3,
+            ),
             (
                 Call::Curve {
                     c: Bent { curve: Curve::Elu, k: [1.0; 3] },

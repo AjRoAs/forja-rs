@@ -844,6 +844,189 @@ fn parts_of_small_types_are_the_same_as_of_wide_ones() {
     }
 }
 
+/// Quotients and remainders of integers, against those in 64 bits.
+#[test]
+fn integers_divide_exactly() {
+    let edges = [
+        i32::MIN,
+        i32::MIN + 1,
+        -16_777_217,
+        -3,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        16_777_217,
+        i32::MAX - 1,
+        i32::MAX,
+    ];
+    let mut pairs: Vec<(i32, i32)> = edges.iter().flat_map(|&a| edges.map(|b| (a, b))).collect();
+    // Quotients of all sizes, among them those that a float of 24 bits rounds to the next one.
+    let mut seed = 1u32;
+    for i in 0..5000 {
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed as i32
+        };
+        let (a, b) = (next(), next() >> (i % 31));
+        pairs.extend([
+            (a, b),
+            (a / b.max(1) * b.max(1), b),
+            (a / b.max(1) * b.max(1) - 1, b),
+        ]);
+    }
+    let n = pairs.len();
+    let (a, b): (Vec<i32>, Vec<i32>) = pairs.into_iter().unzip();
+    let of = |f: fn(i64, i64) -> i64| -> Vec<i32> {
+        (a.iter().zip(&b))
+            .map(|(&a, &b)| {
+                if b == 0 {
+                    0
+                } else {
+                    f(a.into(), b.into()) as i32
+                }
+            })
+            .collect()
+    };
+    let floored = |a: i64, b: i64| (a % b + b) % b;
+    for d in devices() {
+        let make = |v: &[i32]| Tensor::from_i32(v.to_vec(), &[n], &d);
+        let (x, y) = (make(&a), make(&b));
+        assert_eq!(
+            x.div_trunc(&y).to_vec_i32(),
+            of(|a, b| a / b),
+            "quotient on {d:?}"
+        );
+        assert_eq!(x.fmod(&y).to_vec_i32(), of(|a, b| a % b), "fmod on {d:?}");
+        assert_eq!(
+            x.remainder(&y).to_vec_i32(),
+            of(floored),
+            "remainder on {d:?}"
+        );
+        // A column by a row, and a number.
+        let (column, row) = (
+            Tensor::from_i32(a[..60].to_vec(), &[60, 1], &d),
+            Tensor::from_i32(b[200..207].to_vec(), &[7], &d),
+        );
+        let want: Vec<i32> = a[..60]
+            .iter()
+            .flat_map(|&a| b[200..207].iter().map(move |&b| (a, b)))
+            .map(|(a, b)| {
+                if b == 0 {
+                    0
+                } else {
+                    floored(a.into(), b.into()) as i32
+                }
+            })
+            .collect();
+        assert_eq!(
+            column.remainder(&row).to_vec_i32(),
+            want,
+            "remainder of a table on {d:?}"
+        );
+        let seven = Tensor::from_i32(vec![-7], &[], &d);
+        let want: Vec<i32> = a.iter().map(|&a| (i64::from(a) / -7) as i32).collect();
+        assert_eq!(
+            x.div_trunc(&seven).to_vec_i32(),
+            want,
+            "by a number on {d:?}"
+        );
+    }
+}
+
+/// Operations on `F16` and `BF16` against converting, computing in `F32` and converting back, over
+/// every number that the type has.
+#[test]
+fn half_precision_has_the_bits_of_three_passes() {
+    type Two = fn(&Tensor, &Tensor) -> Tensor;
+    let two: [(&str, Two); 6] = [
+        ("add", |a, b| a + b),
+        ("sub", |a, b| a - b),
+        ("mul", |a, b| a * b),
+        ("div", |a, b| a / b),
+        ("maximum", |a, b| a.maximum(b)),
+        ("minimum", |a, b| a.minimum(b)),
+    ];
+    type One = fn(&Tensor) -> Tensor;
+    let one: [(&str, One); 14] = [
+        ("neg", |x| x.neg()),
+        ("abs", |x| x.abs()),
+        ("exp", |x| x.exp()),
+        ("ln", |x| x.ln()),
+        ("sqrt", |x| x.sqrt()),
+        ("relu", |x| x.relu()),
+        ("sigmoid", |x| x.sigmoid()),
+        ("tanh", |x| x.tanh()),
+        ("gelu tanh", |x| x.gelu()),
+        ("erf", |x| x.erf()),
+        ("erfc", |x| x.erfc()),
+        ("floor", |x| x.floor()),
+        ("add scalar", |x| x + 1.5),
+        ("mul scalar", |x| x * -0.3),
+    ];
+    let _one = one_at_a_time();
+    for d in devices() {
+        for ty in [DType::F16, DType::BF16] {
+            let bits = |i: u32| match ty {
+                DType::F16 => half::f16::from_bits(i as u16).to_f32(),
+                _ => half::bf16::from_bits(i as u16).to_f32(),
+            };
+            let same = |got: Tensor, want: Tensor, what: &str| {
+                assert_eq!((got.dtype(), got.shape()), (ty, want.shape()), "{what}");
+                for (i, (g, w)) in got.to_vec().iter().zip(want.to_vec()).enumerate() {
+                    let equal = g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan());
+                    assert!(
+                        equal,
+                        "{what} of {ty:?} number {i} on {d:?}: {g:e}, not {w:e}"
+                    );
+                }
+            };
+            // The last length leaves half a word, and the first ones less than a vector.
+            for n in [1, 2, 3, 5, 4097, 65535] {
+                let of = |step: u32| {
+                    let v = (0..n).map(|i| bits((i * step + 0x3c01) & 0xffff)).collect();
+                    Tensor::from_vec(v, &[n as usize], &d).to_dtype(ty)
+                };
+                let (x, y) = (of(1), of(40503));
+                let (wx, wy) = (x.to_dtype(DType::F32), y.to_dtype(DType::F32));
+                for (name, f) in one {
+                    same(f(&x), f(&wx).to_dtype(ty), name);
+                }
+                for c in cases() {
+                    same((c.f)(&x), (c.f)(&wx).to_dtype(ty), c.name);
+                }
+                for (name, f) in two {
+                    same(f(&x, &y), f(&wx, &wy).to_dtype(ty), name);
+                }
+                // What follows the last element in its word is not a number that somebody can read
+                // by joining tensors.
+                let joined = Tensor::cat(&[&x.exp(), &x.exp()], 0);
+                let wide = wx.exp().to_dtype(ty).to_dtype(DType::F32);
+                same(
+                    joined,
+                    Tensor::cat(&[&wide, &wide], 0).to_dtype(ty),
+                    "joined",
+                );
+            }
+            let none = Tensor::from_vec(vec![], &[0], &d).to_dtype(ty);
+            assert_eq!((none.exp().len(), none.silu().dtype()), (0, ty));
+            // Other shapes and types still work, and so do gradients.
+            let x = Tensor::from_vec(arguments(12, 2.0), &[3, 4], &d).to_dtype(ty);
+            let wide = x.to_dtype(DType::F32);
+            let row = |t: &Tensor| t + &t.narrow(0, 1, 1);
+            same(row(&x), row(&wide).to_dtype(ty), "a row");
+            assert_eq!((&x * &wide).dtype(), DType::F32);
+            let x = x.requires_grad();
+            let g = x.silu().sum().backward().get(&x).unwrap().clone();
+            let wide = wide.requires_grad();
+            let want = wide.silu().sum().backward().get(&wide).unwrap().clone();
+            same(g, want.to_dtype(ty), "the gradient");
+        }
+    }
+}
+
 /// Composed of basic operations they took up to 25 passes over the tensor.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -853,6 +1036,8 @@ fn each_takes_one_pass_from_the_first_call() {
         let old = d.fusion_counts().map(|_| d.set_fusion(Fusion::Off));
         let x = Tensor::from_vec(arguments(1000, 0.9), &[10, 100], &d);
         let one = Tensor::full(1.0, &[10, 100], &d);
+        // The device keeps constants of one number: the first time, this one is copied there.
+        let _zero = Tensor::from_vec(vec![0.0], &[], &d);
         let launches = |f: &dyn Fn() -> Tensor| -> u64 {
             let (_, report) = Profile::new(&d).run(f).unwrap();
             report.kernels.iter().map(|k| k.launches).sum::<u64>()
@@ -869,7 +1054,34 @@ fn each_takes_one_pass_from_the_first_call() {
         for (name, f, ..) in pairs().into_iter().filter(|p| counts && p.0 != "prelu") {
             assert_eq!(launches(&|| f(&x, &one)), 1, "{name} on {d:?}");
         }
+        for ty in [DType::F16, DType::BF16] {
+            let x = x.to_dtype(ty);
+            for (name, f) in [
+                ("gelu", (|x| x.gelu_erf()) as fn(&Tensor) -> Tensor),
+                ("exp", |x| x.exp()),
+                ("add scalar", |x| x + 1.5),
+                ("mul", |x| x * x),
+            ] {
+                if counts {
+                    assert_eq!(launches(&|| f(&x)), 1, "{name} of {ty:?} on {d:?}");
+                }
+            }
+        }
+        let (whole, ten) = (
+            (&x * 1e4).to_dtype(DType::I32),
+            Tensor::from_i32(vec![10; 1000], &[10, 100], &d),
+        );
         if counts {
+            assert_eq!(
+                launches(&|| whole.div_trunc(&ten)),
+                1,
+                "whole quotient on {d:?}"
+            );
+            assert_eq!(
+                launches(&|| whole.remainder(&ten)),
+                1,
+                "whole remainder on {d:?}"
+            );
             assert_eq!(launches(&|| x.glu(-1)), 1, "glu on {d:?}");
             assert_eq!(launches(&|| x.gt(&one)), 1, "greater on {d:?}");
             assert_eq!(launches(&|| x.ne(&one)), 1, "not equal on {d:?}");

@@ -66,6 +66,7 @@ messages! {
         49 NumberRuns { ty: DType, n: usize }
         50 Recurrent { r: Recurrence }
         51 RecurrentGrad { r: Recurrence }
+        52 Halves { f: Small, ty: DType, len: usize }
     }
 }
 

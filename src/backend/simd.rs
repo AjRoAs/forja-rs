@@ -3,8 +3,8 @@
 /// `$name(args)` runs `$f` compiled for the widest registers of this CPU. `$f` is always inlined and
 /// takes whether there is a fused multiply-add as a constant.
 macro_rules! widest_fma {
-    ($name:ident, $f:ident, ($($a:ident: $t:ty),*)) => {
-        fn $name($($a: $t),*) {
+    ($vis:vis $name:ident, $f:ident, ($($a:ident: $t:ty),*)) => {
+        $vis fn $name($($a: $t),*) {
             #[cfg(target_arch = "x86_64")]
             {
                 #[target_feature(enable = "avx512f")]
