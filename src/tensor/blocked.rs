@@ -1,223 +1,142 @@
-//! Cholesky and LU of one large matrix on GPUs without a vendor library. The device's matrix product
-//! does nearly all the work. The diagonal blocks of Cholesky have a kernel
-//! (`backend/gpu/chol_block.wgsl` and `backend/native/chol_block.c`); the panels of LU, with a search
-//! for a pivot in every column, are for the host, which only gets those columns.
+//! Cholesky and LU of one large matrix on GPUs without a vendor library, by the shaders of
+//! `backend/gpu/factor.rs`. Everything here gives `None` where they do not run, and also if a pivot
+//! is 0 or not finite: the host then names the matrix, or spreads the NaN as it does.
 
 use super::*;
+use crate::backend::gpu::{
+    Gpu,
+    factor::{BLOCK, MOST_ROWS, MOST_TILED, Right, right_at, row_length, rows_of},
+};
 
-/// The order of a diagonal block, which fits a workgroup array of 16 KiB.
-const BLOCK: usize = 64;
+/// Smaller matrices are as fast on the host.
+const LEAST: usize = 128;
 
-/// Whether one matrix of order `least` or more is for this file. Not on a GPU that shares the memory
-/// of the CPU: there the host is up to four times as fast, at every order up to 4096.
-fn takes(x: &Tensor, least: usize) -> bool {
+/// The GPU of one square matrix that is for these shaders, and its order.
+fn takes(x: &Tensor, most: usize) -> Option<(&Gpu, usize)> {
     let (count, m, n) = x.matrices("blocked");
-    let id = x.device().id();
-    let kind = id.split(':').next().unwrap_or("");
-    count == 1
-        && m == n
-        && n >= least
-        && x.dtype() == DType::F32
-        && matches!(kind, "gpu" | "hip" | "opencl")
-        && !x.device().0.shares_memory()
+    let fits = count == 1 && m == n && (LEAST..=most).contains(&n) && x.dtype() == DType::F32;
+    let gpu = fits.then(|| x.device().wgpu()).flatten()?;
+    gpu.factors().then_some((gpu, n))
 }
 
-fn run(name: &'static str, inputs: &[&Tensor], params: &[u32], len: usize) -> Option<Tensor> {
-    if inputs[0].device().id().starts_with("gpu") {
-        let shader = custom::Shader {
-            name,
-            output: "f32",
-            inputs: &["f32"],
-            source: &|| include_str!("../backend/gpu/chol_block.wgsl").into(),
-        };
-        return Tensor::dispatch(&shader, inputs, params, [1, 1, 1], &[len], DType::F32);
-    }
-    let kernel = custom::Kernel {
-        name: name.into(),
-        c: Some(include_str!("../backend/native/chol_block.c").into()),
-        ..Default::default()
-    };
-    Tensor::launch(&kernel, inputs, params, &[len], DType::F32)
-}
-
-fn square(x: &Tensor, at: usize, rows: usize, cols: usize) -> Tensor {
-    x.narrow(0, at, rows).narrow(1, at, cols)
-}
-
-/// `l` of one symmetric positive definite matrix, reading only its lower triangle. `None` if a
-/// pivot is not positive: the host then names the matrix.
-pub(super) fn cholesky(x: &Tensor) -> Option<Tensor> {
+/// The matrix in `rows` rows of `length`, with an identity below and to the right of it if it is
+/// for a Cholesky, or its right sides from column `from` on.
+fn lay_out(x: &Tensor, b: Option<&Tensor>, [rows, length, from, cols]: [usize; 4]) -> Option<Tensor> {
     let n = x.shape()[x.rank() - 1];
-    // At 1024 the host takes as long.
-    if !takes(x, 2048) {
+    let shader = custom::Shader {
+        name: "factor_matrix",
+        output: "vec4<f32>",
+        inputs: &["f32", "f32"],
+        source: &|| {
+            "@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let i = (g.x + g.y * p[6]) * 256u + lane; let stride = p[2] / 4u;
+    if (i >= p[1] * stride) { return; }
+    let n = p[0]; let r = i / stride; let c = i % stride * 4u; var v = vec4<f32>();
+    for (var q = 0u; q < 4u; q++) {
+        let k = c + q;
+        if (k < n && r < n) { v[q] = a[r * n + k]; }
+        else if (k >= p[3] && k < p[3] + p[4]) {
+            if (p[5] == 1u) { v[q] = b[r * p[4] + k - p[3]]; } else { v[q] = select(0.0, 1.0, k - p[3] == r); }
+        }
+    }
+    o[i] = v;
+}"
+            .into()
+        },
+    };
+    let groups = (rows * length).div_ceil(4 * 256);
+    let across = groups.min(1 << 15);
+    let params = [n, rows, length, from, cols, b.is_some() as usize, across].map(|v| v as u32);
+    let groups = [across as u32, groups.div_ceil(across) as u32, 1];
+    let inputs = [&x.detach(), &b.unwrap_or(x).detach()];
+    Tensor::dispatch(&shader, &inputs, &params, groups, &[rows, length], DType::F32)
+}
+
+/// `l` of one symmetric positive definite matrix, reading only its lower triangle.
+pub(super) fn cholesky(x: &Tensor) -> Option<Tensor> {
+    let (gpu, n) = takes(x, MOST_TILED)?;
+    let dev = x.device();
+    // The shader reads four columns at a time.
+    let whole = n.next_multiple_of(4);
+    let padded = if n == whole {
+        None
+    } else {
+        Some(lay_out(x, None, [whole, whole, 0, whole])?)
+    };
+    let l = gpu.cholesky(&dev.settled(padded.as_ref().unwrap_or(x).buffer()), whole);
+    let l = Tensor::leaf(dev, l, vec![whole, whole], false);
+    let good = |d: &f32| *d > 0.0 && d.is_finite();
+    if !l.diagonal().to_vec().iter().all(good) {
         return None;
     }
-    let dev = x.device();
-    let mut a = x.detach().reshape(&[n, n]);
-    let mut columns = Vec::new();
-    let mut k = 0;
-    while k < n {
-        let (b, r) = (BLOCK.min(n - k), n - k);
-        let top = if r == b {
-            a.clone()
-        } else {
-            square(&a, 0, b, b)
-        };
-        let out = run("chol_block", &[&top], &[b as u32], 2 * b * b)?;
-        let l11 = out.narrow(0, 0, b * b).reshape(&[b, b]);
-        let mut column = l11.clone();
-        if r > b {
-            let inverse = out.narrow(0, b * b, b * b).reshape(&[b, b]);
-            let l21 = a.narrow(0, b, r - b).narrow(1, 0, b).matmul(&t(&inverse));
-            // The upper triangle is updated too, but only the lower one is read later.
-            a = &square(&a, b, r - b, r - b) - &l21.matmul(&t(&l21));
-            column = Tensor::cat(&[&l11, &l21], 0);
-        }
-        if k > 0 {
-            column = Tensor::cat(&[&Tensor::zeros(&[k, b], dev), &column], 0);
-        }
-        columns.push(column);
-        k += b;
-    }
-    let l = Tensor::cat(&columns.iter().collect::<Vec<_>>(), 1).reshape(x.shape());
-    let good = l
-        .diagonal()
-        .to_vec()
-        .iter()
-        .all(|&d| d > 0.0 && d.is_finite());
-    good.then_some(l)
+    let l = if n == whole { l } else { l.narrow(0, 0, n).narrow(1, 0, n) };
+    Some(l.reshape(x.shape()))
 }
 
-/// One panel of [`Lu`]: `b` columns from `k` on. All but `packed` are on the device.
-struct Step {
-    k: usize,
-    b: usize,
-    /// `l` and `u` of the panel, `[n - k, b]` by rows, on the host.
-    packed: Vec<f32>,
-    /// Which of the rows from `k` on goes to each place.
-    order: Vec<u32>,
-    /// The part of `l` below the diagonal block, and the part of `u` to its right.
-    below: Option<(Tensor, Tensor)>,
-    /// The inverses of both triangles of the block.
-    inverses: [Tensor; 2],
-}
-/// `p a = l u` for one matrix, in pieces.
+/// `p a = l u` of one matrix, on its device.
 pub(super) struct Lu {
     n: usize,
-    steps: Vec<Step>,
+    /// `l` and `u` in one, and the solutions to the right of them.
+    packed: Tensor,
+    rows: Vec<usize>,
+    pivots: Vec<f32>,
+    right: Right,
 }
 
-/// `None` where the host alone is as fast, or if a pivot is 0 or not finite.
-pub(super) fn lu(x: &Tensor, invert: bool) -> Option<Lu> {
-    // An inverse has more products to win with.
-    if !takes(x, if invert { 1024 } else { 2048 }) {
+/// The factors, and what solves `a x = b` for the right sides `b`, or for an identity.
+pub(super) fn lu(x: &Tensor, b: Option<&Tensor>, invert: bool) -> Option<Lu> {
+    let (gpu, n) = takes(x, MOST_ROWS)?;
+    let right = match b {
+        _ if invert => Right::Identity,
+        Some(b) if b.dtype() == DType::F32 && !b.is_empty() => Right::Columns(b.len() / n),
+        Some(_) => return None,
+        None => Right::None,
+    };
+    let cols = match right {
+        Right::None => 0,
+        Right::Columns(cols) => cols,
+        Right::Identity => n,
+    };
+    let packed = lay_out(x, b, [n, row_length(n, right), right_at(n), cols])?;
+    let dev = x.device();
+    let buf = dev.settled(packed.buffer());
+    let chosen = Tensor::typed_leaf(dev, gpu.lu(&buf, n, right), vec![n], DType::I32, false);
+    let diagonal = packed.narrow(1, 0, n).diagonal();
+    let read = Tensor::read_all(&[&diagonal, &chosen]);
+    let pivots = read[0].to_vec();
+    if !pivots.iter().all(|&p| p != 0.0 && p.is_finite()) {
         return None;
     }
-    let (_, _, n) = x.matrices("lu");
-    let dev = x.device();
-    let mut rest = x.detach().reshape(&[n, n]);
-    let mut steps = Vec::new();
-    for k in (0..n).step_by(BLOCK) {
-        let (r, b) = (n - k, BLOCK.min(n - k));
-        let mut packed = rest.narrow(1, 0, b).to_vec();
-        let mut pivots = vec![0; b];
-        dense::lu(Mat::new(&mut packed, r, b), &mut pivots);
-        let good = |i: usize| packed[i * b + i] != 0.0 && packed[i * b + i].is_finite();
-        if !(0..b).all(good) {
-            return None;
-        }
-        let order: Vec<u32> = dense::permutation(&pivots, r)
-            .iter()
-            .map(|&i| i as u32)
-            .collect();
-        let inverse = |upper: bool| {
-            let mut out: Vec<f32> = (0..b * b).map(|i| (i / b == i % b) as u32 as f32).collect();
-            let how = Triangle {
-                upper,
-                unit: !upper,
-                ..Default::default()
-            };
-            let block = Mat::read_only(&packed[..b * b], b, b);
-            dense::solve_triangle(block, Mat::new(&mut out, b, b), how);
-            Tensor::from_vec(out, &[b, b], dev)
-        };
-        let inverses = [inverse(false), inverse(true)];
-        let below = (r > b).then(|| {
-            let l = Tensor::from_vec(packed[b * b..].to_vec(), &[r - b, b], dev);
-            let right = rest.narrow(1, b, r - b).index_select(0, &order);
-            let u = inverses[0].matmul(&right.narrow(0, 0, b));
-            rest = &right.narrow(0, b, r - b) - &l.matmul(&u);
-            (l, u)
-        });
-        steps.push(Step {
-            k,
-            b,
-            packed,
-            order,
-            below,
-            inverses,
-        });
-    }
-    Some(Lu { n, steps })
+    let chosen: Vec<u32> = read[1].to_vec_i32().iter().map(|&r| r as u32).collect();
+    let rows = rows_of(&chosen);
+    Some(Lu { n, packed, rows, pivots, right })
 }
 
 impl Lu {
     /// The rows of `p a`.
-    pub fn rows(&self) -> Vec<usize> {
-        let mut rows: Vec<usize> = (0..self.n).collect();
-        for s in &self.steps {
-            let old = rows[s.k..].to_vec();
-            for (to, &from) in rows[s.k..].iter_mut().zip(&s.order) {
-                *to = old[from as usize];
-            }
-        }
-        rows
+    pub fn rows(&self) -> &[usize] {
+        &self.rows
     }
     /// The diagonal of `u`.
-    pub fn pivots(&self) -> impl Iterator<Item = f64> + '_ {
-        let of = |s: &'_ Step| {
-            let b = s.b;
-            (0..b)
-                .map(|i| s.packed[i * b + i] as f64)
-                .collect::<Vec<_>>()
-        };
-        self.steps.iter().flat_map(of)
+    pub fn pivots(&self) -> &[f32] {
+        &self.pivots
     }
-    /// `x` with `a x = b`.
-    pub fn solve(&self, b: &Tensor) -> Tensor {
-        let (n, cols) = (self.n, b.len() / self.n);
-        let rows: Vec<u32> = self.rows().iter().map(|&r| r as u32).collect();
-        let mut rest = b.detach().reshape(&[n, cols]).index_select(0, &rows);
-        // The rows of `l` below a block move with the later panels.
-        let mut parts = Vec::new();
-        for (i, s) in self.steps.iter().enumerate() {
-            let y = s.inverses[0].matmul(&rest.narrow(0, 0, s.b));
-            if let Some((l, _)) = &s.below {
-                let mut order: Vec<u32> = (0..(n - s.k - s.b) as u32).collect();
-                for later in &self.steps[i + 1..] {
-                    let from = later.k - s.k - s.b;
-                    let old = order[from..].to_vec();
-                    for (to, &at) in order[from..].iter_mut().zip(&later.order) {
-                        *to = old[at as usize];
-                    }
-                }
-                let l = l.index_select(0, &order);
-                rest = &rest.narrow(0, s.b, n - s.k - s.b) - &l.matmul(&y);
+    /// `l` and `u` in one matrix.
+    pub fn factors(&self) -> Tensor {
+        self.packed.narrow(1, 0, self.n)
+    }
+    /// `x` with `a x = b`, or the inverse.
+    pub fn solution(&self) -> Tensor {
+        let first = self.n.next_multiple_of(BLOCK);
+        match self.right {
+            Right::None => panic!("a factorization without right sides"),
+            Right::Columns(cols) => self.packed.narrow(1, first, cols),
+            Right::Identity => {
+                let mut place = vec![0; self.n];
+                self.rows.iter().enumerate().for_each(|(i, &r)| place[r] = i as u32);
+                self.packed.narrow(1, first, self.n).index_select(1, &place)
             }
-            parts.push(y);
         }
-        let mut x: Option<Tensor> = None;
-        for (s, y) in self.steps.iter().zip(parts).rev() {
-            let y = match (&s.below, &x) {
-                (Some((_, u)), Some(x)) => &y - &u.matmul(x),
-                _ => y,
-            };
-            let part = s.inverses[1].matmul(&y);
-            x = Some(match x {
-                Some(x) => Tensor::cat(&[&part, &x], 0),
-                None => part,
-            });
-        }
-        x.expect("a matrix with rows").reshape(b.shape())
     }
 }

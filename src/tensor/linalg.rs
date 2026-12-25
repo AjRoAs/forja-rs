@@ -9,8 +9,35 @@ use crate::rayon::prelude::*;
 use crate::{Error, Result};
 use std::borrow::Cow;
 
+#[cfg(feature = "gpu")]
 #[path = "blocked.rs"]
 mod blocked;
+/// Without wgpu there is nobody to ask.
+#[cfg(not(feature = "gpu"))]
+mod blocked {
+    use super::*;
+    pub enum Lu {}
+    pub fn cholesky(_: &Tensor) -> Option<Tensor> {
+        None
+    }
+    pub fn lu(_: &Tensor, _: Option<&Tensor>, _: bool) -> Option<Lu> {
+        None
+    }
+    impl Lu {
+        pub fn rows(&self) -> &[usize] {
+            match *self {}
+        }
+        pub fn pivots(&self) -> &[f32] {
+            match *self {}
+        }
+        pub fn factors(&self) -> Tensor {
+            match *self {}
+        }
+        pub fn solution(&self) -> Tensor {
+            match *self {}
+        }
+    }
+}
 #[path = "dense.rs"]
 mod dense;
 #[path = "small.rs"]
@@ -174,7 +201,7 @@ fn vendor_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
         let dev = x.device();
         let native = dev.native()?;
         // cuSOLVER's getrf can move a NaN into `l` and leave `u` finite, so a NaN matrix would
-        // get a finite determinant: such matrices go to the blocked path, which keeps it.
+        // get a finite determinant: such matrices go to the host, which keeps it.
         if !batched && dev.id().starts_with("cuda") && !x.sum().item().is_finite() {
             return None;
         }
@@ -207,6 +234,9 @@ fn packed_lu(x: &Tensor) -> (Tensor, Rows) {
     }
     if let Some((lu, rows, _)) = vendor_lu(x, None) {
         return (lu, rows);
+    }
+    if let Some(f) = blocked::lu(x, None, false) {
+        return (f.factors().reshape(x.shape()), f.rows().to_vec().into());
     }
     by_type!(x, factor_lu(x))
 }
@@ -979,8 +1009,12 @@ impl Tensor {
             (lu, rows, x)
         } else if let Some((lu, rows, Some(x))) = vendor_lu(&a, Some(&b)) {
             (lu, rows, x)
-        } else if let (false, Some(f)) = (tracked || b.is_empty(), blocked::lu(&a, false)) {
-            return Ok(f.solve(&b).to_dtype(dtype));
+        } else if let Some(f) = blocked::lu(&a, Some(&b), false) {
+            let x = f.solution().reshape(b.shape());
+            if !tracked {
+                return Ok(x.to_dtype(dtype));
+            }
+            (f.factors().reshape(a.shape()), f.rows().to_vec().into(), x)
         } else if !tracked && !b.is_empty() {
             let x = by_type!(a, solve_only(&a, &b)).map_err(error)?;
             return Ok(x.to_device(self.device()).to_dtype(dtype));
@@ -1021,8 +1055,8 @@ impl Tensor {
             identities(&x).and_then(|eye| vendor_lu(&x, Some(&eye)))
         {
             y
-        } else if let Some(f) = blocked::lu(&x, true) {
-            f.solve(&eye().to_device(x.device()))
+        } else if let Some(f) = blocked::lu(&x, None, true) {
+            f.solution().reshape(x.shape())
         } else {
             let (lu, rows) = by_type!(x, factor_lu(&x));
             if let Some(i) = singular(&lu) {
@@ -1056,9 +1090,10 @@ impl Tensor {
             return d.to_dtype(self.float_result());
         }
         if !x.0.requires_grad
-            && let Some(f) = blocked::lu(&x, false)
+            && let Some(f) = blocked::lu(&x, None, false)
         {
-            let d = multiplied::<f32>(f.pivots(), parity(&f.rows()));
+            let pivots = f.pivots().iter().map(|&p| p.into());
+            let d = multiplied::<f32>(pivots, parity(f.rows()));
             let d = Tensor::from_vec(vec![d], x.batch(), self.device());
             return d.to_dtype(self.float_result());
         }

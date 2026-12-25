@@ -30,6 +30,7 @@ mod winograd;
 mod few;
 mod packed;
 mod order;
+pub(crate) mod factor;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
@@ -202,6 +203,8 @@ impl Drop for GpuBuf {
 struct Dispatch {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
+    /// Where its parameters begin, if the buffer has those of several.
+    offset: Option<u32>,
     size: [u32; 3],
     /// For whom to time it, and its name.
     mark: Option<(Mark, String)>,
@@ -237,6 +240,9 @@ pub struct Gpu {
     /// See [`order::takes_turns`] and [`order::fits`].
     turns: bool,
     orders: bool,
+    /// See [`factor::fits`].
+    factors: bool,
+    factor_layout: std::sync::OnceLock<wgpu::BindGroupLayout>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     max_bytes: u64,
@@ -605,9 +611,11 @@ impl Gpu {
         Ok(Gpu::from_wgpu(&info, device, queue, Options::default()))
     }
 
-    /// What forja uses of a device if it has it: timestamps, for [`crate::profile`], and compiled
-    /// kernels that can be saved.
-    pub const FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::PIPELINE_CACHE);
+    /// What forja uses of a device if it has it: timestamps, for [`crate::profile`], compiled
+    /// kernels that can be saved, and what the factorization of a large matrix needs.
+    pub const FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY
+        .union(wgpu::Features::PIPELINE_CACHE)
+        .union(factor::FEATURES);
 
     /// Computes on a device that the program has opened with [`forja::wgpu`](crate::wgpu), to share
     /// buffers with its own shaders: see [`Tensor::wgpu_buffer`](crate::Tensor::wgpu_buffer). Pass
@@ -650,6 +658,8 @@ impl Gpu {
             software: info.device_type == wgpu::DeviceType::Cpu,
             turns: order::takes_turns(info),
             orders: order::fits(&limits),
+            factors: factor::fits(info, &device),
+            factor_layout: Default::default(),
             tick: has(wgpu::Features::TIMESTAMP_QUERY).then(|| queue.get_timestamp_period()),
             compiled,
             batch: options.batch.max(1),
@@ -773,11 +783,15 @@ impl Gpu {
 
     /// A buffer with these bytes, which are a whole number of words.
     fn host_buffer(&self, bytes: &[u8]) -> Result<wgpu::Buffer> {
+        self.host_buffer_for(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, bytes)
+    }
+
+    fn host_buffer_for(&self, usage: wgpu::BufferUsages, bytes: &[u8]) -> Result<wgpu::Buffer> {
         let bytes = if bytes.is_empty() { &[0; 4] } else { bytes };
         let buf = self.create(&wgpu::BufferDescriptor {
             label: None,
             size: bytes.len() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage,
             mapped_at_creation: true,
         })?;
         let mut to = buf.get_mapped_range_mut(..).map_err(|e| Error::Device(e.to_string()))?;
@@ -792,13 +806,21 @@ impl Gpu {
             label: Some(key),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
         });
+        let factor = key.starts_with(factor::FACTOR);
+        let layout = factor.then(|| {
+            self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(key),
+                bind_group_layouts: &[Some(self.factor_layout())],
+                immediate_size: 0,
+            })
+        });
         self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(key),
-            layout: None,
+            layout: layout.as_ref(),
             module: &module,
             entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory: !key.starts_with(order::ORDER),
+                zero_initialize_workgroup_memory: !factor && !key.starts_with(order::ORDER),
                 ..Default::default()
             },
             cache: self.compiled.as_ref().map(|c| &c.0),
@@ -830,15 +852,7 @@ impl Gpu {
         size: [u32; 3],
     ) {
         let mut st = lock(&self.state);
-        let pipeline = match st.pipelines.get(key) {
-            Some(p) => p.clone(),
-            None => {
-                let p = self.pipeline(key, source());
-                st.fresh += 1;
-                st.pipelines.insert(key.to_string(), p.clone());
-                p
-            }
-        };
+        let pipeline = self.pipeline_for(&mut st, key, source);
         let pbuf = match st.params.get(&params) {
             Some(b) => b.clone(),
             None => {
@@ -867,17 +881,41 @@ impl Gpu {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
+        self.queue_up(&mut st, key, pipeline, group, None, size);
+    }
+
+    /// The pipeline of a key, compiled if this is its first use.
+    fn pipeline_for(&self, st: &mut State, key: &str, source: impl FnOnce() -> String) -> wgpu::ComputePipeline {
+        if let Some(p) = st.pipelines.get(key) {
+            return p.clone();
+        }
+        let p = self.pipeline(key, source());
+        st.fresh += 1;
+        st.pipelines.insert(key.to_string(), p.clone());
+        p
+    }
+
+    fn queue_up(
+        &self,
+        st: &mut State,
+        key: &str,
+        pipeline: wgpu::ComputePipeline,
+        group: wgpu::BindGroup,
+        offset: Option<u32>,
+        size: [u32; 3],
+    ) {
         let mark = self.tick.and_then(|_| mark(address(self)));
         st.queued.push(Dispatch {
             pipeline,
             group,
+            offset,
             size,
             mark: mark.map(|m| (m, fusion::label(key))),
         });
         if st.queued.len() >= self.batch {
-            Gpu::flush(self, &mut st, None);
+            Gpu::flush(self, st, None);
             if st.timed.len() * self.batch >= PENDING {
-                self.settle(&mut st).unwrap_or_else(|e| fail(e));
+                self.settle(st).unwrap_or_else(|e| fail(e));
             }
         }
     }
@@ -1093,7 +1131,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let mut enc = self.device.create_command_encoder(&Default::default());
         let launch = |pass: &mut wgpu::ComputePass, d: &Dispatch| {
             pass.set_pipeline(&d.pipeline);
-            pass.set_bind_group(0, &d.group, &[]);
+            pass.set_bind_group(0, &d.group, d.offset.as_slice());
             pass.dispatch_workgroups(d.size[0], d.size[1], d.size[2]);
         };
         if st.queued.iter().any(|d| d.mark.is_some()) {
@@ -1745,6 +1783,9 @@ fn offset(index: u32, base: u32, rank: u32, first: u32) -> u32 {
 impl Backend for Gpu {
     fn name(&self) -> String {
         self.name.clone()
+    }
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
     }
 
     fn shares_memory(&self) -> bool {

@@ -757,7 +757,7 @@ fn empty_and_other_types() {
 #[test]
 fn cholesky_by_blocks() {
     let cpu = Device::cpu();
-    for n in [1024, 1061, 2049] {
+    for n in [191, 1024, 1061, 2050] {
         let a = random(&[n, 64], 300 + n as u64, DType::F32);
         // Not a multiple of the identity plus little: columns of every block depend on all before.
         let spd = &a.matmul(&t(&a)) + &(&Tensor::eye(n, &cpu) * 8.0);
@@ -787,7 +787,7 @@ fn cholesky_by_blocks() {
 #[test]
 fn lu_with_products_on_the_device() {
     let cpu = Device::cpu();
-    for n in [1061, 2049] {
+    for n in [1061, 2050, 4099] {
         // Near the identity, so that the determinant is in range, and then with its rows moved.
         let near =
             &Tensor::eye(n, &cpu) + &(random(&[n, n], 61, DType::F32) * (0.3 / (n as f32).sqrt()));
@@ -807,6 +807,10 @@ fn lu_with_products_on_the_device() {
             );
             let left = &x.matmul(&x.solve(&b).unwrap()) - &b;
             small(&what("solve"), &left, 2e-5);
+            // The largest one is there for its tall panels, and an inverse takes too much memory.
+            if n > 4096 {
+                continue;
+            }
             let left = &x.matmul(&x.inverse().unwrap()) - &Tensor::eye(n, &dev);
             small(&what("inverse"), &left, 2e-5);
             for value in [0.0, f32::NAN] {

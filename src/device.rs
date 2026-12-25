@@ -460,6 +460,11 @@ impl Device {
         self.0.fuser().map_or_else(|| buf.clone(), |f| f.force(buf))
     }
 
+    #[cfg(feature = "gpu")]
+    pub(crate) fn wgpu(&self) -> Option<&crate::backend::gpu::Gpu> {
+        self.0.as_any()?.downcast_ref()
+    }
+
     #[cfg(feature = "native")]
     pub(crate) fn native(&self) -> Option<&crate::backend::native::Native> {
         self.0.as_any()?.downcast_ref()
