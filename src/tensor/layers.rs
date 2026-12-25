@@ -21,10 +21,11 @@ impl Tensor {
             assert!(!x.shape()[2..].contains(&0), "adaptive_avg_pool of an empty axis");
             if output.iter().all(|&o| o == 1) {
                 let (n, c) = (x.shape()[0], x.shape()[1]);
-                // Two axes one after the other, as in `resampled`.
+                // The last axis at the end, on what little is left: a work item for each of its lines
+                // would read far from the others, which integrated GPUs pay with several times the time.
                 let last = x.shape()[x.rank() - 1];
-                let rows = x.reshape(&[n, c, numel(&x.shape()[2..x.rank() - 1]), last]).mean_axis(-1);
-                let whole = rows.reshape(&[n, c, rows.shape()[2]]).mean_axis(-1);
+                let line = x.reshape(&[n, c, numel(&x.shape()[2..x.rank() - 1]), last]).mean_axis(2);
+                let whole = line.mean_axis(-1);
                 return whole.reshape(&[&[n, c][..], output].concat());
             }
             if let Some(y) = x.averaged(output) {

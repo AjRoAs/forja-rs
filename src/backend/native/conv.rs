@@ -539,8 +539,9 @@ impl Native {
     pub(super) fn resampled(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Buf {
         if self.0.driver.slow_memory() && Taps::are_wide(axes) {
             let [down, across] = axes;
-            let lines = self.resampled(a, planes, [&Taps::same(down.input), across], 1.0);
-            return self.resampled(&lines, planes, [down, &Taps::same(across.first.len())], factor);
+            // Down first: neighbouring work items then read neighbouring values, and little is left.
+            let lines = self.resampled(a, planes, [down, &Taps::same(across.input)], 1.0);
+            return self.resampled(&lines, planes, [&Taps::same(down.first.len()), across], factor);
         }
         let [oh, ow] = axes.map(|t| t.first.len());
         let first: Vec<u32> = axes.iter().flat_map(|t| t.first.iter().copied()).collect();
