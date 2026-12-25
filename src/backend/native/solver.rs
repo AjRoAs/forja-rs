@@ -193,6 +193,34 @@ impl Native {
         good.then(|| self.gather(&all, &part(0)))
     }
 
+    /// `p`, and `l` and `u` in one matrix, for many small ones, without a pivot leaving the device.
+    /// `None` if one is 0 or not finite.
+    pub(crate) fn lu_batched(&self, input: &Buf, count: usize, order: usize) -> Option<(Buf, Buf)> {
+        let lu = self.turn(input, count, order, order);
+        let (pointers, pivots) = self.factor_many(&lu, count, order)?;
+        // Column `c` of `p` has its 1 in the row that the swaps brought to `c`.
+        let kernel = Kernel {
+            name: "solver_rows".into(),
+            c: Some("KERNEL solver_rows(GLOBAL float* o, GLOBAL const int* pivots, Params p) { ITEM; const idx n = PARAM(0), g = i / (n * n), r = i / n % n; idx at = i % n; for (idx k = n; k-- > 0;) { const idx q = (idx)pivots[g * n + k] - 1; at = at == k ? q : at == q ? k : at; } o[i] = at == r ? 1.0f : 0.0f; }".into()),
+            ..Default::default()
+        };
+        let p = self.custom(&kernel, &[&pivots], &[order as u32], count * order * order)?;
+        let both = self.turn(&lu, count, order, order);
+        let diagonal = View {
+            offset: 0,
+            sizes: vec![count, order],
+            strides: vec![order * order, order + 1],
+        };
+        // This waits for the queue, so the addresses are free afterwards.
+        let values = self.download(&self.gather(&lu, &diagonal), count * order);
+        drop(pointers);
+        let good = |&v: &u32| {
+            let v = f32::from_bits(v);
+            v != 0.0 && v.is_finite()
+        };
+        values.iter().all(good).then_some((p, both))
+    }
+
     /// `x` with `a x = b` for many small matrices, without giving the factors. `None` if a pivot is
     /// 0 or not finite.
     pub(crate) fn solve_batched(

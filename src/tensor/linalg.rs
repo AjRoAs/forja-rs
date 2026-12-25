@@ -112,6 +112,28 @@ fn vendor_many(x: &Tensor, b: Option<&Tensor>) -> Option<Tensor> {
     }
 }
 
+/// `p`, and `l` and `u` in one matrix, of many small ones through cuBLAS.
+fn vendor_many_lu(x: &Tensor) -> Option<(Tensor, Tensor)> {
+    #[cfg(feature = "native")]
+    {
+        let (count, m, n) = x.matrices("lu");
+        if count < 2 || m != n || !(8..128).contains(&n) || x.dtype() != DType::F32 {
+            return None;
+        }
+        let dev = x.device();
+        let (p, both) = dev
+            .native()?
+            .lu_batched(&dev.settled(x.buffer()), count, n)?;
+        let whole = |b| Tensor::leaf(dev, b, x.shape().to_vec(), false);
+        Some((whole(p), whole(both)))
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        let _ = x;
+        None
+    }
+}
+
 /// `u`, `s` and `v^T` of many small matrices through cuSOLVER, as [`factor_svd`].
 fn vendor_svd(x: &Tensor) -> Option<Tensor> {
     #[cfg(feature = "native")]
@@ -713,6 +735,13 @@ impl Tensor {
         let x = self.to_float();
         let (_, m, n) = x.matrices("lu");
         let k = m.min(n);
+        if !x.0.requires_grad
+            && let Some((p, both)) = vendor_many_lu(&x)
+        {
+            let ty = self.float_result();
+            let (l, u) = (triangle(&both, true), triangle(&both, false));
+            return (p.to_dtype(ty), l.to_dtype(ty), u.to_dtype(ty));
+        }
         let (both, rows) = packed_lu(&x);
 
         // Where the 1 of every row of `p` is: `rows` holds m entries for each matrix.
