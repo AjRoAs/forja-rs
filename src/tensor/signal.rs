@@ -308,7 +308,10 @@ impl Tensor {
                     .is_some()
             };
             no_grad(|| {
-                if n > SHORT && !fft::is_smooth(n) && kernels() {
+                let rough = n > SHORT && !fft::is_smooth(n);
+                if let Some(y) = rough.then(|| self.chirp_at_once(inverse, scale)).flatten() {
+                    y
+                } else if rough && kernels() {
                     self.chirp(inverse, scale)
                 } else if n > MATRIX {
                     let x = self.detach().to_device(&Device::cpu());
@@ -389,6 +392,24 @@ impl Tensor {
         ))
     }
 
+    /// [`Tensor::chirp`] in one operation of the device, if it has it.
+    fn chirp_at_once(&self, inverse: bool, scale: f64) -> Option<Tensor> {
+        let &[count, n, 2] = self.shape() else {
+            unreachable!()
+        };
+        if count == 0 {
+            return None;
+        }
+        let wide = self.dtype() == DType::F64;
+        let h = (2 * n - 1).next_power_of_two();
+        let tables = || {
+            let t = chirp_tables(n, h, inverse);
+            [&t.0[..], &t.1].concat()
+        };
+        let buf = fft::chirp(&*self.device().0, &self.0.buf, wide, [n, h, count], inverse, scale, &tables)?;
+        Some(Tensor::typed_leaf(self.device(), buf, vec![count, n, 2], self.dtype(), false))
+    }
+
     /// [`Tensor::complex_dft`] of any length, by Bluestein's algorithm. `j k` is
     /// `(j^2 + k^2 - (k - j)^2) / 2`, so the transform is a convolution with
     /// `exp(pi i j^2 / n)`, between two products with its conjugate.
@@ -396,18 +417,6 @@ impl Tensor {
         let &[_, n, 2] = self.shape() else {
             unreachable!()
         };
-        let count = self.shape()[0];
-        let wide = self.dtype() == DType::F64;
-        if count > 0 {
-            let h = (2 * n - 1).next_power_of_two();
-            let tables = || {
-                let t = chirp_tables(n, h, inverse);
-                [&t.0[..], &t.1].concat()
-            };
-            if let Some(buf) = fft::chirp(&*self.device().0, &self.0.buf, wide, [n, h, count], inverse, scale, &tables) {
-                return Tensor::typed_leaf(self.device(), buf, vec![count, n, 2], self.dtype(), false);
-            }
-        }
         let m = smooth_from(2 * n - 1);
         let tables = chirp_tables(n, m, inverse);
         let chirp = self.constants(&tables.0, &[1, n, 2]);

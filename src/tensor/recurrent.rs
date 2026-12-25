@@ -2,7 +2,7 @@
 //! twenty launches per step and direction, and its gradient as many more.
 
 use super::*;
-use crate::backend::{Cell, Recurrence};
+use crate::backend::{Cell, Recurrence, View};
 
 /// Units up to which a GPU runs the whole sequence of an LSTM in one launch faster than step by step.
 const SMALL: usize = 80;
@@ -65,7 +65,8 @@ fn z_slopes(w: &Tensor, y: &Tensor, g: &Tensor, r: Recurrence) -> [Tensor; 5] {
     let whole = |buf: &Buf, count: usize| Tensor::leaf(y.device(), buf.clone(), vec![count, hidden], false);
     let all = whole(&buf, r.grad_words() / hidden);
     let steps = rows * time;
-    let dz = all.narrow(0, 0, steps * gates).reshape(&[rows, time, gates * hidden]);
+    // The start of a buffer needs no copy.
+    let dz = whole(&buf, steps * gates).reshape(&[rows, time, gates * hidden]);
     let state = |i: usize| all.narrow(0, steps * gates + i * rows, rows);
     // What reached the products of the states: for the last gate of a GRU it went through the reset gate.
     let through = if cell == Cell::Gru {
@@ -76,21 +77,22 @@ fn z_slopes(w: &Tensor, y: &Tensor, g: &Tensor, r: Recurrence) -> [Tensor; 5] {
     };
     let through = through.reshape(&[dirs, batch * time, gates * hidden]);
     // The state that each step started from.
-    let kept = whole(&y.0.buf, rows * (time + 4));
-    let first = kept.narrow(0, rows * (time + 2), rows).reshape(&[dirs, batch, 1, hidden]);
-    let outputs = kept.narrow(0, 0, steps).reshape(&[dirs, batch, time, hidden]);
-    let before: Vec<Tensor> = (0..dirs)
-        .map(|d| {
-            let (first, outputs) = (first.narrow(0, d, 1), outputs.narrow(0, d, 1));
-            if reverse != (d == 1) {
-                Tensor::cat(&[&outputs.narrow(2, 1, time - 1), &first], 2)
-            } else {
-                Tensor::cat(&[&first, &outputs.narrow(2, 0, time - 1)], 2)
-            }
-        })
-        .collect();
-    let before = Tensor::cat(&before.iter().collect::<Vec<_>>(), 0).reshape(&[dirs, batch * time, hidden]);
-    let dw = through.transpose(1, 2).matmul(&before);
+    let taken = |from: usize, len: usize| {
+        let view = View { offset: from * hidden, sizes: vec![batch, len, hidden], strides: vec![time * hidden, hidden, 1] };
+        Tensor::leaf(y.device(), device.gather(&y.0.buf, &view), vec![1, batch, len, hidden], false)
+    };
+    let firsts = whole(&y.0.buf, rows * (time + 4)).narrow(0, rows * (time + 2), rows).reshape(&[dirs, batch, 1, hidden]);
+    let mut before = Vec::new();
+    for d in 0..dirs {
+        let (first, start) = (if dirs == 1 { firsts.clone() } else { firsts.narrow(0, d, 1) }, d * batch * time);
+        before.push(match (time > 1, reverse != (d == 1)) {
+            (false, _) => first,
+            (true, true) => Tensor::cat(&[&taken(start + 1, time - 1), &first], 2),
+            (true, false) => Tensor::cat(&[&first, &taken(start, time - 1)], 2),
+        });
+    }
+    let before = if dirs == 1 { before.remove(0) } else { Tensor::cat(&before.iter().collect::<Vec<_>>(), 0) };
+    let dw = through.matmul_transposed(&before.reshape(&[dirs, batch * time, hidden]), true, false);
     let dbias = through.sum_axis(1);
     let input = if cell == Cell::Gru { dz.reshape(&[dirs, batch * time, gates * hidden]).sum_axis(1) } else { dbias.clone() };
     let dbias = Tensor::cat(&[&dbias, &input], 1);

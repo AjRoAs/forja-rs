@@ -30,6 +30,14 @@ KERNEL class_loss_grad(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx*
                        GLOBAL const float* d, Params p) {
     ITEM;
     idx classes = PARAM(0), inner = PARAM(1), flags = PARAM(3);
+    if (inner == 1 && AS_FLOAT(PARAM(2)) == 0.0f && !(flags & LOGITS)) {
+        // Zeros but for a value in each row: as fast as the memory takes them.
+        idx row = i / classes, t = b[row];
+        float y = 0.0f;
+        if (i == row * classes + t && t < classes && !(IGNORED(t))) y = -(flags & WEIGHTED ? c[t] : 1.0f) * d[row];
+        o[i] = y;
+        return;
+    }
     idx rest = i / inner, j = rest % classes, k = rest / classes * inner + i % inner, t = b[k];
     float s = AS_FLOAT(PARAM(2)), even = s / (float)classes;
     if (IGNORED(t)) { o[i] = 0.0f; return; }
