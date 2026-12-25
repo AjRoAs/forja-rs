@@ -6,8 +6,8 @@ elem add scalar	0.3482
 elem maximum	0.5158
 elem pow tensor	0.5091
 elem greater	0.3447
-elem where	0.5547
-elem masked_fill	0.4185
+elem where	0.5523
+elem masked_fill	0.4134
 elem clamp	0.7026
 elem exp	0.3472
 elem log	0.3483
@@ -40,11 +40,11 @@ act threshold	4.2652
 act glu	0.7811
 act softmin	0.6958
 act swiglu	0.5139
-index gather	0.3621
+index gather	0.3590
 index scatter_add	1.4475
 index scatter amax	1.6639
-index embedding	0.4144
-index nonzero	0.7130
+index embedding	0.3990
+index nonzero	0.6928
 attention 8x16 heads, 1024	7.0107
 attention causal 8x16 heads, 1024	6.4499
 conv2d 3x3 2x320x64x64	0.6030
@@ -127,17 +127,17 @@ bf16 from f32	0.5394
 bf16 matmul 1024	0.2372
 bf16 matmul 2048	1.5672
 bf16 conv2d 3x3 2x320x64x64	0.6892
-index select middle axis	0.2005
-index select last axis	0.2154
-index copy middle axis	0.3610
-index add middle axis	0.4534
+index select middle axis	0.1815
+index select last axis	0.2016
+index copy middle axis	0.3535
+index add middle axis	0.4448
 index scatter replace	1.2716
 index mask_select	0.3918
 index mask_scatter	0.5742
 index gather_nd	15.7322
-index one_hot	0.2496
+index one_hot	0.2437
 index slice step 2	0.1712
-index slice_assign	0.3743
+index slice_assign	0.3719
 conv2d groups 32 3x3 16x256x56x56	2.2627
 conv2d 5x5 8x64x128x128	2.4605
 conv2d small 3x3 1x1x28x28	0.0193
@@ -192,7 +192,7 @@ move transpose	0.8791
 move concat	0.6841
 move pad	0.5225
 move roll	0.3529
-move flip	0.3567
+move flip	0.3549
 move triu	0.2749
 move repeat	0.6868
 sort sort last axis	1.0761
@@ -292,10 +292,10 @@ sort unique 4M	1.2214
 norm softmax middle axis	0.8215
 norm normalize L2	0.9150
 reduce covariance	4.7487
-move narrow	0.5528
-move expand	0.5350
-move stack	0.7026
-move concat last axis	0.7032
+move narrow	0.5519
+move expand	0.5335
+move stack	0.6850
+move concat last axis	0.6888
 move split	0.4382
 move tril	0.2742
 move diagonal	0.0158
@@ -307,7 +307,7 @@ make zeros	0.5085
 make full	0.5087
 make arange 16.8M	0.1646
 make eye 4096	0.1655
-make tril_mask 4096	0.0496
+make tril_mask 4096	0.0478
 make meshgrid 4096	0.9050
 make from host memory	40.3985
 random dropout	28.7983
@@ -448,4 +448,4 @@ scan cumsum 16.8M	0.5161
 index gather random	0.6626
 index scatter_add random	1.4570
 index scatter amax random	1.7803
-index scatter replace random	1.2779
+index scatter replace random	1.2749

@@ -5,9 +5,9 @@ elem add broadcast row	2.5051
 elem add scalar	2.3125
 elem maximum	3.0406
 elem pow tensor	3.2516
-elem greater	2.3080
-elem where	3.6585
-elem masked_fill	2.7789
+elem greater	2.2647
+elem where	3.4417
+elem masked_fill	2.5323
 elem clamp	4.8720
 elem exp	2.3274
 elem log	2.3053
@@ -242,11 +242,11 @@ move pad reflect	2.2156
 move pad edge	2.2274
 move pad circular	2.1840
 make zeros	3.1563
-make full	3.2201
-make arange 16.8M	1.0742
-make eye 4096	1.0935
-make tril_mask 4096	0.3059
-make meshgrid 4096	5.2675
+make full	3.1295
+make arange 16.8M	1.0655
+make eye 4096	1.0885
+make tril_mask 4096	0.2830
+make meshgrid 4096	5.2216
 make from host memory	5.8172
 move pixel_unshuffle	13.4884
 move unfold 3x3	10.1526
@@ -448,4 +448,4 @@ scan cumsum 16.8M	3.6774
 index gather random	19.9186
 index scatter_add random	9.7883
 index scatter amax random	10.5146
-index scatter replace random	7.9288
+index scatter replace random	7.8583
