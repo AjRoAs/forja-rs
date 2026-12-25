@@ -488,6 +488,30 @@ fn small_batches_with_awkward_pivots() {
             let nan = Tensor::from_vec(v, &[count, n, n], &dev);
             let d = nan.det().to_vec();
             assert!(d[4].is_nan() && !d[5].is_nan(), "{d:?}");
+            // Without a pivot there are factors all the same, and only a NaN spoils them.
+            let what = format!("order {n} on {}", dev.id());
+            let (p, l, u) = bad.lu();
+            let left = largest(&(&p.matmul(&l.matmul(&u)) - &bad));
+            assert!(left <= 4e-6 * largest(&bad), "{what}: {left:e}");
+            let (_, _, u) = nan.lu();
+            let sums = u.sum_axis(-1).sum_axis(-2).to_vec();
+            assert!(sums[4].is_nan() && !sums[5].is_nan(), "{what}: {sums:?}");
+            // An infinite pivot, determinants out of range at both ends, and one that is not normal.
+            let mut v = vec![0.0f32; count * n * n];
+            for (i, v) in v.chunks_exact_mut(n * n).enumerate() {
+                (0..n).for_each(|r| v[r * (n + 1)] = [1.0, 1e9, 1e-9, 0.5, 1.0, 1.0][i]);
+            }
+            v[n + 1] = -f32::INFINITY;
+            v[3 * n * n] = 1.5 * 2f32.powi(n as i32 - 131);
+            v[4 * n * n] = f32::INFINITY;
+            v[4 * n * n + n + 1] = 0.0;
+            v[5 * n * n + 1] = 1.0;
+            let d = Tensor::from_vec(v, &[count, n, n], &dev).det().to_vec();
+            assert!(d[0] == f32::NEG_INFINITY && d[1] == f32::INFINITY && d[2] == 0.0, "{what}: {d:?}");
+            // A shader may take numbers that are not normal for 0.
+            let tiny = 1.5 * 2f32.powi(-130);
+            assert!(d[3] == tiny || dev.id().starts_with("gpu") && d[3] == 0.0, "{what}: {d:?}");
+            assert!(d[4].is_nan() && d[5] == 1.0, "{what}: {d:?}");
         }
     }
 }

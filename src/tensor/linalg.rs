@@ -142,12 +142,12 @@ fn vendor_many(x: &Tensor, b: Option<&Tensor>) -> Option<Tensor> {
     }
 }
 
-/// `p`, and `l` and `u` in one matrix, of many small ones through cuBLAS.
+/// `p`, and `l` and `u` in one matrix, of many through cuBLAS, for the same orders.
 fn vendor_many_lu(x: &Tensor) -> Option<(Tensor, Tensor)> {
     #[cfg(feature = "native")]
     {
         let (count, m, n) = x.matrices("lu");
-        if count < 2 || m != n || !(8..128).contains(&n) || x.dtype() != DType::F32 {
+        if count < 2 || m != n || !(65..128).contains(&n) || x.dtype() != DType::F32 {
             return None;
         }
         let dev = x.device();
@@ -714,10 +714,16 @@ impl Tensor {
         let x = self.to_float();
         let (_, m, n) = x.matrices("lu");
         let k = m.min(n);
+        let ty = self.float_result();
+        if !x.0.requires_grad
+            && let Some(parts) = small::split_lu(&x)
+        {
+            let [p, l, u] = parts.map(|part| part.to_dtype(ty));
+            return (p, l, u);
+        }
         if !x.0.requires_grad
             && let Some((p, both)) = vendor_many_lu(&x)
         {
-            let ty = self.float_result();
             let (l, u) = (triangle(&both, true), triangle(&both, false));
             return (p.to_dtype(ty), l.to_dtype(ty), u.to_dtype(ty));
         }
@@ -785,7 +791,6 @@ impl Tensor {
         });
         let l = triangle(&packed.narrow(-1, 0, k), true);
         let u = triangle(&packed.narrow(-2, 0, k), false);
-        let ty = self.float_result();
         (p.to_dtype(ty), l.to_dtype(ty), u.to_dtype(ty))
     }
 
@@ -1042,9 +1047,8 @@ impl Tensor {
             return d.to_dtype(self.float_result());
         }
         if !x.0.requires_grad
-            && let Some((d, _)) = small::det(&x)
+            && let Some(d) = small::det(&x)
         {
-            let d = Tensor::from_vec(d, x.batch(), self.device());
             return d.to_dtype(self.float_result());
         }
         if !x.0.requires_grad
