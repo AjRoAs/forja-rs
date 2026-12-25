@@ -170,6 +170,28 @@ pub(crate) fn sample() -> &'static Kernel {
     })
 }
 
+/// [`sample`] times a weight of each point, `[n, points]`.
+pub(crate) fn weighed() -> &'static Kernel {
+    static K: OnceLock<Kernel> = OnceLock::new();
+    K.get_or_init(|| {
+        let mut kernel = sample().clone();
+        kernel.name = "window_weighed".into();
+        kernel.cpu = Some(Arc::new(|xs: &[&[u32]], p: &[u32], out: &mut [u32]| {
+            sample_on_host(&xs[..3], p, out);
+            let (c, n) = (p[2] as usize, p[3] as usize);
+            out.par_chunks_mut(n).enumerate().for_each(|(plane, out)| {
+                for (o, &w) in out.iter_mut().zip(&xs[3][plane / c * n..]) {
+                    *o = (f32::from_bits(*o) * f32::from_bits(w)).to_bits();
+                }
+            });
+        }));
+        let wgsl = kernel.wgsl.as_mut().expect("sample has it");
+        wgsl.inputs.push("f32".into());
+        wgsl.body = wgsl.body.replace("o[i] = sum;", "o[i] = sum * d[q];");
+        kernel
+    })
+}
+
 /// The average of the samples of every bin of some boxes; the inputs are listed in `native/window.c`.
 pub(crate) fn boxes() -> &'static Kernel {
     static K: OnceLock<Kernel> = OnceLock::new();
@@ -563,6 +585,7 @@ pub(crate) fn named(name: &str) -> Option<&'static Kernel> {
         "window_max" => Some(max()),
         "window_unpool" => Some(unpool()),
         "window_sample" => Some(sample()),
+        "window_weighed" => Some(weighed()),
         "window_boxes" => Some(boxes()),
         "window_grid" => Some(grid()),
         "window_cubic" => Some(cubic()),
@@ -577,6 +600,12 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
     let p = |k: usize| params[k] as usize;
     let product = |v: &[usize]| v.iter().try_fold(1usize, |n, &v| n.checked_mul(v));
     let filled = !params.contains(&0) && params.iter().all(|&v| v < 1 << 30);
+    let (name, inputs) = match (name, inputs) {
+        // One more input, as long as the coordinates.
+        ("window_weighed", &[a, b, c, d]) => ("window_sample", &[a, b, c.min(d)][..]),
+        ("window_weighed", _) => return None,
+        other => other,
+    };
     let a = match (name, inputs, params.len()) {
         ("window_arg" | "window_max", &[a], 12) => a,
         ("window_unpool", &[at, v], 2) => {

@@ -525,7 +525,7 @@ fn convolutions_of_every_shape_agree_with_the_cpu() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(31);
     let o = ConvOptions::default;
-    let cases: [(&[usize], &[usize], ConvOptions); 11] = [
+    let cases: [(&[usize], &[usize], ConvOptions); 24] = [
         (&[2, 50, 33, 47], &[52, 50, 3, 3], o().padding(&[1, 1])),
         (&[2, 50, 33, 47], &[49, 50, 2, 3], o().padding(&[0, 2])),
         (&[2, 50, 41, 46], &[52, 50, 3, 3], o().padding(&[2, 2]).dilation(&[2, 2])),
@@ -538,6 +538,24 @@ fn convolutions_of_every_shape_agree_with_the_cpu() {
         (&[2, 3, 90, 91], &[17, 3, 7, 7], o().padding(&[3, 3]).stride(&[2, 2])),
         // More padding than the kernel reaches.
         (&[2, 50, 30, 31], &[50, 50, 3, 3], o().padding(&[4, 5])),
+        // Four and five taps, also of one phase of a stride.
+        (&[2, 50, 45, 47], &[52, 50, 5, 5], o().padding(&[2, 2])),
+        (&[2, 50, 38, 41], &[49, 50, 4, 5], o().padding(&[1, 3])),
+        (&[2, 50, 61, 58], &[51, 50, 7, 7], o().padding(&[3, 3]).stride(&[2, 2])),
+        (&[2, 50, 601], &[53, 50, 5], o().padding(&[2])),
+        // Images that are matrices as they are.
+        (&[4, 20, 64, 66], &[24, 20, 1, 1], o()),
+        // Strides over 2, whose phases go together: all with the same taps, or not, and with gaps.
+        (&[2, 40, 900], &[24, 40, 16], o().padding(&[4]).stride(&[8])),
+        (&[2, 12, 60, 61], &[20, 12, 4, 5], o().padding(&[1, 1]).stride(&[4, 3])),
+        (&[2, 12, 60, 61], &[20, 12, 3, 3], o().stride(&[5, 4])),
+        // Few channels in each group, with more outputs than a work group takes, and pieces of the image.
+        (&[3, 64, 37, 50], &[64, 8, 3, 3], o().padding(&[1, 1]).groups(8)),
+        (&[2, 12, 37, 50], &[90, 4, 5, 3], o().padding(&[3, 1]).groups(3)),
+        (&[2, 12, 37, 50], &[18, 2, 3, 3], o().padding(&[1, 2]).stride(&[2, 1]).dilation(&[1, 3]).groups(6)),
+        // One kernel per channel, longer than the gradient of the kernel takes at once.
+        (&[2, 40, 301], &[40, 1, 31], o().padding(&[15]).groups(40)),
+        (&[2, 40, 31, 33], &[40, 1, 9, 11], o().padding(&[4, 5]).groups(40)),
     ];
     for (xs, ws, o) in cases {
         let (x, w) = (Tensor::randn(xs, &mut rng, &cpu), Tensor::randn(ws, &mut rng, &cpu));

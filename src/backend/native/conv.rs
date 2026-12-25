@@ -25,6 +25,9 @@ const DEPTH_ROWS: usize = 8;
 const LINES: usize = 4;
 /// Rows from which `product_narrow` keeps a GPU busy.
 const NARROW_ROWS: usize = 1 << 14;
+/// Values of the image and vectors of four taps that `conv_grouped` has room for.
+const GROUPED_IMAGE: usize = 6144;
+const GROUPED_TAPS: usize = 1024;
 /// Groups that a convolution should have on a discrete GPU: about three for each place there is.
 const BUSY_GROUPS: usize = 192;
 
@@ -84,7 +87,7 @@ impl Axis {
 }
 
 /// A convolution without groups by the method of Winograd: 6 products along an axis give 4 outputs
-/// of 3 taps, or 5 of 2. With stride 2 the even and the odd pixels are channels of their own, each
+/// of 3 taps, 5 of 2, 3 of 4 or 2 of 5. With stride 2 the even and the odd pixels are channels of their own, each
 /// with its half of the kernel. Kernels of one row are transformed along the other axis alone. A
 /// third axis stays as it is: its taps are more channels of the products.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -113,7 +116,7 @@ impl Winograd {
         let axis = |d: usize| {
             let (kernel, stride, dilation) = (c.kernel[d], c.stride[d], c.dilation[d]);
             let taps = kernel.div_ceil(stride);
-            let fits = stride <= 2 && (stride == 1 || dilation == 1) && taps <= 3;
+            let fits = stride <= 2 && (stride == 1 || dilation == 1) && taps <= 5;
             // A lone tap on the phase of one stays a kernel of two.
             let taps = if d == 1 && kernel == 1 && stride == 1 { 1 } else { taps.max(2) };
             fits.then_some(Axis {
@@ -220,8 +223,24 @@ impl Plan {
         if let Some(w) = Winograd::new(c).filter(|w| wanted && w.pays(slow_memory)) {
             return Some(Plan::Winograd(w));
         }
-        Planar::from_fold(c.fold(), c.out, c.groups).filter(Planar::has_classes).map(Plan::Product)
+        let few = |p: &Planar| p.has_classes() || Native::in_phases(p);
+        Planar::from_fold(c.fold(), c.out, c.groups).filter(few).map(Plan::Product)
     }
+}
+
+/// Convolutions of [`Plan::Channels`] that `depth_forward` computes, which unlike the gradient of the
+/// kernel takes any number of rows. A row alone is a column to it.
+fn by_rows(c: &Convolution, pass: Pass) -> Option<Convolution> {
+    let mut c = *c;
+    if c.size[1] == 1 && c.kernel[1] == 1 && c.padding[1] == (0, 0) {
+        for v in [&mut c.size, &mut c.kernel, &mut c.stride, &mut c.dilation] {
+            v.swap(1, 2);
+        }
+        c.padding.swap(1, 2);
+    }
+    let plain = c.size[0] == 1 && c.padding[0] == (0, 0) && c.stride == [1; 3] && c.dilation == [1; 3];
+    let most = if pass == Pass::WeightGrad { DEPTH_ROWS } else { usize::MAX };
+    (plain && (2..=most).contains(&c.kernel[1])).then_some(c)
 }
 
 /// A buffer with rows of a multiple of 4 values.
@@ -255,6 +274,7 @@ impl Native {
 
     pub(super) fn convolution_pass(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
         match Plan::new(c, self.0.driver.slow_memory())? {
+            Plan::Channels if let Some(c) = by_rows(c, pass) => Some(self.depth_pass(a, b, &c, pass)),
             Plan::Depthwise => Some(self.depth_pass(a, b, c, pass)),
             Plan::Channels => Some(match pass {
                 Pass::Forward => self.depthwise_pass(&self.grown(a, c), b, c.fold(), pass),
@@ -266,12 +286,83 @@ impl Native {
                 Pass::InputGrad => self.winograd(a, b, &w, true),
                 Pass::WeightGrad => self.winograd_weights(a, b, &w),
             }),
+            Plan::Product(_) if let Some(y) = self.flat_pass(a, b, c, pass) => Some(y),
+            Plan::Product(_) if let Some(y) = self.grouped_pass(a, b, c, pass) => Some(y),
             Plan::Product(p) => match pass {
                 Pass::Forward => self.conv_forward(&self.grown(a, c), b, p),
                 Pass::InputGrad => Some(self.cropped(&self.conv_input_grad(a, b, p)?, c)),
                 Pass::WeightGrad => self.conv_weight_grad(a, &self.grown(b, c), p),
             },
         }
+    }
+
+    /// Kernels of one element: the images are then the matrices of a product as they are.
+    fn flat_pass(&self, x: &Buf, weight: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
+        let len: usize = c.size.iter().product();
+        let plain = c.kernel == [1; 3] && c.stride == [1; 3] && c.padding == [(0, 0); 3] && c.groups == 1;
+        let back = pass == Pass::InputGrad;
+        let (from, to) = if back { (c.out, c.c) } else { (c.c, c.out) };
+        if !plain || pass == Pass::WeightGrad || !len.is_multiple_of(4) || !to.is_multiple_of(4) {
+            return None;
+        }
+        // With fewer the inner axis is better cut.
+        let busy = c.n * self.tiles(8, len) * self.tiles(8, to) >= MIN_GROUPS;
+        if !busy {
+            return None;
+        }
+        // Rows of what the products go to.
+        let kernel = match back {
+            true => weight.clone(),
+            false => self.gather(weight, &View { offset: 0, sizes: vec![from, to], strides: vec![1, from] }),
+        };
+        let out = self.alloc(c.n * to * len);
+        let d = Dense {
+            size: [len, from, to],
+            batch: [c.n, 1],
+            split: from,
+            a: [from * len, 0, 0, len],
+            b: [0, to],
+            c: [to * len, 0, len],
+        };
+        self.dense_product(&out, [raw(x), raw(&kernel)], d);
+        Some(Arc::new(out))
+    }
+
+    /// Few channels, or few in each of several groups, over one or two axes.
+    fn grouped_pass(&self, x: &Buf, weight: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
+        let back = pass == Pass::InputGrad;
+        let image = c.size[0] == 1 && c.kernel[0] == 1 && c.padding[0] == (0, 0);
+        if !image || pass == Pass::WeightGrad || back && c.stride != [1; 3] {
+            return None;
+        }
+        let side = self.0.driver.group().isqrt();
+        let two = |v: [usize; 3]| [v[1], v[2]];
+        let (mut size, mut windows) = (two(c.size), two(c.windows()?));
+        let (kernel, stride, dilation) = (two(c.kernel), two(c.stride), two(c.dilation));
+        let (mut cg, mut og) = (c.c / c.groups, c.out / c.groups);
+        let mut before = [c.padding[1].0, c.padding[2].0];
+        if back {
+            // The convolution with the kernel turned around, whose padding undoes the first one.
+            (size, windows, cg, og) = (windows, size, og, cg);
+            before = [0, 1].map(|d| (dilation[d] * (kernel[d] - 1)).wrapping_sub(before[d]));
+        }
+        let piece = [0, 1].map(|d| (side - 1) * stride[d] + dilation[d] * (kernel[d] - 1) + 1);
+        let taps = cg * kernel[0] * kernel[1];
+        let many = if c.groups == 1 { cg > 4 } else { cg.min(og) > 32 };
+        if many || cg * piece[0] * piece[1] > GROUPED_IMAGE || taps > GROUPED_TAPS {
+            return None;
+        }
+        let blocks = (GROUPED_TAPS / taps).min(og.div_ceil(4));
+        let parts = og.div_ceil(4 * blocks);
+        let [gy, gx] = windows.map(|l| l.div_ceil(side));
+        let head = [0, gx, gy, c.groups, cg, og].into_iter();
+        let axes = [size, kernel, stride, dilation, [0, 0], windows].into_iter().flatten();
+        let mut p = params(head.chain(axes).chain([back as usize, blocks, piece[0], piece[1], parts]));
+        p[14..16].copy_from_slice(&before.map(|v| v as u32));
+        let out = self.alloc(c.n * c.groups * og * windows[0] * windows[1]);
+        let mems = [out.mem, raw(x), raw(weight)];
+        self.launch(self.conv_kernel("conv_grouped"), &mems, p, c.n * c.groups * parts * gx * gy);
+        Some(Arc::new(out))
     }
 
     /// Planes of the image and where it lies in them once padded. The first axis goes with the
@@ -651,7 +742,8 @@ mod tests {
             (Convolution { stride: [2, 1, 1], kernel: [2, 3, 3], size: [9, 64, 64], ..plain(1, 128, 64, 128) }, [false, false]),
             (Convolution { dilation: [1, 2, 1], ..plain(1, 128, 512, 128) }, [true, true]),
             (Convolution { kernel: [1, 1, 3], ..plain(1, 128, 512, 128) }, [true, true]),
-            (Convolution { kernel: [1, 5, 5], ..plain(1, 128, 512, 128) }, [false, false]),
+            (Convolution { kernel: [1, 5, 5], ..plain(1, 128, 512, 128) }, [true, true]),
+            (Convolution { kernel: [1, 6, 6], ..plain(1, 128, 512, 128) }, [false, false]),
             (Convolution { groups: 2, ..plain(1, 128, 512, 128) }, [false, false]),
         ] {
             assert_eq!([false, true].map(|slow| pays(c, slow)), want, "{c:?}");

@@ -363,7 +363,7 @@ fn layers(b: &Bench, d: &Device) {
                 antialias,
                 ..Resize::new(m, Coordinates::HalfPixel)
             };
-            x.resize(2, size, None, &o).resize(3, size, None, &o)
+            x.resize_axes(&[(2, size, None), (3, size, None)], &o)
         };
         b.run("resize bilinear half", || {
             to(112, Interpolation::Linear, false)

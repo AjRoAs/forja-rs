@@ -158,8 +158,9 @@ fn gather_taps(x: &Tensor, axes: &[Taps], size: &[usize]) -> Tensor {
 
 /// [`gather_taps`] for two axes read bilinearly at rows `ys` and columns `xs`, in one pass where the
 /// backend can and nothing tracks gradients.
-fn bilinear(x: &Tensor, [ys, xs]: [&Tensor; 2], [h, w]: [usize; 2]) -> Option<Tensor> {
-    let all = [x, ys, xs];
+/// Times `weights`, one for each point, if there are.
+fn bilinear(x: &Tensor, [ys, xs]: [&Tensor; 2], [h, w]: [usize; 2], weights: Option<&Tensor>) -> Option<Tensor> {
+    let all: Vec<&Tensor> = [x, ys, xs].into_iter().chain(weights).collect();
     let (n, c) = (x.shape()[0], x.shape()[1]);
     if x.is_empty() || ys.is_empty() || all.iter().any(|t| t.dtype() != DType::F32 || t.0.requires_grad) {
         return None;
@@ -168,7 +169,9 @@ fn bilinear(x: &Tensor, [ys, xs]: [&Tensor; 2], [h, w]: [usize; 2]) -> Option<Te
     let params = [h as u32, w as u32, c as u32, p as u32];
     u32::try_from(x.len().max(n * c * p)).ok()?;
     let device = &x.device().0;
-    let buf = device.custom(crate::backend::window::sample(), &all.map(|t| &t.0.buf), &params, n * c * p)?;
+    let kernel = if weights.is_some() { crate::backend::window::weighed() } else { crate::backend::window::sample() };
+    let bufs: Vec<&Buf> = all.iter().map(|t| &t.0.buf).collect();
+    let buf = device.custom(kernel, &bufs, &params, n * c * p)?;
     Some(Tensor::leaf(x.device(), buf, vec![n, c, p], false))
 }
 
@@ -268,7 +271,7 @@ impl Tensor {
         let plain = !self.0.requires_grad && !grid.0.requires_grad && !self.is_empty();
         if let (true, GridMode::Linear, &[h, w]) = (plain, mode, &size[..]) {
             let x = self.to_dtype(lane).reshape(&[n, c, l]);
-            if let Some(y) = bilinear(&x, [&inside(0, place(0)), &inside(1, place(1))], [h, w]) {
+            if let Some(y) = bilinear(&x, [&inside(0, place(0)), &inside(1, place(1))], [h, w], None) {
                 return finish(y);
             }
         }
@@ -413,14 +416,15 @@ impl Tensor {
         let xs = (&part(1) + &base_x).reshape(&[points]);
         let cg = c / og;
         let x = self.to_dtype(lane).reshape(&[n * og, cg, h * w]);
-        let cols = bilinear(&x, [&ys, &xs], [h, w]).unwrap_or_else(|| {
+        let mask = mask.map(|m| m.to_dtype(lane));
+        let cols = bilinear(&x, [&ys, &xs], [h, w], mask.as_ref()).unwrap_or_else(|| {
             let axes = [(&ys, h), (&xs, w)].map(|(pos, size)| taps(pos, size, GridMode::Linear, Tensor::clone));
-            gather_taps(&x, &axes, &[h, w])
+            let cols = gather_taps(&x, &axes, &[h, w]).reshape(&[n, og, cg, k, oh * ow]);
+            match &mask {
+                Some(m) => &cols * &m.reshape(&[n, og, 1, k, oh * ow]),
+                None => cols,
+            }
         });
-        let mut cols = cols.reshape(&[n, og, cg, k, oh * ow]);
-        if let Some(m) = mask {
-            cols = &cols * &m.to_dtype(lane).reshape(&[n, og, 1, k, oh * ow]);
-        }
         let cols = cols.reshape(&[n, groups, c / groups * k, oh * ow]);
         let wg = weight
             .to_dtype(lane)

@@ -106,7 +106,7 @@ impl Native {
         let ([h, w], [lh, lw]) = (c.size, c.windows());
         let (plane, kk) = (h * w, k[0] * k[1]);
         let [cg, og] = [c.c, c.out].map(|v| v / c.groups);
-        if !c.has_classes() || c.n * c.c * plane * c.out == 0 {
+        if !c.has_classes() && !Self::in_phases(&c) || c.n * c.c * plane * c.out == 0 {
             return None;
         }
         let len = c.out * cg * kk;
@@ -121,8 +121,11 @@ impl Native {
             // Some pixels are in no window.
             self.launch(CLEAR, &[raw(&out)], params([len]), len.div_ceil(self.0.driver.group()));
         }
-        for (ry, rx) in (0..s[0]).flat_map(|y| (0..s[1]).map(move |x| (y, x))) {
-            let (Some(y), Some(x)) = (c.class(0, ry), c.class(1, rx)) else { continue };
+        // Without groups the classes across that read the same outputs are matrices of one product.
+        let across = c.runs(1, c.groups > 1);
+        for (ry, _, y) in c.runs(0, true) {
+          for &(rx, count, x) in &across {
+            let batch = if c.groups > 1 { [og * area, og * cg * kk, cg * plane] } else { [0, u32::MAX as usize, 1] };
             let ([ph, th], [pw, tw]) = ([y.pixels, y.taps], [x.pixels, x.taps]);
             let a = Grid {
                 offset: y.output * full[1] + x.output,
@@ -140,11 +143,17 @@ impl Native {
                 rows: vec![(c.n, c.c * plane), (ph, s[0] * w), (pw, s[1])],
                 cols: vec![(cg, plane)],
             };
-            let inputs = [(raw(&g), Operand::new(&a, og * area)?), (raw(&weight), Operand::new(&b, og * cg * kk)?)];
-            let size = [c.groups, c.n * ph * pw, og * th * tw, cg];
-            self.conv_product(inputs, Operand::new(&o, cg * plane)?, size, Some(&out), len);
+            let inputs = [(raw(&g), Operand::new(&a, batch[0])?), (raw(&weight), Operand::new(&b, batch[1])?)];
+            let size = [c.groups * count, c.n * ph * pw, og * th * tw, cg];
+            self.conv_product(inputs, Operand::new(&o, batch[2])?, size, Some(&out), len);
+          }
         }
         Some(out)
+    }
+
+    /// Whether the gradient of the image has few launches with any stride.
+    pub(super) fn in_phases(c: &Planar) -> bool {
+        c.groups == 1 && c.dilation == [1; 2]
     }
 
     /// The kernel as the product of the output gradient with the windows, read in place.

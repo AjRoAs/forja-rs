@@ -103,6 +103,14 @@ KERNEL window_sample(GLOBAL float *o, GLOBAL const float *a, GLOBAL const float 
     o[i] = window_between(a + i / n * h * w, h, w, b[q], d[q]);
 }
 
+// The same times a weight for each point.
+KERNEL window_weighed(GLOBAL float *o, GLOBAL const float *a, GLOBAL const float *b, GLOBAL const float *d,
+                      GLOBAL const float *m, Params p) {
+    ITEM;
+    idx h = PARAM(0), w = PARAM(1), c = PARAM(2), n = PARAM(3), q = i / n / c * n + i % n;
+    o[i] = window_between(a + i / n * h * w, h, w, b[q], d[q]) * m[q];
+}
+
 // Where a coordinate from -1 to 1 falls among `size` elements: on the centres of the edge ones at the
 // ends with `align`, otherwise on their outer edges.
 FN float window_place(float g, float size, idx align) {
