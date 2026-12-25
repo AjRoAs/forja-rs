@@ -424,7 +424,8 @@ KERNEL depth_weight(GLOBAL float* o, GLOBAL const float* g, GLOBAL const float* 
 // ==== conv_grouped
 // A convolution of few channels, or in groups of few, whose products would leave a tile mostly empty. A
 // work group computes SIDE x SIDE places of outputs of one of them, from a piece of the image and the
-// taps in shared memory: these are four outputs at a time.
+// taps in shared memory: these are four outputs at a time. An item has four places next to each other of
+// four outputs, since loading the taps for each place took most of the time.
 // v: 1 tiles across, 2 down, 3 groups, 4 channels of one, 5 its outputs, 6 h, 7 w, 8 kh, 9 kw, 10 stride
 // down, 11 across, 12 dilation down, 13 across, 14 top, 15 left, 16 lh, 17 lw, 18 whether the taps are
 // turned around, 19 outputs over 4 of a work group, 20 rows of the piece, 21 columns, 22 work groups for
@@ -457,31 +458,51 @@ KERNEL conv_grouped(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* 
         xs[e] = y < h && x < wd ? a[(e / cols / rows * h + y) * wd + x] : 0.0f;
     }
     SYNC;
-    idx ly = y0 + t / SIDE, lx = x0 + t % SIDE;
+    idx quad = t % (SIDE / 4) * 4, row = t / (SIDE / 4) % SIDE;
+    idx ly = y0 + row, lx = x0 + quad;
     if (ly >= lh || lx >= lw) return;
     o += (z * og * lh + ly) * lw + lx;
-    LOCAL const float* own = xs + t / SIDE * p.v[10] * cols + t % SIDE * p.v[11];
-    idx down = p.v[12] * cols, e = 0;
-    for (idx b = 0; b < p.v[19]; b++) {
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    idx step = p.v[11], far = p.v[13], down = p.v[12] * cols, slide = step == 1 && far == 1;
+    LOCAL const float* own = xs + row * p.v[10] * cols + quad * step;
+    for (idx b = t / (SIDE * SIDE / 4); b < p.v[19]; b += 4) {
+        // By place and by output.
+        float s[4][4];
+        UNROLL for (int e = 0; e < 16; e++) s[e / 4][e % 4] = 0.0f;
+        LOCAL const float4* taken = ws + b * cg * taps;
         for (idx c = 0; c < cg; c++) {
             LOCAL const float* line = own + c * rows * cols;
-            for (idx u = 0; u < kh; u++, line += down)
-                for (idx v = 0; v < kw; v++, e++) {
-                    float x = line[v * p.v[13]];
-                    float4 k = ws[e];
-                    s0 = FMA(x, k.x, s0);
-                    s1 = FMA(x, k.y, s1);
-                    s2 = FMA(x, k.z, s2);
-                    s3 = FMA(x, k.w, s3);
+            for (idx u = 0; u < kh; u++, line += down) {
+                float x0 = 0.0f, x1 = line[0], x2 = line[step], x3 = line[2 * step];
+                for (idx v = 0; v < kw; v++) {
+                    LOCAL const float* at = line + v * far;
+                    if (slide) {
+                        // The places of this tap are those of the one before and another one.
+                        x0 = x1; x1 = x2; x2 = x3; x3 = at[3];
+                    } else {
+                        x0 = at[0]; x1 = at[step]; x2 = at[2 * step]; x3 = at[3 * step];
+                    }
+                    float4 k = *taken++;
+                    s[0][0] = FMA(x0, k.x, s[0][0]); s[0][1] = FMA(x0, k.y, s[0][1]);
+                    s[0][2] = FMA(x0, k.z, s[0][2]); s[0][3] = FMA(x0, k.w, s[0][3]);
+                    s[1][0] = FMA(x1, k.x, s[1][0]); s[1][1] = FMA(x1, k.y, s[1][1]);
+                    s[1][2] = FMA(x1, k.z, s[1][2]); s[1][3] = FMA(x1, k.w, s[1][3]);
+                    s[2][0] = FMA(x2, k.x, s[2][0]); s[2][1] = FMA(x2, k.y, s[2][1]);
+                    s[2][2] = FMA(x2, k.z, s[2][2]); s[2][3] = FMA(x2, k.w, s[2][3]);
+                    s[3][0] = FMA(x3, k.x, s[3][0]); s[3][1] = FMA(x3, k.y, s[3][1]);
+                    s[3][2] = FMA(x3, k.z, s[3][2]); s[3][3] = FMA(x3, k.w, s[3][3]);
                 }
+            }
         }
-        idx first = start + b * 4;
-        GLOBAL float* to = o + first * lh * lw;
-        if (first < og) to[0] = s0;
-        if (first + 1 < og) to[lh * lw] = s1;
-        if (first + 2 < og) to[2 * lh * lw] = s2;
-        if (first + 3 < og) to[3 * lh * lw] = s3;
+        UNROLL for (int j = 0; j < 4; j++) {
+            idx first = start + b * 4 + j;
+            if (first < og) {
+                GLOBAL float* to = o + first * lh * lw;
+                to[0] = s[0][j];
+                if (lx + 1 < lw) to[1] = s[1][j];
+                if (lx + 2 < lw) to[2] = s[2][j];
+                if (lx + 3 < lw) to[3] = s[3][j];
+            }
+        }
     }
 }
 
