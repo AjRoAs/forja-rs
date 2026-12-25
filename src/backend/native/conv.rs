@@ -537,6 +537,11 @@ impl Native {
     }
 
     pub(super) fn resampled(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Buf {
+        if self.0.driver.slow_memory() && Taps::are_wide(axes) {
+            let [down, across] = axes;
+            let lines = self.resampled(a, planes, [&Taps::same(down.input), across], 1.0);
+            return self.resampled(&lines, planes, [down, &Taps::same(across.first.len())], factor);
+        }
         let [oh, ow] = axes.map(|t| t.first.len());
         let first: Vec<u32> = axes.iter().flat_map(|t| t.first.iter().copied()).collect();
         let most = axes.map(|t| t.taps).into_iter().max().unwrap_or(1);

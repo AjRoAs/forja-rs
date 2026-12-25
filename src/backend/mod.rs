@@ -419,6 +419,22 @@ pub struct Taps {
     pub weights: Vec<f32>,
 }
 
+impl Taps {
+    /// Every position by itself.
+    pub(crate) fn same(n: usize) -> Taps {
+        Taps { input: n, first: (0..n as u32).collect(), taps: 1, weights: vec![1.0; n] }
+    }
+
+    /// Whether every output adds up so many values on both axes that GPUs with slow memory want a
+    /// pass for each: the work items of a single one read far apart. For 7x7 averages of 224x224,
+    /// 6.4 ms instead of 23.5 on a Radeon 880M with HIP; on an RTX 5060 Ti with CUDA, 1.3 instead
+    /// of 0.7.
+    #[cfg(any(feature = "gpu", feature = "native"))]
+    pub(crate) fn are_wide([down, across]: [&Taps; 2]) -> bool {
+        down.taps > 1 && across.taps > 1 && down.taps * across.taps >= 64
+    }
+}
+
 /// The scale and shift that [`Backend::normalize_scaled`] applies: element `e` of the whole tensor
 /// takes those of channel `e / inner % channels`.
 #[derive(Clone, Copy)]

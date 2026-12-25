@@ -8,11 +8,6 @@ use crate::backend::Taps;
 const PASSED: usize = 1 << 16;
 
 impl Taps {
-    /// Every position by itself.
-    fn same(n: usize) -> Taps {
-        Taps { input: n, first: (0..n as u32).collect(), taps: 1, weights: vec![1.0; n] }
-    }
-
     /// From the `(position, weight)` of each output. Repeated positions add up, and the run of an
     /// output covers all of its own.
     pub(super) fn new(input: usize, lists: &[Vec<(usize, f64)>]) -> Taps {

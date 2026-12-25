@@ -11,6 +11,11 @@ impl Gpu {
     /// across, blocks of lines and the factor. `at` has the first position of every line and then of
     /// every column, and `w` their weights in the same order. One of 0 reads nothing.
     pub(super) fn resampled(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Buf {
+        if Taps::are_wide(axes) {
+            let [down, across] = axes;
+            let lines = self.resampled(a, planes, [&Taps::same(down.input), across], 1.0);
+            return self.resampled(&lines, planes, [down, &Taps::same(across.first.len())], factor);
+        }
         let [oh, ow] = axes.map(|t| t.first.len());
         let most = axes[0].taps.max(axes[1].taps);
         // The short kernel has 1, 2 or 4 taps on both axes, and always 4 weights for a position.

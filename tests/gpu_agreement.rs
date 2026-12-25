@@ -577,7 +577,8 @@ fn resampling_agrees_with_the_cpu() {
             with_gradients(x.avg_pool(&PoolOptions::new(&kernel).stride(&stride).padding(&padding)), &[&x])
         });
     }
-    for output in [[1, 1], [5, 7], [37, 3], [50, 40]] {
+    // With [2, 3] each output adds up so many values that some devices take a pass for each axis.
+    for output in [[1, 1], [2, 3], [5, 7], [37, 3], [50, 40]] {
         compare(&format!("adaptive_avg_pool {output:?}"), 1e-5, |d| {
             let x = x.to_device(d).requires_grad();
             with_gradients(x.adaptive_avg_pool(&output), &[&x])
