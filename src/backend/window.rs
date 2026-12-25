@@ -380,15 +380,23 @@ fn affine_on_host(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
         _ => (2 * k as i64 - (size as i64 - 1)) as f32 / (size - less) as f32,
     };
     let across: Vec<f32> = (0..w).map(|k| line(k, w)).collect();
-    out.par_chunks_mut(2 * w).with_min_len((1usize << 14).div_ceil(w)).enumerate().for_each(|(row, out)| {
-        let t = &theta[row / h * 6..][..6];
-        let y = line(row % h, h);
-        let (u, v) = (t[1] * y + t[2], t[4] * y + t[5]);
-        for (o, &x) in out.as_chunks_mut::<2>().0.iter_mut().zip(&across) {
-            *o = [(t[0] * x + u).to_bits(), (t[3] * x + v).to_bits()];
+    super::cpu::for_rows(out, 2 * w, |s, out| {
+        for (i, out) in out.chunks_exact_mut(2 * w).enumerate() {
+            let row = s / (2 * w) + i;
+            affine_line(&theta[row / h * 6..][..6], line(row % h, h), &across, out);
         }
     });
 }
+
+/// A line of [`affine`] at height `y`.
+#[inline(always)]
+fn affine_loop<const FMA: bool>(t: &[f32], y: f32, across: &[f32], out: &mut [u32]) {
+    let (a, b, u, v) = (t[0], t[3], t[1] * y + t[2], t[4] * y + t[5]);
+    for (o, &x) in out.as_chunks_mut::<2>().0.iter_mut().zip(across) {
+        *o = [(a * x + u).to_bits(), (b * x + v).to_bits()];
+    }
+}
+super::simd::widest_fma!(affine_line, affine_loop, (t: &[f32], y: f32, across: &[f32], out: &mut [u32]));
 
 /// What `native/window.c` calls `window_place` and `window_pad`, for one axis.
 #[derive(Clone, Copy)]

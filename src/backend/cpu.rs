@@ -31,6 +31,8 @@ mod whole;
 mod groups;
 #[path = "cpu_resample.rs"]
 mod resample;
+#[path = "cpu_conv.rs"]
+mod conv;
 #[path = "cpu_pending.rs"]
 mod pending;
 #[path = "cpu_scan.rs"]
@@ -594,10 +596,7 @@ fn conv_pack(
             if s == 1 {
                 dst[lo..hi].copy_from_slice(&img[src..][..hi - lo]);
             } else {
-                dst[lo..hi]
-                    .iter_mut()
-                    .zip(img[src..].iter().step_by(s))
-                    .for_each(|(d, &v)| *d = v);
+                conv::take_every(&mut dst[lo..hi], &img[src.min(img.len())..], s);
             }
         });
     }
@@ -625,10 +624,7 @@ fn conv_unpack_add(
             if s == 1 {
                 dst.iter_mut().zip(from).for_each(|(d, &v)| *d += v);
             } else {
-                dst.iter_mut()
-                    .step_by(s)
-                    .zip(from)
-                    .for_each(|(d, &v)| *d += v);
+                conv::add_every(dst, from, s);
             }
         });
     }
@@ -1504,6 +1500,10 @@ impl Backend for Cpu {
     fn convolve(&self, a: &Buf, b: &Buf, f: Fold, [out, groups]: [usize; 2], pass: Pass) -> Option<Buf> {
         let _span = host("convolve");
         groups::convolve(data(a), data(b), f, out, groups, pass)
+    }
+
+    fn convolution(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
+        conv::convolution(self, a, b, c, pass)
     }
 
     fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {

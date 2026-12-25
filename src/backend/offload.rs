@@ -206,6 +206,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn conv2d_weight_grad(&self, g: &Buf, x: &Buf, c: Conv) -> Option<Buf> {
         Cpu.conv2d_weight_grad(g, x, c)
     }
+    fn convolution(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
+        Cpu.convolution(a, b, c, pass)
+    }
     fn resample(&self, a: &Buf, planes: usize, axes: [&Taps; 2], factor: f32) -> Option<Buf> {
         Cpu.resample(a, planes, axes, factor)
     }
