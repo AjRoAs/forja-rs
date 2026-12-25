@@ -86,7 +86,7 @@ fn product_512<const B: usize, const S: usize>(panel: &[Lanes], x: [&[f32]; B]) 
     let whole = panel.len() / S * S;
     let mut j = 0;
     while j < panel.len() {
-        for k in 0..S {
+        for (k, acc) in acc.iter_mut().enumerate() {
             // The last columns, when they are fewer than the sums.
             if j >= whole && j + k >= panel.len() {
                 break;
@@ -95,7 +95,7 @@ fn product_512<const B: usize, const S: usize>(panel: &[Lanes], x: [&[f32]; B]) 
             unsafe {
                 let w = _mm512_loadu_ps(panel.get_unchecked(j + k).as_ptr());
                 for b in 0..B {
-                    acc[k][b] = _mm512_fmadd_ps(w, _mm512_set1_ps(*x[b].get_unchecked(j + k)), acc[k][b]);
+                    acc[b] = _mm512_fmadd_ps(w, _mm512_set1_ps(*x[b].get_unchecked(j + k)), acc[b]);
                 }
             }
         }
