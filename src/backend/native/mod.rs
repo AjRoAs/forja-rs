@@ -657,43 +657,57 @@ impl Native {
                 if self.library_grids([(a, &sa), (b, &sb)], (out.mem, &whole), sizes, tf32) {
                     return Arc::new(out);
                 }
-                return self.own_product([(a, sa), (b, sb)], whole, sizes, into);
+                return self.own_product([(a, sa), (b, sb)], whole, sizes, into, false);
             }
             None => {}
         }
-        self.own_product([(a, sa), (b, sb)], c, sizes, into)
+        self.own_product([(a, sa), (b, sb)], c, sizes, into, false)
     }
 
-    /// [`Native::product`] with the kernels of forja.
+    /// [`Native::product`] with the kernels of forja. `same`: the second operand is the first, so that half
+    /// of the result is the other half turned.
     fn own_product(
         &self,
         [(a, sa), (b, sb)]: [(u64, Operand); 2],
         c: Operand,
         [batch, m, k, n]: [usize; 4],
         into: Option<&Buf>,
+        same: bool,
     ) -> Buf {
         let side = self.0.driver.group().isqrt();
         let tiles = |t: usize, len: usize| len.div_ceil(side * t);
-        let groups = |tm, tn| batch * tiles(tm, m) * tiles(tn, n);
+        // Those that have something to do.
+        let groups = |tm, tn| match same {
+            true => batch * tiles(tm, m) * (tiles(tn, n) + 1) / 2,
+            false => batch * tiles(tm, m) * tiles(tn, n),
+        };
         // Large tiles reuse more of what they load, small ones keep more of the GPU busy.
         let wide = |len: usize| if len > 4 * side { 8 } else { 4 };
         let (mut tm, mut tn) = (wide(m), wide(n));
-        while groups(tm, tn) < MIN_GROUPS && tm.max(tn) == 8 {
+        // Parts of a long inner axis occupy the GPU as well as smaller tiles do, and both sides of a
+        // symmetric result need the same ones.
+        let long = same && groups(tm, tn) * k.div_ceil(MIN_PART) >= MIN_GROUPS;
+        while !long && groups(tm, tn) < MIN_GROUPS && tm.max(tn) == 8 {
             if tm >= tn { tm = 4 } else { tn = 4 }
         }
         // A small result with a long inner axis would leave the GPU idle: cut the inner axis into
         // parts that run in parallel and are summed afterwards.
         let parts = match into {
             Some(_) => 1,
+            None if same => MIN_GROUPS.div_ceil(groups(tm, tn).max(1)).clamp(1, k.div_ceil(MIN_PART).max(1)),
             None => (MIN_GROUPS / groups(tm, tn).max(1)).clamp(1, k.div_ceil(MIN_PART).max(1)),
         };
+        if same {
+            tn = tm.min(tn);
+            tm = tn;
+        }
         let step = k.div_ceil(parts);
         let (gx, gy) = (tiles(tn, n), tiles(tm, m));
         let out = match into {
             Some(b) => b.clone(),
             None => Arc::new(self.alloc(batch * parts * m * n)),
         };
-        let flags = sa.along_k as usize | (sb.along_k as usize) << 1;
+        let flags = sa.along_k as usize | (sb.along_k as usize) << 1 | (same as usize) << 2;
         let head = [m, k, n, step, parts, gx, gy, flags];
         let p = params(
             head.into_iter()
@@ -1071,6 +1085,11 @@ impl Backend for Native {
             };
             (raw(buf), Operand::new(&g, rows * cols).unwrap())
         };
+        if raw(a) == raw(b) && ta != tb && super::halves_pay(m, k) && !self.tf32() {
+            let sides = [operand(a, m, k, ta), operand(b, n, k, !tb)];
+            let c = Operand::new(&Grid::dense(m, n), 0).unwrap();
+            return self.own_product(sides, c, [batch, m, k, n], None, true);
+        }
         self.product(
             [operand(a, m, k, ta), operand(b, n, k, !tb)],
             Operand::new(&Grid::dense(m, n), 0).unwrap(),

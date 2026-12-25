@@ -703,6 +703,14 @@ pub struct Shader<'a> {
     pub source: &'a dyn Fn() -> String,
 }
 
+/// Whether a matrix of `rows` by `k` times itself turned takes less time as half of the result, whose other
+/// half is the same numbers. Smaller ones leave a GPU idle: at 768 by 512 it took a third longer on an RTX 5060 Ti,
+/// and from here on between half as long and the same.
+#[cfg(any(feature = "gpu", feature = "native"))]
+pub(crate) fn halves_pay(rows: usize, k: usize) -> bool {
+    rows >= 1024 && k >= 128 && rows * k >= 1024 * 512
+}
+
 /// 2-D cross-correlation of `[n, c, h, w]` with `[out, c, kh, kw]`, zero padded on all four sides.
 #[derive(Clone, Copy, Debug)]
 pub struct Conv {

@@ -278,6 +278,45 @@ fn softmax_agrees_with_the_cpu() {
     }
 }
 
+/// A matrix times itself turned computes half of the result: the product in `f64` but for the rounding of
+/// `k` sums, the other half exactly equal, and a NaN in its row and its column only.
+#[test]
+fn a_matrix_by_itself_turned() {
+    for dev in devices() {
+        for (n, k, batch) in [(1024usize, 512usize, 1usize), (1029, 2500, 1), (1100, 501, 2), (1023, 700, 1), (1024, 511, 1)] {
+            for ta in [false, true] {
+                let shape = if ta { [batch, k, n] } else { [batch, n, k] };
+                let x = Tensor::randn(&shape, &mut Rng::new(n as u64), &dev);
+                let got = x.matmul_transposed(&x, ta, !ta);
+                let exact = Tensor::from_vec(x.to_vec(), &shape, &Device::cpu()).to_dtype(DType::F64);
+                let want = exact.matmul_transposed(&exact, ta, !ta).to_vec_f64();
+                assert_eq!(got.shape(), [batch, n, n]);
+                let got = got.to_vec();
+                let worst = |v: &[f32]| v.iter().zip(&want).fold(0.0, |m: f64, (&v, w)| m.max((f64::from(v) - w).abs()));
+                // The errors of `k` sums, half a unit in the last place each, add up as steps to either side do.
+                let most = want.iter().fold(0.0, |m: f64, v| m.max(*v)) * f64::from(f32::EPSILON) / 2.0;
+                let (error, limit) = (worst(&got), 2.0 * (k as f64).sqrt() * most);
+                assert!(error <= limit, "{n} {k} {ta} on {dev:?}: {error} over {limit}");
+                assert!(got.iter().all(|v| v.is_finite()));
+                for (i, g) in got.iter().enumerate() {
+                    let (z, r, c) = (i / (n * n), i / n % n, i % n);
+                    if n >= 1024 && n * k >= 1024 * 512 && ["cuda", "hip", "opencl", "gpu"].iter().any(|d| dev.id().starts_with(d)) {
+                        assert_eq!(g.to_bits(), got[(z * n + c) * n + r].to_bits(), "{n} {k} {ta}, {r} {c} on {dev:?}");
+                    }
+                }
+            }
+        }
+        let (n, k) = (1030, 520);
+        let mut x = vec![1.0f32; n * k];
+        x[70 * k + 3] = f32::NAN;
+        let x = Tensor::from_vec(x, &[n, k], &dev);
+        for (i, y) in x.matmul_transposed(&x, false, true).to_vec().into_iter().enumerate() {
+            let bad = i / n == 70 || i % n == 70;
+            assert!(y.is_nan() == bad && (bad || y == k as f32), "element {i} on {dev:?}: {y}");
+        }
+    }
+}
+
 /// A kernel that finds the maximum and the sum in one reading has to scale the sum at each new maximum:
 /// columns that rise all the way, that fall, whose maximum repeats or comes last and far above, and with
 /// infinities, against sums in `f64`. A NaN fills its column and no other.

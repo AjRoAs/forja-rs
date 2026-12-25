@@ -53,6 +53,9 @@ pub(super) struct Form {
     pub(super) along: [bool; 2],
     /// The result is written four columns at a time, which needs `b` read along the outer axis.
     pub(super) wide: bool,
+    /// `b` is `a` turned, so that the result is symmetric: groups above the diagonal of square blocks do
+    /// nothing, and `put` writes the others twice.
+    pub(super) half: bool,
     /// Functions of WGSL. `prep_a(z, outer)` gives what the reads from an outer index share, a
     /// `vec4<u32>`; `read_a(at, l, end)` takes it and an inner index, which is not below `end` past the
     /// end; the same for `b`. `to_row(z, row)`, whose `z` also counts the parts, and `to_col(col)` give a
@@ -73,8 +76,8 @@ pub(super) struct Cut {
 pub(super) const TO_ROW: &str = "fn to_row(z: u32, row: u32) -> vec4<u32> { return vec4<u32>((z * p[0] + row) * p[2]); }\n";
 pub(super) const TO_COL: &str = "fn to_col(col: u32) -> vec4<u32> { return vec4<u32>(col); }\n";
 
-/// Matrices one after another, as [`MatMul`] has them.
-fn plain(along: [bool; 2], wide: [bool; 2]) -> Form {
+/// Matrices one after another, as [`MatMul`] has them. With `half`, `p[5]` is the side of a block.
+fn plain(along: [bool; 2], wide: [bool; 2], half: bool) -> Form {
     let mut source = String::new();
     for (x, name) in ["a", "b"].iter().enumerate() {
         let (count, first) = if x == 0 { ("p[0]", "z * p[0] * p[1]") } else { ("p[2]", "z * p[2] * p[1]") };
@@ -110,12 +113,22 @@ fn plain(along: [bool; 2], wide: [bool; 2]) -> Form {
 fn read_{name}(at: vec4<u32>, l: u32, end: u32) -> vec4<f32> {{\n    {read}\n}}\n"
         );
     }
-    source += TO_ROW;
-    source += TO_COL;
-    source += "fn put(row: vec4<u32>, col: vec4<u32>, v: f32) { o[row.x + col.x] = v; }\n";
+    if half {
+        source += "fn to_row(z: u32, row: u32) -> vec4<u32> { return vec4<u32>((z * p[0] + row) * p[2], z * p[0] * p[2], row, 0u); }\n";
+        source += TO_COL;
+        source += "fn put(row: vec4<u32>, col: vec4<u32>, v: f32) {
+    o[row.x + col.x] = v;
+    if (col.x / p[5] < row.z / p[5]) { o[row.y + col.x * p[2] + row.z] = v; }
+}\n";
+    } else {
+        source += TO_ROW;
+        source += TO_COL;
+        source += "fn put(row: vec4<u32>, col: vec4<u32>, v: f32) { o[row.x + col.x] = v; }\n";
+    }
     let bind = |wide: bool| if wide { "vec4<f32>" } else { "f32" };
     let flags = (0..2).fold(0, |f, x| f << 2 | (along[x] as u8) << 1 | wide[x] as u8);
-    Form { key: flags.to_string(), types: [bind(wide[0]), bind(wide[1]), "f32"], along, wide: false, source }
+    let key = format!("{flags}{}", if half { "_half" } else { "" });
+    Form { key, types: [bind(wide[0]), bind(wide[1]), "f32"], along, wide: false, half, source }
 }
 
 impl Gpu {
@@ -212,14 +225,21 @@ impl Gpu {
     /// [`Backend::matmul`].
     pub(super) fn product(&self, a: &Buf, b: &Buf, d: &MatMul) -> Buf {
         let &MatMul { batch, m, k, n, ta, tb } = d;
-        let cut = self.cut(d, true);
+        let mut cut = self.cut(d, true);
+        let side = cut.shape.block(0);
+        let half = raw(a) == raw(b) && ta != tb && crate::backend::halves_pay(m, k) && side == cut.shape.block(1);
+        if half {
+            // The groups above the diagonal have nothing to do: more parts make up for them.
+            let busy = batch * m.div_ceil(side) * (m.div_ceil(side) + 1) / 2;
+            cut = Self::cut_into(d, cut.shape, MIN_GROUPS.div_ceil(busy).clamp(1, k.div_ceil(MIN_PART)));
+        }
         let along = [!ta, tb];
         let wide = |x: usize, outer: usize, buf: &Buf| {
             (if along[x] { k } else { outer }).is_multiple_of(4) && raw(buf).size().is_multiple_of(16)
         };
-        let form = plain(along, [wide(0, m, a), wide(1, n, b)]);
+        let form = plain(along, [wide(0, m, a), wide(1, n, b)], half);
         let out: Buf = Arc::new(self.alloc(batch * cut.parts * m * n));
-        self.formed(&out, [a, b], d, cut, &form, &[]);
+        self.formed(&out, [a, b], d, cut, &form, &[side][..half as usize]);
         if cut.parts > 1 { self.reduce(DType::F32, Reduce::Sum, &out, batch, cut.parts, m * n) } else { out }
     }
 }
@@ -229,7 +249,7 @@ fn source(shape: Shape, form: &Form) -> String {
     let group = side[0] * side[1];
     let block = [shape.block(0), shape.block(1)];
     let names = ["a", "b"];
-    let &Form { types, along, wide, .. } = form;
+    let &Form { types, along, wide, half, .. } = form;
     debug_assert!(!wide || !along[1]);
     let mut s = header(types[2], &[("a", types[0]), ("b", types[1])]);
     for (x, name) in names.iter().enumerate() {
@@ -255,6 +275,9 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         bm = block[0],
         bn = block[1],
     );
+    if half {
+        s += "    if (j0 > i0) { return; }\n";
+    }
     // An invocation loads `loads` times four values of each tile. Along the inner axis the four are of
     // one row, and the rows of an invocation are 16 apart; across it they are of four neighbours.
     let loads = block.map(|b| b * depth / 4 / group);

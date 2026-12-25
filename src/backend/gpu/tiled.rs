@@ -264,7 +264,7 @@ fn read_b(at: vec4<u32>, l: u32, end: u32) -> vec4<f32> {
 fn to_row(z: u32, row: u32) -> vec4<u32> { return vec4<u32>(((z / p[8] * p[0] + row) * p[8] + z % p[8]) * p[2]); }
 fn to_col(col: u32) -> vec4<u32> { return vec4<u32>(col); }
 fn put(row: vec4<u32>, col: vec4<u32>, v: vec4<f32>) { o[(row.x + col.x) / 4u] = v; }\n";
-    Form { key: "wino".into(), types: ["vec4<f32>"; 3], along: [false; 2], wide: true, source: source.into() }
+    Form { key: "wino".into(), types: ["vec4<f32>"; 3], along: [false; 2], wide: true, half: false, source: source.into() }
 }
 
 /// Those of the gradient of its kernels: `a` that of the result `[points, out, k]`, `b` the image.
@@ -287,7 +287,7 @@ fn to_row(z: u32, row: u32) -> vec4<u32> { return vec4<u32>((((p[9] + z % p[4]) 
 fn to_col(col: u32) -> vec4<u32> { return vec4<u32>(col); }
 fn put(row: vec4<u32>, col: vec4<u32>, v: f32) { o[row.x + col.x] = v; }\n";
     let types = ["vec4<f32>", "vec4<f32>", "f32"];
-    Form { key: "wino_weight".into(), types, along: [true; 2], wide: false, source: source.into() }
+    Form { key: "wino_weight".into(), types, along: [true; 2], wide: false, half: false, source: source.into() }
 }
 
 /// A convolution as one product of its filters and its windows, or the gradient of its image, whose
@@ -382,7 +382,7 @@ fn read_b(at: vec4<u32>, l: u32, end: u32) -> vec4<f32> {
     return select(vec4<f32>(), b[(at.x + min(l, end - 1u) * p[2]) / 4u], l < end);
 }\n";
         let source = format!("{filters}{source}{TO_ROW}{TO_COL}{WIDE}");
-        return Form { key: "conv_plain".into(), types: ["vec4<f32>"; 3], along: [false; 2], wide: true, source };
+        return Form { key: "conv_plain".into(), types: ["vec4<f32>"; 3], along: [false; 2], wide: true, half: false, source };
     }
     let windows = "fn prep_b(z: u32, outer: u32) -> vec4<u32> {
     let i = min(outer, p[2] - 4u); let line = (p[12] + 3u) / 4u * 4u; let row = i / line;
@@ -441,7 +441,7 @@ fn put(row: vec4<u32>, col: vec4<u32>, v: f32) {{
     );
     let types = ["vec4<f32>", if packed { "vec4<f32>" } else { "f32" }, if wide { "vec4<f32>" } else { "f32" }];
     let source = format!("{filters}{}{put}", if packed { vectors } else { windows });
-    Form { key, types, along: [false, packed], wide, source }
+    Form { key, types, along: [false, packed], wide, half: false, source }
 }
 
 /// The gradient of the kernels: rows of `a`, that of the result, by rows of the windows of `b`, the
@@ -492,9 +492,9 @@ fn put(row: vec4<u32>, col: vec4<u32>, v: f32) {{ o[row.x + col.x] = v; }}\n"
 fn read_b(at: vec4<u32>, l: u32, end: u32) -> vec4<f32> {{\n{place}
     return select(vec4<f32>(), b[(at.x + (image * p[5] * p[6] * depth + r) * p[12] + x) / 4u], l < end);\n}}\n");
         let source = format!("{a}{image}{put}");
-        return Form { key: "conv_weight_plain".into(), types: [bind(true), bind(true), "f32"], along: [true; 2], wide: false, source };
+        return Form { key: "conv_weight_plain".into(), types: [bind(true), bind(true), "f32"], along: [true; 2], wide: false, half: false, source };
     }
-    Form { key: format!("conv_weight_{whole}"), types: [bind(whole), "f32", "f32"], along: [true; 2], wide: false, source }
+    Form { key: format!("conv_weight_{whole}"), types: [bind(whole), "f32", "f32"], along: [true; 2], wide: false, half: false, source }
 }
 
 /// Convolution by channels with stride and dilation 1. An invocation gives 8 outputs, one above the

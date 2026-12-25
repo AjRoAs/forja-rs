@@ -257,7 +257,8 @@ KERNEL clear(GLOBAL idx* o, Params p) {
 // while the current one is used. Offsets along k come from tables of KT entries, refilled every
 // KT / BK steps, so the loads need no division.
 //
-// v: m, k, n, step, parts, gx, gy, flags (1: A loads along k, 2: B loads along k)
+// v: m, k, n, step, parts, gx, gy, flags (1: A loads along k, 2: B loads along k, 4: B is A, so that
+// the result is symmetric: the tiles above the diagonal are those below it, turned)
 //    8..20 A: offset, batch stride, outer grid, k grid; 20..32 B, the same with n as the outer axis
 //    32..42 C: row grid, column grid; 42 C: offset, stride of z. A grid is s1, s2, t0, t1, t2: two inner sizes, three strides.
 // Groups run over batch, part of k, rows and columns of tiles; z counts batches and parts.
@@ -358,6 +359,8 @@ INLINE void product(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* 
     idx tx = w % (SIDE / 8) * 8 + t % 8, ty = w / (SIDE / 8) * 4 + t % 32 / 8;
     idx z = g / (gx * gy), part = z % p.v[4], batch = z / p.v[4];
     idx i0 = (g / gx) % gy * BM, j0 = g % gx * BN;
+    bool turned = (p.v[7] & 4) && j0 < i0;
+    if ((p.v[7] & 4) && j0 > i0) return;
     idx kbeg = part * p.v[3], kend = kbeg + p.v[3] < k ? kbeg + p.v[3] : k;
     idx tiles = kend > kbeg ? (kend - kbeg + BK - 1) / BK : 0;
     a += p.v[8] + batch * p.v[9];
@@ -426,6 +429,10 @@ INLINE void product(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* 
             idx ro = GRID(i, 32);
             UNROLL for (int c = 0; c < TN; c++)
                 if (co[c] != NONE) o[ro + co[c]] = acc[r * TN + c];
+            if (turned) {
+                idx row = GRID(i, 37);
+                UNROLL for (int c = 0; c < TN; c++) o[GRID(j0 + (c / 4 * SIDE + tx) * 4 + c % 4, 32) + row] = acc[r * TN + c];
+            }
         }
     }
 }

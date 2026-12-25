@@ -416,6 +416,9 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `arg_extreme` (`argmax_axis`, `argmin_axis`) | máximo, comparaciones y otro máximo sobre las posiciones | ✅ | ✅ | ✅ |
 | `group` y `reduce_groups`, `last_writer` | leer los índices en la CPU para combinar o escribir filas | | ✅ | ✅ |
 
+- **Una matriz por ella misma traspuesta** (`x.matmul_transposed(&x, ..)`, la covarianza): las GPU calculan los bloques de la diagonal hacia abajo y escriben cada uno también en su sitio simétrico.
+  - Se reconoce porque los dos operandos son el mismo buffer. Una copia de la matriz usa el producto normal.
+  - `halves_pay` pone el límite: desde 1024 filas y 512 columnas. Con 768 por 512 tardaba un tercio más que cuBLAS en la RTX 5060 Ti. Falta medirlo en la Radeon.
 - **`matmul_packed` en CUDA, HIP y OpenCL** (`src/backend/native/packed.c`): cada peso se lee y se abre una vez para hasta 16 filas de activaciones. Hay un programa por formato y número de filas (1, 4, 8 o 16), y solo se carga al usarlo.
   - **Lo que decide la velocidad** es cuántas líneas de caché toca cada lectura. Los hilos que corren juntos se reparten el mismo tramo de 32 pesos en vez de leer un tramo cada uno.
   - **Con una sola fila en GPU integradas** se usa el recorrido contrario, un tramo por hilo: en la Radeon 880M genera de un 11 a un 14 % más rápido.
