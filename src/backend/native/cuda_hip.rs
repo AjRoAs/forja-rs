@@ -628,6 +628,9 @@ impl Driver for Gpu {
             _ => (self.capability >= 80).then_some(Instruction::Tensor),
         }
     }
+    fn streams(&self) -> bool {
+        self.api == "CUDA" && self.capability >= 80
+    }
     fn blas(&self) -> Option<&dyn cublas::Products> {
         self.current.make().ok()?;
         let open = || -> Option<Box<dyn cublas::Products>> {

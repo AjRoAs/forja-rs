@@ -399,6 +399,10 @@ pub trait Driver: Send + Sync {
     fn instruction(&self) -> Option<Instruction> {
         None
     }
+    /// Whether it runs `stream.c`: C++ with instructions of PTX, so the tensor cores through OpenCL are not enough.
+    fn streams(&self) -> bool {
+        false
+    }
     /// Whether an instruction multiplies two pairs of `F16` and adds them up in `F32`.
     fn pairs(&self) -> bool {
         self.instruction() == Some(Instruction::Pairs)

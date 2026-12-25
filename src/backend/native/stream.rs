@@ -257,7 +257,7 @@ impl Native {
     /// Whether [`Native::streamed`] multiplies `m` rows by so many weights. Then nobody has to open them
     /// first: that is slower with any number of rows.
     pub(super) fn streams(&self, ty: DType, m: usize, k: usize, weights: usize) -> bool {
-        self.0.driver.instruction() == Some(Instruction::Tensor)
+        self.0.driver.streams()
             && plan(ty, m, k, weights).is_some()
     }
 
@@ -270,7 +270,7 @@ impl Native {
         [m, k]: [usize; 2],
         rows: &[usize],
     ) -> Option<Vec<Buf>> {
-        if self.0.driver.instruction() != Some(Instruction::Tensor) || rows.contains(&0) {
+        if !self.0.driver.streams() || rows.contains(&0) {
             return None;
         }
         let form = plan(ty, m, k, k * rows.iter().sum::<usize>())?;
