@@ -42,6 +42,37 @@ pub(super) fn run_with<T>(
         .for_each_init(&init, |memory, i| f(memory, i));
 }
 
+/// Runs `f(i)` for `0..tasks` on Rayon's threads, each starting at its own part of the tasks, the
+/// same one in every loop, and then helping the others from the end of theirs.
+///
+/// For loops over large tensors, which are bound by memory. Rayon alone hands the tasks to
+/// whichever thread asks first, so the values that one operation left in the caches of a core
+/// are read by another core in the next one; with groups of cores that share no cache, that
+/// means from memory. `add` of 4 M values took 1.6 times as long that way.
+pub(super) fn spread(tasks: usize, f: impl Fn(usize) + Sync) {
+    let threads = crate::rayon::current_num_threads();
+    if tasks <= 1 || threads == 1 {
+        return (0..tasks).for_each(f);
+    }
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    if tasks <= u32::MAX as usize {
+        let start = |i: usize| (i as u64 * tasks as u64).div_ceil(threads as u64) as usize;
+        let parts: Vec<pool::Part> = (0..threads)
+            .map(|i| pool::Part::new(start(i), start(i + 1)))
+            .collect();
+        // One entry per thread. A thread that gets several finds its part done and helps.
+        return (0..threads).into_par_iter().for_each(|entry| {
+            let me = crate::rayon::current_thread_index().unwrap_or(entry) % threads;
+            let others = || (1..threads).map(|i| &parts[(me + i) % threads]);
+            let next = || parts[me].take(false).or_else(|| others().find_map(|p| p.take(true)));
+            while let Some(i) = next() {
+                f(i);
+            }
+        });
+    }
+    (0..tasks).into_par_iter().for_each(&f);
+}
+
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod pool {
     use super::Body;
@@ -65,15 +96,19 @@ mod pool {
     /// Tasks `from..to` of a loop that nobody has taken: `from` in the low half and `to` in the high
     /// one. In a cache line of its own, because its thread writes it in every task.
     #[repr(align(128))]
-    struct Part(AtomicU64);
+    pub(super) struct Part(AtomicU64);
 
     impl Part {
+        pub(super) fn new(from: usize, to: usize) -> Part {
+            Part(AtomicU64::new(from as u64 | (to as u64) << 32))
+        }
+
         fn set(&self, from: usize, to: usize) {
             self.0.store(from as u64 | (to as u64) << 32, SeqCst);
         }
 
         /// Takes the first task, or the last one.
-        fn take(&self, last: bool) -> Option<usize> {
+        pub(super) fn take(&self, last: bool) -> Option<usize> {
             let mut now = self.0.load(SeqCst);
             loop {
                 let (from, to) = (now & 0xffff_ffff, now >> 32);
@@ -300,6 +335,31 @@ mod tests {
                             std::thread::sleep(std::time::Duration::from_millis(2));
                         }
                     }
+                });
+            }
+        });
+    }
+
+    /// Loops with fewer tasks than threads and with more, from outside Rayon and from pools of 1
+    /// and 3 threads, several at once: every task runs exactly once.
+    #[test]
+    fn spread_runs_every_task_once() {
+        let rounds = || {
+            for tasks in (0..70).chain([257, 1000]) {
+                let seen: Vec<AtomicUsize> = (0..tasks).map(|_| AtomicUsize::new(0)).collect();
+                spread(tasks, |i| {
+                    seen[i].fetch_add(1, Ordering::Relaxed);
+                });
+                assert!(seen.iter().all(|n| n.load(Ordering::Relaxed) == 1), "{tasks} tasks");
+            }
+        };
+        std::thread::scope(|s| {
+            s.spawn(rounds);
+            s.spawn(rounds);
+            for threads in [1, 3] {
+                s.spawn(move || {
+                    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+                    pool.unwrap().install(rounds)
                 });
             }
         });

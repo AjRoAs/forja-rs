@@ -155,7 +155,7 @@ Detalle en su [README](../crates/forja-rl/README.md#límites).
 
 - Algoritmos *on-policy* (PPO, A2C) y de acción continua (SAC); memoria con prioridades. Burn tampoco los trae.
 - Los checkpoints no guardan la memoria de transiciones: reanudar no repite bit a bit.
-- **Operaciones diminutas en CPU** (es del núcleo): el DQN de CartPole gasta 43 s de CPU con los hilos de Rayon y 9 s con `RAYON_NUM_THREADS=1`, en el mismo tiempo de reloj.
+- **Operaciones diminutas en CPU** (es del núcleo): el DQN de CartPole gasta 43 s de CPU con los hilos de Rayon y 9 s con `RAYON_NUM_THREADS=1`, en el mismo tiempo de reloj. Medido en el núcleo: `a * b + a` con 100 000 valores tarda 0,030 ms en los hilos de Rayon y 0,010 en el grupo de hilos propio (`threads::run`), que no duerme entre un bucle y el siguiente; con funciones caras (`tanh` de un millón de valores) ese grupo pierde, porque usa un hilo por núcleo y no dos.
 
 ## Dispositivos remotos: lo que falta en `forja-remote`
 

@@ -21,6 +21,9 @@ mod resample;
 mod pending;
 #[path = "cpu_sequence.rs"]
 mod sequence;
+#[cfg(target_arch = "x86_64")]
+#[path = "cpu_softmax.rs"]
+mod wide_softmax;
 #[path = "cpu_wide.rs"]
 pub(crate) mod wide;
 #[cfg(feature = "std")]
@@ -30,6 +33,10 @@ mod winograd;
 /// Below this many elements threads cost more than they save.
 const PAR: usize = 32 * 1024;
 const CHUNK: usize = 8 * 1024;
+/// From this many values a softmax writes its result past the caches: together with what it reads
+/// that is 40 MiB, more than they hold, so every line of the result would first be brought from
+/// memory to be overwritten. Swept on 34 MiB of caches: slower at 4 M values, faster at 6 M.
+const SOFTMAX_STREAM: usize = 5 << 20;
 
 pub struct Cpu;
 
@@ -143,13 +150,19 @@ pub(super) fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mu
         return;
     }
     if out.len() < PAR {
-        f(0, out);
-    } else {
-        let size = CHUNK.div_ceil(row) * row;
-        out.par_chunks_mut(size)
-            .enumerate()
-            .for_each(|(i, c)| f(i * size, c));
+        return f(0, out);
     }
+    let size = CHUNK.div_ceil(row) * row;
+    // Each thread starts at its own part of the chunks, the same one every time: an operation
+    // that is repeated, or follows another over the same values, finds them in the caches of its
+    // core.
+    let (len, out) = (out.len(), Ptr(out.as_mut_ptr()));
+    let task = |i: usize| {
+        let at = i * size;
+        // SAFETY: each task has its own chunk of `out`.
+        f(at, unsafe { out.part(at, size.min(len - at)) })
+    };
+    threads::spread(len.div_ceil(size), task);
 }
 
 fn map<'a>(a: impl Into<Source<'a>>, f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
@@ -452,9 +465,20 @@ fn softmax_avx512(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool)
 }
 
 fn softmax_best(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool) {
+    softmax_to(x, out, n, inner, log, false)
+}
+
+/// [`softmax_best`], writing past the cache with `stream` where the processor can: for results
+/// that do not fit in it anyway.
+fn softmax_to(x: &[f32], out: &mut [f32], n: usize, inner: usize, log: bool, stream: bool) {
+    let _ = stream;
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
+            if inner == 1 {
+                // SAFETY: the CPU has the instruction set, and both hold the same rows.
+                return unsafe { wide_softmax::rows(x, out, n, log, stream) };
+            }
             // SAFETY: the CPU has the instruction set.
             return unsafe { softmax_avx512(x, out, n, inner, log) };
         }
@@ -1386,8 +1410,9 @@ impl Backend for Cpu {
         let _span = host("softmax");
         let a = &data(a)[..outer * n * inner];
         let mut out = scratch(a.len());
+        let stream = a.len() >= SOFTMAX_STREAM;
         for_rows(&mut out, n * inner, |s, c| {
-            softmax_best(&a[s..s + c.len()], c, n, inner, log)
+            softmax_to(&a[s..s + c.len()], c, n, inner, log, stream)
         });
         Some(buf(out))
     }

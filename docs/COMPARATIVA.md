@@ -119,16 +119,38 @@ Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos 
 |---|---|---|---|---|---|
 | Matrices 2048x2048 | **20** | 26 | 1,39 | **1,13** | 4,3 |
 | conv2d, 64 filtros 3x3 | **2,1** | 2,5 | 0,21 | 0,22 | 0,24 |
-| conv2d con los dos gradientes | **9,0** | 9,6 | 0,97 | **0,84** | 0,98 |
-| max_pool2d 2x2 con gradiente | **0,95** | 0,96 | **0,07** | 0,11 | 0,17 |
-| softmax 64x256x256 | 0,45 | **0,34** | 0,034 | **0,028** | 0,86 |
-| Suma de 4 millones | 0,85 | **0,24** | 0,035 | **0,024** | 0,17 |
+| conv2d con los dos gradientes | 11,3 | **8,4** | 0,97 | **0,84** | 0,98 |
+| max_pool2d 2x2 con gradiente | 1,1 | **0,94** | **0,07** | 0,11 | 0,17 |
+| softmax 64x256x256 | **0,31** | 0,36 | 0,034 | **0,028** | 0,86 |
+| Suma de 4 millones (`a + b`) | 0,61 | **0,48** | 0,035 | **0,024** | 0,17 |
 
-conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada. Las columnas de CUDA son de una medida posterior: la mejor de 600 pasadas en 3 rondas alternadas.
+conv2d es de 16x32x56x56, y max_pool2d de esa misma entrada. Las columnas de CUDA son de una medida posterior: la mejor de 600 pasadas en 3 rondas alternadas. Las filas de CPU de conv2d, max_pool2d, softmax y la suma son también posteriores, con la máquina en reposo (`scripts/bench_quiet.py --final`); la suma de PyTorch es la mejor de 100 pasadas.
 
-**En CUDA van a la par:** PyTorch queda 1,2 veces por delante en matrices y softmax, y forja-rs gana en max_pool2d. En CPU forja-rs gana en productos de matrices, en conv2d con sus gradientes y en max_pool2d. Con Burn se han comparado programas enteros: sus ejemplos, cambiando solo el backend. En CUDA van de 2 veces más rápidos a 1,8 más lentos, en Vulkan pierden casi siempre (hasta 3 veces) y en CPU van de 1,4 a 3,7 veces más rápidos, medidos con la máquina cargada ([tabla](MIGRAR-DE-BURN.md#precisión-y-tiempos)).
+**En CUDA van a la par:** PyTorch queda 1,2 veces por delante en matrices y softmax, y forja-rs gana en max_pool2d. En CPU forja-rs gana en productos de matrices (sin volver a medir), conv2d y [softmax](#softmax-en-cpu); pierde en la suma (1,3 veces) y, medidos de nuevo, en los gradientes de conv2d (1,3 veces: eran 9,0 ms y ahora son 11,3) y de max_pool2d (1,2 veces: eran 0,95 ms), que softmax no toca. Con Burn se han comparado programas enteros: sus ejemplos, cambiando solo el backend. En CUDA van de 2 veces más rápidos a 1,8 más lentos, en Vulkan pierden casi siempre (hasta 3 veces) y en CPU van de 1,4 a 3,7 veces más rápidos, medidos con la máquina cargada ([tabla](MIGRAR-DE-BURN.md#precisión-y-tiempos)).
 
 En CUDA, HIP y OpenCL, conv2d es un producto implícito: el núcleo del producto lee las ventanas en su sitio y escribe el resultado ya como `[n, out, lh, lw]`. Sus gradientes, y las convoluciones con grupos o dilatación, también. Las de 3x3 con paso 1 y 48 canales o más van [por Winograd](#convoluciones-de-3x3-contra-tf32).
+
+### softmax en CPU
+
+En milisegundos: la mediana de cuatro rondas alternadas, cada una la mejor de 100 pasadas seguidas, con la máquina en reposo (`scripts/bench_quiet.py --final`); PyTorch 2.16 con 10 hilos. «Antes» es el mismo programa sin los dos cambios de abajo.
+
+| Forma | antes | forja-rs | PyTorch | forja-rs / PyTorch |
+|---|---|---|---|---|
+| softmax 64x256x256 | 0,42 | **0,22** | 0,29 | 0,74 |
+| log_softmax 64x256x256 | 0,44 | **0,26** | 0,32 | 0,81 |
+| softmax 64x256x256, eje del medio | 0,57 | **0,45** | 0,53 | 0,84 |
+| softmax 4096x1000 | 0,42 | **0,21** | 0,31 | 0,68 |
+| softmax 8x4x64x2048 | 0,44 | **0,24** | 0,31 | 0,77 |
+| softmax 100000x10 | 0,59 | **0,12** | 1,57 | 0,08 |
+| softmax 1024x1024 | 0,074 | **0,051** | 0,11 | 0,46 |
+| softmax 6144x1024 | 0,90 | **0,46** | 0,66 | 0,70 |
+| softmax 8192x1024 | 1,35 | **0,77** | 2,1 | 0,36 |
+| softmax 16x1024x1024 | 3,07 | **1,90** | 4,9 | 0,39 |
+
+- **Cada hilo, siempre el mismo tramo del tensor.** Era la mitad de la diferencia y no es de softmax: lo usan todas las operaciones elemento a elemento ([hilos en CPU](BACKENDS.md#operaciones-en-una-pasada)). `a + b` con 4 millones de valores baja de 0,75 a 0,57 ms (PyTorch 0,49), `x + x` de 0,33 a 0,12, y `layer_norm` 2x4096x320 de 0,58 a 0,27. Una época de MNIST, de 3,2 a 3,0 s.
+- **AVX-512 con máscaras y escritura sin pasar por la caché** ([detalle](BACKENDS.md#operaciones-en-una-pasada)). Sin AVX-512 queda el cálculo de antes, con el reparto nuevo.
+- **Recién arrancado tarda más:** la fila de la tabla general, 0,31 ms, es la mejor de 7 pasadas tras crear el tensor en un solo hilo, con los demás núcleos dormidos. PyTorch pasa de 0,29 a 0,36 por lo mismo.
+- **Sigue por detrás:** `exp` de 4 millones de valores, 0,66 ms contra 0,32, y sumar el resultado (`softmax` y `sum`, 0,77 contra 0,44).
 
 ### Capas en Vulkan
 

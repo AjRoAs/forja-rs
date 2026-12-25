@@ -429,6 +429,63 @@ fn incompatible_shapes_panic() {
     let _ = &Tensor::ones(&[2, 3], &d) + &Tensor::ones(&[2], &d);
 }
 
+/// With AVX-512 the CPU takes rows of up to 16 values in one register, longer ones in groups of 32
+/// and 16 with a mask for the rest, and rows over 4096 values in place. From 5 * 2^20 values it
+/// writes whole cache lines past the cache, joining the end of a row and the start of the next.
+/// These shapes reach all of that; rows of 17 and 33 start at every offset within a line. Once on
+/// the threads of the backend and once on those of Rayon, which is what a program that calls from
+/// its own pool gets.
+#[cfg(not(target_arch = "wasm32"))] // Too large for a browser test.
+#[test]
+fn cpu_softmax_of_every_row_length() {
+    softmax_of_every_row_length();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+    pool.install(softmax_of_every_row_length);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn softmax_of_every_row_length() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(11);
+    let large = 5 << 20;
+    let shapes = (1..=70).map(|n| (5, n)).chain([(5, 4096), (5, 4097), (5, 9000)]);
+    let streamed = [17, 33, 300, 4096].map(|n: usize| (large / n + 3, n));
+    for (rows, n) in shapes.chain(streamed) {
+        let mut x: Vec<f32> = (0..rows * n).map(|_| rng.normal() * 4.0).collect();
+        if n > 4 {
+            // Two maxima, one value too small to count, and a row with an infinite one.
+            (x[1], x[n - 2], x[n - 1]) = (60.0, 60.0, -500.0);
+            (x[n], x[n + 3]) = (f32::NEG_INFINITY, x[n + 2]);
+            x[2 * n + 4] = f32::INFINITY;
+            // Maxima far above the rest, at the end of a row and in the middle of a group of 64:
+            // shifting by a smaller value, which gives the same up to rounding, would overflow.
+            x[4 * n - 1] = 200.0;
+            x[4 * n + n.min(41) - 1] = 200.0;
+        }
+        let t = Tensor::from_vec(x.clone(), &[rows, n], &cpu);
+        let (soft, log) = (t.softmax(1).to_vec(), t.log_softmax(1).to_vec());
+        for (r, row) in x.chunks(n).enumerate() {
+            let (soft, log) = (&soft[r * n..][..n], &log[r * n..][..n]);
+            let m = row.iter().copied().fold(f32::MIN, f32::max) as f64;
+            if m.is_infinite() {
+                // As PyTorch: nothing is left for the others, and infinity minus itself is NaN.
+                for ((&v, s), l) in row.iter().zip(soft).zip(log) {
+                    assert!(if v == f32::INFINITY { s.is_nan() && l.is_nan() } else { *s == 0.0 });
+                }
+                continue;
+            }
+            let s: f64 = row.iter().map(|&v| (v as f64 - m).exp()).sum();
+            for (j, &v) in row.iter().enumerate() {
+                let (ws, wl) = ((v as f64 - m).exp() / s, v as f64 - m - s.ln());
+                let (gs, gl) = (soft[j] as f64, log[j] as f64);
+                let at = (n, r, j);
+                assert!((gs - ws).abs() <= 6e-6 * ws + 1e-37, "{at:?}: {gs} for {ws}");
+                assert!(wl == gl || (gl - wl).abs() <= 1e-6 * (1.0 + wl.abs()), "{at:?}: {gl} for {wl}");
+            }
+        }
+    }
+}
+
 /// The CPU runs softmax, convolutions, pooling and their gradients in one pass each. These sizes
 /// reach every branch, twice, so that the second round also writes into reused buffers. One
 /// thread packs every block into the memory it used for the one before and accumulates the
