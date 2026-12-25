@@ -599,6 +599,7 @@ pub(super) fn margin(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
         f32::from_bits(params[4]),
         f32::from_bits(params[5]),
     );
+    let both = params[6] == 1;
     let (x, right) = (&floats(inputs[0])[..n_rows * n], &inputs[1][..n_rows]);
     let out: &mut [f32] = bytemuck::cast_slice_mut(out);
     out.fill(0.0);
@@ -612,12 +613,20 @@ pub(super) fn margin(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
                 Some(low) => (margin - low, right),
                 None => (margin, n),
             };
-            let (mut before, mut after) = (0.0, 0.0);
-            over_best(what, &x[..cut], add, &mut before);
-            over_best(what, &x[(cut + 1).min(n)..], add, &mut after);
+            let total = |what: u32| {
+                let (mut before, mut after) = (0.0, 0.0);
+                over_best(what, &x[..cut], add, &mut before);
+                over_best(what, &x[(cut + 1).min(n)..], add, &mut after);
+                before + after
+            };
             // SAFETY: every row belongs to one task.
             let own = unsafe { to.part(row * lanes, 1) };
-            own[0] = (before + after) * scale;
+            own[0] = total(what) * scale;
+            if both {
+                // SAFETY: as above.
+                let own = unsafe { to.part((n_rows + row) * lanes, 1) };
+                own[0] = total(what + 2);
+            }
         }
     });
 }
@@ -642,5 +651,107 @@ pub(super) fn margin_grad(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
                 out[right] = -g * sums[row];
             }
         }
+    });
+}
+
+#[inline(always)]
+fn decay_part<const F: bool>(x: &[f32], y: &[f32], [a, b, c]: [f32; 3], out: &mut [f32]) {
+    let each = out.iter_mut().zip(x).zip(y);
+    if a == 0.0 {
+        return each.for_each(|((o, _), &y)| *o = ma::<F>(b, y * y, c));
+    }
+    each.for_each(|((o, &x), &y)| *o = ma::<F>(a, x, ma::<F>(b, y * y, c)));
+}
+widest_fma!(decay_best, decay_part, (x: &[f32], y: &[f32], by: [f32; 3], out: &mut [f32]));
+
+pub(super) fn decay(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
+    let [x, y] = [0, 1].map(|i| floats(inputs[i]));
+    let by = [0, 1, 2].map(|i| f32::from_bits(params[i]));
+    in_parts(bytemuck::cast_slice_mut(out), 1, |at, out| {
+        let part = at..at + out.len();
+        decay_best(&x[part.clone()], &y[part], by, out);
+    });
+}
+
+/// The sums of `w^2` and of `(r c g)^2` over part of a row.
+#[inline(always)]
+fn outer_part<const F: bool>(w: &[f32], g: &[f32], r: f32, c: &[f32], out: &mut [f32; 2]) {
+    let mut s = [[0.0f32; LANES]; 2];
+    let ((w, w_rest), (g, g_rest), (c, c_rest)) =
+        (w.as_chunks::<LANES>(), g.as_chunks::<LANES>(), c.as_chunks::<LANES>());
+    for ((w, g), c) in w.iter().zip(g).zip(c) {
+        for i in 0..LANES {
+            s[0][i] = ma::<F>(w[i], w[i], s[0][i]);
+        }
+        for i in 0..LANES {
+            let u = r * c[i] * g[i];
+            s[1][i] = ma::<F>(u, u, s[1][i]);
+        }
+    }
+    for (i, ((&w, &g), &c)) in w_rest.iter().zip(g_rest).zip(c_rest).enumerate() {
+        let u = r * c * g;
+        s[0][i] = ma::<F>(w, w, s[0][i]);
+        s[1][i] = ma::<F>(u, u, s[1][i]);
+    }
+    *out = s.map(|s| s.iter().sum());
+}
+widest_fma!(outer_best, outer_part, (w: &[f32], g: &[f32], r: f32, c: &[f32], out: &mut [f32; 2]));
+
+/// Calls `f(elements, row, first column)` for each piece of a row of `n` in `from..to`.
+fn by_rows(n: usize, from: usize, to: usize, mut f: impl FnMut(std::ops::Range<usize>, usize, usize)) {
+    let mut at = from;
+    while at < to {
+        let end = ((at / n + 1) * n).min(to);
+        f(at..end, at / n, at % n);
+        at = end;
+    }
+}
+
+/// The first part of each sum has all of it.
+pub(super) fn outer_sums(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
+    let [len, m, n, parts] = [0, 1, 2, 3].map(|i| params[i] as usize);
+    let [w, g, r, c] = [0, 1, 2, 3].map(|i| floats(inputs[i]));
+    let mut sums = vec![[0.0f32; 2]; len.div_ceil(TASK)];
+    let to = Ptr(sums.as_mut_ptr());
+    threads::run(len.div_ceil(TASK), |t| {
+        // SAFETY: every task has an element of its own.
+        let own = unsafe { &mut to.part(t, 1)[0] };
+        by_rows(n, t * TASK, len.min((t + 1) * TASK), |e, row, column| {
+            let mut s = [0.0; 2];
+            let c = &c[row / m * n + column..][..e.len()];
+            outer_best(&w[e.clone()], &g[e], r[row], c, &mut s);
+            own.iter_mut().zip(s).for_each(|(o, s)| *o += s);
+        });
+    });
+    let out: &mut [f32] = bytemuck::cast_slice_mut(out);
+    out.fill(0.0);
+    for (k, at) in [(0, 0), (1, parts)] {
+        out[at] = sums.iter().map(|s| f64::from(s[k])).sum::<f64>() as f32;
+    }
+}
+
+#[inline(always)]
+fn outer_move<const F: bool>(w: &[f32], g: &[f32], keep: f32, by: f32, c: &[f32], out: &mut [f32]) {
+    for (((o, &w), &g), &c) in out.iter_mut().zip(w).zip(g).zip(c) {
+        *o = ma::<F>(-(by * c), g, keep * w);
+    }
+}
+widest_fma!(outer_move_best, outer_move,
+    (w: &[f32], g: &[f32], keep: f32, by: f32, c: &[f32], out: &mut [f32]));
+
+pub(super) fn outer_step(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
+    let (m, n) = (params[0] as usize, params[1] as usize);
+    let [len, mut rate, decay, over, size] = [2, 3, 4, 5, 6].map(|i| f32::from_bits(params[i]));
+    let [w, g, r, c, s] = [0, 1, 2, 3, 4].map(|i| floats(inputs[i]));
+    if size >= 0.0 {
+        rate *= least((s[0] / len).sqrt(), size);
+    }
+    let step = rate / least((s[1] / len).sqrt() * over, 1.0);
+    in_parts(bytemuck::cast_slice_mut(out), 1, |start, out| {
+        by_rows(n, start, start + out.len(), |e, row, column| {
+            let c = &c[row / m * n + column..][..e.len()];
+            let out = &mut out[e.start - start..e.end - start];
+            outer_move_best(&w[e.clone()], &g[e], 1.0 - rate * decay, step * r[row], c, out);
+        });
     });
 }

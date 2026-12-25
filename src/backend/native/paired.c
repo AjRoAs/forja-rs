@@ -136,16 +136,21 @@ FN float paired_over(idx what, float v) {
     return what == 0 ? v : what == 1 ? v * v : what == 2 ? 1.0f : 2 * v;
 }
 
-// Their sum over the other classes of a row. PARAM: rows, classes, lanes, what, margin, scale.
+// Their sum over the other classes of a row. PARAM: rows, classes, lanes, what, margin, scale, and whether the
+// sums of the slopes, without the scale, come after.
 KERNEL paired_margin(GLOBAL float *o, GLOBAL const float *x, GLOBAL const int *t, Params p) {
     ITEM;
-    idx n = PARAM(1), lanes = PARAM(2), row = i / lanes, right = (idx)t[row], what = PARAM(3);
-    float least = right < n ? x[row * n + right] : 0.0f, margin = AS_FLOAT(PARAM(4)), sum = 0;
+    idx n = PARAM(1), lanes = PARAM(2), row = i / lanes, right = row < PARAM(0) ? (idx)t[row] : 0, what = PARAM(3);
+    if (row >= PARAM(0)) return;
+    float least = right < n ? x[row * n + right] : 0.0f, margin = AS_FLOAT(PARAM(4)), sum = 0, slope = 0;
     for (idx j = i % lanes; j < n; j += lanes) {
-        float v = paired_over(what, margin - least + x[row * n + j]);
-        sum += j == right ? 0.0f : v;
+        float v = margin - least + x[row * n + j];
+        if (j == right) continue;
+        sum += paired_over(what, v);
+        slope += paired_over(what + 2, v);
     }
     o[i] = sum * AS_FLOAT(PARAM(5));
+    if (PARAM(6)) o[PARAM(0) * lanes + i] = slope;
 }
 
 // The gradient, with the sum of the slopes of each row. PARAM: classes, what, margin, scale, whether there is a
@@ -164,4 +169,42 @@ KERNEL paired_mix(GLOBAL float *o, GLOBAL const float *a, GLOBAL const float *b,
     ITEM;
     float w = AS_FLOAT(PARAM(2)), y = AS_FLOAT(PARAM(0)) * a[i] + AS_FLOAT(PARAM(1)) * b[i];
     o[i] = w != 0 ? y + w * c[i] : y;
+}
+
+// a x + b y^2 + c, without looking at x if a is 0.
+KERNEL paired_decay(GLOBAL float *o, GLOBAL const float *x, GLOBAL const float *y, Params p) {
+    ITEM;
+    float v = y[i], a = AS_FLOAT(PARAM(0)), z = AS_FLOAT(PARAM(1)) * (v * v) + AS_FLOAT(PARAM(2));
+    o[i] = a != 0 ? a * x[i] + z : z;
+}
+
+// Parts of the sums of w^2 and of (r c g)^2, over [batch, rows, columns] with r of [batch, rows] and c of
+// [batch, columns]: PARAM(3) of the first and as many of the second. PARAM: elements, rows, columns, parts.
+KERNEL paired_outer_sums(GLOBAL float *o, GLOBAL const float *w, GLOBAL const float *g, GLOBAL const float *r,
+                         GLOBAL const float *c, Params p) {
+    ITEM;
+    idx len = PARAM(0), m = PARAM(1), n = PARAM(2), parts = PARAM(3);
+    if (i >= parts) return;
+    float s = 0, t = 0;
+    for (idx e = i; e < len; e += parts) {
+        idx row = e / n;
+        float x = w[e], u = r[row] * c[row / m * n + e % n] * g[e];
+        s += x * x;
+        t += u * u;
+    }
+    o[i] = s;
+    o[parts + i] = t;
+}
+
+// A step of Adafactor, from those sums in s. PARAM: rows, columns, elements as a float, the rate, the penalty,
+// 1 / the threshold, the least root mean square of the weights, or a negative number if they do not count.
+KERNEL paired_outer_step(GLOBAL float *o, GLOBAL const float *w, GLOBAL const float *g, GLOBAL const float *r,
+                         GLOBAL const float *c, GLOBAL const float *s, Params p) {
+    ITEM;
+    idx m = PARAM(0), n = PARAM(1), row = i / n;
+    float len = AS_FLOAT(PARAM(2)), rate = AS_FLOAT(PARAM(3)), least = AS_FLOAT(PARAM(6));
+    float size = F(sqrt)(s[0] / len), clip = F(sqrt)(s[1] / len) * AS_FLOAT(PARAM(5));
+    if (least >= 0) rate *= size < least ? least : size;
+    if (clip < 1) clip = 1;
+    o[i] = w[i] * (1 - rate * AS_FLOAT(PARAM(4))) - rate / clip * (r[row] * c[row / m * n + i % n] * g[i]);
 }

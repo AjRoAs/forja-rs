@@ -334,9 +334,19 @@ pub(super) fn paste(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     });
 }
 
+pub(super) fn join(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
+    let (n, m) = (p[0] as usize, p[1] as usize);
+    lines(out, n + m, |row, dst| {
+        let (a, b) = dst.split_at_mut(n);
+        a.copy_from_slice(&xs[0][row * n..][..n]);
+        b.copy_from_slice(&xs[1][row * m..][..m]);
+    });
+}
+
 pub(super) fn select(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     let (n, m, inner) = (p[0] as usize, p[1] as usize, p[2] as usize);
-    let idx: Vec<usize> = (xs[1][..m].iter()).map(|&j| wrap(j as i32, n)).collect();
+    let first = if p[3] == 1 { 0 } else { i32::MIN };
+    let idx: Vec<usize> = (xs[1][..m].iter()).map(|&j| wrap((j as i32).max(first), n)).collect();
     if inner == 1 {
         lines(out, m, |o, dst| {
             let src = &xs[0][o * n..][..n];

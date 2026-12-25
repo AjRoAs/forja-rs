@@ -6,8 +6,8 @@ use std::prelude::v1::*;
 use super::{Given, Rule, Slots, l2, per_parameter};
 use crate::backend::Step;
 use crate::nn::Param;
-use crate::tensor::paired::mix;
-use crate::{DType, Tensor};
+use crate::tensor::paired::{Factored, factored, mix};
+use crate::{DType, Tensor, autocast};
 
 per_parameter!(AdaGrad, RmsProp, Adafactor, Lamb, Adan, Lion, Muon);
 
@@ -204,11 +204,22 @@ impl Rule for Adafactor {
             true => self.lr.min(1.0 / tf.sqrt()),
             false => self.lr,
         };
+        let beta2t = 1.0 - tf.powf(self.decay_rate);
+        let numbers = Factored {
+            keep: beta2t,
+            eps: self.eps1,
+            rate: rho,
+            decay: self.weight_decay,
+            threshold: self.clip_threshold,
+            scale: self.scale_parameter.then_some(self.eps2),
+        };
+        if let Some(done) = factored(p, g, bufs, numbers) {
+            return done;
+        }
         let alpha = match self.scale_parameter {
             true => &rms(p).maximum(&scalar(self.eps2, p)) * rho,
             false => scalar(rho, p),
         };
-        let beta2t = 1.0 - tf.powf(self.decay_rate);
         let mix = |old: Option<&Tensor>, new: Tensor| match old {
             Some(old) => &(old * beta2t) + &(new * (1.0 - beta2t)),
             None => new,
@@ -417,7 +428,7 @@ pub enum MuonLr {
 /// matrix, found with a Newton-Schulz iteration. Only for matrices: give the biases, norms and
 /// embeddings another optimizer through [`super::Groups`].
 ///
-/// PyTorch runs the iteration in `bfloat16`; forja runs it in `F32`.
+/// PyTorch always runs the iteration in `bfloat16`. forja runs its products in [`Muon::products`].
 pub struct Muon {
     pub lr: f32,
     /// Decoupled, with the rate before [`MuonLr`] scales it.
@@ -429,6 +440,9 @@ pub struct Muon {
     pub ns_steps: usize,
     pub eps: f32,
     pub adjust_lr: MuonLr,
+    /// The type of the products of the iteration, as in [`crate::autocast`]: `F32`, or `BF16` as in
+    /// PyTorch, several times as fast on a GPU. The sums stay in `F32`.
+    pub products: DType,
     slots: Slots,
 }
 
@@ -451,6 +465,7 @@ impl Muon {
             ns_steps: 5,
             eps: 1e-7,
             adjust_lr: MuonLr::Original,
+            products: DType::F32,
             slots: Slots::new(params),
         }
     }
@@ -514,7 +529,12 @@ impl Rule for Muon {
                 (update.reshape(&[1, rows, cols]), buf)
             })
             .unzip();
-        let x = self.orthogonalize(&Tensor::cat(&updates.iter().collect::<Vec<_>>(), 0));
+        let x = Tensor::cat(&updates.iter().collect::<Vec<_>>(), 0);
+        let x = match self.products {
+            // Or what the caller asked for.
+            DType::F32 => self.orthogonalize(&x),
+            ty => autocast(ty, || self.orthogonalize(&x)),
+        };
         let (r, c) = (rows as f32, cols as f32);
         let ratio = match self.adjust_lr {
             MuonLr::Original => (r / c).max(1.0).sqrt(),

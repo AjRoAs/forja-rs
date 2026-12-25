@@ -565,13 +565,68 @@ fn every_operation_is_one_kernel() {
             // How many hold goes to the host and comes back as where each group writes.
             let counting: &[&str] = match *want {
                 "move_compact" | "move_pick" | "move_spread" => &["move_count", "move_group", "move_place", "download", "upload"],
-                // The indices of the program, and those of a tensor held to the axis.
+                // The indices of the program.
                 "move_merge" | "move_add" => &["upload"],
-                "move_select" => &["upload", "binary_int", "max_i32_4s_fours", "min_i32_4s_fours"],
                 _ => &[],
             };
             let own = names.iter().filter(|n| !counting.contains(&n.as_str()));
             assert!(own.eq([want]), "{dev:?} ran {names:?}, not {want}");
+        }
+    }
+}
+
+/// Indices out of range cannot stop a GPU, which takes the nearest entry, also for their gradient.
+#[test]
+fn indices_out_of_range_take_the_nearest() {
+    let (_one, all) = devices();
+    for dev in all.into_iter().filter(|d| ["gpu", "cuda", "hip", "opencl"].iter().any(|p| d.id().starts_with(p))) {
+        let x = Tensor::from_vec((0..12).map(|v| v as f32).collect(), &[4, 3], &dev).requires_grad();
+        let at = Tensor::from_i32(vec![-3, 99, 1, i32::MIN, i32::MAX], &[5], &dev);
+        let y = x.take_axis(0, &at);
+        let row = |r: usize| (3 * r..3 * r + 3).map(|v| v as f32).collect::<Vec<_>>();
+        assert_eq!(y.to_vec(), [row(0), row(3), row(1), row(0), row(3)].concat(), "{dev:?}");
+        let g = y.sum().backward().get(&x).unwrap().to_vec();
+        assert_eq!(g, [2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0], "{dev:?}");
+        let z = x.take_axis(1, &at).to_vec();
+        assert_eq!(z[..5], [0.0, 2.0, 1.0, 0.0, 2.0], "{dev:?}");
+    }
+}
+
+/// Many tensors one after the other, of different lengths, against the same on the host.
+#[test]
+fn cat_of_many() {
+    let (_one, all) = devices();
+    for dev in all {
+        for axis in 0..3usize {
+            let sizes = [3usize, 1, 8, 2, 5, 1, 4];
+            let shape = |n: usize| -> Vec<usize> { (0..3).map(|d| if d == axis { n } else { [2, 7, 5][d] }).collect() };
+            let mut next = 0;
+            let parts: Vec<Tensor> = sizes
+                .iter()
+                .map(|&n| {
+                    let shape = shape(n);
+                    let len: usize = shape.iter().product();
+                    next += len;
+                    let data = (next - len..next).map(|v| v as f32).collect();
+                    Tensor::from_vec(data, &shape, &dev).requires_grad()
+                })
+                .collect();
+            let all: Vec<&Tensor> = parts.iter().collect();
+            let y = Tensor::cat(&all, axis as isize);
+            assert_eq!(y.shape(), shape(24), "{dev:?}");
+            let mut start = 0;
+            for (p, &n) in parts.iter().zip(&sizes) {
+                assert_eq!(y.narrow(axis as isize, start, n).to_vec(), p.to_vec(), "{dev:?}, axis {axis}");
+                start += n;
+            }
+            let ints: Vec<Tensor> = parts.iter().map(|p| p.detach().to_dtype(forja::DType::I32)).collect();
+            let z = Tensor::cat(&ints.iter().collect::<Vec<_>>(), axis as isize);
+            assert_eq!(z.to_dtype(forja::DType::F32).to_vec(), y.to_vec(), "{dev:?}, axis {axis}");
+            let slope = &y.detach() * 2.0;
+            let grads = y.backward_with(&slope);
+            for p in &parts {
+                assert_eq!(grads.get(p).unwrap().to_vec(), (&p.detach() * 2.0).to_vec(), "{dev:?}, axis {axis}");
+            }
         }
     }
 }

@@ -1328,6 +1328,11 @@ impl Tensor {
         if let &[only] = parts {
             return only.to_dtype(only.result());
         }
+        if parts.len() > 4
+            && let Some(y) = Tensor::cat_in_place(parts, axis)
+        {
+            return y;
+        }
         if parts.len() > 2 {
             // In halves: padding every part to the full size would cost parts x size.
             let (a, b) = parts.split_at(parts.len() / 2);
@@ -1369,6 +1374,48 @@ impl Tensor {
             out = Some(out.map_or(padded.clone(), |o| &o + &padded));
         }
         out.unwrap().to_dtype(dtype)
+    }
+
+    /// [`Tensor::cat`] of many tensors of one type, each written once into the result. `None` where the
+    /// device cannot write to a buffer that exists.
+    fn cat_in_place(parts: &[&Tensor], axis: isize) -> Option<Tensor> {
+        let first = parts[0];
+        let (d, dtype) = (first.axis(axis), first.dtype());
+        let own = |p: &&Tensor| p.dtype() == dtype && p.device() == first.device() && !p.is_empty();
+        if dtype.bits() != Some(32) || !parts.iter().all(own) {
+            return None;
+        }
+        let (outer, _, inner) = first.split_at_axis(d);
+        let sizes: Vec<usize> = parts.iter().map(|p| p.shape()[d]).collect();
+        for p in parts {
+            let (o, _, i) = p.split_at_axis(d);
+            assert_eq!((outer, inner), (o, i), "cat of {:?} and {:?} along axis {d}", first.shape(), p.shape());
+        }
+        let row = sizes.iter().sum::<usize>() * inner;
+        let view = |start: usize, n: usize| View {
+            offset: start * inner,
+            sizes: vec![outer, n * inner],
+            strides: vec![row, 1],
+        };
+        let backend = &first.device().0;
+        let mut buf = backend.scatter(&first.0.buf, &view(0, sizes[0]), outer * row);
+        let mut start = sizes[0];
+        for (p, &n) in parts.iter().zip(&sizes).skip(1) {
+            if !backend.write(&mut buf, &p.0.buf, &view(start, n)) {
+                return None;
+            }
+            start += n;
+        }
+        let mut shape = first.shape().to_vec();
+        shape[d] = start;
+        Some(Tensor::typed_op(buf, shape, dtype, parts, move |x, _, g| {
+            let mut start = 0;
+            let each = x.iter().zip(&sizes).map(|(x, &n)| {
+                start += n;
+                x.0.requires_grad.then(|| g.narrow(d as isize, start - n, n))
+            });
+            each.collect()
+        }))
     }
 
     // ---- reductions ----

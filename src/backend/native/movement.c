@@ -240,11 +240,20 @@ KERNEL move_paste(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const idx *b, Param
 
 // ---- entries of an axis ----
 
-// Entry b[j] of the middle axis of [outer, PARAM(0), PARAM(2)] as entry j of PARAM(1).
+// Rows of PARAM(0) words of a, each followed by one of PARAM(1) of b.
+KERNEL move_join(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const idx *b, Params p) {
+    ITEM;
+    idx n = PARAM(0), m = PARAM(1), row = i / (n + m), at = i - row * (n + m);
+    o[i] = at < n ? a[row * n + at] : b[row * m + at - n];
+}
+
+// Entry b[j] of the middle axis of [outer, PARAM(0), PARAM(2)] as entry j of PARAM(1). A negative one counts from
+// the end, or is entry 0 with PARAM(3).
 KERNEL move_select(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const int *b, Params p) {
     ITEM;
     idx n = PARAM(0), m = PARAM(1), inner = PARAM(2), q = i / inner;
-    o[i] = a[(q / m * n + move_wrap(b[q % m], n)) * inner + i % inner];
+    int j = b[q % m];
+    o[i] = a[(q / m * n + move_wrap(PARAM(3) && j < 0 ? 0 : j, n)) * inner + i % inner];
 }
 
 // a of [outer, PARAM(0), PARAM(2)], but for the entries j of its middle axis with c[j] > 0: those are

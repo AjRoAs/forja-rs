@@ -187,6 +187,8 @@ mod plan {
     /// Longest line that a team reads whole, and the parts of a longer one, in words.
     const WHOLE: usize = 8192;
     const PART: usize = 4096;
+    /// Elements of all lines that one launch reads in less time than another launch takes.
+    const LITTLE: usize = 16384;
     /// Parts that a GPU should have to work on, where lines are long enough to cut.
     const PARTS: usize = 2048;
 
@@ -244,7 +246,7 @@ mod plan {
             let [whole, part] = [WHOLE, PART].map(|v| v * per / 4);
             let chunk = if !rows {
                 COLUMN
-            } else if n <= whole && (n <= part / 4 || lines >= PARTS / 4 || stored.is_state()) {
+            } else if n * lines <= LITTLE || n <= whole && (n <= part / 4 || lines >= PARTS / 4 || stored.is_state()) {
                 n
             } else {
                 // Few long lines are cut further to occupy the GPU.

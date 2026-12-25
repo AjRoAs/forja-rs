@@ -19,8 +19,13 @@ impl Tensor {
         if shape.contains(&0) {
             return Tensor::zeros(&shape, self.device()).to_dtype(self.result());
         }
+        let on_host = idx.device().0.host(&idx.0.buf).is_some();
+        // A GPU has a kernel that also takes care of the range.
+        if !on_host && let Some(y) = self.direct_select(d, &idx, true) {
+            return y.reshape(&shape);
+        }
         let idx = idx.in_range(&[rows], || format!("axis {d} of {:?}", self.shape()));
-        if outer > 1 && let Some(y) = self.direct_select(d, &idx) {
+        if outer > 1 && let Some(y) = self.direct_select(d, &idx, false) {
             return y.reshape(&shape);
         }
         let idx = if outer == 1 {

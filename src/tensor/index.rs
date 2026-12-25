@@ -47,7 +47,7 @@ impl Tensor {
         assert!(fit, "index out of range for axis {d} of {:?}", self.shape());
         if outer > 1 && !idx.is_empty() {
             let at = Tensor::from_i32(idx.iter().map(|&i| i as i32).collect(), &[idx.len()], self.device());
-            if let Some(y) = self.direct_select(d, &at) {
+            if let Some(y) = self.direct_select(d, &at, false) {
                 return y;
             }
         }

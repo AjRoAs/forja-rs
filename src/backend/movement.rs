@@ -485,10 +485,16 @@ kernels! {
         }
         if (inside) { o[i] = b[at]; } else { o[i] = a[i]; }";
 
+    /// Rows of `n` words of `a`, each followed by one of `m` of `b`. Params: `n`, `m`.
+    join = "move_join", cpu::join, "u32", ["u32"; 2], "", "
+        let n = param(0u); let m = param(1u); let row = i / (n + m); let at = i - row * (n + m);
+        if (at < n) { o[i] = a[row * n + at]; } else { o[i] = b[row * m + at - n]; }";
+
     /// Entries `b` of the middle axis of `[outer, n, inner]`. Params: `n`, how many, `inner`.
     select = "move_select", cpu::select, "u32", ["u32", "i32"], WRAP, "
         let n = param(0u); let m = param(1u); let inner = param(2u); let q = i / inner;
-        o[i] = a[(q / m * n + wrap(b[q % m], n)) * inner + i % inner];";
+        let j = select(b[q % m], max(b[q % m], 0), param(3u) != 0u);
+        o[i] = a[(q / m * n + wrap(j, n)) * inner + i % inner];";
 
     /// `a` of `[outer, n, inner]`, but for the entries `j` with `c[j] > 0`: those are entry
     /// `c[j] - 1` of `b`, of `[outer, m, inner]`. Params: `n`, `m`, `inner`.
@@ -596,7 +602,12 @@ fn listed_fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> Opti
         ("move_paste", &[a, b]) if params.len() == 21 => {
             positive(0..4)? && positive(8..16)? && a >= out && reads(params[20], &params[12..16], &params[16..20], b)
         }
-        ("move_select", &[a, b]) if params.len() == 3 => {
+        ("move_join", &[a, b]) if params.len() == 2 => {
+            let row = p(0)?.checked_add(p(1)?)?;
+            let whole = row > 0 && u32::try_from(row).is_ok() && out.is_multiple_of(row);
+            whole && a >= out / row * p(0)? && b >= out / row * p(1)?
+        }
+        ("move_select", &[a, b]) if params.len() == 4 => {
             let (n, m) = (p(0)?, p(1)?);
             let (from, to) = (n.checked_mul(p(2)?)?, m.checked_mul(p(2)?)?);
             from > 0 && to > 0 && out.is_multiple_of(to) && b >= m && a >= (out / to).checked_mul(from)?

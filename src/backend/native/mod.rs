@@ -977,15 +977,7 @@ impl Backend for Native {
     }
 
     fn concat(&self, a: &Buf, b: &Buf, outer: usize, na: usize, nb: usize) -> Option<Buf> {
-        let row = na + nb;
-        let out: Buf = Arc::new(self.alloc(outer * row));
-        for (part, at, n) in [(a, 0, na), (b, na, nb)] {
-            let (sizes, [st]) = collapse(&[outer, n], [&[row, 1]]);
-            let p = view_params([outer * n, at, sizes.len()], sizes, [st]);
-            let groups = (outer * n).div_ceil(self.0.driver.group());
-            self.launch(SCATTER, &[raw(&out), raw(part)], p, groups);
-        }
-        Some(out)
+        self.custom(crate::backend::movement::join(), &[a, b], &[na as u32, nb as u32], outer * (na + nb))
     }
 
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {

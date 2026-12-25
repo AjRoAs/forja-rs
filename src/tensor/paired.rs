@@ -5,6 +5,7 @@
 use super::loss::Reduction;
 use super::*;
 pub(super) use crate::backend::paired::{Kind, Rows};
+use crate::backend::Statistic;
 use crate::backend::paired::{Over, Which, kernel};
 
 /// Values that one item of a GPU adds up, where there are many. They are far apart, so that the items
@@ -307,31 +308,34 @@ pub(super) fn margin(
     } as f32;
     let (margin, each) = (margin as f32, reduction == Reduction::None);
     let lanes = lanes(x, rows, classes);
-    let sums = move |x: &Tensor, targets: &Tensor, what: Over, scale: f32| {
-        let params = [
-            rows as u32,
-            classes as u32,
-            lanes as u32,
-            what as u32,
-            margin.to_bits(),
-            scale.to_bits(),
-        ];
-        Tensor::paired_kernel(Which::Margin, &[x, targets], &params, &[rows, lanes])
-    };
     let by_row = move |y: Tensor| if lanes > 1 { y.sum_axis(1) } else { y }.reshape(&[rows]);
     let (value, slope) = match p {
         1 => (Over::Value, Over::ValueSlope),
         _ => (Over::Square, Over::SquareSlope),
     };
-    let y = sums(x, &targets, value, scale)?;
-    let y = no_grad(|| if each { by_row(y) } else { y.sum() });
+    // With a gradient to come, the slopes are added up in the same pass.
+    let both = tracked(x);
+    let params = [
+        rows as u32,
+        classes as u32,
+        lanes as u32,
+        value as u32,
+        margin.to_bits(),
+        scale.to_bits(),
+        both as u32,
+    ];
+    let shape = [1 + both as usize, rows, lanes];
+    let sums = Tensor::paired_kernel(Which::Margin, &[x, &targets], &params, &shape)?;
+    let part = |k: usize| no_grad(|| sums.narrow(0, k, 1).reshape(&[rows, lanes]));
+    let slopes = both.then(|| part(1));
+    let y = no_grad(|| if each { by_row(part(0)) } else { part(0).sum() });
     profile::work(0, 4 * x.len());
     Some(Tensor::op(
         y.0.buf.clone(),
         y.shape().to_vec(),
         &[x],
         move |x, _, g| {
-            let slopes = sums(&x[0], &targets, slope, 1.0).map(by_row);
+            let slopes = slopes.clone().map(by_row);
             let params = [
                 classes as u32,
                 slope as u32,
@@ -362,4 +366,61 @@ pub(crate) fn mix([a, b, c]: [&Tensor; 3], [u, v, w]: [f32; 3]) -> Tensor {
     }
     let y = &(a * u) + &(b * v);
     if w == 0.0 { y } else { y + c * w }
+}
+
+/// The numbers of a step of [`crate::optim::Adafactor`].
+#[derive(Clone, Copy)]
+pub(crate) struct Factored {
+    /// How much of the means stays.
+    pub keep: f32,
+    /// Added to the squares.
+    pub eps: f32,
+    pub rate: f32,
+    pub decay: f32,
+    /// Largest root mean square of the update before the rate.
+    pub threshold: f32,
+    /// The rate is also multiplied by the root mean square of the weights, at least this.
+    pub scale: Option<f32>,
+}
+
+/// A step of Adafactor in few passes: the weights and the new state, from the old one or none.
+/// `None` where the device lacks some of the kernels, or for other types.
+pub(crate) fn factored(w: &Tensor, g: &Tensor, old: &[Tensor], f: Factored) -> Option<(Tensor, Vec<Tensor>)> {
+    if !plain(&[w, g]) || !old.is_empty() && !plain(&old.iter().collect::<Vec<_>>()) {
+        return None;
+    }
+    let rank = w.rank();
+    let keep = if old.is_empty() { 0.0 } else { f.keep };
+    let gain = 1.0 - keep;
+    // The mean of the squares of `n` elements with this norm, mixed with the old one.
+    let mean = |norm: &Tensor, n: usize, old: Option<&Tensor>, shape: &[usize]| {
+        let params = [keep, gain / n as f32, gain * f.eps].map(f32::to_bits);
+        Tensor::paired_kernel(Which::Decay, &[old.unwrap_or(norm), norm], &params, shape)
+    };
+    let (m, n) = match rank {
+        0 | 1 => (1, w.len()),
+        _ => (w.shape()[rank - 2], w.shape()[rank - 1]),
+    };
+    let (r, c, state) = if rank < 2 {
+        let v = mean(g, 1, old.first(), w.shape())?;
+        (Tensor::ones(&[1], w.device()), v.sqrt().recip(), vec![v])
+    } else {
+        let batch = &w.shape()[..rank - 2];
+        let row = g.aggregated(Statistic::Norm2, rank - 1, 1.0)?;
+        let row = mean(&row, n, old.first(), &[batch, &[m]].concat())?;
+        let col = g.aggregated(Statistic::Norm2, rank - 2, 1.0)?;
+        let col = mean(&col, m, old.get(1), &[batch, &[n]].concat())?;
+        let r = (&row / &row.mean_axis(-1)).sqrt().recip();
+        (r, col.sqrt().recip(), vec![row, col])
+    };
+    let len = w.len();
+    let parts = if w.in_host_memory() { 1 } else { len.div_ceil(EACH).max(BUSY.min(len.div_ceil(16))) };
+    let params = [len, m, n, parts].map(|v| v as u32);
+    let sums = Tensor::paired_kernel(Which::OuterSums, &[w, g, &r, &c], &params, &[2, parts])?;
+    let sums = if parts > 1 { sums.sum_axis(1) } else { sums };
+    let floats = [len as f32, f.rate, f.decay, 1.0 / f.threshold, f.scale.unwrap_or(-1.0)];
+    let params = [&[m as u32, n as u32][..], &floats.map(f32::to_bits)].concat();
+    let new = Tensor::paired_kernel(Which::OuterStep, &[w, g, &r, &c, &sums], &params, w.shape())?;
+    profile::work(6 * len, 4 * 7 * len);
+    Some((new, state))
 }

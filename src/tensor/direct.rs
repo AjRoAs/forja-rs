@@ -211,19 +211,21 @@ impl Tensor {
 
     // ---- entries of an axis ----
 
-    /// Entries `idx`, `I32` in range or counted from the end, of the axis `d`.
-    pub(super) fn direct_select(&self, d: usize, idx: &Tensor) -> Option<Tensor> {
+    /// Entries `idx`, `I32` in range, of the axis `d`. With `nearest` they may be out of it, and
+    /// then take the nearest one.
+    pub(super) fn direct_select(&self, d: usize, idx: &Tensor, nearest: bool) -> Option<Tensor> {
         let (outer, n, inner) = self.split_at_axis(d);
         let len = outer.checked_mul(idx.len())?.checked_mul(inner)?;
         if !self.is_word() || self.is_empty() || len == 0 || u32::try_from(len).is_err() {
             return None;
         }
-        let params = [n as u32, idx.len() as u32, inner as u32];
+        let params = [n as u32, idx.len() as u32, inner as u32, u32::from(nearest)];
         let buf = self.device().0.custom(kernels::select(), &[&self.0.buf, &idx.0.buf], &params, len)?;
         let mut shape = self.shape().to_vec();
         shape[d] = idx.len();
         let idx = idx.clone();
         Some(Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, _, g| {
+            let idx = if nearest { idx.in_range(&[n], || format!("{n} entries")) } else { idx.clone() };
             // Row by row, as if there were no axes before.
             let starts = Tensor::sequence(outer, 0, n as u32, g.device()).reshape(&[outer, 1]);
             let rows = (&starts + &idx.reshape(&[1, idx.len()])).reshape(&[outer * idx.len()]);

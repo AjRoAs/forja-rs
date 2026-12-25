@@ -177,8 +177,8 @@ fn real(k: u32) -> f32 { return bitcast<f32>(param(k)); }
 ";
 
 /// The kernels, in the order of [`Which`].
-fn all() -> &'static [Kernel; 7] {
-    static ALL: OnceLock<[Kernel; 7]> = OnceLock::new();
+fn all() -> &'static [Kernel; 10] {
+    static ALL: OnceLock<[Kernel; 10]> = OnceLock::new();
     ALL.get_or_init(|| {
         #[cfg(feature = "gpu")]
         let functions = [super::gpu::LN_FN, FUNCTIONS].concat();
@@ -259,14 +259,20 @@ fn all() -> &'static [Kernel; 7] {
                 cpu::margin,
                 &["f32", "u32"],
                 "
-        let n = param(1u); let lanes = param(2u); let row = i / lanes; let right = b[row];
+        let n = param(1u); let lanes = param(2u); let row = i / lanes;
+        if (row >= param(0u)) { return; }
+        let right = b[row];
         var low = 0.0;
         if (right < n) { low = a[row * n + right]; }
-        var sum = 0.0;
+        var sum = 0.0; var slopes = 0.0;
         for (var j = i % lanes; j < n; j += lanes) {
-            if (j != right) { sum += over(param(3u), real(4u) - low + a[row * n + j]); }
+            if (j == right) { continue; }
+            let v = real(4u) - low + a[row * n + j];
+            sum += over(param(3u), v);
+            slopes += over(param(3u) + 2u, v);
         }
-        o[i] = sum * real(5u);",
+        o[i] = sum * real(5u);
+        if (param(6u) != 0u) { o[param(0u) * lanes + i] = slopes; }",
             ),
             make(
                 "paired_margin_grad",
@@ -291,6 +297,43 @@ fn all() -> &'static [Kernel; 7] {
         if (real(2u) != 0.0) { y += real(2u) * c[i]; }
         o[i] = y;",
             ),
+            make(
+                "paired_decay",
+                cpu::decay,
+                &["f32"; 2],
+                "
+        var y = real(1u) * (b[i] * b[i]) + real(2u);
+        if (real(0u) != 0.0) { y += real(0u) * a[i]; }
+        o[i] = y;",
+            ),
+            make(
+                "paired_outer_sums",
+                cpu::outer_sums,
+                &["f32"; 4],
+                "
+        let len = param(0u); let m = param(1u); let n = param(2u); let parts = param(3u);
+        if (i >= parts) { return; }
+        var s = 0.0; var t = 0.0;
+        for (var j = i; j < len; j += parts) {
+            let row = j / n;
+            let u = c[row] * d[row / m * n + j % n] * b[j];
+            s += a[j] * a[j];
+            t += u * u;
+        }
+        o[i] = s;
+        o[parts + i] = t;",
+            ),
+            make(
+                "paired_outer_step",
+                cpu::outer_step,
+                &["f32"; 5],
+                "
+        let m = param(0u); let n = param(1u); let row = i / n;
+        var rate = real(3u);
+        if (real(6u) >= 0.0) { rate *= least(sqrt(e[0] / real(2u)), real(6u)); }
+        let clip = least(sqrt(e[1] / real(2u)) * real(5u), 1.0);
+        o[i] = a[i] * (1.0 - rate * real(4u)) - rate / clip * (c[row] * d[row / m * n + i % n] * b[i]);",
+            ),
         ]
     })
 }
@@ -310,13 +353,22 @@ pub(crate) enum Which {
     /// of a row, [`Rows`], `eps`.
     RowsGrad,
     /// Of `[rows, classes]` and the right class of each to `[rows, lanes]`. Params: rows, classes,
-    /// lanes, [`Over`], margin, scale.
+    /// lanes, [`Over`] without a slope, margin, scale, 1 for the sums of its slopes after them.
     Margin,
     /// Of `g`, the scores, the classes and the sum of the slopes of each row. Params: classes, [`Over`],
     /// margin, scale, 1 if `g` has an element for each row.
     MarginGrad,
     /// `u a + v b + w c`, without looking at `c` if `w` is 0. Params: `u`, `v`, `w`.
     Mix,
+    /// `u a + v b^2 + w`, without looking at `a` if `u` is 0. Params: `u`, `v`, `w`.
+    Decay,
+    /// Of weights and gradients of `[batch, rows, columns]`, `r` of `[batch, rows]` and `c` of
+    /// `[batch, columns]`: parts of the sum of the squares of the weights, and as many of that of `r c g`.
+    /// Params: elements, rows, columns, parts of each.
+    OuterSums,
+    /// A step of Adafactor, of the same and both sums. Params: rows, columns, and as floats the elements,
+    /// the rate, the penalty, 1 / the threshold, and the least size of the weights or a negative number.
+    OuterStep,
 }
 
 pub(crate) fn kernel(which: Which) -> &'static Kernel {
@@ -367,11 +419,13 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
                 && inputs[..3].iter().all(|&len| len >= out)
                 && inputs[3..].iter().all(|&len| len >= out.div_ceil(n))
         }
-        ("paired_margin", 2, 6) => {
-            let (rows, n, lanes) = (p(0)?, p(1)?, p(2)?);
+        ("paired_margin", 2, 7) => {
+            let (rows, n, lanes, both) = (p(0)?, p(1)?, p(2)?, p(6)?);
             lanes <= n
+                && p(3)? <= 1
+                && both <= 1
                 && steps(rows.checked_mul(n)?, lanes)
-                && rows.checked_mul(lanes)? == out
+                && rows.checked_mul(lanes)?.checked_mul(1 + both)? == out
                 && inputs[0] >= rows * n
                 && inputs[1] >= rows
         }
@@ -384,7 +438,28 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
                 && inputs[2] >= out / n
                 && inputs[3] >= out / n
         }
-        ("paired_mix", 3, 3) => each(out),
+        ("paired_mix", 3, 3) | ("paired_decay", 2, 3) => each(out),
+        ("paired_outer_sums", 4, 4) => {
+            let (len, m, n, parts) = (p(0)?, p(1)?, p(2)?, p(3)?);
+            let block = m.checked_mul(n)?;
+            block > 0
+                && len.is_multiple_of(block)
+                && steps(len, parts)
+                && parts.checked_mul(2)? == out
+                && inputs[..2].iter().all(|&l| l >= len)
+                && inputs[2] >= len / n
+                && inputs[3] >= len / m
+        }
+        ("paired_outer_step", 5, 7) => {
+            let (m, n) = (p(0)?, p(1)?);
+            let block = m.checked_mul(n)?;
+            block > 0
+                && out.is_multiple_of(block)
+                && inputs[..2].iter().all(|&l| l >= out)
+                && inputs[2] >= out / n
+                && inputs[3] >= out / m
+                && inputs[4] >= 2
+        }
         _ => return None,
     })
 }

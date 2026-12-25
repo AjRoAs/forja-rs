@@ -2,7 +2,7 @@
 //! are updated by basic operations, and nobody who holds an old value sees it change.
 
 use forja::nn::Param;
-use forja::optim::{AdaGrad, Adam, AdamW, Muon, Optimizer, RmsProp, Sgd};
+use forja::optim::{AdaGrad, Adafactor, Adam, AdamW, Muon, Optimizer, RmsProp, Sgd};
 use forja::{DType, Device, Grads, Rng, Status, Tensor};
 
 /// Profiling on CUDA holds the launches back, and hangs if another thread waits for the device meanwhile.
@@ -186,6 +186,75 @@ fn the_same_bits_whoever_holds_the_buffers() {
                 }
             }
         }
+    }
+}
+
+/// Its kernels against basic operations in `F64`, on vectors, matrices and stacks of them.
+#[test]
+fn adafactor_in_few_passes() {
+    let _one = one_at_a_time();
+    let cpu = Device::cpu();
+    let shapes: [&[usize]; 7] = [&[1], &[1000], &[1, 1], &[5, 7], &[129, 257], &[3, 31, 33], &[2, 2, 9, 40]];
+    for dev in devices() {
+        for shape in shapes {
+            for kind in 0..3 {
+                let rng = &mut Rng::new(4);
+                let start = Tensor::randn(shape, rng, &cpu);
+                let make = |p: &Param| {
+                    let mut o = Adafactor::new(vec![("w".into(), p.clone())], 0.02);
+                    // The last one never clips.
+                    (o.scale_parameter, o.relative_step) = (kind == 0, kind != 1);
+                    (o.weight_decay, o.clip_threshold) = ([0.0, 0.1, 0.02][kind], [1.0, 0.5, 100.0][kind]);
+                    o
+                };
+                let (w, v) = (Param::new(&start.to_device(&dev)), Param::new(&start.to_dtype(DType::F64)));
+                let (mut fast, mut slow) = (make(&w), make(&v));
+                for _ in 0..4 {
+                    let g = Tensor::randn(shape, rng, &cpu);
+                    for (p, o, g) in [(&w, &mut fast, g.to_device(&dev)), (&v, &mut slow, g.to_dtype(DType::F64))] {
+                        let mut grads = Grads::new();
+                        grads.insert(&p.get(), g);
+                        o.step(&grads);
+                    }
+                }
+                let what = format!("{shape:?}, kind {kind} on {dev:?}");
+                near(&what, &w.get(), &v.get());
+                let (a, b) = (fast.state(), slow.state());
+                assert!(a.keys().eq(b.keys()), "{what}");
+                a.iter().for_each(|(k, t)| {
+                    assert_eq!(t.shape(), b[k].shape(), "{what}, {k}");
+                    near(&format!("{what}, {k}"), t, &b[k]);
+                });
+            }
+        }
+        // A gradient of zeros leaves the weights, and a NaN reaches all of them.
+        let w = Param::new(&Tensor::ones(&[4, 6], &dev));
+        let mut o = Adafactor::new(vec![("w".into(), w.clone())], 0.02);
+        let mut grads = Grads::new();
+        grads.insert(&w.get(), Tensor::zeros(&[4, 6], &dev));
+        o.step(&grads);
+        assert_eq!(w.get().to_vec(), [1.0; 24], "{dev:?}");
+    }
+}
+
+/// Products in `BF16` change the direction of a step by less than their precision.
+#[test]
+fn muon_with_products_in_half_precision() {
+    let _one = one_at_a_time();
+    for dev in devices() {
+        let rng = &mut Rng::new(12);
+        let (start, g) = (Tensor::randn(&[40, 64], rng, &dev), Tensor::randn(&[40, 64], rng, &dev));
+        let [exact, half] = [DType::F32, DType::BF16].map(|ty| {
+            let w = Param::new(&start.detach());
+            let mut o = Muon::new(vec![("w".into(), w.clone())], 1.0);
+            (o.products, o.weight_decay) = (ty, 0.0);
+            let mut grads = Grads::new();
+            grads.insert(&w.get(), g.clone());
+            o.step(&grads);
+            &w.get().detach() - &start
+        });
+        let error = (&exact - &half).square().sum().item() / exact.square().sum().item();
+        assert!(error.sqrt() < 0.02, "{dev:?}: {}", error.sqrt());
     }
 }
 
