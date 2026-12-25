@@ -163,6 +163,12 @@ pub fn row_length(n: usize, right: Right) -> usize {
 
 /// `[rows from, to, columns from, to]` of a product, or none.
 type Area = [usize; 4];
+/// Products for the time of the panels: where, and by which block and how many.
+type Late = (Area, usize, usize);
+
+/// With more rows left than this, an LU multiplies by two blocks at a time: it reads and writes the
+/// rest of the matrix half as often.
+const LU_BY_TWO: usize = 2048;
 
 /// The steps that change a matrix for `l` and `u` in one, with its rows moved, and its right sides
 /// for the solutions, with panels in groups of `items`. Where a pivot is too small to divide by, `u`
@@ -186,60 +192,78 @@ pub fn steps(n: usize, right: Right, items: usize) -> Vec<Step> {
             });
         }
     };
-    let whole = |[top, bottom, left, end]: Area, k: usize| {
+    type Push<'a> = &'a mut dyn FnMut(Kernel, &[usize], usize);
+    // Subtracts what `blocks` blocks from `k` on have to do with an area.
+    let subtract = |push: Push, [top, bottom, left, end]: Area, k: usize, blocks: usize| {
         let (down, across) = ((bottom - top).div_ceil(64), (end - left).div_ceil(64));
-        (vec![k, 0, top, bottom, left, end, across], down * across)
+        let params = [k, 0, top, bottom, left, end, across, blocks];
+        push(Kernel::Product, &params, down * across);
     };
-    // The products of the block before that are left for the time of the panels.
-    let mut late: Area = [0; 4];
-    for k in (0..n).step_by(BLOCK) {
+    // Factors the columns of a block, next to the products that are late.
+    let factor = |push: Push, k: usize, late: Late| {
         let (left, b) = (n - k, BLOCK.min(n - k));
         let tall = left.next_power_of_two().max(1024);
         let width = (PANEL / tall).min(16);
-        let [top, bottom, from, to] = late;
+        let ([top, bottom, from, to], late_k, blocks) = late;
         let across = (to - from).div_ceil(64);
         let tiles = across * (bottom - top).div_ceil(items / 4);
         let panels = b.div_ceil(width);
         for i in 0..panels {
             let (some, next) = (tiles * i / panels, tiles * (i + 1) / panels);
-            let tile = [
-                top,
-                bottom,
-                from,
-                to,
-                across.max(1),
-                some,
-                k.saturating_sub(BLOCK),
-            ];
+            let tile = [top, bottom, from, to, across.max(1), some, late_k, blocks];
             let kernel = Kernel::Panel(tall / items, width, items);
-            push(
-                kernel,
-                &[&[k, i * width], &tile[..]].concat(),
-                1 + next - some,
-            );
+            let groups = 1 + next - some;
+            push(kernel, &[&[k, i * width], &tile[..]].concat(), groups);
             if i + 1 < panels {
                 push(Kernel::Others(width), &[k, i * width], left.div_ceil(256));
             }
         }
         push(Kernel::Inverses, &[k], 1);
-        let next = k + BLOCK;
+    };
+    // The end of the columns after a block, and the first one whose rows stay.
+    let ends = |k: usize| match right {
         // The identity fills up from the left, and only that part is worth computing.
-        let (to, moved) = match right {
-            Right::Identity => (first + next.min(n), first + k),
-            _ => (end, end + BLOCK),
-        };
-        push(Kernel::Rows, &[k, 0, 0, next, moved, 0], to.div_ceil(32));
-        late = [0; 4];
+        Right::Identity => (first + (k + BLOCK).min(n), first + k),
+        _ => (end, end + BLOCK),
+    };
+    const NEVER: usize = u32::MAX as usize;
+    let mut late: Late = ([0; 4], 0, 1);
+    let mut k = 0;
+    while k < n {
+        factor(&mut push, k, late);
+        let mut next = k + BLOCK;
+        let (mut to, stay) = ends(k);
+        push(Kernel::Rows, &[k, 0, 0, next, stay, 0], to.div_ceil(32));
+        let blocks = 1 + (n - k > LU_BY_TWO) as usize;
+        if blocks == 2 {
+            // The columns after the second block have not seen the first one yet, except for its own
+            // rows. Those of the second one have to before they can be solved.
+            let second = next;
+            next += BLOCK;
+            subtract(&mut push, [second, n, second, next], k, 1);
+            factor(&mut push, second, ([0; 4], 0, 1));
+            let (end, stay) = ends(second);
+            to = end;
+            push(
+                Kernel::Rows,
+                &[second, 0, 0, NEVER, stay, 0],
+                to.div_ceil(32),
+            );
+            subtract(&mut push, [second, next, next, to], k, 1);
+            let params = [second, 0, next / 32, next, 0, 0];
+            push(Kernel::Rows, &params, (to - next).div_ceil(32));
+        }
+        late.0 = [0; 4];
         if next < n {
             let ahead = (next + BLOCK).min(n);
-            let (params, groups) = whole([next, n, next, ahead], k);
-            push(Kernel::Product, &params, groups);
+            subtract(&mut push, [next, n, next, ahead], k, blocks);
             // Between the matrix and its right sides there is nothing.
             let from = if ahead == n { first } else { ahead };
             if from < to {
-                late = [next, n, from, to];
+                late = ([next, n, from, to], k, blocks);
             }
         }
+        k = next;
     }
     if right != Right::None {
         for k in (0..n).step_by(BLOCK).rev() {
@@ -249,8 +273,7 @@ pub fn steps(n: usize, right: Right, items: usize) -> Vec<Step> {
                 (end - first).div_ceil(32),
             );
             if k > 0 {
-                let (params, groups) = whole([0, k, first, end], k);
-                push(Kernel::Product, &params, groups);
+                subtract(&mut push, [0, k, first, end], k, 1);
             }
         }
     }
@@ -1082,14 +1105,16 @@ fn panel(per_item: usize, width: usize, items: usize, teams: bool) -> Source {
     }
 }
 
-/// A tile of `items / 4` rows and 64 columns of `w[i, j] -= w[i, k..k + 64] w[k..k + 64, j]`, for the
-/// groups that a panel does not need. While one half is multiplied the other one is on its way.
+/// A tile of `items / 4` rows and 64 columns of `w[i, j] -= w[i, k..e] w[k..e, j]`, for one or two
+/// blocks and for the groups that a panel does not need. While one half of a block is multiplied the
+/// other one is on its way. Items with 8 x 8 values instead of 4 x 4 were faster for 4096 columns,
+/// but slower for 2048 and fewer.
 fn tile(items: usize) -> String {
     let down = items / 16;
     let mut s = String::new();
     put!(
         s,
-        "idx stride = PARAM(1); idx k = PARAM(10); idx number = team - 1u + PARAM(9); idx ends = (PARAM(7) + 3u) / 4u;"
+        "idx stride = PARAM(1); idx number = team - 1u + PARAM(9); idx ends = (PARAM(7) + 3u) / 4u;"
     );
     put!(
         s,
@@ -1112,6 +1137,10 @@ fn tile(items: usize) -> String {
         s,
         "idx r = i0 + lane % {down}u * 4u; idx x_at = lane / {down}u * {}u + lane % {down}u; idx y_at = lane / 16u % 8u * 64u + lane % 16u;",
         4 * down
+    );
+    put!(
+        s,
+        "for (idx block = 0u; block < PARAM(11); block++) {{ idx k = PARAM(10) + block * 64u;"
     );
     let fetch = |b: &str, half: usize| {
         let mut s = String::new();
@@ -1146,7 +1175,7 @@ fn tile(items: usize) -> String {
     );
     put!(
         s,
-        "{}{}{}{}{}{multiply}{}{multiply}",
+        "{}{}{}{}{}{multiply}{}{multiply}}}",
         block("b"),
         fetch("b", 0),
         share("b"),
@@ -1437,8 +1466,8 @@ to = to * stride + col / 4u;
     }
 }
 
-/// Tiles of 64 x 64 of `w[i, j] -= w[i, k..k + 64] w[k..k + 64, j]`. Parameters 4 to 8: rows from and
-/// to, columns from and to, and tiles in a row.
+/// Tiles of 64 x 64 of `w[i, j] -= w[i, k..e] w[k..e, j]`. Parameters 4 to 9: rows from and to,
+/// columns from and to, tiles in a row, and blocks between `k` and `e`.
 fn product() -> Source {
     let mut s = String::new();
     put!(
@@ -1456,7 +1485,7 @@ fn product() -> Source {
     );
     put!(
         s,
-        "for (idx part = 0u; part < 64u; part += 32u) {{\n{}",
+        "for (idx part = 0u; part < PARAM(9) * 64u; part += 32u) {{\n{}",
         block("b")
     );
     put!(
