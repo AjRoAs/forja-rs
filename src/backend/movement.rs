@@ -1,5 +1,5 @@
 //! Direct contiguous operations; other layouts and backends use the tensor composition.
-use super::{Kernel, Wgsl};
+use super::{Backend, Buf, Kernel, Shader, Wgsl};
 use std::prelude::v1::*;
 use std::sync::{Arc, OnceLock};
 #[path = "cpu_movement.rs"]
@@ -101,6 +101,7 @@ pub(crate) fn named(name: &str) -> Option<&'static Kernel> {
         "move_compact" => Some(&compaction()[2]),
         "move_pick" => Some(&compaction()[3]),
         "move_spread" => Some(&compaction()[4]),
+        "move_tile" => Some(tile()),
         _ => listed(name),
     }
 }
@@ -243,6 +244,49 @@ fn combine(op: u32, w: f32, v: f32) -> f32 {{
     })
 }
 
+/// Words that a group of [`tile`] shares, and what it needs with the rest, in bytes.
+const TILE: usize = 8192;
+const SHARED: u32 = 4 * (8192 + 2 * 256);
+
+/// [`scatter`] and [`put`] (operation 3) with some neighbouring columns in the shared memory of each
+/// group. Params: those of [`scatter`] and how many columns. For WGSL it is a whole shader:
+/// [`by_tiles`].
+fn tile() -> &'static Kernel {
+    static K: OnceLock<Kernel> = OnceLock::new();
+    K.get_or_init(|| Kernel {
+        name: "move_tile".into(),
+        c: Some(SOURCE.into()),
+        ptx: Some(PTX.into()),
+        ..Default::default()
+    })
+}
+
+/// Runs [`tile`] with the params of [`scatter`], if the columns fit in the shared memory of a GPU.
+pub(crate) fn by_tiles(device: &dyn Backend, inputs: &[&Buf], params: [u32; 5], out: usize) -> Option<Buf> {
+    let [n, _, _, _, columns] = params;
+    // Fewer rows would leave fewer launched groups than tiles.
+    if !(16..=TILE as u32 / 2).contains(&n) || device.host(inputs[0]).is_some() {
+        return None;
+    }
+    let mut width = 16;
+    while n * width > TILE as u32 {
+        width /= 2;
+    }
+    let params = [&params[..], &[width]].concat();
+    let shader = Shader {
+        name: "move_tile",
+        output: "u32",
+        inputs: &["u32", "i32", "u32"],
+        source: &|| include_str!("gpu/move_tile.wgsl").into(),
+    };
+    let tiles = columns.div_ceil(width);
+    let high = tiles.div_ceil(1 << 15);
+    if device.shared_memory().is_some_and(|bytes| bytes >= SHARED) {
+        return device.dispatch(&shader, inputs, &params, out, [tiles.div_ceil(high), high, 1]);
+    }
+    device.custom(tile(), inputs, &params, out)
+}
+
 /// Whether a launch stays inside its buffers, for a server that runs kernels by name.
 pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> Option<bool> {
     let p = |k: usize| params.get(k).map(|&v| v as usize);
@@ -277,6 +321,11 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
                 && a >= out
                 && b >= from
                 && c >= from
+        }
+        ("move_tile", &[a, b, c]) if params.len() == 6 && p(3)? <= 3 => {
+            let (n, width) = (p(0)?, p(5)?);
+            let op = [params[0], params[1], params[2], 0, params[4]];
+            [1, 2, 4, 8, 16].contains(&width) && n * width <= TILE && fits("move_scatter", &[a, b, c], &op, out)?
         }
         ("move_count", &[a]) if params.len() == 1 => a >= p(0)?.div_ceil(4),
         ("move_roll", &[a]) if params.len() == 3 => {

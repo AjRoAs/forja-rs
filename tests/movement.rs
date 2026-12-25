@@ -266,6 +266,54 @@ fn entries_of_an_axis() {
     }
 }
 
+/// Rows, values and columns around what a group holds of them, in each layout, against a loop.
+#[test]
+fn scatters_of_every_size() {
+    let (_one, devices) = devices();
+    for dev in &devices {
+        let mut rng = Rng::new(6);
+        for (n, m, columns) in [(1, 9, 5), (15, 16, 33), (16, 1, 17), (17, 40, 100), (512, 33, 31), (513, 700, 9), (4096, 65, 3), (4097, 65, 3), (3, 300, 2100)] {
+            for (first, shape) in [(true, [columns, n]), (false, [n, columns])] {
+                let axis = usize::from(first);
+                let mut part = shape;
+                part[axis] = m;
+                // Whether counted from the start or the end.
+                let idx: Vec<i32> = (0..m * columns).map(|_| rng.below(2 * n) as i32 - n as i32).collect();
+                let own = awkward(n * columns, 7);
+                let values = awkward(m * columns, 8);
+                let x = Tensor::from_vec(own.clone(), &shape, dev);
+                let v = Tensor::from_vec(values.clone(), &part, dev);
+                let at_each = Tensor::from_i32(idx.clone(), &part, dev);
+                let run = |f: &dyn Fn(f32, f32) -> f32| {
+                    let mut out = own.clone();
+                    for (i, (&j, &v)) in idx.iter().zip(&values).enumerate() {
+                        let mut c = coords(i, &part);
+                        c[axis] = j.rem_euclid(n as i32) as usize;
+                        let e = at(&c, &shape);
+                        out[e] = f(out[e], v);
+                    }
+                    out
+                };
+                let what = format!("{m} into {n} in {columns} columns on {dev:?}");
+                let a = axis as isize;
+                bits(&what, &x.scatter_along_axis(a, &at_each, &v, false), &shape, &run(&|_, v| v));
+                let check = |name: &str, y: Tensor, want: Vec<f32>| {
+                    for (i, (g, w)) in y.to_vec().iter().zip(&want).enumerate() {
+                        let same = g == w || g.is_nan() && w.is_nan() || (g - w).abs() < 1e-5;
+                        assert!(same, "{name}[{i}] of {what}: {g}, not {w}");
+                    }
+                };
+                check("sum", x.scatter_along_axis(a, &at_each, &v, true), run(&|a, v| a + v));
+                let keep = |larger: bool| {
+                    move |a: f32, v: f32| if a.is_nan() || v.is_nan() { f32::NAN } else if larger { a.max(v) } else { a.min(v) }
+                };
+                check("max", x.scatter_reduce(a, &at_each, &v, ScatterReduce::Max, true), run(&keep(true)));
+                check("min", x.scatter_reduce(a, &at_each, &v, ScatterReduce::Min, true), run(&keep(false)));
+            }
+        }
+    }
+}
+
 #[test]
 fn masks_choose_across_the_blocks_of_a_device() {
     let (_one, devices) = devices();
@@ -424,8 +472,8 @@ fn every_operation_is_one_kernel() {
             ("move_triangle", &|| x.tril(0)),
             ("move_take", &|| x.take_along_axis(1, &at)),
             ("move_roll", &|| x.roll(&[3], &[1])),
-            ("move_scatter", &|| x.scatter_along_axis(1, &at, &y, true)),
-            ("move_put", &|| x.scatter_along_axis(1, &at, &y, false)),
+            ("move_tile", &|| x.scatter_along_axis(1, &at, &y, true)),
+            ("move_tile", &|| x.scatter_along_axis(1, &at, &y, false)),
             ("move_compact", &|| mask.nonzero()[0].clone()),
             ("move_pick", &|| x.mask_select(&mask)),
             ("move_spread", &|| x.mask_scatter(&mask, &values)),
@@ -446,7 +494,7 @@ fn every_operation_is_one_kernel() {
         for (want, f) in cases {
             let run = || no_grad(|| f().device().sync().unwrap());
             let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
-            let bare = |k: &str| k.trim_start_matches("custom_").to_string();
+            let bare = |k: &str| k.trim_start_matches("custom_").trim_start_matches("shader_").to_string();
             let names: Vec<String> = report.kernels.iter().map(|k| bare(&k.kernel)).collect();
             // How many hold goes to the host and comes back as where each group writes.
             let counting: &[&str] = match *want {

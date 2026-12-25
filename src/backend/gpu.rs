@@ -2588,6 +2588,9 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
         self.lstm_sequence(z, w, state, s)
     }
 
+    fn shared_memory(&self) -> Option<u32> {
+        Some(self.device.limits().max_compute_workgroup_storage_size)
+    }
     fn dispatch(
         &self,
         s: &Shader,

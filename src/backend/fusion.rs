@@ -566,6 +566,9 @@ impl Backend for Fuser {
     fn as_any(&self) -> Option<&dyn Any> {
         self.inner.as_any()
     }
+    fn shared_memory(&self) -> Option<u32> {
+        self.inner.shared_memory()
+    }
     fn upload(&self, words: Vec<u32>) -> Buf {
         self.inner.upload(words)
     }

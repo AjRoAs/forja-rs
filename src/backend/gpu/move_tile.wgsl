@@ -1,0 +1,61 @@
+// As `move_tile` in native/movement.c. Params: n, m, inner, operation, columns, width.
+var<workgroup> tile: array<u32, 8192>;
+var<workgroup> into: array<u32, 256>;
+var<workgroup> stage: array<u32, 256>;
+
+fn wrap(j: i32, n: u32) -> u32 {
+    let k = select(j, j + i32(n), j < 0);
+    return u32(clamp(k, 0, i32(n) - 1));
+}
+fn is_nan(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }
+fn combine(op: u32, own: u32, value: u32) -> u32 {
+    if (op == 3u) { return value; }
+    let w = bitcast<f32>(own);
+    let v = bitcast<f32>(value);
+    if (op == 0u) { return bitcast<u32>(w + v); }
+    if (op == 1u) { return select(own, value, v > w || is_nan(v)); }
+    return select(own, value, v < w || is_nan(v));
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>,
+        @builtin(local_invocation_index) lane: u32) {
+    let n = p[0]; let m = p[1]; let inner = p[2]; let op = p[3]; let columns = p[4]; let width = p[5];
+    let w = lane % width; let r = lane / width; let rows = 256u / width;
+    let col = (group.y * groups.x + group.x) * width + w;
+    let live = col < columns;
+    let base = col / inner * n * inner + col % inner;
+    let first = col / inner * m * inner + col % inner;
+    if (live) {
+        for (var j = r; j < n; j += rows) { tile[j * width + w] = a[base + j * inner]; }
+    }
+    var at = 0u;
+    var v = 0u;
+    if (live && r < m) {
+        at = wrap(b[first + r * inner], n);
+        v = c[first + r * inner];
+    }
+    for (var k = 0u; k < m; k += rows) {
+        workgroupBarrier();
+        into[lane] = at * width + w;
+        stage[lane] = v;
+        workgroupBarrier();
+        // The next ones are on their way while these are applied.
+        let next = k + rows + r;
+        if (live && next < m) {
+            at = wrap(b[first + next * inner], n);
+            v = c[first + next * inner];
+        }
+        if (live && r == 0u) {
+            let count = min(m - k, rows);
+            for (var s = 0u; s < count; s++) {
+                let e = into[s * width + w];
+                tile[e] = combine(op, tile[e], stage[s * width + w]);
+            }
+        }
+    }
+    workgroupBarrier();
+    if (live) {
+        for (var j = r; j < n; j += rows) { o[base + j * inner] = tile[j * width + w]; }
+    }
+}

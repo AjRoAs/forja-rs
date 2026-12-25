@@ -314,3 +314,55 @@ KERNEL move_fold(GLOBAL float *o, GLOBAL const float *a, Params p) {
     }
     o[i] = sum;
 }
+
+// ---- scatter with shared memory ----
+
+#ifdef __OPENCL_VERSION__
+#define SHARED __local
+#define WAIT barrier(CLK_LOCAL_MEM_FENCE)
+#else
+#define SHARED __shared__
+#define WAIT __syncthreads()
+#endif
+
+// What move_scatter does, or move_put for PARAM(3) == 3, but a group holds PARAM(5) neighbouring
+// columns in shared memory. Every item reads ahead, PARAM(5) of them apply what was read in order, and
+// each element of the result is written once: the writes to random rows never reach the memory of the
+// device. PARAM(4): columns.
+KERNEL move_tile(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const int *b, GLOBAL const idx *c, Params p) {
+    SHARED idx tile[8192];
+    SHARED idx to[GROUP];
+    SHARED idx from[GROUP];
+    idx n = PARAM(0), m = PARAM(1), inner = PARAM(2), op = PARAM(3), columns = PARAM(4), width = PARAM(5);
+    idx lane = LOCAL_ID, w = lane % width, r = lane / width, rows = GROUP / width, col = GROUP_ID * width + w;
+    if (GROUP_ID * width >= columns) return;
+    int live = col < columns;
+    idx base = col / inner * n * inner + col % inner, first = col / inner * m * inner + col % inner;
+    if (live) for (idx j = r; j < n; j += rows) tile[j * width + w] = a[base + j * inner];
+    idx at = 0, v = 0;
+    if (live && r < m) {
+        at = move_wrap(b[first + r * inner], n);
+        v = c[first + r * inner];
+    }
+    for (idx k = 0; k < m; k += rows) {
+        WAIT;
+        to[lane] = at * width + w;
+        from[lane] = v;
+        WAIT;
+        // The next ones are on their way while these are applied.
+        idx next = k + rows + r;
+        if (live && next < m) {
+            at = move_wrap(b[first + next * inner], n);
+            v = c[first + next * inner];
+        }
+        if (live && r == 0) {
+            idx count = m - k < rows ? m - k : rows;
+            for (idx s = 0; s < count; ++s) {
+                idx e = to[s * width + w], x = from[s * width + w];
+                tile[e] = op == 3 ? x : AS_BITS(move_combine(op, AS_FLOAT(tile[e]), AS_FLOAT(x)));
+            }
+        }
+    }
+    WAIT;
+    if (live) for (idx j = r; j < n; j += rows) o[base + j * inner] = tile[j * width + w];
+}

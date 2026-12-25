@@ -1172,7 +1172,7 @@ mod tests {
         // Without the macro that makes some of them.
         let count = |start: &str| convolutions.matches(start).count();
         let own = count("\nKERNEL ") - count("\nKERNEL BOUNDS name(") + count("\nDENSE(");
-        for (source, kernels) in [(SOURCE, KERNELS.len()), (&blocks, 8), (&fft, 11), (&convolutions, own), (&movement, 9)] {
+        for (source, kernels) in [(SOURCE, KERNELS.len()), (&blocks, 8), (&fft, 11), (&convolutions, own), (&movement, 24)] {
             let code = rtc.compile_source(source, &[HIP_BOUND]).unwrap();
             let key = b".private_segment_fixed_size";
             let sizes: Vec<u8> = (0..code.len().saturating_sub(key.len()))

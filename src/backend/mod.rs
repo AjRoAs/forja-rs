@@ -568,6 +568,10 @@ pub trait Backend: Send + Sync {
     fn as_any(&self) -> Option<&dyn Any> {
         None
     }
+    /// Bytes that the invocations of a workgroup of a [`Shader`] may share, on a backend that runs them.
+    fn shared_memory(&self) -> Option<u32> {
+        None
+    }
     /// The memory of the device, if it can tell. `free` is what this process can still take.
     fn memory(&self) -> Option<crate::DeviceMemory> {
         None

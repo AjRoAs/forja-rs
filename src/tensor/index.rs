@@ -252,9 +252,11 @@ impl Tensor {
         }
         let ([n, m, inner], idx) = self.columns_along(axis, idx)?;
         let src = src.narrow_to(idx.shape());
-        let params = [n, m, inner, (self.len() / n as usize) as u32];
-        let bufs = [&self.0.buf, &idx.0.buf, &src.0.buf];
-        let buf = self.device().0.custom(crate::backend::movement::put(), &bufs, &params, self.len())?;
+        let columns = (self.len() / n as usize) as u32;
+        let (device, bufs) = (&*self.device().0, [&self.0.buf, &idx.0.buf, &src.0.buf]);
+        let kernel = crate::backend::movement::put();
+        let buf = crate::backend::movement::by_tiles(device, &bufs, [n, m, inner, 3, columns], self.len())
+            .or_else(|| device.custom(kernel, &bufs, &[n, m, inner, columns], self.len()))?;
         let a = axis as isize;
         let y = Tensor::typed_op(buf, self.shape().to_vec(), self.dtype(), &[self, &src], move |x, _, g| {
             // Which row of the values stayed in each element, from 1 on, or 0 where none landed.
@@ -298,7 +300,9 @@ impl Tensor {
         let kernel = crate::backend::movement::scatter();
         let bufs = [&self.0.buf, &idx.0.buf, &src.0.buf];
         let params = [n, m, inner, code, columns];
-        let buf = self.device().0.custom(kernel, &bufs, &params, self.len())?;
+        let device = &*self.device().0;
+        let buf = crate::backend::movement::by_tiles(device, &bufs, params, self.len())
+            .or_else(|| device.custom(kernel, &bufs, &params, self.len()))?;
         let a = axis as isize;
         let y = Tensor::typed_op(buf, self.shape().to_vec(), DType::F32, &[self, &src], move |x, y, g| {
             if code == 0 {
