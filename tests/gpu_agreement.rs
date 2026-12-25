@@ -792,3 +792,83 @@ fn positions_of_the_largest_agree_with_a_loop() {
         }
     }
 }
+
+/// Products of matrices of whole numbers, which are exact: every size around the edges of a tile, of a
+/// group and of a part of the inner axis, stored in any order, with several matrices.
+#[test]
+fn products_of_whole_numbers_are_exact() {
+    let sizes = [
+        [1, 5, 7, 6],
+        [3, 64, 16, 128],
+        [2, 65, 17, 129],
+        [1, 127, 34, 131],
+        [2, 66, 4, 37],
+        [1, 33, 1, 260],
+        [1, 130, 130, 5],
+        [5, 40, 300, 33],
+        [1, 40, 1029, 36],
+        [1, 33, 4096, 47],
+        [1, 260, 100, 257],
+        [40, 7, 12, 9],
+    ];
+    for dev in devices() {
+        for [batch, m, k, n] in sizes {
+            for (ta, tb) in [(false, false), (true, false), (false, true), (true, true)] {
+                let numbers = |step: usize| (0..batch * m.max(n) * k).map(move |i| ((i * step + i / 7) % 9) as f32 - 4.0);
+                let (a, b): (Vec<f32>, Vec<f32>) =
+                    (numbers(5).take(batch * m * k).collect(), numbers(7).take(batch * k * n).collect());
+                let mut want = vec![0.0f32; batch * m * n];
+                for (at, y) in want.iter_mut().enumerate() {
+                    let (z, i, j) = (at / (m * n), at / n % m, at % n);
+                    *y = (0..k)
+                        .map(|l| {
+                            let x = a[z * m * k + if ta { l * m + i } else { i * k + l }];
+                            x * b[z * k * n + if tb { j * k + l } else { l * n + j }]
+                        })
+                        .sum();
+                }
+                let shape = |rows: usize, columns: usize, turned| if turned { [batch, columns, rows] } else { [batch, rows, columns] };
+                let a = Tensor::from_vec(a, &shape(m, k, ta), &dev);
+                let b = Tensor::from_vec(b, &shape(k, n, tb), &dev);
+                let got = a.matmul_transposed(&b, ta, tb).to_vec();
+                let wrong = got.iter().zip(&want).position(|(g, w)| g != w);
+                assert_eq!(wrong, None, "{dev:?} {batch}x{m}x{k}x{n} {ta} {tb}");
+            }
+        }
+    }
+}
+
+/// An infinity or a NaN reaches its own row or column and no other, also next to the end of the axes.
+#[test]
+fn products_keep_infinities_in_their_row() {
+    for dev in devices() {
+        for (m, k, n) in [(70, 50, 130), (64, 48, 128)] {
+            let mut a = vec![1.0f32; m * k];
+            let mut b = vec![1.0f32; k * n];
+            a[(m - 1) * k + k - 1] = f32::INFINITY;
+            b[(k - 1) * n + n - 1] = f32::NAN;
+            let y = Tensor::from_vec(a, &[m, k], &dev).matmul(&Tensor::from_vec(b, &[k, n], &dev)).to_vec();
+            for (at, v) in y.iter().enumerate() {
+                let right = match (at / n == m - 1, at % n == n - 1) {
+                    (_, true) => v.is_nan(),
+                    (true, _) => *v == f32::INFINITY,
+                    _ => *v == k as f32,
+                };
+                assert!(right, "{dev:?} {m}x{k}x{n}: {v} at {}, {}", at / n, at % n);
+            }
+        }
+    }
+}
+
+/// The kernel with tiles in shared memory, 3 times faster than one that reads its operands in place.
+#[test]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn vulkan_products_go_through_shared_memory() {
+    for dev in devices().into_iter().filter(|d| d.id().starts_with("gpu")) {
+        let mut rng = Rng::new(28);
+        let x = Tensor::randn(&[301, 303], &mut rng, &dev);
+        let (_, report) = forja::profile::Profile::new(&dev).run(|| x.matmul_transposed(&x, true, false).to_vec()).unwrap();
+        let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+        assert!(names.iter().any(|n| n.starts_with("product_")), "{dev:?} ran {names:?}");
+    }
+}

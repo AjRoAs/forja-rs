@@ -28,6 +28,7 @@ mod aggregate;
 mod conv;
 mod layers;
 mod recurrent;
+mod product;
 mod resample;
 mod softmax;
 mod units;
@@ -859,10 +860,17 @@ impl Gpu {
     }
 
     fn pipeline(&self, key: &str, source: String) -> wgpu::ComputePipeline {
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let desc = wgpu::ShaderModuleDescriptor {
             label: Some(key),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
-        });
+        };
+        let own = key.starts_with(product::PRODUCT);
+        let module = if own {
+            // SAFETY: see `PRODUCT`.
+            unsafe { self.device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
+        } else {
+            self.device.create_shader_module(desc)
+        };
         let factor = key.starts_with(factor::FACTOR);
         let layout = factor.then(|| {
             self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -877,7 +885,7 @@ impl Gpu {
             module: &module,
             entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory: !factor && !key.starts_with(order::ORDER),
+                zero_initialize_workgroup_memory: !factor && !key.starts_with(order::ORDER) && !own,
                 ..Default::default()
             },
             cache: self.compiled.as_ref().map(|c| &c.0),
@@ -2451,79 +2459,7 @@ impl Backend for Gpu {
         {
             return y;
         }
-        let MatMul {
-            batch,
-            m,
-            k,
-            n,
-            ta,
-            tb,
-        } = d;
-        if tb && m >= 128 && k * n >= 1 << 19 {
-            // Neighbouring invocations would read values `k` apart, 2 to 5 times slower than
-            // transposing first.
-            let view = View {
-                offset: 0,
-                sizes: vec![batch, k, n],
-                strides: vec![k * n, 1, k],
-            };
-            return self.matmul(a, &self.gather(b, &view), MatMul { tb: false, ..d });
-        }
-        let (parts, step) = split_inner(&d);
-        let size = [n.div_ceil(32), m.div_ceil(32), batch * parts];
-        assert!(
-            size.iter().all(|&s| s <= MAX_GROUPS),
-            "matmul {d:?} is too large for one dispatch"
-        );
-        let (a_rs, a_cs) = if ta { (1, m) } else { (k, 1) };
-        let (b_rs, b_cs) = if tb { (1, k) } else { (n, 1) };
-        let params = [m, k, n, a_rs, a_cs, b_rs, b_cs, step, parts]
-            .map(|v| v as u32)
-            .to_vec();
-        let source = || {
-            header("f32", &[("a", "f32"), ("b", "f32")])
-                + "
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) g: vec3<u32>) {
-    let m = p[0]; let k = p[1]; let n = p[2];
-    let i = g.y * 4u; let j = g.x * 4u;
-    if (i >= m || j >= n) { return; }
-    let batch = g.z / p[8]; let part = g.z % p[8];
-    let is = batch * m * k + min(vec4<u32>(i, i + 1u, i + 2u, i + 3u), vec4<u32>(m - 1u)) * p[3];
-    let js = batch * k * n + min(vec4<u32>(j, j + 1u, j + 2u, j + 3u), vec4<u32>(n - 1u)) * p[6];
-    var r0 = vec4<f32>(); var r1 = vec4<f32>(); var r2 = vec4<f32>(); var r3 = vec4<f32>();
-    for (var l = part * p[7]; l < min(k, (part + 1u) * p[7]); l++) {
-        let ia = is + l * p[4];
-        let ib = js + l * p[5];
-        let y = vec4<f32>(b[ib.x], b[ib.y], b[ib.z], b[ib.w]);
-        r0 = fma(vec4<f32>(a[ia.x]), y, r0);
-        r1 = fma(vec4<f32>(a[ia.y]), y, r1);
-        r2 = fma(vec4<f32>(a[ia.z]), y, r2);
-        r3 = fma(vec4<f32>(a[ia.w]), y, r3);
-    }
-    let rows = array<vec4<f32>, 4>(r0, r1, r2, r3);
-    for (var y = 0u; y < min(4u, m - i); y++) {
-        let row = rows[y];
-        for (var x = 0u; x < min(4u, n - j); x++) {
-            o[g.z * m * n + (i + y) * n + j + x] = row[x];
-        }
-    }
-}"
-        };
-        let len = batch * parts * m * n;
-        let out = self.run(
-            "matmul",
-            source,
-            &[raw(a), raw(b)],
-            params,
-            len,
-            size.map(|v| v as u32),
-        );
-        if parts > 1 {
-            self.reduce(DType::F32, Reduce::Sum, &out, batch, parts, m * n)
-        } else {
-            out
-        }
+        self.product(a, b, &d)
     }
 
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {
