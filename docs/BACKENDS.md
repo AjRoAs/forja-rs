@@ -333,6 +333,11 @@ let y = loop {
 
 HIP, OpenCL y Vulkan compilan al arrancar. forja-rs guarda el resultado en `~/.cache/forja` y lo busca por fuente, opciones, tarjeta y versión del driver. `FORJA_CACHE_DIR` cambia el sitio, `FORJA_CACHE=0` lo apaga y `backend::cache::prune` borra lo que nadie usa.
 
+- **Un fichero por programa compilado.** En Vulkan, uno por kernel (de 1,5 a 20 KB). Hasta el 25 de diciembre de 2026 Vulkan los juntaba todos en un fichero de más de 100 MB y lo reescribía con cada kernel nuevo: un solo test escribió 9,1 GB y tardó 92 s, contra 1,8 MB y 1,8 s ahora (RTX 5060 Ti, 1 ronda, máquina cargada).
+- **Escribe un hilo aparte**, así que el cálculo no espera al disco. Lo que falte por escribir cuando el programa acaba se compila otra vez en el siguiente; `backend::cache::settle` espera a que esté todo.
+- **Tope de 256 MiB** (`FORJA_CACHE_MB` lo cambia). Al pasarlo se borra lo que lleva más tiempo sin usarse. También se borran los `.part` de programas cortados, a los 10 minutos. Se mira cada 10 minutos entre todos los programas, así que el tope se puede pasar un rato.
+- **llvmpipe no guarda nada:** su driver no entrega los kernels compilados.
+
 Segundos hasta terminar el primer paso de MNIST, 3 rondas, con carga de 17 a 18:
 
 | | Sin cachés | Solo la de forja-rs | Solo la del driver |
