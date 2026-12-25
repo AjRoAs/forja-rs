@@ -55,7 +55,7 @@ pub(crate) fn stream(from: &[u8], to: &mut [u8]) {
 
 /// Calls `f(start, block)` over consecutive blocks of at most [`BLOCK`] elements of `out`, none with
 /// parts of two rows of `row` unless that is 1. `f` writes all of a block.
-pub(super) fn for_blocks<T: Pod + Send>(
+pub(crate) fn for_blocks<T: Pod + Send>(
     out: &mut [T],
     row: usize,
     f: impl Fn(usize, &mut [T]) + Sync,

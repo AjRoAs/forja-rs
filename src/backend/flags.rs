@@ -118,6 +118,23 @@ KERNEL {name}(GLOBAL idx* o, GLOBAL const idx* a{b}, Params p) {{
 "
             );
         }
+        // Four bytes for each item.
+        all += &format!(
+            "KERNEL {TO_FLOATS}(GLOBAL idx* o, GLOBAL const idx* a, Params p) {{
+    idx i = GROUP_ID * GROUP + LOCAL_ID, at = 4 * i;
+    if (at >= p.v[0]) return;
+    idx w = a[i];
+    if (at + 4 <= p.v[0]) {{
+        uint4 u;
+        u.x = AS_BITS((float)(w & 255u)); u.y = AS_BITS((float)(w >> 8 & 255u));
+        u.z = AS_BITS((float)(w >> 16 & 255u)); u.w = AS_BITS((float)(w >> 24));
+        *(GLOBAL uint4*)(o + at) = u;
+        return;
+    }}
+    for (idx e = 0; at + e < p.v[0]; e++) o[at + e] = AS_BITS((float)(w >> 8 * e & 255u));
+}}
+"
+        );
         all += &format!(
             "KERNEL {BYTES_NOT}(GLOBAL idx* o, GLOBAL const idx* a, Params p) {{
     ITEM;
@@ -194,6 +211,20 @@ fn all() -> &'static [Kernel] {
         }
         let not = |x: &[&[u32]], p: &[u32], out: &mut [u32]| host::words(x[0], None, p[0], out, |a, b| a ^ b);
         all.push(words(BYTES_NOT, 1, "^ param(0u)", Arc::new(not)));
+        all.push(Kernel {
+            name: TO_FLOATS.into(),
+            cpu: Some(Arc::new(|x: &[&[u32]], _: &[u32], out: &mut [u32]| host::to_floats(x[0], out))),
+            c: Some(source().into()),
+            ptx: Some(PTX.into()),
+            wgsl: Some(Wgsl {
+                output: "f32".into(),
+                inputs: vec!["u32".into()],
+                body: "let w = a[i];
+    for (var e = 0u; e < 4u && 4u * i + e < p[1]; e++) { o[4u * i + e] = f32((w >> (8u * e)) & 255u); }"
+                    .into(),
+                functions: String::new(),
+            }),
+        });
         all
     })
 }
@@ -202,6 +233,8 @@ fn all() -> &'static [Kernel] {
 const BITS: [&str; 3] = ["&", "|", "^"];
 const BIT_NAMES: [&str; 3] = ["flag_bits_and", "flag_bits_or", "flag_bits_xor"];
 const BYTES_NOT: &str = "flag_bits_not";
+/// The bytes of a `U8` or `Bool` as floats.
+const TO_FLOATS: &str = "flag_to_floats";
 
 /// The kernel for the words of integers narrower than 32 bits, by its place in [`BITS`].
 pub(crate) fn bits(op: usize) -> &'static Kernel {
@@ -209,6 +242,9 @@ pub(crate) fn bits(op: usize) -> &'static Kernel {
 }
 pub(crate) fn bits_not() -> &'static Kernel {
     bits(BITS.len())
+}
+pub(crate) fn to_floats() -> &'static Kernel {
+    &all()[Test::ALL.len() + BITS.len() + 1]
 }
 pub(crate) fn kernel(t: Test) -> &'static Kernel {
     &all()[t as usize]
@@ -221,15 +257,38 @@ pub(crate) fn is_own(k: &Kernel) -> bool {
     k.name.starts_with("flag_") && named(&k.name).is_some_and(|own| std::ptr::eq(own, k) || own.c == k.c)
 }
 
+/// What a kernel on whole words does with those of its inputs.
+#[cfg(feature = "gpu")]
+pub(crate) enum Words {
+    /// The operator between both.
+    Both(&'static str),
+    /// `^` with the parameter.
+    Flip,
+    /// Its bytes as floats.
+    Floats,
+}
+#[cfg(feature = "gpu")]
+pub(crate) fn words_of(name: &str) -> Option<Words> {
+    match name {
+        BYTES_NOT => Some(Words::Flip),
+        TO_FLOATS => Some(Words::Floats),
+        _ => BIT_NAMES.iter().position(|n| *n == name).map(|k| Words::Both(BITS[k])),
+    }
+}
+
 /// Items that have something to do in a launch of `k` for `words` of result, if it is of this file:
 /// those that would end at once still take time to start. In C, and with `wgsl`.
 #[cfg(any(feature = "native", feature = "gpu"))]
 pub(crate) fn items(k: &Kernel, words: usize, wgsl: bool) -> Option<usize> {
-    is_own(k).then(|| if wgsl && !k.name.starts_with("flag_bits_") { words } else { words.div_ceil(4) })
+    is_own(k).then(|| if wgsl && Test::ALL.iter().any(|t| t.name() == k.name) { words } else { words.div_ceil(4) })
 }
 
 /// Whether a launch only touches what is there: see [`KnownKernel`](super::KnownKernel).
 pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> Option<bool> {
+    if name == TO_FLOATS {
+        let enough = inputs.len() == 1 && inputs[0] >= out.div_ceil(4);
+        return Some(enough && params.is_empty() && out > 0 && out <= u32::MAX as usize - 4);
+    }
     if name.starts_with("flag_bits_") {
         let not = name == BYTES_NOT;
         let known = not || BIT_NAMES.contains(&name);
@@ -247,7 +306,7 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
 
 mod host {
     use super::Test;
-    use crate::backend::cpu::for_rows;
+    use crate::backend::cpu::curve::for_blocks;
     use crate::backend::simd::widest_fma;
     #[allow(unused_imports)]
     use std::prelude::v1::*;
@@ -288,7 +347,7 @@ mod host {
 
     #[inline(always)]
     pub(super) fn words(a: &[u32], b: Option<&[u32]>, c: u32, out: &mut [u32], f: impl Fn(u32, u32) -> u32 + Sync) {
-        for_rows(out, 4 * BLOCK, |first, o| {
+        for_blocks(out, 1, |first, o| {
             let a = &a[first..first + o.len()];
             match b {
                 Some(b) => {
@@ -300,6 +359,14 @@ mod host {
         });
     }
 
+    pub(super) fn to_floats(a: &[u32], out: &mut [u32]) {
+        let a = &bytemuck::cast_slice::<u32, u8>(a)[..out.len()];
+        for_blocks(out, 1, |first, o| {
+            let a = &a[first..first + o.len()];
+            o.iter_mut().zip(a).for_each(|(o, &a)| *o = f32::from(a).to_bits());
+        });
+    }
+
     pub(super) fn run(t: Test, inputs: &[&[u32]], p: &[u32], out: &mut [u32]) {
         let len = p[0] as usize;
         let strides = [p[1] as usize, p[2] as usize];
@@ -308,7 +375,7 @@ mod host {
             *last = 0;
         }
         let out = &mut bytemuck::cast_slice_mut::<u32, u8>(out)[..len];
-        for_rows(out, 4 * BLOCK, |first, c| {
+        for_blocks(out, 1, |first, c| {
             let side = |i: usize| -> &[u32] {
                 match inputs.get(i) {
                     Some(x) => &x[first * strides[i]..],
@@ -341,6 +408,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn items_of_copies_too() {
+        let mut copy = bits_not().clone();
+        assert_eq!([false, true].map(|w| items(&copy, 9, w)), [Some(3); 2]);
+        assert_eq!([false, true].map(|w| items(kernel(Test::Nan), 9, w)), [Some(3), Some(9)]);
+        copy.c = Some("another kernel with that name".into());
+        assert_eq!(items(&copy, 9, false), None);
+    }
+
+    #[test]
     fn only_launches_inside_their_buffers_fit() {
         let ok = |name: &str, inputs: &[usize], p: &[u32], out: usize| fits(name, inputs, p, out) == Some(true);
         assert!(ok("flag_close", &[9, 9], &[9, 1, 1, 0, 0], 3));
@@ -363,6 +439,11 @@ mod tests {
         assert!(!ok("flag_bits_not", &[2], &[5], 3));
         assert!(!ok("flag_bits_not", &[3], &[], 3));
         assert!(!ok("flag_bits_nor", &[3, 3], &[], 3));
+        assert!(ok("flag_to_floats", &[3], &[], 9));
+        assert!(!ok("flag_to_floats", &[2], &[], 9));
+        assert!(!ok("flag_to_floats", &[3], &[9], 9));
+        assert!(!ok("flag_to_floats", &[3, 3], &[], 9));
+        assert!(!ok("flag_to_floats", &[3], &[], 0));
         assert!(!ok("flag_none", &[9, 9], &[9, 1, 1, 0, 0], 3));
     }
 }

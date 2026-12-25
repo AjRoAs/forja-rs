@@ -43,6 +43,7 @@ mod order;
 mod factor;
 mod packed_units;
 mod norms;
+mod flags;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
@@ -650,8 +651,8 @@ fn is_large(key: &str, size: [u32; 3]) -> bool {
     // A group that scans or sorts goes through many more elements than one with an element per item.
     let each = match key {
         k if k.starts_with(order::ORDER) => order::ELEMENTS,
-        // Four words for each item.
-        k if k.starts_with("custom_flag_bits_") => 4 * WIDE_GROUP,
+        // Groups of 256 items, with four words for each.
+        k if k.starts_with("custom_flag_") => 1024,
         _ => GROUP,
     };
     size.iter().map(|&n| n as usize).product::<usize>() * each >= LARGE
@@ -3019,6 +3020,9 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
         let random = super::random::has(k);
         if self.software && random {
             return None;
+        }
+        if let Some(y) = self.flags_by_fours(k, inputs, params, out_words) {
+            return Some(y);
         }
         let flags = super::flags::items(k, out_words, true);
         // Those that move elements do little else than read and write, too.

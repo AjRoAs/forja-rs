@@ -455,3 +455,30 @@ fn batch_norm_matches_the_composition() {
         }
     }
 }
+
+/// A launch covers all words at every length: fewer items than words do the work.
+#[test]
+fn words_of_bytes_reach_the_end() {
+    for d in devices() {
+        for n in [1usize, 2, 3, 4, 5, 15, 16, 17, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8195, 100_003] {
+            let bytes = |k: usize, m: usize| (0..n).map(|i| ((i * k + i / 7) % m) as f32).collect::<Vec<f32>>();
+            let tensor = |v: &[f32], ty: DType| Tensor::from_vec(v.to_vec(), &[n], &d).to_dtype(ty);
+            let (a, b, u) = (bytes(3, 2), bytes(5, 2), bytes(37, 256));
+            let floats = |t: Tensor| t.to_dtype(DType::F32).to_vec();
+            let (x, y) = (tensor(&a, DType::Bool), tensor(&b, DType::Bool));
+            let pairs = |f: fn(bool, bool) -> bool| -> Vec<f32> {
+                a.iter().zip(&b).map(|(&a, &b)| f(a != 0.0, b != 0.0) as u32 as f32).collect()
+            };
+            let what = format!("{n} on {}", d.name());
+            assert_eq!(floats(x.clone()), a, "Bool, {what}");
+            assert_eq!(floats(tensor(&u, DType::U8)), u, "U8, {what}");
+            assert_eq!(floats(&x & &y), pairs(|a, b| a & b), "and, {what}");
+            assert_eq!(floats(&x | &y), pairs(|a, b| a | b), "or, {what}");
+            assert_eq!(floats(&x ^ &y), pairs(|a, b| a ^ b), "xor, {what}");
+            assert_eq!(floats(!&x), pairs(|a, _| !a), "not, {what}");
+            // The bytes after the last element of a word do not count.
+            assert_eq!(floats((!&x).any()), [a.contains(&0.0) as u32 as f32], "any, {what}");
+            assert_eq!(floats((!&x).all()), [!a.contains(&1.0) as u32 as f32], "all, {what}");
+        }
+    }
+}

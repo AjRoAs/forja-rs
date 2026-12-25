@@ -573,6 +573,12 @@ impl Tensor {
             }
             (buf.clone(), at)
         };
+        if matches!(from, DType::U8 | DType::Bool) && dtype == DType::F32 && !self.is_empty() {
+            let kernel = crate::backend::flags::to_floats();
+            if let Some(buf) = device.0.custom(kernel, &[&self.0.buf], &[], self.len()) {
+                return Tensor::typed_leaf(device, buf, shape, dtype, false);
+            }
+        }
         let is_64 = |t: DType| t.bits() == Some(64) && device.computes(t);
         // `U32` saturates in its lane, so it goes to a 64-bit type directly.
         if !(from == DType::U32 && is_64(dtype)) {

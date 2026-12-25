@@ -363,6 +363,8 @@ impl Gpu {
         }
         let y = from?;
         let lane = s.to.lane();
-        if s.op.is_position() || s.to == lane { Some(y) } else { Some(self.cast(&y, lane, s.to, s.lines())) }
+        // One 0 or 1 is the same word as `Bool`.
+        let one = s.to == DType::Bool && s.lines() == 1;
+        if s.op.is_position() || s.to == lane || one { Some(y) } else { Some(self.cast(&y, lane, s.to, s.lines())) }
     }
 }
