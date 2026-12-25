@@ -782,6 +782,49 @@ fn cholesky_by_blocks() {
     }
 }
 
+/// Orders from which GPUs without a vendor library leave the products of an LU to the device, with a
+/// partial last panel, pivots that are far away, and matrices without an inverse.
+#[test]
+fn lu_with_products_on_the_device() {
+    let cpu = Device::cpu();
+    for n in [1061, 2049] {
+        // Near the identity, so that the determinant is in range, and then with its rows moved.
+        let near =
+            &Tensor::eye(n, &cpu) + &(random(&[n, n], 61, DType::F32) * (0.3 / (n as f32).sqrt()));
+        let rows: Vec<u32> = (0..n).map(|i| ((i * 7 + 3) % n) as u32).collect();
+        let a = near.index_select(0, &rows);
+        let b = random(&[n, 3], 62, DType::F32);
+        let det = a.det().item();
+        assert!(det.is_finite() && det != 0.0);
+        for dev in devices() {
+            let what = |part: &str| format!("{part} {n} on {}", dev.id());
+            let (x, b) = (a.to_device(&dev), b.to_device(&dev));
+            let got = x.det().item();
+            assert!(
+                (got / det - 1.0).abs() < 1e-3,
+                "{}: {got} not {det}",
+                what("det")
+            );
+            let left = &x.matmul(&x.solve(&b).unwrap()) - &b;
+            small(&what("solve"), &left, 2e-5);
+            let left = &x.matmul(&x.inverse().unwrap()) - &Tensor::eye(n, &dev);
+            small(&what("inverse"), &left, 2e-5);
+            for value in [0.0, f32::NAN] {
+                let mut v = a.to_vec();
+                (0..n).for_each(|r| v[r * n + n - 5] = value);
+                let bad = Tensor::from_vec(v, &[n, n], &dev);
+                let d = bad.det().item();
+                if value == 0.0 {
+                    assert_eq!(d, 0.0, "{}", what("det"));
+                    assert!(bad.solve(&b).is_err() && bad.inverse().is_err());
+                } else {
+                    assert!(d.is_nan(), "{}: {d}", what("det"));
+                }
+            }
+        }
+    }
+}
+
 /// One large matrix on every device: sizes that leave a partial last panel, a pivot that must come from a later block, NaN and singular matrices.
 #[test]
 fn large_factorizations_match_the_cpu() {

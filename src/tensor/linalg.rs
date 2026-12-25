@@ -289,6 +289,22 @@ fn multiplied<T: Real>(pivots: impl Iterator<Item = f64>, sign: f64) -> T {
     T::from_wide(libm::scalbn(mantissa, exponent.clamp(-5000, 5000) as i32))
 }
 
+/// The sign of a permutation: every cycle of even length changes it.
+fn parity(rows: &[usize]) -> f64 {
+    let (mut sign, mut seen) = (1.0, vec![false; rows.len()]);
+    for start in 0..rows.len() {
+        let (mut at, mut len) = (start, 0);
+        while !std::mem::replace(&mut seen[at], true) {
+            at = rows[at];
+            len += 1;
+        }
+        if len > 0 && len % 2 == 0 {
+            sign = -sign;
+        }
+    }
+    sign
+}
+
 /// The determinants where no gradient needs the factors: a thread ends each matrix while it is in
 /// its cache.
 fn det_only<T: Real>(x: &Tensor) -> Tensor {
@@ -345,19 +361,7 @@ fn determinants<T: Real>(lu: &Tensor, rows: &[usize]) -> (Vec<T>, Vec<bool>) {
             (lo.min(v.abs()), hi.max(v.abs()))
         });
         regular.push(least > most * T::EPSILON * n as f64);
-        // Every cycle of the permutation of even length changes the sign.
-        let (mut sign, mut seen) = (1.0, vec![false; n]);
-        for start in 0..n {
-            let (mut at, mut len) = (start, 0);
-            while !std::mem::replace(&mut seen[at], true) {
-                at = rows[i * n + at];
-                len += 1;
-            }
-            if len > 0 && len % 2 == 0 {
-                sign = -sign;
-            }
-        }
-        multiplied(pivots(), sign)
+        multiplied(pivots(), parity(&rows[i * n..(i + 1) * n]))
     };
     ((0..count).map(one).collect(), regular)
 }
@@ -975,6 +979,8 @@ impl Tensor {
             (lu, rows, x)
         } else if let Some((lu, rows, Some(x))) = vendor_lu(&a, Some(&b)) {
             (lu, rows, x)
+        } else if let (false, Some(f)) = (tracked || b.is_empty(), blocked::lu(&a, false)) {
+            return Ok(f.solve(&b).to_dtype(dtype));
         } else if !tracked && !b.is_empty() {
             let x = by_type!(a, solve_only(&a, &b)).map_err(error)?;
             return Ok(x.to_device(self.device()).to_dtype(dtype));
@@ -1015,6 +1021,8 @@ impl Tensor {
             identities(&x).and_then(|eye| vendor_lu(&x, Some(&eye)))
         {
             y
+        } else if let Some(f) = blocked::lu(&x, true) {
+            f.solve(&eye().to_device(x.device()))
         } else {
             let (lu, rows) = by_type!(x, factor_lu(&x));
             if let Some(i) = singular(&lu) {
@@ -1045,6 +1053,13 @@ impl Tensor {
             && let Some((d, _)) = small::det(&x)
         {
             let d = Tensor::from_vec(d, x.batch(), self.device());
+            return d.to_dtype(self.float_result());
+        }
+        if !x.0.requires_grad
+            && let Some(f) = blocked::lu(&x, false)
+        {
+            let d = multiplied::<f32>(f.pivots(), parity(&f.rows()));
+            let d = Tensor::from_vec(vec![d], x.batch(), self.device());
             return d.to_dtype(self.float_result());
         }
         // One large matrix on CUDA has its own LU. Everything else ends on the host.
