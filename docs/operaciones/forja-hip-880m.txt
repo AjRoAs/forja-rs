@@ -6,7 +6,7 @@ elem add scalar	2.3125
 elem maximum	3.0406
 elem pow tensor	3.2516
 elem greater	2.3080
-elem where	3.7468
+elem where	3.6585
 elem masked_fill	2.7789
 elem clamp	4.8720
 elem exp	2.3274
@@ -246,7 +246,7 @@ make full	3.2201
 make arange 16.8M	1.0742
 make eye 4096	1.0935
 make tril_mask 4096	0.3059
-make meshgrid 4096	5.4277
+make meshgrid 4096	5.2675
 make from host memory	5.8172
 move pixel_unshuffle	13.4884
 move unfold 3x3	10.1526

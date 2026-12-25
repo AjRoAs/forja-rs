@@ -6,7 +6,7 @@ elem add scalar	0.3573
 elem maximum	0.5112
 elem pow tensor	0.5112
 elem greater	0.3498
-elem where	0.5491
+elem where	0.5471
 elem masked_fill	0.4227
 elem clamp	0.3531
 elem exp	0.3517
@@ -52,7 +52,7 @@ move flip	0.3567
 move triu	0.2770
 move repeat	0.7018
 index gather	0.3594
-index embedding	0.4067
+index embedding	0.3923
 index nonzero	0.6890
 norm group_norm 32	1.5688
 move pixel_shuffle	1.1002
@@ -255,11 +255,11 @@ small 100 concat and narrow 64x256	0.5866
 small grad cross_entropy 64x256	0.0304
 small grad linear and gelu 64x256	0.0296
 small 100 Adam steps 64x256	0.8690
-move narrow	0.2855
-move expand	0.1741
+move narrow	0.2824
+move expand	0.1693
 move stack	0.7155
 move concat last axis	0.7102
-move split	0.1067
+move split	0.0997
 move tril	0.2792
 move diagonal	0.0162
 move flip last axis	0.3492
@@ -297,7 +297,7 @@ grad loss CTC 16x500, 50 labels	2.7872
 grad batch_norm	0.2119
 index slice step 2	0.1023
 index slice_assign	0.3782
-make meshgrid 4096	0.1741
+make meshgrid 4096	0.1664
 index scatter_add	1.4589
 index scatter amax	1.6787
 index select middle axis	0.1868

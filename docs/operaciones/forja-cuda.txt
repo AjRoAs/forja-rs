@@ -7,7 +7,7 @@ elem add scalar	0.3523
 elem maximum	0.5100
 elem pow tensor	0.5095
 elem greater	0.3526
-elem where	0.5531
+elem where	0.5454
 elem masked_fill	0.4286
 elem clamp	0.6982
 elem exp	0.3449
@@ -56,7 +56,7 @@ move repeat	0.7015
 index gather	0.3581
 index scatter_add	1.4783
 index scatter amax	1.6838
-index embedding	0.4052
+index embedding	0.3896
 index nonzero	0.6939
 sort sort last axis	1.0739
 sort topk 50	1.0163
@@ -256,11 +256,11 @@ bf16 from f32	0.5333
 bf16 matmul 1024	0.2323
 bf16 matmul 2048	1.5602
 bf16 conv2d 3x3 2x320x64x64	0.6868
-move narrow	0.5539
-move expand	0.5353
+move narrow	0.5466
+move expand	0.5241
 move stack	0.7173
 move concat last axis	0.7132
-move split	0.4452
+move split	0.4388
 move tril	0.2783
 move diagonal	0.0169
 move flip last axis	0.3468
@@ -272,7 +272,7 @@ make full	0.5209
 make arange 16.8M	0.1674
 make eye 4096	0.1688
 make tril_mask 4096	0.0435
-make meshgrid 4096	0.9106
+make meshgrid 4096	0.9068
 make from host memory	12.2777
 move pixel_unshuffle	2.2112
 move unfold 3x3	1.4853
@@ -289,7 +289,7 @@ index scatter replace	1.2771
 index mask_select	0.3799
 index gather_nd	15.7062
 index one_hot	0.2452
-index slice step 2	0.1723
+index slice step 2	0.1687
 index slice_assign	0.3760
 random dropout	29.5436
 random categorical 4096x1024	9.4884

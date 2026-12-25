@@ -204,7 +204,7 @@ move fold 3x3	8.4382
 index gather	2.5078
 index scatter_add	10.4642
 index scatter amax	11.0576
-index embedding	2.4128
+index embedding	2.0799
 index nonzero	3.1932
 sort sort last axis	7.0195
 sort topk 50	7.1619
@@ -220,7 +220,7 @@ index add middle axis	2.7905
 index scatter replace	7.6602
 index mask_select	2.7312
 index one_hot	1.1574
-index slice step 2	1.3909
+index slice step 2	1.3223
 index slice_assign	2.2331
 random normal	225.1847
 random seeded uniform	37.8763

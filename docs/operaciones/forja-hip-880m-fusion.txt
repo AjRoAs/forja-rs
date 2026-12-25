@@ -6,7 +6,7 @@ elem add scalar	1.9995
 elem maximum	2.9281
 elem pow tensor	2.9317
 elem greater	2.6293
-elem where	3.8593
+elem where	3.5960
 elem masked_fill	2.7759
 elem clamp	1.9985
 elem exp	1.9996
@@ -249,11 +249,11 @@ move triu	1.8971
 move repeat	4.7210
 move pixel_shuffle	7.6223
 move permute NCHW to NHWC	9.3151
-move narrow	2.0342
-move expand	2.6379
+move narrow	1.7485
+move expand	2.3935
 move stack	4.7797
 move concat last axis	4.7077
-move split	0.9156
+move split	0.8524
 move tril	2.0235
 move diagonal	0.0538
 move flip last axis	2.4621
@@ -293,10 +293,10 @@ grad gelu	17.7300
 grad softmax	15.5062
 grad layer_norm	60.0009
 index scatter replace	8.6464
-index slice step 2	0.8695
+index slice step 2	0.8246
 index slice_assign	2.4052
-make meshgrid 4096	1.3233
-index embedding	2.6489
+make meshgrid 4096	1.1090
+index embedding	2.4080
 index gather	3.1280
 index scatter_add	10.4544
 index scatter amax	11.2696

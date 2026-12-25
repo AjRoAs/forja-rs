@@ -6,7 +6,7 @@ elem add scalar	4.9821
 elem maximum	5.3292
 elem pow tensor	5.5909
 elem greater	2.3799
-elem where	3.3860
+elem where	3.3055
 elem masked_fill	2.4345
 elem clamp	2.1609
 elem exp	2.3117
@@ -296,7 +296,7 @@ index scatter replace	8.6887
 index slice step 2	0.8028
 index slice_assign	2.1117
 make meshgrid 4096	1.0287
-index embedding	2.2157
+index embedding	2.0699
 index gather	2.4375
 index scatter_add	9.1996
 index scatter amax	10.2834
