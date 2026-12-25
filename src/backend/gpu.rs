@@ -34,11 +34,11 @@ mod product;
 mod resample;
 mod softmax;
 mod tiles;
+mod tiled;
 mod units;
 #[cfg(not(target_arch = "wasm32"))]
 mod upload;
 mod vector;
-mod winograd;
 mod few;
 mod implicit;
 mod packed;
@@ -2941,6 +2941,9 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     }
     fn conv2d_weight_grad(&self, g: &Buf, x: &Buf, c: Conv) -> Option<Buf> {
         self.conv_weight_grad(g, x, c.into())
+    }
+    fn convolution(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
+        self.convolution_pass(a, b, c, pass)
     }
     fn convolve(&self, a: &Buf, b: &Buf, f: Fold, [out, groups]: [usize; 2], pass: Pass) -> Option<Buf> {
         let c = planar::Planar::from_fold(f, out, groups)?;

@@ -473,10 +473,14 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Gradiente de la imagen:** la misma convolución, con el gradiente de la salida como imagen y el núcleo al revés. Con paso 2, un lanzamiento por paridad de los píxeles.
   - **Gradiente del núcleo:** cada hilo suma, sobre las ventanas de todas las imágenes, un peso de 8 canales por hasta 16 filtros. Si el núcleo es pequeño, las ventanas se reparten entre más hilos y se suman después.
   - **Un solo filtro** (o un solo canal, en el gradiente de la imagen) tiene su variante: la de 4 filtros haría cuatro veces el trabajo.
-- **Winograd en WGSL** (`src/backend/gpu/winograd.rs`): las mismas transformadas que en CUDA, sobre vectores de 4 canales, y también para el gradiente del núcleo, con las transformadas traspuestas.
-  - **Cuándo:** desde 48 canales de entrada y 64 bloques de 4x4 salidas entre todas las imágenes. En GPU con memoria propia bastan 16 bloques si los núcleos transformados ocupan hasta 24 MiB (medido desde 32). El gradiente del núcleo pide además 4096 pares de canales.
-  - **Memoria:** partes de 16 MiB en GPU con memoria propia y de 64 en las integradas. En la RTX se probaron 4, 8, 16 y 32.
-  - **Valores:** error de 1e-6 a 5e-6 contra `f64`. Vale lo dicho abajo sobre infinitos y NaN, y `FORJA_WINOGRAD=0` también la apaga.
+- **Las demás convoluciones en WGSL** (`src/backend/gpu/tiled.rs`): sin copiar ni rellenar la imagen, de uno a tres ejes, con sus dos gradientes. Van por el producto de matrices de `gpu/product.rs`, que lee de donde estén los valores. El plan se elige por la forma, y es el mismo para los tres pases:
+  - **Pocas cuentas** (hasta 262.144 productos y 2048 posiciones): un solo núcleo, cada valor suma los suyos.
+  - **Un núcleo por canal**, con paso y dilatación 1 y hasta 8 filas: cada hilo da 8 filas (o 4 columnas, si el núcleo tiene una sola fila) y comparte lo que lee.
+  - **Winograd**, con las transformadas de `native/conv.c`: de 2 a 5 coeficientes por eje, paso 1 o 2, con dilatación, y conv1d y conv3d. Desde 48 canales y 64 bloques, o menos bloques si los núcleos transformados ocupan hasta 24 MiB en una GPU con memoria propia. Trabaja en partes de 16 MiB, y de 64 en las integradas.
+  - **Producto directo:** núcleos de 1x1, y donde un lado tiene menos de 64 canales. Con 64 o más y núcleos mayores van por `gpu/conv.rs`, que con paso 2 tarda 0,54 ms donde el directo tarda 0,69 (3x3, 2x320x64x64, RTX 5060 Ti).
+  - **Probado y descartado:** copiar antes las ventanas, para que el producto lea filas seguidas. No ganó en ninguna forma.
+  - **Valores de Winograd:** error de 1e-6 a 5e-6 contra `f64`. Vale lo dicho abajo sobre infinitos y NaN, y `FORJA_WINOGRAD=0` también la apaga.
+  - **Sin probar en la Radeon 880M** en su forma final: se quedó colgada el 25-12-2026. Versiones anteriores del mismo código pasaron ahí los tests ese día.
 - **LSTM en WGSL, un lanzamiento por paso:** los hilos que corren juntos llevan los mismos pesos para varias secuencias y los leen una sola vez. Releerlos para cada secuencia era casi todo el tiempo.
 - **Winograd en CUDA, HIP y OpenCL:** las convoluciones de 3x3 con paso 1, sin grupos ni dilatación, y su gradiente de la imagen van por F(4x4, 3x3) ([tiempos y precisión](COMPARATIVA.md#convoluciones-de-3x3-contra-tf32)).
   - **Cuándo:** desde 48 canales de entrada y 64 bloques de 4x4 salidas entre todas las imágenes. En GPU con memoria propia, también con menos bloques si los núcleos transformados ocupan hasta 24 MiB. Los umbrales salen de una RTX 5060 Ti y una Radeon 880M; con otras cachés pueden no ser los mejores.

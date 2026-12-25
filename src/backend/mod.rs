@@ -50,6 +50,8 @@ pub mod offload;
 pub mod openvino;
 #[cfg(any(feature = "gpu", feature = "native"))]
 mod planar;
+#[cfg(any(feature = "gpu", feature = "native"))]
+mod winograd;
 #[cfg(feature = "npu")]
 pub mod qnn;
 pub(crate) mod integer;

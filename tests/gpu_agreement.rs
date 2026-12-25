@@ -134,8 +134,8 @@ fn vulkan_convolutions_take_the_fast_way() {
         };
         let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
         let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
-        for want in ["winograd_product_8", "winograd_weight_product"] {
-            assert!(names.contains(&want), "{dev:?} ran {names:?} without {want}");
+        for want in ["_wino", "_wino_weight"] {
+            assert!(names.iter().any(|n| n.ends_with(want)), "{dev:?} ran {names:?} without {want}");
         }
         assert!(!names.iter().any(|n| n.starts_with("conv2d")), "{dev:?} ran {names:?}");
 

@@ -133,38 +133,4 @@ impl Planar {
         }
         runs
     }
-    /// The convolution, or the gradient of its image if `back`, for kernels of 3x3 without strides,
-    /// dilation or groups.
-    pub fn winograd(&self, back: bool) -> Option<Winograd> {
-        let plain = self.kernel == [3; 2] && self.stride == [1; 2] && self.dilation == [1; 2] && self.groups == 1;
-        plain.then(|| {
-            let [mut from, mut to] = [(self.c, self.size), (self.out, self.windows())];
-            let mut padding = self.padding;
-            if back {
-                // The padding that undoes the first one is negative above 2.
-                (from, to, padding) = (to, from, 2usize.wrapping_sub(padding));
-            }
-            Winograd { n: self.n, from: from.0, to: to.0, size: from.1, into: to.1, padding }
-        })
-    }
-}
-
-/// A 3x3 convolution of stride 1, from `[n, from, size]` to `[n, to, into]`, by the method of
-/// Winograd: 4x4 outputs with 36 products instead of 144, after transforming image and kernels.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Winograd {
-    pub n: usize,
-    pub from: usize,
-    pub to: usize,
-    pub size: [usize; 2],
-    pub into: [usize; 2],
-    /// Wraps around below 0.
-    pub padding: usize,
-}
-
-impl Winograd {
-    /// Tiles of 4x4 outputs down and across.
-    pub fn tiles(&self) -> [usize; 2] {
-        self.into.map(|v| v.div_ceil(4))
-    }
 }

@@ -14,6 +14,10 @@ pub(super) const PRODUCT: &str = "product_";
 const MIN_GROUPS: usize = 64;
 /// Shortest part of the inner axis when a product cuts it.
 const MIN_PART: usize = 128;
+/// The same where [`Gpu::cut_long`] keeps large tiles.
+const LONG_PART: usize = 1024;
+/// Groups of 32 KiB of shared memory that a large GPU runs at once; more of them wait for the first ones.
+const AT_ONCE: usize = 64;
 
 /// Values along the inner axis of a tile, and per invocation down and across the result.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,18 +42,86 @@ impl Shape {
     }
 }
 
-/// How a kernel reads an operand.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Side {
-    /// Its values are contiguous along the inner axis.
-    along: bool,
-    /// Every four of them start at a multiple of four.
-    wide: bool,
+/// How a product reads its operands and writes its result.
+pub(super) struct Form {
+    /// Its part of the name of the kernel.
+    pub(super) key: String,
+    /// The types that `a`, `b` and `o` are bound as.
+    pub(super) types: [&'static str; 3],
+    /// Whether the four values of a read of `a`, and of `b`, follow each other along the inner axis,
+    /// instead of along the outer one.
+    pub(super) along: [bool; 2],
+    /// The result is written four columns at a time, which needs `b` read along the outer axis.
+    pub(super) wide: bool,
+    /// Functions of WGSL. `prep_a(z, outer)` gives what the reads from an outer index share, a
+    /// `vec4<u32>`; `read_a(at, l, end)` takes it and an inner index, which is not below `end` past the
+    /// end; the same for `b`. `to_row(z, row)`, whose `z` also counts the parts, and `to_col(col)` give a
+    /// `vec4<u32>` each, which `put(row, col, v)` takes. The outer index of a read, a multiple of 4 if
+    /// across, may be past the end. Parameters start at `p[5]`.
+    pub(super) source: String,
+}
+
+/// How a product is cut: its tiles, and the inner axis into parts that are summed later.
+#[derive(Clone, Copy)]
+pub(super) struct Cut {
+    shape: Shape,
+    step: usize,
+    pub(super) parts: usize,
+}
+
+/// `to_row` and `to_col` of matrices one after another.
+pub(super) const TO_ROW: &str = "fn to_row(z: u32, row: u32) -> vec4<u32> { return vec4<u32>((z * p[0] + row) * p[2]); }\n";
+pub(super) const TO_COL: &str = "fn to_col(col: u32) -> vec4<u32> { return vec4<u32>(col); }\n";
+
+/// Matrices one after another, as [`MatMul`] has them.
+fn plain(along: [bool; 2], wide: [bool; 2]) -> Form {
+    let mut source = String::new();
+    for (x, name) in ["a", "b"].iter().enumerate() {
+        let (count, first) = if x == 0 { ("p[0]", "z * p[0] * p[1]") } else { ("p[2]", "z * p[2] * p[1]") };
+        // The four values from `outer` and `l` on, which are 0 past the end of the inner axis and do not
+        // matter past that of the outer one.
+        let (prep, read) = match (along[x], wide[x]) {
+            (true, true) => (
+                format!("{first} + min(outer, {count} - 1u) * p[1], 0u, 0u, 0u"),
+                format!("return select(vec4<f32>(), {name}[(at.x + min(l, end - 1u)) / 4u], l < end);"),
+            ),
+            (true, false) => (
+                format!("{first} + min(outer, {count} - 1u) * p[1], 0u, 0u, 0u"),
+                format!(
+                    "let ls = vec4<u32>(l, l + 1u, l + 2u, l + 3u);
+    let i = at.x + min(ls, vec4<u32>(end - 1u));
+    return select(vec4<f32>(), vec4<f32>({name}[i.x], {name}[i.y], {name}[i.z], {name}[i.w]), ls < vec4<u32>(end));"
+                ),
+            ),
+            (false, true) => (
+                format!("{first} + min(outer, {count} - 1u), 0u, 0u, 0u"),
+                format!("return select(vec4<f32>(), {name}[(at.x + min(l, end - 1u) * {count}) / 4u], l < end);"),
+            ),
+            (false, false) => (
+                format!("{first} + min(vec4<u32>(outer, outer + 1u, outer + 2u, outer + 3u), vec4<u32>({count} - 1u))"),
+                format!(
+                    "let i = at + min(l, end - 1u) * {count};
+    return select(vec4<f32>(), vec4<f32>({name}[i.x], {name}[i.y], {name}[i.z], {name}[i.w]), l < end);"
+                ),
+            ),
+        };
+        source += &format!(
+            "fn prep_{name}(z: u32, outer: u32) -> vec4<u32> {{ return vec4<u32>({prep}); }}
+fn read_{name}(at: vec4<u32>, l: u32, end: u32) -> vec4<f32> {{\n    {read}\n}}\n"
+        );
+    }
+    source += TO_ROW;
+    source += TO_COL;
+    source += "fn put(row: vec4<u32>, col: vec4<u32>, v: f32) { o[row.x + col.x] = v; }\n";
+    let bind = |wide: bool| if wide { "vec4<f32>" } else { "f32" };
+    let flags = (0..2).fold(0, |f, x| f << 2 | (along[x] as u8) << 1 | wide[x] as u8);
+    Form { key: flags.to_string(), types: [bind(wide[0]), bind(wide[1]), "f32"], along, wide: false, source }
 }
 
 impl Gpu {
-    /// The tiles for a product, no larger than what a group may hold.
-    fn shape(&self, d: &MatMul, room: usize) -> Shape {
+    /// The tiles for a product, no larger than what a group may hold, for `least` groups if possible.
+    fn shape(&self, d: &MatMul, least: usize, narrow: bool) -> Shape {
+        let room = self.device.limits().max_compute_workgroup_storage_size as usize;
         // From sweeps on a Radeon 880M and an RTX 5060 Ti. The second gains from many registers, which
         // leave less to read from the shared memory.
         let (tile, side) = if self.integrated {
@@ -74,116 +146,99 @@ impl Gpu {
                 s.tile[x] /= 2;
             }
         }
-        while (s.groups(d) < MIN_GROUPS || s.shared() > room) && s.tile != [4, 4] {
+        while narrow && s.side[0] > 4 && 2 * d.m <= s.block(0) {
+            s.side[0] /= 2;
+        }
+        if s.side[0] < side[0] && s.side[1] < 16 && 16 * s.side[0] <= invocations {
+            (s.side[1], s.tile[1]) = (16, 8);
+        }
+        while (s.groups(d) < least || s.shared() > room) && s.tile != [4, 4] {
             let across = s.tile[1] >= s.tile[0];
             s.tile[across as usize] /= 2;
         }
         s
     }
 
+    /// How to cut a product. A small result with a long inner axis would leave the GPU idle, so that
+    /// `split` allows parts of it that run in parallel.
+    pub(super) fn cut(&self, d: &MatMul, split: bool) -> Cut {
+        self.cut_with(d, split, false)
+    }
+
+    /// The same, for `narrow` with fewer invocations down a group where the result has few rows: most of
+    /// them would have nothing to do.
+    pub(super) fn cut_with(&self, d: &MatMul, split: bool, narrow: bool) -> Cut {
+        let shape = self.shape(d, MIN_GROUPS, narrow);
+        let most = if split { d.k.div_ceil(MIN_PART).max(1) } else { 1 };
+        Self::cut_into(d, shape, (MIN_GROUPS / shape.groups(d).max(1)).clamp(1, most))
+    }
+
+    /// The same for a very long inner axis over `images`: it keeps large tiles, which read less, and cuts
+    /// it instead, between images or into as many parts for all: others take up to half as long again.
+    pub(super) fn cut_long(&self, d: &MatMul, images: usize) -> Cut {
+        let mut shape = self.shape(d, 1, false);
+        // Smaller ones where they leave a fifth less of the last groups empty.
+        for (x, len) in [d.m, d.n].into_iter().enumerate() {
+            while shape.tile[x] > 4 && 5 * len.next_multiple_of(shape.block(x) / 2) <= 4 * len.next_multiple_of(shape.block(x)) {
+                shape.tile[x] /= 2;
+            }
+        }
+        let groups = shape.groups(d);
+        let most = (AT_ONCE * ((32 << 10) / shape.shared()).clamp(1, 2) / groups).max(1);
+        let parts = if most >= images { most / images * images } else { (1..=most).rev().find(|p| images.is_multiple_of(*p)).unwrap_or(1) };
+        if d.k / LONG_PART < parts {
+            return self.cut(d, true);
+        }
+        Self::cut_into(d, shape, parts)
+    }
+
+    fn cut_into(d: &MatMul, shape: Shape, parts: usize) -> Cut {
+        let step = d.k.div_ceil(parts).next_multiple_of(4).max(4);
+        Cut { shape, step, parts: d.k.div_ceil(step).max(1) }
+    }
+
+    /// Runs a product over `out`, for which `d` only gives the sizes.
+    pub(super) fn formed(&self, out: &Buf, [a, b]: [&Buf; 2], d: &MatMul, cut: Cut, form: &Form, more: &[usize]) {
+        let Cut { shape: s, step, parts } = cut;
+        let size = [d.n.div_ceil(s.block(1)), d.m.div_ceil(s.block(0)), d.batch * parts];
+        assert!(size.iter().all(|&g| g <= MAX_GROUPS), "matmul {d:?} is too large for one dispatch");
+        let ([down, across], [p, q]) = (s.tile, s.side);
+        let key = format!("{PRODUCT}{down}x{across}_{p}x{q}_{}", form.key);
+        let params = [d.m, d.k, d.n, step, parts].iter().chain(more).map(|&v| v as u32).collect();
+        let inputs = [raw(a), raw(b)];
+        self.run_into(&key, || source(s, form), raw(out), &inputs, params, size.map(|v| v as u32));
+    }
+
     /// [`Backend::matmul`].
     pub(super) fn product(&self, a: &Buf, b: &Buf, d: &MatMul) -> Buf {
-        let &MatMul {
-            batch,
-            m,
-            k,
-            n,
-            ta,
-            tb,
-        } = d;
-        let s = self.shape(
-            d,
-            self.device.limits().max_compute_workgroup_storage_size as usize,
-        );
-        // A small result with a long inner axis would leave the GPU idle: cut the inner axis into parts
-        // that run in parallel and are summed afterwards.
-        let parts = (MIN_GROUPS / s.groups(d).max(1)).clamp(1, k.div_ceil(MIN_PART).max(1));
-        let step = k.div_ceil(parts).next_multiple_of(4).max(4);
-        let parts = k.div_ceil(step).max(1);
-        let size = [
-            n.div_ceil(s.block(1)),
-            m.div_ceil(s.block(0)),
-            batch * parts,
-        ];
-        assert!(
-            size.iter().all(|&g| g <= MAX_GROUPS),
-            "matmul {d:?} is too large for one dispatch"
-        );
-        let side = |along: bool, outer: usize, buf: &wgpu::Buffer| Side {
-            along,
-            wide: if along { k } else { outer }.is_multiple_of(4) && buf.size().is_multiple_of(16),
+        let &MatMul { batch, m, k, n, ta, tb } = d;
+        let cut = self.cut(d, true);
+        let along = [!ta, tb];
+        let wide = |x: usize, outer: usize, buf: &Buf| {
+            (if along[x] { k } else { outer }).is_multiple_of(4) && raw(buf).size().is_multiple_of(16)
         };
-        let sides = [side(!ta, m, raw(a)), side(tb, n, raw(b))];
-        let ([down, across], [p, q]) = (s.tile, s.side);
-        let flags = sides
-            .iter()
-            .fold(0, |f, s| f << 2 | (s.along as u8) << 1 | s.wide as u8);
-        let key = format!("{PRODUCT}{down}x{across}_{p}x{q}_{flags}");
-        let params = [m, k, n, step, parts].map(|v| v as u32).to_vec();
-        let len = batch * parts * m * n;
-        let out = self.run(
-            &key,
-            || source(s, sides),
-            &[raw(a), raw(b)],
-            params,
-            len,
-            size.map(|v| v as u32),
-        );
-        if parts > 1 {
-            self.reduce(DType::F32, Reduce::Sum, &out, batch, parts, m * n)
-        } else {
-            out
-        }
+        let form = plain(along, [wide(0, m, a), wide(1, n, b)]);
+        let out: Buf = Arc::new(self.alloc(batch * cut.parts * m * n));
+        self.formed(&out, [a, b], d, cut, &form, &[]);
+        if cut.parts > 1 { self.reduce(DType::F32, Reduce::Sum, &out, batch, cut.parts, m * n) } else { out }
     }
 }
 
-fn source(shape: Shape, sides: [Side; 2]) -> String {
+fn source(shape: Shape, form: &Form) -> String {
     let Shape { depth, tile, side } = shape;
     let group = side[0] * side[1];
     let block = [shape.block(0), shape.block(1)];
     let names = ["a", "b"];
-    let types = sides.map(|s| if s.wide { "vec4<f32>" } else { "f32" });
-    let mut s = header("f32", &[("a", types[0]), ("b", types[1])]);
+    let &Form { types, along, wide, .. } = form;
+    debug_assert!(!wide || !along[1]);
+    let mut s = header(types[2], &[("a", types[0]), ("b", types[1])]);
     for (x, name) in names.iter().enumerate() {
         s += &format!(
             "var<workgroup> t{name}: array<vec4<f32>, {}>;\n",
             2 * depth * block[x] / 4
         );
     }
-    // The four values from `outer` and `l` on, which are 0 past the end of the inner axis and do not
-    // matter past that of the outer one.
-    for (x, name) in names.iter().enumerate() {
-        let (count, first) = if x == 0 {
-            ("p[0]", "z * p[0] * p[1]")
-        } else {
-            ("p[2]", "z * p[2] * p[1]")
-        };
-        let Side { along, wide } = sides[x];
-        s += &format!(
-            "fn read_{name}(z: u32, outer: u32, l: u32, end: u32) -> vec4<f32> {{\n    let first = {first};\n"
-        );
-        s += &match (along, wide) {
-            (true, true) => format!(
-                "    let row = min(outer, {count} - 1u);
-    return select(vec4<f32>(), {name}[(first + row * p[1] + min(l, end - 1u)) / 4u], l < end);\n"
-            ),
-            (true, false) => format!(
-                "    let at = first + min(outer, {count} - 1u) * p[1];
-    let ls = vec4<u32>(l, l + 1u, l + 2u, l + 3u);
-    let i = at + min(ls, vec4<u32>(end - 1u));
-    return select(vec4<f32>(), vec4<f32>({name}[i.x], {name}[i.y], {name}[i.z], {name}[i.w]), ls < vec4<u32>(end));\n"
-            ),
-            (false, true) => format!(
-                "    return select(vec4<f32>(), {name}[(first + min(l, end - 1u) * {count} + min(outer, {count} - 1u)) / 4u], l < end);\n"
-            ),
-            (false, false) => format!(
-                "    let at = first + min(l, end - 1u) * {count};
-    let i = at + min(vec4<u32>(outer, outer + 1u, outer + 2u, outer + 3u), vec4<u32>({count} - 1u));
-    return select(vec4<f32>(), vec4<f32>({name}[i.x], {name}[i.y], {name}[i.z], {name}[i.w]), l < end);\n"
-            ),
-        };
-        s += "}\n";
-    }
+    s += &form.source;
     s += &format!(
         "@compute @workgroup_size({group})
 fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
@@ -207,7 +262,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     let lines = block.map(|b| b / 4);
     for (x, name) in names.iter().enumerate() {
         for e in 0..loads[x] {
-            let (inner, outer, slot) = if sides[x].along {
+            let (inner, outer, slot) = if along[x] {
                 let q = depth / 4;
                 (
                     format!("e{name}{e} % {q}u * 4u"),
@@ -224,7 +279,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             let origin = if x == 0 { "i0" } else { "j0" };
             s += &format!(
                 "    let e{name}{e} = t + {}u;
-    let l{name}{e} = {inner}; let u{name}{e} = {origin} + {outer}; let s{name}{e} = {slot};\n",
+    let l{name}{e} = {inner}; let h{name}{e} = prep_{name}(z, {origin} + {outer}); let s{name}{e} = {slot};\n",
                 e * group
             );
         }
@@ -233,7 +288,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         (0..2)
             .flat_map(|x| (0..loads[x]).map(move |e| (names[x], e)))
             .map(|(a, e)| {
-                format!("        {var}{a}{e} = read_{a}(z, u{a}{e}, {first} + l{a}{e}, end);\n")
+                format!("        {var}{a}{e} = read_{a}(h{a}{e}, {first} + l{a}{e}, end);\n")
             })
             .collect()
     };
@@ -275,7 +330,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         s += "        {\n";
         for (x, name) in names.iter().enumerate() {
             let line = lines[x];
-            if sides[x].along {
+            if along[x] {
                 for r in 0..tile[x] {
                     s += &format!(
                         "            let {name}{r} = t{name}[c{name} + {}u];\n",
@@ -295,7 +350,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         }
         for (kk, lane) in LANES.iter().enumerate() {
             for q in 0..quads {
-                if sides[1].along {
+                if along[1] {
                     let of = |c: usize| format!("b{}.{lane}", q * 4 + c);
                     s += &format!(
                         "            let y{kk}_{q} = vec4<f32>({}, {}, {}, {});\n",
@@ -309,7 +364,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
                 }
             }
             for r in 0..tile[0] {
-                let v = if sides[0].along {
+                let v = if along[0] {
                     format!("a{r}.{lane}")
                 } else {
                     format!("a{kk}_{}.{}", r / 4, LANES[r % 4])
@@ -330,27 +385,21 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     // Where the values of an invocation go.
     let place = |x: usize, v: usize| {
         let (origin, t) = [("i0", "ty"), ("j0", "tx")][x];
-        if sides[x].along {
+        if along[x] {
             format!("{origin} + {}u + {t}", v * side[x])
         } else {
             format!("{origin} + ({}u + {t}) * 4u + {}u", v / 4 * side[x], v % 4)
         }
     };
-    s += "    let out = id.z * m * n;\n";
-    for c in 0..tile[1] {
-        s += &format!("    let col{c} = {};\n", place(1, c));
+    let written = if wide { quads } else { tile[1] };
+    for c in 0..written {
+        s += &format!("    let col{c} = {};\n    let to{c} = to_col(col{c});\n", place(1, if wide { 4 * c } else { c }));
     }
     for r in 0..tile[0] {
-        s += &format!(
-            "    let row{r} = {};\n    if (row{r} < m) {{\n",
-            place(0, r)
-        );
-        for c in 0..tile[1] {
-            s += &format!(
-                "        if (col{c} < n) {{ o[out + row{r} * n + col{c}] = r{r}_{}.{}; }}\n",
-                c / 4,
-                LANES[c % 4]
-            );
+        s += &format!("    let row{r} = {};\n    if (row{r} < m) {{\n        let to = to_row(id.z, row{r});\n", place(0, r));
+        for c in 0..written {
+            let v = if wide { format!("r{r}_{c}") } else { format!("r{r}_{}.{}", c / 4, LANES[c % 4]) };
+            s += &format!("        if (col{c} < n) {{ put(to, to{c}, {v}); }}\n");
         }
         s += "    }\n";
     }

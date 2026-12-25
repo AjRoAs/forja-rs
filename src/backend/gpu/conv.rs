@@ -8,8 +8,13 @@
 use super::*;
 use crate::backend::planar::Planar;
 
-/// Work items per side of a workgroup.
+/// Work items per side of a workgroup of the products.
 const SIDE: usize = 8;
+/// The same along the pixels and the tiles of filters. Two tiles or less would leave most of a square
+/// idle.
+fn sides(line: bool) -> [usize; 2] {
+    if line { [SIDE * SIDE, 1] } else { [SIDE; 2] }
+}
 /// Pixels of the output that a work item computes, by its tiles of filters. They are `SIDE` apart,
 /// and so are the tiles: then every load of the work items that run together reads neighbouring
 /// vectors, which makes the product a third faster.
@@ -62,6 +67,7 @@ struct Launch {
     size: [u32; 3],
     /// Tiles of filters of a work item, or 0 with a single filter.
     tiles: usize,
+    line: bool,
     /// Pixels of a slab.
     slab: usize,
     slabs: usize,
@@ -83,20 +89,22 @@ impl Launch {
             2..32 => 2,
             _ => most,
         };
-        let across = SIDE * pixels(tiles);
+        let line = fours <= 2;
+        let [columns, rows] = sides(line);
+        let across = columns * pixels(tiles);
         let step = blocks.div_ceil(parts);
         let parts = blocks.div_ceil(step);
         // Images past what one axis of a dispatch covers are cut into slabs.
         let slab = count.min(MAX_GROUPS * across);
         let slabs = count.div_ceil(slab);
-        let size = [slab.div_ceil(across), fours.div_ceil(SIDE * tiles.max(1)), n * parts * slabs];
+        let size = [slab.div_ceil(across), fours.div_ceil(rows * tiles.max(1)), n * parts * slabs];
         let fits = size.iter().all(|&g| g <= MAX_GROUPS);
-        fits.then(|| Launch { size: size.map(|g| g as u32), tiles, slab, slabs, parts, step })
+        fits.then(|| Launch { size: size.map(|g| g as u32), tiles, line, slab, slabs, parts, step })
     }
 }
 
 /// Whether copying the windows is better.
-fn is_small(c: &Planar) -> bool {
+pub(super) fn is_small(c: &Planar) -> bool {
     let words = c.n * c.windows().iter().product::<usize>() * c.c * c.kernel[0] * c.kernel[1];
     words <= FEW || c.out == 0
 }
@@ -107,6 +115,22 @@ fn split(c: &Planar) -> [usize; 3] {
 }
 
 impl Gpu {
+    /// Whether all the passes of a convolution run in place.
+    pub(super) fn runs_in_place(&self, c: &Planar) -> bool {
+        let [n, from, to] = split(c);
+        let fits = |[n, from, to]: [usize; 3], l: usize| Launch::new([n, from, to], 1, l, self.most_tiles(l)).is_some();
+        c.has_classes() && !is_small(c) && fits([n, from, to], c.windows().iter().product()) && fits([n, to, from], c.plane())
+    }
+
+    /// Parts of the channels that keep a discrete GPU busy.
+    fn wanted_parts(&self, l: &Launch, from: usize, taps: usize) -> usize {
+        let groups = l.size.iter().map(|&g| g as usize).product::<usize>();
+        if self.integrated || groups >= FILL {
+            return l.parts;
+        }
+        BUSY.div_ceil(groups / l.parts).min(from.div_ceil(4) * taps / BUSY_TAPS).max(l.parts)
+    }
+
     fn most_tiles(&self, pixels: usize) -> usize {
         if !self.integrated && pixels <= NARROW { 2 } else { 4 }
     }
@@ -117,9 +141,6 @@ impl Gpu {
         if is_small(&c) {
             return None;
         }
-        if let Some(y) = self.conv_winograd(x, weight, &c, false) {
-            return Some(y);
-        }
         let sizes @ [n, from, to] = split(&c);
         let ([_, pw], [lh, lw]) = (c.padded_size(), c.windows());
         let l = lh * lw;
@@ -127,13 +148,9 @@ impl Gpu {
         let (parts, _) = split_inner(&MatMul { batch: n, m: to, k: c.taps(), n: l, ta: false, tb: false });
         let tiles = self.most_tiles(l);
         let mut launch = Launch::new(sizes, parts, l, tiles)?;
-        let groups = launch.size.iter().map(|&g| g as usize).product::<usize>();
-        if !self.integrated && groups < FILL {
-            let most = from.div_ceil(4) * c.kernel[0] * c.kernel[1] / BUSY_TAPS;
-            let wanted = BUSY.div_ceil(groups / launch.parts).min(most);
-            if wanted > launch.parts {
-                launch = Launch::new(sizes, wanted, l, tiles)?;
-            }
+        let wanted = self.wanted_parts(&launch, from, c.kernel[0] * c.kernel[1]);
+        if wanted > launch.parts {
+            launch = Launch::new(sizes, wanted, l, tiles)?;
         }
         let walks = Walks {
             pixels: Walk { start: 0, rows: (lh, c.stride[0] * pw), cols: (lw, c.stride[1]) },
@@ -157,9 +174,6 @@ impl Gpu {
         if !c.has_classes() || is_small(&c) {
             return None;
         }
-        if let Some(y) = self.conv_winograd(g, weight, &c, true) {
-            return Some(y);
-        }
         let [n, to, from] = split(&c);
         let ([h, w], [lh, lw], s, k, d) = (c.size, c.windows(), c.stride, c.kernel, c.dilation);
         let margin = c.margin();
@@ -175,11 +189,21 @@ impl Gpu {
                 planes: [full[0] * full[1], h * w, k[0] * k[1]],
             };
             let count = y.pixels * x.pixels;
-            products.push((Launch::new([n, from, to], 1, count, self.most_tiles(count))?, walks));
+            products.push((Launch::new([n, from, to], 1, count, self.most_tiles(count))?, walks, count));
         }
+        // The same parts for all, which are then summed once.
+        let taps = |w: &Walks| w.taps.rows.0 * w.taps.cols.0;
+        let wanted = products.iter().map(|(l, w, _)| self.wanted_parts(l, from, taps(w))).min().unwrap_or(1);
+        if wanted > 1 {
+            for (launch, _, count) in &mut products {
+                *launch = Launch::new([n, from, to], wanted, *count, self.most_tiles(*count))?;
+            }
+        }
+        let parts = products.first().map_or(1, |p| p.0.parts);
         let image = self.pack_image(g, [n, from], [lh, lw], full, margin);
         let kernel = self.pack_kernel(weight, &c, true);
-        let len = c.n * c.c * h * w;
+        let whole = to * h * w;
+        let len = n * parts * whole;
         let out: Buf = Arc::new(self.alloc(len));
         if s[0] > k[0] || s[1] > k[1] {
             // Some pixels are in no window.
@@ -187,10 +211,10 @@ impl Gpu {
             let params = vec![size[0] * GROUP as u32, len as u32];
             self.run_into("clear", || elementwise("u32", &[], "o[i] = 0u;"), raw(&out), &[], params, size);
         }
-        for (launch, walks) in &products {
+        for (launch, walks, _) in &products {
             self.conv_product(&out, [&image, &kernel], [from, to, c.groups], *launch, walks);
         }
-        Some(out)
+        Some(if parts > 1 { self.reduce(DType::F32, Reduce::Sum, &out, n, parts, whole) } else { out })
     }
 
     /// The kernel `[out, c / groups, kh, kw]` from the output gradient and the image. A work item
@@ -199,9 +223,6 @@ impl Gpu {
     pub(super) fn conv_weight_grad(&self, g: &Buf, x: &Buf, c: Planar) -> Option<Buf> {
         if is_small(&c) {
             return None;
-        }
-        if let Some(y) = self.winograd_weight_grad(g, x, &c) {
-            return Some(y);
         }
         let [n, from, to] = split(&c);
         let ([ph, pw], [lh, lw]) = (c.padded_size(), c.windows());
@@ -252,12 +273,12 @@ impl Gpu {
         let params = params.into_iter().map(|v| v as u32).collect();
         let inputs = [raw(image), raw(kernel)];
         let plain = w.taps.cols.1 == 1 && w.kernel.is_dense() && w.result.is_dense();
-        let key = format!("conv2d_{}{}", l.tiles, if plain { "_plain" } else { "" });
-        self.run_into(&key, || product(l.tiles, plain), raw(out), &inputs, params, l.size);
+        let key = format!("conv2d_{}{}{}", l.tiles, if plain { "_plain" } else { "" }, if l.line { "_line" } else { "" });
+        self.run_into(&key, || product(l.tiles, plain, sides(l.line)), raw(out), &inputs, params, l.size);
     }
 
     /// `[n, c, h, w]` as `[n, blocks, ph, pw]` vectors of 4 channels, at `[top, left]` of zeros.
-    fn pack_image(
+    pub(super) fn pack_image(
         &self,
         x: &Buf,
         [n, c]: [usize; 2],
@@ -328,13 +349,13 @@ impl Gpu {
 /// `tiles` times 4 filters, `r` pixel by tile, from a part of the channels. With 0 tiles there is a
 /// single filter, and `r` has a value per pixel. `plain` if the taps, the kernel and the result have
 /// no gaps: large images take up to a fifth less time without those steps.
-fn product(tiles: usize, plain: bool) -> String {
+fn product(tiles: usize, plain: bool, [columns, rows]: [usize; 2]) -> String {
     let single = tiles == 0;
     let count = pixels(tiles);
     let tiles = tiles.max(1);
     let mut s = header("f32", &[("x", "vec4<f32>"), ("w", "vec4<f32>")]);
     s += &format!(
-        "@compute @workgroup_size({SIDE}, {SIDE})
+        "@compute @workgroup_size({columns}, {rows})
 fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: vec3<u32>) {{
     let blocks = p[4]; let out = p[5]; let l = p[11] * p[13]; let kh = p[21]; let kw = p[23];
     let across = id.x * {}u + t.x;
@@ -345,14 +366,14 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
     let img = whole / p[2]; let low = whole % p[2] * p[3];
     let taps = blocks * p[9] * 4u;
     // Past the last filter, a tile repeats the first one and is not written.
-    let next = select(0u, {SIDE}u * taps, tile + {SIDE}u < fours);
+    let next = select(0u, {rows}u * taps, tile + {rows}u < fours);
     let start = (img % p[6] * fours + tile) * taps + p[25] * 4u;
 ",
-        SIDE * count,
-        SIDE * tiles
+        columns * count,
+        rows * tiles
     );
     for h in 0..count / 4 {
-        let step = |j: usize| (4 * h + j) * SIDE;
+        let step = |j: usize| (4 * h + j) * columns;
         s += &format!(
             "    let pixel{h} = min(first + vec4<u32>({}u, {}u, {}u, {}u), vec4<u32>(l - 1u));
     let row{h} = pixel{h} / p[13]; let col{h} = pixel{h} % p[13];
@@ -412,7 +433,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
         } else {
             format!("row{h}[{lane}] * p[17] + col{h}[{lane}] * p[19]")
         };
-        s += &format!("    if ({}u < count) {{\n        let to = base + {to};\n", j * SIDE);
+        s += &format!("    if ({}u < count) {{\n        let to = base + {to};\n", j * columns);
         if single {
             s += &format!("        o[to] = r{j}0;\n    }}\n");
             continue;
@@ -421,7 +442,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
             for i in 0..4 {
                 s += &format!(
                     "        {{ let f = (tile + {}u) * 4u + {i}u; if (f < out) {{ o[to + f * p[8]] = r{j}{t}[{i}]; }} }}\n",
-                    t * SIDE
+                    t * rows
                 );
             }
         }
