@@ -111,14 +111,14 @@ fn identities(x: &Tensor) -> Option<Tensor> {
     Tensor::launch(&kernel, &[&x.detach()], &[n], x.shape(), DType::F32)
 }
 
-/// Many small determinants, or solutions for `b`, through cuBLAS. For CUDA only, where it is twice
-/// as fast as the kernel of small.rs.
+/// Many determinants, or solutions for `b`, through cuBLAS. For CUDA only, and for the orders that the
+/// kernel of small.rs does not take: up to 64 that one needs from half to nine tenths of the time.
 fn vendor_many(x: &Tensor, b: Option<&Tensor>) -> Option<Tensor> {
     #[cfg(feature = "native")]
     {
         let (count, m, n) = x.matrices("cuBLAS");
         let real = |t: &Tensor| t.dtype() == DType::F32 && !t.is_empty();
-        if count < 2 || m != n || !(8..128).contains(&n) || !real(x) || !b.is_none_or(real) {
+        if count < 2 || m != n || !(65..128).contains(&n) || !real(x) || !b.is_none_or(real) {
             return None;
         }
         let dev = x.device();
