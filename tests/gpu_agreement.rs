@@ -723,6 +723,9 @@ fn max_pooling_agrees_with_a_loop() {
                     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b || (a.is_nan() && b.is_nan()) || (a - b).abs() < tolerance)
                 };
                 assert!(same(&y.to_vec(), &want, 0.0), "values of {what}: {:?} instead of {want:?}", y.to_vec());
+                let plain = x.detach();
+                let z = if line { plain.reshape(&[shape[0], shape[1], w]).max_pool(&o) } else { plain.max_pool(&o) };
+                assert!(same(&z.to_vec(), &want, 0.0), "without gradients, {what}: {:?} instead of {want:?}", z.to_vec());
                 let g = Tensor::from_vec((0..want.len()).map(|i| (i % 7) as f32).collect(), y.shape(), &d);
                 // Without the product of a NaN by its weight: only the gradient counts.
                 let got = y.backward_with(&g).get(&x).unwrap().to_vec();
@@ -781,6 +784,10 @@ fn positions_of_the_largest_agree_with_a_loop() {
             assert_eq!(i.shape(), [n, c, lh, lw]);
             assert_eq!(i.to_vec(), at, "positions of {k:?} by {s:?} on {shape:?}, {d:?}");
             let values = y.to_vec();
+            let (z, j) = x.detach().max_pool_with_indices(&PoolOptions::new(&k).stride(&s).dilation(&dl).padding(&pad));
+            assert_eq!(j.to_vec(), at, "positions without gradients of {k:?} by {s:?} on {shape:?}, {d:?}");
+            let bits = |v: &[f32]| v.iter().map(|v| if v.is_nan() { 1 } else { v.to_bits() }).collect::<Vec<_>>();
+            assert_eq!(bits(&z.to_vec()), bits(&values), "values without gradients of {k:?} by {s:?} on {shape:?}, {d:?}");
             let same = |i: usize| {
                 let want = v[i / (lh * lw) * h * w + at[i] as usize];
                 values[i] == want || values[i].is_nan() && want.is_nan()

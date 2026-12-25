@@ -22,6 +22,7 @@ mod joined;
 mod implicit;
 mod layers;
 mod vector;
+mod window;
 mod opencl;
 mod order;
 mod packed;
@@ -1132,6 +1133,9 @@ impl Backend for Native {
         if crate::backend::sequences::is_attend_tiles(k) {
             return self.attention_tiles(inputs, values, out_words);
         }
+        if let ("window_unpool", &[at, v]) = (&k.name[..], inputs) {
+            return self.window_unpool([at, v], values, out_words);
+        }
         let index = self.kernel(k)?;
         assert!(values.len() < 48, "kernel {} has more than 47 parameters", k.name);
         let mut p = params([out_words]);
@@ -1317,6 +1321,9 @@ impl Backend for Native {
             Pass::InputGrad => self.conv_input_grad(a, b, c),
             Pass::WeightGrad => self.conv_weight_grad(a, b, c),
         }
+    }
+    fn max_positions(&self, a: &Buf, windows: &[u32; 12], len: usize) -> Option<[Buf; 2]> {
+        self.window_peaks(a, windows, len)
     }
     fn max_pool2d(&self, x: &Buf, w: Windows) -> Option<Buf> {
         Some(self.pool_max(x, w))

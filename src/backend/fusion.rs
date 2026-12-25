@@ -842,6 +842,9 @@ impl Backend for Fuser {
     fn conv2d_weight_grad(&self, g: &Buf, x: &Buf, c: Conv) -> Option<Buf> {
         self.inner.conv2d_weight_grad(&self.force(g), &self.force(x), c)
     }
+    fn max_positions(&self, a: &Buf, windows: &[u32; 12], len: usize) -> Option<[Buf; 2]> {
+        self.inner.max_positions(&self.force(a), windows, len)
+    }
     fn max_pool2d(&self, x: &Buf, w: Windows) -> Option<Buf> {
         self.inner.max_pool2d(&self.force(x), w)
     }

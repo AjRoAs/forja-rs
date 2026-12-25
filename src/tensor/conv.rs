@@ -778,6 +778,9 @@ impl Tensor {
         if pads.iter().all(|&p| p == (0, 0)) && square && p.dilation.iter().all(|&d| d == 1) {
             return self.max_pool2d(k[0], s[0]);
         }
+        if let Some(y) = self.max_direct(&p) {
+            return y;
+        }
         let x = self.pad_value(&pads, f32::NEG_INFINITY);
         if square && p.dilation.iter().all(|&d| d == 1) {
             return x.max_pool2d(k[0], s[0]);
@@ -805,6 +808,9 @@ impl Tensor {
         let p = self.pool_geometry(o);
         let (kernel, stride, dilation, pads) = (&p.kernel, &p.stride, &p.dilation, p.pads());
         let r = kernel.len();
+        if let Some(both) = self.max_with_positions(&p) {
+            return both;
+        }
         if let Some(at) = self.max_positions(&p) {
             let (planes, plane) = (self.shape()[0] * self.shape()[1], numel(&self.shape()[2..]));
             let y = self.reshape(&[planes, plane]).take_along_axis(-1, &at.reshape(&[planes, at.len() / planes]));
@@ -830,6 +836,49 @@ impl Tensor {
 
     /// The positions of [`Tensor::max_pool_with_indices`] in one pass, over one or two axes.
     fn max_positions(&self, p: &Pool) -> Option<Tensor> {
+        let (params, shape) = self.pooled_params(p)?;
+        let device = &self.device().0;
+        let buf = device.custom(crate::backend::window::arg(), &[&self.0.buf], &params, numel(&shape))?;
+        Some(Tensor::typed_leaf(self.device(), buf, shape, DType::I32, false))
+    }
+
+    /// The same with the values, where nothing tracks gradients.
+    fn max_with_positions(&self, p: &Pool) -> Option<(Tensor, Tensor)> {
+        if self.0.requires_grad {
+            return None;
+        }
+        let (params, shape) = self.pooled_params(p)?;
+        let [y, at] = self.device().0.max_positions(&self.0.buf, &params, numel(&shape))?;
+        let y = Tensor::leaf(self.device(), y, shape.clone(), false);
+        Some((y, Tensor::typed_leaf(self.device(), at, shape, DType::I32, false)))
+    }
+
+    /// Max pooling on a GPU that skips the padding instead of writing it, where nothing tracks
+    /// gradients. A window of many values that overlaps the next goes down, and then across what
+    /// that left.
+    fn max_direct(&self, p: &Pool) -> Option<Tensor> {
+        if self.0.requires_grad || self.device().0.host(&self.0.buf).is_some() {
+            return None;
+        }
+        let (params, shape) = self.pooled_params(p)?;
+        let run = |x: &Buf, params: [u32; 12], len: usize| {
+            self.device().0.custom(crate::backend::window::max(), &[x], &params, len)
+        };
+        let [h, w, kh, kw, sh, sw, dh, dw, ph, pw, lh, lw] = params;
+        let len = numel(&shape);
+        let buf = if kh.min(kw) > 1 && kh * kw >= 16 && sh == 1 {
+            let lines = len / lw as usize * w as usize;
+            let down = run(&self.0.buf, [h, w, kh, 1, sh, 1, dh, 1, ph, 0, lh, w], lines)?;
+            run(&down, [lh, w, 1, kw, 1, sw, 1, dw, 0, pw, lh, lw], len)?
+        } else {
+            run(&self.0.buf, params, len)?
+        };
+        Some(Tensor::leaf(self.device(), buf, shape, false))
+    }
+
+    /// What the kernels of `native/window.c` ask for, and the shape of the result, for `F32` over one
+    /// or two axes. A window that only sees padding has none.
+    fn pooled_params(&self, p: &Pool) -> Option<([u32; 12], Vec<usize>)> {
         let (size, r) = (&self.shape()[2..], p.kernel.len());
         if self.dtype() != DType::F32 || r > 2 || self.is_empty() || u32::try_from(self.len()).is_err() {
             return None;
@@ -850,10 +899,7 @@ impl Tensor {
         let before: Vec<usize> = pads[2..].iter().map(|p| p.0).collect();
         let lists = [(size, 1), (&p.kernel, 1), (&p.stride, 1), (&p.dilation, 1), (&before, 0), (&windows, 1)];
         let params: Vec<u32> = lists.iter().flat_map(|&(v, fill)| two(v, fill)).collect();
-        let shape = [&self.shape()[..2], &windows].concat();
-        let device = &self.device().0;
-        let buf = device.custom(crate::backend::window::arg(), &[&self.0.buf], &params, numel(&shape))?;
-        Some(Tensor::typed_leaf(self.device(), buf, shape, DType::I32, false))
+        Some((params.try_into().ok()?, [&self.shape()[..2], &windows].concat()))
     }
 
     /// Inverse of [`Tensor::max_pool_with_indices`]: every value of `[n, c, *windows]` written at
@@ -868,11 +914,22 @@ impl Tensor {
         );
         let (n, c) = (self.shape()[0], self.shape()[1]);
         let plane: usize = size.iter().product();
-        let y = Tensor::zeros(&[&[n, c][..], size].concat(), self.device()).to_dtype(self.result());
+        let shape = [&[n, c][..], size].concat();
+        let indices = indices.to_device(self.device()).to_dtype(DType::I32);
+        let on_gpu = !self.is_empty() && self.device().0.host(&self.0.buf).is_none();
+        if on_gpu && matches!(self.dtype(), DType::F32 | DType::I32) && !self.0.requires_grad
+            && let (Ok(plane), Ok(_)) = (u32::try_from(plane), u32::try_from(n * c * plane))
+        {
+            let params = [(self.len() / (n * c)) as u32, plane];
+            let unpool = crate::backend::window::unpool();
+            if let Some(buf) = self.device().0.custom(unpool, &[&indices.0.buf, &self.0.buf], &params, numel(&shape)) {
+                return Tensor::typed_leaf(self.device(), buf, shape, self.dtype(), false);
+            }
+        }
+        let y = Tensor::zeros(&shape, self.device()).to_dtype(self.result());
         if self.is_empty() {
             return y;
         }
-        let indices = indices.to_device(self.device()).to_dtype(DType::I32);
         let indices = indices.in_range(&[plane], || format!("planes of {size:?}"));
         let lines = [n * c, self.len() / (n * c)];
         // A GPU has too few planes for an item each to write its own: 55 ms instead of 41 for 1024

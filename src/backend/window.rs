@@ -56,6 +56,53 @@ pub(crate) fn arg() -> &'static Kernel {
     })
 }
 
+/// The largest value of every window, in the words of [`arg`].
+pub(crate) fn max() -> &'static Kernel {
+    static K: OnceLock<Kernel> = OnceLock::new();
+    K.get_or_init(|| {
+        let mut kernel = arg().clone();
+        kernel.name = "window_max".into();
+        kernel.cpu = Some(Arc::new(|xs: &[&[u32]], p: &[u32], out: &mut [u32]| {
+            arg_on_host(xs, p, out);
+            let (plane, windows) = ((p[0] * p[1]) as usize, (p[10] * p[11]) as usize);
+            for (at, img) in out.chunks_mut(windows).zip(xs[0].chunks(plane)) {
+                at.iter_mut().for_each(|o| *o = img[*o as usize]);
+            }
+        }));
+        let wgsl = kernel.wgsl.as_mut().expect("arg has it");
+        wgsl.output = "f32".into();
+        wgsl.body = wgsl.body.replace("o[i] = at;", "o[i] = m;");
+        kernel
+    })
+}
+
+/// Values at places of lines of zeros, the last one where a place repeats: `[lines, plane]` of the
+/// places `I32` and the values `[lines, n]`. Parameters `[n, plane]`. It has no form for Vulkan, and
+/// `Native` runs it in several launches.
+pub(crate) fn unpool() -> &'static Kernel {
+    static K: OnceLock<Kernel> = OnceLock::new();
+    K.get_or_init(|| Kernel {
+        name: "window_unpool".into(),
+        cpu: Some(Arc::new(|xs: &[&[u32]], p: &[u32], out: &mut [u32]| {
+            let (n, plane) = (p[0] as usize, p[1] as usize);
+            out.fill(0);
+            for (line, (at, v)) in xs[0].chunks(n).zip(xs[1].chunks(n)).enumerate() {
+                let out = &mut out[line * plane..][..plane];
+                at.iter().zip(v).for_each(|(&k, &v)| out[(k as i32).clamp(0, plane as i32 - 1) as usize] = v);
+            }
+        })),
+        c: Some(SOURCE.into()),
+        ptx: Some(PTX.into()),
+        wgsl: None,
+    })
+}
+
+/// The kernels of `native/window.c` that only [`Native`](super::native) launches.
+#[cfg(feature = "native")]
+pub(crate) fn part(name: &str) -> Kernel {
+    Kernel { name: name.into(), c: Some(SOURCE.into()), ptx: Some(PTX.into()), ..Kernel::default() }
+}
+
 fn arg_on_host(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     let a: &[f32] = bytemuck::cast_slice(xs[0]);
     let at = |k: usize| p[k] as usize;
@@ -513,6 +560,8 @@ fn boxes_on_host(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
 pub(crate) fn named(name: &str) -> Option<&'static Kernel> {
     match name {
         "window_arg" => Some(arg()),
+        "window_max" => Some(max()),
+        "window_unpool" => Some(unpool()),
         "window_sample" => Some(sample()),
         "window_boxes" => Some(boxes()),
         "window_grid" => Some(grid()),
@@ -529,7 +578,11 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
     let product = |v: &[usize]| v.iter().try_fold(1usize, |n, &v| n.checked_mul(v));
     let filled = !params.contains(&0) && params.iter().all(|&v| v < 1 << 30);
     let a = match (name, inputs, params.len()) {
-        ("window_arg", &[a], 12) => a,
+        ("window_arg" | "window_max", &[a], 12) => a,
+        ("window_unpool", &[at, v], 2) => {
+            let lines = out / p(1).max(1);
+            return Some(filled && out.is_multiple_of(p(1)) && at.min(v) >= product(&[lines, p(0)])?);
+        }
         ("window_sample", &[a, b, c], 4) => {
             let line = product(&[p(2), p(3)])?;
             let inside = |images: usize| {

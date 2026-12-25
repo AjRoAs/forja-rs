@@ -3,8 +3,7 @@ FN int window_nan(float x) { return (AS_BITS(x) & 0x7fffffffu) > 0x7f800000u; }
 // Where the largest value of every window is in its plane, the first of those that tie; NaN is larger
 // than anything. Padding does not take part. PARAM: 0 h, 1 w, 2 kernel down, 3 across, 4 stride down,
 // 5 across, 6 dilation down, 7 across, 8 padding above, 9 to the left, 10 windows down, 11 across.
-KERNEL window_arg(GLOBAL idx *o, GLOBAL const float *a, Params p) {
-    ITEM;
+FN idx window_best(GLOBAL const float *a, Params p, idx i, float *value) {
     idx h = PARAM(0), w = PARAM(1), lh = PARAM(10), lw = PARAM(11);
     // Before the image they wrap around to large numbers.
     idx y0 = i / lw % lh * PARAM(4) - PARAM(8), x0 = i % lw * PARAM(5) - PARAM(9);
@@ -25,7 +24,55 @@ KERNEL window_arg(GLOBAL idx *o, GLOBAL const float *a, Params p) {
             }
         }
     }
-    o[i] = at;
+    *value = m;
+    return at;
+}
+KERNEL window_arg(GLOBAL idx *o, GLOBAL const float *a, Params p) {
+    ITEM;
+    float m;
+    o[i] = window_best(a, p, i, &m);
+}
+KERNEL window_max(GLOBAL float *o, GLOBAL const float *a, Params p) {
+    ITEM;
+    float m;
+    window_best(a, p, i, &m);
+    o[i] = m;
+}
+// Both at once.
+KERNEL window_peak(GLOBAL float *o, GLOBAL idx *at, GLOBAL const float *a, Params p) {
+    ITEM;
+    float m;
+    at[i] = window_best(a, p, i, &m);
+    o[i] = m;
+}
+
+// The values v at their places `at` of lines of PARAM(1), of which each has PARAM(0). `seen` has a bit
+// for every place and one more word, which is not 0 after two values on the same one.
+#ifdef __OPENCL_VERSION__
+#define WINDOW_OR(at, x) atomic_or(at, x)
+#define WINDOW_MAX(at, x) atomic_max(at, x)
+#else
+#define WINDOW_OR(at, x) atomicOr(at, x)
+#define WINDOW_MAX(at, x) atomicMax(at, x)
+#endif
+FN idx window_land_at(idx at, Params p, idx i) {
+    int k = (int)at < 0 ? 0 : (int)at;
+    return i / PARAM(0) * PARAM(1) + ((idx)k < PARAM(1) ? (idx)k : PARAM(1) - 1);
+}
+KERNEL window_unpool(GLOBAL idx *o, GLOBAL idx *seen, GLOBAL const idx *at, GLOBAL const idx *v, Params p) {
+    ITEM;
+    idx k = window_land_at(at[i], p, i), bit = 1u << k % 32;
+    o[k] = v[i];
+    if (WINDOW_OR(seen + k / 32, bit) & bit) seen[PARAM(2)] = 1;
+}
+// For places that repeat: one more than the last value of each, and then those values.
+KERNEL window_last(GLOBAL idx *o, GLOBAL const idx *at, Params p) {
+    ITEM;
+    WINDOW_MAX(o + window_land_at(at[i], p, i), i + 1);
+}
+KERNEL window_follow(GLOBAL idx *o, GLOBAL const idx *v, Params p) {
+    ITEM;
+    if (o[i] != 0) o[i] = v[o[i] - 1];
 }
 
 // The plane a, h by w, read bilinearly at row y and column x. Outside, and at points that are not finite,

@@ -250,7 +250,8 @@ KERNEL wino_weights(GLOBAL float* o, GLOBAL const float* a, Params p) {
 
 // ==== resample
 // Sums of a run of the values of every line and column: resizing, average pooling and their gradients.
-// v: 0 items, 1 oh, 2 ow, 3 h, 4 w, 5 taps down, 6 across, 7 blocks of rows, 8 the factor.
+// v: 0 items, 1 oh, 2 ow, 3 h, 4 w, 5 taps down, 6 across, 7 blocks of rows, 8 the factor, 9 whether
+// every weight is 1.
 // Tables: the first position of every line and then of every column, and their weights in the same
 // order. One of 0 is no tap, whatever the value there, also outside of the image.
 KERNEL resample(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* at, GLOBAL const float* w, Params p) {
@@ -260,6 +261,15 @@ KERNEL resample(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* at, GL
     GLOBAL const float* wx = w + oh * ky + x * kx;
     w += y * ky;
     float acc = 0.0f;
+    if (p.v[9]) {
+        for (idx u = 0; u < ky; u++) {
+            float sum = 0.0f;
+            for (idx v = 0; v < kx; v++) sum += a[u * p.v[4] + v];
+            acc += sum;
+        }
+        o[i] = acc * AS_FLOAT(p.v[8]);
+        return;
+    }
     for (idx u = 0; u < ky; u++) {
         if (w[u] == 0.0f) continue;
         float sum = 0.0f;

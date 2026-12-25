@@ -1069,6 +1069,11 @@ pub trait Backend: Send + Sync {
     fn conv2d_weight_grad(&self, _g: &Buf, _x: &Buf, _c: Conv) -> Option<Buf> {
         None
     }
+    /// The maximum of each of `len` windows, with the parameters of `window_arg` in
+    /// `native/window.c`, and its position in `I32`. `None` makes the caller take a kernel for each.
+    fn max_positions(&self, _a: &Buf, _windows: &[u32; 12], _len: usize) -> Option<[Buf; 2]> {
+        None
+    }
     /// Maximum of every `kh x kw` window of every channel, as `[n, c, lh, lw]`. A backend that
     /// returns it must also return [`Backend::max_pool2d_grad`].
     fn max_pool2d(&self, _x: &Buf, _w: Windows) -> Option<Buf> {

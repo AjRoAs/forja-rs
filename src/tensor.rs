@@ -1308,6 +1308,9 @@ impl Tensor {
             "pad needs one pair per axis of {:?}",
             self.shape()
         );
+        if pads.iter().all(|&p| p == (0, 0)) && self.dtype() == self.result() {
+            return self.clone();
+        }
         let shape: Vec<usize> = self
             .shape()
             .iter()

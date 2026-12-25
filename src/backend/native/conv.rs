@@ -562,7 +562,12 @@ impl Native {
         let down = if short { taps } else { axes[0].taps };
         let across = if short { taps } else { axes[1].taps };
         let mut p = params([planes * blocks * ow, oh, ow, axes[0].input, axes[1].input, down, across, blocks]);
-        p[8] = factor.to_bits();
+        // An average, whose weights are one number, does not read them.
+        let whole = |t: &Taps| t.weights[0] != 0.0 && t.weights.iter().all(|&w| w == t.weights[0]);
+        let flat = !short && axes.into_iter().all(whole);
+        let by = if flat { axes[0].weights[0] * axes[1].weights[0] } else { 1.0 };
+        p[8] = (factor * by).to_bits();
+        p[9] = flat as u32;
         let (first, weights) = (self.host(&first), self.host(&weights));
         let out = self.alloc(planes * oh * ow);
         let kernel = if short { "resample_short" } else { "resample" };
