@@ -16,9 +16,9 @@ impl Native {
         to: DType,
         c: &Convolution,
     ) -> Option<Buf> {
-        let positions = c.kernel.iter().product::<usize>();
-        let far = positions > LARGEST_COPIED || positions > 1 && c.dilation != [1; 3];
-        if !self.0.driver.pairs() || c.groups != 1 || !c.fits() {
+        // With the kernel of one element the image is already the matrix.
+        let pays = c.groups == 1 && c.kernel != [1; 3] && FILTERS.contains(&c.out) && c.products() >= WORK;
+        if !self.0.driver.pairs() || !pays || !c.fits() || transforms_win(c) && c.c > TRANSFORMED {
             return None;
         }
         let out = match to {
@@ -28,14 +28,10 @@ impl Native {
         };
         let side = self.0.driver.group().isqrt();
         let (plane, pairs) = (c.plane(), c.taps().div_ceil(2));
-        // From sweeps on a Radeon 880M. Rows past the end of the result cost as much as the others.
+        // From sweeps on a Radeon 880M. Rows past the end of the result cost as much as the others, and
+        // more pairs at a time (5 to 15) were slower.
         let (tm, tn) = if c.out <= 4 * side { (4, 8) } else { (8, 4) };
-        let env = |n: &str, or: usize| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
-        let (tm, tn, bk) = (env("TM", tm), env("TN", tn), env("BK", 8));
-        let largest = env("LARGEST", 9);
-        if largest > 1000 || largest > 0 && !far {
-            return None;
-        }
+        let bk = 4;
         let [k0, k1, k2] = c.kernel;
         // The sizes of the kernel are part of the source: divisions by them are then cheap.
         let shape = format!("{tm}{tn}{bk}_{}_{k0}_{k1}_{k2}_{out}", c.c);
@@ -134,6 +130,23 @@ impl Native {
     }
 }
 
-/// Positions of the largest kernel whose windows are copied for rocBLAS, unless they are far apart. From
-/// sweeps on a Radeon 880M.
-const LARGEST_COPIED: usize = 9;
+/// Filters for which no copy pays, from sweeps on a Radeon 880M with kernels of 3 to 9. With more of them
+/// each window that rocBLAS gets is multiplied often enough to pay for its copy, and with fewer most of a
+/// tile stays empty.
+const FILTERS: std::ops::RangeInclusive<usize> = 8..=128;
+/// Products, each with its sum, below which compiling a kernel for one shape is not worth it.
+const WORK: usize = 1 << 20;
+/// Channels up to which this beats the method of Winograd along three axes.
+const TRANSFORMED: usize = 48;
+
+/// Whether the method of Winograd takes the convolution along three axes, where it saves most: it beats
+/// even the products of rocBLAS.
+fn transforms_win(c: &Convolution) -> bool {
+    c.kernel == [3; 3] && c.stride == [1; 3] && c.dilation == [1; 3]
+}
+
+/// Whether rocBLAS multiplies copied windows of `F16` or `BF16` sooner than the kernels of forja do in
+/// `F32`.
+pub(super) fn copy_pays(c: &Convolution) -> bool {
+    c.worth_copying() || c.groups == 1 && c.out > *FILTERS.end() && !transforms_win(c)
+}

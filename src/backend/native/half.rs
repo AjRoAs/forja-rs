@@ -202,7 +202,8 @@ impl Native {
         if of == DType::F16 && pass == Pass::Forward && let Some(y) = self.implicit_conv(a, b, to, c) {
             return Some(y);
         }
-        let matrix_units = (!wide || tf32) && (c.worth_copying() || std::env::var_os("COPYALL").is_some());
+        let worth = if self.0.driver.pairs() { implicit::copy_pays(c) } else { c.worth_copying() };
+        let matrix_units = (!wide || tf32) && worth;
         (matrix_units && pass == Pass::Forward).then(|| self.conv_windows(a, b, [of, to], c))?
     }
 

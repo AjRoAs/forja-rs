@@ -549,6 +549,31 @@ fn quantized_weights_in_tf32_keep_nan() {
     }
 }
 
+/// Infinities and NaN of the image reach the windows that hold them, as what they are, and no other: also
+/// with an odd number of weights, where kernels that take them in pairs have one too many.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn infinities_stay_in_their_windows() {
+    let _alone = alone();
+    let (h, w, k) = (41, 38, 7);
+    let mut image: Vec<f32> = (0..3 * h * w).map(|i| (i % 5) as f32 - 2.0).collect();
+    image[3 * w + 4] = f32::INFINITY;
+    image[2 * h * w + 30 * w + 20] = f32::NAN;
+    for dev in devices().into_iter().filter(|d| d.half_products(DType::F16)) {
+        // Weights of 1 leave infinity as it is; a product of it with 0 would be NaN.
+        let x = Tensor::from_vec(image.clone(), &[1, 3, h, w], &dev).to_dtype(DType::F16);
+        let filters = Tensor::from_vec(vec![1.0; 24 * 3 * k * k], &[24, 3, k, k], &dev).to_dtype(DType::F16);
+        let y = no_grad(|| x.conv(&filters, &ConvOptions::default())).to_dtype(DType::F32).to_vec();
+        let (rows, columns) = (h - k + 1, w - k + 1);
+        for (i, v) in y.iter().enumerate() {
+            let (r, c) = (i / columns % rows, i % columns);
+            let holds = |y: usize, x: usize| (r..r + k).contains(&y) && (c..c + k).contains(&x);
+            let right = if holds(30, 20) { v.is_nan() } else if holds(3, 4) { *v == f32::INFINITY } else { v.is_finite() };
+            assert!(right, "{v} at row {r}, column {c} on {dev:?}");
+        }
+    }
+}
+
 /// Convolutions of whole numbers, which come out whole: numbers of filters that change how a group
 /// shares the work, channels that fill a tile or do not, one to three axes, and windows that hang over
 /// the borders. With the kernels that ran, which must not have copied the windows where that is slower.
@@ -615,9 +640,10 @@ fn windows_of_whole_numbers_are_exact() {
                 let wrong = got.iter().zip(&want).find(|(g, w)| (*g - *w).abs() > most || g.is_nan());
                 assert_eq!(wrong, None, "{image:?} by {filters:?} in {ty:?} on {dev:?} with {names:?}");
                 let far = filters[1..].iter().product::<usize>() > 9 || o.dilation.iter().any(|&d| d > 1);
-                // The same on HIP, with a kernel of its own: rocBLAS needs a copy of the windows.
-                if dev.id().starts_with("hip") && !tf32 && far {
-                    assert!(names.iter().any(|n| n.starts_with("implicit_")), "{image:?} {ty:?} on {dev:?} ran {names:?}");
+                // HIP copies them for rocBLAS where there are many filters.
+                if dev.id().starts_with("hip") && !tf32 && filters[1..].iter().any(|&k| k > 1) {
+                    let way = if filters[0] <= 128 { "implicit_conv" } else { "windows_half" };
+                    assert!(names.iter().any(|n| n.starts_with(way)), "{image:?} {ty:?} on {dev:?} ran {names:?}");
                 }
                 if dev.id().starts_with("gpu") && (!tf32 || *wide) && (far || discrete) {
                     assert!(names.iter().any(|n| n.starts_with("implicit_")), "{image:?} {ty:?} on {dev:?} ran {names:?}");

@@ -1,8 +1,10 @@
 // A convolution in F16 as a product of matrices whose second one is never written: a group brings the
 // windows that it needs next to its shared memory and multiplies them from there. `implicit.rs` defines
 // CH, the channels of the image, K0, K1 and K2, the sizes of the kernel, TM and TN, the values of the
-// result that an item computes down and across, OUT, their type, and the names of both kernels. Two values that follow each other along the inner axis go together in a word, for the
-// instruction of AMD that multiplies both pairs and adds them to a number of 32 bits.
+// result that an item computes down and across, BK, the pairs along the inner axis that a group keeps at a
+// time, OUT, the type of the result, and the names of the kernels. Two values that follow each other along
+// the inner axis go together in a word, for the instruction of AMD that multiplies both pairs and adds them
+// to a number of 32 bits.
 //
 // The inner axis has the channels of a position of the kernel together, and then the next position.
 #define SHARED __shared__
@@ -12,8 +14,9 @@
 #define LOAD4(p) (*(const uint4*)(p))
 #define STORE4(v, p) *(uint4*)(p) = v
 #define TAPS (K0 * K1 * K2)
-// Pairs along the inner axis of a tile, and the room for its rows: see SPAN in kernels.c.
+// Room for a row of a tile of the filters and of the windows: see SPAN in kernels.c.
 #define SPAN (8 * SIDE + 4)
+#define SPANB (SIDE * TN + 4)
 
 typedef _Float16 two_halves __attribute__((ext_vector_type(2)));
 INLINE two_halves pair_of(idx x) { union { idx i; two_halves h; } u; u.i = x; return u.h; }
@@ -51,7 +54,7 @@ KERNEL FILTERS(GLOBAL idx* o, GLOBAL const ushort* w, Params p) {
         }
         o[i] = v;
     } else if (i < all + 2 * p.v[0]) {
-        // One past the last value, if there is one, meets a weight of 0: any place will do.
+        // The place past the last value, if there is one, is never read.
         idx l = i - all < CH * TAPS ? i - all : 0, tap = l / CH;
         o[i] = l % CH * p.v[3] + tap / (K1 * K2) * p.v[6] * p.v[4] + tap / K2 % K1 * p.v[7] * p.v[5] + tap % K2 * p.v[8];
     }
@@ -75,9 +78,9 @@ INLINE void product(GLOBAL OUT* o, GLOBAL const idx* w, GLOBAL const ushort* a, 
     idx line = window / p.v[10];
     a += z * CH * volume + line / p.v[9] * p.v[11] * p.v[7] + line % p.v[9] * p.v[12] * p.v[8] + window % p.v[10] * p.v[13];
     GLOBAL const idx* at = w + pairs * p.v[3];
-    float acc[64];
-    uint4 va[4];
-    idx vb[4];
+    float acc[TM * TN];
+    uint4 va[LA];
+    idx vb[LB];
     UNROLL for (int e = 0; e < TM * TN; e++) acc[e] = 0.0f;
     idx slabs = (pairs + BK - 1) / BK;
 #define FETCH(slab) { \
@@ -87,7 +90,7 @@ INLINE void product(GLOBAL OUT* o, GLOBAL const idx* w, GLOBAL const ushort* a, 
         } \
         UNROLL for (int e = 0; e < LB; e++) { \
             idx l = (slab) * BK + t / BN + e * (GROUP / BN); \
-            vb[e] = t < BN * BK && l < pairs ? (idx)a[at[2 * l]] | (idx)a[at[2 * l + 1]] << 16 : 0; \
+            vb[e] = t / BN + e * (GROUP / BN) < BK && l < pairs ? (idx)a[at[2 * l]] | (CH * TAPS % 2 && l + 1 == pairs ? 0 : (idx)a[at[2 * l + 1]] << 16) : 0; \
         } \
     }
 #define STORE(buf) { \
@@ -96,7 +99,7 @@ INLINE void product(GLOBAL OUT* o, GLOBAL const idx* w, GLOBAL const ushort* a, 
             if (q < BM / 4 * BK) STORE4(va[e], as + ((buf) * BK + q / (BM / 4)) * SPAN + q % (BM / 4) * 4); \
         } \
         UNROLL for (int e = 0; e < LB; e++) \
-            if (t < BN * BK) bs[((buf) * BK + t / BN + e * (GROUP / BN)) * SPAN + t % BN] = vb[e]; \
+            if (t / BN + e * (GROUP / BN) < BK) bs[((buf) * BK + t / BN + e * (GROUP / BN)) * SPANB + t % BN] = vb[e]; \
     }
     FETCH(0)
     STORE(0)
@@ -106,15 +109,15 @@ INLINE void product(GLOBAL OUT* o, GLOBAL const idx* w, GLOBAL const ushort* a, 
         bool more = s + 1 < slabs;
         if (more) FETCH(s + 1)
         const idx* ta = as + cur * BK * SPAN + ty * 4;
-        const idx* tb = bs + cur * BK * SPAN + tx * 4;
+        const idx* tb = bs + cur * BK * SPANB + tx * 4;
         UNROLL for (int kk = 0; kk < BK; kk++) {
-            two_halves x[8], y[8];
+            two_halves x[TM], y[TN];
             UNROLL for (int q = 0; q < TM / 4; q++) {
                 uint4 v = LOAD4(ta + kk * SPAN + q * SIDE * 4);
                 x[q * 4] = pair_of(v.x); x[q * 4 + 1] = pair_of(v.y); x[q * 4 + 2] = pair_of(v.z); x[q * 4 + 3] = pair_of(v.w);
             }
             UNROLL for (int q = 0; q < TN / 4; q++) {
-                uint4 v = LOAD4(tb + kk * SPAN + q * SIDE * 4);
+                uint4 v = LOAD4(tb + kk * SPANB + q * SIDE * 4);
                 y[q * 4] = pair_of(v.x); y[q * 4 + 1] = pair_of(v.y); y[q * 4 + 2] = pair_of(v.z); y[q * 4 + 3] = pair_of(v.w);
             }
             UNROLL for (int r = 0; r < TM; r++)
@@ -133,6 +136,6 @@ INLINE void product(GLOBAL OUT* o, GLOBAL const idx* w, GLOBAL const ushort* a, 
 }
 KERNEL CONV(GLOBAL OUT* o, GLOBAL const idx* w, GLOBAL const ushort* a, Params p) {
     SHARED idx as[2 * BK * SPAN] __attribute__((aligned(16)));
-    SHARED idx bs[2 * BK * SPAN] __attribute__((aligned(16)));
+    SHARED idx bs[2 * BK * SPANB] __attribute__((aligned(16)));
     product(o, w, a, p, as, bs);
 }
