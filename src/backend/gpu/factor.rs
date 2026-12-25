@@ -257,7 +257,7 @@ impl Gpu {
 
     fn steps(&self, bufs: [&Buf; 4], steps: &[Step]) {
         let mut params = vec![0u32; steps.len() * SPACING / 4];
-        for (to, s) in params.chunks_exact_mut(SPACING / 4).zip(steps) {
+        for (to, s) in params.as_chunks_mut::<{ SPACING / 4 }>().0.iter_mut().zip(steps) {
             to.iter_mut().zip(&s.params).for_each(|(to, &p)| *to = p as u32);
         }
         let layout = self.factor_layout();
@@ -389,8 +389,8 @@ fn panel(per_item: usize, width: usize) -> String {
         for r in 0..per_item {
             put!("if (q{r} == win) {{ d{r} = g + 1u; if (!good) {{ a{r}_{cv}.{cl} = 0.0; }} }}");
             put!("{{ let f = select(0.0, a{r}_{cv}.{cl} * over, d{r} == 0u);");
-            for j in c % 4 + 1..4 {
-                put!("a{r}_{cv}.{0} -= f * u{cv}.{0};", AXES[j]);
+            for axis in &AXES[c % 4 + 1..] {
+                put!("a{r}_{cv}.{axis} -= f * u{cv}.{axis};");
             }
             put!("a{r}_{cv}.{cl} = select(a{r}_{cv}.{cl}, f, d{r} == 0u);");
             (cv + 1..v).for_each(|i| put!("a{r}_{i} -= f * u{i};"));
