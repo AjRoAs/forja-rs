@@ -5,9 +5,9 @@ elem add broadcast row	2.2331
 elem add scalar	2.2081
 elem maximum	3.1569
 elem pow tensor	3.2072
-elem greater	7.9683
-elem where	21.9374
-elem masked_fill	20.9646
+elem greater	2.4757
+elem where	3.3083
+elem masked_fill	2.4006
 elem clamp	4.2895
 elem exp	2.2605
 elem log	2.1396
@@ -171,41 +171,41 @@ bf16 from f32	3.2371
 bf16 matmul 1024	2.6302
 bf16 matmul 2048	20.6579
 bf16 conv2d 3x3 2x320x64x64	8.4346
-move transpose	8.4500
-move concat	4.3238
-move pad	2.1876
-move roll	4.1329
-move flip	2.2272
-move triu	5.4259
-move repeat	98.9885
-move pixel_shuffle	12.7732
-move permute NCHW to NHWC	12.7278
-move narrow	3.5681
-move expand	4.4432
-move stack	4.1944
-move concat last axis	4.2087
-move split	3.3529
-move tril	5.1478
-move diagonal	0.0871
-move flip last axis	40.3492
-move pad reflect	9.6132
-move pad edge	9.2094
-move pad circular	9.2762
-make zeros	11.2640
-make full	15.8318
-make arange 16.8M	13.7416
-make eye 4096	39.8559
-make tril_mask 4096	37.8264
-make meshgrid 4096	5.3777
-make from host memory	13.7681
-move pixel_unshuffle	12.6231
-move unfold 3x3	48.2925
-move fold 3x3	257.9953
-index gather	23.1277
-index scatter_add	1806.5584
-index scatter amax	1816.7291
-index embedding	2.3031
-index nonzero	167.7974
+move transpose	8.5124
+move concat	4.1159
+move pad	2.2091
+move roll	2.0985
+move flip	2.0953
+move triu	1.7632
+move repeat	4.2075
+move pixel_shuffle	12.9031
+move permute NCHW to NHWC	12.6654
+move narrow	3.3046
+move expand	4.2422
+move stack	4.0012
+move concat last axis	4.1059
+move split	2.9326
+move tril	1.7529
+move diagonal	0.0832
+move flip last axis	2.0204
+move pad reflect	2.0918
+move pad edge	2.1375
+move pad circular	2.1684
+make zeros	3.1595
+make full	3.1737
+make arange 16.8M	1.0665
+make eye 4096	1.0368
+make tril_mask 4096	0.3280
+make meshgrid 4096	5.3031
+make from host memory	14.5140
+move pixel_unshuffle	12.2324
+move unfold 3x3	9.2146
+move fold 3x3	7.7684
+index gather	2.3180
+index scatter_add	7.6614
+index scatter amax	9.0104
+index embedding	2.3272
+index nonzero	2.9957
 sort sort last axis	96.0225
 sort topk 50	77.0236
 sort sort 4M	271.4892
@@ -213,15 +213,15 @@ sort argsort last axis	96.6187
 sort sort descending middle axis	128.6380
 sort topk 5	75.2090
 sort unique 4M	221.8599
-index select middle axis	1.2555
-index select last axis	3.0896
-index copy middle axis	5.3762
-index add middle axis	4.9408
-index scatter replace	31.0241
-index mask_select	79.4407
-index one_hot	5.9995
-index slice step 2	1.4861
-index slice_assign	21.0449
+index select middle axis	1.1069
+index select last axis	1.5562
+index copy middle axis	2.1531
+index add middle axis	2.6057
+index scatter replace	7.3146
+index mask_select	2.6275
+index one_hot	1.1630
+index slice step 2	1.3305
+index slice_assign	2.0887
 random normal	225.1847
 random seeded uniform	37.8763
 random seeded normal	93.2129
@@ -440,3 +440,4 @@ grad cross_entropy 2048x32000	1163.0900
 grad max_pool 2x2	8.1041
 conv2d depthwise 7x7 16x384x56x56	14.9828
 conv2d f16 depthwise 7x7 16x384x56x56	19.7068
+index mask_scatter	3.4699

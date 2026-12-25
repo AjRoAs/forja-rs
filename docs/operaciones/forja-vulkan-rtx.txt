@@ -6,9 +6,9 @@ elem add broadcast row	0.4582
 elem add scalar	0.4472
 elem maximum	0.6127
 elem pow tensor	0.6212
-elem greater	1.6398
-elem where	4.3256
-elem masked_fill	4.2429
+elem greater	0.4003
+elem where	0.6010
+elem masked_fill	0.4365
 elem clamp	0.9435
 elem exp	0.4595
 elem log	0.4514
@@ -46,18 +46,18 @@ norm softmax	0.4005
 norm log_softmax	6.3815
 norm layer_norm	0.5279
 norm rms_norm	0.4454
-move transpose	0.8179
-move concat	0.8125
-move pad	0.4854
-move roll	0.8105
-move flip	0.5424
-move triu	3.4483
-move repeat	114.5220
-index gather	4.3711
-index scatter_add	109.6934
-index scatter amax	109.7875
-index embedding	0.5120
-index nonzero	190.5769
+move transpose	0.7561
+move concat	0.7530
+move pad	0.4125
+move roll	0.3889
+move flip	0.3897
+move triu	0.3945
+move repeat	0.7551
+index gather	0.4195
+index scatter_add	1.5006
+index scatter amax	1.4953
+index embedding	0.4438
+index nonzero	0.9750
 sort sort last axis	19.8256
 sort topk 50	15.8300
 sort sort 4M	24.1453
@@ -113,8 +113,8 @@ norm group_norm 32	1.8354
 resize nearest x2	91.3635
 resize bilinear x2	90.3256
 resize bicubic x2	90.9221
-move pixel_shuffle	2.3810
-move permute NCHW to NHWC	2.2575
+move pixel_shuffle	2.3010
+move permute NCHW to NHWC	2.2613
 recurrent LSTM 2x512 bidirectional	24.9534
 fft STFT 8x30 s	2.2082
 fft complex 4096x1024	1.2625
@@ -254,40 +254,40 @@ bf16 from f32	0.6649
 bf16 matmul 1024	0.7341
 bf16 matmul 2048	4.5676
 bf16 conv2d 3x3 2x320x64x64	2.2252
-move narrow	0.6703
-move expand	0.7059
-move stack	0.7889
-move concat last axis	0.7775
-move split	0.7342
-move tril	3.3426
-move diagonal	0.0418
-move flip last axis	52.3439
-move pad reflect	3.8635
-move pad edge	2.7203
-move pad circular	2.6000
-make zeros	25.8426
-make full	28.9486
-make arange 16.8M	28.8332
-make eye 4096	50.9628
-make tril_mask 4096	51.1105
-make meshgrid 4096	1.9080
+move narrow	0.6005
+move expand	0.5931
+move stack	0.7456
+move concat last axis	0.7418
+move split	0.4885
+move tril	0.3876
+move diagonal	0.0391
+move flip last axis	0.3924
+move pad reflect	0.4268
+move pad edge	0.4257
+move pad circular	0.4295
+make zeros	0.5955
+make full	0.5970
+make arange 16.8M	0.2371
+make eye 4096	0.2139
+make tril_mask 4096	0.0912
+make meshgrid 4096	0.9754
 make from host memory	28.7932
-move pixel_unshuffle	4.3453
-move unfold 3x3	6.2238
-move fold 3x3	6.6790
+move pixel_unshuffle	2.2750
+move unfold 3x3	1.9393
+move fold 3x3	1.4539
 sort argsort last axis	19.0954
 sort sort descending middle axis	20.3459
 sort topk 5	15.2203
 sort unique 4M	197.5775
-index select middle axis	0.4916
-index select last axis	0.9288
-index copy middle axis	1.9102
-index add middle axis	1.8198
-index scatter replace	6.6532
-index mask_select	91.3939
-index one_hot	1.4809
-index slice step 2	0.3213
-index slice_assign	10.1600
+index select middle axis	0.2162
+index select last axis	0.2509
+index copy middle axis	0.4012
+index add middle axis	0.4945
+index scatter replace	1.4344
+index mask_select	0.5576
+index one_hot	0.2821
+index slice step 2	0.2037
+index slice_assign	0.4923
 random seeded uniform	7.3685
 random seeded normal	17.8059
 random dropout	44.0023
@@ -442,4 +442,4 @@ grad attention 4x8 heads, 512	4.8496
 grad embedding	0.4837
 grad LSTM 1x128, 16x64	12.3555
 grad GRU 1x128, 16x64	22.6549
-index mask_scatter	158.1584
+index mask_scatter	0.7414

@@ -44,21 +44,21 @@ norm softmax	0.3509
 norm log_softmax	0.3547
 norm layer_norm	0.3547
 norm rms_norm	0.3548
-move transpose	0.8751
-move concat	0.6847
-move pad	0.5220
-move roll	0.7043
-move flip	0.3918
-move triu	2.4406
-move repeat	78.9826
+move transpose	0.5518
+move concat	0.6979
+move pad	0.5251
+move roll	0.3561
+move flip	0.3552
+move triu	0.2776
+move repeat	0.6872
 index gather	1.6391
 index scatter_add	18.4562
 index scatter amax	19.8285
-index embedding	0.3885
+index embedding	0.3918
 index nonzero	264.5931
 norm group_norm 32	1.5688
-move pixel_shuffle	2.1716
-move permute NCHW to NHWC	2.3286
+move pixel_shuffle	1.0939
+move permute NCHW to NHWC	1.2524
 grad gelu	2.3390
 grad softmax	2.0143
 grad layer_norm	3.6792
@@ -257,20 +257,20 @@ small 100 concat and narrow 64x256	0.5866
 small grad cross_entropy 64x256	0.0304
 small grad linear and gelu 64x256	0.0296
 small 100 Adam steps 64x256	0.8690
-move narrow	0.2807
-move expand	0.1729
-move stack	0.6987
-move concat last axis	0.6999
-move split	0.1028
-move tril	2.5066
-move diagonal	0.0148
-move flip last axis	29.7691
-move pad reflect	1.6028
-move pad edge	1.6068
-move pad circular	1.6037
-move pixel_unshuffle	2.1273
-move unfold 3x3	9.3198
-move fold 3x3	8.2578
+move narrow	0.2733
+move expand	0.1752
+move stack	0.7046
+move concat last axis	0.7047
+move split	0.1041
+move tril	0.2797
+move diagonal	0.0110
+move flip last axis	0.3454
+move pad reflect	0.3788
+move pad edge	0.3787
+move pad circular	0.3772
+move pixel_unshuffle	1.0616
+move unfold 3x3	1.4335
+move fold 3x3	1.2749
 einsum bij,bjk->bik	0.2199
 einsum bij,bij->b	3.9964
 einsum bii->b	0.1442
@@ -297,3 +297,6 @@ grad loss triplet_margin	2.0612
 grad loss cosine_embedding	0.4537
 grad loss CTC 16x500, 50 labels	2.7872
 grad batch_norm	0.2119
+index slice step 2	0.0993
+index slice_assign	0.3690
+make meshgrid 4096	0.1660
