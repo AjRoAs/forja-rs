@@ -34,6 +34,9 @@ mod factor;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
+/// Invocations from which a kernel is sent at once to a GPU that has nothing to do. It works while the
+/// program records the next ones; a smaller one would end before.
+const LARGE: usize = 1 << 20;
 /// Size of the workgroups of kernels that only write. With 64 an RTX 5060 Ti takes 0.19 ms to fill 2^24
 /// words, because it cannot start groups fast enough; with 128, the 0.16 that its memory takes. A
 /// Radeon 880M does not mind.
@@ -912,12 +915,18 @@ impl Gpu {
             size,
             mark: mark.map(|m| (m, fusion::label(key))),
         });
-        if st.queued.len() >= self.batch {
+        let items = size.iter().map(|&n| n as usize).product::<usize>() * GROUP;
+        if st.queued.len() >= self.batch || Gpu::is_idle(st) && items >= LARGE {
             Gpu::flush(self, st, None);
             if st.timed.len() * self.batch >= PENDING {
                 self.settle(st).unwrap_or_else(|e| fail(e));
             }
         }
+    }
+
+    /// Whether nothing was sent since the program last waited, so that what is queued would only wait.
+    fn is_idle(st: &State) -> bool {
+        !WEB && st.in_flight.is_empty()
     }
 
     /// [`Backend::gather`] for a transposition: the rows of the result run across the rows of `a`.
@@ -2972,7 +2981,15 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
             )
         };
         let bufs: Vec<&wgpu::Buffer> = inputs.iter().map(|b| raw(b)).collect();
-        Some(self.run(&format!("custom_{}", k.name), source, &bufs, p, out_words, size))
+        let out = self.run(&format!("custom_{}", k.name), source, &bufs, p, out_words, size);
+        // Its invocations are few and go through many classes each.
+        if random && params.get(7).is_some_and(|&fan| fan as usize * out_words >= LARGE) {
+            let mut st = lock(&self.state);
+            if Gpu::is_idle(&st) {
+                Gpu::flush(self, &mut st, None);
+            }
+        }
+        Some(out)
     }
 
     fn fold(&self, a: &Buf, f: Fold) -> Buf {
