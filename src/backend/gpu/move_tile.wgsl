@@ -1,5 +1,5 @@
 // As `move_tile` in native/movement.c. Params: n, m, inner, operation, columns, width.
-var<workgroup> tile: array<u32, 8192>;
+var<workgroup> tile: array<u32, 4096>;
 var<workgroup> into: array<u32, 256>;
 var<workgroup> stage: array<u32, 256>;
 
@@ -48,9 +48,15 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) groups
         }
         if (live && r == 0u) {
             let count = min(m - k, rows);
-            for (var s = 0u; s < count; s++) {
-                let e = into[s * width + w];
-                tile[e] = combine(op, tile[e], stage[s * width + w]);
+            for (var s = 0u; s < count; s += 4u) {
+                // `count` ends inside the four at most once, and what is past it is not applied.
+                let q = s * width + w;
+                let e = vec4(into[q], into[q + width], into[q + 2u * width], into[q + 3u * width]);
+                let x = vec4(stage[q], stage[q + width], stage[q + 2u * width], stage[q + 3u * width]);
+                tile[e.x] = combine(op, tile[e.x], x.x);
+                if (s + 1u < count) { tile[e.y] = combine(op, tile[e.y], x.y); }
+                if (s + 2u < count) { tile[e.z] = combine(op, tile[e.z], x.z); }
+                if (s + 3u < count) { tile[e.w] = combine(op, tile[e.w], x.w); }
             }
         }
     }

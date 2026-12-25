@@ -98,20 +98,21 @@ pub(crate) fn named(name: &str) -> Option<&'static Kernel> {
         "move_scatter" => Some(scatter()),
         "move_count" => Some(&compaction()[0]),
         "move_group" => Some(&compaction()[1]),
-        "move_compact" => Some(&compaction()[2]),
-        "move_pick" => Some(&compaction()[3]),
-        "move_spread" => Some(&compaction()[4]),
+        "move_place" => Some(&compaction()[2]),
+        "move_compact" => Some(&compaction()[3]),
+        "move_pick" => Some(&compaction()[4]),
+        "move_spread" => Some(&compaction()[5]),
         "move_tile" => Some(tile()),
         _ => listed(name),
     }
 }
 
-/// Mask compaction on GPUs, which a host reads directly instead: nonzero bytes per block of 8
-/// words, their sums per group of 64 blocks, and the writing of `(e / step) % size` for every
-/// nonzero byte `e`, in order, once the host has the offsets of the groups. Then the same that
-/// writes the elements of another buffer, and the one that puts them back.
-pub(crate) fn compaction() -> &'static [Kernel; 5] {
-    static K: OnceLock<[Kernel; 5]> = OnceLock::new();
+/// Mask compaction on GPUs, which a host reads directly instead: nonzero bytes per block of 32,
+/// their sums per group of 64 blocks and, once the host has the offsets of the groups, where the
+/// first of every block goes with a bit for each byte. With that, `(e / step) % size` of every
+/// nonzero byte `e`, in order; the same for the elements of a buffer; and those put back.
+pub(crate) fn compaction() -> &'static [Kernel; 6] {
+    static K: OnceLock<[Kernel; 6]> = OnceLock::new();
     K.get_or_init(|| {
         let functions = "
 fn bytes(w: u32) -> u32 {
@@ -124,44 +125,57 @@ fn word(k: u32, len: u32) -> u32 {
 }";
         let count = "
         var n = 0u;
-        for (var k = 0u; k < 8u; k++) { n += bytes(word(8u * i + k, param(0u))); }
+        let len = param(0u);
+        for (var k = 0u; k < 8u; k++) { n += bytes(word(8u * i + k, len)); }
         o[i] = n;";
         let group = "
         var n = 0u;
         for (var k = 64u * i; k < 64u * i + 64u && k < param(0u); k++) { n += a[k]; }
         o[i] = n;";
-        let compact = "
+        let place = "
         if (i >= param(1u)) { return; }
         var at = b[i / 64u];
+        var bits = 0u;
+        let len = param(0u);
         for (var k = i / 64u * 64u; k < i; k++) { at += c[k]; }
         for (var k = 0u; k < 8u; k++) {
-            let w = word(8u * i + k, param(0u));
-            for (var j = 0u; j < 4u; j++) {
-                if (((w >> (8u * j)) & 0xffu) != 0u && at < p[1]) {
-                    o[at] = ((32u * i + 4u * k + j) / param(2u)) % param(3u);
-                    at++;
-                }
+            let w = word(8u * i + k, len);
+            let held = (vec4(w) & vec4(0xffu, 0xff00u, 0xff0000u, 0xff000000u)) != vec4(0u);
+            bits |= dot(select(vec4(0u), vec4(1u, 2u, 4u, 8u), held), vec4(1u)) << (4u * k);
+        }
+        o[2u * i] = at;
+        o[2u * i + 1u] = bits;";
+        // Item `i` takes eight elements. All that it needs is read before anything is written.
+        let walk = |before: &str, value: &dyn Fn(usize) -> String| {
+            let mut s = format!(
+                "
+        let first = 8u * i;
+        let len = param(0u);
+        let most = param(1u);
+        if (first >= len) {{ return; }}
+        let block = a[i / 4u * 2u + 1u];
+        let shift = 8u * (i % 4u);
+        var at = a[i / 4u * 2u] + countOneBits(block & ((1u << shift) - 1u));
+        let bits = block >> shift;{before}"
+            );
+            for k in 0..8 {
+                let x = value(k);
+                s += &format!("\n        if ((bits & {}u) != 0u && at < most) {{ o[at] = {x}; at++; }}", 1 << k);
             }
-        }";
-
-        let walk = |write: &str| format!("
-        if (i >= param(1u)) {{ return; }}
-        var at = b[i / 64u];
-        for (var k = i / 64u * 64u; k < i; k++) {{ at += c[k]; }}
-        for (var k = 0u; k < 8u; k++) {{
-            let w = word(8u * i + k, param(0u));
-            for (var j = 0u; j < 4u; j++) {{
-                let e = 32u * i + 4u * k + j;
-                let yes = ((w >> (8u * j)) & 0xffu) != 0u;
-                {write}
-            }}
-        }}");
-        let pick = walk("if (yes && at < p[1]) { o[at] = d[e]; at++; }");
-        let spread = walk("if (e >= param(0u)) { return; }
-                if (yes && at < param(2u)) { o[e] = e_[at]; at++; } else { o[e] = d[e]; }");
-        // The fifth input is called `e`, as the element.
-        let spread = spread.replace("e_[at]", "e[at]").replace("let e = 32u", "let to = 32u")
-            .replace("(e >= param", "(to >= param").replace("o[e]", "o[to]").replace("d[e]", "d[to]");
+            s
+        };
+        let compact = walk("\n        let step = param(2u);\n        let size = param(3u);", &|k| {
+            format!("((first + {k}u) / step) % size")
+        });
+        let reads: String = (0..8)
+            .map(|k| format!("\n        var x{k} = 0u; if (first + {k}u < len) {{ x{k} = b[first + {k}u]; }}"))
+            .collect();
+        let pick = walk(&reads, &|k| format!("x{k}"));
+        let spread = "
+        let bits = a[i / 32u * 2u + 1u];
+        let one = 1u << (i % 32u);
+        let at = a[i / 32u * 2u] + countOneBits(bits & (one - 1u));
+        if ((bits & one) != 0u && at < param(0u)) { o[i] = c[at]; } else { o[i] = b[i]; }";
         let gpu = |name: &str, inputs: &[&str], body: &str, functions: &str| {
             let mut k = with_output(name, cpu::take, "u32", inputs, body, functions);
             k.cpu = None;
@@ -170,9 +184,10 @@ fn word(k: u32, len: u32) -> u32 {
         [
             gpu("move_count", &["u32"], count, functions),
             gpu("move_group", &["u32"], group, ""),
-            gpu("move_compact", &["u32"; 3], compact, functions),
-            gpu("move_pick", &["u32"; 4], &pick, functions),
-            gpu("move_spread", &["u32"; 5], &spread, functions),
+            gpu("move_place", &["u32"; 3], place, functions),
+            gpu("move_compact", &["u32"], &compact, ""),
+            gpu("move_pick", &["u32"; 2], &pick, ""),
+            gpu("move_spread", &["u32"; 3], spread, ""),
         ]
     })
 }
@@ -182,6 +197,27 @@ fn wrap(j: i32, n: u32) -> u32 {
     let k = select(j, j + i32(n), j < 0);
     return u32(clamp(k, 0, i32(n) - 1));
 }";
+
+// Pieces of the kernels with an item for each column, that go through its rows by fours: reads that
+// do not wait for each other.
+const COPY: &str = "
+        let n = param(0u); let m = param(1u); let inner = param(2u);
+        let base = i / inner * n * inner + i % inner;
+        let from_ = i / inner * m * inner + i % inner;
+        var j = 0u;
+        var k = 0u;
+        for (; j + 4u <= n; j += 4u) {
+            let to = base + j * inner;
+            let x = vec4(a[to], a[to + inner], a[to + 2u * inner], a[to + 3u * inner]);
+            o[to] = x.x; o[to + inner] = x.y; o[to + 2u * inner] = x.z; o[to + 3u * inner] = x.w;
+        }
+        for (; j < n; j++) { o[base + j * inner] = a[base + j * inner]; }";
+const READ: &str = "
+            let at = from_ + k * inner;
+            let t = vec4(base) + inner * vec4(wrap(b[at], n), wrap(b[at + inner], n), wrap(b[at + 2u * inner], n), wrap(b[at + 3u * inner], n));
+            let v = vec4(c[at], c[at + inner], c[at + 2u * inner], c[at + 3u * inner]);";
+const WRITE: &str = "
+            o[t.x] = WRITTEN.x; o[t.y] = WRITTEN.y; o[t.z] = WRITTEN.z; o[t.w] = WRITTEN.w;";
 
 /// Element `idx[i]` along the middle axis of `[outer, n, inner]`, for indices `[outer, m, inner]`
 /// counted from the end when negative. Params: `n`, `m`, `inner`.
@@ -222,31 +258,35 @@ fn combine(op: u32, w: f32, v: f32) -> f32 {{
     return select(w, v, v < w || is_nan(v));
 }}"
         );
-        let body = "
-        let n = param(0u); let m = param(1u); let inner = param(2u); let op = param(3u);
-        if (i >= param(4u)) { return; }
-        let base = i / inner * n * inner + i % inner;
-        let row0 = i / inner * m * inner + i % inner;
-        for (var j = 0u; j < n; j++) { o[base + j * inner] = a[base + j * inner]; }
-        for (var k = 0u; k < m; k++) {
-            let at = base + wrap(b[row0 + k * inner], n) * inner;
-            o[at] = combine(op, o[at], c[row0 + k * inner]);
-        }
-        ";
+        let body = format!("
+        let op = param(3u);
+        if (i >= param(4u)) {{ return; }}{COPY}
+        // Of four values, those that land on the same element go on from the result of the one before.
+        for (; k + 4u <= m; k += 4u) {{{READ}
+            var w = vec4(o[t.x], o[t.y], o[t.z], o[t.w]);
+            w.x = combine(op, w.x, v.x);
+            w.y = combine(op, select(w.y, w.x, t.y == t.x), v.y);
+            w.z = combine(op, select(select(w.z, w.x, t.z == t.x), w.y, t.z == t.y), v.z);
+            w.w = combine(op, select(select(select(w.w, w.x, t.w == t.x), w.y, t.w == t.y), w.z, t.w == t.z), v.w);{WRITE}
+        }}
+        for (; k < m; k++) {{
+            let to = base + wrap(b[from_ + k * inner], n) * inner;
+            o[to] = combine(op, o[to], c[from_ + k * inner]);
+        }}").replace("WRITTEN", "w");
         with_output(
             "move_scatter",
             cpu::scatter,
             "f32",
             &["f32", "i32", "f32"],
-            body,
+            &body,
             &functions,
         )
     })
 }
 
 /// Words that a group of [`tile`] shares, and what it needs with the rest, in bytes.
-const TILE: usize = 8192;
-const SHARED: u32 = 4 * (8192 + 2 * 256);
+const TILE: usize = 4096;
+const SHARED: u32 = 4 * (4096 + 2 * 256);
 
 /// [`scatter`] and [`put`] (operation 3) with some neighbouring columns in the shared memory of each
 /// group. Params: those of [`scatter`] and how many columns. For WGSL it is a whole shader:
@@ -267,7 +307,7 @@ pub(crate) fn by_tiles(device: &dyn Backend, inputs: &[&Buf], params: [u32; 5], 
     // Fewer rows would leave fewer launched groups than tiles. NVIDIA's cards are faster with an item
     // for each column: 1.04 ms against 1.78 for 16 M values on an RTX 5060 Ti. On a Radeon 880M it is
     // 39 against 13.
-    let fits = (16..=TILE as u32 / 2).contains(&n);
+    let fits = (16..=TILE as u32).contains(&n);
     if !fits || device.host(inputs[0]).is_some() || device.name().contains("NVIDIA") {
         return None;
     }
@@ -336,26 +376,19 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
             block > 0 && p(2)? < p(0)? && out.is_multiple_of(block) && a >= out
         }
         ("move_group", &[a]) if params.len() == 1 => a >= p(0)?.min(out.saturating_mul(64)),
-        ("move_compact", &[a, b, c]) if params.len() == 4 => {
+        ("move_place", &[a, b, c]) if params.len() == 2 => {
             let blocks = p(1)?;
-            a >= p(0)?.div_ceil(4)
-                && b >= blocks.div_ceil(64)
-                && c >= blocks
-                && p(2)? > 0
-                && p(3)? > 0
+            a >= p(0)?.div_ceil(4) && b >= blocks.div_ceil(64) && c >= blocks && out >= blocks.checked_mul(2)?
         }
-        ("move_pick", &[a, b, c, d]) if params.len() == 2 => {
-            let blocks = p(1)?;
-            a >= p(0)?.div_ceil(4) && b >= blocks.div_ceil(64) && c >= blocks && d >= p(0)?
+        // The places come from the client, so the kernels check them against the results.
+        ("move_compact", &[a]) if params.len() == 4 => {
+            a >= p(0)?.div_ceil(32) * 2 && out >= p(1)? && p(2)? > 0 && p(3)? > 0
         }
-        ("move_spread", &[a, b, c, d, e]) if params.len() == 3 => {
-            let blocks = p(1)?;
-            a >= p(0)?.div_ceil(4)
-                && b >= blocks.div_ceil(64)
-                && c >= blocks
-                && d >= p(0)?
-                && e >= p(2)?
-                && out >= p(0)?
+        ("move_pick", &[a, b]) if params.len() == 2 => {
+            a >= p(0)?.div_ceil(32) * 2 && b >= p(0)? && out >= p(1)?
+        }
+        ("move_spread", &[a, b, c]) if params.len() == 1 => {
+            a >= out.div_ceil(32) * 2 && b >= out && c >= p(0)?
         }
         _ => return listed_fits(name, inputs, params, out),
     })
@@ -474,15 +507,11 @@ kernels! {
 
     /// [`scatter`] that writes over what there is, for any 32-bit type. Params: `n`, `m`, `inner`
     /// and the columns.
-    put = "move_put", cpu::put, "u32", ["u32", "i32", "u32"], WRAP, "
-        let n = param(0u); let m = param(1u); let inner = param(2u);
-        if (i >= param(3u)) { return; }
-        let base = i / inner * n * inner + i % inner;
-        let first = i / inner * m * inner + i % inner;
-        for (var j = 0u; j < n; j++) { o[base + j * inner] = a[base + j * inner]; }
-        for (var k = 0u; k < m; k++) {
-            o[base + wrap(b[first + k * inner], n) * inner] = c[first + k * inner];
-        }";
+    put = "move_put", cpu::put, "u32", ["u32", "i32", "u32"], WRAP, &format!("
+        if (i >= param(3u)) {{ return; }}{COPY}
+        for (; k + 4u <= m; k += 4u) {{{READ}{WRITE}
+        }}
+        for (; k < m; k++) {{ o[base + wrap(b[from_ + k * inner], n) * inner] = c[from_ + k * inner]; }}").replace("WRITTEN", "v");
 
     /// 1 at the class of each row and 0 elsewhere. Params: the classes.
     hot = "move_hot", cpu::hot, "f32", ["u32"], "", "

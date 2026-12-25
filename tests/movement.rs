@@ -499,7 +499,7 @@ fn every_operation_is_one_kernel() {
             let names: Vec<String> = report.kernels.iter().map(|k| bare(&k.kernel)).collect();
             // How many hold goes to the host and comes back as where each group writes.
             let counting: &[&str] = match *want {
-                "move_compact" | "move_pick" | "move_spread" => &["move_count", "move_group", "download", "upload"],
+                "move_compact" | "move_pick" | "move_spread" => &["move_count", "move_group", "move_place", "download", "upload"],
                 // The indices of the program, and those of a tensor held to the axis.
                 "move_merge" | "move_add" => &["upload"],
                 "move_select" => &["upload", "binary_int", "max_i32_4s_fours", "min_i32_4s_fours"],

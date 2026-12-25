@@ -230,7 +230,7 @@ fn set_positions(mask: &[i32]) -> Vec<u32> {
 /// nonzero elements `e` of `mask`, compacted on the device: only the sums of the groups are read.
 fn compact_on_device(mask: &Tensor, steps: &[usize], sizes: &[usize]) -> Option<Vec<Tensor>> {
     let counted = mask.counted()?;
-    let compact = &crate::backend::movement::compaction()[2];
+    let compact = &crate::backend::movement::compaction()[3];
     let columns = steps.iter().zip(sizes).map(|(&step, &size)| {
         let params = [step.max(1) as u32, size.max(1) as u32];
         Tensor::compacted(compact, &counted, &[], &params, DType::I32)

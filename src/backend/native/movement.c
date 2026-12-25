@@ -48,18 +48,42 @@ FN float move_combine(idx op, float w, float v) {
     return v < w || move_nan(v) ? v : w;
 }
 
+// Four rows of a column of PARAM(2) words at once: reads that do not wait for each other.
+#define COPY4(j) { \
+        idx to = base + (j) * inner; \
+        idx x0 = a[to], x1 = a[to + inner], x2 = a[to + 2 * inner], x3 = a[to + 3 * inner]; \
+        o[to] = x0; o[to + inner] = x1; o[to + 2 * inner] = x2; o[to + 3 * inner] = x3; \
+    }
+#define TARGET(k) (base + move_wrap(b[from + (k) * inner], n) * inner)
+
 // One item per column (outer, inner) of [outer, n, inner] starts from the own values of a and
 // combines the [outer, m, inner] values of c at the positions b in order: PARAM(3) 0 sums,
 // 1 keeps the largest, 2 the smallest. In order, so the result does not depend on scheduling.
-KERNEL move_scatter(GLOBAL float *o, GLOBAL const float *a, GLOBAL const int *b, GLOBAL const float *c, Params p) {
+KERNEL move_scatter(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const int *b, GLOBAL const float *c, Params p) {
     ITEM;
-    idx n = PARAM(0), m = PARAM(1), inner = PARAM(2), op = PARAM(3);
+    idx n = PARAM(0), m = PARAM(1), inner = PARAM(2), op = PARAM(3), j = 0, k = 0;
     if (i >= PARAM(4)) return;
     idx base = i / inner * n * inner + i % inner, from = i / inner * m * inner + i % inner;
-    for (idx j = 0; j < n; ++j) o[base + j * inner] = a[base + j * inner];
-    for (idx k = 0; k < m; ++k) {
-        idx at = base + move_wrap(b[from + k * inner], n) * inner;
-        o[at] = move_combine(op, o[at], c[from + k * inner]);
+    for (; j + 4 <= n; j += 4) COPY4(j)
+    for (; j < n; ++j) o[base + j * inner] = a[base + j * inner];
+    // Of four values, those that land on the same element go on from the result of the one before.
+    for (; k + 4 <= m; k += 4) {
+        idx t0 = TARGET(k), t1 = TARGET(k + 1), t2 = TARGET(k + 2), t3 = TARGET(k + 3);
+        float v0 = c[from + k * inner], v1 = c[from + (k + 1) * inner];
+        float v2 = c[from + (k + 2) * inner], v3 = c[from + (k + 3) * inner];
+        float w0 = AS_FLOAT(o[t0]), w1 = AS_FLOAT(o[t1]), w2 = AS_FLOAT(o[t2]), w3 = AS_FLOAT(o[t3]);
+        w0 = move_combine(op, w0, v0);
+        w1 = move_combine(op, t1 == t0 ? w0 : w1, v1);
+        w2 = move_combine(op, t2 == t1 ? w1 : t2 == t0 ? w0 : w2, v2);
+        w3 = move_combine(op, t3 == t2 ? w2 : t3 == t1 ? w1 : t3 == t0 ? w0 : w3, v3);
+        o[t0] = AS_BITS(w0);
+        o[t1] = AS_BITS(w1);
+        o[t2] = AS_BITS(w2);
+        o[t3] = AS_BITS(w3);
+    }
+    for (; k < m; ++k) {
+        idx t = TARGET(k);
+        o[t] = AS_BITS(move_combine(op, AS_FLOAT(o[t]), c[from + k * inner]));
     }
 }
 
@@ -90,21 +114,39 @@ KERNEL move_group(GLOBAL idx *o, GLOBAL const idx *a, Params p) {
     o[i] = n;
 }
 
-// Item i < blocks writes (e / PARAM(2)) % PARAM(3) for every nonzero byte e of its block, in order,
-// from its offset: that of its group in b plus the counts c of the blocks before it in the group.
-// PARAM(0): bytes, PARAM(1): blocks.
-KERNEL move_compact(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const idx *b, GLOBAL const idx *c, Params p) {
+// For block i < PARAM(1) of the PARAM(0) bytes of a, two words: where its first nonzero byte goes, which
+// is the offset of its group in b plus the counts c of the blocks before it in the group, and a bit
+// for each byte that is not 0. Every element then knows its place by itself.
+KERNEL move_place(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const idx *b, GLOBAL const idx *c, Params p) {
     ITEM;
     if (i >= PARAM(1)) return;
-    idx at = b[i / 64];
+    idx at = b[i / 64], bits = 0;
     for (idx k = i / 64 * 64; k < i; ++k) at += c[k];
     for (idx k = 0; k < 8; ++k) {
         idx w = move_word(a, 8 * i + k, PARAM(0));
-        for (idx j = 0; j < 4; ++j) {
-            // The bound keeps a wrong offset inside the buffer.
-            if (((w >> (8 * j)) & 0xffu) && at < p.v[0]) o[at++] = ((32 * i + 4 * k + j) / PARAM(2)) % PARAM(3);
-        }
+        for (idx j = 0; j < 4; ++j) bits |= (idx)(((w >> (8 * j)) & 0xffu) != 0) << (4 * k + j);
     }
+    o[2 * i] = at;
+    o[2 * i + 1] = bits;
+}
+
+FN idx move_ones(idx x) {
+    x -= (x >> 1) & 0x55555555u;
+    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+    return ((x + (x >> 4)) & 0x0f0f0f0fu) * 0x01010101u >> 24;
+}
+// Item i takes the elements 8 i.. of those that a places: how many go before them, and their bits.
+#define PLACED idx block = a[i / 4 * 2 + 1], shift = 8 * (i % 4); \
+    idx at = a[i / 4 * 2] + move_ones(block & ((1u << shift) - 1)), bits = (block >> shift) & 255;
+// The bound keeps a wrong place inside the buffer.
+#define PUT(k, x) if (((bits >> (k)) & 1) && at < PARAM(1)) o[at++] = x;
+
+// (e / PARAM(2)) % PARAM(3) for every element e < PARAM(0) that a places, PARAM(1) in all.
+KERNEL move_compact(GLOBAL idx *o, GLOBAL const idx *a, Params p) {
+    ITEM;
+    if (8 * i >= PARAM(0)) return;
+    PLACED
+    for (idx k = 0; k < 8; ++k) PUT(k, ((8 * i + k) / PARAM(2)) % PARAM(3))
 }
 
 // ---- made without inputs ----
@@ -232,11 +274,21 @@ KERNEL move_add(GLOBAL float *o, GLOBAL const float *a, GLOBAL const float *b, G
 // [outer, PARAM(0), PARAM(2)]. One item for each of the PARAM(3) columns.
 KERNEL move_put(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const int *b, GLOBAL const idx *c, Params p) {
     ITEM;
-    idx n = PARAM(0), m = PARAM(1), inner = PARAM(2);
+    idx n = PARAM(0), m = PARAM(1), inner = PARAM(2), j = 0, k = 0;
     if (i >= PARAM(3)) return;
-    idx base = i / inner * n * inner + i % inner, first = i / inner * m * inner + i % inner;
-    for (idx j = 0; j < n; ++j) o[base + j * inner] = a[base + j * inner];
-    for (idx k = 0; k < m; ++k) o[base + move_wrap(b[first + k * inner], n) * inner] = c[first + k * inner];
+    idx base = i / inner * n * inner + i % inner, from = i / inner * m * inner + i % inner;
+    for (; j + 4 <= n; j += 4) COPY4(j)
+    for (; j < n; ++j) o[base + j * inner] = a[base + j * inner];
+    for (; k + 4 <= m; k += 4) {
+        idx t0 = TARGET(k), t1 = TARGET(k + 1), t2 = TARGET(k + 2), t3 = TARGET(k + 3);
+        idx v0 = c[from + k * inner], v1 = c[from + (k + 1) * inner];
+        idx v2 = c[from + (k + 2) * inner], v3 = c[from + (k + 3) * inner];
+        o[t0] = v0;
+        o[t1] = v1;
+        o[t2] = v2;
+        o[t3] = v3;
+    }
+    for (; k < m; ++k) o[TARGET(k)] = c[from + k * inner];
 }
 
 // 1.0 at class a[r] of the PARAM(0) of row r.
@@ -247,36 +299,31 @@ KERNEL move_hot(GLOBAL float *o, GLOBAL const idx *a, Params p) {
 
 // ---- masks ----
 
-// As move_compact, the elements of d instead of their positions.
-KERNEL move_pick(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const idx *b, GLOBAL const idx *c, GLOBAL const idx *d, Params p) {
+// As move_compact, the elements of b instead of their positions.
+#define FROM(k) (e + (k) < PARAM(0) ? b[e + (k)] : 0)
+KERNEL move_pick(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const idx *b, Params p) {
     ITEM;
-    if (i >= PARAM(1)) return;
-    idx at = b[i / 64];
-    for (idx k = i / 64 * 64; k < i; ++k) at += c[k];
-    for (idx k = 0; k < 8; ++k) {
-        idx w = move_word(a, 8 * i + k, PARAM(0));
-        for (idx j = 0; j < 4; ++j) {
-            if (((w >> (8 * j)) & 0xffu) && at < p.v[0]) o[at++] = d[32 * i + 4 * k + j];
-        }
-    }
+    idx e = 8 * i;
+    if (e >= PARAM(0)) return;
+    PLACED
+    idx x0 = FROM(0), x1 = FROM(1), x2 = FROM(2), x3 = FROM(3), x4 = FROM(4), x5 = FROM(5), x6 = FROM(6), x7 = FROM(7);
+    PUT(0, x0)
+    PUT(1, x1)
+    PUT(2, x2)
+    PUT(3, x3)
+    PUT(4, x4)
+    PUT(5, x5)
+    PUT(6, x6)
+    PUT(7, x7)
 }
 
-// The other way round: d, but for the elements that the mask a chooses, which are those of e in order.
-// PARAM(2): elements of e.
-KERNEL move_spread(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const idx *b, GLOBAL const idx *c, GLOBAL const idx *d, GLOBAL const idx *e, Params p) {
+// The other way round: b, but for the elements that a places, which are those of c in order.
+// PARAM(0): elements of c.
+KERNEL move_spread(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const idx *b, GLOBAL const idx *c, Params p) {
     ITEM;
-    if (i >= PARAM(1)) return;
-    idx at = b[i / 64];
-    for (idx k = i / 64 * 64; k < i; ++k) at += c[k];
-    for (idx k = 0; k < 8; ++k) {
-        idx w = move_word(a, 8 * i + k, PARAM(0));
-        for (idx j = 0; j < 4; ++j) {
-            idx to = 32 * i + 4 * k + j;
-            if (to >= PARAM(0)) return;
-            if (((w >> (8 * j)) & 0xffu) && at < PARAM(2)) o[to] = e[at++];
-            else o[to] = d[to];
-        }
-    }
+    idx bits = a[i / 32 * 2 + 1], one = 1u << (i % 32);
+    idx at = a[i / 32 * 2] + move_ones(bits & (one - 1));
+    o[i] = (bits & one) && at < PARAM(0) ? c[at] : b[i];
 }
 
 // ---- sliding windows of images ----
@@ -329,8 +376,9 @@ KERNEL move_fold(GLOBAL float *o, GLOBAL const float *a, Params p) {
 // columns in shared memory. Every item reads ahead, PARAM(5) of them apply what was read in order, and
 // each element of the result is written once: the writes to random rows never reach the memory of the
 // device. PARAM(4): columns.
+#define LAND(e, x) { tile[e] = op == 3 ? x : AS_BITS(move_combine(op, AS_FLOAT(tile[e]), AS_FLOAT(x))); }
 KERNEL move_tile(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const int *b, GLOBAL const idx *c, Params p) {
-    SHARED idx tile[8192];
+    SHARED idx tile[4096];
     SHARED idx to[GROUP];
     SHARED idx from[GROUP];
     idx n = PARAM(0), m = PARAM(1), inner = PARAM(2), op = PARAM(3), columns = PARAM(4), width = PARAM(5);
@@ -357,9 +405,15 @@ KERNEL move_tile(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const int *b, GLOBAL
         }
         if (live && r == 0) {
             idx count = m - k < rows ? m - k : rows;
-            for (idx s = 0; s < count; ++s) {
-                idx e = to[s * width + w], x = from[s * width + w];
-                tile[e] = op == 3 ? x : AS_BITS(move_combine(op, AS_FLOAT(tile[e]), AS_FLOAT(x)));
+            for (idx s = 0; s < count; s += 4) {
+                // `count` ends inside the four at most once, and what is past it is not applied.
+                idx q = s * width + w;
+                idx e0 = to[q], e1 = to[q + width], e2 = to[q + 2 * width], e3 = to[q + 3 * width];
+                idx x0 = from[q], x1 = from[q + width], x2 = from[q + 2 * width], x3 = from[q + 3 * width];
+                LAND(e0, x0)
+                if (s + 1 < count) LAND(e1, x1)
+                if (s + 2 < count) LAND(e2, x2)
+                if (s + 3 < count) LAND(e3, x3)
             }
         }
     }

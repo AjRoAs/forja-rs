@@ -36,12 +36,12 @@ fn four(values: impl ExactSizeIterator<Item = i64>, fill: u32) -> Option<[u32; 4
     Some(out)
 }
 
-/// The number of a mask kernel that a device needs before it writes: [`Tensor::counted`].
+/// A mask that the device has gone through: [`Tensor::counted`].
 pub(super) struct Counted {
-    bytes: Tensor,
-    offsets: Buf,
-    counts: Buf,
-    blocks: usize,
+    /// For each 32 elements, where the first that holds goes and a bit for each.
+    places: Buf,
+    device: Device,
+    len: usize,
     pub(super) total: usize,
 }
 
@@ -304,7 +304,7 @@ impl Tensor {
             return None;
         }
         let bytes = self.detach().to_dtype(DType::Bool);
-        let [count, group, ..] = kernels::compaction();
+        let [count, group, place, ..] = kernels::compaction();
         let (blocks, groups) = (len.div_ceil(32), len.div_ceil(32 * 64));
         let counts = device.0.custom(count, &[&bytes.0.buf], &[len as u32], blocks)?;
         let sums = device.0.custom(group, &[&counts], &[blocks as u32], groups)?;
@@ -314,20 +314,21 @@ impl Tensor {
             total += s as u32;
             total - s as u32
         }).collect();
-        Some(Counted { bytes, offsets: device.0.upload(offsets), counts, blocks, total: total as usize })
+        let inputs = [&bytes.0.buf, &device.0.upload(offsets), &counts];
+        let places = device.0.custom(place, &inputs, &[len as u32, blocks as u32], 2 * blocks)?;
+        Some(Counted { places, device: device.clone(), len, total: total as usize })
     }
 
     /// `kernel` of [`kernels::compaction`] over a counted mask, whose result has one word for each
     /// element that holds.
     pub(super) fn compacted(kernel: &Kernel, mask: &Counted, more: &[&Tensor], params: &[u32], dtype: DType) -> Option<Tensor> {
-        let device = mask.bytes.device();
-        // One item for each block, also where fewer elements hold.
-        let words = mask.total.max(mask.blocks);
-        let mut inputs = vec![&mask.bytes.0.buf, &mask.offsets, &mask.counts];
+        // One item for each 8 elements, also where fewer hold.
+        let words = mask.total.max(mask.len.div_ceil(8));
+        let mut inputs = vec![&mask.places];
         inputs.extend(more.iter().map(|t| &t.0.buf));
-        let params = [&[mask.bytes.len() as u32, mask.blocks as u32], params].concat();
-        let buf = device.0.custom(kernel, &inputs, &params, words)?;
-        let y = Tensor::typed_leaf(device, buf, vec![words], dtype, false);
+        let params = [&[mask.len as u32, mask.total as u32], params].concat();
+        let buf = mask.device.0.custom(kernel, &inputs, &params, words)?;
+        let y = Tensor::typed_leaf(&mask.device, buf, vec![words], dtype, false);
         Some(if words > mask.total { y.narrow(0, 0, mask.total) } else { y })
     }
 
@@ -345,7 +346,7 @@ impl Tensor {
                 Tensor::typed_leaf(self.device(), self.device().0.upload(kept), vec![count], self.dtype(), false)
             }
             None => {
-                let [_, _, _, pick, _] = kernels::compaction();
+                let [.., pick, _] = kernels::compaction();
                 Tensor::compacted(pick, &mask.counted()?, &[&self.detach()], &[], self.dtype())?
             }
         };
@@ -365,9 +366,8 @@ impl Tensor {
         let counted = mask.counted()?;
         check_values(src.len(), counted.total);
         let [.., spread] = kernels::compaction();
-        let inputs = [&counted.bytes.0.buf, &counted.offsets, &counted.counts, &self.0.buf, &src.0.buf];
-        let params = [self.len() as u32, counted.blocks as u32, src.len() as u32];
-        let buf = self.device().0.custom(spread, &inputs, &params, self.len())?;
+        let inputs = [&counted.places, &self.0.buf, &src.0.buf];
+        let buf = self.device().0.custom(spread, &inputs, &[src.len() as u32], self.len())?;
         let mask = mask.detach();
         Some(Tensor::typed_op(buf, self.shape().to_vec(), self.dtype(), &[self, src], move |x, _, g| {
             let kept = x[0].0.requires_grad.then(|| g.masked_fill(&mask, 0.0));

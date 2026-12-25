@@ -1197,7 +1197,7 @@ mod tests {
         let own = count("\nKERNEL ") - count("\nKERNEL BOUNDS name(") + count("\nDENSE(");
         let packed: Vec<String> = packed::all().map(|(_, source)| source).collect();
         let one = packed.iter().map(|source| (&source[..], 1));
-        let shared = [(SOURCE, KERNELS.len()), (&blocks, 8), (&fft, 11), (&convolutions, own), (&movement, 24)];
+        let shared = [(SOURCE, KERNELS.len()), (&blocks, 8), (&fft, 11), (&convolutions, own), (&movement, 25)];
         for (source, kernels) in shared.into_iter().chain(one) {
             let code = rtc.compile_source(source, &[HIP_BOUND]).unwrap();
             let key = b".private_segment_fixed_size";
