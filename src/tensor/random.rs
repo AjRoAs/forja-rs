@@ -134,7 +134,7 @@ impl Tensor {
         }
         assert!(classes > 0, "a row without weights");
         let weights = self.detach().to_dtype(DType::F32);
-        if count > FEW || lines.checked_mul(classes).is_none_or(|n| n >= 1 << 32) {
+        if count > FEW || lines.checked_mul(classes).is_none_or(|n| n > u32::MAX as usize) {
             let drawn = search_sums(&weights.to_vec(), classes, count, &mut Rng::new(seed));
             return Tensor::from_i32(drawn, &shape, self.device());
         }
