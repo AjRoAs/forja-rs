@@ -63,7 +63,7 @@ impl Tensor {
     pub(crate) fn next_inputs(&self, dirs: usize) -> Option<Tensor> {
         let &[rows, time, hidden] = self.shape() else { return None };
         let device = &self.device().0;
-        if self.0.requires_grad || self.dtype() != DType::F32 || self.len() == 0 || device.host(&self.0.buf).is_some() {
+        if self.0.requires_grad || self.dtype() != DType::F32 || self.is_empty() || device.host(&self.0.buf).is_some() {
             return None;
         }
         let steps = rows / dirs * time;
