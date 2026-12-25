@@ -82,7 +82,9 @@ pub(crate) fn triangle() -> &'static Kernel {
             "
         let delta = i32(i % param(1u)) - i32((i / param(1u)) % param(0u));
         let k = bitcast<i32>(param(2u));
-        o[i] = select(0u, a[i], select(delta >= k, delta <= k, param(3u) != 0u));",
+        var v = 0u;
+        if (select(delta >= k, delta <= k, param(3u) != 0u)) { v = a[i]; }
+        o[i] = v;",
         )
     })
 }
