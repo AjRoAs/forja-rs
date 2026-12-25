@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "cpu_arg.rs"]
 mod arg;
+#[path = "cpu_choice.rs"]
+mod choice;
+#[path = "cpu_curve.rs"]
+mod curve;
 #[path = "cpu_fused.rs"]
 mod fused;
 #[path = "cpu_resample.rs"]
@@ -145,7 +149,7 @@ pub(super) fn typed<T: Pod>(len: usize, fill: impl FnOnce(&mut [T])) -> Buf {
 }
 
 /// Calls `f(start, chunk)` over consecutive chunks of whole `row`-sized rows.
-pub(super) fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     if out.is_empty() {
         return;
     }
@@ -165,21 +169,6 @@ pub(super) fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mu
     threads::spread(len.div_ceil(size), task);
 }
 
-fn map<'a>(a: impl Into<Source<'a>>, f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
-    let a = match a.into() {
-        Source::Dense(a) => a,
-        Source::View(a, v) => return pending::map(&a, &v, f),
-    };
-    let mut out = scratch(a.len());
-    for_rows(&mut out, 1, |s, c| {
-        let n = c.len();
-        for (o, &x) in c.iter_mut().zip(&a[s..s + n]) {
-            *o = f(x);
-        }
-    });
-    out
-}
-
 /// Converts `len` elements between types of `size_of` 1, 2 or 4, in chunks.
 fn convert<A: Pod + Sync, B: Pod + Send>(
     a: &Buf,
@@ -192,7 +181,7 @@ fn convert<A: Pod + Sync, B: Pod + Send>(
             *last = 0;
         }
         let out = &mut bytemuck::cast_slice_mut(words)[..len];
-        for_rows(out, 1, |s, c| f(&a[s..s + c.len()], c))
+        curve::for_blocks(out, 1, |s, c| f(&a[s..s + c.len()], c))
     })
 }
 
@@ -268,38 +257,12 @@ fn zip_into<T: Pod + Send + Sync>(
     sb: &[usize],
     f: impl Fn(T, T) -> T + Sync,
 ) {
-    let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
-    let last = sizes.len() - 1;
-    let (row, ia, ib) = (sizes[last], sa[last], sb[last]);
-    if last == 0 && ia == 1 && ib == 1 {
-        for_rows(out, 1, |s, c| {
-            let n = c.len();
-            for ((o, &x), &y) in c.iter_mut().zip(&a[s..s + n]).zip(&b[s..s + n]) {
-                *o = f(x, y);
-            }
-        });
-        return;
-    }
-    for_rows(out, row, |s, c| {
-        for (i, line) in c.chunks_mut(row).enumerate() {
-            let r = s / row + i;
-            let pa = &a[row_offset(r, &sizes[..last], &sa[..last])..];
-            let pb = &b[row_offset(r, &sizes[..last], &sb[..last])..];
-            match (ia, ib) {
-                (1, 1) => line
-                    .iter_mut()
-                    .zip(pa)
-                    .zip(pb)
-                    .for_each(|((o, &x), &y)| *o = f(x, y)),
-                (1, 0) => line.iter_mut().zip(pa).for_each(|(o, &x)| *o = f(x, pb[0])),
-                (0, 1) => line.iter_mut().zip(pb).for_each(|(o, &y)| *o = f(pa[0], y)),
-                _ => line
-                    .iter_mut()
-                    .enumerate()
-                    .for_each(|(j, o)| *o = f(pa[j * ia], pb[j * ib])),
-            }
-        }
-    });
+    curve::strided(a, b, out, shape, sa, sb, |x, ia, y, ib, out| match (ia, ib) {
+        (1, 1) => out.iter_mut().zip(x).zip(y).for_each(|((o, &x), &y)| *o = f(x, y)),
+        (1, 0) => out.iter_mut().zip(x).for_each(|(o, &x)| *o = f(x, y[0])),
+        (0, 1) => out.iter_mut().zip(y).for_each(|(o, &y)| *o = f(x[0], y)),
+        _ => out.iter_mut().enumerate().for_each(|(j, o)| *o = f(x[j * ia], y[j * ib])),
+    })
 }
 
 /// `a = f(a, b)` with `b` through the strides `sb`.
@@ -345,7 +308,7 @@ fn sum(x: &[f32]) -> f32 {
 /// `e^x` for `x <= 0` to about 1e-7 relative. Results below the smallest normal number are 0 and
 /// NaN stays NaN. Branch-free so that the loops around it vectorize.
 #[inline(always)]
-pub(super) fn exp_neg(x: f32) -> f32 {
+fn exp_neg(x: f32) -> f32 {
     // Adding 1.5 * 2^23 rounds to an integer, which is then also in the low bits of the sum.
     const MAGIC: f32 = 12_582_912.0;
     let c = if x < -87.0 { -87.0 } else { x };
@@ -686,41 +649,8 @@ pub(crate) const ERFC: [f32; 10] = [
     -1.265_512_2,
 ];
 
-/// The error function to about 1e-7: a Taylor series near 0, where relative precision matters,
-/// and `1 - erfc` beyond, so that `1 + erf(x)` for negative `x` (exact GELU) keeps its digits.
-/// GPU kernels without an `erf` of their own use the same formula.
-pub(crate) fn erf(x: f32) -> f32 {
-    let z = x.abs();
-    if z < 0.5 {
-        let x2 = x * x;
-        let s = ERF_SMALL.iter().fold(0.0, |s, &c| s * x2 + c);
-        // The series above starts at x^2; its constant term is 2 / sqrt(pi).
-        return x * (s * x2 + std::f32::consts::FRAC_2_SQRT_PI);
-    }
-    (1.0 - erfc_positive(z)).copysign(x)
-}
-
-fn erfc_positive(z: f32) -> f32 {
-    let t = 1.0 / (1.0 + 0.5 * z);
-    let poly = ERFC.iter().fold(0.0, |s, &c| s * t + c);
-    t * (poly - z * z).exp()
-}
-
-/// `1 - erf(x)`, with the relative precision `1 - erf` loses for large `x`.
-pub(crate) fn erfc(x: f32) -> f32 {
-    if x >= 0.0 { erfc_positive(x) } else { 2.0 - erfc_positive(-x) }
-}
-
-pub(crate) fn gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + (GELU_A * (x + GELU_B * x * x * x)).tanh())
-}
 pub(crate) const GELU_A: f32 = 0.797_884_6; // sqrt(2 / pi)
 pub(crate) const GELU_B: f32 = 0.044715;
-
-fn gelu_grad(x: f32) -> f32 {
-    let t = (GELU_A * (x + GELU_B * x * x * x)).tanh();
-    0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * GELU_A * (1.0 + 3.0 * GELU_B * x * x)
-}
 
 /// Unlike `f32::max`, NaN if either is.
 fn larger(x: f32, y: f32) -> f32 {
@@ -920,7 +850,7 @@ impl Backend for Cpu {
                 y.iter_mut().zip(x).for_each(|(y, &x)| *y = x as f32)
             }),
             (F16, F32) => convert(a, len, |x: &[f16], y| x.convert_to_f32_slice(y)),
-            (F32, F16) => convert(a, len, |x, y: &mut [f16]| y.convert_from_f32_slice(x)),
+            (F32, F16) => convert(a, len, curve::to_half),
             (BF16, F32) => convert(a, len, |x: &[bf16], y| x.convert_to_f32_slice(y)),
             (F32, BF16) => convert(a, len, |x, y: &mut [bf16]| y.convert_from_f32_slice(x)),
             (U8 | Bool, I32) => convert(a, len, |x: &[u8], y: &mut [i32]| {
@@ -984,28 +914,38 @@ impl Backend for Cpu {
 
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
         let _span = host("unary");
-        let a = Source::of(a, len);
-        buf(match op {
-            Unary::Neg => map(a, |x| -x),
-            Unary::Exp => map(a, f32::exp),
-            Unary::Ln => map(a, f32::ln),
-            Unary::Sqrt => map(a, f32::sqrt),
-            Unary::Abs => map(a, f32::abs),
-            Unary::Tanh => map(a, f32::tanh),
-            Unary::Sigmoid => map(a, |x| 1.0 / (1.0 + (-x).exp())),
-            Unary::Relu => map(a, |x| x.max(0.0)),
-            Unary::Step => map(a, |x| if x > 0.0 { 1.0 } else { 0.0 }),
-            Unary::Gelu => map(a, gelu),
-            Unary::GeluGrad => map(a, gelu_grad),
-            Unary::AddScalar(c) => map(a, |x| x + c),
-            Unary::MulScalar(c) => map(a, |x| x * c),
-            Unary::PowScalar(c) => map(a, |x| x.powf(c)),
-            Unary::Sin => map(a, f32::sin),
-            Unary::Cos => map(a, f32::cos),
-            Unary::Erf => map(a, erf),
-            Unary::Erfc => map(a, erfc),
-            Unary::Floor => map(a, f32::floor),
+        curve::unary(op, Source::of(a, len))
+    }
+
+    fn compare(&self, ty: DType, how: Relation, xy: [&Buf; 2], shape: &[usize], sx: &[usize], sy: &[usize]) -> Option<Buf> {
+        let _span = host("compare");
+        Some(choice::compare(ty, how, xy, shape, sx, sy))
+    }
+
+    fn choose(&self, c: &Buf, ab: [&Buf; 2], shape: &[usize], strides: [&[usize]; 3]) -> Option<Buf> {
+        let _span = host("choose");
+        Some(choice::choose(c, ab, shape, strides))
+    }
+
+    fn curve(&self, c: Bent, a: &Buf, g: Option<&Buf>, len: usize) -> Option<Buf> {
+        let _span = host("curve");
+        Some(match g {
+            Some(g) => curve::slope(c, &data(a)[..len], data(g)),
+            None => curve::curve(c, Source::of(a, len)),
         })
+    }
+
+    fn pair(
+        &self,
+        f: Pair,
+        [a, b]: [&Buf; 2],
+        at: [usize; 2],
+        shape: &[usize],
+        sa: &[usize],
+        sb: &[usize],
+    ) -> Option<Buf> {
+        let _span = host("pair");
+        Some(curve::pair(f, &data(a)[at[0]..], &data(b)[at[1]..], shape, sa, sb))
     }
 
     fn binary(
@@ -1054,10 +994,8 @@ impl Backend for Cpu {
             Binary::Le => zip(a, b, shape, sa, sb, |x: f32, y| one(x <= y)),
             Binary::Max => zip(a, b, shape, sa, sb, larger),
             Binary::Min => zip(a, b, shape, sa, sb, smaller),
-            Binary::Pow => zip(a, b, shape, sa, sb, f32::powf),
+            Binary::Pow | Binary::Atan2 | Binary::Rem => curve::binary(op, data(a), data(b), shape, sa, sb),
             Binary::Keep => zip(a, b, shape, sa, sb, |x: f32, y| if y != 0.0 { x } else { 0.0 }),
-            Binary::Atan2 => zip(a, b, shape, sa, sb, f32::atan2),
-            Binary::Rem => zip(a, b, shape, sa, sb, |x: f32, y| x % y),
             Binary::And | Binary::Or | Binary::Xor | Binary::Shl | Binary::Shr => unreachable!("{op:?} of floats"),
         }
     }
@@ -1295,7 +1233,6 @@ impl Backend for Cpu {
         let inputs: Vec<&[u32]> = inputs.iter().map(|b| view::<u32>(b)).collect();
         // Only trusted, full writers may see recycled storage.
         let own = match k.name.split_once('_') {
-            Some(("smooth", _)) => super::cpu_smooth::kernels().iter().any(|v| std::ptr::eq(v, k)),
             Some(("move", _)) => super::movement::named(&k.name).is_some_and(|v| std::ptr::eq(v, k)),
             _ => false,
         };
@@ -1384,16 +1321,6 @@ impl Backend for Cpu {
     fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {
         let _span = host("rope");
         Some(sequence::rope(data(x), data(cos), data(sin), r))
-    }
-
-    fn silu(&self, x: &Buf, len: usize) -> Option<Buf> {
-        let _span = host("silu");
-        Some(sequence::silu(data(x), len))
-    }
-
-    fn gelu_erf(&self, x: &Buf, len: usize) -> Option<Buf> {
-        let _span = host("gelu_erf");
-        Some(sequence::gelu_erf(data(x), len))
     }
 
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {

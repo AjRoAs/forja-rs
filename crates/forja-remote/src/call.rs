@@ -49,10 +49,14 @@ messages! {
         37 GatedDelta { d: Delta }
         /// Queries, keys, values and the rows that each query sees.
         38 AttentionRows { a: RowAttention }
-        39 Silu { len: usize }
-        40 GeluErf { len: usize }
+        /// With a gradient after the elements if it is a slope.
+        39 Curve { c: Bent, len: usize }
+        40 Pair { f: Pair, at: [usize; 2], shape: Vec<usize>, sa: Vec<usize>, sb: Vec<usize> }
         41 Convolution { c: Convolution, pass: Pass }
         42 Resample { planes: usize, axes: [Taps; 2], factor: f32 }
+        43 Compare { ty: DType, how: Relation, shape: Vec<usize>, sa: Vec<usize>, sb: Vec<usize> }
+        /// The condition and the two sides.
+        44 Choose { shape: Vec<usize>, strides: [Vec<usize>; 3] }
     }
 }
 

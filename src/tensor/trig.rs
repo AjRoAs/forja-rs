@@ -4,13 +4,15 @@
 //! not overflow early. Gradients use the closed formulas, as PyTorch does.
 
 use super::*;
+use crate::backend::{Curve, Pair};
 use std::f32::consts::LN_2;
 
 impl Tensor {
-    /// `f`, computed in `F32` without a graph, or `native` where the tensor computes in `F64`, with
+    /// `curve` in one pass where the device has it. Else `f`, computed in `F32` without a graph, or `native` where the tensor computes in `F64`, with
     /// the gradient that `grad` gives from the input, the output and the gradient of the output.
     fn closed(
         &self,
+        curve: [Curve; 2],
         native: fn(f64) -> f64,
         f: impl FnOnce(&Tensor) -> Tensor,
         grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
@@ -19,6 +21,9 @@ impl Tensor {
             return self.native(native, grad);
         }
         self.as_float(|x| {
+            if let Some(y) = x.one_pass(curve[0], Some(curve[1]), &[]) {
+                return y;
+            }
             let y = no_grad(|| f(x));
             Tensor::op(y.0.buf.clone(), y.0.shape.clone(), &[x], move |x, y, g| {
                 vec![Some(grad(&x[0], y, g))]
@@ -29,12 +34,13 @@ impl Tensor {
     fn closed2(
         &self,
         rhs: &Tensor,
+        pair: Pair,
         f: impl FnOnce(&Tensor, &Tensor) -> Tensor,
         grad: impl Fn(&Tensor, &Tensor, &Tensor, &Tensor) -> [Tensor; 2] + Send + Sync + 'static,
     ) -> Tensor {
         let (dtype, lane) = (self.promote(rhs), self.float_lane_with(rhs));
         let (a, b) = (self.to_dtype(lane), rhs.to_dtype(lane));
-        let y = no_grad(|| f(&a, &b));
+        let y = no_grad(|| a.paired(pair, &b).unwrap_or_else(|| f(&a, &b)));
         let y = Tensor::typed_op(
             y.0.buf.clone(),
             y.0.shape.clone(),
@@ -58,6 +64,7 @@ impl Tensor {
 
     pub fn tan(&self) -> Tensor {
         self.closed(
+            [Curve::Tan, Curve::TanSlope],
             f64::tan,
             |x| &x.sin() / &x.cos(),
             |_, y, g| g * &(y.square() + 1.0),
@@ -65,6 +72,7 @@ impl Tensor {
     }
     pub fn asin(&self) -> Tensor {
         self.closed(
+            [Curve::Asin, Curve::AsinSlope],
             f64::asin,
             |x| x.atan2(&x.other_leg()),
             |x, _, g| g / &x.other_leg(),
@@ -72,6 +80,7 @@ impl Tensor {
     }
     pub fn acos(&self) -> Tensor {
         self.closed(
+            [Curve::Acos, Curve::AcosSlope],
             f64::acos,
             |x| x.other_leg().atan2(x),
             |x, _, g| (g / &x.other_leg()).neg(),
@@ -83,6 +92,7 @@ impl Tensor {
     }
     pub fn atan(&self) -> Tensor {
         self.closed(
+            [Curve::Atan, Curve::AtanSlope],
             f64::atan,
             |x| x.atan2(1.0),
             |x, _, g| g / &(x.square() + 1.0),
@@ -103,6 +113,7 @@ impl Tensor {
     }
     pub fn sinh(&self) -> Tensor {
         self.closed(
+            [Curve::Sinh, Curve::SinhSlope],
             f64::sinh,
             |x| {
                 // Halves of the exponent, so that it overflows only where the result does.
@@ -122,6 +133,7 @@ impl Tensor {
     }
     pub fn cosh(&self) -> Tensor {
         self.closed(
+            [Curve::Cosh, Curve::CoshSlope],
             f64::cosh,
             |x| {
                 let h = (&x.abs() * 0.5).exp();
@@ -132,6 +144,7 @@ impl Tensor {
     }
     pub fn asinh(&self) -> Tensor {
         self.closed(
+            [Curve::Asinh, Curve::AsinhSlope],
             libm::asinh,
             |x| {
                 let a = x.abs();
@@ -147,6 +160,7 @@ impl Tensor {
     /// NaN below 1.
     pub fn acosh(&self) -> Tensor {
         self.closed(
+            [Curve::Acosh, Curve::AcoshSlope],
             libm::acosh,
             |x| {
                 let t = x - 1.0;
@@ -159,6 +173,7 @@ impl Tensor {
     }
     pub fn atanh(&self) -> Tensor {
         self.closed(
+            [Curve::Atanh, Curve::AtanhSlope],
             libm::atanh,
             |x| {
                 let a = x.abs();
@@ -172,6 +187,7 @@ impl Tensor {
     pub fn hypot(&self, rhs: impl Operand) -> Tensor {
         self.closed2(
             &rhs.operand(self),
+            Pair::Hypot,
             |a, b| {
                 let (a, b) = (a.abs(), b.abs());
                 let (hi, lo) = (a.maximum(&b), a.minimum(&b));
@@ -207,7 +223,7 @@ impl Tensor {
         if !self.promote(&rhs).is_float() {
             return floored(self, &rhs);
         }
-        self.closed2(&rhs, floored, |a, b, _, g| {
+        self.closed2(&rhs, Pair::Remainder, floored, |a, b, _, g| {
             [g.clone(), (g * &(a / b).floor()).neg()]
         })
     }
@@ -217,7 +233,8 @@ impl Tensor {
         let (a, b) = (self.detach(), rhs.operand(self).detach());
         let ty = a.promote(&b);
         if ty.is_float() {
-            return (&a / &b).trunc();
+            let one = (a.dtype() == ty && b.dtype() == ty).then(|| a.paired(Pair::DivTrunc, &b));
+            return one.flatten().unwrap_or_else(|| (&a / &b).trunc());
         }
         // Without the remainder the quotient is whole. A float finds its first digits, 24 or 53
         // bits, and what is left of the dividend the others.

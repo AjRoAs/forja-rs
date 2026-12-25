@@ -174,9 +174,36 @@ impl Call {
             (inputs.len() == needs.len() && all).then_some(())
         };
         let len = match self {
-            Call::Unary { len, .. } | Call::Silu { len } | Call::GeluErf { len } => {
+            Call::Unary { len, .. } => {
                 have(&[Some(*len)])?;
                 *len
+            }
+            Call::Curve { c, len } => {
+                have(&[Some(*len), Some(*len)][..1 + usize::from(c.curve.is_slope())])?;
+                *len
+            }
+            Call::Compare { ty, shape, sa, sb, .. } => {
+                matches!(ty, DType::F32 | DType::I32).then_some(())?;
+                let read = |strides: &Vec<usize>| {
+                    reach(&View { offset: 0, sizes: shape.clone(), strides: strides.clone() })
+                };
+                have(&[read(sa), read(sb)])?;
+                mul(shape.iter().copied())?.div_ceil(4)
+            }
+            Call::Choose { shape, strides } => {
+                let read = |strides: &Vec<usize>| {
+                    reach(&View { offset: 0, sizes: shape.clone(), strides: strides.clone() })
+                };
+                let [c, a, b] = strides.each_ref().map(read);
+                have(&[c.map(|n| n.div_ceil(4)), a, b])?;
+                mul(shape.iter().copied())?
+            }
+            Call::Pair { at, shape, sa, sb, .. } => {
+                let read = |offset: usize, strides: &Vec<usize>| {
+                    reach(&View { offset, sizes: shape.clone(), strides: strides.clone() })
+                };
+                have(&[read(at[0], sa), read(at[1], sb)])?;
+                mul(shape.iter().copied())?
             }
             Call::Binary {
                 ty,
@@ -696,8 +723,12 @@ impl Call {
             &Call::RmsNorm { rows, n, eps } => b.rms_norm(x[0], x.get(1).copied(), rows, n, eps)?,
             Call::Rope { r } => b.rope(x[0], x[1], x[2], r)?,
             &Call::SwiGlu { len } => b.swiglu(x[0], x[1], len)?,
-            &Call::Silu { len } => b.silu(x[0], len)?,
-            &Call::GeluErf { len } => b.gelu_erf(x[0], len)?,
+            Call::Compare { ty, how, shape, sa, sb } => b.compare(*ty, *how, [x[0], x[1]], shape, sa, sb)?,
+            Call::Choose { shape, strides } => {
+                b.choose(x[0], [x[1], x[2]], shape, strides.each_ref().map(Vec::as_slice))?
+            }
+            &Call::Curve { c, len } => b.curve(c, x[0], x.get(1).copied(), len)?,
+            Call::Pair { f, at, shape, sa, sb } => b.pair(*f, [x[0], x[1]], *at, shape, sa, sb)?,
             &Call::GatedDelta { d } => b.gated_delta([x[0], x[1], x[2]], [x[3], x[4]], x[5], d)?,
             Call::AttentionRows { a } => {
                 let at = rows_in_range(b, x[3], a.n, a.room);
@@ -1083,8 +1114,52 @@ mod tests {
                 48,
             ),
             (Call::SwiGlu { len: 5 }, vec![W(5), W(5)], 5),
-            (Call::Silu { len: 5 }, vec![W(5)], 5),
-            (Call::GeluErf { len: 5 }, vec![W(5)], 5),
+            (
+                Call::Curve {
+                    c: Bent { curve: Curve::Elu, k: [1.0; 3] },
+                    len: 5,
+                },
+                vec![W(5)],
+                5,
+            ),
+            (
+                Call::Curve {
+                    c: Bent { curve: Curve::EluSlope, k: [1.0; 3] },
+                    len: 5,
+                },
+                vec![W(5), W(5)],
+                5,
+            ),
+            (
+                Call::Compare {
+                    ty: DType::F32,
+                    how: Relation::Lt,
+                    shape: vec![2, 3],
+                    sa: vec![3, 1],
+                    sb: vec![0, 1],
+                },
+                vec![W(6), W(3)],
+                2,
+            ),
+            (
+                Call::Choose {
+                    shape: vec![2, 3],
+                    strides: [vec![3, 1], vec![0, 1], vec![0, 0]],
+                },
+                vec![W(2), W(3), W(1)],
+                6,
+            ),
+            (
+                Call::Pair {
+                    f: Pair::Gate,
+                    at: [0, 3],
+                    shape: vec![2, 3],
+                    sa: vec![6, 1],
+                    sb: vec![6, 1],
+                },
+                vec![W(9), W(12)],
+                6,
+            ),
             (
                 Call::AttentionRows {
                     a: RowAttention {

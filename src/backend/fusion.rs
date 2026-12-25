@@ -38,6 +38,9 @@ const LISTED: usize = 256;
 enum Op {
     Unary(Unary),
     Binary(DType, Binary),
+    /// Not a slope: its product with the gradient is another operation.
+    Curve(Bent),
+    Pair(Pair),
     /// To `F32` from `I32`, or the other way round.
     Cast(DType),
     /// A view of the only operand.
@@ -116,6 +119,8 @@ impl Op {
             Op::Cast(to) => [3, int(to), 0],
             Op::Copy => [4, 0, 0],
             Op::Reduce(f, _) => [5, int(f.ty), f.op as u64],
+            Op::Curve(c) => [6, 0, c.curve as u64],
+            Op::Pair(f) => [7, 0, f as u64],
         };
         mix(mix(kind, ty), code)
     }
@@ -369,15 +374,39 @@ impl Fuser {
     /// Computes `node`, whose operation is `e`, and the pending results it needs one by one, as
     /// without fusion.
     fn alone(&self, node: &Lazy, e: &Expr, counts: &mut Counts) -> Buf {
-        let operand = |a: &Arg| match (lazy(&a.buf), a.inline()) {
-            (Some(node), Some(e)) => self.alone(node, &e, counts),
-            _ => self.resolved(&a.buf, counts),
-        };
-        let bufs: Vec<Buf> = e.args.iter().map(operand).collect();
+        if let Some(done) = self.sloped(e, node.len, counts) {
+            node.finish(done.clone());
+            return done;
+        }
+        let bufs: Vec<Buf> = e.args.iter().map(|a| self.operand(a, counts)).collect();
         counts.single += 1;
         let done = self.single(e, node.len, &bufs);
         node.finish(done.clone());
         done
+    }
+
+    fn operand(&self, a: &Arg, counts: &mut Counts) -> Buf {
+        match (lazy(&a.buf), a.inline()) {
+            (Some(node), Some(e)) => self.alone(node, &e, counts),
+            _ => self.resolved(&a.buf, counts),
+        }
+    }
+
+    /// The product of a slope that nobody else holds and a gradient, which have a kernel together.
+    fn sloped(&self, e: &Expr, len: usize, counts: &mut Counts) -> Option<Buf> {
+        let (Op::Binary(DType::F32, Binary::Mul), [slope, g]) = (e.op, &e.args[..]) else {
+            return None;
+        };
+        let inner = slope.inline().filter(|_| g.view.is_none() && Arc::strong_count(&slope.buf) == 1)?;
+        let Op::Curve(c) = inner.op else { return None };
+        if !c.curve.is_slope() {
+            return None;
+        }
+        // A slope never reads its operand through a view.
+        let (x, g) = (self.operand(&inner.args[0], counts), self.operand(g, counts));
+        counts.single += 2;
+        let _place = charge([inner.place, e.place]);
+        self.inner.curve(c, &x, Some(&g), len)
     }
 
     /// Runs the chain that ends in `root` in one kernel, if there can be one. With `fold`, returns
@@ -411,6 +440,8 @@ impl Fuser {
             at.push(match l.expr.op {
                 Op::Unary(op) => p.push(Step::Unary(op, x)),
                 Op::Binary(ty, op) => p.push(Step::Binary(ty, op, x, y)),
+                Op::Curve(c) => p.push(Step::Curve(c, x)),
+                Op::Pair(f) => p.push(Step::Pair(f, x, y)),
                 Op::Cast(to) => p.push(Step::Cast(to, x)),
                 Op::Copy => x,
                 Op::Reduce(..) => unreachable!("a reduction ends its chain"),
@@ -477,6 +508,19 @@ impl Fuser {
                 let (sizes, sa, sb) = common_axes(a.unwrap_or(&dense), b.unwrap_or(&dense));
                 self.inner.binary(ty, op, &bufs[0], &bufs[1], &sizes, &sa, &sb)
             }
+            Op::Curve(c) if c.curve.is_slope() => {
+                let one = self.inner.upload(vec![1f32.to_bits()]);
+                let ones = self.inner.gather(&one, &View { offset: 0, sizes: vec![len], strides: vec![0] });
+                self.inner.curve(c, &bufs[0], Some(&ones), len).expect("a deferred curve has a kernel")
+            }
+            Op::Curve(c) => self.inner.curve(c, &bufs[0], None, len).expect("a deferred curve has a kernel"),
+            Op::Pair(f) => {
+                let dense = View { offset: 0, sizes: vec![len], strides: vec![1] };
+                let [a, b] = [0, 1].map(|k| e.args[k].view.as_ref().unwrap_or(&dense));
+                let (sizes, sa, sb) = common_axes(a, b);
+                let out = self.inner.pair(f, [&bufs[0], &bufs[1]], [a.offset, b.offset], &sizes, &sa, &sb);
+                out.expect("a deferred pair has a kernel")
+            }
             Op::Reduce(f, outer) => self.inner.reduce(f.ty, f.op, &bufs[0], outer, f.n, f.inner),
         }
     }
@@ -529,8 +573,9 @@ impl Program {
     fn push(&mut self, s: Step) -> usize {
         // 0 and -0 are equal, but not the same constant.
         let bits = |s: &Step| match s {
-            Step::Unary(op, _) => op.code().1.map(f32::to_bits),
-            _ => None,
+            Step::Unary(op, _) => [op.code().1.unwrap_or(0.0).to_bits(), 0, 0],
+            Step::Curve(c, _) => c.k.map(f32::to_bits),
+            _ => [0; 3],
         };
         let same = |t: &Step| *t == s && bits(t) == bits(&s);
         self.steps.iter().position(same).unwrap_or_else(|| {
@@ -653,6 +698,41 @@ impl Backend for Fuser {
         // Not now: by the time somebody needs the result, nobody else may hold the operand.
         let arg = Arg { buf: a.clone(), view: None };
         self.defer(Op::Reduce(FirstPass { ty, op, n, inner }, outer), vec![arg], outer * inner)
+    }
+    // A `Bool` is no value of a chain, so these are their own kernels.
+    fn compare(&self, ty: DType, how: Relation, [x, y]: [&Buf; 2], shape: &[usize], sx: &[usize], sy: &[usize]) -> Option<Buf> {
+        self.inner.compare(ty, how, [&self.force(x), &self.force(y)], shape, sx, sy)
+    }
+    fn choose(&self, c: &Buf, [a, b]: [&Buf; 2], shape: &[usize], strides: [&[usize]; 3]) -> Option<Buf> {
+        self.inner.choose(&self.force(c), [&self.force(a), &self.force(b)], shape, strides)
+    }
+    fn curve(&self, c: Bent, x: &Buf, g: Option<&Buf>, len: usize) -> Option<Buf> {
+        if !self.on() || len == 0 || self.limits.curves_alone.contains(&c.curve) {
+            let g = g.map(|g| self.force(g));
+            return self.inner.curve(c, &self.force(x), g.as_ref(), len);
+        }
+        let y = self.defer(Op::Curve(c), vec![self.arg(x, &[len], &[1], len)], len);
+        Some(match g {
+            Some(g) => {
+                let args = vec![Arg { buf: y, view: None }, self.arg(g, &[len], &[1], len)];
+                self.defer(Op::Binary(DType::F32, Binary::Mul), args, len)
+            }
+            None => y,
+        })
+    }
+    fn pair(&self, f: Pair, [a, b]: [&Buf; 2], at: [usize; 2], shape: &[usize], sa: &[usize], sb: &[usize]) -> Option<Buf> {
+        let len: usize = shape.iter().product();
+        if !self.on() || len == 0 || self.limits.pairs_alone.contains(&f) {
+            return self.inner.pair(f, [&self.force(a), &self.force(b)], at, shape, sa, sb);
+        }
+        let arg = |b: &Buf, offset: usize, strides: &[usize]| {
+            if offset == 0 {
+                return self.arg(b, shape, strides, len);
+            }
+            let (sizes, [strides]) = collapse(shape, [strides]);
+            Arg { buf: b.clone(), view: Some(View { offset, sizes, strides }) }
+        };
+        Some(self.defer(Op::Pair(f), vec![arg(a, at[0], sa), arg(b, at[1], sb)], len))
     }
     fn arg_extreme(&self, ty: DType, a: &Buf, outer: usize, n: usize, inner: usize, min: bool) -> Option<Buf> {
         self.inner.arg_extreme(ty, &self.force(a), outer, n, inner, min)
@@ -813,8 +893,8 @@ mod tests {
     #[test]
     fn every_method_reaches_the_backend() {
         // What only the layer itself calls, and what no GPU has: fusion joins the operations of the
-        // last three, and forwarding them would run what is pending.
-        const OWN: [&str; 7] = ["fusion_limits", "compile", "fused", "tape", "silu", "gelu_erf", "binary_into"];
+        // last one, and forwarding it would run what is pending.
+        const OWN: [&str; 5] = ["fusion_limits", "compile", "fused", "tape", "binary_into"];
         let methods = |source: &'static str, start: &str| -> Vec<&'static str> {
             let body = source.split_once(start).expect("the block").1;
             let body = body.split_once("\n}").expect("its end").0;
@@ -826,5 +906,58 @@ mod tests {
         assert!(all.len() > 40, "{all:?}");
         let lost: Vec<_> = all.into_iter().filter(|m| !here.contains(m) && !OWN.contains(m)).collect();
         assert!(lost.is_empty(), "`Fuser` does not forward {lost:?}");
+    }
+
+    /// The driver of CUDA may compile a chain with another NVRTC than the one that made the PTX of
+    /// the kernels, with other formulas: those functions go in `alone` of `cuda_hip.rs`.
+    #[test]
+    fn curves_and_pairs_keep_their_bits_in_a_chain() {
+        use crate::backend::{Bent, Curve, Pair, Unary};
+        use crate::{Device, Fusion, Status};
+        let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
+            Ok(only) => only.split(',').map(String::from).collect(),
+            Err(_) => (Device::list().into_iter())
+                .filter(|d| d.status != Status::DetectedOnly)
+                .map(|d| d.id)
+                .collect(),
+        };
+        // Every sign and exponent, and what is near 0.
+        let mut x: Vec<u32> = (0..60_000u32).map(|i| i.wrapping_mul(71_581)).collect();
+        x.extend((-20_000..20_000).map(|i| (i as f32 * 0.0007).to_bits()));
+        let n = x.len();
+        let y: Vec<u32> = (0..n).map(|i| x[(i * 7919 + 13) % n]).collect();
+        for id in ids {
+            let d = Device::open(&id).unwrap();
+            if d.fusion_counts().is_none() {
+                continue;
+            }
+            let b = &d.0;
+            let (x, y) = (b.upload(x.clone()), b.upload(y.clone()));
+            let run = |mode: Fusion, f: &dyn Fn() -> super::Buf| -> Vec<u32> {
+                let old = d.set_fusion(mode);
+                // Another operation, so that there is a chain.
+                let out = b.download(&b.unary(Unary::Neg, &f(), n), n);
+                d.set_fusion(old);
+                let nan = |w: u32| f32::from_bits(w).is_nan();
+                out.into_iter().map(|w| if nan(w) { 0x7fc0_0000 } else { w }).collect()
+            };
+            let mut differ = Vec::new();
+            let mut check = |name: String, f: &dyn Fn() -> super::Buf| {
+                let (alone, fused) = (run(Fusion::Off, f), run(Fusion::Wait, f));
+                let count = alone.iter().zip(&fused).filter(|(a, b)| a != b).count();
+                if count > 0 {
+                    differ.push(format!("{name} ({count})"));
+                }
+            };
+            for &curve in Curve::ALL {
+                let c = Bent { curve, k: [0.7, 1.1, 0.9] };
+                let g = curve.is_slope().then_some(&y);
+                check(format!("{curve:?}"), &|| b.curve(c, &x, g, n).unwrap());
+            }
+            for &f in Pair::ALL {
+                check(format!("{f:?}"), &|| b.pair(f, [&x, &y], [0, 0], &[n], &[1], &[1]).unwrap());
+            }
+            assert!(differ.is_empty(), "on {id}: {}", differ.join(", "));
+        }
     }
 }

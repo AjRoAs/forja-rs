@@ -2,8 +2,8 @@
 //! Reading never trusts a length: it takes memory only for bytes that have arrived.
 
 use forja::backend::{
-    Attention, Binary, Conv, Convolution, Delta, Fold, MatMul, Pass, Reduce, Rotary, RowAttention, Sequence, Taps,
-    Unary, View, Windows,
+    Attention, Bent, Binary, Conv, Convolution, Curve, Delta, Fold, MatMul, Pair, Pass, Reduce,
+    Relation, Rotary, RowAttention, Sequence, Taps, Unary, View, Windows,
 };
 use forja::{DType, Error, Result};
 
@@ -184,6 +184,22 @@ impl Wire for DType {
     }
 }
 
+/// The position in a list.
+macro_rules! listed {
+    ($($name:ident)*) => {$(
+        impl Wire for $name {
+            fn put(&self, to: &mut Vec<u8>) {
+                to.push(*self as u8);
+            }
+            fn take(from: &mut Input) -> Result<Self> {
+                let at = u8::take(from)? as usize;
+                $name::ALL.get(at).copied().ok_or_else(malformed)
+            }
+        }
+    )*};
+}
+listed!(Curve Pair Relation);
+
 /// Fields one after another.
 macro_rules! structs {
     ($($name:ident { $($field:ident),* })*) => {$(
@@ -199,6 +215,7 @@ macro_rules! structs {
 }
 structs! {
     View { offset, sizes, strides }
+    Bent { curve, k }
     MatMul { batch, m, k, n, ta, tb }
     Windows { n, c, h, w, kh, kw, stride }
     Fold { n, c, size, kernel, stride, dilation }

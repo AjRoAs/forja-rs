@@ -747,11 +747,25 @@ impl Backend for Remote {
     fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {
         self.ask(&[x, cos, sin], Call::Rope { r: *r })
     }
-    fn silu(&self, x: &Buf, len: usize) -> Option<Buf> {
-        self.ask(&[x], Call::Silu { len })
+    fn compare(&self, ty: DType, how: Relation, xy: [&Buf; 2], shape: &[usize], sa: &[usize], sb: &[usize]) -> Option<Buf> {
+        let (shape, sa, sb) = (shape.to_vec(), sa.to_vec(), sb.to_vec());
+        self.ask(&xy, Call::Compare { ty, how, shape, sa, sb })
     }
-    fn gelu_erf(&self, x: &Buf, len: usize) -> Option<Buf> {
-        self.ask(&[x], Call::GeluErf { len })
+    fn choose(&self, c: &Buf, [a, b]: [&Buf; 2], shape: &[usize], strides: [&[usize]; 3]) -> Option<Buf> {
+        let (shape, strides) = (shape.to_vec(), strides.map(<[usize]>::to_vec));
+        self.ask(&[c, a, b], Call::Choose { shape, strides })
+    }
+    fn curve(&self, c: Bent, x: &Buf, g: Option<&Buf>, len: usize) -> Option<Buf> {
+        let inputs: Vec<&Buf> = std::iter::once(x).chain(g).collect();
+        // A device that has the curves has their slopes: no need to ask.
+        if g.is_some() {
+            return Some(self.run(&inputs, Call::Curve { c, len }));
+        }
+        self.ask(&inputs, Call::Curve { c, len })
+    }
+    fn pair(&self, f: Pair, xy: [&Buf; 2], at: [usize; 2], shape: &[usize], sa: &[usize], sb: &[usize]) -> Option<Buf> {
+        let (shape, sa, sb) = (shape.to_vec(), sa.to_vec(), sb.to_vec());
+        self.ask(&xy, Call::Pair { f, at, shape, sa, sb })
     }
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
         self.ask(&[gate, up], Call::SwiGlu { len })

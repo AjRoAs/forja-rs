@@ -106,7 +106,7 @@ fn floats(d: &Device) -> (Tensor, Tensor) {
 #[test]
 fn operations_keep_their_bits_in_a_chain() {
     type Op = (&'static str, fn(&Tensor, &Tensor) -> Tensor);
-    let ops: [Op; 34] = [
+    let ops: [Op; 52] = [
         ("neg", |x, _| x.neg()),
         ("exp", |x, _| x.exp()),
         ("ln", |x, _| x.ln()),
@@ -130,6 +130,27 @@ fn operations_keep_their_bits_in_a_chain() {
         ("erf", |x, _| x.erf()),
         ("erfc", |x, _| x.erfc()),
         ("floor", |x, _| x.floor()),
+        ("softplus", |x, _| x.softplus()),
+        ("mish", |x, _| x.mish()),
+        ("selu", |x, _| x.selu()),
+        ("silu", |x, _| x.silu()),
+        ("exact gelu", |x, _| x.gelu_erf()),
+        ("clamp", |x, _| x.clamp(-0.3, 0.8)),
+        ("round", |x, _| x.round()),
+        ("log1p", |x, _| x.abs().log1p()),
+        ("tan", |x, _| x.tan()),
+        ("sinh", |x, _| x.sinh()),
+        ("asinh", |x, _| x.asinh()),
+        ("acosh", |x, _| x.acosh()),
+        ("silu gradient", |x, _| {
+            let x = x.requires_grad();
+            x.silu().sum().backward().get(&x).unwrap().clone()
+        }),
+        ("hypot", |x, y| x.hypot(y)),
+        ("remainder", |x, y| x.remainder(y)),
+        ("logaddexp", |x, y| x.logaddexp(y)),
+        ("asin", |x, _| x.asin()),
+        ("atanh", |x, _| x.atanh()),
         ("add", |x, y| x + y),
         ("sub", |x, y| x - y),
         ("mul", |x, y| x * y),

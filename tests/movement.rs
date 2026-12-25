@@ -502,7 +502,7 @@ fn every_operation_is_one_kernel() {
                 "move_compact" | "move_pick" | "move_spread" => &["move_count", "move_group", "download", "upload"],
                 // The indices of the program, and those of a tensor held to the axis.
                 "move_merge" | "move_add" => &["upload"],
-                "move_select" => &["upload", "binary_int", "max_i32_bc", "min_i32_bc"],
+                "move_select" => &["upload", "binary_int", "max_i32_4s_fours", "min_i32_4s_fours"],
                 _ => &[],
             };
             let own = names.iter().filter(|n| !counting.contains(&n.as_str()));

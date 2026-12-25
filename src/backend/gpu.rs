@@ -8,8 +8,10 @@
 //! results, errors are kept until then, and buffers are destroyed by hand, so that their memory
 //! does not wait for the garbage collector.
 
+mod dense;
 mod fused;
 
+use dense::{Of, in_fours, lane, lanes, packed, shape_of};
 use super::cache::Entry;
 use super::elements::{Minifloat, Special};
 use super::*;
@@ -356,7 +358,7 @@ fn elementwise_in(group: usize, out: &str, inputs: &[(&str, &str)], body: &str) 
     )
 }
 
-/// WGSL has no `erf` or `erfc`: the formulas of [`cpu::erf`] and [`cpu::erfc`].
+/// WGSL has no `erf` or `erfc`: the formulas of `cpu_curve.rs`.
 fn erf_wgsl() -> String {
     let horner = |c: &[f32], v: &str| {
         c.iter()
@@ -504,6 +506,11 @@ fn unary_helpers() -> String {
         cpu::GELU_B,
         erf_wgsl(),
     )
+}
+
+/// The functions that [`curve::WGSL_FN`] calls, and itself.
+fn curve_helpers() -> [String; 5] {
+    [unary_helpers(), ATAN2_FN.into(), DIV_FN.into(), REM_FN.into(), curve::WGSL_FN.into()]
 }
 
 /// Its name in kernels, its value for `x` and `y` as a number of type `ty`, also from the
@@ -1259,12 +1266,8 @@ fn wgsl(ty: DType) -> &'static str {
 }
 
 /// Rounding to half precision: to nearest, ties to even. `pack2x16float` leaves the direction to
-/// the driver. `at` reads the bits of an element, or 0 past the end, whose number is in `p[2]`.
-const PACK_FN: &str = "
-fn at(i: u32) -> u32 {
-    if (i >= p[2]) { return 0u; }
-    return w[i];
-}
+/// the driver.
+const HALF_FN: &str = "
 fn f16_bits(x: u32) -> u32 {
     let sign = (x >> 16u) & 0x8000u;
     let a = x & 0x7fffffffu;
@@ -1285,6 +1288,13 @@ fn f16_bits(x: u32) -> u32 {
 fn bf16_bits(x: u32) -> u32 {
     if ((x & 0x7fffffffu) > 0x7f800000u) { return ((x >> 16u) & 0x8000u) | 0x7fc0u; }
     return (x + 0x7fffu + ((x >> 16u) & 1u)) >> 16u;
+}
+";
+/// Reads the bits of an element, or 0 past the end, whose number is in `p[2]`.
+const PACK_FN: &str = "
+fn at(i: u32) -> u32 {
+    if (i >= p[2]) { return 0u; }
+    return w[i];
 }
 ";
 
@@ -1690,6 +1700,26 @@ fn three(levels: u32, signs: u32, half: u32) -> u32 {
 fn odd(d: f32, v: u32) -> f32 { return d * f32(2u * v + 1u); }
 ";
 
+/// The parameters of a kernel that reads operands through strides with [`place`], and whether these
+/// have a single axis.
+fn places<const S: usize>(
+    columns: u32,
+    [count, len]: [usize; 2],
+    (sizes, strides): (Vec<usize>, [Vec<usize>; S]),
+) -> (bool, Vec<u32>) {
+    let mut params = vec![columns * GROUP as u32, count as u32, len as u32, sizes.len() as u32];
+    params.extend(sizes.iter().chain(strides.iter().flatten()).map(|&v| v as u32));
+    (sizes.len() == 1, params)
+}
+
+/// Where operand `k` has the element `at`: with a single axis, without dividing.
+fn place(flat: bool, at: &str, k: usize) -> String {
+    match flat {
+        true => format!("{at} * p[{}]", 5 + k),
+        false => format!("offset({at}, 0u, p[3], 4u + {}u * p[3])", k + 1),
+    }
+}
+
 const OFFSET_FN: &str = "
 fn offset(index: u32, base: u32, rank: u32, first: u32) -> u32 {
     var r = index;
@@ -1829,7 +1859,7 @@ impl Backend for Gpu {
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
         if let Some((words, body, functions)) = element_cast(from, to, len) {
             let size = grid(words);
-            let source = || elementwise("u32", &[("w", "u32")], &body) + PACK_FN + &functions;
+            let source = || elementwise("u32", &[("w", "u32")], &body) + PACK_FN + HALF_FN + &functions;
             return self.run(
                 &format!("{from:?}_{to:?}"),
                 source,
@@ -1838,6 +1868,32 @@ impl Backend for Gpu {
                 words,
                 size,
             );
+        }
+        let half = |f: &str| {
+            // Nothing after the last element.
+            let bits = format!("select(vec4<u32>({}), vec4<u32>(0u), vec4<u32>(0u, 1u, 2u, 3u) + 4u * i >= vec4<u32>(p[2]))",
+                ["x", "y", "z", "w"].map(|l| format!("{f}(aa.{l})")).join(", "));
+            format!("let h = {bits};\no[i] = h.xz | (h.yw << vec2<u32>(16u));")
+        };
+        let four = match (from, to) {
+            (DType::F32, DType::I32) => {
+                Some((Of::Four("f32"), Of::Four("i32"), format!("o[i] = {};", lanes("i32", &TO_INT.replace("w[i]", "aa.$")))))
+            }
+            (DType::I32, DType::F32) => Some((Of::Four("i32"), Of::Four("f32"), "o[i] = vec4<f32>(aa);".into())),
+            (DType::F32, DType::F16) => Some((Of::Four("u32"), Of::Halves, half("f16_bits"))),
+            (DType::F32, DType::BF16) => Some((Of::Four("u32"), Of::Halves, half("bf16_bits"))),
+            (DType::F16, DType::F32) => {
+                let body = "o[i] = vec4<f32>(unpack2x16float(aa.x), unpack2x16float(aa.y));";
+                Some((Of::Halves, Of::Four("f32"), body.into()))
+            }
+            _ => None,
+        };
+        if let Some((read, write, body)) = four {
+            let helpers = || if to.bits() == Some(16) { HALF_FN.into() } else { String::new() };
+            let key = format!("{from:?}_{to:?}");
+            if let Some(y) = self.fours(&key, helpers, &[(read, raw(a))], write, &body, &[], len) {
+                return y;
+            }
         }
         // Elements per invocation, and what it writes.
         let (per, body) = match (from, to) {
@@ -1886,7 +1942,7 @@ impl Backend for Gpu {
             let main = elementwise(out, &inputs[..1 + from.is_grid() as usize], body);
             match (from.lane() == from, per) {
                 (true, 1) => main,
-                (true, _) => main + PACK_FN,
+                (true, _) => main + PACK_FN + HALF_FN,
                 _ => main + &unpack_fn(from),
             }
         };
@@ -1911,6 +1967,15 @@ impl Backend for Gpu {
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf {
         let (name, expr) = unary_formula(op);
         let c = op.code().1.unwrap_or(0.0);
+        let four = [(Of::Four("f32"), raw(a))];
+        let each = || {
+            let one = format!("fn one(x: f32, c: f32) -> f32 {{ return {expr}; }}\n");
+            unary_helpers() + &one
+        };
+        let body = format!("o[i] = {};", lanes("f32", "one(aa.$, bitcast<f32>(p[3]))"));
+        if let Some(y) = self.fours(name, each, &four, Of::Four("f32"), &body, &[c.to_bits()], len) {
+            return y;
+        }
         let size = grid(len);
         let source = || {
             let body = format!("let c = bitcast<f32>(p[2]);\nlet x = a[i];\no[i] = {expr};");
@@ -1943,6 +2008,14 @@ impl Backend for Gpu {
         let inputs = [("a", ty), ("b", ty)];
         let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
         let mut params = vec![size[0] * GROUP as u32, len as u32];
+        if let Some([x, y]) = in_fours(&sizes, [&sa, &sb], [ty; 2]) {
+            let one = || format!("{funcs}fn one(x: {ty}, y: {ty}) -> {ty} {{ return {expr}; }}\n");
+            let body = format!("o[i] = {};", lanes(ty, &format!("one({}, {})", lane("aa", x), lane("bb", y))));
+            let key = format!("{name}{}", shape_of([x, y]));
+            if let Some(z) = self.fours(&key, one, &[(x, raw(a)), (y, raw(b))], Of::Four(ty), &body, &[], len) {
+                return z;
+            }
+        }
         if sizes.len() == 1 && sa[0] == 1 && sb[0] == 1 {
             let source = || {
                 elementwise(
@@ -1970,6 +2043,141 @@ impl Backend for Gpu {
             len,
             size,
         )
+    }
+
+    fn compare(&self, ty: DType, how: Relation, [a, b]: [&Buf; 2], shape: &[usize], sa: &[usize], sb: &[usize]) -> Option<Buf> {
+        let len: usize = shape.iter().product();
+        let words = len.div_ceil(4);
+        let size = grid(words);
+        let (sizes, strides) = collapse(shape, [sa, sb]);
+        let ty = wgsl(ty);
+        if let Some([x, y]) = in_fours(&sizes, [&strides[0], &strides[1]], [ty; 2]) {
+            let holds = || format!("fn holds(x: {ty}, y: {ty}) -> bool {{ return {}; }}\n", how.text());
+            let body = packed(&format!("holds({}, {})", lane("aa", x), lane("bb", y)));
+            let key = format!("compare_{how:?}_{ty}{}", shape_of([x, y]));
+            let done = self.fours(&key, holds, &[(x, raw(a)), (y, raw(b))], Of::Bytes, &body, &[], len);
+            if done.is_some() {
+                return done;
+            }
+        }
+        let (flat, params) = places(size[0], [words, len], (sizes, strides));
+        let source = || {
+            let body = format!(
+                "var w = 0u;\nfor (var e = 0u; e < 4u; e++) {{\nlet at = 4u * i + e;\nif (at < p[2]) {{\n\
+                 let x = a[{}];\nlet y = b[{}];\nif ({}) {{ w |= 1u << (8u * e); }}\n}}\n}}\no[i] = w;",
+                place(flat, "at", 0),
+                place(flat, "at", 1),
+                how.text()
+            );
+            elementwise("u32", &[("a", ty), ("b", ty)], &body) + OFFSET_FN
+        };
+        let key = format!("compare_{how:?}_{ty}{}", if flat { "" } else { "_at" });
+        Some(self.run(&key, source, &[raw(a), raw(b)], params, words, size))
+    }
+
+    fn choose(&self, c: &Buf, [a, b]: [&Buf; 2], shape: &[usize], strides: [&[usize]; 3]) -> Option<Buf> {
+        let len = shape.iter().product();
+        let size = grid(len);
+        let (sizes, strides) = collapse(shape, strides);
+        if strides[0] == [1]
+            && let Some([x, y]) = in_fours(&sizes, [&strides[1], &strides[2]], ["u32"; 2])
+        {
+            let side = |name: &str, of: Of| if let Of::Same(_) = of { format!("vec4<u32>({name})") } else { name.into() };
+            let body = format!(
+                "o[i] = select({}, {}, (vec4<u32>(aa) & vec4<u32>(255u, 65280u, 16711680u, 4278190080u)) != vec4<u32>(0u));",
+                side("cc", y),
+                side("bb", x)
+            );
+            let key = format!("choose{}", shape_of([x, y]));
+            let inputs = [(Of::Bytes, raw(c)), (x, raw(a)), (y, raw(b))];
+            let done = self.fours(&key, String::new, &inputs, Of::Four("u32"), &body, &[], len);
+            if done.is_some() {
+                return done;
+            }
+        }
+        let (flat, params) = places(size[0], [len, 0], (sizes, strides));
+        let source = || {
+            let body = format!(
+                "let at = {};\nif (((c[at / 4u] >> (8u * (at % 4u))) & 255u) != 0u) {{ o[i] = a[{}]; }} else {{ o[i] = b[{}]; }}",
+                place(flat, "i", 0),
+                place(flat, "i", 1),
+                place(flat, "i", 2),
+            );
+            elementwise("u32", &[("c", "u32"), ("a", "u32"), ("b", "u32")], &body) + OFFSET_FN
+        };
+        let key = if flat { "choose" } else { "choose_at" };
+        Some(self.run(key, source, &[raw(c), raw(a), raw(b)], params, len, size))
+    }
+
+    fn curve(&self, c: Bent, x: &Buf, g: Option<&Buf>, len: usize) -> Option<Buf> {
+        let name = c.curve.function();
+        let functions = || curve_helpers().concat() + &c.curve.wgsl();
+        let y = lanes("f32", &format!("{name}(aa.$, bitcast<f32>(p[4]), bitcast<f32>(p[5]), bitcast<f32>(p[6]))"));
+        let body = match g {
+            Some(_) => format!("o[i] = bitcast<vec4<f32>>(bitcast<vec4<u32>>({y}) ^ vec4<u32>(p[3])) * bb;"),
+            None => format!("o[i] = {y};"),
+        };
+        let inputs: Vec<_> = std::iter::once(x).chain(g).map(|b| (Of::Four("f32"), raw(b))).collect();
+        let mut params = vec![0];
+        params.extend(c.k.map(f32::to_bits));
+        let done = self.fours(&name, functions, &inputs, Of::Four("f32"), &body, &params, len);
+        if done.is_some() {
+            return done;
+        }
+        let size = grid(len);
+        let source = || {
+            // The slope goes through its bits, as in a generated kernel: no compiler joins it with
+            // the product.
+            let y = format!("{name}(a[i], bitcast<f32>(p[3]), bitcast<f32>(p[4]), bitcast<f32>(p[5]))");
+            let (inputs, body) = match g {
+                Some(_) => (2, format!("o[i] = bitcast<f32>(bitcast<u32>({y}) ^ p[2]) * b[i];")),
+                None => (1, format!("o[i] = {y};")),
+            };
+            curve_helpers().concat() + &c.curve.wgsl() + &elementwise("f32", &[("a", "f32"), ("b", "f32")][..inputs], &body)
+        };
+        let mut params = vec![size[0] * GROUP as u32, len as u32, 0];
+        params.extend(c.k.map(f32::to_bits));
+        let inputs: Vec<_> = std::iter::once(x).chain(g).map(raw).collect();
+        Some(self.run(&name, source, &inputs, params, len, size))
+    }
+
+    fn pair(&self, f: Pair, [a, b]: [&Buf; 2], at: [usize; 2], shape: &[usize], sa: &[usize], sb: &[usize]) -> Option<Buf> {
+        let name = f.function();
+        let len: usize = shape.iter().product();
+        let size = grid(len);
+        let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
+        if at == [0, 0]
+            && let Some([x, y]) = in_fours(&sizes, [&sa, &sb], ["f32"; 2])
+        {
+            let functions = || curve_helpers().concat() + &f.wgsl();
+            let body = format!("o[i] = {};", lanes("f32", &format!("{name}({}, {})", lane("aa", x), lane("bb", y))));
+            let key = format!("{name}{}", shape_of([x, y]));
+            let done = self.fours(&key, functions, &[(x, raw(a)), (y, raw(b))], Of::Four("f32"), &body, &[], len);
+            if done.is_some() {
+                return done;
+            }
+        }
+        let dense = at == [0, 0] && sizes.len() == 1 && sa[0] == 1 && sb[0] == 1;
+        let source = || {
+            let (body, more) = if dense {
+                (format!("o[i] = {name}(a[i], b[i]);"), "")
+            } else {
+                let at = format!(
+                    "let rank = p[3];\nlet x = a[offset(i, p[2], rank, 4u + rank)];\n\
+                     let y = b[offset(i, p[4u + 3u * rank], rank, 4u + 2u * rank)];\no[i] = {name}(x, y);"
+                );
+                (at, OFFSET_FN)
+            };
+            curve_helpers().concat() + &f.wgsl() + more + &elementwise("f32", &[("a", "f32"), ("b", "f32")], &body)
+        };
+        let mut params = vec![size[0] * GROUP as u32, len as u32];
+        if !dense {
+            // `offset` finds the sizes from word 4 on.
+            params.extend([at[0], sizes.len()].map(|v| v as u32));
+            params.extend(sizes.iter().chain(&sa).chain(&sb).chain(&at[1..]).map(|&v| v as u32));
+        }
+        let key = if dense { name.clone() } else { format!("{name}_at") };
+        Some(self.run(&key, source, &[raw(a), raw(b)], params, len, size))
     }
 
     fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
@@ -2617,7 +2825,7 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     fn fusion_limits(&self) -> Option<fusion::Limits> {
         // One is for the parameters.
         let buffers = self.device.limits().max_storage_buffers_per_shader_stage as usize - 1;
-        Some(fusion::Limits { buffers: buffers.min(16), params: 256, alone: &[] })
+        Some(fusion::Limits { buffers: buffers.min(16), params: 256, alone: &[], curves_alone: &[], pairs_alone: &[] })
     }
     fn compile(&self, key: &str, program: &fusion::Program) -> Result<bool> {
         let pipeline = self.pipeline(key, fused::source(program));

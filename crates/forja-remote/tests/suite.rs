@@ -42,6 +42,7 @@ suite! {
     arg_extreme "../../../tests/arg_extreme.rs"
     behavior "../../../tests/behavior.rs"
     blocks "../../../tests/blocks.rs"
+    curves "../../../tests/curves.rs"
     custom_ops "../../../tests/custom_ops.rs"
     decoder "../../../tests/decoder.rs"
     dtypes "../../../tests/dtypes.rs"

@@ -2,6 +2,7 @@
 //! also on the boundaries. [`crate::nn::Activation`] names them for layers and configurations.
 
 use super::*;
+use crate::backend::{Curve, Pair};
 
 /// `e^-x` still fits below this argument of `e^x`.
 fn largest_exp(dtype: DType) -> f32 {
@@ -9,37 +10,20 @@ fn largest_exp(dtype: DType) -> f32 {
 }
 
 impl Tensor {
-    pub(super) fn smooth(&self, mish: bool) -> Option<Tensor> {
-        if self.dtype() != DType::F32 || self.is_empty() {
-            return None;
-        }
-        let kernels = crate::backend::cpu_smooth::kernels();
-        let i = 2 * usize::from(mish);
-        let buf = self.device().0.custom(&kernels[i], &[&self.0.buf], &[], self.len())?;
-        profile::work(0, 8 * self.len());
-        Some(Tensor::op(buf, self.shape().to_vec(), &[self], move |xs, _, g| {
-            let x = &xs[0];
-            let dx = Tensor::launch(&kernels[i + 1], &[x, g], &[], x.shape(), DType::F32).unwrap_or_else(|| {
-                if mish {
-                    let t = x.softplus().tanh();
-                    g * &(&t + &(x * &(&(t.square().neg() + 1.0) * &x.sigmoid())))
-                } else {
-                    g * &x.sigmoid()
-                }
-            });
-            vec![Some(dx)]
-        }))
-    }
-
     /// `ln(1 + e^(beta x)) / beta`, and `x` itself where `beta x` is above `threshold`, as
     /// `torch.nn.functional.softplus(x, beta, threshold)`.
     pub fn softplus_with(&self, beta: f32, threshold: f32) -> Tensor {
         if beta == 1.0
             && threshold >= 88.0
-            && let Some(y) = self.smooth(false)
         {
-            return y;
+            return self.curved(Curve::Softplus, Some(Curve::SoftplusSlope), &[], |x| {
+                x.softplus_composed(beta, threshold)
+            });
         }
+        self.softplus_composed(beta, threshold)
+    }
+
+    fn softplus_composed(&self, beta: f32, threshold: f32) -> Tensor {
         self.as_float(|x| {
             let scaled = x * beta;
             let over = scaled.gt(threshold.min(largest_exp(x.dtype())));
@@ -62,14 +46,22 @@ impl Tensor {
 
     /// `x` for positive `x`, else `alpha (e^(x / alpha) - 1)`.
     pub fn celu(&self, alpha: f32) -> Tensor {
-        self.as_float(|x| x.exponential_tail(f64::from(alpha)))
+        let k = [alpha, 1.0, (1.0 / f64::from(alpha)) as f32];
+        self.as_float(|x| {
+            x.one_pass(Curve::Elu, Some(Curve::EluSlope), &k)
+                .unwrap_or_else(|| x.exponential_tail(f64::from(alpha)))
+        })
     }
 
     /// The self-normalizing `scale * elu(x, alpha)` with the constants of the paper.
     pub fn selu(&self) -> Tensor {
         const ALPHA: f64 = 1.673_263_242_354_377_2;
         const SCALE: f64 = 1.050_700_987_355_480_5;
+        let k = [(ALPHA * SCALE) as f32, SCALE as f32, 1.0];
         self.as_float(|x| {
+            if let Some(y) = x.one_pass(Curve::Elu, Some(Curve::EluSlope), &k) {
+                return y;
+            }
             let positive = x.gt(0.0);
             let tail = x.masked_fill(&positive, 0.0).expm1().mul_f64(ALPHA);
             Tensor::where_(&positive, x, &tail).mul_f64(SCALE)
@@ -93,20 +85,41 @@ impl Tensor {
             shape[1] = n;
             weight.reshape(&shape)
         };
+        if let Some((x, w, dtype)) = self.float_pair(&weight) {
+            return x.prelu_with(&w).to_dtype(dtype);
+        }
+        self.prelu_with(&weight)
+    }
+
+    /// `x` and a weight that broadcasts to it, both in the type they compute in.
+    fn prelu_with(&self, weight: &Tensor) -> Tensor {
+        if let Some(y) = self.paired(Pair::Prelu, weight) {
+            return Tensor::op(y.0.buf.clone(), y.0.shape.clone(), &[self, weight], |x, _, g| {
+                let inside = x[0].step();
+                let outside = inside.neg() + 1.0;
+                let gx = &g.keep(&inside) + &(g * &x[1]).keep(&outside);
+                let gw = (g * &x[0]).keep(&outside);
+                vec![Some(gx), Some(gw.sum_to(x[1].shape()))]
+            });
+        }
         let positive = self.gt(0.0);
-        let negative = &self.masked_fill(&positive, 0.0) * &weight;
+        let negative = &self.masked_fill(&positive, 0.0) * weight;
         Tensor::where_(&positive, self, &negative)
     }
 
     /// `x - bias sign(x)` where `|x| > lambda`, else 0: ONNX `Shrink`.
     pub fn shrink(&self, lambda: f32, bias: f32) -> Tensor {
-        let small = self.abs().le(lambda);
-        (self - &(&self.sign() * bias)).masked_fill(&small, 0.0)
+        self.curved(Curve::Shrink, Some(Curve::ShrinkSlope), &[lambda, bias], |x| {
+            let small = x.abs().le(lambda);
+            (x - &(&x.sign() * bias)).masked_fill(&small, 0.0)
+        })
     }
 
     /// `x` where `|x| > lambda`, else 0.
     pub fn hard_shrink(&self, lambda: f32) -> Tensor {
-        self.masked_fill(&self.abs().le(lambda), 0.0)
+        self.curved(Curve::Shrink, Some(Curve::ShrinkSlope), &[lambda, 0.0], |x| {
+            x.masked_fill(&x.abs().le(lambda), 0.0)
+        })
     }
 
     /// `x` moved `lambda` towards 0, and 0 within `lambda` of it.
@@ -116,23 +129,25 @@ impl Tensor {
 
     /// `x / (1 + |x|)`.
     pub fn softsign(&self) -> Tensor {
-        self / &(self.abs() + 1.0)
+        self.curved(Curve::Softsign, Some(Curve::SoftsignSlope), &[], |x| x / &(x.abs() + 1.0))
     }
 
     /// `ln(sigmoid(x))`, without rounding to `ln(0)`.
     pub fn log_sigmoid(&self) -> Tensor {
-        self.neg().softplus().neg()
+        self.curved(Curve::LogSigmoid, Some(Curve::LogSigmoidSlope), &[], |x| x.neg().softplus().neg())
     }
 
     /// `x - tanh(x)`.
     pub fn tanhshrink(&self) -> Tensor {
-        self - &self.tanh()
+        self.curved(Curve::Tanhshrink, Some(Curve::TanhshrinkSlope), &[], |x| x - &x.tanh())
     }
 
     /// `x` above `threshold`, else `value`.
     pub fn threshold(&self, threshold: f32, value: f32) -> Tensor {
-        let value = Tensor::full(value, &[], self.device()).to_dtype(self.dtype());
-        Tensor::where_(&self.gt(threshold), self, &value)
+        self.curved(Curve::Threshold, Some(Curve::ThresholdSlope), &[threshold, value], |x| {
+            let value = Tensor::full(value, &[], x.device()).to_dtype(x.dtype());
+            Tensor::where_(&x.gt(threshold), x, &value)
+        })
     }
 
     /// `x` above `alpha`, else 0: [`Tensor::threshold`] with 0.

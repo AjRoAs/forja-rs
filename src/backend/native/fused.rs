@@ -1,7 +1,7 @@
 //! Generated kernels in the C dialect of `kernels.c`.
 
 use super::*;
-use crate::backend::fusion::{Language, Program};
+use crate::backend::fusion::{Language, Program, Step};
 
 /// Inputs are called `a0`, `a1`... and outputs `o0`, `o1`..., all of 32-bit words.
 struct C;
@@ -28,6 +28,9 @@ impl Language for C {
     }
     fn param(&self, k: usize) -> String {
         format!("PARAM({k})")
+    }
+    fn number(&self, v: f32) -> String {
+        format!("{v:?}f")
     }
     fn read(&self, input: usize, at: &str, ty: DType) -> String {
         if ty == DType::I32 { format!("(int)a{input}[{at}]") } else { format!("AS_FLOAT(a{input}[{at}])") }
@@ -137,6 +140,20 @@ pub(super) fn source(p: &Program, name: &str) -> String {
     let reads = (0..p.inputs()).map(|a| format!("GLOBAL const idx* a{a}, "));
     let buffers: String = outputs.chain(reads).collect();
     let body = p.body(&C);
-    let helpers = if body.contains("pow_int") { pow_int() } else { "" };
+    let mut helpers = if body.contains("pow_int") { pow_int().to_string() } else { String::new() };
+    let mut functions: Vec<String> = Vec::new();
+    for step in &p.steps {
+        let f = match *step {
+            Step::Curve(c, _) => c.curve.c(),
+            Step::Pair(f, ..) => f.c(),
+            _ => continue,
+        };
+        if !functions.contains(&f) {
+            functions.push(f);
+        }
+    }
+    if !functions.is_empty() {
+        helpers = helpers + curve::C_FN + &functions.concat();
+    }
     format!("{helpers}KERNEL {name}({buffers}Params p) {{\nITEM;\n{body}}}\n")
 }

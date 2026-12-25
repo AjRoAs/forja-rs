@@ -202,11 +202,17 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn rope(&self, x: &Buf, cos: &Buf, sin: &Buf, r: &Rotary) -> Option<Buf> {
         Cpu.rope(x, cos, sin, r)
     }
-    fn silu(&self, x: &Buf, len: usize) -> Option<Buf> {
-        Cpu.silu(x, len)
+    fn compare(&self, ty: DType, how: Relation, xy: [&Buf; 2], shape: &[usize], sx: &[usize], sy: &[usize]) -> Option<Buf> {
+        Cpu.compare(ty, how, xy, shape, sx, sy)
     }
-    fn gelu_erf(&self, x: &Buf, len: usize) -> Option<Buf> {
-        Cpu.gelu_erf(x, len)
+    fn choose(&self, c: &Buf, ab: [&Buf; 2], shape: &[usize], strides: [&[usize]; 3]) -> Option<Buf> {
+        Cpu.choose(c, ab, shape, strides)
+    }
+    fn curve(&self, c: Bent, x: &Buf, g: Option<&Buf>, len: usize) -> Option<Buf> {
+        Cpu.curve(c, x, g, len)
+    }
+    fn pair(&self, f: Pair, xy: [&Buf; 2], at: [usize; 2], shape: &[usize], sx: &[usize], sy: &[usize]) -> Option<Buf> {
+        Cpu.pair(f, xy, at, shape, sx, sy)
     }
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
         Cpu.swiglu(gate, up, len)

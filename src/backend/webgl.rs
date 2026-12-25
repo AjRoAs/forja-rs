@@ -150,7 +150,7 @@ fn offset_fn(name: &str, rank: usize, sizes: usize, strides: usize) -> String {
     s + &format!("return base + i * p[{strides}];\n}}\n")
 }
 
-/// GLSL has no `erf` or `erfc`: the formulas of [`cpu::erf`] and [`cpu::erfc`].
+/// GLSL has no `erf` or `erfc`: the formulas of `cpu_curve.rs`.
 fn erf_glsl() -> String {
     let horner = |c: &[f32], v: &str| {
         c.iter().fold("0.0".to_string(), |acc, k| format!("({acc}) * {v} + {k:?}"))

@@ -17,7 +17,8 @@ pub mod cache;
 pub mod cpu;
 mod cpu_float;
 mod cpu_packed;
-pub(crate) mod cpu_smooth;
+pub mod choice;
+pub mod curve;
 #[cfg(any(feature = "native", feature = "npu"))]
 pub(crate) mod dynlib;
 pub(crate) mod elements;
@@ -61,6 +62,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use crate::failure::fail;
+pub use choice::Relation;
+pub use curve::{Bent, Curve, Pair};
 #[cfg(feature = "std")]
 pub use crate::failure::caught;
 #[cfg(feature = "std")]
@@ -869,13 +872,24 @@ pub trait Backend: Send + Sync {
     fn rope(&self, _x: &Buf, _cos: &Buf, _sin: &Buf, _r: &Rotary) -> Option<Buf> {
         None
     }
-    /// `x * sigmoid(x)`, element by element, without a buffer for the sigmoid. `None` as for
-    /// [`Backend::softmax`]: GPUs fuse the composition.
-    fn silu(&self, _x: &Buf, _len: usize) -> Option<Buf> {
+    /// Whether `how` holds between the elements of two buffers of type `F32` or `I32`, broadcast as
+    /// in [`Backend::binary`], as a `Bool`. `None` as for [`Backend::softmax`].
+    fn compare(&self, _ty: DType, _how: Relation, _xy: [&Buf; 2], _shape: &[usize], _sx: &[usize], _sy: &[usize]) -> Option<Buf> {
         None
     }
-    /// GELU with the error function, element by element. `None` as for [`Backend::silu`].
-    fn gelu_erf(&self, _x: &Buf, _len: usize) -> Option<Buf> {
+    /// The words of `a` where the `Bool` `c` holds and else those of `b`. The strides are those of
+    /// `c`, `a` and `b`, as in [`Backend::binary`]. `None` as for [`Backend::softmax`].
+    fn choose(&self, _c: &Buf, _ab: [&Buf; 2], _shape: &[usize], _strides: [&[usize]; 3]) -> Option<Buf> {
+        None
+    }
+    /// A [`Curve`] of every element of `x`. A slope comes with a gradient `g`, which it multiplies, and
+    /// the others without. `None` as for [`Backend::softmax`].
+    fn curve(&self, _c: Bent, _x: &Buf, _g: Option<&Buf>, _len: usize) -> Option<Buf> {
+        None
+    }
+    /// A [`Pair`] of the elements of two buffers, read from the positions `at` on with broadcasting as
+    /// in [`Backend::binary`]. `None` as for [`Backend::softmax`].
+    fn pair(&self, _f: Pair, _xy: [&Buf; 2], _at: [usize; 2], _shape: &[usize], _sx: &[usize], _sy: &[usize]) -> Option<Buf> {
         None
     }
     /// `gate * sigmoid(gate) * up`, element by element. `None` as for [`Backend::softmax`].

@@ -262,8 +262,8 @@ pub trait Driver: Send + Sync {
     /// Work items per group: 256 or 64.
     fn group(&self) -> usize;
     /// Operations that a kernel built now computes with other bits than [`KERNELS`].
-    fn alone(&self) -> &'static [Binary] {
-        &[]
+    fn alone(&self) -> (&'static [Binary], &'static [Curve], &'static [Pair]) {
+        (&[], &[], &[])
     }
     /// Whether the GPU shares the memory of the host.
     fn slow_memory(&self) -> bool;
@@ -690,6 +690,11 @@ impl Backend for Native {
     }
 
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
+        if (from, to) == (DType::F32, DType::F16)
+            && let Some(index) = self.kernel(&curve::native::kernels()[3])
+        {
+            return self.run(index, &[raw(a)], params([len]), to.words(len));
+        }
         let code = match (from, to) {
             (DType::F32, DType::I32) => 0,
             (DType::I32, DType::F32) => 1,
@@ -755,6 +760,51 @@ impl Backend for Native {
         let p = view_params(head, sizes, [sa, sb]);
         let kernel = if ty == DType::I32 { BINARY_INT } else { BINARY };
         self.run(kernel, &[raw(a), raw(b)], p, len)
+    }
+
+    fn compare(&self, ty: DType, how: Relation, [a, b]: [&Buf; 2], shape: &[usize], sa: &[usize], sb: &[usize]) -> Option<Buf> {
+        let index = self.kernel(&choice::native::kernels()[0])?;
+        let len: usize = shape.iter().product();
+        let words = len.div_ceil(4);
+        let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
+        let rank = sizes.len() as u32;
+        let mut p = view_params([words, how as usize + 4 * (ty == DType::I32) as usize, len], sizes, [sa, sb]);
+        p[3] = rank;
+        Some(self.run(index, &[raw(a), raw(b)], p, words))
+    }
+
+    fn choose(&self, c: &Buf, [a, b]: [&Buf; 2], shape: &[usize], strides: [&[usize]; 3]) -> Option<Buf> {
+        let index = self.kernel(&choice::native::kernels()[1])?;
+        let len = shape.iter().product();
+        let (sizes, strides) = collapse(shape, strides);
+        let rank = sizes.len() as u32;
+        let mut p = view_params([len, 0, 0], sizes, strides);
+        p[3] = rank;
+        Some(self.run(index, &[raw(c), raw(a), raw(b)], p, len))
+    }
+
+    fn curve(&self, c: Bent, x: &Buf, g: Option<&Buf>, len: usize) -> Option<Buf> {
+        let index = self.kernel(&curve::native::kernels()[g.is_some() as usize])?;
+        let mut p = params([len, c.curve as usize]);
+        p[2..5].copy_from_slice(&c.k.map(f32::to_bits));
+        let mems: Vec<u64> = std::iter::once(x).chain(g).map(raw).collect();
+        Some(self.run(index, &mems, p, len))
+    }
+
+    fn pair(&self, f: Pair, [a, b]: [&Buf; 2], at: [usize; 2], shape: &[usize], sa: &[usize], sb: &[usize]) -> Option<Buf> {
+        let index = self.kernel(&curve::native::kernels()[2])?;
+        let len = shape.iter().product();
+        let (sizes, [sa, sb]) = collapse(shape, [sa, sb]);
+        // Which operands are read in order, without finding their place by dividing.
+        let mut inner = 1;
+        let mut order = 3;
+        for (d, &n) in sizes.iter().enumerate().rev() {
+            order &= (sa[d] == inner) as u32 | ((sb[d] == inner) as u32) << 1;
+            inner *= n;
+        }
+        let mut p = view_params([len, f as usize, sizes.len()], sizes, [sa, sb]);
+        (p[3], p[4], p[5]) = (at[0] as u32, at[1] as u32, order);
+        Some(self.run(index, &[raw(a), raw(b)], p, len))
     }
 
     fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
@@ -924,7 +974,8 @@ impl Backend for Native {
     }
 
     fn fusion_limits(&self) -> Option<fusion::Limits> {
-        Some(fusion::Limits { buffers: 16, params: 47, alone: self.0.driver.alone() })
+        let (alone, curves_alone, pairs_alone) = self.0.driver.alone();
+        Some(fusion::Limits { buffers: 16, params: 47, alone, curves_alone, pairs_alone })
     }
     fn compile(&self, key: &str, program: &fusion::Program) -> Result<bool> {
         let name = format!("chain_{:016x}", hash(key));

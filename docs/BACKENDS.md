@@ -352,7 +352,7 @@ En CUDA, HIP, OpenCL y wgpu, las operaciones elemento a elemento no se ejecutan 
 |---|---|
 | aritmética, funciones, comparaciones, máscaras, `f32` ↔ `i32`, broadcasting, copias de vistas y la primera pasada de una reducción | productos, convoluciones, softmax, kernels propios, índices, leer valores, 32 operaciones o quedarse sin buffers |
 
-- **Da los mismos bits que sin fusión**, y `tests/fusion.rs` lo comprueba operación a operación y con cadenas al azar. Para eso el kernel impide que el compilador junte un producto y una suma con un solo redondeo. Excepción: `atan2` va suelto en CUDA, porque NVRTC 12 (el del PTX de forja-rs) y el 13 lo calculan distinto.
+- **Da los mismos bits que sin fusión**, y `tests/fusion.rs` lo comprueba operación a operación y con cadenas al azar. Para eso el kernel impide que el compilador junte un producto y una suma con un solo redondeo. Excepción: `atan2`, `asinh` y `acosh` van sueltos en CUDA, porque NVRTC 12 (el del PTX de forja-rs) y el 13 los calculan distinto.
 - **Un resultado que nadie lee no se calcula.** Si alguien guarda un valor intermedio, lo escribe el mismo kernel.
 - **Cuándo se compila:** compilar un kernel cuesta desde 1 ms, si está en una caché de disco, hasta más de 1 s la primera vez en HIP. La cadena va suelta hasta que el tiempo perdido, estimado a la baja, iguala lo que tardó la última compilación. Un programa muy corto no compila nada.
 - **Lo que cuesta mientras tanto:** aplazar una operación que luego va suelta son unos 0,2 µs. Hasta el primer kernel solo se aplaza una de cada cuatro ráfagas de 64 operaciones, así que un programa corto pierde poco: en redes pequeñas y 200 pasos, de nada a un 3 % en CUDA y hasta un 5 % en Vulkan, contando los primeros kernels que compila.
@@ -389,8 +389,10 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `rope` | recortes, cuatro productos, dos sumas y unión | ✅ | ✅ | ✅ |
 | `swiglu` | sigmoide y dos productos | ✅ | ✅ | ✅ |
 | `gated_delta` | por cada paso, siete operaciones: olvidar, leer con la clave, corregir y leer con la consulta | ✅ | ✅ | ✅ |
-| `silu` | sigmoide y producto, con un tensor intermedio | ✅ | por fusión | por fusión |
-| `gelu_erf` | dos escalas, `erfc` y producto | ✅ | por fusión | por fusión |
+| `curve` | hasta 25 pasadas: activaciones, trigonométricas inversas, hiperbólicas, redondeos, `log1p`, `expm1`, y cada una con su pendiente por el gradiente | ✅ | ✅ | ✅ |
+| `pair` | `hypot`, `remainder`, `div_trunc`, `logaddexp`, `prelu` y `glu` | ✅ | ✅ | ✅ |
+| `compare` | comparar, pasar a entero y empaquetar en `Bool` | ✅ | ✅ | ✅ |
+| `choose` (`where_`, `masked_fill`) | dos máscaras, su contraria y la unión de bits | ✅ | ✅ | ✅ |
 | `binary_into` | un tensor nuevo en `x + y`, `x - y`, `x * y` y `x / y` cuando el programa cede `x` y nadie más lo usa | ✅ | — | — |
 | `argsort` | ordenar en la CPU | ✅ | ✅ | ✅ |
 | `arg_extreme` (`argmax_axis`, `argmin_axis`) | máximo, comparaciones y otro máximo sobre las posiciones | ✅ | ✅ | ✅ |
@@ -400,6 +402,8 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Lo que decide la velocidad** es cuántas líneas de caché toca cada lectura. Los hilos que corren juntos se reparten el mismo tramo de 32 pesos en vez de leer un tramo cada uno.
   - **Con una sola fila en GPU integradas** se usa el recorrido contrario, un tramo por hilo: en la Radeon 880M genera de un 11 a un 14 % más rápido.
   - **Cuándo se abren los pesos a `f32`:** desde 129 filas de activaciones en CUDA (49 en `f16` y `bf16`) y desde 33 en OpenCL y en GPU integradas. Son límites de compromiso: en CUDA, `Q8_0` aún gana con 192 filas y `Q4_K` ya pierde hacia 128.
+- **`curve` y `pair`:** las fórmulas están una sola vez, en `src/backend/curve.rs`, para CUDA, HIP, OpenCL, WGSL y los kernels fusionados. La CPU tiene las suyas en `cpu_curve.rs`, sin saltos, para que se calculen 16 números a la vez. Una función nueva es una línea en la tabla, una rama en la CPU y un caso en `tests/curves.rs`. Hay que regenerar `curves.ptx`.
+- **Seno en Vulkan:** es el del driver. WGSL solo lo garantiza entre -π y π: la Radeon 880M da 0 para `sin(1e10)`.
 - **`write`** es la única operación que cambia un buffer. Solo lo hace si nadie más lo tiene: si no, devuelve `false` y `KvCache` crea otro. Así los tensores siguen siendo inmutables para quien los usa.
 - **`attention_rows` y `write_rows`** son para generar varias secuencias a la vez (`nn::KvPool`). Las cachés de todas comparten dos tensores por capa y cada una ocupa un tramo de filas, que crece a la mitad más cuando se llena. Un paso son los mismos lanzamientos con 16 secuencias que con una. La ventana deslizante va dentro; el tope de puntuaciones y WebGL usan la composición.
 - **`attention`** tiene dos caminos en GPU. Con pocas consultas (menos de 8 por cabeza en CUDA, HIP y OpenCL; menos de 32 en WGSL), un grupo de trabajo por consulta. Con más, dos productos de matrices que leen la caché donde está y un softmax entre ellos.
@@ -626,6 +630,7 @@ w.save("modelo.gguf")?;
 | `tests/data/blocks.safetensors` | `python scripts/gen_block_fixtures.py MICROXCALING GPTQ AWQ`; los paquetes y modelos están al principio del script |
 | `assets/cuda/half.ptx` | `cargo test --lib build_half_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/blocks.ptx` | `cargo test --lib build_blocks_ptx -- --ignored`, con NVRTC 12 |
+| `assets/cuda/curves.ptx`, `choices.ptx` | `cargo test --lib build_parted_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/peaks.ptx` | `cargo test --lib build_peaks_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/fft.ptx` | `cargo test --lib build_fft_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/random.ptx` | `cargo test --lib build_random_ptx -- --ignored`, con NVRTC 12 |

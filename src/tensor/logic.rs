@@ -7,6 +7,10 @@ use super::*;
 /// and an `i64` that does not fit in an `i32` is an `I64`.
 pub trait Operand {
     fn operand(self, lhs: &Tensor) -> Tensor;
+    /// The number, if it is one that the program knows and not a tensor.
+    fn constant(&self) -> Option<f64> {
+        None
+    }
 }
 
 impl Operand for &Tensor {
@@ -18,8 +22,14 @@ impl<T: Operand + Copy> Operand for &T {
     fn operand(self, lhs: &Tensor) -> Tensor {
         (*self).operand(lhs)
     }
+    fn constant(&self) -> Option<f64> {
+        (**self).constant()
+    }
 }
 impl Operand for f32 {
+    fn constant(&self) -> Option<f64> {
+        Some(f64::from(*self))
+    }
     fn operand(self, lhs: &Tensor) -> Tensor {
         if let Some(c) = lhs.integer_scalar(self) {
             return c;
@@ -33,6 +43,9 @@ impl Operand for f32 {
     }
 }
 impl Operand for i32 {
+    fn constant(&self) -> Option<f64> {
+        Some(f64::from(*self))
+    }
     fn operand(self, lhs: &Tensor) -> Tensor {
         if lhs.is_integer() {
             Tensor::from_i32(vec![self], &[], lhs.device())
@@ -42,6 +55,9 @@ impl Operand for i32 {
     }
 }
 impl Operand for f64 {
+    fn constant(&self) -> Option<f64> {
+        Some(*self)
+    }
     fn operand(self, lhs: &Tensor) -> Tensor {
         if lhs.is_integer() && self.fract() == 0.0 && self.abs() < 2f64.powi(63) {
             (self as i64).operand(lhs)
@@ -53,6 +69,9 @@ impl Operand for f64 {
     }
 }
 impl Operand for i64 {
+    fn constant(&self) -> Option<f64> {
+        Some(*self as f64)
+    }
     fn operand(self, lhs: &Tensor) -> Tensor {
         if !lhs.is_integer() {
             return (self as f64).operand(lhs);

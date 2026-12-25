@@ -531,9 +531,10 @@ impl Gpu {
 }
 
 impl Driver for Gpu {
-    /// The PTX of forja comes from NVRTC 12, whose `atan2f` is not the one of NVRTC 13.
-    fn alone(&self) -> &'static [Binary] {
-        if self.api == "CUDA" { &[Binary::Atan2] } else { &[] }
+    /// The PTX of forja comes from NVRTC 12, whose `atan2f`, `asinhf` and `acoshf` are not those of
+    /// NVRTC 13.
+    fn alone(&self) -> (&'static [Binary], &'static [Curve], &'static [Pair]) {
+        if self.api == "CUDA" { (&[Binary::Atan2], &[Curve::Asinh, Curve::Acosh], &[]) } else { (&[], &[], &[]) }
     }
     fn name(&self) -> String {
         format!("{} ({})", self.name, self.api)
@@ -983,28 +984,42 @@ mod tests {
         .unwrap();
     }
 
+    /// The files with a module for each kernel, and what is in them: names and sources.
+    fn parted() -> [(&'static str, &'static [&'static str], &'static [String]); 2] {
+        [
+            ("curves", &curve::native::NAMES, curve::native::sources()),
+            ("choices", &choice::native::NAMES, choice::native::sources()),
+        ]
+    }
+
+    fn parted_mark(sources: &[String]) -> String {
+        let all: String = sources.iter().map(|c| custom_source(c)).collect();
+        format!("// made from {:016x}\n", hash(&all))
+    }
+
+    /// The same for the kernels of backend/curve.rs and backend/choice.rs.
     #[test]
-    #[ignore = "writes assets/cuda/smooth.ptx; needs NVRTC"]
-    fn build_smooth_ptx() {
-        let source = custom_source(crate::backend::cpu_smooth::SOURCE);
-        let ptx = nvrtc()
-            .unwrap()
-            .compile_source(&source, &["--gpu-architecture=compute_50"])
-            .unwrap();
-        let text = String::from_utf8(ptx).unwrap();
-        let text = text.trim_end_matches('\0');
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/smooth.ptx");
-        std::fs::write(path, format!("// smooth.c {:016x}\n{text}", hash(&source))).unwrap();
+    #[ignore = "writes assets/cuda/curves.ptx and choices.ptx; needs NVRTC"]
+    fn build_parted_ptx() {
+        let rtc = nvrtc().unwrap();
+        for (file, names, sources) in parted() {
+            let mut text = parted_mark(sources);
+            for (name, c) in names.iter().zip(sources) {
+                let ptx = rtc.compile_source(&custom_source(c), &["--gpu-architecture=compute_50"]).unwrap();
+                let ptx = String::from_utf8(ptx).unwrap();
+                text += &format!("// kernel {name}\n{}\n", ptx.trim_end_matches('\0').trim_end());
+            }
+            let path = format!("{}/assets/cuda/{file}.ptx", env!("CARGO_MANIFEST_DIR"));
+            std::fs::write(path, text).unwrap();
+        }
     }
 
     #[test]
-    fn smooth_ptx_matches_source() {
-        let source = custom_source(crate::backend::cpu_smooth::SOURCE);
-        let want = format!("// smooth.c {:016x}\n", hash(&source));
-        assert!(
-            include_str!("../../../assets/cuda/smooth.ptx").starts_with(&want),
-            "run build_smooth_ptx"
-        );
+    fn parted_ptx_matches_its_source() {
+        let files = [include_str!("../../../assets/cuda/curves.ptx"), include_str!("../../../assets/cuda/choices.ptx")];
+        for (ptx, (file, _, sources)) in files.iter().zip(parted()) {
+            assert!(ptx.starts_with(&parted_mark(sources)), "{file}: run the test build_parted_ptx");
+        }
     }
 
     /// The same for convolutions, pooling and resizing, after a change in conv.c.

@@ -161,6 +161,10 @@ name = "capture"
 required-features = ["std"]
 
 [[test]]
+name = "curves"
+required-features = ["std"]
+
+[[test]]
 name = "device"
 required-features = ["std"]
 

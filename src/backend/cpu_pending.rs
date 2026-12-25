@@ -87,13 +87,13 @@ impl<'a> From<&'a Vec<f32>> for Source<'a> {
     }
 }
 
-/// `f` of every element of a view, each part while it is in the cache.
-pub(super) fn map(a: &Buf, v: &View, f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
+/// The elements of a view after `f`, which gets each part while it is in the cache.
+pub(super) fn map(a: &Buf, v: &View, f: impl Fn(&mut [f32]) + Sync) -> Vec<f32> {
     let mut out = scratch(v.len());
     let a = &data(a)[v.offset..];
     for_rows(&mut out, *v.sizes.last().expect("a view has axes"), |s, c| {
         gather_rows(a, &v.sizes, &v.strides, s, c);
-        c.iter_mut().for_each(|x| *x = f(*x));
+        f(c);
     });
     out
 }
@@ -183,6 +183,20 @@ mod tests {
         assert_eq!(data(&Cpu.unary(Unary::AddScalar(0.5), &y, SMALL)), want);
         assert!(!is_pending(&y));
         assert_eq!(Arc::strong_count(&x), 1, "the copy no longer needs its source");
+    }
+
+    /// A function in one pass also reads through a view, and gives the bits it gives of a copy.
+    #[test]
+    fn curves_read_through_a_view() {
+        let x = buf((0..3 * SMALL).map(|i| i as f32 * 1e-3 - 40.0).collect());
+        let view = View { offset: 2, sizes: vec![SMALL / 2, 2], strides: vec![5, 3] };
+        let mut copy = vec![0.0; SMALL];
+        gather_into(&data(&x)[2..], &view.sizes, &view.strides, &mut copy);
+        let c = Bent { curve: crate::backend::Curve::Softplus, k: [1.0; 3] };
+        let y = Cpu.gather(&x, &view);
+        let got = Cpu.curve(c, &y, None, SMALL).unwrap();
+        assert!(is_pending(&y), "the first use needs no copy");
+        assert_eq!(data(&got), data(&Cpu.curve(c, &buf(copy), None, SMALL).unwrap()));
     }
 
     #[test]

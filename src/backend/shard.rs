@@ -438,6 +438,61 @@ impl Shard {
         let out = self.each(&[bufs], |i, m, b| f(m, b[0], own(i)))?;
         Some(put(out, layout, len))
     }
+
+    /// `f` of two operands read through strides, which may repeat them.
+    fn zipped(
+        &self,
+        name: &'static str,
+        [a, b]: [&Buf; 2],
+        shape: &[usize],
+        [sa, sb]: [&[usize]; 2],
+        f: impl Fn(&dyn Backend, &[&Buf], &[usize], &[usize], &[usize]) -> Option<Buf>,
+    ) -> Option<Buf> {
+        let len = shape.iter().product();
+        let run = |a, b, shapes: &dyn Fn(usize) -> [Vec<usize>; 3], layout| {
+            let out = self.each(&[a, b], |i, m, own| {
+                let [shape, sa, sb] = shapes(i);
+                f(m, own, &shape, &sa, &sb)
+            });
+            Some(put(out?, layout, len))
+        };
+        // The first operand that is split decides, and the other one follows.
+        for (x, sx, y, sy, swapped) in [(a, sa, b, sb, false), (b, sb, a, sa, true)] {
+            let Layout::Split(cut) = &parts(x).layout else {
+                continue;
+            };
+            let Some((d, axis)) = cut.axis(shape, sx) else {
+                continue;
+            };
+            // An operand that repeats along the axis is needed whole.
+            let other = (sy[d] > 0).then(|| axis.scaled(sy[d]));
+            let layout = other.clone().map_or(Layout::Whole, Layout::Split);
+            let bufs = [parts(x).bufs.clone(), self.arranged(name, y, &layout)];
+            let local = |i: usize| {
+                let mut shape = shape.to_vec();
+                shape[d] = axis.part(i, shape[d]);
+                let sx = sx.iter().map(|&s| cut.step(i, s)).collect();
+                let sy = sy
+                    .iter()
+                    .map(|&s| other.as_ref().map_or(s, |c| c.step(i, s)))
+                    .collect();
+                if swapped {
+                    [shape, sy, sx]
+                } else {
+                    [shape, sx, sy]
+                }
+            };
+            let [x, y] = bufs;
+            let (a, b) = if swapped { (y, x) } else { (x, y) };
+            return run(a, b, &local, split(shape, d, &axis));
+        }
+        run(
+            self.whole(name, a),
+            self.whole(name, b),
+            &|_: usize| [shape.to_vec(), sa.to_vec(), sb.to_vec()],
+            Layout::Whole,
+        )
+    }
 }
 
 impl Backend for Shard {
@@ -551,13 +606,6 @@ impl Backend for Shard {
         let out = self.by_element("unary", a, len, linear, |m, a, len| Some(m.unary(op, a, len)));
         out.expect("every backend has it")
     }
-    fn silu(&self, x: &Buf, len: usize) -> Option<Buf> {
-        self.by_element("silu", x, len, false, |m, x, len| m.silu(x, len))
-    }
-    fn gelu_erf(&self, x: &Buf, len: usize) -> Option<Buf> {
-        self.by_element("gelu_erf", x, len, false, |m, x, len| m.gelu_erf(x, len))
-    }
-
     fn binary(
         &self,
         ty: DType,
@@ -581,58 +629,43 @@ impl Backend for Shard {
                 Binary::Div => layouts == (&Layout::Sum, &Layout::Whole),
                 _ => false,
             };
-        let run = |a, b, shapes: &dyn Fn(usize) -> [Vec<usize>; 3], layout| {
-            let out = self.each(&[a, b], |i, m, own| {
-                let [shape, sa, sb] = shapes(i);
-                Some(m.binary(ty, op, own[0], own[1], &shape, &sa, &sb))
-            });
-            put(out.expect("every backend has it"), layout, len)
-        };
-        let same = |_: usize| [shape.to_vec(), sa.to_vec(), sb.to_vec()];
         if stays {
-            return run(
-                parts(a).bufs.clone(),
-                parts(b).bufs.clone(),
-                &same,
-                Layout::Sum,
-            );
+            let own = [a, b].map(|x| parts(x).bufs.clone());
+            let out = self.each(&own, |_, m, x| Some(m.binary(ty, op, x[0], x[1], shape, sa, sb)));
+            return put(out.expect("every backend has it"), Layout::Sum, len);
         }
-        // The first operand that is split decides, and the other one follows.
-        for (x, sx, y, sy, swapped) in [(a, sa, b, sb, false), (b, sb, a, sa, true)] {
-            let Layout::Split(cut) = &parts(x).layout else {
-                continue;
-            };
-            let Some((d, axis)) = cut.axis(shape, sx) else {
-                continue;
-            };
-            // An operand that repeats along the axis is needed whole.
-            let other = (sy[d] > 0).then(|| axis.scaled(sy[d]));
-            let layout = other.clone().map_or(Layout::Whole, Layout::Split);
-            let bufs = [parts(x).bufs.clone(), self.arranged("binary", y, &layout)];
-            let local = |i: usize| {
-                let mut shape = shape.to_vec();
-                shape[d] = axis.part(i, shape[d]);
-                let sx = sx.iter().map(|&s| cut.step(i, s)).collect();
-                let sy = sy
-                    .iter()
-                    .map(|&s| other.as_ref().map_or(s, |c| c.step(i, s)))
-                    .collect();
-                if swapped {
-                    [shape, sy, sx]
-                } else {
-                    [shape, sx, sy]
-                }
-            };
-            let [x, y] = bufs;
-            let (a, b) = if swapped { (y, x) } else { (x, y) };
-            return run(a, b, &local, split(shape, d, &axis));
+        let f = |m: &dyn Backend, x: &[&Buf], shape: &[usize], sa: &[usize], sb: &[usize]| {
+            Some(m.binary(ty, op, x[0], x[1], shape, sa, sb))
+        };
+        self.zipped("binary", [a, b], shape, [sa, sb], f).expect("every backend has it")
+    }
+
+    fn curve(&self, c: Bent, x: &Buf, g: Option<&Buf>, len: usize) -> Option<Buf> {
+        let Some(g) = g else {
+            return self.by_element("curve", x, len, false, |m, x, len| m.curve(c, x, None, len));
+        };
+        let layout = match &parts(x).layout {
+            Layout::Sum => Layout::Whole,
+            own => own.clone(),
+        };
+        let own = |i: usize| match &layout {
+            Layout::Split(c) => c.part(i, len),
+            _ => len,
+        };
+        let inputs = [x, g].map(|b| self.arranged("curve", b, &layout));
+        let out = self.each(&inputs, |i, m, b| m.curve(c, b[0], Some(b[1]), own(i)))?;
+        Some(put(out, layout, len))
+    }
+
+    fn pair(&self, f: Pair, xy: [&Buf; 2], at: [usize; 2], shape: &[usize], sx: &[usize], sy: &[usize]) -> Option<Buf> {
+        // A part of a buffer that is itself split has no rule: the caller cuts it first.
+        if at != [0, 0] {
+            return None;
         }
-        run(
-            self.whole("binary", a),
-            self.whole("binary", b),
-            &same,
-            Layout::Whole,
-        )
+        let f = |m: &dyn Backend, x: &[&Buf], shape: &[usize], sx: &[usize], sy: &[usize]| {
+            m.pair(f, [x[0], x[1]], [0, 0], shape, sx, sy)
+        };
+        self.zipped("pair", xy, shape, [sx, sy], f)
     }
 
     fn reduce(&self, ty: DType, op: Reduce, a: &Buf, outer: usize, n: usize, inner: usize) -> Buf {
@@ -1353,7 +1386,7 @@ mod tests {
     #[test]
     fn every_method_reaches_the_members() {
         // What is of a single device, and half precision, which a sharded one computes in `F32`.
-        const OWN: [&str; 20] = [
+        const OWN: [&str; 22] = [
             // `Device::receive` splits what arrives before asking.
             "shared_memory",
             "receive",
@@ -1375,6 +1408,9 @@ mod tests {
             "fuser",
             "tape",
             "graph_engine",
+            // Four conditions share a word, which a cut may fall into: conversions take care of it.
+            "compare",
+            "choose",
         ];
         let methods = |source: &'static str, start: &str| -> Vec<&'static str> {
             let body = source.split_once(start).expect("the block").1;

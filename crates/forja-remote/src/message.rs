@@ -206,6 +206,7 @@ mod tests {
     /// [`VERSION`] and the number here.
     #[test]
     fn the_format_has_not_changed() {
+        use forja::backend::{Curve, Pair, Relation};
         let sources = [
             include_str!("message.rs"),
             include_str!("call.rs"),
@@ -228,9 +229,13 @@ mod tests {
                 }
             }
         }
+        // These travel as their position in the list.
+        for b in format!("{:?}{:?}{:?}", Curve::ALL, Pair::ALL, Relation::ALL).bytes() {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
         assert_eq!(
             (VERSION, format!("{hash:016x}").as_str()),
-            (2, "74924922126e7559")
+            (2, "d33a822a75dfe292")
         );
     }
 

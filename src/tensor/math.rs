@@ -1,6 +1,7 @@
 //! Elementwise functions, selection by masks and reductions beyond sums and maxima.
 
 use super::*;
+use crate::backend::{Curve, Pair};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
 impl Tensor {
@@ -18,22 +19,26 @@ impl Tensor {
     }
 
     pub fn sin(&self) -> Tensor {
-        self.unary(Unary::Sin, |x, _, g| g * &x.cos())
+        self.unary(Unary::Sin, |x, _, g| {
+            x.times_slope(Curve::SinSlope, [0.0; 3], g).unwrap_or_else(|| g * &x.cos())
+        })
     }
     pub fn cos(&self) -> Tensor {
-        self.unary(Unary::Cos, |x, _, g| (g * &x.sin()).neg())
+        self.unary(Unary::Cos, |x, _, g| {
+            x.times_slope(Curve::CosSlope, [0.0; 3], g).unwrap_or_else(|| (g * &x.sin()).neg())
+        })
     }
     /// The error function.
     pub fn erf(&self) -> Tensor {
-        self.unary(Unary::Erf, |x, _, g| {
-            g * &x.square().neg().exp().mul_f64(FRAC_2_SQRT_PI)
-        })
+        self.unary(Unary::Erf, |x, _, g| x.erf_slope(g))
     }
     /// `1 - erf(x)`, precise where it is small.
     pub fn erfc(&self) -> Tensor {
-        self.unary(Unary::Erfc, |x, _, g| {
-            (g * &x.square().neg().exp().mul_f64(FRAC_2_SQRT_PI)).neg()
-        })
+        self.unary(Unary::Erfc, |x, _, g| x.erf_slope(g).neg())
+    }
+    fn erf_slope(&self, g: &Tensor) -> Tensor {
+        self.times_slope(Curve::ErfSlope, [0.0; 3], g)
+            .unwrap_or_else(|| g * &self.square().neg().exp().mul_f64(FRAC_2_SQRT_PI))
     }
     /// Rounds down. The gradient is 0, as in PyTorch. Integers stay as they are.
     pub fn floor(&self) -> Tensor {
@@ -43,7 +48,7 @@ impl Tensor {
         self.unary(Unary::Floor, |_, _, g| g * 0.0)
     }
     pub fn ceil(&self) -> Tensor {
-        self.neg().floor().neg()
+        self.curved(Curve::Ceil, None, &[], |x| x.neg().floor().neg())
     }
     /// Rounds to the nearest integer, halves to even, as `torch.round`.
     pub fn round(&self) -> Tensor {
@@ -53,31 +58,34 @@ impl Tensor {
         if self.float_lane() == DType::F64 {
             return self.native(f64::round_ties_even, |_, _, g| g * 0.0);
         }
-        let x = self.detach();
-        let r = (&x + 0.5).floor();
-        // A tie rounded up to an odd number goes back down.
-        let tie = (&r - &x).eq(&Tensor::full(0.5, &[], self.device()));
-        let odd = (&r - &(&(&r * 0.5).floor() * 2.0)).ne(&Tensor::zeros(&[], self.device()));
-        let fix = tie.to_dtype(DType::I32) * odd.to_dtype(DType::I32);
-        let y = &r - &fix.to_dtype(r.dtype());
-        Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], |_, _, g| {
-            vec![Some(g * 0.0)]
+        self.curved(Curve::Round, None, &[], |input| {
+            let x = input.detach();
+            let r = (&x + 0.5).floor();
+            // A tie rounded up to an odd number goes back down.
+            let tie = (&r - &x).eq(&Tensor::full(0.5, &[], x.device()));
+            let odd = (&r - &(&(&r * 0.5).floor() * 2.0)).ne(&Tensor::zeros(&[], x.device()));
+            let fix = tie.to_dtype(DType::I32) * odd.to_dtype(DType::I32);
+            let y = &r - &fix.to_dtype(r.dtype());
+            Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[input], |_, _, g| {
+                vec![Some(g * 0.0)]
+            })
         })
     }
     /// Rounds toward zero.
     pub fn trunc(&self) -> Tensor {
-        let down = self.floor();
-        let negative = self.lt(&Tensor::zeros(&[], self.device()));
-        Tensor::where_(&negative, &self.ceil(), &down)
+        self.curved(Curve::Trunc, None, &[], |x| {
+            let negative = x.lt(&Tensor::zeros(&[], x.device()));
+            Tensor::where_(&negative, &x.ceil(), &x.floor())
+        })
     }
     /// -1, 0 or 1. Not differentiable.
     pub fn sign(&self) -> Tensor {
-        let x = self.detach();
-        let zero = Tensor::zeros(&[], self.device()).to_dtype(self.result());
-        let pos = x.gt(&zero).to_dtype(DType::I32);
-        let neg = x.lt(&zero).to_dtype(DType::I32);
-        let s = &pos - &neg;
-        s.to_dtype(self.result())
+        self.detach().curved(Curve::Sign, None, &[], |x| {
+            let zero = Tensor::zeros(&[], x.device()).to_dtype(x.result());
+            let pos = x.gt(&zero).to_dtype(DType::I32);
+            let neg = x.lt(&zero).to_dtype(DType::I32);
+            (&pos - &neg).to_dtype(x.result())
+        })
     }
     pub fn recip(&self) -> Tensor {
         &Tensor::full(1.0, &[], self.device()).to_dtype(self.result()) / self
@@ -87,26 +95,14 @@ impl Tensor {
 
     /// `x * sigmoid(x)`, also called swish.
     pub fn silu(&self) -> Tensor {
-        if !self.is_empty()
-            && sequence::plain(&[self])
-            && let Some(buf) = self.device().0.silu(&self.0.buf, self.len())
-        {
-            profile::work(0, 8 * self.len());
-            return Tensor::leaf(self.device(), buf, self.0.shape.clone(), false);
-        }
-        self * &self.sigmoid()
+        self.curved(Curve::Silu, Some(Curve::SiluSlope), &[], |x| x * &x.sigmoid())
     }
     /// GELU with the error function, PyTorch's default (`approximate="none"`).
     /// Written with `erfc`, so that it keeps its digits for negative `x`, where `1 + erf` cancels.
     pub fn gelu_erf(&self) -> Tensor {
-        if !self.is_empty()
-            && sequence::plain(&[self])
-            && let Some(buf) = self.device().0.gelu_erf(&self.0.buf, self.len())
-        {
-            profile::work(0, 8 * self.len());
-            return Tensor::leaf(self.device(), buf, self.0.shape.clone(), false);
-        }
-        &(self * 0.5) * &self.mul_f64(-FRAC_1_SQRT_2).erfc()
+        self.curved(Curve::Gelu, Some(Curve::GeluSlope), &[], |x| {
+            &(x * 0.5) * &x.mul_f64(-FRAC_1_SQRT_2).erfc()
+        })
     }
     /// `ln(1 + e^x)`, without overflowing for large `x`: [`Tensor::softplus_with`] with a
     /// threshold past which the two are the same number.
@@ -114,30 +110,31 @@ impl Tensor {
         self.softplus_with(1.0, 709.0)
     }
     pub fn leaky_relu(&self, slope: f32) -> Tensor {
-        &self.relu() - &(&self.neg().relu() * slope)
+        self.curved(Curve::LeakyRelu, Some(Curve::LeakyReluSlope), &[slope], |x| {
+            &x.relu() - &(&x.neg().relu() * slope)
+        })
     }
     /// `x` for positive `x`, else `alpha * (e^x - 1)`.
     pub fn elu(&self, alpha: f32) -> Tensor {
-        let neg = self.neg().relu().neg();
-        &self.relu() + &(&(neg.exp() - 1.0) * alpha)
+        self.curved(Curve::Elu, Some(Curve::EluSlope), &[alpha, 1.0, 1.0], |x| {
+            let neg = x.neg().relu().neg();
+            &x.relu() + &(&(neg.exp() - 1.0) * alpha)
+        })
     }
     /// `clamp(alpha * x + beta, 0, 1)`; PyTorch's `hardsigmoid` has `alpha = 1/6`, `beta = 0.5`.
     pub fn hard_sigmoid(&self, alpha: f32, beta: f32) -> Tensor {
-        (&(self * alpha) + beta).clamp(0.0, 1.0)
+        self.curved(Curve::HardSigmoid, Some(Curve::HardSigmoidSlope), &[alpha, beta], |x| {
+            (&(x * alpha) + beta).clamp(0.0, 1.0)
+        })
     }
     pub fn hard_swish(&self) -> Tensor {
-        self * &(self.mul_f64(1.0 / 6.0) + 0.5).clamp(0.0, 1.0)
+        self.curved(Curve::HardSwish, Some(Curve::HardSwishSlope), &[], |x| {
+            x * &(x.mul_f64(1.0 / 6.0) + 0.5).clamp(0.0, 1.0)
+        })
     }
     pub fn mish(&self) -> Tensor {
-        self.smooth(true).unwrap_or_else(|| self * &self.softplus().tanh())
+        self.curved(Curve::Mish, Some(Curve::MishSlope), &[], |x| x * &x.softplus().tanh())
     }
-    /// Gated linear unit: the first half of `axis` times the sigmoid of the second.
-    pub fn glu(&self, axis: isize) -> Tensor {
-        let d = self.axis(axis);
-        let half = self.shape()[d] / 2;
-        &self.narrow(d as isize, 0, half) * &self.narrow(d as isize, half, half).sigmoid()
-    }
-
     // ---- two inputs ----
 
     /// Elementwise maximum, NaN if either side is. Ties share the gradient evenly, as in PyTorch.
@@ -185,8 +182,12 @@ impl Tensor {
         if let Some(y) = Tensor::direct_where(cond, &a, &b) {
             return y.to_dtype(dtype);
         }
+        let cond = cond.detach().to_dtype(DType::Bool);
+        if let Some(y) = Tensor::choose(&cond, &a, &b) {
+            return y.to_dtype(dtype);
+        }
         // In the type of the values, so that each of the two uses does not convert it again.
-        let yes = cond.detach().to_dtype(DType::Bool).to_dtype(lane);
+        let yes = cond.to_dtype(lane);
         let no = yes.eq(&Tensor::zeros(&[], cond.device()));
         let (a, b) = (a.keep(&yes), b.keep(&no));
         if !dtype.is_float() {
@@ -236,7 +237,18 @@ impl Tensor {
     }
     /// Limits every value to `[lo, hi]`. As in PyTorch, values on a bound get no gradient.
     pub fn clamp(&self, lo: impl Operand, hi: impl Operand) -> Tensor {
-        let (lo, hi) = (self.number(lo), self.number(hi));
+        if let (Some(lo), Some(hi)) = (lo.constant(), hi.constant())
+            && self.dtype().is_float()
+            && !lo.is_nan()
+            && !hi.is_nan()
+        {
+            return self.curved(Curve::Clamp, Some(Curve::ClampSlope), &[lo as f32, hi as f32], |x| {
+                x.clamp_to(x.number(lo), x.number(hi))
+            });
+        }
+        self.clamp_to(self.number(lo), self.number(hi))
+    }
+    fn clamp_to(&self, lo: Tensor, hi: Tensor) -> Tensor {
         let y = no_grad(|| self.maximum(&lo).minimum(&hi));
         Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], move |x, _, g| {
             let inside = &x[0].mask(Binary::Lt, &hi).to_dtype(DType::I32)
@@ -330,6 +342,9 @@ impl Tensor {
         }
         let y = no_grad(|| {
             self.as_float(|x| {
+                if let Some(y) = x.one_pass(Curve::Log1p, None, &[]) {
+                    return y;
+                }
                 // Near 0, as `2 atanh(s)`. WGSL bounds the error of `log` near 1 by an absolute
                 // 2^-21, so no formula with `ln(1 + x)` is precise there.
                 let s = x / &(x + 2.0);
@@ -350,7 +365,12 @@ impl Tensor {
         if self.float_lane() == DType::F64 {
             return self.native(f64::exp_m1, |_, y, g| g * &(y + 1.0));
         }
-        let y = no_grad(|| self.as_float(|x| &(x * 0.5).tanh() * &(x.exp() + 1.0)));
+        let y = no_grad(|| {
+            self.as_float(|x| {
+                x.one_pass(Curve::Expm1, None, &[])
+                    .unwrap_or_else(|| &(x * 0.5).tanh() * &(x.exp() + 1.0))
+            })
+        });
         Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], |_, y, g| {
             vec![Some(g * &(y + 1.0))]
         })
@@ -413,6 +433,13 @@ impl Tensor {
         }
         self.as_float(|a| {
             let b = rhs;
+            if let Some(y) = a.paired(Pair::LogAddExp, b) {
+                return Tensor::op(y.0.buf.clone(), y.0.shape.clone(), &[a, b], |x, _, g| {
+                    let part = (&x[0] - &x[1]).sigmoid();
+                    let (ga, gb) = (g * &part, g * &(part.neg() + 1.0));
+                    vec![Some(ga.sum_to(x[0].shape())), Some(gb.sum_to(x[1].shape()))]
+                });
+            }
             // The larger one is factored out; infinities and NaN shift by 0 instead.
             let m = a.detach().maximum(&b.detach());
             let finite = m.abs().lt(&Tensor::full(f32::INFINITY, &[], a.device()));

@@ -33,6 +33,9 @@ impl Language for Wgsl {
     fn param(&self, k: usize) -> String {
         format!("p[{}]", k + 2)
     }
+    fn number(&self, v: f32) -> String {
+        format!("{v:?}")
+    }
     fn read(&self, input: usize, at: &str, ty: DType) -> String {
         self.bits(ty, &format!("a{input}[{at}]"))
     }
@@ -78,6 +81,22 @@ pub(super) fn source(p: &Program) -> String {
     // One function per operation, and the helpers they call.
     let (mut functions, mut helpers) = (Vec::new(), Vec::new());
     for step in &p.steps {
+        let curve = match *step {
+            crate::backend::fusion::Step::Curve(c, _) => Some(c.curve.wgsl()),
+            crate::backend::fusion::Step::Pair(f, ..) => Some(f.wgsl()),
+            _ => None,
+        };
+        if let Some(f) = curve {
+            if !functions.contains(&f) {
+                functions.push(f);
+            }
+            for h in curve_helpers() {
+                if !helpers.contains(&h) {
+                    helpers.push(h);
+                }
+            }
+            continue;
+        }
         let (function, helper) = match *step {
             crate::backend::fusion::Step::Unary(op, _) => {
                 let (name, formula) = unary_formula(op);

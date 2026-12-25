@@ -12,6 +12,8 @@ pub struct Limits {
     pub params: usize,
     /// Operations that go alone, because a generated kernel would give other bits.
     pub alone: &'static [Binary],
+    pub curves_alone: &'static [Curve],
+    pub pairs_alone: &'static [Pair],
 }
 
 /// One value of a kernel, for the element at hand. Operands are positions of earlier steps.
@@ -24,6 +26,9 @@ pub enum Step {
     },
     Unary(Unary, usize),
     Binary(DType, Binary, usize, usize),
+    /// A slope is not yet multiplied by its gradient.
+    Curve(Bent, usize),
+    Pair(Pair, usize, usize),
     /// To `F32` from `I32`, or the other way round.
     Cast(DType, usize),
 }
@@ -62,7 +67,7 @@ pub(crate) fn label(key: &str) -> String {
         None => key.into(),
         Some(steps) => {
             // A step is a letter with its number. After them come the views and the outputs.
-            let operation = |s: &&str| s.starts_with(['u', 'b', 'c']);
+            let operation = |s: &&str| s.starts_with(['u', 'b', 'c', 'v', 'w']);
             let fold = steps.rsplit('o').next().is_some_and(|last| last.contains('f'));
             let count = steps.split('_').filter(operation).count() + fold as usize;
             format!("chain of {count} ({:04x})", hash(key) & 0xffff)
@@ -89,10 +94,16 @@ pub(crate) trait Language {
     fn each(&self, from: &str, condition: &str) -> String;
     /// The word at `k` of [`Program::params`].
     fn param(&self, k: usize) -> String;
+    /// A number of type `F32`.
+    fn number(&self, v: f32) -> String;
     fn read(&self, input: usize, at: &str, ty: DType) -> String;
     fn store(&self, output: usize, ty: DType, value: &str) -> String;
     fn unary(&self, op: Unary, x: &str, c: &str) -> String;
     fn binary(&self, ty: DType, op: Binary, x: &str, y: &str) -> String;
+    /// A call of [`Curve::function`] or [`Pair::function`], which take the same in both languages.
+    fn call(&self, function: &str, args: &[String]) -> String {
+        format!("{function}({})", args.join(", "))
+    }
     fn cast(&self, to: DType, x: &str) -> String;
     /// The same bits as the other type of 32.
     fn bits(&self, to: DType, x: &str) -> String;
@@ -116,6 +127,8 @@ impl Program {
                 Step::Read { input, grid: Some(g) } => write!(k, "r{input}g{g}_"),
                 Step::Unary(op, x) => write!(k, "u{}_{x}_", op.code().0),
                 Step::Binary(ty, op, x, y) => write!(k, "b{}{}_{x}_{y}_", int(ty), op as u8),
+                Step::Curve(c, x) => write!(k, "v{}_{x}_", c.curve as u8),
+                Step::Pair(f, x, y) => write!(k, "w{}_{x}_{y}_", f as u8),
                 Step::Cast(to, x) => write!(k, "c{}_{x}_", int(to)),
             };
         }
@@ -168,8 +181,10 @@ impl Program {
             .map(|v| u32::try_from(v).expect("tensor too large for 32-bit indices"))
             .collect();
         for s in &self.steps {
-            if let Step::Unary(op, _) = s {
-                out.extend(op.code().1.map(f32::to_bits));
+            match s {
+                Step::Unary(op, _) => out.extend(op.code().1.map(f32::to_bits)),
+                Step::Curve(c, _) => out.extend(c.k[..c.curve.constants()].iter().map(|k| k.to_bits())),
+                _ => {}
             }
         }
         out
@@ -235,6 +250,14 @@ impl Program {
                 Step::Binary(_, op, x, y) => {
                     l.binary(ty, op, &self.operand(l, x, ty), &self.operand(l, y, ty))
                 }
+                Step::Curve(c, x) => {
+                    let mut args = vec![self.operand(l, x, ty)];
+                    args.extend((0..3).map(|k| {
+                        if k < c.curve.constants() { l.bits(DType::F32, &param()) } else { l.number(0.0) }
+                    }));
+                    l.call(&c.curve.function(), &args)
+                }
+                Step::Pair(f, x, y) => l.call(&f.function(), &[self.operand(l, x, ty), self.operand(l, y, ty)]),
                 Step::Cast(to, x) => l.cast(to, &self.operand(l, x, other(to))),
             };
             s += &l.value(&format!("v{k}"), ty, &value);
@@ -262,20 +285,21 @@ impl Program {
                 .steps
                 .iter()
                 .find_map(|s| match *s {
-                    Step::Unary(_, x) if x == k => Some(DType::F32),
+                    Step::Unary(_, x) | Step::Curve(_, x) if x == k => Some(DType::F32),
+                    Step::Pair(_, x, y) if x == k || y == k => Some(DType::F32),
                     Step::Binary(ty, _, x, y) if x == k || y == k => Some(ty),
                     Step::Cast(to, x) if x == k => Some(other(to)),
                     _ => None,
                 })
                 .unwrap_or(DType::I32),
-            Step::Unary(..) => DType::F32,
+            Step::Unary(..) | Step::Curve(..) | Step::Pair(..) => DType::F32,
             Step::Binary(ty, ..) | Step::Cast(ty, _) => ty,
         }
     }
 
     /// Whether a compiler could join step `k` with its users: it is arithmetic on floats.
     fn rounds(&self, k: usize) -> bool {
-        matches!(self.steps[k], Step::Unary(..) | Step::Binary(DType::F32, ..))
+        matches!(self.steps[k], Step::Unary(..) | Step::Binary(DType::F32, ..) | Step::Curve(..) | Step::Pair(..))
     }
 
     /// Step `k` as an operand of type `ty`.

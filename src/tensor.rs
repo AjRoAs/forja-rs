@@ -1,5 +1,5 @@
 use std::prelude::v1::*;
-use crate::backend::{Binary, Buf, Conv, Download, Fold, MatMul, Reduce, Unary, View, Windows};
+use crate::backend::{Binary, Buf, Conv, Curve, Relation, Download, Fold, MatMul, Reduce, Unary, View, Windows};
 use crate::backend::cpu::wide;
 use crate::failure::{caught, fail};
 use crate::{DType, Device, Result, Rng, profile, quant};
@@ -21,6 +21,10 @@ mod create;
 pub mod custom;
 #[path = "tensor/direct.rs"]
 mod direct;
+#[path = "tensor/choice.rs"]
+mod choice;
+#[path = "tensor/curve.rs"]
+mod curve;
 #[path = "tensor/einsum.rs"]
 mod einsum;
 #[path = "tensor/gather.rs"]
@@ -829,22 +833,31 @@ impl Tensor {
             return self * &(&(&negative * -2.0) + 1.0);
         }
         // The sign, which at 0 is 0.
-        self.unary(Unary::Abs, |x, _, g| g * &(&x.step() - &x.neg().step()))
+        self.unary(Unary::Abs, |x, _, g| {
+            x.times_slope(Curve::SignSlope, [0.0; 3], g)
+                .unwrap_or_else(|| g * &(&x.step() - &x.neg().step()))
+        })
     }
     pub fn tanh(&self) -> Tensor {
-        self.unary(Unary::Tanh, |_, y, g| g - &(g * &y.square()))
+        self.unary(Unary::Tanh, |x, y, g| {
+            x.times_slope(Curve::TanhSlope, [0.0; 3], g).unwrap_or_else(|| g - &(g * &y.square()))
+        })
     }
     pub fn sigmoid(&self) -> Tensor {
-        self.unary(Unary::Sigmoid, |_, y, g| g * &(y - &y.square()))
+        self.unary(Unary::Sigmoid, |x, y, g| {
+            x.times_slope(Curve::SigmoidSlope, [0.0; 3], g).unwrap_or_else(|| g * &(y - &y.square()))
+        })
     }
     pub fn relu(&self) -> Tensor {
-        self.unary(Unary::Relu, |x, _, g| g * &x.step())
+        self.unary(Unary::Relu, |x, _, g| {
+            x.times_slope(Curve::ReluSlope, [0.0; 3], g).unwrap_or_else(|| g * &x.step())
+        })
     }
     /// GELU, tanh approximation (`approximate="tanh"` in PyTorch).
     pub fn gelu(&self) -> Tensor {
         self.unary(Unary::Gelu, |x, _, g| {
-            g * &x.unary(Unary::GeluGrad, |_, _, _| {
-                unreachable!("runs under no_grad")
+            x.times_slope(Curve::GeluTanhSlope, [0.0; 3], g).unwrap_or_else(|| {
+                g * &x.unary(Unary::GeluGrad, |_, _, _| unreachable!("runs under no_grad"))
             })
         })
     }
@@ -984,6 +997,14 @@ impl Tensor {
         if let Some(mask) = self.direct_lt(op, rhs) {
             return mask;
         }
+        let how = match op {
+            Binary::Eq => Relation::Eq,
+            Binary::Lt => Relation::Lt,
+            _ => Relation::Le,
+        };
+        if let Some(y) = self.relate(how, rhs) {
+            return y;
+        }
         self.mask(op, rhs)
             .to_dtype(DType::I32)
             .to_dtype(DType::Bool)
@@ -1007,7 +1028,11 @@ impl Tensor {
     }
     pub fn ne(&self, rhs: impl Operand) -> Tensor {
         // Not a comparison of its own, so that NaN differs from everything.
-        let equal = self.mask(Binary::Eq, &rhs.operand(self)).to_dtype(DType::I32);
+        let rhs = rhs.operand(self);
+        if let Some(y) = self.relate(Relation::Ne, &rhs) {
+            return y;
+        }
+        let equal = self.mask(Binary::Eq, &rhs).to_dtype(DType::I32);
         (&equal * -1.0 + 1.0).to_dtype(DType::Bool)
     }
     pub fn lt(&self, rhs: impl Operand) -> Tensor {
