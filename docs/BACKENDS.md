@@ -434,7 +434,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 `src/backend/gpu/few.rs` (hasta 2 filas de activaciones, o 4 con `Q2_K` a `Q6_K` y los ternarios) y `src/backend/gpu/packed.rs` (más filas). Los pesos nunca se abren antes en `f32`: con 16 filas o más, en la Radeon tardaba entre 1,4 y 60 veces más.
 
 - **Con una fila manda leer los pesos.** Cada hilo se lleva todos los valores que salen de las mismas palabras, lee cada escala una vez y multiplica por ella después de sumar.
-- **Las tablas (`IQ4_NL`, `IQ4_XS`, `MXFP4`) van en memoria de grupo.** Como constante de WGSL eran 4 o 5 veces más lentas.
+- **Las tablas (`IQ4_NL`, `IQ4_XS`, `MXFP4`) van en memoria de grupo.** Como constante de WGSL el producto tardaba entre 4 y 6 veces más.
 - **Palabras sin alinear, sin saltos:** con un `if` el compilador no ve que dos lecturas vecinas usan la misma palabra.
 - **Con muchas filas** las activaciones se recorren en tramos que caben en la caché de la GPU. Sin eso, en la Radeon 256 filas tardaban 11 veces más que 64.
 - **El resultado es exacto en `f32`.** llama.cpp redondea las activaciones a `f16` o a 8 bits: por eso con muchas filas va más rápido (matrices cooperativas) y se aparta entre 2e-3 y 6e-3.

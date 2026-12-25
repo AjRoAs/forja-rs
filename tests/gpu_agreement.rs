@@ -151,7 +151,10 @@ fn vulkan_products_read_stored_weights() {
                 let x = Tensor::randn(&[m, 512], &mut rng, &dev);
                 let (_, report) = forja::profile::Profile::new(&dev).run(|| x.matmul_t(&w).to_vec()).unwrap();
                 let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
-                assert!(names.len() == 1 && names[0].starts_with(want), "{ty:?} x{m} on {dev:?} ran {names:?}");
+                // Other tests may run on the device meanwhile, but not with these types.
+                let (want, wider) = (format!("{want}_{ty:?}"), format!("{ty:?}_F32"));
+                let right = names.iter().any(|n| n.starts_with(&want)) && !names.contains(&&*wider);
+                assert!(right, "{ty:?} x{m} on {dev:?} ran {names:?}");
             }
         }
     }

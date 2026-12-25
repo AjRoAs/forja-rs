@@ -169,7 +169,7 @@ pub(super) fn levels(ty: DType) -> (String, &'static str) {
             return (format!("const LEVEL = {zero};\n{level}"), "");
         }
     };
-    let zero = crate::quant::format(ty).zero as i32;
+    let zero = crate::quant::format(ty).zero;
     let table = if ty == DType::MXFP4 { &crate::quant::FP4 } else { &crate::quant::IQ4 };
     let table: Vec<String> = table.iter().map(|&v| format!("{}.0", v as i32 - zero)).collect();
     let level = format!(
