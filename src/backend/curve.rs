@@ -8,7 +8,6 @@
 //! In a formula `V` declares a number, `sel(c, a, b)` is `a` where `c` holds and else `b`, and the
 //! functions that start with `f_` are those of the C library or, in WGSL, those of [`WGSL_FN`].
 
-#[cfg(any(feature = "gpu", feature = "native"))]
 use std::prelude::v1::*;
 
 macro_rules! table {
