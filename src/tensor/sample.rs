@@ -127,6 +127,32 @@ fn gather_taps(x: &Tensor, axes: &[Taps], size: &[usize]) -> Tensor {
     let (n, c, l) = (x.shape()[0], x.shape()[1], x.shape()[2]);
     let points = axes[0].idx.shape()[1];
     let p = points / n.max(1);
+    let (rows, weights) = rows_of_taps(x, axes, size);
+    let combos = rows.len() / points.max(1);
+    let rows_of_x = x.permute(&[0, 2, 1]).reshape(&[n * l, c]);
+    let picked = rows_of_x.pick(&rows.into()).reshape(&[combos, points, c]);
+    (&picked * &weights.reshape(&[combos, points, 1]))
+        .sum_axis(0)
+        .reshape(&[n, p, c])
+        .permute(&[0, 2, 1])
+}
+
+/// The gradient of the image in [`gather_taps`], from that of the result.
+fn spread_taps(g: &Tensor, x: &Tensor, axes: &[Taps], size: &[usize]) -> Tensor {
+    let (n, c, l) = (x.shape()[0], x.shape()[1], x.shape()[2]);
+    let points = axes[0].idx.shape()[1];
+    let (rows, weights) = rows_of_taps(x, axes, size);
+    let combos = rows.len() / points.max(1);
+    let g = g.permute(&[0, 2, 1]).reshape(&[1, points, c]);
+    let each = (&g * &weights.reshape(&[combos, points, 1])).reshape(&[combos * points, c]);
+    each.sum_rows(&rows.into(), n * l).reshape(&[n, l, c]).permute(&[0, 2, 1])
+}
+
+/// The row of `x`, as `[n * l, c]`, that every combination of taps reads for each point, and its weight.
+fn rows_of_taps(x: &Tensor, axes: &[Taps], size: &[usize]) -> (Tensor, Tensor) {
+    let (n, l) = (x.shape()[0], x.shape()[2]);
+    let points = axes[0].idx.shape()[1];
+    let p = points / n.max(1);
     let st = strides(size);
     // Every combination of a tap per axis: an axis for each, and one for the points.
     let spread = |d: usize, t: &Tensor| {
@@ -146,13 +172,7 @@ fn gather_taps(x: &Tensor, axes: &[Taps], size: &[usize]) -> Tensor {
         };
         weights = &weights * &spread(d, &w);
     }
-    let combos = rows.len() / points.max(1);
-    let rows_of_x = x.permute(&[0, 2, 1]).reshape(&[n * l, c]);
-    let picked = rows_of_x.pick(&rows.into()).reshape(&[combos, points, c]);
-    (&picked * &weights.reshape(&[combos, points, 1]))
-        .sum_axis(0)
-        .reshape(&[n, p, c])
-        .permute(&[0, 2, 1])
+    (rows, weights)
 }
 
 
@@ -175,14 +195,45 @@ fn bilinear(x: &Tensor, [ys, xs]: [&Tensor; 2], [h, w]: [usize; 2], weights: Opt
     Some(Tensor::leaf(x.device(), buf, vec![n, c, p], false))
 }
 
+/// Where points `[points, axes]` of a grid are along axis `d`, in elements.
+fn place(grid: &Tensor, size: &[usize], d: usize, align_corners: bool) -> Tensor {
+    let (s, r) = (size[d] as f32, size.len());
+    let coord = grid.narrow(1, r - 1 - d, 1).reshape(&[grid.shape()[0]]);
+    if align_corners {
+        &(&coord + 1.0) * ((s - 1.0) / 2.0)
+    } else {
+        &(&(&coord + 1.0) * (s / 2.0)) - 0.5
+    }
+}
+
+/// Positions along an axis of `size` moved into it as `padding` says.
+fn padded(pos: Tensor, size: usize, padding: GridPadding, align_corners: bool) -> Tensor {
+    match padding {
+        GridPadding::Zeros => pos,
+        GridPadding::Border => pos.clamp(0.0, size as f32 - 1.0),
+        GridPadding::Reflection => reflect(&pos, size, align_corners),
+    }
+}
+
+/// The taps along every axis of points `[points, axes]` of a grid.
+fn taps_of_grid(grid: &Tensor, size: &[usize], mode: GridMode, padding: GridPadding, align_corners: bool) -> Vec<Taps> {
+    let along = |d: usize| {
+        let pos = place(grid, size, d, align_corners);
+        if mode == GridMode::Cubic {
+            // Cubic pads every tap, not the position.
+            return taps(&pos, size[d], mode, |at| padded(at.clone(), size[d], padding, align_corners));
+        }
+        taps(&padded(pos, size[d], padding, align_corners), size[d], mode, Tensor::clone)
+    };
+    (0..size.len()).map(along).collect()
+}
+
 /// [`Tensor::grid_sample`] of an image of two axes in one pass, as `[n, c, points]`.
 fn grid_direct(x: &Tensor, grid: &Tensor, mode: GridMode, padding: GridPadding, align: bool) -> Option<Tensor> {
     let &[n, c, h, w] = x.shape() else { return None };
     let p = grid.len() / 2 / n.max(1);
     let plain = |t: &Tensor| t.dtype() == DType::F32 && !t.is_empty();
-    // On a GPU the gradient needs what the composition computes on the way.
-    let tracked = x.0.requires_grad && mode != GridMode::Cubic && x.device().0.host(&x.0.buf).is_some();
-    if !(plain(x) && plain(grid)) || grid.0.requires_grad || x.0.requires_grad && !tracked || u32::try_from(x.len().max(grid.len()).max(n * c * p)).is_err() {
+    if !(plain(x) && plain(grid)) || grid.0.requires_grad || u32::try_from(x.len().max(grid.len()).max(n * c * p)).is_err() {
         return None;
     }
     let way = crate::backend::window::way(mode == GridMode::Linear, padding as usize, align);
@@ -192,14 +243,23 @@ fn grid_direct(x: &Tensor, grid: &Tensor, mode: GridMode, padding: GridPadding, 
     };
     let params = [h as u32, w as u32, c as u32, p as u32, way];
     let buf = x.device().0.custom(kernel, &[&x.0.buf, &grid.0.buf], &params, n * c * p)?;
-    if !tracked {
+    if !x.0.requires_grad {
         return Some(Tensor::leaf(x.device(), buf, vec![n, c, p], false));
     }
     let grid = grid.detach();
     Some(Tensor::op(buf, vec![n, c, p], &[x], move |x, _, g| {
-        let (g, spread) = (g.to_dtype(DType::F32), crate::backend::window::spread());
-        let buf = g.device().0.custom(spread, &[&g.0.buf, &grid.0.buf], &params, x[0].len());
-        vec![Some(Tensor::leaf(g.device(), buf.expect("the CPU has it"), x[0].shape().to_vec(), false))]
+        let (x, g) = (&x[0], g.to_dtype(DType::F32));
+        let on_host = g.device().0.host(&g.0.buf).is_some();
+        if on_host && mode != GridMode::Cubic {
+            let spread = crate::backend::window::spread();
+            if let Some(buf) = g.device().0.custom(spread, &[&g.0.buf, &grid.0.buf], &params, x.len()) {
+                return vec![Some(Tensor::leaf(g.device(), buf, x.shape().to_vec(), false))];
+            }
+        }
+        // Several points add to a pixel: rows added in order, for the same bits every time.
+        let axes = taps_of_grid(&grid.reshape(&[n * p, 2]), &[h, w], mode, padding, align);
+        let flat = x.detach().reshape(&[n, c, h * w]);
+        vec![Some(spread_taps(&g.reshape(&[n, c, p]), &flat, &axes, &[h, w]).reshape(x.shape()))]
     }))
 }
 
@@ -258,20 +318,6 @@ impl Tensor {
         }
         let lane = self.float_lane_with(grid);
         let g = grid.to_dtype(lane).reshape(&[n * p, r]);
-        let place = |d: usize| {
-            let s = size[d] as f32;
-            let coord = g.narrow(1, r - 1 - d, 1).reshape(&[n * p]);
-            if align_corners {
-                &(&coord + 1.0) * ((s - 1.0) / 2.0)
-            } else {
-                &(&(&coord + 1.0) * (s / 2.0)) - 0.5
-            }
-        };
-        let inside = |d: usize, pos: Tensor| match padding {
-            GridPadding::Zeros => pos,
-            GridPadding::Border => pos.clamp(0.0, size[d] as f32 - 1.0),
-            GridPadding::Reflection => reflect(&pos, size[d], align_corners),
-        };
         let l: usize = size.iter().product();
         let shape = [&[n, c][..], &out].concat();
         let finish = |y: Tensor| {
@@ -281,25 +327,12 @@ impl Tensor {
         let plain = !self.0.requires_grad && !grid.0.requires_grad && !self.is_empty();
         if let (true, GridMode::Linear, &[h, w]) = (plain, mode, &size[..]) {
             let x = self.to_dtype(lane).reshape(&[n, c, l]);
-            if let Some(y) = bilinear(&x, [&inside(0, place(0)), &inside(1, place(1))], [h, w], None) {
+            let at = |d: usize| padded(place(&g, &size, d, align_corners), size[d], padding, align_corners);
+            if let Some(y) = bilinear(&x, [&at(0), &at(1)], [h, w], None) {
                 return finish(y);
             }
         }
-        let axes: Vec<Taps> = (0..r)
-            .map(|d| {
-                let s = size[d] as f32;
-                let pos = place(d);
-                if mode == GridMode::Cubic {
-                    // Cubic pads every tap, not the position.
-                    return taps(&pos, size[d], mode, |at| match padding {
-                        GridPadding::Zeros => at.clone(),
-                        GridPadding::Border => at.clamp(0.0, s - 1.0),
-                        GridPadding::Reflection => reflect(at, size[d], align_corners),
-                    });
-                }
-                taps(&inside(d, pos), size[d], mode, Tensor::clone)
-            })
-            .collect();
+        let axes = taps_of_grid(&g, &size, mode, padding, align_corners);
         finish(gather_taps(&self.to_dtype(lane).reshape(&[n, c, l]), &axes, &size))
     }
 
