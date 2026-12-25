@@ -889,6 +889,51 @@ fn one_number_per_channel() {
     }
 }
 
+/// A row for every line, and the two halves of each line, of lengths in fours and others.
+#[test]
+fn rows_and_halves_of_lines() {
+    for d in devices() {
+        for (lines, n) in [(3, 8), (5, 6), (4, 16), (2, 3), (1, 8), (7, 1)] {
+            let values = |len: usize| {
+                (0..len)
+                    .map(|i| (i * 7 % 23) as f32 * 0.25 - 2.0)
+                    .collect::<Vec<_>>()
+            };
+            let (v, r) = (values(lines * n), values(n));
+            let x = Tensor::from_vec(v.clone(), &[lines, n], &d);
+            let row = Tensor::from_vec(r.clone(), &[n], &d);
+            let want: Vec<f32> = v.iter().enumerate().map(|(i, v)| v - r[i % n]).collect();
+            assert_eq!((&x - &row).to_vec(), want, "{lines} lines of {n} on {d:?}");
+            let want: Vec<f32> = want.iter().map(|v| -v).collect();
+            assert_eq!(
+                (&row - &x).to_vec(),
+                want,
+                "a row minus {lines} lines of {n} on {d:?}"
+            );
+            let over = x.gt(&row).to_dtype(DType::F32).to_vec();
+            assert!(
+                over.iter()
+                    .zip(&want)
+                    .all(|(o, w)| *o == f32::from(*w < 0.0)),
+                "{lines} {n} on {d:?}"
+            );
+            // Halves of `2 n`: the second one starts at `n`.
+            let v = values(2 * lines * n);
+            let got = Tensor::from_vec(v.clone(), &[lines, 2 * n], &d)
+                .glu(-1)
+                .to_vec();
+            for (i, got) in got.into_iter().enumerate() {
+                let at = i / n * 2 * n + i % n;
+                let want = f64::from(v[at]) / (1.0 + (-f64::from(v[at + n])).exp());
+                assert!(
+                    (f64::from(got) - want).abs() < 1e-6,
+                    "glu {i} of {lines} lines of {n} on {d:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Quotients and remainders of integers, against those in 64 bits.
 #[test]
 fn integers_divide_exactly() {

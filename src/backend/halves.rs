@@ -42,6 +42,9 @@ pub(crate) mod native {
     /// In the first kernel the unary operations come after the curves.
     pub(crate) const UNARY: usize = 128;
 
+    /// Words that an item of the first kernel takes.
+    pub(crate) const WORDS: usize = 2;
+
     /// Between the two types and `F32`. CUDA and HIP have instructions for `F16`, whose NaN is not ours.
     const CONVERT: &str = "\
 FN float widened(idx h, idx brain) {
@@ -103,8 +106,9 @@ FN idx rounded(float x, idx brain) {
         ]
     }
 
-    /// An item takes a word, two elements: one for each took half as long again on an RTX 5060 Ti.
-    /// `v`: words, function, three constants, whether the type is `BF16`, elements.
+    /// An item takes a word, two elements, or [`WORDS`] of them with one operand: with an item for
+    /// each element an RTX 5060 Ti took half as long again.
+    /// `v`: items, function, three constants, whether the type is `BF16`, elements, words.
     pub(crate) fn sources() -> &'static [String; 2] {
         static SOURCES: OnceLock<[String; 2]> = OnceLock::new();
         SOURCES.get_or_init(|| {
@@ -131,10 +135,12 @@ FN idx rounded(float x, idx brain) {
                  return y;\n}}\n\
                  KERNEL halves_one(GLOBAL idx* o, GLOBAL const idx* a, Params p) {{\n    \
                  ITEM;\n    \
-                 idx w = a[i], r = 0;\n    \
                  float k0 = AS_FLOAT(p.v[2]), k1 = AS_FLOAT(p.v[3]), k2 = AS_FLOAT(p.v[4]);\n    \
-                 for (idx e = 0; e < 32; e += 16)\n        \
-                 r |= rounded(one(p.v[1], widened(w >> e & 0xFFFF, p.v[5]), k0, k1, k2), p.v[5]) << e;\n{end}"
+                 for (idx k = {WORDS} * i; k < {WORDS} * i + {WORDS} && k < p.v[7]; k++) {{\n        \
+                 idx w = a[k], r = 0;\n        \
+                 for (idx e = 0; e < 32; e += 16)\n            \
+                 r |= rounded(one(p.v[1], widened(w >> e & 0xFFFF, p.v[5]), k0, k1, k2), p.v[5]) << e;\n        \
+                 o[k] = 2 * k + 1 < p.v[6] ? r : r & 0xFFFF;\n    }}\n}}\n"
             );
             let cases: String = (Small::TWO.iter().enumerate())
                 .map(|(i, &op)| format!("        case {i}: y = {}; break;\n", binary_text(op)))
