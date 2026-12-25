@@ -41,6 +41,7 @@ mod implicit;
 mod packed;
 mod order;
 mod factor;
+mod groups;
 mod packed_units;
 mod norms;
 mod flags;
@@ -111,6 +112,7 @@ struct Pool<B> {
     dying: u64,
     /// Browser only: released buffers, to destroy once the work queued on them is submitted.
     retired: Vec<B>,
+    groups: groups::Groups,
 }
 
 // Derived, it would ask for `B: Default`.
@@ -127,6 +129,7 @@ impl<B> Default for Pool<B> {
             most: 0,
             dying: 0,
             retired: Vec::new(),
+            groups: Default::default(),
         }
     }
 }
@@ -160,6 +163,7 @@ impl<B> Pool<B> {
                 self.clear();
             }
             if size > room {
+                self.groups.clear();
                 self.dying += size;
                 return;
             }
@@ -174,6 +178,7 @@ impl<B> Pool<B> {
     }
     /// Lets go of the idle buffers.
     fn clear(&mut self) {
+        self.groups.clear();
         self.dying += self.bytes;
         self.bytes = 0;
         let idle = self.free.drain().flat_map(|(_, b)| b);
@@ -216,6 +221,8 @@ impl Drop for GpuBuf {
             pool.give_back(buf.size(), buf);
         } else if WEB {
             pool.retired.push(buf);
+        } else {
+            pool.groups.forget(&buf);
         }
     }
 }
@@ -977,27 +984,27 @@ impl Gpu {
                 let b = self.host_buffer(bytemuck::cast_slice(&params)).unwrap_or_else(|e| fail(e));
                 if st.params.len() >= PARAM_CACHE {
                     let old = std::mem::take(&mut st.params);
+                    let mut pool = lock(&self.pool);
+                    pool.groups.clear();
                     if WEB {
-                        lock(&self.pool).retired.extend(old.into_values());
+                        pool.retired.extend(old.into_values());
                     }
                 }
                 st.params.insert(params, b.clone());
                 b
             }
         };
-        let entries: Vec<_> = [out, &pbuf]
-            .into_iter()
-            .chain(inputs.iter().copied())
-            .enumerate()
-            .map(|(i, b)| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: b.as_entire_binding(),
+        let bufs: Vec<&wgpu::Buffer> = [out, &pbuf].into_iter().chain(inputs.iter().copied()).collect();
+        let group = lock(&self.pool).groups.get(&pipeline, &bufs, || {
+            let entries: Vec<_> = (0u32..)
+                .zip(&bufs)
+                .map(|(binding, b)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() })
+                .collect();
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &entries,
             })
-            .collect();
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
         });
         self.queue_up(&mut st, key, pipeline, group, None, size);
     }
