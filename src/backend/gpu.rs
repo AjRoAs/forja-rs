@@ -2921,6 +2921,9 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
         );
         let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
         let decl: Vec<(&str, &str)> = names.iter().copied().zip(s.inputs.iter().copied()).collect();
+        if self.software && s.name == super::random::WHOLE_LINES {
+            return None;
+        }
         let bufs: Vec<&wgpu::Buffer> = inputs.iter().map(|b| raw(b)).collect();
         let source = || header(s.output, &decl) + &(s.source)();
         // A binding cannot be empty.

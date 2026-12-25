@@ -3,6 +3,7 @@
 //! draw from it for each tensor, whatever its size.
 
 use super::*;
+use crate::backend::Shader;
 use crate::backend::random::{self, Draw, Pick, Stream};
 
 /// Numbers of a seed with the parameters `p`, drawn on `device`. `input` is what [`Draw::Dropout`]
@@ -30,6 +31,32 @@ fn race(weights: &Tensor, classes: usize, draws: usize, s: Stream) -> Option<Buf
     const ITEMS: usize = 16384;
     const LONGEST: usize = 1024;
     let lines = weights.len() / classes * draws;
+    if lines <= 65535 {
+        let whole = Pick {
+            classes,
+            draws,
+            n: classes,
+            fan: classes,
+            first: true,
+        };
+        let shader = Shader {
+            name: random::WHOLE_LINES,
+            output: "i32",
+            inputs: &["f32"],
+            source: &random::whole_lines,
+        };
+        let groups = [lines as u32, 1, 1];
+        let d = &weights.device().0;
+        if let Some(won) = d.dispatch(
+            &shader,
+            &[weights.buffer()],
+            &whole.params(s),
+            lines,
+            groups,
+        ) {
+            return Some(won);
+        }
+    }
     let (mut n, mut from) = (classes, None);
     loop {
         let fan = (n * lines / ITEMS).clamp(32, LONGEST);
@@ -134,7 +161,11 @@ impl Tensor {
         }
         assert!(classes > 0, "a row without weights");
         let weights = self.detach().to_dtype(DType::F32);
-        if count > FEW || lines.checked_mul(classes).is_none_or(|n| n > u32::MAX as usize) {
+        if count > FEW
+            || lines
+                .checked_mul(classes)
+                .is_none_or(|n| n > u32::MAX as usize)
+        {
             let drawn = search_sums(&weights.to_vec(), classes, count, &mut Rng::new(seed));
             return Tensor::from_i32(drawn, &shape, self.device());
         }

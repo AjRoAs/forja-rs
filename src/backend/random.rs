@@ -618,6 +618,44 @@ const PICK_WGSL: &str = "let classes = param(3u); let n = param(5u); let parts =
     }
     o[i] = best;";
 
+/// Name of [`whole_lines`]: a GPU that computes on the CPU does not run it, nor the kernels above.
+pub(crate) const WHOLE_LINES: &str = "forja_random_lines";
+/// Threads of a workgroup there.
+const LANES_OF_LINE: usize = 128;
+
+/// WGSL of [`Pick`] in one pass, with a workgroup for each line. Starting a second pass and waiting for
+/// the first one took a third of the time on an RTX 5060 Ti.
+pub(crate) fn whole_lines() -> String {
+    wgsl_functions()
+        + &format!(
+            "var<workgroup> times: array<i32, {LANES_OF_LINE}>;
+var<workgroup> firsts: array<i32, {LANES_OF_LINE}>;
+@compute @workgroup_size({LANES_OF_LINE})
+fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let classes = p[3]; let line = g.x; let row = line / p[4] * classes;
+    let start = p[0]; let pace = p[1]; let twist = p[2];
+    var best = {NOBODY}; var least = 2147483647;
+    for (var j = t; j < classes; j += {LANES_OF_LINE}u) {{
+        let x = bitcast<u32>(a[row + j]);
+        if (x < 0x00800000u || x == 0x80000000u) {{ continue; }}
+        // Before any time there is.
+        if (x >= 0x7f800000u) {{ best = {WRONG}; least = -2147483647; break; }}
+        let key = random_turn(random_wait(random_mix((line * classes + j) * pace + start, twist)), x);
+        if (key < least) {{ best = i32(j); least = key; }}
+    }}
+    times[t] = least; firsts[t] = best;
+    for (var h = {LANES_OF_LINE}u / 2u; h > 0u; h /= 2u) {{
+        workgroupBarrier();
+        if (t < h) {{
+            let key = times[t + h]; let c = firsts[t + h];
+            if (key < times[t] || (key == times[t] && c < firsts[t])) {{ times[t] = key; firsts[t] = c; }}
+        }}
+    }}
+    if (t == 0u) {{ o[line] = firsts[0]; }}
+}}"
+        )
+}
+
 /// Parts `at..at + out.len()` of the lines. A weight below the smallest normal number counts as 0,
 /// because some GPUs take it for that.
 #[inline(always)]
