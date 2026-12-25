@@ -2530,7 +2530,7 @@ impl Backend for Gpu {
             return y;
         }
         if self.tf32()
-            && units::pays(&d)
+            && units::pays(&d, self.roomy)
             && let Some(y) = self.units_matmul(a, b, [DType::F32; 2], d)
         {
             return y;

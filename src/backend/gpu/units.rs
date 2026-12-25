@@ -68,8 +68,15 @@ impl Units {
 
 /// Whether copying `F32` operands to tiles costs less than it saves: each value has to be used in
 /// enough products.
-pub(super) fn pays(d: &MatMul) -> bool {
-    d.batch * d.m * d.k * d.n >= WORK && d.k >= 32 && d.m.min(d.n) >= 128
+pub(super) fn pays(d: &MatMul, nvidia: bool) -> bool {
+    let (made, side) = (d.batch * d.m * d.n, d.m.min(d.n));
+    if nvidia {
+        // From a sweep on an RTX 5060 Ti with an inner axis of 32 to 512. Matrices of 256 lost at any length, one of 1024
+        // below 256, and 128 of them, whose result takes 512 MiB, below 192: the rest of the time is writing.
+        let long = if made > 1 << 26 { 192 } else { 32 };
+        return made * d.k >= 3 << 26 && side >= 384 && d.k >= long;
+    }
+    made * d.k >= WORK && d.k >= 32 && side >= 128
 }
 
 /// How an operand is stored: `outer` rows (or columns) of `k` values, one matrix after another.

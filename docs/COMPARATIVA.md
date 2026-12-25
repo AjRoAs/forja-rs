@@ -247,8 +247,7 @@ Winograd F(4x4, 3x3) en CUDA, HIP y OpenCL: cada bloque de 4x4 salidas cuesta 36
 | la inversa | 14 | **11** | 1,3 | **0,14** |
 
 - **Precisión:** en `f32`, el error relativo cuadrático de más de 140 longitudes entre 1 y 100100 llega a 6,9e-7 en Vulkan, el peor de los dispositivos en que se miró (CPU, Vulkan, CUDA y HIP), y en `f64` no pasa de 2e-15 al ir y volver.
-- **CUDA:** entre 2 y 4 veces por detrás de cuFFT, y 12 con la longitud prima. Cada pasada es un kernel, de unos 10 µs en estos tamaños.
-- **STFT inversa en CUDA:** 1,04 de los 1,3 ms son dos sumas de tramas que se solapan (`fold`), la de la señal y la de la ventana, medido con `nsys`.
+- **Esta tabla es anterior a los kernels actuales** (25-12-2026) y no se ha repetido. Los tiempos al día de la FFT, la STFT y su inversa están en [OPERACIONES.md](OPERACIONES.md); cómo son ahora, en [BACKENDS.md](BACKENDS.md#transformadas-de-fourier).
 
 ### Álgebra lineal
 

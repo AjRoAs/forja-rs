@@ -567,6 +567,8 @@ En los demás casos, y en ARM y WebAssembly, los de coma flotante van por `gemm`
 
 - **Longitudes con factores primos hasta 13:** FFT de Stockham. Una señal real de longitud par usa una compleja de la mitad.
 - **Otras longitudes:** hasta 64, producto con la matriz de senos; por encima, algoritmo de Bluestein, que hace una convolución con longitudes buenas.
+- **En la CPU, una señal cada vez** (`fft/alone.rs`), desde 256 puntos hasta 4096: como matriz, primero sus columnas y luego sus filas, sin salir de la caché L1. Antes iban 16 señales juntas, y con 1024 puntos sus dos buffers de 128 KiB no cabían. Las longitudes primas que se convierten en una de estas van igual.
+- **Ninguna llamada dentro de una pasada:** un `map` o un `zip` en una función con `#[target_feature]` puede quedarse como llamada, con los registros pasando por la memoria. Quitarlas dobló la velocidad en el perfil `quick`. Se ven con `objdump -d` buscando `call`.
 - **WebGL:** no tiene estos kernels. Usa la matriz, de coste `O(n²)`, hasta 1024, y calcula en la CPU las longitudes mayores.
 - **`istft` en un navegador** no comprueba que la ventana cubra todas las muestras, porque tendría que leer de la GPU: donde no llega, salen infinitos o NaN. En el resto hace `panic!`.
 
@@ -781,6 +783,7 @@ w.save("modelo.gguf")?;
 | `assets/cuda/order.ptx` | `cargo test --lib build_order_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/peaks.ptx` | `cargo test --lib build_peaks_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/fft.ptx` | `cargo test --lib build_fft_ptx -- --ignored`, con NVRTC 12 |
+| `assets/cuda/recurrent.ptx` | `cargo test --lib build_recurrent_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/random.ptx` | `cargo test --lib build_random_ptx -- --ignored`, con NVRTC 12 |
 | `tests/data/torch_linalg.safetensors`, `torch_signal.safetensors` | `python scripts/gen_linalg_fixtures.py` y `gen_signal_fixtures.py` |
 | `tests/data/torch_nms.safetensors`, `crates/forja-vision/tests/data/vision.safetensors` | `python scripts/gen_vision_fixtures.py`, con OpenCV, SciPy y torchvision |
