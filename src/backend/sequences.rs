@@ -404,6 +404,16 @@ fn cpu_class_loss(inputs: &[&[u32]], p: &[u32], out: &mut [u32]) {
         }
         y
     };
+    if k.inner == 1 && k.smoothing == 0.0 && !k.has(WEIGHTED | SHARES) {
+        // Little more than a read from memory for each row, which a processor does several at a time if there is
+        // no division between them.
+        let rows = a.chunks_exact(k.classes.max(1)).zip(targets);
+        for (o, (row, t)) in out.iter_mut().zip(rows) {
+            let y = row.get(*t as usize).map_or(0.0, |x| -x);
+            *o = if k.ignored.contains(t) { 0.0 } else { y }.to_bits();
+        }
+        return;
+    }
     // Picking a value costs less than waking a thread.
     let each = if k.smoothing > 0.0 { k.classes } else { 1 };
     let chunk = (1usize << 15).div_ceil(each);
@@ -490,8 +500,12 @@ fn cpu_class_loss_grad(inputs: &[&[u32]], p: &[u32], out: &mut [u32]) {
                 o[t] = (cpu::exp_neg(a[t]) * all - share) * g;
             }
         } else {
-            for (c, o) in o.iter_mut().enumerate() {
-                *o = -(even * weight(c)) * g;
+            if even == 0.0 {
+                o.fill(0.0);
+            } else {
+                for (c, o) in o.iter_mut().enumerate() {
+                    *o = -(even * weight(c)) * g;
+                }
             }
             if known {
                 o[t] = -(even * weight(t) + (1.0 - k.smoothing) * weight(t)) * g;

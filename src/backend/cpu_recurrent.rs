@@ -51,6 +51,17 @@ impl Panels {
 /// `sum_j panel[j] * x[b][j]` for `B` rows.
 #[inline(always)]
 fn product<const FMA: bool, const B: usize>(panel: &[Lanes], x: [&[f32]; B]) -> [Lanes; B] {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx512f") {
+        // SAFETY: the CPU has the instruction set.
+        return unsafe {
+            match B {
+                1 => product_512::<B, 8>(panel, x),
+                2..=4 => product_512::<B, 2>(panel, x),
+                _ => product_512::<B, 1>(panel, x),
+            }
+        };
+    }
     let mut acc = [[0.0; UNITS]; B];
     let x = x.map(|x| &x[..panel.len()]);
     for (j, w) in panel.iter().enumerate() {
@@ -62,6 +73,44 @@ fn product<const FMA: bool, const B: usize>(panel: &[Lanes], x: [&[f32]; B]) -> 
         }
     }
     acc
+}
+
+/// [`product`] in registers, `S` columns at a time with a sum for each: with few rows, each multiplication would
+/// wait for the one before. From arrays the compiler left the sums in memory, and took up to ten times longer.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn product_512<const B: usize, const S: usize>(panel: &[Lanes], x: [&[f32]; B]) -> [Lanes; B] {
+    use std::arch::x86_64::*;
+    let x = x.map(|x| &x[..panel.len()]);
+    let mut acc = [[_mm512_setzero_ps(); B]; S];
+    let whole = panel.len() / S * S;
+    let mut j = 0;
+    while j < panel.len() {
+        for k in 0..S {
+            // The last columns, when they are fewer than the sums.
+            if j >= whole && j + k >= panel.len() {
+                break;
+            }
+            // SAFETY: `j + k` is below the length of the panel and of each `x`.
+            unsafe {
+                let w = _mm512_loadu_ps(panel.get_unchecked(j + k).as_ptr());
+                for b in 0..B {
+                    acc[k][b] = _mm512_fmadd_ps(w, _mm512_set1_ps(*x[b].get_unchecked(j + k)), acc[k][b]);
+                }
+            }
+        }
+        j += S;
+    }
+    let mut out = [[0.0; UNITS]; B];
+    for b in 0..B {
+        let mut sum = acc[0][b];
+        for more in &acc[1..] {
+            sum = _mm512_add_ps(sum, more[b]);
+        }
+        // SAFETY: `UNITS` values.
+        unsafe { _mm512_storeu_ps(out[b].as_mut_ptr(), sum) };
+    }
+    out
 }
 
 /// [`product`] for up to [`ROWS`] rows, which `x(b)` gives.
