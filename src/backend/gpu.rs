@@ -669,6 +669,8 @@ fn is_large(key: &str, size: [u32; 3]) -> bool {
         k if k.starts_with(order::ORDER) => order::ELEMENTS,
         // Groups of 256 items, with four words for each.
         k if k.starts_with("custom_flag_") => 1024,
+        // A group goes through a whole sequence: a few of them take about 0.1 ms.
+        k if k.starts_with(recurrent_whole::WHOLE) => LARGE,
         _ => GROUP,
     };
     size.iter().map(|&n| n as usize).product::<usize>() * each >= LARGE

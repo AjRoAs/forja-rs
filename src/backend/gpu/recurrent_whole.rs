@@ -73,13 +73,23 @@ impl Share {
     }
 }
 
+/// The buffers of vectors, besides the result: units are multiples of 4, and so is where each row of them starts.
+const VECTORS: [&str; 4] = ["h0", "c0", "kept", "grad"];
+
 /// Four values from `at` on of an array.
 fn four(from: &str, at: &str) -> String {
+    if VECTORS.contains(&from) {
+        return format!("{from}[({at}) / 4u]");
+    }
     format!("vec4<f32>({from}[{at}], {from}[{at} + 1u], {from}[{at} + 2u], {from}[{at} + 3u])")
 }
 /// Writes the vector `v` from `at` on of the result.
 fn put(at: &str, v: &str) -> String {
-    format!("{{ let at_ = {at}; let v_ = {v}; o[at_] = v_.x; o[at_ + 1u] = v_.y; o[at_ + 2u] = v_.z; o[at_ + 3u] = v_.w; }}\n")
+    format!("o[({at}) / 4u] = {v};\n")
+}
+fn bind(inputs: &[&'static str]) -> String {
+    let kind = |name: &str| if VECTORS.contains(&name) { "vec4<f32>" } else { "f32" };
+    header("vec4<f32>", &inputs.iter().map(|name| (*name, kind(name))).collect::<Vec<_>>())
 }
 
 fn functions() -> String {
@@ -133,17 +143,19 @@ fn there(cell: Cell, n: usize, keep: bool) -> String {
             gate(2),
             four("z", &format!("place * {high}u + {}u + u", 2 * n)),
         ),
-        Cell::Lstm => format!("now = {} * now + {} * {};\nh = {} * th4(now);\n", gate(1), gate(0), gate(2), gate(3)),
+        Cell::Lstm => format!(
+            "let g0 = {}; let g1 = {}; let g2 = {}; let g3 = {};\nnow = g1 * now + g0 * g2;\nh = g3 * th4(now);\n",
+            gate(0),
+            gate(1),
+            gate(2),
+            gate(3)
+        ),
     };
-    let mut kept = String::new();
     if keep && cell != Cell::Tanh {
-        kept = s.each(|e| {
-            let store = format!("o[trace + {}] = a{e};", s.row(e));
-            early(e, store)
-        });
+        now += &(put(&trace(0), "g0") + &put(&trace(1), "g1"));
         now += &match cell {
             Cell::Gru => put(&trace(2), "g2") + &put(&trace(3), "g3"),
-            _ => put(&format!("(all * (5u * time + 4u) + place) * {n}u + u"), "now"),
+            _ => put(&trace(2), "g2") + &put(&trace(3), "g3") + &put(&format!("(all * (5u * time + 4u) + place) * {n}u + u"), "now"),
         };
     }
     let biases = s.each(|e| {
@@ -151,7 +163,7 @@ fn there(cell: Cell, n: usize, keep: bool) -> String {
         format!("var bias{e} = b[2u * dir * {high}u + {}];\n", s.row(e)) + &early(e, both)
     });
     let input = four("b", &format!("(2u * dir + 1u) * {high}u + {}u + u", (s.gates - 1) * n));
-    header("f32", &["z", "w", "b", "h0", "c0"].map(|name| (name, "f32")))
+    bind(&["z", "w", "b", "h0", "c0"])
         + &functions()
         + &format!("var<workgroup> s: array<vec4<f32>, {}>;\n", n / 4)
         + &start(&s, &shared)
@@ -168,7 +180,7 @@ workgroupBarrier();
 for (var step = 0u; step < time; step++) {{
     let place = seq * time + select(step, time - 1u - step, back);
     let trace = (all * (time + 4u) + place * 4u) * {n}u;
-    {sums}{inputs}{product}{acts}{results}{kept}workgroupBarrier();
+    {sums}{inputs}{product}{acts}{results}workgroupBarrier();
     if (unit) {{
         {now}s[t] = h;
         {out}}}
@@ -242,7 +254,7 @@ fn back(cell: Cell, n: usize) -> String {
                 + "dc *= g1;\n"
         }
     };
-    header("f32", &["kept", "w", "grad"].map(|name| (name, "f32")))
+    bind(&["kept", "w", "grad"])
         + &functions()
         + &format!("var<workgroup> s: array<vec4<f32>, {}>;\n", gates * n / 4)
         + &start(&s, &shared)
