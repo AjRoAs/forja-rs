@@ -1858,7 +1858,11 @@ fn on_gpu_with(b: &dyn Backend, x: &Buf, t: &Transform, path: Path) -> Option<Bu
         let scale = if t.kind == Kind::Real { 1.0 } else { t.scale };
         let launch = |x: &Buf, [h, wide]: [usize; 2], swap: bool, scale: f64, shift: u32| {
             let p = [word(words / (2 * COLUMN_POINTS)), word(wide), swap as u32, (scale as f32).to_bits(), shift];
-            b.custom(kernel(&format!("fft_columns_{h}")), &[x, &all_roots(b, 2 * h), &roots], &p, words)
+            b.custom(kernel(&format!("fft_columns_{h}")), &[x, &all_roots(b, 2 * h), &roots], &p, words).or_else(|| {
+                let (table, bits) = root_table(b, h);
+                let tables = [(&table, bits), (&roots, shift)];
+                wgsl::columns(b, x, tables, [h, wide, t.count], [shift != 32, swap], scale as f32)
+            })
         };
         let y = launch(&x, [n1, n2], t.backwards(), 1.0, shift)?;
         launch(&y, [n2, n1], t.backwards(), scale, 32)
