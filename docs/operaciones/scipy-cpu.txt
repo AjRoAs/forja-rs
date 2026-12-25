@@ -2,22 +2,22 @@ matmul 1024	2.4098
 matmul 2048	31.3234
 matmul 4096	271.6340
 matmul linear 16x1024, 1024 to 4096	312.5043
-matmul matrix by vector 4096	0.7143
+matmul matrix by vector 4096	0.6991
 matmul batch 4096 of 64	24.5802
 matmul scores 8x16 heads, 1024	80.7958
-matmul dot 16.8M	2.4470
+matmul dot 16.8M	2.4419
 fft STFT 8x30 s	22.5104
 fft complex 4096x1024	2.6979
-linalg cholesky 1024	2.9381
+linalg cholesky 1024	2.7557
 linalg solve 1024	10.0379
-linalg lu 1024	19.3003
-linalg qr 1024	49.8708
+linalg lu 1024	15.4180
+linalg qr 1024	45.5570
 linalg svd 512	32.1170
 linalg cholesky 256x64	2.9059
 linalg solve 256x64	5.6602
 linalg inverse 256x64	16.0934
 linalg det 256x64	4.1820
-linalg lu 256x64	5.1878
+linalg lu 256x64	5.1026
 linalg qr 256x64	11.1920
 linalg svd 256x64	89.7390
 linalg cholesky 512	0.6679
@@ -31,13 +31,13 @@ linalg det 1024	9.9230
 linalg svd 1024	230.0438
 linalg cholesky 2048	9.1237
 linalg solve 2048	50.2219
-linalg inverse 2048	88.6938
+linalg inverse 2048	87.5363
 linalg det 2048	43.5779
-linalg lu 2048	78.5524
+linalg lu 2048	78.1943
 linalg qr 2048	241.6228
 linalg svd 2048	1182.7524
 linalg cholesky 4096	74.6670
-linalg solve 4096	250.8164
+linalg solve 4096	242.5753
 linalg inverse 4096	534.5915
 linalg det 4096	249.0095
 linalg lu 4096	456.2890
@@ -64,5 +64,5 @@ linalg trace	0.0138
 linalg cross 4M	38.8805
 matmul vector by matrix 4096	1.2430
 matmul thin 4096x32x4096	7.0221
-matmul long inner 32x65536x32	1.6805
-matmul i32 1024	3375.5543
+matmul long inner 32x65536x32	1.5116
+matmul i32 1024	3331.4778

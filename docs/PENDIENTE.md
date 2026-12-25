@@ -119,6 +119,12 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Vulkan se vuelve hasta 3 veces más lento** mientras se perfila, porque cada kernel va en su propio pase.
    - **Telemetría** de Intel, y de AMD en Windows.
    - **Sin ejecutar:** `apple-amx`, y los errores de memoria en Metal, DX12 y navegadores.
+14. **Donde otra librería va más rápida** ([tabla](OPERACIONES-LIBRERIAS.md), 25-12-2026; la meta se cuenta contra PyTorch):
+   - **Productos con pesos guardados contra ggml, en la RTX:** detrás en casi todos, 2,7 veces de media en CUDA y 1,7 en Vulkan. Con 256 filas en CUDA, `Q8_0` tarda 4 veces más y `f16` 4,9, más incluso que `f32` con TF32 (`t_3f53b140`).
+   - **JAX en CUDA:** gradientes que XLA junta en una pasada (`layer_norm`, `softmax`), GRU de 1024 y `svd` de 2048 y 4096.
+   - **JAX en la CPU:** Adan y Lion (de 4,6 a 7 veces), `svd` de muchas matrices pequeñas (unas 3) y transponer `f16` y `bf16` (2,5).
+   - **CuPy:** ordenar 4 millones (2,5 veces) y `solve`, `det` e `inverse` de 512 a 4096 (de 1,2 a 1,7).
+   - **Sin medir en Vulkan sobre la Radeon 880M:** Burn y ggml. Su controlador se colgó y hay que reiniciar.
 
 ## Álgebra lineal, señal y visión: lo que falta
 

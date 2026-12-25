@@ -664,7 +664,7 @@ fn images(b: &Bench) {
         onesided: true,
     };
     b.run("fft STFT 8x30 s", || {
-        signal::stft(audio.clone(), Some(window.clone()), o.clone())
+        signal::stft(audio.clone(), Some(window.clone()), o)
     });
     let z = r([4096, 1024, 2], rng, d);
     let parts = split(&z);
@@ -1314,9 +1314,9 @@ fn pictures(b: &Bench) {
             onesided: true,
         };
         if b.wants("fft inverse STFT 8x30 s") {
-            let spectrum = signal::stft(audio, Some(window.clone()), o.clone());
+            let spectrum = signal::stft(audio, Some(window.clone()), o);
             b.run("fft inverse STFT 8x30 s", || {
-                signal::istft(spectrum.clone(), Some(window.clone()), None, o.clone())
+                signal::istft(spectrum.clone(), Some(window.clone()), None, o)
             });
         }
     }

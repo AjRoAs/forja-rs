@@ -63,7 +63,7 @@ IQ2_XXS, 16 rows	0.0650
 IQ2_XXS, 256 rows	0.1850
 IQ2_XS, 1 rows	0.0200
 IQ2_XS, 16 rows	0.0610
-IQ2_XS, 256 rows	0.1820
+IQ2_XS, 256 rows	0.1810
 IQ2_S, 1 rows	0.0230
 IQ2_S, 16 rows	0.0790
 IQ2_S, 256 rows	0.2090

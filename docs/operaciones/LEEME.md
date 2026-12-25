@@ -58,7 +58,8 @@ python scripts/ops_ggml.py LLAMA_CPP target/release/examples/ggml cuda:0 cuda
   coinciden tienen tiempo. Las tolerancias están en `LOOSE`; con TF32 son diez veces mayores.
 - `ops_turns.py` reparte las filas en turnos de `bench_quiet.py --final` y guarda el mejor tiempo de cada una. Hay que repetir con
   `--all` hasta que casi ninguna fila mejore, también en CUDA: con compiladores en marcha `relu` en JAX salió en 0,52 ms, y sin
-  ellos en 0,38.
+  ellos en 0,38. En la última ronda mejoraban más de un 5 %: en CUDA 0 filas de CuPy, 4 de Burn, 11 de ONNX Runtime y 27 de JAX; en la CPU
+  4 de SciPy, 15 de ONNX Runtime, 16 de JAX y 46 de Burn (de 472); en Vulkan, 30 de Burn (de 448).
 - Cada tiempo es el mejor de hasta 15, después de dos que no cuentan. Compilar (`jit`, crear la sesión) queda fuera.
 - **TF32.** ONNX Runtime lo usa en CUDA si no se le dice lo contrario: un producto de 512 se aparta 3,2e-2 del exacto, y 3,3e-5 con
   `use_tf32=0`. JAX, según la tarjeta. Los dos se miden de las dos maneras, y en la tabla cuenta la más rápida, como en PyTorch.
@@ -77,7 +78,9 @@ python scripts/ops_ggml.py LLAMA_CPP target/release/examples/ggml cuda:0 cuda
 - **Hilos en la CPU:** cada librería con los suyos por defecto (forja, JAX y Burn, 20; ONNX Runtime, 10), y SciPy con 10, como PyTorch.
 - **ggml:** pesos de 4096x4096. En las GPU, 8 capas encadenadas, como en un modelo; en la CPU, una capa y 10 hilos en los dos lados.
   En CUDA y en Vulkan sobre la RTX, forja se mide en `f32` exacto y con TF32, y cuenta la más rápida. ggml redondea las activaciones a 8 bits
-  con pesos cuantizados, así que los resultados se comparan con un margen del 5 % del mayor.
+  con pesos cuantizados, así que los resultados se comparan con un margen del 5 % del mayor. `MXFP4` en CUDA pasa de ese margen desde
+  unas 30 filas (0,1 del mayor en una capa): sale como «distinto». Todo apunta a ggml, porque forja coincide con ggml en la CPU
+  (5e-7) y en Vulkan (4e-3).
 - **Falta la Radeon 880M:** su controlador se colgó el 25-12-2026 a las 10:37 y hace falta reiniciar. Sin medir: Burn y ggml en Vulkan.
 
 ## PyTorch en la Radeon 880M

@@ -113,6 +113,9 @@ La precisión importa: `log_softmax` y `logsumexp` dejan fuera de la suma el té
 
 ## Tiempos
 
+Cada operación contra PyTorch está en [OPERACIONES.md](OPERACIONES.md); contra JAX, ONNX Runtime, Burn, CuPy, SciPy y ggml, en
+[OPERACIONES-LIBRERIAS.md](OPERACIONES-LIBRERIAS.md), con un resumen por dispositivo.
+
 Mejor de 7 medidas, en milisegundos. Menos es mejor. Ryzen Zen 5 de 10 núcleos y RTX 5060 Ti. Cada medida termina leyendo un elemento del resultado, así que incluye esperar a la GPU, en forja-rs (`examples/bench`) y en PyTorch (sin TF32).
 
 | Operación | forja-rs CPU | PyTorch CPU | forja-rs CUDA | PyTorch CUDA | forja-rs Vulkan |

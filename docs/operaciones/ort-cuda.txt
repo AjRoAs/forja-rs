@@ -331,7 +331,7 @@ move pixel_unshuffle	1.0852
 move unfold 3x3	no existe
 move fold 3x3	no existe
 resize bilinear half	0.6345
-resize bilinear antialias half	distinto
+resize bilinear antialias half	0.7337
 recurrent GRU 2x512 bidirectional	18.2648
 recurrent RNN 2x512 bidirectional	6.8358
 recurrent GRU 2x1024 bidirectional	67.1561

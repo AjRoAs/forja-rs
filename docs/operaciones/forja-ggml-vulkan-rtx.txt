@@ -59,7 +59,7 @@ IQ1_M, 1 rows	0.0310
 IQ1_M, 16 rows	0.1250
 IQ1_M, 256 rows	0.4870
 IQ2_XXS, 1 rows	0.0370
-IQ2_XXS, 16 rows	0.1220
+IQ2_XXS, 16 rows	0.1210
 IQ2_XXS, 256 rows	0.4250
 IQ2_XS, 1 rows	0.0370
 IQ2_XS, 16 rows	0.1120
@@ -71,5 +71,5 @@ IQ3_XXS, 1 rows	0.0430
 IQ3_XXS, 16 rows	0.1430
 IQ3_XXS, 256 rows	0.4820
 IQ3_S, 1 rows	0.0440
-IQ3_S, 16 rows	0.1580
-IQ3_S, 256 rows	0.4900
+IQ3_S, 16 rows	0.1560
+IQ3_S, 256 rows	0.4890
