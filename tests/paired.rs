@@ -15,6 +15,12 @@ fn test_devices() -> Option<String> {
         .or(fixed.map(String::from))
 }
 
+/// Profiling on CUDA holds the launches back, and hangs if another thread waits for the device meanwhile.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn devices() -> Vec<Device> {
     let ids: Vec<String> = match test_devices() {
         Some(only) => only.split(',').map(String::from).collect(),
@@ -166,6 +172,7 @@ fn wide(v: &[f32], shape: &[usize]) -> Tensor {
 /// Every loss with every reduction, and its gradients, one input at a time and all at once.
 #[test]
 fn losses_match_their_composition_in_f64() {
+    let _one = one_at_a_time();
     let rng = &mut Rng::new(3);
     let reductions = [
         Reduction::None,
@@ -232,6 +239,7 @@ fn losses_match_their_composition_in_f64() {
 /// A NaN in the prediction reaches its loss and the mean, and infinities give what they should.
 #[test]
 fn losses_of_nan_and_infinity() {
+    let _one = one_at_a_time();
     for dev in devices() {
         // Shaders may take for granted that there are none.
         if dev.id().starts_with("gpu") || dev.id() == "webgl" {
@@ -275,6 +283,7 @@ fn losses_of_nan_and_infinity() {
 
 #[test]
 fn losses_of_nothing() {
+    let _one = one_at_a_time();
     for dev in devices() {
         let x = Tensor::zeros(&[0, 3], &dev);
         for &(name, _, f) in LOSSES {
@@ -293,6 +302,7 @@ fn losses_of_nothing() {
 /// What goes over rows, with few and many of them, short and long.
 #[test]
 fn rows_match_their_composition_in_f64() {
+    let _one = one_at_a_time();
     type Op = fn(&Tensor, &Tensor) -> Tensor;
     const OPS: &[(&str, Op)] = &[
         ("dot", |a, b| Tensor::einsum("bi,bi->b", &[a, b])),
@@ -353,6 +363,7 @@ fn rows_match_their_composition_in_f64() {
 /// Also with classes that do not exist, which a GPU counts without a right class.
 #[test]
 fn multi_margin_matches_its_composition_in_f64() {
+    let _one = one_at_a_time();
     let rng = &mut Rng::new(6);
     for dev in devices() {
         for [n, classes] in [[1, 1], [1, 9], [3, 1000], [700, 33], [40000, 2]] {
@@ -381,6 +392,7 @@ fn multi_margin_matches_its_composition_in_f64() {
 /// Diagonals go through strides and not through a list of positions.
 #[test]
 fn einsum_takes_diagonals() {
+    let _one = one_at_a_time();
     for dev in devices() {
         let x = Tensor::from_vec((0..150).map(|i| i as f32).collect(), &[6, 5, 5], &dev)
             .requires_grad();
@@ -410,6 +422,7 @@ fn einsum_takes_diagonals() {
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn one_pass_each() {
+    let _one = one_at_a_time();
     let kernels = ["cuda", "hip", "opencl", "gpu"];
     for dev in devices()
         .into_iter()
@@ -447,6 +460,7 @@ fn one_pass_each() {
 /// Half types go through `F32`.
 #[test]
 fn half_types() {
+    let _one = one_at_a_time();
     for dev in devices() {
         let x = Tensor::from_vec(vec![0.5, -1.0, 2.0], &[3], &dev)
             .to_dtype(DType::F16)
@@ -466,6 +480,7 @@ fn half_types() {
 /// Products with many rows of transposed weights, which the CPU cuts into parts.
 #[test]
 fn products_by_parts() {
+    let _one = one_at_a_time();
     let rng = &mut Rng::new(8);
     for dev in devices() {
         for [m, k, n] in [

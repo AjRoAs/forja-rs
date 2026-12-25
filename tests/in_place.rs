@@ -5,6 +5,12 @@ use forja::nn::Param;
 use forja::optim::{AdaGrad, Adam, AdamW, Optimizer, RmsProp, Sgd};
 use forja::{DType, Device, Grads, Rng, Status, Tensor};
 
+/// Profiling on CUDA holds the launches back, and hangs if another thread waits for the device meanwhile.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn devices() -> Vec<Device> {
     let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
         Ok(only) => only.split(',').map(String::from).collect(),
@@ -86,6 +92,7 @@ fn near(what: &str, got: &Tensor, want: &Tensor) {
 
 #[test]
 fn the_same_numbers_as_in_f64() {
+    let _one = one_at_a_time();
     let cpu = Device::cpu();
     for dev in devices() {
         for n in [1, 37, 50001] {
@@ -114,6 +121,7 @@ fn the_same_numbers_as_in_f64() {
 
 #[test]
 fn who_holds_an_old_value_keeps_it() {
+    let _one = one_at_a_time();
     for dev in devices() {
         for (name, make) in kinds() {
             let what = format!("{name} on {dev:?}");
@@ -151,6 +159,7 @@ fn who_holds_an_old_value_keeps_it() {
 /// Gradients belong to the weights they were taken from, also if the new ones are in the same memory.
 #[test]
 fn old_gradients_do_not_count_again() {
+    let _one = one_at_a_time();
     for dev in devices() {
         for (name, make) in kinds() {
             let w = Param::new(&Tensor::from_vec(vec![1.0, -2.0], &[2], &dev));
@@ -173,6 +182,7 @@ fn old_gradients_do_not_count_again() {
 /// The composed update gives the same numbers, so only the kernels tell whether it ran.
 #[test]
 fn one_pass_per_step() {
+    let _one = one_at_a_time();
     let kernels = ["cuda", "hip", "opencl", "gpu"];
     for dev in devices()
         .into_iter()
