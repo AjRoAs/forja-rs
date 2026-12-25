@@ -866,13 +866,14 @@ impl Gpu {
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
         };
         let own = key.starts_with(product::PRODUCT) || key.starts_with(implicit::IMPLICIT);
-        let module = if own {
-            // SAFETY: see `PRODUCT`.
-            unsafe { self.device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
+        let factor = key.starts_with(factor::FACTOR);
+        let module = if own || factor {
+            let checks = wgpu::ShaderRuntimeChecks::unchecked();
+            // SAFETY: see `PRODUCT` and `FACTOR`.
+            unsafe { self.device.create_shader_module_trusted(desc, checks) }
         } else {
             self.device.create_shader_module(desc)
         };
-        let factor = key.starts_with(factor::FACTOR);
         let layout = factor.then(|| {
             self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(key),

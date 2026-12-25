@@ -6,6 +6,9 @@ use crate::backend::factor::{
 };
 
 /// How the names of these shaders begin: as those of [`order::ORDER`], they need no cleared memory.
+/// They also go without the checks that wgpu adds, with which a QR of 4096 takes a fifth more: only
+/// shaders of this file have such a key, their loops end, and the same kernels in C use the same
+/// indices without checks.
 pub(super) const FACTOR: &str = "factor_";
 /// Items of a group with a panel of an LU, and of a QR.
 const TALL: usize = 512;

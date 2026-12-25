@@ -20,7 +20,7 @@ mod blocked {
     pub fn cholesky(_: &Tensor) -> Option<Tensor> {
         None
     }
-    pub fn qr(_: &Tensor) -> Option<Tensor> {
+    pub fn qr(_: &Tensor) -> Option<(Tensor, Tensor)> {
         None
     }
     pub fn lu(_: &Tensor, _: Option<&Tensor>, _: bool) -> Option<Lu> {
@@ -830,8 +830,19 @@ impl Tensor {
         let (_, m, n) = x.matrices("qr");
         let width = if reduced { m.min(n) } else { m };
         let from = x.detach();
-        let both = vendor_qr(&x)
-            .or_else(|| blocked::qr(&x))
+        let ty = self.float_result();
+        let ours = blocked::qr(&x);
+        if let Some((q, r)) = &ours
+            && (NO_GRAD.get() || !x.is_tracked())
+        {
+            return (q.to_dtype(ty), r.to_dtype(ty));
+        }
+        let joined = |(q, r): (Tensor, Tensor)| {
+            let flat = [q, r].map(|x| x.reshape(&[x.batch(), &[m * n]].concat()));
+            Tensor::cat(&[&flat[0], &flat[1]], -1)
+        };
+        let both = (ours.map(joined))
+            .or_else(|| vendor_qr(&x))
             .unwrap_or_else(|| by_type!(x, factor_qr(&x, width)));
         let both = x.on_cpu(both, move |y, g| {
             assert!(width <= n, "no gradient for the full QR factorization of a tall matrix, {m} x {n}: use the reduced one");
@@ -854,7 +865,6 @@ impl Tensor {
                 None => out,
             }
         });
-        let ty = self.float_result();
         let q = both.matrix_at(0, m, width);
         (
             q.to_dtype(ty),

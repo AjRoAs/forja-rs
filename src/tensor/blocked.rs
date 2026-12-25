@@ -232,8 +232,8 @@ impl Lu {
     }
 }
 
-/// `q` and `r` of one matrix, one after the other in a flat row.
-pub(super) fn qr(x: &Tensor) -> Option<Tensor> {
+/// `q` and `r` of one matrix.
+pub(super) fn qr(x: &Tensor) -> Option<(Tensor, Tensor)> {
     let (gpu, n) = takes(x, MOST_ROWS)?;
     let first = right_at(n);
     let w = lay_out(x, None, [n, row_length(n, Right::Identity), first, n])?;
@@ -244,7 +244,6 @@ pub(super) fn qr(x: &Tensor) -> Option<Tensor> {
     if !r.diagonal().to_vec().iter().all(fine) {
         return None;
     }
-    let parts = [w.narrow(1, first, n), r.triu(0)].map(|p| p.reshape(&[n * n]));
-    let shape = [x.batch(), &[2 * n * n]].concat();
-    Some(Tensor::cat(&[&parts[0], &parts[1]], 0).reshape(&shape))
+    let q = w.narrow(1, first, n).reshape(x.shape());
+    Some((q, r.triu(0).reshape(x.shape())))
 }

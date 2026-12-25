@@ -19,7 +19,7 @@
 //!
 //! QR has a sum over all the rows in every column ([`reflect`]), and what is left of a block of
 //! reflectors is `1 - v t v^T`: [`gather`] makes `v^T [v a]` by stretches of rows, [`triangle`] turns
-//! `v^T v` into `t`, [`weigh`] adds the stretches and multiplies them by it, and [`subtract`] does the
+//! `v^T v` into `t`, [`weigh`] (or [`weigh_two`]) adds the stretches and multiplies them by it, and [`subtract`] does the
 //! rest. `q` is made at the end, from the last block to the first.
 //!
 //! The kernels are written once, in C with a few macros, and [`Source::wgsl`] turns them into WGSL.
@@ -67,9 +67,17 @@ pub enum Kernel {
     Product,
     /// As `Panel`, for a QR.
     Reflect(usize, usize, usize),
-    Gather,
+    /// For one block of reflectors, or for two.
+    Gather(usize),
+    /// The same for a panel, of 16 reflectors at most.
+    GatherFew,
+    /// The weights for a panel of so many.
+    Solve(usize),
     Triangle,
+    Join,
     Weigh,
+    /// For two blocks, and whether it is for `q`.
+    WeighTwo(bool),
     Subtract,
 }
 
@@ -83,7 +91,11 @@ impl Kernel {
             Kernel::Rows => "factor_rows".into(),
             Kernel::Product => "factor_product".into(),
             Kernel::Reflect(rows, width, _) => format!("factor_reflect_{rows}_{width}"),
-            Kernel::Gather => "factor_gather".into(),
+            Kernel::Gather(blocks) => format!("factor_gather_{blocks}"),
+            Kernel::Join => "factor_join".into(),
+            Kernel::GatherFew => "factor_gather_few".into(),
+            Kernel::Solve(width) => format!("factor_solve_{width}"),
+            Kernel::WeighTwo(back) => format!("factor_weigh_two_{}", back as usize),
             Kernel::Triangle => "factor_triangle".into(),
             Kernel::Weigh => "factor_weigh".into(),
             Kernel::Subtract => "factor_subtract".into(),
@@ -99,7 +111,11 @@ impl Kernel {
             Kernel::Rows => rows(),
             Kernel::Product => product(),
             Kernel::Reflect(per_item, width, items) => reflect(per_item, width, items),
-            Kernel::Gather => gather(),
+            Kernel::Gather(blocks) => gather(blocks),
+            Kernel::Join => join(),
+            Kernel::GatherFew => gather_few(),
+            Kernel::Solve(width) => solve(width),
+            Kernel::WeighTwo(back) => weigh_two(back),
             Kernel::Triangle => triangle(),
             Kernel::Weigh => weigh(),
             Kernel::Subtract => subtract(),
@@ -246,13 +262,20 @@ const STRETCH: usize = 256;
 /// Vectors of 64 x 64 values, the unit in which a QR shares out its buffer.
 const SLOT: usize = BLOCK * BLOCK / 4;
 
-/// Where a QR of order `n` has the triangles (and one more, for panels), the weights and the
-/// stretches, in units of [`SLOT`], and the end.
+/// With more rows left than this, a QR applies its blocks of reflectors two by two: the products
+/// read the whole matrix each time, and that is what a large one waits for.
+const BY_TWO: usize = 1024;
+
+/// Where a QR of order `n` has the triangles (one for each block, and those that join two blocks), the weights and the stretches, in units of [`SLOT`], and the end.
 fn slots(n: usize) -> [usize; 3] {
     let blocks = n.div_ceil(BLOCK);
-    let weights = blocks + 1;
-    let stretches = weights + blocks;
-    [weights, stretches, stretches + blocks * n.div_ceil(STRETCH)]
+    let weights = 2 * blocks;
+    let stretches = weights + 2 * blocks;
+    [
+        weights,
+        stretches,
+        stretches + 2 * blocks * n.div_ceil(STRETCH),
+    ]
 }
 
 /// Words for the triangles and sums of a QR, for `tau` and for nothing.
@@ -266,7 +289,8 @@ pub fn qr_steps(n: usize, items: usize) -> Vec<Step> {
     let stride = row_length(n, Right::Identity) / 4;
     let first = right_at(n);
     let [weights, stretches, _] = slots(n);
-    let spare = weights - 1;
+    // The triangles that join two blocks come after the others.
+    let joined = n.div_ceil(BLOCK);
     let mut steps = Vec::new();
     let mut push = |kernel, params: &[usize], groups| {
         let params = [&[n, stride], params].concat();
@@ -276,77 +300,121 @@ pub fn qr_steps(n: usize, items: usize) -> Vec<Step> {
             groups,
         });
     };
+    type Push<'a> = &'a mut dyn FnMut(Kernel, &[usize], usize);
     // Applies the reflectors of `k..k + width` to columns, whose first ones are the reflectors
     // themselves if their triangle is still to be made.
-    let apply = |push: &mut dyn FnMut(Kernel, &[usize], usize),
-                 k: usize,
-                 width: usize,
-                 cols: [usize; 2],
-                 slot: usize,
-                 make: bool| {
+    let apply = |push: Push, k: usize, width: usize, cols: [usize; 2], slot: usize, make: bool| {
         let tiles = (cols[1] - cols[0]).div_ceil(BLOCK);
         let parts = (n - k).div_ceil(STRETCH);
+        let two = width > BLOCK;
+        let blocks = 1 + two as usize;
+        let sums = [parts, tiles * blocks, stretches];
         push(
-            Kernel::Gather,
+            Kernel::Gather(blocks),
             &[k, width, cols[0], cols[1], tiles, stretches],
             tiles * parts,
         );
-        if make {
+        if make && two {
+            // The first block has its triangle. That of the second is in its own columns.
+            let at = [parts, tiles * blocks, stretches + 3];
             push(
                 Kernel::Triangle,
-                &[k, width, slot, parts, tiles, stretches],
+                &[&[k + BLOCK, BLOCK, slot + 1], &at[..]].concat(),
+                1,
+            );
+            let at = [parts, tiles * blocks, stretches + 2];
+            push(
+                Kernel::Join,
+                &[&[k, slot, joined + slot], &at[..]].concat(),
+                1,
+            );
+        } else if make {
+            push(
+                Kernel::Triangle,
+                &[&[k, width, slot], &sums[..]].concat(),
                 1,
             );
         }
         let skip = if make { width } else { 0 };
-        if cols[1] - cols[0] > skip {
+        if cols[1] - cols[0] <= skip {
+            return;
+        }
+        if two {
+            push(
+                Kernel::WeighTwo(!make),
+                &[&[k, slot, joined + slot], &sums[..], &[weights]].concat(),
+                tiles,
+            );
+        } else {
             push(
                 Kernel::Weigh,
                 &[
-                    k,
-                    width,
-                    slot,
-                    parts,
-                    tiles,
-                    stretches,
-                    weights,
-                    skip,
-                    !make as usize,
-                ],
+                    &[k, width, slot],
+                    &sums[..],
+                    &[weights, skip, !make as usize],
+                ]
+                .concat(),
                 tiles,
             );
-            let down = (n - k).div_ceil(BLOCK);
-            push(
-                Kernel::Subtract,
-                &[k, width, cols[0], cols[1], tiles, weights],
-                tiles * down,
-            );
         }
+        // Whole tiles of reflectors have nothing to subtract.
+        let done = skip / BLOCK;
+        let left = tiles - done;
+        push(
+            Kernel::Subtract,
+            &[
+                k,
+                width,
+                cols[0] + done * BLOCK,
+                cols[1],
+                left,
+                weights + done * blocks,
+                blocks,
+            ],
+            left * (n - k).div_ceil(BLOCK),
+        );
     };
-    for block in (0..n).step_by(BLOCK) {
+    let by_two = |block: usize| n - block > BY_TWO;
+    let factor = |push: Push, block: usize| {
         let edge = (block + BLOCK).min(n);
         // One width for the whole block, so that its panels end where it does.
         let tall = (n - block).next_power_of_two().max(1024);
         let width = (PANEL / tall).min(16);
-        let mut k = block;
-        while k < edge {
+        for k in (block..edge).step_by(width) {
             push(Kernel::Reflect(tall / items, width, items), &[k], 1);
+            // The other columns of the block, which are 64 at most with those of the panel.
             if k + width < edge {
-                apply(&mut push, k, width, [k, edge], spare, true);
+                let parts = (n - k).div_ceil(STRETCH);
+                push(Kernel::GatherFew, &[k, width, k, edge, 1, stretches], parts);
+                push(Kernel::Solve(width), &[k, parts, stretches, weights], 1);
+                push(
+                    Kernel::Subtract,
+                    &[k, width, k, edge, 1, weights, 1],
+                    (n - k).div_ceil(BLOCK),
+                );
             }
-            k += width;
         }
-        apply(&mut push, block, BLOCK, [block, n], block / BLOCK, true);
+    };
+    let mut done = Vec::new();
+    let mut block = 0;
+    while block < n {
+        let slot = block / BLOCK;
+        factor(&mut push, block);
+        if by_two(block) {
+            let next = block + BLOCK;
+            apply(&mut push, block, BLOCK, [block, next + BLOCK], slot, true);
+            factor(&mut push, next);
+            apply(&mut push, block, 2 * BLOCK, [block, n], slot, true);
+            done.push((block, 2 * BLOCK));
+        } else {
+            apply(&mut push, block, BLOCK, [block, n], slot, true);
+            done.push((block, BLOCK));
+        }
+        block += done[done.len() - 1].1;
     }
-    for block in (0..n).step_by(BLOCK).rev() {
-        apply(
-            &mut push,
-            block,
-            BLOCK,
-            [first + block, first + n],
-            block / BLOCK,
-            false,
-        );
+    for (block, width) in done.into_iter().rev() {
+        let cols = [first + block, first + n];
+        apply(&mut push, block, width, cols, block / BLOCK, false);
     }
     steps
 }
@@ -448,9 +516,11 @@ const idx lane = LOCAL_ID, team = GROUP_ID;
         } else {
             ("u32", "u32")
         };
+        // Only the groups of a Cholesky read what others write in the same launch.
+        let shared = if self.atomic { "@coherent " } else { "" };
         let mut s = format!(
-            "@group(0) @binding(0) @coherent var<storage, read_write> {a}: array<vec4<f32>>;
-@group(0) @binding(1) @coherent var<storage, read_write> {b}: array<vec4<f32>>;
+            "@group(0) @binding(0) {shared}var<storage, read_write> {a}: array<vec4<f32>>;
+@group(0) @binding(1) {shared}var<storage, read_write> {b}: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> {c}: array<{state}>;
 @group(0) @binding(3) var<storage, read_write> {d}: array<{last}>;
 @group(0) @binding(4) var<uniform> p: array<vec4<u32>, 4>;
@@ -1559,17 +1629,19 @@ fn unit(v: &str, row: &str, col: &str) -> String {
     )
 }
 
-/// `v^T x` over [`STRETCH`] rows, for 64 columns of `x`. Parameters from 2 on: first reflector `k`,
-/// how many, columns of `x` from and to, tiles of 64 of them and where the results go. Columns of `x`
-/// that are reflectors count as such.
-fn gather() -> Source {
+/// `v^T x` over [`STRETCH`] rows, for 64 columns of `x` and one or two blocks of reflectors.
+/// Parameters from 2 on: first reflector `k`, how many, columns of `x` from and to, tiles of 64 of
+/// them and where the results go, one block after the other. Columns of `x` that are reflectors
+/// count as such.
+fn gather(blocks: usize) -> Source {
     let mut s = String::from(
         "idx n = PARAM(0); idx stride = PARAM(1); idx k = PARAM(2); idx width = PARAM(3); idx ends = (PARAM(5) + 3u) / 4u;
 idx tile = team % PARAM(6); idx part = team / PARAM(6); idx top = part * 256u;
 idx bi = lane / 16u; idx bj = lane % 16u; idx x0 = PARAM(4) + tile * 64u;
 ",
     );
-    put!(s, "{}", block("m"));
+    let names = &["m", "h"][..blocks];
+    names.iter().for_each(|m| put!(s, "{}", block(m)));
     put!(
         s,
         "for (idx base = 0u; base < 256u; base += 32u) {{ if (k + top + base < n) {{"
@@ -1579,31 +1651,143 @@ idx bi = lane / 16u; idx bj = lane % 16u; idx x0 = PARAM(4) + tile * 64u;
         s,
         "for (idx i = 0u; i < 2u; i++) {{ idx r = lane / 16u + i * 16u; idx row = top + base + r; idx at = (k + row) * stride;"
     );
-    put!(s, "float4 e = ZERO4; float4 f = ZERO4; idx c = bj * 4u;");
+    put!(s, "float4 f = ZERO4; idx c = bj * 4u;");
+    for b in 0..blocks {
+        put!(
+            s,
+            "float4 e{b} = ZERO4; idx c{b} = c + {}u; if (k + row < n && c{b} < width) {{ e{b} = w[at + (k + c{b}) / 4u]; if (row < width) {{ {} }} }}",
+            b * BLOCK,
+            unit(&format!("e{b}"), "row", &format!("c{b}"))
+        );
+        put!(s, "x[{}u + r * 16u + bj] = e{b};", b * 512);
+    }
     put!(
         s,
-        "if (k + row < n) {{ if (c < width) {{ e = w[at + k / 4u + bj]; if (row < width) {{ {} }} }}",
-        unit("e", "row", "c")
-    );
-    put!(
-        s,
-        "if (x0 / 4u + bj < ends) {{ f = w[at + x0 / 4u + bj]; if (x0 + c < k + width && row < width) {{ idx xc = x0 + c - k; {} }} }} }}",
+        "if (k + row < n && x0 / 4u + bj < ends) {{ f = w[at + x0 / 4u + bj]; if (x0 + c < k + width && row < width) {{ idx xc = x0 + c - k; {} }} }}",
         unit("f", "row", "xc")
     );
-    put!(s, "x[r * 16u + bj] = e; y[r * 16u + bj] = f; }}\nWAIT;");
+    put!(s, "y[r * 16u + bj] = f; }}\nWAIT;");
+    let products: String = (names.iter().enumerate())
+        .map(|(b, m)| {
+            format!(
+                "{{ float4 v = x[{}u + c + bi]; {}}} ",
+                b * 512,
+                accumulate(m, "+=", "v", "u")
+            )
+        })
+        .collect();
     put!(
         s,
-        "for (idx c = 0u; c < 512u; c += 16u) {{ float4 v = x[c + bi]; float4 u = y[c + bj]; {}}}\nWAIT;\n}} }}",
+        "for (idx c = 0u; c < 512u; c += 16u) {{ float4 u = y[c + bj]; {products}}}\nWAIT;\n}} }}"
+    );
+    put!(
+        s,
+        "idx to = (PARAM(7) + team * {blocks}u) * 1024u + bi * 64u + bj;"
+    );
+    for (b, m) in names.iter().enumerate() {
+        put!(
+            s,
+            "{}",
+            store("t", &format!("to + {}u", b * 1024), "16u", m)
+        );
+    }
+    Source {
+        items: 256,
+        shared: vec![("x", true, 512 * blocks), ("y", true, 512)],
+        buffers: BUFFERS,
+        atomic: false,
+        body: s,
+    }
+}
+
+/// As [`gather`] for a panel and the columns of its block. The items share out the rows of the group
+/// by fours, since here there are few groups and the sums are what takes time.
+fn gather_few() -> Source {
+    let mut s = String::from(
+        "idx n = PARAM(0); idx stride = PARAM(1); idx k = PARAM(2); idx width = PARAM(3); idx ends = (PARAM(5) + 3u) / 4u;
+idx top = team * 256u; idx e = lane / 64u; idx bi = lane / 16u % 4u; idx bj = lane % 16u;
+",
+    );
+    put!(s, "{}", block("m"));
+    // Eight rows of each of the four parts at a time: r is the row in `y`.
+    put!(s, "for (idx base = 0u; base < 64u; base += 8u) {{");
+    put!(
+        s,
+        "for (idx i = 0u; i < 2u; i++) {{ idx r = lane / 16u + i * 16u; idx row = top + r / 8u * 64u + base + r % 8u; idx at = (k + row) * stride + k / 4u + bj;"
+    );
+    put!(
+        s,
+        "float4 f = ZERO4; if (k + row < n && k / 4u + bj < ends) {{ f = w[at]; if (row < width && bj * 4u < width) {{ idx c = bj * 4u; {} }} }}",
+        unit("f", "row", "c")
+    );
+    put!(s, "y[r * 16u + bj] = f; }}\nWAIT;");
+    put!(
+        s,
+        "for (idx c = e * 128u; c < e * 128u + 128u; c += 16u) {{ float4 v = y[c + bi]; float4 u = y[c + bj]; {}}}\nWAIT;\n}}",
         accumulate("m", "+=", "v", "u")
     );
     put!(
         s,
-        "idx to = (PARAM(7) + team) * 1024u + bi * 64u + bj; {}",
-        store("t", "to", "16u", "m")
+        "{}WAIT;",
+        store("y", "e * 256u + bi * 64u + bj", "16u", "m")
+    );
+    put!(
+        s,
+        "if (e == 0u) {{ idx to = (PARAM(7) + team) * 1024u + bi * 64u + bj; {}}}",
+        four(|q| format!(
+            "t[to + {0}u] = y[bi * 64u + bj + {0}u] + y[bi * 64u + bj + {1}u] + y[bi * 64u + bj + {2}u] + y[bi * 64u + bj + {3}u]; ",
+            16 * q,
+            16 * q + 256,
+            16 * q + 512,
+            16 * q + 768
+        ))
     );
     Source {
         items: 256,
-        shared: vec![("x", true, 512), ("y", true, 512)],
+        shared: vec![("y", true, 1024)],
+        buffers: BUFFERS,
+        atomic: false,
+        body: s,
+    }
+}
+
+/// `t^T v^T x` for a panel, from the sums of [`gather_few`]. The inverse of `t^T` has `v^T v` below
+/// its diagonal and `1 / tau` on it, so an item solves for four columns. Parameters from 2 on: `k`,
+/// stretches, where they are, and where the result goes.
+fn solve(width: usize) -> Source {
+    let mut s = String::from(
+        "idx n = PARAM(0); idx k = PARAM(2); idx row = lane / 16u; idx bj = lane % 16u; float4 sum = ZERO4;
+",
+    );
+    put!(
+        s,
+        "if (row < {width}u) {{ for (idx i = 0u; i < PARAM(3); i++) {{ sum += t[(PARAM(4) + i) * 1024u + lane]; }} y[lane] = sum; }}\nWAIT;"
+    );
+    put!(s, "if (lane < 16u) {{");
+    for i in 0..width {
+        let before: String = (0..i)
+            .map(|j| format!(" - y[{}].{} * b{j}", j * 16 + i / 4, AXES[i % 4]))
+            .collect();
+        put!(
+            s,
+            "float tau{i} = 0.0f; if (k + {i}u < n) {{ tau{i} = AS_FLOAT(origin[k + {i}u]); }} float4 b{i} = tau{i} * (y[{}u + lane]{before});",
+            i * 16
+        );
+    }
+    // The panel itself is done.
+    put!(s, "idx to = PARAM(5) * 1024u + lane;");
+    for i in 0..width {
+        put!(
+            s,
+            "t[to + {}u] = SELECT(b{i}, ZERO4, lane < {}u);",
+            i * 16,
+            width / 4
+        );
+    }
+    put!(s, "}}");
+    Source {
+        items: 256,
+        shared: vec![("y", true, 256)],
         buffers: BUFFERS,
         atomic: false,
         body: s,
@@ -1745,8 +1929,119 @@ fn weigh() -> Source {
     }
 }
 
+/// Loads the factor at `slot` of `t` into `x`, where `x[c * 16 + r / 4]` has four of its rows in
+/// column `c`: those of its transpose, or its own.
+fn factor_rows(slot: &str, own: bool) -> String {
+    let at = if own {
+        "bj * 64u + bi"
+    } else {
+        "bi * 64u + bj"
+    };
+    format!(
+        "{{ idx at = ({slot}) * 1024u + {at}; {}{}{} {}}}",
+        block("b"),
+        four(|q| format!("b{q} = t[at + {}u]; ", 16 * q)),
+        if own { transpose("b") } else { String::new() },
+        store("x", "bi * 64u + bj", "16u", "b")
+    )
+}
+
+/// What is above the diagonal of the triangle of two blocks of reflectors, `-t1 (v1^T v2) t2`.
+/// Parameters from 3 on: where `t1` is, with `t2` after it, where the result goes, stretches, how
+/// far apart they are and where `v1^T v2` is in the first one.
+fn join() -> Source {
+    let mut s = String::from("idx bi = lane / 16u; idx bj = lane % 16u;\n");
+    put!(s, "{}{}{}", block("m"), block("g"), block("h"));
+    put!(
+        s,
+        "for (idx i = 0u; i < PARAM(5); i++) {{ idx at = (PARAM(7) + i * PARAM(6)) * 1024u + bi * 64u + bj; {}}}",
+        four(|q| format!("g{q} += t[at + {}u]; ", 16 * q))
+    );
+    put!(s, "{}", store("y", "bi * 64u + bj", "16u", "g"));
+    put!(s, "{}\nWAIT;", factor_rows("PARAM(3)", true));
+    let product = |m: &str, op: &str| {
+        format!(
+            "for (idx c = 0u; c < 64u; c++) {{ float4 v = x[c * 16u + bi]; float4 u = y[c * 16u + bj]; {}}}\nWAIT;",
+            accumulate(m, op, "v", "u")
+        )
+    };
+    put!(s, "{}", product("h", "+="));
+    put!(
+        s,
+        "{} {}",
+        transpose("h"),
+        store("x", "bj * 64u + bi", "16u", "h")
+    );
+    put!(
+        s,
+        "{{ idx at = (PARAM(3) + 1u) * 1024u + bi * 64u + bj; {}}}\nWAIT;",
+        four(|q| format!("y[bi * 64u + bj + {0}u] = t[at + {0}u]; ", 16 * q))
+    );
+    put!(s, "{}", product("m", "-="));
+    put!(
+        s,
+        "idx to = PARAM(4) * 1024u + bi * 64u + bj; {}",
+        store("t", "to", "16u", "m")
+    );
+    Source {
+        items: 256,
+        shared: vec![("x", true, 1024), ("y", true, 1024)],
+        buffers: BUFFERS,
+        atomic: false,
+        body: s,
+    }
+}
+
+/// As [`weigh`] for two blocks of reflectors: `[t1 t12; 0 t2]`, or its transpose, times the sums.
+/// Parameters from 3 on: where `t1` is, with `t2` after it, where `t12` is, stretches, how far apart
+/// they are, where they are, and where the results go.
+fn weigh_two(back: bool) -> Source {
+    let mut s = String::from("idx bi = lane / 16u; idx bj = lane % 16u;\n");
+    put!(s, "{}{}", block("m"), block("h"));
+    let sums = |b: usize| {
+        format!(
+            "{{ {}for (idx i = 0u; i < PARAM(5); i++) {{ idx at = (PARAM(7) + i * PARAM(6) + team * 2u + {b}u) * 1024u + bi * 64u + bj; {}}} {}}}",
+            block("g"),
+            four(|q| format!("g{q} += t[at + {}u]; ", 16 * q)),
+            store("y", "bi * 64u + bj", "16u", "g")
+        )
+    };
+    // Which sums, by which factor, and which result they are part of.
+    let middle = if back { (1, "m") } else { (0, "h") };
+    let mut loaded = 2;
+    for (b, slot, to) in [
+        (0, "PARAM(3)", "m"),
+        (middle.0, "PARAM(4)", middle.1),
+        (1, "PARAM(3) + 1u", "h"),
+    ] {
+        if loaded != b {
+            put!(s, "{}", sums(b));
+            loaded = b;
+        }
+        put!(s, "{}\nWAIT;", factor_rows(slot, back));
+        put!(
+            s,
+            "for (idx c = 0u; c < 64u; c++) {{ float4 v = x[c * 16u + bi]; float4 u = y[c * 16u + bj]; {}}}\nWAIT;",
+            accumulate(to, "+=", "v", "u")
+        );
+    }
+    put!(
+        s,
+        "idx to = (PARAM(8) + team * 2u) * 1024u + bi * 64u + bj; {}{}",
+        store("t", "to", "16u", "m"),
+        store("t", "to + 1024u", "16u", "h")
+    );
+    Source {
+        items: 256,
+        shared: vec![("x", true, 1024), ("y", true, 1024)],
+        buffers: BUFFERS,
+        atomic: false,
+        body: s,
+    }
+}
+
 /// `x -= v y` for the `y` of [`weigh`], by tiles of 64 x 64. Parameters from 2 on: `k`, reflectors,
-/// columns from and to, tiles in a row, and where `y` is.
+/// columns from and to, tiles in a row, where `y` is, and for how many blocks of reflectors.
 fn subtract() -> Source {
     let mut s = String::from(
         "idx n = PARAM(0); idx stride = PARAM(1); idx k = PARAM(2); idx width = PARAM(3); idx ends = (PARAM(5) + 3u) / 4u;
@@ -1778,7 +2073,7 @@ idx bi = lane / 16u; idx bj = lane % 16u;
     );
     put!(
         s,
-        "idx at = (PARAM(7) + tile) * 1024u + part * 16u + lane; y[lane] = t[at]; y[lane + 256u] = t[at + 256u];\nWAIT;"
+        "idx at = (PARAM(7) + tile * PARAM(8)) * 1024u + part * 16u + lane; y[lane] = t[at]; y[lane + 256u] = t[at + 256u];\nWAIT;"
     );
     put!(
         s,

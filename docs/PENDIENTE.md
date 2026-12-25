@@ -125,7 +125,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 
 Tiempos en [COMPARATIVA.md](COMPARATIVA.md#transformadas-de-fourier).
 
-- **Una matriz grande en la RTX por Vulkan u OpenCL:** `qr` de 4096 va entre 1,4 y 2,3 veces por detrás de PyTorch con CUDA, y `solve` y `det` de 4096 entre 1,2 y 1,5 (con la máquina cargada). `svd` y `qr` de matrices rectangulares se calculan en la CPU.
+- **Una matriz grande en la RTX por Vulkan u OpenCL:** `qr` de 4096 va 1,4 veces por detrás de PyTorch con CUDA en Vulkan, y `solve` y `det` de 4096 entre 1,2 y 1,5 en los dos (con la máquina cargada). `svd` y `qr` de matrices rectangulares se calculan en la CPU.
 - **Factorizar en la GPU** (`src/backend/factor.rs`): solo probado en una NVIDIA, y solo ahí se usa. Faltan otras GPU dedicadas, y elegir en silencio el orden mínimo (`LEAST` en `src/tensor/blocked.rs`).
 - **Lotes de 32x32 en Vulkan sobre la RTX:** `cholesky`, `solve` y `det` van entre 1,4 y 1,9 veces por detrás de PyTorch con CUDA. Los kernels tardan de 20 a 40 µs; el resto es esperar a la GPU, unos 45 µs por lectura, y hacen falta dos.
 - **Autovalores y mínimos cuadrados** (`eigh`, `lstsq`): no están. Burn tampoco los tiene.
