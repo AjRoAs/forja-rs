@@ -492,6 +492,70 @@ fn small_batches_with_awkward_pivots() {
     }
 }
 
+/// Batches of small matrices, which CUDA leaves to cuSOLVER: every shape around its limits, and
+/// batches with a matrix that it must not get, because its vectors would not be orthogonal.
+#[test]
+fn small_batches_of_singular_values() {
+    let cpu = Device::cpu();
+    for (m, n) in [
+        (2, 2),
+        (5, 3),
+        (3, 5),
+        (17, 32),
+        (32, 17),
+        (32, 32),
+        (33, 33),
+        (1, 4),
+    ] {
+        let count = 9;
+        let good = random(&[count, m, n], 41, DType::F32);
+        let with = |f: &dyn Fn(usize, usize, f32) -> f32| {
+            let mut v = good.to_vec();
+            for (at, v) in v[3 * m * n..4 * m * n].iter_mut().enumerate() {
+                *v = f(at / n, at % n, *v);
+            }
+            Tensor::from_vec(v, &[count, m, n], &cpu)
+        };
+        let cases = [
+            ("random", good.clone()),
+            ("large", &good * 1e15),
+            ("tiny", &good * 1e-15),
+            ("zeros", with(&|_, _, _| 0.0)),
+            ("ones", with(&|_, _, _| 1.0)),
+            ("identity", with(&|r, c, _| (r == c) as u32 as f32)),
+            (
+                "empty column",
+                with(&|_, c, v| if c == 0 { 0.0 } else { v }),
+            ),
+            ("graded", with(&|r, c, v| v * 10f32.powi(-((r + c) as i32)))),
+        ];
+        for dev in devices() {
+            for (name, a) in &cases {
+                let what = format!("{name} {m}x{n} on {}", dev.id());
+                let want = a.svd().1;
+                let (u, s, vt) = a.to_device(&dev).svd();
+                let (u, s, vt) = (u.to_device(&cpu), s.to_device(&cpu), vt.to_device(&cpu));
+                let k = m.min(n);
+                let top = largest(&want);
+                // As in the other tests of `f32`: cuSOLVER rotates in that type.
+                let tol = 1.2e-7 * 60.0 * (m.max(n) as f64).sqrt();
+                small(&what, &(&s - &want), tol * top);
+                small(
+                    &what,
+                    &(&(&u * &s.unsqueeze(-2)).matmul(&vt) - a),
+                    tol * top,
+                );
+                small(&what, &(&t(&u).matmul(&u) - &eye_like(&u, k)), tol);
+                small(&what, &(&vt.matmul(&t(&vt)) - &eye_like(&u, k)), tol);
+            }
+            let nan = with(&|_, _, _| f32::NAN).to_device(&dev).svd().1.to_vec();
+            let k = m.min(n);
+            assert!(nan[3 * k..4 * k].iter().all(|v| v.is_nan()));
+            assert!(nan[..3 * k].iter().all(|v| v.is_finite()));
+        }
+    }
+}
+
 #[test]
 fn pivoted_odd_systems() {
     for dev in devices() {

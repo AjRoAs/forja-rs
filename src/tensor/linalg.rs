@@ -110,6 +110,29 @@ fn vendor_many(x: &Tensor, b: Option<&Tensor>) -> Option<Tensor> {
     }
 }
 
+/// `u`, `s` and `v^T` of many small matrices through cuSOLVER, as [`factor_svd`].
+fn vendor_svd(x: &Tensor) -> Option<Tensor> {
+    #[cfg(feature = "native")]
+    {
+        let (count, m, n) = x.matrices("svd");
+        let sizes = 2..=32;
+        if x.dtype() != DType::F32 || count < 8 || !sizes.contains(&m) || !sizes.contains(&n) {
+            return None;
+        }
+        let dev = x.device();
+        let all = dev
+            .native()?
+            .svd_batched(&dev.settled(x.buffer()), count, m, n)?;
+        let shape = [x.batch(), &[m.min(n) * (m + 1 + n)]].concat();
+        Some(Tensor::leaf(dev, all, shape, false))
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        let _ = x;
+        None
+    }
+}
+
 /// Through cuSOLVER and cuBLAS.
 fn vendor_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
     #[cfg(feature = "native")]
@@ -828,13 +851,14 @@ impl Tensor {
     /// decreasing order and `vt` `[.., k, n]`, where `k` is the smaller of `m` and `n`. As
     /// `torch.linalg.svd(full_matrices=False)`, up to the sign of each pair of singular vectors.
     ///
-    /// Computed in the type of the tensor, small matrices in `F64`. The gradient of `u` and `vt` is not finite where two
-    /// singular values are equal, that of `s` always is.
+    /// Computed in the type of the tensor, small matrices in `F64` (but for batches on CUDA). The
+    /// gradient of `u` and `vt` is not finite where two singular values are equal, that of `s`
+    /// always is.
     pub fn svd(&self) -> (Tensor, Tensor, Tensor) {
         let x = self.to_float();
         let (_, m, n) = x.matrices("svd");
         let k = m.min(n);
-        let all = by_type!(x, factor_svd(&x));
+        let all = vendor_svd(&x).unwrap_or_else(|| by_type!(x, factor_svd(&x)));
         let all = x.on_cpu(all, move |y, g| {
             let part = |y: &Tensor| {
                 (
