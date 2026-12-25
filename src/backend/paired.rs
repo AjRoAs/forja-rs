@@ -166,8 +166,8 @@ fn real(k: u32) -> f32 { return bitcast<f32>(param(k)); }
 ";
 
 /// The kernels, in the order of [`Which`].
-fn all() -> &'static [Kernel; 6] {
-    static ALL: OnceLock<[Kernel; 6]> = OnceLock::new();
+fn all() -> &'static [Kernel; 7] {
+    static ALL: OnceLock<[Kernel; 7]> = OnceLock::new();
     ALL.get_or_init(|| {
         #[cfg(feature = "gpu")]
         let functions = [super::gpu::LN_FN, FUNCTIONS].concat();
@@ -271,6 +271,15 @@ fn all() -> &'static [Kernel; 6] {
         }
         o[i] = a[select(0u, row, param(4u) != 0u)] * real(3u) * y;",
             ),
+            make(
+                "paired_mix",
+                cpu::mix,
+                &["f32"; 3],
+                "
+        var y = real(0u) * a[i] + real(1u) * b[i];
+        if (real(2u) != 0.0) { y += real(2u) * c[i]; }
+        o[i] = y;",
+            ),
         ]
     })
 }
@@ -295,6 +304,8 @@ pub(crate) enum Which {
     /// Of `g`, the scores, the classes and the sum of the slopes of each row. Params: classes, [`Over`],
     /// margin, scale, 1 if `g` has an element for each row.
     MarginGrad,
+    /// `u a + v b + w c`, without looking at `c` if `w` is 0. Params: `u`, `v`, `w`.
+    Mix,
 }
 
 pub(crate) fn kernel(which: Which) -> &'static Kernel {
@@ -362,6 +373,7 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
                 && inputs[2] >= out / n
                 && inputs[3] >= out / n
         }
+        ("paired_mix", 3, 3) => each(out),
         _ => return None,
     })
 }

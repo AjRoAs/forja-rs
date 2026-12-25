@@ -501,3 +501,54 @@ fn products_by_parts() {
         }
     }
 }
+
+/// Both kinds along every axis, with ties, a value far above the rest wherever a maximum could be lost, and one
+/// that leaves a logarithm of 1e-8.
+#[test]
+fn softmax_along_any_axis_matches_f64() {
+    let _one = one_at_a_time();
+    let rng = &mut Rng::new(9);
+    for dev in devices() {
+        for shape in [
+            [1, 1, 1],
+            [3, 1, 7],
+            [5, 300, 1],
+            [2, 257, 3],
+            [70, 10, 33],
+            [1, 5000, 2],
+        ] {
+            let n: usize = shape.iter().product();
+            let mut x = Tensor::randn(&[n], rng, &Device::cpu()).to_vec();
+            for at in [0, n / 3, n - 1] {
+                x[at] = 95.0;
+            }
+            if n > 40 {
+                (x[7], x[8]) = (18.0, 18.0);
+            }
+            let (a, b) = (Tensor::from_vec(x.clone(), &shape, &dev), wide(&x, &shape));
+            for axis in 0..3 {
+                let what = format!("{shape:?} along {axis}");
+                near(&what, &a.softmax(axis), &b.softmax(axis), 1e-6);
+                near(
+                    &format!("log, {what}"),
+                    &a.log_softmax(axis),
+                    &b.log_softmax(axis),
+                    2e-6,
+                );
+            }
+        }
+        // The largest is almost certain: its logarithm is minus the sum of the others.
+        let x = Tensor::from_vec(vec![0.0, 18.0, -1.0, 18.0, 0.0, -1.0], &[2, 3], &dev);
+        let want = -((-18f64).exp() + (-19f64).exp()).ln_1p();
+        for (y, at) in [
+            (x.log_softmax(1), [1, 3]),
+            (x.transpose(0, 1).log_softmax(0).transpose(0, 1), [1, 3]),
+        ] {
+            let y = y.to_vec();
+            for i in at {
+                let error = (f64::from(y[i]) - want).abs();
+                assert!(error < 1e-6 * want.abs(), "{} for {want} on {dev:?}", y[i]);
+            }
+        }
+    }
+}

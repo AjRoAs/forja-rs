@@ -27,6 +27,7 @@ mod conv;
 mod layers;
 mod recurrent;
 mod resample;
+mod softmax;
 mod winograd;
 mod few;
 mod packed;
@@ -2624,8 +2625,14 @@ fn key(line: u32, at: u32) -> i32 { return keys[line + item(line, at)]; }
 
     /// A workgroup per row, whose invocations find the maximum and the sum together.
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
-        if inner != 1 || log || outer * n == 0 {
+        if outer * n * inner == 0 {
             return None;
+        }
+        if inner != 1 {
+            return self.softmax_columns(a, [outer, n, inner], log);
+        }
+        if log {
+            return Some(self.log_softmax_rows(a, outer, n));
         }
         let x = outer.min(MAX_GROUPS);
         let size = [x as u32, outer.div_ceil(x) as u32, 1];

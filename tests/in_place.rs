@@ -2,7 +2,7 @@
 //! are updated by basic operations, and nobody who holds an old value sees it change.
 
 use forja::nn::Param;
-use forja::optim::{AdaGrad, Adam, AdamW, Optimizer, RmsProp, Sgd};
+use forja::optim::{AdaGrad, Adam, AdamW, Muon, Optimizer, RmsProp, Sgd};
 use forja::{DType, Device, Grads, Rng, Status, Tensor};
 
 /// Profiling on CUDA holds the launches back, and hangs if another thread waits for the device meanwhile.
@@ -152,6 +152,47 @@ fn who_holds_an_old_value_keeps_it() {
                 "{what}"
             );
             assert_ne!(w.get().to_vec(), old, "{what}");
+        }
+    }
+}
+
+/// Matrices of one shape go together: the same as each with an optimizer of its own.
+#[test]
+fn muon_together_and_apart() {
+    let _one = one_at_a_time();
+    for dev in devices() {
+        let rng = &mut Rng::new(7);
+        let shapes = [[8, 8], [33, 5], [8, 8], [5, 33], [33, 5], [8, 8], [5, 70]];
+        let start = shapes.map(|s| Tensor::randn(&s, rng, &dev));
+        let grads: Vec<_> = (0..3).map(|_| shapes.map(|s| Tensor::randn(&s, rng, &dev))).collect();
+        let make = || start.clone().map(|t| Param::new(&t));
+        let (one, each) = (make(), make());
+        let named = |p: &Param, i: usize| (i.to_string(), p.clone());
+        let mut together = Muon::new(one.iter().enumerate().map(|(i, p)| named(p, i)).collect(), 0.02);
+        let mut apart: Vec<_> = each.iter().enumerate().map(|(i, p)| Muon::new(vec![named(p, i)], 0.02)).collect();
+        for (round, g) in grads.iter().enumerate() {
+            let given = |params: &[Param]| {
+                let mut all = Grads::new();
+                for (i, (p, g)) in params.iter().zip(g).enumerate() {
+                    // One without a gradient, whose steps fall behind.
+                    if (round, i) != (1, 2) {
+                        all.insert(&p.get(), g.clone());
+                    }
+                }
+                all
+            };
+            together.step(&given(&one));
+            let own = given(&each);
+            apart.iter_mut().for_each(|o| o.step(&own));
+        }
+        for (i, (a, b)) in one.iter().zip(&each).enumerate() {
+            near(&format!("matrix {i} on {dev:?}"), &a.get(), &b.get());
+        }
+        let state = together.state();
+        for (i, o) in apart.iter().enumerate() {
+            for (k, want) in o.state() {
+                near(&format!("{k} of {i} on {dev:?}"), &state[&k], &want);
+            }
         }
     }
 }

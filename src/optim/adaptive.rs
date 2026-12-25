@@ -3,9 +3,10 @@
 //! compare against.
 
 use std::prelude::v1::*;
-use super::{Rule, Slots, l2, per_parameter};
+use super::{Given, Rule, Slots, l2, per_parameter};
 use crate::backend::Step;
 use crate::nn::Param;
+use crate::tensor::paired::mix;
 use crate::{DType, Tensor};
 
 per_parameter!(AdaGrad, RmsProp, Adafactor, Lamb, Adan, Lion, Muon);
@@ -455,18 +456,29 @@ impl Muon {
     }
 
     /// Approximately `U Vᵀ` for `G = U S Vᵀ`.
+    /// Of each matrix of `[count, rows, cols]`.
     fn orthogonalize(&self, g: &Tensor) -> Tensor {
-        let tall = g.shape()[0] > g.shape()[1];
-        let mut x = if tall { g.transpose(0, 1) } else { g.clone() };
-        let norm = x.square().sum().sqrt().maximum(&scalar(self.eps, g));
-        x = &x / &norm;
+        let &[count, rows, cols] = g.shape() else { unreachable!("three axes") };
+        let tall = rows > cols;
+        let mut x = if tall { g.transpose(1, 2) } else { g.clone() };
+        let norm = x.square().reshape(&[count, rows * cols]).sum_axis(1).sqrt();
+        x = &x / &norm.maximum(&scalar(self.eps, g)).reshape(&[count, 1, 1]);
         let (a, b, c) = self.ns_coefficients;
+        // With `G = x x^T`, `(b G + c G^2) x` is `b G x + c G (G x)`: also three products, and one pass to add up
+        // instead of three. With many more columns than rows `G^2` is the smaller product.
+        let square = rows.max(cols) <= 2 * rows.min(cols);
         for _ in 0..self.ns_steps {
-            let gram = x.matmul(&x.transpose(0, 1));
-            let poly = &(&gram * b) + &(gram.matmul(&gram) * c);
-            x = &(&x * a) + &poly.matmul(&x);
+            let gram = x.matmul_transposed(&x, false, true);
+            x = if square {
+                let once = gram.matmul(&x);
+                mix([&x, &once, &gram.matmul(&once)], [a, b, c])
+            } else {
+                let poly = mix([&gram, &gram.matmul(&gram), &gram], [b, c, 0.0]);
+                let more = poly.matmul(&x);
+                mix([&x, &more, &x], [a, 1.0, 0.0])
+            };
         }
-        if tall { x.transpose(0, 1) } else { x }
+        if tall { x.transpose(1, 2) } else { x }
     }
 }
 
@@ -474,23 +486,46 @@ impl Rule for Muon {
     fn names(&self) -> &'static [&'static str] {
         &["momentum_buffer"]
     }
-    fn update(&self, p: &Tensor, g: &Tensor, _: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+    fn update(&self, p: &Tensor, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+        let given = Given { p: p.clone(), g: g.clone(), t, bufs: bufs.to_vec() };
+        self.update_all(&[given]).pop().unwrap()
+    }
+    /// One product of small matrices does not fill a GPU.
+    fn together(&self, shape: &[usize]) -> usize {
+        /// Elements in a batch, which is copied.
+        const MOST: usize = 1 << 24;
+        (MOST / shape.iter().product::<usize>().max(1)).max(1)
+    }
+    fn update_all(&self, all: &[Given]) -> Vec<(Tensor, Vec<Tensor>)> {
         let m = self.momentum;
-        let buf = match bufs {
-            [b] => &(b * m) + &(g * (1.0 - m)),
-            _ => g * (1.0 - m),
-        };
-        let update = match self.nesterov {
-            true => &(g * (1.0 - m)) + &(&buf * m),
-            false => buf.clone(),
-        };
-        let x = self.orthogonalize(&update);
-        let (rows, cols) = (p.shape()[0] as f32, p.shape()[1] as f32);
+        let shape = all[0].p.shape();
+        let (rows, cols) = (shape[0], shape[1]);
+        let (updates, bufs): (Vec<Tensor>, Vec<Tensor>) = all
+            .iter()
+            .map(|Given { g, bufs, .. }| {
+                let buf = match &bufs[..] {
+                    [b] => mix([b, g, g], [m, 1.0 - m, 0.0]),
+                    _ => g * (1.0 - m),
+                };
+                let update = match self.nesterov {
+                    true => mix([g, &buf, g], [1.0 - m, m, 0.0]),
+                    false => buf.clone(),
+                };
+                (update.reshape(&[1, rows, cols]), buf)
+            })
+            .unzip();
+        let x = self.orthogonalize(&Tensor::cat(&updates.iter().collect::<Vec<_>>(), 0));
+        let (r, c) = (rows as f32, cols as f32);
         let ratio = match self.adjust_lr {
-            MuonLr::Original => (rows / cols).max(1.0).sqrt(),
-            MuonLr::MatchRmsAdamW => 0.2 * rows.max(cols).sqrt(),
+            MuonLr::Original => (r / c).max(1.0).sqrt(),
+            MuonLr::MatchRmsAdamW => 0.2 * r.max(c).sqrt(),
         };
-        let p = p * (1.0 - self.lr * self.weight_decay);
-        (&p - &(&x * (self.lr * ratio)), vec![buf])
+        let keep = 1.0 - self.lr * self.weight_decay;
+        let each = all.iter().zip(bufs).enumerate();
+        each.map(|(i, (Given { p, .. }, buf))| {
+            let x = x.narrow(0, i, 1).reshape(&[rows, cols]);
+            (mix([p, &x, p], [keep, -self.lr * ratio, 0.0]), vec![buf])
+        })
+        .collect()
     }
 }

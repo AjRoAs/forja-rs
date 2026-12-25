@@ -515,6 +515,25 @@ pub(super) fn rows_grad(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
     });
 }
 
+#[inline(always)]
+fn mix_all<const F: bool>([a, b, c]: Three, [u, v, w]: [f32; 3], out: &mut [f32]) {
+    let each = out.iter_mut().zip(a).zip(b);
+    if w == 0.0 {
+        return each.for_each(|((o, &a), &b)| *o = ma::<F>(u, a, v * b));
+    }
+    each.zip(c)
+        .for_each(|(((o, &a), &b), &c)| *o = ma::<F>(u, a, ma::<F>(v, b, w * c)));
+}
+widest_fma!(mix_all_best, mix_all, (x: Three, by: [f32; 3], out: &mut [f32]));
+
+pub(super) fn mix(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
+    let x = [0, 1, 2].map(|i| floats(inputs[i]));
+    let by = [0, 1, 2].map(|i| f32::from_bits(params[i]));
+    in_parts(bytemuck::cast_slice_mut(out), 1, |start, out| {
+        mix_all_best(x.map(|x| &x[start..][..out.len()]), by, out);
+    });
+}
+
 /// What of `Over`, by its number.
 #[inline(always)]
 fn over<const WHAT: u32>(v: f32) -> f32 {

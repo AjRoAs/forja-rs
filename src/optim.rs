@@ -62,6 +62,14 @@ trait Rule {
     /// `F64`. `t` counts this parameter's
     /// steps, this one included. `bufs` is empty on the first step.
     fn update(&self, p: &Tensor, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>);
+    /// How many parameters of this shape are worth updating together with [`Rule::update_all`].
+    fn together(&self, _shape: &[usize]) -> usize {
+        1
+    }
+    /// [`Rule::update`] of several parameters of one shape, type and device.
+    fn update_all(&self, all: &[Given]) -> Vec<(Tensor, Vec<Tensor>)> {
+        all.iter().map(|x| self.update(&x.p, &x.g, x.t, &x.bufs)).collect()
+    }
     /// The same update after the first step, for backends that do it in place, if they have it.
     fn in_place(&self, _t: i32) -> Option<Step> {
         None
@@ -86,6 +94,14 @@ struct Slot {
     master: Option<Tensor>,
 }
 
+/// What [`Rule::update`] takes.
+struct Given {
+    p: Tensor,
+    g: Tensor,
+    t: i32,
+    bufs: Vec<Tensor>,
+}
+
 impl Slots {
     fn new(params: Vec<(String, Param)>) -> Slots {
         let params = params.into_iter().map(|(name, param)| Slot {
@@ -104,7 +120,10 @@ impl Slots {
     fn step(&mut self, rule: &dyn Rule, grads: &Grads) {
         let _part = crate::profile::named("optimizer");
         no_grad(|| {
-            for s in &mut self.params {
+            // Parameters that wait for others of their shape.
+            let mut waiting: Vec<(Vec<usize>, Vec<Given>)> = Vec::new();
+            for i in 0..self.params.len() {
+                let s = &mut self.params[i];
                 let p = s.param.get();
                 let Some(g) = grads.get(&p) else { continue };
                 let (lane, device) = (p.float_lane(), p.device());
@@ -135,13 +154,46 @@ impl Slots {
                     false => s.bufs.iter().map(|b| b.to_device(device).to_dtype(lane)).collect(),
                 };
                 s.step += 1;
-                let (w, bufs) = rule.update(&w, &g, s.step, &bufs);
-                let kept = self.state_dtype.unwrap_or(lane);
-                s.bufs = bufs.iter().map(|b| b.to_dtype(kept)).collect();
-                s.master = (self.master && p.dtype() != lane).then(|| w.clone());
-                s.param.set(&w);
+                let given = Given { p: w, g, t: s.step, bufs };
+                let most = rule.together(p.shape());
+                if most <= 1 {
+                    let (w, bufs) = rule.update(&given.p, &given.g, given.t, &given.bufs);
+                    self.keep(i, w, &bufs);
+                    continue;
+                }
+                let like = |x: &Given| {
+                    x.p.shape() == given.p.shape() && x.p.dtype() == lane && x.p.device() == given.p.device()
+                };
+                let at = waiting.iter().position(|(_, all)| like(&all[0])).unwrap_or_else(|| {
+                    waiting.push(Default::default());
+                    waiting.len() - 1
+                });
+                waiting[at].0.push(i);
+                waiting[at].1.push(given);
+                if waiting[at].0.len() == most {
+                    let (ids, all) = waiting.swap_remove(at);
+                    self.update_all(rule, &ids, &all);
+                }
+            }
+            for (ids, all) in waiting {
+                self.update_all(rule, &ids, &all);
             }
         })
+    }
+
+    fn update_all(&mut self, rule: &dyn Rule, ids: &[usize], all: &[Given]) {
+        for (&i, (w, bufs)) in ids.iter().zip(rule.update_all(all)) {
+            self.keep(i, w, &bufs);
+        }
+    }
+
+    /// Stores the new value of parameter `i` and its state.
+    fn keep(&mut self, i: usize, w: Tensor, bufs: &[Tensor]) {
+        let s = &mut self.params[i];
+        let kept = self.state_dtype.unwrap_or(w.dtype());
+        s.bufs = bufs.iter().map(|b| b.to_dtype(kept)).collect();
+        s.master = (self.master && s.param.get().dtype() != w.dtype()).then(|| w.clone());
+        s.param.set(&w);
     }
 
     fn save(&self, rule: &dyn Rule) -> BTreeMap<String, Tensor> {

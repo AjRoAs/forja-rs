@@ -152,3 +152,10 @@ KERNEL paired_margin_grad(GLOBAL float *o, GLOBAL const float *g, GLOBAL const f
     float y = i % n == right ? -s[row] : paired_over(PARAM(1), AS_FLOAT(PARAM(2)) - least + x[i]);
     o[i] = g[PARAM(4) ? row : 0] * AS_FLOAT(PARAM(3)) * y;
 }
+
+// u a + v b + w c, without looking at c if w is 0. PARAM: u, v, w.
+KERNEL paired_mix(GLOBAL float *o, GLOBAL const float *a, GLOBAL const float *b, GLOBAL const float *c, Params p) {
+    ITEM;
+    float w = AS_FLOAT(PARAM(2)), y = AS_FLOAT(PARAM(0)) * a[i] + AS_FLOAT(PARAM(1)) * b[i];
+    o[i] = w != 0 ? y + w * c[i] : y;
+}

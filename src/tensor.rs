@@ -52,7 +52,7 @@ mod math;
 #[path = "tensor/norm.rs"]
 mod norm;
 #[path = "tensor/paired.rs"]
-mod paired;
+pub(crate) mod paired;
 #[path = "tensor/positions.rs"]
 mod positions;
 #[path = "tensor/quantize.rs"]

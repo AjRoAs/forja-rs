@@ -351,3 +351,15 @@ pub(super) fn margin(
         },
     ))
 }
+
+/// `u a + v b + w c` of tensors of the same shape, in one pass where the device can and without gradients.
+pub(crate) fn mix([a, b, c]: [&Tensor; 3], [u, v, w]: [f32; 3]) -> Tensor {
+    if plain(&[a, b, c]) && a.shape() == b.shape() && a.shape() == c.shape() {
+        let params = [u, v, w].map(f32::to_bits);
+        if let Some(y) = Tensor::paired_kernel(Which::Mix, &[a, b, c], &params, a.shape()) {
+            return y;
+        }
+    }
+    let y = &(a * u) + &(b * v);
+    if w == 0.0 { y } else { y + c * w }
+}

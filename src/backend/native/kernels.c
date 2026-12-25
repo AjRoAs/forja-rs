@@ -521,8 +521,9 @@ KERNEL softmax_rows(GLOBAL float* o, GLOBAL const float* a, Params p) {
     }
     s = group_reduce(r, s, 0);
     ties = group_reduce(r, ties, 0);
-    float shift = p.v[1] ? m + F(log1p)(s + (ties - 1.0f)) : m, scale = 1.0f / (s + ties);
-    for (idx j = t; j < n; j += GROUP) o[j] = p.v[1] ? a[j] - shift : F(exp)(a[j] - shift) * scale;
+    float shift = p.v[1] ? F(log1p)(s + (ties - 1.0f)) : 0.0f, scale = 1.0f / (s + ties);
+    // Never m + shift, which loses a small one.
+    for (idx j = t; j < n; j += GROUP) o[j] = p.v[1] ? (a[j] - m) - shift : F(exp)(a[j] - m) * scale;
 }
 
 // v: len (outer * inner), n, inner, log. Softmax over the middle axis of [outer, n, inner], one
@@ -538,9 +539,9 @@ KERNEL softmax_cols(GLOBAL float* o, GLOBAL const float* a, Params p) {
     for (idx j = 0; j < n; j++) {
         if (a[j * inner] == m) ties += 1.0f; else s += F(exp)(a[j * inner] - m);
     }
-    float shift = p.v[3] ? m + F(log1p)(s + (ties - 1.0f)) : m, scale = 1.0f / (s + ties);
+    float shift = p.v[3] ? F(log1p)(s + (ties - 1.0f)) : 0.0f, scale = 1.0f / (s + ties);
     for (idx j = 0; j < n; j++)
-        o[j * inner] = p.v[3] ? a[j * inner] - shift : F(exp)(a[j * inner] - shift) * scale;
+        o[j * inner] = p.v[3] ? (a[j * inner] - m) - shift : F(exp)(a[j * inner] - m) * scale;
 }
 
 // v: len, width
