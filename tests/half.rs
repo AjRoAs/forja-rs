@@ -598,12 +598,13 @@ fn windows_of_whole_numbers_are_exact() {
                 let got = run();
                 let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
                 dev.set_tf32(false);
-                // The matrix units of AMD round what they add up, and a driver may round TF32 as it scales. An
-                // index that is wrong changes a sum by 1 or more.
+                // The matrix units of AMD round what they add up, a driver may round TF32 as it scales, and the
+                // transforms of Winograd round on every device. An index that is wrong changes a sum by 1 or more.
                 let discrete = dev.name().contains("NVIDIA");
-                let most = if tf32 || !discrete { 1e-4 } else { 0.0 };
-                let wrong = got.iter().zip(&want).find(|(g, w)| (*g - *w).abs() > most || g.is_nan());
                 let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+                let transforms = names.iter().any(|n| n.starts_with("wino_"));
+                let most = if tf32 || !discrete || transforms { 1e-4 } else { 0.0 };
+                let wrong = got.iter().zip(&want).find(|(g, w)| (*g - *w).abs() > most || g.is_nan());
                 assert_eq!(wrong, None, "{image:?} by {filters:?} in {ty:?} on {dev:?} with {names:?}");
                 let far = filters[1..].iter().product::<usize>() > 9 || o.dilation.iter().any(|&d| d > 1);
                 if dev.id().starts_with("gpu") && (!tf32 || *wide) && (far || discrete) {
