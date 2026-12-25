@@ -171,7 +171,7 @@ Milisegundos en la RTX 5060 Ti, antes (convoluciones con los productos directos 
 | GroupNorm 1x128x512x512, 32 grupos | 5,9 | **1,2** | | |
 | LayerNorm 2x4096x320 | 0,47 | **0,09** | | |
 
-- **Voz** (una ronda en silencio, antes de los últimos ajustes): convolución por canales de Conformer 0,59 -> 0,11 ms, la de 16 grupos de wav2vec2 6,8 -> 1,0, y los 4 LSTM bidireccionales de pyannote 208 -> 11,8.
+- **Voz** (`--speech`, el mejor de 2 rondas): convolución por canales de Conformer 0,65 -> 0,11 ms, la de 16 grupos de wav2vec2 6,9 -> 0,78, y los 4 LSTM bidireccionales de pyannote 206 -> 12,0.
 - **MNIST** (`examples/mnist`): de 0,7 a 0,6 s por época, sin contar la primera, que compila.
 - **Radeon 880M:** una ronda, antes de los últimos ajustes, que casi no le afectan: 2x320x64x64 con gradientes 63 -> 22 ms, 1x128x512x512 con gradientes 1880 -> 329, wav2vec2 51 -> 4,8 y los LSTM de pyannote 775 -> 29. La versión anterior perdía el dispositivo en las imágenes grandes.
 
