@@ -73,9 +73,9 @@ scan logcumsumexp last axis	700.6183
 reduce covariance	112.9617
 norm softmax	7.6612
 norm log_softmax	59.6453
-norm layer_norm	69.7613
+norm layer_norm	4.7346
 norm rms_norm	3.1338
-norm group_norm 32	215.2988
+norm group_norm 32	17.6498
 trig cos	2.3908
 trig tan	7.7656
 trig asin	15.0168
@@ -92,7 +92,7 @@ norm softmax middle axis	8.6125
 norm normalize L2	32.2828
 norm batch_norm training	61.7129
 norm batch_norm inference	25.8454
-norm instance_norm	207.9364
+norm instance_norm	16.8725
 norm local_response 5	109.3592
 math sub	3.1252
 math neg	2.1842
@@ -267,27 +267,27 @@ einsum bqhd,bkhd->bhqk	4.1013
 einsum i,j->ij	1.2836
 attention masked 8x16 heads, 1024	261.7059
 attention 1 token against 2048	0.2421
-conv2d 3x3 2x320x64x64	9.9218
-conv2d f16 3x3 2x320x64x64	8.6847
-conv2d 3x3 1x512x128x128	48.4884
-conv2d f16 3x3 1x512x128x128	45.9657
-conv2d 3x3 stride 2 2x320x64x64	2.6525
-conv2d f16 3x3 stride 2 2x320x64x64	3.5929
-conv2d 1x1 16x256x56x56	12.2159
-conv2d f16 1x1 16x256x56x56	18.3257
-conv2d 7x7 stride 2 32x3x224x224	6.1707
-conv2d f16 7x7 stride 2 32x3x224x224	11.4255
-conv2d dilated 3x3 8x256x64x64	96.7330
-conv2d f16 dilated 3x3 8x256x64x64	97.6030
-conv1d 3 8x512x3000	25.3407
-conv1d f16 3 8x512x3000	27.2530
+conv2d 3x3 2x320x64x64	6.0403
+conv2d f16 3x3 2x320x64x64	7.9102
+conv2d 3x3 1x512x128x128	20.4262
+conv2d f16 3x3 1x512x128x128	23.1434
+conv2d 3x3 stride 2 2x320x64x64	3.2522
+conv2d f16 3x3 stride 2 2x320x64x64	3.8331
+conv2d 1x1 16x256x56x56	8.1080
+conv2d f16 1x1 16x256x56x56	22.2278
+conv2d 7x7 stride 2 32x3x224x224	7.6410
+conv2d f16 7x7 stride 2 32x3x224x224	15.7601
+conv2d dilated 3x3 8x256x64x64	22.5487
+conv2d f16 dilated 3x3 8x256x64x64	24.7082
+conv1d 3 8x512x3000	22.1343
+conv1d f16 3 8x512x3000	28.0643
 conv3d 3x3x3 1x64x32x64x64	344.7646
 conv3d f16 3x3x3 1x64x32x64x64	318.6188
 conv2d transposed 4x4 stride 2	67.9953
-conv2d groups 32 3x3 16x256x56x56	120.5447
-conv2d 5x5 8x64x128x128	15.2013
+conv2d groups 32 3x3 16x256x56x56	10.0136
+conv2d 5x5 8x64x128x128	16.1031
 conv2d small 3x3 1x1x28x28	0.1205
-conv1d depthwise 31 8x512x3000	940.2478
+conv1d depthwise 31 8x512x3000	5.0767
 conv1d transposed 16 stride 8	32.3219
 conv2d deformable 3x3 4x64x64x64	18.4187
 grad conv2d 3x3 2x320x64x64	48.9306
@@ -299,14 +299,14 @@ grad conv2d dilated 3x3 8x256x64x64	409.0427
 grad conv1d 3 8x512x3000	196.8454
 grad conv3d 3x3x3 1x64x32x64x64	913.7419
 grad conv2d transposed 4x4 stride 2	24.6050
-pool max 2x2	9.9582
-pool max 3x3 stride 2	30.3787
+pool max 2x2	5.2516
+pool max 3x3 stride 2	5.1382
 pool avg 2x2	29.5298
 pool global average	12.1934
 resize nearest x2	417.6969
 resize bilinear x2	424.4248
 resize bicubic x2	421.3618
-recurrent LSTM 2x512 bidirectional	903.5690
+recurrent LSTM 2x512 bidirectional	243.0150
 pool max with indices 2x2	33.1435
 pool max_unpool 2x2	80.7463
 pool avg 3x3 stride 1	101.4457
@@ -317,7 +317,7 @@ resize bilinear half	52.3940
 resize bilinear antialias half	52.6206
 recurrent GRU 2x512 bidirectional	296.9324
 recurrent RNN 2x512 bidirectional	102.2359
-recurrent LSTM 1x128 batch 1	4.7589
+recurrent LSTM 1x128 batch 1	1.7151
 linalg cholesky 1024	6.9791
 linalg solve 1024	10.7095
 linalg lu 1024	18.5884
@@ -437,4 +437,6 @@ grad gelu	80.0786
 grad softmax	82.5654
 grad layer_norm	201.7056
 grad cross_entropy 2048x32000	1163.0900
-grad max_pool 2x2	16.7839
+grad max_pool 2x2	8.1041
+conv2d depthwise 7x7 16x384x56x56	14.9828
+conv2d f16 depthwise 7x7 16x384x56x56	19.7068
