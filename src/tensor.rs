@@ -1126,7 +1126,9 @@ impl Tensor {
     /// number of its first element: converting the whole tensor to read a few was the cost.
     fn words_around(&self, view: &View) -> Option<(Tensor, usize)> {
         let (dtype, bits) = (self.dtype(), self.dtype().bits()?);
-        if dtype.is_float() || dtype.is_quantized() || !matches!(bits, 8 | 16) || view.is_empty() {
+        // The gradient of a part would have its shape, not that of the whole.
+        let tracked = dtype.is_float() && sequence::tracked(&[self]);
+        if tracked || dtype.is_quantized() || !matches!(bits, 8 | 16) || view.is_empty() {
             return None;
         }
         let last: usize = view.sizes.iter().zip(&view.strides).map(|(&n, &s)| (n - 1) * s).sum();

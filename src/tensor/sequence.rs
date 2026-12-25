@@ -10,7 +10,7 @@ pub(super) fn plain(tensors: &[&Tensor]) -> bool {
     tensors.iter().all(|t| t.dtype() == DType::F32) && !tracked(tensors)
 }
 
-fn tracked(tensors: &[&Tensor]) -> bool {
+pub(super) fn tracked(tensors: &[&Tensor]) -> bool {
     !NO_GRAD.get() && tensors.iter().any(|t| t.0.requires_grad)
 }
 

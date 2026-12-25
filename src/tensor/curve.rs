@@ -127,3 +127,24 @@ impl Tensor {
             .unwrap_or_else(|| compose(self))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::View;
+
+    /// Reading a few elements of a small type takes their words, not a conversion of the whole there
+    /// and back. With a gradient it converts, because that of a part has another shape.
+    #[test]
+    fn a_few_small_elements_need_only_their_words() {
+        let few = View { offset: 5, sizes: vec![1], strides: vec![1] };
+        for dtype in [DType::F16, DType::BF16, DType::Bool, DType::I8] {
+            let x = Tensor::ones(&[1000], &Device::cpu()).to_dtype(dtype);
+            let (part, first) = x.words_around(&few).unwrap_or_else(|| panic!("{dtype:?}"));
+            assert!(part.len() <= 4 && first <= 5 && 5 < first + part.len(), "{dtype:?}");
+        }
+        let x = Tensor::ones(&[1000], &Device::cpu()).to_dtype(DType::F16).requires_grad();
+        assert!(x.words_around(&few).is_none());
+        assert!(crate::no_grad(|| x.words_around(&few).is_some()));
+    }
+}
