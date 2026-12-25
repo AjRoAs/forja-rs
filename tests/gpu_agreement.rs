@@ -936,11 +936,21 @@ fn samples_in_one_pass_agree_with_the_composition() {
         for padding in [GridPadding::Zeros, GridPadding::Border, GridPadding::Reflection] {
             for corners in [false, true] {
                 for mode in [GridMode::Nearest, GridMode::Linear, GridMode::Cubic] {
-                    let run = |x: &Tensor| x.grid_sample(&grid, mode, padding, corners);
-                    near(&format!("grid_sample {mode:?} {padding:?} {corners}"), run(&x), run(&x.requires_grad()));
-                    // An axis of one element.
-                    let run = |x: &Tensor| run(&x.narrow(2, 4, 1));
-                    near(&format!("grid_sample of a row {mode:?} {padding:?} {corners}"), run(&x), run(&x.requires_grad()));
+                    // A grid with gradients takes the composition.
+                    let run = |x: &Tensor, grid: &Tensor| x.grid_sample(grid, mode, padding, corners);
+                    // All of it, and an axis of one element.
+                    for x in [x.clone(), &x.narrow(2, 4, 1) + 0.0] {
+                        let what = format!("grid_sample {mode:?} {padding:?} {corners} of {:?}", x.shape());
+                        let (one, many) = (grid.detach(), grid.detach().requires_grad());
+                        near(&what, run(&x, &one), run(&x, &many));
+                        let x = x.detach().requires_grad();
+                        let slopes = |grid: &Tensor| {
+                            let y = run(&x, grid);
+                            let g = Tensor::arange(0, y.len() as i32, 1, &d).to_dtype(DType::F32).reshape(y.shape());
+                            y.backward_with(&(&g.sin() + 0.1)).get(&x).unwrap().clone()
+                        };
+                        near(&format!("gradient of {what}"), slopes(&one), slopes(&many));
+                    }
                 }
             }
         }

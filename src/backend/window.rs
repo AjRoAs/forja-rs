@@ -479,6 +479,44 @@ fn grid_on_host(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     planes(grid, p, out, a, tap, |img, (at, weight)| (0..4).fold(0.0, |sum, k| sum + read(img, at[k]) * weight[k]));
 }
 
+/// The gradient of the image of [`grid`] from that of the result, `[n, c, points]`, and the grid,
+/// with the same parameters. Only for the CPU: several points add to the same pixel.
+pub(crate) fn spread() -> &'static Kernel {
+    static K: OnceLock<Kernel> = OnceLock::new();
+    K.get_or_init(|| Kernel { name: "window_spread".into(), cpu: Some(Arc::new(spread_on_host)), ..Kernel::default() })
+}
+
+fn spread_on_host(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
+    let [g, grid]: [&[f32]; 2] = [0, 1].map(|k| bytemuck::cast_slice(xs[k]));
+    let [h, w, c, n] = [0, 1, 2, 3].map(|k| p[k] as usize);
+    let [down, across] = places(p);
+    let nearest = (p[4] - 1).is_multiple_of(2);
+    let tap = |&[x, y]: &[f32; 2]| {
+        if !nearest {
+            return between(down.padded(down.at(y)), across.padded(across.at(x)), h, w);
+        }
+        let at = |place: Place, g: f32| place.element(place.padded(place.at(g)).round_ties_even());
+        let one = at(down, y).zip(at(across, x)).map_or(OUT, |(y, x)| (y * w + x) as u32);
+        ([one, OUT, OUT, OUT], [1.0, 0.0, 0.0, 0.0])
+    };
+    let points = grid[..2 * (g.len() / c)].as_chunks::<2>().0;
+    let taps: Vec<_> = points.par_iter().with_min_len(1 << 12).map(tap).collect();
+    let image: &mut [f32] = bytemuck::cast_slice_mut(out);
+    super::cpu::for_rows(image, h * w, |s, some| {
+        for (i, image) in some.chunks_exact_mut(h * w).enumerate() {
+            let plane = s / (h * w) + i;
+            image.fill(0.0);
+            for (&g, (at, weight)) in g[plane * n..][..n].iter().zip(&taps[plane / c * n..][..n]) {
+                for (&k, &weight) in at.iter().zip(weight) {
+                    if let Some(v) = image.get_mut(k as usize) {
+                        *v += g * weight;
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn cubic_on_host(xs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     let [a, grid]: [&[f32]; 2] = [0, 1].map(|k| bytemuck::cast_slice(xs[k]));
     let [down, across] = places(p);

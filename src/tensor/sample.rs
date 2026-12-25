@@ -179,8 +179,10 @@ fn bilinear(x: &Tensor, [ys, xs]: [&Tensor; 2], [h, w]: [usize; 2], weights: Opt
 fn grid_direct(x: &Tensor, grid: &Tensor, mode: GridMode, padding: GridPadding, align: bool) -> Option<Tensor> {
     let &[n, c, h, w] = x.shape() else { return None };
     let p = grid.len() / 2 / n.max(1);
-    let plain = |t: &Tensor| t.dtype() == DType::F32 && !t.0.requires_grad && !t.is_empty();
-    if !(plain(x) && plain(grid)) || u32::try_from(x.len().max(grid.len()).max(n * c * p)).is_err() {
+    let plain = |t: &Tensor| t.dtype() == DType::F32 && !t.is_empty();
+    // On a GPU the gradient needs what the composition computes on the way.
+    let tracked = x.0.requires_grad && mode != GridMode::Cubic && x.device().0.host(&x.0.buf).is_some();
+    if !(plain(x) && plain(grid)) || grid.0.requires_grad || x.0.requires_grad && !tracked || u32::try_from(x.len().max(grid.len()).max(n * c * p)).is_err() {
         return None;
     }
     let way = crate::backend::window::way(mode == GridMode::Linear, padding as usize, align);
@@ -190,7 +192,15 @@ fn grid_direct(x: &Tensor, grid: &Tensor, mode: GridMode, padding: GridPadding, 
     };
     let params = [h as u32, w as u32, c as u32, p as u32, way];
     let buf = x.device().0.custom(kernel, &[&x.0.buf, &grid.0.buf], &params, n * c * p)?;
-    Some(Tensor::leaf(x.device(), buf, vec![n, c, p], false))
+    if !tracked {
+        return Some(Tensor::leaf(x.device(), buf, vec![n, c, p], false));
+    }
+    let grid = grid.detach();
+    Some(Tensor::op(buf, vec![n, c, p], &[x], move |x, _, g| {
+        let (g, spread) = (g.to_dtype(DType::F32), crate::backend::window::spread());
+        let buf = g.device().0.custom(spread, &[&g.0.buf, &grid.0.buf], &params, x[0].len());
+        vec![Some(Tensor::leaf(g.device(), buf.expect("the CPU has it"), x[0].shape().to_vec(), false))]
+    }))
 }
 
 /// Bounds of the reflection of a coordinate: `(min, span)`, as PyTorch's `reflect_coordinates`.
