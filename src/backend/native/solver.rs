@@ -15,8 +15,10 @@ api!(Functions {
     lu_size = "cusolverDnSgetrf_bufferSize": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut c_int) -> c_int,
     getrf = "cusolverDnSgetrf": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut f32, *mut c_int, *mut c_int) -> c_int,
     getrs = "cusolverDnSgetrs": unsafe extern "C" fn(Handle, c_int, c_int, c_int, *const f32, c_int, *const c_int, *mut f32, c_int, *mut c_int) -> c_int,
-    size = "cusolverDnSpotrf_bufferSize": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut c_int) -> c_int,
-    potrf = "cusolverDnSpotrf": unsafe extern "C" fn(Handle, c_int, c_int, *mut f32, c_int, *mut f32, c_int, *mut c_int) -> c_int,
+    params = "cusolverDnCreateParams": unsafe extern "C" fn(*mut Handle) -> c_int,
+    drop_params = "cusolverDnDestroyParams": unsafe extern "C" fn(Handle) -> c_int,
+    size = "cusolverDnXpotrf_bufferSize": unsafe extern "C" fn(Handle, Handle, c_int, i64, c_int, *const c_void, i64, c_int, *mut usize, *mut usize) -> c_int,
+    potrf = "cusolverDnXpotrf": unsafe extern "C" fn(Handle, Handle, c_int, i64, c_int, *mut c_void, i64, c_int, *mut c_void, usize, *mut c_void, usize, *mut c_int) -> c_int,
     potrf_batched = "cusolverDnSpotrfBatched": unsafe extern "C" fn(Handle, c_int, c_int, *mut *mut f32, c_int, *mut c_int, c_int) -> c_int,
 });
 
@@ -428,37 +430,71 @@ impl Native {
         let guard = lock(&solver.handle);
         let h = guard.0;
         let a = raw(&out) as *mut f32;
-        // Row-major lower is column-major upper (cublasFillMode_t).
+        // Row-major lower is column-major upper (cublasFillMode_t). The 64-bit interface does all
+        // the steps in one kernel, where cusolverDnSpotrf launches about a hundred.
         const UPPER: c_int = 1;
-        let mut words = 0;
-        // SAFETY: a has n*n floats and lda=n, words is a writable host integer.
-        if unsafe { (solver.f.size)(h, UPPER, n, a, n, &mut words) } != 0 {
+        const REAL: c_int = 0; // CUDA_R_32F
+        let (mut on_device, mut on_host) = (0, 0);
+        let mut params = std::ptr::null_mut();
+        // SAFETY: writable handle, initialized on success and destroyed below.
+        if unsafe { (solver.f.params)(&mut params) } != 0 {
             return None;
         }
-        let work = self.alloc(usize::try_from(words).ok()?.max(1));
+        // SAFETY: a has n*n floats and lda=n, and both sizes are writable host integers.
+        let sized = unsafe {
+            (solver.f.size)(
+                h,
+                params,
+                UPPER,
+                n as i64,
+                REAL,
+                a as *const c_void,
+                n as i64,
+                REAL,
+                &mut on_device,
+                &mut on_host,
+            )
+        };
+        let work = self.alloc(on_device.div_ceil(4).max(1));
+        let mut host = vec![0u64; on_host.div_ceil(8).max(1)];
         let info: Buf = Arc::new(self.alloc(1));
         let status = self.timed(
             false,
-            || "cusolverDnSpotrf".into(),
+            || "cusolverDnXpotrf".into(),
             || {
-                // SAFETY: private output, work size just queried, one device integer for info.
+                if sized != 0 {
+                    return Ok(sized);
+                }
+                // SAFETY: private output, both workspaces as large as just asked, one device
+                // integer for info. The host workspace outlives the wait for info below.
                 Ok(unsafe {
                     (solver.f.potrf)(
                         h,
+                        params,
                         UPPER,
-                        n,
-                        a,
-                        n,
-                        work.mem as *mut f32,
-                        words,
+                        n as i64,
+                        REAL,
+                        a as *mut c_void,
+                        n as i64,
+                        REAL,
+                        work.mem as *mut c_void,
+                        on_device,
+                        host.as_mut_ptr() as *mut c_void,
+                        on_host,
                         raw(&info) as *mut c_int,
                     )
                 })
             },
         );
-        if self.check("cusolverDnSpotrf", status) != 0 {
+        // SAFETY: created above; the call that used it has returned.
+        unsafe {
+            (solver.f.drop_params)(params);
+        }
+        if self.check("cusolverDnXpotrf", status) != 0 {
             return None;
         }
-        (self.download(&info, 1)[0] == 0).then_some(out)
+        let good = self.download(&info, 1)[0] == 0;
+        drop(host);
+        good.then_some(out)
     }
 }

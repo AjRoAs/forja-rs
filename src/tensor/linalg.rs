@@ -63,6 +63,25 @@ type Rows = Arc<Vec<usize>>;
 
 type DeviceLu = (Tensor, Rows, Option<Tensor>);
 
+/// An identity for every matrix of `x`, made on its device, where [`vendor_lu`] has a library.
+fn identities(x: &Tensor) -> Option<Tensor> {
+    if x.dtype() != DType::F32 || !x.device().id().starts_with("cuda") {
+        return None;
+    }
+    let kernel = custom::Kernel {
+        name: "linalg_eye".into(),
+        c: Some(
+            "KERNEL linalg_eye(GLOBAL float* o, GLOBAL const float* a, Params p) { ITEM; \
+             const idx k = i % (PARAM(0) * PARAM(0)); \
+             o[i] = k / PARAM(0) == k % PARAM(0) ? 1.0f : 0.0f; }"
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let n = x.shape()[x.rank() - 1] as u32;
+    Tensor::launch(&kernel, &[&x.detach()], &[n], x.shape(), DType::F32)
+}
+
 /// Through cuSOLVER and cuBLAS.
 fn vendor_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
     #[cfg(feature = "native")]
@@ -845,10 +864,16 @@ impl Tensor {
         let n = self.order("inverse");
         let ty = self.float_result();
         let x = self.to_float();
-        let eye = |dev: &Device| Tensor::eye(n, dev).to_dtype(x.dtype()).expand(x.shape());
+        let eye = || {
+            Tensor::eye(n, &Device::cpu())
+                .to_dtype(x.dtype())
+                .expand(x.shape())
+        };
         let y = if let Some(y) = small::inverse(&x) {
             y
-        } else if let Some((_, _, Some(y))) = vendor_lu(&x, Some(&eye(x.device()))) {
+        } else if let Some((_, _, Some(y))) =
+            identities(&x).and_then(|eye| vendor_lu(&x, Some(&eye)))
+        {
             y
         } else {
             let (lu, rows) = by_type!(x, factor_lu(&x));
@@ -858,7 +883,7 @@ impl Tensor {
                     "inverse: matrix {i} of {batch:?} is singular"
                 )));
             }
-            solve_factored(&lu, &rows, &eye(&Device::cpu()), false).to_device(self.device())
+            solve_factored(&lu, &rows, &eye(), false).to_device(self.device())
         };
         let y = x.recorded(&y, &[&x], |_, y, g| {
             // -y^T g y^T

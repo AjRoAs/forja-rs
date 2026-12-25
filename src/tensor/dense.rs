@@ -16,7 +16,7 @@ mod bidiagonal;
 #[path = "kernels.rs"]
 mod kernels;
 pub(super) use kernels::Real;
-use kernels::WIDE;
+use kernels::{SMALL, WIDE};
 
 /// Columns of a panel, and the order up to which a matrix is one panel.
 const PANEL: usize = 64;
@@ -332,56 +332,6 @@ pub(super) fn solve_triangle<T: Real>(a: Mat<T>, b: Mat<T>, how: Triangle) {
 
 // ---- LU ----
 
-/// Factors the `m x n` columns of `p` on this thread, as [`lu`].
-fn lu_panel<T: Real>(p: &mut [T], m: usize, n: usize, pivots: &mut [usize]) {
-    let k = pivots.len();
-    for from in (0..k).step_by(WIDE) {
-        let to = k.min(from + WIDE);
-        // Columns without a pivot, whose step is skipped so as not to make `0 * inf`.
-        let mut empty = [false; WIDE];
-        for j in from..to {
-            let at = j + T::largest(&p[j * m + j..(j + 1) * m]);
-            pivots[j] = at;
-            if at != j {
-                (0..n).for_each(|c| p.swap(c * m + j, c * m + at));
-            }
-            let pivot = p[j * m + j];
-            if pivot == T::ZERO {
-                // The column is already 0: `u` gets a 0 on its diagonal.
-                empty[j - from] = true;
-                continue;
-            }
-            let (done, rest) = p.split_at_mut((j + 1) * m);
-            let l = &mut done[j * m + j + 1..];
-            T::divide(l, pivot);
-            for c in rest.chunks_exact_mut(m).take(to - j - 1) {
-                let f = -c[j];
-                T::axpy(&mut c[j + 1..], f, l);
-            }
-        }
-        let (done, rest) = p.split_at_mut(to * m);
-        let l = &done[from * m..];
-        for c in rest.chunks_exact_mut(m) {
-            let mut f = [T::ZERO; WIDE];
-            for j in from..to {
-                if !empty[j - from] {
-                    f[j - from] = -c[j];
-                    for i in j + 1..to {
-                        c[i] += f[j - from] * l[(j - from) * m + i];
-                    }
-                }
-            }
-            if to - from == WIDE {
-                T::combine(&mut c[to..], &l[to..], m, &f);
-            } else {
-                for (j, &f) in f.iter().enumerate().take(to - from) {
-                    T::axpy(&mut c[to..], f, &l[j * m + to..(j + 1) * m]);
-                }
-            }
-        }
-    }
-}
-
 /// `p a = l u` with row pivots, in place: `u` in the upper triangle, `l`, whose diagonal is 1,
 /// below it. The rows of `a` are contiguous. At step `k`, rows `k` and `pivots[k]` were swapped.
 pub(super) fn lu<T: Real>(a: Mat<T>, pivots: &mut [usize]) {
@@ -389,6 +339,11 @@ pub(super) fn lu<T: Real>(a: Mat<T>, pivots: &mut [usize]) {
     assert_eq!(pivots.len(), k);
     if k == 0 {
         return;
+    }
+    if m.max(n) <= SMALL && a.rs == n as isize {
+        // SAFETY: the window is the whole of a matrix, whose rows follow each other.
+        let all = unsafe { std::slice::from_raw_parts_mut(a.p, m * n) };
+        return T::lu_rows(all, n, pivots);
     }
     let block = if k <= 2048 { PANEL } else { 2 * PANEL };
     let whole = k <= PANEL && n <= 2 * PANEL;
@@ -398,7 +353,7 @@ pub(super) fn lu<T: Real>(a: Mat<T>, pivots: &mut [usize]) {
     let left = a.sub(0, 0, m, first);
     let panel = Mat::columns(&mut now, m, first);
     panel.copy_from(left);
-    lu_panel(&mut now, m, first, &mut pivots[..first.min(k)]);
+    T::lu(&mut now, m, &mut pivots[..first.min(k)]);
     left.copy_from(panel);
     if whole {
         return;
@@ -440,7 +395,7 @@ pub(super) fn lu<T: Real>(a: Mat<T>, pivots: &mut [usize]) {
                 let next = &mut next[..c.m * following];
                 let copy = Mat::columns(next, c.m, following);
                 copy.copy_from(c);
-                lu_panel(next, c.m, following, &mut later[..following]);
+                T::lu(next, c.m, &mut later[..following]);
                 c.copy_from(copy);
             } else if i > 0 && i <= tiles {
                 let from = start + (i - 1) * size;

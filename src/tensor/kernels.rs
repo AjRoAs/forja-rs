@@ -40,9 +40,6 @@ pub(in crate::tensor) trait Real:
     fn axpy(y: &mut [Self], f: Self, x: &[Self]);
     /// `x /= d`
     fn divide(x: &mut [Self], d: Self);
-    /// The place of the first of the largest magnitudes. A NaN is not larger than anything, and
-    /// nothing is larger than a NaN at the start.
-    fn largest(x: &[Self]) -> usize;
     /// The sum of the squares.
     fn squares(x: &[Self]) -> f64;
     /// `y[j] = v_j . x` for the columns `v_j` of `v`, `ld` apart.
@@ -52,14 +49,33 @@ pub(in crate::tensor) trait Real:
     /// `u` with `u^T u = a` in the upper triangle of `n` rows. `bad` gets the row whose pivot is
     /// not positive.
     fn cholesky(a: &mut [Self], n: usize, bad: &mut Option<usize>);
+    /// `p a = l u` in place for columns of `m`, as many steps as `pivots`: at step `k`, rows `k` and
+    /// `pivots[k]` are swapped.
+    fn lu(a: &mut [Self], m: usize, pivots: &mut [usize]);
+    /// The same for rows of `n`, of a matrix whose sides are at most [`SMALL`].
+    fn lu_rows(a: &mut [Self], n: usize, pivots: &mut [usize]);
 }
 
+/// The largest side of a matrix for [`Real::lu_rows`].
+pub(super) const SMALL: usize = 64;
 /// Columns that these loops take together.
 pub(super) const WIDE: usize = 8;
 
 #[inline(always)]
 fn madd<T: Real, const FMA: bool>(a: T, b: T, c: T) -> T {
     if FMA { a.fma(b, c) } else { a * b + c }
+}
+/// The sum of all lanes, by halves, which stays in vectors.
+#[inline(always)]
+fn total<T: Real, const N: usize>(mut v: [T; N]) -> T {
+    let mut n = N;
+    while n > 1 {
+        n /= 2;
+        for i in 0..n {
+            v[i] += v[i + n];
+        }
+    }
+    v[0]
 }
 #[inline(always)]
 fn dot_lanes<T: Real, const FMA: bool>(a: &[T], b: &[T], out: &mut T) {
@@ -70,7 +86,7 @@ fn dot_lanes<T: Real, const FMA: bool>(a: &[T], b: &[T], out: &mut T) {
             lanes[i] = madd::<T, FMA>(a[i], b[i], lanes[i]);
         }
     }
-    *out = lanes.into_iter().fold(T::ZERO, |s, v| s + v);
+    *out = total(lanes);
     for (&a, &b) in a_rest.iter().zip(b_rest) {
         *out += a * b;
     }
@@ -87,6 +103,8 @@ fn divide_lanes<T: Real, const FMA: bool>(x: &mut [T], d: T) {
         *x = *x / d;
     }
 }
+/// The place of the first of the largest magnitudes. A NaN is not larger than anything, and nothing
+/// is larger than a NaN at the start.
 #[inline(always)]
 fn largest_lanes<T: Real, const FMA: bool>(x: &[T], out: &mut usize) {
     let mut most = [T::ZERO; 32];
@@ -97,9 +115,20 @@ fn largest_lanes<T: Real, const FMA: bool>(x: &[T], out: &mut usize) {
             most[i] = if v > most[i] { v } else { most[i] };
         }
     }
-    let mut top = T::ZERO;
-    for v in most.into_iter().chain(rest.iter().map(|v| v.abs())) {
-        top = if v > top { v } else { top };
+    let mut n = 32;
+    while n > 1 {
+        n /= 2;
+        for i in 0..n {
+            most[i] = if most[i + n] > most[i] {
+                most[i + n]
+            } else {
+                most[i]
+            };
+        }
+    }
+    let mut top = most[0];
+    for v in rest {
+        top = if v.abs() > top { v.abs() } else { top };
     }
     *out = 0;
     if x.is_empty() || x[0].wide().is_nan() {
@@ -155,37 +184,159 @@ fn dots_lanes<T: Real, const FMA: bool>(y: &mut [T; WIDE], v: &[T], ld: usize, x
     }
     let start = m - rest.len();
     for (j, lanes) in lanes.into_iter().enumerate() {
-        let mut sum = T::ZERO;
-        for v in lanes {
-            sum += v;
-        }
+        let mut sum = total(lanes);
         for (&v, &x) in v[j][start..].iter().zip(rest) {
             sum += v * x;
         }
         y[j] = sum;
     }
 }
+/// The part of [`combine_lanes`] that fits in blocks of `N`, from `from` on. Where it ends.
 #[inline(always)]
-fn combine_lanes<T: Real, const FMA: bool>(y: &mut [T], v: &[T], ld: usize, f: &[T; WIDE]) {
-    const N: usize = 64;
-    let m = y.len();
-    let v: [&[T]; WIDE] = [0, 1, 2, 3, 4, 5, 6, 7].map(|j| &v[j * ld..][..m]);
-    let (blocks, rest) = y.as_chunks_mut::<N>();
-    for (b, y) in blocks.iter_mut().enumerate() {
-        let mut sum = *y;
+fn combine_blocks<T: Real, const FMA: bool, const N: usize>(
+    y: &mut [T],
+    v: &[&[T]; WIDE],
+    from: usize,
+    f: &[T; WIDE],
+) -> usize {
+    let mut at = from;
+    while at + N <= y.len() {
+        let to: &mut [T; N] = (&mut y[at..at + N]).try_into().unwrap();
+        let mut sum = *to;
         for j in 0..WIDE {
-            let v: &[T; N] = v[j][b * N..][..N].try_into().unwrap();
+            let v: &[T; N] = v[j][at..at + N].try_into().unwrap();
             for i in 0..N {
                 sum[i] = madd::<T, FMA>(v[i], f[j], sum[i]);
             }
         }
-        *y = sum;
+        *to = sum;
+        at += N;
     }
-    let start = m - rest.len();
-    for j in 0..WIDE {
-        for (y, &v) in rest.iter_mut().zip(&v[j][start..]) {
-            *y = madd::<T, FMA>(v, f[j], *y);
+    at
+}
+#[inline(always)]
+fn combine_lanes<T: Real, const FMA: bool>(y: &mut [T], v: &[T], ld: usize, f: &[T; WIDE]) {
+    let m = y.len();
+    let v: [&[T]; WIDE] = [0, 1, 2, 3, 4, 5, 6, 7].map(|j| &v[j * ld..][..m]);
+    let at = combine_blocks::<T, FMA, 64>(y, &v, 0, f);
+    let at = combine_blocks::<T, FMA, 16>(y, &v, at, f);
+    for i in at..m {
+        let mut sum = y[i];
+        for j in 0..WIDE {
+            sum = madd::<T, FMA>(v[j][i], f[j], sum);
         }
+        y[i] = sum;
+    }
+}
+/// See [`Real::lu_rows`].
+#[inline(always)]
+fn lu_rows_lanes<T: Real, const FMA: bool>(a: &mut [T], n: usize, pivots: &mut [usize]) {
+    const N: usize = 16;
+    let m = a.len() / n;
+    let mut column = [T::ZERO; SMALL];
+    let mut from = [T::ZERO; SMALL];
+    let whole = n / N * N;
+    for k in 0..pivots.len() {
+        for i in k..m {
+            column[i] = a[i * n + k];
+        }
+        let mut at = 0;
+        largest_lanes::<T, FMA>(&column[k..m], &mut at);
+        let at = k + at;
+        pivots[k] = at;
+        let (done, rest) = a.split_at_mut((k + 1) * n);
+        let row = &mut done[k * n..];
+        if at != k {
+            let other = &mut rest[(at - k - 1) * n..][..n];
+            for (x, y) in row.iter_mut().zip(other) {
+                std::mem::swap(x, y);
+            }
+            column.swap(k, at);
+        }
+        let pivot = column[k];
+        if pivot == T::ZERO {
+            // The column is already 0: `u` gets a 0 on its diagonal.
+            continue;
+        }
+        divide_lanes::<T, FMA>(&mut column[k + 1..m], pivot);
+        // With zeros before the pivot, whole blocks leave what is there as it is.
+        for j in 0..n {
+            from[j] = if j > k { row[j] } else { T::ZERO };
+        }
+        let start = (k + 1) / N * N;
+        for (i, row) in rest.chunks_exact_mut(n).enumerate() {
+            let l = column[k + 1 + i];
+            row[k] = l;
+            let mut at = start;
+            while at < whole {
+                let to: &mut [T; N] = (&mut row[at..at + N]).try_into().unwrap();
+                let from: &[T; N] = from[at..at + N].try_into().unwrap();
+                for j in 0..N {
+                    to[j] = madd::<T, FMA>(from[j], -l, to[j]);
+                }
+                at += N;
+            }
+            for j in at.max(k + 1)..n {
+                row[j] = madd::<T, FMA>(from[j], -l, row[j]);
+            }
+        }
+    }
+}
+/// See [`Real::lu`].
+#[inline(always)]
+fn lu_lanes<T: Real, const FMA: bool>(p: &mut [T], m: usize, pivots: &mut [usize]) {
+    let k = pivots.len();
+    let mut from = 0;
+    while from < k {
+        let to = k.min(from + WIDE);
+        // Columns without a pivot, whose step is skipped so as not to make `0 * inf`.
+        let mut empty = [false; WIDE];
+        for j in from..to {
+            let mut at = 0;
+            largest_lanes::<T, FMA>(&p[j * m + j..(j + 1) * m], &mut at);
+            let at = j + at;
+            pivots[j] = at;
+            if at != j {
+                for c in p.chunks_exact_mut(m) {
+                    c.swap(j, at);
+                }
+            }
+            let pivot = p[j * m + j];
+            if pivot == T::ZERO {
+                // The column is already 0: `u` gets a 0 on its diagonal.
+                empty[j - from] = true;
+                continue;
+            }
+            let (done, rest) = p.split_at_mut((j + 1) * m);
+            let l = &mut done[j * m + j + 1..];
+            divide_lanes::<T, FMA>(l, pivot);
+            for c in rest.chunks_exact_mut(m).take(to - j - 1) {
+                let (head, tail) = c.split_at_mut(j + 1);
+                axpy_lanes::<T, FMA>(tail, -head[j], l);
+            }
+        }
+        let (done, rest) = p.split_at_mut(to * m);
+        let l = &done[from * m..];
+        for c in rest.chunks_exact_mut(m) {
+            let mut f = [T::ZERO; WIDE];
+            let (head, tail) = c.split_at_mut(to);
+            for j in 0..to - from {
+                if !empty[j] {
+                    f[j] = -head[from + j];
+                    for i in from + j + 1..to {
+                        head[i] += f[j] * l[j * m + i];
+                    }
+                }
+            }
+            if to - from == WIDE {
+                combine_lanes::<T, FMA>(tail, &l[to..], m, &f);
+            } else {
+                for j in 0..to - from {
+                    axpy_lanes::<T, FMA>(tail, f[j], &l[j * m + to..(j + 1) * m]);
+                }
+            }
+        }
+        from = to;
     }
 }
 #[inline(always)]
@@ -228,7 +379,6 @@ macro_rules! real {
     wide!($t, dot, dot_of, dot_lanes, (a: &[$t], b: &[$t], out: &mut $t));
     wide!($t, axpy, axpy_of, axpy_lanes, (y: &mut [$t], f: $t, x: &[$t]));
     wide!($t, divide, divide_of, divide_lanes, (x: &mut [$t], d: $t));
-    wide!($t, largest, largest_of, largest_lanes, (x: &[$t], out: &mut usize));
     wide!($t, squares, squares_of, squares_lanes, (x: &[$t], out: &mut f64));
     wide!($t, dots, dots_of, dots_lanes,
                 (y: &mut [$t; WIDE], v: &[$t], ld: usize, x: &[$t]));
@@ -236,6 +386,8 @@ macro_rules! real {
                 (y: &mut [$t], v: &[$t], ld: usize, f: &[$t; WIDE]));
     wide!($t, cholesky, cholesky_of, cholesky_lanes,
                 (a: &mut [$t], n: usize, bad: &mut Option<usize>));
+            wide!($t, lu, lu_of, lu_lanes, (a: &mut [$t], m: usize, pivots: &mut [usize]));
+            wide!($t, lu_rows, lu_rows_of, lu_rows_lanes, (a: &mut [$t], n: usize, pivots: &mut [usize]));
 
             impl Real for $t {
                 const ZERO: $t = 0.0;
@@ -284,11 +436,6 @@ macro_rules! real {
                 fn divide(x: &mut [$t], d: $t) {
                     divide(x, d)
                 }
-                fn largest(x: &[$t]) -> usize {
-                    let mut out = 0;
-                    largest(x, &mut out);
-                    out
-                }
                 fn squares(x: &[$t]) -> f64 {
                     let mut out = 0.0;
                     squares(x, &mut out);
@@ -302,6 +449,12 @@ macro_rules! real {
                 }
                 fn cholesky(a: &mut [$t], n: usize, bad: &mut Option<usize>) {
                     cholesky(a, n, bad)
+                }
+                fn lu(a: &mut [$t], m: usize, pivots: &mut [usize]) {
+                    lu(a, m, pivots)
+                }
+                fn lu_rows(a: &mut [$t], n: usize, pivots: &mut [usize]) {
+                    lu_rows(a, n, pivots)
                 }
             }
         };
