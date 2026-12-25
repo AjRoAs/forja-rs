@@ -525,7 +525,7 @@ fn convolutions_of_every_shape_agree_with_the_cpu() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(31);
     let o = ConvOptions::default;
-    let cases: [(&[usize], &[usize], ConvOptions); 24] = [
+    let cases: [(&[usize], &[usize], ConvOptions); 27] = [
         (&[2, 50, 33, 47], &[52, 50, 3, 3], o().padding(&[1, 1])),
         (&[2, 50, 33, 47], &[49, 50, 2, 3], o().padding(&[0, 2])),
         (&[2, 50, 41, 46], &[52, 50, 3, 3], o().padding(&[2, 2]).dilation(&[2, 2])),
@@ -545,6 +545,11 @@ fn convolutions_of_every_shape_agree_with_the_cpu() {
         (&[2, 50, 601], &[53, 50, 5], o().padding(&[2])),
         // Images that are matrices as they are.
         (&[4, 20, 64, 66], &[24, 20, 1, 1], o()),
+        // 2 MiB each, with no memory after the last row, where a tile does not end.
+        (&[32, 256, 8, 8], &[256, 256, 1, 1], o()),
+        // Strides whose windows are added after one product, with rows that are no multiple of 4.
+        (&[8, 3, 61, 63], &[64, 3, 7, 7], o().padding(&[3, 3]).stride(&[2, 2])),
+        (&[8, 24, 1003], &[64, 24, 10], o().padding(&[3]).stride(&[4])),
         // Strides over 2, whose phases go together: all with the same taps, or not, and with gaps.
         (&[2, 40, 900], &[24, 40, 16], o().padding(&[4]).stride(&[8])),
         (&[2, 12, 60, 61], &[20, 12, 4, 5], o().padding(&[1, 1]).stride(&[4, 3])),

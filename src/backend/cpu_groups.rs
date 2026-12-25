@@ -26,7 +26,7 @@ fn one(f: &Fold, out: usize, groups: usize) -> Option<Conv> {
 /// # Safety
 /// The three matrices, of `[m, n]`, `[m, k]` and `[k, n]`, must be inside of their buffers, and
 /// nobody else may use the first one.
-unsafe fn product(
+pub(super) unsafe fn product(
     [m, n, k]: [usize; 3],
     dst: (*mut f32, usize, usize),
     add: bool,

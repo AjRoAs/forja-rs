@@ -1503,7 +1503,12 @@ impl Backend for Cpu {
     }
 
     fn convolution(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
-        conv::convolution(self, a, b, c, pass)
+        let _span = host(match pass {
+            Pass::Forward => "convolution",
+            Pass::InputGrad => "convolution_input_grad",
+            Pass::WeightGrad => "convolution_weight_grad",
+        });
+        conv::convolution(a, b, c, pass)
     }
 
     fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {
