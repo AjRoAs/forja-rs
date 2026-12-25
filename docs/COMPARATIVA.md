@@ -330,10 +330,6 @@ Antes pasaban por la CPU; ahora se quedan en la GPU. Milisegundos en la RTX 5060
 
 | Operación | forja-rs antes | forja-rs | PyTorch |
 |---|---|---|---|
-| `topk` 40 de 151936 | 95 | 0,31 | **0,11** |
-| `topk` 300 de 27300 | 15 | 0,23 (sin repetir) | **0,11** |
-| `sort` de 1048576 | 747 | 1,2 | **0,18** |
-| `sort` de 1000 filas de 1000 | 204 | 0,62 | **0,11** |
 | `take_along_axis` 1024x1024 | 17 | 0,16 | **0,03** |
 | `take_along_axis` 64x10 | 0,027 | 0,069 | **0,020** |
 | `scatter_along_axis` 1024x1024 | 20 | 0,24 | **0,05** |
@@ -345,8 +341,25 @@ Antes pasaban por la CPU; ahora se quedan en la GPU. Milisegundos en la RTX 5060
 | la misma con gradientes | 3,2 | 1,4 | **0,62** |
 | `max_unpool` 8x64x32x32 a 64x64 | 7,3 | 1,7 | **0,05** |
 
-- **PyTorch gana en todas menos una.** Desde 256 elementos por línea forja-rs ordena bloques de 1024 en memoria local y luego los mezcla, una pasada por cada potencia de dos: 1 millón baja de 3,3 a 1,2 ms. PyTorch usa un radix sort cuyos grupos se esperan unos a otros, algo que OpenCL y HIP no garantizan. `topk` ordena la línea entera. `take_along_axis` y `scatter` calculan las posiciones con unas nueve operaciones encadenadas, un caso para la fusión de operaciones (`t_90eb5d8d`). Para combinar filas repetidas ordena primero los índices, y así el resultado no depende del reparto entre hilos.
+- **PyTorch gana en todas menos una** de esta tabla, que es anterior a los cambios de `gather` y `scatter`; los tiempos de ahora están en [OPERACIONES.md](OPERACIONES.md). `take_along_axis` y `scatter` calculan las posiciones con unas nueve operaciones encadenadas, un caso para la fusión de operaciones (`t_90eb5d8d`). Para combinar filas repetidas ordena primero los índices, y así el resultado no depende del reparto entre hilos.
 - **Con muy pocos índices, forja-rs es ahora más lenta que antes** (fila de 64x10): calcular las posiciones en la GPU son varias pasadas.
+
+### Ordenar y acumular en CUDA
+
+Milisegundos en la RTX 5060 Ti: el mejor de 2 rondas de forja-rs contra una de PyTorch 2.16, con otros programas en marcha. Son tamaños que no están en [OPERACIONES.md](OPERACIONES.md). Cómo se hace: [BACKENDS.md](BACKENDS.md#operaciones-en-una-pasada).
+
+| Operación | forja-rs | PyTorch |
+|---|---|---|
+| `topk` 40 de 151936 | **0,032** | 0,104 |
+| `topk` 300 de 27300 | **0,031** | 0,097 |
+| `sort` de 1048576 | 0,198 | **0,165** |
+| `sort` de 1000 filas de 1000 | **0,077** | 0,152 |
+| `sort` de 32 filas de 4096 | **0,039** | 0,083 |
+| `sort` de 64 filas de 10 | **0,011** | 0,085 |
+| `cumsum` de 1000 filas de 1000 | **0,021** | 0,038 |
+| `cumsum` de 32 filas de 4096 | **0,010** | 0,024 |
+| `cumsum` de 64 filas de 10 | **0,010** | 0,025 |
+| `cummax` de 1000 filas de 1000 | 0,066 | **0,048** |
 
 ### `argmax_axis` en una pasada
 

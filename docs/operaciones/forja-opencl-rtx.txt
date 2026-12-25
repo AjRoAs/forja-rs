@@ -95,7 +95,7 @@ int to u8	0.4368
 int sum last axis	0.1983
 int max last axis	0.1983
 int cumsum last axis	13.0243
-int sort last axis	6.6013
+int sort last axis	1.0696
 f16 add	1.5893
 f16 mul	1.5925
 f16 add scalar	1.1748
@@ -183,7 +183,7 @@ reduce var last axis	1.0715
 reduce prod last axis	0.2687
 reduce norm L2 last axis	0.5403
 reduce logsumexp last axis	4.3362
-scan cumsum last axis	13.1309
+scan cumsum last axis	0.3616
 norm softmax	0.3613
 norm log_softmax	0.3623
 norm layer_norm	0.3666
@@ -195,9 +195,9 @@ move roll	0.7256
 move flip	0.4939
 move triu	6.2494
 move repeat	105.9637
-sort sort last axis	13.2532
-sort topk 50	9.7889
-sort sort 4M	4.6701
+sort sort last axis	1.0761
+sort topk 50	1.0281
+sort sort 4M	0.9142
 random normal	231.3571
 random seeded uniform	6.3531
 random seeded normal	15.6238
@@ -278,17 +278,17 @@ reduce max with indices	0.6830
 reduce nan_max	5.0134
 reduce norm L1 last axis	0.5514
 reduce norm L3 last axis	0.9119
-reduce median last axis	11.0099
+reduce median last axis	1.7821
 reduce logsumexp first axis	4.6088
-scan cumsum middle axis	13.0295
-scan cumprod last axis	284.3575
-scan cummax last axis	33.6239
-scan cummin first axis	14.8415
-scan logcumsumexp last axis	347.7356
-sort argsort last axis	13.2751
-sort sort descending middle axis	14.8209
-sort topk 5	9.6860
-sort unique 4M	220.2531
+scan cumsum middle axis	0.3676
+scan cumprod last axis	0.3603
+scan cummax last axis	0.8860
+scan cummin first axis	0.5717
+scan logcumsumexp last axis	0.3641
+sort argsort last axis	1.0817
+sort sort descending middle axis	2.7007
+sort topk 5	1.0264
+sort unique 4M	1.2214
 norm softmax middle axis	0.8215
 norm normalize L2	0.9150
 reduce covariance	4.7487
@@ -444,3 +444,4 @@ small 100 Adam steps 64x256	3.5826
 type f32 to f16	0.5488
 type f16 to f32	0.2840
 type f32 to i32	0.3582
+scan cumsum 16.8M	0.5161

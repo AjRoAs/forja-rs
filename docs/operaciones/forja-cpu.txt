@@ -40,7 +40,7 @@ reduce var last axis	16.9466
 reduce prod last axis	1.5879
 reduce norm L2 last axis	8.1092
 reduce logsumexp last axis	75.3119
-scan cumsum last axis	343.1880
+scan cumsum last axis	3.2802
 norm softmax	6.0375
 norm log_softmax	6.1539
 norm layer_norm	19.4193
@@ -57,9 +57,9 @@ index scatter_add	12.6066
 index scatter amax	13.8031
 index embedding	3.0622
 index nonzero	5.4401
-sort sort last axis	316.8021
-sort topk 50	218.9691
-sort sort 4M	283.7679
+sort sort last axis	11.6346
+sort topk 50	5.0196
+sort sort 4M	17.9062
 matmul 1024	2.3569
 matmul f16 1024	3.0062
 matmul 2048	19.4985
@@ -240,7 +240,7 @@ int to u8	4.0080
 int sum last axis	0.8559
 int max last axis	0.9284
 int cumsum last axis	156.9594
-int sort last axis	90.5710
+int sort last axis	8.4066
 index select middle axis	1.2564
 index select last axis	1.9625
 index copy middle axis	3.1265
@@ -386,17 +386,17 @@ reduce max with indices	2.3093
 reduce nan_max	55.3138
 reduce norm L1 last axis	4.2591
 reduce norm L3 last axis	76.0918
-reduce median last axis	107.3799
+reduce median last axis	5.1016
 reduce logsumexp first axis	51.0058
-scan cumsum middle axis	147.9152
-scan cumprod last axis	695.4500
-scan cummax last axis	587.1508
-scan cummin first axis	235.7493
-scan logcumsumexp last axis	1387.2476
-sort argsort last axis	201.4465
-sort sort descending middle axis	264.7985
-sort topk 5	97.0990
-sort unique 4M	620.6154
+scan cumsum middle axis	5.4907
+scan cumprod last axis	3.2361
+scan cummax last axis	5.8162
+scan cummin first axis	36.8605
+scan logcumsumexp last axis	32.0091
+sort argsort last axis	11.4983
+sort sort descending middle axis	37.5714
+sort topk 5	2.3364
+sort unique 4M	7.2582
 reduce covariance	146.2645
 random dropout	29.3362
 resize bilinear half	50.8849
@@ -453,3 +453,4 @@ trig cosh	34.6508
 trig asinh	274.0754
 trig atanh	217.3511
 trig hypot	154.0339
+scan cumsum 16.8M	4.4670

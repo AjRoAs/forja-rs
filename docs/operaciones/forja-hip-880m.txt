@@ -40,7 +40,7 @@ reduce var last axis	9.1242
 reduce prod last axis	2.0292
 reduce norm L2 last axis	4.4859
 reduce logsumexp last axis	31.3123
-scan cumsum last axis	87.8228
+scan cumsum last axis	2.4423
 norm softmax	1.9946
 norm log_softmax	2.7003
 norm layer_norm	2.9523
@@ -57,9 +57,9 @@ index scatter_add	9.8440
 index scatter amax	10.6297
 index embedding	2.2909
 index nonzero	3.0843
-sort sort last axis	85.3430
-sort topk 50	62.6663
-sort sort 4M	38.5844
+sort sort last axis	4.4984
+sort topk 50	6.5026
+sort sort 4M	7.4431
 matmul 1024	1.3340
 matmul f16 1024	1.7405
 matmul 2048	11.0942
@@ -127,13 +127,13 @@ reduce max with indices	4.9984
 reduce nan_max	29.6372
 reduce norm L1 last axis	3.9168
 reduce norm L3 last axis	7.0915
-reduce median last axis	60.7505
+reduce median last axis	9.7413
 reduce logsumexp first axis	31.6197
-scan cumsum middle axis	73.9468
-scan cumprod last axis	323.5721
-scan cummax last axis	207.0749
-scan cummin first axis	85.7609
-scan logcumsumexp last axis	669.7190
+scan cumsum middle axis	2.0752
+scan cumprod last axis	2.0745
+scan cummax last axis	5.2275
+scan cummin first axis	3.3888
+scan logcumsumexp last axis	3.7796
 reduce covariance	218.2887
 trig cos	2.2938
 trig tan	7.6317
@@ -198,7 +198,7 @@ int to u8	2.5022
 int sum last axis	1.9070
 int max last axis	1.9337
 int cumsum last axis	78.0554
-int sort last axis	39.7068
+int sort last axis	4.3684
 f16 add	9.7196
 f16 mul	9.5608
 f16 add scalar	6.8960
@@ -251,10 +251,10 @@ make from host memory	5.8172
 move pixel_unshuffle	13.0937
 move unfold 3x3	9.9511
 move fold 3x3	8.0126
-sort argsort last axis	75.1164
-sort sort descending middle axis	110.0225
-sort topk 5	54.6223
-sort unique 4M	190.1525
+sort argsort last axis	6.7367
+sort sort descending middle axis	31.4540
+sort topk 5	4.5621
+sort unique 4M	18.3820
 index select middle axis	1.2000
 index select last axis	1.5324
 index copy middle axis	2.2193
@@ -444,3 +444,4 @@ grad layer_norm	47.1270
 grad cross_entropy 2048x32000	105.3557
 grad max_pool 2x2	5.3766
 index mask_scatter	3.5555
+scan cumsum 16.8M	3.6774

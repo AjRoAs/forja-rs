@@ -53,7 +53,7 @@ reduce var last axis	63.6634
 reduce prod last axis	29.6806
 reduce norm L2 last axis	31.9993
 reduce logsumexp last axis	111.1093
-scan cumsum last axis	69.8904
+scan cumsum last axis	2.2201
 reduce max all	29.1607
 reduce mean all	29.5116
 reduce min first axis	1.1202
@@ -63,13 +63,13 @@ reduce max with indices	60.2461
 reduce nan_max	85.8038
 reduce norm L1 last axis	31.7156
 reduce norm L3 last axis	33.6420
-reduce median last axis	110.3208
+reduce median last axis	9.2767
 reduce logsumexp first axis	33.0080
-scan cumsum middle axis	69.2881
-scan cumprod last axis	376.6041
-scan cummax last axis	209.0065
-scan cummin first axis	96.1485
-scan logcumsumexp last axis	700.6183
+scan cumsum middle axis	2.0925
+scan cumprod last axis	2.2104
+scan cummax last axis	3.1710
+scan cummin first axis	3.3471
+scan logcumsumexp last axis	2.1443
 reduce covariance	112.9617
 norm softmax	7.6612
 norm log_softmax	59.6453
@@ -139,7 +139,7 @@ int to u8	2.6802
 int sum last axis	29.4628
 int max last axis	29.3037
 int cumsum last axis	69.3795
-int sort last axis	57.5493
+int sort last axis	6.8425
 f16 add	9.6210
 f16 mul	9.6132
 f16 add scalar	6.9088
@@ -206,13 +206,13 @@ index scatter_add	7.6614
 index scatter amax	9.0104
 index embedding	2.3272
 index nonzero	2.9957
-sort sort last axis	96.0225
-sort topk 50	77.0236
-sort sort 4M	271.4892
-sort argsort last axis	96.6187
-sort sort descending middle axis	128.6380
-sort topk 5	75.2090
-sort unique 4M	221.8599
+sort sort last axis	7.0195
+sort topk 50	7.1619
+sort sort 4M	8.2316
+sort argsort last axis	8.9225
+sort sort descending middle axis	25.3337
+sort topk 5	7.1125
+sort unique 4M	19.6160
 index select middle axis	1.1069
 index select last axis	1.5562
 index copy middle axis	2.1531
@@ -441,3 +441,4 @@ grad max_pool 2x2	8.1041
 conv2d depthwise 7x7 16x384x56x56	14.9828
 conv2d f16 depthwise 7x7 16x384x56x56	19.7068
 index mask_scatter	3.4699
+scan cumsum 16.8M	2.0818

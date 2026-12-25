@@ -41,7 +41,7 @@ reduce var last axis	1.8970
 reduce prod last axis	0.5822
 reduce norm L2 last axis	0.9503
 reduce logsumexp last axis	6.2137
-scan cumsum last axis	13.1319
+scan cumsum last axis	0.3962
 norm softmax	0.4005
 norm log_softmax	6.3815
 norm layer_norm	0.5279
@@ -58,9 +58,9 @@ index scatter_add	1.5006
 index scatter amax	1.4953
 index embedding	0.4438
 index nonzero	0.9750
-sort sort last axis	19.8256
-sort topk 50	15.8300
-sort sort 4M	24.1453
+sort sort last axis	1.2642
+sort topk 50	1.2800
+sort sort 4M	1.2105
 random normal	217.0420
 random uniform	38.6454
 random bernoulli	38.8128
@@ -151,13 +151,13 @@ reduce max with indices	0.9991
 reduce nan_max	6.4093
 reduce norm L1 last axis	0.9469
 reduce norm L3 last axis	1.3862
-reduce median last axis	16.5811
+reduce median last axis	1.4606
 reduce logsumexp first axis	5.5286
-scan cumsum middle axis	12.9427
-scan cumprod last axis	274.5176
-scan cummax last axis	37.9601
-scan cummin first axis	18.5916
-scan logcumsumexp last axis	282.4035
+scan cumsum middle axis	0.4791
+scan cumprod last axis	0.3953
+scan cummax last axis	0.5885
+scan cummin first axis	0.6179
+scan logcumsumexp last axis	0.3913
 reduce covariance	14.2511
 trig cos	0.4741
 trig tan	1.4547
@@ -222,7 +222,7 @@ int to u8	0.6026
 int sum last axis	0.5717
 int max last axis	0.5733
 int cumsum last axis	12.9445
-int sort last axis	11.6673
+int sort last axis	1.2718
 f16 add	1.8985
 f16 mul	1.8597
 f16 add scalar	1.4043
@@ -275,10 +275,10 @@ make from host memory	28.7932
 move pixel_unshuffle	2.2750
 move unfold 3x3	1.9393
 move fold 3x3	1.4539
-sort argsort last axis	19.0954
-sort sort descending middle axis	20.3459
-sort topk 5	15.2203
-sort unique 4M	197.5775
+sort argsort last axis	1.2489
+sort sort descending middle axis	2.4096
+sort topk 5	1.2384
+sort unique 4M	1.8755
 index select middle axis	0.2162
 index select last axis	0.2509
 index copy middle axis	0.4012
@@ -443,3 +443,4 @@ grad embedding	0.4837
 grad LSTM 1x128, 16x64	12.3555
 grad GRU 1x128, 16x64	22.6549
 index mask_scatter	0.7414
+scan cumsum 16.8M	0.3883
