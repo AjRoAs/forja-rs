@@ -32,7 +32,7 @@ const WORK: usize = 1 << 24;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Units {
     /// Invocations of a subgroup, which work on one block of the result.
-    subgroup: usize,
+    pub(super) subgroup: usize,
     /// Tiles of a block, down and across.
     block: [usize; 2],
     /// Loads the next tiles before multiplying the present ones, which hides the latency of the

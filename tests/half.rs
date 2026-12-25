@@ -491,3 +491,60 @@ fn the_fast_way_is_taken_without_asking() {
         assert_eq!(a.matmul_t(&a).to_vec(), wide);
     }
 }
+
+/// Weights as they are stored go to the matrix units of Vulkan without a copy of them: any number of
+/// rows, blocks that share scales, and values far from 1 on both sides.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn quantized_weights_in_tf32() {
+    use DType::*;
+    let _alone = alone();
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(31);
+    let types = [
+        Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4K, Q5K, Q6K, Q2K, Q3K, IQ4_NL, IQ4_XS, MXFP4, TQ1_0, TQ2_0, IQ1_S, IQ1_M, IQ2_XXS,
+        IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+    ];
+    for ty in types {
+        let ks: &[usize] = if ty.block().0 == 32 { &[32, 1056] } else { &[256, 1280] };
+        for (&k, size) in ks.iter().zip([1.0f32, 3e4]) {
+            // Rows of weights of very different sizes.
+            let sizes = Tensor::from_vec((0..37).map(|i| size * 0.5f32.powi(i % 9)).collect(), &[37, 1], &cpu);
+            let w = &Tensor::randn(&[37, k], &mut rng, &cpu) * &sizes;
+            let w = if ty.needs_importance() { w.quantize(ty, Some(&vec![1.0; k])) } else { w.to_dtype(ty) };
+            // The number of rows chooses the kernel, and a driver takes seconds to compile each one.
+            let all = matches!(ty, Q8_0 | Q2K | MXFP4 | IQ2_S);
+            for &m in if all { &[9, 16, 33, 70, 200][..] } else { &[20] } {
+                let sizes = Tensor::from_vec((0..m).map(|i| 10f32.powi(i as i32 % 40 - 20)).collect(), &[m, 1], &cpu);
+                let x = &Tensor::randn(&[m, k], &mut rng, &cpu) * &sizes;
+                let wide = exact(&w.to_dtype(F32)).transpose(-1, -2);
+                let (want, sum) = (exact(&x).matmul(&wide), exact(&x).abs().matmul(&wide.abs()));
+                for dev in devices().into_iter().filter(|d| d.id().starts_with("gpu")) {
+                    let (x, w) = (x.to_device(&dev), w.to_device(&dev));
+                    let run = || forja::profile::Profile::new(&dev).run(|| x.matmul_t(&w)).unwrap();
+                    let (y, report) = with_tf32(&dev, run);
+                    let units = report.kernels.iter().any(|k| k.kernel.starts_with("packed_units"));
+                    assert_eq!(units, dev.half_products(F16), "{ty:?} x{m} on {}", dev.name());
+                    check(&format!("{ty:?} {m}x{k} on {}", dev.name()), &y, &want, &sum, 2.5 * unit(F16), 0.0);
+                }
+            }
+        }
+    }
+}
+
+/// A NaN spoils its row of the result and no other.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn quantized_weights_in_tf32_keep_nan() {
+    let _alone = alone();
+    let mut rng = Rng::new(32);
+    for dev in devices().into_iter().filter(|d| d.id().starts_with("gpu")) {
+        let w = Tensor::randn(&[20, 512], &mut rng, &dev).to_dtype(DType::Q2K);
+        let mut x = Tensor::randn(&[24, 512], &mut rng, &dev).to_vec();
+        x[3 * 512 + 100] = f32::NAN;
+        let y = with_tf32(&dev, || Tensor::from_vec(x, &[24, 512], &dev).matmul_t(&w).to_vec());
+        for (i, row) in y.chunks(20).enumerate() {
+            assert!(row.iter().all(|v| v.is_nan() == (i == 3)), "row {i} on {}: {row:?}", dev.name());
+        }
+    }
+}

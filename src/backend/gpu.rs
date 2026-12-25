@@ -36,6 +36,7 @@ mod few;
 mod packed;
 mod order;
 mod factor;
+mod packed_units;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
@@ -195,6 +196,8 @@ struct GpuBuf {
     pool: Arc<Mutex<Pool<wgpu::Buffer>>>,
     /// False for buffers of arbitrary size.
     reusable: bool,
+    /// What [`packed_units`] knows of the weights it holds, with their type and the length of a row.
+    scales: std::sync::OnceLock<(DType, usize, Buf)>,
 }
 
 impl Drop for GpuBuf {
@@ -351,6 +354,15 @@ fn raw(b: &Buf) -> &wgpu::Buffer {
         .buf
         .as_ref()
         .unwrap()
+}
+
+/// Whether nobody else holds `dst`, which is about to change.
+fn owned(dst: &mut Buf) -> bool {
+    let Some(buf) = Arc::get_mut(dst) else { return false };
+    if let Some(buf) = buf.downcast_mut::<GpuBuf>() {
+        buf.scales.take();
+    }
+    true
 }
 
 /// Shader prologue. `p[0]` is the invocation count of a full X row and `p[1]` the output length.
@@ -799,6 +811,7 @@ impl Gpu {
             buf: Some(buf),
             pool: self.pool.clone(),
             reusable: true,
+            scales: Default::default(),
         }
     }
 
@@ -819,6 +832,7 @@ impl Gpu {
             buf: Some(self.reserved(size, make).unwrap_or_else(|e| fail(e))),
             pool: self.pool.clone(),
             reusable: false,
+            scales: Default::default(),
         }
     }
 
@@ -2735,7 +2749,7 @@ fn key(line: u32, at: u32) -> i32 { return keys[line + item(line, at)]; }
 
     fn write(&self, dst: &mut Buf, src: &Buf, v: &View) -> bool {
         // Dispatches run in order, so only a handle somebody else keeps could see the change.
-        if Arc::get_mut(dst).is_none() {
+        if !owned(dst) {
             return false;
         }
         let size = grid(v.len());
@@ -2906,7 +2920,7 @@ for (var t = 0u; t < time; t++) {
     }
 
     fn write_rows(&self, dst: &mut Buf, src: &Buf, at: &Buf, [heads, n, room, width]: [usize; 4]) -> bool {
-        if Arc::get_mut(dst).is_none() {
+        if !owned(dst) {
             return false;
         }
         let words = heads * n * width;

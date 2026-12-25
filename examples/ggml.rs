@@ -3,7 +3,7 @@
 //!
 //! `cargo run --release --example ggml -- DIR [--types Q8_0,BF16] [--rows 1,16,256] [--k 4096]
 //! [--n 4096] [--threads 10] [--rounds 5] [--layers 1]
-//! [--quiet CORES] [--patience 300] [--cpu] [--device cpu] [--chain]`
+//! [--quiet CORES] [--patience 300] [--cpu] [--device cpu] [--chain] [--tf32]`
 //!
 //! `DIR` is an unpacked llama.cpp release. `--threads` is for both sides. `--cpu` takes the time the
 //! process computes instead of the time that passes: with one thread, a loaded machine then changes
@@ -16,7 +16,7 @@
 //! llama.cpp for CUDA or for Vulkan. ggml waits for the device after each graph and forja is made to
 //! do the same, so use `--layers 8` or so to time the products and not the waiting. `--chain` gives
 //! each layer the result of the one before, as in a model: ggml runs products that do not depend on
-//! each other at the same time.
+//! each other at the same time. `--tf32` lets forja round to TF32, as ggml does with many rows.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod compare {
@@ -261,7 +261,11 @@ mod compare {
             "cpu" => None,
             id => Some(Gpu::open(&ggml, Path::new(dir), id)?),
         };
-        println!("forja on {}", d.name());
+        let tf32 = args.iter().any(|a| a == "--tf32");
+        if tf32 && !d.set_tf32(true) {
+            return Err("this device has no TF32".into());
+        }
+        println!("forja on {}{}", d.name(), if tf32 { ", TF32" } else { "" });
         let mut rng = Rng::new(0);
         // Of this size, a chain neither grows nor vanishes.
         let w = Tensor::randn(&[n, k], &mut rng, &d) * (k as f32).sqrt().recip();

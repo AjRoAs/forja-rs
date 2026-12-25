@@ -30,6 +30,12 @@ impl Gpu {
             let most = if self.integrated { 32 } else { 64 };
             return (!crate::backend::widen_packed(ty, m, n * k, [most; 2])).then(|| self.halves(a, w, ty, [m, k, n]));
         }
+        if ty.is_quantized()
+            && self.tf32()
+            && let Some(y) = self.packed_units(a, w, ty, [m, k, n])
+        {
+            return Some(y);
+        }
         let mut inputs = vec![raw(a), raw(w)];
         if ty.is_grid() {
             inputs.push(self.grids());
