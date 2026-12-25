@@ -812,7 +812,8 @@ impl Backend for Native {
 
     fn halves(&self, f: Small, ty: DType, x: &Buf, y: Option<&Buf>, len: usize) -> Option<Buf> {
         let index = self.kernel(&halves::native::kernels()[y.is_some() as usize])?;
-        let mut p = params([len]);
+        let words = ty.words(len);
+        let mut p = params([words]);
         match f {
             Small::Unary(op) => {
                 let (code, c) = op.code();
@@ -826,8 +827,9 @@ impl Backend for Native {
             Small::Binary(op) => p[1] = Small::TWO.iter().position(|&t| t == op)? as u32,
         }
         p[5] = (ty == DType::BF16) as u32;
+        p[6] = len as u32;
         let mems: Vec<u64> = std::iter::once(x).chain(y).map(raw).collect();
-        Some(self.run(index, &mems, p, ty.words(len)))
+        Some(self.run(index, &mems, p, words))
     }
 
     fn pair(&self, f: Pair, [a, b]: [&Buf; 2], at: [usize; 2], shape: &[usize], sa: &[usize], sb: &[usize]) -> Option<Buf> {

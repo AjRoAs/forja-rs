@@ -44,8 +44,10 @@ const LARGE: usize = 1 << 20;
 /// words, because it cannot start groups fast enough; with 128, the 0.16 that its memory takes. A
 /// Radeon 880M does not mind.
 const WIDE_GROUP: usize = 128;
-/// How long a wait for the GPU looks for its end before it sleeps.
-const SPIN: std::time::Duration = std::time::Duration::from_micros(300);
+/// How long a wait for the GPU looks for its end before it sleeps. Waking up takes about 0.1 ms, a
+/// quarter of what an operation on 2^24 numbers takes on an RTX 5060 Ti and little of anything
+/// longer than this.
+const SPIN: std::time::Duration = std::time::Duration::from_millis(5);
 const MAX_IN_FLIGHT: usize = 8;
 /// Bytes of buffers given up between waits for the GPU. One lives on until the work queued on it
 /// ends, while others are made in its place.

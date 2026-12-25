@@ -3,7 +3,9 @@
 //! [`Tensor::fold`] did the same in two passes of a general kernel, plus the window's sums.
 
 use super::*;
-use crate::backend::sequences::{self, covering};
+use crate::backend::sequences;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::backend::sequences::covering;
 
 /// The smallest sum of the squared window over the samples `start..start + used` of `count`
 /// frames, in `f64`. Away from both ends it repeats every `step` samples, so only the ends and

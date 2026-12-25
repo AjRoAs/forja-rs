@@ -103,12 +103,13 @@ FN idx rounded(float x, idx brain) {
         ]
     }
 
-    /// `v`: elements, function, three constants, whether the type is `BF16`.
+    /// An item takes a word, two elements: one for each took half as long again on an RTX 5060 Ti.
+    /// `v`: words, function, three constants, whether the type is `BF16`, elements.
     pub(crate) fn sources() -> &'static [String; 2] {
         static SOURCES: OnceLock<[String; 2]> = OnceLock::new();
         SOURCES.get_or_init(|| {
             // The rest of the last word is 0.
-            let end = "    o[i] = rounded(y, p.v[5]);\n    if (i + 1 == p.v[0] && !(i & 1)) o[i + 1] = 0;\n}\n";
+            let end = "    o[i] = 2 * i + 1 < p.v[6] ? r : r & 0xFFFF;\n}\n";
             let curves = || {
                 Curve::ALL
                     .iter()
@@ -124,20 +125,30 @@ FN idx rounded(float x, idx brain) {
                 cases += &format!("        case {i}: y = {}; break;\n", unary_text(op));
             }
             let one = format!(
-                "{C_FN}{CONVERT}{functions}KERNEL halves_one(GLOBAL ushort* o, GLOBAL const ushort* a, Params p) {{\n    \
+                "{C_FN}{CONVERT}{functions}FN float one(idx f, float x, float k0, float k1, float k2) {{\n    \
+                 float y = 0;\n    \
+                 switch (f) {{\n{cases}    }}\n    \
+                 return y;\n}}\n\
+                 KERNEL halves_one(GLOBAL idx* o, GLOBAL const idx* a, Params p) {{\n    \
                  ITEM;\n    \
-                 float x = widened(a[i], p.v[5]), y = 0;\n    \
+                 idx w = a[i], r = 0;\n    \
                  float k0 = AS_FLOAT(p.v[2]), k1 = AS_FLOAT(p.v[3]), k2 = AS_FLOAT(p.v[4]);\n    \
-                 switch (p.v[1]) {{\n{cases}    }}\n{end}"
+                 for (idx e = 0; e < 32; e += 16)\n        \
+                 r |= rounded(one(p.v[1], widened(w >> e & 0xFFFF, p.v[5]), k0, k1, k2), p.v[5]) << e;\n{end}"
             );
             let cases: String = (Small::TWO.iter().enumerate())
                 .map(|(i, &op)| format!("        case {i}: y = {}; break;\n", binary_text(op)))
                 .collect();
             let two = format!(
-                "{CONVERT}KERNEL halves_two(GLOBAL ushort* o, GLOBAL const ushort* a, GLOBAL const ushort* b, Params p) {{\n    \
+                "{CONVERT}FN float two(idx f, float x, float w) {{\n    \
+                 float y = 0;\n    \
+                 switch (f) {{\n{cases}    }}\n    \
+                 return y;\n}}\n\
+                 KERNEL halves_two(GLOBAL idx* o, GLOBAL const idx* a, GLOBAL const idx* b, Params p) {{\n    \
                  ITEM;\n    \
-                 float x = widened(a[i], p.v[5]), w = widened(b[i], p.v[5]), y = 0;\n    \
-                 switch (p.v[1]) {{\n{cases}    }}\n{end}"
+                 idx u = a[i], v = b[i], r = 0;\n    \
+                 for (idx e = 0; e < 32; e += 16)\n        \
+                 r |= rounded(two(p.v[1], widened(u >> e & 0xFFFF, p.v[5]), widened(v >> e & 0xFFFF, p.v[5])), p.v[5]) << e;\n{end}"
             );
             [one, two]
         })
