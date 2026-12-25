@@ -439,3 +439,27 @@ index gather random	26.6991
 index scatter_add random	56.2812
 index scatter amax random	66.1152
 index scatter replace random	40.9779
+linalg cholesky 256x64	1.7053
+linalg solve 256x64	2.2090
+linalg inverse 256x64	3.8425
+linalg det 256x64	1.0638
+linalg lu 256x64	1.7489
+linalg qr 256x64	271.0786
+linalg cholesky 512	1.1199
+linalg solve 512	1.7240
+linalg inverse 512	2.5458
+linalg det 512	1.4935
+linalg lu 512	1.7958
+linalg qr 512	11.3165
+linalg cholesky 2048	17.7184
+linalg solve 2048	31.3475
+linalg inverse 2048	72.6351
+linalg det 2048	30.6341
+linalg lu 2048	55.8429
+linalg qr 2048	131.5482
+linalg cholesky 4096	192.5130
+linalg solve 4096	168.2965
+linalg inverse 4096	753.9613
+linalg det 4096	135.9893
+linalg lu 4096	382.6707
+linalg qr 4096	995.9787

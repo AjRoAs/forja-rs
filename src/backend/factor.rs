@@ -201,7 +201,7 @@ fn lu_blocks(left: usize) -> usize {
     1 + (left > LU_BY_TWO) as usize
 }
 /// With so many columns to multiply next to the panels, their tiles have a side of 2: 9 % less for a
-/// whole LU of 4096, and nothing for 2048.
+/// whole LU of 4096, and nothing for 2048. In groups of 512, as on Vulkan, it was from 5 to 8 % more.
 const LARGE: usize = 1024;
 
 /// The steps that change a matrix for `l` and `u` in one, with its rows moved, and its right sides
@@ -247,7 +247,7 @@ pub fn steps(n: usize, right: Right, items: usize) -> Vec<Step> {
         let tall = left.next_power_of_two().max(1024);
         let width = (PANEL / tall).min(16);
         let ([top, bottom, from, to], late_k, blocks) = late;
-        let side = 1 + (to - from >= LARGE) as usize;
+        let side = 1 + (to - from >= LARGE && items == 256) as usize;
         let across = (to - from).div_ceil(64 * side);
         let tiles = across * (bottom - top).div_ceil(items / 4 * side);
         let panels = b.div_ceil(width);

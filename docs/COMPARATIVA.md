@@ -61,7 +61,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Carga de datos | ✅ `forja-data`: lotes en varios hilos, orden reproducible, reanudación en el mismo lote, carpetas, SQLite, Parquet y Hugging Face sin Python | ✅ `torch.utils.data`; las fuentes, con otras bibliotecas | ✅ `burn-dataset`; Hugging Face con Python |
 | Métricas | ✅ las de `burn-train`: clasificación, regresión, texto, imagen, LPIPS, DISTS, FID, A-FINE y las del sistema ([crate `forja-metrics`](../crates/forja-metrics/README.md)); iguales por lotes que de una vez | 🟡 con otras bibliotecas (torchmetrics) | ✅ |
 | Bucle de entrenamiento con panel | ✅ crate opcional `forja-train`: checkpoints en segundo plano, reanudación bit a bit a mitad de época, parada temprana, varios dispositivos y panel ([sobrecarga](#bucle-de-entrenamiento)) | 🟡 con otras bibliotecas | ✅ |
-| Álgebra lineal | ✅ LU, QR, SVD, Cholesky, `solve`, `det` y normas, con gradientes; en CUDA con cuSOLVER y cuBLAS, y en lo demás [según el tamaño](BACKENDS.md#álgebra-lineal) ([tiempos](#álgebra-lineal)). Sin autovalores ni mínimos cuadrados | ✅ | ✅ |
+| Álgebra lineal | ✅ LU, QR, SVD, Cholesky, `solve`, `det` y normas, con gradientes; en la RTX con kernels propios, y en lo demás [según el tamaño](BACKENDS.md#álgebra-lineal) ([tiempos](#álgebra-lineal)). Sin autovalores ni mínimos cuadrados | ✅ | ✅ |
 | Visión: morfología, NMS, componentes conexas | ✅ crate `forja-vision` ([tiempos](#visión-contra-opencv)) | 🟡 NMS, con torchvision | ✅ |
 | Aprendizaje por refuerzo | ✅ crate opcional [`forja-rl`](../crates/forja-rl/README.md): entornos, memoria, DQN, entornos en paralelo e inferencia en un hilo; resuelve CartPole con 10 de 10 semillas | ✅ con TorchRL | ✅ |
 | Tensores en otra máquina | ✅ crate opcional [`forja-remote`](../crates/forja-remote/README.md): `remote:HOST:N`, también desde el navegador ([tiempos](#un-dispositivo-remoto)). Sin cifrar, y probado solo entre procesos de una máquina | ✅ RPC | ✅ cifrado con Iroh, y con copia directa entre servidores |
@@ -249,24 +249,27 @@ Winograd F(4x4, 3x3) en CUDA, HIP y OpenCL: cada bloque de 4x4 salidas cuesta 36
 
 ### Álgebra lineal
 
-`examples/ops` y `scripts/bench_every_op.py`, en `f32` y milisegundos, con los demás programas en pausa y 20 hilos en la CPU. De PyTorch 2.16, el mejor tiempo de varias tandas. Son de la tarjeta `t_699dcd24`, del 24-12-2026; la tabla completa y definitiva es [OPERACIONES.md](OPERACIONES.md).
+`examples/ops` y `scripts/bench_every_op.py`, en `f32` y milisegundos. La CPU, con 20 hilos y la máquina en silencio (forja 6530ca4, 25-12-2026). La RTX es **orientativa**: con la máquina cargada, mejor de dos o más tandas del mismo día y con código posterior (tarjeta `t_699dcd24`). De PyTorch 2.16, el mejor tiempo de varias tandas. La tabla completa es [OPERACIONES.md](OPERACIONES.md).
 
 | | forja-rs CPU | PyTorch CPU | forja-rs CUDA | PyTorch CUDA |
 |---|---|---|---|---|
-| Cholesky de 1024x1024 | **1,35** | 2,40 | | **0,29** |
-| `solve` de 1024x1024 | **2,36** | 4,17 | 2,12 | **2,02** |
-| LU de 1024x1024 | 4,67 | **4,56** | 2,00 | **1,97** |
-| QR de 1024x1024 | **13,2** | 25,3 | **3,79** | 5,31 |
-| SVD de 512x512 | **12,4** | 19,8 | **13,4** | 15,5 |
-| SVD de 1024x1024 | **51,9** | 115 | 57,6 | **54,0** |
-| Inversa de 1024x1024 | **12,4** | 13,6 | | **2,70** |
-| Cholesky de 256 de 64x64 | **0,43** | 1,64 | 0,18 | **0,12** |
-| QR de 256 de 64x64 | **3,55** | 24,2 | **5,80** | 8,42 |
-| SVD de 256 de 64x64 | **41,4** | 104 | **43,6** | 193 |
+| Cholesky de 1024x1024 | **1,48** | 2,40 | **0,28** | 0,29 |
+| `solve` de 1024x1024 | **3,00** | 4,70 | **1,22** | 2,02 |
+| LU de 1024x1024 | **3,50** | 4,67 | **1,25** | 1,97 |
+| QR de 1024x1024 | **10,4** | 25,3 | **2,22** | 5,31 |
+| Inversa de 1024x1024 | **7,52** | 13,6 | **1,55** | 2,74 |
+| SVD de 512x512 | **10,3** | 19,8 | **9,5** (a) | 15,5 |
+| SVD de 1024x1024 | **46,4** | 115 | **42,5** (a) | 54,0 |
+| `solve` de 4096x4096 | **124** | 173 | 13,4 | 13,3 |
+| QR de 4096x4096 | **488** | 1081 | 33,1 | **31,7** |
+| Cholesky de 256 de 64x64 | **0,33** | 1,64 | **0,10** | 0,16 |
+| LU de 256 de 64x64 | 1,40 | **1,31** | **0,16** | 0,33 |
+| SVD de 256 de 32x32 | **6,17** | 29,8 | 0,97 | **0,94** |
 
-- **Sin rellenar:** Cholesky e inversa de 1024 en CUDA cambiaron después de esta medida. Con la máquina cargada, y PyTorch por turnos, dieron 0,43 contra 0,30 y 2,86 contra 2,81.
-- **SVD:** pasa por una matriz bidiagonal que se resuelve por mitades (`src/tensor/bidiagonal.rs`). Con las rotaciones de Jacobi de antes, la de 1024 tardaba 11,8 s con un hilo. En las GPU, la SVD se calcula en la CPU, salvo los lotes de hasta 32x32.
-- **RTX por Vulkan u OpenCL:** una matriz grande se factoriza en la GPU. Con la máquina cargada, la inversa de 2048 tarda 6,8 y 6,1 ms, contra 8,1 de PyTorch con CUDA.
+(a) La calcula en gran parte la CPU: medida con la máquina en silencio.
+
+- **SVD:** pasa por una matriz bidiagonal que se resuelve por mitades (`src/tensor/bidiagonal.rs`). Con las rotaciones de Jacobi de antes, la de 1024 tardaba 11,8 s con un hilo. En las GPU la calcula la CPU, salvo los lotes de hasta 32x32 y las matrices grandes en CUDA, que van con cuSOLVER.
+- **RTX por OpenCL:** como CUDA. **Por Vulkan,** igual hasta 2048; en 4096, LU, `det` y `solve` tardan entre 1,1 y 1,3 veces lo que PyTorch con CUDA, y QR 1,3, porque los productos van más despacio que en CUDA (`matmul` de 4096: 11,8 contra 8,2 ms).
 
 ### Visión contra OpenCV
 

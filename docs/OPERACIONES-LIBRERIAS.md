@@ -11,12 +11,12 @@ PyTorch, en [OPERACIONES.md](OPERACIONES.md); las demás informan. Versiones, c�
 
 | Dispositivo | Librería | Filas | forja más rápida | Igual (±5 %) | forja más lenta | forja / librería, media geométrica |
 |---|---|---|---|---|---|---|
-| CUDA | PyTorch | 441 | 188 | 187 | 66 | 0.79 |
+| CUDA | PyTorch | 470 | 198 | 197 | 75 | 0.79 |
 | CUDA | JAX | 475 | 330 | 26 | 119 | 0.79 |
 | CUDA | ONNX Runtime | 290 | 101 | 131 | 58 | 0.77 |
 | CUDA | Burn | 462 | 332 | 94 | 36 | 0.41 |
 | CUDA | CuPy | 102 | 64 | 13 | 25 | 0.61 |
-| CPU | PyTorch | 449 | 320 | 38 | 91 | 0.53 |
+| CPU | PyTorch | 478 | 343 | 39 | 96 | 0.54 |
 | CPU | JAX | 479 | 327 | 33 | 119 | 0.59 |
 | CPU | ONNX Runtime | 317 | 237 | 18 | 62 | 0.42 |
 | CPU | SciPy/NumPy | 68 | 58 | 1 | 9 | 0.38 |
@@ -250,35 +250,35 @@ Milisegundos, forja / ggml b13548.
 | linalg lu 1024 | 1.96 | 1.97 | **1.34** | no existe | distinto | 1.57 |
 | linalg qr 1024 | **3.64** | 5.31 | 5.28 | no existe | 566 | 5.16 |
 | linalg svd 512 | **9.52** | 15.5 | 15.4 | no existe | 105 | 21.8 |
-| linalg cholesky 256x64 | 0.122 | – | 0.118 | no existe | 0.139 | **0.114** |
-| linalg solve 256x64 | **0.118** | – | 0.272 | no existe | 0.433 | 0.225 |
-| linalg inverse 256x64 | **0.154** | – | 0.456 | 0.425 | no existe | 0.407 |
-| linalg det 256x64 | **0.118** | – | 0.185 | no existe | 7.96 | 0.182 |
-| linalg lu 256x64 | 0.335 | – | **0.229** | no existe | 11.8 | no existe |
-| linalg qr 256x64 | 4.46 | – | **2.87** | no existe | 37.2 | 28.9 |
-| linalg svd 256x64 | **28.2** | – | 194 | no existe | 87.2 | 360 |
-| linalg cholesky 512 | 0.211 | – | **0.166** | no existe | 0.371 | 0.236 |
-| linalg solve 512 | 1.11 | – | 0.699 | no existe | 1.55 | **0.675** |
-| linalg inverse 512 | 1.29 | – | 0.866 | 24.6 | no existe | **0.842** |
-| linalg det 512 | 1.02 | – | 0.616 | no existe | 84.9 | **0.615** |
-| linalg lu 512 | 1.03 | – | **0.609** | no existe | distinto | 0.78 |
-| linalg qr 512 | 1.47 | – | 1.47 | no existe | 265 | **1.43** |
-| linalg inverse 1024 | 2.84 | – | 2.14 | 196 | no existe | **2.11** |
-| linalg det 1024 | 1.95 | – | **1.27** | no existe | 197 | 1.29 |
-| linalg svd 1024 | **42.5** | – | 52.8 | no existe | 790 | 71.4 |
-| linalg cholesky 2048 | 0.976 | – | **0.773** | no existe | 3.75 | 1.92 |
-| linalg solve 2048 | 4.9 | – | 3.59 | no existe | 12 | **3.55** |
-| linalg inverse 2048 | 8.51 | – | 7.21 | 1.56e+03 | no existe | **6.78** |
-| linalg det 2048 | 4.6 | – | 3.25 | no existe | 402 | **3.17** |
-| linalg lu 2048 | 4.81 | – | **3.45** | no existe | distinto | 4.06 |
-| linalg qr 2048 | **10.4** | – | 13.7 | no existe | 1.14e+03 | 13.9 |
-| linalg svd 2048 | 212 | – | **149** | no existe | 7.92e+03 | 330 |
-| linalg cholesky 4096 | 5.01 | – | **4.53** | no existe | 26 | 6.98 |
-| linalg solve 4096 | 14.6 | – | 11.8 | no existe | 184 | **11.5** |
-| linalg inverse 4096 | 32.9 | – | 30 | 1.58e+04 | no existe | **28.4** |
-| linalg det 4096 | 14.1 | – | 10.9 | no existe | 824 | **10.7** |
-| linalg lu 4096 | 15.6 | – | **13.4** | no existe | distinto | 16.7 |
-| linalg qr 4096 | 38.6 | – | **28.5** | no existe | 6.09e+03 | 30.1 |
+| linalg cholesky 256x64 | 0.122 | 0.159 | 0.118 | no existe | 0.139 | **0.114** |
+| linalg solve 256x64 | **0.118** | 0.275 | 0.272 | no existe | 0.433 | 0.225 |
+| linalg inverse 256x64 | **0.154** | 0.581 | 0.456 | 0.425 | no existe | 0.407 |
+| linalg det 256x64 | **0.118** | 0.197 | 0.185 | no existe | 7.96 | 0.182 |
+| linalg lu 256x64 | 0.335 | 0.334 | **0.229** | no existe | 11.8 | no existe |
+| linalg qr 256x64 | 4.46 | 18.6 | **2.87** | no existe | 37.2 | 28.9 |
+| linalg svd 256x64 | **28.2** | 193 | 194 | no existe | 87.2 | 360 |
+| linalg cholesky 512 | 0.211 | **0.162** | 0.166 | no existe | 0.371 | 0.236 |
+| linalg solve 512 | 1.11 | 1.08 | 0.699 | no existe | 1.55 | **0.675** |
+| linalg inverse 512 | 1.29 | 1.27 | 0.866 | 24.6 | no existe | **0.842** |
+| linalg det 512 | 1.02 | 0.984 | 0.616 | no existe | 84.9 | **0.615** |
+| linalg lu 512 | 1.03 | 1.04 | **0.609** | no existe | distinto | 0.78 |
+| linalg qr 512 | 1.47 | 1.56 | 1.47 | no existe | 265 | **1.43** |
+| linalg inverse 1024 | 2.84 | 2.74 | 2.14 | 196 | no existe | **2.11** |
+| linalg det 1024 | 1.95 | 1.87 | **1.27** | no existe | 197 | 1.29 |
+| linalg svd 1024 | **42.5** | 54 | 52.8 | no existe | 790 | 71.4 |
+| linalg cholesky 2048 | 0.976 | 0.78 | **0.773** | no existe | 3.75 | 1.92 |
+| linalg solve 2048 | 4.9 | 4.61 | 3.59 | no existe | 12 | **3.55** |
+| linalg inverse 2048 | 8.51 | 8.13 | 7.21 | 1.56e+03 | no existe | **6.78** |
+| linalg det 2048 | 4.6 | 4.32 | 3.25 | no existe | 402 | **3.17** |
+| linalg lu 2048 | 4.81 | 4.79 | **3.45** | no existe | distinto | 4.06 |
+| linalg qr 2048 | **10.4** | 14 | 13.7 | no existe | 1.14e+03 | 13.9 |
+| linalg svd 2048 | 212 | 457 | **149** | no existe | 7.92e+03 | 330 |
+| linalg cholesky 4096 | 5.01 | **4.48** | 4.53 | no existe | 26 | 6.98 |
+| linalg solve 4096 | 14.6 | 13.3 | 11.8 | no existe | 184 | **11.5** |
+| linalg inverse 4096 | 32.9 | 31.8 | 30 | 1.58e+04 | no existe | **28.4** |
+| linalg det 4096 | 14.1 | 12.8 | 10.9 | no existe | 824 | **10.7** |
+| linalg lu 4096 | 15.6 | 14.9 | **13.4** | no existe | distinto | 16.7 |
+| linalg qr 4096 | 38.6 | 31.7 | **28.5** | no existe | 6.09e+03 | 30.1 |
 | linalg svd 4096 | 2.75e+03 | – | **810** | no existe | > 60 s | 2.65e+03 |
 | trig cos | **0.342** | 0.355 | 0.392 | 0.35 | 0.369 | – |
 | trig tan | **0.347** | 0.355 | 0.387 | no existe | 0.365 | – |
@@ -744,35 +744,35 @@ Milisegundos, forja / ggml b13548.
 | linalg lu 1024 | **3.5** | 4.67 | 20.1 | no existe | 19.3 |
 | linalg qr 1024 | **10.4** | 25.3 | 53 | no existe | 49.9 |
 | linalg svd 512 | **10.3** | 19.8 | 29.9 | no existe | 32.1 |
-| linalg cholesky 256x64 | **0.334** | – | 0.611 | no existe | 2.91 |
-| linalg solve 256x64 | **0.639** | – | 0.875 | no existe | 5.66 |
-| linalg inverse 256x64 | 1.95 | – | 0.998 | **0.811** | 16.1 |
-| linalg det 256x64 | **0.615** | – | 0.8 | 2.83 | 4.18 |
-| linalg lu 256x64 | 1.4 | – | **0.718** | no existe | 5.19 |
-| linalg qr 256x64 | 2.65 | – | **1.46** | no existe | 11.2 |
-| linalg svd 256x64 | 31.4 | – | **11.1** | no existe | 89.7 |
-| linalg cholesky 512 | **0.579** | – | 1.23 | no existe | 0.668 |
-| linalg solve 512 | **0.98** | – | 1.39 | no existe | 2.37 |
-| linalg inverse 512 | **1.62** | – | 3.14 | 8.5 | 3.33 |
-| linalg det 512 | **0.874** | – | 0.895 | 3.2 | 2.18 |
-| linalg lu 512 | **1.14** | – | 1.87 | no existe | 2.76 |
-| linalg qr 512 | **2.34** | – | 6.47 | no existe | 7.31 |
-| linalg inverse 1024 | **7.52** | – | 29.7 | 66.4 | 19 |
-| linalg det 1024 | **3.02** | – | 7.24 | 24.2 | 9.92 |
-| linalg svd 1024 | **46.4** | – | 241 | no existe | 230 |
-| linalg cholesky 2048 | **7.92** | – | 50.4 | no existe | 9.12 |
-| linalg solve 2048 | **13.8** | – | 68.4 | no existe | 50.2 |
-| linalg inverse 2048 | **45.6** | – | 239 | 505 | 88.7 |
-| linalg det 2048 | **13.3** | – | 59.7 | 168 | 43.6 |
-| linalg lu 2048 | **16.4** | – | 114 | no existe | 78.6 |
-| linalg qr 2048 | **59** | – | 343 | no existe | 242 |
-| linalg svd 2048 | **236** | – | 1.48e+03 | no existe | 1.18e+03 |
-| linalg cholesky 4096 | **51.7** | – | 508 | no existe | 74.7 |
-| linalg solve 4096 | **124** | – | 486 | no existe | 251 |
-| linalg inverse 4096 | **374** | – | 1.8e+03 | 4.15e+03 | 535 |
-| linalg det 4096 | **125** | – | 459 | 1.31e+03 | 249 |
-| linalg lu 4096 | **151** | – | 751 | no existe | 456 |
-| linalg qr 4096 | **488** | – | 2.82e+03 | no existe | 1.83e+03 |
+| linalg cholesky 256x64 | **0.334** | 1.64 | 0.611 | no existe | 2.91 |
+| linalg solve 256x64 | **0.639** | 0.93 | 0.875 | no existe | 5.66 |
+| linalg inverse 256x64 | 1.95 | 4.72 | 0.998 | **0.811** | 16.1 |
+| linalg det 256x64 | 0.615 | **0.567** | 0.8 | 2.83 | 4.18 |
+| linalg lu 256x64 | 1.4 | 1.31 | **0.718** | no existe | 5.19 |
+| linalg qr 256x64 | 2.65 | 24.2 | **1.46** | no existe | 11.2 |
+| linalg svd 256x64 | 31.4 | 104 | **11.1** | no existe | 89.7 |
+| linalg cholesky 512 | **0.579** | 0.583 | 1.23 | no existe | 0.668 |
+| linalg solve 512 | 0.98 | **0.711** | 1.39 | no existe | 2.37 |
+| linalg inverse 512 | **1.62** | 1.71 | 3.14 | 8.5 | 3.33 |
+| linalg det 512 | 0.874 | **0.668** | 0.895 | 3.2 | 2.18 |
+| linalg lu 512 | 1.14 | **0.87** | 1.87 | no existe | 2.76 |
+| linalg qr 512 | **2.34** | 3.92 | 6.47 | no existe | 7.31 |
+| linalg inverse 1024 | **7.52** | 13.6 | 29.7 | 66.4 | 19 |
+| linalg det 1024 | **3.02** | 3.6 | 7.24 | 24.2 | 9.92 |
+| linalg svd 1024 | **46.4** | 115 | 241 | no existe | 230 |
+| linalg cholesky 2048 | **7.92** | 14.8 | 50.4 | no existe | 9.12 |
+| linalg solve 2048 | **13.8** | 28.2 | 68.4 | no existe | 50.2 |
+| linalg inverse 2048 | **45.6** | 95.5 | 239 | 505 | 88.7 |
+| linalg det 2048 | **13.3** | 22.4 | 59.7 | 168 | 43.6 |
+| linalg lu 2048 | **16.4** | 31.2 | 114 | no existe | 78.6 |
+| linalg qr 2048 | **59** | 128 | 343 | no existe | 242 |
+| linalg svd 2048 | **236** | 534 | 1.48e+03 | no existe | 1.18e+03 |
+| linalg cholesky 4096 | **51.7** | 141 | 508 | no existe | 74.7 |
+| linalg solve 4096 | **124** | 173 | 486 | no existe | 251 |
+| linalg inverse 4096 | **374** | 722 | 1.8e+03 | 4.15e+03 | 535 |
+| linalg det 4096 | **125** | 150 | 459 | 1.31e+03 | 249 |
+| linalg lu 4096 | **151** | 215 | 751 | no existe | 456 |
+| linalg qr 4096 | **488** | 1.08e+03 | 2.82e+03 | no existe | 1.83e+03 |
 | linalg svd 4096 | **4.79e+03** | – | 1.45e+04 | no existe | 8.9e+03 |
 | trig cos | **3.2** | 5.49 | 5.3 | 22.3 | – |
 | trig tan | **3.22** | 5.39 | 22.4 | 167 | – |
