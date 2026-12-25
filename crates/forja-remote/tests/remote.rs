@@ -172,6 +172,17 @@ fn training_waits_only_for_what_it_reads() {
     );
 }
 
+/// An operation that the server refuses would come back as an error of a later one.
+#[test]
+fn no_rows_of_an_empty_tensor() {
+    let (_serving, _host, dev) = on_cpu();
+    let backend = dev.backend();
+    let none = backend.upload(vec![]);
+    let y = backend.select_indexed(&none, &none, 0, 1).unwrap();
+    dev.sync().unwrap();
+    assert!(backend.download(&y, 0).is_empty());
+}
+
 #[test]
 fn several_reads_cost_one_trip() {
     let (_serving, host, d) = on_cpu();

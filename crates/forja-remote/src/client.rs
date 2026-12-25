@@ -554,7 +554,11 @@ impl Backend for Remote {
     // The server always has these four: without a kernel it computes them itself, which is sooner
     // than sending the indices here.
     fn select_indexed(&self, a: &Buf, idx: &Buf, count: usize, width: usize) -> Option<Buf> {
-        (width > 0).then(|| self.run(&[a, idx], Call::SelectIndexed { count, width }))
+        // The server asks for a row at least, to put the indices inside, and there may be none.
+        (width > 0).then(|| match count {
+            0 => self.select(a, &[], width),
+            _ => self.run(&[a, idx], Call::SelectIndexed { count, width }),
+        })
     }
     fn group(&self, idx: &Buf, count: usize, rows: usize) -> Option<Buf> {
         (count > 0 && rows > 0).then(|| self.run(&[idx], Call::Group { count, rows }))
