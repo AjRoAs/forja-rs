@@ -82,6 +82,34 @@ fn identities(x: &Tensor) -> Option<Tensor> {
     Tensor::launch(&kernel, &[&x.detach()], &[n], x.shape(), DType::F32)
 }
 
+/// Many small determinants, or solutions for `b`, through cuBLAS. For CUDA only, where it is twice
+/// as fast as the kernel of small.rs.
+fn vendor_many(x: &Tensor, b: Option<&Tensor>) -> Option<Tensor> {
+    #[cfg(feature = "native")]
+    {
+        let (count, m, n) = x.matrices("cuBLAS");
+        let real = |t: &Tensor| t.dtype() == DType::F32 && !t.is_empty();
+        if count < 2 || m != n || !(8..128).contains(&n) || !real(x) || !b.is_none_or(real) {
+            return None;
+        }
+        let dev = x.device();
+        let native = dev.native()?;
+        let a = dev.settled(x.buffer());
+        let Some(b) = b else {
+            let d = native.det_batched(&a, count, n)?;
+            return Some(Tensor::leaf(dev, d, x.batch().to_vec(), false));
+        };
+        let cols = b.len() / n / count;
+        let y = native.solve_batched(&a, count, n, (&dev.settled(b.buffer()), cols))?;
+        Some(Tensor::leaf(dev, y, b.shape().to_vec(), false))
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        let _ = (x, b);
+        None
+    }
+}
+
 /// Through cuSOLVER and cuBLAS.
 fn vendor_lu(x: &Tensor, b: Option<&Tensor>) -> Option<DeviceLu> {
     #[cfg(feature = "native")]
@@ -879,7 +907,7 @@ impl Tensor {
         };
         let (a, b) = (whole(self), whole(b));
         let tracked = a.0.requires_grad || b.0.requires_grad;
-        let direct = small::solve(&a, &b);
+        let direct = vendor_many(&a, Some(&b)).or_else(|| small::solve(&a, &b));
         if let (false, Some(x)) = (tracked, &direct) {
             return Ok(x.to_dtype(dtype));
         }
@@ -950,6 +978,11 @@ impl Tensor {
     pub fn det(&self) -> Tensor {
         let n = self.order("det");
         let x = self.to_float();
+        if !x.0.requires_grad
+            && let Some(d) = vendor_many(&x, None)
+        {
+            return d.to_dtype(self.float_result());
+        }
         if !x.0.requires_grad
             && let Some((d, _)) = small::det(&x)
         {

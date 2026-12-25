@@ -127,6 +127,138 @@ impl Native {
         self.gather(x, &view)
     }
 
+    /// Queues the LU of `count` column-major matrices in place: their addresses and pivots. Nobody
+    /// has looked at the pivots yet, and the addresses must live until the queue has been waited for.
+    fn factor_many(&self, lu: &Buf, count: usize, order: usize) -> Option<(NativeBuf, Buf)> {
+        let n = c_int::try_from(order).ok()?;
+        let batch = c_int::try_from(count).ok()?;
+        let driver = &self.0.driver;
+        let blas = driver.solver()?.blas.as_ref()?;
+        let pointers = self.addresses(lu, count, order * order);
+        let pivots: Buf = Arc::new(self.alloc(count * order));
+        let info: Buf = Arc::new(self.alloc(count));
+        driver.flush().ok()?;
+        let guard = lock(&blas.handle);
+        let status = self.timed(
+            false,
+            || "cublasSgetrfBatched".into(),
+            || {
+                // SAFETY: `count` pointers to private n x n copies, count*n pivots, count infos.
+                Ok(unsafe {
+                    (blas.f.getrf)(
+                        guard.0,
+                        n,
+                        pointers.mem as *const *mut f32,
+                        n,
+                        raw(&pivots) as *mut c_int,
+                        raw(&info) as *mut c_int,
+                        batch,
+                    )
+                })
+            },
+        );
+        (self.check("cublasSgetrfBatched", status) == 0).then_some((pointers, pivots))
+    }
+
+    /// The determinants of many small matrices, all on the device. `None` if a pivot is 0 or not
+    /// finite.
+    pub(crate) fn det_batched(&self, input: &Buf, count: usize, order: usize) -> Option<Buf> {
+        // A matrix and its transpose have the same determinant, so a plain copy will do.
+        let copy = View {
+            offset: 0,
+            sizes: vec![count * order * order],
+            strides: vec![1],
+        };
+        let lu = self.gather(input, &copy);
+        let (pointers, pivots) = self.factor_many(&lu, count, order)?;
+        let kernel = Kernel {
+            name: "solver_det".into(),
+            c: Some(include_str!("solver_det.c").into()),
+            ..Default::default()
+        };
+        let params = [order as u32, count as u32];
+        let all = self.custom(&kernel, &[&lu, &pivots], &params, 2 * count)?;
+        let part = |offset| View {
+            offset,
+            sizes: vec![count],
+            strides: vec![1],
+        };
+        let good = self.download(&self.gather(&all, &part(count)), count);
+        drop(pointers);
+        let good = good.iter().all(|&g| g == 1f32.to_bits());
+        good.then(|| self.gather(&all, &part(0)))
+    }
+
+    /// `x` with `a x = b` for many small matrices, without giving the factors. `None` if a pivot is
+    /// 0 or not finite.
+    pub(crate) fn solve_batched(
+        &self,
+        input: &Buf,
+        count: usize,
+        order: usize,
+        (b, cols): (&Buf, usize),
+    ) -> Option<Buf> {
+        let n = c_int::try_from(order).ok()?;
+        let (nrhs, batch) = (c_int::try_from(cols).ok()?, c_int::try_from(count).ok()?);
+        let driver = &self.0.driver;
+        let blas = driver.solver()?.blas.as_ref()?;
+        let lu = self.turn(input, count, order, order);
+        let (pointers, pivots) = self.factor_many(&lu, count, order)?;
+        let x = self.turn(b, count, order, cols);
+        let targets = self.addresses(&x, count, order * cols);
+        driver.flush().ok()?;
+        let mut host_info: c_int = 0;
+        let guard = lock(&blas.handle);
+        let status = self.timed(
+            false,
+            || "cublasSgetrsBatched".into(),
+            || {
+                // SAFETY: factors and pivots above; targets point at private n x nrhs copies.
+                // CUBLAS_OP_N is 0, and this call's info is a host integer.
+                Ok(unsafe {
+                    (blas.f.getrs)(
+                        guard.0,
+                        0,
+                        n,
+                        nrhs,
+                        pointers.mem as *const *const f32,
+                        n,
+                        raw(&pivots) as *const c_int,
+                        targets.mem as *const *mut f32,
+                        n,
+                        &mut host_info,
+                        batch,
+                    )
+                })
+            },
+        );
+        drop(guard);
+        if self.check("cublasSgetrsBatched", status) != 0 || host_info != 0 {
+            // What was queued may still read the addresses.
+            driver.sync().ok()?;
+            return None;
+        }
+        // One column is the same in both orders.
+        let x = if cols == 1 {
+            x
+        } else {
+            self.turn(&x, count, cols, order)
+        };
+        let diagonal = View {
+            offset: 0,
+            sizes: vec![count, order],
+            strides: vec![order * order, order + 1],
+        };
+        // This waits for the queue, so the addresses are free afterwards.
+        let pivots = self.download(&self.gather(&lu, &diagonal), count * order);
+        drop((pointers, targets));
+        let good = |&v: &u32| {
+            let v = f32::from_bits(v);
+            v != 0.0 && v.is_finite()
+        };
+        pivots.iter().all(good).then_some(x)
+    }
+
     /// Many small LU factorizations in one call, and optionally their solves. `None` if any
     /// matrix is singular: the host then names it.
     pub(crate) fn getrf_batched(
