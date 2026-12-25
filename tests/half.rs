@@ -642,7 +642,7 @@ fn windows_of_whole_numbers_are_exact() {
                 let far = filters[1..].iter().product::<usize>() > 9 || o.dilation.iter().any(|&d| d > 1);
                 // HIP copies them for rocBLAS where there are many filters.
                 if dev.id().starts_with("hip") && !tf32 && filters[1..].iter().any(|&k| k > 1) {
-                    let way = if filters[0] <= 128 { "implicit_conv" } else { "windows_half" };
+                    let way = if filters[0] <= 128 { "implicit_windows" } else { "windows_half" };
                     assert!(names.iter().any(|n| n.starts_with(way)), "{image:?} {ty:?} on {dev:?} ran {names:?}");
                 }
                 if dev.id().starts_with("gpu") && (!tf32 || *wide) && (far || discrete) {

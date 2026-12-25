@@ -569,7 +569,7 @@ Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva
 | Dispositivo | Con qué | `f16`, `bf16` | TF32 |
 |---|---|---|---|
 | CUDA | cuBLAS (productos) y cuDNN (convoluciones y gradientes) | ✅ | ✅ |
-| HIP | rocBLAS: productos, y convoluciones sin grupos hacia delante con núcleos de hasta 9 posiciones | ✅ | |
+| HIP | rocBLAS: productos, y convoluciones sin grupos hacia delante ([cuáles](#convoluciones-en-f16-en-hip)) | ✅ | |
 | Vulkan | matrices cooperativas (`VK_KHR_cooperative_matrix`): productos, y convoluciones sin grupos hacia delante ([cuáles](#convoluciones-en-las-unidades-de-matrices-de-vulkan)) | ✅ | ✅ |
 | Los demás | se calcula en `f32` | | |
 
@@ -594,6 +594,18 @@ Hay dos caminos:
 - **Los pesos se reordenan** por posición del núcleo. Con canales múltiplos de 16, cada paso calcula una sola posición en vez de 16.
 - **`bf16` y TF32** leen la imagen una vez más por posición, para buscar la escala de cada ventana. Con menos de 16 canales, o con 3x3 de paso 1 y hasta 320 canales, siguen en `f32`.
 - **La Radeon redondea al sumar:** sus unidades dan 4,8e-7 donde la suma exacta es 0.
+
+### Convoluciones en `f16` en HIP
+
+Manda el número de filtros, porque la copia de una ventana se amortiza multiplicándola por todos ellos. Barrido en una Radeon 880M, hacia delante y sin grupos:
+
+| Camino | Cuándo | Cómo |
+|---|---|---|
+| Directo (`native/implicit.rs`) | de 8 a 128 filtros, con núcleo de más de un elemento | cada grupo trae sus ventanas a la memoria compartida y las multiplica con la instrucción de AMD que suma dos productos de `f16` en `f32` |
+| Con copia (`native/half.rs`) | más de 128 filtros, o núcleos de hasta 9 posiciones que no van por el directo | escribe las ventanas y las multiplica rocBLAS |
+| En `f32` | lo demás; también 3x3x3 de paso 1 con más de 48 canales, donde gana Winograd | los kernels de siempre |
+
+`bf16` solo usa los dos últimos.
 
 La memoria liberada se guarda para reutilizarla. En CUDA y HIP los tensores se cortan de segmentos (2 MiB para los de hasta 1 MiB, 64 MiB para los de hasta 8 MiB, y uno propio para los mayores), y al soltarse se unen con sus vecinos libres, así que el hueco sirve para cualquier tamaño (`src/backend/native/pool.rs`). Antes un buffer solo servía para otro de su tamaño, y SD Turbo en `f32` ocupaba 10,1 GB en vez de 6,7. `Device::release_memory` devuelve los segmentos sin ningún tensor vivo: `MemoryUsage::idle` puede no llegar a 0. En OpenCL un buffer no se puede partir y sigue sirviendo solo para su tamaño. El límite de lo guardado es, en CUDA, HIP y OpenCL, el doble del máximo que el programa llegó a usar a la vez; en Vulkan, hasta ese máximo (antes, 512 MiB en todos, que sigue siendo el mínimo): cada `cuMemFree` espera a la GPU, y SD Turbo en `bf16` pasaba así 3,0 de cada 5,9 s. A cambio, el proceso no devuelve esa memoria a otros programas hasta que termina o le falta. En Vulkan, un buffer que se suelta sigue ocupando hasta que termina el trabajo en cola que lo usa, y mientras tanto se crean otros: SD Turbo pasaba así de 14 GB, y ahora ronda los 4,4. Si aun así se sueltan más de 512 MiB, forja-rs espera a la GPU antes de pedir otro. En navegadores, que no pueden esperar, se guardan 512 MiB como máximo.
 

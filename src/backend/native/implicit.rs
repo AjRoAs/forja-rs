@@ -51,7 +51,7 @@ impl Native {
                 .map(|(n, v)| format!("#define {n} {v}\n"))
                 .collect();
             source += &format!(
-                "#define OUT {out}\n#define FILTERS implicit_filters_{shape}\n#define CONV implicit_conv_{shape}\n#define PAD implicit_pad_{shape}\n"
+                "#define OUT {out}\n#define FILTERS implicit_filters_{shape}\n#define CONV implicit_windows_{shape}\n#define PAD implicit_pad_{shape}\n"
             );
             self.kernel_named(&name, |name| Kernel {
                 name: name.into(),
@@ -59,7 +59,7 @@ impl Native {
                 ..Default::default()
             })
         };
-        let (filters, product) = (kernel("implicit_filters")?, kernel("implicit_conv")?);
+        let (filters, product) = (kernel("implicit_filters")?, kernel("implicit_windows")?);
         let group = self.0.driver.group();
         let windows = c.windows()?;
         let [depth, height, width] = c.padded();
