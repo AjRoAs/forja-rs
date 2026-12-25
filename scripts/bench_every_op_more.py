@@ -281,6 +281,10 @@ def layers(dev, family, rows, r, ids):
             "recurrent RNN 2x512 bidirectional": lambda: rnn(x)[0],
             "recurrent LSTM 1x128 batch 1": lambda: lstm(short)[0],
         })
+        wide = r(16, 256, 1024)
+        for kind in (torch.nn.GRU, torch.nn.LSTM):
+            layer = net(kind, 1024, 1024, 2, bidirectional=True)
+            rows({f"recurrent {kind.__name__} 2x1024 bidirectional": lambda: layer(wide)[0]})
     if family("conv"):
         table = {}
         for name, conv, xs, ws, o in [
@@ -323,10 +327,11 @@ def images(dev, family, rows, r, ids):
         z, x, k, prime, long = pairs(4096, 1024), r(4096, 1024), pairs(1024, 1000), pairs(64, 1021), pairs(1, 1 << 20)
         window = torch.hann_window(400, device=dev)
         spectrum = torch.stft(r(8, 480_000), 400, 160, window=window, return_complex=True)
-        real = torch.view_as_real
+        real, half = torch.view_as_real, torch.fft.rfft(x)
         rows({
             "fft inverse 4096x1024": lambda: real(torch.fft.ifft(z)),
             "fft real 4096x1024": lambda: real(torch.fft.rfft(x)),
+            "fft real inverse 4096x1024": lambda: torch.fft.irfft(half, n=1024),
             "fft complex 1024x1000": lambda: real(torch.fft.fft(k)),
             "fft complex prime 64x1021": lambda: real(torch.fft.fft(prime)),
             "fft complex 1M points": lambda: real(torch.fft.fft(long)),
@@ -413,6 +418,28 @@ def losses(dev, family, rows, r, ids):
     rows({f"loss {name}": lambda x=x, f=f: f(x) for name, (x, f) in table.items()})
     leaf = lambda x: x.detach().clone().requires_grad_()
     rows({f"grad loss {name}": lambda x=leaf(x), f=f: slopes(f(x), x) for name, (x, f) in table.items()}, True)
+
+    for op, batch, steps, classes, count in [
+        ("CTC", 16, 500, 32, 100),
+        ("CTC", 1, 1500, 32, 200),
+        ("CTC", 16, 250, 5000, 50),
+        ("RNN-T", 8, 200, 512, 40),
+        ("RNN-T", 4, 100, 4096, 20),
+    ]:
+        name = f"grad loss {op} {batch}x{steps}x{classes}, {count} labels"
+        if not family(name):
+            continue
+        y = 1 + ids(batch * count, classes - 1, batch, count)
+        if op == "CTC":
+            n, m = torch.full((batch,), steps), torch.full((batch,), count)
+            u = leaf(r(steps, batch, classes))
+            rows({name: lambda: slopes(F.ctc_loss(u.log_softmax(2), y, n, m), u)}, True)
+        else:
+            from torchaudio.functional import rnnt_loss
+            n, m = ([v] * batch for v in (steps, count))
+            y, n, m = (torch.as_tensor(v, dtype=torch.int32, device=dev) for v in (y, n, m))
+            u = leaf(r(batch, steps, count + 1, classes))
+            rows({name: lambda: slopes(rnnt_loss(u, y, n, m, blank=0), u)}, True)
 
     img, w = leaf(r(4, 64, 64, 64)), leaf(r(64, 32, 4, 4))
     norm = torch.nn.BatchNorm2d(64).to(dev)

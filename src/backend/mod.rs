@@ -17,6 +17,7 @@ pub mod cache;
 pub mod cpu;
 mod cpu_float;
 mod cpu_packed;
+mod cpu_recurrent;
 pub mod choice;
 pub mod curve;
 #[cfg(any(feature = "native", feature = "npu"))]
@@ -47,6 +48,7 @@ mod planar;
 pub mod qnn;
 pub(crate) mod integer;
 pub(crate) mod random;
+pub(crate) mod sequences;
 #[cfg(feature = "std")]
 mod known;
 #[cfg(feature = "std")]
@@ -461,6 +463,67 @@ pub struct Sequence {
     pub reverse: bool,
     /// 2 for a bidirectional layer, whose second half runs the other way.
     pub dirs: usize,
+}
+
+/// The cell of a recurrent layer, with PyTorch's formulas. The gates of a GRU are `r, z, n`, and those
+/// of an LSTM `i, f, g, o`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Tanh,
+    Gru,
+    Lstm,
+}
+
+impl Cell {
+    /// Products per unit.
+    pub fn gates(self) -> usize {
+        match self {
+            Cell::Tanh => 1,
+            Cell::Gru => 3,
+            Cell::Lstm => 4,
+        }
+    }
+}
+
+/// What [`Backend::recurrent`] runs through. Rows are the sequences of the first direction and then
+/// those of the second, which runs the other way.
+#[derive(Clone, Copy, Debug)]
+pub struct Recurrence {
+    pub cell: Cell,
+    /// Sequences of each direction.
+    pub batch: usize,
+    pub time: usize,
+    pub hidden: usize,
+    /// From the last step to the first.
+    pub reverse: bool,
+    /// 2 for a bidirectional layer.
+    pub dirs: usize,
+    /// Whether to leave what [`Backend::recurrent_grad`] needs.
+    pub keep: bool,
+}
+
+impl Recurrence {
+    pub fn sequences(&self) -> usize {
+        self.batch * self.dirs
+    }
+    /// Words of the result of [`Backend::recurrent`].
+    pub fn words(&self) -> usize {
+        let kept = match self.cell {
+            Cell::Tanh => 0,
+            Cell::Gru => 4,
+            Cell::Lstm => 5,
+        };
+        self.sequences() * self.hidden * (self.time + 4 + if self.keep { kept * self.time } else { 0 })
+    }
+    /// Words of the result of [`Backend::recurrent_grad`].
+    pub fn grad_words(&self) -> usize {
+        let extra = if self.cell == Cell::Gru { self.time } else { 0 };
+        self.sequences() * self.hidden * (self.time * self.cell.gates() + 3 + extra)
+    }
+    /// The time that step `step` of direction `dir` reads.
+    pub fn at(&self, dir: usize, step: usize) -> usize {
+        if self.reverse != (dir == 1) { self.time - 1 - step } else { step }
+    }
 }
 
 /// A CPU kernel: input buffers and parameters to the output, all as 32-bit words.
@@ -918,6 +981,24 @@ pub trait Backend: Send + Sync {
     /// `[dirs * batch, hidden]`. Returns the outputs `[dirs * batch, time, hidden]` and after them
     /// the last `h` and the last `c`. `None` as for [`Backend::softmax`].
     fn lstm(&self, _gates: &Buf, _w: &Buf, _state: [&Buf; 2], _s: Sequence) -> Option<Buf> {
+        None
+    }
+    /// A recurrent layer. `gates` `[rows, time, gates * hidden]` holds the products with the input and
+    /// their bias, `w` `[dirs, gates * hidden, hidden]` the recurrent weights, `bias` `[dirs, gates *
+    /// hidden]` what their products add, and `state` the first `h` and `c` `[rows, hidden]`; without
+    /// an LSTM `c` is any buffer as long. Returns the outputs `[rows, time, hidden]`, and `[rows,
+    /// hidden]` each of the last `h`, the last `c`, the first `h` and the first `c`. With `keep`, then
+    /// come the gates of an LSTM, or of a GRU with the last product, `[rows, time, 4, hidden]`, and the
+    /// cells of an LSTM, `[rows, time, hidden]`. `None` as for [`Backend::softmax`].
+    fn recurrent(&self, _gates: &Buf, _w: &Buf, _bias: &Buf, _state: [&Buf; 2], _r: Recurrence) -> Option<Buf> {
+        None
+    }
+    /// The gradients of `gates` `[rows, time, gates * hidden]` and of the first `h` and `c` `[rows,
+    /// hidden]`, from the result of [`Backend::recurrent`] with `keep`, the weights, and the gradient of
+    /// the outputs, the last `h` and the last `c`. After `[rows, hidden]` words of no use, a GRU has
+    /// the gradient of what `w` and `bias` add to its last gate, `[rows, time, hidden]`. For the others
+    /// it is that of the gates. A backend with [`Backend::recurrent`] also has this one.
+    fn recurrent_grad(&self, _kept: &Buf, _w: &Buf, _grad: &Buf, _r: Recurrence) -> Option<Buf> {
         None
     }
     /// `a = a op b` in `F32`, in place, with `a` of `shape` and `b` read through the strides `sb`.

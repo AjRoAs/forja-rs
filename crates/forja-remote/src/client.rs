@@ -731,6 +731,12 @@ impl Backend for Remote {
     fn lstm(&self, gates: &Buf, w: &Buf, [h, c]: [&Buf; 2], s: Sequence) -> Option<Buf> {
         self.ask(&[gates, w, h, c], Call::Lstm { s })
     }
+    fn recurrent(&self, gates: &Buf, w: &Buf, bias: &Buf, [h, c]: [&Buf; 2], r: Recurrence) -> Option<Buf> {
+        self.ask(&[gates, w, bias, h, c], Call::Recurrent { r })
+    }
+    fn recurrent_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
+        self.ask(&[kept, w, grad], Call::RecurrentGrad { r })
+    }
     fn write(&self, dst: &mut Buf, src: &Buf, view: &View) -> bool {
         let (device, to, from) = (self.device, self.id(dst), self.id(src));
         self.overwrite(dst, 254, |ask| Request::Write {

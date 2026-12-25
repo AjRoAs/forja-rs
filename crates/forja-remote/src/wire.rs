@@ -2,7 +2,7 @@
 //! Reading never trusts a length: it takes memory only for bytes that have arrived.
 
 use forja::backend::{
-    Accumulate, Attention, Bent, Binary, Conv, Convolution, Curve, Delta, Fold, MatMul, Pair, Pass, Reduce, Relation,
+    Accumulate, Attention, Bent, Binary, Cell, Conv, Convolution, Curve, Delta, Fold, MatMul, Pair, Pass, Recurrence, Reduce, Relation,
     Rotary, RowAttention, Scan, Sequence, Sort, Taps, Unary, View, Windows,
 };
 use forja::{DType, Error, Result};
@@ -220,6 +220,7 @@ structs! {
     Windows { n, c, h, w, kh, kw, stride }
     Fold { n, c, size, kernel, stride, dilation }
     Sequence { batch, time, hidden, reverse, dirs }
+    Recurrence { cell, batch, time, hidden, reverse, dirs, keep }
     Conv { n, c, h, w, out, kh, kw, stride, padding }
     Convolution { n, c, out, groups, size, kernel, stride, dilation, padding }
     Taps { input, first, taps, weights }
@@ -267,6 +268,7 @@ enums! {
     Reduce { 0 Sum, 1 Max, 2 Min, 3 Prod }
     Pass { 0 Forward, 1 InputGrad, 2 WeightGrad }
     Accumulate { 0 Sum, 1 Prod, 2 LogSumExp }
+    Cell { 0 Tanh, 1 Gru, 2 Lstm }
 }
 
 /// An enum of messages, written as a number and the fields in order.

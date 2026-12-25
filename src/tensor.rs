@@ -41,6 +41,10 @@ mod layers;
 mod linalg;
 #[path = "tensor/logic.rs"]
 mod logic;
+#[path = "tensor/recurrent.rs"]
+mod recurrent;
+#[path = "tensor/overlap.rs"]
+mod overlap;
 #[path = "tensor/loss.rs"]
 pub mod loss;
 #[path = "tensor/math.rs"]
@@ -1785,14 +1789,12 @@ impl Tensor {
             panic!("expected [n, classes], got {:?}", self.shape())
         };
         assert_eq!(n, targets.len(), "one target per row");
-        let x = self.to_float();
-        let mut hot = vec![0.0; n * classes];
-        for (row, &t) in hot.chunks_mut(classes).zip(targets) {
-            row[t as usize] = 1.0;
+        if n == 0 {
+            return self.to_float().sum().mul_f64(f64::NAN);
         }
-        let hot = Tensor::from_vec(hot, &[n, classes], self.device());
-        // Not a product: a class of probability 0 that is not the target would give NaN.
-        x.log_softmax(1).keep(&hot).sum().mul_f64(-1.0 / n as f64)
+        assert!(targets.iter().all(|&t| (t as usize) < classes), "target outside {classes} classes");
+        let targets = Tensor::from_i32(targets.iter().map(|&t| t as i32).collect(), &[n], self.device());
+        loss::CrossEntropy::default().forward(self, &targets)
     }
     pub fn mse(&self, target: &Tensor) -> Tensor {
         assert_eq!(self.shape(), target.shape(), "mse needs equal shapes");

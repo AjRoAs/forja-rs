@@ -1178,6 +1178,30 @@ mod tests {
         std::fs::write(path, format!("// fft.rs {:016x}\n{text}", hash(&source))).unwrap();
     }
 
+    /// The same for losses, inverse STFT and recurrent layers, after a change in the C sources that
+    /// backend/sequences.rs names.
+    #[test]
+    #[ignore = "writes assets/cuda/sequences.ptx; needs NVRTC"]
+    fn build_sequences_ptx() {
+        let source = custom_source(&crate::backend::sequences::source());
+        let ptx = nvrtc()
+            .unwrap()
+            .compile_source(&source, &["--gpu-architecture=compute_50"])
+            .unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/sequences.ptx");
+        std::fs::write(path, format!("// sequences.rs {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_sequences_ptx_is_current() {
+        let source = custom_source(&crate::backend::sequences::source());
+        let want = format!("// sequences.rs {:016x}", hash(&source));
+        let ptx = crate::backend::sequences::embedded_ptx();
+        assert!(ptx.starts_with(&want), "run build_sequences_ptx");
+    }
+
     #[test]
     fn embedded_fft_ptx_is_current() {
         let source = custom_source(&crate::backend::fft::source());
@@ -1254,7 +1278,15 @@ mod tests {
         let own = count("\nKERNEL ") - count("\nKERNEL BOUNDS name(") + count("\nDENSE(");
         let packed: Vec<String> = packed::all().map(|(_, source)| source).collect();
         let one = packed.iter().map(|source| (&source[..], 1));
-        let shared = [(SOURCE, KERNELS.len()), (&blocks, 8), (&fft, 11), (&convolutions, own), (&movement, 25)];
+        let sequences = custom_source(&crate::backend::sequences::source());
+        let shared = [
+            (SOURCE, KERNELS.len()),
+            (&blocks, 8),
+            (&fft, 12),
+            (&convolutions, own),
+            (&movement, 25),
+            (&sequences, 8),
+        ];
         for (source, kernels) in shared.into_iter().chain(one) {
             let code = rtc.compile_source(source, &[HIP_BOUND]).unwrap();
             let key = b".private_segment_fixed_size";

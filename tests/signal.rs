@@ -355,6 +355,105 @@ fn istft_undoes_stft() {
     }
 }
 
+/// The one-kernel overlap-add of untracked spectra against the composition that tracked ones take,
+/// with odd sizes, short windows, cuts and padding, and NaN and infinity in the spectrum.
+#[test]
+fn istft_without_gradients_matches_the_composition() {
+    for dev in devices() {
+        let configs = [
+            (
+                Stft {
+                    step: 160,
+                    ..Stft::new(400)
+                },
+                3,
+                31,
+                None,
+            ),
+            (
+                Stft {
+                    window: 11,
+                    step: 5,
+                    ..Stft::new(16)
+                },
+                2,
+                7,
+                Some(34),
+            ),
+            (
+                Stft {
+                    step: 3,
+                    ..Stft::new(9)
+                },
+                1,
+                1,
+                None,
+            ),
+            (
+                Stft {
+                    step: 7,
+                    ..Stft::new(16)
+                },
+                2,
+                9,
+                Some(200),
+            ),
+            (
+                Stft {
+                    onesided: false,
+                    step: 25,
+                    ..Stft::new(75)
+                },
+                1,
+                13,
+                None,
+            ),
+        ];
+        for (s, batch, frames, len) in configs {
+            let bins = if s.onesided { s.frame / 2 + 1 } else { s.frame };
+            let mut x = noise(&[batch, frames, bins, 2], 9).to_vec_f64();
+            x[3] = f64::NAN;
+            let last = x.len() - 5;
+            x[last] = f64::INFINITY;
+            let x = Tensor::from_f64(x, &[batch, frames, bins, 2], &dev).to_dtype(DType::F32);
+            let w = Tensor::hann_window(s.window, true, &dev);
+            let fast = x.istft(Some(&w), &s, len).to_vec();
+            let slow = x.requires_grad().istft(Some(&w), &s, len).to_vec();
+            assert_eq!(fast.len(), slow.len());
+            for (i, (a, b)) in fast.iter().zip(&slow).enumerate() {
+                let same = a == b
+                    || (a.is_nan() && b.is_nan())
+                    || (a - b).abs() <= 1e-6 * b.abs().max(1.0);
+                assert!(same, "{s:?} on {dev:?} at {i}: {a} against {b}");
+            }
+        }
+    }
+}
+
+/// A Hann window starts with 0, so without centring nothing knows the first sample.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn istft_refuses_to_divide_by_zero_on_every_device() {
+    for dev in devices() {
+        let s = Stft {
+            center: false,
+            ..Stft::new(16)
+        };
+        let w = Tensor::hann_window(16, true, &dev);
+        let x = Tensor::ones(&[1, 5, 9, 2], &dev);
+        for tracked in [false, true] {
+            let x = if tracked {
+                x.requires_grad()
+            } else {
+                x.clone()
+            };
+            let run = std::panic::AssertUnwindSafe(|| x.istft(Some(&w), &s, None));
+            let refused = std::panic::catch_unwind(run);
+            assert!(refused.is_err(), "{dev:?}, tracked {tracked}");
+        }
+    }
+}
+
 /// A Hann window starts with 0, so without centring nothing knows the first sample.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

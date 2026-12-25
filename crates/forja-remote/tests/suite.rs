@@ -56,6 +56,7 @@ suite! {
     optim "../../../tests/optim.rs"
     paired "../../../tests/paired.rs"
     random "../../../tests/random.rs"
+    recurrent "../../../tests/recurrent.rs"
     scan_sort "../../../tests/scan_sort.rs"
     signal "../../../tests/signal.rs"
     tensor_ops "../../../tests/tensor_ops.rs"

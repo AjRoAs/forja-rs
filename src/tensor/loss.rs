@@ -12,6 +12,8 @@ use std::f64::consts::PI;
 
 use super::paired::{self, Guard, Kind};
 
+#[path = "class_loss.rs"]
+mod class_loss;
 #[path = "lattice.rs"]
 mod lattice;
 pub use lattice::{Ctc, Rnnt};
@@ -308,7 +310,7 @@ pub struct CrossEntropy {
 impl CrossEntropy {
     /// Of logits, against the integer tensor `targets` of the class of each element, `[n, ..]`.
     pub fn forward(&self, logits: &Tensor, targets: &Tensor) -> Tensor {
-        self.nll(&logits.log_softmax(1), targets)
+        self.reduced(logits, targets, true)
     }
 
     /// The same of logarithms of probabilities: `nll_loss` in PyTorch.
@@ -316,7 +318,11 @@ impl CrossEntropy {
     /// A target that is not a class panics where the values are in host memory. A GPU counts it
     /// with loss 0, since checking would mean waiting for it.
     pub fn nll(&self, log_p: &Tensor, targets: &Tensor) -> Tensor {
-        let (x, classes, weight) = self.prepare(log_p);
+        self.reduced(log_p, targets, false)
+    }
+
+    fn reduced(&self, x: &Tensor, targets: &Tensor, logits: bool) -> Tensor {
+        let (x, classes, weight) = self.prepare(x);
         assert!(
             targets.is_integer(),
             "classes are integers, not {:?}",
@@ -335,6 +341,20 @@ impl CrossEntropy {
                 bad.unwrap()
             );
         }
+        // The mean divides by the number of targets if each counts one.
+        let weighted = self.reduction == Reduction::Mean && !(weight.is_none() && self.ignore.is_empty());
+        let options = class_loss::Options {
+            weight: weight.as_ref(),
+            smoothing: self.smoothing,
+            ignore: &self.ignore,
+        };
+        if let Some((loss, shares)) = class_loss::losses(&x, targets, &options, logits, weighted) {
+            return match shares {
+                Some(shares) => &loss.sum() / &shares.sum(),
+                None => self.reduction.apply(&loss),
+            };
+        }
+        let x = if logits { x.log_softmax(1) } else { x };
         let hot = class_mask(targets, classes);
         // Not a product with 0 and 1: a class of probability 0 would give NaN.
         let mut loss = weigh(&x.keep(&hot), &weight)
@@ -354,7 +374,7 @@ impl CrossEntropy {
             None => t.reshape(&shape),
         };
         let loss = count(loss);
-        if self.reduction != Reduction::Mean || (weight.is_none() && ignored.is_none()) {
+        if !weighted {
             return self.reduction.apply(&loss);
         }
         let share = no_grad(|| count(weigh(&hot.to_dtype(x.dtype()), &weight).sum_axis(1)));

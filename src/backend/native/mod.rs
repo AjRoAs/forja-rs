@@ -3,6 +3,7 @@
 //! The three share one kernel source and this file; a [`Driver`] only allocates, copies and
 //! launches. Drivers run commands in submission order, so released buffers can be reused at once.
 
+mod attention;
 mod ccl;
 mod conv;
 mod cublas;
@@ -16,6 +17,7 @@ mod opencl;
 mod order;
 mod packed;
 mod pool;
+mod recurrent;
 mod timing;
 
 pub use cuda_hip::{cuda, hip};
@@ -1013,11 +1015,24 @@ impl Backend for Native {
     }
 
     fn custom(&self, k: &Kernel, inputs: &[&Buf], values: &[u32], out_words: usize) -> Option<Buf> {
+        if std::ptr::eq(k, crate::backend::sequences::attend_tiles()) {
+            return self.attention_tiles(inputs, values, out_words);
+        }
         let index = self.kernel(k)?;
         assert!(values.len() < 48, "kernel {} has more than 47 parameters", k.name);
         let mut p = params([out_words]);
         p[1..=values.len()].copy_from_slice(values);
         let mems: Vec<u64> = inputs.iter().map(|b| raw(b)).collect();
+        if let Some(groups) = crate::backend::sequences::groups(k, values) {
+            // Their items count on groups of this size.
+            if self.0.driver.group() != crate::backend::sequences::ROWS {
+                return None;
+            }
+            let out = self.alloc(out_words);
+            let mems: Vec<u64> = std::iter::once(out.mem).chain(mems).collect();
+            self.launch(index, &mems, p, groups);
+            return Some(Arc::new(out));
+        }
         Some(self.run(index, &mems, p, out_words))
     }
 
@@ -1152,15 +1167,7 @@ impl Backend for Native {
         } else {
             (k.clone(), v.clone())
         };
-        // The queries that share a key head are the rows of one matrix.
-        let (all, m) = (batch * kv_heads, heads / kv_heads * tq);
-        let dense = |rows: usize, cols: usize| Operand::new(&Grid::dense(rows, cols), rows * cols).unwrap();
-        let rows = Grid { offset: 0, rows: vec![(tk, d)], cols: vec![(d, 1)] };
-        let kept = |g: &Grid| Operand::new(g, room * d).unwrap();
-        let scores = self.product([(raw(q), dense(m, d)), (raw(&k), kept(&rows))], dense(m, tk), [all, m, d, tk], None);
-        self.softmax_scores(&scores, a);
-        let values = kept(&rows.transposed());
-        Some(self.product([(raw(&scores), dense(m, tk)), (raw(&v), values)], dense(m, d), [all, m, tk, d], None))
+        Some(self.attention_parts(q, &k, &v, a))
     }
 
     /// An implicit product: the windows are read in place and the result lands as `[n, out, lh, lw]`.
@@ -1214,6 +1221,12 @@ impl Backend for Native {
     }
     fn lstm(&self, z: &Buf, w: &Buf, state: [&Buf; 2], s: Sequence) -> Option<Buf> {
         self.lstm_sequence(z, w, state, s)
+    }
+    fn recurrent(&self, z: &Buf, w: &Buf, bias: &Buf, state: [&Buf; 2], r: Recurrence) -> Option<Buf> {
+        self.recurrent_layer(z, w, bias, state, r)
+    }
+    fn recurrent_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
+        self.recurrent_slopes(kept, w, grad, r)
     }
     fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
         Some(self.delta_sequence(qkv, gates, state, d))

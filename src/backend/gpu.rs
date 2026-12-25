@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod conv;
 mod layers;
+mod recurrent;
 mod resample;
 mod winograd;
 mod few;
@@ -2898,6 +2899,12 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
         Some(self.lstm_step(gates, c, peephole, batch, hidden))
     }
+    fn recurrent(&self, z: &Buf, w: &Buf, bias: &Buf, state: [&Buf; 2], r: Recurrence) -> Option<Buf> {
+        self.recurrent_layer(z, w, bias, state, r)
+    }
+    fn recurrent_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
+        self.recurrent_slopes(kept, w, grad, r)
+    }
     fn lstm(&self, z: &Buf, w: &Buf, state: [&Buf; 2], s: Sequence) -> Option<Buf> {
         self.lstm_sequence(z, w, state, s)
     }
@@ -2925,7 +2932,13 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
             return None;
         }
         let bufs: Vec<&wgpu::Buffer> = inputs.iter().map(|b| raw(b)).collect();
-        let source = || header(s.output, &decl) + &(s.source)();
+        let source = || {
+            let own = (s.source)();
+            // Only for the shaders that call them and do not bring their own.
+            let helpers = [("dv(", DIV_FN), ("ln(", LN_FN)];
+            let used = helpers.iter().filter(|(call, _)| own.contains(&format!(" {call}")) && !own.contains(&format!("fn {call}")));
+            header(s.output, &decl) + &used.map(|(_, f)| *f).collect::<String>() + &own
+        };
         // A binding cannot be empty.
         let params = if params.is_empty() { vec![0] } else { params.to_vec() };
         Some(self.run(&format!("shader_{}", s.name), source, &bufs, params, out_words, groups))

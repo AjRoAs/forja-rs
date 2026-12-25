@@ -1,11 +1,13 @@
 //! CTC and RNN-T: minus the logarithm of the summed probability of every alignment.
 //!
-//! Only a few of the probabilities matter, those of the labels and of the blank. The device picks
-//! them, and the recurrences run on the host, in `f64` and one thread per sequence: they are chains
-//! of small dependent steps, which a GPU would have to launch one by one. The same pass finds the
-//! gradient, so the graph holds one operation instead of one for every time step.
+//! Only a few of the probabilities matter, those of the labels and of the blank. A GPU runs all the
+//! steps of a sequence in one group of a kernel (`native/lattice.c`). Without one, or with more labels
+//! than a group has items, the device picks the values and the recurrences run on the host, in `f64` and
+//! one thread per sequence. The same pass finds the gradient, so the graph holds one operation instead
+//! of one for every time step.
 
 use super::*;
+use crate::backend::sequences;
 use crate::rayon::prelude::*;
 use std::pin::Pin;
 
@@ -139,12 +141,21 @@ fn check(
     }
 }
 
+/// Steps, numbers of labels and the labels, `most` for each sequence.
+fn info(lengths: &[usize], targets: &[Vec<u32>], most: usize) -> Vec<u32> {
+    let sizes = lengths.iter().copied().chain(targets.iter().map(Vec::len));
+    let labels = targets.iter().flat_map(|t| (0..most).map(|k| t.get(k).copied().unwrap_or(0)));
+    sizes.map(|v| v as u32).chain(labels).collect()
+}
+
 /// The loss of one sequence, given its number and the values picked for it, and the gradient of each
 /// value if there is somewhere to write it, which stays 0 if the loss is infinite.
 type Solve = dyn Fn(usize, &[f64], Option<&mut [f64]>) -> f64 + Send + Sync;
 
 /// What remains to be done once the arguments are checked.
 struct Job {
+    /// What a kernel needs to do it on the device.
+    lattice: Option<Lattice>,
     /// In the type the loss computes in.
     x: Tensor,
     batch: usize,
@@ -158,6 +169,59 @@ struct Job {
     reduce: Box<dyn FnOnce(&Tensor) -> Tensor + Send>,
 }
 
+/// A [`Job`] for a kernel of `native/lattice.c`.
+struct Lattice {
+    name: &'static str,
+    /// The parameters between the number of sequences and whether to give the gradient, and after it.
+    params: Vec<u32>,
+    /// Steps and labels of each sequence, and the classes of the labels.
+    info: Vec<u32>,
+    /// Values with a gradient per sequence, and words of a state per sequence.
+    each: usize,
+    states: usize,
+}
+
+impl Lattice {
+    /// The losses `[batch]` of `x` and, if it is tracked, the gradients of the values `[batch, each]`.
+    fn run(self, x: &Tensor, batch: usize) -> Option<(Tensor, Option<Tensor>)> {
+        let Lattice { name, params, info, each, states } = self;
+        let keep = x.0.requires_grad && !NO_GRAD.get();
+        let values = if keep { batch * each } else { 0 };
+        // The states start at a multiple of 4.
+        let len = batch + values + if keep { batch * states + 3 } else { 0 };
+        if x.dtype() != DType::F32 || batch == 0 || u32::try_from(len).is_err() {
+            return None;
+        }
+        let device = x.device();
+        // The host has its own way, in `f64`.
+        if device.0.host(&x.0.buf).is_some() {
+            return None;
+        }
+        let info: Vec<i32> = info.into_iter().map(|v| v as i32).collect();
+        let info = Tensor::from_i32(info.clone(), &[info.len()], device);
+        let mut p = vec![batch as u32];
+        p.extend(&params[..4]);
+        p.push(keep as u32);
+        p.extend(&params[4..]);
+        let shader = custom::Shader {
+            name,
+            output: "u32",
+            inputs: &["f32", "u32"],
+            source: &|| match name {
+                "ctc_lattice" => include_str!("../backend/gpu/ctc_lattice.wgsl").into(),
+                _ => include_str!("../backend/gpu/rnnt_lattice.wgsl").into(),
+            },
+        };
+        let inputs = [&x.detach(), &info];
+        let all = Tensor::launch(sequences::lattice(name), &inputs, &p, &[len], DType::F32);
+        let fits = batch <= 65535;
+        let shaded = || Tensor::dispatch(&shader, &inputs, &p, [batch as u32, 1, 1], &[len], DType::F32);
+        let all = all.or_else(|| fits.then(shaded).flatten())?;
+        let grads = keep.then(|| all.narrow(0, batch, values).reshape(&[batch, each]));
+        Some((all.narrow(0, 0, batch), grads))
+    }
+}
+
 type Pending = Pin<Box<dyn Future<Output = Tensor> + Send>>;
 
 impl Job {
@@ -169,12 +233,38 @@ impl Job {
         let host = self.x.device().0.host(&self.x.0.buf).is_some();
         (host || self.at.is_empty()).then(|| self.x.detach().take(&self.at).to_vec_f64())
     }
+    /// All of it on the device, or the job back.
+    fn on_device(mut self) -> std::result::Result<Tensor, Box<Job>> {
+        let found = self.lattice.take().and_then(|l| l.run(&self.x, self.batch));
+        let Some((losses, grads)) = found else { return Err(Box::new(self)) };
+        let Job { x, batch, spread, reduce, .. } = self;
+        let Some(grads) = grads else { return Ok(reduce(&losses)) };
+        let backward = move |_: &[Tensor], _: &Tensor, g: &Tensor| {
+            vec![Some(spread(&(&grads * &g.reshape(&[batch, 1]))))]
+        };
+        let buf = losses.0.buf.clone();
+        Ok(reduce(&Tensor::typed_op(buf, vec![batch], DType::F32, &[&x], backward)))
+    }
     fn run(self) -> Tensor {
+        let job = match self.on_device() {
+            Ok(y) => return y,
+            Err(job) => job,
+        };
+        job.run_on_host()
+    }
+    fn run_on_host(self) -> Tensor {
         let values = self.on_host();
         let values = values.unwrap_or_else(|| self.x.detach().take(&self.at).to_vec_f64());
         self.finish(values)
     }
     fn run_async(self) -> Pending {
+        let job = match self.on_device() {
+            Ok(y) => return Box::pin(std::future::ready(y)),
+            Err(job) => job,
+        };
+        job.run_on_host_async()
+    }
+    fn run_on_host_async(self) -> Pending {
         if let Some(values) = self.on_host() {
             return Box::pin(std::future::ready(self.finish(values)));
         }
@@ -200,6 +290,7 @@ impl Job {
             solve,
             spread,
             reduce,
+            ..
         } = self;
         if batch == 0 {
             return reduce(&Tensor::zeros(&[0], x.device()).to_dtype(x.dtype()));
@@ -264,7 +355,8 @@ pub struct Ctc {
 
 impl Ctc {
     /// Of the logarithms of probabilities `[time, batch, classes]`, of which sequence `i` has
-    /// `lengths[i]` steps, against its labels `targets[i]`. The host reads the values it needs.
+    /// `lengths[i]` steps, against its labels `targets[i]`. A GPU takes those below -1e30 for
+    /// probabilities of 0. With more than 255 labels the host reads the values it needs.
     pub fn forward<L: AsRef<[u32]>>(
         &self,
         log_p: &Tensor,
@@ -322,7 +414,15 @@ impl Ctc {
             .map(|t| 1.0 / t.len().max(1) as f64)
             .collect();
         let (reduction, lengths) = (self.reduction, lengths.to_vec());
+        let lattice = (width <= sequences::ROWS).then(|| Lattice {
+            name: "ctc_lattice",
+            params: [time, classes, width, self.blank, self.zero_infinity as usize].map(|v| v as u32).to_vec(),
+            info: info(&lengths, &targets, width - 1),
+            each: width * time,
+            states: width * time * 4,
+        });
         Job {
+            lattice,
             x: log_p.to_float(),
             batch,
             at,
@@ -442,7 +542,8 @@ pub struct Rnnt {
 
 impl Rnnt {
     /// Of the output of the joiner `[batch, time, labels + 1, classes]`, of which sequence `i` has
-    /// `lengths[i]` steps, against its labels `targets[i]`. The host reads the values it needs.
+    /// `lengths[i]` steps, against its labels `targets[i]`. As for [`Ctc::forward`], with more than 255
+    /// labels the host reads the values it needs.
     pub fn forward<L: AsRef<[u32]>>(&self, x: &Tensor, lengths: &[usize], targets: &[L]) -> Tensor {
         self.job(x, lengths, targets).run()
     }
@@ -498,7 +599,15 @@ impl Rnnt {
         };
         let (reduction, lengths) = (self.reduction, lengths.to_vec());
         let labels: Vec<usize> = targets.iter().map(Vec::len).collect();
+        let lattice = (width <= sequences::ROWS).then(|| Lattice {
+            name: "rnnt_lattice",
+            params: [time, width, classes, self.blank].map(|v| v as u32).to_vec(),
+            info: info(&lengths, &targets, width - 1),
+            each: time * width * 2,
+            states: time * width * 2,
+        });
         Job {
+            lattice,
             x,
             batch,
             at,

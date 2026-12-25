@@ -489,6 +489,12 @@ pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, caus
             return y;
         }
     }
+    if let Some(m) = mask {
+        let scale = scale.unwrap_or(1.0 / (q.shape()[3] as f32).sqrt());
+        if let Some(y) = q.attend_masked(k, v, m, causal, scale) {
+            return y;
+        }
+    }
     if heads != kv_heads && mask.is_none() {
         // The queries that share a key head become rows of one product, so keys and values are
         // read once instead of copied for every query head. Row `j * tq + i` is query `i` of the

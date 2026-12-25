@@ -239,6 +239,14 @@ fn operations() -> Vec<(&'static str, Vec<Vec<usize>>, Operation)> {
         op("avg_pool", &[&[4, 4, 8, 6]], |x| {
             x[0].avg_pool(&PoolOptions::new(&[2, 2]))
         }),
+        op("lstm", &[&[4, 6, 5]], |x| {
+            let layer = forja::nn::Lstm::new(5, 3, 1, true, &mut Rng::new(4), x[0].device());
+            layer.run(&x[0]).0
+        }),
+        op("gru", &[&[4, 6, 5]], |x| {
+            let layer = forja::nn::Gru::new(5, 3, 1, true, &mut Rng::new(4), x[0].device());
+            layer.run(&x[0], None).0
+        }),
         op("half precision", &[&[4, 8]], |x| {
             x[0].to_dtype(DType::F16).to_dtype(DType::F32)
         }),

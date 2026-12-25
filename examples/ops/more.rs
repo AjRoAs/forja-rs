@@ -365,6 +365,13 @@ fn layers(b: &Bench, d: &Device) {
         b.run("recurrent GRU 2x512 bidirectional", || gru.run(&x, None).0);
         let rnn = nn::Rnn::new(512, 512, 2, true, rng, d);
         b.run("recurrent RNN 2x512 bidirectional", || rnn.run(&x, None).0);
+        let wide = r(&[16, 256, 1024], rng);
+        let gru = nn::Gru::new(1024, 1024, 2, true, rng, d);
+        b.run("recurrent GRU 2x1024 bidirectional", || {
+            gru.run(&wide, None).0
+        });
+        let lstm = nn::Lstm::new(1024, 1024, 2, true, rng, d);
+        b.run("recurrent LSTM 2x1024 bidirectional", || lstm.run(&wide).0);
         let lstm = nn::Lstm::new(80, 128, 1, false, rng, d);
         let x = r(&[1, 100, 80], rng);
         b.run("recurrent LSTM 1x128 batch 1", || lstm.run(&x).0);
@@ -443,6 +450,10 @@ fn images(b: &Bench, d: &Device) {
         b.run("fft inverse 4096x1024", || z.dft(1, None, true, false));
         let x = Tensor::randn(&[4096, 1024, 1], rng, d);
         b.run("fft real 4096x1024", || x.dft(1, None, false, true));
+        let half = x.dft(1, None, false, true);
+        b.run("fft real inverse 4096x1024", || {
+            half.dft(1, Some(1024), true, true)
+        });
         let z = Tensor::randn(&[1024, 1000, 2], rng, d);
         b.run("fft complex 1024x1000", || z.dft(1, None, false, false));
         let z = Tensor::randn(&[64, 1021, 2], rng, d);
@@ -657,6 +668,34 @@ fn losses(b: &Bench, d: &Device) {
     for (name, x, f) in &rows {
         let x = x.detach().requires_grad();
         b.run(&format!("grad loss {name}"), || slopes(f(&x), &x));
+    }
+
+    for (op, batch, steps, classes, count) in [
+        ("CTC", 16, 500, 32, 100),
+        ("CTC", 1, 1500, 32, 200),
+        ("CTC", 16, 250, 5000, 50),
+        ("RNN-T", 8, 200, 512, 40),
+        ("RNN-T", 4, 100, 4096, 20),
+    ] {
+        let name = format!("grad loss {op} {batch}x{steps}x{classes}, {count} labels");
+        if !b.family(&[&name]) {
+            continue;
+        }
+        let label = |i: usize| 1 + (i * 7919 % (classes - 1)) as u32;
+        let labels: Vec<Vec<u32>> = (0..batch)
+            .map(|n| (0..count).map(|i| label(n * count + i)).collect())
+            .collect();
+        let lengths = vec![steps; batch];
+        if op == "CTC" {
+            let x = Tensor::randn(&[steps, batch, classes], rng, d).requires_grad();
+            b.run(&name, || {
+                slopes(ctc.forward(&x.log_softmax(-1), &lengths, &labels), &x)
+            });
+        } else {
+            let x = Tensor::randn(&[batch, steps, count + 1, classes], rng, d).requires_grad();
+            let rnnt = loss::Rnnt::default();
+            b.run(&name, || slopes(rnnt.forward(&x, &lengths, &labels), &x));
+        }
     }
 
     // The backward pass of layers that the first part does not have.

@@ -3,6 +3,7 @@
 //! so tensors that track them always take the composition.
 
 use super::*;
+use crate::backend::sequences;
 use crate::backend::{Attention, Delta, Rotary, RowAttention, Sequence};
 
 /// Whether every tensor is in `F32` and none needs a gradient.
@@ -215,6 +216,55 @@ impl Tensor {
             self.0.shape.clone(),
             false,
         ))
+    }
+
+    /// [`crate::nn::attention`] with a mask in one pass: `[batch, heads, tq, d]`, or `None` where it
+    /// has to be composed.
+    pub(crate) fn attend_masked(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        mask: &Tensor,
+        causal: bool,
+        scale: f32,
+    ) -> Option<Tensor> {
+        let (&[batch, heads, tq, d], &[b, kv_heads, tk, dk]) = (self.shape(), k.shape()) else {
+            return None;
+        };
+        let fits = b == batch && dk == d && kv_heads > 0 && heads.is_multiple_of(kv_heads);
+        if !fits || k.shape() != v.shape() || !plain(&[self, k, v]) || tracked(&[mask]) || self.is_empty() || tk == 0 {
+            return None;
+        }
+        // The strides of the mask, broadcast to the scores.
+        let want = [batch, heads, tq, tk];
+        let lead = 4usize.checked_sub(mask.rank())?;
+        let own = strides(mask.shape());
+        let mut steps = [0; 4];
+        for (i, &n) in mask.shape().iter().enumerate() {
+            if n != 1 {
+                if n != want[lead + i] {
+                    return None;
+                }
+                steps[lead + i] = own[i];
+            }
+        }
+        let a = Attention {
+            batch,
+            heads,
+            kv_heads,
+            tq,
+            tk,
+            room: tk,
+            d,
+            causal,
+            scale,
+            dtype: DType::F32,
+            half: None,
+        };
+        let kind = if mask.dtype() == DType::Bool { 1 } else { 2 };
+        let p = sequences::tiles(&a, kind, steps)?;
+        let mask = mask.to_dtype(DType::F32);
+        Tensor::launch(sequences::attend_tiles(), &[self, k, v, &mask], &p, self.shape(), DType::F32)
     }
 
     /// Attention in one pass of queries `[1, heads, n, d]` that see rows of their own of `k` and `v`,

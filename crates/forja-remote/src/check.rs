@@ -471,6 +471,23 @@ impl Call {
                 have(&[gates, mul([s.dirs, 4, s.hidden, s.hidden]), state, state])?;
                 mul([state?, s.time.checked_add(2)?])?
             }
+            &(Call::Recurrent { r } | Call::RecurrentGrad { r }) => {
+                (1..=2).contains(&r.dirs).then_some(())?;
+                let gates = r.cell.gates();
+                let state = mul([r.dirs, r.batch, r.hidden]);
+                // More than any of the buffers has, so that no size below overflows.
+                mul([state?, r.time.checked_add(1)?, 16])?;
+                let w = mul([r.dirs, gates, r.hidden, r.hidden]);
+                if matches!(self, Call::Recurrent { .. }) {
+                    let z = mul([state?, r.time, gates]);
+                    have(&[z, w, mul([r.dirs, gates, r.hidden]), state, state])?;
+                    r.words()
+                } else {
+                    r.keep.then_some(())?;
+                    have(&[Some(r.words()), w, mul([state?, r.time + 2])])?;
+                    r.grad_words()
+                }
+            }
             Call::Attention { a } => {
                 let heads = a.kv_heads > 0 && a.heads.is_multiple_of(a.kv_heads);
                 let types = matches!(a.dtype, DType::F32 | DType::F16) && a.half.is_none_or(half);
@@ -775,6 +792,8 @@ impl Call {
                 b.lstm_cell(x[0], x[1], x.get(2).copied(), batch, hidden)?
             }
             &Call::Lstm { s } => b.lstm(x[0], x[1], [x[2], x[3]], s)?,
+            &Call::Recurrent { r } => b.recurrent(x[0], x[1], x[2], [x[3], x[4]], r)?,
+            &Call::RecurrentGrad { r } => b.recurrent_grad(x[0], x[1], x[2], r)?,
             Call::Attention { a } => b.attention(x[0], x[1], x[2], a)?,
             &Call::RmsNorm { rows, n, eps } => b.rms_norm(x[0], x.get(1).copied(), rows, n, eps)?,
             Call::Rope { r } => b.rope(x[0], x[1], x[2], r)?,
@@ -886,6 +905,15 @@ mod tests {
             hidden: 3,
             reverse: false,
             dirs: 2,
+        };
+        let r = Recurrence {
+            cell: Cell::Lstm,
+            batch: 2,
+            time: 5,
+            hidden: 3,
+            reverse: false,
+            dirs: 2,
+            keep: true,
         };
         let ty = DType::F32;
         let cube = [2, 3, 4];
@@ -1171,6 +1199,9 @@ mod tests {
                 12,
             ),
             (Call::Lstm { s }, vec![W(240), W(72), W(12), W(12)], 84),
+            // 4 sequences of 5 steps and 3 units, with 5 values more of each for the gradient.
+            (Call::Recurrent { r }, vec![W(240), W(72), W(24), W(12), W(12)], 408),
+            (Call::RecurrentGrad { r }, vec![W(408), W(72), W(84)], 276),
             (Call::Attention { a }, vec![W(192), W(192), W(192)], 192),
             (
                 Call::RmsNorm {

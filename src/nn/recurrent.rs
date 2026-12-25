@@ -5,6 +5,7 @@
 use std::prelude::v1::*;
 use super::more::{CellOptions, gru_cells, lstm_cells};
 use super::{Activation, Module, Param, init, rnn};
+use crate::backend::Cell;
 use crate::{Device, Rng, Tensor};
 
 /// `weight_ih`, `weight_hh`, `bias_ih`, `bias_hh` per layer and direction, with `gates` blocks of
@@ -95,6 +96,42 @@ fn initial(state: Option<&Tensor>, i: usize, x: &Tensor, hidden: usize) -> Tenso
     }
 }
 
+/// All the layers through [`Tensor::recurrent`]: the outputs and the last `h` and `c`, or `None` where
+/// the backend does not have it.
+fn whole(
+    cell: Cell,
+    x: &Tensor,
+    weights: &[[Param; 4]],
+    dirs: usize,
+    reverse: bool,
+    state: [Option<&Tensor>; 2],
+) -> Option<(Tensor, [Tensor; 2])> {
+    let &[batch, time, _] = x.shape() else { return None };
+    let hidden = weights.first()?[1].get().shape()[1];
+    let (mut x, mut states) = (x.clone(), [Vec::new(), Vec::new()]);
+    for (l, layer) in weights.chunks(dirs).enumerate() {
+        let all = |i: usize| concat(&layer.iter().map(|w| w[i].get()).collect::<Vec<_>>(), 0);
+        // The products of both directions at once, and then one direction after the other.
+        let wide = cell.gates() * hidden;
+        let mut z = &x.matmul_t(&all(0)) + &all(2);
+        if dirs > 1 {
+            z = z.reshape(&[batch, time, dirs, wide]).permute(&[2, 0, 1, 3]).reshape(&[dirs * batch, time, wide]);
+        }
+        let first = state.map(|s| concat(&(0..dirs).map(|d| initial(s, dirs * l + d, &x, hidden)).collect::<Vec<_>>(), 0));
+        let (w, bias) = (all(1).reshape(&[dirs, wide, hidden]), all(3).reshape(&[dirs, wide]));
+        let [y, h, c] = Tensor::recurrent(cell, &z, &w, &bias, first.each_ref(), reverse && dirs == 1)?;
+        x = if dirs > 1 {
+            y.reshape(&[dirs, batch, time, hidden]).permute(&[1, 2, 0, 3]).reshape(&[batch, time, dirs * hidden])
+        } else {
+            y
+        };
+        for (all, s) in states.iter_mut().zip([h, c]) {
+            all.push(s.reshape(&[dirs, batch, hidden]));
+        }
+    }
+    Some((x, states.map(|s| concat(&s, 0))))
+}
+
 /// LSTM, as PyTorch's `nn.LSTM` with `batch_first=True`.
 pub struct Lstm {
     pub hidden: usize,
@@ -142,10 +179,16 @@ impl Lstm {
         state: Option<(&Tensor, &Tensor)>,
     ) -> (Tensor, Tensor, Tensor) {
         let _layer = crate::profile::layer(self);
+        let dirs = 1 + self.bidirectional as usize;
+        if self.options == CellOptions::default() {
+            let state = [state.map(|s| s.0), state.map(|s| s.1)];
+            if let Some((y, [h, c])) = whole(Cell::Lstm, x, &self.weights, dirs, self.reverse, state) {
+                return (y, h, c);
+            }
+        }
         if let Some(all) = self.run_both_ways(x, state) {
             return all;
         }
-        let dirs = 1 + self.bidirectional as usize;
         let (y, [h, c]) = stack(x, self.layers, dirs, self.reverse, |x, i, backwards| {
             let [w_ih, w_hh, b_ih, b_hh] = &self.weights[i];
             let bias = &b_ih.get() + &b_hh.get();
@@ -242,6 +285,14 @@ impl Gru {
     pub fn run(&self, x: &Tensor, h0: Option<&Tensor>) -> (Tensor, Tensor) {
         let _layer = crate::profile::layer(self);
         let dirs = 1 + self.bidirectional as usize;
+        let usual = (self.gate_activation, self.activation) == (Activation::Sigmoid, Activation::Tanh);
+        if usual
+            && self.reset_after
+            && self.clip.is_none()
+            && let Some((y, [h, _])) = whole(Cell::Gru, x, &self.weights, dirs, self.reverse, [h0, None])
+        {
+            return (y, h);
+        }
         let (y, [h]) = stack(x, self.layers, dirs, self.reverse, |x, i, backwards| {
             let [w_ih, w_hh, b_ih, b_hh] = &self.weights[i];
             let h0 = initial(h0, i, x, self.hidden);
@@ -307,6 +358,12 @@ impl Rnn {
     pub fn run(&self, x: &Tensor, h0: Option<&Tensor>) -> (Tensor, Tensor) {
         let _layer = crate::profile::layer(self);
         let dirs = 1 + self.bidirectional as usize;
+        if self.activation == Activation::Tanh
+            && self.clip.is_none()
+            && let Some((y, [h, _])) = whole(Cell::Tanh, x, &self.weights, dirs, self.reverse, [h0, None])
+        {
+            return (y, h);
+        }
         let act = |x: &Tensor| {
             let y = self.activation.apply(x);
             match self.clip {

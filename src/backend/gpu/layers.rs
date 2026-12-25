@@ -27,7 +27,7 @@ const LSTM_ONE_GROUP: [usize; 2] = [80, 128];
 const LSTM_WORK: usize = 1 << 28;
 
 /// The sigmoid. Clamped: the exponential of a large number may not be infinite here.
-const GATE_FN: &str = "fn gate(x: f32) -> f32 { return 1.0 / (1.0 + exp(min(-x, 88.0))); }\n";
+pub(super) const GATE_FN: &str = "fn gate(x: f32) -> f32 { return 1.0 / (1.0 + exp(min(-x, 88.0))); }\n";
 
 /// Adds up `v` over a workgroup.
 fn total_fn() -> String {

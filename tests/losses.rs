@@ -13,6 +13,48 @@ use cases::{Alignments, CASES};
 
 const FIXTURES: &[u8] = include_bytes!("data/torch_loss.safetensors");
 
+#[test]
+fn indexed_cross_entropy_backward() {
+    let grad = |y: &Tensor, x: &Tensor| y.sum().backward().get(x).unwrap().to_vec();
+    for dev in devices() {
+        let n = 257;
+        let x = Tensor::zeros(&[3, n], &dev).requires_grad();
+        let target = [256, 0, 123];
+        let loss = x.cross_entropy(&target) * -6.0;
+        assert!((loss.item() + 6.0 * (n as f32).ln()).abs() < 1e-5);
+        for (i, v) in grad(&loss, &x).into_iter().enumerate() {
+            let want = 2.0 * (f32::from(i % n == target[i / n] as usize) - 1.0 / n as f32);
+            assert!((v - want).abs() < 1e-6, "{dev:?} {i}: {v} != {want}");
+        }
+        for bad in [f32::INFINITY, f32::NAN] {
+            let x = Tensor::from_vec(vec![0.0, bad, 0.0], &[1, 3], &dev).requires_grad();
+            let logp = x.detach().log_softmax(1).to_vec();
+            let same = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
+            let loss = x.cross_entropy(&[0]);
+            assert!(
+                same(loss.item(), -logp[0]),
+                "{dev:?}: {} {}",
+                loss.item(),
+                -logp[0]
+            );
+            let want = logp
+                .iter()
+                .enumerate()
+                .map(|(i, l)| l.exp() - f32::from(i == 0));
+            let got = grad(&loss, &x);
+            assert!(
+                got.iter().zip(want).all(|(&a, b)| same(a, b)),
+                "{dev:?}: {got:?}"
+            );
+        }
+        let x = Tensor::zeros(&[0, n], &dev).requires_grad();
+        let loss = x.cross_entropy(&[]);
+        assert!(loss.item().is_nan());
+        let g = loss.backward();
+        assert!(g.get(&x).is_none_or(|g| g.is_empty()));
+    }
+}
+
 /// A browser has no environment, so there the variable is read when the test is compiled.
 fn test_devices() -> Option<String> {
     let fixed = option_env!("FORJA_TEST_DEVICES").filter(|_| cfg!(target_arch = "wasm32"));
@@ -393,6 +435,76 @@ fn long_and_unlikely_alignments() {
             (y.item() as f64 - (20.0 * odds as f64 - ways)).abs() < 0.01,
             "{y} on {dev:?}"
         );
+    }
+}
+
+/// The kernels of the GPUs against the host in `f64`, around the sizes at which they change: steps in
+/// eights, a group of 256 labels and the blank, and more labels, which the host takes.
+#[test]
+fn alignments_match_double_precision() {
+    let mut rng = Rng::new(11);
+    let cpu = Device::cpu();
+    // Steps, classes, blank, and the labels of each sequence.
+    let cases: [(usize, usize, usize, &[usize]); 7] = [
+        (1, 3, 0, &[0, 1, 2]),
+        (7, 4, 1, &[3, 0, 2]),
+        (8, 5, 4, &[4, 1]),
+        (9, 5, 0, &[0]),
+        (70, 6, 2, &[31, 32, 33, 0, 20]),
+        (600, 30, 0, &[255, 100]),
+        (600, 30, 0, &[256, 3]),
+    ];
+    for (time, classes, blank, counts) in cases {
+        let batch = counts.len();
+        // Runs of equal labels, which need a blank between them.
+        let labels: Vec<Vec<u32>> = counts
+            .iter()
+            .map(|&n| (0..n).map(|i| ((blank + 1 + i / 2 % (classes - 1)) % classes) as u32).collect())
+            .collect();
+        // The first sequence has all the steps, and the others fewer.
+        let lengths: Vec<usize> = (0..batch).map(|i| (time - i * time / 9).max(1)).collect();
+        let near = |got: &Tensor, want: &Tensor, what: &str| {
+            let (got, want) = (got.to_vec_f64(), want.to_vec_f64());
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                let same = g == w || (g.is_nan() && w.is_nan());
+                assert!(same || (g - w).abs() < 2e-5 * w.abs().max(1.0), "{what} {i}: {g}, not {w}");
+            }
+        };
+        let x = &Tensor::randn(&[time, batch, classes], &mut rng, &cpu) * 3.0;
+        let ctc = |x: &Tensor, zero_infinity: bool| {
+            let options = Ctc { blank, zero_infinity, reduction: Reduction::None };
+            let x = x.requires_grad();
+            let y = options.forward(&x.log_softmax(2), &lengths, &labels);
+            let plain = no_grad(|| options.forward(&x.log_softmax(2), &lengths, &labels));
+            (y.detach(), plain, y.sum().backward().get(&x).unwrap().clone())
+        };
+        let rows = counts.iter().max().unwrap() + 1;
+        let steps = time.min(100);
+        let z = &Tensor::randn(&[batch, steps, rows, classes], &mut rng, &cpu) * 3.0;
+        let rnnt = |x: &Tensor| {
+            let options = Rnnt { blank, log_probs: false, reduction: Reduction::None };
+            let lengths: Vec<usize> = lengths.iter().map(|&n| n.min(steps)).collect();
+            let x = x.requires_grad();
+            let y = options.forward(&x, &lengths, &labels);
+            let plain = no_grad(|| options.forward(&x, &lengths, &labels));
+            (y.detach(), plain, y.sum().backward().get(&x).unwrap().clone())
+        };
+        let double = |x: &Tensor| x.to_dtype(DType::F64);
+        let (want, zeros, wide) = (ctc(&double(&x), false), ctc(&double(&x), true), rnnt(&double(&z)));
+        for dev in devices() {
+            let (x, z) = (x.to_device(&dev), z.to_device(&dev));
+            for (name, got, want) in [
+                ("ctc", ctc(&x, false), &want),
+                ("ctc without infinities", ctc(&x, true), &zeros),
+                ("rnnt", rnnt(&z), &wide),
+            ] {
+                let what = |part: &str| format!("{name} {time} {counts:?} {part} on {}", dev.name());
+                near(&got.0, &want.0, &what("loss"));
+                near(&got.1, &want.0, &what("loss without gradient"));
+                near(&got.2, &want.2, &what("gradient"));
+            }
+        }
     }
 }
 

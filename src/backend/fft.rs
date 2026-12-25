@@ -13,16 +13,16 @@
 //! columns and rows of a matrix, which are short signals. GPUs run one [`Kernel`] per pass, whose
 //! source is generated here for each radix.
 
-use std::prelude::v1::*;
 use super::cpu::{self, Ptr};
 use super::simd::widest_fma;
 use super::{Backend, Buf, Kernel, Wgsl};
-use bytemuck::Zeroable;
 use crate::rayon::prelude::*;
+use bytemuck::Zeroable;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 use std::ops::{Add, Mul, Sub};
+use std::prelude::v1::*;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const PRIMES: [usize; 6] = [2, 3, 5, 7, 11, 13];
@@ -1043,6 +1043,35 @@ fn take_root(e: &str, c: &str, s: &str) -> String {
 /// real and imaginary parts, the scale, by how much exponents of roots are multiplied, and the bits
 /// of the first table of roots.
 fn pass_body(r: usize) -> String {
+    let read = |u: usize| {
+        (
+            format!("a[x + {}u * m + swap]", 2 * u),
+            format!("a[x + {}u * m + 1u - swap]", 2 * u),
+        )
+    };
+    let write = |q: usize, re: &str, im: &str| {
+        format!(
+            "o[y + {q}u * step + swap] = {re} * scale;\no[y + {q}u * step + 1u - swap] = {im} * scale;\n"
+        )
+    };
+    format!(
+        "if (i >= @P0) {{ return; }}\n\
+         @U per = @P1;\n@U m = @P2;\n@U swap = @P3;\n@F scale = @R4;\n\
+         @U j = i % per;\n@U k = j / m;\n@U first = i / per * per * {r}u;\n\
+         @U x = 2u * (first + k * m * {r}u + j % m);\n\
+         @U y = 2u * (first + j);\n@U step = 2u * per;\n\
+         {}",
+        butterfly(r, read, write)
+    )
+}
+
+/// The twiddles and transform of one group of `r` points, from `read(u)` to `write(q, re, im)`.
+/// `k` and `m` must be in scope.
+fn butterfly(
+    r: usize,
+    read: impl Fn(usize) -> (String, String),
+    write: impl Fn(usize, &str, &str) -> String,
+) -> String {
     let mut w = Writer::default();
     let mut f = vec![Name::default(), ("c1".into(), "s1".into())];
     for u in 2..r {
@@ -1058,10 +1087,8 @@ fn pass_body(r: usize) -> String {
     }
     let x: Vec<Name> = (0..r)
         .map(|u| {
-            let v = (
-                w.let_(format!("a[x + {}u * m + swap]", 2 * u)),
-                w.let_(format!("a[x + {}u * m + 1u - swap]", 2 * u)),
-            );
+            let (re, im) = read(u);
+            let v = (w.let_(re), w.let_(im));
             if u == 0 {
                 v
             } else {
@@ -1073,23 +1100,9 @@ fn pass_body(r: usize) -> String {
     let store: String = y
         .iter()
         .enumerate()
-        .map(|(q, y)| {
-            format!(
-                "o[y + {q}u * step + swap] = {} * scale;\no[y + {q}u * step + 1u - swap] = {} * scale;\n",
-                y.0, y.1
-            )
-        })
+        .map(|(q, y)| write(q, &y.0, &y.1))
         .collect();
-    format!(
-        "if (i >= @P0) {{ return; }}\n\
-         @U per = @P1;\n@U m = @P2;\n@U swap = @P3;\n@F scale = @R4;\n\
-         @U j = i % per;\n@U k = j / m;\n@U first = i / per * per * {r}u;\n\
-         @U x = 2u * (first + k * m * {r}u + j % m);\n\
-         @U y = 2u * (first + j);\n@U step = 2u * per;\n\
-         {}{}{store}",
-        take_root("k * m * @P5", "c1", "s1"),
-        w.code
-    )
+    format!("{}{}{store}", take_root("k * m * @P5", "c1", "s1"), w.code)
 }
 
 /// [`Kind::Real`] after the transform of `h` points. Parameters: results, `h`, three unused, the
@@ -1126,12 +1139,133 @@ fn half_body() -> String {
     )
 }
 
+/// Signals of at most this many points are transformed by one group in its local memory. Two
+/// buffers of them take 16 KiB, which leaves room for enough groups to hide memory latency.
+const LOCAL_POINTS: usize = 2048;
+/// Items of its groups.
+const LOCAL_ITEMS: usize = 256;
+
+/// The passes of `fft_local` for `h` points: as few as there can be, each of up to 16 points, and with
+/// at most [`LOCAL_ITEMS`] butterflies, one for each item. Of those, the ones whose smallest radix is
+/// the largest, since it decides how many signals a group takes. `None` if there are none.
+fn local_radices(h: usize) -> Option<Vec<usize>> {
+    fn search(h: usize, passes: usize, most: usize) -> Option<Vec<usize>> {
+        if passes == 0 {
+            return (h == 1).then(Vec::new);
+        }
+        let first = (2..=most).rev().filter(|&r| h.is_multiple_of(r));
+        let all = first.filter_map(|r| search(h / r, passes - 1, r).map(|rest| [vec![r], rest].concat()));
+        all.max_by_key(|radices| radices.last().copied())
+    }
+    let radices = (0..=4).find_map(|passes| search(h, passes, 16))?;
+    let widest = h / radices.last().copied().unwrap_or(1);
+    (h <= LOCAL_POINTS && widest <= LOCAL_ITEMS).then_some(radices)
+}
+
+/// The whole transform of a few signals per group in local memory: one read and one write of
+/// global memory instead of one of each per pass, which made passes of 16 points bound by memory.
+/// Each item has one butterfly of a pass in registers, so that the results replace the points.
+/// Parameters: signals, `h`, signals per group, swap, scale, root multiplier, root table bits, mode
+/// (0 complex, 1 [`Kind::Real`], 2 [`Kind::Half`]), passes and their radices minus one, 4 bits each.
+fn local_c() -> String {
+    let cases: String = (2..=16)
+        .map(|r| {
+            let read = |u: usize| (format!("g[{u}].x"), format!("g[{u}].y"));
+            let write = |q: usize, re: &str, im: &str| format!("g[{q}].x = {re};\ng[{q}].y = {im};\n");
+            format!("case {r}u: {{\n{}}} break;\n", butterfly(r, read, write))
+        })
+        .collect();
+    // All reads of global memory go before the first use of any, so that they wait together: one by one
+    // they took as long as all the passes. An item has up to `LOCAL_POINTS / GROUP` points.
+    let body = format!(
+        "@U count = @P0;\n@U h = @P1;\n@U per_group = @P2;\n@U swap = @P3;\n@F scale = @R4;\n\
+         @U mode = @P7;\n@U passes = @P8;\n@U radices = @P9;\n\
+         @U sig0 = GROUP_ID * per_group;\n\
+         if (sig0 >= count) {{ return; }}\n\
+         @U here = count - sig0 < per_group ? count - sig0 : per_group;\n\
+         @U points = here * h;\n\
+         float2 u[LOCAL_EACH], v[LOCAL_EACH];\n\
+         LOCAL_UNROLL for (idx e = 0u; e < LOCAL_EACH; e++) {{\n\
+         @U t = LOCAL_ID + e * GROUP;\n\
+         u[e].x = u[e].y = v[e].x = v[e].y = 0.0f;\n\
+         if (t < points && mode != 2u) u[e] = *(GLOBAL const float2*)(a + 2u * (sig0 * h + t));\n\
+         if (t < points && mode == 2u) {{\n\
+         @U first = 2u * (sig0 + t / h) * (h + 1u);\n@U k = t % h;\n\
+         u[e] = *(GLOBAL const float2*)(a + first + 2u * k);\n\
+         v[e] = *(GLOBAL const float2*)(a + first + 2u * (h - k));\n\
+         }}\n\
+         }}\n\
+         LOCAL_UNROLL for (idx e = 0u; e < LOCAL_EACH; e++) {{\n\
+         @U t = LOCAL_ID + e * GROUP;\n\
+         if (t < points) {{\n\
+         @F re = u[e].x;\n@F im = u[e].y;\n\
+         if (mode == 2u) {{\n\
+         @U k = t % h;\n\
+         @F xi = k == 0u ? 0.0f : u[e].y;\n@F yi = k == 0u ? 0.0f : v[e].y;\n\
+         @F sr = u[e].x + v[e].x;\n@F si = xi - yi;\n@F dr = u[e].x - v[e].x;\n@F di = xi + yi;\n\
+         {}\
+         re = sr - (di * c - dr * s_);\nim = si + (dr * c + di * s_);\n\
+         }}\n\
+         u[e].x = swap == 1u ? im : re;\nu[e].y = swap == 1u ? re : im;\n\
+         s[t] = u[e];\n\
+         }}\n\
+         }}\n\
+         @U l = 1u;\n\
+         for (idx q = 0u; q < passes; q++) {{\n\
+         SYNC_FFT;\n\
+         @U r = ((radices >> (4u * q)) & 15u) + 1u;\n\
+         l *= r;\n@U per = h / r;\n@U m = h / l;\n\
+         @U t = LOCAL_ID;\n@U sig = t / per;\n@U j = t % per;\n@U k = j / m;\n\
+         @U x = sig * h + k * m * r + j % m;\n@U y = sig * h + j;\n\
+         float2 g[16];\n\
+         LOCAL_UNROLL for (idx e = 0u; e < 16u; e++) {{\n\
+         g[e].x = g[e].y = 0.0f;\nif (sig < here && e < r) g[e] = s[x + e * m];\n\
+         }}\n\
+         if (sig < here) switch (r) {{\n{cases}}}\n\
+         SYNC_FFT;\n\
+         LOCAL_UNROLL for (idx e = 0u; e < 16u; e++) if (sig < here && e < r) s[y + e * per] = g[e];\n\
+         }}\n\
+         SYNC_FFT;\n\
+         if (mode == 1u) {{\n\
+         @F half_scale = scale * 0.5f;\n\
+         for (idx t = LOCAL_ID; t < here * (h + 1u); t += GROUP) {{\n\
+         @U sig = t / (h + 1u);\n@U k = t % (h + 1u);\n\
+         float2 x_ = s[sig * h + k % h], z_ = s[sig * h + (h - k) % h];\n\
+         @F sr = x_.x + z_.x;\n@F si = x_.y - z_.y;\n@F dr = x_.x - z_.x;\n@F di = x_.y + z_.y;\n\
+         {}\
+         @U at = 2u * (sig0 * (h + 1u) + t);\n\
+         float2 y_;\ny_.x = (sr + (dr * s_ + di * c)) * half_scale;\n\
+         y_.y = (si - (dr * c - di * s_)) * half_scale;\n\
+         *(GLOBAL float2*)(o + at) = y_;\n\
+         }}\n\
+         }} else {{\n\
+         for (idx t = LOCAL_ID; t < points; t += GROUP) {{\n\
+         @U at = 2u * (sig0 * h + t);\n\
+         float2 x_ = s[t], y_;\n\
+         y_.x = (swap == 1u ? x_.y : x_.x) * scale;\ny_.y = (swap == 1u ? x_.x : x_.y) * scale;\n\
+         *(GLOBAL float2*)(o + at) = y_;\n\
+         }}\n\
+         }}\n",
+        take_root("k", "c", "s_"),
+        take_root("k", "c", "s_"),
+    );
+    format!(
+        "#define LOCAL_EACH ({LOCAL_POINTS} / GROUP)\n#define LOCAL_UNROLL _Pragma(\"unroll\")\n\
+         #ifdef __OPENCL_VERSION__\n#define SYNC_FFT barrier(CLK_LOCAL_MEM_FENCE)\n\
+         #else\n#define SYNC_FFT __syncthreads()\n#endif\n\
+         KERNEL fft_local(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) {{\n\
+         #ifdef __OPENCL_VERSION__\n__local float2 s[{LOCAL_POINTS}];\n#else\n__shared__ float2 s[{LOCAL_POINTS}];\n#endif\n\
+         {}}}\n",
+        in_c(&body)
+    )
+}
+
 fn in_c(body: &str) -> String {
     let mut s = body
         .replace("@U", "idx")
         .replace("@F", "float")
         .replace("@f", "f");
-    for i in 0..8 {
+    for i in 0..10 {
         s = s.replace(&format!("@P{i}"), &format!("PARAM({i})"));
         s = s.replace(&format!("@R{i}"), &format!("AS_FLOAT(PARAM({i}))"));
     }
@@ -1165,10 +1299,11 @@ fn c_kernel(name: &str, body: &str) -> String {
 /// The C source of all kernels, that `assets/cuda/fft.ptx` is compiled from.
 #[cfg(all(test, feature = "native"))]
 pub(crate) fn source() -> String {
-    bodies()
+    let passes: String = bodies()
         .iter()
         .map(|(name, body)| c_kernel(name, body))
-        .collect()
+        .collect();
+    passes + &local_c()
 }
 #[cfg(all(test, feature = "native"))]
 pub(crate) fn embedded_ptx() -> &'static str {
@@ -1201,7 +1336,18 @@ pub(crate) fn kernel_named(name: &str) -> Option<&'static Kernel> {
         )
     };
     KERNELS
-        .get_or_init(|| bodies().into_iter().map(make).collect())
+        .get_or_init(|| {
+            let mut all: HashMap<String, Kernel> = bodies().into_iter().map(make).collect();
+            let local = Kernel {
+                name: "fft_local".into(),
+                cpu: None,
+                wgsl: None,
+                c: Some(local_c()),
+                ptx: Some(PTX.into()),
+            };
+            all.insert(local.name.clone(), local);
+            all
+        })
         .get(name)
 }
 
@@ -1209,6 +1355,9 @@ pub(crate) fn kernel_named(name: &str) -> Option<&'static Kernel> {
 /// size does not even fit in a number.
 #[cfg(feature = "std")]
 pub(crate) fn fits(name: &str, inputs: &[usize], p: &[u32], out: usize) -> Option<bool> {
+    if name == "fft_local" {
+        return fits_local(inputs, p, out);
+    }
     let (&[x, table], &[results, per, m, swap, _, times, shift]) = (inputs, p) else {
         return Some(false);
     };
@@ -1242,7 +1391,74 @@ pub(crate) fn fits(name: &str, inputs: &[usize], p: &[u32], out: usize) -> Optio
     Some(small && x >= 2 * reads && out == 2 * writes && table >= last)
 }
 
+/// [`fits`] for `fft_local`.
+#[cfg(feature = "std")]
+fn fits_local(inputs: &[usize], p: &[u32], out: usize) -> Option<bool> {
+    let (
+        &[x, table],
+        &[
+            count,
+            h,
+            per_group,
+            swap,
+            _,
+            times,
+            shift,
+            mode,
+            passes,
+            packed,
+        ],
+    ) = (inputs, p)
+    else {
+        return Some(false);
+    };
+    let [count, h, per_group, times, passes] =
+        [count, h, per_group, times, passes].map(|v| v as usize);
+    if h == 0 || per_group == 0 || swap > 1 || mode > 2 || shift > 15 || times == 0 || passes > 8 {
+        return Some(false);
+    }
+    if per_group.checked_mul(h)? > LOCAL_POINTS || (passes < 8 && packed >> (4 * passes) != 0) {
+        return Some(false);
+    }
+    // The radices must multiply to `h`, so every index stays in the signal.
+    let mut product = 1usize;
+    for q in 0..passes {
+        let r = (packed >> (4 * q) & 15) as usize + 1;
+        if r == 1 {
+            return Some(false);
+        }
+        product = product.checked_mul(r)?;
+    }
+    let (reads, writes) = match mode {
+        0 => (h, h),
+        1 => (h, h + 1),
+        _ => (h + 1, h),
+    };
+    let (reads, writes) = (count.checked_mul(reads)?, count.checked_mul(writes)?);
+    let roots = h.checked_mul(times)?;
+    let roots = if mode == 0 { roots } else { roots.max(h + 1) };
+    let last = 2 * ((1usize << shift) + ((roots - 1) >> shift)) + 2;
+    let small = reads.max(writes).max(out).max(roots) < 1 << 30;
+    Some(product == h && small && x >= 2 * reads && out == 2 * writes && table >= last)
+}
+
 fn on_gpu(b: &dyn Backend, x: &Buf, t: &Transform) -> Option<Buf> {
+    on_gpu_with(b, x, t, Path::Any)
+}
+
+/// How [`on_gpu_with`] transforms.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Path {
+    /// `fft_local` for short signals where the backend runs it, else a kernel per pass.
+    Any,
+    /// A kernel per pass.
+    Passes,
+    /// Only `fft_local`: `None` if it does not run.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Local,
+}
+
+fn on_gpu_with(b: &dyn Backend, x: &Buf, t: &Transform, path: Path) -> Option<Buf> {
     let h = t.points();
     let real = !matches!(t.kind, Kind::Complex { .. });
     // The roots of the whole length serve half of it too, two by two.
@@ -1269,6 +1485,37 @@ fn on_gpu(b: &dyn Backend, x: &Buf, t: &Transform) -> Option<Buf> {
         b.custom(kernel(name), &[x, &table], &p, words)
     };
     let mut x = x.clone();
+    let local = local_radices(h).filter(|_| path != Path::Passes && t.count > 0);
+    if let Some(radices) = local {
+        let packed = radices
+            .iter()
+            .rev()
+            .fold(0u32, |p, &r| (p << 4) | (r as u32 - 1));
+        // As many signals as there is room and items for.
+        let items = LOCAL_ITEMS * radices.last().copied().unwrap_or(LOCAL_POINTS);
+        let per_group = LOCAL_POINTS.min(items) / h;
+        let (mode, words) = match t.kind {
+            Kind::Complex { .. } => (0, 2 * t.count * h),
+            Kind::Real => (1, 2 * t.count * (h + 1)),
+            Kind::Half => (2, 2 * t.count * h),
+        };
+        let p = [
+            word(t.count),
+            word(h),
+            word(per_group),
+            t.backwards() as u32,
+            (t.scale as f32).to_bits(),
+            double as u32,
+            roots.shift,
+            mode,
+            word(radices.len()),
+            packed,
+        ];
+        let y = b.custom(kernel("fft_local"), &[&x, &table], &p, words);
+        if y.is_some() || path == Path::Local {
+            return y;
+        }
+    }
     if t.kind == Kind::Half {
         x = launch("fft_half", &x, [t.count * h, h, 0, 0], 1.0, 2 * t.count * h)?;
     }
@@ -1293,4 +1540,106 @@ fn on_gpu(b: &dyn Backend, x: &Buf, t: &Transform) -> Option<Buf> {
         x = b.unary(super::Unary::MulScalar(t.scale as f32), &x, 2 * t.count);
     }
     Some(x)
+}
+
+#[cfg(all(test, feature = "native"))]
+mod local_tests {
+    use super::*;
+
+    /// CUDA, HIP and OpenCL devices to test: those named in `FORJA_TEST_DEVICES`, or all found.
+    fn native_devices() -> Vec<crate::Device> {
+        let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
+            Ok(only) => only.split(',').map(String::from).collect(),
+            Err(_) => crate::Device::list().into_iter().map(|d| d.id).collect(),
+        };
+        let native = |id: &String| {
+            ["cuda:", "hip:", "opencl:"]
+                .iter()
+                .any(|p| id.starts_with(p))
+        };
+        ids.iter()
+            .filter(|id| native(id))
+            .map(|id| crate::Device::open(id).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn both_ways_match_double_precision() {
+        let mut seed = 12345u32;
+        let mut random = |len: usize| -> Vec<f32> {
+            let mut next = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / (1 << 23) as f32 - 1.0
+            };
+            (0..len).map(|_| next()).collect()
+        };
+        let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+        let sizes = [
+            1, 2, 3, 4, 5, 7, 11, 13, 16, 60, 200, 256, 500, 512, 686, 1000, 1014, 1024, 1458, 2048, 4096,
+        ];
+        for dev in native_devices() {
+            let b = dev.backend();
+            for h in sizes {
+                for count in [1, 5, 33] {
+                    let kinds = [
+                        Kind::Complex { inverse: false },
+                        Kind::Complex { inverse: true },
+                        Kind::Real,
+                        Kind::Half,
+                    ];
+                    for kind in kinds {
+                        let n = if matches!(kind, Kind::Complex { .. }) { h } else { 2 * h };
+                        let t = Transform { kind, n, count, scale: 0.37 };
+                        let (before, after) = t.sizes();
+                        let mut x = random(count * before);
+                        let wide: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+                        let want = on_cpu::<f64>(bytemuck::cast_slice(&wide), &t);
+                        let want = crate::backend::cpu::Cpu.host(&want).unwrap();
+                        let want: Vec<f64> = bytemuck::pod_collect_to_vec(&want[..2 * count * after]);
+                        let size = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                        let ways = if local_radices(h).is_some() {
+                            vec![Path::Local, Path::Passes]
+                        } else {
+                            vec![Path::Any]
+                        };
+                        // One signal with a NaN must not touch the others.
+                        let broken = count / 2;
+                        for (way, spoil) in ways.iter().flat_map(|&w| [(w, false), (w, true)]) {
+                            let old = x[broken * before];
+                            if spoil {
+                                x[broken * before] = f32::NAN;
+                            }
+                            let y = on_gpu_with(b, &b.upload(bits(&x)), &t, way).expect("it runs");
+                            x[broken * before] = old;
+                            let y = b.download(&y, count * after);
+                            for (i, (y, want)) in y.iter().zip(&want).enumerate() {
+                                let y = f64::from(f32::from_bits(*y));
+                                let what = format!("{dev:?} h {h} count {count} {kind:?} at {i}: {y}, not {want}");
+                                if spoil && i / after == broken {
+                                    // What pairs with the missing imaginary parts may stay.
+                                    continue;
+                                }
+                                assert!((y - want).abs() <= 1e-6 * size, "{what}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_radices_fit_in_a_group() {
+        for h in (1..=LOCAL_POINTS).filter(|&h| is_smooth(h)) {
+            let Some(radices) = local_radices(h) else {
+                assert!(h > 1024, "{h} points went pass by pass");
+                continue;
+            };
+            assert_eq!(radices.iter().product::<usize>(), h);
+            assert!(radices.iter().all(|&r| (2..=16).contains(&r) && h / r <= LOCAL_ITEMS), "{h}: {radices:?}");
+        }
+        assert_eq!(local_radices(1000), Some(vec![10, 10, 10]));
+        assert_eq!(local_radices(1024), Some(vec![16, 8, 8]));
+        assert_eq!(local_radices(17), None);
+    }
 }

@@ -1347,6 +1347,16 @@ impl Backend for Shard {
             m.lstm(b[0], b[1], [b[2], b[3]], s)
         })
     }
+    fn recurrent(&self, z: &Buf, w: &Buf, bias: &Buf, [h, c]: [&Buf; 2], r: Recurrence) -> Option<Buf> {
+        self.everywhere("recurrent", &[z, w, bias, h, c], r.words(), |m, b| {
+            m.recurrent(b[0], b[1], b[2], [b[3], b[4]], r)
+        })
+    }
+    fn recurrent_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
+        self.everywhere("recurrent", &[kept, w, grad], r.grad_words(), |m, b| {
+            m.recurrent_grad(b[0], b[1], b[2], r)
+        })
+    }
     fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
         let ([q, k, v], [decay, gain]) = (qkv, gates);
         let len = d.heads * (d.time + d.dk) * d.dv;

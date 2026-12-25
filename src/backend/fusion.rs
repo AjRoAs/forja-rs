@@ -855,6 +855,13 @@ impl Backend for Fuser {
         let [h, c] = state.map(|b| self.force(b));
         self.inner.lstm(&self.force(gates), &self.force(w), [&h, &c], s)
     }
+    fn recurrent(&self, z: &Buf, w: &Buf, bias: &Buf, state: [&Buf; 2], r: Recurrence) -> Option<Buf> {
+        let [h, c] = state.map(|b| self.force(b));
+        self.inner.recurrent(&self.force(z), &self.force(w), &self.force(bias), [&h, &c], r)
+    }
+    fn recurrent_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
+        self.inner.recurrent_grad(&self.force(kept), &self.force(w), &self.force(grad), r)
+    }
     fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
         self.inner.depthwise(&self.force(a), &self.force(b), f, pass)
     }

@@ -244,6 +244,12 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
         Cpu.lstm_cell(gates, c, peephole, batch, hidden)
     }
+    fn recurrent(&self, z: &Buf, w: &Buf, bias: &Buf, state: [&Buf; 2], r: Recurrence) -> Option<Buf> {
+        Cpu.recurrent(z, w, bias, state, r)
+    }
+    fn recurrent_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
+        Cpu.recurrent_grad(kept, w, grad, r)
+    }
     fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
         self.0.graph_engine()
     }

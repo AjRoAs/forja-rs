@@ -3,7 +3,7 @@
 //! code, and whoever runs it checks first that the kernel stays inside its buffers, which kernels
 //! on CUDA, HIP and OpenCL do not do by themselves.
 
-use super::{Kernel, blocks, fft, movement, paired, random};
+use super::{Kernel, blocks, fft, movement, paired, random, sequences};
 
 /// A kernel of forja and what it needs.
 pub struct KnownKernel {
@@ -25,6 +25,8 @@ impl KnownKernel {
             movement::fits(name, inputs, params, out)
         } else if name.starts_with("paired_") {
             paired::fits(name, inputs, params, out)
+        } else if sequences::kernel_named(name).is_some() {
+            sequences::fits(name, inputs, params, out)
         } else {
             Some(host && out == 1)
         };
@@ -46,6 +48,8 @@ pub fn known_kernel(name: &str) -> Option<KnownKernel> {
     } else if let Some(bits) = width("block_values_") {
         blocks::values(bits)
     } else if let Some(kernel) = movement::named(name).or_else(|| paired::named(name)) {
+        kernel
+    } else if let Some(kernel) = sequences::kernel_named(name) {
         kernel
     } else {
         fft::kernel_named(name).or_else(|| random::kernel_named(name))?
@@ -101,6 +105,38 @@ mod tests {
             let mut p = p;
             p[at] = value;
             assert!(!ok(&[96, 8, 4, 256], &p), "parameter {at} = {value}");
+        }
+
+        // 6 targets in runs of 2, among 4 classes, with a weight for each and one of them ignored.
+        let of = |name: &str| known_kernel(name).unwrap();
+        let p = [4, 2, 0, 1, 1, 9];
+        let loss = |inputs: &[usize], p: &[u32], out| of("class_loss").fits(inputs, p, out, false);
+        let grad = |inputs: &[usize], p: &[u32], out| of("class_loss_grad").fits(inputs, p, out, false);
+        assert!(loss(&[24, 6, 5], &p, 6) && grad(&[24, 6, 5, 6], &p, 24));
+        for i in 0..4 {
+            let mut inputs = [24, 6, 5, 6];
+            inputs[i] -= 1;
+            assert!(!grad(&inputs, &p, 24), "input {i}");
+            assert!(i == 3 || !loss(&inputs[..3], &p, 6), "input {i}");
+        }
+        assert!(!loss(&[24, 6, 5], &p, 5) && !grad(&[24, 6, 5, 6], &p, 20));
+        assert!(!loss(&[24, 6], &p, 6) && !loss(&[24, 6, 5], &p[..5], 6));
+        for (at, value) in [(0, 0), (1, 0), (3, 8), (4, 0), (4, 3), (0, u32::MAX), (1, u32::MAX)] {
+            let mut p = p;
+            p[at] = value;
+            assert!(!loss(&[24, 6, 5], &p, 6), "parameter {at} = {value}");
+            assert!(!grad(&[24, 6, 5, 6], &p, 24), "parameter {at} = {value}");
+        }
+
+        // 2 signals of 3 frames of 8 samples every 4, without the first 2.
+        let p = [3, 8, 4, 12, 2];
+        let whole = |inputs: &[usize], p: &[u32], out| of("istft_overlap").fits(inputs, p, out, false);
+        assert!(whole(&[48, 8], &p, 24));
+        assert!(!whole(&[47, 8], &p, 24) && !whole(&[48, 7], &p, 24) && !whole(&[48, 8], &p, 23));
+        for (at, value) in [(0, 0), (1, 0), (2, 0), (3, 0), (0, u32::MAX), (1, u32::MAX), (4, u32::MAX)] {
+            let mut p = p;
+            p[at] = value;
+            assert!(!whole(&[48, 8], &p, 24), "parameter {at} = {value}");
         }
         // Random numbers read nothing, and dropout as many words as it writes.
         for (name, inputs) in [

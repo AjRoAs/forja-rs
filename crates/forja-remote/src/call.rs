@@ -64,6 +64,8 @@ messages! {
         /// The runs of the elements and after them the starts, as one tensor.
         48 UndoSort { n: usize, runs: usize }
         49 NumberRuns { ty: DType, n: usize }
+        50 Recurrent { r: Recurrence }
+        51 RecurrentGrad { r: Recurrence }
     }
 }
 

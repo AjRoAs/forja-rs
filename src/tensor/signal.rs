@@ -110,7 +110,12 @@ impl Tensor {
 
         let take = if half { n / 2 + 1 } else { n };
         let x = if have > take { x.narrow(1, 0, take) } else { x };
-        let x = x.pad(&[(0, 0), (0, take - have.min(take)), (0, 0)]);
+        // A pad of nothing still copies.
+        let x = if have < take {
+            x.pad(&[(0, 0), (0, take - have), (0, 0)])
+        } else {
+            x
+        };
         let complex = || {
             if parts == 2 {
                 x.clone()
@@ -228,21 +233,29 @@ impl Tensor {
             .reshape(&[batch * count, bins, 2])
             .narrow(1, 0, s.frame / 2 + 1);
         let mut frames = spectrum.real_from_half(s.frame, 1.0 / s.frame as f64);
+        let whole = s.frame + (count - 1) * s.step;
+        let start = if s.center { s.frame / 2 } else { 0 };
+        let end = len.map_or(whole - start, |l| start + l);
+        assert!(end > start, "{s:?} leaves no sample of {count} frames");
+        let used = end.min(whole) - start;
+        let kept = (start, used);
+        if let Some(y) = overlap::overlap_add(&frames, window.as_ref(), batch, count, s.step, kept) {
+            return if end - start > used {
+                y.pad(&[(0, 0), (0, end - start - used)])
+            } else {
+                y
+            };
+        }
         let mut square = Tensor::ones(&[s.frame], self.device()).to_dtype(self.dtype());
         if let Some(w) = &window {
             frames = &frames * w;
             square = w.square();
         }
-        let whole = s.frame + (count - 1) * s.step;
         let add = |x: Tensor, n: usize| {
             let x = x.reshape(&[n, count, s.frame]).transpose(1, 2);
             x.fold(&[whole], &[s.frame], &[s.step], &[(0, 0)], &[1])
                 .reshape(&[n, whole])
         };
-        let start = if s.center { s.frame / 2 } else { 0 };
-        let end = len.map_or(whole - start, |l| start + l);
-        assert!(end > start, "{s:?} leaves no sample of {count} frames");
-        let used = end.min(whole) - start;
         let weight = add(square.expand(&[count, s.frame]), 1).narrow(1, start, used);
         // Reading it back would break this in browsers; there, the result has infinities instead.
         if cfg!(not(target_arch = "wasm32")) {

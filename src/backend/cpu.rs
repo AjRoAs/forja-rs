@@ -155,7 +155,7 @@ pub(super) fn typed<T: Pod>(len: usize, fill: impl FnOnce(&mut [T])) -> Buf {
 }
 
 /// Calls `f(start, chunk)` over consecutive chunks of whole `row`-sized rows.
-fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+pub(super) fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     if out.is_empty() {
         return;
     }
@@ -295,7 +295,7 @@ fn update(a: &mut [f32], b: &[f32], shape: &[usize], sb: &[usize], f: impl Fn(f3
 }
 
 /// Blocked sum: vectorizes, and keeps the rounding error far below a running sum.
-fn sum(x: &[f32]) -> f32 {
+pub(super) fn sum(x: &[f32]) -> f32 {
     x.chunks(1024)
         .map(|block| {
             let mut lanes = [0.0f32; 16];
@@ -314,7 +314,7 @@ fn sum(x: &[f32]) -> f32 {
 /// `e^x` for `x <= 0` to about 1e-7 relative. Results below the smallest normal number are 0 and
 /// NaN stays NaN. Branch-free so that the loops around it vectorize.
 #[inline(always)]
-fn exp_neg(x: f32) -> f32 {
+pub(super) fn exp_neg(x: f32) -> f32 {
     // Adding 1.5 * 2^23 rounds to an integer, which is then also in the low bits of the sum.
     const MAGIC: f32 = 12_582_912.0;
     let c = if x < -87.0 { -87.0 } else { x };
@@ -1375,7 +1375,7 @@ impl Backend for Cpu {
         let own = match k.name.split_once('_') {
             Some(("move", _)) => super::movement::named(&k.name).is_some_and(|v| std::ptr::eq(v, k)),
             Some(("paired", _)) => super::paired::has(k),
-            _ => false,
+            _ => super::sequences::own(k),
         };
         // The system gives pages that are 0 already, and larger results leave the cache anyway: zeros
         // of 2^24 values and a sum with them take 4.6 ms, against 10.8 writing them. Up to 2^21 it is
@@ -1415,6 +1415,15 @@ impl Backend for Cpu {
     fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
         let _span = host("lstm_cell");
         Some(fused::lstm_cell(data(gates), data(c), peephole.map(data), batch, hidden))
+    }
+
+    fn recurrent(&self, z: &Buf, w: &Buf, bias: &Buf, [h, c]: [&Buf; 2], r: Recurrence) -> Option<Buf> {
+        let _span = host("recurrent");
+        Some(super::cpu_recurrent::recurrent(data(z), data(w), data(bias), [data(h), data(c)], r))
+    }
+    fn recurrent_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
+        let _span = host("recurrent_grad");
+        Some(super::cpu_recurrent::recurrent_grad(data(kept), data(w), data(grad), r))
     }
 
     fn write(&self, dst: &mut Buf, src: &Buf, v: &View) -> bool {
