@@ -300,7 +300,18 @@ fn nan_and_infinity_go_where_they_should() {
     let d = n.conv(c, square(17, 20, 3, 1, 1));
     let d = n.node("Relu", &[d], &[]);
     let e = n.conv(d, square(20, 70, 3, 1, 1));
-    let g = n.finish(&[a, c, d, e]);
+    // Without a Relu before, which takes NaN away: pooled, and limited alone, after a sum and in a
+    // convolution.
+    let limits = [("min", Attr::Float(-0.5)), ("max", Attr::Float(1.5))];
+    let pooled = n.node("MaxPool", &[a], &pool);
+    let alone = n.node("Clip", &[a], &limits);
+    let sum = n.node("Add", &[a, alone], &[]);
+    let sum = n.node("Clip", &[sum], &limits);
+    let inside = n.conv(a, square(17, 64, 3, 1, 1));
+    // Of the size of its sums, which their rounding goes by.
+    let limits = [("min", Attr::Float(-40.0)), ("max", Attr::Float(50.0))];
+    let inside = n.node("Clip", &[inside], &limits);
+    let g = n.finish(&[a, c, d, e, pooled, alone, sum, inside]);
     for (bad, at) in [(f32::NAN, 0), (f32::INFINITY, 16 * 400 + 210), (f32::NEG_INFINITY, 3 * 400 + 399)] {
         let mut data = random(&[1, 17, 20, 20]).to_vec();
         data[at] = bad;
