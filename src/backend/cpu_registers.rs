@@ -250,7 +250,9 @@ mod x86 {
                 let (a, b, c, d) = (m[4 * i], m[4 * i + 1], m[4 * i + 2], m[4 * i + 3]);
                 let (p, q) = (_mm512_unpacklo_ps(a, b), _mm512_unpackhi_ps(a, b));
                 let (r, s) = (_mm512_unpacklo_ps(c, d), _mm512_unpackhi_ps(c, d));
-                let [p, q, r, s] = [p, q, r, s].map(|v| _mm512_castps_pd(v));
+                // Not with `map`: it stays as a call, with the registers in memory.
+                let (p, q) = (_mm512_castps_pd(p), _mm512_castps_pd(q));
+                let (r, s) = (_mm512_castps_pd(r), _mm512_castps_pd(s));
                 x[4 * i] = _mm512_castpd_ps(_mm512_unpacklo_pd(p, r));
                 x[4 * i + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(p, r));
                 x[4 * i + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(q, s));

@@ -87,6 +87,7 @@ impl<T: Num> Alone<T> {
     }
 
     #[inline(always)]
+    #[allow(clippy::needless_range_loop)]
     fn run<V: Vector<Num = T>>(&self, mut ends: Ends<T>, [m0, m1, m2]: [&mut Vec<Line>; 3]) {
         let (w, down, across) = (V::LEN, self.down.n, self.across.n);
         let zero = V::splat(T::default());
@@ -94,31 +95,42 @@ impl<T: Num> Alone<T> {
         let b = room::<V>(m1, down.max(across));
         // Rows, as many in each group as lanes, column by column.
         let between = room::<V>(m2, down.div_ceil(w) * across);
-        for (first, turns) in (0..across).step_by(w).zip(self.turns.chunks_exact(2 * w * down)) {
+        // Loops by index: `zip` and `chunks` stayed as calls.
+        let mut first = 0;
+        while first < across {
             let here = w.min(across - first);
-            for (j, a) in a.iter_mut().enumerate() {
-                *a = ends.get(j * across + first, here);
+            for j in 0..down {
+                a[j] = ends.get(j * across + first, here);
             }
             self.down.run::<V>(a, b);
-            for (g, (a, turns)) in a.chunks(w).zip(turns.chunks(2 * w * w)).enumerate() {
+            let turns = &self.turns[2 * first * down..][..2 * w * down];
+            let mut row = 0;
+            while row < down {
                 let (mut re, mut im) = ([zero; MOST], [zero; MOST]);
-                for (k, (a, by)) in a.iter().zip(turns.chunks_exact(2 * w)).enumerate() {
-                    let y = a.times(Point { re: V::load(by), im: V::load(&by[w..]) });
+                for k in 0..w.min(down - row) {
+                    let by = &turns[2 * w * (row + k)..][..2 * w];
+                    let y = a[row + k].times(Point { re: V::load(by), im: V::load(&by[w..]) });
                     (re[k], im[k]) = (y.re, y.im);
                 }
                 V::transpose(&mut re);
                 V::transpose(&mut im);
-                for (i, to) in between[g * across + first..][..here].iter_mut().enumerate() {
-                    *to = Point { re: re[i], im: im[i] };
+                let to = &mut between[row / w * across + first..][..here];
+                for i in 0..here {
+                    to[i] = Point { re: re[i], im: im[i] };
                 }
+                row += w;
             }
+            first += w;
         }
-        for (first, a) in (0..down).step_by(w).zip(between.chunks_exact_mut(across)) {
+        let mut first = 0;
+        while first < down {
             let here = w.min(down - first);
+            let a = &mut between[first / w * across..][..across];
             self.across.run::<V>(a, b);
-            for (k, a) in a.iter().enumerate() {
-                ends.put(k * down + first, here, *a);
+            for k in 0..across {
+                ends.put(k * down + first, here, a[k]);
             }
+            first += w;
         }
     }
 

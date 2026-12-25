@@ -402,6 +402,7 @@ fn passes(n: usize) -> Vec<usize> {
 }
 
 #[inline(always)]
+#[allow(clippy::needless_range_loop)]
 fn pass<V: Vector<Num: Num>, const R: usize>(
     from: &[Point<V>],
     to: &mut [Point<V>],
@@ -414,8 +415,10 @@ fn pass<V: Vector<Num: Num>, const R: usize>(
     assert!(from.len() == l * m * R && to.len() == from.len() && factors.len() == l * (R - 1));
     for k in 0..l {
         let mut f = [Point::<V>::zero(); R];
-        for (f, &by) in f[1..].iter_mut().zip(&factors[k * (R - 1)..]) {
-            *f = Point::splat(by);
+        // By index: `zip` stayed as a call.
+        let by = &factors[k * (R - 1)..][..R - 1];
+        for u in 1..R {
+            f[u] = Point::splat(by[u - 1]);
         }
         for p in 0..m {
             let mut x = [f[0]; R];
