@@ -23,8 +23,9 @@ const MIN_PART: usize = 256;
 /// Bytes of windows that a convolution copies at a time, and the fewest windows.
 const CHUNK: usize = 16 << 20;
 const COLUMNS: usize = 4096;
-/// Values of a column that an invocation looks through for the largest one.
-const COLUMN_PART: usize = 256;
+/// Values of a column that an invocation looks through for the largest one. With more, a matrix of 1024
+/// columns has too few groups for a large GPU.
+const COLUMN_PART: usize = 64;
 /// Products, each with its sum, from which `F32` operands go to the matrix units.
 const WORK: usize = 1 << 24;
 
@@ -93,7 +94,7 @@ pub(super) struct Tiled {
 /// Where the result of a product goes: element `(z, i, j)` to `z * matrix + i * row + first + j`.
 struct Place<'a> {
     out: &'a wgpu::Buffer,
-    /// `F16` or `F32`.
+    /// `F16`, `F32`, or `BF16` where every row starts and ends with a whole word.
     ty: DType,
     matrix: usize,
     row: usize,
@@ -378,8 +379,8 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let parts = k.next_multiple_of(T).div_ceil(step);
         let a = self.tiled(a, Stored { ty: of, batch, outer: m, k, along_k: !ta })?;
         let b = self.tiled(b, Stored { ty: of, batch, outer: n, k, along_k: tb })?;
-        // Two `BF16` values share a word, which different groups would write.
-        let made = if parts > 1 || to == DType::BF16 { DType::F32 } else { to };
+        // Two `BF16` values share a word: in rows of an odd length different groups would write it.
+        let made = if parts > 1 || to == DType::BF16 && n % 2 == 1 { DType::F32 } else { to };
         let out = self.alloc(made.words(batch * parts * m * n));
         let place = Place { out: out.buf.as_ref()?, ty: made, matrix: m * n, row: n, first: 0 };
         self.tile_product(&units, [&a, &b], false, [batch, m, k, n], step, place)?;
@@ -406,7 +407,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let a = self.tiled(weight, Stored { ty: of, batch: 1, outer: c.out, k, along_k: true })?;
         let positions = Stored { ty: of, batch: c.n, outer: volume, k: c.c, along_k: false };
         let sizes = if of == DType::F16 { None } else { Some(self.scales(x, &positions)?) };
-        let made = if to == DType::BF16 { DType::F32 } else { to };
+        let made = if to == DType::BF16 && plane % 2 == 1 { DType::F32 } else { to };
         let len = c.n * c.out * plane;
         let out = self.alloc(made.words(len));
         let step = (CHUNK / (2 * k * c.n)).max(COLUMNS).next_multiple_of(units.block[1] * T);
@@ -431,9 +432,13 @@ fn product(u: &Units, along: [bool; 2], scaled: bool, to: DType) -> String {
     if scaled {
         inputs.extend([("sa", "f32"), ("sb", "f32")]);
     }
-    let (out, narrow) = if to == DType::F16 { ("f16", "f16") } else { ("f32", "") };
+    let (out, narrow, bits) = match to {
+        DType::F16 => ("f16", "f16", ""),
+        DType::BF16 => ("u32", "", HALF_FN),
+        _ => ("f32", "", ""),
+    };
     let mut s = format!(
-        "enable f16;\nenable wgpu_cooperative_matrix;\n{}
+        "enable f16;\nenable wgpu_cooperative_matrix;\n{}{bits}
 var<workgroup> w: array<f32, 256>;
 // By two powers of two whose product may not be a number of this type.
 fn grown(v: f32, x: f32, y: f32) -> f32 {{
@@ -502,19 +507,29 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         }
     }
     s += "    }\n    let to = id.z * p[6] + p[8];\n";
-    let value = if scaled { "grown(w[e], sa[za * m + row], sb[z * n + col])" } else { "w[e]" };
+    let value = |e: &str, col: &str| {
+        if scaled { format!("grown(w[{e}], sa[za * m + row], sb[z * n + {col}])") } else { format!("w[{e}]") }
+    };
+    // Elements that an invocation writes at once.
+    let per = if to == DType::BF16 { 2 } else { 1 };
+    let write = if per == 2 {
+        let half = |e: &str, col: &str| format!("bf16_bits(bitcast<u32>({}))", value(e, col));
+        format!("o[(to + row * p[7] + col) / 2u] = {} | ({} << 16u);", half("e", "col"), half("e + 1u", "col + 1u"))
+    } else {
+        format!("o[to + row * p[7] + col] = {narrow}({});", value("e", "col"))
+    };
     for r in 0..down {
         for c in 0..across {
             s += &format!(
                 "    coopStoreT(r{r}_{c}, &w[0], 16u);
     workgroupBarrier();
-    for (var e = t; e < 256u; e += {}u) {{
+    for (var e = t * {per}u; e < 256u; e += {}u) {{
         let row = (i + {r}u) * 16u + e / 16u;
         let col = (j + {c}u) * 16u + e % 16u;
-        if (row < m && col < n) {{ o[to + row * p[7] + col] = {narrow}({value}); }}
+        if (row < m && col < n) {{ {write} }}
     }}
     workgroupBarrier();\n",
-                u.subgroup
+                u.subgroup * per
             );
         }
     }
