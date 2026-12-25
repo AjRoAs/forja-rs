@@ -12,8 +12,9 @@
 // Steps whose values are read together, so that they wait for memory once.
 #define LT_STEPS 8
 
-// A probability m * 2^k, with m between sqrt(1/2) and sqrt(2). k is a whole number in a float: past
-// 2^24 it loses digits as the logarithm it comes from does, and it never overflows.
+// A probability m * 2^k. k is a whole number in a float: past 2^24 it loses digits as the logarithm it
+// comes from does, and it never overflows. Products leave m between 1 and 2, and sums do not bother.
+// Nothing here branches, and each step is a short chain: the steps wait for each other.
 typedef struct { float m, k; } wide;
 #define LT_NONE (-1e37f)
 #define LT_BROKEN 1e38f
@@ -21,30 +22,27 @@ typedef struct { float m, k; } wide;
 #define LT_IS_BROKEN(a) ((a).k > 5e36f)
 
 FN wide lt_wide(float m, float k) { wide w; w.m = m; w.k = k; return w; }
-FN wide lt_even(float m, float k) {
-    if (m > 1.41421356f) return lt_wide(m * 0.5f, k + 1.0f);
-    if (m < 0.70710678f) return lt_wide(m * 2.0f, k - 1.0f);
-    return lt_wide(m, k);
-}
 FN wide lt_times(wide a, wide b) {
-    float k = a.k + b.k;
-    if (k > 5e36f) return lt_wide(1.0f, LT_BROKEN);
-    if (k < -5e36f) return lt_wide(0.0f, LT_NONE);
-    return lt_even(a.m * b.m, k);
+    float m = a.m * b.m, k = a.k + b.k;
+    idx bits = AS_BITS(m);
+    wide w = lt_wide(AS_FLOAT((bits & 0x7fffffu) | 0x3f800000u), k + (float)((int)(bits >> 23) - 127));
+    bool none = m == 0.0f || k < -5e36f, broken = k > 5e36f;
+    w.m = broken ? 1.0f : none ? 0.0f : w.m;
+    w.k = broken ? LT_BROKEN : none ? LT_NONE : w.k;
+    return w;
 }
+// 2^-d, or something too small to count.
+FN float lt_down(float d) { return AS_FLOAT((127u - (idx)(d < 126.0f ? d : 126.0f)) << 23); }
 FN wide lt_plus(wide a, wide b) {
-    if (a.k < b.k) { wide c = a; a = b; b = c; }
-    float d = a.k - b.k;
-    if (d > 30.0f || LT_IS_NONE(a)) return a;
-    return lt_even(a.m + b.m * AS_FLOAT((127u - (idx)d) << 23), a.k);
+    float k = a.k > b.k ? a.k : b.k;
+    return lt_wide(FMA(a.m, lt_down(k - a.k), b.m * lt_down(k - b.k)), k);
 }
 // e^v, 0 below -1e30.
 FN wide lt_exp(float v) {
-    if ((AS_BITS(v) & 0x7fffffffu) > 0x7f800000u || v > 1e30f) return lt_wide(1.0f, LT_BROKEN);
-    if (v < -1e30f) return lt_wide(0.0f, LT_NONE);
+    bool broken = (AS_BITS(v) & 0x7fffffffu) > 0x7f800000u || v > 1e30f, none = v < -1e30f;
+    // Past this a unit in the last place of v is more than all of m.
+    bool vast = F(fabs)(v) > 8e6f;
     float k = F(floor)(v * 1.44269504f + 0.5f);
-    // From here on a unit in the last place of v is more than all of m.
-    if (F(fabs)(v) > 8e6f) return lt_wide(1.0f, k);
     float x = FMA(k, -0.693145752f, v);
     x = FMA(k, -1.42860677e-6f, x);
     float y = FMA(1.98756915e-4f, x, 1.39819995e-3f);
@@ -52,7 +50,8 @@ FN wide lt_exp(float v) {
     y = FMA(y, x, 4.16657959e-2f);
     y = FMA(y, x, 1.66666665e-1f);
     y = FMA(y, x, 0.5f);
-    return lt_even(FMA(y * x, x, x) + 1.0f, k);
+    y = FMA(y * x, x, x) + 1.0f;
+    return lt_wide(broken || vast ? (none ? 0.0f : 1.0f) : y, broken ? LT_BROKEN : none ? LT_NONE : k);
 }
 // a * b / total, at most 1.
 FN float lt_share(wide a, wide b, wide total) {
@@ -88,25 +87,27 @@ KERNEL ctc_lattice(GLOBAL float* o, GLOBAL const float* x, GLOBAL const idx* inf
     x += g * classes;
     idx line = batch * classes;
     const wide none = lt_wide(0.0f, LT_NONE), one = lt_wide(1.0f, 0.0f);
-    float vb[LT_STEPS], vl[LT_STEPS];
+    wide pb[LT_STEPS], pl[LT_STEPS];
 
     // The blank before the label, and the label.
     wide b = j == 0 ? one : none, l = none;
     LT_PUT(0, none)
     LT_SYNC;
     for (idx t0 = 0; t0 < steps; t0 += LT_STEPS) {
+        float vb[LT_STEPS], vl[LT_STEPS];
         LT_UNROLL for (idx e = 0; e < LT_STEPS; e++) {
             bool there = t0 + e < steps && j <= labels;
             vb[e] = there ? x[(t0 + e) * line + PARAM(4)] : 0.0f;
             vl[e] = there ? x[(t0 + e) * line + label] : 0.0f;
         }
+        LT_UNROLL for (idx e = 0; e < LT_STEPS; e++) { pb[e] = lt_exp(vb[e]); pl[e] = lt_exp(vl[e]); }
         LT_UNROLL for (idx e = 0; e < LT_STEPS; e++) {
             idx t = t0 + e;
             if (t < steps) {
                 wide left = j > 0 ? LT_GET(t & 1, j - 1) : none, both = lt_plus(l, b);
-                if (skip) both = lt_plus(both, left);
-                b = j <= labels ? lt_times(lt_plus(b, left), lt_exp(vb[e])) : none;
-                l = j < labels ? lt_times(both, lt_exp(vl[e])) : none;
+                both = lt_plus(both, skip ? left : none);
+                b = j <= labels ? lt_times(lt_plus(b, left), pb[e]) : none;
+                l = j < labels ? lt_times(both, pl[e]) : none;
                 LT_PUT(~t & 1, l)
                 if (keep && j <= labels) {
                     GLOBAL float* to = states + (t * rows + j) * 4;
@@ -139,6 +140,7 @@ KERNEL ctc_lattice(GLOBAL float* o, GLOBAL const float* x, GLOBAL const idx* inf
     for (idx t0 = (steps + LT_STEPS - 1) / LT_STEPS * LT_STEPS; t0 > 0;) {
         t0 -= LT_STEPS;
         float4 kept[LT_STEPS];
+        float vb[LT_STEPS], vl[LT_STEPS];
         LT_UNROLL for (idx e = 0; e < LT_STEPS; e++) {
             bool there = t0 + e < steps && j <= labels;
             vb[e] = there ? x[(t0 + e) * line + PARAM(4)] : 0.0f;
@@ -147,14 +149,15 @@ KERNEL ctc_lattice(GLOBAL float* o, GLOBAL const float* x, GLOBAL const idx* inf
             kept[e].y = kept[e].w = LT_NONE;
             if (there) kept[e] = *(GLOBAL const float4*)(states + ((t0 + e) * rows + j) * 4);
         }
+        LT_UNROLL for (idx e = 0; e < LT_STEPS; e++) { pb[e] = lt_exp(vb[e]); pl[e] = lt_exp(vl[e]); }
         LT_UNROLL for (idx u = 0; u < LT_STEPS; u++) {
             idx e = LT_STEPS - 1 - u, t = t0 + e;
             float share = 0.0f;
             if (t < steps) {
                 share = lt_share(lt_wide(kept[e].x, kept[e].y), b, total);
                 if (j < labels) d[(j + 1) * time + t] = -lt_share(lt_wide(kept[e].z, kept[e].w), l, total);
-                wide nb = j <= labels ? lt_times(b, lt_exp(vb[e])) : none, nl = j < labels ? lt_times(l, lt_exp(vl[e])) : none;
-                wide mine = skip ? lt_plus(nb, nl) : nb;
+                wide nb = j <= labels ? lt_times(b, pb[e]) : none, nl = j < labels ? lt_times(l, pl[e]) : none;
+                wide mine = lt_plus(nb, skip ? nl : none);
                 LT_PUT(t & 1, mine)
                 LT_SYNC;
                 wide right = j < labels && j + 1 < GROUP ? LT_GET(t & 1, j + 1) : none;
@@ -196,18 +199,20 @@ KERNEL rnnt_lattice(GLOBAL float* o, GLOBAL const float* x, GLOBAL const idx* in
     GLOBAL float* states = o + (batch + 1) / 2 * 2 + (batch * time * rows + g * time * rows + j) * 2;
     x += (g * time * rows + j) * classes;
     const wide none = lt_wide(0.0f, LT_NONE), one = lt_wide(1.0f, 0.0f);
-    float vb[LT_STEPS], vl[LT_STEPS];
+    wide pb[LT_STEPS], pl[LT_STEPS];
 
     // What comes from the step before.
     wide stay = j == 0 ? one : none;
     LT_PUT(0, none)
     LT_SYNC;
     for (idx d0 = 0; d0 < last; d0 += LT_STEPS) {
+        float vb[LT_STEPS], vl[LT_STEPS];
         LT_UNROLL for (idx e = 0; e < LT_STEPS; e++) {
             bool there = d0 + e >= j && d0 + e - j < steps && j <= labels;
             vb[e] = there ? x[(d0 + e - j) * line + PARAM(4)] : 0.0f;
             vl[e] = there ? x[(d0 + e - j) * line + label] : 0.0f;
         }
+        LT_UNROLL for (idx e = 0; e < LT_STEPS; e++) { pb[e] = lt_exp(vb[e]); pl[e] = lt_exp(vl[e]); }
         LT_UNROLL for (idx e = 0; e < LT_STEPS; e++) {
             idx at = d0 + e;
             if (at < last) {
@@ -218,8 +223,8 @@ KERNEL rnnt_lattice(GLOBAL float* o, GLOBAL const float* x, GLOBAL const idx* in
                         states[(at - j) * rows * 2] = here.m;
                         states[(at - j) * rows * 2 + 1] = here.k;
                     }
-                    stay = lt_times(here, lt_exp(vb[e]));
-                    if (j < labels) next = lt_times(here, lt_exp(vl[e]));
+                    stay = lt_times(here, pb[e]);
+                    if (j < labels) next = lt_times(here, pl[e]);
                 }
                 LT_PUT(~at & 1, next)
                 LT_SYNC;
@@ -244,6 +249,7 @@ KERNEL rnnt_lattice(GLOBAL float* o, GLOBAL const float* x, GLOBAL const idx* in
     for (idx d0 = (last + LT_STEPS - 1) / LT_STEPS * LT_STEPS; d0 > 0;) {
         d0 -= LT_STEPS;
         float km[LT_STEPS], kk[LT_STEPS];
+        float vb[LT_STEPS], vl[LT_STEPS];
         LT_UNROLL for (idx e = 0; e < LT_STEPS; e++) {
             bool there = d0 + e >= j && d0 + e - j < steps && j <= labels;
             idx t = d0 + e - j;
@@ -252,14 +258,15 @@ KERNEL rnnt_lattice(GLOBAL float* o, GLOBAL const float* x, GLOBAL const idx* in
             km[e] = there ? states[t * rows * 2] : 0.0f;
             kk[e] = there ? states[t * rows * 2 + 1] : 0.0f;
         }
+        LT_UNROLL for (idx e = 0; e < LT_STEPS; e++) { pb[e] = lt_exp(vb[e]); pl[e] = lt_exp(vl[e]); }
         LT_UNROLL for (idx u = 0; u < LT_STEPS; u++) {
             idx e = LT_STEPS - 1 - u, at = d0 + e;
             if (at < last) {
                 wide mine = none;
                 if (at >= j && at - j < steps && j <= labels) {
                     wide here = lt_wide(km[e], kk[e]), next = none;
-                    down = lt_times(down, lt_exp(vb[e]));
-                    if (j < labels) next = lt_times(LT_GET(~at & 1, j + 1), lt_exp(vl[e]));
+                    down = lt_times(down, pb[e]);
+                    if (j < labels) next = lt_times(LT_GET(~at & 1, j + 1), pl[e]);
                     d[(at - j) * rows * 2] = -lt_share(here, down, total);
                     d[(at - j) * rows * 2 + 1] = -lt_share(here, next, total);
                     down = lt_plus(down, next);

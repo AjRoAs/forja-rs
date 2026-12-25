@@ -2,36 +2,28 @@
 const NONE = vec2<f32>(0.0, -1e37);
 const ONE = vec2<f32>(1.0, 0.0);
 const BROKEN = vec2<f32>(1.0, 1e38);
-fn even(m: f32, k: f32) -> vec2<f32> {
-    if (m > 1.41421356) { return vec2<f32>(m * 0.5, k + 1.0); }
-    if (m < 0.70710678) { return vec2<f32>(m * 2.0, k - 1.0); }
-    return vec2<f32>(m, k);
-}
 fn times(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let k = a.y + b.y;
-    if (k > 5e36) { return BROKEN; }
-    if (k < -5e36) { return NONE; }
-    return even(a.x * b.x, k);
+    let m = a.x * b.x; let k = a.y + b.y;
+    let bits = bitcast<u32>(m);
+    let w = vec2<f32>(bitcast<f32>((bits & 0x7fffffu) | 0x3f800000u), k + f32(i32(bits >> 23u) - 127));
+    return select(select(w, NONE, m == 0.0 || k < -5e36), BROKEN, k > 5e36);
 }
-fn plus(x: vec2<f32>, y: vec2<f32>) -> vec2<f32> {
-    let swap = x.y < y.y;
-    let a = select(x, y, swap); let b = select(y, x, swap);
-    let d = a.y - b.y;
-    if (d > 30.0 || a.y < -5e36) { return a; }
-    return even(a.x + b.x * bitcast<f32>((127u - u32(d)) << 23u), a.y);
+fn down_by(d: f32) -> f32 { return bitcast<f32>((127u - u32(min(d, 126.0))) << 23u); }
+fn plus(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let k = max(a.y, b.y);
+    return vec2<f32>(fma(a.x, down_by(k - a.y), b.x * down_by(k - b.y)), k);
 }
 fn wide(v: f32) -> vec2<f32> {
-    if ((bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u || v > 1e30) { return BROKEN; }
-    if (v < -1e30) { return NONE; }
+    let broken = (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u || v > 1e30;
     let k = floor(v * 1.44269504 + 0.5);
-    if (abs(v) > 8e6) { return vec2<f32>(1.0, k); }
     let x = fma(k, -1.42860677e-6, fma(k, -0.693145752, v));
     var y = fma(1.98756915e-4, x, 1.39819995e-3);
     y = fma(y, x, 8.33345191e-3);
     y = fma(y, x, 4.16657959e-2);
     y = fma(y, x, 1.66666665e-1);
     y = fma(y, x, 0.5);
-    return even(fma(y * x, x, x) + 1.0, k);
+    y = fma(y * x, x, x) + 1.0;
+    return select(select(vec2<f32>(select(y, 1.0, abs(v) > 8e6), k), NONE, v < -1e30), BROKEN, broken);
 }
 fn share(a: vec2<f32>, b: vec2<f32>, total: vec2<f32>) -> f32 {
     let k = a.y + b.y - total.y;
