@@ -155,6 +155,13 @@ impl Tensor {
     /// Cosine of the angle between the vectors along `axis`, which is dropped, as
     /// `torch.nn.functional.cosine_similarity`: each norm is taken as at least `eps`.
     pub fn cosine_similarity(&self, rhs: &Tensor, axis: isize, eps: f32) -> Tensor {
+        let last = self.axis(axis) + 1 == self.rank();
+        if last && self.shape() == rhs.shape() {
+            let guard = paired::Guard::Norm(f64::from(eps));
+            if let Some(y) = paired::cosine(self, rhs, self.shape()[self.rank() - 1], guard) {
+                return y.reshape(&self.shape()[..self.rank() - 1]);
+            }
+        }
         let unit = |x: &Tensor| {
             let squares = x.square().sum_axis(axis);
             x / &squares.maximum(eps * eps).sqrt()
@@ -165,6 +172,13 @@ impl Tensor {
     /// The `p`-norm of `self - rhs + eps` over the last axis, which is dropped, as PyTorch's
     /// `PairwiseDistance`.
     pub fn pairwise_distance(&self, rhs: &Tensor, p: f32, eps: f32) -> Tensor {
+        if p == 2.0
+            && self.shape() == rhs.shape()
+            && let Some((&n, outer)) = self.shape().split_last()
+            && let Some(y) = paired::distance(self, rhs, n, f64::from(eps))
+        {
+            return y.reshape(outer);
+        }
         let d = &(self - rhs) + eps;
         let y = if p == 2.0 {
             d.square().sum_axis(-1).sqrt()

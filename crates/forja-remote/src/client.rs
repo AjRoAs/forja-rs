@@ -824,10 +824,11 @@ mod tests {
     fn every_method_reaches_the_server() {
         // What belongs to the process of the device. `dispatch` is a kernel in WGSL alone, for
         // which callers have another way, and `computes_64` is in the documentation of the crate.
-        // `binary_into` gives the same values and only saves a buffer, which the server reuses.
-        const OWN: [&str; 14] = [
+        // `binary_into` and `optimize` give the same values and only save buffers and passes.
+        const OWN: [&str; 15] = [
             "shared_memory",
             "binary_into",
+            "optimize",
             "shares_memory",
             "limit_memory",
             "clock",

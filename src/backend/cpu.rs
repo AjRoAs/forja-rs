@@ -738,6 +738,43 @@ fn product<T: Pod + Send + Sync>(a: &[T], b: &[T], out: &mut [T], d: MatMul, zer
     }
 }
 
+/// `A W^T` for `m` rows of `k` values and `n` rows of weights: some rows of weights for each task, which
+/// packs only those, instead of a product that all threads share.
+fn product_by_parts(a: &[f32], w: &[f32], [m, k, n]: [usize; 3], out: &mut [f32]) {
+    assert!(a.len() == m * k && w.len() == n * k && out.len() == m * n);
+    let threads = crate::rayon::current_num_threads();
+    let part = n.div_ceil(threads * 2).clamp(16, 256);
+    let to = Ptr(out.as_mut_ptr());
+    let run = |t: usize| {
+        let rows = part.min(n - t * part);
+        // SAFETY: the assert above bounds everything; each task writes the columns of its own weights.
+        unsafe {
+            crate::gemm::gemm(
+                m,
+                rows,
+                k,
+                to.get().add(t * part),
+                1,
+                n as isize,
+                false,
+                a.as_ptr(),
+                1,
+                k as isize,
+                w.as_ptr().add(t * part * k),
+                k as isize,
+                1,
+                0.0,
+                1.0,
+                false,
+                false,
+                false,
+                crate::gemm::Parallelism::None,
+            )
+        }
+    };
+    (0..n.div_ceil(part)).into_par_iter().for_each(run);
+}
+
 /// [`Backend::gather`] for elements of any size, with `collapse`d axes.
 fn gather_into<T: Pod + Send + Sync>(a: &[T], sizes: &[usize], st: &[usize], out: &mut [T]) {
     for_rows(out, sizes[sizes.len() - 1], |s, c| gather_rows(a, sizes, st, s, c));
@@ -1054,6 +1091,26 @@ impl Backend for Cpu {
         }
     }
 
+    fn optimize(&self, s: &super::Step, w: &mut Buf, states: &mut [&mut Buf], g: &Buf, len: usize) -> bool {
+        let _span = host("optimize");
+        let mut own: Vec<&mut [f32]> = Vec::with_capacity(states.len());
+        for b in states {
+            let Some(data) = Arc::get_mut(b).and_then(|b| b.downcast_mut::<Data>()) else {
+                return false;
+            };
+            own.push(&mut data.values[..len]);
+        }
+        let g = &data(g)[..len];
+        if let Some(w) = Arc::get_mut(w).and_then(|w| w.downcast_mut::<Data>()) {
+            super::optimize::on_host(s, &mut w.values[..len], None, &mut own, g);
+            return true;
+        }
+        let mut new = scratch(len);
+        super::optimize::on_host(s, &mut new, Some(&data(w)[..len]), &mut own, g);
+        *w = buf(new);
+        true
+    }
+
     fn binary_into(&self, op: Binary, a: &mut Buf, b: &Buf, shape: &[usize], sb: &[usize]) -> bool {
         let _span = host("binary");
         let Some(a) = Arc::get_mut(a).and_then(|a| a.downcast_mut::<Data>()) else {
@@ -1198,6 +1255,8 @@ impl Backend for Cpu {
         let mkn = [d.m, d.k, d.n];
         if d.batch == 1 && !d.ta && d.tb && cpu_float::wins(mkn) {
             cpu_float::product(&a[..d.m * d.k], b, mkn, &mut out);
+        } else if d.batch == 1 && !d.ta && d.tb && d.m * d.k * d.n > 8 * PAR {
+            product_by_parts(&a[..d.m * d.k], &b[..d.n * d.k], mkn, &mut out);
         } else {
             product(a, b, &mut out, d, 0.0, 1.0);
         }
@@ -1315,6 +1374,7 @@ impl Backend for Cpu {
         // Only trusted, full writers may see recycled storage.
         let own = match k.name.split_once('_') {
             Some(("move", _)) => super::movement::named(&k.name).is_some_and(|v| std::ptr::eq(v, k)),
+            Some(("paired", _)) => super::paired::has(k),
             _ => false,
         };
         // The system gives pages that are 0 already, and larger results leave the cache anyway: zeros

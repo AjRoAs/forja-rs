@@ -1,0 +1,200 @@
+//! Optimizers that write over the weights and their state: the same numbers as with `F64` weights, which
+//! are updated by basic operations, and nobody who holds an old value sees it change.
+
+use forja::nn::Param;
+use forja::optim::{AdaGrad, Adam, AdamW, Optimizer, RmsProp, Sgd};
+use forja::{DType, Device, Grads, Rng, Status, Tensor};
+
+fn devices() -> Vec<Device> {
+    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
+        Ok(only) => only.split(',').map(String::from).collect(),
+        Err(_) => {
+            let usable = Device::list()
+                .into_iter()
+                .filter(|d| d.status != Status::DetectedOnly);
+            usable.map(|d| d.id).collect()
+        }
+    };
+    let others = ids
+        .iter()
+        .filter(|id| *id != "cpu")
+        .map(|id| Device::open(id).unwrap());
+    std::iter::once(Device::cpu()).chain(others).collect()
+}
+
+type Make = fn(Vec<(String, Param)>) -> Box<dyn Optimizer>;
+
+fn kinds() -> Vec<(&'static str, Make)> {
+    vec![
+        ("sgd", |p| {
+            let mut o = Sgd::new(p, 0.1, 0.0);
+            o.weight_decay = 0.02;
+            Box::new(o)
+        }),
+        ("momentum", |p| {
+            let mut o = Sgd::new(p, 0.1, 0.9);
+            (o.weight_decay, o.dampening) = (0.02, 0.3);
+            Box::new(o)
+        }),
+        ("nesterov", |p| {
+            let mut o = Sgd::new(p, 0.1, 0.9);
+            o.nesterov = true;
+            Box::new(o)
+        }),
+        ("adam", |p| {
+            let mut o = Adam::new(p, 0.01);
+            o.weight_decay = 0.02;
+            Box::new(o)
+        }),
+        ("adamw", |p| Box::new(AdamW::new(p, 0.01, 0.1))),
+        ("adagrad", |p| {
+            let mut o = AdaGrad::new(p, 0.05);
+            (o.weight_decay, o.lr_decay) = (0.02, 0.1);
+            Box::new(o)
+        }),
+        ("rmsprop", |p| {
+            let mut o = RmsProp::new(p, 0.01);
+            o.weight_decay = 0.02;
+            Box::new(o)
+        }),
+    ]
+}
+
+/// The gradient of `(w - target)^2`, by hand.
+fn step(o: &mut dyn Optimizer, w: &Param, target: &Tensor) {
+    let p = w.get();
+    let mut grads = Grads::new();
+    grads.insert(&p, (&p.detach() - target) * 2.0);
+    drop(p);
+    o.step(&grads);
+}
+
+#[track_caller]
+fn near(what: &str, got: &Tensor, want: &Tensor) {
+    for (i, (g, w)) in got
+        .to_vec_f64()
+        .into_iter()
+        .zip(want.to_vec_f64())
+        .enumerate()
+    {
+        assert!(
+            (g - w).abs() <= 3e-6 * w.abs().max(1.0),
+            "{what}: {g} for {w} at {i}"
+        );
+    }
+}
+
+#[test]
+fn the_same_numbers_as_in_f64() {
+    let cpu = Device::cpu();
+    for dev in devices() {
+        for n in [1, 37, 50001] {
+            let rng = &mut Rng::new(2);
+            let [start, target] = [0; 2].map(|_| Tensor::randn(&[n], rng, &cpu));
+            for (name, make) in kinds() {
+                let w = Param::new(&start.to_device(&dev));
+                let v = Param::new(&start.to_dtype(DType::F64));
+                let near_to = [target.to_device(&dev), target.to_dtype(DType::F64)];
+                let mut fast = make(vec![("w".into(), w.clone())]);
+                let mut slow = make(vec![("w".into(), v.clone())]);
+                for _ in 0..6 {
+                    step(&mut *fast, &w, &near_to[0]);
+                    step(&mut *slow, &v, &near_to[1]);
+                }
+                let what = format!("{name} of {n} on {dev:?}");
+                near(&what, &w.get(), &v.get());
+                let (a, b) = (fast.state(), slow.state());
+                assert!(a.keys().eq(b.keys()), "{what}");
+                a.iter()
+                    .for_each(|(k, t)| near(&format!("{what}, {k}"), t, &b[k]));
+            }
+        }
+    }
+}
+
+#[test]
+fn who_holds_an_old_value_keeps_it() {
+    for dev in devices() {
+        for (name, make) in kinds() {
+            let what = format!("{name} on {dev:?}");
+            let w = Param::new(&Tensor::from_vec(vec![1.0, -2.0, 3.0], &[3], &dev));
+            let target = Tensor::zeros(&[3], &dev);
+            let mut o = make(vec![("w".into(), w.clone())]);
+            step(&mut *o, &w, &target);
+            step(&mut *o, &w, &target);
+            // Two handles to the weights, a result that may not have run, and the state.
+            let (leaf, plain) = (w.get(), w.get().detach());
+            let twice = &plain * 2.0;
+            let state = o.state();
+            let copy = |t: &Tensor| t.to_vec();
+            let old = copy(&leaf);
+            let old_state: Vec<Vec<f32>> = state.values().map(copy).collect();
+            step(&mut *o, &w, &target);
+            step(&mut *o, &w, &target);
+            assert_eq!(leaf.to_vec(), old, "{what}");
+            assert_eq!(plain.to_vec(), old, "{what}");
+            assert_eq!(
+                twice.to_vec(),
+                old.iter().map(|v| v * 2.0).collect::<Vec<_>>(),
+                "{what}"
+            );
+            assert_eq!(
+                state.values().map(copy).collect::<Vec<_>>(),
+                old_state,
+                "{what}"
+            );
+            assert_ne!(w.get().to_vec(), old, "{what}");
+        }
+    }
+}
+
+/// Gradients belong to the weights they were taken from, also if the new ones are in the same memory.
+#[test]
+fn old_gradients_do_not_count_again() {
+    for dev in devices() {
+        for (name, make) in kinds() {
+            let w = Param::new(&Tensor::from_vec(vec![1.0, -2.0], &[2], &dev));
+            let mut o = make(vec![("w".into(), w.clone())]);
+            step(&mut *o, &w, &Tensor::zeros(&[2], &dev));
+            let mut grads = Grads::new();
+            grads.insert(&w.get(), Tensor::ones(&[2], &dev));
+            o.step(&grads);
+            let after = w.get().to_vec();
+            o.step(&grads);
+            assert_eq!(w.get().to_vec(), after, "{name} on {dev:?}");
+            assert!(
+                (w.get().square().sum().backward()).get(&w.get()).is_some(),
+                "{name}: still a leaf"
+            );
+        }
+    }
+}
+
+/// The composed update gives the same numbers, so only the kernels tell whether it ran.
+#[test]
+fn one_pass_per_step() {
+    let kernels = ["cuda", "hip", "opencl", "gpu"];
+    for dev in devices()
+        .into_iter()
+        .filter(|d| kernels.iter().any(|k| d.id().starts_with(k)))
+    {
+        for (name, make) in kinds() {
+            let w = Param::new(&Tensor::ones(&[1000], &dev));
+            let target = Tensor::zeros(&[1000], &dev);
+            let mut o = make(vec![("w".into(), w.clone())]);
+            step(&mut *o, &w, &target);
+            step(&mut *o, &w, &target);
+            let run = || {
+                (0..3).for_each(|_| step(&mut *o, &w, &target));
+                w.get().to_vec();
+            };
+            let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
+            let found = report
+                .by_kernel()
+                .into_iter()
+                .filter(|k| k.0.starts_with("optimize"));
+            let count: u64 = found.map(|k| k.1).sum();
+            assert_eq!(count, 3, "{name} on {dev:?}: {:?}", report.by_kernel());
+        }
+    }
+}

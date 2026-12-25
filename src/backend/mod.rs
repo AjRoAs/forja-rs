@@ -26,6 +26,8 @@ pub(crate) mod elements;
 pub(crate) mod factor;
 pub(crate) mod fft;
 pub(crate) mod movement;
+pub(crate) mod optimize;
+pub(crate) mod paired;
 #[cfg(feature = "std")]
 #[cfg_attr(not(any(feature = "gpu", feature = "native")), allow(dead_code))]
 pub mod fusion;
@@ -66,6 +68,7 @@ use std::sync::Arc;
 pub use crate::failure::fail;
 pub use choice::Relation;
 pub use curve::{Bent, Curve, Pair};
+pub use optimize::Step;
 #[cfg(feature = "std")]
 pub use crate::failure::caught;
 #[cfg(feature = "std")]
@@ -921,6 +924,12 @@ pub trait Backend: Send + Sync {
     /// False, with `a` untouched, as for [`Backend::write`], and for operations other than the four
     /// of arithmetic.
     fn binary_into(&self, _op: Binary, _a: &mut Buf, _b: &Buf, _shape: &[usize], _sb: &[usize]) -> bool {
+        false
+    }
+    /// One step of an optimizer over `len` weights in `F32`, with the state in place and the weights
+    /// too, or in a new buffer if somebody else holds theirs. False, with everything untouched, when
+    /// somebody holds a buffer of `states` or the backend has no kernel for it.
+    fn optimize(&self, _s: &Step, _w: &mut Buf, _states: &mut [&mut Buf], _g: &Buf, _len: usize) -> bool {
         false
     }
     /// Copies the words of `src` into `dst` through a non-overlapping view, in place. False, with

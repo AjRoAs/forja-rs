@@ -4,6 +4,7 @@
 
 use std::prelude::v1::*;
 use super::{Rule, Slots, l2, per_parameter};
+use crate::backend::Step;
 use crate::nn::Param;
 use crate::{DType, Tensor};
 
@@ -58,6 +59,10 @@ impl Rule for AdaGrad {
         };
         let std = sum.sqrt() + self.eps;
         (p - &(&(&g / &std) * clr), vec![sum])
+    }
+    fn in_place(&self, t: i32) -> Option<Step> {
+        let lr = self.lr / (1.0 + (t - 1) as f32 * self.lr_decay);
+        Some(Step::AdaGrad { lr, decay: self.weight_decay, eps: self.eps })
     }
 }
 
@@ -129,6 +134,15 @@ impl Rule for RmsProp {
             out.insert(1, d.clone());
         }
         (p - &(&d * self.lr), out)
+    }
+    fn in_place(&self, _: i32) -> Option<Step> {
+        let plain = self.momentum <= 0.0 && !self.centered;
+        plain.then_some(Step::RmsProp {
+            lr: self.lr,
+            decay: self.weight_decay,
+            alpha: self.alpha,
+            eps: self.eps,
+        })
     }
 }
 

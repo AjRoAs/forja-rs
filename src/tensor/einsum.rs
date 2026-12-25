@@ -51,6 +51,13 @@ impl Term {
             let mut shape = t.shape().to_vec();
             assert_eq!(shape[i], shape[j], "einsum diagonal of axes of {shape:?}");
             shape.remove(j);
+            if t.dtype() == DType::F32 {
+                let mut at = st.clone();
+                at[i] += at.remove(j);
+                t = t.strided(shape, at);
+                letters.remove(j);
+                continue;
+            }
             let sst = strides(&shape);
             let pos: Vec<u32> = (0..numel(&shape))
                 .map(|p| {
@@ -67,6 +74,18 @@ impl Term {
             letters.remove(j);
         }
         Term { t, letters }
+    }
+}
+
+impl Tensor {
+    /// The elements of an `F32` tensor at these strides, none of them twice.
+    fn strided(&self, sizes: Vec<usize>, strides: Vec<usize>) -> Tensor {
+        let view = View { offset: 0, sizes: sizes.clone(), strides };
+        let buf = self.device().0.gather(&self.0.buf, &view);
+        Tensor::op(buf, sizes, &[self], move |x, _, g| {
+            let buf = g.device().0.scatter(&g.0.buf, &view, x[0].len());
+            vec![Some(Tensor::leaf(g.device(), buf, x[0].shape().to_vec(), false))]
+        })
     }
 }
 
@@ -109,9 +128,13 @@ fn contract(a: Term, b: Term, keep: &dyn Fn(char) -> bool) -> Term {
     let full = |t: &Term| t.t.expand(&t.letters.iter().map(size).collect::<Vec<_>>());
     let prod = |s: &[char]| s.iter().map(size).product::<usize>();
     let (nb, nl, ni, nr) = (prod(&batch), prod(&left), prod(&inner), prod(&right));
-    let y = full(&a)
-        .reshape(&[nb, nl, ni])
-        .matmul(&full(&b).reshape(&[nb, ni, nr]));
+    let (a, b) = (full(&a), full(&b));
+    // A product of rows by columns that are both alone would leave a GPU idle.
+    let dots = (nl == 1 && nr == 1 && ni > 1).then(|| paired::dot(&a, &b, ni)).flatten();
+    let y = dots.unwrap_or_else(|| {
+        let b = b.reshape(&[nb, ni, nr]);
+        a.reshape(&[nb, nl, ni]).matmul(&b)
+    });
     let letters = [batch, left, right].concat();
     let shape: Vec<usize> = letters.iter().map(size).collect();
     Term {

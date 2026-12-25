@@ -1062,6 +1062,28 @@ impl Backend for Native {
         true
     }
 
+    fn optimize(&self, s: &super::Step, w: &mut Buf, states: &mut [&mut Buf], g: &Buf, len: usize) -> bool {
+        // Launches run in order, so only a handle somebody else keeps could see a change.
+        if states.iter_mut().any(|b| Arc::get_mut(b).is_none()) {
+            return false;
+        }
+        let Some(kernel) = self.kernel(s.kernel()) else {
+            return false;
+        };
+        let new = Arc::get_mut(w).is_none().then(|| self.alloc(len));
+        let mut mems = vec![new.as_ref().map_or(raw(w), |b| b.mem)];
+        mems.extend(states.iter().map(|b| raw(b)));
+        mems.extend([raw(w), raw(g)]);
+        let mut p = params([len]);
+        let values = s.params();
+        p[1..=values.len()].copy_from_slice(&values);
+        self.launch(kernel, &mems, p, len.div_ceil(self.0.driver.group()));
+        if let Some(new) = new {
+            *w = Arc::new(new);
+        }
+        true
+    }
+
     fn write_rows(&self, dst: &mut Buf, src: &Buf, at: &Buf, [heads, n, room, width]: [usize; 4]) -> bool {
         if Arc::get_mut(dst).is_none() {
             return false;

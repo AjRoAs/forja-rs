@@ -866,6 +866,17 @@ impl Backend for Fuser {
         let src = self.force(src);
         self.own(dst) && self.inner.write(dst, &src, view)
     }
+    fn optimize(&self, s: &optimize::Step, w: &mut Buf, states: &mut [&mut Buf], g: &Buf, len: usize) -> bool {
+        let g = self.force(g);
+        if !states.iter_mut().all(|b| self.own(b)) {
+            return false;
+        }
+        if !self.own(w) {
+            // The wrapper keeps the buffer, so the backend sees that it is shared.
+            *w = self.force(w);
+        }
+        self.inner.optimize(s, w, states, &g, len)
+    }
     fn write_rows(&self, dst: &mut Buf, src: &Buf, at: &Buf, sizes: [usize; 4]) -> bool {
         let (src, at) = (self.force(src), self.force(at));
         self.own(dst) && self.inner.write_rows(dst, &src, &at, sizes)

@@ -10,6 +10,8 @@
 use super::*;
 use std::f64::consts::PI;
 
+use super::paired::{self, Guard, Kind};
+
 #[path = "lattice.rs"]
 mod lattice;
 pub use lattice::{Ctc, Rnnt};
@@ -81,6 +83,10 @@ fn softplus(x: &Tensor) -> Tensor {
 pub fn lp(x: &Tensor, y: &Tensor, p: f64, reduction: Reduction) -> Tensor {
     assert!(p > 0.0, "the exponent of a loss is positive, not {p}");
     let (x, y) = pair(x, y);
+    let kind = if p == 1.0 { Some(Kind::Absolute) } else { (p == 2.0).then_some(Kind::Square) };
+    if let Some(l) = kind.and_then(|k| paired::loss(k, [&x, &y], None, [0.0; 2], reduction)) {
+        return l;
+    }
     let error = &x - &y;
     reduction.apply(&if p == 1.0 {
         magnitude(&error)
@@ -100,6 +106,9 @@ pub fn mse(x: &Tensor, y: &Tensor, reduction: Reduction) -> Tensor {
 pub fn huber(x: &Tensor, y: &Tensor, delta: f64, reduction: Reduction) -> Tensor {
     assert!(delta > 0.0, "delta is positive, not {delta}");
     let (x, y) = pair(x, y);
+    if let Some(l) = paired::loss(Kind::Huber, [&x, &y], None, [delta, 0.0], reduction) {
+        return l;
+    }
     let error = &x - &y;
     let size = magnitude(&error);
     let far = size.add_f64(-0.5 * delta).mul_f64(delta);
@@ -118,6 +127,9 @@ pub fn smooth_l1(x: &Tensor, y: &Tensor, beta: f64, reduction: Reduction) -> Ten
         return lp(x, y, 1.0, reduction);
     }
     let (x, y) = pair(x, y);
+    if let Some(l) = paired::loss(Kind::SmoothL1, [&x, &y], None, [beta, 0.0], reduction) {
+        return l;
+    }
     let error = &x - &y;
     let size = magnitude(&error);
     let near = error.square().mul_f64(0.5 / beta);
@@ -141,14 +153,16 @@ pub fn gaussian_nll(
 ) -> Tensor {
     let (x, y) = pair(x, y);
     assert_eq!(x.shape(), var.shape(), "a variance per element");
-    let var = with_grad(
-        &var.to_dtype(x.dtype()),
-        |v| v.maximum(eps),
-        |_, g| g.clone(),
-    );
+    let var = var.to_dtype(x.dtype());
+    let constant = if full { 0.5 * (2.0 * PI).ln() } else { 0.0 };
+    let k = [eps, constant];
+    if let Some(l) = paired::loss(Kind::Gaussian, [&x, &y], Some(&var), k, reduction) {
+        return l;
+    }
+    let var = with_grad(&var, |v| v.maximum(eps), |_, g| g.clone());
     let loss = (&var.ln() + &(&(&x - &y).square() / &var)) * 0.5;
     reduction.apply(&if full {
-        loss.add_f64(0.5 * (2.0 * PI).ln())
+        loss.add_f64(constant)
     } else {
         loss
     })
@@ -166,6 +180,11 @@ pub fn poisson_nll(
     reduction: Reduction,
 ) -> Tensor {
     let (x, y) = pair(x, y);
+    let kind = if log_input { Kind::PoissonLog } else { Kind::Poisson };
+    let k = [eps, if full { 1.0 } else { 0.0 }];
+    if let Some(l) = paired::loss(kind, [&x, &y], None, k, reduction) {
+        return l;
+    }
     let loss = if log_input {
         &x.exp() - &(&y * &x)
     } else {
@@ -194,6 +213,11 @@ pub fn smooth_labels(y: &Tensor, amount: f64, classes: usize) -> Tensor {
 /// loss. `weight`, which broadcasts, multiplies the losses. [`bce_with_logits`] is more precise.
 pub fn bce(p: &Tensor, y: &Tensor, weight: Option<&Tensor>, reduction: Reduction) -> Tensor {
     let (p, y) = pair(p, y);
+    if weight.is_none()
+        && let Some(l) = paired::loss(Kind::Bce, [&p, &y], None, [0.0; 2], reduction)
+    {
+        return l;
+    }
     // The gradient has the bound of PyTorch too.
     let log = |x: &Tensor, ln: &dyn Fn() -> Tensor| {
         with_grad(x, |_| ln().maximum(-100.0), |x, g| g / &x.maximum(1e-12))
@@ -214,6 +238,12 @@ pub fn bce_with_logits(
     reduction: Reduction,
 ) -> Tensor {
     let (x, y) = pair(x, y);
+    if weight.is_none()
+        && pos_weight.is_none()
+        && let Some(l) = paired::loss(Kind::BceLogits, [&x, &y], None, [0.0; 2], reduction)
+    {
+        return l;
+    }
     let miss = softplus(&x.neg());
     let miss = match pos_weight {
         Some(w) => &miss * &(&(&(&w.to_dtype(x.dtype()) - 1.0) * &y) + 1.0),
@@ -241,6 +271,10 @@ fn weighted(loss: Tensor, weight: Option<&Tensor>) -> Tensor {
 /// distributions is [`Reduction::BatchMean`], not the mean.
 pub fn kl_div(x: &Tensor, y: &Tensor, log_target: bool, reduction: Reduction) -> Tensor {
     let (x, y) = pair(x, y);
+    let kind = if log_target { Kind::KlLog } else { Kind::Kl };
+    if let Some(l) = paired::loss(kind, [&x, &y], None, [0.0; 2], reduction) {
+        return l;
+    }
     reduction.apply(&if log_target {
         &y.exp() * &(&y - &x)
     } else {
@@ -393,6 +427,9 @@ fn class_mask(targets: &Tensor, classes: usize) -> Tensor {
 /// (`y = -1`), where `x` is a distance.
 pub fn hinge_embedding(x: &Tensor, y: &Tensor, margin: f64, reduction: Reduction) -> Tensor {
     let (x, y) = pair(x, y);
+    if let Some(l) = paired::loss(Kind::Hinge, [&x, &y], None, [margin, 0.0], reduction) {
+        return l;
+    }
     let apart = x.neg().add_f64(margin).relu();
     reduction.apply(&Tensor::where_(&y.gt(0.0), &x, &apart))
 }
@@ -407,6 +444,10 @@ pub fn margin_ranking(
     reduction: Reduction,
 ) -> Tensor {
     let (a, b) = pair(a, b);
+    let sign = y.to_float();
+    if let Some(l) = paired::loss(Kind::Ranking, [&a, &b], Some(&sign), [margin, 0.0], reduction) {
+        return l;
+    }
     let (gap, y) = pair(&(&a - &b), y);
     reduction.apply(&(&gap * &y).neg().add_f64(margin).relu())
 }
@@ -414,6 +455,9 @@ pub fn margin_ranking(
 /// `ln(1 + e^(-y x))`, for targets 1 and -1.
 pub fn soft_margin(x: &Tensor, y: &Tensor, reduction: Reduction) -> Tensor {
     let (x, y) = pair(x, y);
+    if let Some(l) = paired::loss(Kind::SoftMargin, [&x, &y], None, [0.0; 2], reduction) {
+        return l;
+    }
     reduction.apply(&softplus(&(&x * &y).neg()))
 }
 
@@ -434,6 +478,11 @@ pub fn multi_margin(
     };
     assert_eq!(targets.shape(), [n], "a class per row");
     let x = x.to_float();
+    if weight.is_none()
+        && let Some(l) = paired::margin(&x, targets, p, margin, reduction)
+    {
+        return l;
+    }
     let hot = class_mask(targets, classes);
     let right = x.keep(&hot).sum_axis(1);
     let over = (&x - &right).add_f64(margin).relu().keep(&!&hot);
@@ -450,6 +499,12 @@ pub fn multi_margin(
 /// `||a - b + 1e-6||_p` over the last axis, as `torch.pairwise_distance`: the shift keeps the
 /// gradient finite where both are equal.
 fn distance(a: &Tensor, b: &Tensor, p: f64) -> Tensor {
+    if p == 2.0
+        && let Some((&n, outer)) = a.shape().split_last()
+        && let Some(d) = paired::distance(a, b, n, 1e-6)
+    {
+        return d.reshape(outer);
+    }
     let gap = magnitude(&(a - b).add_f64(1e-6));
     let d = if p == f64::INFINITY {
         gap.max_axis(-1)
@@ -478,6 +533,13 @@ pub fn triplet_margin(
     assert!(p > 0.0, "the degree of a norm is positive, not {p}");
     let (a, near) = pair(anchor, positive);
     let (a, far) = pair(&a, negative);
+    if p == 2.0
+        && !swap
+        && let Some((&n, outer)) = a.shape().split_last()
+        && let Some(l) = paired::triplet([&a, &near, &far], n, margin, 1e-6)
+    {
+        return reduction.apply(&l.reshape(outer));
+    }
     let mut apart = distance(&a, &far, p);
     if swap {
         apart = apart.minimum(&distance(&near, &far, p));
@@ -495,9 +557,15 @@ pub fn cosine_embedding(
     reduction: Reduction,
 ) -> Tensor {
     let (a, b) = pair(a, b);
-    let dot = |a: &Tensor, b: &Tensor| (a * b).sum_axis(-1).squeeze(&[-1]);
-    let size = |x: &Tensor| dot(x, x).add_f64(1e-12);
-    let cos = &dot(&a, &b) / &(&size(&a) * &size(&b)).sqrt();
+    let (n, outer) = a.shape().split_last().expect("vectors along the last axis");
+    let cos = match paired::cosine(&a, &b, *n, Guard::Square(1e-12)) {
+        Some(cos) => cos.reshape(outer),
+        None => {
+            let dot = |a: &Tensor, b: &Tensor| (a * b).sum_axis(-1).squeeze(&[-1]);
+            let size = |x: &Tensor| dot(x, x).add_f64(1e-12);
+            &dot(&a, &b) / &(&size(&a) * &size(&b)).sqrt()
+        }
+    };
     let (cos, y) = pair(&cos, y);
     let apart = cos.add_f64(-margin).relu();
     reduction.apply(&Tensor::where_(&y.gt(0.0), &(cos.neg() + 1.0), &apart))

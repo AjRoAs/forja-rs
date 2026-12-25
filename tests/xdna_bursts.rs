@@ -26,7 +26,7 @@ fn main() {
         (1024, 1024, 1024),
     ];
     let (mut bursts, mut wrong) = (0, Vec::new());
-    for trial in 0..2 {
+    for trial in 0..4 {
         let npu = Xdna::open(&info.node).unwrap();
         let mut rng = forja::Rng::new(trial);
         for (m, k, n) in shapes {
@@ -37,19 +37,21 @@ fn main() {
                     .collect()
             };
             let (a, b) = (values(m * k), values(k * n));
+            // Each trial with other operands transposed, which are read in another order.
+            let (ta, tb) = (trial & 1 == 1, trial & 2 == 2);
             let d = MatMul {
                 batch: 1,
                 m,
                 k,
                 n,
-                ta: false,
-                tb: false,
+                ta,
+                tb,
             };
             let words = |v: &[f32]| Cpu.upload(v.iter().map(|x| x.to_bits()).collect());
             let want = Cpu.download(&Cpu.matmul(&words(&a), &words(&b), d), m * n);
             let want: Vec<f32> = want.into_iter().map(f32::from_bits).collect();
             let mut out = vec![0.0; m * n];
-            for _ in 0..4 {
+            for _ in 0..2 {
                 for _ in 0..31 {
                     npu.product(&a, &b, d, &mut out).unwrap();
                 }

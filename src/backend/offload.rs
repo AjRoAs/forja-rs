@@ -1,7 +1,7 @@
 //! Devices that only speed up large matrix products: every NPU here. Tensors stay in host memory
 //! and all other operations run on the CPU backend.
 
-use super::cpu::{Cpu, buf, data};
+use super::cpu::{Cpu, buf, data, scratch};
 use super::*;
 use crate::Result;
 use half::bf16;
@@ -53,7 +53,7 @@ impl<E: MatMulEngine> Backend for Offload<E> {
             return Cpu.matmul(a, b, d);
         }
         let (a, b) = (data(a), data(b));
-        let mut out = vec![0.0; d.batch * d.m * d.n];
+        let mut out = scratch(d.batch * d.m * d.n);
         for (i, c) in out.chunks_mut(d.m * d.n).enumerate() {
             let (a, b) = (
                 &a[i * d.m * d.k..][..d.m * d.k],
@@ -85,7 +85,7 @@ impl<E: MatMulEngine> Backend for Offload<E> {
             return None;
         }
         let (a, w) = (&data(a)[..m * k], bytemuck::cast_slice(data(w)));
-        let mut out = vec![0.0; m * n];
+        let mut out = scratch(m * n);
         self.0
             .product_bf16(a, &w[..n * k], d, &mut out)?
             .unwrap_or_else(|e| crate::failure::fail(crate::Error::Device(format!("{} failed on {d:?}: {e}", self.0.name()))));
@@ -198,6 +198,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     }
     fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
         Cpu.depthwise(a, b, f, pass)
+    }
+    fn optimize(&self, s: &super::Step, w: &mut Buf, states: &mut [&mut Buf], g: &Buf, len: usize) -> bool {
+        Cpu.optimize(s, w, states, g, len)
     }
     fn binary_into(&self, op: Binary, a: &mut Buf, b: &Buf, shape: &[usize], sb: &[usize]) -> bool {
         Cpu.binary_into(op, a, b, shape, sb)

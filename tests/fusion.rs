@@ -400,17 +400,19 @@ fn other_kernels_read_pending_results() {
     }
 }
 
-/// Training steps: gradients, results that the graph keeps, optimizer states.
+/// Training steps: gradients, results that the graph keeps, optimizer states. `AdamW` updates in place with a
+/// kernel of its own, and with `amsgrad` by basic operations, which are the ones that fuse.
 #[test]
 fn training_keeps_its_bits() {
     let (_one, devices) = devices();
-    for d in devices {
+    for (d, amsgrad) in devices.into_iter().flat_map(|d| [(d.clone(), false), (d, true)]) {
         let ran = check(&d, "training", |d| {
             let mut rng = Rng::new(1);
             let block = TransformerBlock::new(16, 2, true, &mut rng, d);
             let (norm, head) = (LayerNorm::new(16, d), Linear::new(16, 5, true, &mut rng, d));
             let params: Vec<_> = [block.params(), norm.params(), head.params()].concat();
             let mut opt = AdamW::new(params.clone(), 1e-2, 1e-2);
+            opt.amsgrad = amsgrad;
             let x = Tensor::randn(&[3, 7, 16], &mut rng, d);
             let y: Vec<u32> = (0..21).map(|i| i % 5).collect();
             let mut out = Vec::new();
@@ -423,7 +425,7 @@ fn training_keeps_its_bits() {
             out.extend(params.iter().map(|(_, p)| p.get()));
             out
         });
-        assert!(ran.fused > 4 * ran.kernels, "{ran:?} on {d:?}");
+        assert!(!amsgrad || ran.fused > 4 * ran.kernels, "{ran:?} on {d:?}");
     }
 }
 

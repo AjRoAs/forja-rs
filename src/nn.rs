@@ -161,6 +161,13 @@ impl Param {
             t.detach().to_dtype(cur.dtype()).split_as(cur)
         });
     }
+    /// One step of an optimizer in place, as [`Tensor::optimize`].
+    pub(crate) fn optimize(&self, s: &crate::backend::Step, states: &mut [Tensor], g: &Tensor) -> bool {
+        match &mut *self.0.value.write().unwrap() {
+            Held::Tensor(t) => t.optimize(s, states, g),
+            Held::Quantized(_) => false,
+        }
+    }
     /// Changes the value and takes its type.
     pub(crate) fn replace(&self, t: &Tensor) {
         self.change(|cur| {

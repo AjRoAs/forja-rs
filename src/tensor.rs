@@ -47,6 +47,8 @@ pub mod loss;
 mod math;
 #[path = "tensor/norm.rs"]
 mod norm;
+#[path = "tensor/paired.rs"]
+mod paired;
 #[path = "tensor/positions.rs"]
 mod positions;
 #[path = "tensor/quantize.rs"]
@@ -986,6 +988,37 @@ impl Tensor {
         profile::work(0, 4 * (2 * numel(&node.shape) + rhs.len()));
         // Another tensor from now on.
         Some(Tensor::leaf(&node.device, node.buf.clone(), node.shape.clone(), false))
+    }
+
+    /// One step of an optimizer for this leaf, which becomes another one, with `states` updated in
+    /// place. False, with nothing changed, where that is not possible.
+    pub(crate) fn optimize(&mut self, s: &crate::backend::Step, states: &mut [Tensor], g: &Tensor) -> bool {
+        let fits = |t: &Tensor| t.dtype() == DType::F32 && t.len() == self.len() && t.device() == self.device();
+        if self.is_empty() || states.len() != s.states() || !states.iter().chain([&*self, g]).all(fits) {
+            return false;
+        }
+        let mut own = Vec::with_capacity(states.len());
+        for t in states.iter_mut() {
+            let Some(node) = Arc::get_mut(&mut t.0) else { return false };
+            own.push(&mut node.buf);
+        }
+        let (device, len) = (self.device().clone(), self.len());
+        // Reads the weights and the gradient, and reads and writes the state.
+        profile::work(0, 4 * len * (3 + 2 * s.states()));
+        if let Some(node) = Arc::get_mut(&mut self.0).filter(|n| n.parents.is_empty()) {
+            let done = device.0.optimize(s, &mut node.buf, &mut own, &g.0.buf, len);
+            if done {
+                node.id = next_id();
+            }
+            return done;
+        }
+        // With a second handle to the buffer, so that the backend makes another one.
+        let mut buf = self.0.buf.clone();
+        let done = device.0.optimize(s, &mut buf, &mut own, &g.0.buf, len);
+        if done {
+            *self = Tensor::leaf(&device, buf, self.shape().to_vec(), self.0.requires_grad);
+        }
+        done
     }
 
     /// 1 where the comparison holds, else 0, in the type it was computed in.

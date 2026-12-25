@@ -13,6 +13,7 @@
 
 use std::prelude::v1::*;
 use crate::nn::Param;
+use crate::backend::Step;
 use crate::{DType, Error, Grads, Result, Tensor, no_grad};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,6 +62,10 @@ trait Rule {
     /// `F64`. `t` counts this parameter's
     /// steps, this one included. `bufs` is empty on the first step.
     fn update(&self, p: &Tensor, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>);
+    /// The same update after the first step, for backends that do it in place, if they have it.
+    fn in_place(&self, _t: i32) -> Option<Step> {
+        None
+    }
 }
 
 /// The parameters of an optimizer with what it keeps for each, and how it keeps it.
@@ -105,6 +110,21 @@ impl Slots {
                 let (lane, device) = (p.float_lane(), p.device());
                 // On its device, and split as it is: then everything below is too.
                 let g = g.to_device(device).split_as(&p).to_dtype(lane);
+                if s.step > 0
+                    && s.master.is_none()
+                    && let Some(step) = rule.in_place(s.step + 1)
+                {
+                    let device = device.clone();
+                    // The last handle but that of the parameter, unless a graph still has one.
+                    drop(p);
+                    if s.param.optimize(&step, &mut s.bufs, &g) {
+                        s.step += 1;
+                        continue;
+                    }
+                    debug_assert!(s.param.get().device() == &device);
+                }
+                let p = s.param.get();
+                let device = p.device();
                 let w = match &s.master {
                     Some(m) => m.to_device(device),
                     None => p.to_dtype(lane),
@@ -308,6 +328,19 @@ impl Rule for Sgd {
         };
         (p - &(&d * self.lr), vec![v])
     }
+    fn in_place(&self, _: i32) -> Option<Step> {
+        let (lr, decay, momentum) = (self.lr, self.weight_decay, self.momentum);
+        Some(match momentum {
+            0.0 => Step::Plain { lr, decay },
+            _ => Step::Momentum {
+                lr,
+                decay,
+                momentum,
+                gain: 1.0 - self.dampening,
+                nesterov: self.nesterov,
+            },
+        })
+    }
 }
 
 /// The moments of Adam and AdamW.
@@ -324,6 +357,12 @@ impl Moments {
             false => &["exp_avg", "exp_avg_sq"],
             true => &["exp_avg", "exp_avg_sq", "max_exp_avg_sq"],
         }
+    }
+    fn in_place(&self, t: i32, lr: f32, decay: f32, keep: f32) -> Option<Step> {
+        let (beta1, beta2, eps) = (self.beta1, self.beta2, self.eps);
+        let root = 1.0 / (1.0 - beta2.powi(t)).sqrt();
+        let lr = lr / (1.0 - beta1.powi(t));
+        (!self.amsgrad).then_some(Step::Adam { lr, decay, beta1, beta2, root, eps, keep })
     }
     /// `m / (√v̂ + eps)`, the divisor `1 - beta1^t` that joins the rate as in PyTorch, and the new
     /// buffers.
@@ -396,6 +435,9 @@ impl Rule for Adam {
         let (u, c1, bufs) = self.moments().update(&g, t, bufs);
         (p - &(u * (self.lr / c1)), bufs)
     }
+    fn in_place(&self, t: i32) -> Option<Step> {
+        self.moments().in_place(t, self.lr, self.weight_decay, 1.0)
+    }
 }
 
 /// Adam with decoupled weight decay, as `torch.optim.AdamW`.
@@ -450,6 +492,12 @@ impl Rule for AdamW {
             }
         };
         (decayed - u * (self.lr / c1), bufs)
+    }
+    fn in_place(&self, t: i32) -> Option<Step> {
+        let keep = 1.0 - self.lr * self.weight_decay;
+        (!self.cautious)
+            .then(|| self.moments().in_place(t, self.lr, 0.0, keep))
+            .flatten()
     }
 }
 

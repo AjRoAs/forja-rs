@@ -1355,6 +1355,10 @@ impl Backend for Shard {
         })
     }
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
+        // Composed from basic operations, these stay split.
+        if super::paired::has(k) {
+            return None;
+        }
         self.everywhere("custom", inputs, out_words, |m, b| {
             m.custom(k, b, params, out_words)
         })
@@ -1450,7 +1454,7 @@ mod tests {
     #[test]
     fn every_method_reaches_the_members() {
         // What is of a single device, and half precision, which a sharded one computes in `F32`.
-        const OWN: [&str; 22] = [
+        const OWN: [&str; 23] = [
             // `Device::receive` splits what arrives before asking.
             "shared_memory",
             "receive",
@@ -1466,6 +1470,7 @@ mod tests {
             "write",
             "write_rows",
             "binary_into",
+            "optimize",
             "fusion_limits",
             "compile",
             "fused",

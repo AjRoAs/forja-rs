@@ -1058,6 +1058,42 @@ mod tests {
         std::fs::write(path, format!("// blocks.rs {:016x}\n{text}", hash(&source))).unwrap();
     }
 
+    /// The same for the losses, after a change in paired.c.
+    #[test]
+    #[ignore = "writes assets/cuda/paired.ptx; needs NVRTC"]
+    fn build_paired_ptx() {
+        let source = custom_source(crate::backend::paired::SOURCE);
+        let ptx = nvrtc().unwrap().compile_source(&source, &["--gpu-architecture=compute_50"]).unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/paired.ptx");
+        std::fs::write(path, format!("// paired.c {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_paired_ptx_is_current() {
+        let want = format!("// paired.c {:016x}", hash(&custom_source(crate::backend::paired::SOURCE)));
+        assert!(crate::backend::paired::PTX.starts_with(&want), "run build_paired_ptx");
+    }
+
+    /// The same for the optimizers, after a change in optimize.c.
+    #[test]
+    #[ignore = "writes assets/cuda/optimize.ptx; needs NVRTC"]
+    fn build_optimize_ptx() {
+        let source = custom_source(crate::backend::optimize::SOURCE);
+        let ptx = nvrtc().unwrap().compile_source(&source, &["--gpu-architecture=compute_50"]).unwrap();
+        let text = String::from_utf8(ptx).unwrap();
+        let text = text.trim_end_matches('\0');
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cuda/optimize.ptx");
+        std::fs::write(path, format!("// optimize.c {:016x}\n{text}", hash(&source))).unwrap();
+    }
+
+    #[test]
+    fn embedded_optimize_ptx_is_current() {
+        let want = format!("// optimize.c {:016x}", hash(&custom_source(crate::backend::optimize::SOURCE)));
+        assert!(crate::backend::optimize::PTX.starts_with(&want), "run build_optimize_ptx");
+    }
+
     /// The same for the kernel that measures the peak of a device, in profile/peaks.rs.
     #[test]
     #[ignore = "writes assets/cuda/peaks.ptx; needs NVRTC"]

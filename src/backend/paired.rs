@@ -1,0 +1,367 @@
+//! Losses of pairs of values and sums over pairs of rows, in one pass each, with their gradients:
+//! what [`crate::loss`], `einsum` and the distances run where the device has a kernel for it.
+
+use super::{Kernel, Wgsl};
+use std::prelude::v1::*;
+use std::sync::{Arc, OnceLock};
+#[path = "cpu_paired.rs"]
+mod cpu;
+
+/// PTX of `native/paired.c`, for `compute_50`, so that CUDA needs no NVRTC.
+pub(crate) const PTX: &str = include_str!("../../assets/cuda/paired.ptx");
+/// The C source of all kernels, that the PTX is compiled from.
+pub(crate) const SOURCE: &str = include_str!("native/paired.c");
+
+/// The loss of a prediction `a` for a target `b`, by its number in the kernels. Up to two constants
+/// go with it, `p` and `q`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Square = 0,
+    Absolute = 1,
+    /// `p` is `delta`.
+    Huber = 2,
+    /// `p` is `beta`.
+    SmoothL1 = 3,
+    /// With a variance as the third input, at least `p`. `q` is added.
+    Gaussian = 4,
+    /// Of the logarithm of the rate. With `q` other than 0, Stirling's term too.
+    PoissonLog = 5,
+    /// Of the rate, to which the logarithm adds `p`.
+    Poisson = 6,
+    Bce = 7,
+    BceLogits = 8,
+    Kl = 9,
+    KlLog = 10,
+    /// `p` is the margin.
+    Hinge = 11,
+    SoftMargin = 12,
+    /// Of two scores, with the sign as the third input. `p` is the margin.
+    Ranking = 13,
+}
+const KINDS: usize = 14;
+
+impl Kind {
+    /// Whether it depends on `a - b` alone, so that the gradient of `b` is minus that of `a`.
+    pub fn of_difference(self) -> bool {
+        (self as usize) <= Kind::Gaussian as usize || self == Kind::Ranking
+    }
+}
+
+/// What is added up over each pair of rows, by its number in the kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rows {
+    /// `a b`.
+    Dot = 0,
+    /// `(a - b + eps)^2`.
+    Distance = 1,
+    /// `a b`, `a a` and `b b`.
+    Cosine = 2,
+    /// `(a - b + eps)^2` and `(a - c + eps)^2`.
+    Distances = 3,
+}
+
+impl Rows {
+    pub fn sums(self) -> usize {
+        [1, 1, 3, 2][self as usize]
+    }
+}
+
+/// What is made of how much a score comes too close to that of the right class, by its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Over {
+    Value = 0,
+    Square = 1,
+    /// 1 where it does.
+    ValueSlope = 2,
+    SquareSlope = 3,
+}
+
+type Host = fn(&[&[u32]], &[u32], &mut [u32]);
+
+const FUNCTIONS: &str = "
+fn sgn(e: f32) -> f32 { return select(select(e, -1.0, e < 0.0), 1.0, e > 0.0); }
+fn least(x: f32, m: f32) -> f32 { return select(x, m, x < m); }
+// e^x for x <= 0. Only the rest of a division by ln(2) goes through `exp`, which is less precise far from 0.
+fn ex(x: f32) -> f32 {
+    let k = round(max(-88.0, x) * 1.44269504);
+    return exp2(k) * exp(fma(k, 0.00021219444, fma(k, -0.693359375, x)));
+}
+fn softplus(x: f32) -> f32 {
+    let e = ex(-abs(x));
+    let s = e / (2.0 + e);
+    let z = s * s;
+    let r = 1.0 + z * (1.0 / 3.0 + z * (1.0 / 5.0 + z * (1.0 / 7.0 + z * (1.0 / 9.0 + z * (1.0 / 11.0 + z / 13.0)))));
+    return select(0.0, x, x > 0.0) + 2.0 * s * r;
+}
+fn sigmoid(x: f32) -> f32 {
+    let e = ex(-abs(x));
+    return select(e, 1.0, x > 0.0) / (1.0 + e);
+}
+// ln(1 - x), for x from 0 to 1.
+fn ln1m(x: f32) -> f32 {
+    if (x > 0.25) { return ln(1.0 - x); }
+    let s = -x / (2.0 - x);
+    let z = s * s;
+    return 2.0 * s * (1.0 + z * (1.0 / 3.0 + z * (1.0 / 5.0 + z * (1.0 / 7.0 + z / 9.0))));
+}
+fn value(kind: u32, a: f32, b: f32, c: f32, p: f32, q: f32) -> f32 {
+    let e = a - b;
+    let s = abs(e);
+    switch (kind) {
+        case 0u: { return e * e; }
+        case 1u: { return s; }
+        case 2u: { return select(p * (s - 0.5 * p), 0.5 * e * e, s <= p); }
+        case 3u: { return select(s - 0.5 * p, 0.5 * e * e / p, s < p); }
+        case 4u: { let t = least(c, p); return 0.5 * (ln(t) + e * e / t) + q; }
+        case 5u, 6u: {
+            var t = 0.0;
+            if (kind == 5u) { t = exp(a) - b * a; } else { t = a - b * ln(a + p); }
+            if (q != 0.0 && b > 1.0) { t += b * ln(b) - b + 0.5 * ln(6.2831853 * b); }
+            return t;
+        }
+        case 7u: {
+            // The logarithm of 0 is not defined here.
+            let x = select(-100.0, least(ln(a), -100.0), a > 0.0);
+            let y = select(-100.0, least(ln1m(a), -100.0), a < 1.0);
+            return -(b * x + (1.0 - b) * y);
+        }
+        case 8u: { return (1.0 - b) * a + softplus(-a); }
+        case 9u: { if (b == 0.0) { return 0.0; } return b * (ln(b) - a); }
+        case 10u: { return exp(b) * (b - a); }
+        case 11u: { return select(least(p - a, 0.0), a, b > 0.0); }
+        case 12u: { return softplus(-(a * b)); }
+        default: { return least(p - e * c, 0.0); }
+    }
+}
+fn slope(kind: u32, third: bool, a: f32, b: f32, c: f32, p: f32) -> f32 {
+    let e = a - b;
+    let s = abs(e);
+    switch (kind) {
+        case 0u: { return 2.0 * e; }
+        case 1u: { return sgn(e); }
+        case 2u: { return select(p * sgn(e), e, s <= p); }
+        case 3u: { return select(sgn(e), e / p, s < p); }
+        case 4u: { let t = least(c, p); return select(e / t, 0.5 * (1.0 - e * e / t) / t, third); }
+        case 5u: { return exp(a) - b; }
+        case 6u: { return 1.0 - b / (a + p); }
+        case 7u: { return (1.0 - b) / least(1.0 - a, 1e-12) - b / least(a, 1e-12); }
+        case 8u: { if (a > 0.0) { return (1.0 - b) - sigmoid(-a); } return sigmoid(a) - b; }
+        case 9u: { return -b; }
+        case 10u: { return -exp(b); }
+        case 11u: { return select(select(0.0, -1.0, p - a > 0.0), 1.0, b > 0.0); }
+        case 12u: { return -b * sigmoid(-(a * b)); }
+        default: { return select(0.0, -c, p - e * c > 0.0); }
+    }
+}
+fn over(what: u32, v: f32) -> f32 {
+    if (v <= 0.0) { return 0.0; }
+    switch (what) {
+        case 0u: { return v; }
+        case 1u: { return v * v; }
+        case 2u: { return 1.0; }
+        default: { return 2.0 * v; }
+    }
+}
+fn real(k: u32) -> f32 { return bitcast<f32>(param(k)); }
+";
+
+/// The kernels, in the order of [`Which`].
+fn all() -> &'static [Kernel; 6] {
+    static ALL: OnceLock<[Kernel; 6]> = OnceLock::new();
+    ALL.get_or_init(|| {
+        #[cfg(feature = "gpu")]
+        let functions = [super::gpu::LN_FN, FUNCTIONS].concat();
+        #[cfg(not(feature = "gpu"))]
+        let functions = String::from(FUNCTIONS);
+        let make = |name: &str, cpu: Host, inputs: &[&str], body: &str| Kernel {
+            name: name.into(),
+            cpu: Some(Arc::new(cpu)),
+            c: Some(SOURCE.into()),
+            ptx: Some(PTX.into()),
+            wgsl: Some(Wgsl {
+                output: "f32".into(),
+                inputs: inputs.iter().map(|s| (*s).into()).collect(),
+                body: body.into(),
+                functions: functions.clone(),
+            }),
+        };
+        [
+            make(
+                "paired_sum",
+                cpu::sum,
+                &["f32"; 3],
+                "
+        let kind = param(0u); let n = param(1u); let x = real(3u); let y = real(4u);
+        let three = kind == 4u || kind == 13u;
+        var sum = 0.0;
+        for (var e = i; e < n; e += p[1]) {
+            var z = 0.0;
+            if (three) { z = c[e]; }
+            sum += value(kind, a[e], b[e], z, x, y);
+        }
+        o[i] = sum * real(2u);",
+            ),
+            make(
+                "paired_grad",
+                cpu::grad,
+                &["f32"; 4],
+                "
+        let kind = param(0u);
+        var z = 0.0;
+        if (kind == 4u || kind == 13u) { z = d[i]; }
+        o[i] = a[select(0u, i, param(3u) != 0u)] * real(1u) * slope(kind, param(4u) != 0u, b[i], c[i], z, real(2u));",
+            ),
+            make(
+                "paired_rows",
+                cpu::rows,
+                &["f32"; 3],
+                "
+        let n = param(1u); let lanes = param(2u); let kind = param(3u); let eps = real(4u);
+        if (i >= param(0u) * lanes) { return; }
+        var s = 0.0; var t = 0.0; var u = 0.0;
+        let end = (i / lanes + 1u) * n;
+        for (var e = i / lanes * n + i % lanes; e < end; e += lanes) {
+            let x = a[e]; let y = b[e]; let d = x - y + eps;
+            s += select(x * y, d * d, (kind & 1u) != 0u);
+            if (kind == 2u) { t += x * x; u += y * y; }
+            if (kind == 3u) { let f = x - c[e] + eps; t += f * f; }
+        }
+        if (kind == 2u) { o[3u * i] = s; o[3u * i + 1u] = t; o[3u * i + 2u] = u; }
+        else if (kind == 3u) { o[2u * i] = s; o[2u * i + 1u] = t; }
+        else { o[i] = s; }",
+            ),
+            make(
+                "paired_rows_grad",
+                cpu::rows_grad,
+                &["f32"; 5],
+                "
+        let row = i / param(0u); let kind = param(1u);
+        var y = b[i];
+        if ((kind & 1u) != 0u) { y = a[i] - y + real(2u); }
+        y *= d[row];
+        if (kind == 2u) { y += e[row] * a[i]; }
+        if (kind == 3u) { y += e[row] * (a[i] - c[i] + real(2u)); }
+        o[i] = y;",
+            ),
+            make(
+                "paired_margin",
+                cpu::margin,
+                &["f32", "u32"],
+                "
+        let n = param(1u); let lanes = param(2u); let row = i / lanes; let right = b[row];
+        var low = 0.0;
+        if (right < n) { low = a[row * n + right]; }
+        var sum = 0.0;
+        for (var j = i % lanes; j < n; j += lanes) {
+            if (j != right) { sum += over(param(3u), real(4u) - low + a[row * n + j]); }
+        }
+        o[i] = sum * real(5u);",
+            ),
+            make(
+                "paired_margin_grad",
+                cpu::margin_grad,
+                &["f32", "f32", "u32", "f32"],
+                "
+        let n = param(0u); let row = i / n; let right = c[row];
+        var y = -d[row];
+        if (i % n != right) {
+            var low = 0.0;
+            if (right < n) { low = b[row * n + right]; }
+            y = over(param(1u), real(2u) - low + b[i]);
+        }
+        o[i] = a[select(0u, row, param(4u) != 0u)] * real(3u) * y;",
+            ),
+        ]
+    })
+}
+
+/// The kernels of this family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Which {
+    /// Of `a`, `b` and `c`: parts whose sum is that of the losses times a scale, or each loss with as
+    /// many parts as elements. Params: kind, elements, scale, `p`, `q`.
+    Sum,
+    /// Of `g`, `a`, `b`, `c`. Params: kind, scale, `p`, 1 if `g` has an element for each and not one
+    /// for all, 1 for the gradient of `c`.
+    Grad,
+    /// Of `a`, `b` and `c` to `[rows, lanes, sums]`. Params: rows, values of each, lanes, [`Rows`], `eps`.
+    Rows,
+    /// The gradient of `a`, of `a`, `b`, `c` and a number for each row for `u` and for `v`. Params: values
+    /// of a row, [`Rows`], `eps`.
+    RowsGrad,
+    /// Of `[rows, classes]` and the right class of each to `[rows, lanes]`. Params: rows, classes,
+    /// lanes, [`Over`], margin, scale.
+    Margin,
+    /// Of `g`, the scores, the classes and the sum of the slopes of each row. Params: classes, [`Over`],
+    /// margin, scale, 1 if `g` has an element for each row.
+    MarginGrad,
+}
+
+pub(crate) fn kernel(which: Which) -> &'static Kernel {
+    &all()[which as usize]
+}
+
+/// The kernel of this family with this name.
+pub(crate) fn named(name: &str) -> Option<&'static Kernel> {
+    all().iter().find(|k| k.name == name)
+}
+
+/// Whether `k` is one of these, whose CPU forms write all of their result.
+pub(crate) fn has(k: &Kernel) -> bool {
+    k.name.starts_with("paired_") && all().iter().any(|own| std::ptr::eq(own, k))
+}
+
+/// Whether a launch stays inside its buffers, for a server that runs kernels by name.
+pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> Option<bool> {
+    let p = |k: usize| params.get(k).map(|&v| v as usize);
+    let each = |n: usize| inputs.iter().all(|&len| len >= n);
+    // A gradient for each of `n`, or one for all.
+    let given =
+        |flag: usize, len: usize, n: usize| flag <= 1 && len >= if flag == 1 { n } else { 1 };
+    // The loops go over the elements in steps of the length of the result.
+    let steps = |n: usize, step: usize| {
+        step > 0 && n.checked_add(step).is_some_and(|v| v <= u32::MAX as usize)
+    };
+    Some(match (name, inputs.len(), params.len()) {
+        ("paired_sum", 3, 5) => p(0)? < KINDS && out > 0 && steps(p(1)?, out) && each(p(1)?),
+        ("paired_grad", 4, 5) => {
+            p(0)? < KINDS
+                && p(4)? <= 1
+                && given(p(3)?, inputs[0], out)
+                && inputs[1..].iter().all(|&n| n >= out)
+        }
+        ("paired_rows", 3, 5) => {
+            let (rows, n, lanes, kind) = (p(0)?, p(1)?, p(2)?, p(3)?);
+            let sums = *[1, 1, 3, 2].get(kind)?;
+            lanes <= n
+                && steps(rows.checked_mul(n)?, lanes)
+                && each(rows * n)
+                && rows.checked_mul(lanes)?.checked_mul(sums)? == out
+        }
+        ("paired_rows_grad", 5, 3) => {
+            let n = p(0)?;
+            p(1)? <= 3
+                && n > 0
+                && inputs[..3].iter().all(|&len| len >= out)
+                && inputs[3..].iter().all(|&len| len >= out.div_ceil(n))
+        }
+        ("paired_margin", 2, 6) => {
+            let (rows, n, lanes) = (p(0)?, p(1)?, p(2)?);
+            lanes <= n
+                && steps(rows.checked_mul(n)?, lanes)
+                && rows.checked_mul(lanes)? == out
+                && inputs[0] >= rows * n
+                && inputs[1] >= rows
+        }
+        ("paired_margin_grad", 4, 5) => {
+            let n = p(0)?;
+            n > 0
+                && out.is_multiple_of(n)
+                && given(p(4)?, inputs[0], out / n)
+                && inputs[1] >= out
+                && inputs[2] >= out / n
+                && inputs[3] >= out / n
+        }
+        _ => return None,
+    })
+}

@@ -8,6 +8,7 @@
 
 use super::MatMul;
 use super::offload::MatMulEngine;
+use super::simd::widest_fma;
 use crate::rayon::prelude::*;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -147,12 +148,20 @@ fn ioctl<T>(file: &File, what: &str, nr: u32, arg: &mut T) -> io::Result<()> {
 
 /// Writes back and drops the cache lines of a range: the NPU does not snoop the CPU caches.
 fn flush(ptr: *const u8, len: usize) {
-    use std::arch::x86_64::{_mm_clflush, _mm_mfence};
+    use std::arch::x86_64::{__cpuid_count, _mm_clflush, _mm_mfence};
+    static UNORDERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Every CPU with this NPU has `clflushopt`, which does not wait for the line before.
+    #[allow(unused_unsafe)]
+    let unordered = *UNORDERED.get_or_init(|| unsafe { __cpuid_count(7, 0) }.ebx >> 23 & 1 == 1);
     // SAFETY: callers pass a range inside a live mapping.
     unsafe {
         _mm_mfence();
         for at in (0..len).step_by(64) {
-            _mm_clflush(ptr.add(at));
+            if unordered {
+                std::arch::asm!("clflushopt [{}]", in(reg) ptr.add(at), options(nostack, preserves_flags));
+            } else {
+                _mm_clflush(ptr.add(at));
+            }
         }
         _mm_mfence();
     }
@@ -398,55 +407,86 @@ impl Array {
 }
 
 /// Rounds to nearest, ties to even.
+#[inline(always)]
 fn to_bf16(x: f32) -> u16 {
     let bits = x.to_bits();
     let rounded = ((bits.wrapping_add(0x7fff + ((bits >> 16) & 1))) >> 16) as u16;
     if x.is_nan() { 0x7fc0 } else { rounded }
 }
 
+#[inline(always)]
+fn round_all<const FMA: bool>(src: &[f32], dst: &mut [u16]) {
+    dst.iter_mut().zip(src).for_each(|(d, &s)| *d = to_bf16(s));
+}
+widest_fma!(round_line, round_all, (src: &[f32], dst: &mut [u16]));
+
+#[inline(always)]
+fn add_all<const FMA: bool>(src: &[f32], dst: &mut [f32]) {
+    dst.iter_mut().zip(src).for_each(|(d, &s)| *d += s);
+}
+widest_fma!(add_line, add_all, (src: &[f32], dst: &mut [f32]));
+
 /// Values the NPU can take after rounding, if any.
 trait Element: Copy + Sync {
-    fn bits(self) -> u16;
+    fn line(src: &[Self], dst: &mut [u16]);
 }
 impl Element for f32 {
-    fn bits(self) -> u16 {
-        to_bf16(self)
+    fn line(src: &[f32], dst: &mut [u16]) {
+        round_line(src, dst);
     }
 }
 impl Element for half::bf16 {
-    fn bits(self) -> u16 {
-        self.to_bits()
+    fn line(src: &[half::bf16], dst: &mut [u16]) {
+        dst[..src.len()].copy_from_slice(bytemuck::cast_slice(src));
     }
 }
 
-/// Copies a `rows x cols` block of a strided matrix into a padded bf16 block.
-fn pack(
-    dst: &mut Shared,
-    src: &[impl Element],
-    rows: usize,
-    cols: usize,
-    row_stride: usize,
-    col_stride: usize,
-) {
-    for (r, line) in dst.as_mut::<u16>().chunks_mut(BLOCK).enumerate() {
-        if r >= rows {
-            line.fill(0);
-            continue;
+/// One line of a block in host memory, before it goes to the NPU's.
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct Line([u16; BLOCK]);
+
+impl Line {
+    /// Writes it past the caches, where the NPU looks for it.
+    fn store(&self, dst: &mut [u16]) {
+        use std::arch::x86_64::{__m128i, _mm_load_si128, _mm_stream_si128};
+        assert!(dst.len() == BLOCK && dst.as_ptr().cast::<__m128i>().is_aligned());
+        let (from, to) = (self.0.as_ptr().cast::<__m128i>(), dst.as_mut_ptr().cast::<__m128i>());
+        for i in 0..BLOCK / 8 {
+            // SAFETY: both have `BLOCK` values and are aligned; every x86-64 has SSE2.
+            unsafe { _mm_stream_si128(to.add(i), _mm_load_si128(from.add(i))) };
         }
-        let src = &src[r * row_stride..];
-        if col_stride == 1 {
-            line.iter_mut()
-                .zip(&src[..cols])
-                .for_each(|(d, &s)| *d = s.bits());
-        } else {
-            line.iter_mut()
-                .zip(src.iter().step_by(col_stride))
-                .take(cols)
-                .for_each(|(d, &s)| *d = s.bits());
-        }
-        line[cols..].fill(0);
     }
-    flush(dst.ptr, dst.len);
+}
+
+/// Copies a `rows x cols` block of a matrix into a padded bf16 block. Its lines are `stride` apart, or its
+/// columns if it is `transposed`.
+fn pack<T: Element>(dst: &mut Shared, src: &[T], rows: usize, cols: usize, stride: usize, transposed: bool) {
+    /// Lines made at once from a transposed matrix, whose values lie together down a column.
+    const TILE: usize = 32;
+    let mut lines = [Line([0; BLOCK]); TILE];
+    for (t, out) in dst.as_mut::<u16>().chunks_mut(TILE * BLOCK).enumerate() {
+        let from = t * TILE;
+        let count = rows.saturating_sub(from).min(TILE);
+        if transposed && count > 0 {
+            let mut down = [0u16; TILE];
+            for c in 0..cols {
+                T::line(&src[c * stride + from..][..count], &mut down);
+                for (line, &v) in lines.iter_mut().zip(&down[..count]) {
+                    line.0[c] = v;
+                }
+            }
+        } else {
+            for (r, line) in lines[..count].iter_mut().enumerate() {
+                T::line(&src[(from + r) * stride..][..cols], &mut line.0);
+            }
+        }
+        // What is left of the last lines was used by the tile before.
+        lines[count..].iter_mut().for_each(|l| l.0.fill(0));
+        lines.iter().zip(out.chunks_mut(BLOCK)).for_each(|(l, out)| l.store(out));
+    }
+    // SAFETY: orders the stores above before the command that reads them.
+    unsafe { std::arch::x86_64::_mm_sfence() };
 }
 
 pub struct Xdna(Mutex<Array>);
@@ -460,8 +500,12 @@ impl Xdna {
         let MatMul {
             m, k, n, ta, tb, ..
         } = d;
-        let (a_rs, a_cs) = if ta { (1, m) } else { (k, 1) };
-        let (b_rs, b_cs) = if tb { (1, k) } else { (n, 1) };
+        // Between the lines of a matrix, or between its columns if it is transposed.
+        let (a_step, b_step) = (if ta { m } else { k }, if tb { k } else { n });
+        let start = |line: usize, col: usize, step: usize, transposed: bool| match transposed {
+            true => col * BLOCK * step + line * BLOCK,
+            false => line * BLOCK * step + col * BLOCK,
+        };
         let (ms, ks, ns) = (m.div_ceil(BLOCK), k.div_ceil(BLOCK), n.div_ceil(BLOCK));
         let size = |i: usize, total: usize| (total - i * BLOCK).min(BLOCK);
 
@@ -470,11 +514,10 @@ impl Xdna {
         blocks.par_iter_mut().enumerate().for_each(|(i, buf)| {
             let (row, l) = (i / ks, i % ks);
             if row < ms {
-                let at = row * BLOCK * a_rs + l * BLOCK * a_cs;
-                pack(buf, &a[at..], size(row, m), size(l, k), a_rs, a_cs);
+                pack(buf, &a[start(row, l, a_step, ta)..], size(row, m), size(l, k), a_step, ta);
             } else {
-                let at = l * BLOCK * b_rs + (row - ms) * BLOCK * b_cs;
-                pack(buf, &b[at..], size(l, k), size(row - ms, n), b_rs, b_cs);
+                let j = row - ms;
+                pack(buf, &b[start(l, j, b_step, tb)..], size(l, k), size(j, n), b_step, tb);
             }
         });
 
@@ -533,7 +576,7 @@ impl Xdna {
                         if l == 0 {
                             line.copy_from_slice(&src[..cols]);
                         } else {
-                            line.iter_mut().zip(src).for_each(|(o, &v)| *o += v);
+                            add_line(&src[..cols], line);
                         }
                     }
                 });

@@ -461,7 +461,7 @@ const DIV_FN: &str = "fn dv(x: f32, y: f32) -> f32 {\n\
 
 /// `log` may be 2^-21 off between 0.5 and 2, all of the result near 1. There this is the series of
 /// `2 atanh((x - 1) / (x + 1))`, whose first missing term is under 2^-26 of the result.
-const LN_FN: &str = "fn ln(x: f32) -> f32 {\n\
+pub(super) const LN_FN: &str = "fn ln(x: f32) -> f32 {\n\
     if (x < 0.5 || x > 2.0) { return log(x); }\n\
     let t = (x - 1.0) / (x + 1.0);\n\
     let z = t * t;\n\
@@ -2660,6 +2660,29 @@ fn key(line: u32, at: u32) -> i32 { return keys[line + item(line, at)]; }
             elementwise("u32", &[("a", "u32")], "o[offset(i, p[2], p[3], 4u + p[3])] = a[i];") + OFFSET_FN
         };
         self.run_into("write", source, raw(dst), &[raw(src)], params, size);
+        true
+    }
+
+    fn optimize(&self, s: &super::Step, w: &mut Buf, states: &mut [&mut Buf], g: &Buf, len: usize) -> bool {
+        if states.iter_mut().any(|b| Arc::get_mut(b).is_none()) {
+            return false;
+        }
+        let new = Arc::get_mut(w).is_none().then(|| Arc::new(self.alloc(len)) as Buf);
+        let size = grid(len);
+        let mut params = vec![size[0] * GROUP as u32, len as u32];
+        params.extend(s.params());
+        let mut inputs: Vec<&wgpu::Buffer> = states.iter().map(|b| raw(b)).collect();
+        inputs.push(raw(g));
+        if new.is_some() {
+            inputs.push(raw(w));
+        }
+        let (count, in_place) = (states.len(), new.is_none());
+        let key = ["optimize_new", "optimize"][in_place as usize].to_string() + &count.to_string();
+        let source = || super::Step::wgsl(count, in_place, GROUP);
+        self.run_into(&key, source, raw(new.as_ref().unwrap_or(w)), &inputs, params, size);
+        if let Some(new) = new {
+            *w = new;
+        }
         true
     }
 

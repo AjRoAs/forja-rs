@@ -736,6 +736,8 @@ fn optimizers(b: &Bench, d: &Device) {
                     given.insert(&p.get(), g.clone());
                 }
                 optimizer.borrow_mut().step(&given);
+                // The last one alone would leave what fusion still holds of the others out of the time.
+                d.sync().unwrap();
                 params[count - 1].1.get().detach()
             });
         }
