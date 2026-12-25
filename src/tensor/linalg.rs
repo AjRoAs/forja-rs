@@ -456,7 +456,9 @@ fn factor_cholesky<T: Real>(x: &Tensor) -> Result<Tensor> {
 /// One shared-memory tile per matrix. Only the diagonal comes back to check the pivots.
 /// Re-run rejected batches on the host for the exact error (and borderline roundoff).
 fn batch_cholesky(x: &Tensor) -> Option<Tensor> {
-    let (count, n, _) = x.matrices("cholesky");
+    let (count, ..) = x.matrices("cholesky");
+    #[cfg(feature = "native")]
+    let (_, n, _) = x.matrices("cholesky");
     if count > 1
         && let Some(l) = small::cholesky(x)
     {
