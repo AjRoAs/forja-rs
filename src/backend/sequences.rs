@@ -190,7 +190,7 @@ pub(crate) fn groups(k: &Kernel, values: &[u32]) -> Option<usize> {
     let own = same(k, class_rows())
         || ["ctc_lattice", "rnnt_lattice"].into_iter().any(|name| same(k, lattice(name)));
     let is = |name: &str| super::fft::kernel_named(name).is_some_and(|local| same(k, local));
-    let local = || is("fft_local") || is("fft_chirp");
+    let local = || (k.name.starts_with("fft_local") || k.name == "fft_chirp") && is(&k.name);
     if same(k, softmax_grad()) {
         return Some(values[0].div_ceil(values[3]) as usize);
     }

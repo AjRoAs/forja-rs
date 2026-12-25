@@ -1384,7 +1384,7 @@ mod tests {
         let shared = [
             (SOURCE, KERNELS.len()),
             (&blocks, 8),
-            (&fft, 13),
+            (&fft, 21),
             (&convolutions, own),
             (&movement, 25),
             (&window, 4),

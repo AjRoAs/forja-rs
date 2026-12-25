@@ -1217,10 +1217,32 @@ fn local_radices(h: usize) -> Option<Vec<usize>> {
     (h <= LOCAL_POINTS && widest <= LOCAL_ITEMS).then_some(radices)
 }
 
-/// What the kernels in local memory need before them.
+/// Lengths with an `fft_local` of their own: powers of two, and the halves of common windows.
+const FIXED: [usize; 8] = [128, 200, 256, 500, 512, 1000, 1024, 2048];
+
+/// How `fft_local` transforms signals of a length.
+struct LocalPlan {
+    per_group: u32,
+    passes: u32,
+    /// The radices, as [`pack`] writes them.
+    packed: u32,
+}
+impl LocalPlan {
+    fn new(h: usize) -> Option<LocalPlan> {
+        let radices = local_radices(h)?;
+        // As many signals as there is room and items for.
+        let items = LOCAL_ITEMS * radices.last().copied().unwrap_or(LOCAL_POINTS);
+        let per_group = (LOCAL_POINTS.min(items) / h) as u32;
+        Some(LocalPlan { per_group, passes: radices.len() as u32, packed: pack(&radices) })
+    }
+}
+
+/// What the kernels in local memory need before them. `LOCAL_AT` leaves a gap after every 16 points: without it, the
+/// last pass reads with a step of 8 points, which all are in two of the 32 banks of a group.
 fn local_macros() -> String {
     format!(
-        "#define LOCAL_EACH ({LOCAL_POINTS} / GROUP)\n#define LOCAL_UNROLL _Pragma(\"unroll\")\n\
+        "#define LOCAL_AT(i) ((i) + ((i) >> 4))\n\
+         #define LOCAL_EACH ({LOCAL_POINTS} / GROUP)\n#define LOCAL_UNROLL _Pragma(\"unroll\")\n\
          #ifdef __OPENCL_VERSION__\n#define SYNC_FFT barrier(CLK_LOCAL_MEM_FENCE)\n\
          #else\n#define SYNC_FFT __syncthreads()\n#endif\n"
     )
@@ -1245,11 +1267,11 @@ fn local_passes() -> String {
          @U x = sig * h + k * m * r + j % m;\n@U y = sig * h + j;\n\
          float2 g[16];\n\
          LOCAL_UNROLL for (idx e = 0u; e < 16u; e++) {{\n\
-         g[e].x = g[e].y = 0.0f;\nif (sig < here && e < r) g[e] = s[x + e * m];\n\
+         g[e].x = g[e].y = 0.0f;\nif (sig < here && e < r) g[e] = s[LOCAL_AT(x + e * m)];\n\
          }}\n\
          if (sig < here) switch (r) {{\n{cases}}}\n\
          SYNC_FFT;\n\
-         LOCAL_UNROLL for (idx e = 0u; e < 16u; e++) if (sig < here && e < r) s[y + e * per] = g[e];\n\
+         LOCAL_UNROLL for (idx e = 0u; e < 16u; e++) if (sig < here && e < r) s[LOCAL_AT(y + e * per)] = g[e];\n\
          }}\n"
     )
 }
@@ -1259,7 +1281,7 @@ fn local_passes() -> String {
 /// Each item has one butterfly of a pass in registers, so that the results replace the points.
 /// Parameters: signals, `h`, signals per group, swap, scale, root multiplier, root table bits, mode
 /// (0 complex, 1 [`Kind::Real`], 2 [`Kind::Half`]), passes and their radices minus one, 4 bits each.
-fn local_c() -> String {
+fn local_c(fixed: Option<usize>) -> String {
     let passes = local_passes();
     // All reads of global memory go before the first use of any, so that they wait together: one by one
     // they took as long as all the passes. An item has up to `LOCAL_POINTS / GROUP` points.
@@ -1270,7 +1292,7 @@ fn local_c() -> String {
          if (sig0 >= count) {{ return; }}\n\
          @U here = count - sig0 < per_group ? count - sig0 : per_group;\n\
          @U points = here * h;\n\
-         float2 u[LOCAL_EACH], v[LOCAL_EACH];\n\
+         float2 u[LOCAL_EACH], v[LOCAL_EACH], w[LOCAL_EACH + 1];\n\
          LOCAL_UNROLL for (idx e = 0u; e < LOCAL_EACH; e++) {{\n\
          @U t = LOCAL_ID + e * GROUP;\n\
          u[e].x = u[e].y = v[e].x = v[e].y = 0.0f;\n\
@@ -1293,27 +1315,32 @@ fn local_c() -> String {
          re = sr - (di * c - dr * s_);\nim = si + (dr * c + di * s_);\n\
          }}\n\
          u[e].x = swap == 1u ? im : re;\nu[e].y = swap == 1u ? re : im;\n\
-         s[t] = u[e];\n\
+         s[LOCAL_AT(t)] = u[e];\n\
          }}\n\
          }}\n\
          {passes}\
          SYNC_FFT;\n\
          if (mode == 1u) {{\n\
          @F half_scale = scale * 0.5f;\n\
-         for (idx t = LOCAL_ID; t < here * (h + 1u); t += GROUP) {{\n\
+         LOCAL_UNROLL for (idx e = 0u; e <= LOCAL_EACH; e++) {{\n\
+         @U t = LOCAL_ID + e * GROUP;\nif (t < here * (h + 1u)) {{\n\
          @U sig = t / (h + 1u);\n@U k = t % (h + 1u);\n\
-         float2 x_ = s[sig * h + k % h], z_ = s[sig * h + (h - k) % h];\n\
+         float2 x_ = s[LOCAL_AT(sig * h + k % h)], z_ = s[LOCAL_AT(sig * h + (h - k) % h)];\n\
          @F sr = x_.x + z_.x;\n@F si = x_.y - z_.y;\n@F dr = x_.x - z_.x;\n@F di = x_.y + z_.y;\n\
          {}\
-         @U at = 2u * (sig0 * (h + 1u) + t);\n\
          float2 y_;\ny_.x = (sr + (dr * s_ + di * c)) * half_scale;\n\
          y_.y = (si - (dr * c - di * s_)) * half_scale;\n\
-         *(GLOBAL float2*)(o + at) = y_;\n\
+         w[e] = y_;\n\
+         }}\n\
+         }}\n\
+         LOCAL_UNROLL for (idx e = 0u; e <= LOCAL_EACH; e++) {{\n\
+         @U t = LOCAL_ID + e * GROUP;\n\
+         if (t < here * (h + 1u)) *(GLOBAL float2*)(o + 2u * (sig0 * (h + 1u) + t)) = w[e];\n\
          }}\n\
          }} else {{\n\
          for (idx t = LOCAL_ID; t < points; t += GROUP) {{\n\
          @U at = 2u * (sig0 * h + t);\n\
-         float2 x_ = s[t], y_;\n\
+         float2 x_ = s[LOCAL_AT(t)], y_;\n\
          y_.x = (swap == 1u ? x_.y : x_.x) * scale;\ny_.y = (swap == 1u ? x_.x : x_.y) * scale;\n\
          *(GLOBAL float2*)(o + at) = y_;\n\
          }}\n\
@@ -1321,9 +1348,19 @@ fn local_c() -> String {
         take_root("k", "c", "s_"),
         take_root("k", "c", "s_"),
     );
+    // With the sizes known the compiler drops the divisions and the radices of other lengths, whose registers
+    // left room for fewer groups at a time.
+    let (body, name) = match fixed.map(|h| (h, LocalPlan::new(h).expect("a length for local memory"))) {
+        None => (body, "fft_local".into()),
+        Some((h, plan)) => {
+            let fixed = [(1, h as u32), (2, plan.per_group), (8, plan.passes), (9, plan.packed)];
+            let body = fixed.iter().fold(body, |b, (i, v)| b.replace(&format!("@P{i};"), &format!("{v}u;")));
+            (body.replace("for (idx q = 0u;", "LOCAL_UNROLL for (idx q = 0u;"), format!("fft_local_{h}"))
+        }
+    };
     format!(
-        "KERNEL fft_local(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) {{\n\
-         #ifdef __OPENCL_VERSION__\n__local float2 s[{LOCAL_POINTS}];\n#else\n__shared__ float2 s[{LOCAL_POINTS}];\n#endif\n\
+        "KERNEL {name}(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) {{\n\
+         #ifdef __OPENCL_VERSION__\n__local float2 s[LOCAL_AT({LOCAL_POINTS})];\n#else\n__shared__ float2 s[LOCAL_AT({LOCAL_POINTS})];\n#endif\n\
          {}}}\n",
         in_c(&body)
     )
@@ -1354,7 +1391,7 @@ fn chirp_c() -> String {
          LOCAL_UNROLL for (idx e = 0u; e < LOCAL_EACH; e++) {{\n\
          @U t = LOCAL_ID + e * GROUP;\n\
          float2 w_;\nw_.x = u[e].x * v[e].x - u[e].y * v[e].y;\nw_.y = u[e].x * v[e].y + u[e].y * v[e].x;\n\
-         if (t < points) s[t] = w_;\n\
+         if (t < points) s[LOCAL_AT(t)] = w_;\n\
          }}\n\
          for (idx way = 0u; way < 2u; way++) {{\n\
          {passes}\
@@ -1363,22 +1400,22 @@ fn chirp_c() -> String {
          LOCAL_UNROLL for (idx e = 0u; e < LOCAL_EACH; e++) {{\n\
          @U t = LOCAL_ID + e * GROUP;\n\
          if (t < points) {{\n\
-         float2 x_ = s[t], y_ = *(GLOBAL const float2*)(c + 2u * (n + t % h)), w_;\n\
+         float2 x_ = s[LOCAL_AT(t)], y_ = *(GLOBAL const float2*)(c + 2u * (n + t % h)), w_;\n\
          w_.y = x_.x * y_.x - x_.y * y_.y;\nw_.x = x_.x * y_.y + x_.y * y_.x;\n\
-         s[t] = w_;\n\
+         s[LOCAL_AT(t)] = w_;\n\
          }}\n\
          }}\n\
          }}\n\
          for (idx t = LOCAL_ID; t < here * n; t += GROUP) {{\n\
          @U k = t % n;\n\
-         float2 x_ = s[t / n * h + k], y_ = *(GLOBAL const float2*)(c + 2u * k), w_;\n\
+         float2 x_ = s[LOCAL_AT(t / n * h + k)], y_ = *(GLOBAL const float2*)(c + 2u * k), w_;\n\
          w_.x = (x_.y * y_.x - x_.x * y_.y) * scale;\nw_.y = (x_.y * y_.y + x_.x * y_.x) * scale;\n\
          *(GLOBAL float2*)(o + 2u * (sig0 * n + t)) = w_;\n\
          }}\n"
     );
     format!(
         "KERNEL fft_chirp(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, GLOBAL const float* c, Params p) {{\n\
-         #ifdef __OPENCL_VERSION__\n__local float2 s[{LOCAL_POINTS}];\n#else\n__shared__ float2 s[{LOCAL_POINTS}];\n#endif\n\
+         #ifdef __OPENCL_VERSION__\n__local float2 s[LOCAL_AT({LOCAL_POINTS})];\n#else\n__shared__ float2 s[LOCAL_AT({LOCAL_POINTS})];\n#endif\n\
          {}}}\n",
         in_c(&body)
     )
@@ -1427,7 +1464,8 @@ pub(crate) fn source() -> String {
         .iter()
         .map(|(name, body)| c_kernel(name, body))
         .collect();
-    passes + &local_macros() + &local_c() + &chirp_c()
+    let fixed: String = FIXED.iter().map(|&h| local_c(Some(h))).collect();
+    passes + &local_macros() + &local_c(None) + &fixed + &chirp_c()
 }
 #[cfg(all(test, feature = "native"))]
 pub(crate) fn embedded_ptx() -> &'static str {
@@ -1462,9 +1500,10 @@ pub(crate) fn kernel_named(name: &str) -> Option<&'static Kernel> {
     KERNELS
         .get_or_init(|| {
             let mut all: HashMap<String, Kernel> = bodies().into_iter().map(make).collect();
-            for (name, c) in [("fft_local", local_c()), ("fft_chirp", chirp_c())] {
+            let fixed = FIXED.iter().map(|&h| (format!("fft_local_{h}"), local_c(Some(h))));
+            for (name, c) in fixed.chain([("fft_local".into(), local_c(None)), ("fft_chirp".into(), chirp_c())]) {
                 let c = Some(local_macros() + &c);
-                all.insert(name.into(), Kernel { name: name.into(), c, ptx: Some(PTX.into()), ..Kernel::default() });
+                all.insert(name.clone(), Kernel { name, c, ptx: Some(PTX.into()), ..Kernel::default() });
             }
             all
         })
@@ -1477,6 +1516,14 @@ pub(crate) fn kernel_named(name: &str) -> Option<&'static Kernel> {
 pub(crate) fn fits(name: &str, inputs: &[usize], p: &[u32], out: usize) -> Option<bool> {
     if name == "fft_local" {
         return fits_local(inputs, p, out);
+    }
+    if let Some(h) = name.strip_prefix("fft_local_") {
+        let h: usize = h.parse().ok()?;
+        let plan = LocalPlan::new(h)?;
+        // The kernel reads none of these.
+        let own = [(1, h as u32), (2, plan.per_group), (8, plan.passes), (9, plan.packed)];
+        let same = own.iter().all(|&(i, v)| p.get(i) == Some(&v));
+        return if same { fits_local(inputs, p, out) } else { Some(false) };
     }
     if name == "fft_chirp" {
         return fits_chirp(inputs, p, out);
@@ -1679,12 +1726,8 @@ fn on_gpu_with(b: &dyn Backend, x: &Buf, t: &Transform, path: Path) -> Option<Bu
         b.custom(kernel(name), &[x, &table], &p, words)
     };
     let mut x = x.clone();
-    let local = local_radices(h).filter(|_| path != Path::Passes && t.count > 0);
-    if let Some(radices) = local {
-        let packed = pack(&radices);
-        // As many signals as there is room and items for.
-        let items = LOCAL_ITEMS * radices.last().copied().unwrap_or(LOCAL_POINTS);
-        let per_group = LOCAL_POINTS.min(items) / h;
+    let local = LocalPlan::new(h).filter(|_| path != Path::Passes && t.count > 0);
+    if let Some(plan) = local {
         let (mode, words) = match t.kind {
             Kind::Complex { .. } => (0, 2 * t.count * h),
             Kind::Real => (1, 2 * t.count * (h + 1)),
@@ -1693,16 +1736,17 @@ fn on_gpu_with(b: &dyn Backend, x: &Buf, t: &Transform, path: Path) -> Option<Bu
         let p = [
             word(t.count),
             word(h),
-            word(per_group),
+            plan.per_group,
             t.backwards() as u32,
             (t.scale as f32).to_bits(),
             double as u32,
             shift,
             mode,
-            word(radices.len()),
-            packed,
+            plan.passes,
+            plan.packed,
         ];
-        let y = b.custom(kernel("fft_local"), &[&x, &table], &p, words);
+        let fixed = if FIXED.contains(&h) { kernel(&format!("fft_local_{h}")) } else { kernel("fft_local") };
+        let y = b.custom(fixed, &[&x, &table], &p, words);
         if y.is_some() || path == Path::Local {
             return y;
         }
@@ -1816,6 +1860,29 @@ mod local_tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The kernels with a length of their own do not read it, so a launch that says another one, which a
+    /// client of a server could send, would leave its buffers.
+    #[test]
+    fn fixed_lengths_take_no_other() {
+        for h in FIXED {
+            let plan = LocalPlan::new(h).expect("it fits in a group");
+            let name = format!("fft_local_{h}");
+            let shift = Roots::shift(h);
+            let p = [3, h as u32, plan.per_group, 0, 0, 1, shift, 0, plan.passes, plan.packed];
+            let table = 2 * ((1usize << shift) + ((h - 1) >> shift)) + 2;
+            let runs = |p: &[u32], x: usize, table: usize, out: usize| fits(&name, &[x, table], p, out) == Some(true);
+            assert!(runs(&p, 6 * h, table, 6 * h), "{h}");
+            assert!(!runs(&p, 6 * h - 1, table, 6 * h) && !runs(&p, 6 * h, table - 1, 6 * h), "{h}");
+            assert!(!runs(&p, 6 * h, table, 6 * h - 2) && !runs(&p[..9], 6 * h, table, 6 * h), "{h}");
+            for at in [1, 2, 8, 9] {
+                let mut p = p;
+                p[at] -= 1;
+                assert!(!runs(&p, 6 * h, table, 6 * h), "{h}, parameter {at}");
+            }
+            assert!(kernel_named(&name).is_some_and(|k| k.c.as_ref().unwrap().contains(&name)));
         }
     }
 
