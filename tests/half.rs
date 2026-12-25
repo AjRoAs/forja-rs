@@ -677,6 +677,12 @@ fn windows_of_whole_numbers_are_exact() {
                     let way = if filters[0] <= 128 { "implicit_windows" } else { "windows_half" };
                     assert!(names.iter().any(|n| n.starts_with(way)), "{image:?} {ty:?} on {dev:?} ran {names:?}");
                 }
+                // OpenCL has no library of the vendor: windows go to the tensor cores from the image.
+                let fits = (32..=256).contains(&filters[0]) && c <= 256 && got.len() * taps >= 1 << 20;
+                if dev.id().starts_with("opencl") && discrete && !tf32 && fits {
+                    let way = |n: &&str| n.starts_with("units_windows");
+                    assert!(names.iter().any(way), "{image:?} {ty:?} on {dev:?} ran {names:?}");
+                }
                 if dev.id().starts_with("gpu") && (!tf32 || *wide) && (far || discrete) {
                     assert!(names.iter().any(|n| n.starts_with("implicit_")), "{image:?} {ty:?} on {dev:?} ran {names:?}");
                 }

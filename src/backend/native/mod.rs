@@ -31,6 +31,7 @@ mod recurrent;
 mod rocblas;
 mod timing;
 mod units;
+mod units_conv;
 
 pub use cuda_hip::{cuda, hip};
 pub(crate) use cuda_hip::{cuda_devices, hip_devices};

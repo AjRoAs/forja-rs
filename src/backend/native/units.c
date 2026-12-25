@@ -198,20 +198,34 @@ INLINE idx shared_address(idx* s) {
 #define ADDRESS(p) (p)
 #endif
 
-#define COPY(N, ALONG, s, src, at0, stride, first, count, k0) \
+#define ROW_OR_COLUMN(ALONG, at0, stride, r, l, count) \
+    ((at0) + (ALONG ? LEAST(r, (count) - 1) * (stride) + LEAST(l, last - 1) / FOUR * FOUR \
+                    : LEAST(l, last - 1) * (stride) + LEAST(r, FILLED(count) - FOUR)))
+#ifdef WINDOWS
+// Row `r` is a window of an image with the channels of each position together, STORED of them, and the
+// inner axis goes over the positions of the kernel. v: 18 windows down, 19 across; what the image
+// advances with a step of the window: 20 deep, 21 down, 22 across, and of the kernel: 23, 24, 25.
+#define WINDOW(w) \
+    ((w) / p.v[19] / p.v[18] * p.v[20] + (w) / p.v[19] % p.v[18] * p.v[21] + (w) % p.v[19] * p.v[22])
+#define TAP(l) \
+    ((l) / STORED / (K1 * K2) * p.v[23] + (l) / STORED / K2 % K1 * p.v[24] + (l) / STORED % K2 * p.v[25] + (l) % STORED)
+#define SECOND(ALONG, at0, stride, r, l, count) ((at0) + WINDOW(LEAST(r, (count) - 1)) + TAP(LEAST(l, last - 1) / FOUR * FOUR))
+#else
+#define SECOND ROW_OR_COLUMN
+#endif
+#define COPY(N, ALONG, s, src, PLACE, at0, stride, first, count, k0) \
     UNROLL for (int e = 0; e < (N) * (BK / 4) / TEAM; e++) { \
         const int line = (N) / FOUR; \
         idx i = t | e * TEAM, l = (k0) + (ALONG ? i % (BK / 4) * FOUR : i / line); \
         idx r = (first) + (ALONG ? i / (BK / 4) : i % line * FOUR); \
-        idx from = (at0) + (ALONG ? LEAST(r, (count) - 1) * (stride) + LEAST(l, last - 1) / FOUR * FOUR \
-                                  : LEAST(l, last - 1) * (stride) + LEAST(r, FILLED(count) - FOUR)); \
+        idx from = PLACE(ALONG, at0, stride, r, l, count); \
         ASM volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" \
             :: "r"((s) + i * 16), "l"(ADDRESS((src) + from)), "r"(l < last ? 16 : 0)); \
     }
 #define COPY_BOTH(s) \
     if ((s) < slabs) { \
-        COPY(BM, ALONG_A, sa + (s) % STAGES * SIZE_A, a, a0, p.v[9], i0, m, start + (s) * BK * PER) \
-        COPY(BN, ALONG_B, sb + (s) % STAGES * SIZE_B, b, b0, p.v[12], j0, n, start + (s) * BK * PER) \
+        COPY(BM, ALONG_A, sa + (s) % STAGES * SIZE_A, a, ROW_OR_COLUMN, a0, p.v[9], i0, m, start + (s) * BK * PER) \
+        COPY(BN, ALONG_B, sb + (s) % STAGES * SIZE_B, b, SECOND, b0, p.v[12], j0, n, start + (s) * BK * PER) \
     } \
     ASM volatile("cp.async.commit_group;");
 // Until the next slab is there for the whole team.

@@ -1,0 +1,136 @@
+//! Convolutions on the tensor cores of NVIDIA without a copy of the windows, for the machines without
+//! cuDNN: the product of [`units`] with a second matrix whose columns are read from the image.
+
+use super::cublas::{Dense, Types};
+use super::half::{dense, winograd_wins};
+use super::units::{kind, prelude, tensor_tile};
+use super::*;
+
+const SOURCE: &str = include_str!("units_conv.c");
+/// Products, each with its sum, below which compiling a kernel for one shape is not worth it.
+const WORK: usize = 1 << 20;
+
+impl Native {
+    /// Whether [`Native::units_conv`] beats the other ways of a machine without cuDNN, from sweeps on an
+    /// RTX 5060 Ti.
+    pub(super) fn units_conv_pays(&self, c: &Convolution) -> bool {
+        // Fewer filters leave most of a tile empty.
+        if c.out < 32 || c.products() < WORK {
+            return false;
+        }
+        let many = c.c.max(c.out) > 256;
+        let winograd = c.kernel == [1, 3, 3] && c.stride == [1; 3] && winograd_wins(c);
+        // cuBLAS multiplies faster, and with many filters a copy of a few positions pays.
+        let library = self.units().is_some_and(|u| u.library());
+        let copy = library && (2..=9).contains(&c.kernel.iter().product::<usize>());
+        !(many && (winograd || copy))
+    }
+
+    /// [`Backend::conv`] forward with operands of `types` and one group. `None` without tensor cores or
+    /// a compiler: the kernels depend on the shape.
+    pub(super) fn units_conv(
+        &self,
+        x: &Buf,
+        weight: &Buf,
+        types: Types,
+        c: &Convolution,
+    ) -> Option<Buf> {
+        if self.0.driver.instruction() != Some(Instruction::Tensor) || c.groups != 1 || !c.fits() {
+            return None;
+        }
+        let (four, per) = if types.tf32 { (4, 1) } else { (8, 2) };
+        let stored = c.c.next_multiple_of(four);
+        let [_, k1, k2] = c.kernel;
+        let positions: usize = c.kernel.iter().product();
+        let k = positions * stored;
+        let plane = c.plane();
+        let [depth, height, width] = c.padded();
+        let volume = depth * height * width;
+        let groups = |words: usize| words.div_ceil(self.0.driver.group());
+
+        let shape = format!("{}_{}_{k1}_{k2}", kind(types), c.c);
+        let defines = format!(
+            "#define CHANNELS {}\n#define STORED {stored}\n#define K1 {k1}\n#define K2 {k2}\n",
+            c.c
+        );
+        let make = |name: &str, text: &str| {
+            let name = format!("units_{name}_{shape}");
+            let source = || {
+                format!(
+                    "{defines}{}\n{SOURCE}\n{text}({name})\n",
+                    prelude(types, 256)
+                )
+            };
+            self.kernel_named(&name, |name| Kernel {
+                name: name.into(),
+                c: Some(source()),
+                ..Default::default()
+            })
+        };
+        let (image, filters) = (make("image", "IMAGE")?, make("filters", "FILTERS")?);
+        let tile = tensor_tile(c.n, c.out, plane);
+        let name = format!("units_windows_{}_{}_{shape}", tile.rows, tile.cols);
+        let product = self.kernel_named(&name, |name| {
+            let text = tile.text(name, [true; 2]);
+            let c = format!(
+                "#define WINDOWS\n{defines}{}\n{text}\n",
+                prelude(types, tile.team)
+            );
+            Kernel {
+                name: name.into(),
+                c: Some(c),
+                ..Default::default()
+            }
+        })?;
+
+        let words = c.n * volume * stored / per;
+        let turned = self.alloc(words);
+        let before = c.padding.map(|p| p.0);
+        let p = [
+            words, volume, width, height, c.size[2], c.size[1], c.size[0], before[2], before[1],
+            before[0],
+        ];
+        self.launch(image, &[turned.mem, raw(x)], params(p), groups(words));
+        let words = c.out * k / per;
+        let rows = self.alloc(words);
+        self.launch(
+            filters,
+            &[rows.mem, raw(weight)],
+            params([words, positions]),
+            groups(words),
+        );
+
+        let out = self.alloc(types.to.words(c.n * c.out * plane));
+        let a = Dense {
+            batch: 0,
+            ..dense(rows.mem, c.out, k, false)
+        };
+        let b = Dense {
+            mem: turned.mem,
+            at: 0,
+            row: 0,
+            batch: volume * stored,
+            flip: true,
+        };
+        let to = dense(out.mem, c.out, plane, false);
+        let [_, down, across] = c.windows()?;
+        let [deep, high, wide] = [height * width, width, 1].map(|v| v * stored);
+        let steps = [c.stride[0] * deep, c.stride[1] * high, c.stride[2] * wide];
+        let taps = [
+            c.dilation[0] * deep,
+            c.dilation[1] * high,
+            c.dilation[2] * wide,
+        ];
+        let more = [down, across].into_iter().chain(steps).chain(taps);
+        self.launch_tiles(
+            product,
+            &tile,
+            types.to,
+            [a, b, to],
+            [c.n, c.out, k, plane],
+            k.next_multiple_of(16),
+            more,
+        );
+        Some(Arc::new(out))
+    }
+}

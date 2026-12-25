@@ -69,13 +69,11 @@ impl Native {
         [batch, m, k, n]: [usize; 4],
     ) -> Option<Buf> {
         let amd = self.0.driver.instruction() == Some(Instruction::Pairs);
-        let tiles = |t: &Tile| batch * m.div_ceil(t.rows) * n.div_ceil(t.cols);
-        let sizes: &[Tile; 2] = if amd { &PAIRS } else { &TENSOR };
-        let tile = sizes[(tiles(&sizes[0]) < MIN_TILES) as usize];
+        let tile = pick(if amd { &PAIRS } else { &TENSOR }, batch, m, n);
         // A small result with a long inner axis: parts of it at once, summed afterwards.
         let parts = match into {
             Some(_) => 1,
-            None => (MIN_TILES / tiles(&tile).max(1)).clamp(1, k.div_ceil(LEAST_PART)),
+            None => (MIN_TILES / tile.count(batch, m, n).max(1)).clamp(1, k.div_ceil(LEAST_PART)),
         };
         let part = k.div_ceil(parts).next_multiple_of(16);
         let parts = k.div_ceil(part);
@@ -109,21 +107,9 @@ impl Native {
             },
             along[1],
         );
-        let (gx, gy) = (n.div_ceil(tile.cols), m.div_ceil(tile.rows));
-        let all = batch * parts * gx * gy;
-        let head = [m, n, k, part, parts, gx, gy, (to != DType::F32) as usize];
-        let places = [&a, &b, &out]
-            .into_iter()
-            .flat_map(|d| [d.at, d.row, d.batch]);
         let kernel = self.kernel_named(&name(types, &tile, along), |_| tile.kernel(types, along));
         let kernel = kernel.expect("a card with the instruction has its kernels");
-        let groups = all.div_ceil(self.0.driver.group() / tile.team);
-        self.launch(
-            kernel,
-            &[out.mem, a.mem, b.mem],
-            params(head.into_iter().chain(places).chain([all])),
-            groups,
-        );
+        self.launch_tiles(kernel, &tile, to, [a, b, out], [batch, m, k, n], part, []);
         drop((kept_a, kept_b));
         if parts == 1 {
             return made;
@@ -134,6 +120,33 @@ impl Native {
         } else {
             self.cast(&y, DType::F32, types.to, batch * m * n)
         })
+    }
+
+    /// `C = A B` in tiles, over parts of `part` of the inner axis; `more` goes after the parameters of all.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_tiles(
+        &self,
+        kernel: usize,
+        tile: &Tile,
+        to: DType,
+        [a, b, out]: [Dense; 3],
+        [batch, m, k, n]: [usize; 4],
+        part: usize,
+        more: impl IntoIterator<Item = usize>,
+    ) {
+        let (parts, gx, gy) = (
+            k.div_ceil(part),
+            n.div_ceil(tile.cols),
+            m.div_ceil(tile.rows),
+        );
+        let all = batch * parts * gx * gy;
+        let head = [m, n, k, part, parts, gx, gy, (to != DType::F32) as usize];
+        let places = [&a, &b, &out]
+            .into_iter()
+            .flat_map(|d| [d.at, d.row, d.batch]);
+        let p = params(head.into_iter().chain(places).chain([all]).chain(more));
+        let groups = all.div_ceil(self.0.driver.group() / tile.team);
+        self.launch(kernel, &[out.mem, a.mem, b.mem], p, groups);
     }
 
     /// `batch` matrices of `rows` rows of `len` elements as the kernels read them, 16 bytes at a time: as they
@@ -186,10 +199,10 @@ impl Native {
 
 /// The part of the result that some items compute together.
 #[derive(Clone, Copy)]
-struct Tile {
-    rows: usize,
-    cols: usize,
-    team: usize,
+pub(super) struct Tile {
+    pub rows: usize,
+    pub cols: usize,
+    pub team: usize,
 }
 /// Large and small tiles for each instruction, from sweeps on an RTX 5060 Ti and a Radeon 880M.
 const TENSOR: [Tile; 2] = [
@@ -217,11 +230,34 @@ const PAIRS: [Tile; 2] = [
     },
 ];
 
+fn pick(sizes: &[Tile; 2], batch: usize, m: usize, n: usize) -> Tile {
+    let [large, small] = *sizes;
+    // Large tiles compute a value sooner, but also those past the end of the result.
+    let whole = |t: Tile| t.count(batch, m, n) * t.rows * t.cols;
+    if large.count(batch, m, n) >= MIN_TILES && 5 * whole(large) <= 6 * whole(small) {
+        large
+    } else {
+        small
+    }
+}
+
+/// The tile of the tensor cores for `batch` results of `m x n`.
+pub(super) fn tensor_tile(batch: usize, m: usize, n: usize) -> Tile {
+    pick(&TENSOR, batch, m, n)
+}
+
 impl Tile {
+    fn count(&self, batch: usize, m: usize, n: usize) -> usize {
+        batch * m.div_ceil(self.rows) * n.div_ceil(self.cols)
+    }
+    /// The kernel `name`, for the end of the source.
+    pub fn text(&self, name: &str, along: [bool; 2]) -> String {
+        let [a, b] = along.map(|on| on as u8);
+        format!("UNITS({name}, {}, {}, {a}, {b})", self.rows, self.cols)
+    }
     fn kernel(&self, types: Types, along: [bool; 2]) -> Kernel {
         let name = name(types, self, along);
-        let [a, b] = along.map(|on| on as u8);
-        let text = format!("UNITS({name}, {}, {}, {a}, {b})", self.rows, self.cols);
+        let text = self.text(&name, along);
         kernel(name, source(types, self.team, &text))
     }
 }
@@ -242,7 +278,7 @@ fn kernel(name: String, c: String) -> Kernel {
     }
 }
 
-fn kind(types: Types) -> &'static str {
+pub(super) fn kind(types: Types) -> &'static str {
     match types.of {
         DType::BF16 => "bf16",
         DType::F16 => "f16",
@@ -256,12 +292,17 @@ fn name(types: Types, t: &Tile, along: [bool; 2]) -> String {
 }
 
 fn source(types: Types, team: usize, kernel: &str) -> String {
+    format!("{}\n{kernel}\n", prelude(types, team))
+}
+
+/// units.c for operands of `types`, with a tile for each `team` items.
+pub(super) fn prelude(types: Types, team: usize) -> String {
     let number = match types.of {
         DType::F16 => 0,
         DType::BF16 => 1,
         _ => 2,
     };
-    format!("#define TYPE {number}\n#define TEAM {team}\n{SOURCE}\n{kernel}\n")
+    format!("#define TYPE {number}\n#define TEAM {team}\n{SOURCE}")
 }
 
 #[cfg(test)]

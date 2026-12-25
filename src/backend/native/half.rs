@@ -66,7 +66,7 @@ pub(super) fn dense(mem: u64, rows: usize, cols: usize, flip: bool) -> Dense {
 
 /// Whether the method of Winograd in `F32` beats the matrix units: it loses with many channels and
 /// few pixels.
-fn winograd_wins(c: &Convolution) -> bool {
+pub(super) fn winograd_wins(c: &Convolution) -> bool {
     c.c.max(c.out) <= 320 || c.n * c.plane() >= 2048
 }
 
@@ -226,6 +226,12 @@ impl Native {
         }
         if of == DType::F16 && pass == Pass::Forward && let Some(y) = self.implicit_conv(a, b, to, c) {
             return Some(y);
+        }
+        if pass == Pass::Forward && (!wide || tf32) && self.units_conv_pays(c) {
+            let types = Types { of, to, tf32: wide };
+            if let Some(y) = self.units_conv(a, b, types, c) {
+                return Some(y);
+            }
         }
         let worth = if self.0.driver.pairs() { implicit::copy_pays(c) } else { c.worth_copying() };
         let matrix_units = (!wide || tf32) && worth;
