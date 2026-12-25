@@ -288,9 +288,9 @@ impl Draw {
             Draw::Dropout => "random_dropout",
         }
     }
-    /// Which one `k` is, if it is one of these and not another with its name.
+    /// Which one `k` is, if it is one of these or a copy, and not another with its name.
     pub fn of(k: &Kernel) -> Option<Draw> {
-        ALL.into_iter().find(|d| core::ptr::eq(d.kernel(), k))
+        ALL.into_iter().find(|d| same(d.kernel(), k))
     }
     pub fn kernel(self) -> &'static Kernel {
         static KERNELS: OnceLock<Vec<Kernel>> = OnceLock::new();
@@ -718,10 +718,15 @@ fn pick<const FMA: bool>(weights: &[f32], from: &[u32], p: &[u32], at: usize, ou
 }
 widest_fma!(pick_best, pick, (weights: &[f32], from: &[u32], p: &[u32], at: usize, out: &mut [u32]));
 
+/// Whether `a` is `b` or a copy of it, like the one that a server launches for a client.
+fn same(a: &Kernel, b: &Kernel) -> bool {
+    matches!((&a.cpu, &b.cpu), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+}
+
 /// Whether `k` is one of the kernels of this file, and not another with its name.
 #[cfg(feature = "gpu")]
 pub(crate) fn has(k: &Kernel) -> bool {
-    Draw::of(k).is_some() || core::ptr::eq(k, Pick::kernel())
+    Draw::of(k).is_some() || same(k, Pick::kernel())
 }
 
 /// The C source of all kernels, that `assets/cuda/random.ptx` is compiled from.
