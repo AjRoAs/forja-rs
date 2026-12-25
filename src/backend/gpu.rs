@@ -648,7 +648,12 @@ const TO_INT: &str = "select(i32(w[i]), 2147483647, w[i] >= 2147483648.0)";
 /// Whether a kernel takes long enough to be sent at once: see [`LARGE`].
 fn is_large(key: &str, size: [u32; 3]) -> bool {
     // A group that scans or sorts goes through many more elements than one with an element per item.
-    let each = if key.starts_with(order::ORDER) { order::ELEMENTS } else { GROUP };
+    let each = match key {
+        k if k.starts_with(order::ORDER) => order::ELEMENTS,
+        // Four words for each item.
+        k if k.starts_with("custom_flag_bits_") => 4 * WIDE_GROUP,
+        _ => GROUP,
+    };
     size.iter().map(|&n| n as usize).product::<usize>() * each >= LARGE
 }
 
@@ -3015,13 +3020,15 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
         if self.software && random {
             return None;
         }
+        let flags = super::flags::items(k, out_words, true);
         // Those that move elements do little else than read and write, too.
-        let group = if random || k.name.starts_with("move_") { WIDE_GROUP } else { GROUP };
+        let wide = random || flags.is_some() || k.name.starts_with("move_");
+        let group = if wide { WIDE_GROUP } else { GROUP };
         assert_eq!(w.inputs.len(), inputs.len(), "kernel {} takes {} inputs", k.name, w.inputs.len());
         // Normal numbers come in pairs, and each invocation writes both.
         let pairs = super::random::Draw::of(k) == Some(super::random::Draw::Normal);
         let items = if pairs { out_words.div_ceil(2) } else { out_words };
-        let size = grid_in(group, items);
+        let size = grid_in(group, flags.unwrap_or(items));
         let mut p = vec![size[0] * group as u32, items as u32];
         p.extend(params);
         if pairs {

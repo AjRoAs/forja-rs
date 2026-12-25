@@ -55,9 +55,8 @@ impl Test {
     }
 }
 
-/// The C source of all kernels, that `assets/cuda/flags.ptx` is compiled from. A launch has an item per
-/// word of the result, but the first quarter of them do four words each, with reads of 16 bytes, and
-/// the others end at once: that is faster than an item per word.
+/// The C source of all kernels, that `assets/cuda/flags.ptx` is compiled from. An item does four words of
+/// the result, with reads of 16 bytes, which is faster than an item per word: see [`items`].
 pub(crate) fn source() -> &'static str {
     static C: OnceLock<String> = OnceLock::new();
     C.get_or_init(|| {
@@ -217,9 +216,16 @@ pub(crate) fn kernel(t: Test) -> &'static Kernel {
 pub(crate) fn named(name: &str) -> Option<&'static Kernel> {
     all().iter().find(|k| k.name == name)
 }
-/// Whether this is a kernel of this file, all of which write their whole result.
+/// Whether this is a kernel of this file, or a copy that a server launches. All write their whole result.
 pub(crate) fn is_own(k: &Kernel) -> bool {
-    all().iter().any(|own| std::ptr::eq(own, k))
+    k.name.starts_with("flag_") && named(&k.name).is_some_and(|own| std::ptr::eq(own, k) || own.c == k.c)
+}
+
+/// Items that have something to do in a launch of `k` for `words` of result, if it is of this file:
+/// those that would end at once still take time to start. In C, and with `wgsl`.
+#[cfg(any(feature = "native", feature = "gpu"))]
+pub(crate) fn items(k: &Kernel, words: usize, wgsl: bool) -> Option<usize> {
+    is_own(k).then(|| if wgsl && !k.name.starts_with("flag_bits_") { words } else { words.div_ceil(4) })
 }
 
 /// Whether a launch only touches what is there: see [`KnownKernel`](super::KnownKernel).
