@@ -426,9 +426,10 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **En las NVIDIA con tensor cores** (`src/backend/native/stream.c`; las demás GPU siguen con `packed.c`):
   - **Lecturas adelantadas:** cada hilo pide los pesos siguientes antes de multiplicar los que ya tiene, y lee una sola vez la cabecera de cada bloque.
   - **Con una fila** multiplica en `f32`.
-  - **Con más filas** corta cada activación en dos mitades `f16`, que juntas guardan 22 bits y un signo, y los tensor cores multiplican las dos. No es media precisión: el error frente a `f64` es el de un producto en `f32`, y `large_products_keep_the_precision_of_f32` lo comprueba con todos los formatos. Los bits sí cambian.
-  - **Las mitades se guardan** mientras el buffer de las activaciones no cambie: q, k y v usan las mismas.
-  - **Matrices de menos de un millón de pesos** con varias filas: siguen en `packed.c`, porque cortar las activaciones cuesta unos 3 µs.
+  - **Con más filas** pasa cada activación a un entero de 24 bits, relativo al mayor valor de su fila, y lo corta en tres bytes. Los tensor cores multiplican bytes con signo sin redondear, cuatro veces más por ciclo que en `f16`. No es media precisión: el error frente a `f64` es del orden del de un producto en `f32`, y `large_products_keep_the_precision_of_f32` lo comprueba con todos los formatos. Los bits sí cambian. Una fila con un infinito o un NaN da NaN entera.
+  - **Los pesos no se abren a `f32`** con ningún número de filas: los tensor cores los multiplican más rápido como están.
+  - **Los tres bytes se guardan** mientras el buffer de las activaciones no cambie: q, k y v usan las mismas.
+  - **Matrices pequeñas** (menos de un millón de pesos hasta 16 filas; con más filas, el límite baja en proporción): siguen en `packed.c`, porque cortar las activaciones cuesta unos 3 µs.
 - **Reducciones** (`src/backend/aggregate.rs`, `native/aggregate.c`, `gpu/aggregate.rs`, `cpu_aggregate.rs`): una pasada que lee `f32`, `f16`, `bf16`, `i32` o `Bool` como están guardados. Cada hilo reúne un estado y los estados se juntan en cualquier orden, así que una línea larga se parte y otro lanzamiento junta las partes.
   - **Los hilos vecinos leen palabras vecinas.** Antes cada uno sumaba 64 elementos seguidos, y los de un grupo leían a la vez de 64 líneas de caché distintas: en la Radeon 880M, unas 25 veces más lento.
   - **Un kernel por estadística, tipo y sentido**, para no decidir nada dentro del bucle. El precio es compilar más: la primera reducción de cada clase cuesta más que antes, sobre todo en HIP. Después salen de la [caché de disco](#kernels-compilados-en-disco).

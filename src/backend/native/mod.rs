@@ -450,8 +450,8 @@ struct Memory {
     tf32: AtomicBool,
     timing: Mutex<timing::Timing>,
     /// What [`stream`] made of the last activations, and where these are, or 0.
-    halved: Mutex<Option<stream::Halved>>,
-    halved_of: AtomicU64,
+    digits: Mutex<Option<stream::Digits>>,
+    digits_of: AtomicU64,
 }
 
 struct NativeBuf {
@@ -467,7 +467,7 @@ impl Drop for NativeBuf {
         if let Some(parts) = &self.parts {
             self.owner.driver.forget(parts);
         }
-        self.owner.forget_halves(self.mem);
+        self.owner.forget_digits(self.mem);
         let old = lock(&self.owner.pool).keep(self.size, self.mem);
         old.into_iter().for_each(|m| self.owner.driver.free(m));
     }
@@ -481,7 +481,7 @@ fn raw(b: &Buf) -> u64 {
         // Whoever asks may write to it.
         parts.stale.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    buf.owner.forget_halves(buf.mem);
+    buf.owner.forget_digits(buf.mem);
     buf.mem
 }
 
@@ -515,8 +515,8 @@ impl Native {
             driver,
             pool: Mutex::new(pool),
             custom: Default::default(),
-            halved: Default::default(),
-            halved_of: Default::default(),
+            digits: Default::default(),
+            digits_of: Default::default(),
             tf32: Default::default(),
             timing: Default::default(),
         };
@@ -1127,7 +1127,7 @@ impl Backend for Native {
     }
 
     fn matmul_packed(&self, a: &Buf, w: &Buf, ty: DType, [m, k, n]: [usize; 3]) -> Option<Buf> {
-        if widen_packed(ty, m, n * k, self.0.driver.packed_rows()) {
+        if !self.streams(ty, m, k, n * k) && widen_packed(ty, m, n * k, self.0.driver.packed_rows()) {
             return None;
         }
         self.packed_product(a, w, ty, [m, k, n])

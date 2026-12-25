@@ -405,6 +405,34 @@ fn large_products_keep_the_precision_of_f32() {
     }
 }
 
+/// An infinity or a NaN spoils its row of the product, as in floats, and no other one.
+#[test]
+fn what_is_not_finite_stays_in_its_row() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(26);
+    let (k, n) = (2560, 512);
+    let w = pack(&Tensor::randn(&[n, k], &mut rng, &cpu), DType::Q4K);
+    for m in [4, 16, 40] {
+        let x = Tensor::randn(&[m, k], &mut rng, &cpu).to_vec();
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut y = x.clone();
+            y[2 * k + 77] = bad;
+            for dev in devices() {
+                let w = w.to_device(&dev);
+                let product = |v: &[f32]| Tensor::from_vec(v.to_vec(), &[m, k], &dev).matmul_t(&w).to_vec();
+                let (good, got) = (product(&x), product(&y));
+                for (i, (good, got)) in good.chunks(n).zip(got.chunks(n)).enumerate() {
+                    if i == 2 {
+                        assert!(got.iter().all(|v| !v.is_finite()), "{bad} in {m} rows on {dev:?}");
+                    } else {
+                        assert_eq!(good, got, "row {i} of {m} with {bad} on {dev:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The NPU gets bf16 weights as they are, and must not lose more than with `F32` ones.
 #[test]
 fn large_bf16_products_equal_the_wide_ones() {

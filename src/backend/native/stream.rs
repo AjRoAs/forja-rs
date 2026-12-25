@@ -9,7 +9,7 @@ const SOURCE: &str = include_str!("stream.c");
 const PTX: &str = include_str!("../../../assets/cuda/stream.ptx");
 /// Matrices of a launch at most.
 pub(super) const MOST: usize = 3;
-/// Weights from which cutting the activations in halves, a launch of 3 us, pays off.
+/// Weights, with up to 16 rows of activations, from which cutting the activations in digits, a launch of 3 us, pays off.
 const WORTH: usize = 1 << 20;
 
 /// The parameters of a kernel of `stream.c`.
@@ -91,27 +91,32 @@ impl Form {
     }
 }
 
-/// The fastest kernels of a type for a row, up to 8 and more, by what was measured on an RTX 5060 Ti
+/// The fastest kernels of a type for a row, up to 8, up to 32 and more, by what was measured on an RTX 5060 Ti
 /// with matrices of 2560x9728, 9728x2560 and 4096x4096. What decides is how much the registers hold:
 /// short codes leave room for two tiles of weights. `Q8_0` with few rows is as fast as the memory in
 /// `packed.c`, which cuts nothing.
-fn forms(ty: DType) -> Option<[Option<Form>; 3]> {
+fn forms(ty: DType) -> Option<[Option<Form>; 4]> {
+    // Here only the products count, and the weights of all the types are read once for 32 rows.
+    let many = Some(split(32, 2, 2, 4, 128, 2));
     Some(match ty {
         DType::F16 | DType::BF16 => return None,
         DType::Q8_0 => [
             Some(few(1, 2, 8, 256, 2)),
             None,
             Some(split(16, 1, 2, 8, 256, 2)),
+            many,
         ],
         DType::Q6K => [
             Some(few(1, 4, 4, 128, 8)),
-            Some(split(8, 1, 2, 4, 128, 4)),
+            Some(split(8, 1, 4, 4, 128, 5)),
             Some(split(16, 1, 4, 4, 128, 5)),
+            many,
         ],
         _ => [
             Some(few(2, 2, 4, 128, 4)),
             Some(split(8, 1, 2, 4, 128, 4)),
             Some(split(16, 2, 2, 4, 128, 3)),
+            many,
         ],
     })
 }
@@ -120,14 +125,15 @@ fn plan(ty: DType, m: usize, k: usize, weights: usize) -> Option<Form> {
     let form = forms(ty)?[match m {
         1 => 0,
         2..=8 => 1,
-        _ => 2,
+        9..=32 => 2,
+        _ => 3,
     }]?;
-    (k.is_multiple_of(32 * form.runs) && (!form.split || weights >= WORTH)).then_some(form)
+    (k.is_multiple_of(32 * form.runs) && (!form.split || weights.max(weights * m / 16) >= WORTH)).then_some(form)
 }
 
-/// The halves of some activations, for the next product that reads them: where these are, their rows
-/// and columns, and the memory of the halves.
-pub(super) struct Halved {
+/// The digits of some activations, for the next product that reads them: where these are, their rows
+/// and columns, and the memory of the digits.
+pub(super) struct Digits {
     of: u64,
     shape: [usize; 2],
     size: usize,
@@ -135,14 +141,14 @@ pub(super) struct Halved {
 }
 
 impl Memory {
-    /// Forgets the halves of a buffer that goes away, or that somebody may write to.
-    pub(super) fn forget_halves(&self, of: u64) {
-        if self.halved_of.load(Ordering::Relaxed) != of {
+    /// Forgets the digits of a buffer that goes away, or that somebody may write to.
+    pub(super) fn forget_digits(&self, of: u64) {
+        if self.digits_of.load(Ordering::Relaxed) != of {
             return;
         }
-        let old = lock(&self.halved).take_if(|h| h.of == of);
+        let old = lock(&self.digits).take_if(|h| h.of == of);
         if let Some(h) = old {
-            self.halved_of.store(0, Ordering::Relaxed);
+            self.digits_of.store(0, Ordering::Relaxed);
             let old = lock(&self.pool).keep(h.size, h.mem);
             old.into_iter().for_each(|m| self.driver.free(m));
         }
@@ -150,25 +156,25 @@ impl Memory {
 }
 
 impl Native {
-    /// The halves of `a`, taken out of the memory while they are used.
-    fn halves(&self, a: u64, shape: [usize; 2]) -> Option<Halved> {
-        if let Some(h) = lock(&self.0.halved).take_if(|h| h.of == a && h.shape == shape) {
+    /// The digits of `a`, taken out of the memory while they are used.
+    fn digits(&self, a: u64, shape: [usize; 2]) -> Option<Digits> {
+        if let Some(h) = lock(&self.0.digits).take_if(|h| h.of == a && h.shape == shape) {
             return Some(h);
         }
         let [m, k] = shape;
-        let index = self.kernel_named("halves", |name| Kernel {
+        let index = self.kernel_named("digits", |name| Kernel {
             name: name.into(),
-            c: Some(halves_source()),
+            c: Some(digits_source()),
             ptx: packed::embedded(PTX, name).map(String::from),
             ..Default::default()
         })?;
-        let rows = m.next_multiple_of(16);
-        let out = self.alloc(rows * k + rows * (k / 16) + rows);
+        let rows = m.next_multiple_of(if m > 32 { 32 } else { 16 });
+        let out = self.alloc(rows * k / 4 * 3 + rows * (k / 16) + rows);
         self.launch(index, &[out.mem, a], params([m, k]), rows);
         let out = std::mem::ManuallyDrop::new(out);
-        // SAFETY: the owner is not used again; `Halved` gives the memory back.
+        // SAFETY: the owner is not used again; `Digits` gives the memory back.
         drop(unsafe { std::ptr::read(&out.owner) });
-        Some(Halved {
+        Some(Digits {
             of: a,
             shape,
             size: out.size,
@@ -176,16 +182,22 @@ impl Native {
         })
     }
 
-    fn keep_halves(&self, h: Halved) {
+    fn keep_digits(&self, h: Digits) {
         let old = {
-            let mut slot = lock(&self.0.halved);
-            self.0.halved_of.store(h.of, Ordering::Relaxed);
+            let mut slot = lock(&self.0.digits);
+            self.0.digits_of.store(h.of, Ordering::Relaxed);
             slot.replace(h)
         };
         if let Some(h) = old {
             let old = lock(&self.0.pool).keep(h.size, h.mem);
             old.into_iter().for_each(|m| self.0.driver.free(m));
         }
+    }
+
+    /// Whether [`Native::streamed`] multiplies `m` rows by so many weights. Then nobody has to open them
+    /// first: that is slower with any number of rows.
+    pub(super) fn streams(&self, ty: DType, m: usize, k: usize, weights: usize) -> bool {
+        self.0.driver.instruction() == Some(Instruction::Tensor) && plan(ty, m, k, weights).is_some()
     }
 
     /// The products of the same activations with up to [`MOST`] matrices, in one launch.
@@ -212,12 +224,12 @@ impl Native {
             .downcast_ref::<NativeBuf>()
             .expect("a buffer of this device")
             .mem;
-        let halves = if form.split {
-            Some(self.halves(from, [m, k])?)
+        let digits = if form.split {
+            Some(self.digits(from, [m, k])?)
         } else {
             None
         };
-        let from = halves.as_ref().map_or_else(|| raw(a), |h| h.mem);
+        let from = digits.as_ref().map_or_else(|| raw(a), |h| h.mem);
         let along = m.div_ceil(form.rows);
         let done = match rows {
             [n] => vec![
@@ -255,8 +267,8 @@ impl Native {
                 outs.into_iter().map(|o| Arc::new(o) as Buf).collect()
             }
         };
-        if let Some(h) = halves {
-            self.keep_halves(h);
+        if let Some(h) = digits {
+            self.keep_digits(h);
         }
         Some(done)
     }
@@ -299,7 +311,7 @@ impl Native {
     }
 }
 
-fn halves_source() -> String {
+fn digits_source() -> String {
     // Any type: the program of the kernel does not read weights.
     format!("{}{SOURCE}", types_source("Q8_0"))
 }
@@ -310,7 +322,7 @@ mod tests {
 
     /// A buffer may change in place, or go away and leave its address to another one.
     #[test]
-    fn halves_belong_to_what_the_buffer_holds_now() {
+    fn digits_belong_to_what_the_buffer_holds_now() {
         let Ok(dev) = crate::Device::open("cuda:0") else {
             return;
         };
@@ -343,7 +355,7 @@ mod tests {
 
     /// Every kernel there is: name and program.
     fn all() -> Vec<(String, String)> {
-        let mut all = vec![("halves".into(), custom_source(&halves_source()))];
+        let mut all = vec![("digits".into(), custom_source(&digits_source()))];
         for (ty, id) in packed::TYPES {
             for form in forms(ty).into_iter().flatten().flatten() {
                 all.push((form.name(id), custom_source(&form.source(id))));

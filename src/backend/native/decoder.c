@@ -242,7 +242,8 @@ ATTEND_STEP(attend_step_f16, 1)
 // the start of the next.
 //
 // v: n, whether there is a scale, eps
-#define HELD 8
+// Rows of up to 4096 whole: with half of one, those of 4096 took twice the time.
+#define HELD 16
 KERNEL BOUNDS add_rms_norm(GLOBAL float* z, GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b,
                            GLOBAL const float* w, Params p) {
     SHARED float r[GROUP];

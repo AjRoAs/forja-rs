@@ -53,7 +53,7 @@ impl Native {
         let s = shape(m, k, self.0.driver.slow_memory());
         let few = (2..=MOST).contains(&ws.len()) && ws.len() == rows.len();
         let widens = |n: usize| widen_packed(ty, m, n * k, self.0.driver.packed_rows());
-        if few && !rows.iter().any(|&n| widens(n)) && let Some(done) = self.streamed(a, ws, ty, [m, k], rows) {
+        if few && let Some(done) = self.streamed(a, ws, ty, [m, k], rows) {
             return Some(done);
         }
         // The GPUs that share the memory of the host are small: one product fills them.

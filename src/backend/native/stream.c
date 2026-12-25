@@ -7,9 +7,9 @@
 // 32 items (a warp) have 16 rows of weights, or a multiple: item `lane` has rows lane / 4 and lane / 4 + 8, and of each run of
 // 32 elements those from 4 c to 4 c + 4 and the same 16 further, with c = lane % 4. S warps share the runs of the same rows.
 //
-// FEW multiplies in F32. SPLIT uses the tensor cores, which multiply halves (F16) and add up in F32: `halves` cuts every
-// activation in two of them, the nearest one and what is missing, which together keep 22 bits and a sign. The codes
-// of the weights are small integers, exact in a half. The error is that of a product in F32.
+// FEW multiplies in F32. SPLIT uses the tensor cores, which multiply signed bytes and add them up in 32 bits without rounding, four
+// times as many a clock as in F16. The codes of the weights fit in a byte; `digits` writes each activation as an integer
+// of 24 bits, relative to the largest one of its row, in three bytes. So the error is about that of a product in F32.
 #define DO __device__ __forceinline__
 FN float wide(ushort h) { float y; asm("cvt.f32.f16 %0, %1;" : "=f"(y) : "h"(h)); return y; }
 
@@ -57,6 +57,27 @@ DO void scales_k(uint4 h, idx s, float (&to)[2][2], float (&min)[2][2]) {
     min[0][0] = e * (float)(y & 255);
     min[1][0] = e * (float)(y >> 8);
 }
+// Two blocks have 68 bytes: the codes of the second one are whole words, and those of the first are cut in half.
+template <> struct Raw<T_Q8_0, 2> {
+    idx c[6];
+    DO void load(GLOBAL const ushort* b, idx s, idx at) {
+        GLOBAL const idx* q = (GLOBAL const idx*)b;
+        c[0] = q[at];
+        c[1] = q[at + 1];
+        c[2] = q[at + 4];
+        c[3] = q[at + 5];
+        c[4] = q[at + 9];
+        c[5] = q[at + 13];
+        d[0] = b[0];
+        d[1] = b[17];
+    }
+    ushort d[2];
+    DO void scales(idx s, float (&to)[2][2], float (&min)[2][2]) const {
+        to[0][0] = wide(d[0]);
+        to[1][0] = wide(d[1]);
+    }
+    DO idx open(idx s, int u, int e) const { return (u ? c[4 + e] : c[2 * e] >> 16 | c[2 * e + 1] << 16) ^ 0x80808080u; }
+};
 template <> struct Raw<T_Q4_K, 2> {
     uint4 h;
     idx c[2];
@@ -216,72 +237,78 @@ KERNEL __launch_bounds__(G, BY) name(GLOBAL float* o, GLOBAL float* o1, GLOBAL f
     few<T, X, J, U, S, G>(o, a, w, p, n, g, r); \
 }
 
-#define MMA(c, a0, a1, a2, a3, b0, b1) \
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};" \
-        : "+f"((c)[0]), "+f"((c)[1]), "+f"((c)[2]), "+f"((c)[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1))
-FN idx prmt(idx a, idx b, idx s) { idx y; asm("prmt.b32 %0, %1, %2, %3;" : "=r"(y) : "r"(a), "r"(b), "r"(s)); return y; }
-FN idx add2(idx a, idx b) { idx y; asm("add.f16x2 %0, %1, %2;" : "=r"(y) : "r"(a), "r"(b)); return y; }
-FN ushort narrow(float a) { ushort x; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(x) : "f"(a)); return x; }
+// Rows of the digits: whole tiles, of 32 rows if there are more than those.
+#define PADDED(m) ((m) > 32 ? ((m) + 31) / 32 * 32 : ((m) + 15) / 16 * 16)
+#define SUM4(c) "+r"((c)[0]), "+r"((c)[1]), "+r"((c)[2]), "+r"((c)[3])
+// c += A B^T of signed bytes: 16 rows of A, 8 of B, and 32 columns or 16.
+#define MMA32(c, a, b0, b1) \
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};" \
+        : SUM4(c) : "r"((a)[0]), "r"((a)[1]), "r"((a)[2]), "r"((a)[3]), "r"(b0), "r"(b1))
+#define MMA16(c, a, b) \
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};" \
+        : SUM4(c) : "r"((a)[0]), "r"((a)[1]), "r"(b))
+FN int nearest(float a) { int x; asm("cvt.rni.s32.f32 %0, %1;" : "=r"(x) : "f"(a)); return x; }
 
-// v: m, k, n, tiles. h: [m16 / 8][k / 32][32 lanes] of uint4: the first halves; the same of the second ones; then sums [k / 32][m16]
-// of the runs, others of the first half of each, and a scale per row.
-KERNEL BOUNDS halves(GLOBAL idx* o, GLOBAL const float* a, Params p) {
-    SHARED float r[GROUP / 32];
-    idx m = p.v[0], k = p.v[1], i = GROUP_ID, t = LOCAL_ID, m16 = (m + 15) / 16 * 16;
-    idx words = m16 * k / 2;
-    GLOBAL idx* o2 = o + words;
-    GLOBAL float* sums = (GLOBAL float*)(o2 + words);
-    if (i >= m) {
+// Each row of A as integers of 24 bits, relative to its largest value, in three digits: a = 65536 a2 + 256 a1 + a0, signed bytes.
+// v: m, k. o: [rows / 8][k / 32][32 lanes] of uint4, a2 of 4 elements, of the 4 that are 16 further, and the same of a1; then those
+// of uint2 with a0; then sums [k / 32][rows] of the runs, others of the first half of each, and a scale per row.
+KERNEL BOUNDS digits(GLOBAL idx* o, GLOBAL const float* a, Params p) {
+    SHARED idx r[GROUP / 32];
+    idx m = p.v[0], k = p.v[1], i = GROUP_ID, t = LOCAL_ID, rows = PADDED(m);
+    GLOBAL idx* o0 = o + rows * k / 2;
+    GLOBAL float* sums = (GLOBAL float*)(o0 + rows * k / 4);
+    idx most = 0;
+    if (i < m) {
+        a += i * k;
         for (idx l = t * 4; l < k; l += 4 * GROUP) {
-            idx c = l / 4 % 4, half = l / 16 % 2, at = (i / 8 * (k / 32) + l / 32) * 32 + i % 8 * 4 + c;
-            UNROLL for (idx e = 0; e < 2; e++) o[at * 4 + half * 2 + e] = o2[at * 4 + half * 2 + e] = 0;
+            uint4 x = *(GLOBAL const uint4*)(a + l);
+            idx u = x.x & 0x7FFFFFFFu, v = x.y & 0x7FFFFFFFu, y = x.z & 0x7FFFFFFFu, z = x.w & 0x7FFFFFFFu;
+            u = u > v ? u : v;
+            y = y > z ? y : z;
+            u = u > y ? u : y;
+            most = most > u ? most : u;
         }
-        for (idx l = t; l < k / 16; l += GROUP) sums[l * m16 + i] = 0.0f;
-        if (t == 0) sums[m16 * (k / 16) + i] = 0.0f;
-        return;
     }
-    a += i * k;
-    float most = 0.0f;
-    for (idx l = t * 4; l < k; l += 4 * GROUP) {
-        float4 x = *(GLOBAL const float4*)(a + l);
-        most = fmaxf(most, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
+    UNROLL for (int d = 16; d > 0; d /= 2) {
+        idx u = __shfl_xor_sync(0xFFFFFFFFu, most, d);
+        most = most > u ? most : u;
     }
-    UNROLL for (int d = 16; d > 0; d /= 2) most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, d));
     if (t % 32 == 0) r[t / 32] = most;
     SYNC;
-    UNROLL for (int f = 0; f < GROUP / 32; f++) most = fmaxf(most, r[f]);
-    int e = (int)(AS_BITS(most) >> 23) - 127 - 14;
-    if (e < -126) e = -126;
-    if (e > 113) e = 113;
-    float up = AS_FLOAT((idx)(127 - e) << 23);
+    UNROLL for (int f = 0; f < GROUP / 32; f++) most = most > r[f] ? most : r[f];
+    // The largest one becomes RANGE, a little under 127 * (65536 + 256 + 1), or a2 would not fit.
+#define RANGE 8355700.0f
+    bool finite = most < 0x7F800000u;
+    float top = most > 0x0D800000u ? AS_FLOAT(most) : AS_FLOAT(0x0D800000u), up = finite ? RANGE / top : 0.0f;
     for (idx l = t * 4; l < k; l += 4 * GROUP) {
-        float4 x = *(GLOBAL const float4*)(a + l);
-        float v[4] = {x.x * up, x.z * up, x.y * up, x.w * up};
-        ushort hi[4], lo[4];
+        float4 x = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (i < m && finite) x = *(GLOBAL const float4*)(a + l);
+        float v[4] = {x.x * up, x.y * up, x.z * up, x.w * up};
+        idx d2 = 0, d1 = 0, d0 = 0;
         UNROLL for (int f = 0; f < 4; f++) {
-            hi[f] = narrow(v[f]);
-            float near_ = wide(hi[f]);
-            lo[f] = fabsf(near_) <= 65504.0f ? narrow(v[f] - near_) : 0;
+            int n = nearest(v[f]), low = (signed char)n;
+            n = (n - low) >> 8;
+            int mid = (signed char)n;
+            n = (n - mid) >> 8;
+            d2 |= (idx)(n & 255) << (8 * f);
+            d1 |= (idx)(mid & 255) << (8 * f);
+            d0 |= (idx)(low & 255) << (8 * f);
         }
-        idx c = l / 4 % 4, half = l / 16 % 2, at = (i / 8 * (k / 32) + l / 32) * 32 + i % 8 * 4 + c;
-        UNROLL for (idx e_ = 0; e_ < 2; e_++) {
-            o[at * 4 + half * 2 + e_] = hi[2 * e_] | (idx)hi[2 * e_ + 1] << 16;
-            o2[at * 4 + half * 2 + e_] = lo[2 * e_] | (idx)lo[2 * e_ + 1] << 16;
-        }
-        float s = x.x + x.y + (x.z + x.w);
+        idx half_ = l / 16 % 2, at = (i / 8 * (k / 32) + l / 32) * 32 + i % 8 * 4 + l / 4 % 4;
+        o[at * 4 + half_] = d2;
+        o[at * 4 + half_ + 2] = d1;
+        o0[at * 2 + half_] = d0;
+        float s = v[0] + v[1] + (v[2] + v[3]);
         UNROLL for (int d = 1; d < 4; d *= 2) s += __shfl_xor_sync(0xFFFFFFFFu, s, d);
-        if (t % 8 == 0) sums[(k / 32 + l / 32) * m16 + i] = s * up;
+        if (t % 8 == 0) sums[(k / 32 + l / 32) * rows + i] = s;
         s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
-        if (t % 8 == 0) sums[l / 32 * m16 + i] = s * up;
+        if (t % 8 == 0) sums[l / 32 * rows + i] = s;
     }
-    if (t == 0) sums[m16 * (k / 16) + i] = AS_FLOAT((idx)(127 + e) << 23);
+    // A row with an infinity or a NaN gives NaN.
+    if (t == 0) sums[rows * (k / 16) + i] = finite ? top / RANGE : AS_FLOAT(0x7FC00000u);
 }
 
-// Elements 0 and 2 of four codes less ZERO, and then 1 and 3, as halves: 0x64 above a byte is 1024 more than it.
-#define OPEN(T, c, to0, to1) { idx c_ = c; \
-    to0 = add2(prmt(c_, 0x64646464u, 0x4240u), 0xE400E400u + ZERO(T) * 0x10001u); \
-    to1 = add2(prmt(c_, 0x64646464u, 0x4341u), 0xE400E400u + ZERO(T) * 0x10001u); }
-template <int E> struct Side { uint4 hi[E], lo[E]; float2 s[E][2]; };
+template <int E> struct Side { uint4 hi[E]; uint2 lo[E]; float2 s[E][2]; };
 
 // E eights of rows of A, J sixteens of rows of W a warp; U runs per unit; S shares of the warps of the group.
 template <int T, int E, int J, int U, int S, int G>
@@ -289,13 +316,14 @@ INLINE void split(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
     const int D = SIXTEEN(T) ? 2 : 1, R = RUNS(T), WD = WORDS(T);
     idx m = p.v[0], k = p.v[1], t = LOCAL_ID;
     idx lane = t % 32, c = lane % 4, at = lane / 4, share = t / 32 % S, team = t / 32 / S, runs = k / 32;
-    idx m16 = (m + 15) / 16 * 16, words = m16 * k / 2;
+    idx m16 = PADDED(m);
     GLOBAL const uint4* h1 = (GLOBAL const uint4*)h + lane;
-    GLOBAL const float* sums = (GLOBAL const float*)(h + 2 * words);
+    GLOBAL const float* sums = (GLOBAL const float*)(h + m16 * k / 4 * 3);
     GLOBAL const float* scales = sums + 2 * m16 * runs;
     idx i0 = g % p.v[3] * (E * 8), j0 = (g / p.v[3] * (G / 32 / S) + team) * (J * 16);
+    GLOBAL const uint2* h0 = (GLOBAL const uint2*)(h + m16 * k / 2) + lane;
     h1 += i0 / 8 * runs * 32;
-    idx second = words / 4;
+    h0 += i0 / 8 * runs * 32;
     sums += i0 + c * 2;
     float acc[J][E][4];
     UNROLL for (int j = 0; j < J; j++) UNROLL for (int e = 0; e < E; e++) UNROLL for (int f = 0; f < 4; f++) acc[j][e][f] = 0.0f;
@@ -311,9 +339,8 @@ INLINE void split(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
 #define FETCH_X(to, run) { \
         idx run_ = run; \
         UNROLL for (int e = 0; e < E; e++) { \
-            GLOBAL const uint4* from_ = h1 + (e * runs + run_) * 32; \
-            to.hi[e] = from_[0]; \
-            to.lo[e] = from_[second]; \
+            to.hi[e] = h1[(e * runs + run_) * 32]; \
+            to.lo[e] = h0[(e * runs + run_) * 32]; \
             if (SHIFTS(T)) to.s[e][0] = *(GLOBAL const float2*)(sums + run_ * m16 + e * 8); \
             if (SHIFTS(T) && D == 2) to.s[e][1] = *(GLOBAL const float2*)(sums + (runs + run_) * m16 + e * 8); \
         } }
@@ -334,21 +361,30 @@ INLINE void split(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
             if (u + 1 < U) FETCH_X(x2, unit * U + u + 1)
             else if (more) FETCH_X(x2, later * U)
             UNROLL for (int j = 0; j < J; j++) {
-                idx a0[4], a1[4];
-                UNROLL for (int e = 0; e < 2; e++) {
-                    OPEN(T, now[2 * j].open(s0, u, e), a0[2 * e], a0[2 * e + 1])
-                    OPEN(T, now[2 * j + 1].open(s0, u, e), a1[2 * e], a1[2 * e + 1])
+                idx w_[4];
+                UNROLL for (int f = 0; f < 4; f++) w_[f] = SIGNED(T, now[2 * j + f % 2].open(s0, u, f / 2));
+                int hi[E][2][4], lo[E][2][4];
+                UNROLL for (int e = 0; e < E; e++) UNROLL for (int q = 0; q < D; q++) UNROLL for (int f = 0; f < 4; f++) hi[e][q][f] = lo[e][q][f] = 0;
+                // Codes that share a scale go to the same sums. Those of a1 and a0 together stay below 2^27.
+                if (D == 1) {
+                    UNROLL for (int e = 0; e < E; e++) MMA32(hi[e][0], w_, x.hi[e].x, x.hi[e].y);
+                    UNROLL for (int e = 0; e < E; e++) MMA32(lo[e][0], w_, x.hi[e].z, x.hi[e].w);
+                    UNROLL for (int e = 0; e < E; e++) UNROLL for (int f = 0; f < 4; f++) lo[e][0][f] <<= 8;
+                    UNROLL for (int e = 0; e < E; e++) MMA32(lo[e][0], w_, x.lo[e].x, x.lo[e].y);
+                } else {
+                    UNROLL for (int e = 0; e < E; e++) MMA16(hi[e][0], w_, x.hi[e].x);
+                    UNROLL for (int e = 0; e < E; e++) MMA16(hi[e][1], w_ + 2, x.hi[e].y);
+                    UNROLL for (int e = 0; e < E; e++) MMA16(lo[e][0], w_, x.hi[e].z);
+                    UNROLL for (int e = 0; e < E; e++) MMA16(lo[e][1], w_ + 2, x.hi[e].w);
+                    UNROLL for (int e = 0; e < E; e++) UNROLL for (int q = 0; q < 2; q++) UNROLL for (int f = 0; f < 4; f++) lo[e][q][f] <<= 8;
+                    UNROLL for (int e = 0; e < E; e++) MMA16(lo[e][0], w_, x.lo[e].x);
+                    UNROLL for (int e = 0; e < E; e++) MMA16(lo[e][1], w_ + 2, x.lo[e].y);
                 }
-                float s[E][2][4];
-                UNROLL for (int e = 0; e < E; e++) UNROLL for (int q = 0; q < D; q++) UNROLL for (int f = 0; f < 4; f++) s[e][q][f] = 0.0f;
-                // The small halves first. Codes that share a scale go to the same sums.
-                UNROLL for (int e = 0; e < E; e++) MMA(s[e][0], a0[0], a1[0], a0[1], a1[1], x.lo[e].x, x.lo[e].y);
-                UNROLL for (int e = 0; e < E; e++) MMA(s[e][D - 1], a0[2], a1[2], a0[3], a1[3], x.lo[e].z, x.lo[e].w);
-                UNROLL for (int e = 0; e < E; e++) MMA(s[e][0], a0[0], a1[0], a0[1], a1[1], x.hi[e].x, x.hi[e].y);
-                UNROLL for (int e = 0; e < E; e++) MMA(s[e][D - 1], a0[2], a1[2], a0[3], a1[3], x.hi[e].z, x.hi[e].w);
                 UNROLL for (int e = 0; e < E; e++) {
-                    UNROLL for (int q = 0; q < D; q++) UNROLL for (int f = 0; f < 4; f++)
-                        acc[j][e][f] = FMA(s[e][q][f], d[2 * j + f / 2][u][q], acc[j][e][f]);
+                    UNROLL for (int q = 0; q < D; q++) UNROLL for (int f = 0; f < 4; f++) {
+                        float v = FMA((float)hi[e][q][f], 65536.0f, (float)lo[e][q][f]);
+                        acc[j][e][f] = FMA(v, d[2 * j + f / 2][u][q], acc[j][e][f]);
+                    }
                     if (SHIFTS(T)) UNROLL for (int f = 0; f < 4; f++) {
                         float all = f % 2 ? x.s[e][0].y : x.s[e][0].x, first = f % 2 ? x.s[e][1].y : x.s[e][1].x;
                         if (D == 2) acc[j][e][f] = FMA(all - first, low[2 * j + f / 2][u][1], acc[j][e][f]);
