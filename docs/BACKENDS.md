@@ -390,6 +390,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `swiglu` | sigmoide y dos productos | ✅ | ✅ | ✅ |
 | `gated_delta` | por cada paso, siete operaciones: olvidar, leer con la clave, corregir y leer con la consulta | ✅ | ✅ | ✅ |
 | `curve` | hasta 25 pasadas: activaciones, trigonométricas inversas, hiperbólicas, redondeos, `log1p`, `expm1`, y cada una con su pendiente por el gradiente | ✅ | ✅ | ✅ |
+| `halves` (`f16` y `bf16` elemento a elemento) | convertir a `f32`, calcular y convertir | ✅ | ✅ | ✅ |
 | `pair` | `hypot`, `remainder`, `div_trunc`, `logaddexp`, `prelu` y `glu` | ✅ | ✅ | ✅ |
 | `compare` | comparar, pasar a entero y empaquetar en `Bool` | ✅ | ✅ | ✅ |
 | `choose` (`where_`, `masked_fill`) | dos máscaras, su contraria y la unión de bits | ✅ | ✅ | ✅ |
@@ -407,6 +408,10 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Con una sola fila en GPU integradas** se usa el recorrido contrario, un tramo por hilo: en la Radeon 880M genera de un 11 a un 14 % más rápido.
   - **Cuándo se abren los pesos a `f32`:** desde 129 filas de activaciones en CUDA (49 en `f16` y `bf16`) y desde 33 en OpenCL y en GPU integradas. Son límites de compromiso: en CUDA, `Q8_0` aún gana con 192 filas y `Q4_K` ya pierde hacia 128.
 - **`curve` y `pair`:** las fórmulas están una sola vez, en `src/backend/curve.rs`, para CUDA, HIP, OpenCL, WGSL y los kernels fusionados. La CPU tiene las suyas en `cpu_curve.rs`, sin saltos, para que se calculen 16 números a la vez. Una función nueva es una línea en la tabla, una rama en la CPU y un caso en `tests/curves.rs`. Hay que regenerar `curves.ptx`.
+  - **Logaritmos en HIP:** los de ROCm calculan con el doble de cifras, y en la Radeon 880M tardaban más que su memoria. `log1p`, `asinh`, `acosh` y `atanh` usan allí las fórmulas de la CPU.
+- **`halves`:** operaciones elemento a elemento sobre `f16` y `bf16` sin convertir antes el tensor: se abre cada valor, se calcula en `f32` y se redondea una vez. Da los mismos bits que convertir, calcular y convertir, que eran tres o cuatro pasadas. Cubre las funciones de un tensor y, entre dos de la misma forma, suma, resta, producto, cociente, máximo y mínimo. Con otras formas, con gradiente o en WebGL se sigue convirtiendo. Cada hilo hace dos elementos: con uno, la RTX 5060 Ti tardaba 0,27 ms en vez de 0,20 en `gelu`. Los kernels están en `src/backend/halves.rs`, y hay que regenerar `halves.ptx`.
+- **División de enteros** (`Binary::Quotient` y `Binary::Modulo`, solo `i32`): una pasada. En la CPU va por `f64`, que ahí es exacto, porque ningún procesador divide enteros en vectores. Dividir por 0 da 0 en todos los dispositivos.
+- **Esperar a la GPU en Vulkan:** se mira sin parar durante 5 ms y solo después se duerme. Despertar cuesta unos 0,1 ms, y una operación sobre 16,8 millones de valores dura 0,4 en la RTX 5060 Ti.
 - **Seno en Vulkan:** es el del driver. WGSL solo lo garantiza entre -π y π: la Radeon 880M da 0 para `sin(1e10)`.
 - **`write`** es la única operación que cambia un buffer. Solo lo hace si nadie más lo tiene: si no, devuelve `false` y `KvCache` crea otro. Así los tensores siguen siendo inmutables para quien los usa.
 - **`attention_rows` y `write_rows`** son para generar varias secuencias a la vez (`nn::KvPool`). Las cachés de todas comparten dos tensores por capa y cada una ocupa un tramo de filas, que crece a la mitad más cuando se llena. Un paso son los mismos lanzamientos con 16 secuencias que con una. La ventana deslizante va dentro; el tope de puntuaciones y WebGL usan la composición.
@@ -670,7 +675,7 @@ w.save("modelo.gguf")?;
 | `assets/cuda/half.ptx` | `cargo test --lib build_half_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/vector.ptx` | `cargo test --lib build_vector_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/blocks.ptx` | `cargo test --lib build_blocks_ptx -- --ignored`, con NVRTC 12 |
-| `assets/cuda/curves.ptx`, `choices.ptx` | `cargo test --lib build_parted_ptx -- --ignored`, con NVRTC 12 |
+| `assets/cuda/curves.ptx`, `choices.ptx`, `halves.ptx` | `cargo test --lib build_parted_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/order.ptx` | `cargo test --lib build_order_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/peaks.ptx` | `cargo test --lib build_peaks_ptx -- --ignored`, con NVRTC 12 |
 | `assets/cuda/fft.ptx` | `cargo test --lib build_fft_ptx -- --ignored`, con NVRTC 12 |
