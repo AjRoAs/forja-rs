@@ -454,44 +454,7 @@ fn batch_cholesky(x: &Tensor) -> Option<Tensor> {
     if count == 1 {
         return blocked::cholesky(x);
     }
-    // Native launch rounds the output up to groups of at most 256 items.
-    if x.dtype() != DType::F32 || !(16..=64).contains(&n) || !(2..=65535).contains(&count) {
-        return None;
-    }
-    let params = [n as u32, count as u32];
-    let name = "cholesky_batch";
-    let y = match x.device().id().split(':').next()? {
-        "gpu" => {
-            let shader = custom::Shader {
-                name,
-                output: "f32",
-                inputs: &["f32"],
-                source: &|| include_str!("../backend/gpu/linalg.wgsl").into(),
-            };
-            Tensor::dispatch(
-                &shader,
-                &[x],
-                &params,
-                [count as u32, 1, 1],
-                x.shape(),
-                DType::F32,
-            )?
-        }
-        "cuda" | "hip" | "opencl" => {
-            let kernel = custom::Kernel {
-                name: name.into(),
-                c: Some(include_str!("../backend/native/linalg.c").into()),
-                ..Default::default()
-            };
-            Tensor::launch(&kernel, &[x], &params, x.shape(), DType::F32)?
-        }
-        _ => return None,
-    };
-    y.diagonal()
-        .to_vec()
-        .iter()
-        .all(|&v| v > 0.0 && v.is_finite())
-        .then_some(y)
+    small::cholesky(x)
 }
 
 /// `q` and `r` of every matrix, one after the other in a flat row per matrix.

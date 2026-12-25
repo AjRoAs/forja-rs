@@ -1,67 +1,489 @@
-//! Systems, determinants, inverses and LU of many small matrices on GPUs: one matrix per group, in
-//! the memory that the group shares. Kernels in `backend/gpu/gauss.wgsl` and
-//! `backend/native/gauss.c`.
+//! Cholesky, systems, determinants, inverses and LU of many small matrices on GPUs. An item of a
+//! group holds a row in its registers, and a group several matrices: only the row of the pivot goes
+//! through the memory that the group shares. Rows do not move. `pos` is where LAPACK's swaps would
+//! have the row of an item, which is all that they are needed for.
 //!
-//! Every function gives `None` where the kernel does not apply, and also if a matrix has a pivot
-//! that is 0 or not finite: the host then names it, or spreads the NaN as it does.
+//! The kernels are written once, in C with a few macros, for each number of vectors in a row.
+//!
+//! Every function gives `None` where the kernels do not apply, and also if a matrix has a pivot that
+//! is 0 or not finite: the host then names it, or spreads the NaN as it does.
 
 use super::*;
+use crate::failure::lock;
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::sync::Mutex;
 
-/// The orders that the kernel takes.
+/// The orders that the kernels take.
 const ORDERS: std::ops::RangeInclusive<usize> = 8..=64;
-/// Values of a matrix and its right side that fit in the shared memory, and the part of it that
-/// every WebGPU device has.
-const ROOM: usize = 4352;
-const LEAST_ROOM: usize = 4096;
+/// Columns of the right side in one launch.
+const MOST_RIGHT: usize = 32;
+/// Items of a group, on every device.
+const GROUP: usize = 256;
+const AXES: [&str; 4] = ["x", "y", "z", "w"];
 
-/// `[matrices, words]` with the results of gauss.c, or as much of them as `words`.
-fn gauss(x: &Tensor, b: Option<&Tensor>, mode: u32, words: usize) -> Option<Tensor> {
-    let (count, m, n) = x.matrices("gauss");
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// The determinant as a mantissa and an exponent, the least and the largest pivot.
+    Det,
+    Solve,
+    Inverse,
+    /// `l` and `u` in one matrix, and the row of the matrix that each of its rows is.
+    Lu,
+    /// `l`, from the lower triangle, with a 0 on the diagonal for a pivot that is not positive.
+    Cholesky,
+}
+
+macro_rules! put {
+    ($s:ident, $($t:tt)*) => { writeln!($s, $($t)*).unwrap() };
+}
+
+/// Items for each matrix.
+fn items(n: usize) -> usize {
+    if n <= 32 { 32 } else { 64 }
+}
+
+/// The body of a kernel for matrices of `4 * vn - 3` to `4 * vn` columns with `vr` vectors to the
+/// right of them. `each` words of `o` are for each matrix: the result and, but for Cholesky, 1 if
+/// every pivot is finite and not 0.
+fn body(mode: Mode, items: usize, vn: usize, vr: usize) -> String {
+    let (many, v) = (GROUP / items, vn + vr);
+    let mut s = String::new();
+    put!(
+        s,
+        "idx n = PARAM(0); idx rhs = PARAM(1); idx count = PARAM(2); idx each = PARAM(3);"
+    );
+    put!(s, "if (team * {many}u >= count) {{ return; }}");
+    put!(
+        s,
+        "idx which = lane / {items}u; idx q = lane % {items}u; idx me = team * {many}u + which;"
+    );
+    put!(
+        s,
+        "bool mine = me < count && q < n; idx whole = me * n * n; idx from_a = whole + q * n;"
+    );
+    for c in 0..vn {
+        put!(s, "float4 a{c} = ZERO4;");
+    }
+    put!(s, "if (mine) {{");
+    for j in 0..4 * vn {
+        let guard = if j + 3 < 4 * vn {
+            String::new()
+        } else {
+            format!("if ({j}u < n) ")
+        };
+        let at = match mode {
+            Mode::Cholesky => format!("SELECT(whole + {j}u * n + q, from_a + {j}u, {j}u <= q)"),
+            _ => format!("from_a + {j}u"),
+        };
+        put!(s, "{guard}{{ a{}.{} = a[{at}]; }}", j / 4, AXES[j % 4]);
+    }
+    put!(s, "}}");
+    for c in 0..vr {
+        put!(s, "float4 a{} = ZERO4;", vn + c);
+        for (i, axis) in AXES.iter().enumerate() {
+            let j = 4 * c + i;
+            put!(
+                s,
+                "if (mine && {j}u < rhs) {{ a{}.{axis} = b[(me * n + q) * rhs + {j}u]; }}",
+                vn + c
+            );
+        }
+    }
+    // The columns go by four, and the vectors of a row turn after each four: the current one is
+    // always `a0`, so that no index is a variable and the code is short.
+    let turn = |back: bool| -> String {
+        let from = |c: usize| {
+            if back {
+                (c + vn - 1) % vn
+            } else {
+                (c + 1) % vn
+            }
+        };
+        let old: String = (0..vn).map(|c| format!("float4 t{c} = a{c}; ")).collect();
+        old + &(0..vn)
+            .map(|c| format!("a{c} = t{}; ", from(c)))
+            .collect::<String>()
+    };
+    // The part of a pivot's row that changes other rows. What is left of it are columns that are
+    // done, and hold `l`.
+    let share = |side: usize, done: bool| -> String {
+        (0..v)
+            .map(|c| {
+                let value = if done && (1..vn).contains(&c) {
+                    format!("SELECT(a{c}, ZERO4, g + {c}u >= {vn}u)")
+                } else {
+                    format!("a{c}")
+                };
+                format!("up[(which * 2u + {side}u) * {v}u + {c}u] = {value}; ")
+            })
+            .collect()
+    };
+    let read = |side: usize, from: usize| -> String {
+        (from..v)
+            .map(|c| format!("float4 u{c} = up[(which * 2u + {side}u) * {v}u + {c}u]; "))
+            .collect()
+    };
+    let subtract = |axis: usize| -> String {
+        let now: String = AXES[axis + 1..]
+            .iter()
+            .map(|x| format!("a0.{x} -= f * u0.{x}; "))
+            .collect();
+        now + &(1..v)
+            .map(|c| format!("a{c} -= f * u{c}; "))
+            .collect::<String>()
+    };
+    if mode == Mode::Cholesky {
+        // Elimination of the whole symmetric matrix: the row of a pivot is its column too.
+        put!(s, "for (idx g = 0u; g < {vn}u; g++) {{");
+        for (i, x) in AXES.iter().enumerate() {
+            put!(
+                s,
+                "if (g * 4u + {i}u < n) {{ idx k = g * 4u + {i}u;\nif (q == k) {{ {}}}\nWAIT;\n{}",
+                share(i % 2, true),
+                read(i % 2, 0)
+            );
+            put!(
+                s,
+                "float d = u0.{x}; bool fine = d > 0.0f && AS_BITS(d) < 0x7f800000u;"
+            );
+            put!(
+                s,
+                "float over = SELECT(0.0f, 1.0f / d, fine); float root = SELECT(0.0f, SQRT(d), fine);"
+            );
+            put!(
+                s,
+                "float f = SELECT(0.0f, a0.{x} * over, q > k);\n{}",
+                subtract(i)
+            );
+            put!(
+                s,
+                "a0.{x} = SELECT(SELECT(a0.{x}, root, q == k), f * root, q > k);\n}}"
+            );
+        }
+        put!(s, "{}\n}}\nif (mine) {{", turn(false));
+        for j in 0..4 * vn {
+            put!(
+                s,
+                "if ({j}u < n) {{ o[from_a + {j}u] = SELECT(0.0f, a{}.{}, {j}u <= q); }}",
+                j / 4,
+                AXES[j % 4]
+            );
+        }
+        put!(s, "}}");
+        return s;
+    }
+    put!(s, "idx pos = q; bool good = true;");
+    if mode == Mode::Det {
+        put!(
+            s,
+            "bool odd = false; float mantissa = 1.0f; float least = 3.4e38f; float most = 0.0f; float exponent = 0.0f;"
+        );
+    }
+    let part = items / 8;
+    put!(s, "for (idx g = 0u; g < {vn}u; g++) {{");
+    for (i, x) in AXES.iter().enumerate() {
+        // The largest element of the column, and the first one where the swaps would have it.
+        put!(s, "if (g * 4u + {i}u < n) {{ idx k = g * 4u + {i}u;");
+        put!(
+            s,
+            "if (mine && pos >= k) {{ best[which * {items}u + pos] = AS_BITS(a0.{x}) & 0x7fffffffu; }}\nWAIT;"
+        );
+        put!(
+            s,
+            "if (q < 8u) {{ idx top = 0u; idx at = k; for (idx r = q * {part}u; r < q * {part}u + {part}u; r++) {{ if (r >= k && r < n) {{"
+        );
+        put!(
+            s,
+            "idx size = best[which * {items}u + r] + 1u; if (size > top) {{ top = size; at = r; }} }} }}"
+        );
+        put!(
+            s,
+            "lead[which * 16u + q] = top; lead[which * 16u + q + 8u] = at; }}\nWAIT;"
+        );
+        put!(s, "idx top = 0u; idx to = k;");
+        for e in 0..8 {
+            put!(
+                s,
+                "{{ idx size = lead[which * 16u + {e}u]; if (size > top) {{ top = size; to = lead[which * 16u + {}u]; }} }}",
+                e + 8
+            );
+        }
+        put!(
+            s,
+            "bool chosen = mine && pos == to; if (chosen) {{ {}}}\nWAIT;\n{}",
+            share(0, mode != Mode::Inverse),
+            read(0, 0)
+        );
+        put!(
+            s,
+            "float d = u0.{x}; bool fine = top > 1u && top <= 0x7f800000u; good = good && fine; float over = SELECT(0.0f, 1.0f / d, fine);"
+        );
+        put!(s, "pos = SELECT(SELECT(pos, to, pos == k), k, chosen);");
+        if mode == Mode::Inverse {
+            put!(
+                s,
+                "float f = SELECT(a0.{x} * over, 0.0f, chosen); u0.{x} = 0.0f;"
+            );
+            (0..v).for_each(|c| put!(s, "a{c} -= f * u{c};"));
+            put!(
+                s,
+                "if (chosen) {{ {}a0.{x} = over; }} else {{ a0.{x} = -f; }}",
+                (0..v)
+                    .map(|c| format!("a{c} = over * a{c}; "))
+                    .collect::<String>()
+            );
+        } else {
+            put!(
+                s,
+                "bool below = pos > k; float f = SELECT(0.0f, a0.{x} * over, below);\n{}",
+                subtract(i)
+            );
+            put!(s, "if (below) {{ a0.{x} = f; }}");
+        }
+        if mode == Mode::Det {
+            put!(
+                s,
+                "odd = odd != ((to != k) != (d < 0.0f)); float size = ABS(d); least = SELECT(least, size, size < least); most = SELECT(most, size, size > most);"
+            );
+            // Tiny numbers first grow by 2^64, since a GPU may take them for 0.
+            put!(
+                s,
+                "bool tiny = size < 1e-30f; idx bits = AS_BITS(SELECT(size, size * 1.8446744e19f, tiny));"
+            );
+            put!(
+                s,
+                "exponent += TO_FLOAT(bits >> 23u) - SELECT(127.0f, 191.0f, tiny); mantissa *= AS_FLOAT((bits & 0x7fffffu) | 0x3f800000u);"
+            );
+            put!(
+                s,
+                "if (mantissa >= 2.0f) {{ mantissa *= 0.5f; exponent += 1.0f; }}"
+            );
+        }
+        put!(s, "}}");
+    }
+    put!(s, "{}\n}}", turn(false));
+    put!(s, "idx out = me * each;");
+    let len = match mode {
+        Mode::Det => {
+            put!(
+                s,
+                "if (mine && q == 0u) {{ o[out] = SELECT(mantissa, -mantissa, odd); o[out + 1u] = exponent; o[out + 2u] = least; o[out + 3u] = most; }}"
+            );
+            "4u"
+        }
+        Mode::Solve => {
+            put!(s, "for (idx g = {vn}u; g > 0u; g--) {{\n{}", turn(true));
+            for (i, x) in AXES.iter().enumerate().rev() {
+                put!(s, "if (g * 4u - {0}u < n) {{ idx k = g * 4u - {0}u;", 4 - i);
+                let scaled: String = (vn..v).map(|c| format!("a{c} = over * a{c}; ")).collect();
+                let shared: String = (vn..v)
+                    .map(|c| format!("up[(which * 2u + {}u) * {v}u + {c}u] = a{c}; ", i % 2))
+                    .collect();
+                put!(
+                    s,
+                    "if (mine && pos == k) {{ float over = 1.0f / a0.{x}; {scaled}{shared}}}\nWAIT;"
+                );
+                put!(
+                    s,
+                    "{}float f = SELECT(0.0f, a0.{x}, pos < k);",
+                    read(i % 2, vn)
+                );
+                (vn..v).for_each(|c| put!(s, "a{c} -= f * u{c};"));
+                put!(s, "}}");
+            }
+            put!(s, "}}");
+            for j in 0..4 * vr {
+                put!(
+                    s,
+                    "if (mine && {j}u < rhs) {{ o[out + pos * rhs + {j}u] = a{}.{}; }}",
+                    vn + j / 4,
+                    AXES[j % 4]
+                );
+            }
+            "n * rhs"
+        }
+        Mode::Inverse => {
+            put!(
+                s,
+                "if (mine) {{ best[which * {items}u + pos] = q; }}\nWAIT;\nif (mine) {{"
+            );
+            for j in 0..4 * vn {
+                put!(
+                    s,
+                    "if ({j}u < n) {{ o[out + pos * n + best[which * {items}u + {j}u]] = a{}.{}; }}",
+                    j / 4,
+                    AXES[j % 4]
+                );
+            }
+            put!(s, "}}");
+            "n * n"
+        }
+        _ => {
+            put!(s, "if (mine) {{");
+            for j in 0..4 * vn {
+                put!(
+                    s,
+                    "if ({j}u < n) {{ o[out + pos * n + {j}u] = a{}.{}; }}",
+                    j / 4,
+                    AXES[j % 4]
+                );
+            }
+            put!(s, "o[out + n * n + pos] = TO_FLOAT(q); }}");
+            "n * n + n"
+        }
+    };
+    put!(
+        s,
+        "if (mine && q == 0u) {{ o[out + {len}] = SELECT(0.0f, 1.0f, good); }}"
+    );
+    s
+}
+
+/// What the C needs besides the beginning of `kernels.c`.
+const C: &str = "
+#ifdef __OPENCL_VERSION__
+#define SHARED __local
+#define WAIT barrier(CLK_LOCAL_MEM_FENCE)
+#define ZERO4 ((float4)(0.0f))
+#define TO_FLOAT(x) convert_float(x)
+#else
+#define SHARED __shared__
+#define WAIT __syncthreads()
+#define ZERO4 make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+#define TO_FLOAT(x) ((float)(x))
+#ifndef __HIP__
+FN float4 operator*(float a, float4 b) { return make_float4(a * b.x, a * b.y, a * b.z, a * b.w); }
+FN void operator-=(float4& a, float4 b) { a.x -= b.x; a.y -= b.y; a.z -= b.z; a.w -= b.w; }
+#endif
+#endif
+#define SELECT(no, yes, which) ((which) ? (yes) : (no))
+#define SQRT(x) F(sqrt)(x)
+#define ABS(x) F(fabs)(x)
+";
+
+/// The memory that a group shares: name, whether it has vectors, and length.
+fn shared(v: usize) -> [(&'static str, bool, usize); 3] {
+    let many = GROUP / 32;
+    [
+        ("up", true, 2 * many * v),
+        ("best", false, GROUP),
+        ("lead", false, 16 * many),
+    ]
+}
+
+fn c(name: &str, v: usize, right: bool, body: &str) -> String {
+    let right = if right { "GLOBAL const float* b, " } else { "" };
+    let memory: String = shared(v)
+        .map(|(name, vectors, len)| {
+            format!(
+                "SHARED {} {name}[{len}];\n",
+                if vectors { "float4" } else { "idx" }
+            )
+        })
+        .concat();
+    format!(
+        "{C}KERNEL {name}(GLOBAL float* o, GLOBAL const float* a, {right}Params p) {{
+const idx lane = LOCAL_ID, team = GROUP_ID;
+{memory}{body}}}
+"
+    )
+}
+
+fn wgsl(v: usize, body: &str) -> String {
+    let memory: String = shared(v)
+        .map(|(name, vectors, len)| {
+            format!(
+                "var<workgroup> {name}: array<{}, {len}>;\n",
+                if vectors { "vec4<f32>" } else { "u32" }
+            )
+        })
+        .concat();
+    let mut body = body.to_string();
+    for k in 0..4 {
+        body = body.replace(&format!("PARAM({k})"), &format!("p[{k}]"));
+    }
+    for (c, wgsl) in [
+        ("float4 ", "var "),
+        ("float ", "var "),
+        ("bool ", "var "),
+        ("idx ", "var "),
+        ("WAIT;", "workgroupBarrier();"),
+        ("ZERO4", "vec4<f32>()"),
+        ("SELECT(", "select("),
+        ("AS_BITS(", "bitcast<u32>("),
+        ("AS_FLOAT(", "bitcast<f32>("),
+        ("TO_FLOAT(", "f32("),
+        ("SQRT(", "sqrt("),
+        ("ABS(", "abs("),
+    ] {
+        body = body.replace(c, wgsl);
+    }
+    format!(
+        "{memory}@compute @workgroup_size({GROUP})
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {{
+let team = id.x;
+{body}}}
+"
+    )
+}
+
+/// `[matrices, each]` with the results of a kernel, which has `words` for each matrix and a 1 if its
+/// pivots are good.
+fn run(x: &Tensor, b: Option<&Tensor>, mode: Mode, words: usize) -> Option<Tensor> {
+    let (count, m, n) = x.matrices("small");
     let rhs = b.map_or(0, |b| b.len() / (count * n).max(1));
-    let room = n * (n + rhs);
-    // The smallest output with a group of 256 for every matrix.
-    let each = (words + 1).max(256);
+    // C kernels get a group for every 256 words, and there have to be enough of them.
+    let each = if mode == Mode::Cholesky {
+        words
+    } else {
+        (words + 1).max(items(n))
+    };
+    let mut typed = [Some(x), b].into_iter().flatten().map(|t| t.dtype());
     let fits = m == n && ORDERS.contains(&n) && (2..=65535).contains(&count);
-    let typed = [Some(x), b]
-        .into_iter()
-        .flatten()
-        .all(|t| t.dtype() == DType::F32);
-    if !fits || !typed || room > ROOM || count * each > 1 << 28 {
+    if !fits || !typed.all(|t| t == DType::F32) || count * each > 1 << 28 {
         return None;
     }
-    let params = [n, rhs, count, mode as usize, each].map(|v| v as u32);
+    let (vn, vr) = (n.div_ceil(4), rhs.div_ceil(4));
+    let params = [n, rhs, count, each].map(|v| v as u32);
     let (x, shape) = (x.detach(), [count, each]);
-    let inputs = [&x, b.unwrap_or(&x)];
-    let y = match x.device().id().split(':').next()? {
+    // Only inputs that a kernel reads: wgpu leaves the others out of the layout.
+    let inputs: Vec<&Tensor> = [Some(&x), b].into_iter().flatten().collect();
+    let name = format!("small_{}_{}_{vn}_{vr}", mode as usize, items(n));
+    let body = || body(mode, items(n), vn, vr);
+    match x.device().id().split(':').next()? {
         "gpu" => {
-            let (name, size) = if room > LEAST_ROOM {
-                ("gauss_large", ROOM)
-            } else {
-                ("gauss", LEAST_ROOM)
-            };
-            let source =
-                || include_str!("../backend/gpu/gauss.wgsl").replace("SIZE", &size.to_string());
+            let source = || wgsl(vn + vr, &body());
             let shader = custom::Shader {
-                name,
+                name: &name,
                 output: "f32",
-                inputs: &["f32", "f32"],
+                inputs: &["f32", "f32"][..inputs.len()],
                 source: &source,
             };
-            let groups = [count as u32, 1, 1];
-            Tensor::dispatch(&shader, &inputs, &params, groups, &shape, DType::F32)?
+            let groups = [count.div_ceil(GROUP / items(n)) as u32, 1, 1];
+            Tensor::dispatch(&shader, &inputs, &params, groups, &shape, DType::F32)
         }
         "cuda" | "hip" | "opencl" => {
-            let kernel = custom::Kernel {
-                name: "gauss".into(),
-                c: Some(include_str!("../backend/native/gauss.c").into()),
-                ..Default::default()
-            };
-            Tensor::launch(&kernel, &inputs, &params, &shape, DType::F32)?
+            // Writing the source takes longer than running it.
+            static WRITTEN: Mutex<BTreeMap<String, Arc<custom::Kernel>>> =
+                Mutex::new(BTreeMap::new());
+            let written = lock(&WRITTEN).get(&name).cloned();
+            let kernel = written.unwrap_or_else(|| {
+                let c = Some(c(&name, vn + vr, vr > 0, &body()));
+                let kernel = Arc::new(custom::Kernel {
+                    name: name.clone(),
+                    c,
+                    ..Default::default()
+                });
+                lock(&WRITTEN).insert(name, kernel.clone());
+                kernel
+            });
+            Tensor::launch(&kernel, &inputs, &params, &shape, DType::F32)
         }
-        _ => return None,
-    };
-    Some(y)
+        _ => None,
+    }
 }
+
 /// The first `words` of every row of a result, if all the pivots were good.
 fn checked(y: Tensor, words: usize) -> Option<Tensor> {
     let good = y.narrow(1, words, 1).to_vec();
@@ -70,12 +492,24 @@ fn checked(y: Tensor, words: usize) -> Option<Tensor> {
         .then(|| y.narrow(1, 0, words))
 }
 
+/// `l` of symmetric positive definite matrices, of which only the lower triangle is read.
+pub(super) fn cholesky(x: &Tensor) -> Option<Tensor> {
+    let (_, m, n) = x.matrices("cholesky");
+    let l = run(x, None, Mode::Cholesky, m * n)?.reshape(x.shape());
+    let good = |d: &f32| *d > 0.0 && d.is_finite();
+    l.diagonal().to_vec().iter().all(good).then_some(l)
+}
+
 /// The determinants, and whether every matrix has an inverse to speak of.
 pub(super) fn det(x: &Tensor) -> Option<(Vec<f32>, bool)> {
-    let y = gauss(x, None, 0, 4)?.narrow(1, 0, 5).to_vec();
+    let y = run(x, None, Mode::Det, 4)?;
+    let (each, y) = (y.shape()[1], y.to_vec());
     let n = x.shape()[x.rank() - 1];
-    let (mut out, mut regular) = (Vec::with_capacity(y.len() / 5), true);
-    for &[mantissa, exponent, least, most, good] in y.as_chunks::<5>().0 {
+    let (mut out, mut regular) = (Vec::with_capacity(y.len() / each), true);
+    for v in y.chunks_exact(each) {
+        let [mantissa, exponent, least, most, good] = v[..5] else {
+            unreachable!()
+        };
         if good != 1.0 {
             return None;
         }
@@ -84,20 +518,43 @@ pub(super) fn det(x: &Tensor) -> Option<(Vec<f32>, bool)> {
     }
     Some((out, regular))
 }
+
 /// `x` with `a x = b`.
 pub(super) fn solve(a: &Tensor, b: &Tensor) -> Option<Tensor> {
-    let words = b.len() / a.matrices("solve").0.max(1);
-    let y = gauss(a, Some(&b.detach()), 1, words)?;
-    Some(checked(y, words)?.reshape(b.shape()))
+    let (count, _, n) = a.matrices("solve");
+    let rhs = b.shape()[b.rank() - 1];
+    let one = |b: &Tensor, cols: usize| {
+        let y = run(a, Some(b), Mode::Solve, n * cols)?;
+        Some(checked(y, n * cols)?.reshape(&[count, n, cols]))
+    };
+    let b = b.detach();
+    if rhs == 0 {
+        return None;
+    }
+    if rhs <= MOST_RIGHT {
+        return Some(one(&b, rhs)?.reshape(b.shape()));
+    }
+    let b3 = b.reshape(&[count, n, rhs]);
+    let parts: Option<Vec<Tensor>> = (0..rhs)
+        .step_by(MOST_RIGHT)
+        .map(|at| {
+            let cols = MOST_RIGHT.min(rhs - at);
+            one(&b3.narrow(2, at, cols), cols)
+        })
+        .collect();
+    let parts = parts?;
+    Some(Tensor::cat(&parts.iter().collect::<Vec<_>>(), 2).reshape(b.shape()))
 }
+
 pub(super) fn inverse(x: &Tensor) -> Option<Tensor> {
     let (_, m, n) = x.matrices("inverse");
-    Some(checked(gauss(x, None, 2, m * n)?, m * n)?.reshape(x.shape()))
+    Some(checked(run(x, None, Mode::Inverse, m * n)?, m * n)?.reshape(x.shape()))
 }
+
 /// `l` and `u` in one matrix, and the rows of `p a`.
 pub(super) fn lu(x: &Tensor) -> Option<(Tensor, Vec<usize>)> {
     let (_, m, n) = x.matrices("lu");
-    let y = gauss(x, None, 3, n * n + n)?;
+    let y = run(x, None, Mode::Lu, n * n + n)?;
     let last = y.narrow(1, m * n, n + 1).to_vec();
     let mut rows = Vec::with_capacity(last.len());
     for v in last.chunks_exact(n + 1) {

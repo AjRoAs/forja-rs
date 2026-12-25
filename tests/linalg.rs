@@ -492,6 +492,52 @@ fn small_batches_with_awkward_pivots() {
     }
 }
 
+/// More small matrices than a GPU puts in one group, with the last group part full, more columns on
+/// the right than one launch takes, and only the lower triangle of those for a Cholesky.
+#[test]
+fn small_batches_in_several_groups() {
+    let cpu = Device::cpu();
+    let count = 19;
+    for n in [8, 13, 32, 34, 64] {
+        let a = random(&[count, n, n], 500 + n as u64, DType::F32) * (0.5 / (n as f32).sqrt());
+        let a = &a + &Tensor::eye(n, &cpu);
+        let spd = &a.matmul(&t(&a)) + &(&Tensor::eye(n, &cpu) * 0.1);
+        let mut lower = spd.to_vec();
+        for (at, v) in lower.iter_mut().enumerate() {
+            if at % n > at / n % n {
+                *v = f32::NAN;
+            }
+        }
+        let want = spd.cholesky(false).unwrap();
+        for dev in devices() {
+            let what = |part: &str| format!("{part} {n} on {}", dev.id());
+            let half = Tensor::from_vec(lower.clone(), &[count, n, n], &dev);
+            let l = half.cholesky(false).unwrap().to_device(&cpu);
+            small(&what("cholesky"), &(&l - &want), 2e-5);
+            assert_eq!(largest(&l.triu(1)), 0.0, "{}", what("above the diagonal"));
+            // Matrix 17 is in the last group. Its last pivot is -1.
+            let mut bad = lower.clone();
+            bad[18 * n * n - 1] = -1.0;
+            let bad = Tensor::from_vec(bad, &[count, n, n], &dev);
+            let e = bad.cholesky(false).unwrap_err().to_string();
+            assert!(e.contains("matrix 17 "), "{e}");
+            let x = a.to_device(&dev);
+            for cols in [1, 32, 33, 70] {
+                let b = random(&[count, n, cols], 9, DType::F32).to_device(&dev);
+                let left = &x.matmul(&x.solve(&b).unwrap()) - &b;
+                small(&what("solve"), &left, 4e-5);
+            }
+            let left = &x.matmul(&x.inverse().unwrap()) - &eye_like(&x, n);
+            small(&what("inverse"), &left, 2e-5);
+            let (p, l, u) = x.lu();
+            small(&what("plu"), &(&p.matmul(&l.matmul(&u)) - &x), 2e-6);
+            for (g, w) in x.det().to_vec().iter().zip(a.det().to_vec()) {
+                assert!((g / w - 1.0).abs() < 2e-5, "{}: {g} not {w}", what("det"));
+            }
+        }
+    }
+}
+
 /// Batches of small matrices, which CUDA leaves to cuSOLVER: every shape around its limits, and
 /// batches with a matrix that it must not get, because its vectors would not be orthogonal.
 #[test]
