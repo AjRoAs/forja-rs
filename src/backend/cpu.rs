@@ -16,7 +16,7 @@ mod arg;
 #[path = "cpu_choice.rs"]
 mod choice;
 #[path = "cpu_curve.rs"]
-mod curve;
+pub(crate) mod curve;
 #[path = "cpu_fused.rs"]
 mod fused;
 #[path = "cpu_groups.rs"]

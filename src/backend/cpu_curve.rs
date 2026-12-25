@@ -834,7 +834,26 @@ pub(super) fn curve(c: Bent, a: Source) -> Buf {
 /// The curve `c`, a slope, by `g`.
 pub(super) fn slope(c: Bent, a: &[f32], g: &[f32]) -> Buf {
     typed(a.len(), |out| {
-        for_blocks(out, 1, |s, o| slope_best(c, &a[s..s + o.len()], &g[s..s + o.len()], o))
+        for_blocks(out, 1, |s, o| {
+            slope_best(c, &a[s..s + o.len()], &g[s..s + o.len()], o)
+        })
+    })
+}
+
+#[inline(always)]
+fn scaled<const FMA: bool>(a: &[f32], b: &[f32], s: f32, out: &mut [f32]) {
+    out.iter_mut()
+        .zip(a.iter().zip(b))
+        .for_each(|(o, (&a, &b))| *o = a + b * s);
+}
+widest_fma!(scaled_best, scaled, (a: &[f32], b: &[f32], s: f32, out: &mut [f32]));
+
+/// `a + b * s`, rounded after the product too, as the two operations are.
+pub(crate) fn add_scaled(a: &[f32], b: &[f32], s: f32) -> Buf {
+    typed(a.len(), |out| {
+        for_blocks(out, 1, |at, o| {
+            scaled_best(&a[at..at + o.len()], &b[at..at + o.len()], s, o)
+        })
     })
 }
 

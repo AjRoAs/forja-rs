@@ -90,6 +90,25 @@ impl Tensor {
         Some(Tensor::leaf(self.device(), buf, shape, false))
     }
 
+    /// `self + rhs * s`, as a residual connection has it. The CPU does it in one pass; GPUs join the
+    /// two operations by themselves.
+    pub fn add_scaled(&self, rhs: &Tensor, s: f32) -> Tensor {
+        self.same_device(rhs);
+        let plain =
+            self.dtype() == DType::F32 && rhs.dtype() == DType::F32 && self.shape() == rhs.shape();
+        let host = |t: &Tensor| self.device().0.host(&t.0.buf).is_some();
+        if !plain || self.is_empty() || !host(self) || !host(rhs) {
+            return self + &(rhs * s);
+        }
+        let n = self.len();
+        let [a, b] = [self, rhs].map(|t| &crate::backend::cpu::data(&t.0.buf)[..n]);
+        let buf = crate::backend::cpu::curve::add_scaled(a, b, s);
+        profile::work(2 * n, 12 * n);
+        Tensor::op(buf, self.0.shape.clone(), &[self, rhs], move |_, _, g| {
+            vec![Some(g.clone()), Some(g * s)]
+        })
+    }
+
     /// Gated linear unit: the first half of `axis` times the sigmoid of the second.
     pub fn glu(&self, axis: isize) -> Tensor {
         let d = self.axis(axis);

@@ -694,6 +694,50 @@ fn comparisons_and_choices_broadcast() {
     }
 }
 
+/// The same bits as the two operations, whose gradients it has.
+#[test]
+fn adding_a_multiple_is_a_product_and_a_sum() {
+    let _one = one_at_a_time();
+    for d in devices() {
+        for (sa, sb) in [
+            (vec![0], vec![0]),
+            (vec![7], vec![7]),
+            (vec![100, 513], vec![100, 513]),
+            (vec![2100, 3001], vec![2100, 3001]),
+            (vec![5, 33], vec![33]),
+        ] {
+            let make = |shape: &[usize], skip: usize| {
+                let n: usize = shape.iter().product();
+                Tensor::from_vec(arguments(n + skip, 3.0).split_off(skip), shape, &d)
+                    .requires_grad()
+            };
+            let (a, b) = (make(&sa, 0), make(&sb, 5));
+            for s in [0.5, 1.0, -0.3] {
+                let (got, want) = (a.add_scaled(&b, s), &a + &(&b * s));
+                assert_eq!(got.shape(), want.shape());
+                let near = |x: f32, y: f32| x == y || x.is_nan() && y.is_nan();
+                assert!(
+                    got.to_vec()
+                        .iter()
+                        .zip(want.to_vec())
+                        .all(|(&x, y)| near(x, y)),
+                    "{sa:?} on {d:?}"
+                );
+                if !got.is_empty() {
+                    let (g, w) = (got.sum().backward(), want.sum().backward());
+                    for t in [&a, &b] {
+                        assert_eq!(
+                            g.get(t).unwrap().to_vec(),
+                            w.get(t).unwrap().to_vec(),
+                            "{sa:?} on {d:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Bounds that are tensors or no numbers take another path, and integers another one.
 #[test]
 fn clamping_takes_any_kind_of_bound() {
