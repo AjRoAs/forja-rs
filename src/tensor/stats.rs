@@ -222,13 +222,10 @@ impl Tensor {
         );
         self.as_float(|x| {
             let centered = x - &x.mean_axis(axis);
-            let c = if d + 1 == r {
-                centered
-            } else {
-                centered.transpose(-1, -2)
-            };
             let n = x.shape()[d] as f64 - correction as f64;
-            c.matmul(&c.transpose(-1, -2)).mul_f64(1.0 / n)
+            // Read transposed where it is: a copy takes as long as a third of the product.
+            let rows = d + 1 == r;
+            centered.matmul_transposed(&centered, !rows, rows).mul_f64(1.0 / n)
         })
     }
 }
