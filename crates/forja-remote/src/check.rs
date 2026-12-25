@@ -505,7 +505,7 @@ impl Call {
                 let w = mul([r.dirs, gates, r.hidden, r.hidden]);
                 if matches!(self, Call::Recurrent { .. }) {
                     let z = mul([state?, r.time, gates]);
-                    have(&[z, w, mul([r.dirs, gates, r.hidden]), state, state])?;
+                    have(&[z, w, mul([r.dirs, 2, gates, r.hidden]), state, state])?;
                     r.words()
                 } else {
                     r.keep.then_some(())?;
@@ -1289,7 +1289,7 @@ mod tests {
             ),
             (Call::Lstm { s }, vec![W(240), W(72), W(12), W(12)], 84),
             // 4 sequences of 5 steps and 3 units, with 5 values more of each for the gradient.
-            (Call::Recurrent { r }, vec![W(240), W(72), W(24), W(12), W(12)], 408),
+            (Call::Recurrent { r }, vec![W(240), W(72), W(48), W(12), W(12)], 408),
             (Call::RecurrentGrad { r }, vec![W(408), W(72), W(84)], 276),
             (Call::Attention { a }, vec![W(192), W(192), W(192)], 192),
             (

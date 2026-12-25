@@ -237,6 +237,10 @@ impl Native {
         if count * time * hidden == 0 {
             return None;
         }
+        let r = Recurrence { cell: Cell::Lstm, batch, time, hidden, reverse, dirs, keep: false };
+        if self.fits_whole(r) {
+            return Some(self.whole_sequence(z, w, None, state, r));
+        }
         let weights = 4 * hidden * hidden.next_multiple_of(4);
         let w = self.run(LSTM_WEIGHTS, &[raw(w)], params([dirs * weights, hidden, weights]), dirs * weights);
         let size = count * hidden;

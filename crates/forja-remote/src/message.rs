@@ -10,8 +10,9 @@ use crate::wire::{Input, Wire, Words, malformed, messages};
 use forja::backend::{Step, View};
 use forja::{DType, DeviceMemory, Error, Result};
 
-/// Changes with anything in the messages; `the_format_has_not_changed` tells when.
-pub const VERSION: u32 = 2;
+/// Changes with anything in the messages; `the_format_has_not_changed` tells when. Also with what an
+/// operation means: since 3, `Recurrent` takes the bias of the input.
+pub const VERSION: u32 = 3;
 /// What a client sends before its first frame, which no HTTP request begins with.
 #[cfg(not(target_arch = "wasm32"))]
 pub const MAGIC: [u8; 8] = *b"\x00forja\r\n";
@@ -276,7 +277,7 @@ mod tests {
         }
         assert_eq!(
             (VERSION, format!("{hash:016x}").as_str()),
-            (2, "b59a9a7bb1e36bb4")
+            (3, "b59a9a7bb1e36bb4")
         );
     }
 

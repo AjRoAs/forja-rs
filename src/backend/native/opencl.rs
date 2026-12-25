@@ -181,6 +181,7 @@ struct OpenCl {
     unified: bool,
     /// Whether it has tensor cores with the instructions of [`units`].
     tensor: bool,
+    roomy: bool,
     context: Handle,
     device: Handle,
     side: usize,
@@ -249,6 +250,7 @@ pub fn opencl(index: usize) -> Result<Native> {
             group: side * side,
             unified: unified != 0,
             tensor: major >= 8 && max_group >= 256,
+            roomy: major > 0 && max_group >= 384,
             context,
             device,
             side,
@@ -354,6 +356,9 @@ impl Driver for OpenCl {
     fn factors(&self) -> bool {
         !self.unified && self.group == 256 && self.name.contains("NVIDIA")
     }
+    fn roomy(&self) -> bool {
+        self.roomy && self.group == 256
+    }
     fn instruction(&self) -> Option<Instruction> {
         self.tensor.then_some(Instruction::Tensor)
     }
@@ -450,12 +455,12 @@ impl Driver for OpenCl {
         self.keep(event);
         Ok(())
     }
-    fn launch(&self, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()> {
+    fn launch_of(&self, items: usize, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()> {
         let mut state = lock(&self.state);
         let k = state.kernels[kernel];
         let null: Handle = std::ptr::null_mut();
         let mut event = null;
-        let global = groups * self.group;
+        let global = groups * items;
         // SAFETY: argument sizes match the kernel; the runtime copies the values.
         unsafe {
             for (i, m) in mems.iter().enumerate() {
@@ -481,7 +486,7 @@ impl Driver for OpenCl {
                 1,
                 null.cast(),
                 &global,
-                &self.group,
+                &items,
                 0,
                 null,
                 event_slot(&mut event),

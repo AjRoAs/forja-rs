@@ -12,8 +12,8 @@ const SMALL_ALONE: usize = 256;
 impl Tensor {
     /// Every direction of a recurrent layer: the outputs `[dirs * batch, time, hidden]` and the last `h`
     /// and `c` `[dirs * batch, hidden]` from `z` `[dirs * batch, time, gates * hidden]`, the products
-    /// with the input and their bias, the weights `w` `[dirs, gates * hidden, hidden]` and `bias`
-    /// `[dirs, gates * hidden]` of the states, and the first states. `c` only counts for an LSTM. `None`
+    /// with the input, the weights `w` `[dirs, gates * hidden, hidden]` of the states, `bias`
+    /// `[dirs, 2, gates * hidden]`, for the states and for the input, and the first states. `c` only counts for an LSTM. `None`
     /// where the backend has no such operation.
     pub(crate) fn recurrent(
         cell: Cell,
@@ -34,7 +34,8 @@ impl Tensor {
         let small = hidden <= SMALL || (rows == dirs && hidden <= SMALL_ALONE);
         if cell == Cell::Lstm && !keep && small && z.device().0.host(&z.0.buf).is_none() {
             let z = z.reshape(&[dirs, rows / dirs, time, 4 * hidden]);
-            let z = &z + &bias.reshape(&[dirs, 1, 1, 4 * hidden]);
+            let part = |i: usize| bias.narrow(1, i, 1).reshape(&[dirs, 1, 1, 4 * hidden]);
+            let z = &(&z + &part(1)) + &part(0);
             let (z, w) = (z.reshape(&[rows, time, 4 * hidden]), w.reshape(&[dirs * 4 * hidden, hidden]));
             if let Some(all) = Tensor::lstm_sequence(&z, &w, [h, c], reverse, dirs) {
                 return Some(all);
@@ -90,6 +91,8 @@ fn z_slopes(w: &Tensor, y: &Tensor, g: &Tensor, r: Recurrence) -> [Tensor; 5] {
         .collect();
     let before = Tensor::cat(&before.iter().collect::<Vec<_>>(), 0).reshape(&[dirs, batch * time, hidden]);
     let dw = through.transpose(1, 2).matmul(&before);
-    let dbias = through.sum_axis(1).reshape(&[dirs, gates * hidden]);
+    let dbias = through.sum_axis(1);
+    let input = if cell == Cell::Gru { dz.reshape(&[dirs, batch * time, gates * hidden]).sum_axis(1) } else { dbias.clone() };
+    let dbias = Tensor::cat(&[&dbias, &input], 1);
     [dz, dw, dbias, state(0), state(1)]
 }

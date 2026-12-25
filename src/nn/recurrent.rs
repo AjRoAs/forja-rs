@@ -111,14 +111,22 @@ fn whole(
     let (mut x, mut states) = (x.clone(), [Vec::new(), Vec::new()]);
     for (l, layer) in weights.chunks(dirs).enumerate() {
         let all = |i: usize| concat(&layer.iter().map(|w| w[i].get()).collect::<Vec<_>>(), 0);
-        // The products of both directions at once, and then one direction after the other.
-        let wide = cell.gates() * hidden;
-        let mut z = &x.matmul_t(&all(0)) + &all(2);
-        if dirs > 1 {
-            z = z.reshape(&[batch, time, dirs, wide]).permute(&[2, 0, 1, 3]).reshape(&[dirs * batch, time, wide]);
-        }
+        // The products with the input, of one direction after the other.
+        let (wide, input) = (cell.gates() * hidden, x.shape()[2]);
+        let z = if dirs == 1 {
+            x.matmul_t(&all(0))
+        } else if x.device() == &Device::cpu() {
+            let z = x.matmul_t(&all(0));
+            z.reshape(&[batch, time, dirs, wide]).permute(&[2, 0, 1, 3]).reshape(&[dirs * batch, time, wide])
+        } else {
+            // A batch saves a GPU turning the result, which is much larger than two copies of the input.
+            let x = x.reshape(&[1, batch * time, input]).expand(&[dirs, batch * time, input]);
+            x.matmul_transposed(&all(0).reshape(&[dirs, wide, input]), false, true).reshape(&[dirs * batch, time, wide])
+        };
         let first = state.map(|s| concat(&(0..dirs).map(|d| initial(s, dirs * l + d, &x, hidden)).collect::<Vec<_>>(), 0));
-        let (w, bias) = (all(1).reshape(&[dirs, wide, hidden]), all(3).reshape(&[dirs, wide]));
+        let [input_bias, state_bias] = [2, 3].map(|i| all(i).reshape(&[dirs, 1, wide]));
+        let bias = Tensor::cat(&[&state_bias, &input_bias], 1);
+        let w = all(1).reshape(&[dirs, wide, hidden]);
         let [y, h, c] = Tensor::recurrent(cell, &z, &w, &bias, first.each_ref(), reverse && dirs == 1)?;
         x = if dirs > 1 {
             y.reshape(&[dirs, batch, time, hidden]).permute(&[1, 2, 0, 3]).reshape(&[batch, time, dirs * hidden])

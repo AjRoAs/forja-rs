@@ -85,14 +85,14 @@ fn step_source() -> String {
     workgroupBarrier();
     if (ty >= rows) { return; }
     let place = (seq + ty) * time + at;
-    let z0 = place * gates * n; let b0 = dir * gates * n;
+    let z0 = place * gates * n; let b0 = 2u * dir * gates * n; let b1 = b0 + gates * n;
     let last = (all * time + seq + ty) * n;
     let end = now_step + 1u == time;
     if (cell == 0u) {
         for (var e = 0u; e < 4u; e++) {
             let unit = unit0 + tx * 4u + e;
             if (unit < n) {
-                let s = th(z[z0 + unit] + (acc[e] + b[b0 + unit]));
+                let s = th((z[z0 + unit] + b[b1 + unit]) + (acc[e] + b[b0 + unit]));
                 o[place * n + unit] = s;
                 if (end) { o[last + unit] = s; }
             }
@@ -102,18 +102,18 @@ fn step_source() -> String {
     let unit = unit0 + tx;
     if (unit >= n) { return; }
     let q = ty * 16u + tx / 4u; let e = tx % 4u;
-    let zi = z0 + unit; let bi = b0 + unit;
+    let zi = z0 + unit; let bi = b0 + unit; let bj = b1 + unit;
     let v2 = r[q + 8u][e] + b[bi + 2u * n];
-    let g0 = gate(z[zi] + (r[q][e] + b[bi]));
-    let g1 = gate(z[zi + n] + (r[q + 4u][e] + b[bi + n]));
+    let g0 = gate((z[zi] + b[bj]) + (r[q][e] + b[bi]));
+    let g1 = gate((z[zi + n] + b[bj + n]) + (r[q + 4u][e] + b[bi + n]));
     var g2: f32; var g3: f32; var s: f32;
     if (cell == 1u) {
-        g2 = th(z[zi + 2u * n] + g0 * v2);
+        g2 = th((z[zi + 2u * n] + b[bj + 2u * n]) + g0 * v2);
         g3 = v2;
         s = (1.0 - g1) * g2 + g1 * o[base + ty * stride + unit];
     } else {
-        g2 = th(z[zi + 2u * n] + v2);
-        g3 = gate(z[zi + 3u * n] + (r[q + 12u][e] + b[bi + 3u * n]));
+        g2 = th((z[zi + 2u * n] + b[bj + 2u * n]) + v2);
+        g3 = gate((z[zi + 3u * n] + b[bj + 3u * n]) + (r[q + 12u][e] + b[bi + 3u * n]));
         let c = last + all * n + unit;
         let now = g1 * o[c] + g0 * g2;
         o[c] = now;

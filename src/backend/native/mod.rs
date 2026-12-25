@@ -297,7 +297,16 @@ pub trait Driver: Send + Sync {
     fn write(&self, mem: u64, data: &[u8]) -> Result<()>;
     /// Waits for earlier work, then copies.
     fn read(&self, mem: u64, data: &mut [u8]) -> Result<()>;
-    fn launch(&self, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()>;
+    /// Whether groups may have 384 items, or 256 with 255 registers each: the cards of NVIDIA.
+    fn roomy(&self) -> bool {
+        false
+    }
+    /// Launches a kernel with so many groups of [`Driver::group`] items.
+    fn launch(&self, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()> {
+        self.launch_of(self.group(), kernel, mems, params, groups)
+    }
+    /// The same with so many items in each group, as many as the kernel was written for.
+    fn launch_of(&self, items: usize, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()>;
     /// The memory of the device, if [`Driver::alloc`] does not fail when there is no more.
     fn capacity(&self) -> Option<u64> {
         None
@@ -690,11 +699,14 @@ impl Native {
     }
 
     fn launch(&self, kernel: usize, mems: &[u64], p: Params, groups: usize) {
+        self.launch_of(self.0.driver.group(), kernel, mems, p, groups)
+    }
+    fn launch_of(&self, items: usize, kernel: usize, mems: &[u64], p: Params, groups: usize) {
         if groups > 0 {
             self.check(
                 KERNELS.get(kernel).unwrap_or(&"custom kernel"),
                 self.with_room(|| {
-                    self.timed(true, || self.kernel_name(kernel), || self.0.driver.launch(kernel, mems, &p, groups))
+                    self.timed(true, || self.kernel_name(kernel), || self.0.driver.launch_of(items, kernel, mems, &p, groups))
                 }),
             );
         }

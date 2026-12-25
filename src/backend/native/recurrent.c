@@ -118,7 +118,8 @@ KERNEL RC_BOUNDS recurrent_step(GLOBAL float* o, GLOBAL const float* z, GLOBAL c
     RC_PRODUCT
     idx place = (seq + ty) * time + at;
     z += place * gates * n;
-    b += dir * gates * n;
+    b += 2 * dir * gates * n;
+    GLOBAL const float* bz = b + gates * n;
     GLOBAL float* out = o + place * n;
     GLOBAL float* last = o + (all * time + seq + ty) * n;
     GLOBAL float* trace = o + (all * (time + 4) + place * 4) * n;
@@ -127,7 +128,7 @@ KERNEL RC_BOUNDS recurrent_step(GLOBAL float* o, GLOBAL const float* z, GLOBAL c
         RC_UNROLL for (int e = 0; e < 4; e++) {
             idx unit = unit0 + tx * 4 + e;
             if (tx * 4 + e < units && unit < n && ty < rows) {
-                float s = F(tanh)(z[unit] + (a[e] + b[unit]));
+                float s = F(tanh)((z[unit] + bz[unit]) + (a[e] + b[unit]));
                 out[unit] = s;
                 if (end) last[unit] = s;
             }
@@ -141,18 +142,19 @@ KERNEL RC_BOUNDS recurrent_step(GLOBAL float* o, GLOBAL const float* z, GLOBAL c
     if (tx >= units || unit >= n || ty >= rows) return;
     z += unit;
     b += unit;
+    bz += unit;
     trace += unit;
     float v0 = r[ty * RC_SLOTS + tx] + b[0], v1 = r[ty * RC_SLOTS + units + tx] + b[n];
     float v2 = r[ty * RC_SLOTS + 2 * units + tx] + b[2 * n], s;
-    float g0 = RC_SIGMOID(z[0] + v0), g1 = RC_SIGMOID(z[n] + v1), g2, g3;
+    float g0 = RC_SIGMOID((z[0] + bz[0]) + v0), g1 = RC_SIGMOID((z[n] + bz[n]) + v1), g2, g3;
     if (cell == 1) {
-        g2 = F(tanh)(z[2 * n] + g0 * v2);
+        g2 = F(tanh)((z[2 * n] + bz[2 * n]) + g0 * v2);
         g3 = v2;
         s = (1.0f - g1) * g2 + g1 * h[ty * row + unit];
     } else {
         GLOBAL float* c = last + all * n + unit;
-        g2 = F(tanh)(z[2 * n] + v2);
-        g3 = RC_SIGMOID(z[3 * n] + (r[ty * RC_SLOTS + 3 * units + tx] + b[3 * n]));
+        g2 = F(tanh)((z[2 * n] + bz[2 * n]) + v2);
+        g3 = RC_SIGMOID((z[3 * n] + bz[3 * n]) + (r[ty * RC_SLOTS + 3 * units + tx] + b[3 * n]));
         float now = g1 * *c + g0 * g2;
         *c = now;
         s = g3 * F(tanh)(now);

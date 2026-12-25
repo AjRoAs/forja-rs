@@ -120,7 +120,7 @@ struct Step<'a> {
     /// Number of the step in the order in which the forward pass takes them.
     step: usize,
     w: &'a Panels,
-    /// Forward: the gates from the input and the second bias. Backward: the result of the forward pass
+    /// Forward: the products with the input and the biases. Backward: the result of the forward pass
     /// and the gradient of its outputs and last states.
     given: [&'a [f32]; 2],
     out: &'a Ptr,
@@ -157,7 +157,7 @@ impl Step<'_> {
             let mut v = [[[0.0; UNITS]; ROWS]; 4];
             for (gate, v) in v.iter_mut().enumerate().take(g) {
                 *v = products::<FMA>(self.w.of(dir, panel, gate), rows, |b| self.read(state(b), n));
-                let bias = load(bias, (dir * g + gate) * n + first, len);
+                let bias = load(bias, (2 * dir * g + gate) * n + first, len);
                 for v in &mut v[..rows] {
                     for i in 0..UNITS {
                         v[i] += bias[i];
@@ -167,7 +167,14 @@ impl Step<'_> {
             for b in 0..rows {
                 let row = dir * r.batch + b0 + b;
                 let place = row * r.time + t;
-                let from = |gate: usize| load(z, (place * g + gate) * n + first, len);
+                let from = |gate: usize| {
+                    let mut z = load(z, (place * g + gate) * n + first, len);
+                    let bias = load(bias, ((2 * dir + 1) * g + gate) * n + first, len);
+                    for i in 0..UNITS {
+                        z[i] += bias[i];
+                    }
+                    z
+                };
                 let trace = all * n * (r.time + 4) + place * 4 * n + first;
                 let mut h = [0.0; UNITS];
                 match r.cell {

@@ -171,6 +171,13 @@ fn layers_match_the_composition() {
         Case { batch: 19, hidden: 70, both: true, ..BASE },
         Case { batch: 16, hidden: 64, time: 3, ..BASE },
         Case { batch: 2, hidden: 131, time: 4, reverse: true, ..BASE },
+        // On NVIDIA: the most units that take one launch, sequences enough to go step by step, and tiles of
+        // 4 rows by 4 sequences with a last group that is not full.
+        Case { batch: 2, hidden: 128, both: true, ..BASE },
+        Case { batch: 5, hidden: 110, time: 2, reverse: true, ..BASE },
+        Case { batch: 385, hidden: 8, time: 3, ..BASE },
+        Case { batch: 18, hidden: 148, time: 4, both: true, ..BASE },
+        Case { batch: 1, hidden: 132, time: 1, ..BASE },
     ];
     for kind in [Kind::Rnn, Kind::Gru, Kind::Lstm] {
         for c in cases {

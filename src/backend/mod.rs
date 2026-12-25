@@ -1176,9 +1176,9 @@ pub trait Backend: Send + Sync {
     fn lstm(&self, _gates: &Buf, _w: &Buf, _state: [&Buf; 2], _s: Sequence) -> Option<Buf> {
         None
     }
-    /// A recurrent layer. `gates` `[rows, time, gates * hidden]` holds the products with the input and
-    /// their bias, `w` `[dirs, gates * hidden, hidden]` the recurrent weights, `bias` `[dirs, gates *
-    /// hidden]` what their products add, and `state` the first `h` and `c` `[rows, hidden]`; without
+    /// A recurrent layer. `gates` `[rows, time, gates * hidden]` holds the products with the
+    /// input, `w` `[dirs, gates * hidden, hidden]` the recurrent weights, `bias` `[dirs, 2, gates *
+    /// hidden]` what every step adds to the products with the states and to those with the input, and `state` the first `h` and `c` `[rows, hidden]`; without
     /// an LSTM `c` is any buffer as long. Returns the outputs `[rows, time, hidden]`, and `[rows,
     /// hidden]` each of the last `h`, the last `c`, the first `h` and the first `c`. With `keep`, then
     /// come the gates of an LSTM, or of a GRU with the last product, `[rows, time, 4, hidden]`, and the

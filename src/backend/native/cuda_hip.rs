@@ -716,6 +716,9 @@ impl Driver for Gpu {
     fn takes_turns(&self) -> bool {
         self.api == "CUDA"
     }
+    fn roomy(&self) -> bool {
+        self.api == "CUDA"
+    }
     // They have been tried on one card of 2025: older than Turing goes on with cuSOLVER, and HIP with
     // the host.
     fn factors(&self) -> bool {
@@ -764,7 +767,7 @@ impl Driver for Gpu {
             (self.f.read)(data.as_mut_ptr().cast(), mem, data.len())
         })
     }
-    fn launch(&self, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()> {
+    fn launch_of(&self, items: usize, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()> {
         self.current.make()?;
         let groups =
             c_uint::try_from(groups).map_err(|_| Error::Device("dispatch too large".into()))?;
@@ -785,7 +788,7 @@ impl Driver for Gpu {
                 groups,
                 1,
                 1,
-                GROUP as c_uint,
+                items as c_uint,
                 1,
                 1,
                 0,
@@ -1209,6 +1212,11 @@ mod tests {
     #[ignore = "writes assets/cuda/norms.ptx; needs NVRTC"]
     fn build_norms_ptx() {
         build_many("norms", super::super::norms::tests::sources());
+    }
+    #[test]
+    #[ignore = "writes assets/cuda/recurrent.ptx; needs NVRTC"]
+    fn build_recurrent_ptx() {
+        build_many("recurrent", super::super::recurrent::tests::sources());
     }
     fn build_many(file: &str, sources: Vec<(String, String)>) {
         let rtc = nvrtc().unwrap();
