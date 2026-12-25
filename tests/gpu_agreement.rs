@@ -616,3 +616,47 @@ fn resampling_keeps_what_is_not_finite_in_place() {
         }
     }
 }
+
+/// Groups on the CPU against each one by itself, in every pass and with few and many threads: strides,
+/// one axis, more groups than threads and fewer, and a kernel gradient that is added up in parts.
+#[test]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn groups_on_the_cpu_agree_with_each_one_alone() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(34);
+    let o = ConvOptions::default;
+    let cases: [(&[usize], &[usize], usize, ConvOptions); 6] = [
+        (&[3, 32, 29, 31], &[64, 1, 3, 3], 32, o().padding(&[1, 1])),
+        (&[2, 24, 29, 31], &[16, 3, 3, 3], 8, o().padding(&[1, 1]).stride(&[2, 2])),
+        (&[5, 6, 40, 23], &[10, 3, 5, 2], 2, o().padding(&[2, 0])),
+        (&[1, 6, 9, 9], &[3, 2, 1, 1], 3, o()),
+        (&[2, 12, 500], &[8, 3, 9], 4, o().padding(&[4])),
+        (&[4, 6, 64, 64], &[4, 3, 3, 3], 2, o().stride(&[3, 3])),
+    ];
+    for (xs, ws, groups, o) in cases {
+        let (x, w) = (Tensor::randn(xs, &mut rng, &cpu), Tensor::randn(ws, &mut rng, &cpu));
+        let (cg, og) = (xs[1] / groups, ws[0] / groups);
+        for threads in [1, 3, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| {
+                let [x, w] = [&x, &w].map(|t| t.requires_grad());
+                let y = x.conv(&w, &o.clone().groups(groups));
+                let r = Tensor::randn(y.shape(), &mut Rng::new(12), &cpu);
+                let grads = (&y * &r).sum().backward();
+                let got = [y.clone(), grads.get(&x).unwrap().clone(), grads.get(&w).unwrap().clone()];
+                for g in 0..groups {
+                    let one = [x.detach().narrow(1, g * cg, cg), w.detach().narrow(0, g * og, og)];
+                    let [x, w] = one.map(|t| t.requires_grad());
+                    let y = x.conv(&w, &o);
+                    let grads = (&y * &r.narrow(1, g * og, og)).sum().backward();
+                    let want = [y.clone(), grads.get(&x).unwrap().clone(), grads.get(&w).unwrap().clone()];
+                    let part = [got[0].narrow(1, g * og, og), got[1].narrow(1, g * cg, cg), got[2].narrow(0, g * og, og)];
+                    for (i, (a, b)) in part.iter().zip(&want).enumerate() {
+                        let e = error(&a.to_vec(), &b.to_vec());
+                        assert!(e < 1e-5, "{xs:?} * {ws:?}, group {g}, result {i}, {threads} threads: error {e}");
+                    }
+                }
+            });
+        }
+    }
+}

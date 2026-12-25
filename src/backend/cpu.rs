@@ -19,6 +19,8 @@ mod choice;
 mod curve;
 #[path = "cpu_fused.rs"]
 mod fused;
+#[path = "cpu_groups.rs"]
+mod groups;
 #[path = "cpu_resample.rs"]
 mod resample;
 #[path = "cpu_pending.rs"]
@@ -1427,6 +1429,11 @@ impl Backend for Cpu {
             softmax_to(&a[s..s + c.len()], c, n, inner, log, stream)
         });
         Some(buf(out))
+    }
+
+    fn convolve(&self, a: &Buf, b: &Buf, f: Fold, [out, groups]: [usize; 2], pass: Pass) -> Option<Buf> {
+        let _span = host("convolve");
+        groups::convolve(data(a), data(b), f, out, groups, pass)
     }
 
     fn conv2d(&self, x: &Buf, weight: &Buf, c: Conv) -> Option<Buf> {

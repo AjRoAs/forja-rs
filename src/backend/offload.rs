@@ -193,6 +193,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
         Cpu.normalize(a, rows, n, eps)
     }
+    fn convolve(&self, a: &Buf, b: &Buf, f: Fold, out_groups: [usize; 2], pass: Pass) -> Option<Buf> {
+        Cpu.convolve(a, b, f, out_groups, pass)
+    }
     fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
         Cpu.depthwise(a, b, f, pass)
     }
