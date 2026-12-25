@@ -409,6 +409,11 @@ fn factor_cholesky<T: Real>(x: &Tensor) -> Result<Tensor> {
 /// Re-run rejected batches on the host for the exact error (and borderline roundoff).
 fn batch_cholesky(x: &Tensor) -> Option<Tensor> {
     let (count, n, _) = x.matrices("cholesky");
+    if count > 1
+        && let Some(l) = small::cholesky(x)
+    {
+        return Some(l);
+    }
     #[cfg(feature = "native")]
     if x.dtype() == DType::F32 && (count == 1 && n >= 128 || count > 1 && n >= 8) {
         let dev = x.device();
@@ -431,10 +436,7 @@ fn batch_cholesky(x: &Tensor) -> Option<Tensor> {
             }
         }
     }
-    if count == 1 {
-        return blocked::cholesky(x);
-    }
-    small::cholesky(x)
+    if count == 1 { blocked::cholesky(x) } else { None }
 }
 
 /// `q` and `r` of every matrix, one after the other in a flat row per matrix.

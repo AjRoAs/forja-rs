@@ -525,7 +525,7 @@ Dónde se calcula cada cosa en `f32`. Lo que no está en la tabla, `f64` y los g
 
 | | Una matriz grande | Muchas pequeñas |
 |---|---|---|
-| **CUDA**, con cuSOLVER y cuBLAS | `lu`, `solve`, `inverse`, `det`, `qr` y `cholesky` desde orden 128 | `lu` y `cholesky` de orden 8 a 127, y `solve` y `det` de 65 a 127, con cuBLAS o cuSOLVER; con el kernel propio, `solve`, `det` e `inverse` de 8 a 64 y `svd` hasta 32x32 |
+| **CUDA**, con cuSOLVER y cuBLAS | `lu`, `solve`, `inverse`, `det`, `qr` y `cholesky` desde orden 128 | `lu` de orden 8 a 127, y `cholesky`, `solve` y `det` de 65 a 127, con cuBLAS o cuSOLVER; con el kernel propio, `cholesky`, `solve`, `det` e `inverse` de 8 a 64 y `svd` hasta 32x32 |
 | **RTX por Vulkan u OpenCL** | `cholesky`, `lu`, `solve`, `inverse`, `det` y `qr` desde orden 128 | `cholesky`, `lu`, `solve`, `inverse` y `det` de orden 8 a 64, y `svd` hasta 32x32 |
 | **GPU que comparte memoria con la CPU** | en la CPU, que es más rápida | igual que la fila anterior |
 

@@ -30,7 +30,7 @@ enum Mode {
     Inverse,
     /// `l` and `u` in one matrix, and the row of the matrix that each of its rows is.
     Lu,
-    /// `l`, from the lower triangle, with a 0 on the diagonal for a pivot that is not positive.
+    /// `l`, from the lower triangle. Only positive pivots are good.
     Cholesky,
 }
 
@@ -44,8 +44,8 @@ fn items(n: usize) -> usize {
 }
 
 /// The body of a kernel for matrices of `4 * vn - 3` to `4 * vn` columns with `vr` vectors to the
-/// right of them. `each` words of `o` are for each matrix: the result and, but for Cholesky, 1 if
-/// every pivot is finite and not 0.
+/// right of them. `each` words of `o` are for each matrix: the result, and 1 if every pivot is
+/// finite and not 0.
 fn body(mode: Mode, items: usize, vn: usize, vr: usize) -> String {
     let (many, v) = (GROUP / items, vn + vr);
     let mut s = String::new();
@@ -135,6 +135,7 @@ fn body(mode: Mode, items: usize, vn: usize, vr: usize) -> String {
     };
     if mode == Mode::Cholesky {
         // Elimination of the whole symmetric matrix: the row of a pivot is its column too.
+        put!(s, "bool good = true;");
         put!(s, "for (idx g = 0u; g < {vn}u; g++) {{");
         for (i, x) in AXES.iter().enumerate() {
             put!(
@@ -145,7 +146,7 @@ fn body(mode: Mode, items: usize, vn: usize, vr: usize) -> String {
             );
             put!(
                 s,
-                "float d = u0.{x}; bool fine = d > 0.0f && AS_BITS(d) < 0x7f800000u;"
+                "float d = u0.{x}; bool fine = d > 0.0f && AS_BITS(d) < 0x7f800000u; good = good && fine;"
             );
             put!(
                 s,
@@ -165,12 +166,16 @@ fn body(mode: Mode, items: usize, vn: usize, vr: usize) -> String {
         for j in 0..4 * vn {
             put!(
                 s,
-                "if ({j}u < n) {{ o[from_a + {j}u] = SELECT(0.0f, a{}.{}, {j}u <= q); }}",
+                "if ({j}u < n) {{ o[me * each + q * n + {j}u] = SELECT(0.0f, a{}.{}, {j}u <= q); }}",
                 j / 4,
                 AXES[j % 4]
             );
         }
         put!(s, "}}");
+        put!(
+            s,
+            "if (mine && q == 0u) {{ o[me * each + n * n] = SELECT(0.0f, 1.0f, good); }}"
+        );
         return s;
     }
     put!(s, "idx pos = q; bool good = true;");
@@ -441,11 +446,7 @@ fn run(x: &Tensor, b: Option<&Tensor>, mode: Mode, words: usize) -> Option<Tenso
     let (count, m, n) = x.matrices("small");
     let rhs = b.map_or(0, |b| b.len() / (count * n).max(1));
     // C kernels get a group for every 256 words, and there have to be enough of them.
-    let each = if mode == Mode::Cholesky {
-        words
-    } else {
-        (words + 1).max(items(n))
-    };
+    let each = (words + 1).max(items(n));
     let mut typed = [Some(x), b].into_iter().flatten().map(|t| t.dtype());
     let fits = m == n && ORDERS.contains(&n) && (2..=65535).contains(&count);
     if !fits || !typed.all(|t| t == DType::F32) || count * each > 1 << 28 {
@@ -530,9 +531,7 @@ fn checked(y: Tensor, words: usize) -> Option<Tensor> {
 /// `l` of symmetric positive definite matrices, of which only the lower triangle is read.
 pub(super) fn cholesky(x: &Tensor) -> Option<Tensor> {
     let (_, m, n) = x.matrices("cholesky");
-    let l = run(x, None, Mode::Cholesky, m * n)?.reshape(x.shape());
-    let good = |d: &f32| *d > 0.0 && d.is_finite();
-    l.diagonal().to_vec().iter().all(good).then_some(l)
+    Some(checked(run(x, None, Mode::Cholesky, m * n)?, m * n)?.reshape(x.shape()))
 }
 
 /// The determinants, and whether every matrix has an inverse to speak of.
