@@ -1,7 +1,9 @@
 //! Times every operation by itself at the sizes of an ordinary network; `scripts/bench_every_op.py` is the
 //! same for PyTorch. Usage: FORJA_FUSION=off cargo run --release --example ops -- <device> [--tf32] [--first] [filter]...
 //! Prints `name<TAB>milliseconds`, the best of up to 15 runs, or with `--first` the first one, which also compiles.
-//! `--sizes` prints how many elements each result has instead, to compare with the other program.
+//! `--sizes` prints how many elements each result has instead, to compare with the other program, and
+//! `--values` also some of them, for the scripts that check other libraries (`scripts/ops_common.py`). Those draw the
+//! same inputs, so a tensor added here changes the ones after it with the same generator.
 
 use forja::{ConvOptions, DType, Device, PoolOptions, Rng, ScatterReduce, Tensor, nn, no_grad};
 use std::time::Instant;
@@ -13,6 +15,7 @@ struct Bench {
     filter: Vec<String>,
     first: bool,
     sizes: bool,
+    values: bool,
 }
 
 impl Bench {
@@ -31,6 +34,10 @@ impl Bench {
     fn run(&self, name: &str, f: impl Fn() -> Tensor) {
         if !self.wants(name) {
             return;
+        }
+        if self.values {
+            let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| values(&f())));
+            return println!("{name}\t{}", shown.unwrap_or("nan".into()));
         }
         let once = || {
             let start = Instant::now();
@@ -66,6 +73,17 @@ impl Bench {
     }
 }
 
+/// The number of elements, the mean, the mean without signs, and 64 elements spread over all of them.
+fn values(y: &Tensor) -> String {
+    let v = y.to_dtype(DType::F32).to_vec();
+    let mean = |f: fn(f64) -> f64| v.iter().map(|&a| f(a as f64)).sum::<f64>() / v.len() as f64;
+    let mut out = format!("{} {:e} {:e}", v.len(), mean(|a| a), mean(f64::abs));
+    for k in 0..64.min(v.len()) {
+        out += &format!(" {:e}", v[k * 2_654_435_761 % v.len()]);
+    }
+    out
+}
+
 fn main() -> Result<(), forja::Error> {
     let (flags, args): (Vec<String>, Vec<String>) =
         std::env::args().skip(1).partition(|a| a.starts_with("--"));
@@ -79,9 +97,9 @@ fn main() -> Result<(), forja::Error> {
         filter: args.collect(),
         first: flag("--first"),
         sizes: flag("--sizes"),
+        values: flag("--values"),
     };
     eprintln!("{}", d.name());
-    let rng = &mut Rng::new(0);
     let r = |shape: &[usize], rng: &mut Rng| Tensor::randn(shape, rng, &d);
     let ids = |n: usize, m: usize, shape: &[usize]| {
         Tensor::from_i32((0..n).map(|i| (i * 7919 % m) as i32).collect(), shape, &d)
@@ -95,6 +113,7 @@ fn main() -> Result<(), forja::Error> {
         ]) {
             return;
         }
+        let rng = &mut Rng::new(11);
         let one = r(&[1], rng);
         b.run("0 read back only", || one.clone());
 
@@ -202,6 +221,7 @@ fn main() -> Result<(), forja::Error> {
         if !b.family(&["matmul", "attention"]) {
             return;
         }
+        let rng = &mut Rng::new(12);
         for n in [1024, 2048, 4096] {
             let (p, q) = (r(&[n, n], rng), r(&[n, n], rng));
             b.run(&format!("matmul {n}"), || p.matmul(&q));
@@ -289,10 +309,11 @@ fn main() -> Result<(), forja::Error> {
             o().padding(&[1, 1, 1]),
         ),
     ];
-    for (name, x, w, o) in &conv {
+    for (i, (name, x, w, o)) in conv.iter().enumerate() {
         if !b.family(&["conv", &format!("grad {name}")]) {
             continue;
         }
+        let rng = &mut Rng::new(20 + i as u64);
         let (x, w) = (r(x, rng), r(w, rng));
         no_grad(|| {
             b.run(name, || x.conv(&w, o));
@@ -320,6 +341,7 @@ fn main() -> Result<(), forja::Error> {
         ]) {
             return;
         }
+        let rng = &mut Rng::new(13);
         let (x, w) = (r(&[4, 256, 64, 64], rng), r(&[256, 128, 4, 4], rng));
         b.run("conv2d transposed 4x4 stride 2", || {
             x.conv_transpose(&w, &o().padding(&[1, 1]).stride(&[2, 2]))
@@ -397,6 +419,7 @@ fn main() -> Result<(), forja::Error> {
             {
                 continue;
             }
+            let rng = &mut Rng::new(n as u64);
             let a = r(&[&batch[..], &[n, n]].concat(), rng);
             if systems || wants("inverse") || wants("det") {
                 let spd = &a.matmul(&a.transpose(-1, -2)) + &(Tensor::eye(n, &d) * n as f32);
@@ -427,6 +450,7 @@ fn main() -> Result<(), forja::Error> {
     if !b.family(&["grad"]) {
         return Ok(());
     }
+    let rng = &mut Rng::new(14);
     let x = r(&[16, 1024, 1024], rng).requires_grad();
     let w = r(&[1024, 1024], rng).requires_grad();
     b.run("grad linear 1024", || {

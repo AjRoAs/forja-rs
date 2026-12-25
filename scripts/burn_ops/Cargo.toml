@@ -1,0 +1,17 @@
+[package]
+name = "burn_ops"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace: forja does not depend on Burn.
+[workspace]
+
+[dependencies]
+burn = { version = "=0.23.0-pre.4", default-features = false, features = [
+    "std", "optim", "autotune", "fusion", "cuda", "vulkan", "flex", "simd", "rayon", "linalg", "signal", "vision", "persistence",
+] }
+rayon = "1.12"
+
+[profile.release]
+lto = "thin"

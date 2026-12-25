@@ -361,6 +361,7 @@ fn layers(b: &Bench, d: &Device) {
         let to = |size: usize, m: Interpolation, antialias: bool| {
             let o = Resize {
                 antialias,
+                exclude_outside: antialias, // as PyTorch does
                 ..Resize::new(m, Coordinates::HalfPixel)
             };
             x.resize_axes(&[(2, size, None), (3, size, None)], &o)

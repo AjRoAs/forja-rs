@@ -1,15 +1,17 @@
 # Tiempos de cada operación
 
 Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_table.py` los junta en
-[OPERACIONES.md](../OPERACIONES.md).
+[OPERACIONES.md](../OPERACIONES.md) (contra PyTorch) y en [OPERACIONES-LIBRERIAS.md](../OPERACIONES-LIBRERIAS.md) (contra todas).
 
 | Fichero | Qué es |
 |---|---|
-| `forja-*` | `examples/ops`, con `FORJA_FUSION=off`; `forja-*-fusion`, con `wait`. Cuenta el más rápido de los dos |
+| `forja-*` | `examples/ops`, con `FORJA_FUSION=off`; `forja-*-fusion`, con `wait`. Cuenta el más rápido de los dos. Medidos el 25-12-2026 en 6530ca4; las filas `f64` de la CPU son anteriores |
 | `torch-cuda`, `-tf32`, `-tuned` | PyTorch 2.16.0+cu132 en la RTX 5060 Ti: `f32` de verdad, con TF32, y con TF32 y cuDNN probando algoritmos |
 | `torch-hip-880m`, `-tuned` | PyTorch 2.11.0+rocm7.13.0 en la Radeon 880M; `-tuned` deja que MIOpen busque |
 | `torch-cpu` | PyTorch 2.16.0 en la CPU, 10 hilos |
 | `first-*` | La primera llamada de cada operación en un proceso (`--first`) |
+| `jax-*`, `jax-cuda-tf32` | JAX 0.12.2 con optax 0.2.9, `scripts/bench_ops_jax.py`; en `f32` de verdad y con TF32 |
+| `ort-*`, `ort-cuda-tf32` | ONNX Runtime 1.32.0, `scripts/bench_ops_ort.py`; igual |
 | `forja-xdna`, `xrt-xdna` | La NPU con forja, y un bloque de 512 con el runtime de AMD |
 
 ## Medir
@@ -32,6 +34,33 @@ python scripts/ops_regress.py forja-cuda cuda:0 elem   # falla si algo empeora m
 - `ops_regress.py` repite dos veces las filas que parecen peores y cuenta la mejor. Con `--save` guarda los tiempos nuevos.
 - `gpu:0` es la RTX y `gpu:1` la Radeon solo sin `VK_ICD_FILENAMES`. El programa escribe el nombre por la salida de
   errores: comprobarlo antes de guardar los tiempos.
+
+## Las demás librerías
+
+```
+uv venv vjax && uv pip install --python vjax/bin/python "jax[cuda13]==0.12.2" optax
+uv venv vort && uv pip install --python vort/bin/python "onnxruntime-gpu[cuda,cudnn]==1.32.0" onnx numpy
+target/release/examples/ops cpu --values > forja.txt                                     # los resultados de forja
+vjax/bin/python scripts/bench_ops_jax.py cuda --check forja.txt > jax.txt                # nombre<TAB>ok, o la diferencia
+python scripts/ops_turns.py docs/operaciones/jax-cuda.txt jax.txt --all -- vjax/bin/python scripts/bench_ops_jax.py cuda
+```
+
+- **Nada se mide sin comprobarlo antes.** Con `--check` los scripts repiten las entradas de forja (`scripts/ops_common.py` copia
+  su generador de números) y comparan el número de elementos, la media, la media sin signo y 64 valores. Solo las filas que
+  coinciden tienen tiempo. Las tolerancias están en `LOOSE`; con TF32 son diez veces mayores.
+- `ops_turns.py` reparte las filas en turnos de `bench_quiet.py --final` y guarda el mejor tiempo de cada una. Hay que repetir con
+  `--all` hasta que casi ninguna fila mejore, también en CUDA: con compiladores en marcha `relu` en JAX salió en 0,52 ms, y sin
+  ellos en 0,38.
+- Cada tiempo es el mejor de hasta 15, después de dos que no cuentan. Compilar (`jit`, crear la sesión) queda fuera.
+- **TF32.** ONNX Runtime lo usa en CUDA si no se le dice lo contrario: un producto de 512 se aparta 3,2e-2 del exacto, y 3,3e-5 con
+  `use_tf32=0`. JAX, según la tarjeta. Los dos se miden de las dos maneras, y en la tabla cuenta la más rápida, como en PyTorch.
+- **JAX** junta en un kernel todo lo que va dentro de `jit`, así que sus funciones de una o dos líneas de `jnp` (pérdidas,
+  `layer_norm`) y sus gradientes salen en menos pasadas. Las filas `small 100 …` llaman 100 veces a una función compilada:
+  compilar la cadena entera la dejaría en un kernel.
+- **ONNX Runtime:** una fila existe si la hace un solo nodo de ONNX o de `com.microsoft`. En CUDA, «no existe» es también que no hay
+  kernel para CUDA y la haría en la CPU. No hay gradientes ni optimizadores.
+- **`grad layer_norm` en JAX con CPU está mal calculado** con `jit`: se aparta 4,09 del valor en `f64`, y falla en los 64 valores
+  mirados. Sin `jit`, y en forja, el error es menor de 1e-6. Sale como «distinto».
 
 ## PyTorch en la Radeon 880M
 
