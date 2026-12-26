@@ -43,6 +43,9 @@ impl Tensor {
         }
         let r = Recurrence { cell, batch: rows / dirs, time, hidden, reverse, dirs, keep };
         let bufs = given.map(|t| &t.0.buf);
+        if keep && let Some(both) = z.device().0.recurrent_kept(bufs[0], bufs[1], bufs[2], [bufs[3], bufs[4]], r) {
+            return Some(Tensor::kept_layer(&given, both, r));
+        }
         let buf = z.device().0.recurrent(bufs[0], bufs[1], bufs[2], [bufs[3], bufs[4]], r)?;
         let all = Tensor::op(buf, vec![rows * (time + 2), hidden], &given, move |given, y, g| {
             let grad = z_slopes(&given[1], y, g, r);
@@ -58,6 +61,38 @@ impl Tensor {
         Some([y, part(rows * time, rows), part(rows * (time + 1), rows)])
     }
 
+    /// [`Tensor::recurrent`] with a gradient, from the buffers of [`crate::backend::Backend::recurrent_kept`].
+    fn kept_layer(given: &[&Tensor; 5], [out, starts]: [Buf; 2], r: Recurrence) -> [Tensor; 3] {
+        let Recurrence { cell, batch, time, hidden, dirs, .. } = r;
+        let (device, rows, steps) = (given[0].device(), r.sequences(), r.sequences() * time);
+        let shape = vec![rows, time, hidden];
+        let slopes = move |x: &[Tensor], y: &Tensor, g: &Tensor| kept_slopes(x, y, &starts, g, r);
+        let state = |i: usize| {
+            let all = Tensor::leaf(device, out.clone(), vec![rows * (time + 4), hidden], false);
+            all.narrow(0, steps + i * rows, rows)
+        };
+        if cell == Cell::Lstm {
+            let all = Tensor::op(out, vec![rows * (time + 2), hidden], given, slopes);
+            // The start of a buffer needs no copy.
+            let y = Tensor::op(all.0.buf.clone(), shape, &[&all], move |_, _, g| {
+                vec![Some(g.reshape(&[steps, hidden]).pad(&[(0, 2 * rows), (0, 0)]))]
+            });
+            return [y, all.narrow(0, steps, rows), all.narrow(0, steps + rows, rows)];
+        }
+        // The last state is one of the outputs, so that their gradient is all there is.
+        let [h, c] = [state(0), state(1)];
+        let y = Tensor::op(out, shape, given, slopes);
+        let h = Tensor::op(h.0.buf.clone(), vec![rows, hidden], &[&y], move |_, _, g| {
+            let last = |d: usize| {
+                let at = r.at(d, time - 1);
+                g.narrow(0, d * batch, batch).reshape(&[batch, 1, hidden]).pad(&[(0, 0), (at, time - 1 - at), (0, 0)])
+            };
+            let all: Vec<Tensor> = (0..dirs).map(last).collect();
+            vec![Some(Tensor::cat(&all.iter().collect::<Vec<_>>(), 0))]
+        });
+        [y, h, c]
+    }
+
     /// From outputs `[dirs * batch, time, hidden]`, the input of the next layer once for each direction,
     /// `[dirs, batch * time, dirs * hidden]`, in one copy. `None` with gradients or on the CPU.
     pub(crate) fn next_inputs(&self, dirs: usize) -> Option<Tensor> {
@@ -71,6 +106,30 @@ impl Tensor {
         let buf = device.gather(&self.0.buf, &view);
         Some(Tensor::leaf(self.device(), buf, vec![dirs, steps, dirs * hidden], false))
     }
+}
+
+/// The gradients of `z`, `w`, `bias`, `h` and `c` for [`Tensor::kept_layer`].
+fn kept_slopes(given: &[Tensor], y: &Tensor, starts: &Buf, g: &Tensor, r: Recurrence) -> Vec<Option<Tensor>> {
+    let Recurrence { cell, batch, time, hidden, dirs, .. } = r;
+    let (rows, wide) = (r.sequences(), cell.gates() * hidden);
+    let all = y.device().0.recurrent_kept_grad(&y.0.buf, &given[1].0.buf, &g.0.buf, r);
+    let [all, through, sums] = all.expect("a backend with `recurrent_kept` has its gradient");
+    let whole = |buf: &Buf, shape: Vec<usize>| Tensor::leaf(y.device(), buf.clone(), shape, false);
+    let wants = |i: usize| given[i].0.requires_grad;
+    let state = |i: usize| {
+        let all = whole(&all, vec![rows * (time * cell.gates() + 2), hidden]);
+        all.narrow(0, rows * (time * cell.gates() + i), rows)
+    };
+    let slope = |i: usize| match i {
+        0 => whole(&all, vec![rows, time, wide]),
+        1 => {
+            let through = whole(&through, vec![dirs, batch * time, wide]);
+            through.matmul_transposed(&whole(starts, vec![dirs, batch * time, hidden]), true, false)
+        }
+        2 => whole(&sums, vec![dirs, batch, 2 * wide]).sum_axis(1).reshape(&[dirs, 2, wide]),
+        _ => state(i - 3),
+    };
+    (0..5).map(|i| wants(i).then(|| slope(i))).collect()
 }
 
 /// The gradients of `z`, `w`, `bias`, `h` and `c` from that of the outputs and last states, `g`, and

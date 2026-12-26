@@ -901,7 +901,10 @@ mod tests {
         // which callers have another way, and `computes_64` is in the documentation of the crate.
         // `binary_into` gives the same values and only saves a buffer, which the server reuses.
         // TF32 holds for the whole device: one client would take digits from the others.
-        const OWN: [&str; 26] = [
+        const OWN: [&str; 28] = [
+            // `recurrent`, its gradient and the copies that these save go to the server.
+            "recurrent_kept",
+            "recurrent_kept_grad",
             // The kernels one by one go to the server.
             "max_positions",
             "matmul_packed_each",

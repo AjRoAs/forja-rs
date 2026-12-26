@@ -1449,11 +1449,19 @@ impl Backend for Cpu {
 
     fn recurrent(&self, z: &Buf, w: &Buf, bias: &Buf, [h, c]: [&Buf; 2], r: Recurrence) -> Option<Buf> {
         let _span = host("recurrent");
-        Some(super::cpu_recurrent::recurrent(data(z), data(w), data(bias), [data(h), data(c)], r))
+        Some(super::cpu_recurrent::recurrent(data(z), data(w), data(bias), [data(h), data(c)], r, None))
+    }
+    fn recurrent_kept(&self, z: &Buf, w: &Buf, bias: &Buf, [h, c]: [&Buf; 2], r: Recurrence) -> Option<[Buf; 2]> {
+        let _span = host("recurrent");
+        Some(super::cpu_recurrent::recurrent_kept(data(z), data(w), data(bias), [data(h), data(c)], r))
+    }
+    fn recurrent_kept_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<[Buf; 3]> {
+        let _span = host("recurrent_grad");
+        Some(super::cpu_recurrent::recurrent_kept_grad(data(kept), data(w), data(grad), r))
     }
     fn recurrent_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
         let _span = host("recurrent_grad");
-        Some(super::cpu_recurrent::recurrent_grad(data(kept), data(w), data(grad), r))
+        Some(super::cpu_recurrent::recurrent_grad(data(kept), data(w), data(grad), r, None))
     }
 
     fn write(&self, dst: &mut Buf, src: &Buf, v: &View) -> bool {

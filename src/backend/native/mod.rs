@@ -1488,6 +1488,12 @@ impl Backend for Native {
     fn recurrent_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
         self.recurrent_slopes(kept, w, grad, r)
     }
+    fn recurrent_kept(&self, z: &Buf, w: &Buf, bias: &Buf, state: [&Buf; 2], r: Recurrence) -> Option<[Buf; 2]> {
+        self.whole_kept(z, w, bias, state, r)
+    }
+    fn recurrent_kept_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<[Buf; 3]> {
+        Some(self.whole_kept_slopes(kept, w, grad, r))
+    }
     fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
         Some(self.delta_sequence(qkv, gates, state, d))
     }

@@ -1231,6 +1231,19 @@ pub trait Backend: Send + Sync {
     fn recurrent_grad(&self, _kept: &Buf, _w: &Buf, _grad: &Buf, _r: Recurrence) -> Option<Buf> {
         None
     }
+    /// [`Backend::recurrent`] with `keep`, and the state that each step started from, `[rows, time, hidden]`, which the
+    /// gradient of `w` multiplies: without it several copies join it. `None` as for [`Backend::softmax`].
+    fn recurrent_kept(&self, _gates: &Buf, _w: &Buf, _bias: &Buf, _state: [&Buf; 2], _r: Recurrence) -> Option<[Buf; 2]> {
+        None
+    }
+    /// The gradient of [`Backend::recurrent_kept`], from its first result. `grad` is as in [`Backend::recurrent_grad`] for
+    /// an LSTM, and only that of the outputs for the others. Returns the gradients of `gates` and of the first `h` and
+    /// `c`, as there; that of what `w` and `bias` add to the gates, `[rows, time, gates * hidden]`, which without a GRU
+    /// is the start of the first buffer; and the sums over time `[rows, 2, gates * hidden]` of the second and of
+    /// the first. A backend with [`Backend::recurrent_kept`] also has this one.
+    fn recurrent_kept_grad(&self, _kept: &Buf, _w: &Buf, _grad: &Buf, _r: Recurrence) -> Option<[Buf; 3]> {
+        None
+    }
     /// `a = a op b` in `F32`, in place, with `a` of `shape` and `b` read through the strides `sb`.
     /// False, with `a` untouched, as for [`Backend::write`], and for operations other than the four
     /// of arithmetic.

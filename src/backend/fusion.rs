@@ -955,6 +955,13 @@ impl Backend for Fuser {
     fn recurrent_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
         self.inner.recurrent_grad(&self.force(kept), &self.force(w), &self.force(grad), r)
     }
+    fn recurrent_kept(&self, z: &Buf, w: &Buf, bias: &Buf, state: [&Buf; 2], r: Recurrence) -> Option<[Buf; 2]> {
+        let [h, c] = state.map(|b| self.force(b));
+        self.inner.recurrent_kept(&self.force(z), &self.force(w), &self.force(bias), [&h, &c], r)
+    }
+    fn recurrent_kept_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<[Buf; 3]> {
+        self.inner.recurrent_kept_grad(&self.force(kept), &self.force(w), &self.force(grad), r)
+    }
     fn depthwise(&self, a: &Buf, b: &Buf, f: Fold, pass: Pass) -> Option<Buf> {
         self.inner.depthwise(&self.force(a), &self.force(b), f, pass)
     }

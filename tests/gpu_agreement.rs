@@ -138,6 +138,8 @@ fn sequences_take_few_launches_on_nvidia() {
         let small = forja::nn::Gru::new(24, 64, 1, false, rng, &dev);
         let grad = || small.run(&x, None).0.sum().backward().get(&x).unwrap().clone();
         assert_eq!(launches("whole_", &grad), 2, "{dev:?}: a sequence and its gradient");
+        // The kernels leave what the gradients of the weights multiply in order: only the two biases are joined.
+        assert!(launches("join", &grad) <= 1, "{dev:?}: copies that join the states");
         let large = forja::nn::Lstm::new(24, 256, 1, false, rng, &dev);
         let run = || forja::no_grad(|| large.run(&x).0);
         assert_eq!(launches("tiles_", &run), 32, "{dev:?}: a launch for each step");
@@ -1008,6 +1010,9 @@ fn products_of_whole_numbers_are_exact() {
         [1, 33, 4096, 47],
         [1, 260, 100, 257],
         [40, 7, 12, 9],
+        // Whole groups of the kernel for a small result of the first one turned.
+        [1, 144, 256, 128],
+        [1, 96, 352, 192],
     ];
     for dev in devices() {
         for [batch, m, k, n] in sizes {
@@ -1068,6 +1073,13 @@ fn vulkan_products_go_through_shared_memory() {
         let (_, report) = forja::profile::Profile::new(&dev).run(|| x.matmul_transposed(&x, true, false).to_vec()).unwrap();
         let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
         assert!(names.iter().any(|n| n.starts_with("product_")), "{dev:?} ran {names:?}");
+        if dev.name().contains("NVIDIA") {
+            // The gradient of the weights of a small layer took up to half as long again there.
+            let (z, x) = (Tensor::randn(&[1024, 384], &mut rng, &dev), Tensor::randn(&[1024, 128], &mut rng, &dev));
+            let (_, report) = forja::profile::Profile::new(&dev).run(|| z.matmul_transposed(&x, true, false).to_vec()).unwrap();
+            let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+            assert!(names.contains(&"product_turned"), "{dev:?} ran {names:?}");
+        }
     }
 }
 

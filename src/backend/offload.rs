@@ -284,6 +284,12 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn recurrent_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
         Cpu.recurrent_grad(kept, w, grad, r)
     }
+    fn recurrent_kept(&self, z: &Buf, w: &Buf, bias: &Buf, state: [&Buf; 2], r: Recurrence) -> Option<[Buf; 2]> {
+        Cpu.recurrent_kept(z, w, bias, state, r)
+    }
+    fn recurrent_kept_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<[Buf; 3]> {
+        Cpu.recurrent_kept_grad(kept, w, grad, r)
+    }
     fn graph_engine(&self) -> Option<&dyn crate::graph::Engine> {
         self.0.graph_engine()
     }

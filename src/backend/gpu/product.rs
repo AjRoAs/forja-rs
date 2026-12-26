@@ -12,6 +12,10 @@ use super::*;
 pub(super) const PRODUCT: &str = "product_";
 /// Groups a product should have at least; fewer leave much of a large GPU idle.
 const MIN_GROUPS: usize = 64;
+/// Groups that the parts of a product of two matrices add up to on a large GPU, if its inner axis is long enough. Of
+/// 64, 96, 128 and 192 on an RTX 5060 Ti, within 3 % of the best in 8 of 10 shapes and within 12 % in the others, and up to 26 %
+/// faster than 64.
+const BUSY: usize = 96;
 /// Shortest part of the inner axis when a product cuts it.
 const MIN_PART: usize = 128;
 /// The same where [`Gpu::cut_long`] keeps large tiles.
@@ -245,6 +249,10 @@ impl Gpu {
     pub(super) fn product(&self, a: &Buf, b: &Buf, d: &MatMul) -> Buf {
         let &MatMul { batch, m, k, n, ta, tb } = d;
         let mut cut = self.cut(d, true);
+        if !self.integrated {
+            let most = k.div_ceil(MIN_PART).max(1);
+            cut = Self::cut_into(d, cut.shape, (BUSY / cut.shape.groups(d).max(1)).clamp(1, most));
+        }
         let side = cut.shape.block(0);
         let half = raw(a) == raw(b) && ta != tb && crate::backend::halves_pay(m, k) && side == cut.shape.block(1);
         if half {

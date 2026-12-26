@@ -37,6 +37,7 @@ mod resample;
 mod softmax;
 mod tiles;
 mod tiled;
+mod turned;
 mod units;
 #[cfg(not(target_arch = "wasm32"))]
 mod upload;
@@ -2561,6 +2562,9 @@ impl Backend for Gpu {
         {
             return y;
         }
+        if let Some(y) = self.turned_product(a, b, &d) {
+            return y;
+        }
         self.product(a, b, &d)
     }
 
@@ -3022,6 +3026,12 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
     }
     fn recurrent_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<Buf> {
         self.recurrent_slopes(kept, w, grad, r)
+    }
+    fn recurrent_kept(&self, z: &Buf, w: &Buf, bias: &Buf, state: [&Buf; 2], r: Recurrence) -> Option<[Buf; 2]> {
+        self.whole_kept(z, w, bias, state, r)
+    }
+    fn recurrent_kept_grad(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> Option<[Buf; 3]> {
+        Some(self.whole_kept_slopes(kept, w, grad, r))
     }
     fn lstm(&self, z: &Buf, w: &Buf, state: [&Buf; 2], s: Sequence) -> Option<Buf> {
         let Sequence { batch, time, hidden, dirs, reverse } = s;

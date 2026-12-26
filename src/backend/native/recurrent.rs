@@ -72,24 +72,48 @@ impl Native {
         self.0.driver.roomy() && r.hidden <= WHOLE_UNITS && r.time <= WHOLE_STEPS && rows <= WHOLE_ROWS
     }
 
-    fn launch_whole(&self, r: Recurrence, gradient: bool, mems: &[u64], joined: bool) {
+    /// `apart` if the last buffers get what [`Backend::recurrent_kept`] and its gradient give besides.
+    fn launch_whole(&self, r: Recurrence, gradient: bool, mems: &[u64], joined: bool, apart: bool) {
         let units = if r.hidden <= WHOLE_HALF { WHOLE_HALF } else { WHOLE_UNITS };
         let kernel = self.nvidia_kernel(&whole_name(r.cell, gradient, units));
-        let p = params([r.sequences(), r.time, r.hidden, r.reverse as usize, r.batch, r.keep as usize, joined as usize]);
+        let p = params([r.sequences(), r.time, r.hidden, r.reverse as usize, r.batch, r.keep as usize, joined as usize, apart as usize]);
         let items = r.cell.gates() * units / WHOLE[r.cell as usize].1;
         self.launch_of(items, kernel, mems, p, r.sequences());
     }
 
     /// The result of [`Backend::recurrent`] in one launch, or without `bias` that of [`Backend::lstm`].
-    pub(super) fn whole_sequence(&self, z: &Buf, w: &Buf, bias: Option<&Buf>, [h, c]: [&Buf; 2], r: Recurrence) -> Buf {
+    pub(super) fn whole_sequence(&self, z: &Buf, w: &Buf, bias: Option<&Buf>, state: [&Buf; 2], r: Recurrence) -> Buf {
+        self.whole_and_starts(z, w, bias, state, r, None)
+    }
+
+    /// The same, with the state that each step starts from in `starts`.
+    fn whole_and_starts(&self, z: &Buf, w: &Buf, bias: Option<&Buf>, [h, c]: [&Buf; 2], r: Recurrence, starts: Option<&Buf>) -> Buf {
         let (n, high) = (r.hidden, r.cell.gates() * r.hidden);
         let turned = View { offset: 0, sizes: vec![r.dirs, n, high], strides: vec![high * n, 1, n] };
         let w = self.gather(w, &turned);
         let words = if bias.is_some() { r.words() } else { r.sequences() * n * (r.time + 2) };
         let out: Buf = Arc::new(self.alloc(words));
-        let mems = [&out, z, &w, bias.unwrap_or(z), h, c].map(raw);
-        self.launch_whole(r, false, &mems, bias.is_none());
+        let mems = [&out, z, &w, bias.unwrap_or(z), h, c, starts.unwrap_or(&out)].map(raw);
+        self.launch_whole(r, false, &mems, bias.is_none(), starts.is_some());
         out
+    }
+
+    pub(super) fn whole_kept(&self, z: &Buf, w: &Buf, bias: &Buf, state: [&Buf; 2], r: Recurrence) -> Option<[Buf; 2]> {
+        let size = r.sequences() * r.time * r.hidden;
+        if size == 0 || !self.fits_whole(r) {
+            return None;
+        }
+        let starts: Buf = Arc::new(self.alloc(size));
+        Some([self.whole_and_starts(z, w, Some(bias), state, r, Some(&starts)), starts])
+    }
+
+    pub(super) fn whole_kept_slopes(&self, kept: &Buf, w: &Buf, grad: &Buf, r: Recurrence) -> [Buf; 3] {
+        let (steps, wide) = (r.sequences() * r.time, r.cell.gates() * r.hidden);
+        let out: Buf = Arc::new(self.alloc(r.grad_words()));
+        let through = if r.cell == Cell::Gru { Arc::new(self.alloc(steps * wide)) } else { out.clone() };
+        let sums: Buf = Arc::new(self.alloc(r.sequences() * 2 * wide));
+        self.launch_whole(r, true, &[&out, kept, w, grad, &through, &sums].map(raw), false, true);
+        [out, through, sums]
     }
 
     /// Whether the steps go through `recurrent_tiles.c`.
@@ -170,7 +194,7 @@ impl Native {
         }
         let out: Buf = Arc::new(self.alloc(r.grad_words()));
         if self.fits_whole(r) {
-            self.launch_whole(r, true, &[&out, kept, w, grad].map(raw), false);
+            self.launch_whole(r, true, &[&out, kept, w, grad, &out, &out].map(raw), false, false);
             return Some(out);
         }
         let (w, mut p, groups) = self.recurrent_plan(w, r, true);

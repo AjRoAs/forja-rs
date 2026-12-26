@@ -61,15 +61,16 @@
 
 // v: sequences of all directions, time, hidden, whether time runs backwards, sequences per direction, whether to
 // keep what the gradient needs, whether the buffers are those of `Backend::lstm`, whose z has the bias. If not, they
-// are those of `Backend::recurrent`. w has the matrices turned: [directions, hidden, gates * hidden].
+// are those of `Backend::recurrent`, whether `starts` gets the state before each step. w has the matrices turned:
+// [directions, hidden, gates * hidden].
 #if !GRADIENT
-WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w, GLOBAL const float* b, GLOBAL const float* h0, GLOBAL const float* c0, Params p) {
+WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w, GLOBAL const float* b, GLOBAL const float* h0, GLOBAL const float* c0, GLOBAL float* starts, Params p) {
     WHOLE_SHARED float s[UNITS] __attribute__((aligned(16)));
     WHOLE_SHARED float r[GATES * UNITS];
     WHOLE_SHARED float far[FAR][GATES * UNITS][4] __attribute__((aligned(16)));
     idx seq = GROUP_ID, t = LOCAL_ID, all = p.v[0], time = p.v[1], n = p.v[2], high = GATES * n;
     idx dir = seq / p.v[4], back = p.v[3] ^ dir;
-    bool unit = t < n, keep = p.v[5], joined = p.v[6];
+    bool unit = t < n, keep = p.v[5], joined = p.v[6], apart = p.v[7];
     float kept[ROWS][KEPT], bias[ROWS], now = 0.0f, h = 0.0f;
     WHOLE_TAKE(w + dir * high * n + ROW, high)
     // The last gate of a GRU meets its input after the reset gate.
@@ -110,6 +111,7 @@ WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w,
             WHOLE_SYNC;
         }
         if (unit) {
+            if (apart) starts[place * n + t] = h;
 #if CELL == 0
             h = F(tanh)(a[0]);
 #elif CELL == 1
@@ -138,9 +140,9 @@ WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w,
 }
 #else
 
-// v: the first five as above. The buffers are those of `Backend::recurrent_grad`. A row is a gate and a unit, with the
-// weights of that gate that multiply the unit.
-WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* y, GLOBAL const float* w, GLOBAL const float* grad, Params p) {
+// v: the first five as above, and the last: whether the buffers are those of `Backend::recurrent_kept_grad`, and not of
+// `Backend::recurrent_grad`. A row is a gate and a unit, with the weights of that gate that multiply the unit.
+WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* y, GLOBAL const float* w, GLOBAL const float* grad, GLOBAL float* through, GLOBAL float* sums, Params p) {
     WHOLE_SHARED float s[GATES * UNITS] __attribute__((aligned(16)));
     WHOLE_SHARED float r[GATES * UNITS];
     WHOLE_SHARED float far[FAR][GATES * UNITS][4] __attribute__((aligned(16)));
@@ -148,12 +150,15 @@ WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* y, GLOBAL const float* w,
     idx dir = seq / p.v[4], back = p.v[3] ^ dir;
     // In rows of n: the gradients of the states, and the cells of the forward pass.
     idx states = all * time * GATES, cells = all * (5 * time + 4);
-    bool unit = t < n;
+    bool unit = t < n, apart = p.v[7];
     float kept[ROWS][KEPT];
     w += dir * GATES * n * n;
     WHOLE_TAKE(w + ROW / n * n * n + ROW % n, n)
     float direct = 0.0f, dc = CELL == 2 && unit ? grad[(all * (time + 1) + seq) * n + t] : 0.0f;
     if (t < UNITS) WHOLE_UNROLL for (idx g = 0; g < GATES; g++) s[g * UNITS + t] = 0.0f;
+    // The sums over time of `s`, and of the last gate of a GRU before the reset gate.
+    float total[ROWS], inputs = 0.0f;
+    WHOLE_ROWS total[e] = 0.0f;
     WHOLE_SYNC;
     // The last turn gives the gradients of the first states.
     for (idx step = time + 1; step-- > 0;) {
@@ -161,13 +166,14 @@ WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* y, GLOBAL const float* w,
         WHOLE_ROWS a[e] = 0.0f;
         // An item without a row multiplies zeros by whatever vector there is.
         if (step < time) WHOLE_PRODUCT((ROW < GATES * n ? ROW / n : 0) * UNITS)
+        if (apart) WHOLE_ROWS total[e] += s[ROW];
         WHOLE_ROWS r[ROW] = a[e];
         // Those of the step: read before the wait, to have them when it ends.
         idx place = seq * time + (back ? time - step : step - 1), old = back ? place + 1 : place - 1;
         float dh = 0.0f, before = 0.0f, h = 0.0f, g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
         if (unit && step) {
             dh = grad[place * n + t];
-            if (step == time) dh += grad[(all * time + seq) * n + t];
+            if (step == time && (CELL == 2 || !apart)) dh += grad[(all * time + seq) * n + t];
             if (CELL != 1) h = y[((CELL == 2 ? cells : 0) + place) * n + t];
             if (CELL) {
                 GLOBAL const float* trace = y + (all * (time + 4) + place * 4) * n + t;
@@ -195,7 +201,11 @@ WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* y, GLOBAL const float* w,
                 d[n] = s[UNITS + t] = dh * (before - g2) * (g1 * (1.0f - g1));
                 d[2 * n] = dn;
                 // What reaches the product of the states went through the reset gate.
-                o[(states + 3 * all + place) * n + t] = s[2 * UNITS + t] = dn * g0;
+                s[2 * UNITS + t] = dn * g0;
+                if (apart) {
+                    inputs += dn;
+                    WHOLE_UNROLL for (idx g = 0; g < GATES; g++) through[(place * GATES + g) * n + t] = s[g * UNITS + t];
+                } else o[(states + 3 * all + place) * n + t] = s[2 * UNITS + t];
                 direct = dh * g1;
 #else
                 float c = F(tanh)(h);
@@ -210,5 +220,13 @@ WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* y, GLOBAL const float* w,
         }
         WHOLE_SYNC;
     }
+    if (!apart) return;
+    sums += 2 * seq * GATES * n;
+    WHOLE_ROWS if (ROW % UNITS < n) {
+        idx gate = ROW / UNITS, at = gate * n + ROW % UNITS;
+        sums[at] = total[e];
+        if (CELL != 1 || gate < 2) sums[GATES * n + at] = total[e];
+    }
+    if (CELL == 1 && unit) sums[(GATES + 2) * n + t] = inputs;
 }
 #endif

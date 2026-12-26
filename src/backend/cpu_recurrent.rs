@@ -53,6 +53,15 @@ impl Panels {
             }
             // By blocks of columns, so that the lines that are written stay in the first cache.
             for (block, to) in to.chunks_mut(UNITS).enumerate() {
+                #[cfg(target_arch = "x86_64")]
+                if lanes == UNITS
+                    && is_x86_feature_detected!("avx512f")
+                    && let Ok(to) = <&mut [Line; UNITS]>::try_from(&mut *to)
+                {
+                    // SAFETY: the CPU has the instruction set.
+                    unsafe { turn_512(&w[(gate * n + first) * inputs + block * UNITS..], inputs, to) };
+                    continue;
+                }
                 for lane in 0..lanes {
                     let from = &w[(gate * n + first + lane) * inputs + block * UNITS..][..to.len()];
                     for (to, &w) in to.iter_mut().zip(from) {
@@ -65,6 +74,34 @@ impl Panels {
     }
     fn of(&self, dir: usize, panel: usize, gate: usize) -> &[Line] {
         &self.values[((dir * self.count + panel) * self.gates + gate) * self.inputs..][..self.inputs]
+    }
+}
+
+/// Turns a block of 16 rows, `step` apart in `from`. Value by value it was 4 % of a layer of 128 units with one sequence.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn turn_512(from: &[f32], step: usize, to: &mut [Line; UNITS]) {
+    use std::arch::x86_64::*;
+    let low = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    let high = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    let mut a = [_mm512_setzero_ps(); UNITS];
+    for (i, a) in a.iter_mut().enumerate() {
+        let row: &Lanes = from[i * step..].first_chunk().expect("a row of the block");
+        // SAFETY: 16 values.
+        *a = unsafe { _mm512_loadu_ps(row.as_ptr()) };
+    }
+    // Rows `i` and `i + 8` woven together, four times: each turns one bit of the place of a value.
+    for _ in 0..4 {
+        let mut b = a;
+        for i in 0..UNITS / 2 {
+            b[2 * i] = _mm512_permutex2var_ps(a[i], low, a[i + 8]);
+            b[2 * i + 1] = _mm512_permutex2var_ps(a[i], high, a[i + 8]);
+        }
+        a = b;
+    }
+    for (to, a) in to.iter_mut().zip(a) {
+        // SAFETY: 16 values, in a line of their own.
+        unsafe { _mm512_store_ps(to.0.as_mut_ptr(), a) };
     }
 }
 
@@ -328,6 +365,9 @@ struct Step<'a> {
     near: &'a [f32],
     /// Where the states go for the next step of the forward pass, as `near`.
     next: Option<&'a Ptr>,
+    /// What [`Backend::recurrent_kept`] gives besides: the states before each step. Of the gradient, what reached the
+    /// products of the states, only for a GRU.
+    apart: Option<&'a Ptr>,
     /// The sequences to compute, of `batch` for each direction, and the directions.
     rows: Range<usize>,
     dirs: Range<usize>,
@@ -393,6 +433,10 @@ impl Step<'_> {
                     }
                 }
                 self.store(place * n + first, &h, len);
+                if let Some(starts) = self.apart {
+                    // SAFETY: a state for each step of each sequence, and only this task writes these units.
+                    unsafe { starts.part(place * n + first, len) }.copy_from_slice(&state(b)[first..][..len]);
+                }
                 if let Some(next) = self.next {
                     // SAFETY: inside of the states of all sequences, and only this task writes these.
                     unsafe { next.part(row * n + first, len) }.copy_from_slice(&h[..len]);
@@ -445,7 +489,7 @@ impl Step<'_> {
                 let t = r.at(dir, step);
                 let place = row * r.time + t;
                 add(load(grad, place * n + first, len));
-                if !after {
+                if !after && (r.cell == Cell::Lstm || self.apart.is_none()) {
                     add(load(grad, (all * r.time + row) * n + first, len));
                 }
                 let (start, own) = match r.cell {
@@ -472,7 +516,16 @@ impl Step<'_> {
                 match r.cell {
                     Cell::Tanh => {}
                     Cell::Gru => {
-                        self.store(extra + place * n + first, &d[3], len);
+                        // What reached the product of the last gate went through the reset gate.
+                        match self.apart {
+                            Some(through) => {
+                                for (k, d) in [&d[0], &d[1], &d[3]].into_iter().enumerate() {
+                                    // SAFETY: `g * n` values for each step, and only this task writes these units.
+                                    unsafe { through.part((place * g + k) * n + first, len) }.copy_from_slice(&d[..len]);
+                                }
+                            }
+                            None => self.store(extra + place * n + first, &d[3], len),
+                        }
                         self.store(direct, &d[4], len);
                     }
                     Cell::Lstm => self.store(c_first, &d[4], len),
@@ -519,10 +572,13 @@ fn by_sequences(r: &Recurrence, f: impl Fn(Range<usize>, Range<usize>) + Sync) {
     if threads == 1 || weights > CACHED || tasks * 4 < threads * 3 || weights * per * r.time < TASK {
         return f(0..r.batch, 0..r.dirs);
     }
-    threads::run(tasks, |i| {
+    let sequences = |i: usize| {
         let (dir, first) = (i / groups, i % groups * per);
         f(first..(first + per).min(r.batch), dir..dir + 1);
-    });
+    };
+    // On Rayon's threads, as the large products before and after it. With those of `threads::run` and 4 threads the gradient of
+    // an LSTM of 128 units never took under 2.4 ms, and now 1.9 in half of the runs, as in PyTorch.
+    threads::spread(tasks, sequences);
 }
 
 #[inline(always)]
@@ -531,7 +587,33 @@ fn any<const FMA: bool>(s: &Step, back: bool, from: usize, count: usize) {
 }
 widest_fma!(best, any, (s: &Step, back: bool, from: usize, count: usize));
 
-pub(super) fn recurrent(z: &[f32], w: &[f32], bias: &[f32], state: [&[f32]; 2], r: Recurrence) -> Buf {
+/// [`Backend::recurrent_kept`].
+pub(super) fn recurrent_kept(z: &[f32], w: &[f32], bias: &[f32], state: [&[f32]; 2], r: Recurrence) -> [Buf; 2] {
+    let mut all = None;
+    let starts = typed(r.sequences() * r.time * r.hidden, |starts: &mut [f32]| {
+        all = Some(recurrent(z, w, bias, state, r, Some(&Ptr(starts.as_mut_ptr()))));
+    });
+    [all.expect("just made"), starts]
+}
+
+/// [`Backend::recurrent_kept_grad`].
+pub(super) fn recurrent_kept_grad(kept: &[f32], w: &[f32], grad: &[f32], r: Recurrence) -> [Buf; 3] {
+    let wide = r.sequences() * r.cell.gates() * r.hidden;
+    let (mut all, mut through) = (None, None);
+    let sums = typed(2 * wide, |sums: &mut [f32]| {
+        let sums = Ptr(sums.as_mut_ptr());
+        let len = if r.cell == Cell::Gru { wide * r.time } else { 0 };
+        through = Some(typed(len, |through: &mut [f32]| {
+            all = Some(recurrent_grad(kept, w, grad, r, Some([&Ptr(through.as_mut_ptr()), &sums])));
+        }));
+    });
+    let all = all.expect("just made");
+    let through = if r.cell == Cell::Gru { through.expect("just made") } else { all.clone() };
+    [all, through, sums]
+}
+
+/// `starts` gets the state before each step.
+pub(super) fn recurrent(z: &[f32], w: &[f32], bias: &[f32], state: [&[f32]; 2], r: Recurrence, starts: Option<&Ptr>) -> Buf {
     let (n, all) = (r.hidden, r.sequences());
     let panels = Panels::new(w, r.dirs, r.cell.gates(), n, n, false);
     typed(r.words(), |out: &mut [f32]| {
@@ -575,7 +657,7 @@ pub(super) fn recurrent(z: &[f32], w: &[f32], bias: &[f32], state: [&[f32]; 2], 
                     // the second, each its own units.
                     let (before, next) = unsafe { (&*near.part(from, len), Ptr(near.get().add(to))) };
                     let (rows, dirs) = (0..r.batch, 0..r.dirs);
-                    let s = Step { r, step, w: &panels, given, out: &out, near: before, next: Some(&next), rows, dirs };
+                    let s = Step { r, step, w: &panels, given, out: &out, near: before, next: Some(&next), apart: starts, rows, dirs };
                     best(&s, false, i % tasks, 1);
                     done.fetch_add(1, Ordering::Release);
                 }
@@ -587,7 +669,7 @@ pub(super) fn recurrent(z: &[f32], w: &[f32], bias: &[f32], state: [&[f32]; 2], 
             for step in 0..r.time {
                 let next = Ptr(after.as_mut_ptr());
                 let (rows, dirs) = (rows.clone(), dirs.clone());
-                Step { r, step, w: &panels, given, out: &out, near: before, next: Some(&next), rows, dirs }.run(false);
+                Step { r, step, w: &panels, given, out: &out, near: before, next: Some(&next), apart: starts, rows, dirs }.run(false);
                 (before, after) = (after, before);
             }
         });
@@ -605,7 +687,20 @@ fn wait(spins: &mut u32) {
     }
 }
 
-pub(super) fn recurrent_grad(kept: &[f32], w: &[f32], grad: &[f32], r: Recurrence) -> Buf {
+/// Adds the first values of each `step` of `from` to `to`.
+#[inline(always)]
+fn sum_rows<const FMA: bool>(from: &[f32], step: usize, to: &mut [f32]) {
+    to.fill(0.0);
+    for from in from.chunks(step) {
+        for (to, x) in to.iter_mut().zip(from) {
+            *to += x;
+        }
+    }
+}
+widest_fma!(add_rows, sum_rows, (from: &[f32], step: usize, to: &mut [f32]));
+
+/// `apart` gets what reached the products of the states, only for a GRU, and the sums over time.
+pub(super) fn recurrent_grad(kept: &[f32], w: &[f32], grad: &[f32], r: Recurrence, apart: Option<[&Ptr; 2]>) -> Buf {
     let n = r.hidden;
     let panels = Panels::new(w, r.dirs, 1, n, r.cell.gates() * n, true);
     typed(r.grad_words(), |out: &mut [f32]| {
@@ -621,6 +716,10 @@ pub(super) fn recurrent_grad(kept: &[f32], w: &[f32], grad: &[f32], r: Recurrenc
                     let to = &mut near[row * g * n..][..g * n];
                     // SAFETY: gradients of the step after this one, already written, of a sequence of this task.
                     unsafe {
+                        if let (Cell::Gru, Some([through, _])) = (r.cell, apart) {
+                            to.copy_from_slice(through.part(place * g * n, g * n));
+                            continue;
+                        }
                         to.copy_from_slice(out.part(place * g * n, g * n));
                         if r.cell == Cell::Gru {
                             // What reached the product of the last gate went through the reset gate.
@@ -629,7 +728,23 @@ pub(super) fn recurrent_grad(kept: &[f32], w: &[f32], grad: &[f32], r: Recurrenc
                     }
                 }
                 let (rows, dirs) = (rows.clone(), dirs.clone());
-                Step { r, step, w: &panels, given: [kept, grad], out: &out, near: &near, next: None, rows, dirs }.run(true);
+                Step { r, step, w: &panels, given: [kept, grad], out: &out, near: &near, next: None, apart: apart.map(|a| a[0]), rows, dirs }.run(true);
+            }
+            let Some([through, sums]) = apart else { return };
+            for row in dirs.flat_map(|d| rows.clone().map(move |b| d * r.batch + b)) {
+                let wide = g * n;
+                // SAFETY: all steps of a sequence of this task, already written, and its place in the sums.
+                let (own, sums) = unsafe { (&*out.part(row * r.time * wide, r.time * wide), sums.part(2 * row * wide, 2 * wide)) };
+                let (states, inputs) = sums.split_at_mut(wide);
+                if r.cell == Cell::Gru {
+                    // SAFETY: as above.
+                    add_rows(unsafe { through.part(row * r.time * wide, r.time * wide) }, wide, states);
+                    inputs[..2 * n].copy_from_slice(&states[..2 * n]);
+                    add_rows(&own[2 * n..], wide, &mut inputs[2 * n..]);
+                } else {
+                    add_rows(own, wide, states);
+                    inputs.copy_from_slice(states);
+                }
             }
         });
     })
@@ -657,10 +772,17 @@ mod tests {
                     let run = |threads: usize| {
                         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
                         pool.install(|| {
-                            let kept = recurrent(&z, &w, &bias, [&h, &c], r);
-                            let back = recurrent_grad(crate::backend::cpu::data(&kept), &turned, &grad, r);
                             let bits = |b: &Buf, n: usize| crate::backend::cpu::data(b)[..n].iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                            (bits(&kept, r.words()), bits(&back, r.grad_words()))
+                            let kept = recurrent(&z, &w, &bias, [&h, &c], r, None);
+                            let back = recurrent_grad(crate::backend::cpu::data(&kept), &turned, &grad, r, None);
+                            let [same, starts] = recurrent_kept(&z, &w, &bias, [&h, &c], r);
+                            let kept = bits(&kept, r.words());
+                            assert_eq!(kept, bits(&same, r.words()));
+                            let apart = recurrent_kept_grad(crate::backend::cpu::data(&same), &turned, &grad, r);
+                            let steps = all * time * hidden;
+                            let sizes = [steps * g + 2 * all * hidden, steps * g, 2 * all * g * hidden];
+                            let apart: Vec<_> = apart.iter().zip(sizes).map(|(b, n)| bits(b, n)).collect();
+                            (kept, bits(&back, r.grad_words()), bits(&starts, steps), apart)
                         })
                     };
                     let one = run(1);
