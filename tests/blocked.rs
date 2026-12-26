@@ -303,7 +303,8 @@ fn nan_and_infinity_go_where_they_should() {
     // Without a Relu before, which takes NaN away: pooled, and limited alone, after a sum and in a
     // convolution.
     let limits = [("min", Attr::Float(-0.5)), ("max", Attr::Float(1.5))];
-    let pooled = n.node("MaxPool", &[a], &pool);
+    // The input, where what is not finite is one value of its window and not the last.
+    let pooled = n.node("MaxPool", &[x], &pool);
     let alone = n.node("Clip", &[a], &limits);
     let sum = n.node("Add", &[a, alone], &[]);
     let sum = n.node("Clip", &[sum], &limits);
