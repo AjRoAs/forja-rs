@@ -136,6 +136,7 @@ impl Native {
                 Pass::InputGrad => self.winograd(a, b, &w, true),
                 Pass::WeightGrad => self.winograd_weights(a, b, &w),
             }),
+            Plan::Product(_) if pass == Pass::Forward && let Some(y) = self.strip_pass(a, b, c) => Some(y),
             Plan::Product(_) if let Some(y) = self.flat_pass(a, b, c, pass) => Some(y),
             Plan::Product(_) if pass == Pass::InputGrad && let Some(y) = self.folded_pass(a, b, c) => Some(y),
             Plan::Product(_) if let Some(y) = self.grouped_pass(a, b, c, pass) => Some(y),
@@ -221,6 +222,48 @@ impl Native {
         let p = params(p.into_iter().chain([c.padding[1].0, c.padding[2].0, lh, lw, row(l)]));
         self.launch(self.conv_kernel("conv_fold"), &[raw(&out), cols.mem], p, len.div_ceil(self.0.driver.group()));
         Some(out)
+    }
+
+    /// On integrated GPUs, reuse four rows of eight outputs per item rather than
+    /// staging the image in shared memory. One work group reads a single set of filters.
+    fn strip_pass(&self, x: &Buf, weight: &Buf, c: &Convolution) -> Option<Buf> {
+        if !self.0.driver.slow_memory()
+            || c.size[0] != 1
+            || c.padding[0] != (0, 0)
+            || c.dilation != [1; 3]
+        {
+            return None;
+        }
+        let kernel = match (c.c / c.groups, c.out / c.groups, c.kernel, c.stride) {
+            (8, 8, [1, 3, 3], [1, 1, 1]) => "conv_eight",
+            (3, outputs, [1, 7, 7], [1, 2, 2]) if c.groups == 1 && outputs.is_multiple_of(8) => {
+                "conv_rgb"
+            }
+            _ => return None,
+        };
+        let [_, h, w] = c.size;
+        let [_, oh, ow] = c.windows()?;
+        let parts = (oh.div_ceil(4) * ow).div_ceil(self.0.driver.group());
+        let p = params([
+            0,
+            h,
+            w,
+            oh,
+            ow,
+            c.out,
+            parts,
+            c.groups,
+            c.padding[1].0,
+            c.padding[2].0,
+        ]);
+        let out = self.alloc(c.n * c.out * oh * ow);
+        self.launch(
+            self.conv_kernel(kernel),
+            &[out.mem, raw(x), raw(weight)],
+            p,
+            c.n * (c.out / 8) * parts,
+        );
+        Some(Arc::new(out))
     }
 
     /// Groups of few channels, over one or two axes.
