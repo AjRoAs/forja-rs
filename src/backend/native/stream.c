@@ -595,8 +595,10 @@ FN constexpr int less_bits(double most) { return most < 2147483648.0 ? 0 : 1 + l
         : "=r"((y)[0]), "=r"((y)[1]), "=r"((y)[2]), "=r"((y)[3]) : "r"((a)[0]), "r"((a)[1]), \
           "r"(b), "r"((c)[0]), "r"((c)[1]), "r"((c)[2]), "r"((c)[3]))
 
-// The weights that an item takes to the memory of the group. There: [half][run of 2][sixteen of rows][word][lane], words 2 and 3 with the
-// halves of the lanes swapped, so that the stores of a warp reach 32 banks; and scales and minima [half][run][which][row].
+// The weights that an item takes to the memory of the group. There: [half][run of 2][sixteen of rows][lane][word], and scales and minima
+// [half][run][which][sixteen of rows][lane / 4][row of the two of the lane]. So a warp gets what it multiplies with few loads, which counts
+// more than stores that share banks: that took 5 % off the time.
+#define BESIDE(r) ((r) / 16 * 16 + (r) % 8 * 2 + (r) / 8 % 2)
 template <int T, int TM, int TN, int J> struct Taken {
     static const int G = 32 * TM * TN, ROWS = TN * J * 16, MORE = (2 * J + TM - 1) / TM, D = SIXTEEN(T) ? 2 : 1, DS = D * (SHIFTS(T) ? 2 : 1);
     GLOBAL const ushort* w[MORE];
@@ -619,13 +621,13 @@ template <int T, int TM, int TN, int J> struct Taken {
             float d[2][2], l[2][2];
             raw[z].scales(s0, d, l);
             UNROLL for (int u = 0; u < 2; u++) {
-                idx* to = sw + (u * (TN * J) + r / 16) * 128 + r / 8 % 2 * 32;
+                idx* to = sw + (u * (TN * J) + r / 16) * 128 + r / 8 % 2;
                 idx at = r % 8 * 4 + c;
-                to[at] = SIGNED(T, raw[z].open(s0, u, 0));
-                to[(at ^ 16) + 64] = SIGNED(T, raw[z].open(s0, u, 1));
+                to[at * 4] = SIGNED(T, raw[z].open(s0, u, 0));
+                to[at * 4 + 2] = SIGNED(T, raw[z].open(s0, u, 1));
                 if (c == 0) UNROLL for (int q = 0; q < D; q++) {
-                    sd[(u * DS + q) * ROWS + r] = d[u][q];
-                    if (SHIFTS(T)) sd[(u * DS + D + q) * ROWS + r] = l[u][q];
+                    sd[(u * DS + q) * ROWS + BESIDE(r)] = d[u][q];
+                    if (SHIFTS(T)) sd[(u * DS + D + q) * ROWS + BESIDE(r)] = l[u][q];
                 }
             }
         }
@@ -655,12 +657,12 @@ template <int TM, int TN, int J> struct Taken<T_Q8_0, TM, TN, J> {
         UNROLL for (int z = 0; z < MORE; z++) {
             idx r = (t + z * G) / 8, i = t % 8;
             if (r >= ROWS) continue;
-            idx* to = sw + r / 16 * 128 + (r / 8 % 2 + i / 4 * 2) * 32 + ((r % 8 * 4 + i % 4) ^ (i / 4 * 16));
+            idx* to = sw + r / 16 * 128 + (r % 8 * 4 + i % 4) * 4 + (r / 8 % 2 + i / 4 * 2);
             to[0] = __funnelshift_rc(a[z][0], a[z][1], 16);
             to[TN * J * 128] = a[z][2];
             if (i == 0) {
-                sd[r] = wide((ushort)a[z][0]);
-                sd[ROWS + r] = wide((ushort)(d[z] >> 16));
+                sd[BESIDE(r)] = wide((ushort)a[z][0]);
+                sd[ROWS + BESIDE(r)] = wide((ushort)(d[z] >> 16));
             }
         }
     }
@@ -744,15 +746,25 @@ INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
     SYNC;
     for (idx unit = begin; unit < end; unit++) {
         const idx* bw = sw + unit % 2 * HALF_W + tn * (J * 128);
-        const float* bd = sd + unit % 2 * HALF_D + tn * (J * 16) + at;
+        const float* bd = sd + unit % 2 * HALF_D + tn * (J * 16) + at * 2;
         UNROLL for (int u = 0; u < 2; u++) {
             const uint4* bx = sx + (u * TM + tm) * (E * 32) + lane;
             const uint2* by = sy + (u * TM + tm) * (E * 32) + lane;
             idx w_[J][4], run = unit * 2 + u;
             float d[J][2][DS];
             wait<WARPS>(counts, lane, run + 1);
-            UNROLL for (int j = 0; j < J; j++) UNROLL for (int f = 0; f < 4; f++) w_[j][f] = bw[((u * TN * J + j) * 4 + f) * 32 + (f < 2 ? lane : lane ^ 16)];
-            UNROLL for (int j = 0; j < J; j++) UNROLL for (int f = 0; f < 2; f++) UNROLL for (int q = 0; q < DS; q++) d[j][f][q] = bd[(u * DS + q) * ROWS + j * 16 + f * 8];
+            UNROLL for (int j = 0; j < J; j++) {
+                uint4 four = ((const uint4*)bw)[(u * TN * J + j) * 32 + lane];
+                w_[j][0] = four.x;
+                w_[j][1] = four.y;
+                w_[j][2] = four.z;
+                w_[j][3] = four.w;
+                UNROLL for (int q = 0; q < DS; q++) {
+                    float2 two = *(const float2*)(bd + (u * DS + q) * ROWS + j * 16);
+                    d[j][0][q] = two.x;
+                    d[j][1][q] = two.y;
+                }
+            }
             UNROLL for (int e0 = 0; e0 < E; e0++) {
                 {
                     if (e0 == 2) wait<WARPS>(counts + WARPS, lane, run);
@@ -835,8 +847,8 @@ INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
 KERNEL __launch_bounds__(G, BY) name(GLOBAL float* o, GLOBAL float* o1, GLOBAL float* o2, GLOBAL const idx* a, WEIGHTS, GLOBAL float* rest, \
                                      GLOBAL idx* arrived, Params p) { \
     const int TM = X / 32, TN = S; \
-    SHARED idx sw[4 * TN * J * 128]; \
-    SHARED float sd[4 * TN * J * 16 * Taken<T, TM, TN, J>::DS]; \
+    SHARED __align__(16) idx sw[4 * TN * J * 128]; \
+    SHARED __align__(16) float sd[4 * TN * J * 16 * Taken<T, TM, TN, J>::DS]; \
     SHARED uint4 sx[2 * TM * 128]; \
     SHARED uint2 sy[2 * TM * 128]; \
     SHARED float ss[SHIFTS(T) ? 2 * TM * 32 * (SIXTEEN(T) ? 2 : 1) : 1]; \
