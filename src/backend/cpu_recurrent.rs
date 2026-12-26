@@ -5,6 +5,7 @@
 use super::cpu::{Ptr, exp_neg, typed};
 use super::simd::widest_fma;
 use super::{Buf, Cell, Recurrence, threads};
+use std::ops::Range;
 use std::prelude::v1::*;
 
 /// Units computed together, one per lane of the widest vectors.
@@ -73,7 +74,7 @@ fn product<const FMA: bool, const B: usize>(panel: &[Line], x: [&[f32]; B]) -> [
         return unsafe {
             match B {
                 1 => product_512::<B, 8>(panel, x),
-                2..=4 => product_512::<B, 2>(panel, x),
+                // One sum, so that a row gives the same bits in a group of 2, 4 or 8.
                 _ => product_512::<B, 1>(panel, x),
             }
         };
@@ -141,6 +142,10 @@ fn products<'a, const FMA: bool>(panel: &[Line], rows: usize, x: impl Fn(usize) 
         out[..4].copy_from_slice(&product::<FMA, 4>(panel, [x(0), x(1), x(2), x(3)]));
         b = 4;
     }
+    while b + 2 <= rows {
+        out[b..b + 2].copy_from_slice(&product::<FMA, 2>(panel, [x(b), x(b + 1)]));
+        b += 2;
+    }
     while b < rows {
         out[b] = product::<FMA, 1>(panel, [x(b)])[0];
         b += 1;
@@ -191,6 +196,9 @@ struct Step<'a> {
     /// What the products of the step multiply, the same number of values for each sequence, one after another. In the
     /// result they are a whole sequence apart, often a power of two, and pushed each other out of the first cache.
     near: &'a [f32],
+    /// The sequences to compute, of `batch` for each direction, and the directions.
+    rows: Range<usize>,
+    dirs: Range<usize>,
 }
 
 impl Step<'_> {
@@ -219,8 +227,8 @@ impl Step<'_> {
         let ([z, bias], first) = (self.given, panel * UNITS);
         let len = UNITS.min(n - first);
         let t = r.at(dir, self.step);
-        for b0 in (0..r.batch).step_by(ROWS) {
-            let rows = ROWS.min(r.batch - b0);
+        for b0 in self.rows.clone().step_by(ROWS) {
+            let rows = ROWS.min(self.rows.end - b0);
             let state = |b: usize| &self.near[(dir * r.batch + b0 + b) * n..][..n];
             let mut v = [[[0.0; UNITS]; ROWS]; 4];
             for (gate, v) in v.iter_mut().enumerate().take(g) {
@@ -310,8 +318,8 @@ impl Step<'_> {
         let after = self.step < r.time;
         let states = all * r.time * g * n;
         let extra = states + 3 * all * n;
-        for b0 in (0..r.batch).step_by(ROWS) {
-            let rows = ROWS.min(r.batch - b0);
+        for b0 in self.rows.clone().step_by(ROWS) {
+            let rows = ROWS.min(self.rows.end - b0);
             let mut carry = [[0.0; UNITS]; ROWS];
             if after {
                 let row = |b: usize| &self.near[(dir * r.batch + b0 + b) * g * n..][..g * n];
@@ -412,11 +420,34 @@ impl Step<'_> {
     }
 
     fn run(&self, back: bool) {
+        if self.rows.len() < self.r.batch || self.dirs.len() < self.r.dirs {
+            // Its thread has these sequences for itself.
+            return best(self, back, self.dirs.start * self.w.count, self.dirs.len() * self.w.count);
+        }
         let panels = self.r.dirs * self.w.count;
         let work = self.w.gates * self.w.inputs * UNITS * self.r.batch;
         let each = TASK.div_ceil(work.max(1)).min(panels);
         threads::run(panels.div_ceil(each), |i| best(self, back, i * each, each));
     }
+}
+
+/// Runs `f(rows, dirs)` over all sequences. Threads that share a step wait for each other after it, so each takes whole
+/// sequences instead if there is work for most threads and the weights stay in its second cache. Groups are even
+/// because [`products`] adds the last row of an odd number in another order.
+fn by_sequences(r: &Recurrence, f: impl Fn(Range<usize>, Range<usize>) + Sync) {
+    const CACHED: usize = 1 << 17;
+    let threads = crate::rayon::current_num_threads();
+    let weights = r.cell.gates() * r.hidden * r.hidden;
+    let per = (r.sequences().div_ceil(threads)).next_multiple_of(2).min(r.batch.max(1));
+    let groups = r.batch.div_ceil(per.max(1));
+    let tasks = groups * r.dirs;
+    if threads == 1 || weights > CACHED || tasks * 4 < threads * 3 || weights * per * r.time < TASK {
+        return f(0..r.batch, 0..r.dirs);
+    }
+    threads::run(tasks, |i| {
+        let (dir, first) = (i / groups, i % groups * per);
+        f(first..(first + per).min(r.batch), dir..dir + 1);
+    });
 }
 
 #[inline(always)]
@@ -436,16 +467,18 @@ pub(super) fn recurrent(z: &[f32], w: &[f32], bias: &[f32], state: [&[f32]; 2], 
             states[(k + 1) * len..][..len].copy_from_slice(&from[..len]);
         }
         let out = Ptr(out.as_mut_ptr());
-        let mut near = Vec::with_capacity(all * n);
-        for step in 0..r.time {
-            near.clear();
-            for row in 0..all {
-                let at = step.checked_sub(1).map_or(all * (r.time + 2) + row, |s| row * r.time + r.at(row / r.batch, s));
-                // SAFETY: a state of the result, written before this step, and no task is running.
-                near.extend_from_slice(unsafe { out.part(at * n, n) });
+        by_sequences(&r, |rows, dirs| {
+            let mut near = vec![0.0; all * n];
+            for step in 0..r.time {
+                for row in dirs.clone().flat_map(|d| rows.clone().map(move |b| d * r.batch + b)) {
+                    let at = step.checked_sub(1).map_or(all * (r.time + 2) + row, |s| row * r.time + r.at(row / r.batch, s));
+                    // SAFETY: a state of a sequence of this task, written before this step.
+                    near[row * n..][..n].copy_from_slice(unsafe { out.part(at * n, n) });
+                }
+                let (rows, dirs) = (rows.clone(), dirs.clone());
+                Step { r, step, w: &panels, given: [z, bias], out: &out, near: &near, rows, dirs }.run(false);
             }
-            Step { r, step, w: &panels, given: [z, bias], out: &out, near: &near }.run(false);
-        }
+        });
     })
 }
 
@@ -456,23 +489,60 @@ pub(super) fn recurrent_grad(kept: &[f32], w: &[f32], grad: &[f32], r: Recurrenc
         let out = Ptr(out.as_mut_ptr());
         let (all, g) = (r.sequences(), r.cell.gates());
         let extra = all * (r.time * g + 3);
-        let mut near = Vec::with_capacity(all * g * n);
-        for step in (0..=r.time).rev() {
-            near.clear();
-            for row in (0..all).filter(|_| step < r.time) {
-                let place = row * r.time + r.at(row / r.batch, step);
-                // SAFETY: gradients of the step after this one, already written, and no task is running.
-                unsafe {
-                    if r.cell == Cell::Gru {
-                        // What reached the product of the last gate went through the reset gate.
-                        near.extend_from_slice(out.part(place * g * n, 2 * n));
-                        near.extend_from_slice(out.part((extra + place) * n, n));
-                    } else {
-                        near.extend_from_slice(out.part(place * g * n, g * n));
+        by_sequences(&r, |rows, dirs| {
+            let mut near = vec![0.0; all * g * n];
+            for step in (0..=r.time).rev() {
+                let mine = dirs.clone().flat_map(|d| rows.clone().map(move |b| d * r.batch + b));
+                for row in mine.filter(|_| step < r.time) {
+                    let place = row * r.time + r.at(row / r.batch, step);
+                    let to = &mut near[row * g * n..][..g * n];
+                    // SAFETY: gradients of the step after this one, already written, of a sequence of this task.
+                    unsafe {
+                        to.copy_from_slice(out.part(place * g * n, g * n));
+                        if r.cell == Cell::Gru {
+                            // What reached the product of the last gate went through the reset gate.
+                            to[2 * n..].copy_from_slice(out.part((extra + place) * n, n));
+                        }
                     }
                 }
+                let (rows, dirs) = (rows.clone(), dirs.clone());
+                Step { r, step, w: &panels, given: [kept, grad], out: &out, near: &near, rows, dirs }.run(true);
             }
-            Step { r, step, w: &panels, given: [kept, grad], out: &out, near: &near }.run(true);
-        }
+        });
     })
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+
+    /// Whole sequences to a thread or panels of a step, a layer gives the same bits.
+    #[test]
+    fn threads_do_not_change_the_bits() {
+        let some = |n: usize, k: usize| (0..n).map(|i| ((i * 7919 + k) % 2003) as f32 / 1000.0 - 1.0).collect::<Vec<f32>>();
+        for cell in [Cell::Tanh, Cell::Gru, Cell::Lstm] {
+            for batch in [1, 5, 14, 16] {
+                for dirs in [1, 2] {
+                    let (time, hidden, g) = (7, 40, cell.gates());
+                    let r = Recurrence { cell, batch, time, hidden, dirs, reverse: false, keep: true };
+                    let all = r.sequences();
+                    let (z, w) = (some(all * time * g * hidden, 1), some(dirs * g * hidden * hidden, 2));
+                    let (bias, h, c) = (some(dirs * 2 * g * hidden, 3), some(all * hidden, 4), some(all * hidden, 5));
+                    let turned = some(dirs * g * hidden * hidden, 6);
+                    let grad = some(all * hidden * (time + 2), 7);
+                    let run = |threads: usize| {
+                        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                        pool.install(|| {
+                            let kept = recurrent(&z, &w, &bias, [&h, &c], r);
+                            let back = recurrent_grad(crate::backend::cpu::data(&kept), &turned, &grad, r);
+                            let bits = |b: &Buf, n: usize| crate::backend::cpu::data(b)[..n].iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                            (bits(&kept, r.words()), bits(&back, r.grad_words()))
+                        })
+                    };
+                    let one = run(1);
+                    assert!([2, 3, 4, 10].into_iter().all(|t| run(t) == one), "{batch} sequences, {dirs} directions");
+                }
+            }
+        }
+    }
 }
