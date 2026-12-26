@@ -55,7 +55,8 @@ python scripts/ops_ggml.py LLAMA_CPP target/release/examples/ggml cuda:0 cuda
 
 - **Nada se mide sin comprobarlo antes.** Con `--check` los scripts repiten las entradas de forja (`scripts/ops_common.py` copia
   su generador de números) y comparan el número de elementos, la media, la media sin signo y 64 valores. Solo las filas que
-  coinciden tienen tiempo. Las tolerancias están en `LOOSE`; con TF32 son diez veces mayores.
+  coinciden tienen tiempo. Con generadores aleatorios distintos se comparan las dos medias, no cada muestra. `WRITERS`
+  compara solo la media sin signo y `SIGNS` admite cambios de signo. Las tolerancias están en `LOOSE`; con TF32 son diez veces mayores.
 - `ops_turns.py` reparte las filas en turnos de `bench_quiet.py --final` y guarda el mejor tiempo de cada una. Hay que repetir con
   `--all` hasta que casi ninguna fila mejore, también en CUDA: con compiladores en marcha `relu` en JAX salió en 0,52 ms, y sin
   ellos en 0,38. En la última ronda mejoraban más de un 5 %: en CUDA 0 filas de CuPy, 4 de Burn, 11 de ONNX Runtime y 27 de JAX; en la CPU
@@ -82,7 +83,11 @@ python scripts/ops_ggml.py LLAMA_CPP target/release/examples/ggml cuda:0 cuda
   unas 30 filas (0,1 del mayor en una capa): sale como «distinto». Todo apunta a ggml, porque forja coincide con ggml en la CPU
   (5e-7) y en Vulkan (4e-3).
 - **Vulkan en la Radeon 880M:** ggml b13548 y forja (`c2f8bd4`) en `gpu:1`, ambos RADV GFX1150, dos rondas el 26-12-2026.
-  `python scripts/ops_ggml.py LLAMA_CPP target/release/examples/ggml gpu:1 vulkan-880m`. Falta Burn.
+  `python scripts/ops_ggml.py LLAMA_CPP target/release/examples/ggml gpu:1 vulkan-880m`.
+  En Burn (`vulkan-880m`, Mesa 25.2.8), cuatro comprobaciones de `grad conv2d` provocaron reinicios del anillo gráfico
+  de amdgpu (`ring gfx_0.0.0 timeout`): 3×3 con 2×320×64×64 y 1×512×128×128, 1×1 con 16×256×56×56 y 3×3 dilatada
+  con 8×256×64×64. Figuran como «falla». **No repetirlas**: `burn_ops` excluye todos los `grad conv` en esa GPU,
+  incluso con filtro explícito y `--values`. Las otras seis filas de esa familia quedan «sin medir» por precaución.
 
 ## PyTorch en la Radeon 880M
 

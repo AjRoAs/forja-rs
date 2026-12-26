@@ -60,12 +60,18 @@ impl<const D: usize> Row for (Tensor<D>, Tensor<D>) {
 
 struct Bench {
     filter: Vec<String>,
+    radeon: bool,
     values: bool,
     d: Device,
 }
 
 impl Bench {
     fn wants(&self, name: &str) -> bool {
+        // Burn 0.23.0-pre.4 repeatedly reset the gfx ring on RADV GFX1150.
+        // Skip even explicit filters, including during --values checks.
+        if self.radeon && name.starts_with("grad conv") {
+            return false;
+        }
         let fits = |f: &String| {
             f.strip_suffix('$')
                 .map_or(name.starts_with(f.as_str()), |f| name == f)
@@ -184,7 +190,8 @@ fn main() {
     let (flags, args): (Vec<String>, Vec<String>) =
         std::env::args().skip(1).partition(|a| a.starts_with("--"));
     let mut args = args.into_iter();
-    let d = match args.next().as_deref() {
+    let target = args.next();
+    let d = match target.as_deref() {
         Some("cuda") => Device::cuda(0),
         Some("vulkan-rtx") => Device::vulkan(burn::tensor::DeviceKind::DiscreteGpu(0)),
         Some("vulkan-880m") => Device::vulkan(burn::tensor::DeviceKind::IntegratedGpu(0)),
@@ -194,6 +201,7 @@ fn main() {
     eprintln!("{d:?} {:?}", d.description());
     let b = Bench {
         filter: args.collect(),
+        radeon: target.as_deref() == Some("vulkan-880m"),
         values: flags.iter().any(|f| f == "--values"),
         d,
     };
