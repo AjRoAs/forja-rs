@@ -26,6 +26,13 @@ const NEIGHBOURS: usize = 8;
 const ROPE_FIRST: usize = 16;
 const ONE_PLACE: usize = 32;
 
+/// Whether `prompt_rows` can turn these pairs: each lane has 2 or 4 values in a row.
+fn pairs_fit(s: &AttentionStep) -> bool {
+    s.rope
+        .as_ref()
+        .is_none_or(|r| r.interleaved || r.pairs.is_multiple_of(4))
+}
+
 impl Native {
     pub(super) fn decoder_kernel(&self, name: &str) -> Option<usize> {
         self.kernel_named(name, |name| Kernel {
@@ -56,17 +63,19 @@ impl Native {
             return None;
         }
         let before = match s.at {
-            Places::After(before) if self.attends(n, d, dtype) => Some(before),
+            Places::After(before) if self.attends(n, d, dtype) && pairs_fit(s) => Some(before),
             Places::After(_) => return None,
             _ => None,
         };
-        let kernel = self.decoder_kernel(if before.is_some() {
-            "prompt_rows"
-        } else if dtype == DType::F16 {
-            "attend_step_f16"
+        let kernel = if before.is_some() {
+            self.prompt_kernel("prompt_rows", d)
         } else {
-            "attend_step_f32"
-        })?;
+            self.decoder_kernel(if dtype == DType::F16 {
+                "attend_step_f16"
+            } else {
+                "attend_step_f32"
+            })
+        }?;
         let [q, k, v] = s.qkv.map(raw);
         let mut p = params([n, heads, kv_heads, room, d]);
         p[5] = scale.to_bits();
@@ -102,7 +111,11 @@ impl Native {
         let mut mems = vec![out.mem, q, k, v, raw(keys), raw(values)];
         mems.extend(before.is_none().then_some(at));
         mems.extend(biases.into_iter().chain(norms).chain(tables));
-        self.launch(kernel, &mems, p, heads * n);
+        let groups = match before {
+            Some(_) => (n * (heads + kv_heads)).div_ceil(prompt::WARPS),
+            None => heads * n,
+        };
+        self.launch(kernel, &mems, p, groups);
         if let Some(before) = before {
             return self.prompt_attention(&out, [keys, values], &s.rows, before);
         }

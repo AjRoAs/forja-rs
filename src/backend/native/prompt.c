@@ -4,7 +4,9 @@
 // at a time, in two halves. The tensor cores multiply f16 and add up in f32: a query goes in two halves whose sum has 22 bits, and so do the
 // weights of the values, so that nothing is lost against products in f32. The scores never leave the registers: those of 8 keys are, lane by
 // lane, half of what the product with the values takes. Sums are kept relative to the largest score so far, as in `attend`.
-#define KEYS 32
+// The best of 16, 32 and 64 on the RTX 5060 Ti for each size of head.
+#define KEYS_OF(d) ((d) == 128 ? 16 : 32)
+#define KEYS KEYS_OF(DIM)
 #define WARPS 8
 #define MMA_F16(c, a, b) \
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};" \
@@ -142,9 +144,92 @@ DOF void attend_prompt(float* o, const float* q, const ushort* keys, const ushor
 }
 #define PROMPT(DIM) \
 KERNEL __launch_bounds__(32 * WARPS, 1) attend_prompt_##DIM(float* o, const float* q, const ushort* keys, const ushort* values, Params p) { \
-    __shared__ __align__(16) idx sk[2 * KEYS / 8 * DIM / 16 * 64]; \
-    __shared__ __align__(16) idx sv[2 * KEYS / 16 * DIM / 8 * 64]; \
+    __shared__ __align__(16) idx sk[2 * KEYS_OF(DIM) / 8 * DIM / 16 * 64]; \
+    __shared__ __align__(16) idx sv[2 * KEYS_OF(DIM) / 16 * DIM / 8 * 64]; \
     attend_prompt<DIM>(o, q, keys, values, p, sk, sv); \
 }
 PROMPT(64)
 PROMPT(128)
+
+// What `v[6]` says there is, as in decoder.c.
+#define HAS_BIAS 1
+#define HAS_NORM 2
+#define HAS_ROPE 4
+#define NEIGHBOURS 8
+#define ROPE_FIRST 16
+
+// Rounded before it is added to anything.
+DOF float square(float x) { float y; asm("mul.rn.f32 %0, %1, %1;" : "=f"(y) : "f"(x)); return y; }
+
+// The rows of a prompt before `attend_prompt`: the queries as [heads, n, d], and the keys and values in the cache. A warp for each vector, PER
+// values in a row per lane, so that nothing waits at a barrier. The bits are those of `attend_step`: the squares add up in the order of
+// `team_reduce`, 16 in a row and then those sums.
+//
+// v: queries of a head, heads, key heads, room, d, -, what there is, pairs of the rotation, eps, the first row to write.
+template <int DIM>
+DOF void prompt_rows(float* o, const float* q, const float* k, const float* v, ushort* keys, ushort* values, const float* bq, const float* bk,
+                     const float* bv, const float* nq, const float* nk, const float* c, const float* s, Params p) {
+    const int PER = DIM / 32, LANES = 16 / PER;
+    idx n = p.v[0], heads = p.v[1], kv = p.v[2], flags = p.v[6], pairs = p.v[7], lane = LOCAL_ID % 32;
+    idx at = GROUP_ID * WARPS + LOCAL_ID / 32, i = at / (heads + kv), h = at % (heads + kv), j = lane * PER;
+    if (i >= n) return;
+    bool query = h < heads;
+    if (!query) h -= heads;
+    const float *from = query ? q + (i * heads + h) * DIM : k + (i * kv + h) * DIM, *bias = query ? bq : bk, *weight = query ? nq : nk;
+    float x[PER], z[PER], w[PER], cs[PER], sn[PER];
+    idx second[PER];
+    UNROLL for (int f = 0; f < PER; f++) {
+        x[f] = from[j + f];
+        if (!query) z[f] = v[(i * kv + h) * DIM + j + f];
+        if (flags & HAS_NORM) w[f] = weight[j + f];
+        second[f] = flags & NEIGHBOURS ? f % 2 : j + f >= pairs;
+        if ((flags & HAS_ROPE) && j + f < 2 * pairs) {
+            idx a = i * pairs + (flags & NEIGHBOURS ? (j + f) / 2 : (j + f) % pairs);
+            cs[f] = c[a];
+            sn[f] = s[a];
+        }
+    }
+    if (flags & HAS_BIAS) UNROLL for (int f = 0; f < PER; f++) {
+        x[f] = x[f] + bias[h * DIM + j + f];
+        if (!query) z[f] = z[f] + bv[h * DIM + j + f];
+    }
+    for (int step = 0; step < 2; step++) {
+        if ((flags & HAS_ROPE) && step == (flags & ROPE_FIRST ? 0 : 1)) {
+            float y[PER];
+            idx away = pairs / PER, other = j >= pairs ? lane - away : lane + away;
+            UNROLL for (int f = 0; f < PER; f++) y[f] = flags & NEIGHBOURS ? x[f ^ 1] : __shfl_sync(0xFFFFFFFFu, x[f], other);
+            UNROLL for (int f = 0; f < PER; f++)
+                if (j + f < 2 * pairs) x[f] = second[f] ? x[f] * cs[f] + y[f] * sn[f] : x[f] * cs[f] - y[f] * sn[f];
+        }
+        if ((flags & HAS_NORM) && step == (flags & ROPE_FIRST ? 1 : 0)) {
+            float sum = 0.0f;
+            UNROLL for (int l = 0; l < LANES; l++) {
+                float before = l == 0 ? 0.0f : __shfl_sync(0xFFFFFFFFu, sum, (lane - 1) % 32);
+                if (lane % LANES == l) {
+                    UNROLL for (int f = 0; f < PER; f++) sum = l + f == 0 ? square(x[f]) : (f == 0 ? before : sum) + square(x[f]);
+                }
+            }
+            float all = __shfl_sync(0xFFFFFFFFu, sum, LANES - 1);
+            UNROLL for (int l = 1; l < DIM / 16; l++) all += __shfl_sync(0xFFFFFFFFu, sum, l * LANES + LANES - 1);
+            float r = 1.0f / sqrtf(all / (float)DIM + AS_FLOAT(p.v[8]));
+            UNROLL for (int f = 0; f < PER; f++) x[f] = x[f] * r * w[f];
+        }
+    }
+    if (query) {
+        UNROLL for (int f = 0; f < PER; f++) o[(h * n + i) * DIM + j + f] = x[f];
+    } else {
+        idx to = (h * p.v[3] + p.v[9] + i) * DIM + j;
+        UNROLL for (int f = 0; f < PER; f++) {
+            keys[to + f] = (ushort)f16_from_bits(AS_BITS(x[f]));
+            values[to + f] = (ushort)f16_from_bits(AS_BITS(z[f]));
+        }
+    }
+}
+#define ROWS_OF(DIM) \
+KERNEL __launch_bounds__(32 * WARPS, 4) prompt_rows_##DIM(float* o, const float* q, const float* k, const float* v, ushort* keys, ushort* values, \
+                                                       const float* bq, const float* bk, const float* bv, const float* nq, const float* nk, \
+                                                       const float* c, const float* s, Params p) { \
+    prompt_rows<DIM>(o, q, k, v, keys, values, bq, bk, bv, nq, nk, c, s, p); \
+}
+ROWS_OF(64)
+ROWS_OF(128)
