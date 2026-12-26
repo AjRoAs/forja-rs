@@ -266,6 +266,43 @@ fn entries_of_an_axis() {
     }
 }
 
+/// A hint of repeated destinations must not change the result. Alternate strips that
+/// repeat, only look repeated (including a return to a previous row), and never repeat.
+#[test]
+fn scatter_runs_are_only_a_hint() {
+    let (_one, devices) = devices();
+    let (outer, n, m, inner) = (2, 67, 39, 1024);
+    let shape = [outer, n, inner];
+    let part = [outer, m, inner];
+    let own: Vec<_> = (0..outer * n * inner).map(|i| (i % 31) as f32).collect();
+    let values: Vec<_> = (0..outer * m * inner).map(|i| (i % 101) as f32 - 50.0).collect();
+    let mut idx = Vec::new();
+    let mut sum = own.clone();
+    let mut put = own.clone();
+    for (i, &v) in values.iter().enumerate() {
+        let col = i % inner;
+        let row = i / inner % m;
+        let shift = match col / 256 {
+            0 => 0,
+            1 if (5..29).contains(&row) => row % 3,
+            1 => 0,
+            _ => row,
+        };
+        let at = (col + shift) % n;
+        idx.push(at as i32 - n as i32);
+        let dst = (i / (inner * m) * n + at) * inner + col;
+        put[dst] = v;
+        sum[dst] += v;
+    }
+    for dev in &devices {
+        let x = Tensor::from_vec(own.clone(), &shape, dev);
+        let v = Tensor::from_vec(values.clone(), &part, dev);
+        let at = Tensor::from_i32(idx.clone(), &part, dev);
+        bits("replace runs", &x.scatter_along_axis(1, &at, &v, false), &shape, &put);
+        bits("add runs", &x.scatter_along_axis(1, &at, &v, true), &shape, &sum);
+    }
+}
+
 /// Rows, values and columns around what a group holds of them, in each layout, against a loop.
 #[test]
 fn scatters_of_every_size() {

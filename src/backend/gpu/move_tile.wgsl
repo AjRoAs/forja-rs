@@ -23,6 +23,36 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) groups
     let n = p[0]; let m = p[1]; let inner = p[2]; let op = p[3]; let columns = p[4]; let width = p[5];
     let w = lane % width; let r = lane / width; let rows = 256u / width;
     let col = (group.y * groups.x + group.x) * width + w;
+    // All tiles of a full strip consult the same indices. If they suggest long runs,
+    // the first group streams the strip; each lane still handles every change of row.
+    let start = (group.y * groups.x + group.x) * width;
+    let strip = start & ~255u;
+    let probe = strip / inner * m * inner + strip % inner;
+    if (lane == 0u) {
+        into[0] = 0u;
+        if (start < columns && inner % 256u == 0u && m >= 8u && (op == 0u || op == 3u)) {
+            into[0] = u32(b[probe] == b[probe + inner] && b[probe + 255u] == b[probe + (m - 1u) * inner + 255u]);
+        }
+    }
+    if (workgroupUniformLoad(&into[0]) != 0u) {
+        if (start != strip) { return; }
+        let dst = strip / inner * n * inner + strip % inner + lane;
+        let src = probe + lane;
+        for (var j = 0u; j < n; j++) { o[dst + j * inner] = a[dst + j * inner]; }
+        var last = dst + wrap(b[src], n) * inner;
+        var acc = o[last];
+        for (var k = 0u; k < m; k++) {
+            let at = dst + wrap(b[src + k * inner], n) * inner;
+            if (at != last) {
+                o[last] = acc;
+                acc = o[at];
+                last = at;
+            }
+            acc = combine(op, acc, c[src + k * inner]);
+        }
+        o[last] = acc;
+        return;
+    }
     let live = col < columns;
     let base = col / inner * n * inner + col % inner;
     let first = col / inner * m * inner + col % inner;

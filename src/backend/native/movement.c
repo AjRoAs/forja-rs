@@ -489,6 +489,32 @@ KERNEL move_tile(GLOBAL idx *o, GLOBAL const idx *a, GLOBAL const int *b, GLOBAL
     idx n = PARAM(0), m = PARAM(1), inner = PARAM(2), op = PARAM(3), columns = PARAM(4), width = PARAM(5);
     idx lane = LOCAL_ID, w = lane % width, r = lane / width, rows = GROUP / width, col = GROUP_ID * width + w;
     if (GROUP_ID * width >= columns) return;
+    // Neighbouring tiles sample the same immutable indices. For long runs one group
+    // can stream the strip in order, keeping the current destination in a register.
+    // This is only a hint: flush every change, including returns to an earlier row.
+    if (inner % GROUP == 0 && m >= 8 && (op == 0 || op == 3)) {
+        idx strip = GROUP_ID * width / GROUP * GROUP;
+        idx sample = strip / inner * m * inner + strip % inner;
+        if (b[sample] == b[sample + inner] && b[sample + GROUP - 1] == b[sample + (m - 1) * inner + GROUP - 1]) {
+            if (GROUP_ID * width != strip) return;
+            idx base = strip / inner * n * inner + strip % inner + lane, from = sample + lane;
+            idx j = 0;
+            for (; j + 4 <= n; j += 4) COPY4(j)
+            for (; j < n; ++j) o[base + j * inner] = a[base + j * inner];
+            idx last = TARGET(0), acc = o[last];
+            for (idx k = 0; k < m; ++k) {
+                idx target = TARGET(k), x = c[from + k * inner];
+                if (last != target) {
+                    o[last] = acc;
+                    acc = o[target];
+                    last = target;
+                }
+                acc = op == 3 ? x : AS_BITS(AS_FLOAT(acc) + AS_FLOAT(x));
+            }
+            o[last] = acc;
+            return;
+        }
+    }
     int live = col < columns;
     idx base = col / inner * n * inner + col % inner, first = col / inner * m * inner + col % inner;
     if (live) for (idx j = r; j < n; j += rows) tile[j * width + w] = a[base + j * inner];
