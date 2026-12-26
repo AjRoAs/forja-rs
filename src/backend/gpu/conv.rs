@@ -8,6 +8,13 @@
 use super::*;
 use crate::backend::planar::Planar;
 
+/// What the names of the products start with. They keep their indices inside the operands, end their
+/// loops and write their shared memory before they read it: see [`Gpu::pipeline`]. Without the checks
+/// of wgpu they take 5 % less time.
+pub(super) const IN_PLACE: &str = "conv2d_";
+/// Invocations of a simple kernel that take as long as a group of the products, which goes through
+/// all the channels or windows.
+pub(super) const PRODUCTS: usize = 1 << 16;
 /// Work items per side of a workgroup of the products.
 const SIDE: usize = 8;
 /// The same along the pixels and the tiles of filters. Two tiles or less would leave most of a square
@@ -38,6 +45,14 @@ const GRAD_PART: usize = 64;
 /// to 512 channels, 3x3, RTX 5060 Ti); with fewer than these the sum of the parts costs more than that.
 const LARGE_PARTS: usize = 3;
 const LARGE_PART: usize = 512;
+/// Work items of a kernel gradient that an RTX 5060 Ti runs at the same time, 6 groups in each of its 36
+/// units. As many parts as give exactly these take up to 1.8 times less than one part more or less (128 to
+/// 256 channels, 3x3), whose last groups start when the others end.
+const IN_FLIGHT: usize = 13824;
+/// Work items that share the windows of a row when no number of parts gives [`IN_FLIGHT`], and how many of
+/// their sums they join at a time. More would take shared memory from groups that could run meanwhile.
+const LANES: usize = 8;
+const JOINED: usize = 2;
 
 /// `(size, step)` of the axes of a plane, and where it starts.
 #[derive(Clone, Copy)]
@@ -112,6 +127,30 @@ impl Launch {
 pub(super) fn is_small(c: &Planar) -> bool {
     let words = c.n * c.windows().iter().product::<usize>() * c.c * c.kernel[0] * c.kernel[1];
     words <= FEW || c.out == 0
+}
+
+/// Whether [`LANES`] work items get about as many windows each from rows of `lw`, and enough of them.
+fn shares_rows(lw: usize) -> bool {
+    lw >= 3 * LANES && lw.next_multiple_of(LANES) * 8 <= lw * 9
+}
+
+/// Parts of the `count` windows, in rows of `lw`, for a kernel gradient of so many work items, and how many
+/// of these share each of them.
+fn grad_parts(items: usize, count: usize, lw: usize, integrated: bool) -> [usize; 2] {
+    // A small kernel leaves the GPU idle: the windows are then cut, and summed after.
+    let parts = (GRAD_ITEMS / items).clamp(1, count.div_ceil(GRAD_PART));
+    let full = IN_FLIGHT / items;
+    if integrated {
+        [parts, 1]
+    } else if IN_FLIGHT.is_multiple_of(items) && count >= full * LARGE_PART {
+        [full, 1]
+    } else if shares_rows(lw) && items * LANES >= IN_FLIGHT {
+        [1, LANES]
+    } else if parts == 1 && count >= LARGE_PARTS * LARGE_PART {
+        [LARGE_PARTS, 1]
+    } else {
+        [parts, 1]
+    }
 }
 
 /// Images, input channels and filters when every group is an image of its own.
@@ -243,21 +282,17 @@ impl Gpu {
         let grad = self.pack_image(g, [n, to], [lh, lw], [lh, lw], [0; 2]);
         let items = c.groups * fours.div_ceil(tiles) * blocks.div_ceil(2) * taps;
         let count = c.n * lh * lw;
-        // A small kernel leaves the GPU idle: the windows are then cut, and summed after.
-        let mut parts = (GRAD_ITEMS / items).clamp(1, count.div_ceil(GRAD_PART));
-        if parts == 1 && !self.integrated && count >= LARGE_PARTS * LARGE_PART {
-            parts = LARGE_PARTS;
-        }
+        let [parts, lanes] = grad_parts(items, count, lw, self.integrated);
         let step = count.div_ceil(parts);
         let parts = count.div_ceil(step);
-        let size = grid(parts * items);
+        let size = grid(parts * items * lanes);
         let words = c.out * from * taps;
-        let mut params = vec![size[0] as usize * GROUP, parts * items, taps, blocks, fours, c.groups];
+        let mut params = vec![size[0] as usize * GROUP, parts * items * lanes, taps, blocks, fours, c.groups];
         params.extend([step, count, lh, lw, c.stride[0] * pw, c.stride[1], ph * pw]);
         params.extend([c.kernel[1], c.dilation[0] * pw, c.dilation[1], to, from, words]);
         let y = self.run(
-            &format!("conv2d_weight_{tiles}"),
-            || weight_grad(tiles),
+            &format!("{IN_PLACE}weight_{tiles}{}", if lanes > 1 { "_lanes" } else { "" }),
+            || weight_grad(tiles, lanes > 1),
             &[raw(&image), raw(&grad)],
             params.into_iter().map(|v| v as u32).collect(),
             parts * words,
@@ -285,7 +320,7 @@ impl Gpu {
         let params = params.into_iter().map(|v| v as u32).collect();
         let inputs = [raw(image), raw(kernel)];
         let plain = walks.len() == 1 && w.taps.cols.1 == 1 && w.kernel.is_dense() && w.result.is_dense();
-        let key = format!("conv2d_{}{}{}", l.tiles, if plain { "_plain" } else { "" }, if l.line { "_line" } else { "" });
+        let key = format!("{IN_PLACE}{}{}{}", l.tiles, if plain { "_plain" } else { "" }, if l.line { "_line" } else { "" });
         self.run_into(&key, || product(l.tiles, plain, sides(l.line)), raw(out), &inputs, params, l.size);
     }
 
@@ -405,16 +440,22 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
     }
     if plain {
         s += "    var k = start + low * p[9] * 4u;\n";
+    } else {
+        // From a tap to the next one, and from the last one of a row to the next row, in the kernel and
+        // in the image.
+        s += "    let next_k = 4u * p[w0 + 19u]; let turn_k = 4u * p[w0 + 17u] - (kw - 1u) * next_k;\n";
+        s += "    let next_x = p[w0 + 14u]; let turn_x = p[w0 + 12u] - (kw - 1u) * next_x;\n";
     }
-    s += "    for (var b = low; b < min(blocks, low + p[3]); b++) {\n    for (var u = 0u; u < kh; u++) {\n";
+    s += "    for (var b = low; b < min(blocks, low + p[3]); b++) {\n";
     let halves = |line: &dyn Fn(usize) -> String| (0..count / 4).map(line).collect::<String>();
-    if !plain {
-        s += "    var k = start + (b * p[9] + u * p[w0 + 17u]) * 4u;\n";
-        s += &halves(&|h| format!("    var at{h} = corner{h} + b * p[7] + u * p[w0 + 12u];\n"));
-    }
-    s += "    for (var v = 0u; v < kw; v++) {\n";
     if plain {
+        s += "    for (var u = 0u; u < kh; u++) {\n    for (var v = 0u; v < kw; v++) {\n";
         s += &halves(&|h| format!("        let at{h} = corner{h} + b * p[7] + u * p[w0 + 12u] + v;\n"));
+    } else {
+        // A single loop: with one for the rows and another inside, it takes a tenth more.
+        s += "    var k = start + b * p[9] * 4u; var v = 0u;\n";
+        s += &halves(&|h| format!("    var at{h} = corner{h} + b * p[7];\n"));
+        s += "    for (var tap = 0u; tap < kh * kw; tap++) {\n";
     }
     for t in 0..tiles {
         for i in 0..if single { 1 } else { 4 } {
@@ -434,12 +475,13 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
         }
     }
     if plain {
-        s += "        k += 4u;\n";
+        s += "        k += 4u;\n    }\n";
     } else {
-        s += "        k += 4u * p[w0 + 19u];\n";
-        s += &halves(&|h| format!("        at{h} += vec4<u32>(p[w0 + 14u]);\n"));
+        s += "        v++; let turn = v == kw; if (turn) { v = 0u; }\n";
+        s += "        k += select(next_k, turn_k, turn); let hop = vec4<u32>(select(next_x, turn_x, turn));\n";
+        s += &halves(&|h| format!("        at{h} += hop;\n"));
     }
-    s += "    }\n    }\n    }\n    let base = whole * out * p[8] + p[w0 + 5u];\n    let count = min(p[0] - across, l - first);\n";
+    s += "    }\n    }\n    let base = whole * out * p[8] + p[w0 + 5u];\n    let count = min(p[0] - across, l - first);\n";
     for j in 0..count {
         let (h, lane) = (j / 4, j % 4);
         let to = if plain {
@@ -466,30 +508,23 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_id) t: v
 }
 
 /// The kernel gradient from the packed image `x` and output gradient `grad`: `r` tile by filter by
-/// block holds the sums for 4 channels.
-fn weight_grad(tiles: usize) -> String {
+/// block holds the sums for 4 channels. With `shared`, [`LANES`] neighbouring work items take turns with
+/// the windows of a row, so that together they read few cache lines, and join their sums at the end.
+fn weight_grad(tiles: usize, shared: bool) -> String {
     let filters = 4 * tiles;
-    let each = |line: &dyn Fn(usize, usize, usize) -> String| -> String {
-        (0..2 * filters).map(|e| line(e / 2 / 4, e / 2 % 4, e % 2)).collect()
-    };
-    let sums = each(&|t, f, b| format!("var r{t}{f}{b} = vec4<f32>();\n"));
+    let name = |e: usize| format!("r{}{}{}", e / 8, e / 2 % 4, e % 2);
+    let sums: String = (0..2 * filters).map(|e| format!("var {} = vec4<f32>();\n", name(e))).collect();
     let more: String = (1..tiles)
         .map(|t| format!("// Past the last filter, a tile repeats the first one and is not written.\nlet next{t} = select(0u, {t}u * area, tile + {t}u < p[4]);\n"))
         .collect();
     let loads: String = (0..tiles)
         .map(|t| format!("let g{t} = grad[to{}];\n", if t > 0 { format!(" + next{t}") } else { String::new() }))
         .collect();
-    let adds = each(&|t, f, b| format!("r{t}{f}{b} = fma(vec4<f32>(g{t}[{f}]), v{b}, r{t}{f}{b});\n"));
-    let writes: String = (0..filters)
-        .map(|f| {
-            format!("put(row + {f}u * step, tile * 4u + {f}u, block * 4u, r{t}{e}0, r{t}{e}1);\n", t = f / 4, e = f % 4)
-        })
+    let adds: String = (0..2 * filters)
+        .map(|e| format!("{0} = fma(vec4<f32>(g{1}[{2}]), v{3}, {0});\n", name(e), e / 8, e / 2 % 4, e % 2))
         .collect();
-    elementwise(
-        "f32",
-        &[("x", "vec4<f32>"), ("grad", "vec4<f32>")],
-        &format!(
-            "let pairs = (p[3] + 1u) / 2u;
+    let place = format!(
+        "let pairs = (p[3] + 1u) / 2u;
 let tap = i % p[2]; let block = i / p[2] % pairs * 2u; let rest = i / p[2] / pairs;
 let across = (p[4] + {tiles}u - 1u) / {tiles}u;
 let tile = rest % across * {tiles}u; let group = rest / across % p[5]; let part = rest / across / p[5];
@@ -497,7 +532,21 @@ let lh = p[8]; let lw = p[9]; let area = lh * lw;
 {more}// The same for the second block of channels.
 let second = select(0u, p[12], block + 1u < p[3]);
 let corner = block * p[12] + tap / p[13] * p[14] + tap % p[13] * p[15];
-{sums}var win = part * p[6];
+let step = p[17] * p[2];
+let row = part * p[18] + (group * p[16] + tile * 4u) * step + tap;
+{sums}"
+    );
+    let put = "fn put(at: u32, f: u32, first: u32, a: vec4<f32>) {
+    if (f >= p[16] || first >= p[17]) { return; }
+    for (var e = 0u; e < min(4u, p[17] - first); e++) { o[at + (first + e) * p[2]] = a[e]; }
+}\n";
+    let inputs = [("x", "vec4<f32>"), ("grad", "vec4<f32>")];
+    if !shared {
+        let writes: String = (0..2 * filters)
+            .map(|e| format!("put(row + {0}u * step, tile * 4u + {0}u, (block + {1}u) * 4u, {2});\n", e / 2, e % 2, name(e)))
+            .collect();
+        let body = format!(
+            "{place}var win = part * p[6];
 let last = min(win + p[6], p[7]);
 while (win < last) {{
     // The rest of a row of windows.
@@ -512,15 +561,70 @@ while (win < last) {{
     }}
     win += run;
 }}
-let step = p[17] * p[2];
-let row = part * p[18] + (group * p[16] + tile * 4u) * step + tap;
 {writes}"
-        ),
-    ) + "fn put(at: u32, f: u32, first: u32, a: vec4<f32>, b: vec4<f32>) {
-    if (f >= p[16]) { return; }
-    for (var e = 0u; e < min(4u, p[17] - first); e++) { o[at + (first + e) * p[2]] = a[e]; }
-    if (first + 4u < p[17]) {
-        for (var e = 0u; e < min(4u, p[17] - first - 4u); e++) { o[at + (first + 4u + e) * p[2]] = b[e]; }
+        );
+        return elementwise("f32", &inputs, &body) + put;
     }
-}\n"
+    let joins: String = (0..2 * filters / JOINED)
+        .map(|round| {
+            let first = round * JOINED;
+            let gives: String = (0..JOINED).map(|j| format!("sums[t * {JOINED}u + {j}u] = {};\n", name(first + j))).collect();
+            format!(
+                "{gives}workgroupBarrier();
+if (lane < {JOINED}u && i < p[1] / {LANES}u) {{
+    let e = {first}u + lane; var a = vec4<f32>();
+    for (var l = 0u; l < {LANES}u; l++) {{ a += sums[(t - lane + l) * {JOINED}u + lane]; }}
+    put(row + e / 2u * step, tile * 4u + e / 2u, (block + e % 2u) * 4u, a);
+}}
+workgroupBarrier();\n"
+            )
+        })
+        .collect();
+    // Always a single part: `p[6]` and `p[7]` are both all the windows.
+    header("f32", &inputs)
+        + &format!(
+            "var<workgroup> sums: array<vec4<f32>, {}>;
+@compute @workgroup_size({GROUP})
+fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+let at_all = g.x + g.y * p[0]; let lane = at_all % {LANES}u; let i = at_all / {LANES}u;
+{place}let rows = select(0u, p[7] / lw, i < p[1] / {LANES}u);
+let hop = {LANES}u * p[11];
+var from_x = group * p[3] * p[12] + corner + lane * p[11];
+var from_g = (group * p[4] + tile) * area + lane;
+// From the end of an image to the next one.
+let far_x = p[5] * p[3] * p[12] - lh * p[10]; let far_g = p[5] * p[4] * area - area;
+var left = lh;
+for (var line = 0u; line < rows; line++) {{
+    var at = from_x; var to = from_g;
+    for (var col = lane; col < lw; col += {LANES}u) {{
+        let v0 = x[at]; let v1 = x[at + second];
+        {loads}{adds}at += hop; to += {LANES}u;
+    }}
+    from_x += p[10]; from_g += lw; left--;
+    if (left == 0u) {{ left = lh; from_x += far_x; from_g += far_g; }}
+}}
+{joins}}}\n",
+            GROUP * JOINED
+        )
+        + put
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shapes timed on an RTX 5060 Ti, 3x3 with a stride of 2 where nothing else is said.
+    #[test]
+    fn kernel_gradients_fill_the_gpu() {
+        let choice = |items, count, lw| grad_parts(items, count, lw, false);
+        assert_eq!(choice(7200, 2048, 32), [1, LANES], "320 to 320 channels");
+        assert_eq!(choice(3200, 4096, 32), [1, LANES], "640 to 640, 1x1");
+        assert_eq!(choice(2304, 16384, 64), [6, 1], "128 to 256");
+        assert_eq!(choice(4608, 8192, 32), [3, 1], "256 to 256");
+        assert_eq!(choice(4608, 1024, 32), [1, LANES], "256 to 256 with few windows");
+        assert_eq!(choice(18432, 6272, 28), [LARGE_PARTS, 1], "rows that leave work items idle");
+        assert_eq!(choice(28800, 512, 16), [1, 1], "short rows, few windows");
+        assert_eq!(choice(576, 6272, 28), [14, 1], "a small kernel");
+        assert_eq!(grad_parts(7200, 2048, 32, true), [1, 1], "an integrated GPU");
+    }
 }

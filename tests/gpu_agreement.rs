@@ -199,6 +199,17 @@ fn vulkan_convolutions_take_the_fast_way() {
             for want in ["conv2d_2_plain", "agg_F32_Sum"] {
                 assert!(names.iter().any(|n| n.starts_with(want)), "{dev:?} ran {names:?} without {want}");
             }
+
+            // The work items of a kernel gradient share the rows of windows, also in groups.
+            for (from, to, groups) in [(94, 254, 1), (140, 380, 2)] {
+                let x = Tensor::randn(&[2, from, 64, 64], &mut rng, &dev);
+                let w = Tensor::randn(&[to, from / groups, 3, 3], &mut rng, &dev).requires_grad();
+                let o = ConvOptions::default().stride(&[2, 2]).padding(&[1, 1]).groups(groups);
+                let run = || x.conv(&w, &o).sum().backward().get(&w).unwrap().to_vec().len();
+                let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
+                let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+                assert!(names.iter().any(|n| n.ends_with("_lanes")), "{dev:?} ran {names:?}");
+            }
         }
     }
 }
@@ -543,7 +554,7 @@ fn grouped_and_dilated_convolutions_agree_with_the_cpu() {
 fn large_grouped_and_strided_convolutions_agree_with_the_cpu() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(25);
-    let cases: [(&[usize], &[usize], usize, ConvOptions); 19] = [
+    let cases: [(&[usize], &[usize], usize, ConvOptions); 22] = [
         (&[2, 30, 700], &[35, 6, 9], 5, ConvOptions::default().padding(&[4])),
         (&[3, 21, 900], &[13, 21, 3], 1, ConvOptions::default().padding(&[3]).dilation(&[3])),
         (&[2, 18, 61, 58], &[27, 6, 3, 4], 3, ConvOptions::default().stride(&[2, 1]).padding(&[1, 2])),
@@ -565,6 +576,11 @@ fn large_grouped_and_strided_convolutions_agree_with_the_cpu() {
         // Few workgroups, whose channels a discrete GPU cuts: also groups, and unequal parts.
         (&[1, 518, 13, 14], &[39, 518, 3, 3], 1, ConvOptions::default().padding(&[1, 1])),
         (&[1, 96, 200], &[70, 48, 50], 2, ConvOptions::default().padding(&[7])),
+        // Kernel gradients whose work items take turns with the windows of a row, of 31 and 24, also in
+        // groups, and one in as many parts as fill a discrete GPU.
+        (&[3, 94, 49, 61], &[254, 94, 3, 3], 1, ConvOptions::default().stride(&[2, 2]).padding(&[1, 1])),
+        (&[2, 140, 45, 48], &[380, 70, 3, 3], 2, ConvOptions::default().stride(&[2, 2]).padding(&[1, 1])),
+        (&[3, 128, 64, 64], &[256, 128, 3, 3], 1, ConvOptions::default().stride(&[2, 2]).padding(&[1, 1])),
         // The gradient of the image falls back to copies.
         (&[2, 24, 4000], &[6, 12, 5], 2, ConvOptions::default().stride(&[3])),
         (&[2, 24, 4000], &[6, 24, 3], 1, ConvOptions::default().stride(&[2]).dilation(&[3])),

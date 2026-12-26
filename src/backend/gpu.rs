@@ -680,6 +680,7 @@ fn is_large(key: &str, size: [u32; 3]) -> bool {
         k if k.starts_with("custom_flag_") => 1024,
         // A group goes through a whole sequence: a few of them take about 0.1 ms.
         k if k.starts_with(recurrent_whole::WHOLE) => LARGE,
+        k if k.starts_with(conv::IN_PLACE) => conv::PRODUCTS,
         _ => GROUP,
     };
     size.iter().map(|&n| n as usize).product::<usize>() * each >= LARGE
@@ -931,7 +932,7 @@ impl Gpu {
 
     fn pipeline(&self, key: &str, source: String) -> wgpu::ComputePipeline {
         let fourier = key.strip_prefix("shader_").is_some_and(|k| k.starts_with(super::fft::wgsl::LOCAL));
-        let trusted = [product::PRODUCT, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES];
+        let trusted = [product::PRODUCT, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES, conv::IN_PLACE];
         let own = trusted.iter().any(|&start| key.starts_with(start)) || fourier;
         let factor = key.starts_with(factor::FACTOR);
         // Its groups write all of their memory before they read it, and `pays` keeps it inside the matrices.
@@ -3249,6 +3250,8 @@ mod tests {
         assert!(is_large("order_SumF32_Rows", scan) && !is_large("elementwise", scan));
         assert!(!is_large("order_SumF32_Rows", [Gpu::teams(64, 10).1 as u32, 1, 1]));
         assert!(is_large("elementwise", grid(LARGE)) && !is_large("elementwise", grid(LARGE / 2)));
+        // 0.35 ms, while the program records the gradients.
+        assert!(is_large("conv2d_2_plain", [16, 5, 8]));
     }
 
     #[test]
