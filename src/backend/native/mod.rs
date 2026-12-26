@@ -296,6 +296,7 @@ pub trait Driver: Send + Sync {
     fn slow_memory(&self) -> bool;
     /// Bytes in total, and those free if the API tells.
     fn memory(&self) -> Option<(u64, Option<u64>)>;
+    /// Memory that is there when this returns: a launch may have no way to tell that it is not.
     fn alloc(&self, bytes: usize) -> Result<u64>;
     fn free(&self, mem: u64);
     fn write(&self, mem: u64, data: &[u8]) -> Result<()>;
@@ -572,8 +573,8 @@ impl Native {
         done.then(|| Arc::new(out) as Buf)
     }
 
-    /// Runs `f`, and once more without idle buffers if the memory ends. OpenCL gives a buffer its
-    /// memory when it is first used, so a launch may be what fails.
+    /// Runs `f`, and once more without idle buffers if the memory ends: a library or a kernel may need
+    /// some of its own.
     fn with_room<T>(&self, f: impl Fn() -> Result<T>) -> Result<T> {
         match f() {
             Err(Error::OutOfMemory(_)) => {
@@ -777,7 +778,8 @@ impl Native {
         if let Some(&i) = loaded.get(name) {
             return i;
         }
-        let i = self.check(&format!("kernel {name}"), self.0.driver.load(&make(name)));
+        let kernel = make(name);
+        let i = self.check(&format!("kernel {name}"), self.with_room(|| self.0.driver.load(&kernel)));
         loaded.insert(name.into(), i);
         i
     }

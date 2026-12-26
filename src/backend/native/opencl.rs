@@ -60,6 +60,7 @@ const BINARIES: c_uint = 0x1166;
 const QUEUE_PROFILING: u64 = 1 << 1;
 const COMMAND_START: c_uint = 0x1282;
 const COMMAND_END: c_uint = 0x1283;
+const NO_SUCH_KERNEL: Status = -46;
 /// Queued launches between flushes, so the device starts before the next read.
 const FLUSH_EVERY: usize = 16;
 
@@ -72,8 +73,9 @@ thread_local! {
 fn check(what: &str, status: Status) -> Result<()> {
     if status == 0 {
         Ok(())
-    } else if [-4, -61].contains(&status) {
-        // An allocation that failed, now or when first used, or a buffer larger than any may be.
+    } else if [-4, -6, -61].contains(&status) {
+        // An allocation that failed, now or when first used, or a buffer larger than any may be. With
+        // -6 it is the memory of the host, but NVIDIA also says so of a context without room.
         Err(Error::OutOfMemory(format!("{what} returned OpenCL error {status}")))
     } else {
         Err(Error::Device(format!(
@@ -186,6 +188,8 @@ struct OpenCl {
     device: Handle,
     side: usize,
     plain: Handle,
+    /// Where new buffers get their memory, without waiting for what the other queue has to do.
+    side_queue: Handle,
     state: Mutex<Queue>,
 }
 
@@ -194,7 +198,10 @@ unsafe impl Send for OpenCl {}
 unsafe impl Sync for OpenCl {}
 
 pub fn opencl(index: usize) -> Result<Native> {
-    let cl = cl()?;
+    open(cl()?, index)
+}
+
+fn open(cl: &'static Cl, index: usize) -> Result<Native> {
     let device = *gpus(cl)
         .get(index)
         .ok_or_else(|| Error::Device(format!("no OpenCL GPU {index}")))?;
@@ -230,6 +237,8 @@ pub fn opencl(index: usize) -> Result<Native> {
         check("clCreateContext", status)?;
         let queue = (cl.queue)(context, device, 0, &mut status);
         check("clCreateCommandQueue", status)?;
+        let side_queue = (cl.queue)(context, device, 0, &mut status);
+        check("clCreateCommandQueue", status)?;
         let program = build(cl, context, device, side, SOURCE)?;
         let mut kernels = Vec::new();
         for k in KERNELS {
@@ -255,6 +264,7 @@ pub fn opencl(index: usize) -> Result<Native> {
             device,
             side,
             plain: queue,
+            side_queue,
             state,
         })))
     }
@@ -303,10 +313,14 @@ fn build(cl: &Cl, context: Handle, device: Handle, side: usize, source: &str) ->
             (cl.build_info)(program, device, BUILD_LOG, 0, null, &mut len);
             let mut log = vec![0u8; len];
             (cl.build_info)(program, device, BUILD_LOG, len, log.as_mut_ptr().cast(), null.cast());
-            return Err(Error::Device(format!(
-                "kernel compilation failed: {}",
-                String::from_utf8_lossy(&log)
-            )));
+            (cl.release_program)(program);
+            let log = String::from_utf8_lossy(&log);
+            let log = log.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+            if log.is_empty() {
+                // A compiler has something to say of a wrong program.
+                return Err(Error::OutOfMemory("no room to compile a kernel".into()));
+            }
+            return Err(Error::Device(format!("kernel compilation failed: {log}")));
         }
         // The program has one device, so there is one size and one pointer.
         let mut len = 0usize;
@@ -331,6 +345,26 @@ fn event_slot(event: &mut Handle) -> Handle {
 impl OpenCl {
     fn queue(&self) -> Handle {
         lock(&self.state).queue
+    }
+
+    /// Makes the driver give a new buffer its memory. That of NVIDIA otherwise waits until it sends
+    /// the first launch that uses it, maybe long after `clEnqueueNDRangeKernel` returned 0. Without
+    /// room it then drops that launch and those sent together with it, dozens and of any
+    /// thread. Only their events tell: a read that follows returns 0 and whatever the memory had.
+    fn commit(&self, mem: Handle) -> Result<()> {
+        let null: Handle = std::ptr::null_mut();
+        let word = 0u32;
+        let touch = || {
+            // SAFETY: a blocking copy into a buffer of at least a word.
+            check("clEnqueueWriteBuffer", unsafe {
+                (self.cl.write)(self.side_queue, mem, 1, 0, 4, (&raw const word).cast(), 0, null, null)
+            })
+        };
+        touch().or_else(|_| {
+            // What was released stays until the launches that use it end.
+            self.sync()?;
+            touch()
+        })
     }
 
     /// Keeps the event of a command for [`Driver::close_stamp`].
@@ -398,6 +432,14 @@ impl Driver for OpenCl {
         let mut status = 0;
         // SAFETY: a program built above.
         let kernel = unsafe { (self.cl.kernel)(program, symbol.as_ptr(), &mut status) };
+        if status != 0 {
+            // SAFETY: made above, and nobody else has it.
+            unsafe { (self.cl.release_program)(program) };
+        }
+        if status == NO_SUCH_KERNEL && c.contains(&k.name) {
+            // The program compiled but the card has no room for it, and then it has no kernels.
+            return Err(Error::OutOfMemory(format!("no room for the kernel {}", k.name)));
+        }
         check(&k.name, status)?;
         let mut state = lock(&self.state);
         state.kernels.push(kernel);
@@ -409,6 +451,7 @@ impl Driver for OpenCl {
         let mem =
             unsafe { (self.cl.buffer)(self.context, 0, bytes, std::ptr::null_mut(), &mut status) };
         check("clCreateBuffer", status)?;
+        self.commit(mem).inspect_err(|_| self.free(mem as u64))?;
         Ok(mem as u64)
     }
     fn free(&self, mem: u64) {
@@ -501,10 +544,10 @@ impl Driver for OpenCl {
         }
         Ok(())
     }
-    /// A buffer gets its memory when a kernel first uses it.
     fn addresses(&self) -> bool {
         false
     }
+    // A driver may put more than that in the memory of the host.
     fn capacity(&self) -> Option<u64> {
         self.memory().map(|(total, _)| total)
     }
@@ -566,3 +609,6 @@ impl Driver for OpenCl {
         Ok(times.into_iter().map(|[a, b]| (seconds(a), seconds(b))).collect())
     }
 }
+
+#[cfg(test)]
+mod tests;

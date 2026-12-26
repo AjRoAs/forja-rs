@@ -330,7 +330,13 @@ let y = loop {
 };
 ```
 
-**Memoria.** `Device::memory_usage` da la usada, la guardada y el máximo. `Device::limit_memory` pone un tope y `Device::release_memory` devuelve al sistema la que no se usa. OpenCL reserva la memoria al usarla, así que forja-rs cuenta contra el total de la tarjeta.
+**Memoria.** `Device::memory_usage` da la usada, la guardada y el máximo. `Device::limit_memory` pone un tope y `Device::release_memory` devuelve al sistema la que no se usa. En OpenCL, forja-rs cuenta además contra el total de la tarjeta.
+
+**OpenCL sin memoria.** El driver de NVIDIA no da memoria a un buffer al crearlo, sino al enviar el primer kernel que lo usa. Si no cabe, descarta ese kernel y los que iban en el mismo envío (en una traza, 43 kernels de seis hilos), pero `clEnqueueNDRangeKernel` ya había devuelto 0 y la lectura siguiente puede devolver 0 con valores falsos: solo lo dicen los eventos.
+
+- **Arreglo:** forja-rs escribe una palabra en cada buffer nuevo, por una cola aparte (`OpenCl::commit`). Cuesta unos 5 µs, y solo cuando el pool no tiene uno que reutilizar. Si no hay sitio, falla quien lo pide, con `Error::OutOfMemory`. El mismo error da un kernel que no cabe, que el driver presenta como inexistente (-46) o como una compilación fallida sin mensaje.
+- **Lo que no cubre:** si el driver descarta un envío por otra causa, forja-rs no lo ve. Pedir un evento por kernel lo diría, pero lanzar cuesta el doble (de 1,9 a 3,7 µs). Con la tarjeta llena no apareció ningún otro descarte.
+- **Las demás API no tienen el hueco:** CUDA, HIP y Vulkan dan la memoria al reservarla. Probado con la tarjeta llena (RTX en CUDA y Vulkan, Radeon 880M en HIP): solo errores.
 
 **Hardware.** `Device::physical` junta las API de una misma tarjeta (`gpu:0` y `cuda:0`) y `Device::telemetry` da uso, temperatura y vatios: NVIDIA con NVML; AMD y la CPU, en Linux. `cargo run --example devices` lo muestra todo.
 
