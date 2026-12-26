@@ -562,7 +562,7 @@ fn functions_of_two_tensors_broadcast_and_are_near_the_exact_ones() {
 #[test]
 fn half_of_an_axis_gates_the_other() {
     for d in devices() {
-        for shape in [vec![6, 5, 4], vec![2, 1000], vec![70, 1026]] {
+        for shape in [vec![6, 5, 4], vec![5, 8, 6], vec![2, 1000], vec![70, 1026]] {
             let n: usize = shape.iter().product();
             let v = arguments(n + 16, 5.0)[16..].to_vec();
             let x = Tensor::from_vec(v, &shape, &d);

@@ -2368,6 +2368,23 @@ impl Backend for Gpu {
                 return done;
             }
         }
+        // Lines of whole fours at the same distance in both, as the halves of a gated unit are.
+        let lines = match (&sizes[..], &sa[..], &sb[..]) {
+            (&[run], &[1], &[1]) => Some([run, run]),
+            (&[_, run], &[far, 1], &[other, 1]) if far == other && far >= run => Some([run, far]),
+            _ => None,
+        };
+        if let Some([run, far]) = lines.filter(|l| l.iter().chain(&at).all(|v| v.is_multiple_of(4))) {
+            let functions = || curve_helpers().concat() + &f.wgsl();
+            let y = lanes("f32", &format!("{name}(x.$, y.$)"));
+            let body = format!("let k = i + i / p[3] * p[4];\nlet x = a[k + p[5]];\nlet y = b[k + p[6]];\no[i] = {y};");
+            let params = [run, far - run, at[0], at[1]].map(|v| (v / 4) as u32);
+            let inputs = [a, b].map(|b| (Of::Four("f32"), raw(b)));
+            let done = self.fours(&format!("{name}_lines"), functions, &inputs, Of::Four("f32"), &body, &params, len);
+            if done.is_some() {
+                return done;
+            }
+        }
         let dense = at == [0, 0] && sizes.len() == 1 && sa[0] == 1 && sb[0] == 1;
         let source = || {
             let (body, more) = if dense {
