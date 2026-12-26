@@ -1,18 +1,22 @@
 // A step of a recurrent layer and of its gradient, as in recurrent.c, for the cards of NVIDIA: an item multiplies
 // tiles of 4 rows by 4 sequences, and reads weights and states straight from the cache of its core. With the
 // copies in local memory that recurrent.c makes, a step of 512 units took twice as long. Units are multiples of 4.
+// TL_AHEAD: blocks of 4 columns that an item asks for before it uses the first. The compiler of OpenCL and that of CUDA order
+// the loads each in its way: a step of 512 units takes 9 % longer in OpenCL with 4, and 5 % longer in CUDA with 8.
 #ifdef __OPENCL_VERSION__
 #define TL_SHARED __local
 #define TL_LOCAL4 __local float4*
 #define TL_SYNC barrier(CLK_LOCAL_MEM_FENCE)
 #define TL_BOUNDS
 #define TL_ZERO (float4)(0.0f)
+#define TL_AHEAD 8
 #else
 #define TL_SHARED __shared__
 #define TL_LOCAL4 float4*
 #define TL_SYNC __syncthreads()
 #define TL_BOUNDS __launch_bounds__(GROUP, 2)
 #define TL_ZERO make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+#define TL_AHEAD 4
 #endif
 #define TL_UNROLL _Pragma("unroll")
 // Rows of the weights, sequences, and parts of the inner axis that a group takes. The gradient has many more columns
@@ -20,8 +24,6 @@
 #define TL_SLOTS 64
 #define TL_BATCH 16
 #define TL_LANES (GROUP / TL_SLOTS)
-// Blocks of 4 columns that an item asks for before it uses the first.
-#define TL_AHEAD 8
 #define TL_SIGMOID(x) (1.0f / (1.0f + F(exp)(-(x))))
 
 // What both kernels start with. v: as `recurrent_step`; `lanes` is not read.

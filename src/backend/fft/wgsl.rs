@@ -1,6 +1,7 @@
 //! `fft_local` and `fft_chirp` for the devices that run WGSL. A shader is compiled for each length, so the
 //! passes and their radices are written out instead of chosen at run time.
 
+use super::fixed::Layout;
 use super::*;
 use crate::backend::Shader;
 
@@ -164,6 +165,7 @@ pub(super) fn chirp(b: &dyn Backend, x: [&Buf; 3], shift: u32, [n, h, count]: [u
 /// Parameters: groups along x, all groups, the scale and `wide`.
 fn columns_source(h: usize, first: bool, swap: bool, [shift, whole]: [u32; 2]) -> String {
     let per = COLUMN_POINTS / h;
+    let layout = Layout::Woven(per);
     let radices = local_radices(h).expect("a length for local memory");
     let mut code = String::new();
     let mut l = 1;
@@ -185,7 +187,7 @@ fn columns_source(h: usize, first: bool, swap: bool, [shift, whole]: [u32; 2]) -
         code += &each(&|g| {
             let from = |u: usize| match i {
                 0 => swapped(format!("a[first + (j + {}u) * wide + sig]", u * rows), swap && first),
-                _ => format!("s[sig * {h}u + k * {}u + j % m + {}u]", m * r, u * m),
+                _ => format!("s[{}]", layout.place_in(&format!("k * {}u + j % m + {}u", m * r, u * m))),
             };
             (0..r).map(|u| format!("g[{}] = {};\n", g + u, from(u))).collect()
         });
@@ -197,7 +199,7 @@ fn columns_source(h: usize, first: bool, swap: bool, [shift, whole]: [u32; 2]) -
         code += "workgroupBarrier();\n";
         code += &each(&|g| {
             if i + 1 < radices.len() {
-                return (0..r).map(|q| format!("s[sig * {h}u + j + {}u] = g[{}];\n", q * rows, g + q)).collect();
+                return (0..r).map(|q| format!("s[{}] = g[{}];\n", layout.place_in(&format!("j + {}u", q * rows)), g + q)).collect();
             }
             if !first {
                 let to = |q: usize| format!("o[first + (j + {}u) * wide + sig] = {} * scale;\n", q * rows, swapped(format!("g[{}]", g + q), swap));
