@@ -230,9 +230,9 @@ pub(crate) fn boxes() -> &'static Kernel {
     })
 }
 
-/// [`boxes`] from the corners `[r, 4]` themselves, so that nobody waits for them, and the image of each.
-/// Parameters `[n, c, h, w, ph, pw, samples, scale, shift]`, the last two of them `f32`, for boxes with as many
-/// samples in every bin. Only for Vulkan, in `gpu/windows.rs`.
+/// [`boxes`] from the corners `[r, 4]` themselves, so that nobody waits for them. Parameters `[n, c, h, w, ph,
+/// pw, samples, scale, shift]`, the last two of them `f32`, for boxes with as many samples in every bin, and
+/// then the image of each box: a device keeps the parameters that it has seen, and does not send them again. Only for Vulkan, in `gpu/windows.rs`.
 pub(crate) fn rois() -> &'static Kernel {
     static K: OnceLock<Kernel> = OnceLock::new();
     K.get_or_init(|| Kernel { name: "window_rois".into(), ..Kernel::default() })
@@ -707,7 +707,7 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
     let p = |k: usize| params[k] as usize;
     let product = |v: &[usize]| v.iter().try_fold(1usize, |n, &v| n.checked_mul(v));
     let filled = !params.contains(&0) && params.iter().all(|&v| v < 1 << 30);
-    if let ("window_rois", &[a, b, images], 9) = (name, inputs, params.len()) {
+    if let ("window_rois", &[a, b], 10..) = (name, inputs, params.len()) {
         // The image of each box, the kernel checks.
         let sizes = &params[..7];
         let one = product(&[p(1), p(4), p(5)])?;
@@ -717,7 +717,7 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
                 && out.is_multiple_of(one)
                 && a >= product(&[p(0), p(1), p(2), p(3)])?
                 && b >= product(&[out / one, 4])?
-                && images >= out / one,
+                && params.len() - 9 >= out / one,
         );
     }
     let (name, inputs) = match (name, inputs) {

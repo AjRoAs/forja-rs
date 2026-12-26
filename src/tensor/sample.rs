@@ -565,8 +565,8 @@ impl Tensor {
         }
         let mut params = [n, c, h, w, ph, pw, o.sampling_ratio].map(|v| v as u32).to_vec();
         params.extend([o.spatial_scale, if o.aligned { 0.5 } else { 0.0 }].map(f32::to_bits));
-        let images = device.upload(batch.iter().map(|&b| b as u32).collect());
-        let buf = device.custom(crate::backend::window::rois(), &[&self.0.buf, &boxes.0.buf, &images], &params, len)?;
+        params.extend(batch.iter().map(|&b| b as u32));
+        let buf = device.custom(crate::backend::window::rois(), &[&self.0.buf, &boxes.0.buf], &params, len)?;
         Some(Tensor::leaf(self.device(), buf, vec![batch.len(), c, ph, pw], false))
     }
     /// [`Tensor::roi_align_at`] in one pass, where the backend can and nothing tracks gradients.

@@ -2451,6 +2451,13 @@ impl Backend for Gpu {
         let len = v.len();
         let size = grid(len);
         let (sizes, [st]) = collapse(&v.sizes, [&v.strides]);
+        if len > 0 && st.iter().all(|&s| s == 0) {
+            // One value for all, as the gradient of a sum has it: nothing to work out for each element.
+            let size = grid_in(WIDE_GROUP, len);
+            let params = vec![size[0] * WIDE_GROUP as u32, len as u32, v.offset as u32];
+            let source = || elementwise_in(WIDE_GROUP, "u32", &[("a", "u32")], "o[i] = a[p[2]];");
+            return self.run("gather_one", source, &[raw(a)], params, len, size);
+        }
         if let Some(b) = self.gather_tiles(a, v.offset, &sizes, &st) {
             return b;
         }

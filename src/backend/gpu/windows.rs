@@ -57,16 +57,18 @@ for (var j = 0u; j < far; j++) {
 }";
 
 /// `window_rois`, with its parameters from `p[2]` on and the places as in `window_boxes`. An item for each
-/// channel: four that share the places take a sixth longer.
+/// channel: four that share the places take a sixth longer. All boxes of a channel go before the next one,
+/// because a plane stays in the cache of the GPU and all channels of an image do not: 0.16 ms against 0.21.
 const ROIS: &str = "let c = p[3]; let h = p[4]; let w = p[5]; let ph = p[6]; let pw = p[7]; let each = p[8];
-let bin = i % (ph * pw); let r = i / (ph * pw) / c;
-let image = select(0u, images[r], images[r] < p[2]);
+let bin = i % (ph * pw); let rest = i / (ph * pw);
+let boxes = p[1] / (ph * pw * c); let r = rest % boxes; let ch = rest / boxes;
+let image = select(0u, p[11u + r], p[11u + r] < p[2]);
 let scale = bitcast<f32>(p[9]); let shift = bitcast<f32>(p[10]);
 let left = b[4u * r] * scale - shift; let top = b[4u * r + 1u] * scale - shift;
 var bh = b[4u * r + 3u] * scale - shift - top; var bw = b[4u * r + 2u] * scale - shift - left;
 if (shift == 0.0) { bh = max(bh, 1.0); bw = max(bw, 1.0); }
 bh /= f32(ph); bw /= f32(pw);
-let base = (image * c + i / (ph * pw) % c) * h * w;
+let base = (image * c + ch) * h * w;
 var sum = 0.0;
 for (var u = 0u; u < each; u++) {
     var y = top + f32(bin / pw) * bh + (f32(u) + 0.5) * bh / f32(each);
@@ -85,7 +87,7 @@ for (var u = 0u; u < each; u++) {
              + a[at + dy] * (ty * (1.0 - tx)) + a[at + dy + dx] * (ty * tx);
     }
 }
-o[i] = sum / f32(each * each);";
+o[(r * c + ch) * ph * pw + bin] = sum / f32(each * each);";
 
 /// `[places, values]` straight to `o`, and a bit in `seen` for every place: its last word is not 0 after
 /// two values on the same one. `p[2]`: places of a line that are given, of a line, words of the bits.
@@ -131,13 +133,12 @@ impl Gpu {
             ("window_sample" | "window_weighed", _) if k.wgsl.is_some() && len > 0 => {
                 Some(self.window_points(&k.name, inputs, params, len))
             }
-            ("window_rois", &[a, boxes, images]) => {
+            ("window_rois", &[a, boxes]) => {
                 let size = grid_in(WIDE_GROUP, len);
                 let mut v = vec![size[0] * WIDE_GROUP as u32, len as u32];
                 v.extend(params);
-                let inputs = [("a", "f32"), ("b", "f32"), ("images", "u32")];
-                let source = || elementwise_in(WIDE_GROUP, "f32", &inputs, ROIS);
-                Some(self.run("window_rois", source, &[raw(a), raw(boxes), raw(images)], v, len, size))
+                let source = || elementwise_in(WIDE_GROUP, "f32", &[("a", "f32"), ("b", "f32")], ROIS);
+                Some(self.run("window_rois", source, &[raw(a), raw(boxes)], v, len, size))
             }
             ("window_untap", &[g, groups, shares]) => {
                 let each = UNTAP;
