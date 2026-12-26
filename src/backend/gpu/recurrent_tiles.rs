@@ -69,38 +69,67 @@ impl Tile {
         (0..self.lanes()).map(one).collect::<Vec<_>>().join(" + ")
     }
 
-    /// What both kernels begin with, with the parameters of the kernels in C. `n4` is the units in fours, and an item has
-    /// the units `4 unit..` of sequence `line`, if there are.
+    /// What the gradient begins with.
     fn start(self, inputs: &[(&str, &str)]) -> String {
+        start(inputs, &self.memory(), [self.units, ITEMS]) + &self.item()
+    }
+    fn memory(self) -> String {
+        format!("var<workgroup> sums: array<vec4<f32>, {}>;\n", self.lanes() * BATCH * self.slots / 4)
+    }
+    /// The part of the product that an item has.
+    fn item(self) -> String {
         let quads = self.slots / 4;
-        header("vec4<f32>", inputs)
-            + GATE_FN
-            + TANH_FN
-            + &format!(
-                "fn th4(x: vec4<f32>) -> vec4<f32> {{ return vec4<f32>(th(x.x), th(x.y), th(x.z), th(x.w)); }}
+        format!(
+            "    let w0 = (dir * parts + id.x % parts) * p[7] * {quads}u;
+    let tx = t % {quads}u; let ty = t / {quads}u % 4u * 4u; let lane = t / {}u;\n",
+            self.slots
+        )
+    }
+}
+
+/// What the kernels begin with, with the parameters of the kernels in C and groups of `items`. `n4` is the units in fours,
+/// and an item has the units `4 unit..` of sequence `line`, if there are.
+fn start(inputs: &[(&str, &str)], memory: &str, [units, items]: [usize; 2]) -> String {
+    header("vec4<f32>", inputs)
+        + GATE_FN
+        + TANH_FN
+        + &format!(
+            "fn th4(x: vec4<f32>) -> vec4<f32> {{ return vec4<f32>(th(x.x), th(x.y), th(x.z), th(x.w)); }}
 fn gate4(x: vec4<f32>) -> vec4<f32> {{ return vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(min(-x, vec4<f32>(88.0)))); }}
-var<workgroup> sums: array<vec4<f32>, {memory}>;
-@compute @workgroup_size({ITEMS})
+{memory}@compute @workgroup_size({items})
 fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
     let all = p[0]; let time = p[1]; let n = p[2]; let n4 = n / 4u; let step = p[4]; let parts = p[9];
     let blocks = (p[6] + {BATCH}u - 1u) / {BATCH}u;
     let dir = id.x / parts / blocks; let first = id.x / parts % blocks * {BATCH}u;
     let rows = min(p[6] - first, {BATCH}u); let seq = dir * p[6] + first;
-    let back = (p[5] ^ dir) == 1u; let w0 = (dir * parts + id.x % parts) * p[7] * {quads}u;
-    let tx = t % {quads}u; let ty = t / {quads}u % 4u * 4u; let lane = t / {}u;
+    let back = (p[5] ^ dir) == 1u;
     let q = t / {per}u; let uq = t % {per}u; let unit = id.x % parts * {per}u + uq; let line = seq + q;
     let there = q < rows && unit < n4;
 ",
-                self.slots,
-                memory = self.lanes() * BATCH * quads,
-                per = self.units / 4,
-            )
-    }
+            per = units / 4,
+        )
 }
 
 fn step_source(cell: Cell, keep: bool) -> String {
-    let (tile, gates) = (Tile::new(cell, false), cell.gates());
-    let value = |g: usize| format!("(z[zi + {g}u * n4] + b[bi + {}u * n4]) + (({}) + b[bi + {g}u * n4])", gates + g, tile.sum(g));
+    let tile = Tile::new(cell, false);
+    let product = tile.item() + &tile.product("n", "o[base + b * stride + j / 4u]");
+    let inputs = [("z", "vec4<f32>"), ("w", "vec4<f32>"), ("b", "vec4<f32>")];
+    gates_source(cell, keep, [tile.units, ITEMS], &inputs, &tile.memory(), &product, |gate| tile.sum(gate))
+}
+
+/// A step for groups of `items` with some units of the layer: `product` is the code that multiplies the weights by the states, and
+/// `sum(gate)` what it gave for the 4 units of an item.
+pub(super) fn gates_source(
+    cell: Cell,
+    keep: bool,
+    [units, items]: [usize; 2],
+    inputs: &[(&str, &str)],
+    memory: &str,
+    product: &str,
+    sum: impl Fn(usize) -> String,
+) -> String {
+    let gates = cell.gates();
+    let value = |g: usize| format!("(z[zi + {g}u * n4] + b[bi + {}u * n4]) + (({}) + b[bi + {g}u * n4])", gates + g, sum(g));
     let trace: String = (0..4).map(|k| format!("o[trace + {k}u * n4] = g{k};\n")).collect();
     let trace = if keep { format!("let trace = (all * (time + 4u) + place * 4u) * n4 + unit;\n{trace}") } else { String::new() };
     let work = match cell {
@@ -111,7 +140,7 @@ let g2 = th4((z[zi + 2u * n4] + b[bi + 5u * n4]) + g0 * g3);
 let s = (vec4<f32>(1.0) - g1) * g2 + g1 * o[base + q * stride + unit];\n{trace}",
             value(0),
             value(1),
-            tile.sum(2)
+            sum(2)
         ),
         Cell::Lstm => format!(
             "let g0 = gate4({}); let g1 = gate4({}); let g2 = th4({}); let g3 = gate4({});
@@ -125,18 +154,17 @@ let s = g3 * th4(now);\n{trace}{}",
             if keep { "o[(all * (5u * time + 4u) + place) * n4 + unit] = now;\n" } else { "" }
         ),
     };
-    tile.start(&[("z", "vec4<f32>"), ("w", "vec4<f32>"), ("b", "vec4<f32>")])
+    start(inputs, memory, [units, items])
         + &format!(
             "    let at = select(step, time - 1u - step, back);
     var base = (seq * time + select(at - 1u, at + 1u, back)) * n4; var stride = time * n4;
     if (step == 0u) {{ base = (all * (time + 2u) + seq) * n4; stride = n4; }}
-    {}if (!there) {{ return; }}
+    {product}if (!there) {{ return; }}
     let place = line * time + at; let zi = place * {gates}u * n4 + unit; let bi = 2u * dir * {gates}u * n4 + unit;
     let last = (all * time + line) * n4 + unit;
     {work}o[place * n4 + unit] = s;
     if (step + 1u == time) {{ o[last] = s; }}
-}}",
-            tile.product("n", "o[base + b * stride + j / 4u]")
+}}"
         )
 }
 

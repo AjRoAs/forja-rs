@@ -693,3 +693,70 @@ fn windows_of_whole_numbers_are_exact() {
         }
     }
 }
+
+/// The steps of large recurrent layers in TF32 keep three digits of each sequence, whatever the size of its first state.
+#[test]
+fn recurrent_steps_in_tf32() {
+    use forja::nn::{Gru, Lstm, Param, Rnn};
+    let _turn = alone();
+    let (cpu, n) = (Device::cpu(), 256);
+    for dev in devices() {
+        let mut most = 0.0f32;
+        // Beyond what `F16` holds, with weights that bring the sums back to what the gates tell apart.
+        for (gates, large) in [(1, 1.0), (3, 1.0), (4, 1.0), (1, 1e6), (3, 1e6), (4, 1e6)] {
+            for (batch, both) in [(1, false), (5, true), (18, false)] {
+                let dirs = 1 + both as usize;
+                let run = |d: &Device| {
+                    let rng = &mut Rng::new(5);
+                    let mut normal = |shape: &[usize], size: f32| (Tensor::randn(shape, rng, &cpu) * size).to_device(d);
+                    let x = normal(&[batch, 6, 32], 1.0);
+                    let sizes: Vec<f32> = (0..batch).map(|b| [1.0, 1e-2, 1e-4][b % 3] * large).collect();
+                    let h = &normal(&[dirs, batch, n], 1.0) * &Tensor::from_vec(sizes, &[1, batch, 1], d);
+                    let c = normal(&[dirs, batch, n], 1.0);
+                    let mut set = |own: &mut Vec<[Param; 4]>| {
+                        for layer in own {
+                            for (i, w) in layer.iter_mut().enumerate() {
+                                let shape = w.get().shape().to_vec();
+                                *w = Param::new(&normal(&shape, if i == 1 { 0.0625 / large } else { 0.0625 }));
+                            }
+                        }
+                    };
+                    let rng = &mut Rng::new(1);
+                    no_grad(|| match gates {
+                        1 => {
+                            let mut m = Rnn::new(32, n, 1, both, rng, d);
+                            set(&mut m.weights);
+                            m.run(&x, Some(&h)).0
+                        }
+                        3 => {
+                            let mut m = Gru::new(32, n, 1, both, rng, d);
+                            set(&mut m.weights);
+                            m.run(&x, Some(&h)).0
+                        }
+                        _ => {
+                            let mut m = Lstm::new(32, n, 1, both, rng, d);
+                            set(&mut m.weights);
+                            m.run_from(&x, Some((&h, &c))).0
+                        }
+                    })
+                };
+                let want = run(&cpu).to_vec();
+                let y = with_tf32(&dev, || run(&dev)).to_vec();
+                let row = want.len() / batch;
+                for (b, (y, want)) in y.chunks(row).zip(want.chunks(row)).enumerate() {
+                    let size = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    assert!(y.iter().all(|v| v.is_finite()));
+                    let off = y.iter().zip(want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs())) / size;
+                    let name = dev.name();
+                    assert!(off <= 2e-3, "{gates} gates, {batch} x {dirs}, size {large}, sequence {b} on {name}: {off}");
+                    most = most.max(off);
+                }
+            }
+        }
+        // Results rounded to 11 bits give the matrix units away. A device behind a server has no TF32.
+        let (name, can) = (dev.name(), dev.set_tf32(true));
+        dev.set_tf32(false);
+        let units = can && name.contains("NVIDIA") && name.contains("(Vulkan)");
+        assert!(!units || most > 2e-5, "{name} took another way: {most}");
+    }
+}

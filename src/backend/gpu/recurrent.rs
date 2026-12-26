@@ -253,13 +253,19 @@ if (gate < p[2] && unit < n && j < n) { o[i] = a[((part / p[6] * p[2] + gate) * 
         if self.fits_whole(r) {
             return Some(self.whole_layer(z, w, bias, [h, c], r));
         }
-        let (w, mut p, groups) = self.recurrent_plan(w, r, false)?;
         let size = r.sequences() * r.hidden;
+        let on_units = if size * r.time == 0 { None } else { self.step_weights(w, r) };
+        let plan = if on_units.is_some() { None } else { Some(self.recurrent_plan(w, r, false)?) };
         let mut out: Buf = Arc::new(self.alloc(r.words()));
         for (i, from) in [(1, c), (2, h), (3, c)] {
             let view = View { offset: size * (r.time + i), sizes: vec![size], strides: vec![1] };
             assert!(self.write(&mut out, from, &view));
         }
+        if let Some(w) = on_units {
+            self.unit_steps(r, z, &w, bias, &out);
+            return Some(out);
+        }
+        let (w, mut p, groups) = plan?;
         for step in 0..r.time {
             p[4] = step;
             let p = p.map(|v| v as u32).to_vec();

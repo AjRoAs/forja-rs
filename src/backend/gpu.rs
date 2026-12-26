@@ -29,6 +29,7 @@ mod conv;
 mod layers;
 mod recurrent;
 mod recurrent_tiles;
+mod recurrent_units;
 mod recurrent_whole;
 mod patches;
 mod product;
