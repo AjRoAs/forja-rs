@@ -92,10 +92,9 @@ impl Tile {
 fn start(inputs: &[(&str, &str)], memory: &str, [units, items]: [usize; 2]) -> String {
     header("vec4<f32>", inputs)
         + GATE_FN
-        + TANH_FN
+        + TANH4_FN
         + &format!(
-            "fn th4(x: vec4<f32>) -> vec4<f32> {{ return vec4<f32>(th(x.x), th(x.y), th(x.z), th(x.w)); }}
-fn gate4(x: vec4<f32>) -> vec4<f32> {{ return vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(min(-x, vec4<f32>(88.0)))); }}
+            "fn gate4(x: vec4<f32>) -> vec4<f32> {{ return vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(min(-x, vec4<f32>(88.0)))); }}
 {memory}@compute @workgroup_size({items})
 fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
     let all = p[0]; let time = p[1]; let n = p[2]; let n4 = n / 4u; let step = p[4]; let parts = p[9];

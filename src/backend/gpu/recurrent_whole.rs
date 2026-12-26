@@ -93,9 +93,7 @@ fn bind(inputs: &[&'static str]) -> String {
 }
 
 fn functions() -> String {
-    String::from(GATE_FN)
-        + TANH_FN
-        + "fn th4(x: vec4<f32>) -> vec4<f32> { return vec4<f32>(th(x.x), th(x.y), th(x.z), th(x.w)); }\n"
+    String::from(GATE_FN) + TANH_FN + TANH4_FN
 }
 
 /// What both begin with. Parameters: sequences of all directions, time, whether time runs backwards, and

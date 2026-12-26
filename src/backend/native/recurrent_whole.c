@@ -8,9 +8,9 @@
 //   CELL      0 tanh, 1 GRU, 2 LSTM
 //   GATES     rows of the weights for each unit
 //   ROWS      of the weights in an item: gates and units, item t has the rows t + e ITEMS
+//   UNITS     that the kernel has room for, 64 or 128: those that a layer does not have are zeros
 //   KEPT      columns of its rows that an item keeps in registers. The rest stay in local memory
 
-#define WHOLE_UNITS 128
 #ifdef __OPENCL_VERSION__
 #define WHOLE_SHARED __local
 #define WHOLE_LOCAL __local
@@ -27,8 +27,8 @@
 #define WHOLE_UNROLL _Pragma("unroll")
 #define WHOLE_ROWS WHOLE_UNROLL for (idx e = 0; e < ROWS; e++)
 #define WHOLE_SIGMOID(x) (1.0f / (1.0f + F(exp)(-(x))))
-#define ITEMS (GATES * WHOLE_UNITS / ROWS)
-#define FAR (KEPT < WHOLE_UNITS ? WHOLE_UNITS - KEPT : 1)
+#define ITEMS (GATES * UNITS / ROWS)
+#define FAR (KEPT < UNITS ? (UNITS - KEPT) / 4 : 1)
 #define ROW (t + e * ITEMS)
 
 // Takes the weights, given where row `ROW` starts and how far its columns are.
@@ -36,27 +36,26 @@
         WHOLE_ROWS { \
             bool there = ROW < GATES * n; \
             WHOLE_UNROLL for (idx c = 0; c < KEPT; c++) kept[e][c] = 0.0f; \
-            WHOLE_UNROLL for (idx k = 0; k < WHOLE_UNITS; k += 16) if (k < n && there) \
+            WHOLE_UNROLL for (idx k = 0; k < UNITS; k += 16) if (k < n && there) \
                 WHOLE_UNROLL for (idx c = k; c < k + 16; c++) if (c < KEPT && c < n) kept[e][c] = (first)[c * (step)]; \
-            WHOLE_UNROLL for (idx c = KEPT; c < WHOLE_UNITS; c++) \
-                far[c < KEPT ? 0 : c - KEPT][ROW] = there && c < n ? (first)[c * (step)] : 0.0f; \
+            WHOLE_UNROLL for (idx c = KEPT; c < UNITS; c++) \
+                far[c < KEPT ? 0 : (c - KEPT) / 4][ROW][c % 4] = there && c < n ? (first)[c * (step)] : 0.0f; \
         } \
     }
-// a += the rows of the item by the vector that starts at `from` for each.
+// a += the rows of the item by the vector that starts at `from` for each. Always all the columns: to ask in each step which
+// ones there are took a quarter of it.
 #define WHOLE_PRODUCT(from) \
     WHOLE_ROWS { \
         WHOLE_LOCAL const float* v_ = s + (from); \
-        WHOLE_UNROLL for (idx k = 0; k < WHOLE_UNITS; k += 16) if (k < n) { \
-            float x[16]; \
-            WHOLE_UNROLL for (idx c = 0; c < 16; c++) \
-                x[c] = k + c < KEPT ? kept[e][(k + c) % KEPT] : far[k + c < KEPT ? 0 : k + c - KEPT][ROW]; \
-            WHOLE_UNROLL for (idx c = 0; c < 16; c += 4) { \
-                float4 y = WHOLE_LOAD4(v_ + k + c); \
-                a[e] = FMA(x[c], y.x, a[e]); \
-                a[e] = FMA(x[c + 1], y.y, a[e]); \
-                a[e] = FMA(x[c + 2], y.z, a[e]); \
-                a[e] = FMA(x[c + 3], y.w, a[e]); \
-            } \
+        WHOLE_UNROLL for (idx c = 0; c < UNITS; c += 4) { \
+            float4 y = WHOLE_LOAD4(v_ + c), x; \
+            if (c < KEPT) { \
+                x.x = kept[e][c % KEPT]; \
+                x.y = kept[e][(c + 1) % KEPT]; \
+                x.z = kept[e][(c + 2) % KEPT]; \
+                x.w = kept[e][(c + 3) % KEPT]; \
+            } else x = WHOLE_LOAD4(far[c < KEPT ? 0 : (c - KEPT) / 4][ROW]); \
+            a[e] = FMA(x.w, y.w, FMA(x.z, y.z, FMA(x.y, y.y, FMA(x.x, y.x, a[e])))); \
         } \
     }
 
@@ -65,9 +64,9 @@
 // are those of `Backend::recurrent`. w has the matrices turned: [directions, hidden, gates * hidden].
 #if !GRADIENT
 WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w, GLOBAL const float* b, GLOBAL const float* h0, GLOBAL const float* c0, Params p) {
-    WHOLE_SHARED float s[WHOLE_UNITS] __attribute__((aligned(16)));
-    WHOLE_SHARED float r[GATES * WHOLE_UNITS];
-    WHOLE_SHARED float far[FAR][GATES * WHOLE_UNITS];
+    WHOLE_SHARED float s[UNITS] __attribute__((aligned(16)));
+    WHOLE_SHARED float r[GATES * UNITS];
+    WHOLE_SHARED float far[FAR][GATES * UNITS][4] __attribute__((aligned(16)));
     idx seq = GROUP_ID, t = LOCAL_ID, all = p.v[0], time = p.v[1], n = p.v[2], high = GATES * n;
     idx dir = seq / p.v[4], back = p.v[3] ^ dir;
     bool unit = t < n, keep = p.v[5], joined = p.v[6];
@@ -90,7 +89,8 @@ WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w,
             last[3 * all * n] = now;
         }
     }
-    if (t < WHOLE_UNITS) s[t] = h;
+    // Zeros where there is no unit: the product takes them all.
+    if (t < UNITS) s[t] = h;
     WHOLE_SYNC;
     for (idx step = 0; step < time; step++) {
         idx place = seq * time + (back ? time - 1 - step : step);
@@ -141,9 +141,9 @@ WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* z, GLOBAL const float* w,
 // v: the first five as above. The buffers are those of `Backend::recurrent_grad`. A row is a gate and a unit, with the
 // weights of that gate that multiply the unit.
 WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* y, GLOBAL const float* w, GLOBAL const float* grad, Params p) {
-    WHOLE_SHARED float s[GATES * WHOLE_UNITS] __attribute__((aligned(16)));
-    WHOLE_SHARED float r[GATES * WHOLE_UNITS];
-    WHOLE_SHARED float far[FAR][GATES * WHOLE_UNITS];
+    WHOLE_SHARED float s[GATES * UNITS] __attribute__((aligned(16)));
+    WHOLE_SHARED float r[GATES * UNITS];
+    WHOLE_SHARED float far[FAR][GATES * UNITS][4] __attribute__((aligned(16)));
     idx seq = GROUP_ID, t = LOCAL_ID, all = p.v[0], time = p.v[1], n = p.v[2];
     idx dir = seq / p.v[4], back = p.v[3] ^ dir;
     // In rows of n: the gradients of the states, and the cells of the forward pass.
@@ -153,14 +153,14 @@ WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* y, GLOBAL const float* w,
     w += dir * GATES * n * n;
     WHOLE_TAKE(w + ROW / n * n * n + ROW % n, n)
     float direct = 0.0f, dc = CELL == 2 && unit ? grad[(all * (time + 1) + seq) * n + t] : 0.0f;
-    if (t < WHOLE_UNITS) WHOLE_UNROLL for (idx g = 0; g < GATES; g++) s[g * WHOLE_UNITS + t] = 0.0f;
+    if (t < UNITS) WHOLE_UNROLL for (idx g = 0; g < GATES; g++) s[g * UNITS + t] = 0.0f;
     WHOLE_SYNC;
     // The last turn gives the gradients of the first states.
     for (idx step = time + 1; step-- > 0;) {
         float a[ROWS];
         WHOLE_ROWS a[e] = 0.0f;
         // An item without a row multiplies zeros by whatever vector there is.
-        if (step < time) WHOLE_PRODUCT((ROW < GATES * n ? ROW / n : 0) * WHOLE_UNITS)
+        if (step < time) WHOLE_PRODUCT((ROW < GATES * n ? ROW / n : 0) * UNITS)
         WHOLE_ROWS r[ROW] = a[e];
         // Those of the step: read before the wait, to have them when it ends.
         idx place = seq * time + (back ? time - step : step - 1), old = back ? place + 1 : place - 1;
@@ -192,18 +192,18 @@ WHOLE_KERNEL NAME(GLOBAL float* o, GLOBAL const float* y, GLOBAL const float* w,
 #elif CELL == 1
                 float dn = dh * (1.0f - g1) * (1.0f - g2 * g2);
                 d[0] = s[t] = dn * g3 * (g0 * (1.0f - g0));
-                d[n] = s[WHOLE_UNITS + t] = dh * (before - g2) * (g1 * (1.0f - g1));
+                d[n] = s[UNITS + t] = dh * (before - g2) * (g1 * (1.0f - g1));
                 d[2 * n] = dn;
                 // What reaches the product of the states went through the reset gate.
-                o[(states + 3 * all + place) * n + t] = s[2 * WHOLE_UNITS + t] = dn * g0;
+                o[(states + 3 * all + place) * n + t] = s[2 * UNITS + t] = dn * g0;
                 direct = dh * g1;
 #else
                 float c = F(tanh)(h);
                 dc += dh * g3 * (1.0f - c * c);
                 d[0] = s[t] = dc * g2 * (g0 * (1.0f - g0));
-                d[n] = s[WHOLE_UNITS + t] = dc * before * (g1 * (1.0f - g1));
-                d[2 * n] = s[2 * WHOLE_UNITS + t] = dc * g0 * (1.0f - g2 * g2);
-                d[3 * n] = s[3 * WHOLE_UNITS + t] = dh * c * (g3 * (1.0f - g3));
+                d[n] = s[UNITS + t] = dc * before * (g1 * (1.0f - g1));
+                d[2 * n] = s[2 * UNITS + t] = dc * g0 * (1.0f - g2 * g2);
+                d[3 * n] = s[3 * UNITS + t] = dh * c * (g3 * (1.0f - g3));
                 dc *= g1;
 #endif
             }

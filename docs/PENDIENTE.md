@@ -68,10 +68,8 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - De `nn`, lo que queda sin camino rápido: la atención con máscara (relleno, ventana, `softcap`) siempre se compone, y `MultiHeadAttention` usa tres proyecciones separadas. Las capas recurrentes con otras activaciones o recorte no usan `lstm_cell`. No se ha medido la velocidad de las capas nuevas.
    - `adaptive_avg_pool` es un producto de matrices: un NaN se extiende a todo el eje, cosa que en PyTorch no pasa.
 7. **Velocidad de las operaciones de la fase 2** ([tiempos](COMPARATIVA.md#operaciones-de-la-fase-2-en-modelos-de-voz)). En CUDA van a la par de PyTorch. Queda, en CPU, GroupNorm (6 a 9 veces). De las FFT, las recurrentes, la atención y las pérdidas, frente al modo más rápido de PyTorch (medidas orientativas del 25-12-2026):
-   - **CUDA en la RTX**, por turnos con PyTorch: FFT de 1 M de puntos, 1,19 veces; de 1000, 1,04; GRU de 2x512, 1,06. En la de 1 M los dos hacen dos lanzamientos: los nuestros tardaban 22-24 µs cada uno y los de cuFFT, 19 y 16, antes de quitar los huecos de la memoria de grupo (un 4 % menos).
    - **Vulkan en la RTX, filas de menos de 0,1 ms:** hasta unas 4 veces. La FFT de longitud prima ocupa a la GPU 7-8 µs (cuFFT, 5) y tarda unos 50: el resto es enviar el trabajo y leer el resultado con wgpu.
-   - **Vulkan en la RTX, recurrentes:** gradiente del LSTM de 128, 1,2 veces, con kernels que suman lo mismo que en CUDA; el de la GRU, 1,7; LSTM y GRU de 2x512, 1,15 y 1,36.
-   - **OpenCL en la RTX, recurrentes de 2x512:** con TF32, como PyTorch, el LSTM va a la par (1,04 veces) y la GRU, a 1,19; la RNN, 1,07 sin TF32. En la GRU los pasos (`tiles_step`) suman 7,8 ms, y 5,5 en CUDA.
+   - **Gradientes de recurrentes de 128 unidades en la RTX:** en Vulkan, 1,5 veces el de la GRU y 1,14 el del LSTM; en OpenCL, 1,06 el de la GRU. En CUDA, y en las capas de 512 con TF32, forja va por delante en los tres.
    - **Radeon 880M:** los kernels de recurrentes y FFT de ese día están sin probar en HIP y en Vulkan, porque la tarjeta dejó de responder.
 8. **Entrenar a escala, lo que falta** (la fase 7 está hecha):
    - **Varias GPU, lo que falta** ([cómo funciona](BACKENDS.md#entrenar-en-varios-dispositivos), tarjeta `t_c3bc3d7f`):

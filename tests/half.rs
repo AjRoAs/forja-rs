@@ -756,7 +756,7 @@ fn recurrent_steps_in_tf32() {
         // Results rounded to 11 bits give the matrix units away. A device behind a server has no TF32.
         let (name, can) = (dev.name(), dev.set_tf32(true));
         dev.set_tf32(false);
-        let units = can && name.contains("NVIDIA") && name.contains("(Vulkan)");
+        let units = can && name.contains("NVIDIA");
         assert!(!units || most > 2e-5, "{name} took another way: {most}");
     }
 }

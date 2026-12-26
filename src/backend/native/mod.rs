@@ -31,6 +31,7 @@ mod prompt;
 mod stream;
 mod pool;
 mod recurrent;
+mod recurrent_units;
 mod rocblas;
 mod timing;
 mod units;

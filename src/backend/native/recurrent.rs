@@ -1,7 +1,7 @@
 //! Recurrent layers. On cards of NVIDIA the whole sequence of a small layer takes one launch, with a group for
 //! each sequence: `recurrent_whole.c`. The rest take a launch per step, which computes the product and
-//! the gates of every direction: `recurrent_tiles.c` there, and `recurrent.c` on other cards or for units that are
-//! not multiples of 4.
+//! the gates of every direction: `recurrent_tiles.c` there, or `recurrent_units.rs` with TF32 on, and `recurrent.c`
+//! on other cards or for units that are not multiples of 4.
 
 use super::*;
 use crate::backend::sequences;
@@ -12,22 +12,25 @@ const PTX: &str = include_str!("../../../assets/cuda/recurrent.ptx");
 /// Units, steps and rows of weights in all sequences up to which a layer takes one launch. With more rows each
 /// core has several groups to run, one after the other, and the steps win.
 const WHOLE_UNITS: usize = 128;
+/// Kernels up to this many units are apart: with those for `WHOLE_UNITS` a layer of 64 took up to twice as long.
+const WHOLE_HALF: usize = WHOLE_UNITS / 2;
 const WHOLE_STEPS: usize = 1 << 14;
 const WHOLE_ROWS: usize = 384;
-/// Names of the cells in the kernels, rows of the weights in an item, and columns that it keeps in registers: as
+/// Names of the cells in the kernels, rows of the weights in an item, and columns that it keeps in registers: about as
 /// many as the 65536 registers of a core allow.
-const WHOLE: [(&str, usize, usize); 3] = [("tanh", 1, 128), ("gru", 1, 128), ("lstm", 2, 108)];
+const WHOLE: [(&str, usize, usize); 3] = [("tanh", 1, 128), ("gru", 1, 128), ("lstm", 2, 104)];
 
 fn nvidia_kernels() -> &'static HashMap<String, Kernel> {
     static ALL: OnceLock<HashMap<String, Kernel>> = OnceLock::new();
     ALL.get_or_init(|| {
         let whole = [Cell::Tanh, Cell::Gru, Cell::Lstm].into_iter().flat_map(|cell| {
             let ((_, rows, kept), gates) = (WHOLE[cell as usize], cell.gates());
-            [false, true].map(|gradient| {
-                let name = whole_name(cell, gradient);
+            let all = [(false, WHOLE_HALF), (true, WHOLE_HALF), (false, WHOLE_UNITS), (true, WHOLE_UNITS)];
+            all.map(|(gradient, units)| {
+                let (name, kept) = (whole_name(cell, gradient, units), kept.min(units));
                 let c = format!(
                     "#define NAME {name}\n#define GRADIENT {}\n#define CELL {}\n#define GATES {gates}\n\
-                     #define ROWS {rows}\n#define KEPT {kept}\n{}",
+                     #define ROWS {rows}\n#define UNITS {units}\n#define KEPT {kept}\n{}",
                     gradient as usize,
                     cell as usize,
                     include_str!("recurrent_whole.c")
@@ -42,8 +45,8 @@ fn nvidia_kernels() -> &'static HashMap<String, Kernel> {
         whole.chain(tiles).map(make).collect()
     })
 }
-fn whole_name(cell: Cell, gradient: bool) -> String {
-    format!("whole_{}{}", WHOLE[cell as usize].0, if gradient { "_back" } else { "" })
+fn whole_name(cell: Cell, gradient: bool, units: usize) -> String {
+    format!("whole_{}_{units}{}", WHOLE[cell as usize].0, if gradient { "_back" } else { "" })
 }
 
 /// Slots of a group, and columns of the weights that it reads at a time, as in `recurrent.c`.
@@ -70,9 +73,10 @@ impl Native {
     }
 
     fn launch_whole(&self, r: Recurrence, gradient: bool, mems: &[u64], joined: bool) {
-        let kernel = self.nvidia_kernel(&whole_name(r.cell, gradient));
+        let units = if r.hidden <= WHOLE_HALF { WHOLE_HALF } else { WHOLE_UNITS };
+        let kernel = self.nvidia_kernel(&whole_name(r.cell, gradient, units));
         let p = params([r.sequences(), r.time, r.hidden, r.reverse as usize, r.batch, r.keep as usize, joined as usize]);
-        let items = r.cell.gates() * WHOLE_UNITS / WHOLE[r.cell as usize].1;
+        let items = r.cell.gates() * units / WHOLE[r.cell as usize].1;
         self.launch_of(items, kernel, mems, p, r.sequences());
     }
 
@@ -146,6 +150,10 @@ impl Native {
         for (i, from) in [(1, c), (2, h), (3, c)] {
             let p = view_params([size, size * (r.time + i), 1], vec![size], [vec![1]]);
             self.launch(SCATTER, &[raw(&out), raw(from)], p, size.div_ceil(self.0.driver.group()));
+        }
+        if self.steps_on_units(r) {
+            self.unit_steps(r, z, w, bias, &out);
+            return Some(out);
         }
         let (w, mut p, groups) = self.recurrent_plan(w, r, false);
         let kernel = if self.tiled(r) { self.nvidia_kernel("tiles_step") } else { self.sequence_kernel("recurrent_step") };

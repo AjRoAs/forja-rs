@@ -222,8 +222,21 @@ pub(super) fn source(op: Statistic, pass: &Pass, computed: Option<&Elements>) ->
     if rows { s + &rows_main(op, pass, states, computed.is_some()) } else { s + &columns_main(states) }
 }
 
+/// Values that an item asks for before it uses the first. One by one it waited for each: the sum of 1024 rows of 384 took
+/// 2.4 times as long on an RTX 5060 Ti.
+const AHEAD: usize = 8;
+
 fn columns_main(states: bool) -> String {
-    let read = if states { "s = join(s, state_at(base + j * inner));" } else { "s = add(s, at(base + j * inner), j, 1.0 / (s.c + 1.0));" };
+    let load = |j: &str| format!("{}(base + ({j}) * inner)", if states { "state_at" } else { "at" });
+    // The same elements in the same order, so that the bits do not depend on it.
+    let take = |v: &str, j: &str| match states {
+        true => format!("s = join(s, {v});"),
+        false => format!("s = add(s, {v}, {j}, 1.0 / (s.c + 1.0));"),
+    };
+    let each = |code: &dyn Fn(usize) -> String| (0..AHEAD).map(code).collect::<Vec<_>>().join(" ");
+    let loads = each(&|k| format!("let w{k} = {};", load(&format!("j + {k}u"))));
+    let takes = each(&|k| take(&format!("w{k}"), &format!("j + {k}u")));
+    let one = take(&load("j"), "j");
     format!(
         "@compute @workgroup_size({GROUP})
 fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
@@ -233,7 +246,12 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) t:
     let row = i / inner / p[3]; let first = i / inner % p[3] * p[2];
     let last = min(first + p[2], n); let base = row * n * inner + i % inner;
     var s = none();
-    for (var j = first; j < last; j++) {{ {read} }}
+    var j = first;
+    for (; j + {AHEAD}u <= last; j += {AHEAD}u) {{
+        {loads}
+        {takes}
+    }}
+    for (; j < last; j++) {{ {one} }}
     finish(i, s);
 }}"
     )

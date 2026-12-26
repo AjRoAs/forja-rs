@@ -562,6 +562,13 @@ const TANH_FN: &str = "fn th(x: f32) -> f32 {\n\
     let s = ((((-1382.0 / 155925.0 * z + 62.0 / 2835.0) * z - 17.0 / 315.0) * z + 2.0 / 15.0) * z \
              - 1.0 / 3.0) * z;\n\
     return x + x * s;\n}\n";
+/// `th` of four values at once. One by one, each with its condition, they were a quarter of a small GRU.
+const TANH4_FN: &str = "fn th4(x: vec4<f32>) -> vec4<f32> {\n\
+    let z = x * x;\n\
+    let s = ((((-1382.0 / 155925.0 * z + 62.0 / 2835.0) * z - 17.0 / 315.0) * z + 2.0 / 15.0) * z \
+             - 1.0 / 3.0) * z;\n\
+    let far = tanh(clamp(x, vec4<f32>(-15.0), vec4<f32>(15.0)));\n\
+    return select(x + x * s, far, abs(x) > vec4<f32>(0.4));\n}\n";
 
 /// Its name in kernels and its value for `x` and the constant `c`.
 fn unary_formula(op: Unary) -> (&'static str, &'static str) {
