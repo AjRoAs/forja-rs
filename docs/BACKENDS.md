@@ -276,6 +276,7 @@ Es el error máximo respecto a la referencia en `f32`, relativo a su mayor valor
 - Trabaja en bloques de 512x512. Frente a 10 núcleos Zen 5 pierde con un bloque, empata con dos y gana desde cuatro: 1024x1024 en 1,9 ms, contra 2,6 ms en la CPU.
 - Convive con otros programas, pero los frena: con la NPU ocupada, un servidor de embeddings pasó de 0,16 a 1,23 s por petición.
 - El número de contextos es limitado. Con muchos programas abiertos, `CREATE_HWCTX` da `Invalid argument`.
+- **Fallo al reanudar en Linux 7.0:** si `journalctl -k` muestra `aie2_hwctx_restart: Map host buf failed` y `Resume failed: -22`, el firmware rechazó volver a mapear la memoria del contexto antes de configurar el cálculo. En [el protocolo del controlador](https://github.com/torvalds/linux/blob/v7.0/drivers/accel/amdxdna/aie2_msg_priv.h), `0x106` es `MAP_HOST_BUFFER` y `0x4000003` es `INVALID_PARAM`. El mensaje no identifica el parámetro ni el proceso responsable. Tras el fallo puede no abrirse `xdna` hasta reiniciar.
 - Vaciar la caché antes de cada comando es obligatorio. Sin eso, 16 valores del resultado salen mal de vez en cuando. No sabemos qué escribe en esa línea; `tests/xdna_bursts.rs` lo vigila.
 - No sirve para XDNA 1 (Phoenix, Hawk Point).
 
@@ -582,6 +583,8 @@ Con TF32 encendido (`Device::set_tf32`) y desde 9 filas, los pesos cuantizados v
 | cuantizados | cualquiera | AVX2 | 32 códigos de cada vez | `cpu_packed.rs` |
 
 En los demás casos, y en ARM y WebAssembly, los de coma flotante van por `gemm` y los cuantizados por un bucle sin instrucciones propias.
+
+Con pesos cuantizados, la CPU redondea las activaciones a 8 bits por grupo. También lo hace cuando XDNA le deja un producto pequeño. La escala conserva los NaN: una activación no finita da resultados no finitos en su fila sin cambiar las otras (`what_is_not_finite_stays_in_its_row`).
 
 - **Con una fila manda abrir los pesos:** `gf2p8affine` saca un campo de bits en un paso, y las rejillas de `IQ2_XXS`, `IQ3_XXS` e `IQ3_S` se leen de registros con `vpermi2b`, sin una lectura por punto. Las de `IQ2_XS`, `IQ2_S`, `IQ1_S` e `IQ1_M`, con números de 9 a 11 bits, se leen de una tabla en memoria.
 - **`bf16` no pierde precisión:** ggml redondea también las activaciones a `bf16` para usar AVX512-BF16, y su resultado se aparta 2e-3 del exacto. Aquí las activaciones siguen en `f32`.

@@ -109,14 +109,15 @@ fn round_groups(
     let scales = d.iter_mut().zip(totals).zip(sums.chunks_exact_mut(group / 16));
     for ((x, q), ((d, total), sums)) in groups.zip(scales) {
         let runs = x.as_chunks::<16>().0;
-        let mut lanes = [0.0f32; 16];
+        // Positive float bits sort NaNs above infinity. Keep them in the scale: the codes
+        // alone cannot carry a NaN through the integer dot product.
+        let mut lanes = [0u32; 16];
         for x in runs {
             for (m, x) in lanes.iter_mut().zip(x) {
-                // Ignores NaN, as `f32::max` does.
-                *m = if x.abs() > *m { x.abs() } else { *m };
+                *m = (*m).max(x.abs().to_bits());
             }
         }
-        let max = lanes.iter().fold(0.0f32, |m, &v| if v > m { v } else { m });
+        let max = f32::from_bits(lanes.into_iter().max().unwrap());
         if max == 0.0 {
             continue;
         }

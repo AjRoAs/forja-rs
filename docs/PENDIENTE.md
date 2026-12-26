@@ -112,7 +112,6 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
      - **Lo probado sin ganar nada:** otras teselas (las de menos registros tardan entre un 23 y un 65 % más), otros momentos para leer y guardar, otro orden de las cargas, un kernel sin el reparto de las teselas que sobran, y leer las activaciones de la caché L1 sin pasar por la memoria del grupo (un 40-55 % más lento).
      - **Con menos bytes:** 0,98, 0,70 y 0,70 con dos, y 1,04, 0,81 y 0,74 con uno ([medidas y pérdida](../../inferllm-rs/docs/RESULTADOS.md#menos-bits-por-activación)).
    - **Generar en CUDA:** va entre 1,00 y 1,34 veces la velocidad de llama.cpp, de 0,5B a 8B y con 1, 4 o 16 textos a la vez ([tabla](../../inferllm-rs/docs/RESULTADOS.md#sin-servidor)). Falta medir modelos enteros en otros formatos además de `Q8_0` y `Q4_K_M`.
-   - **NaN en la CPU:** un producto con pesos empaquetados redondea las activaciones a 8 bits, y un NaN o un infinito en ellas puede dar un resultado finito. En CUDA da NaN (`what_is_not_finite_stays_in_its_row`).
    - **Desde cuántas filas se abren los pesos:** un solo límite por API para todos los formatos y tamaños. Las NVIDIA con tensor cores ya no los abren en matrices grandes. En OpenCL solo se ha medido en la RTX.
    - **Varias secuencias a la vez (`nn::KvPool`, hecho):** el tope de puntuaciones (Gemma 2) se compone secuencia a secuencia. Los tramos de la caché no se encogen hasta que se vacía entera o hace falta sitio.
    - **llvmpipe (Vulkan por software):** `swiglu` de -1000 da -6e-36 y no 0, así que `rms_norm_and_swiglu_match_plain_loops` falla en ese dispositivo. El bucle habitual por dispositivos no lo prueba.
@@ -197,3 +196,4 @@ Detalle en su [README](../crates/forja-remote/README.md#lo-que-falta).
 ## Sin explicar
 
 - **XDNA:** qué ensucia la primera línea de caché de los resultados. El fallo está corregido, la causa no se conoce.
+- **XDNA al reanudar:** falta aislar cuándo el firmware rechaza el mapeo del contexto (`0x106`, estado `0x4000003`; [diagnóstico](BACKENDS.md#amd-xdna-2)).

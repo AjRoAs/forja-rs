@@ -221,6 +221,9 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     fn max_pool2d_grad(&self, x: &Buf, y: &Buf, g: &Buf, w: Windows) -> Option<Buf> {
         Cpu.max_pool2d_grad(x, y, g, w)
     }
+    fn normalize_scaled(&self, a: &Buf, rows: usize, n: usize, eps: f32, s: Scaling) -> Option<Buf> {
+        Cpu.normalize_scaled(a, rows, n, eps, s)
+    }
     fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
         Cpu.normalize(a, rows, n, eps)
     }

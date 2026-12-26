@@ -428,8 +428,7 @@ fn large_products_keep_the_precision_of_f32() {
     }
 }
 
-/// An infinity or a NaN spoils its row of the product, as in floats, and no other one. Not on the CPU, which
-/// rounds the activations to 8 bits and may lose it.
+/// An infinity or a NaN spoils its row of the product, even with 8-bit activations, and no other one.
 #[test]
 fn what_is_not_finite_stays_in_its_row() {
     let cpu = Device::cpu();
@@ -446,8 +445,7 @@ fn what_is_not_finite_stays_in_its_row() {
         for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
             let mut y = x.clone();
             y[2 * k + 77] = bad;
-            // By name, which also tells the CPU of a server.
-            for dev in devices().into_iter().filter(|d| !d.name().starts_with("CPU")) {
+            for dev in devices() {
                 let w = w.to_device(&dev);
                 let product = |v: &[f32]| {
                     Tensor::from_vec(v.to_vec(), &[m, k], &dev)

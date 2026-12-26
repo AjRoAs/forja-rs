@@ -866,11 +866,12 @@ fn a_gated_product_keeps_its_digits() {
                 no_grad(|| {
                     let wide = |t: &Tensor| t.to_dtype(DType::F32).to_dtype(DType::F64);
                     let want = wide(&x).matmul_t(&wide(&gate)).swiglu(&wide(&x).matmul_t(&wide(&up)));
-                    let [x, gate, up] = [&x, &gate, &up].map(|t| t.to_device(&dev));
-                    let got = x.matmul_t_swiglu(&gate, &up);
+                    let [input, g, u] = [&x, &gate, &up].map(|t| t.to_device(&dev));
+                    let got = input.matmul_t_swiglu(&g, &u);
                     assert_eq!(got.shape(), [m, n]);
-                    if dev.name().starts_with("CPU") {
-                        // Also behind a server. Its products round the activations to 8 bits with some types.
+                    // These products are too small for XDNA. Like the CPU (also behind a server),
+                    // it rounds activations to 8 bits for quantized weights. Compare to the CPU.
+                    if dev.name().starts_with("CPU") || (dev.name().contains("XDNA") && ty.is_quantized()) {
                         let apart = x.matmul_t(&gate).swiglu(&x.matmul_t(&up));
                         return assert!(got.to_vec() == apart.to_vec(), "{ty:?} {m} x {k} x {n}");
                     }
