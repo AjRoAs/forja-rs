@@ -38,16 +38,32 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) groups
         if (start != strip) { return; }
         let dst = strip / inner * n * inner + strip % inner + lane;
         let src = probe + lane;
-        for (var j = 0u; j < n; j++) { o[dst + j * inner] = a[dst + j * inner]; }
+        // Issue independent reads in pairs, but still apply updates in input order.
+        var j = 0u;
+        for (; j + 2u <= n; j += 2u) {
+            let pos = dst + j * inner;
+            let pair = vec2(a[pos], a[pos + inner]);
+            o[pos] = pair.x;
+            o[pos + inner] = pair.y;
+        }
+        if (j < n) { o[dst + j * inner] = a[dst + j * inner]; }
         var last = dst + wrap(b[src], n) * inner;
         var acc = o[last];
-        for (var k = 0u; k < m; k++) {
+        var k = 0u;
+        for (; k + 2u <= m; k += 2u) {
+            let pos = src + k * inner;
+            let t0 = dst + wrap(b[pos], n) * inner;
+            let t1 = dst + wrap(b[pos + inner], n) * inner;
+            let pair = vec2(c[pos], c[pos + inner]);
+            if (t0 != last) { o[last] = acc; acc = o[t0]; }
+            acc = combine(op, acc, pair.x);
+            if (t1 != t0) { o[t0] = acc; acc = o[t1]; }
+            acc = combine(op, acc, pair.y);
+            last = t1;
+        }
+        if (k < m) {
             let at = dst + wrap(b[src + k * inner], n) * inner;
-            if (at != last) {
-                o[last] = acc;
-                acc = o[at];
-                last = at;
-            }
+            if (at != last) { o[last] = acc; acc = o[at]; last = at; }
             acc = combine(op, acc, c[src + k * inner]);
         }
         o[last] = acc;
