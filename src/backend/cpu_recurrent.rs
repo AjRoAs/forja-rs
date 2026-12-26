@@ -7,6 +7,7 @@ use super::simd::widest_fma;
 use super::{Buf, Cell, Recurrence, threads};
 use std::ops::Range;
 use std::prelude::v1::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Units computed together, one per lane of the widest vectors.
 const UNITS: usize = 16;
@@ -14,6 +15,8 @@ const UNITS: usize = 16;
 const ROWS: usize = 8;
 /// Multiplications that are worth a task.
 const TASK: usize = 1 << 16;
+/// The same for a thread that stays from the first step to the last, and only waits for the others between two steps.
+const SHARE: usize = 1 << 14;
 
 type Lanes = [f32; UNITS];
 
@@ -183,6 +186,133 @@ fn load(from: &[f32], at: usize, len: usize) -> Lanes {
     v
 }
 
+/// [`load`] for the first `count` of four rows, `step` apart.
+#[inline(always)]
+fn loads(from: &[f32], at: usize, step: usize, count: usize, len: usize) -> [Lanes; 4] {
+    let mut all = [[0.0; UNITS]; 4];
+    for (k, v) in all.iter_mut().enumerate().take(count) {
+        *v = load(from, at + k * step, len);
+    }
+    all
+}
+
+// The arithmetic of a cell is in two functions apart, with a loop for each thing. Inside of the loop over the sequences the
+// compiler gathered values across them and called closures without the instruction set of their caller: a quarter of the time of a
+// step of 128 units and 16 sequences, with one thread.
+
+#[inline(always)]
+fn gate(x: &Lanes, y: &Lanes, to: &mut Lanes) {
+    for i in 0..UNITS {
+        to[i] = sigmoid(x[i] + y[i]);
+    }
+}
+
+/// A step of [`UNITS`] units of a sequence: from the products with the input `z` and with the states `v`, their biases, and the state
+/// before (of an LSTM, the cell), to the four values that the gradient needs, the state and the cell.
+#[inline(always)]
+fn cell_step<const FMA: bool>(cell: Cell, z: &[Lanes; 4], v: [&Lanes; 4], bias: &[[Lanes; 4]; 2], old: &Lanes, to: &mut [Lanes; 6]) {
+    let (mut x, mut y) = ([[0.0; UNITS]; 4], [[0.0; UNITS]; 4]);
+    for k in 0..cell.gates() {
+        for i in 0..UNITS {
+            x[k][i] = z[k][i] + bias[1][k][i];
+        }
+        for i in 0..UNITS {
+            y[k][i] = v[k][i] + bias[0][k][i];
+        }
+    }
+    let [a, b, c, d, h, now] = to;
+    match cell {
+        Cell::Tanh => {
+            for i in 0..UNITS {
+                h[i] = tanh(x[0][i] + y[0][i]);
+            }
+        }
+        Cell::Gru => {
+            gate(&x[0], &y[0], a);
+            gate(&x[1], &y[1], b);
+            *d = y[2];
+            for i in 0..UNITS {
+                c[i] = tanh(x[2][i] + a[i] * d[i]);
+            }
+            for i in 0..UNITS {
+                h[i] = (1.0 - b[i]) * c[i] + b[i] * old[i];
+            }
+        }
+        Cell::Lstm => {
+            gate(&x[0], &y[0], a);
+            gate(&x[1], &y[1], b);
+            for i in 0..UNITS {
+                c[i] = tanh(x[2][i] + y[2][i]);
+            }
+            gate(&x[3], &y[3], d);
+            for i in 0..UNITS {
+                now[i] = b[i] * old[i] + a[i] * c[i];
+            }
+            for i in 0..UNITS {
+                h[i] = d[i] * tanh(now[i]);
+            }
+        }
+    }
+}
+widest_fma!(cell_there, cell_step, (cell: Cell, z: &[Lanes; 4], v: [&Lanes; 4], bias: &[[Lanes; 4]; 2], old: &Lanes, to: &mut [Lanes; 6]));
+
+/// The gradient of a step: from that of the state, `dh`, what the step left, `kept`, its state (of an LSTM, the cell), the one before
+/// and the gradient of the cell, to those of the gates. The fifth is what goes on to the step before: of a GRU
+/// the part of the state that no product had, and of an LSTM the gradient of the cell.
+#[inline(always)]
+fn cell_slope<const FMA: bool>(cell: Cell, dh: &Lanes, kept: &[Lanes; 4], now: &Lanes, old: &Lanes, dc: &Lanes, to: &mut [Lanes; 5]) {
+    let [a, b, c, d] = kept;
+    match cell {
+        Cell::Tanh => {
+            for i in 0..UNITS {
+                to[0][i] = dh[i] * (1.0 - now[i] * now[i]);
+            }
+        }
+        Cell::Gru => {
+            for i in 0..UNITS {
+                to[1][i] = dh[i] * (old[i] - c[i]) * (b[i] * (1.0 - b[i]));
+            }
+            for i in 0..UNITS {
+                to[2][i] = dh[i] * (1.0 - b[i]) * (1.0 - c[i] * c[i]);
+            }
+            for i in 0..UNITS {
+                to[0][i] = to[2][i] * d[i] * (a[i] * (1.0 - a[i]));
+            }
+            for i in 0..UNITS {
+                to[3][i] = to[2][i] * a[i];
+            }
+            for i in 0..UNITS {
+                to[4][i] = dh[i] * b[i];
+            }
+        }
+        Cell::Lstm => {
+            let (mut y, mut all) = ([0.0; UNITS], [0.0; UNITS]);
+            for i in 0..UNITS {
+                y[i] = tanh(now[i]);
+            }
+            for i in 0..UNITS {
+                all[i] = dc[i] + dh[i] * d[i] * (1.0 - y[i] * y[i]);
+            }
+            for i in 0..UNITS {
+                to[0][i] = all[i] * c[i] * (a[i] * (1.0 - a[i]));
+            }
+            for i in 0..UNITS {
+                to[1][i] = all[i] * old[i] * (b[i] * (1.0 - b[i]));
+            }
+            for i in 0..UNITS {
+                to[2][i] = all[i] * a[i] * (1.0 - c[i] * c[i]);
+            }
+            for i in 0..UNITS {
+                to[3][i] = dh[i] * y[i] * (d[i] * (1.0 - d[i]));
+            }
+            for i in 0..UNITS {
+                to[4][i] = all[i] * b[i];
+            }
+        }
+    }
+}
+widest_fma!(cell_back, cell_slope, (cell: Cell, dh: &Lanes, kept: &[Lanes; 4], now: &Lanes, old: &Lanes, dc: &Lanes, to: &mut [Lanes; 5]));
+
 /// What the tasks of a step share. The buffer is a pointer because tasks write parts that alternate.
 struct Step<'a> {
     r: Recurrence,
@@ -196,6 +326,8 @@ struct Step<'a> {
     /// What the products of the step multiply, the same number of values for each sequence, one after another. In the
     /// result they are a whole sequence apart, often a power of two, and pushed each other out of the first cache.
     near: &'a [f32],
+    /// Where the states go for the next step of the forward pass, as `near`.
+    next: Option<&'a Ptr>,
     /// The sequences to compute, of `batch` for each direction, and the directions.
     rows: Range<usize>,
     dirs: Range<usize>,
@@ -227,79 +359,44 @@ impl Step<'_> {
         let ([z, bias], first) = (self.given, panel * UNITS);
         let len = UNITS.min(n - first);
         let t = r.at(dir, self.step);
+        let bias = [0, 1].map(|input| loads(bias, (2 * dir + input) * g * n + first, n, g, len));
         for b0 in self.rows.clone().step_by(ROWS) {
             let rows = ROWS.min(self.rows.end - b0);
             let state = |b: usize| &self.near[(dir * r.batch + b0 + b) * n..][..n];
             let mut v = [[[0.0; UNITS]; ROWS]; 4];
             for (gate, v) in v.iter_mut().enumerate().take(g) {
                 *v = products::<FMA>(self.w.of(dir, panel, gate), rows, state);
-                let bias = load(bias, (2 * dir * g + gate) * n + first, len);
-                for v in &mut v[..rows] {
-                    for i in 0..UNITS {
-                        v[i] += bias[i];
-                    }
-                }
             }
             for b in 0..rows {
                 let row = dir * r.batch + b0 + b;
                 let place = row * r.time + t;
-                let from = |gate: usize| {
-                    let mut z = load(z, (place * g + gate) * n + first, len);
-                    let bias = load(bias, ((2 * dir + 1) * g + gate) * n + first, len);
-                    for i in 0..UNITS {
-                        z[i] += bias[i];
-                    }
-                    z
+                let z = loads(z, place * g * n + first, n, g, len);
+                // The cells before the step, where those after it go.
+                let cell = (all * (r.time + 1) + row) * n + first;
+                let old = match r.cell {
+                    Cell::Lstm => load(self.read(cell, len), 0, len),
+                    _ => load(state(b), first, len),
                 };
-                let trace = all * n * (r.time + 4) + place * 4 * n + first;
-                let mut h = [0.0; UNITS];
-                match r.cell {
-                    Cell::Tanh => {
-                        let z = from(0);
-                        for i in 0..UNITS {
-                            h[i] = tanh(z[i] + v[0][b][i]);
-                        }
+                let mut to = [[0.0; UNITS]; 6];
+                cell_there(r.cell, &z, [&v[0][b], &v[1][b], &v[2][b], &v[3][b]], &bias, &old, &mut to);
+                let h = to[4];
+                if r.keep && r.cell != Cell::Tanh {
+                    let trace = all * n * (r.time + 4) + place * 4 * n + first;
+                    for (k, v) in to[..4].iter().enumerate() {
+                        self.store(trace + k * n, v, len);
                     }
-                    Cell::Gru => {
-                        let (zr, zk, zn) = (from(0), from(1), from(2));
-                        let old = load(state(b), first, len);
-                        let (mut reset, mut keep, mut now) = (h, h, h);
-                        for i in 0..UNITS {
-                            reset[i] = sigmoid(zr[i] + v[0][b][i]);
-                            keep[i] = sigmoid(zk[i] + v[1][b][i]);
-                            now[i] = tanh(zn[i] + reset[i] * v[2][b][i]);
-                            h[i] = (1.0 - keep[i]) * now[i] + keep[i] * old[i];
-                        }
-                        if r.keep {
-                            for (k, v) in [&reset, &keep, &now, &v[2][b]].into_iter().enumerate() {
-                                self.store(trace + k * n, v, len);
-                            }
-                        }
-                    }
-                    Cell::Lstm => {
-                        let (zi, zf, zg, zo) = (from(0), from(1), from(2), from(3));
-                        let cell = (all * (r.time + 1) + row) * n + first;
-                        let old = load(self.read(cell, len), 0, len);
-                        let (mut i_, mut f, mut g_, mut o, mut c) = (h, h, h, h, h);
-                        for i in 0..UNITS {
-                            i_[i] = sigmoid(zi[i] + v[0][b][i]);
-                            f[i] = sigmoid(zf[i] + v[1][b][i]);
-                            g_[i] = tanh(zg[i] + v[2][b][i]);
-                            o[i] = sigmoid(zo[i] + v[3][b][i]);
-                            c[i] = f[i] * old[i] + i_[i] * g_[i];
-                            h[i] = o[i] * tanh(c[i]);
-                        }
-                        self.store(cell, &c, len);
-                        if r.keep {
-                            for (k, v) in [&i_, &f, &g_, &o].into_iter().enumerate() {
-                                self.store(trace + k * n, v, len);
-                            }
-                            let cells = all * n * (r.time + 4 + 4 * r.time);
-                            self.store(cells + place * n + first, &c, len);
-                        }
+                }
+                if r.cell == Cell::Lstm {
+                    self.store(cell, &to[5], len);
+                    if r.keep {
+                        self.store(all * n * (5 * r.time + 4) + place * n + first, &to[5], len);
                     }
                 }
                 self.store(place * n + first, &h, len);
+                if let Some(next) = self.next {
+                    // SAFETY: inside of the states of all sequences, and only this task writes these.
+                    unsafe { next.part(row * n + first, len) }.copy_from_slice(&h[..len]);
+                }
                 if self.step + 1 == r.time {
                     self.store((all * r.time + row) * n + first, &h, len);
                 }
@@ -330,13 +427,13 @@ impl Step<'_> {
                 let (h_first, c_first) = (states + row * n + first, states + (all + row) * n + first);
                 let direct = states + (2 * all + row) * n + first;
                 let mut dh = reached;
-                let add = |to: &mut Lanes, v: &Lanes| {
+                let mut add = |v: Lanes| {
                     for i in 0..UNITS {
-                        to[i] += v[i];
+                        dh[i] += v[i];
                     }
                 };
                 if r.cell == Cell::Gru && after {
-                    add(&mut dh, &load(self.read(direct, len), 0, len));
+                    add(load(self.read(direct, len), 0, len));
                 }
                 let Some(step) = self.step.checked_sub(1) else {
                     self.store(h_first, &dh, len);
@@ -347,60 +444,38 @@ impl Step<'_> {
                 };
                 let t = r.at(dir, step);
                 let place = row * r.time + t;
-                add(&mut dh, &load(grad, place * n + first, len));
+                add(load(grad, place * n + first, len));
                 if !after {
-                    add(&mut dh, &load(grad, (all * r.time + row) * n + first, len));
+                    add(load(grad, (all * r.time + row) * n + first, len));
                 }
-                let before = |start: usize, own: usize| match step.checked_sub(1) {
+                let (start, own) = match r.cell {
+                    Cell::Lstm => (all * (r.time + 3), all * n * (5 * r.time + 4)),
+                    _ => (all * (r.time + 2), 0),
+                };
+                let old = match step.checked_sub(1) {
                     Some(s) => load(kept, own + (row * r.time + r.at(dir, s)) * n + first, len),
                     None => load(kept, (start + row) * n + first, len),
                 };
-                let trace = |k: usize| load(kept, all * n * (r.time + 4) + (place * 4 + k) * n + first, len);
-                let to = |k: usize| (place * g + k) * n + first;
+                let now = load(kept, own + place * n + first, len);
+                let dc = match (r.cell, after) {
+                    (Cell::Lstm, true) => load(self.read(c_first, len), 0, len),
+                    (Cell::Lstm, false) => load(grad, (all * (r.time + 1) + row) * n + first, len),
+                    _ => [0.0; UNITS],
+                };
+                let traces = if r.cell == Cell::Tanh { 0 } else { 4 };
+                let trace = loads(kept, all * n * (r.time + 4) + place * 4 * n + first, n, traces, len);
+                let mut d = [[0.0; UNITS]; 5];
+                cell_back(r.cell, &dh, &trace, &now, &old, &dc, &mut d);
+                for (k, d) in d.iter().enumerate().take(g) {
+                    self.store((place * g + k) * n + first, d, len);
+                }
                 match r.cell {
-                    Cell::Tanh => {
-                        let h = load(kept, place * n + first, len);
-                        for i in 0..UNITS {
-                            dh[i] *= 1.0 - h[i] * h[i];
-                        }
-                        self.store(to(0), &dh, len);
-                    }
+                    Cell::Tanh => {}
                     Cell::Gru => {
-                        let old = before(all * (r.time + 2), 0);
-                        let (reset, keep, now, product) = (trace(0), trace(1), trace(2), trace(3));
-                        let mut d = [[0.0; UNITS]; 5];
-                        for i in 0..UNITS {
-                            d[1][i] = dh[i] * (old[i] - now[i]) * (keep[i] * (1.0 - keep[i]));
-                            d[2][i] = dh[i] * (1.0 - keep[i]) * (1.0 - now[i] * now[i]);
-                            d[0][i] = d[2][i] * product[i] * (reset[i] * (1.0 - reset[i]));
-                            d[3][i] = d[2][i] * reset[i];
-                            d[4][i] = dh[i] * keep[i];
-                        }
-                        (0..3).for_each(|k| self.store(to(k), &d[k], len));
                         self.store(extra + place * n + first, &d[3], len);
                         self.store(direct, &d[4], len);
                     }
-                    Cell::Lstm => {
-                        let cells = all * n * (r.time + 4 + 4 * r.time);
-                        let (c, old) = (load(kept, cells + place * n + first, len), before(all * (r.time + 3), cells));
-                        let (i_, f, g_, o) = (trace(0), trace(1), trace(2), trace(3));
-                        let mut dc = match after {
-                            true => load(self.read(c_first, len), 0, len),
-                            false => load(grad, (all * (r.time + 1) + row) * n + first, len),
-                        };
-                        let mut d = [[0.0; UNITS]; 4];
-                        for i in 0..UNITS {
-                            let y = tanh(c[i]);
-                            dc[i] += dh[i] * o[i] * (1.0 - y * y);
-                            d[0][i] = dc[i] * g_[i] * (i_[i] * (1.0 - i_[i]));
-                            d[1][i] = dc[i] * old[i] * (f[i] * (1.0 - f[i]));
-                            d[2][i] = dc[i] * i_[i] * (1.0 - g_[i] * g_[i]);
-                            d[3][i] = dh[i] * y * (o[i] * (1.0 - o[i]));
-                            dc[i] *= f[i];
-                        }
-                        (0..4).for_each(|k| self.store(to(k), &d[k], len));
-                        self.store(c_first, &dc, len);
-                    }
+                    Cell::Lstm => self.store(c_first, &d[4], len),
                 }
             }
         }
@@ -467,19 +542,67 @@ pub(super) fn recurrent(z: &[f32], w: &[f32], bias: &[f32], state: [&[f32]; 2], 
             states[(k + 1) * len..][..len].copy_from_slice(&from[..len]);
         }
         let out = Ptr(out.as_mut_ptr());
-        by_sequences(&r, |rows, dirs| {
-            let mut near = vec![0.0; all * n];
-            for step in 0..r.time {
-                for row in dirs.clone().flat_map(|d| rows.clone().map(move |b| d * r.batch + b)) {
-                    let at = step.checked_sub(1).map_or(all * (r.time + 2) + row, |s| row * r.time + r.at(row / r.batch, s));
-                    // SAFETY: a state of a sequence of this task, written before this step.
-                    near[row * n..][..n].copy_from_slice(unsafe { out.part(at * n, n) });
+        // The states before a step and after it, by turns.
+        let both = || {
+            let mut near = vec![0.0; 2 * len];
+            near[..len].copy_from_slice(&state[0][..len]);
+            near
+        };
+        let given = [z, bias];
+        let work = r.cell.gates() * n * n * all;
+        let tasks = r.dirs * panels.count;
+        // Threads that would share a step if waking them were cheaper.
+        let team = crate::rayon::current_num_threads().min(work / SHARE).min(tasks);
+        if work < 2 * TASK && team > 1 && r.time > 1 {
+            let mut near = both();
+            let near = Ptr(near.as_mut_ptr());
+            // Tasks taken and done, of all steps. Who takes one waits until those of the steps before are done, and only for
+            // threads that are at work, so that it ends with any number of them.
+            let (taken, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            return threads::run(team, |_| {
+                loop {
+                    let i = taken.fetch_add(1, Ordering::Relaxed);
+                    let step = i / tasks;
+                    if step >= r.time {
+                        break;
+                    }
+                    let mut spins = 0;
+                    while done.load(Ordering::Acquire) < step * tasks {
+                        wait(&mut spins);
+                    }
+                    let (from, to) = (step % 2 * len, (step + 1) % 2 * len);
+                    // SAFETY: the tasks of this step only read the first, which those of the step before wrote, and write
+                    // the second, each its own units.
+                    let (before, next) = unsafe { (&*near.part(from, len), Ptr(near.get().add(to))) };
+                    let (rows, dirs) = (0..r.batch, 0..r.dirs);
+                    let s = Step { r, step, w: &panels, given, out: &out, near: before, next: Some(&next), rows, dirs };
+                    best(&s, false, i % tasks, 1);
+                    done.fetch_add(1, Ordering::Release);
                 }
+            });
+        }
+        by_sequences(&r, |rows, dirs| {
+            let mut near = both();
+            let (mut before, mut after) = near.split_at_mut(len);
+            for step in 0..r.time {
+                let next = Ptr(after.as_mut_ptr());
                 let (rows, dirs) = (rows.clone(), dirs.clone());
-                Step { r, step, w: &panels, given: [z, bias], out: &out, near: &near, rows, dirs }.run(false);
+                Step { r, step, w: &panels, given, out: &out, near: before, next: Some(&next), rows, dirs }.run(false);
+                (before, after) = (after, before);
             }
         });
     })
+}
+
+/// Waits a moment for another thread.
+fn wait(spins: &mut u32) {
+    std::hint::spin_loop();
+    *spins += 1;
+    #[cfg(feature = "std")]
+    if *spins > 4096 {
+        // It may need this core.
+        std::thread::yield_now();
+    }
 }
 
 pub(super) fn recurrent_grad(kept: &[f32], w: &[f32], grad: &[f32], r: Recurrence) -> Buf {
@@ -506,7 +629,7 @@ pub(super) fn recurrent_grad(kept: &[f32], w: &[f32], grad: &[f32], r: Recurrenc
                     }
                 }
                 let (rows, dirs) = (rows.clone(), dirs.clone());
-                Step { r, step, w: &panels, given: [kept, grad], out: &out, near: &near, rows, dirs }.run(true);
+                Step { r, step, w: &panels, given: [kept, grad], out: &out, near: &near, next: None, rows, dirs }.run(true);
             }
         });
     })
@@ -516,14 +639,15 @@ pub(super) fn recurrent_grad(kept: &[f32], w: &[f32], grad: &[f32], r: Recurrenc
 mod tests {
     use super::*;
 
-    /// Whole sequences to a thread or panels of a step, a layer gives the same bits.
+    /// Whole sequences to a thread, panels of a step, or threads that share all the steps, a layer gives the same bits.
     #[test]
     fn threads_do_not_change_the_bits() {
         let some = |n: usize, k: usize| (0..n).map(|i| ((i * 7919 + k) % 2003) as f32 / 1000.0 - 1.0).collect::<Vec<f32>>();
         for cell in [Cell::Tanh, Cell::Gru, Cell::Lstm] {
             for batch in [1, 5, 14, 16] {
                 for dirs in [1, 2] {
-                    let (time, hidden, g) = (7, 40, cell.gates());
+                    // One sequence has work for several threads that stay, and too little to wake them in each step.
+                    let (time, hidden, g) = (7, if batch == 1 { 130 } else { 40 }, cell.gates());
                     let r = Recurrence { cell, batch, time, hidden, dirs, reverse: false, keep: true };
                     let all = r.sequences();
                     let (z, w) = (some(all * time * g * hidden, 1), some(dirs * g * hidden * hidden, 2));
