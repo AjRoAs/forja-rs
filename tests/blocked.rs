@@ -267,7 +267,11 @@ fn networks_match_node_by_node() {
     let i = n.node("Add", &[i, j], &[]);
     let k = n.node("GlobalAveragePool", &[i], &[]);
     let k = n.conv(k, square(147, 30, 1, 1, 0));
-    let g = n.finish(&[k, c, b, i]);
+    // Only one node reads each of these, but they are outputs too.
+    let l = n.node("Relu", &[k], &[]);
+    let m = n.conv(b, square(32, 32, 3, 1, 1));
+    let o = n.node("Add", &[m, b], &[]);
+    let g = n.finish(&[k, c, b, i, l, m, o]);
     let nodes = g.nodes.len();
     check(&g, &random(&[2, 3, 33, 30]), nodes, "network");
 
