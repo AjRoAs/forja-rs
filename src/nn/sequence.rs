@@ -445,7 +445,7 @@ impl KvCache {
                 let room = if need <= self.room { self.room } else { (2 * need).max(64) };
                 *slot = Some(match slot.take().filter(|_| self.len > 0) {
                     Some(t) => t.rows(0, self.len).with_room(room)?,
-                    None => Tensor::zeros(&[1, p.kv_heads, 1, d], p.q.device()).to_dtype(dtype).with_room(room)?,
+                    None => Tensor::zero_bits(&[1, p.kv_heads, room, d], dtype, p.q.device()),
                 });
             }
         }

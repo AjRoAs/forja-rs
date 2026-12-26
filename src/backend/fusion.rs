@@ -860,6 +860,9 @@ impl Backend for Fuser {
         let ws: Vec<Buf> = ws.iter().map(|w| self.force(w)).collect();
         self.inner.matmul_packed_each(&self.force(a), &ws.iter().collect::<Vec<_>>(), ty, mk, rows)
     }
+    fn matmul_packed_swiglu(&self, a: &Buf, gate: &Buf, up: &Buf, ty: DType, mkn: [usize; 3]) -> Option<Buf> {
+        self.inner.matmul_packed_swiglu(&self.force(a), &self.force(gate), &self.force(up), ty, mkn)
+    }
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
         self.inner.softmax(&self.force(a), outer, n, inner, log)
     }

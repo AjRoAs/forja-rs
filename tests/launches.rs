@@ -154,4 +154,17 @@ fn prompt(dev: &Device, id: &str) {
         tiles || !id.starts_with("cuda"),
         "a prompt on {id}: {kernels:?}"
     );
+
+    // The gated layer: the digits and the products, which end with `swiglu`.
+    let x = Tensor::randn(&[256, 256], &mut Rng::new(4), dev);
+    let gated = || no_grad(|| Weight::swiglu(&q, &q, &x));
+    gated();
+    dev.sync().unwrap();
+    let (_, report) = Profile::new(dev).run(gated).unwrap();
+    let kernels = report.by_kernel();
+    let count: u64 = kernels.iter().map(|k| k.1).sum();
+    assert!(
+        count <= 2 || !id.starts_with("cuda"),
+        "a gated layer on {id}: {kernels:?}"
+    );
 }

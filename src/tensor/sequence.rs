@@ -399,6 +399,12 @@ impl Tensor {
         })
     }
 
+    /// Zeros of a type that has no bit set in them, in one launch and with nothing uploaded.
+    pub(crate) fn zero_bits(shape: &[usize], dtype: DType, device: &Device) -> Tensor {
+        let words = Tensor::zeros(&[dtype.words(numel(shape))], device);
+        Tensor::typed_leaf(device, words.0.buf.clone(), shape.to_vec(), dtype, false)
+    }
+
     /// The same rows at the start of a tensor with `room` of them along the second last axis, the
     /// others 0. `None` if rows are not made of whole words.
     pub(crate) fn with_room(&self, room: usize) -> Option<Tensor> {

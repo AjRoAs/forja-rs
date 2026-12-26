@@ -323,7 +323,7 @@ impl Native {
         }
         let form = plan(ty, m, k, k * rows.iter().sum::<usize>())?;
         if m > FEWER && tiled(ty) {
-            return self.in_tiles(a, ws, ty, [m, k], rows);
+            return self.in_tiles(a, ws, ty, [m, k], rows, false);
         }
         let index = self.streamer(form, ty)?;
         let from = a
@@ -384,6 +384,22 @@ impl Native {
         Some(done)
     }
 
+    /// `silu(A G^T) * (A U^T)` for two matrices of `n` rows, in the launch that multiplies them. `None` unless all the rows
+    /// of `a` go in [`TILES`]: the kernels for what is left do not know how.
+    pub(super) fn streamed_swiglu(
+        &self,
+        a: &Buf,
+        ws: [&Buf; 2],
+        ty: DType,
+        [m, k, n]: [usize; 3],
+    ) -> Option<Buf> {
+        let whole = m > FEWER && !(1..=FEWER).contains(&(m % TILES.rows));
+        if !whole || !tiled(ty) || n == 0 || !self.streams(ty, m, k, 2 * n * k) {
+            return None;
+        }
+        self.in_tiles(a, &ws, ty, [m, k], &[n], true)?.pop()
+    }
+
     fn streamer(&self, form: Form, ty: DType) -> Option<usize> {
         let id = type_name(ty)?;
         self.kernel_named(&form.name(id), |name| Kernel {
@@ -395,7 +411,8 @@ impl Native {
     }
 
     /// [`Native::streamed`] with many rows: whole tiles of 128, and the rows that are left with the kernel for 32 if they are
-    /// few. Nobody reads such results on the host while they are made, so each is a single launch.
+    /// few. Nobody reads such results on the host while they are made, so each is a single launch. `gated`: one result of two
+    /// matrices, as [`Native::streamed_swiglu`] says.
     fn in_tiles(
         &self,
         a: &Buf,
@@ -403,6 +420,7 @@ impl Native {
         ty: DType,
         [m, k]: [usize; 2],
         rows: &[usize],
+        gated: bool,
     ) -> Option<Vec<Buf>> {
         let few = forms(ty)?[3]?;
         let (many, rest) = (self.streamer(TILES, ty)?, self.streamer(few, ty)?);
@@ -412,8 +430,8 @@ impl Native {
             .mem;
         let digits = self.digits("digit_tiles", from, [m, k])?;
         let outs: Vec<NativeBuf> = rows.iter().map(|n| self.alloc(m * n)).collect();
-        let last = |i: usize| i.min(rows.len() - 1);
-        let (out, weight) = (|i: usize| outs[last(i)].mem, |i: usize| raw(ws[last(i)]));
+        let out = |i: usize| outs[i.min(rows.len() - 1)].mem;
+        let weight = |i: usize| raw(ws[i.min(ws.len() - 1)]);
         let mut mems = vec![
             out(0),
             out(1),
@@ -425,7 +443,8 @@ impl Native {
         ];
         // The parameters of `PICK` for tiles of rows of `form` from row `first` on, and how many tiles there are.
         let tiles = |form: Form, first: usize, along: usize| {
-            let each = |i: usize| rows.get(i).map_or(0, |n| along * n.div_ceil(form.across()));
+            let across = form.across() / if gated { 2 } else { 1 };
+            let each = |i: usize| rows.get(i).map_or(0, |n| along * n.div_ceil(across));
             let starts = [each(0), each(0) + each(1)];
             let start = |i: usize| {
                 if i < rows.len() {
@@ -467,7 +486,7 @@ impl Native {
             TILES.group,
             many,
             &mems,
-            params(p.into_iter().chain([alone, parts])),
+            params(p.into_iter().chain([alone, parts, gated as usize])),
             groups,
         );
         if (1..=FEWER).contains(&left) {

@@ -143,6 +143,29 @@ impl Tensor {
 
     /// Rows `idx` of a matrix.
     pub(super) fn pick(&self, idx: &Index) -> Tensor {
+        let y = self.pick_stored(idx);
+        if self.dtype().is_quantized() {
+            y.to_dtype(DType::F32)
+        } else {
+            y
+        }
+    }
+
+    /// [`Tensor::select`] in the type of the table, also if it is quantized: rows on their way to another device take
+    /// less memory as they are stored.
+    pub fn select_stored(&self, idx: &[u32]) -> Tensor {
+        assert_eq!(
+            self.rank(),
+            2,
+            "select_stored needs a matrix, got {:?}",
+            self.shape()
+        );
+        let index = Index::from(idx);
+        index.check(self.shape()[0], self);
+        self.pick_stored(&index)
+    }
+
+    fn pick_stored(&self, idx: &Index) -> Tensor {
         // Rows made of whole words are copied as they are stored, so that looking up a few does not
         // widen the whole table.
         let (rows, width) = (self.shape()[0], self.shape()[1]);
@@ -161,18 +184,13 @@ impl Tensor {
         };
         let buf = on_device.unwrap_or_else(|| backend.select(&self.0.buf, &idx.read(), words));
         let from = idx.clone();
-        let y = Tensor::typed_op(
+        Tensor::typed_op(
             buf,
             vec![idx.len(), width],
             dtype,
             &[self],
             move |_, _, g| vec![Some(g.sum_rows(&from, rows))],
-        );
-        if dtype.is_quantized() {
-            y.to_dtype(DType::F32)
-        } else {
-            y
-        }
+        )
     }
 
     /// Row `i` of `src` combined with row `idx[i]` of a matrix: written over it if `op` is `None`.

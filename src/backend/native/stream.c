@@ -599,15 +599,35 @@ FN constexpr int less_bits(double most) { return most < 2147483648.0 ? 0 : 1 + l
 // [half][run][which][sixteen of rows][lane / 4][row of the two of the lane]. So a warp gets what it multiplies with few loads, which counts
 // more than stores that share banks: that took 5 % off the time.
 #define BESIDE(r) ((r) / 16 * 16 + (r) % 8 * 2 + (r) / 8 % 2)
+// Row r of a tile that begins at row w0. With `gated` a warp has the same rows of two matrices, sixteen of each.
+template <int J> DO GLOBAL const ushort* row_of(GLOBAL const ushort* w, GLOBAL const ushort* up, bool gated, idx r, idx w0, idx n, idx step) {
+    if (gated) {
+        w = r / 16 % J ? up : w;
+        r = r / (16 * J) * 16 + r % 16;
+    }
+    r += w0;
+    return w + (r < n ? r : n - 1) * step;
+}
+// What an item reads of two runs of a row: words c and c + 4 of the 8 of each, and with Q4_K 2 c and 2 c + 1, which come in one load, since each
+// load of 8 rows costs the L1 cache 8 lines. Holding the header of its blocks for the other runs was slower: there are
+// no registers left. For the same reason any change here moves the other types by 2 % up or down: time them all.
+template <int T> struct Piece : Raw<T, 2> {};
+template <> struct Piece<T_Q4_K> {
+    uint4 h;
+    uint2 c;
+    DO void load(GLOBAL const ushort* b, idx s, idx at) {
+        h = *(GLOBAL const uint4*)b;
+        c = *(GLOBAL const uint2*)((GLOBAL const idx*)b + 4 + s / 2 * 8 + 2 * at);
+    }
+    DO void scales(idx s, float (&to)[2][2], float (&min)[2][2]) const { scales_k(h, s, to, min); }
+    DO idx open(idx s, int u, int e) const { return ((e ? c.y : c.x) >> (4 * u)) & 0x0F0F0F0Fu; }
+};
 template <int T, int TM, int TN, int J> struct Taken {
     static const int G = 32 * TM * TN, ROWS = TN * J * 16, MORE = (2 * J + TM - 1) / TM, D = SIXTEEN(T) ? 2 : 1, DS = D * (SHIFTS(T) ? 2 : 1);
     GLOBAL const ushort* w[MORE];
-    Raw<T, 2> raw[MORE];
-    DO void open(GLOBAL const ushort* w_, idx w0, idx n, idx step, idx t) {
-        UNROLL for (int z = 0; z < MORE; z++) {
-            idx r = ((t + z * G) / 4) % ROWS + w0;
-            w[z] = w_ + (r < n ? r : n - 1) * step;
-        }
+    Piece<T> raw[MORE];
+    DO void open(GLOBAL const ushort* w_, GLOBAL const ushort* up, bool gated, idx w0, idx n, idx step, idx t) {
+        UNROLL for (int z = 0; z < MORE; z++) w[z] = row_of<J>(w_, up, gated, ((t + z * G) / 4) % ROWS, w0, n, step);
     }
     DO void read(idx unit, idx t) {
         const int R = RUNS(T);
@@ -622,9 +642,13 @@ template <int T, int TM, int TN, int J> struct Taken {
             raw[z].scales(s0, d, l);
             UNROLL for (int u = 0; u < 2; u++) {
                 idx* to = sw + (u * (TN * J) + r / 16) * 128 + r / 8 % 2;
-                idx at = r % 8 * 4 + c;
-                to[at * 4] = SIGNED(T, raw[z].open(s0, u, 0));
-                to[at * 4 + 2] = SIGNED(T, raw[z].open(s0, u, 1));
+                if constexpr (T == T_Q4_K) {
+                    UNROLL for (int e = 0; e < 2; e++) to[r % 8 * 16 + (c % 2 * 2 + e) * 4 + c / 2 * 2] = SIGNED(T, raw[z].open(s0, u, e));
+                } else {
+                    idx at = r % 8 * 4 + c;
+                    to[at * 4] = SIGNED(T, raw[z].open(s0, u, 0));
+                    to[at * 4 + 2] = SIGNED(T, raw[z].open(s0, u, 1));
+                }
                 if (c == 0) UNROLL for (int q = 0; q < D; q++) {
                     sd[(u * DS + q) * ROWS + BESIDE(r)] = d[u][q];
                     if (SHIFTS(T)) sd[(u * DS + D + q) * ROWS + BESIDE(r)] = l[u][q];
@@ -637,12 +661,10 @@ template <int T, int TM, int TN, int J> struct Taken {
 template <int TM, int TN, int J> struct Taken<T_Q8_0, TM, TN, J> {
     static const int G = 32 * TM * TN, ROWS = TN * J * 16, MORE = (4 * J + TM - 1) / TM, D = 1, DS = 1;
     GLOBAL const idx* w[MORE];
-    idx a[MORE][3], d[MORE];
-    DO void open(GLOBAL const ushort* w_, idx w0, idx n, idx step, idx t) {
-        UNROLL for (int z = 0; z < MORE; z++) {
-            idx r = ((t + z * G) / 8) % ROWS + w0;
-            w[z] = (GLOBAL const idx*)(w_ + (r < n ? r : n - 1) * step) + t % 8;
-        }
+    idx a[MORE][3];
+    DO void open(GLOBAL const ushort* w_, GLOBAL const ushort* up, bool gated, idx w0, idx n, idx step, idx t) {
+        UNROLL for (int z = 0; z < MORE; z++)
+            w[z] = (GLOBAL const idx*)row_of<J>(w_, up, gated, ((t + z * G) / 8) % ROWS, w0, n, step) + t % 8;
     }
     DO void read(idx unit, idx t) {
         UNROLL for (int z = 0; z < MORE; z++) {
@@ -650,7 +672,6 @@ template <int TM, int TN, int J> struct Taken<T_Q8_0, TM, TN, J> {
             a[z][0] = q[0];
             a[z][1] = q[1];
             a[z][2] = q[9];
-            if (t % 8 == 0) d[z] = q[8];
         }
     }
     DO void keep(idx unit, idx t, idx* sw, float* sd) {
@@ -660,10 +681,9 @@ template <int TM, int TN, int J> struct Taken<T_Q8_0, TM, TN, J> {
             idx* to = sw + r / 16 * 128 + (r % 8 * 4 + i % 4) * 4 + (r / 8 % 2 + i / 4 * 2);
             to[0] = __funnelshift_rc(a[z][0], a[z][1], 16);
             to[TN * J * 128] = a[z][2];
-            if (i == 0) {
-                sd[BESIDE(r)] = wide((ushort)a[z][0]);
-                sd[ROWS + BESIDE(r)] = wide((ushort)(d[z] >> 16));
-            }
+            // The scales are at both ends of the first 9 words.
+            if (i == 0) sd[BESIDE(r)] = wide((ushort)a[z][0]);
+            if (i == 7) sd[ROWS + BESIDE(r)] = wide((ushort)(a[z][1] >> 16));
         }
     }
 };
@@ -680,15 +700,17 @@ template <int WARPS> DO void wait(volatile idx* counts, idx lane, idx value) {
 }
 
 template <int T, int J, int TM, int TN>
-INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, Params p, idx n, idx g, idx part, idx parts, GLOBAL float* rest, GLOBAL idx* arrived, idx* sw, float* sd, uint4* sx, uint2* sy, float* ss, volatile idx* counts) {
+INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, GLOBAL const ushort* up, Params p, idx n, idx g, idx part, idx parts, GLOBAL float* rest, GLOBAL idx* arrived, idx* sw, float* sd, uint4* sx, uint2* sy, float* ss, volatile idx* counts) {
     typedef Taken<T, TM, TN, J> Weights;
     const int E = 4, D = Weights::D, DS = Weights::DS, ROWS = Weights::ROWS, WARPS = TM * TN, TAKE = (E * TM + WARPS - 1) / WARPS, SUMS = SHIFTS(T) ? (TM * D + WARPS - 1) / WARPS : 0;
     idx m = p.v[0], k = p.v[1], t = LOCAL_ID;
     idx lane = t % 32, c = lane % 4, at = lane / 4, tm = t / 32 % TM, tn = t / 32 / TM, runs = k / 32, m32 = (m + 31) / 32;
     // Two tiles of rows of A at a time, so that the L2 cache holds their digits, and then all those of W.
-    idx down = (n + ROWS - 1) / ROWS, chunk = g / (2 * down), inner = g - chunk * (2 * down), wide_ = p.v[3] - chunk * 2 < 2 ? 1 : 2;
-    idx first = p.v[8] / 32 + (chunk * 2 + inner % wide_) * TM, w0 = inner / wide_ * ROWS;
-    idx i0 = (first + tm) * 32, j0 = w0 + tn * (J * 16);
+    bool gated = J == 2 && p.v[11];
+    idx across = gated ? ROWS / J : ROWS, down = (n + across - 1) / across, chunk = g / (2 * down);
+    idx inner = g - chunk * (2 * down), wide_ = p.v[3] - chunk * 2 < 2 ? 1 : 2;
+    idx first = p.v[8] / 32 + (chunk * 2 + inner % wide_) * TM, w0 = inner / wide_ * across;
+    idx i0 = (first + tm) * 32, j0 = w0 + tn * (across / TN);
     GLOBAL const float* scales = (GLOBAL const float*)h + m32 * runs * TILE;
     float acc[J][E][4];
     UNROLL for (int j = 0; j < J; j++) UNROLL for (int e = 0; e < E; e++) UNROLL for (int f = 0; f < 4; f++) acc[j][e][f] = 0.0f;
@@ -728,7 +750,7 @@ INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
         } \
     }
     Weights take;
-    take.open(w, w0, n, runs / RUNS(T) * WORDS(T), t);
+    take.open(w, up, gated, w0, n, runs / RUNS(T) * WORDS(T), t);
     const int HALF_W = 2 * TN * J * 128, HALF_D = 2 * DS * ROWS;
     // Pairs of runs, all of them or those of a part.
     idx begin = runs / 2 * part / parts, end = runs / 2 * (part + 1) / parts;
@@ -836,13 +858,24 @@ INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
         }
     }
     if (i0 >= m) return;
+    if (gated) {
+        // The products with the other matrix are in the second half. The formula of `swiglu` in kernels.c.
+        UNROLL for (int v = 0; v < E * 4; v++) {
+            idx i = i0 + v / 4 * 8 + c * 2 + v % 2, j = j0 + at + v % 4 / 2 * 8;
+            if (i >= m || j >= n) continue;
+            float s = scales[i] * (1 << LESS), a = acc[0][v / 4][v % 4] * s;
+            o[i * n + j] = a / (1.0f + F(exp)(-a)) * (acc[J - 1][v / 4][v % 4] * s);
+        }
+        return;
+    }
     UNROLL for (int v = 0; v < J * E * 4; v++) {
         idx i = i0 + v / 4 % E * 8 + c * 2 + v % 2, j = j0 + at + 8 * (v / 4 / E * 2 + v % 4 / 2);
         if (i < m && j < n) o[i * n + j] = acc[v / 4 / E][v / 4 % E][v % 4] * (scales[i] * (1 << LESS));
     }
 }
 // v: as in PICK, but by tiles, and m to the end of A; then the first row, how many tiles go whole to a group, the first ones, and the parts of
-// the others, each of a group. `rest` has room for the sums of those parts and `arrived` a counter for each tile, all 0.
+// the others, each of a group; and whether this is silu(A W^T) * (A W1^T), whose tiles have
+// 64 rows of each matrix. `rest` has room for the sums of those parts and `arrived` a counter for each tile, all 0.
 #define TILES(name, T, X, J, U, S, G, BY) \
 KERNEL __launch_bounds__(G, BY) name(GLOBAL float* o, GLOBAL float* o1, GLOBAL float* o2, GLOBAL const idx* a, WEIGHTS, GLOBAL float* rest, \
                                      GLOBAL idx* arrived, Params p) { \
@@ -855,6 +888,6 @@ KERNEL __launch_bounds__(G, BY) name(GLOBAL float* o, GLOBAL float* o1, GLOBAL f
     SHARED volatile idx counts[2 * TM * TN]; \
     idx whole = p.v[9], parts = GROUP_ID < whole ? 1 : p.v[10], later = GROUP_ID < whole ? 0 : GROUP_ID - whole; \
     PICK_OF(parts == 1 ? GROUP_ID : whole + later / parts) \
-    tiles<T, J, TM, TN>(o, a, w, p, n, g, later % parts, parts, rest + later / parts * parts * (J * 16 * G), arrived + later / parts, \
+    tiles<T, J, TM, TN>(o, a, w, w1, p, n, g, later % parts, parts, rest + later / parts * parts * (J * 16 * G), arrived + later / parts, \
                         sw, sd, sx, sy, ss, counts); \
 }

@@ -1068,6 +1068,11 @@ pub trait Backend: Send + Sync {
     fn matmul_packed_each(&self, _a: &Buf, _ws: &[&Buf], _ty: DType, _mk: [usize; 2], _rows: &[usize]) -> Option<Vec<Buf>> {
         None
     }
+    /// [`Backend::swiglu`] of the products of `a` `[m, k]` with two matrices `[n, k]` of one type, `gate` and `up`, without
+    /// writing them. `None` where it is no better than one by one.
+    fn matmul_packed_swiglu(&self, _a: &Buf, _gate: &Buf, _up: &Buf, _ty: DType, _mkn: [usize; 3]) -> Option<Buf> {
+        None
+    }
     /// Rounds the operands of large `F32` products and convolutions to TF32 from now on, where that
     /// is faster: see [`Device::set_tf32`](crate::Device::set_tf32). False if this backend never
     /// does.

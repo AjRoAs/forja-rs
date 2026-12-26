@@ -1499,10 +1499,11 @@ mod tests {
     #[test]
     fn every_method_reaches_the_members() {
         // What is of a single device, and half precision, which a sharded one computes in `F32`.
-        const OWN: [&str; 35] = [
+        const OWN: [&str; 36] = [
             // Its kernels one by one are forwarded.
             "max_positions",
             "matmul_packed_each",
+            "matmul_packed_swiglu",
             "halves_turned",
             // Their operations one by one are forwarded.
             "attention_step",

@@ -1151,6 +1151,10 @@ impl Backend for Native {
         self.joined_products(a, ws, ty, mk, rows)
     }
 
+    fn matmul_packed_swiglu(&self, a: &Buf, gate: &Buf, up: &Buf, ty: DType, mkn: [usize; 3]) -> Option<Buf> {
+        self.streamed_swiglu(a, [gate, up], ty, mkn)
+    }
+
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {
         let len = idx.len() * width;
         let table = self.host(idx);

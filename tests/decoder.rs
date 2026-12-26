@@ -833,6 +833,55 @@ fn products_together_keep_their_bits() {
     }
 }
 
+/// Rows of a quantized table taken as they are stored and opened on another device are those that `select` gives.
+#[test]
+fn stored_rows_open_to_the_same_values() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(24);
+    let ids = [3, 0, 39, 3, 17];
+    for dev in devices() {
+        for ty in [DType::Q8_0, DType::Q4K, DType::Q6K, DType::F16, DType::F32] {
+            let table = Tensor::randn(&[40, 512], &mut rng, &cpu).to_dtype(ty);
+            let rows = table.select_stored(&ids);
+            assert_eq!((rows.dtype(), rows.shape()), (ty, &[5, 512][..]));
+            let got = rows.to_device(&dev).to_dtype(DType::F32).to_vec();
+            assert!(got == table.select(&ids).to_dtype(DType::F32).to_vec(), "{ty:?} on {}", dev.name());
+        }
+    }
+}
+
+/// The gated half of a feed-forward layer in one call, against `F64`. With 65 rows or more GPUs with tensor cores do it in the
+/// kernel of the products, unless some rows are left for another one; neither the rows of the weights nor the tiles are whole.
+#[test]
+fn a_gated_product_keeps_its_digits() {
+    let cpu = Device::cpu();
+    for dev in devices() {
+        let mut rng = Rng::new(23);
+        for (ty, k) in [(DType::Q8_0, 448), (DType::Q4K, 768), (DType::Q6K, 512), (DType::Q5_0, 384), (DType::F16, 256)] {
+            for (m, n) in [(1, 90), (30, 700), (128, 1500), (200, 1), (230, 777), (300, 640)] {
+                let mut weight = || Tensor::randn(&[n, k], &mut rng, &cpu).to_dtype(ty);
+                let (gate, up) = (weight(), weight());
+                // Values of the gate on both sides of 0, where it is neither 0 nor 1.
+                let x = &Tensor::randn(&[m, k], &mut rng, &cpu) * 0.1;
+                no_grad(|| {
+                    let wide = |t: &Tensor| t.to_dtype(DType::F32).to_dtype(DType::F64);
+                    let want = wide(&x).matmul_t(&wide(&gate)).swiglu(&wide(&x).matmul_t(&wide(&up)));
+                    let [x, gate, up] = [&x, &gate, &up].map(|t| t.to_device(&dev));
+                    let got = x.matmul_t_swiglu(&gate, &up);
+                    assert_eq!(got.shape(), [m, n]);
+                    if dev.name().starts_with("CPU") {
+                        // Also behind a server. Its products round the activations to 8 bits with some types.
+                        let apart = x.matmul_t(&gate).swiglu(&x.matmul_t(&up));
+                        return assert!(got.to_vec() == apart.to_vec(), "{ty:?} {m} x {k} x {n}");
+                    }
+                    let e = error(&got.to_vec(), &want.to_dtype(DType::F32).to_vec());
+                    assert!(e < 3e-6, "{ty:?} {m} x {k} x {n} on {}: {e}", dev.name());
+                });
+            }
+        }
+    }
+}
+
 /// The host gets the first columns of a large product while the last ones are computed: all of them
 /// have to be those of this product, also when the buffer is used again and changes in between.
 #[test]

@@ -325,6 +325,14 @@ impl Weight {
         }
     }
 
+    /// [`Tensor::swiglu`] of the products of `x` with `gate` and `up`: see [`Tensor::matmul_t_swiglu`].
+    pub fn swiglu(gate: &Weight, up: &Weight, x: &Tensor) -> Tensor {
+        match (gate, up) {
+            (Weight::Tensor(gate), Weight::Tensor(up)) => x.matmul_t_swiglu(gate, up),
+            _ => gate.product(x).swiglu(&up.product(x)),
+        }
+    }
+
     /// The weight as a tensor: itself, or its values in `F32` when it is in blocks.
     pub fn tensor(&self) -> Tensor {
         match self {

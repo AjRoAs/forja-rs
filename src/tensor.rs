@@ -1637,7 +1637,25 @@ impl Tensor {
         self.joined(weights).unwrap_or_else(|| weights.iter().map(|w| self.matmul_t(w)).collect())
     }
 
-    fn joined(&self, weights: &[&Tensor]) -> Option<Vec<Tensor>> {
+    /// [`Tensor::swiglu`] of the products with `gate` and `up`, both `[n, k]`: the first half of a gated feed-forward
+    /// layer. GPUs with tensor cores do it for many rows without writing the products.
+    pub fn matmul_t_swiglu(&self, gate: &Tensor, up: &Tensor) -> Tensor {
+        assert_eq!(gate.shape(), up.shape(), "matmul_t_swiglu needs equal shapes");
+        if let Some((ty, [m, k])) = self.joins(&[gate, up]) {
+            let n = gate.shape()[0];
+            if let Some(buf) = self.device().0.matmul_packed_swiglu(&self.0.buf, &gate.0.buf, &up.0.buf, ty, [m, k, n]) {
+                profile::work(4 * m * k * n, 4 * (m * k + m * n) + 2 * ty.bytes(k * n));
+                let mut shape = self.0.shape.clone();
+                shape[self.rank() - 1] = n;
+                return Tensor::leaf(self.device(), buf, shape, false);
+            }
+        }
+        let both = self.matmul_t_each(&[gate, up]);
+        both[0].swiglu(&both[1])
+    }
+
+    /// The type of these packed weights, and the rows and columns of `self`, if one launch may multiply them all.
+    fn joins(&self, weights: &[&Tensor]) -> Option<(DType, [usize; 2])> {
         let ty = weights.first()?.dtype();
         let k = *self.shape().last()?;
         let fits = |w: &&Tensor| w.dtype() == ty && w.rank() == 2 && w.shape()[1] == k && w.device() == self.device() && !w.is_empty();
@@ -1646,7 +1664,11 @@ impl Tensor {
         if weights.len() < 2 || tracked || !packed || self.is_empty() || !weights.iter().all(fits) {
             return None;
         }
-        let m = self.len() / k;
+        Some((ty, [self.len() / k, k]))
+    }
+
+    fn joined(&self, weights: &[&Tensor]) -> Option<Vec<Tensor>> {
+        let (ty, [m, k]) = self.joins(weights)?;
         let rows: Vec<usize> = weights.iter().map(|w| w.shape()[0]).collect();
         let bufs: Vec<_> = weights.iter().map(|w| &w.0.buf).collect();
         let done = self.device().0.matmul_packed_each(&self.0.buf, &bufs, ty, [m, k], &rows)?;
