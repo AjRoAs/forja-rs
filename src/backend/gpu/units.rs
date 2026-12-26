@@ -257,8 +257,38 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         Some(self.run(key, source, &buffers, params, words, size))
     }
 
+    /// Four complete tiles per group, eight consecutive halves per lane. Read a strip
+    /// of 64 values across before advancing to the next row, even for a transpose.
+    fn vector_tiles(&self, a: &Buf, s: Stored) -> Option<Tiled> {
+        let [rows, cols] = if s.along_k { [s.outer, s.k] } else { [s.k, s.outer] };
+        let size = [cols.div_ceil(64), rows / T, s.batch];
+        if size.iter().any(|&v| v > MAX_GROUPS) { return None; }
+        let source = || {
+            let head = header("vec4<u32>", &[("a", "vec4<u32>")]);
+            let index = if s.along_k { "id.y * p[0] + col" } else { "col * p[1] + id.y" };
+            format!("{head}
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let col = id.x * 4u + t % 8u / 2u;
+    if (col >= p[0]) {{ return; }}
+    let start = id.z * p[0] * p[1] * 32u;
+    let tile = {index};
+    let row = t / 8u;
+    o[start + tile * 32u + row * 2u + t % 2u] = a[start + (id.y * 16u + row) * p[0] * 2u + col * 2u + t % 2u];
+}}")
+        };
+        let key = format!("units_vectors_{}", s.along_k);
+        let params = vec![(cols / T) as u32, (rows / T) as u32];
+        let buf = self.run(&key, source, &[raw(a)], params, s.batch * rows * cols / 2, size.map(|v| v as u32));
+        Some(Tiled {buf,scale:None,along_k:s.along_k})
+    }
+
     /// Copies an operand to tiles.
     pub(super) fn tiled(&self, a: &Buf, s: Stored) -> Option<Tiled> {
+        if s.ty == DType::F16 && s.outer.is_multiple_of(T) && s.k.is_multiple_of(T)
+            && let Some(tiles) = self.vector_tiles(a, s) {
+            return Some(tiles);
+        }
         let scale = if s.ty == DType::F16 { None } else { Some(self.scales(a, &s)?) };
         let (binding, read) = reader(s.ty);
         let body = || {
@@ -316,6 +346,10 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         sizes: Option<&Buf>,
     ) -> Option<Tiled> {
         let volume: usize = c.size.iter().product();
+        if ty == DType::F16 && c.kernel == [1;3] && c.stride == [1;3] && c.padding == [(0,0);3]
+            && first == 0 && count == volume {
+            return self.tiled(x, Stored {ty, batch:c.n, outer:volume, k:c.c, along_k:false});
+        }
         let axes = c.axes()?;
         let scale = match sizes {
             None => None,

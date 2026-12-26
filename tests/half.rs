@@ -487,6 +487,13 @@ fn the_fast_way_is_taken_without_asking() {
             let slow: Vec<&str> = report.lines().filter(|l| own.iter().any(|o| l.contains(o))).collect();
             assert!(slow.is_empty(), "{ty:?} on {}: {slow:?} in\n{report}", dev.name());
         }
+        if dev.id().starts_with("gpu:") {
+            let a = Tensor::randn(&[2, 128, 208], &mut rng, &dev).to_dtype(DType::F16);
+            let b = Tensor::randn(&[2, 208, 144], &mut rng, &dev).to_dtype(DType::F16);
+            let (_, report) = Profile::new(&dev).run(|| a.matmul(&b)).unwrap();
+            let copies = report.kernels.iter().filter(|k| k.kernel.starts_with("units_vectors")).count();
+            assert_eq!(copies, 2, "{report}");
+        }
         // Large enough for TF32 to be the fastest everywhere.
         let a = Tensor::randn(&[1100, 400], &mut rng, &dev);
         let wide = a.matmul_t(&a).to_vec();
@@ -506,7 +513,7 @@ fn products_of_whole_numbers_are_exact() {
     let mut rng = Rng::new(77);
     let cpu = Device::cpu();
     let mut whole = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu).round().clamp(-1.0, 1.0);
-    let sizes = [[1, 1500, 130, 1411], [1, 37, 3001, 50], [3, 129, 70, 257], [1, 512, 256, 512], [2, 133, 1040, 257], [2, 16, 1024, 8], [1, 1, 40, 900]];
+    let sizes = [[1, 1500, 130, 1411], [1, 37, 3001, 50], [3, 129, 70, 257], [1, 512, 256, 512], [2, 133, 1040, 257], [2, 128, 208, 144], [2, 16, 1024, 8], [1, 1, 40, 900]];
     for [batch, m, k, n] in sizes {
         for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
             let side = |rows: usize, cols: usize, t: bool| if t { [batch, cols, rows] } else { [batch, rows, cols] };
