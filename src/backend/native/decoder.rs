@@ -27,7 +27,7 @@ const ROPE_FIRST: usize = 16;
 const ONE_PLACE: usize = 32;
 
 impl Native {
-    fn decoder_kernel(&self, name: &str) -> Option<usize> {
+    pub(super) fn decoder_kernel(&self, name: &str) -> Option<usize> {
         self.kernel_named(name, |name| Kernel {
             name: name.into(),
             c: Some(source()),
@@ -55,7 +55,14 @@ impl Native {
         if !free || !d.is_multiple_of(4) || d > self.0.driver.group() {
             return None;
         }
-        let kernel = self.decoder_kernel(if dtype == DType::F16 {
+        let before = match s.at {
+            Places::After(before) if self.attends(n, d, dtype) => Some(before),
+            Places::After(_) => return None,
+            _ => None,
+        };
+        let kernel = self.decoder_kernel(if before.is_some() {
+            "prompt_rows"
+        } else if dtype == DType::F16 {
             "attend_step_f16"
         } else {
             "attend_step_f32"
@@ -71,6 +78,7 @@ impl Native {
                 flags |= ONE_PLACE;
                 (p[9], p[10]) = (first as u32, seen as u32);
             }
+            Places::After(before) => p[9] = before as u32,
             Places::Each(places) => at = raw(places),
         }
         if let Some(b) = s.biases {
@@ -91,9 +99,13 @@ impl Native {
         }
         p[6] = flags as u32;
         let out = self.alloc(n * heads * d);
-        let mut mems = vec![out.mem, q, k, v, raw(keys), raw(values), at];
+        let mut mems = vec![out.mem, q, k, v, raw(keys), raw(values)];
+        mems.extend(before.is_none().then_some(at));
         mems.extend(biases.into_iter().chain(norms).chain(tables));
         self.launch(kernel, &mems, p, heads * n);
+        if let Some(before) = before {
+            return self.prompt_attention(&out, [keys, values], &s.rows, before);
+        }
         Some(Arc::new(out))
     }
 

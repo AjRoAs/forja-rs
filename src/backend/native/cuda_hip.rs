@@ -19,6 +19,8 @@ const PTX: &str = include_str!("../../../assets/cuda/kernels.ptx");
 const GROUP: usize = 256;
 /// What both compilers get for every program.
 const OPTIONS: [&str; 2] = ["-DGROUP=256", "-DSIDE=16"];
+/// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
+const CORES: c_int = 16;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`; the next one is `_MINOR`.
 const CAPABILITY_MAJOR: c_int = 75;
 
@@ -154,6 +156,8 @@ struct Gpu {
     api: &'static str,
     name: String,
     integrated: bool,
+    /// SMs of a card of NVIDIA, or 1.
+    cores: usize,
     current: Current,
     kernels: Vec<*mut c_void>,
     /// Kernels from outside forja, numbered after [`KERNELS`].
@@ -489,12 +493,13 @@ impl Gpu {
         let attribute = if api == "CUDA" { 18 } else { 16 };
         // SAFETY: a valid out pointer.
         unsafe { (f.attribute)(&mut integrated, attribute, index as c_int) };
-        let (mut major, mut minor) = (0, 0);
+        let (mut major, mut minor, mut cores) = (0, 0, 0);
         if api == "CUDA" {
             // SAFETY: valid out pointers.
             unsafe {
                 (f.attribute)(&mut major, CAPABILITY_MAJOR, index as c_int);
                 (f.attribute)(&mut minor, CAPABILITY_MAJOR + 1, index as c_int);
+                (f.attribute)(&mut cores, CORES, index as c_int);
             }
         }
         if api == "HIP" {
@@ -518,6 +523,7 @@ impl Gpu {
             api,
             name,
             integrated: integrated != 0,
+            cores: cores.max(1) as usize,
             current,
             kernels,
             custom: Mutex::new(Vec::new()),
@@ -627,6 +633,9 @@ impl Driver for Gpu {
             "HIP" => Some(Instruction::Pairs),
             _ => (self.capability >= 80).then_some(Instruction::Tensor),
         }
+    }
+    fn cores(&self) -> usize {
+        self.cores
     }
     fn streams(&self) -> bool {
         self.api == "CUDA" && self.capability >= 80

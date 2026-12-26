@@ -19,6 +19,7 @@ enum Kind {
     Lines,
     Split,
     Bytes,
+    Tiles,
 }
 
 /// The parameters of a kernel of `stream.c`.
@@ -27,11 +28,11 @@ struct Form {
     kind: Kind,
     /// Rows of activations of a tile.
     rows: usize,
-    /// Tiles of rows of weights of 32 items: of 8 in `Few`, 16 in `Split` and one in the others.
+    /// Tiles of rows of weights of 32 items: of 8 in `Few`, 16 in `Split` and `Tiles`, and one in the others.
     tall: usize,
     /// Runs of 32 weights that are read together.
     runs: usize,
-    /// Warps that share the runs of the same rows.
+    /// Warps that share the runs of the same rows. In `Tiles`, those along the weights.
     shares: usize,
     /// Items of a group, and groups that a core of the GPU holds.
     group: usize,
@@ -90,7 +91,8 @@ impl Form {
     fn digits(&self) -> Option<&'static str> {
         match self.kind {
             Kind::Few | Kind::Lines => None,
-            Kind::Split => Some("digits"),
+            Kind::Split if self.rows < 32 => Some("digits"),
+            Kind::Split | Kind::Tiles => Some("digit_tiles"),
             Kind::Bytes => Some("digit_rows"),
         }
     }
@@ -101,6 +103,7 @@ impl Form {
             Kind::Lines => ("LINES", self.rows),
             Kind::Split => ("SPLIT", self.rows / 8),
             Kind::Bytes => ("BYTES", self.rows),
+            Kind::Tiles => ("TILES", self.rows),
         };
         let Form {
             tall,
@@ -122,12 +125,13 @@ impl Form {
             Kind::Few => 8,
             Kind::Split => 16,
             Kind::Lines | Kind::Bytes => 1,
+            Kind::Tiles => return self.shares * self.tall * 16,
         };
         self.group / 32 / self.shares * self.tall * tile
     }
 }
 
-/// The fastest kernels of a type for a row, up to 8, up to 32 and more, by what was measured on an RTX 5060 Ti
+/// The fastest kernels of a type for a row, up to 8, up to 32 and up to 64, by what was measured on an RTX 5060 Ti
 /// with matrices of 2560x9728, 9728x2560 and 4096x4096. What decides is how much the registers hold:
 /// short codes leave room for two tiles of weights. `Q8_0` with few rows is as fast as the memory in
 /// `packed.c`, which cuts nothing.
@@ -161,6 +165,50 @@ fn forms(ty: DType) -> Option<[Option<Form>; 4]> {
 /// With rows of 2560 a single one gains nothing.
 const LONG: usize = 4096;
 const LONG_ROWS: [Form; 2] = [lines(1, 2, 4, 128, 4), lines(4, 2, 2, 64, 5)];
+
+/// More than 64 rows, by 128 rows of weights.
+const TILES: Form = Form {
+    kind: Kind::Tiles,
+    rows: 128,
+    tall: 2,
+    runs: 2,
+    shares: 4,
+    group: 512,
+    fit: 1,
+};
+/// Rows of activations after the last whole tile up to which `forms` does them faster than another tile.
+const FEWER: usize = 64;
+
+/// Types that go in [`TILES`]. `Q2_K`, with two scales and two minima for each run, does not fit in the memory of a group.
+fn tiled(ty: DType) -> bool {
+    ty != DType::Q2K
+}
+
+/// Words of `Memory::arrived`: a counter for each tile whose sums several groups share, at most one per core.
+const ARRIVED: usize = 1024;
+
+/// How many of these tiles go to a group each, and in how many groups each of the others. With 80 tiles and 36 cores
+/// the last 8 would keep 28 cores idle for as long as a tile takes: in 4 parts each they fill them all.
+fn shared_out(tiles: usize, cores: usize, runs: usize) -> [usize; 2] {
+    let rest = tiles % cores;
+    if rest == 0 || rest > ARRIVED {
+        return [tiles, 1];
+    }
+    // What the rest takes, in tiles, counting that each turn begins by waiting for the memory.
+    let cost = |parts: usize| {
+        let turns = (rest * parts).div_ceil(cores) as f64;
+        turns / parts as f64 + 0.03 * turns
+    };
+    let most = (runs / 16).clamp(1, 8);
+    let parts = (1..=most)
+        .min_by(|a, b| cost(*a).total_cmp(&cost(*b)))
+        .unwrap();
+    if parts == 1 {
+        [tiles, 1]
+    } else {
+        [tiles - rest, parts]
+    }
+}
 
 fn plan(ty: DType, m: usize, k: usize, weights: usize) -> Option<Form> {
     if ty == DType::Q8_0
@@ -225,7 +273,8 @@ impl Native {
         })?;
         // `digits` fills whole tiles and adds up the runs.
         let (rows, sums) = match by {
-            "digits" => (m.next_multiple_of(if m > 32 { 32 } else { 16 }), k / 16),
+            "digits" => (m.next_multiple_of(16), k / 16),
+            "digit_tiles" => (m.next_multiple_of(32), k / 16),
             _ => (m, 0),
         };
         let out = self.alloc(rows * (k / 4 * 3 + sums + 1));
@@ -257,8 +306,7 @@ impl Native {
     /// Whether [`Native::streamed`] multiplies `m` rows by so many weights. Then nobody has to open them
     /// first: that is slower with any number of rows.
     pub(super) fn streams(&self, ty: DType, m: usize, k: usize, weights: usize) -> bool {
-        self.0.driver.streams()
-            && plan(ty, m, k, weights).is_some()
+        self.0.driver.streams() && plan(ty, m, k, weights).is_some()
     }
 
     /// The products of the same activations with up to [`MOST`] matrices, in one launch.
@@ -274,13 +322,10 @@ impl Native {
             return None;
         }
         let form = plan(ty, m, k, k * rows.iter().sum::<usize>())?;
-        let id = type_name(ty)?;
-        let index = self.kernel_named(&form.name(id), |name| Kernel {
-            name: name.into(),
-            c: Some(form.source(id)),
-            ptx: packed::embedded(PTX, name).map(String::from),
-            ..Default::default()
-        })?;
+        if m > FEWER && tiled(ty) {
+            return self.in_tiles(a, ws, ty, [m, k], rows);
+        }
+        let index = self.streamer(form, ty)?;
         let from = a
             .downcast_ref::<NativeBuf>()
             .expect("a buffer of this device")
@@ -337,6 +382,100 @@ impl Native {
             self.keep_digits(h);
         }
         Some(done)
+    }
+
+    fn streamer(&self, form: Form, ty: DType) -> Option<usize> {
+        let id = type_name(ty)?;
+        self.kernel_named(&form.name(id), |name| Kernel {
+            name: name.into(),
+            c: Some(form.source(id)),
+            ptx: packed::embedded(PTX, name).map(String::from),
+            ..Default::default()
+        })
+    }
+
+    /// [`Native::streamed`] with many rows: whole tiles of 128, and the rows that are left with the kernel for 32 if they are
+    /// few. Nobody reads such results on the host while they are made, so each is a single launch.
+    fn in_tiles(
+        &self,
+        a: &Buf,
+        ws: &[&Buf],
+        ty: DType,
+        [m, k]: [usize; 2],
+        rows: &[usize],
+    ) -> Option<Vec<Buf>> {
+        let few = forms(ty)?[3]?;
+        let (many, rest) = (self.streamer(TILES, ty)?, self.streamer(few, ty)?);
+        let from = a
+            .downcast_ref::<NativeBuf>()
+            .expect("a buffer of this device")
+            .mem;
+        let digits = self.digits("digit_tiles", from, [m, k])?;
+        let outs: Vec<NativeBuf> = rows.iter().map(|n| self.alloc(m * n)).collect();
+        let last = |i: usize| i.min(rows.len() - 1);
+        let (out, weight) = (|i: usize| outs[last(i)].mem, |i: usize| raw(ws[last(i)]));
+        let mut mems = vec![
+            out(0),
+            out(1),
+            out(2),
+            digits.mem,
+            weight(0),
+            weight(1),
+            weight(2),
+        ];
+        // The parameters of `PICK` for tiles of rows of `form` from row `first` on, and how many tiles there are.
+        let tiles = |form: Form, first: usize, along: usize| {
+            let each = |i: usize| rows.get(i).map_or(0, |n| along * n.div_ceil(form.across()));
+            let starts = [each(0), each(0) + each(1)];
+            let start = |i: usize| {
+                if i < rows.len() {
+                    starts[i - 1]
+                } else {
+                    u32::MAX as usize
+                }
+            };
+            let n = |i: usize| rows.get(i).copied().unwrap_or(0);
+            let p = [m, k, n(0), along, start(1), n(1), start(2), n(2), first];
+            (p, starts[1] + each(2))
+        };
+        let left = m % TILES.rows;
+        let whole = if left > FEWER {
+            m.div_ceil(TILES.rows)
+        } else {
+            m / TILES.rows
+        };
+        let (p, count) = tiles(TILES, 0, whole);
+        let [alone, parts] = shared_out(count, self.0.driver.cores(), k / 32);
+        let groups = alone + (count - alone) * parts;
+        // The sums of a part: those of a tile.
+        let sums = self.alloc(((groups - alone) * TILES.rows * TILES.across()).max(1));
+        let arrived = *self.0.arrived.get_or_init(|| {
+            let zeros = self.alloc(ARRIVED);
+            self.launch(
+                CLEAR,
+                &[zeros.mem],
+                params([ARRIVED]),
+                ARRIVED.div_ceil(self.0.driver.group()),
+            );
+            let zeros = std::mem::ManuallyDrop::new(zeros);
+            // SAFETY: the owner is not used again, and the memory stays taken for as long as the device is open.
+            drop(unsafe { std::ptr::read(&zeros.owner) });
+            zeros.mem
+        });
+        mems.extend([sums.mem, arrived]);
+        self.launch_of(
+            TILES.group,
+            many,
+            &mems,
+            params(p.into_iter().chain([alone, parts])),
+            groups,
+        );
+        if (1..=FEWER).contains(&left) {
+            let (p, count) = tiles(few, m - left, left.div_ceil(few.rows));
+            self.launch_of(few.group, rest, &mems[..7], params(p), count);
+        }
+        self.keep_digits(digits);
+        Some(outs.into_iter().map(|o| Arc::new(o) as Buf).collect())
     }
 
     /// A result of `m x n` that `launch` computes in tiles of `across` columns, given where to write, the
@@ -419,13 +558,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_last_tiles_fill_the_cores() {
+        assert_eq!(shared_out(72, 36, 128), [72, 1]);
+        assert_eq!(shared_out(80, 36, 128), [72, 4]);
+        assert_eq!(shared_out(32, 36, 128), [32, 1]);
+        for tiles in 1..400 {
+            for cores in [1, 10, 36, 192] {
+                let [alone, parts] = shared_out(tiles, cores, 80);
+                assert!(alone <= tiles && tiles - alone <= ARRIVED && (1..=5).contains(&parts));
+                assert!(alone == tiles || parts > 1);
+            }
+        }
+    }
+
     /// Every kernel there is: name and program.
     fn all() -> Vec<(String, String)> {
         let digits = |name: &str| (name.into(), custom_source(&digits_source()));
-        let mut all = vec![digits("digits"), digits("digit_rows")];
+        let mut all = ["digits", "digit_tiles", "digit_rows"].map(digits).to_vec();
         all.extend(LONG_ROWS.map(|form| (form.name("Q8_0"), custom_source(&form.source("Q8_0")))));
         for (ty, id) in packed::TYPES {
-            for form in forms(ty).into_iter().flatten().flatten() {
+            let forms = forms(ty).into_iter().flatten().flatten();
+            for form in
+                forms.chain((tiled(ty) && ty != DType::F16 && ty != DType::BF16).then_some(TILES))
+            {
                 all.push((form.name(id), custom_source(&form.source(id))));
             }
         }

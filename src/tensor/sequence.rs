@@ -304,7 +304,7 @@ impl Tensor {
     pub(crate) fn attend_step(
         p: &crate::nn::Projected,
         [k, v]: [&mut Tensor; 2],
-        at: std::result::Result<[usize; 2], &Tensor>,
+        at: Places,
         scale: f32,
     ) -> Option<Tensor> {
         let (&[n, width], &[1, kv_heads, room, d]) = (p.q.shape(), k.shape()) else {
@@ -336,10 +336,7 @@ impl Tensor {
         let step = AttentionStep {
             rows: RowAttention { heads: p.heads, kv_heads, n, room, d, scale, dtype },
             qkv: [p.q, p.k, p.v].map(|t| &t.0.buf),
-            at: match at {
-                Ok(one) => Places::One(one),
-                Err(each) => Places::Each(&each.0.buf),
-            },
+            at,
             biases: p.biases.map(|b| b.map(|t| &t.0.buf)),
             norms: p.norms.map(|(w, eps)| (w.map(|t| &t.0.buf), eps)),
             rope: p.rope.map(|(rope, cos, sin)| RowRope {

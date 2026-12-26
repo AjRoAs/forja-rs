@@ -807,6 +807,9 @@ pub struct RowAttention {
 pub enum Places<'a> {
     /// Of the only query of each head.
     One([usize; 2]),
+    /// The `n` rows are the next ones of a single sequence with so many before, from row 0 on: a prompt.
+    /// Only where [`Backend::attends_prompts`].
+    After(usize),
     /// `[n, 2]` integers, as for [`Backend::attention_rows`].
     Each(&'a Buf),
 }
@@ -1264,6 +1267,11 @@ pub trait Backend: Send + Sync {
     /// cache `[kv_heads, room, d]` as [`Backend::write_rows`] does, and the result is
     /// [`Backend::attention_rows`] as `[n, heads * d]`. The values are those of the operations one by
     /// one. `None`, with nothing written, when somebody else holds the cache or there is no kernel.
+    /// Whether [`Backend::attention_step`] takes [`Places::After`] with `n` rows, heads of `d` values and
+    /// a cache of that type.
+    fn attends_prompts(&self, _n: usize, _d: usize, _cache: DType) -> bool {
+        false
+    }
     fn attention_step(&self, _s: &AttentionStep, _cache: [&mut Buf; 2]) -> Option<Buf> {
         None
     }

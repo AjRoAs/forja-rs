@@ -62,20 +62,14 @@ INLINE float4 widened(uint2 h) {
     SYNC; \
 }
 
-// One query, a group for each. The new key and value go to the cache, and since other groups may
-// read it before they are there, each group uses its own copy.
+// The new query, key and value of head h of row i, one value of each per item: x, y and z.
 //
-// v: queries of a head, heads, key heads, room, d (a multiple of 4 up to GROUP), scale, what there is
-// (the bits above), pairs of the rotation, eps, and with ONE_PLACE what `at` would say.
-INLINE void attend_step(const int F16, GLOBAL float* o, GLOBAL const float* q, GLOBAL const float* k,
-                        GLOBAL const float* v, GLOBAL ushort* keys, GLOBAL ushort* values, GLOBAL const idx* at,
-                        GLOBAL const float* bq, GLOBAL const float* bk, GLOBAL const float* bv,
-                        GLOBAL const float* nq, GLOBAL const float* nk, GLOBAL const float* c, GLOBAL const float* s,
-                        Params p, LOCAL float* r, LOCAL float* w, LOCAL float* qs, LOCAL float* ks, LOCAL float* vs) {
-    idx g = GROUP_ID, t = LOCAL_ID, n = p.v[0], heads = p.v[1], kv = p.v[2], d = p.v[4], flags = p.v[6];
-    idx pairs = p.v[7], i = g % n, h = g / n, share = heads / kv, kh = h / share;
-    idx first = flags & ONE_PLACE ? p.v[9] : at[2 * i], seen = flags & ONE_PLACE ? p.v[10] : at[2 * i + 1];
-    first = (kh * p.v[3] + first) * d;
+// v: heads, key heads, d and what there is (the bits above), pairs of the rotation and eps, in the places of `attend_step`.
+INLINE void new_row(float* x_, float* y_, float* z_, idx i, idx h, idx kh, GLOBAL const float* q, GLOBAL const float* k, GLOBAL const float* v,
+                    GLOBAL const float* bq, GLOBAL const float* bk, GLOBAL const float* bv, GLOBAL const float* nq,
+                    GLOBAL const float* nk, GLOBAL const float* c, GLOBAL const float* s, Params p, LOCAL float* r,
+                    LOCAL float* qs, LOCAL float* ks) {
+    idx t = LOCAL_ID, heads = p.v[1], kv = p.v[2], d = p.v[4], flags = p.v[6], pairs = p.v[7];
     float x = 0.0f, y = 0.0f, z = 0.0f;
     if (t < d) {
         idx from = (i * kv + kh) * d + t;
@@ -94,6 +88,49 @@ INLINE void attend_step(const int F16, GLOBAL float* o, GLOBAL const float* q, G
         NORMALIZE(y, nk)
     }
     if ((flags & HAS_ROPE) && !(flags & ROPE_FIRST)) ROTATE
+    *x_ = x;
+    *y_ = y;
+    *z_ = z;
+}
+
+// The rows of a prompt before `attend_prompt` (prompt.c): the queries as [heads, n, d], and the keys and values in a cache in f16, a group
+// for each row of each head.
+//
+// v: as in `attend_step`, with the first row to write in 9.
+KERNEL BOUNDS prompt_rows(GLOBAL float* o, GLOBAL const float* q, GLOBAL const float* k, GLOBAL const float* v, GLOBAL ushort* keys,
+                          GLOBAL ushort* values, GLOBAL const float* bq, GLOBAL const float* bk, GLOBAL const float* bv,
+                          GLOBAL const float* nq, GLOBAL const float* nk, GLOBAL const float* c, GLOBAL const float* s, Params p) {
+    SHARED float r[GROUP];
+    SHARED float qs[GROUP];
+    SHARED float ks[GROUP];
+    idx t = LOCAL_ID, n = p.v[0], d = p.v[4], i = GROUP_ID % n, h = GROUP_ID / n, share = p.v[1] / p.v[2], kh = h / share;
+    float x, y, z;
+    new_row(&x, &y, &z, i, h, kh, q, k, v, bq, bk, bv, nq, nk, c, s, p, r, qs, ks);
+    if (t >= d) return;
+    o[(h * n + i) * d + t] = x;
+    if (h % share == 0) {
+        idx to = (kh * p.v[3] + p.v[9] + i) * d + t;
+        keys[to] = (ushort)f16_from_bits(AS_BITS(y));
+        values[to] = (ushort)f16_from_bits(AS_BITS(z));
+    }
+}
+
+// One query, a group for each. The new key and value go to the cache, and since other groups may
+// read it before they are there, each group uses its own copy.
+//
+// v: queries of a head, heads, key heads, room, d (a multiple of 4 up to GROUP), scale, what there is
+// (the bits above), pairs of the rotation, eps, and with ONE_PLACE what `at` would say.
+INLINE void attend_step(const int F16, GLOBAL float* o, GLOBAL const float* q, GLOBAL const float* k,
+                        GLOBAL const float* v, GLOBAL ushort* keys, GLOBAL ushort* values, GLOBAL const idx* at,
+                        GLOBAL const float* bq, GLOBAL const float* bk, GLOBAL const float* bv,
+                        GLOBAL const float* nq, GLOBAL const float* nk, GLOBAL const float* c, GLOBAL const float* s,
+                        Params p, LOCAL float* r, LOCAL float* w, LOCAL float* qs, LOCAL float* ks, LOCAL float* vs) {
+    idx g = GROUP_ID, t = LOCAL_ID, n = p.v[0], heads = p.v[1], kv = p.v[2], d = p.v[4], flags = p.v[6];
+    idx i = g % n, h = g / n, share = heads / kv, kh = h / share;
+    idx first = flags & ONE_PLACE ? p.v[9] : at[2 * i], seen = flags & ONE_PLACE ? p.v[10] : at[2 * i + 1];
+    first = (kh * p.v[3] + first) * d;
+    float x, y, z;
+    new_row(&x, &y, &z, i, h, kh, q, k, v, bq, bk, bv, nq, nk, c, s, p, r, qs, ks);
     if (t < d) {
         idx to = first + (seen - 1) * d + t;
         bool writes = h % share == 0;

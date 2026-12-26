@@ -698,6 +698,89 @@ fn a_step_in_one_launch_keeps_its_bits() {
     }
 }
 
+/// Prompts with a cache in `F16`, read whole and in pieces: the cache gets the bits that the operations one by one
+/// give, and the result has the digits of `F32` against `F64`.
+#[test]
+fn prompts_keep_their_digits() {
+    let cpu = Device::cpu();
+    let causal = AttentionOptions::causal();
+    // Heads, key heads, head, rotated values, how many positions come each time, and the size of the queries.
+    type Case = (usize, usize, usize, usize, &'static [usize], f32);
+    let shapes: [Case; 6] = [
+        (14, 2, 64, 64, &[130, 8, 300], 1.0),
+        (4, 4, 128, 128, &[512, 1, 33], 1.0),
+        (3, 1, 128, 96, &[9, 128, 129], 30.0),
+        (2, 2, 64, 32, &[31, 40], 1e-30),
+        (2, 1, 64, 64, &[17, 65], 1e6),
+        (2, 1, 32, 32, &[17, 65], 1.0),
+    ];
+    for dev in devices() {
+        for (case, (heads, kv, d, dims, pieces, size)) in shapes.into_iter().enumerate() {
+            for kind in 0..4 {
+                let mut rng = Rng::new((8 * case + kind) as u64);
+                let mut random = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu);
+                let biases = [heads, kv, kv].map(|h| random(&[h * d]));
+                let norms = [(); 2].map(|_| random(&[d]));
+                let mut rope = Rope::new(dims, 1e4);
+                rope.interleaved = kind % 2 == 1;
+                let mut options = causal;
+                if size > 1.0 {
+                    options.scale = Some(1.0 / size);
+                }
+                // On the device at once; one by one, for the cache; and in F64.
+                let mut caches = [(); 3].map(|_| KvCache::with_dtype(DType::F16));
+                if kind == 1 {
+                    caches[0].reserve(600);
+                }
+                let mut seen = 0;
+                for &n in pieces {
+                    let at: Vec<usize> = (seen..seen + n).collect();
+                    let [q, k, v] = [heads, kv, kv].map(|h| random(&[n, h * d]));
+                    let q = &q * if kind < 2 { size } else { 1.0 };
+                    let run = |cache: &mut KvCache, dev: &Device, dtype: DType, whole: bool| {
+                        let to = |t: &Tensor| t.to_dtype(dtype).to_device(dev);
+                        let (cos, sin) = rope.tables(&at, &cpu);
+                        let (q, k, v, cos, sin) = (to(&q), to(&k), to(&v), to(&cos), to(&sin));
+                        let (biases, norms) = (biases.each_ref().map(to), norms.each_ref().map(to));
+                        let p = Projected {
+                            q: &q,
+                            k: &k,
+                            v: &v,
+                            heads,
+                            kv_heads: kv,
+                            biases: (kind == 2).then_some(biases.each_ref()),
+                            norms: (kind > 1).then_some((norms.each_ref(), 1e-6)),
+                            rope: Some((&rope, &cos, &sin)),
+                            rotate_first: kind == 3,
+                        };
+                        no_grad(|| {
+                            if whole {
+                                return cache.attention_of(&p, &options).to_dtype(DType::F32).to_vec();
+                            }
+                            let [a, b, c] = p.split();
+                            let y = cache.attention_with(&a, &b, &c, &options);
+                            y.permute(&[0, 2, 1, 3]).reshape(&[n, heads * d]).to_dtype(DType::F32).to_vec()
+                        })
+                    };
+                    let [one, other, wide] = &mut caches;
+                    let what = format!("{heads} {kv} {d} kind {kind}, {n} after {seen}, on {}", dev.name());
+                    let got = run(one, &dev, DType::F32, true);
+                    let apart = run(other, &dev, DType::F32, false);
+                    let (a, b) = (one.get().unwrap(), other.get().unwrap());
+                    let bits = |t: &Tensor| t.to_dtype(DType::F32).to_vec();
+                    assert_eq!(one.len(), seen + n);
+                    assert!(bits(&a.0) == bits(&b.0) && bits(&a.1) == bits(&b.1), "the cache, {what}");
+                    let want = run(wide, &cpu, DType::F64, true);
+                    let most = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    let off = |x: &[f32]| x.iter().zip(&want).fold(0.0f32, |m, (a, b)| if (a - b).is_nan() { f32::NAN } else { m.max((a - b).abs()) });
+                    assert!(off(&got) <= 2.0 * off(&apart) + 4e-6 * most, "{what}: {:e}, and one by one {:e}, of {most}", off(&got), off(&apart));
+                    seen += n;
+                }
+            }
+        }
+    }
+}
+
 /// A sum and its normalization, together and apart, also when somebody else reads the sum.
 #[test]
 fn a_sum_and_its_norm_keep_their_bits() {

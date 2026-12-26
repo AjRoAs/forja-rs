@@ -439,6 +439,8 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Con una fila** multiplica en `f32`.
   - **`Q8_0` con filas de 4096 o más y hasta 4 de activaciones:** cada hilo lee un bloque entero, en vez de 4 bytes de muchos. Así se piden seguidos 1088 bytes de la misma fila, y la lectura llega a 400-415 GB/s de los 448 de la tarjeta.
   - **Con más filas** pasa cada activación a un entero de 24 bits, relativo al mayor valor de su fila, y lo corta en tres bytes. Los tensor cores multiplican bytes con signo sin redondear, cuatro veces más por ciclo que en `f16`. No es media precisión: el error frente a `f64` es del orden del de un producto en `f32`, y `large_products_keep_the_precision_of_f32` lo comprueba con todos los formatos. Los bits sí cambian. Una fila con un infinito o un NaN da NaN entera.
+  - **Con más de 64 filas** (leer un prompt) cada grupo hace una tesela de 128 filas de activaciones por 128 de pesos (`TILES`). Los datos pasan por la memoria del grupo, y cada *warp* avisa de hasta dónde ha llegado en vez de parar a todos con una barrera. Las activaciones van con 23 bits, para que las sumas quepan en 32. Las teselas que sobran al repartir entre los núcleos se dividen, para no dejar núcleos parados. `Q2_K` no cabe y sigue como antes.
+  - **La atención de un prompt** (`prompt.c`) son dos lanzamientos: `prompt_rows` prepara las filas y escribe la caché, y `attend_prompt` hace el resto con los tensor cores. Solo con caché `f16`, cabezas de 64 o 128 valores y 8 consultas o más. Cada valor `f32` va como suma de dos `f16`; el error frente a `f64` es el de las operaciones sueltas (`prompts_keep_their_digits`).
   - **Los pesos no se abren a `f32`** con ningún número de filas: los tensor cores los multiplican más rápido como están.
   - **Los tres bytes se guardan** mientras el buffer de las activaciones no cambie: q, k y v usan las mismas.
   - **Matrices pequeñas** (menos de un millón de pesos hasta 16 filas; con más filas, el límite baja en proporción): siguen en `packed.c`, porque cortar las activaciones cuesta unos 3 µs.
@@ -791,6 +793,7 @@ w.save("modelo.gguf")?;
 | `assets/cuda/kernels.ptx` | `FORJA_NVRTC_LIB=/ruta/libnvrtc.so.12 cargo test build_ptx -- --ignored` |
 | `assets/cuda/decoder.ptx` | `cargo test --lib build_decoder_ptx -- --ignored`, con NVRTC 12, tras cambiar `decoder.c` o lo que toma de `kernels.c` |
 | `assets/cuda/joined.ptx` | `cargo test --lib build_joined_ptx -- --ignored`, con NVRTC 12, tras cambiar `joined.c` o lo mismo que para `packed.ptx` |
+| `assets/cuda/prompt.ptx` | `cargo test --lib build_prompt_ptx -- --ignored`, con NVRTC 12, tras cambiar `prompt.c` o el principio de `kernels.c` |
 | `assets/cuda/stream.ptx` | `cargo test --lib build_stream_ptx -- --ignored`, con NVRTC 12, tras cambiar `stream.c` o lo mismo que para `packed.ptx` |
 | `assets/cuda/packed.ptx` | `cargo test --lib build_packed_ptx -- --ignored`, con NVRTC 12, tras cambiar `packed.c`, `grids.c` o los tipos de `kernels.c` |
 | `assets/npu/*` | `python scripts/build_npu_kernels.py`, con mlir-aie 1.5.0 y Peano |

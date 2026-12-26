@@ -221,8 +221,9 @@ INLINE void few(GLOBAL float* o, GLOBAL const float* a, GLOBAL const ushort* w, 
 #undef FETCH_X
 // v: m, k, rows of the first matrix, tiles along m, the first group and the rows of the second matrix, and the same of the third.
 // Matrices that multiply the same activations go in one launch, or the next would wait for the last groups of each.
-#define PICK \
-    idx g = GROUP_ID, second = p.v[4], third = p.v[6], n = p.v[2]; \
+#define PICK PICK_OF(GROUP_ID)
+#define PICK_OF(tile_) \
+    idx g = tile_, second = p.v[4], third = p.v[6], n = p.v[2]; \
     bool is2 = g >= second && g < third, is3 = g >= third; \
     o = is3 ? o2 : is2 ? o1 : o; \
     w = is3 ? w2 : is2 ? w1 : w; \
@@ -237,8 +238,8 @@ KERNEL __launch_bounds__(G, BY) name(GLOBAL float* o, GLOBAL float* o1, GLOBAL f
     few<T, X, J, U, S, G>(o, a, w, p, n, g, r); \
 }
 
-// Rows of the digits: whole tiles, of 32 rows if there are more than those.
-#define PADDED(m) ((m) > 32 ? ((m) + 31) / 32 * 32 : ((m) + 15) / 16 * 16)
+// Rows of the digits of up to 32 rows: those of more are in tiles of 32 (`digit_tiles`).
+#define PADDED(m) (((m) + 15) / 16 * 16)
 #define SUM4(c) "+r"((c)[0]), "+r"((c)[1]), "+r"((c)[2]), "+r"((c)[3])
 // c += A B^T of signed bytes: 16 rows of A, 8 of B, and 32 columns or 16.
 #define MMA32(c, a, b0, b1) \
@@ -294,7 +295,7 @@ INLINE void cut(const float (&v)[4], idx (&d)[3]) {
     }
 }
 
-// For SPLIT. v: m, k. o: [rows / 8][k / 32][32 lanes] of uint4, a2 of 4 elements, of the 4 that are 16 further, and the same of a1;
+// For SPLIT with up to 32 rows. v: m, k. o: [rows / 8][k / 32][32 lanes] of uint4, a2 of 4 elements, of the 4 that are 16 further, and the same of a1;
 // then those of uint2 with a0; then sums [k / 32][rows] of the runs, others of the first half of each, and a scale per row.
 KERNEL BOUNDS digits(GLOBAL idx* o, GLOBAL const float* a, Params p) {
     SHARED idx r[GROUP / 32];
@@ -320,6 +321,36 @@ KERNEL BOUNDS digits(GLOBAL idx* o, GLOBAL const float* a, Params p) {
         if (t % 8 == 0) sums[l / 32 * rows + i] = s;
     }
     if (t == 0) sums[rows * (k / 16) + i] = y.down;
+}
+// For TILES, and SPLIT with more than 32 rows. o: [32 rows][run] of TILE words: uint4[4 eights][32 lanes] with a2 and a1, uint2 with a0,
+// and the sums of `digits`, [2][32 rows]; then a scale per row. The integers have 23 bits, so that more types add them up in 32 bits.
+#define TILE 832
+#define TILE_RANGE 4177850.0f
+KERNEL BOUNDS digit_tiles(GLOBAL idx* o, GLOBAL const float* a, Params p) {
+    SHARED idx r[GROUP / 32];
+    idx m = p.v[0], k = p.v[1], i = GROUP_ID, t = LOCAL_ID, runs = k / 32;
+    a += i * k;
+    Range y = range(a, k, i < m, r);
+    y.up *= TILE_RANGE / RANGE;
+    y.down *= RANGE / TILE_RANGE;
+    for (idx l = t * 4; l < k; l += 4 * GROUP) {
+        float4 x = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (i < m && y.finite) x = *(GLOBAL const float4*)(a + l);
+        float v[4] = {x.x * y.up, x.y * y.up, x.z * y.up, x.w * y.up};
+        idx d[3];
+        cut(v, d);
+        idx half_ = l / 16 % 2, at = i % 32 / 8 * 32 + i % 8 * 4 + l / 4 % 4;
+        GLOBAL idx* to = o + (i / 32 * runs + l / 32) * TILE;
+        to[at * 4 + half_] = d[0];
+        to[at * 4 + half_ + 2] = d[1];
+        to[512 + at * 2 + half_] = d[2];
+        float s = v[0] + v[1] + (v[2] + v[3]);
+        UNROLL for (int f = 1; f < 4; f *= 2) s += __shfl_xor_sync(0xFFFFFFFFu, s, f);
+        if (t % 8 == 0) ((GLOBAL float*)to)[800 + i % 32] = s;
+        s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+        if (t % 8 == 0) ((GLOBAL float*)to)[768 + i % 32] = s;
+    }
+    if (t == 0) ((GLOBAL float*)o)[(m + 31) / 32 * runs * TILE + i] = y.down;
 }
 // For BYTES. o: of each row, a2 of all its elements, then a1 and a0; then a scale per row.
 KERNEL BOUNDS digit_rows(GLOBAL idx* o, GLOBAL const float* a, Params p) {
@@ -440,15 +471,17 @@ INLINE void split(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
     const int D = SIXTEEN(T) ? 2 : 1, R = RUNS(T), WD = WORDS(T);
     idx m = p.v[0], k = p.v[1], t = LOCAL_ID;
     idx lane = t % 32, c = lane % 4, at = lane / 4, share = t / 32 % S, team = t / 32 / S, runs = k / 32;
-    idx m16 = PADDED(m);
-    GLOBAL const uint4* h1 = (GLOBAL const uint4*)h + lane;
-    GLOBAL const float* sums = (GLOBAL const float*)(h + m16 * k / 4 * 3);
-    GLOBAL const float* scales = sums + 2 * m16 * runs;
-    idx i0 = g % p.v[3] * (E * 8), j0 = (g / p.v[3] * (G / 32 / S) + team) * (J * 16);
-    GLOBAL const uint2* h0 = (GLOBAL const uint2*)(h + m16 * k / 2) + lane;
-    h1 += i0 / 8 * runs * 32;
-    h0 += i0 / 8 * runs * 32;
-    sums += i0 + c * 2;
+    const bool TILED = E == 4;
+    idx m16 = PADDED(m), i0 = p.v[8] + g % p.v[3] * (E * 8);
+    GLOBAL const idx* tile = h + i0 / 32 * runs * TILE;
+    GLOBAL const uint4* h1 = (GLOBAL const uint4*)(TILED ? tile : h) + lane;
+    GLOBAL const float* sums = (GLOBAL const float*)(TILED ? tile + 768 : h + m16 * k / 4 * 3);
+    GLOBAL const float* scales = TILED ? (GLOBAL const float*)h + (m + 31) / 32 * runs * TILE : sums + 2 * m16 * runs;
+    idx j0 = (g / p.v[3] * (G / 32 / S) + team) * (J * 16);
+    GLOBAL const uint2* h0 = (GLOBAL const uint2*)(TILED ? tile + 512 : h + m16 * k / 2) + lane;
+    h1 += TILED ? 0 : i0 / 8 * runs * 32;
+    h0 += TILED ? 0 : i0 / 8 * runs * 32;
+    sums += (TILED ? 0 : i0) + c * 2;
     float acc[J][E][4];
     UNROLL for (int j = 0; j < J; j++) UNROLL for (int e = 0; e < E; e++) UNROLL for (int f = 0; f < 4; f++) acc[j][e][f] = 0.0f;
     // Rows past the end read those before, whose results nobody writes.
@@ -463,10 +496,10 @@ INLINE void split(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
 #define FETCH_X(to, run) { \
         idx run_ = run; \
         UNROLL for (int e = 0; e < E; e++) { \
-            to.hi[e] = h1[(e * runs + run_) * 32]; \
-            to.lo[e] = h0[(e * runs + run_) * 32]; \
-            if (SHIFTS(T)) to.s[e][0] = *(GLOBAL const float2*)(sums + run_ * m16 + e * 8); \
-            if (SHIFTS(T) && D == 2) to.s[e][1] = *(GLOBAL const float2*)(sums + (runs + run_) * m16 + e * 8); \
+            to.hi[e] = h1[TILED ? run_ * (TILE / 4) + e * 32 : (e * runs + run_) * 32]; \
+            to.lo[e] = h0[TILED ? run_ * (TILE / 2) + e * 32 : (e * runs + run_) * 32]; \
+            if (SHIFTS(T)) to.s[e][0] = *(GLOBAL const float2*)(sums + run_ * (TILED ? TILE : m16) + e * 8); \
+            if (SHIFTS(T) && D == 2) to.s[e][1] = *(GLOBAL const float2*)(sums + (TILED ? run_ * TILE + 32 : (runs + run_) * m16) + e * 8); \
         } }
     Raw<T, U> now[J * 2], next[J * 2];
     Side<E> x, x2;
@@ -535,4 +568,281 @@ KERNEL __launch_bounds__(G, BY) name(GLOBAL float* o, GLOBAL float* o1, GLOBAL f
     SHARED float r[G * J * E * 4]; \
     PICK \
     split<T, E, J, U, S, G>(o, a, w, p, n, g, r); \
+}
+
+// ---- More than 64 rows of activations ----
+//
+// Here nothing waits for the weights of the memory of the GPU, but for each core to get its own, and digits even more: a word of them
+// serves for 16 J products. So a group has tiles of 128 by 128, of which its warps, TM x TN, multiply 32 rows of A and J sixteens of rows
+// of W each, and what it reads goes through the memory between its items, the weights already in signed bytes.
+//
+// - An item asks for the digits of a run two before their turn and stores them one before; the same for the weights, two runs at a time.
+//   Those loads take place among the products, not all at once, or the products would wait behind them.
+// - A barrier for each run would stop all the warps until the last one. Each says instead how far it has come (`tell`), and waits only if
+//   another has not stored what it needs, or still reads what it is about to overwrite.
+// - The sum of a run is a whole number of 32 bits. Types with large codes divide it by 2^LESS first, to the nearest.
+FN constexpr int top_code(int T) {
+    return T == T_Q8_0 || T == T_IQ4_NL || T == T_IQ4_XS ? 128 : GRID(T) ? (T == T_IQ1_S || T == T_IQ1_M ? 9 : 64) : T == T_Q6_K ? 32
+        : T == T_Q5_1 || T == T_Q5_K ? 31 : T == T_Q5_0 ? 16 : T == T_Q4_1 || T == T_Q4_K ? 15 : T == T_MXFP4 ? 12 : 8;
+}
+FN constexpr int less_bits(double most) { return most < 2147483648.0 ? 0 : 1 + less_bits(most / 2.0); }
+#define MMA32_FROM(y, c, a, b0, b1) \
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};" \
+        : "=r"((y)[0]), "=r"((y)[1]), "=r"((y)[2]), "=r"((y)[3]) : "r"((a)[0]), "r"((a)[1]), "r"((a)[2]), "r"((a)[3]), \
+          "r"(b0), "r"(b1), "r"((c)[0]), "r"((c)[1]), "r"((c)[2]), "r"((c)[3]))
+#define MMA16_FROM(y, c, a, b) \
+    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%7,%8,%9,%10};" \
+        : "=r"((y)[0]), "=r"((y)[1]), "=r"((y)[2]), "=r"((y)[3]) : "r"((a)[0]), "r"((a)[1]), \
+          "r"(b), "r"((c)[0]), "r"((c)[1]), "r"((c)[2]), "r"((c)[3]))
+
+// The weights that an item takes to the memory of the group. There: [half][run of 2][sixteen of rows][word][lane], words 2 and 3 with the
+// halves of the lanes swapped, so that the stores of a warp reach 32 banks; and scales and minima [half][run][which][row].
+template <int T, int TM, int TN, int J> struct Taken {
+    static const int G = 32 * TM * TN, ROWS = TN * J * 16, MORE = (2 * J + TM - 1) / TM, D = SIXTEEN(T) ? 2 : 1, DS = D * (SHIFTS(T) ? 2 : 1);
+    GLOBAL const ushort* w[MORE];
+    Raw<T, 2> raw[MORE];
+    DO void open(GLOBAL const ushort* w_, idx w0, idx n, idx step, idx t) {
+        UNROLL for (int z = 0; z < MORE; z++) {
+            idx r = ((t + z * G) / 4) % ROWS + w0;
+            w[z] = w_ + (r < n ? r : n - 1) * step;
+        }
+    }
+    DO void read(idx unit, idx t) {
+        const int R = RUNS(T);
+        UNROLL for (int z = 0; z < MORE; z++) raw[z].load(w[z] + unit * 2 / R * WORDS(T), unit * 2 % R, t % 4);
+    }
+    DO void keep(idx unit, idx t, idx* sw, float* sd) {
+        idx s0 = unit * 2 % RUNS(T), c = t % 4;
+        UNROLL for (int z = 0; z < MORE; z++) {
+            idx r = (t + z * G) / 4;
+            if (r >= ROWS) continue;
+            float d[2][2], l[2][2];
+            raw[z].scales(s0, d, l);
+            UNROLL for (int u = 0; u < 2; u++) {
+                idx* to = sw + (u * (TN * J) + r / 16) * 128 + r / 8 % 2 * 32;
+                idx at = r % 8 * 4 + c;
+                to[at] = SIGNED(T, raw[z].open(s0, u, 0));
+                to[(at ^ 16) + 64] = SIGNED(T, raw[z].open(s0, u, 1));
+                if (c == 0) UNROLL for (int q = 0; q < D; q++) {
+                    sd[(u * DS + q) * ROWS + r] = d[u][q];
+                    if (SHIFTS(T)) sd[(u * DS + D + q) * ROWS + r] = l[u][q];
+                }
+            }
+        }
+    }
+};
+// An item has a word of 8 of a row, so that a warp reads whole pieces of 4 rows.
+template <int TM, int TN, int J> struct Taken<T_Q8_0, TM, TN, J> {
+    static const int G = 32 * TM * TN, ROWS = TN * J * 16, MORE = (4 * J + TM - 1) / TM, D = 1, DS = 1;
+    GLOBAL const idx* w[MORE];
+    idx a[MORE][3], d[MORE];
+    DO void open(GLOBAL const ushort* w_, idx w0, idx n, idx step, idx t) {
+        UNROLL for (int z = 0; z < MORE; z++) {
+            idx r = ((t + z * G) / 8) % ROWS + w0;
+            w[z] = (GLOBAL const idx*)(w_ + (r < n ? r : n - 1) * step) + t % 8;
+        }
+    }
+    DO void read(idx unit, idx t) {
+        UNROLL for (int z = 0; z < MORE; z++) {
+            GLOBAL const idx* q = w[z] + unit * 17;
+            a[z][0] = q[0];
+            a[z][1] = q[1];
+            a[z][2] = q[9];
+            if (t % 8 == 0) d[z] = q[8];
+        }
+    }
+    DO void keep(idx unit, idx t, idx* sw, float* sd) {
+        UNROLL for (int z = 0; z < MORE; z++) {
+            idx r = (t + z * G) / 8, i = t % 8;
+            if (r >= ROWS) continue;
+            idx* to = sw + r / 16 * 128 + (r / 8 % 2 + i / 4 * 2) * 32 + ((r % 8 * 4 + i % 4) ^ (i / 4 * 16));
+            to[0] = __funnelshift_rc(a[z][0], a[z][1], 16);
+            to[TN * J * 128] = a[z][2];
+            if (i == 0) {
+                sd[r] = wide((ushort)a[z][0]);
+                sd[ROWS + r] = wide((ushort)(d[z] >> 16));
+            }
+        }
+    }
+};
+
+// Runs that each warp has stored, and has finished with. A warp says so after the stores or loads themselves.
+#define FENCE asm volatile("fence.acq_rel.cta;" ::: "memory")
+DO void tell(volatile idx* counts, idx warp, idx lane, idx value) {
+    FENCE;
+    if (lane == 0) counts[warp] = value;
+}
+template <int WARPS> DO void wait(volatile idx* counts, idx lane, idx value) {
+    while (!__all_sync(0xFFFFFFFFu, counts[lane % WARPS] >= value)) {}
+    FENCE;
+}
+
+template <int T, int J, int TM, int TN>
+INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, Params p, idx n, idx g, idx part, idx parts, GLOBAL float* rest, GLOBAL idx* arrived, idx* sw, float* sd, uint4* sx, uint2* sy, float* ss, volatile idx* counts) {
+    typedef Taken<T, TM, TN, J> Weights;
+    const int E = 4, D = Weights::D, DS = Weights::DS, ROWS = Weights::ROWS, WARPS = TM * TN, TAKE = (E * TM + WARPS - 1) / WARPS, SUMS = SHIFTS(T) ? (TM * D + WARPS - 1) / WARPS : 0;
+    idx m = p.v[0], k = p.v[1], t = LOCAL_ID;
+    idx lane = t % 32, c = lane % 4, at = lane / 4, tm = t / 32 % TM, tn = t / 32 / TM, runs = k / 32, m32 = (m + 31) / 32;
+    // Two tiles of rows of A at a time, so that the L2 cache holds their digits, and then all those of W.
+    idx down = (n + ROWS - 1) / ROWS, chunk = g / (2 * down), inner = g - chunk * (2 * down), wide_ = p.v[3] - chunk * 2 < 2 ? 1 : 2;
+    idx first = p.v[8] / 32 + (chunk * 2 + inner % wide_) * TM, w0 = inner / wide_ * ROWS;
+    idx i0 = (first + tm) * 32, j0 = w0 + tn * (J * 16);
+    GLOBAL const float* scales = (GLOBAL const float*)h + m32 * runs * TILE;
+    float acc[J][E][4];
+    UNROLL for (int j = 0; j < J; j++) UNROLL for (int e = 0; e < E; e++) UNROLL for (int f = 0; f < 4; f++) acc[j][e][f] = 0.0f;
+    const int LESS = less_bits((double)TILE_RANGE * (32 / D) * top_code(T)), HALF = LESS ? 1 << (LESS - 1) : 0;
+    const int none[4] = {0, 0, 0, 0}, half_[4] = {HALF, HALF, HALF, HALF};
+    // The activations that it takes of a run: TAKE entries of TM tiles of 4 eights, and SUMS sums.
+    GLOBAL const idx* hx[TAKE];
+    UNROLL for (int z = 0; z < TAKE; z++) {
+        idx tile = first + (t / 32 + z * WARPS) / E % TM;
+        hx[z] = h + (tile < m32 ? tile : 0) * runs * TILE;
+    }
+    GLOBAL const float* hs[SUMS + 1];
+    UNROLL for (int z = 0; z < SUMS; z++) {
+        idx q = t / 32 + z * WARPS, tile = first + q / D % TM;
+        hs[z] = (GLOBAL const float*)h + (tile < m32 ? tile : 0) * runs * TILE + 768 + q % D * 32 + lane;
+    }
+    uint4 x[TAKE];
+    uint2 y[TAKE];
+    float sum[SUMS + 1];
+#define READ_X(run) { \
+        idx run_ = (run) * TILE; \
+        UNROLL for (int z = 0; z < TAKE; z++) { \
+            idx e_ = ((t / 32 + z * WARPS) % E) * 32 + lane; \
+            x[z] = ((GLOBAL const uint4*)(hx[z] + run_))[e_]; \
+            y[z] = ((GLOBAL const uint2*)(hx[z] + run_ + 512))[e_]; \
+        } \
+        UNROLL for (int z = 0; z < SUMS; z++) sum[z] = hs[z][run_] * (1.0f / (1 << LESS)); \
+    }
+#define KEEP_X(half_) { \
+        UNROLL for (int z = 0; z < TAKE; z++) { \
+            idx q_ = t / 32 + z * WARPS, to_ = ((half_) * (TM * E) + q_) * 32 + lane; \
+            if (q_ < TM * E) { sx[to_] = x[z]; sy[to_] = y[z]; } \
+        } \
+        UNROLL for (int z = 0; z < SUMS; z++) { \
+            idx q_ = t / 32 + z * WARPS; \
+            if (q_ < TM * D) ss[((half_) * (TM * D) + q_) * 32 + lane] = sum[z]; \
+        } \
+    }
+    Weights take;
+    take.open(w, w0, n, runs / RUNS(T) * WORDS(T), t);
+    const int HALF_W = 2 * TN * J * 128, HALF_D = 2 * DS * ROWS;
+    // Pairs of runs, all of them or those of a part.
+    idx begin = runs / 2 * part / parts, end = runs / 2 * (part + 1) / parts;
+#define LATEST(v, count) ((v) < (count) ? (v) : (count) - 1)
+    take.read(begin, t);
+    READ_X(begin * 2)
+    take.keep(begin, t, sw + begin % 2 * HALF_W, sd + begin % 2 * HALF_D);
+    KEEP_X(0)
+    take.read(LATEST(begin + 1, end), t);
+    READ_X(begin * 2 + 1)
+    if (lane == 0) {
+        counts[t / 32] = begin * 2 + 1;
+        counts[WARPS + t / 32] = begin * 2;
+    }
+    SYNC;
+    for (idx unit = begin; unit < end; unit++) {
+        const idx* bw = sw + unit % 2 * HALF_W + tn * (J * 128);
+        const float* bd = sd + unit % 2 * HALF_D + tn * (J * 16) + at;
+        UNROLL for (int u = 0; u < 2; u++) {
+            const uint4* bx = sx + (u * TM + tm) * (E * 32) + lane;
+            const uint2* by = sy + (u * TM + tm) * (E * 32) + lane;
+            idx w_[J][4], run = unit * 2 + u;
+            float d[J][2][DS];
+            wait<WARPS>(counts, lane, run + 1);
+            UNROLL for (int j = 0; j < J; j++) UNROLL for (int f = 0; f < 4; f++) w_[j][f] = bw[((u * TN * J + j) * 4 + f) * 32 + (f < 2 ? lane : lane ^ 16)];
+            UNROLL for (int j = 0; j < J; j++) UNROLL for (int f = 0; f < 2; f++) UNROLL for (int q = 0; q < DS; q++) d[j][f][q] = bd[(u * DS + q) * ROWS + j * 16 + f * 8];
+            UNROLL for (int e0 = 0; e0 < E; e0++) {
+                {
+                    if (e0 == 2) wait<WARPS>(counts + WARPS, lane, run);
+                    if (u == 0 && e0 == 2) take.keep(unit + 1, t, sw + (unit + 1) % 2 * HALF_W, sd + (unit + 1) % 2 * HALF_D);
+                    if (u == 1 && e0 == 1) take.read(LATEST(unit + 2, end), t);
+                    if (e0 == 2) {
+                        KEEP_X(u ^ 1)
+                        tell(counts, t / 32, lane, run + 2);
+                    }
+                    if (e0 == 3) READ_X(LATEST(unit * 2 + u + 2, end * 2))
+                }
+                int hi[J][D][4], lo[J][D][4];
+                uint4 X = bx[e0 * 32];
+                uint2 Y = by[e0 * 32];
+#define EACH UNROLL for (int j = 0; j < J; j++)
+                // y = the products by a digit, and what they start from.
+#define TIMES(y, b0, b1, from0, from1) \
+                EACH if (D == 1) MMA32_FROM(y[j][0], from0, w_[j], b0, b1); else { \
+                    MMA16_FROM(y[j][0], from0, w_[j], b0); \
+                    MMA16_FROM(y[j][D - 1], from1, w_[j] + 2, b1); \
+                }
+#define ALL_SUMS EACH UNROLL for (int q = 0; q < D; q++) UNROLL for (int f = 0; f < 4; f++)
+                if (LESS) TIMES(lo, Y.x, Y.y, half_, half_)
+                TIMES(hi, X.x, X.y, none, none)
+                ALL_SUMS hi[j][q][f] *= 256;
+                TIMES(hi, X.z, X.w, hi[j][0], hi[j][D - 1])
+                if (LESS) {
+                    ALL_SUMS hi[j][q][f] = hi[j][q][f] * (256 >> LESS) + (lo[j][q][f] >> LESS);
+                } else {
+                    ALL_SUMS hi[j][q][f] *= 256;
+                    TIMES(hi, Y.x, Y.y, hi[j][0], hi[j][D - 1])
+                }
+                ALL_SUMS acc[j][e0][f] = FMA((float)hi[j][q][f], d[j][f / 2][q], acc[j][e0][f]);
+#undef TIMES
+#undef ALL_SUMS
+            }
+            if (SHIFTS(T)) UNROLL for (int e = 0; e < E; e++) UNROLL for (int f = 0; f < 2; f++) {
+                const float* bs = ss + (u * TM + tm) * (D * 32) + e * 8 + c * 2 + f;
+                float all = bs[0], first = all;
+                if (D == 2) {
+                    first = bs[(D - 1) * 32];
+                    all -= first;
+                }
+                UNROLL for (int j = 0; j < J; j++) UNROLL for (int q = 0; q < 2; q++) {
+                    float& to = acc[j][e][q * 2 + f];
+                    if (D == 2) to = FMA(all, d[j][q][DS - 1], to);
+                    to = FMA(first, d[j][q][DS / 2], to);
+                }
+            }
+            tell(counts + WARPS, t / 32, lane, run + 1);
+        }
+    }
+#undef EACH
+    if (parts > 1) {
+        // The last group of a tile to get here adds up all its parts, always in the same order, and leaves the counter at 0 for others.
+        const int SIZE = J * E * 4 * 32 * WARPS;
+        UNROLL for (int v = 0; v < J * E * 4; v++) rest[part * SIZE + v * 32 * WARPS + t] = acc[v / 4 / E][v / 4 % E][v % 4];
+        __threadfence();
+        SYNC;
+        if (t == 0) counts[0] = atomicAdd(arrived, 1u);
+        SYNC;
+        if (counts[0] != parts - 1) return;
+        __threadfence();
+        if (t == 0) *arrived = 0;
+        UNROLL for (int v = 0; v < J * E * 4; v++) {
+            float s = 0.0f;
+            for (idx q = 0; q < parts; q++) s += rest[q * SIZE + v * 32 * WARPS + t];
+            acc[v / 4 / E][v / 4 % E][v % 4] = s;
+        }
+    }
+    if (i0 >= m) return;
+    UNROLL for (int v = 0; v < J * E * 4; v++) {
+        idx i = i0 + v / 4 % E * 8 + c * 2 + v % 2, j = j0 + at + 8 * (v / 4 / E * 2 + v % 4 / 2);
+        if (i < m && j < n) o[i * n + j] = acc[v / 4 / E][v / 4 % E][v % 4] * (scales[i] * (1 << LESS));
+    }
+}
+// v: as in PICK, but by tiles, and m to the end of A; then the first row, how many tiles go whole to a group, the first ones, and the parts of
+// the others, each of a group. `rest` has room for the sums of those parts and `arrived` a counter for each tile, all 0.
+#define TILES(name, T, X, J, U, S, G, BY) \
+KERNEL __launch_bounds__(G, BY) name(GLOBAL float* o, GLOBAL float* o1, GLOBAL float* o2, GLOBAL const idx* a, WEIGHTS, GLOBAL float* rest, \
+                                     GLOBAL idx* arrived, Params p) { \
+    const int TM = X / 32, TN = S; \
+    SHARED idx sw[4 * TN * J * 128]; \
+    SHARED float sd[4 * TN * J * 16 * Taken<T, TM, TN, J>::DS]; \
+    SHARED uint4 sx[2 * TM * 128]; \
+    SHARED uint2 sy[2 * TM * 128]; \
+    SHARED float ss[SHIFTS(T) ? 2 * TM * 32 * (SIXTEEN(T) ? 2 : 1) : 1]; \
+    SHARED volatile idx counts[2 * TM * TN]; \
+    idx whole = p.v[9], parts = GROUP_ID < whole ? 1 : p.v[10], later = GROUP_ID < whole ? 0 : GROUP_ID - whole; \
+    PICK_OF(parts == 1 ? GROUP_ID : whole + later / parts) \
+    tiles<T, J, TM, TN>(o, a, w, p, n, g, later % parts, parts, rest + later / parts * parts * (J * 16 * G), arrived + later / parts, \
+                        sw, sd, sx, sy, ss, counts); \
 }

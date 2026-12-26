@@ -2,6 +2,7 @@
 //! to each of them takes as many operations as a step of a single one.
 
 use super::{AttentionOptions, KvCache, Projected, attention_with};
+use crate::backend::Places;
 use crate::{Device, Tensor};
 use std::prelude::v1::*;
 
@@ -257,7 +258,7 @@ impl KvPool {
             // The new row is the last one with a window and without.
             let at = step.tensor(p.q.device(), o.window);
             let [k, v] = &mut self.layers[layer];
-            if let Some(y) = Tensor::attend_step(p, [k, v], Err(&at), p.scale(o)) {
+            if let Some(y) = Tensor::attend_step(p, [k, v], Places::Each(at.buffer()), p.scale(o)) {
                 return y;
             }
         }

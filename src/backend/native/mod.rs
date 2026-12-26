@@ -27,6 +27,7 @@ mod opencl;
 mod order;
 mod packed;
 mod staged;
+mod prompt;
 mod stream;
 mod pool;
 mod recurrent;
@@ -48,7 +49,7 @@ use crate::Error;
 use crate::failure::{fail, lock};
 use pool::Pool;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"), include_str!("layers.c"));
@@ -399,6 +400,10 @@ pub trait Driver: Send + Sync {
     fn instruction(&self) -> Option<Instruction> {
         None
     }
+    /// The cores of the GPU that run groups on their own (SM), or 1 if the API was not asked.
+    fn cores(&self) -> usize {
+        1
+    }
     /// Whether it runs `stream.c`: C++ with instructions of PTX, so the tensor cores through OpenCL are not enough.
     fn streams(&self) -> bool {
         false
@@ -456,6 +461,8 @@ struct Memory {
     /// What [`stream`] made of the last activations, and where these are, or 0.
     digits: Mutex<Option<stream::Digits>>,
     digits_of: AtomicU64,
+    /// Words that are 0 between launches: see `stream::ARRIVED`.
+    arrived: OnceLock<u64>,
 }
 
 struct NativeBuf {
@@ -521,6 +528,7 @@ impl Native {
             custom: Default::default(),
             digits: Default::default(),
             digits_of: Default::default(),
+            arrived: Default::default(),
             tf32: Default::default(),
             timing: Default::default(),
         };
@@ -1353,6 +1361,9 @@ impl Backend for Native {
         Some(Arc::new(out))
     }
 
+    fn attends_prompts(&self, n: usize, d: usize, cache: DType) -> bool {
+        self.attends(n, d, cache)
+    }
     fn attention_step(&self, s: &AttentionStep, cache: [&mut Buf; 2]) -> Option<Buf> {
         self.step_attention(s, cache)
     }

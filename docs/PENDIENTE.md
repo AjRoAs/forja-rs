@@ -102,7 +102,10 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - Hilos en la CPU: hacen falta `SharedArrayBuffer`, las cabeceras COOP y COEP y compilar la biblioteca estándar con atómicos. La opción de wgpu que usamos no vale con atómicos.
    - Probar Safari, Windows, macOS y Android.
 11. **Modelos de lenguaje, lo que falta de velocidad (fase 3b hecha).** Con Qwen3-0.6B `Q8_0` inferllm-rs genera a unas 0,8-0,9 veces la velocidad de llama.cpp en CPU y a 1,08 en CUDA ([resultados](../../inferllm-rs/docs/RESULTADOS.md#velocidad)). La caché se escribe en su sitio, y la atención, RMSNorm, SwiGLU y RoPE van en una pasada ([lista de núcleos fusionados](BACKENDS.md#operaciones-en-una-pasada)). Queda:
-   - **Leer el prompt en CUDA:** con 512 tokens, 2 veces más lento que llama.cpp en el modelo de 0,6B y 2,6 en los de 4B y 8B.
+   - **Leer el prompt en CUDA:** con 512 tokens, a 0,76 de llama.cpp en el modelo de 0,6B, 0,59 en el de 4B y 0,56 en el de 8B.
+     - **Techo con tres bytes por activación:** los productos no pueden pasar de unos 26,8 TMAC/s en la RTX 5060 Ti (15,0 ciclos por tesela de 16x8x32, medido); van a 16-19. Con el resto como está, el máximo sería 0,78 en el 8B, 0,82 en el 4B y alrededor de 1 en el 0,6B.
+     - **Con menos bytes tampoco se llega a 1 con este kernel:** 0,90, 0,67 y 0,68 con dos, y 0,95, 0,77 y 0,71 con uno ([medidas y pérdida](../../inferllm-rs/docs/RESULTADOS.md#menos-bits-por-activación)). Falta saber qué frena lo que no son productos.
+     - **`prompt_rows`** repite por cada cabeza de consultas el trabajo de las claves que comparten: es un 10 % del tiempo en el 0,6B.
    - **Generar en CUDA:** va entre 1,00 y 1,34 veces la velocidad de llama.cpp, de 0,5B a 8B y con 1, 4 o 16 textos a la vez ([tabla](../../inferllm-rs/docs/RESULTADOS.md#sin-servidor)). Falta medir modelos enteros en otros formatos además de `Q8_0` y `Q4_K_M`.
    - **NaN en la CPU:** un producto con pesos empaquetados redondea las activaciones a 8 bits, y un NaN o un infinito en ellas puede dar un resultado finito. En CUDA da NaN (`what_is_not_finite_stays_in_its_row`).
    - **Desde cuántas filas se abren los pesos:** un solo límite por API para todos los formatos y tamaños. Las NVIDIA con tensor cores ya no los abren en matrices grandes. En OpenCL solo se ha medido en la RTX.

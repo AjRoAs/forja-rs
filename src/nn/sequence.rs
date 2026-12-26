@@ -3,6 +3,7 @@
 
 use std::prelude::v1::*;
 use super::{AttentionOptions, CausalAlignment, attention_with};
+use crate::backend::Places;
 use crate::{DType, Device, Tensor};
 
 /// YaRN: the fast pairs of a [`Rope`] keep their angles, the slow ones are scaled by
@@ -416,13 +417,42 @@ impl KvCache {
         {
             let len = self.len + 1;
             let seen = o.window.map_or(len, |w| w.min(len));
-            if let Some(y) = Tensor::attend_step(p, [k, v], Ok([len - seen, seen]), p.scale(o)) {
+            if let Some(y) = Tensor::attend_step(p, [k, v], Places::One([len - seen, seen]), p.scale(o)) {
                 self.len = len;
                 return y;
             }
         }
+        if let Some(y) = self.attention_of_prompt(p, o) {
+            return y;
+        }
         let [q, k, v] = p.split();
         p.join(&self.attention_with(&q, &k, &v, o))
+    }
+
+    /// Of several positions in as few launches as the backend can. `None`, with nothing appended, if it
+    /// has no kernel for them.
+    fn attention_of_prompt(&mut self, p: &Projected, o: &AttentionOptions) -> Option<Tensor> {
+        let (n, dtype) = (p.q.shape()[0], self.dtype?);
+        let need = self.len + n;
+        let d = p.k.shape()[1] / p.kv_heads;
+        let plain = o.causal && o.softcap.is_none() && o.window.is_none_or(|w| need <= w);
+        if !plain || self.fixed || !p.q.device().0.attends_prompts(n, d, dtype) {
+            return None;
+        }
+        for slot in [&mut self.k, &mut self.v] {
+            let room = slot.as_ref().map_or(0, |t| t.shape()[2]);
+            if room < need {
+                let room = if need <= self.room { self.room } else { (2 * need).max(64) };
+                *slot = Some(match slot.take().filter(|_| self.len > 0) {
+                    Some(t) => t.rows(0, self.len).with_room(room)?,
+                    None => Tensor::zeros(&[1, p.kv_heads, 1, d], p.q.device()).to_dtype(dtype).with_room(room)?,
+                });
+            }
+        }
+        let (Some(k), Some(v)) = (&mut self.k, &mut self.v) else { return None };
+        let y = Tensor::attend_step(p, [k, v], Places::After(self.len), p.scale(o))?;
+        self.len = need;
+        Some(y)
     }
 
     /// A copy of the keys and values held, if any.
