@@ -494,7 +494,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Pasos fijos:** si ni las ventanas ni el núcleo ni el resultado tienen huecos se usa una variante sin pasos variables. Con ellos, las imágenes grandes tardaban hasta un 20 % más.
   - **Grupos:** cada grupo es una imagen aparte con su núcleo, en el mismo lanzamiento.
   - **Gradiente de la imagen:** la misma convolución, con el gradiente de la salida como imagen y el núcleo al revés. Con paso 2, un lanzamiento por paridad de los píxeles.
-  - **Gradiente del núcleo:** cada hilo suma, sobre las ventanas de todas las imágenes, un peso de 8 canales por hasta 16 filtros. Si el núcleo es pequeño, las ventanas se reparten entre más hilos y se suman después.
+  - **Gradiente del núcleo:** cada hilo suma, sobre las ventanas de todas las imágenes, un peso de 8 canales por hasta 16 filtros. Si el núcleo es pequeño, las ventanas se reparten entre más hilos y se suman después. Los grandes van en tres partes desde 1536 ventanas (GPUs con memoria propia): de 128 a 512 canales, 3x3 con paso 2, ida y vuelta bajan de 4,43 a 2,92 ms.
   - **Un solo filtro** (o un solo canal, en el gradiente de la imagen) tiene su variante: la de 4 filtros haría cuatro veces el trabajo.
 - **Las demás convoluciones en WGSL** (`src/backend/gpu/tiled.rs`): sin copiar ni rellenar la imagen, de uno a tres ejes, con sus dos gradientes. Van por el producto de matrices de `gpu/product.rs`, que lee de donde estén los valores. El plan se elige por la forma, y es el mismo para los tres pases:
   - **Pocas cuentas** (hasta 262.144 productos y 2048 posiciones): un solo núcleo, cada valor suma los suyos.

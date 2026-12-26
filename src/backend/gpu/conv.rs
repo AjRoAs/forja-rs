@@ -33,6 +33,11 @@ const FEW: usize = 1 << 17;
 /// Work items that a kernel gradient should have, and the fewest windows for one of them.
 const GRAD_ITEMS: usize = 8192;
 const GRAD_PART: usize = 64;
+/// Parts of a kernel gradient that has as many items without them, on a discrete GPU, and the fewest windows
+/// for one of them. Items that go through fewer windows take up to 2.6 times less for the same products (128
+/// to 512 channels, 3x3, RTX 5060 Ti); with fewer than these the sum of the parts costs more than that.
+const LARGE_PARTS: usize = 3;
+const LARGE_PART: usize = 512;
 
 /// `(size, step)` of the axes of a plane, and where it starts.
 #[derive(Clone, Copy)]
@@ -237,7 +242,10 @@ impl Gpu {
         let items = c.groups * fours.div_ceil(tiles) * blocks.div_ceil(2) * taps;
         let count = c.n * lh * lw;
         // A small kernel leaves the GPU idle: the windows are then cut, and summed after.
-        let parts = (GRAD_ITEMS / items).clamp(1, count.div_ceil(GRAD_PART));
+        let mut parts = (GRAD_ITEMS / items).clamp(1, count.div_ceil(GRAD_PART));
+        if parts == 1 && !self.integrated && count >= LARGE_PARTS * LARGE_PART {
+            parts = LARGE_PARTS;
+        }
         let step = count.div_ceil(parts);
         let parts = count.div_ceil(step);
         let size = grid(parts * items);

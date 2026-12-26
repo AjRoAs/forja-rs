@@ -661,7 +661,7 @@ fn convolutions_of_every_shape_agree_with_the_cpu() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(31);
     let o = ConvOptions::default;
-    let cases: [(&[usize], &[usize], ConvOptions); 30] = [
+    let cases: [(&[usize], &[usize], ConvOptions); 31] = [
         (&[2, 50, 33, 47], &[52, 50, 3, 3], o().padding(&[1, 1])),
         (&[2, 50, 33, 47], &[49, 50, 2, 3], o().padding(&[0, 2])),
         (&[2, 50, 41, 46], &[52, 50, 3, 3], o().padding(&[2, 2]).dilation(&[2, 2])),
@@ -693,6 +693,8 @@ fn convolutions_of_every_shape_agree_with_the_cpu() {
         // The same with enough channels for the method of Winograd, and taps that not all phases have.
         (&[2, 30, 70, 73], &[26, 30, 7, 9], o().padding(&[2, 4]).stride(&[3, 3])),
         (&[2, 32, 803], &[40, 32, 15], o().padding(&[5]).stride(&[8])),
+        // A gradient of the kernel with enough items for one part, and enough windows for three.
+        (&[2, 256, 63, 61], &[256, 256, 3, 3], o().padding(&[1, 1]).stride(&[2, 2])),
         // 147 columns in the product of the gradient of the kernel.
         (&[8, 3, 120, 122], &[64, 3, 7, 7], o().padding(&[3, 3]).stride(&[2, 2])),
         // Few channels in each group, with more outputs than a work group takes, and pieces of the image.
