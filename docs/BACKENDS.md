@@ -688,11 +688,12 @@ Manda el número de filtros, porque la copia de una ventana se amortiza multipli
 
 | Camino | Cuándo | Cómo |
 |---|---|---|
-| Directo (`native/implicit.rs`) | de 8 a 128 filtros, con núcleo de más de un elemento | cada grupo trae sus ventanas a la memoria compartida y las multiplica con la instrucción de AMD que suma dos productos de `f16` en `f32` |
+| WMMA (`native/wave_conv.c`) | RDNA 3, 3x3x3 de paso y dilatación 1, 64 o 128 filtros y al menos 64 canales múltiplos de 16, desde 2²⁰ productos | agrupa los canales de cada píxel y lee de ahí los fragmentos de 16 valores, sin escribir las ventanas |
+| Directo (`native/implicit.rs`) | de 8 a 128 filtros, con núcleo de más de un elemento, excepto 3x3x3 de paso y dilatación 1 con más de 48 canales | cada grupo trae sus ventanas a la memoria compartida y las multiplica con la instrucción de AMD que suma dos productos de `f16` en `f32` |
 | Con copia (`native/half.rs`) | más de 128 filtros, o núcleos de hasta 9 posiciones que no van por el directo | escribe las ventanas y las multiplica rocBLAS o el kernel propio; en 1x1 sin salto ni relleno no hace falta copiar |
-| En `f32` | lo demás; también 3x3x3 de paso 1 con más de 48 canales, donde gana Winograd | los kernels de siempre |
+| En `f32` | lo demás, incluido 3x3x3 de paso 1 con más de 48 canales si no entra en WMMA | los kernels de siempre |
 
-`bf16` solo usa los dos últimos.
+`bf16` usa los mismos caminos salvo el directo de `implicit.rs`.
 
 La memoria liberada se guarda para reutilizarla. En CUDA y HIP los tensores se cortan de segmentos (2 MiB para los de hasta 1 MiB, 64 MiB para los de hasta 8 MiB, y uno propio para los mayores), y al soltarse se unen con sus vecinos libres, así que el hueco sirve para cualquier tamaño (`src/backend/native/pool.rs`). Antes un buffer solo servía para otro de su tamaño, y SD Turbo en `f32` ocupaba 10,1 GB en vez de 6,7. `Device::release_memory` devuelve los segmentos sin ningún tensor vivo: `MemoryUsage::idle` puede no llegar a 0. En OpenCL un buffer no se puede partir y sigue sirviendo solo para su tamaño. El límite de lo guardado es, en CUDA, HIP y OpenCL, el doble del máximo que el programa llegó a usar a la vez; en Vulkan, hasta ese máximo (antes, 512 MiB en todos, que sigue siendo el mínimo): cada `cuMemFree` espera a la GPU, y SD Turbo en `bf16` pasaba así 3,0 de cada 5,9 s. A cambio, el proceso no devuelve esa memoria a otros programas hasta que termina o le falta. En Vulkan, un buffer que se suelta sigue ocupando hasta que termina el trabajo en cola que lo usa, y mientras tanto se crean otros: SD Turbo pasaba así de 14 GB, y ahora ronda los 4,4. Si aun así se sueltan más de 512 MiB, forja-rs espera a la GPU antes de pedir otro. En navegadores, que no pueden esperar, se guardan 512 MiB como máximo.
 

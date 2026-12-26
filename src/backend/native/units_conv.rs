@@ -1,5 +1,5 @@
-//! Convolutions on the tensor cores of NVIDIA without a copy of the windows, for the machines without
-//! cuDNN: the product of [`units`] with a second matrix whose columns are read from the image.
+//! Convolutions on NVIDIA tensor cores and RDNA 3 matrix units without a copy of the windows:
+//! the product of [`units`] with a second matrix whose columns are read from the image.
 
 use super::cublas::{Dense, Types};
 use super::half::{dense, winograd_wins};
@@ -12,8 +12,19 @@ const WORK: usize = 1 << 20;
 
 impl Native {
     /// Whether [`Native::units_conv`] beats the other ways of a machine without cuDNN, from sweeps on an
-    /// RTX 5060 Ti.
+    /// RTX 5060 Ti and a Radeon 880M.
     pub(super) fn units_conv_pays(&self, c: &Convolution) -> bool {
+        if self.0.driver.wave_matrix() {
+            // One fragment must not cross a pixel. For fewer taps or many filters
+            // the extra reads by each wave cost more than copying the windows.
+            return c.c >= 64
+                && c.c.is_multiple_of(16)
+                && matches!(c.out, 64 | 128)
+                && c.kernel == [3; 3]
+                && c.stride == [1; 3]
+                && c.dilation == [1; 3]
+                && c.products() >= WORK;
+        }
         // Fewer filters leave most of a tile empty.
         if c.out < 32 || c.products() < WORK {
             return false;
@@ -35,7 +46,11 @@ impl Native {
         types: Types,
         c: &Convolution,
     ) -> Option<Buf> {
-        if self.0.driver.instruction() != Some(Instruction::Tensor) || c.groups != 1 || !c.fits() {
+        let wave = self.0.driver.wave_matrix();
+        if (!wave && self.0.driver.instruction() != Some(Instruction::Tensor))
+            || c.groups != 1
+            || !c.fits()
+        {
             return None;
         }
         let (four, per) = if types.tf32 { (4, 1) } else { (8, 2) };
@@ -68,9 +83,31 @@ impl Native {
             })
         };
         let (image, filters) = (make("image", "IMAGE")?, make("filters", "FILTERS")?);
-        let tile = tensor_tile(c.n, c.out, plane);
-        let name = format!("units_windows_{}_{}_{shape}", tile.rows, tile.cols);
+        let tile = if wave {
+            units::Tile {
+                rows: 64,
+                cols: 256,
+                team: 256,
+            }
+        } else {
+            tensor_tile(c.n, c.out, plane)
+        };
+        let prefix = if wave { "wave" } else { "units" };
+        let name = format!("{prefix}_windows_{}_{}_{shape}", tile.rows, tile.cols);
         let product = self.kernel_named(&name, |name| {
+            if wave {
+                let body = include_str!("wave_conv.c");
+                let source = format!(
+                    "{defines}{}\n{}\n#define CONV {name}\n{body}",
+                    prelude(types, 256),
+                    include_str!("wave.c")
+                );
+                return Kernel {
+                    name: name.into(),
+                    c: Some(source),
+                    ..Default::default()
+                };
+            }
             let text = tile.text(name, [true; 2]);
             let c = format!(
                 "#define WINDOWS\n{defines}{}\n{text}\n",

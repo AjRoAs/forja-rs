@@ -697,6 +697,40 @@ fn windows_of_whole_numbers_are_exact() {
     }
 }
 
+/// The last wave spans the end of an odd volume. Keep the sums small enough for BF16.
+#[test]
+fn half_volume_windows() {
+    let _alone = alone();
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(27);
+    let mut whole = |s: &[usize]| Tensor::randn(s, &mut rng, &cpu).round().clamp(-1., 1.);
+    let x = whole(&[2, 64, 5, 13, 25]);
+    let w = whole(&[64, 64, 3, 3, 3]);
+    let opts = ConvOptions::default().padding(&[1, 1, 1]);
+    let want = no_grad(|| x.conv(&w, &opts)).round();
+    for dev in devices().into_iter().filter(|d| d.id().starts_with("hip:")) {
+        for ty in HALVES {
+            let (a, b) = (x.to_device(&dev).to_dtype(ty), w.to_device(&dev).to_dtype(ty));
+            let (y, report) = forja::profile::Profile::new(&dev).run(|| no_grad(|| a.conv(&b, &opts))).unwrap();
+            let wave = report.kernels.iter().any(|k| k.kernel.starts_with("wave_windows"));
+            if dev.name().contains("880M") && dev.half_products(ty) {
+                assert!(wave, "{report}");
+            }
+            if wave {
+                let expected = want.to_dtype(ty).to_vec();
+                assert_eq!(y.shape(), want.shape());
+                let got = y.to_vec();
+                // WMMA rounds during accumulation: cancellation leaves up to 6.56e-6
+                // on the 880M. Every nonzero integer must still match exactly.
+                let wrong = got.iter().zip(&expected).find(|&(&g, &w)| {
+                    if w == 0.0 { g.is_nan() || g.abs() > 1e-5 } else { g != w }
+                });
+                assert_eq!(wrong, None, "{ty:?} on {dev:?}");
+            }
+        }
+    }
+}
+
 /// The steps of large recurrent layers in TF32 keep three digits of each sequence, whatever the size of its first state.
 #[test]
 fn recurrent_steps_in_tf32() {
