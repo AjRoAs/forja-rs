@@ -651,7 +651,7 @@ Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva
 | Dispositivo | Con qué | `f16`, `bf16` | TF32 |
 |---|---|---|---|
 | CUDA | cuBLAS (productos) y cuDNN (convoluciones y gradientes) | ✅ | ✅ |
-| HIP | rocBLAS: productos, y convoluciones sin grupos hacia delante ([cuáles](#convoluciones-en-f16-en-hip)) | ✅ | |
+| HIP | rocBLAS o kernels propios en RDNA 3: productos y convoluciones sin grupos hacia delante ([cuáles](#convoluciones-en-f16-en-hip)) | ✅ | |
 | Vulkan | matrices cooperativas (`VK_KHR_cooperative_matrix`): productos, y convoluciones sin grupos hacia delante ([cuáles](#convoluciones-en-las-unidades-de-matrices-de-vulkan)) | ✅ | ✅ |
 | OpenCL en NVIDIA (Ampere o posterior), y CUDA sin cuBLAS | kernels propios (`native/units.c`): productos, y convoluciones sin grupos hacia delante | ✅ | ✅ |
 | Los demás | se calcula en `f32` | | |
@@ -660,7 +660,8 @@ Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva
 - **Kernels propios para los *tensor cores*:** `native/units.c` usa la instrucción `mma.sync` escrita en ensamblador, que aceptan NVRTC y el compilador de OpenCL de NVIDIA. El PTX va incrustado (`assets/cuda/units.ptx`, para `compute_80`; lo rehace `build_units_ptx`), porque sin cuBLAS casi nunca hay NVRTC.
   - **Velocidad:** en matrices `f16` y `bf16` de 2048 tarda 1,25-1,3 veces lo que cuBLAS; en una de 16384x1024 por 1024x4096, 1,07 veces (RTX 5060 Ti, medida orientativa). Por eso cuBLAS va primero si está.
   - **Convoluciones** (`native/units_conv.c`): la imagen se copia una vez con los canales de cada posición juntos, y las ventanas se leen de ahí sin copiarlas. Se usa sin cuDNN, desde 32 filtros. Con más de 256 canales o filtros, el 3x3 de paso 1 va por Winograd en `f32`; en CUDA con cuBLAS, los demás núcleos de 2 a 9 posiciones copian las ventanas. El kernel se compila para cada forma, así que en CUDA hace falta NVRTC.
-  - **`FORJA_OWN_PRODUCTS=1`** los elige aunque haya biblioteca, para probarlos o medirlos. En HIP activa los de AMD, que por ahora no están probados en su forma actual y sin esa variable no se usan.
+  - **`FORJA_OWN_PRODUCTS=1`** los elige aunque haya biblioteca, para probarlos o medirlos.
+- **HIP sin rocBLAS:** si el controlador identifica la arquitectura como `gfx11` (probado en la Radeon 880M), `native/wave.c` usa WMMA con suma en `f32` a partir de 128 filas y columnas y con eje interior múltiplo de 16. Para los demás tamaños, `native/units.c` suma pares de productos. No se usa el mismo reparto en RDNA 4: cambió el formato de los operandos. En HIP `set_tf32(true)` devuelve `false` incluso al forzar los kernels propios.
 - **`f32` exacto en CUDA:** los productos grandes con un eje interior de 128 o más van por cuBLAS, salvo los lotes de varias matrices con 2^19 valores de resultado o más y al menos 128 columnas, en los que ganan los kernels de forja-rs. En convoluciones casi siempre ganan los kernels de forja-rs; cuDNN hace las de un canal por grupo en dos ejes, hacia delante. Con TF32 y en media precisión es al revés: cuDNN hace todas menos las de núcleo 3 en las que gana Winograd (TF32) y algunos gradientes.
 - **Siempre los mismos bits:** cuDNN tiene motores que pueden dar otros en cada ejecución. forja-rs no los usa, porque un entrenamiento reanudado tiene que coincidir con uno seguido. PyTorch sí los usa, y por eso algunos gradientes en `f32` con paso mayor que 1 son más lentos aquí.
 - **Vulkan:** hacen falta teselas de 16x16 con operandos `f16` y suma `f32`. Probado en una RTX 5060 Ti y en una Radeon 880M. Los valores de `bf16` y `f32` no caben en `f16`, así que cada fila y cada columna se divide por una potencia de dos y el resultado se multiplica por ella.
@@ -688,7 +689,7 @@ Manda el número de filtros, porque la copia de una ventana se amortiza multipli
 | Camino | Cuándo | Cómo |
 |---|---|---|
 | Directo (`native/implicit.rs`) | de 8 a 128 filtros, con núcleo de más de un elemento | cada grupo trae sus ventanas a la memoria compartida y las multiplica con la instrucción de AMD que suma dos productos de `f16` en `f32` |
-| Con copia (`native/half.rs`) | más de 128 filtros, o núcleos de hasta 9 posiciones que no van por el directo | escribe las ventanas y las multiplica rocBLAS |
+| Con copia (`native/half.rs`) | más de 128 filtros, o núcleos de hasta 9 posiciones que no van por el directo | escribe las ventanas y las multiplica rocBLAS o el kernel propio; en 1x1 sin salto ni relleno no hace falta copiar |
 | En `f32` | lo demás; también 3x3x3 de paso 1 con más de 48 canales, donde gana Winograd | los kernels de siempre |
 
 `bf16` solo usa los dos últimos.

@@ -413,6 +413,10 @@ pub trait Driver: Send + Sync {
     fn pairs(&self) -> bool {
         self.instruction() == Some(Instruction::Pairs)
     }
+    /// RDNA 3 wave32 matrix instruction. RDNA 4 uses another fragment layout.
+    fn wave_matrix(&self) -> bool {
+        false
+    }
 }
 
 /// A card as another one of its API names it: by its context in CUDA, by its number in HIP.
@@ -1126,7 +1130,8 @@ impl Backend for Native {
         self.units().is_some()
     }
     fn set_tf32(&self, on: bool) -> bool {
-        let can = self.units().is_some_and(|u| u.tf32());
+        // AMD's packed instructions read pairs of 16-bit values, never TF32 words.
+        let can = !self.0.driver.pairs() && self.units().is_some_and(|u| u.tf32());
         self.0.tf32.store(on && can, Ordering::Relaxed);
         can
     }

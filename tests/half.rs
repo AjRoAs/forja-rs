@@ -156,6 +156,9 @@ fn a_command_line_turns_tf32_on() {
             forja::Setup::from_args(&mut args).unwrap().describe()
         };
         let can = dev.set_tf32(true);
+        if dev.id().starts_with("hip:") {
+            assert!(!can, "HIP has no TF32 kernel: {}", dev.name());
+        }
         dev.set_tf32(false);
         assert!(setup("f32").contains("products in F32"));
         assert!(!dev.tf32());
@@ -503,7 +506,7 @@ fn products_of_whole_numbers_are_exact() {
     let mut rng = Rng::new(77);
     let cpu = Device::cpu();
     let mut whole = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu).round().clamp(-1.0, 1.0);
-    let sizes = [[1, 1500, 130, 1411], [1, 37, 3001, 50], [3, 129, 70, 257], [1, 512, 256, 512], [2, 16, 1024, 8], [1, 1, 40, 900]];
+    let sizes = [[1, 1500, 130, 1411], [1, 37, 3001, 50], [3, 129, 70, 257], [1, 512, 256, 512], [2, 133, 1040, 257], [2, 16, 1024, 8], [1, 1, 40, 900]];
     for [batch, m, k, n] in sizes {
         for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
             let side = |rows: usize, cols: usize, t: bool| if t { [batch, cols, rows] } else { [batch, rows, cols] };

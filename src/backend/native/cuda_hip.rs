@@ -628,6 +628,9 @@ impl Driver for Gpu {
         let _free = self.unheld();
         self.solver.get_or_init(solver::Solver::open).as_ref()
     }
+    fn wave_matrix(&self) -> bool {
+        self.rtc.as_ref().is_some_and(|(_, target)| target.contains(" gfx11"))
+    }
     fn instruction(&self) -> Option<Instruction> {
         match self.api {
             "HIP" => Some(Instruction::Pairs),

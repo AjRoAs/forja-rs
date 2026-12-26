@@ -55,8 +55,7 @@ impl Native {
         if !own && let Some(blas) = driver.blas() {
             return Some(Units::Library(blas));
         }
-        // Those of AMD have not been run in their present form: only for who asks for them.
-        (driver.instruction()? == Instruction::Tensor || own).then_some(Units::Own)
+        (driver.instruction()? == Instruction::Tensor || driver.wave_matrix()).then_some(Units::Own)
     }
 
     /// `C = A B` of `batch` matrices of `m x k` by `k x n` with the kernels of this file: into a place, or else
@@ -69,9 +68,16 @@ impl Native {
         [batch, m, k, n]: [usize; 4],
     ) -> Option<Buf> {
         let amd = self.0.driver.instruction() == Some(Instruction::Pairs);
-        let tile = pick(if amd { &PAIRS } else { &TENSOR }, batch, m, n);
+        let wmma = amd && m >= 128 && n >= 128 && k.is_multiple_of(16);
+        let tile = if wmma {
+            TENSOR[0]
+        } else {
+            pick(if amd { &PAIRS } else { &TENSOR }, batch, m, n)
+        };
         // A small result with a long inner axis: parts of it at once, summed afterwards.
         let parts = match into {
+            // 64 groups fill the 880M. Splitting a 1024 square costs a second pass in F32.
+            _ if wmma && tile.count(batch, m, n) >= 64 => 1,
             Some(_) => 1,
             None => (MIN_TILES / tile.count(batch, m, n).max(1)).clamp(1, k.div_ceil(LEAST_PART)),
         };
@@ -107,7 +113,21 @@ impl Native {
             },
             along[1],
         );
-        let kernel = self.kernel_named(&name(types, &tile, along), |_| tile.kernel(types, along));
+        let kernel = if wmma {
+            let name = format!("wave_{}", name(types, &tile, along));
+            self.kernel_named(&name, |n| {
+                let header = prelude(types, tile.team);
+                let body = include_str!("wave.c");
+                let [a, b] = along.map(u8::from);
+                Kernel {
+                    name: n.into(),
+                    c: Some(format!("{header}\n{body}\nWAVE({n}, {a}, {b})")),
+                    ..Default::default()
+                }
+            })
+        } else {
+            self.kernel_named(&name(types, &tile, along), |_| tile.kernel(types, along))
+        };
         let kernel = kernel.expect("a card with the instruction has its kernels");
         self.launch_tiles(kernel, &tile, to, [a, b, out], [batch, m, k, n], part, []);
         drop((kept_a, kept_b));
