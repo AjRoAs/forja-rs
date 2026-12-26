@@ -93,8 +93,30 @@ Para 4B y 8B hace falta bajar la precisión:
 
 Esa decisión es de Alberto (t_1b8355c6, t_3f53b140).
 
+## Después: techo propio de `Q4_K` y tabla al día
+
+Tarjeta t_d1d79899, 26-12-2026. Prueba mínima de cada formato con 16 warps, leyendo de la memoria del grupo y guardando en ella como `tiles`. Ciclos por tesela, orientativos (sin la máquina en silencio):
+
+| Formato | Solo cálculo | Con lecturas y escrituras en la memoria del grupo | `tiles` |
+|---|---:|---:|---:|
+| `Q8_0` | 14,5 | 15,4 | 18,35 |
+| `Q4_K` | 15,8 | 15,9 | 19,5 |
+| `Q4_K` sin sus mínimos | 14,3 | 14,3 | — |
+| `Q6_K` | 26,9 | 27,3 | 33,2 |
+
+Los mínimos de `Q4_K` cuestan alrededor de 1,5 ciclos.
+
+Velocidad con `bench_quiet --final --all`, mediana de 3 rondas. El techo pone los productos a los ciclos de la segunda columna, a 2,6 GHz, y deja el resto del prompt como está hoy:
+
+| Modelo | forja | llama.cpp | Proporción | Techo exacto | Parte del techo |
+|---|---:|---:|---:|---:|---:|
+| 0.6B `Q8_0` | 30273 | 32027 | **0,95** | 1,13 | 84 % |
+| 4B `Q4_K_M` | 4556 | 6857 | **0,66** | 0,79 | 84 % |
+| 8B `Q8_0` | 2691 | 4111 | **0,65** | 0,76 | 86 % |
+
+Las tablas de arriba son anteriores a estas mejoras: el resto del prompt tarda ahora 5,1 / 12,6 / 18,4 ms, contra 5,7 / 21,7 / 27,3.
+
 ## Lo que no se ha medido
 
-- Techos propios de `Q4_K` (sus mínimos suman una `fma` por octavo): se usó el paso de `Q8_0`.
 - Ningún esquema de 2 o 1 byte se ha medido dentro de `tiles` ya afinado: lo de E es una extrapolación con el coste de traer datos de hoy.
 - Perfiles nsys tomados antes de 208eea7, escalados ×0,94 en `Q8_0` y `Q6_K` según lo medido en esa tarjeta.

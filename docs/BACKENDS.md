@@ -410,6 +410,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 | `add_rms_norm` | la suma residual y la `rms_norm` que la lee; lo pide la fusión, no el modelo | | ✅ | |
 | `upload_with` | subir lo que llega por trozos, como los pesos de un archivo, sin copias intermedias | | CUDA | |
 | `matmul_packed_each` | hasta 3 productos de las mismas activaciones, como q, k y v | | CUDA y GPU con memoria propia | |
+| `matmul_packed_swiglu` | los productos con dos matrices de pesos y el `swiglu` de ambos | | CUDA, más de 64 filas | |
 | `rope` | recortes, cuatro productos, dos sumas y unión | ✅ | ✅ | ✅ |
 | `swiglu` | sigmoide y dos productos | ✅ | ✅ | ✅ |
 | `gated_delta` | por cada paso, siete operaciones: olvidar, leer con la clave, corregir y leer con la consulta | ✅ | ✅ | ✅ |
