@@ -16,13 +16,19 @@ const TASK: usize = 1 << 16;
 
 type Lanes = [f32; UNITS];
 
+/// Weights of an input for [`UNITS`] outputs, in one cache line. A vector of plain arrays begins anywhere, and then each
+/// load takes two lines, all the way from the second cache.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Line(Lanes);
+
 /// `[directions, rows, columns]` in panels of [`UNITS`] outputs: `[directions, panels, gates, inputs]`.
 struct Panels {
     gates: usize,
     inputs: usize,
     /// Of one direction.
     count: usize,
-    values: Vec<Lanes>,
+    values: Vec<Line>,
 }
 
 impl Panels {
@@ -30,27 +36,37 @@ impl Panels {
     /// `[directions, inputs, n]`.
     fn new(w: &[f32], dirs: usize, gates: usize, n: usize, inputs: usize, turned: bool) -> Panels {
         let count = n.div_ceil(UNITS);
-        let mut values = vec![[0.0; UNITS]; dirs * count * gates * inputs];
+        let mut values = vec![Line([0.0; UNITS]); dirs * count * gates * inputs];
         for (at, to) in values.chunks_mut(inputs.max(1)).enumerate() {
             let (gate, panel, dir) = (at % gates, at / gates % count, at / gates / count);
             let w = &w[dir * gates * n * inputs..];
-            for lane in 0..UNITS.min(n - panel * UNITS) {
-                let unit = panel * UNITS + lane;
+            let (first, lanes) = (panel * UNITS, UNITS.min(n - panel * UNITS));
+            if turned {
                 for (j, to) in to.iter_mut().enumerate() {
-                    to[lane] = if turned { w[j * n + unit] } else { w[(gate * n + unit) * inputs + j] };
+                    to.0[..lanes].copy_from_slice(&w[j * n + first..][..lanes]);
+                }
+                continue;
+            }
+            // By blocks of columns, so that the lines that are written stay in the first cache.
+            for (block, to) in to.chunks_mut(UNITS).enumerate() {
+                for lane in 0..lanes {
+                    let from = &w[(gate * n + first + lane) * inputs + block * UNITS..][..to.len()];
+                    for (to, &w) in to.iter_mut().zip(from) {
+                        to.0[lane] = w;
+                    }
                 }
             }
         }
         Panels { gates, inputs, count, values }
     }
-    fn of(&self, dir: usize, panel: usize, gate: usize) -> &[Lanes] {
+    fn of(&self, dir: usize, panel: usize, gate: usize) -> &[Line] {
         &self.values[((dir * self.count + panel) * self.gates + gate) * self.inputs..][..self.inputs]
     }
 }
 
 /// `sum_j panel[j] * x[b][j]` for `B` rows.
 #[inline(always)]
-fn product<const FMA: bool, const B: usize>(panel: &[Lanes], x: [&[f32]; B]) -> [Lanes; B] {
+fn product<const FMA: bool, const B: usize>(panel: &[Line], x: [&[f32]; B]) -> [Lanes; B] {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx512f") {
         // SAFETY: the CPU has the instruction set.
@@ -68,7 +84,7 @@ fn product<const FMA: bool, const B: usize>(panel: &[Lanes], x: [&[f32]; B]) -> 
         for b in 0..B {
             let v = x[b][j];
             for i in 0..UNITS {
-                acc[b][i] = if FMA { w[i].mul_add(v, acc[b][i]) } else { acc[b][i] + w[i] * v };
+                acc[b][i] = if FMA { w.0[i].mul_add(v, acc[b][i]) } else { acc[b][i] + w.0[i] * v };
             }
         }
     }
@@ -79,7 +95,7 @@ fn product<const FMA: bool, const B: usize>(panel: &[Lanes], x: [&[f32]; B]) -> 
 /// wait for the one before. From arrays the compiler left the sums in memory, and took up to ten times longer.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-fn product_512<const B: usize, const S: usize>(panel: &[Lanes], x: [&[f32]; B]) -> [Lanes; B] {
+fn product_512<const B: usize, const S: usize>(panel: &[Line], x: [&[f32]; B]) -> [Lanes; B] {
     use std::arch::x86_64::*;
     let x = x.map(|x| &x[..panel.len()]);
     let mut acc = [[_mm512_setzero_ps(); B]; S];
@@ -93,7 +109,7 @@ fn product_512<const B: usize, const S: usize>(panel: &[Lanes], x: [&[f32]; B]) 
             }
             // SAFETY: `j + k` is below the length of the panel and of each `x`.
             unsafe {
-                let w = _mm512_loadu_ps(panel.get_unchecked(j + k).as_ptr());
+                let w = _mm512_load_ps(panel.get_unchecked(j + k).0.as_ptr());
                 for b in 0..B {
                     acc[b] = _mm512_fmadd_ps(w, _mm512_set1_ps(*x[b].get_unchecked(j + k)), acc[b]);
                 }
@@ -115,7 +131,7 @@ fn product_512<const B: usize, const S: usize>(panel: &[Lanes], x: [&[f32]; B]) 
 
 /// [`product`] for up to [`ROWS`] rows, which `x(b)` gives.
 #[inline(always)]
-fn products<'a, const FMA: bool>(panel: &[Lanes], rows: usize, x: impl Fn(usize) -> &'a [f32]) -> [Lanes; ROWS] {
+fn products<'a, const FMA: bool>(panel: &[Line], rows: usize, x: impl Fn(usize) -> &'a [f32]) -> [Lanes; ROWS] {
     let mut out = [[0.0; UNITS]; ROWS];
     if rows == ROWS {
         return product::<FMA, ROWS>(panel, [x(0), x(1), x(2), x(3), x(4), x(5), x(6), x(7)]);
@@ -154,12 +170,11 @@ fn tanh(x: f32) -> f32 {
 /// Up to [`UNITS`] values, and 0 for the missing ones.
 #[inline(always)]
 fn load(from: &[f32], at: usize, len: usize) -> Lanes {
-    let mut v = [0.0; UNITS];
     if len == UNITS {
-        v.copy_from_slice(&from[at..at + UNITS]);
-    } else {
-        v[..len].copy_from_slice(&from[at..at + len]);
+        return *from[at..].first_chunk().expect("as many as units");
     }
+    let mut v = [0.0; UNITS];
+    v[..len].copy_from_slice(&from[at..at + len]);
     v
 }
 
@@ -173,6 +188,9 @@ struct Step<'a> {
     /// and the gradient of its outputs and last states.
     given: [&'a [f32]; 2],
     out: &'a Ptr,
+    /// What the products of the step multiply, the same number of values for each sequence, one after another. In the
+    /// result they are a whole sequence apart, often a power of two, and pushed each other out of the first cache.
+    near: &'a [f32],
 }
 
 impl Step<'_> {
@@ -187,7 +205,11 @@ impl Step<'_> {
     fn store(&self, at: usize, v: &Lanes, len: usize) {
         assert!(at + len <= self.r.words().max(self.r.grad_words()));
         // SAFETY: as above.
-        unsafe { self.out.part(at, len).copy_from_slice(&v[..len]) };
+        let to = unsafe { self.out.part(at, len) };
+        match <&mut Lanes>::try_from(&mut *to) {
+            Ok(whole) => *whole = *v,
+            Err(_) => to.copy_from_slice(&v[..len]),
+        }
     }
 
     #[inline(always)]
@@ -196,16 +218,13 @@ impl Step<'_> {
         let (n, all, g) = (r.hidden, r.sequences(), r.cell.gates());
         let ([z, bias], first) = (self.given, panel * UNITS);
         let len = UNITS.min(n - first);
-        let (t, before) = (r.at(dir, self.step), self.step.checked_sub(1).map(|s| r.at(dir, s)));
+        let t = r.at(dir, self.step);
         for b0 in (0..r.batch).step_by(ROWS) {
             let rows = ROWS.min(r.batch - b0);
-            let state = |b: usize| {
-                let row = dir * r.batch + b0 + b;
-                before.map_or((all * (r.time + 2) + row) * n, |t| (row * r.time + t) * n)
-            };
+            let state = |b: usize| &self.near[(dir * r.batch + b0 + b) * n..][..n];
             let mut v = [[[0.0; UNITS]; ROWS]; 4];
             for (gate, v) in v.iter_mut().enumerate().take(g) {
-                *v = products::<FMA>(self.w.of(dir, panel, gate), rows, |b| self.read(state(b), n));
+                *v = products::<FMA>(self.w.of(dir, panel, gate), rows, state);
                 let bias = load(bias, (2 * dir * g + gate) * n + first, len);
                 for v in &mut v[..rows] {
                     for i in 0..UNITS {
@@ -235,7 +254,7 @@ impl Step<'_> {
                     }
                     Cell::Gru => {
                         let (zr, zk, zn) = (from(0), from(1), from(2));
-                        let old = load(self.read(state(b), n), first, len);
+                        let old = load(state(b), first, len);
                         let (mut reset, mut keep, mut now) = (h, h, h);
                         for i in 0..UNITS {
                             reset[i] = sigmoid(zr[i] + v[0][b][i]);
@@ -288,27 +307,15 @@ impl Step<'_> {
         let (n, all, g) = (r.hidden, r.sequences(), r.cell.gates());
         let ([kept, grad], first) = (self.given, panel * UNITS);
         let len = UNITS.min(n - first);
-        let after = (self.step < r.time).then(|| r.at(dir, self.step));
+        let after = self.step < r.time;
         let states = all * r.time * g * n;
         let extra = states + 3 * all * n;
-        let mut inputs = [const { Vec::new() }; ROWS];
         for b0 in (0..r.batch).step_by(ROWS) {
             let rows = ROWS.min(r.batch - b0);
             let mut carry = [[0.0; UNITS]; ROWS];
-            if let Some(t) = after {
-                let slopes = |b: usize| (dir * r.batch + b0 + b) * r.time + t;
-                if r.cell == Cell::Gru {
-                    // What reached the product of the last gate went through the reset gate.
-                    for (b, x) in inputs.iter_mut().enumerate().take(rows) {
-                        x.clear();
-                        x.extend_from_slice(self.read(slopes(b) * g * n, 2 * n));
-                        x.extend_from_slice(self.read(extra + slopes(b) * n, n));
-                    }
-                    carry = products::<FMA>(self.w.of(dir, panel, 0), rows, |b| &inputs[b]);
-                } else {
-                    let row = |b: usize| self.read(slopes(b) * g * n, g * n);
-                    carry = products::<FMA>(self.w.of(dir, panel, 0), rows, row);
-                }
+            if after {
+                let row = |b: usize| &self.near[(dir * r.batch + b0 + b) * g * n..][..g * n];
+                carry = products::<FMA>(self.w.of(dir, panel, 0), rows, row);
             }
             for (b, &reached) in carry[..rows].iter().enumerate() {
                 let row = dir * r.batch + b0 + b;
@@ -320,7 +327,7 @@ impl Step<'_> {
                         to[i] += v[i];
                     }
                 };
-                if r.cell == Cell::Gru && after.is_some() {
+                if r.cell == Cell::Gru && after {
                     add(&mut dh, &load(self.read(direct, len), 0, len));
                 }
                 let Some(step) = self.step.checked_sub(1) else {
@@ -333,7 +340,7 @@ impl Step<'_> {
                 let t = r.at(dir, step);
                 let place = row * r.time + t;
                 add(&mut dh, &load(grad, place * n + first, len));
-                if after.is_none() {
+                if !after {
                     add(&mut dh, &load(grad, (all * r.time + row) * n + first, len));
                 }
                 let before = |start: usize, own: usize| match step.checked_sub(1) {
@@ -370,8 +377,8 @@ impl Step<'_> {
                         let (c, old) = (load(kept, cells + place * n + first, len), before(all * (r.time + 3), cells));
                         let (i_, f, g_, o) = (trace(0), trace(1), trace(2), trace(3));
                         let mut dc = match after {
-                            Some(_) => load(self.read(c_first, len), 0, len),
-                            None => load(grad, (all * (r.time + 1) + row) * n + first, len),
+                            true => load(self.read(c_first, len), 0, len),
+                            false => load(grad, (all * (r.time + 1) + row) * n + first, len),
                         };
                         let mut d = [[0.0; UNITS]; 4];
                         for i in 0..UNITS {
@@ -429,8 +436,15 @@ pub(super) fn recurrent(z: &[f32], w: &[f32], bias: &[f32], state: [&[f32]; 2], 
             states[(k + 1) * len..][..len].copy_from_slice(&from[..len]);
         }
         let out = Ptr(out.as_mut_ptr());
+        let mut near = Vec::with_capacity(all * n);
         for step in 0..r.time {
-            Step { r, step, w: &panels, given: [z, bias], out: &out }.run(false);
+            near.clear();
+            for row in 0..all {
+                let at = step.checked_sub(1).map_or(all * (r.time + 2) + row, |s| row * r.time + r.at(row / r.batch, s));
+                // SAFETY: a state of the result, written before this step, and no task is running.
+                near.extend_from_slice(unsafe { out.part(at * n, n) });
+            }
+            Step { r, step, w: &panels, given: [z, bias], out: &out, near: &near }.run(false);
         }
     })
 }
@@ -440,8 +454,25 @@ pub(super) fn recurrent_grad(kept: &[f32], w: &[f32], grad: &[f32], r: Recurrenc
     let panels = Panels::new(w, r.dirs, 1, n, r.cell.gates() * n, true);
     typed(r.grad_words(), |out: &mut [f32]| {
         let out = Ptr(out.as_mut_ptr());
+        let (all, g) = (r.sequences(), r.cell.gates());
+        let extra = all * (r.time * g + 3);
+        let mut near = Vec::with_capacity(all * g * n);
         for step in (0..=r.time).rev() {
-            Step { r, step, w: &panels, given: [kept, grad], out: &out }.run(true);
+            near.clear();
+            for row in (0..all).filter(|_| step < r.time) {
+                let place = row * r.time + r.at(row / r.batch, step);
+                // SAFETY: gradients of the step after this one, already written, and no task is running.
+                unsafe {
+                    if r.cell == Cell::Gru {
+                        // What reached the product of the last gate went through the reset gate.
+                        near.extend_from_slice(out.part(place * g * n, 2 * n));
+                        near.extend_from_slice(out.part((extra + place) * n, n));
+                    } else {
+                        near.extend_from_slice(out.part(place * g * n, g * n));
+                    }
+                }
+            }
+            Step { r, step, w: &panels, given: [kept, grad], out: &out, near: &near }.run(true);
         }
     })
 }
