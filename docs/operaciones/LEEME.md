@@ -81,7 +81,8 @@ python scripts/ops_ggml.py LLAMA_CPP target/release/examples/ggml cuda:0 cuda
   con pesos cuantizados, así que los resultados se comparan con un margen del 5 % del mayor. `MXFP4` en CUDA pasa de ese margen desde
   unas 30 filas (0,1 del mayor en una capa): sale como «distinto». Todo apunta a ggml, porque forja coincide con ggml en la CPU
   (5e-7) y en Vulkan (4e-3).
-- **Falta la Radeon 880M:** su controlador se colgó el 25-12-2026 a las 10:37 y hace falta reiniciar. Sin medir: Burn y ggml en Vulkan.
+- **Vulkan en la Radeon 880M:** ggml b13548 y forja (`c2f8bd4`) en `gpu:1`, ambos RADV GFX1150, dos rondas el 26-12-2026.
+  `python scripts/ops_ggml.py LLAMA_CPP target/release/examples/ggml gpu:1 vulkan-880m`. Falta Burn.
 
 ## PyTorch en la Radeon 880M
 
