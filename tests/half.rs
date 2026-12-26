@@ -146,7 +146,7 @@ fn tf32_keeps_three_digits_and_is_off_at_first() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 #[test]
 fn a_command_line_turns_tf32_on() {
     let _alone = alone();
@@ -461,7 +461,7 @@ fn slices_of_half_precision() {
 
 /// Where a device says that it multiplies in half precision, tensors of that type take that way by
 /// themselves, and `F32` does with TF32 on. Results rounded to 11 bits give it away.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 #[test]
 fn the_fast_way_is_taken_without_asking() {
     use forja::profile::Profile;
@@ -530,7 +530,7 @@ fn products_of_whole_numbers_are_exact() {
 /// Weights as they are stored go to the matrix units of Vulkan without a copy of them: any number of
 /// rows, blocks that share scales, and values far from 1 on both sides.
 #[test]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn quantized_weights_in_tf32() {
     use DType::*;
     let _alone = alone();

@@ -443,8 +443,9 @@ fn runs_of_bytes_need_no_conversion() {
             // Of a middle axis: not a run.
             assert_eq!(x.narrow(1, 4, 8).to_vec_i32(), (0..4).flat_map(|r| want[r * 37 + 4..][..8].to_vec()).collect::<Vec<_>>());
         }
-        let mask = all.reshape(&[148]).to_dtype(DType::Bool);
+        #[cfg(feature = "std")]
         if ["cuda", "hip", "opencl", "gpu"].iter().any(|k| dev.id().starts_with(k)) {
+            let mask = all.reshape(&[148]).to_dtype(DType::Bool);
             let (_, report) = forja::profile::Profile::new(dev).run(|| mask.narrow(0, 8, 5).device().sync().unwrap()).unwrap();
             let ran: usize = report.kernels.iter().map(|k| k.launches as usize).sum();
             assert_eq!(ran, 1, "{:?} on {dev:?}", report.kernels);

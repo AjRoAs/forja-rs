@@ -783,6 +783,7 @@ fn prompts_keep_their_digits() {
 
 /// A sum and its normalization, together and apart, also when somebody else reads the sum.
 #[test]
+#[cfg(feature = "std")]
 fn a_sum_and_its_norm_keep_their_bits() {
     let cpu = Device::cpu();
     for dev in devices() {

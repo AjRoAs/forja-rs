@@ -422,6 +422,7 @@ mod tests {
 
     #[cfg(any(feature = "native", feature = "gpu"))]
     #[test]
+    #[cfg(any(feature = "native", feature = "gpu"))]
     fn items_of_copies_too() {
         let mut copy = bits_not().clone();
         assert_eq!([false, true].map(|w| items(&copy, 9, w)), [Some(3); 2]);

@@ -311,6 +311,7 @@ fn old_gradients_do_not_count_again() {
 
 /// The composed update gives the same numbers, so only the kernels tell whether it ran.
 #[test]
+#[cfg(feature = "std")]
 fn one_pass_per_step() {
     let kernels = ["cuda", "hip", "opencl", "gpu"];
     for dev in devices()

@@ -119,7 +119,12 @@ fn left<const F: bool>(t: f32, a: f32, b: f32) -> f32 {
     let e = a - b;
     let y = e - a;
     let lost = (a - (e - y)) + (-b - y);
-    let left = ma::<F>(-e, e, t);
+    // Without a fused multiply-add the square has to stay whole until it is taken away.
+    let left = if F {
+        ma::<F>(-e, e, t)
+    } else {
+        (f64::from(t) - f64::from(e) * f64::from(e)) as f32
+    };
     sel(e.abs() < 1e18, left - 2.0 * e * lost, left)
 }
 

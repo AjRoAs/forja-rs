@@ -2,8 +2,12 @@
 //! lengths, zeros, infinities and NaN, on every device.
 #![cfg_attr(target_arch = "wasm32", allow(unused_imports, dead_code))]
 
-use forja::loss::{self, CrossEntropy, Reduction};
-use forja::{DType, Device, Rng, Status, Tensor, no_grad};
+#[cfg(feature = "std")]
+use forja::loss::CrossEntropy;
+use forja::loss::{self, Reduction};
+#[cfg(feature = "std")]
+use forja::no_grad;
+use forja::{DType, Device, Rng, Status, Tensor};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -433,7 +437,7 @@ fn einsum_takes_diagonals() {
 
 /// The composed forms give the same numbers, so only the kernels tell whether they ran.
 #[test]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn one_pass_each() {
     let kernels = ["cuda", "hip", "opencl", "gpu"];
     for dev in devices()
