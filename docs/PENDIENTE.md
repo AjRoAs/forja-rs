@@ -138,6 +138,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **JAX en la CPU:** Adan y Lion (de 4,6 a 7 veces), `svd` de muchas matrices pequeñas (unas 3) y transponer `f16` y `bf16` (2,5).
    - **CuPy:** ordenar 4 millones (2,5 veces) y `solve`, `det` e `inverse` de 512 a 4096 (de 1,2 a 1,7).
    - **Vulkan sobre la Radeon 880M (26-12):** detrás de ggml en 67 de 75 productos, 1,91 veces de media. Con 256 filas, `MXFP4` tarda 7,295 ms frente a 1,587 y `Q3K` 8,799 frente a 1,922.
+   - **Burn en Vulkan sobre la Radeon 880M (26-12):** más rápido que forja en transponer y unir `f16` y `bf16` (de 4,6 a 9,5 veces), transponer `f32` (3,6), convolución por canales 7x7 en `f16` (4,4), convolución traspuesta 4x4 (4,2), atención (de 1,8 a 2,7) y `make zeros` y `full` (2,9). Los tiempos de forja son del 25-12 (6530ca4).
 
 ## Álgebra lineal, señal y visión: lo que falta
 
