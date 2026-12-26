@@ -77,8 +77,13 @@ pub(super) fn round_bf16(x: &[f32], out: &mut [bf16]) {
     brain_round_best(x, bytemuck::cast_slice_mut(out))
 }
 
-fn widen(ty: DType, x: &[u16], out: &mut [f32]) {
+pub(super) fn widen(ty: DType, x: &[u16], out: &mut [f32]) {
     if ty == DType::F16 { open_f16(bytemuck::cast_slice(x), out) } else { brain_wide_best(x, out) }
+}
+
+/// The other way, to the nearest and ties to even.
+pub(super) fn narrow(ty: DType, x: &[f32], out: &mut [u16]) {
+    if ty == DType::F16 { to_half(x, bytemuck::cast_slice_mut(out)) } else { brain_round_best(x, out) }
 }
 
 /// `f` of a block and of the same block of `y`. On its own, so that functions of one tensor do not clear

@@ -1371,7 +1371,7 @@ mod tests {
     #[test]
     #[ignore = "writes assets/cuda/activations.ptx; needs NVRTC"]
     fn build_activations_ptx() {
-        let source = custom_source(crate::backend::activations::SOURCE);
+        let source = custom_source(crate::backend::activations::source());
         let ptx = nvrtc().unwrap().compile_source(&source, &["--gpu-architecture=compute_50"]).unwrap();
         let text = String::from_utf8(ptx).unwrap();
         let text = text.trim_end_matches('\0');
@@ -1381,7 +1381,7 @@ mod tests {
 
     #[test]
     fn embedded_activations_ptx_is_current() {
-        let want = format!("// activations.c {:016x}", hash(&custom_source(crate::backend::activations::SOURCE)));
+        let want = format!("// activations.c {:016x}", hash(&custom_source(crate::backend::activations::source())));
         assert!(crate::backend::activations::PTX.starts_with(&want), "run build_activations_ptx");
     }
 

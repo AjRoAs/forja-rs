@@ -250,8 +250,10 @@ impl Tensor {
         self.clamp_to(self.number(lo), self.number(hi))
     }
     fn clamp_to(&self, lo: Tensor, hi: Tensor) -> Tensor {
-        let lane = self.float_lane();
-        if self.dtype().is_float() && self.dtype() != lane {
+        let (lane, ty) = (self.float_lane(), self.dtype());
+        // Comparisons and choices of numbers of 16 bits are exact, so they are not widened.
+        let halves = matches!(ty, DType::F16 | DType::BF16) && lo.dtype() == ty && hi.dtype() == ty;
+        if ty.is_float() && ty != lane && !halves {
             return self.as_float(|x| x.clamp_to(lo.to_dtype(lane), hi.to_dtype(lane)));
         }
         let y = no_grad(|| {
@@ -463,23 +465,36 @@ impl Tensor {
     pub fn logcumsumexp(&self, axis: isize, exclusive: bool, reverse: bool) -> Tensor {
         self.as_float(|x| x.scan(Accumulate::LogSumExp, axis, exclusive, reverse, f32::NEG_INFINITY, Tensor::logaddexp))
     }
+    /// `y`, the `logaddexp` of `a` and `b` in one pass, with its gradients. Those that are summed over the axes
+    /// of a broadcast are summed in `F32` from `F16` and `BF16`, as their conversions would.
+    fn logaddexp_of(y: Tensor, ab: [&Tensor; 2]) -> Tensor {
+        Tensor::typed_op(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &ab, |x, _, g| {
+            let part = |a: &Tensor, b: &Tensor| {
+                a.0.requires_grad.then(|| {
+                    let ty = g.dtype();
+                    let wide = matches!(ty, DType::F16 | DType::BF16) && a.shape() != g.shape();
+                    let [g, a, b] = [g, a, b].map(|t| if wide { t.detach().to_dtype(DType::F32) } else { t.clone() });
+                    let each = g.times_three(Slope::LogAddExp, &a, &b);
+                    let sum = each.unwrap_or_else(|| &g * &(&a - &b).sigmoid()).sum_to(a.shape());
+                    if wide { sum.to_dtype(ty) } else { sum }
+                })
+            };
+            vec![part(&x[0], &x[1]), part(&x[1], &x[0])]
+        })
+    }
     /// `ln(e^self + e^rhs)` without overflowing, as `torch.logaddexp`.
     pub fn logaddexp(&self, rhs: &Tensor) -> Tensor {
+        let halves = matches!(self.dtype(), DType::F16 | DType::BF16) && rhs.dtype() == self.dtype();
+        if let Some(y) = halves.then(|| self.paired(Pair::LogAddExp, rhs)).flatten() {
+            return Tensor::logaddexp_of(y, [self, rhs]);
+        }
         if let Some((a, b, dtype)) = self.float_pair(rhs) {
             return a.logaddexp(&b).to_dtype(dtype);
         }
         self.as_float(|a| {
             let b = rhs;
             if let Some(y) = a.paired(Pair::LogAddExp, b) {
-                return Tensor::typed_op(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &[a, b], |x, _, g| {
-                    let part = |a: &Tensor, b: &Tensor| {
-                        a.0.requires_grad.then(|| {
-                            let each = g.times_three(Slope::LogAddExp, a, b);
-                            each.unwrap_or_else(|| g * &(a - b).sigmoid()).sum_to(a.shape())
-                        })
-                    };
-                    vec![part(&x[0], &x[1]), part(&x[1], &x[0])]
-                });
+                return Tensor::logaddexp_of(y, [a, b]);
             }
             // The larger one is factored out; infinities and NaN shift by 0 instead.
             let m = a.detach().maximum(&b.detach());

@@ -1,7 +1,7 @@
 //! Functions that a backend computes in one pass, with their gradients: [`Curve`] and [`Pair`].
 
 use super::*;
-use crate::backend::activations::Which;
+use crate::backend::activations::{Slope, Which};
 use crate::backend::cpu::wide_curve;
 use crate::backend::{Bent, Curve, Pair, Small};
 
@@ -106,6 +106,14 @@ impl Tensor {
             profile::work(0, 24 * numel(&shape));
             return Some(Tensor::typed_leaf(self.device(), buf, shape, DType::F64, false));
         }
+        if matches!(self.dtype(), DType::F16 | DType::BF16) {
+            let f = match f {
+                Pair::Prelu => Slope::Prelu,
+                Pair::LogAddExp => Slope::LogAddExp,
+                _ => return None,
+            };
+            return self.two_halves(f, rhs);
+        }
         if self.dtype() != DType::F32 {
             return None;
         }
@@ -156,16 +164,22 @@ impl Tensor {
         let compose = |x: &Tensor| {
             &x.narrow(d as isize, 0, half) * &x.narrow(d as isize, half, half).sigmoid()
         };
-        if self.dtype() != DType::F32 || numel(&shape) == 0 {
+        let ty = self.dtype();
+        if numel(&shape) == 0 || !(matches!(ty, DType::F32 | DType::F16 | DType::BF16) || self.computes_64()) {
             return compose(self);
         }
         let st = strides(self.shape());
         let at = [0, half * st[d]];
         let sizes = [half, self.shape()[d], self.split_at_axis(d).2].map(|v| v as u32);
-        let Some(y) = self.paired_at(Pair::Gate, self, at, shape, [st.clone(), st]) else {
+        let one = if ty == DType::F32 {
+            self.paired_at(Pair::Gate, self, at, shape, [st.clone(), st])
+        } else {
+            Tensor::activation(Which::Glu, &[&self.detach()], &sizes, &shape)
+        };
+        let Some(y) = one else {
             return compose(self);
         };
-        Tensor::op(y.0.buf.clone(), y.0.shape.clone(), &[self], move |x, _, g| {
+        Tensor::typed_op(y.0.buf.clone(), y.0.shape.clone(), ty, &[self], move |x, _, g| {
             let x = &x[0];
             let one = Tensor::activation(Which::GluSlope, &[g, x], &sizes, x.shape());
             vec![Some(one.unwrap_or_else(|| {

@@ -1317,6 +1317,100 @@ fn half_precision_has_the_bits_of_three_passes() {
     }
 }
 
+/// Activations of several tensors and softmaxes on `F16` and `BF16` in one pass, against converting, computing in
+/// `F32` and converting back. The gradient of a softmax takes its result, which in one pass has been rounded: it
+/// is compared with that of the rounded result, and only near, since it adds in another order.
+#[test]
+fn several_tensors_of_16_bits_have_the_bits_of_three_passes() {
+    type Two = Box<dyn Fn(&Tensor, &Tensor) -> Tensor>;
+    // Name, the function, the axis and sign of a softmax, and whether it takes rows of two.
+    type Case = (&'static str, Two, Option<(isize, f32)>, bool);
+    let all: Vec<Case> = vec![
+        ("prelu", Box::new(|x, y| x.prelu(&y.narrow(0, 0, 1).reshape(&[2]))), None, true),
+        ("prelu of one weight", Box::new(|x, y| x.prelu(&y.reshape(&[y.len()]).narrow(0, 0, 1))), None, false),
+        ("logaddexp", Box::new(|x, y| x.logaddexp(y)), None, false),
+        ("logaddexp of a row", Box::new(|x, y| x.logaddexp(&y.narrow(0, 0, 1))), None, true),
+        (
+            "clamp",
+            Box::new(|x, y| {
+                let bound = |at| y.reshape(&[y.len()]).narrow(0, at, 1).reshape(&[]).abs();
+                x.clamp(&bound(0).neg(), &bound(1))
+            }),
+            None,
+            false,
+        ),
+        ("glu", Box::new(|x, _| x.glu(-1)), None, true),
+        ("glu of the first axis", Box::new(|x, _| x.glu(0)), None, true),
+        ("quiet_softmax", Box::new(|x, _| x.quiet_softmax(-1)), Some((-1, 1.0)), false),
+        ("quiet_softmax of columns", Box::new(|x, _| x.quiet_softmax(0)), Some((0, 1.0)), true),
+        ("softmin", Box::new(|x, _| x.softmin(-1)), Some((-1, -1.0)), false),
+        ("softmin of columns", Box::new(|x, _| x.softmin(0)), Some((0, -1.0)), true),
+    ];
+    for d in devices() {
+        for ty in [DType::F16, DType::BF16] {
+            let bits = |i: usize| {
+                let i = i as u16;
+                match ty {
+                    DType::F16 => half::f16::from_bits(i).to_f32(),
+                    _ => half::bf16::from_bits(i).to_f32(),
+                }
+            };
+            // A unit in the last place of the type, relative.
+            let ulp = if ty == DType::F16 { 1.0 / 1024.0 } else { 1.0 / 128.0 };
+            // Near is a unit of the type, and besides a little of the largest term where the terms cancel.
+            let check = |got: Tensor, want: Tensor, near: Option<f32>, what: &str| {
+                assert_eq!((got.dtype(), got.shape()), (ty, want.shape()), "{what}");
+                for (i, (g, w)) in got.to_vec().iter().zip(want.to_vec()).enumerate() {
+                    let same = g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan());
+                    let close = near.is_some_and(|term| (g - w).abs() <= ulp * w.abs() + 1e-5 * term);
+                    assert!(same || close, "{what} of {ty:?} number {i} on {d:?}: {g:e}, not {w:e}");
+                }
+            };
+            // Rows of two, and one row of an odd length, which leaves half a word.
+            for len in [4, 6, 12, 4100, 65536] {
+                for (rows, shape) in [(true, vec![len / 2, 2]), (false, vec![len - 1])] {
+                    let of = |step: usize, n: usize| {
+                        let v = (0..n).map(|i| bits((i * step + 0x3c01) & 0xffff)).collect();
+                        Tensor::from_vec(v, &[n], &d).to_dtype(ty)
+                    };
+                    let n = shape.iter().product();
+                    let (x, y) = (of(1, n).reshape(&shape), of(40503, n).reshape(&shape));
+                    let (wx, wy) = (x.to_dtype(DType::F32), y.to_dtype(DType::F32));
+                    for (name, f, softmax, two) in &all {
+                        if *two != rows {
+                            continue;
+                        }
+                        let what = format!("{name} of {shape:?}");
+                        let got = f(&x, &y);
+                        check(got.clone(), f(&wx, &wy).to_dtype(ty), None, &what);
+                        let g = of(7919, got.len()).reshape(got.shape());
+                        let xg = x.requires_grad();
+                        let slope = f(&xg, &y).backward_with(&g).get(&xg).unwrap().clone();
+                        let (wide, near) = match softmax {
+                            Some((axis, sign)) => {
+                                let (yr, wg) = (got.to_dtype(DType::F32), g.to_dtype(DType::F32));
+                                let gy = &wg * &yr;
+                                let terms = gy.abs().to_vec().into_iter().filter(|v| v.is_finite()).fold(0.0, f32::max);
+                                ((&(&gy - &(&yr * &gy.sum_axis(*axis))) * *sign), Some(terms))
+                            }
+                            None => {
+                                let wxg = wx.requires_grad();
+                                (f(&wxg, &wy).backward_with(&g.to_dtype(DType::F32)).get(&wxg).unwrap().clone(), None)
+                            }
+                        };
+                        check(slope, wide.to_dtype(ty), near, &format!("the gradient of {what}"));
+                        // What follows the last element in its word is not a number that somebody can read by
+                        // joining tensors.
+                        let joined = Tensor::cat(&[&got.reshape(&[got.len()]), &got.reshape(&[got.len()])], 0);
+                        let want = f(&wx, &wy).to_dtype(ty).reshape(&[got.len()]);
+                        check(joined, Tensor::cat(&[&want, &want], 0), None, &format!("joined {what}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Composed of basic operations they took up to 25 passes over the tensor.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -1352,7 +1446,7 @@ fn each_takes_one_pass_from_the_first_call() {
             assert_eq!(launches(&|| f(&x, &y)), 1, "{name} on {d:?}");
         }
         type Gate = fn(&Tensor, &Tensor) -> Tensor;
-        let several: [(&str, Gate); 8] = [
+        let several: [(&str, Gate); 10] = [
             ("prelu", |x, y| x.prelu(&y.narrow(0, 0, 1).reshape(&[100]))),
             ("prelu of one weight", |x, y| x.prelu(&y.narrow(0, 0, 1).narrow(1, 0, 1).reshape(&[1]))),
             ("logaddexp", |x, y| x.logaddexp(y)),
@@ -1360,21 +1454,28 @@ fn each_takes_one_pass_from_the_first_call() {
             ("glu", |x, _| x.glu(-1)),
             ("quiet_softmax", |x, _| x.quiet_softmax(-1)),
             ("quiet_softmax of columns", |x, _| x.quiet_softmax(0)),
+            ("softmin", |x, _| x.softmin(-1)),
+            ("softmin of columns", |x, _| x.softmin(0)),
             ("softmax of columns", |x, _| x.softmax(0)),
         ];
-        let types = [DType::F32, DType::F64];
-        for ty in types.into_iter().filter(|&ty| counts && whole_device && (ty == DType::F32 || d.computes(ty))) {
+        // Shaders write words, which two items would share in lines that are no rows of an even length.
+        let shaders = d.id().starts_with("gpu");
+        let types = [DType::F32, DType::F64, DType::F16, DType::BF16];
+        for ty in types.into_iter().filter(|&ty| counts && whole_device && (ty != DType::F64 || d.computes(ty))) {
             let (x, one) = (x.to_dtype(ty).requires_grad(), one.to_dtype(ty));
+            let narrow = matches!(ty, DType::F16 | DType::BF16);
             for (name, f) in several {
-                // In `F64` these two are composed.
-                if ty == DType::F64 && ["glu", "softmax of columns"].contains(&name) {
+                // The softmax of 16 bits is composed, and so is that of the columns of `F64`.
+                let composed = name == "softmax of columns" && ty != DType::F32;
+                if composed || (narrow && shaders && name.ends_with("of columns")) {
                     continue;
                 }
                 let y = f(&x, &one);
                 let g = Tensor::ones(y.shape(), &d).to_dtype(ty);
                 let back = launches(&|| y.backward_with(&g).get(&x).unwrap().clone());
                 assert_eq!(back, 1, "gradient of {name} of {ty:?} on {d:?}");
-                if name.contains("softmax") || name == "glu" {
+                // Through Vulkan the softmin of 16 bits negates first, which is faster.
+                if !name.starts_with("prelu") && !(narrow && shaders && name == "softmin") {
                     assert_eq!(launches(&|| f(&x, &one)), 1, "{name} of {ty:?} on {d:?}");
                 }
             }

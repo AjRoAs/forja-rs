@@ -58,7 +58,7 @@ pub(crate) mod native {
     pub(crate) const WORDS: usize = 2;
 
     /// Between the two types and `F32`. CUDA and HIP have instructions for `F16`, whose NaN is not ours.
-    const CONVERT: &str = "\
+    pub(crate) const CONVERT: &str = "\
 FN float widened(idx h, idx brain) {
     if (brain) return AS_FLOAT(h << 16);
 #if defined(__OPENCL_VERSION__)

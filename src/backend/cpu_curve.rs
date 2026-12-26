@@ -978,6 +978,11 @@ pub(super) fn pair(
     two_strided(Two::Pair(f), a, b, shape, sa, sb)
 }
 
+/// `f` of `x` and `y` element by element, with the bits of [`pair`].
+pub(super) fn pair_block(f: Pair, x: &[f32], y: &[f32], out: &mut [f32]) {
+    two_best(Two::Pair(f), x, y, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

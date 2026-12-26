@@ -602,7 +602,7 @@ fn unary_helpers() -> String {
 }
 
 /// The functions that [`curve::WGSL_FN`] calls, and itself.
-fn curve_helpers() -> [String; 5] {
+pub(crate) fn curve_helpers() -> [String; 5] {
     [unary_helpers(), ATAN2_FN.into(), DIV_FN.into(), REM_FN.into(), curve::WGSL_FN.into()]
 }
 
@@ -1472,7 +1472,7 @@ fn wgsl(ty: DType) -> &'static str {
 
 /// Rounding to half precision: to nearest, ties to even. `pack2x16float` leaves the direction to
 /// the driver.
-const HALF_FN: &str = "
+pub(crate) const HALF_FN: &str = "
 fn f16_bits(x: u32) -> u32 {
     let sign = (x >> 16u) & 0x8000u;
     let a = x & 0x7fffffffu;

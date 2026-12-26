@@ -1954,7 +1954,8 @@ impl Tensor {
         let axis = axis as isize;
         let shape = self.0.shape.clone();
         Some(Tensor::op(buf, shape, &[self], move |_, y, g| {
-            if let Some(slope) = y.softmax_slope([outer, n, inner], g, log) {
+            let flags = if log { crate::backend::activations::LOG } else { 0 };
+            if let Some(slope) = y.softmax_slope([outer, n, inner], g, flags) {
                 return vec![Some(slope)];
             }
             vec![Some(if log {

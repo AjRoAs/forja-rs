@@ -2,7 +2,7 @@
 //! also on the boundaries. [`crate::nn::Activation`] names them for layers and configurations.
 
 use super::*;
-use crate::backend::activations::Slope;
+use crate::backend::activations::{NEGATE, QUIET, Slope};
 use crate::backend::{Curve, Pair};
 
 /// `e^-x` still fits below this argument of `e^x`.
@@ -87,6 +87,10 @@ impl Tensor {
             shape[1] = n;
             weight.reshape(&shape)
         };
+        let halves = matches!(self.dtype(), DType::F16 | DType::BF16) && weight.dtype() == self.dtype();
+        if let Some(y) = halves.then(|| self.paired(Pair::Prelu, &weight)).flatten() {
+            return self.prelu_of(y, &weight);
+        }
         if let Some((x, w, dtype)) = self.float_pair(&weight) {
             return x.prelu_with(&w).to_dtype(dtype);
         }
@@ -96,22 +100,35 @@ impl Tensor {
     /// `x` and a weight that broadcasts to it, both in the type they compute in.
     fn prelu_with(&self, weight: &Tensor) -> Tensor {
         if let Some(y) = self.paired(Pair::Prelu, weight) {
-            return Tensor::typed_op(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &[self, weight], |x, _, g| {
-                let outside = || x[0].step().neg() + 1.0;
-                let gx = x[0].0.requires_grad.then(|| {
-                    g.times_three(Slope::Prelu, &x[0], &x[1])
-                        .unwrap_or_else(|| &g.keep(&x[0].step()) + &(g * &x[1]).keep(&outside()))
-                });
-                let gw = x[1].0.requires_grad.then(|| {
-                    let each = x[0].paired(Pair::PreluWeight, g);
-                    each.unwrap_or_else(|| (g * &x[0]).keep(&outside())).sum_to(x[1].shape())
-                });
-                vec![gx, gw]
-            });
+            return self.prelu_of(y, weight);
         }
         let positive = self.gt(0.0);
         let negative = &self.masked_fill(&positive, 0.0) * weight;
         Tensor::where_(&positive, self, &negative)
+    }
+
+    /// `y`, the PReLU of `x` and `weight` in one pass, with its gradients. The weight's is summed in `F32`
+    /// from `F16` and `BF16`, as their conversions would.
+    fn prelu_of(&self, y: Tensor, weight: &Tensor) -> Tensor {
+        Tensor::typed_op(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &[self, weight], |x, _, g| {
+            let outside = || x[0].step().neg() + 1.0;
+            let gx = x[0].0.requires_grad.then(|| {
+                g.times_three(Slope::Prelu, &x[0], &x[1])
+                    .unwrap_or_else(|| &g.keep(&x[0].step()) + &(g * &x[1]).keep(&outside()))
+            });
+            let gw = x[1].0.requires_grad.then(|| {
+                let ty = g.dtype();
+                if matches!(ty, DType::F16 | DType::BF16) {
+                    let [wx, wg] = [&x[0], g].map(|t| t.detach().to_dtype(DType::F32));
+                    let each = wx.paired(Pair::PreluWeight, &wg);
+                    let each = each.unwrap_or_else(|| (&wg * &wx).keep(&(wx.step().neg() + 1.0)));
+                    return each.sum_to(x[1].shape()).to_dtype(ty);
+                }
+                let each = x[0].paired(Pair::PreluWeight, g);
+                each.unwrap_or_else(|| (g * &x[0]).keep(&outside())).sum_to(x[1].shape())
+            });
+            vec![gx, gw]
+        })
     }
 
     /// `x - bias sign(x)` where `|x| > lambda`, else 0: ONNX `Shrink`.
@@ -164,6 +181,13 @@ impl Tensor {
 
     /// `softmax(-x)`.
     pub fn softmin(&self, axis: isize) -> Tensor {
+        let typed = matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16) || self.computes_64();
+        if let Some(y) = typed.then(|| self.soft(self.axis(axis), NEGATE)).flatten() {
+            return y;
+        }
+        if matches!(self.dtype(), DType::F16 | DType::BF16) {
+            return self.as_float(|x| x.softmin(axis));
+        }
         self.neg().softmax(axis)
     }
 
@@ -172,8 +196,13 @@ impl Tensor {
         if self.is_empty() {
             return self.to_dtype(self.result());
         }
+        if matches!(self.dtype(), DType::F16 | DType::BF16)
+            && let Some(y) = self.soft(self.axis(axis), QUIET)
+        {
+            return y;
+        }
         self.as_float(|x| {
-            if let Some(y) = x.quiet(x.axis(axis)) {
+            if let Some(y) = x.soft(x.axis(axis), QUIET) {
                 return y;
             }
             // The largest value is factored out; a row of -inf keeps 0 instead.
