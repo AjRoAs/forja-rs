@@ -497,7 +497,14 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Pasos fijos:** si ni las ventanas ni el núcleo ni el resultado tienen huecos se usa una variante sin pasos variables. Con ellos, las imágenes grandes tardaban hasta un 20 % más.
   - **Grupos:** cada grupo es una imagen aparte con su núcleo, en el mismo lanzamiento.
   - **Gradiente de la imagen:** la misma convolución, con el gradiente de la salida como imagen y el núcleo al revés. Con paso 2, un lanzamiento por paridad de los píxeles.
-  - **Gradiente del núcleo:** cada hilo suma, sobre las ventanas de todas las imágenes, un peso de 8 canales por hasta 16 filtros. Si el núcleo es pequeño, las ventanas se reparten entre más hilos y se suman después. Los grandes van en tres partes desde 1536 ventanas (GPUs con memoria propia): de 128 a 512 canales, 3x3 con paso 2, ida y vuelta bajan de 4,43 a 2,92 ms.
+  - **Gradiente del núcleo:** cada hilo suma, sobre las ventanas de todas las imágenes, un peso de 8 canales por hasta 16 filtros. Si el núcleo es pequeño, las ventanas se reparten entre más hilos y se suman después. En los grandes, y solo en GPUs con memoria propia, el reparto depende de los 13.824 hilos que la RTX 5060 Ti parece tener en marcha a la vez (deducido de los tiempos, no de un dato de NVIDIA):
+    - **Si un número entero de partes da justo esos hilos, se usa ese.** De 128 a 256 canales, 3x3 con paso 2 y 16.384 ventanas, 6 partes tardan 1,3 ms, 3 tardan 2,3 y 7 tardan 2,1.
+    - **Si no, 8 hilos vecinos se turnan las ventanas de cada fila** y suman entre ellos al final, con 2 KB de memoria de grupo. Así leen pocas líneas de caché y no hace falta la pasada que suma las partes. Una versión previa con 16 KB tardaba 0,63 ms en vez de 0,43. Hacen falta filas de 24 ventanas o más, y casi múltiplos de 8: con 28 se quedan hilos parados.
+    - **En los demás casos,** tres partes desde 1536 ventanas.
+    - **Qué lo frena:** las lecturas de la imagen. Leyendo siempre las mismas posiciones, el núcleo de 320 a 320 canales baja de 0,46 a 0,31 ms.
+  - **Sin las comprobaciones de wgpu** (`IN_PLACE`): estos núcleos no se salen de sus buffers y sus bucles terminan, y sin ellas tardan entre un 3 y un 8 % menos.
+  - **La ida empieza antes:** se envía a la GPU en cuanto está grabada, mientras el programa prepara los gradientes. Ahorra unos 0,02 ms por paso.
+  - **Resultado:** ida y vuelta de 3x3 con paso 2, 2x320x64x64, bajan de 1,51 a 1,34 ms, 1,02 veces PyTorch en CUDA con `f32` exacto (1,31) y 1,63 veces con TF32 (0,82). Mejor de 6 rondas alternadas, con carga de unos 45.
   - **Un solo filtro** (o un solo canal, en el gradiente de la imagen) tiene su variante: la de 4 filtros haría cuatro veces el trabajo.
 - **Las demás convoluciones en WGSL** (`src/backend/gpu/tiled.rs`): sin copiar ni rellenar la imagen, de uno a tres ejes, con sus dos gradientes. Van por el producto de matrices de `gpu/product.rs`, que lee de donde estén los valores. El plan se elige por la forma, y es el mismo para los tres pases:
   - **Pocas cuentas** (hasta 262.144 productos y 2048 posiciones): un solo núcleo, cada valor suma los suyos.

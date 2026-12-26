@@ -46,7 +46,7 @@ const GRAD_PART: usize = 64;
 const LARGE_PARTS: usize = 3;
 const LARGE_PART: usize = 512;
 /// Work items of a kernel gradient that an RTX 5060 Ti runs at the same time, 6 groups in each of its 36
-/// units. As many parts as give exactly these take up to 1.8 times less than one part more or less (128 to
+/// units. As many parts as give exactly these take 1.6 times less than one part more (128 to
 /// 256 channels, 3x3), whose last groups start when the others end.
 const IN_FLIGHT: usize = 13824;
 /// Work items that share the windows of a row when no number of parts gives [`IN_FLIGHT`], and how many of
