@@ -406,7 +406,8 @@ pub fn hip(index: usize) -> Result<Native> {
     let rtc = hip_rtc(lib)?;
     // Without a known architecture the name of the card stands for it.
     let target = format!("{} {} {}", found.name, found.architecture, found.driver);
-    let module = compiled("hip", &target, SOURCE, || rtc.compile(&[HIP_BOUND]), |code| f.module(code))?;
+    let source = for_hip(SOURCE);
+    let module = compiled("hip", &target, &source, || rtc.compile_source(&source, &[HIP_BOUND]), |code| f.module(code))?;
     Gpu::open(f, "HIP", (found.name, index), current, module, Some((rtc, target)))
 }
 
@@ -465,6 +466,12 @@ fn hip_rtc(lib: &'static Library) -> Result<Rtc> {
 /// Without it HIP assumes groups of 1024 and caps registers to fit them: the 8 x 8 product then
 /// spills to scratch memory and runs 25 times slower. NVRTC has no such option.
 const HIP_BOUND: &str = "--gpu-max-threads-per-block=256";
+
+/// A program for HIP, with forja's own `powf` if it raises to a power.
+fn for_hip(source: &str) -> String {
+    let pow = if source.contains("F(pow)") { include_str!("hip_pow.c") } else { "" };
+    format!("{pow}{source}")
+}
 
 impl Current {
     fn make(&self) -> Result<()> {
@@ -612,7 +619,7 @@ impl Driver for Gpu {
             }
             (_, _, Some(c)) => {
                 let (rtc, target) = self.rtc.as_ref().expect("HIP keeps its compiler");
-                let source = custom_source(c);
+                let source = for_hip(&custom_source(c));
                 compiled("hip", target, &source, || rtc.compile_source(&source, &[HIP_BOUND]), load)?
             }
             _ => return Ok(None),
@@ -1129,10 +1136,6 @@ api!(RtcCuda {
 });
 
 impl Rtc {
-    fn compile(&self, extra: &[&str]) -> Result<Vec<u8>> {
-        self.compile_source(SOURCE, extra)
-    }
-
     fn compile_source(&self, source: &str, extra: &[&str]) -> Result<Vec<u8>> {
         let source = CString::new(source).map_err(|e| Error::Device(e.to_string()))?;
         let options = OPTIONS
@@ -1200,7 +1203,7 @@ mod tests {
     #[ignore = "writes assets/cuda/kernels.ptx; needs NVRTC"]
     fn build_ptx() {
         let rtc = nvrtc().unwrap();
-        let ptx = rtc.compile(&["--gpu-architecture=compute_50"]).unwrap();
+        let ptx = rtc.compile_source(SOURCE, &["--gpu-architecture=compute_50"]).unwrap();
         let text = format!(
             "// kernels.c {:016x}\n{}",
             fingerprint(),
@@ -1651,7 +1654,7 @@ mod tests {
             (&sequences, entries(crate::backend::sequences::embedded_ptx())),
         ];
         for (source, kernels) in shared.into_iter().chain(one) {
-            let code = rtc.compile_source(source, &[HIP_BOUND]).unwrap();
+            let code = rtc.compile_source(&for_hip(source), &[HIP_BOUND]).unwrap();
             let key = b".private_segment_fixed_size";
             let sizes: Vec<u8> = (0..code.len().saturating_sub(key.len()))
                 .filter(|&i| code[i..].starts_with(key))

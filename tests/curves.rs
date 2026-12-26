@@ -1544,3 +1544,61 @@ fn each_takes_one_pass_from_the_first_call() {
         }
     }
 }
+
+/// Over all results a power can have, and what C says of zeros, infinities, NaN and negative bases. Shader languages promise
+/// neither, so this is for the devices that compute with C.
+#[test]
+fn powers_are_those_of_c() {
+    let same = |got: f32, want: f32, ulps: f64| {
+        if want.is_nan() || want.is_infinite() || want == 0.0 {
+            return got.is_nan() && want.is_nan() || got.to_bits() == want.to_bits();
+        }
+        // Numbers below the normal ones have the step of the smallest of these.
+        (f64::from(got) - f64::from(want)).abs() <= ulps * f64::from(want.abs().max(f32::MIN_POSITIVE)) * 2f64.powi(-23)
+    };
+    let inf = f32::INFINITY;
+    let odd = [
+        0.0, 1.0, 0.5, 2.0, 3.0, 2.5, 1e-45, 1e-40, 0.999_999_94, 1.000_000_1, 1e10, 16_777_215.0, 16_777_216.0, f32::MAX, inf,
+    ];
+    let odd: Vec<f32> = odd.iter().flat_map(|&v| [v, -v]).chain([f32::NAN]).collect();
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    for &a in &odd {
+        for &b in &odd {
+            x.push(a);
+            y.push(b);
+        }
+    }
+    // Bases of any size, and next to 1, with exponents that take the result from 2^-150 to 2^130.
+    let part = |i: usize, k: f64| (i as f64 * k).fract();
+    for i in 1..200_000 {
+        let a = match i % 3 {
+            0 => (part(i, 0.618_033_988_749) * 270.0 - 145.0).exp2(),
+            1 => 0.5 + part(i, 0.618_033_988_749) * 1.5,
+            _ => 1.0 + (part(i, 0.618_033_988_749) - 0.5) * 1e-3,
+        } as f32;
+        let b = (part(i, 0.754_877_666_247) * 280.0 - 150.0) / f64::from(a).log2();
+        x.push(a);
+        y.push(b.clamp(-3e38, 3e38) as f32);
+    }
+    for d in devices() {
+        let id = d.id();
+        let ulps = match id.split(':').next().unwrap() {
+            // Its largest error is 1.08, and `want` is rounded once more.
+            "hip" => 1.6,
+            "cpu" | "cuda" | "opencl" => 16.0,
+            _ => continue,
+        };
+        let n = x.len();
+        let tensor = |v: &[f32]| Tensor::from_vec(v.to_vec(), &[v.len()], &d);
+        let check = |got: Tensor, x: &[f32], y: &dyn Fn(usize) -> f32| {
+            for (i, (&g, &x)) in got.to_vec().iter().zip(x).enumerate() {
+                let want = f64::from(x).powf(f64::from(y(i))) as f32;
+                assert!(same(g, want, ulps), "{x:e}^{:e} on {id}: {g:e}, want {want:e}", y(i));
+            }
+        };
+        check(tensor(&x).pow(&tensor(&y)), &x, &|i| y[i]);
+        for c in [-2.0, -0.5, 0.0, 1.0, 2.5, 3.0, inf, -inf] {
+            check(tensor(&x[..n / 4]).powf(c), &x[..n / 4], &|_| c);
+        }
+    }
+}
