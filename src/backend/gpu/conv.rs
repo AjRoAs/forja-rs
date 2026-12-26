@@ -25,7 +25,7 @@ fn pixels(tiles: usize) -> usize {
 /// cut until there are `BUSY`, with at least `BUSY_TAPS` loads of the image for each pixel.
 const FILL: usize = 192;
 const BUSY: usize = 1280;
-const BUSY_TAPS: usize = 256;
+const BUSY_TAPS: usize = 180;
 /// Pixels up to which a discrete GPU is faster with 2 tiles of filters by work item than with 4.
 const NARROW: usize = 1024;
 /// Words of windows up to which copying them costs less than packing the image and the kernel.
@@ -196,6 +196,8 @@ impl Gpu {
             let count = y.pixels * x.pixels;
             products.push((walks, count));
         }
+        // Those with most taps start first, or the rest of the GPU would wait for them at the end.
+        products.sort_by_key(|(w, _): &(Walks, usize)| std::cmp::Reverse(w.taps.rows.0 * w.taps.cols.0));
         // One launch for all of them, with the parts and the sizes of the largest one.
         let largest = products.iter().map(|p| p.1).max()?;
         let taps = products.iter().map(|(w, _)| w.taps.rows.0 * w.taps.cols.0).min()?;
