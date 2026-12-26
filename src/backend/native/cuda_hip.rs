@@ -1632,14 +1632,20 @@ mod tests {
         alone.extend(super::super::norms::tests::sources());
         let one = packed.iter().chain(alone.iter().map(|(_, source)| source)).map(|source| (&source[..], 1));
         let sequences = custom_source(&crate::backend::sequences::source());
+        // The same generated kernels as in the PTX, except attend_tiles (excluded by __HIP__).
+        let entries = |ptx: &str| {
+            ptx.lines()
+                .filter(|line| line.contains(".entry ") && !line.contains(".entry attend_tiles("))
+                .count()
+        };
         let shared = [
             (SOURCE, KERNELS.len()),
             (&blocks, 8),
-            (&fft, 21),
+            (&fft, entries(crate::backend::fft::embedded_ptx())),
             (&convolutions, own),
             (&movement, 29),
             (&window, 13),
-            (&sequences, 13),
+            (&sequences, entries(crate::backend::sequences::embedded_ptx())),
         ];
         for (source, kernels) in shared.into_iter().chain(one) {
             let code = rtc.compile_source(source, &[HIP_BOUND]).unwrap();
