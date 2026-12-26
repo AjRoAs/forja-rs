@@ -264,11 +264,23 @@ fn grid_direct(x: &Tensor, grid: &Tensor, mode: GridMode, padding: GridPadding, 
                 g.device().0.custom(crate::backend::window::taps(), &[&grid.0.buf], &params, combos * n * p)
             };
             if let (Some(rows), Some(shares)) = (taps(1), taps(2)) {
+                // One more for those out of the image.
+                let (device, count, all) = (&g.device().0, combos * n * p, n * h * w + 1);
+                // A server keeps the groups in a form of its own.
+                let groups = if g.device().id().starts_with("gpu") { device.group(&rows, count, all) } else { None };
+                let params = [h * w, c, p, n * p, all, count].map(|v| v as u32);
+                let sum = groups.and_then(|groups| {
+                    device.custom(crate::backend::window::untap(), &[&g.0.buf, &groups, &shares], &params, x.len())
+                });
+                if let Some(sum) = sum {
+                    return vec![Some(Tensor::leaf(g.device(), sum, x.shape().to_vec(), false))];
+                }
                 let rows = Tensor::typed_leaf(g.device(), rows, vec![combos * n * p], DType::I32, false);
                 let shares = Tensor::leaf(g.device(), shares, vec![combos, n * p, 1], false);
                 let g = g.reshape(&[n, c, p]).permute(&[0, 2, 1]).reshape(&[1, n * p, c]);
                 let each = (&g * &shares).reshape(&[combos * n * p, c]);
-                let sum = each.sum_rows(&rows.into(), n * h * w).reshape(&[n, h * w, c]).permute(&[0, 2, 1]);
+                let sum = each.sum_rows(&rows.into(), all).narrow(0, 0, n * h * w);
+                let sum = sum.reshape(&[n, h * w, c]).permute(&[0, 2, 1]);
                 return vec![Some(sum.reshape(x.shape()))];
             }
         }

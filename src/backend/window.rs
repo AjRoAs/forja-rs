@@ -238,6 +238,14 @@ pub(crate) fn rois() -> &'static Kernel {
     K.get_or_init(|| Kernel { name: "window_rois".into(), ..Kernel::default() })
 }
 
+/// The gradient `[n, c, area]` of an image from that of its samples `[n, c, points]`, the groups that
+/// [`Backend::group`] makes of the rows of [`taps`], and their shares. Parameters `[area, c, points,
+/// n * points, rows, taps in all]`. Only for Vulkan, in `gpu/windows.rs`, whose groups it reads.
+pub(crate) fn untap() -> &'static Kernel {
+    static K: OnceLock<Kernel> = OnceLock::new();
+    K.get_or_init(|| Kernel { name: "window_untap".into(), ..Kernel::default() })
+}
+
 /// Value `a[i] - param(0)` of the `param(1)` of `b`, or 0 where there is none.
 pub(crate) fn land() -> &'static Kernel {
     static K: OnceLock<Kernel> = OnceLock::new();
@@ -330,7 +338,8 @@ pub(crate) fn grid() -> &'static Kernel {
 
 /// What each point of a grid `[n, points, 2]` reads of its image in [`grid`], for the way back: the rows of
 /// `[n * h * w, c]` or, if `weights`, how much of them. `[taps, n * points]`, with 1 tap for the nearest
-/// element and 4 bilinearly. Parameters `[h, w, n * points, points, way, 1 or, for weights, 2]`. Only for
+/// element and 4 bilinearly. Those out of the image go to a row of their own after all others: in one of
+/// the image, whoever adds it up would keep the rest waiting. Parameters `[h, w, n * points, points, way, 1 or, for weights, 2]`. Only for
 /// Vulkan: others compose it.
 pub(crate) fn taps() -> &'static Kernel {
     static K: OnceLock<Kernel> = OnceLock::new();
@@ -346,13 +355,14 @@ pub(crate) fn taps() -> &'static Kernel {
         let point = i % param(2u); let tap = i / param(2u);
         let y = window_pad(window_place(a[2u * point + 1u], f32(h), corners), f32(h), pad, corners);
         let x = window_pad(window_place(a[2u * point], f32(w), corners), f32(w), pad, corners);
-        var row = 0u; var share = 0.0;
+        let image = point / param(3u);
+        var row = param(2u) / param(3u) * h * w; var share = 0.0;
         if (window_finite(y) && window_finite(x)) {
             let fy = select(round(y), floor(y), linear); let fx = select(round(x), floor(x), linear);
             let dy = f32(tap / 2u); let dx = f32(tap % 2u);
             let yy = fy + dy; let xx = fx + dx;
             if (yy >= 0.0 && yy < f32(h) && xx >= 0.0 && xx < f32(w)) {
-                row = u32(yy) * w + u32(xx);
+                row = (image * h + u32(yy)) * w + u32(xx);
                 share = 1.0;
                 if (linear) {
                     let ty = y - fy; let tx = x - fx;
@@ -360,7 +370,7 @@ pub(crate) fn taps() -> &'static Kernel {
                 }
             }
         }
-        o[i] = select(point / param(3u) * h * w + row, bitcast<u32>(share), param(5u) == 2u);"
+        o[i] = select(row, bitcast<u32>(share), param(5u) == 2u);"
                 .into(),
         }),
         ..Kernel::default()

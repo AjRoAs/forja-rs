@@ -324,6 +324,11 @@ impl Gpu {
 
     /// [`Backend::sort`], and [`Backend::argsort`] without `values`, whose buffer is then empty.
     pub(super) fn sort_lines(&self, a: &Buf, s: &Sort, values: bool) -> [Buf; 2] {
+        self.sort_digits(a, s, values, 4)
+    }
+
+    /// The same for keys that only differ in their `digits` lowest bytes, 2 or more.
+    pub(super) fn sort_digits(&self, a: &Buf, s: &Sort, values: bool, digits: usize) -> [Buf; 2] {
         let Sort {
             ty,
             lines,
@@ -428,9 +433,10 @@ impl Gpu {
             reverse: false,
         };
         let mut from: Option<[Buf; 2]> = None;
-        for shift in [0, 8, 16, 24] {
+        for digit in 0..digits {
+            let (shift, last) = (8 * digit, digit + 1 == digits);
             let flags =
-                flags | if shift == 0 { FIRST } else { 0 } | if shift == 24 { LAST } else { 0 };
+                flags | if shift == 0 { FIRST } else { 0 } | if last { LAST } else { 0 };
             let p = [n, blocks, shift, first, count];
             let keys = from.as_ref().map_or(a, |[k, _]| k);
             let counts = self.room(lines * table.n);
@@ -444,12 +450,12 @@ impl Gpu {
                 groups,
             );
             let starts = self.scan_lines(&counts, &table);
-            let len = if shift == 24 {
+            let len = if last {
                 lines * count
             } else {
                 lines * n
             };
-            let written = shift < 24 || values;
+            let written = !last || values;
             let (k, o) = (self.room(if written { len } else { 0 }), self.room(len));
             let mut bufs = vec![&o, keys, &starts];
             bufs.extend(from.as_ref().map(|[_, order]| order));
@@ -459,7 +465,7 @@ impl Gpu {
             if written {
                 bufs.push(&k);
             }
-            let moving = if shift == 8 || shift == 16 { 0 } else { flags };
+            let moving = if shift > 0 && !last { 0 } else { flags };
             self.order(
                 &format!("moves_{moving}"),
                 || shaders::digit_moves(moving),
@@ -470,6 +476,6 @@ impl Gpu {
             drop(bufs);
             from = Some([k, o]);
         }
-        from.expect("four passes")
+        from.expect("two passes or more")
     }
 }

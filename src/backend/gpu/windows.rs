@@ -106,6 +106,8 @@ const AGAIN: [&str; 3] = [
     if (j != 0u) { atomicStore(&o[k], v[j - 1u]); }
 }",
 ];
+/// Channels that an item of `window_untap` adds up: they share the taps of a pixel.
+const UNTAP: usize = 8;
 /// Words that an item of [`AGAIN`] goes through.
 const RUN: usize = 32;
 
@@ -136,6 +138,37 @@ impl Gpu {
                 let inputs = [("a", "f32"), ("b", "f32"), ("images", "u32")];
                 let source = || elementwise_in(WIDE_GROUP, "f32", &inputs, ROIS);
                 Some(self.run("window_rois", source, &[raw(a), raw(boxes), raw(images)], v, len, size))
+            }
+            ("window_untap", &[g, groups, shares]) => {
+                let each = UNTAP;
+                let c = params[1] as usize;
+                let items = len / c * c.div_ceil(each);
+                let size = grid(items);
+                let mut v = vec![size[0] * GROUP as u32, items as u32];
+                v.extend(params);
+                let source = || {
+                    let all = |f: &dyn Fn(usize) -> String| (0..each).map(f).collect::<String>();
+                    let body = format!(
+                        "let area = p[2]; let c = p[3]; let points = p[4];
+let blocks = (c + {}u) / {each}u; let block = i / area; let image = block / blocks;
+let first = block % blocks * {each}u; let row = image * area + i % area;
+let line = (image * c + first) * points;
+// Past the last channel they repeat the first one, and are not written.
+{}{}let end = min(groups[row + 1u], p[7]);
+for (var j = groups[row]; j < end; j++) {{
+    let tap = groups[p[6] + 1u + j]; let share = shares[tap]; let at = line + tap % p[5] % points;
+{}}}
+let to = (image * c + first) * area + i % area;
+{}",
+                        each - 1,
+                        all(&|q| format!("let next{q} = select(0u, {q}u, first + {q}u < c);\n")),
+                        all(&|q| format!("var sum{q} = 0.0;\n")),
+                        all(&|q| format!("    sum{q} += grad[at + next{q} * points] * share;\n")),
+                        all(&|q| format!("if (first + {q}u < c) {{ o[to + {q}u * area] = sum{q}; }}\n")),
+                    );
+                    elementwise("f32", &[("grad", "f32"), ("groups", "u32"), ("shares", "f32")], &body)
+                };
+                Some(self.run("window_untap", source, &[raw(g), raw(groups), raw(shares)], v, len, size))
             }
             ("window_unpool", &[at, v]) => Some(self.window_unpool([at, v], params.try_into().ok()?, len)),
             _ => None,

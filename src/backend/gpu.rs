@@ -2577,7 +2577,15 @@ impl Backend for Gpu {
     }
 
     fn group(&self, idx: &Buf, count: usize, rows: usize) -> Option<Buf> {
-        let order = self.argsort(idx, 1, count)?;
+        let order = if self.orders && count > 0 {
+            // Numbers of rows leave the highest bytes at 0.
+            let digits = (usize::BITS - rows.leading_zeros()).div_ceil(8).clamp(2, 4) as usize;
+            let s = Sort { ty: DType::I32, lines: 1, n: count, first: 0, count, descending: false };
+            let [_, order] = self.sort_digits(idx, &s, false, digits);
+            order
+        } else {
+            self.argsort(idx, 1, count)?
+        };
         let len = rows + 1 + count;
         let size = grid(len);
         let source = || {

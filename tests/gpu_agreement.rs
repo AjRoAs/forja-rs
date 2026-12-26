@@ -1181,3 +1181,41 @@ fn averages_of_blocks_agree_with_a_loop() {
         }
     }
 }
+
+/// The gradient of the image of `grid_sample` against the bilinear weights in a loop: several images, more
+/// rows than two bytes count, a number of channels that is no multiple of what an item takes, and points
+/// that are out of the image, some or all of them.
+#[test]
+fn gradients_of_samples_agree_with_a_loop() {
+    let mut rng = Rng::new(47);
+    for ([n, c, h, w], points, reach) in [([2, 5, 9, 7], 60, 1.5), ([3, 9, 160, 150], 4000, 1.1), ([2, 3, 6, 6], 40, 0.9), ([2, 3, 6, 6], 40, -3.0)] {
+        // A negative reach leaves all of them outside.
+        let (low, high) = if reach < 0.0 { (2.0, 3.0) } else { (-reach, reach) };
+        let grid = Tensor::uniform(&[n, 1, points, 2], low, high, &mut rng, &Device::cpu()).to_vec();
+        let g = Tensor::randn(&[n, c, 1, points], &mut rng, &Device::cpu()).to_vec();
+        let mut want = vec![0f64; n * c * h * w];
+        for (k, at) in grid.chunks(2).enumerate() {
+            let [x, y] = [(at[0], w), (at[1], h)].map(|(v, size)| ((v as f64 + 1.0) * size as f64 - 1.0) / 2.0);
+            for tap in 0..4 {
+                let (yy, xx) = (y.floor() + (tap / 2) as f64, x.floor() + (tap % 2) as f64);
+                if yy < 0.0 || xx < 0.0 || yy >= h as f64 || xx >= w as f64 {
+                    continue;
+                }
+                let share = (1.0 - (y - yy).abs()) * (1.0 - (x - xx).abs());
+                for ch in 0..c {
+                    let value = g[(k / points * c + ch) * points + k % points] as f64;
+                    want[((k / points * c + ch) * h + yy as usize) * w + xx as usize] += share * value;
+                }
+            }
+        }
+        let want: Vec<f32> = want.into_iter().map(|v| v as f32).collect();
+        for d in devices() {
+            let x = Tensor::zeros(&[n, c, h, w], &d).requires_grad();
+            let grid = Tensor::from_vec(grid.clone(), &[n, 1, points, 2], &d);
+            let y = x.grid_sample(&grid, GridMode::Linear, GridPadding::Zeros, false);
+            let got = y.backward_with(&Tensor::from_vec(g.clone(), &[n, c, 1, points], &d)).get(&x).unwrap().to_vec();
+            let e = if reach < 0.0 { got.iter().fold(0.0, |m: f32, v| m.max(v.abs())) } else { error(&got, &want) };
+            assert!(e < 2e-5, "{n}x{c}x{h}x{w}, {points} points to {reach} on {d:?}: error {e}");
+        }
+    }
+}
