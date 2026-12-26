@@ -26,19 +26,24 @@ pub(super) fn split(h: usize) -> Option<[usize; 2]> {
     fits.then(|| [1 << bits.div_ceil(2), 1 << (bits / 2)])
 }
 
-/// Where point `i` is in local memory: `LOCAL_AT`.
-fn at(i: usize) -> usize {
-    i + (i >> 4)
+/// Where point `i` of signals of `h` points is in local memory: `LOCAL_AT`, but in its place for lengths that are not
+/// powers of two, whose steps spread over the banks by themselves and whose addresses then take no arithmetic.
+fn at(h: usize, i: usize) -> usize {
+    if h.is_power_of_two() { i ^ (i >> 4 & 15) } else { i }
+}
+/// The code of a kernel for `h` points with the places of [`at`].
+fn placed(h: usize, code: String) -> String {
+    if h.is_power_of_two() { code } else { code.replace("LOCAL_AT(", "(") }
 }
 
 /// The places in local memory of the points `first + step u`, for `u` below `r`, given all the values that the
 /// variable `first` takes. If they are always at the same distance, that is in the code and not computed.
-fn places(name: &str, all: &[usize], step: usize, r: usize) -> Vec<String> {
+fn places(h: usize, name: &str, all: &[usize], step: usize, r: usize) -> Vec<String> {
     let place = |u: usize| {
-        let far = |first: usize| at(first + step * u) - at(first);
-        match all.iter().all(|&first| far(first) == far(all[0])) {
-            true => format!("s[{name}at + {}u]", far(all[0])),
-            false => format!("s[LOCAL_AT({name} + {}u)]", step * u),
+        let far = |first: usize| at(h, first + step * u).checked_sub(at(h, first));
+        match far(all[0]).filter(|&same| all.iter().all(|&first| far(first) == Some(same))) {
+            Some(same) => format!("s[{name}at + {same}u]"),
+            None => format!("s[LOCAL_AT({name} + {}u)]", step * u),
         }
     };
     (0..r).map(place).collect()
@@ -83,7 +88,7 @@ fn all_passes(
         code += &each(&if i == 0 {
             format!("idx at = sig * {h}u + j;\n") + &(0..r).map(first).collect::<String>()
         } else {
-            let from = places("x", &xs, m, r);
+            let from = places(h, "x", &xs, m, r);
             let from = from.iter().enumerate().map(|(u, from)| format!("g[{u}] = {from};\n"));
             format!("idx x = sig * {h}u + j / {m}u * {}u + j % {m}u, xat = LOCAL_AT(x);\n", m * r) + &from.collect::<String>()
         });
@@ -95,7 +100,7 @@ fn all_passes(
         let write = |q: usize, re: &str, im: &str| format!("g[{q}].x = {re};\ng[{q}].y = {im};\n");
         code += &each(&butterfly(root, r, read, write));
         code += "SYNC_FFT;\n";
-        let store: String = places("y", &ys, per, r).iter().enumerate().map(|(q, to)| format!("{to} = g[{q}];\n")).collect();
+        let store: String = places(h, "y", &ys, per, r).iter().enumerate().map(|(q, to)| format!("{to} = g[{q}];\n")).collect();
         let store = each(&format!("idx y = sig * {h}u + j, yat = LOCAL_AT(y);\n{store}"));
         code += &if i + 1 < radices.len() { store + "SYNC_FFT;\n" } else { last(&[each(&give(r)), store]) };
     }
@@ -168,7 +173,7 @@ pub(super) fn source(h: usize, mode: usize) -> String {
     });
     let r = local_radices(h).expect("a length for local memory")[0];
     let near: Vec<usize> = (0..per * h / r).map(|t| t / (h / r) * h + t % (h / r)).collect();
-    let near = places("at", &near, h / r, r);
+    let near = places(h, "at", &near, h / r, r);
     let first = |u: usize| {
         if mode == 2 {
             let start = if u == 0 { "idx atat = LOCAL_AT(at);\n" } else { "" };
@@ -198,14 +203,15 @@ pub(super) fn source(h: usize, mode: usize) -> String {
         if mode == 2 { &before } else { "" },
         if mode == 1 { &after } else { "" },
     );
-    format!(
+    let code = format!(
         "KERNEL {}(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* b, Params p) {{\n\
          #ifdef __OPENCL_VERSION__\n__local float2 s[LOCAL_AT({all})];\n#else\n__shared__ float2 s[LOCAL_AT({all})];\n#endif\n\
          {}}}\n",
         name(h, mode),
         in_c(&body),
-        all = per * h
-    )
+        all = (per * h).next_multiple_of(16)
+    );
+    placed(h, code)
 }
 /// The name of the kernel for `h` points and one of the modes.
 pub(super) fn name(h: usize, mode: usize) -> String {
@@ -273,7 +279,7 @@ pub(super) fn chirp(h: usize) -> String {
     let radices = local_radices(h).expect("a length for local memory");
     let r = radices[0];
     let near: Vec<usize> = (0..per * h / r).map(|t| t / (h / r) * h + t % (h / r)).collect();
-    let near = places("at", &near, h / r, r);
+    let near = places(h, "at", &near, h / r, r);
     // The signal by its numbers, with zeros up to `h`.
     let signal = |u: usize| {
         format!(

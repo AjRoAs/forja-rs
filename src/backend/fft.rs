@@ -1304,11 +1304,12 @@ impl LocalPlan {
     }
 }
 
-/// What the kernels in local memory need before them. `LOCAL_AT` leaves a gap after every 16 points: without it, the
-/// last pass reads with a step of 8 points, which all are in two of the 32 banks of a group.
+/// What the kernels in local memory need before them. `LOCAL_AT` permutes every 16 points: without it, the
+/// last pass reads with a step of 8 points, which all are in two of the 32 banks of a group. A gap after every 16 did the
+/// same, but took memory, and fewer groups fitted in a core at once.
 fn local_macros() -> String {
     format!(
-        "#define LOCAL_AT(i) ((i) + ((i) >> 4))\n\
+        "#define LOCAL_AT(i) ((i) ^ ((i) >> 4 & 15u))\n\
          #define LOCAL_EACH ({LOCAL_POINTS} / GROUP)\n#define LOCAL_UNROLL _Pragma(\"unroll\")\n\
          #ifdef __OPENCL_VERSION__\n#define SYNC_FFT barrier(CLK_LOCAL_MEM_FENCE)\n\
          #else\n#define SYNC_FFT __syncthreads()\n#endif\n\
