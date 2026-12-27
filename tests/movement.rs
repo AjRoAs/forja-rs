@@ -377,6 +377,33 @@ fn masks_choose_across_the_blocks_of_a_device() {
     }
 }
 
+/// Shapes whose rows do not fit in the parts of 65536 bytes that the host goes through, one mask after
+/// another so that each result lands in memory that the one before left written.
+#[test]
+fn coordinates_across_the_parts_of_the_host() {
+    let (_one, devices) = devices();
+    for dev in &devices {
+        for shape in [&[200_003][..], &[401, 499], &[3, 70_001], &[70_001, 3], &[7, 11, 13, 199], &[50, 1, 4001, 1]] {
+            let len: usize = shape.iter().product();
+            for (seed, one_in) in [(1, 1), (2, 2), (3, 2), (4, 3), (5, 5000)] {
+                let mut rng = Rng::new(seed);
+                let held: Vec<bool> = (0..len).map(|_| rng.below(one_in) == 0).collect();
+                let mask = held.iter().map(|&h| f32::from(u8::from(h))).collect();
+                let mask = Tensor::from_vec(mask, shape, dev).to_dtype(DType::Bool);
+                let want: Vec<i32> = (0..len).filter(|&i| held[i]).flat_map(|i| coords(i, shape)).map(|c| c as i32).collect();
+                let (rows, columns) = (mask.argwhere(), mask.nonzero());
+                let (count, rank) = (want.len() / shape.len(), shape.len());
+                assert_eq!(rows.shape(), [count, rank], "{shape:?} on {dev:?}");
+                assert!(rows.to_vec_i32() == want, "rows of {shape:?}, 1 in {one_in}, on {dev:?}");
+                for (d, column) in columns.iter().enumerate() {
+                    let along = want.iter().skip(d).step_by(rank).copied();
+                    assert!(column.to_vec_i32().into_iter().eq(along), "axis {d} of {shape:?}, 1 in {one_in}, on {dev:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn sliding_windows_and_their_sums() {
     let (_one, devices) = devices();

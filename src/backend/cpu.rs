@@ -161,6 +161,42 @@ pub(crate) fn scratch(len: usize) -> Vec<f32> {
     reused(len).unwrap_or_else(|| vec![0.0; len])
 }
 
+/// [`scratch`] for results whose length depends on the values, seldom the same twice: a free buffer up
+/// to an eighth longer also serves. Fresh memory costs more than finding the elements, and above
+/// 32 MiB the allocator of Linux asks the system for it every time.
+pub(crate) fn scratch_near(len: usize) -> Vec<f32> {
+    reused_near(len).unwrap_or_else(|| vec![0.0; len])
+}
+
+pub(crate) fn reused_near(len: usize) -> Option<Vec<f32>> {
+    if len < POOL_MIN {
+        return None;
+    }
+    let most = len + len / 8;
+    let mut pool = POOL.lock().ok()?;
+    // By capacity: a buffer cut short again and again would hold ever more than it counts for.
+    let fits = |v: &Vec<f32>| v.capacity() <= most;
+    let (&found, free) = pool.free.range_mut(len..=most).find(|(_, free)| free.last().is_some_and(fits))?;
+    let mut v = free.pop()?;
+    if free.is_empty() {
+        // Lengths that never come back must not pile up.
+        pool.free.remove(&found);
+    }
+    pool.values -= found;
+    v.truncate(len);
+    Some(v)
+}
+
+/// `values` in a buffer of `device`, which holds `like`. On the CPU their memory, from [`scratch`] or
+/// [`scratch_near`], is used again after it.
+pub(crate) fn beside(device: &dyn Backend, like: &Buf, values: Vec<f32>) -> Buf {
+    if like.is::<Data>() || like.is::<pending::Pending>() {
+        buf(values)
+    } else {
+        device.upload(bytemuck::cast_vec(values))
+    }
+}
+
 fn zeroed(len: usize) -> Vec<f32> {
     match reused(len) {
         Some(mut v) => {

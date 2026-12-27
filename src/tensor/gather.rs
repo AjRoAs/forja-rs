@@ -1,6 +1,8 @@
 //! Selecting and writing by index tensors and masks.
 
+use super::direct::{PART, held};
 use super::*;
+use crate::backend::cpu;
 use crate::rayon::prelude::*;
 
 impl Tensor {
@@ -138,7 +140,12 @@ impl Tensor {
     /// The coordinates of the elements that are not 0, in order, as `I32` `[count, rank]`:
     /// `torch.argwhere`. How many there are is only known by reading them.
     pub fn argwhere(&self) -> Tensor {
-        coordinates(self, mask_positions(self))
+        let (bits, rank) = (self.detach().to_dtype(DType::Bool), self.rank());
+        let Some(words) = self.device().0.host(&bits.0.buf).filter(|_| rank > 0) else {
+            return coordinates(self, mask_positions(self));
+        };
+        let rows = held_rows(&bytemuck::cast_slice(words)[..self.len()], self.shape());
+        bits.found(&[rows.len() / rank, rank], rows)
     }
     /// [`Tensor::argwhere`] for browsers, as [`Tensor::to_vec_async`].
     pub fn argwhere_async(&self) -> impl Future<Output = Tensor> + Send + use<> {
@@ -151,7 +158,7 @@ impl Tensor {
         if let Some(columns) = compact_on_device(self, &st, shape) {
             return columns;
         }
-        let bits = self.to_dtype(DType::Bool);
+        let bits = self.detach().to_dtype(DType::Bool);
         let copy;
         let bytes: &[u8] = match self.device().0.host(&bits.0.buf) {
             Some(words) => &bytemuck::cast_slice(words)[..self.len()],
@@ -161,8 +168,12 @@ impl Tensor {
             }
         };
         let columns = held_coordinates(bytes, shape);
-        let count = columns.first().map_or(0, Vec::len);
-        columns.into_iter().map(|c| Tensor::from_i32(c, &[count], self.device())).collect()
+        columns.into_iter().map(|c| bits.found(&[c.len()], c)).collect()
+    }
+    /// Positions found on the host in this mask, as `I32` words, in a tensor on its device.
+    fn found(&self, shape: &[usize], words: Vec<f32>) -> Tensor {
+        let buf = cpu::beside(&*self.device().0, &self.0.buf, words);
+        Tensor::typed_leaf(self.device(), buf, shape.to_vec(), DType::I32, false)
     }
     /// [`Tensor::nonzero`] for browsers, as [`Tensor::to_vec_async`].
     pub fn nonzero_async(&self) -> impl Future<Output = Vec<Tensor>> + Send + use<> {
@@ -243,17 +254,52 @@ fn compact_on_device(mask: &Tensor, steps: &[usize], sizes: &[usize]) -> Option<
     columns.collect()
 }
 
-/// A column per axis with the coordinates of the bytes that are not 0, in order.
-fn held_coordinates(bytes: &[u8], shape: &[usize]) -> Vec<Vec<i32>> {
-    const PART: usize = 1 << 16;
+/// The coordinates of the bytes that are not 0, in order: a row of `I32` words for each.
+fn held_rows(bytes: &[u8], shape: &[usize]) -> Vec<f32> {
+    let (&row, before) = shape.split_last().expect("an axis at least");
+    let (rank, counts) = (shape.len(), held(bytes));
+    let mut out = cpu::scratch_near(counts.iter().sum::<usize>() * rank);
+    let mut rest = bytemuck::cast_slice_mut::<_, i32>(&mut out);
+    let mut pieces = Vec::with_capacity(counts.len());
+    for &n in &counts {
+        let (head, tail) = rest.split_at_mut(n * rank);
+        pieces.push(head);
+        rest = tail;
+    }
+    pieces.into_par_iter().zip(bytes.par_chunks(PART)).enumerate().for_each(|(k, (piece, bytes))| {
+        let (mut done, mut at) = (0, 0);
+        while at < bytes.len() && done < piece.len() {
+            let (line, first) = ((k * PART + at) / row, (k * PART + at) % row);
+            let part = &bytes[at..bytes.len().min(at + row - first)];
+            let start = done;
+            for (j, &b) in part.iter().enumerate() {
+                // Written always and kept only if it holds: no branch to guess.
+                let Some(o) = piece.get_mut(done + rank - 1) else { break };
+                *o = (first + j) as i32;
+                done += if b != 0 { rank } else { 0 };
+            }
+            let mut rest = line;
+            for (d, &n) in before.iter().enumerate().rev() {
+                let c = (rest % n) as i32;
+                piece[start..done].iter_mut().skip(d).step_by(rank).for_each(|o| *o = c);
+                rest /= n;
+            }
+            at += part.len();
+        }
+    });
+    out
+}
+
+/// A column per axis with the coordinates of the bytes that are not 0, in order, as `I32` words.
+fn held_coordinates(bytes: &[u8], shape: &[usize]) -> Vec<Vec<f32>> {
     let Some((&row, before)) = shape.split_last() else { return Vec::new() };
-    let counts: Vec<usize> = (bytes.par_chunks(PART)).map(|c| c.iter().map(|&b| usize::from(b != 0)).sum()).collect();
+    let counts = held(bytes);
     let total = counts.iter().sum();
-    let mut out: Vec<Vec<i32>> = shape.iter().map(|_| vec![0; total]).collect();
+    let mut out: Vec<Vec<f32>> = shape.iter().map(|_| cpu::scratch_near(total)).collect();
     // The piece of every column that each part writes.
     let mut pieces: Vec<Vec<&mut [i32]>> = counts.iter().map(|_| Vec::with_capacity(shape.len())).collect();
     for column in &mut out {
-        let mut rest = &mut column[..];
+        let mut rest = bytemuck::cast_slice_mut(column);
         for (&n, piece) in counts.iter().zip(&mut pieces) {
             let (head, tail) = rest.split_at_mut(n);
             piece.push(head);
@@ -287,11 +333,7 @@ fn held_coordinates(bytes: &[u8], shape: &[usize]) -> Vec<Vec<i32>> {
 /// Reads one byte per element instead of converting the mask to words on the device first.
 fn mask_positions(mask: &Tensor) -> Vec<u32> {
     let bytes = mask.to_dtype(DType::Bool).to_bytes();
-    const PART: usize = 1 << 16;
-    let counts: Vec<usize> = bytes
-        .par_chunks(PART)
-        .map(|c| c.iter().filter(|&&b| b != 0).count())
-        .collect();
+    let counts = held(&bytes);
     let mut out = vec![0u32; counts.iter().sum()];
     let mut rest = &mut out[..];
     let mut parts = Vec::with_capacity(counts.len());
@@ -337,4 +379,47 @@ fn columns(found: &Tensor) -> Vec<Tensor> {
     (0..found.shape()[1])
         .map(|d| found.narrow(1, d, 1).reshape(&[count]))
         .collect()
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+
+    /// Whether `op` leaves a result of `words` words that the next one, somewhat shorter, takes. Tests
+    /// that run at the same time may empty the pool, hence the attempts.
+    fn kept(words: usize, op: impl Fn() -> Tensor) -> bool {
+        (0..20).any(|_| {
+            drop(op());
+            cpu::reused_near(words - 1000).is_some()
+        })
+    }
+
+    /// Fresh memory made `nonzero` three times slower as soon as a result passed 32 MiB.
+    #[test]
+    fn results_of_masks_use_memory_again() {
+        let dev = Device::cpu();
+        // Lengths that no other test has.
+        let held = |count: usize| {
+            let v = (0..1_500_000).map(|i| f32::from(u8::from(i < count))).collect();
+            Tensor::from_vec(v, &[1500, 1000], &dev).to_dtype(DType::Bool)
+        };
+        let (x, a, b, c) = (Tensor::zeros(&[1500, 1000], &dev), held(410_003), held(520_007), held(330_001));
+        assert!(kept(410_003, || a.nonzero().remove(0)));
+        assert!(kept(520_007, || x.mask_select(&b)));
+        assert!(kept(660_002, || c.argwhere()));
+        let few = Tensor::zeros(&[330_001], &dev);
+        assert!(kept(1_500_000, || x.mask_scatter(&c, &few)));
+    }
+
+    #[test]
+    fn a_buffer_is_not_cut_short_without_end() {
+        let len = 2_345_678;
+        let short = || {
+            let mut v = vec![0.0f32; len];
+            v.truncate(len / 2);
+            drop(cpu::buf(v));
+            cpu::reused_near(len / 2)
+        };
+        assert!((0..5).all(|_| short().is_none()));
+    }
 }
