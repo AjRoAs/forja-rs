@@ -762,6 +762,28 @@ Hay tres caminos:
 - **`bf16` y TF32** leen la imagen una vez más por posición, para buscar la escala de cada ventana. Con menos de 16 canales siguen en `f32`; también las 3x3 de paso 1, sin dilatación: en TF32 con hasta 320 canales, y en la Radeon con cualquiera.
 - **La Radeon redondea al sumar:** sus unidades dan 4,8e-7 donde la suma exacta es 0.
 
+### Dónde se va el tiempo de lo que sigue por detrás de PyTorch
+
+Tiempo del kernel principal solo, sin copias ni envío, contra la operación entera (27-12-2026, `bench_quiet.py --final --all`, perfil `quick`, `forja::profile`, ms). **Si el kernel solo ya pasa de PyTorch, quitar copias no basta.**
+
+| Fila | Dispositivo | Kernel | Entera | PyTorch | Qué falta |
+|---|---|---|---|---|---|
+| matmul `f16` 1024 | Vulkan RTX | 0,075 | 0,101 | 0,061 | el kernel |
+| matmul `f16` 2048 | Vulkan RTX / OpenCL | 0,387 / 0,416 | 0,482 / 0,422 | 0,367 | el kernel; en Vulkan, también copias y envío |
+| matmul `bf16` 2048 | Vulkan RTX / OpenCL | 0,390 / 0,420 | 0,522 / 0,426 | 0,360 | el kernel; en Vulkan, también las escalas |
+| 3x3 `f16` 2x320 | Vulkan RTX | 0,428 | 0,479 | 0,364 | el kernel |
+| 3x3 `f16` 2x320, paso 2 | Vulkan RTX / OpenCL | 0,123 / 0,146 | 0,180 / 0,204 | 0,132 | copias y envío / el kernel |
+| conv3d `f16` | Vulkan RTX | 0,942 | 0,968 | 0,794 | el kernel |
+| 32x65536x32 `f32` | Vulkan RTX | 0,039 | 0,072 | 0,038 (TF32) | el envío de tres kernels |
+| 3x3 `f16` 2x320 | Vulkan 880M | 1,77 | 1,77 | 1,02 | Winograd en `f16` (MIOpen), menos preciso |
+| 3x3 `f16` 1x512 | Vulkan 880M | 10,2 | 10,7 | 6,73 | lo mismo |
+| 1x1 `f16` | Vulkan 880M | 2,08 | 2,13 | 1,61 | el kernel |
+| 7x7 `f16` | Vulkan 880M | 1,66 | 2,72 | 1,84 | 1,02 de copiar la imagen por líneas |
+| matmul `bf16` 1024 / 2048 | Vulkan 880M | 0,325 / 2,37 | 0,591 / 3,15 | 0,406 / 2,14 | escalas y copias / también el kernel |
+
+- **`bf16` en Vulkan pasa por `f16` con escalas,** y no se puede evitar desde wgpu 31: ni naga ni wgpu-hal conocen `VK_KHR_shader_bfloat16`. Entre los controladores de esta máquina solo lo ofrece el de NVIDIA (595.112.07); el de la Radeon (Mesa), no.
+- **No son límites del hardware** las filas en las que falta el kernel en OpenCL y en Vulkan sobre la RTX: cuBLAS y cuDNN van más rápido en la misma tarjeta. Lo probado hasta ahora: de 1 a 8 subgrupos por grupo, leer las matrices en su sitio, 17 formas de bloque, cargar por adelantado y franjas.
+
 ### Convoluciones en `f16` en HIP
 
 Manda el número de filtros, porque la copia de una ventana se amortiza multiplicándola por todos ellos. Barrido en una Radeon 880M, hacia delante y sin grupos:
