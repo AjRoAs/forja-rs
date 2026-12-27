@@ -35,7 +35,7 @@ pub(super) struct Units {
     /// Invocations of a subgroup, which work on one block of the result.
     pub(super) subgroup: usize,
     /// Tiles of a block, down and across.
-    block: [usize; 2],
+    pub(super) block: [usize; 2],
     /// Loads the next tiles before multiplying the present ones, which hides the latency of the
     /// memory of a discrete GPU.
     ahead: bool,
@@ -436,6 +436,9 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let units = self.units?;
         if !c.fits() || of == DType::F32 && c.products() < WORK {
             return None;
+        }
+        if of == DType::F16 && let Some(y) = self.pixel_conv(x, weight, to, c) {
+            return Some(y);
         }
         if let Some(y) = self.implicit_conv(x, weight, [of, to], c) {
             return Some(y);

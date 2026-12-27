@@ -746,15 +746,21 @@ fn half_volume_windows() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(27);
     let mut whole = |s: &[usize]| Tensor::randn(s, &mut rng, &cpu).round().clamp(-1., 1.);
-    let x = whole(&[2, 64, 5, 13, 25]);
+    let x = whole(&[2, 64, 5, 13, 29]);
     let w = whole(&[64, 64, 3, 3, 3]);
     let opts = ConvOptions::default().padding(&[1, 1, 1]);
     let want = no_grad(|| x.conv(&w, &opts)).round();
-    for dev in devices().into_iter().filter(|d| d.id().starts_with("hip:")) {
+    for dev in devices().into_iter().filter(|d| d.id().starts_with("hip:") || d.id().starts_with("gpu:")) {
         for ty in HALVES {
+            // On Vulkan only `F16` reads the image by pixels.
+            let vulkan = dev.id().starts_with("gpu:");
+            if vulkan && ty == DType::BF16 {
+                continue;
+            }
+            let way = if vulkan { "implicit_pixels" } else { "wave_windows" };
             let (a, b) = (x.to_device(&dev).to_dtype(ty), w.to_device(&dev).to_dtype(ty));
             let (y, report) = forja::profile::Profile::new(&dev).run(|| no_grad(|| a.conv(&b, &opts))).unwrap();
-            let wave = report.kernels.iter().any(|k| k.kernel.starts_with("wave_windows"));
+            let wave = report.kernels.iter().any(|k| k.kernel.starts_with(way));
             if dev.name().contains("880M") && dev.half_products(ty) {
                 assert!(wave, "{report}");
             }

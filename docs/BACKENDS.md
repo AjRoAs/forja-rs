@@ -340,6 +340,15 @@ let y = loop {
 
 **Hardware.** `Device::physical` junta las API de una misma tarjeta (`gpu:0` y `cuda:0`) y `Device::telemetry` da uso, temperatura y vatios: NVIDIA con NVML; AMD y la CPU, en Linux. `cargo run --example devices` lo muestra todo.
 
+### HIP: un solo ROCm
+
+Puede haber dos versiones instaladas a la vez: en esta máquina, la 7.2.4 en `/opt/rocm/lib`, sin rocBLAS, y la 7.14 en `/opt/rocm/core/lib`, con rocBLAS y MIOpen. **No se pueden mezclar:** los kernels que trae la rocBLAS 7.14 no se lanzan con el HIP 7.2, y el proceso termina con SIGSEGV (visto con una matriz por vector en `f16`).
+
+- **Todas las bibliotecas salen del mismo directorio:** HIP, hipRTC, rocBLAS, MIOpen y RCCL. Se elige entre `lib` y `core/lib` de `ROCM_PATH` (o `/opt/rocm`), y va primero el que tenga rocBLAS. `FORJA_HIP_LIB` fija el archivo de HIP, y con él el directorio de las demás.
+- **`LD_LIBRARY_PATH`** puede llevar a HIP a un compilador de otra versión, y entonces falla la primera copia a la tarjeta («write returned error 1»). Por eso se cargan antes `libhsa-runtime64` y `libamd_comgr` del directorio elegido.
+- **7.14 contra 7.2,** en 444 filas de `examples/ops` en la Radeon 880M: media 0,99 (una ronda). Las filas que salían peores y se repitieron en 6 rondas alternadas quedaron entre 0,92 y 1,05.
+- **Logaritmo propio** (`native/hip_log.c`): el último bit del `logf` de ROCm 7.14 depende de lo que haya alrededor, y una operación daba otros bits sola que fusionada.
+
 ### HIP: abrirlo antes de crear hilos
 
 **Abre `hip:N`, o llama a `Device::list`, antes de lanzar otros hilos.** Si no, el programa puede terminar con SIGSEGV en código que no tiene ningún error. Es raro: con `tests/tensor_ops`, 8 a la vez, 2 de 800 ejecuciones un día y 0 de 1500 otro.
@@ -545,7 +554,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 - **Winograd en CUDA, HIP y OpenCL:** las convoluciones de 3x3 con paso 1, sin grupos ni dilatación, y su gradiente de la imagen van por F(4x4, 3x3) ([tiempos y precisión](COMPARATIVA.md#convoluciones-de-3x3-contra-tf32)).
   - **Cuándo:** desde 48 canales de entrada y 64 bloques de 4x4 salidas entre todas las imágenes. En GPU con memoria propia, también con menos bloques si los núcleos transformados ocupan hasta 24 MiB. Los umbrales salen de una RTX 5060 Ti y una Radeon 880M; con otras cachés pueden no ser los mejores.
   - **Memoria:** la imagen se transforma por partes de unos 8 MiB, que caben en la caché de la GPU (3,3 ms en vez de 4,3 con 128 canales de 512x512), o de 64 en las integradas. Los núcleos transformados ocupan 4 veces los originales mientras dura la operación.
-  - **HIP integrado, `f32`:** `native/miopen.rs` busca `libMIOpen.so.1` en `lib` y `core/lib` de ROCm y en la ruta del sistema (`FORJA_MIOPEN_LIB` fija el archivo). Solo acepta Winograd determinista sin memoria de trabajo. La primera llamada por forma busca el algoritmo y puede compilarlo. A partir de 2²⁸ productos prueba 3×3 de paso 1 con sus dos gradientes, 5×5 de paso 1 hacia delante y para el gradiente de la imagen, y 7×7 de paso 2 con tres canales de entrada solo hacia delante. Si falta la biblioteca o no ofrece ese algoritmo, usa los kernels propios; `FORJA_WINOGRAD=0` desactiva también este camino.
+  - **HIP integrado, `f32`:** `native/miopen.rs` busca `libMIOpen.so.1` en [el directorio de ROCm](#hip-un-solo-rocm) (`FORJA_MIOPEN_LIB` fija el archivo). Solo acepta Winograd determinista sin memoria de trabajo. La primera llamada por forma busca el algoritmo y puede compilarlo. A partir de 2²⁸ productos prueba 3×3 de paso 1 con sus dos gradientes, 5×5 de paso 1 hacia delante y para el gradiente de la imagen, y 7×7 de paso 2 con tres canales de entrada solo hacia delante. Si falta la biblioteca o no ofrece ese algoritmo, usa los kernels propios; `FORJA_WINOGRAD=0` desactiva también este camino.
   - **Sin MIOpen:** para esa 7×7 con salidas múltiplo de ocho y para 3×3 con ocho entradas y ocho salidas por grupo, las GPU nativas integradas comparten los pesos entre cuatro filas consecutivas. Cada hilo calcula ocho canales sin guardar la imagen en memoria compartida.
   - **Qué cambia en los valores:** el error se reparte por el bloque. Una salida muy pequeña al lado de otras muy grandes pierde dígitos, y un infinito o NaN en la imagen llena de NaN sus bloques de 4x4, no solo las ventanas que lo tocan. `FORJA_WINOGRAD=0` vuelve al producto directo.
   - **Más formas** (`native/conv.c` y `native/conv.rs`): también con dilatación, de una y de tres dimensiones, con núcleos de 2 o 3 por eje, y con paso 2 si el núcleo es de 4. Los dos gradientes van igual. Con paso 2, los píxeles pares y los impares son canales distintos. La 3x3 con paso 2 sigue siendo un producto directo: en la RTX tardaba 0,38 ms contra 0,64.
@@ -660,7 +669,8 @@ Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva
 | Dispositivo | Con qué | `f16`, `bf16` | TF32 |
 |---|---|---|---|
 | CUDA | cuBLAS (productos) y cuDNN (convoluciones y gradientes) | ✅ | ✅ |
-| HIP | rocBLAS o kernels propios en RDNA 3: productos y convoluciones sin grupos hacia delante ([cuáles](#convoluciones-en-f16-en-hip)) | ✅ | |
+| HIP | rocBLAS o kernels propios en RDNA 3: productos y convoluciones sin grupos hacia delante ([cuáles](#convoluciones-en-f16-en-hip)); MIOpen en convoluciones de dos ejes | ✅ | |
+| CPU con AVX512-BF16 | `vdpbf16ps` (`cpu_brain.rs`): productos, y convoluciones de paso 1 sin grupos hacia delante, de tensores que ya son `bf16` | solo `bf16` | |
 | Vulkan | matrices cooperativas (`VK_KHR_cooperative_matrix`): productos, y convoluciones sin grupos hacia delante ([cuáles](#convoluciones-en-las-unidades-de-matrices-de-vulkan)) | ✅ | ✅ |
 | OpenCL en NVIDIA (Ampere o posterior), y CUDA sin cuBLAS | kernels propios (`native/units.c`): productos, y convoluciones sin grupos hacia delante | ✅ | ✅ |
 | Los demás | se calcula en `f32` | | |
@@ -670,7 +680,9 @@ Una matriz que no cumple lo necesario (singular en `solve`, no definida positiva
   - **Velocidad:** en matrices `f16` y `bf16` de 2048 tarda 1,25-1,3 veces lo que cuBLAS; en una de 16384x1024 por 1024x4096, 1,07 veces (RTX 5060 Ti, medida orientativa). Por eso cuBLAS va primero si está.
   - **Convoluciones** (`native/units_conv.c`): la imagen se copia una vez con los canales de cada posición juntos, y las ventanas se leen de ahí sin copiarlas. Se usa sin cuDNN, desde 32 filtros. Con más de 256 canales o filtros, el 3x3 de paso 1 va por Winograd en `f32`; en CUDA con cuBLAS, los demás núcleos de 2 a 9 posiciones copian las ventanas. El kernel se compila para cada forma, así que en CUDA hace falta NVRTC.
   - **`FORJA_OWN_PRODUCTS=1`** los elige aunque haya biblioteca, para probarlos o medirlos.
-- **HIP sin rocBLAS:** si el controlador identifica la arquitectura como `gfx11` (probado en la Radeon 880M), `native/wave.c` usa WMMA con suma en `f32` a partir de 128 filas y columnas y con eje interior múltiplo de 16. Para los demás tamaños, `native/units.c` suma pares de productos. No se usa el mismo reparto en RDNA 4: cambió el formato de los operandos. En HIP `set_tf32(true)` devuelve `false` incluso al forzar los kernels propios.
+- **HIP sin rocBLAS:** si el controlador identifica la arquitectura como `gfx11` (probado en la Radeon 880M), `native/wave.c` usa WMMA con suma en `f32` a partir de 128 filas y columnas y con eje interior múltiplo de 16. Para los demás tamaños, `native/units.c` suma pares de productos. No se usa el mismo reparto en RDNA 4: cambió el formato de los operandos. En HIP `set_tf32(true)` devuelve `false` incluso al forzar los kernels propios, y `f32` sigue exacto.
+- **HIP con MIOpen, `f16` y `bf16`:** a partir de 2²⁸ productos, sin dilatación y con dos ejes, MIOpen prueba sus algoritmos la primera vez que ve una forma y se usa el más rápido. Su Winograd en `f16` redondea por dentro: se aparta hasta 5e-4 de la suma de magnitudes, y los demás caminos 3e-7. PyTorch lo usa siempre; forja-rs, solo después de `set_tf32(true)`. En la Radeon 880M (ms, medida orientativa, exacto / con `set_tf32` / PyTorch ajustado): 3x3 2x320, 3,01 / 1,06 / 1,13; 3x3 1x512, 15,6 / 8,24 / 8,09; 7x7, 3,91 / 2,30 / 2,39.
+- **CPU, `bf16`:** contra PyTorch, por turnos: matrices de 1024, 1,49 ms contra 1,53; de 2048, 10,7 contra 12,5; 3x3 2x320, 9,5 contra 10,5. `half_products(BF16)` sigue en `false`, así que `autocast` no cambia. Los números menores que 1,2e-38 cuentan como cero.
 - **`f32` exacto en CUDA:** los productos grandes con un eje interior de 128 o más van por cuBLAS, salvo los lotes de varias matrices con 2^19 valores de resultado o más y al menos 128 columnas, en los que ganan los kernels de forja-rs. En convoluciones casi siempre ganan los kernels de forja-rs; cuDNN hace las de un canal por grupo en dos ejes, hacia delante. Con TF32 y en media precisión es al revés: cuDNN hace todas menos las de núcleo 3 en las que gana Winograd (TF32) y algunos gradientes. Las transpuestas en `f32` siguen la misma regla. **Sin cuDNN, TF32 puede ser más lento que `f32` exacto:** la 3x3 con paso 2 de 2x320x64x64 tarda 0,83 ms, contra 0,43 en exacto y 0,22 con cuDNN.
 - **Siempre los mismos bits:** cuDNN tiene motores que pueden dar otros en cada ejecución. forja-rs no los usa, porque un entrenamiento reanudado tiene que coincidir con uno seguido. PyTorch sí los usa, y por eso algunos gradientes en `f32` con paso mayor que 1 son más lentos aquí.
 - **Vulkan:** hacen falta teselas de 16x16 con operandos `f16` y suma `f32`. Probado en una RTX 5060 Ti y en una Radeon 880M. Los valores de `bf16` y `f32` no caben en `f16`, así que cada fila y cada columna se divide por una potencia de dos y el resultado se multiplica por ella.
@@ -688,6 +700,7 @@ Hay dos caminos:
 | Con copia (`gpu/units.rs`) | Radeon: los demás núcleos | escribe todas las ventanas en un buffer y hace un producto de matrices |
 
 - **Los pesos se reordenan** por posición del núcleo. Con canales múltiplos de 16, cada paso calcula una sola posición en vez de 16.
+- **Radeon (integradas), `f16`:** `src/backend/gpu/pixels.rs` guarda antes la imagen con los canales de cada píxel juntos, y 16 ventanas seguidas se cargan directas a las unidades de matrices. Se usa con canales múltiplos de 16 y líneas que llenan las teselas al menos en 7/8, salvo en 1x1 y en 3x3 de paso 1 con más de 320 canales. Medida orientativa en la 880M: conv3d, de 13,4 a 4,0-5,2 ms; conv1d de 512 canales, de 11,1 a 8,2; 3x3 con paso 2, de 1,27 a 0,92.
 - **`bf16` y TF32** leen la imagen una vez más por posición, para buscar la escala de cada ventana. Con menos de 16 canales, o con 3x3 de paso 1 y hasta 320 canales, siguen en `f32`.
 - **La Radeon redondea al sumar:** sus unidades dan 4,8e-7 donde la suma exacta es 0.
 

@@ -45,6 +45,7 @@ mod vector;
 mod windows;
 mod few;
 mod implicit;
+mod pixels;
 mod packed;
 mod order;
 mod factor;

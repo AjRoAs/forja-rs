@@ -148,7 +148,7 @@ impl Gpu {
     }
 
     /// The filters in tiles, with the channels of a position of the kernel together.
-    fn tiled_weights(
+    pub(super) fn tiled_weights(
         &self,
         weight: &Buf,
         ty: DType,

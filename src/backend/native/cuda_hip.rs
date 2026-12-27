@@ -497,10 +497,11 @@ fn hip_rtc(lib: &'static Library) -> Result<Rtc> {
 /// spills to scratch memory and runs 25 times slower. NVRTC has no such option.
 const HIP_BOUND: &str = "--gpu-max-threads-per-block=256";
 
-/// A program for HIP, with forja's own `powf` if it raises to a power.
+/// A program for HIP, with forja's own `powf` and `logf` if it uses them.
 fn for_hip(source: &str) -> String {
     let pow = if source.contains("F(pow)") { include_str!("hip_pow.c") } else { "" };
-    format!("{pow}{source}")
+    let log = if source.contains("F(log)") { include_str!("hip_log.c") } else { "" };
+    format!("{pow}{log}{source}")
 }
 
 impl Current {
