@@ -89,6 +89,15 @@ pub(crate) fn triangle() -> &'static Kernel {
     })
 }
 
+/// Items that have something to do in a launch of `k` in C for `words` of result, if they are fewer: those of
+/// `move_select` copy two words where they fit, and starting the other half took 0.024 ms of 0.378 in the rows of
+/// an embedding on an RTX 5060 Ti.
+#[cfg(feature = "native")]
+pub(crate) fn items(k: &Kernel, params: &[u32], words: usize) -> Option<usize> {
+    let own = k.name == "move_select" && k.c.as_deref() == Some(SOURCE);
+    (own && params.get(2)?.is_multiple_of(2)).then(|| words.div_ceil(2))
+}
+
 /// The kernel of this family with this name.
 pub(crate) fn named(name: &str) -> Option<&'static Kernel> {
     match name {
@@ -770,4 +779,20 @@ fn listed_fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> Opti
         }
         _ => return None,
     })
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_idle_items_are_started() {
+        let k = named("move_select").unwrap();
+        // The copy that a server launches, too.
+        assert_eq!([k, &k.clone()].map(|k| items(k, &[9, 5, 6, 0], 60)), [Some(30); 2]);
+        assert_eq!(items(k, &[9, 5, 3, 0], 60), None);
+        assert_eq!(items(triangle(), &[4, 4, 4, 0], 16), None);
+        let other = Kernel { c: Some("another kernel with that name".into()), ..k.clone() };
+        assert_eq!(items(&other, &[9, 5, 6, 0], 60), None);
+    }
 }

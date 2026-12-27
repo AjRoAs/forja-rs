@@ -1285,7 +1285,8 @@ impl Backend for Native {
             self.launch(index, &mems, p, groups);
             return Some(Arc::new(out));
         }
-        if let Some(items) = crate::backend::flags::items(k, out_words, false) {
+        let items = crate::backend::flags::items(k, out_words, false);
+        if let Some(items) = items.or_else(|| crate::backend::movement::items(k, values, out_words)) {
             let out = self.alloc(out_words);
             let mems: Vec<u64> = std::iter::once(out.mem).chain(mems).collect();
             self.launch(index, &mems, p, items.div_ceil(self.0.driver.group()));
