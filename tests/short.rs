@@ -206,6 +206,19 @@ fn small_products_match_their_definition() {
     }
 }
 
+#[cfg(feature = "std")]
+#[test]
+fn small_dense_product_needs_no_second_sum_on_hip() {
+    for d in devices().into_iter().filter(|d| d.id().starts_with("hip:")) {
+        let a = Tensor::ones(&[64, 256], &d);
+        let b = Tensor::ones(&[256, 256], &d);
+        let (y, report) = forja::profile::Profile::new(&d).run(|| a.matmul(&b)).unwrap();
+        assert_eq!(y.to_vec(), vec![256.; 64 * 256]);
+        // Other tests can submit work to the same device during this profile.
+        assert!(report.by_kernel().iter().any(|k| k.0 == "product_tiles"), "{report}");
+    }
+}
+
 /// Functions of a few thousand numbers go to several threads: the same numbers as one by one, for lengths
 /// around the parts, and also from inside a pool and from several threads at once.
 #[test]

@@ -1,4 +1,5 @@
-//! Products of small matrices in one launch, on GPUs with a memory of their own.
+//! Products of small matrices in one launch. On native GPUs with shared memory we only use this
+//! for untransposed inputs: adjacent columns of the right operand are then contiguous.
 //!
 //! The kernel for large ones cuts the inner axis into parts when the result is small, or most of the GPU would
 //! be idle, and another launch adds them up. For `64x256` by `256x256` that second launch is half of the time.
