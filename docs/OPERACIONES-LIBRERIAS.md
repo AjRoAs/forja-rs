@@ -11,20 +11,20 @@ PyTorch, en [OPERACIONES.md](OPERACIONES.md); las demás informan. Versiones, c�
 
 | Dispositivo | Librería | Filas | forja más rápida | Igual (±5 %) | forja más lenta | forja / librería, media geométrica |
 |---|---|---|---|---|---|---|
-| CUDA | PyTorch | 470 | 211 | 221 | 38 | 0.74 |
-| CUDA | JAX | 476 | 346 | 29 | 101 | 0.76 |
-| CUDA | ONNX Runtime | 291 | 111 | 146 | 34 | 0.72 |
-| CUDA | Burn | 462 | 342 | 95 | 25 | 0.39 |
-| CUDA | CuPy | 102 | 68 | 10 | 24 | 0.59 |
-| Vulkan (RTX) | PyTorch (CUDA) | 469 | 140 | 31 | 298 | 1.07 |
-| Vulkan (RTX) | Burn | 447 | 302 | 88 | 57 | 0.46 |
-| Vulkan (880M) | PyTorch (ROCm) | 464 | 291 | 96 | 77 | 0.72 |
-| Vulkan (880M) | Burn | 443 | 348 | 68 | 27 | 0.32 |
-| CPU | PyTorch | 478 | 375 | 33 | 70 | 0.49 |
-| CPU | JAX | 480 | 341 | 31 | 108 | 0.55 |
-| CPU | ONNX Runtime | 317 | 248 | 21 | 48 | 0.38 |
-| CPU | Burn | 471 | 416 | 10 | 45 | 0.23 |
-| CPU | SciPy/NumPy | 68 | 58 | 0 | 10 | 0.36 |
+| CUDA | PyTorch | 470 | 223 | 221 | 26 | 0.71 |
+| CUDA | JAX | 476 | 360 | 23 | 93 | 0.73 |
+| CUDA | ONNX Runtime | 291 | 115 | 147 | 29 | 0.71 |
+| CUDA | Burn | 462 | 342 | 95 | 25 | 0.38 |
+| CUDA | CuPy | 102 | 70 | 12 | 20 | 0.58 |
+| Vulkan (RTX) | PyTorch (CUDA) | 469 | 152 | 30 | 287 | 1.01 |
+| Vulkan (RTX) | Burn | 447 | 304 | 88 | 55 | 0.43 |
+| Vulkan (880M) | PyTorch (ROCm) | 464 | 299 | 96 | 69 | 0.69 |
+| Vulkan (880M) | Burn | 443 | 350 | 68 | 25 | 0.31 |
+| CPU | PyTorch | 478 | 383 | 35 | 60 | 0.46 |
+| CPU | JAX | 480 | 349 | 31 | 100 | 0.52 |
+| CPU | ONNX Runtime | 317 | 250 | 21 | 46 | 0.37 |
+| CPU | Burn | 471 | 417 | 10 | 44 | 0.22 |
+| CPU | SciPy/NumPy | 68 | 62 | 0 | 6 | 0.34 |
 
 ## Productos con pesos cuantizados, contra ggml
 
@@ -208,8 +208,8 @@ Milisegundos, forja / ggml b13548.
 | matmul matrix by vector 4096 | 0.169 | 0.172 | 0.2 | 0.17 | 0.199 | **0.168** |
 | matmul batch 4096 of 64 | **0.511** | 0.52 | 0.553 | 0.519 | 0.561 | 0.534 |
 | matmul scores 8x16 heads, 1024 | 1.91 | 1.64 | 1.6 | **1.56** | 1.71 | 2.15 |
-| attention 8x16 heads, 1024 | **3.86** | 5.1 | 5.99 | 5.01 | 6.59 | – |
-| attention causal 8x16 heads, 1024 | **2.18** | 2.92 | 5.99 | 2.87 | 4.44 | – |
+| attention 8x16 heads, 1024 | **3.78** | 5.1 | 5.99 | 5.01 | 6.59 | – |
+| attention causal 8x16 heads, 1024 | **2.17** | 2.92 | 5.99 | 2.87 | 4.44 | – |
 | matmul dot 16.8M | **0.327** | 0.329 | 0.357 | 0.352 | 0.663 | 0.629 |
 | conv2d 3x3 2x320x64x64 | **0.427** | 0.717 | 0.809 | 0.718 | 1.17 | – |
 | conv2d f16 3x3 2x320x64x64 | **0.362** | 0.364 | 0.383 | 0.389 | 0.529 | – |
@@ -249,9 +249,9 @@ Milisegundos, forja / ggml b13548.
 | resize bicubic x2 | **2.87** | 4.01 | no existe | 4.35 | 3.92 | – |
 | move pixel_shuffle | 1.09 | 2.15 | 1.15 | **1.07** | 2.19 | – |
 | move permute NCHW to NHWC | 1.26 | 2.17 | 1.14 | 1.1 | **1.1** | – |
-| recurrent LSTM 2x512 bidirectional | 19.7 | 9.35 | 8.63 | **8.63** | 402 | – |
-| fft STFT 8x30 s | **0.465** | 0.7 | 0.582 | no existe | 24.2 | 1.11 |
-| fft complex 4096x1024 | **0.175** | 0.18 | 0.203 | no existe | 1.5 | 0.178 |
+| recurrent LSTM 2x512 bidirectional | **6.12** | 9.35 | 8.63 | 8.63 | 402 | – |
+| fft STFT 8x30 s | **0.463** | 0.7 | 0.582 | no existe | 24.2 | 1.11 |
+| fft complex 4096x1024 | **0.177** | 0.18 | 0.203 | no existe | 1.5 | 0.178 |
 | linalg cholesky 1024 | 0.424 | **0.287** | 0.298 | no existe | 0.855 | 0.631 |
 | linalg solve 1024 | 2.11 | 2.02 | 1.46 | no existe | 3.58 | **1.44** |
 | linalg lu 1024 | 1.96 | 1.97 | **1.34** | no existe | distinto | 1.57 |
@@ -452,11 +452,11 @@ Milisegundos, forja / ggml b13548.
 | move fold 3x3 | **1.28** | 5.07 | no existe | no existe | 6.4 | – |
 | resize bilinear half | 0.659 | 0.686 | 1.43 | **0.634** | 1.79 | – |
 | resize bilinear antialias half | **0.665** | 1.22 | 1.41 | 0.734 | no existe | – |
-| recurrent GRU 2x512 bidirectional | 17.9 | 7.54 | 9.19 | **6.46** | 313 | – |
-| recurrent RNN 2x512 bidirectional | 8.43 | 6.55 | 7.36 | **5.46** | 104 | – |
-| recurrent GRU 2x1024 bidirectional | 64.6 | – | **20** | 23.4 | 315 | – |
+| recurrent GRU 2x512 bidirectional | **5.68** | 7.54 | 9.19 | 6.46 | 313 | – |
+| recurrent RNN 2x512 bidirectional | **2.96** | 6.55 | 7.36 | 5.46 | 104 | – |
+| recurrent GRU 2x1024 bidirectional | **17.2** | – | 20 | 23.4 | 315 | – |
 | recurrent LSTM 2x1024 bidirectional | 70.3 | – | 48.3 | **32.2** | 394 | – |
-| recurrent LSTM 1x128 batch 1 | 0.248 | **0.204** | 0.524 | 0.623 | 23.3 | – |
+| recurrent LSTM 1x128 batch 1 | **0.123** | 0.204 | 0.524 | 0.623 | 23.3 | – |
 | conv2d groups 32 3x3 16x256x56x56 | **0.397** | 0.959 | 2.02 | 0.958 | 2.63 | – |
 | conv2d 5x5 8x64x128x128 | 1.51 | 1.49 | 1.78 | **1.47** | 1.99 | – |
 | conv2d small 3x3 1x1x28x28 | **0.0133** | 0.0145 | 0.0211 | 0.0146 | 0.0397 | – |
@@ -469,13 +469,13 @@ Milisegundos, forja / ggml b13548.
 | sample affine_grid 8x256x256 | **0.0242** | 0.231 | no existe | no existe | no existe | – |
 | sample roi_align 1000 boxes | 0.205 | 0.202 | no existe | **0.19** | no existe | – |
 | sample nms 1000 boxes | **0.0772** | 0.148 | no existe | 0.217 | 0.103 | – |
-| fft inverse 4096x1024 | **0.175** | 0.34 | 0.373 | no existe | 1.58 | 0.337 |
-| fft real 4096x1024 | 0.051 | 0.0355 | 0.0648 | 0.0339 | 0.333 | **0.0318** |
-| fft real inverse 4096x1024 | **0.0474** | – | 0.185 | no existe | 0.34 | 0.137 |
-| fft complex 1024x1000 | 0.0324 | 0.023 | 0.0495 | no existe | 1.77 | **0.0194** |
-| fft complex prime 64x1021 | 0.0243 | 0.0145 | 0.043 | no existe | 0.433 | **0.0133** |
-| fft complex 1M points | 0.104 | 0.0508 | 0.0787 | no existe | 0.5 | **0.0481** |
-| fft inverse STFT 8x30 s | **0.349** | 1.13 | 1.16 | no existe | 374 | 68 |
+| fft inverse 4096x1024 | **0.176** | 0.34 | 0.373 | no existe | 1.58 | 0.337 |
+| fft real 4096x1024 | 0.0326 | 0.0355 | 0.0648 | 0.0339 | 0.333 | **0.0318** |
+| fft real inverse 4096x1024 | **0.0327** | – | 0.185 | no existe | 0.34 | 0.137 |
+| fft complex 1024x1000 | 0.0201 | 0.023 | 0.0495 | no existe | 1.77 | **0.0194** |
+| fft complex prime 64x1021 | **0.0121** | 0.0145 | 0.043 | no existe | 0.433 | 0.0133 |
+| fft complex 1M points | **0.0434** | 0.0508 | 0.0787 | no existe | 0.5 | 0.0481 |
+| fft inverse STFT 8x30 s | **0.343** | 1.13 | 1.16 | no existe | 374 | 68 |
 | einsum bij,bjk->bik | 0.217 | 0.181 | **0.147** | 0.237 | 0.301 | 0.348 |
 | einsum bij,bij->b | **0.0438** | 0.0849 | 0.049 | 0.0926 | 1.14 | 0.109 |
 | einsum bii->b | **0.0151** | 0.0164 | 0.0371 | 0.0196 | 0.0454 | 0.0195 |
@@ -490,55 +490,55 @@ Milisegundos, forja / ggml b13548.
 | linalg cross 4M | **0.385** | 0.386 | 0.426 | no existe | 0.713 | 3.35 |
 | distance cosine_similarity | 0.36 | 1.62 | **0.358** | no existe | 1.04 | – |
 | distance pairwise L2 | **0.34** | 0.973 | 0.356 | no existe | 0.368 | – |
-| attention masked 8x16 heads, 1024 | **4** | 5.65 | 5.85 | 5.35 | 18.6 | – |
-| attention 1 token against 2048 | **0.0483** | 0.229 | 0.0551 | 0.224 | 0.0661 | – |
+| attention masked 8x16 heads, 1024 | **4.08** | 5.65 | 5.85 | 5.35 | 18.6 | – |
+| attention 1 token against 2048 | **0.0458** | 0.229 | 0.0551 | 0.224 | 0.0661 | – |
 | matmul vector by matrix 4096 | **0.173** | 0.179 | 0.214 | 0.177 | 0.195 | 0.177 |
 | matmul thin 4096x32x4096 | **0.166** | 0.169 | 0.201 | 0.174 | 0.215 | 0.166 |
 | matmul long inner 32x65536x32 | 0.0377 | 0.0385 | 0.059 | **0.0366** | 0.692 | 0.053 |
 | matmul i32 1024 | **0.172** | – | 1.99 | no existe | 0.304 | 0.353 |
-| loss mse | **0.0429** | 0.114 | 0.0575 | no existe | 0.152 | – |
-| loss l1 | **0.0427** | 0.175 | 0.0543 | no existe | 0.14 | – |
-| loss huber | **0.0443** | 0.111 | 0.0536 | no existe | 0.151 | – |
-| loss smooth_l1 | **0.047** | 0.112 | **0.047** | no existe | 0.146 | – |
-| loss gaussian_nll | **0.145** | 0.567 | 0.159 | no existe | 0.197 | – |
-| loss poisson_nll | 0.0471 | 0.307 | **0.0458** | no existe | 0.207 | – |
-| loss bce | 0.0592 | 0.116 | **0.0585** | no existe | 0.158 | – |
-| loss bce_with_logits | **0.0527** | 0.277 | 0.0546 | no existe | 0.15 | – |
-| loss kl_div | **0.05** | 0.306 | 0.053 | no existe | 0.158 | – |
-| loss cross_entropy | **0.0363** | 0.0385 | 0.0541 | 0.152 | 0.15 | – |
-| loss cross_entropy smoothed | **0.0487** | 0.0635 | 0.059 | no existe | 0.354 | – |
-| loss cross_entropy soft targets | **0.0756** | 0.183 | 0.122 | no existe | 0.222 | – |
-| loss nll | **0.0111** | 0.015 | 0.0203 | 0.0246 | 0.0501 | – |
-| loss hinge_embedding | **0.0479** | 0.432 | 0.0505 | no existe | 0.146 | – |
-| loss soft_margin | **0.053** | 0.156 | 0.0538 | no existe | 0.155 | – |
-| loss margin_ranking | **0.0212** | 0.0289 | 0.022 | no existe | 0.0414 | – |
-| loss multi_margin | 0.0315 | **0.0273** | 0.0389 | no existe | 0.0798 | – |
-| loss triplet_margin | **0.137** | 0.346 | 0.161 | no existe | 0.192 | – |
-| loss cosine_embedding | 0.0662 | 0.241 | **0.0504** | no existe | 0.328 | – |
-| loss CTC 16x500, 50 labels | **0.174** | 0.214 | 3.14 | no existe | 0.25 | – |
-| grad loss mse | 0.203 | 0.251 | **0.122** | no existe | 0.309 | – |
-| grad loss l1 | 0.203 | 0.229 | **0.121** | no existe | 0.313 | – |
-| grad loss huber | 0.206 | 0.25 | **0.129** | no existe | 0.562 | – |
-| grad loss smooth_l1 | 0.209 | 0.25 | **0.129** | no existe | 0.375 | – |
-| grad loss gaussian_nll | 0.285 | 0.905 | **0.171** | no existe | 0.491 | – |
-| grad loss poisson_nll | 0.205 | 0.664 | **0.129** | no existe | 0.382 | – |
-| grad loss bce | 0.21 | 0.259 | **0.126** | no existe | 0.562 | – |
-| grad loss bce_with_logits | 0.212 | 0.749 | **0.127** | no existe | 0.55 | – |
-| grad loss kl_div | 0.207 | 0.442 | **0.048** | no existe | 0.273 | – |
-| grad loss cross_entropy | **0.103** | 0.241 | 0.155 | no existe | 0.565 | – |
-| grad loss cross_entropy smoothed | **0.103** | 0.286 | 0.15 | no existe | 0.889 | – |
-| grad loss cross_entropy soft targets | 0.249 | 0.336 | **0.131** | no existe | 0.786 | – |
-| grad loss nll | 0.0735 | 0.0548 | **0.0459** | no existe | 0.156 | – |
-| grad loss hinge_embedding | 0.205 | 0.84 | **0.141** | no existe | 0.27 | – |
-| grad loss soft_margin | 0.208 | 0.599 | **0.135** | no existe | 0.534 | – |
-| grad loss margin_ranking | 0.0246 | 0.119 | **0.0184** | no existe | 0.0768 | – |
-| grad loss multi_margin | 0.0852 | 0.0827 | **0.0548** | no existe | 0.455 | – |
-| grad loss triplet_margin | **0.286** | 0.676 | 0.31 | no existe | 0.485 | – |
-| grad loss cosine_embedding | 0.218 | 0.628 | **0.136** | no existe | 0.912 | – |
-| grad loss CTC 16x500, 50 labels | **0.427** | 0.607 | 8.52 | no existe | 0.731 | – |
-| grad loss CTC 16x500x32, 100 labels | **0.369** | – | 18.9 | no existe | 0.795 | – |
+| loss mse | **0.0334** | 0.114 | 0.0575 | no existe | 0.152 | – |
+| loss l1 | **0.0326** | 0.175 | 0.0543 | no existe | 0.14 | – |
+| loss huber | **0.0325** | 0.111 | 0.0536 | no existe | 0.151 | – |
+| loss smooth_l1 | **0.0335** | 0.112 | 0.047 | no existe | 0.146 | – |
+| loss gaussian_nll | **0.132** | 0.567 | 0.159 | no existe | 0.197 | – |
+| loss poisson_nll | **0.0324** | 0.307 | 0.0458 | no existe | 0.207 | – |
+| loss bce | **0.0465** | 0.116 | 0.0585 | no existe | 0.158 | – |
+| loss bce_with_logits | **0.0394** | 0.277 | 0.0546 | no existe | 0.15 | – |
+| loss kl_div | **0.0357** | 0.306 | 0.053 | no existe | 0.158 | – |
+| loss cross_entropy | **0.0365** | 0.0385 | 0.0541 | 0.152 | 0.15 | – |
+| loss cross_entropy smoothed | **0.0479** | 0.0635 | 0.059 | no existe | 0.354 | – |
+| loss cross_entropy soft targets | **0.0754** | 0.183 | 0.122 | no existe | 0.222 | – |
+| loss nll | **0.0101** | 0.015 | 0.0203 | 0.0246 | 0.0501 | – |
+| loss hinge_embedding | **0.0324** | 0.432 | 0.0505 | no existe | 0.146 | – |
+| loss soft_margin | **0.0396** | 0.156 | 0.0538 | no existe | 0.155 | – |
+| loss margin_ranking | **0.0098** | 0.0289 | 0.022 | no existe | 0.0414 | – |
+| loss multi_margin | **0.0263** | 0.0273 | 0.0389 | no existe | 0.0798 | – |
+| loss triplet_margin | **0.139** | 0.346 | 0.161 | no existe | 0.192 | – |
+| loss cosine_embedding | 0.0622 | 0.241 | **0.0504** | no existe | 0.328 | – |
+| loss CTC 16x500, 50 labels | **0.175** | 0.214 | 3.14 | no existe | 0.25 | – |
+| grad loss mse | 0.156 | 0.251 | **0.122** | no existe | 0.309 | – |
+| grad loss l1 | 0.171 | 0.229 | **0.121** | no existe | 0.313 | – |
+| grad loss huber | 0.171 | 0.25 | **0.129** | no existe | 0.562 | – |
+| grad loss smooth_l1 | 0.175 | 0.25 | **0.129** | no existe | 0.375 | – |
+| grad loss gaussian_nll | 0.258 | 0.905 | **0.171** | no existe | 0.491 | – |
+| grad loss poisson_nll | 0.174 | 0.664 | **0.129** | no existe | 0.382 | – |
+| grad loss bce | 0.175 | 0.259 | **0.126** | no existe | 0.562 | – |
+| grad loss bce_with_logits | 0.175 | 0.749 | **0.127** | no existe | 0.55 | – |
+| grad loss kl_div | 0.17 | 0.442 | **0.048** | no existe | 0.273 | – |
+| grad loss cross_entropy | **0.1** | 0.241 | 0.155 | no existe | 0.565 | – |
+| grad loss cross_entropy smoothed | **0.106** | 0.286 | 0.15 | no existe | 0.889 | – |
+| grad loss cross_entropy soft targets | 0.245 | 0.336 | **0.131** | no existe | 0.786 | – |
+| grad loss nll | **0.0327** | 0.0548 | 0.0459 | no existe | 0.156 | – |
+| grad loss hinge_embedding | 0.172 | 0.84 | **0.141** | no existe | 0.27 | – |
+| grad loss soft_margin | 0.175 | 0.599 | **0.135** | no existe | 0.534 | – |
+| grad loss margin_ranking | **0.0118** | 0.119 | 0.0184 | no existe | 0.0768 | – |
+| grad loss multi_margin | 0.0561 | 0.0827 | **0.0548** | no existe | 0.455 | – |
+| grad loss triplet_margin | **0.295** | 0.676 | 0.31 | no existe | 0.485 | – |
+| grad loss cosine_embedding | 0.195 | 0.628 | **0.136** | no existe | 0.912 | – |
+| grad loss CTC 16x500, 50 labels | **0.428** | 0.607 | 8.52 | no existe | 0.731 | – |
+| grad loss CTC 16x500x32, 100 labels | **0.364** | – | 18.9 | no existe | 0.795 | – |
 | grad loss CTC 1x1500x32, 200 labels | **1.01** | – | 38.1 | no existe | 2.63 | – |
-| grad loss CTC 16x250x5000, 50 labels | **2.47** | – | 5.88 | no existe | 6.39 | – |
+| grad loss CTC 16x250x5000, 50 labels | **2.46** | – | 5.88 | no existe | 6.39 | – |
 | grad loss RNN-T 8x200x512, 40 labels | **2.35** | – | no existe | no existe | 1.39e+04 | – |
 | grad loss RNN-T 4x100x4096, 20 labels | **2.27** | – | no existe | no existe | 1.1e+03 | – |
 | grad batch_norm | 0.125 | 0.566 | **0.0374** | no existe | 0.316 | – |
@@ -547,8 +547,8 @@ Milisegundos, forja / ggml b13548.
 | grad grid_sample | 0.23 | 0.3 | **0.114** | no existe | 0.645 | – |
 | grad attention 4x8 heads, 512 | 1.56 | 1.59 | **1.11** | no existe | 11.4 | – |
 | grad embedding | 0.311 | 0.583 | **0.212** | no existe | 0.357 | – |
-| grad LSTM 1x128, 16x64 | 0.893 | **0.316** | 0.86 | no existe | 88.3 | – |
-| grad GRU 1x128, 16x64 | 0.827 | **0.21** | 1.45 | no existe | 66.8 | – |
+| grad LSTM 1x128, 16x64 | **0.186** | 0.316 | 0.86 | no existe | 88.3 | – |
+| grad GRU 1x128, 16x64 | **0.142** | 0.21 | 1.45 | no existe | 66.8 | – |
 | optim SGD momentum 16.8M | **0.864** | 0.881 | 0.971 | no existe | 0.882 | – |
 | optim Adam 16.8M | **1.21** | 1.26 | 1.31 | no existe | 1.25 | – |
 | optim AdamW 16.8M | **1.21** | 1.25 | 1.28 | no existe | 1.29 | – |
@@ -744,7 +744,7 @@ Milisegundos, forja / ggml b13548.
 | move permute NCHW to NHWC | 1.48 | 2.17 | **1.17** |
 | recurrent LSTM 2x512 bidirectional | 25.2 | **9.35** | 256 |
 | fft STFT 8x30 s | 1.46 | **0.7** | 22.7 |
-| fft complex 4096x1024 | 0.811 | **0.18** | 1.57 |
+| fft complex 4096x1024 | 0.198 | **0.18** | 1.57 |
 | linalg cholesky 1024 | 0.342 | **0.287** | 0.856 |
 | linalg solve 1024 | **1.59** | 2.02 | 4.34 |
 | linalg lu 1024 | **1.46** | 1.97 | 215 |
@@ -945,8 +945,8 @@ Milisegundos, forja / ggml b13548.
 | move fold 3x3 | **1.43** | 5.07 | 6.4 |
 | resize bilinear half | 1.24 | **0.686** | 1.82 |
 | resize bilinear antialias half | 1.25 | **1.22** | no existe |
-| recurrent GRU 2x512 bidirectional | 23.3 | **7.54** | 227 |
-| recurrent RNN 2x512 bidirectional | 17.8 | **6.55** | 71.9 |
+| recurrent GRU 2x512 bidirectional | **5.34** | 7.54 | 227 |
+| recurrent RNN 2x512 bidirectional | **3.37** | 6.55 | 71.9 |
 | recurrent GRU 2x1024 bidirectional | **75** | – | 344 |
 | recurrent LSTM 2x1024 bidirectional | **81.8** | – | 511 |
 | recurrent LSTM 1x128 batch 1 | 0.571 | **0.204** | 24.2 |
@@ -962,13 +962,13 @@ Milisegundos, forja / ggml b13548.
 | sample affine_grid 8x256x256 | 1.09 | **0.231** | no existe |
 | sample roi_align 1000 boxes | 0.292 | **0.202** | no existe |
 | sample nms 1000 boxes | 0.192 | **0.148** | 0.175 |
-| fft inverse 4096x1024 | 0.816 | **0.34** | 1.56 |
-| fft real 4096x1024 | 0.397 | **0.0355** | 0.312 |
-| fft real inverse 4096x1024 | 0.375 | – | **0.325** |
-| fft complex 1024x1000 | 0.194 | **0.023** | 1.92 |
-| fft complex prime 64x1021 | 0.335 | **0.0145** | 0.565 |
-| fft complex 1M points | 0.247 | **0.0508** | 0.681 |
-| fft inverse STFT 8x30 s | 1.41 | **1.13** | 379 |
+| fft inverse 4096x1024 | **0.201** | 0.34 | 1.56 |
+| fft real 4096x1024 | 0.0618 | **0.0355** | 0.312 |
+| fft real inverse 4096x1024 | **0.0641** | – | 0.325 |
+| fft complex 1024x1000 | 0.0417 | **0.023** | 1.92 |
+| fft complex prime 64x1021 | 0.0324 | **0.0145** | 0.565 |
+| fft complex 1M points | 0.0662 | **0.0508** | 0.681 |
+| fft inverse STFT 8x30 s | **0.391** | 1.13 | 379 |
 | einsum bij,bjk->bik | 0.314 | **0.181** | 0.367 |
 | einsum bij,bij->b | 0.108 | **0.0849** | 2.73 |
 | einsum bii->b | 0.052 | **0.0164** | 0.0903 |
@@ -989,48 +989,48 @@ Milisegundos, forja / ggml b13548.
 | matmul thin 4096x32x4096 | 0.304 | **0.169** | 0.233 |
 | matmul long inner 32x65536x32 | 0.0807 | **0.0385** | 3.11 |
 | matmul i32 1024 | **0.231** | – | 0.331 |
-| loss mse | **0.0768** | 0.114 | 0.201 |
-| loss l1 | **0.0765** | 0.175 | 0.185 |
-| loss huber | **0.0783** | 0.111 | 0.21 |
-| loss smooth_l1 | **0.0775** | 0.112 | 0.197 |
-| loss gaussian_nll | **0.175** | 0.567 | 0.255 |
-| loss poisson_nll | **0.0807** | 0.307 | 0.3 |
-| loss bce | **0.108** | 0.116 | 0.208 |
-| loss bce_with_logits | **0.0807** | 0.277 | 0.203 |
-| loss kl_div | **0.084** | 0.306 | 0.213 |
-| loss cross_entropy | 0.0685 | **0.0385** | 0.267 |
-| loss cross_entropy smoothed | 0.0714 | **0.0635** | 0.461 |
-| loss cross_entropy soft targets | **0.0898** | 0.183 | 0.283 |
-| loss nll | 0.0345 | **0.015** | 0.0855 |
-| loss hinge_embedding | **0.0847** | 0.432 | 0.194 |
-| loss soft_margin | **0.0897** | 0.156 | 0.205 |
-| loss margin_ranking | 0.0445 | **0.0289** | 0.0785 |
-| loss multi_margin | 0.0663 | **0.0273** | 0.134 |
-| loss triplet_margin | **0.184** | 0.346 | 0.279 |
-| loss cosine_embedding | **0.102** | 0.241 | 0.396 |
-| loss CTC 16x500, 50 labels | 0.293 | **0.214** | 0.353 |
-| grad loss mse | **0.246** | 0.251 | 0.389 |
-| grad loss l1 | 0.249 | **0.229** | 0.422 |
-| grad loss huber | 0.251 | **0.25** | 0.646 |
-| grad loss smooth_l1 | **0.245** | 0.25 | 0.49 |
-| grad loss gaussian_nll | **0.331** | 0.905 | 0.576 |
-| grad loss poisson_nll | **0.253** | 0.664 | 0.48 |
-| grad loss bce | **0.257** | 0.259 | 0.631 |
-| grad loss bce_with_logits | **0.255** | 0.749 | 0.636 |
-| grad loss kl_div | **0.253** | 0.442 | 0.343 |
-| grad loss cross_entropy | **0.144** | 0.241 | 0.773 |
-| grad loss cross_entropy smoothed | **0.148** | 0.286 | 1.2 |
-| grad loss cross_entropy soft targets | **0.267** | 0.336 | 1.03 |
-| grad loss nll | 0.109 | **0.0548** | 0.212 |
-| grad loss hinge_embedding | **0.251** | 0.84 | 0.343 |
-| grad loss soft_margin | **0.254** | 0.599 | 0.695 |
-| grad loss margin_ranking | **0.0549** | 0.119 | 0.118 |
-| grad loss multi_margin | 0.137 | **0.0827** | 0.708 |
-| grad loss triplet_margin | **0.387** | 0.676 | 0.606 |
-| grad loss cosine_embedding | **0.349** | 0.628 | 1.35 |
-| grad loss CTC 16x500, 50 labels | 0.853 | **0.607** | 0.989 |
-| grad loss CTC 16x500x32, 100 labels | **0.846** | – | 1.13 |
-| grad loss CTC 1x1500x32, 200 labels | **2.24** | – | 2.8 |
+| loss mse | **0.0541** | 0.114 | 0.201 |
+| loss l1 | **0.0527** | 0.175 | 0.185 |
+| loss huber | **0.0539** | 0.111 | 0.21 |
+| loss smooth_l1 | **0.0538** | 0.112 | 0.197 |
+| loss gaussian_nll | **0.152** | 0.567 | 0.255 |
+| loss poisson_nll | **0.0604** | 0.307 | 0.3 |
+| loss bce | **0.0794** | 0.116 | 0.208 |
+| loss bce_with_logits | **0.0609** | 0.277 | 0.203 |
+| loss kl_div | **0.0568** | 0.306 | 0.213 |
+| loss cross_entropy | 0.0644 | **0.0385** | 0.267 |
+| loss cross_entropy smoothed | 0.0673 | **0.0635** | 0.461 |
+| loss cross_entropy soft targets | **0.0805** | 0.183 | 0.283 |
+| loss nll | 0.0318 | **0.015** | 0.0855 |
+| loss hinge_embedding | **0.0716** | 0.432 | 0.194 |
+| loss soft_margin | **0.0756** | 0.156 | 0.205 |
+| loss margin_ranking | **0.0284** | 0.0289 | 0.0785 |
+| loss multi_margin | 0.0541 | **0.0273** | 0.134 |
+| loss triplet_margin | **0.165** | 0.346 | 0.279 |
+| loss cosine_embedding | **0.114** | 0.241 | 0.396 |
+| loss CTC 16x500, 50 labels | **0.171** | 0.214 | 0.353 |
+| grad loss mse | **0.204** | 0.251 | 0.389 |
+| grad loss l1 | **0.205** | 0.229 | 0.422 |
+| grad loss huber | **0.205** | 0.25 | 0.646 |
+| grad loss smooth_l1 | **0.205** | 0.25 | 0.49 |
+| grad loss gaussian_nll | **0.299** | 0.905 | 0.576 |
+| grad loss poisson_nll | **0.209** | 0.664 | 0.48 |
+| grad loss bce | **0.211** | 0.259 | 0.631 |
+| grad loss bce_with_logits | **0.213** | 0.749 | 0.636 |
+| grad loss kl_div | **0.205** | 0.442 | 0.343 |
+| grad loss cross_entropy | **0.132** | 0.241 | 0.773 |
+| grad loss cross_entropy smoothed | **0.136** | 0.286 | 1.2 |
+| grad loss cross_entropy soft targets | **0.255** | 0.336 | 1.03 |
+| grad loss nll | 0.0958 | **0.0548** | 0.212 |
+| grad loss hinge_embedding | **0.209** | 0.84 | 0.343 |
+| grad loss soft_margin | **0.209** | 0.599 | 0.695 |
+| grad loss margin_ranking | **0.0336** | 0.119 | 0.118 |
+| grad loss multi_margin | 0.104 | **0.0827** | 0.708 |
+| grad loss triplet_margin | **0.36** | 0.676 | 0.606 |
+| grad loss cosine_embedding | **0.323** | 0.628 | 1.35 |
+| grad loss CTC 16x500, 50 labels | **0.504** | 0.607 | 0.989 |
+| grad loss CTC 16x500x32, 100 labels | **0.506** | – | 1.13 |
+| grad loss CTC 1x1500x32, 200 labels | **1.21** | – | 2.8 |
 | grad loss CTC 16x250x5000, 50 labels | **2.88** | – | 6.68 |
 | grad loss RNN-T 8x200x512, 40 labels | **2.87** | – | > 60 s |
 | grad loss RNN-T 4x100x4096, 20 labels | **2.91** | – | 1.19e+03 |
@@ -1038,10 +1038,10 @@ Milisegundos, forja / ggml b13548.
 | grad avg_pool 2x2 | **0.102** | 0.217 | 0.246 |
 | grad conv2d transposed 4x4 stride 2 | 1.21 | **0.294** | 2.31 |
 | grad grid_sample | 0.533 | **0.3** | 0.772 |
-| grad attention 4x8 heads, 512 | 1.76 | **1.59** | 5.34 |
+| grad attention 4x8 heads, 512 | 1.66 | **1.59** | 5.34 |
 | grad embedding | **0.386** | 0.583 | 0.43 |
-| grad LSTM 1x128, 16x64 | 3.06 | **0.316** | 60 |
-| grad GRU 1x128, 16x64 | 2.56 | **0.21** | 49.8 |
+| grad LSTM 1x128, 16x64 | **0.27** | 0.316 | 60 |
+| grad GRU 1x128, 16x64 | **0.207** | 0.21 | 49.8 |
 | optim SGD momentum 16.8M | 0.91 | **0.881** | 0.922 |
 | optim Adam 16.8M | 1.28 | **1.26** | 1.36 |
 | optim AdamW 16.8M | 1.28 | **1.25** | 1.34 |
@@ -1193,9 +1193,9 @@ Milisegundos, forja / ggml b13548.
 | matmul f16 linear 16x1024, 1024 to 4096 | **17.4** | 26.1 | 57.8 |
 | matmul matrix by vector 4096 | **0.988** | 2.31 | 1.3 |
 | matmul batch 4096 of 64 | **3.06** | 3.38 | 4.16 |
-| matmul scores 8x16 heads, 1024 | **10.7** | 32.4 | 18.4 |
-| attention 8x16 heads, 1024 | 45.1 | 107 | **25.5** |
-| attention causal 8x16 heads, 1024 | 39.4 | 127 | **14.5** |
+| matmul scores 8x16 heads, 1024 | **11.1** | 32.4 | 18.4 |
+| attention 8x16 heads, 1024 | 45.5 | 107 | **25.5** |
+| attention causal 8x16 heads, 1024 | 39.3 | 127 | **14.5** |
 | matmul dot 16.8M | **1.95** | 3.21 | 436 |
 | conv2d 3x3 2x320x64x64 | 4.02 | **2.62** | 11.6 |
 | conv2d f16 3x3 2x320x64x64 | 1.75 | **1.13** | 5.11 |
@@ -1235,9 +1235,9 @@ Milisegundos, forja / ggml b13548.
 | resize bicubic x2 | **21.5** | 38.1 | 22.6 |
 | move pixel_shuffle | **6.22** | 13.4 | 12.8 |
 | move permute NCHW to NHWC | **6.26** | 13.4 | 6.35 |
-| recurrent LSTM 2x512 bidirectional | **140** | 284 | 427 |
-| fft STFT 8x30 s | 6.91 | **4.6** | 121 |
-| fft complex 4096x1024 | 3.66 | **2.12** | 8.15 |
+| recurrent LSTM 2x512 bidirectional | **102** | 284 | 427 |
+| fft STFT 8x30 s | **2.53** | 4.6 | 121 |
+| fft complex 4096x1024 | **1.05** | 2.12 | 8.15 |
 | linalg cholesky 1024 | **2.71** | 4.75 | 387 |
 | linalg solve 1024 | **3.62** | 6.09 | 14.6 |
 | linalg lu 1024 | **4.92** | 8.89 | 205 |
@@ -1438,11 +1438,11 @@ Milisegundos, forja / ggml b13548.
 | move fold 3x3 | **7.64** | 11.5 | 37.8 |
 | resize bilinear half | 6.97 | **4.28** | 10.4 |
 | resize bilinear antialias half | 7.09 | **6.48** | no existe |
-| recurrent GRU 2x512 bidirectional | **126** | 265 | 325 |
-| recurrent RNN 2x512 bidirectional | **39.4** | 79.6 | 112 |
-| recurrent GRU 2x1024 bidirectional | **432** | – | 935 |
-| recurrent LSTM 2x1024 bidirectional | **460** | – | 1.24e+03 |
-| recurrent LSTM 1x128 batch 1 | **1.06** | 1.29 | 21 |
+| recurrent GRU 2x512 bidirectional | **94** | 265 | 325 |
+| recurrent RNN 2x512 bidirectional | **28** | 79.6 | 112 |
+| recurrent GRU 2x1024 bidirectional | **349** | – | 935 |
+| recurrent LSTM 2x1024 bidirectional | **373** | – | 1.24e+03 |
+| recurrent LSTM 1x128 batch 1 | **0.235** | 1.29 | 21 |
 | conv2d groups 32 3x3 16x256x56x56 | 8.3 | **2.06** | 8.68 |
 | conv2d 5x5 8x64x128x128 | 14.5 | **6.75** | 22.9 |
 | conv2d small 3x3 1x1x28x28 | 0.0783 | **0.0379** | 0.136 |
@@ -1455,13 +1455,13 @@ Milisegundos, forja / ggml b13548.
 | sample affine_grid 8x256x256 | 1.3 | **1.19** | no existe |
 | sample roi_align 1000 boxes | 8.88 | **7.47** | no existe |
 | sample nms 1000 boxes | **0.197** | 0.222 | 0.337 |
-| fft inverse 4096x1024 | 3.67 | **3.1** | 8.67 |
-| fft real 4096x1024 | 2.37 | 1.54 | **1.24** |
-| fft real inverse 4096x1024 | 2.36 | – | **1.24** |
-| fft complex 1024x1000 | 1.18 | **0.528** | 10.9 |
-| fft complex prime 64x1021 | 0.701 | **0.0638** | 1.22 |
-| fft complex 1M points | **1.54** | 1.58 | 4.46 |
-| fft inverse STFT 8x30 s | **6.38** | 8.64 | 2.37e+03 |
+| fft inverse 4096x1024 | **1.05** | 3.1 | 8.67 |
+| fft real 4096x1024 | **0.56** | 1.54 | 1.24 |
+| fft real inverse 4096x1024 | **0.555** | – | 1.24 |
+| fft complex 1024x1000 | **0.294** | 0.528 | 10.9 |
+| fft complex prime 64x1021 | 0.0762 | **0.0638** | 1.22 |
+| fft complex 1M points | **0.924** | 1.58 | 4.46 |
+| fft inverse STFT 8x30 s | **2.01** | 8.64 | 2.37e+03 |
 | einsum bij,bjk->bik | **1.23** | 2.82 | 1.71 |
 | einsum bij,bij->b | **0.534** | 13 | 6.37 |
 | einsum bii->b | **0.0743** | 0.0772 | 0.208 |
@@ -1477,64 +1477,64 @@ Milisegundos, forja / ggml b13548.
 | distance cosine_similarity | **2.34** | 10.1 | 50.2 |
 | distance pairwise L2 | **2.14** | 5.88 | 14.7 |
 | attention masked 8x16 heads, 1024 | 74.6 | 124 | **40.3** |
-| attention 1 token against 2048 | **0.241** | 0.899 | 1.27 |
+| attention 1 token against 2048 | **0.228** | 0.899 | 1.27 |
 | matmul vector by matrix 4096 | 1.05 | 1.47 | **1.03** |
 | matmul thin 4096x32x4096 | **1.23** | 2.21 | 1.39 |
 | matmul long inner 32x65536x32 | **0.545** | 4.02 | 5.93 |
 | matmul i32 1024 | **1.19** | – | 2.8 |
-| loss mse | **0.542** | 1.04 | 1.6 |
-| loss l1 | **0.537** | 1.53 | 1.62 |
-| loss huber | **0.539** | 1.03 | 1.66 |
-| loss smooth_l1 | **0.538** | 1.01 | 1.64 |
-| loss gaussian_nll | **0.78** | 5.53 | 1.98 |
-| loss poisson_nll | **0.542** | 2.25 | 2.56 |
-| loss bce | **0.532** | 1.07 | 1.69 |
-| loss bce_with_logits | **0.536** | 3.27 | 1.73 |
-| loss kl_div | **0.53** | 2.25 | 103 |
-| loss cross_entropy | **0.335** | 0.565 | 3.04 |
-| loss cross_entropy smoothed | **0.332** | 0.874 | 5.5 |
-| loss cross_entropy soft targets | **0.71** | 1.58 | 4.18 |
-| loss nll | 0.0606 | **0.0283** | 0.26 |
-| loss hinge_embedding | **0.534** | 5.12 | 1.66 |
-| loss soft_margin | **0.534** | 2.55 | 1.59 |
-| loss margin_ranking | 0.0674 | **0.0399** | 0.19 |
-| loss multi_margin | 0.342 | **0.285** | 0.808 |
-| loss triplet_margin | **0.966** | 3.1 | 3.25 |
-| loss cosine_embedding | **0.682** | 2.64 | 4.49 |
-| loss CTC 16x500, 50 labels | **0.458** | 0.531 | 0.714 |
-| grad loss mse | **1.31** | 2.03 | 3.02 |
-| grad loss l1 | **1.32** | 2.98 | 3.03 |
-| grad loss huber | **1.31** | 2.01 | 4 |
+| loss mse | **0.533** | 1.04 | 1.6 |
+| loss l1 | **0.531** | 1.53 | 1.62 |
+| loss huber | **0.536** | 1.03 | 1.66 |
+| loss smooth_l1 | **0.527** | 1.01 | 1.64 |
+| loss gaussian_nll | **0.772** | 5.53 | 1.98 |
+| loss poisson_nll | **0.526** | 2.25 | 2.56 |
+| loss bce | **0.535** | 1.07 | 1.69 |
+| loss bce_with_logits | **0.535** | 3.27 | 1.73 |
+| loss kl_div | **0.523** | 2.25 | 103 |
+| loss cross_entropy | **0.344** | 0.565 | 3.04 |
+| loss cross_entropy smoothed | **0.336** | 0.874 | 5.5 |
+| loss cross_entropy soft targets | **0.723** | 1.58 | 4.18 |
+| loss nll | 0.054 | **0.0283** | 0.26 |
+| loss hinge_embedding | **0.531** | 5.12 | 1.66 |
+| loss soft_margin | **0.531** | 2.55 | 1.59 |
+| loss margin_ranking | 0.0456 | **0.0399** | 0.19 |
+| loss multi_margin | 0.305 | **0.285** | 0.808 |
+| loss triplet_margin | **1.25** | 3.1 | 3.25 |
+| loss cosine_embedding | **0.732** | 2.64 | 4.49 |
+| loss CTC 16x500, 50 labels | **0.284** | 0.531 | 0.714 |
+| grad loss mse | **1.29** | 2.03 | 3.02 |
+| grad loss l1 | **1.29** | 2.98 | 3.03 |
+| grad loss huber | **1.29** | 2.01 | 4 |
 | grad loss smooth_l1 | **1.3** | 2 | 3.14 |
-| grad loss gaussian_nll | **1.8** | 8.61 | 3.88 |
-| grad loss poisson_nll | **1.29** | 5.2 | 3.95 |
-| grad loss bce | **1.26** | 2.24 | 4.1 |
-| grad loss bce_with_logits | **1.3** | 5.5 | 4.1 |
-| grad loss kl_div | **1.27** | 3.23 | 110 |
-| grad loss cross_entropy | **0.844** | 1.74 | 7.71 |
-| grad loss cross_entropy smoothed | **0.842** | 2.63 | 10.3 |
-| grad loss cross_entropy soft targets | **1.46** | 2.92 | 9.11 |
-| grad loss nll | 0.375 | **0.293** | 0.615 |
-| grad loss hinge_embedding | **1.31** | 8.96 | 2.84 |
-| grad loss soft_margin | **1.26** | 7.28 | 4.08 |
-| grad loss margin_ranking | 0.0783 | **0.0681** | 0.332 |
-| grad loss multi_margin | 0.884 | **0.817** | 4.5 |
-| grad loss triplet_margin | **1.99** | 6.91 | 4.88 |
-| grad loss cosine_embedding | **1.49** | 5.66 | 8.85 |
-| grad loss CTC 16x500, 50 labels | **1.37** | 1.9 | 3.16 |
-| grad loss CTC 16x500x32, 100 labels | **1.37** | – | 3.79 |
-| grad loss CTC 1x1500x32, 200 labels | **2.45** | – | 4.98 |
-| grad loss CTC 16x250x5000, 50 labels | **19.5** | – | 31.9 |
-| grad loss RNN-T 8x200x512, 40 labels | **14.9** | – | 1.57e+04 |
-| grad loss RNN-T 4x100x4096, 20 labels | **20.3** | – | 1.1e+03 |
+| grad loss gaussian_nll | **1.77** | 8.61 | 3.88 |
+| grad loss poisson_nll | **1.26** | 5.2 | 3.95 |
+| grad loss bce | **1.29** | 2.24 | 4.1 |
+| grad loss bce_with_logits | **1.28** | 5.5 | 4.1 |
+| grad loss kl_div | **1.28** | 3.23 | 110 |
+| grad loss cross_entropy | **0.839** | 1.74 | 7.71 |
+| grad loss cross_entropy smoothed | **0.845** | 2.63 | 10.3 |
+| grad loss cross_entropy soft targets | **1.48** | 2.92 | 9.11 |
+| grad loss nll | 0.344 | **0.293** | 0.615 |
+| grad loss hinge_embedding | **1.27** | 8.96 | 2.84 |
+| grad loss soft_margin | **1.27** | 7.28 | 4.08 |
+| grad loss margin_ranking | **0.0569** | 0.0681 | 0.332 |
+| grad loss multi_margin | 0.822 | **0.817** | 4.5 |
+| grad loss triplet_margin | **2.24** | 6.91 | 4.88 |
+| grad loss cosine_embedding | **1.52** | 5.66 | 8.85 |
+| grad loss CTC 16x500, 50 labels | **0.846** | 1.9 | 3.16 |
+| grad loss CTC 16x500x32, 100 labels | **0.91** | – | 3.79 |
+| grad loss CTC 1x1500x32, 200 labels | **1.13** | – | 4.98 |
+| grad loss CTC 16x250x5000, 50 labels | **19.1** | – | 31.9 |
+| grad loss RNN-T 8x200x512, 40 labels | **14.1** | – | 1.57e+04 |
+| grad loss RNN-T 4x100x4096, 20 labels | **19.2** | – | 1.1e+03 |
 | grad batch_norm | 1.78 | **1** | 32.4 |
 | grad avg_pool 2x2 | 0.341 | **0.316** | 0.733 |
 | grad conv2d transposed 4x4 stride 2 | 11.2 | **3.56** | sin medir |
 | grad grid_sample | 2.46 | **1.21** | 29.1 |
-| grad attention 4x8 heads, 512 | **11.2** | 16.5 | 169 |
+| grad attention 4x8 heads, 512 | **10.5** | 16.5 | 169 |
 | grad embedding | **1.79** | 2.17 | 51.7 |
-| grad LSTM 1x128, 16x64 | 5.42 | **3.93** | 54.6 |
-| grad GRU 1x128, 16x64 | **4.24** | 5.66 | 42.8 |
+| grad LSTM 1x128, 16x64 | **0.889** | 3.93 | 54.6 |
+| grad GRU 1x128, 16x64 | **0.809** | 5.66 | 42.8 |
 | optim SGD momentum 16.8M | **5.12** | 5.22 | 5.29 |
 | optim Adam 16.8M | 7.25 | 7.28 | **7.22** |
 | optim AdamW 16.8M | 7.39 | **7.23** | 7.29 |
@@ -1590,9 +1590,9 @@ Milisegundos, forja / ggml b13548.
 | small 100 Adam steps 64x256 | **0.983** | 1.78 | 1.28 |
 | grad linear 1024 | **47** | 176 | 516 |
 | grad gelu | **2.03** | 4.9 | 446 |
-| grad softmax | **9.2** | 17 | 514 |
+| grad softmax | **9.07** | 17 | 514 |
 | grad layer_norm | 21.2 | **13.9** | 526 |
-| grad cross_entropy 2048x32000 | **15.7** | 29.5 | 76 |
+| grad cross_entropy 2048x32000 | **15.5** | 29.5 | 76 |
 | grad max_pool 2x2 | 4.55 | **4.42** | 7.7 |
 
 ## CPU
@@ -1687,9 +1687,9 @@ Milisegundos, forja / ggml b13548.
 | matmul f16 linear 16x1024, 1024 to 4096 | **153** | – | – | no existe | – | – |
 | matmul matrix by vector 4096 | 1.12 | 1.71 | 1.31 | 0.783 | 1.54 | **0.699** |
 | matmul batch 4096 of 64 | **4.4** | 6.95 | 6.47 | 4.68 | 14 | 24.6 |
-| matmul scores 8x16 heads, 1024 | **25.9** | 56.9 | 66 | 37.2 | 84.2 | 80.8 |
-| attention 8x16 heads, 1024 | **56.2** | 72.9 | 227 | 274 | 118 | – |
-| attention causal 8x16 heads, 1024 | **30.3** | 54.3 | 318 | 279 | 97.2 | – |
+| matmul scores 8x16 heads, 1024 | **25.8** | 56.9 | 66 | 37.2 | 84.2 | 80.8 |
+| attention 8x16 heads, 1024 | **51.5** | 72.9 | 227 | 274 | 118 | – |
+| attention causal 8x16 heads, 1024 | **25.8** | 54.3 | 318 | 279 | 97.2 | – |
 | matmul dot 16.8M | 1.86 | **1.8** | 2.01 | 19.7 | 14.1 | 2.44 |
 | conv2d 3x3 2x320x64x64 | **8.93** | 21.2 | 22.2 | 66.9 | 39.4 | – |
 | conv2d f16 3x3 2x320x64x64 | **11.5** | – | – | no existe | – | – |
@@ -1729,9 +1729,9 @@ Milisegundos, forja / ggml b13548.
 | resize bicubic x2 | **55.7** | 237 | no existe | 1.09e+04 | 448 | – |
 | move pixel_shuffle | **10.4** | 30.3 | 14.4 | 140 | 46.2 | – |
 | move permute NCHW to NHWC | **13.1** | 36.7 | 21.7 | 39.7 | 108 | – |
-| recurrent LSTM 2x512 bidirectional | **182** | 215 | 338 | 267 | 950 | – |
-| fft STFT 8x30 s | **4.93** | 12.4 | 8 | 672 | 664 | 22.5 |
-| fft complex 4096x1024 | 3.85 | 2.73 | 3.01 | 58.3 | 30.8 | **2.7** |
+| recurrent LSTM 2x512 bidirectional | **128** | 215 | 338 | 267 | 950 | – |
+| fft STFT 8x30 s | **2.9** | 12.4 | 8 | 672 | 664 | 22.5 |
+| fft complex 4096x1024 | **1.28** | 2.73 | 3.01 | 58.3 | 30.8 | 2.7 |
 | linalg cholesky 1024 | **1.48** | 2.4 | 6.35 | no existe | 8.27 | 2.76 |
 | linalg solve 1024 | **3** | 4.7 | 8 | no existe | 10.3 | 10 |
 | linalg lu 1024 | **3.5** | 4.67 | 20.1 | no existe | 38.4 | 15.4 |
@@ -1932,11 +1932,11 @@ Milisegundos, forja / ggml b13548.
 | move fold 3x3 | **9.2** | 11.3 | no existe | 17.8 | 48.7 | – |
 | resize bilinear half | **4.82** | 9.5 | 68.3 | 9.5 | 13.4 | – |
 | resize bilinear antialias half | **4.95** | 26.3 | 87.1 | 12 | no existe | – |
-| recurrent GRU 2x512 bidirectional | **125** | 315 | 282 | 224 | 652 | – |
-| recurrent RNN 2x512 bidirectional | **55.3** | 106 | 71.1 | 251 | 206 | – |
-| recurrent GRU 2x1024 bidirectional | **502** | – | 885 | 875 | 2.62e+03 | – |
-| recurrent LSTM 2x1024 bidirectional | **624** | – | 1.09e+03 | 1.54e+03 | 3.66e+03 | – |
-| recurrent LSTM 1x128 batch 1 | 1.04 | 0.437 | 3.22 | **0.365** | 1.8 | – |
+| recurrent GRU 2x512 bidirectional | **102** | 315 | 282 | 224 | 652 | – |
+| recurrent RNN 2x512 bidirectional | **40.7** | 106 | 71.1 | 251 | 206 | – |
+| recurrent GRU 2x1024 bidirectional | **378** | – | 885 | 875 | 2.62e+03 | – |
+| recurrent LSTM 2x1024 bidirectional | **552** | – | 1.09e+03 | 1.54e+03 | 3.66e+03 | – |
+| recurrent LSTM 1x128 batch 1 | **0.183** | 0.437 | 3.22 | 0.365 | 1.8 | – |
 | conv2d groups 32 3x3 16x256x56x56 | 7.85 | 12.9 | 27.7 | **4.63** | 102 | – |
 | conv2d 5x5 8x64x128x128 | **35.1** | 44.7 | 50.6 | 151 | 134 | – |
 | conv2d small 3x3 1x1x28x28 | **0.0051** | 0.0215 | 0.0306 | 0.0176 | 0.0169 | – |
@@ -1949,13 +1949,13 @@ Milisegundos, forja / ggml b13548.
 | sample affine_grid 8x256x256 | 0.169 | 0.284 | no existe | **0.111** | no existe | – |
 | sample roi_align 1000 boxes | **5.29** | 19.2 | no existe | 8.02 | no existe | – |
 | sample nms 1000 boxes | 0.0937 | 1.09 | no existe | 0.778 | **0.0723** | – |
-| fft inverse 4096x1024 | **2.12** | 2.75 | 2.6 | 65 | 28.1 | 2.61 |
-| fft real 4096x1024 | 0.817 | **0.558** | 0.564 | 54.3 | 4.69 | 0.708 |
-| fft real inverse 4096x1024 | 0.858 | – | 0.795 | no existe | 4.38 | **0.59** |
-| fft complex 1024x1000 | 0.288 | 0.241 | **0.17** | 66.9 | 31.7 | 0.255 |
-| fft complex prime 64x1021 | 0.21 | **0.0941** | 0.119 | 3.63 | 0.976 | 0.102 |
-| fft complex 1M points | 1.26 | **0.837** | 7.74 | 122 | 64 | 7.69 |
-| fft inverse STFT 8x30 s | **3.29** | 11.8 | 22.2 | no existe | 5.75e+03 | 56.9 |
+| fft inverse 4096x1024 | **1.3** | 2.75 | 2.6 | 65 | 28.1 | 2.61 |
+| fft real 4096x1024 | **0.521** | 0.558 | 0.564 | 54.3 | 4.69 | 0.708 |
+| fft real inverse 4096x1024 | **0.468** | – | 0.795 | no existe | 4.38 | 0.59 |
+| fft complex 1024x1000 | 0.279 | 0.241 | **0.17** | 66.9 | 31.7 | 0.255 |
+| fft complex prime 64x1021 | **0.0937** | 0.0941 | 0.119 | 3.63 | 0.976 | 0.102 |
+| fft complex 1M points | **0.816** | 0.837 | 7.74 | 122 | 64 | 7.69 |
+| fft inverse STFT 8x30 s | **3.09** | 11.8 | 22.2 | no existe | 5.75e+03 | 56.9 |
 | einsum bij,bjk->bik | 3.41 | 3.37 | **2.42** | 7.07 | 6.47 | 4.2 |
 | einsum bij,bij->b | **0.295** | 1.3 | 0.95 | 4.97 | 0.498 | 0.591 |
 | einsum bii->b | **0.0188** | 0.0296 | 0.49 | 0.0281 | 0.0217 | 0.0218 |
@@ -1970,65 +1970,65 @@ Milisegundos, forja / ggml b13548.
 | linalg cross 4M | 13.6 | 5.22 | **4.4** | no existe | 93.8 | 38.9 |
 | distance cosine_similarity | 3.95 | 19.6 | **2.17** | no existe | 47.2 | – |
 | distance pairwise L2 | 3.76 | 12.3 | **2.07** | no existe | 25.6 | – |
-| attention masked 8x16 heads, 1024 | **49.2** | 73.4 | 188 | 297 | 111 | – |
-| attention 1 token against 2048 | 0.0713 | **0.066** | 1.25 | 1.88 | 0.129 | – |
+| attention masked 8x16 heads, 1024 | **42.1** | 73.4 | 188 | 297 | 111 | – |
+| attention 1 token against 2048 | **0.0498** | 0.066 | 1.25 | 1.88 | 0.129 | – |
 | matmul vector by matrix 4096 | 1.54 | 1.76 | 1.45 | 2.38 | 1.35 | **1.24** |
 | matmul thin 4096x32x4096 | **2.54** | 7.79 | 5.64 | 4.7 | 6.19 | 7.02 |
 | matmul long inner 32x65536x32 | **0.231** | 0.63 | 1.54 | 0.6 | 1.37 | 1.51 |
 | matmul i32 1024 | 2.76 | 51.1 | **2.75** | 113 | 13.8 | 3.33e+03 |
-| loss mse | **0.174** | 0.569 | 0.348 | no existe | 2.95 | – |
-| loss l1 | **0.174** | 1.37 | 0.29 | no existe | 1.23 | – |
-| loss huber | **0.165** | 0.613 | 0.409 | no existe | 23.7 | – |
-| loss smooth_l1 | **0.151** | 0.594 | 0.364 | no existe | 19.4 | – |
-| loss gaussian_nll | 0.668 | 9.88 | **0.661** | no existe | 9.19 | – |
-| loss poisson_nll | **0.212** | 2.65 | 0.334 | no existe | 6.9 | – |
-| loss bce | 0.571 | 7.11 | **0.562** | no existe | 7.09 | – |
-| loss bce_with_logits | **0.571** | 5.54 | 5.17 | no existe | 8.22 | – |
-| loss kl_div | **0.345** | 3.28 | 1.4 | no existe | 2.59 | – |
-| loss cross_entropy | **0.248** | 0.474 | 0.602 | 2.93 | 4.36 | – |
-| loss cross_entropy smoothed | **0.322** | 0.572 | 0.792 | no existe | 7.96 | – |
-| loss cross_entropy soft targets | 1.1 | 1.31 | **0.369** | no existe | 5.9 | – |
-| loss nll | 0.0323 | 0.0165 | 0.0079 | 0.0142 | **0.0043** | – |
-| loss hinge_embedding | **0.198** | 8.55 | 0.973 | no existe | 17 | – |
-| loss soft_margin | **0.693** | 4.84 | 1.34 | no existe | 7.49 | – |
-| loss margin_ranking | 0.002 | 0.0142 | 0.0058 | no existe | **0.0019** | – |
-| loss multi_margin | **0.0722** | 10 | 1.08 | no existe | 1.65 | – |
-| loss triplet_margin | **0.577** | 2.67 | 3.15 | no existe | 5.81 | – |
-| loss cosine_embedding | 0.613 | 1.14 | **0.434** | no existe | 5.76 | – |
-| loss CTC 16x500, 50 labels | 2.93 | **1.82** | 2.91 | no existe | 11.5 | – |
-| grad loss mse | 1.6 | 1.44 | **0.724** | no existe | 8.36 | – |
-| grad loss l1 | 1.51 | 4.26 | **0.72** | no existe | 5.58 | – |
-| grad loss huber | 1.51 | 1.57 | **0.705** | no existe | 96.4 | – |
-| grad loss smooth_l1 | 1.47 | 1.91 | **0.698** | no existe | 44.9 | – |
-| grad loss gaussian_nll | 2.69 | 29.9 | **1.15** | no existe | 17.5 | – |
-| grad loss poisson_nll | 1.78 | 14.7 | **0.841** | no existe | 13.2 | – |
-| grad loss bce | 1.85 | 10.6 | **0.841** | no existe | 17.3 | – |
-| grad loss bce_with_logits | 1.81 | 10.3 | **0.842** | no existe | 24.8 | – |
-| grad loss kl_div | 1.34 | 5.08 | **0.341** | no existe | 6.03 | – |
-| grad loss cross_entropy | **1.08** | 2.28 | 1.56 | no existe | 10.5 | – |
-| grad loss cross_entropy smoothed | **0.999** | 10.4 | 1.51 | no existe | 15.4 | – |
-| grad loss cross_entropy soft targets | 2.44 | 3.5 | **0.97** | no existe | 12.9 | – |
-| grad loss nll | 0.121 | **0.0547** | 0.112 | no existe | 0.265 | – |
-| grad loss hinge_embedding | 1.78 | 25.3 | **0.7** | no existe | 66.6 | – |
-| grad loss soft_margin | 1.73 | 16.2 | **0.775** | no existe | 32 | – |
-| grad loss margin_ranking | **0.0033** | 0.0382 | 0.0047 | no existe | 0.0095 | – |
-| grad loss multi_margin | **0.589** | 21.7 | 0.713 | no existe | 22.8 | – |
-| grad loss triplet_margin | **2.39** | 23.4 | 3.69 | no existe | 15.6 | – |
-| grad loss cosine_embedding | **1.83** | 6.39 | 6.65 | no existe | 16.1 | – |
-| grad loss CTC 16x500, 50 labels | **4.04** | 5.07 | 6.63 | no existe | 114 | – |
-| grad loss CTC 16x500x32, 100 labels | **6.45** | – | 13.9 | no existe | 231 | – |
-| grad loss CTC 1x1500x32, 200 labels | 7.93 | – | **3.68** | no existe | 272 | – |
-| grad loss CTC 16x250x5000, 50 labels | 64.3 | – | **45.9** | no existe | 169 | – |
-| grad loss RNN-T 8x200x512, 40 labels | **77.5** | – | no existe | no existe | 861 | – |
-| grad loss RNN-T 4x100x4096, 20 labels | **74.9** | – | no existe | no existe | 310 | – |
+| loss mse | **0.127** | 0.569 | 0.348 | no existe | 2.95 | – |
+| loss l1 | **0.119** | 1.37 | 0.29 | no existe | 1.23 | – |
+| loss huber | **0.114** | 0.613 | 0.409 | no existe | 23.7 | – |
+| loss smooth_l1 | **0.109** | 0.594 | 0.364 | no existe | 19.4 | – |
+| loss gaussian_nll | **0.414** | 9.88 | 0.661 | no existe | 9.19 | – |
+| loss poisson_nll | **0.156** | 2.65 | 0.334 | no existe | 6.9 | – |
+| loss bce | **0.536** | 7.11 | 0.562 | no existe | 7.09 | – |
+| loss bce_with_logits | **0.552** | 5.54 | 5.17 | no existe | 8.22 | – |
+| loss kl_div | **0.283** | 3.28 | 1.4 | no existe | 2.59 | – |
+| loss cross_entropy | **0.241** | 0.474 | 0.602 | 2.93 | 4.36 | – |
+| loss cross_entropy smoothed | **0.254** | 0.572 | 0.792 | no existe | 7.96 | – |
+| loss cross_entropy soft targets | 1.04 | 1.31 | **0.369** | no existe | 5.9 | – |
+| loss nll | 0.0081 | 0.0165 | 0.0079 | 0.0142 | **0.0043** | – |
+| loss hinge_embedding | **0.101** | 8.55 | 0.973 | no existe | 17 | – |
+| loss soft_margin | **0.607** | 4.84 | 1.34 | no existe | 7.49 | – |
+| loss margin_ranking | **0.0011** | 0.0142 | 0.0058 | no existe | 0.0019 | – |
+| loss multi_margin | **0.0651** | 10 | 1.08 | no existe | 1.65 | – |
+| loss triplet_margin | **0.525** | 2.67 | 3.15 | no existe | 5.81 | – |
+| loss cosine_embedding | 0.558 | 1.14 | **0.434** | no existe | 5.76 | – |
+| loss CTC 16x500, 50 labels | **1.69** | 1.82 | 2.91 | no existe | 11.5 | – |
+| grad loss mse | 0.922 | 1.44 | **0.724** | no existe | 8.36 | – |
+| grad loss l1 | 0.877 | 4.26 | **0.72** | no existe | 5.58 | – |
+| grad loss huber | 0.844 | 1.57 | **0.705** | no existe | 96.4 | – |
+| grad loss smooth_l1 | 0.844 | 1.91 | **0.698** | no existe | 44.9 | – |
+| grad loss gaussian_nll | 1.54 | 29.9 | **1.15** | no existe | 17.5 | – |
+| grad loss poisson_nll | 0.848 | 14.7 | **0.841** | no existe | 13.2 | – |
+| grad loss bce | 1.14 | 10.6 | **0.841** | no existe | 17.3 | – |
+| grad loss bce_with_logits | 1.14 | 10.3 | **0.842** | no existe | 24.8 | – |
+| grad loss kl_div | 0.675 | 5.08 | **0.341** | no existe | 6.03 | – |
+| grad loss cross_entropy | **0.628** | 2.28 | 1.56 | no existe | 10.5 | – |
+| grad loss cross_entropy smoothed | **0.589** | 10.4 | 1.51 | no existe | 15.4 | – |
+| grad loss cross_entropy soft targets | 1.78 | 3.5 | **0.97** | no existe | 12.9 | – |
+| grad loss nll | 0.0633 | **0.0547** | 0.112 | no existe | 0.265 | – |
+| grad loss hinge_embedding | 0.901 | 25.3 | **0.7** | no existe | 66.6 | – |
+| grad loss soft_margin | 1.16 | 16.2 | **0.775** | no existe | 32 | – |
+| grad loss margin_ranking | **0.0029** | 0.0382 | 0.0047 | no existe | 0.0095 | – |
+| grad loss multi_margin | **0.319** | 21.7 | 0.713 | no existe | 22.8 | – |
+| grad loss triplet_margin | **1.64** | 23.4 | 3.69 | no existe | 15.6 | – |
+| grad loss cosine_embedding | **1.31** | 6.39 | 6.65 | no existe | 16.1 | – |
+| grad loss CTC 16x500, 50 labels | **4.91** | 5.07 | 6.63 | no existe | 114 | – |
+| grad loss CTC 16x500x32, 100 labels | **7.5** | – | 13.9 | no existe | 231 | – |
+| grad loss CTC 1x1500x32, 200 labels | 8.37 | – | **3.68** | no existe | 272 | – |
+| grad loss CTC 16x250x5000, 50 labels | **35.7** | – | 45.9 | no existe | 169 | – |
+| grad loss RNN-T 8x200x512, 40 labels | **45.1** | – | no existe | no existe | 861 | – |
+| grad loss RNN-T 4x100x4096, 20 labels | **46** | – | no existe | no existe | 310 | – |
 | grad batch_norm | 2.08 | **0.675** | 0.743 | no existe | 3.79 | – |
 | grad avg_pool 2x2 | 0.249 | 0.644 | **0.208** | no existe | 1.11 | – |
 | grad conv2d transposed 4x4 stride 2 | **3.84** | 4.49 | 68.9 | no existe | 24.3 | – |
 | grad grid_sample | **2.2** | 3.06 | 25.9 | no existe | 46.2 | – |
-| grad attention 4x8 heads, 512 | **19.3** | 23.3 | 20.5 | no existe | 54.6 | – |
+| grad attention 4x8 heads, 512 | **17** | 23.3 | 20.5 | no existe | 54.6 | – |
 | grad embedding | 4.55 | 4.65 | **3.29** | no existe | 4.37 | – |
-| grad LSTM 1x128, 16x64 | 3.71 | **2.33** | 8.02 | no existe | 17.9 | – |
-| grad GRU 1x128, 16x64 | **3.58** | 10 | 5.81 | no existe | 13.8 | – |
+| grad LSTM 1x128, 16x64 | **2** | 2.33 | 8.02 | no existe | 17.9 | – |
+| grad GRU 1x128, 16x64 | **1.74** | 10 | 5.81 | no existe | 13.8 | – |
 | optim SGD momentum 16.8M | **5.31** | 5.35 | 6.35 | no existe | 19.6 | – |
 | optim Adam 16.8M | 9.62 | **7.71** | 10.6 | no existe | 58.4 | – |
 | optim AdamW 16.8M | **7.73** | 7.76 | 10.7 | no existe | 61.9 | – |
@@ -2084,9 +2084,9 @@ Milisegundos, forja / ggml b13548.
 | small 100 Adam steps 64x256 | **0.747** | 2.92 | 0.875 | no existe | 1.92 | – |
 | grad linear 1024 | 140 | 259 | **108** | no existe | 206 | – |
 | grad gelu | 10.6 | 16 | **7.17** | no existe | 18.2 | – |
-| grad softmax | 26.5 | 32.1 | **6.83** | no existe | 141 | – |
+| grad softmax | 14.7 | 32.1 | **6.83** | no existe | 141 | – |
 | grad layer_norm | 89.2 | **32.9** | distinto | no existe | 180 | – |
-| grad cross_entropy 2048x32000 | **23.5** | 91.8 | 125 | no existe | 429 | – |
+| grad cross_entropy 2048x32000 | **17.1** | 91.8 | 125 | no existe | 429 | – |
 | grad max_pool 2x2 | **5.81** | 15 | 50.6 | no existe | 19.3 | – |
 | f64 add | 9.31 | 12.6 | 9.44 | **8.98** | 23.9 | – |
 | f64 add scalar | 6.94 | 9.86 | 7.07 | **6.45** | 19.8 | – |

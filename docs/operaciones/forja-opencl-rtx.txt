@@ -88,8 +88,8 @@ matmul f16 linear 16x1024, 1024 to 4096	3.6125
 matmul matrix by vector 4096	0.1678
 matmul batch 4096 of 64	0.5166
 matmul scores 8x16 heads, 1024	1.8676
-attention 8x16 heads, 1024	3.7096
-attention causal 8x16 heads, 1024	2.1306
+attention 8x16 heads, 1024	3.6728
+attention causal 8x16 heads, 1024	2.1192
 matmul dot 16.8M	0.3286
 conv2d 3x3 2x320x64x64	0.4402
 conv2d f16 3x3 2x320x64x64	0.5076
@@ -129,9 +129,9 @@ resize bilinear x2	2.9756
 resize bicubic x2	3.0113
 move pixel_shuffle	2.1803
 move permute NCHW to NHWC	2.3306
-recurrent LSTM 2x512 bidirectional	19.2450
-fft STFT 8x30 s	0.5797
-fft complex 4096x1024	0.1785
+recurrent LSTM 2x512 bidirectional	10.5622
+fft STFT 8x30 s	0.5727
+fft complex 4096x1024	0.1790
 linalg cholesky 1024	0.3157
 linalg solve 1024	1.5362
 linalg lu 1024	1.4261
@@ -332,11 +332,11 @@ move unfold 3x3	1.4786
 move fold 3x3	1.2796
 resize bilinear half	0.6693
 resize bilinear antialias half	0.6744
-recurrent GRU 2x512 bidirectional	17.5853
-recurrent RNN 2x512 bidirectional	8.5758
-recurrent GRU 2x1024 bidirectional	64.5067
+recurrent GRU 2x512 bidirectional	9.5578
+recurrent RNN 2x512 bidirectional	6.9633
+recurrent GRU 2x1024 bidirectional	40.4900
 recurrent LSTM 2x1024 bidirectional	69.9012
-recurrent LSTM 1x128 batch 1	0.3910
+recurrent LSTM 1x128 batch 1	0.1579
 conv2d groups 32 3x3 16x256x56x56	0.2845
 conv2d 5x5 8x64x128x128	1.7723
 conv2d small 3x3 1x1x28x28	0.0133
@@ -349,13 +349,13 @@ sample grid bicubic	2.0048
 sample affine_grid 8x256x256	0.0233
 sample roi_align 1000 boxes	0.2046
 sample nms 1000 boxes	0.0837
-fft inverse 4096x1024	0.1775
-fft real 4096x1024	0.0531
-fft real inverse 4096x1024	0.0510
-fft complex 1024x1000	0.0295
-fft complex prime 64x1021	0.0325
-fft complex 1M points	0.1092
-fft inverse STFT 8x30 s	0.3599
+fft inverse 4096x1024	0.1793
+fft real 4096x1024	0.0365
+fft real inverse 4096x1024	0.0369
+fft complex 1024x1000	0.0233
+fft complex prime 64x1021	0.0141
+fft complex 1M points	0.0449
+fft inverse STFT 8x30 s	0.3499
 einsum bij,bjk->bik	0.2158
 einsum bij,bij->b	0.0418
 einsum bii->b	0.0135
@@ -370,65 +370,65 @@ linalg trace	0.0135
 linalg cross 4M	0.3852
 distance cosine_similarity	0.3693
 distance pairwise L2	0.3388
-attention masked 8x16 heads, 1024	4.1816
-attention 1 token against 2048	0.0500
+attention masked 8x16 heads, 1024	4.2560
+attention 1 token against 2048	0.0478
 matmul vector by matrix 4096	0.1751
 matmul thin 4096x32x4096	0.1726
 matmul long inner 32x65536x32	0.0746
 matmul i32 1024	0.2024
-loss mse	0.0460
-loss l1	0.0500
-loss huber	0.0509
-loss smooth_l1	0.0499
-loss gaussian_nll	0.1433
-loss poisson_nll	0.0500
-loss bce	0.0623
-loss bce_with_logits	0.0541
-loss kl_div	0.0520
-loss cross_entropy	0.0382
-loss cross_entropy smoothed	0.0427
+loss mse	0.0357
+loss l1	0.0357
+loss huber	0.0357
+loss smooth_l1	0.0358
+loss gaussian_nll	0.1369
+loss poisson_nll	0.0357
+loss bce	0.0489
+loss bce_with_logits	0.0408
+loss kl_div	0.0386
+loss cross_entropy	0.0365
+loss cross_entropy smoothed	0.0418
 loss cross_entropy soft targets	0.0489
-loss nll	0.0149
-loss hinge_embedding	0.0540
-loss soft_margin	0.0552
-loss margin_ranking	0.0254
-loss multi_margin	0.0386
-loss triplet_margin	0.1463
-loss cosine_embedding	0.0817
-loss CTC 16x500, 50 labels	0.2397
-grad loss mse	0.2029
-grad loss l1	0.2087
-grad loss huber	0.2063
-grad loss smooth_l1	0.2149
-grad loss gaussian_nll	0.2889
-grad loss poisson_nll	0.2087
-grad loss bce	0.2148
-grad loss bce_with_logits	0.2149
-grad loss kl_div	0.2077
-grad loss cross_entropy	0.1000
-grad loss cross_entropy smoothed	0.1001
-grad loss cross_entropy soft targets	0.2299
-grad loss nll	0.0788
-grad loss hinge_embedding	0.2036
-grad loss soft_margin	0.2104
-grad loss margin_ranking	0.0253
-grad loss multi_margin	0.0970
-grad loss triplet_margin	0.3061
-grad loss cosine_embedding	0.2469
-grad loss CTC 16x500, 50 labels	0.5447
-grad loss CTC 16x500x32, 100 labels	0.4932
-grad loss CTC 1x1500x32, 200 labels	1.2351
-grad loss CTC 16x250x5000, 50 labels	2.5833
+loss nll	0.0135
+loss hinge_embedding	0.0357
+loss soft_margin	0.0408
+loss margin_ranking	0.0112
+loss multi_margin	0.0275
+loss triplet_margin	0.1482
+loss cosine_embedding	0.0767
+loss CTC 16x500, 50 labels	0.2293
+grad loss mse	0.1654
+grad loss l1	0.1732
+grad loss huber	0.1740
+grad loss smooth_l1	0.1765
+grad loss gaussian_nll	0.2611
+grad loss poisson_nll	0.1760
+grad loss bce	0.1754
+grad loss bce_with_logits	0.1813
+grad loss kl_div	0.1735
+grad loss cross_entropy	0.0998
+grad loss cross_entropy smoothed	0.1033
+grad loss cross_entropy soft targets	0.2294
+grad loss nll	0.0437
+grad loss hinge_embedding	0.1728
+grad loss soft_margin	0.1761
+grad loss margin_ranking	0.0192
+grad loss multi_margin	0.0623
+grad loss triplet_margin	0.3144
+grad loss cosine_embedding	0.2345
+grad loss CTC 16x500, 50 labels	0.5495
+grad loss CTC 16x500x32, 100 labels	0.4901
+grad loss CTC 1x1500x32, 200 labels	1.2290
+grad loss CTC 16x250x5000, 50 labels	2.5883
 grad loss RNN-T 8x200x512, 40 labels	4.2822
 grad loss RNN-T 4x100x4096, 20 labels	4.2358
 grad batch_norm	0.3410
 grad avg_pool 2x2	0.0705
 grad conv2d transposed 4x4 stride 2	0.4267
 grad grid_sample	0.2445
-grad attention 4x8 heads, 512	1.5634
+grad attention 4x8 heads, 512	1.5594
 grad embedding	0.3170
-grad LSTM 1x128, 16x64	0.9479
-grad GRU 1x128, 16x64	0.8784
+grad LSTM 1x128, 16x64	0.2373
+grad GRU 1x128, 16x64	0.1840
 optim SGD momentum 16.8M	0.8657
 optim Adam 16.8M	1.2127
 optim AdamW 16.8M	1.2156
@@ -484,7 +484,7 @@ small grad linear and gelu 64x256	0.0304
 small 100 Adam steps 64x256	0.3022
 grad linear 1024	8.0093
 grad gelu	1.1767
-grad softmax	2.9983
+grad softmax	2.3361
 grad layer_norm	6.2235
-grad cross_entropy 2048x32000	2.3105
+grad cross_entropy 2048x32000	2.3198
 grad max_pool 2x2	0.5198

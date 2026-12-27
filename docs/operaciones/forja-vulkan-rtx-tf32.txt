@@ -7,3 +7,7 @@ matmul matrix by vector 4096	0.1890
 small 100 matmul 128x10	0.3429
 small 100 matmul 64x256	0.6302
 grad linear 1024	4.7065
+recurrent GRU 2x512 bidirectional	5.3441
+recurrent RNN 2x512 bidirectional	3.3737
+grad LSTM 1x128, 16x64	0.2703
+grad GRU 1x128, 16x64	0.2066

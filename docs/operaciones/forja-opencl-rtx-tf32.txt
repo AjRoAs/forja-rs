@@ -11,3 +11,10 @@ matmul dot 16.8M	0.3307
 small 100 matmul 128x10	0.3188
 small 100 matmul 64x256	0.4933
 grad linear 1024	5.9554
+recurrent LSTM 2x512 bidirectional	6.5846
+recurrent GRU 2x512 bidirectional	6.0814
+recurrent RNN 2x512 bidirectional	3.1180
+recurrent GRU 2x1024 bidirectional	18.6693
+recurrent LSTM 1x128 batch 1	0.1584
+grad LSTM 1x128, 16x64	0.2323
+grad GRU 1x128, 16x64	0.1729
