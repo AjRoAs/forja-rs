@@ -336,12 +336,42 @@ fn zip_into<T: Pod + Send + Sync>(
     sb: &[usize],
     f: impl Fn(T, T) -> T + Sync,
 ) {
-    curve::strided(a, b, out, shape, sa, sb, |x, ia, y, ib, out| match (ia, ib) {
+    curve::strided(a, b, out, shape, sa, sb, |x, ia, y, ib, out| strip(x, ia, y, ib, out, &f))
+}
+
+/// `f` of `x` and `y`, `ia` and `ib` apart, with the widest registers of this CPU if there are few: from rows
+/// far apart, more of them are then on their way from memory at once. Whole blocks of large tensors were 6 % slower.
+fn strip<T: Pod>(x: &[T], ia: usize, y: &[T], ib: usize, out: &mut [T], f: &impl Fn(T, T) -> T) {
+    #[cfg(target_arch = "x86_64")]
+    if out.len() < curve::BLOCK {
+        #[target_feature(enable = "avx512f")]
+        fn wide<T: Pod>(x: &[T], ia: usize, y: &[T], ib: usize, out: &mut [T], f: &impl Fn(T, T) -> T) {
+            strip_in(x, ia, y, ib, out, f)
+        }
+        #[target_feature(enable = "avx2")]
+        fn half<T: Pod>(x: &[T], ia: usize, y: &[T], ib: usize, out: &mut [T], f: &impl Fn(T, T) -> T) {
+            strip_in(x, ia, y, ib, out, f)
+        }
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: the CPU has the instruction set.
+            return unsafe { wide(x, ia, y, ib, out, f) };
+        }
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: as above.
+            return unsafe { half(x, ia, y, ib, out, f) };
+        }
+    }
+    strip_in(x, ia, y, ib, out, f)
+}
+
+#[inline(always)]
+fn strip_in<T: Pod>(x: &[T], ia: usize, y: &[T], ib: usize, out: &mut [T], f: &impl Fn(T, T) -> T) {
+    match (ia, ib) {
         (1, 1) => out.iter_mut().zip(x).zip(y).for_each(|((o, &x), &y)| *o = f(x, y)),
         (1, 0) => out.iter_mut().zip(x).for_each(|(o, &x)| *o = f(x, y[0])),
         (0, 1) => out.iter_mut().zip(y).for_each(|(o, &y)| *o = f(x[0], y)),
         _ => out.iter_mut().enumerate().for_each(|(j, o)| *o = f(x[j * ia], y[j * ib])),
-    })
+    }
 }
 
 /// `a = f(a, b)` with `b` through the strides `sb`.

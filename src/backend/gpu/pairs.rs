@@ -10,14 +10,6 @@ const SELECT: &str = "
         let j = select(b[q % m], max(b[q % m], 0), param(3u) != 0u);
         o[i] = a[(q / m * n + wrap(j, n)) * inner + i % inner];";
 
-// Entries of the last axis: each word of a pair comes from its own place.
-const ENTRIES: &str = "
-        let n = param(0u); let m = param(1u); let first = 2u * i; let row = first / m;
-        let k = first - row * m;
-        let from_ = vec2<i32>(b[k], b[k + 1u]);
-        let j = select(from_, max(from_, vec2<i32>(0)), param(3u) != 0u);
-        o[i] = vec2<u32>(a[row * n + wrap(j.x, n)], a[row * n + wrap(j.y, n)]);";
-
 // Whole pairs but in the border.
 const PAD: &str = "
         let w = param(4u) / 2u; let n = param(8u) / 2u; let x = i % w;
@@ -67,12 +59,21 @@ const UNFOLD: &str = "
         }
         o[i] = v;";
 
+// Of `WORDS` words.
+const JOIN: &str = "
+        let n = param(0u) / WORDSu; let m = param(1u) / WORDSu; let row = i / (n + m); let at = i - row * (n + m);
+        if (at < n) { o[i] = a[param(2u) / WORDSu + row * n + at]; }
+        else { o[i] = b[param(3u) / WORDSu + row * m + at - n]; }";
+
 /// What replaces the body of the kernel `name`, if every run of the launch starts at a pair and is made of them,
-/// and whether it also reads by pairs.
-fn body(name: &str, p: &[u32]) -> Option<(&'static str, bool)> {
+/// and how many words it takes at a time.
+fn body(name: &str, p: &[u32]) -> Option<(&'static str, usize)> {
     let even = |at: &[usize]| at.iter().all(|&k| p[k].is_multiple_of(2));
-    if name == "move_select" && p[2] == 1 && even(&[1]) {
-        return Some((ENTRIES, false));
+    if name == "move_join" {
+        let words = [4, 2]
+            .into_iter()
+            .find(|&w| p.iter().all(|k| k.is_multiple_of(w)))? as usize;
+        return Some((JOIN, words));
     }
     let body = match name {
         "move_select" => even(&[2]).then_some(SELECT),
@@ -83,7 +84,7 @@ fn body(name: &str, p: &[u32]) -> Option<(&'static str, bool)> {
         "move_unfold" => (even(&[1, 5]) && p[7] == 1).then_some(UNFOLD),
         _ => None,
     };
-    body.map(|b| (b, true))
+    body.map(|b| (b, 2))
 }
 
 impl Gpu {
@@ -97,22 +98,31 @@ impl Gpu {
     ) -> Option<Buf> {
         // Not one of somebody else with the same name.
         let own = movement::named(&k.name).filter(|own| std::ptr::eq(*own, k) || own.c == k.c)?;
-        let (body, reads) = body(&k.name, params)?;
-        if out_words == 0 || !out_words.is_multiple_of(2) {
+        let (body, words) = body(&k.name, params)?;
+        // A buffer binds whole vectors only.
+        let whole = inputs
+            .iter()
+            .all(|b| raw(b).size().is_multiple_of(4 * words as u64));
+        if out_words == 0 || !out_words.is_multiple_of(words) || !whole {
             return None;
         }
         let w = own.wgsl.as_ref()?;
-        let size = grid(out_words / 2);
-        let mut p = vec![size[0] * GROUP as u32, out_words as u32 / 2];
+        let size = grid(out_words / words);
+        let mut p = vec![size[0] * GROUP as u32, (out_words / words) as u32];
         p.extend(params);
         let source = || {
             // Indices stay numbers one by one.
-            let pair = |t| if t == "u32" && reads { "vec2<u32>" } else { t };
+            let vector = format!("vec{words}<u32>");
+            let pair = |t| if t == "u32" { vector.as_str() } else { t };
             let decl: Vec<_> = ["a", "b"]
                 .into_iter()
                 .zip(w.inputs.iter().map(|t| pair(t.as_str())))
                 .collect();
-            let main = elementwise("vec2<u32>", &decl, body);
+            let main = elementwise(
+                vector.as_str(),
+                &decl,
+                &body.replace("WORDS", &words.to_string()),
+            );
             format!(
                 "fn param(k: u32) -> u32 {{ return p[2u + k]; }}\n{}\n{main}",
                 w.functions
@@ -120,7 +130,7 @@ impl Gpu {
         };
         let bufs: Vec<&wgpu::Buffer> = inputs.iter().map(|b| raw(b)).collect();
         // `custom_` is the one that goes word by word.
-        let key = format!("shader_{}{}", k.name, if reads { "" } else { "_entries" });
+        let key = format!("shader_{} by {words}", k.name);
         Some(self.run(&key, source, &bufs, p, out_words, size))
     }
 }

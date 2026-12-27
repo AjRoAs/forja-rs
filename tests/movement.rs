@@ -483,6 +483,30 @@ fn rows_of_pairs() {
             }
         }
 
+        // Rows of 2 and 4 words, whole and from the middle, and odd ones.
+        for (n, m, skip) in [(4, 8, 0), (2, 4, 0), (4, 4, 1), (6, 2, 1), (3, 5, 0), (4, 3, 2), (1, 1, 1)] {
+            for axis in [0, 1] {
+                let line = |k: usize| if axis == 0 { [k, 4] } else { [3, k] };
+                let whole = |k: usize| if axis == 0 { [k + skip, 4] } else { [3 + skip, k] };
+                let to = if axis == 0 { [n + m, 4] } else { [3, n + m] };
+                let source = |i: usize| {
+                    let mut c = coords(i, &to);
+                    let second = c[axis] >= n;
+                    if second {
+                        c[axis] -= n;
+                    }
+                    c[0] += skip;
+                    Some((second as usize, at(&c, &whole(if second { m } else { n }))))
+                };
+                let f = |x: &[Tensor]| {
+                    let part = |k: usize, len| x[k].narrow(0, skip, line(len)[0]);
+                    Tensor::cat(&[&part(0, n), &part(1, m)], axis as isize)
+                };
+                let what = format!("{n} and {m} from {skip} by axis {axis}");
+                moves(&what, dev, &[&whole(n), &whole(m)], &to, f, source);
+            }
+        }
+
         for (size, pad, dil) in [(8, 1, 1), (8, 0, 1), (8, 2, 2), (6, 3, 1), (8, 1, 2), (7, 1, 1), (10, 3, 2)] {
             let kernel = [2, 3];
             let count = [5 + 2 * pad - 1, size + 2 * pad - 2 * dil];
@@ -793,7 +817,10 @@ fn every_operation_is_one_kernel() {
         for (want, f) in cases {
             let run = || forja::no_grad(|| f().device().sync().unwrap());
             let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
-            let bare = |k: &str| k.trim_start_matches("custom_").trim_start_matches("shader_").to_string();
+            let bare = |k: &str| {
+                let k = k.trim_start_matches("custom_").trim_start_matches("shader_");
+                k.split(" by ").next().unwrap().to_string()
+            };
             let names: Vec<String> = report.kernels.iter().map(|k| bare(&k.kernel)).collect();
             // How many hold goes to the host and comes back as where each group writes.
             let counting: &[&str] = match *want {
@@ -805,7 +832,7 @@ fn every_operation_is_one_kernel() {
             let own = names.iter().filter(|n| !counting.contains(&n.as_str()));
             assert!(own.eq([want]), "{dev:?} ran {names:?}, not {want}");
             // These shapes are even: word by word an RTX 5060 Ti takes up to 1.4 times as long.
-            let copies = ["move_pad", "move_paste", "move_select", "move_unfold"];
+            let copies = ["move_join", "move_pad", "move_paste", "move_select", "move_unfold"];
             if dev.id().starts_with("gpu") && copies.contains(want) {
                 let kernels: Vec<&String> = report.kernels.iter().map(|k| &k.kernel).collect();
                 assert!(kernels.iter().any(|k| k.starts_with("shader_")), "{dev:?} ran {kernels:?} word by word");
