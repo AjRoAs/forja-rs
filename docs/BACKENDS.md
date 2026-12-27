@@ -369,6 +369,17 @@ Puede haber dos versiones instaladas a la vez: en esta máquina, la 7.2.4 en `/o
 - **forja-rs no lo corrige:** ocurre dentro del runtime, y en sus fuentes no hay variable de entorno que lo quite. Solo quedaría cambiar en memoria la tabla de funciones de la librería de AMD, y eso se descartó. Está avisado en [ROCR-Runtime #360](https://github.com/ROCm/ROCR-Runtime/issues/360).
 - **Al terminar el programa** el runtime repite el doble `munmap`. No se ha visto caer ninguno ahí.
 
+### HIP: variables de entorno al arrancar
+
+**Corregido en forja-rs, no hay que hacer nada.** La primera llamada a HIP podía terminar el programa con SIGSEGV en `getenv`, en cualquier otro hilo. Se vio dos veces en la suite, en tests distintos.
+
+- **Causa:** `librocprofiler-register` añade cuatro variables `GLOG_*` con `setenv`. Con cada nombre nuevo, glibc puede mover la lista de variables y liberar la anterior, que otro hilo puede estar leyendo. Pasa en ROCm 7.2.4 y 7.14. AMD lo quitó después ([PR 11620](https://github.com/ROCm/rocm-systems/pull/11620)).
+- **OpenCL de AMD, igual:** entra por `hsa_init` y llama a los mismos cuatro `setenv` (`rocm-opencl` 7.2.4 en la Radeon 880M: cayeron 41 de 50 aperturas antes del arreglo y 0 de 50 después).
+- **Arreglo** (`native/variables.rs`): antes de llamar a ROCm, forja-rs publica una copia de la lista con esas cuatro variables y no libera la anterior. ROCm las encuentra puestas y no cambia nada. Sirve también si los hilos son del programa o de otra biblioteca.
+- **Comprobarlo sin forja-rs:** `scripts/hip_env_race.c`. Con otros hilos en `getenv` cayeron 97 de 100 ejecuciones en 7.2.4 y 98 de 100 en 7.14; con las variables ya puestas, 0 de 100 en las dos. Desde glibc 2.41 `setenv` ya no libera la lista.
+- **Las demás API no lo tienen:** en la suite entera, CUDA, OpenCL de NVIDIA, Vulkan y XDNA no cambian el entorno.
+- **Lo que no cubre:** un programa que llama a HIP por su cuenta antes que forja-rs, y `ROCPROFILER_REGISTER_LOG_DIR` o `ROCPROFILER_REGISTER_vmodule`, que añaden otras variables.
+
 ### Kernels compilados en disco
 
 HIP, OpenCL y Vulkan compilan al arrancar. forja-rs guarda el resultado en `~/.cache/forja` y lo busca por fuente, opciones, tarjeta y versión del driver. `FORJA_CACHE_DIR` cambia el sitio, `FORJA_CACHE=0` lo apaga y `backend::cache::prune` borra lo que nadie usa.

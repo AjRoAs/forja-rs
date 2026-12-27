@@ -277,6 +277,12 @@ fn cuda_library() -> Result<&'static Library> {
     )
 }
 
+/// Where ROCm is, if it is installed.
+pub(super) fn rocm_root() -> PathBuf {
+    let root = std::env::var_os("ROCM_PATH").or_else(|| std::env::var_os("HIP_PATH"));
+    root.map_or_else(|| PathBuf::from("/opt/rocm"), PathBuf::from)
+}
+
 /// The directory with the ROCm libraries. All come from it: kernels that a newer rocBLAS carries do not run on
 /// the HIP of an older ROCm, which ends the process, and both may be installed at once. The one with rocBLAS
 /// goes first; newer packages keep it one directory down.
@@ -286,8 +292,7 @@ fn rocm_directory() -> Option<&'static PathBuf> {
         if let Some(own) = std::env::var_os("FORJA_HIP_LIB") {
             return PathBuf::from(own).parent().filter(|d| d.is_dir()).map(Into::into);
         }
-        let root = std::env::var_os("ROCM_PATH").or_else(|| std::env::var_os("HIP_PATH"));
-        let root = root.map_or_else(|| PathBuf::from("/opt/rocm"), PathBuf::from);
+        let root = rocm_root();
         let has = |dir: &PathBuf, part: &str| {
             let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
             files.into_iter().any(|f| f.file_name().to_string_lossy().contains(part))
@@ -317,7 +322,7 @@ pub(super) fn rocm_library(key: &str, names: &[&str]) -> Result<&'static Library
 }
 
 fn hip_library() -> Result<&'static Library> {
-    rocm_library(
+    let library = rocm_library(
         "HIP",
         &[
             "libamdhip64.so.7",
@@ -326,7 +331,10 @@ fn hip_library() -> Result<&'static Library> {
             "amdhip64_7.dll",
             "amdhip64_6.dll",
         ],
-    )
+    )?;
+    #[cfg(target_os = "linux")]
+    variables::settle();
+    Ok(library)
 }
 
 /// The devices of one of the two APIs.

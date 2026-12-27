@@ -94,6 +94,11 @@ fn cl() -> Result<&'static Cl> {
         "/System/Library/Frameworks/OpenCL.framework/OpenCL",
     ];
     CL.get_or_init(|| {
+        // Any driver may answer below, and that of AMD starts ROCm.
+        #[cfg(target_os = "linux")]
+        if cuda_hip::rocm_root().is_dir() {
+            variables::settle();
+        }
         dynlib::open("OPENCL", &names.map(PathBuf::from))
             .and_then(Cl::load)
             .ok()

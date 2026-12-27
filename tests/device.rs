@@ -598,6 +598,55 @@ fn compiled_kernels_come_from_the_disk() {
     cache::prune(Duration::from_secs(100 * 365 * 86400)).unwrap();
 }
 
+/// What the next test runs in a process of its own: a device opens while other threads read the environment.
+#[cfg(target_os = "linux")]
+#[test]
+fn child_of_the_environment_test() {
+    let Ok(id) = std::env::var("FORJA_ENVIRONMENT_CHILD") else {
+        return;
+    };
+    // That of C, as drivers use it: Rust's takes a lock that they know nothing about.
+    unsafe extern "C" {
+        fn getenv(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
+    }
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    // SAFETY: a text, and no code of forja changes the environment.
+                    assert!(unsafe { getenv(c"FORJA_NOT_THERE".as_ptr()) }.is_null());
+                }
+            });
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        let opened = std::panic::catch_unwind(|| Device::open(&id).map(|d| Tensor::ones(&[4], &d).to_vec()));
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(opened.unwrap().unwrap(), [1.0; 4]);
+    });
+}
+
+/// ROCm adds variables in its first call, which freed the list that `getenv` was reading in other threads.
+#[cfg(target_os = "linux")]
+#[test]
+fn devices_open_while_others_read_the_environment() {
+    let _alone = alone();
+    for (id, _) in devices() {
+        for round in 0..3 {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args(["child_of_the_environment_test", "--exact", "--nocapture"]);
+            child.env("FORJA_ENVIRONMENT_CHILD", &id);
+            // This process has them once it opened HIP, and then the child could not fail.
+            for name in ["minloglevel", "logtostderr", "alsologtostderr", "stderrthreshold"] {
+                child.env_remove(format!("GLOG_{name}"));
+            }
+            let out = child.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{id}, round {round}: {} {said}", out.status);
+        }
+    }
+}
+
 /// Data goes to a GPU in one of several ways by its size. Each length is one side or the other of a change, and kernels
 /// wait in the queue meanwhile.
 #[test]
