@@ -45,6 +45,7 @@ mod upload;
 mod vector;
 mod windows;
 mod few;
+mod flexible;
 mod implicit;
 mod inside;
 mod pixels;
@@ -76,6 +77,10 @@ const MAX_IN_FLIGHT: usize = 8;
 /// ends, while others are made in its place.
 const MAX_DYING: u64 = 512 << 20;
 const PARAM_CACHE: usize = 4096;
+/// Every buffer has a multiple of this many bytes. wgpu places buffers one behind the other in the memory it asks for, at
+/// multiples of 16 bytes, so one of 48 bytes would move all that follow off the lines of the cache: an RTX 5060 Ti then
+/// takes 3 to 15 % longer to multiply matrices. See also [`Gpu::storage`].
+const WHOLE_BYTES: u64 = 256;
 /// Largest buffer for reading results back that is kept between reads.
 const STAGING_BYTES: u64 = 16 << 20;
 /// Bytes uploaded between waits for their staging copies to be freed. On a GPU that shares the
@@ -340,6 +345,8 @@ pub struct Gpu {
     words: Words,
     /// What multiplies matrices in half precision, if anything does.
     units: Option<units::Units>,
+    /// The products that the driver spreads over a group by itself.
+    flexible: flexible::Flexible,
     /// Whether large products of `F32` matrices go there too.
     tf32: AtomicBool,
 }
@@ -737,6 +744,10 @@ impl Gpu {
             // of `units.rs`, whose shaders only touch tiles inside their buffers.
             desc.experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
         }
+        // Without matrix units, none in `flexible.rs` either.
+        if let Some((device, queue, flexible)) = units.and_then(|_| flexible::open(adapter, &desc)) {
+            return Ok(Gpu { units, flexible, ..Gpu::from_wgpu(&info, device, queue, Options::default()) });
+        }
         let (device, queue) = adapter
             .request_device(&desc)
             .await
@@ -807,6 +818,7 @@ impl Gpu {
             grids: Default::default(),
             words: Default::default(),
             units: None,
+            flexible: Default::default(),
             tf32: Default::default(),
         }
     }
@@ -859,7 +871,8 @@ impl Gpu {
 
     fn alloc(&self, len: usize) -> GpuBuf {
         let bytes = (len as u64 * 4).max(4);
-        let size = size_class(bytes).min(self.max_bytes / 4 * 4).max(bytes);
+        let size = self.whole(size_class(bytes));
+        let size = size.min(self.max_bytes / 4 * 4).max(bytes);
         let (reused, wait) = {
             let mut pool = lock(&self.pool);
             let buf = pool.take(size);
@@ -874,7 +887,7 @@ impl Gpu {
             let desc = wgpu::BufferDescriptor {
                 label: None,
                 size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                usage: self.storage(),
                 mapped_at_creation: false,
             };
             let buf = self.reserved(size, || {
@@ -895,6 +908,19 @@ impl Gpu {
         }
     }
 
+    /// How buffers with tensors are used. The driver of NVIDIA wants those that may be uniforms at multiples of 64 bytes,
+    /// a line of the cache. Without that the first ones follow a buffer of 32 bytes that wgpu makes for itself.
+    fn storage(&self) -> wgpu::BufferUsages {
+        let used = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        if self.roomy { used | wgpu::BufferUsages::UNIFORM } else { used }
+    }
+
+    /// `bytes` up to [`WHOLE_BYTES`], if a buffer can be that large.
+    fn whole(&self, bytes: u64) -> u64 {
+        let whole = bytes.next_multiple_of(WHOLE_BYTES);
+        if whole > self.max_bytes { bytes } else { whole }
+    }
+
     /// Runs `make` for a buffer of `size` bytes that count as used if it works.
     fn reserved(&self, size: u64, make: impl FnOnce() -> Result<wgpu::Buffer>) -> Result<wgpu::Buffer> {
         lock(&self.pool).reserve(size)?;
@@ -903,7 +929,7 @@ impl Gpu {
 
     /// Host data in a buffer that lasts as long as the handle.
     fn host(&self, bytes: &[u8]) -> GpuBuf {
-        let size = (bytes.len() as u64).max(4);
+        let size = self.whole((bytes.len() as u64).max(4));
         let make = || {
             self.host_buffer(bytes)
                 .or_else(|e| self.release().and_then(|()| self.host_buffer(bytes)).map_err(|_| e))
@@ -922,18 +948,18 @@ impl Gpu {
         if bytes.len() >= upload::LARGE_UPLOAD {
             return self.upload_in_parts(bytes);
         }
-        self.host_buffer_for(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, bytes)
+        self.host_buffer_for(self.storage(), bytes)
     }
 
     fn host_buffer_for(&self, usage: wgpu::BufferUsages, bytes: &[u8]) -> Result<wgpu::Buffer> {
         let bytes = if bytes.is_empty() { &[0; 4] } else { bytes };
         let buf = self.create(&wgpu::BufferDescriptor {
             label: None,
-            size: bytes.len() as u64,
+            size: self.whole(bytes.len() as u64),
             usage,
             mapped_at_creation: true,
         })?;
-        let mut to = buf.get_mapped_range_mut(..).map_err(|e| Error::Device(e.to_string()))?;
+        let mut to = buf.get_mapped_range_mut(..bytes.len() as u64).map_err(|e| Error::Device(e.to_string()))?;
         to.copy_from_slice(bytes);
         drop(to);
         buf.unmap();

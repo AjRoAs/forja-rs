@@ -767,6 +767,9 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         if batch * m * k * n == 0 {
             return None;
         }
+        if let Some(y) = self.flexible_matmul(a, b, [of, to], d, false) {
+            return Some(y);
+        }
         let [bm, bn] = units.block.map(|v| v * T);
         let groups = batch * m.div_ceil(bm) * n.div_ceil(bn);
         // A small result with a long inner axis would leave the GPU idle: its parts are summed after.
@@ -849,6 +852,9 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             return None;
         }
         if let Some(y) = self.rough_conv(&units, x, weight, [of, to], c) {
+            return Some(y);
+        }
+        if let Some(y) = self.flexible_conv(x, weight, [of, to], c) {
             return Some(y);
         }
         if of == DType::F16

@@ -748,7 +748,10 @@ fn the_fast_way_is_taken_without_asking() {
                 .iter()
                 .filter(|k| k.kernel.starts_with("units_vectors"))
                 .count();
-            assert_eq!(copies, 2, "{report}");
+            // The driver of NVIDIA may read them where they are.
+            let whole = |k: &forja::profile::KernelTime| k.kernel.starts_with("flexible_F16");
+            let in_place = report.kernels.iter().any(whole);
+            assert_eq!(copies, if in_place { 0 } else { 2 }, "{report}");
         }
         // Large enough for TF32 to be the fastest everywhere.
         let a = Tensor::randn(&[1100, 400], &mut rng, &dev);
@@ -1153,7 +1156,9 @@ fn windows_of_whole_numbers_are_exact() {
                 }
                 if dev.id().starts_with("gpu") && (!tf32 || *wide) && (far || discrete) {
                     assert!(
-                        names.iter().any(|n| n.starts_with("implicit_")),
+                        names
+                            .iter()
+                            .any(|n| ["implicit_", "flexible_"].iter().any(|w| n.starts_with(w))),
                         "{image:?} {ty:?} on {dev:?} ran {names:?}"
                     );
                 }
@@ -1530,7 +1535,7 @@ fn strips_on_matrix_units_keep_their_places() {
                     &product.to_dtype(ty).to_dtype(DType::F32),
                     &format!("{ty:?} {ta} {tb} {names:?}"),
                 );
-                if ty == DType::BF16 {
+                if ty == DType::BF16 && !names.iter().any(|n| n.starts_with("flexible_BF16")) {
                     for way in ["units_scale_fours", "units_tiles_fours"] {
                         assert!(
                             names.iter().any(|n| n.starts_with(way)),
@@ -1549,7 +1554,9 @@ fn strips_on_matrix_units_keep_their_places() {
             let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
             near(&y, &points, &format!("{names:?}"));
             assert!(
-                names.iter().any(|n| n.starts_with("implicit_")),
+                names
+                    .iter()
+                    .any(|n| n.starts_with("implicit_") || n.starts_with("flexible_")),
                 "{names:?} on {}",
                 dev.name()
             );
@@ -1751,6 +1758,120 @@ fn long_axes_and_large_second_matrices() {
                 names.iter().any(|n| n.starts_with("implicit_pixels_5_2")),
                 "{names:?}"
             );
+        }
+    }
+}
+
+/// A single term in every sum, so that the result is that number rounded once to the type of the operands: to the nearest
+/// one and to the even one of two, also where it becomes infinite or subnormal.
+#[test]
+fn products_round_once() {
+    let _alone = alone();
+    let (cpu, rng) = (Device::cpu(), &mut Rng::new(77));
+    for (m, n) in [(192, 256), (150, 203)] {
+        for ty in HALVES {
+            // Numbers of every size: 2^-12 to 2^12 of the first matrix by 2^-10 to 2^4 of the second.
+            let spread = |shape: &[usize], low: f32, high: f32, rng: &mut Rng| {
+                let size = Tensor::uniform(shape, low, high, rng, &cpu).to_vec();
+                let v = Tensor::uniform(shape, -2.0, 2.0, rng, &cpu).to_vec();
+                let v = v.iter().zip(size).map(|(v, s)| v * s.round().exp2());
+                Tensor::from_vec(v.collect(), shape, &cpu).to_dtype(ty)
+            };
+            let a = spread(&[m, n], -12.0, 12.0, rng);
+            let d = spread(&[n], -10.0, 4.0, rng).to_dtype(DType::F32).to_vec();
+            let mut diagonal = vec![0.0; n * n];
+            (0..n).for_each(|j| diagonal[j * n + j] = d[j]);
+            let b = Tensor::from_vec(diagonal, &[n, n], &cpu).to_dtype(ty);
+            let one_by_one: Vec<f32> = (a.to_dtype(DType::F32).to_vec().iter().enumerate())
+                .map(|(i, x)| x * d[i % n])
+                .collect();
+            let want = Tensor::from_vec(one_by_one, &[m, n], &cpu).to_dtype(ty);
+            let want = want.to_dtype(DType::F32).to_vec();
+            assert_eq!(want.iter().any(|v| v.is_infinite()), ty == DType::F16);
+            for dev in devices()
+                .into_iter()
+                .filter(|d| d.name().contains("NVIDIA") && d.half_products(ty))
+            {
+                let got = a.to_device(&dev).matmul(&b.to_device(&dev));
+                assert_eq!(got.dtype(), ty);
+                let got = got.to_dtype(DType::F32).to_vec();
+                let wrong = got.iter().zip(&want).position(|(g, w)| g != w);
+                assert!(
+                    wrong.is_none(),
+                    "{ty:?} {m}x{n} on {}: {:?} for {:?}",
+                    dev.name(),
+                    wrong.map(|i| got[i]),
+                    wrong.map(|i| want[i])
+                );
+            }
+        }
+    }
+}
+
+/// Convolutions in both types whose lines, filters and channels do not fill the tiles of a group.
+#[test]
+fn windows_that_do_not_fill_a_tile() {
+    let _alone = alone();
+    let cpu = Device::cpu();
+    let o = ConvOptions::default;
+    let cases: [(&[usize], &[usize], ConvOptions); 7] = [
+        (&[2, 48, 60, 61], &[121, 3, 3], o().padding(&[1, 1])),
+        (&[1, 80, 40, 123], &[250, 3, 3], o()),
+        (
+            &[2, 64, 63, 57],
+            &[64, 3, 3],
+            o().padding(&[1, 2]).stride(&[2, 2]),
+        ),
+        (
+            &[1, 32, 50, 66],
+            &[190, 5, 3],
+            o().padding(&[2, 2]).dilation(&[1, 2]),
+        ),
+        (
+            &[2, 16, 11, 21, 58],
+            &[64, 3, 1, 3],
+            o().padding(&[1, 0, 1]),
+        ),
+        (&[3, 96, 801], &[128, 5], o().padding(&[2])),
+        (&[2, 37, 61, 47], &[129, 1, 1], o()),
+    ];
+    for (image, filters, o) in &cases {
+        let whole = |shape: &[usize], step: usize, keep: usize| {
+            let v = (0..shape.iter().product::<usize>()).map(|i| {
+                let here = (i * step + i / 11).is_multiple_of(keep);
+                if here { (i * 7 % 5) as f32 - 2.0 } else { 0.0 }
+            });
+            Tensor::from_vec(v.collect(), shape, &cpu)
+        };
+        let kernel = [&[filters[0], image[1]], &filters[1..]].concat();
+        let taps: usize = kernel[1..].iter().product();
+        let x = whole(image, 5, 1);
+        for ty in HALVES {
+            // `BF16` holds the whole numbers up to 256.
+            let w = whole(
+                &kernel,
+                3,
+                taps.div_ceil(if ty == DType::F16 { 400 } else { 60 }),
+            );
+            let want = no_grad(|| x.conv(&w, o)).to_vec();
+            for dev in devices().into_iter().filter(|d| d.half_products(ty)) {
+                let to = |t: &Tensor| t.to_dtype(ty).to_device(&dev);
+                let got = no_grad(|| to(&x).conv(&to(&w), o));
+                assert_eq!(got.dtype(), ty);
+                let got = got.to_dtype(DType::F32).to_vec();
+                assert_eq!(got.len(), want.len());
+                // Some ways round, but an index that is wrong changes a sum by 1 or more.
+                let wrong = got
+                    .iter()
+                    .zip(&want)
+                    .position(|(g, w)| (g - w).abs() > 0.02 || g.is_nan());
+                assert_eq!(
+                    wrong,
+                    None,
+                    "{image:?} by {filters:?} in {ty:?} on {}",
+                    dev.name()
+                );
+            }
         }
     }
 }

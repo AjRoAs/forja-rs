@@ -81,8 +81,8 @@ impl Gpu {
         use wgpu::BufferUsages as U;
         let to = self.create(&wgpu::BufferDescriptor {
             label: None,
-            size: bytes.len() as u64,
-            usage: U::STORAGE | U::COPY_SRC | U::COPY_DST,
+            size: self.whole(bytes.len() as u64),
+            usage: self.storage() | U::COPY_DST,
             mapped_at_creation: false,
         })?;
         for (k, part) in bytes.chunks(PART).enumerate() {

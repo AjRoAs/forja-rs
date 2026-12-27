@@ -1,0 +1,76 @@
+#version 460
+// Convolution in F16 or BF16 (with BRAIN) with VK_NV_cooperative_matrix2: see `flexible.comp`. A group makes BM filters by
+// BN windows of a line, and reads the windows from an image with the channels of each place together and zeros
+// around it, and the filters with the channels of each position together too.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef BRAIN
+#extension GL_EXT_bfloat16 : require
+#define T bfloat16_t
+#else
+#define T float16_t
+#endif
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BM = 64;
+layout(constant_id = 1) const uint BN = 64;
+// Channels at a time, and all of them: read from the parameters they make the loads four times as slow.
+layout(constant_id = 2) const uint BK = 32;
+layout(constant_id = 3) const uint CHANNELS = 320;
+// Whether the result is F32, and whether every line of the operands and of the result starts at a multiple of 16 bytes.
+layout(constant_id = 4) const bool WIDE = false;
+layout(constant_id = 5) const bool ALIGNED = false;
+
+layout(binding = 0) writeonly buffer O { T o[]; };
+layout(binding = 0) writeonly buffer W { float w[]; };
+// 0 filters, 1 lines of windows in a plane, 2 windows in a line, 3 nothing, 4 planes of windows, 5 to 7 positions of the
+// kernel; then what each of these advances in the image: 8 an image, 9 a plane, 10 a line and 11 a window, 12 to 14 a
+// position of the kernel on each axis; 15 tiles in a line.
+layout(binding = 1) readonly buffer P { uint p[]; };
+layout(binding = 2) readonly buffer A { T a[]; };
+layout(binding = 3) readonly buffer B { T b[]; };
+
+#define ACC coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>
+#define FREE gl_CooperativeMatrixClampModeUndefinedNV
+#define CLAMP gl_CooperativeMatrixClampModeConstantNV
+
+#define ALL(MODE) { \
+    tensorLayoutNV<2, MODE> la = createTensorLayoutNV(2, MODE); \
+    la = setTensorLayoutStrideNV(setTensorLayoutDimensionNV(la, p[0], deep), deep, 1); \
+    tensorLayoutNV<2, MODE> lb = createTensorLayoutNV(2, MODE); \
+    lb = setTensorLayoutStrideNV(setTensorLayoutDimensionNV(lb, p[2], CHANNELS), window_step, 1); \
+    for (uint tap = 0; tap < taps; tap++) { \
+        uint at = b0 + tap / (p[6] * p[7]) * p[12] + tap / p[7] % p[6] * p[13] + tap % p[7] * p[14]; \
+        if (ALIGNED) at &= ~7u; \
+        [[unroll]] for (uint c = 0; c < CHANNELS; c += BK) { \
+            coopmat<T, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> x; \
+            coopmat<T, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> y; \
+            coopMatLoadTensorNV(x, a, 0, sliceTensorLayoutNV(la, i, BM, tap * CHANNELS + c, BK)); \
+            coopMatLoadTensorNV(y, b, at, sliceTensorLayoutNV(lb, window, BN, c, BK), turned); \
+            s = coopMatMulAdd(x, y, s); \
+        } \
+    } \
+    tensorLayoutNV<2, MODE> lo = createTensorLayoutNV(2, MODE); \
+    lo = setTensorLayoutStrideNV(setTensorLayoutDimensionNV(lo, p[0], p[2]), ALIGNED ? places & ~7u : places, 1); \
+    if (WIDE) coopMatStoreTensorNV(s, w, to, sliceTensorLayoutNV(lo, i, BM, window, BN)); \
+    else coopMatStoreTensorNV(coopmat<T, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(s), o, to, sliceTensorLayoutNV(lo, i, BM, window, BN)); \
+}
+
+void main() {
+    uint taps = p[5] * p[6] * p[7], window_step = p[11];
+    uint i = gl_WorkGroupID.y * BM, window = gl_WorkGroupID.x % p[15] * BN, line = gl_WorkGroupID.x / p[15];
+    uint image = gl_WorkGroupID.z / p[4], plane = gl_WorkGroupID.z % p[4];
+    uint b0 = image * p[8] + plane * p[9] + line * p[10];
+    uint to = ((image * p[0] * p[4] + plane) * p[1] + line) * p[2];
+    // Results of a filter for an image.
+    uint places = p[4] * p[1] * p[2];
+    if (ALIGNED) { window_step &= ~7u; to &= ~7u; }
+    uint deep = taps * CHANNELS;
+    tensorViewNV<2, false, 1, 0> turned = createTensorViewNV(2, false, 1, 0);
+    ACC s = ACC(0.0);
+    bool whole = i + BM <= p[0] && window + BN <= p[2] && CHANNELS % BK == 0;
+    if (whole) ALL(FREE) else ALL(CLAMP)
+}

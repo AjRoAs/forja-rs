@@ -784,8 +784,19 @@ Tiempo del kernel principal solo, sin copias ni envío, contra la operación ent
 | 7x7 `f16` | Vulkan 880M | 1,66 | 2,72 | 1,84 | 1,02 de copiar la imagen por líneas |
 | matmul `bf16` 1024 / 2048 | Vulkan 880M | 0,325 / 2,37 | 0,591 / 3,15 | 0,406 / 2,14 | escalas y copias / también el kernel |
 
-- **`bf16` en Vulkan pasa por `f16` con escalas,** y no se puede evitar desde wgpu 31: ni naga ni wgpu-hal conocen `VK_KHR_shader_bfloat16`. Entre los controladores de esta máquina solo lo ofrece el de NVIDIA (595.112.07); el de la Radeon (Mesa), no.
+- **`bf16` en Vulkan es nativo en la RTX desde el 27-12-2026** (ver [abajo](#matrices-de-un-grupo-entero-en-vulkan)). En la Radeon pasa por `f16` con escalas: Mesa 25.2 no ofrece `VK_KHR_shader_bfloat16`.
 - **No son límites del hardware** las filas en las que falta el kernel en OpenCL y en Vulkan sobre la RTX: cuBLAS y cuDNN van más rápido en la misma tarjeta. Lo probado hasta ahora: de 1 a 8 subgrupos por grupo, leer las matrices en su sitio, 17 formas de bloque, cargar por adelantado y franjas.
+
+### Matrices de un grupo entero en Vulkan
+
+`f16` y `bf16` en tarjetas de NVIDIA con `VK_NV_cooperative_matrix2` (`src/backend/gpu/flexible.rs`). La matriz cooperativa abarca todo el grupo de 256 hilos, y el controlador lee los operandos en su sitio y los reparte. Antes se copiaban a teselas de 16x16.
+
+- **wgpu 31 no conoce esa extensión ni `VK_KHR_shader_bfloat16`.** El dispositivo se abre con ellas a través de `wgpu-hal` (`open_with_callback`), y los shaders son SPIR-V ya compilado, en `assets/vulkan`. Si el controlador no las tiene, todo sigue por las unidades de 16x16.
+- **Tras editar `flexible.comp` o `flexible_conv.comp`:** `FORJA_GLSLANG=/ruta/glslang cargo test build_flexible_spirv -- --ignored`, con glslang 16 o posterior. El test `embedded_flexible_spirv_is_current` avisa si falta.
+- **Convoluciones:** la imagen y los filtros se copian con los canales de cada posición juntos. Las de 1x1 son un producto de matrices, sin copias. El número de canales es una constante del shader, porque leído de los parámetros el kernel tarda cuatro veces más. Por eso cada número de canales compila un kernel: unos 0,25 s la primera vez, y luego sale de la caché.
+- **Redondeo:** cada resultado se redondea una vez, al par más cercano, también si acaba en infinito o en un número subnormal (`products_round_once`).
+
+**Los buffers de Vulkan empiezan ahora en múltiplos de 64 bytes en NVIDIA.** wgpu los coloca a múltiplos de 16, y un buffer de 48 bytes sacaba de las líneas de la caché a todos los siguientes: los productos tardaban entre un 3 y un 15 % más, según el orden de las reservas. `Gpu::storage` declara también el uso `UNIFORM`, con el que el controlador exige 64, y todos los tamaños son múltiplos de 256.
 
 ### Convoluciones en `f16` en HIP
 

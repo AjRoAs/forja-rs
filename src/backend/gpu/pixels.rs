@@ -146,6 +146,29 @@ impl Form {
 }
 
 impl Gpu {
+    /// The copy of [`by_pixels`], of `room` values, with its parameters and its groups.
+    pub(super) fn pixels(
+        &self,
+        x: &Buf,
+        ty: DType,
+        params: [usize; 12],
+        room: usize,
+        groups: [usize; 3],
+    ) -> Buf {
+        self.run(
+            if ty == DType::BF16 {
+                "units_pixels_BF16"
+            } else {
+                "units_pixels"
+            },
+            || by_pixels(ty),
+            &[raw(x)],
+            params.map(|v| v as u32).to_vec(),
+            room.div_ceil(2),
+            groups.map(|v| v as u32),
+        )
+    }
+
     /// Groups across a strip, whose windows take `bytes` of the image each. An RTX 5060 Ti is as fast without strips.
     fn strip(&self, bytes: usize, groups: usize) -> usize {
         if self.integrated {
@@ -398,14 +421,7 @@ impl Gpu {
             x_axis,
             stored / 4,
         ];
-        let image = self.run(
-            "units_pixels",
-            by_pixels,
-            &[raw(x)],
-            params.map(|v| v as u32).to_vec(),
-            laid.room(c.n, c.windows()?).div_ceil(2),
-            copied.map(|v| v as u32),
-        );
+        let image = self.pixels(x, DType::F16, params, laid.room(c.n, c.windows()?), copied);
         self.laid_conv(&units, &a, &image, to, c, &laid)
     }
 }
@@ -442,9 +458,18 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
 
 /// Parameters: pixels of a padded image, quarters of its channels, its size, what comes before the image on each
 /// axis, the size of the image, and quarters of the channels from a pixel to the next.
-fn by_pixels() -> String {
+fn by_pixels(ty: DType) -> String {
+    // The bits of `BF16` as they are, two values in a word.
+    let (out, stored, read, value) = if ty == DType::BF16 {
+        let read = "fn value(q: u32) -> u32 { return a[q / 2u] >> (16u * (q % 2u)) & 0xffffu; }";
+        let two = "vec2<u32>(value(q) | value(q + all) << 16u, value(q + 2u * all) | value(q + 3u * all) << 16u)";
+        ("vec2<u32>", "u32", read, two)
+    } else {
+        let four = "vec4<f16>(a[q], a[q + all], a[q + 2u * all], a[q + 3u * all])";
+        ("vec4<f16>", "f16", "", four)
+    };
     format!(
-        "enable f16;\n{}
+        "enable f16;\n{}{read}
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
     // 16 pixels of a line of the source, 16 channels of each.
@@ -454,15 +479,15 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     // Before the image these wrap around, to numbers past its end.
     let line = at / p[4];
     let z = line / p[3] - p[5]; let y = line % p[3] - p[6]; let x = at % p[4] - p[7];
-    var v = vec4<f16>();
+    var v = {out}();
     if (z < p[8] && y < p[9] && x < p[10]) {{
         let all = p[8] * p[9] * p[10];
         let q = (id.z * p[1] + quad) * 4u * all + (z * p[9] + y) * p[10] + x;
-        v = vec4<f16>(a[q], a[q + all], a[q + 2u * all], a[q + 3u * all]);
+        v = {value};
     }}
     o[(id.z * p[0] + at) * p[11] + quad] = v;
 }}",
-        header("vec4<f16>", &[("a", "f16")])
+        header(out, &[("a", stored)])
     )
 }
 

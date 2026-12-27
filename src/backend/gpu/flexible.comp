@@ -1,0 +1,88 @@
+#version 460
+// C = A B of matrices in F16 or BF16 (with BRAIN) with VK_NV_cooperative_matrix2: a group makes a tile of BM x BN results,
+// and the driver reads the operands where they are, with zeros past their ends, and shares them among its items.
+// `assets/vulkan` has this compiled, and `flexible.rs` launches it.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef BRAIN
+#extension GL_EXT_bfloat16 : require
+#define T bfloat16_t
+#else
+#define T float16_t
+#endif
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BM = 64;
+layout(constant_id = 1) const uint BN = 64;
+// Whether an operand is stored transposed, and whether the result is F32.
+layout(constant_id = 2) const bool TA = false;
+layout(constant_id = 3) const bool TB = false;
+layout(constant_id = 4) const bool WIDE = false;
+// Whether every line and every matrix starts at a multiple of 16 bytes.
+layout(constant_id = 5) const bool ALIGNED = false;
+// Values of the inner axis at a time, and how many times without a jump. From a sweep on an RTX 5060 Ti.
+const uint BK = 32;
+const uint TIMES = 4;
+
+layout(binding = 0) writeonly buffer O { T o[]; };
+layout(binding = 0) writeonly buffer W { float w[]; };
+// 0 m, 1 n, 2 k, 3 values of the inner axis of a part, 4 parts, 5 whether there is an A for each matrix, 6 groups of a
+// line, 7 groups down.
+layout(binding = 1) readonly buffer P { uint p[]; };
+layout(binding = 2) readonly buffer A { T a[]; };
+layout(binding = 3) readonly buffer B { T b[]; };
+
+#define ACC coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>
+#define CLAMP gl_CooperativeMatrixClampModeConstantNV
+#define LAYOUT(MODE, rows, cols, stride) \
+    setTensorLayoutStrideNV(setTensorLayoutDimensionNV(createTensorLayoutNV(2, MODE), rows, cols), stride, 1)
+
+// Adds the product over [BK] values from k on.
+#define STEP(k) { \
+    coopmat<T, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> x; \
+    coopmat<T, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> y; \
+    if (TA) coopMatLoadTensorNV(x, a, a0, sliceTensorLayoutNV(la, k, BK, i, BM), turned); \
+    else coopMatLoadTensorNV(x, a, a0, sliceTensorLayoutNV(la, i, BM, k, BK)); \
+    if (TB) coopMatLoadTensorNV(y, b, b0, sliceTensorLayoutNV(lb, j, BN, k, BK), turned); \
+    else coopMatLoadTensorNV(y, b, b0, sliceTensorLayoutNV(lb, k, BK, j, BN)); \
+    s = coopMatMulAdd(x, y, s); \
+}
+
+// A store that is not clamped saves a twentieth of a product of 2048 on an RTX 5060 Ti.
+#define STORE(MODE) { \
+    tensorLayoutNV<2, MODE> lo = LAYOUT(MODE, m, n, ALIGNED ? n & ~7u : n); \
+    if (WIDE) coopMatStoreTensorNV(s, w, to, sliceTensorLayoutNV(lo, i, BM, j, BN)); \
+    else coopMatStoreTensorNV(coopmat<T, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(s), o, to, sliceTensorLayoutNV(lo, i, BM, j, BN)); \
+}
+
+void main() {
+    uint m = p[0], n = p[1], inner = p[2];
+    uint i = gl_WorkGroupID.y * BM, j = gl_WorkGroupID.x * BN;
+    uint z = gl_WorkGroupID.z / p[4];
+    uint start = gl_WorkGroupID.z % p[4] * p[3], end = min(inner, start + p[3]);
+    uint a0 = z * p[5] * m * inner, b0 = z * inner * n, to = gl_WorkGroupID.z * m * n;
+    uint sa = TA ? m : inner, sb = TB ? inner : n;
+    tensorViewNV<2, false, 1, 0> turned = createTensorViewNV(2, false, 1, 0);
+    if (ALIGNED) { sa &= ~7u; sb &= ~7u; a0 &= ~7u; b0 &= ~7u; start &= ~31u; to &= ~7u; }
+    ACC s = ACC(0.0);
+    uint k = start;
+    bool whole = i + BM <= m && j + BN <= n;
+    if (whole) {
+        tensorLayoutNV<2> la = LAYOUT(gl_CooperativeMatrixClampModeUndefinedNV, TA ? inner : m, TA ? m : inner, sa);
+        tensorLayoutNV<2> lb = LAYOUT(gl_CooperativeMatrixClampModeUndefinedNV, TB ? n : inner, TB ? inner : n, sb);
+        for (; k + TIMES * BK <= end; k += TIMES * BK) {
+            [[unroll]] for (uint t = 0; t < TIMES; t++) STEP(k + t * BK)
+        }
+        for (; k + BK <= end; k += BK) STEP(k)
+    }
+    if (k < end) {
+        // What is past `end` belongs to the next part, or does not exist.
+        tensorLayoutNV<2, CLAMP> la = LAYOUT(CLAMP, TA ? end : m, TA ? m : end, sa);
+        tensorLayoutNV<2, CLAMP> lb = LAYOUT(CLAMP, TB ? n : end, TB ? end : n, sb);
+        [[dont_unroll]] for (; k < end; k += BK) STEP(k)
+    }
+    if (whole) STORE(gl_CooperativeMatrixClampModeUndefinedNV) else STORE(CLAMP)
+}
