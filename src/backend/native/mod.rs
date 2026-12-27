@@ -1238,7 +1238,7 @@ impl Backend for Native {
     }
     fn compile(&self, key: &str, program: &fusion::Program) -> Result<bool> {
         let name = format!("chain_{:016x}", hash(key));
-        let c = fused::source(program, &name);
+        let c = fused::source(program, &name, self.each(program));
         let index = self.0.driver.load(&Kernel { name, c: Some(c), ..Kernel::default() })?;
         lock(&self.0.custom).insert(key.to_string(), index);
         Ok(index.is_some())
@@ -1254,7 +1254,7 @@ impl Backend for Native {
         p[1..=values.len()].copy_from_slice(&values);
         let outputs: Vec<NativeBuf> = program.outputs.iter().map(|_| self.alloc(program.len)).collect();
         let mems: Vec<u64> = outputs.iter().map(|o| o.mem).chain(inputs.iter().map(|b| raw(b))).collect();
-        self.launch(index, &mems, p, program.len.div_ceil(self.0.driver.group()));
+        self.launch(index, &mems, p, program.len.div_ceil(self.each(program) * self.0.driver.group()));
         Some(outputs.into_iter().map(|o| Arc::new(o) as Buf).collect())
     }
 

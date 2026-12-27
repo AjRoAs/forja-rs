@@ -136,7 +136,14 @@ fn pow_int() -> &'static str {
     &source[start..start + len]
 }
 
-/// The kernel `name` for `p`, whose buffers are the outputs and then the inputs.
+impl Native {
+    /// Elements per item of the kernel for `p`. Those with an operand that repeats, as the mean of each channel, take a
+    /// tenth less of a Radeon 880M with four. The others take the same, and small tensors longer.
+    pub(super) fn each(&self, p: &Program) -> usize {
+        if self.0.driver.slow_memory() && !p.grids.is_empty() { 4 } else { 1 }
+    }
+}
+
 /// The functions that the statements of a program call.
 fn helpers(p: &Program, body: &str) -> String {
     let mut helpers = if body.contains("pow_int") { pow_int().to_string() } else { String::new() };
@@ -157,7 +164,9 @@ fn helpers(p: &Program, body: &str) -> String {
     helpers
 }
 
-pub(super) fn source(p: &Program, name: &str) -> String {
+/// The kernel `name` for `p`, whose buffers are the outputs and then the inputs.
+/// An item does `each` elements.
+pub(super) fn source(p: &Program, name: &str, each: usize) -> String {
     if let Some(f) = &p.fold {
         // `aggregate.c` with a function for its elements.
         let names: Vec<String> = (0..p.inputs()).map(|a| format!("a{a}")).collect();
@@ -173,5 +182,16 @@ pub(super) fn source(p: &Program, name: &str) -> String {
     let buffers: String = outputs.chain(reads).collect();
     let body = p.body(&C(1));
     let helpers = helpers(p, &body);
-    format!("{helpers}KERNEL {name}({buffers}Params p) {{\nITEM;\n{body}}}\n")
+    if each == 1 {
+        return format!("{helpers}KERNEL {name}({buffers}Params p) {{\nITEM;\n{body}}}\n");
+    }
+    format!(
+        "{helpers}KERNEL {name}({buffers}Params p) {{
+    _Pragma(\"unroll\") for (idx turn = 0; turn < {each}; turn++) {{
+        idx i = (GROUP_ID * GROUP + LOCAL_ID) * {each} + turn;
+        if (i >= p.v[0]) return;
+{body}}}
+}}
+"
+    )
 }

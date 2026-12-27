@@ -418,7 +418,7 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 |---|---|---|---|---|
 | `matmul_packed` | desempaquetar los pesos y multiplicar | ✅ | ✅ | ✅ |
 | `aggregate` | cualquier número por línea: sumas, extremos, producto, normas, varianza, `logsumexp`, posiciones, `any` y `all`, en el tipo guardado | ✅ | ✅ | ✅ |
-| `norm_rows` | `layer_norm`, `rms_norm`, `softmax` y su logaritmo en `f16` y `bf16`, sin pasar por `f32` | ✅ | ✅ | ✅ |
+| `norm_rows` | `layer_norm`, `rms_norm`, `softmax` y su logaritmo en `f16` y `bf16`, sin pasar por `f32`; `vector_normalize` (L2, último eje), también en `f32` | ✅ salvo `vector_normalize` | ✅ | ✅ |
 | `softmax` | máximo, exponencial, suma y división | ✅ | ✅ | ✅ último eje |
 | `concat` | dos rellenos y una suma | ✅ | | ✅ |
 | `conv2d` | ventanas y producto | ✅ | ✅ | ✅ |
@@ -477,6 +477,10 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Un kernel por estadística, tipo y sentido**, para no decidir nada dentro del bucle. El precio es compilar más: la primera reducción de cada clase cuesta más que antes, sobre todo en HIP. Después salen de la [caché de disco](#kernels-compilados-en-disco).
   - **Con fusión, los mismos bits:** la cadena que acaba en una reducción usa ese mismo kernel, que calcula los elementos en vez de leerlos.
   - **Una estadística nueva** es una variante de `Statistic`, al final, y su `add`, `join` y `finish` en C, WGSL y Rust. Los kernels la conocen por su posición.
+  - **Columnas (un eje que no es el último):** cada hilo recorre un trozo de 256, 128 o 64 elementos, el mayor que deje 65536 hilos (`COLUMN`, `ITEMS`), y pide ocho valores antes de usar el primero.
+  - **En la CPU, un hilo por núcleo** si lo que se lee no cabe en las cachés (`read_chunks`, desde 8 M de palabras): ahí solo cuenta la memoria. `logsumexp` y las normas de potencia siguen con dos. Todas las líneas largas van en un solo bucle, y las sumas de `f16` y `bf16`, en registros AVX-512 sin abrirlas antes en memoria.
+- **Normas por filas en GPU: cada fila se lee una vez.** Los hilos de un equipo guardan su parte en registros para las dos o tres pasadas que necesita la cuenta. Leerla de nuevo costaba entre un 6 y un 49 % en la Radeon 880M. En WGSL lo hace `gpu/norms.rs`, también en `f32`; en CUDA, HIP y OpenCL, `norm_apply`, `rms_norm` y `softmax_rows` para `f32` y `norms.c` para los demás tipos.
+  - **Grupos largos** (`group_norm`, `instance_norm`): la media y la varianza salen de una sola lectura con `aggregate`, y otra pasada normaliza. Son dos lecturas y una escritura; antes, tres lecturas.
 - **`BatchNorm` entrenando** lee los datos una vez para la media y la varianza, y junta después las de cada imagen. Con menos de 16 posiciones por canal usa la composición.
 - **Lógica de `Bool`** (`src/backend/flags.rs`): `&`, `|`, `^` y `!` van por palabras de cuatro elementos; `is_nan`, `is_inf`, `is_finite` e `is_close` miran los bits en una pasada.
 - **`curve` y `pair`:** las fórmulas están una sola vez, en `src/backend/curve.rs`, para CUDA, HIP, OpenCL, WGSL y los kernels fusionados. La CPU tiene las suyas en `cpu_curve.rs`, sin saltos, para que se calculen 16 números a la vez. Una función nueva es una línea en la tabla, una rama en la CPU y un caso en `tests/curves.rs`. Hay que regenerar `curves.ptx`.
