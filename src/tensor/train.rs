@@ -63,6 +63,38 @@ impl Grads {
     }
 }
 
+/// The nodes of a graph between its outputs and the tensors whose gradients are wanted.
+pub(super) struct Needed {
+    targets: HashSet<u64>,
+    passes: HashSet<u64>,
+}
+
+impl Needed {
+    fn new(output: &Tensor, targets: &[&Tensor]) -> Needed {
+        let targets: HashSet<u64> = targets.iter().map(|t| t.0.id).collect();
+        // Parents have smaller ids, so in this order they come before their children.
+        let (mut nodes, mut stack) = (BTreeMap::new(), vec![output]);
+        while let Some(t) = stack.pop() {
+            if t.0.requires_grad && nodes.insert(t.0.id, t).is_none() {
+                stack.extend(&t.0.parents);
+            }
+        }
+        let mut passes = HashSet::new();
+        for (id, t) in nodes {
+            if targets.contains(&id) || t.0.parents.iter().any(|p| passes.contains(&p.0.id)) {
+                passes.insert(id);
+            }
+        }
+        Needed { targets, passes }
+    }
+    pub(super) fn passes(&self, t: &Tensor) -> bool {
+        self.passes.contains(&t.0.id)
+    }
+    pub(super) fn is_target(&self, t: &Tensor) -> bool {
+        self.targets.contains(&t.0.id)
+    }
+}
+
 /// Runs `f` recording a graph, even inside [`no_grad`].
 fn with_grad<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
@@ -85,6 +117,16 @@ fn fresh(x: &Tensor) -> Tensor {
 }
 
 impl Tensor {
+    /// Gradients of this scalar with respect to `targets` alone, as `torch.autograd.grad`. What
+    /// only other leaves need is not computed: the gradient of an image next to that of the kernel,
+    /// or the layers before the first target. Targets may also be results inside of the graph. One
+    /// that this tensor does not depend on has no gradient.
+    pub fn backward_to(&self, targets: &[&Tensor]) -> Grads {
+        assert_eq!(self.len(), 1, "backward_to() needs a scalar, got shape {:?}", self.shape());
+        let needed = Needed::new(self, targets);
+        Tensor::walk_back(&[(self, &Tensor::ones(self.shape(), self.device()))], Some(&needed))
+    }
+
     /// `f(inputs)` without keeping its intermediate results: the backward pass runs `f` again to
     /// get them (gradient checkpointing). Memory drops from all the activations inside `f` to its
     /// output, for one more forward pass of `f`.

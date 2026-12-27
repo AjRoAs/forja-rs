@@ -31,6 +31,13 @@ const GROUPED_IMAGE: usize = 6144;
 const GROUPED_TAPS: usize = 1024;
 /// Times that all the windows may be larger than the image for `folded_pass`.
 const FOLDED: usize = 16;
+/// Items that share a window of an average, where there are few windows of many values: 0.55 ms
+/// instead of 0.59 for 50 thousand of 32x32 on an RTX 5060 Ti. More items gain nothing.
+const TEAM: usize = 2;
+/// Values of a window from which they do.
+const TEAM_WINDOW: usize = 256;
+/// Most windows: with an item for each one, more already fill the GPU.
+const TEAM_WINDOWS: usize = 1 << 16;
 /// Groups that a convolution should have on a discrete GPU: about three for each place there is.
 const BUSY_GROUPS: usize = 192;
 
@@ -601,6 +608,14 @@ impl Native {
         p[9] = flat as u32;
         let (first, weights) = (self.host(&first), self.host(&weights));
         let out = self.alloc(planes * oh * ow);
+        if flat && down * across >= TEAM_WINDOW && planes * oh * ow <= TEAM_WINDOWS {
+            let windows = self.0.driver.group() / TEAM;
+            p[10] = windows as u32;
+            p[11] = TEAM as u32;
+            let mems = [out.mem, raw(a), first.mem, weights.mem];
+            self.launch(self.conv_kernel("resample_team"), &mems, p, (planes * oh * ow).div_ceil(windows));
+            return Arc::new(out);
+        }
         let kernel = if short { "resample_short" } else { "resample" };
         self.conv_launch(kernel, &out, &[raw(a), first.mem, weights.mem], p);
         Arc::new(out)

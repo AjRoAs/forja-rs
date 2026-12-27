@@ -6,7 +6,7 @@ use forja::nn::{Linear, Module, Param, TransformerBlock, dropout, lora_params, s
 use forja::optim::{AdamW, Optimizer, Schedule, Sgd, clip_grad_norm, clip_grad_value};
 #[cfg(feature = "std")]
 use forja::parallel::DataParallel;
-use forja::{DType, Device, Rng, Status, Tensor, io};
+use forja::{ConvOptions, DType, Device, Rng, Status, Tensor, io};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -425,6 +425,64 @@ fn checkpointed_blocks_give_the_same_gradients() {
             close(&format!("checkpointed gradient {n}"), got, want, 1e-6);
         }
     }
+}
+
+/// The same bits as a whole pass, for each choice of targets, and nothing else computed.
+#[test]
+fn gradients_of_some_tensors_match_the_whole_pass() {
+    for d in devices() {
+        let mut rng = Rng::new(5);
+        let x = Tensor::randn(&[2, 4, 9, 7], &mut rng, &d).requires_grad();
+        let w = Tensor::randn(&[6, 4, 3, 3], &mut rng, &d).requires_grad();
+        let v = Tensor::randn(&[6, 5, 4, 4], &mut rng, &d).requires_grad();
+        let apart = Tensor::randn(&[3], &mut rng, &d).requires_grad();
+        let o = ConvOptions::default().padding(&[1, 1]);
+        let twice = ConvOptions::default().padding(&[1, 1]).stride(&[2, 2]);
+        // `x` reaches the result by two ways, one of them without `w`.
+        let middle = x.conv(&w, &o);
+        let y = (&middle.conv_transpose(&v, &twice).square().sum() + &x.square().sum()).sum();
+        let whole = y.backward();
+        let leaves = [&x, &w, &v];
+        for choice in 0..8 {
+            let wanted: Vec<&Tensor> = (0..3).filter(|i| choice >> i & 1 == 1).map(|i| leaves[i]).collect();
+            let some = y.backward_to(&wanted);
+            assert_eq!(some.len(), wanted.len(), "{choice} on {}", d.name());
+            for t in wanted {
+                assert_eq!(some.get(t).unwrap().to_vec(), whole.get(t).unwrap().to_vec(), "{choice} on {}", d.name());
+            }
+        }
+        assert!(y.backward_to(&[&apart]).is_empty());
+        assert_eq!(y.backward_to(&[&y]).get(&y).unwrap().item(), 1.0);
+        // A result inside of the graph together with a leaf before it.
+        let both = y.backward_to(&[&middle, &w]);
+        assert_eq!(both.get(&w).unwrap().to_vec(), whole.get(&w).unwrap().to_vec());
+        let alone = middle.detach().requires_grad();
+        let want = alone.conv_transpose(&v, &twice).square().sum().backward();
+        assert_eq!(both.get(&middle).unwrap().to_vec(), want.get(&alone).unwrap().to_vec());
+    }
+}
+
+/// What nobody asked for is not computed: its gradient would panic.
+#[test]
+fn gradients_that_nobody_wants_are_not_computed() {
+    let d = Device::cpu();
+    let mut rng = Rng::new(6);
+    let x = Tensor::randn(&[4, 4], &mut rng, &d).requires_grad();
+    let w = Tensor::randn(&[4, 4], &mut rng, &d).requires_grad();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    // The backward pass of a checkpoint runs its function again.
+    let before = Tensor::checkpoint(&[&x], move |x| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        x[0].square()
+    });
+    let y = before.matmul(&w).sum();
+    let runs = || calls.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(runs(), 1);
+    y.backward_to(&[&w]);
+    assert_eq!(runs(), 1);
+    y.backward_to(&[&x]);
+    assert_eq!(runs(), 2);
 }
 
 /// Several devices: the gradients of a split batch are those of the whole batch on one device.

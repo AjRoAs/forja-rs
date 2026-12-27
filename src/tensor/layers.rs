@@ -26,8 +26,14 @@ impl Tensor {
                 // The last axis at the end, on what little is left: a work item for each of its lines
                 // would read far from the others, which integrated GPUs pay with several times the time.
                 let last = x.shape()[x.rank() - 1];
-                let line = x.reshape(&[n, c, numel(&x.shape()[2..x.rank() - 1]), last]).mean_axis(2);
-                let whole = line.mean_axis(-1);
+                let whole = if x.device().id().starts_with("hip") {
+                    // Its sums of long lines share each one among several items: a tenth less time than
+                    // the two passes. An RTX gains nothing.
+                    x.reshape(&[n, c, numel(&x.shape()[2..])]).mean_axis(-1)
+                } else {
+                    let line = x.reshape(&[n, c, numel(&x.shape()[2..x.rank() - 1]), last]).mean_axis(2);
+                    line.mean_axis(-1)
+                };
                 return whole.reshape(&[&[n, c][..], output].concat());
             }
             if let Some(y) = x.averaged(output) {

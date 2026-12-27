@@ -294,6 +294,29 @@ KERNEL resample(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* at, GL
     o[i] = acc * AS_FLOAT(p.v[8]);
 }
 
+// ==== resample_team
+// `resample` when every weight is 1 and there are few large windows: with an item for each one a
+// discrete GPU has room for more, and they wait for memory. A team of items shares the rows of one.
+// v as resample, and 10 windows of a group, 11 items of a team.
+KERNEL resample_team(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* at, GLOBAL const float* w, Params p) {
+    SHARED float sums[GROUP];
+    idx t = LOCAL_ID, z = GROUP_ID, oh = p.v[1], ow = p.v[2], ky = p.v[5], kx = p.v[6], team = p.v[11];
+    idx to = z * p.v[10] + t / team, x = to % ow, y = to / ow % oh, plane = to / ow / oh, own = t % team;
+    bool real = t / team < p.v[10] && to < p.v[0];
+    float s = 0.0f;
+    if (real) {
+        a += (plane * p.v[3] + at[y]) * p.v[4] + at[oh + x];
+        for (idx u = own; u < ky; u += team)
+            for (idx v = 0; v < kx; v++) s += a[u * p.v[4] + v];
+    }
+    sums[t] = s;
+    SYNC;
+    if (real && own == 0) {
+        for (idx e = 1; e < team; e++) s += sums[t + e];
+        o[to] = s * AS_FLOAT(p.v[8]);
+    }
+}
+
 // ==== resample_short
 // The same with 1, 2 or 4 taps on both axes, and 4 weights for each position. An item gives LINES
 // outputs, one above the other, and keeps the lines that the next one also reads.

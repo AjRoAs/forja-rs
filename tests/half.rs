@@ -537,6 +537,41 @@ fn products_of_whole_numbers_are_exact() {
     }
 }
 
+/// Transposed convolutions and their gradients, exact and in TF32, which a library may take over. With
+/// whole numbers a value from a wrong place is off by one or more.
+#[test]
+fn transposed_convolutions_of_whole_numbers() {
+    let _alone = alone();
+    let mut rng = Rng::new(78);
+    let cpu = Device::cpu();
+    let mut whole = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu).round().clamp(-1.0, 1.0);
+    let cases: [(&[usize], &[usize], ConvOptions); 3] = [
+        (&[2, 64, 1501], &[64, 32, 16], ConvOptions::default().stride(&[8]).padding(&[4])),
+        (&[2, 64, 35, 37], &[64, 48, 4, 4], ConvOptions::default().stride(&[2, 2]).padding(&[1, 1])),
+        (&[2, 64, 35, 37], &[64, 24, 5, 7], ConvOptions::default().stride(&[2, 3])),
+    ];
+    for (x, w, o) in cases {
+        let (x, w) = (whole(x), whole(w));
+        let slope = whole(x.conv_transpose(&w, &o).shape());
+        let run = |d: &Device| {
+            let (x, w) = (x.to_device(d).requires_grad(), w.to_device(d).requires_grad());
+            let y = x.conv_transpose(&w, &o);
+            let g = y.backward_with(&slope.to_device(d));
+            [&y, g.get(&x).unwrap(), g.get(&w).unwrap()].map(|t| t.to_vec())
+        };
+        let want = run(&cpu);
+        for d in devices() {
+            for (mode, got) in [("exact", run(&d)), ("TF32", with_tf32(&d, || run(&d)))] {
+                for (what, (got, want)) in ["result", "image", "kernel"].iter().zip(got.iter().zip(&want)) {
+                    let off = got.iter().zip(want).position(|(a, b)| a.is_nan() || (a - b).abs() > 0.05);
+                    let at = off.map(|i| (i, got[i], want[i]));
+                    assert_eq!(at, None, "{what} of {:?} {mode} on {}", w.shape(), d.name());
+                }
+            }
+        }
+    }
+}
+
 /// Weights as they are stored go to the matrix units of Vulkan without a copy of them: any number of
 /// rows, blocks that share scales, and values far from 1 on both sides.
 #[test]

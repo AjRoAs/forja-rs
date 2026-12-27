@@ -799,11 +799,20 @@ impl Tensor {
     /// [`Tensor::backward_with`] from several outputs at once, given with their gradients: for a
     /// part of a network whose results go to another one. Outputs without history add nothing.
     pub fn backward_all(outputs: &[(&Tensor, &Tensor)]) -> Grads {
+        Tensor::walk_back(outputs, None)
+    }
+
+    /// With `needed`, only through those nodes, and keeping the gradients of its targets alone.
+    fn walk_back(outputs: &[(&Tensor, &Tensor)], needed: Option<&train::Needed>) -> Grads {
         let mut leaves = HashMap::new();
         no_grad(|| {
             // Ids grow with creation, so the largest pending id has no unvisited consumers.
             let mut pending: BTreeMap<u64, (Tensor, Tensor)> = BTreeMap::new();
-            for (y, grad) in outputs.iter().filter(|(y, _)| y.0.requires_grad) {
+            let used = |t: &Tensor| t.0.requires_grad && needed.is_none_or(|n| n.passes(t));
+            for (y, grad) in outputs {
+                if !used(y) {
+                    continue;
+                }
                 assert_eq!(grad.shape(), y.shape(), "backward_all: gradient shape");
                 let grad = grad.to_device(y.device()).to_dtype(y.dtype());
                 let sum = match pending.remove(&y.0.id) {
@@ -813,13 +822,25 @@ impl Tensor {
                 pending.insert(y.0.id, (Tensor::clone(y), sum));
             }
             while let Some((id, (t, grad))) = pending.pop_last() {
+                if needed.is_some_and(|n| n.is_target(&t)) {
+                    leaves.insert(id, grad.clone());
+                }
                 let Some(backward) = &t.0.backward else {
-                    leaves.insert(id, grad);
+                    if needed.is_none() {
+                        leaves.insert(id, grad);
+                    }
                     continue;
                 };
+                if !t.0.parents.iter().any(used) {
+                    continue;
+                }
                 let _layer = profile::gradients(t.0.origin);
-                for (parent, g) in t.0.parents.iter().zip(backward(&t.0.parents, &t, &grad)) {
-                    let Some(g) = g.filter(|_| parent.0.requires_grad) else {
+                // Operations leave out the gradients of parents that do not ask for them.
+                let asking: Option<Vec<Tensor>> = (!t.0.parents.iter().all(|p| used(p) || !p.0.requires_grad))
+                    .then(|| t.0.parents.iter().map(|p| if used(p) { p.clone() } else { p.detach() }).collect());
+                let parents = asking.as_deref().unwrap_or(&t.0.parents);
+                for (parent, g) in t.0.parents.iter().zip(backward(parents, &t, &grad)) {
+                    let Some(g) = g.filter(|_| used(parent)) else {
                         continue;
                     };
                     debug_assert_eq!((g.shape(), g.dtype()), (parent.shape(), parent.dtype()));

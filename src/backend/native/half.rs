@@ -82,7 +82,7 @@ fn own_is_faster(c: &Convolution, pass: Pass, ty: DType, tf32: bool) -> bool {
         (DType::F32, false) => !(depthwise && pass == Pass::Forward && c.kernel[1].min(c.kernel[2]) > 1),
         (DType::F32, true) => match pass {
             Pass::Forward => winograd,
-            Pass::InputGrad => winograd || depthwise || c.stride != [1; 3] && c.kernel.iter().any(|&k| k >= 5),
+            Pass::InputGrad => winograd || depthwise || c.stride != [1; 3] && c.kernel[1].min(c.kernel[2]) >= 5,
             Pass::WeightGrad => winograd && c.kernel[0] == 3 || depthwise,
         },
         // The only one that takes longer in half precision, 20 times.

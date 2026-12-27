@@ -18,7 +18,7 @@ fn ids(n: usize, m: usize, shape: &[usize], d: &Device) -> Tensor {
 }
 
 fn slopes(loss: Tensor, x: &Tensor) -> Tensor {
-    loss.sum().backward().get(x).unwrap().clone()
+    loss.sum().backward_to(&[x]).get(x).unwrap().clone()
 }
 
 pub fn run(b: &Bench, d: &Device) {

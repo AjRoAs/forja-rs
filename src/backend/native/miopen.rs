@@ -62,6 +62,8 @@ api!(Functions {
     attribute = "miopenSetConvolutionAttribute": unsafe extern "C" fn(Obj, c_int, c_int) -> c_int,
     forward = "miopenFindConvolutionForwardAlgorithm": Find,
     input = "miopenFindConvolutionBackwardDataAlgorithm": Find,
+    weights = "miopenFindConvolutionBackwardWeightsAlgorithm": Find,
+    run_weights = "miopenConvolutionBackwardWeights": Run,
     run_forward = "miopenConvolutionForward": Run,
     run_input = "miopenConvolutionBackwardData": Run,
 });
@@ -147,10 +149,10 @@ impl Dnn {
                 return None;
             }
         }
-        let (find, run, src, dst) = match pass {
-            Pass::Forward => (f.forward, f.run_forward, x.0, y.0),
-            Pass::InputGrad => (f.input, f.run_input, y.0, x.0),
-            Pass::WeightGrad => return None,
+        let (find, run, [first, second, dst]) = match pass {
+            Pass::Forward => (f.forward, f.run_forward, [x.0, weight.0, y.0]),
+            Pass::InputGrad => (f.input, f.run_input, [y.0, weight.0, x.0]),
+            Pass::WeightGrad => (f.weights, f.run_weights, [y.0, x.0, weight.0]),
         };
         const WINOGRAD: c_int = 3;
         let null = std::ptr::null_mut();
@@ -162,7 +164,7 @@ impl Dnn {
             // SAFETY: live buffers matching the descriptors, one result slot. No workspace.
             let status = unsafe {
                 find(
-                    handle, src, a as Obj, weight.0, b as Obj, conv.0, dst, out as Obj, 1,
+                    handle, first, a as Obj, second, b as Obj, conv.0, dst, out as Obj, 1,
                     &mut count, &mut perf, null, 0, false,
                 )
             };
@@ -174,7 +176,7 @@ impl Dnn {
         // SAFETY: same descriptors and handle as Find, host scalars live through the call.
         let status = unsafe {
             run(
-                handle, &1.0, src, a as Obj, weight.0, b as Obj, conv.0, WINOGRAD, &0.0, dst,
+                handle, &1.0, first, a as Obj, second, b as Obj, conv.0, WINOGRAD, &0.0, dst,
                 out as Obj, null, 0,
             )
         };
@@ -195,7 +197,7 @@ fn accepts(c: &Convolution, pass: Pass) -> bool {
         _ => false,
     };
     shape
-        && pass != Pass::WeightGrad
+        && (pass != Pass::WeightGrad || k == 3)
         && c.groups == 1
         && c.size[0] == 1
         && c.kernel == [1, k, k]
@@ -214,7 +216,12 @@ impl Native {
             return None;
         }
         let dnn = self.0.driver.miopen()?;
-        let out = self.alloc(c.lens()[if pass == Pass::Forward { 2 } else { 0 }]);
+        let [image, kernel, result] = c.lens();
+        let out = self.alloc(match pass {
+            Pass::Forward => result,
+            Pass::InputGrad => image,
+            Pass::WeightGrad => kernel,
+        });
         let launch = || {
             self.0.driver.flush()?;
             Ok(dnn.run(c, pass, [raw(a), raw(b), out.mem]))

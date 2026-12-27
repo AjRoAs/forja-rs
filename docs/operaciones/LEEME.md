@@ -6,6 +6,7 @@ Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_t
 | Fichero | Qué es |
 |---|---|
 | `forja-*` | `examples/ops`, con `FORJA_FUSION=off`; `forja-*-fusion`, con `wait`. Cuenta el más rápido de los dos. Medidos el 25-12-2026 en 6530ca4; las filas `f64` de la CPU son anteriores |
+| `forja-cuda-tf32` | Lo mismo con `--tf32` y cuDNN: solo convoluciones de `f32`. Se compara con PyTorch en TF32, que trae cuDNN incluido |
 | `torch-cuda`, `-tf32`, `-tuned` | PyTorch 2.16.0+cu132 en la RTX 5060 Ti: `f32` de verdad, con TF32, y con TF32 y cuDNN probando algoritmos |
 | `torch-hip-880m`, `-tuned` | PyTorch 2.11.0+rocm7.13.0 en la Radeon 880M; `-tuned` deja que MIOpen busque |
 | `torch-cpu` | PyTorch 2.16.0 en la CPU, 10 hilos |
@@ -23,6 +24,7 @@ Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_t
 unset VK_ICD_FILENAMES
 FORJA_FUSION=off python scripts/bench_quiet.py --final target/release/examples/ops cuda:0 elem act
 python scripts/bench_quiet.py --final python scripts/bench_every_op.py cuda --tf32 matmul
+FORJA_CUDNN_LIB=DIR/libcudnn.so.9 LD_LIBRARY_PATH=DIR FORJA_FUSION=off python scripts/bench_quiet.py --final target/release/examples/ops cuda:0 --tf32 conv
 python scripts/ops_table.py --check CUDA matmul       # lo que va por detrás
 python scripts/ops_regress.py forja-cuda cuda:0 elem   # falla si algo empeora más de un 10 %
 ```

@@ -1202,7 +1202,7 @@ fn unpooling_keeps_the_last_of_repeated_places() {
 #[test]
 fn averages_of_blocks_agree_with_a_loop() {
     let mut rng = Rng::new(43);
-    let cases = [([4, 60, 32, 48], [1, 1]), ([2, 30, 56, 80], [7, 5]), ([2, 30, 56, 82], [7, 1]), ([1, 3, 64, 64], [2, 2]), ([3, 70, 1, 512], [1, 2])];
+    let cases = [([4, 60, 32, 48], [1, 1]), ([2, 30, 56, 80], [7, 5]), ([2, 30, 56, 82], [7, 1]), ([1, 3, 64, 64], [2, 2]), ([3, 70, 1, 512], [1, 2]), ([2, 5, 45, 64], [3, 1])];
     for (shape, [oh, ow]) in cases {
         let v = (&Tensor::randn(&shape, &mut rng, &Device::cpu()) + 0.3).to_vec();
         let [n, c, h, w] = shape;

@@ -539,6 +539,24 @@ impl Tensor {
         Tensor::leaf(self.device(), buf.expect("a backend that convolves has all the passes"), shape.to_vec(), false)
     }
 
+    /// A pass of a convolution in `F32` by [`Backend::conv`]: libraries of the device, and its matrix
+    /// units if TF32 is on.
+    ///
+    /// [`Backend::conv`]: crate::backend::Backend::conv
+    fn library_pass(&self, other: &Tensor, c: &Convolution, pass: Pass) -> Option<Buf> {
+        self.device().0.conv(&self.0.buf, &other.0.buf, [DType::F32; 2], c, pass)
+    }
+
+    /// [`Tensor::convolution_pass`], by a library where that is faster.
+    fn fastest_pass(&self, other: &Tensor, c: &Convolution, pass: Pass, shape: &[usize]) -> Tensor {
+        let Some(buf) = self.library_pass(other, c, pass) else {
+            return self.convolution_pass(other, c, pass, shape);
+        };
+        let work = c.work();
+        crate::profile::work(work[0], work[1]);
+        Tensor::leaf(self.device(), buf, shape.to_vec(), false)
+    }
+
     /// Pass convolution of the padded `[n, c, *size]` by `[c, 1, *kernel]` in one pass of the
     /// backend, with its gradients; `None` if the backend has no such pass.
     fn depthwise(&self, weight: &Tensor, kernel: &[usize], stride: &[usize], dilation: &[usize]) -> Option<Tensor> {
@@ -731,15 +749,16 @@ impl Tensor {
         if !single || autocast::active(self.device()).is_some() || c.windows() != Some(three(&self.shape()[2..], 1)) {
             return None;
         }
-        let buf = self.device().0.convolution(&self.0.buf, &weight.0.buf, &c, Pass::InputGrad)?;
+        let buf = self.library_pass(weight, &c, Pass::InputGrad);
+        let buf = buf.or_else(|| self.device().0.convolution(&self.0.buf, &weight.0.buf, &c, Pass::InputGrad))?;
         let work = c.work();
         crate::profile::work(work[0], work[1]);
         let shape = [&[n, out][..], &size].concat();
         Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
             let g = g.to_dtype(DType::F32);
             vec![
-                x[0].0.requires_grad.then(|| g.convolution_pass(&x[1], &c, Pass::Forward, x[0].shape())),
-                x[1].0.requires_grad.then(|| x[0].detach().convolution_pass(&g, &c, Pass::WeightGrad, x[1].shape())),
+                x[0].0.requires_grad.then(|| g.fastest_pass(&x[1], &c, Pass::Forward, x[0].shape())),
+                x[1].0.requires_grad.then(|| x[0].detach().fastest_pass(&g, &c, Pass::WeightGrad, x[1].shape())),
             ]
         }))
     }

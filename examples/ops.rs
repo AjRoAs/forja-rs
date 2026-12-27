@@ -104,7 +104,7 @@ fn main() -> Result<(), forja::Error> {
     let ids = |n: usize, m: usize, shape: &[usize]| {
         Tensor::from_i32((0..n).map(|i| (i * 7919 % m) as i32).collect(), shape, &d)
     };
-    let gradient = |x: &Tensor, y: Tensor| y.sum().backward().get(x).unwrap().clone();
+    let gradient = |x: &Tensor, y: Tensor| y.sum().backward_to(&[x]).get(x).unwrap().clone();
 
     // A family makes its tensors only when the filter wants one of its rows.
     no_grad(|| {

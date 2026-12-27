@@ -45,6 +45,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Varias GPU | 🟡 por datos, por capas (también en tubería), por tensores y entre procesos, aunque los dispositivos sean de distinto tipo ([cómo](BACKENDS.md#entrenar-en-varios-dispositivos)); sin probar con dos GPU iguales | ✅ | ✅ los tensores repartidos, experimentales |
 | Un modelo entre CPU, GPU y NPU, para inferencia | ✅ por bloques, a mano, según la memoria libre o midiendo; y redes distintas a la vez, cada una en su dispositivo | 🟡 `device_map` de accelerate, por memoria y sin medir | 🟡 a mano, moviendo módulos y tensores |
 | Reanudar un entrenamiento | ✅ modelo, optimizador y generador en un archivo; reanudado da los mismos pesos, bit a bit | ✅ | ✅ |
+| Gradientes de solo algunos tensores | ✅ `Tensor::backward_to`; no calcula los demás | ✅ `torch.autograd.grad` | ❌ `backward` los calcula todos; se evita con `detach` |
 | Recorte de gradientes | ✅ por la norma conjunta, por la de cada parámetro y por valor | ✅ | ✅ |
 | Planificadores de la tasa de aprendizaje | ✅ escalones, exponencial, coseno, lineal, en secuencia, Noam, producto, suma y media, `OneCycleLR` (también el momento) y `ReduceLROnPlateau` (`Plateau`) | ✅ | 🟡 escalones, exponencial, coseno, lineal, en secuencia, Noam y combinados; ❌ `ReduceLROnPlateau`, `OneCycleLR` |
 | Grupos de parámetros | ✅ `Groups` y `ParamGroup`: otro optimizador, tasa o decaimiento por grupo, elegido por nombre, patrón o submódulo | ✅ | ✅ |
