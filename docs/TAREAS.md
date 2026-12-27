@@ -9,7 +9,7 @@ Foto del 27-12-2026, al dejar el tablero kanban. Nada de esto está en marcha. E
 
 | Tipo | Tareas |
 |---|---|
-| [Errores](#1-errores) | 9 |
+| [Errores](#1-errores) | 8 |
 | [Decisiones de Alberto](#2-decisiones-de-alberto) | 3 |
 | [Velocidad de las operaciones](#3-velocidad-de-las-operaciones) | 11 |
 | [Medidas y comprobaciones](#4-medidas-y-comprobaciones) | 3 |
@@ -23,7 +23,6 @@ En el orden recomendado.
 
 | Tarea | Qué pasa | Estado |
 |---|---|---|
-| **Cierre en HIP al arrancar** `t_c427278a` | ROCm añade variables de entorno mientras otro hilo las lee, y el programa termina con SIGSEGV | Causa probada y arreglo escrito en la rama `wt/t_c427278a` (4516948). Falta la suite e integrarlo |
 | **TF32 con cuDNN** `t_baad3fa8` | Una convolución da -8,9984 en vez de -9, y `half::windows_are_found_with_any_geometry` falla en `cuda:0` con cuDNN. Está en GitHub desde b6021ba | A medias. Se sospecha de los motores Winograd de cuDNN. Falta calcular qué error admite TF32 en esa forma. Instrumentos de medida en `backup/t_baad3fa8` |
 | **Enteros grandes** `t_2a9aa866` | Muchas operaciones con enteros calculan en `f32`: por encima de 2^24 el resultado es falso, sin aviso | Sin empezar. Pide decidir el tipo del resultado: [detalle](PARIDAD-PENDIENTE.md) |
 | **Arreglos sin integrar** `t_f54636f8` | Una revisión corrigió varios errores que no llegaron a `main`: guardar pesos de forma atómica, parámetros compartidos contados dos veces, ritmo por grupo, bordes de `dilate`, `pairwise_distance` con p = 0, tres operadores de ONNX | Rama `backup/t_f54636f8-27-12`, sin probar y muy por detrás de `main`: traer cada arreglo a mano, con su test |

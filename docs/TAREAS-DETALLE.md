@@ -9,34 +9,6 @@ notas de trabajo de cada una. Es una copia sin revisar:
 
 ## 1. Errores
 
-### HIP: cierre inesperado (segfault en getenv) al arrancar, visto 2 veces en tests distintos
-
-`t_c427278a`
-
-Visto en la suite de t_24f50ae2 (27-12-2026, 11:17:11) en hip:0, en el hilo del test `small_batches_in_several_groups` (tests/linalg.rs:561). Repetido 60 veces a solas: 60 bien. t_24f50ae2 no tocó ese código.
-
-**Registro del kernel:** `small_batches_i[2098628]: segfault at 7d3f6c0a2 ip 00007d3f71848836 error 4`. Bytes en el fallo: `49 8b 5c 24 08 49 83 c4 08 48 85 db 74 23 <44> 3a 2b 75 ed`.
-
-**Pista, SIN PROBAR:** esos bytes recorren una lista de punteros acabada en nulo y comparan el primer carácter de cada texto. Es la forma de `getenv` en glibc: otro hilo puede estar cambiando el entorno (`setenv`/`putenv`) a la vez. En forja no hay ningún `set_var` en src ni en tests (solo en crates/forja-remote/tests/suite.rs), así que sería una biblioteca cargada: ROCm (hiprtc, comgr, MIOpen), CUDA u otra. Lo primero es confirmar que `ip` cae en `getenv` de la libc de este equipo (desensamblar y comparar bytes).
-
-**Hacer**
-1. Confirmar o descartar la pista: gdb o `ltrace`/interposición con LD_PRELOAD que anote quién llama a `setenv`/`putenv`/`unsetenv` y desde qué hilo, con los tests de linalg en paralelo en hip:0.
-2. Reproducir con el binario entero, no solo con el test: caché de kernels vacía (compilar es donde ROCm lee el entorno), todos los hilos y otra carga a la vez. No se guardó volcado: activar `ulimit -c` en la tanda.
-3. Arreglar en forja si se puede (por ejemplo, poner en serie la carga o la compilación que cambia el entorno con el resto de lecturas), y mirar si pasa igual en CUDA y OpenCL.
-
-**Hecho cuando:** causa probada y 0 fallos en 300 pasadas del binario entero en hip:0 con la receta que lo reproduzca; o, si no se reproduce, queda escrito qué se probó y con cuántas pasadas. No esconderlo con reintentos ni con un solo hilo.
-
-Reglas: todo en forja-rs, worktree propio, integrar en `main` local, sin push. La Radeon está libre hasta las 00:05 del 28-12.
-
-**Nota de trabajo**
-
-PISTA CONFIRMADA EN PARTE (27-12, 14:55), por el coordinador:
-1. **Se ha repetido** en la suite de land.py sobre eda9028: programa `behavior`, hip:0, hilo `queued_work_sur…`, 14:38:09. No es de linalg ni de un test concreto.
-2. **Mismo punto exacto:** ip en libc.so.6+0x48836, que es `getenv` (readelf y bytes comprobados). Los dos fallos tienen los mismos bytes de código, y la dirección leída está truncada (7672fc0a2, 7d3f6c0a2): el puntero de `environ` ya no es válido.
-3. **Quién cambia el entorno:** de las bibliotecas de /opt/rocm/lib miradas (amdhip64, comgr, hiprtc, hsa-runtime64), solo `libhsa-runtime64.so` importa `setenv`. MIOpen no se encontró en esa ruta: sin mirar.
-**Hipótesis fuerte, sin probar:** `hipInit` arranca HSA, que llama a `setenv` mientras otro hilo está en `getenv` (Rust, forja u otra biblioteca). Encaja con que pase al principio y pocas veces. Es distinto del fallo ya documentado de la página liberada dos veces (scripts/hip_init_race.c, docs/BACKENDS.md:368), pero comparte el momento y quizá el arreglo.
-**Probar:** gdb o LD_PRELOAD con punto en `setenv` durante hipInit; un programa mínimo con hilos en getenv a la vez que hipInit. El candado de std::env solo protege a Rust, no a las bibliotecas. Mirar si basta con llamar a hipInit antes de que forja cree hilos, y qué queda expuesto si el programa del usuario ya los tiene.
-
 ### CUDA con cuDNN: half::windows_are_found_with_any_geometry en rojo desde b6021ba (ya subido)
 
 `t_baad3fa8`
