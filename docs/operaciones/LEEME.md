@@ -9,7 +9,7 @@ Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_t
 | `forja-cuda-tf32` | Lo mismo con `--tf32` y cuDNN: solo convoluciones de `f32`. Se compara con PyTorch en TF32, que trae cuDNN incluido. Los productos `f32`, del 27-12-2026 |
 | `forja-vulkan-rtx-tf32`, `forja-opencl-rtx-tf32` | Productos `f32` con `--tf32`, como los de PyTorch en TF32. Sin ellos la tabla comparaba nuestro `f32` exacto con su TF32 |
 | `forja-hip-880m-tf32` | Convoluciones `f16` y `bf16` con `--tf32`, que en HIP no cambia el `f32`: permite el Winograd de MIOpen en `f16`, menos preciso, que es el que usa PyTorch |
-| 3x3 `f16` y `bf16` de `forja-vulkan-rtx-tf32`, y `forja-vulkan-880m-tf32` | Con `--tf32`, por Winograd en `f16` (a5463fb, tres rondas). En la Radeon es tan preciso como el de MIOpen; en la RTX, menos que el cuDNN de PyTorch cuando la magnitud está en pocos canales ([BACKENDS.md](../BACKENDS.md#convoluciones-en-las-unidades-de-matrices-de-vulkan)). Las exactas están en `forja-vulkan-rtx` |
+| 3x3 `f16` y `bf16` de `forja-vulkan-rtx-tf32`, y `forja-vulkan-880m-tf32` | Con `--tf32`, por Winograd en `f16` (a54cee7, tres rondas). En la Radeon es tan preciso como el de MIOpen; en la RTX, menos que el cuDNN de PyTorch cuando la magnitud está en pocos canales ([BACKENDS.md](../BACKENDS.md#convoluciones-en-las-unidades-de-matrices-de-vulkan)). Las exactas están en `forja-vulkan-rtx` |
 | `torch-cuda`, `-tf32`, `-tuned` | PyTorch 2.16.0+cu132 en la RTX 5060 Ti: `f32` de verdad, con TF32, y con TF32 y cuDNN probando algoritmos |
 | `torch-hip-880m`, `-tuned` | PyTorch 2.11.0+rocm7.13.0 en la Radeon 880M; `-tuned` deja que MIOpen busque |
 | `torch-cpu` | PyTorch 2.16.0 en la CPU, 10 hilos |
