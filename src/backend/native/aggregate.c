@@ -429,7 +429,16 @@ KERNEL NAME(GLOBAL idx* o, SOURCES Params p) {
     idx row = i / inner / parts, from = i / inner % parts * p.v[2];
     idx to = from + p.v[2] < n ? from + p.v[2] : n, base = row * n * inner + i % inner;
     State s = none();
-    for (idx j = from; j < to; j++) {
+    idx j = from;
+#if T != STATES && T != INT_STATES
+    // Eight loads under way at a time: one by one the item waits for each. The same elements in the same order.
+    for (; j + 8 <= to; j += 8) {
+        val x[8];
+        UNROLL for (int e = 0; e < 8; e++) x[e] = AT(base + (j + e) * inner);
+        UNROLL for (int e = 0; e < 8; e++) s = add(s, x[e], j + e, OP == VAR ? 1.0f / (s.c + 1.0f) : by);
+    }
+#endif
+    for (; j < to; j++) {
 #if T == STATES || T == INT_STATES
         s = join(s, state_at(a, base + j * inner));
 #else

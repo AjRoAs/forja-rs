@@ -323,6 +323,10 @@ trait Source: Pod + Sync {
     }
     /// The elements in `f32`, in `room` unless they already are.
     fn open<'a>(x: &'a [Self], room: &'a mut [f32]) -> &'a [f32];
+    /// The sum, where there is a faster way than opening them.
+    fn sum(_x: &[Self]) -> Option<f32> {
+        None
+    }
 }
 impl Source for f32 {
     fn room() -> Vec<f32> {
@@ -337,12 +341,61 @@ impl Source for f16 {
         halves::open_f16(x, &mut room[..x.len()]);
         &room[..x.len()]
     }
+    #[cfg(target_arch = "x86_64")]
+    fn sum(x: &[f16]) -> Option<f32> {
+        // SAFETY: the processor has the instructions.
+        is_x86_feature_detected!("avx512f").then(|| unsafe { sum_halves::<false>(bytemuck::cast_slice(x)) })
+    }
 }
 impl Source for bf16 {
     fn open<'a>(x: &'a [bf16], room: &'a mut [f32]) -> &'a [f32] {
         halves::open_bf16(x, &mut room[..x.len()]);
         &room[..x.len()]
     }
+    #[cfg(target_arch = "x86_64")]
+    fn sum(x: &[bf16]) -> Option<f32> {
+        // SAFETY: the processor has the instructions.
+        is_x86_feature_detected!("avx512f").then(|| unsafe { sum_halves::<true>(bytemuck::cast_slice(x)) })
+    }
+}
+
+/// The sum of `F16` or `BF16`, given as bits, without opening them into memory first, which takes as long as reading them.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn sum_halves<const BRAIN: bool>(x: &[u16]) -> f32 {
+    use core::arch::x86_64::*;
+    const TWO: usize = 32;
+    let high = _mm512_set1_epi32(0xffff_0000u32 as i32);
+    let mut all = [_mm512_setzero_ps(); 8];
+    // A loop and not a closure for each register: compiled apart, those were calls, ten times slower.
+    let (blocks, rest) = x.as_chunks::<{ 4 * TWO }>();
+    let mut last;
+    let rest = if rest.is_empty() {
+        None
+    } else {
+        last = [0; 4 * TWO];
+        last[..rest.len()].copy_from_slice(rest);
+        Some(&last)
+    };
+    for x in blocks.iter().chain(rest) {
+        for k in 0..4 {
+            // SAFETY: 32 numbers from each multiple of 32 in the block.
+            let two = unsafe { _mm512_loadu_si512(x.as_ptr().add(TWO * k).cast()) };
+            let (a, b) = if BRAIN {
+                (_mm512_castsi512_ps(_mm512_slli_epi32::<16>(two)), _mm512_castsi512_ps(_mm512_and_si512(two, high)))
+            } else {
+                (_mm512_cvtph_ps(_mm512_castsi512_si256(two)), _mm512_cvtph_ps(_mm512_extracti64x4_epi64::<1>(two)))
+            };
+            all[2 * k] = _mm512_add_ps(all[2 * k], a);
+            all[2 * k + 1] = _mm512_add_ps(all[2 * k + 1], b);
+        }
+    }
+    for width in [4, 2, 1] {
+        for k in 0..width {
+            all[k] = _mm512_add_ps(all[k], all[k + width]);
+        }
+    }
+    _mm512_reduce_add_ps(all[0])
 }
 
 /// The state of a run of a line that starts at its element `at`.
@@ -350,7 +403,10 @@ fn run<T: Source>(s: &Aggregate, x: &[T], at: usize, room: &mut [f32]) -> State 
     let mut all = none(s.op);
     for (i, block) in x.chunks(BLOCK).enumerate() {
         let mut one = all;
-        block_best(s.op, T::open(block, room), s.by, at + i * BLOCK, &mut one);
+        match if s.op == Statistic::Sum { T::sum(block) } else { None } {
+            Some(x) => one = State { x, s: 0.0, c: 0.0, at },
+            None => block_best(s.op, T::open(block, room), s.by, at + i * BLOCK, &mut one),
+        }
         all = if i == 0 { one } else { join(s.op, all, one) };
     }
     all
@@ -395,7 +451,12 @@ fn lines<T: Source, R: Send>(s: &Aggregate, a: &[T], out: &mut [R], done: impl F
             return;
         }
         for (o, x) in c.iter_mut().zip(a.chunks_exact(n)) {
-            *o = done(run(s, x, 0, &mut room));
+            // What `run` does around one block takes a tenth of a line of 1024.
+            let whole = if s.op == Statistic::Sum && n <= BLOCK { T::sum(x) } else { None };
+            *o = done(match whole {
+                Some(x) => State { x, s: 0.0, c: 0.0, at: 0 },
+                None => run(s, x, 0, &mut room),
+            });
         }
     };
     if a.len() < PAR {
