@@ -787,7 +787,8 @@ fn resampling_agrees_with_the_cpu() {
         });
     }
     for mode in [Interpolation::Nearest(Nearest::Floor), Interpolation::Linear, Interpolation::Cubic(-0.75)] {
-        for size in [[74, 58], [51, 90], [11, 13]] {
+        // The last two are whole vectors, with an integer scale and without.
+        for size in [[74, 58], [51, 90], [11, 13], [74, 116], [58, 40]] {
             for antialias in [false, true] {
                 let r = Resize { antialias, ..Resize::new(mode, Coordinates::HalfPixel) };
                 compare(&format!("{mode:?} to {size:?}, antialias {antialias}"), 1e-5, |d| {

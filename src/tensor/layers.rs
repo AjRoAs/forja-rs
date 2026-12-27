@@ -26,9 +26,12 @@ impl Tensor {
                 // The last axis at the end, on what little is left: a work item for each of its lines
                 // would read far from the others, which integrated GPUs pay with several times the time.
                 let last = x.shape()[x.rank() - 1];
-                let whole = if x.device().id().starts_with("hip") {
-                    // Its sums of long lines share each one among several items: a tenth less time than
-                    // the two passes. An RTX gains nothing.
+                // Sums of long lines share each one among several items. That takes a tenth less time than
+                // the two passes on a Radeon 880M, and 3 % less on an RTX 5060 Ti for what is not in its
+                // cache; there it takes up to 1.4 times as long for the rest.
+                let id = x.device().id();
+                let rtx = ["cuda", "opencl"].iter().any(|api| id.starts_with(api));
+                let whole = if id.starts_with("hip") || rtx && x.len() > 1 << 24 && n * c >= 256 {
                     x.reshape(&[n, c, numel(&x.shape()[2..])]).mean_axis(-1)
                 } else {
                     let line = x.reshape(&[n, c, numel(&x.shape()[2..x.rank() - 1]), last]).mean_axis(2);

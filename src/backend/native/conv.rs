@@ -623,6 +623,11 @@ impl Native {
             self.launch(self.conv_kernel("resample_team"), &mems, p, (planes * oh * ow).div_ceil(windows));
             return Arc::new(out);
         }
+        if self.0.driver.slow_memory() && short && taps <= 2 && ow % 4 == 0 && oh % 2 == 0 {
+            p[0] = (planes * oh / 2 * ow / 4) as u32;
+            self.conv_launch("resample_four", &out, &[raw(a), first.mem, weights.mem], p);
+            return Arc::new(out);
+        }
         let kernel = if short { "resample_short" } else { "resample" };
         self.conv_launch(kernel, &out, &[raw(a), first.mem, weights.mem], p);
         Arc::new(out)

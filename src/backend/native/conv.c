@@ -368,6 +368,54 @@ KERNEL resample_short(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* 
     else short_taps(4, o, a, at, w, p, i);
 }
 
+// The same with 1 or 2 taps for results of whole vectors: an item gives two rows of four outputs side by
+// side. Integrated GPUs, where the time goes in writing, take a sixth less.
+#define WEIGH(v, by, add) FLOAT4(FMA(by, v.x, add.x), FMA(by, v.y, add.y), FMA(by, v.z, add.z), FMA(by, v.w, add.w))
+INLINE void short_wide(const int K, GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* at,
+                       GLOBAL const float4* w, Params p, idx i) {
+    idx oh = p.v[1], ow = p.v[2], across = ow / 4, down = oh / 2;
+    idx x = i % across * 4, y = i / across % down * 2, plane = i / across / down;
+    a += plane * p.v[3] * p.v[4];
+    o += (plane * oh + y) * ow + x;
+    float factor = AS_FLOAT(p.v[8]);
+    float4 none = FLOAT4(0.0f, 0.0f, 0.0f, 0.0f), line[2], wx[4];
+    idx first[4];
+    UNROLL for (int e = 0; e < 4; e++) {
+        first[e] = at[oh + x + e];
+        wx[e] = w[oh + x + e];
+    }
+    line[0] = line[1] = none;
+    idx next = at[y];
+    UNROLL for (int q = 0; q < 2; q++) {
+        idx top = at[y + q];
+        if (next < top || next > top + K) next = top;
+        while (next < top + K) {
+            line[0] = line[1];
+            float s[4];
+            UNROLL for (int e = 0; e < 4; e++) {
+                s[e] = 0.0f;
+                if (next < p.v[3]) {
+                    GLOBAL const float* r = a + next * p.v[4] + first[e];
+                    TAKE(wx[e].x, r[0], s[e]);
+                    if (K > 1) TAKE(wx[e].y, r[1], s[e]);
+                }
+            }
+            line[1] = FLOAT4(s[0], s[1], s[2], s[3]);
+            next++;
+        }
+        float4 wy = w[y + q], s = none;
+        if (wy.x != 0.0f) s = WEIGH(line[2 - K], wy.x, s);
+        if (K > 1 && wy.y != 0.0f) s = WEIGH(line[1], wy.y, s);
+        *(GLOBAL float4*)(o + q * ow) = FLOAT4(s.x * factor, s.y * factor, s.z * factor, s.w * factor);
+    }
+}
+KERNEL resample_four(GLOBAL float* o, GLOBAL const float* a, GLOBAL const idx* at, GLOBAL const float4* w,
+                     Params p) {
+    ITEM;
+    if (p.v[5] == 1) short_wide(1, o, a, at, w, p, i);
+    else short_wide(2, o, a, at, w, p, i);
+}
+
 // ==== depth_forward
 // Convolution by channels with stride and dilation 1. An item gives ROWS outputs, one above the
 // other, which share most of what they read.
