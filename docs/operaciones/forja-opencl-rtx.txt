@@ -91,42 +91,42 @@ matmul scores 8x16 heads, 1024	1.8676
 attention 8x16 heads, 1024	3.7096
 attention causal 8x16 heads, 1024	2.1306
 matmul dot 16.8M	0.3290
-conv2d 3x3 2x320x64x64	0.4422
+conv2d 3x3 2x320x64x64	0.4402
 conv2d f16 3x3 2x320x64x64	0.5107
-grad conv2d 3x3 2x320x64x64	1.7586
-conv2d 3x3 1x512x128x128	1.8028
+grad conv2d 3x3 2x320x64x64	1.7731
+conv2d 3x3 1x512x128x128	1.8102
 conv2d f16 3x3 1x512x128x128	2.0941
-grad conv2d 3x3 1x512x128x128	7.1513
-conv2d 3x3 stride 2 2x320x64x64	0.4290
+grad conv2d 3x3 1x512x128x128	7.0533
+conv2d 3x3 stride 2 2x320x64x64	0.4272
 conv2d f16 3x3 stride 2 2x320x64x64	0.4739
-grad conv2d 3x3 stride 2 2x320x64x64	1.5461
-conv2d 1x1 16x256x56x56	1.1829
+grad conv2d 3x3 stride 2 2x320x64x64	1.3666
+conv2d 1x1 16x256x56x56	1.0249
 conv2d f16 1x1 16x256x56x56	1.7627
-grad conv2d 1x1 16x256x56x56	4.5195
-conv2d 7x7 stride 2 32x3x224x224	0.9914
+grad conv2d 1x1 16x256x56x56	3.7119
+conv2d 7x7 stride 2 32x3x224x224	0.9337
 conv2d f16 7x7 stride 2 32x3x224x224	1.4096
-grad conv2d 7x7 stride 2 32x3x224x224	6.5376
-conv2d depthwise 7x7 16x384x56x56	1.1237
+grad conv2d 7x7 stride 2 32x3x224x224	4.4093
+conv2d depthwise 7x7 16x384x56x56	1.1460
 conv2d f16 depthwise 7x7 16x384x56x56	1.7130
-grad conv2d depthwise 7x7 16x384x56x56	3.3022
-conv2d dilated 3x3 8x256x64x64	1.0023
+grad conv2d depthwise 7x7 16x384x56x56	3.3489
+conv2d dilated 3x3 8x256x64x64	1.0269
 conv2d f16 dilated 3x3 8x256x64x64	1.2706
-grad conv2d dilated 3x3 8x256x64x64	3.9975
-conv1d 3 8x512x3000	1.7193
+grad conv2d dilated 3x3 8x256x64x64	4.0589
+conv1d 3 8x512x3000	1.7591
 conv1d f16 3 8x512x3000	2.1182
-grad conv1d 3 8x512x3000	6.0114
-conv3d 3x3x3 1x64x32x64x64	1.1588
+grad conv1d 3 8x512x3000	6.0580
+conv3d 3x3x3 1x64x32x64x64	1.1572
 conv3d f16 3x3x3 1x64x32x64x64	1.3947
-grad conv3d 3x3x3 1x64x32x64x64	4.0712
-conv2d transposed 4x4 stride 2	0.8751
-pool max 2x2	0.6315
-pool max 3x3 stride 2	0.6329
-pool avg 2x2	0.6661
-pool global average	0.5189
+grad conv3d 3x3x3 1x64x32x64x64	4.0733
+conv2d transposed 4x4 stride 2	0.8978
+pool max 2x2	0.6408
+pool max 3x3 stride 2	0.6312
+pool avg 2x2	0.6712
+pool global average	0.4993
 norm group_norm 32	1.5703
-resize nearest x2	2.9379
-resize bilinear x2	2.9690
-resize bicubic x2	3.0115
+resize nearest x2	2.9466
+resize bilinear x2	2.9756
+resize bicubic x2	3.0113
 move pixel_shuffle	2.1803
 move permute NCHW to NHWC	2.3306
 recurrent LSTM 2x512 bidirectional	19.2450
@@ -320,34 +320,34 @@ norm batch_norm training	4.0244
 norm batch_norm inference	3.5132
 norm instance_norm	1.5673
 norm local_response 5	18.9172
-pool max with indices 2x2	1.3548
-pool max_unpool 2x2	4.1671
-pool avg 3x3 stride 1	2.2374
-pool max 5x5 stride 1	5.4424
-pool adaptive avg 7x7	0.7231
-pool L2 2x2	2.2432
-pool max 1d 2	2.3207
+pool max with indices 2x2	0.7911
+pool max_unpool 2x2	1.9608
+pool avg 3x3 stride 1	2.2428
+pool max 5x5 stride 1	2.9630
+pool adaptive avg 7x7	0.5661
+pool L2 2x2	2.2529
+pool max 1d 2	0.7937
 move pixel_unshuffle	2.1207
 move unfold 3x3	1.4786
 move fold 3x3	1.2796
-resize bilinear half	1.2209
-resize bilinear antialias half	1.2202
+resize bilinear half	0.6693
+resize bilinear antialias half	0.6744
 recurrent GRU 2x512 bidirectional	17.5853
 recurrent RNN 2x512 bidirectional	8.5758
 recurrent GRU 2x1024 bidirectional	64.5067
 recurrent LSTM 2x1024 bidirectional	69.9012
 recurrent LSTM 1x128 batch 1	0.3910
-conv2d groups 32 3x3 16x256x56x56	2.0345
-conv2d 5x5 8x64x128x128	2.3771
-conv2d small 3x3 1x1x28x28	0.0141
-conv1d depthwise 31 8x512x3000	0.9925
-conv1d transposed 16 stride 8	2.6436
-conv2d deformable 3x3 4x64x64x64	0.5499
-sample grid bilinear	0.8567
-sample grid nearest	3.1854
-sample grid bicubic	17.5987
-sample affine_grid 8x256x256	0.7829
-sample roi_align 1000 boxes	0.2138
+conv2d groups 32 3x3 16x256x56x56	0.2845
+conv2d 5x5 8x64x128x128	1.7723
+conv2d small 3x3 1x1x28x28	0.0133
+conv1d depthwise 31 8x512x3000	0.3163
+conv1d transposed 16 stride 8	1.4075
+conv2d deformable 3x3 4x64x64x64	0.3530
+sample grid bilinear	0.8107
+sample grid nearest	0.5555
+sample grid bicubic	2.0048
+sample affine_grid 8x256x256	0.0233
+sample roi_align 1000 boxes	0.2046
 sample nms 1000 boxes	0.0837
 fft inverse 4096x1024	0.1775
 fft real 4096x1024	0.0531
@@ -422,9 +422,9 @@ grad loss CTC 16x250x5000, 50 labels	2.5833
 grad loss RNN-T 8x200x512, 40 labels	4.2822
 grad loss RNN-T 4x100x4096, 20 labels	4.2358
 grad batch_norm	0.3410
-grad avg_pool 2x2	0.0674
-grad conv2d transposed 4x4 stride 2	0.6030
-grad grid_sample	0.6695
+grad avg_pool 2x2	0.0705
+grad conv2d transposed 4x4 stride 2	0.4267
+grad grid_sample	0.2445
 grad attention 4x8 heads, 512	1.5634
 grad embedding	0.3170
 grad LSTM 1x128, 16x64	0.9479
@@ -487,4 +487,4 @@ grad gelu	1.1767
 grad softmax	2.9983
 grad layer_norm	6.2235
 grad cross_entropy 2048x32000	2.3105
-grad max_pool 2x2	0.5191
+grad max_pool 2x2	0.5198

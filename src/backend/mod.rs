@@ -436,12 +436,12 @@ impl Convolution {
         self.c / self.groups * self.kernel.iter().product::<usize>()
     }
     /// Outputs of a channel.
-    #[cfg(any(feature = "gpu", feature = "native"))]
+    #[cfg(any(feature = "gpu", feature = "native", all(feature = "std", target_arch = "x86_64")))]
     pub(crate) fn plane(&self) -> usize {
         self.windows().map_or(0, |w| w.iter().product())
     }
     /// Products of a pass, each with its sum.
-    #[cfg(any(feature = "gpu", feature = "native"))]
+    #[cfg(any(feature = "gpu", feature = "native", all(feature = "std", target_arch = "x86_64")))]
     pub(crate) fn products(&self) -> usize {
         self.n * self.out * self.plane() * self.taps()
     }

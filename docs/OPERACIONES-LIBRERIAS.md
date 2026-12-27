@@ -11,19 +11,19 @@ PyTorch, en [OPERACIONES.md](OPERACIONES.md); las demás informan. Versiones, c�
 
 | Dispositivo | Librería | Filas | forja más rápida | Igual (±5 %) | forja más lenta | forja / librería, media geométrica |
 |---|---|---|---|---|---|---|
-| CUDA | PyTorch | 470 | 198 | 197 | 75 | 0.79 |
-| CUDA | JAX | 476 | 331 | 26 | 119 | 0.79 |
-| CUDA | ONNX Runtime | 291 | 101 | 131 | 59 | 0.77 |
-| CUDA | Burn | 462 | 329 | 97 | 36 | 0.41 |
+| CUDA | PyTorch | 470 | 209 | 207 | 54 | 0.75 |
+| CUDA | JAX | 476 | 339 | 23 | 114 | 0.77 |
+| CUDA | ONNX Runtime | 291 | 108 | 136 | 47 | 0.74 |
+| CUDA | Burn | 462 | 336 | 96 | 30 | 0.40 |
 | CUDA | CuPy | 102 | 64 | 13 | 25 | 0.61 |
 | Vulkan (RTX) | PyTorch (CUDA) | 469 | 135 | 30 | 304 | 1.09 |
 | Vulkan (RTX) | Burn | 447 | 300 | 88 | 59 | 0.47 |
 | Vulkan (880M) | PyTorch (ROCm) | 464 | 284 | 94 | 86 | 0.74 |
 | Vulkan (880M) | Burn | 443 | 345 | 69 | 29 | 0.33 |
-| CPU | PyTorch | 478 | 343 | 39 | 96 | 0.54 |
-| CPU | JAX | 480 | 327 | 32 | 121 | 0.60 |
-| CPU | ONNX Runtime | 317 | 237 | 18 | 62 | 0.43 |
-| CPU | Burn | 471 | 405 | 12 | 54 | 0.25 |
+| CPU | PyTorch | 478 | 366 | 37 | 75 | 0.50 |
+| CPU | JAX | 480 | 336 | 31 | 113 | 0.57 |
+| CPU | ONNX Runtime | 317 | 243 | 20 | 54 | 0.39 |
+| CPU | Burn | 471 | 412 | 12 | 47 | 0.24 |
 | CPU | SciPy/NumPy | 68 | 58 | 1 | 9 | 0.38 |
 
 ## Productos con pesos cuantizados, contra ggml
@@ -217,19 +217,19 @@ Milisegundos, forja / ggml b13548.
 | conv2d 3x3 1x512x128x128 | **1.72** | 3.48 | 3.93 | 3.47 | 5.73 | – |
 | conv2d f16 3x3 1x512x128x128 | 2 | 1.82 | 1.86 | **1.82** | 2.09 | – |
 | grad conv2d 3x3 1x512x128x128 | **6.87** | 9.86 | 7 | no existe | 16.2 | – |
-| conv2d 3x3 stride 2 2x320x64x64 | 0.426 | **0.227** | 0.338 | 0.23 | 0.419 | – |
+| conv2d 3x3 stride 2 2x320x64x64 | **0.22** | 0.227 | 0.338 | 0.23 | 0.419 | – |
 | conv2d f16 3x3 stride 2 2x320x64x64 | 0.159 | **0.132** | 0.141 | **0.132** | 0.224 | – |
-| grad conv2d 3x3 stride 2 2x320x64x64 | 1.51 | 0.795 | **0.592** | no existe | 1.23 | – |
-| conv2d 1x1 16x256x56x56 | 1.15 | 0.986 | 1.43 | **0.588** | 1.33 | – |
+| grad conv2d 3x3 stride 2 2x320x64x64 | 0.764 | 0.795 | **0.592** | no existe | 1.23 | – |
+| conv2d 1x1 16x256x56x56 | 0.666 | 0.986 | 1.43 | **0.588** | 1.33 | – |
 | conv2d f16 1x1 16x256x56x56 | 0.789 | 0.702 | 0.727 | **0.315** | 0.61 | – |
-| grad conv2d 1x1 16x256x56x56 | 4.49 | 3.68 | **1.9** | no existe | 6.93 | – |
-| conv2d 7x7 stride 2 32x3x224x224 | **0.975** | 1.05 | 1.3 | 1.03 | 1.44 | – |
+| grad conv2d 1x1 16x256x56x56 | 2.34 | 3.68 | **1.9** | no existe | 6.93 | – |
+| conv2d 7x7 stride 2 32x3x224x224 | **0.921** | 1.05 | 1.3 | 1.03 | 1.44 | – |
 | conv2d f16 7x7 stride 2 32x3x224x224 | 1.4 | 0.888 | **0.651** | 0.885 | 1.31 | – |
-| grad conv2d 7x7 stride 2 32x3x224x224 | 6.52 | 4.28 | **3.62** | no existe | 9.32 | – |
-| conv2d depthwise 7x7 16x384x56x56 | 1.08 | 2.29 | 1.92 | **0.641** | 0.968 | – |
+| grad conv2d 7x7 stride 2 32x3x224x224 | 4.41 | 4.28 | **3.62** | no existe | 9.32 | – |
+| conv2d depthwise 7x7 16x384x56x56 | 0.642 | 2.29 | 1.92 | **0.641** | 0.968 | – |
 | conv2d f16 depthwise 7x7 16x384x56x56 | 1.66 | 2.37 | 0.75 | 0.631 | **0.573** | – |
-| grad conv2d depthwise 7x7 16x384x56x56 | **3.16** | 8.32 | 5.31 | no existe | 19.3 | – |
-| conv2d dilated 3x3 8x256x64x64 | **0.935** | 1.85 | 2.26 | 1.97 | 2.97 | – |
+| grad conv2d depthwise 7x7 16x384x56x56 | **2.71** | 8.32 | 5.31 | no existe | 19.3 | – |
+| conv2d dilated 3x3 8x256x64x64 | **0.938** | 1.85 | 2.26 | 1.97 | 2.97 | – |
 | conv2d f16 dilated 3x3 8x256x64x64 | 1.54 | **0.963** | 0.976 | 0.973 | 1.11 | – |
 | grad conv2d dilated 3x3 8x256x64x64 | **3.84** | 6.08 | 5.04 | no existe | 8.87 | – |
 | conv1d 3 8x512x3000 | **1.54** | 1.87 | 3.69 | 1.87 | 2.99 | – |
@@ -238,11 +238,11 @@ Milisegundos, forja / ggml b13548.
 | conv3d 3x3x3 1x64x32x64x64 | **1.14** | 1.66 | 1.77 | 1.66 | 2.1 | – |
 | conv3d f16 3x3x3 1x64x32x64x64 | 1.37 | 0.794 | 0.837 | **0.791** | 0.881 | – |
 | grad conv3d 3x3x3 1x64x32x64x64 | **4.01** | 7.74 | 6.67 | no existe | 7.68 | – |
-| conv2d transposed 4x4 stride 2 | **0.844** | 1.03 | 1.15 | 1.03 | 2.23 | – |
-| pool max 2x2 | 0.637 | 0.937 | 0.712 | **0.636** | 1.78 | – |
-| pool max 3x3 stride 2 | **0.631** | 0.924 | 0.677 | 0.641 | 1.77 | – |
-| pool avg 2x2 | 0.657 | 0.743 | 0.685 | **0.636** | 1.77 | – |
-| pool global average | 0.517 | **0.495** | 0.539 | 0.548 | 1.58 | – |
+| conv2d transposed 4x4 stride 2 | **0.846** | 1.03 | 1.15 | 1.03 | 2.23 | – |
+| pool max 2x2 | **0.634** | 0.937 | 0.712 | 0.636 | 1.78 | – |
+| pool max 3x3 stride 2 | **0.629** | 0.924 | 0.677 | 0.641 | 1.77 | – |
+| pool avg 2x2 | 0.658 | 0.743 | 0.685 | **0.636** | 1.77 | – |
+| pool global average | 0.5 | **0.495** | 0.539 | 0.548 | 1.58 | – |
 | norm group_norm 32 | 1.57 | **1.57** | 2.12 | no existe | 4.83 | – |
 | resize nearest x2 | 2.92 | 2.94 | **2.91** | 2.99 | 3.98 | – |
 | resize bilinear x2 | **2.94** | 3.87 | 8.82 | 3.77 | 3.96 | – |
@@ -440,33 +440,33 @@ Milisegundos, forja / ggml b13548.
 | norm batch_norm inference | **1.06** | 1.08 | 1.13 | 1.08 | 1.18 | – |
 | norm instance_norm | **1.57** | 1.57 | 2.11 | 2.61 | 4.83 | – |
 | norm local_response 5 | 5.88 | 10.2 | 3.01 | **1.09** | 5.99 | – |
-| pool max with indices 2x2 | 1.35 | 0.936 | no existe | **0.935** | 1.93 | – |
-| pool max_unpool 2x2 | 3.75 | **2.02** | no existe | no existe | no existe | – |
+| pool max with indices 2x2 | **0.791** | 0.936 | no existe | 0.935 | 1.93 | – |
+| pool max_unpool 2x2 | **1.96** | 2.02 | no existe | no existe | no existe | – |
 | pool avg 3x3 stride 1 | 2.2 | 2.72 | **1.14** | 1.29 | 2.21 | – |
-| pool max 5x5 stride 1 | 5.42 | 2.94 | **1.19** | 3.14 | 3.04 | – |
-| pool adaptive avg 7x7 | 0.714 | 0.541 | 0.716 | **0.513** | 1.58 | – |
+| pool max 5x5 stride 1 | 2.88 | 2.94 | **1.19** | 3.14 | 3.04 | – |
+| pool adaptive avg 7x7 | 0.551 | 0.541 | 0.716 | **0.513** | 1.58 | – |
 | pool L2 2x2 | 1.98 | 3.51 | **0.68** | no existe | 2.57 | – |
-| pool max 1d 2 | 2.32 | 1.37 | 0.89 | **0.791** | 2.63 | – |
+| pool max 1d 2 | **0.791** | 1.37 | 0.89 | 0.791 | 2.63 | – |
 | move pixel_unshuffle | **1.08** | 2.15 | 1.12 | 1.09 | 2.17 | – |
 | move unfold 3x3 | **1.43** | 1.71 | 22.9 | no existe | 18.4 | – |
 | move fold 3x3 | **1.28** | 5.07 | no existe | no existe | 6.4 | – |
-| resize bilinear half | 1.19 | 0.686 | 1.43 | **0.634** | 1.79 | – |
-| resize bilinear antialias half | 1.19 | 1.22 | 1.41 | **0.734** | no existe | – |
+| resize bilinear half | 0.659 | 0.686 | 1.43 | **0.634** | 1.79 | – |
+| resize bilinear antialias half | **0.665** | 1.22 | 1.41 | 0.734 | no existe | – |
 | recurrent GRU 2x512 bidirectional | 17.9 | 7.54 | 9.19 | **6.46** | 313 | – |
 | recurrent RNN 2x512 bidirectional | 8.43 | 6.55 | 7.36 | **5.46** | 104 | – |
 | recurrent GRU 2x1024 bidirectional | 64.6 | – | **20** | 23.4 | 315 | – |
 | recurrent LSTM 2x1024 bidirectional | 70.3 | – | 48.3 | **32.2** | 394 | – |
 | recurrent LSTM 1x128 batch 1 | 0.248 | **0.204** | 0.524 | 0.623 | 23.3 | – |
-| conv2d groups 32 3x3 16x256x56x56 | 2.04 | 0.959 | 2.02 | **0.958** | 2.63 | – |
-| conv2d 5x5 8x64x128x128 | 2.43 | 1.49 | 1.78 | **1.47** | 1.99 | – |
-| conv2d small 3x3 1x1x28x28 | **0.0121** | 0.0145 | 0.0211 | 0.0146 | 0.0397 | – |
-| conv1d depthwise 31 8x512x3000 | 0.976 | **0.871** | 1.07 | 1.72 | 2.34 | – |
-| conv1d transposed 16 stride 8 | 2.46 | **0.916** | 1.57 | 1.02 | 2.2 | – |
-| conv2d deformable 3x3 4x64x64x64 | 0.525 | 0.331 | no existe | **0.194** | 0.406 | – |
-| sample grid bilinear | 0.824 | **0.816** | 3.51 | 0.877 | 1.26 | – |
-| sample grid nearest | 2.7 | **0.604** | 0.838 | 0.663 | no existe | – |
-| sample grid bicubic | 11.2 | 7.27 | no existe | **5.85** | no existe | – |
-| sample affine_grid 8x256x256 | 0.782 | **0.231** | no existe | no existe | no existe | – |
+| conv2d groups 32 3x3 16x256x56x56 | **0.397** | 0.959 | 2.02 | 0.958 | 2.63 | – |
+| conv2d 5x5 8x64x128x128 | 1.51 | 1.49 | 1.78 | **1.47** | 1.99 | – |
+| conv2d small 3x3 1x1x28x28 | **0.0133** | 0.0145 | 0.0211 | 0.0146 | 0.0397 | – |
+| conv1d depthwise 31 8x512x3000 | **0.3** | 0.871 | 1.07 | 1.72 | 2.34 | – |
+| conv1d transposed 16 stride 8 | **0.914** | 0.916 | 1.57 | 1.02 | 2.2 | – |
+| conv2d deformable 3x3 4x64x64x64 | 0.329 | 0.331 | no existe | **0.194** | 0.406 | – |
+| sample grid bilinear | **0.802** | 0.816 | 3.51 | 0.877 | 1.26 | – |
+| sample grid nearest | **0.551** | 0.604 | 0.838 | 0.663 | no existe | – |
+| sample grid bicubic | **4.07** | 7.27 | no existe | 5.85 | no existe | – |
+| sample affine_grid 8x256x256 | **0.0242** | 0.231 | no existe | no existe | no existe | – |
 | sample roi_align 1000 boxes | 0.205 | 0.202 | no existe | **0.19** | no existe | – |
 | sample nms 1000 boxes | **0.0772** | 0.148 | no existe | 0.217 | 0.103 | – |
 | fft inverse 4096x1024 | **0.175** | 0.34 | 0.373 | no existe | 1.58 | 0.337 |
@@ -543,8 +543,8 @@ Milisegundos, forja / ggml b13548.
 | grad loss RNN-T 4x100x4096, 20 labels | **2.27** | – | no existe | no existe | 1.1e+03 | – |
 | grad batch_norm | 0.125 | 0.566 | **0.0374** | no existe | 0.316 | – |
 | grad avg_pool 2x2 | 0.0408 | 0.217 | **0.0298** | no existe | 0.157 | – |
-| grad conv2d transposed 4x4 stride 2 | 0.606 | 0.294 | **0.191** | no existe | 0.973 | – |
-| grad grid_sample | 0.338 | 0.3 | **0.114** | no existe | 0.645 | – |
+| grad conv2d transposed 4x4 stride 2 | 0.291 | 0.294 | **0.191** | no existe | 0.973 | – |
+| grad grid_sample | 0.23 | 0.3 | **0.114** | no existe | 0.645 | – |
 | grad attention 4x8 heads, 512 | 1.56 | 1.59 | **1.11** | no existe | 11.4 | – |
 | grad embedding | 0.311 | 0.583 | **0.212** | no existe | 0.357 | – |
 | grad LSTM 1x128, 16x64 | 0.893 | **0.316** | 0.86 | no existe | 88.3 | – |
@@ -1691,42 +1691,42 @@ Milisegundos, forja / ggml b13548.
 | attention 8x16 heads, 1024 | **56.2** | 72.9 | 227 | 274 | 118 | – |
 | attention causal 8x16 heads, 1024 | **30.3** | 54.3 | 318 | 279 | 97.2 | – |
 | matmul dot 16.8M | **1.79** | 1.8 | 2.01 | 19.7 | 14.1 | 2.44 |
-| conv2d 3x3 2x320x64x64 | **8.92** | 21.2 | 22.2 | 66.9 | 39.4 | – |
+| conv2d 3x3 2x320x64x64 | **8.93** | 21.2 | 22.2 | 66.9 | 39.4 | – |
 | conv2d f16 3x3 2x320x64x64 | **11.5** | – | – | no existe | – | – |
-| grad conv2d 3x3 2x320x64x64 | 62.4 | 76 | **53.2** | no existe | 261 | – |
-| conv2d 3x3 1x512x128x128 | **42** | 114 | 124 | 191 | 203 | – |
+| grad conv2d 3x3 2x320x64x64 | **51.4** | 76 | 53.2 | no existe | 261 | – |
+| conv2d 3x3 1x512x128x128 | **34.7** | 114 | 124 | 191 | 203 | – |
 | conv2d f16 3x3 1x512x128x128 | **44.2** | – | – | no existe | – | – |
-| grad conv2d 3x3 1x512x128x128 | **351** | 364 | 434 | no existe | 1.34e+03 | – |
-| conv2d 3x3 stride 2 2x320x64x64 | 5.15 | **4.65** | 5.56 | 18 | 11.1 | – |
+| grad conv2d 3x3 1x512x128x128 | **233** | 364 | 434 | no existe | 1.34e+03 | – |
+| conv2d 3x3 stride 2 2x320x64x64 | 5.53 | **4.65** | 5.56 | 18 | 11.1 | – |
 | conv2d f16 3x3 stride 2 2x320x64x64 | **7.12** | – | – | no existe | – | – |
-| grad conv2d 3x3 stride 2 2x320x64x64 | 24.9 | **15.1** | 16.9 | no existe | 91 | – |
-| conv2d 1x1 16x256x56x56 | **19.7** | 27.3 | 36.2 | 31.6 | 29.6 | – |
+| grad conv2d 3x3 stride 2 2x320x64x64 | **14.4** | 15.1 | 16.9 | no existe | 91 | – |
+| conv2d 1x1 16x256x56x56 | **15.3** | 27.3 | 36.2 | 31.6 | 29.6 | – |
 | conv2d f16 1x1 16x256x56x56 | **22.2** | – | – | no existe | – | – |
-| grad conv2d 1x1 16x256x56x56 | **69.1** | 86.4 | 305 | no existe | 926 | – |
-| conv2d 7x7 stride 2 32x3x224x224 | **11.3** | 17.7 | 19.4 | 14.7 | 100 | – |
+| grad conv2d 1x1 16x256x56x56 | **50.7** | 86.4 | 305 | no existe | 926 | – |
+| conv2d 7x7 stride 2 32x3x224x224 | **9.12** | 17.7 | 19.4 | 14.7 | 100 | – |
 | conv2d f16 7x7 stride 2 32x3x224x224 | **18** | – | – | no existe | – | – |
-| grad conv2d 7x7 stride 2 32x3x224x224 | **51.1** | 99.7 | 252 | no existe | 361 | – |
-| conv2d depthwise 7x7 16x384x56x56 | 19.5 | 17.7 | 1.37e+03 | 22 | **15.4** | – |
+| grad conv2d 7x7 stride 2 32x3x224x224 | **36.3** | 99.7 | 252 | no existe | 361 | – |
+| conv2d depthwise 7x7 16x384x56x56 | **6.63** | 17.7 | 1.37e+03 | 22 | 15.4 | – |
 | conv2d f16 depthwise 7x7 16x384x56x56 | **24.7** | – | – | no existe | – | – |
-| grad conv2d depthwise 7x7 16x384x56x56 | **64.3** | 166 | 5.07e+03 | no existe | 444 | – |
-| conv2d dilated 3x3 8x256x64x64 | **41.7** | 54.7 | 62.2 | 164 | 124 | – |
+| grad conv2d depthwise 7x7 16x384x56x56 | **42** | 166 | 5.07e+03 | no existe | 444 | – |
+| conv2d dilated 3x3 8x256x64x64 | **34.1** | 54.7 | 62.2 | 164 | 124 | – |
 | conv2d f16 dilated 3x3 8x256x64x64 | **42** | – | – | no existe | – | – |
-| grad conv2d dilated 3x3 8x256x64x64 | 201 | 195 | **192** | no existe | 822 | – |
-| conv1d 3 8x512x3000 | 76.3 | 62.4 | **62.3** | 150 | 104 | – |
+| grad conv2d dilated 3x3 8x256x64x64 | **159** | 195 | 192 | no existe | 822 | – |
+| conv1d 3 8x512x3000 | **43** | 62.4 | 62.3 | 150 | 104 | – |
 | conv1d f16 3 8x512x3000 | **74.6** | – | – | no existe | – | – |
-| grad conv1d 3 8x512x3000 | 213 | 201 | **123** | no existe | 1.58e+03 | – |
-| conv3d 3x3x3 1x64x32x64x64 | 67.1 | **48.8** | 91.4 | 75.3 | 150 | – |
+| grad conv1d 3 8x512x3000 | 146 | 201 | **123** | no existe | 1.58e+03 | – |
+| conv3d 3x3x3 1x64x32x64x64 | **39.5** | 48.8 | 91.4 | 75.3 | 150 | – |
 | conv3d f16 3x3x3 1x64x32x64x64 | **68.4** | – | – | no existe | – | – |
-| grad conv3d 3x3x3 1x64x32x64x64 | 245 | **158** | 244 | no existe | 480 | – |
-| conv2d transposed 4x4 stride 2 | 47 | **28.6** | 44.9 | 61 | 40.5 | – |
-| pool max 2x2 | **9.69** | 48.5 | 10.3 | 31.3 | 56.4 | – |
-| pool max 3x3 stride 2 | **9.65** | 63.9 | 10.7 | 31.4 | 66.7 | – |
-| pool avg 2x2 | **7.71** | 17.1 | 13.9 | 31.7 | 32 | – |
-| pool global average | 6.31 | **3.55** | 5.98 | 24.2 | 4.57 | – |
+| grad conv3d 3x3x3 1x64x32x64x64 | **135** | 158 | 244 | no existe | 480 | – |
+| conv2d transposed 4x4 stride 2 | **22.1** | 28.6 | 44.9 | 61 | 40.5 | – |
+| pool max 2x2 | **5** | 48.5 | 10.3 | 31.3 | 56.4 | – |
+| pool max 3x3 stride 2 | **4.78** | 63.9 | 10.7 | 31.4 | 66.7 | – |
+| pool avg 2x2 | **4.81** | 17.1 | 13.9 | 31.7 | 32 | – |
+| pool global average | **3.13** | 3.55 | 5.98 | 24.2 | 4.57 | – |
 | norm group_norm 32 | 15.1 | **14.8** | 36 | 140 | 107 | – |
-| resize nearest x2 | 116 | 77.4 | 62.8 | **48.6** | 103 | – |
-| resize bilinear x2 | 113 | 91.5 | 573 | **57.9** | 108 | – |
-| resize bicubic x2 | **113** | 237 | no existe | 1.09e+04 | 448 | – |
+| resize nearest x2 | 55.7 | 77.4 | 62.8 | **48.6** | 103 | – |
+| resize bilinear x2 | **56.1** | 91.5 | 573 | 57.9 | 108 | – |
+| resize bicubic x2 | **55.7** | 237 | no existe | 1.09e+04 | 448 | – |
 | move pixel_shuffle | **14.1** | 30.3 | 14.4 | 140 | 46.2 | – |
 | move permute NCHW to NHWC | **18.1** | 36.7 | 21.7 | 39.7 | 108 | – |
 | recurrent LSTM 2x512 bidirectional | **182** | 215 | 338 | 267 | 950 | – |
@@ -1920,34 +1920,34 @@ Milisegundos, forja / ggml b13548.
 | norm batch_norm inference | **10.1** | 14.4 | 13.4 | 18.3 | 35.7 | – |
 | norm instance_norm | **10.2** | 23.9 | 36.9 | 22.5 | 63.4 | – |
 | norm local_response 5 | 144 | 203 | **60.3** | 159 | 403 | – |
-| pool max with indices 2x2 | 36 | 44.8 | no existe | **21.6** | 43.6 | – |
-| pool max_unpool 2x2 | 61.4 | 35 | no existe | **24** | no existe | – |
-| pool avg 3x3 stride 1 | **18.3** | 73.9 | 30.4 | 63.3 | 117 | – |
-| pool max 5x5 stride 1 | **45.6** | 401 | 116 | 63.1 | 345 | – |
-| pool adaptive avg 7x7 | 8.99 | **5.62** | 6.25 | 27.1 | 6.93 | – |
-| pool L2 2x2 | 16.2 | 84.2 | **11.7** | 99.9 | 266 | – |
-| pool max 1d 2 | 18.9 | 14.5 | 15.5 | **12.8** | 91.4 | – |
+| pool max with indices 2x2 | 33.4 | 44.8 | no existe | **21.6** | 43.6 | – |
+| pool max_unpool 2x2 | **23.6** | 35 | no existe | 24 | no existe | – |
+| pool avg 3x3 stride 1 | **17.7** | 73.9 | 30.4 | 63.3 | 117 | – |
+| pool max 5x5 stride 1 | **42.8** | 401 | 116 | 63.1 | 345 | – |
+| pool adaptive avg 7x7 | **3.23** | 5.62 | 6.25 | 27.1 | 6.93 | – |
+| pool L2 2x2 | 15.7 | 84.2 | **11.7** | 99.9 | 266 | – |
+| pool max 1d 2 | **6.2** | 14.5 | 15.5 | 12.8 | 91.4 | – |
 | move pixel_unshuffle | **11.1** | 32.1 | 17.2 | 30.2 | 151 | – |
 | move unfold 3x3 | **20.6** | 29.7 | 150 | no existe | 291 | – |
 | move fold 3x3 | **10.8** | 11.3 | no existe | 17.8 | 48.7 | – |
-| resize bilinear half | 25.6 | **9.5** | 68.3 | 9.5 | 13.4 | – |
-| resize bilinear antialias half | 41.9 | 26.3 | 87.1 | **12** | no existe | – |
+| resize bilinear half | **4.82** | 9.5 | 68.3 | 9.5 | 13.4 | – |
+| resize bilinear antialias half | **4.95** | 26.3 | 87.1 | 12 | no existe | – |
 | recurrent GRU 2x512 bidirectional | **125** | 315 | 282 | 224 | 652 | – |
 | recurrent RNN 2x512 bidirectional | **55.3** | 106 | 71.1 | 251 | 206 | – |
 | recurrent GRU 2x1024 bidirectional | **502** | – | 885 | 875 | 2.62e+03 | – |
 | recurrent LSTM 2x1024 bidirectional | **624** | – | 1.09e+03 | 1.54e+03 | 3.66e+03 | – |
 | recurrent LSTM 1x128 batch 1 | 1.04 | 0.437 | 3.22 | **0.365** | 1.8 | – |
-| conv2d groups 32 3x3 16x256x56x56 | 8.54 | 12.9 | 27.7 | **4.63** | 102 | – |
-| conv2d 5x5 8x64x128x128 | **44.5** | 44.7 | 50.6 | 151 | 134 | – |
-| conv2d small 3x3 1x1x28x28 | **0.0064** | 0.0215 | 0.0306 | 0.0176 | 0.0169 | – |
-| conv1d depthwise 31 8x512x3000 | 6.56 | 19.4 | 146 | **5.13** | 9.52 | – |
-| conv1d transposed 16 stride 8 | 31.1 | **26.4** | 35.5 | 49.4 | 41.3 | – |
-| conv2d deformable 3x3 4x64x64x64 | 10.3 | 110 | no existe | **4.45** | 58.8 | – |
-| sample grid bilinear | **11.2** | 30.5 | 15.3 | 20.6 | 122 | – |
-| sample grid nearest | 37.7 | **16.5** | 19.2 | 22 | 106 | – |
-| sample grid bicubic | 383 | **109** | no existe | 170 | no existe | – |
-| sample affine_grid 8x256x256 | 1.21 | 0.284 | no existe | **0.111** | no existe | – |
-| sample roi_align 1000 boxes | **5.7** | 19.2 | no existe | 8.02 | no existe | – |
+| conv2d groups 32 3x3 16x256x56x56 | 7.85 | 12.9 | 27.7 | **4.63** | 102 | – |
+| conv2d 5x5 8x64x128x128 | **35.1** | 44.7 | 50.6 | 151 | 134 | – |
+| conv2d small 3x3 1x1x28x28 | **0.0051** | 0.0215 | 0.0306 | 0.0176 | 0.0169 | – |
+| conv1d depthwise 31 8x512x3000 | **2.31** | 19.4 | 146 | 5.13 | 9.52 | – |
+| conv1d transposed 16 stride 8 | **18** | 26.4 | 35.5 | 49.4 | 41.3 | – |
+| conv2d deformable 3x3 4x64x64x64 | 8.02 | 110 | no existe | **4.45** | 58.8 | – |
+| sample grid bilinear | **8.71** | 30.5 | 15.3 | 20.6 | 122 | – |
+| sample grid nearest | **5.3** | 16.5 | 19.2 | 22 | 106 | – |
+| sample grid bicubic | **23** | 109 | no existe | 170 | no existe | – |
+| sample affine_grid 8x256x256 | 0.169 | 0.284 | no existe | **0.111** | no existe | – |
+| sample roi_align 1000 boxes | **5.29** | 19.2 | no existe | 8.02 | no existe | – |
 | sample nms 1000 boxes | 0.0937 | 1.09 | no existe | 0.778 | **0.0723** | – |
 | fft inverse 4096x1024 | **2.12** | 2.75 | 2.6 | 65 | 28.1 | 2.61 |
 | fft real 4096x1024 | 0.817 | **0.558** | 0.564 | 54.3 | 4.69 | 0.708 |
@@ -2022,9 +2022,9 @@ Milisegundos, forja / ggml b13548.
 | grad loss RNN-T 8x200x512, 40 labels | **77.5** | – | no existe | no existe | 861 | – |
 | grad loss RNN-T 4x100x4096, 20 labels | **74.9** | – | no existe | no existe | 310 | – |
 | grad batch_norm | 2.08 | **0.675** | 0.743 | no existe | 3.79 | – |
-| grad avg_pool 2x2 | 0.274 | 0.644 | **0.208** | no existe | 1.11 | – |
-| grad conv2d transposed 4x4 stride 2 | 21 | **4.49** | 68.9 | no existe | 24.3 | – |
-| grad grid_sample | 7.27 | **3.06** | 25.9 | no existe | 46.2 | – |
+| grad avg_pool 2x2 | 0.249 | 0.644 | **0.208** | no existe | 1.11 | – |
+| grad conv2d transposed 4x4 stride 2 | **3.84** | 4.49 | 68.9 | no existe | 24.3 | – |
+| grad grid_sample | **2.2** | 3.06 | 25.9 | no existe | 46.2 | – |
 | grad attention 4x8 heads, 512 | **19.3** | 23.3 | 20.5 | no existe | 54.6 | – |
 | grad embedding | 4.55 | 4.65 | **3.29** | no existe | 4.37 | – |
 | grad LSTM 1x128, 16x64 | 3.71 | **2.33** | 8.02 | no existe | 17.9 | – |
@@ -2087,7 +2087,7 @@ Milisegundos, forja / ggml b13548.
 | grad softmax | 26.5 | 32.1 | **6.83** | no existe | 141 | – |
 | grad layer_norm | 89.2 | **32.9** | distinto | no existe | 180 | – |
 | grad cross_entropy 2048x32000 | **23.5** | 91.8 | 125 | no existe | 429 | – |
-| grad max_pool 2x2 | **7.22** | 15 | 50.6 | no existe | 19.3 | – |
+| grad max_pool 2x2 | **5.81** | 15 | 50.6 | no existe | 19.3 | – |
 | f64 add | 9.31 | 12.6 | 9.44 | **8.98** | 23.9 | – |
 | f64 add scalar | 6.94 | 9.86 | 7.07 | **6.45** | 19.8 | – |
 | f64 exp | 8.9 | 10.2 | 8.84 | **6.79** | 61.8 | – |
