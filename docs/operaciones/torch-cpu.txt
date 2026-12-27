@@ -201,7 +201,7 @@ f16 add scalar	2.3879
 f16 exp	2.5045
 f16 gelu	2.7899
 f16 silu	2.5808
-f16 sum last axis	0.2294
+f16 sum last axis	0.157
 f16 softmax	2.6321
 f16 layer_norm	2.5114
 f16 rms_norm	23.2785

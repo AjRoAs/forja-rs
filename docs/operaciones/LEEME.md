@@ -5,8 +5,8 @@ Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_t
 
 | Fichero | Qué es |
 |---|---|
-| `forja-*` | `examples/ops`, con `FORJA_FUSION=off`; `forja-*-fusion`, con `wait`. Cuenta el más rápido de los dos. Medidos el 25-12-2026 en 6530ca4; las filas `f64` de la CPU son anteriores. Las 50 filas `f32` de convoluciones, pooling, muestreo y ampliar de `forja-cuda`, `-opencl-rtx`, `-hip-880m` y `-cpu` son del 26-12-2026 en 1b78901. Productos, `grad linear` y convoluciones `f16` y `bf16` de todos los dispositivos, del 27-12-2026 en 3cacf59, dos rondas; en CUDA, con la cuDNN 9.28.1 de PyTorch. Ese día otro programa ocupaba 15 GB de la RTX: `matmul scores` no cabía y sigue siendo la medida anterior |
-| `forja-cuda-tf32` | Lo mismo con `--tf32` y cuDNN: solo convoluciones de `f32`. Se compara con PyTorch en TF32, que trae cuDNN incluido. Los productos `f32` son de 3cacf59, del 27-12-2026 |
+| `forja-*` | `examples/ops`, con `FORJA_FUSION=off`; `forja-*-fusion`, con `wait`. Cuenta el más rápido de los dos. Medidos el 25-12-2026 en 6530ca4; las filas `f64` de la CPU son anteriores. Las 50 filas `f32` de convoluciones, pooling, muestreo y ampliar de `forja-cuda`, `-opencl-rtx`, `-hip-880m` y `-cpu` son del 26-12-2026 en 1b78901. Productos, `grad linear` y todas las filas `f16` y `bf16`, del 27-12-2026: ver abajo |
+| `forja-cuda-tf32` | Lo mismo con `--tf32` y cuDNN: solo convoluciones de `f32`. Se compara con PyTorch en TF32, que trae cuDNN incluido. Los productos `f32`, del 27-12-2026 |
 | `forja-vulkan-rtx-tf32`, `forja-opencl-rtx-tf32` | Productos `f32` con `--tf32`, como los de PyTorch en TF32. Sin ellos la tabla comparaba nuestro `f32` exacto con su TF32 |
 | `forja-hip-880m-tf32` | Convoluciones `f16` y `bf16` con `--tf32`, que en HIP no cambia el `f32`: permite el Winograd de MIOpen en `f16`, menos preciso, que es el que usa PyTorch |
 | `torch-cuda`, `-tf32`, `-tuned` | PyTorch 2.16.0+cu132 en la RTX 5060 Ti: `f32` de verdad, con TF32, y con TF32 y cuDNN probando algoritmos |
@@ -39,6 +39,11 @@ a los últimos kernels: otro programa ocupaba 15 GB y `examples/ops` no cabía. 
 **`index nonzero`, `mask_select` y `mask_scatter` en la CPU** son del 27-12-2026, la mejor de siete rondas `--final --all`. Los 5,48 ms
 anteriores de `nonzero` eran de otra máscara: al cambiar la semilla de `examples/ops` (f88300a), sus aciertos pasaron de 8.386.838 a
 8.388.657, más de 32 MiB, y sin reutilizar memoria la misma versión tardaba de 9 a 20 ms.
+
+**Productos, `grad linear`, convoluciones `f16` y `bf16` y las demás filas de 16 bits**, en todos los dispositivos (27-12-2026): la mejor de
+dos rondas `--final --all` en 169e5f9, con la RTX libre y, en CUDA, la cuDNN 9.28.1 de PyTorch. En la Radeon y la CPU, donde una fila
+podía salir un 10-28 % peor de una tanda a otra con el mismo programa, cuentan también de tres a seis rondas por turnos, y PyTorch se
+volvió a medir en ellas: sus tiempos bajaron hasta un 23 % (la 7x7 `f16` en HIP) y son los que están en `torch-hip-880m-tuned` y `torch-cpu`.
 
 **`conv2d 5x5` en Vulkan**, RTX y 880M (27-12-2026): la mejor de tres rondas `--final` alternadas con el binario de 8429abb, que daba
 1,93 y 19,96 ms. Las otras 34 filas de convoluciones, en esas mismas rondas, no cambiaron.

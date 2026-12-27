@@ -24,19 +24,19 @@ grad conv2d dilated 3x3 8x256x64x64	3.9113
 grad conv1d 3 8x512x3000	5.6754
 grad conv3d 3x3x3 1x64x32x64x64	4.0335
 grad conv2d transposed 4x4 stride 2	0.2914
-matmul 1024	0.1087
-matmul 2048	0.7891
-matmul 4096	5.5882
-matmul linear 16x1024, 1024 to 4096	5.6205
+matmul 1024	0.1093
+matmul 2048	0.7915
+matmul 4096	5.6251
+matmul linear 16x1024, 1024 to 4096	5.6238
 matmul long inner 32x65536x32	0.0377
-matmul thin 4096x32x4096	0.1657
-matmul batch 4096 of 64	0.5113
-matmul matrix by vector 4096	0.1688
-matmul vector by matrix 4096	0.1726
-matmul dot 16.8M	0.3286
-small 100 matmul 128x10	0.2927
-small 100 matmul 64x256	0.4616
-grad linear 1024	4.6291
+matmul thin 4096x32x4096	0.1718
+matmul batch 4096 of 64	0.5100
+matmul matrix by vector 4096	0.1700
+matmul vector by matrix 4096	0.1736
+matmul dot 16.8M	0.3292
+small 100 matmul 128x10	0.2918
+small 100 matmul 64x256	0.4629
+grad linear 1024	4.6216
 recurrent LSTM 2x512 bidirectional	6.1152
 recurrent GRU 2x512 bidirectional	5.6759
 recurrent RNN 2x512 bidirectional	2.9527
@@ -44,3 +44,4 @@ recurrent GRU 2x1024 bidirectional	17.1717
 recurrent LSTM 1x128 batch 1	0.1215
 grad LSTM 1x128, 16x64	0.1860
 grad GRU 1x128, 16x64	0.1411
+matmul scores 8x16 heads, 1024	1.6226

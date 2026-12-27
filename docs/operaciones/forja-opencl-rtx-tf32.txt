@@ -1,16 +1,16 @@
-matmul 1024	0.1583
-matmul 2048	0.9731
-matmul 4096	6.8469
-matmul linear 16x1024, 1024 to 4096	6.8285
-matmul long inner 32x65536x32	0.0814
-matmul thin 4096x32x4096	0.1684
-matmul batch 4096 of 64	0.5189
-matmul matrix by vector 4096	0.1701
-matmul vector by matrix 4096	0.1767
-matmul dot 16.8M	0.3307
-small 100 matmul 128x10	0.3188
-small 100 matmul 64x256	0.4933
-grad linear 1024	5.9554
+matmul 1024	0.1135
+matmul 2048	0.7985
+matmul 4096	5.8535
+matmul linear 16x1024, 1024 to 4096	5.6782
+matmul long inner 32x65536x32	0.0375
+matmul thin 4096x32x4096	0.1719
+matmul batch 4096 of 64	0.5208
+matmul matrix by vector 4096	0.1715
+matmul vector by matrix 4096	0.1723
+matmul dot 16.8M	0.3266
+small 100 matmul 128x10	0.3004
+small 100 matmul 64x256	0.4924
+grad linear 1024	4.9150
 recurrent LSTM 2x512 bidirectional	6.5846
 recurrent GRU 2x512 bidirectional	6.0814
 recurrent RNN 2x512 bidirectional	3.1180
@@ -18,3 +18,4 @@ recurrent GRU 2x1024 bidirectional	18.6693
 recurrent LSTM 1x128 batch 1	0.1501
 grad LSTM 1x128, 16x64	0.2292
 grad GRU 1x128, 16x64	0.1690
+matmul scores 8x16 heads, 1024	1.7356

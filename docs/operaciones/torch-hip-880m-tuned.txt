@@ -1,17 +1,17 @@
 conv2d 3x3 2x320x64x64	2.6341
-conv2d f16 3x3 2x320x64x64	1.1288
+conv2d f16 3x3 2x320x64x64	1.019
 conv2d 3x3 1x512x128x128	17.1554
-conv2d f16 3x3 1x512x128x128	8.0894
+conv2d f16 3x3 1x512x128x128	6.732
 conv2d 3x3 stride 2 2x320x64x64	2.9249
-conv2d f16 3x3 stride 2 2x320x64x64	0.7275
+conv2d f16 3x3 stride 2 2x320x64x64	0.703
 conv2d 1x1 16x256x56x56	17.5016
-conv2d f16 1x1 16x256x56x56	1.7103
+conv2d f16 1x1 16x256x56x56	1.613
 conv2d 7x7 stride 2 32x3x224x224	2.4170
-conv2d f16 7x7 stride 2 32x3x224x224	2.3920
+conv2d f16 7x7 stride 2 32x3x224x224	1.837
 conv2d depthwise 7x7 16x384x56x56	33.5179
 conv2d f16 depthwise 7x7 16x384x56x56	31.7088
 conv2d dilated 3x3 8x256x64x64	1134.9201
-conv2d f16 dilated 3x3 8x256x64x64	5.5216
+conv2d f16 dilated 3x3 8x256x64x64	5.105
 conv1d 3 8x512x3000	43.1984
 grad conv2d 3x3 2x320x64x64	9.2914
 grad conv2d 3x3 1x512x128x128	78.4975
@@ -31,6 +31,11 @@ conv1d transposed 16 stride 8	18.3513
 conv2d deformable 3x3 4x64x64x64	4.4021
 grad conv1d 3 8x512x3000	143.2592
 grad conv3d 3x3x3 1x64x32x64x64	231.7082
-bf16 conv2d 3x3 2x320x64x64	2.3951
+bf16 conv2d 3x3 2x320x64x64	1.988
 grad conv2d transposed 4x4 stride 2	3.5634
 pool avg 3x3 stride 1	10.5759
+f16 sum last axis	0.53
+bf16 matmul 1024	0.406
+bf16 matmul 2048	2.143
+small 100 matmul 128x10	0.617
+small 100 matmul 64x256	1.601
