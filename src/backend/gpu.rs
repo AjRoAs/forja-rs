@@ -35,6 +35,7 @@ mod patches;
 mod product;
 mod resample;
 mod softmax;
+mod spots;
 mod tiles;
 mod tiled;
 mod turned;
@@ -3147,6 +3148,10 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
             return Some(y);
         }
         if let Some(y) = self.by_pairs(k, inputs, params, out_words) {
+            return Some(y);
+        }
+        let by_fours = self.class_spots(k, inputs, params, out_words);
+        if let Some(y) = by_fours.or_else(|| self.margin_by_fours(k, inputs, params, out_words)) {
             return Some(y);
         }
         let flags = super::flags::items(k, out_words, true);

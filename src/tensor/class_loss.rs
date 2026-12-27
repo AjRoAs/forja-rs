@@ -90,11 +90,16 @@ fn by_rows(x: &Tensor, targets: Tensor, weights: Tensor, rest: Vec<u32>) -> Opti
     // Never by where the memory is: a client of a server would get other bits than the device itself.
     let all = Tensor::launch(sequences::class_rows(plain), &inputs, &p, &[3 * rows], DType::F32);
     let all = all.or_else(|| {
+        // Four logits at a time, without weights nor probabilities.
+        let fours = classes.is_multiple_of(4) && rest[1] == 0;
         let shader = custom::Shader {
-            name: "class_rows",
+            name: if fours { "class_rows_fours" } else { "class_rows" },
             output: "f32",
-            inputs: &["f32", "u32", "f32"],
-            source: &|| include_str!("../backend/gpu/class_rows.wgsl").into(),
+            inputs: if fours { &["vec4<f32>", "u32"] } else { &["f32", "u32", "f32"] },
+            source: &|| match fours {
+                true => include_str!("../backend/gpu/class_rows_fours.wgsl").into(),
+                false => include_str!("../backend/gpu/class_rows.wgsl").into(),
+            },
         };
         let across = n.min(65535);
         let down = n.div_ceil(across);
@@ -104,7 +109,7 @@ fn by_rows(x: &Tensor, targets: Tensor, weights: Tensor, rest: Vec<u32>) -> Opti
             return None;
         }
         let p = [&[across], &p[..]].concat();
-        Tensor::dispatch(&shader, &inputs, &p, [across, down, 1], &[3 * rows], DType::F32)
+        Tensor::dispatch(&shader, &inputs[..shader.inputs.len()], &p, [across, down, 1], &[3 * rows], DType::F32)
     })?;
     // The losses are the first of the three numbers of each row.
     let buf = all.0.buf.clone();

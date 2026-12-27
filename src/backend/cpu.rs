@@ -215,6 +215,21 @@ pub(super) fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mu
     near_chunks(out, size, |i, c| f(i * size, c));
 }
 
+/// [`for_rows`] for loops over a few million elements that hardly do more than write: they end before Rayon has woken all
+/// of its threads.
+pub(super) fn for_rows_awake<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    if out.len() < PAR || out.len() > 1 << 23 {
+        return for_rows(out, row, f);
+    }
+    let size = CHUNK.div_ceil(row) * row;
+    let (len, out) = (out.len(), Ptr(out.as_mut_ptr()));
+    threads::run(len.div_ceil(size), |i| {
+        let at = i * size;
+        // SAFETY: each task has its own part of `out`.
+        f(at, unsafe { out.part(at, size.min(len - at)) })
+    });
+}
+
 /// Work of a loop with fewer than [`PAR`] elements from which threads that are awake take part, and
 /// least work of each part, in picoseconds of one core.
 const WORTH: usize = 5_000_000;

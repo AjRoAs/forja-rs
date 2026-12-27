@@ -318,7 +318,7 @@ pub(crate) fn class_loss_grad() -> &'static Kernel {
 }
 /// What [`class_loss_grad`] writes besides zeros, if that is one value at most for each row. For a device that clears
 /// the result first: with zeros and values in one kernel it took twice as long.
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", feature = "gpu"))]
 pub(crate) fn class_loss_spots(k: &Kernel, p: &[u32]) -> Option<&'static Kernel> {
     static SPOTS: OnceLock<Kernel> = OnceLock::new();
     let sparse = k.name == "class_loss_grad" && p[1] == 1 && f32::from_bits(p[2]) == 0.0 && p[3] & LOGITS == 0;
@@ -522,11 +522,16 @@ fn cpu_class_loss_grad(inputs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     };
     let out: &mut [f32] = bytemuck::cast_slice_mut(out);
     if k.inner == 1 {
-        cpu::for_rows(out, k.classes, |start, part| {
+        let rows = |start: usize, part: &mut [f32]| {
             for (n, o) in part.chunks_mut(k.classes).enumerate() {
                 row(start / k.classes + n, o);
             }
-        });
+        };
+        if k.has(LOGITS) {
+            cpu::for_rows(out, k.classes, rows);
+        } else {
+            cpu::for_rows_awake(out, k.classes, rows);
+        }
     } else {
         cpu::for_rows(out, k.inner, |start, part| {
             for (n, o) in part.chunks_mut(k.inner).enumerate() {
@@ -536,7 +541,7 @@ fn cpu_class_loss_grad(inputs: &[&[u32]], p: &[u32], out: &mut [u32]) {
     }
 }
 
-const IGNORED_WGSL: &str = "fn ignored(t: u32) -> bool {
+pub(crate) const IGNORED_WGSL: &str = "fn ignored(t: u32) -> bool {
     return (param(4u) > 0u && t == param(5u)) || (param(4u) > 1u && t == param(6u));
 }\n";
 
