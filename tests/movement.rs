@@ -101,7 +101,7 @@ fn moves(
 }
 
 fn shape(rng: &mut Rng, rank: usize) -> Vec<usize> {
-    (0..rank).map(|_| [1, 2, 3, 5, 7][rng.below(5)]).collect()
+    (0..rank).map(|_| [1, 2, 3, 4, 5, 6, 7][rng.below(7)]).collect()
 }
 
 #[test]
@@ -428,6 +428,90 @@ fn sliding_windows_and_their_sums() {
     }
 }
 
+/// Rows of whole pairs go through kernels of their own where the axes around them allow it.
+#[test]
+fn rows_of_pairs() {
+    let (_one, devices) = devices();
+    for dev in &devices {
+        let from = [2, 3, 5, 6];
+        for (mode, most) in [(PadMode::Reflect, 5), (PadMode::Edge, 9), (PadMode::Circular, 9)] {
+            for (before, after) in [(0, 0), (0, 2), (2, 0), (4, 2), (2, 4), (1, 1), (4, 1), (8, 6)] {
+                if before.max(after) > most {
+                    continue;
+                }
+                let pads = [(1, 0), (0, 2), (3, 1), (before, after)];
+                let to: Vec<usize> = from.iter().zip(&pads).map(|(n, p)| n + p.0 + p.1).collect();
+                let source = |i: usize| {
+                    let mut c = coords(i, &to);
+                    for ((c, p), &n) in c.iter_mut().zip(&pads).zip(&from) {
+                        let (k, n) = (*c as i64 - p.0 as i64, n as i64);
+                        *c = match mode {
+                            PadMode::Reflect if k < 0 => -k,
+                            PadMode::Reflect if k >= n => 2 * (n - 1) - k,
+                            PadMode::Circular => k.rem_euclid(n),
+                            _ => k.clamp(0, n - 1),
+                        } as usize;
+                    }
+                    Some((0, at(&c, &from)))
+                };
+                let what = format!("border {pads:?}");
+                moves(&what, dev, &[&from], &to, |x| x[0].pad_mode(&pads, mode), source);
+            }
+        }
+
+        // Windows with steps on the other axes, also backwards, and values broadcast along them.
+        let to = [3, 4, 5, 8];
+        for (start, end) in [(0, 8), (2, 6), (4, 8), (1, 5), (2, 5)] {
+            for (step, broadcast) in [(1, false), (2, false), (-1, false), (-2, false), (1, true)] {
+                let cuts = s![.., 1..4; step, 2.., start..end];
+                let mut lines: Vec<usize> = (1..4).collect();
+                if step < 0 {
+                    lines.reverse();
+                }
+                let lines: Vec<usize> = lines.into_iter().step_by(step.unsigned_abs()).collect();
+                let part = [3, if broadcast { 1 } else { lines.len() }, 3, (end - start) as usize];
+                let source = |i: usize| {
+                    let c = coords(i, &to);
+                    let line = lines.iter().position(|&l| l == c[1]);
+                    let inside = c[2] >= 2 && (start as usize..end as usize).contains(&c[3]);
+                    let Some(line) = line.filter(|_| inside) else { return Some((0, i)) };
+                    let line = if broadcast { 0 } else { line };
+                    Some((1, at(&[c[0], line, c[2] - 2, c[3] - start as usize], &part)))
+                };
+                let what = format!("window {cuts:?} from {part:?}");
+                moves(&what, dev, &[&to, &part], &to, |x| x[0].slice_assign(&cuts, &x[1]), source);
+            }
+        }
+
+        for (size, pad, dil) in [(8, 1, 1), (8, 0, 1), (8, 2, 2), (6, 3, 1), (8, 1, 2), (7, 1, 1), (10, 3, 2)] {
+            let kernel = [2, 3];
+            let count = [5 + 2 * pad - 1, size + 2 * pad - 2 * dil];
+            let from = [2, 3, 5, size];
+            let full = [2, 3, 2, 3, count[0], count[1]];
+            let columns = [2, 18, count[0] * count[1]];
+            let source = |i: usize| {
+                let p = coords(i, &full);
+                let y = (p[4] + p[2]).checked_sub(pad).filter(|&y| y < 5)?;
+                let x = (p[5] + p[3] * dil).checked_sub(pad).filter(|&x| x < size)?;
+                Some((0, at(&[p[0], p[1], y, x], &from)))
+            };
+            let what = format!("windows of {size} padding {pad} dilation {dil}");
+            let f = |x: &[Tensor]| x[0].unfold(&kernel, &[1, 1], &[(pad, pad); 2], &[1, dil]);
+            moves(&what, dev, &[&from], &columns, f, source);
+        }
+
+        for shape in [[2, 5, 8], [2, 8, 6], [3, 4, 7]] {
+            for k in -9..=9i64 {
+                let delta = |i: usize| (i % shape[2]) as i64 - (i / shape[2] % shape[1]) as i64;
+                let kept = |yes: bool, i: usize| yes.then_some((0, i));
+                let what = format!("triangle {k} of {shape:?}");
+                moves(&what, dev, &[&shape], &shape, |x| x[0].tril(k), |i| kept(delta(i) <= k, i));
+                moves(&what, dev, &[&shape], &shape, |x| x[0].triu(k), |i| kept(delta(i) >= k, i));
+            }
+        }
+    }
+}
+
 /// Results too large for the caches of a CPU are written another way. The end of each is odd.
 #[test]
 fn large_masks_and_scatters() {
@@ -667,7 +751,7 @@ fn every_operation_is_one_kernel() {
         let every: Vec<u32> = (0..32).map(|i| i * 2).collect();
         let few = Tensor::from_i32(every.iter().map(|&i| i as i32).collect(), &[32], &dev);
         let at = Tensor::from_i32((0..x.len() as i32).map(|i| i % 64).collect(), x.shape(), &dev);
-        let border = [(0, 0), (3, 3), (3, 3)];
+        let border = [(0, 0), (3, 3), (4, 4)];
         let class = Tensor::from_i32(vec![1; 64], &[64], &dev);
         let small = x.to_dtype(DType::F16);
         let line = small.reshape(&[1 << 14]);
@@ -720,6 +804,12 @@ fn every_operation_is_one_kernel() {
             };
             let own = names.iter().filter(|n| !counting.contains(&n.as_str()));
             assert!(own.eq([want]), "{dev:?} ran {names:?}, not {want}");
+            // These shapes are even: word by word an RTX 5060 Ti takes up to 1.4 times as long.
+            let copies = ["move_pad", "move_paste", "move_select", "move_unfold"];
+            if dev.id().starts_with("gpu") && copies.contains(want) {
+                let kernels: Vec<&String> = report.kernels.iter().map(|k| &k.kernel).collect();
+                assert!(kernels.iter().any(|k| k.starts_with("shader_")), "{dev:?} ran {kernels:?} word by word");
+            }
         }
     }
 }

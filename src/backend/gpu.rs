@@ -51,6 +51,7 @@ mod order;
 mod factor;
 mod groups;
 mod packed_units;
+mod pairs;
 mod norms;
 mod flags;
 
@@ -3136,6 +3137,9 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
             return None;
         }
         if let Some(y) = self.flags_by_fours(k, inputs, params, out_words) {
+            return Some(y);
+        }
+        if let Some(y) = self.by_pairs(k, inputs, params, out_words) {
             return Some(y);
         }
         let flags = super::flags::items(k, out_words, true);
