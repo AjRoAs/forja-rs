@@ -1,6 +1,6 @@
 # Pendiente
 
-El tablero `forja` (`hermes kanban --board forja list`) solo lleva la corrección de errores; la optimización y las medidas están en pausa desde el 27-12-2026. Lo que sigue sin tarjeta está documentado aquí y no lo hace nadie:
+Las tareas pendientes, por tipo, están en [TAREAS.md](TAREAS.md); el tablero kanban se dejó de usar el 27-12-2026. Lo que sigue está documentado aquí y no lo hace nadie:
 
 - probar en hardware que no tenemos (la sección siguiente);
 - [funciones de otras librerías que faltan](PARIDAD-PENDIENTE.md).

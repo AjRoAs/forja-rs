@@ -1,6 +1,6 @@
 # Funciones de otras librerías que forja-rs no tiene
 
-Solo documentación: desde el 27-12-2026 nadie trabaja en esto y no hay tarjetas abiertas en el tablero. Lo que ya está
+Solo documentación: desde el 27-12-2026 nadie trabaja en esto y no tiene tarea abierta salvo los enteros grandes, en [TAREAS.md](TAREAS.md#1-errores). Lo que ya está
 hecho y cada función de Burn, una a una, en [PARIDAD-BURN.md](PARIDAD-BURN.md).
 
 - **De dónde sale:** de leer el código de Burn 0.23.0-pre.4 y el de forja-rs el 24-12-2026. Antes de empezar un grupo,
