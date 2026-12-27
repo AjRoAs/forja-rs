@@ -1,6 +1,6 @@
 //! Running a specialized graph on a device.
 
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std"))]
 use super::blocked::{self, Blocked};
 use super::control::Slot;
 use super::ops::{Val, upload, working};
@@ -32,7 +32,7 @@ enum Step {
         outputs: Vec<usize>,
     },
     /// Consecutive nodes that the CPU computes with the channels in blocks.
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std"))]
     Blocked(Blocked),
 }
 
@@ -318,17 +318,17 @@ impl Piece {
         if host {
             g.fuse_integer();
         }
-        let blocked = host && in_blocks();
+        let blocked = if host { in_blocks() } else { None };
         let mut steps = Vec::new();
         let mut run: Vec<usize> = Vec::new();
         let float = |v: usize| g.values[v].kind() == Kind::Float;
         let end = |run: Vec<usize>, steps: &mut Vec<Step>| match engine {
             _ if run.is_empty() => {}
             Some(e) => compile_or_split(&g, e, run, steps),
-            None => block_or_not(&g, run, steps),
+            None => block_or_not(&g, blocked, run, steps),
         };
         for (i, n) in g.nodes.iter().enumerate() {
-            let ok = (blocked && fits_blocks(&g, n)) || engine.is_some_and(|e| {
+            let ok = blocked.is_some_and(|b| fits_blocks(&g, n, b)) || engine.is_some_and(|e| {
                 g.has_shapes(n)
                     && n.inputs
                         .iter()
@@ -378,7 +378,7 @@ impl Piece {
                 Step::Compiled {
                     inputs, outputs, ..
                 } => inputs.iter().chain(outputs).copied().collect(),
-                #[cfg(all(target_arch = "x86_64", feature = "std"))]
+                #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std"))]
                 Step::Blocked(b) => b.inputs.iter().chain(&b.outputs).copied().collect(),
             };
             for v in used {
@@ -510,7 +510,7 @@ impl Piece {
                         vals[v] = Some(Slot::Tensor(Val::new(t)));
                     }
                 }
-                #[cfg(all(target_arch = "x86_64", feature = "std"))]
+                #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std"))]
                 Step::Blocked(b) => {
                     let host = b.inputs.iter().map(|&v| {
                         let x = vals[v].as_ref().and_then(Slot::val);
@@ -555,7 +555,7 @@ impl Piece {
                         outputs.len()
                     )
                 }
-                #[cfg(all(target_arch = "x86_64", feature = "std"))]
+                #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std"))]
                 Step::Blocked(b) => *out += &format!("{}: {}\n", self.device.name(), b.describe()),
             }
         }
@@ -662,27 +662,38 @@ fn compile_or_split(g: &Graph, e: &dyn Engine, run: Vec<usize>, steps: &mut Vec<
     }
 }
 
-/// Whether this CPU computes better with the channels in blocks.
-fn in_blocks() -> bool {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    return crate::backend::cpu_blocked::available();
-    #[cfg(not(all(target_arch = "x86_64", feature = "std")))]
-    false
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std"))]
+use crate::backend::cpu_blocked::Isa as Blocks;
+/// There are none here.
+#[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std")))]
+#[derive(Clone, Copy)]
+enum Blocks {}
+
+/// The blocks of channels that this CPU computes best with. `FORJA_BLOCKS` is the most channels that
+/// they may have: 8, or 0 for none.
+fn in_blocks() -> Option<Blocks> {
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std"))]
+    {
+        let most = std::env::var("FORJA_BLOCKS").ok().and_then(|v| v.parse().ok());
+        Blocks::best(most.unwrap_or(usize::MAX))
+    }
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std")))]
+    None
 }
 
-fn fits_blocks(_g: &Graph, _n: &Node) -> bool {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    return blocked::supports(_g, _n);
-    #[cfg(not(all(target_arch = "x86_64", feature = "std")))]
-    false
+fn fits_blocks(_g: &Graph, _n: &Node, blocks: Blocks) -> bool {
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std"))]
+    return blocked::supports(_g, _n, blocks);
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std")))]
+    match blocks {}
 }
 
 /// Consecutive nodes that fit in blocks as one step, if it is worth it, or else one by one.
-fn block_or_not(_g: &Graph, run: Vec<usize>, steps: &mut Vec<Step>) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    {
+fn block_or_not(_g: &Graph, _blocks: Option<Blocks>, run: Vec<usize>, steps: &mut Vec<Step>) {
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std"))]
+    if let Some(isa) = _blocks {
         let (inputs, outputs) = boundary(_g, &run);
-        if let Some(b) = Blocked::new(_g, run.clone(), inputs, outputs) {
+        if let Some(b) = Blocked::new(_g, isa, run.clone(), inputs, outputs) {
             return steps.push(Step::Blocked(b));
         }
     }

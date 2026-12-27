@@ -214,7 +214,7 @@ fn pool_options(c: &Call, t: &Tensor) -> Result<PoolOptions> {
 
 /// The padding of a pooling, `auto_pad` and `ceil_mode` included. `None` if its attributes are not
 /// those of `size`.
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std"))]
 pub(crate) fn pool_windows(n: &Node, size: &[usize], kernel: &[usize]) -> Option<Vec<(usize, usize)>> {
     let r = size.len();
     let (stride, dilation) = (per_axis(n, "strides", r), per_axis(n, "dilations", r));

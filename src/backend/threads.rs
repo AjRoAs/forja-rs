@@ -21,7 +21,7 @@ pub(crate) fn run(tasks: usize, f: impl Fn(usize) + Sync) {
 }
 
 /// Threads that [`run`] takes from here.
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn count() -> usize {
     let rayon = crate::rayon::current_num_threads();
     if rayon == 1 || crate::rayon::current_thread_index().is_some() {
@@ -228,7 +228,7 @@ mod pool {
         })
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(super) fn threads() -> usize {
         pool().parts.len()
     }

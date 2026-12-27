@@ -17,7 +17,7 @@ pub(crate) mod flags;
 #[cfg_attr(not(any(feature = "native", feature = "gpu")), allow(dead_code))]
 pub mod cache;
 pub mod cpu;
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std"))]
 pub(crate) mod cpu_blocked;
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 mod cpu_brain;

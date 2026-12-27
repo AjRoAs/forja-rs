@@ -13,7 +13,7 @@
 //!
 //! [`Session::split`] runs one on several devices, when it does not fit in the fast one.
 
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "std"))]
 mod blocked;
 pub(crate) mod capture;
 mod control;

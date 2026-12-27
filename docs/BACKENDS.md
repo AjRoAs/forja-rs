@@ -150,14 +150,24 @@ let y = s.run(&[x])?;
 
 ### Convoluciones en bloques de canales, en CPU
 
-Con AVX-512, `Session` calcula los tramos de convoluciones con la imagen en bloques de 16 canales, como onnxruntime (NCHWc): cada píxel de un bloque es un registro y una línea de caché. El paso está en `src/graph/blocked.rs` y los núcleos en `src/backend/cpu_blocked.rs`.
+`Session` calcula los tramos de convoluciones con la imagen en bloques de canales, como onnxruntime (NCHWc): cada píxel de un bloque es un registro. El paso está en `src/graph/blocked.rs`, los núcleos en `src/backend/cpu_blocked.rs` y `cpu_blocked/kernels.rs`, y cada tipo de registro en `cpu_blocked/vectors.rs`.
 
-- **Qué entra:** nodos seguidos de `Conv` (normal o por canales, con pesos constantes y dos ejes), `Relu`, `Clip`, `LeakyRelu`, `Add` y `Mul` de imágenes iguales, `MaxPool`, `AveragePool`, `GlobalAveragePool`, y lo que solo elige canales: `Concat`, `Split` y la mezcla de ShuffleNet (`Reshape`, `Transpose`, `Reshape`). resnet18, squeezenet, mobilenetv2 y shufflenet van en un solo tramo, menos la capa final. `Session::describe()` los enumera.
+| Instrucciones | Canales por bloque | Estado |
+|---|---|---|
+| AVX-512 | 16 | probado y medido (Zen 5) |
+| AVX2 y FMA | 8 | probado y medido en el mismo Zen 5, con AVX-512 oculto |
+| NEON (ARM de 64 bits) | 8 | los tests pasan en el emulador QEMU; **sin probar en un chip ni medir** |
+
+`FORJA_BLOCKS` pone el máximo de canales por bloque: `8` prueba los de AVX2 donde hay AVX-512, y `0` los apaga.
+
+- **Qué entra:** nodos seguidos de `Conv` (normal, por canales o por grupos, con pesos constantes y dos ejes), `Relu`, `Clip`, `LeakyRelu`, `Add` y `Mul` de imágenes iguales, `MaxPool`, `AveragePool`, `GlobalAveragePool`, y lo que solo elige canales: `Concat`, `Split` y la mezcla de ShuffleNet (`Reshape`, `Transpose`, `Reshape`). resnet18, squeezenet, mobilenetv2 y shufflenet van en un solo tramo, menos la capa final. `Session::describe()` los enumera.
 - **Qué se gana:** los pesos se ordenan una vez, al crear la sesión. La imagen solo cambia de disposición al entrar y al salir. El sesgo, la suma de un atajo y la activación se hacen con los resultados aún en registros. La memoria intermedia es del paso, alineada a 64 bytes, y se guarda de una ejecución a otra: una por cada hilo que use la sesión a la vez.
 - **Elegir canales no copia nada:** el resultado de `Concat`, `Split` o una mezcla es una lista de dónde está cada canal. Una convolución de paso 1 que mira todos los canales los lee de ahí; con pesos ya empaquetados, cuesta de un 1 a un 4 % más que si estuvieran juntos. Solo las demás operaciones (una convolución por canales, un pooling, una salida) los juntan antes, con permutaciones de registros. onnxruntime, en cambio, sale de los bloques en cada `Split` y cada mezcla.
+- **Grupos de varios canales:** si varios caben en un bloque (de 2, 4, 8 o 16 canales de salida, y las entradas las dividen), van juntos en un registro y cada producto permuta la entrada. Si no, cada grupo es una convolución con sus propios bloques. Cuando esos bloques quedarían a menos de la mitad (grupos de 3, 5 o 6 canales con AVX-512), la convolución sigue como antes: ahí da lo mismo.
+- **Los bordes van en vertical:** los píxeles a los que se les sale la ventana por un lado pierden la misma parte del núcleo que los de su columna, y se calculan de varios en varios hacia abajo. De uno en uno, la CPU esperaba a cada suma. Con 8 canales por bloque, 128 canales por pasada en lugar de 16 y los bordes así, una convolución de 512 canales en 7x7 va un 39 % más rápida.
 - **Cuándo no:** si el tramo hace menos de 24 productos por cada valor que entra o sale, contando bloques enteros. Ahí cambiar la disposición cuesta más de lo que ahorra: una convolución suelta de 8 canales de 1x1 iba 8 veces más lenta.
-- **Sin AVX-512** (AVX2, ARM, wasm), con `Session::node_by_node` y fuera de los grafos, todo sigue como antes. `Tensor` no conoce esta disposición.
-- **Valores:** los mismos hasta 1e-6 del mayor en los modelos de [la comparativa](COMPARATIVA.md#modelos-onnx-enteros-contra-onnxruntime). `tests/blocked.rs` lo compara con el camino nodo a nodo, con tamaños impares, NaN e infinitos.
+- **Sin AVX2 ni NEON** (wasm, x86 antiguos), con `Session::node_by_node` y fuera de los grafos, todo sigue como antes. `Tensor` no conoce esta disposición.
+- **Valores:** los mismos hasta 1e-6 del mayor en los modelos de [la comparativa](COMPARATIVA.md#modelos-onnx-enteros-contra-onnxruntime). `tests/blocked.rs` lo compara con el camino nodo a nodo, con tamaños impares, NaN e infinitos, y repite todo con bloques de 8 y sin bloques.
 - **Al tocar los núcleos,** mirar `objdump`: un bucle con iteradores en lugar de índices mandó los registros a la pila y costó un 9 % en mobilenetv2 sin que fallara nada.
 
 ### Modelos escritos en forja-rs, como grafo

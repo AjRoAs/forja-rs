@@ -482,24 +482,55 @@ Entre el 10 y el 17 % de los navegadores no tiene WebGPU, y la mayoría sí tien
 
 ### Modelos ONNX enteros, contra onnxruntime
 
-**Redes de convoluciones en CPU, con los canales en bloques** ([cómo](BACKENDS.md#convoluciones-en-bloques-de-canales-en-cpu)). Mejor tiempo por imagen en milisegundos, con el turno de `bench_quiet.py --final --all`: de 4 a 10 rondas alternadas de forja-rs, una copia suya de control (que da lo mismo, ±0,04 en la razón), la versión anterior y onnxruntime 1.32. Procesador Zen 5 de 4 + 6 núcleos, 25-12-2026:
+**Redes de convoluciones en CPU, con los canales en bloques** ([cómo](BACKENDS.md#convoluciones-en-bloques-de-canales-en-cpu)). Mejor tiempo por imagen en milisegundos, con el turno de `bench_quiet.py --final --all`: de 4 a 8 rondas alternadas de forja-rs, su versión anterior y onnxruntime 1.32. Procesador Zen 5 de 4 + 6 núcleos, 27-12-2026. `Sin bloques` es de antes de que los hubiera (25-12-2026):
+
+| Modelo | Hilos | Sin bloques | Ahora | onnxruntime | Veces |
+|---|---|---|---|---|---|
+| resnet18-v1-7 | 1 | 36,9 | 24,7 | 24,7 | 1,00 |
+| resnet18-v1-7 | 10 | 11,7 | **4,2** | 4,2 | 0,99 |
+| mobilenetv2-12 | 1 | 10,7 | **4,8** | 5,2 | 0,92 |
+| mobilenetv2-12 | 10 | 8,6 | **1,2** | 1,35 | 0,92 |
+| squeezenet1.1 | 1 | 7,5 | 4,8 | 4,8 | 1,01 |
+| squeezenet1.1 | 10 | 5,6 | **0,94** | 1,15 | 0,81 |
+| emotion-ferplus-8 | 1 | 15,6 | **11,8** | 11,9 | 0,99 |
+| emotion-ferplus-8 | 10 | 5,1 | **2,5** | 2,9 | 0,85 |
+| super-resolution-10 | 1 | 56,9 | **44,5** | 55,6 | 0,80 |
+| super-resolution-10 | 10 | 12,0 | **7,1** | 10,1 | 0,71 |
+| shufflenet-v2-12 | 1 | 4,6 | **2,35** | 2,97 | 0,79 |
+| shufflenet-v2-12 | 10 | 5,5 | **0,81** | 1,33 | 0,61 |
+
+shufflenet mezcla los canales con `Reshape` y `Transpose` entre convoluciones. Hasta el 27-12-2026 cada mezcla cortaba el tramo en bloques, y la imagen entraba y salía 15 veces (3,4 ms con un hilo y 2,9 con 10). Ahora la convolución siguiente lee cada canal de donde esté, sin copiarlo; onnxruntime sí sale de los bloques en cada mezcla.
+
+**Lo mismo sin AVX-512**, en ese procesador: los dos programas creen que no lo tiene, porque se intercepta `cpuid`. `Antes` es sin bloques, que era lo que había con AVX2:
 
 | Modelo | Hilos | Antes | Ahora | onnxruntime | Veces |
 |---|---|---|---|---|---|
-| resnet18-v1-7 | 1 | 36,9 | 25,9 | 25,9 | 1,00 |
-| resnet18-v1-7 | 10 | 11,7 | **4,1** | 4,2 | 0,98 |
-| mobilenetv2-12 | 1 | 10,7 | **5,0** | 5,4 | 0,93 |
-| mobilenetv2-12 | 10 | 8,6 | **1,3** | 1,4 | 0,92 |
-| squeezenet1.1 | 1 | 7,5 | 5,1 | 5,1 | 1,01 |
-| squeezenet1.1 | 10 | 5,6 | **1,1** | 1,15 | 0,95 |
-| emotion-ferplus-8 | 1 | 15,6 | **11,9** | 12,2 | 0,98 |
-| emotion-ferplus-8 | 10 | 5,1 | 2,4 | 2,3 | 1,02 |
-| super-resolution-10 | 1 | 56,9 | **46,0** | 57,4 | 0,80 |
-| super-resolution-10 | 10 | 12,0 | **7,3** | 10,6 | 0,68 |
-| shufflenet-v2-12 | 1 | 4,6 | **2,4** | 2,9 | 0,83 |
-| shufflenet-v2-12 | 10 | 5,5 | **0,84** | 1,3 | 0,65 |
+| resnet18-v1-7 | 1 | 37,6 | 28,0 | 27,8 | 1,01 |
+| resnet18-v1-7 | 10 | 11,7 | 4,2 | 4,1 | 1,02 |
+| mobilenetv2-12 | 1 | 10,6 | 5,5 | 5,4 | 1,02 |
+| mobilenetv2-12 | 10 | 8,6 | 1,3 | 1,3 | 1,02 |
+| squeezenet1.1 | 1 | 7,6 | 5,6 | **5,3** | 1,06 |
+| squeezenet1.1 | 10 | 5,5 | **1,05** | 1,18 | 0,89 |
+| emotion-ferplus-8 | 1 | 15,3 | **12,9** | 13,0 | 0,99 |
+| emotion-ferplus-8 | 10 | 4,9 | **2,1** | 2,2 | 0,95 |
+| super-resolution-10 | 10 | 11,4 | **7,3** | 10,8 | 0,67 |
+| shufflenet-v2-12 | 1 | 4,6 | **2,5** | 2,8 | 0,89 |
+| shufflenet-v2-12 | 10 | 5,5 | **0,91** | 1,26 | 0,72 |
 
-shufflenet se midió el 27-12-2026. Mezcla los canales con `Reshape` y `Transpose` entre convoluciones, y cada mezcla cortaba el tramo en bloques: la imagen entraba y salía 15 veces (3,4 ms con un hilo y 2,9 con 10). Ahora la convolución siguiente lee cada canal de donde esté. Los demás modelos no cambian (de -8 a +3 %).
+Un procesador que solo tenga AVX2 puede dar otras razones: este hace las operaciones de 512 bits en dos mitades. ARM no está medido.
+
+**Convoluciones por grupos.** El model zoo no tiene, así que son redes inventadas de 9 a 13 convoluciones sobre 28x28, con AVX-512:
+
+| Red | Hilos | Antes | Ahora | onnxruntime | Veces |
+|---|---|---|---|---|---|
+| 32 grupos de 4 (ResNeXt) | 1 / 10 | 4,3 / 1,9 | **3,2 / 0,70** | 3,8 / 1,03 | 0,85 / 0,68 |
+| 32 grupos de 8 | 1 / 10 | 8,7 / 3,2 | **7,0 / 1,20** | 7,9 / 1,53 | 0,89 / 0,78 |
+| 10 grupos de 16 (RegNet) | 1 / 10 | 6,1 / 2,2 | 5,0 / 0,93 | **4,7 / 0,85** | 1,08 / 1,09 |
+| 7 grupos de 24 | 1 / 10 | 7,3 / 2,7 | **6,0 / 0,98** | 6,5 / 1,36 | 0,92 / 0,72 |
+| 2 grupos de 128 (AlexNet) | 1 / 10 | 23,3 / 5,5 | 18,0 / 2,6 | 17,3 / 2,7 | 1,04 / 0,98 |
+| 3 grupos de 1x1 y mezcla (ShuffleNet v1) | 1 / 10 | 1,1 / 1,3 | 0,78 / **0,29** | 0,77 / 0,49 | 1,02 / 0,60 |
+
+En los grupos de 16 los núcleos van igual que los de onnxruntime (64 y 66 productos por ns en 3x3, 73 y 72 en 1x1); no se ha localizado de dónde sale el resto.
 
 **Las tablas que siguen son anteriores a los bloques.** Mediana de 20 ejecuciones con una imagen, en milisegundos; mejor de dos rondas alternadas, con la máquina cargada (carga media de 22 a 40), así que son aproximados. `forja → OpenVINO` es `forja::graph` compilando el modelo entero con el plugin de CPU de OpenVINO 2026 en `f32`.
 

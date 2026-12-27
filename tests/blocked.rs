@@ -1,4 +1,4 @@
-//! Graphs that the CPU computes with the channels in blocks of 16 give what they give node by node,
+//! Graphs that the CPU computes with the channels in blocks of 16 or 8 give what they give node by node,
 //! through operations that other tests compare with PyTorch.
 
 use forja::graph::{Attr, Const, Data, Graph, Node, Session};
@@ -13,7 +13,10 @@ struct Net {
 impl Net {
     fn new(shape: &[usize]) -> Net {
         // The last one in which `Split` has its sizes as an attribute.
-        let mut g = Graph { opset: 12, ..Default::default() };
+        let mut g = Graph {
+            opset: 12,
+            ..Default::default()
+        };
         let x = g.add_value("x".into(), DType::F32, Some(shape.to_vec()));
         g.inputs.push(x);
         g.input_dims.push(shape.iter().map(|&d| Some(d)).collect());
@@ -23,7 +26,11 @@ impl Net {
     fn constant(&mut self, shape: &[usize]) -> usize {
         let len = shape.iter().product();
         let data = (0..len).map(|_| self.rng.normal()).collect();
-        let c = Const { dtype: DType::F32, shape: shape.to_vec(), data: Data::F32(data) };
+        let c = Const {
+            dtype: DType::F32,
+            shape: shape.to_vec(),
+            data: Data::F32(data),
+        };
         self.g.add_const(format!("c{}", self.g.values.len()), c)
     }
 
@@ -41,7 +48,11 @@ impl Net {
 
     /// `x` in this shape.
     fn reshape(&mut self, x: usize, shape: &[i64]) -> usize {
-        let c = Const { dtype: DType::I64, shape: vec![shape.len()], data: Data::I64(shape.to_vec()) };
+        let c = Const {
+            dtype: DType::I64,
+            shape: vec![shape.len()],
+            data: Data::I64(shape.to_vec()),
+        };
         let shape = self.g.add_const(format!("c{}", self.g.values.len()), c);
         self.node("Reshape", &[x, shape], &[])
     }
@@ -55,7 +66,11 @@ impl Net {
 
     /// `x` cut along its channels.
     fn split(&mut self, x: usize, sizes: &[i64]) -> Vec<usize> {
-        let first = self.node("Split", &[x], &[("axis", Attr::Int(1)), ("split", Attr::Ints(sizes.to_vec()))]);
+        let first = self.node(
+            "Split",
+            &[x],
+            &[("axis", Attr::Int(1)), ("split", Attr::Ints(sizes.to_vec()))],
+        );
         let more = (1..sizes.len()).map(|_| self.g.add_value(format!("v{}", self.g.values.len()), DType::F32, None));
         let all: Vec<usize> = std::iter::once(first).chain(more).collect();
         self.g.nodes.last_mut().unwrap().outputs = all.clone();
@@ -63,7 +78,7 @@ impl Net {
     }
 
     fn conv(&mut self, x: usize, c: Case) -> usize {
-        let w = self.constant(&[c.outputs, if c.each { 1 } else { c.inputs }, c.kernel[0], c.kernel[1]]);
+        let w = self.constant(&[c.outputs, c.inputs / c.groups, c.kernel[0], c.kernel[1]]);
         let mut inputs = vec![x, w];
         if c.bias {
             inputs.push(self.constant(&[c.outputs]));
@@ -73,7 +88,7 @@ impl Net {
             ("strides", ints(&c.stride)),
             ("dilations", ints(&c.dilation)),
             ("pads", ints(&c.pads)),
-            ("group", Attr::Int(if c.each { c.inputs as i64 } else { 1 })),
+            ("group", Attr::Int(c.groups as i64)),
         ];
         self.node("Conv", &inputs, &attrs)
     }
@@ -95,7 +110,7 @@ struct Case {
     dilation: [usize; 2],
     /// Top, left, bottom, right.
     pads: [usize; 4],
-    each: bool,
+    groups: usize,
     bias: bool,
 }
 
@@ -107,13 +122,20 @@ fn square(inputs: usize, outputs: usize, kernel: usize, stride: usize, pad: usiz
         stride: [stride; 2],
         dilation: [1; 2],
         pads: [pad; 4],
-        each: false,
+        groups: 1,
         bias: true,
     }
 }
 
 fn each(channels: usize, kernel: usize, stride: usize, pad: usize) -> Case {
-    Case { each: true, ..square(channels, channels, kernel, stride, pad) }
+    Case {
+        groups: channels,
+        ..square(channels, channels, kernel, stride, pad)
+    }
+}
+
+fn grouped(groups: usize, c: Case) -> Case {
+    Case { groups, ..c }
 }
 
 /// Runs `f` in pools of 1 and 3 threads and outside of any.
@@ -125,11 +147,26 @@ fn in_pools(f: impl Fn(&str) + Sync) {
     f("no pool");
 }
 
-fn has_blocks() -> bool {
+/// The channels of the blocks here, if there are any. `FORJA_BLOCKS` is how the library is told too.
+fn blocks() -> Option<usize> {
+    let most = std::env::var("FORJA_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(usize::MAX);
     #[cfg(target_arch = "x86_64")]
-    return is_x86_feature_detected!("avx512f");
-    #[cfg(not(target_arch = "x86_64"))]
-    false
+    let widest = if is_x86_feature_detected!("avx512f") {
+        16
+    } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        8
+    } else {
+        0
+    };
+    #[cfg(target_arch = "aarch64")]
+    let widest = 8;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let widest = 0;
+    let lanes = if widest > most { 8 } else { widest };
+    (lanes > 0 && lanes <= most).then_some(lanes)
 }
 
 /// The same values as node by node, up to `1e-5` of the largest, with NaN and infinity in the same
@@ -137,11 +174,21 @@ fn has_blocks() -> bool {
 fn check(g: &Graph, x: &Tensor, nodes: usize, what: &str) {
     let cpu = Device::cpu();
     let plain = Session::node_by_node(g, &cpu).unwrap();
-    let want: Vec<Vec<f32>> = plain.run(std::slice::from_ref(x)).unwrap().iter().map(Tensor::to_vec).collect();
+    let want: Vec<Vec<f32>> = plain
+        .run(std::slice::from_ref(x))
+        .unwrap()
+        .iter()
+        .map(Tensor::to_vec)
+        .collect();
     in_pools(|pool| {
         let s = Session::new(g, &cpu).unwrap();
-        if has_blocks() {
-            assert_eq!(g.nodes.len() - s.host_nodes(), nodes, "{what}: {}", s.describe());
+        let inside = g.nodes.len() - s.host_nodes();
+        match blocks() {
+            Some(lanes) => {
+                assert_eq!(inside, nodes, "{what}: {}", s.describe());
+                assert!(nodes == 0 || s.describe().contains(&format!("blocks of {lanes}:")));
+            }
+            None => assert_eq!(inside, 0),
         }
         // The second time with the memory of the first, which is no longer zeros.
         for round in 0..2 {
@@ -153,7 +200,10 @@ fn check(g: &Graph, x: &Tensor, nodes: usize, what: &str) {
                 let near = 1e-5 * finite.fold(0f32, |m, v| m.max(v.abs()));
                 for (i, (&a, &b)) in y.to_vec().iter().zip(want).enumerate() {
                     let same = a == b || (a.is_nan() && b.is_nan()) || (a - b).abs() <= near;
-                    assert!(same, "{what}, {pool}, round {round}, output {o}, value {i}: {a}, not {b}");
+                    assert!(
+                        same,
+                        "{what}, {pool}, round {round}, output {o}, value {i}: {a}, not {b}"
+                    );
                 }
             }
         }
@@ -187,9 +237,31 @@ fn convolutions_match_the_plain_ones() {
         ([1, 17, 45], each(16, 5, 3, 2)),
         ([1, 2, 3], each(33, 7, 1, 3)),
         ([1, 7, 1], each(33, 3, 1, 1)),
+        // Groups that share a block, with as many outputs as inputs or more, and the last block not full.
+        ([1, 28, 28], grouped(32, square(128, 128, 3, 1, 1))),
+        ([2, 19, 23], grouped(9, square(18, 36, 3, 2, 1))),
+        ([1, 14, 30], grouped(10, square(20, 80, 3, 1, 1))),
+        ([1, 15, 16], grouped(12, square(24, 24, 5, 3, 2))),
+        ([2, 12, 13], grouped(7, square(28, 56, 1, 1, 0))),
+        ([1, 20, 21], grouped(33, square(33, 66, 3, 1, 1))),
+        ([1, 16, 10], grouped(5, square(40, 40, 3, 1, 1))),
+        // Groups with blocks of their own: whole ones, and others that start or end inside one.
+        ([2, 13, 14], grouped(3, square(96, 48, 3, 1, 1))),
+        ([1, 14, 13], grouped(2, square(64, 96, 3, 2, 1))),
+        ([2, 11, 12], grouped(3, square(60, 60, 3, 1, 1))),
+        ([1, 12, 17], grouped(4, square(48, 100, 3, 2, 1))),
+        ([1, 13, 9], grouped(5, square(45, 70, 1, 1, 0))),
+        ([1, 9, 12], grouped(3, square(3, 90, 3, 1, 1))),
     ];
     for (at, (image, c)) in cases.into_iter().enumerate() {
-        let uneven = Case { kernel: [3, 2], stride: [1, 2], dilation: [2, 3], pads: [0, 4, 3, 1], bias: false, ..c };
+        let uneven = Case {
+            kernel: [3, 2],
+            stride: [1, 2],
+            dilation: [2, 3],
+            pads: [0, 4, 3, 1],
+            bias: false,
+            ..c
+        };
         for c in [c, uneven] {
             if c.kernel == [3, 2] && image[1] < 9 {
                 continue;
@@ -289,8 +361,13 @@ fn networks_match_node_by_node() {
     // Several threads with one session.
     let cpu = Device::cpu();
     let s = Session::new(&g, &cpu).unwrap();
-    let inputs: Vec<Tensor> = (0..4).map(|i| Tensor::randn(&[2, 3, 33, 30], &mut Rng::new(i), &cpu)).collect();
-    let alone: Vec<Vec<f32>> = inputs.iter().map(|x| s.run(std::slice::from_ref(x)).unwrap()[0].to_vec()).collect();
+    let inputs: Vec<Tensor> = (0..4)
+        .map(|i| Tensor::randn(&[2, 3, 33, 30], &mut Rng::new(i), &cpu))
+        .collect();
+    let alone: Vec<Vec<f32>> = inputs
+        .iter()
+        .map(|x| s.run(std::slice::from_ref(x)).unwrap()[0].to_vec())
+        .collect();
     std::thread::scope(|t| {
         for (x, want) in inputs.iter().zip(&alone) {
             let s = &s;
@@ -339,7 +416,10 @@ fn chosen_channels_match_node_by_node() {
         // What needs them together: a kernel for each, a pooling, a mean, and operations with one and
         // two operands, also in the place of one of them.
         outputs.push(n.conv(all, each(90, 3, 2, 1)));
-        let pool = [("kernel_shape", Attr::Ints(vec![2, 2])), ("strides", Attr::Ints(vec![2, 2]))];
+        let pool = [
+            ("kernel_shape", Attr::Ints(vec![2, 2])),
+            ("strides", Attr::Ints(vec![2, 2])),
+        ];
         outputs.push(n.node("MaxPool", &[all], &pool));
         outputs.push(n.node("GlobalAveragePool", &[all], &[]));
         let parts = n.split(all, &[20, 50, 20]);
@@ -355,21 +435,49 @@ fn chosen_channels_match_node_by_node() {
         let f = n.conv(e, square(48, 48, 1, 1, 0));
         let f = n.node("Add", &[f, d], &[]);
         outputs.push(n.node("Concat", &[parts[1], f, parts[0]], &[("axis", Attr::Int(1))]));
+        // Here it is the last one that reads all of it, and may not write over it either.
+        let whole = n.conv(b, square(32, 48, 3, 1, 1));
+        let parts = n.split(whole, &[16, 32]);
+        let over = n.node("LeakyRelu", &[whole], &[("alpha", Attr::Float(-2.0))]);
+        outputs.push(n.node("Concat", &[parts[1], over, parts[0]], &[("axis", Attr::Int(1))]));
         // The sum that a convolution starts from is put together first.
         let g = n.shuffle(d, size(48), 4);
         let h = n.conv(e, square(48, 48, 3, 1, 1));
         outputs.push(n.node("Add", &[h, g], &[]));
+        // Groups of channels that are not together, whose results are not together either: shared blocks,
+        // blocks of their own and strides, with a sum and an activation after them.
+        let i = n.conv(all, grouped(45, square(90, 90, 3, 1, 1)));
+        let i = n.node("Add", &[i, all], &[]);
+        let j = n.conv(all, grouped(9, square(90, 180, 3, 1, 1)));
+        let j = n.node("Relu", &[j], &[]);
+        let k = n.conv(j, grouped(9, square(180, 90, 3, 1, 1)));
+        let k = n.node("Add", &[k, i], &[]);
+        outputs.push(n.node("Relu", &[k], &[]));
+        let k = n.conv(j, grouped(9, square(180, 99, 3, 2, 1)));
+        outputs.push(n.shuffle(k, [batch as i64, 99, 7, 6], 3));
+        let k = n.conv(j, grouped(3, square(180, 96, 1, 1, 0)));
+        let m = n.conv(j, grouped(3, square(180, 96, 3, 1, 1)));
+        let k = n.node("Add", &[k, m], &[]);
+        outputs.push(n.node("Clip", &[k], &[("min", Attr::Float(-1.0)), ("max", Attr::Float(30.0))]));
         // With two axes of channels, as an output.
         outputs.push(n.reshape(g, &[batch as i64, 6, 8, 13, 11]));
         let g = n.finish(&outputs);
-        check(&g, &random(&shape), g.nodes.len(), &format!("chosen channels, {batch} images"));
+        check(
+            &g,
+            &random(&shape),
+            g.nodes.len(),
+            &format!("chosen channels, {batch} images"),
+        );
     }
 
     // An input that is cut before anything else.
     let mut n = Net::new(&[2, 40, 12, 12]);
     let x = n.shuffle(n.g.inputs[0], [2, 40, 12, 12], 8);
     let parts = n.split(x, &[3, 37]);
-    let ends = [n.conv(parts[0], square(3, 64, 3, 1, 1)), n.conv(parts[1], square(37, 64, 3, 1, 1))];
+    let ends = [
+        n.conv(parts[0], square(3, 64, 3, 1, 1)),
+        n.conv(parts[1], square(37, 64, 3, 1, 1)),
+    ];
     let g = n.finish(&ends);
     check(&g, &random(&[2, 40, 12, 12]), g.nodes.len(), "a shuffled input");
 }
@@ -381,7 +489,10 @@ fn nan_and_infinity_go_where_they_should() {
     let x = n.g.inputs[0];
     let a = n.conv(x, each(17, 3, 1, 1));
     let b = n.node("Relu", &[a], &[]);
-    let pool = [("kernel_shape", Attr::Ints(vec![2, 2])), ("strides", Attr::Ints(vec![2, 2]))];
+    let pool = [
+        ("kernel_shape", Attr::Ints(vec![2, 2])),
+        ("strides", Attr::Ints(vec![2, 2])),
+    ];
     let c = n.node("MaxPool", &[b], &pool);
     let d = n.conv(c, square(17, 20, 3, 1, 1));
     let d = n.node("Relu", &[d], &[]);
@@ -399,7 +510,11 @@ fn nan_and_infinity_go_where_they_should() {
     let limits = [("min", Attr::Float(-40.0)), ("max", Attr::Float(50.0))];
     let inside = n.node("Clip", &[inside], &limits);
     let g = n.finish(&[a, c, d, e, pooled, alone, sum, inside]);
-    for (bad, at) in [(f32::NAN, 0), (f32::INFINITY, 16 * 400 + 210), (f32::NEG_INFINITY, 3 * 400 + 399)] {
+    for (bad, at) in [
+        (f32::NAN, 0),
+        (f32::INFINITY, 16 * 400 + 210),
+        (f32::NEG_INFINITY, 3 * 400 + 399),
+    ] {
         let mut data = random(&[1, 17, 20, 20]).to_vec();
         data[at] = bad;
         let x = Tensor::from_vec(data, &[1, 17, 20, 20], &Device::cpu());
@@ -410,11 +525,11 @@ fn nan_and_infinity_go_where_they_should() {
 /// What does not fit in blocks runs as before.
 #[test]
 fn the_rest_stays_as_it_was() {
-    // Groups of several channels, and weights that are computed.
+    // Groups that would leave most of their blocks empty, and weights that are computed.
     let mut n = Net::new(&[1, 32, 12, 12]);
     let x = n.g.inputs[0];
-    let w = n.constant(&[32, 16, 3, 3]);
-    let grouped = n.node("Conv", &[x, w], &[("group", Attr::Int(2))]);
+    let w = n.constant(&[48, 2, 3, 3]);
+    let grouped = n.node("Conv", &[x, w], &[("group", Attr::Int(16))]);
     let w = n.constant(&[8, 32, 3, 3]);
     let size = n.node("GlobalAveragePool", &[x], &[]);
     let size = n.node("ReduceMean", &[size], &[("keepdims", Attr::Int(1))]);
@@ -435,7 +550,11 @@ fn the_rest_stays_as_it_was() {
     let x = n.g.inputs[0];
     let c = n.conv(x, square(32, 64, 3, 1, 1));
     let rows = n.node("Concat", &[x, x], &[("axis", Attr::Int(2))]);
-    let halves = n.node("Split", &[x], &[("axis", Attr::Int(3)), ("split", Attr::Ints(vec![12]))]);
+    let halves = n.node(
+        "Split",
+        &[x],
+        &[("axis", Attr::Int(3)), ("split", Attr::Ints(vec![12]))],
+    );
     let turned = n.node("Transpose", &[x], &[("perm", Attr::Ints(vec![0, 1, 3, 2]))]);
     let five = n.reshape(x, &[1, 4, 8, 12, 12]);
     let five = n.node("Transpose", &[five], &[("perm", Attr::Ints(vec![0, 2, 1, 4, 3]))]);
@@ -445,4 +564,21 @@ fn the_rest_stays_as_it_was() {
     let more = ends.map(|v| n.node("Relu", &[v], &[]));
     let g = n.finish(&[&more[..], &[c]].concat());
     check(&g, &random(&[1, 32, 12, 12]), 1, "other axes");
+}
+
+/// The same with blocks of 8 channels where there are wider ones, and without any.
+#[test]
+fn narrower_blocks_match_too() {
+    if std::env::var_os("FORJA_BLOCKS").is_some() || blocks().is_none() {
+        return;
+    }
+    for most in ["8", "0"] {
+        let mut all = std::process::Command::new(std::env::current_exe().unwrap());
+        let all = all.env("FORJA_BLOCKS", most).output().unwrap();
+        let text = String::from_utf8_lossy(&all.stdout);
+        assert!(
+            all.status.success() && text.contains("test result: ok. 7 passed"),
+            "FORJA_BLOCKS={most}: {text}"
+        );
+    }
 }
