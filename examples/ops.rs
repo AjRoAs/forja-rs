@@ -223,6 +223,9 @@ fn main() -> Result<(), forja::Error> {
         }
         let rng = &mut Rng::new(12);
         for n in [1024, 2048, 4096] {
+            if !b.family(&[&format!("matmul {n}"), &format!("matmul f16 {n}")]) {
+                continue;
+            }
             let (p, q) = (r(&[n, n], rng), r(&[n, n], rng));
             b.run(&format!("matmul {n}"), || p.matmul(&q));
             if n < 4096 {
@@ -230,26 +233,36 @@ fn main() -> Result<(), forja::Error> {
                 b.run(&format!("matmul f16 {n}"), || p.matmul(&q));
             }
         }
-        let (x, w) = (r(&[16, 1024, 1024], rng), r(&[1024, 4096], rng));
-        b.run("matmul linear 16x1024, 1024 to 4096", || x.matmul(&w));
-        let (xh, wh) = (x.to_dtype(DType::F16), w.to_dtype(DType::F16));
-        b.run("matmul f16 linear 16x1024, 1024 to 4096", || xh.matmul(&wh));
-        let (p, q) = (r(&[4096, 4096], rng), r(&[4096, 1], rng));
-        b.run("matmul matrix by vector 4096", || p.matmul(&q));
-        let (p, q) = (r(&[4096, 64, 64], rng), r(&[4096, 64, 64], rng));
-        b.run("matmul batch 4096 of 64", || p.matmul(&q));
-        let q = r(&[8, 16, 1024, 64], rng);
-        let (k, v) = (r(&[8, 16, 1024, 64], rng), r(&[8, 16, 1024, 64], rng));
-        let kt = k.transpose(-1, -2) + 0.0;
-        b.run("matmul scores 8x16 heads, 1024", || q.matmul(&kt));
-        b.run("attention 8x16 heads, 1024", || {
-            nn::attention(&q, &k, &v, None, false, None)
-        });
-        b.run("attention causal 8x16 heads, 1024", || {
-            nn::attention(&q, &k, &v, None, true, None)
-        });
-        let (a, c) = (r(&[1 << 24], rng), r(&[1 << 24], rng));
-        b.run("matmul dot 16.8M", || a.dot(&c));
+        if b.family(&["matmul linear", "matmul f16 linear"]) {
+            let (x, w) = (r(&[16, 1024, 1024], rng), r(&[1024, 4096], rng));
+            b.run("matmul linear 16x1024, 1024 to 4096", || x.matmul(&w));
+            let (xh, wh) = (x.to_dtype(DType::F16), w.to_dtype(DType::F16));
+            b.run("matmul f16 linear 16x1024, 1024 to 4096", || xh.matmul(&wh));
+        }
+        if b.family(&["matmul matrix"]) {
+            let (p, q) = (r(&[4096, 4096], rng), r(&[4096, 1], rng));
+            b.run("matmul matrix by vector 4096", || p.matmul(&q));
+        }
+        if b.family(&["matmul batch"]) {
+            let (p, q) = (r(&[4096, 64, 64], rng), r(&[4096, 64, 64], rng));
+            b.run("matmul batch 4096 of 64", || p.matmul(&q));
+        }
+        if b.family(&["matmul scores", "attention"]) {
+            let q = r(&[8, 16, 1024, 64], rng);
+            let (k, v) = (r(&[8, 16, 1024, 64], rng), r(&[8, 16, 1024, 64], rng));
+            let kt = k.transpose(-1, -2) + 0.0;
+            b.run("matmul scores 8x16 heads, 1024", || q.matmul(&kt));
+            b.run("attention 8x16 heads, 1024", || {
+                nn::attention(&q, &k, &v, None, false, None)
+            });
+            b.run("attention causal 8x16 heads, 1024", || {
+                nn::attention(&q, &k, &v, None, true, None)
+            });
+        }
+        if b.family(&["matmul dot"]) {
+            let (a, c) = (r(&[1 << 24], rng), r(&[1 << 24], rng));
+            b.run("matmul dot 16.8M", || a.dot(&c));
+        }
     });
 
     let o = ConvOptions::default;
@@ -342,53 +355,63 @@ fn main() -> Result<(), forja::Error> {
             return;
         }
         let rng = &mut Rng::new(13);
-        let (x, w) = (r(&[4, 256, 64, 64], rng), r(&[256, 128, 4, 4], rng));
-        b.run("conv2d transposed 4x4 stride 2", || {
-            x.conv_transpose(&w, &o().padding(&[1, 1]).stride(&[2, 2]))
-        });
-        let x = r(&[16, 64, 224, 224], rng);
-        let pool = |k: usize| PoolOptions {
-            stride: vec![2, 2],
-            ..PoolOptions::new(&[k, k])
-        };
-        b.run("pool max 2x2", || x.max_pool(&pool(2)));
-        b.run("pool max 3x3 stride 2", || x.max_pool(&pool(3)));
-        b.run("pool avg 2x2", || x.avg_pool(&pool(2)));
-        b.run("pool global average", || x.adaptive_avg_pool(&[1, 1]));
-        let (s, t) = (r(&[64], rng), r(&[64], rng));
-        b.run("norm group_norm 32", || {
-            nn::group_norm_scaled(&x, 32, 1e-5, &s, &t)
-        });
-        use forja::{Coordinates, Interpolation, Nearest, Resize};
-        let twice = |m: Interpolation, c: Coordinates| {
-            let o = Resize::new(m, c);
-            x.resize_axes(&[(2, 448, None), (3, 448, None)], &o)
-        };
-        b.run("resize nearest x2", || {
-            twice(
-                Interpolation::Nearest(Nearest::Floor),
-                Coordinates::Asymmetric,
-            )
-        });
-        b.run("resize bilinear x2", || {
-            twice(Interpolation::Linear, Coordinates::HalfPixel)
-        });
-        b.run("resize bicubic x2", || {
-            twice(Interpolation::Cubic(-0.75), Coordinates::HalfPixel)
-        });
-        b.run("move pixel_shuffle", || x.pixel_shuffle(2) + 0.0);
-        b.run("move permute NCHW to NHWC", || {
-            x.permute(&[0, 2, 3, 1]) + 0.0
-        });
+        if b.family(&["conv2d transposed"]) {
+            let (x, w) = (r(&[4, 256, 64, 64], rng), r(&[256, 128, 4, 4], rng));
+            b.run("conv2d transposed 4x4 stride 2", || {
+                x.conv_transpose(&w, &o().padding(&[1, 1]).stride(&[2, 2]))
+            });
+        }
+        if b.family(&["pool", "norm", "resize", "move"]) {
+            let x = r(&[16, 64, 224, 224], rng);
+            let pool = |k: usize| PoolOptions {
+                stride: vec![2, 2],
+                ..PoolOptions::new(&[k, k])
+            };
+            b.run("pool max 2x2", || x.max_pool(&pool(2)));
+            b.run("pool max 3x3 stride 2", || x.max_pool(&pool(3)));
+            b.run("pool avg 2x2", || x.avg_pool(&pool(2)));
+            b.run("pool global average", || x.adaptive_avg_pool(&[1, 1]));
+            let (s, t) = (r(&[64], rng), r(&[64], rng));
+            b.run("norm group_norm 32", || {
+                nn::group_norm_scaled(&x, 32, 1e-5, &s, &t)
+            });
+            use forja::{Coordinates, Interpolation, Nearest, Resize};
+            let twice = |m: Interpolation, c: Coordinates| {
+                let o = Resize::new(m, c);
+                x.resize_axes(&[(2, 448, None), (3, 448, None)], &o)
+            };
+            b.run("resize nearest x2", || {
+                twice(
+                    Interpolation::Nearest(Nearest::Floor),
+                    Coordinates::Asymmetric,
+                )
+            });
+            b.run("resize bilinear x2", || {
+                twice(Interpolation::Linear, Coordinates::HalfPixel)
+            });
+            b.run("resize bicubic x2", || {
+                twice(Interpolation::Cubic(-0.75), Coordinates::HalfPixel)
+            });
+            b.run("move pixel_shuffle", || x.pixel_shuffle(2) + 0.0);
+            b.run("move permute NCHW to NHWC", || {
+                x.permute(&[0, 2, 3, 1]) + 0.0
+            });
+        }
 
-        let lstm = nn::Lstm::new(512, 512, 2, true, rng, &d);
-        let x = r(&[16, 256, 512], rng);
-        b.run("recurrent LSTM 2x512 bidirectional", || lstm.run(&x).0);
-        let audio = r(&[8, 480_000], rng);
-        let w = Tensor::hann_window(400, true, &d);
-        b.run("fft STFT 8x30 s", || audio.stft(400, 160, Some(&w), true));
-        let z = r(&[4096, 1024, 2], rng);
-        b.run("fft complex 4096x1024", || z.dft(1, None, false, false));
+        if b.family(&["recurrent LSTM 2x512"]) {
+            let lstm = nn::Lstm::new(512, 512, 2, true, rng, &d);
+            let x = r(&[16, 256, 512], rng);
+            b.run("recurrent LSTM 2x512 bidirectional", || lstm.run(&x).0);
+        }
+        if b.family(&["fft STFT"]) {
+            let audio = r(&[8, 480_000], rng);
+            let w = Tensor::hann_window(400, true, &d);
+            b.run("fft STFT 8x30 s", || audio.stft(400, 160, Some(&w), true));
+        }
+        if b.family(&["fft complex 4096"]) {
+            let z = r(&[4096, 1024, 2], rng);
+            b.run("fft complex 4096x1024", || z.dft(1, None, false, false));
+        }
         let a = r(&[1024, 1024], rng);
         let spd = &a.matmul(&a.transpose(-1, -2)) + &(Tensor::eye(1024, &d) * 1024.0);
         let v = r(&[1024, 1], rng);
@@ -464,17 +487,19 @@ fn main() -> Result<(), forja::Error> {
     b.run("grad layer_norm", || {
         gradient(&x, nn::layer_norm_scaled(&x, 1e-5, &s, Some(&t)).square())
     });
-    let logits = r(&[2048, 32000], rng).requires_grad();
-    let y: Vec<u32> = (0..2048).map(|i| i * 7919 % 32000).collect();
-    b.run("grad cross_entropy 2048x32000", || {
-        logits
-            .cross_entropy(&y)
-            .backward()
-            .get(&logits)
-            .unwrap()
-            .clone()
-    });
-    let img = r(&[16, 64, 112, 112], rng).requires_grad();
-    b.run("grad max_pool 2x2", || gradient(&img, img.max_pool2d(2, 2)));
+    if b.family(&["grad cross_entropy"]) {
+        let logits = r(&[2048, 32000], rng).requires_grad();
+        let y: Vec<u32> = (0..2048).map(|i| i * 7919 % 32000).collect();
+        b.run("grad cross_entropy 2048x32000", || {
+            logits
+                .cross_entropy(&y)
+                .backward()
+                .get(&logits)
+                .unwrap()
+                .clone()
+        });
+        let img = r(&[16, 64, 112, 112], rng).requires_grad();
+        b.run("grad max_pool 2x2", || gradient(&img, img.max_pool2d(2, 2)));
+    }
     Ok(())
 }

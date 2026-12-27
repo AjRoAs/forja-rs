@@ -130,8 +130,8 @@ resize bicubic x2	3.0123
 move pixel_shuffle	1.0938
 move permute NCHW to NHWC	1.2561
 recurrent LSTM 2x512 bidirectional	10.5480
-fft STFT 8x30 s	0.4637
-fft complex 4096x1024	0.1800
+fft STFT 8x30 s	0.4632
+fft complex 4096x1024	0.1794
 linalg cholesky 1024	0.3097
 linalg solve 1024	1.5332
 linalg lu 1024	1.4231
@@ -377,25 +377,25 @@ matmul thin 4096x32x4096	0.1746
 matmul long inner 32x65536x32	0.0796
 matmul i32 1024	0.2025
 loss mse	0.0356
-loss l1	0.0355
+loss l1	0.0346
 loss huber	0.0357
-loss smooth_l1	0.0356
-loss gaussian_nll	0.1324
-loss poisson_nll	0.0357
+loss smooth_l1	0.0347
+loss gaussian_nll	0.1317
+loss poisson_nll	0.0347
 loss bce	0.0489
-loss bce_with_logits	0.0399
+loss bce_with_logits	0.0397
 loss kl_div	0.0375
-loss cross_entropy	0.0357
-loss cross_entropy smoothed	0.0419
-loss cross_entropy soft targets	0.0489
+loss cross_entropy	0.0354
+loss cross_entropy smoothed	0.0418
+loss cross_entropy soft targets	0.0479
 loss nll	0.0126
-loss hinge_embedding	0.0356
+loss hinge_embedding	0.0346
 loss soft_margin	0.0398
 loss margin_ranking	0.0104
 loss multi_margin	0.0274
-loss triplet_margin	0.1423
+loss triplet_margin	0.1417
 loss cosine_embedding	0.0622
-loss CTC 16x500, 50 labels	0.2315
+loss CTC 16x500, 50 labels	0.1608
 grad loss mse	0.1583
 grad loss l1	0.1726
 grad loss huber	0.1725
@@ -406,7 +406,7 @@ grad loss bce	0.1767
 grad loss bce_with_logits	0.1811
 grad loss kl_div	0.1732
 grad loss cross_entropy	0.1000
-grad loss cross_entropy smoothed	0.1002
+grad loss cross_entropy smoothed	0.1000
 grad loss cross_entropy soft targets	0.2298
 grad loss nll	0.0418
 grad loss hinge_embedding	0.1714
@@ -414,8 +414,8 @@ grad loss soft_margin	0.1779
 grad loss margin_ranking	0.0165
 grad loss multi_margin	0.0598
 grad loss triplet_margin	0.3010
-grad loss cosine_embedding	0.2127
-grad loss CTC 16x500, 50 labels	0.5334
+grad loss cosine_embedding	0.2094
+grad loss CTC 16x500, 50 labels	0.4750
 grad loss CTC 16x500x32, 100 labels	0.4737
 grad loss CTC 1x1500x32, 200 labels	1.2190
 grad loss CTC 16x250x5000, 50 labels	2.5774

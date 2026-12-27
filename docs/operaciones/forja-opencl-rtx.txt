@@ -334,7 +334,7 @@ resize bilinear half	0.6693
 resize bilinear antialias half	0.6744
 recurrent GRU 2x512 bidirectional	9.5578
 recurrent RNN 2x512 bidirectional	6.9633
-recurrent GRU 2x1024 bidirectional	40.4900
+recurrent GRU 2x1024 bidirectional	40.4383
 recurrent LSTM 2x1024 bidirectional	69.9012
 recurrent LSTM 1x128 batch 1	0.1579
 conv2d groups 32 3x3 16x256x56x56	0.2845
@@ -397,26 +397,26 @@ loss triplet_margin	0.1482
 loss cosine_embedding	0.0767
 loss CTC 16x500, 50 labels	0.2293
 grad loss mse	0.1654
-grad loss l1	0.1732
-grad loss huber	0.1740
-grad loss smooth_l1	0.1765
+grad loss l1	0.1730
+grad loss huber	0.1736
+grad loss smooth_l1	0.1743
 grad loss gaussian_nll	0.2611
 grad loss poisson_nll	0.1760
 grad loss bce	0.1754
 grad loss bce_with_logits	0.1813
-grad loss kl_div	0.1735
+grad loss kl_div	0.1734
 grad loss cross_entropy	0.0998
-grad loss cross_entropy smoothed	0.1033
-grad loss cross_entropy soft targets	0.2294
-grad loss nll	0.0437
+grad loss cross_entropy smoothed	0.1015
+grad loss cross_entropy soft targets	0.2289
+grad loss nll	0.0397
 grad loss hinge_embedding	0.1728
-grad loss soft_margin	0.1761
-grad loss margin_ranking	0.0192
-grad loss multi_margin	0.0623
-grad loss triplet_margin	0.3144
+grad loss soft_margin	0.1753
+grad loss margin_ranking	0.0169
+grad loss multi_margin	0.0593
+grad loss triplet_margin	0.3102
 grad loss cosine_embedding	0.2345
-grad loss CTC 16x500, 50 labels	0.5495
-grad loss CTC 16x500x32, 100 labels	0.4901
+grad loss CTC 16x500, 50 labels	0.4809
+grad loss CTC 16x500x32, 100 labels	0.4898
 grad loss CTC 1x1500x32, 200 labels	1.2290
 grad loss CTC 16x250x5000, 50 labels	2.5883
 grad loss RNN-T 8x200x512, 40 labels	4.2822

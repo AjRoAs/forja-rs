@@ -374,18 +374,22 @@ fn layers(b: &Bench, d: &Device) {
         });
     }
     if b.family(&["recurrent"]) {
-        let x = r(&[16, 256, 512], rng);
-        let gru = nn::Gru::new(512, 512, 2, true, rng, d);
-        b.run("recurrent GRU 2x512 bidirectional", || gru.run(&x, None).0);
-        let rnn = nn::Rnn::new(512, 512, 2, true, rng, d);
-        b.run("recurrent RNN 2x512 bidirectional", || rnn.run(&x, None).0);
-        let wide = r(&[16, 256, 1024], rng);
-        let gru = nn::Gru::new(1024, 1024, 2, true, rng, d);
-        b.run("recurrent GRU 2x1024 bidirectional", || {
-            gru.run(&wide, None).0
-        });
-        let lstm = nn::Lstm::new(1024, 1024, 2, true, rng, d);
-        b.run("recurrent LSTM 2x1024 bidirectional", || lstm.run(&wide).0);
+        if b.family(&["recurrent GRU 2x512", "recurrent RNN"]) {
+            let few = r(&[16, 256, 512], rng);
+            let gru = nn::Gru::new(512, 512, 2, true, rng, d);
+            b.run("recurrent GRU 2x512 bidirectional", || gru.run(&few, None).0);
+            let rnn = nn::Rnn::new(512, 512, 2, true, rng, d);
+            b.run("recurrent RNN 2x512 bidirectional", || rnn.run(&few, None).0);
+        }
+        if b.family(&["recurrent GRU 2x1024", "recurrent LSTM 2x1024"]) {
+            let wide = r(&[16, 256, 1024], rng);
+            let gru = nn::Gru::new(1024, 1024, 2, true, rng, d);
+            b.run("recurrent GRU 2x1024 bidirectional", || {
+                gru.run(&wide, None).0
+            });
+            let lstm = nn::Lstm::new(1024, 1024, 2, true, rng, d);
+            b.run("recurrent LSTM 2x1024 bidirectional", || lstm.run(&wide).0);
+        }
         let lstm = nn::Lstm::new(80, 128, 1, false, rng, d);
         let x = r(&[1, 100, 80], rng);
         b.run("recurrent LSTM 1x128 batch 1", || lstm.run(&x).0);
@@ -527,29 +531,37 @@ fn products(b: &Bench, d: &Device) {
         });
     }
     if b.family(&["attention", "matmul"]) {
-        let q = r(&[8, 16, 1024, 64], rng);
-        let hide = Tensor::tril_mask(1024, 1024, 0, d);
-        b.run("attention masked 8x16 heads, 1024", || {
-            nn::attention(&q, &q, &q, Some(&hide), false, None)
-        });
-        let one = r(&[1, 16, 1, 64], rng);
-        let past = r(&[1, 16, 2048, 64], rng);
-        b.run("attention 1 token against 2048", || {
-            nn::attention(&one, &past, &past, None, false, None)
-        });
-        let (x, w) = (r(&[1, 4096], rng), r(&[4096, 4096], rng));
-        b.run("matmul vector by matrix 4096", || x.matmul(&w));
-        let (x, w) = (r(&[4096, 32], rng), r(&[32, 4096], rng));
-        b.run("matmul thin 4096x32x4096", || x.matmul(&w));
-        let (x, w) = (r(&[32, 65536], rng), r(&[65536, 32], rng));
-        b.run("matmul long inner 32x65536x32", || x.matmul(&w));
-        let whole = ids(1 << 20, 100, &[1024, 1024], d);
-        b.run("matmul i32 1024", || whole.matmul(&whole));
+        if b.family(&["attention masked"]) {
+            let q = r(&[8, 16, 1024, 64], rng);
+            let hide = Tensor::tril_mask(1024, 1024, 0, d);
+            b.run("attention masked 8x16 heads, 1024", || {
+                nn::attention(&q, &q, &q, Some(&hide), false, None)
+            });
+        }
+        if b.family(&["attention 1 token"]) {
+            let one = r(&[1, 16, 1, 64], rng);
+            let past = r(&[1, 16, 2048, 64], rng);
+            b.run("attention 1 token against 2048", || {
+                nn::attention(&one, &past, &past, None, false, None)
+            });
+        }
+        if b.family(&["matmul vector"]) {
+            let (x, w) = (r(&[1, 4096], rng), r(&[4096, 4096], rng));
+            b.run("matmul vector by matrix 4096", || x.matmul(&w));
+        }
+        if b.family(&["matmul thin", "matmul long", "matmul i32"]) {
+            let (x, w) = (r(&[4096, 32], rng), r(&[32, 4096], rng));
+            b.run("matmul thin 4096x32x4096", || x.matmul(&w));
+            let (x, w) = (r(&[32, 65536], rng), r(&[65536, 32], rng));
+            b.run("matmul long inner 32x65536x32", || x.matmul(&w));
+            let whole = ids(1 << 20, 100, &[1024, 1024], d);
+            b.run("matmul i32 1024", || whole.matmul(&whole));
+        }
     }
 }
 
 fn losses(b: &Bench, d: &Device) {
-    if !b.family(&["loss", "grad"]) {
+    if !b.family(&["loss", "grad loss"]) {
         return;
     }
     let rng = &mut Rng::new(8);

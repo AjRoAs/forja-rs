@@ -333,10 +333,10 @@ move fold 3x3	1.2760
 resize bilinear half	1.1908
 resize bilinear antialias half	1.1938
 recurrent GRU 2x512 bidirectional	8.8595
-recurrent RNN 2x512 bidirectional	5.3880
+recurrent RNN 2x512 bidirectional	5.3855
 recurrent GRU 2x1024 bidirectional	34.3783
 recurrent LSTM 2x1024 bidirectional	70.5924
-recurrent LSTM 1x128 batch 1	0.1227
+recurrent LSTM 1x128 batch 1	0.1212
 conv2d groups 32 3x3 16x256x56x56	2.0592
 conv2d 5x5 8x64x128x128	2.4396
 conv2d small 3x3 1x1x28x28	0.0133
@@ -349,7 +349,7 @@ sample grid bicubic	11.2141
 sample affine_grid 8x256x256	0.7820
 sample roi_align 1000 boxes	0.2049
 sample nms 1000 boxes	0.0772
-fft inverse 4096x1024	0.1792
+fft inverse 4096x1024	0.1763
 fft real 4096x1024	0.0326
 fft real inverse 4096x1024	0.0327
 fft complex 1024x1000	0.0201
@@ -380,7 +380,7 @@ loss mse	0.0334
 loss l1	0.0326
 loss huber	0.0325
 loss smooth_l1	0.0335
-loss gaussian_nll	0.1330
+loss gaussian_nll	0.1314
 loss poisson_nll	0.0324
 loss bce	0.0465
 loss bce_with_logits	0.0394
@@ -390,32 +390,32 @@ loss cross_entropy smoothed	0.0479
 loss cross_entropy soft targets	0.0754
 loss nll	0.0101
 loss hinge_embedding	0.0324
-loss soft_margin	0.0447
+loss soft_margin	0.0397
 loss margin_ranking	0.0098
 loss multi_margin	0.0263
 loss triplet_margin	0.1391
 loss cosine_embedding	0.0622
-loss CTC 16x500, 50 labels	0.1749
+loss CTC 16x500, 50 labels	0.1125
 grad loss mse	0.1562
-grad loss l1	0.1719
+grad loss l1	0.1706
 grad loss huber	0.1709
-grad loss smooth_l1	0.1760
+grad loss smooth_l1	0.1722
 grad loss gaussian_nll	0.2581
-grad loss poisson_nll	0.1742
-grad loss bce	0.1764
+grad loss poisson_nll	0.1713
+grad loss bce	0.1729
 grad loss bce_with_logits	0.1753
 grad loss kl_div	0.1699
 grad loss cross_entropy	0.1002
-grad loss cross_entropy smoothed	0.1066
+grad loss cross_entropy smoothed	0.1034
 grad loss cross_entropy soft targets	0.2467
 grad loss nll	0.0327
-grad loss hinge_embedding	0.1717
-grad loss soft_margin	0.1752
+grad loss hinge_embedding	0.1712
+grad loss soft_margin	0.1720
 grad loss margin_ranking	0.0118
 grad loss multi_margin	0.0561
 grad loss triplet_margin	0.2951
 grad loss cosine_embedding	0.1954
-grad loss CTC 16x500, 50 labels	0.4278
+grad loss CTC 16x500, 50 labels	0.3666
 grad loss CTC 16x500x32, 100 labels	0.3643
 grad loss CTC 1x1500x32, 200 labels	1.0063
 grad loss CTC 16x250x5000, 50 labels	2.4604
@@ -427,7 +427,7 @@ grad conv2d transposed 4x4 stride 2	0.6062
 grad grid_sample	0.3377
 grad attention 4x8 heads, 512	1.5602
 grad embedding	0.3176
-grad LSTM 1x128, 16x64	0.2024
+grad LSTM 1x128, 16x64	0.2013
 grad GRU 1x128, 16x64	0.1521
 optim SGD momentum 16.8M	0.8639
 optim Adam 16.8M	1.2144
