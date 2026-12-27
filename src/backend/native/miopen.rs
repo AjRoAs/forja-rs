@@ -1,0 +1,228 @@
+//! Optional HIP Winograd convolutions. MIOpen's single kernel does not send the
+//! transformed image and products through system memory on an integrated GPU.
+//! ABI: ROCm 7.2, miopen/miopen.h, Find mode with zero workspace.
+use super::*;
+use crate::backend::dynlib::{self, api};
+use std::ffi::{c_int, c_void};
+use std::path::PathBuf;
+
+type Obj = *mut c_void;
+type Create = unsafe extern "C" fn(*mut Obj) -> c_int;
+type Destroy = unsafe extern "C" fn(Obj) -> c_int;
+type Find = unsafe extern "C" fn(
+    Obj,
+    Obj,
+    Obj,
+    Obj,
+    Obj,
+    Obj,
+    Obj,
+    Obj,
+    c_int,
+    *mut c_int,
+    *mut Perf,
+    Obj,
+    usize,
+    bool,
+) -> c_int;
+type Run = unsafe extern "C" fn(
+    Obj,
+    *const f32,
+    Obj,
+    Obj,
+    Obj,
+    Obj,
+    Obj,
+    c_int,
+    *const f32,
+    Obj,
+    Obj,
+    Obj,
+    usize,
+) -> c_int;
+
+/// miopenConvAlgoPerf_t. Its first field is a union of three C enums.
+#[derive(Default)]
+#[repr(C)]
+struct Perf {
+    algorithm: c_int,
+    time: f32,
+    workspace: usize,
+}
+
+api!(Functions {
+    create = "miopenCreate": Create,
+    destroy = "miopenDestroy": Destroy,
+    tensor = "miopenCreateTensorDescriptor": Create,
+    free_tensor = "miopenDestroyTensorDescriptor": Destroy,
+    shape = "miopenSet4dTensorDescriptor": unsafe extern "C" fn(Obj, c_int, c_int, c_int, c_int, c_int) -> c_int,
+    conv = "miopenCreateConvolutionDescriptor": Create,
+    free_conv = "miopenDestroyConvolutionDescriptor": Destroy,
+    init = "miopenInitConvolutionDescriptor": unsafe extern "C" fn(Obj, c_int, c_int, c_int, c_int, c_int, c_int, c_int) -> c_int,
+    attribute = "miopenSetConvolutionAttribute": unsafe extern "C" fn(Obj, c_int, c_int) -> c_int,
+    forward = "miopenFindConvolutionForwardAlgorithm": Find,
+    input = "miopenFindConvolutionBackwardDataAlgorithm": Find,
+    run_forward = "miopenConvolutionForward": Run,
+    run_input = "miopenConvolutionBackwardData": Run,
+});
+
+struct Object(Obj, Destroy);
+impl Object {
+    fn new(create: Create, destroy: Destroy) -> Option<Self> {
+        let mut obj = std::ptr::null_mut();
+        // SAFETY: writable out pointer; take ownership only after success.
+        (unsafe { create(&mut obj) } == 0).then(|| Self(obj, destroy))
+    }
+}
+impl Drop for Object {
+    fn drop(&mut self) {
+        // SAFETY: paired with its constructor, once, while the library is loaded.
+        unsafe { (self.1)(self.0) };
+    }
+}
+
+struct State {
+    handle: Object,
+    solutions: HashMap<(Convolution, Pass), bool>,
+}
+// SAFETY: one handle per device, mutex-serialized, with the device current on each call.
+unsafe impl Send for State {}
+
+pub struct Dnn {
+    f: Functions,
+    state: Mutex<State>,
+}
+
+impl Dnn {
+    pub(super) fn open() -> Option<Self> {
+        let root = std::env::var_os("ROCM_PATH").or_else(|| std::env::var_os("HIP_PATH"));
+        let root = root.map_or_else(|| PathBuf::from("/opt/rocm"), PathBuf::from);
+        let name = "libMIOpen.so.1";
+        let paths = [
+            root.join("lib").join(name),
+            root.join("core/lib").join(name),
+            name.into(),
+        ];
+        let f = Functions::load(dynlib::open("MIOPEN", &paths).ok()?).ok()?;
+        let handle = Object::new(f.create, f.destroy)?;
+        Some(Self {
+            f,
+            state: Mutex::new(State {
+                handle,
+                solutions: HashMap::new(),
+            }),
+        })
+    }
+
+    fn tensor(&self, shape: [usize; 4]) -> Option<Object> {
+        let t = Object::new(self.f.tensor, self.f.free_tensor)?;
+        let [n, c, h, w] = shape.map(|d| d as c_int);
+        // SAFETY: live descriptor, contiguous NCHW, miopenFloat = 1. Length checked by accepts.
+        (unsafe { (self.f.shape)(t.0, 1, n, c, h, w) } == 0).then_some(t)
+    }
+
+    fn run(&self, c: &Convolution, pass: Pass, [a, b, out]: [u64; 3]) -> Option<()> {
+        let mut state = lock(&self.state);
+        let handle = state.handle.0;
+        let key = (*c, pass);
+        if state.solutions.get(&key) == Some(&false) {
+            return None;
+        }
+        let f = &self.f;
+        let [_, h, w] = c.size;
+        let [_, oh, ow] = c.windows()?;
+        let k = c.kernel[1];
+        let x = self.tensor([c.n, c.c, h, w])?;
+        let weight = self.tensor([c.out, c.c, k, k])?;
+        let y = self.tensor([c.n, c.out, oh, ow])?;
+        let conv = Object::new(f.conv, f.free_conv)?;
+        let pad = (k / 2) as c_int;
+        let stride = c.stride[1] as c_int;
+        // SAFETY: live descriptor, cross-correlation and unit dilation;
+        // MIOPEN_CONVOLUTION_ATTRIB_DETERMINISTIC = 1.
+        unsafe {
+            if (f.init)(conv.0, 0, pad, pad, stride, stride, 1, 1) != 0
+                || (f.attribute)(conv.0, 1, 1) != 0
+            {
+                return None;
+            }
+        }
+        let (find, run, src, dst) = match pass {
+            Pass::Forward => (f.forward, f.run_forward, x.0, y.0),
+            Pass::InputGrad => (f.input, f.run_input, y.0, x.0),
+            Pass::WeightGrad => return None,
+        };
+        const WINOGRAD: c_int = 3;
+        let null = std::ptr::null_mut();
+        // Find registers the solver on this handle. Immediate mode misses stride 2
+        // when the installation lacks a precomputed solver database.
+        let usable = state.solutions.entry(key).or_insert_with(|| {
+            let mut perf = Perf::default();
+            let mut count = 0;
+            // SAFETY: live buffers matching the descriptors, one result slot. No workspace.
+            let status = unsafe {
+                find(
+                    handle, src, a as Obj, weight.0, b as Obj, conv.0, dst, out as Obj, 1,
+                    &mut count, &mut perf, null, 0, false,
+                )
+            };
+            status == 0 && count == 1 && perf.algorithm == WINOGRAD && perf.workspace == 0
+        });
+        if !*usable {
+            return None;
+        }
+        // SAFETY: same descriptors and handle as Find, host scalars live through the call.
+        let status = unsafe {
+            run(
+                handle, &1.0, src, a as Obj, weight.0, b as Obj, conv.0, WINOGRAD, &0.0, dst,
+                out as Obj, null, 0,
+            )
+        };
+        if status != 0 {
+            *usable = false;
+            return None;
+        }
+        Some(())
+    }
+}
+
+fn accepts(c: &Convolution, pass: Pass) -> bool {
+    let k = c.kernel[1];
+    let shape = match (k, c.stride) {
+        (3, [1, 1, 1]) => c.c.min(c.out) >= 64 && c.c.max(c.out) <= 384,
+        (5, [1, 1, 1]) => c.c.min(c.out) >= 64,
+        (7, [1, 2, 2]) => c.c == 3 && pass == Pass::Forward,
+        _ => false,
+    };
+    shape
+        && pass != Pass::WeightGrad
+        && c.groups == 1
+        && c.size[0] == 1
+        && c.kernel == [1, k, k]
+        && c.dilation == [1; 3]
+        && c.padding == [(0, 0), (k / 2, k / 2), (k / 2, k / 2)]
+        && c.lens().into_iter().all(|n| n <= i32::MAX as usize)
+        && c.products() >= 1 << 28
+}
+
+impl Native {
+    pub(super) fn miopen_pass(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
+        if !self.0.driver.slow_memory()
+            || !accepts(c, pass)
+            || std::env::var_os("FORJA_WINOGRAD").is_some_and(|v| v == "0")
+        {
+            return None;
+        }
+        let dnn = self.0.driver.miopen()?;
+        let out = self.alloc(c.lens()[if pass == Pass::Forward { 2 } else { 0 }]);
+        let launch = || {
+            self.0.driver.flush()?;
+            Ok(dnn.run(c, pass, [raw(a), raw(b), out.mem]))
+        };
+        self.check(
+            "MIOpen",
+            self.timed(false, || "MIOpen Winograd".into(), launch),
+        )?;
+        Some(Arc::new(out))
+    }
+}

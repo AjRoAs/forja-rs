@@ -15,6 +15,7 @@ mod decoder;
 mod early;
 mod factor;
 mod cudnn;
+mod miopen;
 mod fused;
 pub(super) use fused::{binary_text, unary_text, whole_text};
 mod half;
@@ -396,6 +397,10 @@ pub trait Driver: Send + Sync {
     }
     /// The library for convolutions, if the machine has one.
     fn dnn(&self) -> Option<&cudnn::Dnn> {
+        None
+    }
+    /// Optional HIP library for Winograd convolutions.
+    fn miopen(&self) -> Option<&miopen::Dnn> {
         None
     }
     /// Its instruction for products in half precision, which the kernels of [`units`] use.

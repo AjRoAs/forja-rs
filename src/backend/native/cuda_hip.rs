@@ -184,6 +184,7 @@ struct Gpu {
     solver: OnceLock<Option<solver::Solver>>,
     /// The same for cuDNN.
     dnn: OnceLock<Option<cudnn::Dnn>>,
+    miopen: OnceLock<Option<miopen::Dnn>>,
     early: OnceLock<Option<early::Early>>,
     staged: OnceLock<Option<staged::Staged>>,
 }
@@ -545,6 +546,7 @@ impl Gpu {
             blas: OnceLock::new(),
             solver: OnceLock::new(),
             dnn: OnceLock::new(),
+            miopen: OnceLock::new(),
             early: OnceLock::new(),
             staged: OnceLock::new(),
         })))
@@ -663,6 +665,16 @@ impl Driver for Gpu {
         }
         let _free = self.unheld();
         self.blas.get_or_init(open).as_deref()
+    }
+    fn miopen(&self) -> Option<&miopen::Dnn> {
+        if self.api != "HIP" || self.current.make().is_err() {
+            return None;
+        }
+        if let Some(known) = self.miopen.get() {
+            return known.as_ref();
+        }
+        let _free = self.unheld();
+        self.miopen.get_or_init(miopen::Dnn::open).as_ref()
     }
     fn dnn(&self) -> Option<&cudnn::Dnn> {
         if self.api != "CUDA" || self.current.make().is_err() {

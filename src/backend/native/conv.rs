@@ -131,6 +131,8 @@ impl Native {
                 Pass::InputGrad => self.cropped(&self.depthwise_pass(a, b, c.fold(), pass), c),
                 Pass::WeightGrad => self.depthwise_pass(a, &self.grown(b, c), c.fold(), pass),
             }),
+            Plan::Winograd(_) if let Some(y) = self.miopen_pass(a, b, c, pass) => Some(y),
+            Plan::Product(_) if c.kernel[1] == 7 && let Some(y) = self.miopen_pass(a, b, c, pass) => Some(y),
             Plan::Winograd(w) => Some(match pass {
                 Pass::Forward => self.winograd(a, b, &w, false),
                 Pass::InputGrad => self.winograd(a, b, &w, true),
