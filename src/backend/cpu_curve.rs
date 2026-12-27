@@ -845,6 +845,16 @@ fn one(a: Source, cost: usize, f: impl Fn(&[f32], &mut [f32]) + Sync) -> Buf {
         Source::Dense(a) => typed(a.len(), |out| {
             for_blocks_worth(out, 1, cost, |s, c| f(&a[s..s + c.len()], c))
         }),
+        // An expanded row of whole blocks needs neither a gather nor a temporary
+        // input. Split it at block boundaries, not just between entire copies.
+        Source::View(a, v) if v.strides == [0, 1] && v.sizes[1].is_multiple_of(BLOCK) => {
+            let row = &data(&a)[v.offset..][..v.sizes[1]];
+            typed(v.len(), |out| {
+                for_blocks_worth(out, BLOCK, cost, |s, c| {
+                    f(&row[s % row.len()..][..c.len()], c)
+                })
+            })
+        }
         Source::View(a, v) => buf(pending::map(&a, &v, |rows| {
             let mut near = [0.0f32; BLOCK];
             for block in rows.chunks_mut(BLOCK) {
@@ -1145,6 +1155,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn repeated_rows_are_read_in_place() {
+        let row = 3 * BLOCK;
+        let x = buf((0..row + 3).map(|i| i as f32).collect());
+        let view = View { offset: 3, sizes: vec![17, row], strides: vec![0, 1] };
+        let src = &data(&x)[3..];
+        let out = one(Source::View(x.clone(), view), 0, |input, output| {
+            assert!(src.as_ptr_range().contains(&input.as_ptr()), "copied before the operation");
+            for (dst, &v) in output.iter_mut().zip(input) {
+                *dst = -v;
+            }
+        });
+        assert!(data(&out).iter().zip(src.iter().cycle()).all(|(o, v)| *o == -*v));
     }
 
     #[test]
