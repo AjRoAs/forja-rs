@@ -654,3 +654,10 @@ const DIVIDE_WGSL: &str = "fn divide(x: f32, y: f32) -> f32 {
     let m = bitcast<u32>(r) & 0x7fffffffu;
     return select(q, fma(r, 1.0 / y, q), m - 1u < 0x7f7fffffu);
 }\n";
+
+/// Whether a whole shader of this name is compiled without checks of its indices. Only forja may use these names, which
+/// [`crate::Tensor::dispatch`] refuses. The transforms are checked in `fft/wgsl.rs`; the sizes, labels and classes of the
+/// alignments in `tensor/lattice.rs`. All of them write their local memory before they read it.
+pub(crate) fn unchecked(shader: &str) -> bool {
+    shader.starts_with("fft_local_") || matches!(shader, "ctc_lattice" | "rnnt_lattice")
+}

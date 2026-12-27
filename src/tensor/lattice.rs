@@ -182,6 +182,25 @@ struct Lattice {
     states: usize,
 }
 
+/// Writes out what a shader does with eight steps: the lines from `//each` to `//end` eight times, with the number of the step
+/// for `_E`, or from the last to the first after `//back`. Compilers leave such loops as they are, and arrays of eight values
+/// then go through memory: the steps took twice as long.
+fn in_eights(source: &str) -> String {
+    let mut parts = source.split("//");
+    let mut code = String::from(parts.next().unwrap_or_default());
+    for part in parts {
+        let line = part.split_once('\n').unwrap_or((part, ""));
+        let mut eight = |order: &mut dyn Iterator<Item = usize>| order.for_each(|e| code += &line.1.replace("_E", &format!("{e}")));
+        match line.0 {
+            "each" => eight(&mut (0..8)),
+            "back" => eight(&mut (0..8).rev()),
+            // The end of a block, or a comment.
+            _ => code += line.1,
+        }
+    }
+    code
+}
+
 impl Lattice {
     /// The losses `[batch]` of `x` and, if it is tracked, the gradients of the values `[batch, each]`.
     fn run(self, x: &Tensor, batch: usize) -> Option<(Tensor, Option<Tensor>)> {
@@ -209,14 +228,14 @@ impl Lattice {
             output: "u32",
             inputs: &["f32", "u32"],
             source: &|| match name {
-                "ctc_lattice" => include_str!("../backend/gpu/ctc_lattice.wgsl").into(),
-                _ => include_str!("../backend/gpu/rnnt_lattice.wgsl").into(),
+                "ctc_lattice" => in_eights(include_str!("../backend/gpu/ctc_lattice.wgsl")),
+                _ => in_eights(include_str!("../backend/gpu/rnnt_lattice.wgsl")),
             },
         };
         let inputs = [&x.detach(), &info];
         let all = Tensor::launch(sequences::lattice(name), &inputs, &p, &[len], DType::F32);
         let fits = batch <= 65535;
-        let shaded = || Tensor::dispatch(&shader, &inputs, &p, [batch as u32, 1, 1], &[len], DType::F32);
+        let shaded = || Tensor::dispatch_own(&shader, &inputs, &p, [batch as u32, 1, 1], &[len], DType::F32);
         let all = all.or_else(|| fits.then(shaded).flatten())?;
         let grads = keep.then(|| all.narrow(0, batch, values).reshape(&[batch, each]));
         Some((all.narrow(0, 0, batch), grads))

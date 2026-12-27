@@ -51,34 +51,34 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) j
     let d = batch + g * rows * time;
     let states = (batch * (1u + rows * time) + 3u) / 4u * 4u + g * rows * time * 4u;
     let line = batch * p[2]; let x0 = g * p[2];
-    var vb: array<f32, 8>; var vl: array<f32, 8>;
+    let blank = p[4]; let past = max(j, 1u) - 1u;
     var s = select(NONE, ONE, j == 0u); var l = NONE;
     give[j] = NONE;
     workgroupBarrier();
     for (var t0 = 0u; t0 < steps; t0 += 8u) {
-        for (var e = 0u; e < 8u; e++) {
-            if (t0 + e < steps && j <= labels) {
-                vb[e] = a[x0 + (t0 + e) * line + p[4]]; vl[e] = a[x0 + (t0 + e) * line + label];
+        //each
+        let in_E = t0 + _Eu < steps && j <= labels; let at_E = x0 + select(0u, t0 + _Eu, in_E) * line;
+        let vb_E = a[at_E + blank]; let vl_E = a[at_E + label];
+        //end
+        //each
+        let pb_E = wide(vb_E); let pl_E = wide(vl_E);
+        //end
+        //each
+        if (t0 + _Eu < steps) {
+            let t = t0 + _Eu;
+            let left = select(NONE, give[(t & 1u) * 256u + past], j > 0u);
+            let both = plus(plus(l, s), select(NONE, left, skip));
+            s = select(NONE, times(plus(s, left), pb_E), j <= labels);
+            l = select(NONE, times(both, pl_E), j < labels);
+            give[(1u - (t & 1u)) * 256u + j] = l;
+            if (keep && j <= labels) {
+                let to = states + (t * rows + j) * 4u;
+                o[to] = bitcast<u32>(s.x); o[to + 1u] = bitcast<u32>(s.y);
+                o[to + 2u] = bitcast<u32>(l.x); o[to + 3u] = bitcast<u32>(l.y);
             }
+            workgroupBarrier();
         }
-        for (var e = 0u; e < 8u; e++) {
-            let t = t0 + e;
-            if (t < steps) {
-                var left = NONE;
-                if (j > 0u) { left = give[(t & 1u) * 256u + j - 1u]; }
-                var both = plus(l, s);
-                if (skip) { both = plus(both, left); }
-                if (j <= labels) { s = times(plus(s, left), wide(vb[e])); }
-                if (j < labels) { l = times(both, wide(vl[e])); }
-                give[(1u - (t & 1u)) * 256u + j] = l;
-                if (keep && j <= labels) {
-                    let to = states + (t * rows + j) * 4u;
-                    o[to] = bitcast<u32>(s.x); o[to + 1u] = bitcast<u32>(s.y);
-                    o[to + 2u] = bitcast<u32>(l.x); o[to + 3u] = bitcast<u32>(l.y);
-                }
-                workgroupBarrier();
-            }
-        }
+        //end
     }
     give[j] = s; give[256u + j] = l;
     workgroupBarrier();
@@ -99,33 +99,33 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) j
     s = select(NONE, ONE, j == labels); l = select(NONE, ONE, j + 1u == labels);
     for (var top = end; top > 0u; top -= 8u) {
         let t0 = top - 8u;
-        var kept: array<vec4<f32>, 8>;
-        for (var e = 0u; e < 8u; e++) {
-            if (t0 + e < steps && j <= labels) {
-                vb[e] = a[x0 + (t0 + e) * line + p[4]]; vl[e] = a[x0 + (t0 + e) * line + label];
-                let at = states + ((t0 + e) * rows + j) * 4u;
-                kept[e] = bitcast<vec4<f32>>(vec4<u32>(o[at], o[at + 1u], o[at + 2u], o[at + 3u]));
-            }
-        }
-        for (var u = 0u; u < 8u; u++) {
-            let e = 7u - u; let t = t0 + e;
+        //each
+        let in_E = t0 + _Eu < steps && j <= labels; let step_E = select(0u, t0 + _Eu, in_E);
+        let vb_E = a[x0 + step_E * line + blank]; let vl_E = a[x0 + step_E * line + label];
+        let from_E = states + (step_E * rows + min(j, labels)) * 4u;
+        let raw_E = vec4<u32>(o[from_E], o[from_E + 1u], o[from_E + 2u], o[from_E + 3u]);
+        //end
+        //each
+        let kept_E = select(NONE.xyxy, bitcast<vec4<f32>>(raw_E), in_E); let pb_E = wide(vb_E); let pl_E = wide(vl_E);
+        //end
+        //back
+        {
             var part = 0.0;
-            if (t < steps) {
-                var nb = NONE; var nl = NONE;
-                if (j <= labels) { part = share(kept[e].xy, s, total); nb = times(s, wide(vb[e])); }
-                if (j < labels) {
-                    o[d + (j + 1u) * time + t] = bitcast<u32>(-share(kept[e].zw, l, total));
-                    nl = times(l, wide(vl[e]));
-                }
-                give[(t & 1u) * 256u + j] = select(nb, plus(nb, nl), skip);
+            if (t0 + _Eu < steps) {
+                let t = t0 + _Eu;
+                part = share(kept_E.xy, s, total);
+                if (j < labels) { o[d + (j + 1u) * time + t] = bitcast<u32>(-share(kept_E.zw, l, total)); }
+                let nb = select(NONE, times(s, pb_E), j <= labels);
+                let nl = select(NONE, times(l, pl_E), j < labels);
+                give[(t & 1u) * 256u + j] = plus(nb, select(NONE, nl, skip));
                 workgroupBarrier();
-                var right = NONE;
-                if (j < labels) { right = give[(t & 1u) * 256u + j + 1u]; }
+                let right = select(NONE, give[(t & 1u) * 256u + min(j + 1u, 255u)], j < labels);
                 s = plus(nb, nl);
-                if (j < labels) { l = plus(nl, right); }
+                l = select(NONE, plus(nl, right), j < labels);
             }
-            red[e * 256u + j] = part;
+            red[_Eu * 256u + j] = part;
         }
+        //end
         workgroupBarrier();
         let row = j / 32u; let n = j % 32u;
         var sum = 0.0;

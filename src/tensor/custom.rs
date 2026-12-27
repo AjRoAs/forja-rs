@@ -57,8 +57,21 @@ impl Tensor {
 
     /// Runs a whole WGSL `shader` in `groups` workgroups, for kernels that [`Tensor::launch`] cannot
     /// express because an invocation writes more than one element. `None` on devices other than
-    /// `gpu`. Not differentiable, like `launch`.
+    /// `gpu`. Not differentiable, like `launch`. Panics if the name is one of those that forja keeps for itself.
     pub fn dispatch(
+        shader: &Shader,
+        inputs: &[&Tensor],
+        params: &[u32],
+        groups: [u32; 3],
+        shape: &[usize],
+        dtype: DType,
+    ) -> Option<Tensor> {
+        assert!(!crate::backend::sequences::unchecked(shader.name), "the name {} is reserved for a shader of forja", shader.name);
+        Tensor::dispatch_own(shader, inputs, params, groups, shape, dtype)
+    }
+
+    /// [`Tensor::dispatch`] for the shaders of forja, some of which run without checks.
+    pub(crate) fn dispatch_own(
         shader: &Shader,
         inputs: &[&Tensor],
         params: &[u32],

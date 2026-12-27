@@ -938,9 +938,9 @@ impl Gpu {
     }
 
     fn pipeline(&self, key: &str, source: String) -> wgpu::ComputePipeline {
-        let fourier = key.strip_prefix("shader_").is_some_and(|k| k.starts_with(super::fft::wgsl::LOCAL));
+        let whole = key.strip_prefix("shader_").is_some_and(super::sequences::unchecked);
         let trusted = [product::PRODUCT, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES, conv::IN_PLACE];
-        let own = trusted.iter().any(|&start| key.starts_with(start)) || fourier;
+        let own = trusted.iter().any(|&start| key.starts_with(start)) || whole;
         let factor = key.starts_with(factor::FACTOR);
         // Its groups write all of their memory before they read it, and `pays` keeps it inside the matrices.
         let own = own || key.strip_prefix("custom_") == Some(small_product::NAME);
@@ -955,7 +955,7 @@ impl Gpu {
         };
         let module = if own || factor {
             let checks = wgpu::ShaderRuntimeChecks::unchecked();
-            // SAFETY: see `PRODUCT`, `FACTOR` and `LOCAL`.
+            // SAFETY: see `PRODUCT`, `FACTOR` and `sequences::unchecked`.
             unsafe { self.device.create_shader_module_trusted(desc, checks) }
         } else {
             self.device.create_shader_module(desc)

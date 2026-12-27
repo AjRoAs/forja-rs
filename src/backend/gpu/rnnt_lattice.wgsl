@@ -47,34 +47,31 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) j
     let line = rows * classes; let own = g * time * rows + j; let x0 = own * classes;
     let d = batch + own * 2u;
     let states = (batch + 1u) / 2u * 2u + (batch * time * rows + own) * 2u;
-    var vb: array<f32, 8>; var vl: array<f32, 8>;
+    let blank = p[4]; let past = max(j, 1u) - 1u; let own_row = j <= labels;
     var stay = select(NONE, ONE, j == 0u);
     give[j] = NONE;
     workgroupBarrier();
     for (var d0 = 0u; d0 < last; d0 += 8u) {
-        for (var e = 0u; e < 8u; e++) {
-            if (d0 + e >= j && d0 + e - j < steps && j <= labels) {
-                vb[e] = a[x0 + (d0 + e - j) * line + p[4]]; vl[e] = a[x0 + (d0 + e - j) * line + label];
+        //each
+        let in_E = d0 + _Eu >= j && d0 + _Eu - j < steps && own_row; let step_E = select(0u, d0 + _Eu - j, in_E);
+        let at_E = select(0u, x0 + step_E * line, in_E); let vb_E = a[at_E + blank]; let vl_E = a[at_E + label];
+        //end
+        //each
+        let pb_E = wide(vb_E); let pl_E = wide(vl_E);
+        //end
+        //each
+        if (d0 + _Eu < last) {
+            let at = d0 + _Eu;
+            let here = plus(stay, select(NONE, give[(at & 1u) * 256u + past], j > 0u));
+            if (keep && in_E) {
+                let to = states + step_E * rows * 2u;
+                o[to] = bitcast<u32>(here.x); o[to + 1u] = bitcast<u32>(here.y);
             }
+            stay = select(stay, times(here, pb_E), in_E);
+            give[(1u - (at & 1u)) * 256u + j] = select(NONE, times(here, pl_E), in_E && j < labels);
+            workgroupBarrier();
         }
-        for (var e = 0u; e < 8u; e++) {
-            let at = d0 + e;
-            if (at < last) {
-                var next = NONE;
-                if (at >= j && at - j < steps && j <= labels) {
-                    var here = stay;
-                    if (j > 0u) { here = plus(stay, give[(at & 1u) * 256u + j - 1u]); }
-                    if (keep) {
-                        let to = states + (at - j) * rows * 2u;
-                        o[to] = bitcast<u32>(here.x); o[to + 1u] = bitcast<u32>(here.y);
-                    }
-                    stay = times(here, wide(vb[e]));
-                    if (j < labels) { next = times(here, wide(vl[e])); }
-                }
-                give[(1u - (at & 1u)) * 256u + j] = next;
-                workgroupBarrier();
-            }
-        }
+        //end
     }
     give[j] = stay;
     workgroupBarrier();
@@ -97,31 +94,31 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) j
     workgroupBarrier();
     for (var top = end; top > 0u; top -= 8u) {
         let d0 = top - 8u;
-        var kept: array<vec2<f32>, 8>;
-        for (var e = 0u; e < 8u; e++) {
-            if (d0 + e >= j && d0 + e - j < steps && j <= labels) {
-                let t = d0 + e - j;
-                vb[e] = a[x0 + t * line + p[4]]; vl[e] = a[x0 + t * line + label];
-                kept[e] = bitcast<vec2<f32>>(vec2<u32>(o[states + t * rows * 2u], o[states + t * rows * 2u + 1u]));
+        //each
+        let in_E = d0 + _Eu >= j && d0 + _Eu - j < steps && own_row; let step_E = select(0u, d0 + _Eu - j, in_E);
+        let at_E = select(0u, x0 + step_E * line, in_E); let vb_E = a[at_E + blank]; let vl_E = a[at_E + label];
+        let from_E = select(0u, states + step_E * rows * 2u, in_E); let raw_E = vec2<u32>(o[from_E], o[from_E + 1u]);
+        //end
+        //each
+        let kept_E = bitcast<vec2<f32>>(raw_E); let pb_E = wide(vb_E); let pl_E = wide(vl_E);
+        //end
+        //back
+        if (d0 + _Eu < last) {
+            let at = d0 + _Eu;
+            let below = give[(1u - (at & 1u)) * 256u + min(j + 1u, 255u)];
+            var mine = NONE;
+            if (in_E) {
+                down = times(down, pb_E);
+                let next = select(NONE, times(below, pl_E), j < labels);
+                let to = d + step_E * rows * 2u;
+                o[to] = bitcast<u32>(-share(kept_E, down, total));
+                o[to + 1u] = bitcast<u32>(-share(kept_E, next, total));
+                down = plus(down, next);
+                mine = down;
             }
+            give[(at & 1u) * 256u + j] = mine;
+            workgroupBarrier();
         }
-        for (var u = 0u; u < 8u; u++) {
-            let e = 7u - u; let at = d0 + e;
-            if (at < last) {
-                var mine = NONE;
-                if (at >= j && at - j < steps && j <= labels) {
-                    var next = NONE;
-                    down = times(down, wide(vb[e]));
-                    if (j < labels) { next = times(give[(1u - (at & 1u)) * 256u + j + 1u], wide(vl[e])); }
-                    let to = d + (at - j) * rows * 2u;
-                    o[to] = bitcast<u32>(-share(kept[e], down, total));
-                    o[to + 1u] = bitcast<u32>(-share(kept[e], next, total));
-                    down = plus(down, next);
-                    mine = down;
-                }
-                give[(at & 1u) * 256u + j] = mine;
-                workgroupBarrier();
-            }
-        }
+        //end
     }
 }

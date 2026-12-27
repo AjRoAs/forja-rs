@@ -101,6 +101,15 @@ fn registered_operations_are_found_by_name() {
     }
 }
 
+/// Shaders of forja that run without checks are known by their names.
+#[test]
+#[should_panic(expected = "reserved for a shader of forja")]
+fn names_of_unchecked_shaders_are_reserved() {
+    let x = Tensor::zeros(&[1], &Device::cpu());
+    let shader = custom::Shader { name: "ctc_lattice", output: "f32", inputs: &["f32"], source: &String::new };
+    Tensor::dispatch(&shader, &[&x], &[], [1, 1, 1], &[1], DType::F32);
+}
+
 /// A whole shader whose workgroups reverse the rows of a matrix together.
 #[test]
 fn whole_shaders_run_on_the_gpu() {
