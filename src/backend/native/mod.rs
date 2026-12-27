@@ -468,6 +468,8 @@ struct Memory {
     custom: Mutex<HashMap<String, Option<usize>>>,
     /// Whether large products round `F32` operands to TF32.
     tf32: AtomicBool,
+    /// Asked for TF32, whether or not there is such a thing here: see [`Device::set_tf32`](crate::Device::set_tf32).
+    rough: AtomicBool,
     timing: Mutex<timing::Timing>,
     /// What [`stream`] made of the last activations, and where these are, or 0.
     digits: Mutex<Option<stream::Digits>>,
@@ -541,6 +543,7 @@ impl Native {
             digits_of: Default::default(),
             arrived: Default::default(),
             tf32: Default::default(),
+            rough: Default::default(),
             timing: Default::default(),
         };
         Native(Arc::new(memory), Words::default())
@@ -1140,6 +1143,7 @@ impl Backend for Native {
         // AMD's packed instructions read pairs of 16-bit values, never TF32 words.
         let can = !self.0.driver.pairs() && self.units().is_some_and(|u| u.tf32());
         self.0.tf32.store(on && can, Ordering::Relaxed);
+        self.0.rough.store(on, Ordering::Relaxed);
         can
     }
     fn tf32(&self) -> bool {

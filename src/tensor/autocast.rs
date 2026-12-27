@@ -106,7 +106,10 @@ impl Tensor {
         }
         let types = match self.half_types(weight) {
             Some(types) => types,
-            None if self.dtype() == DType::F32 && weight.dtype() == DType::F32 => [DType::F32; 2],
+            // The CPU has some in `BF16`, so it is asked with each.
+            None if self.dtype() == weight.dtype() && matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16) => {
+                [self.dtype(); 2]
+            }
             None => return None,
         };
         let tracked = !NO_GRAD.get() && (self.0.requires_grad || weight.0.requires_grad);
@@ -193,6 +196,10 @@ impl Device {
     /// about 3 decimal digits instead of 7, though sums are still made in `F32` and errors that
     /// cancel out make a long one better than that. It is off until somebody asks. PyTorch has it
     /// off for matrices and on for convolutions (`torch.backends.cudnn.allow_tf32`).
+    ///
+    /// HIP has no TF32, so there it returns false and `F32` stays exact. But large convolutions of `F16` go
+    /// from then on through the transforms of MIOpen, if it is installed, which round in `F16` as they do in
+    /// PyTorch: up to 3 times as fast, with errors of up to 5e-4 of the magnitudes added up instead of 4e-6.
     ///
     /// It holds for the whole program, since there is one device by id. Small products, `F64`, and
     /// the convolutions that forja computes faster by the method of Winograd are not affected.

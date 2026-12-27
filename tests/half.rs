@@ -839,3 +839,112 @@ fn recurrent_steps_in_tf32() {
         assert!(!units || most > 2e-5, "{name} took another way: {most}");
     }
 }
+
+/// Large convolutions, which the library of the vendor computes where there is one, by transforms in some
+/// shapes: every value near the exact one, measured by the magnitudes it adds up.
+#[test]
+fn large_half_convolutions_keep_their_digits() {
+    let _alone = alone();
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(31);
+    let o = ConvOptions::default;
+    let cases: [(&[usize], &[usize], ConvOptions); 5] = [
+        (&[2, 128, 65, 63], &[256, 128, 3, 3], o().padding(&[1, 1])),
+        (&[1, 256, 64, 64], &[256, 256, 3, 3], o()),
+        (&[8, 3, 224, 223], &[64, 3, 7, 7], o().padding(&[3, 3]).stride(&[2, 2])),
+        (&[4, 192, 56, 57], &[320, 192, 1, 1], o()),
+        (&[2, 192, 63, 64], &[256, 192, 3, 3], o().padding(&[1, 1]).stride(&[2, 2])),
+    ];
+    for (image, kernel, o) in &cases {
+        let x = &Tensor::randn(image, &mut rng, &cpu) * 0.1;
+        let w = &Tensor::randn(kernel, &mut rng, &cpu) * 0.1;
+        for ty in HALVES {
+            let (x, w) = (x.to_dtype(ty), w.to_dtype(ty));
+            let (ex, ew) = (exact(&x), exact(&w));
+            let (want, size) = no_grad(|| (ex.conv(&ew, o), ex.abs().conv(&ew.abs(), o)));
+            for dev in devices().into_iter().filter(|d| d.half_products(ty)) {
+                let (x, w) = (x.to_device(&dev), w.to_device(&dev));
+                // Asking for TF32 lets MIOpen round `F16` inside its transforms, on HIP alone. The products of
+                // rocBLAS and cuBLAS that [`sums`] allows more to are not used here.
+                for rough in [false, true] {
+                    let hip = dev.name().contains("(HIP)");
+                    if rough && !hip {
+                        continue;
+                    }
+                    dev.set_tf32(rough);
+                    let (y, report) = forja::profile::Profile::new(&dev).run(|| no_grad(|| x.conv(&w, o))).unwrap();
+                    dev.set_tf32(false);
+                    let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+                    let what = format!("{image:?} by {kernel:?} in {ty:?} on {} with {names:?}", dev.name());
+                    let sums = if rough && ty == DType::F16 { 3.0 * unit(ty) } else { 4e-6 };
+                    check(&what, &y, &want, &size, sums, unit(ty));
+                }
+            }
+        }
+    }
+}
+
+/// The CPU has instructions for `BF16`, and a small result from a long inner axis is shared out along that axis.
+/// Whole numbers come out exact, and an infinity stays in its row or its windows.
+#[test]
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+fn cpu_products_in_brain_floats_and_along_the_inner_axis() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(41);
+    let mut whole = |s: &[usize]| Tensor::randn(s, &mut rng, &cpu).round().clamp(-1.0, 1.0);
+    let native = is_x86_feature_detected!("avx512bf16");
+    let run = |f: &dyn Fn() -> Tensor| {
+        let (y, report) = forja::profile::Profile::new(&cpu).run(|| no_grad(f)).unwrap();
+        (y, report.kernels.iter().map(|k| k.kernel.clone()).collect::<Vec<_>>())
+    };
+    for [m, k, n] in [[57, 1031, 65], [28, 700, 33], [113, 16, 300]] {
+        for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
+            let a = whole(&if ta { [k, m] } else { [m, k] });
+            let b = whole(&if tb { [n, k] } else { [k, n] });
+            let want = a.to_dtype(DType::F64).matmul_transposed(&b.to_dtype(DType::F64), ta, tb);
+            let (a, b) = (a.to_dtype(DType::BF16), b.to_dtype(DType::BF16));
+            let (y, names) = run(&|| a.matmul_transposed(&b, ta, tb));
+            let what = format!("{m}x{k}x{n} {ta} {tb} with {names:?}");
+            assert_eq!(names.iter().any(|n| n == "matmul_half"), native, "{what}");
+            assert_eq!(y.to_vec(), want.to_dtype(DType::BF16).to_vec(), "{what}");
+        }
+    }
+    // One infinity and one NaN: only their rows change.
+    let (a, b) = (whole(&[60, 301]), whole(&[301, 64]));
+    let mut v = a.to_vec();
+    (v[7 * 301 + 300], v[59 * 301]) = (f32::INFINITY, f32::NAN);
+    let b = b.abs() + 1.0;
+    let half = |t: &Tensor| t.to_dtype(DType::BF16);
+    let y = half(&Tensor::from_vec(v, &[60, 301], &cpu)).matmul(&half(&b)).to_vec();
+    let want = half(&a).matmul(&half(&b)).to_vec();
+    for (i, (y, w)) in y.iter().zip(&want).enumerate() {
+        match i / 64 {
+            7 => assert_eq!(*y, f32::INFINITY, "at {i}"),
+            59 => assert!(y.is_nan(), "at {i}"),
+            _ => assert_eq!(y, w, "at {i}"),
+        }
+    }
+    let o = ConvOptions::default;
+    for (image, filters, o) in [
+        (&[2, 33, 40, 37][..], &[70, 33, 3, 3][..], o().padding(&[1, 1])),
+        (&[1, 64, 31, 95], &[29, 64, 1, 1], o()),
+        (&[1, 20, 50, 70], &[31, 20, 5, 4], o().padding(&[4, 2]).dilation(&[2, 3])),
+        (&[3, 65, 801], &[90, 65, 5], o().padding(&[2])),
+    ] {
+        let (x, w) = (whole(image), whole(filters));
+        let want = no_grad(|| x.to_dtype(DType::F64).conv(&w.to_dtype(DType::F64), &o));
+        let (x, w) = (half(&x), half(&w));
+        let (y, names) = run(&|| x.conv(&w, &o));
+        assert_eq!(names.iter().any(|n| n == "conv"), native, "{image:?} by {filters:?} with {names:?}");
+        assert_eq!(y.shape(), want.shape());
+        assert_eq!(y.to_vec(), want.to_dtype(DType::BF16).to_vec(), "{image:?} by {filters:?}");
+    }
+    for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
+        let k = 20011;
+        let a = whole(&if ta { [k, 19] } else { [19, k] });
+        let b = whole(&if tb { [35, k] } else { [k, 35] });
+        let y = a.matmul_transposed(&b, ta, tb).to_vec();
+        let (a, b) = (a.to_dtype(DType::F64), b.to_dtype(DType::F64));
+        assert_eq!(y, a.matmul_transposed(&b, ta, tb).to_dtype(DType::F32).to_vec(), "{ta} {tb}");
+    }
+}

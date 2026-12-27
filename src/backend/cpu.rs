@@ -176,6 +176,31 @@ pub(super) fn typed<T: Pod>(len: usize, fill: impl FnOnce(&mut [T])) -> Buf {
     buf(out)
 }
 
+/// A result of `len` values in `to`, `BF16` or `F32`. `f` calls what it gets with a place and the sums from there on,
+/// once for every value and from any thread.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+fn kept_sums(to: DType, len: usize, f: impl FnOnce(&(dyn Fn(usize, &[f32]) + Sync))) -> Buf {
+    let mut out = scratch(to.words(len));
+    if let Some(last) = out.last_mut() {
+        // With an odd number of halves, a part of it stays empty.
+        *last = 0.0;
+    }
+    let at = Ptr(out.as_mut_ptr());
+    f(&|from, sums| {
+        assert!(from + sums.len() <= len);
+        // SAFETY: inside the result, and every value of it is kept once.
+        unsafe {
+            if to == DType::BF16 {
+                let halves: Ptr<bf16> = Ptr(at.get().cast());
+                halves::round_bf16(sums, halves.part(from, sums.len()));
+            } else {
+                at.part(from, sums.len()).copy_from_slice(sums);
+            }
+        }
+    });
+    buf(out)
+}
+
 /// Calls `f(start, chunk)` over consecutive chunks of whole `row`-sized rows.
 pub(super) fn for_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     if out.is_empty() {
@@ -774,6 +799,53 @@ fn product<T: Pod + Send + Sync>(a: &[T], b: &[T], out: &mut [T], d: MatMul, zer
     }
 }
 
+/// Values of the inner axis for each task of [`product_by_inner`].
+const INNER: usize = 4096;
+
+/// A small result from a long inner axis, which has too few rows and columns to share out: each task multiplies a
+/// part of that axis, and the parts are added in order, so that the threads do not change the bits.
+fn product_by_inner(a: &[f32], b: &[f32], d: &MatMul, out: &mut [f32]) {
+    let &MatMul { m, k, n, ta, tb, .. } = d;
+    assert!(a.len() >= m * k && b.len() >= k * n && out.len() == m * n);
+    let tasks = k.div_ceil(INNER);
+    let mut parts = vec![0.0f32; tasks * m * n];
+    let to = Ptr(parts.as_mut_ptr());
+    // Between columns, between rows, and from one place of the inner axis to the next.
+    let (ac, ar, ak) = if ta { (m, 1, m) } else { (1, k, 1) };
+    let (bc, br, bk) = if tb { (k, 1, 1) } else { (1, n, n) };
+    threads::spread(tasks, |t| {
+        let from = t * INNER;
+        // SAFETY: the assert bounds everything; each task has a result of its own.
+        unsafe {
+            crate::gemm::gemm(
+                m,
+                n,
+                INNER.min(k - from),
+                to.get().add(t * m * n),
+                1,
+                n as isize,
+                false,
+                a.as_ptr().add(from * ak),
+                ac as isize,
+                ar as isize,
+                b.as_ptr().add(from * bk),
+                bc as isize,
+                br as isize,
+                0.0,
+                1.0,
+                false,
+                false,
+                false,
+                crate::gemm::Parallelism::None,
+            )
+        }
+    });
+    out.copy_from_slice(&parts[..m * n]);
+    for part in parts.chunks_exact(m * n).skip(1) {
+        out.iter_mut().zip(part).for_each(|(o, v)| *o += v);
+    }
+}
+
 /// `A W^T` for `m` rows of `k` values and `n` rows of weights: some rows of weights for each task, which
 /// packs only those, instead of a product that all threads share.
 fn product_by_parts(a: &[f32], w: &[f32], [m, k, n]: [usize; 3], out: &mut [f32]) {
@@ -1273,7 +1345,9 @@ impl Backend for Cpu {
             return buf(vec![cpu_vector::dot(&a[..d.k], &b[..d.k])]);
         }
         let mut out = scratch(d.batch * d.m * d.n);
-        if d.batch == 1 && !d.ta && d.tb && cpu_float::wins(mkn) {
+        if d.batch == 1 && d.k >= 4 * INNER && d.m * d.n <= INNER && d.m * d.n * d.k >= 1 << 22 {
+            product_by_inner(a, b, &d, &mut out);
+        } else if d.batch == 1 && !d.ta && d.tb && cpu_float::wins(mkn) {
             cpu_float::product(&a[..d.m * d.k], b, mkn, &mut out);
         } else if d.batch == 1 && !d.ta && d.tb && d.m * d.k * d.n > 8 * PAR {
             product_by_parts(&a[..d.m * d.k], &b[..d.n * d.k], mkn, &mut out);
@@ -1281,6 +1355,34 @@ impl Backend for Cpu {
             product(a, b, &mut out, d, 0.0, 1.0);
         }
         buf(out)
+    }
+
+    /// Only `BF16`, where the CPU has instructions for it; [`Backend::half_products`] stays false, so that
+    /// `autocast` goes on in `F32`, which keeps more digits.
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    fn matmul_half(&self, a: &Buf, b: &Buf, [of, to]: [DType; 2], d: MatMul) -> Option<Buf> {
+        if of != DType::BF16 || !super::cpu_brain::wins(&d) {
+            return None;
+        }
+        let _span = host("matmul_half");
+        let [left, right, len] = [d.m * d.k, d.k * d.n, d.m * d.n];
+        let (a, b) = (&view::<bf16>(a)[..d.batch * left], &view::<bf16>(b)[..d.batch * right]);
+        Some(kept_sums(to, d.batch * len, |keep| {
+            for i in 0..d.batch {
+                let (a, b) = (&a[i * left..][..left], &b[i * right..][..right]);
+                super::cpu_brain::product(a, b, &d, |from, sums| keep(i * len + from, sums));
+            }
+        }))
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    fn conv(&self, a: &Buf, b: &Buf, [of, to]: [DType; 2], c: &Convolution, pass: Pass) -> Option<Buf> {
+        if of != DType::BF16 || pass != Pass::Forward || !super::cpu_brain::conv_wins(c) {
+            return None;
+        }
+        let _span = host("conv");
+        let [image, kernel, result] = c.lens();
+        let (x, w) = (&view::<bf16>(a)[..image], &view::<bf16>(b)[..kernel]);
+        Some(kept_sums(to, result, |keep| super::cpu_brain::conv(x, w, c, keep)))
     }
 
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf {

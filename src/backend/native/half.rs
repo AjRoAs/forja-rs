@@ -224,6 +224,9 @@ impl Native {
                 return Some(Arc::new(out));
             }
         }
+        if !wide && of == to && pass == Pass::Forward && let Some(y) = self.miopen_half(a, b, of, c) {
+            return Some(y);
+        }
         if of == DType::F16 && pass == Pass::Forward && let Some(y) = self.implicit_conv(a, b, to, c) {
             return Some(y);
         }

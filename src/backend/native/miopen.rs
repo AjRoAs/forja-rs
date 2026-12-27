@@ -2,9 +2,8 @@
 //! transformed image and products through system memory on an integrated GPU.
 //! ABI: ROCm 7.2, miopen/miopen.h, Find mode with zero workspace.
 use super::*;
-use crate::backend::dynlib::{self, api};
+use crate::backend::dynlib::api;
 use std::ffi::{c_int, c_void};
-use std::path::PathBuf;
 
 type Obj = *mut c_void;
 type Create = unsafe extern "C" fn(*mut Obj) -> c_int;
@@ -42,7 +41,7 @@ type Run = unsafe extern "C" fn(
 ) -> c_int;
 
 /// miopenConvAlgoPerf_t. Its first field is a union of three C enums.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct Perf {
     algorithm: c_int,
@@ -60,6 +59,8 @@ api!(Functions {
     free_conv = "miopenDestroyConvolutionDescriptor": Destroy,
     init = "miopenInitConvolutionDescriptor": unsafe extern "C" fn(Obj, c_int, c_int, c_int, c_int, c_int, c_int, c_int) -> c_int,
     attribute = "miopenSetConvolutionAttribute": unsafe extern "C" fn(Obj, c_int, c_int) -> c_int,
+    room = "miopenConvolutionForwardGetWorkSpaceSize": unsafe extern "C" fn(Obj, Obj, Obj, Obj, Obj, *mut usize) -> c_int,
+    groups = "miopenSetConvolutionGroupCount": unsafe extern "C" fn(Obj, c_int) -> c_int,
     forward = "miopenFindConvolutionForwardAlgorithm": Find,
     input = "miopenFindConvolutionBackwardDataAlgorithm": Find,
     weights = "miopenFindConvolutionBackwardWeightsAlgorithm": Find,
@@ -67,6 +68,9 @@ api!(Functions {
     run_forward = "miopenConvolutionForward": Run,
     run_input = "miopenConvolutionBackwardData": Run,
 });
+
+/// Of miopenConvAlgorithm_t.
+const WINOGRAD: c_int = 3;
 
 struct Object(Obj, Destroy);
 impl Object {
@@ -86,6 +90,9 @@ impl Drop for Object {
 struct State {
     handle: Object,
     solutions: HashMap<(Convolution, Pass), bool>,
+    /// Those of half precision, by whether they may round inside: the algorithm and its memory in bytes, or
+    /// `None` without one.
+    halves: HashMap<(Convolution, DType, bool), Option<(c_int, usize)>>,
 }
 // SAFETY: one handle per device, mutex-serialized, with the device current on each call.
 unsafe impl Send for State {}
@@ -97,30 +104,33 @@ pub struct Dnn {
 
 impl Dnn {
     pub(super) fn open() -> Option<Self> {
-        let root = std::env::var_os("ROCM_PATH").or_else(|| std::env::var_os("HIP_PATH"));
-        let root = root.map_or_else(|| PathBuf::from("/opt/rocm"), PathBuf::from);
-        let name = "libMIOpen.so.1";
-        let paths = [
-            root.join("lib").join(name),
-            root.join("core/lib").join(name),
-            name.into(),
-        ];
-        let f = Functions::load(dynlib::open("MIOPEN", &paths).ok()?).ok()?;
+        let f = Functions::load(cuda_hip::rocm_library("MIOPEN", &["libMIOpen.so.1", "MIOpen.dll"]).ok()?).ok()?;
         let handle = Object::new(f.create, f.destroy)?;
         Some(Self {
             f,
             state: Mutex::new(State {
                 handle,
                 solutions: HashMap::new(),
+                halves: HashMap::new(),
             }),
         })
     }
 
     fn tensor(&self, shape: [usize; 4]) -> Option<Object> {
+        self.tensor_of(DType::F32, shape)
+    }
+
+    fn tensor_of(&self, ty: DType, shape: [usize; 4]) -> Option<Object> {
+        let ty = match ty {
+            DType::F16 => 0,
+            DType::F32 => 1,
+            DType::BF16 => 5,
+            _ => return None,
+        };
         let t = Object::new(self.f.tensor, self.f.free_tensor)?;
         let [n, c, h, w] = shape.map(|d| d as c_int);
-        // SAFETY: live descriptor, contiguous NCHW, miopenFloat = 1. Length checked by accepts.
-        (unsafe { (self.f.shape)(t.0, 1, n, c, h, w) } == 0).then_some(t)
+        // SAFETY: live descriptor, contiguous NCHW, a miopenDataType_t. Length checked by accepts.
+        (unsafe { (self.f.shape)(t.0, ty, n, c, h, w) } == 0).then_some(t)
     }
 
     fn run(&self, c: &Convolution, pass: Pass, [a, b, out]: [u64; 3]) -> Option<()> {
@@ -154,7 +164,6 @@ impl Dnn {
             Pass::InputGrad => (f.input, f.run_input, [y.0, weight.0, x.0]),
             Pass::WeightGrad => (f.weights, f.run_weights, [y.0, x.0, weight.0]),
         };
-        const WINOGRAD: c_int = 3;
         let null = std::ptr::null_mut();
         // Find registers the solver on this handle. Immediate mode misses stride 2
         // when the installation lacks a precomputed solver database.
@@ -188,6 +197,99 @@ impl Dnn {
     }
 }
 
+impl Dnn {
+    /// A convolution with operands and result in `ty`, by whichever algorithm MIOpen times as the fastest the
+    /// first time. `room` gives memory to work in, by its size in bytes. Its transforms of Winograd in `F16`
+    /// lose two digits, up to 5e-4 of the magnitudes added up where the others lose 3e-7: only if `rough`.
+    fn half(
+        &self,
+        c: &Convolution,
+        (ty, rough): (DType, bool),
+        [a, b, out]: [u64; 3],
+        room: impl Fn(usize) -> NativeBuf,
+    ) -> Option<()> {
+        let mut state = lock(&self.state);
+        let handle = state.handle.0;
+        let key = (*c, ty, rough);
+        let known = state.halves.get(&key).copied();
+        if known == Some(None) {
+            return None;
+        }
+        let f = &self.f;
+        let [_, h, w] = c.size;
+        let [_, oh, ow] = c.windows()?;
+        let [_, kh, kw] = c.kernel;
+        let x = self.tensor_of(ty, [c.n, c.c, h, w])?;
+        let weight = self.tensor_of(ty, [c.out, c.c / c.groups, kh, kw])?;
+        let y = self.tensor_of(ty, [c.n, c.out, oh, ow])?;
+        let conv = Object::new(f.conv, f.free_conv)?;
+        let int = |v: usize| v as c_int;
+        let [(ph, _), (pw, _)] = [c.padding[1], c.padding[2]];
+        // SAFETY: live descriptor, cross-correlation; MIOPEN_CONVOLUTION_ATTRIB_DETERMINISTIC = 1.
+        unsafe {
+            let [sh, sw, dh, dw] = [c.stride[1], c.stride[2], c.dilation[1], c.dilation[2]].map(int);
+            if (f.init)(conv.0, 0, int(ph), int(pw), sh, sw, dh, dw) != 0
+                || (f.groups)(conv.0, int(c.groups)) != 0
+                || (f.attribute)(conv.0, 1, 1) != 0
+            {
+                return None;
+            }
+        }
+        let null: Obj = std::ptr::null_mut();
+        let (x_at, w_at, y_at) = (a as Obj, b as Obj, out as Obj);
+        let found = known.flatten().or_else(|| {
+            let mut most = 0;
+            // SAFETY: live descriptors and a writable size.
+            if unsafe { (f.room)(handle, weight.0, x.0, conv.0, y.0, &mut most) } != 0 {
+                return None;
+            }
+            let work = (most > 0).then(|| room(most));
+            let work = work.as_ref().map_or(null, |m| m.mem as Obj);
+            let (mut perf, mut count) = ([Perf::default(); 16], 0);
+            // SAFETY: live buffers matching the descriptors, 16 result slots, and the memory asked for.
+            let status = unsafe {
+                (f.forward)(
+                    handle, x.0, x_at, weight.0, w_at, conv.0, y.0, y_at, 16, &mut count, perf.as_mut_ptr(), work, most, false,
+                )
+            };
+            if status != 0 {
+                return None;
+            }
+            // From the fastest on.
+            let found = &perf[..(count.max(0) as usize).min(perf.len())];
+            let fits = |p: &&Perf| p.workspace <= most && (rough || ty != DType::F16 || p.algorithm != WINOGRAD);
+            found.iter().find(fits).map(|p| (p.algorithm, p.workspace))
+        });
+        let done = found.is_some_and(|(algorithm, bytes)| {
+            let work = (bytes > 0).then(|| room(bytes));
+            let work = work.as_ref().map_or(null, |m| m.mem as Obj);
+            // SAFETY: same descriptors and handle as Find, host scalars live through the call.
+            let status = unsafe {
+                (f.run_forward)(
+                    handle, &1.0, x.0, x_at, weight.0, w_at, conv.0, algorithm, &0.0, y.0, y_at, work, bytes,
+                )
+            };
+            status == 0
+        });
+        state.halves.insert(key, found.filter(|_| done));
+        done.then_some(())
+    }
+}
+
+/// Convolutions in half precision worth the time that MIOpen takes to choose.
+fn half_accepts(c: &Convolution) -> bool {
+    c.groups == 1
+        && c.size[0] == 1
+        && c.kernel[0] == 1
+        // Its choices for these are slower than the kernels of forja, once by a hundred times.
+        && c.size[1] > 1
+        && c.dilation == [1; 3]
+        && c.padding[0] == (0, 0)
+        && c.padding.iter().all(|p| p.0 == p.1)
+        && c.lens().into_iter().all(|n| n > 0 && n <= i32::MAX as usize)
+        && c.products() >= 1 << 28
+}
+
 fn accepts(c: &Convolution, pass: Pass) -> bool {
     let k = c.kernel[1];
     let shape = match (k, c.stride) {
@@ -208,6 +310,21 @@ fn accepts(c: &Convolution, pass: Pass) -> bool {
 }
 
 impl Native {
+    /// [`Backend::conv`] forward with operands and result in `F16` or `BF16`.
+    pub(super) fn miopen_half(&self, a: &Buf, b: &Buf, ty: DType, c: &Convolution) -> Option<Buf> {
+        if !half_accepts(c) {
+            return None;
+        }
+        let dnn = self.0.driver.miopen()?;
+        let out = self.alloc(ty.words(c.lens()[2]));
+        let launch = || {
+            self.0.driver.flush()?;
+            Ok(dnn.half(c, (ty, self.0.rough.load(Ordering::Relaxed)), [raw(a), raw(b), out.mem], |bytes| self.alloc(bytes.div_ceil(4))))
+        };
+        self.check("MIOpen", self.timed(false, || "MIOpen convolution".into(), launch))?;
+        Some(Arc::new(out))
+    }
+
     pub(super) fn miopen_pass(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
         if !self.0.driver.slow_memory()
             || !accepts(c, pass)

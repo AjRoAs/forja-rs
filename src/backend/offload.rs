@@ -97,7 +97,7 @@ impl<E: MatMulEngine> Backend for Offload<E> {
     }
     fn matmul_half(&self, a: &Buf, b: &Buf, types: [DType; 2], d: MatMul) -> Option<Buf> {
         if types != [DType::BF16; 2] || d.batch != 1 || !self.0.accepts(&d) {
-            return None;
+            return Cpu.matmul_half(a, b, types, d);
         }
         let _span = crate::profile::host("matmul_half");
         fn bf16s(b: &Buf, len: usize) -> &[bf16] {

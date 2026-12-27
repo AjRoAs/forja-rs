@@ -277,13 +277,42 @@ fn cuda_library() -> Result<&'static Library> {
     )
 }
 
+/// The directory with the ROCm libraries. All come from it: kernels that a newer rocBLAS carries do not run on
+/// the HIP of an older ROCm, which ends the process, and both may be installed at once. The one with rocBLAS
+/// goes first; newer packages keep it one directory down.
+fn rocm_directory() -> Option<&'static PathBuf> {
+    static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let find = || {
+        if let Some(own) = std::env::var_os("FORJA_HIP_LIB") {
+            return PathBuf::from(own).parent().filter(|d| d.is_dir()).map(Into::into);
+        }
+        let root = std::env::var_os("ROCM_PATH").or_else(|| std::env::var_os("HIP_PATH"));
+        let root = root.map_or_else(|| PathBuf::from("/opt/rocm"), PathBuf::from);
+        let has = |dir: &PathBuf, part: &str| {
+            let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            files.into_iter().any(|f| f.file_name().to_string_lossy().contains(part))
+        };
+        let dirs = if cfg!(windows) { ["bin", "core/bin"] } else { ["lib", "core/lib"] }.map(|d| root.join(d));
+        let mut whole: Vec<PathBuf> = dirs.into_iter().filter(|d| has(d, "amdhip64")).collect();
+        whole.sort_by_key(|d| !has(d, "rocblas"));
+        let dir = whole.into_iter().next()?;
+        // `LD_LIBRARY_PATH` may lead HIP to those of another version. Once loaded, these are the ones it gets.
+        #[cfg(target_os = "linux")]
+        for (key, name) in [("HSA", "libhsa-runtime64.so.1"), ("COMGR", "libamd_comgr.so.3")] {
+            let _ = dynlib::open(key, &[dir.join(name)]);
+        }
+        Some(dir)
+    };
+    FOUND.get_or_init(find).as_ref()
+}
+
 /// ROCm's own directory goes first: distributions also ship old copies in the default path.
 pub(super) fn rocm_library(key: &str, names: &[&str]) -> Result<&'static Library> {
-    let root = std::env::var_os("ROCM_PATH").or_else(|| std::env::var_os("HIP_PATH"));
-    let root = root.map_or_else(|| PathBuf::from("/opt/rocm"), PathBuf::from);
-    let dir = root.join(if cfg!(windows) { "bin" } else { "lib" });
-    let inside = names.iter().map(|n| dir.join(n));
-    let candidates: Vec<PathBuf> = inside.chain(names.iter().map(PathBuf::from)).collect();
+    let names = names.iter().map(PathBuf::from);
+    let candidates: Vec<PathBuf> = match rocm_directory() {
+        Some(dir) => names.map(|n| dir.join(n)).collect(),
+        None => names.collect(),
+    };
     dynlib::open(key, &candidates)
 }
 
