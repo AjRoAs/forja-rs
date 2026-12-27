@@ -92,31 +92,31 @@ attention 8x16 heads, 1024	3.6728
 attention causal 8x16 heads, 1024	2.1192
 matmul dot 16.8M	0.3273
 conv2d 3x3 2x320x64x64	0.4402
-conv2d f16 3x3 2x320x64x64	0.5115
+conv2d f16 3x3 2x320x64x64	0.5119
 grad conv2d 3x3 2x320x64x64	1.7731
 conv2d 3x3 1x512x128x128	1.8102
-conv2d f16 3x3 1x512x128x128	2.0774
+conv2d f16 3x3 1x512x128x128	2.0724
 grad conv2d 3x3 1x512x128x128	7.0533
 conv2d 3x3 stride 2 2x320x64x64	0.4272
-conv2d f16 3x3 stride 2 2x320x64x64	0.2051
+conv2d f16 3x3 stride 2 2x320x64x64	0.1453
 grad conv2d 3x3 stride 2 2x320x64x64	1.3666
 conv2d 1x1 16x256x56x56	1.0249
-conv2d f16 1x1 16x256x56x56	0.5482
+conv2d f16 1x1 16x256x56x56	0.3340
 grad conv2d 1x1 16x256x56x56	3.7119
 conv2d 7x7 stride 2 32x3x224x224	0.9337
-conv2d f16 7x7 stride 2 32x3x224x224	0.3892
+conv2d f16 7x7 stride 2 32x3x224x224	0.3868
 grad conv2d 7x7 stride 2 32x3x224x224	4.4093
 conv2d depthwise 7x7 16x384x56x56	1.1460
-conv2d f16 depthwise 7x7 16x384x56x56	1.7136
+conv2d f16 depthwise 7x7 16x384x56x56	1.7238
 grad conv2d depthwise 7x7 16x384x56x56	3.3489
 conv2d dilated 3x3 8x256x64x64	1.0269
-conv2d f16 dilated 3x3 8x256x64x64	1.0094
+conv2d f16 dilated 3x3 8x256x64x64	0.9364
 grad conv2d dilated 3x3 8x256x64x64	4.0589
 conv1d 3 8x512x3000	1.7591
-conv1d f16 3 8x512x3000	1.1260
+conv1d f16 3 8x512x3000	0.9203
 grad conv1d 3 8x512x3000	6.0580
 conv3d 3x3x3 1x64x32x64x64	1.1572
-conv3d f16 3x3x3 1x64x32x64x64	0.7646
+conv3d f16 3x3x3 1x64x32x64x64	0.7181
 grad conv3d 3x3x3 1x64x32x64x64	4.0733
 conv2d transposed 4x4 stride 2	0.8978
 pool max 2x2	0.6408
@@ -267,7 +267,7 @@ bf16 to f32	0.2843
 bf16 from f32	0.2630
 bf16 matmul 1024	0.0661
 bf16 matmul 2048	0.4254
-bf16 conv2d 3x3 2x320x64x64	0.5067
+bf16 conv2d 3x3 2x320x64x64	0.5058
 reduce max all	0.1748
 reduce mean all	0.1739
 reduce min first axis	0.1758

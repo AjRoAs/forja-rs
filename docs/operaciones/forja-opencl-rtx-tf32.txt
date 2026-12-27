@@ -19,3 +19,19 @@ recurrent LSTM 1x128 batch 1	0.1501
 grad LSTM 1x128, 16x64	0.2292
 grad GRU 1x128, 16x64	0.1690
 matmul scores 8x16 heads, 1024	1.7356
+conv2d 3x3 2x320x64x64	0.4392
+conv2d 3x3 1x512x128x128	1.8039
+conv2d 3x3 stride 2 2x320x64x64	0.2549
+conv2d 1x1 16x256x56x56	0.5963
+conv2d 7x7 stride 2 32x3x224x224	0.6125
+conv2d depthwise 7x7 16x384x56x56	1.1241
+conv2d dilated 3x3 8x256x64x64	1.0141
+conv1d 3 8x512x3000	1.7512
+conv3d 3x3x3 1x64x32x64x64	1.1532
+conv2d transposed 4x4 stride 2	0.8856
+conv2d groups 32 3x3 16x256x56x56	0.2800
+conv2d 5x5 8x64x128x128	1.3428
+conv2d small 3x3 1x1x28x28	0.0132
+conv1d depthwise 31 8x512x3000	0.3090
+conv1d transposed 16 stride 8	1.3937
+conv2d deformable 3x3 4x64x64x64	0.2875
