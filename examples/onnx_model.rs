@@ -141,7 +141,8 @@ fn main() {
     let first = times[0];
     times.sort_by(f64::total_cmp);
     println!(
-        "run: first {first:.2} ms, median {:.2} ms over {} runs",
+        "run: first {first:.2} ms, best {:.3}, median {:.3} ms over {} runs",
+        times[0],
         times[times.len() / 2],
         times.len()
     );

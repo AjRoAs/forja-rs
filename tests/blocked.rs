@@ -12,10 +12,8 @@ struct Net {
 
 impl Net {
     fn new(shape: &[usize]) -> Net {
-        let mut g = Graph {
-            opset: 20,
-            ..Default::default()
-        };
+        // The last one in which `Split` has its sizes as an attribute.
+        let mut g = Graph { opset: 12, ..Default::default() };
         let x = g.add_value("x".into(), DType::F32, Some(shape.to_vec()));
         g.inputs.push(x);
         g.input_dims.push(shape.iter().map(|&d| Some(d)).collect());
@@ -25,11 +23,7 @@ impl Net {
     fn constant(&mut self, shape: &[usize]) -> usize {
         let len = shape.iter().product();
         let data = (0..len).map(|_| self.rng.normal()).collect();
-        let c = Const {
-            dtype: DType::F32,
-            shape: shape.to_vec(),
-            data: Data::F32(data),
-        };
+        let c = Const { dtype: DType::F32, shape: shape.to_vec(), data: Data::F32(data) };
         self.g.add_const(format!("c{}", self.g.values.len()), c)
     }
 
@@ -43,6 +37,29 @@ impl Net {
             attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
         });
         y
+    }
+
+    /// `x` in this shape.
+    fn reshape(&mut self, x: usize, shape: &[i64]) -> usize {
+        let c = Const { dtype: DType::I64, shape: vec![shape.len()], data: Data::I64(shape.to_vec()) };
+        let shape = self.g.add_const(format!("c{}", self.g.values.len()), c);
+        self.node("Reshape", &[x, shape], &[])
+    }
+
+    /// The channels of `x`, of shape `[n, c, h, w]`, dealt out as ShuffleNet does.
+    fn shuffle(&mut self, x: usize, [n, c, h, w]: [i64; 4], groups: i64) -> usize {
+        let y = self.reshape(x, &[n, groups, c / groups, h, w]);
+        let y = self.node("Transpose", &[y], &[("perm", Attr::Ints(vec![0, 2, 1, 3, 4]))]);
+        self.reshape(y, &[n, c, h, w])
+    }
+
+    /// `x` cut along its channels.
+    fn split(&mut self, x: usize, sizes: &[i64]) -> Vec<usize> {
+        let first = self.node("Split", &[x], &[("axis", Attr::Int(1)), ("split", Attr::Ints(sizes.to_vec()))]);
+        let more = (1..sizes.len()).map(|_| self.g.add_value(format!("v{}", self.g.values.len()), DType::F32, None));
+        let all: Vec<usize> = std::iter::once(first).chain(more).collect();
+        self.g.nodes.last_mut().unwrap().outputs = all.clone();
+        all
     }
 
     fn conv(&mut self, x: usize, c: Case) -> usize {
@@ -96,10 +113,7 @@ fn square(inputs: usize, outputs: usize, kernel: usize, stride: usize, pad: usiz
 }
 
 fn each(channels: usize, kernel: usize, stride: usize, pad: usize) -> Case {
-    Case {
-        each: true,
-        ..square(channels, channels, kernel, stride, pad)
-    }
+    Case { each: true, ..square(channels, channels, kernel, stride, pad) }
 }
 
 /// Runs `f` in pools of 1 and 3 threads and outside of any.
@@ -175,14 +189,7 @@ fn convolutions_match_the_plain_ones() {
         ([1, 7, 1], each(33, 3, 1, 1)),
     ];
     for (at, (image, c)) in cases.into_iter().enumerate() {
-        let uneven = Case {
-            kernel: [3, 2],
-            stride: [1, 2],
-            dilation: [2, 3],
-            pads: [0, 4, 3, 1],
-            bias: false,
-            ..c
-        };
+        let uneven = Case { kernel: [3, 2], stride: [1, 2], dilation: [2, 3], pads: [0, 4, 3, 1], bias: false, ..c };
         for c in [c, uneven] {
             if c.kernel == [3, 2] && image[1] < 9 {
                 continue;
@@ -229,7 +236,11 @@ fn networks_match_node_by_node() {
     let x = n.g.inputs[0];
     let a = n.conv(x, square(3, 32, 3, 1, 1));
     let a = n.node("Relu", &[a], &[]);
-    let pool = [("kernel_shape", Attr::Ints(vec![3, 3])), ("strides", Attr::Ints(vec![2, 2])), ("pads", Attr::Ints(vec![1; 4]))];
+    let pool = [
+        ("kernel_shape", Attr::Ints(vec![3, 3])),
+        ("strides", Attr::Ints(vec![2, 2])),
+        ("pads", Attr::Ints(vec![1; 4])),
+    ];
     let a = n.node("MaxPool", &[a], &pool);
     // Around a convolution, with the sum on either side.
     let b = n.conv(a, square(32, 32, 3, 1, 1));
@@ -292,6 +303,77 @@ fn networks_match_node_by_node() {
     });
 }
 
+/// Channels that are joined, cut and shuffled without copying them, read by every kind of node.
+#[test]
+fn chosen_channels_match_node_by_node() {
+    for batch in [1, 2] {
+        let shape = [batch, 24, 13, 11];
+        let mut n = Net::new(&shape);
+        let x = n.g.inputs[0];
+        let size = |c: i64| [batch as i64, c, 13, 11];
+        let mut outputs = Vec::new();
+        let a = n.conv(x, square(24, 58, 3, 1, 1));
+        let b = n.conv(x, square(24, 32, 1, 1, 0));
+        // Neither part ends with a block. Two and three groups, and an image shuffled twice.
+        let mut all = n.node("Concat", &[a, b], &[("axis", Attr::Int(1))]);
+        for groups in [2, 3, 5] {
+            all = n.shuffle(all, size(90), groups);
+            // Convolutions over all the channels read them where they are, in one pass or in several rows.
+            outputs.push(n.conv(all, square(90, 70, 1, 1, 0)));
+            outputs.push(n.conv(all, square(90, 33, 3, 2, 1)));
+        }
+        // The chain of ShuffleNet: one part goes on as it is while the other one is computed, so that
+        // channels of more and more images are together.
+        for round in 0..6 {
+            let parts = n.split(all, &[45, 45]);
+            let c = n.conv(parts[1], square(45, 45, 1, 1, 0));
+            let c = n.node("Relu", &[c], &[]);
+            let c = n.conv(c, each(45, 3, 1, 1));
+            let joined = n.node("Concat", &[parts[0], c], &[("axis", Attr::Int(-3))]);
+            all = n.shuffle(joined, size(90), 2);
+            if round == 3 {
+                // A result in the middle, whose nodes go on.
+                outputs.push(all);
+            }
+        }
+        // What needs them together: a kernel for each, a pooling, a mean, and operations with one and
+        // two operands, also in the place of one of them.
+        outputs.push(n.conv(all, each(90, 3, 2, 1)));
+        let pool = [("kernel_shape", Attr::Ints(vec![2, 2])), ("strides", Attr::Ints(vec![2, 2]))];
+        outputs.push(n.node("MaxPool", &[all], &pool));
+        outputs.push(n.node("GlobalAveragePool", &[all], &[]));
+        let parts = n.split(all, &[20, 50, 20]);
+        let c = n.node("Relu", &[parts[0]], &[]);
+        let c = n.node("Add", &[c, parts[2]], &[]);
+        // The same channels twice, and one part that nobody reads.
+        outputs.push(n.node("Concat", &[c, c, parts[0]], &[("axis", Attr::Int(1))]));
+        // `d` is read for the last time by an operation that could write over it, but two of its parts
+        // are read later.
+        let d = n.conv(b, square(32, 48, 3, 1, 1));
+        let parts = n.split(d, &[16, 32]);
+        let e = n.node("LeakyRelu", &[d], &[("alpha", Attr::Float(-2.0))]);
+        let f = n.conv(e, square(48, 48, 1, 1, 0));
+        let f = n.node("Add", &[f, d], &[]);
+        outputs.push(n.node("Concat", &[parts[1], f, parts[0]], &[("axis", Attr::Int(1))]));
+        // The sum that a convolution starts from is put together first.
+        let g = n.shuffle(d, size(48), 4);
+        let h = n.conv(e, square(48, 48, 3, 1, 1));
+        outputs.push(n.node("Add", &[h, g], &[]));
+        // With two axes of channels, as an output.
+        outputs.push(n.reshape(g, &[batch as i64, 6, 8, 13, 11]));
+        let g = n.finish(&outputs);
+        check(&g, &random(&shape), g.nodes.len(), &format!("chosen channels, {batch} images"));
+    }
+
+    // An input that is cut before anything else.
+    let mut n = Net::new(&[2, 40, 12, 12]);
+    let x = n.shuffle(n.g.inputs[0], [2, 40, 12, 12], 8);
+    let parts = n.split(x, &[3, 37]);
+    let ends = [n.conv(parts[0], square(3, 64, 3, 1, 1)), n.conv(parts[1], square(37, 64, 3, 1, 1))];
+    let g = n.finish(&ends);
+    check(&g, &random(&[2, 40, 12, 12]), g.nodes.len(), "a shuffled input");
+}
+
 /// NaN and infinity stay in the channels that read them: those that fill a block belong to nobody.
 #[test]
 fn nan_and_infinity_go_where_they_should() {
@@ -348,13 +430,19 @@ fn the_rest_stays_as_it_was() {
     let g = n.finish(&[y]);
     check(&g, &random(&[1, 32, 40]), 0, "one axis");
 
-    // A concatenation that would start inside a block, between two that fit.
+    // Along the rows, other orders of the axes, and axes that are no longer those of an image.
     let mut n = Net::new(&[1, 32, 12, 12]);
     let x = n.g.inputs[0];
-    let a = n.conv(x, square(32, 20, 3, 1, 1));
-    let b = n.conv(x, square(32, 20, 3, 1, 1));
-    let c = n.node("Concat", &[a, b], &[("axis", Attr::Int(1))]);
-    let d = n.conv(c, square(40, 40, 3, 1, 1));
-    let g = n.finish(&[d]);
-    check(&g, &random(&[1, 32, 12, 12]), 3, "concatenation inside a block");
+    let c = n.conv(x, square(32, 64, 3, 1, 1));
+    let rows = n.node("Concat", &[x, x], &[("axis", Attr::Int(2))]);
+    let halves = n.node("Split", &[x], &[("axis", Attr::Int(3)), ("split", Attr::Ints(vec![12]))]);
+    let turned = n.node("Transpose", &[x], &[("perm", Attr::Ints(vec![0, 1, 3, 2]))]);
+    let five = n.reshape(x, &[1, 4, 8, 12, 12]);
+    let five = n.node("Transpose", &[five], &[("perm", Attr::Ints(vec![0, 2, 1, 4, 3]))]);
+    let other = n.reshape(x, &[1, 48, 8, 12]);
+    let ends = [rows, halves, turned, five, other];
+    // The only ones in blocks.
+    let more = ends.map(|v| n.node("Relu", &[v], &[]));
+    let g = n.finish(&[&more[..], &[c]].concat());
+    check(&g, &random(&[1, 32, 12, 12]), 1, "other axes");
 }

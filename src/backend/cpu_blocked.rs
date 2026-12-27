@@ -127,12 +127,7 @@ impl Deal {
         let across = units.div_ceil(each);
         let down = want.div_ceil(across);
         let rows_each = if fine { (rows / down).max(1) } else { rows.div_ceil(down) };
-        Deal {
-            units: each,
-            rows: rows_each,
-            across,
-            down: rows.div_ceil(rows_each),
-        }
+        Deal { units: each, rows: rows_each, across, down: rows.div_ceil(rows_each) }
     }
     fn len(&self) -> usize {
         self.across * self.down
@@ -191,6 +186,36 @@ struct Step {
     /// These are the last products of the sums.
     finish: bool,
     limits: Limits,
+    /// Where the first pixel of each input is, from the first of the pass on, if they are not together,
+    /// and how far from it the tile starts.
+    list: *const *const f32,
+    ahead: usize,
+}
+
+/// The input of a convolution for one image.
+#[derive(Clone, Copy)]
+pub(crate) enum Input<'a> {
+    /// All its values, in blocks or not.
+    Whole(*const f32),
+    /// The first pixel of each channel, wherever it is. The next one is a block further.
+    Listed(&'a [*const f32]),
+}
+
+impl Input<'_> {
+    /// The input from value `at` of channel `first` on, for a step that starts with that channel.
+    ///
+    /// # Safety
+    /// The input reaches that far.
+    unsafe fn from(self, step: Step, first: usize, block: usize, at: usize) -> (Step, *const f32) {
+        match self {
+            // SAFETY: as the caller promises.
+            Input::Whole(x) => (step, unsafe { x.add(first / LANES * block + at) }),
+            Input::Listed(all) => {
+                let list = all[first..].as_ptr();
+                (Step { list, ahead: at, ..step }, std::ptr::null())
+            }
+        }
+    }
 }
 
 impl Conv {
@@ -226,17 +251,7 @@ impl Conv {
             shift[o / LANES].0[o % LANES] = b;
         }
         let flat = taps == 1 && w.stride == [1, 1] && w.before == [0, 0] && w.out == w.image && !planar && !each;
-        Conv {
-            w,
-            inputs,
-            each,
-            planar,
-            flat,
-            weights: packed,
-            bias: shift,
-            blocks,
-            limits,
-        }
+        Conv { w, inputs, each, planar, flat, weights: packed, bias: shift, blocks, limits }
     }
 
     fn pixels(&self) -> usize {
@@ -246,6 +261,16 @@ impl Conv {
     /// Lines of the result for one image.
     pub fn len(&self) -> usize {
         self.blocks * self.pixels()
+    }
+
+    /// Whether the input may be [`Input::Listed`].
+    pub fn reads_lists(&self) -> bool {
+        !self.planar && !self.each && self.w.stride[1] == 1
+    }
+
+    /// Channels of the input.
+    pub fn inputs(&self) -> usize {
+        self.inputs
     }
 
     /// Values of the input for one image.
@@ -298,9 +323,12 @@ impl Conv {
     /// Task `i` of those for `threads`. The sums start from `from`, unless it is null.
     ///
     /// # Safety
-    /// AVX-512 is [`available`]. `x` has [`Conv::read`] values, and `y`, and `from` if it is not
+    /// AVX-512 is [`available`]. `x` has [`Conv::read`] values, or the plane of each input, and `y`, and `from` if it is not
     /// null, [`Conv::len`] lines. Nobody else uses `y`; `from` may be `y` itself.
-    pub unsafe fn run(&self, i: usize, threads: usize, x: *const f32, from: *const Line, y: *mut Line) {
+    pub unsafe fn run(&self, i: usize, threads: usize, x: Input, from: *const Line, y: *mut Line) {
+        if let Input::Listed(all) = x {
+            assert!(all.len() == self.inputs && self.reads_lists());
+        }
         let (units, rows) = self.deal(threads).task(i, self.units(threads), self.rows(threads));
         let unit = self.unit(threads);
         let (from, y) = (from.cast::<f32>(), y.cast::<f32>());
@@ -308,7 +336,7 @@ impl Conv {
             let blocks = u * unit..((u + 1) * unit).min(self.blocks);
             // SAFETY: as the caller promises.
             unsafe {
-                if self.each {
+                if let (true, Input::Whole(x)) = (self.each, x) {
                     self.channels(blocks.start, rows.clone(), x, from, y);
                 } else if self.flat {
                     let chunk = self.chunk(threads);
@@ -345,6 +373,8 @@ impl Conv {
             y_out: self.pixels() * LANES,
             finish: to == deep,
             limits: self.limits,
+            list: std::ptr::null(),
+            ahead: 0,
         }
     }
 
@@ -352,7 +382,7 @@ impl Conv {
     ///
     /// # Safety
     /// That of [`Conv::run`].
-    unsafe fn points(&self, blocks: Range<usize>, pixels: Range<usize>, x: *const f32, from: *const f32, y: *mut f32) {
+    unsafe fn points(&self, blocks: Range<usize>, pixels: Range<usize>, x: Input, from: *const f32, y: *mut f32) {
         let deep = self.inputs.div_ceil(LANES);
         let plane = self.pixels();
         let bias = self.bias[blocks.start].0.as_ptr();
@@ -369,8 +399,8 @@ impl Conv {
                         0 => from.add(at),
                         _ => y,
                     };
-                    let x = x.add((i * plane + t.start) * LANES);
-                    pick(t.len(), blocks.len())(&step, x, w.as_ptr().cast(), bias, start, y);
+                    let (step, x) = x.from(step, i * LANES, plane * LANES, t.start * LANES);
+                    pick(t.len(), blocks.len(), &step)(&step, x, w.as_ptr().cast(), bias, start, y);
                 }
             }
         }
@@ -380,7 +410,7 @@ impl Conv {
     ///
     /// # Safety
     /// That of [`Conv::run`].
-    unsafe fn general(&self, blocks: Range<usize>, rows: Range<usize>, x: *const f32, from: *const f32, y: *mut f32) {
+    unsafe fn general(&self, blocks: Range<usize>, rows: Range<usize>, x: Input, from: *const f32, y: *mut f32) {
         let g = &self.w;
         let [ih, iw] = g.image;
         let [kh, kw] = g.kernel;
@@ -401,11 +431,7 @@ impl Conv {
                 let w = (blocks.start * deep + i) * kh * kw + kernel.start * kw;
                 for t in g.tiles(WIDE[blocks.len()]) {
                     let (cols, left) = g.columns(&t);
-                    let step = Step {
-                        rows: kernel.len(),
-                        cols: cols.len(),
-                        ..step
-                    };
+                    let step = Step { rows: kernel.len(), cols: cols.len(), ..step };
                     let w = &self.weights[(w + cols.start) * LANES..];
                     let at = (blocks.start * plane + r * g.out[1] + t.start) * LANES;
                     // SAFETY: the part of the kernel that is left falls on the image.
@@ -416,8 +442,8 @@ impl Conv {
                             0 => from.add(at),
                             _ => y,
                         };
-                        let x = x.add(i * ih * iw * LANES + (line * iw + left) * lane);
-                        pick(t.len(), blocks.len())(&step, x, w.as_ptr().cast(), bias, start, y);
+                        let (step, x) = x.from(step, i * LANES, ih * iw * LANES, (line * iw + left) * lane);
+                        pick(t.len(), blocks.len(), &step)(&step, x, w.as_ptr().cast(), bias, start, y);
                     }
                 }
             }
@@ -455,10 +481,7 @@ impl Conv {
             let w = (block * kh + kernel.start) * kw;
             for t in g.tiles(WIDE[1]) {
                 let (cols, left) = g.columns(&t);
-                let step = Step {
-                    cols: cols.len(),
-                    ..step
-                };
+                let step = Step { cols: cols.len(), ..step };
                 let at = (block * self.pixels() + r * g.out[1] + t.start) * LANES;
                 let w = &self.weights[w + cols.start..];
                 // SAFETY: the part of the kernel that is left falls on the image.
@@ -549,10 +572,11 @@ fn within(v: __m512, low: __m512, high: __m512) -> __m512 {
     _mm512_min_ps(high, _mm512_max_ps(low, v))
 }
 
-/// `P` pixels of `B` blocks of outputs.
+/// `P` pixels of `B` blocks of outputs. The inputs are listed with `L`, and then the stride is 1: with one
+/// known only when running, the addresses took so many registers that the sums went to the stack.
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::needless_range_loop)]
-unsafe fn tile<const P: usize, const B: usize>(
+unsafe fn tile<const P: usize, const B: usize, const L: bool>(
     s: &Step,
     x: *const f32,
     w: *const f32,
@@ -562,26 +586,29 @@ unsafe fn tile<const P: usize, const B: usize>(
 ) {
     // SAFETY: the caller's pointers reach as far as `s` says.
     unsafe {
+        let pixel = if L { LANES } else { s.x_pixel };
         let mut sum = start::<P, B>(s, from);
         for k in 0..s.blocks {
             let inputs = if k + 1 == s.blocks { s.last } else { LANES };
-            let (x, w) = (x.add(k * s.x_block), w.add(k * s.w_block));
+            let (x, w) = (x.wrapping_add(k * s.x_block), w.add(k * s.w_block));
             for r in 0..s.rows {
                 for c in 0..s.cols {
-                    let mut x = x.add(r * s.x_row + c * s.x_col);
+                    let tap = r * s.x_row + c * s.x_col;
+                    let mut near = x.wrapping_add(tap);
                     let mut w = w.add(r * s.w_row + c * LANES * LANES);
-                    for _ in 0..inputs {
+                    for i in 0..inputs {
+                        let x = if L { (*s.list.add(k * LANES + i)).add(s.ahead + tap) } else { near };
                         let mut ws = [_mm512_setzero_ps(); B];
                         for b in 0..B {
                             ws[b] = _mm512_loadu_ps(w.add(b * s.w_out));
                         }
                         for p in 0..P {
-                            let v = _mm512_set1_ps(*x.add(p * s.x_pixel));
+                            let v = _mm512_set1_ps(*x.add(p * pixel));
                             for b in 0..B {
                                 sum[b][p] = _mm512_fmadd_ps(v, ws[b], sum[b][p]);
                             }
                         }
-                        x = x.add(s.x_channel);
+                        near = near.wrapping_add(s.x_channel);
                         w = w.add(LANES);
                     }
                 }
@@ -629,14 +656,21 @@ macro_rules! widths {
             _ => unreachable!("a tile of {} pixels", $p),
         }
     };
+    ($p:expr, $f:ident, $rest:tt, $listed:expr, [$($n:tt)*]) => {
+        match ($p, $listed) {
+            $(($n, false) => $f::<$n, $rest, false>, ($n, true) => $f::<$n, $rest, true>,)*
+            _ => unreachable!("a tile of {} pixels", $p),
+        }
+    };
 }
 
-fn pick(p: usize, b: usize) -> Tile {
+fn pick(p: usize, b: usize, s: &Step) -> Tile {
+    let listed = !s.list.is_null();
     match b {
-        1 => widths!(p, tile, 1, [1 2 3 4 5 6 7 8 9 10 11 12 13 14]),
-        2 => widths!(p, tile, 2, [1 2 3 4 5 6 7 8 9 10 11 12]),
-        3 => widths!(p, tile, 3, [1 2 3 4 5 6 7 8]),
-        _ => widths!(p, tile, 4, [1 2 3 4 5 6]),
+        1 => widths!(p, tile, 1, listed, [1 2 3 4 5 6 7 8 9 10 11 12 13 14]),
+        2 => widths!(p, tile, 2, listed, [1 2 3 4 5 6 7 8 9 10 11 12]),
+        3 => widths!(p, tile, 3, listed, [1 2 3 4 5 6 7 8]),
+        _ => widths!(p, tile, 4, listed, [1 2 3 4 5 6]),
     }
 }
 
@@ -778,6 +812,60 @@ pub(crate) unsafe fn elementwise(op: Each, n: usize, a: *const Line, b: *const L
         Each::Mul => {
             for i in 0..n {
                 put(i, _mm512_mul_ps(get(a, i), get(b, i)));
+            }
+        }
+    }
+}
+
+/// The channels that a block takes from a plane of blocks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Taken {
+    /// Those of the block that come from here, a bit each.
+    pub which: u16,
+    /// The channel of the plane for each of them.
+    pub from: [u32; LANES],
+}
+
+/// Blocks out of the channels of several planes. The channels that nobody gives become 0.
+///
+/// # Safety
+/// AVX-512 is [`available`]. Each plane has as many lines as `y`, and nobody writes them.
+pub(crate) unsafe fn collect(parts: &[(Taken, *const Line)], y: &mut [Line]) {
+    /// `N` planes at once, over what is there already if `MORE`.
+    #[target_feature(enable = "avx512f")]
+    unsafe fn some<const N: usize, const MORE: bool>(parts: &[(Taken, *const Line)], y: &mut [Line]) {
+        // SAFETY: an index has 16 values, and the planes are as long as `y`.
+        unsafe {
+            let index: [__m512i; N] = std::array::from_fn(|k| _mm512_loadu_si512(parts[k].0.from.as_ptr().cast()));
+            let which: [u16; N] = std::array::from_fn(|k| parts[k].0.which);
+            let x: [*const Line; N] = std::array::from_fn(|k| parts[k].1);
+            for (p, y) in y.iter_mut().enumerate() {
+                let mut v = if MORE { _mm512_load_ps(y.0.as_ptr()) } else { _mm512_setzero_ps() };
+                for k in 0..N {
+                    v = _mm512_mask_permutexvar_ps(v, which[k], index[k], _mm512_load_ps(x[k].add(p).cast()));
+                }
+                _mm512_store_ps(y.0.as_mut_ptr(), v);
+            }
+        }
+    }
+    if let &[(t, x)] = parts
+        && (0..LANES).all(|c| t.which >> c & 1 == 0 || t.from[c] == c as u32)
+    {
+        // SAFETY: as the caller promises.
+        return y.copy_from_slice(unsafe { std::slice::from_raw_parts(x, y.len()) });
+    }
+    for (i, parts) in parts.chunks(4).enumerate() {
+        // SAFETY: as the caller promises.
+        unsafe {
+            match (parts.len(), i > 0) {
+                (1, false) => some::<1, false>(parts, y),
+                (2, false) => some::<2, false>(parts, y),
+                (3, false) => some::<3, false>(parts, y),
+                (_, false) => some::<4, false>(parts, y),
+                (1, true) => some::<1, true>(parts, y),
+                (2, true) => some::<2, true>(parts, y),
+                (3, true) => some::<3, true>(parts, y),
+                (_, true) => some::<4, true>(parts, y),
             }
         }
     }

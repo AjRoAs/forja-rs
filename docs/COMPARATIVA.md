@@ -496,10 +496,10 @@ Entre el 10 y el 17 % de los navegadores no tiene WebGPU, y la mayoría sí tien
 | emotion-ferplus-8 | 10 | 5,1 | 2,4 | 2,3 | 1,02 |
 | super-resolution-10 | 1 | 56,9 | **46,0** | 57,4 | 0,80 |
 | super-resolution-10 | 10 | 12,0 | **7,3** | 10,6 | 0,68 |
-| shufflenet-v2-12 | 1 | 4,6 | 3,6 | **3,0** | 1,18 |
-| shufflenet-v2-12 | 10 | 5,5 | 3,0 | **1,35** | 2,2 |
+| shufflenet-v2-12 | 1 | 4,6 | **2,4** | 2,9 | 0,83 |
+| shufflenet-v2-12 | 10 | 5,5 | **0,84** | 1,3 | 0,65 |
 
-shufflenet mezcla los canales con `Reshape` y `Transpose` entre convoluciones, y cada mezcla corta el tramo en bloques: la imagen entra y sale 15 veces.
+shufflenet se midió el 27-12-2026. Mezcla los canales con `Reshape` y `Transpose` entre convoluciones, y cada mezcla cortaba el tramo en bloques: la imagen entraba y salía 15 veces (3,4 ms con un hilo y 2,9 con 10). Ahora la convolución siguiente lee cada canal de donde esté. Los demás modelos no cambian (de -8 a +3 %).
 
 **Las tablas que siguen son anteriores a los bloques.** Mediana de 20 ejecuciones con una imagen, en milisegundos; mejor de dos rondas alternadas, con la máquina cargada (carga media de 22 a 40), así que son aproximados. `forja → OpenVINO` es `forja::graph` compilando el modelo entero con el plugin de CPU de OpenVINO 2026 en `f32`.
 

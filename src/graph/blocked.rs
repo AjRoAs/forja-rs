@@ -5,10 +5,14 @@
 //! packs the weights once, reorders the image when it enters and leaves, and computes the sums and
 //! activations after a convolution inside it. Its memory is its own, in whole cache lines, and is
 //! kept from one run to the next.
+//!
+//! Nodes that only choose channels (`Concat`, `Split` and the `Reshape`, `Transpose`, `Reshape` that
+//! shuffles them) do not run: their results are lists of where each channel is. A convolution over
+//! all the channels reads them from there, and only the other operations need them put together.
 
 use super::ops::pool_windows;
 use super::*;
-use crate::backend::cpu_blocked::{self as cpu, Conv, Each, LANES, Limits, Line, Pooled, Windows};
+use crate::backend::cpu_blocked::{self as cpu, Conv, Each, Input, LANES, Limits, Line, Pooled, Taken, Windows};
 use crate::backend::threads;
 use crate::profile;
 use std::collections::HashMap;
@@ -30,6 +34,22 @@ enum Source {
     Buffer(usize),
 }
 
+/// Where a channel is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spot {
+    buffer: usize,
+    /// Blocks that the buffer has for each image.
+    blocks: usize,
+    channel: usize,
+}
+
+impl Spot {
+    /// The line of its first pixel in an image.
+    fn line(&self, image: usize, plane: usize) -> usize {
+        (image * self.blocks + self.channel / LANES) * plane
+    }
+}
+
 enum Work {
     Enter {
         input: usize,
@@ -41,6 +61,8 @@ enum Work {
         conv: Box<Conv>,
         images: usize,
         x: Source,
+        /// The channels of the input, if they are not together. Then nothing else is read.
+        listed: Vec<Spot>,
         from: Option<usize>,
         y: usize,
     },
@@ -63,12 +85,32 @@ enum Work {
         b: usize,
         y: usize,
     },
-    /// Buffers with their lines for each image.
-    Concat {
+    /// Channels put together: for each block, what it takes from where.
+    Collect {
         images: usize,
-        parts: Vec<(usize, usize)>,
+        plane: usize,
+        blocks: Vec<Vec<(Taken, Spot)>>,
         y: usize,
     },
+}
+
+/// What each block takes to hold these channels in order.
+fn collected(spots: &[Spot]) -> Vec<Vec<(Taken, Spot)>> {
+    let block = |spots: &[Spot]| {
+        let mut parts: Vec<(Taken, Spot)> = Vec::new();
+        for (c, &s) in spots.iter().enumerate() {
+            let start = Spot { channel: s.channel / LANES * LANES, ..s };
+            let at = parts.iter().position(|p| p.1 == start).unwrap_or_else(|| {
+                let none = Taken { which: 0, from: [0; LANES] };
+                parts.push((none, start));
+                parts.len() - 1
+            });
+            parts[at].0.which |= 1 << c;
+            parts[at].0.from[c] = (s.channel % LANES) as u32;
+        }
+        parts
+    };
+    spots.chunks(LANES).map(block).collect()
 }
 
 /// A run of nodes that works on blocks.
@@ -87,8 +129,17 @@ pub(super) struct Blocked {
 }
 
 fn image(g: &Graph, v: usize) -> Option<[usize; 4]> {
+    planes(g, v).filter(|_| g.shape(v).len() == 4)
+}
+
+/// The same, also with the channels along two axes, which count as one here.
+fn planes(g: &Graph, v: usize) -> Option<[usize; 4]> {
     let value = &g.values[v];
-    let shape: [usize; 4] = value.shape.as_deref()?.try_into().ok()?;
+    let shape = match *value.shape.as_deref()? {
+        [n, c, h, w] => [n, c, h, w],
+        [n, a, b, h, w] => [n, a * b, h, w],
+        _ => return None,
+    };
     (value.kind() == Kind::Float && !shape.contains(&0)).then_some(shape)
 }
 
@@ -109,14 +160,7 @@ fn windows(n: &Node, x: [usize; 4], y: [usize; 4], kernel: [usize; 2], pads: &[(
     if sizes.contains(&0) || !sizes.into_iter().chain([top, bottom, left, right]).all(small) {
         return None;
     }
-    let w = Windows {
-        image: [x[2], x[3]],
-        out: [y[2], y[3]],
-        kernel,
-        stride,
-        dilation,
-        before: [top, left],
-    };
+    let w = Windows { image: [x[2], x[3]], out: [y[2], y[3]], kernel, stride, dilation, before: [top, left] };
     let fits = |d: usize, after: usize| {
         let len = w.image[d] + w.before[d] + after;
         let reach = (kernel[d] - 1) * dilation[d] + 1;
@@ -165,8 +209,35 @@ fn limits(g: &Graph, n: &Node) -> Option<Limits> {
     }
 }
 
+/// Whether node `n` only chooses channels.
+fn chooses(g: &Graph, n: &Node) -> bool {
+    let computed = |v: Option<usize>| v.filter(|&v| g.constant(v).is_none());
+    let Some(first) = computed(n.input(0)) else { return false };
+    let along = |axis: i64| matches!(axis, 1 | -3);
+    match n.op.as_str() {
+        "Reshape" => planes(g, first).is_some_and(|x| planes(g, n.outputs[0]) == Some(x)),
+        "Transpose" => {
+            let swaps = n.ints("perm").is_some_and(|p| p == [0, 2, 1, 3, 4]);
+            swaps && planes(g, first).is_some() && planes(g, n.outputs[0]).is_some()
+        }
+        "Split" => {
+            let parts: Option<Vec<_>> = n.outputs.iter().map(|&v| image(g, v)).collect();
+            let all = parts.map_or(0, |p| p.iter().map(|s| s[1]).sum());
+            along(n.int("axis", 0)) && image(g, first).is_some_and(|x| x[1] == all)
+        }
+        "Concat" => {
+            let fits = |&v: &Option<usize>| computed(v).is_some_and(|v| image(g, v).is_some());
+            along(n.int("axis", 1)) && n.inputs.iter().all(fits) && image(g, n.outputs[0]).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// Whether node `n` can work on blocks.
 pub(super) fn supports(g: &Graph, n: &Node) -> bool {
+    if chooses(g, n) {
+        return true;
+    }
     let Some(y) = n.outputs.first().and_then(|&v| image(g, v)) else {
         return false;
     };
@@ -183,7 +254,8 @@ pub(super) fn supports(g: &Graph, n: &Node) -> bool {
             };
             let groups = n.int("group", 1);
             let fits = if groups == 1 { i == x[1] } else { groups == x[1] as i64 && i == 1 && o == x[1] };
-            let bias = n.input(2).is_none_or(|b| g.constant(b).is_some_and(|b| b.len() == o && b.kind() == Kind::Float));
+            let bias =
+                n.input(2).is_none_or(|b| g.constant(b).is_some_and(|b| b.len() == o && b.kind() == Kind::Float));
             fits && bias && o == y[1] && x[0] == y[0] && conv_windows(g, n).is_some()
         }
         "MaxPool" | "AveragePool" => pooling(g, n).is_some(),
@@ -191,12 +263,6 @@ pub(super) fn supports(g: &Graph, n: &Node) -> bool {
         "Relu" | "Clip" => limits(g, n).is_some(),
         "LeakyRelu" => true,
         "Add" | "Mul" => x == y && computed(1) == Some(y),
-        "Concat" => {
-            // Each one starts at a block.
-            let all: Option<Vec<_>> = (0..n.inputs.len()).map(computed).collect();
-            let whole = |all: &[[usize; 4]]| all.iter().rev().skip(1).all(|s| s[1].is_multiple_of(LANES));
-            matches!(n.int("axis", 1), 1 | -3) && all.is_some_and(|all| whole(&all))
-        }
         _ => false,
     }
 }
@@ -205,8 +271,10 @@ pub(super) fn supports(g: &Graph, n: &Node) -> bool {
 struct Plan<'a> {
     g: &'a Graph,
     inputs: &'a [usize],
-    /// The buffer of each value that has one now.
-    held: HashMap<usize, usize>,
+    /// Where the channels are of each value that is somewhere now.
+    held: HashMap<usize, Vec<Spot>>,
+    /// Values that have channels in each buffer.
+    users: Vec<usize>,
     /// Reads of each value that are still to come.
     left: HashMap<usize, usize>,
     free: Vec<usize>,
@@ -227,31 +295,81 @@ impl Plan<'_> {
             }
             None => {
                 self.sizes.push(lines);
+                self.users.push(0);
                 self.sizes.len() - 1
             }
         }
     }
 
+    /// Says where the channels of `v` are.
+    fn hold(&mut self, v: usize, spots: Vec<Spot>) {
+        buffers(&spots).for_each(|b| self.users[b] += 1);
+        if let Some(old) = self.held.insert(v, spots) {
+            self.release(&old);
+        }
+    }
+
+    fn release(&mut self, spots: &[Spot]) {
+        for b in buffers(spots) {
+            self.users[b] -= 1;
+            if self.users[b] == 0 {
+                self.free.push(b);
+            }
+        }
+    }
+
+    /// `v` has all of `buffer`, in order.
+    fn fill(&mut self, v: usize, buffer: usize) {
+        let channels = planes(self.g, v).unwrap()[1];
+        let blocks = channels.div_ceil(LANES);
+        let spot = |channel| Spot { buffer, blocks, channel };
+        self.hold(v, (0..channels).map(spot).collect());
+    }
+
+    /// The buffer that has all of `v` in order, if there is one.
+    fn whole(&self, v: usize) -> Option<usize> {
+        let spots = self.held.get(&v)?;
+        let blocks = spots.len().div_ceil(LANES);
+        let first = Spot { channel: 0, blocks, ..spots[0] };
+        let mut all = spots.iter().enumerate();
+        all.all(|(channel, &s)| s == Spot { channel, ..first }).then_some(first.buffer)
+    }
+
     /// A buffer for `v`: that of `reuse`, if this is the last time that it is read.
     fn place(&mut self, v: usize, reuse: &[usize]) -> usize {
-        let last = reuse.iter().find(|r| self.left[r] == 1).copied();
-        let b = match last {
-            // Its own read comes later, and must not give the buffer back.
-            Some(r) => self.held.remove(&r).expect("a value that is read has a buffer"),
+        let last = reuse.iter().filter(|r| self.left[r] == 1);
+        let mut last = last.filter_map(|r| self.whole(*r)).filter(|&b| self.users[b] == 1);
+        let b = match last.next() {
+            Some(b) => b,
             None => self.take(lines(image(self.g, v).unwrap())),
         };
-        self.held.insert(v, b);
+        // If the buffer had an owner already, it has two until the read of the first ends.
+        self.fill(v, b);
         b
     }
 
-    /// The buffer of `v`, which may have to come in.
+    /// Where the channels of `v` are, which may have to come in.
+    fn spots(&mut self, v: usize) -> Vec<Spot> {
+        if !self.held.contains_key(&v) {
+            self.buffer(v);
+        }
+        self.held[&v].clone()
+    }
+
+    /// The buffer of `v`, which may have to come in or be put together.
     fn buffer(&mut self, v: usize) -> usize {
-        if let Some(&b) = self.held.get(&v) {
+        if let Some(b) = self.whole(v) {
             return b;
         }
-        let shape = image(self.g, v).unwrap();
+        let shape = planes(self.g, v).unwrap();
         let y = self.take(lines(shape));
-        self.held.insert(v, y);
+        if let Some(spots) = self.held.get(&v) {
+            let collect = Work::Collect { images: shape[0], plane: shape[2] * shape[3], blocks: collected(spots), y };
+            self.works.push((collect, lines(shape)));
+            self.fill(v, y);
+            return y;
+        }
+        self.fill(v, y);
         let enter = Work::Enter {
             input: self.inputs.iter().position(|&i| i == v).expect("an input"),
             channels: shape[1],
@@ -266,18 +384,46 @@ impl Plan<'_> {
         let left = self.left.get_mut(&v).unwrap();
         *left -= 1;
         if *left == 0
-            && let Some(b) = self.held.remove(&v)
+            && let Some(spots) = self.held.remove(&v)
         {
-            self.free.push(b);
+            self.release(&spots);
         }
     }
+
+    /// The results of a node that [`chooses`] channels.
+    fn choose(&mut self, n: &Node) {
+        let mut all = Vec::new();
+        for &v in n.inputs.iter().flatten().filter(|&&v| self.g.constant(v).is_none()) {
+            all.extend(self.spots(v));
+        }
+        if n.op == "Transpose" {
+            let across = self.g.shape(n.inputs[0].unwrap())[2];
+            all = (0..across).flat_map(|b| all.iter().skip(b).step_by(across).copied()).collect();
+        }
+        for &v in &n.outputs {
+            let rest = all.split_off(planes(self.g, v).unwrap()[1]);
+            let own = std::mem::replace(&mut all, rest);
+            // Nobody may want one of the parts.
+            if self.left.contains_key(&v) {
+                self.hold(v, own);
+            }
+        }
+    }
+}
+
+/// The buffers of some channels, once each.
+fn buffers(spots: &[Spot]) -> impl Iterator<Item = usize> {
+    let mut all: Vec<usize> = spots.iter().map(|s| s.buffer).collect();
+    all.sort_unstable();
+    all.dedup();
+    all.into_iter()
 }
 
 impl Blocked {
     /// `None` if the reordering would cost more than it saves. Every node is one that this
     /// [`supports`].
     pub fn new(g: &Graph, nodes: Vec<usize>, inputs: Vec<usize>, outputs: Vec<usize>) -> Option<Blocked> {
-        let size = |&v: &usize| image(g, v).map(|s| lines(s) * LANES);
+        let size = |&v: &usize| planes(g, v).map(|s| lines(s) * LANES);
         let moved: usize = inputs.iter().chain(&outputs).filter_map(size).sum();
         let products = |&i: &usize| {
             let n = &g.nodes[i];
@@ -299,6 +445,7 @@ impl Blocked {
             g,
             inputs: &inputs,
             held: HashMap::new(),
+            users: Vec::new(),
             left: left.collect(),
             free: Vec::new(),
             sizes: Vec::new(),
@@ -318,6 +465,11 @@ impl Blocked {
                 continue;
             }
             let n = &g.nodes[nodes[k]];
+            if chooses(g, n) {
+                plan.choose(n);
+                reads(g, nodes[k]).for_each(|v| plan.read(v));
+                continue;
+            }
             let mut out = n.outputs[0];
             let mut sum = None;
             if n.op == "Conv"
@@ -350,13 +502,23 @@ impl Blocked {
                     let each = n.int("group", 1) != 1;
                     let from = sum.map(|v| plan.buffer(v));
                     let bare = !plan.held.contains_key(&x) && shape[1] <= 4 && !each;
+                    let windows = conv_windows(g, n)?;
+                    let stride = windows.stride[1];
+                    let mut listed = Vec::new();
                     let source = match inputs.iter().position(|&i| i == x) {
                         Some(i) if bare => Source::Input(i),
-                        _ => Source::Buffer(plan.buffer(x)),
+                        _ => {
+                            if !each && stride == 1 && plan.held.contains_key(&x) && plan.whole(x).is_none() {
+                                listed = plan.spots(x);
+                                Source::Buffer(listed[0].buffer)
+                            } else {
+                                Source::Buffer(plan.buffer(x))
+                            }
+                        }
                     };
                     let bias = n.input(2).and_then(|b| g.constant(b)).map(Const::floats);
                     let conv = Conv::new(
-                        conv_windows(g, n)?,
+                        windows,
                         [shape[1], image(g, out)?[1]],
                         each,
                         matches!(source, Source::Input(_)),
@@ -368,6 +530,7 @@ impl Blocked {
                         conv: Box::new(conv),
                         images: shape[0],
                         x: source,
+                        listed,
                         from,
                         y: plan.place(out, sum.as_slice()),
                     }
@@ -382,22 +545,8 @@ impl Blocked {
                         y: plan.place(out, &[]),
                     }
                 }
-                "GlobalAveragePool" => Work::Mean {
-                    planes: total,
-                    plane: shape[2] * shape[3],
-                    x: plan.buffer(x),
-                    y: plan.place(out, &[]),
-                },
-                "Concat" => {
-                    let parts = reads(g, nodes[k]).map(|v| {
-                        let size = lines(image(g, v).unwrap()) / shape[0];
-                        (plan.buffer(v), size)
-                    });
-                    Work::Concat {
-                        images: shape[0],
-                        parts: parts.collect(),
-                        y: plan.place(out, &[]),
-                    }
+                "GlobalAveragePool" => {
+                    Work::Mean { planes: total, plane: shape[2] * shape[3], x: plan.buffer(x), y: plan.place(out, &[]) }
                 }
                 op => {
                     let second = if matches!(op, "Add" | "Mul") { n.input(1)? } else { x };
@@ -418,18 +567,10 @@ impl Blocked {
             plan.works.push((work, total));
             reads(g, nodes[k]).chain(sum).for_each(|v| plan.read(v));
         }
-        let results = outputs.iter().map(|&o| (plan.held[&o], image(g, o).unwrap()));
+        let results = outputs.iter().map(|&o| (plan.buffer(o), planes(g, o).unwrap()));
         let results = results.collect();
         let Plan { sizes, works, .. } = plan;
-        Some(Blocked {
-            nodes,
-            inputs,
-            outputs,
-            works,
-            sizes,
-            results,
-            idle: Mutex::new(Vec::new()),
-        })
+        Some(Blocked { nodes, inputs, outputs, works, sizes, results, idle: Mutex::new(Vec::new()) })
     }
 
     /// The outputs, from the values of the inputs in the shapes of the graph.
@@ -517,6 +658,20 @@ impl Shared {
     }
 }
 
+/// The first pixel of a channel.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct Channel(*const f32);
+// SAFETY: they are only read, while nobody writes there.
+unsafe impl Sync for Channel {}
+
+impl Channel {
+    fn pointers(all: &[Channel]) -> &[*const f32] {
+        // SAFETY: it is nothing but the pointer.
+        unsafe { std::slice::from_raw_parts(all.as_ptr().cast(), all.len()) }
+    }
+}
+
 struct SharedValues(*mut f32, usize);
 // SAFETY: as for `Shared`.
 unsafe impl Sync for SharedValues {}
@@ -540,12 +695,7 @@ impl Work {
         // the sizes that its plan gave them; a result shares one only with an operand that is read
         // line by line.
         match self {
-            &Work::Enter {
-                input,
-                channels,
-                plane,
-                y,
-            } => {
+            &Work::Enter { input, channels, plane, y } => {
                 let _span = profile::host("reorder");
                 let (x, y) = (inputs[input], buffers[y]);
                 let blocks = channels.div_ceil(LANES);
@@ -557,38 +707,37 @@ impl Work {
                     unsafe { cpu::enter(&x[from..][..count], y.lines_mut(i * plane, plane)) }
                 });
             }
-            Work::Conv {
-                conv,
-                images,
-                x,
-                from,
-                y,
-            } => {
+            Work::Conv { conv, images, x, listed, from, y } => {
                 let _span = profile::host("convolution");
                 profile::work(2 * images * conv.work(), 4 * LANES * total);
                 let threads = threads::count();
                 let tasks = conv.tasks(threads);
+                let plane = conv.read() / conv.inputs().next_multiple_of(LANES);
+                let spots = (0..*images).flat_map(|i| listed.iter().map(move |s| (i, s)));
+                let spots = spots.map(|(i, s)| {
+                    let first: *const f32 = buffers[s.buffer].at(s.line(i, plane), plane).cast();
+                    Channel(first.wrapping_add(s.channel % LANES))
+                });
+                let spots: Vec<Channel> = spots.collect();
                 threads::run(images * tasks, |t| {
                     let (image, task) = (t / tasks, t % tasks);
                     let read = image * conv.read();
-                    let x: *const f32 = match *x {
-                        Source::Input(i) => inputs[i][read..][..conv.read()].as_ptr(),
-                        Source::Buffer(b) => buffers[b].at(read / LANES, conv.read() / LANES).cast(),
+                    let x = match *x {
+                        _ if !listed.is_empty() => {
+                            Input::Listed(Channel::pointers(&spots[image * listed.len()..][..listed.len()]))
+                        }
+                        Source::Input(i) => Input::Whole(inputs[i][read..][..conv.read()].as_ptr()),
+                        Source::Buffer(b) => Input::Whole(buffers[b].at(read / LANES, conv.read() / LANES).cast()),
                     };
-                    let from = from.map_or(std::ptr::null(), |b| buffers[b].at(image * conv.len(), conv.len()).cast_const());
+                    let from =
+                        from.map_or(std::ptr::null(), |b| buffers[b].at(image * conv.len(), conv.len()).cast_const());
                     let y = buffers[*y].at(image * conv.len(), conv.len());
                     // SAFETY: the buffers hold what the convolution reads and writes, and each task
                     // writes its own outputs.
                     unsafe { conv.run(task, threads, x, from, y) }
                 });
             }
-            Work::Pool {
-                windows,
-                how,
-                planes,
-                x,
-                y,
-            } => {
+            Work::Pool { windows, how, planes, x, y } => {
                 let _span = profile::host("pool");
                 let ([h, w], [oh, ow]) = (windows.image, windows.out);
                 each_plane(*planes, oh * ow * windows.kernel[0], |i| {
@@ -617,18 +766,15 @@ impl Work {
                     unsafe { cpu::elementwise(op, n, a, b, y) }
                 });
             }
-            Work::Concat { images, parts, y } => {
+            Work::Collect { images, plane, blocks, y } => {
                 let _span = profile::host("concat");
-                let row = total / images;
-                threads::run(images * parts.len(), |t| {
-                    let (image, part) = (t / parts.len(), t % parts.len());
-                    let before: usize = parts[..part].iter().map(|p| p.1).sum();
-                    let (b, n) = parts[part];
-                    // SAFETY: each task has lines of its own, in a buffer that is no part.
-                    unsafe {
-                        let y = buffers[*y].lines_mut(image * row + before, n);
-                        y.copy_from_slice(buffers[b].lines(image * n, n));
-                    }
+                each_plane(images * blocks.len(), *plane, |i| {
+                    let (image, block) = (i / blocks.len(), i % blocks.len());
+                    let part =
+                        |&(t, s): &(Taken, Spot)| (t, buffers[s.buffer].at(s.line(image, *plane), *plane).cast_const());
+                    let parts: Vec<_> = blocks[block].iter().map(part).collect();
+                    // SAFETY: each task has a plane of its own, in a buffer that has none of these channels.
+                    unsafe { cpu::collect(&parts, buffers[*y].lines_mut(i * plane, *plane)) }
                 });
             }
         }
