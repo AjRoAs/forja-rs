@@ -88,7 +88,8 @@ python scripts/ops_ggml.py LLAMA_CPP target/release/examples/ggml cuda:0 cuda
   de amdgpu (`ring gfx_0.0.0 timeout`): 3×3 con 2×320×64×64 y 1×512×128×128, 1×1 con 16×256×56×56 y 3×3 dilatada
   con 8×256×64×64. Figuran como «falla». **No repetirlas**: `burn_ops` excluye todos los `grad conv` en esa GPU,
   incluso con filtro explícito y `--values`. Las otras seis filas de esa familia quedan «sin medir» por precaución.
-  Las demás filas de Burn coinciden con forja y se midieron con `--final --all`; en la segunda ronda 93 de 443 bajaron más de un 5 %.
+  Las demás filas de Burn coinciden con forja y se midieron con `--final --all` en tres rondas;
+  en la última, 24 de 444 bajaron más de un 5 %.
   `linalg qr 4096` y `linalg svd 4096` no terminan en un turno de 60 s. Como en la RTX, sus operaciones en `bf16` dan otros valores
   («distinto») o NaN («falla»), y `gather_nd` falla.
 

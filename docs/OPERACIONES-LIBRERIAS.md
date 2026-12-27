@@ -19,7 +19,7 @@ PyTorch, en [OPERACIONES.md](OPERACIONES.md); las demás informan. Versiones, c�
 | Vulkan (RTX) | PyTorch (CUDA) | 469 | 135 | 30 | 304 | 1.09 |
 | Vulkan (RTX) | Burn | 447 | 300 | 88 | 59 | 0.47 |
 | Vulkan (880M) | PyTorch (ROCm) | 464 | 284 | 94 | 86 | 0.74 |
-| Vulkan (880M) | Burn | 443 | 356 | 59 | 28 | 0.33 |
+| Vulkan (880M) | Burn | 443 | 345 | 69 | 29 | 0.33 |
 | CPU | PyTorch | 478 | 343 | 39 | 96 | 0.54 |
 | CPU | JAX | 480 | 327 | 32 | 121 | 0.60 |
 | CPU | ONNX Runtime | 317 | 237 | 18 | 62 | 0.43 |
@@ -1107,42 +1107,42 @@ Milisegundos, forja / ggml b13548.
 | Operación | forja | PyTorch (ROCm) | Burn |
 |---|---|---|---|
 | elem add | **3.02** | 3.07 | 3.13 |
-| elem mul | **3.01** | 3.12 | 3.19 |
+| elem mul | **3.01** | 3.12 | 3.16 |
 | elem div | **2.98** | 3.17 | 3.09 |
-| elem add broadcast row | **2** | 2.21 | 2.12 |
+| elem add broadcast row | **2** | 2.21 | 2.09 |
 | elem add scalar | **2.04** | 2.16 | 2.07 |
 | elem maximum | **3.01** | 3.07 | 3.15 |
 | elem pow tensor | 3.02 | **3.02** | 3.22 |
-| elem greater | 2.24 | **2.23** | 2.44 |
+| elem greater | 2.24 | **2.23** | 2.39 |
 | elem where | **3.31** | 3.34 | 3.39 |
 | elem masked_fill | **2.31** | 4.43 | 2.41 |
 | elem clamp | 2.05 | **2.03** | 2.22 |
-| elem exp | 2.06 | **2.06** | 2.19 |
+| elem exp | 2.06 | **2.06** | 2.12 |
 | elem log | **2.03** | 2.06 | 2.14 |
 | elem sqrt | **2.04** | 2.06 | 2.09 |
 | elem reciprocal | **2.03** | 2.04 | 2.16 |
 | elem sin | 2.04 | **2.02** | 2.16 |
 | elem erf | **2.04** | 2.06 | 2.16 |
-| elem powf 2.5 | **2.04** | 2.06 | 2.21 |
+| elem powf 2.5 | **2.04** | 2.06 | 2.19 |
 | act relu | 2.04 | **2.04** | 2.17 |
 | act gelu | **2.04** | 2.07 | 2.18 |
 | act gelu tanh | **2.04** | 2.07 | 2.15 |
 | act silu | 2.04 | **2.02** | 2.26 |
-| act sigmoid | 2.04 | **2.02** | 2.26 |
+| act sigmoid | 2.04 | **2.02** | 2.17 |
 | act tanh | **2.04** | 2.04 | 2.12 |
 | act softplus | 2.04 | **2.02** | 2.19 |
 | act leaky_relu | 2.04 | **2.02** | 2.17 |
-| act elu | **2.04** | 2.07 | 2.27 |
+| act elu | **2.04** | 2.07 | 2.15 |
 | act mish | **2.04** | 2.04 | 2.13 |
-| act hard_swish | **2.03** | 2.05 | 2.25 |
-| type f32 to f16 | **1.49** | 1.74 | 1.59 |
+| act hard_swish | **2.03** | 2.05 | 2.17 |
+| type f32 to f16 | **1.49** | 1.74 | 1.58 |
 | type f16 to f32 | **1.54** | 1.75 | 1.61 |
 | type f32 to i32 | **2.03** | 2.28 | 2.16 |
 | reduce sum all | **1.02** | 1.12 | 415 |
 | reduce sum last axis | **1.01** | 1.16 | 11.4 |
 | reduce sum first axis | **1.09** | 1.12 | 1.15 |
 | reduce mean middle axis | 1.06 | **1.04** | 1.09 |
-| reduce max last axis | **0.986** | 1.15 | 13.3 |
+| reduce max last axis | **0.986** | 1.15 | 13.2 |
 | reduce argmax last axis | **1.01** | 1.17 | 11.7 |
 | reduce var last axis | **0.999** | 1.19 | 26.9 |
 | reduce prod last axis | **0.988** | 1.17 | 11.4 |
@@ -1153,8 +1153,8 @@ Milisegundos, forja / ggml b13548.
 | norm softmax | **2.05** | 2.17 | 29.4 |
 | norm log_softmax | 3.05 | **2.2** | 31 |
 | norm layer_norm | 2.91 | **2.19** | 30.1 |
-| norm rms_norm | 2.75 | **2.19** | 15.7 |
-| move transpose | 7.96 | 9.64 | **2.2** |
+| norm rms_norm | 2.75 | **2.19** | 15.5 |
+| move transpose | 7.96 | 9.64 | **2.14** |
 | move concat | **3.98** | 4.53 | 4.22 |
 | move pad | **2.05** | 3.29 | 3.2 |
 | move roll | **2** | 2.22 | 2.17 |
@@ -1167,7 +1167,7 @@ Milisegundos, forja / ggml b13548.
 | index embedding | **2.06** | 2.15 | 2.19 |
 | index nonzero | **2.74** | 6.09 | 434 |
 | sort sort last axis | **6.59** | 13.9 | 322 |
-| sort topk 50 | **5.8** | 10.1 | 22.7 |
+| sort topk 50 | **5.8** | 10.1 | 22.2 |
 | sort sort 4M | 8 | **7.87** | 109 |
 | random normal | **0.969** | 1.07 | 1.07 |
 | random seeded uniform | **0.961** | – | no existe |
@@ -1179,7 +1179,7 @@ Milisegundos, forja / ggml b13548.
 | norm softmax middle axis | **4.04** | 4.84 | 6.13 |
 | index gather random | 20 | 26.7 | **19.4** |
 | index scatter_add random | **7.76** | 56.3 | 44.4 |
-| index scatter amax random | **8.69** | 66.1 | 74.5 |
+| index scatter amax random | **8.69** | 66.1 | 74.4 |
 | move concat last axis | **4.03** | 4.47 | 4.29 |
 | move flip last axis | **2.01** | 2.14 | 2.3 |
 | move pad reflect | **2.05** | 2.18 | 6.63 |
@@ -1191,62 +1191,62 @@ Milisegundos, forja / ggml b13548.
 | matmul 4096 | **59.7** | 251 | 87.2 |
 | matmul linear 16x1024, 1024 to 4096 | **59.4** | 242 | 74.9 |
 | matmul f16 linear 16x1024, 1024 to 4096 | 37.4 | **26.1** | 57.8 |
-| matmul matrix by vector 4096 | **1.03** | 2.31 | 1.34 |
+| matmul matrix by vector 4096 | **1.03** | 2.31 | 1.3 |
 | matmul batch 4096 of 64 | **3.06** | 3.38 | 4.16 |
 | matmul scores 8x16 heads, 1024 | **10.7** | 32.4 | 18.4 |
 | attention 8x16 heads, 1024 | 45.1 | 107 | **25.5** |
 | attention causal 8x16 heads, 1024 | 39.4 | 127 | **14.5** |
-| matmul dot 16.8M | **1.99** | 3.21 | 444 |
+| matmul dot 16.8M | **1.99** | 3.21 | 436 |
 | conv2d 3x3 2x320x64x64 | 4.02 | **2.62** | 11.6 |
 | conv2d f16 3x3 2x320x64x64 | 4.53 | **1.13** | 5.11 |
 | grad conv2d 3x3 2x320x64x64 | 16.3 | **9.45** | falla |
-| conv2d 3x3 1x512x128x128 | **15.2** | 17.2 | 66.7 |
-| conv2d f16 3x3 1x512x128x128 | 16.7 | **8.09** | 25.6 |
+| conv2d 3x3 1x512x128x128 | **15.2** | 17.2 | 65.2 |
+| conv2d f16 3x3 1x512x128x128 | 16.7 | **8.09** | 25.2 |
 | grad conv2d 3x3 1x512x128x128 | 108 | **74.5** | falla |
 | conv2d 3x3 stride 2 2x320x64x64 | **2.48** | 2.92 | 4 |
 | conv2d f16 3x3 stride 2 2x320x64x64 | 1.28 | **0.728** | 1.62 |
 | grad conv2d 3x3 stride 2 2x320x64x64 | **8.98** | 12.3 | sin medir |
 | conv2d 1x1 16x256x56x56 | **9.69** | 17.5 | 10.1 |
-| conv2d f16 1x1 16x256x56x56 | 4.03 | **1.64** | 5.62 |
+| conv2d f16 1x1 16x256x56x56 | 4.03 | **1.64** | 5.56 |
 | grad conv2d 1x1 16x256x56x56 | **35.2** | 66.4 | falla |
-| conv2d 7x7 stride 2 32x3x224x224 | 6.34 | **2.71** | 15.3 |
+| conv2d 7x7 stride 2 32x3x224x224 | 6.34 | **2.71** | 15.2 |
 | conv2d f16 7x7 stride 2 32x3x224x224 | 5.95 | **2.39** | 29.9 |
 | grad conv2d 7x7 stride 2 32x3x224x224 | 60.9 | **49.4** | sin medir |
 | conv2d depthwise 7x7 16x384x56x56 | 9.9 | 33.5 | **5.82** |
-| conv2d f16 depthwise 7x7 16x384x56x56 | 13.9 | 31.7 | **3.13** |
+| conv2d f16 depthwise 7x7 16x384x56x56 | 13.9 | 31.7 | **3.11** |
 | grad conv2d depthwise 7x7 16x384x56x56 | **56.9** | 130 | sin medir |
 | conv2d dilated 3x3 8x256x64x64 | **18.3** | 1.13e+03 | 32.5 |
-| conv2d f16 dilated 3x3 8x256x64x64 | 10.4 | **5.52** | 13.3 |
+| conv2d f16 dilated 3x3 8x256x64x64 | 10.4 | **5.52** | 13.1 |
 | grad conv2d dilated 3x3 8x256x64x64 | **63.9** | 4.71e+03 | falla |
-| conv1d 3 8x512x3000 | **18.6** | 43.2 | 31.4 |
+| conv1d 3 8x512x3000 | **18.6** | 43.2 | 30.1 |
 | conv1d f16 3 8x512x3000 | 11.9 | **8.67** | 12.4 |
 | grad conv1d 3 8x512x3000 | **64.8** | 143 | sin medir |
 | conv3d 3x3x3 1x64x32x64x64 | **22.5** | 74.3 | 25.6 |
 | conv3d f16 3x3x3 1x64x32x64x64 | 15.8 | **5.29** | 14 |
 | grad conv3d 3x3x3 1x64x32x64x64 | **145** | 232 | sin medir |
-| conv2d transposed 4x4 stride 2 | 61.7 | **6.72** | 14.5 |
+| conv2d transposed 4x4 stride 2 | 61.7 | **6.72** | 14.3 |
 | pool max 2x2 | **3.71** | 5.41 | 11 |
 | pool max 3x3 stride 2 | **3.66** | 5.5 | 10.9 |
 | pool avg 2x2 | **3.9** | 3.95 | 10.3 |
-| pool global average | 3.19 | **2.9** | 3.16 |
+| pool global average | 3.19 | **2.9** | 3.15 |
 | norm group_norm 32 | 12.8 | **10.2** | 31.4 |
 | resize nearest x2 | **16.3** | 18.2 | 22.1 |
 | resize bilinear x2 | **17.7** | 17.9 | 22.7 |
 | resize bicubic x2 | **21.5** | 38.1 | 22.6 |
-| move pixel_shuffle | **6.22** | 13.4 | 12.9 |
+| move pixel_shuffle | **6.22** | 13.4 | 12.8 |
 | move permute NCHW to NHWC | **6.26** | 13.4 | 6.35 |
 | recurrent LSTM 2x512 bidirectional | **140** | 284 | 427 |
 | fft STFT 8x30 s | 6.91 | **4.6** | 121 |
 | fft complex 4096x1024 | 3.66 | **2.12** | 8.15 |
-| linalg cholesky 1024 | **2.71** | 4.75 | 440 |
+| linalg cholesky 1024 | **2.71** | 4.75 | 387 |
 | linalg solve 1024 | **3.62** | 6.09 | 14.6 |
-| linalg lu 1024 | **4.92** | 8.89 | 208 |
+| linalg lu 1024 | **4.92** | 8.89 | 205 |
 | linalg qr 1024 | **11.7** | 32.1 | 910 |
 | linalg svd 512 | **9.79** | 236 | 91.7 |
 | linalg cholesky 256x64 | **0.618** | 1.71 | 27.7 |
 | linalg solve 256x64 | **0.69** | 2.21 | 2.45 |
 | linalg inverse 256x64 | **0.89** | 3.84 | no existe |
-| linalg det 256x64 | **0.657** | 1.06 | 28.1 |
+| linalg det 256x64 | **0.657** | 1.06 | 28 |
 | linalg lu 256x64 | **1.35** | 1.75 | 30.9 |
 | linalg qr 256x64 | **4.3** | 271 | 44.8 |
 | linalg svd 256x64 | **30.2** | – | 78.2 |
@@ -1264,7 +1264,7 @@ Milisegundos, forja / ggml b13548.
 | linalg inverse 2048 | **42.7** | 72.6 | no existe |
 | linalg det 2048 | **11.7** | 30.6 | 559 |
 | linalg lu 2048 | **18.7** | 55.8 | 558 |
-| linalg qr 2048 | **59.3** | 132 | 6.53e+03 |
+| linalg qr 2048 | **59.3** | 132 | 6.48e+03 |
 | linalg svd 2048 | **228** | – | 7.13e+03 |
 | linalg cholesky 4096 | **58.4** | 193 | 4.11e+03 |
 | linalg solve 4096 | **96.1** | 168 | 1.73e+03 |
@@ -1280,7 +1280,7 @@ Milisegundos, forja / ggml b13548.
 | trig atan | **2.03** | 2.25 | 2.14 |
 | trig atan2 | **2.98** | 3.39 | 3.11 |
 | trig sinh | **2.03** | 2.28 | 2.11 |
-| trig cosh | **2.03** | 2.22 | 2.17 |
+| trig cosh | **2.03** | 2.22 | 2.15 |
 | trig asinh | **2.04** | 2.24 | 2.13 |
 | trig acosh | **2.01** | 2.23 | 2.04 |
 | trig atanh | **2.02** | 2.25 | 2.12 |
@@ -1288,7 +1288,7 @@ Milisegundos, forja / ggml b13548.
 | math sub | **2.96** | 3.15 | 3.19 |
 | math neg | **2.02** | 2.21 | 2.19 |
 | math abs | **2.03** | 2.16 | 2.18 |
-| math sign | **2.03** | 2.12 | 2.18 |
+| math sign | **2.03** | 2.12 | 2.09 |
 | math square | **2.03** | 2.13 | 2.09 |
 | math erfc | **2.03** | 2.1 | no existe |
 | math log1p | **2.02** | 2.09 | 2.17 |
@@ -1299,13 +1299,13 @@ Milisegundos, forja / ggml b13548.
 | math trunc | **2.03** | 2.09 | 2.08 |
 | math minimum | **2.97** | 3.35 | 3.17 |
 | math fmod | **2.97** | 3.16 | 3.08 |
-| math remainder | **2.97** | 3.09 | 3.11 |
+| math remainder | **2.97** | 3.09 | 3.08 |
 | math div_trunc | **2.97** | 3.1 | 5.12 |
 | math logaddexp | **2.96** | 3.15 | no existe |
 | logic equal | **2.2** | 2.3 | 2.26 |
 | logic less or equal scalar | **1.24** | 1.28 | 1.27 |
 | logic is_nan | **1.23** | 1.27 | 1.27 |
-| logic is_finite | **1.23** | 5.41 | 4.36 |
+| logic is_finite | **1.23** | 5.41 | 4.31 |
 | logic is_close | **2.22** | 23.4 | 25 |
 | logic any | **0.322** | 0.398 | 0.72 |
 | logic all | **0.324** | 0.401 | 0.723 |
@@ -1320,38 +1320,38 @@ Milisegundos, forja / ggml b13548.
 | act softsign | **2.03** | 7.52 | 2.25 |
 | act log_sigmoid | **2.03** | 2.13 | 2.15 |
 | act hard_sigmoid | **2.03** | 2.19 | 2.14 |
-| act threshold | **2.04** | 2.14 | 2.22 |
-| act glu | **1.5** | 1.61 | 1.65 |
+| act threshold | **2.04** | 2.14 | 2.19 |
+| act glu | **1.5** | 1.61 | 1.64 |
 | act softmin | **4.03** | 4.26 | 32.5 |
 | act swiglu | **3.02** | 5.41 | 3.11 |
-| int add | **2.98** | 3.13 | 3.21 |
+| int add | **2.98** | 3.13 | 3.16 |
 | int add scalar | **2.03** | 2.09 | 2.16 |
 | int mul | **3.05** | 3.1 | 3.12 |
-| int div_trunc | **2.99** | 3.14 | 3.41 |
+| int div_trunc | **2.99** | 3.14 | 3.16 |
 | int remainder | **3** | 3.12 | 3.18 |
 | int maximum | **2.99** | 3.08 | 3.17 |
-| int greater | **2.21** | 2.28 | 2.42 |
+| int greater | **2.21** | 2.28 | 2.4 |
 | int and | **3** | 3.08 | 3.1 |
-| int or | **3.01** | 3.09 | 3.33 |
+| int or | **3.01** | 3.09 | 3.16 |
 | int xor | **2.99** | 3.12 | 3.14 |
 | int not | **2.03** | 2.1 | 2.19 |
 | int shift left | **2.99** | 3.17 | 3.05 |
-| int shift right | **2.99** | 3.11 | 3.14 |
-| int to f32 | **2.03** | 2.13 | 2.19 |
+| int shift right | **2.99** | 3.11 | 3.03 |
+| int to f32 | **2.03** | 2.13 | 2.09 |
 | int to u8 | **1.22** | 1.32 | 1.32 |
 | int sum last axis | **0.987** | 1.1 | 12.1 |
 | int max last axis | **0.991** | 1.13 | 11.7 |
-| int cumsum last axis | **2.13** | 2.65 | 156 |
+| int cumsum last axis | **2.13** | 2.65 | 127 |
 | int sort last axis | **6.49** | 13.1 | 278 |
-| f16 add | **1.53** | 1.58 | 1.66 |
+| f16 add | **1.53** | 1.58 | 1.58 |
 | f16 mul | **1.53** | 1.59 | 1.64 |
 | f16 add scalar | **1.03** | 1.09 | 1.06 |
-| f16 exp | **1.03** | 1.09 | 1.13 |
-| f16 gelu | **1.03** | 1.09 | 1.16 |
-| f16 silu | **1.03** | 1.08 | 1.17 |
-| f16 sum last axis | **0.527** | 0.545 | 20.1 |
+| f16 exp | **1.03** | 1.09 | 1.07 |
+| f16 gelu | **1.03** | 1.09 | 1.09 |
+| f16 silu | **1.03** | 1.08 | 1.1 |
+| f16 sum last axis | **0.527** | 0.545 | 20 |
 | f16 softmax | **1.05** | 1.3 | 38.4 |
-| f16 layer_norm | **1.05** | 1.16 | 39.3 |
+| f16 layer_norm | **1.05** | 1.16 | 38.4 |
 | f16 rms_norm | **1.06** | 1.16 | 15.4 |
 | f16 transpose | 10.1 | 4.96 | **1.13** |
 | f16 concat | 9.98 | 2.53 | **2.16** |
@@ -1376,29 +1376,29 @@ Milisegundos, forja / ggml b13548.
 | bf16 conv2d 3x3 2x320x64x64 | 4.51 | **2.32** | distinto |
 | reduce max all | **1.02** | 1.06 | 1.49 |
 | reduce mean all | **1.02** | 1.06 | 1.49 |
-| reduce min first axis | **1.09** | 1.13 | 1.18 |
+| reduce min first axis | **1.09** | 1.13 | 1.15 |
 | reduce argmin middle axis | 1.14 | **1.1** | 1.1 |
 | reduce sum two axes | **1.01** | 1.07 | 30.6 |
-| reduce max with indices | **1.07** | 1.2 | 12.1 |
+| reduce max with indices | **1.07** | 1.2 | 11.4 |
 | reduce nan_max | **1.03** | 5.25 | 1.04e+03 |
 | reduce norm L1 last axis | **1.03** | 1.18 | 14.3 |
-| reduce norm L3 last axis | **1.02** | 1.52 | 13.9 |
-| reduce median last axis | **6.83** | 13.5 | 353 |
+| reduce norm L3 last axis | **1.02** | 1.52 | 13.6 |
+| reduce median last axis | **6.83** | 13.5 | 348 |
 | reduce logsumexp first axis | **1.1** | 8.86 | no existe |
-| scan cumsum middle axis | **2.25** | 2.43 | 2.48 |
-| scan cumprod last axis | **2.14** | 2.69 | 182 |
+| scan cumsum middle axis | 2.25 | 2.43 | **2.18** |
+| scan cumprod last axis | **2.14** | 2.69 | 158 |
 | scan cummax last axis | **3.13** | 5.22 | 182 |
-| scan cummin first axis | 3.25 | 4.63 | **2.3** |
+| scan cummin first axis | 3.25 | 4.63 | **2.29** |
 | scan logcumsumexp last axis | **2.12** | 4.29 | no existe |
 | sort argsort last axis | **6.57** | 13.2 | 337 |
 | sort sort descending middle axis | **19.4** | 39.4 | 554 |
-| sort topk 5 | **5.82** | 10.2 | 16 |
+| sort topk 5 | **5.82** | 10.2 | 15.8 |
 | sort unique 4M | 19.2 | **19.1** | no existe |
 | norm normalize L2 | **3.03** | 3.42 | 15.6 |
 | reduce covariance | 40.9 | 53.3 | **33.1** |
 | index select middle axis | **1.04** | 1.16 | 1.15 |
-| index select last axis | **1.48** | 1.59 | 1.79 |
-| index copy middle axis | **2.07** | 3.34 | 3.47 |
+| index select last axis | **1.48** | 1.59 | 1.58 |
+| index copy middle axis | **2.07** | 3.34 | 3.42 |
 | index add middle axis | **2.53** | 4.29 | 3.74 |
 | index scatter replace | 8.28 | **6.44** | 37.3 |
 | index scatter replace random | **8.53** | 41 | 41.8 |
@@ -1410,18 +1410,18 @@ Milisegundos, forja / ggml b13548.
 | move narrow | **1.68** | 1.75 | 3.33 |
 | move expand | 2.16 | 2.19 | **2.13** |
 | move stack | **3.98** | 4.48 | 4.23 |
-| move split | **0.774** | 0.821 | 0.826 |
-| move tril | **1.63** | 1.74 | 2.57 |
+| move split | **0.774** | 0.821 | 0.811 |
+| move tril | **1.63** | 1.74 | 2.45 |
 | move diagonal | 0.078 | **0.0583** | no existe |
 | make zeros | 2.94 | 3.25 | **1.01** |
-| make full | 2.94 | 3.19 | **1.02** |
+| make full | 2.94 | 3.19 | **1.01** |
 | make arange 16.8M | **0.963** | 1.1 | 1.03 |
 | make eye 4096 | **0.964** | 1.09 | 1.1 |
 | make tril_mask 4096 | **0.288** | 0.781 | 0.382 |
 | make meshgrid 4096 | **0.972** | 1.14 | 1.04 |
 | make from host memory | 13.7 | 7.62 | **6.34** |
 | random dropout | **2.01** | 2.31 | 4.12 |
-| random categorical 4096x1024 | **0.344** | 2.14 | 6.71 |
+| random categorical 4096x1024 | **0.344** | 2.14 | 6.07 |
 | norm batch_norm training | **9.18** | 9.84 | 91.1 |
 | norm batch_norm inference | **6.23** | 6.76 | 6.5 |
 | norm instance_norm | 12.4 | **9.81** | 23.8 |
@@ -1438,15 +1438,15 @@ Milisegundos, forja / ggml b13548.
 | move fold 3x3 | **7.64** | 11.5 | 37.8 |
 | resize bilinear half | 6.97 | **4.28** | 10.4 |
 | resize bilinear antialias half | 7.09 | **6.48** | no existe |
-| recurrent GRU 2x512 bidirectional | **126** | 265 | 326 |
+| recurrent GRU 2x512 bidirectional | **126** | 265 | 325 |
 | recurrent RNN 2x512 bidirectional | **39.4** | 79.6 | 112 |
 | recurrent GRU 2x1024 bidirectional | **432** | – | 935 |
 | recurrent LSTM 2x1024 bidirectional | **460** | – | 1.24e+03 |
 | recurrent LSTM 1x128 batch 1 | **1.06** | 1.29 | 21 |
-| conv2d groups 32 3x3 16x256x56x56 | 8.3 | **2.06** | 8.74 |
+| conv2d groups 32 3x3 16x256x56x56 | 8.3 | **2.06** | 8.68 |
 | conv2d 5x5 8x64x128x128 | 14.5 | **6.75** | 22.9 |
 | conv2d small 3x3 1x1x28x28 | 0.0783 | **0.0379** | 0.136 |
-| conv1d depthwise 31 8x512x3000 | **4.3** | 22.7 | 7.25 |
+| conv1d depthwise 31 8x512x3000 | **4.3** | 22.7 | 7.16 |
 | conv1d transposed 16 stride 8 | 24.3 | 18.4 | **9.8** |
 | conv2d deformable 3x3 4x64x64x64 | **2.65** | 4.4 | 3.37 |
 | sample grid bilinear | **6.41** | 39 | 43.3 |
@@ -1459,35 +1459,35 @@ Milisegundos, forja / ggml b13548.
 | fft real 4096x1024 | 2.37 | 1.54 | **1.24** |
 | fft real inverse 4096x1024 | 2.36 | – | **1.24** |
 | fft complex 1024x1000 | 1.18 | **0.528** | 10.9 |
-| fft complex prime 64x1021 | 0.701 | **0.0638** | 1.44 |
+| fft complex prime 64x1021 | 0.701 | **0.0638** | 1.22 |
 | fft complex 1M points | **1.54** | 1.58 | 4.46 |
 | fft inverse STFT 8x30 s | **6.38** | 8.64 | 2.37e+03 |
-| einsum bij,bjk->bik | **1.23** | 2.82 | 1.73 |
-| einsum bij,bij->b | **0.534** | 13 | 6.5 |
+| einsum bij,bjk->bik | **1.23** | 2.82 | 1.71 |
+| einsum bij,bij->b | **0.534** | 13 | 6.37 |
 | einsum bii->b | **0.0743** | 0.0772 | 0.208 |
 | einsum bqhd,bkhd->bhqk | 2.55 | 4.67 | **2.47** |
 | einsum i,j->ij | 1.05 | **1.04** | 1.05 |
-| linalg cholesky 256 of 32 | **0.209** | 0.398 | 13.7 |
-| linalg solve 256 of 32 | **0.206** | 0.225 | 0.956 |
-| linalg det 256 of 32 | 0.197 | **0.164** | 6.05 |
+| linalg cholesky 256 of 32 | **0.209** | 0.398 | 11.4 |
+| linalg solve 256 of 32 | **0.206** | 0.225 | 0.896 |
+| linalg det 256 of 32 | 0.197 | **0.164** | 5.74 |
 | linalg qr 256 of 32 | **1.08** | 50.6 | 14.8 |
 | linalg svd 256 of 32 | 11.2 | **10.5** | 15.4 |
 | linalg trace | 0.0861 | **0.0701** | 0.161 |
-| linalg cross 4M | 2.25 | **2.21** | 2.35 |
-| distance cosine_similarity | **2.34** | 10.1 | 50.6 |
+| linalg cross 4M | 2.25 | **2.21** | 2.32 |
+| distance cosine_similarity | **2.34** | 10.1 | 50.2 |
 | distance pairwise L2 | **2.14** | 5.88 | 14.7 |
 | attention masked 8x16 heads, 1024 | 74.6 | 124 | **40.3** |
 | attention 1 token against 2048 | **0.241** | 0.899 | 1.27 |
-| matmul vector by matrix 4096 | 1.08 | 1.47 | **1.04** |
-| matmul thin 4096x32x4096 | **1.3** | 2.21 | 1.43 |
+| matmul vector by matrix 4096 | 1.08 | 1.47 | **1.03** |
+| matmul thin 4096x32x4096 | **1.3** | 2.21 | 1.39 |
 | matmul long inner 32x65536x32 | **0.615** | 4.02 | 5.93 |
-| matmul i32 1024 | **1.19** | – | 2.96 |
+| matmul i32 1024 | **1.19** | – | 2.8 |
 | loss mse | **0.542** | 1.04 | 1.6 |
 | loss l1 | **0.537** | 1.53 | 1.62 |
-| loss huber | **0.539** | 1.03 | 1.69 |
-| loss smooth_l1 | **0.538** | 1.01 | 1.87 |
-| loss gaussian_nll | **0.78** | 5.53 | 2.02 |
-| loss poisson_nll | **0.542** | 2.25 | 2.59 |
+| loss huber | **0.539** | 1.03 | 1.66 |
+| loss smooth_l1 | **0.538** | 1.01 | 1.64 |
+| loss gaussian_nll | **0.78** | 5.53 | 1.98 |
+| loss poisson_nll | **0.542** | 2.25 | 2.56 |
 | loss bce | **0.532** | 1.07 | 1.69 |
 | loss bce_with_logits | **0.536** | 3.27 | 1.73 |
 | loss kl_div | **0.53** | 2.25 | 103 |
@@ -1496,33 +1496,33 @@ Milisegundos, forja / ggml b13548.
 | loss cross_entropy soft targets | **0.71** | 1.58 | 4.18 |
 | loss nll | 0.0606 | **0.0283** | 0.26 |
 | loss hinge_embedding | **0.534** | 5.12 | 1.66 |
-| loss soft_margin | **0.534** | 2.55 | 1.63 |
+| loss soft_margin | **0.534** | 2.55 | 1.59 |
 | loss margin_ranking | 0.0674 | **0.0399** | 0.19 |
 | loss multi_margin | 0.342 | **0.285** | 0.808 |
 | loss triplet_margin | **0.966** | 3.1 | 3.25 |
 | loss cosine_embedding | **0.682** | 2.64 | 4.49 |
 | loss CTC 16x500, 50 labels | **0.458** | 0.531 | 0.714 |
-| grad loss mse | **1.31** | 2.03 | 3.18 |
-| grad loss l1 | **1.32** | 2.98 | 3.13 |
-| grad loss huber | **1.31** | 2.01 | 4.13 |
+| grad loss mse | **1.31** | 2.03 | 3.02 |
+| grad loss l1 | **1.32** | 2.98 | 3.03 |
+| grad loss huber | **1.31** | 2.01 | 4 |
 | grad loss smooth_l1 | **1.3** | 2 | 3.14 |
-| grad loss gaussian_nll | **1.8** | 8.61 | 3.99 |
-| grad loss poisson_nll | **1.29** | 5.2 | 4.14 |
+| grad loss gaussian_nll | **1.8** | 8.61 | 3.88 |
+| grad loss poisson_nll | **1.29** | 5.2 | 3.95 |
 | grad loss bce | **1.26** | 2.24 | 4.1 |
 | grad loss bce_with_logits | **1.3** | 5.5 | 4.1 |
 | grad loss kl_div | **1.27** | 3.23 | 110 |
-| grad loss cross_entropy | **0.844** | 1.74 | 8.25 |
+| grad loss cross_entropy | **0.844** | 1.74 | 7.71 |
 | grad loss cross_entropy smoothed | **0.842** | 2.63 | 10.3 |
-| grad loss cross_entropy soft targets | **1.46** | 2.92 | 9.17 |
-| grad loss nll | 0.375 | **0.293** | 0.622 |
+| grad loss cross_entropy soft targets | **1.46** | 2.92 | 9.11 |
+| grad loss nll | 0.375 | **0.293** | 0.615 |
 | grad loss hinge_embedding | **1.31** | 8.96 | 2.84 |
 | grad loss soft_margin | **1.26** | 7.28 | 4.08 |
 | grad loss margin_ranking | 0.0783 | **0.0681** | 0.332 |
-| grad loss multi_margin | 0.884 | **0.817** | 4.63 |
+| grad loss multi_margin | 0.884 | **0.817** | 4.5 |
 | grad loss triplet_margin | **1.99** | 6.91 | 4.88 |
-| grad loss cosine_embedding | **1.49** | 5.66 | 9.35 |
+| grad loss cosine_embedding | **1.49** | 5.66 | 8.85 |
 | grad loss CTC 16x500, 50 labels | **1.37** | 1.9 | 3.16 |
-| grad loss CTC 16x500x32, 100 labels | **1.37** | – | 3.8 |
+| grad loss CTC 16x500x32, 100 labels | **1.37** | – | 3.79 |
 | grad loss CTC 1x1500x32, 200 labels | **2.45** | – | 4.98 |
 | grad loss CTC 16x250x5000, 50 labels | **19.5** | – | 31.9 |
 | grad loss RNN-T 8x200x512, 40 labels | **14.9** | – | 1.57e+04 |
@@ -1531,7 +1531,7 @@ Milisegundos, forja / ggml b13548.
 | grad avg_pool 2x2 | 0.341 | **0.316** | 0.733 |
 | grad conv2d transposed 4x4 stride 2 | 11.2 | **3.56** | sin medir |
 | grad grid_sample | 2.46 | **1.21** | 29.1 |
-| grad attention 4x8 heads, 512 | **11.2** | 16.5 | 170 |
+| grad attention 4x8 heads, 512 | **11.2** | 16.5 | 169 |
 | grad embedding | **1.79** | 2.17 | 51.7 |
 | grad LSTM 1x128, 16x64 | 5.42 | **3.93** | 54.6 |
 | grad GRU 1x128, 16x64 | **4.24** | 5.66 | 42.8 |
@@ -1539,19 +1539,19 @@ Milisegundos, forja / ggml b13548.
 | optim Adam 16.8M | 7.25 | 7.28 | **7.22** |
 | optim AdamW 16.8M | 7.39 | **7.23** | 7.29 |
 | optim AdaGrad 16.8M | **5.02** | 10.8 | 5.16 |
-| optim RMSprop 16.8M | 5.21 | 13.7 | **5.15** |
-| optim Adafactor 16.8M | **7.05** | 17.1 | 24.2 |
+| optim RMSprop 16.8M | 5.21 | 13.7 | **5.14** |
+| optim Adafactor 16.8M | **7.05** | 17.1 | 23.9 |
 | optim LAMB 16.8M | **17.8** | – | 889 |
-| optim Adan 16.8M | 29.4 | – | **11.6** |
-| optim Lion 16.8M | 6.89 | – | **5.31** |
+| optim Adan 16.8M | 29.4 | – | **11.5** |
+| optim Lion 16.8M | 6.89 | – | **5.28** |
 | optim SGD momentum 100 of 256x256 | 2.16 | **2.12** | 4.05 |
 | optim Adam 100 of 256x256 | **2.99** | 3 | 8.01 |
-| optim AdamW 100 of 256x256 | **2.98** | 3.02 | 11.8 |
+| optim AdamW 100 of 256x256 | **2.98** | 3.02 | 11.7 |
 | optim AdaGrad 100 of 256x256 | **2.19** | 3.4 | 3.22 |
 | optim RMSprop 100 of 256x256 | **2.15** | 5.52 | 3.72 |
 | optim Adafactor 100 of 256x256 | **7.63** | 14.7 | 35.8 |
 | optim Muon 100 of 256x256 | 43.2 | **21.2** | 253 |
-| optim LAMB 100 of 256x256 | **10.1** | – | 355 |
+| optim LAMB 100 of 256x256 | **10.1** | – | 354 |
 | optim Adan 100 of 256x256 | **11.8** | – | 23 |
 | optim Lion 100 of 256x256 | **2.77** | – | 3.6 |
 | small 100 add 128x10 | **0.176** | 0.224 | 0.189 |
@@ -1561,20 +1561,20 @@ Milisegundos, forja / ggml b13548.
 | small 100 where 128x10 | 0.272 | 0.294 | **0.186** |
 | small 100 softmax 128x10 | 0.287 | **0.262** | 2.83 |
 | small 100 log_softmax 128x10 | 0.3 | **0.27** | 3.34 |
-| small 100 layer_norm 128x10 | **0.527** | 1.19 | 4 |
-| small 100 sum and add 128x10 | **0.437** | 0.751 | 1.29 |
+| small 100 layer_norm 128x10 | **0.527** | 1.19 | 3.99 |
+| small 100 sum and add 128x10 | **0.437** | 0.751 | 1.26 |
 | small 100 sum all and add 128x10 | 0.591 | **0.546** | 3.77 |
 | small 100 max and add 128x10 | **0.489** | 0.752 | 1.26 |
 | small 100 matmul 128x10 | **0.333** | 0.503 | 1.84 |
-| small 100 index select 128x10 | **0.286** | 0.421 | 0.772 |
+| small 100 index select 128x10 | **0.286** | 0.421 | 0.76 |
 | small 100 concat and narrow 128x10 | 0.485 | **0.406** | 1.18 |
-| small grad cross_entropy 128x10 | 0.156 | **0.0722** | 0.364 |
+| small grad cross_entropy 128x10 | 0.156 | **0.0722** | 0.354 |
 | small grad linear and gelu 128x10 | 0.0668 | **0.063** | 0.263 |
 | small 100 Adam steps 128x10 | **0.468** | 1.54 | 1.21 |
-| small 100 add 64x256 | 0.211 | 0.321 | **0.21** |
+| small 100 add 64x256 | 0.211 | 0.321 | **0.19** |
 | small 100 mul scalar 64x256 | **0.123** | 0.382 | 0.172 |
 | small 100 tanh 64x256 | **0.123** | 0.328 | 0.189 |
-| small 100 gelu 64x256 | **0.135** | 0.338 | 0.451 |
+| small 100 gelu 64x256 | **0.135** | 0.338 | 0.449 |
 | small 100 where 64x256 | 0.492 | 0.432 | **0.196** |
 | small 100 softmax 64x256 | 0.625 | **0.341** | 3.44 |
 | small 100 log_softmax 64x256 | 0.606 | **0.343** | 3.77 |
@@ -1588,11 +1588,11 @@ Milisegundos, forja / ggml b13548.
 | small grad cross_entropy 64x256 | 0.183 | **0.0545** | 0.378 |
 | small grad linear and gelu 64x256 | 0.103 | **0.067** | 0.644 |
 | small 100 Adam steps 64x256 | **0.983** | 1.78 | 1.28 |
-| grad linear 1024 | **47.2** | 176 | 521 |
-| grad gelu | **2.03** | 4.9 | 450 |
+| grad linear 1024 | **47.2** | 176 | 516 |
+| grad gelu | **2.03** | 4.9 | 446 |
 | grad softmax | **9.2** | 17 | 514 |
-| grad layer_norm | 21.2 | **13.9** | 529 |
-| grad cross_entropy 2048x32000 | **15.7** | 29.5 | 79 |
+| grad layer_norm | 21.2 | **13.9** | 526 |
+| grad cross_entropy 2048x32000 | **15.7** | 29.5 | 76 |
 | grad max_pool 2x2 | 4.55 | **4.42** | 7.7 |
 
 ## CPU
