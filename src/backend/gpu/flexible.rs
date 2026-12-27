@@ -69,6 +69,20 @@ fn specialized(code: &[u8], values: &[u32]) -> Vec<u32> {
     words
 }
 
+/// The invocations of a group of a module.
+fn invocations(words: &[u32]) -> u32 {
+    const EXECUTION_MODE: u32 = 16;
+    const LOCAL_SIZE: u32 = 17;
+    let mut at = 5;
+    while at < words.len() {
+        if words[at] & 0xffff == EXECUTION_MODE && words[at + 2] == LOCAL_SIZE {
+            return words[at + 3];
+        }
+        at += (words[at] >> 16).max(1) as usize;
+    }
+    1
+}
+
 impl Gpu {
     /// The pipeline of SPIR-V whose first binding is the result, the second the parameters, and the rest `inputs`.
     fn spirv_pipeline(&self, key: &str, words: Vec<u32>, inputs: u32) -> Compiled {
@@ -115,7 +129,7 @@ impl Gpu {
             label: Some(key),
             entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
                 name: Cow::Borrowed("main"),
-                workgroup_size: (256, 1, 1),
+                workgroup_size: (invocations(&words), 1, 1),
             }]),
             spirv: Some(Cow::Owned(words)),
             ..Default::default()
@@ -251,8 +265,12 @@ impl Gpu {
             };
             return self.flexible_matmul(weight, x, [of, to], d, true);
         }
+        // A group makes 32 windows of each of two lines, or 64 of the only one. Of 75 shapes on an RTX 5060 Ti the first
+        // is the fastest for four convolutions in two dimensions. The card takes sides that are multiples of 32 here: with others
+        // it gives wrong numbers, and no error.
+        let pair = lines1 > 1;
         // The driver takes the channels by 16, and tiles that are not full are lost work.
-        let across = if wide.next_multiple_of(SIDE) * 7 > wide * 8 {
+        let across = if pair || wide.next_multiple_of(SIDE) * 7 > wide * 8 {
             SIDE / 2
         } else {
             SIDE
@@ -263,7 +281,21 @@ impl Gpu {
         }
         // The padded image, in places, and the filters as `out` images of the size of the kernel.
         let size: [usize; 3] = std::array::from_fn(|a| c.size[a] + c.padding[a].0 + c.padding[a].1);
-        let copy = |x: &Buf, n: usize, from: [usize; 3], to: [usize; 3], before: [usize; 3]| {
+        let steps = |by: [usize; 3]| {
+            [
+                by[0] * size[1] * size[2] * c.c,
+                by[1] * size[2] * c.c,
+                by[2] * c.c,
+            ]
+        };
+        let (apart, reach) = (steps(c.stride), steps(c.dilation));
+        // `more` values after the last.
+        let copy = |x: &Buf,
+                    n: usize,
+                    from: [usize; 3],
+                    to: [usize; 3],
+                    before: [usize; 3],
+                    more: usize| {
             let places: usize = to.iter().product();
             let groups = [places.div_ceil(T), c.c / T, n];
             if groups.iter().any(|&g| g > MAX_GROUPS) {
@@ -283,23 +315,21 @@ impl Gpu {
                 from[2],
                 c.c / 4,
             ];
-            Some(self.pixels(x, of, params, n * places * c.c, groups))
+            Some(self.pixels(x, of, params, n * places * c.c + more, groups))
         };
         let tiles = wide.div_ceil(across);
-        let groups = [lines1 * tiles, c.out.div_ceil(SIDE), c.n * lines2];
+        let groups = [
+            lines1.div_ceil(1 + pair as usize) * tiles,
+            c.out.div_ceil(SIDE),
+            c.n * lines2,
+        ];
         if groups.iter().any(|&g| g > MAX_GROUPS) {
             return None;
         }
-        let image = copy(x, c.n, c.size, size, c.padding.map(|p| p.0))?;
-        let filters = copy(weight, c.out, c.kernel, c.kernel, [0; 3])?;
-        let steps = |by: [usize; 3]| {
-            [
-                by[0] * size[1] * size[2] * c.c,
-                by[1] * size[2] * c.c,
-                by[2] * c.c,
-            ]
-        };
-        let (apart, reach) = (steps(c.stride), steps(c.dilation));
+        // The groups of a last line without a pair read one more.
+        let more = if pair && lines1 % 2 == 1 { apart[1] } else { 0 };
+        let image = copy(x, c.n, c.size, size, c.padding.map(|p| p.0), more)?;
+        let filters = copy(weight, c.out, c.kernel, c.kernel, [0; 3], 0)?;
         let [k0, k1, k2] = c.kernel;
         let params = [
             [c.out, lines1, wide, 0],
@@ -315,9 +345,20 @@ impl Gpu {
         .concat();
         let deep = if c.c.is_multiple_of(DEEP) { DEEP } else { T };
         let (made, aligned) = (to == DType::F32, wide.is_multiple_of(8));
-        let key = format!("flexible_conv_{of:?}_{across}_{}_{made}_{aligned}", c.c);
-        let constants =
-            [SIDE, across, deep, c.c, made as usize, aligned as usize].map(|v| v as u32);
+        let key = format!(
+            "flexible_conv_{of:?}_{across}_{}_{made}_{aligned}_{pair}",
+            c.c
+        );
+        let constants = [
+            SIDE,
+            across,
+            deep,
+            c.c,
+            made as usize,
+            aligned as usize,
+            pair as usize,
+        ]
+        .map(|v| v as u32);
         let len = to.words(c.n * c.out * c.plane());
         Some(self.run_spirv(
             &key,
@@ -390,6 +431,8 @@ mod tests {
     fn constants_take_their_values() {
         let default = specialized(F16_CODE, &[]);
         assert_eq!(default[0], 0x0723_0203);
+        assert_eq!(invocations(&default), 256);
+        assert_eq!(invocations(&specialized(CONV_F16_CODE, &[])), 128);
         let other = specialized(F16_CODE, &[32, 64, 1, 0, 0, 1]);
         // 64 to 32 and two flags to true.
         assert_eq!(

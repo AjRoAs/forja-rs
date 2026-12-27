@@ -14,9 +14,11 @@
 #else
 #define T float16_t
 #endif
-layout(local_size_x = 256) in;
+layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint BM = 64;
-layout(constant_id = 1) const uint BN = 64;
+layout(constant_id = 1) const uint BN = 32;
+// Whether a group makes the windows of two lines, which share each load of the filters.
+layout(constant_id = 6) const bool PAIR = false;
 // Channels at a time, and all of them: read from the parameters they make the loads four times as slow.
 layout(constant_id = 2) const uint BK = 32;
 layout(constant_id = 3) const uint CHANNELS = 320;
@@ -51,17 +53,25 @@ layout(binding = 3) readonly buffer B { T b[]; };
             coopMatLoadTensorNV(x, a, 0, sliceTensorLayoutNV(la, i, BM, tap * CHANNELS + c, BK)); \
             coopMatLoadTensorNV(y, b, at, sliceTensorLayoutNV(lb, window, BN, c, BK), turned); \
             s = coopMatMulAdd(x, y, s); \
+            if (PAIR) { \
+                coopMatLoadTensorNV(y, b, at + p[10], sliceTensorLayoutNV(lb, window, BN, c, BK), turned); \
+                s2 = coopMatMulAdd(x, y, s2); \
+            } \
         } \
     } \
     tensorLayoutNV<2, MODE> lo = createTensorLayoutNV(2, MODE); \
     lo = setTensorLayoutStrideNV(setTensorLayoutDimensionNV(lo, p[0], p[2]), ALIGNED ? places & ~7u : places, 1); \
     if (WIDE) coopMatStoreTensorNV(s, w, to, sliceTensorLayoutNV(lo, i, BM, window, BN)); \
     else coopMatStoreTensorNV(coopmat<T, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(s), o, to, sliceTensorLayoutNV(lo, i, BM, window, BN)); \
+    if (PAIR && line + 1 < p[1]) { \
+        if (WIDE) coopMatStoreTensorNV(s2, w, to + p[2], sliceTensorLayoutNV(lo, i, BM, window, BN)); \
+        else coopMatStoreTensorNV(coopmat<T, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(s2), o, to + p[2], sliceTensorLayoutNV(lo, i, BM, window, BN)); \
+    } \
 }
 
 void main() {
     uint taps = p[5] * p[6] * p[7], window_step = p[11];
-    uint i = gl_WorkGroupID.y * BM, window = gl_WorkGroupID.x % p[15] * BN, line = gl_WorkGroupID.x / p[15];
+    uint i = gl_WorkGroupID.y * BM, window = gl_WorkGroupID.x % p[15] * BN, line = gl_WorkGroupID.x / p[15] * (PAIR ? 2 : 1);
     uint image = gl_WorkGroupID.z / p[4], plane = gl_WorkGroupID.z % p[4];
     uint b0 = image * p[8] + plane * p[9] + line * p[10];
     uint to = ((image * p[0] * p[4] + plane) * p[1] + line) * p[2];
@@ -70,7 +80,11 @@ void main() {
     if (ALIGNED) { window_step &= ~7u; to &= ~7u; }
     uint deep = taps * CHANNELS;
     tensorViewNV<2, false, 1, 0> turned = createTensorViewNV(2, false, 1, 0);
+    // The second line of a pair may be past the last one of the image: `flexible.rs` leaves room for it, and what it gives is
+    // not kept. To choose another one here takes a tenth more of the time, because the driver no longer knows how the
+    // image is read.
     ACC s = ACC(0.0);
+    ACC s2 = ACC(0.0);
     bool whole = i + BM <= p[0] && window + BN <= p[2] && CHANNELS % BK == 0;
     if (whole) ALL(FREE) else ALL(CLAMP)
 }
