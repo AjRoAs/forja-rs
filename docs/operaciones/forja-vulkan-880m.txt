@@ -321,7 +321,7 @@ norm instance_norm	9.6828
 norm local_response 5	107.2941
 pool max with indices 2x2	8.2302
 pool max_unpool 2x2	27.6118
-pool avg 3x3 stride 1	13.3904
+pool avg 3x3 stride 1	6.5527
 pool max 5x5 stride 1	26.6892
 pool adaptive avg 7x7	6.6778
 pool L2 2x2	13.4663

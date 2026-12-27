@@ -93,7 +93,7 @@ attention causal 8x16 heads, 1024	41.6331
 matmul dot 16.8M	1.8773
 conv2d 3x3 2x320x64x64	2.4216
 conv2d f16 3x3 2x320x64x64	2.1431
-grad conv2d 3x3 2x320x64x64	11.2616
+grad conv2d 3x3 2x320x64x64	9.4749
 conv2d 3x3 1x512x128x128	14.6289
 conv2d f16 3x3 1x512x128x128	13.1341
 grad conv2d 3x3 1x512x128x128	55.2743
@@ -103,7 +103,7 @@ grad conv2d 3x3 stride 2 2x320x64x64	8.8321
 conv2d 1x1 16x256x56x56	7.9461
 conv2d f16 1x1 16x256x56x56	1.6377
 grad conv2d 1x1 16x256x56x56	24.3021
-conv2d 7x7 stride 2 32x3x224x224	3.1376
+conv2d 7x7 stride 2 32x3x224x224	2.2718
 conv2d f16 7x7 stride 2 32x3x224x224	3.6112
 grad conv2d 7x7 stride 2 32x3x224x224	24.5949
 conv2d depthwise 7x7 16x384x56x56	7.1319
@@ -322,7 +322,7 @@ norm instance_norm	9.0783
 norm local_response 5	122.8208
 pool max with indices 2x2	4.6424
 pool max_unpool 2x2	10.6975
-pool avg 3x3 stride 1	13.3041
+pool avg 3x3 stride 1	7.1268
 pool max 5x5 stride 1	17.7472
 pool adaptive avg 7x7	3.4158
 pool L2 2x2	12.9174
@@ -338,7 +338,7 @@ recurrent GRU 2x1024 bidirectional	398.8659
 recurrent LSTM 2x1024 bidirectional	441.5378
 recurrent LSTM 1x128 batch 1	0.2229
 conv2d groups 32 3x3 16x256x56x56	1.6404
-conv2d 5x5 8x64x128x128	7.1666
+conv2d 5x5 8x64x128x128	5.2950
 conv2d small 3x3 1x1x28x28	0.0204
 conv1d depthwise 31 8x512x3000	2.2509
 conv1d transposed 16 stride 8	9.2723

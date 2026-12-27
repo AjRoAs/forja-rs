@@ -3,6 +3,8 @@
 Usage: python scripts/bench_every_op.py <cpu|cuda> [--tf32] [--tuned] [--first] [--sizes] [filter]...
 Prints `name<TAB>milliseconds`, best of up to 15 runs. Products and convolutions run in real f32 unless `--tf32`; forja has
 no such mode. `--tuned` lets cuDNN or MIOpen try its algorithms and keep the fastest. `cuda` is also the name of ROCm.
+`--rest=SECONDS` waits before the runs that count: an integrated GPU slows down when it is hot, so two programs only
+compare after the same rest.
 `--first` prints the time of the first call instead, and `--sizes` how many elements each result has.
 The families of `examples/ops/more.rs` are in `bench_every_op_more.py`.
 """
@@ -18,6 +20,7 @@ tf32 = "--tf32" in sys.argv
 torch.backends.cuda.matmul.allow_tf32 = tf32
 torch.backends.cudnn.allow_tf32 = tf32
 torch.backends.cudnn.benchmark = "--tuned" in sys.argv
+rest = next((float(a[7:]) for a in sys.argv if a.startswith("--rest=")), 0.0)
 torch.manual_seed(0)
 r = lambda *s: torch.randn(*s, device=dev)
 
@@ -39,6 +42,7 @@ def run(name, f, grad=False):
             if "--first" in sys.argv:
                 return print(f"{name}\t{first:.4f}", flush=True)
             once()
+            time.sleep(rest)
             begin, best = time.perf_counter(), 1e30
             for i in range(15):
                 best = min(best, once())

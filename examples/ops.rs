@@ -1,6 +1,8 @@
 //! Times every operation by itself at the sizes of an ordinary network; `scripts/bench_every_op.py` is the
 //! same for PyTorch. Usage: FORJA_FUSION=off cargo run --release --example ops -- <device> [--tf32] [--first] [filter]...
 //! Prints `name<TAB>milliseconds`, the best of up to 15 runs, or with `--first` the first one, which also compiles.
+//! `--rest=SECONDS` waits before the runs that count: an integrated GPU slows down when it is hot, so two programs
+//! only compare after the same rest.
 //! `--sizes` prints how many elements each result has instead, to compare with the other program, and
 //! `--values` also some of them, for the scripts that check other libraries (`scripts/ops_common.py`). Those draw the
 //! same inputs, so a tensor added here changes the ones after it with the same generator.
@@ -16,6 +18,7 @@ struct Bench {
     first: bool,
     sizes: bool,
     values: bool,
+    rest: f64,
 }
 
 impl Bench {
@@ -57,6 +60,7 @@ impl Bench {
                 return first;
             }
             once();
+            std::thread::sleep(std::time::Duration::from_secs_f64(self.rest));
             let (begin, mut best) = (Instant::now(), f64::MAX);
             for i in 0..15 {
                 best = best.min(once());
@@ -98,6 +102,8 @@ fn main() -> Result<(), forja::Error> {
         first: flag("--first"),
         sizes: flag("--sizes"),
         values: flag("--values"),
+        rest: (flags.iter().find_map(|f| f.strip_prefix("--rest=")))
+            .map_or(0.0, |s| s.parse().expect("--rest=SECONDS")),
     };
     eprintln!("{}", d.name());
     let r = |shape: &[usize], rng: &mut Rng| Tensor::randn(shape, rng, &d);

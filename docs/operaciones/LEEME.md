@@ -43,6 +43,10 @@ anteriores de `nonzero` eran de otra máscara: al cambiar la semilla de `example
 **`conv2d 5x5` en Vulkan**, RTX y 880M (27-12-2026): la mejor de tres rondas `--final` alternadas con el binario de 8429abb, que daba
 1,93 y 19,96 ms. Las otras 34 filas de convoluciones, en esas mismas rondas, no cambiaron.
 
+**`conv2d 5x5`, `conv2d 7x7 stride 2` y `grad conv2d 3x3 2x320` en HIP, con sus tiempos de PyTorch, y `pool avg 3x3 stride 1` en todos los
+dispositivos** (27-12-2026): la mejor de seis procesos por lado, por turnos, `--final --all`; en HIP con `--rest=10`, y en los demás
+tres rondas o más con `--rest=3`.
+
 ## Medir
 
 ```
@@ -58,6 +62,11 @@ python scripts/ops_regress.py forja-cuda cuda:0 elem   # falla si algo empeora m
   CTC, la primera llamada) necesitan `bench_quiet.py --all`: sin él, `linalg solve 1024` en OpenCL salió en 116 ms, y con él en 10,8.
 - Los tiempos de las tablas se toman con `bench_quiet.py --final`, en tandas de un minuto como mucho; sin él son una pista,
   con otros programas en marcha.
+- **En la Radeon 880M, el mismo reposo para los dos lados: `--rest=10`** en `examples/ops` y en `bench_every_op.py`. Comparte
+  disipador y consumo con la CPU: con trabajo seguido se limita por temperatura (91 °C) y la 5x5 pasa de 5,3 a 6,9 ms, igual en
+  forja que en PyTorch. PyTorch con `--tuned` pasaba de 8 a 12 s buscando algoritmo con la GPU parada y medía en frío; forja
+  arranca en 0,4 s y medía en caliente. Por eso la 5x5 salía entre 5,4 y 8,0 ms según el proceso, y PyTorch entre 5,0 y 5,7.
+  Las demás filas de esta GPU son anteriores a `--rest`.
 - Los nombres que siguen al dispositivo son prefijos. Una familia solo crea sus tensores si se pide.
 - `--sizes` escribe cuántos elementos tiene cada resultado, sin medir: los dos programas deben coincidir. Una fila nueva
   va en los dos, con el mismo nombre: `examples/ops/more.rs` y `scripts/bench_every_op_more.py`.

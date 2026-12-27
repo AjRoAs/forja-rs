@@ -861,6 +861,68 @@ fn resampling_agrees_with_the_cpu() {
     }
 }
 
+/// Averages against a plain loop, with what counts in the divisor and what does not.
+#[test]
+fn averages_divide_by_what_counts() {
+    let cpu = Device::cpu();
+    let (h, w) = (37usize, 32usize);
+    let x = Tensor::randn(&[2, 3, h, w], &mut Rng::new(35), &cpu);
+    let v = x.to_vec();
+    // Kernel, stride, padding and dilation of both axes; ceil mode.
+    for (k, s, p, dil, ceil) in [
+        ([3, 3], [1, 1], [1, 1], [1, 1], false),
+        ([3, 2], [2, 2], [1, 1], [1, 1], true),
+        ([2, 4], [3, 1], [0, 2], [2, 1], false),
+        ([5, 7], [2, 3], [2, 3], [1, 1], true),
+        ([9, 9], [1, 2], [4, 4], [1, 1], false),
+    ] {
+        for padded in [true, false] {
+            let o = PoolOptions::new(&k).stride(&s).padding(&p).ceil_mode(ceil).count_include_pad(padded);
+            let o = PoolOptions { dilation: dil.to_vec(), ..o };
+            for d in devices().iter().chain([&cpu]) {
+                let y = x.to_device(d).avg_pool(&o);
+                let (lh, lw) = (y.shape()[2], y.shape()[3]);
+                for (i, got) in y.to_vec().into_iter().enumerate() {
+                    let (plane, at) = (i / (lh * lw), [i / lw % lh, i % lw]);
+                    let (mut sum, mut count) = (0.0f64, 0);
+                    for t in 0..k[0] * k[1] {
+                        let tap = [t / k[1], t % k[1]];
+                        let [a, b] = [0, 1].map(|e| (at[e] * s[e] + tap[e] * dil[e]) as isize - p[e] as isize);
+                        let inside = |a: isize, n: usize, pad: usize| a >= -(pad as isize) && a < (n + pad) as isize;
+                        if inside(a, h, 0) && inside(b, w, 0) {
+                            sum += v[(plane * h + a as usize) * w + b as usize] as f64;
+                            count += 1;
+                        } else if padded && inside(a, h, p[0]) && inside(b, w, p[1]) {
+                            count += 1;
+                        }
+                    }
+                    let want = (sum / count as f64) as f32;
+                    assert!((got - want).abs() < 1e-5, "{d:?} {k:?} {s:?} {p:?} ceil {ceil} padded {padded}: {i}: {got} {want}");
+                }
+            }
+        }
+    }
+}
+
+/// The divisor goes in the pass that adds up: a second one over the image took as long again.
+#[test]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn averages_with_padding_take_one_pass() {
+    for d in devices().iter().filter(|d| ["cuda", "hip", "opencl", "gpu"].iter().any(|k| d.id().starts_with(k))) {
+        let x = Tensor::randn(&[2, 8, 64, 64], &mut Rng::new(36), d);
+        for padded in [true, false] {
+            let o = PoolOptions::new(&[3, 3]).stride(&[1, 1]).padding(&[1, 1]).count_include_pad(padded);
+            let launches = || {
+                let (_, report) = forja::profile::Profile::new(d).run(|| x.avg_pool(&o)).unwrap();
+                report.kernels.iter().filter(|k| !k.kernel.contains("load")).map(|k| k.launches).sum::<u64>()
+            };
+            // What other tests left to be fused may run inside this one, which only adds launches.
+            let fewest = (0..100).map(|_| launches()).find(|&n| n <= 1);
+            assert!(fewest.is_some(), "{d:?}, padded {padded}: {}", launches());
+        }
+    }
+}
+
 /// A value that is not finite reaches the outputs that read it and no other.
 #[test]
 fn resampling_keeps_what_is_not_finite_in_place() {

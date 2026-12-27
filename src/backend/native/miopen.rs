@@ -70,6 +70,12 @@ api!(Functions {
     run_input = "miopenConvolutionBackwardData": Run,
 });
 
+/// miopenSetTuningPolicy, which older versions lack.
+type Tune = unsafe extern "C" fn(Obj, c_int) -> c_int;
+/// Of miopenTuningPolicy_t.
+const TUNE_NONE: c_int = 1;
+const TUNE_SEARCH: c_int = 3;
+
 /// Of miopenConvAlgorithm_t.
 const WINOGRAD: c_int = 3;
 const GEMM: c_int = 0;
@@ -102,15 +108,20 @@ unsafe impl Send for State {}
 
 pub struct Dnn {
     f: Functions,
+    tune: Option<Tune>,
     state: Mutex<State>,
 }
 
 impl Dnn {
     pub(super) fn open() -> Option<Self> {
-        let f = Functions::load(cuda_hip::rocm_library("MIOPEN", &["libMIOpen.so.1", "MIOpen.dll"]).ok()?).ok()?;
+        let library = cuda_hip::rocm_library("MIOPEN", &["libMIOpen.so.1", "MIOpen.dll"]).ok()?;
+        let f = Functions::load(library).ok()?;
+        // SAFETY: the signature in miopen.h.
+        let tune = unsafe { library.get::<Tune>(b"miopenSetTuningPolicy") }.ok().map(|t| *t);
         let handle = Object::new(f.create, f.destroy)?;
         Some(Self {
             f,
+            tune,
             state: Mutex::new(State {
                 handle,
                 solutions: HashMap::new(),
@@ -173,6 +184,20 @@ impl Dnn {
         let usable = state.solutions.entry(key).or_insert_with(|| {
             let mut perf = Perf::default();
             let mut count = 0;
+            // The kernel gradient is fastest with fewer work groups than the GPU has units: 11 instead of 12 on a
+            // Radeon 880M, 4.3 ms instead of 4.65. MIOpen times them all the first time and keeps the best on disk.
+            let policy = |p: c_int| {
+                if let Some(tune) = self.tune.filter(|_| pass == Pass::WeightGrad) {
+                    // SAFETY: a live handle and a miopenTuningPolicy_t. If it fails the default stays.
+                    unsafe { tune(handle, p) };
+                }
+            };
+            policy(TUNE_SEARCH);
+            // miopenConvolutionFindModeNormal: the others take a choice stored before the search existed.
+            if self.tune.is_some() && pass == Pass::WeightGrad {
+                // SAFETY: a live descriptor. If it fails the default mode stays.
+                unsafe { (f.mode)(conv.0, 1) };
+            }
             // SAFETY: live buffers matching the descriptors, one result slot. No workspace.
             let status = unsafe {
                 find(
@@ -180,6 +205,7 @@ impl Dnn {
                     &mut count, &mut perf, null, 0, false,
                 )
             };
+            policy(TUNE_NONE);
             status == 0 && count == 1 && perf.algorithm == WINOGRAD && perf.workspace == 0
         });
         if !*usable {

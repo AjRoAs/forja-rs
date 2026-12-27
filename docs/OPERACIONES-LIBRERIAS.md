@@ -12,14 +12,14 @@ PyTorch, en [OPERACIONES.md](OPERACIONES.md); las demás informan. Versiones, c�
 | Dispositivo | Librería | Filas | forja más rápida | Igual (±5 %) | forja más lenta | forja / librería, media geométrica |
 |---|---|---|---|---|---|---|
 | CUDA | PyTorch | 470 | 229 | 218 | 23 | 0.71 |
-| CUDA | JAX | 476 | 363 | 22 | 91 | 0.72 |
-| CUDA | ONNX Runtime | 291 | 116 | 147 | 28 | 0.71 |
-| CUDA | Burn | 462 | 345 | 95 | 22 | 0.38 |
+| CUDA | JAX | 476 | 363 | 23 | 90 | 0.72 |
+| CUDA | ONNX Runtime | 291 | 117 | 147 | 27 | 0.70 |
+| CUDA | Burn | 462 | 346 | 94 | 22 | 0.38 |
 | CUDA | CuPy | 102 | 70 | 12 | 20 | 0.58 |
-| Vulkan (RTX) | PyTorch (CUDA) | 469 | 160 | 32 | 277 | 0.98 |
-| Vulkan (RTX) | Burn | 447 | 317 | 82 | 48 | 0.42 |
-| Vulkan (880M) | PyTorch (ROCm) | 464 | 306 | 99 | 59 | 0.68 |
-| Vulkan (880M) | Burn | 443 | 355 | 66 | 22 | 0.30 |
+| Vulkan (RTX) | PyTorch (CUDA) | 469 | 160 | 32 | 277 | 0.97 |
+| Vulkan (RTX) | Burn | 447 | 318 | 81 | 48 | 0.42 |
+| Vulkan (880M) | PyTorch (ROCm) | 464 | 307 | 98 | 59 | 0.68 |
+| Vulkan (880M) | Burn | 443 | 356 | 65 | 22 | 0.30 |
 | CPU | PyTorch | 478 | 397 | 35 | 46 | 0.44 |
 | CPU | JAX | 480 | 365 | 26 | 89 | 0.50 |
 | CPU | ONNX Runtime | 317 | 262 | 18 | 37 | 0.35 |
@@ -442,7 +442,7 @@ Milisegundos, forja / ggml b13548.
 | norm local_response 5 | 5.88 | 10.2 | 3.01 | **1.09** | 5.99 | – |
 | pool max with indices 2x2 | **0.791** | 0.936 | no existe | 0.935 | 1.93 | – |
 | pool max_unpool 2x2 | **1.96** | 2.02 | no existe | no existe | no existe | – |
-| pool avg 3x3 stride 1 | 2.2 | 2.72 | **1.14** | 1.29 | 2.21 | – |
+| pool avg 3x3 stride 1 | **1.11** | 2.72 | 1.14 | 1.29 | 2.21 | – |
 | pool max 5x5 stride 1 | 2.88 | 2.94 | **1.19** | 3.14 | 3.04 | – |
 | pool adaptive avg 7x7 | 0.551 | 0.541 | 0.716 | **0.513** | 1.58 | – |
 | pool L2 2x2 | 1.98 | 3.51 | **0.68** | no existe | 2.57 | – |
@@ -935,7 +935,7 @@ Milisegundos, forja / ggml b13548.
 | norm local_response 5 | **5.58** | 10.2 | 6.21 |
 | pool max with indices 2x2 | 1.42 | **0.936** | 1.95 |
 | pool max_unpool 2x2 | 3.93 | **2.02** | no existe |
-| pool avg 3x3 stride 1 | **2.27** | 2.72 | 2.27 |
+| pool avg 3x3 stride 1 | **1.15** | 2.72 | 2.27 |
 | pool max 5x5 stride 1 | 5.63 | **2.94** | 6.13 |
 | pool adaptive avg 7x7 | 0.678 | **0.541** | 1.63 |
 | pool L2 2x2 | **2.02** | 3.51 | 2.68 |
@@ -1199,7 +1199,7 @@ Milisegundos, forja / ggml b13548.
 | matmul dot 16.8M | **1.95** | 3.21 | 436 |
 | conv2d 3x3 2x320x64x64 | 4.02 | **2.62** | 11.6 |
 | conv2d f16 3x3 2x320x64x64 | 1.75 | **1.13** | 5.11 |
-| grad conv2d 3x3 2x320x64x64 | 16.3 | **9.45** | falla |
+| grad conv2d 3x3 2x320x64x64 | 16.3 | **9.29** | falla |
 | conv2d 3x3 1x512x128x128 | **15.2** | 17.2 | 65.2 |
 | conv2d f16 3x3 1x512x128x128 | 10.5 | **8.09** | 25.2 |
 | grad conv2d 3x3 1x512x128x128 | 108 | **74.5** | falla |
@@ -1209,7 +1209,7 @@ Milisegundos, forja / ggml b13548.
 | conv2d 1x1 16x256x56x56 | **9.69** | 17.5 | 10.1 |
 | conv2d f16 1x1 16x256x56x56 | 2.13 | **1.64** | 5.56 |
 | grad conv2d 1x1 16x256x56x56 | **35.2** | 66.4 | falla |
-| conv2d 7x7 stride 2 32x3x224x224 | 6.34 | **2.71** | 15.2 |
+| conv2d 7x7 stride 2 32x3x224x224 | 6.34 | **2.42** | 15.2 |
 | conv2d f16 7x7 stride 2 32x3x224x224 | 3.09 | **2.39** | 29.9 |
 | grad conv2d 7x7 stride 2 32x3x224x224 | 60.9 | **49.4** | sin medir |
 | conv2d depthwise 7x7 16x384x56x56 | 9.9 | 33.5 | **5.82** |
@@ -1428,7 +1428,7 @@ Milisegundos, forja / ggml b13548.
 | norm local_response 5 | **31.7** | 58.2 | 34.2 |
 | pool max with indices 2x2 | 8.12 | **5.34** | 11.3 |
 | pool max_unpool 2x2 | 25.3 | **11.3** | no existe |
-| pool avg 3x3 stride 1 | 13.1 | 12.7 | **12.6** |
+| pool avg 3x3 stride 1 | **6.55** | 10.6 | 12.6 |
 | pool max 5x5 stride 1 | 26.7 | 24.3 | **13** |
 | pool adaptive avg 7x7 | 6.44 | **3.27** | 9.63 |
 | pool L2 2x2 | **11.6** | 20.5 | 14.5 |
@@ -1444,7 +1444,7 @@ Milisegundos, forja / ggml b13548.
 | recurrent LSTM 2x1024 bidirectional | **373** | – | 1.24e+03 |
 | recurrent LSTM 1x128 batch 1 | **0.222** | 1.29 | 21 |
 | conv2d groups 32 3x3 16x256x56x56 | 8.3 | **2.06** | 8.68 |
-| conv2d 5x5 8x64x128x128 | **4.96** | 6.75 | 22.9 |
+| conv2d 5x5 8x64x128x128 | **4.96** | 5.25 | 22.9 |
 | conv2d small 3x3 1x1x28x28 | 0.0783 | **0.0379** | 0.136 |
 | conv1d depthwise 31 8x512x3000 | **4.3** | 22.7 | 7.16 |
 | conv1d transposed 16 stride 8 | 24.3 | 18.4 | **9.8** |
@@ -1922,7 +1922,7 @@ Milisegundos, forja / ggml b13548.
 | norm local_response 5 | 189 | 203 | **60.3** | 159 | 403 | – |
 | pool max with indices 2x2 | 33.4 | 44.8 | no existe | **21.6** | 43.6 | – |
 | pool max_unpool 2x2 | **23.6** | 35 | no existe | 24 | no existe | – |
-| pool avg 3x3 stride 1 | **17.7** | 73.9 | 30.4 | 63.3 | 117 | – |
+| pool avg 3x3 stride 1 | **10.1** | 73.9 | 30.4 | 63.3 | 117 | – |
 | pool max 5x5 stride 1 | **42.8** | 401 | 116 | 63.1 | 345 | – |
 | pool adaptive avg 7x7 | **3.23** | 5.62 | 6.25 | 27.1 | 6.93 | – |
 | pool L2 2x2 | 15.7 | 84.2 | **11.7** | 99.9 | 266 | – |

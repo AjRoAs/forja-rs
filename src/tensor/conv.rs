@@ -165,6 +165,15 @@ impl Pool {
         };
         Taps::new(size, &(0..=(full - span) / s).map(window).collect::<Vec<_>>())
     }
+    /// How many positions of axis `d`, of `size`, count in the average of each window: those of the input, and
+    /// those of the explicit padding if `padded`.
+    fn counted(&self, size: usize, d: usize, padded: bool) -> Vec<usize> {
+        let (k, s, dilation, (before, after)) = (self.kernel[d], self.stride[d], self.dilation[d], self.padding[d]);
+        let full = size + before + after + self.extra[d];
+        let real = if padded { 0..size + before + after } else { before..before + size };
+        let window = |l: usize| (0..k).filter(|u| real.contains(&(l * s + u * dilation))).count();
+        (0..=full.saturating_sub(dilation * (k - 1) + 1) / s).map(window).collect()
+    }
     /// Where every window starts in the flattened plane of `size`, as `I32` `[1, *windows, 1]`, and
     /// how far from there each of its elements is, `[kernel]`. A start inside the leading padding
     /// only makes sense added to the offset of an element that is not.
@@ -988,13 +997,27 @@ impl Tensor {
         let (kernel, stride, dilation, pads) = (&p.kernel, &p.stride, &p.dilation, p.pads());
         let bare = pads.iter().all(|&p| p == (0, 0));
         let scale = 1.0 / kernel.iter().product::<usize>() as f64;
-        let factor = if bare { scale as f32 } else { 1.0 };
-        let direct = self.by_axes(kernel.len(), |d| p.taps(self.shape()[2 + d], d), factor);
-        if bare && let Some(y) = direct {
+        // The divisor is a product of one count for each axis, so it goes in the same pass: as the factor if
+        // every window counts whole, or in the weights.
+        let counts: Vec<Vec<usize>> =
+            (0..kernel.len()).map(|d| p.counted(self.shape()[2 + d], d, o.count_include_pad)).collect();
+        let whole = counts.iter().zip(kernel).all(|(c, k)| c.iter().all(|n| n == k));
+        let taps = |d: usize| {
+            let mut t = p.taps(self.shape()[2 + d], d);
+            if !whole {
+                for (w, &n) in t.weights.chunks_mut(t.taps).zip(&counts[d]) {
+                    w.iter_mut().for_each(|w| *w /= n as f32);
+                }
+            }
+            t
+        };
+        // A window without an element that counts is 0 / 0, which no weights give.
+        let some = counts.iter().flatten().all(|&n| n > 0);
+        let direct = some.then(|| self.by_axes(kernel.len(), taps, if whole { scale as f32 } else { 1.0 }));
+        if let Some(y) = direct.flatten() {
             return y;
         }
-        let sums = direct
-            .unwrap_or_else(|| self.pool(&self.pad(&pads), kernel, stride, dilation, |w| w.sum_axis(-1)));
+        let sums = self.pool(&self.pad(&pads), kernel, stride, dilation, |w| w.sum_axis(-1));
         if bare {
             return sums.mul_f64(scale);
         }
