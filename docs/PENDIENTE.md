@@ -1,6 +1,9 @@
 # Pendiente
 
-El seguimiento está en el tablero `forja`: `hermes kanban --board forja list`.
+El tablero `forja` (`hermes kanban --board forja list`) solo lleva la corrección de errores; la optimización y las medidas están en pausa desde el 27-12-2026. Lo que sigue sin tarjeta está documentado aquí y no lo hace nadie:
+
+- probar en hardware que no tenemos (la sección siguiente);
+- [funciones de otras librerías que faltan](PARIDAD-PENDIENTE.md).
 
 ## Probar en hardware que no tenemos
 
@@ -17,6 +20,18 @@ El seguimiento está en el tablero `forja`: `hermes kanban --board forja list`.
 | Microcontroladores | Placa con Cortex-M4F o M7F, 1 MB de flash y 128 KB de RAM | Solo se ha ejecutado en QEMU: tiempos, pila y memoria de verdad |
 
 Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
+
+**Cuándo darlo por probado**
+
+- **Core ML, Metal, DX12, HIP en Windows y GPU Intel:** `FORJA_TEST_DEVICES=<id> cargo test` en verde. Core ML compila para macOS e iOS, y coremltools acepta el modelo que genera.
+- **Grafos enteros en QNN y en la NPU de Intel:** `cargo run --release --example onnx_model -- MODELO --device qnn` (u `openvino:NPU`) con mnist-12, squeezenet1.1, resnet18-v1 y mobilenetv2-12 da `programs()==1`, `host_nodes()==0` y la salida de la referencia dentro de `fp16`. Hoy pasan en el emulador x86 de QNN y en el plugin de CPU de OpenVINO. El emulador puede rechazar grafos que el chip acepta y al revés (`FORJA_GRAPH_LOG=1`). `MAX_FIRST` en `qnn.rs` parte las matrices de más de 4 MiB por un límite del emulador: un chip puede necesitar otro valor.
+- **Google Coral, sin el chip:** exportar esos cuatro modelos con `--example onnx_model -- MODELO --tflite F` y pasarlos por `edgetpu_compiler -s F`, un programa cerrado de Google que nadie ha autorizado a ejecutar aquí. Dudas: la versión 3 de `MUL`, las constantes con difusión, `TRANSPOSE` y `PAD`.
+- **Google Coral, con el chip:** `FORJA_TEST_DEVICES=coral:0 cargo test --test coral --test graph` en verde, y `--example coral` con casi el acierto de `tflite` en MNIST (98,93 %).
+- **Windows, macOS y Linux ARM64:** solo pasan `cargo check` desde Linux; falta ejecutar los tests en ellos, a mano o con integración continua.
+- **Dos GPU iguales:** la copia entre tarjetas, NCCL con un proceso por tarjeta y RCCL ([detalle](PARIDAD-PENDIENTE.md)).
+- **WebGPU en la Radeon 880M:** `python scripts/web.py test`. En la RTX pasa con Chrome 159 y Firefox 162; en la Radeon no se ha ejecutado.
+
+Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y actualizar README, BACKENDS y COMPARATIVA.
 
 ## Por implementar
 
@@ -79,14 +94,14 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Radeon 880M, el resto de la tabla:** se midió sin dar a los dos programas el mismo reposo ([por qué importa](operaciones/LEEME.md#medir)). Hay que repetir con `--rest=10` las filas de HIP y Vulkan que salen por detrás antes de tocar sus kernels: en la 5x5 el calor solo cambiaba el tiempo de 5,3 a 6,9 ms.
    - **CPU** (27-12-2026): todas las filas cumplen. La FFT de 1024x1000 varía mucho entre rondas: de 0,21 a 0,35 ms, y PyTorch de 0,24 a 0,30. En dos tandas de cinco rondas alternas, 0,79 y 1,03 por la mejor de cada una y 1,11 por la mediana.
 8. **Entrenar a escala, lo que falta** (la fase 7 está hecha):
-   - **Varias GPU, lo que falta** ([cómo funciona](BACKENDS.md#entrenar-en-varios-dispositivos), tarjeta `t_c3bc3d7f`):
+   - **Varias GPU, lo que falta** ([cómo funciona](BACKENDS.md#entrenar-en-varios-dispositivos), [detalle](PARIDAD-PENDIENTE.md)):
      - **Probarlo con dos GPU iguales.** La copia de tarjeta a tarjeta y NCCL solo se han ejecutado con una RTX abierta varias veces, y RCCL nunca. No hay ninguna medida de cuánto acelera el reparto.
      - Solapar el intercambio de gradientes con la pasada hacia atrás: hoy empieza cuando esta termina.
      - Tensores repartidos: las convoluciones con grupos, de una o tres dimensiones, las capas recurrentes y los kernels propios reúnen los tensores antes de calcular.
      - Entre procesos, cada uno guarda el estado entero del optimizador (dentro de un proceso, `DataParallel::spread` lo reparte).
      - `auto` elige por el tiempo de la pasada hacia delante, también para entrenar.
    - **Repartir en inferencia, lo que queda.** Las copias entre GPU pasan por la CPU. De los modelos ONNX repartidos (`Session::split`) falta partir un nodo que no cabe solo, ajustar la memoria de los que tienen valores de tamaño desconocido (hoy se suma 1 GiB fijo) y que `auto` pruebe las NPU. `auto` mide un token por bloque, así que no optimiza la lectura de prompts, y para una red entera (`Setup::whole`) elige por la velocidad de los productos, sin mirar si cabe. Tarjeta: `t_993601e6` (prompts largos de las capas de la CPU, en la GPU).
-   - **Precisión mixta, lo que queda.** Hay copia maestra en `f32` (`master_weights()`), estado en `bf16`/`f16` (`state_dtype()`) y escalado de la pérdida (`LossScaler`). `autocast` cubre productos y convoluciones, con sus gradientes en CUDA; faltan los gradientes de las convoluciones en los demás dispositivos y guardar el estado del optimizador cuantizado, en 8 bits por bloques (tarjeta `t_1a6dd5e5`).
+   - **Precisión mixta, lo que queda.** Hay copia maestra en `f32` (`master_weights()`), estado en `bf16`/`f16` (`state_dtype()`) y escalado de la pérdida (`LossScaler`). `autocast` cubre productos y convoluciones, con sus gradientes en CUDA; faltan los gradientes de las convoluciones en los demás dispositivos y guardar el estado del optimizador cuantizado, en 8 bits por bloques ([detalle](PARIDAD-PENDIENTE.md)).
    - **Optimizadores de PyTorch que faltan** (Burn tampoco los tiene): ASGD, Adadelta, Adamax, NAdam, RAdam, Rprop y SparseAdam. Ningún producto de forja-rs los pide.
    - **LoRA** solo en `Linear`: falta en convoluciones y embeddings, y el dropout propio del adaptador (`lora_dropout` de PEFT). Los adaptadores se guardan con `io::save_params(lora_params(...))`, con los nombres de PEFT dentro de cada capa, pero sin su `adapter_config.json`.
    - **CTC y RNN-T en la GPU** (tarjeta `t_0408a9ab`). La recurrencia se hace en la CPU: con un modelo en CUDA, CTC cuesta de 5 a 13 ms por paso y en PyTorch de 0,65 a 2,7 ([tiempos](COMPARATIVA.md#ctc-y-rnn-t)).
@@ -122,7 +137,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **llvmpipe (Vulkan por software):** `swiglu` de -1000 da -6e-36 y no 0, así que `rms_norm_and_swiglu_match_plain_loops` falla en ese dispositivo. El bucle habitual por dispositivos no lo prueba.
    - **WebGL:** no tiene ninguno de los núcleos nuevos, y la caché se copia entera en cada token.
    - **Ventana deslizante y tope de puntuaciones (Gemma 2 y 3):** `KvCache::attention_with` usa la composición de operaciones, no la atención en una pasada, cuando la ventana recorta o hay tope. La caché guarda todas las posiciones, también las que la ventana ya no alcanza.
-12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn, su estado en forja-rs y la tarjeta que la cierra. Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
+12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn y su estado en forja-rs. Lo que falta, por grupos, en [PARIDAD-PENDIENTE.md](PARIDAD-PENDIENTE.md). Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
    - **`burn-forja`, el backend para programas de Burn** ([guía](MIGRAR-DE-BURN.md)):
      - Pasar a Burn 0.23 estable cuando salga. Hoy pide exactamente la 0.23.0-pre.4: la 0.22.1 no admite backends de fuera.
      - Normalización por lotes al entrenar: Burn la compone él mismo (`batch_norm_train`) sin preguntarle al backend. En CUDA, su ejemplo `mnist` va hasta 1,8 veces más lento que con el backend de Burn.
@@ -133,7 +148,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.
 13. **Medir y controlar el dispositivo** ([cómo se usa](BACKENDS.md#medir-errores-y-memoria)). Lo que falta:
    - **Trabajo en la CPU por cuenta de una GPU** (SVD, CTC, lectura de índices): sale como tiempo sin kernels, sin decir de qué capa.
-   - **Varias GPU:** `Profile` mira un dispositivo y un hilo; `DataParallel` hay que perfilarlo réplica a réplica, y de un `Device::sharded` solo se sabe cuánto intercambia (`Device::exchanged`), no cuánto tarda (tarjeta `t_c3bc3d7f`).
+   - **Varias GPU:** `Profile` mira un dispositivo y un hilo; `DataParallel` hay que perfilarlo réplica a réplica, y de un `Device::sharded` solo se sabe cuánto intercambia (`Device::exchanged`), no cuánto tarda ([detalle](PARIDAD-PENDIENTE.md)).
    - **Vulkan se vuelve hasta 3 veces más lento** mientras se perfila, porque cada kernel va en su propio pase.
    - **Telemetría** de Intel, y de AMD en Windows.
    - **Sin ejecutar:** `apple-amx`, y los errores de memoria en Metal, DX12 y navegadores.
@@ -187,7 +202,7 @@ Detalle en su [README](../crates/forja-rl/README.md#límites).
 
 Detalle en su [README](../crates/forja-remote/README.md#lo-que-falta).
 
-- **Copia directa entre dos servidores, cierre ordenado y tráfico por tipo de operación** (tarjeta `t_9de9f3c6`).
+- **Copia directa entre dos servidores, cierre ordenado y tráfico por tipo de operación** ([detalle](PARIDAD-PENDIENTE.md)).
 - **Sin probar:** dos máquinas con una red de verdad, un servidor en Windows o macOS, y las NPU.
 - **Cifrado:** no lo hay; hace falta un túnel SSH, una VPN o un proxy con TLS.
 - **Medir en reposo**, y contra `burn-remote`.

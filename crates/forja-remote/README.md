@@ -100,4 +100,4 @@ Burn usa Iroh por defecto: conecta máquinas detrás de un router y cifra. Depen
 - **Cierre ordenado:** parar el servidor corta a los clientes.
 - **Tráfico por tipo de operación:** solo hay totales.
 
-Los tres están en la tarjeta `t_9de9f3c6`.
+Detalle en [PARIDAD-PENDIENTE.md](../../docs/PARIDAD-PENDIENTE.md).
