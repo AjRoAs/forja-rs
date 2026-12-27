@@ -1,6 +1,6 @@
 // A whole sequence of a small recurrent layer in one launch, and its gradient (src/backend/native/recurrent.rs): a
 // group for each sequence, whose items keep the weights in registers from one step to the next. For cards of
-// NVIDIA, whose groups have room for them: a launch for each step took from two to ten times longer.
+// NVIDIA and AMD, whose groups have room for them: a launch for each step took from two to ten times longer.
 //
 // This text is compiled once for each kernel, after a line for each of these names:
 //   NAME      of the kernel

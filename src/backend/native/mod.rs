@@ -312,6 +312,10 @@ pub trait Driver: Send + Sync {
     fn roomy(&self) -> bool {
         false
     }
+    /// Whether recurrent layers take `recurrent_whole.c` and `recurrent_tiles.c`: the cards where they have been timed.
+    fn sequences(&self) -> bool {
+        self.roomy()
+    }
     /// Launches a kernel with so many groups of [`Driver::group`] items.
     fn launch(&self, kernel: usize, mems: &[u64], params: &Params, groups: usize) -> Result<()> {
         self.launch_of(self.group(), kernel, mems, params, groups)
@@ -1286,6 +1290,12 @@ impl Backend for Native {
             return Some(Arc::new(out));
         }
         let items = crate::backend::flags::items(k, out_words, false);
+        let by_rows = crate::backend::paired::items(k, values);
+        // Their items count on groups of this size.
+        if by_rows.is_some() && self.0.driver.group() != crate::backend::paired::TEAM {
+            return None;
+        }
+        let items = items.or(by_rows);
         if let Some(items) = items.or_else(|| crate::backend::movement::items(k, values, out_words)) {
             let out = self.alloc(out_words);
             let mems: Vec<u64> = std::iter::once(out.mem).chain(mems).collect();

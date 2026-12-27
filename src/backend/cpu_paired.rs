@@ -596,9 +596,8 @@ fn slopes_row<const F: bool>(what: u32, x: &[f32], add: f32, g: f32, out: &mut [
 }
 widest_fma!(slopes_best, slopes_row, (what: u32, x: &[f32], add: f32, g: f32, out: &mut [f32]));
 
-/// The first lane of every row has the whole sum.
 pub(super) fn margin(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
-    let [n_rows, n, lanes] = [0, 1, 2].map(|i| params[i] as usize);
+    let [n_rows, n] = [0, 1].map(|i| params[i] as usize);
     let (what, margin, scale) = (
         params[3],
         f32::from_bits(params[4]),
@@ -625,18 +624,18 @@ pub(super) fn margin(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
                 before + after
             };
             // SAFETY: every row belongs to one task.
-            let own = unsafe { to.part(row * lanes, 1) };
+            let own = unsafe { to.part(row, 1) };
             own[0] = total(what) * scale;
             if both {
                 // SAFETY: as above.
-                let own = unsafe { to.part((n_rows + row) * lanes, 1) };
+                let own = unsafe { to.part(n_rows + row, 1) };
                 own[0] = total(what + 2);
             }
         }
     });
     if params[7] == 1 {
         // The first team has it all.
-        let values = &mut out[..n_rows * lanes];
+        let values = &mut out[..n_rows];
         let sum: f64 = values.iter().map(|&v| f64::from(v)).sum();
         values.fill(0.0);
         if let Some(first) = values.first_mut() {
@@ -646,8 +645,8 @@ pub(super) fn margin(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
 }
 
 pub(super) fn margin_grad(inputs: &[&[u32]], params: &[u32], out: &mut [u32]) {
-    let (n, what, each) = (params[0] as usize, params[1], params[4] == 1);
-    let [margin, scale] = [2, 3].map(|i| f32::from_bits(params[i]));
+    let (n, what, each) = (params[1] as usize, params[3], params[6] == 1);
+    let [margin, scale] = [4, 5].map(|i| f32::from_bits(params[i]));
     let (g, x, right, sums) = (
         floats(inputs[0]),
         floats(inputs[1]),

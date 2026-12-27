@@ -125,9 +125,11 @@ fn winograd_convolutions_agree_with_the_cpu() {
 /// scores in memory, they took from 1.6 to 6 times as long.
 #[test]
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-fn sequences_take_few_launches_on_nvidia() {
-    let own = |d: &Device| ["cuda:", "opencl:", "gpu:"].iter().any(|k| d.id().starts_with(k)) && d.name().contains("NVIDIA");
-    for dev in devices().into_iter().filter(own) {
+fn sequences_take_few_launches() {
+    // On the cards of NVIDIA, and on Radeons through Vulkan and HIP.
+    let nvidia = |d: &Device| ["cuda:", "opencl:", "gpu:"].iter().any(|k| d.id().starts_with(k)) && d.name().contains("NVIDIA");
+    let radeon = |d: &Device| ["hip:", "gpu:"].iter().any(|k| d.id().starts_with(k)) && d.name().contains("Radeon");
+    for dev in devices().into_iter().filter(|d| nvidia(d) || radeon(d)) {
         let rng = &mut Rng::new(27);
         // How many times each kernel whose name has `part` ran.
         let launches = |part: &str, run: &dyn Fn() -> Tensor| -> usize {
@@ -151,6 +153,9 @@ fn sequences_take_few_launches_on_nvidia() {
         run();
         assert_eq!(launches("fft_", &run), 1, "{dev:?}: a prime length");
 
+        if radeon(&dev) {
+            continue;
+        }
         let q = Tensor::randn(&[1, 2, 96, 32], rng, &dev);
         let run = || forja::nn::attention(&q, &q, &q, None, true, None);
         assert_eq!(launches("attend_tiles", &run), 1, "{dev:?}: attention");

@@ -16,6 +16,9 @@ const BUSY: usize = 1 << 15;
 /// Items next to each other that share a row at least. Reading one row each, they go through memory in steps
 /// of a row: when that is a power of 2 all fall in the same part of the caches, 50 times slower on a Radeon.
 const NEXT: usize = 32;
+/// Values of a row that each item takes in the margin loss, on a GPU that shares the memory of the host and on others.
+/// With 32, 4 M values took 0.31 ms of a Radeon 880M instead of 0.28; with 8, 37 us of an RTX 5060 Ti instead of 32.
+const MARGIN_EACH: [usize; 2] = [8, 16];
 /// The longest sum: offsets have 32 bits, and a step more must fit.
 const LONGEST: usize = 1 << 30;
 
@@ -316,8 +319,8 @@ pub(super) fn margin(
         Reduction::Mean | Reduction::BatchMean => 1.0 / (classes * rows) as f64,
     } as f32;
     let (margin, each) = (margin as f32, reduction == Reduction::None);
-    let lanes = lanes(x, rows, classes);
-    let by_row = move |y: Tensor| if lanes > 1 { y.sum_axis(1) } else { y }.reshape(&[rows]);
+    let each_item = MARGIN_EACH[!x.device().0.shares_memory() as usize];
+    let lanes = if x.in_host_memory() { 1 } else { (classes / each_item).next_power_of_two().clamp(16, TEAM) };
     let (value, slope) = match p {
         1 => (Over::Value, Over::ValueSlope),
         _ => (Over::Square, Over::SquareSlope),
@@ -334,29 +337,30 @@ pub(super) fn margin(
         both as u32,
         !each as u32,
     ];
-    let shape = [1 + both as usize, rows, lanes];
+    let shape = [1 + both as usize, rows];
     let sums = Tensor::paired_kernel(Which::Margin, &[x, &targets], &params, &shape)?;
-    let part = |k: usize| no_grad(|| sums.narrow(0, k, 1).reshape(&[rows, lanes]));
+    let part = |k: usize| no_grad(|| sums.narrow(0, k, 1).reshape(&[rows]));
     let slopes = both.then(|| part(1));
-    let y = if each { no_grad(|| by_row(part(0))) } else { sums.of_teams(rows * lanes) };
+    let y = if each { part(0) } else { sums.of_teams(rows * lanes) };
     profile::work(0, 4 * x.len());
     Some(Tensor::op(
         y.0.buf.clone(),
         y.shape().to_vec(),
         &[x],
         move |x, _, g| {
-            let slopes = slopes.clone().map(by_row);
             let params = [
+                rows as u32,
                 classes as u32,
+                lanes as u32,
                 slope as u32,
                 margin.to_bits(),
                 scale.to_bits(),
                 each as u32,
             ];
-            let gx = slopes.and_then(|s| {
+            let gx = slopes.as_ref().and_then(|s| {
                 Tensor::paired_kernel(
                     Which::MarginGrad,
-                    &[g, &x[0], &targets, &s],
+                    &[g, &x[0], &targets, s],
                     &params,
                     x[0].shape(),
                 )

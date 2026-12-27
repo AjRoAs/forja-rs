@@ -1,4 +1,4 @@
-//! Recurrent layers. On cards of NVIDIA the whole sequence of a small layer takes one launch, with a group for
+//! Recurrent layers. On cards of NVIDIA, and of AMD through HIP, the whole sequence of a small layer takes one launch, with a group for
 //! each sequence: `recurrent_whole.c`. The rest take a launch per step, which computes the product and
 //! the gates of every direction: `recurrent_tiles.c` there, or `recurrent_units.rs` with TF32 on, and `recurrent.c`
 //! on other cards or for units that are not multiples of 4.
@@ -20,7 +20,7 @@ const WHOLE_ROWS: usize = 384;
 /// many as the 65536 registers of a core allow.
 const WHOLE: [(&str, usize, usize); 3] = [("tanh", 1, 128), ("gru", 1, 128), ("lstm", 2, 104)];
 
-fn nvidia_kernels() -> &'static HashMap<String, Kernel> {
+fn own_kernels() -> &'static HashMap<String, Kernel> {
     static ALL: OnceLock<HashMap<String, Kernel>> = OnceLock::new();
     ALL.get_or_init(|| {
         let whole = [Cell::Tanh, Cell::Gru, Cell::Lstm].into_iter().flat_map(|cell| {
@@ -62,20 +62,22 @@ impl Native {
         self.kernel(kernel).expect("a kernel in C runs on every backend of this kind")
     }
 
-    fn nvidia_kernel(&self, name: &str) -> usize {
-        self.kernel(&nvidia_kernels()[name]).expect("a kernel in C runs on every backend of this kind")
+    fn own_kernel(&self, name: &str) -> usize {
+        self.kernel(&own_kernels()[name]).expect("a kernel in C runs on every backend of this kind")
     }
 
     /// Whether [`Native::whole_sequence`] is the fastest here.
     pub(super) fn fits_whole(&self, r: Recurrence) -> bool {
         let rows = r.sequences() * r.cell.gates();
-        self.0.driver.roomy() && r.hidden <= WHOLE_UNITS && r.time <= WHOLE_STEPS && rows <= WHOLE_ROWS
+        // Its gradient does not fit in the registers of a Radeon: it took from two to four times as long as in tiles.
+        let spills = !self.0.driver.roomy() && r.cell == Cell::Lstm && r.keep && r.hidden > WHOLE_HALF;
+        self.0.driver.sequences() && !spills && r.hidden <= WHOLE_UNITS && r.time <= WHOLE_STEPS && rows <= WHOLE_ROWS
     }
 
     /// `apart` if the last buffers get what [`Backend::recurrent_kept`] and its gradient give besides.
     fn launch_whole(&self, r: Recurrence, gradient: bool, mems: &[u64], joined: bool, apart: bool) {
         let units = if r.hidden <= WHOLE_HALF { WHOLE_HALF } else { WHOLE_UNITS };
-        let kernel = self.nvidia_kernel(&whole_name(r.cell, gradient, units));
+        let kernel = self.own_kernel(&whole_name(r.cell, gradient, units));
         let p = params([r.sequences(), r.time, r.hidden, r.reverse as usize, r.batch, r.keep as usize, joined as usize, apart as usize]);
         let items = r.cell.gates() * units / WHOLE[r.cell as usize].1;
         self.launch_of(items, kernel, mems, p, r.sequences());
@@ -118,7 +120,7 @@ impl Native {
 
     /// Whether the steps go through `recurrent_tiles.c`.
     fn tiled(&self, r: Recurrence) -> bool {
-        self.0.driver.roomy() && r.hidden.is_multiple_of(4)
+        self.0.driver.sequences() && r.hidden.is_multiple_of(4)
     }
 
     /// The weights in the order in which the groups read them, and the parameters of a step.
@@ -180,7 +182,7 @@ impl Native {
             return Some(out);
         }
         let (w, mut p, groups) = self.recurrent_plan(w, r, false);
-        let kernel = if self.tiled(r) { self.nvidia_kernel("tiles_step") } else { self.sequence_kernel("recurrent_step") };
+        let kernel = if self.tiled(r) { self.own_kernel("tiles_step") } else { self.sequence_kernel("recurrent_step") };
         for step in 0..r.time {
             p[4] = step;
             self.launch(kernel, &[raw(&out), raw(z), raw(&w), raw(bias)], params(p), groups);
@@ -198,7 +200,7 @@ impl Native {
             return Some(out);
         }
         let (w, mut p, groups) = self.recurrent_plan(w, r, true);
-        let kernel = if self.tiled(r) { self.nvidia_kernel("tiles_back") } else { self.sequence_kernel("recurrent_back") };
+        let kernel = if self.tiled(r) { self.own_kernel("tiles_back") } else { self.sequence_kernel("recurrent_back") };
         for step in (0..=r.time).rev() {
             p[4] = step;
             self.launch(kernel, &[raw(&out), raw(kept), raw(&w), raw(grad)], params(p), groups);
@@ -212,7 +214,7 @@ pub(super) mod tests {
     use super::*;
 
     pub(crate) fn sources() -> Vec<(String, String)> {
-        let mut all: Vec<_> = nvidia_kernels().values().map(|k| (k.name.clone(), custom_source(k.c.as_ref().unwrap()))).collect();
+        let mut all: Vec<_> = own_kernels().values().map(|k| (k.name.clone(), custom_source(k.c.as_ref().unwrap()))).collect();
         all.sort();
         all
     }
@@ -220,6 +222,6 @@ pub(super) mod tests {
     #[test]
     fn embedded_recurrent_ptx_is_current() {
         assert!(PTX.starts_with(&aggregate::tests::heading("recurrent.c", &sources())), "run build_recurrent_ptx");
-        assert!(nvidia_kernels().values().all(|k| k.ptx.is_some()));
+        assert!(own_kernels().values().all(|k| k.ptx.is_some()));
     }
 }

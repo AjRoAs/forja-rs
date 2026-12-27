@@ -384,7 +384,7 @@ fn rows_match_their_composition_in_f64() {
 fn multi_margin_matches_its_composition_in_f64() {
     let rng = &mut Rng::new(6);
     for dev in devices() {
-        for [n, classes] in [[1, 1], [1, 9], [3, 1000], [700, 33], [40000, 2]] {
+        for [n, classes] in [[1, 1], [1, 9], [3, 1000], [700, 33], [513, 300], [40000, 2]] {
             let x = Tensor::randn(&[n, classes], rng, &Device::cpu()).to_vec();
             let class: Vec<i32> = (0..n).map(|i| (i * 7919 % classes) as i32).collect();
             for (p, r) in [
@@ -400,6 +400,9 @@ fn multi_margin_matches_its_composition_in_f64() {
                 let want = loss::multi_margin(&b, &t.to_device(&Device::cpu()), p, 0.5, None, r);
                 let what = format!("[{n}, {classes}], p = {p}, {r:?}");
                 near(&what, &y, &want, 1e-5 * (1.0 + (n as f64).sqrt()));
+                // Without a gradient to come the kernel takes a shorter way.
+                let alone = no_grad(|| loss::multi_margin(&a, &t, p, 0.5, None, r));
+                near(&format!("{what}, alone"), &alone, &want, 1e-5 * (1.0 + (n as f64).sqrt()));
                 let (g, w) = (y.sum().backward(), want.sum().backward());
                 near(&what, g.get(&a).unwrap(), w.get(&b).unwrap(), 1e-5);
             }

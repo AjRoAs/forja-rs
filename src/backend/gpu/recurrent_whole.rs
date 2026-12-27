@@ -11,6 +11,10 @@ pub(super) const WHOLE: &str = "recurrent_whole_";
 /// Units, and rows of weights in all sequences, up to which a layer takes one dispatch.
 const UNITS: usize = 128;
 const ROWS: usize = 384;
+/// The most sequences on a Radeon, where one dispatch won with every number of them: 512 of 64 units took 0.42 ms
+/// instead of 1.13. Without a gradient, a GRU of more than 64 units goes in tiles from this many on.
+const SEQUENCES: usize = 1 << 14;
+const GRU_SEQUENCES: usize = 48;
 const STEPS: usize = 1 << 14;
 
 /// How the weights of a cell are shared: rows of each item, and columns of each row that it keeps in registers.
@@ -28,6 +32,10 @@ impl Share {
     }
     fn items(&self) -> usize {
         self.gates * self.n / self.rows
+    }
+    /// Bytes that a group shares: the weights out of the registers, the vector and the sums.
+    fn shared(&self) -> usize {
+        4 * self.gates * self.n * (self.n - self.kept + 2)
     }
     /// Row `e` of the item.
     fn row(&self, e: usize) -> String {
@@ -332,18 +340,24 @@ for (var turn = 0u; turn <= time; turn++) {{
 }
 
 impl Gpu {
-    /// Whether a layer goes in one dispatch: on NVIDIA, whose groups have registers for the weights.
+    /// Whether a layer goes in one dispatch: on NVIDIA and AMD, whose groups have registers for the weights.
     pub(super) fn fits_whole(&self, r: Recurrence) -> bool {
         let limits = self.device.limits();
         let most = limits.max_compute_invocations_per_workgroup.min(limits.max_compute_workgroup_size_x);
-        let items = Share::new(r.cell, r.hidden).items();
-        self.roomy
-            && r.hidden.is_multiple_of(4)
-            && (4..=UNITS).contains(&r.hidden)
-            && (1..=STEPS).contains(&r.time)
-            && (1..=ROWS).contains(&(r.sequences() * r.cell.gates()))
+        if !self.sequences || !r.hidden.is_multiple_of(4) || !(4..=UNITS).contains(&r.hidden) {
+            return false;
+        }
+        let share = Share::new(r.cell, r.hidden);
+        let sequences = match r.cell {
+            _ if self.roomy => ROWS / r.cell.gates(),
+            Cell::Gru if r.hidden > UNITS / 2 && !r.keep => GRU_SEQUENCES,
+            _ => SEQUENCES,
+        };
+        (1..=STEPS).contains(&r.time)
+            && (1..=sequences).contains(&r.sequences())
             && limits.max_storage_buffers_per_shader_stage >= 7
-            && items <= most as usize
+            && share.items() <= most as usize
+            && share.shared() <= limits.max_compute_workgroup_storage_size as usize
     }
 
     /// `bufs`: what the kernel reads, and then its other results.

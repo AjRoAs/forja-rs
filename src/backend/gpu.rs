@@ -306,6 +306,9 @@ pub struct Gpu {
     software: bool,
     /// Whether groups have as many registers as the cards of NVIDIA.
     roomy: bool,
+    /// Whether recurrent layers take the kernels of [`recurrent_whole`] and [`recurrent_tiles`]: on the cards where they
+    /// have been timed, of NVIDIA and AMD.
+    sequences: bool,
     /// See [`order::takes_turns`] and [`order::fits`].
     turns: bool,
     orders: bool,
@@ -778,6 +781,7 @@ impl Gpu {
             integrated: info.device_type == wgpu::DeviceType::IntegratedGpu,
             software: info.device_type == wgpu::DeviceType::Cpu,
             roomy: info.vendor == 0x10de && info.backend == wgpu::Backend::Vulkan,
+            sequences: matches!(info.vendor, 0x10de | 0x1002) && info.backend == wgpu::Backend::Vulkan,
             turns: order::takes_turns(info),
             orders: order::fits(&limits),
             factors: factor::fits(info, &device),
@@ -3157,6 +3161,7 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
         // Normal numbers come in pairs, and each invocation writes both.
         let pairs = super::random::Draw::of(k) == Some(super::random::Draw::Normal);
         let items = if pairs { out_words.div_ceil(2) } else { out_words };
+        let items = super::paired::items(k, params).unwrap_or(items);
         let size = grid_in(group, flags.unwrap_or(items));
         let mut p = vec![size[0] * group as u32, items as u32];
         p.extend(params);

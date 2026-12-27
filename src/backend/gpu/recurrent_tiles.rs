@@ -1,4 +1,4 @@
-//! A step of a recurrent layer and of its gradient, for cards of NVIDIA: `native/recurrent_tiles.c` in WGSL. An
+//! A step of a recurrent layer and of its gradient, for cards of NVIDIA and AMD: `native/recurrent_tiles.c` in WGSL. An
 //! item multiplies tiles of 4 rows by 4 sequences, and reads weights and states straight from the cache of its
 //! core instead of local memory. Units are multiples of 4, and everything goes in vectors of 4.
 
@@ -227,7 +227,7 @@ impl Gpu {
     /// Whether the steps of a layer go in tiles.
     pub(super) fn steps_in_tiles(&self, r: Recurrence) -> bool {
         let limits = self.device.limits();
-        self.roomy
+        self.sequences
             && r.hidden.is_multiple_of(4)
             && limits.max_compute_invocations_per_workgroup as usize >= ITEMS
             && limits.max_compute_workgroup_storage_size as usize >= ITEMS * BATCH * 4

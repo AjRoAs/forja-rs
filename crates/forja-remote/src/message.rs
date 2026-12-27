@@ -11,8 +11,9 @@ use forja::backend::{Step, View};
 use forja::{DType, DeviceMemory, Error, Result};
 
 /// Changes with anything in the messages; `the_format_has_not_changed` tells when. Also with what an
-/// operation means: since 3, `Recurrent` takes the bias of the input.
-pub const VERSION: u32 = 3;
+/// operation means: since 3, `Recurrent` takes the bias of the input; since 4, the kernels of the margin loss add up
+/// each row.
+pub const VERSION: u32 = 4;
 /// What a client sends before its first frame, which no HTTP request begins with.
 #[cfg(not(target_arch = "wasm32"))]
 pub const MAGIC: [u8; 8] = *b"\x00forja\r\n";
@@ -277,7 +278,7 @@ mod tests {
         }
         assert_eq!(
             (VERSION, format!("{hash:016x}").as_str()),
-            (3, "ecc14e434f55c207")
+            (4, "ecc14e434f55c207")
         );
     }
 

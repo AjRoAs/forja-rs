@@ -785,6 +785,9 @@ impl Driver for Gpu {
     fn roomy(&self) -> bool {
         self.api == "CUDA"
     }
+    fn sequences(&self) -> bool {
+        true
+    }
     // They have been tried on one card of 2025: older than Turing goes on with cuSOLVER, and HIP with
     // the host.
     fn factors(&self) -> bool {

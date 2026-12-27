@@ -164,40 +164,65 @@ FN float paired_over(idx what, float v) {
     return what == 0 ? v : what == 1 ? v * v : what == 2 ? 1.0f : 2 * v;
 }
 
-// Their sum over the other classes of a row. PARAM: rows, classes, lanes, what, margin, scale, whether the
-// sums of the slopes, without the scale, come after, and whether each team writes one sum, as in paired_sum.
+// Both kernels take whole rows: a group has GROUP / lanes of them, and each item every lanes-th value of its row. What
+// goes for the whole row is read once, and not for each value: the gradient took half as long again on a Radeon.
+#define MARGIN_ROW \
+    idx rows = PARAM(0), n = PARAM(1), lanes = PARAM(2), what = PARAM(3); \
+    idx u = LOCAL_ID % lanes, row = GROUP_ID * (GROUP / lanes) + LOCAL_ID / lanes; \
+    bool there = row < rows; \
+    idx right = there ? (idx)t[row] : n; \
+    x += there ? row * n : 0; \
+    float gap = AS_FLOAT(PARAM(4)) - (right < n ? x[right] : 0.0f)
+
+// The `lanes` items of each row leave what they have in r, and the first of them adds it up into y.
+#define ROW_SUM(r, y) \
+    SYNC; \
+    if (u < 16) for (idx k = 16; u + k < lanes; k += 16) r[LOCAL_ID] += r[LOCAL_ID + k]; \
+    SYNC; \
+    if (u == 0) { \
+        y = r[LOCAL_ID]; \
+        for (idx k = 1; k < 16 && k < lanes; k++) y += r[LOCAL_ID + k]; \
+    }
+
+// Their sum over the other classes of a row, [rows]. PARAM: rows, classes, lanes, what, margin, scale, whether the
+// sums of the slopes, without the scale, come after, and whether each group writes one sum for all its rows, next to
+// that of the group before.
 KERNEL paired_margin(GLOBAL float *o, GLOBAL const float *x, GLOBAL const int *t, Params p) {
     SHARED float r[GROUP];
-    idx i = GROUP_ID * GROUP + LOCAL_ID;
-    idx rows = PARAM(0), n = PARAM(1), lanes = PARAM(2), row = i / lanes, what = PARAM(3);
-    idx right = row < rows ? (idx)t[row] : n;
-    float least = right < n ? x[row * n + right] : 0.0f, margin = AS_FLOAT(PARAM(4)), sum = 0, slope = 0;
-    for (idx j = row < rows ? i % lanes : n; j < n; j += lanes) {
-        float v = margin - least + x[row * n + j];
+    SHARED float s[GROUP];
+    MARGIN_ROW;
+    float sum = 0, slope = 0;
+    for (idx j = there ? u : n; j < n; j += lanes) {
+        float v = gap + x[j];
         if (j == right) continue;
         sum += paired_over(what, v);
         slope += paired_over(what + 2, v);
     }
-    sum *= AS_FLOAT(PARAM(5));
-    if (PARAM(6) && row < rows) o[rows * lanes + i] = slope;
+    r[LOCAL_ID] = sum;
+    s[LOCAL_ID] = slope;
+    // The same sums whether or not the slopes are wanted.
     if (PARAM(7)) {
-        r[LOCAL_ID] = sum;
         TEAM_SUM(r, sum);
-        if (LOCAL_ID == 0 && row < rows) o[GROUP_ID] = sum;
-    } else if (row < rows) {
-        o[i] = sum;
+        if (LOCAL_ID == 0 && there) o[GROUP_ID] = sum * AS_FLOAT(PARAM(5));
+    } else {
+        ROW_SUM(r, sum);
+        if (u == 0 && there) o[row] = sum * AS_FLOAT(PARAM(5));
+    }
+    if (PARAM(6)) {
+        ROW_SUM(s, slope);
+        if (u == 0 && there) o[rows + row] = slope;
     }
 }
 
-// The gradient, with the sum of the slopes of each row. PARAM: classes, what, margin, scale, whether there is a
-// gradient for each row.
+// The gradient, with the sum of the slopes of each row. PARAM: rows, classes, lanes, what, margin, scale, whether there
+// is a gradient for each row.
 KERNEL paired_margin_grad(GLOBAL float *o, GLOBAL const float *g, GLOBAL const float *x, GLOBAL const int *t,
                           GLOBAL const float *s, Params p) {
-    ITEM;
-    idx n = PARAM(0), row = i / n, right = (idx)t[row];
-    float least = right < n ? x[row * n + right] : 0.0f;
-    float y = i % n == right ? -s[row] : paired_over(PARAM(1), AS_FLOAT(PARAM(2)) - least + x[i]);
-    o[i] = g[PARAM(4) ? row : 0] * AS_FLOAT(PARAM(3)) * y;
+    MARGIN_ROW;
+    if (!there) return;
+    float by = g[PARAM(6) ? row : 0] * AS_FLOAT(PARAM(5)), all = s[row];
+    o += row * n;
+    for (idx j = u; j < n; j += lanes) o[j] = by * (j == right ? -all : paired_over(what, gap + x[j]));
 }
 
 // u a + v b + w c, without looking at c if w is 0. PARAM: u, v, w.

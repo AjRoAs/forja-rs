@@ -178,6 +178,8 @@ fn layers_match_the_composition() {
         Case { batch: 385, hidden: 8, time: 3, ..BASE },
         Case { batch: 18, hidden: 148, time: 4, both: true, ..BASE },
         Case { batch: 1, hidden: 132, time: 1, ..BASE },
+        // On a Radeon: more sequences than a GRU takes whole without a gradient, and an LSTM whose gradient goes in tiles.
+        Case { batch: 50, hidden: 72, time: 3, ..BASE },
     ];
     for kind in [Kind::Rnn, Kind::Gru, Kind::Lstm] {
         for c in cases {

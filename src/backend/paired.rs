@@ -47,13 +47,24 @@ impl Kind {
     }
 }
 
-/// Items that [`Which::Sum`] and [`Which::Margin`] can add up together: a group of every device.
+/// Items that [`Which::Sum`] can add up together, and those that [`Which::Margin`] shares out by rows: a group of
+/// every device.
 pub(crate) const TEAM: usize = 256;
+/// The most items of a launch.
+const LONGEST: usize = 1 << 30;
 
 /// Whether the shader `name` has groups of [`TEAM`] items that wait for each other, so that none may leave.
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn in_teams(name: &str) -> bool {
     matches!(name, "paired_sum" | "paired_margin" | "product_tiles")
+}
+
+/// The items of a kernel of this family that takes whole rows, which are not as many as its results.
+#[cfg(any(feature = "gpu", feature = "native"))]
+pub(crate) fn items(k: &Kernel, params: &[u32]) -> Option<usize> {
+    // By name: a server launches a copy of the kernel.
+    let by_rows = matches!(&k.name[..], "paired_margin" | "paired_margin_grad") && k.c.as_deref() == Some(SOURCE);
+    by_rows.then(|| (params[0] * params[2]) as usize)
 }
 
 /// What is added up over each pair of rows, by its number in the kernels.
@@ -199,6 +210,21 @@ fn team_sum(t: u32, x: f32) -> f32 {
     for (var k = 1u; k < 16u; k++) { y += shared_sums[k]; }
     return y;
 }
+// The sum of the `lanes` items of each row of a group, for the first of them.
+fn row_sum(t: u32, lanes: u32, x: f32) -> f32 {
+    let u = t % lanes;
+    var y = x;
+    shared_sums[t] = x;
+    workgroupBarrier();
+    if (u < 16u) {
+        for (var k = 16u; u + k < lanes; k += 16u) { y += shared_sums[t + k]; }
+        shared_sums[t] = y;
+    }
+    workgroupBarrier();
+    if (u != 0u) { return 0.0; }
+    for (var k = 1u; k < min(16u, lanes); k++) { y += shared_sums[t + k]; }
+    return y;
+}
 ";
 
 /// The kernels, in the order of [`Which`].
@@ -288,39 +314,47 @@ fn all() -> &'static [Kernel; 10] {
                 cpu::margin,
                 &["f32", "u32"],
                 "
-        let n = param(1u); let lanes = param(2u); let row = i / lanes;
-        let ours = row < param(0u);
-        var right = n;
-        if (ours) { right = b[row]; }
-        var low = 0.0;
-        if (right < n) { low = a[row * n + right]; }
-        var sum = 0.0; var slopes = 0.0;
-        for (var j = select(n, i % lanes, ours); j < n; j += lanes) {
+        let rows = param(0u); let n = param(1u); let lanes = param(2u); let what = param(3u); let scale = real(5u);
+        let row = i / lanes; let u = i % lanes; let t = i % 256u; let ours = row < rows;
+        var right = n; var gap = real(4u); var start = 0u;
+        if (ours) { right = b[row]; start = row * n; }
+        if (right < n) { gap -= a[start + right]; }
+        var sum = 0.0; var slope = 0.0;
+        for (var j = select(n, u, ours); j < n; j += lanes) {
+            let v = gap + a[start + j];
             if (j == right) { continue; }
-            let v = real(4u) - low + a[row * n + j];
-            sum += over(param(3u), v);
-            slopes += over(param(3u) + 2u, v);
+            sum += over(what, v);
+            slope += over(what + 2u, v);
         }
-        sum *= real(5u);
-        if (param(6u) != 0u && ours) { o[param(0u) * lanes + i] = slopes; }
+        // The same sums whether or not the slopes are wanted.
         if (param(7u) != 0u) {
-            sum = team_sum(i % 256u, sum);
-            if (i % 256u == 0u && ours) { o[i / 256u] = sum; }
-        } else if (ours) { o[i] = sum; }",
+            sum = team_sum(t, sum);
+            if (t == 0u && ours) { o[i / 256u] = sum * scale; }
+        } else {
+            sum = row_sum(t, lanes, sum);
+            if (u == 0u && ours) { o[row] = sum * scale; }
+        }
+        workgroupBarrier();
+        if (param(6u) != 0u) {
+            slope = row_sum(t, lanes, slope);
+            if (u == 0u && ours) { o[rows + row] = slope; }
+        }",
             ),
             make(
                 "paired_margin_grad",
                 cpu::margin_grad,
                 &["f32", "f32", "u32", "f32"],
                 "
-        let n = param(0u); let row = i / n; let right = c[row];
-        var y = -d[row];
-        if (i % n != right) {
-            var low = 0.0;
-            if (right < n) { low = b[row * n + right]; }
-            y = over(param(1u), real(2u) - low + b[i]);
-        }
-        o[i] = a[select(0u, row, param(4u) != 0u)] * real(3u) * y;",
+        let n = param(1u); let lanes = param(2u); let what = param(3u);
+        let row = i / lanes; let start = row * n; let right = c[row];
+        var gap = real(4u);
+        if (right < n) { gap -= b[start + right]; }
+        let by = a[select(0u, row, param(6u) != 0u)] * real(5u); let all = d[row];
+        for (var j = i % lanes; j < n; j += lanes) {
+            var y = -all;
+            if (j != right) { y = over(what, gap + b[start + j]); }
+            o[start + j] = by * y;
+        }",
             ),
             make(
                 "paired_mix",
@@ -387,12 +421,12 @@ pub(crate) enum Which {
     /// The gradient of `a`, of `a`, `b`, `c` and a number for each row for `u` and for `v`. Params: values
     /// of a row, [`Rows`], `eps`.
     RowsGrad,
-    /// Of `[rows, classes]` and the right class of each to `[rows, lanes]`. Params: rows, classes,
-    /// lanes, [`Over`] without a slope, margin, scale, 1 for the sums of its slopes after them, 1 to add up
-    /// the others by teams, as in [`Which::Sum`].
+    /// Of `[rows, classes]` and the right class of each to `[rows]`. Params: rows, classes, items for each row,
+    /// [`Over`] without a slope, margin, scale, 1 for the sums of its slopes after them, 1 to add up the others by
+    /// teams, as in [`Which::Sum`]. The items are a part of [`TEAM`] without rest.
     Margin,
-    /// Of `g`, the scores, the classes and the sum of the slopes of each row. Params: classes, [`Over`],
-    /// margin, scale, 1 if `g` has an element for each row.
+    /// Of `g`, the scores, the classes and the sum of the slopes of each row. Params: the first six as for the loss,
+    /// with the slope, and 1 if `g` has an element for each row.
     MarginGrad,
     /// `u a + v b + w c`, without looking at `c` if `w` is 0. Params: `u`, `v`, `w`.
     Mix,
@@ -455,26 +489,16 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
                 && inputs[..3].iter().all(|&len| len >= out)
                 && inputs[3..].iter().all(|&len| len >= out.div_ceil(n))
         }
-        ("paired_margin", 2, 8) => {
-            let (rows, n, lanes, both) = (p(0)?, p(1)?, p(2)?, p(6)?);
-            lanes <= n
-                && lanes > 0
-                && p(7)? <= 1
-                && p(3)? <= 1
-                && both <= 1
-                && steps(rows.checked_mul(n)?, lanes)
-                && rows.checked_mul(lanes)?.checked_mul(1 + both)? == out
-                && inputs[0] >= rows * n
-                && inputs[1] >= rows
-        }
-        ("paired_margin_grad", 4, 5) => {
-            let n = p(0)?;
-            n > 0
-                && out.is_multiple_of(n)
-                && given(p(4)?, inputs[0], out / n)
-                && inputs[1] >= out
-                && inputs[2] >= out / n
-                && inputs[3] >= out / n
+        ("paired_margin", _, 8) | ("paired_margin_grad", _, 7) => {
+            let (rows, n, lanes, last) = (p(0)?, p(1)?, p(2)?, p(6)?);
+            let all = rows.checked_mul(n)?;
+            let grad = name == "paired_margin_grad";
+            let have = match (grad, inputs) {
+                (false, &[x, right]) => p(3)? <= 1 && p(7)? <= 1 && rows.checked_mul(1 + last)? == out && x >= all && right >= rows,
+                (true, &[g, x, right, sums]) => all == out && given(last, g, rows) && x >= all && right >= rows && sums >= rows,
+                _ => false,
+            };
+            have && last <= 1 && lanes > 0 && TEAM.is_multiple_of(lanes) && steps(all, lanes) && rows.checked_mul(lanes)? <= LONGEST
         }
         ("paired_mix", 3, 3) | ("paired_decay", 2, 3) => each(out),
         ("paired_outer_sums", 4, 4) => {
