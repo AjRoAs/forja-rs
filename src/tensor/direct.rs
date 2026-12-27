@@ -423,18 +423,28 @@ impl Tensor {
         }))
     }
 
-    /// [`Tensor::mask_scatter`] on a device that counts.
+    /// [`Tensor::mask_scatter`] on a device that counts, or whose memory the host reads.
     pub(super) fn direct_mask_scatter(&self, mask: &Tensor, src: &Tensor) -> Option<Tensor> {
         if !self.is_word() || src.dtype() != self.dtype() || src.is_empty() {
             return None;
         }
         self.same_device(mask);
         self.same_device(src);
-        let counted = mask.counted()?;
-        check_values(src.len(), counted.total);
-        let [.., spread] = kernels::compaction();
-        let inputs = [&counted.places, &self.0.buf, &src.0.buf];
-        let buf = self.device().0.custom(spread, &inputs, &[src.len() as u32], self.len())?;
+        let device = &self.device().0;
+        let buf = match (device.host(&self.0.buf), device.host(&src.0.buf)) {
+            (Some(words), Some(values)) => {
+                let bits = mask.to_dtype(DType::Bool);
+                let bits = bytemuck::cast_slice(device.host(&bits.0.buf)?);
+                device.upload(replaced(&words[..self.len()], &bits[..self.len()], &values[..src.len()]))
+            }
+            _ => {
+                let counted = mask.counted()?;
+                check_values(src.len(), counted.total);
+                let [.., spread] = kernels::compaction();
+                let inputs = [&counted.places, &self.0.buf, &src.0.buf];
+                device.custom(spread, &inputs, &[src.len() as u32], self.len())?
+            }
+        };
         let mask = mask.detach();
         Some(Tensor::typed_op(buf, self.shape().to_vec(), self.dtype(), &[self, src], move |x, _, g| {
             let kept = x[0].0.requires_grad.then(|| g.masked_fill(&mask, 0.0));
@@ -516,14 +526,47 @@ fn edge(j: usize, before: usize, n: usize, mode: u32) -> u32 {
     k as u32
 }
 
+/// Bytes of a mask that a task of [`chosen`] or [`replaced`] takes.
+const PART: usize = 1 << 16;
+
+/// How many bytes of each part are not 0.
+fn held(mask: &[u8]) -> Vec<usize> {
+    use crate::rayon::prelude::*;
+    mask.par_chunks(PART)
+        .map(|c| c.iter().map(|&b| usize::from(b != 0)).sum())
+        .collect()
+}
+
+/// `words`, with those whose byte is not 0 replaced by `values`, in order.
+fn replaced(words: &[u32], mask: &[u8], values: &[u32]) -> Vec<u32> {
+    use crate::rayon::prelude::*;
+    let counts = held(mask);
+    check_values(values.len(), counts.iter().sum());
+    let mut rest = values;
+    let mut parts = Vec::with_capacity(counts.len());
+    for &n in &counts {
+        let (head, tail) = rest.split_at(n);
+        parts.push(head);
+        rest = tail;
+    }
+    let mut out = vec![0u32; words.len()];
+    let inputs = words.par_chunks(PART).zip(mask.par_chunks(PART)).zip(parts);
+    out.par_chunks_mut(PART).zip(inputs).for_each(|(out, ((words, mask), values))| {
+        let mut next = 0;
+        for ((o, &w), &b) in out.iter_mut().zip(words).zip(mask) {
+            // The next value is read always and used only if the byte holds: no branch to guess.
+            let v = values.get(next).copied().unwrap_or(w);
+            *o = if b != 0 { v } else { w };
+            next += usize::from(b != 0);
+        }
+    });
+    out
+}
+
 /// The words whose byte is not 0, in order.
 fn chosen(words: &[u32], mask: &[u8]) -> Vec<u32> {
     use crate::rayon::prelude::*;
-    const PART: usize = 1 << 16;
-    let counts: Vec<usize> = mask
-        .par_chunks(PART)
-        .map(|c| c.iter().map(|&b| usize::from(b != 0)).sum())
-        .collect();
+    let counts = held(mask);
     let mut out = vec![0u32; counts.iter().sum()];
     let mut rest = &mut out[..];
     let mut parts = Vec::with_capacity(counts.len());

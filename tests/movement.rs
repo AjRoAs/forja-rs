@@ -548,6 +548,15 @@ fn large_masks_and_scatters() {
         let (a, b): (Vec<f32>, Vec<f32>) = (normal(22), normal(23));
         let mask = Tensor::from_vec(a.clone(), &[len], dev).gt(&Tensor::from_vec(b.clone(), &[len], dev));
         assert!(mask.to_vec_i32().iter().zip(a.iter().zip(&b)).all(|(&m, (a, b))| m == i32::from(a > b)), "{dev:?}");
+        // More than a thread takes at a time.
+        let picked: Vec<f32> = a.iter().zip(&b).filter(|(a, b)| a > b).map(|(&a, _)| a).collect();
+        let x = Tensor::from_vec(a.clone(), &[len], dev).mask_select(&mask);
+        bits("chosen", &x, &[picked.len()], &picked);
+        let values: Vec<f32> = (0..picked.len()).map(|i| i as f32).collect();
+        let mut next = values.iter();
+        let want: Vec<f32> = a.iter().zip(&b).map(|(a, b)| if a > b { *next.next().unwrap() } else { *b }).collect();
+        let values = Tensor::from_vec(values.clone(), &[values.len()], dev);
+        bits("replaced", &Tensor::from_vec(b.clone(), &[len], dev).mask_scatter(&mask, &values), &[len], &want);
         let (n, inner) = (67, 65537);
         let own: Vec<f32> = (0..n * inner).map(|_| rng.below(100) as f32).collect();
         let src: Vec<f32> = (0..5 * inner).map(|_| rng.below(100) as f32).collect();
