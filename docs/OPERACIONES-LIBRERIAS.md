@@ -22,8 +22,8 @@ PyTorch, en [OPERACIONES.md](OPERACIONES.md); las demás informan. Versiones, c�
 | Vulkan (880M) | Burn | 443 | 355 | 66 | 22 | 0.30 |
 | CPU | PyTorch | 478 | 397 | 35 | 46 | 0.44 |
 | CPU | JAX | 480 | 365 | 26 | 89 | 0.50 |
-| CPU | ONNX Runtime | 317 | 262 | 18 | 37 | 0.36 |
-| CPU | Burn | 471 | 423 | 9 | 39 | 0.21 |
+| CPU | ONNX Runtime | 317 | 262 | 18 | 37 | 0.35 |
+| CPU | Burn | 471 | 423 | 9 | 39 | 0.20 |
 | CPU | SciPy/NumPy | 68 | 63 | 0 | 5 | 0.34 |
 
 ## Productos con pesos cuantizados, contra ggml
@@ -1658,7 +1658,7 @@ Milisegundos, forja / ggml b13548.
 | index scatter_add | **9.35** | 16.4 | 67.9 | 27.7 | 145 | – |
 | index scatter amax | **11.2** | 13.4 | 68.1 | 27.8 | 144 | – |
 | index embedding | **2.93** | 4.75 | 4.16 | 3.14 | 12.5 | – |
-| index nonzero | **5.48** | 16.8 | 113 | 133 | 161 | – |
+| index nonzero | **4.12** | 16.8 | 113 | 133 | 161 | – |
 | sort sort last axis | **8.17** | 100 | 140 | 77.7 | 52 | – |
 | sort topk 50 | **2.93** | 19.7 | 137 | 12.5 | 54 | – |
 | sort sort 4M | **15.1** | 318 | 496 | 467 | 147 | – |
@@ -1896,8 +1896,8 @@ Milisegundos, forja / ggml b13548.
 | index add middle axis | **3.85** | 7.44 | 12.1 | 20 | 47.7 | – |
 | index scatter replace | **9.02** | 11.2 | 67.5 | 27.4 | 144 | – |
 | index scatter replace random | **9.42** | 23.1 | 65.3 | 33.6 | 144 | – |
-| index mask_select | **4.95** | 34 | 239 | 74.3 | 112 | – |
-| index mask_scatter | **7.42** | 61.2 | 90.9 | no existe | 139 | – |
+| index mask_select | **3.12** | 34 | 239 | 74.3 | 112 | – |
+| index mask_scatter | **4.79** | 61.2 | 90.9 | no existe | 139 | – |
 | index one_hot | **1.74** | 13 | 4.76 | 15.6 | 7.79 | – |
 | index slice step 2 | **0.996** | 1.06 | 1.48 | 5.04 | 3.88 | – |
 | index slice_assign | **3.34** | 5.5 | 7.95 | no existe | 5.88 | – |

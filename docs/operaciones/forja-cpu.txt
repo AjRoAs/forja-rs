@@ -58,7 +58,7 @@ index gather	4.4807
 index scatter_add	9.3510
 index scatter amax	11.1783
 index embedding	2.9339
-index nonzero	5.4798
+index nonzero	4.1180
 sort sort last axis	8.1722
 sort topk 50	2.9275
 sort sort 4M	15.0728
@@ -296,8 +296,8 @@ index copy middle axis	3.1333
 index add middle axis	3.8498
 index scatter replace	9.0182
 index scatter replace random	9.4179
-index mask_select	4.9496
-index mask_scatter	7.4185
+index mask_select	3.1200
+index mask_scatter	4.7900
 index one_hot	1.7407
 index slice step 2	0.9962
 index slice_assign	3.3411
