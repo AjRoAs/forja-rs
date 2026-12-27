@@ -1674,7 +1674,7 @@ mod tests {
         let convolutions = conv::source();
         // Without the macro that makes some of them.
         let count = |start: &str| convolutions.matches(start).count();
-        let own = count("\nKERNEL ") - count("\nKERNEL BOUNDS name(") + count("\nDENSE(");
+        let own = count("\nKERNEL ") - count("\nKERNEL BOUNDS name(") + count("\nDENSE(") + count("\nSTRIPS(");
         let packed: Vec<String> = packed::all().map(|(_, source)| source).collect();
         let mut alone = super::super::aggregate::tests::sources();
         alone.extend(super::super::norms::tests::sources());

@@ -686,13 +686,16 @@ fn convolutions_of_every_shape_agree_with_the_cpu() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(31);
     let o = ConvOptions::default;
-    let cases: [(&[usize], &[usize], ConvOptions); 35] = [
+    let cases: [(&[usize], &[usize], ConvOptions); 38] = [
         // Large enough for the optional HIP Winograd solver; compare both gradients too.
         (&[2, 128, 35, 37], &[128, 128, 3, 3], o().padding(&[1, 1])),
         (&[2, 64, 39, 41], &[64, 64, 5, 5], o().padding(&[2, 2])),
         // Strip kernels: an incomplete last strip, distinct padding on either axis, multiple images.
         (&[2, 3, 39, 43], &[24, 3, 7, 7], o().padding(&[2, 1]).stride(&[2, 2])),
         (&[2, 24, 15, 29], &[24, 8, 3, 3], o().padding(&[0, 2]).groups(3)),
+        (&[2, 24, 45, 29], &[24, 4, 3, 3], o().padding(&[0, 2]).groups(6)),
+        (&[3, 24, 46, 31], &[24, 8, 3, 3], o().padding(&[3, 1]).groups(3)),
+        (&[2, 48, 47, 30], &[48, 16, 3, 3], o().padding(&[1, 0]).groups(3)),
         (&[2, 50, 33, 47], &[52, 50, 3, 3], o().padding(&[1, 1])),
         (&[2, 50, 33, 47], &[49, 50, 2, 3], o().padding(&[0, 2])),
         (&[2, 50, 41, 46], &[52, 50, 3, 3], o().padding(&[2, 2]).dilation(&[2, 2])),

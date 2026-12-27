@@ -769,38 +769,50 @@ KERNEL conv_rgb(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* w, P
 #undef FCOUNT
 #undef PIX
 
-// ==== conv_eight
-// Each item reuses the same column for all eight filters of a group. A wave
-// shares the filter addresses, so scalar loads replace the local tap array.
+// ==== conv_strips
+// 3x3 in groups of N channels and as many outputs. An item computes four rows of all the outputs of a
+// group from the same piece of the image, and a work group reads a single set of filters. With the
+// kernels turned around it is the gradient of the image. They are kernels apart: a direction chosen
+// while running took twice the time.
+// v: 1 h, 2 w, 3 lh, 4 lw, 6 work groups of a plane, 7 groups, 8 top, 9 left.
 #define STRIP 4
-KERNEL conv_eight(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* w, Params p) {
-    idx h = p.v[1], wd = p.v[2], lh = p.v[3], lw = p.v[4];
-    idx z = GROUP_ID / p.v[6], i = GROUP_ID % p.v[6] * GROUP + LOCAL_ID;
-    idx y = i / lw * STRIP, x = i % lw;
-    if (y >= lh) return;
-    a += z * 8 * h * wd;
-    w += z % p.v[7] * 8 * 72;
-    float s[8][STRIP] = {{0}};
-    for (idx c = 0; c < 8; c++) {
-        float tile[STRIP + 2][3];
-        UNROLL for (int u = 0; u < STRIP + 2; u++) {
-            idx r = y + u - p.v[8];
-            UNROLL for (int v = 0; v < 3; v++) {
-                idx col = x + v - p.v[9];
-                tile[u][v] = r < h && col < wd ? a[(c * h + r) * wd + col] : 0.0f;
-            }
-        }
-        UNROLL for (int k = 0; k < 8; k++) {
-            UNROLL for (int t = 0; t < 9; t++) {
-                float f = w[k * 72 + c * 9 + t];
-                UNROLL for (int j = 0; j < STRIP; j++) s[k][j] = FMA(tile[j + t / 3][t % 3], f, s[k][j]);
-            }
-        }
+#define TAP_ON(N, c, k, t) (k * N + c) * 9 + t
+#define TAP_BACK(N, c, k, t) (c * N + k) * 9 + 8 - t
+#define STRIPS(name, N, TAP) \
+    KERNEL name(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* w, Params p) { \
+        idx h = p.v[1], wd = p.v[2], lh = p.v[3], lw = p.v[4]; \
+        idx z = GROUP_ID / p.v[6], i = GROUP_ID % p.v[6] * GROUP + LOCAL_ID; \
+        idx y = i / lw * STRIP, x = i % lw; \
+        if (y >= lh) return; \
+        a += z * N * h * wd; \
+        w += z % p.v[7] * N * N * 9; \
+        float s[N][STRIP] = {{0}}; \
+        for (idx c = 0; c < N; c++) { \
+            float tile[STRIP + 2][3]; \
+            UNROLL for (int u = 0; u < STRIP + 2; u++) { \
+                idx r = y + u - p.v[8]; \
+                UNROLL for (int v = 0; v < 3; v++) { \
+                    idx col = x + v - p.v[9]; \
+                    tile[u][v] = r < h && col < wd ? a[(c * h + r) * wd + col] : 0.0f; \
+                } \
+            } \
+            UNROLL for (int k = 0; k < N; k++) { \
+                UNROLL for (int t = 0; t < 9; t++) { \
+                    float f = w[TAP(N, c, k, t)]; \
+                    UNROLL for (int j = 0; j < STRIP; j++) s[k][j] = FMA(tile[j + t / 3][t % 3], f, s[k][j]); \
+                } \
+            } \
+        } \
+        UNROLL for (int j = 0; j < STRIP; j++) { \
+            if (y + j < lh) { \
+                UNROLL for (int k = 0; k < N; k++) o[((z * N + k) * lh + y + j) * lw + x] = s[k][j]; \
+            } \
+        } \
     }
-    UNROLL for (int j = 0; j < STRIP; j++) {
-        if (y + j < lh) {
-            UNROLL for (int k = 0; k < 8; k++) o[((z * 8 + k) * lh + y + j) * lw + x] = s[k][j];
-        }
-    }
-}
+STRIPS(conv_four, 4, TAP_ON)
+STRIPS(conv_eight, 8, TAP_ON)
+STRIPS(conv_sixteen, 16, TAP_ON)
+STRIPS(conv_four_back, 4, TAP_BACK)
+STRIPS(conv_eight_back, 8, TAP_BACK)
+STRIPS(conv_sixteen_back, 16, TAP_BACK)
 #undef STRIP

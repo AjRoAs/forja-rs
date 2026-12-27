@@ -31,6 +31,8 @@ const GROUPED_IMAGE: usize = 6144;
 const GROUPED_TAPS: usize = 1024;
 /// Times that all the windows may be larger than the image for `folded_pass`.
 const FOLDED: usize = 16;
+/// Work groups from which a discrete GPU computes strips of a convolution: less takes 2 us anyway.
+const STRIP_GROUPS: usize = 16;
 /// Items that share a window of an average, where there are few windows of many values: 0.55 ms
 /// instead of 0.59 for 50 thousand of 32x32 on an RTX 5060 Ti. More items gain nothing.
 const TEAM: usize = 2;
@@ -145,7 +147,7 @@ impl Native {
                 Pass::InputGrad => self.winograd(a, b, &w, true),
                 Pass::WeightGrad => self.winograd_weights(a, b, &w),
             }),
-            Plan::Product(_) if pass == Pass::Forward && let Some(y) = self.strip_pass(a, b, c) => Some(y),
+            Plan::Product(_) if let Some(y) = self.strip_pass(a, b, c, pass) => Some(y),
             Plan::Product(_) if let Some(y) = self.flat_pass(a, b, c, pass) => Some(y),
             Plan::Product(_) if pass == Pass::InputGrad && let Some(y) = self.folded_pass(a, b, c) => Some(y),
             Plan::Product(_) if let Some(y) = self.grouped_pass(a, b, c, pass) => Some(y),
@@ -233,45 +235,50 @@ impl Native {
         Some(out)
     }
 
-    /// On integrated GPUs, reuse four rows of eight outputs per item rather than
-    /// staging the image in shared memory. One work group reads a single set of filters.
-    fn strip_pass(&self, x: &Buf, weight: &Buf, c: &Convolution) -> Option<Buf> {
-        if !self.0.driver.slow_memory()
-            || c.size[0] != 1
-            || c.padding[0] != (0, 0)
-            || c.dilation != [1; 3]
-        {
+    /// Few input channels: an item computes four rows of all the outputs of a group, or of eight, from
+    /// the same piece of the image in registers, and a work group reads a single set of filters. A
+    /// third of the time of [`Native::grouped_pass`].
+    fn strip_pass(&self, x: &Buf, weight: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
+        if c.size[0] != 1 || c.padding[0] != (0, 0) || c.dilation != [1; 3] {
             return None;
         }
+        let back = pass == Pass::InputGrad;
         let kernel = match (c.c / c.groups, c.out / c.groups, c.kernel, c.stride) {
-            (8, 8, [1, 3, 3], [1, 1, 1]) => "conv_eight",
-            (3, outputs, [1, 7, 7], [1, 2, 2]) if c.groups == 1 && outputs.is_multiple_of(8) => {
+            (4, 4, [1, 3, 3], [1, 1, 1]) => ["conv_four", "conv_four_back"][back as usize],
+            (8, 8, [1, 3, 3], [1, 1, 1]) => ["conv_eight", "conv_eight_back"][back as usize],
+            (16, 16, [1, 3, 3], [1, 1, 1]) => ["conv_sixteen", "conv_sixteen_back"][back as usize],
+            (3, outputs, [1, 7, 7], [1, 2, 2])
+                if c.groups == 1 && outputs.is_multiple_of(8) && pass == Pass::Forward =>
+            {
                 "conv_rgb"
             }
             _ => return None,
         };
-        let [_, h, w] = c.size;
-        let [_, oh, ow] = c.windows()?;
-        let parts = (oh.div_ceil(4) * ow).div_ceil(self.0.driver.group());
-        let p = params([
-            0,
-            h,
-            w,
-            oh,
-            ow,
-            c.out,
-            parts,
-            c.groups,
-            c.padding[1].0,
-            c.padding[2].0,
-        ]);
-        let out = self.alloc(c.n * c.out * oh * ow);
-        self.launch(
-            self.conv_kernel(kernel),
-            &[out.mem, raw(x), raw(weight)],
-            p,
-            c.n * (c.out / 8) * parts,
-        );
+        let two = |v: [usize; 3]| [v[1], v[2]];
+        let (mut from, mut to) = (two(c.size), two(c.windows()?));
+        let mut before = [c.padding[1].0, c.padding[2].0];
+        match pass {
+            Pass::Forward => {}
+            Pass::InputGrad => {
+                // The convolution with the kernel turned around, whose padding undoes the first one.
+                (from, to) = (to, from);
+                before = before.map(|v| 2usize.wrapping_sub(v));
+            }
+            Pass::WeightGrad => return None,
+        }
+        let group = self.0.driver.group();
+        let items = to[0].div_ceil(4) * to[1];
+        let parts = items.div_ceil(group);
+        let sets = c.n * if c.groups > 1 { c.groups } else { c.out / 8 };
+        // Work groups of small images are mostly empty, which a discrete GPU pays for.
+        let full = 2 * items >= parts * group && sets * parts >= STRIP_GROUPS;
+        if !self.0.driver.slow_memory() && !full {
+            return None;
+        }
+        let mut p = params([0, from[0], from[1], to[0], to[1], c.out, parts, c.groups]);
+        p[8..10].copy_from_slice(&before.map(|v| v as u32));
+        let out = self.alloc(c.n * if back { c.c } else { c.out } * to[0] * to[1]);
+        self.launch(self.conv_kernel(kernel), &[out.mem, raw(x), raw(weight)], p, sets * parts);
         Some(Arc::new(out))
     }
 
