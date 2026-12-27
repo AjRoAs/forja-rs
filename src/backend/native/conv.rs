@@ -41,7 +41,7 @@ const TEAM_WINDOW: usize = 256;
 /// Most windows: with an item for each one, more already fill the GPU.
 const TEAM_WINDOWS: usize = 1 << 16;
 /// Groups that a convolution should have on a discrete GPU: about three for each place there is.
-const BUSY_GROUPS: usize = 192;
+pub(super) const BUSY_GROUPS: usize = 192;
 
 /// Whether it is faster than the direct product, from sweeps on an RTX 5060 Ti and a Radeon
 /// 880M. Few input channels save fewer products than the transforms cost, and with few tiles
@@ -53,6 +53,17 @@ fn pays(w: &Winograd, slow_memory: bool) -> bool {
     let channels = w.c.min(w.out) * w.depth[3];
     let near = w.axes.iter().all(|a| a.stride <= 2);
     near && w.share() <= 0.55 && channels >= WINO_CHANNELS && tiles > 0 && (tiles >= WINO_TILES || cached)
+}
+
+/// Whether it is the 7x7 over the three colors that many networks begin with, which has a kernel of its own.
+pub(super) fn first_layer(c: &Convolution) -> bool {
+    c.groups == 1 && c.c == 3 && c.out.is_multiple_of(8) && c.kernel == [1, 7, 7] && c.stride == [1, 2, 2]
+}
+
+/// The method of Winograd for a convolution that it pays for.
+pub(super) fn transforms(c: &Convolution, slow_memory: bool) -> Option<Winograd> {
+    let wanted = std::env::var_os("FORJA_WINOGRAD").is_none_or(|v| v != "0");
+    Winograd::new(c).filter(|w| wanted && pays(w, slow_memory))
 }
 
 /// How a convolution runs. All its passes run the same way.
@@ -78,8 +89,7 @@ impl Plan {
             let rows = (2..=DEPTH_ROWS).contains(&c.kernel[1]);
             return Some(if plain && rows { Plan::Depthwise } else { Plan::Channels });
         }
-        let wanted = std::env::var_os("FORJA_WINOGRAD").is_none_or(|v| v != "0");
-        if let Some(w) = Winograd::new(c).filter(|w| wanted && pays(w, slow_memory)) {
+        if let Some(w) = transforms(c, slow_memory) {
             return Some(Plan::Winograd(w));
         }
         let few = |p: &Planar| p.has_classes() || Native::in_phases(p);
@@ -247,11 +257,7 @@ impl Native {
             (4, 4, [1, 3, 3], [1, 1, 1]) => ["conv_four", "conv_four_back"][back as usize],
             (8, 8, [1, 3, 3], [1, 1, 1]) => ["conv_eight", "conv_eight_back"][back as usize],
             (16, 16, [1, 3, 3], [1, 1, 1]) => ["conv_sixteen", "conv_sixteen_back"][back as usize],
-            (3, outputs, [1, 7, 7], [1, 2, 2])
-                if c.groups == 1 && outputs.is_multiple_of(8) && pass == Pass::Forward =>
-            {
-                "conv_rgb"
-            }
+            _ if first_layer(c) && pass == Pass::Forward => "conv_rgb",
             _ => return None,
         };
         let two = |v: [usize; 3]| [v[1], v[2]];

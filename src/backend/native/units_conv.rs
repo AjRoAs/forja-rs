@@ -9,6 +9,8 @@ use super::*;
 const SOURCE: &str = include_str!("units_conv.c");
 /// Products, each with its sum, below which compiling a kernel for one shape is not worth it.
 const WORK: usize = 1 << 20;
+/// Fewest filters for the tiles of the tensor cores.
+pub(super) const FILTERS: usize = 32;
 
 /// Whether to store the values under a line of each window together, for the few channels of a color image: with the
 /// channels of a position apart most of what the tensor cores multiply would be zeros.
@@ -20,9 +22,66 @@ fn by_lines(c: &Convolution, four: usize) -> bool {
         && 2 * values.next_multiple_of(four) <= c.kernel[2] * c.c.next_multiple_of(four)
 }
 
+/// Where the values of an image and of the kernels are once the channels of each position are together.
+pub(super) struct Geometry {
+    lines: bool,
+    /// Positions of the kernel, and the values of each, with zeros up to a multiple of four words.
+    positions: usize,
+    pub stored: usize,
+    /// How far apart the positions of the padded image are that some window reads.
+    pub apart: [usize; 3],
+    /// Between windows and between positions of the kernel, counted in those.
+    stride: [usize; 3],
+    dilation: [usize; 3],
+    /// How many of them there are.
+    size: [usize; 3],
+}
+
+impl Geometry {
+    /// With `four` elements in four words. `lines`: whether lines of the windows may go together.
+    pub fn new(c: &Convolution, four: usize, lines: bool) -> Option<Geometry> {
+        let lines = lines && by_lines(c, four);
+        let (windows, [k0, k1, across]) = (c.windows()?, c.kernel);
+        let apart = std::array::from_fn(|d| match c.kernel[d] {
+            _ if lines => 1,
+            1 => c.stride[d],
+            _ => gcd(c.stride[d], c.dilation[d]),
+        });
+        let [stride, dilation] =
+            [c.stride, c.dilation].map(|v| std::array::from_fn(|d| v[d] / apart[d]));
+        let mut size = std::array::from_fn(|d| {
+            (windows[d] - 1) * stride[d] + (c.kernel[d] - 1) * dilation[d] + 1
+        });
+        if lines {
+            size[2] = windows[2];
+        }
+        Some(Geometry {
+            lines,
+            positions: k0 * k1 * if lines { 1 } else { across },
+            stored: (if lines { across * c.c } else { c.c }).next_multiple_of(four),
+            apart,
+            stride,
+            dilation,
+            size,
+        })
+    }
+    /// The inner axis of the product.
+    pub fn inner(&self) -> usize {
+        self.positions * self.stored
+    }
+    /// Positions of an image.
+    pub fn volume(&self) -> usize {
+        self.size.iter().product()
+    }
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
 impl Native {
-    /// Whether [`Native::units_conv`] beats the other ways of a machine without cuDNN, from sweeps on an
-    /// RTX 5060 Ti and a Radeon 880M.
+    /// Whether [`Native::units_conv`] beats the other ways of a machine without cuDNN in half precision, from sweeps on
+    /// an RTX 5060 Ti and a Radeon 880M. For TF32 see `cost.rs`.
     pub(super) fn units_conv_pays(&self, c: &Convolution) -> bool {
         if self.0.driver.wave_matrix() {
             // One fragment must not cross a pixel. For fewer taps or many filters
@@ -36,7 +95,7 @@ impl Native {
                 && c.products() >= WORK;
         }
         // Fewer filters leave most of a tile empty.
-        if c.out < 32 || c.products() < WORK {
+        if c.out < FILTERS || c.products() < WORK {
             return false;
         }
         let many = c.c.max(c.out) > 256;
@@ -75,27 +134,36 @@ impl Native {
             return None;
         }
         let (four, per) = if types.tf32 { (4, 1) } else { (8, 2) };
-        let lines = !wave && by_lines(c, four);
+        let geometry = Geometry::new(c, four, !wave)?;
+        let (k, volume) = (geometry.inner(), geometry.volume());
+        let Geometry {
+            lines,
+            positions,
+            stored,
+            apart,
+            stride,
+            dilation,
+            size: [depth, height, width],
+        } = geometry;
         let [k0, k1, across] = c.kernel;
-        // Places of the kernel, and the values of each.
         let k2 = if lines { 1 } else { across };
-        let positions = k0 * k1 * k2;
-        let stored = (if lines { across * c.c } else { c.c }).next_multiple_of(four);
-        let k = positions * stored;
-        let plane = c.plane();
-        let [depth, height, width] = c.padded();
-        let width = if lines { c.windows()?[2] } else { width };
-        let volume = depth * height * width;
+        let (plane, windows) = (c.plane(), c.windows()?);
         let groups = |words: usize| words.div_ceil(self.0.driver.group());
 
+        // Channels that the inner axis takes of each position before the next one: what a tile reads at once.
+        let block = if !wave && stored.is_multiple_of(16 * per) {
+            16 * per
+        } else {
+            stored
+        };
         let shape = format!(
-            "{}_{}_{k1}_{across}{}",
+            "{}_{}_{k0}_{k1}_{across}{}",
             kind(types),
             c.c,
             if lines { "_lines" } else { "" }
         );
         let defines = format!(
-            "#define CHANNELS {}\n#define STORED {stored}\n#define K1 {k1}\n#define K2 {k2}\n#define ACROSS {across}\n",
+            "#define CHANNELS {}\n#define STORED {stored}\n#define BLOCK {block}\n#define POSITIONS {positions}\n#define K1 {k1}\n#define K2 {k2}\n#define ACROSS {across}\n",
             c.c
         );
         let make = |name: &str, text: &str| {
@@ -152,29 +220,24 @@ impl Native {
 
         let words = c.n * volume * stored / per;
         let turned = self.alloc(words);
-        // Words that an item writes.
+        // Words that an item writes of the filters.
         let at_once = if lines { 4 } else { 1 };
         let before = c.padding.map(|p| p.0);
+        let runs = width.div_ceil(8 * per);
+        let (items, whole, across) = if lines {
+            (words / 4, volume, [c.stride[2], c.dilation[2]])
+        } else {
+            (
+                c.n * depth * height * runs * 8 * per * stored / four,
+                depth * height,
+                [apart[2], apart[1]],
+            )
+        };
         let p = [
-            words / at_once,
-            volume,
-            width,
-            height,
-            c.size[2],
-            c.size[1],
-            c.size[0],
-            before[2],
-            before[1],
-            before[0],
-            c.stride[2],
-            c.dilation[2],
+            items, whole, width, height, c.size[2], c.size[1], c.size[0], before[2], before[1],
+            before[0], across[0], across[1], apart[0], runs,
         ];
-        self.launch(
-            image,
-            &[turned.mem, raw(x)],
-            params(p),
-            groups(words / at_once),
-        );
+        self.launch(image, &[turned.mem, raw(x)], params(p), groups(items));
         let words = c.out * k / per;
         let rows = self.alloc(words);
         self.launch(
@@ -184,7 +247,15 @@ impl Native {
             groups(words / at_once),
         );
 
-        let out = self.alloc(types.to.words(c.n * c.out * plane));
+        let part = if wave {
+            k.next_multiple_of(16)
+        } else {
+            units::inner_part(self.at_once(), tile.count(c.n, c.out, plane), k)
+        };
+        let parts = k.div_ceil(part);
+        // Parts are summed in `F32`.
+        let made = if parts > 1 { DType::F32 } else { types.to };
+        let out = self.alloc(made.words(c.n * parts * c.out * plane));
         let a = Dense {
             batch: 0,
             ..dense(rows.mem, c.out, k, false)
@@ -197,28 +268,34 @@ impl Native {
             flip: true,
         };
         let to = dense(out.mem, c.out, plane, false);
-        let [_, down, along] = c.windows()?;
+        let [_, down, along] = windows;
         let [deep, high, wide] = [height * width, width, 1].map(|v| v * stored);
         let steps = [
-            c.stride[0] * deep,
-            c.stride[1] * high,
-            if lines { wide } else { c.stride[2] * wide },
+            stride[0] * deep,
+            stride[1] * high,
+            if lines { wide } else { stride[2] * wide },
         ];
-        let taps = [
-            c.dilation[0] * deep,
-            c.dilation[1] * high,
-            c.dilation[2] * wide,
-        ];
+        let taps = [dilation[0] * deep, dilation[1] * high, dilation[2] * wide];
         let more = [down, along].into_iter().chain(steps).chain(taps);
         self.launch_tiles(
             product,
             &tile,
-            types.to,
+            made,
             [a, b, to],
             [c.n, c.out, k, plane],
-            k.next_multiple_of(16),
+            part,
             more,
         );
-        Some(Arc::new(out))
+        let out: Buf = Arc::new(out);
+        if parts == 1 {
+            return Some(out);
+        }
+        let len = c.out * plane;
+        let y = self.reduce(DType::F32, Reduce::Sum, &out, c.n, parts, len);
+        Some(if types.to == DType::F32 {
+            y
+        } else {
+            self.cast(&y, DType::F32, types.to, c.n * len)
+        })
     }
 }

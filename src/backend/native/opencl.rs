@@ -46,6 +46,7 @@ const DRIVER_VERSION: c_uint = 0x102D;
 const PCI_BUS_INFO: c_uint = 0x410F;
 const MAX_WORK_GROUP_SIZE: c_uint = 0x1004;
 const HOST_UNIFIED_MEMORY: c_uint = 0x1035;
+const MAX_COMPUTE_UNITS: c_uint = 0x1002;
 const GLOBAL_MEM_SIZE: c_uint = 0x101F;
 /// `cl_amd_device_attribute_query`: the KiB free, and those of the largest block.
 const GLOBAL_FREE_MEMORY_AMD: c_uint = 0x4039;
@@ -181,6 +182,7 @@ struct OpenCl {
     name: String,
     group: usize,
     unified: bool,
+    cores: usize,
     /// Whether it has tensor cores with the instructions of [`units`].
     tensor: bool,
     roomy: bool,
@@ -229,6 +231,8 @@ fn open(cl: &'static Cl, index: usize) -> Result<Native> {
             (&raw mut unified).cast(),
             null.cast(),
         );
+        let mut cores: c_uint = 0;
+        (cl.device_info)(device, MAX_COMPUTE_UNITS, size_of::<c_uint>(), (&raw mut cores).cast(), null.cast());
         let mut major: c_uint = 0;
         // Only NVIDIA answers.
         (cl.device_info)(device, COMPUTE_CAPABILITY_MAJOR_NV, size_of::<c_uint>(), (&raw mut major).cast(), null.cast());
@@ -258,6 +262,7 @@ fn open(cl: &'static Cl, index: usize) -> Result<Native> {
             name,
             group: side * side,
             unified: unified != 0,
+            cores: (cores as usize).max(1),
             tensor: major >= 8 && max_group >= 256,
             roomy: major > 0 && max_group >= 384,
             context,
@@ -395,6 +400,9 @@ impl Driver for OpenCl {
     }
     fn instruction(&self) -> Option<Instruction> {
         self.tensor.then_some(Instruction::Tensor)
+    }
+    fn cores(&self) -> usize {
+        self.cores
     }
     fn slow_memory(&self) -> bool {
         self.unified

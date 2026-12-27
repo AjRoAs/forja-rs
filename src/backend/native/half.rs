@@ -3,6 +3,7 @@
 
 use super::cublas::{Dense, Products, Types};
 use super::units::Units;
+use super::units_conv::{FILTERS, Geometry};
 use super::*;
 
 /// The windows of an image `[c, *size]` as the columns of a matrix, some at a time, with zeros
@@ -53,6 +54,29 @@ const BATCH_RESULTS: usize = 1 << 19;
 /// cuBLAS is up to twice slower with much longer matrices.
 const COLUMNS: usize = 8192;
 const CHUNK: usize = 16 << 20;
+
+/// The ways of a convolution in TF32.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rounded {
+    /// Not in TF32: the kernels of `conv.rs`.
+    Exact,
+    /// A product with the images as they are.
+    Product,
+    /// The tensor cores read the windows from the image.
+    Windows,
+    /// cuDNN.
+    Library,
+}
+
+/// Whether the images are the second matrices of a product as they are.
+fn whole(c: &Convolution) -> bool {
+    c.groups == 1 && c.kernel == [1; 3] && c.stride == [1; 3] && c.padding == [(0, 0); 3]
+}
+
+/// Windows of `k` elements that are copied at a time.
+pub(super) fn columns(bytes: usize, k: usize) -> usize {
+    (CHUNK / (bytes * k)).max(COLUMNS)
+}
 
 pub(super) fn dense(mem: u64, rows: usize, cols: usize, flip: bool) -> Dense {
     Dense {
@@ -203,8 +227,16 @@ impl Native {
         if !c.fits() || wide && c.products() < CONV_WORK {
             return None;
         }
-        if own_is_faster(c, pass, of, tf32) {
+        let choose = tf32 && pass == Pass::Forward && c.groups == 1;
+        let way = if choose { self.rounded_way(c) } else { Rounded::Library };
+        if way == Rounded::Exact || !choose && own_is_faster(c, pass, of, tf32) {
             return None;
+        }
+        if way == Rounded::Product {
+            return self.conv_product_whole(a, b, Types { of, to, tf32 }, c);
+        }
+        if way == Rounded::Windows && let Some(y) = self.units_conv(a, b, Types { of, to, tf32 }, c) {
+            return Some(y);
         }
         // Few channels, by lines of the windows: cuDNN takes a fifth longer.
         if !wide && pass == Pass::Forward && self.units_lines_pay(c)
@@ -236,15 +268,54 @@ impl Native {
         if of == DType::F16 && pass == Pass::Forward && let Some(y) = self.implicit_conv(a, b, to, c) {
             return Some(y);
         }
-        if pass == Pass::Forward && (!wide || tf32) && self.units_conv_pays(c) {
-            let types = Types { of, to, tf32: wide };
-            if let Some(y) = self.units_conv(a, b, types, c) {
-                return Some(y);
-            }
+        if pass != Pass::Forward {
+            return None;
+        }
+        if wide {
+            // Without a compiler for the kernels of the tensor cores.
+            let copy = choose && c.worth_copying() && self.units().is_some_and(|u| u.library()) && self.costs().windows_win(c);
+            return if copy { self.conv_windows(a, b, [of, to], c) } else { None };
+        }
+        let types = Types { of, to, tf32: false };
+        if whole(c) && self.tensor() && !self.units().is_some_and(|u| u.library()) {
+            return self.conv_product_whole(a, b, types, c);
+        }
+        if self.units_conv_pays(c) && let Some(y) = self.units_conv(a, b, types, c) {
+            return Some(y);
         }
         let worth = if self.0.driver.pairs() { implicit::copy_pays(c) } else { c.worth_copying() };
-        let matrix_units = (!wide || tf32) && worth;
-        (matrix_units && pass == Pass::Forward).then(|| self.conv_windows(a, b, [of, to], c))?
+        if worth { self.conv_windows(a, b, [of, to], c) } else { None }
+    }
+
+    /// Whether the kernels of `units.c` run on the tensor cores of NVIDIA.
+    fn tensor(&self) -> bool {
+        self.0.driver.instruction() == Some(Instruction::Tensor)
+    }
+
+    /// How a convolution in TF32 without groups ends first, with what there is on this machine.
+    fn rounded_way(&self, c: &Convolution) -> Rounded {
+        // With as few filters as that the first layer of `conv.rs` is faster.
+        let fewest = if conv::first_layer(c) { units::TENSOR.rows } else { FILTERS };
+        let geometry = if self.tensor() && c.out >= fewest { Geometry::new(c, 4, true) } else { None };
+        if own_is_faster(c, Pass::Forward, DType::F32, true) && self.0.driver.dnn().is_some() {
+            return Rounded::Exact;
+        }
+        if self.0.driver.dnn().is_some() && !self.costs().beats_dnn(c, geometry.as_ref()) {
+            return Rounded::Library;
+        }
+        match geometry {
+            Some(_) if whole(c) && self.costs().whole_wins(c) => Rounded::Product,
+            Some(g) if !whole(c) && self.costs().units_win(c, &g) => Rounded::Windows,
+            _ => Rounded::Exact,
+        }
+    }
+
+    /// Kernels of one element: the images are already the matrices of a product, all in one launch.
+    fn conv_product_whole(&self, x: &Buf, weight: &Buf, types: Types, c: &Convolution) -> Option<Buf> {
+        let plane = c.plane();
+        let images = Dense { mem: raw(x), at: 0, row: plane, batch: c.c * plane, flip: false };
+        let kernel = Dense { batch: 0, ..dense(raw(weight), c.out, c.c, false) };
+        self.units_product(types, [kernel, images], None, [c.n, c.out, c.c, plane])
     }
 
     /// The windows go through memory, some at a time, except for kernels of one element: the image is
@@ -262,14 +333,14 @@ impl Native {
         let bytes = |ty: DType| if ty == DType::F32 { 4 } else { 2 };
         let (k, plane, axes) = (c.taps(), c.plane(), c.axes()?);
         let image = c.c * c.size.iter().product::<usize>();
-        let plain = k == c.c && c.stride == [1; 3] && c.padding == [(0, 0); 3];
+        let plain = whole(c);
         let name = if of == DType::F32 { "windows_word" } else { "windows_half" };
         let copy = Kernel { name: name.into(), c: Some(WINDOWS.into()), ptx: Some(PTX.into()), ..Default::default() };
         let copy = self.kernel(&copy)?;
         let out = self.alloc(to.words(c.n * c.out * plane));
         let kernel = dense(raw(weight), c.out, k, false);
         let per = 4 / bytes(of);
-        let step = (CHUNK / (bytes(of) * k)).max(COLUMNS).min(plane);
+        let step = columns(bytes(of), k).min(plane);
         for i in 0..c.n {
             for first in (0..plane).step_by(step) {
                 let columns = step.min(plane - first);

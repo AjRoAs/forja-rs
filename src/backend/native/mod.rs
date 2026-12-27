@@ -18,6 +18,7 @@ mod cudnn;
 mod miopen;
 mod fused;
 pub(super) use fused::{binary_text, unary_text, whole_text};
+mod cost;
 mod half;
 mod joined;
 mod implicit;

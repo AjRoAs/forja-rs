@@ -190,12 +190,16 @@ INLINE uint4 no_values(void) { uint4 v; v.x = v.y = v.z = v.w = 0; return v; }
 #define AS_IT_IS(l) (l)
 #ifdef WINDOWS
 // Row `r` is a window of an image with the channels of each position together, STORED of them, and the
-// inner axis goes over the positions of the kernel. v: 18 windows down, 19 across; what the image
-// advances with a step of the window: 20 deep, 21 down, 22 across, and of the kernel: 23, 24, 25.
+// inner axis goes over the POSITIONS of the kernel for BLOCK channels at a time: the values that neighbouring windows
+// share are then read again while they are in the cache, which takes half the time where the images do not fit in it.
+// v: 18 windows down, 19 across; what the image advances with a step of the window: 20 deep, 21 down, 22 across, and
+// of the kernel: 23, 24, 25.
 #define WINDOW(w) \
     ((w) / p.v[19] / p.v[18] * p.v[20] + (w) / p.v[19] % p.v[18] * p.v[21] + (w) % p.v[19] * p.v[22])
+#define POSITION(l) ((l) / BLOCK % POSITIONS)
+#define CHANNEL(l) ((l) / (BLOCK * POSITIONS) * BLOCK + (l) % BLOCK)
 #define TAP(l) \
-    ((l) / STORED / (K1 * K2) * p.v[23] + (l) / STORED / K2 % K1 * p.v[24] + (l) / STORED % K2 * p.v[25] + (l) % STORED)
+    (POSITION(l) / (K1 * K2) * p.v[23] + POSITION(l) / K2 % K1 * p.v[24] + POSITION(l) % K2 * p.v[25] + CHANNEL(l))
 #define SECOND_AT(at0, stride, r) ((at0) + WINDOW(r))
 #else
 #define SECOND_AT ROW_AT
@@ -232,7 +236,13 @@ INLINE void product(const int ALONG_A, const int ALONG_B, GLOBAL idx* o, GLOBAL 
     idx lane = LOCAL_ID % 32, row = lane / 4, column = lane % 4, tile = GROUP_ID * (ITEMS / 32) + LOCAL_ID / 32;
     if (tile >= p.v[17]) return;
     idx m = p.v[0], n = p.v[1], gx = p.v[5], gy = p.v[6];
-    idx z = tile / (gx * gy), i0 = tile / gx % gy * 64, j0 = tile % gx * 64, whole = z / p.v[4], start = z % p.v[4] * p.v[3];
+    idx z = tile / (gx * gy), whole = z / p.v[4], start = z % p.v[4] * p.v[3];
+    idx i0 = tile / gx % gy * 64, j0 = tile % gx * 64;
+#ifndef WINDOWS
+    // v: 18 whether the second operand does not fit in the cache: the tiles that share a piece of it then go one after
+    // the other. A product of 512 by 512 by 16384 in TF32 takes 0.76 ms instead of 1.34 on an RTX 5060 Ti.
+    if (p.v[18]) { i0 = tile % gy * 64; j0 = tile / gy % gx * 64; }
+#endif
     idx last = LEAST(start + p.v[3], p.v[2]);
     idx a0 = p.v[8] + whole * p.v[10], b0 = p.v[11] + whole * p.v[13], at = p.v[14] + z * p.v[16], stride = p.v[15];
     float acc[4][8][4];
@@ -262,7 +272,7 @@ INLINE void product(const int ALONG_A, const int ALONG_B, GLOBAL idx* o, GLOBAL 
     }
     // An item has two results of each block of 8 by 8: neighbours if the second operand is ALONG, and otherwise each next to
     // those of the other blocks.
-    idx same = PER == 2 && p.v[7], wide = at % 8 == 0 && stride % 8 == 0;
+    idx same = PER == 2 && p.v[7], in16 = same ? 8 : 4, wide = at % in16 == 0 && stride % in16 == 0;
     UNROLL for (int h = 0; h < 8; h++) {
         idx i = ALONG_A ? i0 + h * 8 + row : i0 + row * 8 + h;
         if (i >= m) continue;

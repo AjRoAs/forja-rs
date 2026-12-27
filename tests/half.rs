@@ -80,6 +80,15 @@ fn sums(dev: &Device, ty: DType) -> f64 {
     if library { unit(ty).max(2e-6) } else { 4e-6 }
 }
 
+/// `f`, with TF32 where a device has it and it is asked for.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn with_tf32_or_not<T>(dev: &Device, on: bool, f: impl FnOnce() -> T) -> T {
+    dev.set_tf32(on);
+    let y = f();
+    dev.set_tf32(false);
+    y
+}
+
 /// Runs `f` with TF32 on, where the device has it, and off again.
 fn with_tf32<T>(dev: &Device, f: impl FnOnce() -> T) -> T {
     let on = dev.set_tf32(true);
@@ -1162,6 +1171,109 @@ fn windows_of_whole_numbers_are_exact() {
                         "{image:?} {ty:?} on {dev:?} ran {names:?}"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// Where a product finds the values of a window: strides and dilations with a common divisor, which leave positions of the
+/// image that nobody reads, numbers of channels that fill a tile and others that do not, results so small that the inner
+/// axis is cut in parts, and an image that does not fit in the cache.
+#[test]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn windows_are_found_with_any_geometry() {
+    let _alone = alone();
+    let o = ConvOptions::default;
+    let cases: [(&[usize], &[usize], ConvOptions); 11] = [
+        (
+            &[2, 48, 40, 38],
+            &[128, 3, 3],
+            o().padding(&[2, 2]).stride(&[2, 2]).dilation(&[2, 2]),
+        ),
+        (
+            &[1, 64, 61, 60],
+            &[96, 3, 5],
+            o().padding(&[1, 3]).stride(&[4, 3]).dilation(&[2, 1]),
+        ),
+        (
+            &[1, 96, 90, 31],
+            &[64, 2, 3],
+            o().stride(&[6, 1]).dilation(&[4, 3]),
+        ),
+        (
+            &[1, 96, 92, 90],
+            &[64, 3, 2],
+            o().padding(&[3, 0]).stride(&[3, 6]).dilation(&[6, 9]),
+        ),
+        (&[3, 64, 65, 63], &[160, 1, 1], o().stride(&[2, 3])),
+        (
+            &[2, 32, 70, 66],
+            &[64, 1, 1],
+            o().padding(&[1, 2]).stride(&[2, 2]),
+        ),
+        (
+            &[1, 256, 16, 16],
+            &[200, 7, 7],
+            o().padding(&[3, 3]).stride(&[2, 2]),
+        ),
+        (&[2, 40, 16, 16], &[64, 5, 5], o().padding(&[2, 2])),
+        (
+            &[2, 64, 12, 20, 21],
+            &[96, 3, 1, 3],
+            o().padding(&[1, 0, 1])
+                .stride(&[2, 2, 2])
+                .dilation(&[1, 1, 2]),
+        ),
+        (&[3, 48, 50, 64], &[70, 1, 1], o()),
+        (&[1, 512, 128, 128], &[200, 1, 1], o()),
+    ];
+    let cpu = Device::cpu();
+    for (image, filters, o) in &cases {
+        let c = image[1];
+        let taps = c * filters[1..].iter().product::<usize>();
+        // Sums stay under 2048, up to which `F16` holds every whole number.
+        let whole = |shape: &[usize], step: usize, keep: usize| {
+            let v = (0..shape.iter().product()).map(|i: usize| {
+                if (i * step + i / 11).is_multiple_of(keep) {
+                    (i * 7 % 5) as f32 - 2.0
+                } else {
+                    0.0
+                }
+            });
+            Tensor::from_vec(v.collect(), shape, &cpu)
+        };
+        let kernel: Vec<usize> = [filters[0], c]
+            .into_iter()
+            .chain(filters[1..].iter().copied())
+            .collect();
+        let (x, w) = (whole(image, 5, 1), whole(&kernel, 3, taps.div_ceil(400)));
+        let want = no_grad(|| x.conv(&w, o)).round().to_vec();
+        for dev in devices() {
+            let (x, w) = (x.to_device(&dev), w.to_device(&dev));
+            for ty in [DType::F16, DType::BF16, DType::F32] {
+                // `BF16` holds the whole numbers up to 256 alone, but the operands are small and the sums in `F32`.
+                let rough = |y: f32| {
+                    if ty == DType::BF16 {
+                        (y.abs() / 256.0).max(1e-3)
+                    } else {
+                        1e-3
+                    }
+                };
+                let (x, w) = (x.to_dtype(ty), w.to_dtype(ty));
+                let got = with_tf32_or_not(&dev, ty == DType::F32, || {
+                    no_grad(|| x.conv(&w, o)).to_dtype(DType::F32).to_vec()
+                });
+                let wrong = got
+                    .iter()
+                    .zip(&want)
+                    .position(|(g, w)| g.is_nan() || (g - w).abs() > rough(*w));
+                let at = wrong.map(|i| (i, got[i], want[i]));
+                assert_eq!(
+                    at,
+                    None,
+                    "{image:?} by {filters:?} in {ty:?} on {}",
+                    dev.name()
+                );
             }
         }
     }
