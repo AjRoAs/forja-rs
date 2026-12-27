@@ -22,9 +22,10 @@ Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_t
 
 **`fft`, `recurrent`, `attention`, `loss`, sus gradientes, `grad softmax`, `grad cross_entropy` y `matmul scores`** son del
 27-12-2026, con `--final`: CUDA, OpenCL y HIP en f4f9240, dos rondas; Vulkan y la CPU en 0691517, tres. Otro programa ocupaba
-15 GB de la RTX, y en Vulkan no cabían 15 filas grandes, que siguen siendo las de 6530ca4 y son anteriores a sus kernels
-actuales: las tres atenciones de 1024, la de 1 token, `grad softmax`, `grad cross_entropy`, `matmul scores`, STFT, LSTM y GRU de
-512 y 1024 unidades, LSTM de lote 1, RNN-T y CTC de 5000 clases.
+15 GB de la RTX, y las filas que no cabían siguen siendo las de 6530ca4, anteriores a sus kernels actuales. En los tres
+programas de la RTX: `matmul scores`, LSTM de 1024 unidades y los dos gradientes de RNN-T. En CUDA y Vulkan, además,
+`grad cross_entropy`. Solo en Vulkan: las tres atenciones de 1024, la de 1 token, `grad softmax`, STFT, LSTM de 512, GRU de
+1024, LSTM de lote 1 y CTC de 5000 clases.
 
 **Índices, movimiento, `make`, `elem where`, `greater` y `masked_fill`** en la CPU y la Radeon 880M (HIP y Vulkan): el mejor
 tiempo entre los de 6530ca4 y dos rondas del 27-12-2026 en 7c167d9. Ese día la máquina iba más lenta para todos, con la memoria
