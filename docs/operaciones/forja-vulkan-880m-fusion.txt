@@ -337,7 +337,7 @@ recurrent GRU 2x1024 bidirectional	352.4268
 recurrent LSTM 2x1024 bidirectional	378.1908
 recurrent LSTM 1x128 batch 1	0.2216
 conv2d groups 32 3x3 16x256x56x56	8.3032
-conv2d 5x5 8x64x128x128	14.4746
+conv2d 5x5 8x64x128x128	5.3778
 conv2d small 3x3 1x1x28x28	0.0783
 conv1d depthwise 31 8x512x3000	4.3003
 conv1d transposed 16 stride 8	24.2638

@@ -4,6 +4,7 @@
 //! Where it saves products, by the method of Winograd: the transforms are those of `native/conv.c`,
 //! which says where the constants come from, for up to 5 taps.
 
+use super::inside::Inside;
 use super::product::{Form, TO_COL, TO_ROW};
 use super::*;
 use crate::backend::planar::Planar;
@@ -13,6 +14,8 @@ use crate::backend::winograd::{Side, Winograd};
 const CHANNELS: usize = 24;
 /// Tiles, over all images, from which it always pays to transform the kernels.
 const TILES: usize = 64;
+/// Products that a Winograd convolution has to save for each value that it transforms, on an integrated GPU.
+const SAVED: f64 = 120.0;
 /// Bytes of transformed kernels that a discrete GPU keeps in its cache.
 const CACHED: usize = 24 << 20;
 /// Bytes of transformed image and result at a time, on discrete GPUs and on integrated ones: they are
@@ -654,11 +657,12 @@ for (var e = part; e < v(23u) * l; e += v(24u)) {
     elementwise("f32", &[("a", "f32"), ("b", "f32")], &format!("{sizes}{body}\no[i] = sum;")) + FIRST + TAPS
 }
 
-/// How a convolution runs. All its passes run the same way.
-#[derive(Clone, Copy, Debug)]
+/// How a pass of a convolution runs.
 enum Plan {
     /// One kernel per channel, with stride and dilation 1 and no third axis.
     Depthwise,
+    /// By the method of Winograd in one launch.
+    Inside(Inside),
     Winograd(Winograd),
     Direct,
     /// Few filters: the products of conv.rs.
@@ -675,7 +679,7 @@ fn items(len: usize, v: &[usize]) -> (Vec<u32>, [u32; 3]) {
 }
 
 impl Gpu {
-    fn plan(&self, c: &Convolution) -> Option<Plan> {
+    fn plan(&self, c: &Convolution, pass: Pass) -> Option<Plan> {
         if !c.fits() || c.lens().iter().any(|&l| u32::try_from(l).is_err()) {
             return None;
         }
@@ -693,7 +697,14 @@ impl Gpu {
             return plain.then_some(Plan::Depthwise);
         }
         let wanted = std::env::var_os("FORJA_WINOGRAD").is_none_or(|v| v != "0");
-        if let Some(w) = Winograd::new(c).filter(|w| wanted && self.saves(w)) {
+        let inside = |pass| {
+            let fits = |i: &Inside| i.pays(self.integrated) && i.filter_bytes() as u64 <= self.max_bytes;
+            Inside::new(c, pass).filter(|i| wanted && fits(i))
+        };
+        if let Some(i) = inside(pass) {
+            return Some(Plan::Inside(i));
+        }
+        if let Some(w) = Winograd::new(c).filter(|w| wanted && self.saves(w, c.products())) {
             return Some(Plan::Winograd(w));
         }
         let one = c.kernel == [1; 3] && c.stride == [1; 3];
@@ -702,7 +713,9 @@ impl Gpu {
         if direct && !deep {
             return Some(Plan::Direct);
         }
-        self.in_place(c).map(Plan::InPlace).or(direct.then_some(Plan::Direct))
+        // The gradients of what went forward inside of groups need a way too, whatever it costs.
+        let any = || direct || inside(Pass::Forward).is_some();
+        self.in_place(c).map(Plan::InPlace).or_else(|| any().then_some(Plan::Direct))
     }
 
     /// The convolution for conv.rs, if all of its passes take it.
@@ -729,12 +742,19 @@ impl Gpu {
     /// Whether it is faster than the direct product. Few input channels save fewer products than the
     /// transforms cost, and with few tiles that of the kernels does not pay unless they stay in the
     /// cache.
-    fn saves(&self, w: &Winograd) -> bool {
+    fn saves(&self, w: &Winograd, products: usize) -> bool {
         let tiles = w.n * w.tiles(false).iter().product::<usize>() * w.depth[2];
         let kernels = 4 * w.points() * w.c * w.phases() * w.out * w.depth[3];
         let cached = !self.integrated && kernels <= CACHED;
         let channels = w.c.min(w.out) * w.depth[3];
-        w.share() <= 0.61
+        // What an integrated GPU transforms goes through the memory of the computer. With a stride or taps along a
+        // third axis the direct products are slower too.
+        let each: usize = [w.image(), w.result()].iter().map(|s| w.points() * s.channels * s.depth).sum();
+        let values = w.n * w.tiles(false).iter().product::<usize>() * each;
+        let slow = !self.integrated || w.phases() > 1 || w.depth[3] > 1;
+        let pays = slow || products as f64 * (1.0 - w.share()) >= SAVED * values as f64;
+        pays
+            && w.share() <= 0.61
             && channels >= CHANNELS
             && tiles > 0
             && (tiles >= TILES || cached)
@@ -743,7 +763,8 @@ impl Gpu {
 
     /// [`Backend::convolution`].
     pub(super) fn convolution_pass(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
-        Some(match (self.plan(c)?, pass) {
+        Some(match (self.plan(c, pass)?, pass) {
+            (Plan::Inside(i), _) => self.conv_inside(a, b, &i),
             (Plan::Depthwise, _) => self.depth_pass(a, b, c, pass),
             (Plan::Winograd(w), Pass::WeightGrad) => self.tile_weights(a, b, &w),
             (Plan::Winograd(w), _) => self.tile_products(a, b, &w, pass == Pass::InputGrad),

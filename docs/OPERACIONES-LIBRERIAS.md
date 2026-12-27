@@ -16,9 +16,9 @@ PyTorch, en [OPERACIONES.md](OPERACIONES.md); las demás informan. Versiones, c�
 | CUDA | ONNX Runtime | 291 | 116 | 147 | 28 | 0.71 |
 | CUDA | Burn | 462 | 345 | 95 | 22 | 0.38 |
 | CUDA | CuPy | 102 | 70 | 12 | 20 | 0.58 |
-| Vulkan (RTX) | PyTorch (CUDA) | 469 | 160 | 31 | 278 | 0.98 |
+| Vulkan (RTX) | PyTorch (CUDA) | 469 | 160 | 32 | 277 | 0.98 |
 | Vulkan (RTX) | Burn | 447 | 317 | 82 | 48 | 0.42 |
-| Vulkan (880M) | PyTorch (ROCm) | 464 | 305 | 99 | 60 | 0.68 |
+| Vulkan (880M) | PyTorch (ROCm) | 464 | 306 | 99 | 59 | 0.68 |
 | Vulkan (880M) | Burn | 443 | 355 | 66 | 22 | 0.30 |
 | CPU | PyTorch | 478 | 397 | 35 | 46 | 0.44 |
 | CPU | JAX | 480 | 365 | 26 | 89 | 0.50 |
@@ -951,7 +951,7 @@ Milisegundos, forja / ggml b13548.
 | recurrent LSTM 2x1024 bidirectional | **81.8** | – | 511 |
 | recurrent LSTM 1x128 batch 1 | **0.16** | 0.204 | 24.2 |
 | conv2d groups 32 3x3 16x256x56x56 | 2.08 | **0.959** | 2.73 |
-| conv2d 5x5 8x64x128x128 | 2.59 | **1.49** | 4.72 |
+| conv2d 5x5 8x64x128x128 | 1.52 | **1.49** | 4.72 |
 | conv2d small 3x3 1x1x28x28 | 0.0782 | **0.0145** | 0.0914 |
 | conv1d depthwise 31 8x512x3000 | 1.28 | **0.871** | 1.85 |
 | conv1d transposed 16 stride 8 | 3.36 | **0.916** | 2.33 |
@@ -1444,7 +1444,7 @@ Milisegundos, forja / ggml b13548.
 | recurrent LSTM 2x1024 bidirectional | **373** | – | 1.24e+03 |
 | recurrent LSTM 1x128 batch 1 | **0.222** | 1.29 | 21 |
 | conv2d groups 32 3x3 16x256x56x56 | 8.3 | **2.06** | 8.68 |
-| conv2d 5x5 8x64x128x128 | 14.5 | **6.75** | 22.9 |
+| conv2d 5x5 8x64x128x128 | **4.96** | 6.75 | 22.9 |
 | conv2d small 3x3 1x1x28x28 | 0.0783 | **0.0379** | 0.136 |
 | conv1d depthwise 31 8x512x3000 | **4.3** | 22.7 | 7.16 |
 | conv1d transposed 16 stride 8 | 24.3 | 18.4 | **9.8** |

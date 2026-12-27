@@ -40,6 +40,9 @@ a los últimos kernels: otro programa ocupaba 15 GB y `examples/ops` no cabía. 
 anteriores de `nonzero` eran de otra máscara: al cambiar la semilla de `examples/ops` (f88300a), sus aciertos pasaron de 8.386.838 a
 8.388.657, más de 32 MiB, y sin reutilizar memoria la misma versión tardaba de 9 a 20 ms.
 
+**`conv2d 5x5` en Vulkan**, RTX y 880M (27-12-2026): la mejor de tres rondas `--final` alternadas con el binario de 8429abb, que daba
+1,93 y 19,96 ms. Las otras 34 filas de convoluciones, en esas mismas rondas, no cambiaron.
+
 ## Medir
 
 ```

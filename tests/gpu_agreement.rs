@@ -118,6 +118,37 @@ fn winograd_convolutions_agree_with_the_cpu() {
     }
 }
 
+/// The method of Winograd inside of groups, on Vulkan: kernels of 3 to 7 taps a side, channels and filters that fill
+/// neither a vector nor a round, results that end inside a tile, and padding that the gradient of the image undoes with
+/// more or with less than it had. In some, only the way forward goes there.
+#[test]
+fn convolutions_inside_a_group_agree_with_the_cpu() {
+    let mut rng = Rng::new(29);
+    let cases = [
+        ([2, 64, 41, 39], [64, 5, 5], [2, 2]),
+        ([1, 50, 70, 67], [35, 5, 5], [0, 4]),
+        ([3, 9, 37, 40], [21, 5, 5], [6, 1]),
+        ([2, 18, 45, 51], [22, 3, 3], [1, 1]),
+        ([2, 61, 33, 47], [49, 3, 3], [0, 3]),
+        // Windows of another size than the pixels, about as many as the fewest that go there.
+        ([2, 16, 34, 34], [16, 3, 5], [0, 0]),
+        ([2, 16, 66, 66], [16, 3, 5], [0, 0]),
+        ([2, 16, 64, 64], [16, 3, 5], [1, 2]),
+        ([1, 30, 64, 66], [90, 4, 6], [3, 0]),
+        ([2, 20, 64, 53], [33, 7, 7], [3, 3]),
+        ([4, 32, 40, 45], [32, 7, 3], [2, 1]),
+        ([1, 66, 129, 130], [70, 6, 5], [2, 2]),
+    ];
+    for (xs, [out, kh, kw], padding) in cases {
+        let x = Tensor::randn(&xs, &mut rng, &Device::cpu());
+        let w = Tensor::randn(&[out, xs[1], kh, kw], &mut rng, &Device::cpu());
+        compare(&format!("{xs:?} to {out}, {kh}x{kw}, padding {padding:?}"), 1e-5, |d| {
+            let [x, w] = [&x, &w].map(|t| t.to_device(d).requires_grad());
+            with_gradients(x.conv(&w, &ConvOptions::default().padding(&padding)), &[&x, &w])
+        });
+    }
+}
+
 /// Which kernels run, since the slow ways give the same values: large 3x3 convolutions and both of
 /// their gradients by Winograd, and nothing that copies the windows. With many channels and few
 /// pixels, the direct product of a discrete GPU is cut, which takes a sum.
@@ -167,8 +198,32 @@ fn sequences_take_few_launches() {
 fn vulkan_convolutions_take_the_fast_way() {
     for dev in devices().into_iter().filter(|d| d.id().starts_with("gpu")) {
         let mut rng = Rng::new(26);
-        let x = Tensor::randn(&[1, 64, 40, 40], &mut rng, &dev).requires_grad();
-        let w = Tensor::randn(&[64, 64, 3, 3], &mut rng, &dev).requires_grad();
+        let ran = |run: &dyn Fn() -> usize| -> Vec<String> {
+            let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
+            report.kernels.iter().map(|k| k.kernel.clone()).collect()
+        };
+        // 5x5: through memory the transforms took longer on a Radeon 880M than all the products, 21 ms instead of 6.
+        let radeon = dev.name().contains("Radeon");
+        let x = Tensor::randn(&[8, 64, 64, 64], &mut rng, &dev);
+        let w = Tensor::randn(&[64, 64, 5, 5], &mut rng, &dev);
+        let names = ran(&|| x.conv2d(&w, 1, 2).to_vec().len());
+        assert!(names.iter().any(|n| n.starts_with("inside_5x5")), "{dev:?} ran {names:?}");
+        assert!(!names.iter().any(|n| n.contains("wino") || n.starts_with("conv2d")), "{dev:?} ran {names:?}");
+        let (x, w) = (x.requires_grad(), w.requires_grad());
+        let names = ran(&|| {
+            let grads = x.conv2d(&w, 1, 2).sum().backward();
+            [&x, &w].map(|t| grads.get(t).unwrap().to_vec().len()).iter().sum()
+        });
+        assert!(!radeon || !names.iter().any(|n| n.contains("wino")), "{dev:?} ran {names:?}");
+        // With dilation, which does not go inside of a group.
+        let o = ConvOptions::default().padding(&[4, 4]).dilation(&[2, 2]);
+        let names = ran(&|| forja::no_grad(|| x.conv(&w, &o)).to_vec().len());
+        assert!(!radeon || !names.iter().any(|n| n.contains("wino")), "{dev:?} ran {names:?}");
+
+        // A Radeon transforms fewer channels inside of the groups.
+        let c = if radeon { 160 } else { 64 };
+        let x = Tensor::randn(&[1, c, 40, 40], &mut rng, &dev).requires_grad();
+        let w = Tensor::randn(&[c, c, 3, 3], &mut rng, &dev).requires_grad();
         let run = || {
             let grads = x.conv2d(&w, 1, 1).sum().backward();
             [&x, &w].map(|t| grads.get(t).unwrap().to_vec().len())

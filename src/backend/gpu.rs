@@ -46,6 +46,7 @@ mod vector;
 mod windows;
 mod few;
 mod implicit;
+mod inside;
 mod pixels;
 mod packed;
 mod order;
@@ -687,7 +688,7 @@ fn is_large(key: &str, size: [u32; 3]) -> bool {
         k if k.starts_with("custom_flag_") => 1024,
         // A group goes through a whole sequence: a few of them take about 0.1 ms.
         k if k.starts_with(recurrent_whole::WHOLE) => LARGE,
-        k if k.starts_with(conv::IN_PLACE) => conv::PRODUCTS,
+        k if k.starts_with(conv::IN_PLACE) || k.starts_with(inside::INSIDE) => conv::PRODUCTS,
         _ => GROUP,
     };
     size.iter().map(|&n| n as usize).product::<usize>() * each >= LARGE
@@ -940,7 +941,7 @@ impl Gpu {
 
     fn pipeline(&self, key: &str, source: String) -> wgpu::ComputePipeline {
         let whole = key.strip_prefix("shader_").is_some_and(super::sequences::unchecked);
-        let trusted = [product::PRODUCT, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES, conv::IN_PLACE];
+        let trusted = [product::PRODUCT, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES, conv::IN_PLACE, inside::INSIDE];
         let own = trusted.iter().any(|&start| key.starts_with(start)) || whole;
         let factor = key.starts_with(factor::FACTOR);
         // Its groups write all of their memory before they read it, and `pays` keeps it inside the matrices.
