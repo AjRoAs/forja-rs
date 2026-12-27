@@ -1308,7 +1308,9 @@ fn large_half_convolutions_keep_their_digits() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(31);
     let o = ConvOptions::default;
-    let cases: [(&[usize], &[usize], ConvOptions); 6] = [
+    let cases: [(&[usize], &[usize], ConvOptions); 8] = [
+        (&[1, 256, 64, 64], &[256, 256, 3, 3], o().padding(&[1, 1])),
+        (&[3, 128, 30, 48], &[304, 128, 3, 3], o().padding(&[1, 1])),
         (
             &[2, 128, 64, 61],
             &[256, 128, 3, 3],
@@ -1337,11 +1339,12 @@ fn large_half_convolutions_keep_their_digits() {
             let (want, size) = no_grad(|| (ex.conv(&ew, o), ex.abs().conv(&ew.abs(), o)));
             for dev in devices().into_iter().filter(|d| d.half_products(ty)) {
                 let (x, w) = (x.to_device(&dev), w.to_device(&dev));
-                // Asking for TF32 lets MIOpen round `F16` inside its transforms, on HIP alone. The products of
+                // Asking for TF32 lets MIOpen round `F16` inside its transforms, and Vulkan do so itself. The products of
                 // rocBLAS and cuBLAS that [`sums`] allows more to are not used here.
                 for rough in [false, true] {
                     let hip = dev.name().contains("(HIP)");
-                    if rough && !hip {
+                    let vulkan = dev.id().starts_with("gpu");
+                    if rough && !hip && !vulkan {
                         continue;
                     }
                     dev.set_tf32(rough);
@@ -1355,8 +1358,23 @@ fn large_half_convolutions_keep_their_digits() {
                         "{image:?} by {kernel:?} in {ty:?} on {} with {names:?}",
                         dev.name()
                     );
-                    let sums = if rough && ty == DType::F16 {
-                        3.0 * unit(ty)
+                    // The only way to compute less than the convolution as it is written; it is a rough one.
+                    let few = names.iter().any(|n| n.starts_with("rough_image"));
+                    assert!(rough || !few, "{what}");
+                    let units = ["NVIDIA", "Radeon"].iter().any(|n| dev.name().contains(n));
+                    if rough
+                        && vulkan
+                        && units
+                        && image[2..] == [64, 64]
+                        && o.padding == [(1, 1), (1, 1)]
+                    {
+                        assert!(
+                            few || ty == DType::F16 && dev.name().contains("Radeon"),
+                            "{what}"
+                        );
+                    }
+                    let sums = if rough && (ty == DType::F16 || few) {
+                        3.0 * unit(DType::F16)
                     } else {
                         4e-6
                     };

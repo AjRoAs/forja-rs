@@ -757,6 +757,9 @@ Hay tres caminos:
 - **Radeon (integradas), `f16`:** `src/backend/gpu/pixels.rs` guarda antes la imagen con los canales de cada píxel juntos, y 16 ventanas seguidas se cargan directas a las unidades de matrices. Se usa con canales múltiplos de 16 y líneas que llenan las teselas al menos en 7/8. Las 1x1 sin relleno leen la imagen tal como está. Los grupos recorren todos los filtros sobre una franja de 256 KiB de la imagen antes de pasar a la siguiente; sin franjas, cada fila de grupos la vuelve a traer de la memoria. En la 880M (ms, mejor de 5 rondas alternadas / mejor PyTorch): 3x3 2x320, 1,82 / 1,13; 3x3 1x512, 11,2 / 8,09; paso 2, 0,86 / 0,73; 1x1, 2,00 / 1,64; dilatada, 4,86 / 5,52; conv1d, 5,31 / 8,67; conv3d, 5,21 / 5,29.
 - **Pocos canales y núcleos grandes en la Radeon** (la primera capa de una red de imágenes): `units_lines` guarda juntos los valores que cada ventana lee de una línea, que comparten las ventanas de arriba y de abajo. 7x7 con 3 canales, de 5,65 a 2,74 ms (PyTorch, 2,89 por defecto y 2,39 ajustado).
 - **En la RTX, por píxeles:** el grupo pide las teselas siguientes antes de multiplicar las que tiene, si el filtro tiene 512 valores o más. No usa franjas: de 256 KiB en adelante daban igual o peor. En ms, antes / ahora / PyTorch en CUDA: 7x7, 0,68 / 0,56 / 0,89; paso 2, 0,193 / 0,175 / 0,132; 1x512, 2,19 / 1,95 / 1,82.
+- **3x3 de `f16` y `bf16` con `set_tf32`, por Winograd** (`gpu/rough.rs`): 4x4 valores de la imagen dan 2x2 del resultado, y los valores transformados se redondean a `f16` para multiplicarlos en las unidades de matrices. Solo con paso 1, relleno 1, canales múltiplos de 16 y ancho múltiplo de 16; en la Radeon, solo `bf16`, porque en `f16` tarda más que el camino por píxeles. En ms, sin `set_tf32` / con él / PyTorch: en la RTX, `f16` 2x320 0,48 / 0,33 / 0,36, 1x512 1,93 / 1,36 / 1,82 y `bf16` 2x320 0,55 / 0,34 / 0,36; en la Radeon, `bf16` 3,8 / 2,4 / 2,0.
+  - **Precisión:** con datos normales se aparta hasta 2e-4 de la suma de magnitudes en `f16`, como MIOpen. Si casi toda la magnitud está en un solo canal, hasta 6e-3 (MIOpen, 7e-3). **cuDNN, que es lo que usa PyTorch en la RTX, no pierde esto:** 5e-4 en el mismo caso. Por eso no se usa sin pedirlo. Un infinito en la imagen da NaN también en los vecinos de su tesela.
+  - **Descartado:** con teselas de 6x6 a 4x4 es aún más rápido (RTX, 0,25 y 0,90 ms; Radeon, 1x512, 6,2 contra 10,7), pero en ese caso se equivoca hasta en un 4 %, y con 64 canales pasa de lo que promete TF32.
 - **Productos `f16` en la RTX:** si la segunda matriz pasa de 16 MB y la primera no tiene más de 1024 filas, se lee donde está. Copiarla a teselas la sacaba de la caché: 128x2880 por 4096 baja de 0,24 a 0,12 ms.
 - **Productos en la Radeon:** también por franjas, de 1 MiB de la segunda matriz: la lineal `f16` de 16x1024 a 4096 baja de 36,7 a 18,6 ms (PyTorch, 26,1).
 - **`bf16` y TF32** leen la imagen una vez más por posición, para buscar la escala de cada ventana. Con menos de 16 canales siguen en `f32`; también las 3x3 de paso 1, sin dilatación: en TF32 con hasta 320 canales, y en la Radeon con cualquiera.
@@ -771,12 +774,12 @@ Tiempo del kernel principal solo, sin copias ni envío, contra la operación ent
 | matmul `f16` 1024 | Vulkan RTX | 0,075 | 0,101 | 0,061 | el kernel |
 | matmul `f16` 2048 | Vulkan RTX / OpenCL | 0,387 / 0,416 | 0,482 / 0,422 | 0,367 | el kernel; en Vulkan, también copias y envío |
 | matmul `bf16` 2048 | Vulkan RTX / OpenCL | 0,390 / 0,420 | 0,522 / 0,426 | 0,360 | el kernel; en Vulkan, también las escalas |
-| 3x3 `f16` 2x320 | Vulkan RTX | 0,428 | 0,479 | 0,364 | el kernel |
+| 3x3 `f16` 2x320, exacta | Vulkan RTX | 0,428 | 0,479 | 0,364 | el kernel; con `set_tf32`, 0,33 por Winograd |
 | 3x3 `f16` 2x320, paso 2 | Vulkan RTX / OpenCL | 0,123 / 0,146 | 0,180 / 0,204 | 0,132 | copias y envío / el kernel |
 | conv3d `f16` | Vulkan RTX | 0,942 | 0,968 | 0,794 | el kernel |
 | 32x65536x32 `f32` | Vulkan RTX | 0,039 | 0,072 | 0,038 (TF32) | el envío de tres kernels |
-| 3x3 `f16` 2x320 | Vulkan 880M | 1,77 | 1,77 | 1,02 | Winograd en `f16` (MIOpen), menos preciso |
-| 3x3 `f16` 1x512 | Vulkan 880M | 10,2 | 10,7 | 6,73 | lo mismo |
+| 3x3 `f16` 2x320 | Vulkan 880M | 1,77 | 1,77 | 1,02 | Winograd en `f16` (MIOpen), que usa teselas de 2x3; con las de 2x2, 2,67 |
+| 3x3 `f16` 1x512 | Vulkan 880M | 10,2 | 10,7 | 6,73 | lo mismo; con las de 2x2, 10,7 |
 | 1x1 `f16` | Vulkan 880M | 2,08 | 2,13 | 1,61 | el kernel |
 | 7x7 `f16` | Vulkan 880M | 1,66 | 2,72 | 1,84 | 1,02 de copiar la imagen por líneas |
 | matmul `bf16` 1024 / 2048 | Vulkan 880M | 0,325 / 2,37 | 0,591 / 3,15 | 0,406 / 2,14 | escalas y copias / también el kernel |

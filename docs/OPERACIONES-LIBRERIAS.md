@@ -16,8 +16,8 @@ PyTorch, en [OPERACIONES.md](OPERACIONES.md); las dem√°s informan. Versiones, c√
 | CUDA | ONNX Runtime | 291 | 121 | 147 | 23 | 0.69 |
 | CUDA | Burn | 462 | 350 | 93 | 19 | 0.37 |
 | CUDA | CuPy | 102 | 70 | 12 | 20 | 0.58 |
-| Vulkan (RTX) | PyTorch (CUDA) | 469 | 162 | 36 | 271 | 0.95 |
-| Vulkan (RTX) | Burn | 447 | 330 | 75 | 42 | 0.41 |
+| Vulkan (RTX) | PyTorch (CUDA) | 469 | 165 | 36 | 268 | 0.95 |
+| Vulkan (RTX) | Burn | 447 | 331 | 74 | 42 | 0.41 |
 | Vulkan (880M) | PyTorch (ROCm) | 464 | 319 | 90 | 55 | 0.67 |
 | Vulkan (880M) | Burn | 443 | 357 | 66 | 20 | 0.30 |
 | CPU | PyTorch | 478 | 403 | 32 | 43 | 0.42 |
@@ -705,10 +705,10 @@ Milisegundos, forja / ggml b13548.
 | attention causal 8x16 heads, 1024 | **2.35** | 2.92 | 3.78 |
 | matmul dot 16.8M | 0.345 | **0.329** | 0.738 |
 | conv2d 3x3 2x320x64x64 | **0.693** | 0.717 | 2.92 |
-| conv2d f16 3x3 2x320x64x64 | 0.48 | **0.364** | 0.496 |
+| conv2d f16 3x3 2x320x64x64 | **0.329** | 0.364 | 0.496 |
 | grad conv2d 3x3 2x320x64x64 | 2.38 | **2.12** | 6.56 |
 | conv2d 3x3 1x512x128x128 | **2.84** | 3.48 | 12.6 |
-| conv2d f16 3x3 1x512x128x128 | 1.92 | **1.82** | 2.08 |
+| conv2d f16 3x3 1x512x128x128 | **1.35** | 1.82 | 2.08 |
 | grad conv2d 3x3 1x512x128x128 | 10.2 | **9.86** | 28.4 |
 | conv2d 3x3 stride 2 2x320x64x64 | 0.534 | **0.227** | 0.936 |
 | conv2d f16 3x3 stride 2 2x320x64x64 | 0.176 | **0.132** | 0.229 |
@@ -880,7 +880,7 @@ Milisegundos, forja / ggml b13548.
 | bf16 from f32 | 0.28 | **0.263** | distinto |
 | bf16 matmul 1024 | 0.133 | **0.0623** | falla |
 | bf16 matmul 2048 | 0.512 | **0.36** | falla |
-| bf16 conv2d 3x3 2x320x64x64 | 0.546 | **0.363** | distinto |
+| bf16 conv2d 3x3 2x320x64x64 | **0.331** | 0.363 | distinto |
 | reduce max all | 0.238 | **0.176** | 0.255 |
 | reduce mean all | 0.229 | **0.178** | 0.273 |
 | reduce min first axis | 0.23 | **0.176** | 0.231 |
@@ -1373,7 +1373,7 @@ Milisegundos, forja / ggml b13548.
 | bf16 from f32 | **1.49** | 1.63 | 1.53 |
 | bf16 matmul 1024 | 0.595 | **0.406** | falla |
 | bf16 matmul 2048 | 3.22 | **2.14** | falla |
-| bf16 conv2d 3x3 2x320x64x64 | 3.82 | **1.99** | distinto |
+| bf16 conv2d 3x3 2x320x64x64 | 2.4 | **1.99** | distinto |
 | reduce max all | **1.01** | 1.06 | 1.49 |
 | reduce mean all | **1.02** | 1.06 | 1.49 |
 | reduce min first axis | **1.09** | 1.13 | 1.15 |

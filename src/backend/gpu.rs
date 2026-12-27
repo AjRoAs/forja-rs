@@ -48,6 +48,7 @@ mod few;
 mod implicit;
 mod inside;
 mod pixels;
+mod rough;
 mod packed;
 mod order;
 mod factor;

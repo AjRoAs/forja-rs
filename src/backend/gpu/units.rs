@@ -115,14 +115,26 @@ pub(super) struct Tiled {
     in_place: bool,
 }
 
+impl Tiled {
+    /// Tiles of `F16` that need no scale.
+    pub(super) fn whole(buf: Buf, along_k: bool) -> Tiled {
+        Tiled {
+            buf,
+            scale: None,
+            along_k,
+            in_place: false,
+        }
+    }
+}
+
 /// Where the result of a product goes: element `(z, i, j)` to `z * matrix + i * row + first + j`.
-struct Place<'a> {
-    out: &'a wgpu::Buffer,
+pub(super) struct Place<'a> {
+    pub(super) out: &'a wgpu::Buffer,
     /// `F16`, `F32`, or `BF16` where every row starts and ends with a whole word.
-    ty: DType,
-    matrix: usize,
-    row: usize,
-    first: usize,
+    pub(super) ty: DType,
+    pub(super) matrix: usize,
+    pub(super) row: usize,
+    pub(super) first: usize,
 }
 
 /// The WGSL type that an input of `ty` is bound as, and the function that reads element `i` of `a`.
@@ -662,7 +674,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
 
     /// `C = A B` of tiles for `batch` matrices, or a single `A` for all of them. The inner axis goes
     /// in parts of `step`, each to a matrix of its own.
-    fn tile_product(
+    pub(super) fn tile_product(
         &self,
         units: &Units,
         [a, b]: [&Tiled; 2],
@@ -835,6 +847,9 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let units = self.units?;
         if !c.fits() || of == DType::F32 && c.products() < WORK {
             return None;
+        }
+        if let Some(y) = self.rough_conv(&units, x, weight, [of, to], c) {
+            return Some(y);
         }
         if of == DType::F16
             && let Some(y) = self.pixel_conv(x, weight, to, c)
