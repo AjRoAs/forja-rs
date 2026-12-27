@@ -2752,7 +2752,7 @@ fn key(line: u32, at: u32) -> i32 { return keys[line + item(line, at)]; }
             return None;
         }
         let row = RowNorm {
-            kind: NormKind::Softmax,
+            kind: if log { NormKind::LogSoftmax } else { NormKind::Softmax },
             ty: DType::F32,
             rows: outer,
             n,
@@ -2762,7 +2762,6 @@ fn key(line: u32, at: u32) -> i32 { return keys[line + item(line, at)]; }
             weights: DType::F32,
         };
         if inner == 1
-            && !log
             && let Some(y) = self.norm_teams(a, &row)
         {
             return Some(y);
@@ -2845,6 +2844,10 @@ fn key(line: u32, at: u32) -> i32 { return keys[line + item(line, at)]; }
     }
 
     fn rms_norm(&self, x: &Buf, scale: Option<&Buf>, rows: usize, n: usize, eps: f32) -> Option<Buf> {
+        let row = RowNorm { kind: NormKind::Rms, ty: DType::F32, rows, n, eps, scale, shift: None, weights: DType::F32 };
+        if let Some(y) = self.norm_teams(x, &row) {
+            return Some(y);
+        }
         let across = rows.min(MAX_GROUPS);
         let size = [across as u32, rows.div_ceil(across.max(1)) as u32, 1];
         let source = || {
@@ -3036,10 +3039,10 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
         self.norm_teams(a, s)
     }
     fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
-        Some(self.normalize_rows(a, rows, n, eps, None))
+        self.normalize_rows(a, rows, n, eps, None)
     }
     fn normalize_scaled(&self, a: &Buf, rows: usize, n: usize, eps: f32, s: Scaling) -> Option<Buf> {
-        Some(self.normalize_rows(a, rows, n, eps, Some(s)))
+        self.normalize_rows(a, rows, n, eps, Some(s))
     }
     fn lstm_cell(&self, gates: &Buf, c: &Buf, peephole: Option<&Buf>, batch: usize, hidden: usize) -> Option<Buf> {
         Some(self.lstm_step(gates, c, peephole, batch, hidden))

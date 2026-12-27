@@ -64,7 +64,7 @@ fn bound<'a>(a: &'a Buf, stats: Option<&'a Buf>, scales: &[&'a Buf]) -> Vec<&'a 
 }
 
 impl Gpu {
-    pub(super) fn normalize_rows(&self, a: &Buf, rows: usize, n: usize, eps: f32, s: Option<Scaling>) -> Buf {
+    pub(super) fn normalize_rows(&self, a: &Buf, rows: usize, n: usize, eps: f32, s: Option<Scaling>) -> Option<Buf> {
         let scales: Vec<&Buf> = s.iter().flat_map(|s| std::iter::once(s.scale).chain(s.shift)).collect();
         let kind = scales.len();
         let inputs = |stats: bool| {
@@ -92,11 +92,19 @@ for (var j = 0u; j < n; j++) { o[at + j] = scaled((a[at + j] - mean) * scale, at
                 elementwise("f32", &inputs(false), body) + scaled_fn(s)
             };
             let p = params(size[0] as usize * GROUP, rows, n, 1);
-            return self.run(&format!("norm_short_{kind}"), source, &bound(a, None, &scales), p, rows * n, size);
+            return Some(self.run(&format!("norm_short_{kind}"), source, &bound(a, None, &scales), p, rows * n, size));
         }
         let wanted = NORM_GROUPS.div_ceil(rows.max(1));
         let chunk = n.div_ceil(wanted).clamp(8 * GROUP, NORM_CHUNK);
         let parts = n.div_ceil(chunk);
+        // A scale for each element of a row, or none.
+        if parts == 1 && s.is_none_or(|s| s.channels == n && s.inner == 1) {
+            let (scale, shift) = (s.map(|s| s.scale), s.and_then(|s| s.shift));
+            let row = RowNorm { kind: NormKind::Layer, ty: DType::F32, rows, n, eps, scale, shift, weights: DType::F32 };
+            if let Some(y) = self.norm_teams(a, &row) {
+                return Some(y);
+            }
+        }
         let groups = rows * parts;
         let across = groups.clamp(1, MAX_GROUPS);
         let size = [across as u32, groups.div_ceil(across) as u32, 1];
@@ -118,49 +126,28 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) t:
     let mean = total(t, s) / f32(last - first);
     s = 0.0;
     for (var j = first + t; j < last; j += {GROUP}u) {{ let d = a[j] - mean; s = fma(d, d, s); }}
-    let sq = total(t, s);
+    let variance = total(t, s) / f32(n);
 "
         );
-        let stats = (parts > 1).then(|| {
-            let source = || {
-                header("f32", &[("a", "f32")])
-                    + &total_fn()
-                    + &head
-                    + &moments
-                    + "    if (t == 0u && g.x + g.y * p[0] < p[1]) { o[2u * id] = mean; o[2u * id + 1u] = sq; }\n}"
-            };
-            self.run("norm_stats", source, &[raw(a)], p[..6].to_vec(), 2 * groups, size)
-        });
+        // One reading for both moments: a long row leaves the cache before a second one.
+        let stats = if parts > 1 { Some(self.aggregate_lines(a, &Aggregate::moments(rows, n))?) } else { None };
         let source = || {
-            // The moments of the row from those of its parts.
-            let joined = format!(
-                "    let row = id / parts * parts;
-    for (var k = t; k < parts; k += {GROUP}u) {{
-        s += stats[2u * (row + k)] * f32(min(p[3], n - k * p[3]));
-    }}
-    let mean = total(t, s) / f32(n);
-    s = 0.0;
-    for (var k = t; k < parts; k += {GROUP}u) {{
-        let d = stats[2u * (row + k)] - mean;
-        s += stats[2u * (row + k) + 1u] + d * d * f32(min(p[3], n - k * p[3]));
-    }}
-    let sq = total(t, s);
-"
-            );
+            // The variances of all rows, and then the means.
+            let joined = "    let variance = stats[id / parts]; let mean = stats[p[1] / parts + id / parts];\n";
             header("f32", &inputs(parts > 1))
                 + &total_fn()
                 + scaled_fn(s)
                 + &head
-                + if parts > 1 { &joined } else { &moments }
+                + if parts > 1 { joined } else { &moments }
                 + &format!(
-                    "    let scale = 1.0 / sqrt(sq / f32(n) + bitcast<f32>(p[5]));
+                    "    let scale = 1.0 / sqrt(variance + bitcast<f32>(p[5]));
     if (g.x + g.y * p[0] >= p[1]) {{ return; }}
     for (var j = first + t; j < last; j += {GROUP}u) {{ o[j] = scaled((a[j] - mean) * scale, j); }}
 }}"
                 )
         };
         let key = format!("norm_{}_{kind}", if parts > 1 { "parts" } else { "row" });
-        self.run(&key, source, &bound(a, stats.as_ref(), &scales), p, rows * n, size)
+        Some(self.run(&key, source, &bound(a, stats.as_ref(), &scales), p, rows * n, size))
     }
 
     fn pool_run(&self, key: &str, inputs: &[(&str, &Buf)], w: &Windows, len: usize, body: &str) -> Buf {

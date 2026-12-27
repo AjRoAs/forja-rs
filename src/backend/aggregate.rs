@@ -90,6 +90,12 @@ impl Aggregate {
         };
         Aggregate { op, from: ty, to: ty, outer, n, inner, by: 1.0, both: false }
     }
+    /// The biased variance of each row of `F32`, and then the means.
+    #[cfg(any(feature = "gpu", feature = "native"))]
+    pub(crate) fn moments(rows: usize, n: usize) -> Aggregate {
+        let (from, to) = (DType::F32, DType::F32);
+        Aggregate { op: Statistic::Var, from, to, outer: rows, n, inner: 1, by: n as f32, both: true }
+    }
     /// Lines, which are the elements of the result.
     pub fn lines(&self) -> usize {
         self.outer * self.inner
@@ -185,8 +191,10 @@ mod plan {
 
     /// Lines up to this long, and those with more columns than this side by side, take an item each.
     const FEW: usize = 16;
-    /// Elements of a column per item.
-    const COLUMN: usize = 64;
+    /// Elements of a column per item. The longest one that leaves this many items: joining fewer parts takes up to a
+    /// tenth less of a Radeon 880M.
+    const COLUMN: [usize; 3] = [256, 128, 64];
+    const ITEMS: usize = 1 << 16;
     /// Longest line that a team reads whole, and the parts of a longer one, in words.
     const WHOLE: usize = 8192;
     const PART: usize = 4096;
@@ -248,7 +256,7 @@ mod plan {
             // A line of states is short: another launch costs more than reading it in one team.
             let [whole, part] = [WHOLE, PART].map(|v| v * per / 4);
             let chunk = if !rows {
-                COLUMN
+                COLUMN.into_iter().find(|&c| lines * n.div_ceil(c) >= ITEMS).unwrap_or(COLUMN[2])
             } else if n * lines <= LITTLE || n <= whole && (n <= part / 4 || lines >= PARTS / 4 || stored.is_state()) {
                 n
             } else {

@@ -482,3 +482,29 @@ fn words_of_bytes_reach_the_end() {
         }
     }
 }
+
+/// Lines long enough to be cut between threads, in whole numbers that wrap around, and columns with runs of every
+/// length an item may take.
+#[test]
+fn long_lines_of_integers_match() {
+    for d in devices() {
+        for shape in [[1usize, 16_384], [3, 16_385], [2, 100_003], [1, 70_001]] {
+            let n = shape[1];
+            let x: Vec<i32> = (0..shape[0] * n).map(|i| (i as i32).wrapping_mul(2_654_435_761u32 as i32)).collect();
+            let t = Tensor::from_i32(x.clone(), &shape, &d);
+            let fold = |f: fn(i32, i32) -> i32| -> Vec<i32> { x.chunks(n).map(|l| l.iter().copied().reduce(f).unwrap()).collect() };
+            assert_eq!(t.sum_axis(1).to_vec_i32(), fold(i32::wrapping_add), "sum of {shape:?} on {d:?}");
+            assert_eq!(t.max_axis(1).to_vec_i32(), fold(i32::max), "max of {shape:?} on {d:?}");
+            assert_eq!(t.min_axis(1).to_vec_i32(), fold(i32::min), "min of {shape:?} on {d:?}");
+        }
+        for [n, inner] in [[70usize, 70_000], [300, 40_000], [1000, 17_000], [257, 300]] {
+            let at = |i: usize, k: usize| ((i * 31 + k * 7) % 1009) as f32;
+            let x: Vec<f32> = (0..n * inner).map(|e| at(e / inner, e % inner)).collect();
+            let t = Tensor::from_vec(x, &[n, inner], &d);
+            let sums: Vec<f32> = (0..inner).map(|k| (0..n).map(|i| at(i, k)).sum()).collect();
+            assert_eq!(t.sum_axis(0).to_vec(), sums, "sum of [{n}, {inner}] on {d:?}");
+            let least = |k: usize| (0..n).fold(0, |m, i| if at(i, k) < at(m, k) { i } else { m }) as i32;
+            assert_eq!(t.argmin_axis(0).to_vec_i32(), (0..inner).map(least).collect::<Vec<_>>(), "argmin of [{n}, {inner}] on {d:?}");
+        }
+    }
+}

@@ -6,6 +6,9 @@ use crate::backend::{NormKind, RowNorm};
 
 /// Vectors of a row that an item keeps, instead of reading them again.
 const HELD: usize = 4;
+/// Compilers add `m` to `shift` first if they may, which loses a small one. They cannot through a factor that they do
+/// not know.
+const LOG_VALUE: &str = "select(fma(x - m, vec4<f32>(bitcast<f32>(p[6])), vec4<f32>(-shift)), vec4<f32>(-shift), x == vec4<f32>(m))";
 /// Longest row that a team takes. Longer ones would leave most of the GPU idle.
 const LONGEST: usize = 1 << 16;
 
@@ -110,7 +113,7 @@ fn source(s: &RowNorm) -> String {
             if s.kind == NormKind::Softmax {
                 (max + &terms + "    let scale = 1.0 / (rest + s);\n", "exp(x - m) * scale")
             } else {
-                (max + &terms + "    let shift = m + log1p(rest + (s - 1.0));\n", "x - shift")
+                (max + &terms + "    let shift = log1p(rest + (s - 1.0));\n", LOG_VALUE)
             }
         }
     };
@@ -158,7 +161,7 @@ impl Gpu {
         let across = groups.min(MAX_GROUPS);
         let size = [across as u32, groups.div_ceil(across) as u32, 1];
         let mut p = [across, s.rows, vectors, side].map(|v| v as u32).to_vec();
-        p.extend([s.eps.to_bits(), f32::NEG_INFINITY.to_bits()]);
+        p.extend([s.eps.to_bits(), f32::NEG_INFINITY.to_bits(), 1f32.to_bits()]);
         let weights = s.scale.is_some() as usize + s.shift.is_some() as usize;
         let key = format!("rows_{:?}_{:?}_{weights}_{:?}", s.kind, s.ty, s.weights);
         let inputs: Vec<&wgpu::Buffer> = std::iter::once(a).chain(s.scale).chain(s.shift).map(raw).collect();

@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"), include_str!("layers.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 54] = [
+const KERNELS: [&str; 53] = [
     "unary",
     "binary",
     "reduce",
@@ -86,7 +86,6 @@ const KERNELS: [&str; 54] = [
     "iota",
     "last_writer",
     "merge",
-    "norm_stats",
     "norm_apply",
     "norm_short",
     "pad2d",
@@ -1327,7 +1326,7 @@ impl Backend for Native {
         }
         let out = self.alloc(len);
         // Teams of a quarter or a sixteenth of a group, where an item can hold its share of the row.
-        let fits = |rows: usize| !log && n * rows <= 4 * self.0.driver.group();
+        let fits = |rows: usize| n * rows <= 4 * self.0.driver.group();
         let rows = if fits(16) { 16 } else if fits(4) { 4 } else { 1 };
         let p = params([n, log as usize, outer, rows]);
         self.launch(SOFTMAX_ROWS, &[out.mem, raw(a)], p, outer.div_ceil(rows));
@@ -1492,10 +1491,10 @@ impl Backend for Native {
         self.narrow_norm(a, s)
     }
     fn normalize(&self, a: &Buf, rows: usize, n: usize, eps: f32) -> Option<Buf> {
-        Some(self.normalize_rows(a, rows, n, eps, None))
+        self.normalize_rows(a, rows, n, eps, None)
     }
     fn normalize_scaled(&self, a: &Buf, rows: usize, n: usize, eps: f32, s: Scaling) -> Option<Buf> {
-        Some(self.normalize_rows(a, rows, n, eps, Some(s)))
+        self.normalize_rows(a, rows, n, eps, Some(s))
     }
     fn convolution(&self, a: &Buf, b: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
         self.convolution_pass(a, b, c, pass)

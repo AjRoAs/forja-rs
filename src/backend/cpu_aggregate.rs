@@ -384,6 +384,8 @@ fn few(op: Statistic, x: &[f32]) -> f32 {
 fn lines<T: Source, R: Send>(s: &Aggregate, a: &[T], out: &mut [R], done: impl Fn(State) -> R + Sync) {
     let n = s.n;
     let short = is_short(s.op, n);
+    // Exponentials and powers take longer than reading, and there two threads per core help.
+    let words = if matches!(s.op, Statistic::LogSumExp | Statistic::NormP) { 0 } else { size_of_val(a) / 4 };
     let whole = |c: &mut [R], a: &[T]| {
         let mut room = T::room();
         if short {
@@ -399,20 +401,22 @@ fn lines<T: Source, R: Send>(s: &Aggregate, a: &[T], out: &mut [R], done: impl F
     if a.len() < PAR {
         whole(out, a);
     } else if n >= 2 * CHUNK {
-        // A line in parts, whose states are joined in order.
-        for (o, x) in out.iter_mut().zip(a.chunks_exact(n)) {
-            let size = CHUNK.next_multiple_of(BLOCK);
-            let mut states = vec![none(s.op); n.div_ceil(size)];
-            near_chunks(&mut states, 1, |i, y| {
-                let first = i * size;
-                y[0] = run(s, &x[first..(first + size).min(n)], first, &mut T::room());
-            });
+        // Lines in parts, whose states are joined in order. One loop for all: starting one for each line took a third
+        // of the time of 16 lines of a million.
+        let size = CHUNK.next_multiple_of(BLOCK);
+        let parts = n.div_ceil(size);
+        let mut states = vec![none(s.op); out.len() * parts];
+        read_chunks(words, &mut states, 1, |i, y| {
+            let (line, first) = (&a[i / parts * n..][..n], i % parts * size);
+            y[0] = run(s, &line[first..(first + size).min(n)], first, &mut T::room());
+        });
+        for (o, states) in out.iter_mut().zip(states.chunks_exact(parts)) {
             let first = states[0];
             *o = done(states[1..].iter().fold(first, |all, &one| join(s.op, all, one)));
         }
     } else {
         let size = (CHUNK / n).max(1);
-        near_chunks(out, size, |i, c| whole(c, &a[i * size * n..]));
+        read_chunks(words, out, size, |i, c| whole(c, &a[i * size * n..]));
     }
 }
 
@@ -613,7 +617,7 @@ pub(super) fn aggregate(a: &Buf, s: &Aggregate) -> Option<Buf> {
             let x = &data(a)[..len];
             Some(typed(s.lines(), |out: &mut [f32]| {
                 let size = if len < PAR { out.len() } else { (CHUNK / s.n).max(1) };
-                near_chunks(out, size.max(1), |i, o| {
+                read_chunks(len, out, size.max(1), |i, o| {
                     // SAFETY: the processor has the instructions.
                     unsafe { extremes::rows(s.op == Statistic::Min, &x[i * size * s.n..], s.n, o) }
                 });

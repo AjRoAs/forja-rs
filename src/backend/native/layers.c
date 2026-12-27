@@ -2,68 +2,66 @@
 
 // ---- Normalization ----
 //
-// v: rows, n, chunk, parts, eps, channels, inner, flags (1: there is a scale, 2: a shift). Rows of n
+// v: rows, n, chunk, parts, eps, channels, inner, flags (1: there is a scale, 2: a shift, 4: rows, parts and channels
+// are whole vectors of 4). Rows of n
 // values are cut into `parts` chunks, one group each. The scale and shift of element e of the whole
 // tensor are those of channel e / inner % channels.
 
 #define SCALED(e, y) scaled(y, e, w, b, p.v[5], p.v[6], p.v[7])
 FN float scaled(float y, idx e, GLOBAL const float* w, GLOBAL const float* b, idx channels, idx inner, idx flags) {
-    if (flags == 0) return y;
+    if ((flags & 3) == 0) return y;
     idx c = e / inner % channels;
     if (flags & 1) y *= w[c];
     return flags & 2 ? y + b[c] : y;
 }
 
-// The mean of a[first..last], and into `sq` the sum of the squares of the distances to it.
-INLINE float moments(GLOBAL const float* a, idx first, idx last, LOCAL float* r, float* sq) {
-    idx t = LOCAL_ID;
-    float s = 0.0f;
-    for (idx j = first + t; j < last; j += GROUP) s += a[j];
-    float mean = group_reduce(r, s, 0) / (float)(last - first);
-    s = 0.0f;
-    for (idx j = first + t; j < last; j += GROUP) {
-        float d = a[j] - mean;
-        s = FMA(d, d, s);
-    }
-    *sq = group_reduce(r, s, 0);
-    return mean;
-}
+// Values of a row that an item keeps, instead of reading them again. All the loads are on their way before the
+// first sum.
+#define ROW_HELD 4
+#define HOLD(x, a, n) \
+    float x[ROW_HELD]; \
+    UNROLL for (int e = 0; e < ROW_HELD; e++) x[e] = LOCAL_ID + e * GROUP < (n) ? (a)[LOCAL_ID + e * GROUP] : 0.0f;
+// `body` for the value v of each place j of the item in a row held in x.
+#define EACH_HELD(x, a, n, body) \
+    UNROLL for (int e = 0; e < ROW_HELD; e++) { \
+        idx j = LOCAL_ID + e * GROUP; \
+        if (j < (n)) { float v = x[e]; body; } \
+    } \
+    for (idx j = LOCAL_ID + ROW_HELD * GROUP; j < (n); j += GROUP) { float v = (a)[j]; body; }
 
-// The moments of every chunk, for rows too long for one group.
-KERNEL norm_stats(GLOBAL float* o, GLOBAL const float* a, Params p) {
-    SHARED float r[GROUP];
-    idx g = GROUP_ID, n = p.v[1], first = g % p.v[3] * p.v[2];
-    idx last = first + p.v[2] < n ? first + p.v[2] : n;
-    float sq, mean = moments(a + g / p.v[3] * n, first, last, r, &sq);
-    if (LOCAL_ID == 0) {
-        o[2 * g] = mean;
-        o[2 * g + 1] = sq;
-    }
-}
-
-// (x - mean) / sqrt(var + eps), scaled. With one chunk per row its moments are computed here.
+// (x - mean) / sqrt(var + eps), scaled. With one chunk per row its moments are computed here, and otherwise they come in
+// `stats`: the variances of all rows, and then the means.
 KERNEL norm_apply(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* stats, GLOBAL const float* w,
                   GLOBAL const float* b, Params p) {
     SHARED float r[GROUP];
-    idx g = GROUP_ID, t = LOCAL_ID, n = p.v[1], size = p.v[2], parts = p.v[3];
-    idx row = g / parts, first = g % parts * size, last = first + size < n ? first + size : n;
+    idx g = GROUP_ID, t = LOCAL_ID, n = p.v[1], size = p.v[2], parts = p.v[3], row = g / parts;
     a += row * n;
-    float mean, sq;
     if (parts == 1) {
-        mean = moments(a, 0, n, r, &sq);
-    } else {
-        stats += 2 * row * parts;
+        HOLD(x, a, n)
         float s = 0.0f;
-        for (idx k = t; k < parts; k += GROUP) s += stats[2 * k] * (float)(k + 1 < parts ? size : n - k * size);
-        mean = group_reduce(r, s, 0) / (float)n;
+        EACH_HELD(x, a, n, s += v)
+        float mean = group_reduce(r, s, 0) / (float)n;
         s = 0.0f;
-        for (idx k = t; k < parts; k += GROUP) {
-            float d = stats[2 * k] - mean;
-            s += stats[2 * k + 1] + d * d * (float)(k + 1 < parts ? size : n - k * size);
-        }
-        sq = group_reduce(r, s, 0);
+        EACH_HELD(x, a, n, { float d = v - mean; s = FMA(d, d, s); })
+        float scale = 1.0f / F(sqrt)(group_reduce(r, s, 0) / (float)n + AS_FLOAT(p.v[4]));
+        EACH_HELD(x, a, n, o[row * n + j] = SCALED(row * n + j, (v - mean) * scale))
+        return;
     }
-    float scale = 1.0f / F(sqrt)(sq / (float)n + AS_FLOAT(p.v[4]));
+    idx first = g % parts * size, last = first + size < n ? first + size : n;
+    float mean = stats[p.v[0] + row], scale = 1.0f / F(sqrt)(stats[row] + AS_FLOAT(p.v[4]));
+    if (p.v[7] & 4) {
+        // Finding the channel takes two divisions, once for four values.
+        o += row * n;
+        for (idx j = first + 4 * t; j < last; j += 4 * GROUP) {
+            float4 v = *(GLOBAL const float4*)(a + j);
+            idx c = (row * n + j) / p.v[6] % p.v[5];
+            v.x = (v.x - mean) * scale; v.y = (v.y - mean) * scale; v.z = (v.z - mean) * scale; v.w = (v.w - mean) * scale;
+            if (p.v[7] & 1) { float s = w[c]; v.x *= s; v.y *= s; v.z *= s; v.w *= s; }
+            if (p.v[7] & 2) { float s = b[c]; v.x += s; v.y += s; v.z += s; v.w += s; }
+            *(GLOBAL float4*)(o + j) = v;
+        }
+        return;
+    }
     for (idx j = first + t; j < last; j += GROUP) o[row * n + j] = SCALED(row * n + j, (a[j] - mean) * scale);
 }
 

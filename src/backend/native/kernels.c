@@ -483,7 +483,7 @@ INLINE float group_reduce(LOCAL float* r, float x, int op) { return team_reduce(
 
 // Softmax of rows of at most X values per item, which stay in registers: they are read once. Teams
 // of R * R items take a row each.
-INLINE void softmax_once(const int X, const int R, GLOBAL float* o, GLOBAL const float* a, idx rows, idx n,
+INLINE void softmax_once(const int LOG, const int X, const int R, GLOBAL float* o, GLOBAL const float* a, idx rows, idx n,
                          LOCAL float* r) {
     idx t = LOCAL_ID % (R * R), row = GROUP_ID * (GROUP / (R * R)) + LOCAL_ID / (R * R);
     // A team past the last row computes it again and writes nothing.
@@ -491,12 +491,25 @@ INLINE void softmax_once(const int X, const int R, GLOBAL float* o, GLOBAL const
     if (!real) row = rows - 1;
     a += row * n;
     o += row * n;
-    float x[4], m = NEG_INF, s = 0.0f;
+    float x[4], m = NEG_INF, s = 0.0f, ties = 0.0f;
     UNROLL for (int e = 0; e < X; e++) {
         x[e] = t + e * R * R < n ? a[t + e * R * R] : NEG_INF;
         m = x[e] > m ? x[e] : m;
     }
     m = team_reduce(R, r, m, 1);
+    if (LOG) {
+        // The maxima count apart, so that log1p keeps the digits of the small terms.
+        UNROLL for (int e = 0; e < X; e++) {
+            if (t + e * R * R >= n) continue;
+            if (x[e] == m) ties += 1.0f; else s += F(exp)(x[e] - m);
+        }
+        s = team_reduce(R, r, s, 0);
+        s = F(log1p)(s + (team_reduce(R, r, ties, 0) - 1.0f));
+        // Never m + s, which loses a small one.
+        UNROLL for (int e = 0; e < X; e++)
+            if (real && t + e * R * R < n) o[t + e * R * R] = (x[e] - m) - s;
+        return;
+    }
     UNROLL for (int e = 0; e < X; e++) {
         x[e] = F(exp)(x[e] - m);
         s += x[e];
@@ -510,11 +523,17 @@ INLINE void softmax_once(const int X, const int R, GLOBAL float* o, GLOBAL const
 KERNEL softmax_rows(GLOBAL float* o, GLOBAL const float* a, Params p) {
     SHARED float r[GROUP];
     idx n = p.v[0], t = LOCAL_ID;
-    if (n <= 4 * GROUP && !p.v[1]) {
-        if (p.v[3] == 16) softmax_once(4, SIDE / 4, o, a, p.v[2], n, r);
-        else if (p.v[3] == 4) softmax_once(4, SIDE / 2, o, a, p.v[2], n, r);
-        else if (n <= 2 * GROUP) softmax_once(2, SIDE, o, a, p.v[2], n, r);
-        else softmax_once(4, SIDE, o, a, p.v[2], n, r);
+    if (n <= 4 * GROUP && p.v[1]) {
+        if (p.v[3] == 16) softmax_once(1, 4, SIDE / 4, o, a, p.v[2], n, r);
+        else if (p.v[3] == 4) softmax_once(1, 4, SIDE / 2, o, a, p.v[2], n, r);
+        else softmax_once(1, 4, SIDE, o, a, p.v[2], n, r);
+        return;
+    }
+    if (n <= 4 * GROUP) {
+        if (p.v[3] == 16) softmax_once(0, 4, SIDE / 4, o, a, p.v[2], n, r);
+        else if (p.v[3] == 4) softmax_once(0, 4, SIDE / 2, o, a, p.v[2], n, r);
+        else if (n <= 2 * GROUP) softmax_once(0, 2, SIDE, o, a, p.v[2], n, r);
+        else softmax_once(0, 4, SIDE, o, a, p.v[2], n, r);
         return;
     }
     a += GROUP_ID * n;
@@ -1132,10 +1151,17 @@ KERNEL rms_norm(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* w, P
     idx n = p.v[0], t = LOCAL_ID;
     a += GROUP_ID * n;
     o += GROUP_ID * n;
-    float s = 0.0f;
-    for (idx j = t; j < n; j += GROUP) s = FMA(a[j], a[j], s);
+    // The first values stay in registers, instead of being read again.
+    float s = 0.0f, x[4];
+    UNROLL for (int e = 0; e < 4; e++) x[e] = t + e * GROUP < n ? a[t + e * GROUP] : 0.0f;
+    UNROLL for (int e = 0; e < 4; e++) s = FMA(x[e], x[e], s);
+    for (idx j = t + 4 * GROUP; j < n; j += GROUP) s = FMA(a[j], a[j], s);
     s = 1.0f / F(sqrt)(group_reduce(r, s, 0) / (float)n + AS_FLOAT(p.v[2]));
-    for (idx j = t; j < n; j += GROUP) o[j] = p.v[1] ? a[j] * s * w[j] : a[j] * s;
+    UNROLL for (int e = 0; e < 4; e++) {
+        idx j = t + e * GROUP;
+        if (j < n) o[j] = p.v[1] ? x[e] * s * w[j] : x[e] * s;
+    }
+    for (idx j = t + 4 * GROUP; j < n; j += GROUP) o[j] = p.v[1] ? a[j] * s * w[j] : a[j] * s;
 }
 
 // v: len, d, time, pairs, whether pairs are neighbours. Rows of [outer, time, d].

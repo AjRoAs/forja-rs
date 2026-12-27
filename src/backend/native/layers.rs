@@ -1,10 +1,10 @@
 //! Whole layers in a few launches: normalization, the gradients of convolutions, pooling and LSTM.
 
 use super::*;
+use crate::backend::Aggregate;
 use crate::backend::planar::Planar;
 
 // Positions in [`KERNELS`], in the order of `layers.c`.
-const NORM_STATS: usize = position("norm_stats");
 const NORM_APPLY: usize = position("norm_apply");
 const NORM_SHORT: usize = position("norm_short");
 const PAD_2D: usize = position("pad2d");
@@ -30,7 +30,7 @@ const LSTM_ONE_GROUP: usize = 80;
 const LSTM_WORK: usize = 1 << 28;
 
 impl Native {
-    pub(super) fn normalize_rows(&self, a: &Buf, rows: usize, n: usize, eps: f32, s: Option<Scaling>) -> Buf {
+    pub(super) fn normalize_rows(&self, a: &Buf, rows: usize, n: usize, eps: f32, s: Option<Scaling>) -> Option<Buf> {
         let out = self.alloc(rows * n);
         let (scale, shift) = s.map_or((a, a), |s| (s.scale, s.shift.unwrap_or(a)));
         let flags = s.map_or(0, |s| 1 | (s.shift.is_some() as usize) << 1);
@@ -41,21 +41,21 @@ impl Native {
         if n <= SHORT_ROW {
             let mems = [out.mem, raw(a), raw(scale), raw(shift)];
             self.launch(NORM_SHORT, &mems, with(n, 1), rows.div_ceil(self.0.driver.group()));
-            return Arc::new(out);
+            return Some(Arc::new(out));
         }
         // Few long rows are cut further, down to a few values per item, to occupy the GPU.
         let wanted = (4 * MIN_GROUPS).div_ceil(rows.max(1));
-        let chunk = n.div_ceil(wanted).clamp(8 * self.0.driver.group(), NORM_CHUNK);
+        let chunk = n.div_ceil(wanted).clamp(8 * self.0.driver.group(), NORM_CHUNK).next_multiple_of(4);
+        // Shorter runs once the moments come from elsewhere: 5 % less on a Radeon 880M.
+        let chunk = if n > chunk { chunk.min(NORM_CHUNK / 2) } else { chunk };
         let parts = n.div_ceil(chunk);
-        let p = with(chunk, parts);
-        let stats = (parts > 1).then(|| {
-            let stats = self.alloc(2 * rows * parts);
-            self.launch(NORM_STATS, &[stats.mem, raw(a)], p, rows * parts);
-            stats
-        });
-        let stats = stats.as_ref().map_or(raw(a), |s| s.mem);
+        let mut p = with(chunk, parts);
+        p[7] |= ((n.is_multiple_of(4) && (flags == 0 || inner.is_multiple_of(4))) as u32) << 2;
+        // One reading for both moments: a long row leaves the cache before a second one.
+        let stats = if parts > 1 { Some(self.aggregate_lines(a, &Aggregate::moments(rows, n))?) } else { None };
+        let stats = raw(stats.as_ref().unwrap_or(a));
         self.launch(NORM_APPLY, &[out.mem, raw(a), stats, raw(scale), raw(shift)], p, rows * parts);
-        Arc::new(out)
+        Some(Arc::new(out))
     }
 
     /// Planes of `from` placed at `at` of planes of `to`, with zeros around, or cut where `at` is

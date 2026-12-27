@@ -1,5 +1,5 @@
-//! Layer norm, RMS norm and softmax of `F16` and `BF16` without leaving the type, against plain loops
-//! in `f64` rounded once.
+//! Layer norm, group norm, RMS norm and softmax of `F32`, and of `F16` and `BF16` without leaving the type,
+//! against plain loops in `f64` rounded once.
 
 #[cfg(not(target_arch = "wasm32"))]
 use forja::Status;
@@ -28,7 +28,7 @@ fn devices() -> Vec<Device> {
 /// or 4 (which take the way through `F32`), and one row.
 const SHAPES: &[[usize; 2]] =
     &[[5, 8], [70, 64], [3, 256], [9, 264], [130, 1024], [2, 4104], [1, 20_000], [4, 12], [6, 30], [3, 7]];
-const TYPES: [DType; 2] = [DType::F16, DType::BF16];
+const TYPES: [DType; 3] = [DType::F16, DType::BF16, DType::F32];
 
 fn wide(t: &Tensor) -> Vec<f32> {
     t.to_dtype(DType::F32).to_vec()
@@ -39,7 +39,11 @@ fn check(what: &str, got: &Tensor, want: Vec<f64>, ty: DType) {
     assert_eq!(got.dtype(), ty, "{what}");
     let got = wide(got);
     assert_eq!(got.len(), want.len(), "{what}");
-    let (unit, least) = if ty == DType::F16 { (1.0 / 1024.0, 6e-8) } else { (1.0 / 128.0, 1e-37) };
+    let (unit, least) = match ty {
+        DType::F16 => (1.0 / 1024.0, 6e-8),
+        DType::BF16 => (1.0 / 128.0, 1e-37),
+        _ => (2e-6, 1e-37),
+    };
     for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
         // Terms near 0 may cancel, and then the error is that of the terms, in `f32`.
         let near = w.is_finite() && (g as f64 - w).abs() <= 1.01 * unit * w.abs() + least + 2e-6;
@@ -98,6 +102,38 @@ fn rows_match_f64() {
                 let layer = LayerNorm::new(n, &dev);
                 let y = no_grad(|| layer.forward(&x));
                 check(&what("LayerNorm"), &y, each(&|l| normalized(l, false, 1e-5)), ty);
+            }
+        }
+    }
+}
+
+/// Groups too long for one reading by a team, whose moments come from another launch, few and many, and
+/// with a mean far larger than the distances to it.
+#[test]
+fn long_groups_match_f64() {
+    for dev in devices() {
+        for &[n, groups, c, inner] in &[[1usize, 1, 2, 50_000], [2, 2, 6, 7001], [3, 32, 64, 5000], [1, 4, 4, 9973]] {
+            for far in [0.0, 100.0] {
+                let make = |seed: u64, shape: &[usize]| Tensor::randn(shape, &mut Rng::new(seed), &Device::cpu());
+                let x = &(&make(1, &[n, c, inner]) * 3.0) + far;
+                let (w, b) = (make(2, &[c]), make(3, &[c]));
+                let (vw, vb) = (w.to_vec(), b.to_vec());
+                let per = c / groups * inner;
+                let mut want: Vec<f64> = Vec::new();
+                for l in x.to_vec().chunks(per) {
+                    let l: Vec<f64> = l.iter().map(|&v| v as f64).collect();
+                    want.extend(normalized(&l, false, 1e-5));
+                }
+                for (e, v) in want.iter_mut().enumerate() {
+                    *v = *v * vw[e / inner % c] as f64 + vb[e / inner % c] as f64;
+                }
+                let [x, w, b] = [x, w, b].map(|t| t.to_device(&dev));
+                let got = forja::nn::group_norm_scaled(&x, groups, 1e-5, &w, &b).to_vec();
+                // Rounding 100 to `F32` already moves a distance of 3 by 1e-6 of itself.
+                let least = if far > 0.0 { 2e-5 } else { 4e-6 };
+                for (i, (&g, &v)) in got.iter().zip(&want).enumerate() {
+                    assert!((g as f64 - v).abs() <= least * (1.0 + v.abs()), "[{n}, {c}, {inner}] {far} on {dev:?}: value {i} is {g}, not {v}");
+                }
             }
         }
     }

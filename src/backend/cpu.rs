@@ -65,6 +65,8 @@ mod winograd;
 /// Below this many elements threads cost more than they save.
 const PAR: usize = 32 * 1024;
 const CHUNK: usize = 8 * 1024;
+/// Words that do not fit in the caches.
+const UNCACHED: usize = 8 << 20;
 /// From this many values a softmax writes its result past the caches: together with what it reads
 /// that is 40 MiB, more than they hold, so every line of the result would first be brought from
 /// memory to be overwritten. Swept on 34 MiB of caches: slower at 4 M values, faster at 6 M.
@@ -248,6 +250,17 @@ fn near_chunks<T: Send>(out: &mut [T], size: usize, f: impl Fn(usize, &mut [T]) 
     threads::spread(len.div_ceil(size), task);
 }
 
+/// [`near_chunks`] for cheap loops that read `words`. Above what the caches hold only the memory counts: a thread per
+/// core asks for it faster than two, and those that wait for the next loop start sooner than Rayon's.
+fn read_chunks<T: Send>(words: usize, out: &mut [T], size: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    if words < UNCACHED {
+        return near_chunks(out, size, f);
+    }
+    let (len, out) = (out.len(), Ptr(out.as_mut_ptr()));
+    // SAFETY: each task has its own chunk of `out`.
+    threads::run(len.div_ceil(size), |i| f(i, unsafe { out.part(i * size, size.min(len - i * size)) }));
+}
+
 /// Converts `len` elements between types of `size_of` 1, 2 or 4, in chunks.
 fn convert<A: Pod + Sync, B: Pod + Send>(
     a: &Buf,
@@ -294,10 +307,19 @@ fn fold_i32(
         if outer * n * inner < PAR {
             return body(0, out);
         }
+        if inner == 1 && n >= 2 * CHUNK {
+            // Long lines in parts, whose results fold in the same way.
+            let parts = n.div_ceil(CHUNK);
+            let mut each = vec![first; outer * parts];
+            read_chunks(outer * n, &mut each, 1, |i, y| {
+                let line = &a[i / parts * n..][..n];
+                y[0] = line[i % parts * CHUNK..].iter().take(CHUNK).fold(first, |m, &x| f(m, x));
+            });
+            let lines = out.iter_mut().zip(each.chunks_exact(parts));
+            return lines.for_each(|(o, each)| *o = each.iter().fold(first, |m, &x| f(m, x)));
+        }
         let size = (CHUNK / (n * inner).max(1)).max(1) * inner;
-        out.par_chunks_mut(size)
-            .enumerate()
-            .for_each(|(i, c)| body(i * size, c));
+        read_chunks(outer * n * inner, out, size, |i, c| body(i * size, c));
     })
 }
 
