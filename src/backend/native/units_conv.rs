@@ -3,7 +3,7 @@
 
 use super::cublas::{Dense, Types};
 use super::half::{dense, winograd_wins};
-use super::units::{kind, prelude, tensor_tile};
+use super::units::{TENSOR, kind, prelude};
 use super::*;
 
 const SOURCE: &str = include_str!("units_conv.c");
@@ -15,7 +15,9 @@ const WORK: usize = 1 << 20;
 fn by_lines(c: &Convolution, four: usize) -> bool {
     let values = c.kernel[2] * c.c;
     let shared = c.kernel[0] * c.kernel[1] > c.stride[0] * c.stride[1];
-    c.kernel[2] > 1 && shared && 2 * values.next_multiple_of(four) <= c.kernel[2] * c.c.next_multiple_of(four)
+    c.kernel[2] > 1
+        && shared
+        && 2 * values.next_multiple_of(four) <= c.kernel[2] * c.c.next_multiple_of(four)
 }
 
 impl Native {
@@ -48,7 +50,12 @@ impl Native {
     /// Whether [`Native::units_conv`] stores lines of windows for `F16` and `BF16` and beats cuDNN, which takes up to 1.65
     /// times as long. Not with one channel, nor with 32 filters: they fill half of a tile, and it took twice as long.
     pub(super) fn units_lines_pay(&self, c: &Convolution) -> bool {
-        !self.0.driver.wave_matrix() && c.groups == 1 && c.c >= 3 && by_lines(c, 8) && self.units_conv_pays(c) && c.out.next_multiple_of(64) * 3 <= c.out * 4
+        !self.0.driver.wave_matrix()
+            && c.groups == 1
+            && c.c >= 3
+            && by_lines(c, 8)
+            && self.units_conv_pays(c)
+            && c.out.next_multiple_of(64) * 3 <= c.out * 4
     }
 
     /// [`Backend::conv`] forward with operands of `types` and one group. `None` without tensor cores or
@@ -81,19 +88,19 @@ impl Native {
         let volume = depth * height * width;
         let groups = |words: usize| words.div_ceil(self.0.driver.group());
 
-        let shape = format!("{}_{}_{k1}_{across}{}", kind(types), c.c, if lines { "_lines" } else { "" });
+        let shape = format!(
+            "{}_{}_{k1}_{across}{}",
+            kind(types),
+            c.c,
+            if lines { "_lines" } else { "" }
+        );
         let defines = format!(
             "#define CHANNELS {}\n#define STORED {stored}\n#define K1 {k1}\n#define K2 {k2}\n#define ACROSS {across}\n",
             c.c
         );
         let make = |name: &str, text: &str| {
             let name = format!("units_{name}_{shape}");
-            let source = || {
-                format!(
-                    "{defines}{}\n{SOURCE}\n{text}({name})\n",
-                    prelude(types, 256)
-                )
-            };
+            let source = || format!("{defines}{}\n{SOURCE}\n{text}({name})\n", prelude(types));
             self.kernel_named(&name, |name| Kernel {
                 name: name.into(),
                 c: Some(source()),
@@ -101,7 +108,10 @@ impl Native {
             })
         };
         let (image, filters) = if lines {
-            (make("image", "IMAGE_LINES")?, make("filters", "FILTER_LINES")?)
+            (
+                make("image", "IMAGE_LINES")?,
+                make("filters", "FILTER_LINES")?,
+            )
         } else {
             (make("image", "IMAGE")?, make("filters", "FILTERS")?)
         };
@@ -110,9 +120,10 @@ impl Native {
                 rows: 64,
                 cols: 256,
                 team: 256,
+                items: 256,
             }
         } else {
-            tensor_tile(c.n, c.out, plane)
+            TENSOR
         };
         let prefix = if wave { "wave" } else { "units" };
         let name = format!("{prefix}_windows_{}_{}_{shape}", tile.rows, tile.cols);
@@ -121,7 +132,7 @@ impl Native {
                 let body = include_str!("wave_conv.c");
                 let source = format!(
                     "{defines}{}\n{}\n#define CONV {name}\n{body}",
-                    prelude(types, 256),
+                    prelude(types),
                     include_str!("wave.c")
                 );
                 return Kernel {
@@ -131,10 +142,7 @@ impl Native {
                 };
             }
             let text = tile.text(name, [true; 2]);
-            let c = format!(
-                "#define WINDOWS\n{defines}{}\n{text}\n",
-                prelude(types, tile.team)
-            );
+            let c = format!("#define WINDOWS\n{defines}{}\n{text}\n", prelude(types));
             Kernel {
                 name: name.into(),
                 c: Some(c),
@@ -148,10 +156,25 @@ impl Native {
         let at_once = if lines { 4 } else { 1 };
         let before = c.padding.map(|p| p.0);
         let p = [
-            words / at_once, volume, width, height, c.size[2], c.size[1], c.size[0], before[2], before[1],
-            before[0], c.stride[2], c.dilation[2],
+            words / at_once,
+            volume,
+            width,
+            height,
+            c.size[2],
+            c.size[1],
+            c.size[0],
+            before[2],
+            before[1],
+            before[0],
+            c.stride[2],
+            c.dilation[2],
         ];
-        self.launch(image, &[turned.mem, raw(x)], params(p), groups(words / at_once));
+        self.launch(
+            image,
+            &[turned.mem, raw(x)],
+            params(p),
+            groups(words / at_once),
+        );
         let words = c.out * k / per;
         let rows = self.alloc(words);
         self.launch(
@@ -176,7 +199,11 @@ impl Native {
         let to = dense(out.mem, c.out, plane, false);
         let [_, down, along] = c.windows()?;
         let [deep, high, wide] = [height * width, width, 1].map(|v| v * stored);
-        let steps = [c.stride[0] * deep, c.stride[1] * high, if lines { wide } else { c.stride[2] * wide }];
+        let steps = [
+            c.stride[0] * deep,
+            c.stride[1] * high,
+            if lines { wide } else { c.stride[2] * wide },
+        ];
         let taps = [
             c.dilation[0] * deep,
             c.dilation[1] * high,

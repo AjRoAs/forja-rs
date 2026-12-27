@@ -107,7 +107,11 @@ impl Gpu {
             None
         };
         // Two `BF16` values share a word, which different groups would write in rows of an odd length.
-        let made = if to == DType::BF16 && plane % 2 == 1 { DType::F32 } else { to };
+        let made = if to == DType::BF16 && plane % 2 == 1 {
+            DType::F32
+        } else {
+            to
+        };
         let len = c.n * c.out * plane;
         let Shape {
             subgroups,
@@ -423,9 +427,15 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     // An invocation writes whole words.
     let (per, write) = if to == DType::BF16 {
         let [a, b] = [0, 1].map(|i| format!("bf16_bits(bitcast<u32>({}))", value(i)));
-        (2, format!("o[(to + row * n + col) / 2u] = {a} | ({b} << 16u);"))
+        (
+            2,
+            format!("o[(to + row * n + col) / 2u] = {a} | ({b} << 16u);"),
+        )
     } else {
-        (1, format!("o[to + row * n + col] = {narrow}({});", value(0)))
+        (
+            1,
+            format!("o[to + row * n + col] = {narrow}({});", value(0)),
+        )
     };
     for d in 0..down {
         for c in 0..across {

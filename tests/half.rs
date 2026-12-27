@@ -42,14 +42,25 @@ fn exact(t: &Tensor) -> Tensor {
 /// itself. Infinities and NaN have to be the same.
 fn check(what: &str, got: &Tensor, want: &Tensor, size: &Tensor, sums: f64, own: f64) {
     assert_eq!(got.shape(), want.shape(), "{what}");
-    let (got, want, size) = (exact(got).to_vec_f64(), want.to_vec_f64(), size.to_vec_f64());
+    let (got, want, size) = (
+        exact(got).to_vec_f64(),
+        want.to_vec_f64(),
+        size.to_vec_f64(),
+    );
     for (i, (&g, (&w, &s))) in got.iter().zip(want.iter().zip(&size)).enumerate() {
         if !w.is_finite() {
-            assert!(g == w || g.is_nan() && w.is_nan(), "{what} at {i}: {g} for {w}");
+            assert!(
+                g == w || g.is_nan() && w.is_nan(),
+                "{what} at {i}: {g} for {w}"
+            );
             continue;
         }
         let limit = sums * s + own * w.abs() + 1e-30;
-        assert!((g - w).abs() <= limit, "{what} at {i}: {g} for {w}, {:.1e} of {s}", (g - w).abs() / s);
+        assert!(
+            (g - w).abs() <= limit,
+            "{what} at {i}: {g} for {w}, {:.1e} of {s}",
+            (g - w).abs() / s
+        );
     }
 }
 
@@ -63,7 +74,9 @@ fn alone() -> std::sync::MutexGuard<'static, ()> {
 /// axis and keep what they have so far in the type of the result; the rest adds up in `F32`.
 fn sums(dev: &Device, ty: DType) -> f64 {
     // The name also tells it of a device behind a server.
-    let library = ["(CUDA)", "(HIP)"].iter().any(|api| dev.name().contains(api));
+    let library = ["(CUDA)", "(HIP)"]
+        .iter()
+        .any(|api| dev.name().contains(api));
     if library { unit(ty).max(2e-6) } else { 4e-6 }
 }
 
@@ -89,7 +102,14 @@ fn product_case(what: &str, a: &Tensor, b: &Tensor, [ta, tb]: [bool; 2], sums: f
     };
     let (ea, eb) = (turn(&exact(a), ta), turn(&exact(b), tb));
     assert_eq!(y.dtype(), a.dtype(), "{what}");
-    check(what, &y, &ea.matmul(&eb), &ea.abs().matmul(&eb.abs()), sums, unit(a.dtype()));
+    check(
+        what,
+        &y,
+        &ea.matmul(&eb),
+        &ea.abs().matmul(&eb.abs()),
+        sums,
+        unit(a.dtype()),
+    );
 }
 
 const SHAPES: [[usize; 4]; 9] = [
@@ -141,7 +161,15 @@ fn tf32_keeps_three_digits_and_is_off_at_first() {
             let b = Tensor::randn(&sides(k, n, flips[1]), &mut rng, &dev);
             let what = format!("{batch}x{m}x{k}x{n} {flips:?} on {}", dev.name());
             product_case(&what, &a, &b, flips, sums(&dev, a.dtype()));
-            with_tf32(&dev, || product_case(&format!("TF32 {what}"), &a, &b, flips, 2.5 * unit(DType::F16)));
+            with_tf32(&dev, || {
+                product_case(
+                    &format!("TF32 {what}"),
+                    &a,
+                    &b,
+                    flips,
+                    2.5 * unit(DType::F16),
+                )
+            });
         }
     }
 }
@@ -164,7 +192,14 @@ fn a_command_line_turns_tf32_on() {
         assert!(!dev.tf32());
         let what = setup("tf32");
         assert_eq!(dev.tf32(), can, "{what}");
-        assert!(what.contains(if can { "products in TF32" } else { "products in F32" }), "{what}");
+        assert!(
+            what.contains(if can {
+                "products in TF32"
+            } else {
+                "products in F32"
+            }),
+            "{what}"
+        );
         dev.set_tf32(false);
     }
 }
@@ -179,14 +214,37 @@ fn every_row_keeps_its_scale() {
     for dev in devices() {
         let grown = |len: usize, axis: usize, rng: &mut Rng| {
             let shape = if axis == 0 { [len, k] } else { [k, len] };
-            let powers = (0..len).map(|i| if i % 7 == 6 { 0.0 } else { 10f32.powi(i as i32 % 31 - 15) }).collect();
-            let powers = Tensor::from_vec(powers, &if axis == 0 { [len, 1] } else { [1, len] }, &dev);
+            let powers = (0..len)
+                .map(|i| {
+                    if i % 7 == 6 {
+                        0.0
+                    } else {
+                        10f32.powi(i as i32 % 31 - 15)
+                    }
+                })
+                .collect();
+            let powers =
+                Tensor::from_vec(powers, &if axis == 0 { [len, 1] } else { [1, len] }, &dev);
             &Tensor::randn(&shape, rng, &dev) * &powers
         };
         let (a, b) = (grown(m, 0, &mut rng), grown(n, 1, &mut rng));
         let what = format!("rows of all sizes on {}", dev.name());
-        product_case(&format!("BF16 {what}"), &a.to_dtype(DType::BF16), &b.to_dtype(DType::BF16), [false; 2], sums(&dev, DType::BF16));
-        with_tf32(&dev, || product_case(&format!("TF32 {what}"), &a, &b, [false; 2], 2.5 * unit(DType::F16)));
+        product_case(
+            &format!("BF16 {what}"),
+            &a.to_dtype(DType::BF16),
+            &b.to_dtype(DType::BF16),
+            [false; 2],
+            sums(&dev, DType::BF16),
+        );
+        with_tf32(&dev, || {
+            product_case(
+                &format!("TF32 {what}"),
+                &a,
+                &b,
+                [false; 2],
+                2.5 * unit(DType::F16),
+            )
+        });
     }
 }
 
@@ -207,13 +265,27 @@ fn a_late_value_sets_the_scale() {
             let b = &Tensor::randn(&[k, n], &mut rng, &dev) * &spike(&[k, 1]);
             // By rows and by columns, both operands.
             for flips in [[false, false], [true, true]] {
-                let turn = |t: &Tensor, flip: bool| if flip { t.transpose(0, 1) + 0.0 } else { t.clone() };
+                let turn = |t: &Tensor, flip: bool| {
+                    if flip {
+                        t.transpose(0, 1) + 0.0
+                    } else {
+                        t.clone()
+                    }
+                };
                 let (a, b) = (turn(&a, flips[0]), turn(&b, flips[1]));
                 let what = format!("{at} {flips:?} on {}", dev.name());
                 let half = [&a, &b].map(|t| t.to_dtype(DType::BF16));
-                product_case(&format!("BF16 {what}"), &half[0], &half[1], flips, sums(&dev, DType::BF16));
+                product_case(
+                    &format!("BF16 {what}"),
+                    &half[0],
+                    &half[1],
+                    flips,
+                    sums(&dev, DType::BF16),
+                );
                 let limit = 2.5 * unit(DType::F16);
-                with_tf32(&dev, || product_case(&format!("TF32 {what}"), &a, &b, flips, limit));
+                with_tf32(&dev, || {
+                    product_case(&format!("TF32 {what}"), &a, &b, flips, limit)
+                });
             }
         }
     }
@@ -231,8 +303,20 @@ fn infinities_and_nan_stay_in_their_row() {
             a[299 * 260 + 259] = f32::NEG_INFINITY;
             let a = Tensor::from_vec(a, &[300, 260], &dev).to_dtype(ty);
             let b = Tensor::randn(&[260, 290], &mut rng, &dev).to_dtype(ty);
-            let limit = if ty == DType::F32 { 2.5 * unit(DType::F16) } else { sums(&dev, ty) };
-            with_tf32(&dev, || product_case(&format!("{ty:?} on {}", dev.name()), &a, &b, [false; 2], limit));
+            let limit = if ty == DType::F32 {
+                2.5 * unit(DType::F16)
+            } else {
+                sums(&dev, ty)
+            };
+            with_tf32(&dev, || {
+                product_case(
+                    &format!("{ty:?} on {}", dev.name()),
+                    &a,
+                    &b,
+                    [false; 2],
+                    limit,
+                )
+            });
         }
     }
 }
@@ -249,7 +333,12 @@ fn empty_products_and_convolutions() {
             let y = zeros(&[0, 2, 8, 8]).conv2d(&zeros(&[4, 2, 3, 3]), 1, 1);
             assert_eq!((y.shape(), y.dtype()), (&[0, 4, 8, 8][..], ty));
         }
-        assert_eq!(Tensor::zeros(&[0], &dev).dot(&Tensor::zeros(&[0], &dev)).item(), 0.0);
+        assert_eq!(
+            Tensor::zeros(&[0], &dev)
+                .dot(&Tensor::zeros(&[0], &dev))
+                .item(),
+            0.0
+        );
     }
 }
 
@@ -258,16 +347,56 @@ fn empty_products_and_convolutions() {
 fn convolutions() -> Vec<(&'static str, Vec<usize>, Vec<usize>, ConvOptions)> {
     let o = ConvOptions::default;
     vec![
-        ("3x3", vec![2, 33, 40, 37], vec![70, 33, 3, 3], o().padding(&[1, 1])),
+        (
+            "3x3",
+            vec![2, 33, 40, 37],
+            vec![70, 33, 3, 3],
+            o().padding(&[1, 1]),
+        ),
         ("3x3 small", vec![1, 3, 9, 7], vec![5, 3, 3, 3], o()),
         ("1x1", vec![3, 65, 50, 41], vec![67, 65, 1, 1], o()),
-        ("1x1 stride 2", vec![3, 65, 90, 81], vec![67, 65, 1, 1], o().stride(&[2, 2])),
-        ("7x5 stride 2x3", vec![2, 9, 200, 151], vec![31, 9, 7, 5], o().padding(&[3, 2]).stride(&[2, 3])),
-        ("dilated 2x3", vec![2, 33, 60, 47], vec![40, 33, 3, 3], o().padding(&[2, 3]).dilation(&[2, 3])),
-        ("groups", vec![2, 48, 60, 61], vec![96, 16, 3, 3], o().padding(&[1, 1]).groups(3)),
-        ("depthwise", vec![2, 60, 81, 80], vec![60, 1, 7, 7], o().padding(&[3, 3]).groups(60)),
-        ("1 axis", vec![3, 65, 801], vec![90, 65, 5], o().padding(&[2]).stride(&[2])),
-        ("3 axes", vec![2, 7, 11, 40, 39], vec![37, 7, 3, 3, 2], o().padding(&[1, 1, 0]).stride(&[1, 2, 1])),
+        (
+            "1x1 stride 2",
+            vec![3, 65, 90, 81],
+            vec![67, 65, 1, 1],
+            o().stride(&[2, 2]),
+        ),
+        (
+            "7x5 stride 2x3",
+            vec![2, 9, 200, 151],
+            vec![31, 9, 7, 5],
+            o().padding(&[3, 2]).stride(&[2, 3]),
+        ),
+        (
+            "dilated 2x3",
+            vec![2, 33, 60, 47],
+            vec![40, 33, 3, 3],
+            o().padding(&[2, 3]).dilation(&[2, 3]),
+        ),
+        (
+            "groups",
+            vec![2, 48, 60, 61],
+            vec![96, 16, 3, 3],
+            o().padding(&[1, 1]).groups(3),
+        ),
+        (
+            "depthwise",
+            vec![2, 60, 81, 80],
+            vec![60, 1, 7, 7],
+            o().padding(&[3, 3]).groups(60),
+        ),
+        (
+            "1 axis",
+            vec![3, 65, 801],
+            vec![90, 65, 5],
+            o().padding(&[2]).stride(&[2]),
+        ),
+        (
+            "3 axes",
+            vec![2, 7, 11, 40, 39],
+            vec![37, 7, 3, 3, 2],
+            o().padding(&[1, 1, 0]).stride(&[1, 2, 1]),
+        ),
     ]
 }
 
@@ -278,15 +407,42 @@ fn passes(what: &str, x: &Tensor, w: &Tensor, o: &ConvOptions, sums: f64) {
     let own = unit(x.dtype());
     let y = no_grad(|| x.conv(w, o));
     assert_eq!(y.dtype(), x.dtype(), "{what}");
-    check(what, &y, &ex.conv(&ew, o), &ex.abs().conv(&ew.abs(), o), sums, own);
+    check(
+        what,
+        &y,
+        &ex.conv(&ew, o),
+        &ex.abs().conv(&ew.abs(), o),
+        sums,
+        own,
+    );
     let ey = exact(&y);
     let g = y.conv_input_grad(w, size, o);
     assert_eq!(g.dtype(), x.dtype(), "{what}");
-    let want = [ey.conv_input_grad(&ew, size, o), ey.abs().conv_input_grad(&ew.abs(), size, o)];
-    check(&format!("image of {what}"), &g, &want[0], &want[1], sums, own);
+    let want = [
+        ey.conv_input_grad(&ew, size, o),
+        ey.abs().conv_input_grad(&ew.abs(), size, o),
+    ];
+    check(
+        &format!("image of {what}"),
+        &g,
+        &want[0],
+        &want[1],
+        sums,
+        own,
+    );
     let g = x.conv_weight_grad(&y, kernel, o);
-    let want = [ex.conv_weight_grad(&ey, kernel, o), ex.abs().conv_weight_grad(&ey.abs(), kernel, o)];
-    check(&format!("kernel of {what}"), &g, &want[0], &want[1], sums, own);
+    let want = [
+        ex.conv_weight_grad(&ey, kernel, o),
+        ex.abs().conv_weight_grad(&ey.abs(), kernel, o),
+    ];
+    check(
+        &format!("kernel of {what}"),
+        &g,
+        &want[0],
+        &want[1],
+        sums,
+        own,
+    );
 }
 
 #[test]
@@ -304,7 +460,15 @@ fn convolutions_keep_their_type_and_digits() {
             }
             // The transforms of Winograd lose a digit.
             passes(&format!("{name} on {}", dev.name()), &x, &w, &o, 2e-5);
-            with_tf32(&dev, || passes(&format!("{name} TF32 on {}", dev.name()), &x, &w, &o, 3.0 * unit(DType::F16)));
+            with_tf32(&dev, || {
+                passes(
+                    &format!("{name} TF32 on {}", dev.name()),
+                    &x,
+                    &w,
+                    &o,
+                    3.0 * unit(DType::F16),
+                )
+            });
         }
     }
 }
@@ -322,8 +486,12 @@ fn convolutions_repeat_bit_for_bit() {
             let w = Tensor::randn(&[48, 49, 3, 3], &mut rng, &dev).to_dtype(ty);
             let run = || {
                 let y = no_grad(|| x.conv(&w, &o));
-                let grads = [y.conv_input_grad(&w, &[34, 35], &o), x.conv_weight_grad(&y, &[3, 3], &o)];
-                let bits = |t: &Tensor| t.to_vec().into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                let grads = [
+                    y.conv_input_grad(&w, &[34, 35], &o),
+                    x.conv_weight_grad(&y, &[3, 3], &o),
+                ];
+                let bits =
+                    |t: &Tensor| t.to_vec().into_iter().map(f32::to_bits).collect::<Vec<_>>();
                 [bits(&y), bits(&grads[0]), bits(&grads[1])]
             };
             let first = run();
@@ -341,8 +509,12 @@ fn convolutions_in_half_precision_have_gradients() {
     for dev in devices() {
         for ty in HALVES {
             let o = ConvOptions::default().padding(&[1, 1]);
-            let x = Tensor::randn(&[2, 6, 20, 19], &mut rng, &dev).to_dtype(ty).requires_grad();
-            let w = Tensor::randn(&[8, 6, 3, 3], &mut rng, &dev).to_dtype(ty).requires_grad();
+            let x = Tensor::randn(&[2, 6, 20, 19], &mut rng, &dev)
+                .to_dtype(ty)
+                .requires_grad();
+            let w = Tensor::randn(&[8, 6, 3, 3], &mut rng, &dev)
+                .to_dtype(ty)
+                .requires_grad();
             let y = x.conv(&w, &o);
             let ones = Tensor::ones(y.shape(), &dev).to_dtype(ty);
             let grads = y.sum().backward();
@@ -353,7 +525,14 @@ fn convolutions_in_half_precision_have_gradients() {
                 let got = grads.get(t).unwrap();
                 assert_eq!(got.dtype(), ty);
                 let want = exact(&want);
-                check(&format!("{ty:?} on {}", dev.name()), got, &want, &want.abs(), 0.0, 4.0 * unit(ty));
+                check(
+                    &format!("{ty:?} on {}", dev.name()),
+                    got,
+                    &want,
+                    &want.abs(),
+                    0.0,
+                    4.0 * unit(ty),
+                );
             }
         }
     }
@@ -365,9 +544,14 @@ fn convolutions_in_half_precision_have_gradients() {
 fn dark_regions_keep_their_digits() {
     let _alone = alone();
     let mut rng = Rng::new(7);
-    for dev in devices().into_iter().filter(|d| d.half_products(DType::F16)) {
+    for dev in devices()
+        .into_iter()
+        .filter(|d| d.half_products(DType::F16))
+    {
         let (h, w) = (61, 64);
-        let light = (0..h * w).map(|i| if i % w < 30 { 1e-9 } else { 1.0 }).collect();
+        let light = (0..h * w)
+            .map(|i| if i % w < 30 { 1e-9 } else { 1.0 })
+            .collect();
         let light = Tensor::from_vec(light, &[1, 1, h, w], &dev);
         let mut x = (&Tensor::randn(&[2, 40, h, w], &mut rng, &dev) * &light).to_vec();
         x[5 * h * w + 33] = f32::NAN;
@@ -381,7 +565,14 @@ fn dark_regions_keep_their_digits() {
             // With a stride, or else Winograd would mix the values of a tile.
             let y = with_tf32(&dev, || no_grad(|| x.conv(&k, &o)));
             let what = format!("{ty:?} on {}", dev.name());
-            check(&what, &y, &ex.conv(&ek, &o), &ex.abs().conv(&ek.abs(), &o), sums, unit(ty));
+            check(
+                &what,
+                &y,
+                &ex.conv(&ek, &o),
+                &ex.abs().conv(&ek.abs(), &o),
+                sums,
+                unit(ty),
+            );
         }
     }
 }
@@ -407,16 +598,46 @@ fn vectors_and_matrices() {
             let what = format!("{batch}x{count}x{k} on {}", dev.name());
             let turned = matrix.transpose(1, 2) + 0.0;
             let row = vector.transpose(1, 2) + 0.0;
-            product_case(&format!("rows {what}"), &matrix, &vector, [false, false], 1e-6);
-            product_case(&format!("columns {what}"), &turned, &vector, [true, false], 1e-6);
-            product_case(&format!("by columns {what}"), &row, &turned, [false, false], 1e-6);
-            product_case(&format!("by rows {what}"), &row, &matrix, [false, true], 1e-6);
+            product_case(
+                &format!("rows {what}"),
+                &matrix,
+                &vector,
+                [false, false],
+                1e-6,
+            );
+            product_case(
+                &format!("columns {what}"),
+                &turned,
+                &vector,
+                [true, false],
+                1e-6,
+            );
+            product_case(
+                &format!("by columns {what}"),
+                &row,
+                &turned,
+                [false, false],
+                1e-6,
+            );
+            product_case(
+                &format!("by rows {what}"),
+                &row,
+                &matrix,
+                [false, true],
+                1e-6,
+            );
         }
         // A NaN only reaches its own sum.
         let mut m = Tensor::randn(&[300, 1021], &mut rng, &dev).to_vec();
         m[17 * 1021 + 1020] = f32::NAN;
         let m = Tensor::from_vec(m, &[300, 1021], &dev);
-        product_case("NaN", &m, &Tensor::randn(&[1021, 1], &mut rng, &dev), [false; 2], 1e-6);
+        product_case(
+            "NaN",
+            &m,
+            &Tensor::randn(&[1021, 1], &mut rng, &dev),
+            [false; 2],
+            1e-6,
+        );
     }
 }
 
@@ -430,10 +651,23 @@ fn dot_products_and_their_gradients() {
             let y = a.dot(&b);
             let (ea, eb) = (exact(&a), exact(&b));
             let size = (&ea * &eb).abs().sum();
-            check(&format!("{n} on {}", dev.name()), &y, &(&ea * &eb).sum(), &size, 1e-6, 0.0);
+            check(
+                &format!("{n} on {}", dev.name()),
+                &y,
+                &(&ea * &eb).sum(),
+                &size,
+                1e-6,
+                0.0,
+            );
             let grads = (&y * 2.0).backward();
-            assert_eq!(grads.get(&a).unwrap().to_vec(), (&b.detach() * 2.0).to_vec());
-            assert_eq!(grads.get(&b).unwrap().to_vec(), (&a.detach() * 2.0).to_vec());
+            assert_eq!(
+                grads.get(&a).unwrap().to_vec(),
+                (&b.detach() * 2.0).to_vec()
+            );
+            assert_eq!(
+                grads.get(&b).unwrap().to_vec(),
+                (&a.detach() * 2.0).to_vec()
+            );
         }
     }
 }
@@ -450,14 +684,23 @@ fn slices_of_half_precision() {
             for (start, len) in [(0, 1), (0, 7), (1, 1), (2, 3), (1, 5), (6, 1)] {
                 let y = x.narrow(0, start, len);
                 assert_eq!((y.dtype(), y.shape()), (ty, &[len, 9][..]));
-                assert_eq!(y.to_vec(), all[start * 9..][..len * 9], "{start}+{len} {ty:?} on {}", dev.name());
+                assert_eq!(
+                    y.to_vec(),
+                    all[start * 9..][..len * 9],
+                    "{start}+{len} {ty:?} on {}",
+                    dev.name()
+                );
                 let flat = x.reshape(&[63]).narrow(0, start, len);
                 assert_eq!(flat.to_vec(), all[start..][..len]);
             }
         }
-        let x = Tensor::randn(&[8, 3], &mut rng, &dev).to_dtype(DType::F16).requires_grad();
+        let x = Tensor::randn(&[8, 3], &mut rng, &dev)
+            .to_dtype(DType::F16)
+            .requires_grad();
         let g = x.narrow(0, 2, 3).sum().backward().get(&x).unwrap().clone();
-        let want: Vec<f32> = (0..24).map(|i| if (6..15).contains(&i) { 1.0 } else { 0.0 }).collect();
+        let want: Vec<f32> = (0..24)
+            .map(|i| if (6..15).contains(&i) { 1.0 } else { 0.0 })
+            .collect();
         assert_eq!((g.dtype(), g.to_vec()), (DType::F16, want));
     }
 }
@@ -483,15 +726,28 @@ fn the_fast_way_is_taken_without_asking() {
             let run = || no_grad(|| (a.matmul_t(&a), x.conv(&k, &o)));
             let (_, report) = Profile::new(&dev).run(run).unwrap();
             let report = report.to_string();
-            let own = ["matmul 8", "matmul 4", "conv_", "wino", "product_", "unpack"];
-            let slow: Vec<&str> = report.lines().filter(|l| own.iter().any(|o| l.contains(o))).collect();
-            assert!(slow.is_empty(), "{ty:?} on {}: {slow:?} in\n{report}", dev.name());
+            let own = [
+                "matmul 8", "matmul 4", "conv_", "wino", "product_", "unpack",
+            ];
+            let slow: Vec<&str> = report
+                .lines()
+                .filter(|l| own.iter().any(|o| l.contains(o)))
+                .collect();
+            assert!(
+                slow.is_empty(),
+                "{ty:?} on {}: {slow:?} in\n{report}",
+                dev.name()
+            );
         }
         if dev.id().starts_with("gpu:") {
             let a = Tensor::randn(&[2, 128, 208], &mut rng, &dev).to_dtype(DType::F16);
             let b = Tensor::randn(&[2, 208, 144], &mut rng, &dev).to_dtype(DType::F16);
             let (_, report) = Profile::new(&dev).run(|| a.matmul(&b)).unwrap();
-            let copies = report.kernels.iter().filter(|k| k.kernel.starts_with("units_vectors")).count();
+            let copies = report
+                .kernels
+                .iter()
+                .filter(|k| k.kernel.starts_with("units_vectors"))
+                .count();
             assert_eq!(copies, 2, "{report}");
         }
         // Large enough for TF32 to be the fastest everywhere.
@@ -512,11 +768,30 @@ fn products_of_whole_numbers_are_exact() {
     let _alone = alone();
     let mut rng = Rng::new(77);
     let cpu = Device::cpu();
-    let mut whole = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu).round().clamp(-1.0, 1.0);
-    let sizes = [[1, 1500, 130, 1411], [1, 37, 3001, 50], [3, 129, 70, 257], [1, 512, 256, 512], [2, 133, 1040, 257], [2, 128, 208, 144], [2, 16, 1024, 8], [1, 1, 40, 900]];
+    let mut whole = |shape: &[usize]| {
+        Tensor::randn(shape, &mut rng, &cpu)
+            .round()
+            .clamp(-1.0, 1.0)
+    };
+    let sizes = [
+        [1, 1500, 130, 1411],
+        [1, 37, 3001, 50],
+        [3, 129, 70, 257],
+        [1, 512, 256, 512],
+        [2, 133, 1040, 257],
+        [2, 128, 208, 144],
+        [2, 16, 1024, 8],
+        [1, 1, 40, 900],
+    ];
     for [batch, m, k, n] in sizes {
         for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
-            let side = |rows: usize, cols: usize, t: bool| if t { [batch, cols, rows] } else { [batch, rows, cols] };
+            let side = |rows: usize, cols: usize, t: bool| {
+                if t {
+                    [batch, cols, rows]
+                } else {
+                    [batch, rows, cols]
+                }
+            };
             let (a, b) = (whole(&side(m, k, ta)), whole(&side(k, n, tb)));
             let want = a.matmul_transposed(&b, ta, tb).to_vec();
             for dev in devices() {
@@ -528,9 +803,17 @@ fn products_of_whole_numbers_are_exact() {
                     let got = a.matmul_transposed(&b, ta, tb);
                     dev.set_tf32(false);
                     let got = got.to_dtype(DType::F32).to_vec();
-                    let off = got.iter().zip(&want).position(|(x, y)| x.is_nan() || (x - y).abs() > 1e-3);
+                    let off = got
+                        .iter()
+                        .zip(&want)
+                        .position(|(x, y)| x.is_nan() || (x - y).abs() > 1e-3);
                     let at = off.map(|i| (i, got[i], want[i]));
-                    assert_eq!(at, None, "{batch}x{m}x{k}x{n} {ta} {tb} {ty:?} on {}", dev.name());
+                    assert_eq!(
+                        at,
+                        None,
+                        "{batch}x{m}x{k}x{n} {ta} {tb} {ty:?} on {}",
+                        dev.name()
+                    );
                 }
             }
         }
@@ -544,17 +827,36 @@ fn transposed_convolutions_of_whole_numbers() {
     let _alone = alone();
     let mut rng = Rng::new(78);
     let cpu = Device::cpu();
-    let mut whole = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu).round().clamp(-1.0, 1.0);
+    let mut whole = |shape: &[usize]| {
+        Tensor::randn(shape, &mut rng, &cpu)
+            .round()
+            .clamp(-1.0, 1.0)
+    };
     let cases: [(&[usize], &[usize], ConvOptions); 3] = [
-        (&[2, 64, 1501], &[64, 32, 16], ConvOptions::default().stride(&[8]).padding(&[4])),
-        (&[2, 64, 35, 37], &[64, 48, 4, 4], ConvOptions::default().stride(&[2, 2]).padding(&[1, 1])),
-        (&[2, 64, 35, 37], &[64, 24, 5, 7], ConvOptions::default().stride(&[2, 3])),
+        (
+            &[2, 64, 1501],
+            &[64, 32, 16],
+            ConvOptions::default().stride(&[8]).padding(&[4]),
+        ),
+        (
+            &[2, 64, 35, 37],
+            &[64, 48, 4, 4],
+            ConvOptions::default().stride(&[2, 2]).padding(&[1, 1]),
+        ),
+        (
+            &[2, 64, 35, 37],
+            &[64, 24, 5, 7],
+            ConvOptions::default().stride(&[2, 3]),
+        ),
     ];
     for (x, w, o) in cases {
         let (x, w) = (whole(x), whole(w));
         let slope = whole(x.conv_transpose(&w, &o).shape());
         let run = |d: &Device| {
-            let (x, w) = (x.to_device(d).requires_grad(), w.to_device(d).requires_grad());
+            let (x, w) = (
+                x.to_device(d).requires_grad(),
+                w.to_device(d).requires_grad(),
+            );
             let y = x.conv_transpose(&w, &o);
             let g = y.backward_with(&slope.to_device(d));
             [&y, g.get(&x).unwrap(), g.get(&w).unwrap()].map(|t| t.to_vec())
@@ -562,8 +864,14 @@ fn transposed_convolutions_of_whole_numbers() {
         let want = run(&cpu);
         for d in devices() {
             for (mode, got) in [("exact", run(&d)), ("TF32", with_tf32(&d, || run(&d)))] {
-                for (what, (got, want)) in ["result", "image", "kernel"].iter().zip(got.iter().zip(&want)) {
-                    let off = got.iter().zip(want).position(|(a, b)| a.is_nan() || (a - b).abs() > 0.05);
+                for (what, (got, want)) in ["result", "image", "kernel"]
+                    .iter()
+                    .zip(got.iter().zip(&want))
+                {
+                    let off = got
+                        .iter()
+                        .zip(want)
+                        .position(|(a, b)| a.is_nan() || (a - b).abs() > 0.05);
                     let at = off.map(|i| (i, got[i], want[i]));
                     assert_eq!(at, None, "{what} of {:?} {mode} on {}", w.shape(), d.name());
                 }
@@ -582,30 +890,69 @@ fn quantized_weights_in_tf32() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(31);
     let types = [
-        Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4K, Q5K, Q6K, Q2K, Q3K, IQ4_NL, IQ4_XS, MXFP4, TQ1_0, TQ2_0, IQ1_S, IQ1_M, IQ2_XXS,
-        IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+        Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4K, Q5K, Q6K, Q2K, Q3K, IQ4_NL, IQ4_XS, MXFP4, TQ1_0, TQ2_0,
+        IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
     ];
     for ty in types {
-        let ks: &[usize] = if ty.block().0 == 32 { &[32, 1056] } else { &[256, 1280] };
+        let ks: &[usize] = if ty.block().0 == 32 {
+            &[32, 1056]
+        } else {
+            &[256, 1280]
+        };
         for (&k, size) in ks.iter().zip([1.0f32, 3e4]) {
             // Rows of weights of very different sizes.
-            let sizes = Tensor::from_vec((0..37).map(|i| size * 0.5f32.powi(i % 9)).collect(), &[37, 1], &cpu);
+            let sizes = Tensor::from_vec(
+                (0..37).map(|i| size * 0.5f32.powi(i % 9)).collect(),
+                &[37, 1],
+                &cpu,
+            );
             let w = &Tensor::randn(&[37, k], &mut rng, &cpu) * &sizes;
-            let w = if ty.needs_importance() { w.quantize(ty, Some(&vec![1.0; k])) } else { w.to_dtype(ty) };
+            let w = if ty.needs_importance() {
+                w.quantize(ty, Some(&vec![1.0; k]))
+            } else {
+                w.to_dtype(ty)
+            };
             // The number of rows chooses the kernel, and a driver takes seconds to compile each one.
             let all = matches!(ty, Q8_0 | Q2K | MXFP4 | IQ2_S);
-            for &m in if all { &[9, 16, 33, 70, 200][..] } else { &[20] } {
-                let sizes = Tensor::from_vec((0..m).map(|i| 10f32.powi(i as i32 % 40 - 20)).collect(), &[m, 1], &cpu);
+            for &m in if all {
+                &[9, 16, 33, 70, 200][..]
+            } else {
+                &[20]
+            } {
+                let sizes = Tensor::from_vec(
+                    (0..m).map(|i| 10f32.powi(i as i32 % 40 - 20)).collect(),
+                    &[m, 1],
+                    &cpu,
+                );
                 let x = &Tensor::randn(&[m, k], &mut rng, &cpu) * &sizes;
                 let wide = exact(&w.to_dtype(F32)).transpose(-1, -2);
                 let (want, sum) = (exact(&x).matmul(&wide), exact(&x).abs().matmul(&wide.abs()));
                 for dev in devices().into_iter().filter(|d| d.id().starts_with("gpu")) {
                     let (x, w) = (x.to_device(&dev), w.to_device(&dev));
-                    let run = || forja::profile::Profile::new(&dev).run(|| x.matmul_t(&w)).unwrap();
+                    let run = || {
+                        forja::profile::Profile::new(&dev)
+                            .run(|| x.matmul_t(&w))
+                            .unwrap()
+                    };
                     let (y, report) = with_tf32(&dev, run);
-                    let units = report.kernels.iter().any(|k| k.kernel.starts_with("packed_units"));
-                    assert_eq!(units, dev.half_products(F16), "{ty:?} x{m} on {}", dev.name());
-                    check(&format!("{ty:?} {m}x{k} on {}", dev.name()), &y, &want, &sum, 2.5 * unit(F16), 0.0);
+                    let units = report
+                        .kernels
+                        .iter()
+                        .any(|k| k.kernel.starts_with("packed_units"));
+                    assert_eq!(
+                        units,
+                        dev.half_products(F16),
+                        "{ty:?} x{m} on {}",
+                        dev.name()
+                    );
+                    check(
+                        &format!("{ty:?} {m}x{k} on {}", dev.name()),
+                        &y,
+                        &want,
+                        &sum,
+                        2.5 * unit(F16),
+                        0.0,
+                    );
                 }
             }
         }
@@ -622,9 +969,15 @@ fn quantized_weights_in_tf32_keep_nan() {
         let w = Tensor::randn(&[20, 512], &mut rng, &dev).to_dtype(DType::Q2K);
         let mut x = Tensor::randn(&[24, 512], &mut rng, &dev).to_vec();
         x[3 * 512 + 100] = f32::NAN;
-        let y = with_tf32(&dev, || Tensor::from_vec(x, &[24, 512], &dev).matmul_t(&w).to_vec());
+        let y = with_tf32(&dev, || {
+            Tensor::from_vec(x, &[24, 512], &dev).matmul_t(&w).to_vec()
+        });
         for (i, row) in y.chunks(20).enumerate() {
-            assert!(row.iter().all(|v| v.is_nan() == (i == 3)), "row {i} on {}: {row:?}", dev.name());
+            assert!(
+                row.iter().all(|v| v.is_nan() == (i == 3)),
+                "row {i} on {}: {row:?}",
+                dev.name()
+            );
         }
     }
 }
@@ -639,16 +992,28 @@ fn infinities_stay_in_their_windows() {
     let mut image: Vec<f32> = (0..3 * h * w).map(|i| (i % 5) as f32 - 2.0).collect();
     image[3 * w + 4] = f32::INFINITY;
     image[2 * h * w + 30 * w + 20] = f32::NAN;
-    for dev in devices().into_iter().filter(|d| d.half_products(DType::F16)) {
+    for dev in devices()
+        .into_iter()
+        .filter(|d| d.half_products(DType::F16))
+    {
         // Weights of 1 leave infinity as it is; a product of it with 0 would be NaN.
         let x = Tensor::from_vec(image.clone(), &[1, 3, h, w], &dev).to_dtype(DType::F16);
-        let filters = Tensor::from_vec(vec![1.0; 24 * 3 * k * k], &[24, 3, k, k], &dev).to_dtype(DType::F16);
-        let y = no_grad(|| x.conv(&filters, &ConvOptions::default())).to_dtype(DType::F32).to_vec();
+        let filters =
+            Tensor::from_vec(vec![1.0; 24 * 3 * k * k], &[24, 3, k, k], &dev).to_dtype(DType::F16);
+        let y = no_grad(|| x.conv(&filters, &ConvOptions::default()))
+            .to_dtype(DType::F32)
+            .to_vec();
         let (rows, columns) = (h - k + 1, w - k + 1);
         for (i, v) in y.iter().enumerate() {
             let (r, c) = (i / columns % rows, i % columns);
             let holds = |y: usize, x: usize| (r..r + k).contains(&y) && (c..c + k).contains(&x);
-            let right = if holds(30, 20) { v.is_nan() } else if holds(3, 4) { *v == f32::INFINITY } else { v.is_finite() };
+            let right = if holds(30, 20) {
+                v.is_nan()
+            } else if holds(3, 4) {
+                *v == f32::INFINITY
+            } else {
+                v.is_finite()
+            };
             assert!(right, "{v} at row {r}, column {c} on {dev:?}");
         }
     }
@@ -664,34 +1029,75 @@ fn windows_of_whole_numbers_are_exact() {
     let o = ConvOptions::default;
     // Channels and sizes of the image, filters, kernel, options, and whether TF32 takes the same way.
     let cases: [(&[usize], &[usize], ConvOptions, bool); 11] = [
-        (&[2, 48, 41, 37], &[128, 3, 3], o().padding(&[1, 1]).stride(&[2, 1]), true),
-        (&[1, 32, 64, 64], &[160, 3, 3], o().padding(&[2, 2]).dilation(&[2, 2]), true),
+        (
+            &[2, 48, 41, 37],
+            &[128, 3, 3],
+            o().padding(&[1, 1]).stride(&[2, 1]),
+            true,
+        ),
+        (
+            &[1, 32, 64, 64],
+            &[160, 3, 3],
+            o().padding(&[2, 2]).dilation(&[2, 2]),
+            true,
+        ),
         (&[2, 16, 33, 50], &[257, 5, 3], o().padding(&[3, 0]), true),
-        (&[3, 3, 40, 43], &[64, 7, 7], o().padding(&[3, 3]).stride(&[2, 2]), false),
+        (
+            &[3, 3, 40, 43],
+            &[64, 7, 7],
+            o().padding(&[3, 3]).stride(&[2, 2]),
+            false,
+        ),
         (&[1, 20, 30, 31], &[70, 3, 3], o().dilation(&[1, 3]), false),
         (&[1, 64, 17, 9], &[17, 1, 1], o(), false),
-        (&[2, 48, 301], &[320, 3], o().padding(&[1]).stride(&[3]).dilation(&[2]), false),
-        (&[1, 16, 9, 20, 21], &[96, 3, 3, 3], o().padding(&[1, 1, 1]), true),
+        (
+            &[2, 48, 301],
+            &[320, 3],
+            o().padding(&[1]).stride(&[3]).dilation(&[2]),
+            false,
+        ),
+        (
+            &[1, 16, 9, 20, 21],
+            &[96, 3, 3, 3],
+            o().padding(&[1, 1, 1]),
+            true,
+        ),
         (&[1, 5, 1, 1], &[33, 1, 1], o().padding(&[4, 2]), false),
         (&[1, 16, 200, 3], &[40, 11, 2], o().padding(&[5, 1]), false),
         (&[1, 400, 40, 40], &[130, 3, 3], o().padding(&[1, 1]), true),
     ];
     let cpu = Device::cpu();
-    for dev in devices().into_iter().filter(|d| d.half_products(DType::F16)) {
+    for dev in devices()
+        .into_iter()
+        .filter(|d| d.half_products(DType::F16))
+    {
         for (image, filters, o, wide) in &cases {
             let c = image[1];
             let whole = |shape: &[usize], step: usize, keep: usize| {
                 let len = shape.iter().product::<usize>();
                 // Sums stay under 2048, up to which `F16` holds every whole number.
-                let v = (0..len).map(|i| if (i * step + i / 11).is_multiple_of(keep) { (i * 7 % 5) as f32 - 2.0 } else { 0.0 });
+                let v = (0..len).map(|i| {
+                    if (i * step + i / 11).is_multiple_of(keep) {
+                        (i * 7 % 5) as f32 - 2.0
+                    } else {
+                        0.0
+                    }
+                });
                 Tensor::from_vec(v.collect(), shape, &cpu)
             };
             let taps = c * filters[1..].iter().product::<usize>();
             let x = whole(image, 5, 1);
-            let kernel: Vec<usize> = [filters[0], c].into_iter().chain(filters[1..].iter().copied()).collect();
+            let kernel: Vec<usize> = [filters[0], c]
+                .into_iter()
+                .chain(filters[1..].iter().copied())
+                .collect();
             let w = whole(&kernel, 3, taps.div_ceil(400));
             // The CPU may go through the transforms of Winograd, which round.
-            let want: Vec<f32> = no_grad(|| x.conv(&w, o)).to_vec().iter().map(|v| v.round()).collect();
+            let want: Vec<f32> = no_grad(|| x.conv(&w, o))
+                .to_vec()
+                .iter()
+                .map(|v| v.round())
+                .collect();
             let (x, w) = (x.to_device(&dev), w.to_device(&dev));
             for tf32 in [false, true] {
                 let ty = if tf32 { DType::F32 } else { DType::F16 };
@@ -717,22 +1123,39 @@ fn windows_of_whole_numbers_are_exact() {
                 } else {
                     0.0
                 };
-                let wrong = got.iter().zip(&want).find(|(g, w)| (*g - *w).abs() > most || g.is_nan());
-                assert_eq!(wrong, None, "{image:?} by {filters:?} in {ty:?} on {dev:?} with {names:?}");
-                let far = filters[1..].iter().product::<usize>() > 9 || o.dilation.iter().any(|&d| d > 1);
+                let wrong = got
+                    .iter()
+                    .zip(&want)
+                    .find(|(g, w)| (*g - *w).abs() > most || g.is_nan());
+                assert_eq!(
+                    wrong, None,
+                    "{image:?} by {filters:?} in {ty:?} on {dev:?} with {names:?}"
+                );
+                let far =
+                    filters[1..].iter().product::<usize>() > 9 || o.dilation.iter().any(|&d| d > 1);
                 // HIP copies them for rocBLAS where there are many filters, or leaves large ones to MIOpen.
                 if dev.id().starts_with("hip") && !tf32 && filters[1..].iter().any(|&k| k > 1) {
                     let ways = ["implicit_windows", "windows_half", "MIOpen"];
-                    assert!(names.iter().any(|n| ways.iter().any(|w| n.starts_with(w))), "{image:?} {ty:?} on {dev:?} ran {names:?}");
+                    assert!(
+                        names.iter().any(|n| ways.iter().any(|w| n.starts_with(w))),
+                        "{image:?} {ty:?} on {dev:?} ran {names:?}"
+                    );
                 }
                 // OpenCL has no library of the vendor: windows go to the tensor cores from the image.
-                let fits = (32..=256).contains(&filters[0]) && c <= 256 && got.len() * taps >= 1 << 20;
+                let fits =
+                    (32..=256).contains(&filters[0]) && c <= 256 && got.len() * taps >= 1 << 20;
                 if dev.id().starts_with("opencl") && discrete && !tf32 && fits {
                     let way = |n: &&str| n.starts_with("units_windows");
-                    assert!(names.iter().any(way), "{image:?} {ty:?} on {dev:?} ran {names:?}");
+                    assert!(
+                        names.iter().any(way),
+                        "{image:?} {ty:?} on {dev:?} ran {names:?}"
+                    );
                 }
                 if dev.id().starts_with("gpu") && (!tf32 || *wide) && (far || discrete) {
-                    assert!(names.iter().any(|n| n.starts_with("implicit_")), "{image:?} {ty:?} on {dev:?} ran {names:?}");
+                    assert!(
+                        names.iter().any(|n| n.starts_with("implicit_")),
+                        "{image:?} {ty:?} on {dev:?} ran {names:?}"
+                    );
                 }
             }
         }
@@ -750,16 +1173,28 @@ fn half_volume_windows() {
     let w = whole(&[64, 64, 3, 3, 3]);
     let opts = ConvOptions::default().padding(&[1, 1, 1]);
     let want = no_grad(|| x.conv(&w, &opts)).round();
-    for dev in devices().into_iter().filter(|d| d.id().starts_with("hip:") || d.id().starts_with("gpu:")) {
+    for dev in devices()
+        .into_iter()
+        .filter(|d| d.id().starts_with("hip:") || d.id().starts_with("gpu:"))
+    {
         for ty in HALVES {
             // On Vulkan only `F16` reads the image by pixels.
             let vulkan = dev.id().starts_with("gpu:");
             if vulkan && ty == DType::BF16 {
                 continue;
             }
-            let way = if vulkan { "implicit_pixels" } else { "wave_windows" };
-            let (a, b) = (x.to_device(&dev).to_dtype(ty), w.to_device(&dev).to_dtype(ty));
-            let (y, report) = forja::profile::Profile::new(&dev).run(|| no_grad(|| a.conv(&b, &opts))).unwrap();
+            let way = if vulkan {
+                "implicit_pixels"
+            } else {
+                "wave_windows"
+            };
+            let (a, b) = (
+                x.to_device(&dev).to_dtype(ty),
+                w.to_device(&dev).to_dtype(ty),
+            );
+            let (y, report) = forja::profile::Profile::new(&dev)
+                .run(|| no_grad(|| a.conv(&b, &opts)))
+                .unwrap();
             let wave = report.kernels.iter().any(|k| k.kernel.starts_with(way));
             if dev.name().contains("880M") && dev.half_products(ty) {
                 assert!(wave, "{report}");
@@ -771,7 +1206,11 @@ fn half_volume_windows() {
                 // WMMA rounds during accumulation: cancellation leaves up to 6.56e-6
                 // on the 880M. Every nonzero integer must still match exactly.
                 let wrong = got.iter().zip(&expected).find(|&(&g, &w)| {
-                    if w == 0.0 { g.is_nan() || g.abs() > 1e-5 } else { g != w }
+                    if w == 0.0 {
+                        g.is_nan() || g.abs() > 1e-5
+                    } else {
+                        g != w
+                    }
                 });
                 assert_eq!(wrong, None, "{ty:?} on {dev:?}");
             }
@@ -793,16 +1232,24 @@ fn recurrent_steps_in_tf32() {
                 let dirs = 1 + both as usize;
                 let run = |d: &Device| {
                     let rng = &mut Rng::new(5);
-                    let mut normal = |shape: &[usize], size: f32| (Tensor::randn(shape, rng, &cpu) * size).to_device(d);
+                    let mut normal = |shape: &[usize], size: f32| {
+                        (Tensor::randn(shape, rng, &cpu) * size).to_device(d)
+                    };
                     let x = normal(&[batch, 6, 32], 1.0);
-                    let sizes: Vec<f32> = (0..batch).map(|b| [1.0, 1e-2, 1e-4][b % 3] * large).collect();
-                    let h = &normal(&[dirs, batch, n], 1.0) * &Tensor::from_vec(sizes, &[1, batch, 1], d);
+                    let sizes: Vec<f32> = (0..batch)
+                        .map(|b| [1.0, 1e-2, 1e-4][b % 3] * large)
+                        .collect();
+                    let h = &normal(&[dirs, batch, n], 1.0)
+                        * &Tensor::from_vec(sizes, &[1, batch, 1], d);
                     let c = normal(&[dirs, batch, n], 1.0);
                     let mut set = |own: &mut Vec<[Param; 4]>| {
                         for layer in own {
                             for (i, w) in layer.iter_mut().enumerate() {
                                 let shape = w.get().shape().to_vec();
-                                *w = Param::new(&normal(&shape, if i == 1 { 0.0625 / large } else { 0.0625 }));
+                                *w = Param::new(&normal(
+                                    &shape,
+                                    if i == 1 { 0.0625 / large } else { 0.0625 },
+                                ));
                             }
                         }
                     };
@@ -831,9 +1278,16 @@ fn recurrent_steps_in_tf32() {
                 for (b, (y, want)) in y.chunks(row).zip(want.chunks(row)).enumerate() {
                     let size = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
                     assert!(y.iter().all(|v| v.is_finite()));
-                    let off = y.iter().zip(want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs())) / size;
+                    let off = y
+                        .iter()
+                        .zip(want)
+                        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()))
+                        / size;
                     let name = dev.name();
-                    assert!(off <= 2e-3, "{gates} gates, {batch} x {dirs}, size {large}, sequence {b} on {name}: {off}");
+                    assert!(
+                        off <= 2e-3,
+                        "{gates} gates, {batch} x {dirs}, size {large}, sequence {b} on {name}: {off}"
+                    );
                     most = most.max(off);
                 }
             }
@@ -855,12 +1309,24 @@ fn large_half_convolutions_keep_their_digits() {
     let mut rng = Rng::new(31);
     let o = ConvOptions::default;
     let cases: [(&[usize], &[usize], ConvOptions); 6] = [
-        (&[2, 128, 64, 61], &[256, 128, 3, 3], o().padding(&[2, 2]).dilation(&[2, 2])),
+        (
+            &[2, 128, 64, 61],
+            &[256, 128, 3, 3],
+            o().padding(&[2, 2]).dilation(&[2, 2]),
+        ),
         (&[2, 128, 65, 63], &[256, 128, 3, 3], o().padding(&[1, 1])),
         (&[1, 256, 64, 64], &[256, 256, 3, 3], o()),
-        (&[8, 3, 224, 223], &[64, 3, 7, 7], o().padding(&[3, 3]).stride(&[2, 2])),
+        (
+            &[8, 3, 224, 223],
+            &[64, 3, 7, 7],
+            o().padding(&[3, 3]).stride(&[2, 2]),
+        ),
         (&[4, 192, 56, 57], &[320, 192, 1, 1], o()),
-        (&[2, 192, 63, 64], &[256, 192, 3, 3], o().padding(&[1, 1]).stride(&[2, 2])),
+        (
+            &[2, 192, 63, 64],
+            &[256, 192, 3, 3],
+            o().padding(&[1, 1]).stride(&[2, 2]),
+        ),
     ];
     for (image, kernel, o) in &cases {
         let x = &Tensor::randn(image, &mut rng, &cpu) * 0.1;
@@ -879,11 +1345,21 @@ fn large_half_convolutions_keep_their_digits() {
                         continue;
                     }
                     dev.set_tf32(rough);
-                    let (y, report) = forja::profile::Profile::new(&dev).run(|| no_grad(|| x.conv(&w, o))).unwrap();
+                    let (y, report) = forja::profile::Profile::new(&dev)
+                        .run(|| no_grad(|| x.conv(&w, o)))
+                        .unwrap();
                     dev.set_tf32(false);
-                    let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
-                    let what = format!("{image:?} by {kernel:?} in {ty:?} on {} with {names:?}", dev.name());
-                    let sums = if rough && ty == DType::F16 { 3.0 * unit(ty) } else { 4e-6 };
+                    let names: Vec<&str> =
+                        report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+                    let what = format!(
+                        "{image:?} by {kernel:?} in {ty:?} on {} with {names:?}",
+                        dev.name()
+                    );
+                    let sums = if rough && ty == DType::F16 {
+                        3.0 * unit(ty)
+                    } else {
+                        4e-6
+                    };
                     check(&what, &y, &want, &size, sums, unit(ty));
                     // A training that resumes needs the same bits, whatever engine the library chose.
                     let bits = y.to_dtype(DType::F32).to_vec();
@@ -907,14 +1383,25 @@ fn cpu_products_in_brain_floats_and_along_the_inner_axis() {
     let mut whole = |s: &[usize]| Tensor::randn(s, &mut rng, &cpu).round().clamp(-1.0, 1.0);
     let native = is_x86_feature_detected!("avx512bf16");
     let run = |f: &dyn Fn() -> Tensor| {
-        let (y, report) = forja::profile::Profile::new(&cpu).run(|| no_grad(f)).unwrap();
-        (y, report.kernels.iter().map(|k| k.kernel.clone()).collect::<Vec<_>>())
+        let (y, report) = forja::profile::Profile::new(&cpu)
+            .run(|| no_grad(f))
+            .unwrap();
+        (
+            y,
+            report
+                .kernels
+                .iter()
+                .map(|k| k.kernel.clone())
+                .collect::<Vec<_>>(),
+        )
     };
     for [m, k, n] in [[57, 1031, 65], [28, 700, 33], [113, 16, 300]] {
         for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
             let a = whole(&if ta { [k, m] } else { [m, k] });
             let b = whole(&if tb { [n, k] } else { [k, n] });
-            let want = a.to_dtype(DType::F64).matmul_transposed(&b.to_dtype(DType::F64), ta, tb);
+            let want = a
+                .to_dtype(DType::F64)
+                .matmul_transposed(&b.to_dtype(DType::F64), ta, tb);
             let (a, b) = (a.to_dtype(DType::BF16), b.to_dtype(DType::BF16));
             let (y, names) = run(&|| a.matmul_transposed(&b, ta, tb));
             let what = format!("{m}x{k}x{n} {ta} {tb} with {names:?}");
@@ -928,7 +1415,9 @@ fn cpu_products_in_brain_floats_and_along_the_inner_axis() {
     (v[7 * 301 + 300], v[59 * 301]) = (f32::INFINITY, f32::NAN);
     let b = b.abs() + 1.0;
     let half = |t: &Tensor| t.to_dtype(DType::BF16);
-    let y = half(&Tensor::from_vec(v, &[60, 301], &cpu)).matmul(&half(&b)).to_vec();
+    let y = half(&Tensor::from_vec(v, &[60, 301], &cpu))
+        .matmul(&half(&b))
+        .to_vec();
     let want = half(&a).matmul(&half(&b)).to_vec();
     for (i, (y, w)) in y.iter().zip(&want).enumerate() {
         match i / 64 {
@@ -939,18 +1428,34 @@ fn cpu_products_in_brain_floats_and_along_the_inner_axis() {
     }
     let o = ConvOptions::default;
     for (image, filters, o) in [
-        (&[2, 33, 40, 37][..], &[70, 33, 3, 3][..], o().padding(&[1, 1])),
+        (
+            &[2, 33, 40, 37][..],
+            &[70, 33, 3, 3][..],
+            o().padding(&[1, 1]),
+        ),
         (&[1, 64, 31, 95], &[29, 64, 1, 1], o()),
-        (&[1, 20, 50, 70], &[31, 20, 5, 4], o().padding(&[4, 2]).dilation(&[2, 3])),
+        (
+            &[1, 20, 50, 70],
+            &[31, 20, 5, 4],
+            o().padding(&[4, 2]).dilation(&[2, 3]),
+        ),
         (&[3, 65, 801], &[90, 65, 5], o().padding(&[2])),
     ] {
         let (x, w) = (whole(image), whole(filters));
         let want = no_grad(|| x.to_dtype(DType::F64).conv(&w.to_dtype(DType::F64), &o));
         let (x, w) = (half(&x), half(&w));
         let (y, names) = run(&|| x.conv(&w, &o));
-        assert_eq!(names.iter().any(|n| n == "conv"), native, "{image:?} by {filters:?} with {names:?}");
+        assert_eq!(
+            names.iter().any(|n| n == "conv"),
+            native,
+            "{image:?} by {filters:?} with {names:?}"
+        );
         assert_eq!(y.shape(), want.shape());
-        assert_eq!(y.to_vec(), want.to_dtype(DType::BF16).to_vec(), "{image:?} by {filters:?}");
+        assert_eq!(
+            y.to_vec(),
+            want.to_dtype(DType::BF16).to_vec(),
+            "{image:?} by {filters:?}"
+        );
     }
     for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
         let k = 20011;
@@ -958,7 +1463,13 @@ fn cpu_products_in_brain_floats_and_along_the_inner_axis() {
         let b = whole(&if tb { [35, k] } else { [k, 35] });
         let y = a.matmul_transposed(&b, ta, tb).to_vec();
         let (a, b) = (a.to_dtype(DType::F64), b.to_dtype(DType::F64));
-        assert_eq!(y, a.matmul_transposed(&b, ta, tb).to_dtype(DType::F32).to_vec(), "{ta} {tb}");
+        assert_eq!(
+            y,
+            a.matmul_transposed(&b, ta, tb)
+                .to_dtype(DType::F32)
+                .to_vec(),
+            "{ta} {tb}"
+        );
     }
 }
 
@@ -979,20 +1490,35 @@ fn strips_on_matrix_units_keep_their_places() {
             let (got, want) = (got.to_dtype(DType::F32).to_vec(), want.to_vec());
             assert_eq!(got.len(), want.len());
             // The units of a Radeon round where a sum comes to 0.
-            let off = got.iter().zip(&want).position(|(g, w)| g.is_nan() || (g - w).abs() > 1e-4);
+            let off = got
+                .iter()
+                .zip(&want)
+                .position(|(g, w)| g.is_nan() || (g - w).abs() > 1e-4);
             assert!(off.is_none(), "{what} on {}: element {off:?}", dev.name());
         };
         for ty in HALVES.into_iter().filter(|&ty| dev.half_products(ty)) {
             for (ta, tb) in [(false, false), (true, true)] {
-                let turn = |t: &Tensor, turn: bool| if turn { t.transpose(1, 2) } else { t.clone() };
-                let (a, b) = (turn(&a, ta).to_dtype(ty).to_device(&dev), turn(&b, tb).to_dtype(ty).to_device(&dev));
+                let turn =
+                    |t: &Tensor, turn: bool| if turn { t.transpose(1, 2) } else { t.clone() };
+                let (a, b) = (
+                    turn(&a, ta).to_dtype(ty).to_device(&dev),
+                    turn(&b, tb).to_dtype(ty).to_device(&dev),
+                );
                 let run = || no_grad(|| a.matmul_transposed(&b, ta, tb));
                 let (y, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
                 let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
-                near(&y, &product.to_dtype(ty).to_dtype(DType::F32), &format!("{ty:?} {ta} {tb} {names:?}"));
+                near(
+                    &y,
+                    &product.to_dtype(ty).to_dtype(DType::F32),
+                    &format!("{ty:?} {ta} {tb} {names:?}"),
+                );
                 if ty == DType::BF16 {
                     for way in ["units_scale_fours", "units_tiles_fours"] {
-                        assert!(names.iter().any(|n| n.starts_with(way)), "{names:?} on {}", dev.name());
+                        assert!(
+                            names.iter().any(|n| n.starts_with(way)),
+                            "{names:?} on {}",
+                            dev.name()
+                        );
                     }
                 }
             }
@@ -1004,7 +1530,11 @@ fn strips_on_matrix_units_keep_their_places() {
             let (y, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
             let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
             near(&y, &points, &format!("{names:?}"));
-            assert!(names.iter().any(|n| n.starts_with("implicit_")), "{names:?} on {}", dev.name());
+            assert!(
+                names.iter().any(|n| n.starts_with("implicit_")),
+                "{names:?} on {}",
+                dev.name()
+            );
         }
     }
 }
@@ -1018,39 +1548,80 @@ fn few_channels_by_large_kernels() {
     let mut rng = Rng::new(47);
     let o = ConvOptions::default;
     let cases: [(&[usize], &[usize], ConvOptions); 6] = [
-        (&[3, 3, 130, 128], &[64, 3, 7, 7], o().padding(&[3, 3]).stride(&[2, 2])),
+        (
+            &[3, 3, 130, 128],
+            &[64, 3, 7, 7],
+            o().padding(&[3, 3]).stride(&[2, 2]),
+        ),
         (&[2, 3, 100, 96], &[70, 3, 5, 5], o().padding(&[2, 2])),
-        (&[2, 1, 120, 95], &[48, 1, 9, 13], o().padding(&[4, 6]).stride(&[1, 1])),
-        (&[1, 4, 90, 100], &[80, 4, 4, 4], o().padding(&[3, 0]).dilation(&[2, 1])),
-        (&[1, 2, 140, 131], &[96, 2, 3, 7], o().padding(&[1, 6]).dilation(&[1, 2])),
-        (&[2, 3, 9, 50, 64], &[33, 3, 3, 5, 5], o().padding(&[1, 2, 2])),
+        (
+            &[2, 1, 120, 95],
+            &[48, 1, 9, 13],
+            o().padding(&[4, 6]).stride(&[1, 1]),
+        ),
+        (
+            &[1, 4, 90, 100],
+            &[80, 4, 4, 4],
+            o().padding(&[3, 0]).dilation(&[2, 1]),
+        ),
+        (
+            &[1, 2, 140, 131],
+            &[96, 2, 3, 7],
+            o().padding(&[1, 6]).dilation(&[1, 2]),
+        ),
+        (
+            &[2, 3, 9, 50, 64],
+            &[33, 3, 3, 5, 5],
+            o().padding(&[1, 2, 2]),
+        ),
     ];
     for (image, kernel, o) in &cases {
-        let x = Tensor::randn(image, &mut rng, &cpu).round().clamp(-1.0, 1.0);
+        let x = Tensor::randn(image, &mut rng, &cpu)
+            .round()
+            .clamp(-1.0, 1.0);
         // No zeros in the filters: an infinity by zero would be NaN.
         let w = Tensor::randn(kernel, &mut rng, &cpu).to_vec();
-        let w: Vec<f32> = w.iter().map(|v| if *v < 0.0 { -1.0 } else { 1.0 }).collect();
+        let w: Vec<f32> = w
+            .iter()
+            .map(|v| if *v < 0.0 { -1.0 } else { 1.0 })
+            .collect();
         let w = Tensor::from_vec(w, kernel, &cpu);
         let mut v = x.to_vec();
         let count = v.len();
         (v[count / 3], v[count - 1]) = (f32::INFINITY, f32::NAN);
         let marked = Tensor::from_vec(v, image, &cpu);
         for x in [&x, &marked] {
-            let want = no_grad(|| x.to_dtype(DType::F64).conv(&w.to_dtype(DType::F64), o)).to_dtype(DType::F32).to_vec();
-            for dev in devices().into_iter().filter(|d| d.half_products(DType::F16)) {
+            let want = no_grad(|| x.to_dtype(DType::F64).conv(&w.to_dtype(DType::F64), o))
+                .to_dtype(DType::F32)
+                .to_vec();
+            for dev in devices()
+                .into_iter()
+                .filter(|d| d.half_products(DType::F16))
+            {
                 let half = |t: &Tensor| t.to_dtype(DType::F16).to_device(&dev);
                 let (x, w) = (half(x), half(&w));
-                let (y, report) = forja::profile::Profile::new(&dev).run(|| no_grad(|| x.conv(&w, o))).unwrap();
+                let (y, report) = forja::profile::Profile::new(&dev)
+                    .run(|| no_grad(|| x.conv(&w, o)))
+                    .unwrap();
                 let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
                 let y = y.to_dtype(DType::F32).to_vec();
                 assert_eq!(y.len(), want.len());
-                let same = |g: f32, w: f32| g == w || g.is_nan() && w.is_nan() || (g - w).abs() <= 1e-4;
+                let same =
+                    |g: f32, w: f32| g == w || g.is_nan() && w.is_nan() || (g - w).abs() <= 1e-4;
                 let off = y.iter().zip(&want).position(|(g, w)| !same(*g, *w));
                 let at = off.map(|i| (i, y[i], want[i]));
-                assert!(off.is_none(), "{image:?} by {kernel:?} on {} with {names:?}: {at:?}", dev.name());
+                assert!(
+                    off.is_none(),
+                    "{image:?} by {kernel:?} on {} with {names:?}: {at:?}",
+                    dev.name()
+                );
                 // With the channels of a position apart, most of what the tensor cores multiply would be zeros.
-                if dev.id().starts_with("opencl") && dev.name().contains("NVIDIA") && kernel[1] == 3 {
-                    assert!(names.iter().any(|n| n.ends_with("_lines")), "{image:?} by {kernel:?} ran {names:?}");
+                if dev.id().starts_with("opencl") && dev.name().contains("NVIDIA") && kernel[1] == 3
+                {
+                    assert!(
+                        names.iter().any(|n| n.ends_with("_lines")),
+                        "{image:?} by {kernel:?} ran {names:?}"
+                    );
                 }
             }
         }
@@ -1066,13 +1637,29 @@ fn long_axes_and_large_second_matrices() {
     let mut rng = Rng::new(53);
     let mut whole = |s: &[usize]| Tensor::randn(s, &mut rng, &cpu).round().clamp(-1.0, 1.0);
     let ways = [(false, false), (false, true), (true, false), (true, true)];
-    for [m, k, n] in [[32, 65536, 32], [4, 4096, 28], [20, 6008, 12], [32, 4104, 8]] {
+    for [m, k, n] in [
+        [32, 65536, 32],
+        [4, 4096, 28],
+        [20, 6008, 12],
+        [32, 4104, 8],
+    ] {
         let mut v = whole(&[m, k]).to_vec();
         (v[k - 1], v[(m - 1) * k + k / 3]) = (f32::INFINITY, f32::NAN);
         // No zeros in the other matrix: an infinity by zero would be NaN.
-        let b: Vec<f32> = whole(&[k, n]).to_vec().iter().map(|v| if *v < 0.0 { -1.0 } else { 1.0 }).collect();
-        let (a, b) = (Tensor::from_vec(v, &[m, k], &cpu), Tensor::from_vec(b, &[k, n], &cpu));
-        let want = a.to_dtype(DType::F64).matmul(&b.to_dtype(DType::F64)).to_dtype(DType::F32).to_vec();
+        let b: Vec<f32> = whole(&[k, n])
+            .to_vec()
+            .iter()
+            .map(|v| if *v < 0.0 { -1.0 } else { 1.0 })
+            .collect();
+        let (a, b) = (
+            Tensor::from_vec(v, &[m, k], &cpu),
+            Tensor::from_vec(b, &[k, n], &cpu),
+        );
+        let want = a
+            .to_dtype(DType::F64)
+            .matmul(&b.to_dtype(DType::F64))
+            .to_dtype(DType::F32)
+            .to_vec();
         for (ta, tb) in ways {
             let turn = |t: &Tensor, turn: bool| if turn { t.transpose(0, 1) } else { t.clone() };
             for dev in devices() {
@@ -1081,11 +1668,21 @@ fn long_axes_and_large_second_matrices() {
                 let (y, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
                 let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
                 let y = y.to_vec();
-                let off = y.iter().zip(&want).position(|(g, w)| !(g == w || g.is_nan() && w.is_nan()));
+                let off = y
+                    .iter()
+                    .zip(&want)
+                    .position(|(g, w)| !(g == w || g.is_nan() && w.is_nan()));
                 let at = off.map(|i| (i, y[i], want[i]));
-                assert!(off.is_none(), "{m}x{k}x{n} {ta} {tb} on {} with {names:?}: {at:?}", dev.name());
+                assert!(
+                    off.is_none(),
+                    "{m}x{k}x{n} {ta} {tb} on {} with {names:?}: {at:?}",
+                    dev.name()
+                );
                 if dev.id().starts_with("opencl") {
-                    assert!(names.iter().any(|n| n.starts_with("long_product")), "{m}x{k}x{n} {ta} {tb} ran {names:?}");
+                    assert!(
+                        names.iter().any(|n| n.starts_with("long_product")),
+                        "{m}x{k}x{n} {ta} {tb} ran {names:?}"
+                    );
                 }
             }
         }
@@ -1093,22 +1690,49 @@ fn long_axes_and_large_second_matrices() {
     let (a, b) = (whole(&[2, 40, 1040]), whole(&[2, 1040, 8208]));
     let want = a.matmul(&b).to_vec();
     let (x, w) = (whole(&[2, 256, 21, 50]), whole(&[160, 256, 3, 3]));
-    let image = no_grad(|| x.conv(&w, &ConvOptions::default())).round().to_vec();
-    for dev in devices().into_iter().filter(|d| d.half_products(DType::F16)) {
+    let image = no_grad(|| x.conv(&w, &ConvOptions::default()))
+        .round()
+        .to_vec();
+    for dev in devices()
+        .into_iter()
+        .filter(|d| d.half_products(DType::F16))
+    {
         let half = |t: &Tensor| t.to_dtype(DType::F16).to_device(&dev);
         let (a, b, x, w) = (half(&a), half(&b), half(&x), half(&w));
         let ran = |f: &dyn Fn() -> Tensor| {
-            let (y, report) = forja::profile::Profile::new(&dev).run(|| no_grad(f)).unwrap();
-            (y.to_dtype(DType::F32).to_vec(), report.kernels.iter().map(|k| k.kernel.clone()).collect::<Vec<_>>())
+            let (y, report) = forja::profile::Profile::new(&dev)
+                .run(|| no_grad(f))
+                .unwrap();
+            (
+                y.to_dtype(DType::F32).to_vec(),
+                report
+                    .kernels
+                    .iter()
+                    .map(|k| k.kernel.clone())
+                    .collect::<Vec<_>>(),
+            )
         };
         // The units of a Radeon round where a sum comes to 0, and so do the transforms of Winograd.
-        let near = |got: &[f32], want: &[f32]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 1e-3);
+        let near = |got: &[f32], want: &[f32]| {
+            got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 1e-3)
+        };
         let (y, names) = ran(&|| a.matmul(&b));
-        assert!(near(&y, &want), "large second matrix on {} with {names:?}", dev.name());
+        assert!(
+            near(&y, &want),
+            "large second matrix on {} with {names:?}",
+            dev.name()
+        );
         let (y, names) = ran(&|| x.conv(&w, &ConvOptions::default()));
-        assert!(near(&y, &image), "convolution on {} with {names:?}", dev.name());
+        assert!(
+            near(&y, &image),
+            "convolution on {} with {names:?}",
+            dev.name()
+        );
         if dev.id().starts_with("gpu") && dev.name().contains("NVIDIA") {
-            assert!(names.iter().any(|n| n.starts_with("implicit_pixels_5_2")), "{names:?}");
+            assert!(
+                names.iter().any(|n| n.starts_with("implicit_pixels_5_2")),
+                "{names:?}"
+            );
         }
     }
 }

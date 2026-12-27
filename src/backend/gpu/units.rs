@@ -66,12 +66,18 @@ impl Units {
             [p.m_size, p.n_size, p.k_size] == [T as u32; 3] && p.ab_type == F16 && p.cr_type == F32
         };
         let subgroup = info.subgroup_max_size as usize;
-        if !adapter.cooperative_matrix_properties().iter().any(tile) || !matches!(subgroup, 16 | 32 | 64) {
+        if !adapter.cooperative_matrix_properties().iter().any(tile)
+            || !matches!(subgroup, 16 | 32 | 64)
+        {
             return None;
         }
         // From sweeps on an RTX 5060 Ti and a Radeon 880M.
         let shared = info.device_type == wgpu::DeviceType::IntegratedGpu;
-        Some(Units { subgroup, block: if shared { [4, 4] } else { [4, 2] }, ahead: !shared })
+        Some(Units {
+            subgroup,
+            block: if shared { [4, 4] } else { [4, 2] },
+            ahead: !shared,
+        })
     }
 }
 
@@ -155,7 +161,10 @@ fn under(w: u32, tap: u32) -> u32 {
 
 /// Whether an operand is copied four values at a time: whole tiles of a type that needs a scale.
 fn by_fours(s: &Stored) -> bool {
-    matches!(s.ty, DType::BF16 | DType::F32) && s.outer.is_multiple_of(T) && s.k.is_multiple_of(T) && s.outer * s.k > 0
+    matches!(s.ty, DType::BF16 | DType::F32)
+        && s.outer.is_multiple_of(T)
+        && s.k.is_multiple_of(T)
+        && s.outer * s.k > 0
 }
 
 /// The type of a binding with four values of `ty` in each element, and the function `four` that reads their bits as `F32`.
@@ -179,7 +188,11 @@ impl Gpu {
         let rows = s.batch * parts * s.outer;
         if by_fours(s) {
             let y = self.scales_by_fours(a, s, [step, parts])?;
-            return Some(if parts == 1 { y } else { self.reduce(DType::F32, Reduce::Max, &y, s.batch, parts, s.outer) });
+            return Some(if parts == 1 {
+                y
+            } else {
+                self.reduce(DType::F32, Reduce::Max, &y, s.batch, parts, s.outer)
+            });
         }
         let source = || {
             let body = if s.along_k {
@@ -226,11 +239,17 @@ fn scale(m: u32) -> f32 {{ return bitcast<f32>(max(m & 0x7f800000u, 0x800000u));
             )
         };
         let size = spread(if s.along_k { rows } else { rows.div_ceil(64) })?;
-        let params = [size[0] as usize, rows, s.outer, s.k, step, parts].map(|v| v as u32).to_vec();
+        let params = [size[0] as usize, rows, s.outer, s.k, step, parts]
+            .map(|v| v as u32)
+            .to_vec();
         let key = format!("units_scale_{:?}_{}", s.ty, s.along_k);
         let y = self.run(&key, source, &[raw(a)], params, rows, size);
         let whole = parts == 1;
-        Some(if whole { y } else { self.reduce(DType::F32, Reduce::Max, &y, s.batch, parts, s.outer) })
+        Some(if whole {
+            y
+        } else {
+            self.reduce(DType::F32, Reduce::Max, &y, s.batch, parts, s.outer)
+        })
     }
 
     /// [`Gpu::scales`] of every part of the inner axis, reading four values at a time.
@@ -288,14 +307,20 @@ fn sizes(i: u32) -> vec4<u32> {{
         };
         let items = if s.along_k { rows } else { rows / 4 };
         let size = spread(if s.along_k { items } else { items.div_ceil(64) })?;
-        let params = [size[0] as usize, items, s.outer, s.k, step, parts].map(|v| v as u32).to_vec();
+        let params = [size[0] as usize, items, s.outer, s.k, step, parts]
+            .map(|v| v as u32)
+            .to_vec();
         let key = format!("units_scale_fours_{:?}_{}", s.ty, s.along_k);
         Some(self.run(&key, source, &[raw(a)], params, rows, size))
     }
 
     /// Tiles of values divided by the scale of their outer index, for what [`by_fours`] takes. Two tiles per group.
     fn scaled_tiles(&self, a: &Buf, scale: &Buf, s: &Stored) -> Option<Buf> {
-        let [rows, cols] = if s.along_k { [s.outer, s.k] } else { [s.k, s.outer] };
+        let [rows, cols] = if s.along_k {
+            [s.outer, s.k]
+        } else {
+            [s.k, s.outer]
+        };
         let size = [cols.div_ceil(2 * T), rows / T, s.batch];
         if size.iter().any(|&v| v > MAX_GROUPS) {
             return None;
@@ -306,7 +331,10 @@ fn sizes(i: u32) -> vec4<u32> {{
             let (tile, scale) = if s.along_k {
                 ("id.y * p[0] + col", "vec4<f32>(s[id.z * p[1] * 16u + row])")
             } else {
-                ("col * p[1] + id.y", "vec4<f32>(s[c], s[c + 1u], s[c + 2u], s[c + 3u])")
+                (
+                    "col * p[1] + id.y",
+                    "vec4<f32>(s[c], s[c + 1u], s[c + 2u], s[c + 3u])",
+                )
             };
             format!(
                 "enable f16;\n{head}fn four(i: u32) -> vec4<u32> {{ {read} }}
@@ -326,7 +354,14 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let key = format!("units_tiles_fours_{:?}_{}", s.ty, s.along_k);
         let params = vec![(cols / T) as u32, (rows / T) as u32];
         let words = s.batch * rows * cols / 2;
-        Some(self.run(&key, source, &[raw(a), raw(scale)], params, words, size.map(|v| v as u32)))
+        Some(self.run(
+            &key,
+            source,
+            &[raw(a), raw(scale)],
+            params,
+            words,
+            size.map(|v| v as u32),
+        ))
     }
 
     /// Runs a kernel that writes tiles, two values of `F16` at a time. `body` reads value `l` along
@@ -347,7 +382,11 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let words = batch * outer_up * k_up / 2;
         let source = || {
             // Of the whole matrix: `row` along the far axis and `col` along the contiguous one.
-            let (x, l) = if along_k { ("row", "col") } else { ("col", "row") };
+            let (x, l) = if along_k {
+                ("row", "col")
+            } else {
+                ("col", "row")
+            };
             format!(
                 "enable f16;\n{head}{body}
 fn inside(z: u32, x: u32, l: u32) -> f16 {{
@@ -369,8 +408,16 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
 }}",
                 head = header("vec2<f16>", inputs),
                 body = body(),
-                down = if along_k { "(across % blocks)" } else { "(tile % along)" },
-                right = if along_k { "(tile % along)" } else { "(across % blocks)" },
+                down = if along_k {
+                    "(across % blocks)"
+                } else {
+                    "(tile % along)"
+                },
+                right = if along_k {
+                    "(tile % along)"
+                } else {
+                    "(across % blocks)"
+                },
                 dx = !along_k as usize,
                 dl = along_k as usize,
             )
@@ -385,12 +432,22 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     /// Four complete tiles per group, eight consecutive halves per lane. Read a strip
     /// of 64 values across before advancing to the next row, even for a transpose.
     fn vector_tiles(&self, a: &Buf, s: Stored) -> Option<Tiled> {
-        let [rows, cols] = if s.along_k { [s.outer, s.k] } else { [s.k, s.outer] };
+        let [rows, cols] = if s.along_k {
+            [s.outer, s.k]
+        } else {
+            [s.k, s.outer]
+        };
         let size = [cols.div_ceil(64), rows / T, s.batch];
-        if size.iter().any(|&v| v > MAX_GROUPS) { return None; }
+        if size.iter().any(|&v| v > MAX_GROUPS) {
+            return None;
+        }
         let source = || {
             let head = header("vec4<u32>", &[("a", "vec4<u32>")]);
-            let index = if s.along_k { "id.y * p[0] + col" } else { "col * p[1] + id.y" };
+            let index = if s.along_k {
+                "id.y * p[0] + col"
+            } else {
+                "col * p[1] + id.y"
+            };
             format!("{head}
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
@@ -404,26 +461,58 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         };
         let key = format!("units_vectors_{}", s.along_k);
         let params = vec![(cols / T) as u32, (rows / T) as u32];
-        let buf = self.run(&key, source, &[raw(a)], params, s.batch * rows * cols / 2, size.map(|v| v as u32));
-        Some(Tiled { buf, scale: None, along_k: s.along_k, in_place: false })
+        let buf = self.run(
+            &key,
+            source,
+            &[raw(a)],
+            params,
+            s.batch * rows * cols / 2,
+            size.map(|v| v as u32),
+        );
+        Some(Tiled {
+            buf,
+            scale: None,
+            along_k: s.along_k,
+            in_place: false,
+        })
     }
 
     /// Copies an operand to tiles.
     pub(super) fn tiled(&self, a: &Buf, s: Stored) -> Option<Tiled> {
-        if s.ty == DType::F16 && s.outer.is_multiple_of(T) && s.k.is_multiple_of(T)
-            && let Some(tiles) = self.vector_tiles(a, s) {
+        if s.ty == DType::F16
+            && s.outer.is_multiple_of(T)
+            && s.k.is_multiple_of(T)
+            && let Some(tiles) = self.vector_tiles(a, s)
+        {
             return Some(tiles);
         }
-        let scale = if s.ty == DType::F16 { None } else { Some(self.scales(a, &s)?) };
+        let scale = if s.ty == DType::F16 {
+            None
+        } else {
+            Some(self.scales(a, &s)?)
+        };
         if let Some(sizes) = scale.as_ref().filter(|_| by_fours(&s))
             && let Some(buf) = self.scaled_tiles(a, sizes, &s)
         {
-            return Some(Tiled { buf, scale, along_k: s.along_k, in_place: false });
+            return Some(Tiled {
+                buf,
+                scale,
+                along_k: s.along_k,
+                in_place: false,
+            });
         }
         let (binding, read) = reader(s.ty);
         let body = || {
-            let at = if s.along_k { "x * p[3] + l" } else { "l * p[2] + x" };
-            let scaled = if s.ty == DType::F16 { "v" } else { "f32(v) / s[z * p[2] + x]" };
+            let at = if s.along_k {
+                "x * p[3] + l"
+            } else {
+                "l * p[2] + x"
+            };
+            let scaled = if s.ty == DType::F16 {
+                "v"
+            } else {
+                "f32(v) / s[z * p[2] + x]"
+            };
             format!(
                 "{read}fn value(z: u32, x: u32, l: u32) -> f16 {{
     let v = read_at(z * p[2] * p[3] + {at});
@@ -435,12 +524,30 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let buffers: Vec<&Buf> = buffers.into_iter().flatten().collect();
         let key = format!("units_tiles_{:?}_{}", s.ty, s.along_k);
         let sizes = [s.batch, s.outer, s.k];
-        let buf = self.copy_tiles(&key, sizes, s.along_k, &inputs[..buffers.len()], body, &buffers, &[])?;
-        Some(Tiled { buf, scale, along_k: s.along_k, in_place: false })
+        let buf = self.copy_tiles(
+            &key,
+            sizes,
+            s.along_k,
+            &inputs[..buffers.len()],
+            body,
+            &buffers,
+            &[],
+        )?;
+        Some(Tiled {
+            buf,
+            scale,
+            along_k: s.along_k,
+            in_place: false,
+        })
     }
 
     /// The largest of the scales `sizes` of every position under each of the windows.
-    pub(super) fn window_scales(&self, sizes: &Buf, c: &Convolution, [first, count]: [usize; 2]) -> Option<Buf> {
+    pub(super) fn window_scales(
+        &self,
+        sizes: &Buf,
+        c: &Convolution,
+        [first, count]: [usize; 2],
+    ) -> Option<Buf> {
         let source = || {
             format!(
                 "{}{AT}@compute @workgroup_size(64)
@@ -457,11 +564,26 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
                 header("f32", &[("a", "f32")])
             )
         };
-        let (rows, taps, volume) = (c.n * count, c.kernel.iter().product(), c.size.iter().product());
+        let (rows, taps, volume) = (
+            c.n * count,
+            c.kernel.iter().product(),
+            c.size.iter().product(),
+        );
         let size = spread(rows.div_ceil(64))?;
         let params = [size[0] as usize, rows, count, taps, 0, 0, first, volume];
-        let params = params.into_iter().chain(c.axes()?).map(|v| v as u32).collect();
-        Some(self.run("units_scale_windows", source, &[raw(sizes)], params, rows, size))
+        let params = params
+            .into_iter()
+            .chain(c.axes()?)
+            .map(|v| v as u32)
+            .collect();
+        Some(self.run(
+            "units_scale_windows",
+            source,
+            &[raw(sizes)],
+            params,
+            rows,
+            size,
+        ))
     }
 
     /// Copies `count` windows of every image from `first` on to tiles, as the columns of a matrix
@@ -476,9 +598,23 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         sizes: Option<&Buf>,
     ) -> Option<Tiled> {
         let volume: usize = c.size.iter().product();
-        if ty == DType::F16 && c.kernel == [1;3] && c.stride == [1;3] && c.padding == [(0,0);3]
-            && first == 0 && count == volume {
-            return self.tiled(x, Stored {ty, batch:c.n, outer:volume, k:c.c, along_k:false});
+        if ty == DType::F16
+            && c.kernel == [1; 3]
+            && c.stride == [1; 3]
+            && c.padding == [(0, 0); 3]
+            && first == 0
+            && count == volume
+        {
+            return self.tiled(
+                x,
+                Stored {
+                    ty,
+                    batch: c.n,
+                    outer: volume,
+                    k: c.c,
+                    along_k: false,
+                },
+            );
         }
         let axes = c.axes()?;
         let scale = match sizes {
@@ -487,7 +623,11 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         };
         let (binding, read) = reader(ty);
         let body = || {
-            let scaled = if ty == DType::F16 { "v" } else { "f32(v) / s[z * p[2] + x]" };
+            let scaled = if ty == DType::F16 {
+                "v"
+            } else {
+                "f32(v) / s[z * p[2] + x]"
+            };
             format!(
                 "{read}{AT}fn value(z: u32, x: u32, l: u32) -> f16 {{
     let taps = axis(1u, 0u) * axis(1u, 1u) * axis(1u, 2u);
@@ -503,8 +643,21 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let more: Vec<usize> = [first, volume].into_iter().chain(axes).collect();
         let key = format!("units_windows_{ty:?}");
         let sizes = [c.n, count, c.taps()];
-        let buf = self.copy_tiles(&key, sizes, false, &inputs[..buffers.len()], body, &buffers, &more)?;
-        Some(Tiled { buf, scale, along_k: false, in_place: false })
+        let buf = self.copy_tiles(
+            &key,
+            sizes,
+            false,
+            &inputs[..buffers.len()],
+            body,
+            &buffers,
+            &more,
+        )?;
+        Some(Tiled {
+            buf,
+            scale,
+            along_k: false,
+            in_place: false,
+        })
     }
 
     /// `C = A B` of tiles for `batch` matrices, or a single `A` for all of them. The inner axis goes
@@ -524,7 +677,11 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         // On an integrated GPU groups go down a strip of B before the next one. Without strips each row of groups reads
         // all of B from memory again.
         let across = n.div_ceil(bn);
-        let wide = if self.integrated { (STRIP / (2 * step.min(k) * bn)).clamp(1, across) } else { across };
+        let wide = if self.integrated {
+            (STRIP / (2 * step.min(k) * bn)).clamp(1, across)
+        } else {
+            across
+        };
         let strips = across.div_ceil(wide);
         let size = [wide, m.div_ceil(bm), batch * parts * strips];
         if size.iter().any(|&g| g > MAX_GROUPS) {
@@ -532,21 +689,69 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         }
         let scaled = a.scale.is_some();
         // Four columns at a time: a tenth less for 67 M values of `F16` on an RTX 5060 Ti.
-        let fours = [n, to.matrix, to.row, to.first].iter().all(|v| v.is_multiple_of(4)) && to.out.size().is_multiple_of(16);
+        let fours = [n, to.matrix, to.row, to.first]
+            .iter()
+            .all(|v| v.is_multiple_of(4))
+            && to.out.size().is_multiple_of(16);
         let places = [a.in_place, b.in_place];
         let source = || product(units, [a.along_k, b.along_k], places, scaled, to.ty, fours);
-        let params = [m, n, k, step, parts, !shared as usize, to.matrix, to.row, to.first, wide, strips];
-        let key = format!("units_{}{}_{}{}_{scaled}_{:?}{}", a.along_k, places[0] as u8, b.along_k, places[1] as u8, to.ty, if fours { "_fours" } else { "" });
-        let inputs: Vec<_> = [&a.buf, &b.buf].into_iter().chain(&a.scale).chain(&b.scale).map(raw).collect();
-        self.run_into(&key, source, to.out, &inputs, params.map(|v| v as u32).to_vec(), size.map(|v| v as u32));
+        let params = [
+            m,
+            n,
+            k,
+            step,
+            parts,
+            !shared as usize,
+            to.matrix,
+            to.row,
+            to.first,
+            wide,
+            strips,
+        ];
+        let key = format!(
+            "units_{}{}_{}{}_{scaled}_{:?}{}",
+            a.along_k,
+            places[0] as u8,
+            b.along_k,
+            places[1] as u8,
+            to.ty,
+            if fours { "_fours" } else { "" }
+        );
+        let inputs: Vec<_> = [&a.buf, &b.buf]
+            .into_iter()
+            .chain(&a.scale)
+            .chain(&b.scale)
+            .map(raw)
+            .collect();
+        self.run_into(
+            &key,
+            source,
+            to.out,
+            &inputs,
+            params.map(|v| v as u32).to_vec(),
+            size.map(|v| v as u32),
+        );
         Some(())
     }
 
     /// `C = A B` of operands stored as `of`, `F16`, `BF16` or `F32`, with the result in `to`, the same
     /// or `F32`. `None` without matrix units.
-    pub(super) fn units_matmul(&self, a: &Buf, b: &Buf, [of, to]: [DType; 2], d: MatMul) -> Option<Buf> {
+    pub(super) fn units_matmul(
+        &self,
+        a: &Buf,
+        b: &Buf,
+        [of, to]: [DType; 2],
+        d: MatMul,
+    ) -> Option<Buf> {
         let units = self.units?;
-        let MatMul { batch, m, k, n, ta, tb } = d;
+        let MatMul {
+            batch,
+            m,
+            k,
+            n,
+            ta,
+            tb,
+        } = d;
         if batch * m * k * n == 0 {
             return None;
         }
@@ -556,31 +761,84 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let parts = (MIN_GROUPS / groups).clamp(1, k.div_ceil(MIN_PART));
         let step = k.div_ceil(parts).next_multiple_of(T);
         let parts = k.next_multiple_of(T).div_ceil(step);
-        let a = self.tiled(a, Stored { ty: of, batch, outer: m, k, along_k: !ta })?;
-        let in_place = !self.integrated && !tb && m <= FEW_ROWS && k * n >= FAR && [k, n].iter().all(|v| v.is_multiple_of(T));
+        let a = self.tiled(
+            a,
+            Stored {
+                ty: of,
+                batch,
+                outer: m,
+                k,
+                along_k: !ta,
+            },
+        )?;
+        let in_place = !self.integrated
+            && !tb
+            && m <= FEW_ROWS
+            && k * n >= FAR
+            && [k, n].iter().all(|v| v.is_multiple_of(T));
         let b = if in_place && of == DType::F16 {
-            Tiled { buf: b.clone(), scale: None, along_k: false, in_place }
+            Tiled {
+                buf: b.clone(),
+                scale: None,
+                along_k: false,
+                in_place,
+            }
         } else {
-            self.tiled(b, Stored { ty: of, batch, outer: n, k, along_k: tb })?
+            self.tiled(
+                b,
+                Stored {
+                    ty: of,
+                    batch,
+                    outer: n,
+                    k,
+                    along_k: tb,
+                },
+            )?
         };
         // Two `BF16` values share a word: in rows of an odd length different groups would write it.
-        let made = if parts > 1 || to == DType::BF16 && n % 2 == 1 { DType::F32 } else { to };
+        let made = if parts > 1 || to == DType::BF16 && n % 2 == 1 {
+            DType::F32
+        } else {
+            to
+        };
         let out = self.alloc(made.words(batch * parts * m * n));
-        let place = Place { out: out.buf.as_ref()?, ty: made, matrix: m * n, row: n, first: 0 };
+        let place = Place {
+            out: out.buf.as_ref()?,
+            ty: made,
+            matrix: m * n,
+            row: n,
+            first: 0,
+        };
         self.tile_product(&units, [&a, &b], false, [batch, m, k, n], step, place)?;
         let y: Buf = Arc::new(out);
-        let y = if parts > 1 { self.reduce(DType::F32, Reduce::Sum, &y, batch, parts, m * n) } else { y };
-        Some(if to == made { y } else { self.cast(&y, DType::F32, to, batch * m * n) })
+        let y = if parts > 1 {
+            self.reduce(DType::F32, Reduce::Sum, &y, batch, parts, m * n)
+        } else {
+            y
+        };
+        Some(if to == made {
+            y
+        } else {
+            self.cast(&y, DType::F32, to, batch * m * n)
+        })
     }
 
     /// [`Backend::conv`] forward, as a product of the copied windows. `None` without matrix units and
     /// where `F32` is faster.
-    pub(super) fn units_conv(&self, x: &Buf, weight: &Buf, [of, to]: [DType; 2], c: &Convolution) -> Option<Buf> {
+    pub(super) fn units_conv(
+        &self,
+        x: &Buf,
+        weight: &Buf,
+        [of, to]: [DType; 2],
+        c: &Convolution,
+    ) -> Option<Buf> {
         let units = self.units?;
         if !c.fits() || of == DType::F32 && c.products() < WORK {
             return None;
         }
-        if of == DType::F16 && let Some(y) = self.pixel_conv(x, weight, to, c) {
+        if of == DType::F16
+            && let Some(y) = self.pixel_conv(x, weight, to, c)
+        {
             return Some(y);
         }
         if let Some(y) = self.implicit_conv(x, weight, [of, to], c) {
@@ -591,21 +849,63 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         }
         let (k, plane) = (c.taps(), c.plane());
         let volume = c.size.iter().product();
-        let a = self.tiled(weight, Stored { ty: of, batch: 1, outer: c.out, k, along_k: true })?;
-        let positions = Stored { ty: of, batch: c.n, outer: volume, k: c.c, along_k: false };
-        let sizes = if of == DType::F16 { None } else { Some(self.scales(x, &positions)?) };
-        let made = if to == DType::BF16 && plane % 2 == 1 { DType::F32 } else { to };
+        let a = self.tiled(
+            weight,
+            Stored {
+                ty: of,
+                batch: 1,
+                outer: c.out,
+                k,
+                along_k: true,
+            },
+        )?;
+        let positions = Stored {
+            ty: of,
+            batch: c.n,
+            outer: volume,
+            k: c.c,
+            along_k: false,
+        };
+        let sizes = if of == DType::F16 {
+            None
+        } else {
+            Some(self.scales(x, &positions)?)
+        };
+        let made = if to == DType::BF16 && plane % 2 == 1 {
+            DType::F32
+        } else {
+            to
+        };
         let len = c.n * c.out * plane;
         let out = self.alloc(made.words(len));
-        let step = (CHUNK / (2 * k * c.n)).max(COLUMNS).next_multiple_of(units.block[1] * T);
+        let step = (CHUNK / (2 * k * c.n))
+            .max(COLUMNS)
+            .next_multiple_of(units.block[1] * T);
         for first in (0..plane).step_by(step) {
             let count = step.min(plane - first);
             let b = self.tiled_windows(x, of, c, [first, count], sizes.as_ref())?;
-            let place = Place { out: out.buf.as_ref()?, ty: made, matrix: c.out * plane, row: plane, first };
-            self.tile_product(&units, [&a, &b], true, [c.n, c.out, k, count], k.next_multiple_of(T), place)?;
+            let place = Place {
+                out: out.buf.as_ref()?,
+                ty: made,
+                matrix: c.out * plane,
+                row: plane,
+                first,
+            };
+            self.tile_product(
+                &units,
+                [&a, &b],
+                true,
+                [c.n, c.out, k, count],
+                k.next_multiple_of(T),
+                place,
+            )?;
         }
         let y: Buf = Arc::new(out);
-        Some(if to == made { y } else { self.cast(&y, DType::F32, to, len) })
+        Some(if to == made {
+            y
+        } else {
+            self.cast(&y, DType::F32, to, len)
+        })
     }
 }
 
@@ -613,7 +913,14 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
 ///
 /// Parameters: m, n, k in whole tiles, k of a part, parts, whether there is an A for each matrix,
 /// [`Place`], groups across a strip of B, and strips.
-fn product(u: &Units, along: [bool; 2], in_place: [bool; 2], scaled: bool, to: DType, fours: bool) -> String {
+fn product(
+    u: &Units,
+    along: [bool; 2],
+    in_place: [bool; 2],
+    scaled: bool,
+    to: DType,
+    fours: bool,
+) -> String {
     let [down, across] = u.block;
     let mut inputs = vec![("a", "f16"), ("b", "f16")];
     if scaled {
@@ -712,25 +1019,48 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     }
     s += "    }\n    let to = part * p[6] + p[8];\n";
     let value = |e: &str, col: &str| {
-        if scaled { format!("grown(w[{e}], sa[za * m + row], sb[z * n + {col}])") } else { format!("w[{e}]") }
+        if scaled {
+            format!("grown(w[{e}], sa[za * m + row], sb[z * n + {col}])")
+        } else {
+            format!("w[{e}]")
+        }
     };
     // Elements that an invocation writes at once.
-    let per = if fours { 4 } else if to == DType::BF16 { 2 } else { 1 };
+    let per = if fours {
+        4
+    } else if to == DType::BF16 {
+        2
+    } else {
+        1
+    };
     let half = |e: &str, col: &str| format!("bf16_bits(bitcast<u32>({}))", value(e, col));
     let write = if fours {
         let [a, b, c, d] = [0, 1, 2, 3].map(|i| {
             let (e, col) = (format!("e + {i}u"), format!("col + {i}u"));
-            if to == DType::BF16 { half(&e, &col) } else { value(&e, &col) }
+            if to == DType::BF16 {
+                half(&e, &col)
+            } else {
+                value(&e, &col)
+            }
         });
         if to == DType::BF16 {
-            format!("o[(to + row * p[7] + col) / 4u] = vec2<u32>({a} | ({b} << 16u), {c} | ({d} << 16u));")
+            format!(
+                "o[(to + row * p[7] + col) / 4u] = vec2<u32>({a} | ({b} << 16u), {c} | ({d} << 16u));"
+            )
         } else {
             format!("o[(to + row * p[7] + col) / 4u] = {narrow}(vec4<f32>({a}, {b}, {c}, {d}));")
         }
     } else if per == 2 {
-        format!("o[(to + row * p[7] + col) / 2u] = {} | ({} << 16u);", half("e", "col"), half("e + 1u", "col + 1u"))
+        format!(
+            "o[(to + row * p[7] + col) / 2u] = {} | ({} << 16u);",
+            half("e", "col"),
+            half("e + 1u", "col + 1u")
+        )
     } else {
-        format!("o[to + row * p[7] + col] = {narrow}({});", value("e", "col"))
+        format!(
+            "o[to + row * p[7] + col] = {narrow}({});",
+            value("e", "col")
+        )
     };
     for r in 0..down {
         for c in 0..across {

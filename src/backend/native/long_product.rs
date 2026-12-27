@@ -35,7 +35,9 @@ impl Native {
         if self.0.driver.group() != TEAMS * 64 || !pays(d, self.shares_memory()) {
             return None;
         }
-        let &MatMul { m, k, n, ta, tb, .. } = d;
+        let &MatMul {
+            m, k, n, ta, tb, ..
+        } = d;
         let [along_a, along_b] = [!ta, tb].map(u8::from);
         let kernel = self.kernel_named(&format!("long_product_{along_a}{along_b}"), |name| Kernel {
             name: name.into(),
@@ -52,6 +54,13 @@ impl Native {
         let out = self.alloc(parts * m * n);
         let p = params([m, k, n, step, across, down * across]);
         self.launch(kernel, &[out.mem, raw(a), raw(b)], p, parts * down * across);
-        Some(self.reduce(DType::F32, Reduce::Sum, &(Arc::new(out) as Buf), 1, parts, m * n))
+        Some(self.reduce(
+            DType::F32,
+            Reduce::Sum,
+            &(Arc::new(out) as Buf),
+            1,
+            parts,
+            m * n,
+        ))
     }
 }

@@ -3,7 +3,7 @@
 // that adds two products to a number of 32 bits. `units.rs` defines TYPE, 0 for F16, 1 for BF16 and 2
 // for TF32.
 //
-// Both take the inner axis by pairs, which go together in a word; in TF32 a word has one value. A tile
+// Both take the inner axis by pairs, which go together in a word; in TF32 a word has one value. On AMD a tile
 // of BM by BN results takes BK words of the inner axis at a time, a slab, through the shared memory:
 // while it multiplies some, the next ones are on their way.
 #ifdef __OPENCL_VERSION__
@@ -168,17 +168,13 @@ KERNEL BOUNDS name(GLOBAL idx* o, GLOBAL const ELEMENT* a, GLOBAL const ELEMENT*
     product(BM, BN, ALONG_A, ALONG_B, o, a, b, p, sa, sb); \
 }
 #else
-// ---- NVIDIA: warps of 32 items, each with RA blocks of 16 rows and RB of 8 columns ----
+// ---- NVIDIA: a warp of 32 items makes a tile of 64 by 64 results, 4 blocks of 16 rows by 8 of 8 columns ----
 //
-// The memory unit copies the operands to the shared memory by itself, as they are stored: a slab has
-// rows of BK words when it is ALONG, and otherwise rows of BM (or BN) elements. STAGES of them are there or
-// on their way at once. TEAM items share a tile, and a group has one team or two, which do not wait for
-// each other.
-#define BK 16
-#define STAGES 3
-#ifndef TEAM
-#define TEAM GROUP
-#endif
+// The operands are read where they are, 16 bytes per item, without a copy and without shared memory. An instruction takes
+// from each item two pairs of values of a row (of a column of the second operand), and which row, column and pair it is
+// does not matter as long as all agree. So the rows of a tile and the inner axis are dealt out in the order in which an
+// item finds them together: when an operand is ALONG, four pairs that follow each other in a row, and otherwise a run of
+// eight rows in each of eight steps of the inner axis. The next values are asked for before the present ones are used.
 #if TYPE == 2
 #define MMA "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
 #elif TYPE == 1
@@ -186,21 +182,12 @@ KERNEL BOUNDS name(GLOBAL idx* o, GLOBAL const ELEMENT* a, GLOBAL const ELEMENT*
 #else
 #define MMA "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
 #endif
-#ifdef __OPENCL_VERSION__
-INLINE idx shared_address(LOCAL idx* s) { return (idx)(ulong)s; }
-#define ADDRESS(p) ((ulong)(p))
-#else
-INLINE idx shared_address(idx* s) {
-    idx y;
-    ASM("{ .reg .u64 p; cvta.to.shared.u64 p, %1; cvt.u32.u64 %0, p; }" : "=r"(y) : "l"(s));
-    return y;
-}
-#define ADDRESS(p) (p)
-#endif
+// Values of the inner axis that a tile takes at a time.
+#define SPAN (16 * PER)
 
-#define ROW_OR_COLUMN(ALONG, at0, stride, r, l, count) \
-    ((at0) + (ALONG ? LEAST(r, (count) - 1) * (stride) + LEAST(l, last - 1) / FOUR * FOUR \
-                    : LEAST(l, last - 1) * (stride) + LEAST(r, FILLED(count) - FOUR)))
+INLINE uint4 no_values(void) { uint4 v; v.x = v.y = v.z = v.w = 0; return v; }
+#define ROW_AT(at0, stride, r) ((at0) + (r) * (stride))
+#define AS_IT_IS(l) (l)
 #ifdef WINDOWS
 // Row `r` is a window of an image with the channels of each position together, STORED of them, and the
 // inner axis goes over the positions of the kernel. v: 18 windows down, 19 across; what the image
@@ -209,112 +196,108 @@ INLINE idx shared_address(idx* s) {
     ((w) / p.v[19] / p.v[18] * p.v[20] + (w) / p.v[19] % p.v[18] * p.v[21] + (w) % p.v[19] * p.v[22])
 #define TAP(l) \
     ((l) / STORED / (K1 * K2) * p.v[23] + (l) / STORED / K2 % K1 * p.v[24] + (l) / STORED % K2 * p.v[25] + (l) % STORED)
-#define SECOND(ALONG, at0, stride, r, l, count) ((at0) + WINDOW(LEAST(r, (count) - 1)) + TAP(LEAST(l, last - 1) / FOUR * FOUR))
+#define SECOND_AT(at0, stride, r) ((at0) + WINDOW(r))
 #else
-#define SECOND ROW_OR_COLUMN
+#define SECOND_AT ROW_AT
+#define TAP AS_IT_IS
 #endif
-#define COPY(N, ALONG, s, src, PLACE, at0, stride, first, count, k0) \
-    UNROLL for (int e = 0; e < (N) * (BK / 4) / TEAM; e++) { \
-        const int line = (N) / FOUR; \
-        idx i = t | e * TEAM, l = (k0) + (ALONG ? i % (BK / 4) * FOUR : i / line); \
-        idx r = (first) + (ALONG ? i / (BK / 4) : i % line * FOUR); \
-        idx from = PLACE(ALONG, at0, stride, r, l, count); \
-        ASM volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" \
-            :: "r"((s) + i * 16), "l"(ADDRESS((src) + from)), "r"(l < last ? 16 : 0)); \
+// Where the 64 rows from `first` on start that an item reads. Past the last row it reads one that nobody writes.
+#define PLACES(ALONG, PLACE, to, at0, stride, first, count) \
+    UNROLL for (int q = 0; q < 8; q++) { \
+        idx r = (first) + (ALONG ? q * 8 + row : row * 8 + (PER == 1 ? q % 2 * 4 : 0)), most = ALONG ? (count) - 1 : FILLED(count) - FOUR; \
+        r = LEAST(r, most); \
+        to[q] = ALONG ? PLACE(at0, stride, r) : (at0) + r; \
     }
-#define COPY_BOTH(s) \
-    if ((s) < slabs) { \
-        COPY(BM, ALONG_A, sa + (s) % STAGES * SIZE_A, a, ROW_OR_COLUMN, a0, p.v[9], i0, m, start + (s) * BK * PER) \
-        COPY(BN, ALONG_B, sb + (s) % STAGES * SIZE_B, b, SECOND, b0, p.v[12], j0, n, start + (s) * BK * PER) \
-    } \
-    ASM volatile("cp.async.commit_group;");
-// Until the next slab is there for the whole team.
-#define NEXT \
-    ASM volatile("cp.async.wait_group %0;" :: "n"(STAGES - 2)); \
-    ASM volatile("bar.sync %0, %1;" :: "r"(team), "n"(TEAM));
+// What an item brings of SPAN values of the inner axis from `l0` on, with zeros past its end. It reads there too, from
+// the start: a read under a condition took up to a fifth longer on an RTX 5060 Ti.
+#define BRING(ALONG, INNER, to, src, places, stride, l0) \
+    if (ALONG) { \
+        idx l = (l0) + column * FOUR; \
+        idx inner = INNER(l < last ? l : start); \
+        UNROLL for (int q = 0; q < 8; q++) { to[q] = *(GLOBAL const uint4*)((src) + (places[q] + inner)); if (l >= last) to[q] = no_values(); } \
+    } else UNROLL for (int q = 0; q < 8; q++) { \
+        idx l = (l0) + column * (8 / (3 - PER)) + q / (3 - PER); \
+        to[q] = *(GLOBAL const uint4*)((src) + (places[q] + (l < last ? l : start) * (stride))); \
+        if (l >= last) to[q] = no_values(); \
+    }
+#define PART(v, e) ((e) == 0 ? (v).x : (e) == 1 ? (v).y : (e) == 2 ? (v).z : (v).w)
+// Word `e` of the four that an item has of the inner axis, for block `c` of eight rows.
+#define WORD(ALONG, v, e, c) \
+    (ALONG ? PART(v[c], e) \
+     : PER == 1 ? PART(v[(e) * 2 + (c) / 4], (c) % 4) \
+     : (c) % 2 == 0 ? (PART(v[(e) * 2], (c) / 2) & 0xFFFFu) | PART(v[(e) * 2 + 1], (c) / 2) << 16 \
+                    : PART(v[(e) * 2], (c) / 2) >> 16 | (PART(v[(e) * 2 + 1], (c) / 2) & 0xFFFF0000u))
 
-// The blocks of half a slab in the registers of a warp, as the instruction shares them out.
-#if PER == 2
-// Four matrices of 8 by 8: the items of each quarter of the warp tell where the rows of one are.
-#define MATRICES(way, to, address) \
-    ASM volatile("ldmatrix.sync.aligned.m8n8.x4" way ".shared.b16 {%0, %1, %2, %3}, [%4];" \
-        : "=r"((to)[0]), "=r"((to)[1]), "=r"((to)[2]), "=r"((to)[3]) : "r"(address))
-#define BLOCKS(x, y, s, u) { \
-        idx pa = sa + (s) % STAGES * SIZE_A, pb = sb + (s) % STAGES * SIZE_B, row = lane % 8, right = lane / 8 % 2, far = lane / 16; \
-        UNROLL for (int q = 0; q < RA; q++) { \
-            idx i = (ia + q) * 16 + right * 8, l = (u) * 16 + far * 8; \
-            if (ALONG_A) MATRICES("", x[q], pa + (i + row) * ROW_A + l * 2); \
-            else MATRICES(".trans", x[q], pa + (l + row) * ROW_A + i * 2); \
-        } \
-        UNROLL for (int q = 0; q < RB; q += 2) { \
-            idx v[4], j = (jb + q + far) * 8, l = (u) * 16 + right * 8; \
-            if (ALONG_B) MATRICES("", v, pb + (j + row) * ROW_B + l * 2); \
-            else MATRICES(".trans", v, pb + (l + row) * ROW_B + j * 2); \
-            y[q][0] = v[0]; y[q][1] = v[1]; y[q + 1][0] = v[2]; y[q + 1][1] = v[3]; \
-        } \
-    }
-#else
-#define WORD(to, address) ASM volatile("ld.shared.b32 %0, [%1];" : "=r"(to) : "r"(address))
-#define BLOCKS(x, y, s, u) { \
-        idx pa = sa + (s) % STAGES * SIZE_A, pb = sb + (s) % STAGES * SIZE_B; \
-        UNROLL for (int q = 0; q < RA; q++) UNROLL for (int e = 0; e < 4; e++) { \
-            idx i = (ia + q) * 16 + lane / 4 + e % 2 * 8, l = (u) * 8 + lane % 4 + e / 2 * 4; \
-            WORD(x[q][e], pa + (ALONG_A ? i : l) * ROW_A + (ALONG_A ? l : i) * 4); \
-        } \
-        UNROLL for (int q = 0; q < RB; q++) UNROLL for (int e = 0; e < 2; e++) { \
-            idx j = (jb + q) * 8 + lane / 4, l = (u) * 8 + lane % 4 + e * 4; \
-            WORD(y[q][e], pb + (ALONG_B ? j : l) * ROW_B + (ALONG_B ? l : j) * 4); \
-        } \
-    }
-#endif
-#define ADD(x, y) \
-    UNROLL for (int r = 0; r < RA; r++) UNROLL for (int c = 0; c < RB; c++) { \
-        const int e = (r * RB + c) * 4; \
-        ASM volatile(MMA "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};" \
-            : "+f"(acc[e]), "+f"(acc[e + 1]), "+f"(acc[e + 2]), "+f"(acc[e + 3]) \
-            : "r"(x[r][0]), "r"(x[r][1]), "r"(x[r][2]), "r"(x[r][3]), "r"(y[c][0]), "r"(y[c][1])); \
-    }
-
-INLINE void product(const int BM, const int BN, const int ALONG_A, const int ALONG_B, GLOBAL idx* o,
-                    GLOBAL const ELEMENT* a, GLOBAL const ELEMENT* b, Params p, idx sa, idx sb) {
-    // The compiler then knows how far they go.
-    idx t = LOCAL_ID % TEAM, team = LOCAL_ID / TEAM % (GROUP / TEAM), tile = GROUP_ID * (GROUP / TEAM) + team;
+INLINE void product(const int ALONG_A, const int ALONG_B, GLOBAL idx* o, GLOBAL const ELEMENT* a, GLOBAL const ELEMENT* b, Params p) {
+    idx lane = LOCAL_ID % 32, row = lane / 4, column = lane % 4, tile = GROUP_ID * (ITEMS / 32) + LOCAL_ID / 32;
     if (tile >= p.v[17]) return;
-    TILE_OF(tile)
-    // Bytes of a slab and of its rows.
-    const int SIZE_A = BM * BK * 4, SIZE_B = BN * BK * 4;
-    const int ROW_A = ALONG_A ? BK * 4 : BM * 4 / PER, ROW_B = ALONG_B ? BK * 4 : BN * 4 / PER;
-    sa += team * STAGES * SIZE_A;
-    sb += team * STAGES * SIZE_B;
-    // Two rows of warps.
-    const int ABREAST = TEAM / 64, RA = BM / 32, RB = BN / 8 / ABREAST;
-    idx lane = t % 32, warp = t / 32, ia = warp / ABREAST * RA, jb = warp % ABREAST * RB;
-    UNROLL for (int s = 0; s < STAGES - 1; s++) { COPY_BOTH(s) }
-    // While half a slab is multiplied the next half comes to the registers, also across the wait for the
-    // next slab, so that the tensor cores always have something to do.
-    idx x0[4][4], y0[4][2], x1[4][4], y1[4][2];
-    NEXT
-    COPY_BOTH(STAGES - 1)
-    BLOCKS(x0, y0, 0, 0)
-    for (idx s = 0; s < slabs; s++) {
-        BLOCKS(x1, y1, s, 1)
-        ADD(x0, y0)
-        if (s + 1 < slabs) {
-            NEXT
-            COPY_BOTH(s + STAGES)
-            BLOCKS(x0, y0, s + 1, 0)
+    idx m = p.v[0], n = p.v[1], gx = p.v[5], gy = p.v[6];
+    idx z = tile / (gx * gy), i0 = tile / gx % gy * 64, j0 = tile % gx * 64, whole = z / p.v[4], start = z % p.v[4] * p.v[3];
+    idx last = LEAST(start + p.v[3], p.v[2]);
+    idx a0 = p.v[8] + whole * p.v[10], b0 = p.v[11] + whole * p.v[13], at = p.v[14] + z * p.v[16], stride = p.v[15];
+    float acc[4][8][4];
+    UNROLL for (int r = 0; r < 4; r++) UNROLL for (int c = 0; c < 8; c++) UNROLL for (int e = 0; e < 4; e++) acc[r][c][e] = 0.0f;
+    uint4 x[8], y[8];
+    idx from_a[8], from_b[8];
+    PLACES(ALONG_A, ROW_AT, from_a, a0, p.v[9], i0, m)
+    PLACES(ALONG_B, SECOND_AT, from_b, b0, p.v[12], j0, n)
+    BRING(ALONG_A, AS_IT_IS, x, a, from_a, p.v[9], start)
+    BRING(ALONG_B, TAP, y, b, from_b, p.v[12], start)
+    for (idx k = start; k < last; k += SPAN) {
+        uint4 nx[8], ny[8];
+        idx next = k + SPAN;
+        BRING(ALONG_A, AS_IT_IS, nx, a, from_a, p.v[9], next)
+        BRING(ALONG_B, TAP, ny, b, from_b, p.v[12], next)
+        UNROLL for (int s = 0; s < 4; s += 2) UNROLL for (int r = 0; r < 4; r++) {
+            idx u0 = WORD(ALONG_A, x, s, r * 2), u1 = WORD(ALONG_A, x, s, r * 2 + 1);
+            idx u2 = WORD(ALONG_A, x, s + 1, r * 2), u3 = WORD(ALONG_A, x, s + 1, r * 2 + 1);
+            UNROLL for (int c = 0; c < 8; c++) {
+                idx v0 = WORD(ALONG_B, y, s, c), v1 = WORD(ALONG_B, y, s + 1, c);
+                ASM volatile(MMA "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(acc[r][c][0]), "+f"(acc[r][c][1]), "+f"(acc[r][c][2]), "+f"(acc[r][c][3])
+                    : "r"(u0), "r"(u1), "r"(u2), "r"(u3), "r"(v0), "r"(v1));
+            }
         }
-        ADD(x1, y1)
+        UNROLL for (int q = 0; q < 8; q++) { x[q] = nx[q]; y[q] = ny[q]; }
     }
-    UNROLL for (int r = 0; r < RA; r++) UNROLL for (int c = 0; c < RB; c++) UNROLL for (int e = 0; e < 4; e++)
-        PUT(i0 + (ia + r) * 16 + lane / 4 + e / 2 * 8, j0 + (jb + c) * 8 + lane % 4 * 2 + e % 2, acc[(r * RB + c) * 4 + e]);
+    // An item has two results of each block of 8 by 8: neighbours if the second operand is ALONG, and otherwise each next to
+    // those of the other blocks.
+    idx same = PER == 2 && p.v[7], wide = at % 8 == 0 && stride % 8 == 0;
+    UNROLL for (int h = 0; h < 8; h++) {
+        idx i = ALONG_A ? i0 + h * 8 + row : i0 + row * 8 + h;
+        if (i >= m) continue;
+        if (ALONG_B) {
+            UNROLL for (int c = 0; c < 8; c++) {
+                idx j = j0 + c * 8 + column * 2;
+                float v0 = acc[h / 2][c][h % 2 * 2], v1 = acc[h / 2][c][h % 2 * 2 + 1];
+                if (same && wide && j + 2 <= n) o[(at + i * stride + j) / 2] = (idx)narrowed(v0) | (idx)narrowed(v1) << 16;
+                else { put(o, at, stride, same, i, j, m, n, v0); put(o, at, stride, same, i, j + 1, m, n, v1); }
+            }
+        } else UNROLL for (int e = 0; e < 2; e++) {
+            idx j = j0 + (column * 2 + e) * 8;
+#define OF(c) acc[h / 2][c][h % 2 * 2 + e]
+            if (wide && j + 8 <= n) {
+                uint4 v;
+                if (same) {
+                    v.x = (idx)narrowed(OF(0)) | (idx)narrowed(OF(1)) << 16; v.y = (idx)narrowed(OF(2)) | (idx)narrowed(OF(3)) << 16;
+                    v.z = (idx)narrowed(OF(4)) | (idx)narrowed(OF(5)) << 16; v.w = (idx)narrowed(OF(6)) | (idx)narrowed(OF(7)) << 16;
+                    *(GLOBAL uint4*)((GLOBAL ushort*)o + at + i * stride + j) = v;
+                } else UNROLL for (int c = 0; c < 8; c += 4) {
+                    v.x = AS_BITS(OF(c)); v.y = AS_BITS(OF(c + 1)); v.z = AS_BITS(OF(c + 2)); v.w = AS_BITS(OF(c + 3));
+                    *(GLOBAL uint4*)(o + at + i * stride + j + c) = v;
+                }
+            } else UNROLL for (int c = 0; c < 8; c++) put(o, at, stride, same, i, j + c, m, n, OF(c));
+        }
+    }
 }
+#undef BOUNDS
+#ifdef __OPENCL_VERSION__
+#define BOUNDS __attribute__((reqd_work_group_size(ITEMS, 1, 1)))
+#else
+#define BOUNDS __launch_bounds__(ITEMS)
+#endif
 #define UNITS(name, BM, BN, ALONG_A, ALONG_B) \
-KERNEL BOUNDS name(GLOBAL idx* o, GLOBAL const ELEMENT* a, GLOBAL const ELEMENT* b, Params p) { \
-    SHARED idx sa[GROUP / TEAM * STAGES * BM * BK] __attribute__((aligned(16))); \
-    SHARED idx sb[GROUP / TEAM * STAGES * BN * BK] __attribute__((aligned(16))); \
-    product(BM, BN, ALONG_A, ALONG_B, o, a, b, p, shared_address(sa), shared_address(sb)); \
-}
+KERNEL BOUNDS name(GLOBAL idx* o, GLOBAL const ELEMENT* a, GLOBAL const ELEMENT* b, Params p) { product(ALONG_A, ALONG_B, o, a, b, p); }
 #endif
 
 // Matrices whose rows start at multiples of FOUR, with zeros after each. v: 0 words of a row, 1 rows, 2 matrices,

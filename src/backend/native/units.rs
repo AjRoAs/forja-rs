@@ -69,10 +69,10 @@ impl Native {
     ) -> Option<Buf> {
         let amd = self.0.driver.instruction() == Some(Instruction::Pairs);
         let wmma = amd && m >= 128 && n >= 128 && k.is_multiple_of(16);
-        let tile = if wmma {
-            TENSOR[0]
-        } else {
-            pick(if amd { &PAIRS } else { &TENSOR }, batch, m, n)
+        let tile = match (wmma, amd) {
+            (true, _) => WAVE,
+            (_, true) => pick(&PAIRS, batch, m, n),
+            _ => TENSOR,
         };
         // A small result with a long inner axis: parts of it at once, summed afterwards.
         let parts = match into {
@@ -116,7 +116,7 @@ impl Native {
         let kernel = if wmma {
             let name = format!("wave_{}", name(types, &tile, along));
             self.kernel_named(&name, |n| {
-                let header = prelude(types, tile.team);
+                let header = prelude(types);
                 let body = include_str!("wave.c");
                 let [a, b] = along.map(u8::from);
                 Kernel {
@@ -165,8 +165,8 @@ impl Native {
             .into_iter()
             .flat_map(|d| [d.at, d.row, d.batch]);
         let p = params(head.into_iter().chain(places).chain([all]).chain(more));
-        let groups = all.div_ceil(self.0.driver.group() / tile.team);
-        self.launch(kernel, &[out.mem, a.mem, b.mem], p, groups);
+        let groups = all.div_ceil(tile.items / tile.team);
+        self.launch_of(tile.items, kernel, &[out.mem, a.mem, b.mem], p, groups);
     }
 
     /// `batch` matrices of `rows` rows of `len` elements as the kernels read them, 16 bytes at a time: as they
@@ -222,31 +222,36 @@ impl Native {
 pub(super) struct Tile {
     pub rows: usize,
     pub cols: usize,
+    /// Items of a tile, and of a group, which may have several.
     pub team: usize,
+    pub items: usize,
 }
-/// Large and small tiles for each instruction, from sweeps on an RTX 5060 Ti and a Radeon 880M.
-const TENSOR: [Tile; 2] = [
-    Tile {
-        rows: 128,
-        cols: 128,
-        team: 256,
-    },
-    Tile {
-        rows: 64,
-        cols: 64,
-        team: 128,
-    },
-];
+/// Of the tensor cores: a warp each. Groups of one, two and four warps are within 2 % on an RTX 5060 Ti.
+pub(super) const TENSOR: Tile = Tile {
+    rows: 64,
+    cols: 64,
+    team: 32,
+    items: 64,
+};
+const WAVE: Tile = Tile {
+    rows: 128,
+    cols: 128,
+    team: 256,
+    items: 256,
+};
+/// Large and small tiles for the instruction of AMD, from sweeps on a Radeon 880M.
 const PAIRS: [Tile; 2] = [
     Tile {
         rows: 128,
         cols: 64,
         team: 256,
+        items: 256,
     },
     Tile {
         rows: 64,
         cols: 64,
         team: 256,
+        items: 256,
     },
 ];
 
@@ -261,11 +266,6 @@ fn pick(sizes: &[Tile; 2], batch: usize, m: usize, n: usize) -> Tile {
     }
 }
 
-/// The tile of the tensor cores for `batch` results of `m x n`.
-pub(super) fn tensor_tile(batch: usize, m: usize, n: usize) -> Tile {
-    pick(&TENSOR, batch, m, n)
-}
-
 impl Tile {
     fn count(&self, batch: usize, m: usize, n: usize) -> usize {
         batch * m.div_ceil(self.rows) * n.div_ceil(self.cols)
@@ -278,7 +278,7 @@ impl Tile {
     fn kernel(&self, types: Types, along: [bool; 2]) -> Kernel {
         let name = name(types, self, along);
         let text = self.text(&name, along);
-        kernel(name, source(types, self.team, &text))
+        kernel(name, source(types, &text))
     }
 }
 
@@ -286,7 +286,7 @@ impl Tile {
 fn align(types: Types) -> Kernel {
     let name = format!("units_align_{}", kind(types));
     let text = format!("ALIGN({name})");
-    kernel(name, source(types, 256, &text))
+    kernel(name, source(types, &text))
 }
 
 fn kernel(name: String, c: String) -> Kernel {
@@ -311,18 +311,21 @@ fn name(types: Types, t: &Tile, along: [bool; 2]) -> String {
     format!("units_{}_{}_{}_{a}_{b}", kind(types), t.rows, t.cols)
 }
 
-fn source(types: Types, team: usize, kernel: &str) -> String {
-    format!("{}\n{kernel}\n", prelude(types, team))
+fn source(types: Types, kernel: &str) -> String {
+    format!("{}\n{kernel}\n", prelude(types))
 }
 
-/// units.c for operands of `types`, with a tile for each `team` items.
-pub(super) fn prelude(types: Types, team: usize) -> String {
+/// units.c for operands of `types`.
+pub(super) fn prelude(types: Types) -> String {
     let number = match types.of {
         DType::F16 => 0,
         DType::BF16 => 1,
         _ => 2,
     };
-    format!("#define TYPE {number}\n#define TEAM {team}\n{SOURCE}")
+    format!(
+        "#define TYPE {number}\n#define ITEMS {}\n{SOURCE}",
+        TENSOR.items
+    )
 }
 
 #[cfg(test)]
@@ -338,13 +341,11 @@ mod tests {
         });
         let tiles = |types| {
             let ways = [[true, true], [true, false], [false, true], [false, false]];
-            TENSOR
-                .iter()
-                .flat_map(move |t| ways.map(|along| t.kernel(types, along)))
+            ways.map(|along| TENSOR.kernel(types, along))
         };
         let all = each
             .into_iter()
-            .flat_map(|types| tiles(types).chain([align(types)]));
+            .flat_map(|types| tiles(types).into_iter().chain([align(types)]));
         all.map(|k| (k.name, custom_source(k.c.as_ref().unwrap())))
             .collect()
     }
