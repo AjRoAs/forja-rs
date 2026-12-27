@@ -352,7 +352,7 @@ sample nms 1000 boxes	0.0937
 fft inverse 4096x1024	1.3018
 fft real 4096x1024	0.5215
 fft real inverse 4096x1024	0.4681
-fft complex 1024x1000	0.2789
+fft complex 1024x1000	0.2083
 fft complex prime 64x1021	0.0930
 fft complex 1M points	0.8159
 fft inverse STFT 8x30 s	3.0949

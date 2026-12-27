@@ -20,11 +20,11 @@ PyTorch, en [OPERACIONES.md](OPERACIONES.md); las demás informan. Versiones, c�
 | Vulkan (RTX) | Burn | 447 | 307 | 88 | 52 | 0.43 |
 | Vulkan (880M) | PyTorch (ROCm) | 464 | 299 | 97 | 68 | 0.69 |
 | Vulkan (880M) | Burn | 443 | 350 | 68 | 25 | 0.31 |
-| CPU | PyTorch | 478 | 384 | 35 | 59 | 0.46 |
+| CPU | PyTorch | 478 | 385 | 35 | 58 | 0.46 |
 | CPU | JAX | 480 | 350 | 30 | 100 | 0.52 |
 | CPU | ONNX Runtime | 317 | 250 | 21 | 46 | 0.37 |
 | CPU | Burn | 471 | 417 | 10 | 44 | 0.22 |
-| CPU | SciPy/NumPy | 68 | 62 | 0 | 6 | 0.34 |
+| CPU | SciPy/NumPy | 68 | 63 | 0 | 5 | 0.34 |
 
 ## Productos con pesos cuantizados, contra ggml
 
@@ -1952,7 +1952,7 @@ Milisegundos, forja / ggml b13548.
 | fft inverse 4096x1024 | **1.3** | 2.75 | 2.6 | 65 | 28.1 | 2.61 |
 | fft real 4096x1024 | **0.521** | 0.558 | 0.564 | 54.3 | 4.69 | 0.708 |
 | fft real inverse 4096x1024 | **0.468** | – | 0.795 | no existe | 4.38 | 0.59 |
-| fft complex 1024x1000 | 0.279 | 0.241 | **0.17** | 66.9 | 31.7 | 0.255 |
+| fft complex 1024x1000 | 0.208 | 0.241 | **0.17** | 66.9 | 31.7 | 0.255 |
 | fft complex prime 64x1021 | **0.093** | 0.0941 | 0.119 | 3.63 | 0.976 | 0.102 |
 | fft complex 1M points | **0.816** | 0.837 | 7.74 | 122 | 64 | 7.69 |
 | fft inverse STFT 8x30 s | **3.09** | 11.8 | 22.2 | no existe | 5.75e+03 | 56.9 |

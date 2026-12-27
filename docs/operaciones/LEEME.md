@@ -21,7 +21,8 @@ Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_t
 | `forja-xdna`, `xrt-xdna` | La NPU con forja, y un bloque de 512 con el runtime de AMD |
 
 **`fft`, `recurrent`, `attention`, `loss`, sus gradientes, `grad softmax`, `grad cross_entropy` y `matmul scores`** son del
-27-12-2026, con `--final`: la mejor de cuatro a siete rondas entre f4f9240 y 8429abb. Otro programa ocupaba
+27-12-2026, con `--final`: la mejor de cuatro a siete rondas entre f4f9240 y 8429abb; `fft complex 1024x1000` en la CPU, de diez más,
+alternadas con PyTorch, que en ellas no mejoró su tiempo de la tabla. Otro programa ocupaba
 15 GB de la RTX, y las filas que no cabían siguen siendo las de 6530ca4, anteriores a sus kernels actuales. En los tres
 programas de la RTX: `matmul scores`, LSTM de 1024 unidades y los dos gradientes de RNN-T. En CUDA y Vulkan, además,
 `grad cross_entropy`. Solo en Vulkan: `grad softmax`, GRU de 1024 y CTC de 5000 clases.
