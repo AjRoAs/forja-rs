@@ -961,3 +961,50 @@ fn cpu_products_in_brain_floats_and_along_the_inner_axis() {
         assert_eq!(y, a.matmul_transposed(&b, ta, tb).to_dtype(DType::F32).to_vec(), "{ta} {tb}");
     }
 }
+
+/// Products and convolutions on the matrix units of Vulkan that go by strips, several to a batch, with their operands
+/// read four values at a time. Whole numbers show any value taken from another place.
+#[test]
+fn strips_on_matrix_units_keep_their_places() {
+    let _alone = alone();
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(43);
+    let mut whole = |s: &[usize]| Tensor::randn(s, &mut rng, &cpu).round().clamp(-1.0, 1.0);
+    let (a, b) = (whole(&[2, 144, 1040]), whole(&[2, 1040, 1200]));
+    let product = a.matmul(&b);
+    let (x, w) = (whole(&[3, 256, 60, 64]), whole(&[80, 256, 1, 1]));
+    let points = no_grad(|| x.conv(&w, &ConvOptions::default()));
+    for dev in devices().into_iter().filter(|d| d.id().starts_with("gpu:")) {
+        let near = |got: &Tensor, want: &Tensor, what: &str| {
+            let (got, want) = (got.to_dtype(DType::F32).to_vec(), want.to_vec());
+            assert_eq!(got.len(), want.len());
+            // The units of a Radeon round where a sum comes to 0.
+            let off = got.iter().zip(&want).position(|(g, w)| g.is_nan() || (g - w).abs() > 1e-4);
+            assert!(off.is_none(), "{what} on {}: element {off:?}", dev.name());
+        };
+        for ty in HALVES.into_iter().filter(|&ty| dev.half_products(ty)) {
+            for (ta, tb) in [(false, false), (true, true)] {
+                let turn = |t: &Tensor, turn: bool| if turn { t.transpose(1, 2) } else { t.clone() };
+                let (a, b) = (turn(&a, ta).to_dtype(ty).to_device(&dev), turn(&b, tb).to_dtype(ty).to_device(&dev));
+                let run = || no_grad(|| a.matmul_transposed(&b, ta, tb));
+                let (y, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
+                let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+                near(&y, &product.to_dtype(ty).to_dtype(DType::F32), &format!("{ty:?} {ta} {tb} {names:?}"));
+                if ty == DType::BF16 {
+                    for way in ["units_scale_fours", "units_tiles_fours"] {
+                        assert!(names.iter().any(|n| n.starts_with(way)), "{names:?} on {}", dev.name());
+                    }
+                }
+            }
+        }
+        if dev.half_products(DType::F16) {
+            let half = |t: &Tensor| t.to_dtype(DType::F16).to_device(&dev);
+            let (x, w) = (half(&x), half(&w));
+            let run = || no_grad(|| x.conv(&w, &ConvOptions::default()));
+            let (y, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
+            let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+            near(&y, &points, &format!("{names:?}"));
+            assert!(names.iter().any(|n| n.starts_with("implicit_")), "{names:?} on {}", dev.name());
+        }
+    }
+}

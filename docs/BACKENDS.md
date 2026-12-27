@@ -701,7 +701,8 @@ Hay dos caminos:
 | Con copia (`gpu/units.rs`) | Radeon: los demás núcleos | escribe todas las ventanas en un buffer y hace un producto de matrices |
 
 - **Los pesos se reordenan** por posición del núcleo. Con canales múltiplos de 16, cada paso calcula una sola posición en vez de 16.
-- **Radeon (integradas), `f16`:** `src/backend/gpu/pixels.rs` guarda antes la imagen con los canales de cada píxel juntos, y 16 ventanas seguidas se cargan directas a las unidades de matrices. Se usa con canales múltiplos de 16 y líneas que llenan las teselas al menos en 7/8, salvo en 1x1 y en 3x3 de paso 1 con más de 320 canales. Medida orientativa en la 880M: conv3d, de 13,4 a 4,0-5,2 ms; conv1d de 512 canales, de 11,1 a 8,2; 3x3 con paso 2, de 1,27 a 0,92.
+- **Radeon (integradas), `f16`:** `src/backend/gpu/pixels.rs` guarda antes la imagen con los canales de cada píxel juntos, y 16 ventanas seguidas se cargan directas a las unidades de matrices. Se usa con canales múltiplos de 16 y líneas que llenan las teselas al menos en 7/8. Las 1x1 sin relleno leen la imagen tal como está. Los grupos recorren todos los filtros sobre una franja de 256 KiB de la imagen antes de pasar a la siguiente; sin franjas, cada fila de grupos la vuelve a traer de la memoria. En la 880M (ms, mejor de 5 rondas alternadas / mejor PyTorch): 3x3 2x320, 1,82 / 1,13; 3x3 1x512, 11,2 / 8,09; paso 2, 0,86 / 0,73; 1x1, 2,22 / 1,64; dilatada, 4,86 / 5,52; conv1d, 5,31 / 8,67; conv3d, 5,21 / 5,29.
+- **Productos en la Radeon:** también por franjas, de 1 MiB de la segunda matriz: la lineal `f16` de 16x1024 a 4096 baja de 36,7 a 18,6 ms (PyTorch, 26,1).
 - **`bf16` y TF32** leen la imagen una vez más por posición, para buscar la escala de cada ventana. Con menos de 16 canales, o con 3x3 de paso 1 y hasta 320 canales, siguen en `f32`.
 - **La Radeon redondea al sumar:** sus unidades dan 4,8e-7 donde la suma exacta es 0.
 

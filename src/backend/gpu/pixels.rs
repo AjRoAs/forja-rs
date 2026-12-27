@@ -11,22 +11,62 @@ use std::fmt::Write;
 const WORK: usize = 1 << 24;
 /// Channels from which pixels that follow each other directly read slowly: a layer of 512 in one axis took twice as long.
 const FAR: usize = 256;
+/// Bytes of the image under a strip of windows. From a sweep of 192 to 2048 KiB on a Radeon 880M with 2 MiB of cache; without
+/// strips a dilated layer of 256 channels takes twice as long.
+const STRIP: usize = 1 << 18;
 
 /// From sweeps of 30 shapes on a Radeon 880M.
 fn pays(c: &Convolution) -> bool {
     let Some([_, _, wide]) = c.windows() else { return false };
     // What tiles have past the end of a line is lost.
     let full = wide * 8 >= wide.next_multiple_of(T) * 7;
-    // Kernels of one element already have their matrix in the image, and with many channels Winograd does less.
-    let other = c.taps() == c.c || c.plain_3x3() && c.c.max(c.out) > 320;
-    !other && c.groups == 1 && c.c.is_multiple_of(T) && full && c.out >= T && c.products() >= WORK
+    // Kernels of one element have their matrix in the image already.
+    c.taps() > c.c && c.groups == 1 && c.c.is_multiple_of(T) && full && c.out >= T && c.products() >= WORK
+}
+
+/// Kernels of one element over every pixel: the image already has 16 windows together for each channel.
+fn points(c: &Convolution) -> bool {
+    let whole = c.taps() == c.c && c.stride == [1; 3] && c.padding == [(0, 0); 3];
+    whole && c.groups == 1 && c.c.is_multiple_of(T) && c.plane().is_multiple_of(T) && c.out >= T && c.products() >= WORK
 }
 
 impl Gpu {
+    /// [`Gpu::pixel_conv`] for [`points`].
+    fn point_conv(&self, units: &Units, x: &Buf, weight: &Buf, to: DType, c: &Convolution) -> Option<Buf> {
+        let ([down, across], plane) = (units.block, c.plane());
+        let groups = (plane / T).div_ceil(across);
+        let wide = (STRIP / (2 * across * T * c.c)).clamp(1, groups);
+        let strips = groups.div_ceil(wide);
+        let size = [wide, c.out.div_ceil(down * T), c.n * strips];
+        if size.iter().any(|&g| g > MAX_GROUPS) {
+            return None;
+        }
+        let a = self.tiled_weights(weight, DType::F16, c, None)?;
+        let len = c.n * c.out * plane;
+        let out = self.alloc(to.words(len));
+        // One line with all the windows, whose pixels are one value apart and whose channels a plane.
+        let params = [c.out, 1, plane, plane / T, c.c, plane * c.c, 1, 0, 0, 1, 0, 0, 0, plane, wide, strips];
+        self.run_into(
+            &format!("{IMPLICIT}points_{down}_{across}_{to:?}"),
+            || source(units, [1; 3], to, true),
+            out.buf.as_ref()?,
+            &[raw(&a), raw(x)],
+            params.map(|v| v as u32).to_vec(),
+            size.map(|v| v as u32),
+        );
+        Some(Arc::new(out))
+    }
+
     /// [`Backend::conv`] forward for operands in `F16`, with the result in `to`. `None` where other ways are faster.
     pub(super) fn pixel_conv(&self, x: &Buf, weight: &Buf, to: DType, c: &Convolution) -> Option<Buf> {
         let units = self.units?;
-        if !self.integrated || !pays(c) {
+        if !self.integrated {
+            return None;
+        }
+        if points(c) {
+            return self.point_conv(&units, x, weight, to, c);
+        }
+        if !pays(c) {
             return None;
         }
         // The padded image, in pixels.
@@ -35,7 +75,12 @@ impl Gpu {
         let lines = lines2 * lines1;
         let tiles = wide.div_ceil(T);
         let [down, across] = units.block;
-        let size = [(lines * tiles).div_ceil(across), c.out.div_ceil(down * T), c.n];
+        // Down the filters for a strip of windows, before the next strip: each row of groups reads its windows again.
+        let groups = (lines * tiles).div_ceil(across);
+        let bytes = 2 * across * T * c.c * c.stride.iter().product::<usize>();
+        let wide_groups = (STRIP / bytes).clamp(1, groups);
+        let strips = groups.div_ceil(wide_groups);
+        let size = [wide_groups, c.out.div_ceil(down * T), c.n * strips];
         let copied = [(d * h * w).div_ceil(16), c.c / 16, c.n];
         if size.iter().chain(&copied).any(|&g| g > MAX_GROUPS) {
             return None;
@@ -68,11 +113,11 @@ impl Gpu {
         let len = c.n * c.out * c.plane();
         let out = self.alloc(to.words(len));
         let params = [c.out, lines, wide, tiles, c.c, pixels, lines1];
-        let params = params.into_iter().chain(apart).chain(reach).chain([stored]).map(|v| v as u32).collect();
+        let params = params.into_iter().chain(apart).chain(reach).chain([stored, wide_groups, strips]).map(|v| v as u32).collect();
         let key = format!("{IMPLICIT}pixels_{down}_{across}_{k0}x{k1}x{k2}_{to:?}");
         self.run_into(
             &key,
-            || source(&units, c.kernel, to),
+            || source(&units, c.kernel, to, false),
             out.buf.as_ref()?,
             &[raw(&a), raw(&image)],
             params,
@@ -110,8 +155,8 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
 
 /// Parameters: filters, lines of windows, windows of a line, its tiles, channels, pixels of an image, lines of a
 /// plane, then for each axis the pixels from a window to the next and from a position of the kernel to the next, and
-/// the channels from a pixel to the next.
-fn source(units: &Units, [k0, k1, k2]: [usize; 3], to: DType) -> String {
+/// the channels from a pixel to the next, groups across a strip of windows, and strips.
+fn source(units: &Units, [k0, k1, k2]: [usize; 3], to: DType, points: bool) -> String {
     let ([down, across], lanes) = (units.block, units.subgroup);
     let (out, narrow) = if to == DType::F16 { ("f16", "f16") } else { ("f32", "") };
     let mut s = format!(
@@ -121,7 +166,9 @@ var<workgroup> w: array<f32, 256>;
 fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
     let channels = p[4]; let deep = channels * {}u;
     let last = (p[0] + 15u) / 16u - 1u; let most = p[1] * p[3] - 1u;
-    let stored = p[13]; let step = p[9] * stored;\n",
+    let stored = p[13]; let step = p[9] * stored;
+    let image = id.z / p[15]; let group = id.z % p[15] * p[14] + id.x;
+    if (group * {across}u > most) {{ return; }}\n",
         header(out, &[("a", "f16"), ("b", "f16")]),
         k0 * k1 * k2,
     );
@@ -132,8 +179,13 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     for c in 0..across {
         writeln!(
             s,
-            "    let j{c} = min(id.x * {across}u + {c}u, most); let line{c} = j{c} / p[3];
-    let b{c} = (id.z * p[5] + line{c} / p[6] * p[7] + line{c} % p[6] * p[8] + j{c} % p[3] * 16u * p[9]) * stored;"
+            "    let j{c} = min(group * {across}u + {c}u, most); let line{c} = j{c} / p[3];
+    let b{c} = {};",
+            if points {
+                format!("image * p[5] + j{c} * 16u")
+            } else {
+                format!("(image * p[5] + line{c} / p[6] * p[7] + line{c} % p[6] * p[8] + j{c} % p[3] * 16u * p[9]) * stored")
+            }
         )
         .unwrap();
     }
@@ -152,7 +204,10 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         writeln!(s, "        let x{r} = coopLoadT<coop_mat16x16<f16, A>>(&a[i{r} + l * 16u], 16u);").unwrap();
     }
     for c in 0..across {
-        writeln!(s, "        let y{c} = coopLoad<coop_mat16x16<f16, B>>(&b[b{c} + away], step);").unwrap();
+        let load = if points { "coopLoadT" } else { "coopLoad" };
+        let at = if points { format!("b{c} + l * stored") } else { format!("b{c} + away") };
+        writeln!(s, "        let y{c} = {load}<coop_mat16x16<f16, B>>(&b[{at}], {});", if points { "stored" } else { "step" })
+            .unwrap();
     }
     for (r, c) in (0..down).flat_map(|r| (0..across).map(move |c| (r, c))) {
         writeln!(s, "        r{r}_{c} = coopMultiplyAdd(x{r}, y{c}, r{r}_{c});").unwrap();
@@ -166,8 +221,8 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     for (var e = t; e < 256u; e += {lanes}u) {{
         let row = (id.y * {down}u + {r}u) * 16u + e / 16u;
         let x = j{c} % p[3] * 16u + e % 16u;
-        if (row < p[0] && x < p[2] && id.x * {across}u + {c}u <= most) {{
-            o[((id.z * p[0] + row) * p[1] + line{c}) * p[2] + x] = {narrow}(w[e]);
+        if (row < p[0] && x < p[2] && group * {across}u + {c}u <= most) {{
+            o[((image * p[0] + row) * p[1] + line{c}) * p[2] + x] = {narrow}(w[e]);
         }}
     }}
     workgroupBarrier();"

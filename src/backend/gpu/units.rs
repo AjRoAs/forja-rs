@@ -26,6 +26,9 @@ const COLUMNS: usize = 4096;
 /// Values of a column that an invocation looks through for the largest one. With more, a matrix of 1024
 /// columns has too few groups for a large GPU.
 const COLUMN_PART: usize = 64;
+/// Bytes of a strip of B on an integrated GPU. A Radeon 880M, with 2 MiB of cache, multiplies 16384x1024 by 1024x4096 in
+/// 18.6 ms with this, in 19.2 and 21.8 with half and twice as much, and in 36.7 without strips.
+const STRIP: usize = 1 << 20;
 /// Products, each with its sum, from which `F32` operands go to the matrix units.
 const WORK: usize = 1 << 24;
 
@@ -142,6 +145,20 @@ fn under(w: u32, tap: u32) -> u32 {
 }
 ";
 
+/// Whether an operand is copied four values at a time: whole tiles of a type that needs a scale.
+fn by_fours(s: &Stored) -> bool {
+    matches!(s.ty, DType::BF16 | DType::F32) && s.outer.is_multiple_of(T) && s.k.is_multiple_of(T) && s.outer * s.k > 0
+}
+
+/// The type of a binding with four values of `ty` in each element, and the function `four` that reads their bits as `F32`.
+fn fours(ty: DType) -> (&'static str, &'static str) {
+    if ty == DType::BF16 {
+        let read = "let w = a[i]; return vec4<u32>(w.x << 16u, w.x & 0xffff0000u, w.y << 16u, w.y & 0xffff0000u);";
+        return ("vec2<u32>", read);
+    }
+    ("vec4<u32>", "return a[i];")
+}
+
 impl Gpu {
     /// For every outer index, the power of two that divides its largest finite value to between 1
     /// and 2, or the smallest one without any.
@@ -152,6 +169,10 @@ impl Gpu {
         let step = if s.along_k { s.k } else { s.k.min(COLUMN_PART) }.max(1);
         let parts = s.k.div_ceil(step).max(1);
         let rows = s.batch * parts * s.outer;
+        if by_fours(s) {
+            let y = self.scales_by_fours(a, s, [step, parts])?;
+            return Some(if parts == 1 { y } else { self.reduce(DType::F32, Reduce::Max, &y, s.batch, parts, s.outer) });
+        }
         let source = || {
             let body = if s.along_k {
                 "var<workgroup> part: array<u32, 64>;
@@ -202,6 +223,102 @@ fn scale(m: u32) -> f32 {{ return bitcast<f32>(max(m & 0x7f800000u, 0x800000u));
         let y = self.run(&key, source, &[raw(a)], params, rows, size);
         let whole = parts == 1;
         Some(if whole { y } else { self.reduce(DType::F32, Reduce::Max, &y, s.batch, parts, s.outer) })
+    }
+
+    /// [`Gpu::scales`] of every part of the inner axis, reading four values at a time.
+    fn scales_by_fours(&self, a: &Buf, s: &Stored, [step, parts]: [usize; 2]) -> Option<Buf> {
+        let (binding, read) = fours(s.ty);
+        let rows = s.batch * parts * s.outer;
+        let source = || {
+            let (out, body) = if s.along_k {
+                (
+                    "f32",
+                    "var<workgroup> part: array<u32, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {
+    let row = id.x + id.y * p[0];
+    var m = vec4<u32>();
+    if (row < p[1]) {
+        for (var l = t; l < p[3] / 4u; l += 64u) { m = max(m, sizes(row * (p[3] / 4u) + l)); }
+    }
+    part[t] = max(max(m.x, m.y), max(m.z, m.w));
+    workgroupBarrier();
+    for (var h = 32u; h > 0u; h /= 2u) {
+        if (t < h) { part[t] = max(part[t], part[t + h]); }
+        workgroupBarrier();
+    }
+    if (t == 0u && row < p[1]) { o[row] = bitcast<f32>(max(part[0] & 0x7f800000u, 0x800000u)); }
+}",
+                )
+            } else {
+                (
+                    "vec4<f32>",
+                    "@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {
+    let i = (id.x + id.y * p[0]) * 64u + t;
+    if (i >= p[1]) { return; }
+    let wide = p[2] / 4u;
+    let part = i / wide;
+    let first = part / p[5] * wide * p[3] + i % wide;
+    let start = part % p[5] * p[4];
+    var m = vec4<u32>();
+    for (var l = start; l < min(p[3], start + p[4]); l++) { m = max(m, sizes(first + l * wide)); }
+    o[i] = bitcast<vec4<f32>>(max(m & vec4<u32>(0x7f800000u), vec4<u32>(0x800000u)));
+}",
+                )
+            };
+            format!(
+                "{}fn four(i: u32) -> vec4<u32> {{ {read} }}
+// As `size_of` in the kernel for one value at a time.
+fn sizes(i: u32) -> vec4<u32> {{
+    let m = four(i) & vec4<u32>(0x7fffffffu);
+    return select(m, vec4<u32>(), m >= vec4<u32>(0x7f800000u));
+}}
+{body}",
+                header(out, &[("a", binding)])
+            )
+        };
+        let items = if s.along_k { rows } else { rows / 4 };
+        let size = spread(if s.along_k { items } else { items.div_ceil(64) })?;
+        let params = [size[0] as usize, items, s.outer, s.k, step, parts].map(|v| v as u32).to_vec();
+        let key = format!("units_scale_fours_{:?}_{}", s.ty, s.along_k);
+        Some(self.run(&key, source, &[raw(a)], params, rows, size))
+    }
+
+    /// Tiles of values divided by the scale of their outer index, for what [`by_fours`] takes. Two tiles per group.
+    fn scaled_tiles(&self, a: &Buf, scale: &Buf, s: &Stored) -> Option<Buf> {
+        let [rows, cols] = if s.along_k { [s.outer, s.k] } else { [s.k, s.outer] };
+        let size = [cols.div_ceil(2 * T), rows / T, s.batch];
+        if size.iter().any(|&v| v > MAX_GROUPS) {
+            return None;
+        }
+        let (binding, read) = fours(s.ty);
+        let source = || {
+            let head = header("vec4<f16>", &[("a", binding), ("s", "f32")]);
+            let (tile, scale) = if s.along_k {
+                ("id.y * p[0] + col", "vec4<f32>(s[id.z * p[1] * 16u + row])")
+            } else {
+                ("col * p[1] + id.y", "vec4<f32>(s[c], s[c + 1u], s[c + 2u], s[c + 3u])")
+            };
+            format!(
+                "enable f16;\n{head}fn four(i: u32) -> vec4<u32> {{ {read} }}
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let col = id.x * 2u + t % 8u / 4u;
+    if (col >= p[0]) {{ return; }}
+    let quad = t % 4u;
+    let row = id.y * 16u + t / 8u;
+    let start = id.z * p[0] * p[1] * 64u;
+    let c = (id.z * p[0] + col) * 16u + quad * 4u;
+    let v = bitcast<vec4<f32>>(four(start + (row * p[0] + col) * 4u + quad));
+    o[start + ({tile}) * 64u + t / 8u * 4u + quad] = vec4<f16>(v / {scale});
+}}"
+            )
+        };
+        let key = format!("units_tiles_fours_{:?}_{}", s.ty, s.along_k);
+        let params = vec![(cols / T) as u32, (rows / T) as u32];
+        let words = s.batch * rows * cols / 2;
+        Some(self.run(&key, source, &[raw(a), raw(scale)], params, words, size.map(|v| v as u32)))
     }
 
     /// Runs a kernel that writes tiles, two values of `F16` at a time. `body` reads value `l` along
@@ -290,6 +407,11 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             return Some(tiles);
         }
         let scale = if s.ty == DType::F16 { None } else { Some(self.scales(a, &s)?) };
+        if let Some(sizes) = scale.as_ref().filter(|_| by_fours(&s))
+            && let Some(buf) = self.scaled_tiles(a, sizes, &s)
+        {
+            return Some(Tiled { buf, scale, along_k: s.along_k });
+        }
         let (binding, read) = reader(s.ty);
         let body = || {
             let at = if s.along_k { "x * p[3] + l" } else { "l * p[2] + x" };
@@ -391,16 +513,20 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         let [bm, bn] = units.block.map(|v| v * T);
         let k = k.next_multiple_of(T);
         let parts = k.div_ceil(step);
-        let size = [n.div_ceil(bn), m.div_ceil(bm), batch * parts];
+        // On an integrated GPU groups go down a strip of B before the next one. Without strips each row of groups reads
+        // all of B from memory again.
+        let across = n.div_ceil(bn);
+        let wide = if self.integrated { (STRIP / (2 * step.min(k) * bn)).clamp(1, across) } else { across };
+        let strips = across.div_ceil(wide);
+        let size = [wide, m.div_ceil(bm), batch * parts * strips];
         if size.iter().any(|&g| g > MAX_GROUPS) {
             return None;
         }
         let scaled = a.scale.is_some();
         // Four columns at a time: a tenth less for 67 M values of `F16` on an RTX 5060 Ti.
         let fours = [n, to.matrix, to.row, to.first].iter().all(|v| v.is_multiple_of(4)) && to.out.size().is_multiple_of(16);
-        
         let source = || product(units, [a.along_k, b.along_k], scaled, to.ty, fours);
-        let params = [m, n, k, step, parts, !shared as usize, to.matrix, to.row, to.first];
+        let params = [m, n, k, step, parts, !shared as usize, to.matrix, to.row, to.first, wide, strips];
         let key = format!("units_{}_{}_{scaled}_{:?}{}", a.along_k, b.along_k, to.ty, if fours { "_fours" } else { "" });
         let inputs: Vec<_> = [&a.buf, &b.buf].into_iter().chain(&a.scale).chain(&b.scale).map(raw).collect();
         self.run_into(&key, source, to.out, &inputs, params.map(|v| v as u32).to_vec(), size.map(|v| v as u32));
@@ -471,8 +597,8 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
 
 /// The product of tiles: a subgroup makes a block of the result, over a part of k.
 ///
-/// Parameters: m, n, k in whole tiles, k of a part, parts, whether there is an A for each matrix, and
-/// [`Place`].
+/// Parameters: m, n, k in whole tiles, k of a part, parts, whether there is an A for each matrix,
+/// [`Place`], groups across a strip of B, and strips.
 fn product(u: &Units, along: [bool; 2], scaled: bool, to: DType, fours: bool) -> String {
     let [down, across] = u.block;
     let mut inputs = vec![("a", "f16"), ("b", "f16")];
@@ -498,12 +624,14 @@ fn grown(v: f32, x: f32, y: f32) -> f32 {{
 @compute @workgroup_size({})
 fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
     let m = p[0]; let n = p[1]; let k = p[2];
-    let z = id.z / p[4];
+    let part = id.z / p[10];
+    let z = part / p[4];
     let za = z * p[5];
-    let start = id.z % p[4] * p[3];
+    let start = part % p[4] * p[3];
     let end = min(k, start + p[3]);
     let tm = (m + 15u) / 16u; let tn = (n + 15u) / 16u;
-    let i = id.y * {down}u; let j = id.x * {across}u;\n",
+    let i = id.y * {down}u; let j = (id.z % p[10] * p[9] + id.x) * {across}u;
+    if (j >= tn) {{ return; }}\n",
         header(out, &inputs),
         u.subgroup,
     );
@@ -556,7 +684,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             }
         }
     }
-    s += "    }\n    let to = id.z * p[6] + p[8];\n";
+    s += "    }\n    let to = part * p[6] + p[8];\n";
     let value = |e: &str, col: &str| {
         if scaled { format!("grown(w[{e}], sa[za * m + row], sb[z * n + {col}])") } else { format!("w[{e}]") }
     };
