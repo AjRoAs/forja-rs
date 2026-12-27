@@ -47,10 +47,10 @@ norm softmax	1.9322
 norm log_softmax	1.8876
 norm layer_norm	2.9460
 norm rms_norm	2.9466
-move transpose	4.6769
+move transpose	4.3864
 move concat	6.5622
 move pad	4.6364
-move roll	3.2229
+move roll	3.1917
 move flip	2.9952
 move triu	2.4624
 move repeat	3.8105
@@ -73,12 +73,12 @@ norm softmax middle axis	5.9878
 index gather random	14.5570
 index scatter_add random	9.6984
 index scatter amax random	14.5165
-index gather_nd	647.1236
-move concat last axis	6.3090
-move flip last axis	3.3597
-move pad reflect	3.0854
-move pad edge	3.0315
-move pad circular	3.1225
+index gather_nd	366.2532
+move concat last axis	6.2952
+move flip last axis	3.3085
+move pad reflect	2.9614
+move pad edge	2.9514
+move pad circular	3.0206
 matmul f16 1024	3.5540
 matmul 2048	24.2609
 matmul f16 2048	25.9320
@@ -127,8 +127,8 @@ norm group_norm 32	15.0836
 resize nearest x2	55.6937
 resize bilinear x2	56.1336
 resize bicubic x2	55.6931
-move pixel_shuffle	14.0914
-move permute NCHW to NHWC	18.0711
+move pixel_shuffle	10.3900
+move permute NCHW to NHWC	13.1325
 recurrent LSTM 2x512 bidirectional	182.4521
 fft STFT 8x30 s	4.9263
 fft complex 4096x1024	3.8503
@@ -290,24 +290,24 @@ sort topk 5	2.3001
 sort unique 4M	7.9927
 norm normalize L2	5.8918
 reduce covariance	128.1782
-index select middle axis	1.3547
+index select middle axis	1.3345
 index select last axis	2.0261
 index copy middle axis	3.1333
 index add middle axis	3.8498
-index scatter replace	10.9921
-index scatter replace random	11.6762
+index scatter replace	9.0182
+index scatter replace random	9.4179
 index mask_select	4.9496
-index mask_scatter	64.6906
-index one_hot	1.7879
+index mask_scatter	7.4185
+index one_hot	1.7407
 index slice step 2	0.9962
 index slice_assign	3.3411
 move narrow	2.2412
-move expand	4.0859
-move stack	9.9253
-move split	0.8733
-move tril	2.6551
+move expand	1.6669
+move stack	6.5585
+move split	0.5872
+move tril	2.6245
 move diagonal	0.0241
-make zeros	1.2627
+make zeros	1.2555
 make full	4.4734
 make arange 16.8M	1.6935
 make eye 4096	1.6748
@@ -327,9 +327,9 @@ pool max 5x5 stride 1	42.7902
 pool adaptive avg 7x7	3.2330
 pool L2 2x2	15.7311
 pool max 1d 2	6.1965
-move pixel_unshuffle	11.0980
-move unfold 3x3	20.6162
-move fold 3x3	10.7757
+move pixel_unshuffle	10.4955
+move unfold 3x3	16.7786
+move fold 3x3	9.2005
 resize bilinear half	4.8169
 resize bilinear antialias half	4.9547
 recurrent GRU 2x512 bidirectional	124.9885

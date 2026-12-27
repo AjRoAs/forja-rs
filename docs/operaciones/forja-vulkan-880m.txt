@@ -55,7 +55,7 @@ move flip	2.0220
 move triu	1.6403
 move repeat	3.9683
 index gather	2.1940
-index scatter_add	7.4228
+index scatter_add	4.3693
 index scatter amax	8.8896
 index embedding	2.1038
 index nonzero	2.8043
@@ -70,7 +70,7 @@ random bernoulli	0.9594
 matmul 1024	0.9428
 act tanhshrink	2.0209
 norm softmax middle axis	4.1130
-index gather random	20.0232
+index gather random	19.7274
 index scatter_add random	7.7577
 index scatter amax random	8.6948
 move concat last axis	4.1016
@@ -293,11 +293,11 @@ index select middle axis	1.0423
 index select last axis	1.4764
 index copy middle axis	2.0674
 index add middle axis	2.5256
-index scatter replace	8.2831
+index scatter replace	4.5688
 index scatter replace random	8.5258
 index mask_select	2.4465
 index mask_scatter	3.3453
-index one_hot	1.1478
+index one_hot	1.1415
 index slice step 2	1.2741
 index slice_assign	2.0441
 move narrow	3.2210
@@ -305,14 +305,14 @@ move expand	4.1207
 move stack	3.9757
 move split	2.7712
 move tril	1.6541
-move diagonal	0.0857
+move diagonal	0.0804
 make zeros	2.9736
 make full	2.9807
 make arange 16.8M	0.9791
 make eye 4096	0.9673
 make tril_mask 4096	0.2886
 make meshgrid 4096	4.8644
-make from host memory	13.7266
+make from host memory	11.7384
 random dropout	2.0319
 random categorical 4096x1024	0.3500
 norm batch_norm training	21.8733

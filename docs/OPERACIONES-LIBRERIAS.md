@@ -18,12 +18,12 @@ PyTorch, en [OPERACIONES.md](OPERACIONES.md); las demás informan. Versiones, c�
 | CUDA | CuPy | 102 | 68 | 10 | 24 | 0.59 |
 | Vulkan (RTX) | PyTorch (CUDA) | 469 | 140 | 31 | 298 | 1.07 |
 | Vulkan (RTX) | Burn | 447 | 302 | 88 | 57 | 0.46 |
-| Vulkan (880M) | PyTorch (ROCm) | 464 | 289 | 95 | 80 | 0.72 |
-| Vulkan (880M) | Burn | 443 | 347 | 68 | 28 | 0.32 |
-| CPU | PyTorch | 478 | 370 | 37 | 71 | 0.49 |
-| CPU | JAX | 480 | 339 | 32 | 109 | 0.56 |
-| CPU | ONNX Runtime | 317 | 247 | 20 | 50 | 0.39 |
-| CPU | Burn | 471 | 413 | 11 | 47 | 0.23 |
+| Vulkan (880M) | PyTorch (ROCm) | 464 | 291 | 96 | 77 | 0.72 |
+| Vulkan (880M) | Burn | 443 | 348 | 68 | 27 | 0.32 |
+| CPU | PyTorch | 478 | 375 | 33 | 70 | 0.49 |
+| CPU | JAX | 480 | 341 | 31 | 108 | 0.55 |
+| CPU | ONNX Runtime | 317 | 248 | 21 | 48 | 0.38 |
+| CPU | Burn | 471 | 416 | 10 | 45 | 0.23 |
 | CPU | SciPy/NumPy | 68 | 58 | 0 | 10 | 0.36 |
 
 ## Productos con pesos cuantizados, contra ggml
@@ -1115,7 +1115,7 @@ Milisegundos, forja / ggml b13548.
 | elem pow tensor | 3.02 | **3.02** | 3.22 |
 | elem greater | 2.24 | **2.23** | 2.39 |
 | elem where | **3.31** | 3.34 | 3.39 |
-| elem masked_fill | **2.31** | 4.43 | 2.41 |
+| elem masked_fill | **2.3** | 4.43 | 2.41 |
 | elem clamp | 2.05 | **2.03** | 2.22 |
 | elem exp | 2.06 | **2.06** | 2.12 |
 | elem log | **2.03** | 2.06 | 2.14 |
@@ -1162,7 +1162,7 @@ Milisegundos, forja / ggml b13548.
 | move triu | **1.63** | 1.72 | 2.43 |
 | move repeat | **3.97** | 4.37 | 4.16 |
 | index gather | **2.19** | 3.43 | 2.32 |
-| index scatter_add | 7.42 | 6.56 | **5.3** |
+| index scatter_add | **4.37** | 6.56 | 5.3 |
 | index scatter amax | **8.89** | 11 | 52.5 |
 | index embedding | **2.06** | 2.15 | 2.19 |
 | index nonzero | **2.74** | 6.09 | 434 |
@@ -1177,8 +1177,8 @@ Milisegundos, forja / ggml b13548.
 | matmul 1024 | **0.943** | 2.48 | 1.54 |
 | act tanhshrink | **2.02** | 5.3 | 2.15 |
 | norm softmax middle axis | **4.04** | 4.84 | 6.13 |
-| index gather random | 20 | 26.7 | **19.4** |
-| index scatter_add random | **7.76** | 56.3 | 44.4 |
+| index gather random | 19.7 | 26.7 | **19.4** |
+| index scatter_add random | **7.64** | 56.3 | 44.4 |
 | index scatter amax random | **8.69** | 66.1 | 74.4 |
 | move concat last axis | **4.03** | 4.47 | 4.29 |
 | move flip last axis | **2.01** | 2.14 | 2.3 |
@@ -1400,11 +1400,11 @@ Milisegundos, forja / ggml b13548.
 | index select last axis | **1.48** | 1.59 | 1.58 |
 | index copy middle axis | **2.07** | 3.34 | 3.42 |
 | index add middle axis | **2.53** | 4.29 | 3.74 |
-| index scatter replace | 8.28 | **6.44** | 37.3 |
-| index scatter replace random | **8.53** | 41 | 41.8 |
+| index scatter replace | **4.31** | 6.44 | 37.3 |
+| index scatter replace random | **6.89** | 41 | 41.8 |
 | index mask_select | **2.45** | 10.9 | 358 |
 | index mask_scatter | **3.35** | 9.55 | 415 |
-| index one_hot | **1.15** | 5.29 | 3.88 |
+| index one_hot | **1.14** | 5.29 | 3.88 |
 | index slice step 2 | **0.776** | 0.813 | 1.3 |
 | index slice_assign | **2.02** | 2.68 | 2.57 |
 | move narrow | **1.68** | 1.75 | 3.33 |
@@ -1412,14 +1412,14 @@ Milisegundos, forja / ggml b13548.
 | move stack | **3.98** | 4.48 | 4.23 |
 | move split | **0.774** | 0.821 | 0.811 |
 | move tril | **1.63** | 1.74 | 2.45 |
-| move diagonal | 0.078 | **0.0583** | no existe |
+| move diagonal | 0.0741 | **0.0583** | no existe |
 | make zeros | 2.94 | 3.25 | **1.01** |
 | make full | 2.94 | 3.19 | **1.01** |
 | make arange 16.8M | **0.963** | 1.1 | 1.03 |
 | make eye 4096 | **0.964** | 1.09 | 1.1 |
-| make tril_mask 4096 | **0.288** | 0.781 | 0.382 |
+| make tril_mask 4096 | **0.287** | 0.781 | 0.382 |
 | make meshgrid 4096 | **0.972** | 1.14 | 1.04 |
-| make from host memory | 13.7 | 7.62 | **6.34** |
+| make from host memory | 7.63 | 7.62 | **6.34** |
 | random dropout | **2.01** | 2.31 | 4.12 |
 | random categorical 4096x1024 | **0.344** | 2.14 | 6.07 |
 | norm batch_norm training | **9.18** | 9.84 | 91.1 |
@@ -1647,10 +1647,10 @@ Milisegundos, forja / ggml b13548.
 | norm log_softmax | **1.89** | 4.81 | 5.5 | 3.04 | 31.4 | – |
 | norm layer_norm | **2.95** | 4.71 | 5.53 | 3 | 11.9 | – |
 | norm rms_norm | **2.95** | 15.2 | 5.46 | 2.95 | 26.4 | – |
-| move transpose | **4.68** | 17.8 | 7.05 | 5.98 | 85.2 | – |
+| move transpose | **4.39** | 17.8 | 7.05 | 5.98 | 85.2 | – |
 | move concat | 6.56 | 10.1 | 7.14 | **6.46** | 19.2 | – |
 | move pad | 4.64 | 7.13 | **3.8** | 3.9 | 10.3 | – |
-| move roll | **3.22** | 5.11 | 5.15 | no existe | 26.1 | – |
+| move roll | **3.19** | 5.11 | 5.15 | no existe | 26.1 | – |
 | move flip | 3 | 4.82 | 3.86 | 4.89 | **0.0001** | – |
 | move triu | **2.46** | 4.16 | 3.52 | 3.99 | 15.9 | – |
 | move repeat | **3.81** | 9.42 | 6.62 | 5.22 | 19.5 | – |
@@ -1673,12 +1673,12 @@ Milisegundos, forja / ggml b13548.
 | index gather random | **14.6** | 22.3 | 17.6 | 18.7 | 65.1 | – |
 | index scatter_add random | **9.7** | 29.9 | 85 | 33.7 | 177 | – |
 | index scatter amax random | **14.5** | 42.2 | 84.8 | 31.5 | 321 | – |
-| index gather_nd | 647 | 273 | 446 | **168** | 636 | – |
-| move concat last axis | **6.31** | 10.4 | 13.4 | 6.71 | 9.83 | – |
-| move flip last axis | 3.36 | 4.99 | 6.14 | 16.2 | **0.0001** | – |
-| move pad reflect | **3.09** | 4.96 | 19.8 | 3.61 | 12.3 | – |
-| move pad edge | **3.03** | 4.87 | 19.7 | 3.5 | 12.4 | – |
-| move pad circular | **3.12** | 5.14 | 20 | 3.59 | no existe | – |
+| index gather_nd | 366 | 273 | 446 | **168** | 636 | – |
+| move concat last axis | **6.3** | 10.4 | 13.4 | 6.71 | 9.83 | – |
+| move flip last axis | 3.31 | 4.99 | 6.14 | 16.2 | **0.0001** | – |
+| move pad reflect | **2.96** | 4.96 | 19.8 | 3.61 | 12.3 | – |
+| move pad edge | **2.95** | 4.87 | 19.7 | 3.5 | 12.4 | – |
+| move pad circular | **3.02** | 5.14 | 20 | 3.59 | no existe | – |
 | matmul f16 1024 | **3.55** | 3.26e+03 | – | no existe | – | – |
 | matmul 2048 | 24.3 | 37 | **21.8** | 33.4 | 32.1 | 31.3 |
 | matmul f16 2048 | **25.9** | 4.88e+04 | – | no existe | – | – |
@@ -1727,8 +1727,8 @@ Milisegundos, forja / ggml b13548.
 | resize nearest x2 | 55.7 | 77.4 | 62.8 | **48.6** | 103 | – |
 | resize bilinear x2 | **56.1** | 91.5 | 573 | 57.9 | 108 | – |
 | resize bicubic x2 | **55.7** | 237 | no existe | 1.09e+04 | 448 | – |
-| move pixel_shuffle | **14.1** | 30.3 | 14.4 | 140 | 46.2 | – |
-| move permute NCHW to NHWC | **18.1** | 36.7 | 21.7 | 39.7 | 108 | – |
+| move pixel_shuffle | **10.4** | 30.3 | 14.4 | 140 | 46.2 | – |
+| move permute NCHW to NHWC | **13.1** | 36.7 | 21.7 | 39.7 | 108 | – |
 | recurrent LSTM 2x512 bidirectional | **182** | 215 | 338 | 267 | 950 | – |
 | fft STFT 8x30 s | **4.93** | 12.4 | 8 | 672 | 664 | 22.5 |
 | fft complex 4096x1024 | 3.85 | 2.73 | 3.01 | 58.3 | 30.8 | **2.7** |
@@ -1890,22 +1890,22 @@ Milisegundos, forja / ggml b13548.
 | sort unique 4M | **7.99** | 25.7 | 99.6 | 251 | no existe | – |
 | norm normalize L2 | 5.89 | 6.11 | **5.7** | 12.4 | 21.5 | – |
 | reduce covariance | 128 | 87 | **55.1** | no existe | 86.4 | – |
-| index select middle axis | 1.35 | 2.61 | 1.38 | **1.03** | 4.65 | – |
+| index select middle axis | 1.33 | 2.61 | 1.38 | **1.03** | 4.65 | – |
 | index select last axis | **2.03** | 33.9 | 3.51 | 5.55 | 10.6 | – |
 | index copy middle axis | **3.13** | 6.34 | 7.21 | 18.2 | 48 | – |
 | index add middle axis | **3.85** | 7.44 | 12.1 | 20 | 47.7 | – |
-| index scatter replace | **11** | 11.2 | 67.5 | 27.4 | 144 | – |
-| index scatter replace random | **11.7** | 23.1 | 65.3 | 33.6 | 144 | – |
+| index scatter replace | **9.02** | 11.2 | 67.5 | 27.4 | 144 | – |
+| index scatter replace random | **9.42** | 23.1 | 65.3 | 33.6 | 144 | – |
 | index mask_select | **4.95** | 34 | 239 | 74.3 | 112 | – |
-| index mask_scatter | 64.7 | **61.2** | 90.9 | no existe | 139 | – |
-| index one_hot | **1.79** | 13 | 4.76 | 15.6 | 7.79 | – |
+| index mask_scatter | **7.42** | 61.2 | 90.9 | no existe | 139 | – |
+| index one_hot | **1.74** | 13 | 4.76 | 15.6 | 7.79 | – |
 | index slice step 2 | **0.996** | 1.06 | 1.48 | 5.04 | 3.88 | – |
 | index slice_assign | **3.34** | 5.5 | 7.95 | no existe | 5.88 | – |
 | move narrow | **2.24** | 3.95 | 5 | 3.43 | 5.84 | – |
-| move expand | 4.09 | 4.03 | 5.93 | **2.11** | 3.84 | – |
-| move stack | 9.93 | 10.1 | 14.5 | **6.43** | 9.37 | – |
-| move split | 0.873 | **0.845** | 1.15 | no existe | 1.87 | – |
-| move tril | **2.66** | 4.08 | 6.36 | 4.27 | 10.8 | – |
+| move expand | **1.67** | 4.03 | 5.93 | 2.11 | 3.84 | – |
+| move stack | 6.56 | 10.1 | 14.5 | **6.43** | 9.37 | – |
+| move split | **0.587** | 0.845 | 1.15 | no existe | 1.87 | – |
+| move tril | **2.62** | 4.08 | 6.36 | 4.27 | 10.8 | – |
 | move diagonal | 0.0241 | 0.0252 | **0.0149** | no existe | no existe | – |
 | make zeros | **1.26** | 8.64 | 4.76 | 2.08 | 3.28 | – |
 | make full | 4.47 | 8.68 | 4.66 | **2.18** | 5.28 | – |
@@ -1927,9 +1927,9 @@ Milisegundos, forja / ggml b13548.
 | pool adaptive avg 7x7 | **3.23** | 5.62 | 6.25 | 27.1 | 6.93 | – |
 | pool L2 2x2 | 15.7 | 84.2 | **11.7** | 99.9 | 266 | – |
 | pool max 1d 2 | **6.2** | 14.5 | 15.5 | 12.8 | 91.4 | – |
-| move pixel_unshuffle | **11.1** | 32.1 | 17.2 | 30.2 | 151 | – |
-| move unfold 3x3 | **20.6** | 29.7 | 150 | no existe | 291 | – |
-| move fold 3x3 | **10.8** | 11.3 | no existe | 17.8 | 48.7 | – |
+| move pixel_unshuffle | **10.5** | 32.1 | 17.2 | 30.2 | 151 | – |
+| move unfold 3x3 | **16.8** | 29.7 | 150 | no existe | 291 | – |
+| move fold 3x3 | **9.2** | 11.3 | no existe | 17.8 | 48.7 | – |
 | resize bilinear half | **4.82** | 9.5 | 68.3 | 9.5 | 13.4 | – |
 | resize bilinear antialias half | **4.95** | 26.3 | 87.1 | 12 | no existe | – |
 | recurrent GRU 2x512 bidirectional | **125** | 315 | 282 | 224 | 652 | – |

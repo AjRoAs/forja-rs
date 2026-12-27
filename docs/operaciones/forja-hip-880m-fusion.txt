@@ -6,9 +6,9 @@ elem add broadcast row	2.3373
 elem add scalar	2.3465
 elem maximum	3.3271
 elem pow tensor	3.3356
-elem greater	2.4250
-elem where	3.6859
-elem masked_fill	2.5766
+elem greater	2.1902
+elem where	3.2434
+elem masked_fill	2.3303
 elem clamp	2.3007
 elem exp	2.2734
 elem log	2.2675
@@ -47,18 +47,18 @@ norm softmax	2.3927
 norm log_softmax	2.6495
 norm layer_norm	2.8271
 norm rms_norm	2.3484
-move transpose	9.0453
-move concat	4.3255
-move pad	3.1252
-move roll	2.1075
-move flip	2.1174
-move triu	1.7059
-move repeat	4.2452
+move transpose	8.6044
+move concat	4.0035
+move pad	2.9874
+move roll	2.0352
+move flip	1.9944
+move triu	1.6221
+move repeat	4.2345
 index gather	2.9884
-index scatter_add	9.8968
+index scatter_add	4.2282
 index scatter amax	10.5603
-index embedding	2.3266
-index nonzero	3.1360
+index embedding	2.1617
+index nonzero	3.0925
 sort sort last axis	4.4883
 sort topk 50	4.1972
 sort sort 4M	6.6227
@@ -70,15 +70,15 @@ random bernoulli	1.1309
 matmul 1024	1.6664
 act tanhshrink	2.2415
 norm softmax middle axis	4.8025
-index gather random	20.0057
+index gather random	19.1684
 index scatter_add random	9.8132
 index scatter amax random	10.4925
-index gather_nd	160.9982
-move concat last axis	4.3007
-move flip last axis	2.1945
-move pad reflect	2.3604
-move pad edge	2.2666
-move pad circular	2.2948
+index gather_nd	157.7633
+move concat last axis	4.2571
+move flip last axis	2.0274
+move pad reflect	2.0511
+move pad edge	2.0593
+move pad circular	2.0833
 matmul f16 1024	1.6454
 matmul 2048	13.6730
 matmul f16 2048	15.2804
@@ -290,11 +290,11 @@ sort topk 5	4.3089
 sort unique 4M	18.4072
 norm normalize L2	3.5331
 reduce covariance	234.9669
-index select middle axis	1.1062
+index select middle axis	1.0776
 index select last axis	1.4489
 index copy middle axis	2.1224
 index add middle axis	2.7162
-index scatter replace	7.6096
+index scatter replace	4.1151
 index scatter replace random	7.5699
 index mask_select	2.3797
 index mask_scatter	3.3722
@@ -304,14 +304,14 @@ index slice_assign	1.9999
 move narrow	1.6306
 move expand	2.1654
 move stack	3.9762
-move split	0.7471
+move split	0.7385
 move tril	1.5959
-move diagonal	0.0421
+move diagonal	0.0393
 make zeros	2.9572
 make full	2.9701
 make arange 16.8M	0.9787
 make eye 4096	0.9794
-make tril_mask 4096	0.2599
+make tril_mask 4096	0.2591
 make meshgrid 4096	0.9892
 make from host memory	5.3283
 random dropout	2.0004

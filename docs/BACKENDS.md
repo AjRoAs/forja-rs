@@ -496,9 +496,30 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
   - **Medida orientativa** en la RTX 5060 Ti por CUDA, con otros programas en marcha: unir, de 1,75 a 0,35 ms; transponer y sumar, de 1,24 a 0,27. En la Radeon 880M, transponer `f16` y sumar con fusión tarda 3,96 ms por HIP y 3,20 por Vulkan, frente a 4,96 en PyTorch. `tests/movement.rs` comprueba también `bf16` en las dos API.
 - **Copias de dos en dos palabras en Vulkan** (`src/backend/gpu/pairs.rs`): `take_axis` (también una tabla de embeddings), los bordes de `pad_mode`, `slice_assign` y `unfold` de paso 1 escriben dos palabras por hilo cuando las filas tienen longitud y principio pares; si no, van palabra a palabra. En `unfold`, el principio de la ventana puede ser impar.
   - **Kernel y envío en la RTX 5060 Ti**, con un programa mínimo de wgpu, medida orientativa, antes y ahora en ms: `embedding` 0,413 y 0,368; `slice_assign` 0,463 y 0,372; bordes 0,42 y 0,376; `unfold` de dos imágenes 0,96 y 0,66. La Radeon 880M tarda lo mismo de las dos formas.
-  - **La operación entera en la RTX**, por turnos con PyTorch: `embedding` queda en 0,378 ms frente a 0,358. El resto se midió a un cuarto de tamaño, porque otro programa ocupaba la memoria: baja entre un 17 y un 40 %.
+  - **La operación entera en la RTX**, por turnos con PyTorch, antes, ahora y PyTorch en ms: `slice_assign` 0,450, 0,373 y 0,427; `pad` reflejado 0,402, 0,377 y 0,367, con el borde 0,403, 0,375 y 0,362, circular 0,405, 0,377 y 0,375; `unfold` de dos imágenes 0,947, 0,660 y 0,850. `embedding` queda en 0,378 frente a 0,358. `cat` va de cuatro en cuatro palabras si las filas lo permiten: gana hasta un 5 %.
   - **No sirve para todo:** `triu` tarda igual, y repetir una fila (`expand`) va mejor palabra a palabra.
   - **En CUDA, HIP y OpenCL** `move_select` ya copiaba así, pero arrancaba también la mitad de hilos que no hacía nada. Sin ellos, `embedding` baja de 0,378 a 0,354 ms en CUDA y de 0,381 a 0,355 en OpenCL (medida orientativa).
+  - **Lo que no llega a PyTorch en la RTX, y por qué.** Mejor de cuatro rondas con `--final`, ms:
+
+    | Fila | PyTorch | CUDA, total y kernel | Vulkan, total y kernel | Razón |
+    |---|---|---|---|---|
+    | un solo número | 0,009 | 0,007 y 0,000 | 0,023 y 0,002 | 2,58 |
+    | `eye` 4096 | 0,163 | 0,158 y 0,141 | 0,179 y 0,152 | 1,10 |
+    | `meshgrid` 4096 | 0,163 | 0,163 y 0,145 | 0,186 y 0,151 | 1,14 |
+    | `select` del eje central | 0,184 | 0,178 y 0,160 | 0,197 y 0,171 | 1,07 |
+    | `select` del último eje | 0,200 | 0,191 y 0,182 | 0,231 y 0,205 | 1,16 |
+    | corte de paso 2 | 0,100 | 0,096 y 0,090 | 0,123 y 0,115 | 1,23 |
+    | `triu`, `tril` | 0,274 | 0,267 y 0,254 | 0,296 y 0,269 | 1,08 |
+    | `split` y sumar | 0,100 | 0,094 y 0,088 | 0,126 y 0,119 | 1,26 |
+    | `expand` | 0,165 | 0,170 y 0,150 | 0,196 y 0,165 | 1,19 |
+    | `narrow` | 0,282 | 0,278 y 0,260 | 0,299 y 0,263 | 1,06 |
+    | `diagonal` | 0,012 | 0,009 y 0,000 | 0,025 y 0,002 | 2,05 |
+    | mayor que | 0,350 | 0,340 y 0,344 | 0,372 y 0,349 | 1,06 |
+
+    En casi todas el kernel ya tarda menos que PyTorch entero, y lo que falta es enviar y esperar (0,02-0,04 ms). En `split`, el paso 2 y el último eje, el kernel también es más lento que el de CUDA. Un programa mínimo de wgpu con 12, 9 y 6 formas de cada uno (de una, dos y cuatro palabras, grupos de 64, 128 y 256) tampoco baja de 0,120, 0,127 y 0,218.
+  - **`diagonal` en la Radeon por Vulkan** (0,077 frente a 0,058): operar sobre un número y leerlo ya cuesta 0,039, y en HIP 0,009. El kernel tarda 0,038, menos que el de HIP (0,053).
+- **`mask_scatter` en la CPU** (`replaced` en `src/tensor/direct.rs`): cuenta cada parte de la máscara, y cada hilo escribe la suya sabiendo por qué valor empieza. Antes hacía una lista de posiciones y escribía una a una con un solo hilo: 16,8 millones de elementos pasan de 64,7 a 7,4 ms (PyTorch, 59). También es el gradiente de `mask_select`.
+- **Filas cortas en la CPU** (`strip` en `src/backend/cpu.rs`): las operaciones entre dos tensores usan los registros más anchos en tramos de menos de 1024 elementos. En los tramos largos de tensores grandes tardaban un 6 % más, así que siguen como estaban.
 - **Subir datos en Vulkan** (`src/backend/gpu/upload.rs`): desde 2 MiB van por partes de 4 MiB, en 8 buffers mapeados que se reutilizan. Crear 64 MiB en el programa, subirlos y leer un número pasa de 36 a 15,5 ms en la RTX 5060 Ti y de 13,6 a 8,2 en la Radeon 880M (medidas orientativas). La copia a la memoria mapeada en la RTX va a 5,4 GB/s con 1 hilo o con 16, así que no la limita la CPU. En navegadores sigue el camino anterior.
 - **Lo mínimo que cuesta una operación en Vulkan:** con wgpu a secas, un kernel de 4096 valores y leer un número son 0,031 ms en la RTX 5060 Ti. PyTorch hace `diagonal` por CUDA en 0,014, así que las filas tan pequeñas no pueden igualarlo.
 - **Leer una parte de un resultado no lanza ningún kernel.** Un trozo seguido (`y.narrow(0, 5, 3)`, `y.reshape(..).narrow(..)`) no se copia hasta que hace falta, también con la fusión en su modo normal. `item` y `to_vec` leen esas palabras directamente (`Backend::download_part`) y `cat` las une desde donde están. Con `FORJA_FUSION=off` se copia, como antes. A cambio, ese trozo mantiene viva la memoria del resultado entero mientras nadie lo use, igual que una vista de PyTorch.

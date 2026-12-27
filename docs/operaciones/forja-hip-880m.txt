@@ -6,8 +6,8 @@ elem add broadcast row	2.0390
 elem add scalar	2.0654
 elem maximum	3.0638
 elem pow tensor	3.0939
-elem greater	2.3705
-elem where	3.5012
+elem greater	2.1758
+elem where	3.4589
 elem masked_fill	2.3887
 elem clamp	2.1324
 elem exp	2.1101
@@ -55,9 +55,9 @@ move flip	2.0429
 move triu	1.6469
 move repeat	4.1093
 index gather	2.9486
-index scatter_add	9.7592
+index scatter_add	4.1393
 index scatter amax	10.5152
-index embedding	2.2768
+index embedding	2.1624
 index nonzero	3.0577
 sort sort last axis	5.0759
 sort topk 50	4.2806
@@ -70,10 +70,10 @@ random bernoulli	1.0257
 matmul 1024	1.2840
 act tanhshrink	2.1502
 norm softmax middle axis	4.7000
-index gather random	19.4959
+index gather random	19.1931
 index scatter_add random	9.6739
 index scatter amax random	10.4285
-index gather_nd	159.9275
+index gather_nd	157.7890
 move concat last axis	4.0933
 move flip last axis	2.0477
 move pad reflect	2.1025
@@ -290,13 +290,13 @@ sort topk 5	4.4429
 sort unique 4M	20.2093
 norm normalize L2	3.6487
 reduce covariance	197.0248
-index select middle axis	1.1894
+index select middle axis	1.0795
 index select last axis	1.5949
 index copy middle axis	2.2633
 index add middle axis	2.8988
-index scatter replace	8.0567
+index scatter replace	4.1261
 index scatter replace random	7.8554
-index mask_select	2.5019
+index mask_select	2.4944
 index mask_scatter	3.5851
 index one_hot	1.4726
 index slice step 2	1.3316
@@ -311,7 +311,7 @@ make zeros	3.1206
 make full	3.1190
 make arange 16.8M	1.0655
 make eye 4096	1.0589
-make tril_mask 4096	0.2915
+make tril_mask 4096	0.2888
 make meshgrid 4096	5.1530
 make from host memory	6.7440
 random dropout	2.1458

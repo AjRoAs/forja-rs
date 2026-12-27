@@ -20,6 +20,13 @@ Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_t
 | `ggml-*`, `forja-ggml-*` | Productos con pesos cuantizados: ggml de llama.cpp b13548 y forja, por turnos en el mismo programa, `scripts/ops_ggml.py` |
 | `forja-xdna`, `xrt-xdna` | La NPU con forja, y un bloque de 512 con el runtime de AMD |
 
+**Índices, movimiento, `make`, `elem where`, `greater` y `masked_fill`** en la CPU y la Radeon 880M (HIP y Vulkan): el mejor
+tiempo entre los de 6530ca4 y dos rondas del 27-12-2026 en 7c167d9. Ese día la máquina iba más lenta para todos, con la memoria
+de intercambio llena: por turnos, el programa del día anterior y PyTorch empeoraban igual. En la CPU, `move split` cambia mucho de una tanda a otra, porque la limita la memoria: de 0,59 a 0,80
+en forja y de 0,62 a 0,72 en PyTorch. Alternando los dos en un mismo turno, la mediana es 0,79 y 0,84. **En la RTX** esas filas siguen siendo las de 6530ca4, anteriores
+a los últimos kernels: otro programa ocupaba 15 GB y `examples/ops` no cabía. Lo medido fila a fila está en
+[BACKENDS.md](../BACKENDS.md), «Copias de dos en dos palabras en Vulkan».
+
 ## Medir
 
 ```

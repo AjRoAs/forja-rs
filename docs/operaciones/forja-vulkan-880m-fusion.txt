@@ -8,7 +8,7 @@ elem maximum	3.0271
 elem pow tensor	3.0288
 elem greater	2.2562
 elem where	3.3140
-elem masked_fill	2.3091
+elem masked_fill	2.2994
 elem clamp	2.0508
 elem exp	2.0579
 elem log	2.0328
@@ -48,15 +48,15 @@ norm log_softmax	3.0455
 norm layer_norm	3.1654
 norm rms_norm	3.0137
 move transpose	7.9643
-move concat	4.2986
+move concat	4.1368
 move pad	2.0626
 move roll	1.9982
 move flip	2.0150
 move triu	1.6333
 move repeat	4.0094
-index gather	2.4550
-index scatter_add	9.9166
-index scatter amax	10.7979
+index gather	2.2814
+index scatter_add	4.4480
+index scatter amax	9.9690
 index embedding	2.0616
 index nonzero	2.7416
 sort sort last axis	6.5883
@@ -70,11 +70,11 @@ random bernoulli	0.9715
 matmul 1024	0.9590
 act tanhshrink	2.0185
 norm softmax middle axis	4.0368
-index gather random	20.1692
-index scatter_add random	9.1067
-index scatter amax random	9.6575
+index gather random	19.6850
+index scatter_add random	7.6435
+index scatter amax random	8.8835
 move concat last axis	4.0312
-move flip last axis	2.0632
+move flip last axis	2.0463
 move pad reflect	2.0701
 move pad edge	2.0426
 move pad circular	2.0585
@@ -289,15 +289,15 @@ sort topk 5	5.8855
 sort unique 4M	19.1735
 norm normalize L2	3.0283
 reduce covariance	40.9938
-index select middle axis	1.0733
+index select middle axis	1.0709
 index select last axis	1.5055
 index copy middle axis	2.1031
 index add middle axis	2.5747
-index scatter replace	9.3823
-index scatter replace random	8.9753
-index mask_select	2.5475
+index scatter replace	4.3076
+index scatter replace random	6.8947
+index mask_select	2.5421
 index mask_scatter	3.3553
-index one_hot	1.1470
+index one_hot	1.1379
 index slice step 2	0.7759
 index slice_assign	2.0202
 move narrow	1.6771
@@ -305,14 +305,14 @@ move expand	2.1576
 move stack	3.9765
 move split	0.7740
 move tril	1.6330
-move diagonal	0.0780
+move diagonal	0.0741
 make zeros	2.9417
 make full	2.9409
 make arange 16.8M	0.9630
 make eye 4096	0.9635
-make tril_mask 4096	0.2878
-make meshgrid 4096	0.9724
-make from host memory	13.7023
+make tril_mask 4096	0.2870
+make meshgrid 4096	0.9716
+make from host memory	7.6327
 random dropout	2.0077
 random categorical 4096x1024	0.3437
 norm batch_norm training	9.1771
