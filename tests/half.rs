@@ -1815,7 +1815,8 @@ fn long_axes_and_large_second_matrices() {
                     "{m}x{k}x{n} {ta} {tb} on {} with {names:?}: {at:?}",
                     dev.name()
                 );
-                if dev.id().starts_with("opencl") {
+                let card = ["NVIDIA", "AMD"].iter().any(|v| dev.name().contains(v));
+                if dev.id().starts_with("opencl") || dev.id().starts_with("gpu") && card {
                     assert!(
                         names.iter().any(|n| n.starts_with("long_product")),
                         "{m}x{k}x{n} {ta} {tb} ran {names:?}"

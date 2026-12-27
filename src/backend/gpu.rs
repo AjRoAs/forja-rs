@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod aggregate;
 mod conv;
 mod layers;
+mod long;
 mod recurrent;
 mod recurrent_tiles;
 mod recurrent_units;
@@ -1015,7 +1016,7 @@ impl Gpu {
 
     fn pipeline(&self, key: &str, source: String) -> Compiled {
         let whole = key.strip_prefix("shader_").is_some_and(super::sequences::unchecked);
-        let trusted = [product::PRODUCT, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES, conv::IN_PLACE, inside::INSIDE];
+        let trusted = [product::PRODUCT, long::LONG, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES, conv::IN_PLACE, inside::INSIDE];
         let own = trusted.iter().any(|&start| key.starts_with(start)) || whole;
         let factor = key.starts_with(factor::FACTOR);
         // Its groups write all of their memory before they read it, and `pays` keeps it inside the matrices.
@@ -2711,6 +2712,9 @@ impl Backend for Gpu {
             && small_product::pays(&d)
             && let Some(y) = self.custom(small_product::kernel(), &[a, b], &small_product::params(&d), d.m * d.n)
         {
+            return y;
+        }
+        if let Some(y) = self.long_product(a, b, &d) {
             return y;
         }
         if let Some(y) = self.turned_product(a, b, &d) {
