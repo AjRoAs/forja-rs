@@ -28,8 +28,16 @@ fn kernels() -> &'static [Kernel] {
 
 impl Native {
     pub(super) fn narrow_norm(&self, a: &Buf, s: &RowNorm) -> Option<Buf> {
-        let at = TYPES.iter().position(|t| t.0 == s.ty)?;
         let group = self.0.driver.group();
+        // `rms_norm` of kernels.c has a group for each row.
+        if s.ty == DType::F32 && s.kind == NormKind::Unit && s.n > SHORT_ROW && s.n <= 32 * group && s.rows > 0 {
+            let out = self.alloc(s.rows * s.n);
+            let mut p = params([s.n, 0, 0, 1]);
+            p[2] = s.eps.to_bits();
+            self.launch(RMS_NORM, &[out.mem, raw(a), raw(a)], p, s.rows);
+            return Some(Arc::new(out));
+        }
+        let at = TYPES.iter().position(|t| t.0 == s.ty)?;
         // Longer rows would leave most of the GPU idle.
         if !s.n.is_multiple_of(8) || s.n == 0 || s.rows == 0 || s.n > 256 * group {
             return None;

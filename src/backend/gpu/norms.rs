@@ -101,6 +101,11 @@ fn source(s: &RowNorm) -> String {
             "(x - mean) * scale",
         ),
         NormKind::Rms => (sum("acc = fma(x, x, acc);") + root, "x * scale"),
+        NormKind::Unit => (
+            sum("acc = fma(x, x, acc);")
+                + "    let size = sqrt(s); let least = bitcast<f32>(p[4]);\n    let scale = 1.0 / select(size, least, size < least);\n",
+            "x * scale",
+        ),
         NormKind::Softmax | NormKind::LogSoftmax => {
             let max = format!(
                 "    acc = vec4<f32>(bitcast<f32>(p[5]));\n{}    let m = most(local, t, side, max(max(acc.x, acc.y), max(acc.z, acc.w)));\n",

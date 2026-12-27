@@ -1145,7 +1145,8 @@ KERNEL convert(GLOBAL idx* o, GLOBAL const idx* a, Params p) {
 
 // ---- Transformer decoders ----
 
-// v: n, whether there is a scale, eps. One group per row.
+// v: n, whether there is a scale, eps, whether to divide by the length instead: x / max(sqrt(sum(x^2)), eps). One group
+// per row.
 KERNEL rms_norm(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* w, Params p) {
     SHARED float r[GROUP];
     idx n = p.v[0], t = LOCAL_ID;
@@ -1156,7 +1157,11 @@ KERNEL rms_norm(GLOBAL float* o, GLOBAL const float* a, GLOBAL const float* w, P
     UNROLL for (int e = 0; e < 4; e++) x[e] = t + e * GROUP < n ? a[t + e * GROUP] : 0.0f;
     UNROLL for (int e = 0; e < 4; e++) s = FMA(x[e], x[e], s);
     for (idx j = t + 4 * GROUP; j < n; j += GROUP) s = FMA(a[j], a[j], s);
-    s = 1.0f / F(sqrt)(group_reduce(r, s, 0) / (float)n + AS_FLOAT(p.v[2]));
+    s = group_reduce(r, s, 0);
+    if (p.v[3]) {
+        s = F(sqrt)(s);
+        s = 1.0f / (s < AS_FLOAT(p.v[2]) ? AS_FLOAT(p.v[2]) : s);
+    } else s = 1.0f / F(sqrt)(s / (float)n + AS_FLOAT(p.v[2]));
     UNROLL for (int e = 0; e < 4; e++) {
         idx j = t + e * GROUP;
         if (j < n) o[j] = p.v[1] ? x[e] * s * w[j] : x[e] * s;

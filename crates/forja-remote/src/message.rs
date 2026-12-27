@@ -12,7 +12,7 @@ use forja::{DType, DeviceMemory, Error, Result};
 
 /// Changes with anything in the messages; `the_format_has_not_changed` tells when. Also with what an
 /// operation means: since 3, `Recurrent` takes the bias of the input; since 4, the kernels of the margin loss add up
-/// each row.
+/// each row, and `NormRows` has rows of length 1.
 pub const VERSION: u32 = 4;
 /// What a client sends before its first frame, which no HTTP request begins with.
 #[cfg(not(target_arch = "wasm32"))]
@@ -278,7 +278,7 @@ mod tests {
         }
         assert_eq!(
             (VERSION, format!("{hash:016x}").as_str()),
-            (4, "ecc14e434f55c207")
+            (4, "ca372e82b57b8e29")
         );
     }
 

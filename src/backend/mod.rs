@@ -558,11 +558,13 @@ pub enum NormKind {
     Rms,
     Softmax,
     LogSoftmax,
+    /// `x / max(sqrt(sum(x^2)), eps)`.
+    Unit,
 }
 
 #[cfg(feature = "native")]
 impl NormKind {
-    pub(crate) const COUNT: usize = 4;
+    pub(crate) const COUNT: usize = 5;
 }
 
 /// Rows of `[rows, n]` in the type `ty`, normalized into the same type.
@@ -1163,7 +1165,7 @@ pub trait Backend: Send + Sync {
         None
     }
     /// Rows normalized in the type they are stored in, for inference: `F16`, `BF16` and, where it
-    /// gains something, `F32`. `None` makes the caller convert, or use the methods for `F32`.
+    /// gains something, `F32`, which only [`NormKind::Unit`] asks for. `None` makes the caller convert, or use the methods for `F32`.
     fn norm_rows(&self, _a: &Buf, _s: &RowNorm) -> Option<Buf> {
         None
     }

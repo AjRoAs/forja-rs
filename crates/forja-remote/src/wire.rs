@@ -276,7 +276,7 @@ enums! {
         0 Sum, 1 Max, 2 Min, 3 Prod, 4 Norm1, 5 Norm2, 6 NormP, 7 Var, 8 LogSumExp, 9 NanMax, 10 NanMin,
         11 ArgMax, 12 ArgMin, 13 Any, 14 All,
     }
-    NormKind { 0 Layer, 1 Rms, 2 Softmax, 3 LogSoftmax }
+    NormKind { 0 Layer, 1 Rms, 2 Softmax, 3 LogSoftmax, 4 Unit }
 }
 
 /// An enum of messages, written as a number and the fields in order.

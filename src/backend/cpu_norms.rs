@@ -137,6 +137,7 @@ fn narrow<T: Pod + Send + Sync + Copy>(
                     NormKind::Rms => row_best(true, &x, &mut y, s.eps, &scale, &shift, 1, 0),
                     NormKind::Softmax => softmax_best(&x, &mut y, n, 1, false),
                     NormKind::LogSoftmax => softmax_best(&x, &mut y, n, 1, true),
+                    NormKind::Unit => unreachable!("composed"),
                 }
                 close(&y, o);
             }
@@ -146,7 +147,7 @@ fn narrow<T: Pod + Send + Sync + Copy>(
 
 pub(super) fn norm_rows(a: &Buf, s: &RowNorm) -> Option<Buf> {
     let len = s.rows * s.n;
-    if len == 0 {
+    if len == 0 || s.kind == NormKind::Unit {
         return None;
     }
     match s.ty {

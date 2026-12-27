@@ -184,7 +184,8 @@ impl Tensor {
         let narrow = |t: DType| matches!(t, DType::F16 | DType::BF16);
         let typed = inputs[1..].iter().all(|w| w.dtype() == weights) && (weights == DType::F32 || weights == self.dtype());
         let tracked = !NO_GRAD.get() && inputs.iter().any(|t| t.0.requires_grad);
-        if !narrow(self.dtype()) || !typed || tracked || self.is_empty() {
+        let direct = narrow(self.dtype()) || kind == NormKind::Unit && self.dtype() == DType::F32;
+        if !direct || !typed || tracked || self.is_empty() {
             return None;
         }
         inputs.iter().for_each(|t| self.same_device(t));

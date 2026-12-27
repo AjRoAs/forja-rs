@@ -1275,6 +1275,12 @@ impl Tensor {
     /// `x / max(norm, eps)` with the [`Tensor::vector_norm`] along `axis`, as
     /// `torch.nn.functional.normalize`.
     pub fn vector_normalize(&self, p: f32, axis: isize, eps: f32) -> Tensor {
+        if p == 2.0
+            && self.axis(axis) + 1 == self.rank()
+            && let Some(y) = self.narrow_norm(crate::backend::NormKind::Unit, eps, None, None)
+        {
+            return y;
+        }
         self.as_float(|x| x / &x.vector_norm(p, &[axis]).maximum(eps))
     }
 }

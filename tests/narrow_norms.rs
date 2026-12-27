@@ -98,6 +98,11 @@ fn rows_match_f64() {
                 let soft = |l: &[f64]| -> Vec<f64> { log_softmax(l).into_iter().map(f64::exp).collect() };
                 check(&what("softmax"), &x.softmax(-1), each(&soft), ty);
                 check(&what("log softmax"), &x.log_softmax(-1), each(&log_softmax), ty);
+                let unit = |l: &[f64]| -> Vec<f64> {
+                    let size = l.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    l.iter().map(|v| v / size.max(1e-12)).collect()
+                };
+                check(&what("unit"), &x.vector_normalize(2.0, -1, 1e-12), each(&unit), ty);
                 // The layer keeps its weights in `F32`.
                 let layer = LayerNorm::new(n, &dev);
                 let y = no_grad(|| layer.forward(&x));
@@ -161,6 +166,11 @@ fn extremes_of_narrow_types() {
             assert!(wide(&row(&y, 2)).iter().all(|v| v.is_nan()), "{}", what("NaN in layer norm"));
             let y = t.rms_norm(&one, 1e-6);
             check(&what("large RMS norm"), &row(&y, 0), normalized(&lines[0], true, 1e-6), ty);
+            // Rows shorter than the limit are divided by it, and one of zeros stays.
+            let small = (&(&t.to_dtype(DType::F32).narrow(0, 0, 1) * 0.0) + 0.25).to_dtype(ty);
+            check(&what("short unit"), &small.vector_normalize(2.0, -1, 8.0), vec![0.25 / 8.0; n], ty);
+            check(&what("zero unit"), &(&small * 0.0).vector_normalize(2.0, -1, 1e-3), vec![0.0; n], ty);
+            assert!(wide(&row(&t.vector_normalize(2.0, -1, 1e-3), 2)).iter().all(|v| v.is_nan()), "{}", what("NaN in unit"));
             let y = t.softmax(-1);
             let soft = |l: &[f64]| -> Vec<f64> { log_softmax(l).into_iter().map(f64::exp).collect() };
             check(&what("softmax far apart"), &row(&y, 0), soft(&lines[0]), ty);

@@ -9,6 +9,7 @@
 #define RMS 1
 #define SOFTMAX 2
 #define LOG_SOFTMAX 3
+#define UNIT 4
 
 // Blocks of 8 values that an item keeps, instead of reading them again.
 #define HELD 2
@@ -85,6 +86,10 @@ KERNEL NAME(GLOBAL idx* out, GLOBAL const idx* in, GLOBAL const idx* w, GLOBAL c
 #elif KIND == RMS
     EACH(acc = FMA(x, x, acc))
     scale = 1.0f / F(sqrt)(team(r, acc, t, side, 0) / (float)n + AS_FLOAT(p.v[3]));
+#elif KIND == UNIT
+    EACH(acc = FMA(x, x, acc))
+    acc = F(sqrt)(team(r, acc, t, side, 0));
+    scale = 1.0f / (acc < AS_FLOAT(p.v[3]) ? AS_FLOAT(p.v[3]) : acc);
 #else
     float m = VALUE(0xFF800000u), ties = 0.0f;
     EACH(m = x > m ? x : m)
