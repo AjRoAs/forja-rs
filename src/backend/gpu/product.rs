@@ -85,8 +85,9 @@ pub(super) struct Cut {
 pub(super) const TO_ROW: &str = "fn to_row(z: u32, row: u32) -> vec4<u32> { return vec4<u32>((z * p[0] + row) * p[2]); }\n";
 pub(super) const TO_COL: &str = "fn to_col(col: u32) -> vec4<u32> { return vec4<u32>(col); }\n";
 
-/// Matrices one after another, as [`MatMul`] has them. With `half`, `p[5]` is the side of a block.
-fn plain(along: [bool; 2], wide: [bool; 2], half: bool) -> Form {
+/// Matrices one after another, as [`MatMul`] has them. With `half`, `p[5]` is the side of a block; with `fours`, the
+/// result is written four columns at a time.
+fn plain(along: [bool; 2], wide: [bool; 2], half: bool, fours: bool) -> Form {
     let mut source = String::new();
     for (x, name) in ["a", "b"].iter().enumerate() {
         let (count, first) = if x == 0 { ("p[0]", "z * p[0] * p[1]") } else { ("p[2]", "z * p[2] * p[1]") };
@@ -132,12 +133,16 @@ fn read_{name}(at: vec4<u32>, l: u32, end: u32) -> vec4<f32> {{\n    {read}\n}}\
     } else {
         source += TO_ROW;
         source += TO_COL;
-        source += "fn put(row: vec4<u32>, col: vec4<u32>, v: f32) { o[row.x + col.x] = v; }\n";
+        source += if fours {
+            "fn put(row: vec4<u32>, col: vec4<u32>, v: vec4<f32>) { o[(row.x + col.x) / 4u] = v; }\n"
+        } else {
+            "fn put(row: vec4<u32>, col: vec4<u32>, v: f32) { o[row.x + col.x] = v; }\n"
+        };
     }
     let bind = |wide: bool| if wide { "vec4<f32>" } else { "f32" };
     let flags = (0..2).fold(0, |f, x| f << 2 | (along[x] as u8) << 1 | wide[x] as u8);
-    let key = format!("{flags}{}", if half { "_half" } else { "" });
-    Form { key, types: [bind(wide[0]), bind(wide[1]), "f32"], along, wide: false, half, source }
+    let key = format!("{flags}{}{}", if half { "_half" } else { "" }, if fours { "_fours" } else { "" });
+    Form { key, types: [bind(wide[0]), bind(wide[1]), bind(fours)], along, wide: fours, half, source }
 }
 
 impl Gpu {
@@ -264,8 +269,9 @@ impl Gpu {
         let wide = |x: usize, outer: usize, buf: &Buf| {
             (if along[x] { k } else { outer }).is_multiple_of(4) && raw(buf).size().is_multiple_of(16)
         };
-        let form = plain(along, [wide(0, m, a), wide(1, n, b)], half);
         let out: Buf = Arc::new(self.alloc(batch * cut.parts * m * n));
+        let fours = !half && !along[1] && n.is_multiple_of(4) && raw(&out).size().is_multiple_of(16);
+        let form = plain(along, [wide(0, m, a), wide(1, n, b)], half, fours);
         self.formed(&out, [a, b], d, cut, &form, &[side][..half as usize]);
         if cut.parts > 1 { self.reduce(DType::F32, Reduce::Sum, &out, batch, cut.parts, m * n) } else { out }
     }
