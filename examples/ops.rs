@@ -487,7 +487,7 @@ fn main() -> Result<(), forja::Error> {
     b.run("grad layer_norm", || {
         gradient(&x, nn::layer_norm_scaled(&x, 1e-5, &s, Some(&t)).square())
     });
-    if b.family(&["grad cross_entropy"]) {
+    if b.family(&["grad cross_entropy", "grad max_pool"]) {
         let logits = r(&[2048, 32000], rng).requires_grad();
         let y: Vec<u32> = (0..2048).map(|i| i * 7919 % 32000).collect();
         b.run("grad cross_entropy 2048x32000", || {

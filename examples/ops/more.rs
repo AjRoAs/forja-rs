@@ -561,7 +561,12 @@ fn products(b: &Bench, d: &Device) {
 }
 
 fn losses(b: &Bench, d: &Device) {
-    if !b.family(&["loss", "grad loss"]) {
+    // Those at the end. They draw their numbers after the losses.
+    let layers = b.family(&[
+        "grad attention", "grad avg_pool", "grad batch_norm", "grad conv2d transposed", "grad embedding", "grad grid_sample",
+        "grad GRU", "grad LSTM",
+    ]);
+    if !layers && !b.family(&["loss", "grad loss"]) {
         return;
     }
     let rng = &mut Rng::new(8);
@@ -724,6 +729,9 @@ fn losses(b: &Bench, d: &Device) {
         }
     }
 
+    if !layers {
+        return;
+    }
     // The backward pass of layers that the first part does not have.
     let img = Tensor::randn(&[4, 64, 64, 64], rng, d).requires_grad();
     let norm = nn::BatchNorm::new(64, d);
