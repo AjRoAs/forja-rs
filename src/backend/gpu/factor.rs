@@ -15,6 +15,8 @@ const TALL: usize = 512;
 const WIDE: usize = 256;
 /// Bytes between the parameters of two steps, which is a multiple of what any device asks for.
 const SPACING: usize = 256;
+/// Bytes of the parameters of a step.
+pub(super) const UNIFORM: u64 = 64;
 
 /// The features that these shaders need.
 pub(super) const FEATURES: wgpu::Features =
@@ -79,10 +81,29 @@ impl Gpu {
                 .zip(&s.params)
                 .for_each(|(to, &p)| *to = p as u32);
         }
-        let layout = self.factor_layout();
         let params = self
             .host_buffer_for(wgpu::BufferUsages::UNIFORM, bytemuck::cast_slice(&params))
             .unwrap_or_else(|e| fail(e));
+        let group = self.direct.is_none().then(|| self.factor_group(bufs, &params));
+        let mut st = lock(&self.state);
+        for (i, s) in steps.iter().enumerate() {
+            let key = s.kernel.name();
+            let (offset, size) = ((i * SPACING) as u32, [s.groups as u32, 1, 1]);
+            let what = match (self.pipeline_for(&mut st, &key, || s.kernel.source(true).wgsl()), &group) {
+                (Compiled::Wgpu(pipeline), Some(group)) => {
+                    Ready::Wgpu { pipeline, group: group.clone(), offset: Some(offset) }
+                }
+                (Compiled::Direct(program), None) => {
+                    let buffers = bufs.into_iter().map(raw).chain([&params]).cloned().collect();
+                    Ready::Direct(direct::Launch { program, buffers, offset, size })
+                }
+                _ => unreachable!("all kernels of a device are launched one way"),
+            };
+            self.queue_up(&mut st, &key, what, size);
+        }
+    }
+
+    fn factor_group(&self, bufs: [&Buf; 4], params: &wgpu::Buffer) -> wgpu::BindGroup {
         let mut entries: Vec<_> = (0u32..)
             .zip(bufs)
             .map(|(binding, b)| wgpu::BindGroupEntry {
@@ -93,30 +114,16 @@ impl Gpu {
         entries.push(wgpu::BindGroupEntry {
             binding: 4,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &params,
+                buffer: params,
                 offset: 0,
-                size: wgpu::BufferSize::new(64),
+                size: wgpu::BufferSize::new(UNIFORM),
             }),
         });
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout,
+            layout: self.factor_layout(),
             entries: &entries,
-        });
-        let mut st = lock(&self.state);
-        for (i, s) in steps.iter().enumerate() {
-            let key = s.kernel.name();
-            let pipeline = self.pipeline_for(&mut st, &key, || s.kernel.source(true).wgsl());
-            let offset = Some((i * SPACING) as u32);
-            self.queue_up(
-                &mut st,
-                &key,
-                pipeline,
-                group.clone(),
-                offset,
-                [s.groups as u32, 1, 1],
-            );
-        }
+        })
     }
 
     pub(super) fn factor_layout(&self) -> &wgpu::BindGroupLayout {

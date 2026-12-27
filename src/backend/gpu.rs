@@ -44,6 +44,8 @@ mod units;
 mod upload;
 mod vector;
 mod windows;
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), path = "gpu/direct_off.rs")]
+mod direct;
 mod few;
 mod flexible;
 mod implicit;
@@ -244,20 +246,40 @@ impl Drop for GpuBuf {
     }
 }
 
+/// A compiled kernel, for the encoder of wgpu or for [`direct`].
+#[derive(Clone)]
+enum Compiled {
+    Wgpu(wgpu::ComputePipeline),
+    Direct(Arc<direct::Program>),
+}
+
+/// A kernel with its buffers.
+enum Ready {
+    Wgpu {
+        pipeline: wgpu::ComputePipeline,
+        group: wgpu::BindGroup,
+        /// Where its parameters begin, if the buffer has those of several.
+        offset: Option<u32>,
+    },
+    Direct(direct::Launch),
+}
+
 struct Dispatch {
-    pipeline: wgpu::ComputePipeline,
-    group: wgpu::BindGroup,
-    /// Where its parameters begin, if the buffer has those of several.
-    offset: Option<u32>,
+    what: Ready,
     size: [u32; 3],
     /// For whom to time it, and its name.
     mark: Option<(Mark, String)>,
 }
 
-/// Kernels submitted with timestamps, which a buffer receives: start and end of each.
+/// Kernels submitted with timestamps, start and end of each. Those without a mark are nobody's.
 struct Timed {
-    kernels: Vec<(Mark, String)>,
-    ticks: wgpu::Buffer,
+    kernels: Vec<Option<(Mark, String)>>,
+    ticks: Ticks,
+}
+
+enum Ticks {
+    Wgpu(wgpu::Buffer),
+    Direct(direct::Queries),
 }
 
 /// One compiled kernel and its file. All in one cache of Vulkan would be one file, of which a new
@@ -296,7 +318,7 @@ impl Kept {
 
 #[derive(Default)]
 struct State {
-    pipelines: HashMap<String, wgpu::ComputePipeline>,
+    pipelines: HashMap<String, Compiled>,
     params: HashMap<Vec<u32>, wgpu::Buffer>,
     queued: Vec<Dispatch>,
     in_flight: VecDeque<wgpu::SubmissionIndex>,
@@ -323,6 +345,8 @@ pub struct Gpu {
     /// See [`factor::fits`].
     factors: bool,
     factor_layout: std::sync::OnceLock<wgpu::BindGroupLayout>,
+    /// What launches the kernels instead of the encoder of wgpu, where it can.
+    direct: Option<direct::Direct>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     max_bytes: u64,
@@ -745,8 +769,8 @@ impl Gpu {
             desc.experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
         }
         // Without matrix units, none in `flexible.rs` either.
-        if let Some((device, queue, flexible)) = units.and_then(|_| flexible::open(adapter, &desc)) {
-            return Ok(Gpu { units, flexible, ..Gpu::from_wgpu(&info, device, queue, Options::default()) });
+        if let Some(direct::Opened { device, queue, flexible, direct }) = direct::open(adapter, &desc, units.is_some()) {
+            return Ok(Gpu { units, flexible, direct, ..Gpu::from_wgpu(&info, device, queue, Options::default()) });
         }
         let (device, queue) = adapter
             .request_device(&desc)
@@ -806,6 +830,7 @@ impl Gpu {
             max_bytes: limits
                 .max_storage_buffer_binding_size
                 .min(limits.max_buffer_size),
+            direct: None,
             device,
             queue,
             pool: Arc::new(Mutex::new(pool)),
@@ -855,6 +880,12 @@ impl Gpu {
     fn wait(&self) -> Result<()> {
         if WEB {
             return Err(Error::Device("a browser cannot wait for the GPU".into()));
+        }
+        if let Some(d) = &self.direct {
+            d.wait()?;
+            if !d.take_uploaded() {
+                return Ok(());
+            }
         }
         // Waking up from a sleep takes longer than many kernels, so it looks for a while first.
         let start = std::time::Instant::now();
@@ -945,7 +976,7 @@ impl Gpu {
     /// A buffer with these bytes, which are a whole number of words.
     fn host_buffer(&self, bytes: &[u8]) -> Result<wgpu::Buffer> {
         #[cfg(not(target_arch = "wasm32"))]
-        if bytes.len() >= upload::LARGE_UPLOAD {
+        if bytes.len() >= upload::LARGE_UPLOAD || self.direct.is_some() && bytes.len() > direct::INLINE {
             return self.upload_in_parts(bytes);
         }
         self.host_buffer_for(self.storage(), bytes)
@@ -953,6 +984,16 @@ impl Gpu {
 
     fn host_buffer_for(&self, usage: wgpu::BufferUsages, bytes: &[u8]) -> Result<wgpu::Buffer> {
         let bytes = if bytes.is_empty() { &[0; 4] } else { bytes };
+        if let Some(d) = &self.direct {
+            let buf = self.create(&wgpu::BufferDescriptor {
+                label: None,
+                size: self.whole(bytes.len() as u64),
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })?;
+            d.fill(&buf, bytes);
+            return Ok(buf);
+        }
         let buf = self.create(&wgpu::BufferDescriptor {
             label: None,
             size: self.whole(bytes.len() as u64),
@@ -966,7 +1007,13 @@ impl Gpu {
         Ok(buf)
     }
 
-    fn pipeline(&self, key: &str, source: String) -> wgpu::ComputePipeline {
+    /// Where the driver's code of a kernel is kept, if it is.
+    fn entry(&self, parts: &[&str]) -> Option<Entry> {
+        let [card, driver, version] = self.compiled.as_ref()?;
+        Some(Entry::new("wgpu", &[&[card.as_str(), driver, version], parts].concat()))
+    }
+
+    fn pipeline(&self, key: &str, source: String) -> Compiled {
         let whole = key.strip_prefix("shader_").is_some_and(super::sequences::unchecked);
         let trusted = [product::PRODUCT, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES, conv::IN_PLACE, inside::INSIDE];
         let own = trusted.iter().any(|&start| key.starts_with(start)) || whole;
@@ -974,10 +1021,12 @@ impl Gpu {
         // Its groups write all of their memory before they read it, and `pays` keeps it inside the matrices.
         let own = own || key.strip_prefix("custom_") == Some(small_product::NAME);
         let zeroed = !factor && !key.starts_with(order::ORDER) && !own;
-        let kept = self.compiled.as_ref().map(|[card, driver, version]| {
-            let options = format!("{} {zeroed}", own || factor);
-            Kept::open(&self.device, Entry::new("wgpu", &[card, driver, version, &options, &source]))
-        });
+        let options = format!("{} {zeroed}", own || factor);
+        if let Some(d) = &self.direct {
+            let entry = self.entry(&["direct", &options, &source]);
+            return Compiled::Direct(d.wgsl(&source, !(own || factor), zeroed, entry));
+        }
+        let kept = self.entry(&[&options, &source]).map(|e| Kept::open(&self.device, e));
         let desc = wgpu::ShaderModuleDescriptor {
             label: Some(key),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
@@ -1010,7 +1059,7 @@ impl Gpu {
         if let Some(kept) = kept {
             kept.store();
         }
-        pipeline
+        Compiled::Wgpu(pipeline)
     }
 
     fn run(
@@ -1056,6 +1105,14 @@ impl Gpu {
             }
         };
         let bufs: Vec<&wgpu::Buffer> = [out, &pbuf].into_iter().chain(inputs.iter().copied()).collect();
+        let pipeline = match pipeline {
+            Compiled::Wgpu(p) => p,
+            Compiled::Direct(program) => {
+                let buffers = bufs.into_iter().cloned().collect();
+                let launch = direct::Launch { program, buffers, offset: 0, size };
+                return self.queue_up(&mut st, key, Ready::Direct(launch), size);
+            }
+        };
         let group = lock(&self.pool).groups.get(&pipeline, &bufs, || {
             let entries: Vec<_> = (0u32..)
                 .zip(&bufs)
@@ -1067,11 +1124,11 @@ impl Gpu {
                 entries: &entries,
             })
         });
-        self.queue_up(&mut st, key, pipeline, group, None, size);
+        self.queue_up(&mut st, key, Ready::Wgpu { pipeline, group, offset: None }, size);
     }
 
     /// The pipeline of a key, compiled if this is its first use.
-    fn pipeline_for(&self, st: &mut State, key: &str, source: impl FnOnce() -> String) -> wgpu::ComputePipeline {
+    fn pipeline_for(&self, st: &mut State, key: &str, source: impl FnOnce() -> String) -> Compiled {
         if let Some(p) = st.pipelines.get(key) {
             return p.clone();
         }
@@ -1080,24 +1137,14 @@ impl Gpu {
         p
     }
 
-    fn queue_up(
-        &self,
-        st: &mut State,
-        key: &str,
-        pipeline: wgpu::ComputePipeline,
-        group: wgpu::BindGroup,
-        offset: Option<u32>,
-        size: [u32; 3],
-    ) {
+    fn queue_up(&self, st: &mut State, key: &str, what: Ready, size: [u32; 3]) {
         let mark = self.tick.and_then(|_| mark(address(self)));
         st.queued.push(Dispatch {
-            pipeline,
-            group,
-            offset,
+            what,
             size,
             mark: mark.map(|m| (m, fusion::label(key))),
         });
-        if st.queued.len() >= self.batch || Gpu::is_idle(st) && is_large(key, size) {
+        if st.queued.len() >= self.batch || self.is_idle(st) && is_large(key, size) {
             Gpu::flush(self, st, None);
             if st.timed.len() * self.batch >= PENDING {
                 self.settle(st).unwrap_or_else(|e| fail(e));
@@ -1106,8 +1153,11 @@ impl Gpu {
     }
 
     /// Whether nothing was sent since the program last waited, so that what is queued would only wait.
-    fn is_idle(st: &State) -> bool {
-        !WEB && st.in_flight.is_empty()
+    fn is_idle(&self, st: &State) -> bool {
+        match &self.direct {
+            Some(d) => d.is_idle(),
+            None => !WEB && st.in_flight.is_empty(),
+        }
     }
 
     /// [`Backend::gather`] for a transposition: the rows of the result run across the rows of `a`.
@@ -1317,11 +1367,41 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         self.run(&key, source, &inputs, params, lines * d, size)
     }
 
+    /// Sends the queue through [`direct`], and then copies of parts of buffers for the host.
+    fn send(&self, d: &direct::Direct, st: &mut State, copies: &[(&wgpu::Buffer, u64, u64)]) {
+        let (launches, kernels): (Vec<_>, Vec<_>) = (st.queued.drain(..))
+            .map(|q| match q.what {
+                Ready::Direct(l) => (l, q.mark),
+                Ready::Wgpu { .. } => unreachable!("all kernels of a device are launched one way"),
+            })
+            .unzip();
+        let timed = kernels.iter().any(Option::is_some);
+        if let Some(q) = d.send(launches, copies, timed, MAX_IN_FLIGHT) {
+            st.timed.push(Timed { kernels, ticks: Ticks::Direct(q) });
+        }
+    }
+
+    /// The first words from `at` on of each buffer, once the queue is done.
+    fn read_direct(&self, d: &direct::Direct, parts: &[(&Buf, usize, usize)]) -> Vec<Vec<u32>> {
+        let copies: Vec<_> = parts.iter().map(|&(a, at, n)| (raw(a), 4 * at as u64, 4 * n as u64)).collect();
+        // Until the words are read, so that nobody else sends copies to the same place.
+        let mut st = lock(&self.state);
+        self.send(d, &mut st, &copies);
+        d.read(&parts.iter().map(|p| p.2).collect::<Vec<_>>())
+    }
+
     fn flush(&self, st: &mut State, copy: Option<(&wgpu::Buffer, u64, &wgpu::Buffer, u64)>) {
+        if let Some(d) = &self.direct {
+            assert!(copy.is_none(), "`read_direct` copies");
+            return self.send(d, st, &[]);
+        }
         let mut enc = self.device.create_command_encoder(&Default::default());
         let launch = |pass: &mut wgpu::ComputePass, d: &Dispatch| {
-            pass.set_pipeline(&d.pipeline);
-            pass.set_bind_group(0, &d.group, d.offset.as_slice());
+            let Ready::Wgpu { pipeline, group, offset } = &d.what else {
+                unreachable!("all kernels of a device are launched one way")
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, offset.as_slice());
             pass.dispatch_workgroups(d.size[0], d.size[1], d.size[2]);
         };
         if st.queued.iter().any(|d| d.mark.is_some()) {
@@ -1395,29 +1475,34 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
                 timestamp_writes,
             });
             launch(&mut pass, &d);
-            kernels.extend(d.mark.take());
+            kernels.extend(d.mark.take().map(Some));
         }
         enc.resolve_query_set(&queries, 0..count, &resolved, 0);
         enc.copy_buffer_to_buffer(&resolved, 0, &ticks, 0, bytes);
-        st.timed.push(Timed { kernels, ticks });
+        st.timed.push(Timed { kernels, ticks: Ticks::Wgpu(ticks) });
     }
 
     /// Waits for the timed kernels and reads their times.
     fn settle(&self, st: &mut State) -> Result<()> {
         let timed = std::mem::take(&mut st.timed);
         for t in &timed {
-            t.ticks.map_async(wgpu::MapMode::Read, .., |_| ());
+            if let Ticks::Wgpu(b) = &t.ticks {
+                b.map_async(wgpu::MapMode::Read, .., |_| ());
+            }
         }
         self.wait()?;
         let tick = f64::from(self.tick.unwrap_or(1.0)) / 1e9;
         for t in timed {
-            let words = read(&t.ticks, 4 * t.kernels.len())?;
-            let ticks: Vec<u64> = (words.as_chunks::<2>().0.iter())
-                .map(|&[lo, hi]| u64::from(hi) << 32 | u64::from(lo))
-                .collect();
+            let ticks: Vec<u64> = match &t.ticks {
+                Ticks::Wgpu(b) => (read(b, 4 * t.kernels.len())?.as_chunks::<2>().0.iter())
+                    .map(|&[lo, hi]| u64::from(hi) << 32 | u64::from(lo))
+                    .collect(),
+                Ticks::Direct(q) => q.ticks()?,
+            };
             let origin = *st.origin.get_or_insert(ticks[0]);
             let seconds = |t: u64| t.saturating_sub(origin) as f64 * tick;
             let kernels = t.kernels.into_iter().zip(ticks.as_chunks::<2>().0);
+            let kernels = kernels.filter_map(|(k, times)| Some((k?, times)));
             st.spans.extend(kernels.map(|((mark, name), &[start, end])| Span {
                 mark,
                 kernel: name.into(),
@@ -2009,6 +2094,9 @@ impl Backend for Gpu {
     }
     fn release_memory(&self) -> Result<()> {
         *lock(&self.staging) = None;
+        if let Some(d) = &self.direct {
+            d.clear();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         lock(&self.stages).clear();
         self.words.clear();
@@ -2037,6 +2125,11 @@ impl Backend for Gpu {
         let small = cfg!(target_arch = "wasm32") || bytes < 2 << 20;
         if !WEB && small && self.uploaded.fetch_add(bytes, Ordering::Relaxed) + bytes >= UPLOAD_BYTES {
             self.uploaded.store(0, Ordering::Relaxed);
+            if self.direct.is_some() {
+                Gpu::flush(self, &mut lock(&self.state), None);
+                self.wait().unwrap_or_else(|e| fail(e));
+                return Arc::new(buf);
+            }
             let copies = self.queue.submit([]).unwrap_or_else(|| self.lost());
             let wait = wgpu::PollType::Wait { submission_index: Some(copies), timeout: None };
             self.device.poll(wait).unwrap_or_else(|_| self.lost());
@@ -2061,6 +2154,9 @@ impl Backend for Gpu {
         if WEB {
             return parts.iter().map(|&(a, words)| self.download(a, words)).collect();
         }
+        if let Some(d) = self.direct.as_ref().filter(|_| parts.iter().any(|p| p.1 > 0)) {
+            return self.read_direct(d, &parts.iter().map(|&(a, words)| (a, 0, words)).collect::<Vec<_>>());
+        }
         let copies: Vec<_> = parts.iter().map(|&(a, words)| (words > 0).then(|| self.staging(a, 0, words))).collect();
         if copies.iter().all(Option::is_none) {
             return vec![Vec::new(); parts.len()];
@@ -2069,6 +2165,9 @@ impl Backend for Gpu {
     }
 
     fn download_part(&self, a: &Buf, at: usize, words: usize) -> Option<Vec<u32>> {
+        if let Some(d) = self.direct.as_ref().filter(|_| words > 0) {
+            return Some(self.read_direct(d, &[(a, at, words)]).remove(0));
+        }
         (!WEB && words > 0).then(|| self.read_back(vec![Some(self.staging(a, at, words))], &[words]).remove(0))
     }
 
@@ -3219,7 +3318,7 @@ o[(row / p[2] * p[3] + places[2u * r] + places[2u * r + 1u] - 1u) * p[4] + i % p
         // Its invocations are few and go through many classes each.
         if random && params.get(7).is_some_and(|&fan| fan as usize * out_words >= LARGE) {
             let mut st = lock(&self.state);
-            if Gpu::is_idle(&st) {
+            if self.is_idle(&st) {
                 Gpu::flush(self, &mut st, None);
             }
         }

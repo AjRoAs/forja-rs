@@ -802,6 +802,17 @@ Tiempo del kernel principal solo, sin copias ni envío, contra la operación ent
 
 **Los buffers de Vulkan empiezan ahora en múltiplos de 64 bytes en NVIDIA.** wgpu los coloca a múltiplos de 16, y un buffer de 48 bytes sacaba de las líneas de la caché a todos los siguientes: los productos tardaban entre un 3 y un 15 % más, según el orden de las reservas. `Gpu::storage` declara también el uso `UNIFORM`, con el que el controlador exige 64, y todos los tamaños son múltiplos de 256.
 
+### Lanzar en Vulkan sin el codificador de wgpu
+
+En Linux y Windows, `gpu:N` graba y envía él mismo sus kernels (`src/backend/gpu/direct.rs`). wgpu sigue abriendo el dispositivo y repartiendo la memoria.
+
+- **Por qué:** cada espera costaba unos 20 µs de más. Medido en la RTX 5060 Ti con el mismo kernel de `f16` 1024, de principio a fin: 0,065 ms con Vulkan a secas y 0,088 con wgpu.
+- **Para comparar:** `FORJA_DIRECT=0` vuelve al codificador de wgpu en el mismo programa.
+- **Quién sigue con wgpu:** los dispositivos de `Gpu::from_wgpu`, que comparten buffers con el programa, los navegadores, macOS, Android y las tarjetas sin Vulkan 1.3 o sin `VK_KHR_push_descriptor`.
+- **Regla al tocarlo:** ningún buffer que escriba un kernel puede pasar después por el codificador de wgpu. wgpu no ve esas escrituras y borraría el buffer antes de su primer uso.
+- **Las barreras** salen de lo que cada shader declara que lee y escribe. Un binding que solo se lee tiene que declararse `read`, o costará una barrera de más.
+- **La capa de validación de Khronos no sirve para comprobarlas:** la 1.3.275, con la validación de sincronización activada, no dijo nada al quitar una barrera a propósito. Los tests sí: fallaron 13 de 16 en `decoder` y 22 de 30 en `half`.
+
 ### Convoluciones en `f16` en HIP
 
 Manda el número de filtros, porque la copia de una ventana se amortiza multiplicándola por todos ellos. Barrido en una Radeon 880M, hacia delante y sin grupos:

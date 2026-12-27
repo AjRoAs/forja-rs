@@ -244,7 +244,11 @@ fn a_profile_does_not_stop_other_threads() {
                             if i % read == 0 {
                                 assert_eq!(y.item(), want);
                                 // Memory that is asked for and given back waits for the GPU too.
-                                let _new = Tensor::from_vec(vec![1.0; 1 << (i % 20)], &[1 << (i % 20)], dev);
+                                let _new = Tensor::from_vec(
+                                    vec![1.0; 1 << (i % 20)],
+                                    &[1 << (i % 20)],
+                                    dev,
+                                );
                             }
                         }
                     }
@@ -259,7 +263,10 @@ fn a_profile_does_not_stop_other_threads() {
                     assert!(ours.map(|k| k.launches).sum::<u64>() >= 50, "{id}\n{r}");
                     // Their kernels make ours longer, never shorter.
                     if own_clock {
-                        assert!(shortest > 0.5 * alone, "{id}: {shortest} s, and {alone} s alone");
+                        assert!(
+                            shortest > 0.5 * alone,
+                            "{id}: {shortest} s, and {alone} s alone"
+                        );
                     }
                 }
             });
@@ -292,7 +299,10 @@ fn a_short_kernel_takes_some_time() {
         run();
         let times = run();
         // Other programs on the GPU make some of them longer, and none shorter.
-        assert!(times[0] > 0.0 && times[20] < 4.0 * times[0], "{id}: {times:?}");
+        assert!(
+            times[0] > 0.0 && times[20] < 4.0 * times[0],
+            "{id}: {times:?}"
+        );
     }
 }
 
@@ -586,4 +596,60 @@ fn compiled_kernels_come_from_the_disk() {
     }
     // Nothing of the user's is this old.
     cache::prune(Duration::from_secs(100 * 365 * 86400)).unwrap();
+}
+
+/// Data goes to a GPU in one of several ways by its size. Each length is one side or the other of a change, and kernels
+/// wait in the queue meanwhile.
+#[test]
+fn uploads_of_every_size_arrive_whole() {
+    let _alone = alone();
+    for (_, dev) in devices() {
+        let mut sum = Tensor::zeros(&[1], &dev);
+        for bytes in [
+            4, 8, 252, 256, 260, 65_532, 65_536, 65_540, 131_076, 2_097_148, 2_097_152, 4_194_308,
+        ] {
+            let n = bytes / 4;
+            let v: Vec<f32> = (0..n).map(|i| (i % 8191) as f32 - 4000.0).collect();
+            let x = Tensor::from_vec(v.clone(), &[n], &dev);
+            // Before anything has used it, and after a kernel.
+            let twice = &x + &x;
+            sum = &sum + &x.narrow(0, n - 1, 1);
+            assert_eq!(x.to_vec(), v, "{bytes} bytes on {}", dev.name());
+            let want: Vec<f32> = v.iter().map(|v| 2.0 * v).collect();
+            assert_eq!(twice.to_vec(), want, "{bytes} bytes on {}", dev.name());
+        }
+        assert!(sum.to_vec()[0].is_finite());
+    }
+}
+
+/// Threads that share a device upload, compute and read at once, with buffers that go from one to another.
+#[test]
+fn threads_share_a_device() {
+    let _alone = alone();
+    for (_, dev) in devices() {
+        std::thread::scope(|s| {
+            for t in 0..6usize {
+                let dev = &dev;
+                s.spawn(move || {
+                    for round in 0..40usize {
+                        // Small and large uploads take different ways.
+                        let n = [16, 1000, 20_000, 600_000][(t + round) % 4];
+                        let v: Vec<f32> = (0..n)
+                            .map(|i| ((i * 7 + t * 31 + round) % 1000) as f32)
+                            .collect();
+                        let mut x = Tensor::from_vec(v.clone(), &[n], dev);
+                        for _ in 0..5 {
+                            x = &x + 1.0;
+                        }
+                        let want: Vec<f32> = v.iter().map(|v| v + 5.0).collect();
+                        assert!(
+                            x.to_vec() == want,
+                            "thread {t}, round {round}, {n} on {}",
+                            dev.name()
+                        );
+                    }
+                });
+            }
+        });
+    }
 }

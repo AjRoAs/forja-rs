@@ -2,7 +2,7 @@
 //! workgroup are then as large as the program wants and the driver reads them where they are, as cuBLAS does, instead of
 //! from copies in tiles of 16 x 16 as in `units.rs`.
 //!
-//! wgpu knows neither that extension nor `VK_KHR_shader_bfloat16`, so the device is opened with them through wgpu-hal, and
+//! wgpu knows neither that extension nor `VK_KHR_shader_bfloat16`, so `direct.rs` opens the device with them, and
 //! the shaders are SPIR-V that was compiled before: `assets/vulkan`, which the test `build_flexible_spirv` writes.
 
 use super::units::T;
@@ -29,147 +29,6 @@ const WORK: usize = 1 << 24;
 pub(super) struct Flexible {
     pub(super) f16: bool,
     pub(super) bf16: bool,
-}
-
-/// Opens `adapter` as `desc` says and with the extensions of this file. `None` if it lacks them or that does not work.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(super) fn open(
-    adapter: &wgpu::Adapter,
-    desc: &wgpu::DeviceDescriptor,
-) -> Option<(wgpu::Device, wgpu::Queue, Flexible)> {
-    use ash::vk;
-    use std::ffi::{CStr, c_void};
-
-    const COOPERATIVE: &CStr = c"VK_NV_cooperative_matrix2";
-    const BRAIN: &CStr = c"VK_KHR_shader_bfloat16";
-
-    /// `VkPhysicalDeviceCooperativeMatrix2FeaturesNV`, which ash 0.38 lacks.
-    #[repr(C)]
-    struct Matrix2 {
-        ty: vk::StructureType,
-        next: *mut c_void,
-        workgroup_scope: vk::Bool32,
-        flexible_dimensions: vk::Bool32,
-        reductions: vk::Bool32,
-        conversions: vk::Bool32,
-        per_element_operations: vk::Bool32,
-        tensor_addressing: vk::Bool32,
-        block_loads: vk::Bool32,
-    }
-    /// `VkPhysicalDeviceShaderBfloat16FeaturesKHR`.
-    #[repr(C)]
-    struct Brain {
-        ty: vk::StructureType,
-        next: *mut c_void,
-        shader_type: vk::Bool32,
-        dot_product: vk::Bool32,
-        cooperative_matrix: vk::Bool32,
-    }
-    // SAFETY: both structures may be in either chain.
-    unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Matrix2 {}
-    unsafe impl vk::ExtendsDeviceCreateInfo for Matrix2 {}
-    unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Brain {}
-    unsafe impl vk::ExtendsDeviceCreateInfo for Brain {}
-
-    let info = adapter.get_info();
-    if info.vendor != 0x10de
-        || !adapter
-            .features()
-            .contains(wgpu::Features::PASSTHROUGH_SHADERS)
-    {
-        return None;
-    }
-    let mut matrix = Matrix2 {
-        ty: vk::StructureType::from_raw(1_000_593_000),
-        next: std::ptr::null_mut(),
-        workgroup_scope: 0,
-        flexible_dimensions: 0,
-        reductions: 0,
-        conversions: 0,
-        per_element_operations: 0,
-        tensor_addressing: 0,
-        block_loads: 0,
-    };
-    let mut brain = Brain {
-        ty: vk::StructureType::from_raw(1_000_141_000),
-        next: std::ptr::null_mut(),
-        shader_type: 0,
-        dot_product: 0,
-        cooperative_matrix: 0,
-    };
-    let desc = wgpu::DeviceDescriptor {
-        required_features: desc.required_features | wgpu::Features::PASSTHROUGH_SHADERS,
-        ..desc.clone()
-    };
-    let (open, flexible) = {
-        // SAFETY: the raw handles serve queries while `hal` keeps them alive.
-        let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>()? };
-        let caps = hal.physical_device_capabilities();
-        if !caps.supports_extension(COOPERATIVE) {
-            return None;
-        }
-        let has_brain = caps.supports_extension(BRAIN);
-        let mut all = vk::PhysicalDeviceFeatures2::default().push_next(&mut matrix);
-        if has_brain {
-            all = all.push_next(&mut brain);
-        }
-        // SAFETY: as above; the structures of the chain are those of the extensions that the device has.
-        unsafe {
-            let instance = hal.shared_instance().raw_instance();
-            instance.get_physical_device_features2(hal.raw_physical_device(), &mut all);
-        }
-        let f16 = [
-            matrix.workgroup_scope,
-            matrix.flexible_dimensions,
-            matrix.tensor_addressing,
-            matrix.conversions,
-        ];
-        if f16.contains(&0) {
-            return None;
-        }
-        let flexible = Flexible {
-            f16: true,
-            bf16: has_brain && brain.shader_type != 0 && brain.cooperative_matrix != 0,
-        };
-        // Only what the shaders use.
-        (
-            matrix.reductions,
-            matrix.per_element_operations,
-            matrix.block_loads,
-        ) = (0, 0, 0);
-        brain.dot_product = 0;
-        let (matrix, brain) = (&mut matrix, &mut brain);
-        (matrix.next, brain.next) = (std::ptr::null_mut(), std::ptr::null_mut());
-        let more: Box<wgpu::hal::vulkan::CreateDeviceCallback> = Box::new(move |args| {
-            args.extensions.push(COOPERATIVE);
-            *args.create_info = args.create_info.push_next(matrix);
-            if flexible.bf16 {
-                args.extensions.push(BRAIN);
-                *args.create_info = args.create_info.push_next(brain);
-            }
-        });
-        // SAFETY: the callback only adds extensions and features that the device has just said it supports.
-        let open = unsafe {
-            hal.open_with_callback(
-                desc.required_features,
-                &desc.required_limits,
-                &desc.memory_hints,
-                Some(more),
-            )
-        };
-        (open.ok()?, flexible)
-    };
-    // SAFETY: `open` comes from this adapter, with these features and limits.
-    let (device, queue) = unsafe { adapter.create_device_from_hal(open, &desc).ok()? };
-    Some((device, queue, flexible))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub(super) fn open(
-    _: &wgpu::Adapter,
-    _: &wgpu::DeviceDescriptor,
-) -> Option<(wgpu::Device, wgpu::Queue, Flexible)> {
-    None
 }
 
 /// The words of a module with other values of its specialization constants, given by their numbers: wgpu has no way to
@@ -212,14 +71,20 @@ fn specialized(code: &[u8], values: &[u32]) -> Vec<u32> {
 
 impl Gpu {
     /// The pipeline of SPIR-V whose first binding is the result, the second the parameters, and the rest `inputs`.
-    fn spirv_pipeline(&self, key: &str, words: Vec<u32>, inputs: u32) -> wgpu::ComputePipeline {
-        let kept = self.compiled.as_ref().map(|[card, driver, version]| {
-            let text: String = words.iter().map(|w| format!("{w:08x}")).collect();
-            Kept::open(
-                &self.device,
-                Entry::new("wgpu", &[card, driver, version, "spirv", &text]),
-            )
-        });
+    fn spirv_pipeline(&self, key: &str, words: Vec<u32>, inputs: u32) -> Compiled {
+        let text: String = words.iter().map(|w| format!("{w:08x}")).collect();
+        if let Some(d) = &self.direct {
+            // All storage buffers, and only the first is written.
+            let bindings = [(1 << (2 + inputs)) - 1, 1, 0];
+            return Compiled::Direct(d.program(
+                &words,
+                bindings,
+                self.entry(&["direct", "spirv", &text]),
+            ));
+        }
+        let kept = self
+            .entry(&["spirv", &text])
+            .map(|e| Kept::open(&self.device, e));
         let entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -271,7 +136,7 @@ impl Gpu {
         if let Some(kept) = kept {
             kept.store();
         }
-        pipeline
+        Compiled::Wgpu(pipeline)
     }
 
     /// `codes` for `F16` and `BF16`, if the device computes with that type.

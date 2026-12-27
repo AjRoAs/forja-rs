@@ -111,7 +111,9 @@ impl Gpu {
             stage.unmap();
             let mut enc = self.device.create_command_encoder(&Default::default());
             enc.copy_buffer_to_buffer(&stage, 0, &to, (k * PART) as u64, part.len() as u64);
+            let turn = self.direct.as_ref().map(|d| d.turn());
             self.queue.submit([enc.finish()]).unwrap_or_else(|| self.lost());
+            drop(turn);
             let give = lock(&self.stages).give.clone();
             let own = stage.clone();
             stage.map_async(wgpu::MapMode::Write, .., move |done| {
