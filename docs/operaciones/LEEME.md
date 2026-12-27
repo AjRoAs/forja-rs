@@ -5,8 +5,10 @@ Un fichero por programa y dispositivo, `nombre<TAB>milisegundos`. `scripts/ops_t
 
 | Fichero | Qué es |
 |---|---|
-| `forja-*` | `examples/ops`, con `FORJA_FUSION=off`; `forja-*-fusion`, con `wait`. Cuenta el más rápido de los dos. Medidos el 25-12-2026 en 6530ca4; las filas `f64` de la CPU son anteriores. Las 50 filas `f32` de convoluciones, pooling, muestreo y ampliar de `forja-cuda`, `-opencl-rtx`, `-hip-880m` y `-cpu` son del 26-12-2026 en 1b78901 |
-| `forja-cuda-tf32` | Lo mismo con `--tf32` y cuDNN: solo convoluciones de `f32`. Se compara con PyTorch en TF32, que trae cuDNN incluido |
+| `forja-*` | `examples/ops`, con `FORJA_FUSION=off`; `forja-*-fusion`, con `wait`. Cuenta el más rápido de los dos. Medidos el 25-12-2026 en 6530ca4; las filas `f64` de la CPU son anteriores. Las 50 filas `f32` de convoluciones, pooling, muestreo y ampliar de `forja-cuda`, `-opencl-rtx`, `-hip-880m` y `-cpu` son del 26-12-2026 en 1b78901. Productos, `grad linear` y convoluciones `f16` y `bf16` de todos los dispositivos, del 27-12-2026 en 3cacf59, dos rondas; en CUDA, con la cuDNN 9.28.1 de PyTorch. Ese día otro programa ocupaba 15 GB de la RTX: `matmul scores` no cabía y sigue siendo la medida anterior |
+| `forja-cuda-tf32` | Lo mismo con `--tf32` y cuDNN: solo convoluciones de `f32`. Se compara con PyTorch en TF32, que trae cuDNN incluido. Los productos `f32` son de 3cacf59, del 27-12-2026 |
+| `forja-vulkan-rtx-tf32`, `forja-opencl-rtx-tf32` | Productos `f32` con `--tf32`, como los de PyTorch en TF32. Sin ellos la tabla comparaba nuestro `f32` exacto con su TF32 |
+| `forja-hip-880m-tf32` | Convoluciones `f16` y `bf16` con `--tf32`, que en HIP no cambia el `f32`: permite el Winograd de MIOpen en `f16`, menos preciso, que es el que usa PyTorch |
 | `torch-cuda`, `-tf32`, `-tuned` | PyTorch 2.16.0+cu132 en la RTX 5060 Ti: `f32` de verdad, con TF32, y con TF32 y cuDNN probando algoritmos |
 | `torch-hip-880m`, `-tuned` | PyTorch 2.11.0+rocm7.13.0 en la Radeon 880M; `-tuned` deja que MIOpen busque |
 | `torch-cpu` | PyTorch 2.16.0 en la CPU, 10 hilos |

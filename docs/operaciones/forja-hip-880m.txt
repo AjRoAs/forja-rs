@@ -67,7 +67,7 @@ random seeded uniform	1.0374
 random seeded normal	1.2951
 random uniform	1.0293
 random bernoulli	1.0257
-matmul 1024	1.5097
+matmul 1024	1.2840
 act tanhshrink	2.1502
 norm softmax middle axis	4.7000
 index gather random	19.4959
@@ -79,44 +79,44 @@ move flip last axis	2.0477
 move pad reflect	2.1025
 move pad edge	2.1487
 move pad circular	2.1845
-matmul f16 1024	1.6444
-matmul 2048	14.3612
-matmul f16 2048	14.5826
-matmul 4096	121.0549
-matmul linear 16x1024, 1024 to 4096	117.0465
-matmul f16 linear 16x1024, 1024 to 4096	116.9184
-matmul matrix by vector 4096	0.9799
-matmul batch 4096 of 64	3.7830
-matmul scores 8x16 heads, 1024	17.6050
+matmul f16 1024	0.4715
+matmul 2048	9.5020
+matmul f16 2048	2.9264
+matmul 4096	78.2434
+matmul linear 16x1024, 1024 to 4096	79.5137
+matmul f16 linear 16x1024, 1024 to 4096	21.6455
+matmul matrix by vector 4096	0.9798
+matmul batch 4096 of 64	3.3534
+matmul scores 8x16 heads, 1024	15.3122
 attention 8x16 heads, 1024	73.8592
 attention causal 8x16 heads, 1024	44.3390
-matmul dot 16.8M	1.9699
+matmul dot 16.8M	1.8773
 conv2d 3x3 2x320x64x64	2.4216
-conv2d f16 3x3 2x320x64x64	4.8686
+conv2d f16 3x3 2x320x64x64	2.1431
 grad conv2d 3x3 2x320x64x64	11.2616
 conv2d 3x3 1x512x128x128	14.6289
-conv2d f16 3x3 1x512x128x128	18.7994
+conv2d f16 3x3 1x512x128x128	13.1341
 grad conv2d 3x3 1x512x128x128	55.2743
 conv2d 3x3 stride 2 2x320x64x64	2.6686
-conv2d f16 3x3 stride 2 2x320x64x64	4.0801
+conv2d f16 3x3 stride 2 2x320x64x64	0.7508
 grad conv2d 3x3 stride 2 2x320x64x64	8.8321
 conv2d 1x1 16x256x56x56	7.9461
-conv2d f16 1x1 16x256x56x56	14.6971
+conv2d f16 1x1 16x256x56x56	1.6377
 grad conv2d 1x1 16x256x56x56	24.3021
 conv2d 7x7 stride 2 32x3x224x224	3.1376
-conv2d f16 7x7 stride 2 32x3x224x224	10.8639
+conv2d f16 7x7 stride 2 32x3x224x224	3.6112
 grad conv2d 7x7 stride 2 32x3x224x224	24.5949
 conv2d depthwise 7x7 16x384x56x56	7.1319
-conv2d f16 depthwise 7x7 16x384x56x56	12.0006
+conv2d f16 depthwise 7x7 16x384x56x56	10.1996
 grad conv2d depthwise 7x7 16x384x56x56	21.8048
 conv2d dilated 3x3 8x256x64x64	8.6433
-conv2d f16 dilated 3x3 8x256x64x64	11.5342
+conv2d f16 dilated 3x3 8x256x64x64	6.0095
 grad conv2d dilated 3x3 8x256x64x64	32.4450
 conv1d 3 8x512x3000	13.2188
-conv1d f16 3 8x512x3000	19.1296
+conv1d f16 3 8x512x3000	7.8770
 grad conv1d 3 8x512x3000	49.1341
 conv3d 3x3x3 1x64x32x64x64	7.5873
-conv3d f16 3x3x3 1x64x32x64x64	10.5966
+conv3d f16 3x3x3 1x64x32x64x64	3.6167
 grad conv3d 3x3x3 1x64x32x64x64	31.3823
 conv2d transposed 4x4 stride 2	5.7683
 pool max 2x2	3.6502
@@ -265,9 +265,9 @@ bf16 transpose	14.8302
 bf16 concat	11.5180
 bf16 to f32	1.7577
 bf16 from f32	1.6972
-bf16 matmul 1024	1.7619
-bf16 matmul 2048	13.8483
-bf16 conv2d 3x3 2x320x64x64	5.0473
+bf16 matmul 1024	0.4187
+bf16 matmul 2048	2.2078
+bf16 conv2d 3x3 2x320x64x64	2.1140
 reduce max all	1.1773
 reduce mean all	1.1800
 reduce min first axis	1.2460
@@ -372,9 +372,9 @@ distance cosine_similarity	2.4450
 distance pairwise L2	2.1883
 attention masked 8x16 heads, 1024	108.9810
 attention 1 token against 2048	0.1380
-matmul vector by matrix 4096	0.9990
-matmul thin 4096x32x4096	1.6584
-matmul long inner 32x65536x32	0.6706
+matmul vector by matrix 4096	0.9892
+matmul thin 4096x32x4096	1.6282
+matmul long inner 32x65536x32	0.6014
 matmul i32 1024	1.8719
 loss mse	0.5267
 loss l1	0.5314
@@ -459,7 +459,7 @@ small 100 layer_norm 128x10	0.5108
 small 100 sum and add 128x10	0.5139
 small 100 sum all and add 128x10	0.6147
 small 100 max and add 128x10	0.5294
-small 100 matmul 128x10	0.4831
+small 100 matmul 128x10	0.5082
 small 100 index select 128x10	0.2836
 small 100 concat and narrow 128x10	0.5099
 small grad cross_entropy 128x10	0.0409
@@ -476,13 +476,13 @@ small 100 layer_norm 64x256	0.5455
 small 100 sum and add 64x256	0.7000
 small 100 sum all and add 64x256	0.8745
 small 100 max and add 64x256	0.8002
-small 100 matmul 64x256	1.8440
+small 100 matmul 64x256	1.7871
 small 100 index select 64x256	0.3309
 small 100 concat and narrow 64x256	0.6129
 small grad cross_entropy 64x256	0.0355
 small grad linear and gelu 64x256	0.0648
 small 100 Adam steps 64x256	0.2909
-grad linear 1024	98.0655
+grad linear 1024	74.8920
 grad gelu	6.8239
 grad softmax	17.6307
 grad layer_norm	37.0972

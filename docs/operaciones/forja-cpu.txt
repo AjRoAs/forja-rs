@@ -67,7 +67,7 @@ random seeded uniform	1.6798
 random seeded normal	1.7127
 random uniform	1.6717
 random bernoulli	1.6431
-matmul 1024	2.3271
+matmul 1024	3.1988
 act tanhshrink	2.0387
 norm softmax middle axis	5.9878
 index gather random	14.5570
@@ -79,18 +79,18 @@ move flip last axis	3.3597
 move pad reflect	3.0854
 move pad edge	3.0315
 move pad circular	3.1225
-matmul f16 1024	2.8224
-matmul 2048	26.8838
-matmul f16 2048	27.3317
-matmul 4096	208.9328
-matmul linear 16x1024, 1024 to 4096	200.4334
-matmul f16 linear 16x1024, 1024 to 4096	207.4305
-matmul matrix by vector 4096	1.1750
-matmul batch 4096 of 64	8.5597
-matmul scores 8x16 heads, 1024	44.8882
+matmul f16 1024	3.5540
+matmul 2048	24.2609
+matmul f16 2048	25.9320
+matmul 4096	154.0757
+matmul linear 16x1024, 1024 to 4096	183.1517
+matmul f16 linear 16x1024, 1024 to 4096	152.6611
+matmul matrix by vector 4096	1.1224
+matmul batch 4096 of 64	4.3995
+matmul scores 8x16 heads, 1024	25.9257
 attention 8x16 heads, 1024	56.2017
 attention causal 8x16 heads, 1024	30.3369
-matmul dot 16.8M	1.7879
+matmul dot 16.8M	1.8613
 conv2d 3x3 2x320x64x64	8.9327
 conv2d f16 3x3 2x320x64x64	11.5301
 grad conv2d 3x3 2x320x64x64	51.4244
@@ -265,9 +265,9 @@ bf16 transpose	17.1987
 bf16 concat	26.1145
 bf16 to f32	2.8824
 bf16 from f32	3.0392
-bf16 matmul 1024	2.8770
-bf16 matmul 2048	31.2756
-bf16 conv2d 3x3 2x320x64x64	14.1523
+bf16 matmul 1024	1.1364
+bf16 matmul 2048	9.2754
+bf16 conv2d 3x3 2x320x64x64	9.4648
 reduce max all	1.6890
 reduce mean all	1.6744
 reduce min first axis	2.1575
@@ -372,9 +372,9 @@ distance cosine_similarity	3.9520
 distance pairwise L2	3.7589
 attention masked 8x16 heads, 1024	49.1928
 attention 1 token against 2048	0.0713
-matmul vector by matrix 4096	1.5653
-matmul thin 4096x32x4096	4.9095
-matmul long inner 32x65536x32	1.0278
+matmul vector by matrix 4096	1.5360
+matmul thin 4096x32x4096	2.5358
+matmul long inner 32x65536x32	0.2305
 matmul i32 1024	2.7602
 loss mse	0.1740
 loss l1	0.1736
@@ -459,7 +459,7 @@ small 100 layer_norm 128x10	0.3227
 small 100 sum and add 128x10	0.2431
 small 100 sum all and add 128x10	0.0901
 small 100 max and add 128x10	0.2276
-small 100 matmul 128x10	0.1571
+small 100 matmul 128x10	0.1081
 small 100 index select 128x10	0.1105
 small 100 concat and narrow 128x10	0.0671
 small grad cross_entropy 128x10	0.0218
@@ -476,13 +476,13 @@ small 100 layer_norm 64x256	0.6752
 small 100 sum and add 64x256	0.3773
 small 100 sum all and add 64x256	0.3679
 small 100 max and add 64x256	0.7406
-small 100 matmul 64x256	2.9837
+small 100 matmul 64x256	2.5522
 small 100 index select 64x256	0.2487
 small 100 concat and narrow 64x256	0.4202
 small grad cross_entropy 64x256	0.0323
 small grad linear and gelu 64x256	0.1758
 small 100 Adam steps 64x256	0.7472
-grad linear 1024	214.4809
+grad linear 1024	139.6825
 grad gelu	10.6163
 grad softmax	26.5188
 grad layer_norm	89.1623

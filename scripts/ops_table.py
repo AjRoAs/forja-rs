@@ -19,9 +19,9 @@ CUDA = ["torch-cuda", "torch-cuda-tf32", "torch-cuda-tuned"]
 HIP = ["torch-hip-880m", "torch-hip-880m-tuned"]
 PAIRS = [
     ("CUDA", ["forja-cuda", "forja-cuda-fusion", "forja-cuda-tf32"], CUDA),
-    ("Vulkan (RTX)", ["forja-vulkan-rtx", "forja-vulkan-rtx-fusion"], CUDA),
-    ("OpenCL (RTX)", ["forja-opencl-rtx", "forja-opencl-rtx-fusion"], CUDA),
-    ("HIP (880M)", ["forja-hip-880m", "forja-hip-880m-fusion"], HIP),
+    ("Vulkan (RTX)", ["forja-vulkan-rtx", "forja-vulkan-rtx-fusion", "forja-vulkan-rtx-tf32"], CUDA),
+    ("OpenCL (RTX)", ["forja-opencl-rtx", "forja-opencl-rtx-fusion", "forja-opencl-rtx-tf32"], CUDA),
+    ("HIP (880M)", ["forja-hip-880m", "forja-hip-880m-fusion", "forja-hip-880m-tf32"], HIP),
     ("Vulkan (880M)", ["forja-vulkan-880m", "forja-vulkan-880m-fusion"], HIP),
     ("CPU", ["forja-cpu"], ["torch-cpu"]),
 ]

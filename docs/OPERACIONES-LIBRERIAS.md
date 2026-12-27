@@ -11,20 +11,20 @@ PyTorch, en [OPERACIONES.md](OPERACIONES.md); las demás informan. Versiones, c�
 
 | Dispositivo | Librería | Filas | forja más rápida | Igual (±5 %) | forja más lenta | forja / librería, media geométrica |
 |---|---|---|---|---|---|---|
-| CUDA | PyTorch | 470 | 209 | 207 | 54 | 0.75 |
-| CUDA | JAX | 476 | 339 | 23 | 114 | 0.77 |
-| CUDA | ONNX Runtime | 291 | 108 | 136 | 47 | 0.74 |
-| CUDA | Burn | 462 | 336 | 96 | 30 | 0.40 |
-| CUDA | CuPy | 102 | 64 | 13 | 25 | 0.61 |
-| Vulkan (RTX) | PyTorch (CUDA) | 469 | 135 | 30 | 304 | 1.09 |
-| Vulkan (RTX) | Burn | 447 | 300 | 88 | 59 | 0.47 |
-| Vulkan (880M) | PyTorch (ROCm) | 464 | 284 | 94 | 86 | 0.74 |
-| Vulkan (880M) | Burn | 443 | 345 | 69 | 29 | 0.33 |
-| CPU | PyTorch | 478 | 366 | 37 | 75 | 0.50 |
-| CPU | JAX | 480 | 336 | 31 | 113 | 0.57 |
-| CPU | ONNX Runtime | 317 | 243 | 20 | 54 | 0.39 |
-| CPU | Burn | 471 | 412 | 12 | 47 | 0.24 |
-| CPU | SciPy/NumPy | 68 | 58 | 1 | 9 | 0.38 |
+| CUDA | PyTorch | 470 | 211 | 221 | 38 | 0.74 |
+| CUDA | JAX | 476 | 346 | 29 | 101 | 0.76 |
+| CUDA | ONNX Runtime | 291 | 111 | 146 | 34 | 0.72 |
+| CUDA | Burn | 462 | 342 | 95 | 25 | 0.39 |
+| CUDA | CuPy | 102 | 68 | 10 | 24 | 0.59 |
+| Vulkan (RTX) | PyTorch (CUDA) | 469 | 140 | 31 | 298 | 1.07 |
+| Vulkan (RTX) | Burn | 447 | 302 | 88 | 57 | 0.46 |
+| Vulkan (880M) | PyTorch (ROCm) | 464 | 289 | 95 | 80 | 0.72 |
+| Vulkan (880M) | Burn | 443 | 347 | 68 | 28 | 0.32 |
+| CPU | PyTorch | 478 | 370 | 37 | 71 | 0.49 |
+| CPU | JAX | 480 | 339 | 32 | 109 | 0.56 |
+| CPU | ONNX Runtime | 317 | 247 | 20 | 50 | 0.39 |
+| CPU | Burn | 471 | 413 | 11 | 47 | 0.23 |
+| CPU | SciPy/NumPy | 68 | 58 | 0 | 10 | 0.36 |
 
 ## Productos con pesos cuantizados, contra ggml
 
@@ -187,7 +187,7 @@ Milisegundos, forja / ggml b13548.
 | random seeded normal | **0.161** | – | no existe | no existe | no existe | – |
 | random uniform | **0.163** | 0.17 | 0.207 | 0.17 | 0.179 | 0.194 |
 | random bernoulli | **0.162** | 0.17 | 0.198 | 0.738 | 0.178 | 0.642 |
-| matmul 1024 | 0.16 | 0.11 | 0.149 | **0.108** | 0.266 | 0.167 |
+| matmul 1024 | 0.109 | 0.11 | 0.149 | **0.108** | 0.266 | 0.167 |
 | act tanhshrink | **0.347** | 0.865 | 0.397 | no existe | 0.367 | – |
 | norm softmax middle axis | 0.802 | 0.834 | **0.411** | 1.05 | 1.02 | – |
 | index gather random | 0.661 | 0.74 | 0.688 | **0.634** | 0.664 | 3.31 |
@@ -200,43 +200,43 @@ Milisegundos, forja / ggml b13548.
 | move pad edge | 0.376 | **0.364** | 0.402 | 0.369 | 1.09 | – |
 | move pad circular | **0.376** | 0.381 | 0.396 | 7.26 | no existe | – |
 | matmul f16 1024 | 0.0602 | 0.0612 | 0.0849 | **0.0591** | 0.113 | 0.0594 |
-| matmul 2048 | 1.08 | 0.792 | 0.83 | **0.716** | 1.6 | 1.04 |
-| matmul f16 2048 | 0.364 | 0.367 | 0.428 | 0.365 | 0.474 | **0.363** |
-| matmul 4096 | 8.08 | 5.62 | 5.83 | **5.5** | 12.4 | 7.76 |
-| matmul linear 16x1024, 1024 to 4096 | 8.61 | 5.61 | 5.7 | **5.57** | 11.6 | 13.1 |
-| matmul f16 linear 16x1024, 1024 to 4096 | 3.02 | 2.83 | 2.82 | 2.93 | 3.04 | **2.8** |
-| matmul matrix by vector 4096 | 0.17 | 0.172 | 0.2 | 0.17 | 0.199 | **0.168** |
-| matmul batch 4096 of 64 | **0.515** | 0.52 | 0.553 | 0.519 | 0.561 | 0.534 |
+| matmul 2048 | 0.789 | 0.792 | 0.83 | **0.716** | 1.6 | 1.04 |
+| matmul f16 2048 | 0.363 | 0.367 | 0.428 | 0.365 | 0.474 | **0.363** |
+| matmul 4096 | 5.59 | 5.62 | 5.83 | **5.5** | 12.4 | 7.76 |
+| matmul linear 16x1024, 1024 to 4096 | 5.62 | 5.61 | 5.7 | **5.57** | 11.6 | 13.1 |
+| matmul f16 linear 16x1024, 1024 to 4096 | 2.97 | 2.83 | 2.82 | 2.93 | 3.04 | **2.8** |
+| matmul matrix by vector 4096 | 0.169 | 0.172 | 0.2 | 0.17 | 0.199 | **0.168** |
+| matmul batch 4096 of 64 | **0.511** | 0.52 | 0.553 | 0.519 | 0.561 | 0.534 |
 | matmul scores 8x16 heads, 1024 | 1.91 | 1.64 | 1.6 | **1.56** | 1.71 | 2.15 |
 | attention 8x16 heads, 1024 | **3.86** | 5.1 | 5.99 | 5.01 | 6.59 | – |
 | attention causal 8x16 heads, 1024 | **2.18** | 2.92 | 5.99 | 2.87 | 4.44 | – |
 | matmul dot 16.8M | **0.327** | 0.329 | 0.357 | 0.352 | 0.663 | 0.629 |
 | conv2d 3x3 2x320x64x64 | **0.427** | 0.717 | 0.809 | 0.718 | 1.17 | – |
-| conv2d f16 3x3 2x320x64x64 | 0.497 | **0.364** | 0.383 | 0.389 | 0.529 | – |
+| conv2d f16 3x3 2x320x64x64 | **0.362** | 0.364 | 0.383 | 0.389 | 0.529 | – |
 | grad conv2d 3x3 2x320x64x64 | 1.73 | 2.12 | **1.65** | no existe | 3.34 | – |
 | conv2d 3x3 1x512x128x128 | **1.72** | 3.48 | 3.93 | 3.47 | 5.73 | – |
-| conv2d f16 3x3 1x512x128x128 | 2 | 1.82 | 1.86 | **1.82** | 2.09 | – |
+| conv2d f16 3x3 1x512x128x128 | 1.82 | 1.82 | 1.86 | **1.82** | 2.09 | – |
 | grad conv2d 3x3 1x512x128x128 | **6.87** | 9.86 | 7 | no existe | 16.2 | – |
 | conv2d 3x3 stride 2 2x320x64x64 | **0.22** | 0.227 | 0.338 | 0.23 | 0.419 | – |
-| conv2d f16 3x3 stride 2 2x320x64x64 | 0.159 | **0.132** | 0.141 | **0.132** | 0.224 | – |
+| conv2d f16 3x3 stride 2 2x320x64x64 | **0.132** | **0.132** | 0.141 | **0.132** | 0.224 | – |
 | grad conv2d 3x3 stride 2 2x320x64x64 | 0.764 | 0.795 | **0.592** | no existe | 1.23 | – |
 | conv2d 1x1 16x256x56x56 | 0.666 | 0.986 | 1.43 | **0.588** | 1.33 | – |
-| conv2d f16 1x1 16x256x56x56 | 0.789 | 0.702 | 0.727 | **0.315** | 0.61 | – |
+| conv2d f16 1x1 16x256x56x56 | 0.533 | 0.702 | 0.727 | **0.315** | 0.61 | – |
 | grad conv2d 1x1 16x256x56x56 | 2.34 | 3.68 | **1.9** | no existe | 6.93 | – |
 | conv2d 7x7 stride 2 32x3x224x224 | **0.921** | 1.05 | 1.3 | 1.03 | 1.44 | – |
-| conv2d f16 7x7 stride 2 32x3x224x224 | 1.4 | 0.888 | **0.651** | 0.885 | 1.31 | – |
+| conv2d f16 7x7 stride 2 32x3x224x224 | 1.08 | 0.888 | **0.651** | 0.885 | 1.31 | – |
 | grad conv2d 7x7 stride 2 32x3x224x224 | 4.41 | 4.28 | **3.62** | no existe | 9.32 | – |
 | conv2d depthwise 7x7 16x384x56x56 | 0.642 | 2.29 | 1.92 | **0.641** | 0.968 | – |
-| conv2d f16 depthwise 7x7 16x384x56x56 | 1.66 | 2.37 | 0.75 | 0.631 | **0.573** | – |
+| conv2d f16 depthwise 7x7 16x384x56x56 | 0.632 | 2.37 | 0.75 | 0.631 | **0.573** | – |
 | grad conv2d depthwise 7x7 16x384x56x56 | **2.71** | 8.32 | 5.31 | no existe | 19.3 | – |
 | conv2d dilated 3x3 8x256x64x64 | **0.938** | 1.85 | 2.26 | 1.97 | 2.97 | – |
-| conv2d f16 dilated 3x3 8x256x64x64 | 1.54 | **0.963** | 0.976 | 0.973 | 1.11 | – |
+| conv2d f16 dilated 3x3 8x256x64x64 | 0.979 | **0.963** | 0.976 | 0.973 | 1.11 | – |
 | grad conv2d dilated 3x3 8x256x64x64 | **3.84** | 6.08 | 5.04 | no existe | 8.87 | – |
 | conv1d 3 8x512x3000 | **1.54** | 1.87 | 3.69 | 1.87 | 2.99 | – |
-| conv1d f16 3 8x512x3000 | 1.33 | 1.06 | 1.08 | **1.06** | 1.21 | – |
+| conv1d f16 3 8x512x3000 | **1.05** | 1.06 | 1.08 | 1.06 | 1.21 | – |
 | grad conv1d 3 8x512x3000 | **5.6** | 6.6 | 7.24 | no existe | 9.74 | – |
 | conv3d 3x3x3 1x64x32x64x64 | **1.14** | 1.66 | 1.77 | 1.66 | 2.1 | – |
-| conv3d f16 3x3x3 1x64x32x64x64 | 1.37 | 0.794 | 0.837 | **0.791** | 0.881 | – |
+| conv3d f16 3x3x3 1x64x32x64x64 | 0.799 | 0.794 | 0.837 | **0.791** | 0.881 | – |
 | grad conv3d 3x3x3 1x64x32x64x64 | **4.01** | 7.74 | 6.67 | no existe | 7.68 | – |
 | conv2d transposed 4x4 stride 2 | **0.846** | 1.03 | 1.15 | 1.03 | 2.23 | – |
 | pool max 2x2 | **0.634** | 0.937 | 0.712 | 0.636 | 1.78 | – |
@@ -385,9 +385,9 @@ Milisegundos, forja / ggml b13548.
 | bf16 concat | 1.76 | 0.358 | 0.383 | **0.357** | 0.361 | – |
 | bf16 to f32 | 0.282 | 0.277 | 0.299 | **0.27** | 0.282 | – |
 | bf16 from f32 | 0.258 | 0.263 | 0.296 | **0.258** | 0.268 | – |
-| bf16 matmul 1024 | 0.061 | 0.0623 | 0.0887 | **0.0598** | 0.118 | – |
-| bf16 matmul 2048 | **0.359** | 0.36 | 0.392 | 0.369 | 0.474 | – |
-| bf16 conv2d 3x3 2x320x64x64 | 0.486 | **0.363** | 0.38 | 0.388 | 0.524 | – |
+| bf16 matmul 1024 | 0.0611 | 0.0623 | 0.0887 | **0.0598** | 0.118 | – |
+| bf16 matmul 2048 | 0.361 | **0.36** | 0.392 | 0.369 | 0.474 | – |
+| bf16 conv2d 3x3 2x320x64x64 | 0.364 | **0.363** | 0.38 | 0.388 | 0.524 | – |
 | reduce max all | **0.174** | 0.176 | 0.201 | 0.18 | 0.216 | – |
 | reduce mean all | 0.174 | 0.178 | 0.198 | **0.172** | 0.211 | – |
 | reduce min first axis | **0.174** | 0.176 | 0.202 | 0.324 | 0.19 | – |
@@ -492,9 +492,9 @@ Milisegundos, forja / ggml b13548.
 | distance pairwise L2 | **0.34** | 0.973 | 0.356 | no existe | 0.368 | – |
 | attention masked 8x16 heads, 1024 | **4** | 5.65 | 5.85 | 5.35 | 18.6 | – |
 | attention 1 token against 2048 | **0.0483** | 0.229 | 0.0551 | 0.224 | 0.0661 | – |
-| matmul vector by matrix 4096 | **0.174** | 0.179 | 0.214 | 0.177 | 0.195 | 0.177 |
-| matmul thin 4096x32x4096 | 0.174 | 0.169 | 0.201 | 0.174 | 0.215 | **0.166** |
-| matmul long inner 32x65536x32 | 0.0572 | 0.0385 | 0.059 | **0.0366** | 0.692 | 0.053 |
+| matmul vector by matrix 4096 | **0.173** | 0.179 | 0.214 | 0.177 | 0.195 | 0.177 |
+| matmul thin 4096x32x4096 | **0.166** | 0.169 | 0.201 | 0.174 | 0.215 | 0.166 |
+| matmul long inner 32x65536x32 | 0.0377 | 0.0385 | 0.059 | **0.0366** | 0.692 | 0.053 |
 | matmul i32 1024 | **0.172** | – | 1.99 | no existe | 0.304 | 0.353 |
 | loss mse | **0.0429** | 0.114 | 0.0575 | no existe | 0.152 | – |
 | loss l1 | **0.0427** | 0.175 | 0.0543 | no existe | 0.14 | – |
@@ -579,7 +579,7 @@ Milisegundos, forja / ggml b13548.
 | small 100 sum and add 128x10 | **0.334** | 0.725 | 1.51 | 0.468 | 1.3 | – |
 | small 100 sum all and add 128x10 | **0.334** | 0.736 | 1.68 | 0.697 | 2.26 | – |
 | small 100 max and add 128x10 | **0.334** | 0.727 | 1.56 | 1 | 1.4 | – |
-| small 100 matmul 128x10 | **0.301** | 0.694 | 1.39 | 0.519 | 3.5 | – |
+| small 100 matmul 128x10 | **0.292** | 0.694 | 1.39 | 0.519 | 3.5 | – |
 | small 100 index select 128x10 | **0.208** | 0.493 | 1.32 | 0.275 | 0.685 | – |
 | small 100 concat and narrow 128x10 | **0.382** | 0.483 | 1.56 | 0.632 | 1.25 | – |
 | small grad cross_entropy 128x10 | **0.0215** | 0.0617 | 0.0294 | no existe | 0.284 | – |
@@ -596,13 +596,13 @@ Milisegundos, forja / ggml b13548.
 | small 100 sum and add 64x256 | **0.332** | 0.744 | 1.85 | 0.553 | 1.37 | – |
 | small 100 sum all and add 64x256 | **0.507** | 0.727 | 1.65 | 0.667 | 1.7 | – |
 | small 100 max and add 64x256 | **0.346** | 0.741 | 1.64 | 1.46 | 1.46 | – |
-| small 100 matmul 64x256 | 0.826 | 0.704 | 1.67 | **0.621** | 3.54 | – |
+| small 100 matmul 64x256 | **0.462** | 0.704 | 1.67 | 0.621 | 3.54 | – |
 | small 100 index select 64x256 | **0.211** | 0.493 | 1.41 | 0.339 | 0.709 | – |
 | small 100 concat and narrow 64x256 | **0.384** | 0.489 | 1.41 | 0.639 | 0.909 | – |
 | small grad cross_entropy 64x256 | **0.0216** | 0.0586 | 0.0286 | no existe | 0.285 | – |
 | small grad linear and gelu 64x256 | **0.0213** | 0.0641 | 0.0293 | no existe | 0.201 | – |
 | small 100 Adam steps 64x256 | **0.202** | 1.99 | 2.08 | no existe | 1.07 | – |
-| grad linear 1024 | 6.97 | 4.74 | **2.93** | no existe | 9.71 | – |
+| grad linear 1024 | 4.63 | 4.74 | **2.93** | no existe | 9.71 | – |
 | grad gelu | **0.347** | 0.827 | 0.411 | no existe | 1.22 | – |
 | grad softmax | 1.2 | 2.9 | **0.382** | no existe | 3.78 | – |
 | grad layer_norm | 3.36 | 2.39 | **0.388** | no existe | 4.82 | – |
@@ -681,7 +681,7 @@ Milisegundos, forja / ggml b13548.
 | random seeded normal | **0.205** | – | no existe |
 | random uniform | 0.203 | **0.17** | 0.227 |
 | random bernoulli | 0.206 | **0.17** | 0.223 |
-| matmul 1024 | 0.267 | **0.11** | 0.333 |
+| matmul 1024 | 0.124 | **0.11** | 0.333 |
 | act tanhshrink | 0.417 | 0.865 | **0.401** |
 | norm softmax middle axis | 1.4 | **0.834** | 1.04 |
 | index gather random | 0.731 | 0.74 | **0.675** |
@@ -692,44 +692,44 @@ Milisegundos, forja / ggml b13548.
 | move pad reflect | 0.439 | **0.369** | 1.16 |
 | move pad edge | 0.432 | **0.364** | 1.15 |
 | move pad circular | 0.442 | **0.381** | no existe |
-| matmul f16 1024 | 0.125 | **0.0612** | 0.148 |
-| matmul 2048 | 1.6 | **0.792** | 1.81 |
-| matmul f16 2048 | 0.57 | **0.367** | 0.54 |
-| matmul 4096 | 11.8 | **5.62** | 14.5 |
-| matmul linear 16x1024, 1024 to 4096 | 11 | **5.61** | 14.8 |
-| matmul f16 linear 16x1024, 1024 to 4096 | 4 | **2.83** | 3.5 |
-| matmul matrix by vector 4096 | 0.194 | **0.172** | 0.233 |
-| matmul batch 4096 of 64 | 0.544 | **0.52** | 0.782 |
+| matmul f16 1024 | 0.103 | **0.0612** | 0.148 |
+| matmul 2048 | **0.565** | 0.792 | 1.81 |
+| matmul f16 2048 | 0.485 | **0.367** | 0.54 |
+| matmul 4096 | **3.85** | 5.62 | 14.5 |
+| matmul linear 16x1024, 1024 to 4096 | **3.45** | 5.61 | 14.8 |
+| matmul f16 linear 16x1024, 1024 to 4096 | 3.18 | **2.83** | 3.5 |
+| matmul matrix by vector 4096 | 0.187 | **0.172** | 0.233 |
+| matmul batch 4096 of 64 | 0.537 | **0.52** | 0.782 |
 | matmul scores 8x16 heads, 1024 | 2.4 | **1.64** | 4.16 |
 | attention 8x16 heads, 1024 | 8.1 | **5.1** | 6.44 |
 | attention causal 8x16 heads, 1024 | 7.39 | **2.92** | 3.78 |
 | matmul dot 16.8M | 0.349 | **0.329** | 0.738 |
 | conv2d 3x3 2x320x64x64 | **0.693** | 0.717 | 2.92 |
-| conv2d f16 3x3 2x320x64x64 | 0.517 | **0.364** | 0.496 |
+| conv2d f16 3x3 2x320x64x64 | 0.511 | **0.364** | 0.496 |
 | grad conv2d 3x3 2x320x64x64 | 2.38 | **2.12** | 6.56 |
 | conv2d 3x3 1x512x128x128 | **2.84** | 3.48 | 12.6 |
-| conv2d f16 3x3 1x512x128x128 | 2.16 | **1.82** | 2.08 |
+| conv2d f16 3x3 1x512x128x128 | 2.14 | **1.82** | 2.08 |
 | grad conv2d 3x3 1x512x128x128 | 10.2 | **9.86** | 28.4 |
 | conv2d 3x3 stride 2 2x320x64x64 | 0.534 | **0.227** | 0.936 |
-| conv2d f16 3x3 stride 2 2x320x64x64 | 0.196 | **0.132** | 0.229 |
+| conv2d f16 3x3 stride 2 2x320x64x64 | 0.189 | **0.132** | 0.229 |
 | grad conv2d 3x3 stride 2 2x320x64x64 | 1.95 | **0.795** | 2.19 |
 | conv2d 1x1 16x256x56x56 | 2 | **0.986** | 2.63 |
-| conv2d f16 1x1 16x256x56x56 | **0.491** | 0.702 | 0.647 |
+| conv2d f16 1x1 16x256x56x56 | **0.482** | 0.702 | 0.647 |
 | grad conv2d 1x1 16x256x56x56 | 7.68 | **3.68** | 10.2 |
 | conv2d 7x7 stride 2 32x3x224x224 | 1.18 | **1.05** | 2.58 |
-| conv2d f16 7x7 stride 2 32x3x224x224 | **0.702** | 0.888 | 0.895 |
+| conv2d f16 7x7 stride 2 32x3x224x224 | **0.684** | 0.888 | 0.895 |
 | grad conv2d 7x7 stride 2 32x3x224x224 | 14.3 | **4.28** | 11.1 |
 | conv2d depthwise 7x7 16x384x56x56 | 2.96 | 2.29 | **1.22** |
-| conv2d f16 depthwise 7x7 16x384x56x56 | 3.58 | 2.37 | **0.753** |
+| conv2d f16 depthwise 7x7 16x384x56x56 | 1.78 | 2.37 | **0.753** |
 | grad conv2d depthwise 7x7 16x384x56x56 | 13.5 | **8.32** | 21.3 |
 | conv2d dilated 3x3 8x256x64x64 | 4.02 | **1.85** | 6.11 |
-| conv2d f16 dilated 3x3 8x256x64x64 | 1.12 | **0.963** | 1.11 |
+| conv2d f16 dilated 3x3 8x256x64x64 | 1.1 | **0.963** | 1.11 |
 | grad conv2d dilated 3x3 8x256x64x64 | 16.4 | **6.08** | 15.6 |
 | conv1d 3 8x512x3000 | 4.15 | **1.87** | 6.34 |
-| conv1d f16 3 8x512x3000 | 1.1 | **1.06** | 1.19 |
+| conv1d f16 3 8x512x3000 | 1.07 | **1.06** | 1.19 |
 | grad conv1d 3 8x512x3000 | 17.3 | **6.6** | 16.1 |
 | conv3d 3x3x3 1x64x32x64x64 | 2.89 | **1.66** | 4.86 |
-| conv3d f16 3x3x3 1x64x32x64x64 | 0.994 | **0.794** | 0.918 |
+| conv3d f16 3x3x3 1x64x32x64x64 | 0.974 | **0.794** | 0.918 |
 | grad conv3d 3x3x3 1x64x32x64x64 | 9.53 | **7.74** | 13.3 |
 | conv2d transposed 4x4 stride 2 | 3.12 | **1.03** | 2.47 |
 | pool max 2x2 | **0.666** | 0.937 | 1.89 |
@@ -878,9 +878,9 @@ Milisegundos, forja / ggml b13548.
 | bf16 concat | 1.83 | **0.358** | distinto |
 | bf16 to f32 | 0.324 | **0.277** | distinto |
 | bf16 from f32 | 0.305 | **0.263** | distinto |
-| bf16 matmul 1024 | 0.228 | **0.0623** | falla |
-| bf16 matmul 2048 | 0.771 | **0.36** | falla |
-| bf16 conv2d 3x3 2x320x64x64 | 0.85 | **0.363** | distinto |
+| bf16 matmul 1024 | 0.132 | **0.0623** | falla |
+| bf16 matmul 2048 | 0.515 | **0.36** | falla |
+| bf16 conv2d 3x3 2x320x64x64 | 0.634 | **0.363** | distinto |
 | reduce max all | 0.238 | **0.176** | 0.255 |
 | reduce mean all | 0.229 | **0.178** | 0.273 |
 | reduce min first axis | 0.23 | **0.176** | 0.231 |
@@ -1072,7 +1072,7 @@ Milisegundos, forja / ggml b13548.
 | small 100 sum and add 128x10 | **0.675** | 0.725 | 1.35 |
 | small 100 sum all and add 128x10 | **0.72** | 0.736 | 1.58 |
 | small 100 max and add 128x10 | **0.681** | 0.727 | 1.38 |
-| small 100 matmul 128x10 | **0.425** | 0.694 | 1.86 |
+| small 100 matmul 128x10 | **0.343** | 0.694 | 1.86 |
 | small 100 index select 128x10 | **0.42** | 0.493 | 0.788 |
 | small 100 concat and narrow 128x10 | 0.731 | **0.483** | 1.2 |
 | small grad cross_entropy 128x10 | 0.116 | **0.0617** | 0.376 |
@@ -1089,13 +1089,13 @@ Milisegundos, forja / ggml b13548.
 | small 100 sum and add 64x256 | **0.694** | 0.744 | 1.4 |
 | small 100 sum all and add 64x256 | 1.51 | **0.727** | 1.68 |
 | small 100 max and add 64x256 | 0.778 | **0.741** | 1.41 |
-| small 100 matmul 64x256 | 0.94 | **0.704** | 2.23 |
+| small 100 matmul 64x256 | **0.629** | 0.704 | 2.23 |
 | small 100 index select 64x256 | **0.41** | 0.493 | 0.791 |
 | small 100 concat and narrow 64x256 | 0.747 | **0.489** | 0.957 |
 | small grad cross_entropy 64x256 | 0.175 | **0.0586** | 0.356 |
 | small grad linear and gelu 64x256 | 0.0646 | **0.0641** | 0.197 |
 | small 100 Adam steps 64x256 | **0.803** | 1.99 | 1.33 |
-| grad linear 1024 | 9.51 | **4.74** | 17.3 |
+| grad linear 1024 | **4.71** | 4.74 | 17.3 |
 | grad gelu | **0.389** | 0.827 | 1.31 |
 | grad softmax | **1.25** | 2.9 | 3.88 |
 | grad layer_norm | 3.41 | **2.39** | 4.98 |
@@ -1174,7 +1174,7 @@ Milisegundos, forja / ggml b13548.
 | random seeded normal | **0.967** | – | no existe |
 | random uniform | **0.976** | 1.05 | 1.08 |
 | random bernoulli | **0.959** | 1.07 | 1.14 |
-| matmul 1024 | **0.908** | 2.48 | 1.54 |
+| matmul 1024 | **0.943** | 2.48 | 1.54 |
 | act tanhshrink | **2.02** | 5.3 | 2.15 |
 | norm softmax middle axis | **4.04** | 4.84 | 6.13 |
 | index gather random | 20 | 26.7 | **19.4** |
@@ -1185,44 +1185,44 @@ Milisegundos, forja / ggml b13548.
 | move pad reflect | **2.05** | 2.18 | 6.63 |
 | move pad edge | **2.04** | 2.17 | 6.5 |
 | move pad circular | **2.06** | 2.33 | no existe |
-| matmul f16 1024 | 0.668 | **0.534** | 0.921 |
-| matmul 2048 | **7.61** | 27.7 | 10.3 |
-| matmul f16 2048 | 3.93 | **3.53** | 7.02 |
+| matmul f16 1024 | **0.51** | 0.534 | 0.921 |
+| matmul 2048 | **7.13** | 27.7 | 10.3 |
+| matmul f16 2048 | **2.88** | 3.53 | 7.02 |
 | matmul 4096 | **59.7** | 251 | 87.2 |
-| matmul linear 16x1024, 1024 to 4096 | **59.4** | 242 | 74.9 |
-| matmul f16 linear 16x1024, 1024 to 4096 | 37.4 | **26.1** | 57.8 |
-| matmul matrix by vector 4096 | **1.03** | 2.31 | 1.3 |
+| matmul linear 16x1024, 1024 to 4096 | **59.2** | 242 | 74.9 |
+| matmul f16 linear 16x1024, 1024 to 4096 | **17.4** | 26.1 | 57.8 |
+| matmul matrix by vector 4096 | **0.988** | 2.31 | 1.3 |
 | matmul batch 4096 of 64 | **3.06** | 3.38 | 4.16 |
 | matmul scores 8x16 heads, 1024 | **10.7** | 32.4 | 18.4 |
 | attention 8x16 heads, 1024 | 45.1 | 107 | **25.5** |
 | attention causal 8x16 heads, 1024 | 39.4 | 127 | **14.5** |
-| matmul dot 16.8M | **1.99** | 3.21 | 436 |
+| matmul dot 16.8M | **1.95** | 3.21 | 436 |
 | conv2d 3x3 2x320x64x64 | 4.02 | **2.62** | 11.6 |
-| conv2d f16 3x3 2x320x64x64 | 4.53 | **1.13** | 5.11 |
+| conv2d f16 3x3 2x320x64x64 | 1.75 | **1.13** | 5.11 |
 | grad conv2d 3x3 2x320x64x64 | 16.3 | **9.45** | falla |
 | conv2d 3x3 1x512x128x128 | **15.2** | 17.2 | 65.2 |
-| conv2d f16 3x3 1x512x128x128 | 16.7 | **8.09** | 25.2 |
+| conv2d f16 3x3 1x512x128x128 | 10.5 | **8.09** | 25.2 |
 | grad conv2d 3x3 1x512x128x128 | 108 | **74.5** | falla |
 | conv2d 3x3 stride 2 2x320x64x64 | **2.48** | 2.92 | 4 |
-| conv2d f16 3x3 stride 2 2x320x64x64 | 1.28 | **0.728** | 1.62 |
+| conv2d f16 3x3 stride 2 2x320x64x64 | 0.836 | **0.728** | 1.62 |
 | grad conv2d 3x3 stride 2 2x320x64x64 | **8.98** | 12.3 | sin medir |
 | conv2d 1x1 16x256x56x56 | **9.69** | 17.5 | 10.1 |
-| conv2d f16 1x1 16x256x56x56 | 4.03 | **1.64** | 5.56 |
+| conv2d f16 1x1 16x256x56x56 | 2.13 | **1.64** | 5.56 |
 | grad conv2d 1x1 16x256x56x56 | **35.2** | 66.4 | falla |
 | conv2d 7x7 stride 2 32x3x224x224 | 6.34 | **2.71** | 15.2 |
-| conv2d f16 7x7 stride 2 32x3x224x224 | 5.95 | **2.39** | 29.9 |
+| conv2d f16 7x7 stride 2 32x3x224x224 | 3.09 | **2.39** | 29.9 |
 | grad conv2d 7x7 stride 2 32x3x224x224 | 60.9 | **49.4** | sin medir |
 | conv2d depthwise 7x7 16x384x56x56 | 9.9 | 33.5 | **5.82** |
-| conv2d f16 depthwise 7x7 16x384x56x56 | 13.9 | 31.7 | **3.11** |
+| conv2d f16 depthwise 7x7 16x384x56x56 | 7.5 | 31.7 | **3.11** |
 | grad conv2d depthwise 7x7 16x384x56x56 | **56.9** | 130 | sin medir |
 | conv2d dilated 3x3 8x256x64x64 | **18.3** | 1.13e+03 | 32.5 |
-| conv2d f16 dilated 3x3 8x256x64x64 | 10.4 | **5.52** | 13.1 |
+| conv2d f16 dilated 3x3 8x256x64x64 | **4.52** | 5.52 | 13.1 |
 | grad conv2d dilated 3x3 8x256x64x64 | **63.9** | 4.71e+03 | falla |
 | conv1d 3 8x512x3000 | **18.6** | 43.2 | 30.1 |
-| conv1d f16 3 8x512x3000 | 11.9 | **8.67** | 12.4 |
+| conv1d f16 3 8x512x3000 | **4.93** | 8.67 | 12.4 |
 | grad conv1d 3 8x512x3000 | **64.8** | 143 | sin medir |
 | conv3d 3x3x3 1x64x32x64x64 | **22.5** | 74.3 | 25.6 |
-| conv3d f16 3x3x3 1x64x32x64x64 | 15.8 | **5.29** | 14 |
+| conv3d f16 3x3x3 1x64x32x64x64 | **4.39** | 5.29 | 14 |
 | grad conv3d 3x3x3 1x64x32x64x64 | **145** | 232 | sin medir |
 | conv2d transposed 4x4 stride 2 | 61.7 | **6.72** | 14.3 |
 | pool max 2x2 | **3.71** | 5.41 | 11 |
@@ -1371,9 +1371,9 @@ Milisegundos, forja / ggml b13548.
 | bf16 concat | 9.92 | 2.47 | **2.12** |
 | bf16 to f32 | **1.51** | 1.6 | 1.59 |
 | bf16 from f32 | **1.49** | 1.63 | 1.53 |
-| bf16 matmul 1024 | 0.966 | **0.446** | falla |
-| bf16 matmul 2048 | 5.75 | **2.35** | falla |
-| bf16 conv2d 3x3 2x320x64x64 | 4.51 | **2.32** | distinto |
+| bf16 matmul 1024 | 0.62 | **0.446** | falla |
+| bf16 matmul 2048 | 3.23 | **2.35** | falla |
+| bf16 conv2d 3x3 2x320x64x64 | 3.85 | **2.32** | distinto |
 | reduce max all | **1.02** | 1.06 | 1.49 |
 | reduce mean all | **1.02** | 1.06 | 1.49 |
 | reduce min first axis | **1.09** | 1.13 | 1.15 |
@@ -1478,9 +1478,9 @@ Milisegundos, forja / ggml b13548.
 | distance pairwise L2 | **2.14** | 5.88 | 14.7 |
 | attention masked 8x16 heads, 1024 | 74.6 | 124 | **40.3** |
 | attention 1 token against 2048 | **0.241** | 0.899 | 1.27 |
-| matmul vector by matrix 4096 | 1.08 | 1.47 | **1.03** |
-| matmul thin 4096x32x4096 | **1.3** | 2.21 | 1.39 |
-| matmul long inner 32x65536x32 | **0.615** | 4.02 | 5.93 |
+| matmul vector by matrix 4096 | 1.05 | 1.47 | **1.03** |
+| matmul thin 4096x32x4096 | **1.23** | 2.21 | 1.39 |
+| matmul long inner 32x65536x32 | **0.545** | 4.02 | 5.93 |
 | matmul i32 1024 | **1.19** | – | 2.8 |
 | loss mse | **0.542** | 1.04 | 1.6 |
 | loss l1 | **0.537** | 1.53 | 1.62 |
@@ -1565,7 +1565,7 @@ Milisegundos, forja / ggml b13548.
 | small 100 sum and add 128x10 | **0.437** | 0.751 | 1.26 |
 | small 100 sum all and add 128x10 | 0.591 | **0.546** | 3.77 |
 | small 100 max and add 128x10 | **0.489** | 0.752 | 1.26 |
-| small 100 matmul 128x10 | **0.333** | 0.503 | 1.84 |
+| small 100 matmul 128x10 | **0.335** | 0.503 | 1.84 |
 | small 100 index select 128x10 | **0.286** | 0.421 | 0.76 |
 | small 100 concat and narrow 128x10 | 0.485 | **0.406** | 1.18 |
 | small grad cross_entropy 128x10 | 0.156 | **0.0722** | 0.354 |
@@ -1582,13 +1582,13 @@ Milisegundos, forja / ggml b13548.
 | small 100 sum and add 64x256 | **0.642** | 0.821 | 1.79 |
 | small 100 sum all and add 64x256 | 2.41 | **0.742** | 40.2 |
 | small 100 max and add 64x256 | **0.716** | 0.724 | 1.92 |
-| small 100 matmul 64x256 | 2.05 | **1.6** | 3.03 |
+| small 100 matmul 64x256 | 1.94 | **1.6** | 3.03 |
 | small 100 index select 64x256 | 0.404 | **0.395** | 0.789 |
 | small 100 concat and narrow 64x256 | 0.897 | **0.401** | 1 |
 | small grad cross_entropy 64x256 | 0.183 | **0.0545** | 0.378 |
 | small grad linear and gelu 64x256 | 0.103 | **0.067** | 0.644 |
 | small 100 Adam steps 64x256 | **0.983** | 1.78 | 1.28 |
-| grad linear 1024 | **47.2** | 176 | 516 |
+| grad linear 1024 | **47** | 176 | 516 |
 | grad gelu | **2.03** | 4.9 | 446 |
 | grad softmax | **9.2** | 17 | 514 |
 | grad layer_norm | 21.2 | **13.9** | 526 |
@@ -1667,7 +1667,7 @@ Milisegundos, forja / ggml b13548.
 | random seeded normal | **1.71** | – | no existe | no existe | no existe | – |
 | random uniform | **1.67** | 38.5 | 59.9 | 47.8 | 91.5 | – |
 | random bernoulli | **1.64** | 163 | 60.2 | 76.1 | 271 | – |
-| matmul 1024 | 2.33 | 3.11 | **2.12** | 3.07 | 2.55 | 2.41 |
+| matmul 1024 | 3.2 | 3.11 | **2.12** | 3.07 | 2.55 | 2.41 |
 | act tanhshrink | **2.04** | 12.2 | 4.4 | no existe | 10.4 | – |
 | norm softmax middle axis | **5.99** | 10 | 14.1 | 53.8 | 25.8 | – |
 | index gather random | **14.6** | 22.3 | 17.6 | 18.7 | 65.1 | – |
@@ -1679,18 +1679,18 @@ Milisegundos, forja / ggml b13548.
 | move pad reflect | **3.09** | 4.96 | 19.8 | 3.61 | 12.3 | – |
 | move pad edge | **3.03** | 4.87 | 19.7 | 3.5 | 12.4 | – |
 | move pad circular | **3.12** | 5.14 | 20 | 3.59 | no existe | – |
-| matmul f16 1024 | **2.82** | 3.26e+03 | – | no existe | – | – |
-| matmul 2048 | 26.9 | 37 | **21.8** | 33.4 | 32.1 | 31.3 |
-| matmul f16 2048 | **27.3** | 4.88e+04 | – | no existe | – | – |
-| matmul 4096 | 209 | 281 | **188** | 307 | 274 | 272 |
-| matmul linear 16x1024, 1024 to 4096 | 200 | 289 | **196** | 287 | 226 | 313 |
-| matmul f16 linear 16x1024, 1024 to 4096 | **207** | – | – | no existe | – | – |
-| matmul matrix by vector 4096 | 1.18 | 1.71 | 1.31 | 0.783 | 1.54 | **0.699** |
-| matmul batch 4096 of 64 | 8.56 | 6.95 | 6.47 | **4.68** | 14 | 24.6 |
-| matmul scores 8x16 heads, 1024 | 44.9 | 56.9 | 66 | **37.2** | 84.2 | 80.8 |
+| matmul f16 1024 | **3.55** | 3.26e+03 | – | no existe | – | – |
+| matmul 2048 | 24.3 | 37 | **21.8** | 33.4 | 32.1 | 31.3 |
+| matmul f16 2048 | **25.9** | 4.88e+04 | – | no existe | – | – |
+| matmul 4096 | **154** | 281 | 188 | 307 | 274 | 272 |
+| matmul linear 16x1024, 1024 to 4096 | **183** | 289 | 196 | 287 | 226 | 313 |
+| matmul f16 linear 16x1024, 1024 to 4096 | **153** | – | – | no existe | – | – |
+| matmul matrix by vector 4096 | 1.12 | 1.71 | 1.31 | 0.783 | 1.54 | **0.699** |
+| matmul batch 4096 of 64 | **4.4** | 6.95 | 6.47 | 4.68 | 14 | 24.6 |
+| matmul scores 8x16 heads, 1024 | **25.9** | 56.9 | 66 | 37.2 | 84.2 | 80.8 |
 | attention 8x16 heads, 1024 | **56.2** | 72.9 | 227 | 274 | 118 | – |
 | attention causal 8x16 heads, 1024 | **30.3** | 54.3 | 318 | 279 | 97.2 | – |
-| matmul dot 16.8M | **1.79** | 1.8 | 2.01 | 19.7 | 14.1 | 2.44 |
+| matmul dot 16.8M | 1.86 | **1.8** | 2.01 | 19.7 | 14.1 | 2.44 |
 | conv2d 3x3 2x320x64x64 | **8.93** | 21.2 | 22.2 | 66.9 | 39.4 | – |
 | conv2d f16 3x3 2x320x64x64 | **11.5** | – | – | no existe | – | – |
 | grad conv2d 3x3 2x320x64x64 | **51.4** | 76 | 53.2 | no existe | 261 | – |
@@ -1865,9 +1865,9 @@ Milisegundos, forja / ggml b13548.
 | bf16 concat | 26.1 | 5.09 | **3.54** | 4.6 | 9.91 | – |
 | bf16 to f32 | **2.88** | 4 | 2.98 | 3.3 | 9.44 | – |
 | bf16 from f32 | 3.04 | 3.02 | **2.72** | 5.05 | 7.52 | – |
-| bf16 matmul 1024 | 2.88 | 1.2 | **1.11** | no existe | 3.27 | – |
-| bf16 matmul 2048 | 31.3 | 14.7 | **8.88** | no existe | 36 | – |
-| bf16 conv2d 3x3 2x320x64x64 | 14.2 | **7.62** | 18.9 | no existe | 41.4 | – |
+| bf16 matmul 1024 | 1.14 | 1.2 | **1.11** | no existe | 3.27 | – |
+| bf16 matmul 2048 | 9.28 | 14.7 | **8.88** | no existe | 36 | – |
+| bf16 conv2d 3x3 2x320x64x64 | 9.46 | **7.62** | 18.9 | no existe | 41.4 | – |
 | reduce max all | 1.69 | **0.685** | 2.34 | 1.38 | 1.26 | – |
 | reduce mean all | 1.67 | **0.68** | 0.885 | 1.72 | 0.973 | – |
 | reduce min first axis | 2.16 | **1.48** | 2.11 | 1.6 | 4.11 | – |
@@ -1972,9 +1972,9 @@ Milisegundos, forja / ggml b13548.
 | distance pairwise L2 | 3.76 | 12.3 | **2.07** | no existe | 25.6 | – |
 | attention masked 8x16 heads, 1024 | **49.2** | 73.4 | 188 | 297 | 111 | – |
 | attention 1 token against 2048 | 0.0713 | **0.066** | 1.25 | 1.88 | 0.129 | – |
-| matmul vector by matrix 4096 | 1.57 | 1.76 | 1.45 | 2.38 | 1.35 | **1.24** |
-| matmul thin 4096x32x4096 | 4.91 | 7.79 | 5.64 | **4.7** | 6.19 | 7.02 |
-| matmul long inner 32x65536x32 | 1.03 | 0.63 | 1.54 | **0.6** | 1.37 | 1.51 |
+| matmul vector by matrix 4096 | 1.54 | 1.76 | 1.45 | 2.38 | 1.35 | **1.24** |
+| matmul thin 4096x32x4096 | **2.54** | 7.79 | 5.64 | 4.7 | 6.19 | 7.02 |
+| matmul long inner 32x65536x32 | **0.231** | 0.63 | 1.54 | 0.6 | 1.37 | 1.51 |
 | matmul i32 1024 | 2.76 | 51.1 | **2.75** | 113 | 13.8 | 3.33e+03 |
 | loss mse | **0.174** | 0.569 | 0.348 | no existe | 2.95 | – |
 | loss l1 | **0.174** | 1.37 | 0.29 | no existe | 1.23 | – |
@@ -2059,7 +2059,7 @@ Milisegundos, forja / ggml b13548.
 | small 100 sum and add 128x10 | 0.243 | 0.246 | 0.498 | 0.442 | **0.141** | – |
 | small 100 sum all and add 128x10 | **0.0901** | 0.18 | 0.483 | 0.155 | 0.0925 | – |
 | small 100 max and add 128x10 | 0.228 | 0.323 | 0.455 | 0.281 | **0.163** | – |
-| small 100 matmul 128x10 | 0.157 | 0.661 | 0.417 | **0.123** | 0.14 | – |
+| small 100 matmul 128x10 | **0.108** | 0.661 | 0.417 | 0.123 | 0.14 | – |
 | small 100 index select 128x10 | 0.111 | 0.162 | 0.45 | 0.136 | **0.0593** | – |
 | small 100 concat and narrow 128x10 | **0.0671** | 0.184 | 0.385 | 0.195 | 0.0861 | – |
 | small grad cross_entropy 128x10 | 0.0218 | 0.0377 | **0.0125** | no existe | 0.027 | – |
@@ -2076,13 +2076,13 @@ Milisegundos, forja / ggml b13548.
 | small 100 sum and add 64x256 | 0.377 | 0.374 | 0.468 | 0.996 | **0.195** | – |
 | small 100 sum all and add 64x256 | 0.368 | 0.339 | 0.458 | 0.476 | **0.193** | – |
 | small 100 max and add 64x256 | 0.741 | **0.432** | 0.549 | 0.953 | 0.894 | – |
-| small 100 matmul 64x256 | 2.98 | 2.98 | 7.24 | **2.07** | 8.09 | – |
+| small 100 matmul 64x256 | 2.55 | 2.98 | 7.24 | **2.07** | 8.09 | – |
 | small 100 index select 64x256 | 0.249 | 0.337 | 0.401 | 0.212 | **0.139** | – |
 | small 100 concat and narrow 64x256 | 0.42 | 0.531 | 0.436 | 0.5 | **0.227** | – |
 | small grad cross_entropy 64x256 | 0.0323 | 0.051 | **0.0147** | no existe | 0.0489 | – |
 | small grad linear and gelu 64x256 | 0.176 | **0.152** | 0.153 | no existe | 0.177 | – |
 | small 100 Adam steps 64x256 | **0.747** | 2.92 | 0.875 | no existe | 1.92 | – |
-| grad linear 1024 | 214 | 259 | **108** | no existe | 206 | – |
+| grad linear 1024 | 140 | 259 | **108** | no existe | 206 | – |
 | grad gelu | 10.6 | 16 | **7.17** | no existe | 18.2 | – |
 | grad softmax | 26.5 | 32.1 | **6.83** | no existe | 141 | – |
 | grad layer_norm | 89.2 | **32.9** | distinto | no existe | 180 | – |

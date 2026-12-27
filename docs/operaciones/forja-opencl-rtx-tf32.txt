@@ -1,0 +1,13 @@
+matmul 1024	0.1583
+matmul 2048	0.9731
+matmul 4096	6.8469
+matmul linear 16x1024, 1024 to 4096	6.8285
+matmul long inner 32x65536x32	0.0814
+matmul thin 4096x32x4096	0.1684
+matmul batch 4096 of 64	0.5189
+matmul matrix by vector 4096	0.1701
+matmul vector by matrix 4096	0.1767
+matmul dot 16.8M	0.3307
+small 100 matmul 128x10	0.3188
+small 100 matmul 64x256	0.4933
+grad linear 1024	5.9554
