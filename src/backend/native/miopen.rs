@@ -60,6 +60,7 @@ api!(Functions {
     init = "miopenInitConvolutionDescriptor": unsafe extern "C" fn(Obj, c_int, c_int, c_int, c_int, c_int, c_int, c_int) -> c_int,
     attribute = "miopenSetConvolutionAttribute": unsafe extern "C" fn(Obj, c_int, c_int) -> c_int,
     room = "miopenConvolutionForwardGetWorkSpaceSize": unsafe extern "C" fn(Obj, Obj, Obj, Obj, Obj, *mut usize) -> c_int,
+    mode = "miopenSetConvolutionFindMode": unsafe extern "C" fn(Obj, c_int) -> c_int,
     groups = "miopenSetConvolutionGroupCount": unsafe extern "C" fn(Obj, c_int) -> c_int,
     forward = "miopenFindConvolutionForwardAlgorithm": Find,
     input = "miopenFindConvolutionBackwardDataAlgorithm": Find,
@@ -71,6 +72,8 @@ api!(Functions {
 
 /// Of miopenConvAlgorithm_t.
 const WINOGRAD: c_int = 3;
+const GEMM: c_int = 0;
+const IN_PLACE: c_int = 5;
 
 struct Object(Obj, Destroy);
 impl Object {
@@ -225,12 +228,16 @@ impl Dnn {
         let conv = Object::new(f.conv, f.free_conv)?;
         let int = |v: usize| v as c_int;
         let [(ph, _), (pw, _)] = [c.padding[1], c.padding[2]];
-        // SAFETY: live descriptor, cross-correlation; MIOPEN_CONVOLUTION_ATTRIB_DETERMINISTIC = 1.
+        // Not asked to be deterministic: that leaves out the kernels that read the windows in place, up to a third
+        // faster. Only their gradients of the weights add with atomics; forward they repeat their bits (`tests/half.rs`).
+        // The mode, miopenConvolutionFindModeNormal, times them all: others only return the first one, which may be
+        // Winograd's.
+        // SAFETY: live descriptor, cross-correlation.
         unsafe {
             let [sh, sw, dh, dw] = [c.stride[1], c.stride[2], c.dilation[1], c.dilation[2]].map(int);
             if (f.init)(conv.0, 0, int(ph), int(pw), sh, sw, dh, dw) != 0
                 || (f.groups)(conv.0, int(c.groups)) != 0
-                || (f.attribute)(conv.0, 1, 1) != 0
+                || (f.mode)(conv.0, 1) != 0
             {
                 return None;
             }
@@ -257,7 +264,8 @@ impl Dnn {
             }
             // From the fastest on.
             let found = &perf[..(count.max(0) as usize).min(perf.len())];
-            let fits = |p: &&Perf| p.workspace <= most && (rough || ty != DType::F16 || p.algorithm != WINOGRAD);
+            let known = |a: c_int| [GEMM, IN_PLACE].contains(&a) || a == WINOGRAD && (rough || ty != DType::F16);
+            let fits = |p: &&Perf| p.workspace <= most && known(p.algorithm);
             found.iter().find(fits).map(|p| (p.algorithm, p.workspace))
         });
         let done = found.is_some_and(|(algorithm, bytes)| {
@@ -277,13 +285,13 @@ impl Dnn {
 }
 
 /// Convolutions in half precision worth the time that MIOpen takes to choose.
-fn half_accepts(c: &Convolution) -> bool {
+fn half_accepts(c: &Convolution, rough: bool) -> bool {
     c.groups == 1
         && c.size[0] == 1
         && c.kernel[0] == 1
-        // Its choices for these are slower than the kernels of forja, once by a hundred times.
+        // The kernels of forja are faster with one axis, and with few channels unless Winograd's may round.
         && c.size[1] > 1
-        && c.dilation == [1; 3]
+        && (rough || c.c >= 16)
         && c.padding[0] == (0, 0)
         && c.padding.iter().all(|p| p.0 == p.1)
         && c.lens().into_iter().all(|n| n > 0 && n <= i32::MAX as usize)
@@ -312,14 +320,15 @@ fn accepts(c: &Convolution, pass: Pass) -> bool {
 impl Native {
     /// [`Backend::conv`] forward with operands and result in `F16` or `BF16`.
     pub(super) fn miopen_half(&self, a: &Buf, b: &Buf, ty: DType, c: &Convolution) -> Option<Buf> {
-        if !half_accepts(c) {
+        let rough = self.0.rough.load(Ordering::Relaxed);
+        if !half_accepts(c, rough) {
             return None;
         }
         let dnn = self.0.driver.miopen()?;
         let out = self.alloc(ty.words(c.lens()[2]));
         let launch = || {
             self.0.driver.flush()?;
-            Ok(dnn.half(c, (ty, self.0.rough.load(Ordering::Relaxed)), [raw(a), raw(b), out.mem], |bytes| self.alloc(bytes.div_ceil(4))))
+            Ok(dnn.half(c, (ty, rough), [raw(a), raw(b), out.mem], |bytes| self.alloc(bytes.div_ceil(4))))
         };
         self.check("MIOpen", self.timed(false, || "MIOpen convolution".into(), launch))?;
         Some(Arc::new(out))

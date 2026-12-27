@@ -720,10 +720,10 @@ fn windows_of_whole_numbers_are_exact() {
                 let wrong = got.iter().zip(&want).find(|(g, w)| (*g - *w).abs() > most || g.is_nan());
                 assert_eq!(wrong, None, "{image:?} by {filters:?} in {ty:?} on {dev:?} with {names:?}");
                 let far = filters[1..].iter().product::<usize>() > 9 || o.dilation.iter().any(|&d| d > 1);
-                // HIP copies them for rocBLAS where there are many filters.
+                // HIP copies them for rocBLAS where there are many filters, or leaves large ones to MIOpen.
                 if dev.id().starts_with("hip") && !tf32 && filters[1..].iter().any(|&k| k > 1) {
-                    let way = if filters[0] <= 128 { "implicit_windows" } else { "windows_half" };
-                    assert!(names.iter().any(|n| n.starts_with(way)), "{image:?} {ty:?} on {dev:?} ran {names:?}");
+                    let ways = ["implicit_windows", "windows_half", "MIOpen"];
+                    assert!(names.iter().any(|n| ways.iter().any(|w| n.starts_with(w))), "{image:?} {ty:?} on {dev:?} ran {names:?}");
                 }
                 // OpenCL has no library of the vendor: windows go to the tensor cores from the image.
                 let fits = (32..=256).contains(&filters[0]) && c <= 256 && got.len() * taps >= 1 << 20;
@@ -854,7 +854,8 @@ fn large_half_convolutions_keep_their_digits() {
     let cpu = Device::cpu();
     let mut rng = Rng::new(31);
     let o = ConvOptions::default;
-    let cases: [(&[usize], &[usize], ConvOptions); 5] = [
+    let cases: [(&[usize], &[usize], ConvOptions); 6] = [
+        (&[2, 128, 64, 61], &[256, 128, 3, 3], o().padding(&[2, 2]).dilation(&[2, 2])),
         (&[2, 128, 65, 63], &[256, 128, 3, 3], o().padding(&[1, 1])),
         (&[1, 256, 64, 64], &[256, 256, 3, 3], o()),
         (&[8, 3, 224, 223], &[64, 3, 7, 7], o().padding(&[3, 3]).stride(&[2, 2])),
@@ -884,6 +885,12 @@ fn large_half_convolutions_keep_their_digits() {
                     let what = format!("{image:?} by {kernel:?} in {ty:?} on {} with {names:?}", dev.name());
                     let sums = if rough && ty == DType::F16 { 3.0 * unit(ty) } else { 4e-6 };
                     check(&what, &y, &want, &size, sums, unit(ty));
+                    // A training that resumes needs the same bits, whatever engine the library chose.
+                    let bits = y.to_dtype(DType::F32).to_vec();
+                    for _ in 0..if hip { 20 } else { 1 } {
+                        let again = no_grad(|| x.conv(&w, o)).to_dtype(DType::F32).to_vec();
+                        assert!(rough || bits == again, "other bits: {what}");
+                    }
                 }
             }
         }
