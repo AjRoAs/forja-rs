@@ -87,6 +87,7 @@ mod attribute {
     pub const PACK_IDS: i32 = 1000;
     pub const PACK_POINTERS: i32 = 1001;
     pub const PACK_WORKSPACE: i32 = 1003;
+    pub const ENGINE_GLOBAL_INDEX: i32 = 1301;
     pub const ENGINE_NUMERICAL_NOTE: i32 = 1303;
 }
 
@@ -271,6 +272,14 @@ impl Functions {
                 _ => false,
             };
             if notes[..count].iter().any(loses) {
+                continue;
+            }
+            // In `F16` this engine writes 0 for what should be minus infinity, also for sums too large for the type
+            // (versions 9.28.1 and 9.29.0, in 145 of 780 shapes, all of few channels).
+            const LOSES_INFINITY: i64 = 47;
+            let mut index = [-1i64];
+            self.get(&engine, attribute::ENGINE_GLOBAL_INDEX, kind::INT64, &mut index)?;
+            if key.ty == DType::F16 && index[0] == LOSES_INFINITY {
                 continue;
             }
             let plan = self.descriptor(new::PLAN)?;

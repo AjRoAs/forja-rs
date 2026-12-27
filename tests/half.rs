@@ -1008,3 +1008,47 @@ fn strips_on_matrix_units_keep_their_places() {
         }
     }
 }
+
+/// Few channels by large kernels, as the first layer of a network of images has them. An infinity and a NaN stay in
+/// the windows that hold them, also where the values of a window are padded with zeros.
+#[test]
+fn few_channels_by_large_kernels() {
+    let _alone = alone();
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(47);
+    let o = ConvOptions::default;
+    let cases: [(&[usize], &[usize], ConvOptions); 6] = [
+        (&[3, 3, 130, 128], &[64, 3, 7, 7], o().padding(&[3, 3]).stride(&[2, 2])),
+        (&[2, 3, 100, 96], &[70, 3, 5, 5], o().padding(&[2, 2])),
+        (&[2, 1, 120, 95], &[48, 1, 9, 13], o().padding(&[4, 6]).stride(&[1, 1])),
+        (&[1, 4, 90, 100], &[80, 4, 4, 4], o().padding(&[3, 0]).dilation(&[2, 1])),
+        (&[1, 2, 140, 131], &[96, 2, 3, 7], o().padding(&[1, 6]).dilation(&[1, 2])),
+        (&[2, 3, 9, 50, 64], &[33, 3, 3, 5, 5], o().padding(&[1, 2, 2])),
+    ];
+    for (image, kernel, o) in &cases {
+        let x = Tensor::randn(image, &mut rng, &cpu).round().clamp(-1.0, 1.0);
+        // No zeros in the filters: an infinity by zero would be NaN.
+        let w = Tensor::randn(kernel, &mut rng, &cpu).to_vec();
+        let w: Vec<f32> = w.iter().map(|v| if *v < 0.0 { -1.0 } else { 1.0 }).collect();
+        let w = Tensor::from_vec(w, kernel, &cpu);
+        let mut v = x.to_vec();
+        let count = v.len();
+        (v[count / 3], v[count - 1]) = (f32::INFINITY, f32::NAN);
+        let marked = Tensor::from_vec(v, image, &cpu);
+        for x in [&x, &marked] {
+            let want = no_grad(|| x.to_dtype(DType::F64).conv(&w.to_dtype(DType::F64), o)).to_dtype(DType::F32).to_vec();
+            for dev in devices().into_iter().filter(|d| d.half_products(DType::F16)) {
+                let half = |t: &Tensor| t.to_dtype(DType::F16).to_device(&dev);
+                let (x, w) = (half(x), half(&w));
+                let (y, report) = forja::profile::Profile::new(&dev).run(|| no_grad(|| x.conv(&w, o))).unwrap();
+                let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+                let y = y.to_dtype(DType::F32).to_vec();
+                assert_eq!(y.len(), want.len());
+                let same = |g: f32, w: f32| g == w || g.is_nan() && w.is_nan() || (g - w).abs() <= 1e-4;
+                let off = y.iter().zip(&want).position(|(g, w)| !same(*g, *w));
+                let at = off.map(|i| (i, y[i], want[i]));
+                assert!(off.is_none(), "{image:?} by {kernel:?} on {} with {names:?}: {at:?}", dev.name());
+            }
+        }
+    }
+}

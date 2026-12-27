@@ -30,7 +30,129 @@ fn points(c: &Convolution) -> bool {
     whole && c.groups == 1 && c.c.is_multiple_of(T) && c.plane().is_multiple_of(T) && c.out >= T && c.products() >= WORK
 }
 
+/// Values of a line of the kernel, for the few channels of a color image: they go to one tile or a few.
+fn line_values(c: &Convolution) -> usize {
+    c.kernel[2] * c.c
+}
+
+/// Whether to store the values under each window of a line together, which lines of windows above and below share.
+fn by_lines(c: &Convolution) -> bool {
+    let Some([_, _, wide]) = c.windows() else { return false };
+    let full = wide * 8 >= wide.next_multiple_of(T) * 7;
+    let values = line_values(c);
+    // At least two thirds of the tiles with weights, and lines that are used more than once.
+    let dense = values * 3 >= values.next_multiple_of(T) * 2 - T / 2 && values <= 4 * T;
+    let shared = c.kernel[0] * c.kernel[1] > c.stride[0] * c.stride[1];
+    c.c < T && c.kernel[2] > 1 && dense && shared && c.groups == 1 && full && c.out >= T && c.products() >= WORK
+}
+
+/// An image ready for the products: `size` places with the values of `channels` together, `stored` values apart. The
+/// kernel has `kernel` places, and `stride` and `dilation` are in places too.
+struct Laid {
+    size: [usize; 3],
+    channels: usize,
+    stored: usize,
+    kernel: [usize; 3],
+    stride: [usize; 3],
+    dilation: [usize; 3],
+}
+
+impl Laid {
+    /// Places from a window to the next on each axis, and from a position of the kernel to the next.
+    fn steps(&self) -> [[usize; 3]; 2] {
+        let [_, h, w] = self.size;
+        [self.stride, self.dilation].map(|by| [by[0] * h * w, by[1] * w, by[2]])
+    }
+
+    /// Values that `n` images take, with what the last tile reads past them: what is there does not matter, but it has to
+    /// exist.
+    fn room(&self, n: usize, [lines2, lines1, wide]: [usize; 3]) -> usize {
+        let ([apart, reach], [k0, k1, k2]) = (self.steps(), self.kernel);
+        let last = (lines2 - 1) * apart[0] + (lines1 - 1) * apart[1] + (wide.next_multiple_of(T) - 1) * apart[2];
+        let last = last + (k0 - 1) * reach[0] + (k1 - 1) * reach[1] + (k2 - 1) * reach[2];
+        let places: usize = self.size.iter().product();
+        ((n - 1) * places + places.max(last + 1)) * self.stored
+    }
+}
+
 impl Gpu {
+    /// The products of tiles of filters, `a`, by the windows of `image`.
+    fn laid_conv(&self, units: &Units, a: &Buf, image: &Buf, to: DType, c: &Convolution, laid: &Laid) -> Option<Buf> {
+        let [lines2, lines1, wide] = c.windows()?;
+        let (lines, tiles) = (lines2 * lines1, wide.div_ceil(T));
+        let [down, across] = units.block;
+        // Down the filters for a strip of windows, before the next strip: each row of groups reads its windows again.
+        let groups = (lines * tiles).div_ceil(across);
+        let bytes = 2 * across * T * laid.channels * laid.stride.iter().product::<usize>();
+        let wide_groups = (STRIP / bytes).clamp(1, groups);
+        let strips = groups.div_ceil(wide_groups);
+        let size = [wide_groups, c.out.div_ceil(down * T), c.n * strips];
+        if size.iter().any(|&g| g > MAX_GROUPS) {
+            return None;
+        }
+        let out = self.alloc(to.words(c.n * c.out * c.plane()));
+        let places = laid.size.iter().product();
+        let params = [c.out, lines, wide, tiles, laid.channels, places, lines1].into_iter();
+        let params = params.chain(laid.steps().into_iter().flatten()).chain([laid.stored, wide_groups, strips]);
+        let [k0, k1, k2] = laid.kernel;
+        self.run_into(
+            &format!("{IMPLICIT}pixels_{down}_{across}_{k0}x{k1}x{k2}_{to:?}"),
+            || source(units, laid.kernel, to, false),
+            out.buf.as_ref()?,
+            &[raw(a), raw(image)],
+            params.map(|v| v as u32).collect(),
+            size.map(|v| v as u32),
+        );
+        Some(Arc::new(out))
+    }
+
+    /// [`Gpu::pixel_conv`] for [`by_lines`]: every line of the padded image, with the values under each of its windows
+    /// together and zeros up to a whole tile, where the filters have zeros too.
+    fn line_conv(&self, units: &Units, x: &Buf, weight: &Buf, to: DType, c: &Convolution) -> Option<Buf> {
+        let windows = c.windows()?;
+        let [d, h] = [0, 1].map(|a| c.size[a] + c.padding[a].0 + c.padding[a].1);
+        let [k0, k1, k2] = c.kernel;
+        let channels = line_values(c).next_multiple_of(T);
+        let laid = Laid {
+            size: [d, h, windows[2]],
+            channels,
+            stored: channels,
+            kernel: [k0, k1, 1],
+            stride: [c.stride[0], c.stride[1], 1],
+            dilation: [c.dilation[0], c.dilation[1], 1],
+        };
+        let places = d * h * windows[2];
+        let copied = [(places * channels / 4).div_ceil(64).min(MAX_GROUPS), 0, c.n];
+        let copied = [copied[0], (places * channels / 4).div_ceil(64 * copied[0]), c.n];
+        if copied.iter().any(|&g| g > MAX_GROUPS) {
+            return None;
+        }
+        let body = || {
+            "fn value(z: u32, x: u32, l: u32) -> f16 {
+    let at = l % p[6];
+    if (at >= p[7] * p[8]) { return 0.0h; }
+    return a[x * p[7] * p[9] + at % p[7] * p[9] + l / p[6] * p[8] + at / p[7]];
+}"
+            .to_string()
+        };
+        let more = [channels, c.c, k2, k0 * k1 * k2];
+        let a = self.copy_tiles("units_filter_lines", [1, c.out, k0 * k1 * channels], true, &[("a", "f16")], body, &[weight], &more)?;
+        let [z, y, w] = c.size;
+        let params = [
+            copied[0], places * channels / 4, channels / 4, windows[2], h, c.padding[0].0, c.padding[1].0, c.padding[2].0,
+            z, y, w, c.c, k2, c.stride[2], c.dilation[2],
+        ];
+        let image = self.run(
+            "units_lines",
+            lines_of_windows,
+            &[raw(x)],
+            params.map(|v| v as u32).to_vec(),
+            laid.room(c.n, windows).div_ceil(2),
+            copied.map(|v| v as u32),
+        );
+        self.laid_conv(units, &a, &image, to, c, &laid)
+    }
+
     /// [`Gpu::pixel_conv`] for [`points`].
     fn point_conv(&self, units: &Units, x: &Buf, weight: &Buf, to: DType, c: &Convolution) -> Option<Buf> {
         let ([down, across], plane) = (units.block, c.plane());
@@ -66,65 +188,66 @@ impl Gpu {
         if points(c) {
             return self.point_conv(&units, x, weight, to, c);
         }
+        if by_lines(c) {
+            return self.line_conv(&units, x, weight, to, c);
+        }
         if !pays(c) {
             return None;
         }
         // The padded image, in pixels.
         let [d, h, w]: [usize; 3] = std::array::from_fn(|a| c.size[a] + c.padding[a].0 + c.padding[a].1);
-        let ([lines2, lines1, wide], [k0, k1, k2]) = (c.windows()?, c.kernel);
-        let lines = lines2 * lines1;
-        let tiles = wide.div_ceil(T);
-        let [down, across] = units.block;
-        // Down the filters for a strip of windows, before the next strip: each row of groups reads its windows again.
-        let groups = (lines * tiles).div_ceil(across);
-        let bytes = 2 * across * T * c.c * c.stride.iter().product::<usize>();
-        let wide_groups = (STRIP / bytes).clamp(1, groups);
-        let strips = groups.div_ceil(wide_groups);
-        let size = [wide_groups, c.out.div_ceil(down * T), c.n * strips];
         let copied = [(d * h * w).div_ceil(16), c.c / 16, c.n];
-        if size.iter().chain(&copied).any(|&g| g > MAX_GROUPS) {
+        if copied.iter().any(|&g| g > MAX_GROUPS) {
             return None;
         }
-        // Channels from a pixel to the next. Pixels 512 or 1024 bytes apart fall on the same banks of the cache.
+        // Pixels 512 or 1024 bytes apart fall on the same banks of the cache.
         let stored = if c.c.is_multiple_of(FAR) { c.c + T } else { c.c };
-        let steps = [h * w, w, 1];
-        let apart: [usize; 3] = std::array::from_fn(|a| c.stride[a] * steps[a]);
-        let reach: [usize; 3] = std::array::from_fn(|a| c.dilation[a] * steps[a]);
-        // The last tile of a line reads past it, and that of the last line past the image: what is there does not
-        // matter, but it has to exist.
-        let last = (lines2 - 1) * apart[0] + (lines1 - 1) * apart[1] + (tiles * T - 1) * apart[2];
-        let last = last + (k0 - 1) * reach[0] + (k1 - 1) * reach[1] + (k2 - 1) * reach[2];
-        let pixels = d * h * w;
-        let room = (c.n - 1) * pixels + pixels.max(last + 1);
-
+        let laid =
+            Laid { size: [d, h, w], channels: c.c, stored, kernel: c.kernel, stride: c.stride, dilation: c.dilation };
         let a = self.tiled_weights(weight, DType::F16, c, None)?;
         let before = c.padding.map(|p| p.0);
         let [z, y, x_axis] = c.size;
-        let params = [pixels, c.c / 4, d, h, w, before[0], before[1], before[2], z, y, x_axis, stored / 4];
+        let params = [d * h * w, c.c / 4, d, h, w, before[0], before[1], before[2], z, y, x_axis, stored / 4];
         let image = self.run(
             "units_pixels",
             by_pixels,
             &[raw(x)],
             params.map(|v| v as u32).to_vec(),
-            (room * stored).div_ceil(2),
+            laid.room(c.n, c.windows()?).div_ceil(2),
             copied.map(|v| v as u32),
         );
-
-        let len = c.n * c.out * c.plane();
-        let out = self.alloc(to.words(len));
-        let params = [c.out, lines, wide, tiles, c.c, pixels, lines1];
-        let params = params.into_iter().chain(apart).chain(reach).chain([stored, wide_groups, strips]).map(|v| v as u32).collect();
-        let key = format!("{IMPLICIT}pixels_{down}_{across}_{k0}x{k1}x{k2}_{to:?}");
-        self.run_into(
-            &key,
-            || source(&units, c.kernel, to, false),
-            out.buf.as_ref()?,
-            &[raw(&a), raw(&image)],
-            params,
-            size.map(|v| v as u32),
-        );
-        Some(Arc::new(out))
+        self.laid_conv(&units, &a, &image, to, c, &laid)
     }
+}
+
+/// Parameters: groups across, fours of a padded image, fours of a window, windows of a line, lines of a plane, what comes
+/// before the image on each axis, the size of the image, its channels, and along a line the kernel, its stride and its
+/// dilation.
+fn lines_of_windows() -> String {
+    format!(
+        "enable f16;\n{}
+fn value(z: u32, line: u32, x: u32, at: u32) -> f16 {{
+    let px = x + at / p[11] * p[14];
+    if (at >= p[11] * p[12] || px >= p[10]) {{ return 0.0h; }}
+    return a[(z * p[11] + at % p[11]) * p[8] * p[9] * p[10] + line * p[10] + px];
+}}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let i = (id.y * p[0] + id.x) * 64u + t;
+    if (i >= p[1]) {{ return; }}
+    let window = i / p[2]; let at = i % p[2] * 4u;
+    // Before the image these wrap around, to numbers past its end.
+    let row = window / p[3]; let x = window % p[3] * p[13] - p[7];
+    let z = row / p[4] - p[5]; let y = row % p[4] - p[6];
+    var v = vec4<f16>();
+    if (z < p[8] && y < p[9]) {{
+        let line = z * p[9] + y;
+        v = vec4<f16>(value(id.z, line, x, at), value(id.z, line, x, at + 1u), value(id.z, line, x, at + 2u), value(id.z, line, x, at + 3u));
+    }}
+    o[id.z * p[1] + i] = v;
+}}",
+        header("vec4<f16>", &[("a", "f16")])
+    )
 }
 
 /// Parameters: pixels of a padded image, quarters of its channels, its size, what comes before the image on each
