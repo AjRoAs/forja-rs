@@ -22,6 +22,7 @@ mod half;
 mod joined;
 mod implicit;
 mod layers;
+mod long_product;
 mod vector;
 mod window;
 mod opencl;
@@ -1097,6 +1098,12 @@ impl Backend for Native {
 
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf {
         if let Some(y) = self.vector_product(a, b, &d) {
+            return y;
+        }
+        // In TF32 the library of the vendor is as fast as the memory.
+        if !(self.tf32() && self.units().is_some_and(|u| u.library()))
+            && let Some(y) = self.long_product(a, b, &d)
+        {
             return y;
         }
         // Their items count on groups of this size.

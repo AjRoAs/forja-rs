@@ -1,4 +1,4 @@
-//! Convolutions of `F16` on the matrix units of an integrated GPU, from an image with the channels of each pixel
+//! Convolutions of `F16` on the matrix units of a GPU, from an image with the channels of each pixel
 //! together and zeros around it. Windows side by side are then the columns of a tile as they are in memory, whatever
 //! the stride and the dilation, so the products read them without a copy of the windows.
 
@@ -15,8 +15,16 @@ const FAR: usize = 256;
 /// strips a dilated layer of 256 channels takes twice as long.
 const STRIP: usize = 1 << 18;
 
-/// From sweeps of 30 shapes on a Radeon 880M.
-fn pays(c: &Convolution) -> bool {
+/// Values of a filter from which a discrete GPU gains from the copy of the image.
+const MANY: usize = 2048;
+/// Values of a filter from which loading ahead pays: with 256 it took 5 % longer on an RTX 5060 Ti.
+const AHEAD: usize = 512;
+
+/// From sweeps of 30 shapes on a Radeon 880M and as many on an RTX 5060 Ti, which reads small windows sooner one by one.
+fn pays(c: &Convolution, integrated: bool) -> bool {
+    if !integrated && c.taps() < MANY {
+        return false;
+    }
     let Some([_, _, wide]) = c.windows() else { return false };
     // What tiles have past the end of a line is lost.
     let full = wide * 8 >= wide.next_multiple_of(T) * 7;
@@ -80,16 +88,46 @@ impl Laid {
     }
 }
 
+/// Tiles of the result of a group, down and across, and whether it loads the next tiles before it multiplies the present
+/// ones, which hides the latency of the memory of a discrete GPU.
+#[derive(Clone, Copy)]
+struct Form {
+    block: [usize; 2],
+    ahead: bool,
+}
+
+impl Form {
+    /// For `rows` filters of `k` values over `windows` windows. From sweeps on an RTX 5060 Ti and a Radeon 880M.
+    fn of(units: &Units, integrated: bool, rows: usize, k: usize, windows: usize) -> Form {
+        if integrated {
+            return Form { block: units.block, ahead: false };
+        }
+        // Fewer and larger groups where there are few, if no rows are left over.
+        let few = rows.is_multiple_of(5 * T) && rows * windows <= 1 << 20;
+        Form { block: if few { [5, 2] } else { [4, 2] }, ahead: k >= AHEAD }
+    }
+    fn key(&self) -> String {
+        format!("{}_{}{}", self.block[0], self.block[1], if self.ahead { "_ahead" } else { "" })
+    }
+}
+
 impl Gpu {
+    /// Groups across a strip, whose windows take `bytes` of the image each. An RTX 5060 Ti is as fast without strips.
+    fn strip(&self, bytes: usize, groups: usize) -> usize {
+        if self.integrated { (STRIP / bytes).clamp(1, groups) } else { groups }
+    }
+
     /// The products of tiles of filters, `a`, by the windows of `image`.
     fn laid_conv(&self, units: &Units, a: &Buf, image: &Buf, to: DType, c: &Convolution, laid: &Laid) -> Option<Buf> {
         let [lines2, lines1, wide] = c.windows()?;
         let (lines, tiles) = (lines2 * lines1, wide.div_ceil(T));
-        let [down, across] = units.block;
+        let k = laid.kernel.iter().product::<usize>() * laid.channels;
+        let form = Form::of(units, self.integrated, c.out, k, c.n * c.plane());
+        let [down, across] = form.block;
         // Down the filters for a strip of windows, before the next strip: each row of groups reads its windows again.
         let groups = (lines * tiles).div_ceil(across);
         let bytes = 2 * across * T * laid.channels * laid.stride.iter().product::<usize>();
-        let wide_groups = (STRIP / bytes).clamp(1, groups);
+        let wide_groups = self.strip(bytes, groups);
         let strips = groups.div_ceil(wide_groups);
         let size = [wide_groups, c.out.div_ceil(down * T), c.n * strips];
         if size.iter().any(|&g| g > MAX_GROUPS) {
@@ -102,8 +140,8 @@ impl Gpu {
         let params = params.chain(laid.steps().into_iter().flatten()).chain([laid.stored, wide_groups, strips]);
         let [k0, k1, k2] = laid.kernel;
         self.run_into(
-            &format!("{IMPLICIT}pixels_{down}_{across}_{k0}x{k1}x{k2}_{to:?}{}", if fours { "_fours" } else { "" }),
-            || source(units, laid.kernel, to, false, fours),
+            &format!("{IMPLICIT}pixels_{}_{k0}x{k1}x{k2}_{to:?}{}", form.key(), if fours { "_fours" } else { "" }),
+            || source(units, form, laid.kernel, to, false, fours),
             out.buf.as_ref()?,
             &[raw(a), raw(image)],
             params.map(|v| v as u32).collect(),
@@ -161,9 +199,11 @@ impl Gpu {
 
     /// [`Gpu::pixel_conv`] for [`points`].
     fn point_conv(&self, units: &Units, x: &Buf, weight: &Buf, to: DType, c: &Convolution) -> Option<Buf> {
-        let ([down, across], plane) = (units.block, c.plane());
+        let plane = c.plane();
+        let form = Form::of(units, self.integrated, c.out, c.c, c.n * plane);
+        let [down, across] = form.block;
         let groups = (plane / T).div_ceil(across);
-        let wide = (STRIP / (2 * across * T * c.c)).clamp(1, groups);
+        let wide = self.strip(2 * across * T * c.c, groups);
         let strips = groups.div_ceil(wide);
         let size = [wide, c.out.div_ceil(down * T), c.n * strips];
         if size.iter().any(|&g| g > MAX_GROUPS) {
@@ -176,8 +216,8 @@ impl Gpu {
         // One line with all the windows, whose pixels are one value apart and whose channels a plane.
         let params = [c.out, 1, plane, plane / T, c.c, plane * c.c, 1, 0, 0, 1, 0, 0, 0, plane, wide, strips];
         self.run_into(
-            &format!("{IMPLICIT}points_{down}_{across}_{to:?}{}", if fours { "_fours" } else { "" }),
-            || source(units, [1; 3], to, true, fours),
+            &format!("{IMPLICIT}points_{}_{to:?}{}", form.key(), if fours { "_fours" } else { "" }),
+            || source(units, form, [1; 3], to, true, fours),
             out.buf.as_ref()?,
             &[raw(&a), raw(x)],
             params.map(|v| v as u32).to_vec(),
@@ -189,16 +229,15 @@ impl Gpu {
     /// [`Backend::conv`] forward for operands in `F16`, with the result in `to`. `None` where other ways are faster.
     pub(super) fn pixel_conv(&self, x: &Buf, weight: &Buf, to: DType, c: &Convolution) -> Option<Buf> {
         let units = self.units?;
-        if !self.integrated {
-            return None;
-        }
         if points(c) {
             return self.point_conv(&units, x, weight, to, c);
         }
-        if by_lines(c) {
+        // The tiles of a line have to be as full as those of the whole window, or nearly.
+        let lines = c.kernel[0] * c.kernel[1] * line_values(c).next_multiple_of(T);
+        if by_lines(c) && (self.integrated || 2 * lines < 3 * c.taps().next_multiple_of(T)) {
             return self.line_conv(&units, x, weight, to, c);
         }
-        if !pays(c) {
+        if !pays(c, self.integrated) {
             return None;
         }
         // The padded image, in pixels.
@@ -286,8 +325,8 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
 /// Parameters: filters, lines of windows, windows of a line, its tiles, channels, pixels of an image, lines of a
 /// plane, then for each axis the pixels from a window to the next and from a position of the kernel to the next, and
 /// the channels from a pixel to the next, groups across a strip of windows, and strips.
-fn source(units: &Units, [k0, k1, k2]: [usize; 3], to: DType, points: bool, fours: bool) -> String {
-    let ([down, across], lanes) = (units.block, units.subgroup);
+fn source(units: &Units, form: Form, [k0, k1, k2]: [usize; 3], to: DType, points: bool, fours: bool) -> String {
+    let (Form { block: [down, across], ahead }, lanes) = (form, units.subgroup);
     let (out, narrow) = match (to == DType::F16, fours) {
         (true, false) => ("f16", "f16"),
         (true, true) => ("vec4<f16>", "vec4<f16>"),
@@ -332,25 +371,40 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     for (r, c) in (0..down).flat_map(|r| (0..across).map(move |c| (r, c))) {
         writeln!(s, "    var r{r}_{c} = coop_mat16x16<f32, C>();").unwrap();
     }
-    writeln!(
-        s,
-        "    for (var l = 0u; l < deep; l += 16u) {{
-        let tap = l / channels;
-        let away = (tap / {}u * p[10] + tap / {k2}u % {k1}u * p[11] + tap % {k2}u * p[12]) * stored + l % channels;",
-        k1 * k2,
-    )
-    .unwrap();
-    for r in 0..down {
-        writeln!(s, "        let x{r} = coopLoadT<coop_mat16x16<f16, A>>(&a[i{r} + l * 16u], 16u);").unwrap();
+    // Tiles of both operands `l` along the inner axis: `var`s named after `to`, or assigned to them.
+    let load = |to: &str, declare: &str, l: &str| {
+        let mut s = format!(
+            "        let tap{to} = {l} / channels;
+        let away{to} = (tap{to} / {}u * p[10] + tap{to} / {k2}u % {k1}u * p[11] + tap{to} % {k2}u * p[12]) * stored + {l} % channels;\n",
+            k1 * k2,
+        );
+        for r in 0..down {
+            writeln!(s, "        {declare} {to}x{r} = coopLoadT<coop_mat16x16<f16, A>>(&a[i{r} + {l} * 16u], 16u);").unwrap();
+        }
+        for c in 0..across {
+            let load = if points { "coopLoadT" } else { "coopLoad" };
+            let at = if points { format!("b{c} + {l} * stored") } else { format!("b{c} + away{to}") };
+            writeln!(s, "        {declare} {to}y{c} = {load}<coop_mat16x16<f16, B>>(&b[{at}], {});", if points { "stored" } else { "step" })
+                .unwrap();
+        }
+        s
+    };
+    if ahead {
+        s += &load("t", "var", "0u");
     }
-    for c in 0..across {
-        let load = if points { "coopLoadT" } else { "coopLoad" };
-        let at = if points { format!("b{c} + l * stored") } else { format!("b{c} + away") };
-        writeln!(s, "        let y{c} = {load}<coop_mat16x16<f16, B>>(&b[{at}], {});", if points { "stored" } else { "step" })
-            .unwrap();
+    s += "    for (var l = 0u; l < deep; l += 16u) {\n";
+    if ahead {
+        s += "        let next = select(l, l + 16u, l + 16u < deep);\n";
+        s += &load("n", "let", "next");
+    } else {
+        s += &load("t", "let", "l");
     }
     for (r, c) in (0..down).flat_map(|r| (0..across).map(move |c| (r, c))) {
-        writeln!(s, "        r{r}_{c} = coopMultiplyAdd(x{r}, y{c}, r{r}_{c});").unwrap();
+        writeln!(s, "        r{r}_{c} = coopMultiplyAdd(tx{r}, ty{c}, r{r}_{c});").unwrap();
+    }
+    if ahead {
+        (0..down).for_each(|r| writeln!(s, "        tx{r} = nx{r};").unwrap());
+        (0..across).for_each(|c| writeln!(s, "        ty{c} = ny{c};").unwrap());
     }
     s += "    }\n";
     for (r, c) in (0..down).flat_map(|r| (0..across).map(move |c| (r, c))) {

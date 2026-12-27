@@ -10,6 +10,14 @@ const SOURCE: &str = include_str!("units_conv.c");
 /// Products, each with its sum, below which compiling a kernel for one shape is not worth it.
 const WORK: usize = 1 << 20;
 
+/// Whether to store the values under a line of each window together, for the few channels of a color image: with the
+/// channels of a position apart most of what the tensor cores multiply would be zeros.
+fn by_lines(c: &Convolution, four: usize) -> bool {
+    let values = c.kernel[2] * c.c;
+    let shared = c.kernel[0] * c.kernel[1] > c.stride[0] * c.stride[1];
+    c.kernel[2] > 1 && shared && 2 * values.next_multiple_of(four) <= c.kernel[2] * c.c.next_multiple_of(four)
+}
+
 impl Native {
     /// Whether [`Native::units_conv`] beats the other ways of a machine without cuDNN, from sweeps on an
     /// RTX 5060 Ti and a Radeon 880M.
@@ -37,6 +45,12 @@ impl Native {
         !(many && (winograd || copy))
     }
 
+    /// Whether [`Native::units_conv`] stores lines of windows for `F16` and `BF16` and beats cuDNN, which takes up to 1.65
+    /// times as long. Not with one channel, nor with 32 filters: they fill half of a tile, and it took twice as long.
+    pub(super) fn units_lines_pay(&self, c: &Convolution) -> bool {
+        !self.0.driver.wave_matrix() && c.groups == 1 && c.c >= 3 && by_lines(c, 8) && self.units_conv_pays(c) && c.out.next_multiple_of(64) * 3 <= c.out * 4
+    }
+
     /// [`Backend::conv`] forward with operands of `types` and one group. `None` without tensor cores or
     /// a compiler: the kernels depend on the shape.
     pub(super) fn units_conv(
@@ -54,18 +68,22 @@ impl Native {
             return None;
         }
         let (four, per) = if types.tf32 { (4, 1) } else { (8, 2) };
-        let stored = c.c.next_multiple_of(four);
-        let [_, k1, k2] = c.kernel;
-        let positions: usize = c.kernel.iter().product();
+        let lines = !wave && by_lines(c, four);
+        let [k0, k1, across] = c.kernel;
+        // Places of the kernel, and the values of each.
+        let k2 = if lines { 1 } else { across };
+        let positions = k0 * k1 * k2;
+        let stored = (if lines { across * c.c } else { c.c }).next_multiple_of(four);
         let k = positions * stored;
         let plane = c.plane();
         let [depth, height, width] = c.padded();
+        let width = if lines { c.windows()?[2] } else { width };
         let volume = depth * height * width;
         let groups = |words: usize| words.div_ceil(self.0.driver.group());
 
-        let shape = format!("{}_{}_{k1}_{k2}", kind(types), c.c);
+        let shape = format!("{}_{}_{k1}_{across}{}", kind(types), c.c, if lines { "_lines" } else { "" });
         let defines = format!(
-            "#define CHANNELS {}\n#define STORED {stored}\n#define K1 {k1}\n#define K2 {k2}\n",
+            "#define CHANNELS {}\n#define STORED {stored}\n#define K1 {k1}\n#define K2 {k2}\n#define ACROSS {across}\n",
             c.c
         );
         let make = |name: &str, text: &str| {
@@ -82,7 +100,11 @@ impl Native {
                 ..Default::default()
             })
         };
-        let (image, filters) = (make("image", "IMAGE")?, make("filters", "FILTERS")?);
+        let (image, filters) = if lines {
+            (make("image", "IMAGE_LINES")?, make("filters", "FILTER_LINES")?)
+        } else {
+            (make("image", "IMAGE")?, make("filters", "FILTERS")?)
+        };
         let tile = if wave {
             units::Tile {
                 rows: 64,
@@ -122,19 +144,21 @@ impl Native {
 
         let words = c.n * volume * stored / per;
         let turned = self.alloc(words);
+        // Words that an item writes.
+        let at_once = if lines { 4 } else { 1 };
         let before = c.padding.map(|p| p.0);
         let p = [
-            words, volume, width, height, c.size[2], c.size[1], c.size[0], before[2], before[1],
-            before[0],
+            words / at_once, volume, width, height, c.size[2], c.size[1], c.size[0], before[2], before[1],
+            before[0], c.stride[2], c.dilation[2],
         ];
-        self.launch(image, &[turned.mem, raw(x)], params(p), groups(words));
+        self.launch(image, &[turned.mem, raw(x)], params(p), groups(words / at_once));
         let words = c.out * k / per;
         let rows = self.alloc(words);
         self.launch(
             filters,
             &[rows.mem, raw(weight)],
-            params([words, positions]),
-            groups(words),
+            params([words / at_once, positions]),
+            groups(words / at_once),
         );
 
         let out = self.alloc(types.to.words(c.n * c.out * plane));
@@ -150,15 +174,15 @@ impl Native {
             flip: true,
         };
         let to = dense(out.mem, c.out, plane, false);
-        let [_, down, across] = c.windows()?;
+        let [_, down, along] = c.windows()?;
         let [deep, high, wide] = [height * width, width, 1].map(|v| v * stored);
-        let steps = [c.stride[0] * deep, c.stride[1] * high, c.stride[2] * wide];
+        let steps = [c.stride[0] * deep, c.stride[1] * high, if lines { wide } else { c.stride[2] * wide }];
         let taps = [
             c.dilation[0] * deep,
             c.dilation[1] * high,
             c.dilation[2] * wide,
         ];
-        let more = [down, across].into_iter().chain(steps).chain(taps);
+        let more = [down, along].into_iter().chain(steps).chain(taps);
         self.launch_tiles(
             product,
             &tile,

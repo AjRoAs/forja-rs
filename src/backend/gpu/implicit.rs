@@ -46,8 +46,9 @@ fn pays(integrated: bool, ty: DType, c: &Convolution) -> bool {
         return false;
     }
     // Other types than `F16` read the image once more for each position, to find the scales. Few
-    // channels do not pay for that, and with not too many Winograd is faster.
-    ty == DType::F16 || c.c >= T && !(c.plain_3x3() && c.c.max(c.out) <= 320)
+    // channels do not pay for that, and with not too many of `F32` Winograd is faster.
+    let winograd = ty == DType::F32 && c.plain_3x3() && c.c.max(c.out) <= 320;
+    ty == DType::F16 || c.c >= T && !winograd
 }
 
 impl Gpu {
@@ -105,8 +106,8 @@ impl Gpu {
         } else {
             None
         };
-        // Two `BF16` values share a word, which different groups would write.
-        let made = if to == DType::BF16 { DType::F32 } else { to };
+        // Two `BF16` values share a word, which different groups would write in rows of an odd length.
+        let made = if to == DType::BF16 && plane % 2 == 1 { DType::F32 } else { to };
         let len = c.n * c.out * plane;
         let Shape {
             subgroups,
@@ -212,10 +213,10 @@ fn source(
     if scaled {
         inputs.extend([("sa", "f32"), ("sb", "f32")]);
     }
-    let (out, narrow) = if to == DType::F16 {
-        ("f16", "f16")
-    } else {
-        ("f32", "")
+    let (out, narrow, bits) = match to {
+        DType::F16 => ("f16", "f16", ""),
+        DType::BF16 => ("u32", "", HALF_FN),
+        _ => ("f32", "", ""),
     };
     let ids = if subgroups > 1 {
         ", @builtin(subgroup_id) g: u32, @builtin(subgroup_invocation_id) me: u32"
@@ -223,7 +224,7 @@ fn source(
         ""
     };
     let mut s = format!(
-        "enable f16;\nenable wgpu_cooperative_matrix;\n{}{read}{AT}{GROWN}
+        "enable f16;\nenable wgpu_cooperative_matrix;\n{}{bits}{read}{AT}{GROWN}
 var<workgroup> y: array<f16, {}>;
 var<workgroup> r: array<f32, {}>;
 @compute @workgroup_size({group})
@@ -412,10 +413,19 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     s += "        cur = 1u - cur;\n        if (next < deep) {\n";
     s += &store("cur");
     s += "        }\n        workgroupBarrier();\n    }\n    let to = id.z * m * n;\n    let part = g * 256u;\n";
-    let value = if scaled {
-        "grown(r[part + e], sa[row], sb[id.z * n + col])"
+    let value = |i: usize| {
+        if scaled {
+            format!("grown(r[part + e + {i}u], sa[row], sb[id.z * n + col + {i}u])")
+        } else {
+            format!("r[part + e + {i}u]")
+        }
+    };
+    // An invocation writes whole words.
+    let (per, write) = if to == DType::BF16 {
+        let [a, b] = [0, 1].map(|i| format!("bf16_bits(bitcast<u32>({}))", value(i)));
+        (2, format!("o[(to + row * n + col) / 2u] = {a} | ({b} << 16u);"))
     } else {
-        "r[part + e]"
+        (1, format!("o[to + row * n + col] = {narrow}({});", value(0)))
     };
     for d in 0..down {
         for c in 0..across {
@@ -423,12 +433,13 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
                 s,
                 "    coopStoreT(c{d}_{c}, &r[part], 16u);
     workgroupBarrier();
-    for (var e = me; e < 256u; e += {lanes}u) {{
+    for (var e = me * {per}u; e < 256u; e += {}u) {{
         let row = (i + {d}u) * 16u + e / 16u;
         let col = id.x * {wide}u + {}u + e % 16u;
-        if (row < m && col < n) {{ o[to + row * n + col] = {narrow}({value}); }}
+        if (row < m && col < n) {{ {write} }}
     }}
     workgroupBarrier();",
+                lanes * per,
                 c * T
             )
             .unwrap();

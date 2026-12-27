@@ -206,6 +206,12 @@ impl Native {
         if own_is_faster(c, pass, of, tf32) {
             return None;
         }
+        // Few channels, by lines of the windows: cuDNN takes a fifth longer.
+        if !wide && pass == Pass::Forward && self.units_lines_pay(c)
+            && let Some(y) = self.units_conv(a, b, Types { of, to, tf32: false }, c)
+        {
+            return Some(y);
+        }
         if of == to && let Some(dnn) = self.0.driver.dnn() {
             let [image, kernel, result] = c.lens();
             let len = match pass {

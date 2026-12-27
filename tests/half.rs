@@ -1048,7 +1048,67 @@ fn few_channels_by_large_kernels() {
                 let off = y.iter().zip(&want).position(|(g, w)| !same(*g, *w));
                 let at = off.map(|i| (i, y[i], want[i]));
                 assert!(off.is_none(), "{image:?} by {kernel:?} on {} with {names:?}: {at:?}", dev.name());
+                // With the channels of a position apart, most of what the tensor cores multiply would be zeros.
+                if dev.id().starts_with("opencl") && dev.name().contains("NVIDIA") && kernel[1] == 3 {
+                    assert!(names.iter().any(|n| n.ends_with("_lines")), "{image:?} by {kernel:?} ran {names:?}");
+                }
             }
+        }
+    }
+}
+
+/// A small result from a long inner axis has a kernel of its own, and a large second matrix is read where it is. Whole
+/// numbers show any value taken from another place, and an infinity and a NaN stay in their rows.
+#[test]
+fn long_axes_and_large_second_matrices() {
+    let _alone = alone();
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(53);
+    let mut whole = |s: &[usize]| Tensor::randn(s, &mut rng, &cpu).round().clamp(-1.0, 1.0);
+    let ways = [(false, false), (false, true), (true, false), (true, true)];
+    for [m, k, n] in [[32, 65536, 32], [4, 4096, 28], [20, 6008, 12], [32, 4104, 8]] {
+        let mut v = whole(&[m, k]).to_vec();
+        (v[k - 1], v[(m - 1) * k + k / 3]) = (f32::INFINITY, f32::NAN);
+        // No zeros in the other matrix: an infinity by zero would be NaN.
+        let b: Vec<f32> = whole(&[k, n]).to_vec().iter().map(|v| if *v < 0.0 { -1.0 } else { 1.0 }).collect();
+        let (a, b) = (Tensor::from_vec(v, &[m, k], &cpu), Tensor::from_vec(b, &[k, n], &cpu));
+        let want = a.to_dtype(DType::F64).matmul(&b.to_dtype(DType::F64)).to_dtype(DType::F32).to_vec();
+        for (ta, tb) in ways {
+            let turn = |t: &Tensor, turn: bool| if turn { t.transpose(0, 1) } else { t.clone() };
+            for dev in devices() {
+                let (a, b) = (turn(&a, ta).to_device(&dev), turn(&b, tb).to_device(&dev));
+                let run = || no_grad(|| a.matmul_transposed(&b, ta, tb));
+                let (y, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
+                let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
+                let y = y.to_vec();
+                let off = y.iter().zip(&want).position(|(g, w)| !(g == w || g.is_nan() && w.is_nan()));
+                let at = off.map(|i| (i, y[i], want[i]));
+                assert!(off.is_none(), "{m}x{k}x{n} {ta} {tb} on {} with {names:?}: {at:?}", dev.name());
+                if dev.id().starts_with("opencl") {
+                    assert!(names.iter().any(|n| n.starts_with("long_product")), "{m}x{k}x{n} {ta} {tb} ran {names:?}");
+                }
+            }
+        }
+    }
+    let (a, b) = (whole(&[2, 40, 1040]), whole(&[2, 1040, 8208]));
+    let want = a.matmul(&b).to_vec();
+    let (x, w) = (whole(&[2, 256, 21, 50]), whole(&[160, 256, 3, 3]));
+    let image = no_grad(|| x.conv(&w, &ConvOptions::default())).round().to_vec();
+    for dev in devices().into_iter().filter(|d| d.half_products(DType::F16)) {
+        let half = |t: &Tensor| t.to_dtype(DType::F16).to_device(&dev);
+        let (a, b, x, w) = (half(&a), half(&b), half(&x), half(&w));
+        let ran = |f: &dyn Fn() -> Tensor| {
+            let (y, report) = forja::profile::Profile::new(&dev).run(|| no_grad(f)).unwrap();
+            (y.to_dtype(DType::F32).to_vec(), report.kernels.iter().map(|k| k.kernel.clone()).collect::<Vec<_>>())
+        };
+        // The units of a Radeon round where a sum comes to 0, and so do the transforms of Winograd.
+        let near = |got: &[f32], want: &[f32]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 1e-3);
+        let (y, names) = ran(&|| a.matmul(&b));
+        assert!(near(&y, &want), "large second matrix on {} with {names:?}", dev.name());
+        let (y, names) = ran(&|| x.conv(&w, &ConvOptions::default()));
+        assert!(near(&y, &image), "convolution on {} with {names:?}", dev.name());
+        if dev.id().starts_with("gpu") && dev.name().contains("NVIDIA") {
+            assert!(names.iter().any(|n| n.starts_with("implicit_pixels_5_2")), "{names:?}");
         }
     }
 }
