@@ -21,6 +21,8 @@ pub mod autocast;
 mod conv;
 #[path = "tensor/conv_grad.rs"]
 mod conv_grad;
+#[path = "tensor/channels.rs"]
+mod channels;
 #[path = "tensor/create.rs"]
 mod create;
 #[path = "tensor/custom.rs"]

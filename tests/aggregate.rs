@@ -412,7 +412,7 @@ fn batch_norm_matches_the_composition() {
     use forja::nn::{BatchNorm, Module};
     for dev in devices() {
         // Channels of one part, long and odd ones, and short ones, which keep the old way.
-        for shape in [[1usize, 3, 16, 5], [4, 5, 9, 7], [3, 2, 60, 41], [3, 7, 41, 45], [6, 4, 1, 2]] {
+        for shape in [[1usize, 3, 16, 5], [4, 5, 9, 7], [3, 2, 60, 41], [3, 7, 41, 45], [6, 4, 1, 2], [11, 70, 4, 5], [2, 3, 90, 91]] {
             let c = shape[1];
             let make = |seed: u64, shape: &[usize]| Tensor::randn(shape, &mut Rng::new(seed), &dev);
             let x = (&(&make(1, &shape) * 2.0) + 3.0).requires_grad();
@@ -452,6 +452,62 @@ fn batch_norm_matches_the_composition() {
             near("inference", &y, &want);
             near("gradient of inference", &slope(&y, &x), &slope(&want, &x));
             near("inference without history", &norm.forward(&x.detach()), &want);
+        }
+    }
+}
+
+/// More than the caches hold, in one line of an odd length: parts of the largest size, and the last one short. Whole
+/// numbers, so that every sum is exact.
+#[test]
+fn a_line_larger_than_the_caches_matches() {
+    let n = (8 << 20) + 4101;
+    let mut x: Vec<f32> = (0..n).map(|i| (i % 5) as f32 - 2.0).collect();
+    // What only the last elements have.
+    x[n - 1] = 9.0;
+    x[n - 2] = -7.0;
+    let sum: f64 = x.iter().map(|&v| v as f64).sum();
+    let ints: Vec<i32> = x.iter().map(|&v| v as i32).collect();
+    let mut bad = x.clone();
+    bad[n - 1] = f32::NAN;
+    for d in devices() {
+        let t = Tensor::from_vec(x.clone(), &[n], &d);
+        assert_eq!(t.sum().item() as f64, sum, "{d:?}");
+        assert_eq!((t.max().item(), t.min().item()), (9.0, -7.0), "{d:?}");
+        assert_eq!(t.argmax(), [n - 1], "{d:?}");
+        let whole = Tensor::from_vec(x.clone(), &[n], &d).to_dtype(DType::I32);
+        assert_eq!(whole.sum_axis(0).to_vec_i32(), [ints.iter().sum::<i32>()], "{d:?}");
+        assert_eq!(whole.max_axis(0).to_vec_i32(), [9], "{d:?}");
+        let t = Tensor::from_vec(bad.clone(), &[n], &d);
+        assert!(t.sum().item().is_nan() && t.max().item().is_nan(), "{d:?}");
+    }
+}
+
+/// Results of less than 32 bits share words, which a reduction writes whole: every number of lines, in one launch and
+/// in several, with nothing left in the bytes after the last one.
+#[test]
+fn few_lines_fill_their_words() {
+    for d in devices() {
+        for rows in (1usize..=9).chain([257]) {
+            for n in [20usize, 48, 1024, 9000] {
+                let x: Vec<f32> = (0..rows * n).map(|i| (i % 13) as f32 - (i / n % 3) as f32).collect();
+                let want = |f: &dyn Fn(&[f32]) -> f32| x.chunks(n).map(f).collect::<Vec<f32>>();
+                let t = Tensor::from_vec(x.clone(), &[rows, n], &d);
+                let read = |t: Tensor| t.to_dtype(DType::F32).to_vec();
+                let what = format!("{rows} rows of {n} on {d:?}");
+                for ty in [DType::F16, DType::BF16] {
+                    assert_eq!(read(t.to_dtype(ty).max_axis(-1)), want(&|l| l.iter().copied().fold(f32::MIN, f32::max)), "max {ty:?} {what}");
+                    assert_eq!(read(t.to_dtype(ty).min_axis(-1)), want(&|l| l.iter().copied().fold(f32::MAX, f32::min)), "min {ty:?} {what}");
+                }
+                // One element decides the first and the last line of three.
+                let flags: Vec<f32> = (0..rows * n).map(|i| (i / n % 3 == 0 && i % n == n - 1) as u8 as f32).collect();
+                let lines = |all: bool| flags.chunks(n).map(|l| if all { l.iter().all(|&v| v == 0.0) } else { l.iter().any(|&v| v != 0.0) } as u8 as f32).collect::<Vec<f32>>();
+                let b = Tensor::from_vec(flags.clone(), &[rows, n], &d).to_dtype(DType::Bool);
+                let (any, all) = (b.any_axis(-1), (!&b).all_axis(-1));
+                // Words with rubbish after the last byte would show here.
+                assert_eq!([any.to_bytes().len(), all.to_bytes().len()], [rows; 2]);
+                assert_eq!(any.any().to_dtype(DType::I32).to_vec_i32(), [1], "{what}");
+                assert_eq!((read(any), read(all)), (lines(false), lines(true)), "flags of {what}");
+            }
         }
     }
 }

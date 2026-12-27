@@ -339,6 +339,50 @@ fn views_across_rows_need_no_copy() {
     }
 }
 
+/// Parts of a buffer, such as one of several statistics per channel, are read where they are, also when each value goes
+/// to many results, and when no kernel joins the operations.
+#[test]
+fn runs_are_read_where_they_are() {
+    let (_one, devices) = devices();
+    for d in devices {
+        let all = Tensor::randn(&[4 * 7], &mut Rng::new(3), &d);
+        let x = Tensor::randn(&[3, 7, 5], &mut Rng::new(4), &d);
+        let part = |d: &Device, i: usize| all.to_device(d).narrow(0, 7 * i, 7).reshape(&[7, 1]);
+        let ran = check(&d, "a mean and a scale", |d| vec![&(&x.to_device(d) - &part(d, 1)) * &part(d, 3)]);
+        assert_eq!((ran.kernels, ran.single), (1, 0), "{d:?}: {ran:?}");
+        // One operation, which runs without a kernel of its own.
+        check(&d, "one sum", |d| vec![&x.to_device(d) + &part(d, 2)]);
+        check(&d, "one maximum", |d| vec![part(d, 2).maximum(&x.to_device(d))]);
+        check(&d, "two parts", |d| vec![&part(d, 1) * &part(d, 2).reshape(&[1, 7])]);
+        check(&d, "part of a pending result", |d| {
+            vec![&x.to_device(d) + &(&all.to_device(d) * 2.0).narrow(0, 7, 7).reshape(&[7, 1])]
+        });
+    }
+}
+
+/// The first elements of a narrow type convert without a copy of them, which was a launch more for each number read.
+#[test]
+fn first_elements_convert_where_they_are() {
+    let (_one, devices) = devices();
+    for d in devices {
+        let x = Tensor::randn(&[300], &mut Rng::new(6), &d);
+        for ty in [DType::Bool, DType::U8, DType::F16, DType::BF16] {
+            let y = if ty == DType::U8 { (&x.abs() * 20.0).to_dtype(ty) } else { x.to_dtype(ty) };
+            let whole = bits(&y.to_dtype(DType::F32));
+            for (at, n) in [(0, 1), (0, 3), (0, 4), (0, 129), (4, 5), (1, 2), (299, 1)] {
+                let before = d.fusion_counts().unwrap().single;
+                let old = d.set_fusion(Fusion::Wait);
+                let part = y.narrow(0, at, n).to_dtype(DType::F32);
+                let copies = d.fusion_counts().unwrap().single - before;
+                let got = bits(&part);
+                d.set_fusion(old);
+                assert_eq!(got, whole[at..at + n], "{n} from {at} of {ty:?} on {d:?}");
+                assert!(at > 0 || copies == 0, "{n} of {ty:?} on {d:?} were copied");
+            }
+        }
+    }
+}
+
 #[test]
 fn reductions_take_the_chain_before_them() {
     let (_one, devices) = devices();

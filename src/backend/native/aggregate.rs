@@ -44,7 +44,7 @@ fn defined(name: &str, stored: Stored, op: Statistic, rows: bool) -> String {
 
 /// The kernel that reads the elements of `s`.
 pub(super) fn text(name: &str, s: &Aggregate) -> String {
-    let first = passes(s, 16)[0];
+    let first = passes(s, 16, false)[0];
     defined(name, first.stored, s.op, first.rows)
 }
 
@@ -74,7 +74,7 @@ impl Native {
             _ => Stored::Bytes,
         };
         let mut from: Option<Buf> = None;
-        for pass in passes(s, side) {
+        for pass in passes(s, side, !self.0.driver.slow_memory()) {
             let Pass { stored, rows, parts, n, chunk, cut, side, inner, .. } = pass;
             let at = (stored as usize * Statistic::ALL.len() + s.op as usize) * 2 + rows as usize;
             let index = match (first, &from) {

@@ -312,6 +312,21 @@ fn read_chunks<T: Send>(words: usize, out: &mut [T], size: usize, f: impl Fn(usi
     threads::run(len.div_ceil(size), |i| f(i, unsafe { out.part(i * size, size.min(len - i * size)) }));
 }
 
+/// Asks for the memory 1 KiB after `x`, a line of the cache at a time. The processor also does it by itself, but not far
+/// enough: the sum of 2^24 numbers by 10 threads takes 0.60 ms instead of 0.72, the same from 512 to 2048 bytes ahead.
+/// In what the caches hold it only costs.
+#[inline(always)]
+fn ask_ahead<T>(x: &[T]) {
+    #[cfg(target_arch = "x86_64")]
+    for at in (0..size_of_val(x)).step_by(64) {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: every x86-64 has SSE, and an address that cannot be read is not an error for this instruction.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(x.as_ptr().cast::<i8>().wrapping_add(at + 1024)) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = x;
+}
+
 /// Converts `len` elements between types of `size_of` 1, 2 or 4, in chunks.
 fn convert<A: Pod + Sync, B: Pod + Send>(
     a: &Buf,
@@ -335,6 +350,22 @@ fn fold_i32(
     f: impl Fn(i32, i32) -> i32 + Sync,
 ) -> Buf {
     let a = view::<i32>(a);
+    let far = a.len() >= UNCACHED;
+    // `first` changes nothing, so every lane may start from it.
+    let line = |x: &[i32]| {
+        let mut all = [first; 16];
+        let (blocks, rest) = x.as_chunks::<64>();
+        for block in blocks {
+            if far {
+                ask_ahead(block);
+            }
+            for part in block.as_chunks::<16>().0 {
+                all.iter_mut().zip(part).for_each(|(m, &x)| *m = f(*m, x));
+            }
+        }
+        let one = rest.iter().fold(first, |m, &x| f(m, x));
+        all.into_iter().fold(one, &f)
+    };
     typed(outer * inner, |out: &mut [i32]| {
         if out.is_empty() {
             return;
@@ -342,7 +373,7 @@ fn fold_i32(
         let body = |start: usize, c: &mut [i32]| {
             if inner == 1 {
                 for (i, o) in c.iter_mut().enumerate() {
-                    *o = a[(start + i) * n..][..n].iter().fold(first, |m, &x| f(m, x));
+                    *o = line(&a[(start + i) * n..][..n]);
                 }
                 return;
             }

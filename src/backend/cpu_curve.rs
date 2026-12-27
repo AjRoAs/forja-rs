@@ -17,6 +17,9 @@ pub(super) const BLOCK: usize = 1024;
 /// Results of so many bytes do not fit in the caches together with what they are made of. They are written around them, which saves
 /// reading the memory that is about to be overwritten: a third of the traffic of `y = f(x)`.
 const STREAM: usize = 12 << 20;
+/// The same for what is read and written together, where a loop knows it: a thread per core has a bit less than the 34 MiB
+/// of caches of a Ryzen AI 9 HX 370.
+const HELD: usize = 34 << 20;
 /// After [`stream`], before other threads are told: orders those writes before the next ones.
 #[inline]
 pub(crate) fn settle() {
@@ -63,6 +66,12 @@ pub(crate) fn for_blocks<T: Pod + Send>(
     for_blocks_worth(out, row, 0, f)
 }
 
+/// [`for_blocks`] of one row where reading `read` bytes takes longer than what is done with them.
+pub(crate) fn for_blocks_reading<T: Pod + Send>(out: &mut [T], read: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let around = size_of_val(out) + read > HELD;
+    for_blocks_around(out, 1, 0, around, f)
+}
+
 /// [`for_blocks`] where an element takes about `cost` picoseconds.
 fn for_blocks_worth<T: Pod + Send>(
     out: &mut [T],
@@ -70,7 +79,19 @@ fn for_blocks_worth<T: Pod + Send>(
     cost: usize,
     f: impl Fn(usize, &mut [T]) + Sync,
 ) {
-    let around = cfg!(target_arch = "x86_64") && size_of::<T>() <= 4 && size_of_val(out) >= STREAM;
+    let around = size_of_val(out) >= STREAM;
+    for_blocks_around(out, row, cost, around, f)
+}
+
+/// [`for_blocks_worth`] that writes around the caches or not.
+fn for_blocks_around<T: Pod + Send>(
+    out: &mut [T],
+    row: usize,
+    cost: usize,
+    around: bool,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let around = around && cfg!(target_arch = "x86_64") && size_of::<T>() <= 4;
     for_rows_worth(out, row, cost, |start, chunk| {
         let mut near = [0.0f32; BLOCK];
         let line = if row == 1 { chunk.len() } else { row };

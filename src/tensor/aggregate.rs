@@ -24,6 +24,12 @@ impl Tensor {
         Some([part(0, self.dtype()), part(1, second)])
     }
 
+    /// Both results of [`Tensor::aggregated_both`] one after the other, for statistics in the type of this tensor.
+    pub(super) fn aggregated_together(&self, op: Statistic, d: usize, by: f32) -> Option<Tensor> {
+        let (buf, shape, dtype) = self.aggregate_buffer(op, d, by, true)?;
+        Some(Tensor::typed_leaf(self.device(), buf, vec![2 * numel(&shape)], dtype, false))
+    }
+
     fn aggregate_buffer(&self, op: Statistic, d: usize, by: f32, both: bool) -> Option<(Buf, Vec<usize>, DType)> {
         let (outer, n, inner) = self.split_at_axis(d);
         let from = self.dtype();

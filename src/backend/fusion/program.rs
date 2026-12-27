@@ -101,7 +101,7 @@ fn other(to: DType) -> DType {
 
 /// The launch that reads the elements. What tells kernels apart does not depend on the device.
 fn first(s: &Aggregate) -> crate::backend::aggregate::Pass {
-    crate::backend::aggregate::passes(s, 16)[0]
+    crate::backend::aggregate::passes(s, 16, false)[0]
 }
 
 impl Program {

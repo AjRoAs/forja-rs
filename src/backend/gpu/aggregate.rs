@@ -44,7 +44,8 @@ fn empty(op: Statistic, whole: bool) -> &'static str {
     }
 }
 
-/// Statements that join state `t` to `s`.
+/// Statements that join state `t` to `s`. The extremes choose instead of jumping: with an `if` for each element the
+/// maximum of 2^24 took 175 us of an RTX 5060 Ti, and the sum 160.
 fn joined(op: Statistic, whole: bool) -> &'static str {
     use Statistic::*;
     match (op, whole) {
@@ -53,25 +54,29 @@ fn joined(op: Statistic, whole: bool) -> &'static str {
         (Prod, _) => "s.x *= t.x;",
         (Max, true) => "s.x = max(s.x, t.x);",
         (Min, true) => "s.x = min(s.x, t.x);",
-        (Max, false) => "if (!no_number(s.x) && (t.x > s.x || no_number(t.x))) { s.x = t.x; }",
-        (Min, false) => "if (!no_number(s.x) && (t.x < s.x || no_number(t.x))) { s.x = t.x; }",
-        (NanMax, _) => "if (!no_number(t.x) && (t.x > s.x || no_number(s.x))) { s.x = t.x; }",
-        (NanMin, _) => "if (!no_number(t.x) && (t.x < s.x || no_number(s.x))) { s.x = t.x; }",
+        (Max, false) => "s.x = select(s.x, t.x, !no_number(s.x) & ((t.x > s.x) | no_number(t.x)));",
+        (Min, false) => "s.x = select(s.x, t.x, !no_number(s.x) & ((t.x < s.x) | no_number(t.x)));",
+        (NanMax, _) => "s.x = select(s.x, t.x, !no_number(t.x) & ((t.x > s.x) | no_number(s.x)));",
+        (NanMin, _) => "s.x = select(s.x, t.x, !no_number(t.x) & ((t.x < s.x) | no_number(s.x)));",
         (ArgMax, true) => {
-            "if (t.at != NONE && (s.at == NONE || t.x > s.x || (t.x == s.x && t.at < s.at))) { s = t; }"
+            "let take = (t.at != NONE) & ((s.at == NONE) | (t.x > s.x) | ((t.x == s.x) & (t.at < s.at)));
+    s.x = select(s.x, t.x, take); s.at = select(s.at, t.at, take);"
         }
         (ArgMin, true) => {
-            "if (t.at != NONE && (s.at == NONE || t.x < s.x || (t.x == s.x && t.at < s.at))) { s = t; }"
+            "let take = (t.at != NONE) & ((s.at == NONE) | (t.x < s.x) | ((t.x == s.x) & (t.at < s.at)));
+    s.x = select(s.x, t.x, take); s.at = select(s.at, t.at, take);"
         }
         (ArgMax, false) => {
             "let nan = no_number(t.x); let was = no_number(s.x);
-    let same = select(!was && t.x == s.x, was, nan);
-    if (t.at != NONE && (s.at == NONE || (nan && !was) || (!nan && !was && t.x > s.x) || (same && t.at < s.at))) { s = t; }"
+    let same = select(!was & (t.x == s.x), was, nan);
+    let take = (t.at != NONE) & ((s.at == NONE) | (nan & !was) | (!nan & !was & (t.x > s.x)) | (same & (t.at < s.at)));
+    s.x = select(s.x, t.x, take); s.at = select(s.at, t.at, take);"
         }
         (ArgMin, false) => {
             "let nan = no_number(t.x); let was = no_number(s.x);
-    let same = select(!was && t.x == s.x, was, nan);
-    if (t.at != NONE && (s.at == NONE || (nan && !was) || (!nan && !was && t.x < s.x) || (same && t.at < s.at))) { s = t; }"
+    let same = select(!was & (t.x == s.x), was, nan);
+    let take = (t.at != NONE) & ((s.at == NONE) | (nan & !was) | (!nan & !was & (t.x < s.x)) | (same & (t.at < s.at)));
+    s.x = select(s.x, t.x, take); s.at = select(s.at, t.at, take);"
         }
         (Var, _) => {
             "let n = s.c + t.c; let d = t.x - s.x;
@@ -130,7 +135,19 @@ pub(super) struct Elements {
     pub functions: String,
 }
 
-pub(super) fn source(op: Statistic, pass: &Pass, computed: Option<&Elements>) -> String {
+/// The type that the last pass of `s` writes by itself, if it is a narrow one: a team has the lines of whole words. A
+/// conversion after it was another launch, 6 us on an RTX 5060 Ti.
+fn packs(s: &Aggregate, pass: &Pass) -> Option<DType> {
+    let per = match s.to {
+        DType::Bool => 4,
+        DType::F16 | DType::BF16 => 2,
+        _ => return None,
+    };
+    let fits = pass.rows && !pass.raw && !s.op.is_position() && Pass::lines(s.op).is_multiple_of(per);
+    fits.then_some(s.to)
+}
+
+pub(super) fn source(op: Statistic, pass: &Pass, packed: Option<DType>, computed: Option<&Elements>) -> String {
     let Pass { stored, rows, aligned, .. } = *pass;
     let whole = matches!(stored, Stored::I32 | Stored::Bytes | Stored::IntStates);
     let states = matches!(stored, Stored::States | Stored::IntStates);
@@ -218,8 +235,19 @@ pub(super) fn source(op: Statistic, pass: &Pass, computed: Option<&Elements>) ->
         }
         _ => format!("o[i] = {value};"),
     };
-    s += &format!("fn finish(i: u32, s: State) {{ {write} }}\n");
-    if rows { s + &rows_main(op, pass, states, computed.is_some()) } else { s + &columns_main(states) }
+    if let Some(to) = packed {
+        let bits = match to {
+            DType::F16 => format!("f16_bits({value})"),
+            DType::BF16 => format!("bf16_bits({value})"),
+            _ => value,
+        };
+        s += HALF_FN;
+        s += &format!("fn bits(s: State) -> u32 {{ return {bits}; }}\n");
+    } else {
+        s += &format!("fn finish(i: u32, s: State) {{ {write} }}\n");
+    }
+    let per = packed.map(|to| if to == DType::Bool { 4 } else { 2 });
+    if rows { s + &rows_main(op, pass, states, per, computed.is_some()) } else { s + &columns_main(states) }
 }
 
 /// Values that an item asks for before it uses the first. One by one it waited for each: the sum of 1024 rows of 384 took
@@ -257,16 +285,27 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) t:
     )
 }
 
-fn rows_main(op: Statistic, pass: &Pass, states: bool, computed: bool) -> String {
+/// With `packed`, so many results share a word.
+fn rows_main(op: Statistic, pass: &Pass, states: bool, packed: Option<usize>, computed: bool) -> String {
     let (lines, per) = (Pass::lines(op), pass.stored.per());
     let group = items(pass);
     let each = per / 4;
     let [kind, keep, open] = kept(op.state());
     let read = if states {
-        "for (var j = t; j < len; j += team) {
-                s = join(s, state_at((line / inner * n + first + j) * inner + line % inner));
-            }"
-        .to_string()
+        // As in `columns_main`: one by one, the 4096 states of a long line took 12 us of an RTX 5060 Ti and not 6.
+        let each = |code: &dyn Fn(usize) -> String| (0..AHEAD).map(code).collect::<Vec<_>>().join("\n                ");
+        let loads = each(&|k| format!("let w{k} = state_at(base + (j + {k}u * team) * inner);"));
+        let joins = each(&|k| format!("s = join(s, w{k});"));
+        format!(
+            "let base = (line / inner * n + first) * inner + line % inner;
+            var j = t;
+            for (; j + {}u * team < len; j += {AHEAD}u * team) {{
+                {loads}
+                {joins}
+            }}
+            for (; j < len; j += team) {{ s = join(s, state_at(base + j * inner)); }}",
+            AHEAD - 1
+        )
     } else if !pass.aligned {
         "let base = (line / inner * n + first) * inner + line % inner;
             for (var j = t; j < len; j += team) { s = add(s, at(base + j * inner), first + j, 1.0 / (s.c + 1.0)); }"
@@ -322,8 +361,24 @@ fn rows_main(op: Statistic, pass: &Pass, states: bool, computed: bool) -> String
             s = join(join(l0, l1), join(l2, l3));"
         )
     };
+    let (shared, write, last) = match packed {
+        None => (String::new(), "finish(head + t, s);", String::new()),
+        Some(per) => {
+            let word = (1..per).map(|e| format!(" | w[at + {e}u] << {}u", 32 / per * e)).collect::<String>();
+            let last = format!(
+                "
+    workgroupBarrier();
+    if (t < {}u && head + {per}u * t < p[0]) {{
+        let at = ours + {per}u * t;
+        o[(head + {per}u * t) / {per}u] = w[at]{word};
+    }}",
+                lines / per
+            );
+            (format!("var<workgroup> w: array<u32, {}>;\n", lines * group), "w[ours + t] = bits(s);", last)
+        }
+    };
     format!(
-        "alias Kept = {kind};
+        "{shared}alias Kept = {kind};
 fn keep(s: State) -> Kept {{ return {keep}; }}
 fn open(k: Kept) -> State {{ return {open}; }}
 var<workgroup> r: array<Kept, {}>;
@@ -354,8 +409,8 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) lo
     if (t < {lines}u && head + t < p[0]) {{
         var s = open(r[ours + t]);
         for (var e = 1u; e < side; e++) {{ s = join(s, open(r[ours + t + e * side * {lines}u])); }}
-        finish(head + t, s);
-    }}
+        {write}
+    }}{last}
 }}",
         lines * group
     )
@@ -379,7 +434,8 @@ impl Gpu {
             return None;
         }
         let mut from: Option<Buf> = None;
-        for pass in passes(s, SIDE) {
+        let mut written = None;
+        for pass in passes(s, SIDE, true) {
             let groups = pass.groups(s.op, items(&pass));
             let across = groups.min(MAX_GROUPS);
             let size = [across as u32, groups.div_ceil(across) as u32, 1];
@@ -387,9 +443,14 @@ impl Gpu {
                 return None;
             }
             let Pass { stored, rows, parts, n, chunk, cut, side, aligned, raw: states, inner } = pass;
-            let key = format!("agg_{stored:?}_{:?}_{rows}_{aligned}_{states}_{}", s.op, items(&pass));
+            // The kernels of chains do not say what they are for, and those only end in 32 bits.
+            written = packs(s, &pass);
+            let to = written.map_or(String::new(), |to| format!("_{to:?}"));
+            let key = format!("agg_{stored:?}_{:?}_{rows}_{aligned}_{states}_{}{to}", s.op, items(&pass));
             let words = if states {
                 parts * s.op.state()
+            } else if let Some(to) = written {
+                to.words(parts)
             } else {
                 parts * (1 + s.both as usize)
             };
@@ -397,19 +458,19 @@ impl Gpu {
             p[5] = s.by.to_bits();
             p.extend([f32::INFINITY.to_bits(), 0x7fc0_0000, across as u32]);
             from = Some(match (&from, first) {
-                (Some(states), _) => self.run(&key, || source(s.op, &pass, None), &[raw(states)], p, words, size),
+                (Some(states), _) => self.run(&key, || source(s.op, &pass, written, None), &[raw(states)], p, words, size),
                 (None, Some((key, chain))) => {
                     p.extend(more);
                     let inputs: Vec<&wgpu::Buffer> = inputs.iter().map(|b| raw(b)).collect();
                     self.run(key, chain, &inputs, p, words, size)
                 }
-                (None, None) => self.run(&key, || source(s.op, &pass, None), &[raw(inputs[0])], p, words, size),
+                (None, None) => self.run(&key, || source(s.op, &pass, written, None), &[raw(inputs[0])], p, words, size),
             });
         }
         let y = from?;
         let lane = s.to.lane();
         // One 0 or 1 is the same word as `Bool`.
         let one = s.to == DType::Bool && s.lines() == 1;
-        if s.op.is_position() || s.to == lane || one { Some(y) } else { Some(self.cast(&y, lane, s.to, s.lines())) }
+        if written.is_some() || s.op.is_position() || s.to == lane || one { Some(y) } else { Some(self.cast(&y, lane, s.to, s.lines())) }
     }
 }

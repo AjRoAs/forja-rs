@@ -305,7 +305,7 @@ pub(crate) fn fits(name: &str, inputs: &[usize], params: &[u32], out: usize) -> 
 
 mod host {
     use super::Test;
-    use crate::backend::cpu::curve::for_blocks;
+    use crate::backend::cpu::curve::{for_blocks, for_blocks_reading};
     use crate::backend::simd::widest_fma;
     #[allow(unused_imports)]
     use std::prelude::v1::*;
@@ -363,13 +363,13 @@ mod host {
     widest_fma!(flip_best, flip_of, (a: &[u32], c: u32, out: &mut [u32]));
 
     pub(super) fn words(k: usize, a: &[u32], b: &[u32], out: &mut [u32]) {
-        for_blocks(out, 1, |at, o| {
+        for_blocks_reading(out, 2 * size_of_val(a), |at, o| {
             let end = at + o.len();
             bits_best(k, &a[at..end], &b[at..end], o)
         });
     }
     pub(super) fn flip(a: &[u32], c: u32, out: &mut [u32]) {
-        for_blocks(out, 1, |at, o| flip_best(&a[at..at + o.len()], c, o));
+        for_blocks_reading(out, size_of_val(a), |at, o| flip_best(&a[at..at + o.len()], c, o));
     }
 
     pub(super) fn to_floats(a: &[u32], out: &mut [u32]) {

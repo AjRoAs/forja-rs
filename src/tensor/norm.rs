@@ -81,12 +81,21 @@ impl Tensor {
             return None;
         }
         let x = self.detach();
-        let [var, mean] = x.reshape(&[n, c, inner]).aggregated_both(Statistic::Var, 2, inner as f32)?;
+        let both = x.reshape(&[n, c, inner]).aggregated_together(Statistic::Var, 2, inner as f32)?;
+        let scale_now = scale.detach();
         // Those of the whole channel from those of its `n` parts of the same size.
-        let var = (&var.mean_axis(0) + &mean.var_axes(&[0])).reshape(&[c]);
-        let mean = mean.mean_axis(0).reshape(&[c]);
-        let inv = (&var + eps).sqrt().recip();
-        let y = x.channel_affine(&mean, &(&inv * &scale.detach()), &shift.detach());
+        let moments = channels::Moments::of(&both, n, &scale_now, eps);
+        let [mean, var, inv, by] = match &moments {
+            Some(all) => [0, 1, 2, 3].map(|i| all.part(i)),
+            None => {
+                let [var, mean] = [0, n * c].map(|at| both.narrow(0, at, n * c).reshape(&[n, c]));
+                let var = (&var.mean_axis(0) + &mean.var_axes(&[0])).reshape(&[c]);
+                let inv = (&var + eps).sqrt().recip();
+                let by = &inv * &scale_now;
+                [mean.mean_axis(0).reshape(&[c]), var, inv, by]
+            }
+        };
+        let y = x.channel_affine(&mean, &by, &shift.detach());
         let parents = [self, scale, shift];
         if NO_GRAD.get() || !parents.iter().any(|t| t.0.requires_grad) {
             return Some([y, mean, var]);
@@ -96,7 +105,8 @@ impl Tensor {
             // With z = (x - mean) / std and h = g scale, per channel:
             // x: (h - mean(h) - z mean(h z)) / std, scale: sum(g z), shift: sum(g).
             let count = (n * inner) as f32;
-            if let Some([gx, gz, g1]) = channel_slopes(&p[0], g, [&m, &inv, &p[1]], wanted[0]) {
+            let known = moments.as_ref().and_then(|all| all.slopes(&p[0], g, wanted[0]));
+            if let Some([gx, gz, g1]) = known.or_else(|| channel_slopes(&p[0], g, [&m, &inv, &p[1]], wanted[0])) {
                 return vec![gx, gz.filter(|_| wanted[1]), g1.filter(|_| wanted[2])];
             }
             let zero = Tensor::zeros(&[c], g.device());

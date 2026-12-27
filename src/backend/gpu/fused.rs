@@ -102,7 +102,7 @@ pub(super) fn source(p: &Program) -> String {
     if let Some(f) = &p.fold {
         let element = format!("fn element(i: u32) -> {} {{\n{}}}\n", wgsl(f.from), p.element(&Wgsl(PARAMS)));
         let given = Elements { reads: names.clone(), functions: functions + &element };
-        return aggregate::source(f.op, &passes(f, aggregate::SIDE)[0], Some(&given));
+        return aggregate::source(f.op, &passes(f, aggregate::SIDE, true)[0], None, Some(&given));
     }
     s + &functions + &elementwise_in(WIDE_GROUP, "u32", &reads, &p.body(&Wgsl(2)))
 }

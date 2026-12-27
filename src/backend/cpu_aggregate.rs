@@ -85,7 +85,11 @@ fn finish(op: Statistic, s: State, by: f32) -> f32 {
 /// Folds a block in lanes, 4 registers at a time. A macro and not a function with closures, which
 /// may be compiled for fewer instructions than their caller.
 macro_rules! lanes {
-    ($x:expr, $start:expr, |$l:ident, $v:ident| $step:expr, |$a:ident, $b:ident| $join:expr) => {{
+    ($x:expr, $start:expr, |$l:ident, $v:ident| $step:expr, |$a:ident, $b:ident| $join:expr) => {
+        lanes!(false, $x, $start, |$l, $v| $step, |$a, $b| $join)
+    };
+    // With `far`, for the first reading of what is not in the caches.
+    ($far:expr, $x:expr, $start:expr, |$l:ident, $v:ident| $step:expr, |$a:ident, $b:ident| $join:expr) => {{
         if $x.len() < 2 * LANES {
             // Joining the lanes would take longer than this.
             let mut one = $start;
@@ -98,6 +102,9 @@ macro_rules! lanes {
         let mut all = [[$start; LANES]; 4];
         let (blocks, rest) = $x.as_chunks::<{ 4 * LANES }>();
         for block in blocks {
+            if $far {
+                ask_ahead(block);
+            }
             for (k, lanes) in all.iter_mut().enumerate() {
                 for i in 0..LANES {
                     let ($l, $v) = (lanes[i], block[k * LANES + i]);
@@ -161,32 +168,32 @@ fn has_nan(x: &[f32]) -> bool {
     most > f32::INFINITY.to_bits()
 }
 
-/// The state of the block `x`, whose first element is number `at` of its line.
+/// The state of the block `x`, whose first element is number `at` of its line. With `far`, it comes from memory.
 #[inline(always)]
 #[allow(clippy::eq_op)]
-fn block_of<const FMA: bool>(op: Statistic, x: &[f32], by: f32, at: usize, out: &mut State) {
+fn block_of<const FMA: bool>(op: Statistic, x: &[f32], by: f32, at: usize, far: bool, out: &mut State) {
     let mut y = State { x: 0.0, s: 0.0, c: 0.0, at };
     match op {
-        Statistic::Sum => y.x = lanes!(x, 0.0f32, |l, v| l + v, |a, b| a + b),
-        Statistic::Norm1 => y.x = lanes!(x, 0.0f32, |l, v| l + v.abs(), |a, b| a + b),
-        Statistic::Norm2 => y.x = lanes!(x, 0.0f32, |l, v| fused::<FMA>(v, v, l), |a, b| a + b),
+        Statistic::Sum => y.x = lanes!(far, x, 0.0f32, |l, v| l + v, |a, b| a + b),
+        Statistic::Norm1 => y.x = lanes!(far, x, 0.0f32, |l, v| l + v.abs(), |a, b| a + b),
+        Statistic::Norm2 => y.x = lanes!(far, x, 0.0f32, |l, v| fused::<FMA>(v, v, l), |a, b| a + b),
         Statistic::NormP if by == 3.0 => {
-            y.x = lanes!(x, 0.0f32, |l, v| fused::<FMA>(v * v, v.abs(), l), |a, b| a + b)
+            y.x = lanes!(far, x, 0.0f32, |l, v| fused::<FMA>(v * v, v.abs(), l), |a, b| a + b)
         }
         Statistic::NormP if by == 4.0 => {
-            y.x = lanes!(x, 0.0f32, |l, v| fused::<FMA>(v * v, v * v, l), |a, b| a + b)
+            y.x = lanes!(far, x, 0.0f32, |l, v| fused::<FMA>(v * v, v * v, l), |a, b| a + b)
         }
         Statistic::NormP => y.x = x.iter().map(|v| v.abs().powf(by)).sum(),
-        Statistic::Prod => y.x = lanes!(x, 1.0f32, |l, v| l * v, |a, b| a * b),
+        Statistic::Prod => y.x = lanes!(far, x, 1.0f32, |l, v| l * v, |a, b| a * b),
         Statistic::Max | Statistic::NanMax | Statistic::ArgMax | Statistic::LogSumExp => {
-            y.x = lanes!(x, f32::NEG_INFINITY, |l, v| if v > l { v } else { l }, |a, b| if b > a { b } else { a })
+            y.x = lanes!(far, x, f32::NEG_INFINITY, |l, v| if v > l { v } else { l }, |a, b| if b > a { b } else { a })
         }
         Statistic::Min | Statistic::NanMin | Statistic::ArgMin => {
-            y.x = lanes!(x, f32::INFINITY, |l, v| if v < l { v } else { l }, |a, b| if b < a { b } else { a })
+            y.x = lanes!(far, x, f32::INFINITY, |l, v| if v < l { v } else { l }, |a, b| if b < a { b } else { a })
         }
         Statistic::Var => {
             y.c = x.len() as f32;
-            let m = lanes!(x, 0.0f32, |l, v| l + v, |a, b| a + b) / y.c;
+            let m = lanes!(far, x, 0.0f32, |l, v| l + v, |a, b| a + b) / y.c;
             y.s = lanes!(x, 0.0f32, |l, v| fused::<FMA>(v - m, v - m, l), |a, b| a + b);
             y.x = m;
         }
@@ -227,7 +234,7 @@ fn block_of<const FMA: bool>(op: Statistic, x: &[f32], by: f32, at: usize, out: 
     }
     *out = y;
 }
-widest_fma!(block_best, block_of, (op: Statistic, x: &[f32], by: f32, at: usize, out: &mut State));
+widest_fma!(block_best, block_of, (op: Statistic, x: &[f32], by: f32, at: usize, far: bool, out: &mut State));
 
 /// Folds `rows` lines of `width` columns, `step` apart, into a state per column: `x`, `s`, `c`.
 #[inline(always)]
@@ -401,11 +408,13 @@ fn sum_halves<const BRAIN: bool>(x: &[u16]) -> f32 {
 /// The state of a run of a line that starts at its element `at`.
 fn run<T: Source>(s: &Aggregate, x: &[T], at: usize, room: &mut [f32]) -> State {
     let mut all = none(s.op);
+    // Narrow types are opened in the caches.
+    let far = size_of::<T>() == 4 && s.lines() * s.n >= UNCACHED;
     for (i, block) in x.chunks(BLOCK).enumerate() {
         let mut one = all;
         match if s.op == Statistic::Sum { T::sum(block) } else { None } {
             Some(x) => one = State { x, s: 0.0, c: 0.0, at },
-            None => block_best(s.op, T::open(block, room), s.by, at + i * BLOCK, &mut one),
+            None => block_best(s.op, T::open(block, room), s.by, at + i * BLOCK, far, &mut one),
         }
         all = if i == 0 { one } else { join(s.op, all, one) };
     }
@@ -464,7 +473,9 @@ fn lines<T: Source, R: Send>(s: &Aggregate, a: &[T], out: &mut [R], done: impl F
     } else if n >= 2 * CHUNK {
         // Lines in parts, whose states are joined in order. One loop for all: starting one for each line took a third
         // of the time of 16 lines of a million.
-        let size = CHUNK.next_multiple_of(BLOCK);
+        // One thread joins the states, which come from the caches of the others: 2048 of them were 0.05 ms of the 0.70 of
+        // a sum of 2^24. The size depends on the line alone, and so does the rounding.
+        let size = (n / 256).clamp(CHUNK, 8 * CHUNK).next_multiple_of(BLOCK);
         let parts = n.div_ceil(size);
         let mut states = vec![none(s.op); out.len() * parts];
         read_chunks(words, &mut states, 1, |i, y| {

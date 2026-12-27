@@ -365,7 +365,16 @@ impl Fuser {
         let (sizes, [strides]) = collapse(shape, [strides]);
         let in_order = sizes.len() == 1 && (strides[0] == 1 || len == 1);
         let whole = in_order && lazy(b).is_none_or(|l| l.len == len);
-        Arg { buf: b.clone(), view: (!whole).then_some(View { offset: 0, sizes, strides }) }
+        if whole {
+            return Arg { buf: b.clone(), view: None };
+        }
+        // Of a run of a buffer that has not been copied, like a statistic per channel among others, the kernel reads
+        // the buffer. If that one is pending too, it is not time to compute it yet.
+        let ready = |b: &Buf| lazy(b).is_none_or(|l| l.ready.get().is_some());
+        let run = lazy(b).and_then(Lazy::pending).filter(|e| matches!(e.op, Op::Copy) && ready(&e.args[0].buf));
+        let from = run.and_then(|_| self.in_place(b));
+        let (buf, offset) = from.unwrap_or_else(|| (b.clone(), 0));
+        Arg { buf, view: Some(View { offset, sizes, strides }) }
     }
 
     /// Where the values of a view that has not been copied are, if they are next to each other.
@@ -374,6 +383,15 @@ impl Fuser {
         let from = &expr.args[0];
         let view = from.view.as_ref().filter(|v| in_a_row(&v.sizes, &v.strides))?;
         Some((self.force(&from.buf), view.offset))
+    }
+
+    /// A buffer that starts with the values of `b`, for kernels that are told how many to read: the first
+    /// ones of another buffer are not copied. Reading a number of a `Bool` or an `F16` took a kernel more.
+    fn start_of(&self, b: &Buf) -> Buf {
+        match self.in_place(b) {
+            Some((from, 0)) => from,
+            _ => self.force(b),
+        }
     }
 
     /// Computes `root`, which is pending, and what others hold of the chain that leads to it.
@@ -410,7 +428,16 @@ impl Fuser {
             node.finish(done.clone());
             return done;
         }
-        let bufs: Vec<Buf> = e.args.iter().map(|a| self.operand(a, counts)).collect();
+        // Alone, only copies and pairs start reading further on.
+        let anywhere = matches!(e.op, Op::Copy | Op::Pair(..));
+        let bufs = e.args.iter().map(|a| match (self.operand(a, counts), &a.view) {
+            (b, Some(v)) if v.offset > 0 && !anywhere => {
+                let last: usize = v.sizes.iter().zip(&v.strides).map(|(n, s)| (n - 1) * s).sum();
+                self.inner.gather(&b, &View { offset: v.offset, sizes: vec![last + 1], strides: vec![1] })
+            }
+            (b, _) => b,
+        });
+        let bufs: Vec<Buf> = bufs.collect();
         counts.single += 1;
         let done = self.single(e, node.len, &bufs);
         node.finish(done.clone());
@@ -723,7 +750,9 @@ impl Backend for Fuser {
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
         let words = matches!((from, to), (DType::F32, DType::I32) | (DType::I32, DType::F32));
         if !self.on() || !words || len == 0 {
-            return self.inner.cast(&self.force(a), from, to, len);
+            let narrow = matches!(from, DType::F16 | DType::BF16 | DType::U8 | DType::Bool);
+            let a = if narrow { self.start_of(a) } else { self.force(a) };
+            return self.inner.cast(&a, from, to, len);
         }
         self.defer(Op::Cast(to), vec![self.arg(a, &[len], &[1], len)], len)
     }
@@ -1060,6 +1089,9 @@ impl Backend for Fuser {
         self.inner.gated_delta(qkv.each_ref(), gates.each_ref(), &self.force(state), d)
     }
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
+        if std::ptr::eq(k, crate::backend::flags::to_floats()) {
+            return self.inner.custom(k, &[&self.start_of(inputs[0])], params, out_words);
+        }
         let bufs: Vec<Buf> = inputs.iter().map(|b| self.force(b)).collect();
         if k.name == "move_turn" && params[0] == 16 && self.on() {
             let args = vec![Arg { buf: bufs[0].clone(), view: None }];

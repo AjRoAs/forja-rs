@@ -245,8 +245,10 @@ mod plan {
         }
     }
 
-    /// The launches for `s` on a device with groups of `side * side` items.
-    pub(crate) fn passes(s: &Aggregate, side: usize) -> Vec<Pass> {
+    /// The launches for `s` on a device with groups of `side * side` items. With `bytes`, lines of bytes up to twice as
+    /// long go to teams of 16 items: those of 1024 take 12 us instead of 26 on an RTX 5060 Ti with Vulkan and 10 instead
+    /// of 18 with CUDA, but 265 instead of 238 on a Radeon 880M with HIP.
+    pub(crate) fn passes(s: &Aggregate, side: usize, bytes: bool) -> Vec<Pass> {
         let (mut stored, mut outer, mut n, mut inner) = (Stored::of(s.from), s.outer, s.n, s.inner);
         let mut all = Vec::new();
         loop {
@@ -265,7 +267,8 @@ mod plan {
             };
             let cut = n.div_ceil(chunk);
             // Items that read a few vectors each: with one, joining their states takes longer.
-            let team = if chunk <= 32 * per { 4 } else if chunk <= 512 * per { 8 } else { side };
+            let few = if bytes && stored == Stored::Bytes { 64 } else { 32 };
+            let team = if chunk <= few * per { 4 } else if chunk <= 512 * per { 8 } else { side };
             all.push(Pass {
                 stored,
                 rows,
@@ -304,8 +307,8 @@ mod plan {
                 for from in [DType::F32, DType::F16, DType::Bool] {
                     let op = if from == DType::Bool { Statistic::Any } else { Statistic::Var };
                     let s = Aggregate { op, from, to: from, outer, n, inner, by: 1.0, both: false };
-                    for side in [8, 16] {
-                        let all = passes(&s, side);
+                    for (side, bytes) in [(8, false), (16, false), (16, true)] {
+                        let all = passes(&s, side, bytes);
                         assert_eq!(all[0].n, n);
                         for (i, p) in all.iter().enumerate() {
                             assert!((p.cut - 1) * p.chunk < p.n && p.n <= p.cut * p.chunk, "{s:?} {p:?}");
