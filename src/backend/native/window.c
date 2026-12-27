@@ -155,6 +155,41 @@ KERNEL window_grid(GLOBAL float *o, GLOBAL const float *a, GLOBAL const float *b
     o[i] = in ? a[(idx)y * w + (idx)x] : 0;
 }
 
+// Inverse map of window_grid: stable grouping of rows keeps the sum deterministic.
+// Invalid samples share a sentinel row which window_untap never visits.
+KERNEL window_taps(GLOBAL idx *o, GLOBAL const float *a, Params p) {
+    ITEM;
+    idx h = PARAM(0), w = PARAM(1), count = PARAM(2), points = PARAM(3), how = PARAM(4) - 1;
+    idx pad = how / 2 % 3, align = how / 6, linear = how % 2, q = i % count, tap = i / count;
+    float y = window_pad(window_place(a[2 * q + 1], (float)h, align), (float)h, pad, align);
+    float x = window_pad(window_place(a[2 * q], (float)w, align), (float)w, pad, align);
+    float fy = linear ? F(floor)(y) : F(rint)(y), fx = linear ? F(floor)(x) : F(rint)(x);
+    float yy = fy + (float)(tap / 2), xx = fx + (float)(tap % 2);
+    idx row = count / points * h * w;
+    float share = 0;
+    if (yy >= 0 && yy < (float)h && xx >= 0 && xx < (float)w) {
+        row = (q / points * h + (idx)yy) * w + (idx)xx;
+        float ty = y - fy, tx = x - fx;
+        share = linear ? (tap / 2 ? ty : 1 - ty) * (tap % 2 ? tx : 1 - tx) : 1;
+    }
+    o[i] = PARAM(5) == 2 ? AS_BITS(share) : row;
+}
+
+// Native group_rows stores rows + 1 starts followed by tap indices. Read the
+// sample gradient in NCHW directly rather than materializing four copies.
+KERNEL window_untap(GLOBAL float *o, GLOBAL const float *g, GLOBAL const idx *groups,
+                    GLOBAL const float *shares, Params p) {
+    ITEM;
+    idx area = PARAM(0), channels = PARAM(1), points = PARAM(2);
+    idx plane = i / area, row = plane / channels * area + i % area;
+    float sum = 0;
+    for (idx j = groups[row]; j < groups[row + 1]; ++j) {
+        idx tap = groups[PARAM(4) + 1 + j];
+        sum += g[plane * points + tap % points] * shares[tap];
+    }
+    o[i] = sum;
+}
+
 #define WINDOW_NONE 0xFFFFFFFFu
 FN idx window_tap(float v, float size, idx pad, idx align) {
     v = window_pad(v, size, pad, align);

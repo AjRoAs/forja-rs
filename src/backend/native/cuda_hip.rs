@@ -1662,7 +1662,7 @@ mod tests {
             (&fft, entries(crate::backend::fft::embedded_ptx())),
             (&convolutions, own),
             (&movement, 29),
-            (&window, 13),
+            (&window, 15),
             (&sequences, entries(crate::backend::sequences::embedded_ptx())),
         ];
         for (source, kernels) in shared.into_iter().chain(one) {

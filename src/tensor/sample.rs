@@ -257,7 +257,8 @@ fn grid_direct(x: &Tensor, grid: &Tensor, mode: GridMode, padding: GridPadding, 
             }
         }
         // Several points add to a pixel: rows added in order, for the same bits every time.
-        if mode != GridMode::Cubic && i32::try_from(n * h * w).is_ok() {
+        if mode != GridMode::Cubic && i32::try_from(n * h * w).is_ok()
+            && (n * p) <= (u32::MAX as usize - n * h * w - 2) / 4 {
             let combos = if mode == GridMode::Linear { 4 } else { 1 };
             let taps = |what: u32| {
                 let params = [h as u32, w as u32, (n * p) as u32, p as u32, way, what];
@@ -267,7 +268,8 @@ fn grid_direct(x: &Tensor, grid: &Tensor, mode: GridMode, padding: GridPadding, 
                 // One more for those out of the image.
                 let (device, count, all) = (&g.device().0, combos * n * p, n * h * w + 1);
                 // A server keeps the groups in a form of its own.
-                let groups = if g.device().id().starts_with("gpu") { device.group(&rows, count, all) } else { None };
+                let local = matches!(g.device().id().split(':').next(), Some("gpu" | "cuda" | "hip" | "opencl"));
+                let groups = if local { device.group(&rows, count, all) } else { None };
                 let params = [h * w, c, p, n * p, all, count].map(|v| v as u32);
                 let sum = groups.and_then(|groups| {
                     device.custom(crate::backend::window::untap(), &[&g.0.buf, &groups, &shares], &params, x.len())

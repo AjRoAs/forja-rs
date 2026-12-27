@@ -240,10 +240,15 @@ pub(crate) fn rois() -> &'static Kernel {
 
 /// The gradient `[n, c, area]` of an image from that of its samples `[n, c, points]`, the groups that
 /// [`Backend::group`] makes of the rows of [`taps`], and their shares. Parameters `[area, c, points,
-/// n * points, rows, taps in all]`. Only for Vulkan, in `gpu/windows.rs`, whose groups it reads.
+/// n * points, rows, taps in all]`. Local kernels only: group layouts are backend-specific.
 pub(crate) fn untap() -> &'static Kernel {
     static K: OnceLock<Kernel> = OnceLock::new();
-    K.get_or_init(|| Kernel { name: "window_untap".into(), ..Kernel::default() })
+    K.get_or_init(|| Kernel {
+        name: "window_untap".into(),
+        c: Some(SOURCE.into()),
+        ptx: Some(PTX.into()),
+        ..Kernel::default()
+    })
 }
 
 /// Value `a[i] - param(0)` of the `param(1)` of `b`, or 0 where there is none.
@@ -339,12 +344,14 @@ pub(crate) fn grid() -> &'static Kernel {
 /// What each point of a grid `[n, points, 2]` reads of its image in [`grid`], for the way back: the rows of
 /// `[n * h * w, c]` or, if `weights`, how much of them. `[taps, n * points]`, with 1 tap for the nearest
 /// element and 4 bilinearly. Those out of the image go to a row of their own after all others: in one of
-/// the image, whoever adds it up would keep the rest waiting. Parameters `[h, w, n * points, points, way, 1 or, for weights, 2]`. Only for
-/// Vulkan: others compose it.
+/// the image, whoever adds it up would keep the rest waiting.
+/// Parameters `[h, w, n * points, points, way, 1 or, for weights, 2]`.
 pub(crate) fn taps() -> &'static Kernel {
     static K: OnceLock<Kernel> = OnceLock::new();
     K.get_or_init(|| Kernel {
         name: "window_taps".into(),
+        c: Some(SOURCE.into()),
+        ptx: Some(PTX.into()),
         wgsl: Some(Wgsl {
             output: "u32".into(),
             inputs: vec!["f32".into()],
