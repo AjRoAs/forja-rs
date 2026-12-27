@@ -57,6 +57,11 @@ struct Laid {
     dilation: [usize; 3],
 }
 
+/// Whether results are written four windows at a time: lines of a multiple of four of them.
+fn by_fours(line: usize, bytes: u64) -> bool {
+    line.is_multiple_of(4) && bytes.is_multiple_of(16)
+}
+
 impl Laid {
     /// Places from a window to the next on each axis, and from a position of the kernel to the next.
     fn steps(&self) -> [[usize; 3]; 2] {
@@ -91,13 +96,14 @@ impl Gpu {
             return None;
         }
         let out = self.alloc(to.words(c.n * c.out * c.plane()));
+        let fours = by_fours(wide, out.buf.as_ref()?.size());
         let places = laid.size.iter().product();
         let params = [c.out, lines, wide, tiles, laid.channels, places, lines1].into_iter();
         let params = params.chain(laid.steps().into_iter().flatten()).chain([laid.stored, wide_groups, strips]);
         let [k0, k1, k2] = laid.kernel;
         self.run_into(
-            &format!("{IMPLICIT}pixels_{down}_{across}_{k0}x{k1}x{k2}_{to:?}"),
-            || source(units, laid.kernel, to, false),
+            &format!("{IMPLICIT}pixels_{down}_{across}_{k0}x{k1}x{k2}_{to:?}{}", if fours { "_fours" } else { "" }),
+            || source(units, laid.kernel, to, false, fours),
             out.buf.as_ref()?,
             &[raw(a), raw(image)],
             params.map(|v| v as u32).collect(),
@@ -166,11 +172,12 @@ impl Gpu {
         let a = self.tiled_weights(weight, DType::F16, c, None)?;
         let len = c.n * c.out * plane;
         let out = self.alloc(to.words(len));
+        let fours = by_fours(plane, out.buf.as_ref()?.size());
         // One line with all the windows, whose pixels are one value apart and whose channels a plane.
         let params = [c.out, 1, plane, plane / T, c.c, plane * c.c, 1, 0, 0, 1, 0, 0, 0, plane, wide, strips];
         self.run_into(
-            &format!("{IMPLICIT}points_{down}_{across}_{to:?}"),
-            || source(units, [1; 3], to, true),
+            &format!("{IMPLICIT}points_{down}_{across}_{to:?}{}", if fours { "_fours" } else { "" }),
+            || source(units, [1; 3], to, true, fours),
             out.buf.as_ref()?,
             &[raw(&a), raw(x)],
             params.map(|v| v as u32).to_vec(),
@@ -279,9 +286,19 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
 /// Parameters: filters, lines of windows, windows of a line, its tiles, channels, pixels of an image, lines of a
 /// plane, then for each axis the pixels from a window to the next and from a position of the kernel to the next, and
 /// the channels from a pixel to the next, groups across a strip of windows, and strips.
-fn source(units: &Units, [k0, k1, k2]: [usize; 3], to: DType, points: bool) -> String {
+fn source(units: &Units, [k0, k1, k2]: [usize; 3], to: DType, points: bool, fours: bool) -> String {
     let ([down, across], lanes) = (units.block, units.subgroup);
-    let (out, narrow) = if to == DType::F16 { ("f16", "f16") } else { ("f32", "") };
+    let (out, narrow) = match (to == DType::F16, fours) {
+        (true, false) => ("f16", "f16"),
+        (true, true) => ("vec4<f16>", "vec4<f16>"),
+        (false, false) => ("f32", ""),
+        (false, true) => ("vec4<f32>", ""),
+    };
+    let (per, at, value) = if fours {
+        (4, "/ 4u", "vec4<f32>(w[e], w[e + 1u], w[e + 2u], w[e + 3u])")
+    } else {
+        (1, "", "w[e]")
+    };
     let mut s = format!(
         "enable f16;\nenable wgpu_cooperative_matrix;\n{}
 var<workgroup> w: array<f32, 256>;
@@ -341,14 +358,15 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
             s,
             "    coopStoreT(r{r}_{c}, &w[0], 16u);
     workgroupBarrier();
-    for (var e = t; e < 256u; e += {lanes}u) {{
+    for (var e = t * {per}u; e < 256u; e += {}u) {{
         let row = (id.y * {down}u + {r}u) * 16u + e / 16u;
         let x = j{c} % p[3] * 16u + e % 16u;
         if (row < p[0] && x < p[2] && group * {across}u + {c}u <= most) {{
-            o[((image * p[0] + row) * p[1] + line{c}) * p[2] + x] = {narrow}(w[e]);
+            o[(((image * p[0] + row) * p[1] + line{c}) * p[2] + x) {at}] = {narrow}({value});
         }}
     }}
-    workgroupBarrier();"
+    workgroupBarrier();",
+            lanes * per,
         )
         .unwrap();
     }
