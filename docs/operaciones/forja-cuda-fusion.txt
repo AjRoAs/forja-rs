@@ -31,22 +31,22 @@ act hard_swish	0.3483
 type f32 to f16	0.2671
 type f16 to f32	0.2824
 type f32 to i32	0.3550
-reduce sum all	0.1749
-reduce sum last axis	0.1735
-reduce sum first axis	0.1760
-reduce mean middle axis	0.1737
-reduce max last axis	0.1721
-reduce argmax last axis	0.1737
-reduce var last axis	0.1749
-reduce prod last axis	0.1719
-reduce norm L2 last axis	0.1727
-reduce logsumexp last axis	0.1739
+reduce sum all	0.1739
+reduce sum last axis	0.1705
+reduce sum first axis	0.1754
+reduce mean middle axis	0.1702
+reduce max last axis	0.1707
+reduce argmax last axis	0.1719
+reduce var last axis	0.1719
+reduce prod last axis	0.1704
+reduce norm L2 last axis	0.1694
+reduce logsumexp last axis	0.1731
 scan cumsum last axis	0.3550
 scan cumsum 16.8M	0.3471
-norm softmax	0.3568
-norm log_softmax	0.3497
-norm layer_norm	0.3523
-norm rms_norm	0.3495
+norm softmax	0.3504
+norm log_softmax	0.3496
+norm layer_norm	0.3457
+norm rms_norm	0.3471
 move transpose	0.5516
 move concat	0.6925
 move pad	0.5217
@@ -69,7 +69,7 @@ random uniform	0.1632
 random bernoulli	0.1616
 matmul 1024	0.1596
 act tanhshrink	0.3529
-norm softmax middle axis	0.8025
+norm softmax middle axis	0.6478
 index gather random	0.6613
 index scatter_add random	1.4345
 index scatter amax random	1.7643
@@ -123,7 +123,7 @@ pool max 2x2	0.6378
 pool max 3x3 stride 2	0.6306
 pool avg 2x2	0.6581
 pool global average	0.5169
-norm group_norm 32	1.5715
+norm group_norm 32	1.5645
 resize nearest x2	2.9163
 resize bilinear x2	2.9441
 resize bicubic x2	2.8692
@@ -196,16 +196,16 @@ math fmod	0.5086
 math remainder	0.5091
 math div_trunc	0.5077
 math logaddexp	0.5104
-logic equal	0.3529
-logic less or equal scalar	0.1999
-logic is_nan	0.2095
-logic is_finite	0.2066
-logic is_close	0.3623
-logic any	0.0317
-logic all	0.0314
-logic all last axis	0.0297
-logic and	0.1021
-logic not	0.0373
+logic equal	0.3391
+logic less or equal scalar	0.1985
+logic is_nan	0.1979
+logic is_finite	0.1980
+logic is_close	0.3568
+logic any	0.0304
+logic all	0.0285
+logic all last axis	0.0294
+logic and	0.0979
+logic not	0.0259
 act celu	0.3476
 act selu	0.3486
 act prelu	0.3619
@@ -233,8 +233,8 @@ int shift left	0.5100
 int shift right	0.5098
 int to f32	0.3562
 int to u8	0.1827
-int sum last axis	0.1722
-int max last axis	0.1721
+int sum last axis	0.1726
+int max last axis	0.1727
 int cumsum last axis	0.3549
 int sort last axis	1.0660
 f16 add	0.2617
@@ -243,10 +243,10 @@ f16 add scalar	0.1814
 f16 exp	0.1833
 f16 gelu	0.1830
 f16 silu	0.1833
-f16 sum last axis	0.0344
-f16 softmax	0.1831
-f16 layer_norm	0.1750
-f16 rms_norm	0.1762
+f16 sum last axis	0.0397
+f16 softmax	0.1790
+f16 layer_norm	0.1774
+f16 rms_norm	0.1787
 f16 transpose	1.2381
 f16 concat	1.7484
 f16 to f32	0.2825
@@ -257,10 +257,10 @@ bf16 add scalar	0.1785
 bf16 exp	0.1803
 bf16 gelu	0.1813
 bf16 silu	0.1805
-bf16 sum last axis	0.0397
-bf16 softmax	0.1782
-bf16 layer_norm	0.1782
-bf16 rms_norm	0.1781
+bf16 sum last axis	0.0374
+bf16 softmax	0.1790
+bf16 layer_norm	0.1763
+bf16 rms_norm	0.1771
 bf16 transpose	1.2386
 bf16 concat	1.7584
 bf16 to f32	0.2824
@@ -268,17 +268,17 @@ bf16 from f32	0.2620
 bf16 matmul 1024	0.0611
 bf16 matmul 2048	0.3684
 bf16 conv2d 3x3 2x320x64x64	0.4870
-reduce max all	0.1737
-reduce mean all	0.1738
-reduce min first axis	0.1755
-reduce argmin middle axis	0.1764
-reduce sum two axes	0.1778
-reduce max with indices	0.1743
-reduce nan_max	0.1758
-reduce norm L1 last axis	0.1716
-reduce norm L3 last axis	0.1718
+reduce max all	0.1740
+reduce mean all	0.1739
+reduce min first axis	0.1715
+reduce argmin middle axis	0.1772
+reduce sum two axes	0.1741
+reduce max with indices	0.1726
+reduce nan_max	0.1749
+reduce norm L1 last axis	0.1705
+reduce norm L3 last axis	0.1704
 reduce median last axis	1.1815
-reduce logsumexp first axis	0.1858
+reduce logsumexp first axis	0.1745
 scan cumsum middle axis	0.3654
 scan cumprod last axis	0.3561
 scan cummax last axis	0.8848
@@ -288,8 +288,8 @@ sort argsort last axis	1.0709
 sort sort descending middle axis	2.1516
 sort topk 5	1.0218
 sort unique 4M	1.0801
-norm normalize L2	0.5390
-reduce covariance	4.1144
+norm normalize L2	0.3502
+reduce covariance	1.9308
 index select middle axis	0.1700
 index select last axis	0.1934
 index copy middle axis	0.3440
@@ -316,9 +316,9 @@ make meshgrid 4096	0.1628
 make from host memory	12.0587
 random dropout	0.3530
 random categorical 4096x1024	0.0777
-norm batch_norm training	1.5613
-norm batch_norm inference	1.0648
-norm instance_norm	1.5692
+norm batch_norm training	1.5436
+norm batch_norm inference	1.0670
+norm instance_norm	1.5661
 norm local_response 5	5.8797
 pool max with indices 2x2	1.3523
 pool max_unpool 2x2	3.7514

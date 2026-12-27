@@ -31,22 +31,22 @@ act hard_swish	2.6002
 type f32 to f16	2.5100
 type f16 to f32	2.5082
 type f32 to i32	2.6056
-reduce sum all	2.4503
-reduce sum last axis	2.4312
-reduce sum first axis	2.4605
-reduce mean middle axis	2.4544
-reduce max last axis	2.4327
-reduce argmax last axis	2.4264
-reduce var last axis	2.4342
-reduce prod last axis	2.4347
-reduce norm L2 last axis	2.4325
-reduce logsumexp last axis	2.4361
+reduce sum all	0.1996
+reduce sum last axis	0.1935
+reduce sum first axis	0.2018
+reduce mean middle axis	0.1953
+reduce max last axis	0.2015
+reduce argmax last axis	0.1962
+reduce var last axis	0.1934
+reduce prod last axis	0.1921
+reduce norm L2 last axis	0.1932
+reduce logsumexp last axis	0.2024
 scan cumsum last axis	2.6080
 scan cumsum 16.8M	2.6044
-norm softmax	2.6033
-norm log_softmax	2.6159
-norm layer_norm	2.6272
-norm rms_norm	2.6098
+norm softmax	0.3773
+norm log_softmax	0.3787
+norm layer_norm	0.3808
+norm rms_norm	0.3774
 move transpose	2.9569
 move concat	2.9455
 move pad	2.6378
@@ -232,8 +232,8 @@ int shift left	0.5963
 int shift right	0.6023
 int to f32	0.4177
 int to u8	0.2473
-int sum last axis	0.2354
-int max last axis	0.2356
+int sum last axis	0.1964
+int max last axis	0.1933
 int cumsum last axis	0.4286
 int sort last axis	1.3590
 f16 add	0.3177
@@ -242,10 +242,10 @@ f16 add scalar	0.2500
 f16 exp	0.2427
 f16 gelu	0.2462
 f16 silu	0.2551
-f16 sum last axis	0.0937
-f16 softmax	0.2275
-f16 layer_norm	0.2267
-f16 rms_norm	0.2312
+f16 sum last axis	0.0707
+f16 softmax	0.2095
+f16 layer_norm	0.2048
+f16 rms_norm	0.2049
 f16 transpose	1.2332
 f16 concat	1.8920
 f16 to f32	0.3186
@@ -256,10 +256,10 @@ bf16 add scalar	0.2298
 bf16 exp	0.2296
 bf16 gelu	0.2308
 bf16 silu	0.2344
-bf16 sum last axis	0.0858
-bf16 softmax	0.2246
-bf16 layer_norm	0.2249
-bf16 rms_norm	0.2213
+bf16 sum last axis	0.0743
+bf16 softmax	0.2070
+bf16 layer_norm	0.2097
+bf16 rms_norm	0.2068
 bf16 transpose	1.1356
 bf16 concat	1.8545
 bf16 to f32	0.3242

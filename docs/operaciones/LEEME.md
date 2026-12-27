@@ -27,6 +27,8 @@ alternadas con PyTorch, que en ellas no mejoró su tiempo de la tabla. Otro prog
 programas de la RTX: `matmul scores`, LSTM de 1024 unidades y los dos gradientes de RNN-T. En CUDA y Vulkan, además,
 `grad cross_entropy`. Solo en Vulkan: `grad softmax`, GRU de 1024 y CTC de 5000 clases.
 
+**Reducciones salvo mediana, normas, lógica, sumas y máximos de enteros, sumas y normas de 16 bits, gradientes de `layer_norm` y `batch_norm`** (27-12-2026): mejor tiempo válido por modo de dos rondas `--final` en b8e5532 y una más en 8e81a1a en CPU y Radeon. `grad batch_norm` solo salió en las dos primeras (filtro corregido en 34fb0f6). Se conservan los datos anteriores donde faltó una medida válida, incluso si se pudo medir el otro modo. No se cuentan como medidas nuevas: de 54 filas se midieron 54 en CPU, HIP y Vulkan 880M, 51 en CUDA y OpenCL y 34 en Vulkan RTX. Otro programa ocupaba 15 GB de la RTX 5060 Ti. En los tres backends faltaron ambos gradientes y `local_response`; en Vulkan también faltaron reducciones y normas grandes. Las referencias son las de la tabla anterior.
+
 **Índices, movimiento, `make`, `elem where`, `greater` y `masked_fill`** en la CPU y la Radeon 880M (HIP y Vulkan): el mejor
 tiempo entre los de 6530ca4 y dos rondas del 27-12-2026 en 7c167d9. Ese día la máquina iba más lenta para todos, con la memoria
 de intercambio llena: por turnos, el programa del día anterior y PyTorch empeoraban igual. En la CPU, `move split` cambia mucho de una tanda a otra, porque la limita la memoria: de 0,59 a 0,80
