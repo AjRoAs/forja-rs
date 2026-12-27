@@ -133,11 +133,11 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
    - **Telemetría** de Intel, y de AMD en Windows.
    - **Sin ejecutar:** `apple-amx`, y los errores de memoria en Metal, DX12 y navegadores.
 14. **Donde otra librería va más rápida** ([tabla](OPERACIONES-LIBRERIAS.md), 25-12-2026; la meta se cuenta contra PyTorch):
-   - **Productos con pesos guardados contra ggml, en la RTX:** detrás en casi todos, 2,7 veces de media en CUDA y 1,7 en Vulkan. Esa media de CUDA es anterior a `stream.c` y hay que repetirla. Con 256 filas en CUDA, `Q8_0` tardaba 4 veces más y `f16` 4,9, más incluso que `f32` con TF32 (`t_3f53b140`).
+   - **Productos con pesos guardados contra ggml (3a0c1aa, 26-12):** detrás en casi todos en las GPU: 1,77 veces de media en CUDA, 1,72 en Vulkan sobre la RTX y 1,88 sobre la Radeon 880M; en la CPU, por delante (0,64). El 25-12 CUDA estaba en 2,70. Con 256 filas en CUDA, `Q8_0` tarda 1,7 veces más, y `f16` y `Q2K` 4,9 (`t_3f53b140`); en Vulkan sobre la RTX, `f16` 10,6 y `bf16` 7,1.
    - **JAX en CUDA:** gradientes que XLA junta en una pasada (`layer_norm`, `softmax`), GRU de 1024 y `svd` de 2048 y 4096.
    - **JAX en la CPU:** Adan y Lion (de 4,6 a 7 veces), `svd` de muchas matrices pequeñas (unas 3) y transponer `f16` y `bf16` (2,5).
    - **CuPy:** ordenar 4 millones (2,5 veces) y `solve`, `det` e `inverse` de 512 a 4096 (de 1,2 a 1,7).
-   - **Vulkan sobre la Radeon 880M (26-12):** detrás de ggml en 67 de 75 productos, 1,91 veces de media. Con 256 filas, `MXFP4` tarda 7,295 ms frente a 1,587 y `Q3K` 8,799 frente a 1,922.
+   - **Vulkan sobre la Radeon 880M (26-12):** detrás de ggml en 67 de 75 productos. Con 256 filas, `Q3K` tarda 8,02 ms frente a 1,772 y `MXFP4` 6,765 frente a 1,509.
    - **Burn en Vulkan sobre la Radeon 880M (26-12):** más rápido que forja en transponer y unir `f16` y `bf16` (de 4,6 a 9,5 veces), transponer `f32` (3,7), convolución por canales 7x7 en `f16` (4,5), convolución traspuesta 4x4 (4,3), atención (de 1,8 a 2,7) y `make zeros` y `full` (2,9). Los tiempos de forja son del 25-12 (6530ca4).
 
 ## Álgebra lineal, señal y visión: lo que falta

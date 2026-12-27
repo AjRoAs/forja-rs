@@ -82,7 +82,9 @@ python scripts/ops_ggml.py LLAMA_CPP target/release/examples/ggml cuda:0 cuda
   con pesos cuantizados, así que los resultados se comparan con un margen del 5 % del mayor. `MXFP4` en CUDA pasa de ese margen desde
   unas 30 filas (0,1 del mayor en una capa): sale como «distinto». Todo apunta a ggml, porque forja coincide con ggml en la CPU
   (5e-7) y en Vulkan (4e-3).
-- **Vulkan en la Radeon 880M:** ggml b13548 y forja (`c2f8bd4`) en `gpu:1`, ambos RADV GFX1150, dos rondas el 26-12-2026.
+- **Los tiempos de forja frente a ggml** son de `3a0c1aa` en los cuatro dispositivos, dos rondas el 26-12-2026 (`forja-ggml-*.txt` se borró antes). Los de
+  ggml b13548 son los mejores de esas rondas y de las del 25 y el 26-12.
+- **Vulkan en la Radeon 880M:** ggml y forja en `gpu:1`, ambos RADV GFX1150.
   `python scripts/ops_ggml.py LLAMA_CPP target/release/examples/ggml gpu:1 vulkan-880m`.
   En Burn (`vulkan-880m`, Mesa 25.2.8), cuatro comprobaciones de `grad conv2d` provocaron reinicios del anillo gráfico
   de amdgpu (`ring gfx_0.0.0 timeout`): 3×3 con 2×320×64×64 y 1×512×128×128, 1×1 con 16×256×56×56 y 3×3 dilatada
