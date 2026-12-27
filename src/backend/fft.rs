@@ -556,6 +556,11 @@ enum Step<'a, T> {
     Rows { plan: &'a Plan<T>, down: usize },
 }
 
+/// Points up to which one thread for each core, awake since the last loop, beats all of Rayon's: 64 signals of 1021 points took
+/// 0.057 ms instead of 0.097 with 10 cores, and one of 2^20, 0.71 instead of 0.87. With 2^22 there was no difference, and
+/// a longer STFT took 7 % more.
+const SHORT: usize = 1 << 21;
+
 impl<T: Num> Job<'_, T> {
     fn tasks(&self) -> usize {
         match self.step {
@@ -580,7 +585,12 @@ impl<T: Num> Job<'_, T> {
             let mut memory = Memory::default();
             (from..(from + least).min(all)).for_each(|i| T::work(self, i, &mut memory));
         };
-        threads::spread(all.div_ceil(least), |i| piece(i * least));
+        let pieces = all.div_ceil(least);
+        if points <= SHORT {
+            threads::run(pieces, |i| piece(i * least));
+        } else {
+            threads::spread(pieces, |i| piece(i * least));
+        }
     }
     /// `len` values of the result from `at` on.
     #[inline(always)]
