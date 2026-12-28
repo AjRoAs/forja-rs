@@ -10,7 +10,7 @@ use std::f32::consts::LN_2;
 impl Tensor {
     /// `curve` in one pass where the device has it. Else `f`, computed in `F32` without a graph, or `native` where the tensor computes in `F64`, with
     /// the gradient that `grad` gives from the input, the output and the gradient of the output.
-    fn closed(
+    fn closed<const SECOND: bool>(
         &self,
         curve: [Curve; 2],
         native: fn(f64) -> f64,
@@ -18,22 +18,22 @@ impl Tensor {
         grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
         if self.float_lane() == DType::F64 {
-            return self.native(native, move |x, y, g| {
+            return self.native::<SECOND>(native, move |x, y, g| {
                 x.times_slope(curve[1], [0.0; 3], g).unwrap_or_else(|| grad(x, y, g))
             });
         }
         if !self.dtype().is_float() {
-            return self.to_float().closed(curve, native, f, grad);
+            return self.to_float().closed::<SECOND>(curve, native, f, grad);
         }
         self.curved(curve[0], Some(curve[1]), &[], |x| {
             let y = no_grad(|| f(x));
-            Tensor::op(y.0.buf.clone(), y.0.shape.clone(), &[x], move |x, y, g| {
+            Tensor::rule::<SECOND>(y.0.buf.clone(), y.0.shape.clone(), DType::F32, &[x], move |x, y, g| {
                 vec![Some(grad(&x[0], y, g))]
             })
         })
     }
     /// The same for two inputs that broadcast.
-    fn closed2(
+    fn closed2<const SECOND: bool>(
         &self,
         rhs: &Tensor,
         pair: Pair,
@@ -43,7 +43,7 @@ impl Tensor {
         let (dtype, lane) = (self.promote(rhs), self.float_lane_with(rhs));
         let (a, b) = (self.to_dtype(lane), rhs.to_dtype(lane));
         let y = no_grad(|| a.paired(pair, &b).unwrap_or_else(|| f(&a, &b)));
-        let y = Tensor::typed_op(
+        let y = Tensor::rule::<SECOND>(
             y.0.buf.clone(),
             y.0.shape.clone(),
             lane,
@@ -65,7 +65,7 @@ impl Tensor {
     }
 
     pub fn tan(&self) -> Tensor {
-        self.closed(
+        self.closed::<TWICE>(
             [Curve::Tan, Curve::TanSlope],
             f64::tan,
             |x| &x.sin() / &x.cos(),
@@ -73,7 +73,7 @@ impl Tensor {
         )
     }
     pub fn asin(&self) -> Tensor {
-        self.closed(
+        self.closed::<TWICE>(
             [Curve::Asin, Curve::AsinSlope],
             f64::asin,
             |x| x.atan2(&x.other_leg()),
@@ -81,7 +81,7 @@ impl Tensor {
         )
     }
     pub fn acos(&self) -> Tensor {
-        self.closed(
+        self.closed::<TWICE>(
             [Curve::Acos, Curve::AcosSlope],
             f64::acos,
             |x| x.other_leg().atan2(x),
@@ -89,11 +89,11 @@ impl Tensor {
         )
     }
     /// `sqrt(1 - x^2)`, precise near 1.
-    fn other_leg(&self) -> Tensor {
+    pub(super) fn other_leg(&self) -> Tensor {
         (&(self + 1.0) * &(self.neg() + 1.0)).sqrt()
     }
     pub fn atan(&self) -> Tensor {
-        self.closed(
+        self.closed::<TWICE>(
             [Curve::Atan, Curve::AtanSlope],
             f64::atan,
             |x| x.atan2(1.0),
@@ -107,14 +107,14 @@ impl Tensor {
         if !self.promote(&rhs).is_float() {
             return self.to_dtype(DType::F32).atan2(&rhs.to_dtype(DType::F32));
         }
-        self.binary(&rhs, Binary::Atan2, |a, b, _, g| {
+        self.binary_rule::<TWICE>(&rhs, Binary::Atan2, |a, b, _, g| {
             let r = &a.square() + &b.square();
             let g = (g / &r).keep(&r.gt(0.0));
             [Some(&g * b), Some((&g * a).neg())]
         })
     }
     pub fn sinh(&self) -> Tensor {
-        self.closed(
+        self.closed::<TWICE>(
             [Curve::Sinh, Curve::SinhSlope],
             f64::sinh,
             |x| {
@@ -134,7 +134,7 @@ impl Tensor {
         )
     }
     pub fn cosh(&self) -> Tensor {
-        self.closed(
+        self.closed::<TWICE>(
             [Curve::Cosh, Curve::CoshSlope],
             f64::cosh,
             |x| {
@@ -145,7 +145,7 @@ impl Tensor {
         )
     }
     pub fn asinh(&self) -> Tensor {
-        self.closed(
+        self.closed::<TWICE>(
             [Curve::Asinh, Curve::AsinhSlope],
             libm::asinh,
             |x| {
@@ -161,7 +161,7 @@ impl Tensor {
     }
     /// NaN below 1.
     pub fn acosh(&self) -> Tensor {
-        self.closed(
+        self.closed::<TWICE>(
             [Curve::Acosh, Curve::AcoshSlope],
             libm::acosh,
             |x| {
@@ -174,7 +174,7 @@ impl Tensor {
         )
     }
     pub fn atanh(&self) -> Tensor {
-        self.closed(
+        self.closed::<TWICE>(
             [Curve::Atanh, Curve::AtanhSlope],
             libm::atanh,
             |x| {
@@ -187,7 +187,7 @@ impl Tensor {
     }
     /// `sqrt(self^2 + rhs^2)` without overflowing on the way, as `torch.hypot`.
     pub fn hypot(&self, rhs: impl Operand) -> Tensor {
-        self.closed2(
+        self.closed2::<TWICE>(
             &rhs.operand(self),
             Pair::Hypot,
             |a, b| {
@@ -210,7 +210,7 @@ impl Tensor {
     /// The remainder of the division truncated toward zero, exact and with the sign of `self`:
     /// `torch.fmod`. An integer divided by 0 leaves 0, and a float NaN.
     pub fn fmod(&self, rhs: impl Operand) -> Tensor {
-        self.binary(&rhs.operand(self), Binary::Rem, |a, b, _, g| {
+        self.binary_rule::<TWICE>(&rhs.operand(self), Binary::Rem, |a, b, _, g| {
             [Some(g.clone()), Some((g * &(a / b).trunc()).neg())]
         })
     }
@@ -228,7 +228,7 @@ impl Tensor {
         if !self.promote(&rhs).is_float() {
             return floored(self, &rhs);
         }
-        self.closed2(&rhs, Pair::Remainder, floored, |a, b, _, g| {
+        self.closed2::<TWICE>(&rhs, Pair::Remainder, floored, |a, b, _, g| {
             [g.clone(), (g * &(a / b).floor()).neg()]
         })
     }

@@ -96,7 +96,7 @@ impl Needed {
 }
 
 /// Runs `f` recording a graph, even inside [`no_grad`].
-pub(super) fn with_grad<T>(f: impl FnOnce() -> T) -> T {
+fn with_grad<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -125,7 +125,7 @@ impl Tensor {
     /// is per recorded operation (including fast paths), not per composite function.
     pub fn backward_graph(&self) -> Result<Grads> {
         assert_eq!(self.len(), 1, "backward_graph() needs a scalar");
-        self.backward_graph_with(&Tensor::ones(self.shape(), self.device()).to_dtype(self.dtype()))
+        self.backward_graph_with(&Tensor::ones(self.shape(), self.device()))
     }
 
     /// As [`Tensor::backward_graph`], starting with `grad` of the output's shape.

@@ -51,13 +51,13 @@ impl Tensor {
     }
 
     /// A result of [`Tensor::aggregated`] recorded as an operation on this tensor.
-    pub(super) fn with_gradient(
+    pub(super) fn with_gradient<const SECOND: bool>(
         &self,
         y: Tensor,
         grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
         let (buf, shape, dtype) = (y.0.buf.clone(), y.0.shape.clone(), y.dtype());
-        Tensor::typed_op(buf, shape, dtype, &[self], move |x, y, g| {
+        Tensor::rule::<SECOND>(buf, shape, dtype, &[self], move |x, y, g| {
             // Halves are opened once, here, and not by each operation of the gradient.
             let lane = |t: &Tensor| t.to_dtype(t.lane());
             vec![Some(grad(&lane(&x[0]), &lane(y), &lane(g)).to_dtype(x[0].dtype()))]
@@ -68,7 +68,7 @@ impl Tensor {
     /// where `by` is not 1.
     pub(super) fn scaled_sum(&self, d: usize, by: f32) -> Option<Tensor> {
         let y = self.aggregated(Statistic::Sum, d, by)?;
-        Some(self.with_gradient(y, move |x, _, g| (g * by).expand(x.shape())))
+        Some(self.with_gradient::<TWICE>(y, move |x, _, g| (g * by).expand(x.shape())))
     }
 
     /// The extreme over an axis of a narrow float type. Ties share the gradient evenly.
@@ -76,7 +76,7 @@ impl Tensor {
         Some(self.with_extreme_gradient(self.aggregated(op, d, 1.0)?, d))
     }
     pub(super) fn with_extreme_gradient(&self, y: Tensor, d: usize) -> Tensor {
-        self.with_gradient(y, move |x, y, g| {
+        self.with_gradient::<TWICE>(y, move |x, y, g| {
             let mask = x.mask(Binary::Eq, y);
             &mask * &(g / &mask.sum_axis(d as isize))
         })
@@ -84,7 +84,7 @@ impl Tensor {
     /// The extreme of what is not NaN. A line of only NaN gives no gradient.
     pub(super) fn extreme_but_nan(&self, op: Statistic, d: usize) -> Option<Tensor> {
         let y = self.aggregated(op, d, 1.0)?;
-        Some(self.with_gradient(y, move |x, y, g| {
+        Some(self.with_gradient::<ONCE>(y, move |x, y, g| {
             let mask = x.mask(Binary::Eq, y);
             (g / &mask.sum_axis(d as isize)).keep(&mask)
         }))
@@ -93,7 +93,7 @@ impl Tensor {
     /// `sum((x - mean)^2) / by`.
     pub(super) fn variance(&self, d: usize, by: f64) -> Option<Tensor> {
         let y = self.aggregated(Statistic::Var, d, by as f32)?;
-        Some(self.with_gradient(y, move |x, _, g| {
+        Some(self.with_gradient::<TWICE>(y, move |x, _, g| {
             let centered = x - &x.mean_axis(d as isize);
             &centered * &g.mul_f64(2.0 / by)
         }))
@@ -101,7 +101,7 @@ impl Tensor {
 
     pub(super) fn log_sum_exp(&self, d: usize) -> Option<Tensor> {
         let y = self.aggregated(Statistic::LogSumExp, d, 1.0)?;
-        Some(self.with_gradient(y, |x, y, g| &(x - y).exp() * g))
+        Some(self.with_gradient::<TWICE>(y, |x, y, g| &(x - y).exp() * g))
     }
 
     /// The norm `p` over axis `d`, for a finite `p` from 1 on.
@@ -114,7 +114,7 @@ impl Tensor {
             _ => return None,
         };
         let y = self.aggregated(op, d, by)?;
-        Some(self.with_gradient(y, move |x, y, g| {
+        Some(self.with_gradient::<ONCE>(y, move |x, y, g| {
             // 0 at 0.
             let sign = &x.step() - &x.neg().step();
             if p == 1.0 {

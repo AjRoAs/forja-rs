@@ -15,6 +15,55 @@ fn bent(curve: Curve, k: [f64; 3]) -> Bent {
     Bent { curve, k: k.map(|k| k as f32) }
 }
 
+// The one-pass slope returns a leaf. When recording, use the same tensor formulas
+// as the fallbacks in trig.rs and math.rs, including the output and its gradient.
+struct CurveBackward {
+    curve: Curve,
+    slope: Option<Curve>,
+    k: [f64; 3],
+}
+
+type Formula = fn(&Tensor, &Tensor, &Tensor) -> Tensor;
+
+impl CurveBackward {
+    fn formula(&self) -> Result<Formula> {
+        use Curve::*;
+        Ok(match self.curve {
+            Round | Ceil | Trunc => |_, _, g| g * 0.0,
+            Log1p => |x, _, g| g / &(x + 1.0),
+            Expm1 => |x, _, g| g * &x.exp(),
+            Tan => |_, y, g| g * &(y.square() + 1.0),
+            Asin => |x, _, g| g / &x.other_leg(),
+            Acos => |x, _, g| (g / &x.other_leg()).neg(),
+            Atan => |x, _, g| g / &(x.square() + 1.0),
+            Sinh => |x, _, g| g * &x.cosh(),
+            Cosh => |x, _, g| g * &x.sinh(),
+            Asinh => |x, _, g| g / &x.hypot(1.0),
+            Acosh => |x, _, g| &(g / &(x - 1.0).sqrt()) / &(x + 1.0).sqrt(),
+            Atanh => |x, _, g| g / &(&(x + 1.0) * &(x.neg() + 1.0)),
+            other => return Err(unsupported(&format!("{other:?}"))),
+        })
+    }
+}
+
+impl BackwardFn for CurveBackward {
+    fn check_graph(&self) -> Result<()> {
+        self.formula().map(|_| ())
+    }
+
+    fn apply(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Vec<Option<Tensor>> {
+        let dx = if NO_GRAD.get() {
+            match self.slope {
+                Some(s) => x[0].times_slope(s, self.k, g).expect("a device with a curve has its slope"),
+                None => g * 0.0,
+            }
+        } else {
+            self.formula().expect("checked before backward")(&x[0], y, g)
+        };
+        vec![Some(dx)]
+    }
+}
+
 impl Tensor {
     /// `curve` with the constants `k` in one pass, or what `compose` makes of basic operations where
     /// the device has no kernel for it and for integers. The gradient is `slope` times that of the
@@ -46,19 +95,13 @@ impl Tensor {
     pub(super) fn one_pass(&self, curve: Curve, slope: Option<Curve>, k: &[f64]) -> Option<Tensor> {
         let all = all_of(k);
         let buf = self.curve_buf(curve, all, None)?;
-        Some(Tensor::typed_op(
+        Some(Tensor::op_on(
+            self.device(),
             buf,
             self.0.shape.clone(),
             self.dtype(),
             &[self],
-            move |x, _, g| {
-                vec![Some(match slope {
-                    Some(slope) => x[0]
-                        .times_slope(slope, all, g)
-                        .expect("a device with a curve has its slope"),
-                    None => g * 0.0,
-                })]
-            },
+            CurveBackward { curve, slope, k: all },
         ))
     }
 
@@ -79,6 +122,9 @@ impl Tensor {
 
     /// `g` times `slope` of `self`, without gradients. `None` where `one_pass` is.
     pub(super) fn times_slope(&self, slope: Curve, k: [f64; 3], g: &Tensor) -> Option<Tensor> {
+        if !NO_GRAD.get() {
+            return None;
+        }
         let ty = self.dtype();
         if matches!(ty, DType::F16 | DType::BF16) && g.dtype() == ty {
             let (x, g) = (self.detach(), g.detach());

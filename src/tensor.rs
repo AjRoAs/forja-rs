@@ -916,6 +916,14 @@ impl Tensor {
         op: Unary,
         grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
+        self.unary_rule::<ONCE>(op, grad)
+    }
+
+    fn unary_rule<const SECOND: bool>(
+        &self,
+        op: Unary,
+        grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
+    ) -> Tensor {
         let lane = self.float_lane();
         if self.dtype() != lane {
             // With a gradient, those whose own comes in one pass from the input, with the same bits.
@@ -935,7 +943,7 @@ impl Tensor {
                     vec![Some(grad(&x[0], y, g))]
                 });
             }
-            return self.as_float(|x| x.unary(op, grad));
+            return self.as_float(|x| x.unary_rule::<SECOND>(op, grad));
         }
         profile::work(0, 8 * self.len());
         let buf = if lane == DType::F64 {
@@ -943,7 +951,7 @@ impl Tensor {
         } else {
             self.device().0.unary(op, &self.0.buf, self.len())
         };
-        Tensor::typed_op(buf, self.0.shape.clone(), lane, &[self], move |x, y, g| {
+        Tensor::rule::<SECOND>(buf, self.0.shape.clone(), lane, &[self], move |x, y, g| {
             vec![Some(grad(&x[0], y, g))]
         })
     }
@@ -951,16 +959,16 @@ impl Tensor {
         if self.is_integer() {
             return &Tensor::from_i32(vec![0], &[], self.device()) - self;
         }
-        self.unary(Unary::Neg, |_, _, g| g.neg())
+        self.unary_rule::<TWICE>(Unary::Neg, |_, _, g| g.neg())
     }
     pub fn exp(&self) -> Tensor {
-        self.unary(Unary::Exp, |_, y, g| g * y)
+        self.unary_rule::<TWICE>(Unary::Exp, |_, y, g| g * y)
     }
     pub fn ln(&self) -> Tensor {
-        self.unary(Unary::Ln, |x, _, g| g / x)
+        self.unary_rule::<TWICE>(Unary::Ln, |x, _, g| g / x)
     }
     pub fn sqrt(&self) -> Tensor {
-        self.unary(Unary::Sqrt, |_, y, g| &(g * 0.5) / y)
+        self.unary_rule::<TWICE>(Unary::Sqrt, |_, y, g| &(g * 0.5) / y)
     }
     pub fn abs(&self) -> Tensor {
         if self.is_integer() {
@@ -968,7 +976,7 @@ impl Tensor {
             return self * &(&(&negative * -2.0) + 1.0);
         }
         // The sign, which at 0 is 0.
-        self.unary(Unary::Abs, |x, _, g| {
+        self.unary_rule::<TWICE>(Unary::Abs, |x, _, g| {
             x.times_slope(Curve::SignSlope, [0.0; 3], g)
                 .unwrap_or_else(|| g * &(&x.step() - &x.neg().step()))
         })
@@ -1011,7 +1019,7 @@ impl Tensor {
         let x = self.detach();
         let y = &x * &x;
         // As a product it would pass over the data once more, to add its two equal halves.
-        Tensor::typed_op(y.0.buf.clone(), self.shape().to_vec(), y.dtype(), &[self], |x, _, g| {
+        Tensor::rule::<TWICE>(y.0.buf.clone(), self.shape().to_vec(), y.dtype(), &[self], |x, _, g| {
             vec![Some(&(g * &x[0]) * 2.0)]
         })
     }
@@ -1024,7 +1032,11 @@ impl Tensor {
             // `c - 1` would round in the gradient.
             return self.pow(c);
         }
-        self.unary(Unary::PowScalar(c), move |x, _, g| {
+        self.unary_rule::<TWICE>(Unary::PowScalar(c), move |x, _, g| {
+            // Do not differentiate through x^-1 at zero for a constant power.
+            if !NO_GRAD.get() && (c == 0.0 || c == 1.0) {
+                return g * c;
+            }
             g * &(&x.powf(c - 1.0) * c)
         })
     }
@@ -1044,13 +1056,13 @@ impl Tensor {
         if let Some(c) = self.integer_scalar(c) {
             return self + &c;
         }
-        self.unary(Unary::AddScalar(c), |_, _, g| g.clone())
+        self.unary_rule::<TWICE>(Unary::AddScalar(c), |_, _, g| g.clone())
     }
     fn mul_scalar(&self, c: f32) -> Tensor {
         if let Some(c) = self.integer_scalar(c) {
             return self * &c;
         }
-        self.unary(Unary::MulScalar(c), move |_, _, g| g * c)
+        self.unary_rule::<TWICE>(Unary::MulScalar(c), move |_, _, g| g * c)
     }
     fn div_scalar(&self, c: f32) -> Tensor {
         if self.float_lane() == DType::F64 {
@@ -1083,6 +1095,15 @@ impl Tensor {
         op: Binary,
         grad: impl Fn(&Tensor, &Tensor, &Tensor, &Tensor) -> [Option<Tensor>; 2] + Send + Sync + 'static,
     ) -> Tensor {
+        self.binary_rule::<ONCE>(rhs, op, grad)
+    }
+
+    fn binary_rule<const SECOND: bool>(
+        &self,
+        rhs: &Tensor,
+        op: Binary,
+        grad: impl Fn(&Tensor, &Tensor, &Tensor, &Tensor) -> [Option<Tensor>; 2] + Send + Sync + 'static,
+    ) -> Tensor {
         self.same_device(rhs);
         let dtype = self.promote(rhs);
         let lane = if op == Binary::Div {
@@ -1096,7 +1117,7 @@ impl Tensor {
             {
                 return y;
             }
-            let y = self.to_dtype(lane).binary(&rhs.to_dtype(lane), op, grad);
+            let y = self.to_dtype(lane).binary_rule::<SECOND>(&rhs.to_dtype(lane), op, grad);
             return if dtype.is_float() {
                 y.to_dtype(dtype)
             } else {
@@ -1113,7 +1134,7 @@ impl Tensor {
             .device()
             .0
             .binary(lane, op, &self.0.buf, &rhs.0.buf, &shape, &sa, &sb);
-        Tensor::typed_op(buf, shape, lane, &[self, rhs], move |x, y, g| {
+        Tensor::rule::<SECOND>(buf, shape, lane, &[self, rhs], move |x, y, g| {
             let grads = grad(&x[0], &x[1], y, g);
             grads
                 .into_iter()
@@ -1274,7 +1295,7 @@ impl Tensor {
         );
         check_blocks(shape, self.dtype());
         let buf = self.0.buf.clone();
-        Tensor::typed_op(buf, shape.to_vec(), self.dtype(), &[self], |x, _, g| {
+        Tensor::rule::<TWICE>(buf, shape.to_vec(), self.dtype(), &[self], |x, _, g| {
             vec![Some(g.reshape(x[0].shape()))]
         })
     }
@@ -1305,6 +1326,14 @@ impl Tensor {
         view: View,
         grad: impl Fn(&Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
+        self.gather_rule::<ONCE>(view, grad)
+    }
+
+    fn gather_rule<const SECOND: bool>(
+        &self,
+        view: View,
+        grad: impl Fn(&Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
+    ) -> Tensor {
         if !self.is_wide() {
             if let Some(per) = self.per_word()
                 && let Some(buf) = match view.in_whole_words(per) {
@@ -1320,9 +1349,9 @@ impl Tensor {
             if let Some((part, start)) = self.words_around(&view) {
                 let mut view = view;
                 view.offset -= start;
-                return part.as_words(|x| x.gather(view, grad));
+                return part.as_words(|x| x.gather_rule::<SECOND>(view, grad));
             }
-            return self.as_words(|x| x.gather(view, grad));
+            return self.as_words(|x| x.gather_rule::<SECOND>(view, grad));
         }
         // Moving axes of size 1, or taking everything, leaves the elements where they are.
         let buf = if view.is_empty() {
@@ -1332,7 +1361,7 @@ impl Tensor {
         } else {
             self.device().0.gather(&self.0.buf, &in_words(&view, self.dtype()))
         };
-        Tensor::typed_op(buf, view.sizes, self.dtype(), &[self], move |x, _, g| {
+        Tensor::rule::<SECOND>(buf, view.sizes, self.dtype(), &[self], move |x, _, g| {
             vec![Some(grad(&x[0], g))]
         })
     }
@@ -1358,7 +1387,7 @@ impl Tensor {
             sizes: axes.iter().map(|&a| self.shape()[a]).collect(),
             strides: axes.iter().map(|&a| st[a]).collect(),
         };
-        self.gather(view, move |_, g| g.permute(&inverse))
+        self.gather_rule::<TWICE>(view, move |_, g| g.permute(&inverse))
     }
 
     pub fn transpose(&self, a: isize, b: isize) -> Tensor {
@@ -1383,7 +1412,7 @@ impl Tensor {
             strides: broadcast_strides(self.shape(), shape),
         };
         // In words, so that a sum over several axes is rounded once.
-        self.gather(view, |x, g| g.to_dtype(g.lane()).sum_to(x.shape()))
+        self.gather_rule::<TWICE>(view, |x, g| g.to_dtype(g.lane()).sum_to(x.shape()))
     }
 
     /// A copy of the strided window whose element `i` is the one at `offset + sum(i[d] *
@@ -1404,7 +1433,7 @@ impl Tensor {
             strides: strides.to_vec(),
         };
         let window = view.clone();
-        self.gather(view, move |x, g| {
+        self.gather_rule::<TWICE>(view, move |x, g| {
             // Windows may overlap, so the gradient adds up by position.
             let mut pos = vec![window.offset as u32];
             for (&n, &s) in window.sizes.iter().zip(&window.strides) {
@@ -1431,7 +1460,7 @@ impl Tensor {
             sizes,
             strides: st,
         };
-        self.gather(view, move |x, g| {
+        self.gather_rule::<TWICE>(view, move |x, g| {
             let mut pads = vec![(0, 0); x.rank()];
             pads[d] = (start, x.shape()[d] - start - len);
             g.pad(&pads)
@@ -1507,7 +1536,7 @@ impl Tensor {
                 let mut shape = a.0.shape.clone();
                 shape[d] = total;
                 let axis = d as isize;
-                let out = Tensor::typed_op(buf, shape, lane, &[&x, &y], move |_, _, g| {
+                let out = Tensor::rule::<TWICE>(buf, shape, lane, &[&x, &y], move |_, _, g| {
                     vec![Some(g.narrow(axis, 0, na)), Some(g.narrow(axis, na, nb))]
                 });
                 return out.to_dtype(dtype);
@@ -1557,7 +1586,7 @@ impl Tensor {
         }
         let mut shape = first.shape().to_vec();
         shape[d] = start;
-        Some(Tensor::typed_op(buf, shape, dtype, parts, move |x, _, g| {
+        Some(Tensor::rule::<TWICE>(buf, shape, dtype, parts, move |x, _, g| {
             let mut start = 0;
             let each = x.iter().zip(&sizes).map(|(x, &n)| {
                 start += n;
@@ -1604,7 +1633,7 @@ impl Tensor {
             return Tensor::zeros(&shape, self.device()).to_dtype(self.dtype());
         }
         let buf = self.reduce_with(Reduce::Sum, outer, n, inner);
-        Tensor::typed_op(buf, shape, self.dtype(), &[self], |x, _, g| {
+        Tensor::rule::<TWICE>(buf, shape, self.dtype(), &[self], |x, _, g| {
             vec![Some(g.expand(x[0].shape()))]
         })
     }
@@ -1619,6 +1648,10 @@ impl Tensor {
     }
     /// Maximum over one axis, kept with size 1. Ties share the gradient evenly.
     pub fn max_axis(&self, axis: isize) -> Tensor {
+        self.maximum_along::<false>(axis)
+    }
+
+    fn maximum_along<const LOG_SUM: bool>(&self, axis: isize) -> Tensor {
         if !self.is_wide() {
             let fast = self.narrow_extreme(Statistic::Max, self.axis(axis));
             return fast.unwrap_or_else(|| self.as_words(|x| x.max_axis(axis)));
@@ -1629,8 +1662,15 @@ impl Tensor {
         let mut shape = self.0.shape.clone();
         shape[d] = 1;
         let buf = self.reduce_with(Reduce::Max, outer, n, inner);
-        Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, y, g| {
+        Tensor::rule::<TWICE>(buf, shape, self.dtype(), &[self], move |x, y, g| {
             let mask = x[0].mask(Binary::Eq, y);
+            // logsumexp factors out the tied maxima as a group. Their equal
+            // first-order shares must still vary relative to each other.
+            let mask = if LOG_SUM && !NO_GRAD.get() {
+                (&x[0] - &y.detach()).exp().keep(&mask)
+            } else {
+                mask
+            };
             vec![Some(&mask * &(g / &mask.sum_axis(d as isize)))]
         })
     }
@@ -1825,7 +1865,7 @@ impl Tensor {
         } else {
             self.device().0.matmul(&self.0.buf, &rhs.0.buf, d)
         };
-        Tensor::typed_op(buf, shape, lane, &[self, rhs], move |x, _, g| product_grads(x, g, ta, tb))
+        Tensor::rule::<TWICE>(buf, shape, lane, &[self, rhs], move |x, _, g| product_grads(x, g, ta, tb))
     }
 
     /// The sizes of `op(self) op(rhs)` and the shape of the result.
@@ -2152,11 +2192,11 @@ impl std::fmt::Debug for Tensor {
 }
 
 macro_rules! operator {
-    ($trait:ident, $method:ident, $op:expr, $grad:expr, $scalar:expr) => {
+    ($second:ident, $trait:ident, $method:ident, $op:expr, $grad:expr, $scalar:expr) => {
         impl std::ops::$trait<&Tensor> for &Tensor {
             type Output = Tensor;
             fn $method(self, rhs: &Tensor) -> Tensor {
-                self.binary(rhs, $op, $grad)
+                self.binary_rule::<$second>(rhs, $op, $grad)
             }
         }
         impl std::ops::$trait<Tensor> for Tensor {
@@ -2190,6 +2230,7 @@ macro_rules! operator {
 }
 
 operator!(
+    TWICE,
     Add,
     add,
     Binary::Add,
@@ -2197,6 +2238,7 @@ operator!(
     |a, c| a.add_scalar(c)
 );
 operator!(
+    TWICE,
     Sub,
     sub,
     Binary::Sub,
@@ -2204,6 +2246,7 @@ operator!(
     |a, c| a.add_scalar(-c)
 );
 operator!(
+    TWICE,
     Mul,
     mul,
     Binary::Mul,
@@ -2214,6 +2257,7 @@ operator!(
     |a, c| a.mul_scalar(c)
 );
 operator!(
+    TWICE,
     Div,
     div,
     Binary::Div,

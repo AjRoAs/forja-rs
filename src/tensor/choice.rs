@@ -46,7 +46,7 @@ impl Tensor {
             .choose(&cond.0.buf, [&a.0.buf, &b.0.buf], &shape, strides)?;
         profile::work(0, 13 * numel(&shape));
         let cond = cond.detach();
-        Some(Tensor::typed_op(
+        Some(Tensor::rule::<TWICE>(
             buf,
             shape,
             a.dtype(),

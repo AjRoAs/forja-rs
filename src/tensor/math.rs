@@ -8,34 +8,34 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 impl Tensor {
     /// `f` of every element of an `F64` tensor on a device that computes in it, for functions that
     /// the standard library has and other devices compose.
-    pub(super) fn native(
+    pub(super) fn native<const SECOND: bool>(
         &self,
         f: impl Fn(f64) -> f64 + Sync,
         grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
         let buf = wide::map(&self.0.buf, self.len(), f);
-        Tensor::typed_op(buf, self.0.shape.clone(), DType::F64, &[self], move |x, y, g| {
+        Tensor::rule::<SECOND>(buf, self.0.shape.clone(), DType::F64, &[self], move |x, y, g| {
             vec![Some(grad(&x[0], y, g))]
         })
     }
 
     pub fn sin(&self) -> Tensor {
-        self.unary(Unary::Sin, |x, _, g| {
+        self.unary_rule::<TWICE>(Unary::Sin, |x, _, g| {
             x.times_slope(Curve::SinSlope, [0.0; 3], g).unwrap_or_else(|| g * &x.cos())
         })
     }
     pub fn cos(&self) -> Tensor {
-        self.unary(Unary::Cos, |x, _, g| {
+        self.unary_rule::<TWICE>(Unary::Cos, |x, _, g| {
             x.times_slope(Curve::CosSlope, [0.0; 3], g).unwrap_or_else(|| (g * &x.sin()).neg())
         })
     }
     /// The error function.
     pub fn erf(&self) -> Tensor {
-        self.unary(Unary::Erf, |x, _, g| x.erf_slope(g))
+        self.unary_rule::<TWICE>(Unary::Erf, |x, _, g| x.erf_slope(g))
     }
     /// `1 - erf(x)`, precise where it is small.
     pub fn erfc(&self) -> Tensor {
-        self.unary(Unary::Erfc, |x, _, g| x.erf_slope(g).neg())
+        self.unary_rule::<TWICE>(Unary::Erfc, |x, _, g| x.erf_slope(g).neg())
     }
     fn erf_slope(&self, g: &Tensor) -> Tensor {
         self.times_slope(Curve::ErfSlope, [0.0; 3], g)
@@ -46,7 +46,7 @@ impl Tensor {
         if !self.dtype().is_float() {
             return self.clone();
         }
-        self.unary(Unary::Floor, |_, _, g| g * 0.0)
+        self.unary_rule::<TWICE>(Unary::Floor, |_, _, g| g * 0.0)
     }
     pub fn ceil(&self) -> Tensor {
         self.curved(Curve::Ceil, None, &[], |x| x.neg().floor().neg())
@@ -57,7 +57,7 @@ impl Tensor {
             return self.clone();
         }
         if self.float_lane() == DType::F64 {
-            return self.native(f64::round_ties_even, |_, _, g| g * 0.0);
+            return self.native::<TWICE>(f64::round_ties_even, |_, _, g| g * 0.0);
         }
         self.curved(Curve::Round, None, &[], |input| {
             let x = input.detach();
@@ -67,7 +67,7 @@ impl Tensor {
             let odd = (&r - &(&(&r * 0.5).floor() * 2.0)).ne(&Tensor::zeros(&[], x.device()));
             let fix = tie.to_dtype(DType::I32) * odd.to_dtype(DType::I32);
             let y = &r - &fix.to_dtype(r.dtype());
-            Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[input], |_, _, g| {
+            Tensor::rule::<TWICE>(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[input], |_, _, g| {
                 vec![Some(g * 0.0)]
             })
         })
@@ -146,7 +146,7 @@ impl Tensor {
         self.extremum(&rhs.operand(self), Binary::Min)
     }
     fn extremum(&self, rhs: &Tensor, op: Binary) -> Tensor {
-        self.binary(rhs, op, move |a, b, _, g| {
+        self.binary_rule::<TWICE>(rhs, op, move |a, b, _, g| {
             let ty = g.dtype();
             let half_ties = &a.mask(Binary::Eq, b).to_dtype(ty) * 0.5;
             let (lt, gt) = (a.mask(Binary::Lt, b).to_dtype(ty), b.mask(Binary::Lt, a).to_dtype(ty));
@@ -160,10 +160,17 @@ impl Tensor {
     /// `self^rhs`. A negative base needs a whole exponent, else the result is NaN. Integers are
     /// exact and wrap around; a negative exponent truncates them, and gives 0 for a base of 0.
     pub fn pow(&self, rhs: impl Operand) -> Tensor {
-        self.binary(&rhs.operand(self), Binary::Pow, |a, b, y, g| {
+        self.binary_rule::<TWICE>(&rhs.operand(self), Binary::Pow, |a, b, y, g| {
             [
                 // `x^0` and `0^y` are constant, where the formulas give 0 * inf.
-                a.0.requires_grad.then(|| g * &(b * &a.pow(&(b - 1.0))).keep(&b.ne(0.0))),
+                a.0.requires_grad.then(|| {
+                    if !NO_GRAD.get() {
+                        // Masking b == 0 would also kill the mixed derivative 1/a.
+                        let base = a.masked_fill(&(&a.eq(0.0) & &b.eq(0.0)), 1.0);
+                        return g * &(b * &base.pow(&(b - 1.0)));
+                    }
+                    g * &(b * &a.pow(&(b - 1.0))).keep(&b.ne(0.0))
+                }),
                 b.0.requires_grad.then(|| g * &(y * &a.ln()).keep(&!(&a.eq(0.0) & &b.ge(0.0)))),
             ]
         })
@@ -172,7 +179,7 @@ impl Tensor {
     /// [`Tensor::where_`] takes several.
     pub fn keep(&self, mask: &Tensor) -> Tensor {
         let mask = mask.detach();
-        self.binary(&mask, Binary::Keep, |_, m, _, g| [Some(g.keep(m)), None])
+        self.binary_rule::<TWICE>(&mask, Binary::Keep, |_, m, _, g| [Some(g.keep(m)), None])
     }
     /// `a` where `cond` holds, else `b`, as `torch.where`. Infinities and NaN on the side not taken
     /// do not leak into the result or the gradients.
@@ -199,7 +206,7 @@ impl Tensor {
         let bits = if lane == DType::F64 { DType::I64 } else { DType::I32 };
         let words = |t: &Tensor| t.reinterpret(bits);
         let y = words(&a).binary(&words(&b), Binary::Or, |_, _, _, _| [None, None]);
-        let y = Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), lane, &[&a, &b], |x, _, g| {
+        let y = Tensor::rule::<TWICE>(y.0.buf.clone(), y.shape().to_vec(), lane, &[&a, &b], |x, _, g| {
             x.iter().map(|x| Some(g.sum_to(x.shape()))).collect()
         });
         y.to_dtype(dtype)
@@ -219,7 +226,7 @@ impl Tensor {
         let bufs = [&a.0.buf, &b.0.buf, &cond.0.buf];
         let buf = a.device().0.custom(kernel, &bufs, &[u32::from(number)], b.len())?;
         let mask = cond.detach();
-        let y = Tensor::typed_op(buf, b.shape().to_vec(), DType::F32, &[a, b], move |x, _, g| {
+        let y = Tensor::rule::<TWICE>(buf, b.shape().to_vec(), DType::F32, &[a, b], move |x, _, g| {
             let zero = Tensor::zeros(&[], g.device());
             let taken = g.keep(&mask).sum_to(x[0].shape());
             vec![Some(taken), Some(g.masked_fill(&mask, &zero))]
@@ -290,7 +297,7 @@ impl Tensor {
         let mut shape = self.0.shape.clone();
         shape[d] = 1;
         let buf = self.reduce_with(op, outer, n, inner);
-        Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, y, g| {
+        Tensor::rule::<TWICE>(buf, shape, self.dtype(), &[self], move |x, y, g| {
             let mask = x[0].mask(Binary::Eq, y);
             vec![Some(&mask * &(g / &mask.sum_axis(d as isize)))]
         })
@@ -309,7 +316,14 @@ impl Tensor {
             return Tensor::full(1.0, &shape, self.device()).to_dtype(self.dtype());
         }
         let buf = self.reduce_with(Reduce::Prod, outer, n, inner);
-        Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, _, g| {
+        Tensor::rule::<TWICE>(buf, shape, self.dtype(), &[self], move |x, _, g| {
+            if !NO_GRAD.get() {
+                // A product with two zeros has nonzero mixed derivatives. Never
+                // replace zeros or divide by the input in the recorded formula.
+                let before = x[0].cumprod(axis, true, false);
+                let after = x[0].cumprod(axis, true, true);
+                return vec![Some(g * &(&before * &after))];
+            }
             // The product of the others: dividing works if zeros are left out of it. With one zero
             // only that element has a gradient, and with more none has.
             let zero = x[0].eq(0.0);
@@ -352,7 +366,7 @@ impl Tensor {
             return y;
         }
         self.as_float(|x| {
-            let m = x.max_axis(axis);
+            let m = x.maximum_along::<true>(axis);
             // An axis of infinities would give NaN; their shift is 0 instead.
             let finite = m.detach().abs().lt(&Tensor::full(f32::INFINITY, &[], x.device()));
             let m = m.keep(&finite);
@@ -370,7 +384,7 @@ impl Tensor {
             x.times_slope(Curve::Log1pSlope, [0.0; 3], g).unwrap_or_else(|| g / &(x + 1.0))
         };
         if self.float_lane() == DType::F64 {
-            return self.native(f64::ln_1p, move |x, _, g| slope(x, g));
+            return self.native::<TWICE>(f64::ln_1p, move |x, _, g| slope(x, g));
         }
         if !self.dtype().is_float() {
             return self.to_float().log1p();
@@ -388,7 +402,7 @@ impl Tensor {
                 }
                 Tensor::where_(&x.abs().lt(0.25), &(&(&s * 2.0) * &p), &(x + 1.0).ln())
             });
-            Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[input], move |x, _, g| {
+            Tensor::rule::<TWICE>(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[input], move |x, _, g| {
                 vec![Some(slope(&x[0], g))]
             })
         })
@@ -396,7 +410,7 @@ impl Tensor {
     /// `e^x - 1`, precise for small `x`.
     pub fn expm1(&self) -> Tensor {
         if self.float_lane() == DType::F64 {
-            return self.native(f64::exp_m1, |x, y, g| {
+            return self.native::<TWICE>(f64::exp_m1, |x, y, g| {
                 x.times_slope(Curve::Expm1Slope, [0.0; 3], g).unwrap_or_else(|| g * &(y + 1.0))
             });
         }
@@ -405,7 +419,7 @@ impl Tensor {
         }
         self.curved(Curve::Expm1, Some(Curve::Expm1Slope), &[], |x| {
             let y = no_grad(|| &(x * 0.5).tanh() * &(x.exp() + 1.0));
-            Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[x], |_, y, g| {
+            Tensor::rule::<TWICE>(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[x], |_, y, g| {
                 vec![Some(g * &(y + 1.0))]
             })
         })
@@ -468,9 +482,17 @@ impl Tensor {
     /// `y`, the `logaddexp` of `a` and `b` in one pass, with its gradients. Those that are summed over the axes
     /// of a broadcast are summed in `F32` from `F16` and `BF16`, as their conversions would.
     fn logaddexp_of(y: Tensor, ab: [&Tensor; 2]) -> Tensor {
-        Tensor::typed_op(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &ab, |x, _, g| {
+        Tensor::rule::<TWICE>(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &ab, |x, _, g| {
             let part = |a: &Tensor, b: &Tensor| {
                 a.0.requires_grad.then(|| {
+                    if !NO_GRAD.get() {
+                        // exp(a - y) loses the share when y rounds to a. Shift
+                        // both terms by the same constant before normalizing.
+                        let shift = a.detach().maximum(&b.detach());
+                        let u = (a - &shift).exp();
+                        let v = (b - &shift).exp();
+                        return (g * &(&u / &(&u + &v))).sum_to(a.shape());
+                    }
                     let ty = g.dtype();
                     let wide = matches!(ty, DType::F16 | DType::BF16) && a.shape() != g.shape();
                     let [g, a, b] = [g, a, b].map(|t| if wide { t.detach().to_dtype(DType::F32) } else { t.clone() });
@@ -573,6 +595,6 @@ impl Tensor {
             // Every element is in the sums from its own on.
             vec![Some(g.cumsum(d as isize, exclusive, !reverse).to_dtype(x[0].dtype()))]
         };
-        Some(Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), dtype, &[self], grad))
+        Some(Tensor::rule::<TWICE>(y.0.buf.clone(), y.shape().to_vec(), dtype, &[self], grad))
     }
 }
