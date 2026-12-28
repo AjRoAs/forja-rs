@@ -3,6 +3,7 @@
 Foto del 27-12-2026, al dejar el tablero kanban. Nada de esto está en marcha. El trabajo se decide en conversación, una cosa cada vez.
 
 - **Texto de cada tarea y sus últimas notas**: [TAREAS-DETALLE.md](TAREAS-DETALLE.md), por su código `t_…`.
+- **Plan para alcanzar a otras librerías**, por etapas: [PLAN.md](PLAN.md).
 - **Documentado aparte:** [probar en hardware que no tenemos](PENDIENTE.md#probar-en-hardware-que-no-tenemos) y [funciones de otras librerías que faltan](PARIDAD-PENDIENTE.md).
 - **Tareas propias de un producto:** `docs/TAREAS.md` en speak-rs, translate-rs, upscale-rs y view-rs. Algunas piden cambios en forja-rs.
 - **Ramas `wt/…` y `backup/…`:** solo en local, sin subir.
