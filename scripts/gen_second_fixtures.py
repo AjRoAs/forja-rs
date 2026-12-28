@@ -1,0 +1,103 @@
+"""PyTorch oracle for tests/second.rs. Run with torch and safetensors on the CPU."""
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from safetensors.torch import save_file
+
+
+torch.set_num_threads(1)
+torch.manual_seed(72)
+out = {}
+names = set()
+
+
+def case(name, f, *data):
+    """Project each input gradient separately: even opposite mixed terms cannot cancel."""
+    assert name not in names
+    names.add(name)
+    for dtype, tag in [(torch.float64, '64'), (torch.float32, '32')]:
+        xs = tuple(torch.tensor(a, dtype=dtype, requires_grad=True) for a in data)
+        y = f(*xs)
+        g = torch.linspace(-0.73, 1.13, y.numel(), dtype=dtype).reshape(y.shape).requires_grad_()
+        if dtype == torch.float64:
+            if not torch.autograd.gradgradcheck(f, xs, (g,)):
+                raise ValueError(name)
+        first = torch.autograd.grad(y, xs, g, create_graph=True)
+
+        def save(key, t):
+            out[f'{name}.{tag}.{key}'] = t.detach().contiguous().clone()
+
+        save('g', g)
+        save('y', y)
+        for i, (x, dx) in enumerate(zip(xs, first)):
+            v = torch.linspace(0.83, -0.49, x.numel(), dtype=dtype).reshape(x.shape)
+            save(f'x{i}', x)
+            save(f'v{i}', v)
+            save(f'd{i}', dx)
+            inputs = (*xs, g)
+            second = (torch.autograd.grad(dx, inputs, v, retain_graph=True, allow_unused=True)
+                      if dx.requires_grad else [None] * len(inputs))
+            for j, (z, h) in enumerate(zip(inputs, second)):
+                save(f'h{i}{j}', torch.zeros_like(z) if h is None else h)
+
+
+x = [[0.21, 0.54, 0.82], [0.91, 0.32, 0.64]]
+signed = [[-1.21, 0.54, -0.82], [0.91, -0.32, 1.64]]
+a, b = [[0.52], [1.32]], [[0.37, 0.97, 1.53]]
+for name in ['neg', 'exp', 'log', 'sqrt', 'square', 'reciprocal', 'sin', 'cos', 'erf', 'erfc',
+             'tan', 'asin', 'acos', 'atan', 'sinh', 'cosh', 'asinh', 'atanh', 'expm1', 'log1p']:
+    case(name, getattr(torch, name), x)
+case('acosh', torch.acosh, [[1.28, 1.76, 3.01]])
+for name in ['abs', 'floor', 'round', 'trunc', 'ceil']:
+    case(name, getattr(torch, name), signed)
+case('scalar', lambda x: (x + 1.25) * -0.75, x)
+case('powf', lambda x: x.pow(2.5), x)
+case('repeat_mul', lambda x: x * x, x)
+case('branch', lambda x: (x.exp() * x).sum() + (x * x).mean(), x)
+for name in ['add', 'sub', 'mul', 'div', 'pow', 'maximum', 'minimum', 'atan2', 'hypot',
+             'remainder', 'fmod', 'logaddexp']:
+    case(name, getattr(torch, name), a, b)
+case('where', lambda a, b: torch.where(a > b, a, b), a, b)
+case('where_same', lambda a, b: torch.where(a > b, a, b), x, [[-1., 2., 0.], [1., -2., 1.]])
+case('keep', lambda x: torch.where(x > 0, x, 0.), signed)
+case('sum', torch.sum, x)
+case('mean', torch.mean, x)
+for name in ['sum', 'mean', 'amax', 'amin', 'prod', 'var', 'logsumexp']:
+    case(name + '_axis', lambda x: getattr(torch, name)(x, dim=1, keepdim=True), x)
+case('prod_zero', lambda x: x.prod(dim=1, keepdim=True), [[0., 1., 2.], [0., 0., 3.]])
+case('cumsum', lambda x: x.cumsum(1), x)
+case('cumprod', lambda x: x.cumprod(1), x)
+case('reshape', lambda x: x.reshape(3, 2), x)
+case('transpose', lambda x: x.t(), x)
+case('expand', lambda x: x.expand(2, 2, 3), a)
+case('strided', lambda x: x.as_strided((3, 2), (1, 1), 1), x)
+case('slice', lambda x: x[:, ::2].flip(1), x)
+case('narrow', lambda x: x.narrow(1, 1, 2), x)
+case('pad', lambda x: F.pad(x, (1, 2, 0, 1)), x)
+case('flip', lambda x: x.flip(0), x)
+case('roll', lambda x: x.roll(1, 1), x)
+case('cat', lambda a, b: torch.cat([a, b], 1), a, x)
+case('cat_many', lambda a, b: torch.cat([a, b, a, b, a], 1), a, x)
+case('select', lambda x: x[[1, 0, 1]], x)
+idx = torch.tensor([2, 0, 2])
+cols = torch.tensor([[2, 0, 2], [1, 1, 0]])
+case('index', lambda x: x.index_select(1, idx), x)
+case('take', lambda x: x.gather(1, cols), x)
+case('add_index', lambda x, s: x.index_add(1, idx, s), x, signed)
+case('copy_index', lambda x, s: x.index_copy(1, idx[:2], s), x, [[1., 2.], [3., 4.]])
+case('scatter', lambda x, s: x.scatter_add(1, cols, s), x, signed)
+case('put', lambda x, s: x.scatter(1, torch.tensor([[1, 2, 0], [0, 2, 1]]), s), x, signed)
+case('movement', lambda x: (x[:, ::2].t() ** 2).sum(), x)
+case('mm', torch.matmul, x, list(zip(*signed)))
+case('mm_t', lambda x, w: x @ w.t(), x, signed)
+case('mm_shared', lambda x: x @ x.t(), x)
+case('mm_broadcast', torch.matmul, [[x], [signed]], [[list(zip(*signed)), list(zip(*x))]])
+case('mm_flat', torch.matmul, [x, signed], list(zip(*x)))
+for ta, tb in [(True, False), (True, True), (False, True)]:
+    case(f'mm_{int(ta)}{int(tb)}', lambda x, y: (x.t() if ta else x) @ (y.t() if tb else y),
+         list(zip(*x)) if ta else x, signed if tb else list(zip(*signed)))
+
+path = Path(__file__).resolve().parents[1] / 'tests/data/torch_second.safetensors'
+save_file(out, path)
+print(f'{len(names)} gradgradchecks, {len(out)} tensors, {path.stat().st_size} bytes')
