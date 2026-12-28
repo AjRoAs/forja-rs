@@ -101,21 +101,41 @@ impl Tensor {
             return Some([y, mean, var]);
         }
         let (m, wanted) = (mean.clone(), parents.map(|t| t.0.requires_grad));
-        let y = Tensor::op(y.0.buf.clone(), self.shape().to_vec(), &parents, move |p, _, g| {
+        let y = Tensor::second(y.0.buf.clone(), self.shape().to_vec(), &parents, move |p, _, g| {
             // With z = (x - mean) / std and h = g scale, per channel:
             // x: (h - mean(h) - z mean(h z)) / std, scale: sum(g z), shift: sum(g).
             let count = (n * inner) as f32;
-            let known = moments.as_ref().and_then(|all| all.slopes(&p[0], g, wanted[0]));
-            if let Some([gx, gz, g1]) = known.or_else(|| channel_slopes(&p[0], g, [&m, &inv, &p[1]], wanted[0])) {
-                return vec![gx, gz.filter(|_| wanted[1]), g1.filter(|_| wanted[2])];
-            }
+            let linked;
+            let (m, inv) = if NO_GRAD.get() {
+                let known = moments.as_ref().and_then(|all| all.slopes(&p[0], g, wanted[0]));
+                if let Some([gx, gz, g1]) = known.or_else(|| channel_slopes(&p[0], g, [&m, &inv, &p[1]], wanted[0])) {
+                    return vec![gx, gz.filter(|_| wanted[1]), g1.filter(|_| wanted[2])];
+                }
+                (&m, &inv)
+            } else {
+                // Reuse the exact saved statistics, not a second forward with
+                // different rounding or another update to the running averages.
+                let mut shape = vec![1; g.rank()];
+                shape[1] = c;
+                let mean = Tensor::second(m.0.buf.clone(), vec![c], &[&p[0]], {
+                    let shape = shape.clone();
+                    move |x, _, h| vec![Some((h / count).reshape(&shape).expand(x[0].shape()))]
+                });
+                let centered = &p[0] - &mean.reshape(&shape);
+                let std_inv = Tensor::second(inv.0.buf.clone(), vec![c], &[&centered], move |x, y, h| {
+                    let slope = (&(h * y) * &y.square()) / -count;
+                    vec![Some(&x[0] * &slope.reshape(&shape))]
+                });
+                linked = (mean, std_inv);
+                (&linked.0, &linked.1)
+            };
             let zero = Tensor::zeros(&[c], g.device());
-            let z = p[0].channel_affine(&m, &inv, &zero);
+            let z = p[0].channel_affine(m, inv, &zero);
             let (g1, gz) = (g.channel_means(), (g * &z).channel_means());
             let gx = wanted[0].then(|| {
                 let mut shape = vec![1; g.rank()];
                 shape[1] = c;
-                let by = &inv * &p[1];
+                let by = inv * &p[1];
                 let [a, b, by] = [&g1, &gz, &by].map(|t| t.reshape(&shape));
                 &(&(g - &a) - &(&z * &b)) * &by
             });
@@ -160,7 +180,7 @@ impl Tensor {
         let mut parents = vec![self, scale];
         parents.extend(shift);
         let wanted: Vec<bool> = parents.iter().map(|t| t.0.requires_grad).collect();
-        Some(Tensor::op(y.0.buf.clone(), self.shape().to_vec(), &parents, move |p, _, g| {
+        Some(Tensor::second(y.0.buf.clone(), self.shape().to_vec(), &parents, move |p, _, g| {
             let (x, scale) = (&p[0], &p[1]);
             let gx = wanted[0].then(|| {
                 sequence::norm_slope(x, g, Some(scale), n, eps).unwrap_or_else(|| {
@@ -230,7 +250,7 @@ impl Tensor {
         let buf = self.device().0.normalize(&self.0.buf, rows, n, eps)?;
         crate::profile::work(0, 8 * self.len());
         let shape = self.shape().to_vec();
-        Some(Tensor::op(buf, shape.clone(), &[self], move |x, y, g| {
+        Some(Tensor::second(buf, shape.clone(), &[self], move |x, y, g| {
             if let Some(gx) = sequence::norm_slope(&x[0], g, None, n, eps) {
                 return vec![Some(gx)];
             }

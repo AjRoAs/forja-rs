@@ -210,6 +210,14 @@ points = [[[[-0.5,0.25],[0.25,-0.5]]]]
 case('grid',grid,image,points)
 case('fixed_grid',lambda x: grid(x,x.new_tensor(points)),image)
 
+eps = 0.125
+case('layer',lambda x,w,b: F.layer_norm(x,(4,),w,b,eps), values(2,4),values(4),values(4))
+case('group',lambda x,w,b: F.group_norm(x,2,w,b,eps), values(2,4,3),values(4),values(4))
+case('instance',lambda x: F.instance_norm(x,eps=eps), values(2,2,4))
+case('rms',lambda x,w: F.rms_norm(x,(4,),w,eps), values(2,4),values(4))
+for n in (4,16):
+    case(f'batch{n}',lambda x: F.batch_norm(x,None,None,training=True,eps=eps),values(2,2,n))
+
 path = Path(__file__).resolve().parents[1] / 'tests/data/torch_second.safetensors'
 save_file(out, path)
 print(f'{len(names)} gradgradchecks, {len(out)} tensors, {path.stat().st_size} bytes')

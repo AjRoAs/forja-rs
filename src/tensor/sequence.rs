@@ -497,7 +497,7 @@ pub(super) fn softmax_slope(y: &Tensor, g: &Tensor, n: usize, log: bool) -> Opti
 pub(super) fn norm_slope(x: &Tensor, g: &Tensor, scale: Option<&Tensor>, n: usize, eps: f32) -> Option<Tensor> {
     let scale = scale.unwrap_or(x);
     let floats = [x, g, scale].iter().all(|t| t.dtype() == DType::F32);
-    if !floats || x.is_empty() || tracked(&[g]) || x.len() != g.len() {
+    if !NO_GRAD.get() || !floats || x.is_empty() || x.len() != g.len() {
         return None;
     }
     let rows = x.len() / n;

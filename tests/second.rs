@@ -240,6 +240,16 @@ fn operation(name: &str, xs: &[Tensor]) -> Tensor {
             GridPadding::Zeros,
             true,
         ),
+        "layer" => forja::nn::layer_norm_scaled(x, 0.125, b(), Some(&xs[2])),
+        "group" => forja::nn::group_norm_scaled(x, 2, 0.125, b(), &xs[2]),
+        "instance" => forja::nn::group_norm(x, 2, 0.125),
+        "rms" => x.rms_norm(b(), 0.125),
+        "batch4" | "batch16" => {
+            use forja::nn::{BatchNorm, Module};
+            let mut bn = BatchNorm::new(2, x.device());
+            bn.eps = 0.125;
+            bn.forward(x)
+        }
         _ => panic!("unused fixture: {name}"),
     }
 }
@@ -255,6 +265,38 @@ fn pool_ties_select_the_first_pixel() {
             let dx = x.max_pool2d(2, 1).backward_graph().unwrap();
             assert_eq!(dx.get(&x).unwrap().to_vec(), [1., 0., 0., 0.]);
         }
+    }
+}
+
+#[test]
+fn batch_statistics_are_updated_only_once() {
+    use forja::nn::{BatchNorm, Module};
+    for d in devices() {
+        let bn = BatchNorm::new(2, &d);
+        let x = Tensor::from_vec((0..64).map(|i| (i % 7) as f32).collect(), &[2, 2, 16], &d)
+            .requires_grad();
+        let g = x.detach().square().requires_grad();
+        let y = bn.forward(&x);
+        let stats = || {
+            [
+                bn.running_mean.get().to_vec(),
+                bn.running_var.get().to_vec(),
+            ]
+        };
+        let saved = stats();
+        let first = y.backward_graph_with(&g).unwrap();
+        let mixed = first.get(&bn.weight.get()).unwrap().sum().backward();
+        let reference = x.normalize(&[0, 2], bn.eps).backward_with(&g);
+        for (a, b) in mixed
+            .get(&x)
+            .unwrap()
+            .to_vec()
+            .iter()
+            .zip(reference.get(&x).unwrap().to_vec())
+        {
+            assert!((a - b).abs() < 1e-5);
+        }
+        assert_eq!(stats(), saved);
     }
 }
 
