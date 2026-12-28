@@ -1,0 +1,272 @@
+//! First and second derivatives from scripts/gen_second_fixtures.py.
+use forja::{DType, Device, ScatterReduce, Status, Tensor, custom::CustomOp, io, no_grad, s};
+use std::sync::Arc;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+fn devices() -> Vec<Device> {
+    let only = std::env::var("FORJA_TEST_DEVICES")
+        .ok()
+        .or_else(|| option_env!("FORJA_TEST_DEVICES").map(String::from));
+    let ids: Vec<_> = match only {
+        Some(s) => s.split(',').map(String::from).collect(),
+        None => Device::list()
+            .into_iter()
+            .filter(|d| d.status != Status::DetectedOnly)
+            .map(|d| d.id)
+            .collect(),
+    };
+    assert!(!ids.is_empty());
+    ids.iter().map(|id| Device::open(id).unwrap()).collect()
+}
+
+fn operation(name: &str, xs: &[Tensor]) -> Tensor {
+    let x = &xs[0];
+    let b = || &xs[1];
+    let columns = || Tensor::from_i32(vec![2, 0, 2, 1, 1, 0], &[2, 3], x.device());
+    match name {
+        "neg" => x.neg(),
+        "exp" => x.exp(),
+        "log" => x.ln(),
+        "sqrt" => x.sqrt(),
+        "square" => x.square(),
+        "reciprocal" => x.recip(),
+        "abs" => x.abs(),
+        "sin" => x.sin(),
+        "cos" => x.cos(),
+        "erf" => x.erf(),
+        "erfc" => x.erfc(),
+        "tan" => x.tan(),
+        "asin" => x.asin(),
+        "acos" => x.acos(),
+        "atan" => x.atan(),
+        "sinh" => x.sinh(),
+        "cosh" => x.cosh(),
+        "asinh" => x.asinh(),
+        "acosh" => x.acosh(),
+        "atanh" => x.atanh(),
+        "expm1" => x.expm1(),
+        "log1p" => x.log1p(),
+        "floor" => x.floor(),
+        "ceil" => x.ceil(),
+        "round" => x.round(),
+        "trunc" => x.trunc(),
+        "scalar" => (x + 1.25) * -0.75,
+        "powf" => x.powf(2.5),
+        "repeat_mul" => x * x,
+        "branch" => (&x.exp() * x).sum() + (x * x).mean(),
+        "add" => x + b(),
+        "sub" => x - b(),
+        "mul" => x * b(),
+        "div" => x / b(),
+        "pow" | "pow_zero" => x.pow(b()),
+        "logsumexp_tie" => x.logsumexp_axis(1),
+        "sort" => x.sort(1, false).0,
+        "take_axis" => x.take_axis(1, &Tensor::from_i32(vec![2, 1, 1], &[3], x.device())),
+        "assign" => x.slice_assign(&s![.., ..;2], b()),
+        "mask_select" => x.mask_select(&x.gt(0.)),
+        "mask_scatter" => x.mask_scatter(&x.gt(0.), b()),
+        "scatter_max" => x.scatter_reduce(1, &columns(), b(), ScatterReduce::Max, true),
+        "scatter_min" => x.scatter_reduce(1, &columns(), b(), ScatterReduce::Min, true),
+        "maximum" => x.maximum(b()),
+        "minimum" => x.minimum(b()),
+        "atan2" => x.atan2(b()),
+        "hypot" => x.hypot(b()),
+        "fmod" => x.fmod(b()),
+        "remainder" => x.remainder(b()),
+        "logaddexp" => x.logaddexp(b()),
+        "where" | "where_same" => Tensor::where_(&x.gt(b()), x, b()),
+        "keep" => x.keep(&x.gt(0.)),
+        "sum" => x.sum(),
+        "mean" => x.mean(),
+        "sum_axis" => x.sum_axis(1),
+        "mean_axis" => x.mean_axis(1),
+        "amax_axis" => x.max_axis(1),
+        "amin_axis" => x.min_axis(1),
+        "prod_axis" | "prod_zero" => x.prod_axis(1),
+        "var_axis" => x.var(1, 1),
+        "logsumexp_axis" => x.logsumexp_axis(1),
+        "cumsum" => x.cumsum(1, false, false),
+        "cumprod" => x.cumprod(1, false, false),
+        "reshape" => x.reshape(&[3, 2]),
+        "transpose" => x.transpose(0, 1),
+        "expand" => x.expand(&[2, 2, 3]),
+        "strided" => x.as_strided(&[3, 2], &[1, 1], 1),
+        "slice" => x.slice(&s![.., ..;-2]),
+        "narrow" => x.narrow(1, 1, 2),
+        "pad" => x.pad(&[(0, 1), (1, 2)]),
+        "flip" => x.flip(&[0]),
+        "roll" => x.roll(&[1], &[1]),
+        "cat" => Tensor::cat(&[x, b()], 1),
+        "cat_many" => Tensor::cat(&[x, b(), x, b(), x], 1),
+        "select" => x.select(&[1, 0, 1]),
+        "index" => x.index_select(1, &[2, 0, 2]),
+        "take" => x.take_along_axis(1, &columns()),
+        "add_index" => x.index_put(1, &[2, 0, 2], b(), Some(ScatterReduce::Sum)),
+        "copy_index" => x.index_put(1, &[2, 0], b(), None),
+        "scatter" => x.scatter_along_axis(1, &columns(), b(), true),
+        "put" => x.scatter_along_axis(
+            1,
+            &Tensor::from_i32(vec![1, 2, 0, 0, 2, 1], &[2, 3], x.device()),
+            b(),
+            false,
+        ),
+        "movement" => x.slice(&s![.., ..;2]).transpose(0, 1).square().sum(),
+        "mm" | "mm_broadcast" | "mm_flat" => x.matmul(b()),
+        "mm_t" => x.matmul_t(b()),
+        "mm_shared" => x.matmul_t(x),
+        "mm_10" => x.matmul_transposed(b(), true, false),
+        "mm_01" => x.matmul_transposed(b(), false, true),
+        "mm_11" => x.matmul_transposed(b(), true, true),
+        _ => panic!("unused fixture: {name}"),
+    }
+}
+
+#[test]
+fn gradgradcheck() {
+    let fx = io::from_bytes(
+        include_bytes!("data/torch_second.safetensors"),
+        &Device::cpu(),
+    )
+    .unwrap();
+    let names: Vec<_> = fx.keys().filter_map(|k| k.strip_suffix(".64.y")).collect();
+    assert_eq!(names.len(), 93);
+    for d in devices() {
+        for tag in ["64", "32"] {
+            if tag == "64" && d.id() != "cpu" {
+                continue;
+            }
+            let tol = if tag == "64" { 2e-12 } else { 1e-5 };
+            let mut worst = 0f64;
+            for &name in &names {
+                let key = |suffix: &str| format!("{name}.{tag}.{suffix}");
+                let load = |s: &str| fx[&key(s)].to_device(&d);
+                let xs: Vec<_> = (0..)
+                    .map_while(|i| fx.get(&key(&format!("x{i}"))))
+                    .map(|x| x.to_device(&d).requires_grad())
+                    .collect();
+                let g = load("g").requires_grad();
+                let y = operation(name, &xs);
+                let mut check = |s: &str, got: Option<&Tensor>| {
+                    let want = &fx[&key(s)];
+                    let values = match got {
+                        None => vec![0.; want.len()], // A constant first derivative has no edge.
+                        Some(t) => {
+                            assert_eq!(t.shape(), want.shape(), "{name} {s}");
+                            assert_eq!(t.dtype(), want.dtype(), "{name} {s}");
+                            t.to_vec_f64()
+                        }
+                    };
+                    for (a, b) in values.into_iter().zip(want.to_vec_f64()) {
+                        let error = (a - b).abs() / b.abs().max(1.);
+                        assert!(error <= tol, "{d:?} {name} {tag} {s}: {a} vs {b}");
+                        worst = worst.max(error);
+                    }
+                };
+                check("y", Some(&y));
+                let first = y
+                    .backward_graph_with(&g)
+                    .unwrap_or_else(|e| panic!("{d:?} {name} {tag}: {e}"));
+                for (i, x) in xs.iter().enumerate() {
+                    let dx = first.get(x).unwrap();
+                    check(&format!("d{i}"), Some(dx));
+                    let second = dx.backward_with(&load(&format!("v{i}")));
+                    for (j, z) in xs.iter().chain([&g]).enumerate() {
+                        check(&format!("h{i}{j}"), second.get(z));
+                    }
+                }
+            }
+            println!(
+                "{} {} f{tag}: {} cases, worst {worst:e}",
+                d.id(),
+                d.name(),
+                names.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn large_equal_logaddexp_inputs() {
+    for d in devices() {
+        // ln(2) is smaller than one ULP here, but the two shares are still 1/2.
+        let a = Tensor::full(1e9, &[], &d).requires_grad();
+        let b = Tensor::full(1e9, &[], &d).requires_grad();
+        let first = a.logaddexp(&b).backward_graph().unwrap();
+        let da = first.get(&a).unwrap();
+        assert_eq!(da.item(), 0.5);
+        let second = da.backward();
+        assert_eq!(second.get(&a).unwrap().item(), 0.25);
+        assert_eq!(second.get(&b).unwrap().item(), -0.25);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn large_products_keep_both_edges() {
+    for d in devices() {
+        // Four full XDNA blocks. All sums are exact, even with BF16 operands.
+        let x = Tensor::ones(&[1024, 512], &d).requires_grad();
+        let w = Tensor::ones(&[512, 1024], &d).requires_grad();
+        let g = Tensor::ones(&[1024, 1024], &d).requires_grad();
+        let first = x.matmul(&w).backward_graph_with(&g).unwrap();
+        let dx = first.get(&x).unwrap();
+        let second = dx.sum().backward();
+        let check = |t: &Tensor, value| assert!(t.to_vec().iter().all(|&v| v == value), "{d:?}");
+        check(dx, 1024.);
+        check(second.get(&w).unwrap(), 1024.);
+        check(second.get(&g).unwrap(), 512.);
+    }
+}
+
+struct Forbidden;
+impl CustomOp for Forbidden {
+    fn name(&self) -> &str {
+        "private_kernel"
+    }
+    fn forward(&self, x: &[Tensor]) -> Tensor {
+        x[0].square()
+    }
+    fn backward(&self, _: &[Tensor], _: &Tensor, _: &Tensor) -> Vec<Option<Tensor>> {
+        panic!("must reject before calling backward")
+    }
+}
+
+#[test]
+fn unsupported_is_an_error_even_on_one_branch() {
+    let x = Tensor::ones(&[], &Device::cpu()).requires_grad();
+    let check = |y: Tensor, name: &str| {
+        let err = (&x + &y)
+            .backward_graph()
+            .err()
+            .expect("unsupported gradient");
+        assert!(err.to_string().contains(name), "{err}");
+    };
+    check(x.relu(), "relu");
+    check(Tensor::checkpoint(&[&x], |xs| xs[0].square()), "checkpoint");
+    check(Tensor::custom(Arc::new(Forbidden), &[&x]), "private_kernel");
+    assert_eq!(x.relu().backward().get(&x).unwrap().item(), 1.);
+}
+
+#[test]
+fn history_and_modes() {
+    let x = Tensor::full(3., &[], &Device::cpu()).requires_grad();
+    let y = &x * &x;
+    let dx = no_grad(|| {
+        let grads = y.backward_graph().unwrap();
+        assert!(!x.square().is_tracked());
+        grads.get(&x).unwrap().clone()
+    });
+    assert_eq!(dx.backward().get(&x).unwrap().item(), 2.);
+    assert!(!y.backward().get(&x).unwrap().is_tracked());
+    assert!(!y.backward_with(&x).get(&x).unwrap().is_tracked());
+    let first = y.backward_graph_with(&x).unwrap();
+    assert_eq!(
+        first.get(&x).unwrap().backward().get(&x).unwrap().item(),
+        12.
+    );
+    let first = (&x * &x.detach()).backward_graph().unwrap();
+    assert!(!first.get(&x).unwrap().is_tracked());
+    assert!(x.detach().backward_graph().is_err());
+    assert!(x.to_dtype(DType::F16).backward_graph().is_err());
+}
