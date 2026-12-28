@@ -267,8 +267,8 @@ impl Tensor {
             let one = Tensor::activation(Which::Clamp, &[self, &lo, &hi], &[], self.shape());
             one.unwrap_or_else(|| self.maximum(&lo).minimum(&hi))
         });
-        Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], move |x, _, g| {
-            if let Some(slope) = Tensor::activation(Which::ClampSlope, &[g, &x[0], &lo, &hi], &[], g.shape()) {
+        Tensor::rule::<TWICE>(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], move |x, _, g| {
+            if NO_GRAD.get() && let Some(slope) = Tensor::activation(Which::ClampSlope, &[g, &x[0], &lo, &hi], &[], g.shape()) {
                 return vec![Some(slope)];
             }
             let inside = &x[0].mask(Binary::Lt, &hi).to_dtype(DType::I32)

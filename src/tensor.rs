@@ -300,6 +300,15 @@ impl Tensor {
         Tensor::typed_op(buf, shape, DType::F32, parents, backward)
     }
 
+    fn second(
+        buf: Buf,
+        shape: Vec<usize>,
+        parents: &[&Tensor],
+        backward: impl Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
+    ) -> Tensor {
+        Tensor::rule::<TWICE>(buf, shape, DType::F32, parents, backward)
+    }
+
     fn typed_op(
         buf: Buf,
         shape: Vec<usize>,
@@ -614,7 +623,7 @@ impl Tensor {
         let backward = |x: &[Tensor], _: &Tensor, g: &Tensor| {
             vec![Some(g.to_device(x[0].device()))]
         };
-        Tensor::op_on(device, buf, shape, dtype, &[self], Rule::<_, ONCE>(backward))
+        Tensor::op_on(device, buf, shape, dtype, &[self], Rule::<_, TWICE>(backward))
     }
 
     // ---- types ----
@@ -680,7 +689,7 @@ impl Tensor {
         if at != dtype {
             buf = device.0.cast(&buf, at, dtype, self.len());
         }
-        Tensor::typed_op(buf, shape, dtype, &[self], |x, _, g| {
+        Tensor::rule::<TWICE>(buf, shape, dtype, &[self], |x, _, g| {
             vec![Some(g.to_dtype(x[0].dtype()))]
         })
     }
@@ -939,7 +948,7 @@ impl Tensor {
                 if !tracked {
                     return y;
                 }
-                return Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], move |x, y, g| {
+                return Tensor::rule::<SECOND>(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], move |x, y, g| {
                     vec![Some(grad(&x[0], y, g))]
                 });
             }
@@ -982,12 +991,12 @@ impl Tensor {
         })
     }
     pub fn tanh(&self) -> Tensor {
-        self.unary(Unary::Tanh, |x, y, g| {
+        self.unary_rule::<TWICE>(Unary::Tanh, |x, y, g| {
             x.times_slope(Curve::TanhSlope, [0.0; 3], g).unwrap_or_else(|| g - &(g * &y.square()))
         })
     }
     pub fn sigmoid(&self) -> Tensor {
-        self.unary(Unary::Sigmoid, |x, y, g| {
+        self.unary_rule::<TWICE>(Unary::Sigmoid, |x, y, g| {
             x.times_slope(Curve::SigmoidSlope, [0.0; 3], g).unwrap_or_else(|| g * &(y - &y.square()))
         })
     }
@@ -995,13 +1004,20 @@ impl Tensor {
         if self.is_integer() {
             return self.maximum(0);
         }
-        self.unary(Unary::Relu, |x, _, g| {
+        self.unary_rule::<TWICE>(Unary::Relu, |x, _, g| {
             x.times_slope(Curve::ReluSlope, [0.0; 3], g).unwrap_or_else(|| g * &x.step())
         })
     }
     /// GELU, tanh approximation (`approximate="tanh"` in PyTorch).
     pub fn gelu(&self) -> Tensor {
-        self.unary(Unary::Gelu, |x, _, g| {
+        self.unary_rule::<TWICE>(Unary::Gelu, |x, _, g| {
+            if !NO_GRAD.get() {
+                let c = core::f64::consts::FRAC_2_SQRT_PI * core::f64::consts::FRAC_1_SQRT_2;
+                let b = x.square().mul_f64(0.044715);
+                let t = (x * &(&b + 1.0)).mul_f64(c).tanh();
+                let dt = (&(t.square().neg() + 1.0) * &(&b * 3.0 + 1.0)).mul_f64(c);
+                return &(g * 0.5) * &(&(&t + 1.0) + &(x * &dt));
+            }
             x.times_slope(Curve::GeluTanhSlope, [0.0; 3], g).unwrap_or_else(|| {
                 g * &x.unary(Unary::GeluGrad, |_, _, _| unreachable!("runs under no_grad"))
             })
@@ -2099,7 +2115,7 @@ impl Tensor {
         profile::work(0, 8 * self.len());
         let axis = axis as isize;
         let shape = self.0.shape.clone();
-        Some(Tensor::op(buf, shape, &[self], move |_, y, g| {
+        Some(Tensor::second(buf, shape, &[self], move |_, y, g| {
             let flags = if log { crate::backend::activations::LOG } else { 0 };
             if let Some(slope) = y.softmax_slope([outer, n, inner], g, flags) {
                 return vec![Some(slope)];

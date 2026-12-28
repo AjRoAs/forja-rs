@@ -122,14 +122,14 @@ impl Tensor {
             _ => return None,
         };
         let y = self.aggregated(op, d, by)?;
-        Some(self.with_gradient::<ONCE>(y, move |x, y, g| {
+        Some(self.with_gradient::<TWICE>(y, move |x, y, g| {
             // 0 at 0.
             let sign = &x.step() - &x.neg().step();
             if p == 1.0 {
                 return &sign * g;
             }
             // sign(x) (|x| / y)^(p - 1), and 0 for a line of zeros.
-            let part = x / y;
+            let part = if NO_GRAD.get() { x / y } else { x / &y.masked_fill(&y.eq(0.0), 1.0) };
             let slope = if p == 2.0 { part } else { &sign * &part.abs().powf(p - 1.0) };
             (g * &slope).keep(&y.ne(0.0))
         }))

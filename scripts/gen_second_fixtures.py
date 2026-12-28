@@ -121,6 +121,30 @@ for ta, tb in [(True, False), (True, True), (False, True)]:
     case(f'mm_{int(ta)}{int(tb)}', lambda x, y: (x.t() if ta else x) @ (y.t() if tb else y),
          list(zip(*x)) if ta else x, signed if tb else list(zip(*signed)))
 
+for name in ['relu', 'silu', 'mish', 'softsign', 'logsigmoid', 'tanhshrink', 'selu',
+             'gelu', 'softplus', 'hardswish', 'hardshrink', 'softshrink']:
+    case(name, getattr(F, name), signed)
+case('tanh', torch.tanh, signed)
+case('sigmoid', torch.sigmoid, signed)
+case('gelu_tanh', lambda x: F.gelu(x, approximate='tanh'), signed)
+case('leaky', lambda x: F.leaky_relu(x, 0.125), signed)
+case('elu', lambda x: F.elu(x, 0.75), signed)
+case('celu', lambda x: F.celu(x, 0.75), signed)
+case('hard_sigmoid', lambda x: (x * 0.5 + 0.5).clamp(0, 1), signed)
+case('threshold', lambda x: F.threshold(x, 0.25, -1.), signed)
+case('softplus_beta', lambda x: F.softplus(x, 2., 1.5), signed)
+case('prelu', F.prelu, signed, [0.2, 0.3, 0.5])
+case('glu', lambda x: F.glu(x, 0), signed)
+case('add_scaled', lambda x, y: x + y * 0.25, x, signed)
+case('softmax', lambda x: x.softmax(1), signed)
+case('log_softmax', lambda x: x.log_softmax(0), signed)
+case('softmin', lambda x: F.softmin(x, 0), signed)
+case('quiet', lambda x: x.exp() / (1 + x.exp().sum(1, True)), signed)
+case('clamp', lambda x: x.clamp(-0.75, 1.), signed)
+for p in (1, 2, 3):
+    case(f'norm{p}', lambda x: torch.linalg.vector_norm(x, p, 1, True), signed)
+case('norm_all', lambda x: torch.linalg.vector_norm(x, dim=(0, 1), keepdim=True), signed)
+
 path = Path(__file__).resolve().parents[1] / 'tests/data/torch_second.safetensors'
 save_file(out, path)
 print(f'{len(names)} gradgradchecks, {len(out)} tensors, {path.stat().st_size} bytes')

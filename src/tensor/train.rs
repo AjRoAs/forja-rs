@@ -130,7 +130,7 @@ impl Tensor {
 
     /// As [`Tensor::backward_graph`], starting with `grad` of the output's shape.
     /// Its history too is kept: a second pass can differentiate with respect to it.
-    /// Only F32 and native F64 are checked. Recording is enabled even inside [`no_grad`].
+    /// Supports F16, BF16, F32 and native F64. Records even inside [`no_grad`].
     pub fn backward_graph_with(&self, grad: &Tensor) -> Result<Grads> {
         assert_eq!(grad.shape(), self.shape(), "backward_graph_with: gradient shape");
         if !self.is_tracked() {
@@ -148,7 +148,7 @@ impl Tensor {
                 rule.check_graph()?;
                 stack.extend(&t.0.parents);
             }
-            if !(t.dtype() == DType::F32 || t.dtype() == DType::F64 && t.computes_64()) {
+            if !(matches!(t.dtype(), DType::F32 | DType::F16 | DType::BF16) || t.dtype() == DType::F64 && t.computes_64()) {
                 return Err(unsupported(&format!("tensor of type {:?} on {:?}", t.dtype(), t.device())));
             }
         }

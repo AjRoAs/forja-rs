@@ -110,7 +110,16 @@ impl Tensor {
     /// `y`, the PReLU of `x` and `weight` in one pass, with its gradients. The weight's is summed in `F32`
     /// from `F16` and `BF16`, as their conversions would.
     fn prelu_of(&self, y: Tensor, weight: &Tensor) -> Tensor {
-        Tensor::typed_op(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &[self, weight], |x, _, g| {
+        Tensor::rule::<TWICE>(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &[self, weight], |x, _, g| {
+            if !NO_GRAD.get() {
+                let mask = x[0].le(0.0);
+                let gx = x[0].is_tracked().then(|| Tensor::where_(&mask, &(g * &x[1]), g));
+                let gw = x[1].is_tracked().then(|| {
+                    let ty = g.float_lane();
+                    (&g.to_dtype(ty) * &x[0].to_dtype(ty)).keep(&mask).sum_to(x[1].shape()).to_dtype(g.dtype())
+                });
+                return vec![gx, gw];
+            }
             let outside = || x[0].step().neg() + 1.0;
             let gx = x[0].0.requires_grad.then(|| {
                 g.times_three(Slope::Prelu, &x[0], &x[1])

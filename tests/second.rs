@@ -130,6 +130,39 @@ fn operation(name: &str, xs: &[Tensor]) -> Tensor {
         "mm_10" => x.matmul_transposed(b(), true, false),
         "mm_01" => x.matmul_transposed(b(), false, true),
         "mm_11" => x.matmul_transposed(b(), true, true),
+        "relu" => x.relu(),
+        "sigmoid" => x.sigmoid(),
+        "tanh" => x.tanh(),
+        "silu" => x.silu(),
+        "mish" => x.mish(),
+        "softsign" => x.softsign(),
+        "logsigmoid" => x.log_sigmoid(),
+        "tanhshrink" => x.tanhshrink(),
+        "selu" => x.selu(),
+        "gelu" => x.gelu_erf(),
+        "gelu_tanh" => x.gelu(),
+        "hardswish" => x.hard_swish(),
+        "hard_sigmoid" => x.hard_sigmoid(0.5, 0.5),
+        "hardshrink" => x.hard_shrink(0.5),
+        "softshrink" => x.soft_shrink(0.5),
+        "softplus" => x.softplus(),
+        "softplus_beta" => x.softplus_with(2., 1.5),
+        "leaky" => x.leaky_relu(0.125),
+        "elu" => x.elu(0.75),
+        "celu" => x.celu(0.75),
+        "threshold" => x.threshold(0.25, -1.),
+        "prelu" => x.prelu(b()),
+        "glu" => x.glu(0),
+        "add_scaled" => x.add_scaled(b(), 0.25),
+        "softmax" => x.softmax(1),
+        "log_softmax" => x.log_softmax(0),
+        "softmin" => x.softmin(0),
+        "quiet" => x.quiet_softmax(1),
+        "clamp" => x.clamp(-0.75, 1.),
+        "norm1" => x.vector_norm(1., &[1]),
+        "norm2" => x.vector_norm(2., &[1]),
+        "norm3" => x.vector_norm(3., &[1]),
+        "norm_all" => x.vector_norm(2., &[0, 1]),
         _ => panic!("unused fixture: {name}"),
     }
 }
@@ -142,7 +175,7 @@ fn gradgradcheck() {
     )
     .unwrap();
     let names: Vec<_> = fx.keys().filter_map(|k| k.strip_suffix(".64.y")).collect();
-    assert_eq!(names.len(), 105);
+    assert!(names.len() >= 138);
     for d in devices() {
         for tag in ["64", "32"] {
             if tag == "64" && d.id() != "cpu" {
@@ -261,7 +294,6 @@ fn unsupported_is_an_error_even_on_one_branch() {
             .expect("unsupported gradient");
         assert!(err.to_string().contains(name), "{err}");
     };
-    check(x.relu(), "relu");
     let seed = Tensor::custom(Arc::new(Forbidden), &[&x]);
     let err = x
         .square()
@@ -294,5 +326,39 @@ fn history_and_modes() {
     let first = (&x * &x.detach()).backward_graph().unwrap();
     assert!(!first.get(&x).unwrap().is_tracked());
     assert!(x.detach().backward_graph().is_err());
-    assert!(x.to_dtype(DType::F16).backward_graph().is_err());
+    for d in devices() {
+        for ty in [DType::F16, DType::BF16] {
+            let z = x
+                .to_device(&d)
+                .to_dtype(ty)
+                .to_dtype(DType::F32)
+                .square()
+                .to_device(x.device());
+            let first = z.backward_graph().unwrap();
+            assert_eq!(
+                first.get(&x).unwrap().backward().get(&x).unwrap().item(),
+                2.
+            );
+        }
+        let z = Tensor::from_vec(vec![-3., 0., 3.], &[3], &d).requires_grad();
+        let g = Tensor::ones(&[3], &d).requires_grad();
+        for (y, want) in [
+            (z.relu(), [0., 0., 1.]),
+            (z.hard_swish(), [0., 0.5, 1.]),
+            (z.clamp(-3., 3.), [0., 1., 0.]),
+        ] {
+            let first = y.backward_graph_with(&g).unwrap();
+            assert_eq!(
+                first
+                    .get(&z)
+                    .unwrap()
+                    .sum()
+                    .backward()
+                    .get(&g)
+                    .unwrap()
+                    .to_vec(),
+                want
+            );
+        }
+    }
 }

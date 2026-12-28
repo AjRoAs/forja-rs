@@ -96,7 +96,7 @@ impl Tensor {
                 if rows { x.shader(&ROWS, &[], lines, n, inner, &row) } else { x.lines(&LINES, &[], n, inner, &line) }
             })?;
         let slope = flags & NEGATE;
-        Some(Tensor::typed_op(y.0.buf.clone(), shape.to_vec(), y.dtype(), &[self], move |_, y, g| {
+        Some(Tensor::rule::<TWICE>(y.0.buf.clone(), shape.to_vec(), y.dtype(), &[self], move |_, y, g| {
             vec![Some(y.softmax_slope([outer, n, inner], g, slope).unwrap_or_else(|| {
                 let gy = g * y;
                 let v = &gy - &(y * &gy.sum_axis(d as isize));
@@ -108,6 +108,9 @@ impl Tensor {
     /// The gradient of the input of a softmax, which this is, along the middle axis of `[outer, n, inner]`, from
     /// that of the result: of its logarithm with [`LOG`], and negated with [`NEGATE`].
     pub(super) fn softmax_slope(&self, [outer, n, inner]: [usize; 3], g: &Tensor, flags: u32) -> Option<Tensor> {
+        if !NO_GRAD.get() {
+            return None;
+        }
         if inner == 1
             && self.dtype() == DType::F32
             && flags & NEGATE == 0

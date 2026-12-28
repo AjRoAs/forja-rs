@@ -23,24 +23,63 @@ struct CurveBackward {
     k: [f64; 3],
 }
 
-type Formula = fn(&Tensor, &Tensor, &Tensor) -> Tensor;
+type Formula = fn(&Tensor, &Tensor, &Tensor, [f64; 3]) -> Tensor;
 
 impl CurveBackward {
     fn formula(&self) -> Result<Formula> {
         use Curve::*;
         Ok(match self.curve {
-            Round | Ceil | Trunc => |_, _, g| g * 0.0,
-            Log1p => |x, _, g| g / &(x + 1.0),
-            Expm1 => |x, _, g| g * &x.exp(),
-            Tan => |_, y, g| g * &(y.square() + 1.0),
-            Asin => |x, _, g| g / &x.other_leg(),
-            Acos => |x, _, g| (g / &x.other_leg()).neg(),
-            Atan => |x, _, g| g / &(x.square() + 1.0),
-            Sinh => |x, _, g| g * &x.cosh(),
-            Cosh => |x, _, g| g * &x.sinh(),
-            Asinh => |x, _, g| g / &x.hypot(1.0),
-            Acosh => |x, _, g| &(g / &(x - 1.0).sqrt()) / &(x + 1.0).sqrt(),
-            Atanh => |x, _, g| g / &(&(x + 1.0) * &(x.neg() + 1.0)),
+            Round | Ceil | Trunc => |_, _, g, _| g * 0.0,
+            Log1p => |x, _, g, _| g / &(x + 1.0),
+            Expm1 => |x, _, g, _| g * &x.exp(),
+            Tan => |_, y, g, _| g * &(y.square() + 1.0),
+            Asin => |x, _, g, _| g / &x.other_leg(),
+            Acos => |x, _, g, _| (g / &x.other_leg()).neg(),
+            Atan => |x, _, g, _| g / &(x.square() + 1.0),
+            Sinh => |x, _, g, _| g * &x.cosh(),
+            Cosh => |x, _, g, _| g * &x.sinh(),
+            Asinh => |x, _, g, _| g / &x.hypot(1.0),
+            Acosh => |x, _, g, _| &(g / &(x - 1.0).sqrt()) / &(x + 1.0).sqrt(),
+            Atanh => |x, _, g, _| g / &(&(x + 1.0) * &(x.neg() + 1.0)),
+            Softplus => |x, _, g, _| g * &x.sigmoid(),
+            SoftplusWith => |x, _, g, [beta, threshold, _]| {
+                let z = x.mul_f64(beta);
+                Tensor::where_(&z.gt(threshold), g, &(g * &z.sigmoid()))
+            },
+            LogSigmoid => |x, _, g, _| g * &x.neg().sigmoid(),
+            Tanhshrink => |x, _, g, _| g * &x.tanh().square(),
+            Softsign => |x, _, g, _| g / &(x.abs() + 1.0).square(),
+            LeakyRelu => |x, _, g, [a, ..]| Tensor::where_(&x.gt(0.), g, &g.mul_f64(a)),
+            Threshold => |x, _, g, [a, ..]| g.keep(&x.gt(a)),
+            Shrink => |x, _, g, [a, ..]| g.keep(&x.abs().gt(a)),
+            Clamp => |x, _, g, [a, b, _]| g.keep(&(&x.gt(a) & &x.lt(b))),
+            Elu => |x, _, g, [a, b, c]| {
+                let positive = x.gt(0.);
+                let tail = x.masked_fill(&positive, 0.).mul_f64(c).exp();
+                Tensor::where_(&positive, &g.mul_f64(b), &(g * &tail.mul_f64(a * c)))
+            },
+            HardSigmoid => |x, _, g, [a, b, _]| {
+                let t = x.mul_f64(a) + b as f32;
+                g.mul_f64(a).keep(&(&t.gt(0.) & &t.lt(1.)))
+            },
+            HardSwish => |x, _, g, _| {
+                let mid = g * &(x.mul_f64(1. / 3.) + 0.5);
+                Tensor::where_(&x.ge(3.), g, &mid.keep(&x.gt(-3.)))
+            },
+            Silu => |x, _, g, _| {
+                let s = x.sigmoid();
+                &(g * &s) * &(&(x * &(s.neg() + 1.)) + 1.)
+            },
+            Mish => |x, _, g, _| {
+                let t = x.softplus().tanh();
+                g * &(&t + &(&(x * &x.sigmoid()) * &(t.square().neg() + 1.)))
+            },
+            Gelu => |x, _, g, _| {
+                use core::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
+                let cdf = x.mul_f64(-FRAC_1_SQRT_2).erfc() * 0.5;
+                let pdf = (x.square() * -0.5).exp().mul_f64(0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2);
+                g * &(&cdf + &(x * &pdf))
+            },
             other => return Err(unsupported(&format!("{other:?}"))),
         })
     }
@@ -58,7 +97,7 @@ impl BackwardFn for CurveBackward {
                 None => g * 0.0,
             }
         } else {
-            self.formula().expect("checked before backward")(&x[0], y, g)
+            self.formula().expect("checked before backward")(&x[0], y, g, self.k)
         };
         vec![Some(dx)]
     }
@@ -80,13 +119,8 @@ impl Tensor {
         }
         let all = all_of(k);
         if let Some(y) = self.detach().in_halves(Small::Curve(bent(curve, all)), None) {
-            let grad = move |x: &Tensor, g: &Tensor| match slope {
-                Some(slope) => x.times_slope(slope, all, g).expect("a device with a curve has its slope"),
-                None => g * 0.0,
-            };
-            return Tensor::typed_op(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], move |x, _, g| {
-                vec![Some(grad(&x[0], g))]
-            });
+            return Tensor::op_on(self.device(), y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self],
+                CurveBackward { curve, slope, k: all });
         }
         self.as_float(|x| x.one_pass(curve, slope, k).unwrap_or_else(|| compose(x)))
     }
@@ -196,7 +230,7 @@ impl Tensor {
         let [a, b] = [self, rhs].map(|t| &crate::backend::cpu::data(&t.0.buf)[..n]);
         let buf = crate::backend::cpu::curve::add_scaled(a, b, s);
         profile::work(2 * n, 12 * n);
-        Tensor::op(buf, self.0.shape.clone(), &[self, rhs], move |_, _, g| {
+        Tensor::second(buf, self.0.shape.clone(), &[self, rhs], move |_, _, g| {
             vec![Some(g.clone()), Some(g * s)]
         })
     }
@@ -225,9 +259,11 @@ impl Tensor {
         let Some(y) = one else {
             return compose(self);
         };
-        Tensor::typed_op(y.0.buf.clone(), y.0.shape.clone(), ty, &[self], move |x, _, g| {
+        Tensor::rule::<TWICE>(y.0.buf.clone(), y.0.shape.clone(), ty, &[self], move |x, _, g| {
             let x = &x[0];
-            let one = Tensor::activation(Which::GluSlope, &[g, x], &sizes, x.shape());
+            let one = if NO_GRAD.get() {
+                Tensor::activation(Which::GluSlope, &[g, x], &sizes, x.shape())
+            } else { None };
             vec![Some(one.unwrap_or_else(|| {
                 let [a, b] = [0, half].map(|at| x.narrow(d as isize, at, half));
                 let part = b.sigmoid();

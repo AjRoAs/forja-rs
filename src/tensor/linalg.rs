@@ -1269,7 +1269,11 @@ impl Tensor {
                 return x.abs().pow(p).sum_axes(axes).pow(1.0 / p as f64);
             }
             let y = no_grad(|| x.square().sum_axes(axes).sqrt());
-            x.recorded(&y, &[x], |x, y, g| {
+            Tensor::rule::<TWICE>(y.0.buf.clone(), y.0.shape.clone(), x.dtype(), &[x], |x, y, g| {
+                if !NO_GRAD.get() {
+                    let part = &x[0] / &y.masked_fill(&y.eq(0.0), 1.0);
+                    return vec![Some((g * &part).keep(&y.ne(0.0)))];
+                }
                 vec![Some((g * &(&x[0] / y)).keep(&y.ne(0.0)))]
             })
         })
