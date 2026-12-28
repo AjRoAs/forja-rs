@@ -191,7 +191,7 @@ impl Tensor {
         };
         let buf = on_device.unwrap_or_else(|| backend.select(&self.0.buf, &idx.read(), words));
         let from = idx.clone();
-        Tensor::typed_op(
+        Tensor::rule::<TWICE>(
             buf,
             vec![idx.len(), width],
             dtype,
@@ -226,7 +226,7 @@ impl Tensor {
         let y = no_grad(|| Tensor::cat(&[self, src], 0).pick(&from.clone().into()));
         let idx = idx.clone();
         let (buf, shape, dtype) = (y.0.buf.clone(), y.0.shape.clone(), y.dtype());
-        Tensor::typed_op(buf, shape, dtype, &[self, src], move |x, _, g| {
+        Tensor::rule::<TWICE>(buf, shape, dtype, &[self, src], move |x, _, g| {
             let count = idx.len();
             let kept = x[0].0.requires_grad.then(|| {
                 let own = from.lt(rows as i32).reshape(&[rows, 1]);
@@ -275,7 +275,9 @@ impl Tensor {
         };
         let sum = idx.reduce(Reduce::Sum, &x, rows);
         let idx = idx.clone();
-        let y = x.recorded(&sum, &[&x], move |_, _, g| vec![Some(g.pick(&idx))]);
+        let y = Tensor::rule::<TWICE>(sum.0.buf.clone(), sum.0.shape.clone(), x.dtype(), &[&x], move |_, _, g| {
+            vec![Some(g.pick(&idx))]
+        });
         y.to_dtype(self.result())
     }
 
@@ -457,7 +459,7 @@ impl Tensor {
             }
         });
         let idx = idx.clone();
-        self.recorded(&y, &[self, src], move |x, y, g| {
+        Tensor::rule::<TWICE>(y.0.buf.clone(), y.0.shape.clone(), self.dtype(), &[self, src], move |x, y, g| {
             let hit = |t: &Tensor, y: &Tensor| t.eq(y).to_dtype(DType::F32);
             let mut kept = hit(&x[0], y);
             if let Some(own) = &own {

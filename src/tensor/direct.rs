@@ -178,7 +178,7 @@ impl Tensor {
         }
         let buf = self.walk(offset, self.shape(), &steps)?;
         let axes: Vec<isize> = axes.iter().map(|&a| a as isize).collect();
-        Some(Tensor::typed_op(buf, self.shape().to_vec(), self.dtype(), &[self], move |_, _, g| {
+        Some(Tensor::rule::<TWICE>(buf, self.shape().to_vec(), self.dtype(), &[self], move |_, _, g| {
             vec![Some(g.flip(&axes))]
         }))
     }
@@ -266,7 +266,7 @@ impl Tensor {
         params.push(offset as u32);
         let buf = self.device().0.custom(kernels::paste(), &[&self.0.buf, &values.0.buf], &params, self.len())?;
         let slices = slices.to_vec();
-        Some(Tensor::typed_op(buf, self.shape().to_vec(), self.dtype(), &[self, values], move |x, _, g| {
+        Some(Tensor::rule::<TWICE>(buf, self.shape().to_vec(), self.dtype(), &[self, values], move |x, _, g| {
             let kept = x[0].0.requires_grad.then(|| g.slice_fill(&slices, 0.0));
             let written = x[1].0.requires_grad.then(|| g.slice(&slices).sum_to(x[1].shape()));
             vec![kept, written]
@@ -289,7 +289,7 @@ impl Tensor {
         let mut shape = self.shape().to_vec();
         shape[d] = idx.len();
         let idx = idx.clone();
-        Some(Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, _, g| {
+        Some(Tensor::rule::<TWICE>(buf, shape, self.dtype(), &[self], move |x, _, g| {
             let idx = if nearest { idx.in_range(&[n], || format!("{n} entries")) } else { idx.clone() };
             // Row by row, as if there were no axes before.
             let starts = Tensor::sequence(outer, 0, n as u32, g.device()).reshape(&[outer, 1]);
@@ -336,7 +336,7 @@ impl Tensor {
         let params = [n as u32, idx.len() as u32, inner as u32];
         let buf = self.device().0.custom(kernel, &[&self.0.buf, &values.0.buf, &table], &params, self.len())?;
         let (idx, axis) = (idx.to_vec(), d as isize);
-        Some(Tensor::typed_op(buf, self.shape().to_vec(), self.dtype(), &[self, values], move |x, _, g| {
+        Some(Tensor::rule::<TWICE>(buf, self.shape().to_vec(), self.dtype(), &[self, values], move |x, _, g| {
             let Some([own, last]) = &masks else {
                 return vec![Some(g.clone()), Some(g.index_select(axis, &idx))];
             };
@@ -419,7 +419,7 @@ impl Tensor {
             }
         };
         let (buf, shape, mask) = (y.0.buf.clone(), y.0.shape.clone(), mask.detach());
-        Some(Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, _, g| {
+        Some(Tensor::rule::<TWICE>(buf, shape, self.dtype(), &[self], move |x, _, g| {
             vec![Some(Tensor::zeros(x[0].shape(), g.device()).to_dtype(g.dtype()).mask_scatter(&mask, g))]
         }))
     }
@@ -448,7 +448,7 @@ impl Tensor {
             }
         };
         let mask = mask.detach();
-        Some(Tensor::typed_op(buf, self.shape().to_vec(), self.dtype(), &[self, src], move |x, _, g| {
+        Some(Tensor::rule::<TWICE>(buf, self.shape().to_vec(), self.dtype(), &[self, src], move |x, _, g| {
             let kept = x[0].0.requires_grad.then(|| g.masked_fill(&mask, 0.0));
             let written = x[1].0.requires_grad.then(|| g.mask_select(&mask).reshape(x[1].shape()));
             vec![kept, written]

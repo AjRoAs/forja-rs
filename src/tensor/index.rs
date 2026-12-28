@@ -225,7 +225,7 @@ impl Tensor {
         let (sizes, idx) = self.columns_along(axis, idx)?;
         let kernel = crate::backend::movement::take();
         let buf = self.device().0.custom(kernel, &[&self.0.buf, &idx.0.buf], &sizes, idx.len())?;
-        let y = Tensor::typed_op(buf, idx.shape().to_vec(), self.dtype(), &[self], move |x, _, g| {
+        let y = Tensor::rule::<TWICE>(buf, idx.shape().to_vec(), self.dtype(), &[self], move |x, _, g| {
             let zeros = Tensor::zeros(x[0].shape(), g.device()).to_dtype(g.dtype());
             vec![Some(zeros.scatter_along_axis(axis as isize, &idx, g, true))]
         });
@@ -258,7 +258,7 @@ impl Tensor {
         let buf = crate::backend::movement::by_tiles(device, &bufs, [n, m, inner, 3, columns], self.len())
             .or_else(|| device.custom(kernel, &bufs, &[n, m, inner, columns], self.len()))?;
         let a = axis as isize;
-        let y = Tensor::typed_op(buf, self.shape().to_vec(), self.dtype(), &[self, &src], move |x, _, g| {
+        let y = Tensor::rule::<TWICE>(buf, self.shape().to_vec(), self.dtype(), &[self, &src], move |x, _, g| {
             // Which row of the values stayed in each element, from 1 on, or 0 where none landed.
             let mut line = vec![1; idx.rank()];
             line[axis] = m as usize;
@@ -304,7 +304,7 @@ impl Tensor {
         let buf = crate::backend::movement::by_tiles(device, &bufs, params, self.len())
             .or_else(|| device.custom(kernel, &bufs, &params, self.len()))?;
         let a = axis as isize;
-        let y = Tensor::typed_op(buf, self.shape().to_vec(), DType::F32, &[self, &src], move |x, y, g| {
+        let y = Tensor::rule::<TWICE>(buf, self.shape().to_vec(), DType::F32, &[self, &src], move |x, y, g| {
             if code == 0 {
                 return vec![Some(g.clone()), Some(g.take_along_axis(a, &idx))];
             }
@@ -530,7 +530,7 @@ impl Tensor {
     /// `values`, the elements of `self` that `idx` picks along `d`, as recorded results.
     pub(super) fn picked(&self, values: &Tensor, d: usize, idx: &Tensor) -> Tensor {
         let idx = idx.clone();
-        self.recorded(values, &[self], move |x, _, g| {
+        Tensor::rule::<TWICE>(values.0.buf.clone(), values.0.shape.clone(), self.dtype(), &[self], move |x, _, g| {
             let zeros = Tensor::zeros(x[0].shape(), g.device()).to_dtype(g.float_lane());
             vec![Some(zeros.scatter_along_axis(d as isize, &idx, g, true).to_dtype(x[0].dtype()))]
         })
