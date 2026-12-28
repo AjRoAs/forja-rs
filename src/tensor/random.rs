@@ -316,11 +316,15 @@ impl Tensor {
             return self * &mask.to_dtype(self.dtype());
         };
         // The gradient passes where the values did: the same numbers again, instead of a mask kept.
-        Tensor::op(
+        Tensor::second(
             y.buffer().clone(),
             self.shape().to_vec(),
             &[self],
-            move |_, _, g| vec![Some(apply(g).expect("a kernel that has run"))],
+            move |_, _, g| {
+                let dx = if NO_GRAD.get() { apply(g).expect("a kernel that has run") }
+                         else { g.dropout_seeded(p, seed) };
+                vec![Some(dx)]
+            },
         )
     }
 }

@@ -250,6 +250,9 @@ fn operation(name: &str, xs: &[Tensor]) -> Tensor {
             bn.eps = 0.125;
             bn.forward(x)
         }
+        "self_attention" => forja::nn::attention(x, x, x, None, false, None),
+        "masked" => forja::nn::attention(x, b(), &xs[2], Some(&xs[3]), false, None),
+        "causal" => forja::nn::attention(x, b(), &xs[2], None, true, None),
         _ => panic!("unused fixture: {name}"),
     }
 }
@@ -297,6 +300,74 @@ fn batch_statistics_are_updated_only_once() {
             assert!((a - b).abs() < 1e-5);
         }
         assert_eq!(stats(), saved);
+    }
+}
+
+#[test]
+fn gradient_penalty_training() {
+    use forja::nn::{attention, group_norm_scaled};
+    let fx = io::from_bytes(
+        include_bytes!("data/torch_second.safetensors"),
+        &Device::cpu(),
+    )
+    .unwrap();
+    for d in devices() {
+        for tag in ["32", "64"] {
+            if tag == "64" && d.id() != "cpu" {
+                continue;
+            }
+            for name in ["cnn", "attn"] {
+                let key = |s: &str| format!("{name}.{tag}.{s}");
+                let load = |s: &str| fx[&key(s)].to_device(&d).requires_grad();
+                let check = |s: &str, t: &Tensor| {
+                    let want = &fx[&key(s)];
+                    assert_eq!(want.shape(), t.shape());
+                    let tol = if tag == "64" { 2e-12 } else { 1e-5 };
+                    for (v, r) in t.to_vec_f64().iter().zip(want.to_vec_f64()) {
+                        assert!(
+                            (v - r).abs() <= tol * r.abs().max(1.),
+                            "{d:?} {name} {s}: {v} vs {r}"
+                        );
+                    }
+                };
+                let x = load("input");
+                let mut w = [0, 1, 2, 3].map(|i| load(&format!("w0_{i}")));
+                for step in 0..4 {
+                    let y = if name == "cnn" {
+                        let z = x.conv2d(&w[0], 1, 0);
+                        group_norm_scaled(&z, 1, 0.125, &w[1], &w[2])
+                            .silu()
+                            .reshape(&[2, 8])
+                            .matmul(&w[3])
+                    } else {
+                        let [q, k, v] = [0, 1, 2].map(|i| x.matmul(&w[i]));
+                        attention(&q, &k, &v, None, false, None).matmul(&w[3])
+                    };
+                    let dx = y.sum().backward_graph().unwrap();
+                    let penalty = dx.get(&x).unwrap().square().sum();
+                    let loss = &y.square().mean() + &(&penalty * 0.125);
+                    check(&format!("penalty{step}"), &penalty);
+                    check(&format!("loss{step}"), &loss);
+                    let grads = loss.backward();
+                    for (i, t) in w.iter_mut().enumerate() {
+                        *t = no_grad(|| &*t - &(grads.get(t).unwrap() * 0.03125)).requires_grad();
+                        check(&format!("w{}_{i}", step + 1), t);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dropout_keeps_the_forward_mask() {
+    for d in devices() {
+        let x = Tensor::ones(&[128], &d).requires_grad();
+        let g = Tensor::ones(&[128], &d).requires_grad();
+        let y = x.dropout_seeded(0.5, 47);
+        let first = y.backward_graph_with(&g).unwrap();
+        let second = first.get(&x).unwrap().sum().backward();
+        assert_eq!(second.get(&g).unwrap().to_vec(), y.to_vec());
     }
 }
 

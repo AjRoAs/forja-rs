@@ -218,6 +218,43 @@ case('rms',lambda x,w: F.rms_norm(x,(4,),w,eps), values(2,4),values(4))
 for n in (4,16):
     case(f'batch{n}',lambda x: F.batch_norm(x,None,None,training=True,eps=eps),values(2,2,n))
 
+def attention(q,k,v,mask=0.):
+    return ((q @ k.transpose(-1,-2))*0.5 + mask).softmax(-1) @ v
+
+
+case('self_attention',lambda x: attention(x,x,x),values(1,2,3,4))
+case('masked',attention,values(1,2,2,4),values(1,1,3,4),values(1,1,3,4),values(2,3))
+case('causal',lambda q,k,v: attention(q,k,v,q.new_full((2,3),-torch.inf).triu(2)),
+     values(1,2,2,4),values(1,1,3,4),values(1,1,3,4))
+
+
+def train(name, model, *shapes):
+    data = [values(*shape) for shape in shapes]
+    for dtype,tag in [(torch.double,'64'),(torch.float,'32')]:
+        x,*weights = [torch.tensor(t,dtype=dtype,requires_grad=True) for t in data]
+        key = f'{name}.{tag}.'
+        out[key+'input'] = x.detach()
+        for i,w in enumerate(weights):
+            out[key+f'w0_{i}'] = w.detach().clone()
+        for step in range(4):
+            y = model(x,*weights)
+            dx, = torch.autograd.grad(y.sum(),x,create_graph=True)
+            penalty = dx.square().sum()
+            loss = y.square().mean()+penalty*0.125
+            out[key+f'loss{step}'] = loss.detach()
+            out[key+f'penalty{step}'] = penalty.detach()
+            grads = torch.autograd.grad(loss,weights)
+            with torch.no_grad():
+                for i,(w,g) in enumerate(zip(weights,grads)):
+                    w.sub_(g*0.03125)
+                    out[key+f'w{step+1}_{i}'] = w.detach().clone()
+
+
+train('cnn',lambda x,w,s,b,l: F.silu(F.group_norm(F.conv2d(x,w),1,s,b,eps)).flatten(1) @ l,
+      (2,1,4,4),(2,1,3,3),(2,),(2,),(8,2))
+train('attn',lambda x,q,k,v,l: attention(x @ q,x @ k,x @ v) @ l,
+      (1,1,3,4),(4,4),(4,4),(4,4),(4,2))
+
 path = Path(__file__).resolve().parents[1] / 'tests/data/torch_second.safetensors'
 save_file(out, path)
 print(f'{len(names)} gradgradchecks, {len(out)} tensors, {path.stat().st_size} bytes')
