@@ -267,6 +267,13 @@ with torch.backends.mkldnn.flags(enabled=False):
         case(name,lambda *xs: recurrent(getattr(torch._VF,name),*xs),values(1,3,2),
              values(gates*2,2),values(gates*2,2),values(gates*2),values(gates*2),*state)
 
+case('einsum', lambda x,y: torch.einsum('...ii,ij->...j',x,y),values(2,3,3),values(3,4))
+case('fft',lambda x: torch.view_as_real(torch.fft.fft(torch.view_as_complex(x))),values(2,5,2))
+case('rfft',lambda x: torch.view_as_real(torch.fft.rfft(x)),values(2,8))
+case('irfft',lambda x: torch.fft.irfft(torch.view_as_complex(x),n=5),values(2,3,2))
+case('stft',lambda x,w: torch.view_as_real(torch.stft(x,4,2,window=w,center=False,
+     return_complex=True).transpose(1,2)),values(1,10),values(4))
+
 path = Path(__file__).resolve().parents[1] / 'tests/data/torch_second.safetensors'
 save_file(out, path)
 print(f'{len(names)} gradgradchecks, {len(out)} tensors, {path.stat().st_size} bytes')

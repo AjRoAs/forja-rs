@@ -292,6 +292,16 @@ impl Tensor {
         Tensor::typed_op(buf, shape, self.dtype(), inputs, grad)
     }
 
+    /// Like `recorded`, with an audited differentiable adjoint.
+    pub(super) fn twice(
+        &self,
+        y: &Tensor,
+        inputs: &[&Tensor],
+        grad: impl Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
+    ) -> Tensor {
+        Tensor::rule::<TWICE>(y.0.buf.clone(), y.0.shape.clone(), self.dtype(), inputs, grad)
+    }
+
     /// Multiplies the rows by number into a matrix of ones, in the type of `self`.
     fn multiply_rows(&self, idx: &Index, rows: usize) -> Tensor {
         let prod = idx.reduce(Reduce::Prod, self, rows);

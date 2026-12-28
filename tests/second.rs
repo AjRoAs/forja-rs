@@ -289,6 +289,11 @@ fn operation(name: &str, xs: &[Tensor]) -> Tensor {
         "self_attention" => forja::nn::attention(x, x, x, None, false, None),
         "masked" => forja::nn::attention(x, b(), &xs[2], Some(&xs[3]), false, None),
         "causal" => forja::nn::attention(x, b(), &xs[2], None, true, None),
+        "einsum" => Tensor::einsum("...ii,ij->...j", &[x, b()]),
+        "fft" => x.dft(1, None, false, false),
+        "rfft" => x.unsqueeze(-1).dft(1, None, false, true),
+        "irfft" => x.dft(1, Some(5), true, true).squeeze(&[-1]),
+        "stft" => x.stft(4, 2, Some(b()), true),
         _ => panic!("unused fixture: {name}"),
     }
 }

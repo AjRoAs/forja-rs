@@ -359,7 +359,7 @@ impl Tensor {
             })
         });
         // The adjoint of a DFT is the one in the other direction.
-        self.recorded(&y, &[self], move |_, _, g| {
+        self.twice(&y, &[self], move |_, _, g| {
             vec![Some(g.complex_dft(!inverse, scale))]
         })
     }
@@ -380,7 +380,7 @@ impl Tensor {
             let x = self.detach().unsqueeze(-1).pad(&[(0, 0), (0, 0), (0, 1)]);
             x.complex_dft(false, scale).narrow(1, 0, bins)
         });
-        self.recorded(&y, &[self], move |_, _, g| {
+        self.twice(&y, &[self], move |_, _, g| {
             // `real_from_half` counts twice all frequencies but the first and the last.
             vec![Some((g * &twins(n, 0.5, g)).real_from_half(n, scale))]
         })
@@ -401,7 +401,7 @@ impl Tensor {
             let x = x.pad(&[(0, 0), (0, n - (n / 2 + 1)), (0, 0)]);
             x.complex_dft(true, scale).narrow(2, 0, 1).squeeze(&[-1])
         });
-        self.recorded(&y, &[self], move |_, _, g| {
+        self.twice(&y, &[self], move |_, _, g| {
             vec![Some(&g.half_from_real(scale) * &twins(n, 2.0, g))]
         })
     }

@@ -82,7 +82,10 @@ impl Tensor {
     fn strided(&self, sizes: Vec<usize>, strides: Vec<usize>) -> Tensor {
         let view = View { offset: 0, sizes: sizes.clone(), strides };
         let buf = self.device().0.gather(&self.0.buf, &view);
-        Tensor::op(buf, sizes, &[self], move |x, _, g| {
+        Tensor::second(buf, sizes, &[self], move |x, _, g| {
+            if !NO_GRAD.get() {
+                return vec![Some(g.place(&view, x[0].shape()))];
+            }
             let buf = g.device().0.scatter(&g.0.buf, &view, x[0].len());
             vec![Some(Tensor::leaf(g.device(), buf, x[0].shape().to_vec(), false))]
         })
