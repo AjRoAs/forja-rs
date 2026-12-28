@@ -25,9 +25,9 @@ En el orden recomendado.
 |---|---|---|
 | **TF32 con cuDNN** `t_baad3fa8` | Una convolución da -8,9984 en vez de -9, y `half::windows_are_found_with_any_geometry` falla en `cuda:0` con cuDNN. Está en GitHub desde b6021ba | A medias. Se sospecha de los motores Winograd de cuDNN. Falta calcular qué error admite TF32 en esa forma. Instrumentos de medida en `backup/t_baad3fa8` |
 | **Enteros grandes** `t_2a9aa866` | Muchas operaciones con enteros calculan en `f32`: por encima de 2^24 el resultado es falso, sin aviso | Sin empezar. Pide decidir el tipo del resultado: [detalle](PARIDAD-PENDIENTE.md) |
-| **Arreglos sin integrar** `t_f54636f8` | Una revisión corrigió varios errores que no llegaron a `main`: guardar pesos de forma atómica, parámetros compartidos contados dos veces, ritmo por grupo, bordes de `dilate`, `pairwise_distance` con p = 0, tres operadores de ONNX | Rama `backup/t_f54636f8-27-12`, sin probar y muy por detrás de `main`: traer cada arreglo a mano, con su test |
+| **Varios procesos en HIP** | Entrenar con un grupo de procesos en `hip:0` termina con SIGSEGV en `libamdhip64.so` (+0x1b353e, lectura de 0), 6 de 6 veces: `cargo test -p forja-train --all-features --test processes`. En CPU, CUDA y Vulkan va bien | Sin empezar. Pasa también en eda9028. La suite de subida no prueba los crates en HIP |
 | **Un test de `wgpu` se cuelga** `t_3a74025e` | `a_program_shares_its_wgpu_device` se cuelga, pierde la GPU o rompe el proceso de vez en cuando | Sin causa conocida |
-| **Tiempos de kernels cortos en CUDA** `t_fbd80cfa` | `a_profile_does_not_stop_other_threads` falla entre un tercio y la mitad de las veces: el perfilador puede medir mal los kernels muy cortos | Medido con otro programa usando la GPU; repetir con ella libre |
+| **Tiempos de kernels cortos en CUDA** `t_fbd80cfa` | `a_profile_does_not_stop_other_threads` falla entre una de cada cinco veces y la mitad: el perfilador puede medir mal los kernels muy cortos | También falla con la GPU libre (4 de 20) |
 | **WebGPU en Firefox** `t_4dcf42fd` | Fallos de lectura o de memoria intermitentes. Chrome pasa siempre | Descartadas la VRAM y la RAM |
 | **División en WebGL** `t_68691128` | 32 cocientes no redondean como la CPU en la Radeon | Puede ser un límite de GLSL: entonces, demostrarlo y documentarlo |
 | **División en llvmpipe** `t_a0178dff` | 22 cocientes no redondean como la CPU en Vulkan por software | Sin empezar |
@@ -49,7 +49,7 @@ Meta de esta fase: 1,05 veces o menos el tiempo de PyTorch en su modo más rápi
 | **Media precisión y TF32** `t_e078508a`, `t_d7d7940d` | CUDA cumple. Por detrás: 32 de 57 filas en Vulkan sobre la RTX, 12 en OpenCL, 9 en Vulkan y 4 en HIP sobre la Radeon, 2 en CPU |
 | **Convoluciones `f32`, pooling y ampliar** `t_1629ba8f` | CUDA cumple. Quedan 4 filas en HIP (dos ya resueltas en 39095fa) y 6 en OpenCL |
 | **Las mismas en Vulkan y WebGPU** `t_763fc4c0` | 48 de 51 filas cumplen en la RTX. Falta repasar la Radeon |
-| **Reducciones, normas y lógica** `t_98751e5d` | De 298 medidas quedaban 42 por detrás, 31 de ellas en Vulkan sobre la RTX. Cambios sin terminar en `backup/t_98751e5d-27-12` |
+| **Reducciones, normas y lógica** `t_98751e5d` | De 298 medidas quedaban 42 por detrás, 31 de ellas en Vulkan sobre la RTX. |
 | **Elemento a elemento y activaciones** `t_1e9f4efc` | Solo Vulkan en la RTX: 1,03-1,21, medido antes de `gpu/direct.rs` |
 | **Pérdidas, optimizadores y tensores pequeños** `t_9736fa99` | Muon en HIP y Vulkan, `small` en CPU y Vulkan, y repetir las filas de la RTX |
 | **Álgebra lineal** `t_699dcd24` | CUDA, HIP y CPU, a la par o cerca. Vulkan en la RTX, de 1,06 a 1,6 en matrices pequeñas y medianas |

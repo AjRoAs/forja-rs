@@ -7,7 +7,7 @@ hecho y cada función de Burn, una a una, en [PARIDAD-BURN.md](PARIDAD-BURN.md).
   comprueba que el hueco sigue ahí.
 - **PARIDAD-BURN.md es más optimista:** su tabla es anterior a esa lectura y da por «equivalentes» algunas de las
   funciones de esta lista. Donde se contradigan, vale esta.
-- **Arreglos sin integrar:** la misma lectura encontró errores y corrigió varios en la rama `backup/t_f54636f8`.
+- **Errores corregidos:** la misma lectura encontró errores; los corregidos ya están en `main`.
 - **El código `t_…`** de cada título es la tarjeta que tenía. Sirve para `python scripts/burn_parity.py --card CÓDIGO`
   en los tres grupos que salen en la tabla de huecos de PARIDAD-BURN.md: `t_1a6dd5e5`, `t_c3bc3d7f` y `t_9de9f3c6`.
 
@@ -128,7 +128,7 @@ La recomendación es (a). Cambia el comportamiento: revisa los productos (inferl
 - **Puntos de control:** falta activar el checkpointing de todo el modelo desde el dispositivo (`Balanced`).
 - **CustomOp:** no guarda estado del forward para el backward.
 
-Arreglado en la rama `backup/t_f54636f8`, **sin integrar en `main`**:
+Arreglado en `main`:
 - `clip_grad_norm` y `Lbfgs` cuentan una sola vez un parámetro compartido.
 - `Learner` respeta el ritmo de cada grupo (`Optimizer::rates`).
 
@@ -170,7 +170,7 @@ Hueco que deja `t_577d5344` frente a Burn (`OptimizerStateStorage`, `StatisticCo
 - **Comprobaciones al cargar.** No se rechazan tensores que sobran (`allow_unused`). No hay `validate`/`allow_partial` separados. Falta `DTypeMismatch`: 1,7 en un parámetro I32 se guarda sin aviso. Falta `overwrite(false)`. Los límites del lector (`ReaderLimits`) están fijos.
 - **Cómo se agrupan y adaptan los tensores.** Metadatos de safetensors en memoria. Grupos de tensores cuantizados (`TensorGrouping`). Adaptadores que reciben el tipo del módulo dueño. Filtros por función y no solo por expresión regular.
 
-Arreglado en la rama `backup/t_f54636f8`, **sin integrar en `main`**: `io::save` escribe de forma atómica.
+Arreglado en `main`: `io::save` escribe de forma atómica.
 
 **Dónde tocar.** `src/io/{pickle,pytorch,burnpack,store}.rs`, `src/io.rs` y `src/nn/quantizer.rs`.
 
@@ -222,7 +222,7 @@ Arreglado en la rama `backup/t_f54636f8`, **sin integrar en `main`**: `io::save`
 
 **Decidir antes de tocar.** MS-SSIM (sigue a torchmetrics), DISTS y FID (siguen a pytorch-fid) dan otros números que Burn por decisión. Deja la decisión escrita en la fila. Si añades el modo de Burn, que sea opcional.
 
-Arreglado en la rama `backup/t_f54636f8`, **sin integrar en `main`**: una sola columna de puntuaciones se toma como binaria.
+Arreglado en `main`: una sola columna de puntuaciones se toma como binaria.
 
 **Referencias.**
 - `scripts/gen_metric_fixtures.py` (torchmetrics, scikit-learn, jiwer…).
@@ -260,7 +260,7 @@ Arreglado en la rama `backup/t_f54636f8`, **sin integrar en `main`**: una sola c
 - Signos de QR (LAPACK).
 - Ventana de Hamming 0,54 (PyTorch).
 
-Arreglado en la rama `backup/t_f54636f8`, **sin integrar en `main`**:
+Arreglado en `main`:
 - El borde de `dilate` en I16.
 - Ventanas de tamaño 1.
 - `pairwise_distance` con p = 0 y p = -inf.
@@ -289,7 +289,7 @@ Lo cubren otras tarjetas, que no deben duplicarse:
 - Entrenar un modelo importado: t_02f7586b.
 - Grafos repartidos entre dispositivos: t_f475bb9d, que está en marcha y toca `src/graph/session.rs`. Haz rebase después de que se integre.
 
-Arreglado en la rama `backup/t_f54636f8`, **sin integrar en `main`**:
+Arreglado en `main`:
 - `Attention` con `qk_matmul_output_mode` 0 y `softcap`.
 - `LpPool`/`GlobalLpPool` con `p` real (opset 1).
 - `Upsample` de opset 1.

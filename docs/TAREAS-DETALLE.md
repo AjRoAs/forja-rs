@@ -24,38 +24,6 @@ Encontrado en t_d7d7940d (comentario 958, 27-12-2026). `main` y GitHub (eda9028)
 
 **Hecho cuando:** `half`, `torch_ops`, `autocast` y `gpu_agreement` en verde en cuda:0 con cuDNN y sin él, y ninguna fila de convolución empeora más de un 5 %. Integrar en `main` local, sin push. Avisar en el comentario final: `scripts/land.py` del perfil pasa ahora estos cuatro ficheros con cuDNN, y hasta que esté en verde no se sube nada.
 
-### Integrar los arreglos de errores de la rama backup/t_f54636f8
-
-`t_f54636f8`
-
-Antes era la auditoría de paridad con Burn, retirada por Alberto el 27-12-2026 (documentada en docs/PARIDAD-PENDIENTE.md). Aquí queda SOLO la corrección de errores: la auditoría encontró y arregló varios, y nunca llegaron a `main`.
-
-**Rama:** `backup/t_f54636f8` (f756c36, un solo commit SIN PROBAR, del 24-12, base 13bab2f). `main` ha cambiado mucho desde entonces: no la fusiones; trae cada arreglo a mano y comprueba antes, con un test que falle, que el error sigue ahí.
-
-**Arreglos que dice llevar**
-- `io::save` escribe de forma atómica: hoy un corte a mitad deja el archivo de pesos roto.
-- `clip_grad_norm` y `Lbfgs` cuentan una sola vez un parámetro compartido.
-- `Learner` respeta el ritmo de cada grupo (`Optimizer::rates`).
-- Métricas: una sola columna de puntuaciones se toma como binaria.
-- `dilate` en I16: el borde. Ventanas de señal de tamaño 1. `pairwise_distance` con p = 0 y p = -inf.
-- ONNX: `Attention` con `qk_matmul_output_mode` 0 y `softcap`; `LpPool` y `GlobalLpPool` con `p` real (opset 1); `Upsample` de opset 1.
-- Lo demás que haya en el diff de `src/` y `crates/`: revisarlo y decir qué se trae y qué no.
-
-**No entra:** funciones nuevas para parecerse a Burn, ni velocidad.
-
-**Hecho cuando** cada error está arreglado en `main` local con su test, o descartado con el motivo; tests de esas familias en verde en cpu, cuda:0, gpu:0, gpu:1, hip:0 y opencl:0; clippy limpio; quitada de docs/PARIDAD-PENDIENTE.md la mención a los que ya estén. Worktree propio, sin push.
-
-**Nota de trabajo**
-
-Para la auditoría: `python scripts/burn_parity.py --check` falla si algo queda sin estado, un hueco no tiene tarjeta, se cita un nombre que forja no define o el documento está viejo.
-
-**Lo que el script no prueba**, y toca comprobar aquí:
-- Que un «equivalente» lo sea de verdad: solo mira que el nombre exista. Los estados salen de leer código, no de ejecutar Burn contra forja.
-- Los métodos y campos sin fila propia **heredan** el estado de su tipo (en `Tensor` y `Device` de `burn-tensor` no se permite). Revisar los heredados de tipos «igual» y «equivalente», sobre todo en `burn-nn` y `burn-std`.
-- Los 514 «no aplica»: que el motivo siga siendo válido.
-
-He añadido `t_88cfe822` como madre de esta tarjeta.
-
 ### tests/device.rs: a_program_shares_its_wgpu_device se cuelga, pierde la GPU o rompe el proceso, de vez en cuando
 
 `t_3a74025e`
