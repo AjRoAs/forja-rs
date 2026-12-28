@@ -367,6 +367,12 @@ FN float f_atanh(float x) {
 #endif
 ";
 
+/// What is left of `x` after taking out `k ln 2` in [`WGSL_FN`], and the same for a driver that splits an `fma`:
+/// Mesa then joins both products, whose rounding is the error that two avoid. 0.693359375 is 355 / 512.
+#[cfg(feature = "gpu")]
+pub(crate) const REST_OF_EXP: (&str, &str) =
+    ("fma(k, -0.693359375, x)", "x - f32(i32(k) * 355) * 0.001953125");
+
 /// The names of the formulas in WGSL, on top of the functions of `gpu.rs`. WGSL has few of them, and
 /// promises little about those it has: `exp` may be `3 + 2 |x|` units off, so here it only sees what
 /// is left of `x` after taking out a power of 2, and `log` is only good away from 1.

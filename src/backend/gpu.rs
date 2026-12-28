@@ -588,6 +588,26 @@ const DIV_FN: &str = "fn dv(x: f32, y: f32) -> f32 {\n\
     let m = bitcast<u32>(r) & 0x7fffffffu;\n\
     return select(q, fma(r, 1.0 / y, q), m - 1u < 0x7f7fffffu);\n}\n";
 
+/// [`DIV_FN`] where an `fma` rounds twice: the remainder is computed with integers. It is less than a few
+/// times `y`, so what does not fit in 32 bits does not matter.
+const DIV_WHOLE_FN: &str = "fn dv(x: f32, y: f32) -> f32 {
+    let q = x / y;
+    let bx = bitcast<u32>(x); let by = bitcast<u32>(y); var bq = bitcast<u32>(q);
+    let ex = (bx >> 23u) & 255u; let ey = (by >> 23u) & 255u; let eq = (bq >> 23u) & 255u;
+    if (ex == 0u || ex == 255u || ey == 0u || ey == 255u || eq < 2u || eq > 253u) { return q; }
+    let my = i32((by & 0x7fffffu) | 0x800000u);
+    for (var i = 0; i < 2; i++) {
+        let shift = ex + 150u - ((bq >> 23u) & 255u) - ey;
+        if (shift < 22u || shift > 25u) { return q; }
+        let mq = (bq & 0x7fffffu) | 0x800000u;
+        let r = bitcast<i32>((((bx & 0x7fffffu) | 0x800000u) << shift) - mq * u32(my));
+        // Under a power of two, numbers are twice as close.
+        if (2 * r > my) { bq++; } else if (select(2, 4, mq == 0x800000u) * r < -my) { bq--; } else { break; }
+    }
+    return bitcast<f32>(bq);
+}
+";
+
 /// `log` may be 2^-21 off between 0.5 and 2, all of the result near 1. There this is the series of
 /// `2 atanh((x - 1) / (x + 1))`, whose first missing term is under 2^-26 of the result.
 pub(super) const LN_FN: &str = "fn ln(x: f32) -> f32 {\n\
@@ -1029,7 +1049,10 @@ impl Gpu {
         Some(Entry::new("wgpu", &[&[card.as_str(), driver, version], parts].concat()))
     }
 
-    fn pipeline(&self, key: &str, source: String) -> Compiled {
+    fn pipeline(&self, key: &str, mut source: String) -> Compiled {
+        if self.software {
+            source = source.replace(DIV_FN, DIV_WHOLE_FN).replace(curve::REST_OF_EXP.0, curve::REST_OF_EXP.1);
+        }
         let whole = key.strip_prefix("shader_").is_some_and(super::sequences::unchecked);
         let trusted = [product::PRODUCT, long::LONG, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES, conv::IN_PLACE, inside::INSIDE];
         let own = trusted.iter().any(|&start| key.starts_with(start)) || whole;
@@ -3057,8 +3080,8 @@ else {{ o[i] = x * c[at] - a[i + {step}] * s[at]; }}"
 
     fn swiglu(&self, gate: &Buf, up: &Buf, len: usize) -> Option<Buf> {
         let size = grid(len);
-        // Clamped: the exponential of a large number may not be infinite here.
-        let body = "o[i] = a[i] / (1.0 + exp(min(-a[i], 88.0))) * b[i];";
+        // The exponential of a large number may not be infinite here, so it is never asked for.
+        let body = "let e = exp(-abs(a[i])); o[i] = a[i] * (select(1.0, e, a[i] < 0.0) / (1.0 + e)) * b[i];";
         let source = || elementwise("f32", &[("a", "f32"), ("b", "f32")], body);
         let params = vec![size[0] * GROUP as u32, len as u32];
         Some(self.run("swiglu", source, &[raw(gate), raw(up)], params, len, size))

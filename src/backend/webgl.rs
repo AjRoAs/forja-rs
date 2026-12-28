@@ -193,6 +193,24 @@ const ATAN2_FN: &str = "float angle(float y, float x) {
 }
 ";
 
+/// `DIV_WHOLE_FN` of `gpu.rs`: there is no `fma` here.
+const DIV_FN: &str = "float dv(float x, float y) {
+    float q = x / y;
+    uint bx = floatBitsToUint(x), by = floatBitsToUint(y), bq = floatBitsToUint(q);
+    uint ex = (bx >> 23) & 255u, ey = (by >> 23) & 255u, eq = (bq >> 23) & 255u;
+    if (ex == 0u || ex == 255u || ey == 0u || ey == 255u || eq < 2u || eq > 253u) { return q; }
+    int my = int((by & 0x7fffffu) | 0x800000u);
+    for (int i = 0; i < 2; i++) {
+        uint shift = ex + 150u - ((bq >> 23) & 255u) - ey;
+        if (shift < 22u || shift > 25u) { return q; }
+        uint mq = (bq & 0x7fffffu) | 0x800000u;
+        int r = int((((bx & 0x7fffffu) | 0x800000u) << shift) - mq * uint(my));
+        if (2 * r > my) { bq++; } else if ((mq == 0x800000u ? 4 : 2) * r < -my) { bq--; } else { break; }
+    }
+    return uintBitsToFloat(bq);
+}
+";
+
 const REM_FN: &str = "float rem(float x, float y) {
     uint sign = floatBitsToUint(x) & 0x80000000u;
     uint a = floatBitsToUint(x) & 0x7fffffffu, b = floatBitsToUint(y) & 0x7fffffffu;
@@ -734,6 +752,7 @@ impl Backend for WebGl {
             Binary::Add => "x + y",
             Binary::Sub => "x - y",
             Binary::Mul => "x * y",
+            Binary::Div if ty != DType::I32 => "dv(x, y)",
             Binary::Div => "x / y",
             Binary::Eq => "T(x == y)",
             Binary::Lt => "T(x < y)",
@@ -762,6 +781,7 @@ impl Backend for WebGl {
                 Binary::Pow => POW_FN,
                 Binary::Max | Binary::Min => NAN_FN,
                 Binary::Atan2 => ATAN2_FN,
+                Binary::Div if ty != DType::I32 => DIV_FN,
                 Binary::Rem | Binary::Modulo => REM_FN,
                 _ => "",
             };

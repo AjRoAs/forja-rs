@@ -115,6 +115,21 @@ fn elementary_functions_are_as_exact_as_on_the_cpu() {
             // An NPU divides on the CPU; nothing here rounds to 16 bits.
             assert_eq!(wrong, 0, "quotients by {s} on {name}");
         }
+        // Any two numbers whose quotient is far from the ends of the range, and those next to powers of two.
+        let mut any = |n: usize| -> Vec<f32> {
+            let bits = |rng: &mut Rng| match rng.below(8) {
+                0 => [0, 1, 2, 0x7f_ffff, 0x7f_fffe][rng.below(5)],
+                _ => rng.below(1 << 23) as u32,
+            };
+            let one = |rng: &mut Rng| f32::from_bits((rng.below(2) as u32) << 31 | (97 + rng.below(60) as u32) << 23 | bits(rng));
+            (0..n).map(|_| one(&mut rng)).collect()
+        };
+        let (a, b) = (any(1 << 20), any(1 << 20));
+        let on = |v: &[f32]| Tensor::from_vec(v.to_vec(), &[v.len()], &dev);
+        let y = (&on(&a) / &on(&b)).to_vec();
+        let wrong: Vec<_> = (0..a.len()).filter(|&i| y[i].to_bits() != (a[i] / b[i]).to_bits()).collect();
+        let first = wrong.first().map(|&i| (a[i], b[i], y[i]));
+        assert!(wrong.is_empty(), "{} quotients on {name}, the first one of {first:?}", wrong.len());
     }
 }
 
