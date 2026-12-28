@@ -287,8 +287,8 @@ impl Tensor {
         sizes.extend(kernel);
         steps.extend((0..r).map(|d| dilation[d] * st[2 + d]));
         let view = View { offset: 0, sizes, strides: steps };
-        self.gather(view, move |x, g| {
-            g.fold_buffer(fold, x.shape())
+        self.gather_rule::<TWICE>(view, move |x, g| {
+            if NO_GRAD.get() { g.fold_buffer(fold, x.shape()) } else { g.fold_nd(fold, x.shape().to_vec()) }
         })
     }
 
@@ -305,7 +305,7 @@ impl Tensor {
             fold.dilation[3 - r..].to_vec(),
         );
         let unfolded = x.shape().to_vec();
-        Tensor::typed_op(y.0.buf.clone(), shape, x.dtype(), &[&x], move |_, _, g| {
+        Tensor::rule::<TWICE>(y.0.buf.clone(), shape, x.dtype(), &[&x], move |_, _, g| {
             vec![Some(g.windows_nd(&kernel, &stride, &dilation).reshape(&unfolded))]
         })
     }
@@ -497,7 +497,10 @@ impl Tensor {
             strides: vec![c.c * deep * area, c.stride[0] * area, deep * area, c.dilation[0] * area, w, 1],
         };
         // Back, only the taps of the depth land on each pixel.
-        let windows = x.gather(view, move |x, g| g.permute(&[0, 1, 4, 5, 2, 3]).fold_buffer(fold, x.shape()));
+        let windows = x.gather_rule::<TWICE>(view, move |x, g| {
+            let g = g.permute(&[0, 1, 4, 5, 2, 3]);
+            if NO_GRAD.get() { g.fold_buffer(fold, x.shape()) } else { g.fold_nd(fold, x.shape().to_vec()) }
+        });
         let o = ConvOptions::default().stride(&c.stride[1..]).dilation(&c.dilation[1..]).groups(c.groups);
         let o = ConvOptions { padding: c.padding[1..].to_vec(), ..o };
         let weight = weight.reshape(&[c.out, c.c / c.groups * k0, kh, kw]);
@@ -531,7 +534,10 @@ impl Tensor {
         let shape = [&[c.n, c.out][..], &windows[3 - r..]].concat();
         let work = c.work();
         crate::profile::work(work[0], work[1]);
-        Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
+        Some(Tensor::second(buf, shape, &[self, weight], move |x, _, g| {
+            if !NO_GRAD.get() {
+                return conv_grad::gradients(x, g, &conv_grad::options(&c, g.rank()));
+            }
             let g = g.to_dtype(DType::F32);
             vec![
                 x[0].0.requires_grad.then(|| g.convolution_pass(&x[1], &c, Pass::InputGrad, x[0].shape())),
@@ -589,7 +595,12 @@ impl Tensor {
         // Each gradient takes as much as the convolution.
         let work = [2 * results * (weight.len() / c), 4 * (self.len() + weight.len() + results)];
         crate::profile::work(work[0], work[1]);
-        Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
+        Some(Tensor::second(buf, shape, &[self, weight], move |x, _, g| {
+            if !NO_GRAD.get() {
+                let i = 5 - g.rank();
+                let o = ConvOptions::default().stride(&f.stride[i..]).dilation(&f.dilation[i..]).groups(f.c);
+                return conv_grad::gradients(x, g, &o);
+            }
             let g = g.to_dtype(DType::F32);
             let pass = |t: &Tensor, p: Pass, like: &Tensor| {
                 let buf = g.device().0.depthwise(&g.0.buf, &t.0.buf, f, p);
@@ -629,7 +640,12 @@ impl Tensor {
         // Each gradient takes as much as the convolution.
         let work = [2 * results * (weight.len() / out), 4 * (self.len() + weight.len() + results)];
         crate::profile::work(work[0], work[1]);
-        Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
+        Some(Tensor::second(buf, shape, &[self, weight], move |x, _, g| {
+            if !NO_GRAD.get() {
+                let i = 5 - g.rank();
+                let o = ConvOptions::default().stride(&f.stride[i..]).dilation(&f.dilation[i..]).groups(groups);
+                return conv_grad::gradients(x, g, &o);
+            }
             let g = g.to_dtype(DType::F32);
             let pass = |t: &Tensor, p: Pass, like: &Tensor| {
                 let buf = g.device().0.convolve(&g.0.buf, &t.0.buf, f, [out, groups], p)?;
@@ -763,7 +779,14 @@ impl Tensor {
         let work = c.work();
         crate::profile::work(work[0], work[1]);
         let shape = [&[n, out][..], &size].concat();
-        Some(Tensor::op(buf, shape, &[self, weight], move |x, _, g| {
+        Some(Tensor::second(buf, shape, &[self, weight], move |x, _, g| {
+            if !NO_GRAD.get() {
+                let o = conv_grad::options(&c, g.rank());
+                return vec![
+                    x[0].is_tracked().then(|| g.conv(&x[1], &o)),
+                    x[1].is_tracked().then(|| g.weight_pass(&x[0], &x[1].shape()[2..], &o)),
+                ];
+            }
             let g = g.to_dtype(DType::F32);
             vec![
                 x[0].0.requires_grad.then(|| g.fastest_pass(&x[1], &c, Pass::Forward, x[0].shape())),
@@ -827,7 +850,7 @@ impl Tensor {
                 return y;
             }
         }
-        self.pool(&x, k, s, &p.dilation, |w| w.max_axis(-1))
+        self.pool(&x, k, s, &p.dilation, |w| w.maximum_along::<false, true>(-1))
     }
 
     /// Max pooling and, as `I32`, the position of each maximum in its `[n, c]` plane, flattened:

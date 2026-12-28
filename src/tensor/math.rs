@@ -366,7 +366,7 @@ impl Tensor {
             return y;
         }
         self.as_float(|x| {
-            let m = x.maximum_along::<true>(axis);
+            let m = x.maximum_along::<true, false>(axis);
             // An axis of infinities would give NaN; their shift is 0 instead.
             let finite = m.detach().abs().lt(&Tensor::full(f32::INFINITY, &[], x.device()));
             let m = m.keep(&finite);

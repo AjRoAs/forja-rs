@@ -490,7 +490,7 @@ impl Tensor {
         let buf = self.device().0.custom(kernels::unfold(), &[&self.0.buf], &p, numel(&shape))?;
         let (kernel, stride, dilation) = (kernel.to_vec(), stride.to_vec(), dilation.to_vec());
         let padding = padding.to_vec();
-        Some(Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, _, g| {
+        Some(Tensor::rule::<TWICE>(buf, shape, self.dtype(), &[self], move |x, _, g| {
             vec![Some(g.fold(&x[0].shape()[2..], &kernel, &stride, &padding, &dilation))]
         }))
     }
@@ -506,7 +506,7 @@ impl Tensor {
         let buf = self.device().0.custom(kernels::fold(), &[&self.0.buf], &p, numel(&shape))?;
         let (kernel, stride, dilation) = (kernel.to_vec(), stride.to_vec(), dilation.to_vec());
         let padding = padding.to_vec();
-        Some(Tensor::typed_op(buf, shape, DType::F32, &[self], move |_, _, g| {
+        Some(Tensor::second(buf, shape, &[self], move |_, _, g| {
             vec![Some(g.unfold(&kernel, &stride, &padding, &dilation))]
         }))
     }

@@ -88,7 +88,47 @@ fn floats(a: &Tensor, b: &Tensor) -> (Tensor, Tensor, DType) {
     a.float_pair(&b).unwrap_or((a, b, dtype))
 }
 
+// The three passes form a trilinear pairing <conv(x,w), g>. Differentiating
+// any one of them gives the other two, without saving im2col windows.
+pub(super) fn options(c: &Convolution, rank: usize) -> ConvOptions {
+    let i = 5 - rank;
+    ConvOptions {
+        stride: c.stride[i..].to_vec(), padding: c.padding[i..].to_vec(),
+        dilation: c.dilation[i..].to_vec(), groups: c.groups, ..Default::default()
+    }
+}
+
+pub(super) fn gradients(x: &[Tensor], g: &Tensor, o: &ConvOptions) -> Vec<Option<Tensor>> {
+    vec![
+        x[0].is_tracked().then(|| g.input_pass(&x[1], &x[0].shape()[2..], o)),
+        x[1].is_tracked().then(|| x[0].weight_pass(g, &x[1].shape()[2..], o)),
+    ]
+}
+
 impl Tensor {
+    fn input_pass(&self, w: &Tensor, size: &[usize], o: &ConvOptions) -> Tensor {
+        let y = no_grad(|| self.conv_input_grad(w, size, o));
+        let o = o.clone();
+        Tensor::rule::<TWICE>(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &[self, w], move |x, _, h| {
+            vec![
+                x[0].is_tracked().then(|| h.conv(&x[1], &o)),
+                x[1].is_tracked().then(|| h.weight_pass(&x[0], &x[1].shape()[2..], &o)),
+            ]
+        })
+    }
+
+    pub(super) fn weight_pass(&self, g: &Tensor, kernel: &[usize], o: &ConvOptions) -> Tensor {
+        if NO_GRAD.get() { return self.conv_weight_grad(g, kernel, o); }
+        let y = no_grad(|| self.conv_weight_grad(g, kernel, o));
+        let o = o.clone();
+        Tensor::rule::<TWICE>(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &[self, g], move |x, _, h| {
+            vec![
+                x[0].is_tracked().then(|| x[1].input_pass(h, &x[0].shape()[2..], &o)),
+                x[1].is_tracked().then(|| x[0].conv(h, &o)),
+            ]
+        })
+    }
+
     /// A gradient through [`Backend::convolution`](crate::backend::Backend::convolution), from
     /// `self`, that of the result, and the operand that stays. `None` if the backend has none.
     fn pass_alone(&self, other: &Tensor, c: &Convolution, pass: Pass) -> Option<Tensor> {

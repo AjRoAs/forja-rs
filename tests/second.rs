@@ -25,6 +25,9 @@ fn operation(name: &str, xs: &[Tensor]) -> Tensor {
         self, CrossEntropy,
         Reduction::{Mean, Sum},
     };
+    use forja::{
+        ConvOptions, Coordinates, GridMode, GridPadding, Interpolation, PoolOptions, Resize,
+    };
     let labels = || Tensor::from_i32(vec![2, 0], &[2], xs[0].device());
     let x = &xs[0];
     let constant = |v| Tensor::full(v, x.shape(), x.device()).to_dtype(x.dtype());
@@ -200,7 +203,58 @@ fn operation(name: &str, xs: &[Tensor]) -> Tensor {
         }
         "cosine" => loss::cosine_embedding(x, b(), &Tensor::ones(&[2], x.device()), 0., Mean),
         "margin" => loss::multi_margin(x, &labels(), 2, 1., None, Mean),
+        "conv1" => x.conv(
+            b(),
+            &ConvOptions::default()
+                .stride(&[2])
+                .dilation(&[2])
+                .padding(&[1])
+                .groups(2),
+        ),
+        "conv2" => x.conv2d(b(), 1, 1),
+        "depth" => x.conv(b(), &ConvOptions::default().groups(2)),
+        "conv3" => x.conv(b(), &ConvOptions::default()),
+        "transposed" => x.conv_transpose(
+            b(),
+            &ConvOptions::default()
+                .stride(&[2])
+                .dilation(&[2])
+                .padding(&[1])
+                .output_padding(&[1])
+                .groups(2),
+        ),
+        "unfold" => x.unfold(&[2, 2], &[], &[], &[]),
+        "fold" => x.fold(&[3, 3], &[2, 2], &[], &[], &[]),
+        "maxpool" => x.max_pool2d(2, 1),
+        "avgpool" => x.avg_pool(&PoolOptions::new(&[2, 2]).stride(&[1])),
+        "adaptive" => x.adaptive_avg_pool(&[2, 2]),
+        "bilinear" => x.resize_axes(
+            &[(2, 6, None), (3, 6, None)],
+            &Resize::new(Interpolation::Linear, Coordinates::HalfPixel),
+        ),
+        "grid" => x.grid_sample(b(), GridMode::Linear, GridPadding::Zeros, true),
+        "fixed_grid" => x.grid_sample(
+            &Tensor::from_vec(vec![-0.5, 0.25, 0.25, -0.5], &[1, 1, 2, 2], x.device())
+                .to_dtype(x.dtype()),
+            GridMode::Linear,
+            GridPadding::Zeros,
+            true,
+        ),
         _ => panic!("unused fixture: {name}"),
+    }
+}
+
+#[test]
+fn pool_ties_select_the_first_pixel() {
+    for d in devices() {
+        for ty in [DType::F32, DType::F64] {
+            if ty == DType::F64 && d.id() != "cpu" {
+                continue;
+            }
+            let x = Tensor::ones(&[1, 1, 2, 2], &d).to_dtype(ty).requires_grad();
+            let dx = x.max_pool2d(2, 1).backward_graph().unwrap();
+            assert_eq!(dx.get(&x).unwrap().to_vec(), [1., 0., 0., 0.]);
+        }
     }
 }
 

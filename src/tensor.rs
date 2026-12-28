@@ -1358,7 +1358,7 @@ impl Tensor {
                     None => self.small_view(&view),
                 }
             {
-                return Tensor::typed_op(buf, view.sizes, self.dtype(), &[self], move |x, _, g| {
+                return Tensor::rule::<SECOND>(buf, view.sizes, self.dtype(), &[self], move |x, _, g| {
                     vec![Some(grad(&x[0], g).to_dtype(x[0].dtype()))]
                 });
             }
@@ -1542,7 +1542,7 @@ impl Tensor {
                 let mut shape = a.0.shape.clone();
                 shape[d] = total;
                 let axis = d as isize;
-                return Tensor::typed_op(buf, shape, dtype, &[a, b], move |_, _, g| {
+                return Tensor::rule::<TWICE>(buf, shape, dtype, &[a, b], move |_, _, g| {
                     vec![Some(g.narrow(axis, 0, na)), Some(g.narrow(axis, na, nb))]
                 });
             }
@@ -1664,10 +1664,10 @@ impl Tensor {
     }
     /// Maximum over one axis, kept with size 1. Ties share the gradient evenly.
     pub fn max_axis(&self, axis: isize) -> Tensor {
-        self.maximum_along::<false>(axis)
+        self.maximum_along::<false, false>(axis)
     }
 
-    fn maximum_along<const LOG_SUM: bool>(&self, axis: isize) -> Tensor {
+    fn maximum_along<const LOG_SUM: bool, const POOL: bool>(&self, axis: isize) -> Tensor {
         if !self.is_wide() {
             let fast = self.narrow_extreme(Statistic::Max, self.axis(axis));
             return fast.unwrap_or_else(|| self.as_words(|x| x.max_axis(axis)));
@@ -1679,6 +1679,9 @@ impl Tensor {
         shape[d] = 1;
         let buf = self.reduce_with(Reduce::Max, outer, n, inner);
         Tensor::rule::<TWICE>(buf, shape, self.dtype(), &[self], move |x, y, g| {
+            if POOL && !NO_GRAD.get() {
+                return vec![Some(x[0].pool_gradient(g))];
+            }
             let mask = x[0].mask(Binary::Eq, y);
             // logsumexp factors out the tied maxima as a group. Their equal
             // first-order shares must still vary relative to each other.
@@ -1986,11 +1989,14 @@ impl Tensor {
                 .permute(&[0, 3, 1, 2]);
         };
         profile::work(work[0], work[1]);
-        Tensor::op(
+        Tensor::second(
             buf,
             vec![n, out, lh, lw],
             &[self, weight],
             move |x, _, g| {
+                if !NO_GRAD.get() {
+                    return conv_grad::gradients(x, g, &conv_grad::options(&conv.into(), 4));
+                }
                 let (dev, gb) = (&g.device().0, &g.0.buf);
                 let leaf =
                     |b: Buf, t: &Tensor| Tensor::leaf(g.device(), b, t.shape().to_vec(), false);
@@ -2064,8 +2070,16 @@ impl Tensor {
         let win = self.reshape(&[n * c, 1, h, w]).windows(size, size, stride);
         let (lh, lw) = (win.shape()[1], win.shape()[2]);
         win.reshape(&[n, c, lh, lw, size * size])
-            .max_axis(-1)
+            .maximum_along::<false, true>(-1)
             .reshape(&[n, c, lh, lw])
+    }
+
+    // PyTorch max pooling selects the first maximum, unlike amax. Keep
+    // backward()'s historical tie sharing, but use that convention when recording.
+    fn pool_gradient(&self, g: &Tensor) -> Tensor {
+        let n = self.shape()[self.rank() - 1];
+        let positions = Tensor::arange(0, n as i32, 1, self.device());
+        g.expand(self.shape()).keep(&self.argmax_axis(-1).eq(&positions))
     }
 
     /// The largest value of every window, in `shape`, where the backend does it in one pass.
@@ -2074,7 +2088,14 @@ impl Tensor {
             return None;
         }
         let buf = self.device().0.max_pool2d(&self.0.buf, w)?;
-        Some(Tensor::op(buf, shape, &[self], move |x, y, g| {
+        Some(Tensor::second(buf, shape, &[self], move |x, y, g| {
+            if !NO_GRAD.get() {
+                let win = x[0].detach().reshape(&[w.n, 1, w.h, w.w]).windows(w.kh, w.kw, w.stride);
+                let cols = win.reshape(&[g.len(), w.kh * w.kw]).pool_gradient(&g.reshape(&[g.len(), 1]));
+                let fold = Fold { n: w.n, c: 1, size: [1, w.h, w.w], kernel: [1, w.kh, w.kw],
+                    stride: [1, w.stride, w.stride], dilation: [1; 3] };
+                return vec![Some(cols.fold_nd(fold, vec![w.n, 1, w.h, w.w]).reshape(x[0].shape()))];
+            }
             let gx = g
                 .device()
                 .0

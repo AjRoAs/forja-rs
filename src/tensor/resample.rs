@@ -66,13 +66,19 @@ impl Tensor {
         };
         let buf = self.device().0.resample(&self.0.buf, planes, [&down, &across], factor)?;
         crate::profile::work(2 * numel(&shape) * down.taps * across.taps, 4 * (self.len() + numel(&shape)));
-        Some(Tensor::op(buf, shape, &[self], move |x, _, g| {
+        Some(self.filter_result(buf, shape, planes, [down, across], factor))
+    }
+
+    fn filter_result(&self, buf: Buf, shape: Vec<usize>, planes: usize, [down, across]: [Taps; 2], factor: f32) -> Tensor {
+        Tensor::second(buf, shape, &[self], move |x, _, g| {
             let g = g.to_dtype(DType::F32);
             let axes = [down.back(), across.back()];
             let buf = g.device().0.resample(&g.0.buf, planes, axes.each_ref(), factor);
             let buf = buf.expect("a backend that resamples does it with any taps");
-            vec![Some(Tensor::leaf(g.device(), buf, x[0].shape().to_vec(), false))]
-        }))
+            let shape = x[0].shape().to_vec();
+            vec![Some(if NO_GRAD.get() { Tensor::leaf(g.device(), buf, shape, false) }
+                      else { g.filter_result(buf, shape, planes, axes, factor) })]
+        })
     }
 }
 

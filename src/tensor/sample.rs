@@ -247,7 +247,12 @@ fn grid_direct(x: &Tensor, grid: &Tensor, mode: GridMode, padding: GridPadding, 
         return Some(Tensor::leaf(x.device(), buf, vec![n, c, p], false));
     }
     let grid = grid.detach();
-    Some(Tensor::op(buf, vec![n, c, p], &[x], move |x, _, g| {
+    Some(Tensor::second(buf, vec![n, c, p], &[x], move |x, _, g| {
+        if !NO_GRAD.get() {
+            let axes = taps_of_grid(&grid.reshape(&[n * p, 2]), &[h, w], mode, padding, align);
+            let flat = x[0].detach().reshape(&[n, c, h * w]);
+            return vec![Some(spread_taps(g, &flat, &axes, &[h, w]).reshape(x[0].shape()))];
+        }
         let (x, g) = (&x[0], g.to_dtype(DType::F32));
         let on_host = g.device().0.host(&g.0.buf).is_some();
         if on_host && mode != GridMode::Cubic {

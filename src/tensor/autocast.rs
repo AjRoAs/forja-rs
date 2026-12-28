@@ -126,7 +126,8 @@ impl Tensor {
         let shape = [&[c.n, c.out][..], &c.windows()?[3 - r..]].concat();
         conv_work(&c, types);
         let o = o.clone();
-        let y = Tensor::typed_op(buf, shape, types[1], &[&x, &k], move |x, _, g| {
+        let y = Tensor::rule::<TWICE>(buf, shape, types[1], &[&x, &k], move |x, _, g| {
+            if !NO_GRAD.get() { return conv_grad::gradients(x, g, &o); }
             let (size, kernel) = (&x[0].shape()[2..], &x[1].shape()[2..]);
             vec![
                 x[0].0.requires_grad.then(|| g.conv_input_grad(&x[1], size, &o)),

@@ -174,6 +174,42 @@ case('cosine', lambda a,b: F.cosine_embedding_loss(a,b,a.new_ones(2)), signed,x)
 case('margin', lambda x: ((x - x.gather(1,labels[:,None]) + 1).relu().square().masked_fill(
     F.one_hot(labels,3).bool(),0)).mean(), signed)
 
+def values(*shape):
+    return torch.randn(*shape, dtype=torch.double).mul(0.4).tolist()
+
+
+case('conv1', lambda a,w: F.conv1d(a,w,stride=2,dilation=2,padding=1,groups=2),
+     values(1,4,6),values(4,2,2))
+case('conv2', lambda a,w: F.conv2d(a,w,padding=1), values(1,2,4,4),values(2,2,3,3))
+case('depth', lambda a,w: F.conv2d(a,w,groups=2), values(1,2,3,3),values(2,1,2,2))
+case('conv3', F.conv3d, values(1,1,3,3,3),values(2,1,2,2,2))
+case('transposed', lambda a,w: F.conv_transpose2d(a,w,stride=2,dilation=2,padding=1,
+     output_padding=1,groups=2), values(1,2,2,3),values(2,2,2,2))
+image = values(1,1,3,3)
+case('unfold',lambda x: F.unfold(x,2),image)
+case('fold',lambda x: F.fold(x,(3,3),2),values(1,4,4))
+case('maxpool',lambda x: F.max_pool2d(x,2,1),image)
+case('avgpool',lambda x: F.avg_pool2d(x,2,1),image)
+case('adaptive',lambda x: F.adaptive_avg_pool2d(x,(2,2)),image)
+case('bilinear',lambda x: F.interpolate(x,scale_factor=2,mode='bilinear',align_corners=False),image)
+
+
+# Native grid_sampler_2d_backward has no double backward in PyTorch. Use
+# bilinear interpolation in the interior, checked against the native forward.
+def grid(x, q):
+    u,v = (q+1).unbind(-1)
+    a,b = u.floor().long(), v.floor().long()
+    s,t = u-a,v-b
+    z = x[0,0]
+    y = ((1-t)*((1-s)*z[b,a]+s*z[b,a+1])+t*((1-s)*z[b+1,a]+s*z[b+1,a+1])).unsqueeze(1)
+    torch.testing.assert_close(y,F.grid_sample(x,q,align_corners=True))
+    return y
+
+
+points = [[[[-0.5,0.25],[0.25,-0.5]]]]
+case('grid',grid,image,points)
+case('fixed_grid',lambda x: grid(x,x.new_tensor(points)),image)
+
 path = Path(__file__).resolve().parents[1] / 'tests/data/torch_second.safetensors'
 save_file(out, path)
 print(f'{len(names)} gradgradchecks, {len(out)} tensors, {path.stat().st_size} bytes')
