@@ -155,6 +155,8 @@ struct Gpu {
     f: Functions,
     api: &'static str,
     name: String,
+    /// Its number among those of the API.
+    index: c_int,
     integrated: bool,
     /// SMs of a card of NVIDIA, or 1.
     cores: usize,
@@ -334,6 +336,9 @@ fn hip_library() -> Result<&'static Library> {
     )?;
     #[cfg(target_os = "linux")]
     variables::settle();
+    // Now, although few programs need it (3 ms and 9 MB): opened once HIP is in use, joining a group ends the
+    // process inside HIP. See `scripts/rccl_late.c`.
+    ccl::Library::of("HIP");
     Ok(library)
 }
 
@@ -568,6 +573,7 @@ impl Gpu {
             f,
             api,
             name,
+            index: index as c_int,
             integrated: integrated != 0,
             cores: cores.max(1) as usize,
             current,
@@ -771,6 +777,12 @@ impl Driver for Gpu {
             }
         };
         check("copy between cards", status).map(|()| true)
+    }
+    fn address(&self) -> Option<String> {
+        let mut text = [0u8; 64];
+        // SAFETY: a buffer of the length that it is told.
+        let status = unsafe { (self.f.device_pci)(text.as_mut_ptr().cast(), 64, self.index) };
+        pci_address(std::ffi::CStr::from_bytes_until_nul(&text).ok()?.to_str().ok().filter(|_| status == 0)?)
     }
     fn ccl(&self) -> Option<&'static ccl::Library> {
         self.current.make().ok()?;

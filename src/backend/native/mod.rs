@@ -366,6 +366,10 @@ pub trait Driver: Send + Sync {
     fn copy_from(&self, _mem: u64, _from: &dyn Driver, _source: u64, _bytes: usize) -> Result<bool> {
         Ok(false)
     }
+    /// Where the card is in the machine, if the driver says.
+    fn address(&self) -> Option<String> {
+        None
+    }
     /// The vendor's library of collective operations, with the card current on this thread, if the
     /// machine has one.
     fn ccl(&self) -> Option<&'static ccl::Library> {

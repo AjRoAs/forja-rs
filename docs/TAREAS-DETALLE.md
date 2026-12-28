@@ -1378,22 +1378,6 @@ NO cuentan los `LogSoftmax` `_expanded` en float64: `1 + 8,5e-18` es 1 también 
 - GPU, QNN, OpenVINO y TFLite sin cambios; los modelos del zoo dan lo mismo y no van más lentos.
 - docs/ONNX.md, COMPARATIVA.md y PENDIENTE.md al día. Commit solo de lo propio, integrar en `main` y `git push origin main`.
 
-### inferllm-rs: Mistral, Gemma, SentencePiece, tekken y YaRN desde directorios de Hugging Face
-
-`t_59933e57`
-
-En `~/proyectos/inferllm-rs`. t_d335e56f añadió desde GGUF: SentencePiece, tekken, YaRN/NTK, plantillas de chat, y las arquitecturas `mistral3`, `gemma`, `gemma2` y `gemma3`. `src/source.rs` (t_03945e8c) convierte directorios de Hugging Face en metadatos de GGUF, pero solo para llama, qwen2 y qwen3 con BPE de bytes. Falta en `src/source.rs`:
-
-- `model_type` `mistral`, `ministral3`/`mistral3`, `gemma`, `gemma2`, `gemma3_text` (y el `text_config` de los multimodales): claves de `Config::from_metadata`, nombres de tensores (las normas posteriores de Gemma; ojo: `post_attention_layernorm` es otra norma en Gemma 2/3 que en LLaMA), y lo que hace el conversor de llama.cpp con los pesos (Gemma suma 1 a las normas).
-- `layer_types`/`sliding_window`, `hidden_activation` GELU, topes de Gemma 2, `rope_local_base_freq`.
-- `rope_type: yarn` y `dynamic`, con sus betas, mscale y `attention_factor`. Lo que no se reconozca sigue siendo un error.
-- `tokenizer.json` de tipo SentencePiece (BPE con `byte_fallback` y normalizador `▁`) y la expresión regular de tekken.
-- `gptq` y `awq` con Gemma: las normas posteriores van dentro de `Model::through`, pero `awq_layer` no las tiene en cuenta en la búsqueda; probarlo o rechazarlo.
-
-Hecho cuando un Mistral, un Gemma 2 o 3 y un modelo con YaRN, abiertos como directorio, dan en `f32` el mismo texto greedy que transformers (12 prompts de `scripts/prompts.py`, salvo empates demostrados con `inferllm-rs margin`), y `inferllm-rs convert` da los mismos tensores y vocabulario que el conversor de llama.cpp. En cpu y cuda:0 al menos.
-
-Reglas: forja es la pieza central (dispositivos, cuantización y formatos): nada atado a un dispositivo ni a f32, ni lectores o kernels propios; lo genérico que falte va en forja. Worktree propio, integrar en `main` local, sin push (anotar «pendiente de subir»). Modelos grandes, bajo `systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0`; a llama.cpp dale siempre `-c`, porque reserva la caché de todo el contexto del modelo. Actualizar README y docs/RESULTADOS.md.
-
 ### Difusión: más modelos y funciones
 
 `t_2f393d29`

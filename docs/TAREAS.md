@@ -23,7 +23,6 @@ En el orden recomendado.
 
 | Tarea | Qué pasa | Estado |
 |---|---|---|
-| **Varios procesos en HIP** | Entrenar con un grupo de procesos en `hip:0` termina con SIGSEGV en `libamdhip64.so` (+0x1b353e, lectura de 0), 6 de 6 veces: `cargo test -p forja-train --all-features --test processes`. En CPU, CUDA y Vulkan va bien | Sin empezar. Pasa también en eda9028. La suite de subida no prueba los crates en HIP |
 | **Un test de `wgpu` se cuelga** `t_3a74025e` | `a_program_shares_its_wgpu_device` se cuelga, pierde la GPU o rompe el proceso de vez en cuando | Sin causa conocida |
 | **Tiempos de kernels cortos en CUDA** `t_fbd80cfa` | `a_profile_does_not_stop_other_threads` falla entre una de cada cinco veces y la mitad: el perfilador puede medir mal los kernels muy cortos | También falla con la GPU libre (4 de 20) |
 | **WebGPU en Firefox** `t_4dcf42fd` | Fallos de lectura o de memoria intermitentes. Chrome pasa siempre | Descartadas la VRAM y la RAM |
@@ -85,7 +84,6 @@ Meta de esta fase: 1,05 veces o menos el tiempo de PyTorch en su modo más rápi
 | **Modelos ONNX enteros en la NPU de AMD** `t_a50188b2` | Hoy la NPU solo hace productos de matrices |
 | **Modelos ONNX repartidos entre dispositivos** `t_f475bb9d` | Parte integrada. Trabajo sin confirmar en `backup/t_f475bb9d-27-12` |
 | **Importar ONNX en 64 bits** `t_8197f778` | Gana como mucho 6 de 2228 tests |
-| **Más modelos de lenguaje desde Hugging Face** `t_59933e57` | En inferllm-rs: Mistral, Gemma, SentencePiece, tekken y YaRN. Trabajo sin probar en `backup/t_59933e57-27-12` de los dos repositorios |
 | **Más modelos de difusión** `t_2f393d29` | En imagine-rs: SD 1.5, SDXL, un modelo de flow matching, planificadores y LoRA |
 | **Lectores propios de los productos** `t_8b87095f` | speak-rs, view-rs, translate-rs y transcribe-rs deben usar `io::Weights` y `Setup` |
 

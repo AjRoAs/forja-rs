@@ -380,6 +380,15 @@ Puede haber dos versiones instaladas a la vez: en esta máquina, la 7.2.4 en `/o
 - **Las demás API no lo tienen:** en la suite entera, CUDA, OpenCL de NVIDIA, Vulkan y XDNA no cambian el entorno.
 - **Lo que no cubre:** un programa que llama a HIP por su cuenta antes que forja-rs, y `ROCPROFILER_REGISTER_LOG_DIR` o `ROCPROFILER_REGISTER_vmodule`, que añaden otras variables.
 
+### HIP: RCCL se abre con HIP
+
+**Corregido en forja-rs, no hay que hacer nada.** Entrenar con varios procesos en `hip:N` cerraba el programa siempre.
+
+- **Causa:** si RCCL se carga cuando HIP ya está en uso, formar un grupo termina en SIGSEGV dentro de `hipFuncGetAttributes`, en vez de devolver un error. Visto en ROCm 7.14 con la Radeon 880M. `scripts/rccl_late.c` lo enseña sin forja-rs: 18 de 18 cierres al abrirla tarde y 0 de 15 al abrirla antes.
+- **Arreglo:** forja-rs la abre junto con HIP, antes de usarlo. Cuesta 3 ms y 9 MB.
+- **Una tarjeta por proceso:** con dos procesos en la misma, RCCL se queda esperando para siempre. forja-rs compara la dirección de cada tarjeta y, si se repite, pasa los datos por la memoria del programa.
+- **Lo que no cubre:** un programa que usa HIP por su cuenta antes que forja-rs.
+
 ### Kernels compilados en disco
 
 HIP, OpenCL y Vulkan compilan al arrancar. forja-rs guarda el resultado en `~/.cache/forja` y lo busca por fuente, opciones, tarjeta y versión del driver. `FORJA_CACHE_DIR` cambia el sitio, `FORJA_CACHE=0` lo apaga y `backend::cache::prune` borra lo que nadie usa.
@@ -924,7 +933,7 @@ Ejemplo de todas, con el mismo modelo: `cargo run --release --example parallel -
 | NCCL 2.32.7 | 🟡 con cuatro procesos, y con cuatro miembros de un proceso, en una sola RTX (`NCCL_MULTI_RANK_GPU_ENABLE=1`). La prueba con cuatro procesos ocupa unos 7 GB de VRAM; si faltan, NCCL falla con «unhandled cuda error» |
 | Copia de tarjeta a tarjeta | 🟡 con una misma tarjeta abierta dos veces (`cuda:0` y `cuda:00`), en CUDA y en HIP |
 | Dos GPU iguales y el enlace entre ellas | ❌ sin probar |
-| RCCL | ❌ sin probar |
+| RCCL | ❌ sin probar: solo se ha formado un grupo de un miembro, sin forja-rs. Faltan dos tarjetas de AMD |
 | Varias máquinas | ❌ sin probar: solo procesos de la misma |
 
 ## Dispositivos de otra máquina

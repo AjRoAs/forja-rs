@@ -744,6 +744,11 @@ impl Group {
             return Ok(None);
         }
         let card = card.expect("a card with an API");
+        // The library wants a card for each.
+        let places = self.collect(&card.place(self.rank))?;
+        if (1..places.len()).any(|i| places[..i].contains(&places[i])) {
+            return Ok(None);
+        }
         // Every step ends with all of them knowing whether it went well.
         let id = if self.rank == 0 {
             card.new_group().ok()

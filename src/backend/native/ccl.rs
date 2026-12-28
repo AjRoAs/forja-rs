@@ -138,6 +138,17 @@ impl Native {
         self.ccl().is_ok()
     }
 
+    /// What tells the card of `rank` from those of others, also on other machines. Two ranks on one card
+    /// have the same, unless they may share it. Without an answer of the driver, all have the same.
+    pub(crate) fn place(&self, rank: usize) -> Vec<u8> {
+        if cards_are_shared() {
+            return format!("rank {rank}").into_bytes();
+        }
+        let machine = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+        let card = self.0.driver.address().map(|a| format!("{} {a}", machine.trim()));
+        card.unwrap_or_default().into_bytes()
+    }
+
     /// An identity for a new group, made by one of its ranks for all.
     pub(crate) fn new_group(&self) -> Result<Id> {
         let lib = self.ccl()?;
@@ -204,6 +215,11 @@ impl Native {
     }
 }
 
+/// Whether the user lets several ranks use one card. Otherwise NCCL refuses, and RCCL waits for ever.
+fn cards_are_shared() -> bool {
+    std::env::var("NCCL_MULTI_RANK_GPU_ENABLE").is_ok_and(|v| v == "1")
+}
+
 /// The groups that this program has made of its own cards; `None` where the library refused.
 type Groups = HashMap<Vec<Peer>, Option<Vec<Comm>>>;
 
@@ -217,8 +233,7 @@ pub(crate) fn exchange_all(
 ) -> Option<Vec<Buf>> {
     static GROUPS: OnceLock<Mutex<Groups>> = OnceLock::new();
     let peers: Vec<Peer> = cards.iter().filter_map(|c| c.0.driver.peer()).collect();
-    let shared = std::env::var("NCCL_MULTI_RANK_GPU_ENABLE").is_ok_and(|v| v == "1");
-    let repeated = !shared && (1..peers.len()).any(|i| peers[..i].contains(&peers[i]));
+    let repeated = !cards_are_shared() && (1..peers.len()).any(|i| peers[..i].contains(&peers[i]));
     let alike = peers.len() == cards.len() && peers.iter().all(|p| p.api == peers[0].api);
     if cards.len() < 2 || repeated || !alike || !what.runs() || !cards[0].has_ccl() {
         return None;
