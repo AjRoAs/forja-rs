@@ -217,11 +217,14 @@ fn a_profile_does_not_stop_other_threads() {
         within_a_minute(&id, || {
             let x = Tensor::randn(&[64, 64], &mut Rng::new(0), &dev);
             let want = x.matmul(&x).relu().sum().item();
+            // The clock of CUDA is about 1 us off, whatever the kernel lasts: as much as a product of 64x64.
+            // This one lasts 6 us on an RTX 5060 Ti.
+            let long = Tensor::randn(&[256, 256], &mut Rng::new(0), &dev);
             let profile = || {
                 let run = || {
-                    let mut y = x.clone();
+                    let mut y = long.clone();
                     for i in 0..50 {
-                        y = profile::scope(&i.to_string(), || x.matmul(&y)).tanh();
+                        y = profile::scope(&i.to_string(), || long.matmul(&y)).tanh();
                     }
                     y.sum().item()
                 };

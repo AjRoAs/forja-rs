@@ -31,25 +31,6 @@ Visto el 25-12-2026 desde t_97b3c45a. El test abre todas las tarjetas con wgpu a
 
 **Hecho cuando:** 300 pasadas seguidas sin fallo, o la causa ajena demostrada y el test aislado para que no tumbe la suite de los demás. Todo va en `forja-rs`. Commit al terminar.
 
-### tests/device.rs: a_profile_does_not_stop_other_threads falla la mitad de las veces en cuda:0
-
-`t_fbd80cfa`
-
-Visto el 27-12 en t_97b3c45a al pasar la suite completa.
-
-**Síntoma:** `cuda:0: 0.00000007999 s, and 0.000000176 s alone` en `tests/device.rs:262`. El kernel más corto con otros hilos en marcha sale en menos de la mitad del tiempo que a solas.
-
-**Frecuencia** (perfil quick, RTX 5060 Ti, `strata` ocupando 15 GB y usando la GPU al 66 %):
-- 29fa01f: 30 de 60 ejecuciones a solas.
-- 7c167d9: 22 de 60.
-- Un binario del 25-12 a las 15:57 (carpeta de t_9736fa99): 0 de 20.
-
-**Sin saber:** qué commit de entre medias lo trajo, ni si influye que otro programa use la GPU. Primer paso: bisecar entre el 25-12 a las 15:57 y 29fa01f, alternando con el binario bueno en cada paso.
-
-**Mirar:** si el tiempo de 0,08 µs es un kernel real o una marca de reloj mal emparejada. En el segundo caso, los perfiles de kernels cortos en CUDA mienten.
-
-**Hecho cuando:** 0 fallos de 100 en cuda:0 sin aflojar el margen del test, y la causa escrita. Commit propio, integrar en `main` local, sin push.
-
 ### WebGPU en Firefox: fallos intermitentes de lectura en scripts/web.py
 
 `t_4dcf42fd`

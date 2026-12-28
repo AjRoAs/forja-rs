@@ -24,7 +24,6 @@ En el orden recomendado.
 | Tarea | Qué pasa | Estado |
 |---|---|---|
 | **Un test de `wgpu` se cuelga** `t_3a74025e` | `a_program_shares_its_wgpu_device` se cuelga, pierde la GPU o rompe el proceso de vez en cuando | Sin causa conocida |
-| **Tiempos de kernels cortos en CUDA** `t_fbd80cfa` | `a_profile_does_not_stop_other_threads` falla entre una de cada cinco veces y la mitad: el perfilador puede medir mal los kernels muy cortos | También falla con la GPU libre (4 de 20) |
 | **WebGPU en Firefox** `t_4dcf42fd` | Fallos de lectura o de memoria intermitentes. Chrome pasa siempre | Descartadas la VRAM y la RAM |
 | **División en WebGL** `t_68691128` | 32 cocientes no redondean como la CPU en la Radeon | Puede ser un límite de GLSL: entonces, demostrarlo y documentarlo |
 | **División en llvmpipe** `t_a0178dff` | 22 cocientes no redondean como la CPU en Vulkan por software | Sin empezar |
