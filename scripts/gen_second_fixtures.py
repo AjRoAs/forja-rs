@@ -352,6 +352,33 @@ case('xlogy', special.xlogy, [[0.4], [1.3]], [[0.3, 0.9, 2.]])
 case('gammainc', lambda x: special.gammainc(x.new_tensor([0.6, 1., 2.5]), x), [0.4, 1.1, 2.3])
 case('zeta', lambda q: special.zeta(q.new_tensor([2.5, 4.]), q), [0.8, 1.7])
 
+def whole_derivatives():
+    """torch.autograd.functional of a function of three inputs, one of which enters it linearly."""
+    AF = torch.autograd.functional
+    x, w, b = values(2, 3), values(3, 2), values(2)
+
+    def vector(x, w, b):
+        return F.silu(x @ w) * b
+
+    def number(x, w, b):
+        return (vector(x, w, b) ** 3).sum() + w.square().mean()
+
+    for dtype, tag in [(torch.double, '64'), (torch.float, '32')]:
+        xs = tuple(torch.tensor(t, dtype=dtype) for t in (x, w, b))
+        vs = tuple(torch.linspace(-1, 0.5, t.numel(), dtype=dtype).reshape(t.shape) for t in xs)
+        key = f'functional.{tag}.'
+        for i, (t, v) in enumerate(zip(xs, vs)):
+            out[key + f'input{i}'], out[key + f'along{i}'] = t, v
+        for i, j in enumerate(AF.jacobian(vector, xs)):
+            out[key + f'jacobian{i}'] = j.contiguous().clone()
+        for i, row in enumerate(AF.hessian(number, xs)):
+            for j, h in enumerate(row):
+                out[key + f'hessian{i}{j}'] = h.contiguous().clone()
+        out[key + 'value'], out[key + 'jvp'] = AF.jvp(vector, xs, vs)
+
+
+whole_derivatives()
+
 path = Path(__file__).resolve().parents[1] / 'tests/data/torch_second.safetensors'
 save_file(out, path)
 print(f'{len(names)} gradgradchecks, {len(out)} tensors, {path.stat().st_size} bytes')

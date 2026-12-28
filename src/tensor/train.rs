@@ -70,7 +70,7 @@ pub(super) struct Needed {
 }
 
 impl Needed {
-    fn new(output: &Tensor, targets: &[&Tensor]) -> Needed {
+    pub(super) fn new(output: &Tensor, targets: &[&Tensor]) -> Needed {
         let targets: HashSet<u64> = targets.iter().map(|t| t.0.id).collect();
         // Parents have smaller ids, so in this order they come before their children.
         let (mut nodes, mut stack) = (BTreeMap::new(), vec![output]);
@@ -96,7 +96,7 @@ impl Needed {
 }
 
 /// Runs `f` recording a graph, even inside [`no_grad`].
-fn with_grad<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn with_grad<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -194,6 +194,33 @@ impl Tensor {
         assert_eq!(self.len(), 1, "backward_to() needs a scalar, got shape {:?}", self.shape());
         let needed = Needed::new(self, targets);
         Tensor::walk_back(&[(self, &Tensor::ones(self.shape(), self.device()))], Some(&needed))
+    }
+
+    /// The same tensor, for the operations that follow, which tells `f` its gradient: once in each
+    /// backward pass, when all of what comes after it has added its part. `f` may look at it, or return
+    /// another one of its shape to go on with, such as a clipped one. PyTorch's
+    /// `Tensor.register_hook`, but for the tensor that this returns and not for `self`:
+    ///
+    /// ```
+    /// use forja::{Device, Tensor};
+    /// let x = Tensor::ones(&[2], &Device::cpu()).requires_grad();
+    /// let y = x.on_gradient(|g| Some(g * 0.5));
+    /// let grads = (&y * 3.0).sum().backward();
+    /// assert_eq!(grads.get(&x).unwrap().to_vec(), [1.5, 1.5]);
+    /// ```
+    ///
+    /// Without a gradient to compute, `f` is not called. In [`Tensor::backward_graph`] it gets a
+    /// gradient with history, and what it returns is derived again too. The second pass calls it again
+    /// if it goes through this tensor, as in PyTorch.
+    pub fn on_gradient(&self, f: impl Fn(&Tensor) -> Option<Tensor> + Send + Sync + 'static) -> Tensor {
+        let (buf, shape) = (self.0.buf.clone(), self.0.shape.clone());
+        Tensor::rule::<TWICE>(buf, shape, self.dtype(), &[self], move |x, _, g| {
+            let Some(other) = f(g) else {
+                return vec![Some(g.clone())];
+            };
+            assert_eq!(other.shape(), x[0].shape(), "a gradient of another shape from on_gradient");
+            vec![Some(other.to_dtype(g.dtype()))]
+        })
     }
 
     /// `f(inputs)` without keeping its intermediate results: the backward pass runs `f` again to

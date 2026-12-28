@@ -39,6 +39,8 @@ mod activate;
 mod curve;
 #[path = "tensor/einsum.rs"]
 mod einsum;
+#[path = "tensor/functional.rs"]
+pub mod functional;
 #[path = "tensor/gather.rs"]
 mod gather;
 #[path = "tensor/halves.rs"]

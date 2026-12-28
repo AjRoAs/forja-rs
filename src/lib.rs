@@ -77,7 +77,7 @@ pub use setup::Setup;
 #[cfg(feature = "std")]
 pub use shard::Sharding;
 pub use tensor::autocast::autocast;
-pub use tensor::{custom, loss};
+pub use tensor::{custom, functional, loss};
 pub use tensor::{
     Between, ConvOptions, Coordinates, Grads, GridMode, GridPadding, Interpolation, Nearest, Nms, Operand, PadMode,
     PoolOptions, PrintOptions, Resize, RoiAlign, ScatterReduce, Slice, Stft, Tensor, Tolerance, Unique, no_grad,

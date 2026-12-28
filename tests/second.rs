@@ -828,3 +828,162 @@ fn equal_values_of_a_matrix_are_an_error() {
     let dx = x.svd().1.sum().backward();
     assert_eq!(dx.get(&x).unwrap().to_vec(), x.to_vec());
 }
+
+#[test]
+fn whole_derivatives_match_pytorch() {
+    use forja::functional::{hessian, jacobian, jvp};
+    let fx = io::from_bytes(
+        include_bytes!("data/torch_second.safetensors"),
+        &Device::cpu(),
+    )
+    .unwrap();
+    let vector = |x: &[Tensor]| &x[0].matmul(&x[1]).silu() * &x[2];
+    let number = |x: &[Tensor]| {
+        let y = vector(x);
+        &(&y.square() * &y).sum() + &x[1].square().mean()
+    };
+    for d in devices() {
+        for tag in ["32", "64"] {
+            if tag == "64" && d.id() != "cpu" {
+                continue;
+            }
+            let load = |s: &str| fx[&format!("functional.{tag}.{s}")].to_device(&d);
+            let check = |s: &str, got: &Tensor| {
+                let want = load(s);
+                assert_eq!(
+                    (got.shape(), got.dtype()),
+                    (want.shape(), want.dtype()),
+                    "{s}"
+                );
+                assert!(!got.is_tracked());
+                let tol = if tag == "64" { 2e-12 } else { 1e-5 };
+                for (a, b) in got.to_vec_f64().iter().zip(want.to_vec_f64()) {
+                    assert!(
+                        (a - b).abs() <= tol * b.abs().max(1.),
+                        "{d:?} {tag} {s}: {a} vs {b}"
+                    );
+                }
+            };
+            let xs = [0, 1, 2].map(|i| load(&format!("input{i}")));
+            let vs = [0, 1, 2].map(|i| load(&format!("along{i}")));
+            // Also where the caller records nothing.
+            no_grad(|| {
+                for (i, j) in jacobian(vector, &xs.each_ref()).iter().enumerate() {
+                    check(&format!("jacobian{i}"), j);
+                }
+                for (i, row) in hessian(number, &xs.each_ref()).unwrap().iter().enumerate() {
+                    for (j, h) in row.iter().enumerate() {
+                        check(&format!("hessian{i}{j}"), h);
+                    }
+                }
+                let (y, dy) = jvp(vector, &xs.each_ref(), &vs.each_ref()).unwrap();
+                check("value", &y);
+                check("jvp", &dy);
+            });
+            // Nothing depends on the second input, or on any.
+            let first = |x: &[Tensor]| x[0].sum();
+            assert_eq!(jacobian(first, &[&xs[0], &xs[2]])[1].to_vec(), [0.; 2]);
+            assert!(
+                hessian(first, &[&xs[0]]).unwrap()[0][0]
+                    .to_vec()
+                    .iter()
+                    .all(|&v| v == 0.)
+            );
+            assert_eq!(
+                jvp(|_| xs[2].clone(), &[&xs[0]], &[&vs[0]])
+                    .unwrap()
+                    .1
+                    .to_vec(),
+                [0.; 2]
+            );
+            let bad = |x: &[Tensor]| Tensor::custom(Arc::new(Forbidden), &[&x[0]]).sum();
+            assert!(hessian(bad, &[&xs[0]]).is_err() && jvp(bad, &[&xs[0]], &[&vs[0]]).is_err());
+        }
+    }
+}
+
+#[test]
+fn hooks_see_the_whole_gradient_once() {
+    use std::sync::Mutex;
+    for d in devices() {
+        let x = Tensor::from_vec(vec![1., -2.], &[2], &d).requires_grad();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let y = x.on_gradient(move |g| {
+            log.lock().unwrap().push(g.to_vec());
+            None
+        });
+        // Two uses, whose gradients add up before the hook.
+        let loss = (&y.square() + &(&y * 3.)).sum();
+        assert_eq!(loss.backward().get(&x).unwrap().to_vec(), [5., -1.]);
+        assert_eq!(*seen.lock().unwrap(), [[5., -1.]]);
+        // Another gradient, derived again. The first one is (2 x)^2, whose graph goes through the hook too:
+        // the second is the square of 8 x.
+        let z = x.on_gradient(|g| Some(g.square()));
+        let first = z.square().sum().backward_graph().unwrap();
+        assert_eq!(
+            first
+                .get(&x)
+                .unwrap()
+                .sum()
+                .backward()
+                .get(&x)
+                .unwrap()
+                .to_vec(),
+            [64., 256.]
+        );
+        // Nobody wants it: neither called nor in the graph.
+        let calls = seen.lock().unwrap().len();
+        assert!(!no_grad(|| y.on_gradient(|_| panic!("no gradient"))).is_tracked());
+        assert!(
+            !x.detach()
+                .on_gradient(|_| panic!("no gradient"))
+                .is_tracked()
+        );
+        assert_eq!(seen.lock().unwrap().len(), calls);
+    }
+}
+
+/// The backward pass of a frozen layer does not run, nor the part of an operation that only leads to
+/// a frozen weight.
+#[cfg(feature = "std")]
+#[test]
+fn frozen_parameters_cost_nothing() {
+    use forja::nn::{Linear, Module};
+    let d = Device::cpu();
+    let mut rng = forja::Rng::new(8);
+    let layers: Vec<_> = (0..3)
+        .map(|_| Linear::new(16, 16, false, &mut rng, &d))
+        .collect();
+    let x = Tensor::randn(&[4, 16], &mut rng, &d);
+    // How many layers get a gradient of their result, and which weights one.
+    let run = |train: [bool; 3]| {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut y = x.clone();
+        for (layer, on) in layers.iter().zip(train) {
+            layer.weight.set_require_grad(on);
+            let count = count.clone();
+            y = layer.forward(&y).tanh().on_gradient(move |_| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            });
+        }
+        let loss = y.square().sum();
+        let grads = if loss.is_tracked() {
+            loss.backward()
+        } else {
+            forja::Grads::new()
+        };
+        for (layer, on) in layers.iter().zip(train) {
+            assert_eq!(grads.get(&layer.weight.get()).is_some(), on);
+        }
+        assert_eq!(grads.len(), train.iter().filter(|&&on| on).count());
+        count.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(run([true; 3]), 3);
+    // The first layers are constants, and one in the middle still lets the gradient through.
+    assert_eq!(run([false, false, true]), 1);
+    assert_eq!(run([false, true, false]), 2);
+    assert_eq!(run([true, false, false]), 3);
+    assert_eq!(run([false; 3]), 0);
+}
