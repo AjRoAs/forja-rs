@@ -26,6 +26,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 SITE = TARGET / "web"
+# What browsers say when the device is gone, whoever used it.
+LOST = r"Not enough memory left|Out of Memory|readback failed|[Dd]evice (is )?lost"
 ALL = "ops@gpu:0,ops@cpu,mnist@gpu:0,mnist@cpu"
 
 
@@ -165,6 +167,9 @@ def test(args):
                 print(f"     {json.dumps(result)}")
             for f in r["failed"]:
                 print(f"     {f}")
+            if any(re.search(LOST, str(f)) for f in [*r["failed"], result]):
+                print("     The browser had no memory or lost the device, so this says little of forja: run it again.")
+                print("     Firefox 162 on an NVIDIA card fails by itself after 25 devices, see docs/BACKENDS.md.")
     for s in lent:
         s.terminate()
     sys.exit(not ok)

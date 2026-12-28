@@ -377,7 +377,7 @@ pub struct Gpu {
 }
 
 /// Times that a device is opened if it is lost at once. With the driver 595.112.07 of NVIDIA that happened to 4 of
-/// 1260, with nothing sent to it: see `scripts/vulkan_open_race.c`.
+/// 3780, with nothing sent to it: see `scripts/vulkan_open_race.c`.
 const OPENINGS: usize = 3;
 
 fn instance() -> wgpu::Instance {

@@ -9,7 +9,7 @@ Foto del 27-12-2026, al dejar el tablero kanban. Nada de esto está en marcha. E
 
 | Tipo | Tareas |
 |---|---|
-| [Errores](#1-errores) | 8 |
+| [Errores](#1-errores) | 0 |
 | [Decisiones de Alberto](#2-decisiones-de-alberto) | 3 |
 | [Velocidad de las operaciones](#3-velocidad-de-las-operaciones) | 11 |
 | [Medidas y comprobaciones](#4-medidas-y-comprobaciones) | 3 |
@@ -19,14 +19,12 @@ Foto del 27-12-2026, al dejar el tablero kanban. Nada de esto está en marcha. E
 
 ## 1. Errores
 
-En el orden recomendado.
+Ninguno conocido por corregir en forja-rs. Quedan límites de otros programas, documentados en [BACKENDS.md](BACKENDS.md):
 
-| Tarea | Qué pasa | Estado |
-|---|---|---|
-| **Un test de `wgpu` se cuelga** `t_3a74025e` | `a_program_shares_its_wgpu_device` se cuelga, pierde la GPU o rompe el proceso de vez en cuando | Sin causa conocida |
-| **WebGPU en Firefox** `t_4dcf42fd` | Fallos de lectura o de memoria intermitentes. Chrome pasa siempre | Descartadas la VRAM y la RAM |
-| **División en WebGL** `t_68691128` | 32 cocientes no redondean como la CPU en la Radeon | Puede ser un límite de GLSL: entonces, demostrarlo y documentarlo |
-| **División en llvmpipe** `t_a0178dff` | 22 cocientes no redondean como la CPU en Vulkan por software | Sin empezar |
+- [El driver de NVIDIA al abrir y cerrar dispositivos](BACKENDS.md#vulkan-abrir-dispositivos-con-el-driver-de-nvidia).
+- [El redondeo de llvmpipe](BACKENDS.md#vulkan-por-software-llvmpipe), con 4 tests en rojo.
+- [Firefox con una tarjeta de NVIDIA](BACKENDS.md#webgpu-en-firefox-con-una-tarjeta-de-nvidia).
+- **Sin explicar:** la Radeon se perdió una vez (`ring gfx_0.0.0 timeout`) en `a_program_shares_its_wgpu_device`, el 25-12-2026. No se ha intentado repetir, porque reinicia la tarjeta para todos.
 
 ## 2. Decisiones de Alberto
 

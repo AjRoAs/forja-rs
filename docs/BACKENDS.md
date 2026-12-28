@@ -390,6 +390,34 @@ Puede haber dos versiones instaladas a la vez: en esta máquina, la 7.2.4 en `/o
 - **Una tarjeta por proceso:** con dos procesos en la misma, RCCL se queda esperando para siempre. forja-rs compara la dirección de cada tarjeta y, si se repite, pasa los datos por la memoria del programa.
 - **Lo que no cubre:** un programa que usa HIP por su cuenta antes que forja-rs.
 
+### Vulkan: abrir dispositivos con el driver de NVIDIA
+
+Dos fallos del driver 595.112.07, vistos con `scripts/vulkan_open_race.c`, un programa en C sin forja-rs ni `wgpu` que no envía ningún trabajo (RTX 5060 Ti, con otro programa ocupando 15 de 16 GB):
+
+- **Se cuelga al descargarse.** Si un programa suelta su última instancia de Vulkan mientras termina un hilo, los dos se esperan para siempre: 6 de 7 pasadas con 4 hilos, y 0 de 21 con una instancia abierta todo el rato. forja-rs conserva la suya desde la primera vez que busca dispositivos. Un programa que abra Vulkan por su cuenta debería hacer lo mismo.
+- **A veces pierde el dispositivo al abrirlo** (`VK_ERROR_DEVICE_LOST`, y `Xid 32` en el registro del sistema): 4 de 3780 aperturas, también con un solo hilo. forja-rs lo intenta hasta 3 veces.
+
+### Vulkan por software (llvmpipe)
+
+Ejecuta los hilos de un grupo por bloques, uno detrás de otro, así que enseña barreras que faltan y que las tarjetas disimulan. Así apareció una en los valores singulares de matrices pequeñas. Conviene pasarle la suite:
+
+```sh
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json FORJA_TEST_DEVICES=gpu:0 cargo test --profile quick
+```
+
+Fallan 4 tests por cómo redondea (Mesa 25.2.8). Son diferencias en las últimas cifras:
+
+| Test | Qué da |
+|---|---|
+| `long_and_unlikely_alignments` | 1800,0001 en vez de 1800 |
+| `a_variance_that_is_nearly_right` | un gradiente con error de 9e-6: depende de un `fma` exacto, y llvmpipe redondea dos veces |
+| `gradients_go_back_to_where_values_came_from` | sumas acumuladas distintas en la séptima cifra |
+| `running_extremes_match_a_loop` | el otro cero cuando compiten 0 y -0 |
+
+### WebGPU en Firefox con una tarjeta de NVIDIA
+
+Firefox 162 en Linux deja de abrir dispositivos tras 25 en la misma página: «Not enough memory left», 4 de 4 veces, con una página sin forja-rs que destruye cada uno. Con la tarjeta de bajo consumo abre 40 de 40. Medido con 0,7 GB libres en la RTX. Una página debe abrir el dispositivo una vez y conservarlo. `scripts/web.py` avisa cuando el error es de este tipo. Los 343 tests pasan en Firefox, en unos 200 s.
+
 ### Kernels compilados en disco
 
 HIP, OpenCL y Vulkan compilan al arrancar. forja-rs guarda el resultado en `~/.cache/forja` y lo busca por fuente, opciones, tarjeta y versión del driver. `FORJA_CACHE_DIR` cambia el sitio, `FORJA_CACHE=0` lo apaga y `backend::cache::prune` borra lo que nadie usa.
