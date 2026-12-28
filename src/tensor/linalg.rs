@@ -697,7 +697,7 @@ fn cofactors(x: &Tensor) -> Result<Tensor> {
     let from: Vec<u32> = (0..n * n).flat_map(minor).collect();
     let count = numel(x.batch());
     let minors = x.reshape(&[count, n * n]).index_select(1, &from).reshape(&[count, n * n, n - 1, n - 1]);
-    let signs = (0..n * n).map(|at| if (at / n + at % n) % 2 == 0 { 1.0 } else { -1.0 }).collect();
+    let signs = (0..n * n).map(|at| if (at / n + at % n).is_multiple_of(2) { 1.0 } else { -1.0 }).collect();
     let signs = Tensor::from_vec(signs, &[n, n], x.device()).to_dtype(x.dtype());
     Ok(&minors.det().reshape(x.shape()) * &signs)
 }

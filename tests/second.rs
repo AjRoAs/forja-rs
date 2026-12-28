@@ -701,6 +701,18 @@ fn products_in_other_types_keep_both_edges() {
         let n = shape.iter().product::<usize>();
         Tensor::from_vec((0..n).map(|i| (i * 7 % 5) as f32 - 2.).collect(), shape, d)
     };
+    // The matrix units of a Radeon round while they add, so a sum that cancels leaves a little: up to
+    // 6.6e-6 in `tests/half.rs`. Everywhere else the results are exact.
+    let same = |d: &Device, got: Vec<Vec<f32>>, want: &Vec<Vec<f32>>, what: &str| {
+        let off = if d.name().contains("Radeon") { 1e-5 } else { 0. };
+        assert_eq!(got.len(), want.len(), "{what}");
+        for (got, want) in got.iter().zip(want) {
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (a, b) in got.iter().zip(want) {
+                assert!((a - b).abs() <= off, "{what}: {a} and not {b}");
+            }
+        }
+    };
     for d in devices() {
         // One row, few and many: products choose their kernel by them.
         for m in [1, 3, 40] {
@@ -712,21 +724,13 @@ fn products_in_other_types_keep_both_edges() {
             for ty in [DType::F16, DType::BF16] {
                 let what = format!("{d:?} {ty:?} {m}");
                 let y = autocast(ty, || x.matmul_t(&w));
-                assert_eq!(derivatives(&y, &[&x, &w]), want, "autocast on {what}");
+                same(&d, derivatives(&y, &[&x, &w]), &want, &format!("autocast on {what}"));
                 let (a, b) = (
                     x.detach().to_dtype(ty).requires_grad(),
                     w.detach().to_dtype(ty).requires_grad(),
                 );
-                assert_eq!(
-                    derivatives(&a.matmul_t(&b), &[&a, &b]),
-                    want,
-                    "both on {what}"
-                );
-                assert_eq!(
-                    derivatives(&x.matmul_t(&b), &[&x, &b]),
-                    want,
-                    "the weight on {what}"
-                );
+                same(&d, derivatives(&a.matmul_t(&b), &[&a, &b]), &want, &format!("both on {what}"));
+                same(&d, derivatives(&x.matmul_t(&b), &[&x, &b]), &want, &format!("the weight on {what}"));
             }
             // Weights that are constants: only `x` and the seed are variables.
             let packed = w.detach().to_dtype(DType::Q8_0);
@@ -986,4 +990,257 @@ fn frozen_parameters_cost_nothing() {
     assert_eq!(run([false, true, false]), 2);
     assert_eq!(run([true, false, false]), 3);
     assert_eq!(run([false; 3]), 0);
+}
+
+/// A function of random tensors of these shapes.
+type Case = (
+    &'static str,
+    &'static [&'static [usize]],
+    fn(&[Tensor]) -> Tensor,
+);
+
+/// Sizes on both sides of those where devices change kernel: rows and lines of a softmax, convolutions by
+/// Winograd or by blocks, channels long enough for joint statistics, and products of one row and of many.
+const SIZES: &[Case] = &[
+    ("softmax of rows", &[&[5, 7]], |x| x[0].softmax(-1)),
+    ("softmax of long rows", &[&[40, 700]], |x| x[0].softmax(-1)),
+    ("softmax of lines", &[&[3, 300, 5]], |x| x[0].softmax(1)),
+    ("log_softmax of long rows", &[&[40, 700]], |x| {
+        x[0].log_softmax(-1)
+    }),
+    ("log_softmax of lines", &[&[3, 40, 5]], |x| {
+        x[0].log_softmax(1)
+    }),
+    ("softmin", &[&[6, 90]], |x| x[0].softmin(-1)),
+    ("silu", &[&[70_000]], |x| x[0].silu()),
+    ("gelu", &[&[70_000]], |x| x[0].gelu_erf()),
+    ("glu", &[&[9, 400]], |x| x[0].glu(-1)),
+    ("matmul", &[&[130, 300], &[300, 90]], |x| x[0].matmul(&x[1])),
+    ("one row", &[&[1, 300], &[300, 700]], |x| x[0].matmul(&x[1])),
+    ("batches", &[&[6, 20, 30], &[6, 30, 10]], |x| {
+        x[0].matmul(&x[1])
+    }),
+    ("conv 3x3", &[&[2, 8, 34, 30], &[16, 8, 3, 3]], |x| {
+        x[0].conv2d(&x[1], 1, 1)
+    }),
+    ("conv 1x1", &[&[2, 16, 20, 20], &[24, 16, 1, 1]], |x| {
+        x[0].conv2d(&x[1], 1, 0)
+    }),
+    ("conv 5x5 by 2", &[&[2, 6, 31, 28], &[9, 6, 5, 5]], |x| {
+        x[0].conv2d(&x[1], 2, 2)
+    }),
+    ("conv in groups", &[&[2, 8, 20, 20], &[12, 2, 3, 3]], |x| {
+        x[0].conv(
+            &x[1],
+            &forja::ConvOptions::default().groups(4).padding(&[1]),
+        )
+    }),
+    ("depthwise", &[&[2, 16, 24, 24], &[16, 1, 3, 3]], |x| {
+        x[0].conv(
+            &x[1],
+            &forja::ConvOptions::default().groups(16).padding(&[1]),
+        )
+    }),
+    ("dilated", &[&[2, 4, 24, 24], &[6, 4, 3, 3]], |x| {
+        x[0].conv(&x[1], &forja::ConvOptions::default().dilation(&[2]))
+    }),
+    ("conv1d", &[&[2, 8, 200], &[16, 8, 9]], |x| {
+        x[0].conv(
+            &x[1],
+            &forja::ConvOptions::default().stride(&[2]).padding(&[4]),
+        )
+    }),
+    ("conv3d", &[&[1, 3, 9, 12, 12], &[5, 3, 3, 3, 3]], |x| {
+        x[0].conv(&x[1], &forja::ConvOptions::default().padding(&[1]))
+    }),
+    ("conv_transpose", &[&[2, 8, 12, 12], &[8, 6, 4, 4]], |x| {
+        x[0].conv_transpose(
+            &x[1],
+            &forja::ConvOptions::default().stride(&[2]).padding(&[1]),
+        )
+    }),
+    ("max_pool 2x2", &[&[2, 6, 24, 24]], |x| {
+        x[0].max_pool2d(2, 2)
+    }),
+    ("max_pool 3x3", &[&[2, 6, 25, 23]], |x| {
+        x[0].max_pool(&forja::PoolOptions::new(&[3, 3]).stride(&[2]).padding(&[1]))
+    }),
+    ("max_pool dilated", &[&[2, 3, 25, 23]], |x| {
+        x[0].max_pool(&forja::PoolOptions::new(&[3, 2]).dilation(&[2]))
+    }),
+    ("max_pool with indices", &[&[2, 3, 20, 20]], |x| {
+        x[0].max_pool_with_indices(&forja::PoolOptions::new(&[2, 2]))
+            .0
+    }),
+    ("avg_pool", &[&[2, 6, 25, 23]], |x| {
+        x[0].avg_pool(&forja::PoolOptions::new(&[3, 3]).stride(&[2]).padding(&[1]))
+    }),
+    ("cubic", &[&[2, 3, 14, 15]], |x| {
+        let r = forja::Resize::new(
+            forja::Interpolation::Cubic(-0.75),
+            forja::Coordinates::HalfPixel,
+        );
+        x[0].resize_axes(&[(2, 21, None), (3, 9, None)], &r)
+    }),
+    ("grid_sample", &[&[2, 3, 14, 15], &[2, 6, 7, 2]], |x| {
+        x[0].grid_sample(
+            &(&x[1] * 0.4),
+            forja::GridMode::Cubic,
+            forja::GridPadding::Border,
+            false,
+        )
+    }),
+    ("layer_norm", &[&[30, 260], &[260], &[260]], |x| {
+        forja::nn::layer_norm_scaled(&x[0], 1e-5, &x[1], Some(&x[2]))
+    }),
+    ("group_norm", &[&[3, 8, 12, 12], &[8], &[8]], |x| {
+        forja::nn::group_norm_scaled(&x[0], 4, 1e-5, &x[1], &x[2])
+    }),
+    ("batch_norm", &[&[3, 8, 12, 12]], |x| {
+        use forja::nn::Module;
+        forja::nn::BatchNorm::new(8, x[0].device()).forward(&x[0])
+    }),
+    ("rms_norm", &[&[30, 260], &[260]], |x| {
+        x[0].rms_norm(&x[1], 1e-5)
+    }),
+    (
+        "attention",
+        &[&[2, 4, 40, 16], &[2, 4, 50, 16], &[2, 4, 50, 16]],
+        |x| forja::nn::attention(&x[0], &x[1], &x[2], None, false, None),
+    ),
+    (
+        "causal attention in groups",
+        &[&[2, 4, 40, 16], &[2, 2, 40, 16], &[2, 2, 40, 16]],
+        |x| forja::nn::attention(&x[0], &x[1], &x[2], None, true, None),
+    ),
+    (
+        "attention with a mask",
+        &[&[2, 4, 20, 16], &[2, 4, 30, 16], &[2, 4, 30, 16]],
+        |x| {
+            let seen = (0..600).map(|i| (i % 7 != 3) as i32).collect();
+            let seen = Tensor::from_i32(seen, &[20, 30], x[0].device()).to_dtype(DType::Bool);
+            forja::nn::attention(&x[0], &x[1], &x[2], Some(&seen), false, None)
+        },
+    ),
+    ("lstm", &[&[3, 12, 24]], |x| {
+        let l = forja::nn::Lstm::new(24, 20, 2, true, &mut forja::Rng::new(4), &Device::cpu());
+        let (y, h, c) = in_type(&l, &l.weights, &x[0], |l, x| l.run(x));
+        flat(&[y, h, c])
+    }),
+    ("wide lstm", &[&[2, 5, 24]], |x| {
+        let l = forja::nn::Lstm::new(24, 100, 1, false, &mut forja::Rng::new(4), &Device::cpu());
+        in_type(&l, &l.weights, &x[0], |l, x| l.run(x)).0
+    }),
+    ("gru", &[&[3, 12, 24]], |x| {
+        let l = forja::nn::Gru::new(24, 20, 2, true, &mut forja::Rng::new(4), &Device::cpu());
+        let (y, h) = in_type(&l, &l.weights, &x[0], |l, x| l.run(x, None));
+        flat(&[y, h])
+    }),
+    ("rnn", &[&[3, 12, 24]], |x| {
+        let l = forja::nn::Rnn::new(24, 20, 2, true, &mut forja::Rng::new(4), &Device::cpu());
+        in_type(&l, &l.weights, &x[0], |l, x| l.run(x, None)).0
+    }),
+    ("cross_entropy", &[&[50, 64]], |x| {
+        x[0].cross_entropy(&(0..50).map(|i| i * 7 % 64).collect::<Vec<_>>())
+    }),
+    ("dft", &[&[3, 240, 2]], |x| x[0].dft(1, None, false, false)),
+    ("dft of a prime length", &[&[2, 101, 2]], |x| {
+        x[0].dft(1, None, false, false)
+    }),
+    ("solve", &[&[2, 24, 24], &[2, 24, 3]], |x| {
+        let a = &x[0] + &(&Tensor::eye(24, x[0].device()).to_dtype(x[0].dtype()) * 12.);
+        a.solve(&x[1]).unwrap()
+    }),
+];
+
+/// `run` with the weights of a layer moved to where `x` is and to its type.
+fn in_type<L, T>(
+    l: &L,
+    weights: &[[forja::nn::Param; 4]],
+    x: &Tensor,
+    run: impl Fn(&L, &Tensor) -> T,
+) -> T {
+    for p in weights.iter().flatten() {
+        p.convert(x.dtype());
+        p.to_device(x.device());
+    }
+    run(l, x)
+}
+
+/// The types and the largest error in each: 40 roundings to nearest of `F32`, and 25 of the others, whose
+/// results are rounded after each operation. A part that is missing gives one near 1.
+const TYPES: [(DType, f64); 3] = [
+    (DType::F32, 2.5e-6),
+    (DType::F16, 0.0125),
+    (DType::BF16, 0.1),
+];
+
+/// The largest error of every derivative of each case, over the largest value of that derivative, against
+/// those in `F64` on the CPU, which has other routes: no kernel of `F32` and few fused ones.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sizes_and_types_agree_with_double_precision() {
+    let cpu = Device::cpu();
+    let mut worst: [Vec<(f64, String)>; 3] = Default::default();
+    for (name, shapes, f) in SIZES {
+        let mut rng = forja::Rng::new(17);
+        let inputs: Vec<Tensor> = shapes
+            .iter()
+            .map(|s| Tensor::randn(s, &mut rng, &cpu))
+            .collect();
+        let shape = no_grad(|| f(&inputs)).shape().to_vec();
+        let g = Tensor::randn(&shape, &mut rng, &cpu);
+        let along: Vec<Tensor> = shapes
+            .iter()
+            .map(|s| Tensor::randn(s, &mut rng, &cpu))
+            .collect();
+        // With values that `held` can store.
+        let all = |d: &Device, ty: DType, held: DType| {
+            let load = |t: &Tensor| t.to_dtype(held).to_dtype(ty).to_device(d);
+            let xs: Vec<Tensor> = inputs.iter().map(|t| load(t).requires_grad()).collect();
+            let g = load(&g).requires_grad();
+            let y = f(&xs);
+            let first = y
+                .backward_graph_with(&g)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut out = vec![y.to_vec_f64()];
+            // All the directions at once: the cases of PyTorch take them apart.
+            let firsts: Vec<_> = xs.iter().map(|x| first.get(x).unwrap()).collect();
+            out.extend(firsts.iter().map(|t| t.to_vec_f64()));
+            let vs: Vec<Tensor> = along.iter().map(load).collect();
+            let second = Tensor::backward_all(&firsts.iter().copied().zip(&vs).collect::<Vec<_>>());
+            out.extend(
+                xs.iter()
+                    .chain([&g])
+                    .map(|x| second.get(x).map_or(vec![0.; x.len()], |t| t.to_vec_f64())),
+            );
+            out
+        };
+        for (kind, (ty, _)) in TYPES.iter().enumerate() {
+            let want = all(&cpu, DType::F64, *ty);
+            for d in devices() {
+                let got = all(&d, *ty, *ty);
+                assert_eq!(got.len(), want.len());
+                for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+                    let size = want.iter().fold(1e-30f64, |m, v| m.max(v.abs()));
+                    let error = got.iter().zip(want).fold(0f64, |m, (a, b)| {
+                        let e = (a - b).abs() / size;
+                        if e.is_nan() { f64::INFINITY } else { m.max(e) }
+                    });
+                    // The method of Winograd loses digits: 1e-5 is its limit in `tests/gpu_agreement.rs` too.
+                    let winograd = *name == "conv 3x3" && *ty == DType::F32;
+                    let error = if winograd { error / 4. } else { error };
+                    worst[kind]
+                        .push((error, format!("{name}, {ty:?}, result {i} on {}", d.name())));
+                }
+            }
+        }
+    }
+    for (all, (ty, most)) in worst.iter_mut().zip(TYPES) {
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (error, what) in &all[..3] {
+            println!("{error:.2e} {what}");
+        }
+        assert!(all[0].0 <= most, "{ty:?}: {:.2e} {}", all[0].0, all[0].1);
+    }
 }

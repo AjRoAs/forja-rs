@@ -159,6 +159,13 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
    - **Vulkan sobre la Radeon 880M (26-12):** detrás de ggml en 67 de 75 productos. Con 256 filas, `Q3K` tarda 8,02 ms frente a 1,772 y `MXFP4` 6,765 frente a 1,509.
    - **Burn en Vulkan sobre la Radeon 880M (26-12):** más rápido que forja en transponer y unir `f16` y `bf16` (de 4,6 a 9,5 veces), transponer `f32` (3,7), convolución por canales 7x7 en `f16` (4,5), convolución traspuesta 4x4 (4,3), atención (de 1,8 a 2,7) y `make zeros` y `full` (2,9). Los tiempos de forja son del 25-12 (6530ca4).
 
+## Segundas derivadas: lo que falta
+
+- **CTC y RNN-T** dan error. PyTorch tampoco deriva dos veces su CTC.
+- **`det` de una matriz singular** de más de 64 filas da error.
+- **Orden 3 o más:** no se ha comprobado.
+- **Memoria y tiempo de `backward_graph`:** sin medir.
+
 ## Álgebra lineal, señal y visión: lo que falta
 
 Tiempos en [COMPARATIVA.md](COMPARATIVA.md#transformadas-de-fourier).

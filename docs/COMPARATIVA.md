@@ -34,7 +34,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | | forja-rs | PyTorch | Burn |
 |---|---|---|---|
 | Autograd | ✅ | ✅ | ✅ |
-| Segundas derivadas | ❌ | ✅ | ❌ su documentación dice que solo hay de primer orden |
+| Segundas derivadas | ✅ `backward_graph`, `hessian`, `jacobian` y `jvp`, salvo en CTC y RNN-T ([detalle](BACKENDS.md#segundas-derivadas)) | ✅ | ❌ su documentación dice que solo hay de primer orden |
 | Tipos de datos | 🟡 `f32`, `f16`, `bf16`, `f64`, cuatro `float8`, `float4`, enteros de 2 a 64 bits y `bool`; cálculo en `f32`/`i32`, y en `f64`/`i64`/`u64` en CPU y NPU, no en GPU | ✅ | ✅ |
 | Pesos GPTQ, AWQ, bitsandbytes, NVFP4 y MX | ✅ lee los de Hugging Face; calibra GPTQ y AWQ | ✅ con una biblioteca por formato | 🟡 cuantiza en MXFP4 y NVFP4; no lee GPTQ, AWQ ni bitsandbytes |
 | Cuantización | 🟡 pesos en 22 formatos de GGUF, con matriz de importancia; esquema propio para pesos y activaciones, calibración y modelos enteros, sin guardar sus códigos en archivo; productos enteros solo en CPU; sin QAT | ✅ | 🟡 esquema propio, calibración y modelos enteros; sin QAT ni productos enteros, según su libro |

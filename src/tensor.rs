@@ -936,8 +936,9 @@ impl Tensor {
                         continue;
                     };
                     // A gradient is a linear function of the one it comes from, so it cannot have less
-                    // history: some kernel dropped it, and the second derivative would lack a part.
-                    if GRAPH && grad.is_tracked() && !g.is_tracked() {
+                    // history: some kernel dropped it, and the second derivative would lack a part. A sum
+                    // of no elements is a constant 0.
+                    if GRAPH && grad.is_tracked() && !g.is_tracked() && !grad.is_empty() {
                         return Err(unsupported(&format!("{}, whose gradient has no history", backward.name())));
                     }
                     debug_assert_eq!((g.shape(), g.dtype()), (parent.shape(), parent.dtype()));
@@ -983,7 +984,7 @@ impl Tensor {
                     return y;
                 }
                 return Tensor::rule::<SECOND>(y.0.buf.clone(), y.shape().to_vec(), y.dtype(), &[self], move |x, y, g| {
-                    vec![Some(grad(&x[0], y, g))]
+                    vec![Some(rounded_once(&x[0], y, g, &grad))]
                 });
             }
             return self.as_float(|x| x.unary_rule::<SECOND>(op, grad));
@@ -2197,6 +2198,15 @@ impl Tensor {
             .square()
             .mean()
     }
+}
+
+/// `grad`, a formula of several operations if it is recorded, in the type that operations compute in and
+/// rounded at the end, not after each of them. Without a graph it has a kernel that does the same.
+fn rounded_once(x: &Tensor, y: &Tensor, g: &Tensor, grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor) -> Tensor {
+    if NO_GRAD.get() || x.dtype() == x.float_lane() {
+        return grad(x, y, g);
+    }
+    grad(&x.to_float(), &y.to_float(), &g.to_float()).to_dtype(x.dtype())
 }
 
 /// Gradients of the operands of [`Tensor::mm`], in their types.

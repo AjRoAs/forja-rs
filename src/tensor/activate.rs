@@ -98,9 +98,11 @@ impl Tensor {
         let slope = flags & NEGATE;
         Some(Tensor::rule::<TWICE>(y.0.buf.clone(), shape.to_vec(), y.dtype(), &[self], move |_, y, g| {
             vec![Some(y.softmax_slope([outer, n, inner], g, slope).unwrap_or_else(|| {
-                let gy = g * y;
-                let v = &gy - &(y * &gy.sum_axis(d as isize));
-                if slope != 0 { v.neg() } else { v }
+                rounded_once(y, y, g, |_, y, g| {
+                    let gy = g * y;
+                    let v = &gy - &(y * &gy.sum_axis(d as isize));
+                    if slope != 0 { v.neg() } else { v }
+                })
             }))]
         }))
     }

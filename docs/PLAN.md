@@ -8,7 +8,7 @@ Escrito el 28-12-2026 sobre `9388cbd`. Es una propuesta: nada está en marcha y 
 |---|---|---|---|---|
 | [1. Funciones que faltan](#1-funciones-que-faltan) ✅ | Unas 70 funciones de PyTorch | — | Bajo | 2-3 h |
 | [2. Exportar a ONNX](#2-exportar-a-onnx) ✅ | Usar en otros programas los modelos de forja-rs | — | Bajo | 2-3 h |
-| [3. Segundas derivadas](#3-segundas-derivadas) | Hessianos, `jvp`, penalización del gradiente | — | **Alto** | 3-6 h |
+| [3. Segundas derivadas](#3-segundas-derivadas) ✅ | Hessianos, `jvp`, penalización del gradiente | — | **Alto** | 3-6 h |
 | [4. Entrenamiento](#4-entrenamiento) | QAT, Adam de 8 bits, EMA, ajustar modelos ONNX, capas y optimizadores | 1 | Medio | 4-7 h |
 | [5. Pesos y LLM](#5-pesos-y-llm) | Mapear archivos, MoE, Mamba, servidor completo | — | Medio | 4-7 h |
 | [6. Python y C](#6-python-y-c) | Usar forja-rs sin Rust | Decisión A | Medio | 2-4 h |
@@ -67,11 +67,12 @@ En `src/tensor/`. Las del primer grupo se componen con operaciones que ya existe
 
 ## 3. Segundas derivadas
 
-**Primer grupo hecho** el 28-12-2026: aritmética, funciones elementales, reducciones, movimientos, índices y `matmul`. `Tensor::backward_graph` y `backward_graph_with` dan gradientes que se pueden volver a derivar. 105 casos coinciden con PyTorch en los 7 dispositivos en `f32`, y en la CPU en `f64` (`tests/second.rs`).
+**Hecha** el 28-12-2026. [Cómo se usa y qué queda fuera](BACKENDS.md#segundas-derivadas).
 
-- **Lo que no está comprobado da error** con el nombre de la operación, antes de calcular nada: activaciones, softmax, convoluciones, normalizaciones, atención, recurrentes, `checkpoint`, operaciones propias, conversiones de tipo y las funciones de la etapa 1 que tienen gradiente propio.
-- **`backward` no cambia:** mismas asignaciones y memoria, y ninguna diferencia de tiempo apreciable en una red pequeña en la CPU. No se ha medido la memoria de las GPU.
-- **Falta decidir si se sigue:** activaciones y softmax primero, y después familia a familia. `hessian`, `jacobian` y `jvp` tampoco están.
+- **Comprobado con PyTorch** (`tests/second.rs`): 231 casos con las derivadas cruzadas y la del gradiente de salida, en `f64` en la CPU y en `f32` en los 7 dispositivos. Una red de convoluciones y otra de atención, con penalización del gradiente, dan los mismos pesos en cada uno de cuatro pasos.
+- **Tamaños y tipos:** otros 43 casos en `f32`, `f16` y `bf16` coinciden con `f64`, con tamaños a los dos lados de donde cambia el kernel.
+- **Auditoría:** con `backward` sustituido por el modo nuevo pasan 581 tests de los que ya había, en la CPU. Los 16 que no son lo que queda fuera, los empates del *pooling*, el número de kernels lanzados y los últimos dígitos.
+- **`backward` normal no cuesta más:** en una red densa, una de convoluciones y una de atención hace las mismas reservas en la CPU, llega a la misma memoria máxima en CUDA y tarda entre 0,95 y 1,00 veces lo de antes.
 
 Lo que sigue es el plan tal como se escribió.
 

@@ -741,6 +741,22 @@ Con pesos cuantizados, la CPU redondea las activaciones a 8 bits por grupo. Tamb
 - **Pesos menores de 1,2e-38** cuentan como 0 en `categorical`, porque algunas GPU los toman por 0.
 - **No sirven para criptografía.** El generador es el final de MurmurHash3 sobre una sucesión aritmética; pasa SmallCrush de TestU01 en 7 configuraciones. BigCrush no se ha ejecutado.
 
+## Segundas derivadas
+
+```rust
+let y = model.forward(&x);
+let dx = y.sum().backward_graph()?.remove(&x).unwrap();   // un gradiente que se puede derivar
+let loss = &perdida + &(&dx.square().sum() * 0.1);        // penalización del gradiente
+let grads = loss.backward();
+```
+
+- **`forja::functional`** da `jacobian`, `hessian` y `jvp` de una función. Los dos primeros hacen una pasada hacia atrás por elemento.
+- **`Tensor::on_gradient`** avisa con el gradiente de un tensor y permite cambiarlo.
+- **Da error, con el nombre de la operación y antes de calcular nada,** en CTC, RNN-T y las operaciones propias (`CustomOp`) que no se declaran aptas con `differentiable_twice`. También donde no existe la derivada: `svd` y `eigh` con dos valores iguales.
+- **Diferencias con `backward`:** los últimos dígitos, porque se calcula con fórmulas y no con un kernel; los empates en `max_pool`, donde aquí todo el gradiente va al primero, como en PyTorch; y la entropía cruzada binaria con una probabilidad exacta de 0 o 1 que acierta, cuyo gradiente es 0, también como en PyTorch.
+- **Con un infinito en la entrada** de `softmax`, en Vulkan toda la fila del gradiente es NaN, como en PyTorch.
+- **Memoria:** gasta más que `backward`, porque guarda los pasos intermedios de los gradientes. En las recurrentes, las puertas de todos los pasos.
+
 ## Transformadas de Fourier
 
 `src/backend/fft.rs` genera un kernel por pasada y factor, en Rust, WGSL y C (`assets/cuda/fft.ptx` para CUDA).

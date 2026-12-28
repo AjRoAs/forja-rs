@@ -97,7 +97,8 @@ impl BackwardFn for CurveBackward {
                 None => g * 0.0,
             }
         } else {
-            self.formula().expect("checked before backward")(&x[0], y, g, self.k)
+            let formula = self.formula().expect("checked before backward");
+            rounded_once(&x[0], y, g, |x, y, g| formula(x, y, g, self.k))
         };
         vec![Some(dx)]
     }
@@ -264,7 +265,7 @@ impl Tensor {
             let one = if NO_GRAD.get() {
                 Tensor::activation(Which::GluSlope, &[g, x], &sizes, x.shape())
             } else { None };
-            vec![Some(one.unwrap_or_else(|| {
+            vec![Some(one.unwrap_or_else(|| rounded_once(x, x, g, |x, _, g| {
                 let [a, b] = [0, half].map(|at| x.narrow(d as isize, at, half));
                 let part = b.sigmoid();
                 let gates = &(g * &a) * &(&part - &part.square());
@@ -272,7 +273,7 @@ impl Tensor {
                 let mut pads = vec![(0, 0); x.rank()];
                 pads[d].1 = rest;
                 Tensor::cat(&[&(g * &part), &gates], d as isize).pad_value(&pads, 0.0)
-            }))]
+            })))]
         })
     }
 }

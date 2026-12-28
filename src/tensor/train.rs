@@ -121,8 +121,18 @@ impl Tensor {
     /// to a function of one or more of them for second derivatives. Constant gradients
     /// have no history. A detached operand remains a constant.
     ///
-    /// Returns an error for an untracked output or an unverified backward rule. Support
-    /// is per recorded operation (including fast paths), not per composite function.
+    /// An error with the name of the operation where one has no second derivative, before computing
+    /// anything: [`loss::Ctc`](crate::loss), `Rnnt` and a [`CustomOp`](crate::custom::CustomOp) that
+    /// does not declare one. Also where a matrix has none, such as `svd` or `eigh` with two equal
+    /// values.
+    ///
+    /// The gradients are those of [`Tensor::backward`] but for rounding, since they come from formulas
+    /// and not from one kernel each, and in two cases that follow PyTorch here. Of the elements that tie
+    /// in a maximum pooling the first one takes all the gradient, where [`Tensor::backward`] shares it; and
+    /// binary cross-entropy has no gradient at a probability of exactly 0 or 1 that is right.
+    ///
+    /// The graph of the gradients holds their intermediate results, which takes more memory than
+    /// [`Tensor::backward`].
     pub fn backward_graph(&self) -> Result<Grads> {
         assert_eq!(self.len(), 1, "backward_graph() needs a scalar");
         self.backward_graph_with(&Tensor::ones(self.shape(), self.device()))
@@ -130,7 +140,8 @@ impl Tensor {
 
     /// As [`Tensor::backward_graph`], starting with `grad` of the output's shape.
     /// Its history too is kept: a second pass can differentiate with respect to it.
-    /// Supports F16, BF16, F32 and native F64. Records even inside [`no_grad`].
+    /// Each operation computes in the type that it does in [`Tensor::backward`], but products do
+    /// not follow [`autocast`](crate::autocast) here. Records even inside [`no_grad`].
     pub fn backward_graph_with(&self, grad: &Tensor) -> Result<Grads> {
         assert_eq!(grad.shape(), self.shape(), "backward_graph_with: gradient shape");
         if !self.is_tracked() {
@@ -157,12 +168,6 @@ impl Tensor {
             if let Some(rule) = &t.0.backward {
                 rule.check_graph()?;
                 stack.extend(&t.0.parents);
-            }
-            // Constants may have any type, as quantized weights do.
-            if t.is_tracked()
-                && !(matches!(t.dtype(), DType::F32 | DType::F16 | DType::BF16) || t.dtype() == DType::F64 && t.computes_64())
-            {
-                return Err(unsupported(&format!("tensor of type {:?} on {:?}", t.dtype(), t.device())));
             }
         }
         Ok(())
