@@ -252,6 +252,7 @@ impl Functions {
         const DOWN_CONVERT_INPUTS: c_int = 1;
         const REDUCED_PRECISION_REDUCTION: c_int = 2;
         const NONDETERMINISTIC: c_int = 4;
+        const WINOGRAD: c_int = 5;
         const PROPOSALS: usize = 32;
         let heuristic = self.descriptor(new::HEURISTIC)?;
         self.set(&heuristic, attribute::HEURISTIC_GRAPH, kind::DESCRIPTOR, &[graph.object])?;
@@ -269,6 +270,9 @@ impl Functions {
                 // Training that resumes has to give the same bits as without the pause.
                 REDUCED_PRECISION_REDUCTION | NONDETERMINISTIC => true,
                 TENSOR_CORE | DOWN_CONVERT_INPUTS => key.ty == DType::F32 && !key.tf32,
+                // In TF32 it was up to 0.3 away from whole numbers that the other engines give exactly, and took
+                // 1.8 and 3.3 times as long in the shapes it was proposed for (5x5, few channels, 9.28.1).
+                WINOGRAD => key.tf32,
                 _ => false,
             };
             if notes[..count].iter().any(loses) {

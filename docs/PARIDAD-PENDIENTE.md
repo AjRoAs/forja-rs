@@ -1,6 +1,6 @@
 # Funciones de otras librerías que forja-rs no tiene
 
-Solo documentación: desde el 27-12-2026 nadie trabaja en esto y no tiene tarea abierta salvo los enteros grandes, en [TAREAS.md](TAREAS.md#1-errores). Lo que ya está
+Solo documentación: desde el 27-12-2026 nadie trabaja en esto y no tiene tarea abierta. Lo que ya está
 hecho y cada función de Burn, una a una, en [PARIDAD-BURN.md](PARIDAD-BURN.md).
 
 - **De dónde sale:** de leer el código de Burn 0.23.0-pre.4 y el de forja-rs el 24-12-2026. Antes de empezar un grupo,
@@ -11,25 +11,20 @@ hecho y cada función de Burn, una a una, en [PARIDAD-BURN.md](PARIDAD-BURN.md).
 - **El código `t_…`** de cada título es la tarjeta que tenía. Sirve para `python scripts/burn_parity.py --card CÓDIGO`
   en los tres grupos que salen en la tabla de huecos de PARIDAD-BURN.md: `t_1a6dd5e5`, `t_c3bc3d7f` y `t_9de9f3c6`.
 
-**Lo más importante:** el primer grupo no es solo una diferencia con Burn. Con enteros mayores de 2^24, forja-rs da
-resultados falsos sin avisar.
-
 ## Enteros: calcular y devolver en el tipo de la entrada (como Burn)
 
 `t_2a9aa866`
 
-**Problema.** En Burn una operación sobre `Int` devuelve `Int` y calcula exacto. En forja casi todas pasan por la vía de coma flotante y devuelven F32, sin error:
-- `/` entre enteros da 3,5 en vez de 3.
+**Corregido el 28-12-2026:** los números sueltos, `relu` y las escrituras por posiciones (`scatter_reduce`, `index_put`...) son exactos en todo el rango de `i32`, en todos los dispositivos (`large_integers_are_exact` en `tests/tensor_ops.rs`).
+
+**Diferencias que quedan con Burn.** Devuelven F32, que redondea por encima de 2^24, o cambian el tipo:
+- `/` entre enteros da 3,5 en vez de 3, como PyTorch. Para enteros exactos está `div_trunc`.
 - `mean`, `matmul`, `einsum` y las normas ±inf devuelven F32.
-- Las constantes de más de 2^24 hacen que el tensor salga en F32.
 - `one_hot` no cuenta las clases negativas desde el final.
 - `slice_assign`, `masked_fill`, `cat` de una sola parte, `zeros_like` y `full_like` cambian Bool, U8, I8 e I16 a I32.
 - `arange` solo acepta i32.
 - `item` devuelve f32.
 - Las constantes de un tensor F64 se redondean a f32.
-- `scatter` con Mul, Min o Max sobre enteros calcula en F32.
-
-Por encima de 2^24 el resultado es falso en silencio.
 
 **Decidir primero.** Hay dos caminos:
 - (a) Seguir a Burn y a PyTorch: el tipo del resultado es el de la entrada y los enteros truncan.

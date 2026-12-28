@@ -9,21 +9,6 @@ notas de trabajo de cada una. Es una copia sin revisar:
 
 ## 1. Errores
 
-### CUDA con cuDNN: half::windows_are_found_with_any_geometry en rojo desde b6021ba (ya subido)
-
-`t_baad3fa8`
-
-Encontrado en t_d7d7940d (comentario 958, 27-12-2026). `main` y GitHub (eda9028) lo llevan: la suite de integración corría sin cuDNN y no lo vio.
-
-**Síntoma:** en cuda:0 con cuDNN cargado (`FORJA_CUDNN_LIB`), el test falla 3 de 3 veces; sin cuDNN, 0 de 3. Caso: `[2,40,16,16]` por `[64,5,5]`, F32 con TF32: da -8,9984 en vez de -9. Error absoluto 1,6e-3, margen del test 1e-3.
-
-**Decidir con números, no por comodidad:**
-1. Qué error promete TF32 para esa forma (mantisa de 10 bits en las entradas, suma de 40x25 productos) y cuánto se aparta PyTorch con TF32 y la misma cuDNN en el mismo caso y las mismas entradas.
-2. Si cuDNN se aparta más de lo que TF32 permite (Winograd u otro algoritmo), esa forma no debe ir por ahí. Si está dentro, el margen del test está mal puesto: se deriva de la magnitud de los operandos y se explica en el test. **No subir el número sin esa cuenta.**
-3. Barrer otras geometrías y las variantes f16/bf16 con cuDNN: puede no ser la única.
-
-**Hecho cuando:** `half`, `torch_ops`, `autocast` y `gpu_agreement` en verde en cuda:0 con cuDNN y sin él, y ninguna fila de convolución empeora más de un 5 %. Integrar en `main` local, sin push. Avisar en el comentario final: `scripts/land.py` del perfil pasa ahora estos cuatro ficheros con cuDNN, y hasta que esté en verde no se sube nada.
-
 ### tests/device.rs: a_program_shares_its_wgpu_device se cuelga, pierde la GPU o rompe el proceso, de vez en cuando
 
 `t_3a74025e`

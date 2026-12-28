@@ -23,8 +23,6 @@ En el orden recomendado.
 
 | Tarea | Qué pasa | Estado |
 |---|---|---|
-| **TF32 con cuDNN** `t_baad3fa8` | Una convolución da -8,9984 en vez de -9, y `half::windows_are_found_with_any_geometry` falla en `cuda:0` con cuDNN. Está en GitHub desde b6021ba | A medias. Se sospecha de los motores Winograd de cuDNN. Falta calcular qué error admite TF32 en esa forma. Instrumentos de medida en `backup/t_baad3fa8` |
-| **Enteros grandes** `t_2a9aa866` | Muchas operaciones con enteros calculan en `f32`: por encima de 2^24 el resultado es falso, sin aviso | Sin empezar. Pide decidir el tipo del resultado: [detalle](PARIDAD-PENDIENTE.md) |
 | **Varios procesos en HIP** | Entrenar con un grupo de procesos en `hip:0` termina con SIGSEGV en `libamdhip64.so` (+0x1b353e, lectura de 0), 6 de 6 veces: `cargo test -p forja-train --all-features --test processes`. En CPU, CUDA y Vulkan va bien | Sin empezar. Pasa también en eda9028. La suite de subida no prueba los crates en HIP |
 | **Un test de `wgpu` se cuelga** `t_3a74025e` | `a_program_shares_its_wgpu_device` se cuelga, pierde la GPU o rompe el proceso de vez en cuando | Sin causa conocida |
 | **Tiempos de kernels cortos en CUDA** `t_fbd80cfa` | `a_profile_does_not_stop_other_threads` falla entre una de cada cinco veces y la mitad: el perfilador puede medir mal los kernels muy cortos | También falla con la GPU libre (4 de 20) |
