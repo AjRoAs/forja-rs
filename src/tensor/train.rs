@@ -136,13 +136,23 @@ impl Tensor {
         if !self.is_tracked() {
             return Err(unsupported("output without history"));
         }
+        Self::check_rules(vec![self, grad], None)?;
+        with_grad(|| autocast::autocast(DType::F32, || Tensor::propagate::<true>(&[(self, grad)], None)))
+    }
+
+    fn check_rules(mut stack: Vec<&Tensor>, mut local: Option<&mut Needed>) -> Result<()> {
         // Check every branch before invoking even one closure. A missing gradient
         // must not make an unsupported ancestor invisible to the check.
-        let mut stack = vec![self, grad];
         let mut seen = HashSet::new();
         while let Some(t) = stack.pop() {
             if !seen.insert(t.0.id) {
                 continue;
+            }
+            if let Some(n) = local.as_mut() {
+                n.passes.insert(t.0.id);
+                if n.is_target(t) {
+                    continue;
+                }
             }
             if let Some(rule) = &t.0.backward {
                 rule.check_graph()?;
@@ -152,11 +162,25 @@ impl Tensor {
                 return Err(unsupported(&format!("tensor of type {:?} on {:?}", t.dtype(), t.device())));
             }
         }
-        // No target filtering: a parent whose gradient isn't wanted may still
-        // occur in another parent's gradient. No implicit downcast in the VJP.
-        Ok(with_grad(|| autocast::autocast(DType::F32, || {
-            Tensor::propagate(&[(self, grad)], None)
-        })))
+        Ok(())
+    }
+
+    /// Give each input its own edge, not a fresh leaf: two occurrences need
+    /// distinct partials, but both must lead back to the original in pass two.
+    pub(super) fn replay(
+        parents: &[Tensor], n: usize, g: &Tensor, f: impl FnOnce(&[Tensor]) -> Tensor,
+    ) -> Result<Vec<Option<Tensor>>> {
+        let xs: Vec<_> = parents[..n].iter().map(|x| {
+            Self::rule::<TWICE>(x.0.buf.clone(), x.shape().to_vec(), x.dtype(), &[x],
+                                |_, _, g| vec![Some(g.clone())])
+        }).collect();
+        let y = f(&xs);
+        let own = xs.iter().chain(&parents[n..]);
+        let targets = own.clone().map(|x| x.0.id).collect();
+        let mut local = Needed { targets, passes: HashSet::new() };
+        Self::check_rules(vec![&y], Some(&mut local))?;
+        let grads = Self::propagate::<true>(&[(&y, g)], Some(&local))?;
+        Ok(own.map(|x| grads.get(x).cloned()).collect())
     }
 
     /// Gradients of this scalar with respect to `targets` alone, as `torch.autograd.grad`. What

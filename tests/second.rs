@@ -20,6 +20,42 @@ fn devices() -> Vec<Device> {
     ids.iter().map(|id| Device::open(id).unwrap()).collect()
 }
 
+fn recurrent(name: &str, xs: &mut [Tensor]) -> Tensor {
+    use forja::nn::{Activation, Gru, Lstm, Param, Rnn};
+    let mut rng = forja::Rng::new(0);
+    let weights = std::array::from_fn(|i| {
+        let p = Param::new(&xs[i + 1]);
+        xs[i + 1] = p.get();
+        p
+    });
+    let (x, h) = (&xs[0], &xs[5]);
+    let parts = match name {
+        "lstm" => {
+            let mut m = Lstm::new(2, 2, 1, false, &mut rng, x.device());
+            m.weights[0] = weights;
+            let (y, h, c) = m.run_from(x, Some((h, &xs[6])));
+            vec![y, h, c]
+        }
+        "gru" => {
+            let mut m = Gru::new(2, 2, 1, false, &mut rng, x.device());
+            m.weights[0] = weights;
+            let (y, h) = m.run(x, Some(h));
+            vec![y, h]
+        }
+        _ => {
+            let mut m = Rnn::new(2, 2, 1, false, &mut rng, x.device());
+            m.weights[0] = weights;
+            if name == "rnn_relu" {
+                m.activation = Activation::Relu;
+            }
+            let (y, h) = m.run(x, Some(h));
+            vec![y, h]
+        }
+    };
+    let flat: Vec<_> = parts.iter().map(|t| t.reshape(&[t.len()])).collect();
+    Tensor::cat(&flat.iter().collect::<Vec<_>>(), 0)
+}
+
 fn operation(name: &str, xs: &[Tensor]) -> Tensor {
     use forja::loss::{
         self, CrossEntropy,
@@ -390,12 +426,15 @@ fn gradgradcheck() {
             for &name in &names {
                 let key = |suffix: &str| format!("{name}.{tag}.{suffix}");
                 let load = |s: &str| fx[&key(s)].to_device(&d);
-                let xs: Vec<_> = (0..)
+                let mut xs: Vec<_> = (0..)
                     .map_while(|i| fx.get(&key(&format!("x{i}"))))
                     .map(|x| x.to_device(&d).requires_grad())
                     .collect();
                 let g = load("g").requires_grad();
-                let y = operation(name, &xs);
+                let y = match name {
+                    "lstm" | "gru" | "rnn_tanh" | "rnn_relu" => recurrent(name, &mut xs),
+                    _ => operation(name, &xs),
+                };
                 let mut check = |s: &str, got: Option<&Tensor>| {
                     let want = &fx[&key(s)];
                     let values = match got {

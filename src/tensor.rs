@@ -119,6 +119,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 trait BackwardFn: Send + Sync + 'static {
     fn apply(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Vec<Option<Tensor>>;
     fn check_graph(&self) -> Result<()>;
+    fn apply_graph(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(self.apply(x, y, g))
+    }
 }
 
 fn unsupported(name: &str) -> crate::Error {
@@ -863,10 +866,10 @@ impl Tensor {
 
     /// With `needed`, only through those nodes, and keeping the gradients of its targets alone.
     fn walk_back(outputs: &[(&Tensor, &Tensor)], needed: Option<&train::Needed>) -> Grads {
-        no_grad(|| Tensor::propagate(outputs, needed))
+        no_grad(|| Tensor::propagate::<false>(outputs, needed).expect("ordinary backward is infallible"))
     }
 
-    fn propagate(outputs: &[(&Tensor, &Tensor)], needed: Option<&train::Needed>) -> Grads {
+    fn propagate<const GRAPH: bool>(outputs: &[(&Tensor, &Tensor)], needed: Option<&train::Needed>) -> Result<Grads> {
         let mut leaves = HashMap::new();
         {
             // Ids grow with creation, so the largest pending id has no unvisited consumers.
@@ -886,6 +889,11 @@ impl Tensor {
             }
             while let Some((id, (t, grad))) = pending.pop_last() {
                 if needed.is_some_and(|n| n.is_target(&t)) {
+                    // A local replay ends at its inputs, even if they have ancestors.
+                    if GRAPH {
+                        leaves.insert(id, grad);
+                        continue;
+                    }
                     leaves.insert(id, grad.clone());
                 }
                 let Some(backward) = &t.0.backward else {
@@ -902,7 +910,12 @@ impl Tensor {
                 let asking: Option<Vec<Tensor>> = (!t.0.parents.iter().all(|p| used(p) || !p.0.requires_grad))
                     .then(|| t.0.parents.iter().map(|p| if used(p) { p.clone() } else { p.detach() }).collect());
                 let parents = asking.as_deref().unwrap_or(&t.0.parents);
-                for (parent, g) in t.0.parents.iter().zip(backward.apply(parents, &t, &grad)) {
+                let contributions = if GRAPH {
+                    backward.apply_graph(parents, &t, &grad)?
+                } else {
+                    backward.apply(parents, &t, &grad)
+                };
+                for (parent, g) in t.0.parents.iter().zip(contributions) {
                     let Some(g) = g.filter(|_| used(parent)) else {
                         continue;
                     };
@@ -915,7 +928,7 @@ impl Tensor {
                 }
             }
         }
-        Grads(leaves)
+        Ok(Grads(leaves))
     }
 
     // ---- elementwise ----

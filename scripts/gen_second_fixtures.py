@@ -255,6 +255,18 @@ train('cnn',lambda x,w,s,b,l: F.silu(F.group_norm(F.conv2d(x,w),1,s,b,eps)).flat
 train('attn',lambda x,q,k,v,l: attention(x @ q,x @ k,x @ v) @ l,
       (1,1,3,4),(4,4),(4,4),(4,4),(4,2))
 
+def recurrent(cell, x, wi, wh, bi, bh, h, *c):
+    state = (h, *c) if c else h
+    ys = cell(x, state, [wi, wh, bi, bh], True, 1, 0., True, False, True)
+    return torch.cat([t.flatten() for t in ys])
+
+
+with torch.backends.mkldnn.flags(enabled=False):
+    for name, gates in [('lstm',4),('gru',3),('rnn_tanh',1),('rnn_relu',1)]:
+        state = [values(1,1,2)] * (2 if name == 'lstm' else 1)
+        case(name,lambda *xs: recurrent(getattr(torch._VF,name),*xs),values(1,3,2),
+             values(gates*2,2),values(gates*2,2),values(gates*2),values(gates*2),*state)
+
 path = Path(__file__).resolve().parents[1] / 'tests/data/torch_second.safetensors'
 save_file(out, path)
 print(f'{len(names)} gradgradchecks, {len(out)} tensors, {path.stat().st_size} bytes')

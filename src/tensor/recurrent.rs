@@ -9,6 +9,61 @@ const SMALL: usize = 80;
 /// The same for a single sequence, which leaves most of a group of [`Tensor::recurrent`] idle.
 const SMALL_ALONE: usize = 256;
 
+/// Keep the backend's original backward pass and its captures. Only a recorded
+/// VJP needs to materialize the gates and the states of every step.
+struct Sequence<F>(Recurrence, F);
+
+impl<F> BackwardFn for Sequence<F>
+where F: Fn(&[Tensor], &Tensor, &Tensor, Recurrence) -> Vec<Option<Tensor>> + Send + Sync + 'static {
+    fn check_graph(&self) -> Result<()> { Ok(()) }
+    fn apply(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Vec<Option<Tensor>> {
+        (self.1)(x, y, g, self.0)
+    }
+    fn apply_graph(&self, x: &[Tensor], _: &Tensor, g: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Tensor::replay(x, x.len(), g, |xs| unroll(xs, self.0, g.rank() == 3))
+    }
+}
+
+fn unroll(xs: &[Tensor], r: Recurrence, outputs_only: bool) -> Tensor {
+    let Recurrence { batch, time, hidden, cell, dirs, .. } = r;
+    let mut outputs = Vec::new();
+    let (mut hs, mut cs) = (Vec::new(), Vec::new());
+    let cat = |v: &[Tensor], axis| Tensor::cat(&v.iter().collect::<Vec<_>>(), axis);
+    for d in 0..dirs {
+        let rows = |i: usize| xs[i].narrow(0, d * batch, batch);
+        let (z, mut h, mut c) = (rows(0), rows(3), rows(4));
+        let w = xs[1].index_axis(0, d as isize);
+        let b = xs[2].index_axis(0, d as isize);
+        let mut steps = Vec::new();
+        for step in 0..time {
+            let a = &z.index_axis(1, r.at(d, step) as isize) + &b.index_axis(0, 1);
+            let s = &h.matmul_t(&w) + &b.index_axis(0, 0);
+            let gates = &a + &s;
+            let part = |i: usize| gates.narrow(1, i * hidden, hidden);
+            h = match cell {
+                Cell::Tanh => gates.tanh(),
+                Cell::Lstm => {
+                    c = &(&part(1).sigmoid() * &c) + &(&part(0).sigmoid() * &part(2).tanh());
+                    &part(3).sigmoid() * &c.tanh()
+                }
+                Cell::Gru => {
+                    let last = |t: &Tensor| t.narrow(1, 2 * hidden, hidden);
+                    let n = (&last(&a) + &(&part(0).sigmoid() * &last(&s))).tanh();
+                    &n + &(&part(1).sigmoid() * &(&h - &n))
+                }
+            };
+            steps.push(h.unsqueeze(1));
+        }
+        if r.at(d, 0) != 0 { steps.reverse(); }
+        outputs.push(cat(&steps, 1));
+        hs.push(h);
+        cs.push(c);
+    }
+    let y = cat(&outputs, 0);
+    if outputs_only { return y; }
+    Tensor::cat(&[&y.reshape(&[r.sequences() * time, hidden]), &cat(&hs, 0), &cat(&cs, 0)], 0)
+}
+
 impl Tensor {
     /// Every direction of a recurrent layer: the outputs `[dirs * batch, time, hidden]` and the last `h`
     /// and `c` `[dirs * batch, hidden]` from `z` `[dirs * batch, time, gates * hidden]`, the products
@@ -47,10 +102,11 @@ impl Tensor {
             return Some(Tensor::kept_layer(&given, both, r));
         }
         let buf = z.device().0.recurrent(bufs[0], bufs[1], bufs[2], [bufs[3], bufs[4]], r)?;
-        let all = Tensor::op(buf, vec![rows * (time + 2), hidden], &given, move |given, y, g| {
+        let slopes = |given: &[Tensor], y: &Tensor, g: &Tensor, r| {
             let grad = z_slopes(&given[1], y, g, r);
             grad.into_iter().map(Some).collect()
-        });
+        };
+        let all = Tensor::op_on(z.device(), buf, vec![rows * (time + 2), hidden], DType::F32, &given, Sequence(r, slopes));
         let part = |from: usize, len: usize| all.narrow(0, from, len);
         let y = if keep || z.device().0.host(&all.0.buf).is_some() {
             part(0, rows * time).reshape(&[rows, time, hidden])
@@ -66,23 +122,23 @@ impl Tensor {
         let Recurrence { cell, batch, time, hidden, dirs, .. } = r;
         let (device, rows, steps) = (given[0].device(), r.sequences(), r.sequences() * time);
         let shape = vec![rows, time, hidden];
-        let slopes = move |x: &[Tensor], y: &Tensor, g: &Tensor| kept_slopes(x, y, &starts, g, r);
+        let slopes = Sequence(r, move |x: &[Tensor], y: &Tensor, g: &Tensor, r| kept_slopes(x, y, &starts, g, r));
         let state = |i: usize| {
             let all = Tensor::leaf(device, out.clone(), vec![rows * (time + 4), hidden], false);
             all.narrow(0, steps + i * rows, rows)
         };
         if cell == Cell::Lstm {
-            let all = Tensor::op(out, vec![rows * (time + 2), hidden], given, slopes);
+            let all = Tensor::op_on(device, out, vec![rows * (time + 2), hidden], DType::F32, given, slopes);
             // The start of a buffer needs no copy.
-            let y = Tensor::op(all.0.buf.clone(), shape, &[&all], move |_, _, g| {
+            let y = Tensor::second(all.0.buf.clone(), shape, &[&all], move |_, _, g| {
                 vec![Some(g.reshape(&[steps, hidden]).pad(&[(0, 2 * rows), (0, 0)]))]
             });
             return [y, all.narrow(0, steps, rows), all.narrow(0, steps + rows, rows)];
         }
         // The last state is one of the outputs, so that their gradient is all there is.
         let [h, c] = [state(0), state(1)];
-        let y = Tensor::op(out, shape, given, slopes);
-        let h = Tensor::op(h.0.buf.clone(), vec![rows, hidden], &[&y], move |_, _, g| {
+        let y = Tensor::op_on(device, out, shape, DType::F32, given, slopes);
+        let h = Tensor::second(h.0.buf.clone(), vec![rows, hidden], &[&y], move |_, _, g| {
             let last = |d: usize| {
                 let at = r.at(d, time - 1);
                 g.narrow(0, d * batch, batch).reshape(&[batch, 1, hidden]).pad(&[(0, 0), (at, time - 1 - at), (0, 0)])
