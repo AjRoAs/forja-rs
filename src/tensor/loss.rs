@@ -59,7 +59,7 @@ fn with_grad(
     grad: impl Fn(&Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
 ) -> Tensor {
     let y = no_grad(|| value(x));
-    Tensor::typed_op(
+    Tensor::rule::<TWICE>(
         y.0.buf.clone(),
         y.shape().to_vec(),
         y.dtype(),
@@ -441,7 +441,7 @@ fn weigh(x: &Tensor, weight: &Option<Tensor>) -> Tensor {
 }
 
 /// `[n, classes, ..]`, true at the class of each element of `[n, ..]`.
-fn class_mask(targets: &Tensor, classes: usize) -> Tensor {
+pub(super) fn class_mask(targets: &Tensor, classes: usize) -> Tensor {
     let iota = Tensor::arange(0, classes as i32, 1, targets.device());
     let targets = targets.unsqueeze(1);
     targets.eq(&iota.reshape(&class_axis(classes, targets.rank())))

@@ -21,7 +21,13 @@ fn devices() -> Vec<Device> {
 }
 
 fn operation(name: &str, xs: &[Tensor]) -> Tensor {
+    use forja::loss::{
+        self, CrossEntropy,
+        Reduction::{Mean, Sum},
+    };
+    let labels = || Tensor::from_i32(vec![2, 0], &[2], xs[0].device());
     let x = &xs[0];
+    let constant = |v| Tensor::full(v, x.shape(), x.device()).to_dtype(x.dtype());
     let b = || &xs[1];
     let columns = || Tensor::from_i32(vec![2, 0, 2, 1, 1, 0], &[2, 3], x.device());
     match name {
@@ -163,6 +169,37 @@ fn operation(name: &str, xs: &[Tensor]) -> Tensor {
         "norm2" => x.vector_norm(2., &[1]),
         "norm3" => x.vector_norm(3., &[1]),
         "norm_all" => x.vector_norm(2., &[0, 1]),
+        "cross" => x.cross_entropy(&[2, 0]),
+        "cross_w" => CrossEntropy {
+            weight: Some(Tensor::from_vec(vec![1., 2., 3.], &[3], x.device())),
+            smoothing: 0.25,
+            ignore: vec![0],
+            reduction: Mean,
+        }
+        .forward(x, &labels()),
+        "cross_soft" => CrossEntropy::default().forward_soft(x, &constant(0.25)),
+        "nll" => CrossEntropy::default().nll(x, &labels()),
+        "mse" => loss::mse(x, b(), Mean),
+        "absolute" => loss::lp(x, b(), 1., Mean),
+        "huber" => loss::huber(x, b(), 0.75, Mean),
+        "smooth_l1" => loss::smooth_l1(x, b(), 1., Mean),
+        "gaussian" => loss::gaussian_nll(x, b(), &xs[2], false, 1e-6, Mean),
+        "poisson" => loss::poisson_nll(x, &constant(1.), true, false, 1e-8, Mean),
+        "poisson_rate" => loss::poisson_nll(x, &constant(1.), false, false, 1e-8, Mean),
+        "bce" => loss::bce(x, &constant(0.5), None, Mean),
+        "logits" => loss::bce_with_logits(x, &constant(1.), None, None, Mean),
+        "logits_pair" => loss::bce_with_logits(x, b(), None, None, Mean),
+        "kl" => loss::kl_div(x, &constant(0.5), false, Sum),
+        "kl_log" => loss::kl_div(x, &constant(0.5), true, Sum),
+        "hinge" => loss::hinge_embedding(x, &constant(-1.), 1., Mean),
+        "soft_margin" => loss::soft_margin(x, &constant(1.), Mean),
+        "ranking" => loss::margin_ranking(x, b(), &constant(1.), 0., Mean),
+        "triplet" => loss::triplet_margin(x, b(), &xs[2], 3., 2., false, Mean),
+        "triplet_fast" => {
+            loss::triplet_margin(x, &constant(1.), &constant(0.), 3., 2., false, Mean)
+        }
+        "cosine" => loss::cosine_embedding(x, b(), &Tensor::ones(&[2], x.device()), 0., Mean),
+        "margin" => loss::multi_margin(x, &labels(), 2, 1., None, Mean),
         _ => panic!("unused fixture: {name}"),
     }
 }
@@ -204,7 +241,15 @@ fn gradgradcheck() {
                     };
                     for (a, b) in values.into_iter().zip(want.to_vec_f64()) {
                         let error = (a - b).abs() / b.abs().max(1.);
-                        assert!(error <= tol, "{d:?} {name} {tag} {s}: {a} vs {b}");
+                        // PyTorch BCE double backward adds 1e-12 to both factors
+                        // before squaring. On [0.22,0.82] the relative change is at
+                        // most (1+1e-12/0.22)^2 (1+1e-12/0.18)^2 - 1 < 2.1e-11.
+                        let bound = if (name, tag, s) == ("bce", "64", "h00") {
+                            2.1e-11
+                        } else {
+                            tol
+                        };
+                        assert!(error <= bound, "{d:?} {name} {tag} {s}: {a} vs {b}");
                         worst = worst.max(error);
                     }
                 };

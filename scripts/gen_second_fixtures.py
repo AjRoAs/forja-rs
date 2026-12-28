@@ -145,6 +145,35 @@ for p in (1, 2, 3):
     case(f'norm{p}', lambda x: torch.linalg.vector_norm(x, p, 1, True), signed)
 case('norm_all', lambda x: torch.linalg.vector_norm(x, dim=(0, 1), keepdim=True), signed)
 
+# Avoid coincident scores and the transition at error = 1.
+x = [[0.22, 0.42, 0.82], [0.81, 0.32, 0.69]]
+labels = torch.tensor([2, 0])
+case('cross', lambda x: F.cross_entropy(x, labels), signed)
+case('cross_w', lambda x: F.cross_entropy(x, labels, weight=x.new_tensor([1., 2., 3.]),
+                                          label_smoothing=0.25, ignore_index=0), signed)
+case('cross_soft', lambda x: F.cross_entropy(x, x.new_full(x.shape, 0.25)), signed)
+case('nll', lambda x: F.nll_loss(x, labels), signed)
+case('mse', F.mse_loss, signed, x)
+case('absolute', F.l1_loss, signed, x)
+case('huber', lambda x,y: F.huber_loss(x,y,delta=0.75), signed, x)
+case('smooth_l1', F.smooth_l1_loss, signed, x)
+case('gaussian', F.gaussian_nll_loss, signed, x, x)
+case('poisson', lambda x: F.poisson_nll_loss(x, x.new_ones(x.shape)), x)
+case('poisson_rate', lambda x: F.poisson_nll_loss(x, x.new_ones(x.shape), log_input=False), x)
+case('bce', lambda x: F.binary_cross_entropy(x, x.new_full(x.shape, 0.5)), x)
+case('logits', lambda x: F.binary_cross_entropy_with_logits(x, x.new_ones(x.shape)), signed)
+case('logits_pair', F.binary_cross_entropy_with_logits, signed, x)
+case('kl', lambda x: F.kl_div(x,x.new_full(x.shape,0.5),reduction='sum'), signed)
+case('kl_log', lambda x: F.kl_div(x,x.new_full(x.shape,0.5),reduction='sum', log_target=True), signed)
+case('hinge', lambda x: F.hinge_embedding_loss(x,-torch.ones_like(x)), signed)
+case('soft_margin', lambda x: F.soft_margin_loss(x,torch.ones_like(x)), signed)
+case('ranking', lambda x,y: F.margin_ranking_loss(x,y,torch.ones_like(x)), signed, x)
+case('triplet', lambda a,b,c: F.triplet_margin_loss(a,b,c,margin=3.), signed,x,list(reversed(x)))
+case('triplet_fast', lambda a: F.triplet_margin_loss(a,torch.ones_like(a),torch.zeros_like(a),margin=3.), signed)
+case('cosine', lambda a,b: F.cosine_embedding_loss(a,b,a.new_ones(2)), signed,x)
+case('margin', lambda x: ((x - x.gather(1,labels[:,None]) + 1).relu().square().masked_fill(
+    F.one_hot(labels,3).bool(),0)).mean(), signed)
+
 path = Path(__file__).resolve().parents[1] / 'tests/data/torch_second.safetensors'
 save_file(out, path)
 print(f'{len(names)} gradgradchecks, {len(out)} tensors, {path.stat().st_size} bytes')

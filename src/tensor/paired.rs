@@ -105,11 +105,14 @@ pub(super) fn loss(
         (false, true) => parts.of_teams(parts.len()),
     };
     profile::work(0, 8 * n);
-    Some(Tensor::op(
+    Some(Tensor::second(
         y.0.buf.clone(),
         y.shape().to_vec(),
         &[a, b, third],
         move |x, _, g| {
+            if !NO_GRAD.get() {
+                return recorded_loss(kind, x, p, &(g * scale));
+            }
             let slope = |of_third: bool| {
                 let params = [
                     kind as u32,
@@ -136,6 +139,39 @@ pub(super) fn loss(
             ]
         },
     ))
+}
+
+// The third parent is a placeholder except for Gaussian and Ranking. In
+// particular, never accumulate its gradient twice when it aliases a.
+fn recorded_loss(kind: Kind, x: &[Tensor], p: f32, g: &Tensor) -> Vec<Option<Tensor>> {
+    use Kind::*;
+    let (a, b, c) = (&x[0], &x[1], &x[2]);
+    let mut third = None;
+    let slope = match kind {
+        Square => (a - b) * 2.,
+        Absolute => (a - b).sign(),
+        Huber => (a - b).clamp(-p, p),
+        SmoothL1 => (a - b).clamp(-p, p) / p,
+        Gaussian => {
+            // PyTorch clamps the variance under no_grad (straight through).
+            let v = c + &(&c.detach().maximum(p) - &c.detach());
+            let da = &(a - b) / &v;
+            third = c.is_tracked().then(|| &(g * 0.5) * &(&v.recip() - &da.square()));
+            da
+        }
+        PoissonLog => &a.exp() - b,
+        Poisson => &(b / &(a + p)).neg() + 1.,
+        Bce => &(a - b) / &(a * &(a.neg() + 1.)).maximum(1e-12),
+        BceLogits => &a.sigmoid() - b,
+        Kl => b.neg(),
+        KlLog => b.exp().neg(),
+        Hinge => Tensor::where_(&b.gt(0.), &Tensor::ones(a.shape(), a.device()), &a.lt(p).to_float().neg()),
+        SoftMargin => &b.neg() * &(a * b).neg().sigmoid(),
+        Ranking => c.neg().keep(&(&(a - b) * c).lt(p)),
+    };
+    let da = g * &slope;
+    let db = (kind.of_difference() && b.is_tracked()).then(|| da.neg());
+    vec![Some(da), db, third]
 }
 
 /// How many items of a GPU share each of `rows` rows of `n` values.
@@ -177,6 +213,17 @@ fn row_sums(what: Rows, [a, b, c]: [&Tensor; 3], n: usize, eps: f64) -> Option<T
 /// `u b`, `u (a - b + eps)`, `u b + v a` or `u (a - b + eps) + v (a - c + eps)`, by what was added up, with
 /// a `u` and a `v` for each row.
 fn row_grad(what: Rows, [a, b, c]: [&Tensor; 3], [u, v]: [&Tensor; 2], eps: f64) -> Tensor {
+    if !NO_GRAD.get() {
+        let row = |x: &Tensor| x.reshape(&[u.len(), a.len() / u.len()]);
+        let part = |t: &Tensor| (&row(a) - &row(t)).add_f64(eps);
+        let (u, v) = (u.unsqueeze(1), v.unsqueeze(1));
+        return match what {
+            Rows::Dot => &u * &row(b),
+            Rows::Distance => &u * &part(b),
+            Rows::Distances => &(&u * &part(b)) + &(&v * &part(c)),
+            Rows::Cosine => &(&u * &row(b)) + &(&v * &row(a)),
+        }.reshape(a.shape());
+    }
     let params = [
         (a.len() / u.len()) as u32,
         what as u32,
@@ -189,7 +236,7 @@ fn row_grad(what: Rows, [a, b, c]: [&Tensor; 3], [u, v]: [&Tensor; 2], eps: f64)
 /// The dot products of the rows of `n` values, `[rows]`.
 pub(super) fn dot(a: &Tensor, b: &Tensor, n: usize) -> Option<Tensor> {
     let y = row_sums(Rows::Dot, [a, b, a], n, 0.0)?;
-    Some(Tensor::op(
+    Some(Tensor::second(
         y.0.buf.clone(),
         vec![y.len()],
         &[a, b],
@@ -206,17 +253,22 @@ pub(super) fn dot(a: &Tensor, b: &Tensor, n: usize) -> Option<Tensor> {
 /// `||a - b + eps||` of the rows of `n` values, `[rows]`. Where it is 0 so is the gradient.
 pub(super) fn distance(a: &Tensor, b: &Tensor, n: usize, eps: f64) -> Option<Tensor> {
     let y = no_grad(|| row_sums(Rows::Distance, [a, b, a], n, eps).map(|y| y.sqrt()))?;
-    Some(Tensor::op(
+    Some(Tensor::second(
         y.0.buf.clone(),
         vec![y.len()],
         &[a, b],
         move |x, y, g| {
-            let u = (g / y).keep(&y.ne(0.0));
+            let u = quotient(g, y);
             let ga = row_grad(Rows::Distance, [&x[0], &x[1], &x[0]], [&u, &u], eps);
             let gb = x[1].0.requires_grad.then(|| ga.neg());
             vec![Some(ga), gb]
         },
     ))
+}
+
+fn quotient(g: &Tensor, d: &Tensor) -> Tensor {
+    let q = if NO_GRAD.get() { g / d } else { g / &d.masked_fill(&d.eq(0.), 1.) };
+    q.keep(&d.ne(0.))
 }
 
 /// `max(0, |a - b + eps| - |a - c + eps| + margin)` of the rows of `n` values, `[rows]`. `None` also if
@@ -232,17 +284,21 @@ pub(super) fn triplet([a, b, c]: [&Tensor; 3], n: usize, margin: f64, eps: f64) 
         let y = (&near - &far).add_f64(margin).relu();
         [near, far, y]
     });
-    Some(Tensor::op(
+    Some(Tensor::second(
         y.0.buf.clone(),
         vec![rows],
         &[a, b, c],
         move |x, y, g| {
             let g = g.keep(&y.gt(0.0));
-            let part = |d: &Tensor| (&g / d).keep(&d.ne(0.0));
+            let part = |d: &Tensor, i| {
+                if NO_GRAD.get() { return quotient(&g, d); }
+                let gap = (&x[0] - &x[i]).add_f64(eps);
+                quotient(&g, &gap.vector_norm(2., &[-1]).reshape(d.shape()))
+            };
             let ga = row_grad(
                 Rows::Distances,
                 [&x[0], &x[1], &x[2]],
-                [&part(&near), &part(&far).neg()],
+                [&part(&near, 1), &part(&far, 2).neg()],
                 eps,
             );
             vec![Some(ga), None, None]
@@ -278,12 +334,20 @@ pub(super) fn cosine(a: &Tensor, b: &Tensor, n: usize, guard: Guard) -> Option<T
         let [aa, bb] = sizes(&sums);
         &(&sums.narrow(1, 0, 1).reshape(&[rows]) / &aa.sqrt()) / &bb.sqrt()
     });
-    Some(Tensor::op(
+    Some(Tensor::second(
         y.0.buf.clone(),
         vec![rows],
         &[a, b],
         move |x, y, g| {
-            let squares = sizes(&sums);
+            let squares = if NO_GRAD.get() { sizes(&sums) } else {
+                [0, 1].map(|i| {
+                    let sq = x[i].square().reshape(&[rows, x[i].len() / rows]).sum_axis(1).reshape(&[rows]);
+                    match guard {
+                        Guard::Norm(eps) => sq.maximum(least(eps)),
+                        Guard::Square(eps) => sq.add_f64(eps),
+                    }
+                })
+            };
             let u = &(g / &squares[0].sqrt()) / &squares[1].sqrt();
             let part = |i: usize| {
                 x[i].0.requires_grad.then(|| {
@@ -345,11 +409,20 @@ pub(super) fn margin(
     let slopes = both.then(|| part(1));
     let y = if each { part(0) } else { sums.of_teams(rows * lanes) };
     profile::work(0, 4 * x.len());
-    Some(Tensor::op(
+    Some(Tensor::second(
         y.0.buf.clone(),
         y.shape().to_vec(),
         &[x],
         move |x, _, g| {
+            if !NO_GRAD.get() {
+                let hot = loss::class_mask(&targets, classes);
+                let gap = &(&x[0] - &x[0].keep(&hot).sum_axis(1)) + margin;
+                let slope = if matches!(slope, Over::SquareSlope) { gap.relu() * 2. } else { gap.step() };
+                let others = slope.keep(&!&hot);
+                let all = &others - &others.sum_axis(1).expand(x[0].shape()).keep(&hot);
+                let seed = g.reshape(&[g.len(), 1]);
+                return vec![Some(&all * &(&seed * scale))];
+            }
             let params = [
                 rows as u32,
                 classes as u32,

@@ -69,12 +69,39 @@ pub(super) fn losses(
     let loss = value(0)?;
     let shares = if shares { Some(value(SHARES)?) } else { None };
     let p = params(if logits { LOGITS } else { 0 });
-    let loss = Tensor::op(loss.0.buf.clone(), shape, &[x], move |xs, _, g| {
+    let loss = Tensor::second(loss.0.buf.clone(), shape, &[x], move |xs, _, g| {
+        if !NO_GRAD.get() {
+            return recorded(&xs[0], &targets, &weights, &p[2..], g);
+        }
         let inputs = [&read, &targets, &weights, g];
         let grad = Tensor::launch(sequences::class_loss_grad(), &inputs, &p, xs[0].shape(), DType::F32);
         vec![Some(grad.expect("a device with the kernel of the loss has that of its gradient"))]
     });
     Some((loss, shares))
+}
+
+// Both kernels encode [smoothing, flags, count, ignored...]. Only the label
+// distribution is constant: neither the saved log probabilities nor g are.
+fn recorded(x: &Tensor, targets: &Tensor, weights: &Tensor, params: &[u32], g: &Tensor) -> Vec<Option<Tensor>> {
+    let (n, flags) = (x.shape()[1], params[1]);
+    let labels = if flags & SOFT != 0 {
+        targets.clone()
+    } else {
+        class_mask(targets, n).to_dtype(x.dtype())
+    };
+    let mut p = smooth_labels(&labels, f32::from_bits(params[0]).into(), n);
+    if flags & WEIGHTED != 0 {
+        p = &p * &weights.narrow(0, 0, n).reshape(&class_axis(n, x.rank()));
+    }
+    if flags & SOFT == 0 {
+        let mut valid = &targets.ge(0) & &targets.lt(n as i32);
+        for &i in &params[3..] {
+            valid = &valid & &targets.ne(i as i32);
+        }
+        p = p.keep(&valid.unsqueeze(1));
+    }
+    let slope = if flags & LOGITS != 0 { &(&x.softmax(1) * &p.sum_axis(1)) - &p } else { p.neg() };
+    vec![Some(&slope * &g.unsqueeze(1))]
 }
 
 /// The cross-entropy `[rows]` of logits `[rows, classes]`, without their `log_softmax` in memory.
@@ -113,7 +140,12 @@ fn by_rows(x: &Tensor, targets: Tensor, weights: Tensor, rest: Vec<u32>) -> Opti
     })?;
     // The losses are the first of the three numbers of each row.
     let buf = all.0.buf.clone();
-    Some(Tensor::op(buf, vec![rows], &[x], move |xs, _, g| {
+    Some(Tensor::second(buf, vec![rows], &[x], move |xs, _, g| {
+        if !NO_GRAD.get() {
+            let mut options = p[2..].to_vec();
+            options[1] |= LOGITS;
+            return recorded(&xs[0], &targets, &weights, &options, g);
+        }
         let inputs = [&read, &targets, &weights, &all, g];
         let grad = Tensor::launch(sequences::class_rows_grad(), &inputs, &p, xs[0].shape(), DType::F32);
         vec![Some(grad.expect("a device with the kernel of the loss has that of its gradient"))]
