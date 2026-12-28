@@ -470,6 +470,16 @@ fn istft_refuses_to_divide_by_zero() {
     Tensor::ones(&[1, 5, 9, 2], &dev).istft(Some(&w), &s, None);
 }
 
+/// As PyTorch and SciPy, and not the first value of the formula, which is 0.
+#[test]
+fn windows_of_one_sample() {
+    let dev = Device::cpu();
+    for periodic in [false, true] {
+        assert_eq!(Tensor::hann_window(1, periodic, &dev).to_vec(), [1.0]);
+        assert_eq!(Tensor::blackman_window(1, periodic, &dev).to_vec(), [1.0]);
+    }
+}
+
 #[test]
 fn frequencies_and_other_types() {
     for dev in devices() {

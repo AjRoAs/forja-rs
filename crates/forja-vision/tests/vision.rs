@@ -395,3 +395,15 @@ fn blurs_at_random() {
         box_blur(&x, 3).to_vec()
     );
 }
+
+/// Outside the image nothing wins, also in the narrow types.
+#[test]
+fn borders_of_narrow_integers() {
+    for dev in devices() {
+        for ty in [DType::I32, DType::I16, DType::I8] {
+            let x = Tensor::from_i32(vec![-5; 9], &[1, 1, 3, 3], &dev).to_dtype(ty);
+            let y = dilate(&x, &Element::rectangle(3, 3), &Morphology::default());
+            assert_eq!(y.to_vec_i32(), [-5; 9], "{ty:?} on {}", dev.id());
+        }
+    }
+}

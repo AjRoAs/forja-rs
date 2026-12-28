@@ -518,7 +518,7 @@ fn unary_row<const F: bool>(op: Unary, x: &[f32], out: &mut [f32]) {
             let (e, r) = logistic::<F>(x);
             sel(x > 0.0, 1.0, e) * r
         }),
-        Unary::Relu => each!(x, out, |x| x.max(0.0)),
+        Unary::Relu => each!(x, out, |x| sel(x <= 0.0, 0.0, x)),
         Unary::Step => each!(x, out, |x| sel(x > 0.0, 1.0, 0.0)),
         Unary::Gelu => each!(x, out, |x| 0.5 * x * (1.0 + gelu_tanh::<F>(x))),
         Unary::GeluGrad => each!(x, out, |x| gelu_tanh_slope::<F>(x)),
@@ -595,7 +595,7 @@ fn curve_row<const F: bool>(c: Bent, x: &[f32], out: &mut [f32]) {
             let y = sel(x < k0, k0, x);
             sel(y > k1, k1, y)
         }),
-        Curve::Threshold => each!(x, out, |x| sel(x > k0, x, k1)),
+        Curve::Threshold => each!(x, out, |x| sel(x <= k0, k1, x)),
         Curve::Shrink => each!(x, out, |x| {
             sel(
                 x.abs() <= k0,

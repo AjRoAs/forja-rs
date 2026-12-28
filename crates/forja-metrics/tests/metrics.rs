@@ -544,3 +544,29 @@ fn frechet_distance() {
     let one = Tensor::from_vec(vec![1.0, 2.0], &[1, 2], &Device::cpu());
     assert!(Fid::of_features(&one, &one).is_nan());
 }
+
+/// A single column holds the score of the positive class, and its targets are 0 and 1.
+#[test]
+fn one_column_is_binary() {
+    for dev in devices() {
+        let input = |columns: bool, ignored: bool| {
+            let scores = vec![0.9, 0.2, 0.7, 0.4, 0.8, 0.1];
+            let mut targets = vec![1, 0, 1, 1, 0, 0];
+            if ignored {
+                targets[5] = -100;
+            }
+            let shape: &[usize] = if columns { &[6, 1] } else { &[6] };
+            ClassInput {
+                scores: Tensor::from_vec(scores, shape, &dev),
+                targets: Tensor::from_i32(targets, &[6], &dev),
+            }
+        };
+        assert_eq!(Curve::auroc().update(input(true, false)), Curve::auroc().update(input(false, false)));
+        assert_eq!(Mcc::new().update(input(true, false)), Mcc::new().update(input(false, false)));
+        // 2 of the 3 above 0.5 are positive, and 2 of the 3 positives are above it.
+        let near = |got: Option<f64>, want: f64| assert!((got.unwrap() - want).abs() < 1e-4, "{}: {got:?}", dev.id());
+        near(ClassScore::precision().update(input(true, false)), 200.0 / 3.0);
+        near(ClassScore::recall().update(input(true, false)), 200.0 / 3.0);
+        near(ClassScore::hamming().ignore_index(-100).update(input(true, true)), 60.0);
+    }
+}

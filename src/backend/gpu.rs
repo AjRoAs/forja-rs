@@ -611,6 +611,11 @@ const TANH4_FN: &str = "fn th4(x: vec4<f32>) -> vec4<f32> {\n\
     let far = tanh(clamp(x, vec4<f32>(-15.0), vec4<f32>(15.0)));\n\
     return select(x + x * s, far, abs(x) > vec4<f32>(0.4));\n}\n";
 
+/// The positive part, which keeps a NaN: `max` may drop it.
+const RELU_FN: &str = "fn rl(x: f32) -> f32 {\n\
+    let nan = (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u;\n\
+    return select(0.0, x, nan || x > 0.0);\n}\n";
+
 /// Its name in kernels and its value for `x` and the constant `c`.
 fn unary_formula(op: Unary) -> (&'static str, &'static str) {
     match op {
@@ -621,7 +626,7 @@ fn unary_formula(op: Unary) -> (&'static str, &'static str) {
         Unary::Abs => ("abs", "abs(x)"),
         Unary::Tanh => ("tanh", "th(x)"),
         Unary::Sigmoid => ("sigmoid", "1.0 / (1.0 + exp(-x))"),
-        Unary::Relu => ("relu", "max(x, 0.0)"),
+        Unary::Relu => ("relu", "rl(x)"),
         Unary::Step => ("step", "select(0.0, 1.0, x > 0.0)"),
         Unary::Gelu => ("gelu", "0.5 * x * (1.0 + gt(x))"),
         Unary::GeluGrad => (
@@ -643,7 +648,7 @@ fn unary_formula(op: Unary) -> (&'static str, &'static str) {
 fn unary_helpers() -> String {
     format!(
         "const GA = {:?};\nconst GB = {:?};\n\
-         fn gt(x: f32) -> f32 {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{POW_FN}{LN_FN}{TANH_FN}{}\n",
+         fn gt(x: f32) -> f32 {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{POW_FN}{LN_FN}{TANH_FN}{RELU_FN}{}\n",
         cpu::GELU_A,
         cpu::GELU_B,
         erf_wgsl(),

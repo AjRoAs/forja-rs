@@ -118,6 +118,12 @@ impl<O: Optimizer> Optimizer for LossScaler<O> {
     fn set_lr(&mut self, lr: f32) {
         self.optimizer.set_lr(lr);
     }
+    fn rates(&self) -> Vec<f32> {
+        self.optimizer.rates()
+    }
+    fn set_rates(&mut self, rates: &[f32]) {
+        self.optimizer.set_rates(rates);
+    }
     fn state(&self) -> BTreeMap<String, Tensor> {
         let mut out = self.optimizer.state();
         let cpu = Device::cpu();

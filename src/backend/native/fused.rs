@@ -45,7 +45,7 @@ impl Language for C {
             Unary::Abs => format!("F(fabs)({x})"),
             Unary::Tanh => format!("F(tanh)({x})"),
             Unary::Sigmoid => format!("1.0f / (1.0f + F(exp)(-{x}))"),
-            Unary::Relu => format!("{x} > 0.0f ? {x} : 0.0f"),
+            Unary::Relu => format!("{x} <= 0.0f ? 0.0f : {x}"),
             Unary::Step => format!("{x} > 0.0f ? 1.0f : 0.0f"),
             Unary::Gelu => format!("0.5f * {x} * (1.0f + gelu_tanh({x}))"),
             Unary::GeluGrad => format!(

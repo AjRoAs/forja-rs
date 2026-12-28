@@ -198,6 +198,13 @@ fn strong_wolfe(
 impl Lbfgs {
     /// PyTorch's defaults with the given rate (PyTorch's is 1).
     pub fn new(params: Vec<(String, Param)>, lr: f32) -> Lbfgs {
+        // One that two layers share must move once.
+        let mut distinct: Vec<(String, Param)> = Vec::with_capacity(params.len());
+        for (name, p) in params {
+            if !distinct.iter().any(|(_, q)| q.same(&p)) {
+                distinct.push((name, p));
+            }
+        }
         Lbfgs {
             lr,
             max_iter: 20,
@@ -206,7 +213,7 @@ impl Lbfgs {
             tolerance_change: 1e-9,
             history_size: 100,
             strong_wolfe: false,
-            params,
+            params: distinct,
             s: History::default(),
         }
     }

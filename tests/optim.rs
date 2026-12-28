@@ -652,3 +652,27 @@ fn muon_refuses_vectors() {
     let model = Mlp::new(&mut Rng::new(1), &Device::cpu());
     Muon::new(model.params(), 0.02);
 }
+
+/// A parameter that two layers share counts once, as in PyTorch's `parameters()`.
+#[test]
+fn shared_parameters_count_once() {
+    for dev in devices() {
+        let p = Param::new(&Tensor::from_vec(vec![3.0, 4.0], &[2], &dev));
+        let twice = vec![("a".to_string(), p.clone()), ("b".to_string(), p.clone())];
+        let square = |p: &Param| (&p.get().square() * 0.5).sum();
+        let mut grads = square(&p).backward();
+        let norm = forja::optim::clip_grad_norm(&twice, &mut grads, 1.0);
+        assert!((norm - 5.0).abs() < 1e-5, "{dev:?}: {norm}");
+        close("clipped", grads.get(&p.get()).unwrap(), &Tensor::from_vec(vec![0.6, 0.8], &[2], &dev), 1e-5);
+
+        let run = |params: Vec<(String, Param)>, p: &Param| {
+            let mut o = Lbfgs::new(params, 0.1);
+            o.max_iter = 3;
+            o.minimize(|| square(p));
+            p.get().to_vec()
+        };
+        let once = Param::new(&Tensor::from_vec(vec![3.0, 4.0], &[2], &dev));
+        let want = run(vec![("a".to_string(), once.clone())], &once);
+        assert_eq!(run(twice, &p), want, "{dev:?}");
+    }
+}

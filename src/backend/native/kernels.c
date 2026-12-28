@@ -68,7 +68,7 @@ KERNEL unary(GLOBAL float* o, GLOBAL const float* a, Params p) {
         case 4: y = F(fabs)(x); break;
         case 5: y = F(tanh)(x); break;
         case 6: y = 1.0f / (1.0f + F(exp)(-x)); break;
-        case 7: y = x > 0.0f ? x : 0.0f; break;
+        case 7: y = x <= 0.0f ? 0.0f : x; break;
         case 8: y = x > 0.0f ? 1.0f : 0.0f; break;
         case 9: y = 0.5f * x * (1.0f + gelu_tanh(x)); break;
         case 10:

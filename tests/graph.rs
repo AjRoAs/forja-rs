@@ -7,8 +7,8 @@
 //! scripts/gen_extra_fixtures.py; tests/data/mnist-12 is mnist-12 of the ONNX
 //! model zoo with its test set.
 
-use forja::graph::{Const, Graph, Kind, Report, Session};
-use forja::{Device, Status, Tensor};
+use forja::graph::{Attr, Const, Graph, Kind, Node, Report, Session, Value};
+use forja::{DType, Device, Status, Tensor};
 use std::path::Path;
 
 /// Devices with their ids, the CPU first.
@@ -300,5 +300,63 @@ fn random_operators_follow_their_distribution() {
         }
         assert!(a[2].iter().all(|v| (2.0..6.0).contains(v)));
         assert_eq!(a[6], b[6], "a seed gives the same values");
+    }
+}
+
+/// One node with the attributes `attrs`, run on `x`.
+fn one_node(op: &str, attrs: &[(&str, Attr)], x: &[Tensor], outputs: usize) -> Vec<Tensor> {
+    let count = x.len() + outputs;
+    let value = |i: usize| Value {
+        name: format!("v{i}"),
+        dtype: DType::F32,
+        shape: None,
+        data: None,
+        range: None,
+        quant: None,
+    };
+    let g = Graph {
+        nodes: vec![Node {
+            op: op.into(),
+            name: op.into(),
+            inputs: (0..x.len()).map(Some).collect(),
+            outputs: (x.len()..count).collect(),
+            attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        }],
+        values: (0..count).map(value).collect(),
+        inputs: (0..x.len()).collect(),
+        outputs: (x.len()..count).collect(),
+        input_dims: x.iter().map(|x| x.shape().iter().map(|&n| Some(n)).collect()).collect(),
+        ..Default::default()
+    };
+    let shapes: Vec<&[usize]> = x.iter().map(|x| x.shape()).collect();
+    let g = g.specialize(&shapes).unwrap();
+    Session::new(&g, x[0].device()).unwrap().run(x).unwrap()
+}
+
+/// What older and rarer forms of a few operators ask for; the results come from the definitions.
+#[test]
+fn attributes_of_other_versions() {
+    for (id, dev) in devices() {
+        let near = |what: &str, got: &Tensor, want: &[f32]| {
+            for (g, w) in got.to_vec().iter().zip(want) {
+                assert!((g - w).abs() < 3e-3 * w.abs().max(1.0), "{what} on {id}: {got:?}, not {want:?}");
+            }
+            assert_eq!(got.len(), want.len(), "{what} on {id}");
+        };
+        // Before opset 2, `p` was a real number.
+        let x = Tensor::from_vec(vec![3.0, -4.0, 1.0, 2.0], &[1, 1, 4], &dev);
+        let y = one_node("GlobalLpPool", &[("p", Attr::Float(1.0))], &[x], 1);
+        near("GlobalLpPool", &y[0], &[10.0]);
+        let x = Tensor::from_vec(vec![1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2], &dev);
+        let scales = [("height_scale", Attr::Float(1.0)), ("width_scale", Attr::Float(2.0))];
+        let y = one_node("Upsample", &scales, &[x], 1);
+        near("Upsample", &y[0], &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0]);
+        // The scores as they are, and after the cap.
+        let q = Tensor::from_vec(vec![3.0], &[1, 1, 1, 1], &dev);
+        for (mode, want) in [(0, 9.0), (1, 2.0 * 4.5f32.tanh())] {
+            let attrs = [("softcap", Attr::Float(2.0)), ("qk_matmul_output_mode", Attr::Int(mode))];
+            let y = one_node("Attention", &attrs, &[q.clone(), q.clone(), q.clone()], 4);
+            near(&format!("Attention, mode {mode}"), &y[3], &[want]);
+        }
     }
 }

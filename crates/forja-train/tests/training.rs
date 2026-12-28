@@ -690,3 +690,27 @@ fn evaluates_several_tests_as_by_hand() {
         assert_eq!(text.parse::<History>().unwrap(), report.history);
     }
 }
+
+/// Each group of the optimizer keeps its own rate, also under a schedule and a plateau.
+#[test]
+fn groups_keep_their_rates() {
+    use forja::nn::ParamGroup;
+    use forja::optim::{Groups, Optimizer, Sgd};
+    let d = Device::cpu();
+    let make = || {
+        let model = Mlp::new(0.0, &mut Rng::new(1), &d);
+        let groups = Groups::split(model.params())
+            .group(ParamGroup::glob("first.*"), |p| Sgd::new(p, 1e-2, 0.0))
+            .group(ParamGroup::glob("second.*"), |p| Sgd::new(p, 1e-3, 0.0))
+            .build();
+        Learner::new(model, groups)
+    };
+    let batch = || points(8, 0, 8, 0).iter().next().unwrap().unwrap();
+    let mut plain = make();
+    plain.step(batch()).unwrap();
+    assert_eq!(plain.optimizer().rates(), [1e-2, 1e-3]);
+    let mut halved = make().schedule(Schedule::Exponential { gamma: 0.5 });
+    halved.step(batch()).unwrap();
+    halved.step(batch()).unwrap();
+    assert_eq!(halved.optimizer().rates(), [5e-3, 5e-4]);
+}

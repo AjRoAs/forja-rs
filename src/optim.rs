@@ -37,6 +37,15 @@ pub trait Optimizer {
     fn step(&mut self, grads: &Grads);
     fn lr(&self) -> f32;
     fn set_lr(&mut self, lr: f32);
+    /// The rate of every group of parameters: one, except in [`Groups`].
+    fn rates(&self) -> Vec<f32> {
+        vec![self.lr()]
+    }
+    /// Sets what [`Optimizer::rates`] gives, in its order.
+    fn set_rates(&mut self, rates: &[f32]) {
+        assert_eq!(rates.len(), 1, "{} rates for one group", rates.len());
+        self.set_lr(rates[0]);
+    }
     /// Everything needed to continue: buffers named `{param}.{buffer}`, and each parameter's step
     /// count as `{param}.step`, an `I32` of shape `[1]`.
     fn state(&self) -> BTreeMap<String, Tensor>;
@@ -576,6 +585,17 @@ pub fn clip_grad_norm_async(
     }
 }
 
+/// The parameters without repeating those that two layers share, as PyTorch's `parameters()`.
+fn distinct(params: &[(String, Param)]) -> Vec<Param> {
+    let mut out: Vec<Param> = Vec::with_capacity(params.len());
+    for (_, p) in params {
+        if !out.iter().any(|q| q.same(p)) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
 /// [`clip_grad_norm`] without waiting for the device: the norm before clipping stays there. `None`
 /// without gradients.
 pub fn clip_grad_norm_unread(
@@ -583,7 +603,7 @@ pub fn clip_grad_norm_unread(
     grads: &mut Grads,
     max_norm: f32,
 ) -> Option<Tensor> {
-    let leaves: Vec<Tensor> = params.iter().map(|(_, p)| p.get()).collect();
+    let leaves: Vec<Tensor> = distinct(params).iter().map(|p| p.get()).collect();
     no_grad(|| {
         let squares = leaves.iter().filter_map(|p| grads.get(p));
         let squares = squares.map(|g| g.to_float().square().sum());

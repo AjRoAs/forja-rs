@@ -225,6 +225,14 @@ fn pooling_shuffling_and_distances() {
         ] {
             two(name, &|a, b| a.pairwise_distance(b, p, 1e-6));
         }
+        // As `torch.linalg.vector_norm`: how many are not 0, and the smallest.
+        let a = Tensor::from_vec(vec![1.0, -2.0, 5.0], &[1, 3], &dev);
+        let b = Tensor::from_vec(vec![1.0, 2.0, 2.0], &[1, 3], &dev);
+        assert_eq!(a.pairwise_distance(&b, 0.0, 0.0).to_vec(), [2.0]);
+        assert_eq!(a.pairwise_distance(&b, f32::NEG_INFINITY, 0.5).to_vec(), [0.5]);
+        // An `eps` whose square is no `f32`.
+        let zero = Tensor::zeros(&[1, 3], &dev);
+        assert_eq!(a.cosine_similarity(&zero, 1, 1e-30).to_vec(), [0.0]);
         let norm = LayerNorm::without_bias(6, &dev);
         fx.layer("layer_norm_no_bias", &norm, |m, x| m.forward(&x[0]));
         close(

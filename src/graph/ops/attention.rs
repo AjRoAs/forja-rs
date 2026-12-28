@@ -71,6 +71,7 @@ fn attention(c: &Call) -> Out {
     let s = scale.sqrt();
     let keys = repeat_heads(&k, heads) * s;
     let mut scores = (&q * s).matmul(&keys.transpose(-1, -2));
+    let raw = scores.clone();
     let cap = c.float("softcap", 0.0);
     if cap > 0.0 {
         scores = &(&scores * (1.0 / cap)).tanh() * cap;
@@ -137,9 +138,10 @@ fn attention(c: &Call) -> Out {
         y = join_heads(&y);
     }
     let seen = match c.int("qk_matmul_output_mode", 0) {
+        0 => raw,
+        1 => scores,
         2 => biased,
-        3 => probs,
-        _ => scores,
+        _ => probs,
     };
     many([y, k, v, seen])
 }

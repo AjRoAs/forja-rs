@@ -100,8 +100,7 @@ pub fn from_bytes(bytes: &[u8], device: &Device) -> Result<BTreeMap<String, Tens
 /// integers, and an `F4E2M1` tensor must fill whole bytes: others are an error.
 #[cfg(feature = "std")]
 pub fn save(path: impl AsRef<Path>, tensors: &BTreeMap<String, Tensor>) -> Result<()> {
-    std::fs::write(path, to_bytes(tensors)?)?;
-    Ok(())
+    write_atomically(path.as_ref(), &to_bytes(tensors)?)
 }
 
 /// [`save`] with key-value pairs that describe the file, which [`read_metadata`] returns.

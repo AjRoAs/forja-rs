@@ -688,7 +688,7 @@ impl Backend for WebGl {
             Unary::Abs => ("abs", "abs(x)", 0.0),
             Unary::Tanh => ("tanh", "th(x)", 0.0),
             Unary::Sigmoid => ("sigmoid", "1.0 / (1.0 + exp(-x))", 0.0),
-            Unary::Relu => ("relu", "max(x, 0.0)", 0.0),
+            Unary::Relu => ("relu", "mx(x, 0.0)", 0.0),
             Unary::Step => ("step", "x > 0.0 ? 1.0 : 0.0", 0.0),
             Unary::Gelu => ("gelu", "0.5 * x * (1.0 + gt(x))", 0.0),
             Unary::GeluGrad => (
@@ -708,7 +708,7 @@ impl Backend for WebGl {
         let source = || {
             format!(
                 "const float GA = {:?};\nconst float GB = {:?};\n\
-                 float gt(float x) {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{}{POW_FN}{TANH_FN}\
+                 float gt(float x) {{ return tanh(clamp(GA * (x + GB * x * x * x), -15.0, 15.0)); }}\n{}{POW_FN}{TANH_FN}{NAN_FN}\
                  float f(float x, float c) {{ return {expr}; }}\n\
                  void main() {{\n vec4 x = uintBitsToFloat(A4(pixel()));\n float c = intBitsToFloat(p[0]);\n\
                  o0 = floatBitsToUint(vec4(f(x.x, c), f(x.y, c), f(x.z, c), f(x.w, c)));\n}}",

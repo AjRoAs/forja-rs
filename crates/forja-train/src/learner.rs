@@ -100,7 +100,8 @@ pub struct Learner<M, O> {
     optimizer: O,
     /// Of the work of each device in a batch.
     shares: Vec<usize>,
-    base_lr: f32,
+    /// The rate of each group of the optimizer when the learner was made.
+    base_rates: Vec<f32>,
     schedule: Schedule,
     plateau: Option<(Plateau, String, Split)>,
     rates: Option<Rates<O>>,
@@ -136,7 +137,7 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
             params: model.params(),
             shares: vec![1; model.devices().len()],
             model,
-            base_lr: optimizer.lr(),
+            base_rates: optimizer.rates(),
             optimizer,
             schedule: Schedule::Constant,
             plateau: None,
@@ -185,7 +186,8 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
         self.processes.as_ref().map_or((0, own), |p| (p.before, p.total))
     }
 
-    /// The rate of each step, from the one that the optimizer had when the learner was made.
+    /// The rate of each step, from the one that the optimizer had when the learner was made. Each
+    /// group of a [`Groups`](forja::optim::Groups) starts from its own, as in PyTorch.
     pub fn schedule(mut self, schedule: Schedule) -> Self {
         self.schedule = schedule;
         self
@@ -193,7 +195,7 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
 
     /// Lowers the rate when a metric of [`Training`](crate::Training) stalls, once per epoch. The
     /// direction of `plateau` must be that of the metric. A [`Learner::schedule`] starts from the
-    /// rate that this gives.
+    /// rate that this gives. It is that of the first group; the others keep their proportion to it.
     pub fn plateau(mut self, plateau: Plateau, metric: &str, split: Split) -> Self {
         self.plateau = Some((plateau, metric.into(), split));
         self
@@ -352,8 +354,17 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
 
     /// Gives the optimizer the rate of the next step, and returns it.
     pub(crate) fn set_rate(&mut self) -> f32 {
-        let base = self.plateau.as_ref().map_or(self.base_lr, |p| p.0.lr());
-        self.optimizer.set_lr(self.schedule.lr(base, self.steps));
+        let first = self.base_rates.first().copied().unwrap_or(0.0);
+        let rates = self.base_rates.iter().map(|&base| {
+            let base = match &self.plateau {
+                Some((p, ..)) if base == first => p.lr(),
+                Some((p, ..)) => p.lr() * (base / first),
+                None => base,
+            };
+            self.schedule.lr(base, self.steps)
+        });
+        let rates: Vec<f32> = rates.collect();
+        self.optimizer.set_rates(&rates);
         if let Some(rates) = &mut self.rates {
             rates(self.steps, &mut self.optimizer);
         }

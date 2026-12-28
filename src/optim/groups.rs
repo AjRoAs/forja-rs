@@ -134,6 +134,17 @@ impl Optimizer for Groups {
             g.optimizer.set_lr(lr);
         }
     }
+    fn rates(&self) -> Vec<f32> {
+        self.groups.iter().flat_map(|g| g.optimizer.rates()).collect()
+    }
+    fn set_rates(&mut self, mut rates: &[f32]) {
+        for g in &mut self.groups {
+            let (own, rest) = rates.split_at(g.optimizer.rates().len());
+            g.optimizer.set_rates(own);
+            rates = rest;
+        }
+        assert!(rates.is_empty(), "{} rates too many", rates.len());
+    }
     /// Every group's state. Keys of a group's optimizer that are not about one parameter get
     /// `groups.{i}.` in front.
     fn state(&self) -> BTreeMap<String, Tensor> {

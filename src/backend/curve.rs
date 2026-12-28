@@ -67,8 +67,8 @@ table! {
     /// `x` between `k0` and `k1`, which are not NaN. NaN stays.
     Clamp 2 "if (f_nan(x)) { return x; } V y = sel(x < k0, k0, x); return sel(y > k1, k1, y);";
     ClampSlope 2 "return sel(x > k0 && x < k1, 1.0, 0.0);";
-    /// `x` above `k0`, else `k1`.
-    Threshold 2 "return sel(x > k0, x, k1);";
+    /// `x` above `k0`, else `k1`. NaN stays.
+    Threshold 2 "if (f_nan(x)) { return x; } return sel(x > k0, x, k1);";
     ThresholdSlope 1 "return sel(x > k0, 1.0, 0.0);";
     /// `x` moved `k1` towards 0 where its size is above `k0`, else 0.
     Shrink 2 "return sel(f_abs(x) <= k0, 0.0, sel(x > 0.0, x - k1, sel(x < 0.0, x + k1, x)));";

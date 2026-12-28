@@ -296,6 +296,24 @@ fn nan_infinities_and_zeros() {
             [0, 0, 1, 0, 0, 0],
             "{dev:?}"
         );
+        // An activation that hides a NaN hides the mistake that made it.
+        for (name, y) in [
+            ("relu", odd.relu()),
+            ("leaky_relu", odd.leaky_relu(0.1)),
+            ("elu", odd.elu(1.0)),
+            ("threshold", odd.threshold(0.5, 7.0)),
+            ("fused relu", (&(&odd + 1.0).relu() * 2.0)),
+        ] {
+            assert_eq!(y.is_nan().to_vec_i32(), [0, 1, 0, 0, 1, 0], "{name} on {dev:?}");
+        }
+        assert_eq!(odd.relu().to_vec()[2..4], [f32::INFINITY, 0.0], "{dev:?}");
+        for ty in [DType::F16, DType::BF16, DType::F64] {
+            let odd = odd.to_dtype(ty);
+            for (name, y) in [("relu", odd.relu()), ("threshold", odd.threshold(0.5, 7.0))] {
+                assert_eq!(y.is_nan().to_vec_i32(), [0, 1, 0, 0, 1, 0], "{name} of {ty:?} on {dev:?}");
+            }
+        }
+
         let all_nan = Tensor::full(f32::NAN, &[2, 3], &dev);
         assert!(
             all_nan.nan_max_axis(1).to_vec().iter().all(|v| v.is_nan()),

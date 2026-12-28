@@ -261,13 +261,15 @@ pub(super) enum Guard {
 
 /// The cosines between the rows of `n` values, `[rows]`.
 pub(super) fn cosine(a: &Tensor, b: &Tensor, n: usize, guard: Guard) -> Option<Tensor> {
+    // Under 1e-19 the square of `eps` would be 0 in `f32`, and the cosine of a zero vector NaN.
+    let least = |eps: f64| (eps * eps).max(f64::from(f32::MIN_POSITIVE));
     let sums = row_sums(Rows::Cosine, [a, b, a], n, 0.0)?;
     let rows = sums.shape()[0];
     let sizes = move |sums: &Tensor| {
         [1, 2].map(move |k| {
             let square = sums.narrow(1, k, 1).reshape(&[rows]);
             match guard {
-                Guard::Norm(eps) => square.maximum(eps * eps),
+                Guard::Norm(eps) => square.maximum(least(eps)),
                 Guard::Square(eps) => square.add_f64(eps),
             }
         })
@@ -289,7 +291,7 @@ pub(super) fn cosine(a: &Tensor, b: &Tensor, n: usize, guard: Guard) -> Option<T
                     if let Guard::Norm(eps) = guard {
                         // A norm that was replaced does not change with its row.
                         let own = sums.narrow(1, 1 + i, 1).reshape(&[rows]);
-                        v = v.keep(&own.gt(eps * eps));
+                        v = v.keep(&own.gt(least(eps)));
                     }
                     row_grad(Rows::Cosine, [&x[i], &x[1 - i], &x[i]], [&u, &v], 0.0)
                 })

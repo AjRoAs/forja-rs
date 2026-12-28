@@ -659,10 +659,10 @@ fn kernels_travel_to_a_server_that_trusts_its_clients() {
     for id in ids() {
         let here = Device::open(&id).unwrap();
         let kernel = doubling("remote_sent", "2.0");
-        // The CPU form is a function of this program, which cannot travel.
-        let compiles =
-            here.name().contains("CPU (") || launch(&kernel, &Tensor::ones(&[5], &here)).is_none();
-        let want = (!compiles).then(|| vec![3.0; 5]);
+        // The CPU form is a function of this program, which cannot travel: devices that run it,
+        // the CPU and the NPUs, get nothing.
+        let travels = Kernel { cpu: None, ..kernel.clone() };
+        let want = launch(&travels, &Tensor::ones(&[5], &here)).map(|_| vec![3.0; 5]);
         let (_serving, host) = serve(Server::new([here]).unwrap().trust_kernels(true));
         let x = Tensor::ones(&[5], &host.devices()[0]);
         assert_eq!(launch(&kernel, &x), want, "{id}");

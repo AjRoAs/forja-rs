@@ -66,7 +66,7 @@ pub fn run(c: &Call) -> Out {
         }
         "LpPool" => {
             let t = x()?;
-            let p = c.int("p", 2) as f32;
+            let p = c.float("p", 2.0);
             let mut o = pool_options(c, t)?;
             o.count_include_pad = true;
             whole_windows(&mut o, &t.shape()[2..]);
@@ -80,7 +80,7 @@ pub fn run(c: &Call) -> Out {
         }
         "GlobalLpPool" => {
             let t = x()?;
-            let p = c.int("p", 2) as f32;
+            let p = c.float("p", 2.0);
             one(t.abs().powf(p).sum_axes(&spatial(t)).powf(1.0 / p))
         }
         "MaxUnpool" => {

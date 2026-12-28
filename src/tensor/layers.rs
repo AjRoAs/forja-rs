@@ -175,7 +175,8 @@ impl Tensor {
         }
         let unit = |x: &Tensor| {
             let squares = x.square().sum_axis(axis);
-            x / &squares.maximum(eps * eps).sqrt()
+            // Under 1e-19 the square of `eps` would be 0, and a zero vector NaN.
+            x / &squares.maximum((eps * eps).max(f32::MIN_POSITIVE)).sqrt()
         };
         (&unit(self) * &unit(rhs)).sum_axis(axis).squeeze(&[axis])
     }
@@ -193,8 +194,12 @@ impl Tensor {
         let d = &(self - rhs) + eps;
         let y = if p == 2.0 {
             d.square().sum_axis(-1).sqrt()
-        } else if p.is_infinite() {
+        } else if p == f32::INFINITY {
             d.abs().max_axis(-1)
+        } else if p == f32::NEG_INFINITY {
+            d.abs().min_axis(-1)
+        } else if p == 0.0 {
+            d.ne(0.0).to_dtype(d.dtype()).sum_axis(-1)
         } else {
             d.abs().powf(p).sum_axis(-1).powf(1.0 / p)
         };

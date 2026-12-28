@@ -302,7 +302,7 @@ fn curve_row<const F: bool>(c: Curve, [k0, k1, k2]: [f64; 3], x: &[f64], out: &m
             let y = sel(x < k0, k0, x);
             sel(y > k1, k1, y)
         }),
-        Curve::Threshold => each!(x, out, |x| sel(x > k0, x, k1)),
+        Curve::Threshold => each!(x, out, |x| sel(x <= k0, k1, x)),
         Curve::Shrink => {
             each!(x, out, |x| sel(x.abs() <= k0, 0.0, sel(x > 0.0, x - k1, sel(x < 0.0, x + k1, x))))
         }

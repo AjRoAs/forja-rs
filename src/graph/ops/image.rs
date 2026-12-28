@@ -57,7 +57,13 @@ fn resize(c: &Call) -> Out {
     // Inputs: X, roi, scales, sizes; X and scales for Upsample and for Resize in opset 10.
     let (roi, scales, sizes) = if upsample || c.opset < 11 {
         let scales = given(1).map(|v| v.t.to_vec());
-        (None, scales.or_else(|| c.floats("scales")), None)
+        // The first version names the two scales.
+        let named = || {
+            let [h, w] = ["height_scale", "width_scale"].map(|k| c.float(k, 0.0));
+            (h > 0.0 && w > 0.0).then(|| vec![1.0, 1.0, h, w])
+        };
+        let scales = scales.or_else(|| c.floats("scales")).or_else(named);
+        (None, scales, None)
     } else {
         (
             given(1).map(|v| v.t.to_vec()),

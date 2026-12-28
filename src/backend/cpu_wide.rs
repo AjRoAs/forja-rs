@@ -59,7 +59,7 @@ pub(crate) fn unary(op: Unary, a: &Buf, len: usize) -> Buf {
         Unary::Abs => map(a, len, f64::abs),
         Unary::Tanh => map(a, len, f64::tanh),
         Unary::Sigmoid => map(a, len, |x| 1.0 / (1.0 + (-x).exp())),
-        Unary::Relu => map(a, len, |x| x.max(0.0)),
+        Unary::Relu => map(a, len, |x| if x <= 0.0 { 0.0 } else { x }),
         Unary::Step => map(a, len, |x| if x > 0.0 { 1.0 } else { 0.0 }),
         Unary::Gelu => map(a, len, |x| {
             0.5 * x * (1.0 + (GELU_A * (x + GELU_B * x * x * x)).tanh())

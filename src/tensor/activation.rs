@@ -170,7 +170,7 @@ impl Tensor {
     pub fn threshold(&self, threshold: f32, value: f32) -> Tensor {
         self.curved(Curve::Threshold, Some(Curve::ThresholdSlope), &[threshold.into(), value.into()], |x| {
             let value = Tensor::full(value, &[], x.device()).to_dtype(x.dtype());
-            Tensor::where_(&x.gt(threshold), x, &value)
+            Tensor::where_(&x.le(threshold), &value, x)
         })
     }
 

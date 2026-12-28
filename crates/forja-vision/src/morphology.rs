@@ -119,7 +119,10 @@ fn morph(x: &Tensor, e: &Element, options: &Morphology, largest: bool) -> Tensor
             (true, _) => f32::NEG_INFINITY,
             (_, DType::I64) => i64::MIN as f32,
             (_, DType::I32) => i32::MIN as f32,
+            (_, DType::I16) => -32768.0,
             (_, DType::I8) => -128.0,
+            (_, DType::I4) => -8.0,
+            (_, DType::I2) => -2.0,
             _ => 0.0,
         };
         let most = match (ty.is_float(), ty) {

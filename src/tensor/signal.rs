@@ -478,8 +478,11 @@ impl Tensor {
         Tensor::cosine_window(n, periodic, &[0.42, -0.5, 0.08], device)
     }
     /// The generalized cosine window `sum_k a[k] cos(2 pi k i / N)`, with `N` = `n` if periodic,
-    /// else `n - 1`: Hann is `[0.5, -0.5]`.
+    /// else `n - 1`: Hann is `[0.5, -0.5]`. A window of one sample is 1, as in PyTorch and SciPy.
     pub fn cosine_window(n: usize, periodic: bool, a: &[f64], device: &Device) -> Tensor {
+        if n == 1 {
+            return Tensor::ones(&[1], device);
+        }
         let span = if periodic { n } else { n.saturating_sub(1) }.max(1) as f64;
         let w = (0..n)
             .map(|i| {

@@ -7,7 +7,7 @@ use forja::{DType, Device, Tensor};
 ///
 /// `targets` is either the index of the class, with the shape of `scores` without its last axis, or
 /// a matrix of 0 and 1 of the same shape as `scores`, one column per label. A vector of scores
-/// with a vector of 0 and 1 is a single label.
+/// with a vector of 0 and 1 is a single label, and so is a single column of scores.
 #[derive(Clone)]
 pub struct ClassInput {
     pub scores: Tensor,
@@ -76,6 +76,15 @@ fn prepare(input: ClassInput, ignore: Option<i32>) -> Prepared {
     if let Some(keep) = &keep {
         // An ignored index may be out of range, such as -100.
         indices = indices.masked_fill(&keep.reshape(&[n]).eq(0.0), 0.0);
+    }
+    if classes == 1 {
+        // The score of the positive class alone: a target is 0 or 1, not the index of a column.
+        return Prepared {
+            scores: scores.reshape(&[n, 1]),
+            targets: indices.reshape(&[n, 1]).to_dtype(DType::F32),
+            indices: None,
+            keep,
+        };
     }
     Prepared {
         scores: scores.reshape(&[n, classes]),
