@@ -67,6 +67,14 @@ En `src/tensor/`. Las del primer grupo se componen con operaciones que ya existe
 
 ## 3. Segundas derivadas
 
+**Primer grupo hecho** el 28-12-2026: aritmética, funciones elementales, reducciones, movimientos, índices y `matmul`. `Tensor::backward_graph` y `backward_graph_with` dan gradientes que se pueden volver a derivar. 105 casos coinciden con PyTorch en los 7 dispositivos en `f32`, y en la CPU en `f64` (`tests/second.rs`).
+
+- **Lo que no está comprobado da error** con el nombre de la operación, antes de calcular nada: activaciones, softmax, convoluciones, normalizaciones, atención, recurrentes, `checkpoint`, operaciones propias, conversiones de tipo y las funciones de la etapa 1 que tienen gradiente propio.
+- **`backward` no cambia:** mismas asignaciones y memoria, y ninguna diferencia de tiempo apreciable en una red pequeña en la CPU. No se ha medido la memoria de las GPU.
+- **Falta decidir si se sigue:** activaciones y softmax primero, y después familia a familia. `hessian`, `jacobian` y `jvp` tampoco están.
+
+Lo que sigue es el plan tal como se escribió.
+
 Hoy `Tensor::walk_back` (`src/tensor.rs`) calcula los gradientes dentro de `no_grad`. Cada operación recibe sus entradas y devuelve gradientes hechos con operaciones normales, así que buena parte ya se podría derivar otra vez.
 
 **El peligro es un resultado falso sin aviso.** Donde el gradiente usa un kernel propio, el resultado no tiene historia y la segunda derivada saldría 0. Un recuento automático y aproximado encuentra 94 funciones de gradiente; al menos 8 tocan los datos directamente. Además hay gradientes en una pasada (normalizaciones, recurrentes, pérdidas) que habrá que recomponer.

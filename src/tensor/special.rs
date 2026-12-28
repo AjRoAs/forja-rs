@@ -208,7 +208,7 @@ impl Tensor {
         grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
         if self.float_lane() == DType::F64 {
-            return self.to_float().native(native, grad);
+            return self.to_float().native::<false>(native, grad);
         }
         self.as_float(|x| {
             let y = no_grad(|| f(x));
