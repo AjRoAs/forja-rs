@@ -433,6 +433,10 @@ fn a_backend_from_outside_is_a_device() {
 fn a_program_shares_its_wgpu_device() {
     use forja::backend::gpu::{Gpu, Options};
     use forja::wgpu;
+    // The driver of NVIDIA hangs if it is unloaded, with the last instance, while a thread ends. forja keeps the
+    // one that this makes. It may also lose a device while it opens. See `scripts/vulkan_open_race.c`.
+    let _one = alone();
+    Device::list();
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::PRIMARY;
     let instance = wgpu::Instance::new(desc);
@@ -443,7 +447,8 @@ fn a_program_shares_its_wgpu_device() {
             required_features: adapter.features() & Gpu::FEATURES,
             ..Default::default()
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+        let open = || pollster::block_on(adapter.request_device(&desc));
+        let (device, queue) = open().or_else(|_| open()).or_else(|_| open()).unwrap();
         let options = Options {
             batch: 4,
             idle_bytes: 0,

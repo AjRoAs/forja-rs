@@ -389,7 +389,9 @@ fn integers_use_all_their_bits() {
             c.to_string().contains(&((1i64 << 60) + 7).to_string()),
             "{c}"
         );
-        assert_eq!(few.add_f64((1i64 << 40) as f64).dtype(), DType::F32);
+        let more = few.add_f64((1i64 << 40) as f64);
+        assert_eq!(more.to_vec_i64(), [(1 << 40) - 3, (1 << 40) + 10, (1 << 50) + (1 << 40)]);
+        assert_eq!(few.add_f64(0.5).dtype(), DType::F32);
         assert_eq!(
             few.maximum(1i64 << 45).to_vec_i64(),
             [1 << 45, 1 << 45, 1 << 50]

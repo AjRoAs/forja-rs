@@ -376,6 +376,10 @@ pub struct Gpu {
     tf32: AtomicBool,
 }
 
+/// Times that a device is opened if it is lost at once. With the driver 595.112.07 of NVIDIA that happened to 4 of
+/// 1260, with nothing sent to it: see `scripts/vulkan_open_race.c`.
+const OPENINGS: usize = 3;
+
 fn instance() -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::PRIMARY;
@@ -778,10 +782,16 @@ impl Gpu {
         if let Some(direct::Opened { device, queue, flexible, direct }) = direct::open(adapter, &desc, units.is_some()) {
             return Ok(Gpu { units, flexible, direct, ..Gpu::from_wgpu(&info, device, queue, Options::default()) });
         }
-        let (device, queue) = adapter
-            .request_device(&desc)
-            .await
-            .map_err(|e| Error::Device(format!("{name}: {e}")))?;
+        let mut tries = 0;
+        let (device, queue) = loop {
+            tries += 1;
+            match adapter.request_device(&desc).await {
+                Ok(opened) => break opened,
+                // wgpu has no other way to tell.
+                Err(e) if tries < OPENINGS && e.to_string().contains("lost") => {}
+                Err(e) => return Err(Error::Device(format!("{name}: {e}"))),
+            }
+        };
         Ok(Gpu { units, ..Gpu::from_wgpu(&info, device, queue, Options::default()) })
     }
 

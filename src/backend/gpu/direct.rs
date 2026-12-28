@@ -264,8 +264,9 @@ pub(super) fn open(
         matrix.block_loads,
     ) = (0, 0, 0);
     brain.dot_product = 0;
-    (matrix.next, brain.next) = (std::ptr::null_mut(), std::ptr::null_mut());
-    let opened = {
+    let mut tries = 0;
+    let opened = loop {
+        (matrix.next, brain.next) = (std::ptr::null_mut(), std::ptr::null_mut());
         let (matrix, brain) = (&mut matrix, &mut brain);
         let more: Box<wgpu::hal::vulkan::CreateDeviceCallback> = Box::new(move |args| {
             if direct {
@@ -281,14 +282,19 @@ pub(super) fn open(
             }
         });
         // SAFETY: the callback only adds extensions and features that the device has just said it supports.
-        unsafe {
+        let opened = unsafe {
             hal.open_with_callback(
                 desc.required_features,
                 &desc.required_limits,
                 &desc.memory_hints,
                 Some(more),
             )
-            .ok()?
+        };
+        tries += 1;
+        match opened {
+            Ok(opened) => break opened,
+            Err(wgpu::hal::DeviceError::Lost) if tries < OPENINGS => {}
+            Err(_) => return None,
         }
     };
     let (instance, physical) = (
