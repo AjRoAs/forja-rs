@@ -724,14 +724,14 @@ fn jacobi(vp: usize, vk: usize, many: usize) -> String {
         );
     }
     put!(s, "}}");
-    // Squares of the largest value have to fit.
+    // Squares of the largest value have to fit. All have read it before the first length takes its place.
     put!(
         s,
         "if (which < {many}u) {{ best[lane] = AS_BITS(top); }}\nWAIT;"
     );
     put!(
         s,
-        "for (idx i = 0u; i < k; i++) {{ if (which < {many}u) {{ float e = AS_FLOAT(best[which * 32u + i]); top = SELECT(top, e, !(e <= top)); }} }}"
+        "for (idx i = 0u; i < k; i++) {{ if (which < {many}u) {{ float e = AS_FLOAT(best[which * 32u + i]); top = SELECT(top, e, !(e <= top)); }} }}\nWAIT;"
     );
     put!(
         s,
