@@ -174,7 +174,8 @@ fn cases() -> Vec<Case> {
         case(
             "threshold",
             |x| x.threshold(0.3, 2.0),
-            |x| if x > f64::from(0.3f32) { x } else { 2.0 },
+            // NaN stays, as in PyTorch.
+            |x| if x <= f64::from(0.3f32) { 2.0 } else { x },
             |x| inside(x > f64::from(0.3f32)),
         ),
         case(

@@ -32,7 +32,7 @@ pub(super) trait Vector: Copy {
     unsafe fn fma(self, b: Self, sum: Self) -> Self;
     /// The larger ones. Anything if there is a NaN.
     unsafe fn larger(self, b: Self) -> Self;
-    /// 0 where it is negative or NaN.
+    /// 0 where it is negative. NaN stays.
     unsafe fn relu(self) -> Self;
     /// Between two limits. NaN stays.
     unsafe fn within(self, low: Self, high: Self) -> Self;
@@ -92,7 +92,7 @@ impl Vector for __m512 {
     // These instructions give their second operand if either is NaN.
     #[inline(always)]
     unsafe fn relu(self) -> Self {
-        unsafe { _mm512_max_ps(self, _mm512_setzero_ps()) }
+        unsafe { _mm512_max_ps(_mm512_setzero_ps(), self) }
     }
     #[inline(always)]
     unsafe fn within(self, low: Self, high: Self) -> Self {
@@ -181,7 +181,7 @@ impl Vector for __m256 {
     // As with 16 lanes.
     #[inline(always)]
     unsafe fn relu(self) -> Self {
-        unsafe { _mm256_max_ps(self, _mm256_setzero_ps()) }
+        unsafe { _mm256_max_ps(_mm256_setzero_ps(), self) }
     }
     #[inline(always)]
     unsafe fn within(self, low: Self, high: Self) -> Self {
@@ -278,10 +278,10 @@ impl Vector for Pair {
     }
     #[inline(always)]
     unsafe fn relu(self) -> Self {
-        // `vmaxq` keeps NaN; the one of the larger number does not.
+        // `vmaxq` keeps NaN; `vmaxnmq` does not.
         unsafe {
             let zero = vdupq_n_f32(0.0);
-            Pair(vmaxnmq_f32(self.0, zero), vmaxnmq_f32(self.1, zero))
+            Pair(vmaxq_f32(self.0, zero), vmaxq_f32(self.1, zero))
         }
     }
     #[inline(always)]
