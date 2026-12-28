@@ -56,6 +56,11 @@ fn recurrent(name: &str, xs: &mut [Tensor]) -> Tensor {
     Tensor::cat(&flat.iter().collect::<Vec<_>>(), 0)
 }
 
+fn flat(parts: &[Tensor]) -> Tensor {
+    let parts: Vec<_> = parts.iter().map(|t| t.reshape(&[t.len()])).collect();
+    Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0)
+}
+
 fn operation(name: &str, xs: &[Tensor]) -> Tensor {
     use forja::loss::{
         self, CrossEntropy,
@@ -68,6 +73,11 @@ fn operation(name: &str, xs: &[Tensor]) -> Tensor {
     let x = &xs[0];
     let constant = |v| Tensor::full(v, x.shape(), x.device()).to_dtype(x.dtype());
     let b = || &xs[1];
+    let constants = |v: &[f64]| {
+        Tensor::from_f64(v.to_vec(), &[v.len()], &Device::cpu())
+            .to_dtype(x.dtype())
+            .to_device(x.device())
+    };
     let columns = || Tensor::from_i32(vec![2, 0, 2, 1, 1, 0], &[2, 3], x.device());
     match name {
         "neg" => x.neg(),
@@ -294,6 +304,46 @@ fn operation(name: &str, xs: &[Tensor]) -> Tensor {
         "rfft" => x.unsqueeze(-1).dft(1, None, false, true),
         "irfft" => x.dft(1, Some(5), true, true).squeeze(&[-1]),
         "stft" => x.stft(4, 2, Some(b()), true),
+        "solve" | "solve_vector" => x.solve(b()).unwrap(),
+        "triangular" => x.solve_triangular(b(), true, false),
+        "triangular_unit" => x.solve_triangular(b(), false, true),
+        "inverse" => x.inverse().unwrap(),
+        "det" | "det_singular" => x.det(),
+        "slogdet" => x.slogdet().1,
+        "cholesky" => x.matmul(&x.transpose(-1, -2)).cholesky(false).unwrap(),
+        "lu" | "lu_tall" | "lu_wide" => {
+            let (_, l, u) = x.lu();
+            flat(&[l, u])
+        }
+        "qr" | "qr_tall" | "qr_wide" => {
+            let (q, r) = x.qr(true);
+            flat(&[q, r])
+        }
+        "svd" | "svd_tall" | "svd_wide" => {
+            let (u, s, vt) = x.svd();
+            flat(&[u, s, vt].map(|t| t.square()))
+        }
+        "pinv" | "pinv_tall" | "pinv_wide" => x.pinv(None),
+        "eigh" => {
+            let (w, v) = (x + &x.transpose(0, 1)).eigh();
+            flat(&[w, v].map(|t| t.square()))
+        }
+        "matrix_exp" => x.matrix_exp(),
+        "dot" => x.dot(b()),
+        "diagonal" => x.diagonal(),
+        "cross_product" => x.cross(b(), -1),
+        "cdist" => x.cdist(b(), 2.),
+        "quantile" => x.quantile(&[0.3], 1, forja::Between::Linear),
+        "gammaln" => x.lgamma(),
+        "digamma" => x.digamma(),
+        "i0" => x.i0(),
+        "i1" => x.i1(),
+        "sinc" | "sinc_zero" => x.sinc(),
+        "erfinv" => x.erfinv(),
+        "polygamma" => x.polygamma(2),
+        "xlogy" => x.xlogy(b()),
+        "gammainc" => constants(&[0.6, 1., 2.5]).igamma(x),
+        "zeta" => constants(&[2.5, 4.]).zeta(x),
         _ => panic!("unused fixture: {name}"),
     }
 }
@@ -557,7 +607,11 @@ fn unsupported_is_an_error_even_on_one_branch() {
         .err()
         .expect("unsupported seed");
     assert!(err.to_string().contains("private_kernel"));
-    check(Tensor::checkpoint(&[&x], |xs| xs[0].square()), "checkpoint");
+    // Also from inside of a checkpoint, which only finds it when it runs again.
+    check(
+        Tensor::checkpoint(&[&x], |xs| Tensor::custom(Arc::new(Forbidden), &[&xs[0]])),
+        "private_kernel",
+    );
     check(Tensor::custom(Arc::new(Forbidden), &[&x]), "private_kernel");
     assert_eq!(x.relu().backward().get(&x).unwrap().item(), 1.);
 }
@@ -617,4 +671,160 @@ fn history_and_modes() {
             );
         }
     }
+}
+
+/// Every first and second derivative of `y`, a function of `xs`, with a seed that is a variable too.
+fn derivatives(y: &Tensor, xs: &[&Tensor]) -> Vec<Vec<f32>> {
+    let ramp = |t: &Tensor| {
+        let v = (0..t.len()).map(|i| (i % 5) as f32 - 1.).collect();
+        Tensor::from_vec(v, t.shape(), t.device()).to_dtype(t.dtype())
+    };
+    let g = ramp(y).requires_grad();
+    let first = y.backward_graph_with(&g).unwrap();
+    let mut all = vec![y.to_vec()];
+    for x in xs {
+        let dx = first.get(x).unwrap();
+        all.push(dx.to_vec());
+        let second = dx.backward_with(&ramp(dx));
+        for z in xs.iter().copied().chain([&g]) {
+            all.push(second.get(z).map_or(vec![0.; z.len()], |t| t.to_vec()));
+        }
+    }
+    all
+}
+
+#[test]
+fn products_in_other_types_keep_both_edges() {
+    use forja::{BlockFormat, BlockWeight, autocast};
+    // Whole numbers so small that every type and every sum holds them.
+    let whole = |shape: &[usize], d: &Device| {
+        let n = shape.iter().product::<usize>();
+        Tensor::from_vec((0..n).map(|i| (i * 7 % 5) as f32 - 2.).collect(), shape, d)
+    };
+    for d in devices() {
+        // One row, few and many: products choose their kernel by them.
+        for m in [1, 3, 40] {
+            let (x, w) = (
+                whole(&[m, 32], &d).requires_grad(),
+                whole(&[4, 32], &d).requires_grad(),
+            );
+            let want = derivatives(&x.matmul_t(&w), &[&x, &w]);
+            for ty in [DType::F16, DType::BF16] {
+                let what = format!("{d:?} {ty:?} {m}");
+                let y = autocast(ty, || x.matmul_t(&w));
+                assert_eq!(derivatives(&y, &[&x, &w]), want, "autocast on {what}");
+                let (a, b) = (
+                    x.detach().to_dtype(ty).requires_grad(),
+                    w.detach().to_dtype(ty).requires_grad(),
+                );
+                assert_eq!(
+                    derivatives(&a.matmul_t(&b), &[&a, &b]),
+                    want,
+                    "both on {what}"
+                );
+                assert_eq!(
+                    derivatives(&x.matmul_t(&b), &[&x, &b]),
+                    want,
+                    "the weight on {what}"
+                );
+            }
+            // Weights that are constants: only `x` and the seed are variables.
+            let packed = w.detach().to_dtype(DType::Q8_0);
+            let blocks = BlockWeight::quantize(&w.detach(), BlockFormat::NF4).unwrap();
+            for (opened, y) in [
+                (packed.to_dtype(DType::F32), x.matmul_t(&packed)),
+                (blocks.dequantize(), blocks.product(&x)),
+            ] {
+                let got = derivatives(&y, &[&x]);
+                let want = derivatives(&x.matmul_t(&opened), &[&x]);
+                for (got, want) in got[1..].iter().zip(&want[1..]) {
+                    for (a, b) in got.iter().zip(want) {
+                        assert!(
+                            (a - b).abs() <= 1e-5 * b.abs().max(1.),
+                            "{d:?} {m}: {a} vs {b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checkpoints_run_again_with_history() {
+    for d in devices() {
+        let mut rng = forja::Rng::new(3);
+        let x = Tensor::randn(&[4, 5], &mut rng, &d).requires_grad();
+        let w = Tensor::randn(&[5, 5], &mut rng, &d).requires_grad();
+        let f = |a: &Tensor, b: &Tensor, w: &Tensor| &a.matmul(w).tanh() * &b.square();
+        let kept = w.clone();
+        // The same tensor twice, and a parameter that the function reads by itself.
+        let y = Tensor::checkpoint(&[&x, &x], move |xs| f(&xs[0], &xs[1], &kept));
+        let y = y.square();
+        let want = derivatives(&f(&x, &x, &w).square(), &[&x, &w]);
+        // Contributions add up in another order, so the last bits may differ.
+        for (got, want) in derivatives(&y, &[&x, &w]).iter().zip(&want) {
+            let size = want.iter().fold(1f32, |m, v| m.max(v.abs()));
+            for (a, b) in got.iter().zip(want) {
+                assert!((a - b).abs() <= 1e-6 * size, "{d:?}: {a} vs {b}");
+            }
+        }
+    }
+}
+
+struct Cube {
+    leaks: bool,
+}
+impl CustomOp for Cube {
+    fn name(&self) -> &str {
+        "cube"
+    }
+    fn forward(&self, x: &[Tensor]) -> Tensor {
+        &x[0].square() * &x[0]
+    }
+    fn backward(&self, x: &[Tensor], _: &Tensor, g: &Tensor) -> Vec<Option<Tensor>> {
+        let dx = &(g * &x[0].square()) * 3.;
+        vec![Some(if self.leaks { dx.detach() } else { dx })]
+    }
+    fn differentiable_twice(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn custom_operations_may_declare_a_second_derivative() {
+    for d in devices() {
+        let x = Tensor::from_vec(vec![-2., 0., 3.], &[3], &d).requires_grad();
+        let cube = |leaks| Tensor::custom(Arc::new(Cube { leaks }), &[&x]);
+        let got = derivatives(&cube(false), &[&x]);
+        assert_eq!(got, derivatives(&(&x.square() * &x), &[&x]), "{d:?}");
+        // One that says so but loses the history of the gradient is found out.
+        let g = Tensor::ones(&[3], &d).requires_grad();
+        let error = cube(true)
+            .backward_graph_with(&g)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("cube, whose gradient has no history"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn equal_values_of_a_matrix_are_an_error() {
+    let x = Tensor::eye(3, &Device::cpu()).requires_grad();
+    let error = |y: Tensor| {
+        y.sum()
+            .backward_graph()
+            .err()
+            .expect("no second derivative")
+            .to_string()
+    };
+    assert!(error(x.svd().1).contains("svd with two equal values"));
+    assert!(error(x.eigh().0).contains("eigh with two equal values"));
+    // The first one of the values exists, and stays.
+    let dx = x.svd().1.sum().backward();
+    assert_eq!(dx.get(&x).unwrap().to_vec(), x.to_vec());
 }

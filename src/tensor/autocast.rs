@@ -91,7 +91,7 @@ impl Tensor {
         let buf = a.device().0.matmul_half(&a.0.buf, &b.0.buf, types, d)?;
         let bytes = types[0].bytes(a.len() + b.len()) + types[1].bytes(numel(&shape));
         profile::work(2 * d.batch * d.m * d.k * d.n, bytes);
-        let y = Tensor::typed_op(buf, shape, types[1], &[&a, &b], move |x, _, g| {
+        let y = Tensor::rule::<TWICE>(buf, shape, types[1], &[&a, &b], move |x, _, g| {
             product_grads(x, g, ta, tb)
         });
         Some(y.to_dtype(dtype))

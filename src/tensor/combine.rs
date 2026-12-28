@@ -94,7 +94,7 @@ impl Tensor {
         let mantissa = (&kept | &(&(&one * (bias - 1) as f32) << bits)).reinterpret(x.dtype());
         let mantissa = Tensor::where_(&special, &x.detach(), &mantissa);
         let e = exponent.clone();
-        let mantissa = x.recorded(&mantissa, &[&x], move |_, _, g| vec![Some(g.ldexp(&e.neg()))]);
+        let mantissa = x.twice(&mantissa, &[&x], move |_, _, g| vec![Some(g.ldexp(&e.neg()))]);
         let ty = if self.dtype().is_float() { self.dtype() } else { x.dtype() };
         (mantissa.to_dtype(ty), exponent)
     }

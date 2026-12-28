@@ -281,18 +281,8 @@ impl Tensor {
         y.to_dtype(self.result())
     }
 
-    /// `y`, which has the type of `self`, as a result of `inputs`.
-    pub(super) fn recorded(
-        &self,
-        y: &Tensor,
-        inputs: &[&Tensor],
-        grad: impl Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
-    ) -> Tensor {
-        let (buf, shape) = (y.0.buf.clone(), y.0.shape.clone());
-        Tensor::typed_op(buf, shape, self.dtype(), inputs, grad)
-    }
-
-    /// Like `recorded`, with an audited differentiable adjoint.
+    /// `y`, which has the type of `self`, as a result of `inputs`. `grad` is made of operations that
+    /// can be derived again.
     pub(super) fn twice(
         &self,
         y: &Tensor,

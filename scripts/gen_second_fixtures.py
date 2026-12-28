@@ -274,6 +274,84 @@ case('irfft',lambda x: torch.fft.irfft(torch.view_as_complex(x),n=5),values(2,3,
 case('stft',lambda x,w: torch.view_as_real(torch.stft(x,4,2,window=w,center=False,
      return_complex=True).transpose(1,2)),values(1,10),values(4))
 
+# Matrices far from singular, so that both libraries keep their digits in f32.
+def solid(*shape):
+    n = min(shape[-2:])
+    m = torch.randn(*shape, dtype=torch.double) * 0.3
+    m[..., range(n), range(n)] += torch.arange(2, 2 + n)
+    return m.tolist()
+
+
+def both(*parts):
+    return torch.cat([t.flatten() for t in parts])
+
+
+L = torch.linalg
+a3 = solid(2, 3, 3)
+case('solve', L.solve, a3, values(2, 3, 2))
+case('solve_vector', L.solve, solid(3, 3), values(3))
+case('triangular', lambda a, b: L.solve_triangular(a, b, upper=True), a3, values(2, 3, 2))
+case('triangular_unit', lambda a, b: L.solve_triangular(a, b, upper=False, unitriangular=True), a3, values(2, 3, 2))
+case('inverse', torch.inverse, a3)
+case('det', torch.det, a3)
+case('slogdet', lambda a: torch.slogdet(a)[1], a3)
+# The polynomial itself: rank 2, and a row of zeros.
+case('det_singular', lambda a: a[0, 0] * (a[1, 1] * a[2, 2] - a[1, 2] * a[2, 1])
+     - a[0, 1] * (a[1, 0] * a[2, 2] - a[1, 2] * a[2, 0]) + a[0, 2] * (a[1, 0] * a[2, 1] - a[1, 1] * a[2, 0]),
+     [[1., 2., 0.5], [0., 0., 0.], [0.25, -1., 3.]])
+case('cholesky', lambda a: L.cholesky(a @ a.mT), a3)
+for name, shape in [('', (3, 3)), ('_tall', (4, 3)), ('_wide', (3, 4))]:
+    case('lu' + name, lambda a: both(*L.lu(a)[1:]), solid(*shape))
+    case('qr' + name, lambda a: both(*L.qr(a)), solid(*shape))
+    # The sign of the vectors is free, so only their squares are compared.
+    case('svd' + name, lambda a: both(*(t.square() for t in L.svd(a, full_matrices=False))), solid(*shape))
+    case('pinv' + name, L.pinv, solid(*shape))
+case('eigh', lambda a: both(*(t.square() for t in L.eigh(a + a.mT))), solid(3, 3))
+case('matrix_exp', torch.matrix_exp, values(3, 3))
+case('dot', torch.dot, values(5), values(5))
+case('diagonal', lambda x: x.diagonal(dim1=-2, dim2=-1), values(2, 3, 4))
+case('cross_product', lambda x, y: L.cross(x, y), values(2, 3), values(2, 3))
+case('cdist', torch.cdist, values(3, 2), values(4, 2))
+case('quantile', lambda x: x.quantile(0.3, 1, True), values(2, 5))
+special = torch.special
+
+
+# PyTorch's polygamma(1), which these two use in backward, has errors of up to 4.7e-10 at these points.
+# Its zeta(2, x) is the same function with all the digits.
+class Digamma(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return special.digamma(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        x, = ctx.saved_tensors
+        return g * special.zeta(x.new_tensor(2.), x)
+
+
+class LogGamma(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return special.gammaln(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        return g * Digamma.apply(ctx.saved_tensors[0])
+
+
+case('gammaln', LogGamma.apply, [[0.21, 0.7, 1.4, 2.9]])
+case('digamma', Digamma.apply, [[0.21, 0.7, 1.4, 2.9]])
+for name in ['i0', 'i1', 'sinc']:
+    case(name, getattr(special, name), [[0.21, 0.7, 1.4, 2.9]])
+case('sinc_zero', lambda x: 1 - (torch.pi * x) ** 2 / 6 + (torch.pi * x) ** 4 / 120, [0.])
+case('erfinv', special.erfinv, [[-0.7, 0.1, 0.55]])
+case('polygamma', lambda x: special.polygamma(2, x), [[0.8, 1.4, 2.9]])
+case('xlogy', special.xlogy, [[0.4], [1.3]], [[0.3, 0.9, 2.]])
+case('gammainc', lambda x: special.gammainc(x.new_tensor([0.6, 1., 2.5]), x), [0.4, 1.1, 2.3])
+case('zeta', lambda q: special.zeta(q.new_tensor([2.5, 4.]), q), [0.8, 1.7])
+
 path = Path(__file__).resolve().parents[1] / 'tests/data/torch_second.safetensors'
 save_file(out, path)
 print(f'{len(names)} gradgradchecks, {len(out)} tensors, {path.stat().st_size} bytes')

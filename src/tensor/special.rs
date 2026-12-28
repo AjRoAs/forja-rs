@@ -208,11 +208,11 @@ impl Tensor {
         grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
     ) -> Tensor {
         if self.float_lane() == DType::F64 {
-            return self.to_float().native::<false>(native, grad);
+            return self.to_float().native::<TWICE>(native, grad);
         }
         self.as_float(|x| {
             let y = no_grad(|| f(x));
-            x.recorded(&y, &[x], move |x, y, g| vec![Some(grad(&x[0], y, g))])
+            x.twice(&y, &[x], move |x, y, g| vec![Some(grad(&x[0], y, g))])
         })
     }
 
@@ -284,7 +284,7 @@ impl Tensor {
             let sine = sine(&(&x - &x.round()));
             Tensor::where_(&below, &(&sine.recip().mul_f64(PI).square() - &y), &y)
         });
-        let y = x.recorded(&y, &[&x], move |x, _, g| vec![Some(g * &x[0].polygamma(n + 1))]);
+        let y = x.twice(&y, &[&x], move |x, _, g| vec![Some(g * &x[0].polygamma(n + 1))]);
         y.to_dtype(ty)
     }
 
@@ -297,8 +297,9 @@ impl Tensor {
         let dtype = self.promote(q);
         let (s, q) = (self.detach().to_dtype(lane), q.to_dtype(lane));
         let y = no_grad(|| s.hurwitz(&q));
-        let y = q.recorded(&y, &[&q], move |q, _, g| {
-            let slope = (&s + 1.0).hurwitz(&q[0]);
+        let y = q.twice(&y, &[&q], move |q, _, g| {
+            let next = &s + 1.0;
+            let slope = if NO_GRAD.get() { next.hurwitz(&q[0]) } else { next.zeta(&q[0]) };
             vec![Some((&(g * &s) * &slope).neg().sum_to(q[0].shape()))]
         });
         if dtype.is_float() { y.to_dtype(dtype) } else { y }
@@ -345,8 +346,10 @@ impl Tensor {
     pub fn i1(&self) -> Tensor {
         let terms = bessel_terms(1, 80, 26);
         let slope = |x: &Tensor, y: &Tensor, g: &Tensor| {
-            let slope = &x.i0() - &(y / x);
-            g * &slope.masked_fill(&x.eq(0.0), 0.5)
+            let zero = x.eq(0.0);
+            // A division by 0 would leave NaN in the derivative of the masked side too.
+            let ratio = if NO_GRAD.get() { y / x } else { y / &x.masked_fill(&zero, 1.0) };
+            g * &(&x.i0() - &ratio).masked_fill(&zero, 0.5)
         };
         self.special(|x| bessel_of(1, &terms, x), |x| x.bessel(1), slope)
     }
@@ -376,15 +379,17 @@ impl Tensor {
                 let (rest, sign) = turn(x);
                 (&(&sine(&rest) * &sign) / &x.mul_f64(PI)).masked_fill(&x.eq(0.0), 1.0)
             });
-            x.recorded(&y, &[x], move |x, y, g| {
+            x.twice(&y, &[x], move |x, y, g| {
                 let x = &x[0];
                 let p = x.mul_f64(PI);
                 // Near 0 the two terms cancel.
                 let series = [-1.0 / 3.0, 1.0 / 30.0, -1.0 / 840.0, 1.0 / 45_360.0, -1.0 / 3_991_680.0, 1.0 / 518_918_400.0];
                 let near = &p * &polynomial(&p.square(), &series);
                 let (rest, sign) = turn(x);
-                let far = &(&(&cosine(&rest) * &sign) - y) / &p;
-                vec![Some((g * &Tensor::where_(&p.abs().lt(0.5), &near, &far)).mul_f64(PI))]
+                let close = p.abs().lt(0.5);
+                let by = if NO_GRAD.get() { p } else { p.masked_fill(&close, 1.0) };
+                let far = &(&(&cosine(&rest) * &sign) - y) / &by;
+                vec![Some((g * &Tensor::where_(&close, &near, &far)).mul_f64(PI))]
             })
         })
     }
@@ -396,11 +401,18 @@ impl Tensor {
         let (lane, dtype) = (self.float_lane_with(&rhs), self.promote(&rhs));
         let (a, b) = (self.to_dtype(lane), rhs.to_dtype(lane));
         let y = no_grad(|| (&a * &b.ln()).masked_fill(&(&a.eq(0.0) & &!&b.is_nan()), 0.0));
-        let y = a.recorded(&y, &[&a, &b], |x, _, g| {
+        let y = a.twice(&y, &[&a, &b], |x, _, g| {
             let (a, b) = (&x[0], &x[1]);
             let zero = a.eq(0.0);
             let da = a.0.requires_grad.then(|| (g * &b.ln()).masked_fill(&(&zero & &b.le(0.0)), 0.0).sum_to(a.shape()));
-            let db = b.0.requires_grad.then(|| (g * &(a / b)).masked_fill(&zero, 0.0).sum_to(b.shape()));
+            let db = b.0.requires_grad.then(|| {
+                if NO_GRAD.get() {
+                    return (g * &(a / b)).masked_fill(&zero, 0.0).sum_to(b.shape());
+                }
+                // Where `a` is 0 the slope is 0, but its derivative along `a` is `1 / b`.
+                let both = &zero & &b.eq(0.0);
+                (g * &(a / &b.expand(g.shape()).masked_fill(&both, 1.0))).sum_to(b.shape())
+            });
             vec![da, db]
         });
         if dtype.is_float() { y.to_dtype(dtype) } else { y }
@@ -420,10 +432,15 @@ impl Tensor {
         let (lane, dtype) = (self.float_lane_with(x), self.promote(x));
         let (a, x) = (self.detach().to_dtype(lane), x.to_dtype(lane));
         let y = a.on_host_with(&x, |a, x| incomplete_gamma(a, x, above));
-        let y = x.recorded(&y, &[&x], move |x, _, g| {
-            let slope = a.on_host_with(&x[0], |a, x| {
-                if x == 0.0 && a == 1.0 { 1.0 } else { libm::exp((a - 1.0) * libm::log(x) - x - libm::lgamma(a)) }
-            });
+        let y = x.twice(&y, &[&x], move |x, _, g| {
+            let slope = if NO_GRAD.get() {
+                a.on_host_with(&x[0], |a, x| {
+                    if x == 0.0 && a == 1.0 { 1.0 } else { libm::exp((a - 1.0) * libm::log(x) - x - libm::lgamma(a)) }
+                })
+            } else {
+                let size = a.on_host_with(&a, |a, _| libm::lgamma(a));
+                (&(&(&a - 1.0).xlogy(&x[0]) - &x[0]) - &size).exp()
+            };
             let g = (g * &slope).sum_to(x[0].shape());
             vec![Some(if above { g.neg() } else { g })]
         });

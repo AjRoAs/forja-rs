@@ -23,6 +23,16 @@ pub trait CustomOp: Send + Sync {
         let _ = (output, grad);
         vec![None; inputs.len()]
     }
+    /// Whether [`Tensor::backward_graph`] may go through [`CustomOp::backward`]. False unless the
+    /// author says otherwise, and then that is an error with the name of the operation.
+    ///
+    /// Say so only if `backward` is made of operations of [`Tensor`] on the `inputs`, `output` and
+    /// `grad` that it gets. A result of [`Tensor::launch`], a [`Tensor::detach`] or a tensor kept
+    /// from `forward` has no history, so the second derivative would lack that part. Forgetting `grad`
+    /// is an error, but forgetting an input goes unnoticed.
+    fn differentiable_twice(&self) -> bool {
+        false
+    }
 }
 
 type Registry = RwLock<HashMap<String, Arc<dyn CustomOp>>>;
@@ -102,8 +112,11 @@ struct CustomBackward {
 }
 
 impl BackwardFn for CustomBackward {
+    fn name(&self) -> &str {
+        &self.what
+    }
     fn check_graph(&self) -> Result<()> {
-        Err(unsupported(&self.what))
+        if self.op.differentiable_twice() { Ok(()) } else { Err(unsupported(&self.what)) }
     }
 
     fn apply(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Vec<Option<Tensor>> {

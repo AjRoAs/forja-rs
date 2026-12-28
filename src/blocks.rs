@@ -10,7 +10,7 @@ use std::prelude::v1::*;
 use crate::backend::blocks::{self as kernels, GPU_LANES, Layout, RUN, Scales, TABLE};
 use crate::backend::elements::{Minifloat, Special};
 use crate::custom::{CustomOp, Kernel};
-use crate::{DType, Device, Error, Result, Tensor, no_grad};
+use crate::{DType, Device, Error, Result, Tensor};
 use crate::rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
 
@@ -688,7 +688,11 @@ impl CustomOp for Product {
         }
     }
     fn backward(&self, _: &[Tensor], _: &Tensor, grad: &Tensor) -> Vec<Option<Tensor>> {
-        vec![Some(no_grad(|| grad.matmul(&self.0.stored_values())))]
+        // The weight is a constant, and the product a linear function of `grad`.
+        vec![Some(grad.matmul(&self.0.stored_values()))]
+    }
+    fn differentiable_twice(&self) -> bool {
+        true
     }
 }
 

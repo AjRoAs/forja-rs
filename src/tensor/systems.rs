@@ -18,9 +18,13 @@ impl Tensor {
         let how = Triangle { upper, unit, ..Default::default() };
         let host = |x: &Tensor| x.detach().to_device(&Device::cpu());
         let x = host(&a).solve_triangle(&host(&b), how).to_device(self.device());
-        let x = a.recorded(&x, &[&a, &b], move |inputs, x, g| {
+        let x = a.twice(&x, &[&a, &b], move |inputs, x, g| {
             let back = Triangle { transposed: true, ..how };
-            let gb = host(&inputs[0]).solve_triangle(&host(g), back).to_device(g.device());
+            let gb = if NO_GRAD.get() {
+                host(&inputs[0]).solve_triangle(&host(g), back).to_device(g.device())
+            } else {
+                t(&inputs[0]).solve_triangular(g, !upper, unit)
+            };
             let ga = inputs[0].0.requires_grad.then(|| {
                 let all = gb.matmul(&t(x)).neg();
                 // What is not read has no gradient.
@@ -54,12 +58,15 @@ impl Tensor {
         }
         let here = |v: Vec<f64>| Tensor::from_f64(v, x.batch(), &Device::cpu()).to_dtype(x.dtype());
         let ty = self.float_result();
-        let logs = x.on_cpu(here(logs), move |y, g| {
+        let logs = x.on_cpu(here(logs), move |x, y, g| {
             // a^-T
+            let g = g.reshape(&[g.shape(), &[1, 1]].concat());
+            if !NO_GRAD.get() {
+                return Ok(&t(&x.to_device(&Device::cpu()).inverse()?) * &g);
+            }
             let lu = lu.to_device(&Device::cpu());
             let eye = Tensor::eye(n, y.device()).to_dtype(y.dtype()).expand(lu.shape());
-            let g = g.reshape(&[g.shape(), &[1, 1]].concat());
-            &solve_factored(&lu, &rows, &eye, true) * &g
+            Ok(&solve_factored(&lu, &rows, &eye, true) * &g)
         });
         (here(signs).to_device(self.device()).to_dtype(ty), logs.to_dtype(ty))
     }
@@ -142,7 +149,7 @@ impl Tensor {
         let zero = s.le(&x.least_singular(&s, rtol));
         let inverse = s.masked_fill(&zero, 1.0).recip().masked_fill(&zero, 0.0);
         let y = (&t(&vt) * &inverse.unsqueeze(-2)).matmul(&t(&u));
-        let y = x.recorded(&y, &[&x], move |x, y, g| {
+        let y = x.twice(&y, &[&x], move |x, y, g| {
             // From dp = -p da p + p p^T da^T (1 - a p) + (1 - p a) da^T p^T p.
             let (a, pt, gt) = (&x[0], t(y), t(g));
             let eye = |n: usize| Tensor::eye(n, y.device()).to_dtype(y.dtype());
@@ -179,7 +186,7 @@ impl Tensor {
             all.extend(values);
         }
         let all = Tensor::from_f64(all, &[x.batch(), &[each_len]].concat(), &Device::cpu()).to_dtype(x.dtype());
-        let all = x.on_cpu(all, move |y, g| {
+        let all = x.on_cpu(all, move |_, y, g| {
             let (v, w) = (y.matrix_at(0, n, n), y.matrix_at(n * n, 1, n));
             let (gv, gw) = (g.matrix_at(0, n, n), g.matrix_at(n * n, 1, n));
             let vt = t(&v);
@@ -187,11 +194,11 @@ impl Tensor {
             // 0 / 0 is what somebody who only uses the values gets with equal ones.
             let gaps = &w - &t(&w);
             let skew = &(&turned - &t(&turned)) * 0.5;
-            let middle = &(&skew / &gaps).keep(&skew.ne(0.0));
+            let middle = if NO_GRAD.get() { (&skew / &gaps).keep(&skew.ne(0.0)) } else { &skew / &apart(&gaps, "eigh")? };
             let eye = Tensor::eye(n, y.device()).to_dtype(y.dtype());
-            let all = v.matmul(&(middle + &(&eye * &gw))).matmul(&vt);
+            let all = v.matmul(&(&middle + &(&eye * &gw))).matmul(&vt);
             // An element below the diagonal stands for the one above it too.
-            &all.tril(0) + &t(&all).tril(-1)
+            Ok(&all.tril(0) + &t(&all).tril(-1))
         });
         let ty = self.float_result();
         (all.narrow(-1, n * n, n).to_dtype(ty), all.matrix_at(0, n, n).to_dtype(ty))

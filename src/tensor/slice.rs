@@ -135,7 +135,7 @@ impl Tensor {
         let words = in_words(view, self.dtype());
         let len = self.dtype().words(numel(shape));
         let buf = self.device().0.scatter(&self.0.buf, &words, len);
-        let sizes = view.sizes.clone();
+        let (sizes, from) = (view.sizes.clone(), view.clone());
         Tensor::rule::<TWICE>(
             buf,
             shape.to_vec(),
@@ -144,12 +144,11 @@ impl Tensor {
             move |_, _, g| {
                 let buf = g.device().0.gather(&g.0.buf, &words);
                 if !NO_GRAD.get() && g.is_tracked() {
-                    // The adjoint of this gather scatters through the same view
-                    // in words. Keep the edge to g, not just its buffer.
-                    let back = words.clone();
-                    let picked = Tensor::typed_op(buf, sizes.clone(), g.dtype(), &[g], move |x, _, h| {
-                        let buf = h.device().0.scatter(&h.0.buf, &back, h.dtype().words(x[0].len()));
-                        vec![Some(Tensor::typed_leaf(h.device(), buf, x[0].0.shape.clone(), h.dtype(), false))]
+                    // Reading through the view is the adjoint of this. Keep the edge to g, not
+                    // just its buffer.
+                    let back = from.clone();
+                    let picked = Tensor::rule::<TWICE>(buf, sizes.clone(), g.dtype(), &[g], move |x, _, h| {
+                        vec![Some(h.place(&back, x[0].shape()))]
                     });
                     return vec![Some(picked)];
                 }

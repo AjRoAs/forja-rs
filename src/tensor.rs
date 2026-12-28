@@ -115,8 +115,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Keep the permission in the vtable, not in each node or its captures. An ordinary
-/// `op` or `typed_op` is first order only, including new operations by default.
+/// `typed_op` is first order only, including new operations by default.
 trait BackwardFn: Send + Sync + 'static {
+    /// The operation, for errors. The path of a closure names it, including through generic helpers.
+    fn name(&self) -> &str {
+        core::any::type_name::<Self>()
+    }
     fn apply(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Vec<Option<Tensor>>;
     fn check_graph(&self) -> Result<()>;
     fn apply_graph(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Result<Vec<Option<Tensor>>> {
@@ -130,6 +134,25 @@ fn unsupported(name: &str) -> crate::Error {
 
 const ONCE: bool = false;
 const TWICE: bool = true;
+/// A rule whose recorded form is another function, which may refuse the inputs it gets.
+struct Linked<F, G>(F, G);
+
+impl<F, G> BackwardFn for Linked<F, G>
+where
+    F: Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
+    G: Fn(&[Tensor], &Tensor, &Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
+{
+    fn apply(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Vec<Option<Tensor>> {
+        self.0(x, y, g)
+    }
+    fn check_graph(&self) -> Result<()> {
+        Ok(())
+    }
+    fn apply_graph(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.1(x, y, g)
+    }
+}
+
 struct Rule<F, const SECOND: bool>(F);
 
 impl<F, const SECOND: bool> BackwardFn for Rule<F, SECOND>
@@ -293,16 +316,7 @@ impl Tensor {
         }))
     }
 
-    /// The result of an operation, in `F32`.
-    fn op(
-        buf: Buf,
-        shape: Vec<usize>,
-        parents: &[&Tensor],
-        backward: impl Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
-    ) -> Tensor {
-        Tensor::typed_op(buf, shape, DType::F32, parents, backward)
-    }
-
+    /// The result of an operation in `F32` whose gradient can be derived again.
     fn second(
         buf: Buf,
         shape: Vec<usize>,
@@ -919,6 +933,11 @@ impl Tensor {
                     let Some(g) = g.filter(|_| used(parent)) else {
                         continue;
                     };
+                    // A gradient is a linear function of the one it comes from, so it cannot have less
+                    // history: some kernel dropped it, and the second derivative would lack a part.
+                    if GRAPH && grad.is_tracked() && !g.is_tracked() {
+                        return Err(unsupported(&format!("{}, whose gradient has no history", backward.name())));
+                    }
                     debug_assert_eq!((g.shape(), g.dtype()), (parent.shape(), parent.dtype()));
                     let sum = match pending.remove(&parent.0.id) {
                         Some((_, old)) => &old + &g,
@@ -1348,14 +1367,6 @@ impl Tensor {
         let buf = self.device().0.gather(&self.0.buf, &words);
         let part = Tensor::typed_leaf(self.device(), buf, vec![(end - first) * per], dtype, false);
         Some((part, first * per))
-    }
-
-    fn gather(
-        &self,
-        view: View,
-        grad: impl Fn(&Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
-    ) -> Tensor {
-        self.gather_rule::<ONCE>(view, grad)
     }
 
     fn gather_rule<const SECOND: bool>(
@@ -1863,7 +1874,7 @@ impl Tensor {
         let backend = &self.device().0;
         let buf = backend.matmul_packed(&self.0.buf, &weight.0.buf, weight.dtype(), [m, k, n])?;
         profile::work(2 * m * k * n, 4 * (m * k + m * n) + weight.dtype().bytes(k * n));
-        Some(Tensor::op(buf, vec![m, n], &[self, weight], |x, _, g| {
+        Some(Tensor::second(buf, vec![m, n], &[self, weight], |x, _, g| {
             let (a, w) = (&x[0], &x[1]);
             let ga = a.0.requires_grad.then(|| g.mm(w, false, false));
             let gw =

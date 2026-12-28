@@ -158,7 +158,10 @@ impl Tensor {
                 rule.check_graph()?;
                 stack.extend(&t.0.parents);
             }
-            if !(matches!(t.dtype(), DType::F32 | DType::F16 | DType::BF16) || t.dtype() == DType::F64 && t.computes_64()) {
+            // Constants may have any type, as quantized weights do.
+            if t.is_tracked()
+                && !(matches!(t.dtype(), DType::F32 | DType::F16 | DType::BF16) || t.dtype() == DType::F64 && t.computes_64())
+            {
                 return Err(unsupported(&format!("tensor of type {:?} on {:?}", t.dtype(), t.device())));
             }
         }
@@ -228,17 +231,24 @@ impl Tensor {
         drop(stack);
         let n = inputs.len();
         let parents: Vec<&Tensor> = inputs.iter().copied().chain(&leaves).collect();
-        Tensor::typed_op(
-            y.0.buf.clone(),
-            y.0.shape.clone(),
-            y.dtype(),
-            &parents,
-            move |parents, _, grad| {
+        let f = Arc::new(f);
+        let again = f.clone();
+        let rule = Linked(
+            move |parents: &[Tensor], _: &Tensor, grad: &Tensor| {
                 let xs: Vec<Tensor> = parents[..n].iter().map(fresh).collect();
                 let grads = with_grad(|| f(&xs)).backward_with(grad);
                 let own = xs.iter().chain(&parents[n..]);
                 own.map(|t| grads.get(t).cloned()).collect()
             },
+            move |parents: &[Tensor], _: &Tensor, grad: &Tensor| Tensor::replay(parents, n, grad, |xs| again(xs)),
+        );
+        Tensor::op_on(
+            parents[0].device(),
+            y.0.buf.clone(),
+            y.0.shape.clone(),
+            y.dtype(),
+            &parents,
+            rule,
         )
     }
 

@@ -658,7 +658,7 @@ fn triangle(x: &Tensor, lower: bool) -> Tensor {
     };
     let params = [m as u32, n as u32, lower as u32];
     match Tensor::launch(&kernel, &[x], &params, x.shape(), DType::F32) {
-        Some(y) => x.recorded(&y, &[x], move |_, _, g| {
+        Some(y) => x.twice(&y, &[x], move |_, _, g| {
             vec![Some(if lower { g.tril(-1) } else { g.triu(0) })]
         }),
         None => slow(),
@@ -668,6 +668,49 @@ fn triangle(x: &Tensor, lower: bool) -> Tensor {
 /// The transpose of the last two axes.
 fn t(x: &Tensor) -> Tensor {
     x.transpose(-1, -2)
+}
+
+/// The rows of `x` back where [`Rows`] took them from, recorded.
+fn rows_back(x: &Tensor, rows: &[usize]) -> Tensor {
+    let (_, m, n) = x.matrices("rows");
+    let mut from = vec![0u32; rows.len()];
+    for (at, &row) in rows.iter().enumerate() {
+        from[at / m * m + row] = at as u32;
+    }
+    x.reshape(&[rows.len(), n]).select(&from).reshape(x.shape())
+}
+
+/// `det(a) a^-T` without dividing: for singular matrices, each cofactor from the determinant of what is
+/// left without its row and column.
+fn cofactors(x: &Tensor) -> Result<Tensor> {
+    /// The minors take `n^4` elements.
+    const LARGEST: usize = 64;
+    let n = x.order("det");
+    if n > LARGEST {
+        return Err(unsupported(&format!("det of singular matrices of more than {LARGEST} rows, not {n}")));
+    }
+    if n == 1 {
+        return Ok(Tensor::ones(x.shape(), x.device()).to_dtype(x.dtype()));
+    }
+    let others = |i: usize| (0..n).filter(move |&k| k != i);
+    let minor = |at: usize| others(at / n).flat_map(move |r| others(at % n).map(move |c| (r * n + c) as u32));
+    let from: Vec<u32> = (0..n * n).flat_map(minor).collect();
+    let count = numel(x.batch());
+    let minors = x.reshape(&[count, n * n]).index_select(1, &from).reshape(&[count, n * n, n - 1, n - 1]);
+    let signs = (0..n * n).map(|at| if (at / n + at % n) % 2 == 0 { 1.0 } else { -1.0 }).collect();
+    let signs = Tensor::from_vec(signs, &[n, n], x.device()).to_dtype(x.dtype());
+    Ok(&minors.det().reshape(x.shape()) * &signs)
+}
+
+/// `gaps` with ones on the diagonal, where they are 0, for those between the values of a matrix. An error if another one is 0:
+/// there the derivative of the vectors does not exist, nor the second one of the values.
+fn apart(gaps: &Tensor, what: &str) -> Result<Tensor> {
+    let n = gaps.order(what);
+    let same = gaps.to_vec_f64().iter().enumerate().any(|(i, &v)| v == 0.0 && i % (n * n) / n != i % n);
+    if same {
+        return Err(unsupported(&format!("{what} with two equal values")));
+    }
+    Ok(gaps + &Tensor::eye(n, gaps.device()).to_dtype(gaps.dtype()))
 }
 
 /// Values of tensors for the host, which this file calls through [`Real`].
@@ -737,13 +780,24 @@ impl Tensor {
     fn on_cpu(
         &self,
         y: Tensor,
-        grad: impl Fn(&Tensor, &Tensor) -> Tensor + Send + Sync + 'static,
+        grad: impl Fn(&Tensor, &Tensor, &Tensor) -> Result<Tensor> + Send + Sync + 'static,
     ) -> Tensor {
         let y = y.to_device(self.device());
-        self.recorded(&y, &[self], move |x, y, g| {
-            let here = Tensor::read_all(&[y, g]);
-            vec![Some(grad(&here[0], &here[1]).to_device(x[0].device()))]
-        })
+        let grad = Arc::new(grad);
+        let linked = grad.clone();
+        let rule = Linked(
+            move |x: &[Tensor], y: &Tensor, g: &Tensor| {
+                let here = Tensor::read_all(&[y, g]);
+                let dx = grad(&x[0], &here[0], &here[1]).unwrap_or_else(|e| panic!("{e}"));
+                vec![Some(dx.to_device(x[0].device()))]
+            },
+            move |x: &[Tensor], y: &Tensor, g: &Tensor| {
+                // Copies with history instead: the result and its gradient are functions too.
+                let [y, g] = [y, g].map(|t| t.to_device(&Device::cpu()));
+                Ok(vec![Some(linked(&x[0], &y, &g)?.to_device(x[0].device()))])
+            },
+        );
+        Tensor::op_on(self.device(), y.0.buf.clone(), y.0.shape.clone(), self.dtype(), &[self], rule)
     }
     /// The `rows x cols` matrices that start at `at` of the last axis.
     fn matrix_at(&self, at: usize, rows: usize, cols: usize) -> Tensor {
@@ -752,6 +806,17 @@ impl Tensor {
             .reshape(&[batch, &[rows, cols]].concat())
     }
     fn solve_triangle(&self, b: &Tensor, how: Triangle) -> Tensor {
+        if !NO_GRAD.get() && (self.is_tracked() || b.is_tracked()) {
+            if how.right {
+                // `x a = b` is `a^T x^T = b^T`.
+                return t(&self.solve_triangle(&t(b), Triangle { right: false, transposed: !how.transposed, ..how }));
+            }
+            return if how.transposed {
+                t(self).solve_triangular(b, !how.upper, how.unit)
+            } else {
+                self.solve_triangular(b, how.upper, how.unit)
+            };
+        }
         by_type!(self, solve_triangles(self, b, how))
     }
 
@@ -799,7 +864,7 @@ impl Tensor {
             Tensor::host_f32(p, &[x.batch(), &[m, m]].concat()).to_device(self.device())
         };
 
-        let packed = x.on_cpu(both, move |lu, g| {
+        let packed = x.on_cpu(both, move |_, lu, g| {
             // With `m = n`: p l^-T (low(l^T gl) + up(gu u^T)) u^-T. The rest of a tall or wide
             // matrix is a function of its square part, whose gradient it adds to.
             let (l1, u1) = (lu.narrow(-2, 0, k), lu.narrow(-1, 0, k));
@@ -837,7 +902,7 @@ impl Tensor {
             if n > k {
                 out = Tensor::cat(&[&out, &square.solve_triangle(&wide, left)], -1);
             }
-            by_type!(out, move_rows(&out, &rows, true))
+            Ok(if NO_GRAD.get() { by_type!(out, move_rows(&out, &rows, true)) } else { rows_back(&out, &rows) })
         });
         let l = triangle(&packed.narrow(-1, 0, k), true);
         let u = triangle(&packed.narrow(-2, 0, k), false);
@@ -858,7 +923,7 @@ impl Tensor {
         } else {
             by_type!(x, factor_cholesky(&x))?
         };
-        let y = x.on_cpu(l, |l, g| {
+        let y = x.on_cpu(l, |_, l, g| {
             // l^-T low(l^T g) l^-1, half of the diagonal, made symmetric.
             let p = t(l).matmul(&g.tril(0));
             let p = (&p.tril(0) + &p.tril(-1)) * 0.5;
@@ -871,7 +936,7 @@ impl Tensor {
                 ..Default::default()
             };
             let s = l.solve_triangle(&l.solve_triangle(&p, left), right);
-            (&s + &t(&s)) * 0.5
+            Ok((&s + &t(&s)) * 0.5)
         });
         Ok(y.to_dtype(self.float_result()))
     }
@@ -884,7 +949,6 @@ impl Tensor {
         let x = self.to_float();
         let (_, m, n) = x.matrices("qr");
         let width = if reduced { m.min(n) } else { m };
-        let from = x.detach();
         let ty = self.float_result();
         let ours = blocked::qr(&x);
         if let Some((q, r)) = &ours
@@ -899,7 +963,7 @@ impl Tensor {
         let both = (ours.map(joined))
             .or_else(|| vendor_qr(&x))
             .unwrap_or_else(|| by_type!(x, factor_qr(&x, width)));
-        let both = x.on_cpu(both, move |y, g| {
+        let both = x.on_cpu(both, move |from, y, g| {
             assert!(width <= n, "no gradient for the full QR factorization of a tall matrix, {m} x {n}: use the reduced one");
             let q = y.matrix_at(0, m, width);
             let r = y.matrix_at(m * width, width, n).narrow(-1, 0, n.min(width));
@@ -915,10 +979,10 @@ impl Tensor {
             let e = &e.triu(0) + &t(&e.triu(1));
             let how = Triangle { upper: true, transposed: true, right: true, ..Default::default() };
             let out = r.solve_triangle(&(&gq + &q.matmul(&e)), how);
-            match rest {
+            Ok(match rest {
                 Some(gr) => Tensor::cat(&[&out, &q.matmul(&gr)], -1),
                 None => out,
-            }
+            })
         });
         let q = both.matrix_at(0, m, width);
         (
@@ -940,7 +1004,7 @@ impl Tensor {
         let k = m.min(n);
         let small = || Some(small::svd(&x)?.reshape(&[x.batch(), &[k * (m + 1 + n)]].concat()));
         let all = small().unwrap_or_else(|| by_type!(x, factor_svd(&x)));
-        let all = x.on_cpu(all, move |y, g| {
+        let all = x.on_cpu(all, move |_, y, g| {
             let part = |y: &Tensor| {
                 (
                     y.matrix_at(0, m, k),
@@ -952,7 +1016,15 @@ impl Tensor {
             // u ((skew(u^T gu) / e) s + s (skew(vt gvt^T) / e) + diag(gs)) vt, and what is outside
             // of the spaces of `u` and `v`. e = s_j^2 - s_i^2.
             let e = &s.square() - &t(&s.square());
+            let recording = !NO_GRAD.get();
+            let e = if recording { apart(&e, "svd")? } else { e };
+            if recording && m != n && s.to_vec_f64().contains(&0.0) {
+                return Err(unsupported("svd of a matrix without full rank that is not square"));
+            }
             let over = |a: Tensor, b: &Tensor| {
+                if recording {
+                    return &a / b;
+                }
                 // 0 / 0 is what somebody who only uses `s` gets with equal values.
                 (&a / b).keep(&a.ne(0.0))
             };
@@ -971,7 +1043,7 @@ impl Tensor {
                 let rest = &gvt - &gvt.matmul(&v).matmul(&vt);
                 out = &out + &u.matmul(&over(rest, &t(&s)));
             }
-            out
+            Ok(out)
         });
         let ty = self.float_result();
         let s = all.narrow(-1, m * k, k);
@@ -1040,14 +1112,21 @@ impl Tensor {
             let x = solve_factored(&lu, &rows, &b, false).to_device(self.device());
             (lu, rows, x)
         };
-        let x = a.recorded(&x, &[&a, &b], move |inputs, x, g| {
+        let once = move |inputs: &[Tensor], x: &Tensor, g: &Tensor| {
             let lu = lu.to_device(&Device::cpu());
             // b's is a^-T g, and a's is minus that times x^T.
             let gb = solve_factored(&lu, &rows, &g.to_device(&Device::cpu()), true)
                 .to_device(g.device());
             let ga = inputs[0].0.requires_grad.then(|| gb.matmul(&t(x)).neg());
             vec![ga, Some(gb)]
-        });
+        };
+        let linked = |inputs: &[Tensor], x: &Tensor, g: &Tensor| {
+            let gb = t(&inputs[0]).solve(g)?;
+            let ga = inputs[0].is_tracked().then(|| gb.matmul(&t(x)).neg());
+            Ok(vec![ga, Some(gb)])
+        };
+        let (buf, shape) = (x.0.buf.clone(), x.0.shape.clone());
+        let x = Tensor::op_on(a.device(), buf, shape, a.dtype(), &[&a, &b], Linked(once, linked));
         Ok(x.to_dtype(dtype))
     }
 
@@ -1080,7 +1159,7 @@ impl Tensor {
             }
             solve_factored(&lu, &rows, &eye(), false).to_device(self.device())
         };
-        let y = x.recorded(&y, &[&x], |_, y, g| {
+        let y = x.twice(&y, &[&x], |_, y, g| {
             // -y^T g y^T
             vec![Some(t(y).matmul(g).matmul(&t(y)).neg())]
         });
@@ -1116,21 +1195,24 @@ impl Tensor {
             return d.to_dtype(self.float_result());
         }
         let (lu, rows) = packed_lu(&x);
-        let original = x.detach();
         fn values<T: Real>(lu: &Tensor, rows: &[usize]) -> (Tensor, bool) {
             let (d, regular) = determinants::<T>(lu, rows);
             (T::tensor(d, lu.batch()), regular.iter().all(|r| *r))
         }
         let (d, regular) = by_type!(lu, values(&lu, &rows));
-        let y = x.on_cpu(d, move |d, g| {
+        let y = x.on_cpu(d, move |original, d, g| {
             let scale = |by: &Tensor| by.reshape(&[by.shape(), &[1, 1]].concat());
+            if !NO_GRAD.get() {
+                let x = original.to_device(&Device::cpu());
+                return Ok(if regular { &t(&x.inverse()?) * &scale(&(g * d)) } else { &cofactors(&x)? * &scale(g) });
+            }
             if regular {
                 // The cofactors are det(a) a^-T.
                 let lu = lu.to_device(&Device::cpu());
                 let eye = Tensor::eye(n, d.device())
                     .to_dtype(d.dtype())
                     .expand(lu.shape());
-                return &solve_factored(&lu, &rows, &eye, true) * &scale(&(g * d));
+                return Ok(&solve_factored(&lu, &rows, &eye, true) * &scale(&(g * d)));
             }
             // From a = u s v^T they are det(u) det(v) u diag(products of the other s) v^T.
             let (u, s, vt) = original.to_device(&Device::cpu()).svd();
@@ -1141,7 +1223,7 @@ impl Tensor {
             let others: Vec<Tensor> = others.collect();
             let others = Tensor::cat(&others.iter().collect::<Vec<_>>(), -1).unsqueeze(-2);
             let sign = (&u.det() * &vt.det()).round();
-            &(&u * &others).matmul(&vt) * &scale(&(g * &sign))
+            Ok(&(&u * &others).matmul(&vt) * &scale(&(g * &sign)))
         });
         y.to_dtype(self.float_result())
     }
@@ -1168,7 +1250,7 @@ impl Tensor {
             strides,
         };
         let back = view.clone();
-        self.gather(view, move |x, g| g.place(&back, x.shape()))
+        self.gather_rule::<TWICE>(view, move |x, g| g.place(&back, x.shape()))
     }
     /// The sum of the diagonal of matrices, `[..]`.
     pub fn trace(&self) -> Tensor {
@@ -1212,7 +1294,7 @@ impl Tensor {
         let d = MatMul { batch: 1, m: 1, k: self.len(), n: 1, ta: false, tb: false };
         let buf = self.device().0.matmul(&self.0.buf, &rhs.0.buf, d);
         profile::work(2 * d.k, 8 * d.k);
-        Tensor::op(buf, vec![], &[self, rhs], |x, _, g| {
+        Tensor::second(buf, vec![], &[self, rhs], |x, _, g| {
             vec![x[0].0.requires_grad.then(|| g * &x[1]), x[1].0.requires_grad.then(|| g * &x[0])]
         })
     }
