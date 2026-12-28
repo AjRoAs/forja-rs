@@ -6,7 +6,7 @@ Escrito el 28-12-2026 sobre `9388cbd`. Es una propuesta: nada está en marcha y 
 
 | Etapa | Qué da | Depende de | Riesgo | Tiempo del agente |
 |---|---|---|---|---|
-| [1. Funciones que faltan](#1-funciones-que-faltan) | Unas 70 funciones de PyTorch | — | Bajo | 2-3 h |
+| [1. Funciones que faltan](#1-funciones-que-faltan) ✅ | Unas 70 funciones de PyTorch | — | Bajo | 2-3 h |
 | [2. Exportar a ONNX](#2-exportar-a-onnx) ✅ | Usar en otros programas los modelos de forja-rs | — | Bajo | 2-3 h |
 | [3. Segundas derivadas](#3-segundas-derivadas) | Hessianos, `jvp`, penalización del gradiente | — | **Alto** | 3-6 h |
 | [4. Entrenamiento](#4-entrenamiento) | QAT, Adam de 8 bits, EMA, ajustar modelos ONNX, capas y optimizadores | 1 | Medio | 4-7 h |
@@ -29,6 +29,14 @@ Las etapas 1, 2 y 3 son independientes. La recomendación es hacerlas en ese ord
 - Al cerrar una etapa se actualizan este archivo, COMPARATIVA y PENDIENTE.
 
 ## 1. Funciones que faltan
+
+**Hecha** el 28-12-2026. `tests/more_ops.rs` compara los resultados y los gradientes con PyTorch en los 7 dispositivos. Límites en [PENDIENTE.md](PENDIENTE.md#álgebra-lineal-señal-y-visión-lo-que-falta).
+
+- **Nombres distintos de PyTorch:** `masked_scatter` ya existía como `mask_scatter`; `fftn` es `dft_axes`; `repeat_interleave` con una lista es `repeat_each`; `reshape` con -1 es `reshape_infer`.
+- **Tolerancias:** 1e-5 del mayor valor en `f32` (5e-5 donde el gradiente lleva una inversa al cuadrado o una diferencia de autovalores) y 1e-11 en `f64`. Las especiales se miran además elemento a elemento. `i0` e `i1` admiten `2|x|` unidades más, porque Vulkan permite a su exponencial un error de `3 + 2|x|`.
+- **Donde PyTorch no es la referencia:** su `trigamma` se aparta 5e-10 del valor exacto y su `gammainc`, 2e-10 (comprobado con 40 cifras). Se usan su función zeta y SciPy.
+
+Lo que sigue es el plan tal como se escribió.
 
 En `src/tensor/`. Las del primer grupo se componen con operaciones que ya existen.
 

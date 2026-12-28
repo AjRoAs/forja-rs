@@ -23,6 +23,8 @@ mod conv;
 mod conv_grad;
 #[path = "tensor/channels.rs"]
 mod channels;
+#[path = "tensor/combine.rs"]
+mod combine;
 #[path = "tensor/create.rs"]
 mod create;
 #[path = "tensor/custom.rs"]
@@ -77,12 +79,16 @@ mod resize;
 mod resample;
 #[path = "tensor/sample.rs"]
 mod sample;
+#[path = "tensor/search.rs"]
+mod search;
 #[path = "tensor/sequence.rs"]
 mod sequence;
 #[path = "tensor/signal.rs"]
 mod signal;
 #[path = "tensor/slice.rs"]
 mod slice;
+#[path = "tensor/special.rs"]
+mod special;
 #[path = "tensor/stats.rs"]
 mod stats;
 #[path = "tensor/train.rs"]
@@ -99,6 +105,7 @@ pub use logic::Operand;
 pub use read::{PrintOptions, Tolerance, set_print_options};
 pub use resize::{Coordinates, Interpolation, Nearest, Resize};
 pub use sample::{GridMode, GridPadding, RoiAlign};
+pub use search::Between;
 pub use signal::Stft;
 pub use slice::{PadMode, Slice};
 use positions::Index;

@@ -144,6 +144,43 @@ impl Tensor {
         y.reshape(&shape).permute(&back)
     }
 
+    /// [`Tensor::dft`] along several axes: `torch.fft.fftn` and its relatives. `lengths` has one for each
+    /// axis. With `onesided` only the last of `axes` is cut in half, or, with `inverse`, is the one that
+    /// becomes real again.
+    pub fn dft_axes(&self, axes: &[isize], lengths: Option<&[usize]>, inverse: bool, onesided: bool) -> Tensor {
+        assert!(!axes.is_empty() && lengths.is_none_or(|l| l.len() == axes.len()), "dft over {axes:?} with {lengths:?}");
+        let axes: Vec<isize> = axes.iter().map(|&a| self.axis(a) as isize).collect();
+        let last = axes.len() - 1;
+        let one = |x: Tensor, i: usize| x.dft(axes[i], lengths.map(|l| l[i]), inverse, onesided && i == last);
+        // The real side comes first going, and last coming back.
+        if inverse { (0..=last).fold(self.clone(), one) } else { (0..=last).rev().fold(self.clone(), one) }
+    }
+    /// The real transform of a signal that is its own mirrored conjugate, given by its first half `[.., 2]`:
+    /// `torch.fft.hfft`, `length` samples along `axis`, by default `2 (bins - 1)`.
+    pub fn hfft(&self, axis: isize, length: Option<usize>) -> Tensor {
+        let n = length.unwrap_or_else(|| 2 * self.shape()[self.axis(axis)].saturating_sub(1));
+        self.conjugate().dft(axis, Some(n), true, true).mul_f64(n as f64)
+    }
+    /// The inverse of [`Tensor::hfft`]: from a real signal `[.., 1]`, the first half of a complex one.
+    pub fn ihfft(&self, axis: isize, length: Option<usize>) -> Tensor {
+        let n = length.unwrap_or_else(|| self.shape()[self.axis(axis)]);
+        self.dft(axis, Some(n), false, true).conjugate().mul_f64(1.0 / n as f64)
+    }
+    fn conjugate(&self) -> Tensor {
+        assert_eq!(self.shape().last(), Some(&2), "complex numbers are [.., 2], got {:?}", self.shape());
+        Tensor::cat(&[&self.narrow(-1, 0, 1), &self.narrow(-1, 1, 1).neg()], -1)
+    }
+    /// The frequencies of a DFT along `axes` with 0 in the middle, instead of first.
+    pub fn fftshift(&self, axes: &[isize]) -> Tensor {
+        let half: Vec<isize> = axes.iter().map(|&a| (self.shape()[self.axis(a)] / 2) as isize).collect();
+        self.roll(&half, axes)
+    }
+    /// Undoes [`Tensor::fftshift`].
+    pub fn ifftshift(&self, axes: &[isize]) -> Tensor {
+        let half: Vec<isize> = axes.iter().map(|&a| -((self.shape()[self.axis(a)] / 2) as isize)).collect();
+        self.roll(&half, axes)
+    }
+
     /// Short-time Fourier transform of real signals `[batch, len]`: frames of `frame` samples
     /// every `step`, each multiplied by `window` if given, as `[batch, frames, bins, 2]`. No
     /// padding is added; `onesided` keeps `frame / 2 + 1` bins. [`Tensor::stft_with`] has more
@@ -476,6 +513,22 @@ impl Tensor {
     }
     pub fn blackman_window(n: usize, periodic: bool, device: &Device) -> Tensor {
         Tensor::cosine_window(n, periodic, &[0.42, -0.5, 0.08], device)
+    }
+    /// The triangle from 0 to 1 and back.
+    pub fn bartlett_window(n: usize, periodic: bool, device: &Device) -> Tensor {
+        Tensor::window(n, periodic, |x| 1.0 - x.abs(), device)
+    }
+    /// The window of Kaiser, narrower the larger `beta` is; PyTorch's default is 12.
+    pub fn kaiser_window(n: usize, periodic: bool, beta: f64, device: &Device) -> Tensor {
+        let top = super::special::bessel(0, beta);
+        let at = |x: f64| super::special::bessel(0, beta * libm::sqrt((1.0 - x * x).max(0.0))) / top;
+        Tensor::window(n, periodic, at, device)
+    }
+    /// `f` from -1 to 1. A window of one sample is 1.
+    fn window(n: usize, periodic: bool, f: impl Fn(f64) -> f64, device: &Device) -> Tensor {
+        let span = if periodic { n } else { n.saturating_sub(1) }.max(1) as f64;
+        let at = |i: usize| if n == 1 { 1.0 } else { f(2.0 * i as f64 / span - 1.0) as f32 };
+        Tensor::from_vec((0..n).map(at).collect(), &[n], device)
     }
     /// The generalized cosine window `sum_k a[k] cos(2 pi k i / N)`, with `N` = `n` if periodic,
     /// else `n - 1`: Hann is `[0.5, -0.5]`. A window of one sample is 1, as in PyTorch and SciPy.

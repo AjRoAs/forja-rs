@@ -230,7 +230,7 @@ impl Writer {
         }
         for (i, &v) in g.inputs.iter().enumerate() {
             let dims = g.input_dims.get(i).cloned().or_else(|| sizes(g, v)).filter(|_| !g.unshaped.contains(&v));
-            out.message(11, self.info(&names[v], Some(g.values[v].dtype).filter(|_| !g.sequences.contains(&v)), dims.as_deref())?);
+            out.message(11, self.info(&names[v], (!g.sequences.contains(&v)).then_some(g.values[v].dtype), dims.as_deref())?);
         }
         for (i, (&v, end)) in g.outputs.iter().zip(&ends).enumerate() {
             let (dtype, dims) = match g.declared.get(i) {

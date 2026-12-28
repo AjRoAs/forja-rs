@@ -45,6 +45,8 @@ mod blocked {
 mod dense;
 #[path = "small.rs"]
 mod small;
+#[path = "systems.rs"]
+mod systems;
 use dense::{Mat, Real, Triangle};
 
 /// Calls a function generic in the element type with that of a tensor.

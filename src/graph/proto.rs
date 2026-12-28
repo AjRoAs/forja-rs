@@ -208,7 +208,11 @@ mod tests {
         let mut minus = Message::default();
         minus.int(1, -1);
         assert_eq!(minus.0.len(), 11);
-        fields(&minus.0, |_, f| Ok(assert_eq!(f.int(), -1))).unwrap();
+        let check = |_, f: Field| {
+            assert_eq!(f.int(), -1);
+            Ok(())
+        };
+        fields(&minus.0, check).unwrap();
         assert!(fields(&msg[..msg.len() - 1], |_, _| Ok(())).is_err());
     }
 }

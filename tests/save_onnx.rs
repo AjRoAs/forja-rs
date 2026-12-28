@@ -88,7 +88,7 @@ fn weights_keep_their_names_and_may_go_apart() {
     let size = |name: &str| std::fs::metadata(folder.0.join(name)).unwrap().len();
     assert_eq!(size("apart.onnx.data"), 20 * 30 * 4);
     assert!(size("apart.onnx") < size("whole.onnx") - 2000);
-    let want = &f(&[x.clone()])[0];
+    let want = &f(std::slice::from_ref(&x))[0];
     for path in [whole, apart.clone()] {
         let back = Graph::load_onnx(path).unwrap();
         let names: Vec<&str> = back.values.iter().filter(|v| v.data.is_some()).map(|v| v.name.as_str()).collect();
@@ -165,13 +165,13 @@ fn inputs_of_every_type() {
     for t in [DType::F16, DType::BF16, DType::F64, DType::I64, DType::U8, DType::I8, DType::I16, DType::U16, DType::Bool] {
         let x = Tensor::from_vec(values.clone(), &[2, 3], &d).to_dtype(t);
         let f = |x: &[Tensor]| vec![&(&x[0].to_dtype(DType::F32) * 3.0) + 1.0];
-        for g in [Capture::new().run(&[x.clone()], f), Capture::new().any_batch().run(&[x.clone()], f)] {
+        for g in [Capture::new().run(std::slice::from_ref(&x), f), Capture::new().any_batch().run(std::slice::from_ref(&x), f)] {
             let g = Graph::from_onnx_bytes(&g.unwrap().to_onnx_bytes().unwrap()).unwrap();
             assert_eq!(g.values[g.inputs[0]].dtype, t);
             let g = g.specialize(&[&[2, 3]]).unwrap();
             for d in devices() {
                 let got = Session::new(&g, &d).unwrap().run(&[x.to_device(&d)]).unwrap();
-                near(&got[0], &f(&[x.clone()])[0], 0.0);
+                near(&got[0], &f(std::slice::from_ref(&x))[0], 0.0);
             }
         }
     }
@@ -251,7 +251,7 @@ fn a_program_brings_its_operators() {
     let x = Tensor::randn(&[1, 1, 28, 28], &mut Rng::new(3), &Device::cpu());
     let shapes: [&[usize]; 1] = [&[1, 1, 28, 28]];
     let own = Graph::load_onnx(data().join("mnist-12/model.onnx")).unwrap();
-    let want = &Session::new(&own.specialize(&shapes).unwrap().optimized(), &Device::cpu()).unwrap().run(&[x.clone()]).unwrap()[0];
+    let want = &Session::new(&own.specialize(&shapes).unwrap().optimized(), &Device::cpu()).unwrap().run(std::slice::from_ref(&x)).unwrap()[0];
     let mut g = with_unknown();
     let e = g.specialize(&shapes).unwrap_err();
     assert!(e.to_string().contains("com.example.Pool"), "{e}");

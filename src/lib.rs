@@ -29,6 +29,7 @@ pub mod calibrate;
 #[cfg(feature = "std")]
 pub mod collective;
 mod device;
+pub mod distribution;
 mod dtype;
 mod failure;
 #[cfg(feature = "std")]
@@ -78,7 +79,7 @@ pub use shard::Sharding;
 pub use tensor::autocast::autocast;
 pub use tensor::{custom, loss};
 pub use tensor::{
-    ConvOptions, Coordinates, Grads, GridMode, GridPadding, Interpolation, Nearest, Nms, Operand, PadMode,
+    Between, ConvOptions, Coordinates, Grads, GridMode, GridPadding, Interpolation, Nearest, Nms, Operand, PadMode,
     PoolOptions, PrintOptions, Resize, RoiAlign, ScatterReduce, Slice, Stft, Tensor, Tolerance, Unique, no_grad,
     set_print_options,
 };

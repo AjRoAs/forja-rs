@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// `count` numbers from `start` to `end`, from the nearest end so that both are exact.
+fn line(start: f32, end: f32, count: usize) -> impl Iterator<Item = f64> {
+    let (start, end) = (f64::from(start), f64::from(end));
+    let step = (end - start) / count.saturating_sub(1).max(1) as f64;
+    (0..count).map(move |i| if 2 * i < count { start + step * i as f64 } else { end - step * (count - 1 - i) as f64 })
+}
+
 impl Tensor {
     /// `start`, `start + step`... up to but without `end`, as `I32`. The step may be negative.
     pub fn arange(start: i32, end: i32, step: i32, device: &Device) -> Tensor {
@@ -18,6 +25,16 @@ impl Tensor {
             .map(|i| (start as i64 + i * step as i64) as i32)
             .collect();
         Tensor::from_i32(values, &[count as usize], device)
+    }
+    /// `count` numbers from `start` to `end`, both included, at equal distances.
+    pub fn linspace(start: f32, end: f32, count: usize, device: &Device) -> Tensor {
+        let v = line(start, end, count).map(|x| x as f32).collect();
+        Tensor::from_vec(v, &[count], device)
+    }
+    /// `base` to the power of each number of [`Tensor::linspace`].
+    pub fn logspace(start: f32, end: f32, count: usize, base: f64, device: &Device) -> Tensor {
+        let v = line(start, end, count).map(|x| libm::pow(base, x) as f32).collect();
+        Tensor::from_vec(v, &[count], device)
     }
     /// The identity matrix of `n` rows.
     pub fn eye(n: usize, device: &Device) -> Tensor {

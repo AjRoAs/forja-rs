@@ -103,6 +103,72 @@ fn search_sums(weights: &[f32], classes: usize, draws: usize, rng: &mut Rng) -> 
     out
 }
 
+/// In (0, 1), with the 53 bits of an `f64`.
+fn open(rng: &mut Rng) -> f64 {
+    ((rng.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+}
+fn normal(rng: &mut Rng) -> f64 {
+    libm::sqrt(-2.0 * libm::log(open(rng))) * libm::cos(std::f64::consts::TAU * open(rng))
+}
+
+/// By the method of Marsaglia and Tsang.
+fn standard_gamma(a: f64, rng: &mut Rng) -> f64 {
+    if !(a > 0.0 && a.is_finite()) {
+        return if a == 0.0 { 0.0 } else { f64::NAN };
+    }
+    if a < 1.0 {
+        // In logarithms, because the power underflows for a small concentration.
+        let power = libm::log(open(rng)) / a;
+        return libm::exp(libm::log(standard_gamma(a + 1.0, rng)) + power);
+    }
+    let d = a - 1.0 / 3.0;
+    let c = 1.0 / libm::sqrt(9.0 * d);
+    loop {
+        let x = normal(rng);
+        let v = 1.0 + c * x;
+        if v > 0.0 {
+            let v = v * v * v;
+            if libm::log(open(rng)) < 0.5 * x * x + d - d * v + d * libm::log(v) {
+                return d * v;
+            }
+        }
+    }
+}
+
+fn poisson(mean: f64, rng: &mut Rng) -> f64 {
+    if !(mean >= 0.0 && mean.is_finite()) {
+        return f64::NAN;
+    }
+    if mean < 10.0 {
+        let (least, mut product, mut count) = (libm::exp(-mean), open(rng), 0.0);
+        while product > least {
+            product *= open(rng);
+            count += 1.0;
+        }
+        return count;
+    }
+    // Transformed rejection: Hoermann's PTRS.
+    let log = libm::log(mean);
+    let b = 0.931 + 2.53 * libm::sqrt(mean);
+    let a = -0.059 + 0.02483 * b;
+    let inverse = 1.1239 + 1.1328 / (b - 3.4);
+    let sure = 0.9277 - 3.6224 / (b - 2.0);
+    loop {
+        let (u, v) = (open(rng) - 0.5, open(rng));
+        let us = 0.5 - u.abs();
+        let k = libm::floor((2.0 * a / us + b) * u + mean + 0.43);
+        if us >= 0.07 && v <= sure {
+            return k;
+        }
+        if k < 0.0 || (us < 0.013 && v > us) {
+            continue;
+        }
+        if libm::log(v * inverse / (a / (us * us) + b)) <= k * log - mean - libm::lgamma(k + 1.0) {
+            return k;
+        }
+    }
+}
+
 impl Tensor {
     fn drawn(what: Draw, seed: u64, of: [f32; 2], shape: &[usize], device: &Device) -> Tensor {
         let len = numel(shape);
@@ -143,6 +209,44 @@ impl Tensor {
     /// Standard normal, from `seed` alone.
     pub fn normal_seeded(shape: &[usize], seed: u64, device: &Device) -> Tensor {
         Tensor::drawn(Draw::Normal, seed, [0.0, 1.0], shape, device)
+    }
+
+    /// Integers from `lo` up to but without `hi`, all as likely, as `I32`. Drawn on the host.
+    pub fn randint(lo: i32, hi: i32, shape: &[usize], rng: &mut Rng, device: &Device) -> Tensor {
+        assert!(lo < hi, "integers from {lo} up to {hi}");
+        let (mut own, span) = (Rng::new(rng.next_u64()), (hi as i64 - lo as i64) as usize);
+        let v = (0..numel(shape)).map(|_| (lo as i64 + own.below(span) as i64) as i32).collect();
+        Tensor::from_i32(v, shape, device)
+    }
+    /// The numbers below `n` in any order, as `I32`. Drawn on the host.
+    pub fn randperm(n: usize, rng: &mut Rng, device: &Device) -> Tensor {
+        let mut v: Vec<i32> = (0..i32::try_from(n).expect("numbers of 32 bits")).collect();
+        Rng::new(rng.next_u64()).shuffle(&mut v);
+        Tensor::from_i32(v, &[n], device)
+    }
+    /// The standard distribution of Gumbel: the class with the largest logit plus one of these is a draw
+    /// from their softmax.
+    pub fn gumbel(shape: &[usize], rng: &mut Rng, device: &Device) -> Tensor {
+        // 0 would give an infinity.
+        let u = Tensor::uniform(shape, 0.0, 1.0, rng, device).maximum(1.0 / (1u32 << 25) as f32);
+        u.ln().neg().ln().neg()
+    }
+    /// How many events happen, for each element as the mean: a draw from its Poisson distribution, in the
+    /// type of the tensor. Drawn on the host.
+    pub fn poisson(&self, rng: &mut Rng) -> Tensor {
+        self.sampled(rng, poisson)
+    }
+    /// A draw from the gamma distribution with each element as its concentration, and rate 1. Drawn on the
+    /// host, and without a gradient.
+    pub fn standard_gamma(&self, rng: &mut Rng) -> Tensor {
+        self.sampled(rng, standard_gamma)
+    }
+    fn sampled(&self, rng: &mut Rng, f: fn(f64, &mut Rng) -> f64) -> Tensor {
+        let x = self.detach().to_float();
+        let mut own = Rng::new(rng.next_u64());
+        let v = x.to_vec_f64().into_iter().map(|p| f(p, &mut own)).collect();
+        let ty = if self.dtype().is_float() { self.dtype() } else { x.dtype() };
+        Tensor::from_f64(v, self.shape(), &Device::cpu()).to_dtype(ty).to_device(self.device())
     }
 
     /// `count` classes drawn, with repetition, for each row of weights along the last axis, which
