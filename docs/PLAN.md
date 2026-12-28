@@ -7,7 +7,7 @@ Escrito el 28-12-2026 sobre `9388cbd`. Es una propuesta: nada está en marcha y 
 | Etapa | Qué da | Depende de | Riesgo | Tiempo del agente |
 |---|---|---|---|---|
 | [1. Funciones que faltan](#1-funciones-que-faltan) | Unas 70 funciones de PyTorch | — | Bajo | 2-3 h |
-| [2. Exportar a ONNX](#2-exportar-a-onnx) | Usar en otros programas los modelos de forja-rs | — | Bajo | 2-3 h |
+| [2. Exportar a ONNX](#2-exportar-a-onnx) ✅ | Usar en otros programas los modelos de forja-rs | — | Bajo | 2-3 h |
 | [3. Segundas derivadas](#3-segundas-derivadas) | Hessianos, `jvp`, penalización del gradiente | — | **Alto** | 3-6 h |
 | [4. Entrenamiento](#4-entrenamiento) | QAT, Adam de 8 bits, EMA, ajustar modelos ONNX, capas y optimizadores | 1 | Medio | 4-7 h |
 | [5. Pesos y LLM](#5-pesos-y-llm) | Mapear archivos, MoE, Mamba, servidor completo | — | Medio | 4-7 h |
@@ -44,6 +44,8 @@ En `src/tensor/`. Las del primer grupo se componen con operaciones que ya existe
 **Ojo:** el gradiente de `eigh` no existe con autovalores repetidos; se documenta como en PyTorch.
 
 ## 2. Exportar a ONNX
+
+**Hecha** el 28-12-2026: [cómo se usa y qué se comprobó](BACKENDS.md#guardarlos-como-onnx). Lo que sigue es el plan tal como se escribió.
 
 `Graph::capture` ya graba un modelo con operadores de ONNX (`src/graph/capture.rs`). Falta escribir el archivo: `src/graph/proto.rs` solo lee.
 

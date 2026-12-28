@@ -1,5 +1,5 @@
-//! The protobuf wire format, only as far as reading ONNX and SentencePiece files needs: varints, fixed 32 and 64-bit
-//! values and length-delimited fields. Unknown fields are skipped.
+//! The protobuf wire format, only as far as ONNX and SentencePiece files need: varints, fixed 32 and 64-bit
+//! values and length-delimited fields. Unknown fields are skipped. [`Message`] writes what ONNX files need.
 
 use crate::{Error, Result};
 
@@ -124,6 +124,50 @@ pub fn fields<'a>(
     Ok(())
 }
 
+/// A message being written, field by field.
+#[derive(Default)]
+pub struct Message(pub Vec<u8>);
+
+impl Message {
+    fn varint(&mut self, mut v: u64) {
+        while v >= 0x80 {
+            self.0.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        self.0.push(v as u8);
+    }
+    pub fn int(&mut self, number: u32, v: i64) {
+        self.varint((number as u64) << 3);
+        self.varint(v as u64);
+    }
+    pub fn float(&mut self, number: u32, v: f32) {
+        self.varint((number as u64) << 3 | 5);
+        self.0.extend(v.to_le_bytes());
+    }
+    pub fn bytes(&mut self, number: u32, v: &[u8]) {
+        self.varint((number as u64) << 3 | 2);
+        self.varint(v.len() as u64);
+        self.0.extend(v);
+    }
+    pub fn string(&mut self, number: u32, v: &str) {
+        self.bytes(number, v.as_bytes());
+    }
+    pub fn message(&mut self, number: u32, v: Message) {
+        self.bytes(number, &v.0);
+    }
+    /// A repeated integer field, packed.
+    pub fn ints(&mut self, number: u32, v: impl IntoIterator<Item = i64>) {
+        let mut packed = Message::default();
+        v.into_iter().for_each(|x| packed.varint(x as u64));
+        self.message(number, packed);
+    }
+    /// A repeated `float` field, packed.
+    pub fn floats(&mut self, number: u32, v: &[f32]) {
+        let packed: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.bytes(number, &packed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +198,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, [1, 2, 3, 4, 5]);
+        let mut same = Message::default();
+        same.int(1, 300);
+        same.string(2, "hi");
+        same.float(3, 1.5);
+        same.ints(4, [1, 2, 150]);
+        assert_eq!(same.0, msg[..msg.len() - 9]);
+        // Negative numbers take ten bytes, as in any protobuf.
+        let mut minus = Message::default();
+        minus.int(1, -1);
+        assert_eq!(minus.0.len(), 11);
+        fields(&minus.0, |_, f| Ok(assert_eq!(f.int(), -1))).unwrap();
         assert!(fields(&msg[..msg.len() - 1], |_, _| Ok(())).is_err());
     }
 }

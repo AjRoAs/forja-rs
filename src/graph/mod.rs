@@ -17,6 +17,7 @@
 mod blocked;
 pub(crate) mod capture;
 mod control;
+mod custom;
 pub(crate) mod flatbuffer;
 mod integer;
 mod onnx;
@@ -24,10 +25,13 @@ mod ops;
 mod optimize;
 pub(crate) mod proto;
 mod run;
+mod save;
 mod session;
 mod split;
 pub(crate) mod tflite;
 
+pub use capture::Capture;
+pub use custom::Custom;
 pub use integer::QuantConst;
 pub use optimize::Report;
 pub use session::{Item, Part, Session};
@@ -172,6 +176,8 @@ pub enum Attr {
     Tensor(Arc<Const>),
     /// The body of `If`, `Loop`, `Scan` and the like.
     Graph(Arc<Body>),
+    /// What [`Graph::set_operator`] put in place of the operator.
+    Custom(Arc<Custom>),
 }
 
 /// A subgraph. The values it takes from the graphs around it are inputs of its node, after the
@@ -303,12 +309,17 @@ pub struct Graph {
     pub outputs: Vec<usize>,
     /// Sizes the file declares for each input; `None` for a named or missing size.
     pub input_dims: Vec<Vec<Option<usize>>>,
-    /// Inputs that are sequences or optional values, not tensors.
+    /// Inputs that are sequences, optional values or text, not tensors of numbers.
     pub sequences: Vec<usize>,
     /// Types and sizes the file declares for each output; empty if there is no file.
     pub declared: Vec<Declared>,
+    /// Inputs and outputs for which the file says nothing about the shape, not even how many axes.
+    /// Their sizes above are empty, like those of one with no axes.
+    pub unshaped: Vec<usize>,
     /// Version of the default ONNX operator set, which changes some operators.
     pub opset: i64,
+    /// Versions of the other sets the file uses, by domain.
+    pub domains: BTreeMap<String, i64>,
 }
 
 impl Graph {

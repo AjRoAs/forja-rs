@@ -269,15 +269,14 @@ Arreglado en `main`:
 - clippy limpio.
 - PARIDAD-BURN al día.
 
-## Grafos: tamaños dinámicos, operadores del usuario y exportar a ONNX
+## Grafos: tamaños dinámicos
 
 `t_71b25600`
 
 **Huecos:**
-- **Tamaños dinámicos.** Una `Session` queda atada a las formas de `Graph::specialize`. El código de burn-onnx lee los tamaños al ejecutar.
-- **Operadores del usuario.** El importador rechaza todo operador fuera de sus listas. burn-onnx permite registrar uno propio o sustituir uno de serie (`register_custom_op`, `register_op_override`). Hay que conectar `custom::register` al importador.
-- **Guardar un grafo capturado.** `Graph` no se serializa y no hay escritor de ONNX. Burn tiene `GraphIr` serializable y `OnnxExporter`, con ejes dinámicos.
-- **Tipos al capturar.** `Graph::capture` solo acepta entradas F32 e I32.
+- **Tamaños dinámicos.** Una `Session` queda atada a las formas de `Graph::specialize`. El código de burn-onnx lee los tamaños al ejecutar. Al guardar un modelo solo el lote puede quedar libre (`Capture::any_batch`).
+
+Hecho en la etapa 2 de [PLAN.md](PLAN.md): guardar en ONNX, operadores del usuario y entradas de cualquier tipo ([cómo se usa](BACKENDS.md#guardarlos-como-onnx)).
 
 Lo cubren otras tarjetas, que no deben duplicarse:
 - 64 bits en el importador: t_8197f778.
@@ -289,12 +288,12 @@ Arreglado en `main`:
 - `LpPool`/`GlobalLpPool` con `p` real (opset 1).
 - `Upsample` de opset 1.
 
-**Dónde tocar.** `src/graph/` (`run.rs`, `session.rs`, `onnx.rs`, `capture.rs`) y un escritor de protobuf nuevo junto a `proto.rs`.
+**Dónde tocar.** `src/graph/` (`run.rs`, `session.rs`, `onnx.rs`, `capture.rs`, `save.rs`).
 
 **Referencias.**
 - `examples/onnx_ops` sobre los 2228 tests de nodos.
 - Los modelos del model zoo con onnxruntime.
-- Un grafo exportado por forja debe pasar `onnx.checker` y dar lo mismo en onnxruntime.
+- `scripts/check_onnx_export.py` para lo que se guarda.
 
 **Hecho cuando:**
 - `onnx_ops` no pierde ningún test en cpu, gpu:0 ni cuda:0.

@@ -52,7 +52,7 @@ fn depends_on_data(n: &Node, constant: &dyn Fn(usize) -> bool) -> bool {
 
 /// Fails if forja lacks the operator of a node or of one in its subgraphs.
 fn check(n: &Node) -> Result<()> {
-    if !control::OPS.contains(&n.op.as_str()) && !ops::knows(n) {
+    if n.custom().is_none() && !control::OPS.contains(&n.op.as_str()) && !ops::knows(n) {
         return Err(err(n, format!("operator {} is not supported", n.op)));
     }
     n.bodies().flat_map(|b| &b.graph.nodes).try_for_each(check)
@@ -161,6 +161,11 @@ pub(crate) fn eval(n: &Node, ins: &Slots, opset: i64, dev: &Device) -> Result<Ve
             Some(_) => Err(Error::Format("a tensor is expected".into())),
         };
         let ins = ins.iter().map(tensor).collect::<Result<Vec<_>>>()?;
+        if let Some(custom) = n.custom() {
+            let ins: Vec<Option<Tensor>> = ins.into_iter().map(|v| Some(v?.t)).collect();
+            let out = custom.call(&ins)?;
+            return Ok(out.into_iter().map(|t| Slot::Tensor(Val::new(t))).collect());
+        }
         let c = Call {
             n,
             ins: &ins,

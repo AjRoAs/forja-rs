@@ -53,6 +53,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Recalcular activaciones (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
 | LoRA | ✅ en `Linear`, `Conv`, `Conv2d` y `Embedding`, también sobre pesos cuantizados (QLoRA), capa a capa o por grupos de nombres | ✅ con PEFT | ✅ LoRA y QLoRA, a todo el modelo o por grupos de parámetros |
 | Importar ONNX | ✅ modelos enteros en cualquier dispositivo o [repartidos entre varios](#un-modelo-onnx-repartido), con subgrafos, secuencias y funciones del archivo; todos los operadores que importa Burn. Sin cadenas de texto; el importador pasa los tipos de 64 bits a 32, también en CPU, y el modelo importado no se entrena | ❌ solo exporta | ✅ generando código Rust; el modelo se puede entrenar |
+| Guardar en ONNX | ✅ modelos escritos en forja-rs, con el lote libre y los pesos con su nombre ([detalle](BACKENDS.md#guardarlos-como-onnx)); los otros tamaños quedan fijos | ✅ con varios ejes libres | ✅ `OnnxExporter` |
 | Abrir cualquier formato con una sola función | ✅ `io::Weights`: safetensors, GGUF, `.pt` y `.bpk`, también partidos, cuantizando al leer con reglas por nombre | ❌ una función o biblioteca por formato | 🟡 `burn-store`: safetensors, `.pt` y `.bpk`, un tipo por formato |
 | safetensors | ✅ | ✅ con su librería | ✅ |
 | GGUF | ✅ lee y escribe | 🟡 lee, con `transformers`, pasando a `f32` | ❌ |

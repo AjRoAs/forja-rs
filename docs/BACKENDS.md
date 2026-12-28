@@ -185,6 +185,28 @@ let s = Session::new(&g, &Device::open("qnn")?)?;
 - **Qué da error**, en vez de un grafo que no es el modelo: leer valores calculados a mitad de camino (`item`, decidir según un resultado) y lo que no existe en ONNX (`erfc`, `atan2`, desplazamientos de bits y la mayoría de los gradientes).
 - **Comprobado** (`tests/capture.rs`): un transformer y una red convolucional con `BatchNorm` salen como **un solo programa** en QNN (emulador x86) y en OpenVINO (plugin de CPU), y 34 operaciones sueltas dan lo mismo desde el grafo que directamente en todos los dispositivos. Sin probar en una NPU real por esta vía.
 - **Los pesos en 16 bits o cuantizados** entran en el grafo ya convertidos a `f32`.
+- **Las entradas** pueden ser de cualquier tipo de 8 bits o más que exista en ONNX. Dentro se calcula en `F32` e `I32`.
+
+#### Guardarlos como ONNX
+
+```rust
+let g = Capture::new()
+    .inputs(&["image"]).outputs(&["scores"])
+    .weights(&model.params())           // los pesos conservan su nombre
+    .any_batch()                        // el primer eje admite cualquier tamaño
+    .run(&[x], |x| vec![model.forward(&x[0])])?;
+g.save_onnx("model.onnx")?;
+```
+
+- **`any_batch`** graba el modelo con tres tamaños de lote. Lo que crece con el lote se calcula en el grafo a partir de la entrada. Si cambia otra cosa (una media sobre el lote, el número de operaciones), da error en vez de un modelo falso. Para ejecutarlo en forja-rs hay que pasar antes por `specialize`.
+- **El resto de tamaños queda fijo.** Un LSTM se guarda desenrollado, para la longitud con que se grabó.
+- **Pesos aparte:** si no caben en el archivo (ONNX acaba en 2 GiB) van a `model.onnx.data`. `save_onnx_with` elige el límite. Probado con límites pequeños, no con un modelo de más de 2 GiB.
+- **Un ONNX leído se puede volver a guardar**, antes de `specialize`. Lo que forja-rs no lee tampoco lo guarda: texto, y secuencias como entrada o salida, dan error. Los pesos `F64` pierden las cifras que no caben en `f32`.
+- **Comprobado** con onnx 1.24 y onnxruntime 1.32 en CPU (`examples/onnx_export` y `scripts/check_onnx_export.py`): una red de convoluciones, un transformer y un LSTM bidireccional de dos capas pasan `onnx.checker` y dan lo mismo con lotes de 1, 3 y 4, con error máximo de 4,5e-7. De los 2228 tests de operadores se guardan 2169: 1630 dan los mismos bits que el original, 1 difiere (pesos `F64`) y 538 no los ejecuta onnxruntime tampoco sin pasar por forja-rs. Leídos otra vez por forja-rs, no se pierde ninguno.
+
+#### Operadores del programa
+
+`Graph::set_operator("com.example.Swirl", |node, inputs| ...)` calcula con código propio un operador que forja-rs no tiene, o sustituye uno que sí tiene, también dentro de bucles y ramas. Se llama antes de `specialize`. Ninguna optimización ni motor de NPU toca esos nodos, y al guardar recuperan su nombre.
 
 ### Modelos ONNX en CPU y GPU
 

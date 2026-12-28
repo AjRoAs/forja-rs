@@ -129,6 +129,10 @@ name = "onnx_quantized"
 required-features = ["std"]
 
 [[example]]
+name = "onnx_export"
+required-features = ["std"]
+
+[[example]]
 name = "profile"
 required-features = ["std"]
 
@@ -162,6 +166,10 @@ required-features = ["std"]
 
 [[test]]
 name = "capture"
+required-features = ["std"]
+
+[[test]]
+name = "save_onnx"
 required-features = ["std"]
 
 [[test]]

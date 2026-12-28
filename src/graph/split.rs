@@ -225,6 +225,8 @@ impl Graph {
             sequences: self.sequences.clone(),
             input_dims: Vec::new(),
             declared: Vec::new(),
+            unshaped: Vec::new(),
+            domains: self.domains.clone(),
             inputs,
             outputs,
             opset: self.opset,

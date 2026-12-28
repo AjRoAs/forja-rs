@@ -165,9 +165,17 @@ pub(crate) fn tensor(msg: &[u8], dir: Option<&Path>) -> Result<(String, Const)> 
     Ok((name, Const { dtype, shape, data }))
 }
 
-/// A `ValueInfoProto`: its name, type and sizes, and whether it is a tensor.
-fn value_info(msg: &[u8]) -> Result<(String, Declared, bool)> {
+/// A `ValueInfoProto`.
+struct Info {
+    name: String,
+    declared: Declared,
+    is_tensor: bool,
+    has_shape: bool,
+}
+
+fn value_info(msg: &[u8]) -> Result<Info> {
     let (mut name, mut elem, mut dims) = (String::new(), None, Vec::new());
+    let mut has_shape = false;
     fields(msg, |n, f| {
         match n {
             1 => name = f.string(),
@@ -177,19 +185,22 @@ fn value_info(msg: &[u8]) -> Result<(String, Declared, bool)> {
                     fields(f.bytes(), |n, f| {
                         match n {
                             1 => elem = Some(f.int()),
-                            2 => fields(f.bytes(), |n, f| {
-                                if n == 1 {
-                                    let mut d = None;
-                                    fields(f.bytes(), |n, f| {
-                                        if n == 1 {
-                                            d = Some(f.int() as usize);
-                                        }
-                                        Ok(())
-                                    })?;
-                                    dims.push(d);
-                                }
-                                Ok(())
-                            })?,
+                            2 => {
+                                has_shape = true;
+                                fields(f.bytes(), |n, f| {
+                                    if n == 1 {
+                                        let mut d = None;
+                                        fields(f.bytes(), |n, f| {
+                                            if n == 1 {
+                                                d = Some(f.int() as usize);
+                                            }
+                                            Ok(())
+                                        })?;
+                                        dims.push(d);
+                                    }
+                                    Ok(())
+                                })?
+                            }
                             _ => {}
                         }
                         Ok(())
@@ -202,7 +213,12 @@ fn value_info(msg: &[u8]) -> Result<(String, Declared, bool)> {
         Ok(())
     })?;
     let dtype = elem.and_then(|t| dtype_of(t).ok());
-    Ok((name, Declared { dtype, dims }, elem.is_some()))
+    Ok(Info {
+        name,
+        declared: Declared { dtype, dims },
+        is_tensor: dtype.is_some(),
+        has_shape,
+    })
 }
 
 /// A function of the model: `FunctionProto`.
@@ -218,6 +234,7 @@ struct Function<'a> {
 struct Model<'a> {
     dir: Option<&'a Path>,
     opset: i64,
+    domains: BTreeMap<String, i64>,
     functions: HashMap<String, Function<'a>>,
 }
 
@@ -251,6 +268,7 @@ pub(crate) fn parse(bytes: &[u8], dir: Option<&Path>) -> Result<Graph> {
     let mut model = Model {
         dir,
         opset: 1,
+        domains: BTreeMap::new(),
         functions: HashMap::new(),
     };
     fields(bytes, |n, f| {
@@ -268,6 +286,8 @@ pub(crate) fn parse(bytes: &[u8], dir: Option<&Path>) -> Result<Graph> {
                 })?;
                 if domain.is_empty() || domain == "ai.onnx" {
                     model.opset = version;
+                } else {
+                    model.domains.insert(domain, version);
                 }
             }
             25 => {
@@ -292,7 +312,9 @@ pub(crate) fn parse(bytes: &[u8], dir: Option<&Path>) -> Result<Graph> {
         Ok(())
     })?;
     let graph_msg = graph_msg.ok_or_else(|| err("not an ONNX model: no graph".into()))?;
-    Ok(model.graph(graph_msg, false, &Attrs::new())?.0)
+    let mut g = model.graph(graph_msg, false, &Attrs::new())?.0;
+    g.domains = model.domains;
+    Ok(g)
 }
 
 /// The operator name as [`Node::op`] holds it.
@@ -337,7 +359,12 @@ impl<'a> Model<'a> {
             Ok(())
         })?;
         for m in inputs {
-            let (name, d, is_tensor) = value_info(m)?;
+            let Info {
+                name,
+                declared: d,
+                is_tensor,
+                has_shape,
+            } = value_info(m)?;
             // Old exporters also list the weights as inputs.
             if names.ids.contains_key(&name) {
                 continue;
@@ -346,8 +373,11 @@ impl<'a> Model<'a> {
             let v = b.g.add_value(name.clone(), dtype, None);
             names.ids.insert(name, Some(v));
             b.g.inputs.push(v);
-            if !is_tensor && !nested {
+            if !is_tensor {
                 b.g.sequences.push(v);
+            }
+            if !has_shape {
+                b.g.unshaped.push(v);
             }
             b.g.input_dims.push(d.dims);
         }
@@ -355,8 +385,16 @@ impl<'a> Model<'a> {
             b.node(m, &mut names, given)?;
         }
         for m in outputs {
-            let (name, d, _) = value_info(m)?;
+            let Info {
+                name,
+                declared: d,
+                has_shape,
+                ..
+            } = value_info(m)?;
             let v = b.present(&name, &names)?;
+            if !has_shape {
+                b.g.unshaped.push(v);
+            }
             b.g.outputs.push(v);
             b.g.declared.push(d);
         }

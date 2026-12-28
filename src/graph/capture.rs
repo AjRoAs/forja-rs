@@ -6,6 +6,7 @@
 //! model that reads values in the middle, is an error: the graph would not be the model.
 
 use super::*;
+use crate::nn::Param;
 use crate::backend::cpu::Cpu;
 use crate::backend::*;
 use std::collections::HashMap;
@@ -40,6 +41,8 @@ struct Recording {
     producer: HashMap<usize, usize>,
     /// Constants made so far. The buffer stays alive, so that its address is its own.
     consts: HashMap<Part, (Buf, usize)>,
+    /// Names for the constants read from the buffers at these addresses.
+    names: HashMap<usize, String>,
     error: Option<String>,
 }
 
@@ -59,15 +62,7 @@ fn dense(shape: &[usize]) -> Vec<usize> {
 }
 
 fn onnx_code(t: DType) -> Step<i64> {
-    match t {
-        DType::F32 => Ok(1),
-        DType::U8 => Ok(2),
-        DType::I32 => Ok(6),
-        DType::Bool => Ok(9),
-        DType::F16 => Ok(10),
-        DType::BF16 => Ok(16),
-        _ => Err(format!("a conversion of computed values to {t:?}")),
-    }
+    super::save::code_of(t).map_err(|_| format!("a conversion of computed values to {t:?}"))
 }
 
 /// How a strided window lies in a dense buffer: the shape to give the buffer, and for each of its
@@ -251,6 +246,10 @@ impl Recording {
             Data::F32(words.into_iter().map(f32::from_bits).collect())
         };
         let v = self.constant(Const { dtype: ty, shape: kept, data });
+        // Several parts of one weight share the name, which the file then tells apart.
+        if let Some(name) = self.names.get(&key.0) {
+            self.graph.values[v].name = name.clone();
+        }
         self.consts.insert(key, (t.buf.clone(), v));
         Ok(v)
     }
@@ -352,7 +351,7 @@ impl Tape {
         &t.buf
     }
 
-    fn start(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>> {
+    fn start(&self, inputs: &[Tensor], how: &Capture) -> Result<Vec<Tensor>> {
         let mut state = self.0.lock().unwrap();
         if state.recording.is_some() {
             return Err(Error::Format("this device is already capturing a graph".into()));
@@ -360,12 +359,21 @@ impl Tape {
         state.round += 1;
         let mut r = Recording::default();
         r.graph.opset = 21;
+        // A quantized one is opened to a new buffer in every use, which has no address to know it by.
+        for (name, p) in how.weights.iter().filter(|(_, p)| p.quantized().is_none()) {
+            // Those on other devices are no part of what is captured.
+            let t = p.get();
+            if let Some(t) = t.buffer().downcast_ref::<Taped>() {
+                r.names.insert(Arc::as_ptr(&t.buf) as *const u8 as usize, name.clone());
+            }
+        }
         let mut live = Vec::new();
         for (i, x) in inputs.iter().enumerate() {
-            if !matches!(x.dtype(), DType::F32 | DType::I32) {
-                return Err(Error::Format(format!("input {i} is {:?}: capture takes F32 and I32", x.dtype())));
+            if onnx_code(x.dtype()).is_err() || x.dtype().bits() < Some(8) {
+                return Err(Error::Format(format!("input {i} is {:?}, which a graph cannot take", x.dtype())));
             }
-            let v = r.graph.add_value(format!("input_{i}"), x.dtype(), Some(x.shape().to_vec()));
+            let name = how.inputs.get(i).cloned().unwrap_or_else(|| format!("input_{i}"));
+            let v = r.graph.add_value(name, x.dtype(), Some(x.shape().to_vec()));
             r.graph.inputs.push(v);
             r.graph.input_dims.push(x.shape().iter().map(|&n| Some(n)).collect());
             let buf: Buf = Arc::new(Taped { buf: taped(x.buffer()).buf.clone(), live: Some((state.round, v)) });
@@ -422,11 +430,80 @@ impl Graph {
     /// # Ok::<(), forja::Error>(())
     /// ```
     pub fn capture(inputs: &[Tensor], f: impl FnOnce(&[Tensor]) -> Vec<Tensor>) -> Result<Graph> {
+        Capture::new().once(inputs, f)
+    }
+}
+
+/// [`Graph::capture`] with names, for a graph that others will read ([`Graph::save_onnx`]), and
+/// for batches of any size.
+#[derive(Clone, Default)]
+pub struct Capture {
+    inputs: Vec<String>,
+    outputs: Vec<String>,
+    weights: Vec<(String, Param)>,
+    any_batch: bool,
+}
+
+impl Capture {
+    pub fn new() -> Capture {
+        Capture::default()
+    }
+    /// Names of the inputs, in order. Without them they are `input_0`, `input_1`...
+    pub fn inputs(mut self, names: &[&str]) -> Capture {
+        self.inputs = names.iter().map(|s| s.to_string()).collect();
+        self
+    }
+    /// Names of the outputs, in order. Without them each has the name of its operator.
+    pub fn outputs(mut self, names: &[&str]) -> Capture {
+        self.outputs = names.iter().map(|s| s.to_string()).collect();
+        self
+    }
+    /// The weights of the model, as [`Module::params`](crate::nn::Module::params) gives them, so
+    /// that they keep their names. One from which something else is computed first has none.
+    pub fn weights(mut self, params: &[(String, Param)]) -> Capture {
+        self.weights = params.to_vec();
+        self
+    }
+    /// The first axis of every input is the batch, and the graph takes one of any size. It needs
+    /// [`Graph::specialize`] before running in forja.
+    ///
+    /// The model is captured with several batches, made by repeating the rows given, and what
+    /// changes from one to another is computed from the size. It is an error if something else than
+    /// sizes changes, as in the mean over a batch.
+    pub fn any_batch(mut self) -> Capture {
+        self.any_batch = true;
+        self
+    }
+
+    /// The graph of what `f` computes from `inputs`. See [`Graph::capture`].
+    pub fn run(&self, inputs: &[Tensor], f: impl Fn(&[Tensor]) -> Vec<Tensor>) -> Result<Graph> {
+        if !self.any_batch {
+            return self.once(inputs, f);
+        }
+        if inputs.iter().any(|x| x.shape().first().is_none_or(|&n| n == 0)) {
+            return Err(Error::Format("any_batch: every input needs a first axis with some row".into()));
+        }
+        let with = |sizes: [usize; 3]| -> Result<Graph> {
+            let mut graphs = Vec::new();
+            for n in sizes {
+                let inputs: Vec<Tensor> = inputs.iter().map(|x| rows(x, n)).collect();
+                graphs.push(self.once(&inputs, &f)?);
+            }
+            join(&graphs, sizes)
+        };
+        // A size that equals another one of the model may give a graph of a different form.
+        with([3, 5, 7]).or_else(|_| with([11, 13, 17]))
+    }
+
+    fn once(&self, inputs: &[Tensor], f: impl FnOnce(&[Tensor]) -> Vec<Tensor>) -> Result<Graph> {
         let elsewhere = || Error::Format("the inputs of a capture must be on a device from Device::capture".into());
         let device = inputs.first().ok_or_else(elsewhere)?.device().clone();
         let tape = device.0.tape().ok_or_else(elsewhere)?;
         if inputs.iter().any(|x| *x.device() != device) {
             return Err(elsewhere());
+        }
+        if !self.inputs.is_empty() && self.inputs.len() != inputs.len() {
+            return Err(Error::Format(format!("{} names for {} inputs", self.inputs.len(), inputs.len())));
         }
         /// Ends the capture if `f` panics.
         struct Stop<'a>(&'a Tape);
@@ -435,14 +512,204 @@ impl Graph {
                 self.0.0.lock().unwrap_or_else(|e| e.into_inner()).recording = None;
             }
         }
-        let live = tape.start(inputs)?;
+        let live = tape.start(inputs, self)?;
         let _stop = Stop(tape);
         let outputs = crate::no_grad(|| f(&live));
         if outputs.iter().any(|x| *x.device() != device) {
             return Err(elsewhere());
         }
-        tape.finish(&outputs)
+        if !self.outputs.is_empty() && self.outputs.len() != outputs.len() {
+            return Err(Error::Format(format!("{} names for {} outputs", self.outputs.len(), outputs.len())));
+        }
+        let mut g = tape.finish(&outputs)?;
+        for (i, name) in self.outputs.iter().enumerate() {
+            let v = g.outputs[i];
+            // An input or a weight that is also an output keeps its own name.
+            if g.nodes.iter().any(|n| n.outputs.contains(&v)) {
+                g.values[v].name = name.clone();
+            }
+        }
+        Ok(g)
     }
+}
+
+/// `n` rows of `x`, starting again when they end.
+fn rows(x: &Tensor, n: usize) -> Tensor {
+    let mut shape = x.shape().to_vec();
+    let bytes = x.to_bytes();
+    let row = bytes.len() / shape[0];
+    let bytes: Vec<u8> = bytes.iter().copied().cycle().take(n * row).collect();
+    shape[0] = n;
+    Tensor::from_bytes(&bytes, &shape, x.dtype(), x.device())
+}
+
+/// `k` and `p` for each number, if it is `k * size + p` in the three captures.
+fn growth(numbers: &[Vec<i64>; 3], sizes: [usize; 3]) -> Option<(Vec<i64>, Vec<i64>)> {
+    let [n0, n1, n2] = sizes.map(|n| n as i64);
+    let [a, b, c] = numbers;
+    if a.len() != b.len() || a.len() != c.len() {
+        return None;
+    }
+    let one = |((&x, &y), &z): ((&i64, &i64), &i64)| {
+        let k = y.checked_sub(x)? / (n1 - n0);
+        let p = x.checked_sub(k.checked_mul(n0)?)?;
+        let at = |n: i64| k.checked_mul(n)?.checked_add(p);
+        (at(n1)? == y && at(n2)? == z).then_some((k, p))
+    };
+    a.iter().zip(b).zip(c).map(one).collect::<Option<Vec<_>>>().map(|v| v.into_iter().unzip())
+}
+
+/// `c` with size 1 in the axes where the shapes `a` and `b` differ, if it repeats along them.
+fn unit(c: &Const, a: &[usize], b: &[usize]) -> Option<Const> {
+    if a.len() != b.len() || c.shape.len() != a.len() {
+        return None;
+    }
+    let shape: Vec<usize> = c.shape.iter().zip(a.iter().zip(b)).map(|(&n, (x, y))| if x == y { n } else { 1 }).collect();
+    let (from, to) = (dense(&c.shape), dense(&shape));
+    // Where the element that each one must equal is, in the whole and in the unit.
+    let at = |i: usize, strides: &[usize]| -> usize {
+        (0..shape.len()).map(|d| (i / from[d] % c.shape[d]) * strides[d] * (shape[d] == c.shape[d]) as usize).sum()
+    };
+    let (len, small) = (c.len(), shape.iter().product::<usize>());
+    macro_rules! pick {
+        ($v:expr, $same:expr, $kind:path) => {{
+            if !(0..len).all(|i| $same(&$v[i], &$v[at(i, &from)])) {
+                return None;
+            }
+            let mut out = vec![Default::default(); small];
+            (0..len).for_each(|i| out[at(i, &to)] = $v[i]);
+            $kind(out)
+        }};
+    }
+    let data = match &c.data {
+        Data::F32(v) => pick!(v, |a: &f32, b: &f32| a.to_bits() == b.to_bits(), Data::F32),
+        Data::I64(v) => pick!(v, |a: &i64, b: &i64| a == b, Data::I64),
+    };
+    Some(Const { dtype: c.dtype, shape, data })
+}
+
+/// Makes the nodes that compute sizes from the batch, which go before the others.
+struct Sizer {
+    first: Vec<Node>,
+    /// The sizes computed so far, by what multiplies the batch and what is added to it.
+    known: HashMap<(Vec<i64>, Vec<i64>), usize>,
+    batch: Option<usize>,
+}
+
+impl Sizer {
+    fn node(&mut self, g: &mut Graph, op: &str, inputs: Vec<usize>, attrs: &[(&str, i64)], dtype: DType, shape: Option<Vec<usize>>) -> usize {
+        let name = format!("batch_{op}_{}", self.first.len());
+        let out = g.add_value(name.clone(), dtype, shape);
+        self.first.push(Node {
+            op: op.into(),
+            name,
+            inputs: inputs.into_iter().map(Some).collect(),
+            outputs: vec![out],
+            attrs: attrs.iter().map(|&(k, a)| (k.into(), Attr::Int(a))).collect(),
+        });
+        out
+    }
+
+    /// `times * batch + plus`.
+    fn size(&mut self, g: &mut Graph, times: Vec<i64>, plus: Vec<i64>) -> usize {
+        let key = (times, plus);
+        if let Some(&v) = self.known.get(&key) {
+            return v;
+        }
+        let batch = match self.batch {
+            Some(v) => v,
+            None => self.node(g, "Shape", vec![g.inputs[0]], &[("start", 0), ("end", 1)], DType::I64, Some(vec![1])),
+        };
+        self.batch = Some(batch);
+        let len = vec![key.0.len()];
+        let times = g.add_const("batch_times".into(), Const::int(len.clone(), key.0.clone()));
+        let y = self.node(g, "Mul", vec![batch, times], &[], DType::I64, Some(len.clone()));
+        let plus = g.add_const("batch_plus".into(), Const::int(len.clone(), key.1.clone()));
+        let y = self.node(g, "Add", vec![y, plus], &[], DType::I64, Some(len));
+        self.known.insert(key, y);
+        y
+    }
+}
+
+/// One graph for any batch out of the ones captured with `sizes`, equal but for numbers that grow
+/// with the batch: those are computed from the size of the first input.
+fn join(graphs: &[Graph], sizes: [usize; 3]) -> Result<Graph> {
+    let fails = |what: String| Err(Error::Format(format!("the model cannot take any batch: {what}")));
+    let mut g = graphs[0].clone();
+    for other in &graphs[1..] {
+        let same = |(a, b): (&Node, &Node)| a.op == b.op && a.inputs == b.inputs && a.outputs == b.outputs;
+        let form = g.nodes.len() == other.nodes.len() && g.values.len() == other.values.len() && g.outputs == other.outputs;
+        if !form || !g.nodes.iter().zip(&other.nodes).all(same) {
+            return fails("what it does depends on the size".into());
+        }
+        if let Some((n, _)) = g.nodes.iter().zip(&other.nodes).find(|(a, b)| a.attrs != b.attrs) {
+            return fails(format!("the attributes of {} depend on it", n.name));
+        }
+    }
+    let read: std::collections::BTreeSet<usize> = g.nodes.iter().flat_map(|n| n.inputs.iter().flatten()).chain(&g.outputs).copied().collect();
+    let mut sizer = Sizer { first: Vec::new(), known: HashMap::new(), batch: None };
+    for v in read {
+        let Some(c) = g.values[v].data.clone() else { continue };
+        let others = [1, 2].map(|i| graphs[i].constant(v));
+        if others.iter().all(|o| *o == Some(&*c)) {
+            continue;
+        }
+        let users: Vec<(usize, usize)> = (g.nodes.iter().enumerate())
+            .flat_map(|(i, n)| (0..n.inputs.len()).filter(move |&k| n.inputs[k] == Some(v)).map(move |k| (i, k)))
+            .collect();
+        let whose = users.first().map_or("an output".into(), |u| format!("a constant of {}", g.nodes[u.0].name));
+        let depends = || fails(format!("{whose} depends on the size"));
+        let [Some(b), Some(d)] = others else { return depends() };
+        let y = if b.shape != c.shape || d.shape != c.shape {
+            // The same value all along the batch, such as the first state of a recurrent layer.
+            let shapes = [&*c, b, d].map(|c| c.shape.iter().map(|&n| n as i64).collect::<Vec<_>>());
+            let units = [&*c, b, d].map(|x| unit(x, &c.shape, &b.shape));
+            let (Some((times, plus)), [Some(one), Some(two), Some(three)]) = (growth(&shapes, sizes), units) else {
+                return depends();
+            };
+            if one != two || one != three {
+                return depends();
+            }
+            let one = g.add_const(g.values[v].name.clone(), one);
+            let to = sizer.size(&mut g, times, plus);
+            sizer.node(&mut g, "Expand", vec![one, to], &[], c.dtype, None)
+        } else {
+            let numbers = [&*c, b, d].map(Const::ints);
+            let Some((times, plus)) = growth(&numbers, sizes).filter(|_| c.dtype == DType::I64) else {
+                return depends();
+            };
+            // A reshape works out one size by itself.
+            let grows = times.iter().filter(|&&k| k != 0).count();
+            let zeros = times.iter().zip(&plus).any(|(&k, &p)| k == 0 && p == 0);
+            if grows == 1 && !zeros && users.iter().all(|&(i, k)| g.nodes[i].op == "Reshape" && k == 1) {
+                let to = times.iter().zip(&plus).map(|(&k, &p)| if k == 0 { p } else { -1 }).collect();
+                g.values[v].data = Some(Arc::new(Const::int(c.shape.clone(), to)));
+                continue;
+            }
+            sizer.size(&mut g, times, plus)
+        };
+        for (i, k) in users {
+            g.nodes[i].inputs[k] = Some(y);
+        }
+        for o in g.outputs.iter_mut().filter(|o| **o == v) {
+            *o = y;
+        }
+    }
+    g.nodes.splice(0..0, sizer.first);
+    // Sizes are known where the three agree.
+    let dims = |v: usize| -> Vec<Option<usize>> {
+        let at = |i: usize| graphs[i].shape(v);
+        (0..at(0).len()).map(|d| Some(at(0)[d]).filter(|&n| at(1)[d] == n && at(2)[d] == n)).collect()
+    };
+    g.input_dims = g.inputs.iter().map(|&v| dims(v)).collect();
+    // By the outputs as they were captured: some may be computed now.
+    g.declared = graphs[0].outputs.iter().map(|&v| Declared { dtype: Some(graphs[0].values[v].dtype), dims: dims(v) }).collect();
+    for v in 0..graphs[0].values.len() {
+        if g.values[v].data.is_none() && graphs[1..].iter().any(|o| o.values[v].shape != g.values[v].shape) {
+            g.values[v].shape = None;
+        }
+    }
+    Ok(g)
 }
 
 impl Backend for Tape {
