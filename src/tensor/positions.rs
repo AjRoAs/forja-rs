@@ -296,7 +296,10 @@ impl Tensor {
     fn multiply_rows(&self, idx: &Index, rows: usize) -> Tensor {
         let prod = idx.reduce(Reduce::Prod, self, rows);
         let idx = idx.clone();
-        self.recorded(&prod, &[self], move |x, _, g| {
+        Tensor::rule::<TWICE>(prod.0.buf.clone(), prod.0.shape.clone(), self.dtype(), &[self], move |x, _, g| {
+            if !NO_GRAD.get() {
+                return vec![Some(&g.pick(&idx) * &x[0].other_factors(&idx))];
+            }
             // The product of the others, as in `prod_axis`: dividing works if zeros are left out of
             // it. With one zero only that element has a gradient, and with more none has.
             let zero = x[0].eq(0.0);
@@ -321,17 +324,47 @@ impl Tensor {
         let to = idx.on(self.device());
         let order = to.sort_order(0, true).into();
         let to = to.reshape(&[count, 1]).pick(&order);
-        let mut y = self.pick(&order);
+        let y = self.pick(&order).grouped_prefix(&to, &one);
+        // The last one of each number has them all, and is the one that stays.
+        ones.overwrite_rows(&to.into(), &y)
+    }
+
+    /// Products up to and including each row, restarting when its number changes.
+    fn grouped_prefix(self, to: &Tensor, one: &Tensor) -> Tensor {
+        let count = self.shape()[0];
+        let mut y = self;
         let mut step = 1;
         while step < count {
             let ends = |t: &Tensor| [t.narrow(0, 0, count - step), t.narrow(0, step, count - step)];
-            let ([before, after], [a, b]) = (ends(&y), ends(&to));
-            let rest = &after * &Tensor::where_(&a.eq(&b), &before, &one);
+            let ([before, after], [a, b]) = (ends(&y), ends(to));
+            let rest = &after * &Tensor::where_(&a.eq(&b), &before, one);
             y = Tensor::cat(&[&y.narrow(0, 0, step), &rest], 0);
             step *= 2;
         }
-        // The last one of each number has them all, and is the one that stays.
-        ones.overwrite_rows(&to.into(), &y)
+        y
+    }
+
+    /// All the factors with the same destination except the current one. Sorting
+    /// depends on the indices alone. Two exclusive scans keep mixed terms at zeros.
+    fn other_factors(&self, idx: &Index) -> Tensor {
+        let count = idx.len();
+        if count < 2 {
+            return Tensor::ones(self.shape(), self.device()).to_dtype(self.dtype());
+        }
+        let to = idx.on(self.device());
+        let order = to.sort_order(0, true).into();
+        let group = to.reshape(&[count, 1]).pick(&order);
+        let x = self.pick(&order);
+        let one = Tensor::ones(&[1, self.shape()[1]], self.device()).to_dtype(self.dtype());
+        let before = |x: &Tensor, group: &Tensor| {
+            let same = group.narrow(0, 0, count - 1).eq(&group.narrow(0, 1, count - 1));
+            let prefix = x.clone().grouped_prefix(group, &one);
+            let previous = Tensor::where_(&same, &prefix.narrow(0, 0, count - 1), &one);
+            Tensor::cat(&[&one, &previous], 0)
+        };
+        let left = before(&x, &group);
+        let right = before(&x.flip(&[0]), &group.flip(&[0])).flip(&[0]);
+        (&left * &right).sum_rows(&order, count)
     }
 
     /// The largest or smallest `I32` row for each number, and anything where there is none. In two

@@ -78,6 +78,18 @@ case('mask_scatter', lambda x, s: x.masked_scatter(x > 0, s), signed, b)
 cols = torch.tensor([[2, 0, 2], [1, 1, 0]])
 case('scatter_max', lambda x, s: x.scatter_reduce(1, cols, s, 'amax'), x, [[0.3, 0.61, 0.99], [0.73, 0.97, 0.28]])
 case('scatter_min', lambda x, s: x.scatter_reduce(1, cols, s, 'amin'), x, [[0.3, 0.61, 0.99], [0.73, 0.97, 0.28]])
+case('scatter_prod', lambda x, s: x.scatter_reduce(1, cols, s, 'prod'), x, signed)
+case('scatter_mean', lambda x, s: x.scatter_reduce(1, cols, s, 'mean'), x, signed)
+# A polynomial oracle also at two zeros, where division by a factor is invalid.
+case('scatter_zeros', lambda x, s: torch.stack((x[0] * s[1], x[1] * s[0] * s[2] * s[3], x[2])),
+     [0.2, 0.7, -0.3], [0., 2., 0., 3.])
+for name in ['max', 'min']:
+    case(name + '_indices', lambda x: getattr(torch, name)(x, 1, keepdim=True).values, x)
+    case('nan_' + name, lambda x: getattr(torch, name)(x.nan_to_num(), 1, keepdim=True).values, x)
+for mode in ['reflect', 'replicate', 'circular']:
+    case(mode, lambda x: F.pad(x, (1, 2), mode), x)
+case('tril', lambda x: x.tril(-1), x)
+case('triu', lambda x: x.triu(1), x)
 case('cumsum', lambda x: x.cumsum(1), x)
 case('cumprod', lambda x: x.cumprod(1), x)
 case('reshape', lambda x: x.reshape(3, 2), x)

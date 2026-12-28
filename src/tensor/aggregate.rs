@@ -84,7 +84,7 @@ impl Tensor {
     /// The extreme of what is not NaN. A line of only NaN gives no gradient.
     pub(super) fn extreme_but_nan(&self, op: Statistic, d: usize) -> Option<Tensor> {
         let y = self.aggregated(op, d, 1.0)?;
-        Some(self.with_gradient::<ONCE>(y, move |x, y, g| {
+        Some(self.with_gradient::<TWICE>(y, move |x, y, g| {
             let mask = x.mask(Binary::Eq, y);
             (g / &mask.sum_axis(d as isize)).keep(&mask)
         }))
@@ -101,7 +101,15 @@ impl Tensor {
 
     pub(super) fn log_sum_exp(&self, d: usize) -> Option<Tensor> {
         let y = self.aggregated(Statistic::LogSumExp, d, 1.0)?;
-        Some(self.with_gradient::<TWICE>(y, |x, y, g| &(x - y).exp() * g))
+        Some(self.with_gradient::<TWICE>(y, |x, y, g| {
+            if NO_GRAD.get() {
+                return &(x - y).exp() * g;
+            }
+            // The rounded y can equal the maximum even for several maxima.
+            // Treat it as a common shift and keep the normalization in the graph.
+            let weights = (x - &y.detach()).exp();
+            &(&weights / &weights.sum_to(y.shape())) * g
+        }))
     }
 
     /// The norm `p` over axis `d`, for a finite `p` from 1 on.

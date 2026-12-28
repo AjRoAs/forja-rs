@@ -66,6 +66,18 @@ fn operation(name: &str, xs: &[Tensor]) -> Tensor {
         "assign" => x.slice_assign(&s![.., ..;2], b()),
         "mask_select" => x.mask_select(&x.gt(0.)),
         "mask_scatter" => x.mask_scatter(&x.gt(0.), b()),
+        "scatter_prod" => x.scatter_reduce(1, &columns(), b(), ScatterReduce::Prod, true),
+        "scatter_mean" => x.scatter_reduce(1, &columns(), b(), ScatterReduce::Mean, true),
+        "scatter_zeros" => x.put_reduce(&[1, 0, 1, 1], b(), ScatterReduce::Prod, true),
+        "max_indices" => x.max_with_indices(1).0,
+        "min_indices" => x.min_with_indices(1).0,
+        "nan_max" => x.nan_max_axis(1),
+        "nan_min" => x.nan_min_axis(1),
+        "reflect" => x.pad_mode(&[(0, 0), (1, 2)], forja::PadMode::Reflect),
+        "replicate" => x.pad_mode(&[(0, 0), (1, 2)], forja::PadMode::Edge),
+        "circular" => x.pad_mode(&[(0, 0), (1, 2)], forja::PadMode::Circular),
+        "tril" => x.tril(-1),
+        "triu" => x.triu(1),
         "scatter_max" => x.scatter_reduce(1, &columns(), b(), ScatterReduce::Max, true),
         "scatter_min" => x.scatter_reduce(1, &columns(), b(), ScatterReduce::Min, true),
         "maximum" => x.maximum(b()),
@@ -130,7 +142,7 @@ fn gradgradcheck() {
     )
     .unwrap();
     let names: Vec<_> = fx.keys().filter_map(|k| k.strip_suffix(".64.y")).collect();
-    assert_eq!(names.len(), 93);
+    assert_eq!(names.len(), 105);
     for d in devices() {
         for tag in ["64", "32"] {
             if tag == "64" && d.id() != "cpu" {
@@ -198,6 +210,13 @@ fn large_equal_logaddexp_inputs() {
         let second = da.backward();
         assert_eq!(second.get(&a).unwrap().item(), 0.25);
         assert_eq!(second.get(&b).unwrap().item(), -0.25);
+
+        let x = Tensor::full(1e9, &[2], &d).requires_grad();
+        let first = x.logsumexp_axis(0).backward_graph().unwrap();
+        let dx = first.get(&x).unwrap();
+        assert_eq!(dx.to_vec(), [0.5, 0.5]);
+        let second = dx.narrow(0, 0, 1).backward();
+        assert_eq!(second.get(&x).unwrap().to_vec(), [0.25, -0.25]);
     }
 }
 
@@ -243,6 +262,13 @@ fn unsupported_is_an_error_even_on_one_branch() {
         assert!(err.to_string().contains(name), "{err}");
     };
     check(x.relu(), "relu");
+    let seed = Tensor::custom(Arc::new(Forbidden), &[&x]);
+    let err = x
+        .square()
+        .backward_graph_with(&seed)
+        .err()
+        .expect("unsupported seed");
+    assert!(err.to_string().contains("private_kernel"));
     check(Tensor::checkpoint(&[&x], |xs| xs[0].square()), "checkpoint");
     check(Tensor::custom(Arc::new(Forbidden), &[&x]), "private_kernel");
     assert_eq!(x.relu().backward().get(&x).unwrap().item(), 1.);

@@ -207,7 +207,7 @@ impl Tensor {
         }
         let buf = self.device().0.custom(kernels::pad(), &[&self.0.buf], &params, numel(&shape))?;
         let pads = pads.to_vec();
-        Some(Tensor::typed_op(buf, shape, self.dtype(), &[self], move |x, _, g| {
+        Some(Tensor::rule::<TWICE>(buf, shape, self.dtype(), &[self], move |x, _, g| {
             // What was copied to the border goes back to where it came from.
             let back = pads.iter().enumerate().filter(|(_, p)| **p != (0, 0)).fold(g.clone(), |g, (d, &(left, right))| {
                 let (n, axis) = (x[0].shape()[d], d as isize);

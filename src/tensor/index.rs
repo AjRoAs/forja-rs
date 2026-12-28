@@ -628,7 +628,7 @@ impl Tensor {
         let params = [rows as u32, cols as u32, k32, u32::from(lower)];
         let kernel = crate::backend::movement::triangle();
         let buf = self.device().0.custom(kernel, &[&self.0.buf], &params, self.len())?;
-        let y = Tensor::typed_op(buf, self.shape().to_vec(), DType::F32, &[self], move |_, _, g| {
+        let y = Tensor::rule::<TWICE>(buf, self.shape().to_vec(), DType::F32, &[self], move |_, _, g| {
             vec![Some(g.triangle(k, lower))]
         });
         Some(y)
