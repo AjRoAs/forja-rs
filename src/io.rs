@@ -2,7 +2,7 @@
 //! writes the result. Below it are one reader per format: safetensors here and in [`SafeFile`],
 //! GGUF in [`gguf`], PyTorch checkpoints ([`PtFile`]) and Burn's format ([`burnpack`]). [`Remap`]
 //! renames, filters and transposes, and [`Imatrix`] reads and writes the importance matrices of
-//! llama.cpp.
+//! llama.cpp. [`sentence_pieces`] reads the vocabulary of a `tokenizer.model`.
 
 pub mod burnpack;
 #[cfg(feature = "std")]
@@ -15,6 +15,8 @@ mod pickle;
 mod pytorch;
 mod recipe;
 mod safe;
+#[cfg(feature = "std")]
+mod sentencepiece;
 mod source;
 #[cfg(feature = "std")]
 mod store;
@@ -32,6 +34,8 @@ pub use pytorch::{PtFile, PtFormat, load_pt};
 pub use recipe::Recipe;
 pub use recipe::{Storage, Weight};
 pub use safe::SafeFile;
+#[cfg(feature = "std")]
+pub use sentencepiece::{Piece, PieceKind, sentence_pieces};
 pub use source::MAX_TENSOR_SIZE;
 #[cfg(feature = "std")]
 pub use store::{Remap, Report, TensorSource};

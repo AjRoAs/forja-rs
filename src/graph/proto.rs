@@ -1,4 +1,4 @@
-//! The protobuf wire format, only as far as reading ONNX files needs: varints, fixed 32 and 64-bit
+//! The protobuf wire format, only as far as reading ONNX and SentencePiece files needs: varints, fixed 32 and 64-bit
 //! values and length-delimited fields. Unknown fields are skipped.
 
 use crate::{Error, Result};

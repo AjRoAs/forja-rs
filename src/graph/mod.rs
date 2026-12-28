@@ -22,7 +22,7 @@ mod integer;
 mod onnx;
 mod ops;
 mod optimize;
-mod proto;
+pub(crate) mod proto;
 mod run;
 mod session;
 mod split;
