@@ -96,7 +96,7 @@ impl Needed {
 }
 
 /// Runs `f` recording a graph, even inside [`no_grad`].
-fn with_grad<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn with_grad<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -117,6 +117,48 @@ fn fresh(x: &Tensor) -> Tensor {
 }
 
 impl Tensor {
+    /// Like [`Tensor::backward`], but records the gradients themselves. Apply `backward`
+    /// to a function of one or more of them for second derivatives. Constant gradients
+    /// have no history. A detached operand remains a constant.
+    ///
+    /// Returns an error for an untracked output or an unverified backward rule. Support
+    /// is per recorded operation (including fast paths), not per composite function.
+    pub fn backward_graph(&self) -> Result<Grads> {
+        assert_eq!(self.len(), 1, "backward_graph() needs a scalar");
+        self.backward_graph_with(&Tensor::ones(self.shape(), self.device()).to_dtype(self.dtype()))
+    }
+
+    /// As [`Tensor::backward_graph`], starting with `grad` of the output's shape.
+    /// Its history too is kept: a second pass can differentiate with respect to it.
+    /// Only F32 and native F64 are checked. Recording is enabled even inside [`no_grad`].
+    pub fn backward_graph_with(&self, grad: &Tensor) -> Result<Grads> {
+        assert_eq!(grad.shape(), self.shape(), "backward_graph_with: gradient shape");
+        if !self.is_tracked() {
+            return Err(unsupported("output without history"));
+        }
+        // Check every branch before invoking even one closure. A missing gradient
+        // must not make an unsupported ancestor invisible to the check.
+        let mut stack = vec![self, grad];
+        let mut seen = HashSet::new();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t.0.id) {
+                continue;
+            }
+            if let Some(rule) = &t.0.backward {
+                rule.check_graph()?;
+                stack.extend(&t.0.parents);
+            }
+            if !(t.dtype() == DType::F32 || t.dtype() == DType::F64 && t.computes_64()) {
+                return Err(unsupported(&format!("tensor of type {:?} on {:?}", t.dtype(), t.device())));
+            }
+        }
+        // No target filtering: a parent whose gradient isn't wanted may still
+        // occur in another parent's gradient. No implicit downcast in the VJP.
+        Ok(with_grad(|| autocast::autocast(DType::F32, || {
+            Tensor::propagate(&[(self, grad)], None)
+        })))
+    }
+
     /// Gradients of this scalar with respect to `targets` alone, as `torch.autograd.grad`. What
     /// only other leaves need is not computed: the gradient of an image next to that of the kernel,
     /// or the layers before the first target. Targets may also be results inside of the graph. One

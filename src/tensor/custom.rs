@@ -92,19 +92,33 @@ impl Tensor {
         let y = no_grad(|| op.forward(&owned));
         let (buf, shape, dtype) = (y.0.buf.clone(), y.shape().to_vec(), y.dtype());
         let what = op.name().to_string();
-        Tensor::typed_op(buf, shape, dtype, inputs, move |x, y, g| {
-            let grads = op.backward(x, y, g);
-            assert_eq!(grads.len(), x.len(), "{what} returned {} gradients for {} inputs", grads.len(), x.len());
-            for (g, x) in grads.iter().zip(x) {
-                if let Some(g) = g {
-                    assert_eq!(g.shape(), x.shape(), "gradient of {what} has the wrong shape");
-                }
+        Tensor::op_on(inputs[0].device(), buf, shape, dtype, inputs, CustomBackward { op, what })
+    }
+}
+
+struct CustomBackward {
+    op: Arc<dyn CustomOp>,
+    what: String,
+}
+
+impl BackwardFn for CustomBackward {
+    fn check_graph(&self) -> Result<()> {
+        Err(unsupported(&self.what))
+    }
+
+    fn apply(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Vec<Option<Tensor>> {
+        let what = &self.what;
+        let grads = self.op.backward(x, y, g);
+        assert_eq!(grads.len(), x.len(), "{what} returned {} gradients for {} inputs", grads.len(), x.len());
+        for (g, x) in grads.iter().zip(x) {
+            if let Some(g) = g {
+                assert_eq!(g.shape(), x.shape(), "gradient of {what} has the wrong shape");
             }
-            grads
-                .into_iter()
-                .zip(x)
-                .map(|(g, x)| g.map(|g| g.to_dtype(x.dtype())))
-                .collect()
-        })
+        }
+        grads
+            .into_iter()
+            .zip(x)
+            .map(|(g, x)| g.map(|g| g.to_dtype(x.dtype())))
+            .collect()
     }
 }

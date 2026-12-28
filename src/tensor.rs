@@ -114,8 +114,38 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `(inputs, output, output gradient) -> input gradients`.
-type BackwardFn = dyn Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync;
+/// Keep the permission in the vtable, not in each node or its captures. An ordinary
+/// `op` or `typed_op` is first order only, including new operations by default.
+trait BackwardFn: Send + Sync + 'static {
+    fn apply(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Vec<Option<Tensor>>;
+    fn check_graph(&self) -> Result<()>;
+}
+
+fn unsupported(name: &str) -> crate::Error {
+    crate::Error::Numeric(format!("backward_graph: no second derivative for {name}"))
+}
+
+const ONCE: bool = false;
+const TWICE: bool = true;
+struct Rule<F, const SECOND: bool>(F);
+
+impl<F, const SECOND: bool> BackwardFn for Rule<F, SECOND>
+where
+    F: Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
+{
+    fn apply(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Vec<Option<Tensor>> {
+        self.0(x, y, g)
+    }
+
+    fn check_graph(&self) -> Result<()> {
+        if SECOND {
+            return Ok(());
+        }
+        // Diagnostic only. The closure's path names the operation, including through
+        // generic helpers. Never use it to decide whether an operation is safe.
+        Err(unsupported(core::any::type_name::<F>()))
+    }
+}
 
 struct Node {
     id: u64,
@@ -125,7 +155,7 @@ struct Node {
     device: Device,
     requires_grad: bool,
     parents: Vec<Tensor>,
-    backward: Option<Box<BackwardFn>>,
+    backward: Option<Box<dyn BackwardFn>>,
     /// See [`profile::origin`].
     origin: u64,
 }
@@ -277,7 +307,17 @@ impl Tensor {
         parents: &[&Tensor],
         backward: impl Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
     ) -> Tensor {
-        Tensor::op_on(parents[0].device(), buf, shape, dtype, parents, backward)
+        Tensor::rule::<ONCE>(buf, shape, dtype, parents, backward)
+    }
+
+    fn rule<const SECOND: bool>(
+        buf: Buf,
+        shape: Vec<usize>,
+        dtype: DType,
+        parents: &[&Tensor],
+        backward: impl Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
+    ) -> Tensor {
+        Tensor::op_on(parents[0].device(), buf, shape, dtype, parents, Rule::<_, SECOND>(backward))
     }
 
     fn op_on(
@@ -286,7 +326,7 @@ impl Tensor {
         shape: Vec<usize>,
         dtype: DType,
         parents: &[&Tensor],
-        backward: impl Fn(&[Tensor], &Tensor, &Tensor) -> Vec<Option<Tensor>> + Send + Sync + 'static,
+        backward: impl BackwardFn,
     ) -> Tensor {
         if NO_GRAD.get() || !dtype.is_float() || parents.iter().all(|p| !p.0.requires_grad) {
             return Tensor::typed_leaf(device, buf, shape, dtype, false);
@@ -571,9 +611,10 @@ impl Tensor {
     /// The same values in a buffer of `device`, with the history of this tensor.
     pub(crate) fn moved(&self, buf: Buf, device: &Device) -> Tensor {
         let (shape, dtype) = (self.0.shape.clone(), self.dtype());
-        Tensor::op_on(device, buf, shape, dtype, &[self], |x, _, g| {
+        let backward = |x: &[Tensor], _: &Tensor, g: &Tensor| {
             vec![Some(g.to_device(x[0].device()))]
-        })
+        };
+        Tensor::op_on(device, buf, shape, dtype, &[self], Rule::<_, ONCE>(backward))
     }
 
     // ---- types ----
@@ -813,8 +854,12 @@ impl Tensor {
 
     /// With `needed`, only through those nodes, and keeping the gradients of its targets alone.
     fn walk_back(outputs: &[(&Tensor, &Tensor)], needed: Option<&train::Needed>) -> Grads {
+        no_grad(|| Tensor::propagate(outputs, needed))
+    }
+
+    fn propagate(outputs: &[(&Tensor, &Tensor)], needed: Option<&train::Needed>) -> Grads {
         let mut leaves = HashMap::new();
-        no_grad(|| {
+        {
             // Ids grow with creation, so the largest pending id has no unvisited consumers.
             let mut pending: BTreeMap<u64, (Tensor, Tensor)> = BTreeMap::new();
             let used = |t: &Tensor| t.0.requires_grad && needed.is_none_or(|n| n.passes(t));
@@ -848,7 +893,7 @@ impl Tensor {
                 let asking: Option<Vec<Tensor>> = (!t.0.parents.iter().all(|p| used(p) || !p.0.requires_grad))
                     .then(|| t.0.parents.iter().map(|p| if used(p) { p.clone() } else { p.detach() }).collect());
                 let parents = asking.as_deref().unwrap_or(&t.0.parents);
-                for (parent, g) in t.0.parents.iter().zip(backward(parents, &t, &grad)) {
+                for (parent, g) in t.0.parents.iter().zip(backward.apply(parents, &t, &grad)) {
                     let Some(g) = g.filter(|_| used(parent)) else {
                         continue;
                     };
@@ -860,7 +905,7 @@ impl Tensor {
                     pending.insert(parent.0.id, (parent.clone(), sum));
                 }
             }
-        });
+        }
         Grads(leaves)
     }
 
