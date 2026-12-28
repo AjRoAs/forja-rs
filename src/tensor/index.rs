@@ -321,10 +321,9 @@ impl Tensor {
 
     /// `src`, flattened, combined with `op` into the flat positions `pos`, as
     /// [`Tensor::scatter_reduce`] (and ONNX `ScatterND` with a reduction). Positions that nothing
-    /// lands on keep their value. Integer means round down, as ONNX does. Integers are added exactly,
-    /// but the other operations go through `F32`, exact up to 2^24, unless the type
-    /// [computes in 64 bits](Device::computes); means of those are exact up to 2^53. Ties for `Max`
-    /// and `Min` share the gradient evenly, as in PyTorch.
+    /// lands on keep their value. Integers are exact, and sums and products wrap around; their means
+    /// round down, as ONNX does, and those of types that [compute in 64 bits](Device::computes) are
+    /// exact up to 2^53. Ties for `Max` and `Min` share the gradient evenly, as in PyTorch.
     pub fn put_reduce(&self, pos: &[u32], src: &Tensor, op: ScatterReduce, include_self: bool) -> Tensor {
         assert_eq!(pos.len(), src.len(), "put_reduce of {} values at {} positions", src.len(), pos.len());
         let fit = pos.iter().all(|&p| (p as usize) < self.len());

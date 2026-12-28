@@ -932,6 +932,9 @@ impl Tensor {
         })
     }
     pub fn relu(&self) -> Tensor {
+        if self.is_integer() {
+            return self.maximum(0);
+        }
         self.unary(Unary::Relu, |x, _, g| {
             x.times_slope(Curve::ReluSlope, [0.0; 3], g).unwrap_or_else(|| g * &x.step())
         })
@@ -975,9 +978,15 @@ impl Tensor {
     }
     /// `c` as a tensor of the integer type operations compute in, if both are integers.
     fn integer_scalar(&self, c: f32) -> Option<Tensor> {
-        let fits = c.fract() == 0.0 && c.abs() <= (1 << 24) as f32;
-        (self.is_integer() && fits)
-            .then(|| Tensor::from_i32(vec![c as i32], &[], self.device()))
+        if !self.is_integer() || c.fract() != 0.0 {
+            return None;
+        }
+        // Whole numbers in `f32` convert exactly, up to the first that does not fit.
+        let fits = |bits: i32| (-2f32.powi(bits - 1)..2f32.powi(bits - 1)).contains(&c);
+        if fits(32) {
+            return Some(Tensor::from_i32(vec![c as i32], &[], self.device()));
+        }
+        (self.computes_64() && fits(64)).then(|| Tensor::from_i64(vec![c as i64], &[], self.device()))
     }
     fn add_scalar(&self, c: f32) -> Tensor {
         if let Some(c) = self.integer_scalar(c) {

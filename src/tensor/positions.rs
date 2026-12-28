@@ -44,6 +44,13 @@ impl Index {
             },
         }
     }
+    /// `len` of them from `start` on.
+    fn part(&self, start: usize, len: usize) -> Index {
+        match self {
+            Index::Host(idx) => idx[start..start + len].into(),
+            Index::Device(idx, _) => idx.narrow(0, start, len).into(),
+        }
+    }
     /// Those on a device were put in range when they were made.
     fn check(&self, rows: usize, of: &Tensor) {
         if let Index::Host(idx) = self {
@@ -240,15 +247,26 @@ impl Tensor {
     /// Adds row `i` to row `idx[i]` of a `[rows, width]` zero matrix, with gradients.
     pub(super) fn sum_rows(&self, idx: &Index, rows: usize) -> Tensor {
         if self.is_integer() && !self.computes_64() {
-            // The backend adds floats. In parts of 11 bits they are exact for 2^13 values per row.
+            const MOST: usize = 1 << 20;
             let x = self.to_dtype(DType::I32);
+            let count = idx.len();
+            if count > MOST {
+                let part = |start: usize| {
+                    let len = MOST.min(count - start);
+                    x.narrow(0, start, len).sum_rows(&idx.part(start, len), rows)
+                };
+                return (0..count).step_by(MOST).map(part).reduce(|a, b| a + b).expect("some rows");
+            }
+            // The backend adds floats, exact up to 2^24: in parts of as many bits as leave room for all
+            // the values to land on one row.
+            let bits = (24 - count.next_power_of_two().ilog2() as i32).min(11);
             let part = |shift: i32| {
-                let bits = &x >> shift;
-                let bits = if shift < 22 { &bits & 0x7ff } else { bits };
-                let sum = bits.to_dtype(DType::F32).sum_rows(idx, rows);
+                let part = &x >> shift;
+                let part = if shift + bits < 32 { &part & ((1 << bits) - 1) } else { part };
+                let sum = part.to_dtype(DType::F32).sum_rows(idx, rows);
                 &sum.to_dtype(DType::I32) << shift
             };
-            return &(&part(0) + &part(11)) + &part(22);
+            return (0..32).step_by(bits as usize).map(part).reduce(|a, b| a + b).expect("some bits");
         }
         let x = if self.computes_64() {
             self.clone()
@@ -288,6 +306,85 @@ impl Tensor {
         })
     }
 
+    /// [`Tensor::multiply_rows`] of `I32`, which wraps around. The backend multiplies floats, so the
+    /// rows are sorted by number and multiplied in pairs: after step `s` each one has the product of
+    /// the `2^s` up to it with its number.
+    fn multiply_whole_rows(&self, idx: &Index, rows: usize) -> Tensor {
+        let (count, width) = (idx.len(), self.shape()[1]);
+        let one = Tensor::from_i32(vec![1], &[], self.device());
+        let ones = one.expand(&[rows, width]);
+        if count == 0 {
+            return ones;
+        }
+        let to = idx.on(self.device());
+        let order = to.sort_order(0, true).into();
+        let to = to.reshape(&[count, 1]).pick(&order);
+        let mut y = self.pick(&order);
+        let mut step = 1;
+        while step < count {
+            let ends = |t: &Tensor| [t.narrow(0, 0, count - step), t.narrow(0, step, count - step)];
+            let ([before, after], [a, b]) = (ends(&y), ends(&to));
+            let rest = &after * &Tensor::where_(&a.eq(&b), &before, &one);
+            y = Tensor::cat(&[&y.narrow(0, 0, step), &rest], 0);
+            step *= 2;
+        }
+        // The last one of each number has them all, and is the one that stays.
+        ones.overwrite_rows(&to.into(), &y)
+    }
+
+    /// The largest or smallest `I32` row for each number, and anything where there is none. In two
+    /// passes over floats: the upper halves, and the lower ones of those that tie.
+    fn extreme_whole_rows(&self, idx: &Index, rows: usize, op: Reduce) -> Tensor {
+        let [high, low] = [self >> 16, self & 0xffff].map(|t| t.to_dtype(DType::F32));
+        let top = idx.reduce(op, &high, rows);
+        let loses = if op == Reduce::Max { -1.0 } else { 65536.0 };
+        let low = low.masked_fill(&top.pick(idx).ne(&high), loses);
+        let low = idx.reduce(op, &low, rows);
+        &(&top.to_dtype(DType::I32) << 16) + &low.to_dtype(DType::I32)
+    }
+
+    /// The mean, rounded down, of the `I32` rows of each number, and of `own` if it takes part, for up
+    /// to 2^22 of them. `n` is how many there are, 1 or more.
+    fn mean_whole_rows(&self, idx: &Index, own: Option<&Tensor>, n: &Tensor) -> Tensor {
+        // A long division in base 256, as the sum may not fit.
+        let digit = |t: &Tensor, k: i32| if k == 3 { t >> 24 } else { &(t >> (8 * k)) & 0xff };
+        let zero = Tensor::from_i32(vec![0], &[], self.device());
+        let (mut quotient, mut rest) = (zero.clone(), zero);
+        for k in (0..4).rev() {
+            let mut sum = digit(self, k).sum_rows(idx, n.shape()[0]);
+            if let Some(own) = own {
+                sum = sum + digit(own, k);
+            }
+            let left = &(&rest * 256.0) + &sum;
+            rest = left.remainder(n);
+            quotient = &(&quotient * 256.0) + &(&left - &rest).div_trunc(n);
+        }
+        quotient
+    }
+
+    /// [`Tensor::combine_rows`] of integers that compute in `I32`, exact.
+    fn combine_whole_rows(&self, idx: &Index, src: &Tensor, op: ScatterReduce, include_self: bool) -> Tensor {
+        let rows = self.shape()[0];
+        let [x, s] = [self, src].map(|t| t.detach().to_dtype(DType::I32));
+        let count = Tensor::from_i32(vec![1], &[], x.device()).expand(&[idx.len(), 1]).sum_rows(idx, rows);
+        let y = match op {
+            ScatterReduce::Sum => s.sum_rows(idx, rows),
+            ScatterReduce::Prod => s.multiply_whole_rows(idx, rows),
+            ScatterReduce::Max => s.extreme_whole_rows(idx, rows, Reduce::Max),
+            ScatterReduce::Min => s.extreme_whole_rows(idx, rows, Reduce::Min),
+            ScatterReduce::Mean if include_self => s.mean_whole_rows(idx, Some(&x), &(&count + 1.0)),
+            ScatterReduce::Mean => s.mean_whole_rows(idx, None, &count.maximum(1)),
+        };
+        let y = match op {
+            ScatterReduce::Sum if include_self => &x + &y,
+            ScatterReduce::Prod if include_self => &x * &y,
+            ScatterReduce::Max if include_self => x.maximum(&y),
+            ScatterReduce::Min if include_self => x.minimum(&y),
+            _ => y,
+        };
+        Tensor::where_(&count.gt(0), &y, &x)
+    }
+
     /// Row `i` of `src` combined by `op` into row `idx[i]` of a matrix, which takes part if
     /// `include_self`. Rows that nothing lands on keep their values.
     pub(super) fn combine_rows(
@@ -303,6 +400,9 @@ impl Tensor {
         }
         let dtype = self.promote(src);
         let lane = self.device().lane(dtype);
+        if lane == DType::I32 {
+            return self.combine_whole_rows(idx, src, op, include_self);
+        }
         let ty = match lane {
             DType::I64 | DType::U64 if op == ScatterReduce::Mean => DType::F64,
             DType::F64 | DType::I64 | DType::U64 => lane,
@@ -338,11 +438,7 @@ impl Tensor {
         if dtype.is_float() {
             return y.to_dtype(dtype);
         }
-        let whole = match op {
-            ScatterReduce::Mean => y.floor(),
-            _ if ty == lane => y,
-            _ => y.round(),
-        };
+        let whole = if op == ScatterReduce::Mean { y.floor() } else { y };
         whole.to_dtype(lane)
     }
 

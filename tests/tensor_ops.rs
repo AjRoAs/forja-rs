@@ -869,6 +869,76 @@ fn sorting_matches_the_host_at_size() {
     }
 }
 
+/// Above 2^24 a float no longer holds every integer.
+#[test]
+fn large_integers_are_exact() {
+    use ScatterReduce::*;
+    let wrap = |v: i64| v as i32;
+    for d in &devices() {
+        let mut rng = Rng::new(24);
+        let mut some = |n: usize| -> Vec<i32> {
+            let edges = [i32::MIN, i32::MAX, 0, -1, 1 << 24, (1 << 24) + 1, -(1 << 24) - 1];
+            let any = |rng: &mut Rng| (rng.below(1 << 16) << 16 | rng.below(1 << 16)) as u32 as i32;
+            (0..n).map(|i| if i % 5 == 4 { edges[rng.below(edges.len())] } else { any(&mut rng) }).collect()
+        };
+        let v = some(500);
+        let x = Tensor::from_i32(v.clone(), &[500], d);
+        let each = |what: &str, y: Tensor, f: &dyn Fn(i64) -> i64| {
+            let want: Vec<i32> = v.iter().map(|&a| wrap(f(a as i64))).collect();
+            let same = !y.dtype().is_float() && y.to_vec_i32() == want;
+            assert!(same, "{what} on {}", d.name());
+        };
+        const C: i64 = 100_000_000;
+        each("+", &x + C as f32, &|a| a + C);
+        each("-", &x - C as f32, &|a| a - C);
+        each("*", &x * C as f32, &|a| a * C);
+        each("+ -2^31", &x + i32::MIN as f32, &|a| a + i32::MIN as i64);
+        each("<", x.lt(C as f32), &|a| (a < C) as i64);
+        each("relu", x.relu(), &|a| a.max(0));
+
+        // Few rows, where almost all repeat, and many, where some get nothing.
+        for (rows, count, width) in [(1, 300, 1), (3, 9000, 1), (700, 900, 2), (900, 5, 3)] {
+            let to: Vec<u32> = (0..count).map(|i| (i * i + i / 7) as u32 % rows as u32).collect();
+            let (base, src) = (some(rows * width), some(count * width));
+            let b = Tensor::from_i32(base.clone(), &[rows, width], d);
+            let s = Tensor::from_i32(src.clone(), &[count, width], d);
+            let at: Vec<i32> = to.iter().flat_map(|&r| vec![r as i32; width]).collect();
+            let at = Tensor::from_i32(at, &[count, width], d);
+            for (op, include) in [Sum, Prod, Max, Min, Mean].into_iter().flat_map(|op| [(op, true), (op, false)]) {
+                let mut want = base.clone();
+                for e in 0..rows * width {
+                    let rows_of = to.iter().zip(src.chunks(width)).filter(|(r, _)| **r as usize == e / width);
+                    let mut all: Vec<i64> = rows_of.map(|(_, line)| line[e % width] as i64).collect();
+                    if all.is_empty() {
+                        continue;
+                    }
+                    if include {
+                        all.push(base[e] as i64);
+                    }
+                    want[e] = wrap(match op {
+                        Sum => all.iter().sum(),
+                        Prod => all.iter().fold(1, |p, &a| wrap(p * a) as i64),
+                        Max => *all.iter().max().unwrap(),
+                        Min => *all.iter().min().unwrap(),
+                        Mean => all.iter().sum::<i64>().div_euclid(all.len() as i64),
+                    });
+                }
+                let what = format!("{op:?} of {count} into {rows}, with its own {include}, on {}", d.name());
+                assert!(b.scatter_reduce(0, &at, &s, op, include).to_vec_i32() == want, "{what}");
+                if include {
+                    // With the numbers on the host.
+                    assert!(b.index_put(0, &to, &s, Some(op)).to_vec_i32() == want, "index_put: {what}");
+                }
+            }
+        }
+        // More than one part.
+        let n = (1 << 20) + 5;
+        let (to, ones) = (Tensor::from_i32(vec![1; n], &[n], d), Tensor::from_i32(vec![2047; n], &[n], d));
+        let y = Tensor::from_i32(vec![0; 3], &[3], d).scatter_along_axis(0, &to, &ones, true);
+        assert_eq!(y.to_vec_i32(), [0, 2047 * n as i32, 0], "{}", d.name());
+    }
+}
+
 /// Against loops: the PyTorch cases have few positions and hardly any repeat.
 #[test]
 fn scattering_matches_loops_at_size() {
