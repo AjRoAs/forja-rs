@@ -19,6 +19,8 @@ mod initializer;
 mod layers;
 #[path = "nn/lora.rs"]
 mod lora;
+#[path = "nn/moe.rs"]
+mod moe;
 #[path = "nn/module.rs"]
 mod module;
 #[path = "nn/more.rs"]
@@ -42,6 +44,7 @@ pub use group::ParamGroup;
 pub use initializer::*;
 pub use layers::*;
 pub use lora::*;
+pub use moe::*;
 pub use module::*;
 pub use more::*;
 pub use quant_linear::*;
