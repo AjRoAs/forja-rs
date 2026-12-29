@@ -24,6 +24,7 @@ impl Keep for KeepLast {
     }
 }
 
+/// Every epoch.
 #[derive(Clone, Copy, Debug)]
 pub struct KeepAll;
 
@@ -51,6 +52,7 @@ pub struct KeepBest {
 }
 
 impl KeepBest {
+    /// The best epoch by `metric` on `split`: `KeepBest::new("Loss", Split::Valid)`.
     pub fn new(metric: &str, split: Split) -> KeepBest {
         KeepBest {
             metric: metric.into(),
@@ -117,6 +119,7 @@ pub struct NoImprovement {
 }
 
 impl NoImprovement {
+    /// Stops after `epochs` epochs in a row without a better `metric` on `split`.
     pub fn new(metric: &str, split: Split, epochs: usize) -> NoImprovement {
         NoImprovement {
             metric: metric.into(),

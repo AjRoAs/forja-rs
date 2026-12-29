@@ -34,14 +34,17 @@ impl Mapping {
         os::map(file, len).map(|ptr| Mapping { ptr, len })
     }
 
+    /// Length of the mapped region in bytes.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether the mapped region has zero bytes.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// The mapped file contents as a read-only byte slice.
     pub fn as_bytes(&self) -> &[u8] {
         if self.len == 0 {
             return &[];

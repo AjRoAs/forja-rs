@@ -428,6 +428,12 @@ fn gelu_tanh<const F: bool>(x: f32) -> f32 {
     tanh::<F>(GELU_A * (x + GELU_B * x * x * x))
 }
 
+/// `x^y` by the C library. That of Windows gives 0 for some results that are subnormal, but not in `f64`.
+#[inline(always)]
+fn library_power(x: f32, y: f32) -> f32 {
+    if cfg!(windows) { f64::from(x).powf(f64::from(y)) as f32 } else { x.powf(y) }
+}
+
 /// `x^y` for positive `x` that are normal numbers, through `f64`: rounded as the C library in all but
 /// a few in a million.
 #[inline(always)]
@@ -528,7 +534,7 @@ fn unary_row<const F: bool>(op: Unary, x: &[f32], out: &mut [f32]) {
             if normal(x) && c.is_finite() {
                 each!(x, out, |x| power::<F>(x, c));
             } else {
-                each!(x, out, |x| x.powf(c));
+                each!(x, out, |x| library_power(x, c));
             }
         }
         Unary::Sin if near(x) => each!(x, out, |x| sin_cos::<F>(x).0),
@@ -787,7 +793,7 @@ fn two_row<const F: bool>(f: Two, x: &[f32], y: &[f32], out: &mut [f32]) {
             if whole && normal(x) {
                 both!(x, y, out, |x, y| power::<F>(x, y));
             } else {
-                both!(x, y, out, |x, y| x.powf(y));
+                both!(x, y, out, |x, y| library_power(x, y));
             }
         }
         Two::Atan2 => both!(x, y, out, |x, y| atan2::<F>(x, y)),

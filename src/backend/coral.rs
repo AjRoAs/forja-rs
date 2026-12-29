@@ -127,6 +127,7 @@ pub struct Tpu {
 }
 
 impl Tpu {
+    /// The bus and the path of the device, to show.
     pub fn name(&self) -> String {
         let bus = if self.bus == 1 { "USB" } else { "PCIe" };
         format!("Coral Edge TPU ({bus}, {})", self.path.to_string_lossy())
@@ -161,7 +162,9 @@ pub fn devices() -> Vec<Tpu> {
 /// An input or output of a [`Model`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Port {
+    /// The name in the model.
     pub name: String,
+    /// The shape in the model, where images are NHWC.
     pub shape: Vec<usize>,
 }
 
@@ -292,6 +295,7 @@ impl Model {
         }
     }
 
+    /// The inputs of the model, in the order that [`Model::run`] takes them.
     pub fn inputs(&self) -> Vec<Port> {
         self.input_tensors()
             .into_iter()
@@ -299,6 +303,7 @@ impl Model {
             .collect()
     }
 
+    /// The outputs of the model, in the order that [`Model::run`] gives them.
     pub fn outputs(&self) -> Vec<Port> {
         self.output_tensors()
             .into_iter()
@@ -449,6 +454,7 @@ pub struct Coral {
 }
 
 impl Coral {
+    /// The Edge TPU number `index` of [`devices`]. Fails without `libedgetpu` or TensorFlow Lite.
     pub fn open(index: usize) -> Result<Coral> {
         let version = text(unsafe {
             // SAFETY: no preconditions; loading fails first if the library is missing.
@@ -465,6 +471,7 @@ impl Coral {
         Ok(Coral { tpu: Some(tpu) })
     }
 
+    /// Models in 8 bits on the CPU, without an Edge TPU. Fails without TensorFlow Lite.
     pub fn cpu() -> Result<Coral> {
         lite().map(|_| Coral { tpu: None })
     }

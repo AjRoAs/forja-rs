@@ -4,12 +4,15 @@ use super::*;
 use std::collections::HashSet;
 
 impl Grads {
+    /// Without any gradient, to fill with [`Grads::insert`].
     pub fn new() -> Grads {
         Grads::default()
     }
+    /// How many tensors have a gradient.
     pub fn len(&self) -> usize {
         self.0.len()
     }
+    /// Whether no tensor has a gradient.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -18,6 +21,7 @@ impl Grads {
         assert_eq!(leaf.shape(), grad.shape(), "gradient shape");
         self.0.insert(leaf.0.id, grad.detach());
     }
+    /// Takes the gradient of `leaf` out.
     pub fn remove(&mut self, leaf: &Tensor) -> Option<Tensor> {
         self.0.remove(&leaf.0.id)
     }

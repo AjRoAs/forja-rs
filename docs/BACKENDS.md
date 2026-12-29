@@ -29,12 +29,12 @@ Tres niveles de comprobación:
 
 Medido el 28-12-2026 en Windows 11, con una RTX 5070 Laptop y una Radeon integrada (gfx1152):
 
-- **CPU:** los tests del workspace, con `FORJA_TEST_DEVICES=cpu`: 873 pasan y 5 fallan.
-  - `pow` y otra función se apartan más de lo que admiten sus tests (`cpu_curve.rs`, `forja-nostd/src/num.rs`).
-  - Con `auto`, `matmul88` da el error -5 de OpenCL en la Radeon, en dos tests. Causa sin buscar.
-  - `hip_kernels_use_no_scratch` necesita HIPRTC, que no estaba instalado.
-- **CUDA:** 12 de los archivos de `tests/`: 201 pasan y 2 fallan, los dos de `tests/device.rs` (el reloj de un kernel corto y quedarse sin memoria).
-- **Sin ejecutar:** Vulkan, DX12, HIP, `burn-forja` y el resto de los tests en CUDA.
+- **CPU:** en la primera pasada de los tests del workspace, 873 pasaban y 5 fallaban. Cuatro están arreglados: las potencias con resultado subnormal (`cpu_curve.rs`), dos `matmul88` que con `auto` iban a la Radeon, y el test de `powi` de `forja-nostd`, que comparaba con una función que cada sistema redondea a su manera. `hip_kernels_use_no_scratch` necesita HIPRTC, que no estaba instalado.
+- **CUDA:** 12 de los archivos de `tests/`: 201 pasaban y 2 fallaban, los dos de `tests/device.rs`, ya arreglados.
+- **OpenCL en la Radeon:** pasan los 107 tests de `device`, `gpu_agreement`, `nn_layers`, `recurrent`, `tensor_ops` y `torch_ops`. Solo tiene 32 KiB de memoria local por grupo: los productos y las capas recurrentes usan allí bloques más pequeños.
+- **Sin ejecutar:** Vulkan, DX12, HIP, `burn-forja` y el resto de los tests en CUDA y en OpenCL.
+
+Tras los arreglos se repitieron los tests de los archivos afectados, no la suite completa.
 
 Los kernels se buscan por líneas dentro de los archivos: `.gitattributes` obliga a descargarlos con LF. Con CRLF fallaba más de la mitad de esos tests en CUDA.
 

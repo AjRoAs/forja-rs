@@ -88,6 +88,7 @@ impl<L: PolicyLearner> Monitor<'_, L> {
         self.steps
     }
 
+    /// Whether somebody asked the run to stop.
     pub fn should_stop(&self) -> bool {
         self.interrupter.should_stop()
     }
@@ -209,6 +210,7 @@ pub struct Report {
     pub steps: usize,
     /// Optimizer steps of this process.
     pub updates: usize,
+    /// How long it took.
     pub seconds: f64,
 }
 
@@ -310,6 +312,8 @@ where
         self
     }
 
+    /// How many steps to take between trainings, and with how many transitions. Panics if either is
+    /// 0.
     pub fn off_policy(mut self, config: OffPolicyConfig) -> Self {
         assert!(config.train_interval > 0, "training every 0 steps");
         assert!(config.train_batch_size > 0, "batches of no transitions");
@@ -330,6 +334,7 @@ where
         self
     }
 
+    /// A name for the run in the screen and the log.
     pub fn label(mut self, label: &str) -> Self {
         self.label = Some(label.into());
         self
@@ -376,11 +381,13 @@ where
         self
     }
 
+    /// Adds a rule to stop early; the first that says so wins.
     pub fn stop_when(mut self, rule: impl StopRule + 'static) -> Self {
         self.stop.push(Box::new(rule));
         self
     }
 
+    /// Adds something that follows the run.
     pub fn observer(mut self, observer: impl Observer + 'static) -> Self {
         self.observers.0.push(Box::new(observer));
         self
@@ -392,10 +399,12 @@ where
         self
     }
 
+    /// The handle to stop the run from elsewhere.
     pub fn interrupter(&self) -> Interrupter {
         self.interrupter.clone()
     }
 
+    /// Uses a handle that already exists, to stop several runs at once.
     pub fn with_interrupter(mut self, interrupter: Interrupter) -> Self {
         self.interrupter = interrupter;
         self

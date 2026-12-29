@@ -18,6 +18,7 @@ pub struct Yarn {
     pub beta_slow: f32,
     /// How much of the ramp applies: with 0 every pair is scaled, as without YaRN.
     pub extrapolation: f32,
+    /// Multiplies `cos` and `sin`.
     pub magnitude: f32,
 }
 
@@ -65,6 +66,7 @@ impl Yarn {
 pub struct Rope {
     /// Values rotated at the start of each head; the rest pass unchanged.
     pub dims: usize,
+    /// The base of the powers: 10000 in the paper, 500000 in LLaMA 3.
     pub base: f32,
     /// Linear position scaling: positions are multiplied by it (ggml's `freq_scale`).
     pub scale: f32,
@@ -79,6 +81,7 @@ pub struct Rope {
 }
 
 impl Rope {
+    /// Without scaling, turning the first half of `dims` with the second. Panics if `dims` is odd.
     pub fn new(dims: usize, base: f32) -> Rope {
         assert!(
             dims.is_multiple_of(2),
@@ -201,8 +204,11 @@ pub struct Projected<'a> {
     pub q: &'a Tensor,
     /// `[positions, kv_heads * head]`.
     pub k: &'a Tensor,
+    /// `[positions, kv_heads * head]`.
     pub v: &'a Tensor,
+    /// Heads of the queries.
     pub heads: usize,
+    /// Heads of the keys and values. Divides `heads`.
     pub kv_heads: usize,
     /// Added to `q`, `k` and `v`.
     pub biases: Option<[&'a Tensor; 3]>,
@@ -265,6 +271,7 @@ pub struct KvCache {
 }
 
 impl KvCache {
+    /// A cache without positions. It takes its shape and device from the first keys.
     pub fn new() -> KvCache {
         KvCache::default()
     }
@@ -290,6 +297,7 @@ impl KvCache {
     pub fn len(&self) -> usize {
         self.len
     }
+    /// Whether it has no positions.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -469,6 +477,7 @@ impl KvCache {
         self.len = self.len.min(len);
     }
 
+    /// Forgets every position and releases the memory.
     pub fn clear(&mut self) {
         self.k = None;
         self.v = None;

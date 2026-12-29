@@ -11,8 +11,11 @@ use crate::{DType, Rng, Tensor, no_grad};
 /// Names, initialization and scale follow PEFT: `A` as a PyTorch layer, `B` zero, so training
 /// starts from the frozen layer, and `scale = alpha / rank`.
 pub struct Lora {
+    /// `A`, `[rank, input, ..]`.
     pub a: Param,
+    /// `B`, `[output, rank]` or `[output, rank, 1, ..]`.
     pub b: Param,
+    /// `alpha / rank`.
     pub scale: f32,
 }
 
@@ -47,6 +50,7 @@ impl Lora {
         (b.matmul(&a) * self.scale).reshape(shape)
     }
 
+    /// Both matrices, under PEFT's names.
     pub fn params(&self) -> Vec<(String, Param)> {
         vec![
             ("lora_A.weight".into(), self.a.clone()),
@@ -78,7 +82,9 @@ fn fold(weight: &Param, delta: impl FnOnce(&[usize]) -> Tensor) {
 
 /// A layer that takes a [`Lora`] adapter.
 pub trait LoraTarget {
+    /// The weight that the adapter adds to.
     fn weight_param(&self) -> &Param;
+    /// The adapter, if it has one.
     fn adapter(&self) -> Option<&Lora>;
     /// Freezes the layer's own parameters and adds an adapter.
     fn add_lora(&mut self, rank: usize, alpha: f32, rng: &mut Rng);
@@ -142,6 +148,7 @@ impl Embedding {
         });
     }
 
+    /// Adds the adapter to the weight and removes it. Does nothing without one.
     pub fn merge_lora(&mut self) {
         if let Some(l) = self.lora.take() {
             fold(&self.weight, |_| {
@@ -154,7 +161,9 @@ impl Embedding {
 /// Which layers [`apply_lora`] adapts, and how.
 #[derive(Clone)]
 pub struct LoraConfig {
+    /// The inner size of the two matrices.
     pub rank: usize,
+    /// The scale is `alpha / rank`.
     pub alpha: f32,
     /// Draws `A` from a normal distribution of this deviation instead of PyTorch's default.
     pub std: Option<f32>,
@@ -165,6 +174,7 @@ pub struct LoraConfig {
 }
 
 impl LoraConfig {
+    /// Every layer that takes an adapter, without quantizing. Narrow it with `target`.
     pub fn new(rank: usize, alpha: f32) -> LoraConfig {
         LoraConfig {
             rank,

@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub struct QuantWeight {
     values: Values,
+    /// What the layer does with its input before the product.
     pub inputs: Inputs,
 }
 
@@ -47,6 +48,7 @@ impl QuantWeight {
             Values::Stored(w) => w.tensor(),
         }
     }
+    /// The shape of the weight before quantizing.
     pub fn shape(&self) -> Vec<usize> {
         match &self.values {
             Values::Scheme(q) => q.shape().to_vec(),

@@ -40,6 +40,7 @@ struct State {
     graphs: HashMap<Key, Graph>,
 }
 
+/// An NPU of Qualcomm through QNN, for matrix products and for whole graphs.
 pub struct Qnn {
     f: Interface,
     htp: bool,
@@ -120,6 +121,7 @@ fn bind(t: &mut Qnn_Tensor_t, data: *mut f32, len: usize) -> Result<()> {
 }
 
 impl Qnn {
+    /// Loads the libraries of QNN, and fails without them.
     pub fn open() -> Result<Qnn> {
         let lib = library()?;
         // SAFETY: the calls follow the order the QNN documentation requires, and every result is

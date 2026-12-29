@@ -120,6 +120,8 @@ pub struct PtFile {
 }
 
 impl PtFile {
+    /// Reads the structure of a file, without running anything in it. Tensors are read when they
+    /// are asked for.
     pub fn open(path: impl AsRef<Path>) -> Result<PtFile> {
         PtFile::new(Source::open(path.as_ref())?)
     }
@@ -128,6 +130,7 @@ impl PtFile {
         PtFile::new(source)
     }
 
+    /// Whether the underlying file is memory-mapped.
     pub fn is_mapped(&self) -> bool {
         self.source.is_mapped()
     }
@@ -171,6 +174,7 @@ impl PtFile {
         Ok(file)
     }
 
+    /// Which of the formats of PyTorch it is.
     pub fn format(&self) -> PtFormat {
         self.format
     }
@@ -180,10 +184,12 @@ impl PtFile {
         self.tensors.keys().map(String::as_str)
     }
 
+    /// The shape of a tensor, or `None` if there is none of that name.
     pub fn shape(&self, name: &str) -> Option<&[usize]> {
         Some(&self.tensors.get(name)?.shape)
     }
 
+    /// The type of a tensor, or `None` if there is none of that name.
     pub fn dtype(&self, name: &str) -> Option<DType> {
         Some(self.tensors.get(name)?.dtype)
     }

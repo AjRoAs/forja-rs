@@ -87,6 +87,7 @@ pub struct Report {
     pub history: History,
     /// Why it ended, if it was before the last epoch.
     pub stopped: Option<String>,
+    /// How long it took.
     pub seconds: f64,
 }
 
@@ -187,6 +188,7 @@ where
         self
     }
 
+    /// Whether to begin again or to go on from a checkpoint.
     pub fn start(mut self, start: Start) -> Self {
         self.start = start;
         self
@@ -201,6 +203,7 @@ where
         self.metric_train(metric.clone()).metric_valid(metric)
     }
 
+    /// Follows a metric only in training.
     pub fn metric_train<Me: Metric>(mut self, metric: Me) -> Self
     where
         <M as Step<T>>::Output: Adaptor<Me::Input>,
@@ -209,6 +212,7 @@ where
         self
     }
 
+    /// Follows a metric only in validation.
     pub fn metric_valid<Me: Metric>(mut self, metric: Me) -> Self
     where
         <M as Step<V>>::Output: Adaptor<Me::Input>,
@@ -239,6 +243,7 @@ where
         self
     }
 
+    /// Adds something that follows the run.
     pub fn observer(mut self, observer: impl Observer + 'static) -> Self {
         self.observers.0.push(Box::new(observer));
         self
@@ -256,6 +261,7 @@ where
         self.interrupter.clone()
     }
 
+    /// Uses a handle that already exists, to stop several runs at once.
     pub fn with_interrupter(mut self, interrupter: Interrupter) -> Self {
         self.interrupter = interrupter;
         self

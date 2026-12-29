@@ -8,12 +8,17 @@ use crate::{Device, Rng, Tensor};
 crate::config! {
     /// The shape of a [`Moe`] layer.
     pub struct MoeConfig {
+        /// Input and output hidden dimension.
         pub size: usize,
+        /// Hidden dimension inside each expert.
         pub intermediate: usize,
+        /// Number of routed experts.
         pub experts: usize,
+        /// Experts selected per token.
         pub top_k: usize = 2,
         /// Renormalizes the `top_k` probabilities so they sum to 1 (Mixtral, Qwen3-MoE, DeepSeek).
         pub normalize: bool = true,
+        /// Whether linear projections include a bias term.
         pub bias: bool = false,
         /// Adds a dense expert that processes every token alongside the routed ones (Qwen2-MoE, DeepSeek).
         pub shared_expert: bool = false,
@@ -23,12 +28,16 @@ crate::config! {
 /// Gated feed-forward block `down_proj(silu(gate_proj(x)) * up_proj(x))`, as in LLaMA, Mixtral,
 /// Qwen and DeepSeek.
 pub struct GatedFeedForward {
+    /// Gate projection `[intermediate, size]`.
     pub gate_proj: Linear,
+    /// Up projection `[intermediate, size]`.
     pub up_proj: Linear,
+    /// Down projection `[size, intermediate]`.
     pub down_proj: Linear,
 }
 
 impl GatedFeedForward {
+    /// Creates a randomly initialized [`GatedFeedForward`] block.
     pub fn new(
         size: usize,
         intermediate: usize,
@@ -131,14 +140,20 @@ pub fn route(logits: &Tensor, top_k: usize, normalize: bool) -> Routing {
 /// Only experts that receive at least one token are evaluated. Parameter names follow Hugging Face
 /// (`gate`, `experts.{i}`, `shared_expert`).
 pub struct Moe<E> {
+    /// Linear router producing `[tokens, experts]` logits.
     pub gate: Linear,
+    /// Routed expert modules.
     pub experts: Vec<E>,
+    /// Optional dense expert applied to every token.
     pub shared_expert: Option<E>,
+    /// Number of experts selected per token.
     pub top_k: usize,
+    /// Whether the `top_k` router weights are renormalized to sum to 1.
     pub normalize: bool,
 }
 
 impl<E> Moe<E> {
+    /// Creates an [`Moe`] layer from an existing router `gate` and list of `experts`.
     pub fn new(gate: Linear, experts: Vec<E>, top_k: usize) -> Moe<E> {
         let count = experts.len();
         assert!(

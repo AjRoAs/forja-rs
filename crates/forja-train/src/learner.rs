@@ -20,7 +20,9 @@ use std::sync::{Arc, Mutex};
 ///
 /// A model whose validation is not like its training implements it for two types of batch.
 pub trait Step<B>: Module {
+    /// What the metrics and, to train, the backward pass read.
     type Output;
+    /// The output for a batch, with its loss.
     fn step(&self, batch: B) -> Self::Output;
 }
 
@@ -29,6 +31,7 @@ pub trait Step<B>: Module {
 pub struct Failure {
     /// `None` if it was not in the work of one device, but in the optimizer.
     pub device: Option<String>,
+    /// The message of the panic.
     pub message: String,
 }
 
@@ -240,21 +243,27 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
         self
     }
 
+    /// The model on the first device.
     pub fn model(&self) -> &M {
         self.model.model()
     }
+    /// All the copies of the model.
     pub fn parallel(&self) -> &DataParallel<M> {
         &self.model
     }
+    /// All the copies of the model, to change them.
     pub fn parallel_mut(&mut self) -> &mut DataParallel<M> {
         &mut self.model
     }
+    /// The model on the first device, without the rest.
     pub fn into_model(self) -> M {
         self.model.into_model()
     }
+    /// The optimizer.
     pub fn optimizer(&self) -> &O {
         &self.optimizer
     }
+    /// The optimizer, to change it.
     pub fn optimizer_mut(&mut self) -> &mut O {
         &mut self.optimizer
     }

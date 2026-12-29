@@ -14,28 +14,41 @@ use crate::{Device, Rng, Tensor};
 crate::config! {
     /// The shape of a [`TransformerEncoder`] or [`TransformerDecoder`].
     pub struct TransformerConfig {
+        /// Values of a position.
         pub size: usize,
+        /// Attention heads. Divides `size`.
         pub heads: usize,
+        /// How many layers, one on the output of the other.
         pub layers: usize,
+        /// The inner size of the feed-forward layers.
         pub feed_forward: usize,
+        /// The probability of dropping a value while training.
         pub dropout: f32 = 0.0,
         /// Normalizes before each sublayer instead of after the residual sum.
         pub norm_first: bool = false,
+        /// Between the two feed-forward layers.
         pub activation: Activation = Activation::Gelu,
+        /// The epsilon of the layer norms.
         pub norm_eps: f32 = 1e-5,
+        /// Lets a query attend to nothing: [`Tensor::quiet_softmax`].
         pub quiet_softmax: bool = false,
     }
 }
 
 /// `linear2(dropout(activation(linear1(x))))`: Burn's `PositionWiseFeedForward`.
 pub struct FeedForward {
+    /// From `size` to `inner`.
     pub linear1: Linear,
+    /// From `inner` back to `size`.
     pub linear2: Linear,
+    /// Between the two layers.
     pub activation: Activation,
+    /// After the activation.
     pub dropout: Dropout,
 }
 
 impl FeedForward {
+    /// With the exact GELU and without dropout.
     pub fn new(size: usize, inner: usize, rng: &mut Rng, device: &Device) -> FeedForward {
         FeedForward {
             linear1: Linear::new(size, inner, true, rng, device),
@@ -92,16 +105,25 @@ fn residual(
     }
 }
 
+/// One layer of a [`TransformerEncoder`]: attention and feed-forward layers, each added to its
+/// input.
 pub struct TransformerEncoderLayer {
+    /// Of the sequence on itself.
     pub self_attn: MultiHeadAttention,
+    /// Applied to each position.
     pub feed_forward: FeedForward,
+    /// Of the attention.
     pub norm1: LayerNorm,
+    /// Of the feed-forward layers.
     pub norm2: LayerNorm,
+    /// Of the output of each sublayer.
     pub dropout: Dropout,
+    /// Normalizes before each sublayer instead of after the sum.
     pub norm_first: bool,
 }
 
 impl TransformerEncoderLayer {
+    /// A layer of the shape that `c` says.
     pub fn new(c: &TransformerConfig, rng: &mut Rng, device: &Device) -> TransformerEncoderLayer {
         TransformerEncoderLayer {
             self_attn: c.attention(rng, device),
@@ -121,6 +143,7 @@ impl TransformerEncoderLayer {
         })
     }
 
+    /// The output for `x` `[batch, time, size]`, attending as `masks` allow.
     pub fn forward_masked(&self, x: &Tensor, masks: Masks) -> Tensor {
         let _layer = crate::profile::layer(self);
         self.run(x, |x| self.self_attn.attend(x, x, x, masks))
@@ -167,11 +190,15 @@ impl Module for TransformerEncoderLayer {
     }
 }
 
+/// A stack of [`TransformerEncoderLayer`], as `torch.nn.TransformerEncoder` with
+/// `batch_first=True`.
 pub struct TransformerEncoder {
+    /// The layers, from the input on.
     pub layers: Vec<TransformerEncoderLayer>,
 }
 
 impl TransformerEncoder {
+    /// `c.layers` layers.
     pub fn new(c: &TransformerConfig, rng: &mut Rng, device: &Device) -> TransformerEncoder {
         TransformerEncoder {
             layers: (0..c.layers)
@@ -180,6 +207,7 @@ impl TransformerEncoder {
         }
     }
 
+    /// The output for `x` `[batch, time, size]`, with the same masks in every layer.
     pub fn forward_masked(&self, x: &Tensor, masks: Masks) -> Tensor {
         let _layer = crate::profile::layer(self);
         self.layers
@@ -214,29 +242,45 @@ impl Module for TransformerEncoder {
 /// Masks of a decoder: over the target itself and over the memory of the encoder.
 #[derive(Clone, Copy, Default)]
 pub struct DecoderMasks<'a> {
+    /// Over the target. Give it [`autoregressive_mask`](super::autoregressive_mask): nothing is
+    /// causal without one.
     pub target: Masks<'a>,
+    /// Over the memory, to hide its padding.
     pub memory: Masks<'a>,
 }
 
 /// What one decoder layer keeps between steps.
 #[derive(Default)]
 pub struct DecoderCache {
+    /// The keys and values of the target so far.
     pub self_attn: KvCache,
+    /// The keys and values of the memory, computed once.
     pub cross: CrossCache,
 }
 
+/// One layer of a [`TransformerDecoder`]: attention to the target, attention to the memory, and
+/// feed-forward layers, each added to its input.
 pub struct TransformerDecoderLayer {
+    /// Of the target on itself.
     pub self_attn: MultiHeadAttention,
+    /// Of the target on the memory.
     pub multihead_attn: MultiHeadAttention,
+    /// Applied to each position.
     pub feed_forward: FeedForward,
+    /// Of the attention to the target.
     pub norm1: LayerNorm,
+    /// Of the attention to the memory.
     pub norm2: LayerNorm,
+    /// Of the feed-forward layers.
     pub norm3: LayerNorm,
+    /// Of the output of each sublayer.
     pub dropout: Dropout,
+    /// Normalizes before each sublayer instead of after the sum.
     pub norm_first: bool,
 }
 
 impl TransformerDecoderLayer {
+    /// A layer of the shape that `c` says.
     pub fn new(c: &TransformerConfig, rng: &mut Rng, device: &Device) -> TransformerDecoderLayer {
         TransformerDecoderLayer {
             self_attn: c.attention(rng, device),
@@ -335,11 +379,15 @@ impl Module for TransformerDecoderLayer {
     }
 }
 
+/// A stack of [`TransformerDecoderLayer`], as `torch.nn.TransformerDecoder` with
+/// `batch_first=True`.
 pub struct TransformerDecoder {
+    /// The layers, from the target on.
     pub layers: Vec<TransformerDecoderLayer>,
 }
 
 impl TransformerDecoder {
+    /// `c.layers` layers.
     pub fn new(c: &TransformerConfig, rng: &mut Rng, device: &Device) -> TransformerDecoder {
         TransformerDecoder {
             layers: (0..c.layers)
@@ -348,6 +396,8 @@ impl TransformerDecoder {
         }
     }
 
+    /// The output for a whole `target` `[batch, time, size]` given the `memory` of the encoder. It
+    /// is causal only if `masks` say so. [`TransformerDecoder::step`] goes position by position.
     pub fn decode(&self, target: &Tensor, memory: &Tensor, masks: DecoderMasks) -> Tensor {
         let _layer = crate::profile::layer(self);
         self.layers

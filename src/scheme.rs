@@ -47,6 +47,7 @@ pub struct QuantScheme {
     /// Whether a symmetric scheme uses the most negative code, -128 in 8 bits. The scale is then
     /// the largest magnitude over 127.5, not 127, and the largest positive value saturates.
     pub full_range: bool,
+    /// Which values share a scale.
     pub granularity: Granularity,
     /// How scales are stored: `F32`, or `F16`, `BF16` or `F8E4M3FN`. In a narrow type they are
     /// rounded up, so that no value saturates, on the host.
@@ -70,7 +71,9 @@ pub enum Calibration {
 /// as long as there are blocks along it.
 #[derive(Clone)]
 pub struct QuantRange {
+    /// The smallest values.
     pub min: Tensor,
+    /// The largest values.
     pub max: Tensor,
 }
 
@@ -78,6 +81,7 @@ pub struct QuantRange {
 /// [`QuantRange`].
 #[derive(Clone)]
 pub struct QuantParams {
+    /// What a step of the codes is worth.
     pub scale: Tensor,
     /// In `I32`.
     pub zero: Option<Tensor>,
@@ -128,10 +132,12 @@ impl QuantScheme {
             ..self
         }
     }
+    /// Uses the most negative code too: see the field of the same name.
     pub fn full_range(self) -> QuantScheme {
         let full_range = true;
         QuantScheme { full_range, ..self }
     }
+    /// Stores the scales in this type.
     pub fn scale_type(self, scale: DType) -> QuantScheme {
         QuantScheme { scale, ..self }
     }
@@ -531,6 +537,7 @@ impl Quantized {
         Ok(Quantized::new(scheme, codes.detach(), params.clone()))
     }
 
+    /// How its values became codes.
     pub fn scheme(&self) -> &QuantScheme {
         &self.scheme
     }
@@ -538,12 +545,15 @@ impl Quantized {
     pub fn codes(&self) -> &Tensor {
         &self.codes
     }
+    /// Its scales and zero points.
     pub fn params(&self) -> &QuantParams {
         &self.params
     }
+    /// The shape of its values.
     pub fn shape(&self) -> &[usize] {
         self.codes.shape()
     }
+    /// The device that holds it.
     pub fn device(&self) -> &Device {
         self.codes.device()
     }
@@ -552,6 +562,7 @@ impl Quantized {
         let of = |t: &Tensor| t.dtype().bytes(t.len());
         of(&self.codes) + of(&self.params.scale) + self.params.zero.as_ref().map_or(0, of)
     }
+    /// A copy on another device.
     pub fn to_device(&self, device: &Device) -> Quantized {
         Quantized::new(
             &self.scheme,
@@ -701,6 +712,7 @@ pub enum Inputs {
 }
 
 impl Inputs {
+    /// How the input is rounded, if it is.
     pub fn scheme(&self) -> Option<&QuantScheme> {
         match self {
             Inputs::Float => None,

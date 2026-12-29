@@ -10,7 +10,9 @@ use forja::{DType, Device, Tensor};
 /// with a vector of 0 and 1 is a single label, and so is a single column of scores.
 #[derive(Clone)]
 pub struct ClassInput {
+    /// `[n, classes]`, or `[n]` for a single label.
     pub scores: Tensor,
+    /// Indices `[n]`, or 0 and 1 with the shape of `scores`.
     pub targets: Tensor,
 }
 
@@ -143,6 +145,7 @@ impl ClassScore {
             counts: Vec::new(),
         }
     }
+    /// Of what was predicted as a class, the share that is of that class.
     pub fn precision() -> ClassScore {
         ClassScore::new(Score::Precision)
     }
@@ -150,6 +153,7 @@ impl ClassScore {
     pub fn recall() -> ClassScore {
         ClassScore::new(Score::Recall)
     }
+    /// The harmonic mean of precision and recall.
     pub fn f1() -> ClassScore {
         ClassScore::f_beta(1.0)
     }
@@ -162,10 +166,12 @@ impl ClassScore {
     pub fn hamming() -> ClassScore {
         ClassScore::new(Score::Hamming)
     }
+    /// Which classes count as predicted.
     pub fn decision(mut self, decision: Decision) -> ClassScore {
         self.decision = decision;
         self
     }
+    /// How the values of the classes are joined.
     pub fn average(mut self, average: Average) -> ClassScore {
         self.average = average;
         self
@@ -290,6 +296,7 @@ pub struct TopKAccuracy {
 }
 
 impl TopKAccuracy {
+    /// The share of samples whose class is among the `k` highest scores. Panics if `k` is 0.
     pub fn new(k: usize) -> TopKAccuracy {
         assert!(k > 0, "k must be at least 1");
         TopKAccuracy {
@@ -358,6 +365,7 @@ pub struct Mcc {
 }
 
 impl Mcc {
+    /// Matthews' correlation coefficient, over all the classes.
     pub fn new() -> Mcc {
         Mcc::default()
     }
@@ -366,6 +374,7 @@ impl Mcc {
         self.threshold = Some(threshold);
         self
     }
+    /// Samples whose target is this index do not count.
     pub fn ignore_index(mut self, index: i32) -> Mcc {
         self.ignore = Some(index);
         self
@@ -486,16 +495,20 @@ impl Curve {
             truth: Vec::new(),
         }
     }
+    /// The area under the ROC curve.
     pub fn auroc() -> Curve {
         Curve::new(Area::Roc)
     }
+    /// The area under the curve of precision and recall.
     pub fn auc_pr() -> Curve {
         Curve::new(Area::PrecisionRecall)
     }
+    /// How the values of the classes are joined.
     pub fn average(mut self, average: Average) -> Curve {
         self.average = average;
         self
     }
+    /// Samples whose target is this index do not count.
     pub fn ignore_index(mut self, index: i32) -> Curve {
         self.ignore = Some(index);
         self

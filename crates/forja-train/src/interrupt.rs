@@ -15,6 +15,7 @@ struct State {
 }
 
 impl Interrupter {
+    /// A handle that has not asked for anything. Its clones are the same handle.
     pub fn new() -> Interrupter {
         Interrupter::default()
     }
@@ -26,10 +27,12 @@ impl Interrupter {
         self.0.stop.store(true, Ordering::Release);
     }
 
+    /// Whether somebody asked to stop.
     pub fn should_stop(&self) -> bool {
         self.0.stop.load(Ordering::Acquire)
     }
 
+    /// Why, if somebody asked to stop and said it.
     pub fn reason(&self) -> Option<String> {
         let reason = self.0.reason.lock().unwrap_or_else(PoisonError::into_inner);
         reason.clone().filter(|_| self.should_stop())

@@ -18,6 +18,7 @@ use crate::{Dataset, Error, Result, SizeConfig, Transform};
 
 /// Builds a batch, on `device`, from items. Closures `Fn(Vec<I>, &Device) -> O` implement it.
 pub trait Batcher<I, O>: Send + Sync {
+    /// The batch of `items`, which come in the order of the epoch.
     fn batch(&self, items: Vec<I>, device: &Device) -> O;
 }
 
@@ -36,7 +37,9 @@ type Strategy = dyn Fn(&[usize]) -> Vec<Vec<usize>> + Send + Sync;
 /// How far an iteration has got, in items.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
+    /// Items given so far.
     pub items: usize,
+    /// Items of the whole epoch.
     pub total: usize,
 }
 
@@ -50,7 +53,9 @@ impl fmt::Display for Progress {
 /// Its `Display` form can go into the metadata of `forja::io::save_checkpoint`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoaderState {
+    /// The seed of the order, or `None` if the items go in their own.
     pub seed: Option<u64>,
+    /// How many epochs came before.
     pub epoch: u64,
     /// The next batch of the epoch.
     pub batch: usize,
@@ -111,6 +116,7 @@ pub struct DataLoaderBuilder<I, O> {
 }
 
 impl<I: Send + 'static, O: Send + 'static> DataLoaderBuilder<I, O> {
+    /// How many items each batch has. 1 unless set.
     pub fn batch_size(mut self, size: usize) -> Self {
         assert!(size > 0, "the batch size must not be 0");
         self.batch_size = size;
@@ -166,6 +172,7 @@ impl<I: Send + 'static, O: Send + 'static> DataLoaderBuilder<I, O> {
         self
     }
 
+    /// The loader of `dataset`, at the start of its first epoch.
     pub fn build(self, dataset: impl Dataset<Item = I> + 'static) -> DataLoader<I, O> {
         let dataset: Arc<dyn Dataset<Item = I>> = Arc::new(dataset);
         let sampled = self.sample.is_some();
@@ -205,6 +212,7 @@ pub struct DataLoader<I, O> {
 }
 
 impl<I: Send + 'static, O: Send + 'static> DataLoader<I, O> {
+    /// Starts a loader whose batches are made by `batcher`.
     pub fn builder(batcher: impl Batcher<I, O> + 'static) -> DataLoaderBuilder<I, O> {
         DataLoaderBuilder {
             batcher: Arc::new(batcher),
@@ -265,6 +273,7 @@ impl<I: Send + 'static, O: Send + 'static> DataLoader<I, O> {
         *self.position.lock().unwrap_or_else(PoisonError::into_inner) = position;
     }
 
+    /// Where it is, to continue from there with the state in another run.
     pub fn state(&self) -> LoaderState {
         let (epoch, batch) = self.position();
         let plan = self.plan(epoch);
@@ -491,6 +500,7 @@ pub struct Batches<'a, I, O> {
 }
 
 impl<I, O> Batches<'_, I, O> {
+    /// How far this epoch has got.
     pub fn progress(&self) -> Progress {
         self.progress
     }

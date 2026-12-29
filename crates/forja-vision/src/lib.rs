@@ -3,6 +3,22 @@
 //! Images are `[n, c, h, w]`, as convolutions take them. What works on values is made of forja's
 //! operations, so it has gradients and runs where the image is; [`connected_components`] is the
 //! only one that always computes on the host. Overlapping boxes are `Tensor::nms`, in forja itself.
+//!
+//! ```
+//! use forja::{Device, Tensor};
+//! use forja_vision::{Connectivity, box_blur, connected_components, rgb_to_gray};
+//!
+//! let device = Device::cpu();
+//! let photo = Tensor::ones(&[1, 3, 8, 8], &device);
+//! let gray = box_blur(&rgb_to_gray(&photo), 3);
+//! assert_eq!(gray.shape(), [1, 1, 8, 8]);
+//!
+//! let mask = Tensor::from_vec(vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0], &[2, 3], &device);
+//! let found = connected_components(&mask, Connectivity::Four);
+//! assert_eq!(found.stats[0].len(), 3); // the background and two pixels
+//! ```
+
+#![warn(missing_docs)]
 
 mod border;
 mod color;

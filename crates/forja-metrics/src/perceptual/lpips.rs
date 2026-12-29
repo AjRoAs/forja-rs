@@ -9,8 +9,11 @@ use std::path::Path;
 /// The network whose activations are compared.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LpipsNet {
+    /// AlexNet, the fastest and the one to compare models with.
     Alex,
+    /// VGG-16, the usual one for a loss.
     Vgg,
+    /// SqueezeNet, the smallest.
     Squeeze,
 }
 
@@ -41,6 +44,7 @@ pub struct Lpips {
 }
 
 impl Lpips {
+    /// From files that are already here: the network, and the linear layers over it.
     pub fn from_files(
         net: LpipsNet,
         backbone: impl AsRef<Path>,
@@ -68,6 +72,7 @@ impl Lpips {
         })
     }
 
+    /// The weights from the cache, downloaded if they are not there.
     #[cfg(feature = "download")]
     pub fn download(net: LpipsNet, device: &Device) -> Result<Lpips> {
         let [backbone, linear] = net.weights();

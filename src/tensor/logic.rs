@@ -6,6 +6,7 @@ use super::*;
 /// number takes the type of the left side, except that a fraction next to integers stays `F32`,
 /// and an `i64` that does not fit in an `i32` is an `I64`.
 pub trait Operand {
+    /// The operand as a tensor on the device of `lhs`.
     fn operand(self, lhs: &Tensor) -> Tensor;
     /// The number, if it is one that the program knows and not a tensor.
     fn constant(&self) -> Option<f64> {
@@ -239,6 +240,7 @@ impl Tensor {
     fn magnitude_bits(&self) -> Tensor {
         &self.detach().to_dtype(DType::F32).reinterpret(DType::I32) & i32::MAX
     }
+    /// Where the elements are NaN, as `Bool`.
     pub fn is_nan(&self) -> Tensor {
         if self.float_lane() == DType::F64 {
             return self.ne(self);

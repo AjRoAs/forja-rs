@@ -7,16 +7,19 @@ use forja_train::{Adaptor, Context, Mean, Metric, Reading};
 
 /// The sum of the rewards of a finished episode.
 pub struct CumulativeRewardInput {
+    /// The sum.
     pub cum_reward: f64,
 }
 
 /// The number of steps of a finished episode.
 pub struct EpisodeLengthInput {
+    /// How many steps.
     pub episode_length: f64,
 }
 
 /// The probability of acting at random in a step, between 0 and 1.
 pub struct ExplorationRateInput {
+    /// The probability.
     pub exploration_rate: f64,
 }
 
@@ -40,6 +43,7 @@ impl Adaptor<EpisodeLengthInput> for EpisodeSummary {
 macro_rules! mean_metric {
     ($metric:ident, $input:ident . $field:ident, $name:literal, $unit:expr, $higher:literal) => {
         impl $metric {
+            /// Without values yet.
             pub fn new() -> $metric {
                 $metric::default()
             }

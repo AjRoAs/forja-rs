@@ -17,6 +17,8 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// A table from the name and the values of each column. An error if they differ in length or
+    /// two share a name.
     pub fn new(columns: Vec<(String, Vec<Cell>)>) -> Result<Frame> {
         let rows = columns.first().map_or(0, |(_, c)| c.len());
         let (names, columns): (Vec<String>, Vec<Vec<Cell>>) = columns.into_iter().unzip();
@@ -49,18 +51,22 @@ impl Frame {
         Frame::new(names.into_iter().zip(text.into_iter().map(typed)).collect())
     }
 
+    /// How many rows it has.
     pub fn len(&self) -> usize {
         self.rows
     }
 
+    /// Whether it has no rows.
     pub fn is_empty(&self) -> bool {
         self.rows == 0
     }
 
+    /// The names of the columns, in order.
     pub fn names(&self) -> &[String] {
         &self.names
     }
 
+    /// The values of a column, or `None` if there is none of that name.
     pub fn column(&self, name: &str) -> Option<&[Cell]> {
         let i = self.names.iter().position(|n| n == name)?;
         Some(&self.columns[i])
@@ -115,6 +121,7 @@ pub struct FrameDataset<I> {
 }
 
 impl<I: DeserializeOwned> FrameDataset<I> {
+    /// Rows are converted when they are asked for, so an error in one comes out then.
     pub fn new(frame: Frame) -> Self {
         FrameDataset {
             frame,

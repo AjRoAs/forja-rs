@@ -13,12 +13,19 @@ use super::*;
 /// What [`Graph::optimize`] changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
+    /// How many nodes there were.
     pub nodes_before: usize,
+    /// How many are left.
     pub nodes_after: usize,
+    /// Nodes removed because they gave what they took.
     pub removed_pass_through: usize,
+    /// Scales and shifts by channel that went into the `Conv` or `Gemm` before them.
     pub folded_into_weights: usize,
+    /// A `MatMul` and the `Add` after it that became one `Gemm`.
     pub fused_linear: usize,
+    /// `Transpose` nodes that became an attribute of the `MatMul` that read them.
     pub fused_transposes: usize,
+    /// Batch normalizations that became a `Mul` and an `Add`.
     pub batch_norms_split: usize,
 }
 

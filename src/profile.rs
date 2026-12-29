@@ -66,7 +66,9 @@ pub use report::{KernelTime, LayerTime, Report};
 /// Which pass of a model a kernel belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Phase {
+    /// Computing the output.
     Forward,
+    /// Computing gradients.
     Backward,
 }
 
@@ -82,13 +84,17 @@ pub struct Mark {
 /// origin.
 #[derive(Clone, Debug)]
 pub struct Span {
+    /// What it was launched for.
     pub mark: Mark,
+    /// Its name.
     pub kernel: Cow<'static, str>,
+    /// When it started.
     pub start: f64,
+    /// When it ended.
     pub end: f64,
 }
 
-/// The part of a [`Backend`] that times kernels. Before each launch it asks [`mark`] whether
+/// The part of a [`Backend`] that times kernels. Before each launch it asks `mark` whether
 /// somebody wants to know.
 pub trait Clock {
     /// Called with `true` before a profile and with `false` after it. Profiles may overlap.
@@ -98,6 +104,7 @@ pub trait Clock {
 }
 
 impl Mark {
+    /// Which of the profiles that are running asked for it.
     pub fn session(&self) -> u32 {
         self.session
     }
@@ -460,6 +467,7 @@ pub struct Profile<'a> {
 }
 
 impl<'a> Profile<'a> {
+    /// A profile of programs that run on `device`.
     pub fn new(device: &Device) -> Profile<'a> {
         Profile {
             device: device.clone(),

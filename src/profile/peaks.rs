@@ -19,6 +19,7 @@ pub struct Peaks {
     /// Bytes per second from the host to the device, and back, in ordinary memory of the program.
     /// Where the device computes in that memory they are `bandwidth`.
     pub upload: f64,
+    /// The same from the device to the host.
     pub download: f64,
 }
 

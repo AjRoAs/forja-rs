@@ -72,6 +72,8 @@ const UNCACHED: usize = 8 << 20;
 /// memory to be overwritten. Swept on 34 MiB of caches: slower at 4 M values, faster at 6 M.
 const SOFTMAX_STREAM: usize = 5 << 20;
 
+/// The backend of the host: every operation, on all the types. The other backends are compared with
+/// it.
 pub struct Cpu;
 
 /// A CPU buffer. Large results are kept when freed, because memory fresh from the system has to

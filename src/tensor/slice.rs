@@ -9,9 +9,11 @@ use std::ops::{Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToIncl
 /// there. With a negative step the same range is walked from its end to its start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slice {
+    /// The first position. A negative one counts from the end.
     pub start: isize,
     /// `None` is the end of the axis.
     pub end: Option<isize>,
+    /// From one position to the next. A negative one goes backwards.
     pub step: isize,
 }
 
@@ -109,6 +111,7 @@ macro_rules! s {
 /// What [`Tensor::pad_mode`] fills the border with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PadMode {
+    /// This value.
     Constant(f32),
     /// The tensor mirrored at its edge, which is not repeated: `[3, 2, 1, 2, 3]`. The border must be
     /// smaller than the axis.

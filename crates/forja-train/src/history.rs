@@ -9,7 +9,9 @@ use std::sync::Arc;
 /// Which data a value comes from.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Split {
+    /// The data that the model learns from.
     Train,
+    /// The data that it is checked with after each epoch.
     Valid,
     /// A test set, by name: see [`Evaluator`](crate::Evaluator).
     Test(Arc<str>),
@@ -41,8 +43,11 @@ impl FromStr for Split {
 /// What a metric is called and how to read its values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Info {
+    /// The name in tables, logs and rules.
     pub name: String,
+    /// The unit of its values, if they have one.
     pub unit: Option<String>,
+    /// Whether a higher value is better.
     pub higher_is_better: bool,
 }
 
@@ -60,9 +65,13 @@ impl Info {
 /// The value of a metric over an epoch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
+    /// From 1.
     pub epoch: usize,
+    /// Which data it comes from.
     pub split: Split,
+    /// The name of the metric.
     pub metric: String,
+    /// Its value.
     pub value: f64,
 }
 
@@ -80,6 +89,7 @@ pub struct History {
 const HEADER: &str = "epoch\tsplit\tmetric\tvalue";
 
 impl History {
+    /// Without values.
     pub fn new() -> History {
         History::default()
     }
@@ -92,10 +102,12 @@ impl History {
         }
     }
 
+    /// The metrics, in the order they were added.
     pub fn metrics(&self) -> &[Info] {
         &self.metrics
     }
 
+    /// Every value, in the order they were measured.
     pub fn rows(&self) -> &[Row] {
         &self.rows
     }
@@ -119,6 +131,7 @@ impl History {
         self.rows.iter().filter(own).map(|r| (r.epoch, r.value))
     }
 
+    /// The value of a metric in one epoch, if it was measured.
     pub fn value(&self, metric: &str, split: &Split, epoch: usize) -> Option<f64> {
         let mut values = self.values(metric, split);
         values.find(|v| v.0 == epoch).map(|v| v.1)

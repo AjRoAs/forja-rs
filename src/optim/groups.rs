@@ -75,15 +75,18 @@ impl GroupsBuilder {
 }
 
 impl Groups {
+    /// Starts to share out the parameters of a model between optimizers.
     pub fn split(params: Vec<(String, Param)>) -> GroupsBuilder {
         GroupsBuilder {
             params,
             groups: Vec::new(),
         }
     }
+    /// How many groups there are.
     pub fn len(&self) -> usize {
         self.groups.len()
     }
+    /// Whether there are no groups.
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
     }
@@ -91,6 +94,7 @@ impl Groups {
     pub fn group(&self, i: usize) -> &dyn Optimizer {
         self.groups[i].optimizer.as_ref()
     }
+    /// The same, to change it.
     pub fn group_mut(&mut self, i: usize) -> &mut dyn Optimizer {
         self.groups[i].optimizer.as_mut()
     }

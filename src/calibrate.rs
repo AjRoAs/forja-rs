@@ -175,6 +175,7 @@ pub struct Gram {
 }
 
 impl Gram {
+    /// Without inputs, to fill with [`Gram::add`].
     pub fn new() -> Gram {
         Gram::default()
     }
@@ -197,6 +198,7 @@ impl Gram {
         self.rows += rows;
     }
 
+    /// How many rows of inputs it has seen.
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -249,7 +251,9 @@ pub enum Order {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gptq {
+    /// Bits and size of the groups that share a scale.
     pub groups: Groups,
+    /// The order in which columns are rounded.
     pub order: Order,
     /// Part of the mean of the diagonal of [`Gram`] added to all of it. More of it trusts the
     /// calibration data less.

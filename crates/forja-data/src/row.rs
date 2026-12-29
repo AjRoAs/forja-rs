@@ -10,14 +10,23 @@ use crate::{Error, Result};
 /// One value of a table; a row is a `Map` from column names.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cell {
+    /// Nothing.
     Null,
+    /// A boolean.
     Bool(bool),
+    /// A signed integer.
     Int(i64),
+    /// An unsigned integer.
     UInt(u64),
+    /// A float.
     Float(f64),
+    /// A text.
     Text(String),
+    /// Bytes that need not be text.
     Bytes(Vec<u8>),
+    /// A list.
     List(Vec<Cell>),
+    /// Names with their values, in order.
     Map(Vec<(String, Cell)>),
 }
 
@@ -28,6 +37,7 @@ pub fn from_cell<T: DeserializeOwned>(cell: Cell) -> Result<T> {
 }
 
 impl Cell {
+    /// The same as JSON, where bytes are a list of numbers.
     pub fn to_json(&self) -> serde_json::Value {
         use serde_json::Value;
         match self {
@@ -45,6 +55,7 @@ impl Cell {
         }
     }
 
+    /// The cell of a JSON value.
     pub fn from_json(value: serde_json::Value) -> Cell {
         use serde_json::Value;
         match value {

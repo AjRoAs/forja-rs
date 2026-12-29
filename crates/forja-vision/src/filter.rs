@@ -30,17 +30,31 @@ pub fn box_blur(x: &Tensor, size: usize) -> Tensor {
 /// A blur for augmenting data: a whole batch gets it, or does not, at random.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Blur {
-    Box { size: usize, probability: f32 },
-    Median { size: usize, probability: f32 },
+    /// [`box_blur`].
+    Box {
+        /// The side of the window.
+        size: usize,
+        /// How likely it is that a batch is blurred.
+        probability: f32,
+    },
+    /// [`median_blur`].
+    Median {
+        /// The side of the window.
+        size: usize,
+        /// How likely it is that a batch is blurred.
+        probability: f32,
+    },
 }
 
 impl Blur {
+    /// Always blurs.
     pub fn apply(&self, x: &Tensor) -> Tensor {
         match *self {
             Blur::Box { size, .. } => box_blur(x, size),
             Blur::Median { size, .. } => median_blur(x, size),
         }
     }
+    /// Blurs with its probability, which takes one number of `rng`.
     pub fn forward(&self, x: &Tensor, rng: &mut Rng) -> Tensor {
         let (Blur::Box { probability, .. } | Blur::Median { probability, .. }) = *self;
         if rng.uniform() < probability {

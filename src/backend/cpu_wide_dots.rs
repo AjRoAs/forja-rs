@@ -624,68 +624,83 @@ unsafe fn codes_32(dtype: DType, b: *const u8) -> __m256i {
 unsafe fn dots_32<const R: usize>(dtype: DType, w: *const u8, job: &Job, i: usize) -> [f32; R] {
     /// Sums under way for each row, for the additions not to wait for one another.
     const WIDE: usize = 4;
-    let (size, groups) = (dtype.block().1, job.k / 32);
-    let has_min = matches!(dtype, DType::Q4_1 | DType::Q5_1);
+    let groups = job.k / 32;
     // SAFETY: the row has `groups` blocks, and the activation rows as many groups.
     unsafe {
         let mut total = [[_mm256_setzero_ps(); WIDE]; R];
         // What the zero point or the minimum adds only needs the sums of the activations.
         let mut rest = [_mm256_setzero_ps(); R];
-        for g in (0..groups).step_by(8) {
-            let count = (groups - g).min(8);
-            let mask = (0xffu32 >> (8 - count)) as u8;
-            let block = |j: usize| w.add((g + j.min(count - 1)) * size);
-            // The headers of 8 blocks: one at a time, each load waits for the register before it.
-            macro_rules! halves_at {
-                ($at:expr) => {{
-                    let half = |j: usize| block(j).add($at).cast::<i16>().read_unaligned() as i32;
-                    let v = _mm_cvtsi32_si128(half(0));
-                    let v = _mm_insert_epi16(v, half(1), 1);
-                    let v = _mm_insert_epi16(v, half(2), 2);
-                    let v = _mm_insert_epi16(v, half(3), 3);
-                    let v = _mm_insert_epi16(v, half(4), 4);
-                    let v = _mm_insert_epi16(v, half(5), 5);
-                    let v = _mm_insert_epi16(v, half(6), 6);
-                    _mm256_cvtph_ps(_mm_insert_epi16(v, half(7), 7))
-                }};
-            }
-            let scale = if dtype == DType::MXFP4 {
-                let e: [f32; 8] = std::array::from_fn(|j| quant::e8m0_half(*block(j)));
-                _mm256_loadu_ps(e.as_ptr())
-            } else {
-                halves_at!(0)
-            };
-            let base = if has_min {
-                halves_at!(2)
-            } else {
-                _mm256_mul_ps(scale, _mm256_set1_ps(-(job.f.zero as f32)))
-            };
-            let mut scales = [[0.0f32; 8]; R];
-            for r in 0..R {
-                let at = (i + r) * groups + g;
-                let x = _mm256_maskz_loadu_ps(mask, job.x.d.as_ptr().add(at));
-                _mm256_storeu_ps(scales[r].as_mut_ptr(), _mm256_mul_ps(scale, x));
-                let sums = _mm256_maskz_loadu_ps(mask, job.x.totals.as_ptr().add(at));
-                rest[r] = _mm256_fmadd_ps(base, sums, rest[r]);
-            }
-            for j in 0..8 {
-                // Not as the end of the range: with a constant one, `j % WIDE` is known.
-                if j == count {
-                    break;
+        // Keep the full batches at a constant count so the compiler can use fixed
+        // weight offsets and unroll the eight dot products without tail checks.
+        #[inline(always)]
+        unsafe fn batch<const R: usize>(
+            dtype: DType, w: *const u8, job: &Job, i: usize, g: usize, count: usize,
+            total: &mut [[__m256; WIDE]; R], rest: &mut [__m256; R],
+        ) {
+            let (size, groups) = (dtype.block().1, job.k / 32);
+            let has_min = matches!(dtype, DType::Q4_1 | DType::Q5_1);
+            unsafe {
+                let mask = (0xffu32 >> (8 - count)) as u8;
+                let block = |j: usize| w.add((g + j.min(count - 1)) * size);
+                // The headers of 8 blocks: one at a time, each load waits for the register before it.
+                macro_rules! halves_at {
+                    ($at:expr) => {{
+                        let half = |j: usize| block(j).add($at).cast::<i16>().read_unaligned() as i32;
+                        let v = _mm_cvtsi32_si128(half(0));
+                        let v = _mm_insert_epi16(v, half(1), 1);
+                        let v = _mm_insert_epi16(v, half(2), 2);
+                        let v = _mm_insert_epi16(v, half(3), 3);
+                        let v = _mm_insert_epi16(v, half(4), 4);
+                        let v = _mm_insert_epi16(v, half(5), 5);
+                        let v = _mm_insert_epi16(v, half(6), 6);
+                        _mm256_cvtph_ps(_mm_insert_epi16(v, half(7), 7))
+                    }};
                 }
-                let u = codes_32(dtype, block(j));
+                let scale = if dtype == DType::MXFP4 {
+                    let e: [f32; 8] = std::array::from_fn(|j| quant::e8m0_half(*block(j)));
+                    _mm256_loadu_ps(e.as_ptr())
+                } else {
+                    halves_at!(0)
+                };
+                let base = if has_min {
+                    halves_at!(2)
+                } else {
+                    _mm256_mul_ps(scale, _mm256_set1_ps(-(job.f.zero as f32)))
+                };
+                let mut scales = [[0.0f32; 8]; R];
                 for r in 0..R {
-                    let x = job.x.q.as_ptr().add((i + r) * job.k + (g + j) * 32);
-                    let t = _mm256_dpbusd_epi32(
-                        _mm256_setzero_si256(),
-                        u,
-                        _mm256_loadu_si256(x.cast()),
-                    );
-                    let sum = &mut total[r][j % WIDE];
-                    *sum =
-                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(t), _mm256_set1_ps(scales[r][j]), *sum);
+                    let at = (i + r) * groups + g;
+                    let x = _mm256_maskz_loadu_ps(mask, job.x.d.as_ptr().add(at));
+                    _mm256_storeu_ps(scales[r].as_mut_ptr(), _mm256_mul_ps(scale, x));
+                    let sums = _mm256_maskz_loadu_ps(mask, job.x.totals.as_ptr().add(at));
+                    rest[r] = _mm256_fmadd_ps(base, sums, rest[r]);
+                }
+                for j in 0..8 {
+                    // Not as the end of the range: with a constant one, `j % WIDE` is known.
+                    if j == count {
+                        break;
+                    }
+                    let u = codes_32(dtype, block(j));
+                    for r in 0..R {
+                        let x = job.x.q.as_ptr().add((i + r) * job.k + (g + j) * 32);
+                        let t = _mm256_dpbusd_epi32(
+                            _mm256_setzero_si256(),
+                            u,
+                            _mm256_loadu_si256(x.cast()),
+                        );
+                        let sum = &mut total[r][j % WIDE];
+                        *sum =
+                            _mm256_fmadd_ps(_mm256_cvtepi32_ps(t), _mm256_set1_ps(scales[r][j]), *sum);
+                    }
                 }
             }
+        }
+        let full = groups / 8 * 8;
+        for g in (0..full).step_by(8) {
+            batch(dtype, w, job, i, g, 8, &mut total, &mut rest);
+        }
+        if full < groups {
+            batch(dtype, w, job, i, full, groups - full, &mut total, &mut rest);
         }
         let mut out = [0.0; R];
         for r in 0..R {

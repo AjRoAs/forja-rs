@@ -82,6 +82,7 @@ struct State {
     targets: [WebGlFramebuffer; 2],
 }
 
+/// A GPU in a browser without WebGPU: every operation is a fragment shader that writes a texture.
 pub struct WebGl {
     name: String,
     /// Texels per row, a power of two.

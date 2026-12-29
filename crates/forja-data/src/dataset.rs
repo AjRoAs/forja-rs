@@ -4,8 +4,10 @@ use crate::{Error, Result};
 
 /// A collection of items with a known size and random access.
 pub trait Dataset: Send + Sync {
+    /// What it gives for each index.
     type Item;
 
+    /// How many items there are.
     fn len(&self) -> usize;
 
     /// The item at `index`; [`Error::OutOfBounds`] if `index >= len()`.
@@ -16,10 +18,12 @@ pub trait Dataset: Send + Sync {
         indices.iter().map(|&i| self.get(i)).collect()
     }
 
+    /// Whether there are no items.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// All the items in order, each as a `Result`.
     fn iter(&self) -> Iter<'_, Self>
     where
         Self: Sized,
@@ -83,6 +87,7 @@ pub struct InMemory<I> {
 }
 
 impl<I> InMemory<I> {
+    /// The items in this order.
     pub fn new(items: Vec<I>) -> Self {
         InMemory { items }
     }
@@ -92,6 +97,7 @@ impl<I> InMemory<I> {
         Ok(InMemory::new(dataset.iter().collect::<Result<_>>()?))
     }
 
+    /// All the items.
     pub fn items(&self) -> &[I] {
         &self.items
     }
@@ -117,6 +123,7 @@ pub struct FromFn<F> {
 }
 
 impl<I, F: Fn(usize) -> I + Send + Sync> FromFn<F> {
+    /// `len` items: the one at `i` is `f(i)`.
     pub fn new(len: usize, f: F) -> Self {
         FromFn { len, f }
     }

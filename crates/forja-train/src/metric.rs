@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 /// Where the loop was when it measured a batch.
 #[derive(Clone, Debug)]
 pub struct Context {
+    /// Which data the batch comes from.
     pub split: Split,
+    /// From 1; 0 in an evaluation.
     pub epoch: usize,
     /// Batches of this split so far, this one included.
     pub iteration: usize,
@@ -33,7 +35,9 @@ pub struct Context {
 /// The value of a metric in one batch, and how much it counts in a mean.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reading {
+    /// The value.
     pub value: f64,
+    /// How much it counts, usually the items of the batch.
     pub weight: f64,
 }
 
@@ -77,9 +81,11 @@ pub trait Metric: Clone + 'static {
     type Input;
     /// The name in tables, logs and rules. It must not have tabs or line breaks.
     fn name(&self) -> String;
+    /// The unit of the value, if it has one.
     fn unit(&self) -> Option<String> {
         None
     }
+    /// Whether a higher value is better.
     fn higher_is_better(&self) -> bool {
         true
     }
@@ -100,17 +106,20 @@ pub trait Metric: Clone + 'static {
     fn text(&self) -> Option<String> {
         None
     }
+    /// Forgets every batch: an epoch starts.
     fn reset(&mut self);
     /// What `value` depends on, to continue in the middle of an epoch. A metric that leaves it
     /// empty counts, in the epoch of an interruption, only the batches after it.
     fn state(&self) -> Vec<f64> {
         Vec::new()
     }
+    /// Goes on from what [`Metric::state`] gave.
     fn load_state(&mut self, _state: &[f64]) {}
 }
 
 /// Gives a metric its input from the output of a [`Step`](crate::Step).
 pub trait Adaptor<T> {
+    /// The input of the metric.
     fn adapt(&self) -> T;
 }
 
@@ -138,9 +147,11 @@ impl Mean {
     pub fn value(&self) -> Option<f64> {
         (self.weight > 0.0).then(|| self.sum / self.weight)
     }
+    /// The sum and the weight, for [`Metric::state`].
     pub fn state(&self) -> Vec<f64> {
         vec![self.sum, self.weight]
     }
+    /// Goes on from what [`Mean::state`] gave.
     pub fn load_state(&mut self, state: &[f64]) {
         if let [sum, weight] = *state {
             *self = Mean { sum, weight };
@@ -153,7 +164,9 @@ impl Mean {
 /// of accumulated batches are averaged with those counts as weights.
 #[derive(Clone)]
 pub struct LossInput {
+    /// The mean loss of the batch, a scalar.
     pub loss: Tensor,
+    /// How many items it is the mean of.
     pub count: usize,
 }
 
@@ -162,6 +175,7 @@ pub struct LossInput {
 pub struct Loss(Mean);
 
 impl Loss {
+    /// Called `Loss`. Lower is better.
     pub fn new() -> Loss {
         Loss::default()
     }
@@ -200,7 +214,9 @@ impl Metric for Loss {
 /// `[n]`, with as many axes in front as needed.
 #[derive(Clone)]
 pub struct AccuracyInput {
+    /// `[n, classes]`.
     pub logits: Tensor,
+    /// The index of the class, `[n]`.
     pub targets: Tensor,
 }
 
@@ -210,6 +226,7 @@ pub struct AccuracyInput {
 pub struct Accuracy(Mean);
 
 impl Accuracy {
+    /// Called `Accuracy`, in percent. Every sample counts.
     pub fn new() -> Accuracy {
         Accuracy::default()
     }
@@ -291,6 +308,7 @@ impl Metric for Accuracy {
 pub struct LearningRate(Option<f64>);
 
 impl LearningRate {
+    /// Called `Learning rate`.
     pub fn new() -> LearningRate {
         LearningRate::default()
     }
@@ -413,6 +431,7 @@ impl<O> Default for MetricSet<O> {
 }
 
 impl<O> MetricSet<O> {
+    /// Without metrics.
     pub fn new() -> MetricSet<O> {
         MetricSet {
             metrics: Vec::new(),
@@ -428,6 +447,7 @@ impl<O> MetricSet<O> {
         self.group = Some(group.clone());
     }
 
+    /// Adds a metric, which takes its input from the output `O`.
     pub fn add<Me: Metric>(&mut self, metric: Me)
     where
         O: Adaptor<Me::Input> + 'static,
@@ -437,10 +457,12 @@ impl<O> MetricSet<O> {
             .push((name.into(), Box::new(Adapted(metric, PhantomData))));
     }
 
+    /// What each metric is called and how to read it, in the order they were added.
     pub fn infos(&self) -> Vec<Info> {
         self.metrics.iter().map(|m| m.1.info()).collect()
     }
 
+    /// Whether there is a metric of that name.
     pub fn has(&self, name: &str) -> bool {
         self.metrics.iter().any(|m| &*m.0 == name)
     }
@@ -554,6 +576,7 @@ impl<O> MetricSet<O> {
         rows.collect()
     }
 
+    /// Forgets every batch: an epoch starts.
     pub fn reset(&mut self) {
         self.pending.clear();
         self.metrics.iter_mut().for_each(|m| m.1.reset());

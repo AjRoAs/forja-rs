@@ -16,6 +16,8 @@ const SHORTEST: usize = 16;
 pub struct Token(String);
 
 impl Token {
+    /// A token from its text, without the spaces around it. An error if it is too short to be a
+    /// secret.
     pub fn new(secret: impl Into<String>) -> Result<Token> {
         let secret = secret.into();
         let secret = secret.trim();

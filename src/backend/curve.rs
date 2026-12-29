@@ -3,10 +3,11 @@
 //!
 //! The formulas are written once, in what C and WGSL have in common, and serve the kernels that run a
 //! function alone and those of [`super::fusion`]. The CPU has its own in `cpu_curve.rs`. A backend
-//! without them returns `None`, and the caller composes the function from [`Unary`] and [`Binary`].
+//! without them returns `None`, and the caller composes the function from [`Unary`](super::Unary) and
+//! [`Binary`](super::Binary).
 //!
 //! In a formula `V` declares a number, `sel(c, a, b)` is `a` where `c` holds and else `b`, and the
-//! functions that start with `f_` are those of the C library or, in WGSL, those of [`WGSL_FN`].
+//! functions that start with `f_` are those of the C library or, in WGSL, those of `WGSL_FN`.
 
 use std::prelude::v1::*;
 
@@ -14,9 +15,14 @@ macro_rules! table {
     ($(#[$about:meta])* $name:ident: $($(#[$doc:meta])* $f:ident $constants:literal $text:expr;)*) => {
         $(#[$about])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum $name { $($(#[$doc])* $f),* }
+        pub enum $name {
+            $($(#[$doc])*
+            #[doc = concat!("\n\n```text\n", $text, "\n```")]
+            $f),*
+        }
 
         impl $name {
+            /// All of them, in the order in which the kernels number them.
             pub const ALL: &'static [$name] = &[$($name::$f),*];
             /// How many constants it takes.
             pub fn constants(self) -> usize {
@@ -146,7 +152,9 @@ table! {
 /// A curve with its constants. Those it does not take are 0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bent {
+    /// The function.
     pub curve: Curve,
+    /// Its constants, `k0` to `k2` in the formulas.
     pub k: [f32; 3],
 }
 

@@ -116,6 +116,7 @@ impl Stored for bf16 {
 /// `a` as [`tile`] reads it: rows of a multiple of 32 values, in the order of
 /// [`Stored::load_wide`]. A copy also starts at a cache line, so a few rows are always copied.
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
 fn arrange<'a, T: Stored>(a: &'a [f32], k: usize) -> Box<dyn Deref<Target = [f32]> + 'a> {
     if !T::SPLIT && k.is_multiple_of(32) && a.len() > 16 * k {
         return Box::new(a);
@@ -123,14 +124,24 @@ fn arrange<'a, T: Stored>(a: &'a [f32], k: usize) -> Box<dyn Deref<Target = [f32
     let wide = k.next_multiple_of(32);
     let mut out = Aligned::zeros(a.len() / k * wide);
     for (a, out) in a.chunks_exact(k).zip(out.chunks_exact_mut(wide)) {
-        for (a, out) in a.chunks(32).zip(out.as_chunks_mut::<32>().0) {
-            let mut all = [0.0; 32];
-            all[..a.len()].copy_from_slice(a);
-            *out = if T::SPLIT {
-                std::array::from_fn(|i| all[i % 16 * 2 + i / 16])
-            } else {
-                all
-            };
+        if !T::SPLIT {
+            out[..k].copy_from_slice(a);
+            continue;
+        }
+        let even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        let odd = _mm512_add_epi32(even, _mm512_set1_epi32(1));
+        let (blocks, tail) = a.as_chunks::<32>();
+        for (src, dst) in blocks.iter().zip(out.as_chunks_mut::<32>().0) {
+            // SAFETY: both blocks contain two complete vectors.
+            unsafe {
+                let lo = _mm512_loadu_ps(src.as_ptr());
+                let hi = _mm512_loadu_ps(src.as_ptr().add(16));
+                _mm512_storeu_ps(dst.as_mut_ptr(), _mm512_permutex2var_ps(lo, even, hi));
+                _mm512_storeu_ps(dst.as_mut_ptr().add(16), _mm512_permutex2var_ps(lo, odd, hi));
+            }
+        }
+        for (i, &x) in tail.iter().enumerate() {
+            out[blocks.len() * 32 + i / 2 + i % 2 * 16] = x;
         }
     }
     Box::new(out)
@@ -386,7 +397,7 @@ pub(super) fn product<T: Stored>(a: &[f32], w: &[T], [m, k, n]: [usize; 3], out:
         let part = |i: usize| (i * step, ((i + 1) * step).min(n));
         // SAFETY: the instructions were detected, and every task has columns of its own.
         if has_avx512() && m <= FEW_WIDE {
-            let a = arrange::<T>(a, k);
+            let a = unsafe { arrange::<T>(a, k) };
             let job = Job { a: &a, ..job };
             return for_tasks(n.div_ceil(step), &|_, i| unsafe {
                 rows_wide(&job, part(i).0, part(i).1)
@@ -436,6 +447,28 @@ pub(super) fn product<T: Stored>(a: &[f32], w: &[T], [m, k, n]: [usize; 3], out:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn arranged_rows_keep_bits_and_zero_padding() {
+        if !has_avx512() {
+            return;
+        }
+        for k in 32usize..=96 {
+            let a: Vec<_> = (1..=3 * k).map(|i| f32::from_bits(0xff80_0000 | i as u32)).collect();
+            let wide = k.next_multiple_of(32);
+            // SAFETY: AVX-512 was detected above.
+            let (split, plain) = unsafe { (arrange::<bf16>(&a, k), arrange::<f16>(&a, k)) };
+            for (r, row) in a.chunks_exact(k).enumerate() {
+                for i in 0..wide {
+                    let bits = row.get(i).copied().unwrap_or_default().to_bits();
+                    let j = i / 32 * 32 + i % 32 / 2 + i % 2 * 16;
+                    assert_eq!(split[r * wide + j].to_bits(), bits);
+                    assert_eq!(plain[r * wide + i].to_bits(), bits);
+                }
+            }
+        }
+    }
 
     /// Lengths that leave a rest in every loop, and the instruction sets this machine would not
     /// pick by itself.

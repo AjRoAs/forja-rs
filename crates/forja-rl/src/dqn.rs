@@ -16,12 +16,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `end + (start - end) e^(-step / decay)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Epsilon {
+    /// The probability in the first step.
     pub start: f64,
+    /// What it tends to.
     pub end: f64,
+    /// Steps in which the distance to `end` falls to `1 / e`.
     pub decay: f64,
 }
 
 impl Epsilon {
+    /// The probability in `step`, counted from 0.
     pub fn at(&self, step: usize) -> f64 {
         self.end + (self.start - self.end) * (-(step as f64) / self.decay).exp()
     }
@@ -40,6 +44,7 @@ impl Default for Epsilon {
 /// How likely the action was to be a random one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Exploration {
+    /// The probability of a random action.
     pub epsilon: f64,
 }
 
@@ -80,6 +85,7 @@ where
         }
     }
 
+    /// The network that values the actions.
     pub fn model(&self) -> &M {
         &self.model
     }
@@ -157,13 +163,16 @@ pub enum DqnLoss {
     Huber,
 }
 
+/// The settings of [`Dqn`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct DqnConfig {
     /// How much the next step counts.
     pub gamma: f64,
     /// How much of the network goes into the target network after each training step.
     pub tau: f64,
+    /// How exploration falls with the steps.
     pub epsilon: Epsilon,
+    /// How the error of a value becomes a loss.
     pub loss: DqnLoss,
     /// Chooses the next action with the network and values it with the target one (van Hasselt et
     /// al. 2015), which overestimates less than taking the largest value of the target.
@@ -190,7 +199,9 @@ impl Default for DqnConfig {
 
 /// What a training step of [`Dqn`] tells. It adapts to the `Loss` metric.
 pub struct DqnOutput {
+    /// The mean loss, a scalar.
     pub loss: Tensor,
+    /// How many transitions it is the mean of.
     pub count: usize,
 }
 
@@ -212,6 +223,7 @@ pub struct Dqn<M, Opt, O> {
     model: M,
     target: M,
     optimizer: Opt,
+    /// The settings.
     pub config: DqnConfig,
     device: Device,
     /// Policies made, so that each explores in its own way.
@@ -255,14 +267,17 @@ where
         }
     }
 
+    /// The network that learns.
     pub fn model(&self) -> &M {
         &self.model
     }
 
+    /// The slower copy that gives the targets.
     pub fn target(&self) -> &M {
         &self.target
     }
 
+    /// The optimizer, to change its rate.
     pub fn optimizer(&mut self) -> &mut Opt {
         &mut self.optimizer
     }

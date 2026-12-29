@@ -25,6 +25,7 @@ pub struct ConvOptions {
 }
 
 impl ConvOptions {
+    /// From one window to the next along each axis.
     pub fn stride(mut self, s: &[usize]) -> Self {
         self.stride = s.to_vec();
         self
@@ -34,6 +35,7 @@ impl ConvOptions {
         self.padding = p.iter().map(|&p| (p, p)).collect();
         self
     }
+    /// From one element of the kernel to the next along each axis.
     pub fn dilation(mut self, d: &[usize]) -> Self {
         self.dilation = d.to_vec();
         self
@@ -56,10 +58,12 @@ impl ConvOptions {
             .collect();
         self
     }
+    /// Splits the channels into `g` groups that do not see each other.
     pub fn groups(mut self, g: usize) -> Self {
         self.groups = g;
         self
     }
+    /// Adds this much to the end of each axis of a transposed convolution.
     pub fn output_padding(mut self, p: &[usize]) -> Self {
         self.output_padding = p.to_vec();
         self
@@ -70,9 +74,13 @@ impl ConvOptions {
 /// PyTorch does.
 #[derive(Clone, Debug, Default)]
 pub struct PoolOptions {
+    /// The size of the windows, one per spatial axis.
     pub kernel: Vec<usize>,
+    /// From one window to the next. Default 1 if left empty.
     pub stride: Vec<usize>,
+    /// `(before, after)` per axis, default none.
     pub padding: Vec<(usize, usize)>,
+    /// From one element of a window to the next. Default 1.
     pub dilation: Vec<usize>,
     /// Rounds the number of windows up: the last one may then run past the end.
     pub ceil_mode: bool,
@@ -81,6 +89,7 @@ pub struct PoolOptions {
 }
 
 impl PoolOptions {
+    /// Windows of this size that do not overlap, without padding.
     pub fn new(kernel: &[usize]) -> Self {
         PoolOptions {
             kernel: kernel.to_vec(),
@@ -88,22 +97,27 @@ impl PoolOptions {
             ..Default::default()
         }
     }
+    /// From one window to the next along each axis.
     pub fn stride(mut self, s: &[usize]) -> Self {
         self.stride = s.to_vec();
         self
     }
+    /// The same padding on both sides of every axis listed.
     pub fn padding(mut self, p: &[usize]) -> Self {
         self.padding = p.iter().map(|&p| (p, p)).collect();
         self
     }
+    /// From one element of a window to the next along each axis.
     pub fn dilation(mut self, d: &[usize]) -> Self {
         self.dilation = d.to_vec();
         self
     }
+    /// Whether to round the number of windows up.
     pub fn ceil_mode(mut self, on: bool) -> Self {
         self.ceil_mode = on;
         self
     }
+    /// Whether padded elements count in the divisor of an average.
     pub fn count_include_pad(mut self, on: bool) -> Self {
         self.count_include_pad = on;
         self

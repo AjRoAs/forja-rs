@@ -55,7 +55,9 @@ impl Checkpoint {
 /// A linear layer with a [`BlockWeight`]. The weight does not train, but gradients cross it.
 #[derive(Clone)]
 pub struct QuantLinear {
+    /// `[output, input]`, in blocks.
     pub weight: BlockWeight,
+    /// `[output]`.
     pub bias: Option<Param>,
 }
 

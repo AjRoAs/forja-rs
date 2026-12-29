@@ -86,6 +86,7 @@ mod engine {
     // SAFETY: only used under the mutex; MLModel has no thread affinity.
     unsafe impl Send for Loaded {}
 
+    /// The NPU of Apple through Core ML, for matrix products.
     #[derive(Default)]
     pub struct CoreMl(Mutex<HashMap<Key, Loaded>>);
 

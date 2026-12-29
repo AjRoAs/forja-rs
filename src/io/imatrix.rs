@@ -53,6 +53,7 @@ const SUMS: &str = ".in_sum";
 const COUNTS: &str = ".counts";
 
 impl Imatrix {
+    /// Without importances. `chunk_size` is how many tokens each chunk of the text has.
     pub fn new(chunk_size: usize) -> Imatrix {
         Imatrix {
             chunk_size,

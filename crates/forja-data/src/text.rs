@@ -23,11 +23,14 @@ pub fn decode(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// A text of a [`TextFolder`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextItem {
+    /// What the file says: see [`decode`].
     pub text: String,
     /// Position of the class in [`TextFolder::classes`].
     pub label: usize,
+    /// The file it comes from.
     pub path: PathBuf,
 }
 
@@ -59,6 +62,7 @@ impl TextFolder {
         Ok(TextFolder { files, classes })
     }
 
+    /// The names of the classes, which the labels number.
     pub fn classes(&self) -> &[String] {
         &self.classes
     }

@@ -9,10 +9,13 @@ pub enum Between {
     /// In proportion to how near each one is.
     #[default]
     Linear,
+    /// The lower of the two.
     Lower,
+    /// The higher of the two.
     Higher,
     /// The nearest one, and halfway the one in an even place.
     Nearest,
+    /// Their mean.
     Midpoint,
 }
 

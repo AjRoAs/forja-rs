@@ -21,6 +21,8 @@
 //! called `name`, `value` or `reset` so that they do not clash with those of `forja_train::Metric`,
 //! which every statistic implements.
 
+#![warn(missing_docs)]
+
 use forja::{Tensor, no_grad};
 
 mod classification;
@@ -36,12 +38,15 @@ pub use text::{Bleu, ErrorRate, RougeL, Smoothing, Tokens};
 
 /// A metric accumulated over batches.
 pub trait Statistic: Clone + 'static {
+    /// What it takes from each batch.
     type Input;
     /// The name in tables and logs.
     fn label(&self) -> String;
+    /// The unit of the value, if it has one.
     fn unit_label(&self) -> Option<&'static str> {
         None
     }
+    /// Whether a higher value is better.
     fn bigger_is_better(&self) -> bool {
         true
     }
@@ -53,6 +58,7 @@ pub trait Statistic: Clone + 'static {
     /// The value over everything since the last [`Statistic::clear`]; `None` if there is nothing to
     /// tell, which is not the same as NaN.
     fn result(&self) -> Option<f64>;
+    /// Forgets what has been accumulated.
     fn clear(&mut self);
     /// Whether [`Statistic::result`] costs too much to show while batches arrive.
     fn slow(&self) -> bool {
@@ -72,11 +78,14 @@ pub trait Statistic: Clone + 'static {
 /// Predictions and what they should have been, of the same shape.
 #[derive(Clone)]
 pub struct Pair {
+    /// What the model gives.
     pub predictions: Tensor,
+    /// What it should have given.
     pub targets: Tensor,
 }
 
 impl Pair {
+    /// Both tensors, which must have the same shape.
     pub fn new(predictions: Tensor, targets: Tensor) -> Pair {
         Pair {
             predictions,

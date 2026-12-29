@@ -18,6 +18,7 @@ const PARTS: usize = 32;
 /// Consecutive nodes of a graph that go to the same device. See [`Graph::blocks`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphBlock {
+    /// Which nodes of the graph.
     pub nodes: Range<usize>,
     /// Bytes of the constants its nodes read, those shared with other blocks included.
     pub weights: usize,
@@ -28,6 +29,7 @@ pub struct GraphBlock {
 /// What `auto` measured on a device, to split a graph.
 #[derive(Clone, Debug)]
 pub struct Times {
+    /// The device that was measured.
     pub device: Device,
     /// Each block on its own. `None` for one with no room there.
     pub blocks: Vec<Option<Duration>>,

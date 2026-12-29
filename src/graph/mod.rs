@@ -76,12 +76,16 @@ use std::sync::Arc;
 /// on a device, integers of more than 16 bits are `I32` tensors and the others keep their type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// Floats.
     Float,
+    /// Integers.
     Int,
+    /// Booleans.
     Bool,
 }
 
 impl Kind {
+    /// What a value of type `dtype` holds.
     pub fn of(dtype: DType) -> Kind {
         match dtype {
             DType::Bool => Kind::Bool,
@@ -94,7 +98,9 @@ impl Kind {
 /// The contents of a constant.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Data {
+    /// Floats, whatever their type in the file.
     F32(Vec<f32>),
+    /// Integers and booleans.
     I64(Vec<i64>),
 }
 
@@ -103,29 +109,36 @@ pub enum Data {
 pub struct Const {
     /// The type in the file. `F16`, `BF16` and `F64` compute in `F32`.
     pub dtype: DType,
+    /// The size of every axis.
     pub shape: Vec<usize>,
+    /// The elements, the last axis changing fastest.
     pub data: Data,
 }
 
 impl Const {
+    /// Whether it holds floats, integers or booleans.
     pub fn kind(&self) -> Kind {
         Kind::of(self.dtype)
     }
+    /// A copy of the elements as `f32`.
     pub fn floats(&self) -> Vec<f32> {
         match &self.data {
             Data::F32(v) => v.clone(),
             Data::I64(v) => v.iter().map(|&x| x as f32).collect(),
         }
     }
+    /// A copy of the elements as `i64`, truncated if they are floats.
     pub fn ints(&self) -> Vec<i64> {
         match &self.data {
             Data::F32(v) => v.iter().map(|&x| x as i64).collect(),
             Data::I64(v) => v.clone(),
         }
     }
+    /// How many elements it has.
     pub fn len(&self) -> usize {
         self.shape.iter().product()
     }
+    /// Whether it has no elements.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -165,14 +178,22 @@ impl Const {
     }
 }
 
+/// The value of an attribute of a [`Node`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Attr {
+    /// An integer.
     Int(i64),
+    /// A float.
     Float(f32),
+    /// A list of integers.
     Ints(Vec<i64>),
+    /// A list of floats.
     Floats(Vec<f32>),
+    /// A text.
     Str(String),
+    /// A list of texts.
     Strs(Vec<String>),
+    /// A tensor.
     Tensor(Arc<Const>),
     /// The body of `If`, `Loop`, `Scan` and the like.
     Graph(Arc<Body>),
@@ -185,6 +206,7 @@ pub enum Attr {
 /// taken from outside, which uploads them once however many times the body runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Body {
+    /// The nodes and values of the subgraph, numbered on their own.
     pub graph: Graph,
     /// Which input of the node gives each captured value: `(input, value of the body)`.
     pub captures: Vec<(usize, usize)>,
@@ -195,20 +217,27 @@ pub struct Body {
 /// may have holes where ONNX leaves optional inputs out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
+    /// The operator.
     pub op: String,
+    /// The name in the file, which may be empty.
     pub name: String,
+    /// Indices in [`Graph::values`].
     pub inputs: Vec<Option<usize>>,
+    /// Indices in [`Graph::values`].
     pub outputs: Vec<usize>,
+    /// The attributes by name. Those left out are not here.
     pub attrs: BTreeMap<String, Attr>,
 }
 
 impl Node {
+    /// An integer attribute, or `default` when it is missing.
     pub fn int(&self, name: &str, default: i64) -> i64 {
         match self.attrs.get(name) {
             Some(Attr::Int(v)) => *v,
             _ => default,
         }
     }
+    /// A float attribute, or `default` when it is missing.
     pub fn float(&self, name: &str, default: f32) -> f32 {
         match self.attrs.get(name) {
             Some(Attr::Float(v)) => *v,
@@ -224,12 +253,14 @@ impl Node {
             _ => None,
         }
     }
+    /// A list of floats, or `None` when it is missing.
     pub fn floats(&self, name: &str) -> Option<Vec<f32>> {
         match self.attrs.get(name) {
             Some(Attr::Floats(v)) => Some(v.clone()),
             _ => None,
         }
     }
+    /// A list of texts, or `None` when it is missing.
     pub fn strs(&self, name: &str) -> Option<Vec<String>> {
         match self.attrs.get(name) {
             Some(Attr::Strs(v)) => Some(v.clone()),
@@ -250,6 +281,7 @@ impl Node {
             _ => None,
         })
     }
+    /// A text attribute, or `default` when it is missing.
     pub fn str(&self, name: &str, default: &str) -> String {
         match self.attrs.get(name) {
             Some(Attr::Str(v)) => v.clone(),
@@ -274,11 +306,14 @@ impl Graph {
 /// A named value of the graph: an input, a constant or the output of a node.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Value {
+    /// The name in the file.
     pub name: String,
+    /// The type of its elements.
     pub dtype: DType,
     /// Known after [`Graph::specialize`], except for values whose shape depends on the data, such
     /// as the boxes that `NonMaxSuppression` keeps and whatever is computed from them.
     pub shape: Option<Vec<usize>>,
+    /// The contents of a constant. `None` for what is only known when it runs.
     pub data: Option<Arc<Const>>,
     /// Smallest and largest elements seen by [`Graph::calibrate`].
     pub range: Option<(f32, f32)>,
@@ -287,6 +322,7 @@ pub struct Value {
 }
 
 impl Value {
+    /// Whether it holds floats, integers or booleans.
     pub fn kind(&self) -> Kind {
         Kind::of(self.dtype)
     }
@@ -301,11 +337,16 @@ pub struct Declared {
     pub dims: Vec<Option<usize>>,
 }
 
+/// A model as ONNX describes it: operations over numbered values. See [the module](self).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Graph {
+    /// The operations, each after those it reads from.
     pub nodes: Vec<Node>,
+    /// Every value: inputs, constants and results.
     pub values: Vec<Value>,
+    /// What to give to run it, as indices in `values`.
     pub inputs: Vec<usize>,
+    /// What it returns, as indices in `values`.
     pub outputs: Vec<usize>,
     /// Sizes the file declares for each input; `None` for a named or missing size.
     pub input_dims: Vec<Vec<Option<usize>>>,
@@ -371,6 +412,7 @@ impl Graph {
         self.values.len() - 1
     }
 
+    /// The shape of value `v`. Panics if it is not known: see [`Value::shape`].
     pub fn shape(&self, v: usize) -> &[usize] {
         self.values[v]
             .shape
@@ -384,6 +426,7 @@ impl Graph {
         all.all(|&v| self.values[v].shape.is_some())
     }
 
+    /// The contents of value `v`, if it is a constant.
     pub fn constant(&self, v: usize) -> Option<&Const> {
         self.values[v].data.as_deref()
     }
@@ -459,6 +502,7 @@ impl Graph {
 /// hands it runs of consecutive nodes it [`supports`](Engine::supports); with every node
 /// supported, the whole model is one program and the device never waits on the CPU.
 pub trait Engine: Send + Sync {
+    /// The name of the device, to show.
     fn name(&self) -> String;
     /// Whether node `n` of the specialized graph `g` can run inside a compiled graph.
     fn supports(&self, g: &Graph, n: &Node) -> bool;
@@ -479,5 +523,6 @@ pub trait Engine: Send + Sync {
 
 /// A compiled graph. Buffers hold `f32` values in the shapes of the graph.
 pub trait Compiled: Send {
+    /// Computes `outputs` from `inputs`, in the order given to [`Engine::compile`].
     fn run(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]]) -> Result<()>;
 }

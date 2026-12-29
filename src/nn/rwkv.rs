@@ -8,9 +8,13 @@ use crate::{Device, Rng, Tensor};
 crate::config! {
     /// The shape of an [`RwkvBlock`].
     pub struct RwkvConfig {
+        /// Model hidden dimension.
         pub size: usize,
+        /// Number of WKV attention heads (must divide `size`).
         pub heads: usize,
+        /// Hidden dimension of the channel-mixing feed-forward sublayer.
         pub feed_forward: usize,
+        /// Normalization epsilon for layer and group norms.
         pub norm_eps: f32 = 1e-5,
     }
 }
@@ -27,9 +31,11 @@ pub struct RwkvCache {
 }
 
 impl RwkvCache {
+    /// Creates an empty [`RwkvCache`].
     pub fn new() -> RwkvCache {
         RwkvCache::default()
     }
+    /// Clears all cached token-shift and WKV states.
     pub fn clear(&mut self) {
         self.time_prev = None;
         self.wkv_state = None;
@@ -63,24 +69,40 @@ fn mix(x: &Tensor, shifted: &Tensor, weight: &Param) -> Tensor {
 /// RWKV time-mixing sublayer: token shift, data-dependent decay, multi-head [`Tensor::wkv`],
 /// per-head [`GroupNorm`] and SiLU output gate.
 pub struct RwkvTimeMix {
+    /// Token-shift interpolation weight for receptance, `[size]`.
     pub time_maa_r: Param,
+    /// Token-shift interpolation weight for key, `[size]`.
     pub time_maa_k: Param,
+    /// Token-shift interpolation weight for value, `[size]`.
     pub time_maa_v: Param,
+    /// Token-shift interpolation weight for decay, `[size]`.
     pub time_maa_w: Param,
+    /// Token-shift interpolation weight for output gate, `[size]`.
     pub time_maa_g: Param,
+    /// Base log-decay parameter `[heads, head_dim]`.
     pub time_decay: Param,
+    /// Current-token bonus `u` `[heads, head_dim]`.
     pub time_first: Param,
+    /// Receptance projection `[size, size]`.
     pub receptance: Linear,
+    /// Key projection `[size, size]`.
     pub key: Linear,
+    /// Value projection `[size, size]`.
     pub value: Linear,
+    /// Data-dependent decay projection `[size, size]`.
     pub decay: Linear,
+    /// Output gate projection `[size, size]`.
     pub gate: Linear,
+    /// Per-head group normalization applied to WKV output.
     pub ln_x: GroupNorm,
+    /// Output projection `[size, size]`.
     pub output: Linear,
+    /// Number of WKV heads.
     pub heads: usize,
 }
 
 impl RwkvTimeMix {
+    /// Creates an [`RwkvTimeMix`] sublayer.
     pub fn new(size: usize, heads: usize, eps: f32, rng: &mut Rng, device: &Device) -> RwkvTimeMix {
         assert!(
             heads > 0 && size.is_multiple_of(heads),
@@ -149,6 +171,7 @@ impl RwkvTimeMix {
         (out, last_x, next_state)
     }
 
+    /// Runs one or more new positions causally after those stored in `cache`.
     pub fn step(&self, x: &Tensor, cache: &mut RwkvCache) -> Tensor {
         let _layer = crate::profile::layer(self);
         let &[batch, time, size] = x.shape() else {
@@ -196,14 +219,20 @@ impl Module for RwkvTimeMix {
 
 /// RWKV channel-mixing sublayer: token shift and squared-ReLU gated feed-forward.
 pub struct RwkvChannelMix {
+    /// Token-shift interpolation weight for key, `[size]`.
     pub time_maa_k: Param,
+    /// Token-shift interpolation weight for receptance, `[size]`.
     pub time_maa_r: Param,
+    /// Key projection `[feed_forward, size]`.
     pub key: Linear,
+    /// Value projection `[size, feed_forward]`.
     pub value: Linear,
+    /// Receptance gate projection `[size, size]`.
     pub receptance: Linear,
 }
 
 impl RwkvChannelMix {
+    /// Creates an [`RwkvChannelMix`] sublayer.
     pub fn new(size: usize, feed_forward: usize, rng: &mut Rng, device: &Device) -> RwkvChannelMix {
         let maa = || Param::new(&Tensor::full(0.5, &[size], device));
         RwkvChannelMix {
@@ -225,6 +254,7 @@ impl RwkvChannelMix {
         (&r * &self.value.forward(&k), last_x)
     }
 
+    /// Runs one or more new positions causally after `cache.channel_prev`.
     pub fn step(&self, x: &Tensor, cache: &mut RwkvCache) -> Tensor {
         let _layer = crate::profile::layer(self);
         let &[batch, time, size] = x.shape() else {
@@ -255,13 +285,18 @@ impl Module for RwkvChannelMix {
 
 /// One RWKV block: pre-norm [`RwkvTimeMix`] residual followed by pre-norm [`RwkvChannelMix`].
 pub struct RwkvBlock {
+    /// Pre-norm before [`Self::time_mix`].
     pub ln1: LayerNorm,
+    /// Pre-norm before [`Self::channel_mix`].
     pub ln2: LayerNorm,
+    /// Time-mixing sublayer.
     pub time_mix: RwkvTimeMix,
+    /// Channel-mixing sublayer.
     pub channel_mix: RwkvChannelMix,
 }
 
 impl RwkvBlock {
+    /// Creates an [`RwkvBlock`] from `c`.
     pub fn new(c: &RwkvConfig, rng: &mut Rng, device: &Device) -> RwkvBlock {
         let mut ln1 = LayerNorm::new(c.size, device);
         let mut ln2 = LayerNorm::new(c.size, device);
@@ -275,6 +310,7 @@ impl RwkvBlock {
         }
     }
 
+    /// Runs one or more new positions causally after those stored in `cache`.
     pub fn step(&self, x: &Tensor, cache: &mut RwkvCache) -> Tensor {
         let _layer = crate::profile::layer(self);
         let x = x + &self.time_mix.step(&self.ln1.forward(x), cache);

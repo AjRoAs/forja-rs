@@ -7,11 +7,17 @@ use std::path::Path;
 /// What the axes of a tensor are: `n` images, `c` channels, rows and columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
+    /// One image without channels, `[h, w]`.
     Hw,
+    /// One image, `[c, h, w]`.
     Chw,
+    /// One image with the channels last, `[h, w, c]`.
     Hwc,
+    /// Images without channels, `[n, h, w]`.
     Nhw,
+    /// Images, `[n, c, h, w]`.
     Nchw,
+    /// Images with the channels last, `[n, h, w, c]`.
     Nhwc,
 }
 
@@ -29,14 +35,18 @@ pub enum Colors {
 pub enum Batch {
     /// One below the other.
     Tiled,
+    /// The mean of all of them, as one image.
     Mean,
 }
 
 /// How to draw a tensor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Picture {
+    /// What each axis is.
     pub layout: Layout,
+    /// How values become colours.
     pub colors: Colors,
+    /// What to do with several images.
     pub batch: Batch,
     /// The values that become 0 and 1, and what lies outside is cut. `None` takes the smallest and
     /// the largest of the tensor.

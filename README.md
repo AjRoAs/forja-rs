@@ -35,7 +35,7 @@ forja = { package = "forja-rs", path = "../forja-rs" }
 | GPU por Metal o DX12 | `gpu:N` | Sin probar |
 | GPU NVIDIA por CUDA | `cuda:N` | Probado |
 | GPU AMD por HIP (ROCm) | `hip:N` | Probado en una Radeon integrada |
-| GPU por OpenCL | `opencl:N` | Probado en NVIDIA |
+| GPU por OpenCL | `opencl:N` | Probado en NVIDIA; en Radeon, [parte de los tests](docs/BACKENDS.md#windows) |
 | NPU AMD XDNA 2 (Linux) | `xdna` | Probado, solo productos de matrices |
 | NPU y GPU Intel | `openvino:NPU`, `openvino:GPU` | Sin probar en Intel; productos de matrices y modelos ONNX enteros |
 | NPU Apple | `coreml` | Nunca ejecutado, solo productos de matrices |
@@ -110,6 +110,8 @@ cargo test --no-default-features                # sin la biblioteca estándar, c
 
 ## Documentación
 
+- La API: `cargo doc --open -p forja-rs`. La primera página es una guía con ejemplos.
+- [Instrucciones para agentes](AGENTS.md), y para quien quiera cambiar forja-rs: dónde está cada cosa, reglas, cómo probar y trampas.
 - [Microcontroladores y `no_std`](docs/EMBEBIDOS.md): qué funciona, cuánto ocupa y cómo probarlo en QEMU.
 - [Backends](docs/BACKENDS.md): requisitos, estado y cómo probar cada uno.
 - [Comparativa con PyTorch y Burn](docs/COMPARATIVA.md): funciones y tiempos.

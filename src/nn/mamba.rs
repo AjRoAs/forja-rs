@@ -8,21 +8,29 @@ use crate::{ConvOptions, Device, Rng, Tensor};
 crate::config! {
     /// The shape of a [`Mamba`] layer.
     pub struct MambaConfig {
+        /// Model hidden dimension.
         pub size: usize,
+        /// State space dimension `N`.
         pub state: usize = 16,
+        /// Depthwise causal convolution kernel width.
         pub conv: usize = 4,
+        /// Expansion factor for the inner channel width (`inner = size * expand`).
         pub expand: usize = 2,
         /// Rank of the step-size projection; `0` uses `size.div_ceil(16)`.
         pub dt_rank: usize = 0,
+        /// Whether input and output projections include a bias.
         pub bias: bool = false,
+        /// Whether the depthwise 1-D convolution includes a bias.
         pub conv_bias: bool = true,
     }
 }
 
 impl MambaConfig {
+    /// Expanded inner dimension `size * expand`.
     pub fn inner(&self) -> usize {
         self.size * self.expand
     }
+    /// Resolved rank of the step-size projection (`size.div_ceil(16)` when `dt_rank == 0`).
     pub fn resolved_dt_rank(&self) -> usize {
         if self.dt_rank == 0 {
             self.size.div_ceil(16)
@@ -42,9 +50,11 @@ pub struct MambaCache {
 }
 
 impl MambaCache {
+    /// Creates an empty [`MambaCache`].
     pub fn new() -> MambaCache {
         MambaCache::default()
     }
+    /// Resets both convolution and SSM states to empty.
     pub fn clear(&mut self) {
         self.conv_state = None;
         self.ssm_state = None;
@@ -56,22 +66,32 @@ impl MambaCache {
 /// Parameter names follow Hugging Face's `MambaMixer` (`in_proj`, `conv1d`, `x_proj`, `dt_proj`,
 /// `a_log`, `d`, `out_proj`).
 pub struct Mamba {
+    /// Input projection `[2 * inner, size]` producing `(x, z)`.
     pub in_proj: Linear,
+    /// Depthwise causal 1-D convolution over `inner` channels.
     pub conv1d: Conv,
+    /// Projection `[dt_rank + 2 * state, inner]` producing `(dt_raw, B, C)`.
     pub x_proj: Linear,
+    /// Step-size projection `[inner, dt_rank]` with bias.
     pub dt_proj: Linear,
     /// Log of `-A`, shape `[inner, state]`.
     pub a_log: Param,
     /// Skip connection `D`, shape `[inner]`.
     pub d: Param,
+    /// Output projection `[size, inner]`.
     pub out_proj: Linear,
+    /// Expanded inner dimension.
     pub inner: usize,
+    /// State space dimension `N`.
     pub state: usize,
+    /// Causal convolution kernel width.
     pub conv: usize,
+    /// Step-size projection rank.
     pub dt_rank: usize,
 }
 
 impl Mamba {
+    /// Creates a [`Mamba`] layer initialized with S4D-Real `a_log` and unit skip `d`.
     pub fn new(c: &MambaConfig, rng: &mut Rng, device: &Device) -> Mamba {
         assert!(c.conv >= 1, "conv kernel must be at least 1");
         let inner = c.inner();

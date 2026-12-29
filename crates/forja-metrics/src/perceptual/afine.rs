@@ -167,8 +167,11 @@ pub struct AfineScores {
     pub scaled: Tensor,
     /// The fidelity of the image to the reference, weighted by the naturalness of both.
     pub afine: Tensor,
+    /// How much the image departs from the reference.
     pub fidelity: Tensor,
+    /// How unnatural the image looks.
     pub natural: Tensor,
+    /// How unnatural the reference looks.
     pub natural_reference: Tensor,
 }
 
@@ -188,6 +191,7 @@ pub struct Afine {
 }
 
 impl Afine {
+    /// From a file that is already here. `NonCommercial` says that the caller accepts its terms.
     pub fn from_files(
         weights: impl AsRef<Path>,
         _terms: NonCommercial,
@@ -240,6 +244,7 @@ impl Afine {
         })
     }
 
+    /// The weights from the cache, downloaded if they are not there.
     #[cfg(feature = "download")]
     pub fn download(terms: NonCommercial, device: &Device) -> Result<Afine> {
         Afine::from_files(super::fetch(&AFINE)?, terms, device)

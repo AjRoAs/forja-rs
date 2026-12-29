@@ -6,14 +6,19 @@ use crate::{ConvOptions, no_grad};
 
 /// Convolution over 1 to 3 spatial axes: PyTorch's `Conv1d`, `Conv2d` and `Conv3d`.
 pub struct Conv {
+    /// `[output, input / groups, kernel..]`.
     pub weight: Param,
+    /// `[output]`.
     pub bias: Option<Param>,
+    /// Stride, padding, dilation and groups.
     pub options: ConvOptions,
     /// With an adapter, `weight` and `bias` are frozen: see [`Conv::add_lora`].
     pub lora: Option<Lora>,
 }
 
 impl Conv {
+    /// One size of `kernel` per spatial axis. `groups` divides `input` and `output`. Set the other
+    /// options in `options`.
     pub fn new(
         input: usize,
         output: usize,
@@ -75,12 +80,17 @@ impl Module for Conv {
 
 /// Transposed convolution: PyTorch's `ConvTranspose1d` to `3d`, weight `[in, out / groups, ..]`.
 pub struct ConvTranspose {
+    /// `[input, output / groups, kernel..]`.
     pub weight: Param,
+    /// `[output]`.
     pub bias: Option<Param>,
+    /// Stride, padding, dilation, groups and output padding.
     pub options: ConvOptions,
 }
 
 impl ConvTranspose {
+    /// One size of `kernel` per spatial axis. `groups` divides `input` and `output`. Set the other
+    /// options in `options`.
     pub fn new(
         input: usize,
         output: usize,
@@ -115,16 +125,24 @@ impl Module for ConvTranspose {
 /// statistics of the batch and updates the running ones as PyTorch does, with `momentum` and the
 /// unbiased variance; otherwise it uses the running ones.
 pub struct BatchNorm {
+    /// One multiplier per channel.
     pub weight: Param,
+    /// What is added to each channel.
     pub bias: Param,
+    /// The mean of each channel seen in training. The optimizer does not change it.
     pub running_mean: Param,
+    /// The variance of each channel seen in training. The optimizer does not change it.
     pub running_var: Param,
+    /// Added to the variance.
     pub eps: f32,
+    /// How much of the running values each batch replaces.
     pub momentum: f32,
+    /// Whether to use the batch. It starts as true; [`super::ModuleExt::eval`] turns it off.
     pub training: bool,
 }
 
 impl BatchNorm {
+    /// PyTorch's defaults: `eps = 1e-5` and `momentum = 0.1`.
     pub fn new(channels: usize, device: &Device) -> BatchNorm {
         let p = |v: f32| Param::new(&Tensor::full(v, &[channels], device));
         BatchNorm {
@@ -206,13 +224,18 @@ impl Module for BatchNorm {
 /// Group normalization of `[n, c, ...]`: channels in `groups` groups, each normalized over its
 /// channels and all positions, then scaled per channel.
 pub struct GroupNorm {
+    /// How many groups the channels are split into.
     pub groups: usize,
+    /// One multiplier per channel.
     pub weight: Param,
+    /// What is added to each channel.
     pub bias: Param,
+    /// Added to the variance.
     pub eps: f32,
 }
 
 impl GroupNorm {
+    /// Panics unless `groups` divides `channels`.
     pub fn new(groups: usize, channels: usize, device: &Device) -> GroupNorm {
         assert_eq!(channels % groups, 0, "{channels} channels in {groups} groups");
         GroupNorm {
@@ -253,11 +276,14 @@ impl Module for GroupNorm {
 
 /// RMS normalization of the last axis with a scale, as in LLaMA and T5.
 pub struct RmsNorm {
+    /// One multiplier per element of the last axis.
     pub weight: Param,
+    /// Added to the mean square.
     pub eps: f32,
 }
 
 impl RmsNorm {
+    /// Weights of 1 and `eps = 1e-6`.
     pub fn new(size: usize, device: &Device) -> RmsNorm {
         RmsNorm { weight: Param::new(&Tensor::ones(&[size], device)), eps: 1e-6 }
     }

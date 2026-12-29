@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Named tensors that [`Remap`] reads one at a time: a map of tensors or an open file.
 pub trait TensorSource {
+    /// The names of all the tensors.
     fn names(&self) -> Vec<String>;
+    /// Reads one tensor to `device`. An error if there is none of that name.
     fn tensor(&self, name: &str, device: &Device) -> Result<Tensor>;
 }
 
@@ -100,6 +102,7 @@ fn any(patterns: &[Regex], name: &str) -> bool {
 }
 
 impl Remap {
+    /// Leaves every tensor as it is, until it gets rules.
     pub fn new() -> Remap {
         Remap::default()
     }

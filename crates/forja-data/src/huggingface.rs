@@ -134,6 +134,8 @@ fn check_name(name: &str) -> Result<()> {
 }
 
 impl HuggingFace {
+    /// The dataset `name`, such as `user/dataset`. Nothing is downloaded, nor the name
+    /// checked, until a split is asked for.
     pub fn new(name: &str) -> HuggingFace {
         HuggingFace {
             name: name.to_string(),

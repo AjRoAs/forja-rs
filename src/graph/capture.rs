@@ -445,6 +445,7 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// A capture without inputs or outputs.
     pub fn new() -> Capture {
         Capture::default()
     }

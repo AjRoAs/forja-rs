@@ -52,10 +52,12 @@ pub enum SizeConfig {
     Source,
     /// A multiple of the dataset's size.
     Ratio(f64),
+    /// This many items.
     Fixed(usize),
 }
 
 impl SizeConfig {
+    /// How many items that is, for a dataset of `source`.
     pub fn resolve(self, source: usize) -> usize {
         match self {
             SizeConfig::Source => source,
@@ -175,6 +177,7 @@ pub struct Concat<D> {
 }
 
 impl<D: Dataset> Concat<D> {
+    /// One dataset after another.
     pub fn new(datasets: Vec<D>) -> Self {
         let ends = datasets
             .iter()
@@ -224,6 +227,7 @@ impl<D: Dataset> Dataset for Windows<D> {
 
 /// The lazy views, on every dataset.
 pub trait Transform: Dataset + Sized {
+    /// Each item through `f`, when it is asked for.
     fn map<O, F: Fn(Self::Item) -> O + Send + Sync>(self, f: F) -> Mapped<Self, F> {
         Mapped { dataset: self, f }
     }
@@ -233,11 +237,14 @@ pub trait Transform: Dataset + Sized {
         Selection::new(self, indices)
     }
 
+    /// The items in a random order, always the same for one `seed`.
     fn shuffled(self, seed: u64) -> Selection<Self> {
         let indices = shuffled_indices(self.len(), &mut Rng::new(seed));
         Selection::new(self, indices)
     }
 
+    /// Items taken at random, always the same for one `seed`. With `replacement` an item may come
+    /// several times.
     fn sample(self, size: SizeConfig, replacement: bool, seed: u64) -> Selection<Self> {
         let size = size.resolve(self.len());
         let indices = sample_indices(self.len(), size, replacement, &mut Rng::new(seed));

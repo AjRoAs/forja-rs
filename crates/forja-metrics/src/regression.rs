@@ -17,12 +17,14 @@ pub struct MeanError {
 }
 
 impl MeanError {
+    /// The mean absolute error.
     pub fn mae() -> MeanError {
         MeanError {
             error: Error::Absolute,
             sum: Sum::default(),
         }
     }
+    /// The mean squared error.
     pub fn mse() -> MeanError {
         MeanError {
             error: Error::Squared,
@@ -94,6 +96,7 @@ pub struct R2Score {
 }
 
 impl R2Score {
+    /// The coefficient of determination: 1 is perfect, and 0 what always giving the mean gets.
     pub fn new() -> R2Score {
         R2Score::default()
     }
@@ -193,7 +196,9 @@ impl Statistic for R2Score {
 /// Logits, `[.., vocabulary]`, and the index of the right token, without their last axis.
 #[derive(Clone)]
 pub struct Logits {
+    /// `[.., vocabulary]`.
     pub logits: Tensor,
+    /// The index of the right token, `[..]`.
     pub targets: Tensor,
 }
 
@@ -206,6 +211,7 @@ pub struct Perplexity {
 }
 
 impl Perplexity {
+    /// Every token counts.
     pub fn new() -> Perplexity {
         Perplexity::default()
     }

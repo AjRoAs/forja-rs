@@ -394,6 +394,7 @@ pub(crate) fn hip_devices() -> Vec<Found> {
         .unwrap_or_default()
 }
 
+/// The NVIDIA card number `index` through CUDA, whose driver is loaded now. Fails without it.
 pub fn cuda(index: usize) -> Result<Native> {
     let lib = cuda_library()?;
     let f = functions(lib, true)?;
@@ -429,6 +430,7 @@ pub fn cuda(index: usize) -> Result<Native> {
     )
 }
 
+/// The AMD card number `index` through HIP. Fails without ROCm's libraries.
 pub fn hip(index: usize) -> Result<Native> {
     let lib = hip_library()?;
     let f = functions(lib, false)?;
@@ -823,6 +825,11 @@ impl Driver for Gpu {
         let status = unsafe { (self.f.memory)(&mut free, &mut total) };
         (status == 0).then_some((total as u64, Some(free as u64)))
     }
+    // Windows lends the memory of the host to a full card, which is then many times slower.
+    fn capacity(&self) -> Option<u64> {
+        let (total, _) = cfg!(windows).then(|| self.memory())??;
+        Some(total)
+    }
     fn alloc(&self, bytes: usize) -> Result<u64> {
         let _free = self.unheld();
         self.current.make()?;
@@ -979,6 +986,7 @@ impl Gpu {
     /// and programs that use the GPU make samples longer, up to ten times. Taking too much away would
     /// leave the shortest kernels without any time, so it keeps the round that they disturbed least, for
     /// as long as the device is open. In each round the one in the middle: the lowest are half as long.
+    /// Windows leaves tens of us between most launches, even held back, so there one of the lowest.
     fn time_empty(&self) -> Result<()> {
         // Of length 0, so every work item leaves at once.
         let mem = self.alloc(4)?;
@@ -1000,7 +1008,7 @@ impl Gpu {
                 for (odd, least) in least.iter_mut().enumerate() {
                     let mut t: Vec<f64> = times.iter().skip(odd).step_by(2).copied().collect();
                     t.sort_by(f64::total_cmp);
-                    *least = least.min(t[t.len() / 2]);
+                    *least = least.min(t[t.len() / if cfg!(windows) { 10 } else { 2 }]);
                 }
             }
             Ok(())
@@ -1688,7 +1696,11 @@ mod tests {
         if hip_devices().is_empty() {
             return;
         }
-        let rtc = hip_rtc(hip_library().unwrap()).unwrap();
+        // The driver of AMD for Windows comes without hipRTC, and then no kernel can be built.
+        let rtc = match hip_rtc(hip_library().unwrap()) {
+            Err(_) if cfg!(windows) => return,
+            rtc => rtc.unwrap(),
+        };
         // Block weights have a product and an opening kernel for each of 4 code widths.
         let blocks = custom_source(&crate::backend::blocks::source());
         let fft = custom_source(&crate::backend::fft::source());

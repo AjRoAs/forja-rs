@@ -27,7 +27,9 @@ pub enum Order {
 /// What a part does next with a piece of the batch, by its number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pass {
+    /// Computes its output.
     Forward(usize),
+    /// Computes its gradients.
     Backward(usize),
 }
 
@@ -84,6 +86,7 @@ pub struct Pipeline<'a> {
 }
 
 impl<'a> Pipeline<'a> {
+    /// Without parts, to add them in order.
     pub fn new() -> Pipeline<'a> {
         Pipeline { parts: Vec::new() }
     }
@@ -100,9 +103,11 @@ impl<'a> Pipeline<'a> {
         self
     }
 
+    /// How many parts it has.
     pub fn len(&self) -> usize {
         self.parts.len()
     }
+    /// Whether it has no parts.
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty()
     }

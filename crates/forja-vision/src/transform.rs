@@ -11,6 +11,7 @@ use forja::{GridMode, GridPadding, Tensor};
 pub struct Affine(pub [[f64; 3]; 2]);
 
 impl Affine {
+    /// Leaves everything where it is.
     pub const IDENTITY: Affine = Affine([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
 
     /// By `angle` radians around a point.
@@ -26,6 +27,7 @@ impl Affine {
     pub fn shear(sx: f64, sy: f64, (x, y): (f64, f64)) -> Affine {
         Affine([[1.0, sx, -sx * y], [sy, 1.0, -sy * x]])
     }
+    /// Reads each pixel from `x` further to the right and `y` further down.
     pub fn translation(x: f64, y: f64) -> Affine {
         Affine([[1.0, 0.0, x], [0.0, 1.0, y]])
     }

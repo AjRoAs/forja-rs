@@ -15,6 +15,7 @@ const REFRESH: Duration = Duration::from_millis(200);
 pub struct IterationSpeed(Option<f64>);
 
 impl IterationSpeed {
+    /// Without batches yet.
     pub fn new() -> IterationSpeed {
         IterationSpeed::default()
     }
@@ -74,6 +75,7 @@ impl System {
     pub fn cpu_use() -> System {
         System::new(Counter::CpuUse)
     }
+    /// The temperature of the processor, in °C, where the system tells it.
     pub fn cpu_temperature() -> System {
         System::new(Counter::CpuTemperature)
     }
@@ -89,9 +91,11 @@ impl System {
     pub fn device_memory(id: &str) -> System {
         System::new(Counter::DeviceMemory(id.into()))
     }
+    /// The temperature of the card, in °C.
     pub fn device_temperature(id: &str) -> System {
         System::new(Counter::DeviceTemperature(id.into()))
     }
+    /// What the card draws, in watts.
     pub fn device_power(id: &str) -> System {
         System::new(Counter::DevicePower(id.into()))
     }

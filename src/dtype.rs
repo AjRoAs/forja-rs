@@ -13,6 +13,7 @@ use std::prelude::v1::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(non_camel_case_types)]
 pub enum DType {
+    /// IEEE single precision, the default.
     F32,
     /// IEEE half precision: 5 exponent bits, 10 mantissa bits.
     F16,
@@ -20,23 +21,31 @@ pub enum DType {
     BF16,
     /// IEEE double precision. GPUs compute it in `F32`.
     F64,
+    /// Signed 32-bit integers.
     I32,
+    /// Unsigned bytes.
     U8,
     /// One byte per element, 0 or 1.
     Bool,
+    /// Signed bytes.
     I8,
+    /// Signed 16-bit integers.
     I16,
+    /// Unsigned 16-bit integers.
     U16,
     /// Values from 2^31 up saturate in `I32`.
     U32,
     /// On GPUs, values beyond `I32` saturate.
     I64,
+    /// On GPUs, values beyond `I32` saturate, as in `I64`.
     U64,
     /// Signed 4-bit integers, two per byte: the first element in the low half, as in ONNX.
     I4,
+    /// Unsigned 4-bit integers, stored as `I4`.
     U4,
     /// Signed 2-bit integers, four per byte: the first element in the lowest two bits.
     I2,
+    /// Unsigned 2-bit integers, stored as `I2`.
     U2,
     /// 8-bit float: 4 exponent bits, 3 mantissa bits, no infinity, NaN only at `S.1111.111`
     /// (largest 448). Conversions to these four types and to `F4E2M1` round to nearest even;
@@ -57,11 +66,15 @@ pub enum DType {
     Q4_0,
     /// Blocks of 32 4-bit codes with a scale and a minimum.
     Q4_1,
+    /// Blocks of 32 5-bit codes with a scale.
     Q5_0,
+    /// Blocks of 32 5-bit codes with a scale and a minimum.
     Q5_1,
     /// Blocks of 256 4-bit codes, whose 8 scales and minimums are quantized too.
     Q4K,
+    /// `Q4K` with 5-bit codes.
     Q5K,
+    /// Blocks of 256 6-bit codes, with a quantized scale per 16.
     Q6K,
     /// Blocks of 256 2-bit codes, with a 4-bit scale and minimum per 16.
     Q2K,
@@ -98,6 +111,7 @@ pub enum DType {
 }
 
 impl DType {
+    /// Every type.
     pub const ALL: [DType; 44] = [
         DType::F32,
         DType::F16,

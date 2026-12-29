@@ -10,7 +10,9 @@ use std::hash::Hash;
 /// Token ids of predictions and references, `[batch, length]`. The lengths may differ.
 #[derive(Clone)]
 pub struct Tokens {
+    /// What the model gives, `[batch, length]`.
     pub predictions: Tensor,
+    /// The references, `[batch, length]`.
     pub targets: Tensor,
 }
 
@@ -90,9 +92,11 @@ impl ErrorRate {
             sum: Sum::default(),
         }
     }
+    /// By words.
     pub fn wer() -> ErrorRate {
         ErrorRate::new(Unit::Word)
     }
+    /// By characters.
     pub fn cer() -> ErrorRate {
         ErrorRate::new(Unit::Character)
     }
@@ -215,6 +219,7 @@ impl Bleu {
             counts: NGrams::default(),
         }
     }
+    /// What to do when no n-gram of some length matches.
     pub fn smoothing(mut self, smoothing: Smoothing) -> Bleu {
         self.smoothing = smoothing;
         self
@@ -362,6 +367,7 @@ pub struct RougeL {
 }
 
 impl RougeL {
+    /// Every token counts.
     pub fn new() -> RougeL {
         RougeL::default()
     }

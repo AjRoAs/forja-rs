@@ -8,10 +8,13 @@ use forja::{ConvOptions, DType, PadMode, Tensor, no_grad};
 
 /// A measure of each image of a batch against its reference.
 pub trait PerImage: Clone + 'static {
+    /// The name in tables and logs.
     fn title(&self) -> String;
+    /// The unit of the scores, if they have one.
     fn unit_title(&self) -> Option<&'static str> {
         None
     }
+    /// Whether a higher score is a better image.
     fn higher(&self) -> bool {
         true
     }
@@ -27,6 +30,7 @@ pub struct ImageMean<M> {
 }
 
 impl<M: PerImage> ImageMean<M> {
+    /// The mean of `measure` over all the images.
     pub fn new(measure: M) -> ImageMean<M> {
         ImageMean {
             measure,
@@ -89,6 +93,7 @@ pub struct Psnr {
 }
 
 impl Psnr {
+    /// For images whose values span `data_range`: 1 or 255. Panics unless it is positive.
     pub fn new(data_range: f64) -> Psnr {
         assert!(data_range > 0.0, "the data range must be positive");
         Psnr {
@@ -126,15 +131,20 @@ pub fn psnr(predictions: &Tensor, targets: &Tensor, data_range: f64) -> Tensor {
 /// with the images reflected past their borders.
 #[derive(Clone, Copy, Debug)]
 pub struct Ssim {
+    /// What the values of the images span: 1 or 255.
     pub data_range: f32,
+    /// The constant that steadies the comparison of brightness.
     pub k1: f32,
+    /// The constant that steadies the comparison of contrast.
     pub k2: f32,
     /// Odd.
     pub window: usize,
+    /// The deviation of the Gaussian window, in pixels.
     pub sigma: f32,
 }
 
 impl Ssim {
+    /// The settings of the paper: a window of 11 with `sigma = 1.5`, `k1 = 0.01` and `k2 = 0.03`.
     pub fn new(data_range: f32) -> Ssim {
         assert!(data_range > 0.0, "the data range must be positive");
         Ssim {
@@ -221,12 +231,14 @@ pub fn ssim(predictions: &Tensor, targets: &Tensor, data_range: f32) -> Tensor {
 /// SSIM over several scales, each half the size of the one before (Wang et al. 2003).
 #[derive(Clone, Debug)]
 pub struct MsSsim {
+    /// The settings of each scale.
     pub ssim: Ssim,
     /// The exponent of each scale, the finest first.
     pub betas: Vec<f32>,
 }
 
 impl MsSsim {
+    /// The five scales of the paper, with its weights.
     pub fn new(data_range: f32) -> MsSsim {
         MsSsim {
             ssim: Ssim::new(data_range),
@@ -293,10 +305,12 @@ impl Dice {
     pub fn new() -> Dice {
         Dice::default()
     }
+    /// Whether the first class counts too.
     pub fn include_background(mut self, include: bool) -> Dice {
         self.include_background = include;
         self
     }
+    /// What steadies the division when a class is in neither image.
     pub fn epsilon(mut self, epsilon: f64) -> Dice {
         self.epsilon = epsilon;
         self

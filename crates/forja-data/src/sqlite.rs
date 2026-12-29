@@ -329,6 +329,7 @@ pub struct SqliteDataset<I> {
 }
 
 impl<I: DeserializeOwned> SqliteDataset<I> {
+    /// Opens the table `split` of a file, only to read. An error if there is no such table.
     pub fn open(path: impl AsRef<Path>, split: &str) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let connection = Connection::open(&path, OPEN_READONLY)?;

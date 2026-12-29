@@ -41,17 +41,24 @@ fn unpacked(root: &Path, name: &str, url: &str, sha256: &str, limit: u64) -> Res
     })
 }
 
+/// A part of a dataset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Split {
+    /// To train with.
     Train,
+    /// To choose settings with. Of these datasets, only [`SpeechCommands`] has one; the others give an
+    /// error.
     Validation,
+    /// To measure the final model with.
     Test,
 }
 
 /// A digit, 28 by 28 grey pixels row by row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MnistItem {
+    /// The 784 pixels, from 0 for the background to 255.
     pub image: Vec<u8>,
+    /// The digit, from 0 to 9.
     pub label: u8,
 }
 
@@ -115,6 +122,7 @@ pub fn mnist(split: Split) -> Result<InMemory<MnistItem>> {
     mnist_in(&cache_dir()?, split)
 }
 
+/// The same as [`mnist`], kept in the folder `root`.
 pub fn mnist_in(root: &Path, split: Split) -> Result<InMemory<MnistItem>> {
     let files = match split {
         Split::Train => &MNIST_FILES[..2],
@@ -138,6 +146,7 @@ pub fn mnist_in(root: &Path, split: Split) -> Result<InMemory<MnistItem>> {
 /// A 32 by 32 colour image: all of red, then green, then blue.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CifarItem {
+    /// The 3072 values.
     pub image: Vec<u8>,
     /// One of 10 classes in CIFAR-10, of 100 in CIFAR-100.
     pub label: u8,
@@ -152,6 +161,7 @@ pub struct Cifar {
 }
 
 impl Cifar {
+    /// The names of the classes, which `label` numbers.
     pub fn classes(&self) -> &[String] {
         &self.classes
     }
@@ -193,6 +203,7 @@ fn cifar_records(files: &[PathBuf], labels: usize, names: &Path) -> Result<Cifar
     })
 }
 
+/// CIFAR-10 in the folder of [`cache_dir`]: see [`cifar10_in`].
 pub fn cifar10(split: Split) -> Result<Cifar> {
     cifar10_in(&cache_dir()?, split)
 }
@@ -217,6 +228,7 @@ pub fn cifar10_in(root: &Path, split: Split) -> Result<Cifar> {
     cifar_records(&files, 1, &dir.join("batches.meta.txt"))
 }
 
+/// CIFAR-100 in the folder of [`cache_dir`]: see [`cifar100_in`].
 pub fn cifar100(split: Split) -> Result<Cifar> {
     cifar100_in(&cache_dir()?, split)
 }
@@ -244,10 +256,13 @@ pub fn cifar100_in(root: &Path, split: Split) -> Result<Cifar> {
 pub struct AgNewsItem {
     /// Index into [`AG_NEWS_CLASSES`].
     pub label: usize,
+    /// The headline.
     pub title: String,
+    /// The text of the article, without the headline.
     pub content: String,
 }
 
+/// The classes of AG News, in the order of its labels.
 pub const AG_NEWS_CLASSES: [&str; 4] = ["World", "Sports", "Business", "Sci/Tech"];
 
 /// Reads a CSV file of `class from 1, title, text`, without a header.
@@ -270,6 +285,7 @@ pub fn read_ag_news(path: &Path) -> Result<InMemory<AgNewsItem>> {
     Ok(InMemory::new(records.collect::<Result<_>>()?))
 }
 
+/// AG News in the folder of [`cache_dir`]: see [`ag_news_in`].
 pub fn ag_news(split: Split) -> Result<InMemory<AgNewsItem>> {
     ag_news_in(&cache_dir()?, split)
 }
@@ -298,11 +314,14 @@ pub const SPEECH_WORDS: [&str; 35] = [
     "house", "marvin", "sheila", "tree", "wow", "backward", "forward", "follow", "learn", "visual",
 ];
 
+/// A recording of [`SpeechCommands`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeechItem {
+    /// The sound.
     pub audio: Audio,
     /// Index into [`SPEECH_WORDS`].
     pub label: usize,
+    /// The file it comes from.
     pub path: PathBuf,
 }
 
@@ -345,6 +364,7 @@ impl SpeechCommands {
         })
     }
 
+    /// The recordings in the folder of [`cache_dir`]: see [`SpeechCommands::in_dir`].
     pub fn new(split: Split) -> Result<SpeechCommands> {
         Self::in_dir(&cache_dir()?, split)
     }

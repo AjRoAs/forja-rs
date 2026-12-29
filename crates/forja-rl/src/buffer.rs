@@ -9,6 +9,7 @@ use forja::{Device, Rng, Tensor};
 /// are already tensors stay on their device. Implement it for observations with several parts, an
 /// image and some numbers for example, with a `Batch` of several tensors.
 pub trait Batchable: Clone + Send + 'static {
+    /// What several of them become: a tensor, or several.
     type Batch;
     /// The batch of `items`, of which there is at least one, on `device`.
     fn batch(items: &[&Self], device: &Device) -> Self::Batch;
@@ -76,9 +77,13 @@ impl<A: Batchable, B: Batchable> Batchable for (A, B) {
 /// One step: from `state`, `action` gave `reward` and led to `next_state`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transition<O, A> {
+    /// What the agent saw.
     pub state: O,
+    /// What it saw after acting.
     pub next_state: O,
+    /// What it did.
     pub action: A,
+    /// What it got for it.
     pub reward: f32,
     /// Nothing comes after `next_state`. A cut by length is not one: see
     /// [`StepResult::truncated`](crate::StepResult::truncated).
@@ -87,17 +92,22 @@ pub struct Transition<O, A> {
 
 /// Several transitions as tensors.
 pub struct TransitionBatch<O: Batchable, A: Batchable> {
+    /// What the agent saw.
     pub states: O::Batch,
+    /// What it saw after acting.
     pub next_states: O::Batch,
+    /// What it did.
     pub actions: A::Batch,
     /// `[n]`.
     pub rewards: Tensor,
     /// `[n]`: 1 where [`Transition::done`], 0 elsewhere.
     pub dones: Tensor,
+    /// How many transitions there are.
     pub len: usize,
 }
 
 impl<O: Batchable, A: Batchable> TransitionBatch<O, A> {
+    /// The batch of `transitions` on `device`.
     pub fn new(transitions: &[&Transition<O, A>], device: &Device) -> Self {
         let n = transitions.len();
         let states: Vec<&O> = transitions.iter().map(|t| &t.state).collect();
@@ -126,6 +136,7 @@ pub struct TransitionBuffer<O, A> {
 }
 
 impl<O: Batchable, A: Batchable> TransitionBuffer<O, A> {
+    /// Without transitions. Once it has `capacity`, each new one replaces the oldest.
     pub fn new(capacity: usize) -> Self {
         assert!(capacity > 0, "a memory of no transitions");
         TransitionBuffer {
@@ -145,14 +156,17 @@ impl<O: Batchable, A: Batchable> TransitionBuffer<O, A> {
         }
     }
 
+    /// How many transitions it has.
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
+    /// Whether it has no transitions.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
+    /// How many transitions fit.
     pub fn capacity(&self) -> usize {
         self.capacity
     }

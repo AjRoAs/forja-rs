@@ -123,6 +123,7 @@ const WIDE: (usize, usize) = (0, 3);
 const TALL: (usize, usize) = (3, 0);
 
 impl InceptionV3 {
+    /// From a file that is already here, that of [`INCEPTION_V3_FID`].
     pub fn from_file(weights: impl AsRef<Path>, device: &Device) -> Result<InceptionV3> {
         let file = &File::open(weights.as_ref(), device)?;
         let root = |spec: Spec| -> Result<Chain> {
@@ -248,6 +249,7 @@ impl InceptionV3 {
         Ok(InceptionV3 { stem, blocks })
     }
 
+    /// The weights from the cache, downloaded if they are not there.
     #[cfg(feature = "download")]
     pub fn download(device: &Device) -> Result<InceptionV3> {
         InceptionV3::from_file(super::fetch(&INCEPTION_V3_FID)?, device)
@@ -341,6 +343,7 @@ pub struct Fid {
 }
 
 impl Fid {
+    /// Without images yet.
     pub fn new(network: InceptionV3) -> Fid {
         Fid {
             network,
@@ -349,16 +352,19 @@ impl Fid {
         }
     }
 
+    /// With the network from the cache, downloaded if it is not there.
     #[cfg(feature = "download")]
     pub fn download(device: &Device) -> Result<Fid> {
         Ok(Fid::new(InceptionV3::download(device)?))
     }
 
+    /// Adds real images `[n, 3, h, w]`.
     pub fn add_real(&mut self, images: &Tensor) {
         let features = no_grad(|| self.network.features(images));
         self.real.add(&features);
     }
 
+    /// Adds images `[n, 3, h, w]` of the model.
     pub fn add_generated(&mut self, images: &Tensor) {
         let features = no_grad(|| self.network.features(images));
         self.generated.add(&features);

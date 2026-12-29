@@ -33,9 +33,15 @@ pub use lbfgs::Lbfgs;
 pub use scale::LossScaler;
 pub use schedule::{Plateau, Schedule};
 
+/// What changes parameters from their gradients. Models read the new values at once: a [`Param`] is
+/// shared.
 pub trait Optimizer {
+    /// One update from the gradients of [`Tensor::backward`]. A parameter without one stays as it
+    /// is.
     fn step(&mut self, grads: &Grads);
+    /// The learning rate.
     fn lr(&self) -> f32;
+    /// Changes the learning rate, as a [`Schedule`] asks before each step.
     fn set_lr(&mut self, lr: f32);
     /// The rate of every group of parameters: one, except in [`Groups`].
     fn rates(&self) -> Vec<f32> {
@@ -281,6 +287,7 @@ impl Slots {
 macro_rules! per_parameter {
     ($($t:ty),*) => {$(
         impl $t {
+            /// One update: see `Optimizer::step`.
             pub fn step(&mut self, grads: &$crate::Grads) {
                 let mut slots = std::mem::take(&mut self.slots);
                 slots.step(self, grads);
@@ -288,7 +295,7 @@ macro_rules! per_parameter {
             }
             /// Keeps an `F32` copy of every parameter of another type and updates that, so steps
             /// smaller than the parameter's precision are not lost. The copies are saved in
-            /// [`Optimizer::state`] as `{param}.master`.
+            /// `Optimizer::state` as `{param}.master`.
             pub fn master_weights(mut self) -> Self {
                 self.slots.master = true;
                 self
@@ -336,9 +343,13 @@ per_parameter!(Sgd, Adam, AdamW);
 /// Stochastic gradient descent, with `torch.optim.SGD`'s momentum, dampening, Nesterov momentum
 /// and L2 weight decay.
 pub struct Sgd {
+    /// The learning rate.
     pub lr: f32,
+    /// How much of the last update each step keeps. 0 is plain gradient descent.
     pub momentum: f32,
+    /// How much of the gradient is left out of the momentum. PyTorch's default is 0.
     pub dampening: f32,
+    /// Looks ahead along the momentum.
     pub nesterov: bool,
     /// Added to the gradient as `weight_decay * p`.
     pub weight_decay: f32,
@@ -346,6 +357,7 @@ pub struct Sgd {
 }
 
 impl Sgd {
+    /// Without dampening, Nesterov momentum or weight decay: change the fields for them.
     pub fn new(params: Vec<(String, Param)>, lr: f32, momentum: f32) -> Sgd {
         Sgd {
             lr,
@@ -455,17 +467,23 @@ impl Moments {
 
 /// Adam with an L2 penalty, as `torch.optim.Adam`; `amsgrad` keeps the largest second moment.
 pub struct Adam {
+    /// The learning rate.
     pub lr: f32,
+    /// Smoothing of the gradient.
     pub beta1: f32,
+    /// Smoothing of its square.
     pub beta2: f32,
+    /// Added to the root of the second moment.
     pub eps: f32,
     /// Added to the gradient as `weight_decay * p`. See [`AdamW`] for the decoupled kind.
     pub weight_decay: f32,
+    /// Divides by the largest second moment seen, not by the last one.
     pub amsgrad: bool,
     slots: Slots,
 }
 
 impl Adam {
+    /// PyTorch's defaults: betas of 0.9 and 0.999, `eps = 1e-8` and no weight decay.
     pub fn new(params: Vec<(String, Param)>, lr: f32) -> Adam {
         Adam {
             lr,
@@ -503,11 +521,17 @@ impl Rule for Adam {
 
 /// Adam with decoupled weight decay, as `torch.optim.AdamW`.
 pub struct AdamW {
+    /// The learning rate.
     pub lr: f32,
+    /// Smoothing of the gradient.
     pub beta1: f32,
+    /// Smoothing of its square.
     pub beta2: f32,
+    /// Added to the root of the second moment.
     pub eps: f32,
+    /// Each step first multiplies the parameter by `1 - lr * weight_decay`.
     pub weight_decay: f32,
+    /// Divides by the largest second moment seen, not by the last one.
     pub amsgrad: bool,
     /// Cautious weight decay (Chen et al. 2025, arXiv:2510.12402): decays only the entries where
     /// the step and the weight have the same sign, `u * p >= 0`.
@@ -516,6 +540,7 @@ pub struct AdamW {
 }
 
 impl AdamW {
+    /// PyTorch's defaults for the rest: betas of 0.9 and 0.999, and `eps = 1e-8`.
     pub fn new(params: Vec<(String, Param)>, lr: f32, weight_decay: f32) -> AdamW {
         AdamW {
             lr,

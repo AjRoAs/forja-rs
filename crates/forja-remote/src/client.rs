@@ -35,6 +35,7 @@ impl Default for Options {
 }
 
 impl Options {
+    /// The same as `default`: without a token, and waiting up to 10 seconds.
     pub fn new() -> Options {
         Options::default()
     }
@@ -124,6 +125,7 @@ impl Host {
     pub fn offers(&self) -> &[Offer] {
         &self.offers
     }
+    /// The devices of the server, open and in its order.
     pub fn devices(&self) -> &[Device] {
         &self.devices
     }

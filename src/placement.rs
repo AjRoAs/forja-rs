@@ -385,6 +385,7 @@ impl Sizes {
 /// What `auto` measured on a device.
 #[derive(Clone, Debug)]
 pub struct Measured {
+    /// The device that was measured.
     pub device: Device,
     /// Computing one block.
     pub block: Duration,
@@ -423,6 +424,7 @@ impl Placement {
     pub fn len(&self) -> usize {
         self.blocks.len()
     }
+    /// Whether the model has no blocks.
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
     }

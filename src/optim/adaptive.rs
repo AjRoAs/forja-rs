@@ -22,11 +22,13 @@ fn rms(x: &Tensor) -> Tensor {
 
 /// AdaGrad, as `torch.optim.Adagrad`.
 pub struct AdaGrad {
+    /// The learning rate.
     pub lr: f32,
     /// The rate at step `t` is `lr / (1 + (t - 1) * lr_decay)`.
     pub lr_decay: f32,
     /// L2 penalty added to the gradient.
     pub weight_decay: f32,
+    /// Added to the root of the sum of squares.
     pub eps: f32,
     /// What the sum of squares starts from.
     pub initial_accumulator_value: f32,
@@ -34,6 +36,7 @@ pub struct AdaGrad {
 }
 
 impl AdaGrad {
+    /// PyTorch's defaults for the rest.
     pub fn new(params: Vec<(String, Param)>, lr: f32) -> AdaGrad {
         AdaGrad {
             lr,
@@ -69,12 +72,15 @@ impl Rule for AdaGrad {
 
 /// RMSprop, as `torch.optim.RMSprop`, with its momentum and centered variants.
 pub struct RmsProp {
+    /// The learning rate.
     pub lr: f32,
     /// Smoothing of the mean square.
     pub alpha: f32,
+    /// Added to the root of the mean square.
     pub eps: f32,
     /// L2 penalty added to the gradient.
     pub weight_decay: f32,
+    /// How much of the last update each step keeps.
     pub momentum: f32,
     /// Divides by an estimate of the variance of the gradient instead of its mean square.
     pub centered: bool,
@@ -82,6 +88,7 @@ pub struct RmsProp {
 }
 
 impl RmsProp {
+    /// PyTorch's defaults for the rest.
     pub fn new(params: Vec<(String, Param)>, lr: f32) -> RmsProp {
         RmsProp {
             lr,
@@ -155,6 +162,7 @@ impl Rule for RmsProp {
 /// `scale_parameter` it is multiplied by the root mean square of the parameter, at least `eps2`.
 /// The decoupled weight decay uses that same rate; Burn's uses `lr` alone.
 pub struct Adafactor {
+    /// The learning rate, or its limit with `relative_step`.
     pub lr: f32,
     /// Added to the squared gradient.
     pub eps1: f32,
@@ -164,13 +172,17 @@ pub struct Adafactor {
     pub clip_threshold: f32,
     /// The second moment decays by `1 - t^decay_rate`.
     pub decay_rate: f32,
+    /// Lowers the rate with the steps, as above.
     pub relative_step: bool,
+    /// Multiplies the rate by the size of the parameter, as above.
     pub scale_parameter: bool,
+    /// Decoupled, with the rate of the step.
     pub weight_decay: f32,
     slots: Slots,
 }
 
 impl Adafactor {
+    /// The defaults of transformers, with `relative_step` and `scale_parameter`.
     pub fn new(params: Vec<(String, Param)>, lr: f32) -> Adafactor {
         Adafactor {
             lr,
@@ -254,10 +266,15 @@ impl Rule for Adafactor {
 /// LAMB (You et al. 2019) as in Burn and in timm's `Lamb` with `always_adapt`: Adam's step plus
 /// `weight_decay * p`, scaled by `‖p‖ / ‖step‖` (1 when either norm is 0).
 pub struct Lamb {
+    /// The learning rate.
     pub lr: f32,
+    /// Smoothing of the gradient.
     pub beta1: f32,
+    /// Smoothing of its square.
     pub beta2: f32,
+    /// Added to the root of the second moment.
     pub eps: f32,
+    /// Added to the step as `weight_decay * p`, before scaling it.
     pub weight_decay: f32,
     /// Scale each update by the trust ratio; without it this is Adam with the decay added to the
     /// step.
@@ -266,6 +283,7 @@ pub struct Lamb {
 }
 
 impl Lamb {
+    /// Betas of 0.9 and 0.999, `eps = 1e-6` and no weight decay.
     pub fn new(params: Vec<(String, Param)>, lr: f32) -> Lamb {
         Lamb {
             lr,
@@ -312,11 +330,17 @@ impl Rule for Lamb {
 /// Adan (Xie et al. 2022), as timm's `Adan`: Nesterov momentum estimated from the difference of
 /// consecutive gradients.
 pub struct Adan {
+    /// The learning rate.
     pub lr: f32,
+    /// Smoothing of the gradient.
     pub beta1: f32,
+    /// Smoothing of the difference of gradients.
     pub beta2: f32,
+    /// Smoothing of the square.
     pub beta3: f32,
+    /// Added to the root of the second moment.
     pub eps: f32,
+    /// Decoupled: see `no_prox`.
     pub weight_decay: f32,
     /// Decay as `p * (1 - lr * weight_decay)` before the step; otherwise the step is divided by
     /// `1 + lr * weight_decay` after it (the proximal form of the paper).
@@ -325,6 +349,7 @@ pub struct Adan {
 }
 
 impl Adan {
+    /// Betas of 0.98, 0.92 and 0.99, `eps = 1e-8` and no weight decay.
     pub fn new(params: Vec<(String, Param)>, lr: f32) -> Adan {
         Adan {
             lr,
@@ -379,14 +404,19 @@ impl Rule for Adan {
 /// Lion (Chen et al. 2023), as timm's `Lion`: the sign of a momentum, with decoupled weight decay.
 /// It usually wants a rate 3 to 10 times smaller than AdamW and a larger decay.
 pub struct Lion {
+    /// The learning rate: how far every value moves in a step.
     pub lr: f32,
+    /// How much of the momentum goes into the sign.
     pub beta1: f32,
+    /// Smoothing of the momentum.
     pub beta2: f32,
+    /// Each step first multiplies the parameter by `1 - lr * weight_decay`.
     pub weight_decay: f32,
     slots: Slots,
 }
 
 impl Lion {
+    /// Betas of 0.9 and 0.99, and no weight decay.
     pub fn new(params: Vec<(String, Param)>, lr: f32) -> Lion {
         Lion {
             lr,
@@ -430,15 +460,21 @@ pub enum MuonLr {
 ///
 /// PyTorch always runs the iteration in `bfloat16`. forja runs its products in [`Muon::products`].
 pub struct Muon {
+    /// The learning rate, before `adjust_lr`.
     pub lr: f32,
     /// Decoupled, with the rate before [`MuonLr`] scales it.
     pub weight_decay: f32,
+    /// Smoothing of the gradient.
     pub momentum: f32,
+    /// Looks ahead along the momentum.
     pub nesterov: bool,
     /// `(a, b, c)` of the iteration `X <- a X + (b A + c A²) X` with `A = X Xᵀ`.
     pub ns_coefficients: (f32, f32, f32),
+    /// Iterations.
     pub ns_steps: usize,
+    /// The least that the norm of a matrix counts as.
     pub eps: f32,
+    /// How the rate depends on the shape.
     pub adjust_lr: MuonLr,
     /// The type of the products of the iteration, as in [`crate::autocast`]: `F32`, or `BF16` as in
     /// PyTorch, several times as fast on a GPU. The sums stay in `F32`.

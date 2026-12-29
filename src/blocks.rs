@@ -21,9 +21,11 @@ pub enum BlockFormat {
     /// Microscaling (OCP): 8-bit floats E4M3 in blocks of 32 with a power of two (E8M0) as scale.
     /// The same for the next four.
     MXFP8_E4M3,
+    /// Microscaling: 8-bit floats E5M2.
     MXFP8_E5M2,
     /// 6-bit floats, stored in 6 bits.
     MXFP6_E3M2,
+    /// Microscaling: 6-bit floats E2M3, stored in 6 bits.
     MXFP6_E2M3,
     /// 8-bit integers that count 64ths.
     MXINT8,
@@ -37,6 +39,7 @@ pub enum BlockFormat {
     /// Unsigned integers of 2, 4 or 8 bits with a scale and a zero point per group: GPTQ and AWQ.
     /// Made with calibration data, by [`crate::calibrate`].
     Grouped {
+        /// Bits of each integer: 2, 4 or 8.
         bits: usize,
     },
 }
@@ -494,6 +497,7 @@ impl BlockWeight {
         Ok(w)
     }
 
+    /// How its values are stored.
     pub fn format(&self) -> BlockFormat {
         self.format
     }
@@ -501,6 +505,7 @@ impl BlockWeight {
     pub fn shape(&self) -> [usize; 2] {
         self.shape
     }
+    /// The device that holds it.
     pub fn device(&self) -> &Device {
         self.codes.device()
     }
