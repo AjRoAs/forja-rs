@@ -78,7 +78,8 @@ impl Saver {
         let work = move || {
             if let Some((path, (tensors, meta))) = new {
                 io::save_with_metadata(&path, &tensors, &meta)?;
-                File::open(&path)?.sync_all()?;
+                // Windows only flushes a file opened for writing
+                File::options().write(true).open(&path)?.sync_all()?;
             }
             old.iter().try_for_each(|path| remove(path))
         };

@@ -1,0 +1,3 @@
+# Kernels and PTX are embedded and searched by lines: a CRLF checkout breaks them
+* text=auto eol=lf
+*.pb binary
