@@ -333,6 +333,36 @@ fn quantized_products_match_the_float_path() {
 }
 
 #[test]
+fn fake_quantization_passes_the_gradient_unchanged() {
+    let dev = Device::cpu();
+    let x = Tensor::from_vec(vec![1.3, -0.7, 0.0, 2.1], &[4], &dev).requires_grad();
+    let scheme = QuantScheme::symmetric(DType::I8);
+    let y = x.fake_quantize(&scheme);
+    assert!(
+        y.to_vec()
+            .iter()
+            .zip([1.306, -0.694, 0.0, 2.1])
+            .all(|(got, want)| (got - want).abs() < 0.02)
+    );
+    let grads = y.sum().backward();
+    let grad = grads.get(&x).unwrap().to_vec();
+    assert!(grad.iter().all(|g| (*g - 1.0).abs() < 1e-5), "{grad:?}");
+}
+
+#[test]
+fn fake_quantization_preserves_forward_values_at_saturation() {
+    let dev = Device::cpu();
+    let x = Tensor::from_vec(vec![200.0, -200.0, -0.0, 0.3], &[4], &dev).requires_grad();
+    let scheme = QuantScheme::symmetric(DType::I8);
+    let params = QuantParams { scale: Tensor::ones(&[1], &dev), zero: None };
+    let expected = x.quantize_with(&scheme, &params).dequantize().to_vec();
+    let result = x.fake_quantize_with(&scheme, &params);
+    assert_eq!(result.to_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+               expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    assert_eq!(result.sum().backward().get(&x).unwrap().to_vec(), [1.0; 4]);
+}
+
+#[test]
 fn an_input_that_is_not_finite_stays_so() {
     let w = Tensor::ones(&[8, 4], &Device::cpu())
         .quantize_dynamic(&QuantScheme::symmetric(DType::I8).per_axis(0));

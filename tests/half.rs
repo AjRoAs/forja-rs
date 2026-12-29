@@ -1165,14 +1165,17 @@ fn windows_of_whole_numbers_are_exact() {
                 let run = || no_grad(|| x.conv(&w, o)).to_dtype(DType::F32).to_vec();
                 let got = run();
                 let (_, report) = forja::profile::Profile::new(&dev).run(run).unwrap();
-                let plain = tf32 && !dev.tf32();
+                let takes = dev.tf32();
                 dev.set_tf32(false);
                 // The matrix units of AMD round what they add up, a driver may round TF32 as it scales, and the
                 // transforms of Winograd round on every device, more so in plain `F32`, where a device does not take
-                // TF32. One behind a server does not tell its kernels. An index that is wrong changes a sum by 1 or more.
+                // TF32 or, without cuDNN or NVRTC, goes on as if nobody had asked. One behind a server does not tell its
+                // kernels. An index that is wrong changes a sum by 1 or more.
                 let discrete = dev.name().contains("NVIDIA");
                 let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
-                let transforms = names.is_empty() || names.iter().any(|n| n.starts_with("wino_"));
+                let winograd = names.iter().any(|n| n.starts_with("wino_"));
+                let transforms = names.is_empty() || winograd;
+                let plain = tf32 && (!takes || winograd);
                 let most = if plain {
                     1e-3
                 } else if tf32 || !discrete || transforms {
@@ -1861,7 +1864,9 @@ fn long_axes_and_large_second_matrices() {
                     dev.name()
                 );
                 let card = ["NVIDIA", "AMD"].iter().any(|v| dev.name().contains(v));
-                if dev.id().starts_with("opencl") || dev.id().starts_with("gpu") && card {
+                // An integrated GPU, which are those that OpenCL calls `gfx` here, is slower with it from 2^21 values on.
+                let slower = dev.name().starts_with("gfx") && (m + n) * k > 1 << 21;
+                if dev.id().starts_with("opencl") && !slower || dev.id().starts_with("gpu") && card {
                     assert!(
                         names.iter().any(|n| n.starts_with("long_product")),
                         "{m}x{k}x{n} {ta} {tb} ran {names:?}"

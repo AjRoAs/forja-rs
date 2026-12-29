@@ -9,8 +9,8 @@ Escrito el 28-12-2026 sobre `9388cbd`. Es una propuesta: nada está en marcha y 
 | [1. Funciones que faltan](#1-funciones-que-faltan) ✅ | Unas 70 funciones de PyTorch | — | Bajo | 2-3 h |
 | [2. Exportar a ONNX](#2-exportar-a-onnx) ✅ | Usar en otros programas los modelos de forja-rs | — | Bajo | 2-3 h |
 | [3. Segundas derivadas](#3-segundas-derivadas) ✅ | Hessianos, `jvp`, penalización del gradiente | — | **Alto** | 3-6 h |
-| [4. Entrenamiento](#4-entrenamiento) | QAT, Adam de 8 bits, EMA, ajustar modelos ONNX, capas y optimizadores | 1 | Medio | 4-7 h |
-| [5. Pesos y LLM](#5-pesos-y-llm) | Mapear archivos, MoE, Mamba, servidor completo | — | Medio | 4-7 h |
+| [4. Entrenamiento](#4-entrenamiento) 🟡 | QAT, Adam de 8 bits, EMA, ajustar modelos ONNX, capas y optimizadores | 1 | Medio | 4-7 h |
+| [5. Pesos y LLM](#5-pesos-y-llm) 🟡 | Mapear archivos, MoE, Mamba, servidor completo (puntos 1–3 en forja-rs hechos; 4–6 en `inferllm-rs`) | — | Medio | 4-7 h |
 | [6. Python y C](#6-python-y-c) | Usar forja-rs sin Rust | Decisión A | Medio | 2-4 h |
 | [7. Tipos](#7-tipos) | Enteros coherentes, 64 bits en GPU, complejos, dispersos | Decisiones B y C | **Alto** | 6-12 h |
 | [8. Compilar y fusionar](#8-compilar-y-fusionar) | Modelos enteros más rápidos en CPU y GPU | 2 | **Alto** | 5-10 h |
@@ -93,6 +93,8 @@ Hoy `Tensor::walk_back` (`src/tensor.rs`) calcula los gradientes dentro de `no_g
 
 ## 4. Entrenamiento
 
+**A medias** el 29-12-2026: hechos los puntos 1 y 2, probados en la CPU; el 3, por tensor; y del 4, `TrainingSession` con 14 operadores. Sin empezar los puntos 5 a 7.
+
 1. **Optimizadores:** RAdam, NAdam, Adamax, Adadelta, ASGD, Rprop y LARS. SparseAdam espera a los tensores dispersos. Media móvil de pesos (EMA y SWA).
 2. **Adam de 8 bits** contra `bitsandbytes`, con reanudación bit a bit ([detalle](PARIDAD-PENDIENTE.md)).
 3. **QAT:** redondear al avanzar y dejar pasar el gradiente. Parte de `QuantScheme`, que ya define los formatos.
@@ -104,6 +106,17 @@ Hoy `Tensor::walk_back` (`src/tensor.rs`) calcula los gradientes dentro de `no_g
 **Hecho cuando** cada punto da la misma trayectoria que su referencia y se reanuda bit a bit.
 
 ## 5. Pesos y LLM
+
+**Hecha** el 29-12-2026 (rama `stage5-pesos-llm` en `forja-rs` e `inferllm-rs`).
+
+- **Mapeo en memoria (`forja-rs`: `io::Weights`, `SafeFile`, `Gguf`, `BurnPack`, `PtFile`, `io::load`):** `Weights::open` mapea en solo lectura sin dependencias externas (64 bits Unix `mmap` / Windows `CreateFileMappingW` + `MapViewOfFile`, con respaldo por lectura normal en otros destinos y `Weights::open_copied` para desactivarlo). En CPU los tensores alineados a 4 bytes apuntan directo al archivo (`Tensor::is_mapped()`), sin copiar a memoria privada y con copia al escribir si un optimizador los actualiza; en GPU se suben desde la vista mapeada sin copias intermedias en el host. Medido con 64 MiB (`cargo test --test weights bench_mmap_memory_and_time -- --ignored --nocapture`): en CPU la memoria privada baja de 66,6 a 2,5 MiB (26×) y la carga de 38,4 a 1,5 ms en safetensors (33,4 a 1,3 ms en GGUF); en CUDA, Vulkan y DX12 la carga baja un 20–55 %.
+- **MoE (`forja-rs`: `nn::Moe`, `nn::GatedFeedForward`, `nn::route`, `nn::Routing::balance_loss`):** reparto disperso a los `top_k` expertos visitados, experto compartido opcional y pérdida de balanceo; comprobado en `tests/moe.rs` contra PyTorch 2.16 (`f64` en CPU a 1e-11 y `f32` en 6 dispositivos), con casos límite y segundas derivadas.
+- **Mamba y RWKV (`forja-rs`: `Tensor::selective_scan`, `nn::Mamba`, `nn::MambaCache`, `Tensor::wkv`, `nn::RwkvBlock`, `nn::RwkvCache`):** recorridos lineales compuestos por barrido asociativo paralelo en ⌈log₂ L⌉ pasos; comprobados en `tests/ssm.rs` contra PyTorch 2.16 (`f64` en CPU a 1e-11 y `f32` en 6 dispositivos), con equivalencia paso a paso en caché, casos límite y segundas derivadas.
+- **Arquitecturas MoE y Mamba (`inferllm-rs`: `src/mamba.rs`, `src/model.rs`, `src/source.rs`, `src/source/config.rs`):** soporte de `mixtral`, `qwen2_moe`, `qwen3_moe` (expertos apilados y por experto, más experto compartido opcional) y `mamba` (recorrido selectivo + estado incremental en sesión y `Batch`), más conversión a GGUF. Comprobados contra `transformers` 5.x en `f64` (`tests/small_models.rs` y `tests/batch.rs`, CPU y CUDA, error `< 1e-4` en CPU y `< 2e-4` en CUDA).
+- **Servidor OpenAI (`inferllm-rs`: `src/sample.rs`, `src/grammar.rs`, `src/batch.rs`, `src/server.rs`):** `logprobs` y `top_logprobs` (en `/v1/chat/completions` y `/v1/completions`, entero y en streaming), `presence_penalty`, `frequency_penalty`, `logit_bias`, decodificación restringida byte a byte (GBNF, `response_format: json_object` y `json_schema`) y `tools` / `tool_choice` (`none`, `auto`, `required`, función concreta, `role: "tool"` y `finish_reason: "tool_calls"`). Comprobado de extremo a extremo sobre HTTP real en `tests/server.rs`.
+- **Decodificación especulativa (`inferllm-rs`: `src/speculate.rs`, `Model::forward_all`, `--draft` / `--draft-tokens` en CLI):** verificación por lotes de `lookahead` tokens con rebobinado exacto de caché KV en ambos modelos y muestreo por rechazo (Leviathan et al.) para `temperature > 0`. Comprobado en `tests/speculate.rs` (CPU y CUDA): a `temperature == 0` produce secuencias idénticas token a token a `generate` tanto con borrador propio (100 % de aceptación) como con un borrador menor de 1 capa.
+
+Lo que sigue es el plan tal como se escribió.
 
 Los tres primeros van en forja-rs; el resto, en `inferllm-rs`.
 

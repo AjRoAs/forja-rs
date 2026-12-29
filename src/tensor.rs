@@ -83,6 +83,8 @@ mod resample;
 mod sample;
 #[path = "tensor/search.rs"]
 mod search;
+#[path = "tensor/ssm.rs"]
+mod ssm;
 #[path = "tensor/sequence.rs"]
 mod sequence;
 #[path = "tensor/signal.rs"]
@@ -422,6 +424,9 @@ impl Tensor {
             "{} bytes do not fill shape {shape:?} of {dtype:?}",
             bytes.len()
         );
+        if dtype != DType::Bool && let Some(buf) = device.0.upload_bytes(bytes) {
+            return Tensor::typed_leaf(device, buf, shape.to_vec(), dtype, false);
+        }
         let mut words = vec![0u32; bytes.len().div_ceil(4)];
         bytemuck::cast_slice_mut(&mut words)[..bytes.len()].copy_from_slice(bytes);
         if dtype == DType::Bool {
@@ -431,6 +436,50 @@ impl Tensor {
         }
         let buf = device.0.upload(words);
         Tensor::typed_leaf(device, buf, shape.to_vec(), dtype, false)
+    }
+    /// [`Tensor::from_bytes`] backed by a memory-mapped file: shared without copying on the CPU
+    /// when aligned, and uploaded directly on GPUs without an intermediate host copy.
+    #[cfg(feature = "std")]
+    pub(crate) fn from_mapped(
+        map: &Arc<crate::io::Mapping>,
+        offset: usize,
+        bytes: usize,
+        shape: &[usize],
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Tensor> {
+        check_blocks(shape, dtype);
+        let expected = dtype.bytes(numel(shape));
+        assert_eq!(
+            bytes, expected,
+            "{bytes} bytes do not fill shape {shape:?} of {dtype:?}"
+        );
+        let slice = &map.as_bytes()[offset..offset + bytes];
+        if !device.computes(dtype) {
+            types::check_lane(slice, dtype);
+        }
+        if dtype != DType::Bool {
+            if let Some(buf) = device.0.upload_mapped(map, offset, bytes) {
+                return Ok(Tensor::typed_leaf(device, buf, shape.to_vec(), dtype, false));
+            }
+            if bytes >= 4 << 20
+                && let Some(res) = device.0.upload_with(bytes, &mut |at, out| {
+                    crate::io::copy_slice(&slice[at..at + out.len()], out);
+                    Ok(())
+                })
+            {
+                return Ok(Tensor::typed_leaf(device, res?, shape.to_vec(), dtype, false));
+            }
+            if let Some(buf) = device.0.upload_bytes(slice) {
+                return Ok(Tensor::typed_leaf(device, buf, shape.to_vec(), dtype, false));
+            }
+        }
+        Ok(Tensor::from_bytes(slice, shape, dtype, device))
+    }
+    /// Whether this tensor's storage points directly into a memory-mapped file without a heap copy.
+    #[cfg(feature = "std")]
+    pub fn is_mapped(&self) -> bool {
+        crate::backend::cpu::is_mapped(&self.0.buf)
     }
     /// [`Tensor::from_bytes`] of what `fill` writes, given where each piece starts: for files, which then go to
     /// the device without another copy in between.

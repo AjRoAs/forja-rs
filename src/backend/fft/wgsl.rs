@@ -54,10 +54,11 @@ fn local_source(h: usize, plan: &LocalPlan, radices: &[usize], kind: Kind, shift
     let real = !matches!(kind, Kind::Complex { .. });
     let swap = matches!(kind, Kind::Half | Kind::Complex { inverse: true });
     let swapped = |v: &str| if swap { format!("{v}.yx") } else { v.into() };
+    // The bound changes nothing, but without it the compiler of AMD for Windows reads 0: see `robust` in `gpu/direct.rs`.
     let load = if kind == Kind::Half {
         format!(
             "let k = i % {h}u;\nlet first = (sig0 + i / {h}u) * {}u;\n\
-             var u = a[first + k];\nvar v = a[first + {h}u - k];\nif (k == 0u) {{ u.y = 0.0; v.y = 0.0; }}\n\
+             var u = a[first + k];\nvar v = a[min(first + {h}u - k, arrayLength(&a) - 1u)];\nif (k == 0u) {{ u.y = 0.0; v.y = 0.0; }}\n\
              let sr = u.x + v.x;\nlet si = u.y - v.y;\nlet dr = u.x - v.x;\nlet di = u.y + v.y;\n{}\
              let z = vec2<f32>(sr - (di * c - dr * s_), si + (dr * c + di * s_));\ns[i] = {};\n",
             h + 1,

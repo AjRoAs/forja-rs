@@ -133,6 +133,14 @@ fn gpus(cl: &Cl) -> Vec<Handle> {
             }
         }
     }
+    // Windows gives the platforms in another order once a program has loaded Vulkan, and an id has to be the same card
+    // before and after. Those that go through Direct3D 12 are last: they are the same cards again.
+    if cfg!(windows) {
+        out.sort_by_cached_key(|&d| {
+            let pci = device_pci(cl, d);
+            (device_text(cl, d, DEVICE_VERSION).contains("D3D12"), pci.is_none(), pci, device_text(cl, d, DEVICE_NAME))
+        });
+    }
     out
 }
 

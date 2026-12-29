@@ -10,6 +10,8 @@ pub mod gguf;
 #[cfg(feature = "std")]
 mod imatrix;
 #[cfg(feature = "std")]
+mod mmap;
+#[cfg(feature = "std")]
 mod pickle;
 #[cfg(feature = "std")]
 mod pytorch;
@@ -26,6 +28,11 @@ mod weights;
 pub use burnpack::BurnPack;
 #[cfg(feature = "std")]
 pub use imatrix::{Activations, Imatrix};
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub use mmap::Mapping;
+#[cfg(feature = "std")]
+pub(crate) use source::copy_slice;
 #[cfg(feature = "std")]
 pub use pickle::MAX_PICKLE_SIZE;
 #[cfg(feature = "std")]
@@ -82,7 +89,10 @@ const SAME: [(Dtype, DType); 18] = [
 /// 32 bits (see [`DType`]).
 #[cfg(feature = "std")]
 pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<BTreeMap<String, Tensor>> {
-    from_bytes(&std::fs::read(path)?, device)
+    let file = SafeFile::open(path)?;
+    file.names()
+        .map(|name| Ok((name.to_string(), file.tensor(name, device)?)))
+        .collect()
 }
 
 /// [`load`] from the contents of a file, for example one that a browser downloaded.

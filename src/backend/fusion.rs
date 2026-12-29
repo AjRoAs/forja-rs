@@ -687,6 +687,17 @@ impl Backend for Fuser {
     fn upload(&self, words: Vec<u32>) -> Buf {
         self.inner.upload(words)
     }
+    fn upload_bytes(&self, bytes: &[u8]) -> Option<Buf> {
+        self.inner.upload_bytes(bytes)
+    }
+    fn upload_mapped(
+        &self,
+        map: &Arc<crate::io::Mapping>,
+        offset: usize,
+        bytes: usize,
+    ) -> Option<Buf> {
+        self.inner.upload_mapped(map, offset, bytes)
+    }
     fn upload_with(&self, bytes: usize, fill: Fill) -> Option<Result<Buf>> {
         self.inner.upload_with(bytes, fill)
     }
@@ -716,6 +727,9 @@ impl Backend for Fuser {
     }
     fn shares_memory(&self) -> bool {
         self.inner.shares_memory()
+    }
+    fn group_memory(&self) -> u32 {
+        self.inner.group_memory()
     }
     fn usage(&self) -> Option<crate::MemoryUsage> {
         self.inner.usage()

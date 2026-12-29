@@ -4,8 +4,9 @@
 
 use forja::nn::{Linear, Module, Param, ParamGroup, scoped};
 use forja::optim::{
-    AdaGrad, Adafactor, Adam, AdamW, Adan, Groups, Lamb, Lbfgs, Lion, LossScaler, Muon, MuonLr,
-    Optimizer, Plateau, RmsProp, Schedule, Sgd, clip_grad_norm_each,
+    ASGD, AdaGrad, Adadelta, Adafactor, Adam, Adam8, AdamW, Adamax, Adan, Ema, Groups, Lamb, Lars,
+    Lbfgs, Lion, LossScaler, Muon, MuonLr, NAdam, Optimizer, Plateau, RAdam, RmsProp, Rprop,
+    Schedule, Sgd, Swa, clip_grad_norm_each,
 };
 use forja::{DType, Device, Grads, Rng, Status, Tensor, io};
 use std::collections::{BTreeMap, BTreeSet};
@@ -644,6 +645,187 @@ fn optimizer_state_is_checked() {
     let mut wrong = lbfgs_state.clone();
     wrong.insert("old_dirs.9".into(), Tensor::zeros(&[1], &dev));
     assert!(l.load_state(&wrong).is_err());
+}
+
+#[test]
+fn adam8_follows_bitsandbytes() {
+    let dev = Device::cpu();
+    let values = (0..513).map(|i| (i % 37) as f32 * 0.1 - 1.8).collect();
+    let p = Param::new(&Tensor::from_vec(values, &[513], &dev));
+    let mut opt = Adam8::new(vec![("w".into(), p.clone())], 0.01, 0.1);
+    for step in 0..8 {
+        let target = (0..513)
+            .map(|i| ((i % 19) as f32 - 9.0) * (0.02 * (step + 1) as f32))
+            .collect();
+        let target = Tensor::from_vec(target, &[513], &dev);
+        opt.step(&(&p.get() - &target).square().sum().backward());
+    }
+    let got = p.get().to_vec();
+    let expected = [
+        -1.7109349,
+        -1.6104577,
+        -0.11783745,
+        -0.021384548,
+        1.4084979,
+        1.5072234,
+        1.2213107,
+    ];
+    for (i, expected) in [0, 1, 16, 128, 255, 256, 512].into_iter().zip(expected) {
+        assert!(
+            (got[i] - expected).abs() < 1e-5,
+            "element {i}: got {}, expected {expected}",
+            got[i]
+        );
+    }
+}
+
+#[test]
+fn adam8_zero_blocks_resume_and_validate_state() {
+    let dev = Device::cpu();
+    let p = Param::new(&Tensor::zeros(&[513], &dev));
+    let mut opt = Adam8::new(vec![("w".into(), p.clone())], 0.01, 0.1);
+    opt.step(&p.get().square().sum().backward());
+    assert!(p.get().to_vec().iter().all(|&x| x == 0.0));
+
+    let state = opt.state();
+    let mut invalid = state.clone();
+    invalid.insert(
+        "w.exp_avg_codes".into(),
+        state["w.exp_avg_codes"].to_dtype(DType::F32),
+    );
+    assert!(opt.load_state(&invalid).is_err());
+    let restored = Param::new(&p.get());
+    let mut resumed = Adam8::new(vec![("w".into(), restored.clone())], 0.01, 0.1);
+    resumed.load_state(&state).unwrap();
+    let target = Tensor::from_vec(
+        (0..513).map(|i| (i % 7) as f32 - 3.0).collect(),
+        &[513],
+        &dev,
+    );
+    for _ in 0..3 {
+        opt.step(&(&p.get() - &target).square().sum().backward());
+        resumed.step(&(&restored.get() - &target).square().sum().backward());
+    }
+    assert_eq!(p.get().to_vec(), restored.get().to_vec());
+}
+
+#[test]
+fn new_optimizers_follow_pytorch_trajectories() {
+    let cases: Vec<(&str, Make, [f32; 2])> = vec![
+        (
+            "RAdam",
+            |p| Box::new(RAdam::new(p, 0.01)),
+            [0.9418175, -1.8277628],
+        ),
+        (
+            "NAdam",
+            |p| Box::new(NAdam::new(p, 0.01)),
+            [0.9584679, -1.9010247],
+        ),
+        (
+            "Adamax",
+            |p| Box::new(Adamax::new(p, 0.01)),
+            [0.9695548, -1.9108856],
+        ),
+        (
+            "Adadelta",
+            |p| Box::new(Adadelta::new(p, 0.01)),
+            [0.9998191, -1.9995533],
+        ),
+        (
+            "ASGD",
+            |p| {
+                let mut o = ASGD::new(p, 0.01);
+                o.t0 = 2.0;
+                o.lambd = 0.1;
+                Box::new(o)
+            },
+            [0.772719, -1.5497855],
+        ),
+        (
+            "Rprop",
+            |p| Box::new(Rprop::new(p, 0.01)),
+            [1.0196875, -1.6041949],
+        ),
+    ];
+    let dev = Device::cpu();
+    for (name, make, expected) in cases {
+        let p = Param::new(&Tensor::from_vec(vec![1.0, -2.0], &[2], &dev));
+        let mut opt = make(vec![("w".into(), p.clone())]);
+        for i in 0..12 {
+            let target = Tensor::from_vec(
+                vec![
+                    if i % 2 == 0 { 1.5 } else { -1.5 },
+                    (i % 3) as f32 * 0.75 - 0.75,
+                ],
+                &[2],
+                &dev,
+            );
+            opt.step(&(&p.get() - &target).square().sum().backward());
+        }
+        close(
+            name,
+            &p.get(),
+            &Tensor::from_vec(expected.to_vec(), &[2], &dev),
+            2e-5,
+        );
+    }
+}
+
+#[test]
+fn training_stage_4_optimizers_resume_and_averages() {
+    let dev = Device::cpu();
+    let optimizers: Vec<Make> = vec![
+        |p| Box::new(Adam8::new(p, 0.01, 0.1)),
+        |p| Box::new(RAdam::new(p, 0.01)),
+        |p| Box::new(NAdam::new(p, 0.01)),
+        |p| Box::new(Adamax::new(p, 0.01)),
+        |p| Box::new(Adadelta::new(p, 0.01)),
+        |p| Box::new(ASGD::new(p, 0.01)),
+        |p| Box::new(Rprop::new(p, 0.01)),
+        |p| Box::new(Lars::new(p, 0.01)),
+    ];
+    for make in optimizers {
+        let p = Param::new(&Tensor::from_vec(vec![1.0, -2.0], &[2], &dev));
+        let params = vec![("w".to_string(), p.clone())];
+        let mut optimizer = make(params);
+        for _ in 0..3 {
+            optimizer.step(&p.get().square().sum().backward());
+        }
+        let state = optimizer.state();
+        let restored = Param::new(&p.get());
+        let mut resumed = make(vec![("w".into(), restored.clone())]);
+        resumed.load_state(&state).unwrap();
+        for _ in 0..3 {
+            optimizer.step(&p.get().square().sum().backward());
+            resumed.step(&restored.get().square().sum().backward());
+        }
+        assert_eq!(p.get().to_vec(), restored.get().to_vec());
+    }
+
+    let p = Param::new(&Tensor::from_vec(vec![1.0, -2.0], &[2], &dev));
+    let params = vec![("w".to_string(), p.clone())];
+    let mut ema = Ema::new(params.clone(), 0.9);
+    p.set(&Tensor::from_vec(vec![3.0, -4.0], &[2], &dev));
+    ema.update();
+    ema.apply();
+    close(
+        "ema",
+        &p.get(),
+        &Tensor::from_vec(vec![1.2, -2.2], &[2], &dev),
+        1e-6,
+    );
+
+    let mut swa = Swa::new(params);
+    p.set(&Tensor::from_vec(vec![3.0, -4.0], &[2], &dev));
+    swa.update();
+    swa.apply();
+    close(
+        "swa",
+        &p.get(),
+        &Tensor::from_vec(vec![2.1, -3.1], &[2], &dev),
+        1e-6,
+    );
 }
 
 #[test]

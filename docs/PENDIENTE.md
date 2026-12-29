@@ -14,7 +14,8 @@ Las tareas pendientes, por tipo, están en [TAREAS.md](TAREAS.md); el tablero ka
 | QNN | Portátil Snapdragon X o móvil Snapdragon | Precisión fp16, permisos y librerías stub/skel |
 | NPU Intel | Core Ultra | Precisión y tamaño mínimo rentable |
 | GPU Intel | Arc o integrada | Solo se ha ejecutado en una NVIDIA |
-| DX12 y HIP en Windows | PC con Windows | Nunca se han ejecutado |
+| DX12 en Windows | PC con Windows | Solo pruebas sueltas ([estado](BACKENDS.md#windows)) |
+| HIP en Windows | Tarjeta de AMD y el HIP SDK | Nunca ha compilado un kernel: el driver no trae HIPRTC |
 | Google Coral | Coral USB, M.2 o PCIe, y `edgetpu_compiler` | Nunca se ha ejecutado, ni compilado un modelo: que el compilador deje operaciones en la CPU, versiones de las librerías |
 | ARM64 | Cualquier placa o Mac | Solo compila |
 | Microcontroladores | Placa con Cortex-M4F o M7F, 1 MB de flash y 128 KB de RAM | Solo se ha ejecutado en QEMU: tiempos, pila y memoria de verdad |
@@ -27,7 +28,7 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 - **Grafos enteros en QNN y en la NPU de Intel:** `cargo run --release --example onnx_model -- MODELO --device qnn` (u `openvino:NPU`) con mnist-12, squeezenet1.1, resnet18-v1 y mobilenetv2-12 da `programs()==1`, `host_nodes()==0` y la salida de la referencia dentro de `fp16`. Hoy pasan en el emulador x86 de QNN y en el plugin de CPU de OpenVINO. El emulador puede rechazar grafos que el chip acepta y al revés (`FORJA_GRAPH_LOG=1`). `MAX_FIRST` en `qnn.rs` parte las matrices de más de 4 MiB por un límite del emulador: un chip puede necesitar otro valor.
 - **Google Coral, sin el chip:** exportar esos cuatro modelos con `--example onnx_model -- MODELO --tflite F` y pasarlos por `edgetpu_compiler -s F`, un programa cerrado de Google que nadie ha autorizado a ejecutar aquí. Dudas: la versión 3 de `MUL`, las constantes con difusión, `TRANSPOSE` y `PAD`.
 - **Google Coral, con el chip:** `FORJA_TEST_DEVICES=coral:0 cargo test --test coral --test graph` en verde, y `--example coral` con casi el acierto de `tflite` en MNIST (98,93 %).
-- **Windows x64:** los tests corren en CPU y en parte en CUDA y OpenCL ([resultados](BACKENDS.md#windows)); falta el resto.
+- **Windows x64:** los tests corren en CPU, CUDA, OpenCL y Vulkan ([resultados](BACKENDS.md#windows)); faltan DX12 y HIP, y saber por qué el OpenCL de NVIDIA dice a veces que no hay memoria con la tarjeta vacía.
 - **macOS y Linux ARM64:** solo pasan `cargo check` desde Linux; falta ejecutar los tests en ellos, a mano o con integración continua.
 - **Dos GPU iguales:** la copia entre tarjetas, NCCL con un proceso por tarjeta y RCCL ([detalle](PARIDAD-PENDIENTE.md)).
 - **WebGPU en la Radeon 880M:** `python scripts/web.py test`. En la RTX pasa con Chrome 159 y Firefox 162; en la Radeon no se ha repetido desde el 23-12-2026.
@@ -102,8 +103,9 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
      - Entre procesos, cada uno guarda el estado entero del optimizador (dentro de un proceso, `DataParallel::spread` lo reparte).
      - `auto` elige por el tiempo de la pasada hacia delante, también para entrenar.
    - **Repartir en inferencia, lo que queda.** Las copias entre GPU pasan por la CPU. De los modelos ONNX repartidos (`Session::split`) falta partir un nodo que no cabe solo, ajustar la memoria de los que tienen valores de tamaño desconocido (hoy se suma 1 GiB fijo) y que `auto` pruebe las NPU. `auto` mide un token por bloque, así que no optimiza la lectura de prompts, y para una red entera (`Setup::whole`) elige por la velocidad de los productos, sin mirar si cabe. Tarjeta: `t_993601e6` (prompts largos de las capas de la CPU, en la GPU).
-   - **Precisión mixta, lo que queda.** Hay copia maestra en `f32` (`master_weights()`), estado en `bf16`/`f16` (`state_dtype()`) y escalado de la pérdida (`LossScaler`). `autocast` cubre productos y convoluciones, con sus gradientes en CUDA; faltan los gradientes de las convoluciones en los demás dispositivos y guardar el estado del optimizador cuantizado, en 8 bits por bloques ([detalle](PARIDAD-PENDIENTE.md)).
-   - **Optimizadores de PyTorch que faltan** (Burn tampoco los tiene): ASGD, Adadelta, Adamax, NAdam, RAdam, Rprop y SparseAdam. Ningún producto de forja-rs los pide.
+   - **Precisión mixta, lo que queda.** Hay copia maestra en `f32` (`master_weights()`), estado en `bf16`/`f16` (`state_dtype()`) y escalado de la pérdida (`LossScaler`). `autocast` cubre productos y convoluciones, con sus gradientes en CUDA; faltan los gradientes de las convoluciones en los demás dispositivos. `Adam8` guarda su estado en 8 bits por bloques; los demás optimizadores, no.
+   - **Optimizadores:** de PyTorch falta SparseAdam, que espera a los tensores dispersos. Los ocho últimos (`RAdam` a `Adam8`) solo se han probado en la CPU. Sus valores de referencia están escritos en `tests/optim.rs`, sin un script que los genere, y `Lars` no tiene ninguno.
+   - **Entrenar un modelo ONNX importado:** `TrainingSession` admite 14 operadores y da un error con los demás. Faltan convoluciones, normalizaciones y `Softmax`, y compararlo con PyTorch en mnist-12 y resnet18.
    - **LoRA** cubre `Linear`, `Conv`, `Conv2d` y `Embedding`: falta en las recurrentes, y el dropout propio del adaptador (`lora_dropout` de PEFT). Los adaptadores se guardan con `io::save_params(lora_params(...))`, con los nombres de PEFT dentro de cada capa, pero sin su `adapter_config.json`.
    - **CTC y RNN-T en la GPU** (tarjeta `t_0408a9ab`). La recurrencia se hace en la CPU: con un modelo en CUDA, CTC cuesta de 5 a 13 ms por paso y en PyTorch de 0,65 a 2,7 ([tiempos](COMPARATIVA.md#ctc-y-rnn-t)).
    - **Pérdidas de PyTorch que faltan** (Burn tampoco las tiene): `multilabel_margin_loss`, `multilabel_soft_margin_loss`, `triplet_margin_with_distance_loss` y `AdaptiveLogSoftmaxWithLoss`.
@@ -218,6 +220,7 @@ Detalle en su [README](../crates/forja-remote/README.md#lo-que-falta).
 
 ## Carga de pesos: lo que no se lee
 
+- Mapeo en memoria: los tensores de `Bool`, los no alineados a 4 bytes o cuya longitud en bytes no sea múltiplo de 4, los `.pt` no contiguos y los sistemas de 32 bits se copian en memoria privada.
 - `.pt`: archivos big-endian, pickles sueltos sin tensores, tensores dispersos, cuantizados o complejos, módulos enteros (`torch.save(model)`) y TorchScript. Se rechazan con un error.
 - `.pt`: un global que no sea de tensores, salvo `argparse.Namespace`, que se lee como un diccionario, hace fallar el archivo entero, como con `weights_only=True`.
 - `.bpk`: los tipos cuantizados de Burn. Al escribir, los tipos que Burn no tiene (8 bits en coma flotante, 4 y 2 bits, GGUF) son un error.

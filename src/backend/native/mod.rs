@@ -43,7 +43,7 @@ mod units_conv;
 mod variables;
 
 pub use cuda_hip::{cuda, hip};
-pub(crate) use cuda_hip::{cuda_devices, hip_devices};
+pub(crate) use cuda_hip::{cuda_devices, hip_compiles, hip_devices};
 pub use opencl::opencl;
 pub(crate) use opencl::opencl_devices;
 pub(crate) use ccl::{Comm, Exchange, exchange_all};
@@ -670,12 +670,16 @@ impl Native {
     }
 
     fn host<T: bytemuck::Pod>(&self, data: &[T]) -> NativeBuf {
-        let buf = self.alloc(data.len());
-        if !data.is_empty() {
+        self.host_bytes(bytemuck::cast_slice(data))
+    }
+
+    fn host_bytes(&self, bytes: &[u8]) -> NativeBuf {
+        let buf = self.alloc(bytes.len().div_ceil(4));
+        if !bytes.is_empty() {
             self.check(
                 "upload",
                 self.with_room(|| {
-                    self.timed(false, || "upload".into(), || self.0.driver.write(buf.mem, bytemuck::cast_slice(data)))
+                    self.timed(false, || "upload".into(), || self.0.driver.write(buf.mem, bytes))
                 }),
             );
         }
@@ -864,6 +868,9 @@ impl Backend for Native {
     fn shares_memory(&self) -> bool {
         self.0.driver.slow_memory()
     }
+    fn group_memory(&self) -> u32 {
+        self.0.driver.local_bytes() as u32
+    }
     fn usage(&self) -> Option<crate::MemoryUsage> {
         let pool = lock(&self.0.pool);
         Some(crate::MemoryUsage {
@@ -900,6 +907,10 @@ impl Backend for Native {
             return self.1.get(word, || Arc::new(self.host(&words)));
         }
         Arc::new(self.host(&words))
+    }
+    fn upload_bytes(&self, bytes: &[u8]) -> Option<Buf> {
+        (bytes.len().is_multiple_of(4) && bytes.len() >= 8)
+            .then(|| Arc::new(self.host_bytes(bytes)) as Buf)
     }
     fn table(&self, key: [u32; 4], make: &dyn Fn() -> Vec<u32>) -> Buf {
         self.1.table(key, make, |words| Arc::new(self.host(&words)))

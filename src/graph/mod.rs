@@ -28,6 +28,7 @@ mod run;
 mod save;
 mod session;
 mod split;
+mod train;
 pub(crate) mod tflite;
 
 pub use capture::Capture;
@@ -36,6 +37,7 @@ pub use integer::QuantConst;
 pub use optimize::Report;
 pub use session::{Item, Part, Session};
 pub use split::{GraphBlock, Times};
+pub use train::TrainingSession;
 
 #[cfg(feature = "npu")]
 pub(crate) use ops::slice_ranges;
@@ -295,6 +297,64 @@ impl Node {
 }
 
 impl Graph {
+    /// Floating-point initializers of an imported graph, ready to become model parameters.
+    /// Names match the initializer names in the ONNX file.
+    pub fn parameters(&self, device: &Device) -> Vec<(String, Tensor)> {
+        self.values
+            .iter()
+            .filter_map(|value| {
+                let c = value.data.as_deref()?;
+                if !matches!(c.dtype, DType::F32 | DType::F16 | DType::BF16 | DType::F64) {
+                    return None;
+                }
+                Some((
+                    value.name.clone(),
+                    c.to_tensor().to_device(device).requires_grad(),
+                ))
+            })
+            .collect()
+    }
+
+    /// Writes updated floating-point values back to matching initializers.
+    pub fn set_parameters(&mut self, parameters: &BTreeMap<String, Tensor>) -> Result<()> {
+        let mut replacements = Vec::with_capacity(parameters.len());
+        for (name, updated) in parameters {
+            let Some((id, value)) = self.values.iter().enumerate().find(|(_, v)| &v.name == name) else {
+                return Err(Error::Format(format!("unknown parameter {name}")));
+            };
+            let Some(old) = value.data.as_deref() else {
+                return Err(Error::Format(format!("{name} is not an initializer")));
+            };
+            if !matches!(old.dtype, DType::F32 | DType::F16 | DType::BF16 | DType::F64)
+                || !updated.dtype().is_float() {
+                return Err(Error::Format(format!("{name}: expected floating-point values")));
+            }
+            if updated.shape() != old.shape.as_slice() {
+                return Err(Error::Format(format!(
+                    "{}: shape {:?}, expected {:?}",
+                    value.name,
+                    updated.shape(),
+                    old.shape
+                )));
+            }
+            let dtype = old.dtype;
+            let tensor = updated
+                .to_device(&Device::cpu())
+                .detach()
+                .to_dtype(DType::F32);
+            let values = tensor.to_vec();
+            replacements.push((id, Arc::new(Const {
+                dtype,
+                shape: old.shape.clone(),
+                data: Data::F32(values),
+            })));
+        }
+        for (id, value) in replacements {
+            self.values[id].data = Some(value);
+        }
+        Ok(())
+    }
+
     /// The integer list a node takes as attribute `name` or, in newer operator sets, as constant
     /// input `i`. `None` if it has neither or the input is not constant.
     pub fn ints_of(&self, n: &Node, name: &str, i: usize) -> Option<Vec<i64>> {

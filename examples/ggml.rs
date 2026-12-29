@@ -3,8 +3,9 @@
 //!
 //! `cargo run --release --example ggml -- DIR [--types Q8_0,BF16] [--rows 1,16,256] [--k 4096]
 //! [--n 4096] [--threads 10] [--rounds 5] [--layers 1]
-//! [--quiet CORES] [--patience 300] [--cpu] [--device cpu] [--chain] [--tf32]`
+//! [--ggml-device gpu:1] [--quiet CORES] [--patience 300] [--cpu] [--device cpu] [--chain] [--tf32]`
 //!
+//! Use `--list` to see Forja devices. Windows supports wall time only. Use `--ggml-device` if the two libraries enumerate GPUs differently.
 //! `DIR` is an unpacked llama.cpp release. `--threads` is for both sides. `--cpu` takes the time the
 //! process computes instead of the time that passes: with one thread, a loaded machine then changes
 //! little. `--layers` multiplies by that many copies of the weights in turn, as a model does with its
@@ -18,13 +19,28 @@
 //! each layer the result of the one before, as in a model: ggml runs products that do not depend on
 //! each other at the same time. `--tf32` lets forja round to TF32, as ggml does with many rows.
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod compare {
     use forja::{DType, Device, Rng, Tensor};
+    #[cfg(windows)]
+    use libloading::Library;
+    #[cfg(unix)]
     use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::path::Path;
     use std::time::{Duration, Instant};
+
+    /// # Safety
+    /// The caller must supply a trusted llama.cpp release compatible with the bindings.
+    unsafe fn load(dir: &Path, stem: &str) -> Result<Library, libloading::Error> {
+        #[cfg(windows)]
+        unsafe { Library::new(dir.join(format!("{stem}.dll"))) }
+        #[cfg(unix)]
+        unsafe {
+            let flags = if stem == "ggml-base" { RTLD_NOW | RTLD_GLOBAL } else { RTLD_NOW };
+            Library::open(Some(dir.join(format!("lib{stem}.so"))), flags)
+        }
+    }
 
     type P = *mut c_void;
 
@@ -55,6 +71,7 @@ mod compare {
         expand: unsafe extern "C" fn(P, P),
         plan: unsafe extern "C" fn(P, c_int, P) -> Plan,
         compute: unsafe extern "C" fn(P, *mut Plan) -> c_int,
+        device_count: unsafe extern "C" fn(P) -> usize,
         get_device: unsafe extern "C" fn(P, usize) -> P,
         describe: unsafe extern "C" fn(P) -> *const c_char,
         supports: unsafe extern "C" fn(P, P) -> bool,
@@ -71,11 +88,12 @@ mod compare {
         fn open(dir: &Path) -> Result<Ggml, Box<dyn std::error::Error>> {
             // SAFETY: the signatures are those of ggml.h and ggml-cpu.h.
             unsafe {
-                let base =
-                    Library::open(Some(dir.join("libggml-base.so")), RTLD_NOW | RTLD_GLOBAL)?;
-                let best = ["zen4", "haswell"].map(|n| dir.join(format!("libggml-cpu-{n}.so")));
-                let bf16 = std::arch::is_x86_feature_detected!("avx512bf16");
-                let cpu = Library::open(Some(&best[!bf16 as usize]), RTLD_NOW)?;
+                let base = load(dir, "ggml-base")?;
+                let cpu = load(dir, if std::arch::is_x86_feature_detected!("avx512bf16") {
+                    "ggml-cpu-zen4"
+                } else {
+                    "ggml-cpu-haswell"
+                })?;
                 cpu.get::<unsafe extern "C" fn()>(b"ggml_cpu_init")?();
                 Ok(Ggml {
                     init: *base.get(b"ggml_init")?,
@@ -87,6 +105,7 @@ mod compare {
                     expand: *base.get(b"ggml_build_forward_expand")?,
                     plan: *cpu.get(b"ggml_graph_plan")?,
                     compute: *cpu.get(b"ggml_graph_compute")?,
+                    device_count: *base.get(b"ggml_backend_reg_dev_count")?,
                     get_device: *base.get(b"ggml_backend_reg_dev_get")?,
                     describe: *base.get(b"ggml_backend_dev_description")?,
                     supports: *base.get(b"ggml_backend_dev_supports_op")?,
@@ -114,21 +133,29 @@ mod compare {
         fn open(ggml: &Ggml, dir: &Path, id: &str) -> Result<Gpu, Box<dyn std::error::Error>> {
             let (kind, index) = id.split_once(':').ok_or("the device needs a number")?;
             let name = match kind {
-                "cuda" => "libggml-cuda.so",
-                "gpu" => "libggml-vulkan.so",
-                "hip" => "libggml-hip.so",
+                "cuda" => "ggml-cuda",
+                "gpu" => "ggml-vulkan",
+                "hip" => "ggml-hip",
                 _ => return Err("ggml is compared on cpu, cuda:N, gpu:N and hip:N".into()),
             };
             // SAFETY: the signatures are those of ggml-backend.h.
             unsafe {
-                let library = Library::open(Some(dir.join(name)), RTLD_NOW)?;
+                let library = load(dir, name)?;
                 let registry = library.get::<unsafe extern "C" fn() -> P>(b"ggml_backend_init")?();
-                let device = (ggml.get_device)(registry, index.parse()?);
+                let index: usize = index.parse()?;
+                if registry.is_null() || index >= (ggml.device_count)(registry) {
+                    return Err(format!("no device {index} in {name}").into());
+                }
+                let device = (ggml.get_device)(registry, index);
                 let about = CStr::from_ptr((ggml.describe)(device)).to_string_lossy().into_owned();
                 println!("ggml on {about}");
+                let backend = (ggml.open_device)(device, std::ptr::null());
+                if backend.is_null() {
+                    return Err("ggml failed to open device".into());
+                }
                 Ok(Gpu {
                     device,
-                    backend: (ggml.open_device)(device, std::ptr::null()),
+                    backend,
                     _library: library,
                 })
             }
@@ -165,6 +192,7 @@ mod compare {
     ];
 
     /// Seconds the process has computed, on all its threads.
+    #[cfg(unix)]
     fn cpu_seconds() -> f64 {
         let mut t = libc::timespec {
             tv_sec: 0,
@@ -176,6 +204,7 @@ mod compare {
     }
 
     /// Seconds of all processors in use, since the machine started.
+    #[cfg(unix)]
     fn busy_seconds() -> f64 {
         let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
         let line = stat.lines().next().unwrap_or_default();
@@ -190,6 +219,7 @@ mod compare {
     }
 
     /// Runs `f` until others use fewer than `quiet` cores while it runs, or `patience` ends.
+    #[cfg(unix)]
     fn undisturbed(
         quiet: f64,
         patience: Instant,
@@ -208,6 +238,11 @@ mod compare {
         }
     }
 
+    #[cfg(windows)]
+    fn undisturbed(_: f64, _: Instant, times: &mut Vec<f64>, f: &mut dyn FnMut(&mut Vec<f64>)) {
+        f(times);
+    }
+
     /// Milliseconds of each of the calls that fit in 60 ms, 3 at least, after 3 that do not count.
     fn burst(cpu: bool, times: &mut Vec<f64>, mut f: impl FnMut()) {
         // The idle threads of the other side may still be looking for work.
@@ -216,16 +251,28 @@ mod compare {
         let start = Instant::now();
         let mut runs = 0;
         while runs < 3 || start.elapsed() < Duration::from_millis(60) {
-            let (wall, cycles) = (Instant::now(), cpu_seconds());
+            let wall = Instant::now();
+            #[cfg(unix)]
+            let cycles = cpu_seconds();
             f();
             let passed = wall.elapsed().as_secs_f64();
-            times.push(1e3 * if cpu { cpu_seconds() - cycles } else { passed });
+            #[cfg(unix)]
+            let passed = if cpu { cpu_seconds() - cycles } else { passed };
+            #[cfg(windows)]
+            debug_assert!(!cpu);
+            times.push(1e3 * passed);
             runs += 1;
         }
     }
 
     pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.iter().any(|a| a == "--list") {
+            for device in Device::list() {
+                println!("{} {}", device.id, device.name);
+            }
+            return Ok(());
+        }
         let dir = args
             .first()
             .ok_or("the folder of a llama.cpp release is missing")?;
@@ -239,6 +286,9 @@ mod compare {
         let (threads, rounds) = (number("--threads", "10")?, number("--rounds", "5")?);
         let layers = number("--layers", "1")?;
         let patience = number("--patience", "300")? as u64;
+        if cfg!(windows) && args.iter().any(|a| a == "--quiet" || a == "--cpu") {
+            return Err("--quiet and --cpu require Linux".into());
+        }
         let quiet: f64 = option("--quiet", "1000").parse()?;
         let cpu = args.iter().any(|a| a == "--cpu");
         let chain = args.iter().any(|a| a == "--chain");
@@ -257,7 +307,11 @@ mod compare {
         let ggml = Ggml::open(Path::new(dir))?;
         let id = option("--device", "cpu");
         let d = Device::open(&id)?;
-        let gpu = match &*id {
+        let ggml_id = option("--ggml-device", &id);
+        if id.split(':').next() != ggml_id.split(':').next() {
+            return Err("--ggml-device must use the same backend as --device".into());
+        }
+        let gpu = match &*ggml_id {
             "cpu" => None,
             id => Some(Gpu::open(&ggml, Path::new(dir), id)?),
         };
@@ -392,12 +446,12 @@ mod compare {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     compare::main()
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(any(target_os = "linux", windows), target_arch = "x86_64")))]
 fn main() {
-    eprintln!("this example loads the libraries of llama.cpp for Linux on x86-64");
+    eprintln!("this example loads the libraries of llama.cpp for Linux or Windows on x86-64");
 }

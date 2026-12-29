@@ -1,0 +1,238 @@
+//! State-space and linear-recurrence scans composed from differentiable tensor operations:
+//! Mamba's [`Tensor::selective_scan`] and RWKV's [`Tensor::wkv`].
+
+use super::*;
+
+/// Solves the first-order linear recurrence `h[t] = a[t] * h[t - 1] + b[t]` along axis 1 (`time`)
+/// using a Hillis-Steele associative prefix scan in `ceil(log2(time))` steps.
+///
+/// Purely composed from `mul`, `add`, `narrow` and `cat`, so first and second derivatives work on
+/// every device without taking logarithms or dividing by `a`.
+fn linear_scan(a: &Tensor, b: &Tensor, init: Option<&Tensor>) -> (Tensor, Tensor) {
+    let shape = b.shape();
+    assert!(shape.len() >= 2, "linear_scan needs [batch, time, ...], got {shape:?}");
+    let time = shape[1];
+    let mut state_shape = Vec::with_capacity(shape.len() - 1);
+    state_shape.push(shape[0]);
+    state_shape.extend_from_slice(&shape[2..]);
+    if let Some(h0) = init {
+        assert_eq!(
+            h0.shape(),
+            state_shape.as_slice(),
+            "initial state {:?} does not match {:?}",
+            h0.shape(),
+            state_shape
+        );
+    }
+    if time == 0 {
+        let last = match init {
+            Some(h0) => h0.clone(),
+            None => Tensor::zeros(&state_shape, b.device()).to_dtype(b.dtype()),
+        };
+        return (b.clone(), last);
+    }
+    let a = if a.shape() == shape {
+        a.clone()
+    } else {
+        a.expand(shape)
+    };
+    if time == 1 {
+        let h = match init {
+            Some(h0) => &(&a * &h0.unsqueeze(1)) + b,
+            None => b.clone(),
+        };
+        let last = h.index_axis(1, 0);
+        return (h, last);
+    }
+    let (mut aa, mut bb, len) = match init {
+        Some(h0) => {
+            let mut one_shape = shape.to_vec();
+            one_shape[1] = 1;
+            let ones = Tensor::ones(&one_shape, b.device()).to_dtype(b.dtype());
+            (
+                Tensor::cat(&[&ones, &a], 1),
+                Tensor::cat(&[&h0.unsqueeze(1), b], 1),
+                time + 1,
+            )
+        }
+        None => (a, b.clone(), time),
+    };
+    let mut stride = 1usize;
+    while stride < len {
+        let keep = len - stride;
+        let a_prev = aa.narrow(1, 0, keep);
+        let b_prev = bb.narrow(1, 0, keep);
+        let a_curr = aa.narrow(1, stride, keep);
+        let b_curr = bb.narrow(1, stride, keep);
+        let next_b = &(&a_curr * &b_prev) + &b_curr;
+        bb = Tensor::cat(&[&bb.narrow(1, 0, stride), &next_b], 1);
+        if (stride << 1) < len {
+            let next_a = &a_curr * &a_prev;
+            aa = Tensor::cat(&[&aa.narrow(1, 0, stride), &next_a], 1);
+        }
+        stride <<= 1;
+    }
+    if init.is_some() {
+        bb = bb.narrow(1, 1, time);
+    }
+    let last = bb.index_axis(1, (time - 1) as isize);
+    (bb, last)
+}
+
+impl Tensor {
+    /// Mamba selective state space scan (Gu & Dao 2023) over `[batch, time, dim]`.
+    ///
+    /// For each step `t = 0..time`:
+    /// - `h[t] = exp(delta[t] * a) * h[t - 1] + delta[t] * b[t] * u[t]`
+    /// - `y[t] = sum_n h[t, n] * c[t, n]`
+    /// - With `d`, adds `u * d`; with `z`, multiplies by `silu(z)`.
+    ///
+    /// Shapes: `u` and `delta` `[batch, time, dim]`, `a` `[dim, state]`, `b` and `c` either
+    /// `[batch, time, state]` (shared across `dim`) or `[batch, time, dim, state]`, optional `d`
+    /// `[dim]`, optional `z` `[batch, time, dim]`, optional initial `state` `[batch, dim, state]`.
+    ///
+    /// Returns `(y, last_state)` with shapes `[batch, time, dim]` and `[batch, dim, state]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn selective_scan(
+        u: &Tensor,
+        delta: &Tensor,
+        a: &Tensor,
+        b: &Tensor,
+        c: &Tensor,
+        d: Option<&Tensor>,
+        z: Option<&Tensor>,
+        state: Option<&Tensor>,
+    ) -> (Tensor, Tensor) {
+        let &[batch, time, dim] = u.shape() else {
+            panic!("selective_scan expects u [batch, time, dim], got {:?}", u.shape());
+        };
+        assert_eq!(
+            delta.shape(),
+            &[batch, time, dim],
+            "delta {:?} does not match u {:?}",
+            delta.shape(),
+            u.shape()
+        );
+        let &[ad, n] = a.shape() else {
+            panic!("selective_scan expects a [dim, state], got {:?}", a.shape());
+        };
+        assert_eq!(ad, dim, "a dim {ad} does not match u dim {dim}");
+        let expand_bc = |t: &Tensor, name: &str| -> Tensor {
+            match t.shape() {
+                &[tb, tl, tn] if (tb, tl, tn) == (batch, time, n) => t.unsqueeze(2),
+                &[tb, tl, td, tn] if (tb, tl, td, tn) == (batch, time, dim, n) => t.clone(),
+                s => panic!("{name} shape {s:?} does not match [{batch}, {time}, ({dim},) {n}]"),
+            }
+        };
+        let b4 = expand_bc(b, "b");
+        let c4 = expand_bc(c, "c");
+        if let Some(d) = d {
+            assert_eq!(d.shape(), &[dim], "d shape {:?} != [{dim}]", d.shape());
+        }
+        if let Some(z) = z {
+            assert_eq!(
+                z.shape(),
+                &[batch, time, dim],
+                "z shape {:?} != [{batch}, {time}, {dim}]",
+                z.shape()
+            );
+        }
+        let delta4 = delta.unsqueeze(3);
+        let da = (&delta4 * &a.reshape(&[1, 1, dim, n])).exp();
+        let dbu = &(&delta4 * &b4) * &u.unsqueeze(3);
+        let (h, last) = linear_scan(&da, &dbu, state);
+        let mut y = if time == 0 {
+            Tensor::zeros(&[batch, 0, dim], u.device()).to_dtype(u.dtype())
+        } else {
+            (&h * &c4).sum_axis(3).reshape(&[batch, time, dim])
+        };
+        if let Some(d) = d {
+            y = &y + &(u * &d.reshape(&[1, 1, dim]));
+        }
+        if let Some(z) = z {
+            y = &y * &z.silu();
+        }
+        (y, last)
+    }
+
+    /// Multi-head linear state recurrence of RWKV-v5/v6 (Eagle / Finch).
+    ///
+    /// For each step `t = 0..time`:
+    /// - `kv[t] = k[t]^T v[t]` (`[batch, heads, k_dim, v_dim]`)
+    /// - `y[t] = sum_k r[t, k] * (s[t - 1, k, :] + u[k] * kv[t, k, :])` (`u = 0` when `None`)
+    /// - `s[t] = w[t] * s[t - 1] + kv[t]`
+    ///
+    /// Shapes: `r` and `k` `[batch, time, heads, k_dim]`, `v` `[batch, time, heads, v_dim]`,
+    /// `w` `[batch, time, heads, k_dim]` (data-dependent decay) or `[heads, k_dim]` (static decay),
+    /// optional `u` `[heads, k_dim]`, optional initial `state` `[batch, heads, k_dim, v_dim]`.
+    ///
+    /// Returns `(y, last_state)` with shapes `[batch, time, heads, v_dim]` and
+    /// `[batch, heads, k_dim, v_dim]`.
+    pub fn wkv(
+        r: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        w: &Tensor,
+        u: Option<&Tensor>,
+        state: Option<&Tensor>,
+    ) -> (Tensor, Tensor) {
+        let &[batch, time, heads, kd] = k.shape() else {
+            panic!("wkv expects k [batch, time, heads, k_dim], got {:?}", k.shape());
+        };
+        assert_eq!(
+            r.shape(),
+            &[batch, time, heads, kd],
+            "r shape {:?} != k shape {:?}",
+            r.shape(),
+            k.shape()
+        );
+        let &[vb, vt, vh, vd] = v.shape() else {
+            panic!("wkv expects v [batch, time, heads, v_dim], got {:?}", v.shape());
+        };
+        assert_eq!(
+            (vb, vt, vh),
+            (batch, time, heads),
+            "v shape {:?} incompatible with k shape {:?}",
+            v.shape(),
+            k.shape()
+        );
+        let w5 = match w.shape() {
+            &[wh, wk] if (wh, wk) == (heads, kd) => w.reshape(&[1, 1, heads, kd, 1]),
+            &[wb, wt, wh, wk] if (wb, wt, wh, wk) == (batch, time, heads, kd) => w.unsqueeze(4),
+            s => panic!("w shape {s:?} does not match [{heads}, {kd}] or [{batch}, {time}, {heads}, {kd}]"),
+        };
+        if let Some(u) = u {
+            assert_eq!(u.shape(), &[heads, kd], "u shape {:?} != [{heads}, {kd}]", u.shape());
+        }
+        if time == 0 {
+            let last = match state {
+                Some(s) => {
+                    assert_eq!(s.shape(), &[batch, heads, kd, vd]);
+                    s.clone()
+                }
+                None => Tensor::zeros(&[batch, heads, kd, vd], k.device()).to_dtype(k.dtype()),
+            };
+            let y = Tensor::zeros(&[batch, 0, heads, vd], k.device()).to_dtype(k.dtype());
+            return (y, last);
+        }
+        let kv = &k.unsqueeze(4) * &v.unsqueeze(3);
+        let (s_after, last) = linear_scan(&w5, &kv, state);
+        let first = match state {
+            Some(s) => s.unsqueeze(1),
+            None => Tensor::zeros(&[batch, 1, heads, kd, vd], k.device()).to_dtype(k.dtype()),
+        };
+        let s_before = if time == 1 {
+            first
+        } else {
+            Tensor::cat(&[&first, &s_after.narrow(1, 0, time - 1)], 1)
+        };
+        let eff = match u {
+            Some(u) => &s_before + &(&u.reshape(&[1, 1, heads, kd, 1]) * &kv),
+            None => s_before,
+        };
+        let y = (&r.unsqueeze(4) * &eff)
+            .sum_axis(3)
+            .reshape(&[batch, time, heads, vd]);
+        (y, last)
+    }
+}

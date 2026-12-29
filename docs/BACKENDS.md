@@ -27,14 +27,39 @@ Tres niveles de comprobación:
 
 ### Windows
 
-Medido el 28-12-2026 en Windows 11, con una RTX 5070 Laptop y una Radeon integrada (gfx1152):
+Medido el 28 y el 29-12-2026 en Windows 11, con una RTX 5070 Laptop (driver 617.42) y una Radeon 860M integrada (gfx1152, driver 26.12.1). Los tests de `tests/` y los de la librería, dispositivo por dispositivo:
 
-- **CPU:** en la primera pasada de los tests del workspace, 873 pasaban y 5 fallaban. Cuatro están arreglados: las potencias con resultado subnormal (`cpu_curve.rs`), dos `matmul88` que con `auto` iban a la Radeon, y el test de `powi` de `forja-nostd`, que comparaba con una función que cada sistema redondea a su manera. `hip_kernels_use_no_scratch` necesita HIPRTC, que no estaba instalado.
-- **CUDA:** 12 de los archivos de `tests/`: 201 pasaban y 2 fallaban, los dos de `tests/device.rs`, ya arreglados.
-- **OpenCL en la Radeon:** pasan los 107 tests de `device`, `gpu_agreement`, `nn_layers`, `recurrent`, `tensor_ops` y `torch_ops`. Solo tiene 32 KiB de memoria local por grupo: los productos y las capas recurrentes usan allí bloques más pequeños.
-- **Sin ejecutar:** Vulkan, DX12, HIP, `burn-forja` y el resto de los tests en CUDA y en OpenCL.
+| Dispositivo | Pasan | Fallan | Qué falla |
+|---|---|---|---|
+| `cpu` | 763 | 0 | |
+| `gpu:0`, Radeon por Vulkan | 763 | 0 | |
+| `gpu:1`, RTX por Vulkan | 763 | 0 | |
+| `opencl:0`, RTX | 763 | 0 | |
+| `opencl:1`, Radeon | 763 | 0 | |
+| `cuda:0` | 751 | 12 | `fusion` sin NVRTC; con él pasa entero |
 
-Tras los arreglos se repitieron los tests de los archivos afectados, no la suite completa.
+`burn-forja` pasa en la RTX (CUDA, OpenCL y Vulkan) y en la Radeon por Vulkan, pero se pasó antes de los últimos arreglos. Dos tests fallan a ratos:
+
+- **`only_device_failures_become_errors`** (3 de 21 pasadas con `opencl:1`): el OpenCL de NVIDIA responde `error -4`, sin memoria, con la tarjeta vacía. El error es de otro test que usa todas las tarjetas a la vez. No se sabe la causa.
+- **`a_short_kernel_takes_some_time`** en CUDA: compara tiempos de unos 6 µs, y fallaba con otros programas en la tarjeta.
+
+- **Números de OpenCL:** forja-rs ordena las tarjetas por su dirección PCI. Windows da los drivers en otro orden si el programa ha abierto antes Vulkan, y hasta el 29-12-2026 `opencl:0` podía ser una tarjeta en `Device::list` y otra en `Device::open`. Al final salen otros dos dispositivos, las mismas tarjetas a través de Direct3D 12: no los uses, allí fallan las operaciones.
+- **OpenCL en la Radeon:** el driver compila kernels que piden más de sus 32 KiB por grupo y falla al lanzarlos (`error -5`). Un kernel nuevo debe mirar `Backend::group_memory`.
+- **CUDA sin NVRTC:** el driver no lo trae. Todo funciona, pero no se fusionan operaciones y TF32 en las convoluciones 3x3 usa los kernels de `f32`. Para tenerlo, la carpeta con `nvrtc64_*.dll` y `nvrtc-builtins64_*.dll` debe estar en el `PATH`; `FORJA_NVRTC_LIB` sola no basta, porque la primera busca a la segunda.
+- **HIP:** el driver de AMD trae `amdhip64_7.dll`, pero no HIPRTC, que compila los kernels y viene en el HIP SDK. Sin él, `hip:0` aparece como detectado y no se elige. Con él no se ha probado.
+- **DX12:** solo pruebas sueltas; no cuentes con él.
+
+El compilador de Vulkan de AMD para Windows se toma tres libertades que Mesa no se toma. forja-rs las evita en `gpu/direct.rs`, solo con ese driver:
+
+| Qué hace | Qué salía mal | Cómo se evita |
+|---|---|---|
+| Supone que no hay NaN | `select(y, 0.0, y < 0.0)` daba un número con un NaN | `SignedZeroInfNanPreserve` |
+| Cambia el orden de las sumas | `(1.0 + x) - 1.0` daba `x` | `NoContraction` |
+| Junta las lecturas de un bucle que recorre un buffer hacia atrás, con un inicio menor que 0 | Leía 0: la FFT real inversa de 1372 y de 2000 puntos daba resultados falsos | El shader acota cada índice, en vez de la tarjeta |
+
+En productos, convoluciones, softmax, FFT y ordenaciones el coste de las tres queda dentro del ruido (2 rondas, perfil `quick`, 29-12-2026). Los shaders sin comprobaciones de índices no llevan la tercera: si uno nuevo lee hacia atrás dentro de un bucle, acota el índice a mano, como `fft/wgsl.rs`. Con `FORJA_DIRECT=0` no se aplica ninguna.
+
+Ese driver da 32 KiB de memoria por grupo. Los shaders de ordenar y de sumas acumuladas pedían 34, así que no se usaban; ahora caben. Sobre 1024 x 4096 en la Radeon, `cumsum` baja de 22-26 ms a 0,6-0,8, y `cummax` de 30-44 a 1,0-1,3.
 
 Los kernels se buscan por líneas dentro de los archivos: `.gitattributes` obliga a descargarlos con LF. Con CRLF fallaba más de la mitad de esos tests en CUDA.
 
@@ -53,7 +78,7 @@ cargo run --release --example mnist <id> 1
 |---|---|---|
 | `gpu:N` | Driver de Vulkan, Metal o DX12 | |
 | `cuda:N` | Driver de NVIDIA, sin toolkit | `FORJA_CUDA_LIB` |
-| `hip:N` | ROCm 6 o 7 en `/opt/rocm` o `ROCM_PATH`; en Windows, el driver de AMD (sin probar) | `FORJA_HIP_LIB`, `FORJA_HIPRTC_LIB` |
+| `hip:N` | ROCm 6 o 7 en `/opt/rocm` o `ROCM_PATH`; en Windows, el HIP SDK de AMD (sin probar) | `FORJA_HIP_LIB`, `FORJA_HIPRTC_LIB` |
 | `opencl:N` | Driver OpenCL 1.2 | `FORJA_OPENCL_LIB` |
 | `xdna` | Driver `amdxdna` y permiso sobre `/dev/accel/accel0`; no usa XRT | |
 | `openvino:NPU` | OpenVINO con su API de C y el driver de la NPU | `FORJA_OPENVINO_LIB` |
@@ -440,7 +465,7 @@ Ejecuta los hilos de un grupo por bloques, uno detrás de otro, así que enseña
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json FORJA_TEST_DEVICES=gpu:0 cargo test --profile quick
 ```
 
-Fallan 4 tests por cómo redondea (Mesa 25.2.8). Son diferencias en las últimas cifras:
+Fallan 4 tests por cómo redondea (Mesa 25.2.8). Son diferencias en las últimas cifras. Los dos últimos venían del camino sin los shaders de ordenar, que desde el 29-12-2026 caben en su memoria; falta repetirlo:
 
 | Test | Qué da |
 |---|---|
@@ -1037,6 +1062,7 @@ w.save("modelo.gguf")?;
 ```
 
 - **Qué abre:** safetensors, GGUF, PyTorch y `.bpk`, reconocidos por su contenido y no por el nombre; índices `*.index.json`; modelos partidos (`-00001-of-00003`), por cualquiera de sus partes. En un directorio busca los nombres habituales de Hugging Face y, si hay varios candidatos, pide elegir. ONNX se abre con `forja::graph`: es un grafo, no una lista de pesos.
+- **Mapeo en memoria:** `Weights::open` (y los lectores `SafeFile`, `Gguf`, `BurnPack`, `PtFile` e `io::load`) mapean los archivos en solo lectura en sistemas de 64 bits (Unix y Windows), compartiendo páginas entre procesos. En CPU, los tensores alineados a 4 bytes y de longitud múltiplo de 4 (salvo `Bool`) apuntan directamente al mapeo sin copiar (`Tensor::is_mapped()`); si un optimizador los actualiza, copian al escribir. En GPU se suben desde el mapeo sin búferes intermedios en el host. `Weights::open_copied` desactiva el mapeo.
 - **`Recipe`:** `--dtype` se aplica a los tensores de dos o más ejes; los vectores (sesgos, normas) conservan su tipo. `--quant` se aplica a las matrices de las capas lineales, por nombre y forma: no toca embeddings ni normas. `PATRÓN=FORMATO` decide por nombre y manda sobre lo anterior. Un tensor que no llena los bloques del formato queda en el tipo de `--dtype`, o en `f16`.
 - **`weight` o `tensor`:** los formatos en bloques (MX, NVFP4, `NF4`, `FP4`, GPTQ, AWQ) solo multiplican, así que `Weights::tensor` los abre y `Weights::weight` los deja como están.
 - **Guardar:** `.gguf` admite los tipos de GGUF; `.safetensors`, los no cuantizados y los bloques que tienen nombre en Hugging Face; `.bpk`, los de Burn. Si el formato no admite un tipo da error antes de escribir. Guardar reúne todos los tensores en memoria.
@@ -1078,6 +1104,7 @@ w.save("modelo.gguf")?;
 | `tests/data/torch.safetensors` | `python scripts/gen_fixtures.py`, con PyTorch |
 | `tests/data/torch_ops.safetensors` | `python scripts/gen_ops_fixtures.py`, con PyTorch |
 | `tests/data/torch_tensor.safetensors` | `python scripts/gen_tensor_fixtures.py`, con PyTorch |
+| `tests/data/moe.safetensors`, `tests/data/ssm.safetensors` | `python scripts/gen_moe_fixtures.py` y `gen_ssm_fixtures.py`, con PyTorch |
 | `tests/data/graph_ops.onnx` y `graph_ops/` | `python scripts/gen_graph_fixtures.py`, con `onnx` y `onnxruntime` |
 | `tests/data/graph_control.onnx` y `graph_control/` | `python scripts/gen_control_fixtures.py`, con `onnx` y `onnxruntime` |
 | `tests/data/graph_extra.onnx`, `graph_extra/` y `graph_random.onnx` | `python scripts/gen_extra_fixtures.py`, con `onnx` y `onnxruntime` |

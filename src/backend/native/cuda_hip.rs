@@ -394,6 +394,11 @@ pub(crate) fn hip_devices() -> Vec<Found> {
         .unwrap_or_default()
 }
 
+/// Whether HIP finds the compiler of its kernels. On Windows the driver brings HIP without it.
+pub(crate) fn hip_compiles() -> bool {
+    hip_library().and_then(hip_rtc).is_ok()
+}
+
 /// The NVIDIA card number `index` through CUDA, whose driver is loaded now. Fails without it.
 pub fn cuda(index: usize) -> Result<Native> {
     let lib = cuda_library()?;
@@ -497,13 +502,10 @@ fn nvrtc() -> Result<Rtc> {
 /// Up to ROCm 6 hipRTC is also inside the HIP library; since 7 only in its own.
 fn hip_rtc(lib: &'static Library) -> Result<Rtc> {
     Rtc::load(lib).or_else(|_| {
-        let names = [
-            "libhiprtc.so.7",
-            "libhiprtc.so.6",
-            "libhiprtc.so",
-            "hiprtc0700.dll",
-            "hiprtc0600.dll",
-        ];
+        let mut names = ["libhiprtc.so.7", "libhiprtc.so.6", "libhiprtc.so"].map(String::from).to_vec();
+        // On Windows the name has the minor version too: HIP 7.2 brings `hiprtc0702.dll`.
+        names.extend([7, 6].iter().flat_map(|major| (0..20).rev().map(move |minor| format!("hiprtc{major:02}{minor:02}.dll"))));
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
         Rtc::load(rocm_library("HIPRTC", &names)?)
     })
 }

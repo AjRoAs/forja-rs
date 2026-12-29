@@ -126,6 +126,15 @@ impl PtFile {
         PtFile::new(Source::open(path.as_ref())?)
     }
 
+    pub(super) fn from_source(source: Source) -> Result<PtFile> {
+        PtFile::new(source)
+    }
+
+    /// Whether the underlying file is memory-mapped.
+    pub fn is_mapped(&self) -> bool {
+        self.source.is_mapped()
+    }
+
     /// [`PtFile::open`] from the contents of a file.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<PtFile> {
         PtFile::new(Source::Bytes(bytes.into()))
@@ -259,6 +268,25 @@ impl PtFile {
             .tensors
             .get(name)
             .ok_or_else(|| bad(format!("no tensor {name}")))?;
+        let (record, start, len) = self.window(spec).map_err(|e| bad(format!("{name}: {e}")))?;
+        let offset = record.offset + start;
+        if is_contiguous(&spec.shape, &spec.stride)
+            && let Some(slice) = self
+                .source
+                .slice(offset, len)
+                .map_err(|e| bad(format!("{name}: {e}")))?
+        {
+            if let Some(crc) = record.crc
+                && len == record.len
+                && crc32(slice) != crc
+            {
+                return Err(bad(format!("{name}: corrupt data: the CRC does not match")));
+            }
+            return self
+                .source
+                .tensor(offset, len, &spec.shape, spec.dtype, device)
+                .map_err(|e| bad(format!("{name}: {e}")));
+        }
         let bytes = self.bytes(spec).map_err(|e| bad(format!("{name}: {e}")))?;
         Ok(Tensor::from_bytes(&bytes, &spec.shape, spec.dtype, device))
     }
@@ -296,16 +324,19 @@ fn element_size(dtype: DType) -> u64 {
     dtype.bytes(1) as u64
 }
 
-/// Picks the elements of a strided view out of the window of its storage that it spans.
-fn gather(data: Vec<u8>, shape: &[usize], stride: &[u64], size: usize) -> Vec<u8> {
-    let numel: usize = shape.iter().product();
+fn is_contiguous(shape: &[usize], stride: &[u64]) -> bool {
     let mut contiguous = 1;
-    let is_contiguous = shape.iter().zip(stride).rev().all(|(&s, &st)| {
+    shape.iter().zip(stride).rev().all(|(&s, &st)| {
         let ok = s == 1 || st == contiguous;
         contiguous *= s as u64;
         ok
-    });
-    if numel == 0 || is_contiguous {
+    })
+}
+
+/// Picks the elements of a strided view out of the window of its storage that it spans.
+fn gather(data: Vec<u8>, shape: &[usize], stride: &[u64], size: usize) -> Vec<u8> {
+    let numel: usize = shape.iter().product();
+    if numel == 0 || is_contiguous(shape, stride) {
         return data;
     }
     let mut out = Vec::with_capacity(numel * size);

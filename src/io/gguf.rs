@@ -329,6 +329,15 @@ impl Gguf {
         })
     }
 
+    pub(super) fn from_source(source: Source) -> Result<Gguf> {
+        Gguf::new(source)
+    }
+
+    /// Whether the underlying file is memory-mapped.
+    pub fn is_mapped(&self) -> bool {
+        self.source.is_mapped()
+    }
+
     /// [`Gguf::open`] from the contents of a file.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Gguf> {
         Gguf::new(Source::Bytes(bytes.into()))
@@ -429,8 +438,8 @@ impl Gguf {
             return Err(bad(format!("{name}: bad shape or offset")));
         };
         // Before there is memory for it.
-        self.source.check(start, dtype.bytes(len) as u64)?;
-        Tensor::from_pieces(&info.shape, dtype, device, &mut |at, out| self.source.read_into(start + at as u64, out))
+        let bytes = dtype.bytes(len) as u64;
+        self.source.tensor(start, bytes, &info.shape, dtype, device)
     }
 
     /// Reads every tensor.

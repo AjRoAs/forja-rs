@@ -17,8 +17,9 @@ pub const BLOCK: usize = 4 * GROUP;
 /// Elements that a group sorts by one digit.
 pub const DIGIT_BLOCK: usize = 8 * GROUP;
 pub const DIGITS: usize = 256;
-/// Bytes of memory of a group that the shader with the most of it takes.
-pub const MEMORY: u32 = 4 * (3 * DIGIT_BLOCK + 9 * GROUP + DIGITS) as u32;
+/// Bytes of memory of a group that the shader with the most of it takes: [`digit_moves`], and all that the driver of AMD
+/// for Windows gives.
+pub const MEMORY: u32 = 4 * 4 * DIGIT_BLOCK as u32;
 
 // Bits of the flags of a sort.
 pub const FLOATS: u32 = 1;
@@ -738,7 +739,7 @@ pub fn reads_elements(flags: u32) -> bool {
 
 /// Moves the elements to where the scan of the table says. `p`: across, n, blocks, shift, first,
 /// count. The inputs are the keys, `starts`, their order unless [`FIRST`], and the elements if it
-/// [`reads_elements`].
+/// [`reads_elements`]. The totals of the counts go where `s` is not in use, and where digits begin, where the counts were.
 pub fn digit_moves(flags: u32) -> String {
     let on = |f: u32| flags & f != 0;
     let mut names = vec![("oo", "u32"), ("keys", "u32"), ("starts", "u32")];
@@ -763,8 +764,6 @@ pub fn digit_moves(flags: u32) -> String {
 var<workgroup> q: array<u32, 2048>;
 var<workgroup> s: array<u32, 2048>;
 var<workgroup> c: array<u32, 2048>;
-var<workgroup> r: array<u32, 256>;
-var<workgroup> to: array<atomic<u32>, 256>;
 ";
     out += MAIN;
     out += "let n = p[1]; let blocks = p[2]; let shift = p[3];
@@ -786,8 +785,7 @@ let base = line * n;
     out += &unrolled(&format!(
         "%8 if (#u * 256u + t < count) {{ k[#u * 256u + t] = {key}; q[#u * 256u + t] = {place}; }} else {{ k[#u * 256u + t] = 0xffffffffu; }}"
     ));
-    out +=
-        "atomicStore(&to[t], starts[(line * 256u + t) * blocks + block]);\nworkgroupBarrier();\n";
+    out += "workgroupBarrier();\n";
     out +=
         &unrolled("%8 var i# = t * 8u + #u; var d# = 0u; var m# = 0u; var c# = 0u;\nvar sum = 0u;");
     for round in 0..2 {
@@ -804,14 +802,14 @@ let base = line * n;
         );
         out += "workgroupBarrier();\nsum = 0u;\n";
         out += &unrolled("%8 c# = c[t * 8u + #u]; sum += c#;");
-        out += "r[t] = sum;
+        out += "s[t] = sum;
 workgroupBarrier();
 for (var w = 1u; w < 256u; w *= 2u) {
-if ((t & w) != 0u) { r[t] += r[t - (t & (w - 1u)) - 1u]; }
+if ((t & w) != 0u) { s[t] += s[t - (t & (w - 1u)) - 1u]; }
 workgroupBarrier();
 }
-sum = r[255] << 16u;
-if (t > 0u) { sum += r[t - 1u]; }
+sum = s[255] << 16u;
+if (t > 0u) { sum += s[t - 1u]; }
 ";
         out += &unrolled("%8 c[t * 8u + #u] = sum; sum += c#;");
         out += "workgroupBarrier();\n";
@@ -819,9 +817,11 @@ if (t > 0u) { sum += r[t - 1u]; }
         out += &unrolled("%8 s[m#] = i#;");
         out += "workgroupBarrier();\n";
     }
+    // Every digit begins at one place of the block, so one item changes each.
+    out += "c[t] = starts[(line * 256u + t) * blocks + block];\nworkgroupBarrier();\n";
     out += "var last = 256u;\nif (t > 0u) { last = (k[s[t * 8u - 1u]] >> shift) & 255u; }\n";
     out += &unrolled(
-        "%8 { let d = (k[s[t * 8u + #u]] >> shift) & 255u; if (d != last) { atomicSub(&to[d], t * 8u + #u); } last = d; }",
+        "%8 { let d = (k[s[t * 8u + #u]] >> shift) & 255u; if (d != last) { c[d] -= t * 8u + #u; } last = d; }",
     );
     out += "workgroupBarrier();\nlet first = p[4]; let wanted = p[5];\n";
     let write = if on(LAST) {
@@ -837,7 +837,7 @@ if (t > 0u) { sum += r[t - 1u]; }
         "ok[base + place] = key; oo[base + place] = q[j];".to_string()
     };
     out += &unrolled(&format!(
-        "%8 {{ let j = s[#u * 256u + t]; if (j < count) {{ let key = k[j]; let place = atomicLoad(&to[(key >> shift) & 255u]) + #u * 256u + t; {write} }} }}"
+        "%8 {{ let j = s[#u * 256u + t]; if (j < count) {{ let key = k[j]; let place = c[(key >> shift) & 255u] + #u * 256u + t; {write} }} }}"
     ));
     out + "}\n"
 }

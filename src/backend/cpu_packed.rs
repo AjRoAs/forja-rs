@@ -845,7 +845,7 @@ mod x86 {
         let unit = f.group == 32 || matches!(job.dtype, DType::TQ1_0 | DType::TQ2_0);
         // Only these formats have raw codes below 128 and enough reuse to
         // amortize the correction. Other formats keep unsigned weights.
-        let flip = m >= 128 && matches!(job.dtype, DType::Q2K | DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K);
+        let flip = m >= 128 && matches!(job.dtype, DType::Q2K | DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K | DType::IQ2_S);
         let band8 = match (f.group, f.sub, f.zero == 0, unit, flip) {
             (256, 32, true, _, true) => band8::<256, 32, true, false, true>,
             (256, 16, false, _, true) => band8::<256, 16, false, false, true>,
@@ -967,7 +967,7 @@ mod tests {
 
     #[test]
     #[cfg(target_arch = "x86_64")]
-    fn large_k_products_match_smaller_batches() {
+    fn large_quantized_products_match_smaller_batches() {
         if !x86::has_vnni() {
             return;
         }
@@ -976,8 +976,9 @@ mod tests {
         let mut rng = crate::Rng::new(17);
         let a: Vec<_> = (0..m * k).map(|_| rng.normal()).collect();
         let w: Vec<_> = (0..n * k).map(|_| rng.normal()).collect();
-        for dtype in [DType::Q2K, DType::Q3K, DType::Q4K, DType::Q5K, DType::Q6K] {
-            let weights = quant::quantize(dtype, &w, None);
+        for dtype in [DType::Q2K, DType::Q3K, DType::Q4K, DType::Q5K, DType::Q6K, DType::IQ2_S] {
+            let importance = dtype.is_grid().then(|| vec![1.0; k]);
+            let weights = quant::quantize(dtype, &w, importance.as_deref());
             let mut full = vec![f32::NAN; m * n];
             let mut split = vec![f32::NAN; m * n];
             quantized(dtype, &a, &weights, [m, k, n], &mut full);

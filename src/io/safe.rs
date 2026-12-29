@@ -36,6 +36,17 @@ impl SafeFile {
         SafeFile::new(Source::open(path.as_ref())?)
     }
 
+    #[cfg(feature = "std")]
+    pub(super) fn from_source(source: Source) -> Result<SafeFile> {
+        SafeFile::new(source)
+    }
+
+    /// Whether the underlying file is memory-mapped.
+    #[cfg(feature = "std")]
+    pub fn is_mapped(&self) -> bool {
+        self.source.is_mapped()
+    }
+
     /// [`SafeFile::open`] from the contents of a file: a `Vec`, or a `&'static [u8]` that the program
     /// carries, of which only the tensors asked for are copied.
     pub fn from_bytes(bytes: impl Into<Cow<'static, [u8]>>) -> Result<SafeFile> {
@@ -127,7 +138,6 @@ impl SafeFile {
                 e.dtype
             )));
         };
-        let bytes = self.source.read(e.offset, e.len)?;
-        Ok(Tensor::from_bytes(&bytes, &e.shape, dtype, device))
+        self.source.tensor(e.offset, e.len, &e.shape, dtype, device)
     }
 }

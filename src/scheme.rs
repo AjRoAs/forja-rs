@@ -448,6 +448,17 @@ impl QuantParams {
 }
 
 impl Tensor {
+    /// Quantization aware training: forward values are rounded by `scheme`, while the backward
+    /// pass uses the straight-through-estimator and passes the gradient unchanged.
+    pub fn fake_quantize(&self, scheme: &QuantScheme) -> Tensor {
+        self.straight_through(|x| x.quantize_dynamic(scheme).dequantize())
+    }
+
+    /// QAT with scales and zero points chosen beforehand, for example by calibration.
+    pub fn fake_quantize_with(&self, scheme: &QuantScheme, params: &QuantParams) -> Tensor {
+        self.straight_through(|x| x.quantize_with(scheme, params).dequantize())
+    }
+
     /// Codes with scales and zero points that are known, such as those of a calibration.
     pub fn quantize_with(&self, scheme: &QuantScheme, params: &QuantParams) -> Quantized {
         let blocks = scheme.fitting(self.shape());
@@ -494,8 +505,22 @@ impl Tensor {
         if !self.wants_grad() {
             return y;
         }
-        let change = no_grad(|| &y - &self.detach());
-        self + &change
+        struct StraightThrough(Tensor);
+        impl crate::tensor::custom::CustomOp for StraightThrough {
+            fn name(&self) -> &str {
+                "straight_through"
+            }
+            fn forward(&self, _: &[Tensor]) -> Tensor {
+                self.0.clone()
+            }
+            fn backward(&self, _: &[Tensor], _: &Tensor, grad: &Tensor) -> Vec<Option<Tensor>> {
+                vec![Some(grad.clone())]
+            }
+            fn differentiable_twice(&self) -> bool {
+                true
+            }
+        }
+        Tensor::custom(Arc::new(StraightThrough(y)), &[self])
     }
 }
 

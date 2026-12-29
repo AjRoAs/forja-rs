@@ -151,6 +151,14 @@ fn take_branch(g: &mut Graph, i: usize, yes: bool) -> Result<()> {
 
 /// Runs one node. Shape mistakes in forja panic; they become errors naming the node.
 pub(crate) fn eval(n: &Node, ins: &Slots, opset: i64, dev: &Device) -> Result<Vec<Slot>> {
+    eval_mode(n, ins, opset, dev, false)
+}
+
+pub(crate) fn eval_tracked(n: &Node, ins: &Slots, opset: i64, dev: &Device) -> Result<Vec<Slot>> {
+    eval_mode(n, ins, opset, dev, true)
+}
+
+fn eval_mode(n: &Node, ins: &Slots, opset: i64, dev: &Device, tracked: bool) -> Result<Vec<Slot>> {
     let run = || {
         if control::OPS.contains(&n.op.as_str()) {
             return control::run(n, ins, opset, dev);
@@ -177,7 +185,7 @@ pub(crate) fn eval(n: &Node, ins: &Slots, opset: i64, dev: &Device) -> Result<Ve
         Ok(out.into_iter().map(Slot::Tensor).collect())
     };
     // Failures of the device come as they are, with their own kind of error.
-    let run = || crate::failure::caught(|| crate::no_grad(run))?;
+    let run = || crate::failure::caught(|| if tracked { run() } else { crate::no_grad(run) })?;
     match catch_unwind(AssertUnwindSafe(run)) {
         Ok(Ok(v)) if v.len() >= n.outputs.len() => Ok(v),
         Ok(Ok(_)) => Err(err(n, "too few outputs")),
