@@ -127,6 +127,8 @@ pub(super) struct Direct {
     /// What stops an index past the end of a buffer if a shader does not: the device or the shader.
     robust: bool,
     varying: bool,
+    /// Whether shaders have to ask for floats to be computed as written: see [`exact`].
+    exact: bool,
     /// Whoever submits to the queue holds this.
     turn: Mutex<()>,
     /// Data of the host for new buffers, which goes with the next submission.
@@ -334,6 +336,14 @@ impl Direct {
                 (hal.raw_device().clone(), hal.queue_family_index())
             };
             let queue = queue.as_hal::<Vulkan>().ok_or(NONE)?.as_raw();
+            let mut about = vk::PhysicalDeviceVulkan12Properties::default();
+            let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut about);
+            instance.get_physical_device_properties2(physical, &mut all);
+            let amd = about.driver_id == vk::DriverId::AMD_PROPRIETARY;
+            let exact = amd && about.shader_signed_zero_inf_nan_preserve_float32 != 0;
+            // Its compiler joins the reads of an unrolled loop that goes through a buffer backwards: their common start
+            // is below 0, which the check of the device takes for the end of the buffer, and they give 0.
+            let robust = robust && !amd;
             let pool = vk::CommandPoolCreateInfo::default()
                 .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
                 .queue_family_index(family);
@@ -353,6 +363,7 @@ impl Direct {
                 memory: instance.get_physical_device_memory_properties(physical),
                 queue,
                 robust,
+                exact,
                 varying: wgpu.features().contains(wgpu::Features::SUBGROUP),
                 owner: Arc::new(Owner {
                     device,
@@ -438,8 +449,11 @@ impl Direct {
             shader_stage: naga::ShaderStage::Compute,
             entry_point: "main".into(),
         };
-        let words = spv::write_vec(&module, &found, &options, Some(&entry))
+        let mut words = spv::write_vec(&module, &found, &options, Some(&entry))
             .unwrap_or_else(|e| wrong("spirv", &e));
+        if self.exact {
+            words = exact(&words);
+        }
         let [mut declared, mut written, mut uniform] = [0u32; 3];
         for (_, v) in module.global_variables.iter() {
             let Some(at) = &v.binding else { continue };
@@ -903,6 +917,51 @@ impl Drop for Direct {
     }
 }
 
+/// A module of SPIR-V 1.4 or later whose floats of 32 bits are computed as written, which naga never asks for. The
+/// compiler of AMD for Windows takes every freedom that it has:
+///
+/// - Without `SignedZeroInfNanPreserve` it assumes that there is no NaN: `select(y, 0.0, y < 0.0)` became a clamp, which
+///   gives a number for NaN.
+/// - Without `NoContraction` it changes the order of sums: `(1.0 + x) - 1.0` became `x`, and what a formula adds to make
+///   up for its rounding was lost.
+fn exact(words: &[u32]) -> Vec<u32> {
+    const EXECUTION_MODE: u32 = 16;
+    const CAPABILITY: u32 = 17;
+    const DECORATE: u32 = 71;
+    const HEADER: usize = 5;
+    let mut instructions = Vec::new();
+    let mut at = HEADER;
+    while at < words.len() {
+        let (code, len) = (words[at] & 0xffff, (words[at] >> 16) as usize);
+        instructions.push((code, &words[at..at + len]));
+        at += len;
+    }
+    let mut out = words[..HEADER].to_vec();
+    out.extend([2 << 16 | CAPABILITY, 4466]);
+    let (mut main, mut decorated) = (None, false);
+    for &(code, all) in &instructions {
+        // The modes come right after the entry point.
+        if let Some(main) = main.take() {
+            out.extend([4 << 16 | EXECUTION_MODE, main, 4461, 32]);
+        }
+        if code == 15 {
+            main = Some(all[2]);
+        }
+        // Decorations end where types, constants and variables begin.
+        if !decorated && (19..=59).contains(&code) {
+            decorated = true;
+            for (code, all) in &instructions {
+                // From OpFNegate to OpFMod those of floats, and products of vectors and matrices up to OpDot.
+                if matches!(code, 127 | 129 | 131 | 133 | 136 | 140..=148) {
+                    out.extend([3 << 16 | DECORATE, all[2], 42]);
+                }
+            }
+        }
+        out.extend(all);
+    }
+    out
+}
+
 fn kind(uniform: bool) -> vk::DescriptorType {
     if uniform {
         vk::DescriptorType::UNIFORM_BUFFER
@@ -927,4 +986,22 @@ fn broken(e: vk::Result) -> ! {
         }
         _ => Error::Device(format!("Vulkan: {e}")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn exact_modules_say_so_where_they_should() {
+        // OpCapability Shader, OpMemoryModel, OpEntryPoint GLCompute %4 "main", OpExecutionMode LocalSize, OpTypeVoid,
+        // and %7 = OpFAdd %2 %5 %6 and %8 = OpIAdd %2 %5 %6 as if they were in a function.
+        let head = [0x0723_0203, 0x0001_0600, 0, 9, 0];
+        let capability = [2 << 16 | 17, 1];
+        let entry = [3 << 16 | 14, 0, 1, 5 << 16 | 15, 5, 4, 0x6e69_616d, 0];
+        let mode = [6 << 16 | 16, 4, 17, 64, 1, 1];
+        let rest = [2 << 16 | 19, 2, 5 << 16 | 129, 2, 7, 5, 6, 5 << 16 | 128, 2, 8, 5, 6];
+        let module = [&head[..], &capability, &entry, &mode, &rest].concat();
+        let (keep, whole, plain) = ([2 << 16 | 17, 4466], [4 << 16 | 16, 4, 4461, 32], [3 << 16 | 71, 7, 42]);
+        let want = [&head[..], &keep, &capability, &entry, &whole, &mode, &plain, &rest];
+        assert_eq!(super::exact(&module), want.concat());
+    }
 }

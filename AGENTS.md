@@ -65,6 +65,8 @@ In PowerShell, set the variable first: `$env:FORJA_TEST_DEVICES = "cpu"`.
 
 ## Traps
 
+- **AMD's Vulkan compiler on Windows** reads 0 where an unrolled loop goes through a buffer backwards. Shaders
+  without index checks must bound that index themselves: `docs/BACKENDS.md`, section «Windows».
 - **C kernels and PTX.** CUDA runs PTX stored in `assets/cuda`, which carries a hash of its source. After
   editing a `.c` file in `src/backend/native/`, or the Rust that generates one, regenerate it: the table is in
   `docs/BACKENDS.md`, «Archivos generados». It needs NVRTC. Never edit the hash by hand.

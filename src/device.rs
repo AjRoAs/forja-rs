@@ -236,7 +236,7 @@ impl Device {
         found.map(|(id, _)| id.clone()).unwrap_or_default()
     }
 
-    /// The memory of the device now: that of the host for the CPU (on Linux) and the NPUs. `None`
+    /// The memory of the device now: that of the host for the CPU (on Linux and Windows) and the NPUs. `None`
     /// if the driver does not tell, as Metal and DX12. `free` is what this program can still take,
     /// with its idle buffers and no more than [`Device::limit_memory`] lets it. See
     /// [`Device::memory`].
@@ -349,6 +349,7 @@ impl Device {
                 ("opencl", "OpenCL", native::opencl_devices()),
             ];
             for (id, api, found) in apis {
+                let opens = id != "hip" || found.is_empty() || native::hip_compiles();
                 out.extend(found.into_iter().enumerate().map(|(i, d)| DeviceInfo {
                     pci: d.pci,
                     driver: d.driver,
@@ -357,7 +358,7 @@ impl Device {
                         format!("{id}:{i}"),
                         DeviceKind::Gpu,
                         format!("{} ({api})", d.name),
-                        Status::Tested,
+                        if opens { Status::Tested } else { Status::DetectedOnly },
                     )
                 }));
             }

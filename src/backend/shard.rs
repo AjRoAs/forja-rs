@@ -554,6 +554,9 @@ impl Backend for Shard {
     fn shares_memory(&self) -> bool {
         self.members.iter().any(|m| m.0.shares_memory())
     }
+    fn group_memory(&self) -> u32 {
+        self.members.iter().map(|m| m.0.group_memory()).min().unwrap_or(0)
+    }
     fn usage(&self) -> Option<crate::MemoryUsage> {
         let all: Vec<_> = self
             .members

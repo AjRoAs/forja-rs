@@ -878,8 +878,10 @@ pub(super) fn svd(x: &Tensor) -> Option<Tensor> {
         return None;
     }
     let (vp, vk) = (m.max(n).div_ceil(4), k.div_ceil(4));
-    // At most 32 KiB for the group.
-    let many = if vp + vk <= 8 { 8 } else { 4 };
+    // As many as there is memory for: 32 KiB, which is what AMD gives, are 512 bytes short for 4 matrices of 32 x 32.
+    let bytes = |many: usize| 32 * many * (16 * (vp + vk) + 4);
+    let most = if vp + vk <= 8 { 8 } else { 4 };
+    let many = if bytes(most) <= x.device().0.group_memory() as usize { most } else { most / 2 };
     let shared = [
         ("up", true, 32 * many * (vp + vk)),
         ("best", false, 32 * many),
@@ -887,7 +889,7 @@ pub(super) fn svd(x: &Tensor) -> Option<Tensor> {
     let words = k * (m + 1 + n);
     let each = words.max(GROUP / many);
     let params = [m, n, count, each].map(|v| v as u32);
-    let name = format!("small_svd_{vp}_{vk}");
+    let name = format!("small_svd_{vp}_{vk}_{many}");
     let x = x.detach();
     let body = || jacobi(vp, vk, many);
     let y = start(

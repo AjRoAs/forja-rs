@@ -43,7 +43,7 @@ mod units_conv;
 mod variables;
 
 pub use cuda_hip::{cuda, hip};
-pub(crate) use cuda_hip::{cuda_devices, hip_devices};
+pub(crate) use cuda_hip::{cuda_devices, hip_compiles, hip_devices};
 pub use opencl::opencl;
 pub(crate) use opencl::opencl_devices;
 pub(crate) use ccl::{Comm, Exchange, exchange_all};
@@ -867,6 +867,9 @@ impl Backend for Native {
     }
     fn shares_memory(&self) -> bool {
         self.0.driver.slow_memory()
+    }
+    fn group_memory(&self) -> u32 {
+        self.0.driver.local_bytes() as u32
     }
     fn usage(&self) -> Option<crate::MemoryUsage> {
         let pool = lock(&self.0.pool);

@@ -35,7 +35,7 @@ forja = { package = "forja-rs", path = "../forja-rs" }
 | GPU por Metal o DX12 | `gpu:N` | Sin probar |
 | GPU NVIDIA por CUDA | `cuda:N` | Probado |
 | GPU AMD por HIP (ROCm) | `hip:N` | Probado en una Radeon integrada |
-| GPU por OpenCL | `opencl:N` | Probado en NVIDIA; en Radeon, [parte de los tests](docs/BACKENDS.md#windows) |
+| GPU por OpenCL | `opencl:N` | Probado en NVIDIA y en una Radeon integrada, [en Windows](docs/BACKENDS.md#windows) |
 | NPU AMD XDNA 2 (Linux) | `xdna` | Probado, solo productos de matrices |
 | NPU y GPU Intel | `openvino:NPU`, `openvino:GPU` | Sin probar en Intel; productos de matrices y modelos ONNX enteros |
 | NPU Apple | `coreml` | Nunca ejecutado, solo productos de matrices |

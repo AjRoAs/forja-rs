@@ -728,6 +728,9 @@ impl Backend for Fuser {
     fn shares_memory(&self) -> bool {
         self.inner.shares_memory()
     }
+    fn group_memory(&self) -> u32 {
+        self.inner.group_memory()
+    }
     fn usage(&self) -> Option<crate::MemoryUsage> {
         self.inner.usage()
     }

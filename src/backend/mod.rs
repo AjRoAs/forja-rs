@@ -1026,6 +1026,10 @@ pub trait Backend: Send + Sync {
     fn shared_memory(&self) -> Option<u32> {
         None
     }
+    /// Bytes that the items of a group may share in a kernel of any language: the least that a GPU has if it does not tell.
+    fn group_memory(&self) -> u32 {
+        self.shared_memory().unwrap_or(32 << 10)
+    }
     /// The memory of the device, if it can tell. `free` is what this process can still take.
     fn memory(&self) -> Option<crate::DeviceMemory> {
         None

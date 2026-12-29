@@ -1149,6 +1149,41 @@ fn fold_into<T: Pod + Send + Sync + std::ops::AddAssign>(a: &[T], out: &mut [T],
     });
 }
 
+#[cfg(all(feature = "std", not(windows)))]
+fn linux_memory() -> Option<crate::DeviceMemory> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let read = |key: &str| {
+        let line = text.lines().find_map(|l| l.strip_prefix(key))?;
+        Some(line.split_whitespace().next()?.parse::<u64>().ok()? << 10)
+    };
+    Some(crate::DeviceMemory {
+        total: read("MemTotal:")?,
+        free: read("MemAvailable:")?,
+    })
+}
+
+#[cfg(all(feature = "std", windows))]
+fn windows_memory() -> Option<crate::DeviceMemory> {
+    /// `MEMORYSTATUSEX` of `sysinfoapi.h`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Status {
+        length: u32,
+        load: u32,
+        total: u64,
+        available: u64,
+        others: [u64; 5],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
+    }
+    let mut status = Status { length: size_of::<Status>() as u32, ..Default::default() };
+    // SAFETY: the struct has the layout and the length that the function asks for.
+    let known = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    known.then_some(crate::DeviceMemory { total: status.total, free: status.available })
+}
+
 impl Backend for Cpu {
     fn computes_64(&self) -> bool {
         true
@@ -1162,16 +1197,11 @@ impl Backend for Cpu {
     }
     #[cfg(feature = "std")]
     fn memory(&self) -> Option<crate::DeviceMemory> {
+        #[cfg(windows)]
+        return windows_memory();
         // Without the file, on other systems, nobody knows.
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let read = |key: &str| {
-            let line = text.lines().find_map(|l| l.strip_prefix(key))?;
-            Some(line.split_whitespace().next()?.parse::<u64>().ok()? << 10)
-        };
-        Some(crate::DeviceMemory {
-            total: read("MemTotal:")?,
-            free: read("MemAvailable:")?,
-        })
+        #[cfg(not(windows))]
+        linux_memory()
     }
     fn upload(&self, words: Vec<u32>) -> Buf {
         Arc::new(Data {
