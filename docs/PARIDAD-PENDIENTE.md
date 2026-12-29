@@ -42,12 +42,12 @@ La recomendación es (a). Cambia el comportamiento: revisa los productos (inferl
 - `cargo test --release --no-default-features` y `cargo clippy --all-targets` limpios.
 - PARIDAD-BURN, COMPARATIVA y PENDIENTE al día.
 
-## Tensores: reshape con -1, índices en el dispositivo, lecturas asíncronas con Result y cuantizados como Tensor
+## Tensores: índices en el dispositivo, lecturas asíncronas con Result y cuantizados como Tensor
 
 `t_07bb6d00`
 
 **Huecos:**
-- **`reshape`** no acepta -1 (dimensión inferida) ni 0 (copiar la de la entrada). Burn sí.
+- **`reshape`** no acepta 0 (copiar la dimensión de la entrada). Burn sí. Para -1 está `reshape_infer`.
 - **`select_assign`/`index_put`** solo aceptan `&[u32]` del host. Burn acepta un tensor `Int` en el dispositivo. Leerlo bloquea y en el navegador falla. Usa `Index` de `src/tensor/positions.rs`.
 - **Lecturas asíncronas.** La única que devuelve `Result` es `download_async`. Burn devuelve `Result` en `into_data_async`, `try_into_scalar_async` y `Transaction::execute_async`.
 - **Cuantizados.** Un tensor cuantizado (`Quantized`) no es un `Tensor`: no se le puede cambiar la forma, seleccionar, sumar ni multiplicar. En Burn sí. Hay que decidir si `Tensor` gana un modo cuantizado (QFloat) o si las operaciones de forma se hacen sobre los códigos.
@@ -243,7 +243,6 @@ Arreglado en `main`: una sola columna de puntuaciones se toma como binaria.
   - NMS: `score >= umbral` y `0` = sin límite.
   - Imágenes de 2 canales.
   - Más formatos de imagen.
-  - `GramMatrixLoss`.
 - **Señal:** `istft` no debe hacer panic donde ninguna ventana llega; Burn acota el divisor.
 - **Álgebra lineal:**
   - QR completo de una matriz alta con gradiente.
@@ -281,7 +280,7 @@ Hecho en la etapa 2 de [PLAN.md](PLAN.md): guardar en ONNX, operadores del usuar
 Lo cubren otras tarjetas, que no deben duplicarse:
 - 64 bits en el importador: t_8197f778.
 - Entrenar un modelo importado: t_02f7586b.
-- Grafos repartidos entre dispositivos: t_f475bb9d, que está en marcha y toca `src/graph/session.rs`. Haz rebase después de que se integre.
+- Grafos repartidos entre dispositivos: t_f475bb9d, integrado en parte ([TAREAS.md](TAREAS.md#6-funciones-nuevas)).
 
 Arreglado en `main`:
 - `Attention` con `qk_matmul_output_mode` 0 y `softcap`.

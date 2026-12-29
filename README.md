@@ -62,7 +62,7 @@ forja = { package = "forja-rs", path = "../forja-rs" }
 - **Segundas derivadas:** `Tensor::backward_graph` da gradientes que se pueden volver a derivar, y `forja::functional`, `hessian`, `jacobian` y `jvp`. [Qué cubren](docs/BACKENDS.md#segundas-derivadas).
 - **Funciones matemáticas:** además de las básicas, especiales (`lgamma`, `erfinv`, Bessel), cuantiles, histogramas y búsquedas, FFT en varios ejes, autovalores de matrices simétricas, pseudoinversa y exponencial de matrices, comparadas con PyTorch en `f32` y `f64`. `forja::distribution` da siete distribuciones con muestras, densidad, entropía y divergencia.
 - **Capas:** lineal, convolución, embedding, normalizaciones, pooling, activaciones, atención multicabeza (propia y cruzada), encoder y decoder transformer (también paso a paso), LSTM, GRU y RNN. `nn::Init` para inicializar, LoRA por nombres, congelar parámetros, cambiar el modelo entero a evaluación (`ModuleExt::eval`), imprimirlo (`summary`) y configuraciones en JSON con `forja::config!`. Un modelo propio declara sus capas con `forja::submodules!`, sin macros de `derive`.
-- **Para modelos de lenguaje:** `nn::attention` con GQA y máscara causal alineada para caché, `nn::Rope` (ángulos como los de ggml, con escalado lineal, `freq_factors`, YaRN y NTK), `Tensor::rms_norm`, `Tensor::gated_delta` (atención lineal de Qwen3.5), `Tensor::swiglu` y `nn::KvCache` (`f32` o `f16`), que escribe cada token en su sitio y calcula la atención sin copiarse (`KvCache::attention`; con ventana deslizante o tope en las puntuaciones, `KvCache::attention_with`). `nn::KvPool` junta las cachés de varias secuencias de distinta longitud, que entran y salen, y calcula un paso de todas en una pasada. El modelo, el tokenizador y el muestreo están en el crate aparte [inferllm-rs](../inferllm-rs).
+- **Para modelos de lenguaje:** `nn::attention` con GQA y máscara causal alineada para caché, `nn::Rope` (ángulos como los de ggml, con escalado lineal, `freq_factors`, YaRN y NTK), `Tensor::rms_norm`, `Tensor::gated_delta` (atención lineal de Qwen3.5), `Tensor::swiglu` y `nn::KvCache` (`f32` o `f16`), que escribe cada token en su sitio y calcula la atención sin copiarse (`KvCache::attention`; con ventana deslizante o tope en las puntuaciones, `KvCache::attention_with`). `nn::KvPool` junta las cachés de varias secuencias de distinta longitud, que entran y salen, y calcula un paso de todas en una pasada. El modelo, el tokenizador y el muestreo están en el crate aparte [inferllm-rs](https://github.com/AjRoAs/inferllm-rs).
 - **Optimizadores:** `Sgd` (momento, Nesterov), `Adam`, `AdamW` (AMSGrad, decaimiento cauto), `AdaGrad`, `RmsProp`, `Adafactor`, `Lamb`, `Adan`, `Lion`, `Muon` y `Lbfgs` (con búsqueda de Wolfe), comparados con PyTorch, timm y transformers. Grupos de parámetros con su propio optimizador y tasa (`Groups`, `nn::ParamGroup`). Recorte de gradientes (`clip_grad_norm`, `clip_grad_norm_each`, `clip_grad_value`) y planificadores (`Schedule`: escalones, exponencial, coseno, lineal, calentamiento + coseno, Noam, combinados y `OneCycleLR`; `Plateau` para `ReduceLROnPlateau`).
 - **Funciones de pérdida** (`forja::loss`): entropía cruzada con pesos, suavizado y clases ignoradas, BCE, KL, Huber, `smooth_l1`, de margen, tripletes, gaussiana, Poisson y estilo (`gram_matrix`), con las fórmulas de PyTorch; y `Ctc` y `Rnnt` para voz.
 - **Precisión mixta:** con parámetros `bf16`/`f16`, `master_weights()` guarda una copia en `f32` para no perder los pasos pequeños, `state_dtype()` guarda las estadísticas del optimizador en un tipo más estrecho y `LossScaler` escala la pérdida como el `GradScaler` de PyTorch.
@@ -91,7 +91,7 @@ forja = { package = "forja-rs", path = "../forja-rs" }
 - `f64`, `i64` y `u64` calculan en 64 bits en la CPU y en las NPU. Las GPU los guardan enteros pero calculan en `f32` o `i32`: avisan una vez al cargar valores que pierden precisión, y los enteros que no caben saturan. `Device::computes` dice cuál es el caso. Los números de `x * 0.1` son `f32`: con tensores `f64`, usa `x.mul_f64(0.1)`. `matmul_t` lee directamente pesos `f16`, `bf16` y cuantizados.
 - Los pesos cuantizados no se entrenan, aunque los gradientes los atraviesan.
 - La atención en una pasada solo cubre las llamadas sin máscara explícita (causal o no) y sin gradientes; con máscara o al entrenar se compone. En WebGL, además, la caché se copia entera en cada token.
-- `Conv2d` no tiene grupos ni dilatación. En Vulkan y WebGPU sus gradientes copian todas las ventanas: gastan mucha memoria con imágenes grandes.
+- `Conv2d` no tiene grupos ni dilatación: para eso está `nn::Conv`.
 - `Tensor::gelu` es la aproximación tanh; la exacta, la de PyTorch por defecto, es `gelu_erf` (o `nn::Activation::Gelu`). `nn::TransformerBlock` usa la aproximada; `nn::TransformerEncoder`, la exacta.
 - En las máscaras booleanas de forja-rs `true` es visible, como en PyTorch y al revés que en Burn.
 - Las formas incompatibles hacen `panic!`; abrir un dispositivo o leer un archivo devuelve `Result`. Si la GPU se queda sin memoria, la operación hace `panic!` salvo dentro de `forja::attempt`, que devuelve el error.
@@ -113,9 +113,19 @@ cargo test --no-default-features                # sin la biblioteca estándar, c
 - [Microcontroladores y `no_std`](docs/EMBEBIDOS.md): qué funciona, cuánto ocupa y cómo probarlo en QEMU.
 - [Backends](docs/BACKENDS.md): requisitos, estado y cómo probar cada uno.
 - [Comparativa con PyTorch y Burn](docs/COMPARATIVA.md): funciones y tiempos.
+- [Tests de ONNX](docs/ONNX.md): qué operadores pasan.
 - [Paridad con Burn](docs/PARIDAD-BURN.md): cada función de Burn y su estado en forja-rs.
 - [Usar forja-rs desde un programa de Burn](docs/MIGRAR-DE-BURN.md): el backend `burn-forja`.
-- [Pendiente](docs/PENDIENTE.md).
+- Tiempos de cada operación: [contra PyTorch](docs/OPERACIONES.md), [contra las demás librerías](docs/OPERACIONES-LIBRERIAS.md), [la primera llamada](docs/OPERACIONES-PRIMERA.md) y [cómo se miden](docs/operaciones/LEEME.md).
+
+Qué falta y qué sigue:
+
+- [Hoja de ruta](docs/HOJA_DE_RUTA.md): objetivo, reglas de diseño y fases.
+- [Plan](docs/PLAN.md): las etapas para alcanzar a otras librerías, y cuáles están hechas.
+- [Tareas](docs/TAREAS.md), con su [detalle](docs/TAREAS-DETALLE.md): lo que está por hacer, por tipo.
+- [Pendiente](docs/PENDIENTE.md): hardware sin probar y límites de cada parte.
+- [Funciones de otras librerías que faltan](docs/PARIDAD-PENDIENTE.md).
+- [Techo de los productos de 8 bits en CUDA](docs/TECHO-PROMPTS-CUDA.md): el estudio detrás de una de las decisiones pendientes.
 
 ## Añadir hardware
 

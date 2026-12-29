@@ -258,7 +258,7 @@ def document():
     out = [
         "# Paridad con Burn",
         "",
-        "Generado por `scripts/burn_parity.py`; no editar a mano. Es la fuente de verdad de las tarjetas de paridad del tablero `forja`.",
+        "Generado por `scripts/burn_parity.py`; no editar a mano.",
         "",
         f"Referencia: {' y '.join(h for h in head if h.startswith('burn'))} (versión y commit).",
         "",

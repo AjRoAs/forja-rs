@@ -10,7 +10,7 @@ Tres niveles de comprobación:
 |---|---|---|---|
 | CPU | Probado | Ryzen Zen 5, x86-64 | `src/backend/cpu.rs` |
 | Vulkan | Probado | RTX 5060 Ti, Radeon 880M, llvmpipe | `src/backend/gpu.rs` |
-| WebGPU (navegador) | Probado | Radeon 880M con Chrome 159 y Firefox 162, en Linux | `src/backend/gpu.rs` |
+| WebGPU (navegador) | Probado | RTX 5060 Ti con Chrome 159 y Firefox 162, en Linux; en la Radeon 880M, solo una versión del 23-12-2026 | `src/backend/gpu.rs` |
 | CPU en WebAssembly | Probado | Chrome 159 y Firefox 162, un hilo | `src/backend/cpu.rs` |
 | WebGL 2 (navegador) | Probado, para inferencia | Radeon 880M con Chrome 159; llvmpipe con Firefox 162, en Linux | `src/backend/webgl.rs` |
 | Metal, DX12 | Sin ejecutar | | `src/backend/gpu.rs` |
@@ -23,7 +23,20 @@ Tres niveles de comprobación:
 | Google Coral (Edge TPU) | Sin ejecutar | Los mismos modelos en 8 bits, en la CPU con TensorFlow Lite 2.19.1 (dispositivo `tflite`) | `src/backend/coral.rs` |
 | Core ML | Sin ejecutar | coremltools acepta el modelo generado | `src/backend/coreml.rs` |
 
-`cargo check` pasa para Linux ARM64 y RISC-V, Windows x64 y ARM64, macOS, iOS y Android. De todo eso, fuera de Linux x86-64, no se ha ejecutado nada.
+`cargo check` pasa para Linux ARM64 y RISC-V, Windows x64 y ARM64, macOS, iOS y Android. De todo eso, fuera de Linux x86-64, solo se ha ejecutado Windows x64.
+
+### Windows
+
+Medido el 28-12-2026 en Windows 11, con una RTX 5070 Laptop y una Radeon integrada (gfx1152):
+
+- **CPU:** los tests del workspace, con `FORJA_TEST_DEVICES=cpu`: 873 pasan y 5 fallan.
+  - `pow` y otra función se apartan más de lo que admiten sus tests (`cpu_curve.rs`, `forja-nostd/src/num.rs`).
+  - Con `auto`, `matmul88` da el error -5 de OpenCL en la Radeon, en dos tests. Causa sin buscar.
+  - `hip_kernels_use_no_scratch` necesita HIPRTC, que no estaba instalado.
+- **CUDA:** 12 de los archivos de `tests/`: 201 pasan y 2 fallan, los dos de `tests/device.rs` (el reloj de un kernel corto y quedarse sin memoria).
+- **Sin ejecutar:** Vulkan, DX12, HIP, `burn-forja` y el resto de los tests en CUDA.
+
+Los kernels se buscan por líneas dentro de los archivos: `.gitattributes` obliga a descargarlos con LF. Con CRLF fallaba más de la mitad de esos tests en CUDA.
 
 ## Cómo probar cada uno
 
@@ -1162,7 +1175,7 @@ Dice cuánto cuenta el error de cada columna de un peso: la media de los cuadrad
 - **AWQ:** `awq_scales` y `awq_clip` hacen las dos búsquedas de AutoAWQ. Mover los factores a la capa anterior es cosa del producto, que sabe cuál es.
 - **Escalas en `f16`:** se redondean antes de elegir los códigos, no al guardar. Los archivos las llevan en `f16`.
 - **Límites:** 2, 4 y 8 bits, y grupos múltiplos de 16 o la fila entera. AWQ se guarda solo en 4 bits y con un número de salidas múltiplo de 8.
-- **Comprobado** en `tests/calibrate.rs`: GPTQ contra una versión de libro en `f64` y contra GPTQModel 7.15; AWQ contra AutoAWQ 0.2.9, paso a paso. Con modelos enteros, en `docs/RESULTADOS.md` de inferllm-rs.
+- **Comprobado** en `tests/calibrate.rs`: GPTQ contra una versión de libro en `f64` y contra GPTQModel 7.15; AWQ contra AutoAWQ 0.2.9, paso a paso. Con modelos enteros, en los [resultados de inferllm-rs](https://github.com/AjRoAs/inferllm-rs/blob/main/docs/RESULTADOS.md#gptq-y-awq).
 
 ## Código de terceros
 

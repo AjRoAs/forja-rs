@@ -111,5 +111,4 @@ ya preparadas dan a cada una sus entradas; a la clasificación le pasan probabil
 
 - Las reglas de checkpoints y de parada se miran al final de cada época, no de cada lote.
 - Una métrica sin `Metric::state` solo cuenta, en la época de una interrupción, los lotes de después.
-- Entrenar con varios procesos es de otra tarjeta (`t_bac63bb1`).
-- Solo se ha ejecutado en Linux. En el navegador no funciona: usa archivos e hilos.
+- Ejecutado en Linux y, solo los tests en CPU, en Windows. En el navegador no funciona: usa archivos e hilos.

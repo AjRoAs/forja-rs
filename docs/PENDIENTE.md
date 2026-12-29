@@ -27,9 +27,10 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 - **Grafos enteros en QNN y en la NPU de Intel:** `cargo run --release --example onnx_model -- MODELO --device qnn` (u `openvino:NPU`) con mnist-12, squeezenet1.1, resnet18-v1 y mobilenetv2-12 da `programs()==1`, `host_nodes()==0` y la salida de la referencia dentro de `fp16`. Hoy pasan en el emulador x86 de QNN y en el plugin de CPU de OpenVINO. El emulador puede rechazar grafos que el chip acepta y al revés (`FORJA_GRAPH_LOG=1`). `MAX_FIRST` en `qnn.rs` parte las matrices de más de 4 MiB por un límite del emulador: un chip puede necesitar otro valor.
 - **Google Coral, sin el chip:** exportar esos cuatro modelos con `--example onnx_model -- MODELO --tflite F` y pasarlos por `edgetpu_compiler -s F`, un programa cerrado de Google que nadie ha autorizado a ejecutar aquí. Dudas: la versión 3 de `MUL`, las constantes con difusión, `TRANSPOSE` y `PAD`.
 - **Google Coral, con el chip:** `FORJA_TEST_DEVICES=coral:0 cargo test --test coral --test graph` en verde, y `--example coral` con casi el acierto de `tflite` en MNIST (98,93 %).
-- **Windows, macOS y Linux ARM64:** solo pasan `cargo check` desde Linux; falta ejecutar los tests en ellos, a mano o con integración continua.
+- **Windows x64:** los tests corren en CPU y en parte en CUDA, con [7 fallos](BACKENDS.md#windows); falta el resto.
+- **macOS y Linux ARM64:** solo pasan `cargo check` desde Linux; falta ejecutar los tests en ellos, a mano o con integración continua.
 - **Dos GPU iguales:** la copia entre tarjetas, NCCL con un proceso por tarjeta y RCCL ([detalle](PARIDAD-PENDIENTE.md)).
-- **WebGPU en la Radeon 880M:** `python scripts/web.py test`. En la RTX pasa con Chrome 159 y Firefox 162; en la Radeon no se ha ejecutado.
+- **WebGPU en la Radeon 880M:** `python scripts/web.py test`. En la RTX pasa con Chrome 159 y Firefox 162; en la Radeon no se ha repetido desde el 23-12-2026.
 
 Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y actualizar README, BACKENDS y COMPARATIVA.
 
@@ -103,7 +104,7 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
    - **Repartir en inferencia, lo que queda.** Las copias entre GPU pasan por la CPU. De los modelos ONNX repartidos (`Session::split`) falta partir un nodo que no cabe solo, ajustar la memoria de los que tienen valores de tamaño desconocido (hoy se suma 1 GiB fijo) y que `auto` pruebe las NPU. `auto` mide un token por bloque, así que no optimiza la lectura de prompts, y para una red entera (`Setup::whole`) elige por la velocidad de los productos, sin mirar si cabe. Tarjeta: `t_993601e6` (prompts largos de las capas de la CPU, en la GPU).
    - **Precisión mixta, lo que queda.** Hay copia maestra en `f32` (`master_weights()`), estado en `bf16`/`f16` (`state_dtype()`) y escalado de la pérdida (`LossScaler`). `autocast` cubre productos y convoluciones, con sus gradientes en CUDA; faltan los gradientes de las convoluciones en los demás dispositivos y guardar el estado del optimizador cuantizado, en 8 bits por bloques ([detalle](PARIDAD-PENDIENTE.md)).
    - **Optimizadores de PyTorch que faltan** (Burn tampoco los tiene): ASGD, Adadelta, Adamax, NAdam, RAdam, Rprop y SparseAdam. Ningún producto de forja-rs los pide.
-   - **LoRA** solo en `Linear`: falta en convoluciones y embeddings, y el dropout propio del adaptador (`lora_dropout` de PEFT). Los adaptadores se guardan con `io::save_params(lora_params(...))`, con los nombres de PEFT dentro de cada capa, pero sin su `adapter_config.json`.
+   - **LoRA** cubre `Linear`, `Conv`, `Conv2d` y `Embedding`: falta en las recurrentes, y el dropout propio del adaptador (`lora_dropout` de PEFT). Los adaptadores se guardan con `io::save_params(lora_params(...))`, con los nombres de PEFT dentro de cada capa, pero sin su `adapter_config.json`.
    - **CTC y RNN-T en la GPU** (tarjeta `t_0408a9ab`). La recurrencia se hace en la CPU: con un modelo en CUDA, CTC cuesta de 5 a 13 ms por paso y en PyTorch de 0,65 a 2,7 ([tiempos](COMPARATIVA.md#ctc-y-rnn-t)).
    - **Pérdidas de PyTorch que faltan** (Burn tampoco las tiene): `multilabel_margin_loss`, `multilabel_soft_margin_loss`, `triplet_margin_with_distance_loss` y `AdaptiveLogSoftmaxWithLoss`.
 9. **Aceleradores externos, lo que falta** (Google Coral está implementado sin probar: [BACKENDS.md](BACKENDS.md#google-coral-edge-tpu)):
@@ -121,17 +122,17 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
    - WebGL sigue ordenando y agrupando en la CPU. Ordenar por mezclas solo lee, así que cabría en un fragment shader; escribir en posiciones arbitrarias, no.
    - Hilos en la CPU: hacen falta `SharedArrayBuffer`, las cabeceras COOP y COEP y compilar la biblioteca estándar con atómicos. La opción de wgpu que usamos no vale con atómicos.
    - Probar Safari, Windows, macOS y Android.
-11. **Modelos de lenguaje, lo que falta de velocidad (fase 3b hecha).** Con Qwen3-0.6B `Q8_0` inferllm-rs genera a unas 0,8-0,9 veces la velocidad de llama.cpp en CPU y a 1,08 en CUDA ([resultados](../../inferllm-rs/docs/RESULTADOS.md#velocidad)). La caché se escribe en su sitio, y la atención, RMSNorm, SwiGLU y RoPE van en una pasada ([lista de núcleos fusionados](BACKENDS.md#operaciones-en-una-pasada)). Queda:
+11. **Modelos de lenguaje, lo que falta de velocidad (fase 3b hecha).** Con Qwen3-0.6B `Q8_0` inferllm-rs genera a unas 0,8-0,9 veces la velocidad de llama.cpp en CPU y a 1,08 en CUDA ([resultados](https://github.com/AjRoAs/inferllm-rs/blob/main/docs/RESULTADOS.md#velocidad-y-memoria)). La caché se escribe en su sitio, y la atención, RMSNorm, SwiGLU y RoPE van en una pasada ([lista de núcleos fusionados](BACKENDS.md#operaciones-en-una-pasada)). Queda:
    - **Leer el prompt en CUDA:** con 512 tokens, a 0,95 de llama.cpp en el modelo de 0,6B, 0,66 en el de 4B y 0,65 en el de 8B. Con el resto del prompt como está, el techo siendo exactos es 1,13, 0,79 y 0,76.
      - **Techo con tres bytes por activación:** una prueba mínima (tres productos, sumas y conversión, leyendo de la memoria del grupo) da 14,5 ciclos por tesela de 16x8x32. En productos grandes, `Q8_0` va a 18-18,5. `Q4_K` va a 19,5 con un techo de 15-16, y `Q6_K` a 31-33 con un techo de 27: tiene dos escalas por cada 32 pesos y necesita el doble de productos. **`Q8_0` sigue a un 25 % de su techo, sin prueba de que no se pueda bajar.**
-     - **Límite con precisión exacta** (docs/TECHO-PROMPTS-CUDA.md, `scripts/mma_s8_ceiling.py`): tres bytes necesitan 3 mma por tesela, 12 ciclos como mínimo. Por eso 1,0 no se alcanza en 4B ni en 8B: el techo realista es 0,75-0,87, y 0,97-1,01 solo si la conversión fuera gratis. En 0.6B el techo es 1,14. Dos bytes dan un techo de 1,02-1,24 y uno, 1,4-2,0.
+     - **Límite con precisión exacta** ([TECHO-PROMPTS-CUDA.md](TECHO-PROMPTS-CUDA.md), `scripts/mma_s8_ceiling.py`): tres bytes necesitan 3 mma por tesela, 12 ciclos como mínimo. Por eso 1,0 no se alcanza en 4B ni en 8B: el techo realista es 0,75-0,87, y 0,97-1,01 solo si la conversión fuera gratis. En 0.6B el techo es 1,14. Dos bytes dan un techo de 1,02-1,24 y uno, 1,4-2,0.
      - **El reloj:** con estos productos la RTX 5060 Ti va a unos 2,6 GHz y no a 2,73, así que en TMAC/s el techo es menor que los 26,8 calculados antes.
      - **Dónde se va el tiempo:** repartir los datos dentro del grupo cuesta entre 3 y 4 ciclos por tesela. Quitar las esperas entre warps no ahorra nada, y leer de L1 en vez de L2, menos de uno.
      - **Qué frena los productos:** sin leer los datos de la memoria de la GPU, `Q8_0` baja 1,8 ciclos y `Q4_K` 3,3 (medida orientativa, un kernel recortado con resultados falsos). El kernel ya usa los 128 registros por hilo que hay: guardar la cabecera de un bloque para leer menos lo hizo entre un 3 y un 7 % más lento.
      - **Fuera de los productos queda poco:** la GPU está parada 0,2-0,3 ms por prompt en el 0,6B y el 4B. En el 8B es 1 ms de 191: 0,8 son subir los embeddings, cuya tabla está en la RAM.
      - **Lo probado sin ganar nada:** otras teselas (las de menos registros tardan entre un 23 y un 65 % más), otros momentos para leer y guardar, otro orden de las cargas, un kernel sin el reparto de las teselas que sobran, y leer las activaciones de la caché L1 sin pasar por la memoria del grupo (un 40-55 % más lento).
-     - **Con menos bytes:** 0,98, 0,70 y 0,70 con dos, y 1,04, 0,81 y 0,74 con uno ([medidas y pérdida](../../inferllm-rs/docs/RESULTADOS.md#menos-bits-por-activación)).
-   - **Generar en CUDA:** va entre 1,00 y 1,34 veces la velocidad de llama.cpp, de 0,5B a 8B y con 1, 4 o 16 textos a la vez ([tabla](../../inferllm-rs/docs/RESULTADOS.md#sin-servidor)). Falta medir modelos enteros en otros formatos además de `Q8_0` y `Q4_K_M`.
+     - **Con menos bytes:** 0,98, 0,70 y 0,70 con dos, y 1,04, 0,81 y 0,74 con uno ([medidas y pérdida](https://github.com/AjRoAs/inferllm-rs/blob/main/docs/RESULTADOS.md#menos-bits-por-activación)).
+   - **Generar en CUDA:** va entre 1,00 y 1,34 veces la velocidad de llama.cpp, de 0,5B a 8B y con 1, 4 o 16 textos a la vez ([tabla](https://github.com/AjRoAs/inferllm-rs/blob/main/docs/RESULTADOS.md#sin-servidor)). Falta medir modelos enteros en otros formatos además de `Q8_0` y `Q4_K_M`.
    - **Desde cuántas filas se abren los pesos:** un solo límite por API para todos los formatos y tamaños. Las NVIDIA con tensor cores ya no los abren en matrices grandes. En OpenCL solo se ha medido en la RTX.
    - **Varias secuencias a la vez (`nn::KvPool`, hecho):** el tope de puntuaciones (Gemma 2) se compone secuencia a secuencia. Los tramos de la caché no se encogen hasta que se vacía entera o hace falta sitio.
    - **WebGL:** no tiene ninguno de los núcleos nuevos, y la caché se copia entera en cada token.
@@ -144,7 +145,6 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
      - Los tensores cuantizados viven en la CPU con los formatos de Burn y se abren en `f32` en el dispositivo.
      - En las NPU no se han ejecutado los tests de Burn, solo el entrenamiento de una red pequeña en la de esta máquina.
    - **Interpolar con NaN en `f64` y en WebGL:** ahí `Tensor::resize` multiplica por una matriz de pesos, y 0 × NaN extiende un NaN a toda su línea. En `f32` en los demás dispositivos solo toca los vecinos, como PyTorch.
-   - **Congelar parámetros:** no se puede evitar que se calcule su gradiente.
 13. **Medir y controlar el dispositivo** ([cómo se usa](BACKENDS.md#medir-errores-y-memoria)). Lo que falta:
    - **Trabajo en la CPU por cuenta de una GPU** (SVD, CTC, lectura de índices): sale como tiempo sin kernels, sin decir de qué capa.
    - **Varias GPU:** `Profile` mira un dispositivo y un hilo; `DataParallel` hay que perfilarlo réplica a réplica, y de un `Device::sharded` solo se sabe cuánto intercambia (`Device::exchanged`), no cuánto tarda ([detalle](PARIDAD-PENDIENTE.md)).
@@ -197,7 +197,7 @@ Detalle en su [README](../crates/forja-train/README.md#límites).
 - **Métricas en el navegador:** las de `forja-metrics` leen tensores al acumular y no tienen versión
   `_async`, así que no funcionan en WebGPU. BLEU y ROUGE no tokenizan: separan por espacios.
 - **Pesos de A-FINE:** son CC BY-NC-SA 4.0; no hay otros de uso comercial.
-- Probarlo en Windows y macOS: las señales y el panel solo se han ejecutado en Linux.
+- Probarlo en macOS. En Windows pasan sus tests en CPU; las señales y el panel solo se han usado en Linux.
 
 ## Refuerzo: lo que falta en `forja-rl`
 
@@ -219,7 +219,7 @@ Detalle en su [README](../crates/forja-remote/README.md#lo-que-falta).
 ## Carga de pesos: lo que no se lee
 
 - `.pt`: archivos big-endian, pickles sueltos sin tensores, tensores dispersos, cuantizados o complejos, módulos enteros (`torch.save(model)`) y TorchScript. Se rechazan con un error.
-- `.pt`: un global que no sea de tensores (un `argparse.Namespace` guardado con los pesos, por ejemplo) hace fallar el archivo entero, como con `weights_only=True`.
+- `.pt`: un global que no sea de tensores, salvo `argparse.Namespace`, que se lee como un diccionario, hace fallar el archivo entero, como con `weights_only=True`.
 - `.bpk`: los tipos cuantizados de Burn. Al escribir, los tipos que Burn no tiene (8 bits en coma flotante, 4 y 2 bits, GGUF) son un error.
 - `.pt`: forja-rs no escribe el formato de PyTorch.
 

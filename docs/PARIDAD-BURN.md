@@ -1,6 +1,6 @@
 # Paridad con Burn
 
-Generado por `scripts/burn_parity.py`; no editar a mano. Es la fuente de verdad de las tarjetas de paridad del tablero `forja`.
+Generado por `scripts/burn_parity.py`; no editar a mano.
 
 Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión y commit).
 

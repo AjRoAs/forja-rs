@@ -47,4 +47,4 @@ El modo asíncrono cambia de una ejecución a otra. La semilla 1 también resuel
 - Un checkpoint no guarda la memoria de transiciones ni el estado de los entornos. Al reanudar se llena otra vez: el resultado no repite bit a bit el de no haber parado, a diferencia de `forja-train`.
 - Al reanudar una época interrumpida, sus métricas cuentan solo lo de después.
 - Los lotes salen de la memoria con reposición y sin prioridades.
-- Solo se ha ejecutado en Linux, y no funciona en el navegador (usa hilos y archivos).
+- Ejecutado en Linux y, solo los tests en CPU, en Windows; no funciona en el navegador (usa hilos y archivos).

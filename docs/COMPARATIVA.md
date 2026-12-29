@@ -67,7 +67,6 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Visión: morfología, NMS, componentes conexas | ✅ crate `forja-vision` ([tiempos](#visión-contra-opencv)) | 🟡 NMS, con torchvision | ✅ |
 | Aprendizaje por refuerzo | ✅ crate opcional [`forja-rl`](../crates/forja-rl/README.md): entornos, memoria, DQN, entornos en paralelo e inferencia en un hilo; resuelve CartPole con 10 de 10 semillas | ✅ con TorchRL | ✅ |
 | Tensores en otra máquina | ✅ crate opcional [`forja-remote`](../crates/forja-remote/README.md): `remote:HOST:N`, también desde el navegador ([tiempos](#un-dispositivo-remoto)). Sin cifrar, y probado solo entre procesos de una máquina | ✅ RPC | ✅ cifrado con Iroh, y con copia directa entre servidores |
-| Medir el tiempo por capa y por kernel | ❌ | ✅ | ✅ |
 
 ## Capas y optimizadores
 
@@ -644,7 +643,7 @@ Los tiempos de CUDA son de `t_48d4d7e7` (24-12-2026, RTX 5060 Ti); los de `f32`,
 - **`bf16`:** ggml redondea también las activaciones a `bf16` y su resultado se aparta 2e-3 del exacto. forja-rs las deja en `f32`, y por eso con 256 filas no baja de empatar: hace dos multiplicaciones donde ggml hace una. En huecos sueltos con 10 hilos salió hasta 1,15.
 - **Generar texto** (Qwen3-0.6B, 4 hilos, mediana de 7 rondas con carga 20-25 y mucha dispersión): de 0,83 a 1,04 veces la velocidad de llama.cpp con `Q8_0`, y de 0,86 a 1,07 con `Q4_K_M`. Es de una versión algo anterior de estos kernels.
 - **Precisión:** los bytes cuantizados son idénticos a los de ggml, también con ceros, bloques constantes y escalas que se redondean a 0; la única excepción es [un error de ggml en `IQ3_S`](BACKENDS.md#formatos-de-rejilla) que forja-rs no copia. En CPU, los productos también redondean las activaciones a 8 bits, con la escala de los bloques de 32 en `f16` como ggml: error de hasta el 1 % del valor mayor (1,1 % con `Q2_K` y los ternarios, igual que ggml), y el resultado coincide con el de ggml hasta 1e-6 en todos los formatos (antes de redondear esa escala a `f16`, hasta 1,5e-3 en los de bloques de 32). En GPU no se redondean.
-- **CUDA** no se ha comparado con ggml operación a operación; con llama.cpp entero, en los [resultados de inferllm-rs](../../inferllm-rs/docs/RESULTADOS.md#sin-servidor). Con 16 filas, los pesos cuantizados tardan ahora entre 0,07 y 0,18 ms; antes, entre 0,46 y 0,49, porque se abrían a `f32` desde 9 filas. En las NVIDIA sin tensor cores se abren [desde 129](BACKENDS.md#operaciones-en-una-pasada) (49 en `f16` y `bf16`), en una copia temporal de hasta 256 MiB.
+- **CUDA** no se ha comparado con ggml operación a operación; con llama.cpp entero, en los [resultados de inferllm-rs](https://github.com/AjRoAs/inferllm-rs/blob/main/docs/RESULTADOS.md#sin-servidor). Con 16 filas, los pesos cuantizados tardan ahora entre 0,07 y 0,18 ms; antes, entre 0,46 y 0,49, porque se abrían a `f32` desde 9 filas. En las NVIDIA sin tensor cores se abren [desde 129](BACKENDS.md#operaciones-en-una-pasada) (49 en `f16` y `bf16`), en una copia temporal de hasta 256 MiB.
 
 ### Pesos en bloques de fuera de GGUF
 
@@ -686,7 +685,7 @@ En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empeza
 
 ### Difusión en media precisión
 
-`autocast` en CUDA (RTX 5060 Ti), contra diffusers 0.43.0 con PyTorch 2.16.0, una imagen. Segundos de la mejor de 24-32 pasadas en 3-4 rondas alternadas (el `f16` de forja-rs, justo después), con otros procesos usando de 7 a 19 núcleos. Entre paréntesis, GB de VRAM del proceso con todas las redes cargadas. Detalle por etapas y en los demás dispositivos, en [imagine-rs](../../imagine-rs/README.md#velocidad-y-memoria).
+`autocast` en CUDA (RTX 5060 Ti), contra diffusers 0.43.0 con PyTorch 2.16.0, una imagen. Segundos de la mejor de 24-32 pasadas en 3-4 rondas alternadas (el `f16` de forja-rs, justo después), con otros procesos usando de 7 a 19 núcleos. Entre paréntesis, GB de VRAM del proceso con todas las redes cargadas. Detalle por etapas y en los demás dispositivos, en [imagine-rs](https://github.com/AjRoAs/imagine-rs).
 
 | | forja-rs `f32` | forja-rs `f16` | PyTorch `f32` | PyTorch TF32 (de fábrica) | PyTorch `f16` |
 |---|---:|---:|---:|---:|---:|
@@ -695,7 +694,7 @@ En CPU, mejor de 4 rondas alternadas, con carga 5-10 de otros procesos al empeza
 
 - **En `f32` van a la par, y en `f16` gana PyTorch** por 1,5-1,6 veces.
 - **Lo que queda en SD** está sobre todo en el VAE (0,14 contra 0,09 s): sumas, normalizaciones y ventanas, que siguen en `f32` o pasan por memoria.
-- **Precisión:** en `f16` y `bf16` forja-rs queda más cerca de la imagen de referencia que PyTorch en el mismo tipo ([tabla](../../imagine-rs/README.md#dispositivo-tipo-y-cuantización)), porque solo redondea los operandos de los productos.
+- **Precisión:** en `f16` y `bf16` forja-rs queda más cerca de la imagen de referencia que PyTorch en el mismo tipo ([tabla](https://github.com/AjRoAs/imagine-rs/blob/main/README.md#dispositivo-tipo-y-cuantización)), porque solo redondea los operandos de los productos.
 - **LLM:** en inferllm-rs, `--dtype f16` lee un prompt de 512 tokens de 1,6 a 2,6 veces más rápido (Qwen3-0.6B `f32`: de 8.000 a 20.700 tokens/s; Qwen3-4B `Q4_K_M`: de 1.050 a 2.140). Al generar solo gana con pesos sin cuantizar.
 
 ### Entrenar en varios dispositivos
@@ -747,7 +746,7 @@ Los pesos son los mismos, bit a bit. La mejor época remota tarda 1,5 veces lo q
 | Llama 3.2 1B `f32`, repetido | 8 de 16 | 3 | 63 / 154 (0,31 a 0,41) | 8,4 / 7,3 (0,51 a 2,89) |
 
 - **llama.cpp lee el prompt 2,5 a 4 veces más rápido,** igual que con todo en la CPU: la causa principal son los productos en CPU, no el reparto. Y con Qwen3-8B en `f32` también genera más del doble de rápido. En las otras filas, generar queda dentro del ruido.
-- **`auto`** va a la par del mejor dispositivo solo (0,99 y 1,03 de mediana, con el control en 1,00), también cuando la CPU y la GPU se llevan un 20 %. [Detalle](../../inferllm-rs/docs/RESULTADOS.md#modelo-repartido-entre-dispositivos).
+- **`auto`** va a la par del mejor dispositivo solo (0,99 y 1,03 de mediana, con el control en 1,00), también cuando la CPU y la GPU se llevan un 20 %. [Detalle](https://github.com/AjRoAs/inferllm-rs/blob/main/docs/RESULTADOS.md#modelo-repartido-entre-dispositivos).
 - **Las copias cuestan poco:** llevar y traer el estado de un token (4 KB) tarda 42-60 µs en la Radeon por Vulkan, contra 0,3-9 ms por bloque.
 - **Partes a la vez,** SD Turbo, 16 imágenes seguidas, segundos por imagen en 2-3 rondas alternadas: todo en la RTX **0,37-0,46**; con el texto en la XDNA, 0,49-0,70; con el VAE en la Radeon, 2,1-2,2. En esta máquina repartir las partes libera memoria de la RTX, pero no acelera.
 
@@ -825,7 +824,7 @@ En CPU. inferllm-rs se compara con sus pesos `f32`, en las 5 opciones más proba
 | imagine-rs | ✅ | — | ✅ DiT original | — |
 | forja-rs, `io::Weights` (`tests/weights.rs`) | ✅ | ✅ | ✅ | ✅ |
 
-(4) Directorios de Hugging Face, con `config.json` y `tokenizer.json`. Qwen3-0.6B y Llama 3.2 1B dan el mismo texto que desde GGUF, y los modelos GPTQ, AWQ y bitsandbytes (NF4), el mismo que transformers en `f32`. NVFP4 y MXFP8 generan texto correcto en CUDA, sin comparar ([resultados](../../inferllm-rs/docs/RESULTADOS.md#directorios-de-hugging-face)).
+(4) Directorios de Hugging Face, con `config.json` y `tokenizer.json`. Qwen3-0.6B y Llama 3.2 1B dan el mismo texto que desde GGUF, y los modelos GPTQ, AWQ y bitsandbytes (NF4), el mismo que transformers en `f32`. NVFP4 y MXFP8 generan texto correcto en CUDA, sin comparar ([resultados](https://github.com/AjRoAs/inferllm-rs/blob/main/docs/RESULTADOS.md#directorios-de-hugging-face)).
 
 (5) `pytorch_model.bin` en un directorio de Hugging Face, probado con los pesos de Qwen3-0.6B guardados con `torch.save`.
 
