@@ -218,6 +218,7 @@ Detalle en su [README](../crates/forja-remote/README.md#lo-que-falta).
 
 ## Carga de pesos: lo que no se lee
 
+- Mapeo en memoria: los tensores de `Bool`, los no alineados a 4 bytes o cuya longitud en bytes no sea múltiplo de 4, los `.pt` no contiguos y los sistemas de 32 bits se copian en memoria privada.
 - `.pt`: archivos big-endian, pickles sueltos sin tensores, tensores dispersos, cuantizados o complejos, módulos enteros (`torch.save(model)`) y TorchScript. Se rechazan con un error.
 - `.pt`: un global que no sea de tensores, salvo `argparse.Namespace`, que se lee como un diccionario, hace fallar el archivo entero, como con `weights_only=True`.
 - `.bpk`: los tipos cuantizados de Burn. Al escribir, los tipos que Burn no tiene (8 bits en coma flotante, 4 y 2 bits, GGUF) son un error.

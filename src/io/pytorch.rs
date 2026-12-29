@@ -264,19 +264,22 @@ impl PtFile {
             .ok_or_else(|| bad(format!("no tensor {name}")))?;
         let (record, start, len) = self.window(spec).map_err(|e| bad(format!("{name}: {e}")))?;
         let offset = record.offset + start;
-        if is_contiguous(&spec.shape, &spec.stride) {
-            if let Some(slice) = self.source.slice(offset, len).map_err(|e| bad(format!("{name}: {e}")))? {
-                if let Some(crc) = record.crc
-                    && len == record.len
-                    && crc32(slice) != crc
-                {
-                    return Err(bad(format!("{name}: corrupt data: the CRC does not match")));
-                }
-                return self
-                    .source
-                    .tensor(offset, len, &spec.shape, spec.dtype, device)
-                    .map_err(|e| bad(format!("{name}: {e}")));
+        if is_contiguous(&spec.shape, &spec.stride)
+            && let Some(slice) = self
+                .source
+                .slice(offset, len)
+                .map_err(|e| bad(format!("{name}: {e}")))?
+        {
+            if let Some(crc) = record.crc
+                && len == record.len
+                && crc32(slice) != crc
+            {
+                return Err(bad(format!("{name}: corrupt data: the CRC does not match")));
             }
+            return self
+                .source
+                .tensor(offset, len, &spec.shape, spec.dtype, device)
+                .map_err(|e| bad(format!("{name}: {e}")));
         }
         let bytes = self.bytes(spec).map_err(|e| bad(format!("{name}: {e}")))?;
         Ok(Tensor::from_bytes(&bytes, &spec.shape, spec.dtype, device))

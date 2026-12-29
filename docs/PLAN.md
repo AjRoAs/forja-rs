@@ -10,7 +10,7 @@ Escrito el 28-12-2026 sobre `9388cbd`. Es una propuesta: nada está en marcha y 
 | [2. Exportar a ONNX](#2-exportar-a-onnx) ✅ | Usar en otros programas los modelos de forja-rs | — | Bajo | 2-3 h |
 | [3. Segundas derivadas](#3-segundas-derivadas) ✅ | Hessianos, `jvp`, penalización del gradiente | — | **Alto** | 3-6 h |
 | [4. Entrenamiento](#4-entrenamiento) | QAT, Adam de 8 bits, EMA, ajustar modelos ONNX, capas y optimizadores | 1 | Medio | 4-7 h |
-| [5. Pesos y LLM](#5-pesos-y-llm) | Mapear archivos, MoE, Mamba, servidor completo | — | Medio | 4-7 h |
+| [5. Pesos y LLM](#5-pesos-y-llm) 🟡 | Mapear archivos, MoE, Mamba, servidor completo (puntos 1–3 en forja-rs hechos; 4–6 en `inferllm-rs`) | — | Medio | 4-7 h |
 | [6. Python y C](#6-python-y-c) | Usar forja-rs sin Rust | Decisión A | Medio | 2-4 h |
 | [7. Tipos](#7-tipos) | Enteros coherentes, 64 bits en GPU, complejos, dispersos | Decisiones B y C | **Alto** | 6-12 h |
 | [8. Compilar y fusionar](#8-compilar-y-fusionar) | Modelos enteros más rápidos en CPU y GPU | 2 | **Alto** | 5-10 h |
@@ -104,6 +104,14 @@ Hoy `Tensor::walk_back` (`src/tensor.rs`) calcula los gradientes dentro de `no_g
 **Hecho cuando** cada punto da la misma trayectoria que su referencia y se reanuda bit a bit.
 
 ## 5. Pesos y LLM
+
+**Puntos 1–3 hechos en forja-rs** el 28-12-2026 (rama `stage5-pesos-llm`). Los puntos 4–6 van en `inferllm-rs`.
+
+- **Mapeo en memoria (`io::Weights`, `SafeFile`, `Gguf`, `BurnPack`, `PtFile`, `io::load`):** `Weights::open` mapea en solo lectura sin dependencias externas (64 bits Unix `mmap` / Windows `CreateFileMappingW` + `MapViewOfFile`, con respaldo por lectura normal en otros destinos y `Weights::open_copied` para desactivarlo). En CPU los tensores alineados a 4 bytes apuntan directo al archivo (`Tensor::is_mapped()`), sin copiar a memoria privada y con copia al escribir si un optimizador los actualiza; en GPU se suben desde la vista mapeada sin copias intermedias en el host. Medido con 64 MiB (`cargo test --test weights bench_mmap_memory_and_time -- --ignored --nocapture`): en CPU la memoria privada baja de 66,6 a 2,5 MiB (26×) y la carga de 38,4 a 1,5 ms en safetensors (33,4 a 1,3 ms en GGUF); en CUDA, Vulkan y DX12 la carga baja un 20–55 %.
+- **MoE (`nn::Moe`, `nn::GatedFeedForward`, `nn::route`, `nn::Routing::balance_loss`):** reparto disperso a los `top_k` expertos visitados, experto compartido opcional y pérdida de balanceo; comprobado en `tests/moe.rs` contra PyTorch 2.16 (`f64` en CPU a 1e-11 y `f32` en 6 dispositivos), con casos límite y segundas derivadas.
+- **Mamba y RWKV (`Tensor::selective_scan`, `nn::Mamba`, `nn::MambaCache`, `Tensor::wkv`, `nn::RwkvBlock`, `nn::RwkvCache`):** recorridos lineales compuestos por barrido asociativo paralelo en ⌈log₂ L⌉ pasos; comprobados en `tests/ssm.rs` contra PyTorch 2.16 (`f64` en CPU a 1e-11 y `f32` en 6 dispositivos), con equivalencia paso a paso en caché, casos límite y segundas derivadas.
+
+Lo que sigue es el plan tal como se escribió.
 
 Los tres primeros van en forja-rs; el resto, en `inferllm-rs`.
 

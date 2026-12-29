@@ -1035,6 +1035,7 @@ w.save("modelo.gguf")?;
 ```
 
 - **Qué abre:** safetensors, GGUF, PyTorch y `.bpk`, reconocidos por su contenido y no por el nombre; índices `*.index.json`; modelos partidos (`-00001-of-00003`), por cualquiera de sus partes. En un directorio busca los nombres habituales de Hugging Face y, si hay varios candidatos, pide elegir. ONNX se abre con `forja::graph`: es un grafo, no una lista de pesos.
+- **Mapeo en memoria:** `Weights::open` (y los lectores `SafeFile`, `Gguf`, `BurnPack`, `PtFile` e `io::load`) mapean los archivos en solo lectura en sistemas de 64 bits (Unix y Windows), compartiendo páginas entre procesos. En CPU, los tensores alineados a 4 bytes y de longitud múltiplo de 4 (salvo `Bool`) apuntan directamente al mapeo sin copiar (`Tensor::is_mapped()`); si un optimizador los actualiza, copian al escribir. En GPU se suben desde el mapeo sin búferes intermedios en el host. `Weights::open_copied` desactiva el mapeo.
 - **`Recipe`:** `--dtype` se aplica a los tensores de dos o más ejes; los vectores (sesgos, normas) conservan su tipo. `--quant` se aplica a las matrices de las capas lineales, por nombre y forma: no toca embeddings ni normas. `PATRÓN=FORMATO` decide por nombre y manda sobre lo anterior. Un tensor que no llena los bloques del formato queda en el tipo de `--dtype`, o en `f16`.
 - **`weight` o `tensor`:** los formatos en bloques (MX, NVFP4, `NF4`, `FP4`, GPTQ, AWQ) solo multiplican, así que `Weights::tensor` los abre y `Weights::weight` los deja como están.
 - **Guardar:** `.gguf` admite los tipos de GGUF; `.safetensors`, los no cuantizados y los bloques que tienen nombre en Hugging Face; `.bpk`, los de Burn. Si el formato no admite un tipo da error antes de escribir. Guardar reúne todos los tensores en memoria.
@@ -1076,6 +1077,7 @@ w.save("modelo.gguf")?;
 | `tests/data/torch.safetensors` | `python scripts/gen_fixtures.py`, con PyTorch |
 | `tests/data/torch_ops.safetensors` | `python scripts/gen_ops_fixtures.py`, con PyTorch |
 | `tests/data/torch_tensor.safetensors` | `python scripts/gen_tensor_fixtures.py`, con PyTorch |
+| `tests/data/moe.safetensors`, `tests/data/ssm.safetensors` | `python scripts/gen_moe_fixtures.py` y `gen_ssm_fixtures.py`, con PyTorch |
 | `tests/data/graph_ops.onnx` y `graph_ops/` | `python scripts/gen_graph_fixtures.py`, con `onnx` y `onnxruntime` |
 | `tests/data/graph_control.onnx` y `graph_control/` | `python scripts/gen_control_fixtures.py`, con `onnx` y `onnxruntime` |
 | `tests/data/graph_extra.onnx`, `graph_extra/` y `graph_random.onnx` | `python scripts/gen_extra_fixtures.py`, con `onnx` y `onnxruntime` |

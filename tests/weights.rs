@@ -917,10 +917,9 @@ fn private_bytes() -> u64 {
         if let Some(rest) = line
             .strip_prefix("Private_Dirty:")
             .or_else(|| line.strip_prefix("Private_Clean:"))
+            && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
         {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
-                total += kb * 1024;
-            }
+            total += kb * 1024;
         }
     }
     total
