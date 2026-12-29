@@ -208,8 +208,8 @@ struct OpenCl {
 // SAFETY: OpenCL objects are thread safe except kernels, which the mutex guards.
 unsafe impl Send for OpenCl {}
 unsafe impl Sync for OpenCl {}
-/// The OpenCL device number `index`, counted over all platforms. Fails without an OpenCL driver.
 
+/// The OpenCL device number `index`, counted over all platforms. Fails without an OpenCL driver.
 pub fn opencl(index: usize) -> Result<Native> {
     open(cl()?, index)
 }

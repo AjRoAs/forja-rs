@@ -68,8 +68,8 @@ In PowerShell, set the variable first: `$env:FORJA_TEST_DEVICES = "cpu"`.
 - **C kernels and PTX.** CUDA runs PTX stored in `assets/cuda`, which carries a hash of its source. After
   editing a `.c` file in `src/backend/native/`, or the Rust that generates one, regenerate it: the table is in
   `docs/BACKENDS.md`, «Archivos generados». It needs NVRTC. Never edit the hash by hand.
-- **Never run `cargo fmt`.** The code is not formatted with it: it rewrites more than 200 files and hides the real
-  change. Follow the style of the file.
+- **`cargo fmt` rewrites more than 200 files,** because most were not written with it, and hides the real change.
+  Do not run it as part of another change: follow the style of each file.
 - **Sources are searched by lines.** `.gitattributes` keeps LF; CRLF breaks the kernels.
 - **Local memory.** A Radeon gives an OpenCL work group 32 KiB. A kernel that takes more builds, and fails when
   launched.

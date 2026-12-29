@@ -1,3 +1,5 @@
+//! What the whole library promises: gradients, large and empty tensors, memory that is used again,
+//! saved parameters, and every device against the CPU.
 #![cfg_attr(not(feature = "std"), allow(dead_code, unused_imports))]
 #![cfg_attr(target_arch = "wasm32", allow(unused_imports, dead_code))]
 use forja::nn::{Linear, Module};
