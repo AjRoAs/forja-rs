@@ -663,35 +663,41 @@ mod x86 {
         q: Aligned<i8>,
         d: Vec<f32>,
         totals: Vec<f32>,
-        sums: Vec<i32>,
+        /// -zero times each sub-block sum, shared by every weight row.
+        bias: Vec<i32>,
         /// Sums of `sub` codes, for the blocks of 256 with minimums: for every two, those of each row.
         pairs: Vec<i16>,
     }
 
     impl Band {
-        pub fn new(x: &Activations, m: usize, k: usize, f: Format, band: usize) -> Band {
+        pub fn new(x: &Activations, m: usize, k: usize, f: Format, band: usize, flip: bool) -> Band {
             let Format { group, sub, zero } = f;
             let with_pairs = group == 256 && zero == 0;
             let mut out = Band {
                 q: Aligned::zeros(k * 16),
                 d: vec![0.0; k / group * 16],
-                totals: vec![0.0; k / group * 16],
-                sums: vec![0; k],
+                totals: vec![0.0; if group == 32 && zero == 0 { k / group * 16 } else { 0 }],
+                bias: vec![0; if zero != 0 { k / sub * 16 } else { 0 }],
                 pairs: vec![0; if with_pairs { k / sub * 16 } else { 0 }],
             };
             for j in 0..(m - band * 16).min(16) {
                 let i = band * 16 + j;
                 for (l, q) in x.q[i * k..][..k].as_chunks::<4>().0.iter().enumerate() {
-                    out.q[l * 64 + j * 4..][..4].copy_from_slice(&q.map(|v| v));
+                    let mask = if flip { i8::MIN } else { 0 };
+                    out.q[l * 64 + j * 4..][..4].copy_from_slice(&q.map(|v| v ^ mask));
                 }
                 for (g, d) in x.d[i * k / group..][..k / group].iter().enumerate() {
                     out.d[g * 16 + j] = *d;
-                    out.totals[g * 16 + j] = x.totals[i * k / group + g];
+                    if !out.totals.is_empty() {
+                        out.totals[g * 16 + j] = x.totals[i * k / group + g];
+                    }
                 }
-                for (s, sum) in x.sums[i * k / 16..][..k / 16].iter().enumerate() {
-                    out.sums[s * 16 + j] = *sum;
-                }
-                if with_pairs {
+                if zero != 0 {
+                    let sums = x.sums[i * k / 16..][..k / 16].chunks_exact(sub / 16);
+                    for (s, sums) in sums.enumerate() {
+                        out.bias[s * 16 + j] = -zero * sums.iter().sum::<i32>();
+                    }
+                } else if with_pairs {
                     let sums = x.sums[i * k / 16..][..k / 16].chunks_exact(sub / 16);
                     for (s, sums) in sums.enumerate() {
                         // At most 32 codes of 127.
@@ -703,26 +709,44 @@ mod x86 {
         }
     }
 
+    /// With unsigned activations the signed weight bytes can be broadcast directly
+    /// from memory by VPDPBUSD. Undo the +128 once per weight group, shared by all bands.
+    fn corrections<const SUB: usize>(b: &Blocks, out: &mut [i32]) {
+        for (g, correction) in out.iter_mut().enumerate() {
+            let codes = &b.codes[g * 256..][..256];
+            let scales = &b.scale[g * (256 / SUB)..][..256 / SUB];
+            let mut sum = 0;
+            for (weights, &s) in codes.chunks_exact(SUB).zip(scales) {
+                sum += weights.iter().map(|&v| v as i32).sum::<i32>() * s;
+            }
+            *correction = -128 * sum;
+        }
+    }
+
     /// Adds to `out` 8 weight rows, starting at row `r` of `b`, times a band, for elements `part` of
     /// the rows: an outer product, where one instruction multiplies 4 weights by the 64 activations
     /// they meet.
     ///
     /// The sizes of the format are constants, or the inner loop would divide by them. `MIN`: it has
-    /// minimums and no zero point. `UNIT`: all its integer scales are 1.
+    /// minimums and no zero point. `UNIT`: all its integer scales are 1 or
+    /// already applied. `FLIP`: activations are unsigned and weights signed.
     ///
     /// # Safety
     /// Needs the instructions, 8 rows of `k` elements in `b` from `r` on, and `k` in the band.
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-    unsafe fn band8<const GROUP: usize, const SUB: usize, const MIN: bool, const UNIT: bool>(
-        zero: i32,
+    unsafe fn band8<const GROUP: usize, const SUB: usize, const MIN: bool, const UNIT: bool, const FLIP: bool>(
         k: usize,
         part: Range<usize>,
         b: &Blocks,
         r: usize,
         x: &Band,
         out: &mut [[f32; 16]; 8],
+        correction: &[i32],
     ) {
-        assert!(x.q.len() == k * 16 && x.sums.len() == k && k.is_multiple_of(GROUP));
+        assert!(x.q.len() == k * 16 && k.is_multiple_of(GROUP));
+        assert!(!FLIP || correction.len() >= (r + 8) * (k / GROUP));
+        assert!(MIN || x.bias.len() == k / SUB * 16);
+        assert!(!MIN || GROUP != 32 || x.totals.len() == k / GROUP * 16);
         assert!(part.end <= k && part.start.is_multiple_of(GROUP));
         assert!(b.codes.len() >= (r + 8) * k && (!MIN || GROUP == 32 || x.pairs.len() == k / SUB * 16));
         // Groups of 32 with a minimum take it from the rounded sums, as ggml's `Q8_1` blocks do.
@@ -734,36 +758,39 @@ mod x86 {
             let (scales, minimums) = (b.scale.as_ptr().add(r * k / SUB), b.min.as_ptr().add(r * k / SUB));
             let (ds, os) = (b.d.as_ptr().add(r * k / GROUP), b.o.as_ptr().add(r * k / GROUP));
             let (subs, groups) = (k / SUB, k / GROUP);
-            let load = |at: usize| _mm512_loadu_si512(x.sums.as_ptr().add(at).cast());
             let mut total = [_mm512_setzero_ps(); 8];
             for (total, out) in total.iter_mut().zip(&*out) {
                 *total = _mm512_loadu_ps(out.as_ptr());
             }
             for g in part.start / GROUP..part.end / GROUP {
                 let mut scaled = [none; 8];
+                if FLIP {
+                    for (i, v) in scaled.iter_mut().enumerate() {
+                        *v = _mm512_set1_epi32(*correction.get_unchecked((r + i) * groups + g));
+                    }
+                }
                 for s in g * GROUP / SUB..(g + 1) * GROUP / SUB {
-                    let mut t = [none; 8];
+                    let bias = if MIN { none } else { _mm512_loadu_si512(x.bias.as_ptr().add(s * 16).cast()) };
+                    let mut t = if UNIT && FLIP { scaled } else { [bias; 8] };
                     for l in 0..SUB / 4 {
                         let l = s * SUB + l * 4;
                         let q = _mm512_loadu_si512(x.q.as_ptr().add(l * 16).cast());
                         for (i, t) in t.iter_mut().enumerate() {
                             let u = codes.add(i * k + l).cast::<i32>().read_unaligned();
-                            *t = _mm512_dpbusd_epi32(*t, _mm512_set1_epi32(u), q);
+                            let w = _mm512_set1_epi32(u);
+                            *t = if FLIP {
+                                _mm512_dpbusd_epi32(*t, q, w)
+                            } else {
+                                _mm512_dpbusd_epi32(*t, w, q)
+                            };
                         }
                     }
-                    let mut shift = none;
-                    if !MIN {
-                        shift = load(s * SUB);
-                        if SUB == 32 {
-                            shift = _mm512_add_epi32(shift, load(s * SUB + 16));
-                        }
-                        shift = _mm512_mullo_epi32(shift, _mm512_set1_epi32(zero));
+                    if UNIT && FLIP {
+                        scaled = t;
+                        continue;
                     }
                     for i in 0..8 {
                         let mut v = t[i];
-                        if !MIN {
-                            v = _mm512_sub_epi32(v, shift);
-                        }
                         if !UNIT {
                             let s = _mm512_set1_epi32(*scales.add(i * subs + s));
                             v = _mm512_mullo_epi32(v, s);
@@ -816,27 +843,33 @@ mod x86 {
         const PART: usize = 1024;
         let &Job { f, m, k, n, .. } = job;
         let unit = f.group == 32 || matches!(job.dtype, DType::TQ1_0 | DType::TQ2_0);
-        let band8 = match (f.group, f.sub, f.zero == 0, unit) {
-            (32, _, false, _) => band8::<32, 32, false, true>,
-            (32, _, true, _) => band8::<32, 32, true, true>,
-            (_, 32, false, true) => band8::<256, 32, false, true>,
-            (_, 32, false, false) => band8::<256, 32, false, false>,
-            (_, 32, true, _) => band8::<256, 32, true, false>,
-            (_, _, false, _) => band8::<256, 16, false, false>,
-            (_, _, true, _) => band8::<256, 16, true, false>,
+        // Only these formats have raw codes below 128 and enough reuse to
+        // amortize the correction. Other formats keep unsigned weights.
+        let flip = m >= 128 && matches!(job.dtype, DType::Q2K | DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K);
+        let band8 = match (f.group, f.sub, f.zero == 0, unit, flip) {
+            (256, 32, true, _, true) => band8::<256, 32, true, false, true>,
+            (256, 16, false, _, true) => band8::<256, 16, false, false, true>,
+            (256, 16, true, _, true) => band8::<256, 16, true, true, true>,
+            (32, _, false, _, _) => band8::<32, 32, false, true, false>,
+            (32, _, true, _, _) => band8::<32, 32, true, true, false>,
+            (_, 32, false, true, _) => band8::<256, 32, false, true, false>,
+            (_, 32, false, false, _) => band8::<256, 32, false, false, false>,
+            (_, 32, true, _, _) => band8::<256, 32, true, false, false>,
+            (_, _, false, _, _) => band8::<256, 16, false, false, false>,
+            (_, _, true, _, _) => band8::<256, 16, true, false, false>,
         };
         let mut bands: Vec<Option<Band>> = (0..m.div_ceil(16)).map(|_| None).collect();
         let slots = Ptr(bands.as_mut_ptr());
         threads::run(bands.len(), |i| {
             // SAFETY: each task has a band of its own.
-            unsafe { slots.part(i, 1)[0] = Some(Band::new(job.x, m, k, f, i)) }
+            unsafe { slots.part(i, 1)[0] = Some(Band::new(job.x, m, k, f, i, flip)) }
         });
         let bands: Vec<Band> = bands.into_iter().flatten().collect();
         for_tasks(
             n.div_ceil(ROWS),
             m * k * n < SERIAL,
-            || Blocks::new(f, ROWS * k),
-            |b, task| {
+            || (Blocks::new(f, ROWS * k), vec![0i32; if flip { ROWS * (k / 256) } else { 0 }]),
+            |(b, correction), task| {
                 let r0 = task * ROWS;
                 let count = ROWS.min(n - r0);
                 let bytes = &job.w[r0 * job.row_bytes..][..count * job.row_bytes];
@@ -848,6 +881,22 @@ mod x86 {
                         unpack(job.dtype, bytes, b)
                     }
                 };
+                if flip {
+                    if f.sub == 16 {
+                        corrections::<16>(b, correction);
+                        if job.dtype == DType::Q2K {
+                            // A two-bit code times a four-bit scale fits in one byte.
+                            // Apply the scale once, after computing the original correction.
+                            for (codes, &s) in b.codes[..count * k].chunks_exact_mut(16).zip(&b.scale) {
+                                for code in codes {
+                                    *code *= s as u8;
+                                }
+                            }
+                        }
+                    } else {
+                        corrections::<32>(b, correction);
+                    }
+                }
                 for (i, band) in bands.iter().enumerate() {
                     let mut res = [[[0.0; 16]; 8]; ROWS / 8];
                     for at in (0..k).step_by(PART) {
@@ -855,7 +904,7 @@ mod x86 {
                         // The last rows of a short group are left over from the previous task and
                         // only reach results that are not written.
                         for (r, res) in (0..count).step_by(8).zip(&mut res) {
-                            unsafe { band8(f.zero, k, part.clone(), b, r, band, res) };
+                            unsafe { band8(k, part.clone(), b, r, band, res, correction) };
                         }
                     }
                     for (c, res) in res.as_flattened()[..count].iter().enumerate() {
@@ -916,6 +965,29 @@ pub(super) fn quantized(dtype: DType, a: &[f32], w: &[u8], [m, k, n]: [usize; 3]
 mod tests {
     use super::*;
 
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn large_k_products_match_smaller_batches() {
+        if !x86::has_vnni() {
+            return;
+        }
+        // End with a partial band, weight tile and depth panel.
+        let (m, k, n) = (129, 1280, 37);
+        let mut rng = crate::Rng::new(17);
+        let a: Vec<_> = (0..m * k).map(|_| rng.normal()).collect();
+        let w: Vec<_> = (0..n * k).map(|_| rng.normal()).collect();
+        for dtype in [DType::Q2K, DType::Q3K, DType::Q4K, DType::Q5K, DType::Q6K] {
+            let weights = quant::quantize(dtype, &w, None);
+            let mut full = vec![f32::NAN; m * n];
+            let mut split = vec![f32::NAN; m * n];
+            quantized(dtype, &a, &weights, [m, k, n], &mut full);
+            for (x, y) in a.chunks(65 * k).zip(split.chunks_mut(65 * n)) {
+                quantized(dtype, x, &weights, [x.len() / k, k, n], y);
+            }
+            assert_eq!(full, split, "{dtype:?}");
+        }
+    }
+
     /// This machine only takes one of the paths by itself.
     #[test]
     fn every_instruction_set_gives_the_same_products() {
@@ -924,8 +996,15 @@ mod tests {
         let (m, n) = (19, 37);
         let (all_a, all_w) = (normal(m * 768), normal(n * 768));
         let quantized = DType::ALL.into_iter().filter(|t| t.is_quantized());
-        // Blocks of 32 go 8 at a time: 288 leaves one alone.
-        for (dtype, k) in quantized.flat_map(|t| [(t, 512), (t, if t.block().0 == 32 { 288 } else { 768 })]) {
+        // Exercise every tail of the eight-block loop, including rows shorter than a batch.
+        let sizes = |t: DType| -> &'static [usize] {
+            if t.block().0 == 32 {
+                &[32, 256, 288, 320, 352, 384, 416, 448, 480, 512]
+            } else {
+                &[512, 768]
+            }
+        };
+        for (dtype, k) in quantized.flat_map(|t| sizes(t).iter().map(move |&k| (t, k))) {
             let (a, w) = (&all_a[..m * k], &all_w[..n * k]);
             let importance = dtype.is_grid().then_some(&a[..k]);
             let squares = importance.map(|a| a.iter().map(|v| v * v).collect::<Vec<_>>());
