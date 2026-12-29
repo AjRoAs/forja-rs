@@ -7,9 +7,117 @@
 //! scripts/gen_extra_fixtures.py; tests/data/mnist-12 is mnist-12 of the ONNX
 //! model zoo with its test set.
 
-use forja::graph::{Attr, Const, Graph, Kind, Node, Report, Session, Value};
+use forja::graph::{Attr, Const, Data, Graph, Kind, Node, Report, Session, TrainingSession, Value};
+use forja::optim::Sgd;
 use forja::{DType, Device, Status, Tensor};
+use std::collections::BTreeMap;
 use std::path::Path;
+
+#[test]
+fn graph_parameters_round_trip_by_name() {
+    let mut graph = Graph::default();
+    graph.add_const(
+        "weight".into(),
+        Const {
+            dtype: DType::F32,
+            shape: vec![2],
+            data: Data::F32(vec![1.0, 2.0]),
+        },
+    );
+    let dev = Device::cpu();
+    let parameters = graph.parameters(&dev);
+    assert_eq!(parameters[0].0, "weight");
+    let mut updated = BTreeMap::new();
+    updated.insert(
+        "weight".into(),
+        Tensor::from_vec(vec![3.0, 4.0], &[2], &dev),
+    );
+    graph.set_parameters(&updated).unwrap();
+    assert_eq!(graph.parameters(&dev)[0].1.to_vec(), [3.0, 4.0]);
+}
+
+#[test]
+fn train_imported_onnx_and_export_updated_weights() {
+    let mut g = Graph { opset: 17, ..Default::default() };
+    let x = g.add_value("input".into(), DType::F32, Some(vec![1, 2]));
+    let w = g.add_const(
+        "weight".into(),
+        Const {
+            dtype: DType::F32,
+            shape: vec![2, 1],
+            data: Data::F32(vec![3.0, 4.0]),
+        },
+    );
+    let b = g.add_const(
+        "bias".into(),
+        Const {
+            dtype: DType::F32,
+            shape: vec![1],
+            data: Data::F32(vec![1.0]),
+        },
+    );
+    let mid = g.add_value("product".into(), DType::F32, Some(vec![1, 1]));
+    let out = g.add_value("output".into(), DType::F32, Some(vec![1, 1]));
+    g.inputs = vec![x];
+    g.input_dims = vec![vec![Some(1), Some(2)]];
+    g.outputs = vec![out];
+    g.nodes = vec![
+        Node {
+            op: "MatMul".into(),
+            name: "matmul".into(),
+            inputs: vec![Some(x), Some(w)],
+            outputs: vec![mid],
+            attrs: BTreeMap::new(),
+        },
+        Node {
+            op: "Add".into(),
+            name: "add".into(),
+            inputs: vec![Some(mid), Some(b)],
+            outputs: vec![out],
+            attrs: BTreeMap::new(),
+        },
+    ];
+    let graph = Graph::from_onnx_bytes(&g.to_onnx_bytes().unwrap()).unwrap();
+    let dev = Device::cpu();
+    let train = TrainingSession::new(&graph, &["weight", "bias"], &dev).unwrap();
+    let input = Tensor::from_vec(vec![1.0, 2.0], &[1, 2], &dev);
+    let mut opt = Sgd::new(train.params(), 0.1, 0.0);
+    let loss = train.run(std::slice::from_ref(&input)).unwrap()[0].square().sum();
+    assert!((loss.item() - 144.0).abs() < 1e-5);
+    opt.step(&loss.backward());
+    let y = train.run(&[input]).unwrap()[0].item();
+    assert!((y + 2.4).abs() < 1e-5, "{y}");
+    let saved = train.graph().to_onnx_bytes().unwrap();
+    let loaded = Graph::from_onnx_bytes(&saved).unwrap();
+    let again = TrainingSession::new(&loaded, &["weight", "bias"], &dev).unwrap();
+    let x = Tensor::from_vec(vec![1.0, 2.0], &[1, 2], &dev);
+    assert!((again.run(&[x]).unwrap()[0].item() - y).abs() < 1e-6);
+}
+
+#[test]
+fn training_rejects_unsupported_nodes_and_parameter_inputs() {
+    let dev = Device::cpu();
+    let mut g = Graph::default();
+    let w = g.add_const(
+        "weight".into(),
+        Const {
+            dtype: DType::F32,
+            shape: vec![1],
+            data: Data::F32(vec![1.0]),
+        },
+    );
+    g.inputs.push(w);
+    assert!(TrainingSession::new(&g, &["weight"], &dev).is_err());
+    g.inputs.clear();
+    g.nodes.push(Node {
+        op: "Softmax".into(),
+        name: "unsupported".into(),
+        inputs: vec![Some(w)],
+        outputs: vec![],
+        attrs: BTreeMap::new(),
+    });
+    assert!(TrainingSession::new(&g, &["weight"], &dev).is_err());
+}
 
 /// Devices with their ids, the CPU first.
 fn devices() -> Vec<(String, Device)> {

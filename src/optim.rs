@@ -27,7 +27,10 @@ mod lbfgs;
 mod scale;
 #[path = "optim/schedule.rs"]
 mod schedule;
-pub use adaptive::{AdaGrad, Adafactor, Adan, Lamb, Lion, Muon, MuonLr, RmsProp};
+pub use adaptive::{
+    ASGD, AdaGrad, Adadelta, Adafactor, Adam8, Adamax, Adan, Lamb, Lars, Lion, Muon, MuonLr, NAdam,
+    RAdam, RmsProp, Rprop,
+};
 pub use groups::{Groups, GroupsBuilder};
 pub use lbfgs::Lbfgs;
 pub use scale::LossScaler;
@@ -73,6 +76,10 @@ trait Rule {
     fn names(&self) -> &'static [&'static str] {
         &[]
     }
+    /// An exact type required for a buffer, if it has one.
+    fn buffer_dtype(&self, _name: &str, _lane: DType) -> Option<DType> {
+        None
+    }
     /// The new weight from weight `p` and gradient `g`, both `F32` or both
     /// `F64`. `t` counts this parameter's
     /// steps, this one included. `bufs` is empty on the first step.
@@ -98,6 +105,8 @@ struct Slots {
     /// `None` is the type the optimizer computes in.
     state_dtype: Option<DType>,
     master: bool,
+    /// I8 or other non-float buffer values stay encoded between steps instead of being cast.
+    quantized: bool,
 }
 
 struct Slot {
@@ -166,6 +175,7 @@ impl Slots {
                 let fresh = s.bufs.len() != rule.buffers(p.shape()).len();
                 let bufs: Vec<Tensor> = match fresh {
                     true => Vec::new(),
+                    false if self.quantized => s.bufs.iter().map(|b| b.to_device(device)).collect(),
                     false => s.bufs.iter().map(|b| b.to_device(device).to_dtype(lane)).collect(),
                 };
                 s.step += 1;
@@ -205,8 +215,12 @@ impl Slots {
     /// Stores the new value of parameter `i` and its state.
     fn keep(&mut self, i: usize, w: Tensor, bufs: &[Tensor]) {
         let s = &mut self.params[i];
-        let kept = self.state_dtype.unwrap_or(w.dtype());
-        s.bufs = bufs.iter().map(|b| b.to_dtype(kept)).collect();
+        s.bufs = if self.quantized {
+            bufs.to_vec()
+        } else {
+            let kept = self.state_dtype.unwrap_or(w.dtype());
+            bufs.iter().map(|b| b.to_dtype(kept)).collect()
+        };
         s.master = (self.master && s.param.get().dtype() != w.dtype()).then(|| w.clone());
         s.param.set(&w);
     }
@@ -248,6 +262,11 @@ impl Slots {
                     if t.shape() != shape.as_slice() {
                         return err(format!("{key}: shape {:?}, expected {shape:?}", t.shape()));
                     }
+                    if let Some(dtype) = rule.buffer_dtype(buf, lane)
+                        && t.dtype() != dtype
+                    {
+                        return err(format!("{key}: type {:?}, expected {dtype:?}", t.dtype()));
+                    }
                     bufs.push(t);
                 }
                 known.insert(key);
@@ -266,11 +285,19 @@ impl Slots {
                 return err(format!("{name}: optimizer state incomplete"));
             }
             let device = p.device();
-            let here = |t: &&Tensor| t.to_device(device).split_as(&p.to_dtype(t.dtype()));
-            let mut bufs: Vec<Tensor> = bufs.iter().map(here).collect();
+            let mut bufs: Vec<Tensor> = if self.quantized {
+                bufs.iter().map(|t| t.to_device(device)).collect()
+            } else {
+                let here = |t: &&Tensor| t.to_device(device).split_as(&p.to_dtype(t.dtype()));
+                bufs.iter().map(here).collect()
+            };
             let master = master.then(|| bufs.pop().unwrap().to_dtype(lane));
-            let kept = self.state_dtype.unwrap_or(lane);
-            let bufs = bufs.iter().map(|t| t.to_dtype(kept)).collect();
+            let bufs = if self.quantized {
+                bufs
+            } else {
+                let kept = self.state_dtype.unwrap_or(lane);
+                bufs.iter().map(|t| t.to_dtype(kept)).collect()
+            };
             found.push(Some((step, bufs, master)));
         }
         if let Some(k) = state.keys().find(|k| !known.contains(*k)) {
@@ -303,6 +330,7 @@ macro_rules! per_parameter {
             /// Stores the optimizer's buffers in `dtype` between steps (for example `BF16`, to
             /// halve their memory); they are still computed in `F32`.
             pub fn state_dtype(mut self, dtype: $crate::DType) -> Self {
+                assert!(!self.slots.quantized, "quantized optimizer state has fixed types");
                 assert!(
                     dtype.is_float() || dtype.is_small_float(),
                     "optimizer state in {dtype:?}: only float types"
@@ -674,4 +702,119 @@ pub fn clip_grad_value(params: &[(String, Param)], grads: &mut Grads, limit: f32
             }
         }
     })
+}
+
+/// Exponential moving average of model parameters.
+pub struct Ema {
+    decay: f32,
+    params: Vec<(String, Param)>,
+    shadow: BTreeMap<String, Tensor>,
+    updates: i64,
+}
+
+impl Ema {
+    /// Starts from the values the parameters have now. Each update keeps `decay` of the average.
+    pub fn new(params: Vec<(String, Param)>, decay: f32) -> Ema {
+        let shadow = params
+            .iter()
+            .map(|(name, p)| (name.clone(), p.get()))
+            .collect();
+        Ema {
+            decay,
+            params,
+            shadow,
+            updates: 0,
+        }
+    }
+
+    /// Takes the current values into the average. To be called after each step.
+    pub fn update(&mut self) {
+        self.updates += 1;
+        no_grad(|| {
+            for (name, p) in &self.params {
+                let current = p.get();
+                let old = self.shadow.get(name).unwrap_or(&current);
+                let next = &(old * self.decay) + &(&current * (1.0 - self.decay));
+                self.shadow.insert(name.clone(), next);
+            }
+        });
+    }
+
+    /// Writes the average into the parameters. The values they had are lost: keep a copy to go on training.
+    pub fn apply(&self) {
+        no_grad(|| {
+            for (name, p) in &self.params {
+                if let Some(value) = self.shadow.get(name) {
+                    p.set(value);
+                }
+            }
+        });
+    }
+
+    /// The average of each parameter, by name.
+    pub fn shadow(&self) -> &BTreeMap<String, Tensor> {
+        &self.shadow
+    }
+
+    /// How many times [`Ema::update`] has run.
+    pub fn updates(&self) -> i64 {
+        self.updates
+    }
+}
+
+/// Stochastic weight averaging: maintains the arithmetic mean of parameter snapshots.
+pub struct Swa {
+    params: Vec<(String, Param)>,
+    shadow: BTreeMap<String, Tensor>,
+    snapshots: i64,
+}
+
+impl Swa {
+    /// The values the parameters have now are the first snapshot.
+    pub fn new(params: Vec<(String, Param)>) -> Swa {
+        let shadow = params
+            .iter()
+            .map(|(name, p)| (name.clone(), p.get()))
+            .collect();
+        Swa {
+            params,
+            shadow,
+            snapshots: 1,
+        }
+    }
+
+    /// Takes the current values as one more snapshot.
+    pub fn update(&mut self) {
+        self.snapshots += 1;
+        let n = self.snapshots as f32;
+        no_grad(|| {
+            for (name, p) in &self.params {
+                let current = p.get();
+                let old = self.shadow.get(name).unwrap_or(&current);
+                let next = &(old * ((n - 1.0) / n)) + &(&current * (1.0 / n));
+                self.shadow.insert(name.clone(), next);
+            }
+        });
+    }
+
+    /// Writes the average into the parameters. The values they had are lost: keep a copy to go on training.
+    pub fn apply(&self) {
+        no_grad(|| {
+            for (name, p) in &self.params {
+                if let Some(value) = self.shadow.get(name) {
+                    p.set(value);
+                }
+            }
+        });
+    }
+
+    /// The average of each parameter, by name.
+    pub fn shadow(&self) -> &BTreeMap<String, Tensor> {
+        &self.shadow
+    }
+
+    /// How many snapshots the average has, the first one included.
+    pub fn snapshots(&self) -> i64 {
+        self.snapshots
+    }
 }

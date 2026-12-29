@@ -9,7 +9,7 @@ Escrito el 28-12-2026 sobre `9388cbd`. Es una propuesta: nada está en marcha y 
 | [1. Funciones que faltan](#1-funciones-que-faltan) ✅ | Unas 70 funciones de PyTorch | — | Bajo | 2-3 h |
 | [2. Exportar a ONNX](#2-exportar-a-onnx) ✅ | Usar en otros programas los modelos de forja-rs | — | Bajo | 2-3 h |
 | [3. Segundas derivadas](#3-segundas-derivadas) ✅ | Hessianos, `jvp`, penalización del gradiente | — | **Alto** | 3-6 h |
-| [4. Entrenamiento](#4-entrenamiento) | QAT, Adam de 8 bits, EMA, ajustar modelos ONNX, capas y optimizadores | 1 | Medio | 4-7 h |
+| [4. Entrenamiento](#4-entrenamiento) 🟡 | QAT, Adam de 8 bits, EMA, ajustar modelos ONNX, capas y optimizadores | 1 | Medio | 4-7 h |
 | [5. Pesos y LLM](#5-pesos-y-llm) 🟡 | Mapear archivos, MoE, Mamba, servidor completo (puntos 1–3 en forja-rs hechos; 4–6 en `inferllm-rs`) | — | Medio | 4-7 h |
 | [6. Python y C](#6-python-y-c) | Usar forja-rs sin Rust | Decisión A | Medio | 2-4 h |
 | [7. Tipos](#7-tipos) | Enteros coherentes, 64 bits en GPU, complejos, dispersos | Decisiones B y C | **Alto** | 6-12 h |
@@ -92,6 +92,8 @@ Hoy `Tensor::walk_back` (`src/tensor.rs`) calcula los gradientes dentro de `no_g
 **Punto de control:** al acabar la aritmética y el producto de matrices se para y se decide si seguir.
 
 ## 4. Entrenamiento
+
+**A medias** el 29-12-2026: hechos los puntos 1 y 2, probados en la CPU; el 3, por tensor; y del 4, `TrainingSession` con 14 operadores. Sin empezar los puntos 5 a 7.
 
 1. **Optimizadores:** RAdam, NAdam, Adamax, Adadelta, ASGD, Rprop y LARS. SparseAdam espera a los tensores dispersos. Media móvil de pesos (EMA y SWA).
 2. **Adam de 8 bits** contra `bitsandbytes`, con reanudación bit a bit ([detalle](PARIDAD-PENDIENTE.md)).

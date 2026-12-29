@@ -9,7 +9,10 @@ use crate::nn::Param;
 use crate::tensor::paired::{Factored, factored, mix};
 use crate::{DType, Tensor, autocast};
 
-per_parameter!(AdaGrad, RmsProp, Adafactor, Lamb, Adan, Lion, Muon);
+per_parameter!(
+    AdaGrad, RmsProp, Adafactor, Lamb, Adan, Lion, Muon, RAdam, NAdam, Adamax, Adadelta, ASGD,
+    Rprop, Lars, Adam8
+);
 
 fn scalar(value: f32, like: &Tensor) -> Tensor {
     Tensor::full(value, &[], like.device())
@@ -324,6 +327,540 @@ impl Rule for Lamb {
             update = &update * &ratio;
         }
         (p - &(&update * self.lr), vec![m, v])
+    }
+}
+
+/// Rectified Adam, as `torch.optim.RAdam`.
+pub struct RAdam {
+    /// The learning rate.
+    pub lr: f32,
+    /// Smoothing of the gradient.
+    pub beta1: f32,
+    /// Smoothing of its square.
+    pub beta2: f32,
+    /// Added to the denominator, so that it is never 0.
+    pub eps: f32,
+    /// Added to the gradient as `weight_decay * p`.
+    pub weight_decay: f32,
+    slots: Slots,
+}
+
+impl RAdam {
+    /// Betas of 0.9 and 0.999, `eps = 1e-8` and no weight decay.
+    pub fn new(params: Vec<(String, Param)>, lr: f32) -> RAdam {
+        RAdam {
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            slots: Slots::new(params),
+        }
+    }
+}
+
+impl Rule for RAdam {
+    fn names(&self) -> &'static [&'static str] {
+        &["exp_avg", "exp_avg_sq"]
+    }
+    fn update(&self, p: &Tensor, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+        let g = l2(g, p, self.weight_decay);
+        let (m, v) = match bufs {
+            [m, v] => (
+                &(m * self.beta1) + &(g.clone() * (1.0 - self.beta1)),
+                &(v * self.beta2) + &(g.square() * (1.0 - self.beta2)),
+            ),
+            _ => (
+                g.clone() * (1.0 - self.beta1),
+                g.square() * (1.0 - self.beta2),
+            ),
+        };
+        let c1 = 1.0 - self.beta1.powi(t);
+        let rho_inf = 2.0 / (1.0 - self.beta2) - 1.0;
+        let rho = rho_inf - 2.0 * t as f32 * self.beta2.powi(t) / (1.0 - self.beta2.powi(t));
+        let mhat = &m * (1.0 / c1);
+        let update = if rho > 5.0 {
+            let c2 = (1.0 - self.beta2.powi(t)).sqrt();
+            let rect = ((rho - 4.0) * (rho - 2.0) * rho_inf
+                / ((rho_inf - 4.0) * (rho_inf - 2.0) * rho))
+                .sqrt();
+            &(&mhat / &(v.sqrt() * (1.0 / c2) + self.eps)) * rect
+        } else {
+            mhat
+        };
+        (p - &(&update * self.lr), vec![m, v])
+    }
+}
+
+/// NAdam, as `torch.optim.NAdam`.
+pub struct NAdam {
+    /// The learning rate.
+    pub lr: f32,
+    /// Smoothing of the gradient.
+    pub beta1: f32,
+    /// Smoothing of its square.
+    pub beta2: f32,
+    /// Added to the denominator, so that it is never 0.
+    pub eps: f32,
+    /// Added to the gradient as `weight_decay * p`.
+    pub weight_decay: f32,
+    /// How fast the momentum approaches `beta1`.
+    pub momentum_decay: f32,
+    slots: Slots,
+}
+
+impl NAdam {
+    /// Betas of 0.9 and 0.999, `eps = 1e-8`, a momentum decay of 4e-3 and no weight decay.
+    pub fn new(params: Vec<(String, Param)>, lr: f32) -> NAdam {
+        NAdam {
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            momentum_decay: 4e-3,
+            slots: Slots::new(params),
+        }
+    }
+}
+
+impl Rule for NAdam {
+    fn buffers(&self, shape: &[usize]) -> Vec<(&'static str, Vec<usize>)> {
+        vec![
+            ("exp_avg", shape.to_vec()),
+            ("exp_avg_sq", shape.to_vec()),
+            ("mu_product", vec![]),
+        ]
+    }
+    fn update(&self, p: &Tensor, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+        let g = l2(g, p, self.weight_decay);
+        let (m, v) = match bufs {
+            [m, v, _] => (
+                &(m * self.beta1) + &(g.clone() * (1.0 - self.beta1)),
+                &(v * self.beta2) + &(g.square() * (1.0 - self.beta2)),
+            ),
+            _ => (
+                g.clone() * (1.0 - self.beta1),
+                g.square() * (1.0 - self.beta2),
+            ),
+        };
+        let mu = self.beta1 * (1.0 - 0.5 * 0.96f32.powf(t as f32 * self.momentum_decay));
+        let mu_next = self.beta1 * (1.0 - 0.5 * 0.96f32.powf((t + 1) as f32 * self.momentum_decay));
+        let old_mu = match bufs {
+            [_, _, mu] => mu.clone(),
+            _ => scalar(1.0, p),
+        };
+        let mu_product = &old_mu * mu;
+        let c1 = scalar(1.0, p) - (&mu_product * mu_next);
+        let c2 = scalar(1.0, p) - mu_product.clone();
+        let numerator = &(&(&m * mu_next) / &c1) + &(&(&g * (1.0 - mu)) / &c2);
+        let c2v = (1.0 - self.beta2.powi(t)).sqrt();
+        let update = &numerator / &(v.sqrt() * (1.0 / c2v) + self.eps);
+        (p - &(&update * self.lr), vec![m, v, mu_product])
+    }
+}
+
+/// Adam with an infinity-norm second moment, as `torch.optim.Adamax`.
+pub struct Adamax {
+    /// The learning rate.
+    pub lr: f32,
+    /// Smoothing of the gradient.
+    pub beta1: f32,
+    /// Decay of the largest gradient seen.
+    pub beta2: f32,
+    /// Added to the denominator, so that it is never 0.
+    pub eps: f32,
+    /// Added to the gradient as `weight_decay * p`.
+    pub weight_decay: f32,
+    slots: Slots,
+}
+
+impl Adamax {
+    /// Betas of 0.9 and 0.999, `eps = 1e-8` and no weight decay.
+    pub fn new(params: Vec<(String, Param)>, lr: f32) -> Adamax {
+        Adamax {
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            slots: Slots::new(params),
+        }
+    }
+}
+
+impl Rule for Adamax {
+    fn names(&self) -> &'static [&'static str] {
+        &["exp_avg", "exp_inf"]
+    }
+    fn update(&self, p: &Tensor, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+        let g = l2(g, p, self.weight_decay);
+        let (m, u) = match bufs {
+            [m, u] => (
+                &(m * self.beta1) + &(g.clone() * (1.0 - self.beta1)),
+                (u * self.beta2).maximum(&(g.abs() + self.eps)),
+            ),
+            _ => (g.clone() * (1.0 - self.beta1), g.abs() + self.eps),
+        };
+        let c1 = 1.0 - self.beta1.powi(t);
+        (p - &(&(&(&m * (1.0 / c1)) / &u) * self.lr), vec![m, u])
+    }
+}
+
+/// 8-bit AdamW using dynamic quantization of its moments in blocks of 256.
+///
+/// Every parameter uses quantized state, including tensors smaller than the default
+/// `bitsandbytes` threshold. The checkpoint stores codes and per-block scales.
+pub struct Adam8 {
+    /// The learning rate.
+    pub lr: f32,
+    /// Smoothing of the gradient.
+    pub beta1: f32,
+    /// Smoothing of its square.
+    pub beta2: f32,
+    /// Added to the denominator, so that it is never 0.
+    pub eps: f32,
+    /// Shrinks the weight by `lr * weight_decay` before each step, as AdamW does.
+    pub weight_decay: f32,
+    slots: Slots,
+}
+
+impl Adam8 {
+    /// Betas of 0.9 and 0.999 and `eps = 1e-8`.
+    pub fn new(params: Vec<(String, Param)>, lr: f32, weight_decay: f32) -> Adam8 {
+        let mut slots = Slots::new(params);
+        slots.quantized = true;
+        Adam8 {
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay,
+            slots,
+        }
+    }
+
+    fn codebook(signed: bool) -> Vec<f32> {
+        let mut values = Vec::with_capacity(256);
+        for i in 0..7 {
+            let count = 1usize << (i + usize::from(!signed));
+            let exponent = 10f32.powi(i as i32 - 6);
+            for j in 0..count {
+                let left = 0.1f32 + (0.9f32 / count as f32) * j as f32;
+                let right = if j + 1 == count {
+                    1.0
+                } else {
+                    0.1f32 + (0.9f32 / count as f32) * (j + 1) as f32
+                };
+                let value = exponent * ((left + right) * 0.5);
+                values.push(value);
+                if signed {
+                    values.push(-value);
+                }
+            }
+        }
+        values.extend([0.0, 1.0]);
+        values.sort_by(f32::total_cmp);
+        values
+    }
+
+    fn quantize(moment: &Tensor, signed: bool) -> (Tensor, Tensor) {
+        let len = moment.len();
+        let blocks = len.div_ceil(256);
+        if len == 0 {
+            return (
+                moment.to_dtype(DType::U8),
+                Tensor::zeros(&[0], moment.device()).to_dtype(moment.dtype()),
+            );
+        }
+        let rows = moment
+            .reshape(&[len])
+            .pad(&[(0, blocks * 256 - len)])
+            .reshape(&[blocks, 256]);
+        let absmax = rows.abs().max_axis(-1).reshape(&[blocks]);
+        let scale = absmax.maximum(1e-30).reshape(&[blocks, 1]);
+        let normalized = &rows / &scale;
+        let book = Adam8::codebook(signed);
+        let thresholds: Vec<f32> = book.windows(2).map(|p| (p[0] + p[1]) * 0.5).collect();
+        let thresholds = Tensor::from_vec(thresholds, &[255], moment.device());
+        let codes = thresholds
+            .searchsorted(&normalized, false)
+            .reshape(&[blocks * 256])
+            .narrow(0, 0, len)
+            .reshape(moment.shape())
+            .to_dtype(DType::U8);
+        (codes, absmax)
+    }
+
+    fn dequantize(codes: &Tensor, absmax: &Tensor, signed: bool) -> Tensor {
+        let len = codes.len();
+        if len == 0 {
+            return codes.to_dtype(DType::F32);
+        }
+        let blocks = len.div_ceil(256);
+        let book = Tensor::from_vec(Adam8::codebook(signed), &[256], codes.device());
+        let indices = codes.reshape(&[len]).to_dtype(DType::I32);
+        let values = book
+            .take_along_axis(0, &indices)
+            .pad(&[(0, blocks * 256 - len)])
+            .reshape(&[blocks, 256]);
+        (&values * &absmax.reshape(&[blocks, 1]))
+            .reshape(&[blocks * 256])
+            .narrow(0, 0, len)
+            .reshape(codes.shape())
+    }
+}
+
+impl Rule for Adam8 {
+    fn buffer_dtype(&self, name: &str, lane: DType) -> Option<DType> {
+        Some(if name.ends_with("_codes") {
+            DType::U8
+        } else {
+            lane
+        })
+    }
+
+    fn buffers(&self, shape: &[usize]) -> Vec<(&'static str, Vec<usize>)> {
+        let blocks = shape.iter().product::<usize>().div_ceil(256);
+        vec![
+            ("exp_avg_codes", shape.to_vec()),
+            ("exp_avg_absmax", vec![blocks]),
+            ("exp_avg_sq_codes", shape.to_vec()),
+            ("exp_avg_sq_absmax", vec![blocks]),
+        ]
+    }
+
+    fn update(&self, p: &Tensor, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+        let (m, v) = match bufs {
+            [m_codes, m_absmax, v_codes, v_absmax] => {
+                let m_old = Adam8::dequantize(m_codes, m_absmax, true);
+                let v_old = Adam8::dequantize(v_codes, v_absmax, false);
+                (
+                    &(m_old * self.beta1) + &(g * (1.0 - self.beta1)),
+                    &(v_old * self.beta2) + &(g.square() * (1.0 - self.beta2)),
+                )
+            }
+            _ => (g * (1.0 - self.beta1), g.square() * (1.0 - self.beta2)),
+        };
+        let c1 = 1.0 - self.beta1.powi(t);
+        let c2 = (1.0 - self.beta2.powi(t)).sqrt();
+        let u = &(&m / c1) / &(v.sqrt() * (1.0 / c2) + self.eps);
+        let decayed = p * (1.0 - self.lr * self.weight_decay);
+        let (m_codes, m_absmax) = Adam8::quantize(&m, true);
+        let (v_codes, v_absmax) = Adam8::quantize(&v, false);
+        (
+            decayed - (&u * self.lr),
+            vec![m_codes, m_absmax, v_codes, v_absmax],
+        )
+    }
+}
+
+/// Adadelta, as `torch.optim.Adadelta`.
+pub struct Adadelta {
+    /// Multiplies the step.
+    pub lr: f32,
+    /// Smoothing of the squares of the gradient and of the step.
+    pub rho: f32,
+    /// Added to both averages before their roots.
+    pub eps: f32,
+    /// Added to the gradient as `weight_decay * p`.
+    pub weight_decay: f32,
+    slots: Slots,
+}
+
+impl Adadelta {
+    /// `rho = 0.9`, `eps = 1e-6` and no weight decay. PyTorch's default `lr` is 1.
+    pub fn new(params: Vec<(String, Param)>, lr: f32) -> Adadelta {
+        Adadelta {
+            lr,
+            rho: 0.9,
+            eps: 1e-6,
+            weight_decay: 0.0,
+            slots: Slots::new(params),
+        }
+    }
+}
+
+impl Rule for Adadelta {
+    fn names(&self) -> &'static [&'static str] {
+        &["square_avg", "acc_delta"]
+    }
+    fn update(&self, p: &Tensor, g: &Tensor, _: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+        let g = l2(g, p, self.weight_decay);
+        let square = match bufs {
+            [s, _] => &(s * self.rho) + &(g.square() * (1.0 - self.rho)),
+            _ => g.square() * (1.0 - self.rho),
+        };
+        let acc = match bufs {
+            [_, a] => a.clone(),
+            _ => Tensor::zeros(g.shape(), g.device()),
+        };
+        let update = &((acc.clone() + self.eps).sqrt() / (square.clone() + self.eps).sqrt()) * &g;
+        let acc = (acc * self.rho) + (update.square() * (1.0 - self.rho));
+        (p - &(&update * self.lr), vec![square, acc])
+    }
+}
+
+/// Averaged stochastic gradient descent, as `torch.optim.ASGD`.
+pub struct ASGD {
+    /// The learning rate.
+    pub lr: f32,
+    /// Decay of the weight and of the learning rate.
+    pub lambd: f32,
+    /// Power of the decay of the learning rate.
+    pub alpha: f32,
+    /// Steps before the average starts; until then it is the last weight.
+    pub t0: f32,
+    /// Added to the gradient as `weight_decay * p`.
+    pub weight_decay: f32,
+    slots: Slots,
+}
+
+impl ASGD {
+    /// `lambd = 1e-4`, `alpha = 0.75`, `t0 = 1e6` and no weight decay.
+    pub fn new(params: Vec<(String, Param)>, lr: f32) -> ASGD {
+        ASGD {
+            lr,
+            lambd: 1e-4,
+            alpha: 0.75,
+            t0: 1e6,
+            weight_decay: 0.0,
+            slots: Slots::new(params),
+        }
+    }
+}
+
+impl Rule for ASGD {
+    fn names(&self) -> &'static [&'static str] {
+        &["ax"]
+    }
+    fn update(&self, p: &Tensor, g: &Tensor, t: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+        let g = l2(g, p, self.weight_decay);
+        let previous = (t - 1) as f32;
+        let mu = 1.0 / (previous - self.t0).max(1.0);
+        let eta = self.lr / (1.0 + self.lambd * self.lr * previous).powf(self.alpha);
+        let updated = &(p * (1.0 - self.lambd * eta)) - &(&g * eta);
+        let ax = match bufs {
+            [ax] => ax + &(&(&updated - ax) * mu),
+            _ => updated.clone(),
+        };
+        (updated, vec![ax])
+    }
+}
+
+/// Resilient backpropagation, as `torch.optim.Rprop`.
+pub struct Rprop {
+    /// The first step size of every element.
+    pub lr: f32,
+    /// Factors of the step size when the gradient changes sign and when it keeps it.
+    pub etas: (f32, f32),
+    /// The smallest and the largest step size.
+    pub step_sizes: (f32, f32),
+    slots: Slots,
+}
+
+impl Rprop {
+    /// Factors of 0.5 and 1.2, and step sizes from 1e-6 to 50.
+    pub fn new(params: Vec<(String, Param)>, lr: f32) -> Rprop {
+        Rprop {
+            lr,
+            etas: (0.5, 1.2),
+            step_sizes: (1e-6, 50.0),
+            slots: Slots::new(params),
+        }
+    }
+}
+
+impl Rule for Rprop {
+    fn names(&self) -> &'static [&'static str] {
+        &["prev", "step_sizes"]
+    }
+    fn update(&self, p: &Tensor, g: &Tensor, _: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+        let (prev, step) = match bufs {
+            [prev, step] => (prev.clone(), step.clone()),
+            _ => (
+                Tensor::zeros(g.shape(), g.device()),
+                Tensor::full(self.lr, g.shape(), g.device()),
+            ),
+        };
+        let same = &(&prev * g).gt(&scalar(0.0, g));
+        let diff = &(&prev * g).lt(&scalar(0.0, g));
+        let step_same = (&step * self.etas.1).minimum(&scalar(self.step_sizes.1, p));
+        let step_diff = (&step * self.etas.0).maximum(&scalar(self.step_sizes.0, p));
+        let step = Tensor::where_(same, &step_same, &Tensor::where_(diff, &step_diff, &step));
+        let grad = Tensor::where_(diff, &Tensor::zeros(g.shape(), g.device()), g);
+        let change = &grad.sign() * &step;
+        (p - &change, vec![grad, step])
+    }
+}
+
+/// LARS (You et al. 2017): SGD momentum with per-tensor layer-wise adaptive rates.
+pub struct Lars {
+    /// The learning rate.
+    pub lr: f32,
+    /// Momentum; 0 keeps no buffer.
+    pub momentum: f32,
+    /// Added to the gradient as `weight_decay * p`.
+    pub weight_decay: f32,
+    /// What is taken off the gradient that enters the momentum, from the second step on.
+    pub dampening: f32,
+    /// Nesterov momentum.
+    pub nesterov: bool,
+    /// Multiplies the ratio of the norms of the weight and the gradient.
+    pub trust_coefficient: f32,
+    /// Added to the norm of the gradient.
+    pub eps: f32,
+    slots: Slots,
+}
+
+impl Lars {
+    /// Momentum of 0.9, a trust coefficient of 1e-3, `eps = 1e-8` and no weight decay.
+    pub fn new(params: Vec<(String, Param)>, lr: f32) -> Lars {
+        Lars {
+            lr,
+            momentum: 0.9,
+            weight_decay: 0.0,
+            dampening: 0.0,
+            nesterov: false,
+            trust_coefficient: 1e-3,
+            eps: 1e-8,
+            slots: Slots::new(params),
+        }
+    }
+}
+
+impl Rule for Lars {
+    fn names(&self) -> &'static [&'static str] {
+        match self.momentum {
+            0.0 => &[],
+            _ => &["momentum_buffer"],
+        }
+    }
+    fn update(&self, p: &Tensor, g: &Tensor, _: i32, bufs: &[Tensor]) -> (Tensor, Vec<Tensor>) {
+        let decayed = g + &(p * self.weight_decay);
+        let pn = p.square().sum().sqrt();
+        let gn = decayed.square().sum().sqrt();
+        let valid = &pn.gt(0.0).to_dtype(DType::I32) * &gn.gt(0.0).to_dtype(DType::I32);
+        let ratio = Tensor::where_(
+            &valid,
+            &(&(&pn / &(gn + self.eps)) * self.trust_coefficient),
+            &scalar(1.0, p),
+        );
+        let g = &decayed * &ratio;
+        let v = match bufs {
+            [v] if self.dampening == 0.0 => &(v * self.momentum) + &g,
+            [v] => &(v * self.momentum) + &(&g * (1.0 - self.dampening)),
+            _ => g.clone(),
+        };
+        let d = match self.nesterov {
+            true => &g + &(&v * self.momentum),
+            false => v.clone(),
+        };
+        let bufs = match self.momentum {
+            0.0 => Vec::new(),
+            _ => vec![v],
+        };
+        (p - &(&d * self.lr), bufs)
     }
 }
 
