@@ -13,12 +13,16 @@ const EXTENSIONS: [&str; 4] = ["bmp", "jpg", "jpeg", "png"];
 /// Pixels as stored in the file, row by row, channels interleaved.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pixels {
+    /// 8 bits per channel, from 0 to 255.
     U8(Vec<u8>),
+    /// 16 bits per channel, from 0 to 65535.
     U16(Vec<u16>),
+    /// Floats, usually from 0 to 1.
     F32(Vec<f32>),
 }
 
 impl Pixels {
+    /// How many values there are: width by height by channels.
     pub fn len(&self) -> usize {
         match self {
             Pixels::U8(v) => v.len(),
@@ -27,6 +31,7 @@ impl Pixels {
         }
     }
 
+    /// Whether there are none.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -41,29 +46,42 @@ impl Pixels {
     }
 }
 
+/// An object in an image.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundingBox {
     /// As in the annotation file; COCO gives x, y, width, height.
     pub coords: [f32; 4],
+    /// The class of the object.
     pub label: usize,
 }
 
+/// What is known about an image.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Annotation {
+    /// Its class.
     Label(usize),
+    /// Its classes, any number of them.
     MultiLabel(Vec<usize>),
+    /// The objects in it.
     BoundingBoxes(Vec<BoundingBox>),
     /// The class of each pixel, row by row: the mask's first channel.
     SegmentationMask(Vec<usize>),
 }
 
+/// An image of an [`ImageFolder`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageItem {
+    /// Its pixels.
     pub image: Pixels,
+    /// Columns.
     pub width: usize,
+    /// Rows.
     pub height: usize,
+    /// Values per pixel, such as 3 in RGB.
     pub channels: usize,
+    /// What is known about it.
     pub annotation: Annotation,
+    /// The file it comes from.
     pub path: PathBuf,
 }
 

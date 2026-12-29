@@ -287,7 +287,7 @@ impl Slots {
 macro_rules! per_parameter {
     ($($t:ty),*) => {$(
         impl $t {
-            /// One update: see [`Optimizer::step`].
+            /// One update: see `Optimizer::step`.
             pub fn step(&mut self, grads: &$crate::Grads) {
                 let mut slots = std::mem::take(&mut self.slots);
                 slots.step(self, grads);
@@ -295,7 +295,7 @@ macro_rules! per_parameter {
             }
             /// Keeps an `F32` copy of every parameter of another type and updates that, so steps
             /// smaller than the parameter's precision are not lost. The copies are saved in
-            /// [`Optimizer::state`] as `{param}.master`.
+            /// `Optimizer::state` as `{param}.master`.
             pub fn master_weights(mut self) -> Self {
                 self.slots.master = true;
                 self

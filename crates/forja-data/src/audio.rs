@@ -8,8 +8,11 @@ use crate::{Dataset, Error, Result};
 /// Decoded audio: samples in [-1, 1], interleaved if there are several channels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Audio {
+    /// The samples, one of each channel in turn.
     pub samples: Vec<f32>,
+    /// Samples of each channel in a second.
     pub sample_rate: u32,
+    /// How many channels it has.
     pub channels: u16,
 }
 
@@ -144,17 +147,21 @@ pub fn read_wav(reader: impl Read) -> Result<Audio> {
     })
 }
 
+/// Reads a WAV file: see [`read_wav`].
 pub fn load_wav(path: impl AsRef<Path>) -> Result<Audio> {
     let path = path.as_ref();
     let file = std::io::BufReader::new(std::fs::File::open(path)?);
     read_wav(file).map_err(|e| Error::Format(format!("{}: {e}", path.display())))
 }
 
+/// A recording of an [`AudioFolder`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioItem {
+    /// The sound.
     pub audio: Audio,
     /// Position of the class folder's name in [`AudioFolder::classes`].
     pub label: usize,
+    /// The file it comes from.
     pub path: PathBuf,
 }
 
@@ -165,11 +172,13 @@ pub struct AudioFolder {
 }
 
 impl AudioFolder {
+    /// Looks for the files. A folder that cannot be read is an error.
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
         let (files, classes) = crate::walk::class_folders(root.as_ref(), &["wav"])?;
         Ok(AudioFolder { files, classes })
     }
 
+    /// The names of the classes, which the labels number.
     pub fn classes(&self) -> &[String] {
         &self.classes
     }

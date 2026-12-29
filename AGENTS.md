@@ -68,6 +68,8 @@ In PowerShell, set the variable first: `$env:FORJA_TEST_DEVICES = "cpu"`.
 - **C kernels and PTX.** CUDA runs PTX stored in `assets/cuda`, which carries a hash of its source. After
   editing a `.c` file in `src/backend/native/`, or the Rust that generates one, regenerate it: the table is in
   `docs/BACKENDS.md`, «Archivos generados». It needs NVRTC. Never edit the hash by hand.
+- **Never run `cargo fmt`.** The code is not formatted with it: it rewrites more than 200 files and hides the real
+  change. Follow the style of the file.
 - **Sources are searched by lines.** `.gitattributes` keeps LF; CRLF breaks the kernels.
 - **Local memory.** A Radeon gives an OpenCL work group 32 KiB. A kernel that takes more builds, and fails when
   launched.
@@ -91,11 +93,13 @@ operation with the composition as fallback. Test both against each other, and se
 **A layer:** implement `Module`, with the parameter names and layouts of PyTorch so that its weights load.
 
 **A public item:** document it. The first line says what it does; then shapes, when it panics or fails, and how
-it differs from PyTorch if it does. The compiler warns about those without documentation: leave no warnings.
+it differs from PyTorch if it does. The compiler warns about those without documentation: leave no warnings,
+and build with the features that hide some (`-p forja-data --features full`, `-p forja-vision --all-features`).
 
 ## Before finishing
 
-1. `cargo check` without warnings, `cargo clippy --all-targets` without new ones, and the tests of what changed, on the devices there are.
+1. `cargo check` without warnings, `cargo clippy --all-targets` without new ones, and the tests of what
+   changed, on the devices there are.
 2. Update what the change makes false: `README.md` (what it includes, limits), `docs/COMPARATIVA.md`,
    `docs/PENDIENTE.md`, and the README of the crate.
 3. Commit only your own files: others may be working in the same checkout. Look at `git status` first, and use
