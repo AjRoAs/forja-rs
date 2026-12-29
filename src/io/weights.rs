@@ -3,6 +3,7 @@
 use super::gguf::{self, Gguf};
 use super::imatrix::Imatrix;
 use super::recipe::{Recipe, Storage, Weight};
+use super::source::Source;
 use super::{
     BurnPack, PtFile, Remap, SafeFile, TensorSource, burnpack, format_err, save_with_metadata,
 };
@@ -42,18 +43,24 @@ const MAIN: [&str; 3] = ["model", "diffusion_pytorch_model", "pytorch_model"];
 
 impl File {
     /// Tells the format by its first bytes, not by the name.
-    fn open(path: &Path) -> Result<File> {
-        use std::io::Read;
-        let mut head = Vec::new();
-        std::fs::File::open(path)?
-            .take(512)
-            .read_to_end(&mut head)?;
+    fn open(path: &Path, map: bool) -> Result<File> {
+        let source = Source::open_with(path, map)?;
+        let head = source.read(0, source.len().min(512))?;
         Ok(match kind(&head)? {
-            Kind::Gguf => File::Gguf(Gguf::open(path)?),
-            Kind::Burn => File::Burn(BurnPack::open(path)?),
-            Kind::Pt => File::Pt(Box::new(PtFile::open(path)?)),
-            Kind::Safe => File::Safe(SafeFile::open(path)?),
+            Kind::Gguf => File::Gguf(Gguf::from_source(source)?),
+            Kind::Burn => File::Burn(BurnPack::from_source(source)?),
+            Kind::Pt => File::Pt(Box::new(PtFile::from_source(source)?)),
+            Kind::Safe => File::Safe(SafeFile::from_source(source)?),
         })
+    }
+
+    fn is_mapped(&self) -> bool {
+        match self {
+            File::Safe(f) => f.is_mapped(),
+            File::Gguf(f) => f.is_mapped(),
+            File::Pt(f) => f.is_mapped(),
+            File::Burn(f) => f.is_mapped(),
+        }
     }
 
     fn from_bytes(bytes: Vec<u8>) -> Result<File> {
@@ -193,8 +200,16 @@ impl Weights {
     /// The format is told by the contents of the file. `config.json` in the same directory tells
     /// how quantized layers are stored.
     pub fn open(path: impl AsRef<Path>) -> Result<Weights> {
-        let path = path.as_ref();
-        Weights::open_path(path).map_err(|e| match e {
+        Weights::open_mode(path.as_ref(), true)
+    }
+
+    /// As [`Weights::open`], but reads tensors with normal file I/O instead of memory mapping.
+    pub fn open_copied(path: impl AsRef<Path>) -> Result<Weights> {
+        Weights::open_mode(path.as_ref(), false)
+    }
+
+    fn open_mode(path: &Path, map: bool) -> Result<Weights> {
+        Weights::open_path(path, map).map_err(|e| match e {
             Error::Io(e) => Error::Io(std::io::Error::new(
                 e.kind(),
                 format!("{}: {e}", path.display()),
@@ -204,7 +219,7 @@ impl Weights {
         })
     }
 
-    fn open_path(path: &Path) -> Result<Weights> {
+    fn open_path(path: &Path, map: bool) -> Result<Weights> {
         let path = find(path)?;
         let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
         let config = || -> Option<Checkpoint> {
@@ -212,15 +227,20 @@ impl Weights {
             Checkpoint::from_config(&serde_json::from_slice(&text).ok()?)
         };
         if path.extension().is_some_and(|e| e == "json") {
-            let (files, map) = read_index(&path)?;
+            let (files, map) = read_index(&path, map)?;
             return Weights::new(files, Some(map), config);
         }
         let parts = split_parts(&path);
         let files = parts
             .iter()
-            .map(|p| File::open(p))
+            .map(|p| File::open(p, map))
             .collect::<Result<Vec<_>>>()?;
         Weights::new(files, None, config)
+    }
+
+    /// Whether every file behind these weights is memory-mapped.
+    pub fn is_mapped(&self) -> bool {
+        !self.files.is_empty() && self.files.iter().all(File::is_mapped)
     }
 
     /// The contents of a single file, for example one that a browser downloaded.
@@ -942,7 +962,7 @@ fn find_in(dir: &Path) -> Result<PathBuf> {
 }
 
 /// The files of an index of Hugging Face, and the one that has each tensor.
-fn read_index(path: &Path) -> Result<(Vec<File>, BTreeMap<String, usize>)> {
+fn read_index(path: &Path, map_files: bool) -> Result<(Vec<File>, BTreeMap<String, usize>)> {
     let index: Json = serde_json::from_slice(&std::fs::read(path)?).map_err(format_err)?;
     let map = index["weight_map"]
         .as_object()
@@ -962,7 +982,7 @@ fn read_index(path: &Path) -> Result<(Vec<File>, BTreeMap<String, usize>)> {
                 if file.contains(['/', '\\', ':']) || file.starts_with("..") {
                     return Err(bad(format!("{file:?}: the index names a file elsewhere")));
                 }
-                let open = File::open(&dir.join(file));
+                let open = File::open(&dir.join(file), map_files);
                 opened.push(open.map_err(|e| bad(format!("{file}: {e}")))?);
                 files.insert(file, opened.len() - 1);
                 opened.len() - 1

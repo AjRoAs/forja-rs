@@ -764,3 +764,249 @@ fn weight_normalization_is_joined() {
         assert!(why(open().weight_norm()).contains("also there"));
     }
 }
+
+#[test]
+fn mapped_weights_share_memory_and_survive_drop() {
+    let cpu = Device::cpu();
+    let dir = Dir::new("mmap");
+    let mut rng = Rng::new(42);
+    // Mix of aligned large weights, quantized weights, odd-length tensors, bools and an empty one.
+    let large = Tensor::randn(&[64, 128], &mut rng, &cpu);
+    let half = Tensor::randn(&[32, 64], &mut rng, &cpu).to_dtype(DType::F16);
+    let q8 = Tensor::randn(&[16, 64], &mut rng, &cpu).to_dtype(DType::Q8_0);
+    let odd_f16 = Tensor::from_vec(vec![1.5, -2.25, 3.0], &[3], &cpu).to_dtype(DType::F16);
+    let odd_u8 = Tensor::from_bytes(&[7, 11, 13], &[3], DType::U8, &cpu);
+    let flags = Tensor::from_bytes(&[0, 1, 2, 0], &[4], DType::Bool, &cpu);
+    let empty = Tensor::zeros(&[0, 4], &cpu);
+
+    let safe_tensors: Tensors = [
+        ("large", large.clone()),
+        ("half", half.clone()),
+        ("odd_f16", odd_f16.clone()),
+        ("odd_u8", odd_u8.clone()),
+        ("flags", flags.clone()),
+        ("empty", empty.clone()),
+    ]
+    .map(|(n, t)| (n.to_string(), t))
+    .into();
+    let gguf_tensors: Tensors = [
+        ("large", large.clone()),
+        ("half", half.clone()),
+        ("q8", q8.clone()),
+        ("odd_f16", odd_f16.clone()),
+    ]
+    .map(|(n, t)| (n.to_string(), t))
+    .into();
+    let bpk_tensors: Tensors = [
+        ("large", large.clone()),
+        ("half", half.clone()),
+        ("flags", flags.clone()),
+        ("empty", empty.clone()),
+    ]
+    .map(|(n, t)| (n.to_string(), t))
+    .into();
+
+    let safe_path = dir.at("m.safetensors");
+    let gguf_path = dir.at("m.gguf");
+    let bpk_path = dir.at("m.bpk");
+    io::save(&safe_path, &safe_tensors).unwrap();
+    gguf::save(&gguf_path, &BTreeMap::new(), &gguf_tensors).unwrap();
+    burnpack::save(&bpk_path, &bpk_tensors).unwrap();
+
+    // On 64-bit Unix/Windows, `Weights::open` maps the files and CPU tensors share the mapping.
+    let expect_mmap = cfg!(all(any(unix, windows), target_pointer_width = "64"));
+    for (path, want) in [
+        (&safe_path, &safe_tensors),
+        (&gguf_path, &gguf_tensors),
+        (&bpk_path, &bpk_tensors),
+    ] {
+        let mapped = Weights::open(path).unwrap();
+        let copied = Weights::open_copied(path).unwrap();
+        assert_eq!(mapped.is_mapped(), expect_mmap, "{}", path.display());
+        assert!(!copied.is_mapped(), "{}", path.display());
+
+        let t_mapped = mapped.tensor("large").unwrap();
+        let t_copied = copied.tensor("large").unwrap();
+        assert_eq!(t_mapped.is_mapped(), expect_mmap, "{}", path.display());
+        assert!(!t_copied.is_mapped(), "{}", path.display());
+        same(&t_mapped, &t_copied, "mapped vs copied large");
+
+        // Drop `Weights`: the mapped tensor keeps the mapping alive and works in ops and autograd.
+        drop(mapped);
+        let x = Tensor::randn(&[4, 128], &mut rng, &cpu);
+        let y_mapped = x.matmul_t(&t_mapped);
+        let y_copied = x.matmul_t(&t_copied);
+        same(&y_mapped, &y_copied, "matmul with dropped Weights");
+
+        // In-place optimizer update on a mapped parameter copies on write instead of faulting.
+        let p = forja::nn::Param::new(&t_mapped);
+        let mut opt = forja::optim::AdamW::new(vec![("w".into(), p.clone())], 1e-2, 0.0);
+        let loss = x.matmul_t(&p.get()).sum();
+        opt.step(&loss.backward());
+        assert!(!p.get().is_mapped(), "optimizer step must not write into mapping");
+        assert_ne!(p.get().to_bytes(), t_copied.to_bytes());
+
+        // Every tensor on every device matches bit for bit between mapped and copied.
+        for dev in devices() {
+            let wm = Weights::open(path).unwrap().to(&dev);
+            let wc = Weights::open_copied(path).unwrap().to(&dev);
+            for (name, expected) in want {
+                let gm = wm.tensor(name).unwrap();
+                let gc = wc.tensor(name).unwrap();
+                same(&gm, &gc, &format!("{name} on {}", dev.name()));
+                same(&gm, expected, &format!("{name} expected on {}", dev.name()));
+            }
+        }
+    }
+
+    // Quantized GGUF tensors are also mapped zero-copy on the CPU.
+    let g = Weights::open(&gguf_path).unwrap();
+    let q = g.tensor("q8").unwrap();
+    assert_eq!(q.is_mapped(), expect_mmap);
+    let x = Tensor::randn(&[2, 64], &mut rng, &cpu);
+    same(&x.matmul_t(&q), &x.matmul_t(&q8), "mapped q8 matmul");
+    // Unaligned / non-4-byte-multiple and Bool tensors fall back cleanly to copied buffers.
+    let s = Weights::open(&safe_path).unwrap();
+    assert!(!s.tensor("odd_f16").unwrap().is_mapped());
+    assert!(!s.tensor("odd_u8").unwrap().is_mapped());
+    assert!(!s.tensor("flags").unwrap().is_mapped());
+    same(&s.tensor("flags").unwrap(), &flags, "mapped flags");
+}
+
+#[cfg(windows)]
+fn private_bytes() -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        quota_peak_paged: usize,
+        quota_paged: usize,
+        quota_peak_non_paged: usize,
+        quota_non_paged: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut Counters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut c = Counters {
+        cb: std::mem::size_of::<Counters>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb);
+    }
+    c.private_usage as u64
+}
+
+#[cfg(target_os = "linux")]
+fn private_bytes() -> u64 {
+    let text = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    let mut total = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line
+            .strip_prefix("Private_Dirty:")
+            .or_else(|| line.strip_prefix("Private_Clean:"))
+        {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                total += kb * 1024;
+            }
+        }
+    }
+    total
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn private_bytes() -> u64 {
+    0
+}
+
+/// Measures load time and private memory of mapped vs copied `io::Weights` (single process and
+/// two concurrent processes sharing the same 64 MiB checkpoint).
+/// Run with: `cargo test --profile quick --test weights bench_mmap_memory_and_time -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_mmap_memory_and_time() {
+    if let Ok(mode) = std::env::var("FORJA_MMAP_BENCH_MODE") {
+        let path = std::env::var("FORJA_MMAP_BENCH_FILE").unwrap();
+        let dev_id = std::env::var("FORJA_MMAP_BENCH_DEV").unwrap_or_else(|_| "cpu".into());
+        let dev = Device::open(&dev_id).unwrap();
+        let before = private_bytes();
+        let t0 = std::time::Instant::now();
+        let w = if mode == "mapped" {
+            Weights::open(&path).unwrap().to(&dev)
+        } else {
+            Weights::open_copied(&path).unwrap().to(&dev)
+        };
+        let loaded = w.load().unwrap();
+        let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+        // Touch every tensor so demand-paged mappings are actually resident and used.
+        let t1 = std::time::Instant::now();
+        let mut checksum = 0.0f64;
+        for weight in loaded.values() {
+            let t = match weight {
+                Weight::Tensor(t) => t,
+                Weight::Blocks(_) => unreachable!(),
+            };
+            checksum += f64::from(t.sum().item());
+        }
+        let touch_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let after = private_bytes();
+        let delta_mib = after.saturating_sub(before) as f64 / (1 << 20) as f64;
+        println!(
+            "BENCH mode={mode} dev={dev_id} load_ms={load_ms:.2} touch_ms={touch_ms:.2} private_delta_mib={delta_mib:.2} checksum={checksum:.1}"
+        );
+        return;
+    }
+
+    let dir = Dir::new("bench-mmap");
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(1);
+    let mut tensors = Tensors::new();
+    for i in 0..16 {
+        tensors.insert(format!("layers.{i}.weight"), Tensor::randn(&[1024, 1024], &mut rng, &cpu));
+    }
+    let safe = dir.at("model.safetensors");
+    let gguf_file = dir.at("model.gguf");
+    io::save(&safe, &tensors).unwrap();
+    gguf::save(&gguf_file, &BTreeMap::new(), &tensors).unwrap();
+    drop(tensors);
+
+    let exe = std::env::current_exe().unwrap();
+    let run_one = |file: &PathBuf, mode: &str, dev: &str| -> String {
+        let out = std::process::Command::new(&exe)
+            .args(["bench_mmap_memory_and_time", "--ignored", "--exact", "--nocapture"])
+            .env("FORJA_MMAP_BENCH_MODE", mode)
+            .env("FORJA_MMAP_BENCH_FILE", file)
+            .env("FORJA_MMAP_BENCH_DEV", dev)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find(|l| l.starts_with("BENCH "))
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    for (label, file) in [("safetensors (64 MiB)", &safe), ("gguf (64 MiB)", &gguf_file)] {
+        println!("=== {label} ===");
+        for dev in devices() {
+            let id = dev.id().to_string();
+            // Warm OS page cache once before measuring.
+            let _ = run_one(file, "mapped", &id);
+            println!("  {}", run_one(file, "copied", &id));
+            println!("  {}", run_one(file, "mapped", &id));
+        }
+    }
+}

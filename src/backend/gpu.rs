@@ -2107,6 +2107,27 @@ fn offset(index: u32, base: u32, rank: u32, first: u32) -> u32 {
 }
 ";
 
+impl Gpu {
+    fn upload_slice(&self, bytes: &[u8]) -> Buf {
+        let buf = self.host(bytes);
+        let len = bytes.len() as u64;
+        // Larger data shares a few staging buffers.
+        let small = cfg!(target_arch = "wasm32") || len < 2 << 20;
+        if !WEB && small && self.uploaded.fetch_add(len, Ordering::Relaxed) + len >= UPLOAD_BYTES {
+            self.uploaded.store(0, Ordering::Relaxed);
+            if self.direct.is_some() {
+                Gpu::flush(self, &mut lock(&self.state), None);
+                self.wait().unwrap_or_else(|e| fail(e));
+                return Arc::new(buf);
+            }
+            let copies = self.queue.submit([]).unwrap_or_else(|| self.lost());
+            let wait = wgpu::PollType::Wait { submission_index: Some(copies), timeout: None };
+            self.device.poll(wait).unwrap_or_else(|_| self.lost());
+        }
+        Arc::new(buf)
+    }
+}
+
 impl Backend for Gpu {
     fn name(&self) -> String {
         self.name.clone()
@@ -2158,22 +2179,11 @@ impl Backend for Gpu {
         if let &[word] = &words[..] {
             return self.words.get(word, || Arc::new(self.host(bytemuck::cast_slice(&words))));
         }
-        let buf = self.host(bytemuck::cast_slice(&words));
-        let bytes = words.len() as u64 * 4;
-        // Larger data shares a few staging buffers.
-        let small = cfg!(target_arch = "wasm32") || bytes < 2 << 20;
-        if !WEB && small && self.uploaded.fetch_add(bytes, Ordering::Relaxed) + bytes >= UPLOAD_BYTES {
-            self.uploaded.store(0, Ordering::Relaxed);
-            if self.direct.is_some() {
-                Gpu::flush(self, &mut lock(&self.state), None);
-                self.wait().unwrap_or_else(|e| fail(e));
-                return Arc::new(buf);
-            }
-            let copies = self.queue.submit([]).unwrap_or_else(|| self.lost());
-            let wait = wgpu::PollType::Wait { submission_index: Some(copies), timeout: None };
-            self.device.poll(wait).unwrap_or_else(|_| self.lost());
-        }
-        Arc::new(buf)
+        self.upload_slice(bytemuck::cast_slice(&words))
+    }
+
+    fn upload_bytes(&self, bytes: &[u8]) -> Option<Buf> {
+        (bytes.len().is_multiple_of(4) && bytes.len() >= 8).then(|| self.upload_slice(bytes))
     }
 
     fn table(&self, key: [u32; 4], make: &dyn Fn() -> Vec<u32>) -> Buf {

@@ -658,12 +658,16 @@ impl Native {
     }
 
     fn host<T: bytemuck::Pod>(&self, data: &[T]) -> NativeBuf {
-        let buf = self.alloc(data.len());
-        if !data.is_empty() {
+        self.host_bytes(bytemuck::cast_slice(data))
+    }
+
+    fn host_bytes(&self, bytes: &[u8]) -> NativeBuf {
+        let buf = self.alloc(bytes.len().div_ceil(4));
+        if !bytes.is_empty() {
             self.check(
                 "upload",
                 self.with_room(|| {
-                    self.timed(false, || "upload".into(), || self.0.driver.write(buf.mem, bytemuck::cast_slice(data)))
+                    self.timed(false, || "upload".into(), || self.0.driver.write(buf.mem, bytes))
                 }),
             );
         }
@@ -888,6 +892,10 @@ impl Backend for Native {
             return self.1.get(word, || Arc::new(self.host(&words)));
         }
         Arc::new(self.host(&words))
+    }
+    fn upload_bytes(&self, bytes: &[u8]) -> Option<Buf> {
+        (bytes.len().is_multiple_of(4) && bytes.len() >= 8)
+            .then(|| Arc::new(self.host_bytes(bytes)) as Buf)
     }
     fn table(&self, key: [u32; 4], make: &dyn Fn() -> Vec<u32>) -> Buf {
         self.1.table(key, make, |words| Arc::new(self.host(&words)))

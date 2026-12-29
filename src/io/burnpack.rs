@@ -241,6 +241,16 @@ impl BurnPack {
         BurnPack::new(Source::open(path.as_ref())?)
     }
 
+    #[cfg(feature = "std")]
+    pub(super) fn from_source(source: Source) -> Result<BurnPack> {
+        BurnPack::new(source)
+    }
+
+    #[cfg(feature = "std")]
+    pub fn is_mapped(&self) -> bool {
+        self.source.is_mapped()
+    }
+
     pub fn from_bytes(bytes: impl Into<Cow<'static, [u8]>>) -> Result<BurnPack> {
         BurnPack::new(Source::Bytes(bytes.into()))
     }
@@ -405,10 +415,18 @@ impl BurnPack {
             .tensors
             .get(name)
             .ok_or_else(|| bad(format!("no tensor {name}")))?;
-        let mut bytes = self.source.read(e.offset, e.len)?;
-        if e.bool_bytes == 4 {
-            bytes = bytes.chunks(4).map(|w| (w != [0; 4]) as u8).collect();
+        if e.bool_bytes == 1 {
+            return self.source.tensor(e.offset, e.len, &e.shape, e.dtype, device);
         }
+        let bytes: Vec<u8> = match self.source.slice(e.offset, e.len)? {
+            Some(s) => s.chunks(4).map(|w| (w != [0; 4]) as u8).collect(),
+            None => self
+                .source
+                .read(e.offset, e.len)?
+                .chunks(4)
+                .map(|w| (w != [0; 4]) as u8)
+                .collect(),
+        };
         Ok(Tensor::from_bytes(&bytes, &e.shape, e.dtype, device))
     }
 

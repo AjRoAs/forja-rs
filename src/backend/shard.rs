@@ -1499,7 +1499,7 @@ mod tests {
     #[test]
     fn every_method_reaches_the_members() {
         // What is of a single device, and half precision, which a sharded one computes in `F32`.
-        const OWN: [&str; 38] = [
+        const OWN: [&str; 40] = [
             // `recurrent`, its gradient and the copies that these save are forwarded.
             "recurrent_kept",
             "recurrent_kept_grad",
@@ -1514,6 +1514,8 @@ mod tests {
             "add_rms_norm",
             // Uploaded to every member each time.
             "table",
+            "upload_bytes",
+            "upload_mapped",
             "upload_with",
             // `Device::receive` splits what arrives before asking.
             "shared_memory",

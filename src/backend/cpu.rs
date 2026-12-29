@@ -126,6 +126,27 @@ impl Drop for Data {
     }
 }
 
+/// A read-only slice of a memory-mapped file: shared across processes with no heap copy.
+#[cfg(feature = "std")]
+struct Mapped {
+    map: Arc<crate::io::Mapping>,
+    offset: usize,
+    words: usize,
+}
+
+#[cfg(feature = "std")]
+impl Mapped {
+    fn values(&self) -> &[f32] {
+        let bytes = &self.map.as_bytes()[self.offset..self.offset + self.words * 4];
+        bytemuck::cast_slice(bytes)
+    }
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn is_mapped(b: &Buf) -> bool {
+    b.is::<Mapped>()
+}
+
 pub(crate) fn buf(data: Vec<f32>) -> Buf {
     Arc::new(Data {
         values: data,
@@ -134,10 +155,14 @@ pub(crate) fn buf(data: Vec<f32>) -> Buf {
 }
 
 pub(crate) fn data(b: &Buf) -> &[f32] {
-    match b.downcast_ref::<Data>() {
-        Some(d) => &d.values,
-        None => pending::values(b),
+    if let Some(d) = b.downcast_ref::<Data>() {
+        return &d.values;
     }
+    #[cfg(feature = "std")]
+    if let Some(m) = b.downcast_ref::<Mapped>() {
+        return m.values();
+    }
+    pending::values(b)
 }
 
 /// The contents as values of another type.
@@ -190,7 +215,11 @@ pub(crate) fn reused_near(len: usize) -> Option<Vec<f32>> {
 /// `values` in a buffer of `device`, which holds `like`. On the CPU their memory, from [`scratch`] or
 /// [`scratch_near`], is used again after it.
 pub(crate) fn beside(device: &dyn Backend, like: &Buf, values: Vec<f32>) -> Buf {
-    if like.is::<Data>() || like.is::<pending::Pending>() {
+    #[cfg(feature = "std")]
+    let mapped = like.is::<Mapped>();
+    #[cfg(not(feature = "std"))]
+    let mapped = false;
+    if like.is::<Data>() || like.is::<pending::Pending>() || mapped {
         buf(values)
     } else {
         device.upload(bytemuck::cast_vec(values))
@@ -1147,6 +1176,33 @@ impl Backend for Cpu {
             values: bytemuck::cast_vec(words),
             pooled: false,
         })
+    }
+    #[cfg(feature = "std")]
+    fn upload_mapped(
+        &self,
+        map: &Arc<crate::io::Mapping>,
+        offset: usize,
+        bytes: usize,
+    ) -> Option<Buf> {
+        if bytes == 0 {
+            return Some(Arc::new(Data {
+                values: Vec::new(),
+                pooled: false,
+            }));
+        }
+        let end = offset.checked_add(bytes)?;
+        if end > map.len() || !bytes.is_multiple_of(4) || !offset.is_multiple_of(4) {
+            return None;
+        }
+        let addr = (map.as_bytes().as_ptr() as usize).checked_add(offset)?;
+        if !addr.is_multiple_of(4) {
+            return None;
+        }
+        Some(Arc::new(Mapped {
+            map: map.clone(),
+            offset,
+            words: bytes / 4,
+        }))
     }
     fn host<'a>(&self, a: &'a Buf) -> Option<&'a [u32]> {
         Some(view(a))

@@ -913,6 +913,22 @@ pub trait Backend: Send + Sync {
         None
     }
     fn upload(&self, words: Vec<u32>) -> Buf;
+    /// Uploads `bytes` directly without copying them into a `Vec<u32>` first. `None` if the
+    /// backend has no shorter path than [`Backend::upload`].
+    fn upload_bytes(&self, _bytes: &[u8]) -> Option<Buf> {
+        None
+    }
+    /// A read-only view of `[offset..offset + bytes]` inside a memory-mapped file, without copying
+    /// it. `None` if the backend copies to its own memory or the range is not aligned for it.
+    #[cfg(feature = "std")]
+    fn upload_mapped(
+        &self,
+        _map: &Arc<crate::io::Mapping>,
+        _offset: usize,
+        _bytes: usize,
+    ) -> Option<Buf> {
+        None
+    }
     /// A buffer of `bytes` bytes that `fill` writes in pieces, each given by where it starts and the place for
     /// it, in order. For what comes from a file: it is copied to the device while the next piece is read.
     /// `None` without a shorter way than [`Backend::upload`].
