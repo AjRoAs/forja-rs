@@ -7,10 +7,14 @@ use std::sync::{Arc, Mutex, RwLock};
 
 #[path = "nn/activations.rs"]
 mod activations;
+#[path = "nn/adaptive_softmax.rs"]
+mod adaptive_softmax;
 #[path = "nn/attention.rs"]
 mod attention_layers;
 #[path = "nn/config.rs"]
 mod config;
+#[path = "nn/fractional_pool.rs"]
+mod fractional_pool;
 #[path = "nn/group.rs"]
 mod group;
 #[path = "nn/init.rs"]
@@ -39,11 +43,18 @@ mod rwkv;
 mod pool;
 #[path = "nn/sequence.rs"]
 mod sequence;
+#[path = "nn/spectral.rs"]
+mod spectral;
+#[cfg(feature = "std")]
+#[path = "nn/sync_batch_norm.rs"]
+mod sync_batch_norm;
 #[path = "nn/transformer.rs"]
 mod transformer;
 pub use activations::*;
+pub use adaptive_softmax::*;
 pub use attention_layers::*;
 pub use config::*;
+pub use fractional_pool::*;
 pub use group::ParamGroup;
 pub use initializer::*;
 pub use layers::*;
@@ -61,6 +72,9 @@ pub use pool::*;
 pub use sequence::*;
 #[doc(hidden)]
 pub use serde_json::{Map as JsonMap, Value as JsonValue};
+pub use spectral::*;
+#[cfg(feature = "std")]
+pub use sync_batch_norm::*;
 pub use transformer::*;
 
 /// A tensor shared between a layer and its optimizer. It is trainable if its type is a float one

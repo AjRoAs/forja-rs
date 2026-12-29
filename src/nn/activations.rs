@@ -270,6 +270,71 @@ impl Module for Dropout {
     }
 }
 
+/// Alpha dropout preserves the mean and variance of self-normalizing activations.
+pub struct AlphaDropout {
+    /// The probability of dropping an element.
+    pub p: f32,
+    /// Whether it drops anything: without it the input passes unchanged.
+    pub training: bool,
+    rng: Mutex<Rng>,
+}
+
+impl AlphaDropout {
+    /// Starts in training mode, with a generator seeded from `rng`. Panics if `p` is not in `0..=1`.
+    pub fn new(p: f32, rng: &mut Rng) -> AlphaDropout {
+        assert!((0.0..=1.0).contains(&p), "alpha dropout probability {p}");
+        AlphaDropout {
+            p,
+            training: true,
+            rng: Mutex::new(Rng::new(rng.next_u64())),
+        }
+    }
+}
+
+impl Module for AlphaDropout {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
+        assert!(
+            (0.0..=1.0).contains(&self.p),
+            "alpha dropout probability {}",
+            self.p
+        );
+        if !self.training || self.p == 0.0 {
+            return x.clone();
+        }
+        if self.p == 1.0 {
+            return x.mul_f64(0.0);
+        }
+        let mask = Tensor::uniform(
+            x.shape(),
+            0.0,
+            1.0,
+            &mut self.rng.lock().unwrap(),
+            x.device(),
+        )
+        .ge(self.p)
+        .to_dtype(x.dtype());
+        let alpha = -1.7580993408473766f64;
+        let p = self.p as f64;
+        let scale = ((1.0 - p) * (1.0 + p * alpha * alpha)).sqrt().recip();
+        let bias = -scale * alpha * p;
+        let dropped = (&mask * -1.0).add_f64(1.0).mul_f64(alpha);
+        (&(x * &mask) + &dropped).mul_f64(scale).add_f64(bias)
+    }
+    fn params(&self) -> Vec<(String, Param)> {
+        Vec::new()
+    }
+    fn set_training(&mut self, training: bool) {
+        self.training = training;
+    }
+    fn rng(&self) -> Option<&Mutex<Rng>> {
+        Some(&self.rng)
+    }
+    fn settings(&self) -> String {
+        format!("p={}", self.p)
+    }
+}
+
 /// Adds normal noise of deviation `std` while training.
 pub struct GaussianNoise {
     /// The deviation of the noise.

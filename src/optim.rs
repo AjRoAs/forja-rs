@@ -64,6 +64,12 @@ pub trait Optimizer {
     fn load_state(&mut self, state: &BTreeMap<String, Tensor>) -> Result<()>;
 }
 
+/// An optimizer whose update and state for each parameter do not depend on other parameters.
+///
+/// Implementors must preserve this property when given only a subset of the original parameters.
+/// Optimizers with global state or updates, such as L-BFGS, must not implement this trait.
+pub trait ParameterWiseOptimizer: Optimizer {}
+
 /// The update of an optimizer that treats each parameter on its own.
 trait Rule {
     /// Names and shapes of the buffers kept for a parameter of `shape`, in the order that
@@ -362,6 +368,7 @@ macro_rules! per_parameter {
                 done
             }
         }
+        impl $crate::optim::ParameterWiseOptimizer for $t {}
     )*};
 }
 pub(crate) use per_parameter;

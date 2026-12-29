@@ -357,7 +357,7 @@ Lo que queda de t_bac63bb1 (colectivas, `Device::sharded`, `parallel::Pipeline`,
 
 1. **Perfilado (se puede hacer ya).** `profile::Profile` mira un dispositivo. Falta el tiempo de cada miembro de un `Device::sharded` y el de cada colectiva, como `CollectiveTime` y `MemberTime` de `burn-instrument` (Burn aa816f6). Hoy `Device::exchanged` solo da número de intercambios y bytes.
 2. **Reglas de reparto (se puede hacer ya)** en `src/backend/shard.rs`. Reúnen los tensores antes de calcular: `convolve` (grupos, 1D y 3D), `depthwise`, `lstm`, `fold`, `reduce_groups`, `normalize_scaled` y los kernels propios. Burn deja registrar una regla para una operación propia (`CustomOpRule`). Decidir antes cuáles hacen falta: medir con `Device::exchanged` en un modelo real.
-3. **Estado del optimizador repartido entre procesos (ZeRO).** Dentro de un proceso ya está (`DataParallel::spread`); entre procesos cada uno guarda el estado entero.
+3. **Estado del optimizador repartido entre procesos (ZeRO).** Hecho por parámetros completos: `DataParallel::spread` dentro de un proceso, `process::ShardedOptimizer` y `Learner::shard_optimizer` entre procesos. Falta dividir un parámetro grande.
 4. **Hardware (bloqueado):** dos GPU iguales para probar la copia por el enlace entre tarjetas, NCCL con un proceso por tarjeta, y RCCL, que no se ha ejecutado nunca. Medir entonces si el reparto acelera.
 
 **Hecha cuando:** los tests de `tests/shard.rs` y `tests/parallel.rs` cubren lo nuevo en cpu, gpu:0, cuda:0, hip:0 y opencl:0; `scripts/burn_parity.py --card t_c3bc3d7f` queda vacío; clippy limpio; BACKENDS, COMPARATIVA y PENDIENTE al día. Sin GPU iguales, el punto 4 sigue «sin probar».

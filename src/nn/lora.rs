@@ -186,14 +186,29 @@ impl LoraConfig {
     }
 }
 
-fn each_slot(m: &mut dyn Module, path: &str, f: &mut dyn FnMut(&str, &mut dyn LoraTarget)) {
+/// Gets the name of a slot, the slot, whether it can be quantized and merged, and the aliases of parameters.
+type OnSlot<'a> = dyn FnMut(&str, &mut dyn LoraTarget, (bool, bool), &[(Param, Param)]) + 'a;
+
+fn each_slot(
+    m: &mut dyn Module,
+    path: &str,
+    supported: (bool, bool),
+    aliases: &mut Vec<(Param, Param)>,
+    f: &mut OnSlot,
+) {
+    let supported = (
+        supported.0 && m.lora_quantization_supported(),
+        supported.1 && m.lora_merge_supported(),
+    );
+    let before = aliases.len();
+    aliases.extend(m.lora_parameter_aliases());
     if let Some(slot) = m.lora_slot() {
         let name = if path.is_empty() {
             "weight".to_string()
         } else {
             format!("{path}.weight")
         };
-        f(&name, slot);
+        f(&name, slot, supported, aliases);
     }
     for (name, child) in m.children_mut() {
         let path = match (path.is_empty(), name.is_empty()) {
@@ -201,28 +216,62 @@ fn each_slot(m: &mut dyn Module, path: &str, f: &mut dyn FnMut(&str, &mut dyn Lo
             (true, false) => name,
             (false, false) => format!("{path}.{name}"),
         };
-        each_slot(child, &path, f);
+        each_slot(child, &path, supported, aliases, f);
     }
+    aliases.truncate(before);
 }
 
 /// Adds an adapter to every layer of `model` that takes one and is chosen by `config.target`, and
 /// freezes every parameter that is not an adapter. Returns how many layers got one. Train
-/// [`lora_params`].
+/// [`lora_params`]. Panics before changing the model if a selected layer cannot be quantized.
 pub fn apply_lora(model: &mut dyn Module, config: &LoraConfig, rng: &mut Rng) -> usize {
+    let mut selected = Vec::new();
+    each_slot(
+        model,
+        "",
+        (true, true),
+        &mut Vec::new(),
+        &mut |name, layer, supported, aliases| {
+            let mut weight = layer.weight_param().clone();
+            let mut matches = config.target.matches(name, &weight);
+            for (target, original) in aliases.iter().rev() {
+                if target.same(&weight) {
+                    weight = original.clone();
+                    matches = matches || config.target.matches(name, &weight);
+                }
+            }
+            if matches {
+                assert!(
+                    config.quantize.is_none() || supported.0,
+                    "LoRA quantization is not supported for {name}"
+                );
+                selected.push((name.to_string(), layer.weight_param().clone()));
+            }
+        },
+    );
     let mut count = 0;
-    each_slot(model, "", &mut |name, layer| {
-        if !config.target.matches(name, layer.weight_param()) {
-            return;
-        }
-        if let Some(dtype) = config.quantize {
-            layer.weight_param().convert(dtype);
-        }
-        layer.add_lora(config.rank, config.alpha, rng);
-        if let (Some(std), Some(l)) = (config.std, layer.adapter()) {
-            Init::Normal { mean: 0.0, std }.apply(&l.a, rng);
-        }
-        count += 1;
-    });
+    each_slot(
+        model,
+        "",
+        (true, true),
+        &mut Vec::new(),
+        &mut |name, layer, _, _| {
+            if !selected
+                .iter()
+                .any(|(n, p)| n == name && p.same(layer.weight_param()))
+            {
+                return;
+            }
+            if let Some(dtype) = config.quantize {
+                layer.weight_param().convert(dtype);
+            }
+            layer.add_lora(config.rank, config.alpha, rng);
+            if let (Some(std), Some(l)) = (config.std, layer.adapter()) {
+                Init::Normal { mean: 0.0, std }.apply(&l.a, rng);
+            }
+            count += 1;
+        },
+    );
     for (name, p) in model.params() {
         if !is_adapter(&name) {
             p.set_require_grad(false);
@@ -231,9 +280,28 @@ pub fn apply_lora(model: &mut dyn Module, config: &LoraConfig, rng: &mut Rng) ->
     count
 }
 
-/// Folds every adapter of `model` into its weight. Parameters stay frozen.
+/// Folds every adapter of `model` into its weight. Parameters stay frozen. Panics before changing
+/// the model if an adapter cannot be merged in place.
 pub fn merge_lora(model: &mut dyn Module) {
-    each_slot(model, "", &mut |_, layer| layer.merge_lora());
+    each_slot(
+        model,
+        "",
+        (true, true),
+        &mut Vec::new(),
+        &mut |name, layer, supported, _| {
+            assert!(
+                supported.1 || layer.adapter().is_none(),
+                "LoRA cannot be merged in place for {name}"
+            );
+        },
+    );
+    each_slot(
+        model,
+        "",
+        (true, true),
+        &mut Vec::new(),
+        &mut |_, layer, _, _| layer.merge_lora(),
+    );
 }
 
 fn is_adapter(name: &str) -> bool {

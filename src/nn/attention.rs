@@ -75,6 +75,42 @@ pub fn autoregressive_mask(length: usize, device: &Device) -> Tensor {
     visibility_mask(length, length, &AttentionOptions::causal(), device)
 }
 
+/// ALiBi's per-head slopes, including the paper's ordering for non-power-of-two head counts.
+pub fn alibi_slopes(heads: usize) -> Vec<f32> {
+    assert!(heads > 0, "ALiBi needs at least one head");
+    let power = 1usize << heads.ilog2();
+    let slope = |n: usize, i: usize| 2f64.powf(-8.0 * (i as f64 + 1.0) / n as f64) as f32;
+    let mut slopes: Vec<_> = (0..power).map(|i| slope(power, i)).collect();
+    if heads > power {
+        let next = power.checked_mul(2).expect("too many attention heads");
+        slopes.extend((0..heads - power).map(|i| slope(next, 2 * i)));
+    }
+    slopes
+}
+
+/// Additive causal ALiBi bias `[1, heads, queries, keys]` for absolute positions beginning at
+/// `query_start` and `key_start`. Pass it as the float mask to [`attention_with`] and enable its
+/// causal option separately; the bias itself does not hide future keys. Select an attention
+/// alignment consistent with the positions, such as bottom-right when queries are the newest keys.
+pub fn alibi_bias(
+    heads: usize,
+    query_start: i64,
+    queries: usize,
+    key_start: i64,
+    keys: usize,
+    device: &Device,
+) -> Tensor {
+    let slopes = Tensor::from_vec(alibi_slopes(heads), &[1, heads, 1, 1], device);
+    let relative: Vec<f32> = (0..queries)
+        .flat_map(|q| {
+            (0..keys).map(move |k| {
+                (key_start as i128 + k as i128 - query_start as i128 - q as i128) as f32
+            })
+        })
+        .collect();
+    &slopes * &Tensor::from_vec(relative, &[1, 1, queries, keys], device)
+}
+
 /// How long [`padding_mask`] makes every row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeqLength {

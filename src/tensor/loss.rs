@@ -255,6 +255,22 @@ pub fn bce_with_logits(
     reduction.apply(&weighted(loss, weight))
 }
 
+/// Multi-label soft-margin loss, averaged over the last (class) axis before reduction.
+/// `weight`, if supplied, broadcasts over the class losses.
+pub fn multilabel_soft_margin(
+    x: &Tensor,
+    y: &Tensor,
+    weight: Option<&Tensor>,
+    reduction: Reduction,
+) -> Tensor {
+    let (x, y) = pair(x, y);
+    assert!(x.rank() > 0, "multi-label loss needs a class axis");
+    let positive = &y * &x.log_sigmoid();
+    let negative = &(&y.neg() + 1.0) * &x.neg().log_sigmoid();
+    let loss = weighted((&positive + &negative).neg(), weight);
+    reduction.apply(&loss.mean_axis(-1).squeeze(&[-1]))
+}
+
 fn weighted(loss: Tensor, weight: Option<&Tensor>) -> Tensor {
     let Some(w) = weight else { return loss };
     let y = &loss * &w.to_dtype(loss.dtype());
@@ -522,6 +538,84 @@ pub fn multi_margin(
     reduction.apply(&loss.reshape(&[n]))
 }
 
+/// Multi-label margin loss for scores `[classes]` or `[batch, classes]`. Each row of `targets`
+/// contains class indices followed by `-1` padding; entries after the first `-1` are ignored.
+/// Duplicate labels contribute repeatedly. Targets must be `I32` or `I64`, on the same device as
+/// the scores. This composed implementation reads the target indices on the host.
+pub fn multilabel_margin(x: &Tensor, targets: &Tensor, reduction: Reduction) -> Tensor {
+    let (batch, classes, unbatched) = match x.shape() {
+        &[classes] => (1, classes, true),
+        &[batch, classes] => (batch, classes, false),
+        shape => panic!("expected [classes] or [batch, classes], got {shape:?}"),
+    };
+    assert!(
+        classes > 0 && i32::try_from(classes).is_ok(),
+        "invalid class count {classes}"
+    );
+    assert!(x.dtype().is_float(), "scores must be floating point");
+    assert_eq!(targets.shape(), x.shape(), "one target row per score row");
+    assert!(
+        matches!(targets.dtype(), DType::I32 | DType::I64),
+        "targets must be I32 or I64"
+    );
+    assert_eq!(
+        targets.device(),
+        x.device(),
+        "scores and targets must share a device"
+    );
+    let labels = targets.to_vec_i64();
+    assert!(
+        labels.iter().all(|&i| i >= -1 && i < classes as i64),
+        "target class is out of range"
+    );
+    let x = x.to_float().reshape(&[batch, classes]);
+    if batch == 0 {
+        let empty = x.sum_axis(1).reshape(&[0]);
+        return match reduction {
+            Reduction::None => empty,
+            Reduction::Mean | Reduction::Sum => empty.sum(),
+            Reduction::BatchMean => empty.sum().mul_f64(f64::INFINITY),
+        };
+    }
+    let mut negative = vec![1i32; batch * classes];
+    let mut lengths = vec![0usize; batch];
+    for row in 0..batch {
+        for &label in &labels[row * classes..(row + 1) * classes] {
+            if label == -1 {
+                break;
+            }
+            negative[row * classes + label as usize] = 0;
+            lengths[row] += 1;
+        }
+    }
+    let negative = Tensor::from_i32(negative, &[batch, classes], x.device());
+    let mut loss = x.keep(&Tensor::zeros(&[], x.device())).sum_axis(1);
+    for slot in 0..*lengths.iter().max().unwrap() {
+        let indices: Vec<i32> = (0..batch)
+            .map(|row| {
+                if slot < lengths[row] {
+                    labels[row * classes + slot] as i32
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let active: Vec<i32> = lengths.iter().map(|&len| i32::from(slot < len)).collect();
+        let indices = Tensor::from_i32(indices, &[batch, 1], x.device());
+        let active = Tensor::from_i32(active, &[batch, 1], x.device());
+        let margin = (&x - &x.take_along_axis(1, &indices)).add_f64(1.0);
+        let eligible = &(&negative * &active) * &margin.gt(0.0).to_dtype(DType::I32);
+        loss = &loss + &margin.keep(&eligible).sum_axis(1);
+    }
+    let loss = loss.mul_f64(1.0 / classes as f64).reshape(&[batch]);
+    let loss = if unbatched { loss.reshape(&[]) } else { loss };
+    if matches!(reduction, Reduction::BatchMean) {
+        loss.sum().mul_f64(1.0 / batch as f64)
+    } else {
+        reduction.apply(&loss)
+    }
+}
+
 /// `||a - b + 1e-6||_p` over the last axis, as `torch.pairwise_distance`: the shift keeps the
 /// gradient finite where both are equal.
 fn distance(a: &Tensor, b: &Tensor, p: f64) -> Tensor {
@@ -571,6 +665,31 @@ pub fn triplet_margin(
         apart = apart.minimum(&distance(&near, &far, p));
     }
     reduction.apply(&(&distance(&a, &near, p) - &apart).add_f64(margin).relu())
+}
+
+/// Triplet margin loss with a caller-provided differentiable distance function.
+/// The three inputs have equal shapes; the distance function returns one loss per pair.
+pub fn triplet_margin_with_distance(
+    anchor: &Tensor,
+    positive: &Tensor,
+    negative: &Tensor,
+    distance: impl Fn(&Tensor, &Tensor) -> Tensor,
+    margin: f64,
+    swap: bool,
+    reduction: Reduction,
+) -> Tensor {
+    assert!(margin >= 0.0, "margin is not negative, but it is {margin}");
+    let (anchor, positive) = pair(anchor, positive);
+    let (anchor, negative) = pair(&anchor, negative);
+    let near = distance(&anchor, &positive);
+    let mut far = distance(&anchor, &negative);
+    assert_eq!(near.shape(), far.shape(), "distance shapes differ");
+    if swap {
+        let other = distance(&positive, &negative);
+        assert_eq!(far.shape(), other.shape(), "distance shapes differ");
+        far = far.minimum(&other);
+    }
+    reduction.apply(&(&near - &far).add_f64(margin).relu())
 }
 
 /// `1 - cos(a, b)` for pairs that are alike (`y = 1`), and `max(0, cos(a, b) - margin)` for those

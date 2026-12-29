@@ -2,7 +2,7 @@
 //! and resumed, and with a process that fails. On every device, or those of `FORJA_TEST_DEVICES`.
 
 use forja::nn::{Dropout, Linear, Module, Param};
-use forja::optim::{AdamW, Plateau, Schedule};
+use forja::optim::{AdamW, Optimizer, Plateau, Schedule};
 use forja::parallel::DataParallel;
 use forja::process::Group;
 use forja::{Device, Rng, Status, Tensor, io, loss};
@@ -288,19 +288,32 @@ impl Observer for StopAt {
 
 #[test]
 fn an_interrupted_group_ends_with_the_same_bits() {
-    let name = "an_interrupted_group_ends_with_the_same_bits";
+    interrupted("an_interrupted_group_ends_with_the_same_bits", false);
+}
+
+#[test]
+fn an_interrupted_group_with_a_sharded_optimizer_ends_with_the_same_bits() {
+    let name = "an_interrupted_group_with_a_sharded_optimizer_ends_with_the_same_bits";
+    interrupted(name, true);
+}
+
+fn interrupted(name: &str, sharded: bool) {
     let Some((dir, device, group)) = member() else {
         for id in devices() {
-            spawn(name, &Folder::new("resume").0, &id);
+            spawn(name, &Folder::new(&format!("resume-{sharded}")).0, &id);
         }
         return;
     };
     let rank = group.rank();
     let make = |seed: u64| {
         let model = Net::new(0.3, seed + rank as u64, &device);
-        learner(model, &SHARES[rank..=rank])
+        let learner = learner(model, &SHARES[rank..=rank])
             .processes(group.clone())
-            .unwrap()
+            .unwrap();
+        match sharded {
+            true => learner.shard_optimizer().unwrap(),
+            false => learner,
+        }
     };
     let mut whole = make(1);
     let want = training(&dir.join("whole")).run(&mut whole).unwrap();
@@ -344,16 +357,92 @@ fn an_interrupted_group_ends_with_the_same_bits() {
     );
 }
 
+/// The same bits as with the whole optimizer in every process, the same files, and each loads in the
+/// other.
+#[test]
+fn a_sharded_optimizer_trains_and_saves_as_a_whole_one() {
+    let name = "a_sharded_optimizer_trains_and_saves_as_a_whole_one";
+    let Some((dir, device, group)) = member() else {
+        for id in devices() {
+            spawn(name, &Folder::new("sharded").0, &id);
+        }
+        return;
+    };
+    let rank = group.rank();
+    let whole = || {
+        let model = Net::new(0.3, 1 + rank as u64, &device);
+        learner(model, &SHARES[rank..=rank])
+            .processes(group.clone())
+            .unwrap()
+    };
+    let sharded = || whole().shard_optimizer().unwrap();
+    let (dir_a, dir_b) = (dir.join("whole"), dir.join("sharded"));
+    let (mut a, mut b) = (whole(), sharded());
+    let want = training(&dir_a).run(&mut a).unwrap();
+    let got = training(&dir_b).run(&mut b).unwrap();
+    assert_eq!(got.history, want.history);
+    assert!(
+        bits(&a.model().params()) == bits(&b.model().params()),
+        "other weights"
+    );
+
+    // Every parameter has its state in one process: that of AdamW is 3 tensors.
+    let state = b.optimizer().state();
+    let count = group.sum(&[state.len() as u64]).unwrap()[0] as usize;
+    assert_eq!(count, a.optimizer().state().len());
+    assert!((3..count).contains(&state.len()), "process {rank}");
+
+    group.barrier().unwrap();
+    let file = |dir: &Path| checkpoint_path(dir, EPOCHS);
+    let same = |x: &Path, y: &Path| {
+        let load = |p: &Path| io::load(p, &Device::cpu()).unwrap();
+        let (x, y) = (load(x), load(y));
+        assert_eq!(x.keys().collect::<Vec<_>>(), y.keys().collect::<Vec<_>>());
+        for (name, t) in &x {
+            assert!(t.dtype() == y[name].dtype(), "{name}: other type");
+            assert!(t.to_bytes() == y[name].to_bytes(), "{name}: other bits");
+        }
+    };
+    same(&file(&dir_a), &file(&dir_b));
+    let (mut a, mut b) = (whole(), sharded());
+    a.load(file(&dir_b)).unwrap();
+    b.load(file(&dir_a)).unwrap();
+    assert_eq!(b.optimizer().state().len(), state.len());
+    let (path_a, path_b) = (dir.join("a.safetensors"), dir.join("b.safetensors"));
+    a.save(&path_a, &Default::default()).unwrap();
+    b.save(&path_b, &Default::default()).unwrap();
+    group.barrier().unwrap();
+    same(&path_a, &path_b);
+}
+
+#[test]
+fn sharding_the_optimizer_needs_the_processes() {
+    let learner = learner(Net::new(0.0, 1, &Device::cpu()), &[1]);
+    assert!(matches!(learner.shard_optimizer(), Err(Error::Config(_))));
+}
+
 #[test]
 fn a_process_that_fails_stops_the_others() {
-    let name = "a_process_that_fails_stops_the_others";
+    failing("a_process_that_fails_stops_the_others", false);
+}
+
+#[test]
+fn a_process_that_fails_stops_the_others_of_a_sharded_optimizer() {
+    let name = "a_process_that_fails_stops_the_others_of_a_sharded_optimizer";
+    failing(name, true);
+}
+
+fn failing(name: &str, sharded: bool) {
     let Some((dir, device, group)) = member() else {
-        return spawn(name, &Folder::new("failure").0, "cpu");
+        return spawn(name, &Folder::new(&format!("failure-{sharded}")).0, "cpu");
     };
     let rank = group.rank();
     let mut learner = learner(Net::new(0.0, 1, &device), &[1])
         .processes(group.clone())
         .unwrap();
+    if sharded {
+        learner = learner.shard_optimizer().unwrap();
+    }
     let mut steps = 0;
     learner = learner.edit_grads(move |_, _| {
         steps += 1;

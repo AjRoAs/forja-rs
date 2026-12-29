@@ -95,6 +95,49 @@ fn train_imported_onnx_and_export_updated_weights() {
 }
 
 #[test]
+fn training_initializers_use_the_same_working_precision() {
+    for (_, dev) in devices() {
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            let values = Tensor::from_vec(vec![0.1234, -0.5678], &[2], &dev)
+                .to_dtype(dtype)
+                .to_vec();
+            let mut g = Graph::default();
+            let w = g.add_const(
+                "weight".into(),
+                Const {
+                    dtype,
+                    shape: vec![2],
+                    data: Data::F32(values),
+                },
+            );
+            let out = g.add_value("output".into(), dtype, Some(vec![2]));
+            g.outputs = vec![out];
+            g.nodes.push(Node {
+                op: "Sigmoid".into(),
+                name: "sigmoid".into(),
+                inputs: vec![Some(w)],
+                outputs: vec![out],
+                attrs: BTreeMap::new(),
+            });
+            let frozen = TrainingSession::new(&g, &[], &dev).unwrap();
+            let train = TrainingSession::new(&g, &["weight"], &dev).unwrap();
+            let expected = frozen.run(&[]).unwrap().remove(0);
+            let output = train.run(&[]).unwrap().remove(0);
+            assert_eq!(output.dtype(), DType::F32);
+            assert_eq!(output.to_vec(), expected.to_vec(), "{dtype:?}");
+            let weight = train.params()[0].1.get();
+            let grads = output.sum().backward();
+            let gradient = grads.get(&weight).unwrap();
+            let want = (&expected * &(expected.neg() + 1.0)).to_dtype(dtype);
+            assert_eq!(gradient.dtype(), dtype);
+            for (got, want) in gradient.to_vec().iter().zip(want.to_vec()) {
+                assert!((got - want).abs() < 1e-6, "{dtype:?}: {got} != {want}");
+            }
+        }
+    }
+}
+
+#[test]
 fn training_rejects_unsupported_nodes_and_parameter_inputs() {
     let dev = Device::cpu();
     let mut g = Graph::default();

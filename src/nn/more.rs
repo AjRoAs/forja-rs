@@ -159,7 +159,7 @@ impl BatchNorm {
 
 impl BatchNorm {
     /// Moves the running statistics towards those of a batch.
-    fn follow(&self, mean: &Tensor, var: &Tensor) {
+    pub(super) fn follow(&self, mean: &Tensor, var: &Tensor) {
         let m = self.momentum;
         let blend = |p: &Param, v: &Tensor| p.set(&(&(&p.get().to_float() * (1.0 - m)) + &(v * m)));
         blend(&self.running_mean, mean);

@@ -2,10 +2,10 @@
 
 use crate::{Adaptor, Error, History, LossInput, Result, Snapshot, Split};
 use forja::nn::{Module, ModuleExt, Param};
-use forja::optim::{Optimizer, Plateau, Schedule, clip_grad_norm_unread};
+use forja::optim::{Optimizer, ParameterWiseOptimizer, Plateau, Schedule, clip_grad_norm_unread};
 use forja::parallel::DataParallel;
 use forja::process::Group;
-use forja::{Device, Grads, io};
+use forja::{Device, Grads, Tensor, io};
 use forja_data::Shards;
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -124,6 +124,21 @@ pub(crate) struct Processes {
     before: usize,
     /// The shares of all.
     total: usize,
+    /// The process that steps each parameter, after [`Learner::shard_optimizer`].
+    owners: Option<Vec<usize>>,
+}
+
+/// The parameter that an entry of an optimizer's state is about: that of the longest name that fits,
+/// since one may be called `a` and another `a.b`.
+fn param_of(params: &[(String, Param)], key: &str) -> Option<usize> {
+    let fits = |name: &str| key.strip_prefix(name).is_some_and(|r| r.starts_with('.'));
+    let found = params
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| fits(name));
+    found
+        .max_by_key(|(_, (name, _))| name.len())
+        .map(|(i, _)| i)
 }
 
 const STEP: &str = "learner.step";
@@ -174,8 +189,51 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
         let total = sum(all.len(), 1);
         group.sync(&self.params)?;
         self.model.sync();
-        self.processes = Some(Processes { group, copies, before, total });
+        self.processes = Some(Processes {
+            group,
+            copies,
+            before,
+            total,
+            owners: None,
+        });
         Ok(self)
+    }
+
+    /// Shares out the optimizer among the processes (ZeRO-1): each one steps some whole parameters,
+    /// keeps the state of those alone and sends their new values to the others. With Adam and `n`
+    /// processes the state takes about `1/n` of the memory, if no parameter is most of the model.
+    /// The weights are the same as without it.
+    ///
+    /// Call it after [`Learner::processes`], in all of them. Checkpoints are those of the whole
+    /// optimizer: they load with or without this, and with another number of processes.
+    pub fn shard_optimizer(mut self) -> Result<Self>
+    where
+        O: ParameterWiseOptimizer,
+    {
+        let Some(p) = &mut self.processes else {
+            let why = "shard_optimizer goes after Learner::processes";
+            return Err(Error::Config(why.into()));
+        };
+        p.owners = Some(p.group.share_out(&self.params)?);
+        self.drop_state_of_others()?;
+        Ok(self)
+    }
+
+    /// The group and the process that steps each parameter, after [`Learner::shard_optimizer`].
+    fn sharded(&self) -> Option<(&Group, &[usize])> {
+        let p = self.processes.as_ref()?;
+        Some((&p.group, p.owners.as_deref()?))
+    }
+
+    /// Leaves in the optimizer the state of the parameters that this process steps.
+    fn drop_state_of_others(&mut self) -> Result<()> {
+        if let Some((group, owners)) = self.sharded() {
+            let mut state = self.optimizer.state();
+            let owner = |key: &str| param_of(&self.params, key).map(|i| owners[i]);
+            state.retain(|key, _| owner(key).is_none_or(|o| o == group.rank()));
+            self.optimizer.load_state(&state)?;
+        }
+        Ok(())
     }
 
     /// The group of [`Learner::processes`].
@@ -260,6 +318,7 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
         self.model.into_model()
     }
     /// The optimizer.
+    /// After [`Learner::shard_optimizer`], it has the state of this process alone.
     pub fn optimizer(&self) -> &O {
         &self.optimizer
     }
@@ -348,15 +407,40 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
                 edit(&self.params, &mut grads);
             }
             self.set_rate();
+            // Not through `sharded`, which would borrow the optimizer too.
+            let sharded = self.processes.as_ref();
+            let sharded = sharded.and_then(|p| Some((&p.group, p.owners.as_ref()?)));
+            // Those that some process steps: without a gradient, a parameter stays as it is.
+            let mut stepped = Vec::new();
+            if let Some((group, owners)) = sharded {
+                for ((_, param), &owner) in self.params.iter().zip(owners) {
+                    let leaf = param.get();
+                    if grads.get(&leaf).is_some() {
+                        stepped.push((param, owner));
+                    }
+                    if owner != group.rank() {
+                        grads.remove(&leaf);
+                    }
+                }
+            }
             self.optimizer.step(&grads);
+            if let Some((group, _)) = sharded {
+                for (param, owner) in stepped {
+                    let value = group.broadcast(&param.get(), owner)?;
+                    if owner != group.rank() {
+                        param.set(&value);
+                    }
+                }
+            }
             self.model.sync();
+            Ok::<_, forja::Error>(())
         }));
         step.map_err(|panic| {
             Error::Step(vec![Failure {
                 device: None,
                 message: message(panic),
             }])
-        })?;
+        })??;
         self.steps += 1;
         Ok(true)
     }
@@ -412,7 +496,8 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
 
     /// The tensors and the metadata of a checkpoint, as they are now: training can go on while
     /// [`io::save_with_metadata`] writes them. Batches that have accumulated without a step are
-    /// not part of it. With [`Learner::processes`], all of them have to call it, and get the same.
+    /// not part of it. With [`Learner::processes`], all of them have to call it, and get the same;
+    /// but after [`Learner::shard_optimizer`] only process 0 gets the state of the whole optimizer.
     pub fn snapshot(&self) -> Result<Snapshot> {
         let mut meta = BTreeMap::from([(STEP.to_string(), self.steps.to_string())]);
         if let Some((plateau, ..)) = &self.plateau {
@@ -439,7 +524,37 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
                 }
             }
         }
-        Ok((io::checkpoint_tensors(&self.params, &self.optimizer), meta))
+        let mut tensors = io::checkpoint_tensors(&self.params, &self.optimizer);
+        self.gather_state(&mut tensors)?;
+        Ok((tensors, meta))
+    }
+
+    /// Adds to the tensors of process 0 the optimizer state of the others.
+    fn gather_state(&self, tensors: &mut BTreeMap<String, Tensor>) -> Result<()> {
+        let Some((group, owners)) = self.sharded() else {
+            return Ok(());
+        };
+        let mut own = vec![BTreeMap::new(); owners.len()];
+        for (key, t) in self.optimizer.state() {
+            if let Some(i) = param_of(&self.params, &key) {
+                own[i].insert(key, t);
+            }
+        }
+        // shortcut: every process receives the state of each parameter, one at a time, though only
+        // process 0 keeps it. When saving takes too long, give Group a gather to one process.
+        for (state, &owner) in own.iter().zip(owners) {
+            let bytes = match owner == group.rank() {
+                true => io::to_bytes(state)?,
+                false => Vec::new(),
+            };
+            let all = group.gather_bytes(&bytes)?;
+            if group.rank() == 0 && owner != 0 {
+                let state = io::from_bytes(&all[owner], &Device::cpu())?;
+                // The names of `io::save_checkpoint`.
+                tensors.extend(state.into_iter().map(|(k, t)| (format!("optim.{k}"), t)));
+            }
+        }
+        Ok(())
     }
 
     /// Saves the weights, the optimizer, the step, the plateau and the generators of dropout, with
@@ -499,6 +614,8 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
             self.restore_generators(&before);
             return Err(e.into());
         }
+        // Without talking to the others: `Training` loads in process 0 first.
+        self.drop_state_of_others()?;
         self.model.sync();
         self.steps = steps;
         self.pending = None;

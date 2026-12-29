@@ -87,6 +87,21 @@ pub trait Module {
     fn lora_slot(&mut self) -> Option<&mut dyn LoraTarget> {
         None
     }
+
+    /// Maps a wrapped LoRA weight to the parameter exposed by this module.
+    fn lora_parameter_aliases(&self) -> Vec<(Param, Param)> {
+        Vec::new()
+    }
+
+    /// Whether LoRA may quantize weights in this module and its descendants.
+    fn lora_quantization_supported(&self) -> bool {
+        true
+    }
+
+    /// Whether LoRA adapters in this module and its descendants may be merged in place.
+    fn lora_merge_supported(&self) -> bool {
+        true
+    }
 }
 
 /// A field of a layer in [`submodules!`](crate::submodules): a parameter, a module, or a `Vec` or

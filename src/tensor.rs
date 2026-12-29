@@ -229,6 +229,11 @@ impl Grads {
 
 thread_local!(static NO_GRAD: Cell<bool> = const { Cell::new(false) });
 
+#[cfg(feature = "std")]
+pub(crate) fn grad_enabled() -> bool {
+    !NO_GRAD.get()
+}
+
 /// Runs `f` without recording a graph.
 pub fn no_grad<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
@@ -1759,7 +1764,14 @@ impl Tensor {
         let mut shape = self.0.shape.clone();
         shape[d] = 1;
         if n == 0 {
-            return Tensor::zeros(&shape, self.device()).to_dtype(self.dtype());
+            let zero = Tensor::zeros(&shape, self.device()).to_dtype(self.dtype());
+            return Tensor::rule::<TWICE>(
+                zero.0.buf.clone(),
+                shape,
+                self.dtype(),
+                &[self],
+                |x, _, g| vec![Some(g.expand(x[0].shape()))],
+            );
         }
         let buf = self.reduce_with(Reduce::Sum, outer, n, inner);
         Tensor::rule::<TWICE>(buf, shape, self.dtype(), &[self], |x, _, g| {

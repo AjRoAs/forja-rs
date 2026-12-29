@@ -200,6 +200,31 @@ fn empty_tensors_go_through_every_kind_of_operation() {
 }
 
 #[test]
+fn empty_sum_preserves_gradient_history() {
+    for dev in devices() {
+        for dtype in [DType::F32, DType::F64, DType::F16, DType::BF16] {
+            if !dev.computes(dtype) {
+                continue;
+            }
+            let x = Tensor::zeros(&[2, 0, 3], &dev)
+                .to_dtype(dtype)
+                .requires_grad();
+            let seed = Tensor::ones(&[2, 1, 3], &dev)
+                .to_dtype(dtype)
+                .requires_grad();
+            let y = x.sum_axis(1);
+            assert_eq!(y.to_vec(), vec![0.0; 6]);
+            let first = y.backward_graph_with(&seed).unwrap();
+            let dx = first.get(&x).unwrap();
+            assert_eq!(dx.shape(), x.shape());
+            assert!(dx.is_empty());
+            let second = dx.sum().backward();
+            assert_eq!(second.get(&seed).unwrap().to_vec(), vec![0.0; 6]);
+        }
+    }
+}
+
+#[test]
 fn long_graphs_do_not_overflow_the_stack() {
     let x = Tensor::ones(&[1], &Device::cpu()).requires_grad();
     let mut y = x.clone();

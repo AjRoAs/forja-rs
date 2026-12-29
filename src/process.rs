@@ -44,6 +44,10 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[path = "process_zero.rs"]
+mod zero;
+pub use zero::ShardedOptimizer;
+
 const MAGIC: u64 = 0x666f_726a_6167_7270;
 /// Time to find each other.
 const MEETING: Duration = Duration::from_secs(300);

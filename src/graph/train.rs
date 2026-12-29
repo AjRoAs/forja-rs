@@ -98,7 +98,8 @@ impl TrainingSession {
             .collect()
     }
 
-    /// Executes the graph with autograd enabled.
+    /// Executes the graph with autograd enabled. Floating-point initializers and inputs use the
+    /// same `F32` working precision as the inference session.
     pub fn run(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>> {
         let g = &self.graph;
         if inputs.len() != g.inputs.len() {
@@ -118,7 +119,8 @@ impl TrainingSession {
             })
             .collect();
         for (id, _, p) in &self.parameters {
-            vals[*id] = Some(Slot::Tensor(Val::new(p.get())));
+            let value = p.get().to_dtype(super::ops::working(g.values[*id].dtype));
+            vals[*id] = Some(Slot::Tensor(Val::new(value)));
         }
         for (index, (&id, input)) in g.inputs.iter().zip(inputs).enumerate() {
             let declared = g.input_dims.get(index).map(Vec::as_slice).unwrap_or(&[]);

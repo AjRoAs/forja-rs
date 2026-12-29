@@ -14,6 +14,180 @@ use cases::{Alignments, CASES};
 const FIXTURES: &[u8] = include_bytes!("data/torch_loss.safetensors");
 
 #[test]
+fn multilabel_margin_matches_pytorch() {
+    for dev in devices() {
+        for dtype in [DType::F32, DType::F64] {
+            if dtype == DType::F64 && !dev.computes(dtype) {
+                continue;
+            }
+            let x = Tensor::from_vec(
+                vec![
+                    0.1, 0.2, 0.3, 1.3, 1.0, 0.5, -1.0, 0.0, 0.2, 1.0, -1.0, 0.4, 2.0, 1.0, 0.0,
+                    -1.0,
+                ],
+                &[4, 4],
+                &dev,
+            )
+            .to_dtype(dtype)
+            .requires_grad();
+            let targets = Tensor::from_i32(
+                vec![0, 2, -1, -1, 1, 1, -1, -1, -1, 2, -1, -1, 0, 1, 2, 3],
+                &[4, 4],
+                &dev,
+            )
+            .to_dtype(DType::I64);
+            let output = loss::multilabel_margin(&x, &targets, Reduction::None);
+            close(
+                "multilabel margin",
+                &output,
+                &Tensor::from_vec(vec![1.55, 1.0, 0.0, 0.0], &[4], &dev).to_dtype(dtype),
+                1e-6,
+            );
+            let grads = output.sum().backward();
+            close(
+                "multilabel margin gradient",
+                grads.get(&x).unwrap(),
+                &Tensor::from_vec(
+                    vec![
+                        -0.5, 0.5, -0.5, 0.5, 0.5, -1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                        0.0, 0.0,
+                    ],
+                    &[4, 4],
+                    &dev,
+                )
+                .to_dtype(dtype),
+                1e-6,
+            );
+            for (reduction, expected) in [
+                (Reduction::Sum, 2.55),
+                (Reduction::Mean, 0.6375),
+                (Reduction::BatchMean, 0.6375),
+            ] {
+                let result = loss::multilabel_margin(&x, &targets, reduction);
+                assert!(result.shape().is_empty());
+                assert!((result.item() - expected).abs() < 1e-6);
+            }
+            let single_x = x.narrow(0, 0, 1).reshape(&[4]);
+            let single_targets = targets.narrow(0, 0, 1).reshape(&[4]);
+            let single = loss::multilabel_margin(&single_x, &single_targets, Reduction::None);
+            assert!(single.shape().is_empty());
+            assert!((single.item() - 1.55).abs() < 1e-6);
+        }
+        for values in [
+            vec![f32::NAN, 0.0, 1.0],
+            vec![f32::INFINITY, f32::INFINITY, 2.0],
+            vec![0.0, 0.0, -1.0],
+        ] {
+            let x = Tensor::from_vec(values.clone(), &[3], &dev).requires_grad();
+            let targets = Tensor::from_i32(vec![0, -1, -1], &[3], &dev);
+            let y = loss::multilabel_margin(&x, &targets, Reduction::None);
+            let expected = if values[0] == 0.0 { 1.0 / 3.0 } else { 0.0 };
+            assert!((y.item() - expected).abs() < 1e-6);
+            let grad = y.backward().get(&x).unwrap().to_vec();
+            let expected = if values[0] == 0.0 {
+                vec![-1.0 / 3.0, 1.0 / 3.0, 0.0]
+            } else {
+                vec![0.0; 3]
+            };
+            assert!(grad.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6));
+        }
+        let empty = Tensor::zeros(&[0, 3], &dev).requires_grad();
+        let targets = Tensor::from_i32(vec![], &[0, 3], &dev);
+        assert_eq!(
+            loss::multilabel_margin(&empty, &targets, Reduction::None).shape(),
+            [0]
+        );
+        for reduction in [Reduction::Sum, Reduction::Mean] {
+            let y = loss::multilabel_margin(&empty, &targets, reduction);
+            assert_eq!(y.item(), 0.0);
+            assert!(y.backward().get(&empty).is_some_and(Tensor::is_empty));
+        }
+    }
+}
+
+#[test]
+fn multilabel_margin_rejects_invalid_targets_even_after_padding() {
+    let dev = Device::cpu();
+    let x = Tensor::zeros(&[3], &dev);
+    for values in [vec![0, -1, 3], vec![-1, -2, -1]] {
+        let targets = Tensor::from_i32(values, &[3], &dev);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loss::multilabel_margin(&x, &targets, Reduction::None)
+            }))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn multilabel_soft_margin_and_custom_triplet_match_pytorch() {
+    for dev in devices() {
+        let x = Tensor::from_vec(vec![1., -2., 0.5, 0.2, 3., -4.], &[2, 3], &dev).requires_grad();
+        let target = Tensor::from_vec(vec![1., 0., 1., 0., 1., 0.], &[2, 3], &dev);
+        let weight = Tensor::from_vec(vec![1., 2., 0.5], &[3], &dev);
+        let y = loss::multilabel_soft_margin(&x, &target, Some(&weight), Reduction::None);
+        close(
+            "multilabel soft margin",
+            &y,
+            &Tensor::from_vec(vec![0.26805207, 0.30146286], &[2], &dev),
+            1e-6,
+        );
+        let grads = y.sum().backward();
+        close(
+            "multilabel soft margin gradient",
+            grads.get(&x).unwrap(),
+            &Tensor::from_vec(
+                vec![
+                    -0.08964714,
+                    0.079468615,
+                    -0.06292345,
+                    0.18327801,
+                    -0.03161725,
+                    0.0029977018,
+                ],
+                &[2, 3],
+                &dev,
+            ),
+            1e-6,
+        );
+        let single = loss::multilabel_soft_margin(
+            &x.narrow(0, 0, 1).reshape(&[3]),
+            &target.narrow(0, 0, 1).reshape(&[3]),
+            Some(&weight),
+            Reduction::None,
+        );
+        assert!(single.shape().is_empty());
+
+        let a = Tensor::from_vec(vec![0.2, 0.5, 1., 2.], &[2, 2], &dev).requires_grad();
+        let p = Tensor::from_vec(vec![0.3, 1., 2., 2.1], &[2, 2], &dev).requires_grad();
+        let n = Tensor::from_vec(vec![0.4, 1.5, 2.2, 2.4], &[2, 2], &dev).requires_grad();
+        let distance = |x: &Tensor, y: &Tensor| (x - y).abs().sum_axis(-1).squeeze(&[-1]);
+        let y =
+            loss::triplet_margin_with_distance(&a, &p, &n, distance, 1.0, true, Reduction::None);
+        close(
+            "custom triplet",
+            &y,
+            &Tensor::from_vec(vec![1., 1.6], &[2], &dev),
+            1e-6,
+        );
+        let grads = y.sum().backward();
+        for (x, expected) in [
+            (&a, vec![-1., -1., -1., -1.]),
+            (&p, vec![2., 2., 2., 2.]),
+            (&n, vec![-1., -1., -1., -1.]),
+        ] {
+            close(
+                "custom triplet gradient",
+                grads.get(x).unwrap(),
+                &Tensor::from_vec(expected, &[2, 2], &dev),
+                1e-6,
+            );
+        }
+    }
+}
+
+#[test]
 fn indexed_cross_entropy_backward() {
     let grad = |y: &Tensor, x: &Tensor| y.sum().backward().get(x).unwrap().to_vec();
     for dev in devices() {

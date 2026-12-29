@@ -1031,6 +1031,26 @@ Ejemplo de todas, con el mismo modelo: `cargo run --release --example parallel -
 - **Mismos pesos en todos,** bit a bit, con dispositivos del mismo tipo. Con tipos distintos cada uno redondea a su manera: `Training` los iguala al final de cada época, y en un bucle propio hay que llamar a `Group::sync`.
 - **Con `forja-train`:** cada proceso lee solo su parte de los datos, las métricas son las de todos, y el proceso 0 escribe los archivos, en una carpeta que todos puedan leer.
 
+**Estado del optimizador entre procesos (ZeRO-1).** Con `forja-train` basta una llamada:
+
+```rust,ignore
+let learner = Learner::new(model, optimizer).processes(group)?.shard_optimizer()?;
+```
+
+El checkpoint es un solo archivo, igual que sin repartir: se carga con reparto o sin él, y con otro número de procesos. El recorte de gradientes, la acumulación y la reanudación funcionan igual. Al guardar, el estado de cada parámetro pasa por todos los procesos, aunque solo lo conserva el 0. Con tres procesos en una misma tarjeta da los mismos pesos y el mismo checkpoint, bit a bit, que sin repartir en CUDA, OpenCL y `gpu:0`, y también en CPU; falta HIP.
+
+En un bucle propio, `process::ShardedOptimizer` asigna parámetros completos a cada proceso (ZeRO-1). Todos mantienen el modelo y los gradientes; cada uno guarda y actualiza solo su parte del estado y difunde los pesos actualizados. La comparación con AdamW y la reanudación se han comprobado en CPU con cuatro procesos, también con un lote local vacío; falta probarlo en GPU.
+
+```rust,ignore
+group.sync(&model.params())?;
+let mut optim = ShardedOptimizer::new(group.clone(), model.params(), |p| AdamW::new(p, 0.001, 0.01))?;
+let mut grads = loss.backward();
+optim.step(&mut grads, local_batch_size)?;
+let my_state = optim.local_state()?; // guardar una partición por rank
+```
+
+Todos los procesos deben llamar a `new`, `step` y `load_local_state` en el mismo orden y con la misma configuración. Para reanudar, restaurar el modelo, la configuración, las tasas y los generadores, y cargar colectivamente la partición de cada rank. No admite cambiar el número de procesos, ni la forma, tipo o congelación de los parámetros durante la ejecución; no divide un parámetro entre procesos. Solo admite optimizadores con actualizaciones independientes por parámetro, no L-BFGS ni `Groups` (tampoco con `forja-train`), y no solapa comunicación y backward. Tras un error de comunicación durante el paso, descartar el grupo y reanudar desde el checkpoint.
+
 **Qué está probado:**
 
 | | Estado |

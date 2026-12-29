@@ -138,6 +138,1179 @@ fn names(params: &[(String, Param)]) -> Vec<&str> {
 }
 
 #[test]
+fn adaptive_softmax_matches_pytorch() {
+    for dev in devices() {
+        let layer =
+            nn::AdaptiveLogSoftmaxWithLoss::new(4, 7, &[2, 5], 2.0, true, &mut Rng::new(1), &dev);
+        let params = layer.params();
+        assert_eq!(
+            names(&params),
+            vec![
+                "head.weight",
+                "head.bias",
+                "tail.0.0.weight",
+                "tail.0.1.weight",
+                "tail.1.0.weight",
+                "tail.1.1.weight"
+            ]
+        );
+        for (i, (_, p)) in params.iter().enumerate() {
+            let shape = p.get().shape().to_vec();
+            let len = p.get().len();
+            let values = (0..len)
+                .map(|j| (j as f32 - len as f32 / 2.0) * 0.07 + (i + 1) as f32 * 0.025)
+                .collect();
+            p.set(&Tensor::from_vec(values, &shape, &dev));
+        }
+        let x = Tensor::from_vec(
+            vec![
+                0.2, -0.4, 0.5, 0.7, 1.0, 0.1, -0.3, 0.2, -0.5, 0.4, 0.6, -0.2, 0.7, -0.8, 0.2, 0.3,
+            ],
+            &[4, 4],
+            &dev,
+        )
+        .requires_grad();
+        let target = Tensor::from_i32(vec![0, 2, 4, 6], &[4], &dev).to_dtype(DType::I64);
+        let result = layer.forward_loss(&x, &target);
+        close(
+            "adaptive softmax output",
+            &result.output,
+            &Tensor::from_vec(
+                vec![-1.9865682, -2.3690283, -2.4086063, -1.8260331],
+                &[4],
+                &dev,
+            ),
+        );
+        assert!((result.loss.item() - 2.1475592).abs() < 1e-5);
+        let log_prob = layer.log_prob(&x);
+        close(
+            "adaptive softmax log probabilities",
+            &log_prob,
+            &Tensor::from_vec(
+                vec![
+                    -1.9865682, -1.6365682, -2.4203022, -2.3855822, -2.350862, -1.635824,
+                    -1.6236439, -1.9865682, -1.6365683, -2.3690283, -2.3852682, -2.4015083,
+                    -1.6294354, -1.6299953, -1.6320674, -1.4780674, -2.4368863, -2.4227462,
+                    -2.4086063, -1.8655096, -1.8609246, -1.6799005, -1.4979005, -2.417035,
+                    -2.414515, -2.411995, -1.8280632, -1.8260331,
+                ],
+                &[4, 7],
+                &dev,
+            ),
+        );
+        assert_eq!(layer.predict(&x).to_vec_i32(), [6, 5, 1, 1]);
+        let grads = result.loss.backward();
+        close(
+            "adaptive softmax input gradient",
+            grads.get(&x).unwrap(),
+            &Tensor::from_vec(
+                vec![
+                    0.13460952,
+                    0.13460952,
+                    0.13460952,
+                    0.13460952,
+                    -0.00989122,
+                    -0.00504426,
+                    -0.00019731,
+                    0.00464963,
+                    -0.01710762,
+                    -0.02196143,
+                    -0.02681524,
+                    -0.03166905,
+                    -0.08909148,
+                    -0.08970336,
+                    -0.09031525,
+                    -0.09092711,
+                ],
+                &[4, 4],
+                &dev,
+            ),
+        );
+        for (name, expected) in [
+            (
+                "head.weight",
+                vec![
+                    -0.00067232,
+                    0.07198659,
+                    -0.07949337,
+                    -0.1399346,
+                    0.06901415,
+                    -0.03651054,
+                    0.05512401,
+                    0.04916158,
+                    -0.02845052,
+                    -0.17275773,
+                    -0.00786987,
+                    0.06896375,
+                    -0.0398913,
+                    0.13728167,
+                    0.03223923,
+                    0.02180927,
+                ],
+            ),
+            (
+                "head.bias",
+                vec![-0.08593798, 0.21024273, -0.22832055, 0.10401577],
+            ),
+            (
+                "tail.0.0.weight",
+                vec![
+                    0.05195612,
+                    -0.01040592,
+                    -0.03118837,
+                    0.01385823,
+                    0.05195612,
+                    -0.01040592,
+                    -0.03118837,
+                    0.01385823,
+                ],
+            ),
+            (
+                "tail.0.1.weight",
+                vec![
+                    0.03342967,
+                    -0.00595580,
+                    -0.01579027,
+                    0.01454055,
+                    -0.0176394,
+                    -0.00858475,
+                ],
+            ),
+            (
+                "tail.1.0.weight",
+                vec![-0.00611878, 0.00699289, -0.00174822, -0.00262234],
+            ),
+            ("tail.1.1.weight", vec![0.00362132, -0.00362132]),
+        ] {
+            let p = &params.iter().find(|(n, _)| n == name).unwrap().1;
+            close(
+                name,
+                grads.get(&p.get()).unwrap(),
+                &Tensor::from_vec(expected, p.get().shape(), &dev),
+            );
+        }
+        let single = layer.forward_loss(
+            &x.narrow(0, 0, 1).reshape(&[4]),
+            &target.narrow(0, 0, 1).reshape(&[]),
+        );
+        assert!(single.output.shape().is_empty());
+        assert!((single.output.item() + 1.9865682).abs() < 1e-5);
+        assert!((single.loss.item() - 1.9865682).abs() < 1e-5);
+        let only_head =
+            layer.forward_loss(&x.narrow(0, 0, 1), &Tensor::from_i32(vec![1], &[1], &dev));
+        let grads = only_head.loss.backward();
+        for (_, p) in params.iter().filter(|(name, _)| name.starts_with("tail.")) {
+            assert!(grads.get(&p.get()).is_none());
+        }
+        let empty = Tensor::zeros(&[0, 4], &dev).requires_grad();
+        let empty_target = Tensor::from_i32(vec![], &[0], &dev);
+        let empty_result = layer.forward_loss(&empty, &empty_target);
+        assert_eq!(empty_result.output.shape(), [0]);
+        assert!(empty_result.loss.item().is_nan());
+        assert_eq!(layer.log_prob(&empty).shape(), [0, 7]);
+        assert_eq!(layer.predict(&empty).shape(), [0]);
+        let empty_grads = empty_result.loss.backward();
+        assert!(empty_grads.get(&empty).is_some_and(Tensor::is_empty));
+        assert!(
+            empty_grads
+                .get(&layer.head.weight.get())
+                .unwrap()
+                .to_vec()
+                .iter()
+                .all(|&x| x == 0.0)
+        );
+        assert!(
+            empty_grads
+                .get(&layer.head.bias.as_ref().unwrap().get())
+                .unwrap()
+                .to_vec()
+                .iter()
+                .all(|&x| x == 0.0)
+        );
+        for tail in &layer.tail {
+            assert!(empty_grads.get(&tail.projection.weight.get()).is_none());
+            assert!(empty_grads.get(&tail.output.weight.get()).is_none());
+        }
+        let mut optimizer = forja::optim::Sgd::new(params, 0.1, 0.0);
+        for expected in [2.1475592, 2.1252658, 2.1036448, 2.082657] {
+            let result = layer.forward_loss(&x, &target);
+            assert!((result.loss.item() - expected).abs() < 1e-5);
+            optimizer.step(&result.loss.backward());
+        }
+        assert!((layer.forward_loss(&x, &target).loss.item() - 2.0622656).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn adaptive_softmax_preserves_floating_type() {
+    let dev = Device::cpu();
+    for (dtype, expected, tolerance) in [
+        (
+            DType::F16,
+            vec![-1.9863281, -2.3671875, -2.4101563, -1.8261719],
+            0.006,
+        ),
+        (
+            DType::BF16,
+            vec![-1.984375, -2.375, -2.40625, -1.828125],
+            0.04,
+        ),
+        (
+            DType::F64,
+            vec![-1.9865682, -2.3690284, -2.4086063, -1.8260332],
+            1e-6,
+        ),
+    ] {
+        let layer =
+            nn::AdaptiveLogSoftmaxWithLoss::new(4, 7, &[2, 5], 2.0, true, &mut Rng::new(1), &dev);
+        for (i, (_, p)) in layer.params().iter().enumerate() {
+            p.convert(dtype);
+            let shape = p.get().shape().to_vec();
+            let len = p.get().len();
+            let values = (0..len)
+                .map(|j| (j as f32 - len as f32 / 2.0) * 0.07 + (i + 1) as f32 * 0.025)
+                .collect();
+            p.set(&Tensor::from_vec(values, &shape, &dev));
+        }
+        let x = Tensor::from_vec(
+            vec![
+                0.2, -0.4, 0.5, 0.7, 1.0, 0.1, -0.3, 0.2, -0.5, 0.4, 0.6, -0.2, 0.7, -0.8, 0.2, 0.3,
+            ],
+            &[4, 4],
+            &dev,
+        )
+        .to_dtype(dtype)
+        .requires_grad();
+        let target = Tensor::from_i32(vec![0, 2, 4, 6], &[4], &dev);
+        let result = layer.forward_loss(&x, &target);
+        assert_eq!(result.output.dtype(), dtype);
+        let actual = result.output.to_vec();
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(&a, b)| (a - b).abs() < tolerance),
+            "{dtype:?}: {actual:?}"
+        );
+        let grad = result.loss.backward();
+        assert_eq!(grad.get(&x).unwrap().dtype(), dtype);
+    }
+}
+
+#[test]
+fn adaptive_softmax_rejects_invalid_configuration_and_targets() {
+    let dev = Device::cpu();
+    for cutoffs in [vec![], vec![0], vec![2, 2], vec![2, 7]] {
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                nn::AdaptiveLogSoftmaxWithLoss::new(
+                    4,
+                    7,
+                    &cutoffs,
+                    2.0,
+                    false,
+                    &mut Rng::new(1),
+                    &dev,
+                )
+            }))
+            .is_err()
+        );
+    }
+    let layer =
+        nn::AdaptiveLogSoftmaxWithLoss::new(4, 7, &[2, 5], 2.0, false, &mut Rng::new(1), &dev);
+    let x = Tensor::zeros(&[1, 4], &dev);
+    for target in [-1, 7] {
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                layer.forward_loss(&x, &Tensor::from_i32(vec![target], &[1], &dev))
+            }))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::type_complexity)]
+fn fractional_max_pool_matches_pytorch() {
+    let cases: Vec<(Vec<usize>, Vec<usize>, Vec<usize>, Vec<f32>, Vec<i32>)> = vec![
+        (
+            vec![2, 2, 6, 7],
+            vec![2, 3],
+            vec![3, 3],
+            vec![0.1, 0.9, 0.9, 0.1, 0.3, 0.7, 0.8, 0.2],
+            vec![
+                8, 11, 11, 22, 16, 19, 30, 30, 33, 2, 2, 13, 16, 16, 27, 35, 38, 32, 7, 4, 4, 21,
+                18, 18, 29, 32, 32, 1, 9, 12, 23, 23, 26, 37, 37, 34,
+            ],
+        ),
+        (
+            vec![1, 1, 5, 6, 7],
+            vec![2, 2, 2],
+            vec![2, 3, 3],
+            vec![0.1, 0.9, 0.3],
+            vec![
+                8, 11, 55, 22, 66, 69, 77, 80, 33, 127, 171, 174, 182, 185, 152, 196, 199, 160,
+            ],
+        ),
+    ];
+    for dev in devices() {
+        for (shape, kernel, output, samples, expected_indices) in &cases {
+            let len: usize = shape.iter().product();
+            let values: Vec<f32> = (0..len)
+                .map(|i| ((i * 17 % 47) as f32 - 23.) / 7.)
+                .collect();
+            let x = Tensor::from_vec(values.clone(), shape, &dev).requires_grad();
+            let samples =
+                Tensor::from_vec(samples.clone(), &[shape[0], shape[1], kernel.len()], &dev);
+            let (y, indices) = nn::fractional_max_pool_with_samples(&x, kernel, output, &samples);
+            assert_eq!(indices.to_vec_i32(), *expected_indices);
+            let plane: usize = shape[2..].iter().product();
+            let per_plane: usize = output.iter().product();
+            let mut expected_grad = vec![0.; len];
+            let mut expected_values = Vec::new();
+            for (i, &index) in expected_indices.iter().enumerate() {
+                let position = i / per_plane * plane + index as usize;
+                expected_values.push(values[position]);
+                expected_grad[position] += 1.;
+            }
+            close(
+                "fractional pool",
+                &y,
+                &Tensor::from_vec(expected_values, y.shape(), &dev),
+            );
+            let grads = y.sum().backward();
+            close(
+                "fractional pool gradient",
+                grads.get(&x).unwrap(),
+                &Tensor::from_vec(expected_grad, shape, &dev),
+            );
+        }
+        for rank in [2, 3] {
+            let shape = if rank == 2 {
+                vec![1, 1, 4, 4]
+            } else {
+                vec![1, 1, 4, 4, 4]
+            };
+            let mut values = vec![0.; shape.iter().product()];
+            values[0] = f32::NAN;
+            values[1] = f32::NAN;
+            let x = Tensor::from_vec(values, &shape, &dev).requires_grad();
+            let samples = Tensor::zeros(&[1, 1, rank], &dev);
+            let (y, indices) =
+                nn::fractional_max_pool_with_samples(&x, &vec![2; rank], &vec![2; rank], &samples);
+            assert!(y.to_vec()[0].is_nan());
+            assert_eq!(indices.to_vec_i32()[0], 1);
+            let grads = y.sum().backward();
+            assert_eq!(grads.get(&x).unwrap().to_vec()[..2], [0., 1.]);
+        }
+    }
+}
+
+#[test]
+fn fractional_pool_restores_rng_and_validates_geometry() {
+    for dev in devices() {
+        let pool = nn::FractionalMaxPool::new(
+            vec![2, 2],
+            nn::FractionalPoolOutput::Ratio(vec![0.5, 0.5]),
+            &mut Rng::new(4),
+        );
+        let x = Tensor::from_vec((0..72).map(|x| x as f32).collect(), &[2, 6, 6], &dev);
+        let state = pool.rng_states();
+        let (y, i) = pool.forward_with_indices(&x);
+        pool.set_rng_states(&state).unwrap();
+        let (again, j) = pool.forward_with_indices(&x);
+        assert_eq!(y.to_vec(), again.to_vec());
+        assert_eq!(i.to_vec_i32(), j.to_vec_i32());
+        assert_eq!(y.shape(), &[2, 3, 3]);
+        let bad = Tensor::zeros(&[2, 1, 1], &dev);
+        let state = pool.rng_states();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.forward(&bad)));
+        assert!(result.is_err());
+        assert_eq!(pool.rng_states(), state);
+    }
+}
+
+#[test]
+#[allow(clippy::type_complexity)]
+fn fractional_pool_double_and_single_output() {
+    let cases: Vec<(Vec<usize>, Vec<usize>, Vec<usize>, Vec<f64>, Vec<i32>)> = vec![
+        (
+            vec![1, 7, 9],
+            vec![2, 2],
+            vec![4, 4],
+            vec![0.25, 0.75],
+            vec![9, 2, 14, 7, 19, 21, 14, 26, 28, 38, 33, 35, 45, 57, 50, 52],
+        ),
+        (
+            vec![1, 1, 6, 7, 8],
+            vec![2, 3, 2],
+            vec![2, 3, 3],
+            vec![0.25, 0.75, 0.4],
+            vec![
+                57, 19, 7, 81, 19, 38, 88, 100, 38, 224, 236, 286, 305, 243, 255, 329, 267, 262,
+            ],
+        ),
+    ];
+    for dev in devices() {
+        if !dev.computes(DType::F64) {
+            continue;
+        }
+        for (shape, kernel, output, samples, expected) in &cases {
+            let len: usize = shape.iter().product();
+            let values: Vec<f64> = (0..len)
+                .map(|i| ((i * 13 % 31) as f64 - 15.) / 5.)
+                .collect();
+            let x = Tensor::from_f64(values.clone(), shape, &dev).requires_grad();
+            let samples = Tensor::from_f64(samples.clone(), &[1, 1, kernel.len()], &dev);
+            let (y, indices) = nn::fractional_max_pool_with_samples(&x, kernel, output, &samples);
+            assert_eq!(y.dtype(), DType::F64);
+            assert_eq!(indices.to_vec_i32(), *expected);
+            for (got, &idx) in y.to_vec_f64().iter().zip(expected) {
+                assert!((*got - values[idx as usize]).abs() < 1e-12);
+            }
+            let mut grad = vec![0.; len];
+            for &idx in expected {
+                grad[idx as usize] += 1.;
+            }
+            assert_eq!(y.sum().backward().get(&x).unwrap().to_vec_f64(), grad);
+        }
+        let x = Tensor::from_f64(vec![1.; 16], &[1, 4, 4], &dev).requires_grad();
+        let samples = Tensor::from_f64(vec![0.2, 0.9], &[1, 1, 2], &dev);
+        let (y, idx) = nn::fractional_max_pool_with_samples(&x, &[2, 2], &[1, 1], &samples);
+        assert_eq!(idx.to_vec_i32(), [10]);
+        let grad = y.sum().backward().get(&x).unwrap().to_vec_f64();
+        assert_eq!(grad[10], 1.);
+        assert_eq!(grad.iter().sum::<f64>(), 1.);
+    }
+}
+
+#[test]
+fn spectral_norm_matches_pytorch_and_resumes() {
+    for dev in devices() {
+        let linear = Linear::new(3, 2, false, &mut Rng::new(1), &dev);
+        let mut layer = nn::SpectralNorm::new(linear, "weight", 0, 1, 1e-12, &mut Rng::new(2));
+        layer.original.set(&Tensor::from_vec(
+            vec![1., 2., -1., 0.5, -1., 3.],
+            &[2, 3],
+            &dev,
+        ));
+        layer.u.set(&Tensor::from_vec(vec![0.6, 0.8], &[2], &dev));
+        layer
+            .v
+            .set(&Tensor::from_vec(vec![0.6, 0., 0.8], &[3], &dev));
+        assert_eq!(
+            names(&layer.params()),
+            vec!["weight_orig", "weight_u", "weight_v"]
+        );
+        assert!(!layer.u.requires_grad() && !layer.v.requires_grad());
+        let x = Tensor::from_vec(vec![1., -2., 0.5, -1., 0.25, 2.], &[2, 3], &dev).requires_grad();
+        let loss_weights = Tensor::from_vec(vec![1., 2., -1., 0.5], &[2, 2], &dev);
+        let y0 = layer.forward(&x);
+        close(
+            "spectral step 0",
+            &y0,
+            &Tensor::from_vec(
+                vec![-1.3348476, 1.5255401, -0.9534626, 2.0022717],
+                &[2, 2],
+                &dev,
+            ),
+        );
+        let grad0 = (&y0 * &loss_weights).sum().backward();
+        close(
+            "spectral gradient 0",
+            grad0.get(&layer.original.get()).unwrap(),
+            &Tensor::from_vec(
+                vec![
+                    0.76277006,
+                    -0.8581163,
+                    -0.5720776,
+                    -0.09534627,
+                    -1.7448366,
+                    -0.4385928,
+                ],
+                &[2, 3],
+                &dev,
+            ),
+        );
+        close(
+            "spectral u",
+            &layer.u.get(),
+            &Tensor::from_vec(vec![0., 1.], &[2], &dev),
+        );
+        close(
+            "spectral v",
+            &layer.v.get(),
+            &Tensor::from_vec(vec![0.47673127, 0.19069251, 0.85811627], &[3], &dev),
+        );
+        let linear = Linear::new(3, 2, false, &mut Rng::new(9), &dev);
+        let resumed = nn::SpectralNorm::new(linear, "weight", 0, 1, 1e-12, &mut Rng::new(10));
+        resumed.copy_params_from(&layer);
+        let y1 = layer.forward(&x);
+        assert_eq!(y1.to_vec(), resumed.forward(&x).to_vec());
+        close(
+            "spectral step 1",
+            &y1,
+            &Tensor::from_vec(
+                vec![-1.000997, 1.1439965, -0.71499777, 1.5014955],
+                &[2, 2],
+                &dev,
+            ),
+        );
+        let both = (&(&y0 + &y1) * &loss_weights).sum().backward();
+        close(
+            "spectral retained graph",
+            both.get(&layer.original.get()).unwrap(),
+            &Tensor::from_vec(
+                vec![
+                    1.3841941, -1.6004659, -0.7045216, 0.22107148, -2.6279213, -0.5420802,
+                ],
+                &[2, 3],
+                &dev,
+            ),
+        );
+        layer.eval();
+        let u = layer.u.get().to_vec();
+        let v = layer.v.get().to_vec();
+        close("spectral eval", &layer.forward(&x), &y1);
+        assert_eq!(layer.u.get().to_vec(), u);
+        assert_eq!(layer.v.get().to_vec(), v);
+        let inner = layer.into_inner();
+        close("materialized spectral weight", &inner.forward(&x), &y1);
+    }
+}
+
+#[test]
+fn spectral_norm_lora_and_removal_preserve_behavior() {
+    for dev in devices() {
+        let mut rng = Rng::new(4);
+        let linear = Linear::new(3, 2, false, &mut rng, &dev);
+        let mut layer = nn::SpectralNorm::new(linear, "weight", 0, 1, 1e-12, &mut rng);
+        layer.eval();
+        let x = Tensor::from_vec(vec![1., -2., 0.5], &[1, 3], &dev);
+        let before = layer.forward(&x);
+        let mut config = LoraConfig::new(1, 1.0);
+        config.target = ParamGroup::names(&["inner.weight"]);
+        assert_eq!(nn::apply_lora(&mut layer, &config, &mut rng), 1);
+        close("spectral LoRA initial", &layer.forward(&x), &before);
+        let adapters = nn::lora_params(layer.params());
+        assert_eq!(adapters.len(), 2);
+        adapters
+            .iter()
+            .find(|(n, _)| n == "lora_B.weight")
+            .unwrap()
+            .1
+            .set(&Tensor::from_vec(vec![0.3, -0.2], &[2, 1], &dev));
+        let adapted = layer.forward(&x);
+        assert!(
+            adapted
+                .check_close(&before, Tolerance::absolute(1e-4))
+                .is_err()
+        );
+        let grads = adapted.sum().backward();
+        assert!(grads.get(&layer.original.get()).is_none());
+        for (_, p) in &adapters {
+            assert!(grads.get(&p.get()).is_some());
+        }
+        let mut optimizer = forja::optim::Sgd::new(adapters, 0.05, 0.0);
+        optimizer.step(&grads);
+        let trained = layer.forward(&x);
+        assert!(
+            trained
+                .check_close(&adapted, Tolerance::absolute(1e-4))
+                .is_err()
+        );
+        let adapted = trained;
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            nn::merge_lora(&mut layer);
+        }));
+        assert!(rejected.is_err());
+        assert_eq!(nn::lora_params(layer.params()).len(), 2);
+        close("rejected spectral merge", &layer.forward(&x), &adapted);
+        let mut inner = layer.into_inner();
+        assert!(!inner.weight.requires_grad());
+        nn::merge_lora(&mut inner);
+        assert!(nn::lora_params(inner.params()).is_empty());
+        close("materialized spectral LoRA", &inner.forward(&x), &adapted);
+    }
+}
+
+#[test]
+fn spectral_norm_rejects_lora_quantization_before_changes() {
+    let dev = Device::cpu();
+    let mut rng = Rng::new(5);
+    let linear = Linear::new(4, 4, false, &mut rng, &dev);
+    let mut layer = nn::SpectralNorm::new(linear, "weight", 0, 1, 1e-12, &mut rng);
+    let mut config = LoraConfig::new(1, 1.0);
+    config.quantize = Some(DType::Q4_0);
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        nn::apply_lora(&mut layer, &config, &mut rng);
+    }));
+    assert!(rejected.is_err());
+    assert!(layer.original.requires_grad());
+    assert!(nn::lora_params(layer.params()).is_empty());
+    assert!(
+        layer
+            .forward(&Tensor::ones(&[1, 4], &dev))
+            .to_vec()
+            .iter()
+            .all(|v| v.is_finite())
+    );
+}
+
+#[test]
+fn spectral_norm_lora_selects_the_exposed_parameter_by_identity() {
+    let dev = Device::cpu();
+    let mut rng = Rng::new(8);
+    let linear = Linear::new(2, 2, false, &mut rng, &dev);
+    let mut layer = nn::SpectralNorm::new(linear, "weight", 0, 1, 1e-12, &mut rng);
+    let mut config = LoraConfig::new(1, 1.0);
+    config.target = ParamGroup::of(&layer);
+    assert_eq!(nn::apply_lora(&mut layer, &config, &mut rng), 1);
+    assert_eq!(nn::lora_params(layer.params()).len(), 2);
+}
+
+#[test]
+fn spectral_norm_lora_restrictions_do_not_partially_change_other_layers() {
+    struct Pair {
+        plain: Linear,
+        spectral: nn::SpectralNorm<Linear>,
+    }
+    impl Module for Pair {
+        fn forward(&self, x: &Tensor) -> Tensor {
+            self.spectral.forward(&self.plain.forward(x))
+        }
+        forja::submodules!(plain, spectral);
+    }
+    let dev = Device::cpu();
+    let mut rng = Rng::new(9);
+    let plain = Linear::new(4, 4, false, &mut rng, &dev);
+    let inner = Linear::new(4, 4, false, &mut rng, &dev);
+    let spectral = nn::SpectralNorm::new(inner, "weight", 0, 1, 1e-12, &mut rng);
+    let mut model = Pair { plain, spectral };
+    model.eval();
+    let x = Tensor::ones(&[1, 4], &dev);
+    let before = model.forward(&x);
+    let mut config = LoraConfig::new(1, 1.0);
+    config.quantize = Some(DType::Q4_0);
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        nn::apply_lora(&mut model, &config, &mut rng);
+    }));
+    assert!(rejected.is_err());
+    assert!(model.plain.weight.quantized().is_none());
+    assert!(model.plain.weight.requires_grad());
+    assert!(nn::lora_params(model.params()).is_empty());
+    close("rejected mixed quantization", &model.forward(&x), &before);
+
+    config.quantize = None;
+    assert_eq!(nn::apply_lora(&mut model, &config, &mut rng), 2);
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        nn::merge_lora(&mut model);
+    }));
+    assert!(rejected.is_err());
+    assert_eq!(nn::lora_params(model.params()).len(), 4);
+    close("rejected mixed merge", &model.forward(&x), &before);
+}
+
+#[test]
+fn spectral_norm_removal_preserves_trainability() {
+    let dev = Device::cpu();
+    let mut rng = Rng::new(6);
+    for frozen in [false, true] {
+        let linear = Linear::new(2, 2, false, &mut rng, &dev);
+        let layer = nn::SpectralNorm::new(linear, "weight", 0, 1, 1e-12, &mut rng);
+        if frozen {
+            layer.freeze();
+        }
+        assert_eq!(layer.into_inner().weight.requires_grad(), !frozen);
+    }
+    let linear = Linear::new(2, 2, false, &mut rng, &dev);
+    linear.weight.set_require_grad(false);
+    let layer = nn::SpectralNorm::new(linear, "weight", 0, 1, 1e-12, &mut rng);
+    layer.unfreeze();
+    assert!(layer.into_inner().weight.requires_grad());
+}
+
+#[test]
+fn spectral_norm_rejects_parameter_name_collisions() {
+    struct Collision {
+        weight: Param,
+        other: Param,
+        name: std::sync::Arc<std::sync::Mutex<String>>,
+    }
+    impl Module for Collision {
+        fn forward(&self, x: &Tensor) -> Tensor {
+            x * &self.weight.get()
+        }
+        fn params(&self) -> Vec<(String, Param)> {
+            vec![
+                ("weight".into(), self.weight.clone()),
+                (self.name.lock().unwrap().clone(), self.other.clone()),
+            ]
+        }
+    }
+    let dev = Device::cpu();
+    for name in ["weight", "weight_orig", "weight_u", "weight_v"] {
+        let weight = Param::new(&Tensor::ones(&[1, 1], &dev));
+        let other = Param::new(&Tensor::ones(&[1, 1], &dev));
+        let inner = Collision {
+            weight,
+            other,
+            name: std::sync::Arc::new(std::sync::Mutex::new(name.into())),
+        };
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            nn::SpectralNorm::new(inner, "weight", 0, 1, 1e-12, &mut Rng::new(1));
+        }));
+        assert!(rejected.is_err(), "{name}");
+    }
+    let name = std::sync::Arc::new(std::sync::Mutex::new("other".to_string()));
+    let inner = Collision {
+        weight: Param::new(&Tensor::ones(&[1, 1], &dev)),
+        other: Param::new(&Tensor::ones(&[1, 1], &dev)),
+        name: name.clone(),
+    };
+    let layer = nn::SpectralNorm::new(inner, "weight", 0, 1, 1e-12, &mut Rng::new(1));
+    *name.lock().unwrap() = "weight_orig".into();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| layer.params())).is_err());
+}
+
+#[test]
+fn spectral_norm_transposed_convolution_axis_matches_pytorch() {
+    for dev in devices() {
+        let conv = nn::ConvTranspose::new(2, 3, &[2], 1, false, &mut Rng::new(1), &dev);
+        let layer = nn::SpectralNorm::new(conv, "weight", 1, 2, 1e-12, &mut Rng::new(2));
+        layer.original.set(&Tensor::from_vec(
+            (1..=12).map(|i| i as f32 / 4. - 1.).collect(),
+            &[2, 3, 2],
+            &dev,
+        ));
+        layer.u.set(&Tensor::from_vec(vec![1., 0., 0.], &[3], &dev));
+        layer
+            .v
+            .set(&Tensor::from_vec(vec![0.5, -0.5, 0.5, 0.5], &[4], &dev));
+        let x = Tensor::from_vec(vec![1., -1., 2., 0.5, 0., -2.], &[1, 2, 3], &dev);
+        let y = layer.forward(&x);
+        close(
+            "spectral transposed convolution",
+            &y,
+            &Tensor::from_vec(
+                vec![
+                    -0.10618229,
+                    0.21236458,
+                    -0.7078819,
+                    -0.84945834,
+                    0.1061823,
+                    0.2831528,
+                    -0.8494584,
+                    -0.84945834,
+                    0.3185469,
+                    0.35394096,
+                    -0.99103475,
+                    -0.84945834,
+                ],
+                &[1, 3, 4],
+                &dev,
+            ),
+        );
+        let grads = y.sum().backward();
+        close(
+            "spectral convolution gradient",
+            grads.get(&layer.original.get()).unwrap(),
+            &Tensor::from_vec(
+                vec![
+                    0.5213416,
+                    0.5728458,
+                    0.49897787,
+                    0.5760987,
+                    0.47661412,
+                    0.5793516,
+                    -0.16066808,
+                    -0.10916394,
+                    -0.029331893,
+                    0.04778889,
+                    0.10200429,
+                    0.20474172,
+                ],
+                &[2, 3, 2],
+                &dev,
+            ),
+        );
+    }
+}
+
+#[test]
+fn alibi_bias_and_cached_attention_match_pytorch() {
+    assert_eq!(nn::alibi_slopes(3), vec![0.0625, 0.00390625, 0.25]);
+    assert_eq!(nn::alibi_slopes(1), vec![0.00390625]);
+    for dev in devices() {
+        let bias = nn::alibi_bias(3, 1, 2, 0, 3, &dev);
+        let expected = vec![
+            -0.0625,
+            0.,
+            0.0625,
+            -0.125,
+            -0.0625,
+            0.,
+            -0.00390625,
+            0.,
+            0.00390625,
+            -0.0078125,
+            -0.00390625,
+            0.,
+            -0.25,
+            0.,
+            0.25,
+            -0.5,
+            -0.25,
+            0.,
+        ];
+        close(
+            "alibi bias",
+            &bias,
+            &Tensor::from_vec(expected, &[1, 3, 2, 3], &dev),
+        );
+        let q = Tensor::from_vec(
+            (0..12).map(|i| i as f32 / 10. - 0.5).collect(),
+            &[1, 3, 2, 2],
+            &dev,
+        )
+        .requires_grad();
+        let k = Tensor::from_vec(
+            (0..18).map(|i| i as f32 / 20. - 0.4).collect(),
+            &[1, 3, 3, 2],
+            &dev,
+        )
+        .requires_grad();
+        let v = Tensor::from_vec(
+            (0..9).map(|i| i as f32 / 5. - 0.7).collect(),
+            &[1, 3, 3, 1],
+            &dev,
+        )
+        .requires_grad();
+        let options = AttentionOptions::causal();
+        let y = nn::attention_with(&q, &k, &v, Some(&bias), &options);
+        close(
+            "alibi attention",
+            &y,
+            &Tensor::from_vec(
+                vec![
+                    -0.600057,
+                    -0.49638116,
+                    -0.00015820935,
+                    0.103348926,
+                    0.61486393,
+                    0.7429394,
+                ],
+                &[1, 3, 2, 1],
+                &dev,
+            ),
+        );
+        let grads = y.sum().backward();
+        close(
+            "alibi q gradient",
+            grads.get(&q).unwrap(),
+            &Tensor::from_vec(
+                vec![
+                    0.003535525,
+                    0.003535527,
+                    0.009424614,
+                    0.009424615,
+                    0.003535525,
+                    0.003535525,
+                    0.009425116,
+                    0.009425118,
+                    0.003457423,
+                    0.003457426,
+                    0.00894062,
+                    0.008940625,
+                ],
+                &[1, 3, 2, 2],
+                &dev,
+            ),
+        );
+        close(
+            "alibi key gradient",
+            grads.get(&k).unwrap(),
+            &Tensor::from_vec(
+                vec![
+                    0.03168667,
+                    0.023481468,
+                    -0.017421842,
+                    -0.013971583,
+                    -0.014264844,
+                    -0.009509896,
+                    -0.001137575,
+                    -0.009346197,
+                    -0.003614442,
+                    -0.000157836,
+                    0.004752018,
+                    0.009504034,
+                    -0.030281799,
+                    -0.037721127,
+                    0.005488287,
+                    0.007968911,
+                    0.02479353,
+                    0.029752236,
+                ],
+                &[1, 3, 3, 2],
+                &dev,
+            ),
+        );
+        close(
+            "alibi value gradient",
+            grads.get(&v).unwrap(),
+            &Tensor::from_vec(
+                vec![
+                    0.8246121, 0.83296657, 0.34242138, 0.8257873, 0.832472, 0.34174064, 0.6574776,
+                    0.8960279, 0.4464944,
+                ],
+                &[1, 3, 3, 1],
+                &dev,
+            ),
+        );
+        let cached_bias = nn::alibi_bias(3, 2, 1, 0, 3, &dev);
+        let cached = nn::attention_with(&q.narrow(2, 1, 1), &k, &v, Some(&cached_bias), &options);
+        close("cached alibi attention", &cached, &y.narrow(2, 1, 1));
+    }
+}
+
+#[test]
+fn embedding_bag_matches_pytorch() {
+    use nn::EmbeddingBagMode::{Max, Mean, Sum};
+    for dev in devices() {
+        let values = vec![
+            7., 7., 7., 1., 4., -1., 2., 4., -2., -3., 0., 5., 1., 1., 1.,
+        ];
+        let indices = Tensor::from_i32(vec![1, 2, 0, 2, 3, 1, 1], &[7], &dev);
+        let offsets = [0, 3, 3, 5, 7];
+        for (mode, expected, gradient) in [
+            (
+                Sum,
+                vec![
+                    2., 6., -2., 0., 0., 0., -1., 4., 3., 2., 8., -2., 0., 0., 0.,
+                ],
+                vec![
+                    0., 0., 0., 3., 3., 3., 1.5, 1.5, 1.5, 1., 1., 1., 0., 0., 0.,
+                ],
+            ),
+            (
+                Mean,
+                vec![
+                    1.5, 4., -1.5, 0., 0., 0., -0.5, 2., 1.5, 1., 4., -1., 0., 0., 0.,
+                ],
+                vec![
+                    0., 0., 0., 1.5, 1.5, 1.5, 1., 1., 1., 0.5, 0.5, 0.5, 0., 0., 0.,
+                ],
+            ),
+            (
+                Max,
+                vec![2., 4., -1., 0., 0., 0., 2., 4., 5., 1., 4., -1., 0., 0., 0.],
+                vec![0., 0., 0., 1., 2., 2., 2., 1., 0., 0., 0., 1., 0., 0., 0.],
+            ),
+        ] {
+            let mut layer = nn::EmbeddingBag::new(5, 3, mode, &mut Rng::new(1), &dev);
+            layer.padding_idx = Some(0);
+            layer
+                .weight
+                .set(&Tensor::from_vec(values.clone(), &[5, 3], &dev));
+            let samples =
+                Tensor::from_vec(vec![1., 0.5, 9., 1., 1., 1., 1.], &[7], &dev).requires_grad();
+            let y = layer.forward_bags(&indices, &offsets, (mode == Sum).then_some(&samples));
+            close(
+                "embedding bag",
+                &y,
+                &Tensor::from_vec(expected, &[5, 3], &dev),
+            );
+            let grads = y.sum().backward();
+            close(
+                "embedding bag gradient",
+                grads.get(&layer.weight.get()).unwrap(),
+                &Tensor::from_vec(gradient, &[5, 3], &dev),
+            );
+            if mode == Sum {
+                close(
+                    "sample weight gradient",
+                    grads.get(&samples).unwrap(),
+                    &Tensor::from_vec(vec![4., 4., 0., 4., 2., 4., 4.], &[7], &dev),
+                );
+            }
+        }
+        let mut layer = nn::EmbeddingBag::new(3, 1, Max, &mut Rng::new(2), &dev);
+        layer.padding_idx = Some(0);
+        layer.weight.set(&Tensor::from_vec(
+            vec![4., 2., f32::NEG_INFINITY],
+            &[3, 1],
+            &dev,
+        ));
+        let padded = Tensor::from_i32(vec![0, 2], &[1, 2], &dev);
+        let out = layer.forward(&padded);
+        assert_eq!(out.to_vec(), vec![f32::NEG_INFINITY]);
+        let grads = out.sum().backward();
+        assert_eq!(
+            grads.get(&layer.weight.get()).unwrap().to_vec(),
+            vec![0., 0., 1.]
+        );
+
+        let all_padding = Tensor::from_i32(vec![0, 0], &[1, 2], &dev);
+        let y = layer.forward(&all_padding);
+        assert_eq!(y.to_vec(), vec![0.]);
+        assert_eq!(
+            y.sum()
+                .backward()
+                .get(&layer.weight.get())
+                .unwrap()
+                .to_vec(),
+            vec![0., 0., 0.]
+        );
+
+        layer.padding_idx = None;
+        layer
+            .weight
+            .set(&Tensor::from_vec(vec![1., f32::NAN, 2.], &[3, 1], &dev));
+        let later_nan = Tensor::from_i32(vec![0, 1], &[1, 2], &dev);
+        assert_eq!(layer.forward(&later_nan).to_vec(), vec![1.]);
+        let first_nan = Tensor::from_i32(vec![1, 0], &[1, 2], &dev);
+        assert!(layer.forward(&first_nan).item().is_nan());
+
+        let mut layer = nn::EmbeddingBag::new(2, 1, Sum, &mut Rng::new(3), &dev);
+        layer.padding_idx = Some(0);
+        layer
+            .weight
+            .set(&Tensor::from_vec(vec![3., 5.], &[2, 1], &dev));
+        let ids = Tensor::from_i32(vec![0, 1], &[2], &dev);
+        let sample = Tensor::from_vec(vec![f32::INFINITY, 2.], &[2], &dev).requires_grad();
+        let y = layer.forward_bags(&ids, &[0], Some(&sample));
+        assert_eq!(y.to_vec(), vec![10.]);
+        let grads = y.sum().backward();
+        assert_eq!(
+            grads.get(&layer.weight.get()).unwrap().to_vec(),
+            vec![0., 2.]
+        );
+        assert_eq!(grads.get(&sample).unwrap().to_vec(), vec![0., 5.]);
+
+        let empty = Tensor::from_i32(vec![], &[0], &dev);
+        let y = layer.forward_bags(&empty, &[0, 0], None);
+        assert_eq!(y.to_vec(), vec![0., 0.]);
+        assert_eq!(
+            y.sum()
+                .backward()
+                .get(&layer.weight.get())
+                .unwrap()
+                .to_vec(),
+            vec![0., 0.]
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "embedding index 4294967296 is out of range")]
+fn embedding_bag_rejects_wide_out_of_range_indices() {
+    let dev = Device::cpu();
+    let layer = nn::EmbeddingBag::new(2, 1, nn::EmbeddingBagMode::Sum, &mut Rng::new(1), &dev);
+    let idx = Tensor::from_bytes(&4294967296i64.to_le_bytes(), &[1], DType::I64, &dev);
+    layer.forward_bags(&idx, &[0], None);
+}
+
+#[test]
+fn channel_shuffle_and_maxout_forward_and_gradients() {
+    for dev in devices() {
+        let x =
+            Tensor::from_vec((0..16).map(|i| i as f32).collect(), &[1, 4, 4], &dev).requires_grad();
+        let y = nn::ChannelShuffle(2).forward(&x);
+        let expected = vec![
+            0., 1., 2., 3., 8., 9., 10., 11., 4., 5., 6., 7., 12., 13., 14., 15.,
+        ];
+        close(
+            "channel shuffle",
+            &y,
+            &Tensor::from_vec(expected.clone(), &[1, 4, 4], &dev),
+        );
+        let weights = Tensor::from_vec((0..16).map(|i| i as f32).collect(), &[1, 4, 4], &dev);
+        let grads = (&y * &weights).sum().backward();
+        close(
+            "channel shuffle gradient",
+            grads.get(&x).unwrap(),
+            &Tensor::from_vec(expected, &[1, 4, 4], &dev),
+        );
+
+        let x = Tensor::from_vec(
+            vec![1., 5., 3., 5., 4., -1., 2., 0., 9., 7., 9., 8.],
+            &[1, 6, 2],
+            &dev,
+        )
+        .requires_grad();
+        let y = nn::Maxout(2).forward(&x);
+        close(
+            "maxout",
+            &y,
+            &Tensor::from_vec(vec![3., 5., 4., 0., 9., 8.], &[1, 3, 2], &dev),
+        );
+        let grads = y.sum().backward();
+        close(
+            "maxout gradient",
+            grads.get(&x).unwrap(),
+            &Tensor::from_vec(
+                vec![0., 1., 1., 0., 1., 0., 0., 1., 1., 0., 0., 1.],
+                &[1, 6, 2],
+                &dev,
+            ),
+        );
+    }
+}
+
+#[test]
+fn alpha_dropout_matches_reference_and_restores_rng() {
+    for dev in devices() {
+        let mut layer = nn::AlphaDropout::new(0.25, &mut Rng::new(17));
+        let x = Tensor::from_vec((0..70).map(|i| (i % 7) as f32 - 3.0).collect(), &[70], &dev)
+            .requires_grad();
+        let state = layer.rng_states();
+        let y = layer.forward(&x);
+        layer.set_rng_states(&state).unwrap();
+        assert_eq!(y.to_vec(), layer.forward(&x).to_vec());
+        let grads = y.sum().backward();
+        let g = grads.get(&x).unwrap().to_vec();
+        let actual = y.to_vec();
+        let retained = [
+            -2.2205923,
+            -1.3533344,
+            -0.48607653,
+            0.3811814,
+            1.2484393,
+            2.1156971,
+            2.9829552,
+        ];
+        assert!(g.contains(&0.0) && g.iter().any(|&v| v > 0.0));
+        assert_eq!((actual.len(), g.len()), (70, 70));
+        for (i, (&a, &d)) in actual.iter().zip(&g).enumerate() {
+            let expected = if d == 0.0 {
+                -1.1435442
+            } else {
+                retained[i % 7]
+            };
+            assert!((a - expected).abs() < 2e-6);
+            assert!(d == 0.0 || (d - 0.8672579).abs() < 2e-6);
+        }
+        layer.eval();
+        assert_eq!(layer.forward(&x).to_vec(), x.to_vec());
+        let zero = nn::AlphaDropout::new(0.0, &mut Rng::new(1));
+        assert_eq!(zero.forward(&x).to_vec(), x.to_vec());
+        let one = nn::AlphaDropout::new(1.0, &mut Rng::new(1));
+        let all_zero = one.forward(&x);
+        assert!(all_zero.to_vec().iter().all(|&v| v == 0.0));
+        assert!(
+            all_zero
+                .sum()
+                .backward()
+                .get(&x)
+                .unwrap()
+                .to_vec()
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+    }
+}
+
+#[test]
 fn activations() {
     let cases: &[(&str, Activation)] = &[
         ("celu", Activation::Celu(0.7)),
