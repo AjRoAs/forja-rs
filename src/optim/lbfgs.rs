@@ -17,12 +17,17 @@ use std::collections::BTreeMap;
 /// Every iteration reads some numbers back from the device, so it does not run in a browser's
 /// WebGPU.
 pub struct Lbfgs {
+    /// The length of each step, or the first one that the line search tries.
     pub lr: f32,
+    /// Most iterations per [`Lbfgs::minimize`].
     pub max_iter: usize,
     /// Most evaluations of the loss per [`Lbfgs::minimize`]; `max_iter * 5 / 4` if `None`.
     pub max_eval: Option<usize>,
+    /// Stops when no gradient is larger than this.
     pub tolerance_grad: f32,
+    /// Stops when neither the parameters nor the loss change by more than this.
     pub tolerance_change: f32,
+    /// How many past steps approximate the curvature.
     pub history_size: usize,
     /// Choose each step's length with a strong Wolfe line search instead of using `lr`.
     pub strong_wolfe: bool,

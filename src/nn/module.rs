@@ -37,7 +37,11 @@ use super::{LoraTarget, Param, ParamGroup};
 use crate::{Device, Error, Result, Rng, Tensor};
 use std::sync::{Arc, Mutex, PoisonError};
 
+/// A layer or a model: a function of a tensor with parameters. [`submodules!`](crate::submodules)
+/// writes `params` and `children` from a list of fields, and [`ModuleExt`] adds what every module
+/// can do.
 pub trait Module {
+    /// The output for `x`, recorded for the gradients.
     fn forward(&self, x: &Tensor) -> Tensor;
 
     /// Parameters with dotted names.
@@ -88,8 +92,11 @@ pub trait Module {
 /// A field of a layer in [`submodules!`](crate::submodules): a parameter, a module, or a `Vec` or
 /// `Option` of modules.
 pub trait Submodule {
+    /// Adds the parameters to `out`, with `name` in front of theirs.
     fn named_params(&self, name: &str, out: &mut Vec<(String, Param)>);
+    /// Adds the modules to `out`, called `name` or, in a list, `name.0`, `name.1`...
     fn named_children<'a>(&'a self, name: &str, out: &mut Vec<(String, &'a dyn Module)>);
+    /// The same, to change them.
     fn named_children_mut<'a>(
         &'a mut self,
         name: &str,
@@ -257,18 +264,23 @@ pub trait ModuleExt: Module {
     fn copy_params_from(&self, other: &dyn Module);
     /// With `false`, no parameter of `group` gets a gradient: see [`Param::set_require_grad`].
     fn set_require_grad_group(&self, group: &ParamGroup, require_grad: bool);
+    /// [`ModuleExt::set_require_grad_group`] of all the parameters.
     fn set_require_grad(&self, require_grad: bool) {
         self.set_require_grad_group(&ParamGroup::all(), require_grad);
     }
+    /// Stops training every parameter. They cost nothing in the backward pass.
     fn freeze(&self) {
         self.set_require_grad(false);
     }
+    /// Trains every parameter again.
     fn unfreeze(&self) {
         self.set_require_grad(true);
     }
+    /// Stops training the parameters of `group`.
     fn freeze_group(&self, group: &ParamGroup) {
         self.set_require_grad_group(group, false);
     }
+    /// Trains the parameters of `group` again.
     fn unfreeze_group(&self, group: &ParamGroup) {
         self.set_require_grad_group(group, true);
     }
@@ -380,11 +392,14 @@ struct Entry {
 /// What replaces one weight: the new trainable tensors with their names, and the function that
 /// makes the weight from them (in that order).
 pub struct Reparameterization {
+    /// The new tensors with their names, which the optimizer sees instead of the weight.
     pub sources: Vec<(String, Tensor)>,
+    /// The weight from those tensors, in their order.
     pub rebuild: Rebuild,
 }
 
 impl Reparameterization {
+    /// `rebuild` runs every time the weight is read, so its gradients reach `sources`.
     pub fn new(
         sources: Vec<(&str, Tensor)>,
         rebuild: impl Fn(&[Tensor]) -> Tensor + Send + Sync + 'static,

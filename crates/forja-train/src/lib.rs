@@ -65,6 +65,8 @@
 //! # }
 //! ```
 
+#![warn(missing_docs)]
+
 mod checkpoint;
 mod evaluator;
 mod history;
@@ -103,10 +105,14 @@ pub use training::{Report, Start, Training, display};
 #[cfg(feature = "tui")]
 pub use tui::Tui;
 
+/// Why a training could not go on.
 #[derive(Debug)]
 pub enum Error {
+    /// A file that could not be read or written.
     Io(std::io::Error),
+    /// An error of forja, such as a device without memory.
     Forja(forja::Error),
+    /// An error reading the data.
     Data(forja_data::Error),
     /// The model, its backward pass or the optimizer panicked, on one or several devices: out of
     /// memory, wrong shapes and so on.
@@ -155,4 +161,5 @@ impl From<forja_data::Error> for Error {
     }
 }
 
+/// A result with the [`Error`] of this crate.
 pub type Result<T> = std::result::Result<T, Error>;

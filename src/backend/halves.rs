@@ -11,12 +11,16 @@ use std::prelude::v1::*;
 /// tensor, which it multiplies, and the operation on two tensors is one of [`Small::TWO`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Small {
+    /// A function of one tensor.
     Unary(Unary),
+    /// A curve with its constants, or its slope times a gradient.
     Curve(Bent),
+    /// An operation on two tensors, one of [`Small::TWO`].
     Binary(Binary),
 }
 
 impl Small {
+    /// The operations on two tensors that these kernels have.
     pub const TWO: [Binary; 6] = [
         Binary::Add,
         Binary::Sub,

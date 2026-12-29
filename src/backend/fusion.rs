@@ -158,6 +158,7 @@ pub enum Fusion {
 pub struct Counts {
     /// Kernels that ran several operations, and how many operations those were.
     pub kernels: usize,
+    /// Operations that ran in those kernels.
     pub fused: usize,
     /// Operations that waited and then ran alone.
     pub single: usize,
@@ -216,6 +217,7 @@ impl Fuser {
         let old = self.mode.swap(mode as u8, Ordering::Relaxed);
         [Fusion::Off, Fusion::On, Fusion::Wait][old as usize]
     }
+    /// What has run since the device was opened.
     pub fn counts(&self) -> Counts {
         *lock(&self.running)
     }

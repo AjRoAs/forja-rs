@@ -13,15 +13,22 @@ use std::f64::consts::PI;
 /// How a fractional source position picks its pixel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Nearest {
+    /// To the nearest one; halfway, down.
     RoundPreferFloor,
+    /// To the nearest one; halfway, up.
     RoundPreferCeil,
+    /// To the one before.
     Floor,
+    /// To the one after.
     Ceil,
 }
 
+/// How [`Tensor::resize`] makes a value from its neighbours.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Interpolation {
+    /// Takes one of them.
     Nearest(Nearest),
+    /// In proportion to how near each of the two neighbours of an axis is: bilinear on images.
     Linear,
     /// Keys' cubic convolution with parameter `a`: -0.75 in ONNX and PyTorch, -0.5 in PIL.
     Cubic(f32),
@@ -49,18 +56,23 @@ pub enum Coordinates {
     TfCropAndResize(f32, f32),
 }
 
+/// Options of [`Tensor::resize`], with the names of ONNX `Resize`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Resize {
+    /// How a value comes from its neighbours.
     pub mode: Interpolation,
+    /// Where each output samples the input.
     pub coordinates: Coordinates,
     /// Widens every filter but the nearest one when shrinking, so every input counts.
     pub antialias: bool,
     /// Gives no weight to positions outside the input; otherwise the edge repeats.
     pub exclude_outside: bool,
+    /// What [`Coordinates::TfCropAndResize`] gives outside the input.
     pub extrapolation: f32,
 }
 
 impl Resize {
+    /// Without antialias, and repeating the edge.
     pub fn new(mode: Interpolation, coordinates: Coordinates) -> Resize {
         Resize { mode, coordinates, antialias: false, exclude_outside: false, extrapolation: 0.0 }
     }

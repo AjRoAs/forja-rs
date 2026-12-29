@@ -19,11 +19,13 @@ impl Tensor {
         })
     }
 
+    /// The sine, in radians.
     pub fn sin(&self) -> Tensor {
         self.unary_rule::<TWICE>(Unary::Sin, |x, _, g| {
             x.times_slope(Curve::SinSlope, [0.0; 3], g).unwrap_or_else(|| g * &x.cos())
         })
     }
+    /// The cosine, in radians.
     pub fn cos(&self) -> Tensor {
         self.unary_rule::<TWICE>(Unary::Cos, |x, _, g| {
             x.times_slope(Curve::CosSlope, [0.0; 3], g).unwrap_or_else(|| (g * &x.sin()).neg())
@@ -48,6 +50,7 @@ impl Tensor {
         }
         self.unary_rule::<TWICE>(Unary::Floor, |_, _, g| g * 0.0)
     }
+    /// The smallest integer that is not below `x`. Its gradient is 0.
     pub fn ceil(&self) -> Tensor {
         self.curved(Curve::Ceil, None, &[], |x| x.neg().floor().neg())
     }
@@ -88,6 +91,7 @@ impl Tensor {
             (&pos - &neg).to_dtype(x.result())
         })
     }
+    /// `1 / x`.
     pub fn recip(&self) -> Tensor {
         &Tensor::full(1.0, &[], self.device()).to_dtype(self.result()) / self
     }
@@ -110,6 +114,7 @@ impl Tensor {
     pub fn softplus(&self) -> Tensor {
         self.softplus_with(1.0, 709.0)
     }
+    /// `x` where it is positive, else `slope * x`.
     pub fn leaky_relu(&self, slope: f32) -> Tensor {
         self.curved(Curve::LeakyRelu, Some(Curve::LeakyReluSlope), &[slope.into()], |x| {
             &x.relu() - &(&x.neg().relu() * slope)
@@ -128,11 +133,13 @@ impl Tensor {
             (&(x * alpha) + beta).clamp(0.0, 1.0)
         })
     }
+    /// `x * clamp(x / 6 + 0.5, 0, 1)`.
     pub fn hard_swish(&self) -> Tensor {
         self.curved(Curve::HardSwish, Some(Curve::HardSwishSlope), &[], |x| {
             x * &(x.mul_f64(1.0 / 6.0) + 0.5).clamp(0.0, 1.0)
         })
     }
+    /// `x * tanh(softplus(x))`.
     pub fn mish(&self) -> Tensor {
         self.curved(Curve::Mish, Some(Curve::MishSlope), &[], |x| x * &x.softplus().tanh())
     }
@@ -142,6 +149,7 @@ impl Tensor {
     pub fn maximum(&self, rhs: impl Operand) -> Tensor {
         self.extremum(&rhs.operand(self), Binary::Max)
     }
+    /// Elementwise minimum, with the rules of [`Tensor::maximum`].
     pub fn minimum(&self, rhs: impl Operand) -> Tensor {
         self.extremum(&rhs.operand(self), Binary::Min)
     }
@@ -341,6 +349,7 @@ impl Tensor {
         }
         axes.iter().fold(self.clone(), |t, &a| t.sum_axis(a))
     }
+    /// Mean over several axes, each kept with size 1.
     pub fn mean_axes(&self, axes: &[isize]) -> Tensor {
         if let Some((x, d)) = self.joined_axes(axes) {
             return x.mean_axis(d as isize).reshape(&self.reduced(axes));
@@ -428,6 +437,7 @@ impl Tensor {
     pub fn argmax_axis(&self, axis: isize) -> Tensor {
         self.arg_extreme(axis, false)
     }
+    /// Index of the first minimum along `axis`: see [`Tensor::argmax_axis`].
     pub fn argmin_axis(&self, axis: isize) -> Tensor {
         self.arg_extreme(axis, true)
     }

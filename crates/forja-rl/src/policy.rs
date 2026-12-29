@@ -42,14 +42,19 @@ pub fn load_state(params: &[(String, Param)], state: &PolicyState) -> forja::Res
 /// An action with what there is to say about the decision, such as the exploration rate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionContext<A, C> {
+    /// What to do.
     pub action: A,
+    /// What there is to say about it.
     pub context: C,
 }
 
 /// Maps a batch of observations to actions.
 pub trait Policy: Send + 'static {
+    /// What the policy sees.
     type Observation: Clone + Send + 'static;
+    /// What it decides.
     type Action: Clone + Send + 'static;
+    /// What it tells about each decision; `()` for nothing.
     type Context: Clone + Send + 'static;
 
     /// The parameters of the distribution of the actions of each observation, `[n, ..]`: values,
@@ -68,6 +73,7 @@ pub trait Policy: Send + 'static {
     /// stays.
     fn update(&mut self, state: PolicyState);
 
+    /// The parameters, for [`Policy::update`] of a copy.
     fn state(&self) -> PolicyState;
 
     /// Moves to the device where it will act.
@@ -79,6 +85,7 @@ pub trait Policy: Send + 'static {
 
 /// Trains a policy from batches of past transitions.
 pub trait PolicyLearner {
+    /// The policy that it trains.
     type Policy: Policy<Observation: Batchable<Batch: Send>, Action: Batchable<Batch: Send>>;
     /// What a training step tells the metrics.
     type Output;

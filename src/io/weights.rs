@@ -315,6 +315,7 @@ impl Weights {
             .map_or(&self.device, |p| p.device_of(name))
     }
 
+    /// The device that tensors are read to, unless a placement says another.
     pub fn device(&self) -> &Device {
         &self.device
     }
@@ -425,6 +426,7 @@ impl Weights {
         self.names.keys().map(String::as_str)
     }
 
+    /// Whether there is a tensor called `name`, after [`Weights::remap`].
     pub fn contains(&self, name: &str) -> bool {
         self.names.contains_key(name)
     }

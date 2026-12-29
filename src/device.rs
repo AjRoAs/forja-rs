@@ -12,15 +12,20 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[derive(Clone)]
 pub struct Device(pub(crate) Arc<dyn Backend>);
 
+/// What kind of hardware a device is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
+    /// The processor of the host.
     Cpu,
+    /// A card with memory of its own.
     DiscreteGpu,
+    /// A GPU that shares the memory of the host.
     IntegratedGpu,
     /// A GPU whose API does not say which of the two it is.
     Gpu,
     /// A graphics API implemented on the CPU.
     SoftwareGpu,
+    /// A neural processing unit, or another accelerator of its kind.
     Npu,
 }
 
@@ -36,12 +41,16 @@ pub enum Status {
     DetectedOnly,
 }
 
+/// A device that [`Device::list`] found, without opening it.
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
     /// Argument for [`Device::open`]. One GPU appears once per API that reaches it.
     pub id: String,
+    /// What kind of hardware it is.
     pub kind: DeviceKind,
+    /// Its name, to show.
     pub name: String,
+    /// How far the backend that reaches it has been checked.
     pub status: Status,
     /// `0000:01:00.0`, for a card whose API tells. See [`Device::physical`].
     pub pci: Option<String>,
@@ -68,6 +77,7 @@ pub struct MemoryUsage {
 /// Memory of a device, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceMemory {
+    /// All of it, used or not.
     pub total: u64,
     /// What this process can still allocate, discounting what others use.
     pub free: u64,
@@ -147,6 +157,7 @@ impl Device {
         &*self.0
     }
 
+    /// The CPU. It is always there, and all the calls give the same device.
     pub fn cpu() -> Device {
         static CPU: OnceLock<Device> = OnceLock::new();
         CPU.get_or_init(|| Device(Arc::new(Cpu))).clone()
@@ -426,6 +437,8 @@ impl Device {
         out
     }
 
+    /// The name of the device and of the API that reaches it, to show. [`Device::id`] is the one to
+    /// open it by.
     pub fn name(&self) -> String {
         self.0.name()
     }

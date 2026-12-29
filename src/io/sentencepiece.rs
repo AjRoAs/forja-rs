@@ -10,20 +10,28 @@ use std::prelude::v1::*;
 /// What a piece is, with the numbers of SentencePiece.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PieceKind {
+    /// Text.
     Normal = 1,
+    /// What stands for text that no piece covers.
     Unknown = 2,
+    /// A mark such as the end of a text, which never comes from the text itself.
     Control = 3,
+    /// Text that is always one piece.
     UserDefined = 4,
+    /// A place in the list without a use.
     Unused = 5,
     /// `<0x0A>`: a byte that no other piece covers.
     Byte = 6,
 }
 
+/// One entry of the vocabulary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Piece {
+    /// The text, with `▁` for a space.
     pub text: String,
     /// The pieces with the highest score are joined first.
     pub score: f32,
+    /// What kind of entry it is.
     pub kind: PieceKind,
 }
 

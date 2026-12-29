@@ -7,6 +7,26 @@
 //!
 //! Sources with dependencies are behind features: `vision`, `audio`, `text`, `sqlite`, `network`,
 //! `parquet`, `huggingface` and `datasets` (`full` for all of them).
+//!
+//! ```
+//! use forja::{Device, Tensor};
+//! use forja_data::{DataLoader, InMemory, Transform};
+//!
+//! let squares = InMemory::new((0..10).collect::<Vec<i32>>()).map(|x| (x * x) as f32);
+//! let to_tensor = |items: Vec<f32>, device: &Device| {
+//!     let n = items.len();
+//!     Tensor::from_vec(items, &[n], device)
+//! };
+//! let loader = DataLoader::builder(to_tensor).batch_size(4).shuffle(7).build(squares);
+//! let mut sizes = Vec::new();
+//! for batch in loader.iter() {
+//!     sizes.push(batch?.len());
+//! }
+//! assert_eq!(sizes, [4, 4, 2]);
+//! # Ok::<(), forja_data::Error>(())
+//! ```
+
+#![warn(missing_docs)]
 
 mod dataset;
 mod files;
@@ -43,16 +63,22 @@ pub use transform::{
     Concat, Mapped, Selection, SizeConfig, Sliced, Transform, Windows, iota, shuffled_indices,
 };
 
+/// Why data could not be read.
 #[derive(Debug)]
 pub enum Error {
+    /// A file that could not be read or written.
     Io(std::io::Error),
     /// Data that cannot be read as what it should be.
     Format(String),
     /// A download failed or did not match its checksum.
     Download(String),
+    /// SQLite refused an operation.
     Sql(String),
+    /// An item that is not there.
     OutOfBounds {
+        /// What was asked for.
         index: usize,
+        /// How many items there are.
         len: usize,
     },
 }
@@ -94,6 +120,7 @@ impl From<serde_json::Error> for Error {
     }
 }
 
+/// A result with the [`Error`] of this crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Joins `relative`, a name read from untrusted data, to `root`, or fails if it could leave it.

@@ -558,6 +558,7 @@ pub struct Rnnt {
     pub blank: usize,
     /// Whether the input already is the logarithm of probabilities, instead of logits.
     pub log_probs: bool,
+    /// Whether to give the loss of each sequence or to join them.
     pub reduction: Reduction,
 }
 

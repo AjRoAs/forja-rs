@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 /// How far a run is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Position {
+    /// Which data it is going through.
     pub split: Split,
     /// From 1; 0 in an evaluation.
     pub epoch: usize,
@@ -26,6 +27,7 @@ pub struct Position {
 }
 
 impl Position {
+    /// The start of an epoch, with `total` items to come.
     pub fn new(split: Split, epoch: usize, epochs: usize, total: usize) -> Position {
         Position {
             split,
@@ -41,11 +43,17 @@ impl Position {
 /// The value of a metric in one batch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BatchRow {
+    /// From 1; 0 in an evaluation.
     pub epoch: usize,
+    /// Which data the batch comes from.
     pub split: Split,
+    /// Batches of the split so far, this one included.
     pub iteration: usize,
+    /// Optimizer steps since the training began.
     pub step: usize,
+    /// The name of the metric.
     pub metric: Arc<str>,
+    /// Its value in the batch.
     pub value: f64,
     /// How much it counts in the mean of the epoch.
     pub weight: f64,
@@ -54,44 +62,61 @@ pub struct BatchRow {
 /// The value of a metric over the split so far.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Running {
+    /// The name of the metric.
     pub metric: Arc<str>,
     /// `None` if it is only known at the end of the split.
     pub value: Option<f64>,
+    /// What to show in place of the number, if the metric says so.
     pub text: Option<String>,
 }
 
 /// What an [`Observer`] is told. Batches arrive a few times per second, several at once, because
 /// reading their values one by one would hold the device back.
 pub enum Event<'a> {
+    /// The run begins.
     Start {
+        /// The name of the run, if it has one.
         label: Option<&'a str>,
         /// The first batch of the run; it is not that of epoch 1 if it was resumed.
         at: &'a Position,
+        /// The metrics that it follows.
         metrics: &'a [Info],
+        /// The devices that it runs on.
         devices: &'a [Device],
         /// Values in the model, without repeating shared ones.
         parameters: usize,
         /// Of the epochs before a resumed run.
         history: &'a History,
     },
+    /// An epoch of training or of validation begins.
     SplitStart(&'a Position),
     /// The value of every metric in a batch.
     Batch(&'a [BatchRow]),
     /// The value of every metric over the split so far, after the batches just read.
     Running {
+        /// How far the split is.
         at: &'a Position,
+        /// One value for each metric.
         values: &'a [Running],
     },
+    /// An epoch of training or of validation ends.
     SplitEnd {
+        /// How far the split got.
         at: &'a Position,
+        /// The value of every metric over the split.
         values: &'a [Row],
+        /// How long it took.
         seconds: f64,
     },
     /// A checkpoint is being written to this path.
     Checkpoint(&'a Path),
+    /// Something to tell the user.
     Message(&'a str),
+    /// The run ends.
     End {
+        /// The values of every epoch.
         history: &'a History,
+        /// How long it took.
         seconds: f64,
         /// Why, if it was before the last epoch.
         stopped: Option<&'a str>,
@@ -100,6 +125,7 @@ pub enum Event<'a> {
 
 /// Follows a run: a logger, a panel, a progress bar. An error ends the run.
 pub trait Observer {
+    /// Told in the thread that trains, which waits for it to return.
     fn event(&mut self, event: &Event) -> io::Result<()>;
 }
 
@@ -108,6 +134,7 @@ pub trait Observer {
 pub struct Observers(pub Vec<Box<dyn Observer>>);
 
 impl Observers {
+    /// Tells all of them, up to the first that fails.
     pub fn emit(&mut self, event: &Event) -> Result<()> {
         for o in &mut self.0 {
             o.event(event)?;
@@ -138,6 +165,7 @@ struct Files {
 const BATCHES: &str = "epoch\tsplit\titeration\tstep\tmetric\tvalue\tweight";
 
 impl FileLogger {
+    /// Writes in `directory`, usually the folder of the run.
     pub fn new(directory: impl AsRef<Path>) -> FileLogger {
         FileLogger::named(directory.as_ref(), "epochs.tsv", "batches.tsv")
     }
@@ -288,10 +316,12 @@ impl Files {
 pub struct MemoryLogger(Arc<Mutex<Vec<BatchRow>>>);
 
 impl MemoryLogger {
+    /// Without values.
     pub fn new() -> MemoryLogger {
         MemoryLogger::default()
     }
 
+    /// Every value so far, in the order they were measured.
     pub fn rows(&self) -> Vec<BatchRow> {
         self.0
             .lock()
@@ -344,6 +374,7 @@ impl Default for Plain {
 }
 
 impl Plain {
+    /// Lines on the error output, or one that changes in place if it is a terminal.
     pub fn new() -> Plain {
         Plain::default()
     }

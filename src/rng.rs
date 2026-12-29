@@ -5,6 +5,7 @@ use std::prelude::v1::*;
 pub struct Rng(u64);
 
 impl Rng {
+    /// A generator that always gives the same numbers for the same seed.
     pub fn new(seed: u64) -> Rng {
         Rng(seed)
     }
@@ -13,6 +14,7 @@ impl Rng {
     pub fn state(&self) -> u64 {
         self.0
     }
+    /// 64 random bits.
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -33,6 +35,7 @@ impl Rng {
     pub fn below(&mut self, n: usize) -> usize {
         ((self.next_u64() as u128 * n as u128) >> 64) as usize
     }
+    /// Puts the elements in a random order, all equally likely.
     pub fn shuffle<T>(&mut self, v: &mut [T]) {
         for i in (1..v.len()).rev() {
             v.swap(i, self.below(i + 1));

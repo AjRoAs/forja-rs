@@ -28,8 +28,10 @@ pub struct CartPole {
 }
 
 impl CartPole {
+    /// Steps after which an episode is cut, as in Gymnasium's `CartPole-v1`.
     pub const MAX_STEPS: usize = 500;
 
+    /// An environment at the start of an episode, whose random numbers come from `seed`.
     pub fn new(seed: u64) -> CartPole {
         let mut env = CartPole {
             state: [0.0; 4],

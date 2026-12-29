@@ -95,36 +95,52 @@ pub use crate::failure::caught;
 #[cfg(feature = "std")]
 pub use known::{KnownKernel, known_kernel};
 
+/// A buffer of a device. Only the backend that made it knows what is inside; cloning shares it.
 pub type Buf = Arc<dyn Any + Send + Sync>;
 
 /// What [`Backend::download_async`] returns. It does not borrow the backend or the buffer.
 pub type Download = std::pin::Pin<Box<dyn Future<Output = Result<Vec<u32>>> + Send>>;
 
+/// The operations of [`Backend::unary`], element by element.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Unary {
+    /// `-x`.
     Neg,
+    /// `e^x`.
     Exp,
+    /// The natural logarithm.
     Ln,
+    /// The square root.
     Sqrt,
+    /// The absolute value.
     Abs,
+    /// The hyperbolic tangent.
     Tanh,
+    /// `1 / (1 + e^-x)`.
     Sigmoid,
+    /// `max(x, 0)`.
     Relu,
     /// 1 where x > 0, else 0.
     Step,
     /// Tanh approximation of GELU.
     Gelu,
+    /// The derivative of `Gelu`.
     GeluGrad,
+    /// `x + c`.
     AddScalar(f32),
+    /// `x * c`.
     MulScalar(f32),
     /// x^c for x >= 0.
     PowScalar(f32),
+    /// The sine, in radians.
     Sin,
+    /// The cosine, in radians.
     Cos,
     /// The error function, to about 1e-7.
     Erf,
     /// `1 - erf(x)`, with full relative precision where it is small.
     Erfc,
+    /// The largest integer that is not above `x`.
     Floor,
 }
 
@@ -157,18 +173,26 @@ impl Unary {
     }
 }
 
+/// The operations of [`Backend::binary`], element by element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Binary {
+    /// `a + b`.
     Add,
+    /// `a - b`.
     Sub,
+    /// `a * b`.
     Mul,
+    /// `a / b`.
     Div,
     /// 1 where equal, else 0. The same for the next two.
     Eq,
+    /// 1 where `a < b`, else 0.
     Lt,
+    /// 1 where `a <= b`, else 0.
     Le,
     /// The larger one, or NaN if either is. The same for `Min`.
     Max,
+    /// The smaller one, or NaN if either is.
     Min,
     /// `x^y` as C's `powf`: a negative base needs a whole exponent. Integers wrap around, and with
     /// a negative exponent the result is truncated, 0 for a base of 0.
@@ -183,7 +207,9 @@ pub enum Binary {
     Rem,
     /// Bitwise, only on integers, as the next four.
     And,
+    /// Bitwise or.
     Or,
+    /// Bitwise exclusive or.
     Xor,
     /// `x` shifted left by `y` bits. 0 if `y` is not in `0..32`.
     Shl,
@@ -196,12 +222,16 @@ pub enum Binary {
     Modulo,
 }
 
+/// What [`Backend::reduce`] computes of a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reduce {
+    /// The sum.
     Sum,
     /// NaN if any element is, as `Min`.
     Max,
+    /// The smallest element, or NaN if any is.
     Min,
+    /// The product.
     Prod,
 }
 
@@ -220,7 +250,9 @@ impl Reduce {
 /// What [`Backend::scan`] accumulates. All are associative.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accumulate {
+    /// The sum so far.
     Sum,
+    /// The product so far.
     Prod,
     /// `ln(e^a + e^b)`, only on floats.
     LogSumExp,
@@ -231,9 +263,13 @@ pub enum Accumulate {
 pub struct Scan {
     /// A type the backend computes in.
     pub ty: DType,
+    /// What to accumulate.
     pub op: Accumulate,
+    /// The product of the sizes before the axis.
     pub outer: usize,
+    /// The size of the axis.
     pub n: usize,
+    /// The product of the sizes after the axis.
     pub inner: usize,
     /// Leaves each element out of its own result, so that the first one is what no element gives.
     pub exclusive: bool,
@@ -247,18 +283,26 @@ pub struct Scan {
 pub struct Sort {
     /// `F32`, `I32` or `U32`.
     pub ty: DType,
+    /// How many lines there are.
     pub lines: usize,
+    /// Elements of a line.
     pub n: usize,
+    /// The first place of the sorted line to give.
     pub first: usize,
+    /// How many places to give.
     pub count: usize,
+    /// From the largest to the smallest.
     pub descending: bool,
 }
 
 /// A strided window over a buffer: element `i` is at `offset + sum(i[d] * strides[d])`.
 #[derive(Clone, Debug)]
 pub struct View {
+    /// Where element 0 is, in elements of the buffer.
     pub offset: usize,
+    /// The size of every axis.
     pub sizes: Vec<usize>,
+    /// Elements of the buffer from one position of an axis to the next. 0 repeats.
     pub strides: Vec<usize>,
 }
 
@@ -267,9 +311,11 @@ impl View {
     pub fn whole(len: usize) -> View {
         View { offset: 0, sizes: vec![len], strides: vec![1] }
     }
+    /// Elements that it gives, repeated ones included.
     pub fn len(&self) -> usize {
         self.sizes.iter().product()
     }
+    /// Whether it gives no elements.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -316,30 +362,45 @@ impl View {
 /// Batched product `C[b] = op(A[b]) op(B[b])`, with `C[b]` of `m x n` and `k` the inner size.
 #[derive(Clone, Copy, Debug)]
 pub struct MatMul {
+    /// How many products.
     pub batch: usize,
+    /// Rows of the result.
     pub m: usize,
+    /// The inner size: columns of `op(A)` and rows of `op(B)`.
     pub k: usize,
+    /// Columns of the result.
     pub n: usize,
+    /// Whether `op(A)` is `A` transposed.
     pub ta: bool,
+    /// Whether `op(B)` is `B` transposed.
     pub tb: bool,
 }
 
 /// 2-D sliding windows. The unfolded layout is `[n, lh, lw, c, kh, kw]`.
 #[derive(Clone, Copy, Debug)]
 pub struct Windows {
+    /// Images.
     pub n: usize,
+    /// Channels.
     pub c: usize,
+    /// Height of an image.
     pub h: usize,
+    /// Width of an image.
     pub w: usize,
+    /// Height of a window.
     pub kh: usize,
+    /// Width of a window.
     pub kw: usize,
+    /// From one window to the next, on both axes.
     pub stride: usize,
 }
 
 impl Windows {
+    /// Windows along the height.
     pub fn lh(&self) -> usize {
         (self.h - self.kh) / self.stride + 1
     }
+    /// Windows along the width.
     pub fn lw(&self) -> usize {
         (self.w - self.kw) / self.stride + 1
     }
@@ -350,11 +411,17 @@ impl Windows {
 /// unfolded layout is `[n, l0, l1, l2, c, k0, k1, k2]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fold {
+    /// Size of the batch.
     pub n: usize,
+    /// Channels.
     pub c: usize,
+    /// Size of the input along each spatial axis.
     pub size: [usize; 3],
+    /// Size of a window.
     pub kernel: [usize; 3],
+    /// From one window to the next.
     pub stride: [usize; 3],
+    /// From one element of a window to the next.
     pub dilation: [usize; 3],
 }
 
@@ -376,6 +443,7 @@ impl Fold {
     pub fn len(&self) -> usize {
         self.n * self.c * self.size.iter().product::<usize>()
     }
+    /// Whether the folded buffer has no elements.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -397,14 +465,21 @@ pub enum Pass {
 /// A cross-correlation over up to three spatial axes, unused ones first and of size 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Convolution {
+    /// Size of the batch.
     pub n: usize,
+    /// Channels of the input.
     pub c: usize,
+    /// Channels of the output.
     pub out: usize,
     /// Divides `c` and `out`.
     pub groups: usize,
+    /// Size of the input along each spatial axis, without padding.
     pub size: [usize; 3],
+    /// Size of the kernel.
     pub kernel: [usize; 3],
+    /// From one output to the next, in the input.
     pub stride: [usize; 3],
+    /// From one element of the kernel to the next, in the input.
     pub dilation: [usize; 3],
     /// Zeros before and after each axis.
     pub padding: [(usize, usize); 3],
@@ -517,7 +592,9 @@ impl From<Conv> for Convolution {
 pub struct Taps {
     /// Length of the axis in the input.
     pub input: usize,
+    /// The first position of the input that each output reads.
     pub first: Vec<u32>,
+    /// How many positions each output reads.
     pub taps: usize,
     /// `[first.len(), taps]`.
     pub weights: Vec<f32>,
@@ -543,9 +620,13 @@ impl Taps {
 /// takes those of channel `e / inner % channels`.
 #[derive(Clone, Copy)]
 pub struct Scaling<'a> {
+    /// One multiplier per channel.
     pub scale: &'a Buf,
+    /// What to add afterwards, one value per channel.
     pub shift: Option<&'a Buf>,
+    /// How many channels.
     pub channels: usize,
+    /// Elements of a channel that lie together.
     pub inner: usize,
 }
 
@@ -556,7 +637,9 @@ pub enum NormKind {
     Layer,
     /// `x / sqrt(mean(x^2) + eps)`.
     Rms,
+    /// `e^x / sum(e^x)`.
     Softmax,
+    /// The logarithm of `Softmax`.
     LogSoftmax,
     /// `x / max(sqrt(sum(x^2)), eps)`.
     Unit,
@@ -570,13 +653,19 @@ impl NormKind {
 /// Rows of `[rows, n]` in the type `ty`, normalized into the same type.
 #[derive(Clone, Copy)]
 pub struct RowNorm<'a> {
+    /// Which normalization.
     pub kind: NormKind,
+    /// The type of the rows and of the result.
     pub ty: DType,
+    /// How many rows.
     pub rows: usize,
+    /// Elements of a row.
     pub n: usize,
+    /// The `eps` of the formula, for those that have one.
     pub eps: f32,
     /// What to multiply and then to add at each place of a row, for the first two kinds.
     pub scale: Option<&'a Buf>,
+    /// What to add at each place of a row, after `scale`.
     pub shift: Option<&'a Buf>,
     /// The type of those two: `F32` or `ty`.
     pub weights: DType,
@@ -587,7 +676,9 @@ pub struct RowNorm<'a> {
 pub struct Sequence {
     /// Sequences of each direction.
     pub batch: usize,
+    /// Steps of a sequence.
     pub time: usize,
+    /// Units: the size of the state.
     pub hidden: usize,
     /// From the last step to the first.
     pub reverse: bool,
@@ -599,8 +690,11 @@ pub struct Sequence {
 /// of an LSTM `i, f, g, o`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cell {
+    /// `h = tanh(W x + U h)`: the plain recurrent layer.
     Tanh,
+    /// The gated recurrent unit, with the reset gate after the product, as PyTorch.
     Gru,
+    /// Long short-term memory, without peepholes or projections.
     Lstm,
 }
 
@@ -619,10 +713,13 @@ impl Cell {
 /// those of the second, which runs the other way.
 #[derive(Clone, Copy, Debug)]
 pub struct Recurrence {
+    /// Which cell.
     pub cell: Cell,
     /// Sequences of each direction.
     pub batch: usize,
+    /// Steps of a sequence.
     pub time: usize,
+    /// Units: the size of the state.
     pub hidden: usize,
     /// From the last step to the first.
     pub reverse: bool,
@@ -633,6 +730,7 @@ pub struct Recurrence {
 }
 
 impl Recurrence {
+    /// Sequences of all directions.
     pub fn sequences(&self) -> usize {
         self.batch * self.dirs
     }
@@ -664,9 +762,13 @@ pub type CpuKernel = Arc<dyn Fn(&[&[u32]], &[u32], &mut [u32]) + Send + Sync>;
 /// helpers it calls. The types are WGSL ones: `f32`, `i32` or `u32`.
 #[derive(Clone, Debug)]
 pub struct Wgsl {
+    /// The type of the output.
     pub output: String,
+    /// The type of each input.
     pub inputs: Vec<String>,
+    /// The statements that run for each element.
     pub body: String,
+    /// Functions that `body` calls. Empty without any.
     pub functions: String,
 }
 
@@ -680,10 +782,15 @@ pub struct Wgsl {
 /// or compiles `c` when NVRTC is found (`FORJA_NVRTC_LIB`).
 #[derive(Clone, Default)]
 pub struct Kernel {
+    /// Identifies the compiled kernel.
     pub name: String,
+    /// For the CPU.
     pub cpu: Option<CpuKernel>,
+    /// For the `gpu` backend.
     pub wgsl: Option<Wgsl>,
+    /// C source, for HIP, OpenCL and CUDA with NVRTC.
     pub c: Option<String>,
+    /// Compiled for CUDA, which then does not need NVRTC.
     pub ptx: Option<String>,
 }
 
@@ -707,9 +814,13 @@ impl std::fmt::Debug for Kernel {
 /// entry point `main`; it runs once, when the shader called `name` is first used.
 #[derive(Clone, Copy)]
 pub struct Shader<'a> {
+    /// Identifies the compiled shader.
     pub name: &'a str,
+    /// The type of the output.
     pub output: &'a str,
+    /// The type of each input.
     pub inputs: &'a [&'a str],
+    /// Gives the source, when it is needed.
     pub source: &'a dyn Fn() -> String,
 }
 
@@ -724,21 +835,32 @@ pub(crate) fn halves_pay(rows: usize, k: usize) -> bool {
 /// 2-D cross-correlation of `[n, c, h, w]` with `[out, c, kh, kw]`, zero padded on all four sides.
 #[derive(Clone, Copy, Debug)]
 pub struct Conv {
+    /// Images.
     pub n: usize,
+    /// Channels of the input.
     pub c: usize,
+    /// Height of an image.
     pub h: usize,
+    /// Width of an image.
     pub w: usize,
+    /// Channels of the output.
     pub out: usize,
+    /// Height of the kernel.
     pub kh: usize,
+    /// Width of the kernel.
     pub kw: usize,
+    /// From one output to the next, on both axes.
     pub stride: usize,
+    /// Zeros on each of the four sides.
     pub padding: usize,
 }
 
 impl Conv {
+    /// Height of the output.
     pub fn lh(&self) -> usize {
         (self.h + 2 * self.padding - self.kh) / self.stride + 1
     }
+    /// Width of the output.
     pub fn lw(&self) -> usize {
         (self.w + 2 * self.padding - self.kw) / self.stride + 1
     }
@@ -748,13 +870,19 @@ impl Conv {
 /// the first `tk` rows of every head count: a cache keeps room for more.
 #[derive(Clone, Copy, Debug)]
 pub struct Attention {
+    /// Sequences.
     pub batch: usize,
+    /// Heads of the queries.
     pub heads: usize,
     /// Divides `heads`: query head `h` reads key head `h / (heads / kv_heads)`.
     pub kv_heads: usize,
+    /// Queries of each head.
     pub tq: usize,
+    /// Keys of each head that count.
     pub tk: usize,
+    /// Rows of each key head in the buffer, at least `tk`.
     pub room: usize,
+    /// Values of a query and of a key in one head.
     pub d: usize,
     /// Query `i` sees the keys up to `i + tk - tq`, instead of all.
     pub causal: bool,
@@ -783,15 +911,18 @@ impl Attention {
 pub struct Delta {
     /// Heads of all the sequences.
     pub heads: usize,
+    /// Steps of a sequence.
     pub time: usize,
     /// Values of a key and of a value.
     pub dk: usize,
+    /// Values of a value.
     pub dv: usize,
 }
 
 /// Attention of single queries, each over rows of its own: [`Backend::attention_rows`].
 #[derive(Clone, Copy, Debug)]
 pub struct RowAttention {
+    /// Heads of the queries, of all the sequences.
     pub heads: usize,
     /// Divides `heads`, as in [`Attention`].
     pub kv_heads: usize,
@@ -799,7 +930,9 @@ pub struct RowAttention {
     pub n: usize,
     /// Rows of each key head, of all the sequences together.
     pub room: usize,
+    /// Values of a query and of a key in one head.
     pub d: usize,
+    /// What the scores are multiplied by.
     pub scale: f32,
     /// `F32` or `F16`.
     pub dtype: DType,
@@ -823,7 +956,9 @@ pub enum Places<'a> {
 pub struct RowRope<'a> {
     /// `cos` and `sin`, `[n, pairs]`.
     pub tables: [&'a Buf; 2],
+    /// How many pairs of each head turn; the rest of its values pass unchanged.
     pub pairs: usize,
+    /// Pairs are neighbours, as in [`Rotary`].
     pub interleaved: bool,
     /// Before the normalization, instead of after it.
     pub first: bool,
@@ -832,15 +967,18 @@ pub struct RowRope<'a> {
 /// What [`Backend::attention_step`] computes, all in `F32` except for the cache.
 #[derive(Clone, Copy)]
 pub struct AttentionStep<'a> {
+    /// The sizes, and how the cache is stored.
     pub rows: RowAttention,
     /// Queries `[n, heads * d]`, keys and values `[n, kv_heads * d]` of the new positions, as the
     /// products give them.
     pub qkv: [&'a Buf; 3],
+    /// Which rows of the cache each query reads.
     pub at: Places<'a>,
     /// Added to the three first, each as long as a row.
     pub biases: Option<[&'a Buf; 3]>,
     /// Weights `[d]` and epsilon of the RMSNorm of each query and key head.
     pub norms: Option<([&'a Buf; 2], f32)>,
+    /// How to rotate queries and keys, if they are.
     pub rope: Option<RowRope<'a>>,
 }
 
@@ -848,10 +986,15 @@ pub struct AttentionStep<'a> {
 /// neighbours if `interleaved`, else the first half of `dims` with the second.
 #[derive(Clone, Copy, Debug)]
 pub struct Rotary {
+    /// The product of the sizes before the time axis.
     pub outer: usize,
+    /// Positions.
     pub time: usize,
+    /// Values of a row.
     pub d: usize,
+    /// How many of them turn, from the first on.
     pub dims: usize,
+    /// Whether pairs are neighbours.
     pub interleaved: bool,
 }
 
@@ -865,7 +1008,14 @@ pub(crate) fn hash(text: &str) -> u64 {
 /// Writes the piece of some data that starts at a byte.
 pub type Fill<'a> = &'a mut dyn FnMut(usize, &mut [u8]) -> Result<()>;
 
+/// What a device has to compute. The 13 methods without a body are enough for everything else in
+/// forja: the rest are shorter ways that a backend takes where it can, and what they give up on,
+/// with `None` or `false`, is composed from those 13.
+///
+/// [`Tensor`](crate::Tensor) checks shapes and types before it calls. Buffers are those that the
+/// same backend gave.
 pub trait Backend: Send + Sync {
+    /// The name of the device, to show.
     fn name(&self) -> String;
     /// The backend itself, for one that recognizes others of its kind to copy straight between
     /// them.
@@ -912,6 +1062,7 @@ pub trait Backend: Send + Sync {
     fn clock(&self) -> Option<&dyn crate::profile::Clock> {
         None
     }
+    /// A buffer with these words, which the device keeps.
     fn upload(&self, words: Vec<u32>) -> Buf;
     /// A buffer of `bytes` bytes that `fill` writes in pieces, each given by where it starts and the place for
     /// it, in order. For what comes from a file: it is copied to the device while the next piece is read.
@@ -956,6 +1107,7 @@ pub trait Backend: Send + Sync {
     /// `F32` and `I32`, truncating. Never to a quantized type.
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf;
 
+    /// `op` of the first `len` elements, in `F32`.
     fn unary(&self, op: Unary, a: &Buf, len: usize) -> Buf;
     /// On `F32` or `I32`, which `ty` tells, with a result of the same type. There is no integer
     /// `Div`, and integers wrap around. Broadcasting is expressed with zero strides.
@@ -1026,6 +1178,7 @@ pub trait Backend: Send + Sync {
     fn gather(&self, a: &Buf, view: &View) -> Buf;
     /// Writes a dense buffer through a non-overlapping view into `len` zeros.
     fn scatter(&self, a: &Buf, view: &View, len: usize) -> Buf;
+    /// The matrix product that `d` describes, in `F32`.
     fn matmul(&self, a: &Buf, b: &Buf, d: MatMul) -> Buf;
     /// Rows `idx` of an `[_, width]` matrix.
     fn select(&self, a: &Buf, idx: &[u32], width: usize) -> Buf;
@@ -1083,6 +1236,7 @@ pub trait Backend: Send + Sync {
     fn set_tf32(&self, _on: bool) -> bool {
         false
     }
+    /// Whether [`Backend::set_tf32`] is on.
     fn tf32(&self) -> bool {
         false
     }
@@ -1284,16 +1438,16 @@ pub trait Backend: Send + Sync {
     fn write_rows(&self, _dst: &mut Buf, _src: &Buf, _at: &Buf, _sizes: [usize; 4]) -> bool {
         false
     }
-    /// Attention when each sequence gets one more position, from the products on: the queries, keys and
-    /// values get their biases, normalization and rotation, the keys and values are written to the
-    /// cache `[kv_heads, room, d]` as [`Backend::write_rows`] does, and the result is
-    /// [`Backend::attention_rows`] as `[n, heads * d]`. The values are those of the operations one by
-    /// one. `None`, with nothing written, when somebody else holds the cache or there is no kernel.
     /// Whether [`Backend::attention_step`] takes [`Places::After`] with `n` rows, heads of `d` values and
     /// a cache of that type.
     fn attends_prompts(&self, _n: usize, _d: usize, _cache: DType) -> bool {
         false
     }
+    /// Attention when each sequence gets one more position, from the products on: the queries, keys and
+    /// values get their biases, normalization and rotation, the keys and values are written to the
+    /// cache `[kv_heads, room, d]` as [`Backend::write_rows`] does, and the result is
+    /// [`Backend::attention_rows`] as `[n, heads * d]`. The values are those of the operations one by
+    /// one. `None`, with nothing written, when somebody else holds the cache or there is no kernel.
     fn attention_step(&self, _s: &AttentionStep, _cache: [&mut Buf; 2]) -> Option<Buf> {
         None
     }

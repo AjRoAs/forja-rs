@@ -58,6 +58,7 @@ messages! {
 pub struct Offer {
     /// Its id in the server: `cuda:0`. Empty if it was not opened by one.
     pub id: String,
+    /// Its name in the server, to show.
     pub name: String,
     /// Whether it computes in the memory of the server, as a CPU does.
     pub host: bool,

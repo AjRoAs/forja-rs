@@ -33,9 +33,13 @@ fn bad(why: impl std::fmt::Display) -> Error {
 /// A number stored beside the tensors, such as a step count.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scalar {
+    /// A signed integer.
     Int(i64),
+    /// An unsigned integer.
     UInt(u64),
+    /// A float.
     Float(f64),
+    /// A boolean.
     Bool(bool),
 }
 
@@ -236,11 +240,13 @@ pub struct BurnPack {
 }
 
 impl BurnPack {
+    /// Reads the header of a file. Tensors are read when they are asked for.
     #[cfg(feature = "std")]
     pub fn open(path: impl AsRef<Path>) -> Result<BurnPack> {
         BurnPack::new(Source::open(path.as_ref())?)
     }
 
+    /// The same for the contents of a file.
     pub fn from_bytes(bytes: impl Into<Cow<'static, [u8]>>) -> Result<BurnPack> {
         BurnPack::new(Source::Bytes(bytes.into()))
     }
@@ -384,22 +390,27 @@ impl BurnPack {
         self.tensors.keys().map(String::as_str)
     }
 
+    /// The shape of a tensor, or `None` if there is none of that name.
     pub fn shape(&self, name: &str) -> Option<&[usize]> {
         Some(&self.tensors.get(name)?.shape)
     }
 
+    /// The type of a tensor, or `None` if there is none of that name.
     pub fn dtype(&self, name: &str) -> Option<DType> {
         Some(self.tensors.get(name)?.dtype)
     }
 
+    /// The texts that the file keeps besides the tensors.
     pub fn metadata(&self) -> &BTreeMap<String, String> {
         &self.metadata
     }
 
+    /// The numbers that the file keeps besides the tensors.
     pub fn scalars(&self) -> &BTreeMap<String, Scalar> {
         &self.scalars
     }
 
+    /// Reads one tensor. An error if there is none of that name.
     pub fn tensor(&self, name: &str, device: &Device) -> Result<Tensor> {
         let e = self
             .tensors
@@ -412,6 +423,7 @@ impl BurnPack {
         Ok(Tensor::from_bytes(&bytes, &e.shape, e.dtype, device))
     }
 
+    /// Reads every tensor.
     pub fn load(&self, device: &Device) -> Result<BTreeMap<String, Tensor>> {
         self.tensors
             .keys()

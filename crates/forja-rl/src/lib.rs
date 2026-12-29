@@ -54,6 +54,8 @@
 //! # }
 //! ```
 
+#![warn(missing_docs)]
+
 mod async_policy;
 mod buffer;
 mod cartpole;

@@ -18,9 +18,12 @@ pub enum CausalAlignment {
     TopLeft,
 }
 
+/// What queries see and how scores are computed. The default is plain attention without a mask.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AttentionOptions {
+    /// Whether each query only sees the keys up to its own position.
     pub causal: bool,
+    /// Which position that is, when there are more keys than queries.
     pub alignment: CausalAlignment,
     /// Defaults to `1 / sqrt(d)`.
     pub scale: Option<f32>,
@@ -32,6 +35,7 @@ pub struct AttentionOptions {
 }
 
 impl AttentionOptions {
+    /// The default, but causal.
     pub fn causal() -> AttentionOptions {
         AttentionOptions {
             causal: true,
@@ -78,6 +82,7 @@ pub enum SeqLength {
     Longest,
     /// That of the longest, cut to this.
     Max(usize),
+    /// This length, whatever theirs.
     Fixed(usize),
 }
 
@@ -337,17 +342,25 @@ pub struct CrossCache(Option<(Tensor, Tensor)>);
 
 /// Multi-head attention on `[batch, time, size]`, of a sequence on itself or on a context.
 pub struct MultiHeadAttention {
+    /// Makes the queries.
     pub query: Linear,
+    /// Makes the keys.
     pub key: Linear,
+    /// Makes the values.
     pub value: Linear,
+    /// Joins the heads.
     pub output: Linear,
     /// Applied to the weights while training; 0 unless set.
     pub dropout: Dropout,
+    /// How many heads the queries have.
     pub heads: usize,
     /// Fewer than `heads` in grouped-query attention.
     pub kv_heads: usize,
+    /// Values of a query in one head.
     pub head_dim: usize,
+    /// Uses [`Tensor::quiet_softmax`], with which a query may attend to nothing.
     pub quiet_softmax: bool,
+    /// What queries see, besides the masks given in each call.
     pub options: AttentionOptions,
 }
 
@@ -533,6 +546,7 @@ pub struct PositionalEncoding {
 }
 
 impl PositionalEncoding {
+    /// A table for up to `longest` positions of `size` values, with the base 10000 of the paper.
     pub fn new(longest: usize, size: usize, device: &Device) -> PositionalEncoding {
         PositionalEncoding {
             table: sinusoids(longest, size, 10_000.0, device),

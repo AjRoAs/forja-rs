@@ -15,10 +15,15 @@ pub enum Connectivity {
 /// Pixels of one component and the box around them, whose last row and column are inside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Component {
+    /// How many pixels it has.
     pub area: usize,
+    /// The first column.
     pub left: usize,
+    /// The first row.
     pub top: usize,
+    /// The last column.
     pub right: usize,
+    /// The last row.
     pub bottom: usize,
 }
 
@@ -40,6 +45,7 @@ impl Component {
     }
 }
 
+/// What [`connected_components`] finds.
 pub struct Components {
     /// The number of the component of every pixel, `I32` and shaped as the mask. 0 is the
     /// background; the others count from 1 in every image, in the order of their first pixels.

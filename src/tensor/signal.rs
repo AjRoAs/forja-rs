@@ -511,6 +511,7 @@ impl Tensor {
     pub fn hamming_window(n: usize, periodic: bool, device: &Device) -> Tensor {
         Tensor::cosine_window(n, periodic, &[0.54, -0.46], device)
     }
+    /// Blackman window with the coefficients 0.42, 0.5 and 0.08.
     pub fn blackman_window(n: usize, periodic: bool, device: &Device) -> Tensor {
         Tensor::cosine_window(n, periodic, &[0.42, -0.5, 0.08], device)
     }

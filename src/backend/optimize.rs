@@ -13,33 +13,61 @@ pub(crate) const SOURCE: &str = include_str!("native/optimize.c");
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step {
     /// `w -= lr x`, without state.
-    Plain { lr: f32, decay: f32 },
+    Plain {
+        /// The learning rate.
+        lr: f32,
+        /// What `w` is multiplied by before it is added to the gradient.
+        decay: f32,
+    },
     /// `v = momentum v + gain x`, and `w -= lr v`, or `w -= lr (x + momentum v)` with `nesterov`.
     Momentum {
+        /// The learning rate.
         lr: f32,
+        /// What `w` is multiplied by before it is added to the gradient.
         decay: f32,
+        /// How much of the last update stays.
         momentum: f32,
+        /// How much of the gradient enters: 1 less the dampening.
         gain: f32,
+        /// Looks ahead along the momentum.
         nesterov: bool,
     },
     /// `v += x^2` and `w -= lr x / (sqrt(v) + eps)`.
-    AdaGrad { lr: f32, decay: f32, eps: f32 },
+    AdaGrad {
+        /// The learning rate.
+        lr: f32,
+        /// What `w` is multiplied by before it is added to the gradient.
+        decay: f32,
+        /// Added to the root.
+        eps: f32,
+    },
     /// The same with `v = alpha v + (1 - alpha) x^2`.
     RmsProp {
+        /// The learning rate.
         lr: f32,
+        /// What `w` is multiplied by before it is added to the gradient.
         decay: f32,
+        /// Smoothing of the mean square.
         alpha: f32,
+        /// Added to the root.
         eps: f32,
     },
     /// `m = beta1 m + (1 - beta1) x`, `v = beta2 v + (1 - beta2) x^2` and
     /// `w = keep w - lr m / (sqrt(v) root + eps)`.
     Adam {
+        /// The learning rate, corrected for the first steps.
         lr: f32,
+        /// What `w` is multiplied by before it is added to the gradient.
         decay: f32,
+        /// Smoothing of the gradient.
         beta1: f32,
+        /// Smoothing of its square.
         beta2: f32,
+        /// Corrects `sqrt(v)` for the first steps.
         root: f32,
+        /// Added to the root.
         eps: f32,
+        /// What is left of the weight after a decoupled decay; 1 without it.
         keep: f32,
     },
 }

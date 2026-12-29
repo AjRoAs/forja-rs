@@ -30,6 +30,7 @@ pub struct SafeFile {
 }
 
 impl SafeFile {
+    /// Reads the header of a file. Tensors are read when they are asked for.
     #[cfg(feature = "std")]
     pub fn open(path: impl AsRef<Path>) -> Result<SafeFile> {
         SafeFile::new(Source::open(path.as_ref())?)
@@ -98,6 +99,7 @@ impl SafeFile {
         self.tensors.keys().map(String::as_str)
     }
 
+    /// The shape of a tensor, or `None` if there is none of that name.
     pub fn shape(&self, name: &str) -> Option<&[usize]> {
         Some(&self.tensors.get(name)?.shape)
     }

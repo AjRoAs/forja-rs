@@ -149,8 +149,11 @@ fn whole(
 
 /// LSTM, as PyTorch's `nn.LSTM` with `batch_first=True`.
 pub struct Lstm {
+    /// The size of the state.
     pub hidden: usize,
+    /// How many layers, one on the output of the other.
     pub layers: usize,
+    /// Whether each layer also reads backwards. Its output is then `2 * hidden` wide.
     pub bidirectional: bool,
     /// Per layer and direction: `weight_ih`, `weight_hh`, `bias_ih`, `bias_hh`.
     pub weights: Vec<[Param; 4]>,
@@ -161,6 +164,7 @@ pub struct Lstm {
 }
 
 impl Lstm {
+    /// Weights drawn as PyTorch does. For the other options, change the fields.
     pub fn new(
         input: usize,
         hidden: usize,
@@ -259,20 +263,28 @@ impl Module for Lstm {
 
 /// GRU, as PyTorch's `nn.GRU` with `batch_first=True`.
 pub struct Gru {
+    /// The size of the state.
     pub hidden: usize,
+    /// How many layers, one on the output of the other.
     pub layers: usize,
+    /// Whether each layer also reads backwards. Its output is then `2 * hidden` wide.
     pub bidirectional: bool,
+    /// Per layer and direction: `weight_ih`, `weight_hh`, `bias_ih`, `bias_hh`.
     pub weights: Vec<[Param; 4]>,
+    /// Reads backwards; only for one direction.
     pub reverse: bool,
     /// The reset gate scales `W_hn h + b_hn` (PyTorch), not `h` before the product.
     pub reset_after: bool,
+    /// Of the reset and update gates: the sigmoid unless changed.
     pub gate_activation: Activation,
+    /// Of the candidate state: `tanh` unless changed.
     pub activation: Activation,
     /// Limits the hidden state to `[-clip, clip]`.
     pub clip: Option<f32>,
 }
 
 impl Gru {
+    /// Weights drawn as PyTorch does. For the other options, change the fields.
     pub fn new(
         input: usize,
         hidden: usize,
@@ -338,17 +350,24 @@ impl Module for Gru {
 
 /// Elman RNN, as PyTorch's `nn.RNN` with `batch_first=True`.
 pub struct Rnn {
+    /// The size of the state.
     pub hidden: usize,
+    /// How many layers, one on the output of the other.
     pub layers: usize,
+    /// Whether each layer also reads backwards. Its output is then `2 * hidden` wide.
     pub bidirectional: bool,
+    /// Per layer and direction: `weight_ih`, `weight_hh`, `bias_ih`, `bias_hh`.
     pub weights: Vec<[Param; 4]>,
+    /// Reads backwards; only for one direction.
     pub reverse: bool,
+    /// Of the state: `tanh` unless changed.
     pub activation: Activation,
     /// Limits the hidden state to `[-clip, clip]`.
     pub clip: Option<f32>,
 }
 
 impl Rnn {
+    /// Weights drawn as PyTorch does. For the other options, change the fields.
     pub fn new(
         input: usize,
         hidden: usize,

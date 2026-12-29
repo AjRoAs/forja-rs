@@ -20,43 +20,65 @@ use crate::{Device, Rng, Tensor};
 /// `fan_out = out * kernel`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Init {
+    /// This value everywhere.
     Constant(f32),
+    /// 0 everywhere.
     Zeros,
+    /// 1 everywhere.
     Ones,
+    /// Uniform in `[min, max)`.
     Uniform {
+        /// The smallest value.
         min: f32,
+        /// What no value reaches.
         max: f32,
     },
+    /// A normal distribution.
     Normal {
+        /// Its mean.
         mean: f32,
+        /// Its standard deviation.
         std: f32,
     },
     /// A normal distribution cut to `[min, max]` (absolute values, as `trunc_normal_`).
     TruncatedNormal {
+        /// The mean before cutting.
         mean: f32,
+        /// The standard deviation before cutting.
         std: f32,
+        /// The smallest value.
         min: f32,
+        /// The largest value.
         max: f32,
     },
     /// Uniform with `std = gain / sqrt(fan)`, `fan` being `fan_in` unless `fan_out_only`.
     KaimingUniform {
+        /// What the activation needs: `sqrt(2)` for ReLU.
         gain: f32,
+        /// Divides by `fan_out` instead of `fan_in`.
         fan_out_only: bool,
     },
+    /// Normal, with the same deviation as `KaimingUniform`.
     KaimingNormal {
+        /// What the activation needs: `sqrt(2)` for ReLU.
         gain: f32,
+        /// Divides by `fan_out` instead of `fan_in`.
         fan_out_only: bool,
     },
     /// Glorot: uniform with `std = gain * sqrt(2 / (fan_in + fan_out))`.
     XavierUniform {
+        /// Multiplies the deviation.
         gain: f32,
     },
+    /// Normal, with the same deviation as `XavierUniform`.
     XavierNormal {
+        /// Multiplies the deviation.
         gain: f32,
     },
     /// Orthonormal rows or columns, whichever are fewer, of `[shape[0], rest]`, times `gain`,
     /// uniformly distributed among such matrices.
     Orthogonal {
+        /// Multiplies the matrix.
         gain: f32,
     },
 }

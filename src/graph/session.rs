@@ -15,7 +15,9 @@ use std::sync::Mutex;
 /// An input or an output of a graph. Most are tensors; see [`Session::run_items`].
 #[derive(Clone)]
 pub enum Item {
+    /// A tensor.
     Tensor(Tensor),
+    /// A sequence of ONNX.
     Sequence(Vec<Item>),
     /// An optional value that is not there.
     Empty,
@@ -50,6 +52,7 @@ pub struct Session {
 /// The part of a graph that a device runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
+    /// The device that runs it.
     pub device: Device,
     /// Which of [`Graph::blocks`].
     pub blocks: Range<usize>,

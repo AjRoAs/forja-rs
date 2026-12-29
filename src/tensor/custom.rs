@@ -15,6 +15,7 @@ use std::sync::{OnceLock, RwLock};
 
 /// An operation defined outside forja.
 pub trait CustomOp: Send + Sync {
+    /// What it is called in messages and profiles.
     fn name(&self) -> &str;
     /// The result; runs without recording a graph, so it may use any operation or kernel.
     fn forward(&self, inputs: &[Tensor]) -> Tensor;

@@ -74,6 +74,7 @@ enum Held {
 }
 
 impl Param {
+    /// A parameter that trains, with the value of `t` and without its history.
     pub fn new(t: &Tensor) -> Param {
         Param(Arc::new(ParamState {
             value: RwLock::new(Held::Tensor(trainable(t))),
@@ -192,6 +193,7 @@ impl Param {
             self.change(Tensor::detach);
         }
     }
+    /// Whether training changes it: false if it is frozen, quantized or not of a float type.
     pub fn requires_grad(&self) -> bool {
         let trains = self.quantized().is_none() && self.get().dtype().is_float();
         trains && !self.0.frozen.load(Ordering::Relaxed)
@@ -231,14 +233,18 @@ fn init(shape: &[usize], fan_in: usize, rng: &mut Rng, device: &Device) -> Param
     Param::new(&Tensor::uniform(shape, -bound, bound, rng, device))
 }
 
+/// `x W^T + b` over the last axis, as `torch.nn.Linear`.
 pub struct Linear {
+    /// `[output, input]`, as in PyTorch.
     pub weight: Param,
+    /// `[output]`.
     pub bias: Option<Param>,
     /// With an adapter, `weight` and `bias` are frozen: see [`Linear::add_lora`].
     pub lora: Option<Lora>,
 }
 
 impl Linear {
+    /// Weights drawn as PyTorch does, uniform in `±1 / sqrt(input)`.
     pub fn new(input: usize, output: usize, bias: bool, rng: &mut Rng, device: &Device) -> Linear {
         Linear {
             weight: init(&[output, input], input, rng, device),
@@ -281,10 +287,16 @@ impl Module for Linear {
     }
 }
 
+/// 2-D convolution of `[n, c, h, w]`, with one stride and one padding for both axes. [`Conv`] has
+/// the rest of the options.
 pub struct Conv2d {
+    /// `[output, input, kernel, kernel]`.
     pub weight: Param,
+    /// `[output]`.
     pub bias: Option<Param>,
+    /// From one output to the next, on both axes.
     pub stride: usize,
+    /// Zeros on each of the four sides.
     pub padding: usize,
     /// With an adapter, `weight` and `bias` are frozen: see [`Conv2d::add_lora`].
     pub lora: Option<Lora>,
@@ -346,12 +358,16 @@ impl Module for Conv2d {
 
 /// Normalizes the last axis.
 pub struct LayerNorm {
+    /// One multiplier per element of the last axis.
     pub weight: Param,
+    /// What is added afterwards.
     pub bias: Option<Param>,
+    /// Added to the variance.
     pub eps: f32,
 }
 
 impl LayerNorm {
+    /// The identity after normalizing, with a bias and `eps = 1e-5`.
     pub fn new(size: usize, device: &Device) -> LayerNorm {
         LayerNorm {
             weight: Param::new(&Tensor::ones(&[size], device)),
@@ -422,13 +438,16 @@ impl Module for LayerNorm {
     }
 }
 
+/// A table of vectors that is read by index, as `torch.nn.Embedding`.
 pub struct Embedding {
+    /// `[count, size]`.
     pub weight: Param,
     /// With an adapter, `weight` is frozen: see [`Embedding::add_lora`].
     pub lora: Option<Lora>,
 }
 
 impl Embedding {
+    /// Values drawn from a normal distribution of deviation 0.02, as GPT-2. PyTorch's is 1.
     pub fn new(count: usize, size: usize, rng: &mut Rng, device: &Device) -> Embedding {
         Embedding {
             weight: Param::new(&(Tensor::randn(&[count, size], rng, device) * 0.02)),
@@ -462,6 +481,7 @@ impl Embedding {
         let a = l.a.get().transpose(0, 1).take_axis(0, idx);
         &w.detach().take_axis(0, idx) + &(a.matmul_t(&l.b.get()) * l.scale)
     }
+    /// The table and, with an adapter, its two matrices under PEFT's names.
     pub fn params(&self) -> Vec<(String, Param)> {
         let mut params = vec![("weight".to_string(), self.weight.clone())];
         if let Some(l) = &self.lora {
@@ -494,13 +514,18 @@ pub fn dropout(x: &Tensor, p: f32, rng: &mut Rng) -> Tensor {
 
 /// Multi-head self-attention on `[batch, time, size]`.
 pub struct SelfAttention {
+    /// Queries, keys and values in one layer of `3 * size` outputs.
     pub qkv: Linear,
+    /// What joins the heads.
     pub out: Linear,
+    /// How many heads `size` is split over.
     pub heads: usize,
+    /// Whether each position only sees itself and those before it.
     pub causal: bool,
 }
 
 impl SelfAttention {
+    /// Panics unless `heads` divides `size`.
     pub fn new(
         size: usize,
         heads: usize,
@@ -553,14 +578,20 @@ impl Module for SelfAttention {
 
 /// Pre-norm transformer block with a 4x GELU feed-forward.
 pub struct TransformerBlock {
+    /// Before the attention.
     pub norm1: LayerNorm,
+    /// The attention, added to its input.
     pub attn: SelfAttention,
+    /// Before the feed-forward layers.
     pub norm2: LayerNorm,
+    /// From `size` to `4 * size`.
     pub fc1: Linear,
+    /// From `4 * size` back to `size`.
     pub fc2: Linear,
 }
 
 impl TransformerBlock {
+    /// Panics unless `heads` divides `size`.
     pub fn new(
         size: usize,
         heads: usize,

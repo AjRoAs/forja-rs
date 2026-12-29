@@ -50,6 +50,7 @@ const MAX_COMPUTE_UNITS: c_uint = 0x1002;
 const LOCAL_MEM_SIZE: c_uint = 0x1023;
 /// Bytes of local memory that a product with tiles 16 deep takes in groups of 256: two tiles of 16 rows of
 /// `SPAN` values and `KT` offsets, for each operand.
+/// The steps of `recurrent.c` take 37 KiB with 32 columns at a time, and 21 with 16.
 const DEEP_TILES: u64 = 2 * 4 * (2 * 16 * (8 * 16 + 4) + 256);
 const GLOBAL_MEM_SIZE: c_uint = 0x101F;
 /// `cl_amd_device_attribute_query`: the KiB free, and those of the largest block.
@@ -207,6 +208,7 @@ struct OpenCl {
 // SAFETY: OpenCL objects are thread safe except kernels, which the mutex guards.
 unsafe impl Send for OpenCl {}
 unsafe impl Sync for OpenCl {}
+/// The OpenCL device number `index`, counted over all platforms. Fails without an OpenCL driver.
 
 pub fn opencl(index: usize) -> Result<Native> {
     open(cl()?, index)
@@ -284,7 +286,6 @@ fn open(cl: &'static Cl, index: usize) -> Result<Native> {
     }
 }
 
-/// Compiles a program for one device, or takes it from the disk if it was compiled before.
 /// The local memory that a work group may take.
 fn local_bytes(cl: &Cl, device: Handle) -> u64 {
     let mut local = 0u64;
@@ -295,6 +296,7 @@ fn local_bytes(cl: &Cl, device: Handle) -> u64 {
     local
 }
 
+/// Compiles a program for one device, or takes it from the disk if it was compiled before.
 fn build(cl: &Cl, context: Handle, device: Handle, side: usize, source: &str) -> Result<Handle> {
     let null: Handle = std::ptr::null_mut();
     let mut status = 0;
@@ -315,7 +317,9 @@ fn build(cl: &Cl, context: Handle, device: Handle, side: usize, source: &str) ->
             ""
         };
         // AMD has 32 KiB and builds the deep ones all the same: launching them fails.
-        let shallow = (side == 16 && local_bytes(cl, device) < DEEP_TILES).then(|| source.replace("#define BK 16\n", "#define BK 8\n"));
+        let shallow = (side == 16 && local_bytes(cl, device) < DEEP_TILES).then(|| {
+            source.replace("#define BK 16\n", "#define BK 8\n").replace("#define RC_DEEP 32\n", "#define RC_DEEP 16\n")
+        });
         let source = shallow.as_deref().unwrap_or(source);
         let options = format!("-cl-std=CL1.2 -DGROUP={} -DSIDE={side}{exact}", side * side);
         let [name, version, driver] =

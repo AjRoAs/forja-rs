@@ -172,6 +172,8 @@ fn serialize(
     safetensors::serialize(views, metadata).map_err(format_err)
 }
 
+/// Writes the parameters of a model to a safetensors file, with the names of
+/// [`Module::params`](crate::nn::Module::params). [`load_params`] reads them back.
 #[cfg(feature = "std")]
 pub fn save_params(path: impl AsRef<Path>, params: &[(String, Param)]) -> Result<()> {
     save(

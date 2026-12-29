@@ -6,6 +6,7 @@ use crate::nn::Module;
 #[must_use = "the scope ends when this is dropped"]
 pub struct Scoped;
 
+/// Marks nothing.
 #[inline]
 pub fn layer<M: Module + ?Sized>(_: &M) -> Scoped {
     Scoped
@@ -17,11 +18,13 @@ pub fn scope<T>(_: &str, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Marks nothing.
 #[inline]
 pub fn named(_: &str) -> Scoped {
     Scoped
 }
 
+/// Notes nothing.
 #[inline]
 pub fn work(_flops: usize, _bytes: usize) {}
 

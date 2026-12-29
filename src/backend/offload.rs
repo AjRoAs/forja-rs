@@ -6,7 +6,9 @@ use super::*;
 use crate::Result;
 use half::bf16;
 
+/// A device that only multiplies matrices. [`Offload`] makes a [`Backend`] of it.
 pub trait MatMulEngine: Send + Sync {
+    /// The name of the device, to show.
     fn name(&self) -> String;
     /// What the device computes and what it leaves out, for its name.
     fn scope(&self) -> &'static str {
@@ -42,6 +44,8 @@ pub(crate) fn large_product(d: &MatMul) -> bool {
     d.m.min(d.k).min(d.n) >= 64 && d.m * d.k * d.n >= 1 << 24
 }
 
+/// A [`MatMulEngine`] as a device: it takes the products that it accepts, and the CPU does the
+/// rest.
 pub struct Offload<E>(pub E);
 
 impl<E: MatMulEngine> Backend for Offload<E> {

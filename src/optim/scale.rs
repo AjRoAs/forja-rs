@@ -22,9 +22,13 @@ use std::collections::BTreeMap;
 /// Its scale and counter go into [`Optimizer::state`] as `grad_scaler.scale` and
 /// `grad_scaler.growth_tracker`, with the optimizer's own state.
 pub struct LossScaler<O> {
+    /// The optimizer that gets the gradients without the scale.
     pub optimizer: O,
+    /// What the scale is multiplied by after `growth_interval` good steps.
     pub growth_factor: f32,
+    /// What the scale is multiplied by after an overflow.
     pub backoff_factor: f32,
+    /// Good steps in a row before the scale grows.
     pub growth_interval: i32,
     scale: f32,
     growth_tracker: i32,
@@ -50,10 +54,12 @@ impl<O: Optimizer> LossScaler<O> {
             skipped: false,
         }
     }
+    /// Starts from this scale instead of 2^16.
     pub fn with_scale(mut self, scale: f32) -> LossScaler<O> {
         self.scale = scale;
         self
     }
+    /// What the loss is multiplied by now.
     pub fn scale(&self) -> f32 {
         self.scale
     }

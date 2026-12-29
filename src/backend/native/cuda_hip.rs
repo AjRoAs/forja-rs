@@ -394,6 +394,7 @@ pub(crate) fn hip_devices() -> Vec<Found> {
         .unwrap_or_default()
 }
 
+/// The NVIDIA card number `index` through CUDA, whose driver is loaded now. Fails without it.
 pub fn cuda(index: usize) -> Result<Native> {
     let lib = cuda_library()?;
     let f = functions(lib, true)?;
@@ -429,6 +430,7 @@ pub fn cuda(index: usize) -> Result<Native> {
     )
 }
 
+/// The AMD card number `index` through HIP. Fails without ROCm's libraries.
 pub fn hip(index: usize) -> Result<Native> {
     let lib = hip_library()?;
     let f = functions(lib, false)?;

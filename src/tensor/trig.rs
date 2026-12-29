@@ -64,6 +64,7 @@ impl Tensor {
         }
     }
 
+    /// The tangent, in radians.
     pub fn tan(&self) -> Tensor {
         self.closed::<TWICE>(
             [Curve::Tan, Curve::TanSlope],
@@ -72,6 +73,7 @@ impl Tensor {
             |_, y, g| g * &(y.square() + 1.0),
         )
     }
+    /// The inverse of the sine, in radians. NaN outside `[-1, 1]`.
     pub fn asin(&self) -> Tensor {
         self.closed::<TWICE>(
             [Curve::Asin, Curve::AsinSlope],
@@ -80,6 +82,7 @@ impl Tensor {
             |x, _, g| g / &x.other_leg(),
         )
     }
+    /// The inverse of the cosine, in radians. NaN outside `[-1, 1]`.
     pub fn acos(&self) -> Tensor {
         self.closed::<TWICE>(
             [Curve::Acos, Curve::AcosSlope],
@@ -92,6 +95,7 @@ impl Tensor {
     pub(super) fn other_leg(&self) -> Tensor {
         (&(self + 1.0) * &(self.neg() + 1.0)).sqrt()
     }
+    /// The inverse of the tangent, in radians.
     pub fn atan(&self) -> Tensor {
         self.closed::<TWICE>(
             [Curve::Atan, Curve::AtanSlope],
@@ -113,6 +117,7 @@ impl Tensor {
             [Some(&g * b), Some((&g * a).neg())]
         })
     }
+    /// The hyperbolic sine.
     pub fn sinh(&self) -> Tensor {
         self.closed::<TWICE>(
             [Curve::Sinh, Curve::SinhSlope],
@@ -133,6 +138,7 @@ impl Tensor {
             |x, _, g| g * &x.cosh(),
         )
     }
+    /// The hyperbolic cosine.
     pub fn cosh(&self) -> Tensor {
         self.closed::<TWICE>(
             [Curve::Cosh, Curve::CoshSlope],
@@ -144,6 +150,7 @@ impl Tensor {
             |x, _, g| g * &x.sinh(),
         )
     }
+    /// The inverse of the hyperbolic sine.
     pub fn asinh(&self) -> Tensor {
         self.closed::<TWICE>(
             [Curve::Asinh, Curve::AsinhSlope],
@@ -173,6 +180,7 @@ impl Tensor {
             |x, _, g| &(g / &(x - 1.0).sqrt()) / &(x + 1.0).sqrt(),
         )
     }
+    /// The inverse of the hyperbolic tangent. NaN outside `[-1, 1]`.
     pub fn atanh(&self) -> Tensor {
         self.closed::<TWICE>(
             [Curve::Atanh, Curve::AtanhSlope],

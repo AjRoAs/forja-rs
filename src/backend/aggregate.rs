@@ -18,7 +18,9 @@ pub enum Statistic {
     Sum,
     /// NaN if any element is, as `Min`.
     Max,
+    /// The smallest element. NaN if any element is.
     Min,
+    /// The product.
     Prod,
     /// The sum of the absolute values, times `by`.
     Norm1,
@@ -32,12 +34,15 @@ pub enum Statistic {
     LogSumExp,
     /// The extreme of what is not NaN, or NaN if there is nothing else.
     NanMax,
+    /// The smallest of what is not NaN, or NaN if there is nothing else.
     NanMin,
     /// The position of the first maximum (minimum) in its line. The first NaN beats any number.
     ArgMax,
+    /// The position of the first minimum: see `ArgMax`.
     ArgMin,
     /// Of bytes: whether any is not 0, and whether none is.
     Any,
+    /// Of bytes: whether none is 0.
     All,
 }
 
@@ -66,11 +71,17 @@ impl Statistic {
 /// is `[outer, inner]` in the type `to`, or in `I32` for positions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aggregate {
+    /// What to compute of every line.
     pub op: Statistic,
+    /// The type of the elements.
     pub from: DType,
+    /// The type of the result. Positions are `I32` whatever it says.
     pub to: DType,
+    /// Lines before the axis: the product of the sizes in front of it.
     pub outer: usize,
+    /// Elements of a line.
     pub n: usize,
+    /// Values between two neighbours of a line: the product of the sizes behind the axis.
     pub inner: usize,
     /// A number that `op` needs, or 1.
     pub by: f32,

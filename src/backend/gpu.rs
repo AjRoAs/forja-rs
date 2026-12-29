@@ -330,6 +330,7 @@ struct State {
     origin: Option<u64>,
 }
 
+/// A GPU through wgpu: Vulkan, Metal, DX12 or the browser's WebGPU. Its kernels are in WGSL.
 pub struct Gpu {
     name: String,
     integrated: bool,
@@ -2871,7 +2872,7 @@ impl Backend for Gpu {
         self.orders.then(|| self.extreme_lines(ty, a, shape, min))
     }
 
-    /// Without room for the shaders of [`order`], merges sorted runs, twice as long after each pass.
+    /// Without room for the shaders of `order`, merges sorted runs, twice as long after each pass.
     /// Every invocation finds the element that lands on its position by bisection.
     fn argsort(&self, keys: &Buf, lines: usize, n: usize) -> Option<Buf> {
         if self.orders && lines * n > 0 {

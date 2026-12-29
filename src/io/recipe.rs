@@ -13,7 +13,9 @@ use std::str::FromStr;
 /// `mxfp4`, `mxfp8`, `mxfp8_e5m2`, `mxfp6`, `mxfp6_e3m2`, `mxint8`, `nvfp4`, `nf4`, `fp4`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Storage {
+    /// In a type of tensors, GGUF's included.
     Plain(DType),
+    /// In a format of [`BlockWeight`].
     Blocks(BlockFormat),
 }
 
@@ -172,6 +174,7 @@ const SMALL: usize = 4096;
 
 #[cfg(feature = "std")]
 impl Recipe {
+    /// Leaves every weight as it is, until it gets rules.
     pub fn new() -> Recipe {
         Recipe::default()
     }
@@ -291,7 +294,9 @@ fn is_linear(name: &str, shape: &[usize]) -> bool {
 /// A weight in any [`Storage`]. Cloning shares the data.
 #[derive(Clone, Debug)]
 pub enum Weight {
+    /// A tensor of any [`DType`].
     Tensor(Tensor),
+    /// A weight in blocks from outside GGUF.
     Blocks(BlockWeight),
 }
 
@@ -341,6 +346,7 @@ impl Weight {
         }
     }
 
+    /// The shape of its values.
     pub fn shape(&self) -> Vec<usize> {
         match self {
             Weight::Tensor(t) => t.shape().to_vec(),
@@ -348,6 +354,7 @@ impl Weight {
         }
     }
 
+    /// How it is stored.
     pub fn storage(&self) -> Storage {
         match self {
             Weight::Tensor(t) => Storage::Plain(t.dtype()),
@@ -363,6 +370,7 @@ impl Weight {
         }
     }
 
+    /// A copy on another device, stored in the same way.
     pub fn to_device(&self, device: &Device) -> Weight {
         match self {
             Weight::Tensor(t) => Weight::Tensor(t.to_device(device)),

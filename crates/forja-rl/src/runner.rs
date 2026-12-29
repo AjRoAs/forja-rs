@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 pub struct TimeStep<O, A, C> {
     /// Which environment of the loop.
     pub env_id: usize,
+    /// What happened.
     pub transition: Transition<O, A>,
     /// The episode was cut; with [`Transition::done`](crate::Transition::done), either ends it.
     pub truncated: bool,
@@ -19,6 +20,7 @@ pub struct TimeStep<O, A, C> {
     pub ep_len: usize,
     /// Sum of the rewards of the episode so far.
     pub cum_reward: f64,
+    /// What the policy told about the decision.
     pub context: C,
 }
 
@@ -40,10 +42,12 @@ impl<O, A, C> TimeStep<O, A, C> {
 /// The time steps of one whole episode, in order.
 #[derive(Clone, Debug)]
 pub struct Trajectory<O, A, C> {
+    /// The steps, from the first one on.
     pub timesteps: Vec<TimeStep<O, A, C>>,
 }
 
 impl<O, A, C> Trajectory<O, A, C> {
+    /// The totals of the episode. `None` if it is not whole.
     pub fn summary(&self) -> Option<EpisodeSummary> {
         self.timesteps.last()?.summary()
     }
@@ -52,7 +56,9 @@ impl<O, A, C> Trajectory<O, A, C> {
 /// The totals of an episode.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EpisodeSummary {
+    /// How many steps it had.
     pub episode_length: usize,
+    /// The sum of its rewards.
     pub cum_reward: f64,
 }
 
@@ -74,6 +80,7 @@ pub trait EnvLoop<P: Policy> {
     fn run_episodes(&mut self, count: usize) -> Vec<TrajectoryOf<P>>;
     /// Gives new parameters to the policy that acts.
     fn update_policy(&mut self, state: PolicyState);
+    /// The parameters of the policy that acts.
     fn policy_state(&self) -> PolicyState;
 }
 
@@ -154,6 +161,8 @@ where
     P::Observation: From<E::State>,
     E::Action: From<P::Action>,
 {
+    /// `count` environments, each with a seed that comes from `seed`. With `deterministic` the
+    /// policy does not explore. Panics if `count` is 0.
     pub fn new(
         count: usize,
         env_init: &impl EnvironmentInit<E>,
@@ -172,6 +181,7 @@ where
         }
     }
 
+    /// The policy that acts.
     pub fn policy(&mut self) -> &mut P {
         &mut self.policy
     }
@@ -261,6 +271,7 @@ pub struct AsyncEnvLoop<P: Policy> {
 }
 
 impl<P: Policy> AsyncEnvLoop<P> {
+    /// `count` environments, each in a thread of its own, which share `agent`.
     pub fn new<E, EI>(
         count: usize,
         env_init: &EI,

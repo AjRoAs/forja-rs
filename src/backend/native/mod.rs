@@ -279,11 +279,13 @@ fn axes(axes: &[(usize, usize)]) -> Option<[usize; 5]> {
     Some([size(1), size(2), stride(0), stride(1), stride(2)])
 }
 
+/// An API that runs kernels in C: CUDA, HIP or OpenCL. Memory is a number that only it understands.
 pub trait Driver: Send + Sync {
+    /// The name of the card and of the API, to show.
     fn name(&self) -> String;
     /// Work items per group: 256 or 64.
     fn group(&self) -> usize;
-    /// Operations that a kernel built now computes with other bits than [`KERNELS`].
+    /// Operations that a kernel built now computes with other bits than `KERNELS`.
     fn alone(&self) -> (&'static [Binary], &'static [Curve], &'static [Pair]) {
         (&[], &[], &[])
     }
@@ -292,7 +294,7 @@ pub trait Driver: Send + Sync {
     fn takes_turns(&self) -> bool {
         false
     }
-    /// Whether the kernels of [`crate::backend::factor`] work here and are faster than the host.
+    /// Whether the kernels of `crate::backend::factor` work here and are faster than the host.
     fn factors(&self) -> bool {
         false
     }
@@ -302,7 +304,9 @@ pub trait Driver: Send + Sync {
     fn memory(&self) -> Option<(u64, Option<u64>)>;
     /// Memory that is there when this returns: a launch may have no way to tell that it is not.
     fn alloc(&self, bytes: usize) -> Result<u64>;
+    /// Gives back what [`Driver::alloc`] gave. Launches that use it may still be running.
     fn free(&self, mem: u64);
+    /// Copies `data` from the host to the start of `mem`.
     fn write(&self, mem: u64, data: &[u8]) -> Result<()>;
     /// Writes what `fill` gives in pieces, as [`Backend::upload_with`]. `None` if this API has no way for it.
     fn write_with(&self, _mem: u64, _bytes: usize, _fill: Fill) -> Option<Result<()>> {
@@ -355,10 +359,11 @@ pub trait Driver: Send + Sync {
     /// Notes the time on the device before the next launch of this thread, and with
     /// [`Driver::close_stamp`] after it. Without `kernel` it is a copy, or a launch by a library.
     fn open_stamp(&self, kernel: bool) -> Result<Stamp>;
+    /// Ends what [`Driver::open_stamp`] started.
     fn close_stamp(&self, start: Stamp) -> Result<Stamp>;
     /// Start and end of finished stamps, in seconds from any one moment. They cannot be used again.
     fn times(&self, stamps: &[Stamp]) -> Result<Vec<(f64, f64)>>;
-    /// Compiles or loads a kernel that is not in [`KERNELS`] and returns the number to launch it by,
+    /// Compiles or loads a kernel that is not in `KERNELS` and returns the number to launch it by,
     /// or `None` without a form this API runs.
     fn load(&self, k: &Kernel) -> Result<Option<usize>>;
     /// What another card of the same API needs to copy from this one.
@@ -387,6 +392,7 @@ pub trait Driver: Send + Sync {
     fn blas(&self) -> Option<&dyn cublas::Products> {
         None
     }
+    /// The library for linear algebra, if the machine has one.
     fn solver(&self) -> Option<&solver::Solver> {
         None
     }
@@ -418,7 +424,7 @@ pub trait Driver: Send + Sync {
     fn miopen(&self) -> Option<&miopen::Dnn> {
         None
     }
-    /// Its instruction for products in half precision, which the kernels of [`units`] use.
+    /// Its instruction for products in half precision, which the kernels of `units` use.
     fn instruction(&self) -> Option<Instruction> {
         None
     }
@@ -512,6 +518,7 @@ impl Drop for NativeBuf {
     }
 }
 
+/// A device of a [`Driver`]: the operations of [`Backend`] in kernels written in C.
 pub struct Native(Arc<Memory>, Words);
 
 fn raw(b: &Buf) -> u64 {
@@ -548,6 +555,7 @@ fn view_params<const S: usize>(
 }
 
 impl Native {
+    /// A device that runs its kernels through `driver`.
     pub fn new(driver: Box<dyn Driver>) -> Native {
         let pool = Pool::new(driver.addresses(), driver.capacity());
         let memory = Memory {

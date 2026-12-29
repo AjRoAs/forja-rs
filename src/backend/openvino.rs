@@ -270,6 +270,7 @@ impl Model {
 
 type Key = (usize, usize, usize, bool, bool);
 
+/// A device of Intel's OpenVINO, for matrix products and for whole graphs.
 pub struct OpenVino {
     rt: &'static Runtime,
     device: CString,

@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 /// A type a field of a [`config!`](crate::config) struct can have.
 pub trait ConfigValue: Sized {
+    /// The value as JSON.
     fn to_value(&self) -> Value;
+    /// Reads what [`ConfigValue::to_value`] wrote. An error if it is of another type.
     fn from_value(value: &Value) -> Result<Self>;
 }
 
@@ -236,6 +238,7 @@ macro_rules! config {
                 format!("{:#}", $crate::nn::ConfigValue::to_value(self))
             }
 
+            /// Reads what `to_json` wrote. Fields with a default may be missing.
             #[allow(dead_code)]
             pub fn from_json(text: &str) -> $crate::Result<Self> {
                 let value = $crate::nn::parse_json(text)?;
@@ -292,11 +295,13 @@ macro_rules! config {
 #[macro_export]
 macro_rules! __config_files {
     () => {
+        /// Writes the configuration to a JSON file.
         #[allow(dead_code)]
         pub fn save(&self, path: impl AsRef<std::path::Path>) -> $crate::Result<()> {
             Ok(std::fs::write(path, self.to_json())?)
         }
 
+        /// Reads the configuration from a JSON file.
         #[allow(dead_code)]
         pub fn load(path: impl AsRef<std::path::Path>) -> $crate::Result<Self> {
             Self::from_json(&std::fs::read_to_string(path)?)

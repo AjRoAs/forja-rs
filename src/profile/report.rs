@@ -15,8 +15,11 @@ pub struct LayerTime {
     pub path: String,
     /// The type, `Linear`. Empty for what is not a layer.
     pub kind: String,
+    /// How many times it ran.
     pub calls: u64,
+    /// Seconds computing outputs.
     pub forward: f64,
+    /// Seconds computing gradients.
     pub backward: f64,
     /// Time of the kernels launched by it and not by a layer inside.
     pub own: f64,
@@ -29,6 +32,7 @@ pub struct LayerTime {
 }
 
 impl LayerTime {
+    /// Both passes together.
     pub fn seconds(&self) -> f64 {
         self.forward + self.backward
     }
@@ -46,11 +50,15 @@ impl LayerTime {
 /// The time of one kernel in one layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelTime {
+    /// The path of the layer, as in [`LayerTime::path`].
     pub layer: String,
+    /// Which pass it belongs to.
     pub phase: Phase,
+    /// The name of the kernel.
     pub kernel: String,
     /// 0 for the part of a fused kernel that counts as launched by another layer.
     pub launches: u64,
+    /// The seconds that all its launches took.
     pub seconds: f64,
 }
 
@@ -60,6 +68,7 @@ pub struct KernelTime {
 /// `{}` prints the layers and the kernels. Layers without kernels are left out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
+    /// The name of the device.
     pub device: String,
     /// Seconds from the start of the program until the device finished.
     pub wall: f64,
@@ -68,9 +77,11 @@ pub struct Report {
     /// [`Report::wall`] of a run without marks, from [`Profile::measure`](super::Profile::measure):
     /// the difference is what the marks cost.
     pub clean: Option<f64>,
+    /// What the device can do at most, if it was measured.
     pub peaks: Option<Peaks>,
     /// The whole program first, and every layer before those inside it, in the order they ran.
     pub layers: Vec<LayerTime>,
+    /// The time of each kernel in each layer.
     pub kernels: Vec<KernelTime>,
 }
 
@@ -195,13 +206,16 @@ impl Report {
         out
     }
 
+    /// Writes the report to a JSON file.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         Ok(std::fs::write(path, self.to_json())?)
     }
+    /// Reads what [`Report::save`] wrote.
     pub fn load(path: impl AsRef<Path>) -> Result<Report> {
         Report::from_json(&std::fs::read_to_string(path)?)
     }
 
+    /// The report as JSON.
     pub fn to_json(&self) -> String {
         let layer = |l: &LayerTime| {
             json!({
@@ -233,6 +247,7 @@ impl Report {
         format!("{all:#}\n")
     }
 
+    /// Reads what [`Report::to_json`] gave. An error if it is something else.
     pub fn from_json(text: &str) -> Result<Report> {
         let all: Json = serde_json::from_str(text).map_err(|e| format_err(&e.to_string()))?;
         if all["forja_profile"].as_u64() != Some(1) {

@@ -12,7 +12,9 @@ pub struct Limits {
     pub params: usize,
     /// Operations that go alone, because a generated kernel would give other bits.
     pub alone: &'static [Binary],
+    /// The same for curves.
     pub curves_alone: &'static [Curve],
+    /// The same for operations on pairs.
     pub pairs_alone: &'static [Pair],
 }
 
@@ -21,13 +23,18 @@ pub struct Limits {
 pub enum Step {
     /// The element of an input at the same position, or through one of [`Program::grids`].
     Read {
+        /// Which input.
         input: usize,
+        /// Which of [`Program::grids`], if not at the same position.
         grid: Option<usize>,
     },
+    /// An operation on one value.
     Unary(Unary, usize),
+    /// An operation on two values of the type given.
     Binary(DType, Binary, usize, usize),
     /// A slope is not yet multiplied by its gradient.
     Curve(Bent, usize),
+    /// One of the functions of two values in [`Pair`].
     Pair(Pair, usize, usize),
     /// To `F32` from `I32`, or the other way round.
     Cast(DType, usize),
@@ -36,6 +43,7 @@ pub enum Step {
 /// A chain of operations as a kernel.
 #[derive(Clone, Debug, Default)]
 pub struct Program {
+    /// The values to compute, in order.
     pub steps: Vec<Step>,
     /// Views without unit axes, all of as many elements.
     pub grids: Vec<View>,
@@ -154,8 +162,8 @@ impl Program {
         self.steps.iter().map(input).max().unwrap_or(0)
     }
 
-    /// The numbers that [`Program::body`] reads, in the order it asks for them: first a 0, for
-    /// [`Language::masked`].
+    /// The numbers that `Program::body` reads, in the order it asks for them: first a 0, for
+    /// `Language::masked`.
     pub fn params(&self) -> Vec<u32> {
         let mut out: Vec<usize> = vec![0];
         for (g, view) in self.grids.iter().enumerate() {

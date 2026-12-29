@@ -7,6 +7,7 @@ use super::{Kernel, activations, blocks, fft, flags, movement, paired, random, s
 
 /// A kernel of forja and what it needs.
 pub struct KnownKernel {
+    /// The kernel, in the forms that [`Backend::custom`](super::Backend::custom) takes.
     pub kernel: &'static Kernel,
 }
 

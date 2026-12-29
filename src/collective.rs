@@ -28,6 +28,7 @@ use std::ops::Range;
 /// What to do with the values of the members.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Combine {
+    /// Adds them.
     Sum,
     /// Of integers, truncated toward zero.
     Mean,

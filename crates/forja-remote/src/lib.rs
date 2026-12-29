@@ -59,6 +59,8 @@
 //! - **64-bit types compute in 32 bits,** as on a GPU, also if the device is a CPU.
 //! - Client and server have to be of the same version.
 
+#![warn(missing_docs)]
+
 mod auth;
 mod call;
 mod client;

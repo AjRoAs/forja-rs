@@ -17,6 +17,7 @@ pub struct ClassificationOutput {
 /// Any number of classes per sample.
 #[derive(Clone)]
 pub struct MultiLabelClassificationOutput {
+    /// The mean loss, a scalar.
     pub loss: Tensor,
     /// `[n, classes]`.
     pub logits: Tensor,
@@ -24,8 +25,10 @@ pub struct MultiLabelClassificationOutput {
     pub targets: Tensor,
 }
 
+/// Numbers to approximate.
 #[derive(Clone)]
 pub struct RegressionOutput {
+    /// The mean loss, a scalar.
     pub loss: Tensor,
     /// `[n, ..]`.
     pub output: Tensor,
@@ -36,6 +39,7 @@ pub struct RegressionOutput {
 /// A class, such as a token, per position of each sequence.
 #[derive(Clone)]
 pub struct SequenceOutput {
+    /// The mean loss, a scalar.
     pub loss: Tensor,
     /// The positions that the loss averages over: without padding, if it leaves it out.
     pub count: usize,

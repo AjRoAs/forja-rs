@@ -18,17 +18,29 @@ const ALIGNMENT: u64 = 32;
 /// A metadata value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
+    /// An unsigned byte.
     U8(u8),
+    /// A signed byte.
     I8(i8),
+    /// An unsigned 16-bit integer.
     U16(u16),
+    /// A signed 16-bit integer.
     I16(i16),
+    /// An unsigned 32-bit integer.
     U32(u32),
+    /// A signed 32-bit integer.
     I32(i32),
+    /// An unsigned 64-bit integer.
     U64(u64),
+    /// A signed 64-bit integer.
     I64(i64),
+    /// A 32-bit float.
     F32(f32),
+    /// A 64-bit float.
     F64(f64),
+    /// A boolean.
     Bool(bool),
+    /// A text.
     String(String),
     /// The values of an array all have the same type.
     Array(Vec<Value>),
@@ -50,6 +62,7 @@ impl Value {
             _ => return None,
         })
     }
+    /// The number, if it is an integer that fits.
     pub fn as_i64(&self) -> Option<i64> {
         Some(match *self {
             Value::I8(v) => v as i64,
@@ -67,18 +80,21 @@ impl Value {
             _ => self.as_i64().map(|v| v as f64),
         }
     }
+    /// The boolean, if it is one.
     pub fn as_bool(&self) -> Option<bool> {
         match *self {
             Value::Bool(v) => Some(v),
             _ => None,
         }
     }
+    /// The text, if it is one.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Value::String(s) => Some(s),
             _ => None,
         }
     }
+    /// The elements, if it is an array.
     pub fn as_array(&self) -> Option<&[Value]> {
         match self {
             Value::Array(a) => Some(a),
@@ -224,8 +240,11 @@ fn bad(m: impl std::fmt::Display) -> Error {
 /// An open GGUF file. Tensors are read when asked for, so a large model costs only the
 /// metadata until then.
 pub struct Gguf {
+    /// The version of the format.
     pub version: u32,
+    /// The settings of the model by their keys, such as `general.architecture`.
     pub metadata: BTreeMap<String, Value>,
+    /// What each tensor is, by name, without its contents.
     pub tensors: BTreeMap<String, TensorInfo>,
     source: Source,
     data_start: u64,
@@ -379,6 +398,7 @@ impl Gguf {
         })
     }
 
+    /// The metadata under `key`, if there is any.
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.metadata.get(key)
     }

@@ -43,6 +43,7 @@ impl Default for Limits {
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Caller<'a> {
+    /// Where it connects from.
     pub address: SocketAddr,
     /// What it calls itself. Only the token says whether it is true.
     pub name: &'a str,
@@ -65,21 +66,31 @@ pub enum Access {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Event {
+    /// A client entered.
     Opened {
+        /// A number for this connection.
         session: u64,
+        /// Where it connects from.
         address: SocketAddr,
+        /// What it calls itself.
         name: String,
     },
+    /// A client did not enter.
     Refused {
+        /// Where it connects from.
         address: SocketAddr,
+        /// The reason.
         why: String,
     },
+    /// A client left or was put out.
     Closed {
+        /// The number that [`Event::Opened`] gave.
         session: u64,
         /// `None` if the client just left.
         why: Option<String>,
         /// Seen from the server: it received the requests.
         traffic: Traffic,
+        /// How long it was connected.
         time: Duration,
     },
 }
@@ -160,6 +171,7 @@ impl Server {
         self
     }
 
+    /// How much each client may take.
     pub fn limits(mut self, limits: Limits) -> Server {
         self.rules.limits = limits;
         self
@@ -258,6 +270,7 @@ pub struct Serving {
 }
 
 impl Serving {
+    /// Where it listens, with the port that the system chose if it was asked for 0.
     pub fn address(&self) -> SocketAddr {
         self.address
     }

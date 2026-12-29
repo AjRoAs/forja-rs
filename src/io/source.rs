@@ -13,6 +13,7 @@ use std::{
 /// The most that one tensor may take, so that a damaged file cannot ask for all the memory.
 #[cfg(target_pointer_width = "32")]
 pub const MAX_TENSOR_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+/// The most that one tensor may take, so that a damaged file cannot ask for all the memory.
 #[cfg(not(target_pointer_width = "32"))]
 pub const MAX_TENSOR_SIZE: u64 = 10 * 1024 * 1024 * 1024;
 

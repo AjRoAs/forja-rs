@@ -9,38 +9,52 @@ use std::f64::consts::PI;
 /// optimizer step. Nothing to save: a resumed run only needs its step.
 #[derive(Clone, Debug)]
 pub enum Schedule {
+    /// The base rate, always.
     Constant,
     /// `StepLR`: multiplied by `gamma` every `every` steps.
     Step {
+        /// Steps between two changes.
         every: usize,
+        /// What the rate is multiplied by.
         gamma: f32,
     },
     /// `ExponentialLR`: multiplied by `gamma` every step.
     Exponential {
+        /// What the rate is multiplied by.
         gamma: f32,
     },
     /// `CosineAnnealingLR`: half a cosine from the base rate down to `min_lr` in `steps` steps.
     Cosine {
+        /// How many steps it takes to come down.
         steps: usize,
+        /// The rate at the end, which stays.
         min_lr: f32,
     },
     /// `LinearLR`: the base rate times a factor going from `from` to `to` in `steps` steps, then
     /// staying at `to`. Warmup is `from: 0.0, to: 1.0`.
     Linear {
+        /// The factor at the start.
         from: f32,
+        /// The factor at the end, which stays.
         to: f32,
+        /// How many steps it takes from one to the other.
         steps: usize,
     },
     /// `SequentialLR`: `first` for `steps` steps, then `then` counting from 0.
     Then {
+        /// The first schedule.
         first: Box<Schedule>,
+        /// How many steps it lasts.
         steps: usize,
+        /// What follows, which counts its steps from 0.
         then: Box<Schedule>,
     },
     /// The schedule of "Attention is all you need", as Burn's `NoamLrScheduler` with the base
     /// rate as its factor: `base / √size * min(1 / √s, s / warmup^1.5)` with `s = step + 1`.
     Noam {
+        /// Steps in which the rate rises.
         warmup: usize,
+        /// The size of the model.
         size: usize,
     },
     /// The base rate times the product of the factors of the schedules (each one's rate for a
@@ -56,11 +70,17 @@ pub enum Schedule {
     /// initial rate before the final descent. The momentum goes the other way: see
     /// [`Schedule::momentum`].
     OneCycle {
+        /// How many steps the cycle has.
         total: usize,
+        /// The part of them in which the rate rises.
         pct_start: f32,
+        /// How many times lower the first rate is than the largest.
         div_factor: f32,
+        /// How many times lower the last rate is than the first.
         final_div_factor: f32,
+        /// In straight lines instead of half cosines.
         linear: bool,
+        /// Whether to come back to the first rate before the final descent.
         three_phase: bool,
     },
 }
@@ -246,6 +266,7 @@ pub struct Plateau {
     pub relative: bool,
     /// Evaluations to wait after a reduction before counting again.
     pub cooldown: usize,
+    /// The rate never goes below this.
     pub min_lr: f64,
     /// Reductions smaller than this are skipped.
     pub eps: f64,
@@ -281,6 +302,7 @@ impl Plateau {
         self
     }
 
+    /// The rate to use now.
     pub fn lr(&self) -> f32 {
         self.lr as f32
     }
@@ -324,6 +346,7 @@ impl Plateau {
         format!("{lr:016x} {best:016x} {} {}", self.bad, self.cooling)
     }
 
+    /// Goes on from what [`Plateau::state`] gave. An error if the text is something else.
     pub fn load_state(&mut self, state: &str) -> Result<()> {
         let bad = || Error::Format(format!("plateau state {state:?}"));
         let parts: Vec<&str> = state.split(' ').collect();

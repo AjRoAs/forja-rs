@@ -14,6 +14,7 @@ use super::*;
 pub enum GridMode {
     /// The nearest element; halves round to even, as in PyTorch.
     Nearest,
+    /// From the two neighbours of each axis: bilinear on images.
     Linear,
     /// Keys' cubic convolution with `a = -0.75`, over 4 elements per axis.
     Cubic,
@@ -22,6 +23,7 @@ pub enum GridMode {
 /// What [`Tensor::grid_sample`] reads outside the input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridPadding {
+    /// Zeros.
     Zeros,
     /// The nearest edge element.
     Border,
@@ -47,6 +49,7 @@ pub struct RoiAlign {
 }
 
 impl RoiAlign {
+    /// Bins of this size with torchvision's defaults, but `aligned`.
     pub fn new(output: (usize, usize)) -> RoiAlign {
         RoiAlign {
             output,

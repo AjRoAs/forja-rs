@@ -21,13 +21,17 @@ use std::prelude::v1::*;
 use crate::{DType, Rng, Tensor};
 use std::f64::consts::{E, PI};
 
+/// What every distribution can do. Results have the shape of the parameters.
 pub trait Distribution {
     /// Independent draws of `shape` for each set of parameters: `[shape.., parameters..]`.
     fn sample(&self, shape: &[usize], rng: &mut Rng) -> Tensor;
     /// The logarithm of the probability of `x`, or of its density. Minus infinity out of the range.
     fn log_prob(&self, x: &Tensor) -> Tensor;
+    /// The entropy, in nats. For a continuous distribution, that of its density.
     fn entropy(&self) -> Tensor;
+    /// The expected value.
     fn mean(&self) -> Tensor;
+    /// The variance.
     fn variance(&self) -> Tensor;
 }
 
@@ -38,6 +42,7 @@ pub fn divergence<D: Kindred>(p: &D, q: &D) -> Tensor {
 
 /// Distributions whose [`divergence`] is known.
 pub trait Kindred: Distribution {
+    /// The divergence of `self` from `q`, in nats: see [`divergence`].
     fn divergence_from(&self, q: &Self) -> Tensor;
 }
 
@@ -62,13 +67,17 @@ fn total(x: &Tensor) -> Tensor {
     x.sum_axis(-1).squeeze(&[-1])
 }
 
+/// The normal distribution.
 #[derive(Clone)]
 pub struct Normal {
+    /// The mean.
     pub mean: Tensor,
+    /// The standard deviation.
     pub std: Tensor,
 }
 
 impl Normal {
+    /// The parameters broadcast to one shape.
     pub fn new(mean: Tensor, std: Tensor) -> Normal {
         let (mean, std) = together(mean, std);
         Normal { mean, std }
@@ -106,11 +115,14 @@ impl Kindred for Normal {
 /// Any number from `lo` up to but without `hi`.
 #[derive(Clone)]
 pub struct Uniform {
+    /// The smallest value.
     pub lo: Tensor,
+    /// The end of the range.
     pub hi: Tensor,
 }
 
 impl Uniform {
+    /// The parameters broadcast to one shape.
     pub fn new(lo: Tensor, hi: Tensor) -> Uniform {
         let (lo, hi) = together(lo, hi);
         Uniform { lo, hi }
@@ -154,9 +166,11 @@ pub struct Categorical {
 }
 
 impl Categorical {
+    /// From logits `[.., classes]`, which need not be normalized.
     pub fn new(logits: &Tensor) -> Categorical {
         Categorical { logits: logits.log_softmax(-1) }
     }
+    /// From probabilities `[.., classes]`, which are divided by their sum.
     pub fn from_probabilities(p: &Tensor) -> Categorical {
         Categorical { logits: (p / &p.sum_axis(-1)).ln() }
     }
@@ -211,13 +225,16 @@ impl Kindred for Categorical {
 /// 1 with a probability of `sigmoid(logits)`, else 0.
 #[derive(Clone)]
 pub struct Bernoulli {
+    /// `ln(p / (1 - p))`, with `p` the probability of 1.
     pub logits: Tensor,
 }
 
 impl Bernoulli {
+    /// From logits.
     pub fn new(logits: Tensor) -> Bernoulli {
         Bernoulli { logits }
     }
+    /// From the probability of 1.
     pub fn from_probabilities(p: &Tensor) -> Bernoulli {
         Bernoulli { logits: &p.ln() - &(&p.neg() + 1.0).ln() }
     }
@@ -252,13 +269,17 @@ impl Kindred for Bernoulli {
     }
 }
 
+/// The gamma distribution.
 #[derive(Clone)]
 pub struct Gamma {
+    /// The shape parameter, `alpha`.
     pub concentration: Tensor,
+    /// The rate, `beta`: the inverse of the scale.
     pub rate: Tensor,
 }
 
 impl Gamma {
+    /// The parameters broadcast to one shape.
     pub fn new(concentration: Tensor, rate: Tensor) -> Gamma {
         let (concentration, rate) = together(concentration, rate);
         Gamma { concentration, rate }
@@ -298,13 +319,17 @@ impl Kindred for Gamma {
     }
 }
 
+/// The beta distribution, on `[0, 1]`.
 #[derive(Clone)]
 pub struct Beta {
+    /// The first concentration, `alpha`.
     pub a: Tensor,
+    /// The second concentration, `beta`.
     pub b: Tensor,
 }
 
 impl Beta {
+    /// The parameters broadcast to one shape.
     pub fn new(a: Tensor, b: Tensor) -> Beta {
         let (a, b) = together(a, b);
         Beta { a, b }
@@ -351,10 +376,12 @@ impl Kindred for Beta {
 /// Probabilities of several classes, those of the last axis, that add up to 1.
 #[derive(Clone)]
 pub struct Dirichlet {
+    /// `[.., classes]`, one concentration per class.
     pub concentration: Tensor,
 }
 
 impl Dirichlet {
+    /// From concentrations `[.., classes]`.
     pub fn new(concentration: Tensor) -> Dirichlet {
         Dirichlet { concentration }
     }

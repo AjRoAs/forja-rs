@@ -62,6 +62,8 @@ pub fn stage<'s, T: 's, U: Send + 's>(
     Box::new(receive.into_iter())
 }
 
+/// Copies of a model on several devices, each of which takes a part of every batch. See [the
+/// module](self).
 pub struct DataParallel<M> {
     replicas: Vec<Replica<M>>,
     /// The copy whose value of each parameter the optimizer changes. Empty for the first of all.
@@ -165,6 +167,7 @@ impl<M: Module + Sync> DataParallel<M> {
         (0..self.replicas[0].params.len()).map(own).collect()
     }
 
+    /// The devices, in the order of the copies.
     pub fn devices(&self) -> Vec<Device> {
         self.replicas.iter().map(|r| r.device.clone()).collect()
     }

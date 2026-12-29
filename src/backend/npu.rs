@@ -3,9 +3,12 @@
 //! On Linux, NPUs are DRM accel nodes (`/dev/accel/accel*`): `amdxdna` for AMD, `intel_vpu` for
 //! Intel. AMD devices are queried with the driver's own ioctl, without XRT.
 
+/// An NPU that the system has a driver for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpuInfo {
+    /// The name of its driver in the kernel, such as `amdxdna`.
     pub driver: String,
+    /// The file of the device, such as `/dev/accel/accel0`.
     pub node: String,
     /// PCI vendor and device, when it is a PCI device.
     pub pci: Option<(u32, u32)>,
@@ -13,11 +16,16 @@ pub struct NpuInfo {
     pub array: Option<AieArray>,
 }
 
+/// The array of tiles of an NPU of AMD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AieArray {
+    /// Columns of tiles.
     pub cols: u16,
+    /// Rows of tiles of every kind.
     pub rows: u16,
+    /// Rows of tiles that compute.
     pub core_rows: u16,
+    /// The version of the hardware, major and minor.
     pub version: (u32, u32),
 }
 
@@ -30,11 +38,13 @@ impl NpuInfo {
     }
 }
 
+/// The NPUs of this machine. Only Linux tells: elsewhere there are none.
 #[cfg(not(target_os = "linux"))]
 pub fn detect() -> Vec<NpuInfo> {
     Vec::new()
 }
 
+/// The NPUs that have a driver in the kernel, read from `/sys/class/accel`.
 #[cfg(target_os = "linux")]
 pub fn detect() -> Vec<NpuInfo> {
     let Ok(dir) = std::fs::read_dir("/sys/class/accel") else {
@@ -71,6 +81,7 @@ pub fn detect() -> Vec<NpuInfo> {
 /// An accelerator on USB, PCIe or M.2 found by its identifiers, whether forja can use it or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct External {
+    /// What it is, to show.
     pub name: String,
     /// A Coral, which the `coral` backend runs; the others are only named.
     pub edge_tpu: bool,

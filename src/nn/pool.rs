@@ -93,6 +93,7 @@ fn widened(t: &Tensor, rows: usize) -> Tensor {
 }
 
 impl KvPool {
+    /// A pool without sequences.
     pub fn new() -> KvPool {
         KvPool::default()
     }

@@ -40,6 +40,7 @@ impl Tensor {
     pub fn max(&self) -> Tensor {
         self.whole(|x| x.max_axis(0))
     }
+    /// The smallest element, with shape `[]`.
     pub fn min(&self) -> Tensor {
         self.whole(|x| x.min_axis(0))
     }
@@ -51,9 +52,11 @@ impl Tensor {
     pub fn max_axes(&self, axes: &[isize]) -> Tensor {
         self.over_axes(axes, |x| x.max_axis(-1))
     }
+    /// Minimum over several axes, each kept with size 1: `torch.amin`.
     pub fn min_axes(&self, axes: &[isize]) -> Tensor {
         self.over_axes(axes, |x| x.min_axis(-1))
     }
+    /// Product over several axes, each kept with size 1.
     pub fn prod_axes(&self, axes: &[isize]) -> Tensor {
         self.over_axes(axes, |x| x.prod_axis(-1))
     }
@@ -61,6 +64,7 @@ impl Tensor {
     pub fn nan_max(&self) -> Tensor {
         self.whole(|x| x.nan_max_axis(0))
     }
+    /// The smallest element that is not NaN; NaN if all are.
     pub fn nan_min(&self) -> Tensor {
         self.whole(|x| x.nan_min_axis(0))
     }
@@ -68,6 +72,7 @@ impl Tensor {
     pub fn nan_max_axis(&self, axis: isize) -> Tensor {
         self.skip_nan(axis, f32::NEG_INFINITY, |x| x.max_axis(axis))
     }
+    /// [`Tensor::nan_min`] over one axis, kept with size 1.
     pub fn nan_min_axis(&self, axis: isize) -> Tensor {
         self.skip_nan(axis, f32::INFINITY, |x| x.min_axis(axis))
     }
@@ -87,6 +92,8 @@ impl Tensor {
     pub fn max_with_indices(&self, axis: isize) -> (Tensor, Tensor) {
         self.extreme_with_indices(axis, false)
     }
+    /// [`Tensor::min_axis`] and [`Tensor::argmin_axis`]: the values and the index of the first
+    /// minimum.
     pub fn min_with_indices(&self, axis: isize) -> (Tensor, Tensor) {
         self.extreme_with_indices(axis, true)
     }
@@ -110,6 +117,7 @@ impl Tensor {
     pub fn cummax(&self, axis: isize) -> (Tensor, Tensor) {
         self.running(axis, false)
     }
+    /// The minimum so far along `axis` and its index, as `torch.cummin`: see [`Tensor::cummax`].
     pub fn cummin(&self, axis: isize) -> (Tensor, Tensor) {
         self.running(axis, true)
     }

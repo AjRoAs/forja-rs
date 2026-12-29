@@ -649,10 +649,15 @@ impl Tensor {
 /// same element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScatterReduce {
+    /// Adds them.
     Sum,
+    /// Multiplies them.
     Prod,
+    /// Takes their mean.
     Mean,
+    /// Keeps the largest.
     Max,
+    /// Keeps the smallest.
     Min,
 }
 

@@ -21,6 +21,7 @@ pub struct Dists {
 }
 
 impl Dists {
+    /// From files that are already here: those of [`VGG16`] and [`DISTS`].
     pub fn from_files(
         vgg16: impl AsRef<Path>,
         weights: impl AsRef<Path>,
@@ -46,6 +47,7 @@ impl Dists {
         })
     }
 
+    /// The weights from the cache, downloaded if they are not there.
     #[cfg(feature = "download")]
     pub fn download(device: &Device) -> Result<Dists> {
         Dists::from_files(super::fetch(&VGG16)?, super::fetch(&DISTS)?, device)

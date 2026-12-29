@@ -51,11 +51,19 @@ use std::sync::atomic::Ordering;
 pub enum Sharding {
     /// Every member has all of it.
     Whole,
-    /// Member `i` has the [`piece`](crate::collective::piece) `i` of `axis`.
-    Split { axis: usize },
+    /// Member `i` has the [`piece`](fn@crate::collective::piece) `i` of `axis`.
+    Split {
+        /// The axis that is cut.
+        axis: usize,
+    },
     /// Cut into `groups` pieces, each for as many neighbouring members: two heads of keys for four
     /// members, say.
-    Shared { axis: usize, groups: usize },
+    Shared {
+        /// The axis that is cut.
+        axis: usize,
+        /// How many pieces there are.
+        groups: usize,
+    },
     /// Each member has a term of a sum that has not been needed yet. Only operations give it.
     Sum,
 }

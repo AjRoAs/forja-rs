@@ -125,6 +125,7 @@ impl<O> Default for Evaluator<O> {
 }
 
 impl<O: Send + 'static> Evaluator<O> {
+    /// Without metrics or observers.
     pub fn new() -> Evaluator<O> {
         Evaluator::default()
     }
@@ -135,6 +136,7 @@ impl<O: Send + 'static> Evaluator<O> {
         self
     }
 
+    /// Follows a metric.
     pub fn metric<Me: Metric>(mut self, metric: Me) -> Self
     where
         O: Adaptor<Me::Input>,
@@ -143,6 +145,7 @@ impl<O: Send + 'static> Evaluator<O> {
         self
     }
 
+    /// Adds something that follows the evaluation.
     pub fn observer(mut self, observer: impl Observer + 'static) -> Self {
         self.observers.0.push(Box::new(observer));
         self
@@ -154,6 +157,7 @@ impl<O: Send + 'static> Evaluator<O> {
         self
     }
 
+    /// The handle to stop the evaluation from elsewhere.
     pub fn interrupter(&self) -> Interrupter {
         self.interrupter.clone()
     }

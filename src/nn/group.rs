@@ -74,6 +74,7 @@ impl ParamGroup {
         self
     }
 
+    /// Whether the parameter `param`, called `name` in its model, belongs to the group.
     pub fn matches(&self, name: &str, param: &Param) -> bool {
         self.test(name, Some(param))
     }

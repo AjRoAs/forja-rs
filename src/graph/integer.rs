@@ -12,9 +12,13 @@ use std::collections::HashMap;
 /// point for all or one for each entry of `axis`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuantConst {
+    /// The codes, in their integer type.
     pub codes: Const,
+    /// One for all, or one for each entry of `axis`.
     pub scale: Vec<f32>,
+    /// As many as scales.
     pub zero: Vec<i64>,
+    /// The axis of the scales, if there are several.
     pub axis: usize,
 }
 

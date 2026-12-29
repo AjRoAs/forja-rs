@@ -26,7 +26,9 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What has gone through a connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Traffic {
+    /// Bytes sent.
     pub sent_bytes: u64,
+    /// Bytes received.
     pub received_bytes: u64,
     /// Operations, tensors sent and everything else that was asked of the server.
     pub requests: u64,

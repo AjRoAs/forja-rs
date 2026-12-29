@@ -8,13 +8,18 @@ use std::prelude::v1::*;
 /// Not equal is the opposite of equal, so that NaN differs from everything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Relation {
+    /// `a == b`.
     Eq,
+    /// `a != b`: true if either is NaN.
     Ne,
+    /// `a < b`.
     Lt,
+    /// `a <= b`.
     Le,
 }
 
 impl Relation {
+    /// All of them, in the order in which the kernels number them.
     pub const ALL: &'static [Relation] = &[Relation::Eq, Relation::Ne, Relation::Lt, Relation::Le];
 
     /// The condition on `x` and `y`, in WGSL.

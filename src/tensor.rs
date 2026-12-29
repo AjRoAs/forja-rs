@@ -219,6 +219,7 @@ pub struct Tensor(Arc<Node>);
 pub struct Grads(HashMap<u64, Tensor>);
 
 impl Grads {
+    /// The gradient of `t`, a leaf that asked for it. `None` if the loss does not depend on it.
     pub fn get(&self, t: &Tensor) -> Option<&Tensor> {
         self.0.get(&t.0.id)
     }
@@ -374,6 +375,8 @@ impl Tensor {
 
     // ---- creation ----
 
+    /// An `F32` tensor with these values, the last axis changing fastest. Panics unless they fill
+    /// `shape`.
     pub fn from_vec(data: Vec<f32>, shape: &[usize], device: &Device) -> Tensor {
         assert_eq!(
             data.len(),
@@ -450,13 +453,16 @@ impl Tensor {
         };
         Ok(Tensor::typed_leaf(device, buf, shape.to_vec(), dtype, false))
     }
+    /// An `F32` tensor with `value` everywhere.
     pub fn full(value: f32, shape: &[usize], device: &Device) -> Tensor {
         Tensor::line(value.to_bits(), 0, shape, DType::F32, device)
             .unwrap_or_else(|| Tensor::from_vec(vec![value; numel(shape)], shape, device))
     }
+    /// An `F32` tensor of zeros.
     pub fn zeros(shape: &[usize], device: &Device) -> Tensor {
         Tensor::full(0.0, shape, device)
     }
+    /// An `F32` tensor of ones.
     pub fn ones(shape: &[usize], device: &Device) -> Tensor {
         Tensor::full(1.0, shape, device)
     }
@@ -479,21 +485,27 @@ impl Tensor {
     pub(crate) fn with_buffer(&self, buf: Buf) -> Tensor {
         Tensor::typed_leaf(self.device(), buf, self.shape().to_vec(), self.dtype(), false)
     }
+    /// The size of every axis. A scalar has none.
     pub fn shape(&self) -> &[usize] {
         &self.0.shape
     }
+    /// How many axes it has.
     pub fn rank(&self) -> usize {
         self.0.shape.len()
     }
+    /// How many elements it has.
     pub fn len(&self) -> usize {
         numel(&self.0.shape)
     }
+    /// Whether it has no elements, because some axis has size 0.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// The device that holds it.
     pub fn device(&self) -> &Device {
         &self.0.device
     }
+    /// The type of its elements.
     pub fn dtype(&self) -> DType {
         self.0.dtype
     }
@@ -617,6 +629,8 @@ impl Tensor {
         let words = self.device().0.host(&self.0.buf)?;
         (self.dtype() == DType::F32).then(|| &bytemuck::cast_slice(words)[..self.len()])
     }
+    /// The value of a tensor with a single element, converted to `f32`. Panics if it has more. It
+    /// waits for the device, so avoid it in the middle of a loop.
     pub fn item(&self) -> f32 {
         assert_eq!(self.len(), 1, "item() on shape {:?}", self.shape());
         self.to_vec()[0]
@@ -999,21 +1013,26 @@ impl Tensor {
             vec![Some(grad(&x[0], y, g))]
         })
     }
+    /// `-x`.
     pub fn neg(&self) -> Tensor {
         if self.is_integer() {
             return &Tensor::from_i32(vec![0], &[], self.device()) - self;
         }
         self.unary_rule::<TWICE>(Unary::Neg, |_, _, g| g.neg())
     }
+    /// `e^x`.
     pub fn exp(&self) -> Tensor {
         self.unary_rule::<TWICE>(Unary::Exp, |_, y, g| g * y)
     }
+    /// The natural logarithm. NaN below 0 and minus infinity at 0.
     pub fn ln(&self) -> Tensor {
         self.unary_rule::<TWICE>(Unary::Ln, |x, _, g| g / x)
     }
+    /// The square root. NaN below 0.
     pub fn sqrt(&self) -> Tensor {
         self.unary_rule::<TWICE>(Unary::Sqrt, |_, y, g| &(g * 0.5) / y)
     }
+    /// The absolute value. Its gradient at 0 is 0.
     pub fn abs(&self) -> Tensor {
         if self.is_integer() {
             let negative = self.lt(&Tensor::from_i32(vec![0], &[], self.device()));
@@ -1025,16 +1044,19 @@ impl Tensor {
                 .unwrap_or_else(|| g * &(&x.step() - &x.neg().step()))
         })
     }
+    /// The hyperbolic tangent.
     pub fn tanh(&self) -> Tensor {
         self.unary_rule::<TWICE>(Unary::Tanh, |x, y, g| {
             x.times_slope(Curve::TanhSlope, [0.0; 3], g).unwrap_or_else(|| g - &(g * &y.square()))
         })
     }
+    /// `1 / (1 + e^-x)`.
     pub fn sigmoid(&self) -> Tensor {
         self.unary_rule::<TWICE>(Unary::Sigmoid, |x, y, g| {
             x.times_slope(Curve::SigmoidSlope, [0.0; 3], g).unwrap_or_else(|| g * &(y - &y.square()))
         })
     }
+    /// `max(x, 0)`. Its gradient at 0 is 0.
     pub fn relu(&self) -> Tensor {
         if self.is_integer() {
             return self.maximum(0);
@@ -1063,6 +1085,7 @@ impl Tensor {
         let x = self.detach();
         x.unary(Unary::Step, |_, _, _| unreachable!("detached input"))
     }
+    /// `x * x`.
     pub fn square(&self) -> Tensor {
         if NO_GRAD.get() || !self.0.requires_grad || !self.dtype().is_float() {
             return self * self;
@@ -1290,6 +1313,7 @@ impl Tensor {
     pub fn eq(&self, rhs: impl Operand) -> Tensor {
         self.compare(Binary::Eq, &rhs.operand(self))
     }
+    /// `self != rhs`, true where either is NaN. See [`Tensor::eq`].
     pub fn ne(&self, rhs: impl Operand) -> Tensor {
         // Not a comparison of its own, so that NaN differs from everything.
         let rhs = rhs.operand(self);
@@ -1299,15 +1323,19 @@ impl Tensor {
         let equal = self.mask(Binary::Eq, &rhs).to_dtype(DType::I32);
         (&equal * -1.0 + 1.0).to_dtype(DType::Bool)
     }
+    /// `self < rhs`, false where either is NaN. See [`Tensor::eq`].
     pub fn lt(&self, rhs: impl Operand) -> Tensor {
         self.compare(Binary::Lt, &rhs.operand(self))
     }
+    /// `self <= rhs`, false where either is NaN. See [`Tensor::eq`].
     pub fn le(&self, rhs: impl Operand) -> Tensor {
         self.compare(Binary::Le, &rhs.operand(self))
     }
+    /// `self > rhs`, false where either is NaN. See [`Tensor::eq`].
     pub fn gt(&self, rhs: impl Operand) -> Tensor {
         rhs.operand(self).lt(self)
     }
+    /// `self >= rhs`, false where either is NaN. See [`Tensor::eq`].
     pub fn ge(&self, rhs: impl Operand) -> Tensor {
         rhs.operand(self).le(self)
     }
@@ -1337,6 +1365,8 @@ impl Tensor {
         d as usize
     }
 
+    /// The same elements in another shape, without copying them. Panics if `shape` has another
+    /// number of elements: there is no -1 to work one size out.
     pub fn reshape(&self, shape: &[usize]) -> Tensor {
         assert_eq!(
             self.len(),
@@ -1409,6 +1439,8 @@ impl Tensor {
         })
     }
 
+    /// The axes in another order: axis `i` of the result is axis `axes[i]`. Panics unless `axes`
+    /// names each axis once.
     pub fn permute(&self, axes: &[usize]) -> Tensor {
         let mut inverse = vec![usize::MAX; self.rank()];
         assert_eq!(
@@ -1433,12 +1465,15 @@ impl Tensor {
         self.gather_rule::<TWICE>(view, move |_, g| g.permute(&inverse))
     }
 
+    /// Swaps two axes. Negative ones count from the last.
     pub fn transpose(&self, a: isize, b: isize) -> Tensor {
         let mut axes: Vec<usize> = (0..self.rank()).collect();
         axes.swap(self.axis(a), self.axis(b));
         self.permute(&axes)
     }
 
+    /// Repeats the axes of size 1, and adds axes in front, until the shape is `shape`. Panics if it
+    /// cannot.
     pub fn expand(&self, shape: &[usize]) -> Tensor {
         assert_eq!(
             broadcast_shape(self.shape(), shape),
@@ -1537,6 +1572,8 @@ impl Tensor {
         self.place(&view, &shape)
     }
 
+    /// Joins tensors along an axis that they already have; the other sizes must match. Types are
+    /// promoted as in any operation between two tensors. `stack` adds an axis.
     pub fn cat(parts: &[&Tensor], axis: isize) -> Tensor {
         if let &[only] = parts {
             return only.to_dtype(only.result());
@@ -1680,6 +1717,7 @@ impl Tensor {
             vec![Some(g.expand(x[0].shape()))]
         })
     }
+    /// Mean over one axis, kept with size 1.
     pub fn mean_axis(&self, axis: isize) -> Tensor {
         if let Some(y) = self.dtype().is_float().then(|| self.axis(axis)).and_then(|d| {
             self.scaled_sum(d, 1.0 / self.shape()[d] as f32)
@@ -1724,6 +1762,7 @@ impl Tensor {
     pub fn sum(&self) -> Tensor {
         self.reshape(&[self.len()]).sum_axis(0).reshape(&[])
     }
+    /// The mean of all elements, with shape `[]`.
     pub fn mean(&self) -> Tensor {
         self.reshape(&[self.len()]).mean_axis(0).reshape(&[])
     }
@@ -2134,6 +2173,7 @@ impl Tensor {
 
     // ---- losses ----
 
+    /// The logarithm of [`Tensor::softmax`], exact where the probability is too small for its type.
     pub fn log_softmax(&self, axis: isize) -> Tensor {
         if self.dtype() != self.float_lane() {
             let fast = (self.axis(axis) + 1 == self.rank()).then(|| self.narrow_norm(NormKind::LogSoftmax, 0.0, None, None));
@@ -2142,6 +2182,7 @@ impl Tensor {
         self.fused_softmax(axis, true)
             .unwrap_or_else(|| self - &self.logsumexp_axis(axis))
     }
+    /// `e^x / sum(e^x)` along `axis`.
     pub fn softmax(&self, axis: isize) -> Tensor {
         if self.dtype() != self.float_lane() {
             let fast = (self.axis(axis) + 1 == self.rank()).then(|| self.narrow_norm(NormKind::Softmax, 0.0, None, None));
@@ -2191,6 +2232,7 @@ impl Tensor {
         let targets = Tensor::from_i32(targets.iter().map(|&t| t as i32).collect(), &[n], self.device());
         loss::CrossEntropy::default().forward(self, &targets)
     }
+    /// The mean of the squared differences, with shape `[]`. Panics unless both shapes are equal.
     pub fn mse(&self, target: &Tensor) -> Tensor {
         assert_eq!(self.shape(), target.shape(), "mse needs equal shapes");
         let lane = self.float_lane_with(target);

@@ -152,22 +152,27 @@ impl Tensor {
 /// How far apart two values may be: by `absolute`, or by `relative` times the larger one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tolerance {
+    /// How far apart, as a part of the larger value.
     pub relative: f64,
+    /// How far apart, whatever the values.
     pub absolute: f64,
 }
 
 impl Tolerance {
+    /// Only equal values.
     pub const EXACT: Tolerance = Tolerance {
         relative: 0.0,
         absolute: 0.0,
     };
 
+    /// Up to this part of the larger value.
     pub fn relative(relative: f64) -> Tolerance {
         Tolerance {
             relative,
             absolute: 0.0,
         }
     }
+    /// Up to this difference.
     pub fn absolute(absolute: f64) -> Tolerance {
         Tolerance {
             relative: 0.0,
