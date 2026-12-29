@@ -4,7 +4,16 @@ RTX 5070 Laptop y Radeon 860M, Windows 11, llama.cpp b13548. Pesos de 4096 x 409
 
 **La CPU estuvo entre el 85 y el 100 % por compilaciones ajenas.** Las dos bibliotecas se alternan en el mismo proceso, así que las razones son más fiables que los tiempos, pero hay valores sueltos que son ruido: con copia todos los formatos ejecutan el mismo producto y aun así alguno se aparta un 80 %. Conviene repetir la medida con el equipo libre.
 
-Se midió sobre `8e5a749` más estos cambios, antes de fusionarlos con los arreglos del driver de AMD de `7f36ac2`.
+Se midió sobre `8e5a749` más estos cambios, antes de fusionarlos con los arreglos del driver de AMD de `7f36ac2`. Ya fusionados (`449edd0`), en la Radeon y sin copia, solo se han repetido cuatro formatos:
+
+| Formato | 16 filas | 256 filas |
+|---|---:|---:|
+| Q8_0 | 0.403 / 0.441 (1.09) | 2.199 / 2.993 (1.36) |
+| Q4K | 0.302 / 0.427 (1.41) | 2.044 / 3.231 (1.58) |
+| Q6K | 0.418 / 0.605 (1.45) | 2.284 / 2.578 (1.13) |
+| IQ2_S | 0.495 / 0.365 (0.74) | 2.678 / 1.503 (0.56) |
+
+Lo que falta está en [PENDIENTE.md](../PENDIENTE.md#por-implementar).
 
 Forja va con `--tf32`; sin esa opción sus productos son exactos en `f32` y mucho más lentos con muchas filas. "Con copia" es `FORJA_VULKAN_PACKED_MIB=320`, que gasta 32 MiB más por capa.
 

@@ -41,7 +41,20 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
    - **Convoluciones contra TF32:** Winograd gana en las de 3x3 menos cuando hay muchos canales y pocos píxeles (1280 canales a 16x16: 1,8 veces más lenta). La 3x3 con paso 2 (1,85 veces) y la 1x1 (1,16) también pierden contra TF32, no contra `f32` exacto; el gradiente de la 7x7 con paso 2 pierde contra los dos.
    - **Gradientes de convolución en `f32` con paso mayor que 1:** cuDNN solo es rápido con motores que no repiten los bits, y no se usan. El de la imagen se puede escribir como una convolución de paso 1 por cada fase del paso.
 2. **Velocidad de las convoluciones en Vulkan y WebGPU** (`t_1629ba8f`; en `f16`, `t_d7d7940d`): las capas de 1 y 2 ejes van ya en una pasada, y las de 3x3 con paso 1 y sus gradientes por Winograd, a 0,8-1,2 veces el tiempo de PyTorch en CUDA con TF32. Quedan de 1,2 a 3,8 veces por detrás las de 1x1, con paso 2, 1-D, por grupos y dilatadas, y a 19 las de 3 ejes ([tabla](OPERACIONES.md)). El gradiente de la imagen con paso mayor que 2 y las de 3 ejes siguen copiando ventanas. En CPU softmax queda 1,3 veces por detrás de PyTorch, limitado por la memoria y no por el cálculo.
-   - **Pesos cuantizados en Vulkan con 16 filas o más** (`t_c07b2c16`): con TF32, entre 1,2 y 2,4 veces el tiempo de llama.cpp en la RTX (40 capas encadenadas, 16 y 256 filas), y 1,5-1,9 con `Q2_K` en la Radeon. Son medidas orientativas, con la máquina ocupada. Exactos en `f32`, de 1,8 a 3,9 con 16 filas en la RTX.
+   - **Pesos cuantizados en Vulkan con 16 filas o más** (`t_c07b2c16`): la meta es igualar o superar a llama.cpp b13548 con TF32. Medido el 29-12-2026 con 22 formatos, 4096 x 4096 y 8 capas encadenadas, con la CPU ocupada ([tablas](operaciones/ggml-vulkan-tf32-5070-860m.md)). Velocidad media frente a llama.cpp; más de 1 gana forja:
+
+     | GPU | 16 filas | 256 filas | 256 filas, con copia `f16` |
+     |---|---|---|---|
+     | Radeon 860M | 0,92 (gana en 10 de 22) | 1,01 (13 de 22) | 1,50 (22 de 22) |
+     | RTX 5070 Laptop | 0,75 (1 de 22) | 0,58 (0 de 22) | 0,75 (1 de 22) |
+
+     - **RTX, lo principal:** abrir los pesos dentro de la carga de matrices de `VK_NV_cooperative_matrix2`, como llama.cpp (`mul_mm_cm2.comp` y `dequant_funcs_cm2.glsl`): `coopMatLoadTensorNV` recibe una función por formato. Hace falta un shader GLSL compilado a SPIR-V, como `flexible.comp`. Empezar por `Q4K`, cuyas escalas llama.cpp lee antes y deja en memoria de grupo, y medirlo antes de escribir los demás formatos.
+     - **RTX, el producto en sí:** con la copia `f16` ya no se abre nada y aun así va a 0,75. llama.cpp acumula en `f16`; forja suma en `f16` tramos de 256 productos y los tramos en `f32`. Falta saber cuánto cuesta esa diferencia y cuánta precisión se pierde sin ella. Preparar las activaciones cuesta además unos 0,028 ms por capa.
+     - **RTX con 16 filas:** los kernels de `Q4K` suman 0,073 ms por capa y la medida completa da 0,133, frente a 0,105 de llama.cpp. Falta averiguar a qué se debe el resto.
+     - **Radeon sin copia:** los formatos de rejilla. Con 256 filas, `IQ1_*`, `IQ2_*` e `IQ3_*` van entre 0,48 y 0,77, y `Q2K` a 0,84. Con 16 filas también pierden `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q3K` y `Q8_0`; este último ganó por poco al repetirlo tras `449edd0`.
+     - **La copia `f16`** (`FORJA_VULKAN_PACKED_MIB`) está apagada por defecto porque gasta 32 MiB más por matriz de 4096 x 4096. Falta decidir si se activa sola cuando sobra memoria.
+     - **Medidas y tests:** repetir la tabla con la máquina en reposo; medir la RTX después de `449edd0`, la Radeon 880M y la RTX 5060 Ti; y pasar la suite completa, porque sobre esa fusión solo se han ejecutado `tests/half.rs` en las dos GPU de Vulkan y los tests de `flexible`.
+     - **Al medir:** datos que no sean cero, capas distintas encadenadas y todos los acumuladores escritos. Sin eso, las pruebas aisladas dieron tiempos falsos ([detalle](BACKENDS.md#productos-en-vulkan-y-webgpu-con-pesos-guardados)).
    - **`max_pool2d` con NaN:** la CPU los ignora y las GPU los propagan.
 3. **Tipos de datos, lo que falta:**
    - De los pesos en bloques (`BlockWeight`):
@@ -158,7 +171,7 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
    - **JAX en CUDA:** gradientes que XLA junta en una pasada (`layer_norm`, `softmax`), GRU de 1024 y `svd` de 2048 y 4096.
    - **JAX en la CPU:** Adan y Lion (de 4,6 a 7 veces), `svd` de muchas matrices pequeñas (unas 3) y transponer `f16` y `bf16` (2,5).
    - **CuPy:** ordenar 4 millones (2,5 veces) y `solve`, `det` e `inverse` de 512 a 4096 (de 1,2 a 1,7).
-   - **Vulkan sobre la Radeon 880M (26-12):** detrás de ggml en 67 de 75 productos. Con 256 filas, `Q3K` tarda 8,02 ms frente a 1,772 y `MXFP4` 6,765 frente a 1,509.
+   - **Vulkan sobre la Radeon 880M (26-12):** detrás de ggml en 67 de 75 productos, antes de los kernels del 29-12 (`t_c07b2c16`). Con 256 filas, `Q3K` tarda 8,02 ms frente a 1,772 y `MXFP4` 6,765 frente a 1,509.
    - **Burn en Vulkan sobre la Radeon 880M (26-12):** más rápido que forja en transponer y unir `f16` y `bf16` (de 4,6 a 9,5 veces), transponer `f32` (3,7), convolución por canales 7x7 en `f16` (4,5), convolución traspuesta 4x4 (4,3), atención (de 1,8 a 2,7) y `make zeros` y `full` (2,9). Los tiempos de forja son del 25-12 (6530ca4).
 
 ## Segundas derivadas: lo que falta
