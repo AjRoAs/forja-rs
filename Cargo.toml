@@ -205,6 +205,10 @@ name = "moe"
 required-features = ["std"]
 
 [[test]]
+name = "ssm"
+required-features = ["std"]
+
+[[test]]
 name = "placement"
 required-features = ["std"]
 

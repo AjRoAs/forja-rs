@@ -19,6 +19,8 @@ mod initializer;
 mod layers;
 #[path = "nn/lora.rs"]
 mod lora;
+#[path = "nn/mamba.rs"]
+mod mamba;
 #[path = "nn/moe.rs"]
 mod moe;
 #[path = "nn/module.rs"]
@@ -31,6 +33,8 @@ mod quant_linear;
 mod quantizer;
 #[path = "nn/recurrent.rs"]
 mod recurrent;
+#[path = "nn/rwkv.rs"]
+mod rwkv;
 #[path = "nn/pool.rs"]
 mod pool;
 #[path = "nn/sequence.rs"]
@@ -44,6 +48,7 @@ pub use group::ParamGroup;
 pub use initializer::*;
 pub use layers::*;
 pub use lora::*;
+pub use mamba::*;
 pub use moe::*;
 pub use module::*;
 pub use more::*;
@@ -51,6 +56,7 @@ pub use quant_linear::*;
 use quantizer::Observer;
 pub use quantizer::{QuantWeight, Quantizer};
 pub use recurrent::*;
+pub use rwkv::*;
 pub use pool::*;
 pub use sequence::*;
 #[doc(hidden)]

@@ -83,6 +83,8 @@ mod resample;
 mod sample;
 #[path = "tensor/search.rs"]
 mod search;
+#[path = "tensor/ssm.rs"]
+mod ssm;
 #[path = "tensor/sequence.rs"]
 mod sequence;
 #[path = "tensor/signal.rs"]

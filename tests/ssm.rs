@@ -1,0 +1,383 @@
+//! Mamba (`Tensor::selective_scan`, `nn::Mamba`, `nn::MambaCache`) and RWKV (`Tensor::wkv`,
+//! `nn::RwkvBlock`, `nn::RwkvCache`) against PyTorch in double precision on the CPU and single
+//! precision on every device. Fixtures come from `scripts/gen_ssm_fixtures.py`.
+
+use forja::nn::{Mamba, MambaCache, MambaConfig, Module, RwkvBlock, RwkvCache, RwkvConfig};
+use forja::{DType, Device, Rng, Status, Tensor, Tolerance, io};
+use std::collections::BTreeMap;
+
+const FIXTURES: &[u8] = include_bytes!("data/ssm.safetensors");
+
+fn devices() -> Vec<Device> {
+    let ids: Vec<String> = match std::env::var("FORJA_TEST_DEVICES") {
+        Ok(only) => only.split(',').map(String::from).collect(),
+        Err(_) => Device::list()
+            .into_iter()
+            .filter(|d| d.status != Status::DetectedOnly)
+            .map(|d| d.id)
+            .collect(),
+    };
+    let others = ids
+        .iter()
+        .filter(|id| *id != "cpu")
+        .map(|id| Device::open(id).unwrap());
+    std::iter::once(Device::cpu()).chain(others).collect()
+}
+
+fn fixtures() -> BTreeMap<String, Tensor> {
+    io::from_bytes(FIXTURES, &Device::cpu()).unwrap()
+}
+
+#[track_caller]
+fn close(what: &str, got: &Tensor, want: &Tensor, tol: f64) {
+    let scale = want
+        .to_vec_f64()
+        .into_iter()
+        .filter(|v| v.is_finite())
+        .fold(1.0f64, |m, v| m.max(v.abs()));
+    let want = want.to_device(&Device::cpu()).to_dtype(got.dtype());
+    if let Err(e) = got
+        .to_device(&Device::cpu())
+        .check_close(&want, Tolerance::absolute(tol * scale))
+    {
+        panic!("{what} in {:?} on {}: {e}", got.dtype(), got.device().name());
+    }
+}
+
+fn cast(t: &Tensor, dtype: DType, dev: &Device) -> Tensor {
+    t.to_dtype(dtype).to_device(dev)
+}
+
+#[test]
+fn selective_scan_matches_pytorch() {
+    let fx = fixtures();
+    for dev in devices() {
+        let dtypes: &[DType] = if dev == Device::cpu() {
+            &[DType::F64, DType::F32]
+        } else {
+            &[DType::F32]
+        };
+        for &dtype in dtypes {
+            let tol = if dtype == DType::F64 { 1e-11 } else { 2e-5 };
+
+            // Full scan: 3D B/C, D, Z, initial state.
+            let u = cast(&fx["scan_full.u"], dtype, &dev).requires_grad();
+            let delta = cast(&fx["scan_full.delta"], dtype, &dev).requires_grad();
+            let a = cast(&fx["scan_full.a"], dtype, &dev).requires_grad();
+            let b = cast(&fx["scan_full.b"], dtype, &dev).requires_grad();
+            let c = cast(&fx["scan_full.c"], dtype, &dev).requires_grad();
+            let d = cast(&fx["scan_full.d"], dtype, &dev).requires_grad();
+            let z = cast(&fx["scan_full.z"], dtype, &dev).requires_grad();
+            let state = cast(&fx["scan_full.state"], dtype, &dev).requires_grad();
+            let (y, last) =
+                Tensor::selective_scan(&u, &delta, &a, &b, &c, Some(&d), Some(&z), Some(&state));
+            close("scan_full.y", &y, &fx["scan_full.y"], tol);
+            close("scan_full.last", &last, &fx["scan_full.y1"], tol);
+            let w0 = cast(&fx["scan_full.dy"], dtype, &dev);
+            let w1 = cast(&fx["scan_full.dy1"], dtype, &dev);
+            let grads = (&(&y * &w0).sum() + &(&last * &w1).sum()).backward();
+            for (name, t) in [
+                ("u", &u),
+                ("delta", &delta),
+                ("a", &a),
+                ("b", &b),
+                ("c", &c),
+                ("d", &d),
+                ("z", &z),
+                ("state", &state),
+            ] {
+                close(
+                    &format!("scan_full.{name}.grad"),
+                    grads.get(t).unwrap(),
+                    &fx[&format!("scan_full.{name}.grad")],
+                    tol,
+                );
+            }
+
+            // 4D B/C without D, Z or initial state.
+            let u2 = cast(&fx["scan_4d.u"], dtype, &dev).requires_grad();
+            let delta2 = cast(&fx["scan_4d.delta"], dtype, &dev).requires_grad();
+            let a2 = cast(&fx["scan_4d.a"], dtype, &dev).requires_grad();
+            let b2 = cast(&fx["scan_4d.b"], dtype, &dev).requires_grad();
+            let c2 = cast(&fx["scan_4d.c"], dtype, &dev).requires_grad();
+            let (y2, last2) = Tensor::selective_scan(&u2, &delta2, &a2, &b2, &c2, None, None, None);
+            close("scan_4d.y", &y2, &fx["scan_4d.y"], tol);
+            close("scan_4d.last", &last2, &fx["scan_4d.y1"], tol);
+            let w0 = cast(&fx["scan_4d.dy"], dtype, &dev);
+            let w1 = cast(&fx["scan_4d.dy1"], dtype, &dev);
+            let grads2 = (&(&y2 * &w0).sum() + &(&last2 * &w1).sum()).backward();
+            for (name, t) in [
+                ("u", &u2),
+                ("delta", &delta2),
+                ("a", &a2),
+                ("b", &b2),
+                ("c", &c2),
+            ] {
+                close(
+                    &format!("scan_4d.{name}.grad"),
+                    grads2.get(t).unwrap(),
+                    &fx[&format!("scan_4d.{name}.grad")],
+                    tol,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mamba_block_and_cache_match_pytorch() {
+    let fx = fixtures();
+    for dev in devices() {
+        let dtypes: &[DType] = if dev == Device::cpu() {
+            &[DType::F64, DType::F32]
+        } else {
+            &[DType::F32]
+        };
+        for &dtype in dtypes {
+            let tol = if dtype == DType::F64 { 1e-11 } else { 2e-5 };
+            let mut rng = Rng::new(0);
+            let mut cfg = MambaConfig::new(8);
+            cfg.state = 4;
+            cfg.conv = 3;
+            cfg.expand = 2;
+            cfg.dt_rank = 2;
+            let mamba = Mamba::new(&cfg, &mut rng, &dev);
+            for (pname, p) in mamba.params() {
+                p.convert(dtype);
+                p.set(&cast(&fx[&format!("mamba.{pname}")], dtype, &dev));
+            }
+            let x = cast(&fx["mamba.x"], dtype, &dev).requires_grad();
+            let y = mamba.forward(&x);
+            close("mamba.y", &y, &fx["mamba.y"], tol);
+
+            let w = cast(&fx["mamba.dy"], dtype, &dev);
+            let grads = (&y * &w).sum().backward();
+            close("mamba.x.grad", grads.get(&x).unwrap(), &fx["mamba.x.grad"], tol);
+            for (pname, p) in mamba.params() {
+                close(
+                    &format!("mamba.{pname}.grad"),
+                    grads.get(&p.get()).unwrap(),
+                    &fx[&format!("mamba.{pname}.grad")],
+                    tol,
+                );
+            }
+
+            // Streaming step-by-step (1 token at a time, and chunked 2 + 4) matches forward.
+            let mut cache1 = MambaCache::new();
+            let mut steps = Vec::new();
+            for t in 0..6 {
+                steps.push(mamba.step(&x.detach().narrow(1, t, 1), &mut cache1));
+            }
+            let streamed = Tensor::cat(&steps.iter().collect::<Vec<_>>(), 1);
+            close("mamba.step_1", &streamed, &fx["mamba.y"], tol);
+
+            let mut cache2 = MambaCache::new();
+            let part1 = mamba.step(&x.detach().narrow(1, 0, 2), &mut cache2);
+            let part2 = mamba.step(&x.detach().narrow(1, 2, 4), &mut cache2);
+            let chunked = Tensor::cat(&[&part1, &part2], 1);
+            close("mamba.step_chunked", &chunked, &fx["mamba.y"], tol);
+        }
+    }
+}
+
+#[test]
+fn wkv_and_rwkv_block_match_pytorch() {
+    let fx = fixtures();
+    for dev in devices() {
+        let dtypes: &[DType] = if dev == Device::cpu() {
+            &[DType::F64, DType::F32]
+        } else {
+            &[DType::F32]
+        };
+        for &dtype in dtypes {
+            let tol = if dtype == DType::F64 { 1e-11 } else { 2e-5 };
+
+            // 1. WKV with data-dependent decay, bonus u, initial state, kd != vd.
+            let r = cast(&fx["wkv_full.r"], dtype, &dev).requires_grad();
+            let k = cast(&fx["wkv_full.k"], dtype, &dev).requires_grad();
+            let v = cast(&fx["wkv_full.v"], dtype, &dev).requires_grad();
+            let w = cast(&fx["wkv_full.w"], dtype, &dev).requires_grad();
+            let u = cast(&fx["wkv_full.u"], dtype, &dev).requires_grad();
+            let state = cast(&fx["wkv_full.state"], dtype, &dev).requires_grad();
+            let (y, last) = Tensor::wkv(&r, &k, &v, &w, Some(&u), Some(&state));
+            close("wkv_full.y", &y, &fx["wkv_full.y"], tol);
+            close("wkv_full.last", &last, &fx["wkv_full.y1"], tol);
+            let w0 = cast(&fx["wkv_full.dy"], dtype, &dev);
+            let w1 = cast(&fx["wkv_full.dy1"], dtype, &dev);
+            let grads = (&(&y * &w0).sum() + &(&last * &w1).sum()).backward();
+            for (name, t) in [
+                ("r", &r),
+                ("k", &k),
+                ("v", &v),
+                ("w", &w),
+                ("u", &u),
+                ("state", &state),
+            ] {
+                close(
+                    &format!("wkv_full.{name}.grad"),
+                    grads.get(t).unwrap(),
+                    &fx[&format!("wkv_full.{name}.grad")],
+                    tol,
+                );
+            }
+
+            // 2. WKV with static decay [H, K], no u, no state.
+            let r2 = cast(&fx["wkv_static.r"], dtype, &dev).requires_grad();
+            let k2 = cast(&fx["wkv_static.k"], dtype, &dev).requires_grad();
+            let v2 = cast(&fx["wkv_static.v"], dtype, &dev).requires_grad();
+            let w2 = cast(&fx["wkv_static.w"], dtype, &dev).requires_grad();
+            let (y2, last2) = Tensor::wkv(&r2, &k2, &v2, &w2, None, None);
+            close("wkv_static.y", &y2, &fx["wkv_static.y"], tol);
+            close("wkv_static.last", &last2, &fx["wkv_static.y1"], tol);
+            let w0 = cast(&fx["wkv_static.dy"], dtype, &dev);
+            let w1 = cast(&fx["wkv_static.dy1"], dtype, &dev);
+            let grads2 = (&(&y2 * &w0).sum() + &(&last2 * &w1).sum()).backward();
+            for (name, t) in [("r", &r2), ("k", &k2), ("v", &v2), ("w", &w2)] {
+                close(
+                    &format!("wkv_static.{name}.grad"),
+                    grads2.get(t).unwrap(),
+                    &fx[&format!("wkv_static.{name}.grad")],
+                    tol,
+                );
+            }
+
+            // 3. Full RWKV block + streaming cache equivalence.
+            let mut rng = Rng::new(0);
+            let cfg = RwkvConfig::new(8, 2, 12);
+            let block = RwkvBlock::new(&cfg, &mut rng, &dev);
+            for (pname, p) in block.params() {
+                p.convert(dtype);
+                p.set(&cast(&fx[&format!("rwkv.{pname}")], dtype, &dev));
+            }
+            let x = cast(&fx["rwkv.x"], dtype, &dev).requires_grad();
+            let y = block.forward(&x);
+            close("rwkv.y", &y, &fx["rwkv.y"], tol);
+            let rw = cast(&fx["rwkv.dy"], dtype, &dev);
+            let rgrads = (&y * &rw).sum().backward();
+            close("rwkv.x.grad", rgrads.get(&x).unwrap(), &fx["rwkv.x.grad"], tol);
+            for (pname, p) in block.params() {
+                close(
+                    &format!("rwkv.{pname}.grad"),
+                    rgrads.get(&p.get()).unwrap(),
+                    &fx[&format!("rwkv.{pname}.grad")],
+                    tol,
+                );
+            }
+
+            let mut cache1 = RwkvCache::new();
+            let mut steps = Vec::new();
+            for t in 0..6 {
+                steps.push(block.step(&x.detach().narrow(1, t, 1), &mut cache1));
+            }
+            let streamed = Tensor::cat(&steps.iter().collect::<Vec<_>>(), 1);
+            close("rwkv.step_1", &streamed, &fx["rwkv.y"], tol);
+
+            let mut cache2 = RwkvCache::new();
+            let p1 = block.step(&x.detach().narrow(1, 0, 2), &mut cache2);
+            let p2 = block.step(&x.detach().narrow(1, 2, 4), &mut cache2);
+            close("rwkv.step_chunked", &Tensor::cat(&[&p1, &p2], 1), &fx["rwkv.y"], tol);
+        }
+    }
+}
+
+#[test]
+fn ssm_edge_cases_and_second_derivatives() {
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(11);
+
+    // Empty sequences (L = 0) and single step (L = 1).
+    let u0 = Tensor::zeros(&[2, 0, 4], &cpu);
+    let d0 = Tensor::zeros(&[2, 0, 4], &cpu);
+    let a = Tensor::full(-1.0, &[4, 3], &cpu);
+    let b0 = Tensor::zeros(&[2, 0, 3], &cpu);
+    let c0 = Tensor::zeros(&[2, 0, 3], &cpu);
+    let h0 = Tensor::randn(&[2, 4, 3], &mut rng, &cpu);
+    let (y0, last0) = Tensor::selective_scan(&u0, &d0, &a, &b0, &c0, None, None, Some(&h0));
+    assert_eq!(y0.shape(), &[2, 0, 4]);
+    assert_eq!(last0.to_vec(), h0.to_vec());
+
+    let r0 = Tensor::zeros(&[2, 0, 2, 3], &cpu);
+    let w0 = Tensor::full(0.5, &[2, 3], &cpu);
+    let s0 = Tensor::randn(&[2, 2, 3, 3], &mut rng, &cpu);
+    let (wy0, wlast0) = Tensor::wkv(&r0, &r0, &r0, &w0, None, Some(&s0));
+    assert_eq!(wy0.shape(), &[2, 0, 2, 3]);
+    assert_eq!(wlast0.to_vec(), s0.to_vec());
+
+    // Empty Mamba & RWKV blocks and config JSON round-trips.
+    let mcfg = MambaConfig::new(8);
+    assert_eq!(MambaConfig::from_json(&mcfg.to_json()).unwrap(), mcfg);
+    let mamba = Mamba::new(&mcfg, &mut rng, &cpu);
+    assert_eq!(mamba.forward(&Tensor::zeros(&[2, 0, 8], &cpu)).shape(), &[2, 0, 8]);
+
+    let rcfg = RwkvConfig::new(8, 2, 12);
+    assert_eq!(RwkvConfig::from_json(&rcfg.to_json()).unwrap(), rcfg);
+    let rwkv = RwkvBlock::new(&rcfg, &mut rng, &cpu);
+    assert_eq!(rwkv.forward(&Tensor::zeros(&[2, 0, 8], &cpu)).shape(), &[2, 0, 8]);
+
+    // NaN propagation in selective_scan and wkv.
+    let u_nan = Tensor::from_vec(vec![1.0, f32::NAN, 2.0, 3.0], &[1, 2, 2], &cpu);
+    let dt = Tensor::full(0.5, &[1, 2, 2], &cpu);
+    let a2 = Tensor::full(-1.0, &[2, 2], &cpu);
+    let bc = Tensor::ones(&[1, 2, 2], &cpu);
+    let (yn, _) = Tensor::selective_scan(&u_nan, &dt, &a2, &bc, &bc, None, None, None);
+    let yn_v = yn.to_vec();
+    assert!(yn_v[0].is_finite() && yn_v[1].is_nan() && yn_v[3].is_nan());
+
+    // Second derivatives of both selective_scan and wkv match central finite differences.
+    let eps = 1e-6;
+    let u64 = Tensor::from_f64(vec![0.3, -0.5, 0.7, -0.2, 0.4, 0.6], &[1, 3, 2], &cpu).requires_grad();
+    let dt64 = Tensor::from_f64(vec![0.4, 0.6, 0.3, 0.5, 0.7, 0.2], &[1, 3, 2], &cpu);
+    let a64 = Tensor::from_f64(vec![-0.8, -1.2, -0.5, -1.5], &[2, 2], &cpu);
+    let b64 = Tensor::from_f64(vec![0.2, -0.3, 0.5, 0.1, -0.4, 0.6], &[1, 3, 2], &cpu);
+    let c64 = Tensor::from_f64(vec![-0.1, 0.4, 0.3, -0.5, 0.2, 0.7], &[1, 3, 2], &cpu);
+    let (sy, _) = Tensor::selective_scan(&u64, &dt64, &a64, &b64, &c64, None, None, None);
+    let sg1 = sy.square().sum().backward_graph().unwrap();
+    let sdu = sg1.get(&u64).unwrap().clone();
+    let sg2 = sdu.square().sum().backward();
+    let s_got = sg2.get(&u64).unwrap().to_vec_f64();
+    let base = u64.to_vec_f64();
+    for i in 0..base.len() {
+        let eval = |delta: f64| {
+            let mut v = base.clone();
+            v[i] += delta;
+            let t = Tensor::from_f64(v, &[1, 3, 2], &cpu).requires_grad();
+            let (y, _) = Tensor::selective_scan(&t, &dt64, &a64, &b64, &c64, None, None, None);
+            let g = y.square().sum().backward();
+            g.get(&t).unwrap().square().sum().to_vec_f64()[0]
+        };
+        let fd = (eval(eps) - eval(-eps)) / (2.0 * eps);
+        assert!(
+            (s_got[i] - fd).abs() < 1e-5 * fd.abs().max(1.0),
+            "selective_scan 2nd grad mismatch at {i}: got {}, fd {fd}",
+            s_got[i]
+        );
+    }
+
+    let r64 = Tensor::from_f64(vec![0.3, -0.4, 0.5, 0.2, -0.6, 0.7], &[1, 3, 1, 2], &cpu).requires_grad();
+    let k64 = Tensor::from_f64(vec![0.5, 0.2, -0.3, 0.4, 0.1, -0.5], &[1, 3, 1, 2], &cpu);
+    let v64 = Tensor::from_f64(vec![-0.2, 0.6, 0.4, -0.1, 0.3, 0.5], &[1, 3, 1, 2], &cpu);
+    let w64 = Tensor::from_f64(vec![0.7, 0.8], &[1, 2], &cpu);
+    let u_bonus = Tensor::from_f64(vec![0.3, -0.2], &[1, 2], &cpu);
+    let (wy, _) = Tensor::wkv(&r64, &k64, &v64, &w64, Some(&u_bonus), None);
+    let wg1 = wy.square().sum().backward_graph().unwrap();
+    let wdr = wg1.get(&r64).unwrap().clone();
+    let wg2 = wdr.square().sum().backward();
+    let w_got = wg2.get(&r64).unwrap().to_vec_f64();
+    let rbase = r64.to_vec_f64();
+    for i in 0..rbase.len() {
+        let eval = |delta: f64| {
+            let mut v = rbase.clone();
+            v[i] += delta;
+            let t = Tensor::from_f64(v, &[1, 3, 1, 2], &cpu).requires_grad();
+            let (y, _) = Tensor::wkv(&t, &k64, &v64, &w64, Some(&u_bonus), None);
+            let g = y.square().sum().backward();
+            g.get(&t).unwrap().square().sum().to_vec_f64()[0]
+        };
+        let fd = (eval(eps) - eval(-eps)) / (2.0 * eps);
+        assert!(
+            (w_got[i] - fd).abs() < 1e-5 * fd.abs().max(1.0),
+            "wkv 2nd grad mismatch at {i}: got {}, fd {fd}",
+            w_got[i]
+        );
+    }
+}
