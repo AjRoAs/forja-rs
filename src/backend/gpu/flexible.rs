@@ -31,6 +31,18 @@ pub(super) struct Flexible {
     pub(super) bf16: bool,
 }
 
+/// What [`Gpu::flexible_matmul`] multiplies.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Operands {
+    /// A matrix `a` for each one of `b`.
+    Own,
+    /// One `a` for the whole batch.
+    Shared,
+    /// As `Own`, with values in `F16` below 4 in size. 256 products of them stay below 4096, so they are added up in `F16`,
+    /// at twice the speed of `F32`, and only those sums in `F32`.
+    Scaled,
+}
+
 /// The words of a module with other values of its specialization constants, given by their numbers: wgpu has no way to
 /// give them to a shader that it does not read.
 fn specialized(code: &[u8], values: &[u32]) -> Vec<u32> {
@@ -189,7 +201,7 @@ impl Gpu {
         )
     }
 
-    /// [`Gpu::units_matmul`] for `F16` and `BF16`, with one `a` for the whole batch if it is `shared`. `None` where the
+    /// [`Gpu::units_matmul`] for `F16` and `BF16`, of these `operands`. `None` where the
     /// device cannot or other ways are faster.
     pub(super) fn flexible_matmul(
         &self,
@@ -197,7 +209,7 @@ impl Gpu {
         b: &Buf,
         [of, to]: [DType; 2],
         d: MatMul,
-        shared: bool,
+        operands: Operands,
     ) -> Option<Buf> {
         let code = self.code_for(of, [F16_CODE, BF16_CODE])?;
         let MatMul {
@@ -208,13 +220,17 @@ impl Gpu {
             ta,
             tb,
         } = d;
-        let (down, across) = (m.div_ceil(SIDE), n.div_ceil(SIDE));
-        if batch * m * k * n == 0 || FULL * m * n < down * across * SIDE * SIDE {
+        // From a sweep on an RTX 5070 Laptop. A tile that is not full takes the slow way.
+        let scaled = operands == Operands::Scaled;
+        let tall = [4 * SIDE, 2 * SIDE].into_iter().find(|&s| scaled && m.is_multiple_of(s)).unwrap_or(SIDE);
+        let deep = if scaled { 2 * DEEP } else { DEEP };
+        let (down, across) = (m.div_ceil(tall), n.div_ceil(SIDE));
+        if batch * m * k * n == 0 || FULL * m * n < down * across * tall * SIDE {
             return None;
         }
         // A small result with a long inner axis would leave the GPU idle: its parts are summed after.
         let parts = (MIN_GROUPS / (batch * down * across)).clamp(1, k.div_ceil(MIN_PART));
-        let step = k.div_ceil(parts).next_multiple_of(4 * DEEP);
+        let step = k.div_ceil(parts).next_multiple_of(4 * deep);
         let parts = k.div_ceil(step);
         let size = [across, down, batch * parts];
         if size.iter().any(|&g| g > MAX_GROUPS) {
@@ -223,10 +239,10 @@ impl Gpu {
         let made = if parts > 1 { DType::F32 } else { to };
         let wide = made == DType::F32;
         let aligned = [m, k, n].iter().all(|v| v.is_multiple_of(8));
-        let key = format!("flexible_{of:?}_{ta}_{tb}_{wide}_{aligned}");
-        let flags = [ta, tb, wide, aligned].map(u32::from);
-        let constants: Vec<u32> = [SIDE as u32; 2].into_iter().chain(flags).collect();
-        let params = [m, n, k, step, parts, !shared as usize];
+        let key = format!("flexible_{of:?}_{ta}_{tb}_{wide}_{aligned}_{tall}_{scaled}");
+        let flags = [ta, tb, wide, aligned, scaled].map(u32::from);
+        let constants: Vec<u32> = [tall as u32, SIDE as u32].into_iter().chain(flags).chain([deep as u32]).collect();
+        let params = [m, n, k, step, parts, (operands != Operands::Shared) as usize];
         let len = made.words(batch * parts * m * n);
         let y = self.run_spirv(&key, (code, &constants), [a, b], &params, len, size);
         if parts == 1 {
@@ -263,7 +279,7 @@ impl Gpu {
                 ta: false,
                 tb: false,
             };
-            return self.flexible_matmul(weight, x, [of, to], d, true);
+            return self.flexible_matmul(weight, x, [of, to], d, Operands::Shared);
         }
         // A group makes 32 windows of each of two lines, or 64 of the only one. Of 75 shapes on an RTX 5060 Ti the first
         // is the fastest for four convolutions in two dimensions. The card takes sides that are multiples of 32 here: with others

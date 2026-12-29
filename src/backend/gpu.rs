@@ -230,6 +230,7 @@ struct GpuBuf {
     reusable: bool,
     /// What [`packed_units`] knows of the weights it holds, with their type and the length of a row.
     scales: std::sync::OnceLock<(DType, usize, Buf)>,
+    packed_tiles: std::sync::OnceLock<packed_units::WeightTiles>,
 }
 
 impl Drop for GpuBuf {
@@ -332,6 +333,8 @@ struct State {
 
 /// A GPU through wgpu: Vulkan, Metal, DX12 or the browser's WebGPU. Its kernels are in WGSL.
 pub struct Gpu {
+    /// Remaining bytes for optional copies of quantized weights on Vulkan.
+    packed_budget: Arc<AtomicU64>,
     name: String,
     integrated: bool,
     /// The adapter computes on the CPU.
@@ -853,6 +856,7 @@ impl Gpu {
         };
         Gpu {
             name,
+            packed_budget: Arc::new(AtomicU64::new(packed_units::budget())),
             integrated: info.device_type == wgpu::DeviceType::IntegratedGpu,
             software: info.device_type == wgpu::DeviceType::Cpu,
             roomy: info.vendor == 0x10de && info.backend == wgpu::Backend::Vulkan,
@@ -973,6 +977,7 @@ impl Gpu {
             pool: self.pool.clone(),
             reusable: true,
             scales: Default::default(),
+            packed_tiles: Default::default(),
         }
     }
 
@@ -1007,6 +1012,7 @@ impl Gpu {
             pool: self.pool.clone(),
             reusable: false,
             scales: Default::default(),
+            packed_tiles: Default::default(),
         }
     }
 
@@ -1055,7 +1061,7 @@ impl Gpu {
             source = source.replace(DIV_FN, DIV_WHOLE_FN).replace(curve::REST_OF_EXP.0, curve::REST_OF_EXP.1);
         }
         let whole = key.strip_prefix("shader_").is_some_and(super::sequences::unchecked);
-        let trusted = [product::PRODUCT, long::LONG, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES, conv::IN_PLACE, inside::INSIDE];
+        let trusted = [product::PRODUCT, long::LONG, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES, conv::IN_PLACE, inside::INSIDE, packed_units::UNITS];
         let own = trusted.iter().any(|&start| key.starts_with(start)) || whole;
         let factor = key.starts_with(factor::FACTOR);
         // Its groups write all of their memory before they read it, and `pays` keeps it inside the matrices.
@@ -1997,10 +2003,11 @@ fn unpack_fn(ty: DType) -> String {
         DType::TQ2_0 => ("return f16_at(b + 32u);", "return 0.0;"),
         DType::Q4_1 | DType::Q5_1 => ("return f16_at(b);", "return f16_at(b + 1u);"),
         DType::Q4K | DType::Q5K => (
-            "if (s < 4u) { return f16_at(b) * f32(byte(b, 4u + s) & 63u); }
-            return f16_at(b) * f32((byte(b, 8u + s) & 15u) | ((byte(b, s) >> 6u) << 4u));",
-            "if (s < 4u) { return -f16_at(b + 1u) * f32(byte(b, 8u + s) & 63u); }
-            return -f16_at(b + 1u) * f32((byte(b, 8u + s) >> 4u) | ((byte(b, 4u + s) >> 6u) << 4u));",
+            // Without branches, as in `word`: 16 rows of Q4K take less than half as long on matrix units.
+            "let v = w[b / 2u + 1u] >> (s % 4u * 8u); let more = w[b / 2u + 3u] >> (s % 4u * 8u);
+            return f16_at(b) * f32(select((more & 15u) | (((v >> 6u) & 3u) << 4u), v & 63u, s < 4u));",
+            "let v = w[b / 2u + 2u] >> (s % 4u * 8u); let more = w[b / 2u + 3u] >> (s % 4u * 8u);
+            return -f16_at(b + 1u) * f32(select(((more >> 4u) & 15u) | (((v >> 6u) & 3u) << 4u), v & 63u, s < 4u));",
         ),
         _ => (
             "return f16_at(b + 104u) * (f32(byte(b, 192u + 2u * s + h) ^ 128u) - 128.0);",

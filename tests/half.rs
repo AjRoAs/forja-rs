@@ -971,6 +971,51 @@ fn quantized_weights_in_tf32() {
     }
 }
 
+/// Run also with FORJA_VULKAN_PACKED_MIB=1 to exercise the optional copy, its
+/// reuse and its release. A matrix with a partial row tile uses the fused path. The long case
+/// has no negative values: its partial sums grow the most, which the ones in F16 have to stand.
+#[test]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn quantized_tf32_repeated_weights() {
+    use DType::*;
+    let _alone = alone();
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(72);
+    for dev in devices().into_iter().filter(|d| d.id().starts_with("gpu")) {
+        if !dev.half_products(F16) {
+            continue;
+        }
+        for (ty, k, n) in [(Q4K, 512, 64), (IQ2_S, 256, 32), (MXFP4, 96, 48), (Q6K, 256, 33), (Q8_0, 4096, 64)] {
+            let some = |m: usize, rng: &mut Rng| {
+                let x = Tensor::randn(&[m, k], rng, &cpu);
+                if k == 4096 { x.abs() } else { x }
+            };
+            let base = some(n, &mut rng);
+            let w = if ty.needs_importance() {
+                base.quantize(ty, Some(&vec![1.0; k]))
+            } else {
+                base.to_dtype(ty)
+            };
+            let wide = exact(&w.to_dtype(F32)).transpose(-1, -2);
+            let weights = w.to_device(&dev);
+            for m in [128, 35, 16, 129, 256] {
+                let x = some(m, &mut rng);
+                let want = exact(&x).matmul(&wide);
+                let size = exact(&x).abs().matmul(&wide.abs());
+                let x = x.to_device(&dev);
+                let (y, report) = with_tf32(&dev, || {
+                    forja::profile::Profile::new(&dev).run(|| x.matmul_t(&weights)).unwrap()
+                });
+                let copies = report.kernels.iter().filter(|e| e.kernel.starts_with("packed_weights_")).count();
+                if std::env::var("FORJA_VULKAN_PACKED_MIB").as_deref() == Ok("1") {
+                    assert_eq!(copies, usize::from(m == 128 && n % 16 == 0), "{ty:?} on {}", dev.name());
+                }
+                check("repeated quantized product", &y, &want, &size, 2.5 * unit(F16), 0.0);
+            }
+        }
+    }
+}
+
 /// A NaN spoils its row of the result and no other.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]

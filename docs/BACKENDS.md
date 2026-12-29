@@ -716,10 +716,12 @@ Núcleos fusionados a mano. Son métodos opcionales de `Backend`: si uno devuelv
 
 Con TF32 encendido (`Device::set_tf32`) y desde 9 filas, los pesos cuantizados van por las matrices cooperativas (`src/backend/gpu/packed_units.rs`):
 
-- **Los pesos no se copian a `f16`:** cada subgrupo abre en memoria de grupo los que va a usar.
-- **En la RTX y con 64 filas o menos, el producto se parte a lo largo de `k`** y otro kernel suma las partes. Sin partir hay demasiado pocos grupos para llenar la GPU.
-- **Hay que medir con capas distintas encadenadas.** Con un solo peso repetido, que ya está en la caché, el mismo kernel parecía el doble de rápido.
-- **Frente a llama.cpp** falta `VK_NV_cooperative_matrix2`, que wgpu 31 no ofrece y que llama.cpp usa en la RTX. No se ha probado cuánto de la diferencia se debe a eso.
+- **Por defecto los pesos no se copian a `f16`:** los subgrupos de un grupo de trabajo abren juntos en memoria de grupo los que van a usar y se los reparten.
+- **En la RTX y con 32 filas o menos, el producto se parte a lo largo de `k`** y otro kernel suma las partes. Sin partir hay demasiado pocos grupos para llenar la GPU.
+- **Hay que medir con capas distintas encadenadas y datos que no sean cero.** Con un solo peso repetido, que ya está en la caché, el mismo kernel parecía el doble de rápido. En una prueba aislada, el producto de `flexible.comp` en la RTX tardaba 0,17 ms con matrices a cero y capas independientes, y 0,25 con datos y capas encadenadas. Los acumuladores que no se escriben desaparecen al compilar, y con ellos sus productos.
+- **`FORJA_VULKAN_PACKED_MIB`** da a cada dispositivo, al abrirlo, un presupuesto en MiB para guardar copias en `f16` de los pesos, que se usan desde 64 filas. Por defecto es cero. Una matriz de 4096 x 4096 pide 32 MiB además de los pesos cuantizados, y la primera multiplicación paga la conversión.
+- **Con `VK_NV_cooperative_matrix2`** esas copias van por `flexible.comp`, que suma en `f16` tramos de 256 productos y los tramos en `f32`. Los operandos van divididos hasta quedar por debajo de 4, así que un tramo no se desborda.
+- **Frente a llama.cpp** en la RTX falta abrir los pesos cuantizados dentro de la propia carga de `VK_NV_cooperative_matrix2`, como hace él. Medidas: [Vulkan en una RTX 5070 y una Radeon 860M](operaciones/ggml-vulkan-tf32-5070-860m.md).
 
 ### Productos en CPU con pesos guardados
 

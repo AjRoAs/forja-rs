@@ -23,8 +23,11 @@ layout(constant_id = 3) const bool TB = false;
 layout(constant_id = 4) const bool WIDE = false;
 // Whether every line and every matrix starts at a multiple of 16 bytes.
 layout(constant_id = 5) const bool ALIGNED = false;
+// Whether the values are below 4 in size, so that the products of a jump are added up in F16. Only for F16 without
+// transposing A and with B transposed.
+layout(constant_id = 6) const bool SCALED = false;
 // Values of the inner axis at a time, and how many times without a jump. From a sweep on an RTX 5060 Ti.
-const uint BK = 32;
+layout(constant_id = 7) const uint BK = 32;
 const uint TIMES = 4;
 
 layout(binding = 0) writeonly buffer O { T o[]; };
@@ -51,6 +54,17 @@ layout(binding = 3) readonly buffer B { T b[]; };
     s = coopMatMulAdd(x, y, s); \
 }
 
+#ifndef BRAIN
+#define HALF coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>
+#define HALF_STEP(k) { \
+    coopmat<T, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> x; \
+    coopmat<T, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> y; \
+    coopMatLoadTensorNV(x, a, a0, sliceTensorLayoutNV(la, i, BM, k, BK)); \
+    coopMatLoadTensorNV(y, b, b0, sliceTensorLayoutNV(lb, j, BN, k, BK), turned); \
+    h = coopMatMulAdd(x, y, h); \
+}
+#endif
+
 // A store that is not clamped saves a twentieth of a product of 2048 on an RTX 5060 Ti.
 #define STORE(MODE) { \
     tensorLayoutNV<2, MODE> lo = LAYOUT(MODE, m, n, ALIGNED ? n & ~7u : n); \
@@ -73,6 +87,13 @@ void main() {
     if (whole) {
         tensorLayoutNV<2> la = LAYOUT(gl_CooperativeMatrixClampModeUndefinedNV, TA ? inner : m, TA ? m : inner, sa);
         tensorLayoutNV<2> lb = LAYOUT(gl_CooperativeMatrixClampModeUndefinedNV, TB ? n : inner, TB ? inner : n, sb);
+#ifndef BRAIN
+        if (SCALED) for (; k + TIMES * BK <= end; k += TIMES * BK) {
+            HALF h = HALF(0.0);
+            [[unroll]] for (uint t = 0; t < TIMES; t++) HALF_STEP(k + t * BK)
+            s += ACC(h);
+        }
+#endif
         for (; k + TIMES * BK <= end; k += TIMES * BK) {
             [[unroll]] for (uint t = 0; t < TIMES; t++) STEP(k + t * BK)
         }

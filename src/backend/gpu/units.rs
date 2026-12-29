@@ -767,7 +767,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         if batch * m * k * n == 0 {
             return None;
         }
-        if let Some(y) = self.flexible_matmul(a, b, [of, to], d, false) {
+        if let Some(y) = self.flexible_matmul(a, b, [of, to], d, flexible::Operands::Own) {
             return Some(y);
         }
         let [bm, bn] = units.block.map(|v| v * T);
