@@ -178,7 +178,9 @@ mod tests {
                 }
             }
             for n in [-7, -1, 0, 1, 2, 3, 10] {
-                assert!(ulps(Float::powi(x, n), f32::powi(x, n)) <= 1, "{x}^{n}");
+                // Not `f32::powi`, which rounds differently on each system. Each product rounds once.
+                let exact = f64::from(x).powi(n) as f32;
+                assert!(ulps(Float::powi(x, n), exact) <= 6, "{x}^{n}");
             }
         }
         assert_eq!(Float::powi(2.0f64, i32::MIN), 0.0);

@@ -311,6 +311,10 @@ pub trait Driver: Send + Sync {
     /// Waits for earlier work, then copies.
     /// From byte `at` on.
     fn read(&self, mem: u64, at: usize, data: &mut [u8]) -> Result<()>;
+    /// Memory that the items of a group may share.
+    fn local_bytes(&self) -> u64 {
+        64 << 10
+    }
     /// Whether groups may have 384 items, or 256 with 255 registers each: the cards of NVIDIA.
     fn roomy(&self) -> bool {
         false

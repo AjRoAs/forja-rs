@@ -292,7 +292,8 @@ impl Native {
     fn grouped_pass(&self, x: &Buf, weight: &Buf, c: &Convolution, pass: Pass) -> Option<Buf> {
         let back = pass == Pass::InputGrad;
         let image = c.size[0] == 1 && c.kernel[0] == 1 && c.padding[0] == (0, 0);
-        if !image || pass == Pass::WeightGrad || back && c.stride != [1; 3] {
+        let room = self.0.driver.local_bytes() >= 4 * (GROUPED_IMAGE + 4 * GROUPED_TAPS) as u64;
+        if !room || !image || pass == Pass::WeightGrad || back && c.stride != [1; 3] {
             return None;
         }
         let side = self.0.driver.group().isqrt();
