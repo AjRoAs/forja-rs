@@ -37,17 +37,19 @@ fn ejemplo(x: &Tensor) -> forja::Result<()> {
 | Color | RGB a gris y a HSV, y vuelta | OpenCV |
 | Componentes conexas | `connected_components`, de 4 u 8 vecinos, con área y caja | SciPy y OpenCV, exacto |
 | Transformaciones | `Affine`: giro, escala, cizalla, traslación, composición, inversa; en coordenadas de -1 a 1 o en píxeles | PyTorch y OpenCV |
+| Redimensionar bytes | `resize_bytes` con los cinco filtros de Pillow (`Kernel`), o el bilineal y el bicúbico de torchvision con y sin `antialias` (`Like`) | Pillow 13 y torchvision, bit a bit |
 | Bordes | `pad` con los cinco de OpenCV | |
 | Guardar | `Picture` (feature `image`) | |
 
 La supresión de no máximos es `Tensor::nms`, en forja-rs.
 
-- **Gradientes:** todas menos las componentes conexas.
+- **Gradientes:** todas menos las componentes conexas y `resize_bytes`.
 - **Dispositivos:** se componen de operaciones de forja-rs, así que van donde esté la imagen. En CPU, la morfología, la mediana y HSV tienen además bucles propios, que se usan cuando no se piden gradientes.
 - **Tipos:** la morfología y la mediana aceptan cualquiera, también `U8` y `Bool`, y devuelven el mismo.
 
 ## Límites
 
+- `resize_bytes` solo admite `U8` y calcula siempre en la CPU. Redimensiona cada canal por separado: Pillow multiplica antes los colores de `RGBA` por su opacidad.
 - `connected_components` lee la máscara y calcula en la CPU. En WebGPU, donde no se puede leer a mitad de camino, hace `panic!`.
 - `median_blur` en GPU compara imágenes enteras y guarda `size²` copias: va bien con 3 y 5, y gasta mucha memoria con ventanas grandes.
 - Las imágenes son `[n, c, h, w]`. Burn usa `[h, w, c]` en la morfología.

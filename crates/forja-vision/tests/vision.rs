@@ -407,3 +407,33 @@ fn borders_of_narrow_integers() {
         }
     }
 }
+
+/// Not a single bit off, on images in batches too.
+#[test]
+fn bytes_are_resized_as_in_pillow_and_torchvision() {
+    let cpu = Device::cpu();
+    let all = io::from_bytes(include_bytes!("data/resize.safetensors"), &cpu).unwrap();
+    let image = all["image"].unsqueeze(0);
+    let turned = image.flip(&[2]);
+    for dev in devices() {
+        // The second image must not touch the first.
+        let both = Tensor::cat(&[&image, &turned], 0).to_dtype(DType::U8).to_device(&dev);
+        let mut seen = 0;
+        for (name, want) in &all {
+            let parts: Vec<&str> = name.split('.').collect();
+            let [like, kernel, h, w] = parts[..] else { continue };
+            let like = match like {
+                "pillow" => Like::Pillow,
+                kind => Like::Torch { antialias: kind == "antialias" },
+            };
+            let kernels = [Kernel::Box, Kernel::Bilinear, Kernel::Hamming, Kernel::Bicubic, Kernel::Lanczos];
+            let kernel = kernels.into_iter().find(|k| format!("{k:?}") == kernel).unwrap();
+            let size = [h.parse().unwrap(), w.parse().unwrap()];
+            let got = resize_bytes(&both, size, kernel, like);
+            assert_eq!((got.shape(), got.dtype()), (&[2, 3, size[0], size[1]][..], DType::U8));
+            assert!(got.narrow(0, 0, 1).to_bytes() == want.to_bytes(), "{name} on {dev:?}");
+            seen += 1;
+        }
+        assert_eq!(seen, 90);
+    }
+}

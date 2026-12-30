@@ -1,8 +1,8 @@
 //! Image operations on [`forja::Tensor`]s, on any of its devices.
 //!
 //! Images are `[n, c, h, w]`, as convolutions take them. What works on values is made of forja's
-//! operations, so it has gradients and runs where the image is; [`connected_components`] is the
-//! only one that always computes on the host. Overlapping boxes are `Tensor::nms`, in forja itself.
+//! operations, so it has gradients and runs where the image is; [`connected_components`] and
+//! [`resize_bytes`] always compute on the host. Overlapping boxes are `Tensor::nms`, in forja itself.
 //!
 //! ```
 //! use forja::{Device, Tensor};
@@ -21,6 +21,7 @@
 #![warn(missing_docs)]
 
 mod border;
+mod bytes;
 mod color;
 mod components;
 mod filter;
@@ -32,6 +33,7 @@ mod picture;
 mod transform;
 
 pub use border::{Border, pad};
+pub use bytes::{Kernel, Like, resize_bytes};
 pub use color::{gray_to_rgb, hsv_to_rgb, rgb_to_gray, rgb_to_hsv};
 pub use components::{Component, Components, Connectivity, connected_components};
 pub use filter::{Blur, box_blur, filter2d};
