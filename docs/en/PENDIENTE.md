@@ -209,13 +209,12 @@ Timings in [COMPARATIVA.md](COMPARATIVA.md#fourier-transforms).
 
 ## Adapters, multimodal and MoE: what is missing for `inferllm-rs`
 
-LoRA adapters (`io::Adapter`, `Weights::lora` and `Weights::lora_apart`) and `forja_vision::resize_bytes` are done, tried only on the CPU. On a small Qwen2, the logits with the adapter, merged or apart, are less than 3e-5 away from those of PEFT and of llama.cpp (with its cache in `f32`), with a maximum of 9.9. What is missing, in order:
+LoRA adapters (`io::Adapter`, `Weights::lora` and `Weights::lora_apart`) and `forja_vision::resize_bytes` are done, tried only on the CPU. On a small Qwen2, the logits with the adapter, merged or apart, are less than 3e-5 away from those of PEFT and of llama.cpp (with its cache in `f32`), with a maximum of 9.9. `inferllm-rs` opens them with `--lora`. What is missing, in order:
 
 - **LoRA on the GPUs:** `tests/lora_files.rs` on CUDA, HIP, OpenCL and `gpu:0`.
 - **`forja-audio` on the GPUs**, and using it in transcribe-rs instead of its `fbank.rs`. Its Kaldi fbank makes the triangles straight in Hz, and Kaldi makes them straight in mels: with white noise, the features differ by up to 0.013.
 - **Sending tokens to experts without reading the indices, on GPU:** whether a kernel pays has still to be measured, with `cargo run --release --example moe_dispatch -- cuda:0`: it is the difference between the columns `moe` and `known`. On the CPU it does not pay. What was expensive there was adding the output of each expert on its own, and now all of them are put back at once: with 128 experts in `Q8_0` of the size of those of Qwen3-30B-A3B and 512 tokens, a layer goes from 245 to 149 ms (4 threads of a Xeon at 2.1 GHz; the products alone are 124). `inferllm-rs` has a loop of its own, with the sum as before.
 - **What `io::Adapter` rejects with an error:** DoRA, aLoRA, LoRA with bias, trained tokens, repeated layers, the initializations that change the base model (PiSSA, OLoRA, CorDA, LoftQ...) and, in GGUF, trained normalizations, which llama.cpp ignores.
-- **Using the adapters in `inferllm-rs`:** it has no option to open an adapter yet.
 
 ## Data: what is missing in `forja-data`
 
