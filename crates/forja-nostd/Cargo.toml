@@ -1,6 +1,6 @@
 [package]
 name = "forja-nostd"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2024"
 description = "The part of the standard library that forja uses, for targets without it"
 

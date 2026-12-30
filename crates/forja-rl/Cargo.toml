@@ -1,6 +1,6 @@
 [package]
 name = "forja-rl"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2024"
 description = "Optional reinforcement learning for forja-rs: environments, policies, replay, off-policy training and DQN"
 

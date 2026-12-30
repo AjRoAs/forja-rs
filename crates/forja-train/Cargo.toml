@@ -1,6 +1,6 @@
 [package]
 name = "forja-train"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2024"
 description = "An optional training loop for forja-rs: metrics, checkpoints, early stopping, logs and a terminal panel"
 

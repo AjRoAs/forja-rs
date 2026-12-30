@@ -1,6 +1,6 @@
 [package]
 name = "forja-remote"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2024"
 description = "The devices of another machine as devices of forja-rs: client, also in browsers, and server"
 
