@@ -14,7 +14,7 @@ Escrito el 28-12-2026 sobre `9388cbd`. Es una propuesta: nada está en marcha y 
 | [6. Python y C](#6-python-y-c) | Usar forja-rs sin Rust | Decisión A | Medio | 2-4 h |
 | [7. Tipos](#7-tipos) | Enteros coherentes, 64 bits en GPU, complejos, dispersos | Decisiones B y C | **Alto** | 6-12 h |
 | [8. Compilar y fusionar](#8-compilar-y-fusionar) | Modelos enteros más rápidos en CPU y GPU | 2 | **Alto** | 5-10 h |
-| [9. Hardware y publicación](#9-hardware-y-publicación) | Mac, Intel, Windows, ARM, varias GPU | Equipos y decisión D | — | Según el equipo |
+| [9. Hardware y publicación](#9-hardware-y-publicación) | Mac, Intel, Windows, ARM, varias GPU | Equipos | — | Según el equipo |
 
 Los tiempos son estimaciones de lo que tarda el agente, incluidas compilaciones y pruebas. La única parte medida es la suite con los productos: unos 28 minutos por pasada con la RTX libre.
 
@@ -173,7 +173,7 @@ No se puede hacer en esta máquina. Los pasos están en [PENDIENTE.md](PENDIENTE
 | Intel Core Ultra o Arc | NPU y GPU de Intel |
 | Portátil o móvil Snapdragon | NPU de Qualcomm |
 
-**Publicar:** licencia, nombre en crates.io, integración continua y documentación en inglés. Todo depende de la decisión D.
+**Publicar:** el repositorio es público, con licencia MIT. Faltan el nombre en crates.io, la integración continua y la documentación en inglés.
 
 ## Decisiones de Alberto
 
@@ -182,7 +182,7 @@ No se puede hacer en esta máquina. Los pasos están en [PENDIENTE.md](PENDIENTE
 | **A** | ¿Hace falta usar forja-rs desde Python o C? | C sí, pequeña. Python, solo si alguien la va a usar: es una segunda API que mantener |
 | **B** | ¿Los enteros conservan su tipo? | Sí, como Burn y PyTorch, salvo en `/`. Cambia resultados: revisar los productos |
 | **C** | ¿Complejos y dispersos? | Complejos, si se quiere `eig` o señal. Dispersos no: ningún producto los pide |
-| **D** | ¿Se publicará el proyecto? | Decidirlo antes de la etapa 6: condiciona licencia, nombres y estabilidad |
+| **D** | ¿Se publicará el proyecto? | Decidido en diciembre de 2026: sí, con licencia MIT |
 
 ## Lo que no se hará
 

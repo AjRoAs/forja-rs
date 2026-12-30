@@ -135,3 +135,7 @@ Qué falta y qué sigue:
 ## Añadir hardware
 
 Implementa el trait `Backend` (`src/backend/mod.rs`): 13 métodos obligatorios y el resto opcionales: versiones en una pasada de lo que, si faltan, se compone con los obligatorios. [BACKENDS.md](docs/BACKENDS.md#operaciones-en-una-pasada) dice cuáles hay y qué backend tiene cada una. El autograd, las capas y los optimizadores no cambian.
+
+## Licencia
+
+[MIT](LICENSE).
