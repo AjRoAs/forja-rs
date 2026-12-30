@@ -21,9 +21,16 @@ h1 { margin: 0 0 1.25rem; font-size: clamp(2.5rem, 5.2vw, 4.25rem); line-height:
 .main { background: var(--ink); color: #fff; padding: .8rem 1.4rem; text-decoration: none; }
 .main:hover { background: #000; }
 .blow { position: absolute; right: 0; bottom: 0; width: 54%; height: 100%; overflow: visible; }
-.hammer { transform-origin: 900px 330px; animation: strike .42s cubic-bezier(.7, 0, 1, .6) .25s backwards; }
+.hammer { transform-origin: 900px 330px; animation: strike .84s .25s backwards; }
 .sparks { transform-origin: 262px 594px; animation: burst .22s ease-out .67s backwards; }
-@keyframes strike { from { transform: rotate(26deg); } }
+/* The blow lands at 50%, when the sparks start; then two rebounds */
+@keyframes strike {
+  0% { transform: rotate(26deg); animation-timing-function: cubic-bezier(.7, 0, 1, .6); }
+  50%, 80% { transform: rotate(0deg); animation-timing-function: ease-out; }
+  66% { transform: rotate(5deg); animation-timing-function: ease-in; }
+  89% { transform: rotate(1.2deg); animation-timing-function: ease-in; }
+  100% { transform: rotate(0deg); }
+}
 @keyframes burst { from { transform: scale(0); } }
 
 section { padding-block: 5rem 0; }
