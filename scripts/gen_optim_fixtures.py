@@ -2,13 +2,14 @@
 and loss-scaling case of tests/optim.rs, computed by their reference implementations.
 
 Usage: python scripts/gen_optim_fixtures.py
-Needs torch, safetensors, timm (LAMB, Adan, Lion) and transformers (Adafactor).
+Needs torch, safetensors, timm (LAMB, LARS, Adan, Lion) and transformers (Adafactor).
 
 Every optimizer trains the same MLP on the same data for STEPS steps from the same weights; the
 fixture keeps the loss before each step and the final weights. References:
-  SGD, Adam, AdamW, Adagrad, RMSprop, Muon, LBFGS, schedulers, GradScaler: torch
+  SGD, Adam, AdamW, Adagrad, RMSprop, RAdam, NAdam, Adamax, Adadelta, ASGD, Rprop, Muon, LBFGS, schedulers, GradScaler: torch
   Adafactor: transformers.optimization.Adafactor
-  Lamb, Adan, Lion: timm.optim
+  Lamb, Adan, Lion, Lars without weight decay: timm.optim
+  Lars with weight decay: the update of SimCLR and MAE, whose norm of the gradient counts the decay, written below
   AdamW with cautious weight decay: the update of arXiv:2510.12402, Algorithm 1, written below
   AdamW with bf16 state: torch's AdamW update with the moments rounded to bf16 between steps
 """
@@ -18,7 +19,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
-from timm.optim import Adan, Lamb, Lion
+from timm.optim import Adan, Lamb, Lars, Lion
 from transformers.optimization import Adafactor
 
 torch.manual_seed(0)
@@ -93,6 +94,15 @@ train("lamb", lambda m: Lamb(P(m), lr=0.01, weight_decay=0.01, max_grad_norm=Non
 train("adan", lambda m: Adan(P(m), lr=0.01, weight_decay=0.02))
 train("adan_noprox", lambda m: Adan(P(m), lr=0.01, weight_decay=0.02, no_prox=True))
 train("lion", lambda m: Lion(P(m), lr=0.003, weight_decay=0.1))
+train("radam", lambda m: O.RAdam(P(m), lr=0.01, weight_decay=0.01))
+train("nadam", lambda m: O.NAdam(P(m), lr=0.01, weight_decay=0.01))
+train("adamax", lambda m: O.Adamax(P(m), lr=0.01, weight_decay=0.01))
+train("adadelta", lambda m: O.Adadelta(P(m), lr=0.5, weight_decay=0.01))
+# It begins to average after 3 steps.
+train("asgd", lambda m: O.ASGD(P(m), lr=0.05, lambd=0.1, t0=3, weight_decay=0.01))
+train("rprop", lambda m: O.Rprop(P(m), lr=0.01))
+train("lars", lambda m: Lars(P(m), lr=5.0, momentum=0.9, dampening=0.1, always_adapt=True))
+train("lars_nesterov", lambda m: Lars(P(m), lr=5.0, momentum=0.9, nesterov=True, always_adapt=True))
 train("clip_each", lambda m: O.AdamW(P(m), lr=0.01, weight_decay=0.0), clip_each=0.5)
 
 
@@ -159,6 +169,26 @@ def manual_adamw(name, cautious=False, state_dtype=None, lr=0.01, wd=0.1, betas=
 
 manual_adamw("adamw_cautious", cautious=True)
 manual_adamw("adamw_bf16_state", state_dtype=torch.bfloat16)
+
+
+def lars_with_decay(name, lr=5.0, wd=0.1, momentum=0.9, trust=1e-3, eps=1e-8):
+    model = fresh()
+    speed = [torch.zeros_like(p) for p in model.parameters()]
+    losses = []
+    for _ in range(STEPS):
+        model.zero_grad()
+        loss = loss_of(model)
+        loss.backward()
+        losses.append(loss.item())
+        with torch.no_grad():
+            for v, p in zip(speed, model.parameters()):
+                g = p.grad + wd * p
+                v.mul_(momentum).add_(g * (trust * p.norm() / (g.norm() + eps)))
+                p.sub_(lr * v)
+    record(name, model, losses)
+
+
+lars_with_decay("lars_decay")
 
 
 # L-BFGS: one iteration per batch, and the full method with line search, called twice.

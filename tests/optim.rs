@@ -157,6 +157,47 @@ fn cases() -> Vec<(&'static str, Make)> {
             o.weight_decay = 0.1;
             Box::new(o)
         }),
+        ("radam", |p| {
+            let mut o = RAdam::new(p, 0.01);
+            o.weight_decay = 0.01;
+            Box::new(o)
+        }),
+        ("nadam", |p| {
+            let mut o = NAdam::new(p, 0.01);
+            o.weight_decay = 0.01;
+            Box::new(o)
+        }),
+        ("adamax", |p| {
+            let mut o = Adamax::new(p, 0.01);
+            o.weight_decay = 0.01;
+            Box::new(o)
+        }),
+        ("adadelta", |p| {
+            let mut o = Adadelta::new(p, 0.5);
+            o.weight_decay = 0.01;
+            Box::new(o)
+        }),
+        ("asgd", |p| {
+            let mut o = ASGD::new(p, 0.05);
+            (o.lambd, o.t0, o.weight_decay) = (0.1, 3.0, 0.01);
+            Box::new(o)
+        }),
+        ("rprop", |p| Box::new(Rprop::new(p, 0.01))),
+        ("lars", |p| {
+            let mut o = Lars::new(p, 5.0);
+            o.dampening = 0.1;
+            Box::new(o)
+        }),
+        ("lars_nesterov", |p| {
+            let mut o = Lars::new(p, 5.0);
+            o.nesterov = true;
+            Box::new(o)
+        }),
+        ("lars_decay", |p| {
+            let mut o = Lars::new(p, 5.0);
+            o.weight_decay = 0.1;
+            Box::new(o)
+        }),
         ("clip_each", |p| Box::new(AdamW::new(p, 0.01, 0.0))),
         ("muon", |p| muon(p, MuonLr::Original)),
         ("muon_adamw_rms", |p| muon(p, MuonLr::MatchRmsAdamW)),
@@ -707,69 +748,6 @@ fn adam8_zero_blocks_resume_and_validate_state() {
         resumed.step(&(&restored.get() - &target).square().sum().backward());
     }
     assert_eq!(p.get().to_vec(), restored.get().to_vec());
-}
-
-#[test]
-fn new_optimizers_follow_pytorch_trajectories() {
-    let cases: Vec<(&str, Make, [f32; 2])> = vec![
-        (
-            "RAdam",
-            |p| Box::new(RAdam::new(p, 0.01)),
-            [0.9418175, -1.8277628],
-        ),
-        (
-            "NAdam",
-            |p| Box::new(NAdam::new(p, 0.01)),
-            [0.9584679, -1.9010247],
-        ),
-        (
-            "Adamax",
-            |p| Box::new(Adamax::new(p, 0.01)),
-            [0.9695548, -1.9108856],
-        ),
-        (
-            "Adadelta",
-            |p| Box::new(Adadelta::new(p, 0.01)),
-            [0.9998191, -1.9995533],
-        ),
-        (
-            "ASGD",
-            |p| {
-                let mut o = ASGD::new(p, 0.01);
-                o.t0 = 2.0;
-                o.lambd = 0.1;
-                Box::new(o)
-            },
-            [0.772719, -1.5497855],
-        ),
-        (
-            "Rprop",
-            |p| Box::new(Rprop::new(p, 0.01)),
-            [1.0196875, -1.6041949],
-        ),
-    ];
-    let dev = Device::cpu();
-    for (name, make, expected) in cases {
-        let p = Param::new(&Tensor::from_vec(vec![1.0, -2.0], &[2], &dev));
-        let mut opt = make(vec![("w".into(), p.clone())]);
-        for i in 0..12 {
-            let target = Tensor::from_vec(
-                vec![
-                    if i % 2 == 0 { 1.5 } else { -1.5 },
-                    (i % 3) as f32 * 0.75 - 0.75,
-                ],
-                &[2],
-                &dev,
-            );
-            opt.step(&(&p.get() - &target).square().sum().backward());
-        }
-        close(
-            name,
-            &p.get(),
-            &Tensor::from_vec(expected.to_vec(), &[2], &dev),
-            2e-5,
-        );
-    }
 }
 
 #[test]

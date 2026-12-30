@@ -376,14 +376,16 @@ impl Rule for RAdam {
             ),
         };
         let c1 = 1.0 - self.beta1.powi(t);
-        let rho_inf = 2.0 / (1.0 - self.beta2) - 1.0;
-        let rho = rho_inf - 2.0 * t as f32 * self.beta2.powi(t) / (1.0 - self.beta2.powi(t));
+        // From the decimals that were written: in `f32`, 1 - 0.999 is off by 1.3e-5 of itself, and here nothing cancels it.
+        let beta2: f64 = self.beta2.to_string().parse().expect("a number");
+        let left = libm::pow(beta2, f64::from(t));
+        let rho_inf = 2.0 / (1.0 - beta2) - 1.0;
+        let rho = rho_inf - 2.0 * f64::from(t) * left / (1.0 - left);
         let mhat = &m * (1.0 / c1);
         let update = if rho > 5.0 {
             let c2 = (1.0 - self.beta2.powi(t)).sqrt();
-            let rect = ((rho - 4.0) * (rho - 2.0) * rho_inf
-                / ((rho_inf - 4.0) * (rho_inf - 2.0) * rho))
-                .sqrt();
+            let rect = (rho - 4.0) * (rho - 2.0) * rho_inf / ((rho_inf - 4.0) * (rho_inf - 2.0) * rho);
+            let rect = libm::sqrt(rect) as f32;
             &(&mhat / &(v.sqrt() * (1.0 / c2) + self.eps)) * rect
         } else {
             mhat
@@ -794,7 +796,8 @@ impl Rule for Rprop {
     }
 }
 
-/// LARS (You et al. 2017): SGD momentum with per-tensor layer-wise adaptive rates.
+/// LARS (You et al. 2017): SGD momentum with per-tensor layer-wise adaptive rates. The norm of the gradient counts the
+/// weight decay, as in SimCLR and MAE; the paper adds up both norms, and timm leaves the decay out.
 pub struct Lars {
     /// The learning rate.
     pub lr: f32,
