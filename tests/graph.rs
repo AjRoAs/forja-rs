@@ -153,7 +153,7 @@ fn training_rejects_unsupported_nodes_and_parameter_inputs() {
     assert!(TrainingSession::new(&g, &["weight"], &dev).is_err());
     g.inputs.clear();
     g.nodes.push(Node {
-        op: "Softmax".into(),
+        op: "NonZero".into(),
         name: "unsupported".into(),
         inputs: vec![Some(w)],
         outputs: vec![],

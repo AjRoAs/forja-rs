@@ -2,13 +2,16 @@
 //! writes the result. Below it are one reader per format: safetensors here and in [`SafeFile`],
 //! GGUF in [`gguf`], PyTorch checkpoints ([`PtFile`]) and Burn's format ([`burnpack`]). [`Remap`]
 //! renames, filters and transposes, and [`Imatrix`] reads and writes the importance matrices of
-//! llama.cpp. [`sentence_pieces`] reads the vocabulary of a `tokenizer.model`.
+//! llama.cpp. [`Adapter`] reads LoRA adapters of PEFT and of llama.cpp. [`sentence_pieces`] reads the vocabulary of a `tokenizer.model`.
 
 pub mod burnpack;
 #[cfg(feature = "std")]
 pub mod gguf;
 #[cfg(feature = "std")]
 mod imatrix;
+#[cfg(feature = "std")]
+mod lora;
+mod low_rank;
 #[cfg(feature = "std")]
 mod mmap;
 #[cfg(feature = "std")]
@@ -29,6 +32,9 @@ pub use burnpack::BurnPack;
 #[cfg(feature = "std")]
 pub use imatrix::{Activations, Imatrix};
 #[cfg(feature = "std")]
+pub use lora::Adapter;
+pub use low_rank::LowRank;
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub use mmap::Mapping;
 #[cfg(feature = "std")]
@@ -39,7 +45,7 @@ pub use pickle::MAX_PICKLE_SIZE;
 pub use pytorch::{PtFile, PtFormat, load_pt};
 #[cfg(feature = "std")]
 pub use recipe::Recipe;
-pub use recipe::{Storage, Weight};
+pub use recipe::{LoraWeight, Storage, Weight};
 pub use safe::SafeFile;
 #[cfg(feature = "std")]
 pub use sentencepiece::{Piece, PieceKind, sentence_pieces};

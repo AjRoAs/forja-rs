@@ -2,6 +2,7 @@
 
 use super::gguf::{self, Gguf};
 use super::imatrix::Imatrix;
+use super::{Adapter, LowRank};
 use super::recipe::{Recipe, Storage, Weight};
 use super::source::Source;
 use super::{
@@ -157,6 +158,17 @@ struct Origin {
     norm: Option<[String; 2]>,
 }
 
+/// What adapters change of a weight.
+#[derive(Clone, Default)]
+struct Changes {
+    /// What takes its place.
+    whole: Option<Tensor>,
+    /// Added to it.
+    merged: Vec<LowRank>,
+    /// Beside it, where it can be.
+    apart: Vec<LowRank>,
+}
+
 /// The weights of a model: safetensors, GGUF, PyTorch (`.pt`, `.pth`, `.bin`) or Burn (`.bpk`), in
 /// one file or several.
 ///
@@ -185,6 +197,8 @@ pub struct Weights {
     origins: BTreeMap<String, Origin>,
     /// Names given to those of the files.
     names: BTreeMap<String, String>,
+    /// By the names in the files.
+    changes: BTreeMap<String, Changes>,
     remap: Remap,
     recipe: Recipe,
     imatrix: Option<Arc<Imatrix>>,
@@ -306,6 +320,7 @@ impl Weights {
             files,
             origins,
             names,
+            changes: BTreeMap::new(),
             remap: Remap::new(),
             recipe: Recipe::new(),
             imatrix: None,
@@ -381,6 +396,9 @@ impl Weights {
                 let Some(origin) = self.origins.get(&v).cloned() else {
                     continue;
                 };
+                if self.changes.contains_key(g) || self.changes.contains_key(&v) {
+                    return Err(bad(format!("{joined}: join it before adding an adapter")));
+                }
                 if self.origins.contains_key(&joined) {
                     return Err(bad(format!("{joined} is also there as {g} and {v}")));
                 }
@@ -426,6 +444,53 @@ impl Weights {
             row.iter_mut().for_each(|x| *x *= k);
         }
         Ok(Tensor::from_vec(values, t.shape(), &Device::cpu()))
+    }
+
+    /// Adds a LoRA adapter to the weights as they are read, `W + strength * scale * B A`, before the changes of the
+    /// [`Remap`] and of the [`Recipe`]. The names of the adapter are those of the files, before [`Weights::remap`]. It
+    /// can be called several times, one for each adapter.
+    ///
+    /// A weight that the file has quantized is quantized again in the same type, which rounds the sum, unless the recipe
+    /// asks for another. In the types that need an importance matrix it is an error without [`Weights::imatrix`], and in
+    /// those of GPTQ and AWQ always, when the weight is read: use [`Weights::lora_apart`], or a recipe.
+    ///
+    /// An adapter that names a weight that is not here, or one of another shape, is an error, and then nothing changes.
+    pub fn lora(self, adapter: &Adapter, strength: f32) -> Result<Weights> {
+        self.adapt(adapter, strength, false)
+    }
+
+    /// As [`Weights::lora`], but [`Weights::weight`] returns the matrices with the adapter beside them, a
+    /// [`Weight::Lora`], which can change it later and does not quantize again. What is not a matrix, what the remap
+    /// changes and what is read with [`Weights::tensor`] or written with [`Weights::save`] has it added.
+    pub fn lora_apart(self, adapter: &Adapter, strength: f32) -> Result<Weights> {
+        self.adapt(adapter, strength, true)
+    }
+
+    fn adapt(mut self, adapter: &Adapter, strength: f32, apart: bool) -> Result<Weights> {
+        let mut changes = self.changes.clone();
+        for (name, t) in &adapter.whole {
+            let shape = self.stored(name)?.0;
+            // The rows of an embedding may be more, for new tokens.
+            if t.shape().get(1..) != shape.get(1..) || t.rank() != shape.len() {
+                return Err(bad(format!("{name}: the adapter has {:?} for a weight {shape:?}", t.shape())));
+            }
+            let change = changes.entry(name.clone()).or_default();
+            if change.whole.replace(t.clone()).is_some() {
+                return Err(bad(format!("{name}: two adapters replace it")));
+            }
+        }
+        for (name, pair) in &adapter.pairs {
+            let shape = match changes.get(name).and_then(|c| c.whole.as_ref()) {
+                Some(t) => t.shape().to_vec(),
+                None => self.stored(name)?.0,
+            };
+            pair.check(&shape).map_err(|e| within(name, e))?;
+            let change = changes.entry(name.clone()).or_default();
+            let pairs = if apart { &mut change.apart } else { &mut change.merged };
+            pairs.push(pair.times(strength));
+        }
+        self.changes = changes;
+        Ok(self)
     }
 
     /// Tells how the layers with `qweight` are stored, when no `config.json` is at hand.
@@ -479,28 +544,9 @@ impl Weights {
     /// What is known of a tensor without reading it.
     pub fn info(&self, name: &str) -> Option<Info> {
         let old = self.names.get(name)?;
-        let origin = &self.origins[old];
-        let (shape, stored) = match origin.layer {
-            None if origin.norm.is_some() => {
-                let [_, v] = origin.norm.as_ref()?;
-                let shape = self.files.iter().find_map(|f| f.shape(v))?;
-                (shape.to_vec(), Some(Storage::Plain(DType::F32)))
-            }
-            None => {
-                let f = &self.files[origin.file];
-                (f.shape(old)?.to_vec(), f.dtype(old).map(Storage::Plain))
-            }
-            Some(checkpoint) => {
-                let shape = |piece: &str| {
-                    let piece = format!("{}.{piece}", prefix(old));
-                    self.files.iter().find_map(|f| f.shape(&piece))
-                };
-                let (shape, format) = match checkpoint {
-                    Checkpoint::BitsAndBytes => self.bitsandbytes_info(old)?,
-                    _ => layer_info(checkpoint, &shape)?,
-                };
-                (shape.to_vec(), Some(Storage::Blocks(format)))
-            }
+        let (shape, stored) = match self.changes.get(old).and_then(|c| c.whole.as_ref()) {
+            Some(t) => (t.shape().to_vec(), Some(Storage::Plain(t.dtype()))),
+            None => self.stored(old).ok()?,
         };
         let loads = stored.map(|s| self.recipe.target(name, &shape, s).unwrap_or(s));
         Some(Info {
@@ -508,6 +554,36 @@ impl Weights {
             stored,
             loads,
         })
+    }
+
+    /// The shape and the type of a tensor, by its name in the files.
+    fn stored(&self, old: &str) -> Result<(Vec<usize>, Option<Storage>)> {
+        let find = || {
+            let origin = self.origins.get(old)?;
+            Some(match origin.layer {
+                None if origin.norm.is_some() => {
+                    let [_, v] = origin.norm.as_ref()?;
+                    let shape = self.files.iter().find_map(|f| f.shape(v))?;
+                    (shape.to_vec(), Some(Storage::Plain(DType::F32)))
+                }
+                None => {
+                    let f = &self.files[origin.file];
+                    (f.shape(old)?.to_vec(), f.dtype(old).map(Storage::Plain))
+                }
+                Some(checkpoint) => {
+                    let shape = |piece: &str| {
+                        let piece = format!("{}.{piece}", prefix(old));
+                        self.files.iter().find_map(|f| f.shape(&piece))
+                    };
+                    let (shape, format) = match checkpoint {
+                        Checkpoint::BitsAndBytes => self.bitsandbytes_info(old)?,
+                        _ => layer_info(checkpoint, &shape)?,
+                    };
+                    (shape.to_vec(), Some(Storage::Blocks(format)))
+                }
+            })
+        };
+        find().ok_or_else(|| bad(format!("no tensor {old}")))
     }
 
     /// The shape of a layer of bitsandbytes is only in the values of its `quant_state`.
@@ -546,21 +622,32 @@ impl Weights {
         Ok(out)
     }
 
-    /// Reads a weight as it is stored, on the CPU, and changes it as the remap says.
+    /// Reads a weight as it is stored, on the CPU, and changes it as the adapters and the remap say.
     fn read(&self, name: &str) -> Result<Weight> {
         let old = self
             .names
             .get(name)
             .ok_or_else(|| bad(format!("no tensor {name}")))?;
-        let origin = &self.origins[old];
-        let cpu = Device::cpu();
-        let w = match (origin.layer, &origin.norm) {
-            (None, Some(halves)) => Weight::Tensor(self.join_norm(halves)?),
-            (None, None) => Weight::Tensor(self.files[origin.file].tensor(old, &cpu)?),
-            (Some(checkpoint), _) => {
-                let layer = QuantLinear::load(&self.pieces(old)?, prefix(old), checkpoint, &cpu)?;
-                Weight::Blocks(layer.weight)
+        let w = match self.changes.get(old) {
+            Some(c) => {
+                let w = match &c.whole {
+                    Some(t) => Weight::Tensor(t.clone()),
+                    None => self.original(old)?,
+                };
+                let parts = [&c.merged[..], &c.apart[..]].concat();
+                match parts.is_empty() {
+                    true => w,
+                    false => {
+                        let (merged, stored) = (w.merged(&parts)?, w.storage());
+                        // If the recipe changes its type, once is enough.
+                        match self.recipe.target(name, &w.shape(), stored) {
+                            Some(_) => merged,
+                            None => self.store(name, merged, stored)?,
+                        }
+                    }
+                }
             }
+            None => self.original(old)?,
         };
         if !self.remap.changes(name) {
             return Ok(w);
@@ -568,20 +655,41 @@ impl Weights {
         self.remap.change(name, w.tensor()).map(Weight::Tensor)
     }
 
-    fn converted(&self, name: &str) -> Result<Weight> {
-        let w = self.read(name)?;
-        let converted = match self.recipe.target(name, &w.shape(), w.storage()) {
-            Some(Storage::Plain(d)) if d.is_quantized() && self.imatrix.is_some() => {
-                let matrix = self.imatrix.as_ref().unwrap();
+    /// A weight as the files have it, by its name in them.
+    fn original(&self, old: &str) -> Result<Weight> {
+        let origin = &self.origins[old];
+        let cpu = Device::cpu();
+        Ok(match (origin.layer, &origin.norm) {
+            (None, Some(halves)) => Weight::Tensor(self.join_norm(halves)?),
+            (None, None) => Weight::Tensor(self.files[origin.file].tensor(old, &cpu)?),
+            (Some(checkpoint), _) => {
+                let layer = QuantLinear::load(&self.pieces(old)?, prefix(old), checkpoint, &cpu)?;
+                Weight::Blocks(layer.weight)
+            }
+        })
+    }
+
+    /// `w` in another storage, with its importances if there are.
+    fn store(&self, name: &str, w: Weight, to: Storage) -> Result<Weight> {
+        let converted = match (to, &self.imatrix) {
+            (Storage::Plain(d), Some(matrix)) if d.is_quantized() => {
                 matrix.quantize(name, &w.tensor(), d).map(Weight::Tensor)
             }
-            Some(to) => w.convert(to),
-            None => Ok(w),
+            _ => w.convert(to),
         };
-        converted.map_err(|e| match e {
-            Error::Format(why) => bad(format!("{name}: {why}")),
-            other => other,
-        })
+        converted.map_err(|e| within(name, e))
+    }
+
+    fn converted(&self, name: &str) -> Result<Weight> {
+        self.fitted(name, self.read(name)?)
+    }
+
+    /// `w` as the recipe says.
+    fn fitted(&self, name: &str, w: Weight) -> Result<Weight> {
+        match self.recipe.target(name, &w.shape(), w.storage()) {
+            Some(to) => self.store(name, w, to),
+            None => Ok(w),
+        }
     }
 
     /// The matrix of a linear layer, `[outputs, inputs]`, in whatever storage the recipe gives:
@@ -595,7 +703,7 @@ impl Weights {
     fn as_stored(&self, name: &str, device: &Device) -> Option<Result<Tensor>> {
         let old = self.names.get(name)?;
         let origin = &self.origins[old];
-        if origin.layer.is_some() || origin.norm.is_some() || self.remap.changes(name) || device.members().is_some() {
+        if self.changes.contains_key(old) || origin.layer.is_some() || origin.norm.is_some() || self.remap.changes(name) || device.members().is_some() {
             return None;
         }
         let file = &self.files[origin.file];
@@ -608,6 +716,16 @@ impl Weights {
     pub fn weight_on(&self, name: &str, device: &Device) -> Result<Weight> {
         if let Some(t) = self.as_stored(name, device) {
             return t.map(Weight::Tensor);
+        }
+        if let Some(old) = self.names.get(name).filter(|_| !self.remap.changes(name))
+            && let Some(c) = self.changes.get(old)
+            && c.whole.is_none()
+            && c.merged.is_empty()
+            && !c.apart.is_empty()
+            && self.stored(old)?.0.len() == 2
+        {
+            let w = self.fitted(name, self.original(old)?)?.to_device(device);
+            return c.apart.iter().try_fold(w, |w, l| w.with_lora(l));
         }
         Ok(self.converted(name)?.to_device(device))
     }
@@ -688,6 +806,7 @@ impl Weights {
                 Weight::Tensor(t) => {
                     tensors.insert(name.to_string(), t);
                 }
+                Weight::Lora(_) => unreachable!("only `weight_on` leaves adapters apart"),
                 Weight::Blocks(w) if extension == "safetensors" => {
                     let old = &self.names[name];
                     let start = prefix(name);
@@ -751,6 +870,14 @@ fn loaded_bytes(info: &Info) -> usize {
         Some(Storage::Plain(d)) => d.bytes(len),
         Some(Storage::Blocks(f)) => len * f.bits() / 8,
         None => 0,
+    }
+}
+
+/// An error with the name of the tensor.
+fn within(name: &str, e: Error) -> Error {
+    match e {
+        Error::Format(why) => bad(format!("{name}: {why}")),
+        other => other,
     }
 }
 

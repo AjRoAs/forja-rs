@@ -3,17 +3,73 @@
 use super::control::Slot;
 use super::ops::{Val, upload};
 use super::run::eval_tracked;
-use super::{Data, Graph};
+use super::{Data, Graph, Node};
 use crate::nn::Param;
 use crate::{DType, Device, Error, Result, Tensor};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+/// The inputs of an operator that gradients go through.
+enum Paths {
+    All,
+    Only(&'static [usize]),
+}
+
+/// `None` for an operator that is not trained. Others are compared with PyTorch in
+/// `tests/onnx_train.rs`.
+fn paths(op: &str) -> Option<Paths> {
+    Some(match op {
+        "Identity" | "Add" | "Sub" | "Mul" | "Div" | "MatMul" | "Gemm" | "Einsum" | "Sum" | "Mean" | "Max"
+        | "Min" | "Concat" | "Neg" | "Abs" | "Exp" | "Log" | "Sqrt" | "Reciprocal" | "Sin" | "Cos" | "Erf"
+        | "Relu" | "LeakyRelu" | "PRelu" | "Elu" | "Selu" | "Celu" | "Sigmoid" | "Tanh" | "Softplus"
+        | "Softsign" | "HardSigmoid" | "HardSwish" | "Mish" | "Swish" | "Gelu" | "Softmax" | "LogSoftmax"
+        | "Conv" | "ConvTranspose" | "LayerNormalization" | "RMSNormalization" | "InstanceNormalization"
+        | "GroupNormalization" => Paths::All,
+        // The rest of their inputs are read on the host, or have no derivative.
+        "Reshape" | "Flatten" | "Squeeze" | "Unsqueeze" | "Transpose" | "Expand" | "Tile" | "Split"
+        | "Slice" | "Pad" | "Trilu" | "DepthToSpace" | "SpaceToDepth" | "Gather" | "GatherElements"
+        | "CumSum" | "Pow" | "Clip" | "Cast" | "Dropout" | "MaxPool" | "AveragePool"
+        | "GlobalAveragePool" | "GlobalMaxPool" | "LRN" | "LpNormalization" | "ReduceSum" | "ReduceMean"
+        | "ReduceMax" | "ReduceMin" | "ReduceProd" | "ReduceL1" | "ReduceL2" | "ReduceSumSquare"
+        | "ReduceLogSumExp" | "SoftmaxCrossEntropyLoss" | "NegativeLogLikelihoodLoss" => Paths::Only(&[0]),
+        "BatchNormalization" => Paths::Only(&[0, 1, 2]),
+        "Where" => Paths::Only(&[1, 2]),
+        // Integers and booleans, which have no gradient.
+        "Shape" | "Size" | "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" | "Not" | "And"
+        | "Or" | "ArgMax" | "ArgMin" => Paths::All,
+        // They only take shapes, limits and the like.
+        "ConstantOfShape" | "Range" => Paths::Only(&[]),
+        _ => return None,
+    })
+}
+
+/// [`eval_tracked`], failing where a gradient would be lost instead of leaving it out.
+fn step(n: &Node, ins: &[Option<Slot>], opset: i64, device: &Device) -> Result<Vec<Slot>> {
+    let tracked = |s: &Slot| s.val().is_some_and(|v| v.t.is_tracked());
+    let from: Vec<usize> = (0..ins.len())
+        .filter(|&i| crate::tensor::grad_enabled() && ins[i].as_ref().is_some_and(tracked))
+        .collect();
+    let fail = |why: String| Err(Error::Format(format!("{} {}: {why}", n.op, n.name)));
+    if let Some(Paths::Only(ways)) = paths(&n.op)
+        && let Some(i) = from.iter().find(|i| !ways.contains(i))
+    {
+        return fail(format!("no gradient goes through input {i}, which depends on a parameter"));
+    }
+    let outs = eval_tracked(n, ins, opset, device)?;
+    let lost = |s: &Slot| s.val().is_some_and(|v| v.t.dtype().is_float() && !v.t.is_tracked());
+    if !from.is_empty() && outs.iter().take(n.outputs.len()).any(lost) {
+        return fail("its result lost the gradient".into());
+    }
+    Ok(outs)
+}
+
 /// A node-by-node, differentiable ONNX session. Construct it from the original, unoptimized graph:
 /// specialization and optimization can fold weights into constants and lose their identity.
 ///
-/// Only operators explicitly supported for training are accepted. This does not update ONNX
-/// running statistics or support control flow, custom operators, or compiled graph engines.
+/// Only operators explicitly supported for training are accepted, and running fails if a gradient
+/// would be lost, as in an exponent that depends on a parameter. `BatchNormalization` keeps the
+/// statistics of the file, as `eval()` does in PyTorch, and trains its scale and shift. Control flow,
+/// custom operators and compiled graph engines are not supported.
 pub struct TrainingSession {
     graph: Graph,
     device: Device,
@@ -58,29 +114,12 @@ impl TrainingSession {
             ));
         }
         for n in &graph.nodes {
-            if n.custom().is_some()
-                || !matches!(
-                    n.op.as_str(),
-                    "Identity"
-                        | "Add"
-                        | "Sub"
-                        | "Mul"
-                        | "Div"
-                        | "MatMul"
-                        | "Gemm"
-                        | "Relu"
-                        | "Sigmoid"
-                        | "Tanh"
-                        | "Neg"
-                        | "Exp"
-                        | "Log"
-                        | "Sqrt"
-                )
-            {
-                return Err(Error::Format(format!(
-                    "{} {}: not supported for training",
-                    n.op, n.name
-                )));
+            let fail = |why: &str| Err(Error::Format(format!("{} {}: {why}", n.op, n.name)));
+            if n.custom().is_some() || paths(&n.op).is_none() {
+                return fail("not supported for training");
+            }
+            if n.op == "BatchNormalization" && (n.int("training_mode", 0) != 0 || n.outputs.len() > 1) {
+                return fail("only trained with its statistics fixed: export the model for inference");
             }
         }
         Ok(Self {
@@ -149,7 +188,7 @@ impl TrainingSession {
                 .iter()
                 .map(|id| id.and_then(|id| vals[id].clone()))
                 .collect();
-            let outs = eval_tracked(n, &ins, g.opset, &self.device)?;
+            let outs = step(n, &ins, g.opset, &self.device)?;
             for (&id, out) in n.outputs.iter().zip(outs) {
                 vals[id] = Some(out);
             }

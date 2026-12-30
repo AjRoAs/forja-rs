@@ -955,7 +955,7 @@ fn bench_mmap_memory_and_time() {
         for weight in loaded.values() {
             let t = match weight {
                 Weight::Tensor(t) => t,
-                Weight::Blocks(_) => unreachable!(),
+                _ => unreachable!(),
             };
             checksum += f64::from(t.sum().item());
         }
