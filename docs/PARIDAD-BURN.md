@@ -24,7 +24,7 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-linalg](#burn-linalg) | 0 | 0 | 19 | 9 | 1 | 29 |
 | [burn-rl](#burn-rl) | 0 | 0 | 5 | 12 | 0 | 17 |
 | [burn-shard](#burn-shard) | 0 | 5 | 11 | 0 | 0 | 16 |
-| [burn-remote](#burn-remote) | 1 | 9 | 19 | 0 | 13 | 42 |
+| [burn-remote](#burn-remote) | 0 | 0 | 29 | 0 | 13 | 42 |
 | [burn-router](#burn-router) | 0 | 3 | 4 | 0 | 38 | 45 |
 | [burn-fusion](#burn-fusion) | 0 | 0 | 28 | 0 | 16 | 44 |
 | [burn-capture](#burn-capture) | 0 | 0 | 11 | 0 | 0 | 11 |
@@ -38,8 +38,8 @@ Referencia: burn 0.23.0-pre.4 aa816f6 y burn-onnx 0.23.0-pre.4 b07c50d (versión
 | [burn-backend](#burn-backend) | 0 | 0 | 43 | 0 | 98 | 141 |
 | [feature](#feature) | 0 | 0 | 38 | 2 | 8 | 48 |
 | [onnx](#onnx) | 0 | 0 | 0 | 187 | 27 | 214 |
-| **Elementos** | 1 | 32 | 1051 | 270 | 572 | 1926 |
-| **Con métodos, campos y variantes** | 3 | 185 | 5320 | 524 | 2539 | 8571 |
+| **Elementos** | 0 | 23 | 1061 | 270 | 572 | 1926 |
+| **Con métodos, campos y variantes** | 0 | 131 | 5377 | 524 | 2539 | 8571 |
 
 - **Igual:** forja-rs lo tiene con el mismo nombre o el del operador de Rust.
 - **Equivalente:** una sola llamada, operador o tipo de forja-rs hace lo mismo con otro nombre.
@@ -56,7 +56,6 @@ Un **elemento** es un tipo, trait, función o macro. Sus métodos, campos y vari
 | `t_1a6dd5e5` | Estado del optimizador cuantizado y un tipo por estadística | 1 | 4 | 0 |
 | `t_b9bfa84e` | Repetir un tramo sin volver a encolar cada operación | 2 | 5 | 0 |
 | `t_c3bc3d7f` | Varias GPU: tiempos por miembro y reglas de reparto que faltan | 2 | 14 | 0 |
-| `t_9de9f3c6` | Remoto: copia entre servidores, cierre ordenado y telemetría | 3 | 10 | 0 |
 
 Los de una tarjeta: `python scripts/burn_parity.py --card ID`.
 
@@ -650,9 +649,6 @@ Experimental también en Burn.
 
 | Estado | En Burn | En forja-rs | Tarjeta |
 |---|---|---|---|
-| falta | `DrainStatus` | dejar de aceptar clientes y esperar a los que hay | `t_9de9f3c6` |
-| a medias | `OpClass`, `TelemetryEvent`, `TelemetryProbe`, `TelemetrySubscription`, `TrafficAggregator`, `classify` | `Traffic` y `Event` dan bytes, peticiones y esperas; falta el desglose por tipo de operación | `t_9de9f3c6` |
-| a medias | `TensorRef`, `TransferPhase`, `TransferScope` | `Backend::receive` copia entre dispositivos de un servidor; falta la copia directa entre dos servidores y sus fases | `t_9de9f3c6` |
 | equivalente | `RemoteBackend`, `RemoteChannel`, `RemoteDevice`, `BackendServer` | el crate forja-remote: `Host` y `Options` en el cliente, `Server` y `Serving` en el servidor |  |
 | equivalente | `Credential`, `EmptyToken`, `TokenAuthorizer` | `Token`, que no viaja: cada lado demuestra que lo conoce. Uno corto o vacío es un error |  |
 | equivalente | `AllowAll`, `AuthorizationRequest`, `ClientId`, `PeerAuthorizer` | `Server::authorize` recibe un `Caller` y devuelve un `Access`; sin token solo entra la propia máquina |  |
@@ -661,6 +657,9 @@ Experimental también en Burn.
 | equivalente | `ConnectError`, `ServeError` | `Error::Device`, con el motivo en el texto |  |
 | equivalente | `ServerLogging` | `Server::watch` con `Event`; el programa forja-serve los escribe |  |
 | equivalente | `Transport`, `WebSocketTransport` | TCP, y WebSocket para el navegador, en el mismo puerto; el transporte no se puede cambiar |  |
+| equivalente | `OpClass`, `TelemetryEvent`, `TelemetryProbe`, `TelemetrySubscription`, `TrafficAggregator`, `classify` | `Host::operations`: peticiones y bytes de cada operación; `Traffic` y `Event`, los totales y quién entra y sale |  |
+| equivalente | `TensorRef`, `TransferPhase`, `TransferScope` | `Server::peer`: un servidor va a buscar el tensor al otro con un permiso de un solo uso; `Event::Lent` da su tamaño y su tiempo |  |
+| equivalente | `DrainStatus` | `Serving::drain`, que devuelve cuántos clientes quedaban |  |
 | no aplica | `FusionSnapshot`, `GraphOp` | envío de grafos ya fusionados: el servidor fusiona las operaciones que recibe |  |
 | no aplica | `Endpoint`, `EndpointAddr`, `EndpointId`, `RelayUrl`, `IrohHost`, `IrohIdentity`, `BURN_REMOTE_ALPN`, `RemoteProtocol`, `InvalidRelays`, `IrohRelays`, `IrohTransport` | transporte entre pares de Iroh: depende de una biblioteca muy grande; TCP y WebSocket bastan, y un túnel SSH o una VPN cifran y cruzan los routers |  |
 

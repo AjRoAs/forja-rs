@@ -524,6 +524,95 @@ fn between_devices_of_a_server_tensors_do_not_travel() {
     assert_eq!(back.to_vec(), x.to_vec());
 }
 
+/// Two servers on this machine, each in the list of the other one or not.
+fn neighbours(listed: bool) -> [(Serving, Host); 2] {
+    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Both at once, or they could be the same.
+    let ports = [free(), free()].map(|l| l.local_addr().unwrap().to_string());
+    let device = Device::open(&ids()[0]).unwrap();
+    [0, 1].map(|i| {
+        let mut server = Server::new([device.clone()]).unwrap().token(token());
+        if listed {
+            server = server.peer(&ports[1 - i]);
+        }
+        let serving = server.listen(&ports[i]).unwrap();
+        let host = Host::connect(&ports[i], &Options::new().token(token())).unwrap();
+        (serving, host)
+    })
+}
+
+#[test]
+fn between_servers_tensors_do_not_pass_through_the_program() {
+    for listed in [true, false] {
+        let [(_one, h1), (_two, h2)] = neighbours(listed);
+        let (a, b) = (&h1.devices()[0], &h2.devices()[0]);
+        // More than what goes in one frame.
+        let x = Tensor::randn(&[1100, 1000], &mut Rng::new(1), a).requires_grad();
+        a.sync().unwrap();
+        let bytes = || [&h1, &h2].map(|h| h.traffic()).iter().map(|t| t.sent_bytes + t.received_bytes).sum::<u64>();
+        let before = bytes();
+        // What it was is freed at once, and the copy still comes.
+        let y = (&x * 2.0).to_device(b);
+        let grads = (&y * &y).sum().backward();
+        let g = grads.get(&x).unwrap();
+        assert_eq!(g.device(), a);
+        b.sync().unwrap();
+        a.sync().unwrap();
+        let moved = bytes() - before;
+        // There and back, through the program, it would be 4.4 MB each time that it goes in or out.
+        assert_eq!(moved < 4000, listed, "{moved} bytes");
+        let (x, g) = (x.to_vec(), g.to_vec());
+        assert!(x.iter().zip(&g).all(|(x, g)| *g == 8.0 * x), "{listed}");
+    }
+}
+
+#[test]
+fn a_server_that_drains_waits_for_its_clients() {
+    // One that leaves by itself, after more work.
+    let (serving, host, d) = on_cpu();
+    let address = serving.address().to_string();
+    let client = std::thread::spawn(move || {
+        let _host = host;
+        let x = Tensor::ones(&[4], &d);
+        for _ in 0..20 {
+            assert_eq!((&x + 1.0).sum().item(), 8.0);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Nobody else enters meanwhile.
+        let e = Host::connect(&address, &Options::new()).err().map(|e| e.to_string());
+        assert!(e.as_ref().is_some_and(|e| e.contains("closing")), "{e:?}");
+    });
+    // The client is still there when it begins.
+    assert_eq!(serving.drain(Duration::from_secs(60)), 0);
+    client.join().unwrap();
+    // And one that stays and does nothing.
+    let (serving, host, _d) = on_cpu();
+    let start = Instant::now();
+    assert_eq!(serving.drain(Duration::from_millis(200)), 1);
+    assert!(start.elapsed() < Duration::from_secs(30));
+    before_long("a client of a server that closed", move || while host.is_connected() {});
+}
+
+#[test]
+fn traffic_is_told_by_operation() {
+    let (_serving, host, d) = on_cpu();
+    let x = Tensor::ones(&[100, 50], &d);
+    let y = x.matmul(&Tensor::ones(&[50, 20], &d));
+    assert_eq!(y.to_vec(), vec![50.0; 2000]);
+    let all = host.operations();
+    let one = |name: &str| *all.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("{name}: {all:?}"));
+    assert!(one("Upload").sent_bytes > 4 && one("Upload").received_bytes == 0);
+    assert_eq!(one("MatMul").requests, 1);
+    let read = one("Read");
+    assert_eq!(read.requests, 1);
+    assert!((8000..8020).contains(&read.received_bytes), "{read:?}");
+    let total = host.traffic();
+    let sum = |f: fn(&forja_remote::Operation) -> u64| all.iter().map(f).sum::<u64>();
+    assert_eq!(sum(|o| o.requests), total.requests);
+    // The rest is the lengths of the frames.
+    assert!(sum(|o| o.received_bytes) <= total.received_bytes);
+}
+
 #[test]
 fn servers_and_this_machine_mix() {
     let (_one, _h1, a) = on_cpu();

@@ -1,7 +1,8 @@
 //! The server: lends devices to programs on other machines.
 
-use crate::auth::{Meeting, Side, Token, nonce};
+use crate::auth::{Meeting, Nonce, Side, Token, nonce};
 use crate::link::{Traffic, lock};
+use crate::loan::Loans;
 use crate::message::*;
 use crate::session::{self, Shelf};
 use crate::socket::{self, Socket};
@@ -93,6 +94,15 @@ pub enum Event {
         /// How long it was connected.
         time: Duration,
     },
+    /// Another server took a tensor that a client sent there.
+    Lent {
+        /// Where it connects from.
+        address: SocketAddr,
+        /// The size of the tensor.
+        bytes: u64,
+        /// How long it took.
+        time: Duration,
+    },
 }
 
 type Authorize = dyn Fn(&Caller) -> Access + Send + Sync;
@@ -111,6 +121,9 @@ pub(crate) struct Rules {
     /// Whether clients may send kernels, and those that came. Devices tell them by their names.
     pub trusting: bool,
     pub foreign: Mutex<HashMap<String, Kernel>>,
+    /// The servers to which it may connect, and what it lends to others.
+    pub peers: Vec<String>,
+    pub loans: Arc<Loans>,
     watch: Box<dyn Fn(&Event) + Send + Sync>,
 }
 
@@ -153,6 +166,8 @@ impl Server {
                 known: HashMap::new(),
                 trusting: false,
                 foreign: Mutex::default(),
+                peers: Vec::new(),
+                loans: Arc::default(),
                 watch: Box::new(|_| {}),
             },
             guarded: false,
@@ -204,6 +219,16 @@ impl Server {
         self
     }
 
+    /// Lets clients bring tensors straight from the server at `address` (`gpu-box:7717`), without
+    /// passing through their program. This server then connects to it, which it does with no other.
+    /// Clients have to know the other server by this same address; if not, tensors go through them.
+    ///
+    /// For the way back, which gradients take, the other server needs this one in its list.
+    pub fn peer(mut self, address: &str) -> Server {
+        self.rules.peers.push(address.into());
+        self
+    }
+
     /// Calls `f` with what happens, for a log. From the threads of the connections.
     pub fn watch(mut self, f: impl Fn(&Event) + Send + Sync + 'static) -> Server {
         self.rules.watch = Box::new(f);
@@ -225,6 +250,7 @@ impl Server {
         let state = Arc::new(State {
             rules: self.rules,
             stopping: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             strangers: AtomicUsize::new(0),
             clients: AtomicUsize::new(0),
             sessions: AtomicU64::new(0),
@@ -255,6 +281,8 @@ fn is_here(ip: IpAddr) -> bool {
 struct State {
     rules: Rules,
     stopping: AtomicBool,
+    /// No more clients enter, but those that there are go on.
+    draining: AtomicBool,
     strangers: AtomicUsize,
     clients: AtomicUsize,
     sessions: AtomicU64,
@@ -276,7 +304,7 @@ impl Serving {
     }
     /// Programs that are connected.
     pub fn clients(&self) -> usize {
-        self.state.clients.load(Ordering::Relaxed)
+        self.state.clients.load(Ordering::SeqCst)
     }
     /// Waits until the program ends.
     pub fn wait(mut self) {
@@ -286,6 +314,25 @@ impl Serving {
     }
     /// Closes every connection and stops listening.
     pub fn stop(self) {}
+    /// Takes no more clients, waits up to `longest` for those that are connected to leave, and
+    /// stops. Returns how many were still there, whose tensors are lost: a client that does nothing
+    /// may stay for ever. Other servers may still come for the tensors that they were promised.
+    pub fn drain(self, longest: Duration) -> usize {
+        self.state.draining.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        let quiet = || self.clients() == 0 && self.state.rules.loans.is_idle();
+        while !quiet() && start.elapsed() < longest {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.clients()
+    }
+}
+
+#[cfg(test)]
+impl Serving {
+    pub(crate) fn lends_nothing(&self) -> bool {
+        self.state.rules.loans.is_idle()
+    }
 }
 
 impl Drop for Serving {
@@ -294,6 +341,7 @@ impl Drop for Serving {
         for (_, stream) in lock(&self.state.open).drain() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
+        self.state.rules.loans.clear();
         // Wakes the thread that waits for connections.
         let mut here = self.address;
         if here.ip().is_unspecified() {
@@ -315,7 +363,7 @@ struct Counted<'a>(&'a AtomicUsize);
 impl<'a> Counted<'a> {
     fn new(count: &'a AtomicUsize, most: usize) -> Option<Counted<'a>> {
         let one = Counted(count);
-        (count.fetch_add(1, Ordering::AcqRel) < most).then_some(one)
+        (count.fetch_add(1, Ordering::SeqCst) < most).then_some(one)
     }
 }
 
@@ -342,11 +390,16 @@ fn listen(listener: &TcpListener, state: &Arc<State>) {
     }
 }
 
-/// Where a session begins, once the client has said who it is.
-struct Entered<'a> {
-    socket: Socket,
-    name: String,
-    _place: Counted<'a>,
+/// Who came.
+enum Entered<'a> {
+    /// A session begins, now that the client has said who it is.
+    Client {
+        socket: Socket,
+        name: String,
+        _place: Counted<'a>,
+    },
+    /// Another server, with the permit for a tensor.
+    Server { socket: Socket, permit: Nonce },
 }
 
 fn attend(stream: TcpStream, state: &State) {
@@ -370,26 +423,39 @@ fn attend(stream: TcpStream, state: &State) {
             enter(stream, address, state).map_err(refuse).ok()
         })
     };
-    if let Some(Entered {
-        socket,
-        name,
-        _place,
-    }) = entered
-    {
-        watch(&Event::Opened {
-            session,
-            address,
+    let start = Instant::now();
+    match entered {
+        Some(Entered::Client {
+            socket,
             name,
-        });
-        let start = Instant::now();
-        let shelves = Shelf::for_each(&state.rules);
-        let (traffic, why) = session::run(socket, &state.rules, shelves);
-        watch(&Event::Closed {
-            session,
-            why,
-            traffic,
-            time: start.elapsed(),
-        });
+            _place,
+        }) => {
+            watch(&Event::Opened {
+                session,
+                address,
+                name,
+            });
+            let shelves = Shelf::for_each(&state.rules);
+            let (traffic, why) = session::run(socket, &state.rules, shelves);
+            watch(&Event::Closed {
+                session,
+                why,
+                traffic,
+                time: start.elapsed(),
+            });
+        }
+        Some(Entered::Server { socket, permit }) => {
+            let _going = Counted::new(&state.rules.loans.going, usize::MAX);
+            watch(&match session::give(socket, &state.rules, &permit) {
+                Ok(bytes) => Event::Lent {
+                    address,
+                    bytes,
+                    time: start.elapsed(),
+                },
+                Err(why) => Event::Refused { address, why },
+            });
+        }
+        None => {}
     }
     lock(&state.open).remove(&session);
 }
@@ -401,11 +467,18 @@ fn enter(stream: TcpStream, address: SocketAddr, state: &State) -> Result<Entere
     crate::tcp::prepare(&stream).map_err(text)?;
     let deadline = Instant::now() + PATIENCE;
     let (mut socket, origin) = socket::accept(stream, deadline, &rules.origins).map_err(text)?;
-    let Hello::New {
-        version,
-        name: said,
-        nonce: client,
-    } = decoded(&socket.first(deadline).map_err(text)?).map_err(text)?;
+    let (version, said, client) = match decoded(&socket.first(deadline).map_err(text)?).map_err(text)? {
+        Hello::New { version, name, nonce } => (version, name, nonce),
+        Hello::Claim { version, permit } => {
+            if version != VERSION {
+                let why = format!("the server speaks version {VERSION} of the protocol, not {version}");
+                let failure = Failure::new(why.clone());
+                let _ = socket.send(&encoded(&Reply::Failed { ask: 1, failure }));
+                return Err(why);
+            }
+            return Ok(Entered::Server { socket, permit });
+        }
+    };
     // For logs. The proof is of what it said.
     let name: String = said.chars().filter(|c| !c.is_control()).take(64).collect();
     let mut refuse = |why: String, tell: &str| {
@@ -415,6 +488,10 @@ fn enter(stream: TcpStream, address: SocketAddr, state: &State) -> Result<Entere
     if version != VERSION {
         let why = format!("the server speaks version {VERSION} of the protocol, not {version}");
         return refuse(why.clone(), &why);
+    }
+    if state.draining.load(Ordering::SeqCst) {
+        let why = "the server is closing";
+        return refuse(why.into(), why);
     }
     let caller = Caller {
         address,
@@ -456,14 +533,20 @@ fn enter(stream: TcpStream, address: SocketAddr, state: &State) -> Result<Entere
         let why = "the server has as many clients as it takes";
         return refuse(why, why);
     };
+    // Again, now that it counts: `drain` may have looked before.
+    if state.draining.load(Ordering::SeqCst) {
+        let why = "the server is closing";
+        return refuse(why, why);
+    }
     let come = Welcome::Come {
         mac: meeting.prove(token.as_ref(), Side::Server),
         devices: rules.offers.clone(),
         kernels: rules.trusting,
+        peers: rules.peers.clone(),
     };
     socket.send(&encoded(&come)).map_err(text)?;
     socket.settle().map_err(text)?;
-    Ok(Entered {
+    Ok(Entered::Client {
         socket,
         name,
         _place: place,

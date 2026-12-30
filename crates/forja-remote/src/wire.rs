@@ -287,6 +287,16 @@ macro_rules! messages {
         $(#[$meta])*
         pub enum $name { $($(#[$about])* $variant { $($field: $ty),* }),* }
 
+        #[allow(dead_code)]
+        impl $name {
+            /// The names of the messages, with the number that each one begins with.
+            pub const NAMES: &'static [(u8, &'static str)] = &[$(($code, stringify!($variant))),*];
+            /// The number that it begins with.
+            pub fn code(&self) -> u8 {
+                match self { $($name::$variant { .. } => $code),* }
+            }
+        }
+
         impl $crate::wire::Wire for $name {
             fn put(&self, to: &mut Vec<u8>) {
                 match self {

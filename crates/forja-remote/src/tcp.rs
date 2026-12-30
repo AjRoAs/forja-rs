@@ -150,14 +150,15 @@ pub fn connect(address: &str, options: &Options) -> Result<(Link, Vec<Offer>, bo
     let secret = options.proof_for(address, token)?;
     let mac = meeting.prove(secret, Side::Client);
     write_frame(&mut to, &encoded(&Proof::Mac { mac }))?;
-    let (devices, kernels) = match decoded(&answer(FRAME)?)? {
+    let (devices, kernels, peers) = match decoded(&answer(FRAME)?)? {
         Welcome::Come {
             mac,
             devices,
             kernels,
+            peers,
         } => {
             options.check(address, &meeting, &mac)?;
-            (devices, kernels)
+            (devices, kernels, peers)
         }
         Welcome::Refused { why } => return Err(refused(address, &why)),
     };
@@ -203,7 +204,7 @@ pub fn connect(address: &str, options: &Options) -> Result<(Link, Vec<Offer>, bo
         }),
     )?;
     Ok((
-        Link::new(shared, Carrier { sink, stream }, address),
+        Link::new(shared, Carrier { sink, stream }, address, peers),
         devices,
         kernels,
     ))

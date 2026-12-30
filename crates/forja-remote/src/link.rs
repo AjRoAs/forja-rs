@@ -1,6 +1,7 @@
 //! The connection of a client: what waits to be sent and who waits for an answer. How bytes travel
 //! is in `tcp.rs`, and for browsers in `web.rs`.
 
+use crate::call::Call;
 use crate::message::{FRAME, Reply, Request};
 use crate::platform::Carrier;
 use crate::wire::{Input, Wire};
@@ -36,12 +37,63 @@ pub struct Traffic {
     pub waits: u64,
 }
 
+/// What has gone through a connection for one kind of request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Operation {
+    /// The operation (`MatMul`, `Softmax`...) or what else was asked of the server: `Upload` and
+    /// `More` for the first part of a tensor and the rest, `Read`, `Free`...
+    pub name: &'static str,
+    /// Times that it was asked.
+    pub requests: u64,
+    /// Bytes of the requests.
+    pub sent_bytes: u64,
+    /// Bytes of the answers.
+    pub received_bytes: u64,
+}
+
 #[derive(Default)]
+struct Tally {
+    requests: AtomicU64,
+    sent: AtomicU64,
+    received: AtomicU64,
+}
+
 pub struct Counters {
     pub sent: AtomicU64,
     pub received: AtomicU64,
-    requests: AtomicU64,
     waits: AtomicU64,
+    /// By [`kind`].
+    kinds: Vec<Tally>,
+}
+
+impl Default for Counters {
+    fn default() -> Counters {
+        let last = Call::NAMES.iter().map(|(code, _)| RUN + *code as usize).max();
+        Counters {
+            sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
+            kinds: (0..=last.unwrap_or(RUN)).map(|_| Tally::default()).collect(),
+        }
+    }
+}
+
+/// Where operations begin among the kinds of requests; the other requests come before.
+const RUN: usize = 64;
+const _: () = assert!(Request::NAMES.len() <= RUN);
+
+/// The place of a request in [`Counters::kinds`].
+fn kind(request: &Request) -> usize {
+    match request {
+        Request::Run { call, .. } => running(call.code()),
+        other => other.code() as usize,
+    }
+}
+
+/// The same for an operation, from the first byte of its [`Call`].
+pub fn running(code: u8) -> usize {
+    RUN + code as usize
 }
 
 /// Frames that have not been sent, each with room for its length.
@@ -145,7 +197,8 @@ pub struct Shared {
     pub ready: Condvar,
     /// There is room to send more, or the connection ended.
     pub room: Condvar,
-    waiting: Mutex<HashMap<u32, Waiter>>,
+    /// With the kind of the request.
+    waiting: Mutex<HashMap<u32, (usize, Waiter)>>,
     /// Which operations each device has, by the bytes of the request. `None` while it is asked.
     known: Mutex<HashMap<Vec<u8>, Option<bool>>>,
     ended: AtomicBool,
@@ -185,7 +238,7 @@ impl Shared {
             self.ended.store(true, Ordering::Release);
         }
         let waiting = std::mem::take(&mut *lock(&self.waiting));
-        for w in waiting.into_values() {
+        for (_, w) in waiting.into_values() {
             if let Waiter::Slot(s) = w {
                 s.finish(Err(self.error()));
             }
@@ -203,7 +256,9 @@ impl Shared {
         self.counters.received.fetch_add(count, Ordering::Relaxed);
         let mut input = Input(frame);
         while !input.0.is_empty() {
+            let before = input.0.len();
             let reply = Reply::take(&mut input)?;
+            let bytes = before - input.0.len();
             let ask = reply.ask();
             if ask == 0 {
                 let Reply::Failed { failure, .. } = reply else {
@@ -212,7 +267,11 @@ impl Shared {
                 return Err(failure.error());
             }
             let mut waiting = lock(&self.waiting);
-            match waiting.get(&ask) {
+            if let Some((kind, _)) = waiting.get(&ask) {
+                let received = &self.counters.kinds[*kind].received;
+                received.fetch_add(bytes as u64, Ordering::Relaxed);
+            }
+            match waiting.get(&ask).map(|w| &w.1) {
                 Some(Waiter::Slot(slot)) => {
                     let slot = slot.clone();
                     drop(waiting);
@@ -221,7 +280,7 @@ impl Shared {
                     }
                 }
                 Some(Waiter::Learn(_)) => {
-                    let Some(Waiter::Learn(key)) = waiting.remove(&ask) else {
+                    let Some((_, Waiter::Learn(key))) = waiting.remove(&ask) else {
                         unreachable!("it was there");
                     };
                     drop(waiting);
@@ -251,16 +310,19 @@ pub struct Link {
     pub shared: Arc<Shared>,
     pub carrier: Carrier,
     pub address: String,
+    /// The servers from which this one takes tensors.
+    pub peers: Vec<String>,
     next_id: AtomicU64,
     next_ask: AtomicU32,
 }
 
 impl Link {
-    pub fn new(shared: Arc<Shared>, carrier: Carrier, address: &str) -> Link {
+    pub fn new(shared: Arc<Shared>, carrier: Carrier, address: &str, peers: Vec<String>) -> Link {
         Link {
             shared,
             carrier,
             address: address.into(),
+            peers,
             next_id: AtomicU64::new(1),
             next_ask: AtomicU32::new(1),
         }
@@ -287,13 +349,35 @@ impl Link {
         Traffic {
             sent_bytes: get(&c.sent),
             received_bytes: get(&c.received),
-            requests: get(&c.requests),
+            requests: c.kinds.iter().map(|k| get(&k.requests)).sum(),
             waits: get(&c.waits),
         }
     }
 
-    /// Leaves a request to be sent, in order. `put` writes it.
-    pub fn put(&self, put: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+    /// The kinds of requests that there were, those of more bytes first.
+    pub fn operations(&self) -> Vec<Operation> {
+        let get = |v: &AtomicU64| v.load(Ordering::Relaxed);
+        let others = Request::NAMES.iter().map(|&(code, name)| (code as usize, name));
+        let calls = Call::NAMES.iter().map(|&(code, name)| (running(code), name));
+        let mut all: Vec<Operation> = others
+            .chain(calls)
+            .map(|(kind, name)| {
+                let k = &self.shared.counters.kinds[kind];
+                Operation {
+                    name,
+                    requests: get(&k.requests),
+                    sent_bytes: get(&k.sent),
+                    received_bytes: get(&k.received),
+                }
+            })
+            .filter(|o| o.requests > 0)
+            .collect();
+        all.sort_by_key(|o| std::cmp::Reverse(o.sent_bytes + o.received_bytes));
+        all
+    }
+
+    /// Leaves a request of a [`kind`] to be sent, in order. `put` writes it.
+    pub fn put(&self, kind: usize, put: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
         let shared = &*self.shared;
         let mut out = lock(&shared.out);
         #[cfg(not(target_arch = "wasm32"))]
@@ -325,7 +409,9 @@ impl Link {
             return Err(Error::Device(why));
         }
         out.bytes += after - before;
-        shared.counters.requests.fetch_add(1, Ordering::Relaxed);
+        let tally = &shared.counters.kinds[kind];
+        tally.requests.fetch_add(1, Ordering::Relaxed);
+        tally.sent.fetch_add((after - before) as u64, Ordering::Relaxed);
         drop(out);
         shared.ready.notify_one();
         self.carrier.offer(shared);
@@ -333,7 +419,7 @@ impl Link {
     }
 
     pub fn send(&self, request: &Request) -> Result<()> {
-        self.put(|to| request.put(to))
+        self.put(kind(request), |to| request.put(to))
     }
 
     /// Sends a request that has an answer of `words` words, or a short one.
@@ -350,8 +436,9 @@ impl Link {
 
     fn expect(&self, waiter: Waiter, request: impl FnOnce(u32) -> Request) -> Result<()> {
         let ask = self.ask();
-        lock(&self.shared.waiting).insert(ask, waiter);
-        let sent = self.send(&request(ask));
+        let request = request(ask);
+        lock(&self.shared.waiting).insert(ask, (kind(&request), waiter));
+        let sent = self.send(&request);
         if sent.is_err() || self.shared.has_ended() {
             // Whoever ended it may have looked before this one was there.
             lock(&self.shared.waiting).remove(&ask);

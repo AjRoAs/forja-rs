@@ -148,7 +148,7 @@ def forja_names():
         names |= {f.stem}
     names |= {p.stem for p in (ROOT / "examples").iterdir()} | {"examples"}
     for manifest in [ROOT / "Cargo.toml", *ROOT.glob("crates/*/Cargo.toml")]:
-        names |= set(tomllib.loads(manifest.read_text())["features"])
+        names |= set(tomllib.loads(manifest.read_text()).get("features", {}))
     names |= {p.name.replace("-", "_") for p in (ROOT / "crates").iterdir()}
     tensor = "\n".join(f.read_text() for f in [ROOT / "src/tensor.rs", ROOT / "src/scheme.rs", ROOT / "src/shard.rs", *(ROOT / "src/tensor").rglob("*.rs")])
     methods = set(re.findall(r"^    pub (?:async )?fn (\w+)", tensor, re.M))

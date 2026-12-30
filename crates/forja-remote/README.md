@@ -29,6 +29,23 @@ Everything else does not change: tensors, gradients, optimizers and `Setup --dev
 | `Host`, `Options` | A connection and its devices, without going through the text id |
 | `Token` | The shared secret, 16 characters or more |
 | `Traffic`, `Event`, `Host::round_trip` | Bytes, requests and waits; who joins and leaves; how long a round trip takes |
+| `Host::operations` | The same by operation: `MatMul`, `Upload`, `Read`... |
+| `Server::peer`, `--peer` | The servers from which this one may fetch tensors |
+| `Serving::drain` | Stops accepting clients and waits, up to a limit, for those present to leave |
+
+## From one server to another
+
+`x.to_device(&other)` between two servers passes through the program. If the destination has the other one in its list, it fetches the tensor itself:
+
+```sh
+forja-serve --listen 0.0.0.0:7717 --token-file token --peer gpu-b:7717   # on gpu-a
+forja-serve --listen 0.0.0.0:7717 --token-file token --peer gpu-a:7717   # on gpu-b
+```
+
+- **Both need it** for gradients to come back the short way too.
+- **The address is the same for everybody:** the one that the program uses (`remote:gpu-a:0` is `gpu-a:7717`) has to work for the other server as well. Through a tunnel to `localhost` it does not match, and the tensor passes through the program, as without a list.
+- **Each copy costs a round trip to the source server,** which gives a random permit: good for one tensor, once and for 120 seconds. Until the other server collects it, it takes up the client's room even if the client has freed it.
+- It is not used from the browser, which cannot wait for the permit.
 
 ## Security
 
@@ -37,6 +54,7 @@ Everything else does not change: tensors, gradients, optimizers and `Setup --dev
 - **The token does not travel:** each side proves that it knows it (HMAC-SHA256 with single-use numbers). The client also rejects a server that does not know it. Whoever records a connection can try tokens on their own: use a long, random one.
 - **Everything that arrives is checked** before touching the device: sizes, geometry, indices and memory. The CUDA, HIP and OpenCL kernels do not guard their bounds.
 - **Each client sees only its own tensors** and has a memory cap: 80% of the device's if no other is given (`--memory`).
+- **A server connects to no other** that is not in its list, empty by default. It does not show the token: only the permit for one tensor.
 - **Custom kernels:** only those the server registers with `Server::kernel`. `--trust-kernels` accepts the client's, which amounts to letting it run code on the machine.
 - **There is no time limit:** a client can keep the device busy.
 
@@ -88,6 +106,7 @@ target/release/examples/remote_bench cuda:0 --delay 0,1,10 --data data/mnist
 | Clients that send garbage, lie about sizes or change bytes at random | ✅ the same ones |
 | Browser: 339 checks against a server | ✅ Chrome 159 and Firefox 162, with CPU and CUDA |
 | Browser: one MNIST epoch | ✅ Chrome 159 and Firefox 162, with CPU and CUDA |
+| Direct copy between servers, with gradients, permits and orderly shutdown | ✅ CPU, on one machine. Untested on GPU |
 | Two machines and a real network | ❌ untested |
 | Server on Windows and macOS | ❌ untested |
 | NPU | ❌ untested |
@@ -98,8 +117,5 @@ Burn uses Iroh by default: it connects machines behind a router and encrypts. It
 
 ## What is missing
 
-- **Copy between two servers without going through the program.** Between devices of the same server it is already direct.
-- **Orderly shutdown:** stopping the server cuts off the clients.
-- **Traffic by operation type:** there are only totals.
-
-Details in [PARIDAD-PENDIENTE.md](../../docs/PARIDAD-PENDIENTE.md).
+- **Encryption.** It takes a tunnel, a VPN or a proxy with TLS.
+- **`forja-serve` does not shut down in order:** `Serving::drain` belongs to the library, and stopping the program cuts off its clients.
