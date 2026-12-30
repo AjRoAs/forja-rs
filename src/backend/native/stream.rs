@@ -20,6 +20,8 @@ enum Kind {
     Split,
     Bytes,
     Tiles,
+    /// `Tiles` with two bytes of each activation.
+    Rounded,
 }
 
 /// The parameters of a kernel of `stream.c`.
@@ -28,7 +30,7 @@ struct Form {
     kind: Kind,
     /// Rows of activations of a tile.
     rows: usize,
-    /// Tiles of rows of weights of 32 items: of 8 in `Few`, 16 in `Split` and `Tiles`, and one in the others.
+    /// Tiles of rows of weights of 32 items: of 8 in `Few`, 16 in `Split`, `Tiles` and `Rounded`, and one in the others.
     tall: usize,
     /// Runs of 32 weights that are read together.
     runs: usize,
@@ -92,7 +94,7 @@ impl Form {
         match self.kind {
             Kind::Few | Kind::Lines => None,
             Kind::Split if self.rows < 32 => Some("digits"),
-            Kind::Split | Kind::Tiles => Some("digit_tiles"),
+            Kind::Split | Kind::Tiles | Kind::Rounded => Some("digit_tiles"),
             Kind::Bytes => Some("digit_rows"),
         }
     }
@@ -104,6 +106,7 @@ impl Form {
             Kind::Split => ("SPLIT", self.rows / 8),
             Kind::Bytes => ("BYTES", self.rows),
             Kind::Tiles => ("TILES", self.rows),
+            Kind::Rounded => ("ROUNDED", self.rows),
         };
         let Form {
             tall,
@@ -125,7 +128,7 @@ impl Form {
             Kind::Few => 8,
             Kind::Split => 16,
             Kind::Lines | Kind::Bytes => 1,
-            Kind::Tiles => return self.shares * self.tall * 16,
+            Kind::Tiles | Kind::Rounded => return self.shares * self.tall * 16,
         };
         self.group / 32 / self.shares * self.tall * tile
     }
@@ -176,6 +179,9 @@ const TILES: Form = Form {
     group: 512,
     fit: 1,
 };
+/// The same after [`Device::set_tf32`](crate::Device::set_tf32): less exact than F32, and more than TF32 unless a value of
+/// a row is hundreds of times larger than the others.
+const ROUNDED: Form = Form { kind: Kind::Rounded, ..TILES };
 /// Rows of activations after the last whole tile up to which `forms` does them faster than another tile.
 const FEWER: usize = 64;
 
@@ -423,7 +429,7 @@ impl Native {
         gated: bool,
     ) -> Option<Vec<Buf>> {
         let few = forms(ty)?[3]?;
-        let (many, rest) = (self.streamer(TILES, ty)?, self.streamer(few, ty)?);
+        let (many, rest) = (self.streamer(if self.tf32() { ROUNDED } else { TILES }, ty)?, self.streamer(few, ty)?);
         let from = a
             .downcast_ref::<NativeBuf>()
             .expect("a buffer of this device")
@@ -598,9 +604,8 @@ mod tests {
         all.extend(LONG_ROWS.map(|form| (form.name("Q8_0"), custom_source(&form.source("Q8_0")))));
         for (ty, id) in packed::TYPES {
             let forms = forms(ty).into_iter().flatten().flatten();
-            for form in
-                forms.chain((tiled(ty) && ty != DType::F16 && ty != DType::BF16).then_some(TILES))
-            {
+            let whole = tiled(ty) && ty != DType::F16 && ty != DType::BF16;
+            for form in forms.chain([TILES, ROUNDED].into_iter().filter(|_| whole)) {
                 all.push((form.name(id), custom_source(&form.source(id))));
             }
         }

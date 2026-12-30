@@ -198,6 +198,9 @@ impl Device {
     /// cancel out make a long one better than that. It is off until somebody asks. PyTorch has it
     /// off for matrices and on for convolutions (`torch.backends.cudnn.allow_tf32`).
     ///
+    /// Products of many rows with quantized weights round too: on Vulkan to `F16`, and on CUDA to integers of 15 bits
+    /// relative to the largest value of the row.
+    ///
     /// HIP has no TF32, so there it returns false and `F32` stays exact. But large convolutions of `F16` go
     /// from then on through the transforms of MIOpen, if it is installed, which round in `F16` as they do in
     /// PyTorch: up to 3 times as fast, with errors of up to 5e-4 of the magnitudes added up instead of 4e-6.

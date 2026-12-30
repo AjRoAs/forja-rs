@@ -971,6 +971,47 @@ fn quantized_weights_in_tf32() {
     }
 }
 
+/// On CUDA the tiles of a prompt leave out one byte of each activation: what is lost of each is half a step of 2/32638 of the
+/// largest one of its row. Off, nothing changes, and the digits kept from a product are good for both ways.
+#[test]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn quantized_weights_with_two_bytes() {
+    use DType::*;
+    let _alone = alone();
+    let cpu = Device::cpu();
+    let mut rng = Rng::new(32);
+    for ty in [Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4K, Q5K, Q6K, Q3K, IQ4_NL] {
+        // A tile and a part of one, a whole one, and one with rows for the other kernels.
+        for (m, k, n) in [(200, 1024, 300), (128, 2560, 419), (150, 512, 256)] {
+            let w = (&Tensor::randn(&[n, k], &mut rng, &cpu) * 3.0).to_dtype(ty);
+            let mut x = Tensor::randn(&[m, k], &mut rng, &cpu).to_vec();
+            x[k / 3] *= 300.0;
+            for (i, row) in x.chunks_mut(k).enumerate() {
+                row.iter_mut().for_each(|v| *v *= [1.0, 1e-20, 1e20][i % 3]);
+            }
+            let tops: Vec<f64> = x.chunks(k).map(|r| r.iter().fold(0.0, |a: f64, v| a.max(v.abs() as f64))).collect();
+            let x = Tensor::from_vec(x, &[m, k], &cpu);
+            let wide = exact(&w.to_dtype(F32));
+            let (want, all) = (exact(&x).matmul(&wide.transpose(-1, -2)), exact(&x).abs().matmul(&wide.abs().transpose(-1, -2)));
+            let (want, all) = (want.to_vec_f64(), all.to_vec_f64());
+            let sums: Vec<f64> = wide.to_vec_f64().chunks(k).map(|r| r.iter().map(|v| v.abs()).sum()).collect();
+            for dev in devices().into_iter().filter(|d| d.id().starts_with("cuda")) {
+                let (x, w) = (x.to_device(&dev), w.to_device(&dev));
+                let before = x.matmul_t(&w).to_vec();
+                let y = with_tf32(&dev, || x.matmul_t(&w)).to_vec();
+                assert_eq!(x.matmul_t(&w).to_vec(), before, "{ty:?} {m}x{k}: it stays on");
+                if dev.half_products(F16) {
+                    assert_ne!(y, before, "{ty:?} {m}x{k}: not rounded");
+                }
+                for (at, &got) in y.iter().enumerate() {
+                    let limit = tops[at / n] / 32638.0 * sums[at % n] + 1e-6 * all[at];
+                    assert!((got as f64 - want[at]).abs() <= limit, "{ty:?} {m}x{k} at {at}: {got} for {}, limit {limit:e}", want[at]);
+                }
+            }
+        }
+    }
+}
+
 /// Run also with FORJA_VULKAN_PACKED_MIB=1 to exercise the optional copy, its
 /// reuse and its release. A matrix with a partial row tile uses the fused path. The long case
 /// has no negative values: its partial sums grow the most, which the ones in F16 have to stand.
