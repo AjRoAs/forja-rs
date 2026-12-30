@@ -213,7 +213,7 @@ Los adaptadores LoRA (`io::Adapter`, `Weights::lora` y `Weights::lora_apart`) y 
 
 - **LoRA en las GPU:** `tests/lora_files.rs` en CUDA, HIP, OpenCL y `gpu:0`.
 - **`forja-audio` en las GPU**, y usarlo en transcribe-rs en vez de su `fbank.rs`. Su fbank de Kaldi hace los triángulos rectos en Hz y Kaldi los hace rectos en mels: con ruido blanco, las características se separan hasta 0,013.
-- **Repartir los tokens entre expertos sin leer los índices, en GPU:** falta medir si compensa un kernel, con `cargo run --release --example moe_dispatch -- cuda:0`: es la diferencia entre las columnas `moe` y `known`. En la CPU no compensa. Allí lo caro era sumar la salida de cada experto por separado, y ya se juntan todas de una vez: con 128 expertos en `Q8_0` del tamaño de los de Qwen3-30B-A3B y 512 tokens, una capa pasa de 245 a 149 ms (4 hilos de un Xeon a 2,1 GHz; los productos solos son 124). `inferllm-rs` tiene su propio bucle, con la suma de antes.
+- **Repartir los tokens entre expertos sin leer los índices, en GPU:** falta medir si compensa un kernel, con `cargo run --release --example moe_dispatch -- cuda:0`: es la diferencia entre las columnas `moe` y `known`. En la CPU no compensa. Allí lo caro era sumar la salida de cada experto por separado, y ya se juntan todas de una vez: con 128 expertos en `Q8_0` del tamaño de los de Qwen3-30B-A3B y 512 tokens, una capa pasa de 245 a 149 ms (4 hilos de un Xeon a 2,1 GHz; los productos solos son 124).
 - **Lo que `io::Adapter` rechaza con un error:** DoRA, aLoRA, LoRA con sesgo, tokens entrenados, capas repetidas, los inicios que cambian el modelo de partida (PiSSA, OLoRA, CorDA, LoftQ...) y, en GGUF, las normalizaciones entrenadas, que llama.cpp ignora.
 
 ## Datos: lo que falta en `forja-data`
