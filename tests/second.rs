@@ -537,6 +537,62 @@ fn gradgradcheck() {
     }
 }
 
+/// Third derivatives of the same operations, along random directions, against differences of the second ones.
+#[test]
+fn third_derivatives() {
+    let d = Device::cpu();
+    let fx = io::from_bytes(include_bytes!("data/torch_second.safetensors"), &d).unwrap();
+    let dot = |a: &Tensor, b: &Tensor| (a * b).sum();
+    let (mut wrong, mut curved) = (Vec::new(), 0);
+    for name in fx.keys().filter_map(|k| k.strip_suffix(".64.y")) {
+        let start: Vec<Tensor> = (0..).map_while(|i| fx.get(&format!("{name}.64.x{i}")).cloned()).collect();
+        let g = &fx[&format!("{name}.64.g")];
+        let mut rng = forja::Rng::new(7);
+        let mut around = || -> Vec<Tensor> {
+            start.iter().map(|x| Tensor::randn(x.shape(), &mut rng, &d).to_dtype(DType::F64)).collect()
+        };
+        let (v, w, u) = (around(), around(), around());
+        // The second derivative along `v` and `w` at `h` steps of `u`, and how fast it moves along `u`.
+        let second = |h: f64, slope: bool| -> (f64, f64) {
+            let mut xs: Vec<_> = start.iter().zip(&u).map(|(x, u)| (x + &u.mul_f64(h)).detach().requires_grad()).collect();
+            let y = match name {
+                "lstm" | "gru" | "rnn_tanh" | "rnn_relu" => recurrent(name, &mut xs),
+                _ => operation(name, &xs),
+            };
+            let along = |y: Tensor, by: &[Tensor]| -> Option<Tensor> {
+                // What is constant has no slope.
+                let grads = match y.backward_graph() {
+                    Err(e) if e.to_string().contains("output without history") => return None,
+                    grads => grads.unwrap_or_else(|e| panic!("{name}: {e}")),
+                };
+                let parts = xs.iter().zip(by).filter_map(|(x, v)| Some(dot(grads.get(x)?, v)));
+                parts.reduce(|a, b| &a + &b)
+            };
+            let none = (0.0, 0.0);
+            let Some(first) = along(dot(&y, g), &v) else { return none };
+            let Some(second) = along(first, &w) else { return none };
+            let value = second.to_vec_f64()[0];
+            if !slope {
+                return (value, 0.0);
+            }
+            (value, along(second, &u).map_or(0.0, |t| t.to_vec_f64()[0]))
+        };
+        const H: f64 = 1e-4;
+        let got = second(0.0, true).1;
+        let at = |k: f64| second(k * H, false).0;
+        let want = (8.0 * (at(1.0) - at(-1.0)) - (at(2.0) - at(-2.0))) / (12.0 * H);
+        // What the subtraction loses, with thousands of roundings behind each value, and the next term of the series.
+        let scale = at(0.0).abs().max(got.abs()).max(1.0);
+        curved += usize::from(got.abs() > 1e-3);
+        if !((got - want).abs() <= 1e-7 * scale) {
+            wrong.push(format!("{name}: {got} vs {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    println!("{curved} operations with a third derivative");
+    assert!(curved > 60, "{curved}");
+}
+
 #[test]
 fn large_equal_logaddexp_inputs() {
     for d in devices() {

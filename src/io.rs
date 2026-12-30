@@ -59,10 +59,10 @@ use std::prelude::v1::*;
 use crate::nn::Param;
 use crate::optim::Optimizer;
 use crate::{DType, Device, Error, Result, Tensor};
-use safetensors::{Dtype, SafeTensors, tensor::TensorView};
+use safetensors::{Dtype, SafeTensors, tensor::{Metadata, TensorInfo}};
 use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "std")]
-use std::path::Path;
+use std::{fs::File, io::{BufWriter, Write}, path::Path};
 
 fn format_err(e: impl std::fmt::Display) -> Error {
     Error::Format(e.to_string())
@@ -120,7 +120,7 @@ pub fn from_bytes(bytes: &[u8], device: &Device) -> Result<BTreeMap<String, Tens
 /// integers, and an `F4E2M1` tensor must fill whole bytes: others are an error.
 #[cfg(feature = "std")]
 pub fn save(path: impl AsRef<Path>, tensors: &BTreeMap<String, Tensor>) -> Result<()> {
-    write_atomically(path.as_ref(), &to_bytes(tensors)?)
+    write_safetensors(path.as_ref(), &Later::all(tensors), None)
 }
 
 /// [`save`] with key-value pairs that describe the file, which [`read_metadata`] returns.
@@ -131,8 +131,7 @@ pub fn save_with_metadata(
     metadata: &BTreeMap<String, String>,
 ) -> Result<()> {
     let metadata = metadata.iter().map(|(k, v)| (k.clone(), v.clone()));
-    let bytes = serialize(tensors, Some(metadata.collect()))?;
-    write_atomically(path.as_ref(), &bytes)
+    write_safetensors(path.as_ref(), &Later::all(tensors), Some(metadata.collect()))
 }
 
 /// The metadata of a safetensors file.
@@ -145,10 +144,22 @@ pub fn read_metadata(path: impl AsRef<Path>) -> Result<BTreeMap<String, String>>
 /// a half-written file.
 #[cfg(feature = "std")]
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace(path, |file| Ok(file.write_all(bytes)?))
+}
+
+/// The same with what `write` puts in the file. If it fails, `path` stays as it was.
+#[cfg(feature = "std")]
+pub(crate) fn replace(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
+    let mut file = BufWriter::new(File::create(&tmp)?);
+    let done = write(&mut file).and_then(|()| Ok(file.flush()?));
+    // Closed first: Windows does not rename an open file.
+    drop(file);
+    if let Err(e) = done.and_then(|()| Ok(std::fs::rename(&tmp, path)?)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -158,34 +169,103 @@ pub fn to_bytes(tensors: &BTreeMap<String, Tensor>) -> Result<Vec<u8>> {
     serialize(tensors, None)
 }
 
+/// A tensor of a file that is being written: what the header says of it, and the way to get it when
+/// its turn comes.
+pub(crate) struct Later<'a> {
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+    pub read: Box<dyn Fn() -> Result<Tensor> + 'a>,
+}
+
+impl Later<'_> {
+    pub fn all(tensors: &BTreeMap<String, Tensor>) -> BTreeMap<&str, Later<'_>> {
+        tensors.iter().map(|(name, t)| (name.as_str(), Later::of(t.clone()))).collect()
+    }
+    pub fn of(t: Tensor) -> Later<'static> {
+        Later { dtype: t.dtype(), shape: t.shape().to_vec(), read: Box::new(move || Ok(t.clone())) }
+    }
+    /// How many bytes it takes in the file.
+    pub fn len(&self) -> usize {
+        self.dtype.bytes(self.shape.iter().product())
+    }
+    pub fn bytes(&self) -> Result<Vec<u8>> {
+        let t = (self.read)()?;
+        if t.dtype() != self.dtype || t.shape() != self.shape {
+            let why = format!("{:?} {:?} where the header says {:?} {:?}", t.dtype(), t.shape(), self.dtype, self.shape);
+            return Err(Error::Format(why));
+        }
+        Ok(t.to_bytes())
+    }
+}
+
+/// Everything before the tensors of a safetensors file, and the names of these in the order in which they follow: the
+/// longest types first, so that all are aligned.
+fn safetensors_head<'a>(
+    tensors: &BTreeMap<&'a str, Later>,
+    metadata: Option<HashMap<String, String>>,
+) -> Result<(Vec<u8>, Vec<&'a str>)> {
+    let mut all = Vec::with_capacity(tensors.len());
+    for (name, t) in tensors {
+        let Some(&(dtype, _)) = SAME.iter().find(|(_, d)| *d == t.dtype) else {
+            let why = format!("{name}: safetensors has no type for {:?}", t.dtype);
+            return Err(Error::Format(why));
+        };
+        let len: usize = t.shape.iter().product();
+        if !(len * dtype.bitsize()).is_multiple_of(8) {
+            let why = format!("{name}: {len} elements of {:?} do not fill whole bytes", t.dtype);
+            return Err(Error::Format(why));
+        }
+        all.push((*name, dtype, t));
+    }
+    // The names are in order already.
+    all.sort_by_key(|(_, dtype, _)| std::cmp::Reverse(*dtype));
+    let mut end = 0;
+    let info = |(name, dtype, t): &(&str, Dtype, &Later)| {
+        let from = end;
+        end += t.len();
+        let info = TensorInfo { dtype: *dtype, shape: t.shape.clone(), data_offsets: (from, end) };
+        (name.to_string(), info)
+    };
+    let info = all.iter().map(info).collect();
+    let header = Metadata::new(metadata, info).map_err(format_err)?;
+    let mut header = serde_json::to_vec(&header).map_err(format_err)?;
+    header.resize(header.len().next_multiple_of(8), b' ');
+    if header.len() > MAX_HEADER {
+        return Err(Error::Format(format!("a header of {} bytes, and safetensors reads up to {MAX_HEADER}", header.len())));
+    }
+    let mut out = (header.len() as u64).to_le_bytes().to_vec();
+    out.extend(header);
+    Ok((out, all.iter().map(|(name, ..)| *name).collect()))
+}
+
+/// The longest header that the `safetensors` library reads.
+const MAX_HEADER: usize = 100_000_000;
+
+/// Writes a safetensors file with one tensor in memory at a time.
+#[cfg(feature = "std")]
+pub(crate) fn write_safetensors(
+    path: &Path,
+    tensors: &BTreeMap<&str, Later>,
+    metadata: Option<HashMap<String, String>>,
+) -> Result<()> {
+    let (head, order) = safetensors_head(tensors, metadata)?;
+    replace(path, |file| {
+        file.write_all(&head)?;
+        order.iter().try_for_each(|name| Ok(file.write_all(&tensors[name].bytes()?)?))
+    })
+}
+
 fn serialize(
     tensors: &BTreeMap<String, Tensor>,
     metadata: Option<HashMap<String, String>>,
 ) -> Result<Vec<u8>> {
-    let mut data = Vec::with_capacity(tensors.len());
-    for (name, t) in tensors {
-        let Some(&(dtype, _)) = SAME.iter().find(|(_, d)| *d == t.dtype()) else {
-            let why = format!("{name}: safetensors has no type for {:?}", t.dtype());
-            return Err(Error::Format(why));
-        };
-        if !(t.len() * dtype.bitsize()).is_multiple_of(8) {
-            let why = format!(
-                "{name}: {} elements of {:?} do not fill whole bytes",
-                t.len(),
-                t.dtype()
-            );
-            return Err(Error::Format(why));
-        }
-        data.push((name, dtype, t.shape().to_vec(), t.to_bytes()));
+    let tensors = Later::all(tensors);
+    let (mut out, order) = safetensors_head(&tensors, metadata)?;
+    out.reserve(tensors.values().map(Later::len).sum());
+    for name in order {
+        out.extend(tensors[name].bytes()?);
     }
-    let views = data
-        .iter()
-        .map(|(name, dtype, shape, bytes)| {
-            let view = TensorView::new(*dtype, shape.clone(), bytes).map_err(format_err)?;
-            Ok((name.as_str(), view))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    safetensors::serialize(views, metadata).map_err(format_err)
+    Ok(out)
 }
 
 /// Writes the parameters of a model to a safetensors file, with the names of
@@ -198,8 +278,8 @@ pub fn save_params(path: impl AsRef<Path>, params: &[(String, Param)]) -> Result
     )
 }
 
-/// Loads every parameter by name, converted to the parameter's type. A missing name or a different shape is an error, and then no
-/// parameter is changed.
+/// Loads every parameter by name, converted to the parameter's type. A missing name, a different shape or fractions for
+/// a parameter of whole numbers are errors, and then no parameter is changed.
 #[cfg(feature = "std")]
 pub fn load_params(path: impl AsRef<Path>, params: &[(String, Param)]) -> Result<()> {
     load_params_from_bytes(&std::fs::read(path)?, params)
@@ -234,9 +314,23 @@ fn matching<'a>(
                 p.get().shape()
             )));
         }
+        same_kind(name, t, &p.get())?;
         found.push((p, t));
     }
     Ok(found)
+}
+
+/// Fails for fractions that go to a parameter of whole numbers, which would lose them without notice.
+fn same_kind(name: &str, t: &Tensor, own: &Tensor) -> Result<()> {
+    let whole = |t: DType| !t.is_float() && !t.is_small_float() && !t.is_quantized();
+    if whole(own.dtype()) && !whole(t.dtype()) {
+        let values = t.to_vec_f64();
+        if t.to_dtype(own.dtype()).to_vec_f64() != values {
+            let why = format!("{name}: the values in {:?} of the file do not fit in the {:?} of the model", t.dtype(), own.dtype());
+            return Err(Error::Format(why));
+        }
+    }
+    Ok(())
 }
 
 const OPTIM: &str = "optim.";

@@ -69,7 +69,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Visión: morfología, NMS, componentes conexas | ✅ crate `forja-vision` ([tiempos](#visión-contra-opencv)) | 🟡 NMS, con torchvision | ✅ |
 | Audio: filtros mel, log-mel de Whisper y NeMo, fbank de Kaldi | ✅ crate `forja-audio`, comprobado en CPU | ✅ con torchaudio y transformers | ❌ |
 | Aprendizaje por refuerzo | ✅ crate opcional [`forja-rl`](../crates/forja-rl/README.es.md): entornos, memoria, DQN, PPO, A2C, SAC, entornos en paralelo e inferencia en un hilo; con DQN resuelve CartPole con 10 de 10 semillas | ✅ con TorchRL | ✅ |
-| Tensores en otra máquina | ✅ crate opcional [`forja-remote`](../crates/forja-remote/README.es.md): `remote:HOST:N`, también desde el navegador ([tiempos](#un-dispositivo-remoto)). Sin cifrar, y probado solo entre procesos de una máquina | ✅ RPC | ✅ cifrado con Iroh, y con copia directa entre servidores |
+| Tensores en otra máquina | ✅ crate opcional [`forja-remote`](../crates/forja-remote/README.es.md): `remote:HOST:N`, también desde el navegador ([tiempos](#un-dispositivo-remoto)), y con copia directa entre servidores. Sin cifrar, y probado solo entre procesos de una máquina | ✅ RPC | ✅ cifrado con Iroh, y con copia directa entre servidores |
 
 ## Capas y optimizadores
 
@@ -90,7 +90,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | FFT y ventanas | ✅ FFT rápida de cualquier longitud, real y compleja, STFT y su inversa; en varios ejes, `hfft`; Hann, Hamming, Blackman, Bartlett y Kaiser. En WebGL, con una matriz o en la CPU | ✅ | ✅ |
 | Funciones especiales | ✅ `lgamma`, `digamma`, `polygamma`, `erfinv`, `i0`, `i1`, `sinc`, `xlogy`, `igamma`, `zeta` | ✅ y más funciones de Bessel y polinomios | sin comprobar |
 | Estadística y búsqueda | ✅ `quantile`, `histogram`, `bincount`, `kthvalue`, `mode`, `searchsorted`, `isin`, `cdist`, medias y sumas sin NaN | ✅ | sin comprobar |
-| Distribuciones | ✅ `forja::distribution`: normal, uniforme, categórica, Bernoulli, gamma, beta y Dirichlet, con densidad, entropía y KL; solo las dos primeras dan gradiente a través de las muestras | ✅ muchas más | sin comprobar |
+| Distribuciones | ✅ `forja::distribution`: normal, uniforme, categórica, Bernoulli, gamma, beta y Dirichlet, con densidad, entropía y KL; las muestras de las continuas dan gradiente a los parámetros | ✅ muchas más | sin comprobar |
 | Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |
 | Funciones de pérdida | ✅ las 18 de Burn (`forja::loss`), con CTC y RNN-T; también `multilabel_margin`, `multilabel_soft_margin`, `triplet_margin_with_distance` y `AdaptiveLogSoftmaxWithLoss`, validadas en CPU; la primera y la última leen los destinos en la CPU | más de 20; RNN-T, con torchaudio | 18 |
 | Optimizadores | 19: SGD (con Nesterov), Adam, AdamW (con AMSGrad y decaimiento cauto), AdaGrad, RMSprop, Adafactor, LAMB, Adan, Lion, Muon, L-BFGS, RAdam, NAdam, Adamax, Adadelta, ASGD, Rprop, LARS y Adam de 8 bits; de PyTorch falta SparseAdam | 15 | 11: los de forja-rs hasta L-BFGS |

@@ -198,6 +198,64 @@ fn incomplete_gamma(a: f64, x: f64, above: bool) -> f64 {
     if above { upper } else { 1.0 - upper }
 }
 
+/// The density at `x` of the gamma distribution of concentration `a` and rate 1: the slope of [`incomplete_gamma`].
+fn gamma_density(a: f64, x: f64) -> f64 {
+    if x == 0.0 && a == 1.0 { 1.0 } else { libm::exp((a - 1.0) * libm::log(x) - x - libm::lgamma(a)) }
+}
+
+/// How fast the point `x` under which a gamma distribution of concentration `a` has the same probability moves with `a`:
+/// the gradient of a draw. By the implicit function theorem, `-dP/da / dP/dx`, both from the sums of
+/// [`incomplete_gamma`] without the factor that they share, so that nothing underflows.
+pub(super) fn gamma_quantile_slope(a: f64, x: f64) -> f64 {
+    if !(a > 0.0 && a.is_finite() && x >= 0.0) {
+        return f64::NAN;
+    }
+    if x == 0.0 || x.is_infinite() {
+        return 0.0;
+    }
+    const MOST: usize = 1_000_000;
+    let small = |step: f64, sum: f64| step.abs() <= sum.abs() * f64::EPSILON;
+    if x < a + 1.0 {
+        // `P Gamma(a + 1) e^x / x^a` and its slope along `a`.
+        let (mut term, mut sum) = (1.0, 1.0);
+        let (mut term_a, mut sum_a) = (0.0, 0.0);
+        for n in 1..MOST {
+            let by = 1.0 / (a + n as f64);
+            term_a = (term_a - term * by) * x * by;
+            term *= x * by;
+            sum += term;
+            sum_a += term_a;
+            if small(term, sum) && small(term_a, sum_a) {
+                break;
+            }
+        }
+        return -x / a * ((libm::log(x) - digamma(a + 1.0)) * sum + sum_a);
+    }
+    // The continued fraction of `Q Gamma(a) e^x / x^a`, and its slope along `a`.
+    let mut b = x + 1.0 - a;
+    let (mut c, mut c_a) = (1.0 / f64::MIN_POSITIVE, 0.0);
+    let (mut d, mut d_a) = (1.0 / b, 1.0 / (b * b));
+    let (mut h, mut h_a) = (d, d_a);
+    for n in 1..MOST {
+        let n = n as f64;
+        let k = n * (a - n);
+        b += 2.0;
+        // `b` goes down with `a`, and `k` goes up by `n`.
+        let below = k * d + b;
+        d_a = -(n * d + k * d_a - 1.0) / (below * below);
+        d = 1.0 / below;
+        c_a = -1.0 + n / c - k * c_a / (c * c);
+        c = b + k / c;
+        let (step, step_a) = (c * d, c_a * d + c * d_a);
+        h_a = h_a * step + h * step_a;
+        h *= step;
+        if (step - 1.0).abs() < f64::EPSILON && small(h * step_a, h_a) {
+            break;
+        }
+    }
+    x * ((libm::log(x) - digamma(a)) * h + h_a)
+}
+
 impl Tensor {
     /// `native` of each element where the tensor computes in `F64`, else `f` in `F32` without a graph;
     /// the gradient that `grad` gives from the input, the output and the gradient of the output.
@@ -261,8 +319,7 @@ impl Tensor {
         self.special(digamma, f, |x, _, g| g * &x.polygamma(1))
     }
 
-    /// The derivative of order `n` of [`Tensor::digamma`]: `torch.polygamma`. For `n` of 2 or more
-    /// it is NaN from -16 down.
+    /// The derivative of order `n` of [`Tensor::digamma`]: `torch.polygamma`.
     pub fn polygamma(&self, n: usize) -> Tensor {
         if n == 0 {
             return self.digamma();
@@ -275,14 +332,33 @@ impl Tensor {
         };
         let x = self.to_float();
         let y = no_grad(|| {
-            if n > 1 {
-                return whole(&x);
-            }
             // By reflection, which reaches all negative numbers.
             let below = x.lt(0.0);
             let y = whole(&Tensor::where_(&below, &(&x.neg() + 1.0), &x));
-            let sine = sine(&(&x - &x.round()));
-            Tensor::where_(&below, &(&sine.recip().mul_f64(PI).square() - &y), &y)
+            let r = &x - &x.round();
+            let sine = sine(&r);
+            let other = if n == 1 {
+                &sine.recip().mul_f64(PI).square() - &y
+            } else {
+                // The derivatives of `cot`: each is the last one's as a polynomial of `cot`, by `-(1 + cot^2)`.
+                let mut slope = vec![0.0, 1.0];
+                for _ in 0..n {
+                    let mut next = vec![0.0; slope.len() + 1];
+                    for (k, &c) in slope.iter().enumerate().skip(1) {
+                        next[k - 1] -= k as f64 * c;
+                        next[k + 1] -= k as f64 * c;
+                    }
+                    slope = next;
+                }
+                let by = PI.powi(n as i32 + 1);
+                let slope: Vec<f64> = slope.iter().map(|c| c * by).collect();
+                let turn = polynomial(&(&cosine(&r) / &sine), &slope);
+                let same = if n.is_multiple_of(2) { y.clone() } else { y.neg() };
+                // At the poles every formula gives an infinity, whose sign is that of the function.
+                let pole = if n.is_multiple_of(2) { f32::NEG_INFINITY } else { f32::INFINITY };
+                (&same - &turn).masked_fill(&r.eq(0.0), pole)
+            };
+            Tensor::where_(&below, &other, &y)
         });
         let y = x.twice(&y, &[&x], move |x, _, g| vec![Some(g * &x[0].polygamma(n + 1))]);
         y.to_dtype(ty)
@@ -290,8 +366,9 @@ impl Tensor {
 
     /// Hurwitz's zeta function, the sum of `(q + k)^-self` for every `k` from 0 on: `torch.special.zeta`.
     /// With `q` of 1 it is Riemann's. Infinite for an exponent of 1 and NaN for a smaller one, and NaN
-    /// for `q` from -16 down. The gradient is only that of `q`.
+    /// for `q` from -16 down. The gradient is only that of `q`: panics if `self` asks for one, instead of losing it.
     pub fn zeta(&self, q: &Tensor) -> Tensor {
+        assert!(NO_GRAD.get() || !self.0.requires_grad, "zeta has no gradient for its exponent: detach it");
         self.same_device(q);
         let lane = self.float_lane_with(q);
         let dtype = self.promote(q);
@@ -419,8 +496,8 @@ impl Tensor {
     }
 
     /// The regularized lower incomplete gamma function with parameter `self` of `x`:
-    /// `torch.special.gammainc`. Computed in `F64` on the host, which it waits for. The gradient is
-    /// only that of `x`.
+    /// `torch.special.gammainc`. Computed in `F64` on the host, which it waits for. With gradients for both, which
+    /// PyTorch only has for `x`; that of `self` cannot be derived again.
     pub fn igamma(&self, x: &Tensor) -> Tensor {
         self.incomplete_gamma(x, false)
     }
@@ -430,24 +507,31 @@ impl Tensor {
     }
     fn incomplete_gamma(&self, x: &Tensor, above: bool) -> Tensor {
         let (lane, dtype) = (self.float_lane_with(x), self.promote(x));
-        let (a, x) = (self.detach().to_dtype(lane), x.to_dtype(lane));
+        let (a, x) = (self.to_dtype(lane), x.to_dtype(lane));
         let y = a.on_host_with(&x, |a, x| incomplete_gamma(a, x, above));
-        let y = x.twice(&y, &[&x], move |x, _, g| {
-            let slope = if NO_GRAD.get() {
-                a.on_host_with(&x[0], |a, x| {
-                    if x == 0.0 && a == 1.0 { 1.0 } else { libm::exp((a - 1.0) * libm::log(x) - x - libm::lgamma(a)) }
-                })
-            } else {
-                let size = a.on_host_with(&a, |a, _| libm::lgamma(a));
-                (&(&(&a - 1.0).xlogy(&x[0]) - &x[0]) - &size).exp()
-            };
-            let g = (g * &slope).sum_to(x[0].shape());
-            vec![Some(if above { g.neg() } else { g })]
-        });
+        // The gradients of `igamma`; those of the other one have the other sign.
+        let along = move |of: &Tensor, g: Tensor| Some(if above { g.neg() } else { g }.sum_to(of.shape()));
+        let grad = move |i: &[Tensor], _: &Tensor, g: &Tensor| {
+            let (a, x) = (&i[0], &i[1]);
+            let da = || along(a, g * &a.on_host_with(x, |a, x| -gamma_quantile_slope(a, x) * gamma_density(a, x)));
+            let dx = || along(x, g * &a.on_host_with(x, gamma_density));
+            vec![a.0.requires_grad.then(da).flatten(), x.0.requires_grad.then(dx).flatten()]
+        };
+        let again = move |i: &[Tensor], _: &Tensor, g: &Tensor| {
+            let (a, x) = (&i[0], &i[1]);
+            if a.0.requires_grad {
+                return Err(super::unsupported("igamma in its first argument"));
+            }
+            let size = a.on_host_with(a, |a, _| libm::lgamma(a));
+            let slope = (&(&(a - 1.0).xlogy(x) - x) - &size).exp();
+            Ok(vec![None, along(x, g * &slope)])
+        };
+        let (buf, shape) = (y.0.buf.clone(), y.0.shape.clone());
+        let y = Tensor::op_on(x.device(), buf, shape, lane, &[&a, &x], super::Linked(grad, again));
         if dtype.is_float() { y.to_dtype(dtype) } else { y }
     }
     /// `f` of each pair of elements, computed on the host, in the type of `self`.
-    fn on_host_with(&self, rhs: &Tensor, f: impl Fn(f64, f64) -> f64) -> Tensor {
+    pub(super) fn on_host_with(&self, rhs: &Tensor, f: impl Fn(f64, f64) -> f64) -> Tensor {
         self.same_device(rhs);
         let shape = broadcast_shape(self.shape(), rhs.shape());
         let read = |x: &Tensor| x.detach().expand(&shape).to_vec_f64();
@@ -479,5 +563,29 @@ mod tests {
         near(incomplete_gamma(1.0, 2.0, true), (-2.0f64).exp());
         near(incomplete_gamma(1.0, 1.5, false), 1.0 - (-1.5f64).exp());
         near(incomplete_gamma(0.5, 0.25, false), libm::erf(0.5));
+    }
+
+    /// Against mpmath 1.3 with 40 digits: `-diff(P, a) / pdf`.
+    #[test]
+    fn draws_move_with_their_concentration() {
+        for (a, x, want) in [
+            (0.05, 1e-8, 3.584_567_186_483_295_5e-6),
+            (0.3, 0.2, 1.212_037_261_289_722_4),
+            (1.0, 1.0, 1.173_563_027_224_726_9),
+            (2.5, 0.7, 0.526_332_791_996_870_5),
+            (2.5, 6.0, 1.602_986_649_220_241_2),
+            (7.0, 7.9, 1.087_314_036_800_643),
+            (7.0, 8.1, 1.100_684_348_296_197_2),
+            (60.0, 45.0, 0.865_440_316_378_392_6),
+            (60.0, 80.0, 1.153_921_957_656_880_6),
+            (1000.0, 1010.0, 1.005_150_929_676_534_3),
+            (0.2, 3.0, 5.440_340_739_319_624),
+        ] {
+            let got = gamma_quantile_slope(a, x);
+            // `x / a` times terms that cancel: the digits of `ln x` that are lost grow with `x`.
+            assert!((got / want - 1.0).abs() < 1e-14 * (20.0 + x), "{a} {x}: {got} and not {want}");
+        }
+        assert_eq!(gamma_quantile_slope(2.0, 0.0), 0.0);
+        assert!(gamma_quantile_slope(-1.0, 1.0).is_nan());
     }
 }

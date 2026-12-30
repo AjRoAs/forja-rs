@@ -2,7 +2,7 @@
 //! saved parameters, and every device against the CPU.
 #![cfg_attr(not(feature = "std"), allow(dead_code, unused_imports))]
 #![cfg_attr(target_arch = "wasm32", allow(unused_imports, dead_code))]
-use forja::nn::{Linear, Module};
+use forja::nn::{Linear, Module, Param};
 use forja::{DType, Device, Rng, Status, Tensor, io, no_grad};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -460,6 +460,17 @@ fn parameters_round_trip_through_safetensors() {
     let wrong = Linear::new(5, 3, true, &mut rng, &cpu);
     let before = wrong.weight.get().to_vec();
     assert!(io::load_params(&path, &wrong.params()).is_err());
+
+    // Whole numbers take fractions only if nothing is lost.
+    let counts = Param::new(&Tensor::from_i32(vec![7, 8], &[2], &Device::cpu()));
+    let params = [("n".to_string(), counts.clone())];
+    for (v, fits) in [([1.7, 2.0], false), ([1.0, 2.0], true)] {
+        let file: std::collections::BTreeMap<_, _> = [("n".to_string(), Tensor::from_vec(v.to_vec(), &[2], &Device::cpu()))].into();
+        io::save(&path, &file).unwrap();
+        assert_eq!(io::load_params(&path, &params).is_ok(), fits);
+        assert_eq!(io::Remap::new().load(&file, &params).is_ok(), fits);
+        assert_eq!(counts.get().to_vec(), if fits { [1.0, 2.0] } else { [7.0, 8.0] });
+    }
     assert_eq!(before, wrong.weight.get().to_vec());
     std::fs::remove_file(path).unwrap();
 }

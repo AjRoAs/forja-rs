@@ -6,7 +6,7 @@ use super::{Adapter, LowRank};
 use super::recipe::{Recipe, Storage, Weight};
 use super::source::Source;
 use super::{
-    BurnPack, PtFile, Remap, SafeFile, TensorSource, burnpack, format_err, save_with_metadata,
+    BurnPack, Later, PtFile, Remap, SafeFile, TensorSource, burnpack, format_err, write_safetensors,
 };
 use crate::nn::{Checkpoint, QuantLinear, gptq_bits};
 use crate::placement::Placement;
@@ -786,8 +786,9 @@ impl Weights {
     ///   `MXINT8` have no names there.
     /// - `.bpk` holds the types of Burn.
     ///
-    /// All of them are in memory at once. A type that the format lacks is an error, and then
-    /// nothing is written.
+    /// Each tensor is read, converted and written before the next one, so the file may be larger than the memory; only
+    /// layers in blocks, and what a [`Remap`](crate::io::Remap) changes, are all in memory from the start. If the format
+    /// lacks a type or anything else fails, `path` stays as it was.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         let mut tensors = BTreeMap::new();
@@ -801,7 +802,20 @@ impl Weights {
                 path.display()
             )));
         }
+        let mut later = BTreeMap::new();
         for name in self.names() {
+            // shortcut: a block layer becomes several tensors, whose types only its conversion tells. Describe them before if
+            // files of blocks larger than the memory are needed.
+            if let Some(Info { shape, loads: Some(Storage::Plain(dtype)), .. }) = self.info(name)
+                && !self.remap.changes(name)
+            {
+                let read = Box::new(move || match self.converted(name)? {
+                    Weight::Tensor(t) => Ok(t),
+                    _ => Err(bad(format!("{name}: in blocks, where a tensor was expected"))),
+                });
+                later.insert(name, Later { dtype, shape, read });
+                continue;
+            }
             match self.converted(name)? {
                 Weight::Tensor(t) => {
                     tensors.insert(name.to_string(), t);
@@ -837,6 +851,7 @@ impl Weights {
                 }
             }
         }
+        later.extend(Later::all(&tensors));
         match extension {
             "gguf" => {
                 let mut metadata = self.gguf().map(|g| g.metadata.clone()).unwrap_or_default();
@@ -846,10 +861,13 @@ impl Weights {
                 }
                 // The parts of a split model are joined.
                 metadata.retain(|k, _| !k.starts_with("split."));
-                gguf::save(path, &metadata, &tensors)
+                gguf::save_later(path, &metadata, &later)
             }
-            "bpk" => burnpack::save(path, &tensors),
-            _ => save_with_metadata(path, &tensors, &self.metadata()),
+            "bpk" => burnpack::save_later(path, &later),
+            _ => {
+                let metadata = self.metadata().into_iter().collect();
+                write_safetensors(path, &later, Some(metadata))
+            }
         }
     }
 }

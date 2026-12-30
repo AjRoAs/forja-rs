@@ -86,7 +86,7 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
    - **Filas de media precisión y TF32 por detrás de PyTorch** (`t_e078508a`; medidas del 27-12 en `docs/operaciones`). Veces más lento que el modo más rápido de PyTorch: en CUDA, ninguna fila pasa de 1,05; en HIP con `set_tf32`, la dilatada y la conv `bf16` (1,11) y dos 3x3 (1,06-1,07); en OpenCL, las 3x3 `f16` y `bf16` de paso 1 (1,38-1,40 con 2x320 y 1,13 con 1x512), la 3x3 con paso 2 (1,12, y 1,10 en `f16`) y varios productos (hasta 1,15); en Vulkan sobre la Radeon, nueve, de 1,16 a 1,92 (`bf16` y las 3x3 `f16`, donde PyTorch usa el Winograd `f16` de MIOpen, menos preciso); en Vulkan sobre la RTX, de 1,05 a 2,14, y las que duran menos de 0,3 ms pagan unos 0,02-0,03 ms de envío; en la CPU, la conv `bf16` (1,15 contra la tabla; por turnos, 0,85) y `f16 sum last axis` (1,11).
    - **Calcular en `f16` fuera de CUDA.** Ya van los productos y las convoluciones sin grupos en HIP (rocBLAS o kernels propios en RDNA 3), en Vulkan (matrices cooperativas) y en OpenCL sobre NVIDIA (kernels propios). Falta adaptar WMMA a RDNA 4 y reducir el coste de copiar ventanas en la Radeon 880M. En la RTX, `f16` de 1024 a 2048 sigue entre 1,3 y 2,3 veces por detrás de PyTorch con CUDA en OpenCL y Vulkan. Faltan fuera de CUDA los gradientes de las convoluciones y las que tienen grupos; la CPU tiene AVX512-BF16.
    - **Productos sin `io::Weights` ni `Setup`:** speak-rs, view-rs, translate-rs, upscale-rs y transcribe-rs.
-   - **`io::Weights`:** guarda con todos los tensores en memoria y cuantiza con la CPU.
+   - **`io::Weights`:** cuantiza con la CPU. Guarda los tensores de uno en uno, salvo los de las capas de bloques y los que cambia un `Remap`, que están todos en memoria.
 4. **Grafos enteros, lo que falta** (ver [BACKENDS.md](BACKENDS.md#modelos-enteros-en-la-npu)):
    - **NPU de AMD:** sigue haciendo solo productos. Un grafo entero necesita programas del AI Engine (mlir-aie) para convolución, activaciones y pooling, y encadenarlos sin pasar por la memoria del host.
    - **Core ML:** no recibe grafos; habría que generar un `mlprogram` entero en lugar de un producto suelto.
@@ -188,7 +188,7 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
 
 - **CTC y RNN-T** dan error. PyTorch tampoco deriva dos veces su CTC.
 - **`det` de una matriz singular** de más de 64 filas da error.
-- **Orden 3 o más:** no se ha comprobado.
+- **Orden 3:** comprobado en la CPU contra diferencias, en las operaciones de `tests/second.rs`. Falta en GPU, y no se ha probado ninguno mayor.
 - **Memoria y tiempo de `backward_graph`:** sin medir.
 
 ## Álgebra lineal, señal y visión: lo que falta
@@ -200,8 +200,8 @@ Tiempos en [COMPARATIVA.md](COMPARATIVA.md#transformadas-de-fourier).
 - **Lotes de 32x32 en Vulkan sobre la RTX:** `cholesky`, `solve` y `det` van entre 1,4 y 1,9 veces por detrás de PyTorch con CUDA. Los kernels tardan de 20 a 40 µs; el resto es esperar a la GPU, unos 45 µs por lectura, y hacen falta dos.
 - **Autovalores de matrices no simétricas** (`eig`): no están; necesitan números complejos.
 - **`eigh`, `solve_triangular`, `slogdet` y, en `F64`, las funciones especiales** se calculan en la CPU. No se han medido los tiempos.
-- **`igamma` y `zeta`** no dan el gradiente de su primer argumento. **`polygamma` de orden 2 o más y `zeta`** dan NaN de -16 hacia abajo.
-- **Muestras de `Gamma`, `Beta` y `Dirichlet`:** no llevan el gradiente de sus parámetros.
+- **`zeta`** no tiene el gradiente de su primer argumento, y pedirlo es un error. Da NaN de -16 hacia abajo.
+- **El gradiente del primer argumento de `igamma`**, y con él el de las muestras de `Gamma`, `Beta` y `Dirichlet`, se calcula en la CPU y no se puede volver a derivar.
 - **FFT en WebGL:** no tiene kernels; es un producto con matrices hasta 1024 y se hace en la CPU desde ahí.
 - **`grid_sample`**, y con él `Affine::warp`: en CPU va 16 veces por detrás de OpenCV con un hilo, y más con 20.
 - **`median_blur` en GPU:** guarda `size²` copias de la imagen.
@@ -246,7 +246,7 @@ Detalle en su [README](../crates/forja-rl/README.es.md#límites).
 
 Detalle en su [README](../crates/forja-remote/README.es.md#lo-que-falta).
 
-- **Copia directa entre dos servidores, cierre ordenado y tráfico por tipo de operación** ([detalle](PARIDAD-PENDIENTE.md)).
+- **Copia directa entre servidores** (`Server::peer`): hecha y probada en la CPU, entre procesos de una máquina. Falta en GPU y con una red.
 - **Sin probar:** dos máquinas con una red de verdad, un servidor en Windows o macOS, y las NPU.
 - **Cifrado:** no lo hay; hace falta un túnel SSH, una VPN o un proxy con TLS.
 - **Medir en reposo**, y contra `burn-remote`.

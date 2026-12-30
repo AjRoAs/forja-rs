@@ -86,7 +86,7 @@ When done, change the state in `src/device.rs` from `Untested` to `Tested` and u
    - **Half-precision and TF32 rows behind PyTorch** (`t_e078508a`; measurements of 27-12 in `docs/operaciones`). Times slower than PyTorch's fastest mode: on CUDA, no row goes above 1.05; on HIP with `set_tf32`, the dilated one and the `bf16` conv (1.11) and two 3x3 (1.06-1.07); on OpenCL, the stride-1 3x3 `f16` and `bf16` (1.38-1.40 with 2x320 and 1.13 with 1x512), the 3x3 with stride 2 (1.12, and 1.10 in `f16`) and several products (up to 1.15); on Vulkan on the Radeon, nine, from 1.16 to 1.92 (`bf16` and the 3x3 `f16`, where PyTorch uses MIOpen's `f16` Winograd, less precise); on Vulkan on the RTX, from 1.05 to 2.14, and those that take less than 0.3 ms pay some 0.02-0.03 ms of submission; on the CPU, the `bf16` conv (1.15 against the table; taking turns, 0.85) and `f16 sum last axis` (1.11).
    - **Computing in `f16` outside CUDA.** Products and ungrouped convolutions already do on HIP (rocBLAS or own kernels on RDNA 3), on Vulkan (cooperative matrices) and on OpenCL over NVIDIA (own kernels). Still to do: adapt WMMA to RDNA 4 and reduce the cost of copying windows on the Radeon 880M. On the RTX, `f16` from 1024 to 2048 is still 1.3 to 2.3 times behind PyTorch with CUDA on OpenCL and Vulkan. Outside CUDA, the convolution gradients and the grouped convolutions are missing; the CPU has AVX512-BF16.
    - **Products without `io::Weights` or `Setup`:** speak-rs, view-rs, translate-rs, upscale-rs and transcribe-rs.
-   - **`io::Weights`:** it saves with all tensors in memory and quantizes with the CPU.
+   - **`io::Weights`:** it quantizes with the CPU. It saves the tensors one at a time, except those of block layers and those that a `Remap` changes, which are all in memory.
 4. **Whole graphs, what is missing** (see [BACKENDS.md](BACKENDS.md#whole-models-on-the-npu)):
    - **AMD NPU:** it still does only products. A whole graph needs AI Engine programs (mlir-aie) for convolution, activations and pooling, and chaining them without going through host memory.
    - **Core ML:** it does not receive graphs; an entire `mlprogram` would have to be generated instead of a single product.
@@ -188,7 +188,7 @@ When done, change the state in `src/device.rs` from `Untested` to `Tested` and u
 
 - **CTC and RNN-T** give an error. PyTorch does not differentiate its CTC twice either.
 - **`det` of a singular matrix** of more than 64 rows gives an error.
-- **Order 3 or higher:** it has not been checked.
+- **Order 3:** checked on the CPU against differences, for the operations of `tests/second.rs`. The GPUs are missing, and no higher order has been tried.
 - **Memory and time of `backward_graph`:** not measured.
 
 ## Linear algebra, signal and vision: what is missing
@@ -200,8 +200,8 @@ Timings in [COMPARATIVA.md](COMPARATIVA.md#fourier-transforms).
 - **Batches of 32x32 on Vulkan on the RTX:** `cholesky`, `solve` and `det` are between 1.4 and 1.9 times behind PyTorch with CUDA. The kernels take 20 to 40 µs; the rest is waiting for the GPU, about 45 µs per read, and two are needed.
 - **Eigenvalues of non-symmetric matrices** (`eig`): not there; they need complex numbers.
 - **`eigh`, `solve_triangular`, `slogdet` and, in `F64`, the special functions** are computed on the CPU. The timings have not been measured.
-- **`igamma` and `zeta`** do not give the gradient of their first argument. **`polygamma` of order 2 or higher and `zeta`** give NaN from -16 downward.
-- **Samples of `Gamma`, `Beta` and `Dirichlet`:** they do not carry the gradient of their parameters.
+- **`zeta`** has no gradient for its first argument, and asking for it is an error. It gives NaN from -16 downward.
+- **The gradient of the first argument of `igamma`**, and with it that of the samples of `Gamma`, `Beta` and `Dirichlet`, is computed on the CPU and cannot be derived again.
 - **FFT on WebGL:** it has no kernels; it is a product with matrices up to 1024 and is done on the CPU from there on.
 - **`grid_sample`**, and with it `Affine::warp`: on CPU it is 16 times behind OpenCV with one thread, and more with 20.
 - **`median_blur` on GPU:** it keeps `size²` copies of the image.
@@ -246,7 +246,7 @@ Detail in its [README](../../crates/forja-rl/README.md#limits).
 
 Detail in its [README](../../crates/forja-remote/README.md#what-is-missing).
 
-- **Direct copy between two servers, orderly shutdown and traffic by operation type** ([detail](../PARIDAD-PENDIENTE.md)).
+- **Direct copy between servers** (`Server::peer`): done and tested on the CPU, between processes on one machine. Missing on GPU and with a network.
 - **Untested:** two machines with a real network, a server on Windows or macOS, and the NPUs.
 - **Encryption:** there is none; an SSH tunnel, a VPN or a proxy with TLS is needed.
 - **Measure when idle**, and against `burn-remote`.

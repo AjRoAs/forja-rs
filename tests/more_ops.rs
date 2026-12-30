@@ -549,6 +549,52 @@ fn out_of_the_range_of_a_distribution() {
     }
 }
 
+/// The gradients of the first argument of `igamma` and of the draws made from it. The numbers are of mpmath 1.3.
+#[test]
+fn concentrations_have_gradients() {
+    for dev in devices() {
+        for ty in [DType::F32, DType::F64] {
+            let v = |v: &[f32]| f(v, &dev).to_dtype(ty);
+            // `diff(P, a)`.
+            let a = v(&[2.5, 7.0]).requires_grad();
+            let x = v(&[6.0, 8.0]).requires_grad();
+            let want = v(&[-0.043_929_24, -0.133_622_6]);
+            let grads = a.igamma(&x).sum().backward();
+            close("igamma along a", grads.get(&a).unwrap(), &want, 1e-6);
+            assert!(grads.get(&x).is_some());
+            close("igammac along a", a.igammac(&x).sum().backward().get(&a).unwrap(), &want.neg(), 1e-6);
+            // One for several.
+            let one = v(&[2.5]).requires_grad();
+            let g = one.igamma(&v(&[6.0, 6.0])).sum().backward();
+            close("broadcast", g.get(&one).unwrap(), &v(&[-0.087_858_48]), 1e-6);
+            assert!(a.igamma(&x).sum().backward_graph().is_err(), "it lacks its own derivative");
+
+            let x = v(&[-20.3, -0.4, -1.5]);
+            close("polygamma 2", &x.polygamma(2), &v(&[68.835_23, 21.287_168, -0.236_204_05]), 2e-5);
+            close("polygamma 5", &v(&[-17.6]).polygamma(5), &v(&[31_893.174]), 2e-5);
+        }
+        // The mean of the draws moves as the mean of the distribution, within 5 deviations of chance.
+        const N: usize = 40_000;
+        let rng = &mut Rng::new(3);
+        let (a, b) = (f(&[0.7, 3.0], &dev).requires_grad(), f(&[2.0, 1.5], &dev).requires_grad());
+        let beta = Beta::new(a.clone(), b.clone());
+        let gamma = Gamma::new(a.clone(), b.clone());
+        let dirichlet = Dirichlet::new(a.clone());
+        let weights = f(&[1.0, 0.0], &dev);
+        for (what, d) in [("beta", &beta as &dyn Distribution), ("gamma", &gamma), ("dirichlet", &dirichlet)] {
+            let by = if what == "dirichlet" { &weights } else { &Tensor::ones(&[2], &dev) };
+            let drawn = (&d.sample(&[N], rng) * by).sum().backward();
+            let exact = (&d.mean() * by).sum().backward();
+            for p in [&a, &b] {
+                let Some(want) = exact.get(p) else { continue };
+                let got = drawn.get(p).unwrap() / N as f32;
+                // No slope of a draw here deviates more than 3 from the mean.
+                close(what, &got, want, 5.0 * 3.0 / (N as f64).sqrt());
+            }
+        }
+    }
+}
+
 /// What is not a number stays in the windows that see it, in both float types, with the values of PyTorch 2.x.
 #[test]
 fn windows_keep_their_not_numbers() {
