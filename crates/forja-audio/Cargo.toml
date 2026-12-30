@@ -1,0 +1,13 @@
+[package]
+name = "forja-audio"
+version = "0.4.0"
+license = "MIT"
+edition = "2024"
+description = "What speech models take instead of a waveform, for forja-rs: mel filters, log-mel spectrograms and Kaldi's fbank"
+
+[dependencies]
+forja = { package = "forja-rs", path = "../..", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# Every backend, so that the tests run on each device.
+forja = { package = "forja-rs", path = "../.." }

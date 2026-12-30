@@ -86,6 +86,7 @@ forja = { package = "forja-rs", path = "../forja-rs" }
 - **Measure:** `forja::profile::Profile` tells how long each layer and each kernel takes on the device clock, and what fraction of its limit it reaches. Example: `cargo run --release --example profile -- transformer cuda:0`.
 - **Control the device:** used and peak memory, memory limit, temperature and watts, which APIs lead to the same card, [catchable memory errors](docs/en/BACKENDS.md#measuring-errors-and-memory) and compiled kernels saved to disk. `Device::external` accepts a backend written outside forja-rs or a `wgpu` device that the program already opened.
 - **Vision:** the crate [`forja-vision`](crates/forja-vision/README.md) gives morphology, filters, color, connected components, affine transforms and image saving, checked against OpenCV, and resizes 8-bit images bit for bit as Pillow and torchvision.
+- **Audio:** the crate [`forja-audio`](crates/forja-audio/README.md) gives mel filters, the log-mel spectrograms of Whisper and NeMo and Kaldi's fbank, checked against librosa, transformers and torchaudio.
 - **Metrics:** the crate [`forja-metrics`](crates/forja-metrics/README.md) gives classification, regression, text, PSNR, SSIM, Dice, LPIPS, DISTS, FID and A-FINE, in batches and checked against scikit-learn, torchmetrics and the original implementations.
 - **GGUF:** `io::gguf::Gguf::open` reads the metadata and then each tensor when requested, in its type. `io::gguf::save` writes files that llama.cpp loads.
 

@@ -37,7 +37,7 @@ Code, comments, API documentation and commit messages are in English. The docume
 | `src/backend/gpu.rs`, `gpu/` | Vulkan, Metal, DX12 and WebGPU, in WGSL |
 | `src/backend/native/` | CUDA, HIP and OpenCL, from the same C sources |
 | `src/device.rs` | `Device`: ids, opening, listing |
-| `crates/` | Optional crates: data, metrics, training loop, RL, vision, remote devices, Burn backend, `no_std` |
+| `crates/` | Optional crates: audio, data, metrics, training loop, RL, vision, remote devices, Burn backend, `no_std` |
 | `tests/` | One file per subject; its first lines say which. Fixtures in `tests/data`, written by `scripts/gen_*.py` |
 | `site/` | The web page, in English and in `es/` in Spanish: change both. `.github/workflows/pages.yml` adds `assets/*.svg` and publishes it |
 | `docs/BACKENDS.md` | How each backend works, and why. Search it before touching one |

@@ -67,6 +67,7 @@ ExecuTorch is a project separate from PyTorch to run already trained models. ❌
 | Training loop with dashboard | ✅ optional crate `forja-train`: background checkpoints, bit-for-bit resumption mid-epoch, early stopping, several devices and dashboard ([overhead](#training-loop)) | 🟡 with other libraries | ✅ |
 | Linear algebra | ✅ LU, QR, SVD, Cholesky, `solve`, `det` and norms, with gradients; on the RTX with its own kernels, and on the rest [depending on size](BACKENDS.md#linear-algebra) ([times](#linear-algebra)). Also `eigh`, `pinv`, `lstsq`, `slogdet`, `matrix_exp`, `matrix_power`, `matrix_rank` and triangular systems. No `eig` | ✅ | ✅ |
 | Vision: morphology, NMS, connected components | ✅ crate `forja-vision` ([times](#vision-against-opencv)) | 🟡 NMS, with torchvision | ✅ |
+| Audio: mel filters, Whisper's and NeMo's log-mel, Kaldi's fbank | ✅ crate `forja-audio`, checked on CPU | ✅ with torchaudio and transformers | ❌ |
 | Reinforcement learning | ✅ optional crate [`forja-rl`](../../crates/forja-rl/README.md): environments, memory, DQN, PPO, A2C, SAC, parallel environments and inference on a thread; with DQN it solves CartPole with 10 of 10 seeds | ✅ with TorchRL | ✅ |
 | Tensors on another machine | ✅ optional crate [`forja-remote`](../../crates/forja-remote/README.md): `remote:HOST:N`, also from the browser ([times](#a-remote-device)). Unencrypted, and tested only between processes on one machine | ✅ RPC | ✅ encrypted with Iroh, and with direct copy between servers |
 

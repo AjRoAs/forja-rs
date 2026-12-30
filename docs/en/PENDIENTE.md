@@ -213,9 +213,9 @@ Timings in [COMPARATIVA.md](COMPARATIVA.md#fourier-transforms).
 LoRA adapters (`io::Adapter`, `Weights::lora` and `Weights::lora_apart`) and `forja_vision::resize_bytes` are done, tried only on the CPU. On a small Qwen2, the logits with the adapter, merged or apart, are less than 3e-5 away from those of PEFT and of llama.cpp, with a maximum of 9.9. What is missing, in order:
 
 - **LoRA on the GPUs:** `tests/lora_files.rs` on CUDA, HIP, OpenCL and `gpu:0`.
+- **`forja-audio` on the GPUs**, and using it in transcribe-rs instead of its `fbank.rs`. Its Kaldi fbank makes the triangles straight in Hz, and Kaldi makes them straight in mels: with white noise, the features differ by up to 0.013.
 - **What `io::Adapter` rejects with an error:** DoRA, aLoRA, LoRA with bias, trained tokens, repeated layers, the initializations that change the base model (PiSSA, OLoRA, CorDA, LoftQ...) and, in GGUF, trained normalizations, which llama.cpp ignores.
 - **Using it in `inferllm-rs`:** it has no option to open an adapter yet. In view-rs, the `match` over `io::Weight` have to accept the variant `Weight::Lora`.
-- **Mel filters and Kaldi's fbank**, in an audio crate and not in the core. `Tensor::stft` is already there; transcribe-rs has those of Whisper, NeMo and Kaldi in `fbank.rs`.
 - **`nn::route` with sigmoid and bias** to choose experts, like DeepSeek V3 and GLM-4.5: today it only uses softmax.
 - **Sending tokens to experts without reading the indices on the CPU.** `nn::Moe` and `inferllm-rs` read them in every layer and compute the experts one by one. Not measured: that has to be done before writing a kernel.
 

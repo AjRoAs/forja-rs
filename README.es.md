@@ -86,6 +86,7 @@ forja = { package = "forja-rs", path = "../forja-rs" }
 - **Medir:** `forja::profile::Profile` dice cuánto tarda cada capa y cada kernel en el reloj del dispositivo, y qué parte de su límite alcanza. Ejemplo: `cargo run --release --example profile -- transformer cuda:0`.
 - **Controlar el dispositivo:** memoria usada y máxima, límite de memoria, temperatura y vatios, qué API llevan a la misma tarjeta, [errores de memoria capturables](docs/BACKENDS.md#medir-errores-y-memoria) y kernels compilados guardados en disco. `Device::external` admite un backend escrito fuera de forja-rs o un dispositivo de `wgpu` que ya abrió el programa.
 - **Visión:** el crate [`forja-vision`](crates/forja-vision/README.es.md) da morfología, filtros, color, componentes conexas, transformaciones afines y guardar imágenes, comprobado contra OpenCV, y redimensiona imágenes de 8 bits igual que Pillow y torchvision, bit a bit.
+- **Audio:** el crate [`forja-audio`](crates/forja-audio/README.es.md) da filtros mel, los espectrogramas log-mel de Whisper y NeMo y el fbank de Kaldi, comprobados contra librosa, transformers y torchaudio.
 - **Métricas:** el crate [`forja-metrics`](crates/forja-metrics/README.es.md) da clasificación, regresión, texto, PSNR, SSIM, Dice, LPIPS, DISTS, FID y A-FINE, por lotes y comprobadas contra scikit-learn, torchmetrics y las implementaciones originales.
 - **GGUF:** `io::gguf::Gguf::open` lee los metadatos y luego cada tensor cuando se pide, en su tipo. `io::gguf::save` escribe archivos que llama.cpp carga.
 

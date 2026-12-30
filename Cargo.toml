@@ -243,6 +243,6 @@ codegen-units = 16
 opt-level = 1
 
 [workspace]
-members = ["crates/forja-data", "crates/forja-metrics", "crates/forja-nostd", "crates/forja-remote", "crates/forja-rl", "crates/forja-train", "crates/forja-vision"]
+members = ["crates/forja-audio", "crates/forja-data", "crates/forja-metrics", "crates/forja-nostd", "crates/forja-remote", "crates/forja-rl", "crates/forja-train", "crates/forja-vision"]
 # Workspaces of their own: forja does not depend on Burn, and the other is for a microcontroller.
 exclude = ["crates/burn-forja", "examples/embedded"]

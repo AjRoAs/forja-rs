@@ -213,9 +213,9 @@ Tiempos en [COMPARATIVA.md](COMPARATIVA.md#transformadas-de-fourier).
 Los adaptadores LoRA (`io::Adapter`, `Weights::lora` y `Weights::lora_apart`) y `forja_vision::resize_bytes` ya están, probados solo en la CPU. En un Qwen2 pequeño, los logits con el adaptador, fundido o aparte, se separan menos de 3e-5 de los de PEFT y de los de llama.cpp, con un máximo de 9,9. Falta, por orden:
 
 - **LoRA en las GPU:** `tests/lora_files.rs` en CUDA, HIP, OpenCL y `gpu:0`.
+- **`forja-audio` en las GPU**, y usarlo en transcribe-rs en vez de su `fbank.rs`. Su fbank de Kaldi hace los triángulos rectos en Hz y Kaldi los hace rectos en mels: con ruido blanco, las características se separan hasta 0,013.
 - **Lo que `io::Adapter` rechaza con un error:** DoRA, aLoRA, LoRA con sesgo, tokens entrenados, capas repetidas, los inicios que cambian el modelo de partida (PiSSA, OLoRA, CorDA, LoftQ...) y, en GGUF, las normalizaciones entrenadas, que llama.cpp ignora.
 - **Usarlo en `inferllm-rs`:** no tiene aún la opción de abrir un adaptador. En view-rs, los `match` sobre `io::Weight` tienen que admitir la variante `Weight::Lora`.
-- **Filtros mel y fbank de Kaldi**, en un crate de audio y no en el núcleo. `Tensor::stft` ya está; transcribe-rs tiene los de Whisper, NeMo y Kaldi en `fbank.rs`.
 - **`nn::route` con sigmoide y sesgo** para elegir expertos, como DeepSeek V3 y GLM-4.5: hoy solo usa softmax.
 - **Repartir los tokens entre expertos sin leer los índices en la CPU.** `nn::Moe` e `inferllm-rs` los leen en cada capa y calculan los expertos de uno en uno. Sin medir: hay que hacerlo antes de escribir un kernel.
 

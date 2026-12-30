@@ -1135,6 +1135,7 @@ w.save("modelo.gguf")?;
 | `tests/data/torch_linalg.safetensors`, `torch_signal.safetensors` | `python scripts/gen_linalg_fixtures.py` and `gen_signal_fixtures.py` |
 | `tests/data/torch_nms.safetensors`, `crates/forja-vision/tests/data/vision.safetensors` | `python scripts/gen_vision_fixtures.py`, with OpenCV, SciPy and torchvision |
 | `crates/forja-vision/tests/data/resize.safetensors` | `python scripts/gen_resize_fixtures.py`, with Pillow 13 and torchvision |
+| `crates/forja-audio/tests/data/audio.safetensors` | `python scripts/gen_audio_fixtures.py`, with librosa, torchaudio and transformers |
 | `tests/data/lora/*` | `python scripts/gen_lora_fixtures.py`, with PEFT and gguf |
 | `tests/data/onnx_train.safetensors` | `python scripts/gen_onnx_train_fixtures.py`, with PyTorch and onnx |
 | `crates/forja-metrics/tests/data/*` | `python scripts/gen_metric_fixtures.py`, with scikit-learn, torchmetrics, jiwer, sacrebleu, rouge-score and pytorch-fid; `--perceptual WEIGHTS AFINE`, with `lpips`, `DISTS-pytorch` and the A-FINE code |
