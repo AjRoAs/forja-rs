@@ -28,6 +28,11 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 - **Google Coral, sin el chip:** exportar esos cuatro modelos con `--example onnx_model -- MODELO --tflite F` y pasarlos por `edgetpu_compiler -s F`, un programa cerrado de Google que nadie ha autorizado a ejecutar aquí. Dudas: la versión 3 de `MUL`, las constantes con difusión, `TRANSPOSE` y `PAD`.
 - **Google Coral, con el chip:** `FORJA_TEST_DEVICES=coral:0 cargo test --test coral --test graph` en verde, y `--example coral` con casi el acierto de `tflite` en MNIST (98,93 %).
 - **Windows x64:** los tests corren en CPU, CUDA, OpenCL, Vulkan y DX12 ([resultados](BACKENDS.md#windows)); falta HIP, y saber por qué el OpenCL de NVIDIA dice a veces que no hay memoria con la tarjeta vacía.
+- **DX12, lo que falta** (los tests pasan en la Radeon 860M y en la RTX 5070 Laptop):
+  - Medir su velocidad frente a Vulkan en las dos tarjetas.
+  - Pasar `burn-forja` y provocar una falta de memoria real.
+  - Acortar la primera ejecución: FXC tarda segundos en los kernels grandes. Con la caché vacía, un solo test de `linalg` (`small_batches_in_several_groups`) tardó 335 s en la RTX; no se ha medido qué parte es compilar.
+  - Repetir los tests en el navegador (WebGPU): `0389a3c` también cambia cómo leen `F16` y `TQ1_0` los kernels WGSL de todos los `gpu:N`. Tampoco se han pasado `opencl:0` (RTX) ni HIP. El mensaje del commit dice «OpenCL (RTX)», pero lo que se pasó fue `opencl:1`, la Radeon.
 - **macOS y Linux ARM64:** solo pasan `cargo check` desde Linux; falta ejecutar los tests en ellos, a mano o con integración continua.
 - **Dos GPU iguales:** la copia entre tarjetas, NCCL con un proceso por tarjeta y RCCL ([detalle](PARIDAD-PENDIENTE.md)).
 - **WebGPU en la Radeon 880M:** `python scripts/web.py test`. En la RTX pasa con Chrome 159 y Firefox 162; en la Radeon no se ha repetido desde el 23-12-2026.
@@ -52,7 +57,7 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
      - **RTX con 16 filas:** los kernels de `Q4K` suman 0,073 ms por capa y la medida completa da 0,133, frente a 0,105 de llama.cpp. Falta averiguar a qué se debe el resto.
      - **Radeon sin copia:** los formatos de rejilla. Con 256 filas, `IQ1_*`, `IQ2_*` e `IQ3_*` van entre 0,48 y 0,77, y `Q2K` a 0,84. Con 16 filas también pierden `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q3K` y `Q8_0`; este último ganó por poco al repetirlo tras `449edd0`.
      - **La copia `f16`** (`FORJA_VULKAN_PACKED_MIB`) está apagada por defecto porque gasta 32 MiB más por matriz de 4096 x 4096. Falta decidir si se activa sola cuando sobra memoria.
-     - **Medidas y tests:** repetir la tabla con la máquina en reposo; medir la RTX después de `449edd0`, la Radeon 880M y la RTX 5060 Ti; y pasar la suite completa, porque sobre esa fusión solo se han ejecutado `tests/half.rs` en las dos GPU de Vulkan y los tests de `flexible`.
+     - **Medidas y tests:** repetir la tabla con la máquina en reposo; medir la RTX después de `449edd0`, y medir la Radeon 880M y la RTX 5060 Ti. Los tests del núcleo y de `forja-train` pasan en CPU y en las dos GPU por Vulkan (830 en cada una, sobre un árbol equivalente a `6db6963`); falta CUDA, OpenCL y los demás crates.
      - **Al medir:** datos que no sean cero, capas distintas encadenadas y todos los acumuladores escritos. Sin eso, las pruebas aisladas dieron tiempos falsos ([detalle](BACKENDS.md#productos-en-vulkan-y-webgpu-con-pesos-guardados)).
    - **`max_pool2d` con NaN:** la CPU los ignora y las GPU los propagan.
 3. **Tipos de datos, lo que falta:**

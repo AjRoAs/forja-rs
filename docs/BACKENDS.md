@@ -48,7 +48,7 @@ Medido el 28 y el 29-12-2026 en Windows 11, con una RTX 5070 Laptop (driver 617.
 - **OpenCL en la Radeon:** el driver compila kernels que piden más de sus 32 KiB por grupo y falla al lanzarlos (`error -5`). Un kernel nuevo debe mirar `Backend::group_memory`.
 - **CUDA sin NVRTC:** el driver no lo trae. Todo funciona, pero no se fusionan operaciones y TF32 en las convoluciones 3x3 usa los kernels de `f32`. Para tenerlo, la carpeta con `nvrtc64_*.dll` y `nvrtc-builtins64_*.dll` debe estar en el `PATH`; `FORJA_NVRTC_LIB` sola no basta, porque la primera busca a la segunda.
 - **HIP:** el driver de AMD trae `amdhip64_7.dll`, pero no HIPRTC, que compila los kernels y viene en el HIP SDK. Sin él, `hip:0` aparece como detectado y no se elige. Con él no se ha probado.
-- **DX12:** pasa en las dos tarjetas. forja-rs [compila sus kernels sin wgpu](#compilar-para-dx12-sin-el-compilador-de-wgpu). No se ha medido su velocidad ni se ha pasado `burn-forja`.
+- **DX12:** pasa en las dos tarjetas, `gpu:2` (Radeon) y `gpu:3` (RTX): 795 tests en cada una, sin `coral`, `webgl` ni `xdna_bursts`. forja-rs [compila sus kernels sin wgpu](#compilar-para-dx12-sin-el-compilador-de-wgpu). No se ha medido su velocidad ni se ha pasado `burn-forja` ([lo que falta](PENDIENTE.md#probar-en-hardware-que-no-tenemos)).
 
 El compilador de Vulkan de AMD para Windows se toma tres libertades que Mesa no se toma. forja-rs las evita en `gpu/direct.rs`, solo con ese driver:
 
