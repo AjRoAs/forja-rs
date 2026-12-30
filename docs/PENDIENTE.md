@@ -33,6 +33,11 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
   - Pasar `burn-forja` y provocar una falta de memoria real.
   - Acortar la primera ejecución: FXC tarda segundos en los kernels grandes. Con la caché vacía, un solo test de `linalg` (`small_batches_in_several_groups`) tardó 335 s en la RTX; no se ha medido qué parte es compilar.
   - Repetir los tests en el navegador (WebGPU): `0389a3c` también cambia cómo leen `F16` y `TQ1_0` los kernels WGSL de todos los `gpu:N`. Tampoco se han pasado `opencl:0` (RTX) ni HIP. El mensaje del commit dice «OpenCL (RTX)», pero lo que se pasó fue `opencl:1`, la Radeon.
+  - Compilar para el navegador y para Linux: no se ha hecho desde que la feature `gpu` trae `libloading`.
+  - Pasar la suite en Intel y en WARP, el dispositivo por software de Windows. Usan el `fused` por software, que solo se ha comprobado en la Radeon.
+  - Saber por qué ese `fused` falla en NVIDIA unas 250 veces por millón de polinomios, si paso a paso los mismos números salen bien. Allí se usa su `mad`, así que hoy no afecta.
+  - Los dispositivos de `Gpu::from_wgpu` sin `PASSTHROUGH_SHADERS` siguen con el compilador de wgpu y sus errores de NaN, -0 y orden de las sumas.
+  - El seno, el coseno y la tangente por encima de 1e5 no se comprueban, como en Vulkan: en la Radeon, el seno de 1e10 daba 0.
 - **macOS y Linux ARM64:** solo pasan `cargo check` desde Linux; falta ejecutar los tests en ellos, a mano o con integración continua.
 - **Dos GPU iguales:** la copia entre tarjetas, NCCL con un proceso por tarjeta y RCCL ([detalle](PARIDAD-PENDIENTE.md)).
 - **WebGPU en la Radeon 880M:** `python scripts/web.py test`. En la RTX pasa con Chrome 159 y Firefox 162; en la Radeon no se ha repetido desde el 23-12-2026.
