@@ -208,6 +208,18 @@ Tiempos en [COMPARATIVA.md](COMPARATIVA.md#transformadas-de-fourier).
 - **`grid_sample`**, y con él `Affine::warp`: en CPU va 16 veces por detrás de OpenCV con un hilo, y más con 20.
 - **`median_blur` en GPU:** guarda `size²` copias de la imagen.
 
+## Adaptadores, multimodal y MoE: lo que falta para `inferllm-rs`
+
+Por orden. Los dos primeros bastan para cargar un LoRA.
+
+- **Leer adaptadores LoRA** en `src/io/`: GGUF de llama.cpp y directorios de PEFT, con su `adapter_config.json`. `transcribe-core` de transcribe-rs ya lo hace (`src/lora.rs`), sobre sus propios tipos de GGUF. Hay que comparar los logits con PEFT y con llama.cpp.
+- **Fundir un LoRA en un `io::Weight`**, `W + escala · B·A`. `nn::Lora` solo vale para las capas de `nn`. Un peso cuantizado se abre y se vuelve a cuantizar, con pérdida; en los formatos de GPTQ y AWQ tiene que ser un error, como en `Weight::rows`.
+- **Redimensionar imágenes de 8 bits como Pillow y torchvision**, bit a bit, en `forja-vision`. Está en `src/resample.rs` de view-rs. `Tensor::resize` tiene el cúbico, pero no ese redondeo.
+- **Filtros mel y fbank de Kaldi**, en un crate de audio y no en el núcleo. `Tensor::stft` ya está; transcribe-rs tiene los de Whisper, NeMo y Kaldi en `fbank.rs`.
+- **LoRA sin fundir dentro de `Weight`** (`product`, `products` y `swiglu`), para cambiar de adaptador o de escala sin recargar y sin perder los productos en una pasada.
+- **`nn::route` con sigmoide y sesgo** para elegir expertos, como DeepSeek V3 y GLM-4.5: hoy solo usa softmax.
+- **Repartir los tokens entre expertos sin leer los índices en la CPU.** `nn::Moe` e `inferllm-rs` los leen en cada capa y calculan los expertos de uno en uno. Sin medir: hay que hacerlo antes de escribir un kernel.
+
 ## Datos: lo que falta en `forja-data`
 
 Detalle en su [README](../crates/forja-data/README.es.md#límites).
