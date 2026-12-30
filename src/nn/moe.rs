@@ -2,7 +2,7 @@
 //! [`GatedFeedForward`] experts and [`Moe`].
 
 use std::prelude::v1::*;
-use super::{FeedForward, Linear, Module};
+use super::{FeedForward, Linear, Module, Param, Submodule};
 use crate::{Device, Rng, Tensor};
 
 crate::config! {
@@ -140,16 +140,16 @@ pub fn route(logits: &Tensor, top_k: usize, normalize: bool) -> Routing {
 /// let cpu = Device::cpu();
 /// let logits = Tensor::from_vec(vec![0.0, 2.0, 1.0], &[1, 3], &cpu);
 /// // The bias brings in the first expert, with the weight it had.
-/// let bias = Some(Tensor::from_vec(vec![1.0, 0.0, 0.0], &[3], &cpu));
-/// let routing = SigmoidRouter { bias, normalize: false, ..SigmoidRouter::new(1) }.route(&logits);
+/// let bias = Tensor::from_vec(vec![1.0, 0.0, 0.0], &[3], &cpu);
+/// let routing = SigmoidRouter { normalize: false, ..SigmoidRouter::new(1) }.with_bias(&bias).route(&logits);
 /// assert_eq!((routing.indices.to_vec_i32(), routing.weights.to_vec()), (vec![0], vec![0.5]));
 /// ```
 #[derive(Clone)]
 pub struct SigmoidRouter {
     /// Experts selected per token: `num_experts_per_tok`.
     pub top_k: usize,
-    /// `[experts]`, added to the scores to choose: `e_score_correction_bias`. It has no gradient.
-    pub bias: Option<Tensor>,
+    /// `[experts]`, added to the scores to choose: `e_score_correction_bias`. It never gets a gradient.
+    pub bias: Option<Param>,
     /// How many groups of consecutive experts there are and how many of them a token can use, those whose two
     /// best scores add up to the most: `n_group` and `topk_group`.
     pub groups: (usize, usize),
@@ -165,6 +165,14 @@ impl SigmoidRouter {
         SigmoidRouter { top_k, bias: None, groups: (1, 1), normalize: true, scale: 1.0 }
     }
 
+    /// The same with a bias, `[experts]`.
+    pub fn with_bias(mut self, bias: &Tensor) -> SigmoidRouter {
+        let bias = Param::new(bias);
+        bias.set_require_grad(false);
+        self.bias = Some(bias);
+        self
+    }
+
     /// Chooses the experts of each token in `logits` (`[..., experts]`), as [`route`].
     ///
     /// Panics if the bias is not `[experts]`, or if the groups are not equal, have a single expert or cannot give
@@ -175,7 +183,7 @@ impl SigmoidRouter {
         let &[tokens, experts] = flat.shape() else { unreachable!("made by token") };
         let scores = flat.sigmoid();
         let mut choice = scores.detach();
-        if let Some(bias) = &self.bias {
+        if let Some(bias) = self.bias.as_ref().map(Param::get) {
             assert_eq!(bias.shape(), [experts], "the bias of {experts} experts");
             choice = &choice + &bias.detach().to_dtype(choice.dtype());
         }
@@ -229,7 +237,7 @@ fn by_token(logits: &Tensor, top_k: usize) -> Tensor {
 /// combines their outputs with the router weights, and optionally adds a dense `shared_expert`.
 ///
 /// Only experts that receive at least one token are evaluated. Parameter names follow Hugging Face
-/// (`gate`, `experts.{i}`, `shared_expert`).
+/// (`gate`, `experts.{i}`, `shared_expert`, and `gate.e_score_correction_bias` with a [`SigmoidRouter`] that has one).
 pub struct Moe<E> {
     /// Linear router producing `[tokens, experts]` logits.
     pub gate: Linear,
@@ -241,6 +249,9 @@ pub struct Moe<E> {
     pub top_k: usize,
     /// Whether the `top_k` router weights are renormalized to sum to 1.
     pub normalize: bool,
+    /// Chooses the experts in place of [`route`], as in DeepSeek V3 and GLM-4.5: then `top_k` and `normalize` are its own,
+    /// and there is no [`Routing::balance_loss`].
+    pub router: Option<SigmoidRouter>,
 }
 
 impl<E> Moe<E> {
@@ -264,6 +275,7 @@ impl<E> Moe<E> {
             shared_expert: None,
             top_k,
             normalize: true,
+            router: None,
         }
     }
 }
@@ -284,6 +296,7 @@ impl Moe<GatedFeedForward> {
             shared_expert,
             top_k: c.top_k,
             normalize: c.normalize,
+            router: None,
         }
     }
 }
@@ -304,6 +317,7 @@ impl Moe<FeedForward> {
             shared_expert,
             top_k: c.top_k,
             normalize: c.normalize,
+            router: None,
         }
     }
 }
@@ -323,12 +337,15 @@ impl<E: Module> Moe<E> {
         let tokens: usize = orig[..orig.len() - 1].iter().product();
         let flat = x.reshape(&[tokens, size]);
         let logits = self.gate.forward(&flat);
-        let routing = route(&logits, self.top_k, self.normalize);
+        let routing = match &self.router {
+            Some(router) => router.route(&logits),
+            None => route(&logits, self.top_k, self.normalize),
+        };
         if tokens == 0 {
             return (x * 0.0, routing);
         }
         let n_experts = self.experts.len();
-        let k = self.top_k;
+        let k = routing.indices.shape()[1];
         let assigned = routing.indices.to_vec_i32();
         let mut buckets: Vec<(Vec<u32>, Vec<u32>)> = vec![(Vec::new(), Vec::new()); n_experts];
         for (slot, &expert) in assigned.iter().enumerate() {
@@ -364,5 +381,27 @@ impl<E: Module> Module for Moe<E> {
     fn forward(&self, x: &Tensor) -> Tensor {
         self.forward_routed(x).0
     }
-    crate::submodules!(gate, experts, shared_expert);
+    fn params(&self) -> Vec<(String, Param)> {
+        let mut out = super::scoped("gate", &self.gate);
+        if let Some(bias) = self.router.as_ref().and_then(|r| r.bias.clone()) {
+            out.push(("gate.e_score_correction_bias".into(), bias));
+        }
+        self.experts.named_params("experts", &mut out);
+        self.shared_expert.named_params("shared_expert", &mut out);
+        out
+    }
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        let mut out = Vec::new();
+        self.gate.named_children("gate", &mut out);
+        self.experts.named_children("experts", &mut out);
+        self.shared_expert.named_children("shared_expert", &mut out);
+        out
+    }
+    fn children_mut(&mut self) -> Vec<(String, &mut dyn Module)> {
+        let mut out = Vec::new();
+        self.gate.named_children_mut("gate", &mut out);
+        self.experts.named_children_mut("experts", &mut out);
+        self.shared_expert.named_children_mut("shared_expert", &mut out);
+        out
+    }
 }

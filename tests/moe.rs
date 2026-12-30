@@ -267,11 +267,11 @@ fn sigmoid_routing_matches_transformers() {
     let fx = fixtures();
     let base = SigmoidRouter { scale: 2.5, ..SigmoidRouter::new(4) };
     for dev in devices() {
-        let bias = Some(fx["sigmoid.bias"].to_device(&dev));
+        let bias = fx["sigmoid.bias"].to_device(&dev);
         for (name, router) in [
             ("plain", SigmoidRouter::new(4)),
-            ("biased", SigmoidRouter { bias: bias.clone(), normalize: false, ..base.clone() }),
-            ("grouped", SigmoidRouter { bias, groups: (4, 2), ..base.clone() }),
+            ("biased", SigmoidRouter { normalize: false, ..base.clone() }.with_bias(&bias)),
+            ("grouped", SigmoidRouter { groups: (4, 2), ..base.clone() }.with_bias(&bias)),
         ] {
             let get = |what: &str| fx[&format!("sigmoid.{name}.{what}")].to_device(&dev);
             let logits = fx["sigmoid.logits"].to_device(&dev).requires_grad();
@@ -286,6 +286,32 @@ fn sigmoid_routing_matches_transformers() {
         }
         let empty = Tensor::zeros(&[0, 12], &dev);
         assert_eq!(SigmoidRouter { groups: (4, 2), ..base.clone() }.route(&empty).indices.shape(), [0, 4]);
+    }
+}
+
+/// The layer adds up the experts of its router with the weights of the router, and keeps the bias with the weights.
+#[test]
+fn a_layer_with_a_sigmoid_router() {
+    for dev in devices() {
+        let mut rng = Rng::new(5);
+        let config = MoeConfig { shared_expert: true, bias: false, ..MoeConfig::new(6, 8, 5) };
+        let mut moe = Moe::swiglu(&config, &mut rng, &dev);
+        let bias = Tensor::randn(&[5], &mut rng, &dev);
+        moe.router = Some(SigmoidRouter { scale: 1.5, ..SigmoidRouter::new(2) }.with_bias(&bias));
+        let x = Tensor::randn(&[2, 3, 6], &mut rng, &dev);
+        let (y, routing) = moe.forward_routed(&x);
+        let flat = x.reshape(&[6, 6]);
+        let want = moe.router.as_ref().unwrap().route(&moe.gate.forward(&flat));
+        let each: Vec<Tensor> = moe.experts.iter().map(|e| e.forward(&flat).unsqueeze(1)).collect();
+        let each = Tensor::cat(&each.iter().collect::<Vec<_>>(), 1);
+        let at = want.indices.unsqueeze(-1).expand(&[6, 2, 6]);
+        let sum = (&each.take_along_axis(1, &at) * &want.weights.unsqueeze(-1)).sum_axis(1).reshape(&[6, 6]);
+        let sum = &sum + &moe.shared_expert.as_ref().unwrap().forward(&flat);
+        close("sigmoid layer", &y.reshape(&[6, 6]), &sum, 1e-5);
+        assert_eq!(routing.indices.shape(), [6, 2]);
+        let params = moe.params();
+        assert_eq!((params[1].0.as_str(), params[1].1.requires_grad()), ("gate.e_score_correction_bias", false));
+        assert!(y.sum().backward().get(&bias).is_none());
     }
 }
 
