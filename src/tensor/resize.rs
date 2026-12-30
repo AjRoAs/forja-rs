@@ -198,13 +198,7 @@ impl Tensor {
         let input = self.shape()[d];
         let scale = scale.map_or(size as f64 / input as f64, f64::from);
         let (lists, outside) = r.taps(input, size, scale);
-        let y = self.resampled(d, vec![Taps::new(input, &lists)], 1.0).unwrap_or_else(|| {
-            let mut m = vec![0.0f64; size * input];
-            for (row, list) in m.chunks_mut(input.max(1)).zip(&lists) {
-                list.iter().for_each(|&(i, c)| row[i] += c);
-            }
-            self.along(d, &self.constants(&m, &[size, input]))
-        });
+        let y = self.resampled(d, vec![Taps::new(input, &lists)], 1.0).unwrap_or_else(|| self.gathered(d, &lists));
         y.extrapolated(d, &outside, r)
     }
 
@@ -240,12 +234,28 @@ impl Tensor {
         }
     }
 
-    /// The product of axis `d` with a matrix `[out, in]`.
-    pub(super) fn along(&self, d: usize, m: &Tensor) -> Tensor {
-        if d == self.rank() - 1 {
-            return self.matmul_t(m);
+    /// For each output along `d`, the sum of its `(position, weight)`, where the backend does not resample. Unlike the
+    /// product with a matrix of weights, it does not read the other positions, whose NaN and infinities a zero spreads.
+    pub(super) fn gathered(&self, d: usize, lists: &[Vec<(usize, f64)>]) -> Tensor {
+        let used: Vec<Vec<_>> = lists.iter().map(|l| l.iter().filter(|t| t.1 != 0.0).copied().collect()).collect();
+        let taps = used.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let (mut at, mut weights) = (Vec::new(), Vec::new());
+        for list in &used {
+            let (&(last, w), others) = list.split_last().unwrap_or((&(0, 0.0), &[]));
+            at.extend(others.iter().map(|t| t.0 as i32));
+            weights.extend(others.iter().map(|t| t.1));
+            // The last one fills the row, by parts: with a weight of 0 an infinity would give NaN.
+            let times = taps - others.len();
+            at.resize(at.len() + times, last as i32);
+            weights.resize(weights.len() + times, w / times as f64);
         }
-        self.transpose(d as isize, -1).matmul_t(m).transpose(d as isize, -1)
+        let at = Tensor::from_i32(at, &[lists.len(), taps], self.device());
+        let mut shape = vec![1; self.rank() - d - 1];
+        shape.splice(0..0, [lists.len(), taps]);
+        let weights = self.constants(&weights, &shape);
+        let mut out = self.shape().to_vec();
+        out[d] = lists.len();
+        (&self.take_axis(d as isize, &at) * &weights).sum_axis(d as isize + 1).reshape(&out)
     }
 
     /// With the value of the positions of axis `d` that are outside of the input.

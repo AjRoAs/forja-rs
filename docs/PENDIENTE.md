@@ -66,7 +66,7 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
      - **La copia `f16`** (`FORJA_VULKAN_PACKED_MIB`) está apagada por defecto porque gasta 32 MiB más por matriz de 4096 x 4096. Falta decidir si se activa sola cuando sobra memoria.
      - **Medidas y tests:** repetir la tabla con la máquina en reposo; medir la RTX después de `449edd0`, y medir la Radeon 880M y la RTX 5060 Ti. Los tests del núcleo y de `forja-train` pasan en CPU y en las dos GPU por Vulkan (830 en cada una, sobre un árbol equivalente a `6db6963`); falta CUDA, OpenCL y los demás crates.
      - **Al medir:** datos que no sean cero, capas distintas encadenadas y todos los acumuladores escritos. Sin eso, las pruebas aisladas dieron tiempos falsos ([detalle](BACKENDS.md#productos-en-vulkan-y-webgpu-con-pesos-guardados)).
-   - **`max_pool2d` con NaN:** la CPU los ignora y las GPU los propagan.
+   - **`max_pool2d` con NaN:** el gradiente de una ventana con un NaN se pierde; PyTorch lo da a la posición del NaN. Los valores coinciden.
 3. **Tipos de datos, lo que falta:**
    - De los pesos en bloques (`BlockWeight`):
      - Cuantizar las activaciones, como hacen NVFP4 y MXFP8 en hardware reciente. Hoy se leen los pesos y se ignora `input_scale`.
@@ -109,7 +109,6 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
 6. **Capas que faltan:** ver [COMPARATIVA.md](COMPARATIVA.md). La fase 2 está completa; de ONNX faltan las cadenas de texto, `ImageDecoder` y lo que exige 64 bits.
    - De `nn`, lo que queda sin camino rápido: la atención con máscara (relleno, ventana, `softcap`) siempre se compone, y `MultiHeadAttention` usa tres proyecciones separadas. Las capas recurrentes con otras activaciones o recorte no usan `lstm_cell`. No se ha medido la velocidad de las capas nuevas.
    - `SyncBatchNorm` sincroniza estadísticas y gradientes entre procesos y se ha contrastado en CPU, incluso con lotes desiguales y reanudación; faltan las pruebas en GPU y las segundas derivadas. Todos los procesos deben ejecutar forward y backward en el mismo orden. Para lotes desiguales hay que escalar la pérdida antes de backward; el reparto por tamaño de lote de `Group::reduce` después de backward no basta.
-   - `adaptive_avg_pool` es un producto de matrices: un NaN se extiende a todo el eje, cosa que en PyTorch no pasa.
 7. **Velocidad de las operaciones de la fase 2** ([tiempos](COMPARATIVA.md#operaciones-de-la-fase-2-en-modelos-de-voz)). En CUDA van a la par de PyTorch. Queda, en CPU, GroupNorm (6 a 9 veces). De las FFT, las recurrentes, la atención y las pérdidas, frente al modo más rápido de PyTorch (medidas orientativas del 25-12-2026):
    - **Vulkan, filas cortas** (27-12-2026): una operación mínima con su lectura tarda 0,024 ms por wgpu en la RTX y 0,008 por CUDA; en la Radeon 880M, 0,041 y 0,008 por HIP. Con esos 16 y 33 µs de más, el tiempo de PyTorch no se alcanza en las filas que siguen aunque los kernels tarden lo mismo. En µs, forja / PyTorch / PyTorch más esa diferencia:
      - RTX: `nll` 31 / 15 / 31; FFT prima 29 / 15 / 31; FFT de 1024x1000 41 / 23 / 39; `cross_entropy` 52 / 39 / 55; FFT de 1 M 63 / 51 / 67; FFT de 4096x1024 198 / 180 / 196. Dos tienen además un kernel más lento: FFT real, 62 / 36 / 52, y `multi_margin`, 48 / 27 / 43. En la FFT no cambió nada: permutar la memoria de grupo como en CUDA (37 µs de kernel en los dos casos), escribir uno a uno los pasos de carga y descarga (37) ni leer y escribir los puntos de dos en dos (39). Grabar las órdenes por debajo de wgpu ahorraría unos 9 µs por envío, y aun así no llegarían `nll`, `multi_margin`, `cross_entropy`, la FFT real, la prima ni la de 1024x1000.
@@ -171,7 +170,6 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
      - Vulkan: `mnist` va de 2 a 3 veces más despacio que con el backend Vulkan de Burn. Puede influir la reserva de buffers, que se vacía entera al pasarse del tope: sin confirmar (tarjeta `t_fff5980f`).
      - Los tensores cuantizados viven en la CPU con los formatos de Burn y se abren en `f32` en el dispositivo.
      - En las NPU no se han ejecutado los tests de Burn, solo el entrenamiento de una red pequeña en la de esta máquina.
-   - **Interpolar con NaN en `f64` y en WebGL:** ahí `Tensor::resize` multiplica por una matriz de pesos, y 0 × NaN extiende un NaN a toda su línea. En `f32` en los demás dispositivos solo toca los vecinos, como PyTorch.
 13. **Medir y controlar el dispositivo** ([cómo se usa](BACKENDS.md#medir-errores-y-memoria)). Lo que falta:
    - **Trabajo en la CPU por cuenta de una GPU** (SVD, CTC, lectura de índices): sale como tiempo sin kernels, sin decir de qué capa.
    - **Varias GPU:** `Profile` mira un dispositivo y un hilo; `DataParallel` hay que perfilarlo réplica a réplica, y de un `Device::sharded` solo se sabe cuánto intercambia (`Device::exchanged`), no cuánto tarda ([detalle](PARIDAD-PENDIENTE.md)).

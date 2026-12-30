@@ -548,3 +548,28 @@ fn out_of_the_range_of_a_distribution() {
         same("gradient of a draw", x.sum().backward().get(&mean).unwrap(), &[10.0, 10.0]);
     }
 }
+
+/// What is not a number stays in the windows that see it, in both float types, with the values of PyTorch 2.x.
+#[test]
+fn windows_keep_their_not_numbers() {
+    const N: f32 = f32::NAN;
+    for dev in devices() {
+        for ty in [DType::F32, DType::F64] {
+            let mut x: Vec<f32> = (0..24).map(|v| v as f32).collect();
+            x[8] = N;
+            let x = Tensor::from_vec(x, &[1, 1, 4, 6], &dev).to_dtype(ty);
+            let is = |y: Tensor, want: &[f32], name: &str| {
+                let got = y.to_vec();
+                let same = |(g, w): (&f32, &f32)| g.is_nan() && w.is_nan() || (g - w).abs() < 1e-5;
+                assert!(got.len() == want.len() && got.iter().zip(want).all(same), "{name} {ty:?} {dev:?}: {got:?}");
+            };
+            is(x.max_pool2d(2, 2), &[7.0, N, 11.0, 19.0, 21.0, 23.0], "max");
+            is(x.max_pool2d(3, 1), &[N, N, N, 17.0, N, N, N, 23.0], "max");
+            is(x.adaptive_avg_pool(&[2, 3]), &[3.5, N, 7.5, 15.5, 17.5, 19.5], "average");
+            let want = [3.5, N, 6.5, 7.5, 9.5, N, 12.5, 13.5, 15.5, 16.5, 18.5, 19.5];
+            is(x.adaptive_avg_pool(&[3, 4]), &want, "average");
+            let line = Tensor::from_vec(vec![1.0, f32::INFINITY, 3.0, 4.0, 5.0], &[1, 1, 5], &dev).to_dtype(ty);
+            assert_eq!(line.adaptive_avg_pool(&[3]).to_vec(), [f32::INFINITY, f32::INFINITY, 4.5], "{ty:?} {dev:?}");
+        }
+    }
+}

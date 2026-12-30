@@ -6,6 +6,15 @@ use super::*;
 use crate::backend::Taps;
 use crate::PoolOptions;
 
+/// The positions that each of the `o` outputs of [`Tensor::adaptive_avg_pool`] averages, with their weights.
+fn averages(size: usize, o: usize) -> Vec<Vec<(usize, f64)>> {
+    let list = |i: usize| {
+        let (start, end) = (i * size / o, ((i + 1) * size).div_ceil(o));
+        (start..end).map(|at| (at, 1.0 / (end - start) as f64)).collect()
+    };
+    (0..o).map(list).collect()
+}
+
 impl Tensor {
     /// Averages each spatial axis of `[n, c, *size]` down (or up) to `output` positions, as
     /// PyTorch's `adaptive_avg_pool1d` to `3d`: position `i` of `o` averages inputs
@@ -43,20 +52,9 @@ impl Tensor {
                 return y;
             }
             let mut y = x.clone();
-            for (d, &o) in output.iter().enumerate() {
-                let axis = 2 + d as isize;
-                let size = y.shape()[2 + d];
-                assert!(size > 0 && o > 0, "adaptive_avg_pool of an empty axis");
-                if size == o {
-                    continue;
-                }
-                let mut weights = vec![0.0f64; o * size];
-                for i in 0..o {
-                    let (start, end) = (i * size / o, ((i + 1) * size).div_ceil(o));
-                    weights[i * size + start..i * size + end].fill(1.0 / (end - start) as f64);
-                }
-                let weights = Tensor::from_f64(weights, &[o, size], y.device()).to_dtype(y.dtype());
-                y = y.transpose(axis, -1).matmul_t(&weights).transpose(axis, -1);
+            for (d, &o) in output.iter().enumerate().filter(|&(d, &o)| x.shape()[2 + d] != o) {
+                assert!(o > 0, "adaptive_avg_pool to an empty axis");
+                y = y.gathered(2 + d, &averages(x.shape()[2 + d], o));
             }
             y
         })
@@ -64,16 +62,7 @@ impl Tensor {
 
     /// [`Tensor::adaptive_avg_pool`] where the backend resamples.
     fn averaged(&self, output: &[usize]) -> Option<Tensor> {
-        let taps = |d: usize| {
-            let (size, o) = (self.shape()[2 + d], output[d]);
-            let lists: Vec<Vec<(usize, f64)>> = (0..o)
-                .map(|i| {
-                    let (start, end) = (i * size / o, ((i + 1) * size).div_ceil(o));
-                    (start..end).map(|at| (at, 1.0 / (end - start) as f64)).collect()
-                })
-                .collect();
-            Taps::new(size, &lists)
-        };
+        let taps = |d: usize| Taps::new(self.shape()[2 + d], &averages(self.shape()[2 + d], output[d]));
         self.by_axes(output.len(), taps, 1.0)
     }
 
