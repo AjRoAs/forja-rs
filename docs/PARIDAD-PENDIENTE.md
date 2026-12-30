@@ -301,7 +301,7 @@ Arreglado en `main`:
 
 ## ONNX: entrenar un modelo importado
 
-`t_02f7586b`
+`t_02f7586b`. **Hecho en la CPU** (`TrainingSession`, `tests/onnx_train.rs`); falta en los demás dispositivos.
 
 Es lo único que el código generado por `burn-onnx` aporta y el intérprete de forja no: su modelo es un módulo normal y se puede ajustar. En forja, `Session` ejecuta dentro de `no_grad` (`src/graph/run.rs`, `eval`) y los pesos son constantes.
 

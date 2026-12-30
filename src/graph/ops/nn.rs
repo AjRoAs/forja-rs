@@ -118,6 +118,12 @@ fn batch_norm(c: &Call) -> Out {
         let var = running(c.t(4)?, t.var_axes(&axes));
         return many([y, mean, var]);
     }
+    if c.t(1)?.is_tracked() || c.t(2)?.is_tracked() {
+        // Training them: the way below reads their values.
+        let inv = (c.t(4)? + c.float("epsilon", 1e-5)).sqrt().recip();
+        let y = &(t - &per_channel(c.t(3)?)) * &per_channel(&inv);
+        return one(&(&y * &per_channel(c.t(1)?)) + &per_channel(c.t(2)?));
+    }
     let (scale, shift) = batch_norm_affine(c, |i| c.t(i).map(Tensor::to_vec))?;
     let per_channel = |v: Vec<f32>| {
         let len = v.len();
