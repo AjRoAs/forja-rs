@@ -1,21 +1,23 @@
 # forja-rl
 
-Aprendizaje por refuerzo para forja-rs. Es opcional: el núcleo no depende de este crate. Equivale a `burn-rl` y a la parte de RL de `burn-train`.
+[Español](README.es.md)
 
-## Qué hay
+Reinforcement learning for forja-rs. It is optional: the core does not depend on this crate. It is the equivalent of `burn-rl` and of the RL part of `burn-train`.
 
-| Pieza | Qué es |
+## What there is
+
+| Piece | What it is |
 |---|---|
-| `Environment`, `StepResult`, `EnvironmentInit` | El entorno. Se crea con cualquier `Fn(semilla)` |
-| `CartPole` | El de Gymnasium (`CartPole-v1`), sin dependencias |
-| `Policy`, `PolicyLearner` | Quién actúa y quién aprende |
-| `Dqn`, `EpsilonGreedy` | DQN con red objetivo; MSE o Huber, y Double DQN |
-| `TransitionBuffer`, `Batchable` | La memoria. Guarda los valores y arma el tensor al sacar el lote |
-| `LockstepLoop` | Varios entornos por turnos y una sola pasada de la política; con la misma semilla repite |
-| `AsyncEnvLoop`, `AsyncPolicy` | Un hilo por entorno, e inferencia en otro hilo que junta peticiones |
-| `RlTraining`, `OffPolicyConfig`, `Strategy` | El entrenamiento entero: épocas, evaluación, métricas, checkpoints, paradas y panel |
+| `Environment`, `StepResult`, `EnvironmentInit` | The environment. It is created with any `Fn(seed)` |
+| `CartPole` | The Gymnasium one (`CartPole-v1`), without dependencies |
+| `Policy`, `PolicyLearner` | Who acts and who learns |
+| `Dqn`, `EpsilonGreedy` | DQN with a target network; MSE or Huber, and Double DQN |
+| `TransitionBuffer`, `Batchable` | The memory. It stores the values and builds the tensor when drawing the batch |
+| `LockstepLoop` | Several environments in turns and a single policy pass; with the same seed it repeats |
+| `AsyncEnvLoop`, `AsyncPolicy` | One thread per environment, and inference in another thread that gathers requests |
+| `RlTraining`, `OffPolicyConfig`, `Strategy` | The whole training: epochs, evaluation, metrics, checkpoints, stops and dashboard |
 
-Las métricas (`CumulativeRewardMetric`, `EpisodeLengthMetric`, `ExplorationRateMetric`) son `Metric` de [forja-train](../forja-train/README.md), así que sirven sus registros, reglas de parada y panel (feature `tui`).
+The metrics (`CumulativeRewardMetric`, `EpisodeLengthMetric`, `ExplorationRateMetric`) are [forja-train](../forja-train/README.md) `Metric`s, so its logs, stop rules and dashboard (feature `tui`) work.
 
 ## CartPole
 
@@ -23,28 +25,28 @@ Las métricas (`CumulativeRewardMetric`, `EpisodeLengthMetric`, `ExplorationRate
 cargo run --release -p forja-rl --example cartpole -- --seeds 1,2,3,4,5,6,7,8,9,10
 ```
 
-Cada semilla entrena hasta que una evaluación da 495 o más, y después su mejor checkpoint juega 100 episodios desde inicios que no ha visto. CartPole-v1 se da por resuelto con una media de 475.
+Each seed trains until an evaluation gives 495 or more, and then its best checkpoint plays 100 episodes from starts it has not seen. CartPole-v1 counts as solved with a mean of 475.
 
-En CPU (Ryzen AI 9 365, con la máquina a carga 14-19):
+On CPU (Ryzen AI 9 365, with the machine at load 14-19):
 
-| Modo | Semillas resueltas | Pasos de entorno | Segundos por semilla | Media en 100 episodios |
+| Mode | Seeds solved | Environment steps | Seconds per seed | Mean over 100 episodes |
 |---|---|---|---|---|
-| Por turnos | 10 de 10 | 16000-52000 | 2,5-11 | 499-500 |
-| Asíncrono (`--async`) | 5 de 5 | 2000-42000 | 0,2-8 | 484-500 |
+| In turns | 10 of 10 | 16000-52000 | 2.5-11 | 499-500 |
+| Asynchronous (`--async`) | 5 of 5 | 2000-42000 | 0.2-8 | 484-500 |
 
-El modo asíncrono cambia de una ejecución a otra. La semilla 1 también resuelve en la RTX 5060 Ti por CUDA (30000 pasos, 14 s) y en la Radeon 880M por Vulkan (26000 pasos, 19-39 s según la carga): con una red tan pequeña la CPU gana. `RlTraining::inference_device` deja la política en la CPU mientras se entrena en la GPU.
+The asynchronous mode changes from one run to another. Seed 1 also solves on the RTX 5060 Ti via CUDA (30000 steps, 14 s) and on the Radeon 880M via Vulkan (26000 steps, 19-39 s depending on the load): with such a small network the CPU wins. `RlTraining::inference_device` leaves the policy on the CPU while training on the GPU.
 
-## Diferencias con Burn
+## Differences from Burn
 
-- Un episodio cortado por longitud (`truncated`) no es un final: el aprendiz sigue estimando el valor del estado siguiente. El ejemplo de Burn lo trata como final.
-- Las evaluaciones terminan también los episodios cortados por longitud.
-- `AsyncPolicy` no cuenta agentes: una petición espera a otras una fracción de milisegundo y sale.
-- Los episodios de una evaluación se reparten por igual entre los entornos, para no favorecer a los que acaban antes.
+- An episode cut by length (`truncated`) is not an ending: the learner keeps estimating the value of the next state. Burn's example treats it as an ending.
+- Evaluations also end the episodes cut by length.
+- `AsyncPolicy` does not count agents: a request waits for others a fraction of a millisecond and goes.
+- The episodes of an evaluation are split equally among the environments, so as not to favor those that finish first.
 
-## Límites
+## Limits
 
-- Solo hay entrenamiento *off-policy* y DQN; sin PPO, A2C ni SAC, que Burn tampoco trae.
-- Un checkpoint no guarda la memoria de transiciones ni el estado de los entornos. Al reanudar se llena otra vez: el resultado no repite bit a bit el de no haber parado, a diferencia de `forja-train`.
-- Al reanudar una época interrumpida, sus métricas cuentan solo lo de después.
-- Los lotes salen de la memoria con reposición y sin prioridades.
-- Ejecutado en Linux y, solo los tests en CPU, en Windows; no funciona en el navegador (usa hilos y archivos).
+- There is only *off-policy* training and DQN; no PPO, A2C or SAC, which Burn does not include either.
+- A checkpoint does not save the transition memory or the state of the environments. On resuming it fills again: the result does not repeat bit for bit that of not having stopped, unlike `forja-train`.
+- When resuming an interrupted epoch, its metrics count only what comes after.
+- Batches are drawn from the memory with replacement and without priorities.
+- Run on Linux and, only the tests on CPU, on Windows; it does not work in the browser (it uses threads and files).

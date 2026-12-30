@@ -1,103 +1,105 @@
 # forja-remote
 
-Usa la GPU de otra máquina como un dispositivo más de forja-rs. Es opcional: el núcleo no depende de este crate. Equivale a `burn-remote` y a la parte pública de `burn-router`.
+[Español](README.es.md)
 
-## Usarlo
+Use another machine's GPU as one more forja-rs device. It is optional: the core does not depend on this crate. It is the equivalent of `burn-remote` and of the public part of `burn-router`.
 
-En la máquina que presta la GPU:
+## Using it
+
+On the machine that lends the GPU:
 
 ```sh
 openssl rand -hex 32 > token
 cargo run --release -p forja-remote --bin forja-serve -- --devices cuda:0,cpu --listen 0.0.0.0:7717 --token-file token
 ```
 
-En el programa:
+In the program:
 
 ```rust
-forja_remote::enable();                              // una vez; el token va en FORJA_REMOTE_TOKEN
-let gpu = Device::open("remote:gpu-box:0")?;         // o remote:HOST:PUERTO:N
+forja_remote::enable();                              // once; the token goes in FORJA_REMOTE_TOKEN
+let gpu = Device::open("remote:gpu-box:0")?;         // or remote:HOST:PORT:N
 ```
 
-Lo demás no cambia: tensores, gradientes, optimizadores y `Setup --device` funcionan igual. Se pueden mezclar dispositivos de varias máquinas con los locales, también en `DataParallel` y `Device::sharded`.
+Everything else does not change: tensors, gradients, optimizers and `Setup --device` work the same. Devices from several machines can be mixed with the local ones, also in `DataParallel` and `Device::sharded`.
 
-| Pieza | Qué es |
+| Piece | What it is |
 |---|---|
-| `forja-serve` | El servidor como programa. `--help` da las opciones |
-| `Server`, `Serving` | Lo mismo desde código: token por cliente (`authorize`), límites, registro (`watch`) |
-| `Host`, `Options` | Una conexión y sus dispositivos, sin pasar por el identificador de texto |
-| `Token` | El secreto compartido, de 16 caracteres o más |
-| `Traffic`, `Event`, `Host::round_trip` | Bytes, peticiones y esperas; quién entra y sale; lo que tarda un viaje |
+| `forja-serve` | The server as a program. `--help` gives the options |
+| `Server`, `Serving` | The same from code: per-client token (`authorize`), limits, logging (`watch`) |
+| `Host`, `Options` | A connection and its devices, without going through the text id |
+| `Token` | The shared secret, 16 characters or more |
+| `Traffic`, `Event`, `Host::round_trip` | Bytes, requests and waits; who joins and leaves; how long a round trip takes |
 
-## Seguridad
+## Security
 
-- **Sin cifrar.** Quien esté en medio puede leer y cambiar los tensores. Fuera de una red de confianza, usa un túnel: `ssh -L 7717:localhost:7717 gpu-box` y después `remote:localhost:0`. También vale una VPN.
-- **Escucha solo en la propia máquina** si no se pide otra cosa. Abrirlo a la red sin token es un error.
-- **El token no viaja:** cada lado demuestra que lo conoce (HMAC-SHA256 con números de un solo uso). El cliente también rechaza un servidor que no lo conozca. Quien grabe una conexión puede probar tokens por su cuenta: usa uno largo y al azar.
-- **Todo lo que llega se comprueba** antes de tocar el dispositivo: tamaños, geometría, índices y memoria. Los kernels de CUDA, HIP y OpenCL no vigilan sus límites.
-- **Cada cliente ve solo sus tensores** y tiene un tope de memoria: el 80 % de la del dispositivo si no se indica otro (`--memory`).
-- **Kernels propios:** solo los que el servidor registre con `Server::kernel`. `--trust-kernels` acepta los del cliente, que es dejarle ejecutar código en la máquina.
-- **No hay límite de tiempo:** un cliente puede tener ocupado el dispositivo.
+- **Unencrypted.** Whoever is in the middle can read and change the tensors. Outside a trusted network, use a tunnel: `ssh -L 7717:localhost:7717 gpu-box` and then `remote:localhost:0`. A VPN also works.
+- **It listens only on its own machine** unless asked otherwise. Opening it to the network without a token is an error.
+- **The token does not travel:** each side proves that it knows it (HMAC-SHA256 with single-use numbers). The client also rejects a server that does not know it. Whoever records a connection can try tokens on their own: use a long, random one.
+- **Everything that arrives is checked** before touching the device: sizes, geometry, indices and memory. The CUDA, HIP and OpenCL kernels do not guard their bounds.
+- **Each client sees only its own tensors** and has a memory cap: 80% of the device's if no other is given (`--memory`).
+- **Custom kernels:** only those the server registers with `Server::kernel`. `--trust-kernels` accepts the client's, which amounts to letting it run code on the machine.
+- **There is no time limit:** a client can keep the device busy.
 
-## Desde el navegador
+## From the browser
 
-`Host::connect("ws://localhost:7717", &opciones).await`, con el mismo servidor. La página tiene que estar permitida: `--origin https://ejemplo.org`. Una página servida por HTTPS necesita `wss://`, es decir, un proxy con TLS delante.
+`Host::connect("ws://localhost:7717", &opciones).await`, with the same server. The page has to be allowed: `--origin https://example.org`. A page served over HTTPS needs `wss://`, that is, a proxy with TLS in front.
 
-## Lo que cuesta la distancia
+## What distance costs
 
-Las operaciones se envían sin esperar respuesta. **Solo leer un valor cuesta un viaje**, así que al entrenar la distancia pesa poco si no se lee la pérdida en cada paso.
+Operations are sent without waiting for a reply. **Only reading a value costs a round trip**, so when training distance matters little if the loss is not read at every step.
 
-Medido con `examples/remote_bench` entre dos procesos de la misma máquina, a carga 33-44 y con la GPU compartida. La distancia se simula retrasando los bytes. **Son orientativos: no se ha probado entre dos máquinas ni con una red de verdad.**
+Measured with `examples/remote_bench` between two processes on the same machine, at load 33-44 and with the GPU shared. Distance is simulated by delaying the bytes. **The figures are only indicative: it has not been tested between two machines or with a real network.**
 
-| RTX 5060 Ti (CUDA) | Local | Otro proceso | A 10 ms |
+| RTX 5060 Ti (CUDA) | Local | Other process | At 10 ms |
 |---|---:|---:|---:|
-| Un viaje, mediana (ms) | | 0,024 | 10,7 |
-| Operación y lectura, mediana (ms) | 0,015 | 0,108 | 12,7 |
-| Operación sin leer, en cadena (us) | 7,0 | 11,4 | 14,4 |
-| Subir (MiB/s) | 1091 | 181 | 239 |
-| Bajar (MiB/s) | 1685 | 417 | 374 |
-| Época de MNIST, 3 rondas (s) | 0,68-1,21 | 1,01-1,24 | 1,12-1,27 |
+| One round trip, median (ms) | | 0.024 | 10.7 |
+| Operation and read, median (ms) | 0.015 | 0.108 | 12.7 |
+| Operation without read, chained (us) | 7.0 | 11.4 | 14.4 |
+| Upload (MiB/s) | 1091 | 181 | 239 |
+| Download (MiB/s) | 1685 | 417 | 374 |
+| MNIST epoch, 3 rounds (s) | 0.68-1.21 | 1.01-1.24 | 1.12-1.27 |
 
-- **Los pesos salen idénticos, bit a bit,** a los del mismo dispositivo en local: una época entera en CUDA y en CPU, en las tres rondas.
-- **Entrenar en remoto cuesta algo:** la mejor época remota tarda 1,5 veces lo que la mejor local. MNIST es un mal caso, porque son operaciones muy cortas; con la GPU muy ocupada la diferencia no se ve.
-- **De 0 a 10 ms de distancia casi no cambia:** 152 000 peticiones y solo 14 esperas por época.
-- **Mover tensores grandes se nota:** de 4 a 6 veces más lento que en local, sin contar la red.
+- **The weights come out identical, bit for bit,** to those of the same device locally: a whole epoch on CUDA and on CPU, in all three rounds.
+- **Training remotely has some cost:** the best remote epoch takes 1.5 times as long as the best local one. MNIST is a bad case, because its operations are very short; with the GPU very busy the difference does not show.
+- **From 0 to 10 ms of distance it hardly changes:** 152,000 requests and only 14 waits per epoch.
+- **Moving large tensors shows:** 4 to 6 times slower than locally, not counting the network.
 
-Para repetirlo:
+To repeat it:
 
 ```sh
 cargo build --release -p forja-remote --bins --example remote_bench
 target/release/examples/remote_bench cuda:0 --delay 0,1,10 --data data/mnist
 ```
 
-## Diferencias con un dispositivo local
+## Differences from a local device
 
-- **Los errores llegan después:** una operación que no cabe en memoria falla al leer algo que dependa de ella, o en el siguiente `Device::sync`. Termina con `sync` lo que vaya dentro de `attempt`.
-- **Si se corta la conexión, los tensores se pierden** y las operaciones dan error. `Device::open` vuelve a conectar. Guarda checkpoints.
-- **Los tipos de 64 bits calculan en 32,** como en una GPU, aunque el dispositivo sea una CPU.
-- **La primera vez que se usa una operación rápida** se pregunta si el dispositivo la tiene: un viaje por operación y tamaño. En el navegador, que no puede esperar, esa primera vez se calcula por el camino general.
-- Cliente y servidor tienen que ser de la misma versión.
+- **Errors arrive later:** an operation that does not fit in memory fails when reading something that depends on it, or at the next `Device::sync`. End with `sync` whatever goes inside `attempt`.
+- **If the connection drops, the tensors are lost** and operations return an error. `Device::open` connects again. Save checkpoints.
+- **64-bit types compute in 32,** as on a GPU, even if the device is a CPU.
+- **The first time a fast operation is used** the device is asked whether it has it: one round trip per operation and size. In the browser, which cannot wait, that first time it is computed by the general path.
+- Client and server have to be the same version.
 
-## Qué está probado
+## What is tested
 
-| | Estado |
+| | Status |
 |---|---|
-| 174 tests de forja-rs (PyTorch, gradientes, capas, optimizadores, tipos) a través de la conexión | ✅ CPU, CUDA, HIP, OpenCL y Vulkan (RTX y Radeon) |
-| Entrenar en otro proceso con los mismos bits | ✅ los mismos |
-| Clientes que mandan basura, mienten en los tamaños o cambian bytes al azar | ✅ los mismos |
-| Navegador: 339 comprobaciones contra un servidor | ✅ Chrome 159 y Firefox 162, con CPU y CUDA |
-| Navegador: una época de MNIST | ✅ Chrome 159 y Firefox 162, con CPU y CUDA |
-| Dos máquinas y una red de verdad | ❌ sin probar |
-| Servidor en Windows y macOS | ❌ sin probar |
-| NPU | ❌ sin probar |
+| 174 forja-rs tests (PyTorch, gradients, layers, optimizers, types) through the connection | ✅ CPU, CUDA, HIP, OpenCL and Vulkan (RTX and Radeon) |
+| Training in another process with the same bits | ✅ the same ones |
+| Clients that send garbage, lie about sizes or change bytes at random | ✅ the same ones |
+| Browser: 339 checks against a server | ✅ Chrome 159 and Firefox 162, with CPU and CUDA |
+| Browser: one MNIST epoch | ✅ Chrome 159 and Firefox 162, with CPU and CUDA |
+| Two machines and a real network | ❌ untested |
+| Server on Windows and macOS | ❌ untested |
+| NPU | ❌ untested |
 
-## Por qué TCP y WebSocket, y no Iroh
+## Why TCP and WebSocket, and not Iroh
 
-Burn usa Iroh por defecto: conecta máquinas detrás de un router y cifra. Depende de una biblioteca muy grande, y un túnel SSH o una VPN dan lo mismo. Aquí el transporte es TCP, y WebSocket para navegadores, sobre el mismo puerto.
+Burn uses Iroh by default: it connects machines behind a router and encrypts. It depends on a very large library, and an SSH tunnel or a VPN give the same. Here the transport is TCP, and WebSocket for browsers, over the same port.
 
-## Lo que falta
+## What is missing
 
-- **Copiar entre dos servidores sin pasar por el programa.** Entre dispositivos del mismo servidor ya es directo.
-- **Cierre ordenado:** parar el servidor corta a los clientes.
-- **Tráfico por tipo de operación:** solo hay totales.
+- **Copy between two servers without going through the program.** Between devices of the same server it is already direct.
+- **Orderly shutdown:** stopping the server cuts off the clients.
+- **Traffic by operation type:** there are only totals.
 
-Detalle en [PARIDAD-PENDIENTE.md](../../docs/PARIDAD-PENDIENTE.md).
+Details in [PARIDAD-PENDIENTE.md](../../docs/PARIDAD-PENDIENTE.md).

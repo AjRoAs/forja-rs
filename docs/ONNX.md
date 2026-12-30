@@ -1,9 +1,11 @@
 # Tests de operadores de ONNX
 
+[English](en/ONNX.md)
+
 Generado por `examples/onnx_ops`, que lee cada test con el importador de modelos (`forja::graph`); el resumen está en [COMPARATIVA.md](COMPARATIVA.md#operadores-de-onnx).
 
 ```sh
-python -W ignore scripts/onnx_node_tests.py onnx-node   # onnx, numpy, ml_dtypes y pillow
+python -W ignore scripts/onnx_node_tests.py onnx-node   # onnx, numpy, ml_dtypes, pillow
 cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md
 ```
 

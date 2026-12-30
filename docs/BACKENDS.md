@@ -1,5 +1,7 @@
 # Backends
 
+[English](en/BACKENDS.md)
+
 Tres niveles de comprobación:
 
 - **Probado:** pasa todos los tests en hardware real de ese tipo. En el navegador, las comprobaciones de `examples/web`, que son otras: pasan todas, también en WebGPU.
@@ -1080,7 +1082,7 @@ Todos los procesos deben llamar a `new`, `step` y `load_local_state` en el mismo
 
 ## Dispositivos de otra máquina
 
-El crate [`forja-remote`](../crates/forja-remote/README.md) presta los dispositivos de una máquina a programas de otras: `forja-serve` en una, y `forja_remote::enable()` con `Device::open("remote:HOST:0")` en la otra. Su README explica la seguridad, lo que cuesta y lo que está probado.
+El crate [`forja-remote`](../crates/forja-remote/README.es.md) presta los dispositivos de una máquina a programas de otras: `forja-serve` en una, y `forja_remote::enable()` con `Device::open("remote:HOST:0")` en la otra. Su README explica la seguridad, lo que cuesta y lo que está probado.
 
 **Un método nuevo de `Backend` se añade también allí:** el mensaje en `call.rs`, sus límites y su ejecución en `check.rs` y el envío en `client.rs`. Si falta, falla `every_method_reaches_the_server`. Los límites importan: el servidor ejecuta lo que pida un cliente, y los kernels de CUDA, HIP y OpenCL no vigilan los suyos.
 

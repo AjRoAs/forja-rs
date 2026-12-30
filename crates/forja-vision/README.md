@@ -1,12 +1,14 @@
 # forja-vision
 
-Operaciones de imagen para forja-rs. La paridad con `burn-vision` está en [PARIDAD-BURN.md](../../docs/PARIDAD-BURN.md), y los tiempos contra OpenCV en [COMPARATIVA.md](../../docs/COMPARATIVA.md#visión-contra-opencv).
+[Español](README.es.md)
+
+Image operations for forja-rs. Parity with `burn-vision` is in [PARIDAD-BURN.md](../../docs/en/PARIDAD-BURN.md), and timings against OpenCV in [COMPARATIVA.md](../../docs/en/COMPARATIVA.md#vision-against-opencv).
 
 ```rust
 use forja::{GridMode, GridPadding, Tensor};
 use forja_vision::*;
 
-/// `x`: imágenes `[n, 3, h, w]` con valores de 0 a 1, en cualquier dispositivo.
+/// `x`: images `[n, 3, h, w]` with values from 0 to 1, on any device.
 fn ejemplo(x: &Tensor) -> forja::Result<()> {
     let gris = rgb_to_gray(&median_blur(x, 3));
     let abierta = dilate(
@@ -21,40 +23,40 @@ fn ejemplo(x: &Tensor) -> forja::Result<()> {
 
     let giro = Affine::rotation(0.2, (w as f64 / 2.0, h as f64 / 2.0));
     let girada = giro.warp_pixels(x, GridMode::Linear, GridPadding::Border);
-    // Con la feature `image`: PNG, JPEG o BMP.
+    // With the `image` feature: PNG, JPEG or BMP.
     Picture::new(Layout::Nchw).save(&girada, "girada.png")
 }
 ```
 
-## Qué hay
+## What there is
 
-| | Funciones | Comprobado contra |
+| | Functions | Checked against |
 |---|---|---|
-| Morfología | `erode`, `dilate` con `Element` (rectángulo, cruz, elipse o cualquiera) y `Morphology` (bordes, repeticiones) | OpenCV, exacto |
-| Filtros | `filter2d`, `box_blur`, `median_blur` de cualquier tamaño, `Blur` al azar | OpenCV; la mediana, exacta |
-| Color | RGB a gris y a HSV, y vuelta | OpenCV |
-| Componentes conexas | `connected_components`, de 4 u 8 vecinos, con área y caja | SciPy y OpenCV, exacto |
-| Transformaciones | `Affine`: giro, escala, cizalla, traslación, composición, inversa; en coordenadas de -1 a 1 o en píxeles | PyTorch y OpenCV |
-| Bordes | `pad` con los cinco de OpenCV | |
-| Guardar | `Picture` (feature `image`) | |
+| Morphology | `erode`, `dilate` with `Element` (rectangle, cross, ellipse or any) and `Morphology` (borders, iterations) | OpenCV, exact |
+| Filters | `filter2d`, `box_blur`, `median_blur` of any size, random `Blur` | OpenCV; the median, exact |
+| Color | RGB to gray and to HSV, and back | OpenCV |
+| Connected components | `connected_components`, with 4 or 8 neighbors, with area and bounding box | SciPy and OpenCV, exact |
+| Transforms | `Affine`: rotation, scale, shear, translation, composition, inverse; in coordinates from -1 to 1 or in pixels | PyTorch and OpenCV |
+| Borders | `pad` with the five of OpenCV | |
+| Saving | `Picture` (feature `image`) | |
 
-La supresión de no máximos es `Tensor::nms`, en forja-rs.
+Non-maximum suppression is `Tensor::nms`, in forja-rs.
 
-- **Gradientes:** todas menos las componentes conexas.
-- **Dispositivos:** se componen de operaciones de forja-rs, así que van donde esté la imagen. En CPU, la morfología, la mediana y HSV tienen además bucles propios, que se usan cuando no se piden gradientes.
-- **Tipos:** la morfología y la mediana aceptan cualquiera, también `U8` y `Bool`, y devuelven el mismo.
+- **Gradients:** all except connected components.
+- **Devices:** they are composed from forja-rs operations, so they run wherever the image is. On CPU, morphology, median and HSV also have their own loops, which are used when gradients are not requested.
+- **Types:** morphology and median accept any, also `U8` and `Bool`, and return the same one.
 
-## Límites
+## Limits
 
-- `connected_components` lee la máscara y calcula en la CPU. En WebGPU, donde no se puede leer a mitad de camino, hace `panic!`.
-- `median_blur` en GPU compara imágenes enteras y guarda `size²` copias: va bien con 3 y 5, y gasta mucha memoria con ventanas grandes.
-- Las imágenes son `[n, c, h, w]`. Burn usa `[h, w, c]` en la morfología.
+- `connected_components` reads the mask and computes on the CPU. On WebGPU, where it cannot read midway, it does `panic!`.
+- `median_blur` on GPU compares whole images and keeps `size²` copies: it does well with 3 and 5, and uses a lot of memory with large windows.
+- Images are `[n, c, h, w]`. Burn uses `[h, w, c]` in morphology.
 
-## Pruebas
+## Tests
 
 ```sh
-cargo test --release -p forja-vision --features image   # en cada dispositivo visible
-python scripts/gen_vision_fixtures.py                   # regenera los datos (OpenCV, SciPy, torchvision)
+cargo test --release -p forja-vision --features image   # on each visible device
+python scripts/gen_vision_fixtures.py                   # regenerates the data (OpenCV, SciPy, torchvision)
 cargo run --release -p forja-vision --example vision_bench -- cpu cuda:0
-python scripts/bench_vision.py                          # lo mismo con OpenCV
+python scripts/bench_vision.py                          # the same with OpenCV
 ```

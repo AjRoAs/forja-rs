@@ -2,6 +2,8 @@
 
 <!-- Lo escribe scripts/ops_table.py: no editar a mano. -->
 
+[English](en/OPERACIONES-PRIMERA.md)
+
 Milisegundos, forja / PyTorch, de la primera vez que un proceso hace cada operación (`--first`), con los kernels ya en la
 caché de disco de cada uno. Las filas comparten kernels: la primera que usa uno paga por las siguientes. Es una sola
 medida por fila, así que el ruido es mayor que en [OPERACIONES.md](OPERACIONES.md).

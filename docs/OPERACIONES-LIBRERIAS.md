@@ -2,6 +2,8 @@
 
 <!-- Lo escribe scripts/ops_table.py: no editar a mano. -->
 
+[English](en/OPERACIONES-LIBRERIAS.md)
+
 Milisegundos, y en negrita la más rápida de cada fila. Cada librería, en su modo más rápido. La meta de forja se cuenta contra
 PyTorch, en [OPERACIONES.md](OPERACIONES.md); las demás informan. Versiones, cómo se mide y qué se comprobó, en
 [operaciones/LEEME.md](operaciones/LEEME.md).

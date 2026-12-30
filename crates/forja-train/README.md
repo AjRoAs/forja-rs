@@ -1,8 +1,10 @@
 # forja-train
 
-Bucle de entrenamiento para forja-rs: épocas, validación, métricas, checkpoints, parada temprana, registros y un panel en el terminal. La paridad con `burn-train` está en [PARIDAD-BURN.md](../../docs/PARIDAD-BURN.md).
+[Español](README.es.md)
 
-**Es opcional.** Nada de forja-rs depende de este crate, y el bucle a mano sigue siendo así:
+Training loop for forja-rs: epochs, validation, metrics, checkpoints, early stopping, logs and a terminal dashboard. Parity with `burn-train` is in [PARIDAD-BURN.md](../../docs/en/PARIDAD-BURN.md).
+
+**It is optional.** Nothing in forja-rs depends on this crate, and the hand-written loop is still like this:
 
 ```rust
 for batch in loader.iter() {
@@ -12,9 +14,9 @@ for batch in loader.iter() {
 }
 ```
 
-## Uso
+## Usage
 
-El modelo dice qué hace con un lote, y `Training` hace el resto:
+The model says what it does with a batch, and `Training` does the rest:
 
 ```rust
 impl Step<Digits> for Cnn {
@@ -39,7 +41,7 @@ let report = training.run(&mut learner)?;
 println!("{}", report.history);
 ```
 
-Ejemplos:
+Examples:
 
 ```sh
 cargo run --release -p forja-train --features tui --example mnist
@@ -47,22 +49,22 @@ cargo run --release -p forja-train --features tui --example text_classification
 cargo run --release -p forja-train --example overhead -- cuda:0
 ```
 
-## Piezas
+## Pieces
 
-| Pieza | Qué hace |
+| Piece | What it does |
 |---|---|
-| `Learner` | Un paso: gradientes, acumulación, recorte, tasa y optimizador. También sirve en un bucle propio, con `Learner::step` |
-| `Training` | El entrenamiento entero |
-| `Evaluator` | Métricas de un modelo sobre uno o varios conjuntos de prueba |
-| `Metric` | Una métrica. Vienen `Loss`, `Accuracy` y `LearningRate` |
-| `Keep` | Qué checkpoints conservar: `KeepLast`, `KeepBest`, `KeepEvery`, `KeepAll`, o una tupla de ellos |
-| `StopRule` | Cuándo parar: `NoImprovement` |
-| `Observer` | Quién sigue el entrenamiento: `FileLogger`, `MemoryLogger`, `Plain` (líneas), `Tui` (panel) |
-| `Interrupter` | Parar desde fuera: otro hilo, Ctrl-C o la tecla `q` del panel |
+| `Learner` | One step: gradients, accumulation, clipping, rate and optimizer. Also works in your own loop, with `Learner::step` |
+| `Training` | The whole training |
+| `Evaluator` | Metrics of a model over one or several test sets |
+| `Metric` | A metric. `Loss`, `Accuracy` and `LearningRate` are included |
+| `Keep` | Which checkpoints to keep: `KeepLast`, `KeepBest`, `KeepEvery`, `KeepAll`, or a tuple of them |
+| `StopRule` | When to stop: `NoImprovement` |
+| `Observer` | Who follows the training: `FileLogger`, `MemoryLogger`, `Plain` (lines), `Tui` (dashboard) |
+| `Interrupter` | Stop from outside: another thread, Ctrl-C or the `q` key of the dashboard |
 
-**Varios dispositivos:** `Learner::new` acepta un `parallel::DataParallel`, y `Learner::shares(&[3, 1])` da tres cuartos de cada lote al primero. Con `DataParallel::spread`, el optimizador también se reparte.
+**Several devices:** `Learner::new` accepts a `parallel::DataParallel`, and `Learner::shares(&[3, 1])` gives three quarters of each batch to the first. With `DataParallel::spread`, the optimizer is split too.
 
-**Varios procesos:** cada uno con su copia del modelo y su parte de los datos. Las métricas son las de todos, y el proceso 0 escribe los archivos, en una carpeta que todos puedan leer:
+**Several processes:** each with its copy of the model and its part of the data. The metrics are those of all of them, and process 0 writes the files, in a folder that all can read:
 
 ```rust
 let Some(group) = forja::process::launch(2)? else { return Ok(()) };
@@ -71,44 +73,44 @@ let mut learner = Learner::new(modelo(&device), optimizer).processes(group)?;
 training.run(&mut learner)?;
 ```
 
-Reanudado con los mismos procesos da los mismos pesos, bit a bit. Con dropout, construye el modelo con otra semilla en cada proceso, o todos apagan las mismas neuronas. `Evaluator` corre en un solo proceso.
+Resumed with the same processes it gives the same weights, bit for bit. With dropout, build the model with a different seed in each process, or all of them turn off the same neurons. `Evaluator` runs in a single process.
 
 ## Features
 
-| Feature | Da | Dependencia |
+| Feature | Gives | Dependency |
 |---|---|---|
-| `ctrlc` (por defecto) | `Interrupter::on_ctrl_c` | `ctrlc` |
-| `tui` | El panel. Sin terminal se escriben líneas | `ratatui` |
+| `ctrlc` (by default) | `Interrupter::on_ctrl_c` | `ctrlc` |
+| `tui` | The dashboard. Without a terminal, lines are written | `ratatui` |
 
-## La carpeta de un entrenamiento
+## The folder of a training run
 
-- `checkpoints/epoch-N.safetensors`: los que pide `Keep`.
-- `checkpoints/partial.safetensors`: a mitad de época, tras una interrupción o cada `save_every` pasos.
-- `epochs.tsv`: el valor de cada métrica en cada época. Lo lee `History::read`.
-- `batches.tsv`: el de cada lote.
-- `run.log`: qué pasó y cuándo.
+- `checkpoints/epoch-N.safetensors`: those that `Keep` asks for.
+- `checkpoints/partial.safetensors`: mid-epoch, after an interruption or every `save_every` steps.
+- `epochs.tsv`: the value of each metric at each epoch. `History::read` reads it.
+- `batches.tsv`: that of each batch.
+- `run.log`: what happened and when.
 
-## Reanudar
+## Resuming
 
-`Start::Last` sigue donde se quedó, incluso a mitad de una época, y termina **con los mismos pesos bit a bit** que sin parar. El checkpoint guarda pesos, optimizador, paso, `Plateau`, posición en los datos, métricas y generadores de dropout.
+`Start::Last` continues where it left off, even in the middle of an epoch, and ends **with the same weights bit for bit** as without stopping. The checkpoint saves weights, optimizer, step, `Plateau`, position in the data, metrics and dropout generators.
 
-Condiciones: mismos dispositivos, mismo reparto y mismos ajustes. Lo que el modelo guarde fuera de sus parámetros y de los generadores de sus capas no va en el checkpoint.
+Conditions: same devices, same split and same settings. What the model keeps outside its parameters and its layers' generators does not go into the checkpoint.
 
-## Métricas
+## Metrics
 
-Leer un valor en cada lote frenaría la GPU. Por eso una métrica tiene dos mitades:
+Reading a value at every batch would slow down the GPU. That is why a metric has two halves:
 
-- `measure` reduce el lote a tensores pequeños, sin leerlos.
-- `update` los recibe ya en la CPU, unos cuantos lotes a la vez y pocas veces por segundo.
+- `measure` reduces the batch to small tensors, without reading them.
+- `update` receives them already on the CPU, a few batches at a time and a few times per second.
 
-El coste frente al bucle a mano está medido en [COMPARATIVA.md](../../docs/COMPARATIVA.md#bucle-de-entrenamiento).
+The cost compared with the hand-written loop is measured in [COMPARATIVA.md](../../docs/en/COMPARATIVA.md#training-loop).
 
-Están todas las de [`forja-metrics`](../forja-metrics/README.md) (`forja_train::metrics`), además de
-`Loss`, `Accuracy`, `LearningRate`, `IterationSpeed` y `System` (CPU, memoria y GPU). Las salidas
-ya preparadas dan a cada una sus entradas; a la clasificación le pasan probabilidades.
+All those of [`forja-metrics`](../forja-metrics/README.md) are there (`forja_train::metrics`), besides
+`Loss`, `Accuracy`, `LearningRate`, `IterationSpeed` and `System` (CPU, memory and GPU). The ready-made
+outputs give each one its inputs; to the classification ones they pass probabilities.
 
-## Límites
+## Limits
 
-- Las reglas de checkpoints y de parada se miran al final de cada época, no de cada lote.
-- Una métrica sin `Metric::state` solo cuenta, en la época de una interrupción, los lotes de después.
-- Ejecutado en Linux y, solo los tests en CPU, en Windows. En el navegador no funciona: usa archivos e hilos.
+- Checkpoint and stop rules are checked at the end of each epoch, not of each batch.
+- A metric without `Metric::state` only counts, in the epoch of an interruption, the batches after it.
+- Run on Linux and, only the tests on CPU, on Windows. It does not work in the browser: it uses files and threads.

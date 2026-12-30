@@ -1,5 +1,7 @@
 # Pendiente
 
+[English](en/PENDIENTE.md)
+
 Las tareas pendientes, por tipo, están en [TAREAS.md](TAREAS.md); el tablero kanban se dejó de usar el 27-12-2026. Lo que sigue está documentado aquí y no lo hace nadie:
 
 - probar en hardware que no tenemos (la sección siguiente);
@@ -208,7 +210,7 @@ Tiempos en [COMPARATIVA.md](COMPARATIVA.md#transformadas-de-fourier).
 
 ## Datos: lo que falta en `forja-data`
 
-Detalle en su [README](../crates/forja-data/README.md#límites).
+Detalle en su [README](../crates/forja-data/README.es.md#límites).
 
 - Aumentos de imagen y de audio.
 - Parquet con `zstd`, y conjuntos del Hub con 1000 ficheros o más (el listado viene en páginas).
@@ -217,7 +219,7 @@ Detalle en su [README](../crates/forja-data/README.md#límites).
 
 ## Bucle de entrenamiento: lo que falta en `forja-train`
 
-Detalle en su [README](../crates/forja-train/README.md#límites).
+Detalle en su [README](../crates/forja-train/README.es.md#límites).
 
 - **Métricas en el navegador:** las de `forja-metrics` leen tensores al acumular y no tienen versión
   `_async`, así que no funcionan en WebGPU. BLEU y ROUGE no tokenizan: separan por espacios.
@@ -226,7 +228,7 @@ Detalle en su [README](../crates/forja-train/README.md#límites).
 
 ## Refuerzo: lo que falta en `forja-rl`
 
-Detalle en su [README](../crates/forja-rl/README.md#límites).
+Detalle en su [README](../crates/forja-rl/README.es.md#límites).
 
 - Algoritmos *on-policy* (PPO, A2C) y de acción continua (SAC); memoria con prioridades. Burn tampoco los trae.
 - Los checkpoints no guardan la memoria de transiciones: reanudar no repite bit a bit.
@@ -234,7 +236,7 @@ Detalle en su [README](../crates/forja-rl/README.md#límites).
 
 ## Dispositivos remotos: lo que falta en `forja-remote`
 
-Detalle en su [README](../crates/forja-remote/README.md#lo-que-falta).
+Detalle en su [README](../crates/forja-remote/README.es.md#lo-que-falta).
 
 - **Copia directa entre dos servidores, cierre ordenado y tráfico por tipo de operación** ([detalle](PARIDAD-PENDIENTE.md)).
 - **Sin probar:** dos máquinas con una red de verdad, un servidor en Windows o macOS, y las NPU.

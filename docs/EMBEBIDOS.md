@@ -1,5 +1,7 @@
 # Microcontroladores y `no_std`
 
+[English](en/EMBEBIDOS.md)
+
 Sin su feature `std`, forja-rs compila sin la biblioteca estándar: tensores, capas y pesos en la CPU de un microcontrolador, en un solo hilo.
 
 **Nunca se ha ejecutado en una placa real.** Lo probado corre en QEMU, que emula un Cortex-M4F (placa MPS2 AN386). QEMU comprueba resultados y memoria, no tiempos.

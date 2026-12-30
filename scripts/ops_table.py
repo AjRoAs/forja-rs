@@ -1,5 +1,5 @@
 """Writes docs/OPERACIONES.md, docs/OPERACIONES-LIBRERIAS.md and docs/OPERACIONES-PRIMERA.md from the times in
-docs/operaciones/*.txt.
+docs/operaciones/*.txt, and the same in English in docs/en.
 
 Usage: python scripts/ops_table.py [--check [first] [device or name]...]
 `--check` lists the operations behind their reference and fails if any, of the first call with `first`. The other
@@ -13,6 +13,21 @@ import sys
 
 DOCS = pathlib.Path(__file__).resolve().parent.parent / "docs"
 LIMIT = 1.05  # noise between two runs of the same program
+# What the tables say in Spanish, for docs/en.
+ENGLISH = {
+    "| Dispositivo |": "| Device |",
+    "| Por detrás | Medidas en los dos |": "| Behind | Measured in both |",
+    "| Operación |": "| Operation |",
+    "| Producto |": "| Product |",
+    "| Librería |": "| Library |",
+    "| Filas | forja más rápida | Igual (±5 %) | forja más lenta |": "| Rows | forja faster | Equal (±5%) | forja slower |",
+    "librería, media geométrica |": "library, geometric mean |",
+    "ggml, media geométrica |": "ggml, geometric mean |",
+    "| no existe |": "| absent |",
+    "| distinto |": "| different |",
+    "| falla |": "| fails |",
+    "| sin medir |": "| not measured |",
+}
 
 # Column, files of forja, files of the reference; the fastest of each side counts.
 CUDA = ["torch-cuda", "torch-cuda-tf32", "torch-cuda-tuned"]
@@ -41,6 +56,13 @@ LIBRARIES = {
 }
 # Quantized products: device, times of forja and of ggml by `examples/ggml`.
 GGML = [("CPU", "cpu"), ("CUDA", "cuda"), ("Vulkan (RTX)", "vulkan-rtx"), ("Vulkan (880M)", "vulkan-880m")]
+
+
+STORED = [
+    "## Productos con pesos cuantizados, contra ggml\n\nMilisegundos, forja / ggml b13548.",
+    "## Products with quantized weights, against ggml\n\nMilliseconds, forja / ggml b13548.",
+]
+ENGLISH[STORED[0]] = STORED[1]
 
 
 def read(files):
@@ -162,11 +184,22 @@ def check(args):
     return bool(behind)
 
 
+def put(name, spanish, english, body):
+    """Writes the document in both languages: `body` is tables, in Spanish."""
+    note = "<!-- Lo escribe scripts/ops_table.py: no editar a mano. -->"
+    title, text = spanish.split("\n\n", 1)
+    (DOCS / name).write_text(f"{title}\n\n{note}\n\n[English](en/{name})\n\n{text}\n\n{body}")
+    # Neighbouring cells share a bar, so a second pass finds those that the first one skips.
+    for es, en in [*ENGLISH.items()] * 2:
+        body = body.replace(es, en)
+    note = "<!-- Written by scripts/ops_table.py: do not edit by hand. -->"
+    title, text = english.split("\n\n", 1)
+    (DOCS / "en" / name).write_text(f"{title}\n\n{note}\n\n[Español](../{name})\n\n{text}\n\n{body}")
+
+
 def write():
     _, summary, table = compare(PAIRS)
-    (DOCS / "OPERACIONES.md").write_text(f"""# Cada operación contra su referencia
-
-<!-- Lo escribe scripts/ops_table.py: no editar a mano. -->
+    put("OPERACIONES.md", f"""# Cada operación contra su referencia
 
 Milisegundos, forja / referencia. En negrita, cuántas veces más tarda forja donde pasa de {LIMIT}. La referencia es PyTorch
 en el mismo chip y en su modo más rápido (con TF32, y dejando que cuDNN o MIOpen prueben sus algoritmos); para Vulkan y
@@ -174,39 +207,46 @@ OpenCL, PyTorch con CUDA o con ROCm en la misma tarjeta. «–» es sin medir. L
 seguidas sobre un tensor pequeño, donde manda el coste de lanzarlas. La primera llamada de cada operación está en
 [OPERACIONES-PRIMERA.md](OPERACIONES-PRIMERA.md); JAX, ONNX Runtime, Burn, CuPy, SciPy y ggml, en
 [OPERACIONES-LIBRERIAS.md](OPERACIONES-LIBRERIAS.md); cómo se mide y qué se comprobó de las referencias, en
-[operaciones/LEEME.md](operaciones/LEEME.md).
+[operaciones/LEEME.md](operaciones/LEEME.md).""", f"""# Every operation against its reference
 
-{summary}
-{table}""")
+Milliseconds, forja / reference. In bold, how many times longer forja takes where it exceeds {LIMIT}. The reference is PyTorch
+on the same chip and in its fastest mode (with TF32, and letting cuDNN or MIOpen try their algorithms); for Vulkan and
+OpenCL, PyTorch with CUDA or with ROCm on the same card. "–" is not measured. The rows `small 100 …` are 100 operations
+in a row on a small tensor, where the cost of launching them dominates. The first call of each operation is in
+[OPERACIONES-PRIMERA.md](OPERACIONES-PRIMERA.md); JAX, ONNX Runtime, Burn, CuPy, SciPy and ggml, in
+[OPERACIONES-LIBRERIAS.md](OPERACIONES-LIBRERIAS.md); how it is measured and what was checked of the references, in
+[operaciones/LEEME.md](../operaciones/LEEME.md), in Spanish.""", f"{summary}\n{table}")
     print(summary)
     summary, tables = libraries()
     stored = quantized()
     if stored:
-        stored = f"\n## Productos con pesos cuantizados, contra ggml\n\nMilisegundos, forja / ggml b13548.\n\n{stored}"
-    (DOCS / "OPERACIONES-LIBRERIAS.md").write_text(f"""# Cada operación contra las demás librerías
-
-<!-- Lo escribe scripts/ops_table.py: no editar a mano. -->
+        stored = f"\n{STORED[0]}\n\n{stored}"
+    put("OPERACIONES-LIBRERIAS.md", """# Cada operación contra las demás librerías
 
 Milisegundos, y en negrita la más rápida de cada fila. Cada librería, en su modo más rápido. La meta de forja se cuenta contra
 PyTorch, en [OPERACIONES.md](OPERACIONES.md); las demás informan. Versiones, cómo se mide y qué se comprobó, en
 [operaciones/LEEME.md](operaciones/LEEME.md).
 
 - «no existe»: la librería no tiene esa operación en ese dispositivo. «distinto»: la tiene, pero da otro resultado que forja, y
-  no se midió. «falla»: da error. «–»: sin medir.
+  no se midió. «falla»: da error. «–»: sin medir.""", """# Every operation against the other libraries
 
-{summary}{stored}{tables}""")
+Milliseconds, and in bold the fastest of each row. Each library, in its fastest mode. The goal of forja is counted against
+PyTorch, in [OPERACIONES.md](OPERACIONES.md); the others inform. Versions, how it is measured and what was checked, in
+[operaciones/LEEME.md](../operaciones/LEEME.md), in Spanish.
+
+- "absent": the library does not have that operation on that device. "different": it has it, but gives another result than
+  forja, and was not measured. "fails": it gives an error. "–": not measured.""", f"{summary}{stored}{tables}")
     print(summary)
     _, summary, table = compare(FIRST)
-    (DOCS / "OPERACIONES-PRIMERA.md").write_text(f"""# La primera llamada de cada operación
-
-<!-- Lo escribe scripts/ops_table.py: no editar a mano. -->
+    put("OPERACIONES-PRIMERA.md", """# La primera llamada de cada operación
 
 Milisegundos, forja / PyTorch, de la primera vez que un proceso hace cada operación (`--first`), con los kernels ya en la
 caché de disco de cada uno. Las filas comparten kernels: la primera que usa uno paga por las siguientes. Es una sola
-medida por fila, así que el ruido es mayor que en [OPERACIONES.md](OPERACIONES.md).
+medida por fila, así que el ruido es mayor que en [OPERACIONES.md](OPERACIONES.md).""", """# The first call of each operation
 
-{summary}
-{table}""")
+Milliseconds, forja / PyTorch, of the first time that a process does each operation (`--first`), with the kernels already in
+the disk cache of each one. The rows share kernels: the first that uses one pays for the next. It is a single measurement
+per row, so there is more noise than in [OPERACIONES.md](OPERACIONES.md).""", f"{summary}\n{table}")
     print(summary)
 
 

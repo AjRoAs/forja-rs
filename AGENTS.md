@@ -18,7 +18,10 @@ whoever changes it, and [its last section](#using-forja-from-another-program) fo
 6. **Say what was not run.** Untested hardware is documented as untested.
 7. **No new dependencies** in the core without asking. It must build with `cargo build` alone, without SDKs.
 
-Code, comments, API documentation and commit messages are in English. `README.md` and `docs/` are in Spanish.
+Code, comments, API documentation and commit messages are in English. The documents are in both languages: each
+`README.md` in English with a `README.es.md`, and `docs/` in Spanish with `docs/en/`. Change both, and run
+`python scripts/check_docs.py`. Only in Spanish: the plans (`PLAN`, `TAREAS*`, `HOJA_DE_RUTA`, `PARIDAD-PENDIENTE`,
+`TECHO-PROMPTS-CUDA`) and `docs/operaciones/`.
 
 ## Where things are
 
@@ -81,8 +84,8 @@ In PowerShell, set the variable first: `$env:FORJA_TEST_DEVICES = "cpu"`.
 - **`no_std`.** Files of the core start with `use std::prelude::v1::*;`, and files, threads and clocks go behind
   `#[cfg(feature = "std")]`. See `docs/EMBEBIDOS.md`.
 - **Browsers cannot wait.** Reading values there needs the `_async` form.
-- **Generated documents.** `docs/ONNX.md`, `docs/PARIDAD-BURN.md` and `docs/OPERACIONES*.md` come from scripts
-  named in their first lines. Change the script or its data, not the file.
+- **Generated documents.** `ONNX.md`, `PARIDAD-BURN.md` and `OPERACIONES*.md`, in `docs/` and `docs/en/`, come from
+  scripts named in their first lines. Change the script or its data, not the file.
 
 ## Adding things
 
@@ -104,7 +107,7 @@ and build with the features that hide some (`-p forja-data --features full`, `-p
 1. `cargo check` without warnings, `cargo clippy --all-targets` without new ones, and the tests of what
    changed, on the devices there are.
 2. Update what the change makes false: `README.md` (what it includes, limits), `docs/COMPARATIVA.md`,
-   `docs/PENDIENTE.md`, and the README of the crate.
+   `docs/PENDIENTE.md`, and the README of the crate, in both languages.
 3. Commit only your own files: others may be working in the same checkout. Look at `git status` first, and use
    a worktree if the tree does not build because of someone else's changes.
 4. Commit or push only when asked.

@@ -238,24 +238,39 @@ fn main() {
     }
 }
 
+/// Writes the report in Spanish to `path`, and in English to the same name in `en/` beside it.
 fn write_report(path: &Path, summary: &str, by_op: &BTreeMap<String, (usize, usize, Vec<String>)>) {
-    // In Spanish, as the rest of docs/.
-    let mut out = format!(
-        "# Tests de operadores de ONNX\n\n\
-         Generado por `examples/onnx_ops`, que lee cada test con el importador de modelos (`forja::graph`); el resumen está en [COMPARATIVA.md](COMPARATIVA.md#operadores-de-onnx).\n\n\
-         ```sh\n\
-         python -W ignore scripts/onnx_node_tests.py onnx-node   # onnx, numpy, ml_dtypes y pillow\n\
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let english = path.with_file_name("en").join(name);
+    std::fs::create_dir_all(english.parent().unwrap()).unwrap();
+    let steps = "```sh\n\
+         python -W ignore scripts/onnx_node_tests.py onnx-node   # onnx, numpy, ml_dtypes, pillow\n\
          cargo run --release --example onnx_ops -- onnx-node --report docs/ONNX.md\n\
-         ```\n\n\
+         ```";
+    let spanish = format!(
+        "# Tests de operadores de ONNX\n\n\
+         [English](en/{name})\n\n\
+         Generado por `examples/onnx_ops`, que lee cada test con el importador de modelos (`forja::graph`); el resumen está en [COMPARATIVA.md](COMPARATIVA.md#operadores-de-onnx).\n\n\
+         {steps}\n\n\
          {summary}.\n\n\
          | Operador | Pasan | Tests | Primer fallo |\n|---|---|---|---|\n"
     );
+    let in_english = format!(
+        "# ONNX operator tests\n\n\
+         [Español](../{name})\n\n\
+         Written by `examples/onnx_ops`, which reads each test with the model importer (`forja::graph`); the summary is in [COMPARATIVA.md](COMPARATIVA.md#onnx-operators).\n\n\
+         {steps}\n\n\
+         {summary}.\n\n\
+         | Operator | Pass | Tests | First failure |\n|---|---|---|---|\n"
+    );
+    let mut rows = String::new();
     for (op, (total, pass, fails)) in by_op {
         let first = fails
             .first()
             .map(|f| f.replace('|', "\\|"))
             .unwrap_or_default();
-        out += &format!("| {op} | {pass} | {total} | {first} |\n");
+        rows += &format!("| {op} | {pass} | {total} | {first} |\n");
     }
-    std::fs::write(path, out).unwrap();
+    std::fs::write(path, spanish + &rows).unwrap();
+    std::fs::write(english, in_english + &rows).unwrap();
 }

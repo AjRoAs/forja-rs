@@ -1,6 +1,8 @@
 # forja-data
 
-Conjuntos de datos y carga de lotes para forja-rs. La paridad con `burn-dataset` y el `DataLoader` de Burn está en [PARIDAD-BURN.md](../../docs/PARIDAD-BURN.md).
+[Español](README.es.md)
+
+Datasets and batch loading for forja-rs. Parity with `burn-dataset` and Burn's `DataLoader` is in [PARIDAD-BURN.md](../../docs/en/PARIDAD-BURN.md).
 
 ```rust
 use forja::{Device, Tensor};
@@ -23,7 +25,7 @@ fn main() -> Result<()> {
 
     for batch in loader.iter() {
         let (_images, _labels) = batch?;
-        // Para guardar dónde va: `loader.state().to_string()`; para volver: `set_state`.
+        // To save where it is: `loader.state().to_string()`; to go back: `set_state`.
     }
     Ok(())
 }
@@ -31,47 +33,47 @@ fn main() -> Result<()> {
 
 ## Features
 
-Sin ninguna: `Dataset`, `DataLoader`, transformaciones, memoria, CSV, JSON y `Frame`.
+Without any: `Dataset`, `DataLoader`, transforms, memory, CSV, JSON and `Frame`.
 
-| Feature | Da | Dependencia |
+| Feature | Gives | Dependency |
 |---|---|---|
-| `vision` | `vision::ImageFolder`: PNG, JPEG, BMP, segmentación y COCO | `image` |
+| `vision` | `vision::ImageFolder`: PNG, JPEG, BMP, segmentation and COCO | `image` |
 | `audio` | `audio::AudioFolder`, WAV | `hound` |
-| `text` | `text::TextFolder`: UTF-8, UTF-16 y GB 18030 | `encoding_rs` |
-| `sqlite` | `sqlite::SqliteDataset` y `SqliteWriter` | `libloading`, `rmp-serde`; la biblioteca SQLite **del sistema** |
-| `network` | `download`, `archive` (`.gz`, `.tar.gz`) | `sha2`, `flate2`; el `curl` **del sistema** |
-| `parquet` | `Frame::from_parquet` | `parquet` sin Arrow |
-| `huggingface` | `huggingface::HuggingFace`, sin Python | las tres anteriores |
-| `datasets` | MNIST, CIFAR-10 y 100, AG News, Speech Commands | `network`, `audio` |
+| `text` | `text::TextFolder`: UTF-8, UTF-16 and GB 18030 | `encoding_rs` |
+| `sqlite` | `sqlite::SqliteDataset` and `SqliteWriter` | `libloading`, `rmp-serde`; the **system** SQLite library |
+| `network` | `download`, `archive` (`.gz`, `.tar.gz`) | `sha2`, `flate2`; the **system** `curl` |
+| `parquet` | `Frame::from_parquet` | `parquet` without Arrow |
+| `huggingface` | `huggingface::HuggingFace`, without Python | the previous three |
+| `datasets` | MNIST, CIFAR-10 and 100, AG News, Speech Commands | `network`, `audio` |
 
-`full` las activa todas. Nada pide un SDK ni un compilador de C.
+`full` enables them all. Nothing asks for an SDK or a C compiler.
 
-## Orden y reanudación
+## Order and resuming
 
-El orden de una época y sus lotes salen solo de la semilla y el número de época. El número de hilos y la carga anticipada no los cambian. `LoaderState` guarda época y lote; `set_state` rechaza el estado de un cargador con otra semilla o con otro número de elementos o lotes. No detecta que los datos hayan cambiado sin cambiar de tamaño.
+The order of an epoch and its batches comes only from the seed and the epoch number. The number of threads and prefetching do not change them. `LoaderState` saves epoch and batch; `set_state` rejects the state of a loader with another seed or with another number of elements or batches. It does not detect that the data changed without changing size.
 
-## Descargas
+## Downloads
 
-- Se guardan en `FORJA_DATA`, o en `forja-data` dentro de la carpeta de caché del usuario.
-- Cada archivo tiene su SHA-256 en el código (los de Hugging Face, el que da el Hub) y solo toma su nombre si coincide.
-- Al descomprimir solo se crean ficheros y carpetas dentro del destino: rutas absolutas, `..` y enlaces son un error, y hay un tope de tamaño.
-- La suma se comprueba al descargar, no cada vez que se abre.
+- They are saved in `FORJA_DATA`, or in `forja-data` inside the user's cache folder.
+- Each file has its SHA-256 in the code (those from Hugging Face, the one the Hub gives) and only takes its name if it matches.
+- Extraction only creates files and folders inside the destination: absolute paths, `..` and links are an error, and there is a size cap.
+- The checksum is verified on download, not every time the file is opened.
 
-## Límites
+## Limits
 
-- `SqliteDataset` necesita SQLite instalado (`FORJA_SQLITE_LIB` elige otra). En Windows se prueba `winsqlite3.dll`; no se ha ejecutado.
-- Solo se ha probado en Linux. En el navegador no hay ni hilos ni `curl`.
-- Parquet: `zstd` no está (su crate compila C).
-- `Frame` no es un DataFrame de Polars: no filtra ni agrega.
-- CIFAR-10 se lee en el orden de `data_batch_1..5`, el de torchvision; el Parquet del Hub tiene los mismos elementos en otro orden.
-- Hugging Face: falla si el conjunto no tiene conversión a Parquet (como `google/speech_commands`) o tiene 1000 ficheros o más.
-- Sin aumentos de imagen ni de audio.
+- `SqliteDataset` needs SQLite installed (`FORJA_SQLITE_LIB` chooses another). On Windows `winsqlite3.dll` is tried; it has not been run.
+- It has only been tested on Linux. In the browser there are neither threads nor `curl`.
+- Parquet: `zstd` is not there (its crate compiles C).
+- `Frame` is not a Polars DataFrame: it does not filter or aggregate.
+- CIFAR-10 is read in the order of `data_batch_1..5`, that of torchvision; the Hub's Parquet has the same elements in another order.
+- Hugging Face: it fails if the dataset has no Parquet conversion (like `google/speech_commands`) or has 1000 files or more.
+- No image or audio augmentations.
 
-## Pruebas
+## Tests
 
 ```sh
-cargo test --release -p forja-data --features full      # loader en cada dispositivo visible
-python scripts/gen_data_fixtures.py                     # regenera tests/data (Pillow, PyArrow, msgpack)
-cargo run --release -p forja-data --features full --example check_datasets   # descarga unos 3 GB
-python scripts/check_datasets.py --speech DIR           # las mismas sumas, de otras fuentes
+cargo test --release -p forja-data --features full      # loader on each visible device
+python scripts/gen_data_fixtures.py                     # regenerates tests/data (Pillow, PyArrow, msgpack)
+cargo run --release -p forja-data --features full --example check_datasets   # downloads about 3 GB
+python scripts/check_datasets.py --speech DIR           # the same checksums, from other sources
 ```

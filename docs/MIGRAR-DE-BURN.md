@@ -1,5 +1,7 @@
 # Usar forja-rs desde un programa de Burn
 
+[English](en/MIGRAR-DE-BURN.md)
+
 `crates/burn-forja` es un backend de Burn. El programa sigue usando las capas, los optimizadores, el `Learner` y los datasets de Burn; forja-rs hace los cálculos. forja-rs no depende de Burn: el crate tiene su propio workspace.
 
 ## Cambiar de dispositivo

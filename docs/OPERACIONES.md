@@ -2,6 +2,8 @@
 
 <!-- Lo escribe scripts/ops_table.py: no editar a mano. -->
 
+[English](en/OPERACIONES.md)
+
 Milisegundos, forja / referencia. En negrita, cuántas veces más tarda forja donde pasa de 1.05. La referencia es PyTorch
 en el mismo chip y en su modo más rápido (con TF32, y dejando que cuDNN o MIOpen prueben sus algoritmos); para Vulkan y
 OpenCL, PyTorch con CUDA o con ROCm en la misma tarjeta. «–» es sin medir. Las filas `small 100 …` son 100 operaciones

@@ -1,0 +1,583 @@
+Operaciones de tensor que faltan	Missing tensor operations
+Capas, activaciones e inicializadores	Layers, activations and initializers
+Funciones de pérdida	Loss functions
+Optimizadores, planificadores y precisión mixta	Optimizers, schedulers and mixed precision
+Estado del optimizador cuantizado y un tipo por estadística	Quantized optimizer state and one type per statistic
+Leer .pt y utilidades de carga de pesos	Reading .pt and weight-loading utilities
+Datasets y carga de datos	Datasets and data loading
+Bucle de entrenamiento, checkpoints y panel	Training loop, checkpoints and dashboard
+Métricas	Metrics
+Álgebra lineal, señal y visión	Linear algebra, signal and vision
+Cuantización de activaciones y calibración	Activation quantization and calibration
+Repetir un tramo sin volver a encolar cada operación	Repeating a stretch without enqueuing each operation again
+Varias GPU: tiempos por miembro y reglas de reparto que faltan	Multiple GPUs: per-member timings and missing splitting rules
+Remoto: copia entre servidores, cierre ordenado y telemetría	Remote: copy between servers, orderly shutdown and telemetry
+Control del dispositivo, errores y perfilado	Device control, errors and profiling
+no_std y dispositivos embebidos	no_std and embedded devices
+ONNX: subgrafos y operadores que faltan	ONNX: subgraphs and missing operators
+Calcular en 64 bits en CPU	Computing in 64 bits on CPU
+Backend burn-forja	burn-forja backend
+Solo reexporta los demás crates; aquí queda lo que es suyo.	It only re-exports the other crates; here is what remains its own.
+En forja-rs el rango y el tipo de un tensor son dinámicos, y las operaciones toman referencias.	In forja-rs the rank and the type of a tensor are dynamic, and operations take references.
+Tipos básicos que Burn reexporta.	Basic types that Burn re-exports.
+Módulos, parámetros, registros y carga de datos.	Modules, parameters, records and data loading.
+Las capas de forja-rs son `struct` con campos públicos; las opciones que en Burn van en `XConfig` son argumentos de `new` o campos.	The layers of forja-rs are `struct`s with public fields; the options that in Burn go in `XConfig` are arguments of `new` or fields.
+forja-rs tiene los once optimizadores de Burn, grupos de parámetros, precisión mixta y escalado de la pérdida; `tests/optim.rs` compara cada uno con PyTorch, timm o transformers.	forja-rs has the eleven optimizers of Burn, parameter groups, mixed precision and loss scaling; `tests/optim.rs` compares each one with PyTorch, timm or transformers.
+En el crate `crates/forja-train`, que es opcional: el bucle a mano de `examples/mnist` sigue valiendo.	In the `crates/forja-train` crate, which is optional: the hand-written loop of `examples/mnist` still works.
+En el crate `crates/forja-data`, con cada fuente detrás de una feature.	In the `crates/forja-data` crate, with each source behind a feature.
+Carga y guardado de pesos.	Loading and saving weights.
+En el crate `crates/forja-vision`, salvo `Tensor::nms`, que también usa el importador de ONNX.	In the `crates/forja-vision` crate, except `Tensor::nms`, which the ONNX importer also uses.
+Son métodos de `Tensor`. Dónde se calcula cada factorización: docs/BACKENDS.md.	They are methods of `Tensor`. Where each factorization is computed: docs/BACKENDS.md.
+En el crate opcional `crates/forja-rl`.	In the optional crate `crates/forja-rl`.
+Experimental también en Burn.	Experimental in Burn too.
+Pieza con la que Burn mezcla dispositivos: reenvía cada operación a su backend.	Piece with which Burn mixes devices: it forwards each operation to its backend.
+Los traits son internos: cuenta la función que dan, fusionar operaciones sueltas.	The traits are internal: what counts is the function they provide, fusing separate operations.
+Representación intermedia de las operaciones de Burn.	Intermediate representation of Burn's operations.
+Elige en ejecución el backend de cada tensor.	Chooses the backend of each tensor at run time.
+Derivación como capa sobre cualquier backend, y la forma de escribir gradientes propios.	Differentiation as a layer over any backend, and the way to write your own gradients.
+El contrato que cumple cada backend de Burn. El de forja-rs es el trait `Backend`, con 13 métodos obligatorios; el resto se compone. El crate `crates/burn-forja` implementa este contrato sobre forja-rs, y con él los programas de Burn corren en sus dispositivos: ver `docs/MIGRAR-DE-BURN.md`.	The contract that each Burn backend fulfills. The one in forja-rs is the `Backend` trait, with 13 required methods; the rest is composed. The `crates/burn-forja` crate implements this contract on top of forja-rs, and with it Burn programs run on its devices: see `docs/MIGRAR-DE-BURN.md`.
+Las features de `burn/Cargo.toml`. En forja-rs: `std`, `gpu`, `webgl`, `native` y `npu`, todas activas por defecto porque ninguna pide un SDK.	The features of `burn/Cargo.toml`. In forja-rs: `std`, `gpu`, `webgl`, `native` and `npu`, all enabled by default because none requires an SDK.
+CubeCL es el lenguaje de kernels de Burn. En forja-rs un kernel propio se da en Rust, WGSL y C: `custom::Kernel` y `Tensor::launch`	CubeCL is Burn's kernel language. In forja-rs a custom kernel is given in Rust, WGSL and C: `custom::Kernel` and `Tensor::launch`
+`Tensor::read_all` y `Tensor::read_all_async`: varios tensores con una sola espera	`Tensor::read_all` and `Tensor::read_all_async`: several tensors with a single wait
+`Tensor`	`Tensor`
+los operadores `+ - * /`	the `+ - * /` operators
+los operadores `+ - * /` con un `f32`	the `+ - * /` operators with an `f32`
+`Tensor::ln`	`Tensor::ln`
+`Tensor::argmax_axis`, `Tensor::argmin_axis`	`Tensor::argmax_axis`, `Tensor::argmin_axis`
+`Tensor::sum_axis`, `Tensor::mean_axis`, `Tensor::max_axis`, `Tensor::min_axis`, `Tensor::prod_axis`	`Tensor::sum_axis`, `Tensor::mean_axis`, `Tensor::max_axis`, `Tensor::min_axis`, `Tensor::prod_axis`
+`Tensor::sum_axes`, `Tensor::mean_axes`	`Tensor::sum_axes`, `Tensor::mean_axes`
+`Tensor::var_axes`	`Tensor::var_axes`
+`Tensor::sort`, que devuelve valores e índices	`Tensor::sort`, which returns values and indices
+`Tensor::topk`, que devuelve valores e índices	`Tensor::topk`, which returns values and indices
+`Tensor::take_along_axis`	`Tensor::take_along_axis`
+`Tensor::scatter_along_axis` y `Tensor::scatter_reduce`	`Tensor::scatter_along_axis` and `Tensor::scatter_reduce`
+`Tensor::take_axis`, con los índices en un tensor que no sale del dispositivo; `Tensor::index_select` con índices del host	`Tensor::take_axis`, with the indices in a tensor that does not leave the device; `Tensor::index_select` with host indices
+`Tensor::repeat`	`Tensor::repeat`
+`Tensor::eq`, `Tensor::ne`, `Tensor::gt`, `Tensor::ge`, `Tensor::lt`, `Tensor::le`	`Tensor::eq`, `Tensor::ne`, `Tensor::gt`, `Tensor::ge`, `Tensor::lt`, `Tensor::le`
+`Tensor::eq`, `Tensor::ne`, `Tensor::gt`, `Tensor::ge`, `Tensor::lt` y `Tensor::le` aceptan un número	`Tensor::eq`, `Tensor::ne`, `Tensor::gt`, `Tensor::ge`, `Tensor::lt` and `Tensor::le` accept a number
+`Tensor::masked_fill`, `Tensor::where_`	`Tensor::masked_fill`, `Tensor::where_`
+`Tensor::maximum`, `Tensor::minimum`	`Tensor::maximum`, `Tensor::minimum`
+`Tensor::clamp` con un límite infinito	`Tensor::clamp` with an infinite bound
+`Tensor::pow`	`Tensor::pow`
+`Tensor::pow` acepta un número; `Tensor::powf` es más rápido con bases no negativas	`Tensor::pow` accepts a number; `Tensor::powf` is faster with non-negative bases
+`Tensor::pow`, exacto con enteros	`Tensor::pow`, exact with integers
+`Tensor::transpose`	`Tensor::transpose`
+`Tensor::permute`	`Tensor::permute`
+`Tensor::reshape`	`Tensor::reshape`
+`Tensor::as_strided`	`Tensor::as_strided`
+`Tensor::grid_sample`	`Tensor::grid_sample`
+`Tensor::shape`	`Tensor::shape`
+`Tensor::to_dtype`	`Tensor::to_dtype`
+`Tensor::zeros`, `Tensor::ones` y `Tensor::full` con `x.shape()`	`Tensor::zeros`, `Tensor::ones` and `Tensor::full` with `x.shape()`
+`Tensor::from_vec`, `Tensor::from_i32`, `Tensor::from_bytes`	`Tensor::from_vec`, `Tensor::from_i32`, `Tensor::from_bytes`
+`Tensor::to_vec`, `Tensor::to_vec_i32`, `Tensor::to_bytes`	`Tensor::to_vec`, `Tensor::to_vec_i32`, `Tensor::to_bytes`
+`Tensor::to_vec_async`, `Tensor::item`, `Tensor::item_async`	`Tensor::to_vec_async`, `Tensor::item`, `Tensor::item_async`
+`attempt` alrededor de la lectura, o del tramo entero: convierte en `Error::OutOfMemory` o `Error::Device` los fallos del dispositivo	`attempt` around the read, or around the whole stretch: it turns device failures into `Error::OutOfMemory` or `Error::Device`
+`Tensor::try_to_vec_async`	`Tensor::try_to_vec_async`
+`Tensor::randn`, `Tensor::uniform`, con un `Rng` explícito	`Tensor::randn`, `Tensor::uniform`, with an explicit `Rng`
+`Tensor::requires_grad`	`Tensor::requires_grad`
+`Tensor::detach`	`Tensor::detach`
+`Tensor::is_tracked` y `Tensor::is_leaf`	`Tensor::is_tracked` and `Tensor::is_leaf`
+`Grads::get`, `Grads::remove`, `Grads::insert`	`Grads::get`, `Grads::remove`, `Grads::insert`
+`Tensor::checkpoint`: se elige el tramo a mano, no por operación	`Tensor::checkpoint`: you choose the stretch by hand, not per operation
+`Tensor::pad_mode`, `Tensor::pad` y `Tensor::pad_value`	`Tensor::pad_mode`, `Tensor::pad` and `Tensor::pad_value`
+`Tensor::slice` con `s!`; en un solo eje, `Tensor::narrow`	`Tensor::slice` with `s!`; on a single axis, `Tensor::narrow`
+`Tensor::take_axis`	`Tensor::take_axis`
+`Tensor::quantize_with` y `Tensor::quantize_dynamic` con un `QuantScheme`, para pesos y activaciones; dan un `Quantized`, no un `Tensor`	`Tensor::quantize_with` and `Tensor::quantize_dynamic` with a `QuantScheme`, for weights and activations; they give a `Quantized`, not a `Tensor`
+`Tensor::atan2`, `Tensor::hypot` y las demás, con el mismo nombre	`Tensor::atan2`, `Tensor::hypot` and the others, with the same name
+`Tensor::fmod`, `Tensor::remainder` (con un tensor o un número) y `Tensor::round_to`	`Tensor::fmod`, `Tensor::remainder` (with a tensor or a number) and `Tensor::round_to`
+los operadores `& | ^ ! << >>`, con un tensor o un `i32`	the `& | ^ ! << >>` operators, with a tensor or an `i32`
+los operadores `& | ^ !` sobre `Bool`; `Tensor::any`, `Tensor::all`, `Tensor::any_axis` y `Tensor::all_axis`	the `& | ^ !` operators on `Bool`; `Tensor::any`, `Tensor::all`, `Tensor::any_axis` and `Tensor::all_axis`
+`Tensor::is_nan`, `Tensor::is_inf`, `Tensor::is_finite`, `Tensor::is_close` y `Tensor::all_close`; contains_nan es `Tensor::is_nan` y `Tensor::any`	`Tensor::is_nan`, `Tensor::is_inf`, `Tensor::is_finite`, `Tensor::is_close` and `Tensor::all_close`; contains_nan is `Tensor::is_nan` and `Tensor::any`
+`Tensor::max`, `Tensor::max_axes`, `Tensor::nan_max`, `Tensor::nan_max_axis` y sus parejas; max_abs es `Tensor::abs` y el máximo	`Tensor::max`, `Tensor::max_axes`, `Tensor::nan_max`, `Tensor::nan_max_axis` and their counterparts; max_abs is `Tensor::abs` and the maximum
+`Tensor::max_with_indices` y `Tensor::min_with_indices`	`Tensor::max_with_indices` and `Tensor::min_with_indices`
+`Tensor::cummax`, `Tensor::cummin` y `Tensor::median` devuelven valores e índices; `Tensor::var`, `Tensor::var_mean` y `Tensor::cov` reciben la corrección (1 o 0)	`Tensor::cummax`, `Tensor::cummin` and `Tensor::median` return values and indices; `Tensor::var`, `Tensor::var_mean` and `Tensor::cov` take the correction (1 or 0)
+`Tensor::arange`, `Tensor::eye`, `Tensor::tril_mask`, `Tensor::triu_mask`, `Tensor::diag_mask`, `Tensor::cartesian_grid` y `Tensor::one_hot_fill`. En las máscaras de forja-rs es cierto lo que se conserva; en las de Burn, lo que se tapa	`Tensor::arange`, `Tensor::eye`, `Tensor::tril_mask`, `Tensor::triu_mask`, `Tensor::diag_mask`, `Tensor::cartesian_grid` and `Tensor::one_hot_fill`. In forja-rs masks, true is what is kept; in Burn masks, what is masked out
+`Tensor::argwhere`, `Tensor::nonzero`, `Tensor::mask_select`, `Tensor::mask_scatter` (con versión asíncrona), `Tensor::gather_nd` y `Tensor::scatter_nd`	`Tensor::argwhere`, `Tensor::nonzero`, `Tensor::mask_select`, `Tensor::mask_scatter` (with an async version), `Tensor::gather_nd` and `Tensor::scatter_nd`
+`Tensor::index_put`, con índices del host, `Tensor::slice_assign`, `Tensor::slice_fill` y `Tensor::index_axis`	`Tensor::index_put`, with host indices, `Tensor::slice_assign`, `Tensor::slice_fill` and `Tensor::index_axis`
+`Tensor::split`, `Tensor::split_sizes`, `Tensor::chunk`, `Tensor::iter_axis`, `Tensor::stack` y `Tensor::roll`; sum_dims_squeeze es `Tensor::sum_axes` y `Tensor::squeeze`	`Tensor::split`, `Tensor::split_sizes`, `Tensor::chunk`, `Tensor::iter_axis`, `Tensor::stack` and `Tensor::roll`; sum_dims_squeeze is `Tensor::sum_axes` and `Tensor::squeeze`
+`Tensor::categorical`, que sortea en el host	`Tensor::categorical`, which samples on the host
+`collective::all_gather`, `collective::all_reduce`, `collective::all_to_all`, `collective::broadcast` y `collective::reduce_scatter`, con gradientes; entre procesos, los métodos de `process::Group`	`collective::all_gather`, `collective::all_reduce`, `collective::all_to_all`, `collective::broadcast` and `collective::reduce_scatter`, with gradients; between processes, the methods of `process::Group`
+`Tensor::from_shards`, `Tensor::shards`, `Tensor::shard`, `Param::shard` y `Tensor::sharding`	`Tensor::from_shards`, `Tensor::shards`, `Tensor::shard`, `Param::shard` and `Tensor::sharding`
+no se marca cada tensor: `Group::reduce` y `DataParallel::reduce` suman los gradientes al terminar `backward`	tensors are not marked one by one: `Group::reduce` and `DataParallel::reduce` sum the gradients when `backward` finishes
+número interno de un tensor en la captura. En forja-rs las salidas son lo que devuelve la función que se captura	internal number of a tensor in the capture. In forja-rs the outputs are what the captured function returns
+los tensores de forja-rs son inmutables y se toman por referencia, así que no hay que sacar el valor para operar	forja-rs tensors are immutable and taken by reference, so there is no need to take the value out to operate
+paso a los tensores internos del backend; un kernel propio usa `Tensor::launch`	access to the backend's internal tensors; a custom kernel uses `Tensor::launch`
+tipos y traits que marcan la clase de tensor en compilación; en forja-rs el tipo es un valor, `DType`	types and traits that mark the kind of tensor at compile time; in forja-rs the type is a value, `DType`
+conversiones de argumentos; forja-rs toma `&[usize]` e `isize`	argument conversions; forja-rs takes `&[usize]` and `isize`
+acceso a los tensores internos de un backend de Burn	access to the internal tensors of a Burn backend
+piezas internas de CubeCL	internal pieces of CubeCL
+tipo de CubeCL para que la GPU elija precisión; en forja-rs se elige `F16`, `BF16` o `F32`	CubeCL type to let the GPU choose precision; in forja-rs you choose `F16`, `BF16` or `F32`
+con rango dinámico basta `assert_eq!(x.shape(), ..)`	with dynamic rank, `assert_eq!(x.shape(), ..)` is enough
+tipos del crate `half`; en un tensor, `DType::F16` y `DType::BF16`	types of the `half` crate; in a tensor, `DType::F16` and `DType::BF16`
+`Tensor::einsum`	`Tensor::einsum`
+`Grads`	`Grads`
+`Tensor::to_vec`	`Tensor::to_vec`
+`Tensor::iter_axis`	`Tensor::iter_axis`
+`PrintOptions` y `set_print_options`; se imprime con `{}`	`PrintOptions` and `set_print_options`; printed with `{}`
+`Tensor::closeness` da el porcentaje por tolerancia; `Tensor::is_close` recibe las dos sin valores por defecto	`Tensor::closeness` gives the percentage per tolerance; `Tensor::is_close` takes both without default values
+cada constructor de forja-rs toma el dispositivo, y el tipo sale de los datos (`Tensor::from_vec`, `Tensor::from_i32`, `Tensor::from_f64`, `Tensor::from_bytes`) o de `Tensor::to_dtype`	each forja-rs constructor takes the device, and the type comes from the data (`Tensor::from_vec`, `Tensor::from_i32`, `Tensor::from_f64`, `Tensor::from_bytes`) or from `Tensor::to_dtype`
+`Tensor::cartesian_grid` y `Tensor::meshgrid`, con `Tensor::stack` para juntarlas	`Tensor::cartesian_grid` and `Tensor::meshgrid`, with `Tensor::stack` to join them
+`Tensor::affine_grid`, también en 3D	`Tensor::affine_grid`, also in 3D
+`Tensor::gelu_erf` y `Tensor::gelu`: los nombres están al revés que en Burn	`Tensor::gelu_erf` and `Tensor::gelu`: the names are the reverse of Burn's
+`Tensor::clamp`	`Tensor::clamp`
+`Tensor::softplus` y `Tensor::softplus_with` (beta y umbral; el umbral se pasa como argumento, 20 en Burn)	`Tensor::softplus` and `Tensor::softplus_with` (beta and threshold; the threshold is passed as an argument, 20 in Burn)
+métodos de `Tensor` del mismo nombre (`Tensor::celu`, `Tensor::prelu`, `Tensor::shrink`, `Tensor::quiet_softmax`...)	`Tensor` methods of the same name (`Tensor::celu`, `Tensor::prelu`, `Tensor::shrink`, `Tensor::quiet_softmax`...)
+`Tensor::conv`, `Tensor::conv2d`	`Tensor::conv`, `Tensor::conv2d`
+`Tensor::conv_transpose`	`Tensor::conv_transpose`
+`Tensor::deform_conv`	`Tensor::deform_conv`
+`Tensor::avg_pool`	`Tensor::avg_pool`
+`Tensor::max_pool`	`Tensor::max_pool`
+`Tensor::max_pool_with_indices`	`Tensor::max_pool_with_indices`
+`Tensor::unfold`, `Tensor::fold`	`Tensor::unfold`, `Tensor::fold`
+`Tensor::matmul_t`	`Tensor::matmul_t`
+`Tensor::normalize`	`Tensor::normalize`
+`nn::BatchNorm`	`nn::BatchNorm`
+`Tensor::resize`, un eje por llamada, con más modos de coordenadas y antialias	`Tensor::resize`, one axis per call, with more coordinate modes and antialiasing
+`nn::attention` y `nn::attention_with` (`AttentionOptions`: `softcap`, `window`, `CausalAlignment`)	`nn::attention` and `nn::attention_with` (`AttentionOptions`: `softcap`, `window`, `CausalAlignment`)
+`nn::BatchCache` y `nn::attention_cached`: longitudes por fila y páginas; las longitudes se dan en el host	`nn::BatchCache` and `nn::attention_cached`: per-row lengths and pages; the lengths are given on the host
+`Tensor::adaptive_avg_pool`, un solo método para 1, 2 y 3 ejes	`Tensor::adaptive_avg_pool`, a single method for 1, 2 and 3 axes
+gradientes que forja-rs calcula dentro de `Tensor::backward`	gradients that forja-rs computes inside `Tensor::backward`
+cálculo de formas; en forja-rs lo hacen `ConvOptions` y `PoolOptions` por dentro	shape computation; in forja-rs `ConvOptions` and `PoolOptions` do it internally
+`CrossEntropy::forward_soft`	`CrossEntropy::forward_soft`
+`loss::Ctc`	`loss::Ctc`
+`QuantRange`, `QuantParams`, `QuantScheme::params` y `QuantScheme::range`	`QuantRange`, `QuantParams`, `QuantScheme::params` and `QuantScheme::range`
+`Device`	`Device`
+`Device::open` con `cuda:N`, `gpu:N` o `cpu`	`Device::open` with `cuda:N`, `gpu:N` or `cpu`
+`Device::list`	`Device::list`
+`Device::physical`, que junta por dirección PCI las API de cada tarjeta	`Device::physical`, which groups the APIs of each card by PCI address
+`Device::list`: `DeviceInfo` con tipo de hardware, controlador, arquitectura y dirección PCI	`Device::list`: `DeviceInfo` with hardware type, driver, architecture and PCI address
+`Device::computes`; todos los tipos se pueden guardar en todos los dispositivos	`Device::computes`; all types can be stored on all devices
+en forja-rs la derivación se activa en el tensor, con `Tensor::requires_grad`, no en el dispositivo	in forja-rs differentiation is enabled on the tensor, with `Tensor::requires_grad`, not on the device
+`Device::capture` crea el dispositivo que graba y `Graph::capture` devuelve el grafo de una función	`Device::capture` creates the recording device and `Graph::capture` returns the graph of a function
+tipo por defecto del dispositivo: es estado global, que cambia el resultado de código que no lo menciona. En forja-rs el tipo es el del tensor	default type of the device: it is global state, which changes the result of code that does not mention it. In forja-rs the type is that of the tensor
+`Device::sync`, `Device::flush`	`Device::sync`, `Device::flush`
+`Device::release_memory` devuelve los buffers libres; el contexto del driver sigue abierto hasta que acaba el programa	`Device::release_memory` returns the free buffers; the driver context stays open until the program ends
+separa los pesos de los trozos que Burn reparte de bloques grandes; en forja-rs cada tensor tiene su buffer	separates the weights from the pieces that Burn carves out of large blocks; in forja-rs each tensor has its own buffer
+memoria fijada para subir más deprisa: medido, `cuda:0` sube a 6,9 GB/s desde memoria corriente, cerca del límite del bus de esta máquina (PCIe 4.0 con 4 líneas, 7,9)	pinned memory to upload faster: measured, `cuda:0` uploads at 6.9 GB/s from ordinary memory, close to the bus limit of this machine (PCIe 4.0 with 4 lanes, 7.9)
+`Device::memory_usage` da lo usado, lo guardado y el máximo de este programa; `Device::free_memory`, lo que queda en el dispositivo	`Device::memory_usage` gives what this program has in use, what it has stored and the peak; `Device::free_memory`, what remains on the device
+`profile::Peaks::measure`: cálculo, memoria, y subida y bajada; entre dos dispositivos los datos pasan por el host	`profile::Peaks::measure`: compute, memory, and upload and download; between two devices the data goes through the host
+`Device::telemetry`	`Device::telemetry`
+`profile::Profile::run`	`profile::Profile::run`
+compilar los kernels sin ejecutarlos: basta un paso de calentamiento, y la caché en disco los guarda para los arranques siguientes	compiling the kernels without running them: one warm-up step is enough, and the disk cache keeps them for later startups
+`Rng::new`: el generador es un valor, no un estado del dispositivo	`Rng::new`: the generator is a value, not device state
+`Device::external`	`Device::external`
+paso a la pieza interna de Burn	access to Burn's internal piece
+`forja_remote::enable` y `Device::open` con el identificador remote:HOST:N, o `Host::connect` con `Options`	`forja_remote::enable` and `Device::open` with the identifier remote:HOST:N, or `Host::connect` with `Options`
+`Device::members`; se abre con `Device::sharded`	`Device::members`; opened with `Device::sharded`
+`backend::gpu::Gpu::from_wgpu` con `backend::gpu::Options`	`backend::gpu::Gpu::from_wgpu` with `backend::gpu::Options`
+`DeviceKind`, `DeviceInfo` y el identificador de texto	`DeviceKind`, `DeviceInfo` and the text identifier
+`Physical` y el campo `pci` de `DeviceInfo`	`Physical` and the `pci` field of `DeviceInfo`
+tipo por defecto del dispositivo, ver `Device::configure`	default type of the device, see `Device::configure`
+`backend::gpu::Options` (kernels por envío, bytes guardados y caché); la API gráfica la elige el programa al abrir su dispositivo de wgpu	`backend::gpu::Options` (kernels per submission, stored bytes and cache); the graphics API is chosen by the program when it opens its wgpu device
+`backend::gpu::Gpu::from_wgpu` calcula en un dispositivo de wgpu que ya abrió el programa, y `Tensor::wgpu_buffer` da el buffer de un tensor sin copiarlo	`backend::gpu::Gpu::from_wgpu` computes on a wgpu device that the program already opened, and `Tensor::wgpu_buffer` gives the buffer of a tensor without copying it
+`backend::cache`: un directorio con un archivo por programa y dispositivo, que se copia a otra máquina tal cual, y `backend::cache::prune`	`backend::cache`: a directory with one file per program and device, which can be copied to another machine as is, and `backend::cache::prune`
+guardar en disco las variantes elegidas midiendo, ver `autotune`	saving to disk the variants chosen by measuring, see `autotune`
+`profile::Profile` y `profile::Report`, siempre con el reloj del dispositivo	`profile::Profile` and `profile::Report`, always with the device clock
+compilar sin ejecutar, ver `Device::mode`	compiling without running, see `Device::mode`
+`Host`, `Options` y `Server`, del crate forja-remote	`Host`, `Options` and `Server`, from the forja-remote crate
+`Device::sharded` recibe la lista de dispositivos, `Device::refuse_gathers` prohíbe reunir, y `DataParallel` lleva la suma de gradientes	`Device::sharded` takes the list of devices, `Device::refuse_gathers` forbids gathering, and `DataParallel` handles the gradient sum
+`Graph::capture` graba y `Session` repite; falta lanzar el tramo de una vez, como los grafos de CUDA	`Graph::capture` records and `Session` replays; launching the stretch all at once, like CUDA graphs, is missing
+`DType`, con más tipos	`DType`, with more types
+`Flex32` es de CubeCL; los cuantizados son tipos normales en forja-rs y el resto son consultas sobre el `enum`	`Flex32` is from CubeCL; quantized types are normal types in forja-rs and the rest are queries on the `enum`
+`DType::F64`, `DType::I64` y `DType::U64`; las operaciones calculan en ellos en CPU y NPU, y en 32 bits en GPU: ver `Device::computes`	`DType::F64`, `DType::I64` and `DType::U64`; operations compute in them on CPU and NPU, and in 32 bits on GPU: see `Device::computes`
+subconjuntos de `DType` para distinguirlos en compilación	subsets of `DType` to tell them apart at compile time
+vectores de 32 o 64 bits, o bytes, con `Tensor::from_vec`, `Tensor::from_f64`, `Tensor::to_vec`, `Tensor::to_vec_f64`, `Tensor::from_bytes`	vectors of 32 or 64 bits, or bytes, with `Tensor::from_vec`, `Tensor::from_f64`, `Tensor::to_vec`, `Tensor::to_vec_f64`, `Tensor::from_bytes`
+`Tolerance`, `Tensor::check_close`, `Tensor::assert_close` y `Tensor::assert_within`	`Tolerance`, `Tensor::check_close`, `Tensor::assert_close` and `Tensor::assert_within`
+errores de operaciones que en forja-rs son `panic!` o no existen; ver `ExecutionError`	errors of operations that in forja-rs are `panic!` or do not exist; see `ExecutionError`
+`Error::OutOfMemory` y `Error::Device`, con `attempt`	`Error::OutOfMemory` and `Error::Device`, with `attempt`
+configuración global desde un archivo; forja-rs no tiene estado global que configurar	global configuration from a file; forja-rs has no global state to configure
+`Tensor::uniform`, `Tensor::randn`, `Tensor::normal` y `Tensor::bernoulli`	`Tensor::uniform`, `Tensor::randn`, `Tensor::normal` and `Tensor::bernoulli`
+`Rng`, que se guarda con `Rng::state`	`Rng`, which is saved with `Rng::state`
+conversión genérica de números; forja-rs usa `f32`, `i32` y bytes	generic number conversion; forja-rs uses `f32`, `i32` and bytes
+los parámetros se identifican por su nombre	parameters are identified by their name
+contenedor interno de gradientes; `Grads`	internal gradient container; `Grads`
+`download::download` de forja-data: a un fichero, con barra de progreso en un terminal y SHA-256	`download::download` from forja-data: to a file, with a progress bar on a terminal and SHA-256
+`nn::AttentionOptions` y `nn::CausalAlignment`	`nn::AttentionOptions` and `nn::CausalAlignment`
+`PoolOptions`	`PoolOptions`
+`ConvOptions`, con relleno distinto a cada lado	`ConvOptions`, with different padding on each side
+los argumentos de `Tensor::unfold`	the arguments of `Tensor::unfold`
+`GridMode`, `GridPadding`; además, cúbico	`GridMode`, `GridPadding`; also, cubic
+`Coordinates`, con 6 modos	`Coordinates`, with 6 modes
+`Interpolation`; el Lanczos de Burn es `Interpolation::Lanczos` con `exclude_outside`	`Interpolation`; Burn's Lanczos is `Interpolation::Lanczos` with `exclude_outside`
+`Interpolation::Cubic`, `Interpolation::Linear`, `Nearest::Floor`, `Nearest::RoundPreferCeil`	`Interpolation::Cubic`, `Interpolation::Linear`, `Nearest::Floor`, `Nearest::RoundPreferCeil`
+`Resize` y los argumentos de `Tensor::resize`	`Resize` and the arguments of `Tensor::resize`
+`ScatterReduce`, que además tiene la media	`ScatterReduce`, which also has the mean
+`PadMode`, que además tiene `Circular`	`PadMode`, which also has `Circular`
+`Slice` y `s!`	`Slice` and `s!`
+`Tensor::arange` recibe inicio, fin y paso	`Tensor::arange` takes start, end and step
+formas de CubeCL; en forja-rs una forma es `&[usize]`	CubeCL shapes; in forja-rs a shape is `&[usize]`
+`Sharding` (`Whole`, `Split`, `Shared` y `Sum`), `collective::Combine`, `Tensor::from_shards` y `Device::exchanged`	`Sharding` (`Whole`, `Split`, `Shared` and `Sum`), `collective::Combine`, `Tensor::from_shards` and `Device::exchanged`
+`QuantScheme` con `Granularity` (tensor, eje o bloques de cualquier forma), tipo de los códigos y de la escala, y `Calibration`. Un nivel de escalas; los dos de NVFP4 están en `BlockFormat`	`QuantScheme` with `Granularity` (tensor, axis or blocks of any shape), type of the codes and of the scale, and `Calibration`. One level of scales; the two of NVFP4 are in `BlockFormat`
+dicen si el resultado de operar con un tensor cuantizado sale cuantizado. En forja-rs siempre sale en `F32`, como con el valor por defecto de Burn	they say whether the result of operating with a quantized tensor comes out quantized. In forja-rs it always comes out in `F32`, as with Burn's default value
+disposición en memoria de los cuantizados de Burn; la de forja-rs es la de cada formato	memory layout of Burn's quantized types; that of forja-rs is that of each format
+`nn::Module`: se implementa a mano con `forward` y `params`, sin `derive`	`nn::Module`: implemented by hand with `forward` and `params`, without `derive`
+`Module::params` y `Param::set`	`Module::params` and `Param::set`
+`io::save_params`, `io::load_params`	`io::save_params`, `io::load_params`
+`io::Remap::include` sobre `Module::params`, y `io::Remap::apply` antes de guardar	`io::Remap::include` over `Module::params`, and `io::Remap::apply` before saving
+métodos `to_device`, `devices` y `num_params` de `ModuleExt`; fork es crear otro modelo en el dispositivo y `copy_params_from`	`to_device`, `devices` and `num_params` methods of `ModuleExt`; fork is creating another model on the device and `copy_params_from`
+`ModuleExt` (`freeze`, `unfreeze`, `set_require_grad_group`...): el parámetro congelado no recibe gradiente	`ModuleExt` (`freeze`, `unfreeze`, `set_require_grad_group`...): a frozen parameter receives no gradient
+métodos `train` y `eval` de `ModuleExt`, para todas las capas a la vez	`train` and `eval` methods of `ModuleExt`, for all layers at once
+`nn::Quantizer`, con `Quantizer::group` para elegir por nombre; también redondea las entradas de las capas, al vuelo o con escalas calibradas	`nn::Quantizer`, with `Quantizer::group` to select by name; it also rounds the layer inputs, on the fly or with calibrated scales
+`nn::apply_lora` con `LoraConfig` (grupo de nombres y `quantize`) en `Linear`, `Conv`, `Conv2d` y `Embedding`	`nn::apply_lora` with `LoraConfig` (name group and `quantize`) on `Linear`, `Conv`, `Conv2d` and `Embedding`
+`nn::Reparameterized`, que envuelve el modelo	`nn::Reparameterized`, which wraps the model
+los parámetros de forja-rs se crean al construir la capa, no al usarlos	forja-rs parameters are created when the layer is built, not when it is used
+`nn::Lora`, `nn::LoraConfig` (rango, `std`, grupo de nombres, `quantize`) y `nn::LoraTarget`	`nn::Lora`, `nn::LoraConfig` (rank, `std`, name group, `quantize`) and `nn::LoraTarget`
+`nn::Reparameterization` y `nn::Reparameterized`	`nn::Reparameterization` and `nn::Reparameterized`
+`ModuleExt::summary`, `Module::kind` y `Module::settings`	`ModuleExt::summary`, `Module::kind` and `Module::settings`
+`ModuleExt::visit` recorre las capas con su ruta y clase; para cambiar parámetros, `Module::params` con `Param::set` o `Param::convert`	`ModuleExt::visit` walks the layers with their path and class; to change parameters, `Module::params` with `Param::set` or `Param::convert`
+la macro `config!` (JSON con `to_json`, `from_json`, `save` y `load`); los errores son `Error::Format`	the `config!` macro (JSON with `to_json`, `from_json`, `save` and `load`); errors are `Error::Format`
+`nn::Param`	`nn::Param`
+`Param::new`, `Param::get`	`Param::new`, `Param::get`
+`Param::set`	`Param::set`
+`Param::set_require_grad`	`Param::set_require_grad`
+`Linear::lora`	`Linear::lora`
+`nn::Reparameterized`	`nn::Reparameterized`
+inicialización diferida: en forja-rs los parámetros existen desde el principio	lazy initialization: in forja-rs parameters exist from the start
+se identifican por nombre	identified by name
+`io::Remap::map` al cargar (`io::Remap::load`) y antes de guardar (`io::Remap::apply`); no va unido al parámetro	`io::Remap::map` when loading (`io::Remap::load`) and before saving (`io::Remap::apply`); it is not attached to the parameter
+piezas del `derive` de Burn	pieces of Burn's `derive`
+un `Param` fuera del optimizador, como `BatchNorm::running_mean`	a `Param` outside the optimizer, like `BatchNorm::running_mean`
+`nn::ParamGroup`: por nombre (`ParamGroup::names`), por partes del nombre (`ParamGroup::containing`), por patrón con `*` (`ParamGroup::glob`), por función (`ParamGroup::matching`) y por identidad (`ParamGroup::of`, `ParamGroup::params`), con `ParamGroup::or` y `ParamGroup::except`	`nn::ParamGroup`: by name (`ParamGroup::names`), by parts of the name (`ParamGroup::containing`), by pattern with `*` (`ParamGroup::glob`), by function (`ParamGroup::matching`) and by identity (`ParamGroup::of`, `ParamGroup::params`), with `ParamGroup::or` and `ParamGroup::except`
+forja-rs no compila expresiones regulares: `ParamGroup::matching` recibe la función que las evalúa	forja-rs does not compile regular expressions: `ParamGroup::matching` takes the function that evaluates them
+`nn::Quantizer`	`nn::Quantizer`
+`io::load_params`, y `io::Remap::allow_partial` si faltan o sobran claves	`io::load_params`, and `io::Remap::allow_partial` if keys are missing or left over
+`io::from_bytes`, `io::to_bytes`, `io::load`, `io::save`; al cargar se convierte al tipo del parámetro	`io::from_bytes`, `io::to_bytes`, `io::load`, `io::save`; on load it converts to the parameter's type
+`io::Remap::keep_file_dtype`; sin él se convierte al tipo del parámetro	`io::Remap::keep_file_dtype`; without it, it converts to the parameter's type
+un solo `DataLoader`, con `num_workers` 0 o más; el orden no depende del número de hilos	a single `DataLoader`, with `num_workers` 0 or more; the order does not depend on the number of threads
+`DataLoader::to_device`, `DataLoader::slice`, `DataLoader::num_items`, `DataLoader::epoch_items`, `DataLoader::iter`	`DataLoader::to_device`, `DataLoader::slice`, `DataLoader::num_items`, `DataLoader::epoch_items`, `DataLoader::iter`
+`split_loader`	`split_loader`
+`DataLoaderBuilder::device` y `DataLoader::builder`	`DataLoaderBuilder::device` and `DataLoader::builder`
+`DataLoaderBuilder::prefetch`	`DataLoaderBuilder::prefetch`
+`Progress` con `items` y `total`, que aquí se sabe de antemano	`Progress` with `items` and `total`, which here is known in advance
+`Batches`, con `Batches::progress`	`Batches`, with `Batches::progress`
+`DataLoaderBuilder::strategy`, que corta los índices de la época en lotes; lo fijo es `batch_size` y `drop_last`	`DataLoaderBuilder::strategy`, which cuts the indices of the epoch into batches; the fixed options are `batch_size` and `drop_last`
+mensajes internos entre los hilos de Burn	internal messages between Burn's threads
+`parallel::Pipeline`, con una función por parte en lugar de un trait por tipo de capa: `Pipeline::run` para inferencia y `Pipeline::backward` para entrenar. `placement::Placement` y `placement::Blocks` colocan los bloques según la memoria, y `parallel::Order` y `parallel::Pass` dan el orden. Sin tubería basta `Tensor::to_device` entre capas	`parallel::Pipeline`, with one function per part instead of one trait per layer type: `Pipeline::run` for inference and `Pipeline::backward` for training. `placement::Placement` and `placement::Blocks` place the blocks according to memory, and `parallel::Order` and `parallel::Pass` give the order. Without a pipeline, `Tensor::to_device` between layers is enough
+nombres que Burn reexporta para sus macros y extensiones	names that Burn re-exports for its macros and extensions
+el método de `Tensor` del mismo nombre; no hay una capa para cada activación	the `Tensor` method of the same name; there is no layer for each activation
+`Tensor::gelu_erf` y, aproximada, `Tensor::gelu`	`Tensor::gelu_erf` and, approximated, `Tensor::gelu`
+`Activation::Softplus`	`Activation::Softplus`
+variantes de `nn::Activation`; con pesos o azar, `nn::PRelu` y `nn::RRelu`	variants of `nn::Activation`; with weights or randomness, `nn::PRelu` and `nn::RRelu`
+`nn::SwiGlu`	`nn::SwiGlu`
+`nn::Activation`, `nn::Normalization` y `nn::NormKind`, legibles desde `config!`	`nn::Activation`, `nn::Normalization` and `nn::NormKind`, readable from `config!`
+`nn::Init`: las mismas distribuciones y además normal truncada	`nn::Init`: the same distributions and also truncated normal
+`Param::new` con `Tensor::full`, `Tensor::randn`, `Tensor::ones`, `Tensor::uniform` o `Tensor::zeros`	`Param::new` with `Tensor::full`, `Tensor::randn`, `Tensor::ones`, `Tensor::uniform` or `Tensor::zeros`
+se aplica a la capa ya creada con `Init::apply` o `Init::apply_to`; sin eso, la inicialización de PyTorch	applied to the already created layer with `Init::apply` or `Init::apply_to`; without that, PyTorch's initialization
+`loss::Reduction`; Auto es la media, salvo en `kl_div`, donde es `Reduction::BatchMean`. La media por ejes, con `Tensor::mean_axes` sobre `Reduction::None`	`loss::Reduction`; Auto is the mean, except in `kl_div`, where it is `Reduction::BatchMean`. The mean over axes, with `Tensor::mean_axes` on `Reduction::None`
+`loss::CrossEntropy`: suavizado, pesos y clases ignoradas (pad_tokens e ignore_index van juntas en `ignore`), también en imágenes; de probabilidades en vez de logits, `CrossEntropy::nll` de su logaritmo	`loss::CrossEntropy`: smoothing, weights and ignored classes (pad_tokens and ignore_index go together in `ignore`), also for images; from probabilities instead of logits, `CrossEntropy::nll` of their logarithm
+`loss::bce`, `loss::bce_with_logits` y `loss::smooth_labels`. Con varias clases Burn reparte el suavizado entre todas; aquí se elige con `classes`	`loss::bce`, `loss::bce_with_logits` and `loss::smooth_labels`. With several classes Burn splits the smoothing among all of them; here you choose it with `classes`
+`loss::Rnnt`	`loss::Rnnt`
+`loss::mse`, y `Tensor::mse` para la media	`loss::mse`, and `Tensor::mse` for the mean
+`loss::lp`	`loss::lp`
+`loss::huber`	`loss::huber`
+`loss::smooth_l1`	`loss::smooth_l1`
+`loss::gaussian_nll`; una varianza menor que `eps` conserva su gradiente, como en PyTorch	`loss::gaussian_nll`; a variance smaller than `eps` keeps its gradient, as in PyTorch
+`loss::poisson_nll`	`loss::poisson_nll`
+`loss::kl_div`	`loss::kl_div`
+`loss::hinge_embedding`	`loss::hinge_embedding`
+`loss::margin_ranking`	`loss::margin_ranking`
+`loss::multi_margin`	`loss::multi_margin`
+`loss::soft_margin`	`loss::soft_margin`
+`loss::triplet_margin`; suma 1e-6 a las diferencias, como PyTorch, y Burn no	`loss::triplet_margin`; it adds 1e-6 to the differences, like PyTorch, and Burn does not
+`loss::cosine_embedding`	`loss::cosine_embedding`
+`nn::MultiHeadAttention` y `nn::Masks`; en las máscaras de forja-rs true es visible, al revés que en Burn	`nn::MultiHeadAttention` and `nn::Masks`; in forja-rs masks true is visible, the reverse of Burn
+`nn::MultiHeadAttention::with_sizes`, `MultiHeadAttention::cross` y `nn::CrossCache`	`nn::MultiHeadAttention::with_sizes`, `MultiHeadAttention::cross` and `nn::CrossCache`
+`nn::KvCache` (propia) y `nn::CrossCache` (cruzada)	`nn::KvCache` (self) and `nn::CrossCache` (cross)
+`nn::KvCache`	`nn::KvCache`
+`nn::padding_mask`, `nn::SeqLength` y `nn::autoregressive_mask`; true es visible	`nn::padding_mask`, `nn::SeqLength` and `nn::autoregressive_mask`; true is visible
+`nn::PositionalEncoding` y `nn::sinusoids`	`nn::PositionalEncoding` and `nn::sinusoids`
+`nn::Rope`, con las posiciones como argumento en vez de una tabla de tamaño fijo	`nn::Rope`, with the positions as an argument instead of a fixed-size table
+`nn::TransformerEncoder`, `nn::TransformerEncoderLayer`, `nn::FeedForward` y `nn::TransformerConfig`	`nn::TransformerEncoder`, `nn::TransformerEncoderLayer`, `nn::FeedForward` and `nn::TransformerConfig`
+`TransformerEncoder::cache` (un `KvCache` por capa) y `TransformerEncoder::step`	`TransformerEncoder::cache` (one `KvCache` per layer) and `TransformerEncoder::step`
+`nn::TransformerDecoder`, `nn::TransformerDecoderLayer`, `nn::DecoderCache` y `TransformerDecoder::step`	`nn::TransformerDecoder`, `nn::TransformerDecoderLayer`, `nn::DecoderCache` and `TransformerDecoder::step`
+`nn::Conv`, `nn::Conv2d`	`nn::Conv`, `nn::Conv2d`
+`nn::ConvTranspose`	`nn::ConvTranspose`
+`nn::DeformConv2d`	`nn::DeformConv2d`
+`ConvOptions::padding`; Same con `ConvOptions::same` y Valid sin relleno	`ConvOptions::padding`; Same with `ConvOptions::same` and Valid without padding
+`ConvOptions::padding`	`ConvOptions::padding`
+`Tensor::avg_pool` con `PoolOptions`	`Tensor::avg_pool` with `PoolOptions`
+`Tensor::max_pool` con `PoolOptions`	`Tensor::max_pool` with `PoolOptions`
+`nn::LpPool` y `Tensor::lp_pool`	`nn::LpPool` and `Tensor::lp_pool`
+`nn::AdaptiveAvgPool`	`nn::AdaptiveAvgPool`
+`Tensor::fold`, `Tensor::unfold`	`Tensor::fold`, `Tensor::unfold`
+`Tensor::resize`, un eje por llamada	`Tensor::resize`, one axis per call
+`Interpolation::Cubic`, `Interpolation::Linear`, `Interpolation::Nearest`	`Interpolation::Cubic`, `Interpolation::Linear`, `Interpolation::Nearest`
+`nn::PixelShuffle`, `nn::PixelUnshuffle` y los métodos de `Tensor`	`nn::PixelShuffle`, `nn::PixelUnshuffle` and the `Tensor` methods
+`nn::CosineSimilarity` y `nn::PairwiseDistance`	`nn::CosineSimilarity` and `nn::PairwiseDistance`
+`nn::Linear`	`nn::Linear`
+forja-rs guarda siempre `[salida, entrada]`, como PyTorch	forja-rs always stores `[salida, entrada]`, like PyTorch
+`nn::Embedding`: `lookup` con un tensor de índices, `forward` con índices del host	`nn::Embedding`: `lookup` with a tensor of indices, `forward` with host indices
+`nn::dropout`, con un `Rng` explícito	`nn::dropout`, with an explicit `Rng`
+`nn::GaussianNoise`	`nn::GaussianNoise`
+con `struct` normales basta no llamar a la capa	with normal `struct`s it is enough not to call the layer
+`nn::GroupNorm`; sin parámetros, `nn::group_norm`	`nn::GroupNorm`; without parameters, `nn::group_norm`
+`nn::GroupNorm` con un grupo por canal	`nn::GroupNorm` with one group per channel
+`nn::LayerNorm`	`nn::LayerNorm`
+`LayerNorm::without_bias`	`LayerNorm::without_bias`
+`nn::LocalResponseNorm`, con la ventana de PyTorch (con tamaño par difiere de Burn en un canal)	`nn::LocalResponseNorm`, with PyTorch's window (with an even size it differs from Burn by one channel)
+`nn::RmsNorm`	`nn::RmsNorm`
+`nn::Lstm`: estado inicial con `run_from`, y recorte, activaciones e `input_forget` en `CellOptions`	`nn::Lstm`: initial state with `run_from`, and clipping, activations and `input_forget` in `CellOptions`
+los tensores `h` y `c` de `nn::lstm`	the `h` and `c` tensors of `nn::lstm`
+`nn::Gru`, de varias capas y bidireccional	`nn::Gru`, multi-layer and bidirectional
+`nn::Rnn`, de varias capas y bidireccional	`nn::Rnn`, multi-layer and bidirectional
+pieza interna de las capas recurrentes de Burn	internal piece of Burn's recurrent layers
+alias de tipos	type alias
+`optim::clip_grad_norm`, `optim::clip_grad_norm_each`, `optim::clip_grad_value`	`optim::clip_grad_norm`, `optim::clip_grad_norm_each`, `optim::clip_grad_value`
+`optim::clip_grad_norm_each`	`optim::clip_grad_norm_each`
+`optim::clip_grad_norm`, `optim::clip_grad_value`	`optim::clip_grad_norm`, `optim::clip_grad_value`
+`Schedule`, una función del paso sin estado que guardar	`Schedule`, a function of the step with no state to save
+`Schedule::Product`, `Schedule::Sum`, `Schedule::Mean`, `Schedule::Noam`	`Schedule::Product`, `Schedule::Sum`, `Schedule::Mean`, `Schedule::Noam`
+`Schedule::Constant`, `Schedule::Cosine`, `Schedule::Exponential`, `Schedule::Linear`, `Schedule::Step`, `Schedule::Then`	`Schedule::Constant`, `Schedule::Cosine`, `Schedule::Exponential`, `Schedule::Linear`, `Schedule::Step`, `Schedule::Then`
+un planificador sin estado no tiene nada que guardar	a stateless scheduler has nothing to save
+`Schedule::Product`, `Schedule::Sum`, `Schedule::Mean`; el producto multiplica los factores de los planificadores por la tasa base	`Schedule::Product`, `Schedule::Sum`, `Schedule::Mean`; the product multiplies the scheduler factors by the base rate
+`Schedule::Noam`, con la tasa base como factor	`Schedule::Noam`, with the base rate as a factor
+un `Schedule` por grupo: `Groups::group_mut` y su `Optimizer::set_lr`	one `Schedule` per group: `Groups::group_mut` and its `Optimizer::set_lr`
+`Sgd` con `Sgd::momentum`, `Sgd::dampening`, `Sgd::nesterov` y `Sgd::weight_decay`, como el SGD de PyTorch	`Sgd` with `Sgd::momentum`, `Sgd::dampening`, `Sgd::nesterov` and `Sgd::weight_decay`, like PyTorch's SGD
+`AdamW` con `AdamW::amsgrad` y el decaimiento cauto `AdamW::cautious`	`AdamW` with `AdamW::amsgrad` and the cautious decay `AdamW::cautious`
+`Adam` con `Adam::weight_decay` y `Adam::amsgrad`	`Adam` with `Adam::weight_decay` and `Adam::amsgrad`
+el campo `weight_decay` de `Sgd`, `Adam`, `AdaGrad` y `RmsProp`, que suma al gradiente el peso por ese factor	the `weight_decay` field of `Sgd`, `Adam`, `AdaGrad` and `RmsProp`, which adds to the gradient the weight times that factor
+`Adafactor`, como el de transformers; su decaimiento de pesos usa la tasa escalada y el de Burn usa `lr`	`Adafactor`, like that of transformers; its weight decay uses the scaled rate and Burn's uses `lr`
+`AdaGrad`	`AdaGrad`
+`Adan`	`Adan`
+`Lamb`	`Lamb`
+`Lbfgs`: `Lbfgs::minimize` con `Lbfgs::strong_wolfe`, y `Optimizer::step` para una iteración por lote	`Lbfgs`: `Lbfgs::minimize` with `Lbfgs::strong_wolfe`, and `Optimizer::step` for one iteration per batch
+`Lion`	`Lion`
+`Muon` y `MuonLr`; la iteración de Newton-Schulz va en `f32`	`Muon` and `MuonLr`; the Newton-Schulz iteration runs in `f32`
+`RmsProp` con `RmsProp::momentum` y `RmsProp::centered`	`RmsProp` with `RmsProp::momentum` and `RmsProp::centered`
+el trait `optim::Optimizer`	the `optim::Optimizer` trait
+`Groups`, con `Optimizer::state`, `Optimizer::load_state` e `io::save_checkpoint`; cada grupo recorta lo suyo con `optim::clip_grad_norm` sobre sus parámetros	`Groups`, with `Optimizer::state`, `Optimizer::load_state` and `io::save_checkpoint`; each group clips its own with `optim::clip_grad_norm` over its parameters
+`master_weights` y `state_dtype` de cada optimizador; sin ellos el paso se redondea al tipo del parámetro	`master_weights` and `state_dtype` of each optimizer; without them the step is rounded to the parameter's type
+`state_dtype` guarda las estadísticas en un tipo flotante, el mismo para todas; falta guardarlas cuantizadas y elegir un tipo por estadística	`state_dtype` stores the statistics in a floating-point type, the same for all; storing them quantized and choosing one type per statistic is missing
+`Grads`, con `Grads::add` y `Grads::scale` para acumular	`Grads`, with `Grads::add` and `Grads::scale` to accumulate
+`Grads::to_device`; el estado del optimizador sigue a su parámetro en el paso siguiente	`Grads::to_device`; the optimizer state follows its parameter on the next step
+`Optimizer::step` acepta en un mismo `Grads` gradientes de varios dispositivos, y cada parámetro da el paso en el suyo	`Optimizer::step` accepts gradients from several devices in the same `Grads`, and each parameter takes the step on its own
+`Pipeline::backward`	`Pipeline::backward`
+cómo guarda Burn el estado de un optimizador; en forja-rs es `Optimizer::state`	how Burn saves the state of an optimizer; in forja-rs it is `Optimizer::state`
+`format_float`, que además escribe 0 sin exponente y pasa a notación científica desde 10 millones	`format_float`, which also writes 0 without an exponent and switches to scientific notation from 10 million
+`Training`; `Learner` da un paso y `Training` el entrenamiento entero	`Training`; `Learner` takes one step and `Training` does the whole training
+`Tensor::checkpoint`, en las capas que elija el modelo	`Tensor::checkpoint`, in the layers the model chooses
+`Learner::new` acepta un `DataParallel`, y `Learner::shares` reparte el lote	`Learner::new` accepts a `DataParallel`, and `Learner::shares` splits the batch
+`Learner::schedule`, `Learner::plateau` y `Learner::rates`; lo que guardan va en el checkpoint	`Learner::schedule`, `Learner::plateau` and `Learner::rates`; what they save goes in the checkpoint
+`Step`: el mismo método entrena y valida, y un modelo puede tener uno por cada tipo de lote	`Step`: the same method trains and validates, and a model can have one for each batch type
+`Step::step` devuelve la salida, y `Learner::backward` calcula los gradientes de su pérdida	`Step::step` returns the output, and `Learner::backward` computes the gradients of its loss
+`Learner::edit_grads` antes del paso; la tasa está en `Context::lr`	`Learner::edit_grads` before the step; the rate is in `Context::lr`
+`DataLoader`; `DataLoader::shard` lo corta para varios dispositivos	`DataLoader`; `DataLoader::shard` cuts it for several devices
+`Report`, con el `History` de todas las épocas, que se imprime como tabla y se lee de la carpeta con `History::read`	`Report`, with the `History` of all epochs, which is printed as a table and read from the folder with `History::read`
+`Interrupter::reason`	`Interrupter::reason`
+`Evaluator`, con un nombre por conjunto de prueba	`Evaluator`, with one name per test set
+`Learner::save`, `Learner::load` y `checkpoint_path`: un solo archivo safetensors con modelo, optimizador, planificador, datos, métricas y generadores de dropout	`Learner::save`, `Learner::load` and `checkpoint_path`: a single safetensors file with model, optimizer, scheduler, data, metrics and dropout generators
+`Training` escribe cada checkpoint en otro hilo	`Training` writes each checkpoint on another thread
+`Keep`, que dice qué épocas conservar	`Keep`, which says which epochs to keep
+`KeepLast` y `KeepBest`; además `KeepEvery` y `KeepAll`	`KeepLast` and `KeepBest`; also `KeepEvery` and `KeepAll`
+una tupla de `Keep`: se conserva lo que quiera cualquiera de ellas	a tuple of `Keep`: whatever any of them wants is kept
+`StopRule`	`StopRule`
+`NoImprovement`, con `NoImprovement::warmup`	`NoImprovement`, with `NoImprovement::warmup`
+un solo `Error`	a single `Error`
+`Failure`, uno por dispositivo en `Error::Step`	`Failure`, one per device in `Error::Step`
+`Learner::new` acepta un `DataParallel`; las métricas reciben cada trozo del lote	`Learner::new` accepts a `DataParallel`; the metrics receive each piece of the batch
+`Training::metric`, `Training::metric_train`, `Training::metric_valid` y `Evaluator::metric`, una llamada por métrica	`Training::metric`, `Training::metric_train`, `Training::metric_valid` and `Evaluator::metric`, one call per metric
+`Context`	`Context`
+`Metric::unit` y `Metric::higher_is_better`, que `Info` reúne	`Metric::unit` and `Metric::higher_is_better`, which `Info` gathers
+`Reading`, y `Metric::text` para lo que no es un número	`Reading`, and `Metric::text` for what is not a number
+`Mean`; `Metric::value` y `Metric::running` dan el valor de la época y el que se enseña a mitad	`Mean`; `Metric::value` and `Metric::running` give the epoch value and the one shown midway
+una métrica guarda los tensores que recibe en `Metric::update` y calcula en `Metric::value`	a metric keeps the tensors it receives in `Metric::update` and computes in `Metric::value`
+el nombre de la métrica, que no se puede repetir	the name of the metric, which cannot be repeated
+`Loss` y `LearningRate`	`Loss` and `LearningRate`
+`History::value` da la media de la época y `Info::higher_is_better` el sentido	`History::value` gives the epoch mean and `Info::higher_is_better` the direction
+`History::best`, `History::value` y `History::last`	`History::best`, `History::value` and `History::last`
+`Event`, con `Position`, `BatchRow` y `Running`	`Event`, with `Position`, `BatchRow` and `Running`
+`Observer`, un trait con un método	`Observer`, a trait with one method
+`FileLogger`: dos tablas, por época y por lote, y un registro de texto	`FileLogger`: two tables, per epoch and per batch, and a text log
+`MemoryLogger`	`MemoryLogger`
+`Plain`, la salida sin terminal; con la feature `tui` y un terminal se usa el panel	`Plain`, the output without a terminal; with the `tui` feature and a terminal the dashboard is used
+`Tui`	`Tui`
+`Metric::measure` deja los valores en el dispositivo y muchos lotes se leen juntos	`Metric::measure` leaves the values on the device and many batches are read together
+escribir unas líneas unas pocas veces por segundo no frena el entrenamiento; un `Observer` propio puede abrir su hilo	writing a few lines a few times per second does not slow down training; a custom `Observer` can start its own thread
+el hilo que calcula las métricas de Burn; en forja-rs se leen por grupos en el del entrenamiento	the thread that computes Burn's metrics; in forja-rs they are read in groups on the training thread
+tipos internos que atan los genéricos de Burn	internal types that tie Burn's generics together
+cambiar el bucle por dentro; en forja-rs se escribe otro con `Learner::step` o con `Learner::backward` y `Learner::update`	changing the loop from inside; in forja-rs you write another one with `Learner::step` or with `Learner::backward` and `Learner::update`
+instala un registro global de `tracing`; forja-rs no usa ninguno	installs a global `tracing` logger; forja-rs uses none
+`Learner::processes` entrena entre procesos, `DataParallel::spread` reparte los parámetros del optimizador, y con `Param::shard` los gradientes y el estado salen ya repartidos	`Learner::processes` trains across processes, `DataParallel::spread` splits the optimizer's parameters, and with `Param::shard` the gradients and the state come out already split
+`Accuracy`, de forja-train	`Accuracy`, from forja-train
+`TopKAccuracy`, del crate forja-metrics, con `ClassInput`; cada métrica de ese crate es una `Metric` de forja-train	`TopKAccuracy`, from the forja-metrics crate, with `ClassInput`; each metric of that crate is a forja-train `Metric`
+`ClassScore`; la decisión es `Decision` y las entradas `ClassInput`	`ClassScore`; the decision is `Decision` and the inputs `ClassInput`
+`ClassInput`, `ClassScore` y `Average`	`ClassInput`, `ClassScore` and `Average`
+`Mcc`	`Mcc`
+`Curve::auroc` y `Curve::auc_pr`	`Curve::auroc` and `Curve::auc_pr`
+`MeanError`, con `Pair`	`MeanError`, with `Pair`
+`R2Score`	`R2Score`
+`Perplexity`, con `Logits`	`Perplexity`, with `Logits`
+`Bleu` y `Smoothing`, con `Tokens` o texto	`Bleu` and `Smoothing`, with `Tokens` or text
+`RougeL`	`RougeL`
+`ErrorRate::cer` y `ErrorRate::wer`	`ErrorRate::cer` and `ErrorRate::wer`
+`IterationSpeed`	`IterationSpeed`
+`System`: uso y temperatura de la CPU, memoria, y uso, memoria, temperatura y potencia de cualquier GPU	`System`: CPU usage and temperature, memory, and usage, memory, temperature and power of any GPU
+`Dice`, con `Pair`	`Dice`, with `Pair`
+`psnr` y `Psnr`; la media de un entrenamiento es `ImageMean`	`psnr` and `Psnr`; the mean over a training run is `ImageMean`
+`ssim` y `Ssim`, como torchmetrics: con la imagen reflejada en los bordes	`ssim` and `Ssim`, like torchmetrics: with the image reflected at the borders
+`ms_ssim` y `MsSsim`	`ms_ssim` and `MsSsim`
+`Lpips` y `LpipsNet`; las redes son internas del crate	`Lpips` and `LpipsNet`; the networks are internal to the crate
+`fetch`, `Weights` y los `download` de cada métrica, con SHA-256	`fetch`, `Weights` and the `download`s of each metric, with SHA-256
+`Dists`	`Dists`
+`Fid` e `InceptionV3`	`Fid` and `InceptionV3`
+`Afine`; sus pesos son de uso no comercial	`Afine`; its weights are for non-commercial use
+`OffPolicyConfig`; el intervalo y los episodios de evaluación son `RlTraining::epoch_steps` y `RlTraining::eval_episodes`	`OffPolicyConfig`; the evaluation interval and episodes are `RlTraining::epoch_steps` and `RlTraining::eval_episodes`
+`EnvLoop`	`EnvLoop`
+`LockstepLoop`, que además sirve a varios entornos con una sola pasada de la política	`LockstepLoop`, which also serves several environments with a single pass of the policy
+`AsyncEnvLoop`, con uno o varios entornos	`AsyncEnvLoop`, with one or several environments
+`RlTraining`, en el crate forja-rl	`RlTraining`, in the forja-rl crate
+`RlTraining::off_policy`	`RlTraining::off_policy`
+`Strategy` y `RlTraining::strategy`	`Strategy` and `RlTraining::strategy`
+`Report`; la política queda en el `PolicyLearner`	`Report`; the policy stays in the `PolicyLearner`
+`RlTraining::checkpoints`, con `PolicyLearner::save` y `PolicyLearner::load`	`RlTraining::checkpoints`, with `PolicyLearner::save` and `PolicyLearner::load`
+`Monitor`, y los mismos `Event` que forja-train	`Monitor`, and the same `Event`s as forja-train
+`RlTraining::metric_train`, `RlTraining::metric_agent` y `RlTraining::metric_episode`	`RlTraining::metric_train`, `RlTraining::metric_agent` and `RlTraining::metric_episode`
+tipos que atan los genéricos de Burn	types that tie Burn's generics together
+`Dataset::get`, `Dataset::get_many`, `Dataset::len`, `Dataset::iter`; un índice fuera de rango es un error y no un `panic`	`Dataset::get`, `Dataset::get_many`, `Dataset::len`, `Dataset::iter`; an out-of-range index is an error and not a `panic`
+`SizeConfig::Source`	`SizeConfig::Source`
+`InMemory`, con `InMemory::from_csv` e `InMemory::from_json_rows`	`InMemory`, with `InMemory::from_csv` and `InMemory::from_json_rows`
+`FromFn`: los elementos los calcula una función del índice	`FromFn`: the items are computed by a function of the index
+`Iter`	`Iter`
+un solo `Error` y su `Result`	a single `Error` and its `Result`
+`Transform::map`, con una función	`Transform::map`, with a function
+`Concat`	`Concat`
+`Transform::slice` y `Transform::split`	`Transform::slice` and `Transform::split`
+`Transform::select` y `Transform::shuffled`, que dan una `Selection`	`Transform::select` and `Transform::shuffled`, which give a `Selection`
+`Transform::sample`, que sortea al construirlo, y `DataLoaderBuilder::sample`, que sortea de nuevo cada época	`Transform::sample`, which samples when it is built, and `DataLoaderBuilder::sample`, which samples again each epoch
+una semilla de 64 bits; no se siembra del sistema, así que todo se puede repetir	a 64-bit seed; it is not seeded from the system, so everything can be repeated
+`Transform::windows`	`Transform::windows`
+`FrameDataset` sobre un `Frame` propio, leído de CSV o Parquet; no recibe un DataFrame de Polars	`FrameDataset` over its own `Frame`, read from CSV or Parquet; it does not take a Polars DataFrame
+`SqliteDataset`, con la biblioteca del sistema; lee los ficheros que escribe Burn	`SqliteDataset`, with the system library; it reads the files that Burn writes
+`SqliteDataset::open`	`SqliteDataset::open`
+`SqliteWriter`, con la ruta del fichero: `SqliteWriter::write` y `SqliteWriter::finish`	`SqliteWriter`, with the file path: `SqliteWriter::write` and `SqliteWriter::finish`
+`HuggingFace`: descarga el Parquet del Hub, comprueba su SHA-256 y lo pasa a SQLite, sin Python	`HuggingFace`: downloads the Parquet from the Hub, checks its SHA-256 and converts it to SQLite, without Python
+opciones de la biblioteca de Python	options of the Python library
+Burn descarga de Hugging Face con Python; forja-rs lee el Parquet sin él	Burn downloads from Hugging Face with Python; forja-rs reads the Parquet without it
+`datasets::mnist` y `MnistItem`, con los píxeles en bytes	`datasets::mnist` and `MnistItem`, with the pixels as bytes
+`datasets::cifar10` y `datasets::cifar100`, de los ficheros binarios originales	`datasets::cifar10` and `datasets::cifar100`, from the original binary files
+`datasets::ag_news` y `AgNewsItem`, con la clase como número	`datasets::ag_news` and `AgNewsItem`, with the class as a number
+`SpeechCommands` y `SPEECH_WORDS`, del archivo oficial v0.02 y con las particiones de torchaudio	`SpeechCommands` and `SPEECH_WORDS`, from the official v0.02 archive and with torchaudio's splits
+clases de la versión de Hugging Face, que ya no se publica en Parquet; el archivo oficial solo trae las 35 palabras	classes of the Hugging Face version, which is no longer published in Parquet; the official archive only has the 35 words
+`TextFolder` y `TextItem`	`TextFolder` and `TextItem`
+`ImageFolder`, `ImageItem`, `Pixels` y `Annotation`	`ImageFolder`, `ImageItem`, `Pixels` and `Annotation`
+`ImageFolder::classification`, `ImageFolder::classification_with`, `ImageFolder::classification_items`	`ImageFolder::classification`, `ImageFolder::classification_with`, `ImageFolder::classification_items`
+`ImageFolder::multilabel_items`, `ImageFolder::segmentation_items`, `ImageFolder::coco_detection`	`ImageFolder::multilabel_items`, `ImageFolder::segmentation_items`, `ImageFolder::coco_detection`
+`io::load`, `io::save` e `io::Remap` para renombrar, filtrar, transponer y cargar en parte	`io::load`, `io::save` and `io::Remap` to rename, filter, transpose and load partially
+`io::load`, `io::save`, `io::from_bytes`, `io::to_bytes`	`io::load`, `io::save`, `io::from_bytes`, `io::to_bytes`
+`io::save_with_metadata` e `io::read_metadata`	`io::save_with_metadata` and `io::read_metadata`
+tipo del crate `safetensors`	type of the `safetensors` crate
+`io::PtFile` con `io::Remap`	`io::PtFile` with `io::Remap`
+los nombres y formas de forja-rs ya son los de PyTorch; hacia y desde Burn, `io::Remap::rename` e `io::Remap::transpose`	the names and shapes of forja-rs are already PyTorch's; to and from Burn, `io::Remap::rename` and `io::Remap::transpose`
+`io::BurnPack` e `io::burnpack::save`	`io::BurnPack` and `io::burnpack::save`
+`io::Remap::include`, `io::Remap::exclude`, `io::Remap::rename`, `io::Remap::contiguous_indices` e `io::Remap::contiguous_indices_except`	`io::Remap::include`, `io::Remap::exclude`, `io::Remap::rename`, `io::Remap::contiguous_indices` and `io::Remap::contiguous_indices_except`
+`io::Remap::map`, por patrón del nombre y encadenable	`io::Remap::map`, by name pattern and chainable
+`Param::convert`; al cargar, se convierte al tipo del parámetro	`Param::convert`; on load, it converts to the parameter's type
+`io::Report`, que devuelve `io::Remap::load`	`io::Report`, which `io::Remap::load` returns
+`Module::params` con `io::save_params` y `io::load_params`	`Module::params` with `io::save_params` and `io::load_params`
+`nn::QuantLinear` junta códigos y escalas de GPTQ, AWQ, bitsandbytes y NVFP4; no hay un mecanismo para agrupaciones propias	`nn::QuantLinear` brings together codes and scales from GPTQ, AWQ, bitsandbytes and NVFP4; there is no mechanism for custom groupings
+lectura diferida interna; en forja-rs `io::gguf` lee cada tensor cuando se pide	internal lazy reading; in forja-rs `io::gguf` reads each tensor when it is requested
+`color::rgb_to_gray`, `gray_to_rgb`, `rgb_to_hsv` y `hsv_to_rgb`	`color::rgb_to_gray`, `gray_to_rgb`, `rgb_to_hsv` and `hsv_to_rgb`
+`filter2d`, `box_blur`, `median_blur` y `Blur`, que los aplica al azar a un lote entero con el `Rng` que se le pase	`filter2d`, `box_blur`, `median_blur` and `Blur`, which applies them at random to a whole batch with the `Rng` passed to it
+`erode` y `dilate` con `Morphology` y `Border`; las imágenes son `[n, c, h, w]`, y no `[h, w, c]`	`erode` and `dilate` with `Morphology` and `Border`; the images are `[n, c, h, w]`, and not `[h, w, c]`
+`Element::rectangle`, `Element::cross`, `Element::ellipse` y `Element::anchored`, con filas antes que columnas	`Element::rectangle`, `Element::cross`, `Element::ellipse` and `Element::anchored`, with rows before columns
+`connected_components`, que siempre numera desde 1 sin saltos y da las cajas (`Component`); se calcula en la CPU	`connected_components`, which always numbers from 1 without gaps and gives the boxes (`Component`); computed on the CPU
+`Tensor::nms` y `Nms`, en el núcleo; se calcula en la CPU	`Tensor::nms` and `Nms`, in the core; computed on the CPU
+`Picture`, con `Layout`, `Colors` y `Batch`, y la feature `image`. Un canal sale en gris y no en rojo, y sin `range` los valores van de 0 a 1 en vez de normalizarse	`Picture`, with `Layout`, `Colors` and `Batch`, and the `image` feature. A single channel comes out in gray and not in red, and without `range` the values go from 0 to 1 instead of being normalized
+lo que implementa un backend de Burn	what a Burn backend implements
+`Affine::warp`, con las mismas coordenadas de -1 a 1, y `Affine::warp_pixels`, en píxeles	`Affine::warp`, with the same coordinates from -1 to 1, and `Affine::warp_pixels`, in pixels
+`loss::gram_matrix`, la pérdida de una capa. La red (VGG-19) y los pesos de cada capa los pone quien la usa: un modelo no va en forja-rs	`loss::gram_matrix`, the loss of one layer. The network (VGG-19) and the weights of each layer are provided by whoever uses it: a model does not go in forja-rs
+`Tensor::dft`, de cualquier longitud y sobre cualquier eje	`Tensor::dft`, of any length and over any axis
+`Tensor::stft_with` y `Stft`; `Tensor::stft` es el caso sin centrar	`Tensor::stft_with` and `Stft`; `Tensor::stft` is the uncentered case
+`Tensor::cosine_similarity`, que quita el eje, como PyTorch	`Tensor::cosine_similarity`, which removes the axis, like PyTorch
+`Tensor::diagonal`	`Tensor::diagonal`
+`Tensor::outer`, con el eje	`Tensor::outer`, with the axis
+`Tensor::vector_norm`, con la p como número (0, 1, 2, infinito...) y los ejes	`Tensor::vector_norm`, with p as a number (0, 1, 2, infinity...) and the axes
+`Tensor::vector_normalize`	`Tensor::vector_normalize`
+`TransitionBatch`	`TransitionBatch`
+`PolicyLearner::train` da su salida, y `PolicyLearner::state`, los pesos	`PolicyLearner::train` gives its output, and `PolicyLearner::state`, the weights
+las conversiones de tipos de Rust: la observación sale del estado del entorno, y su acción de la de la política	Rust type conversions: the observation comes from the environment state, and its action from that of the policy
+`Batchable`: la memoria guarda los valores y arma el tensor al sacar el lote	`Batchable`: the memory stores the values and builds the tensor when the batch is drawn
+`Device::sharded`: un dispositivo hecho de varios. Las reglas están en su backend, una por operación, y no dependen de un registro	`Device::sharded`: a device made of several. The rules are in its backend, one per operation, and do not depend on a registry
+los kernels propios corren en `Device::sharded` reuniendo antes sus entradas; falta poder dar una regla de reparto para ellos	custom kernels run on `Device::sharded` by gathering their inputs first; being able to give a splitting rule for them is missing
+el crate forja-remote: `Host` y `Options` en el cliente, `Server` y `Serving` en el servidor	the forja-remote crate: `Host` and `Options` on the client, `Server` and `Serving` on the server
+`Token`, que no viaja: cada lado demuestra que lo conoce. Uno corto o vacío es un error	`Token`, which does not travel: each side proves that it knows it. A short or empty one is an error
+`Server::authorize` recibe un `Caller` y devuelve un `Access`; sin token solo entra la propia máquina	`Server::authorize` takes a `Caller` and returns an `Access`; without a token only the machine itself gets in
+`Server::kernel` y `Server::trust_kernels`; el cliente usa `Tensor::launch`	`Server::kernel` and `Server::trust_kernels`; the client uses `Tensor::launch`
+`Host::offers`, `Device::free_memory` y `Device::memory_usage`	`Host::offers`, `Device::free_memory` and `Device::memory_usage`
+`Error::Device`, con el motivo en el texto	`Error::Device`, with the reason in the text
+`Server::watch` con `Event`; el programa forja-serve los escribe	`Server::watch` with `Event`; the forja-serve program writes them
+TCP, y WebSocket para el navegador, en el mismo puerto; el transporte no se puede cambiar	TCP, and WebSocket for the browser, on the same port; the transport cannot be changed
+`Traffic` y `Event` dan bytes, peticiones y esperas; falta el desglose por tipo de operación	`Traffic` and `Event` give bytes, requests and waits; the breakdown by operation type is missing
+`Backend::receive` copia entre dispositivos de un servidor; falta la copia directa entre dos servidores y sus fases	`Backend::receive` copies between devices of one server; direct copy between two servers and its phases are missing
+dejar de aceptar clientes y esperar a los que hay	stop accepting clients and wait for those present
+envío de grafos ya fusionados: el servidor fusiona las operaciones que recibe	sending already fused graphs: the server fuses the operations it receives
+transporte entre pares de Iroh: depende de una biblioteca muy grande; TCP y WebSocket bastan, y un túnel SSH o una VPN cifran y cruzan los routers	Iroh peer-to-peer transport: it depends on a very large library; TCP and WebSocket are enough, and an SSH tunnel or a VPN encrypts and gets through routers
+infraestructura interna; en forja-rs cada tensor lleva su `Device` y llama directamente al trait `Backend`	internal infrastructure; in forja-rs each tensor carries its `Device` and calls the `Backend` trait directly
+`Host`, del crate forja-remote, envía las operaciones a otro proceso; `Tensor::to_device` pasa tensores entre dispositivos de cualquier clase	`Host`, from the forja-remote crate, sends the operations to another process; `Tensor::to_device` moves tensors between devices of any kind
+`Graph::capture` graba y `Session` repite; falta lanzar el tramo de una vez	`Graph::capture` records and `Session` replays; launching the stretch all at once is missing
+operaciones propias a través del enrutador; `custom::register` y `custom::lookup`	custom operations through the router; `custom::register` and `custom::lookup`
+`Fusion`, `Device::set_fusion` y `Device::fusion_counts`: kernels generados en CUDA, HIP, OpenCL y WGSL. Sin cola: cada resultado pendiente recuerda su operación	`Fusion`, `Device::set_fusion` and `Device::fusion_counts`: kernels generated in CUDA, HIP, OpenCL and WGSL. No queue: each pending result remembers its operation
+macros y piezas para escribir la fusión de Burn	macros and pieces for writing Burn's fusion
+`Device::capture` y `Graph::capture`, que da un `graph::Graph` para `Session`	`Device::capture` and `Graph::capture`, which gives a `graph::Graph` for `Session`
+un tipo por operación de Burn. forja-rs guarda el nombre y los atributos en `graph::Node`	one type per Burn operation. forja-rs keeps the name and the attributes in `graph::Node`
+`graph::Graph`, `graph::Node` y `graph::Value`, con nombres de ONNX; salen de un archivo o de `Graph::capture`	`graph::Graph`, `graph::Node` and `graph::Value`, with ONNX names; they come from a file or from `Graph::capture`
+`profile::Profile` y `profile::Report`: tiempo de cada capa y kernel, hacia delante y hacia atrás, y qué parte del límite del dispositivo alcanza	`profile::Profile` and `profile::Report`: time of each layer and kernel, forward and backward, and what part of the device limit it reaches
+`profile::Report::save`, `profile::Report::load` y `profile::Report::compare`	`profile::Report::save`, `profile::Report::load` and `profile::Report::compare`
+`profile::Peaks`	`profile::Peaks`
+`profile::layer`, `profile::scope` y `profile::work`; las capas de `nn` ya se anuncian solas	`profile::layer`, `profile::scope` and `profile::work`; the `nn` layers already announce themselves
+`Device::exchanged` cuenta los intercambios de cada operación y sus bytes; falta el tiempo de cada miembro	`Device::exchanged` counts the exchanges of each operation and their bytes; the time of each member is missing
+`profile::Report` reparte el tiempo de un kernel fusionado entre las capas de sus operaciones	`profile::Report` splits the time of a fused kernel among the layers of its operations
+`io::BurnPack`, `io::burnpack::save`, `io::burnpack::to_bytes`, `io::burnpack::Scalar` y `Error::Format`; escribe siempre a través de un archivo temporal	`io::BurnPack`, `io::burnpack::save`, `io::burnpack::to_bytes`, `io::burnpack::Scalar` and `Error::Format`; it always writes through a temporary file
+detalles del formato; forja-rs aplica sus límites, que son fijos	format details; forja-rs applies its limits, which are fixed
+tipos de CubeCL	CubeCL types
+`io::PtFile` (`format`, `names`, `shape`, `dtype`, `tensor`, `data`), `io::PtFormat` y `Error::Format`; no lee un pickle suelto	`io::PtFile` (`format`, `names`, `shape`, `dtype`, `tensor`, `data`), `io::PtFormat` and `Error::Format`; it does not read a standalone pickle
+interior del lector; forja-rs solo lee archivos little-endian	internals of the reader; forja-rs only reads little-endian files
+cómo convierte Burn el contenido en sus módulos	how Burn converts the content into its modules
+infraestructura interna; en forja-rs lo hace `Device`, que guarda un `Arc<dyn Backend>`	internal infrastructure; in forja-rs `Device` does it, which holds an `Arc<dyn Backend>`
+piezas del grafo de Burn; el de forja-rs está dentro de `Tensor`	pieces of Burn's graph; that of forja-rs is inside `Tensor`
+`custom::CustomOp`, una operación propia con su gradiente	`custom::CustomOp`, a custom operation with its gradient
+`Tensor::checkpoint`	`Tensor::checkpoint`
+macro para añadir operaciones a los backends de Burn; en forja-rs, `custom::CustomOp`	macro to add operations to Burn's backends; in forja-rs, `custom::CustomOp`
+contrato interno para autores de backends; `Backend`	internal contract for backend authors; `Backend`
+el módulo `collective` elige entre NCCL o RCCL, la copia de tarjeta a tarjeta y pasar por el host; no hay servidor de gradientes: `DataParallel::reduce` y `Group::reduce` los suman tras `backward`	the `collective` module chooses among NCCL or RCCL, card-to-card copy and going through the host; there is no gradient server: `DataParallel::reduce` and `Group::reduce` sum them after `backward`
+`backend::cache`	`backend::cache`
+cuántas variantes se han medido, ver `autotune`	how many variants have been measured, see `autotune`
+cuántos kernels se han compilado: los archivos que aparecen en `backend::cache::dir`	how many kernels have been compiled: the files that appear in `backend::cache::dir`
+`profile::Clock` y `profile::Span`	`profile::Clock` and `profile::Span`
+`Telemetry`	`Telemetry`
+`MemoryUsage`	`MemoryUsage`
+`DeviceInfo`, `DeviceKind` y `Device::computes`	`DeviceInfo`, `DeviceKind` and `Device::computes`
+composición de otras features	composition of other features
+feature `std`: sin ella compila en `no_std` ([EMBEBIDOS.md](EMBEBIDOS.md)), probado en QEMU. No en Cortex-M0, que Burn sí admite	`std` feature: without it, it compiles in `no_std` ([EMBEBIDOS.md](EMBEBIDOS.md)), tested in QEMU. Not on Cortex-M0, which Burn does support
+`profile::Profile` y `backend::cache`, siempre compilados: apagados no cuestan nada medible	`profile::Profile` and `backend::cache`, always compiled: when off they cost nothing measurable
+features `network`, `datasets`, `audio` y `sqlite` de forja-data	`network`, `datasets`, `audio` and `sqlite` features of forja-data
+en Burn es ya un alias de `sqlite`; forja-data carga la biblioteca del sistema	in Burn it is already an alias of `sqlite`; forja-data loads the system library
+el crate forja-train y su feature `tui`	the forja-train crate and its `tui` feature
+`System` de forja-train, siempre compilado: uso de CPU, memoria y GPU	`System` from forja-train, always compiled: CPU, memory and GPU usage
+el módulo `optim`, siempre	the `optim` module, always
+módulo `io`, con `io::Remap`	`io` module, with `io::Remap`
+módulo `io`, siempre	`io` module, always
+`io::PtFile`, siempre incluido	`io::PtFile`, always included
+kernels en el lenguaje de Burn; en forja-rs, `custom::Kernel`	kernels in Burn's language; in forja-rs, `custom::Kernel`
+siempre incluidas	always included
+el crate forja-vision	the forja-vision crate
+el crate forja-rl	the forja-rl crate
+acceso a la representación interna de Burn	access to Burn's internal representation
+siempre incluida	always included
+siempre activos: `Device::set_fusion` y `Graph::capture`	always enabled: `Device::set_fusion` and `Graph::capture`
+elegir kernels midiendo en cada máquina. Medido: las reglas fijas pierden un 1 % frente a la mejor opción en CUDA y HIP, y con la máquina ocupada la medida elige mal	choosing kernels by measuring on each machine. Measured: fixed rules lose 1% against the best option on CUDA and HIP, and with the machine busy the measurement chooses badly
+siempre activos: el crate `gemm`, núcleos propios y Rayon	always enabled: the `gemm` crate, own kernels and Rayon
+siempre activo y elegido en ejecución: el de `gemm` y núcleos propios con AVX-512	always enabled and chosen at run time: that of `gemm` and own kernels with AVX-512
+la feature del mismo nombre; solo se ha comprobado que compila	the feature of the same name; it has only been checked that it compiles
+el crate forja-remote, con las tres cosas siempre incluidas	the forja-remote crate, with all three things always included
+feature `native`: `cuda:N`, `hip:N` y además `opencl:N`, sin SDK al compilar	`native` feature: `cuda:N`, `hip:N` and also `opencl:N`, without an SDK at compile time
+feature `gpu`: `gpu:N` con Vulkan, Metal, DX12 o WebGPU	`gpu` feature: `gpu:N` with Vulkan, Metal, DX12 or WebGPU
+feature `gpu`, por wgpu; sin probar en un Mac	`gpu` feature, through wgpu; untested on a Mac
+`cpu`, siempre incluido	`cpu`, always included
+`Device::external`, sin feature	`Device::external`, without a feature
+`custom::CustomOp` y `Tensor::launch`	`custom::CustomOp` and `Tensor::launch`
+`Device::sharded` se compila siempre	`Device::sharded` is always compiled
+`graph::Graph` lo importa y ejecuta; lo que falla de cada uno está en [ONNX.md](ONNX.md)	`graph::Graph` imports it and runs it; what fails of each one is in [ONNX.md](ONNX.md)
+burn-onnx no lo importa; forja-rs sí	burn-onnx does not import it; forja-rs does
+burn-onnx no lo importa; forja-rs tampoco	burn-onnx does not import it; neither does forja-rs

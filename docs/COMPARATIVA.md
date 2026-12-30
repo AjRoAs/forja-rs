@@ -1,5 +1,7 @@
 # forja-rs frente a PyTorch y Burn
 
+[English](en/COMPARATIVA.md)
+
 Diciembre de 2026: PyTorch 2.16.0 y Burn 0.23.0-pre.4. forja-rs es mucho más pequeña que las dos; esta tabla dice qué falta. La lista completa de la API de Burn, función a función, está en [PARIDAD-BURN.md](PARIDAD-BURN.md).
 
 - ✅ incluido
@@ -61,12 +63,12 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Renombrar, filtrar y cargar en parte | ✅ `io::Remap`, con expresiones regulares | 🟡 a mano o con `strict=False` | ✅ `burn-store` |
 | Formato de Burn (`.bpk`) | ✅ lee y escribe | ❌ | ✅ |
 | Carga de datos | ✅ `forja-data`: lotes en varios hilos, orden reproducible, reanudación en el mismo lote, carpetas, SQLite, Parquet y Hugging Face sin Python | ✅ `torch.utils.data`; las fuentes, con otras bibliotecas | ✅ `burn-dataset`; Hugging Face con Python |
-| Métricas | ✅ las de `burn-train`: clasificación, regresión, texto, imagen, LPIPS, DISTS, FID, A-FINE y las del sistema ([crate `forja-metrics`](../crates/forja-metrics/README.md)); iguales por lotes que de una vez | 🟡 con otras bibliotecas (torchmetrics) | ✅ |
+| Métricas | ✅ las de `burn-train`: clasificación, regresión, texto, imagen, LPIPS, DISTS, FID, A-FINE y las del sistema ([crate `forja-metrics`](../crates/forja-metrics/README.es.md)); iguales por lotes que de una vez | 🟡 con otras bibliotecas (torchmetrics) | ✅ |
 | Bucle de entrenamiento con panel | ✅ crate opcional `forja-train`: checkpoints en segundo plano, reanudación bit a bit a mitad de época, parada temprana, varios dispositivos y panel ([sobrecarga](#bucle-de-entrenamiento)) | 🟡 con otras bibliotecas | ✅ |
 | Álgebra lineal | ✅ LU, QR, SVD, Cholesky, `solve`, `det` y normas, con gradientes; en la RTX con kernels propios, y en lo demás [según el tamaño](BACKENDS.md#álgebra-lineal) ([tiempos](#álgebra-lineal)). También `eigh`, `pinv`, `lstsq`, `slogdet`, `matrix_exp`, `matrix_power`, `matrix_rank` y sistemas triangulares. Sin `eig` | ✅ | ✅ |
 | Visión: morfología, NMS, componentes conexas | ✅ crate `forja-vision` ([tiempos](#visión-contra-opencv)) | 🟡 NMS, con torchvision | ✅ |
-| Aprendizaje por refuerzo | ✅ crate opcional [`forja-rl`](../crates/forja-rl/README.md): entornos, memoria, DQN, entornos en paralelo e inferencia en un hilo; resuelve CartPole con 10 de 10 semillas | ✅ con TorchRL | ✅ |
-| Tensores en otra máquina | ✅ crate opcional [`forja-remote`](../crates/forja-remote/README.md): `remote:HOST:N`, también desde el navegador ([tiempos](#un-dispositivo-remoto)). Sin cifrar, y probado solo entre procesos de una máquina | ✅ RPC | ✅ cifrado con Iroh, y con copia directa entre servidores |
+| Aprendizaje por refuerzo | ✅ crate opcional [`forja-rl`](../crates/forja-rl/README.es.md): entornos, memoria, DQN, entornos en paralelo e inferencia en un hilo; resuelve CartPole con 10 de 10 semillas | ✅ con TorchRL | ✅ |
+| Tensores en otra máquina | ✅ crate opcional [`forja-remote`](../crates/forja-remote/README.es.md): `remote:HOST:N`, también desde el navegador ([tiempos](#un-dispositivo-remoto)). Sin cifrar, y probado solo entre procesos de una máquina | ✅ RPC | ✅ cifrado con Iroh, y con copia directa entre servidores |
 
 ## Capas y optimizadores
 
@@ -732,7 +734,7 @@ Una época de MNIST en la RTX 5060 Ti por CUDA, en local y desde otro proceso de
 |---:|---:|---:|
 | 0,68-1,21 | 1,01-1,24 | 1,12-1,27 |
 
-Los pesos son los mismos, bit a bit. La mejor época remota tarda 1,5 veces lo que la mejor local, y la distancia apenas añade. Cuesta más leer un valor (un viaje) y mover tensores grandes (de 4 a 6 veces más lento): [tabla entera](../crates/forja-remote/README.md#lo-que-cuesta-la-distancia). No se ha comparado con `burn-remote` ni con el RPC de PyTorch.
+Los pesos son los mismos, bit a bit. La mejor época remota tarda 1,5 veces lo que la mejor local, y la distancia apenas añade. Cuesta más leer un valor (un viaje) y mover tensores grandes (de 4 a 6 veces más lento): [tabla entera](../crates/forja-remote/README.es.md#lo-que-cuesta-la-distancia). No se ha comparado con `burn-remote` ni con el RPC de PyTorch.
 
 ### Un modelo repartido
 
