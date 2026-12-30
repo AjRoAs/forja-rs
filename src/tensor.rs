@@ -97,6 +97,8 @@ mod special;
 mod stats;
 #[path = "tensor/train.rs"]
 mod train;
+#[cfg(feature = "std")]
+pub(crate) use train::Leaves;
 #[path = "tensor/trig.rs"]
 mod trig;
 #[path = "tensor/types.rs"]
@@ -127,6 +129,10 @@ trait BackwardFn: Send + Sync + 'static {
     }
     fn apply(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Vec<Option<Tensor>>;
     fn check_graph(&self) -> Result<()>;
+    /// Whether it runs code from outside, which may use a group of processes.
+    fn foreign(&self) -> bool {
+        false
+    }
     fn apply_graph(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Result<Vec<Option<Tensor>>> {
         Ok(self.apply(x, y, g))
     }
@@ -950,10 +956,15 @@ impl Tensor {
 
     /// With `needed`, only through those nodes, and keeping the gradients of its targets alone.
     fn walk_back(outputs: &[(&Tensor, &Tensor)], needed: Option<&train::Needed>) -> Grads {
-        no_grad(|| Tensor::propagate::<false>(outputs, needed).expect("ordinary backward is infallible"))
+        no_grad(|| Tensor::propagate::<false>(outputs, needed, None).expect("ordinary backward is infallible"))
     }
 
-    fn propagate<const GRAPH: bool>(outputs: &[(&Tensor, &Tensor)], needed: Option<&train::Needed>) -> Result<Grads> {
+    /// With `ready`, tells it every leaf and its gradient as soon as nothing else can add to it.
+    fn propagate<const GRAPH: bool>(
+        outputs: &[(&Tensor, &Tensor)],
+        needed: Option<&train::Needed>,
+        mut ready: Option<train::Ready>,
+    ) -> Result<Grads> {
         let mut leaves = HashMap::new();
         {
             // Ids grow with creation, so the largest pending id has no unvisited consumers.
@@ -982,6 +993,9 @@ impl Tensor {
                 }
                 let Some(backward) = &t.0.backward else {
                     if needed.is_none() {
+                        if let Some(ready) = &mut ready {
+                            (ready.tell)(&t, &grad);
+                        }
                         leaves.insert(id, grad);
                     }
                     continue;
@@ -1015,6 +1029,15 @@ impl Tensor {
                         None => g,
                     };
                     pending.insert(parent.0.id, (parent.clone(), sum));
+                }
+                let Some(ready) = &mut ready else { continue };
+                for parent in &t.0.parents {
+                    if ready.last_use(parent)
+                        && let Some((leaf, grad)) = pending.remove(&parent.0.id)
+                    {
+                        (ready.tell)(&leaf, &grad);
+                        leaves.insert(leaf.0.id, grad);
+                    }
                 }
             }
         }

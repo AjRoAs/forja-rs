@@ -116,6 +116,9 @@ impl BackwardFn for CustomBackward {
     fn name(&self) -> &str {
         &self.what
     }
+    fn foreign(&self) -> bool {
+        true
+    }
     fn check_graph(&self) -> Result<()> {
         if self.op.differentiable_twice() { Ok(()) } else { Err(unsupported(&self.what)) }
     }

@@ -1056,6 +1056,16 @@ let learner = Learner::new(model, optimizer).processes(group)?.shard_optimizer()
 
 El checkpoint es un solo archivo, igual que sin repartir: se carga con reparto o sin él, y con otro número de procesos. El recorte de gradientes, la acumulación y la reanudación funcionan igual. Al guardar, el estado de cada parámetro pasa por todos los procesos, aunque solo lo conserva el 0. Con tres procesos en una misma tarjeta da los mismos pesos y el mismo checkpoint, bit a bit, que sin repartir en CUDA, OpenCL y `gpu:0`, y también en CPU; falta HIP.
 
+**Enviar los gradientes mientras se calculan los siguientes.** `Group::backward(&params, Some(&perdida), muestras)` hace a la vez `perdida.backward()` y `Group::reduce`: cada mensaje, de hasta 4 millones de elementos, sale cuando están sus gradientes. `forja-train` lo usa solo cuando cada proceso tiene una copia del modelo y hay un paso por lote (sin `accumulate`). Con operaciones propias en el grafo, como `SyncBatchNorm`, que pueden hablar con los demás al volver, los gradientes esperan al final. Medido el 30-12-2026 con dos procesos de un hilo en un Xeon a 2,1 GHz, por la memoria de la misma máquina, y 8 capas lineales; en ms por pasada:
+
+| Capas, filas | Después | Durante | Sin enviar |
+|---|---|---|---|
+| 1024 × 1024, 64 | 77,6 | 56,6 | 22,9 |
+| 2048 × 2048, 64 | 297 | 180 | 96 |
+| 2048 × 2048, 512 | 726 | 565 | 543 |
+
+No se ha medido en GPU ni por una red.
+
 En un bucle propio, `process::ShardedOptimizer` asigna parámetros completos a cada proceso (ZeRO-1). Todos mantienen el modelo y los gradientes; cada uno guarda y actualiza solo su parte del estado y difunde los pesos actualizados. La comparación con AdamW y la reanudación se han comprobado en CPU con cuatro procesos, también con un lote local vacío; falta probarlo en GPU.
 
 ```rust,ignore
@@ -1066,7 +1076,7 @@ optim.step(&mut grads, local_batch_size)?;
 let my_state = optim.local_state()?; // guardar una partición por rank
 ```
 
-Todos los procesos deben llamar a `new`, `step` y `load_local_state` en el mismo orden y con la misma configuración. Para reanudar, restaurar el modelo, la configuración, las tasas y los generadores, y cargar colectivamente la partición de cada rank. No admite cambiar el número de procesos, ni la forma, tipo o congelación de los parámetros durante la ejecución; no divide un parámetro entre procesos. Solo admite optimizadores con actualizaciones independientes por parámetro, no L-BFGS ni `Groups` (tampoco con `forja-train`), y no solapa comunicación y backward. Tras un error de comunicación durante el paso, descartar el grupo y reanudar desde el checkpoint.
+Todos los procesos deben llamar a `new`, `step` y `load_local_state` en el mismo orden y con la misma configuración. Para reanudar, restaurar el modelo, la configuración, las tasas y los generadores, y cargar colectivamente la partición de cada rank. No admite cambiar el número de procesos, ni la forma, tipo o congelación de los parámetros durante la ejecución; no divide un parámetro entre procesos. Solo admite optimizadores con actualizaciones independientes por parámetro, no L-BFGS ni `Groups` (tampoco con `forja-train`), y su `step` no solapa comunicación y backward. Tras un error de comunicación durante el paso, descartar el grupo y reanudar desde el checkpoint.
 
 **Qué está probado:**
 

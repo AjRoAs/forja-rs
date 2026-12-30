@@ -1056,6 +1056,16 @@ let learner = Learner::new(model, optimizer).processes(group)?.shard_optimizer()
 
 The checkpoint is a single file, the same as without sharding: it loads with sharding or without, and with a different number of processes. Gradient clipping, accumulation and resuming work the same. When saving, the state of each parameter passes through all processes, although only process 0 keeps it. With three processes on one card it gives the same weights and the same checkpoint, bit for bit, as without sharding on CUDA, OpenCL and `gpu:0`, and also on CPU; HIP is missing.
 
+**Sending the gradients while the next ones are calculated.** `Group::backward(&params, Some(&loss), samples)` does `loss.backward()` and `Group::reduce` at once: each message, of up to 4 million elements, leaves when its gradients are there. `forja-train` uses it on its own when each process has one copy of the model and there is a step for each batch (no `accumulate`). With custom operations in the graph, such as `SyncBatchNorm`, which may talk to the others on the way back, the gradients wait until the end. Measured on 30-12-2026 with two processes of one thread on a Xeon at 2.1 GHz, through the memory of the same machine, and 8 linear layers; in ms per pass:
+
+| Layers, rows | After | During | Without sending |
+|---|---|---|---|
+| 1024 × 1024, 64 | 77.6 | 56.6 | 22.9 |
+| 2048 × 2048, 64 | 297 | 180 | 96 |
+| 2048 × 2048, 512 | 726 | 565 | 543 |
+
+It has not been measured on a GPU or through a network.
+
 In your own loop, `process::ShardedOptimizer` assigns complete parameters to each process (ZeRO-1). All keep the model and the gradients; each one stores and updates only its part of the state and broadcasts the updated weights. The comparison with AdamW and resuming have been checked on CPU with four processes, also with an empty local batch; it still has to be tested on GPU.
 
 ```rust,ignore
@@ -1066,7 +1076,7 @@ optim.step(&mut grads, local_batch_size)?;
 let my_state = optim.local_state()?; // save one partition per rank
 ```
 
-All processes must call `new`, `step` and `load_local_state` in the same order and with the same configuration. To resume, restore the model, the configuration, the rates and the generators, and load the partition of each rank collectively. It does not support changing the number of processes, or the shape, type or freezing of the parameters during the run; it does not split a parameter across processes. It only supports optimizers with independent per-parameter updates, not L-BFGS or `Groups` (with `forja-train` either), and it does not overlap communication and backward. After a communication error during the step, discard the group and resume from the checkpoint.
+All processes must call `new`, `step` and `load_local_state` in the same order and with the same configuration. To resume, restore the model, the configuration, the rates and the generators, and load the partition of each rank collectively. It does not support changing the number of processes, or the shape, type or freezing of the parameters during the run; it does not split a parameter across processes. It only supports optimizers with independent per-parameter updates, not L-BFGS or `Groups` (with `forja-train` either), and its `step` does not overlap communication and backward. After a communication error during the step, discard the group and resume from the checkpoint.
 
 **What is tested:**
 

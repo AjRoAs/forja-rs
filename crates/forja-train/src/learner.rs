@@ -113,6 +113,8 @@ pub struct Learner<M, O> {
     steps: usize,
     /// The mean gradient of the batches since the last update, over how many samples, and batches.
     pending: Option<(Grads, usize, usize)>,
+    /// Whether they are already those of all the processes.
+    reduced: bool,
     processes: Option<Processes>,
 }
 
@@ -122,6 +124,8 @@ pub(crate) struct Processes {
     /// The copies of the model in the processes before this one, and the shares that they take.
     copies: usize,
     before: usize,
+    /// The copies in all of them.
+    total_copies: usize,
     /// The shares of all.
     total: usize,
     /// The process that steps each parameter, after [`Learner::shard_optimizer`].
@@ -164,6 +168,7 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
             accumulate: 1,
             steps: 0,
             pending: None,
+            reduced: false,
             processes: None,
         }
     }
@@ -176,6 +181,9 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
     /// [`Training`](crate::Training) then shares out the data, joins the metrics and writes from
     /// process 0 alone; the folder of the run must be one that all can read. Build the model with
     /// another seed in each process if it has dropout, or they all drop the same.
+    ///
+    /// With one copy of the model in every process and a step for each batch, the gradients travel while the rest are
+    /// calculated: [`Group::backward`].
     pub fn processes(mut self, group: impl Into<Arc<Group>>) -> Result<Self> {
         let group = group.into();
         let own: usize = self.shares.iter().sum();
@@ -193,6 +201,7 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
             group,
             copies,
             before,
+            total_copies: sum(all.len(), 0),
             total,
             owners: None,
         });
@@ -351,6 +360,24 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
     {
         assert_eq!(shards.len(), self.shares.len(), "a piece for each device");
         let slots = slots(shards);
+        if let Some(p) = self.processes.as_ref().filter(|p| self.accumulate == 1 && p.total_copies == p.group.size()) {
+            // The gradients leave while the rest are calculated.
+            let results = self.model.run(|_, model, _| {
+                let work = slots[0].lock().unwrap().take().map(|(batch, items)| {
+                    let output = model.step(batch);
+                    let LossInput { loss, count } = output.adapt();
+                    (loss, count, output, items)
+                });
+                let (loss, count) = work.as_ref().map_or((None, 0), |w| (Some(&w.0), w.1));
+                let (grads, total) = p.group.backward(&self.params, loss, count)?;
+                Ok((grads, total, work.map(|(_, _, output, items)| (output, items))))
+            });
+            let mut results = all_devices(&self.model, results)?;
+            let (grads, total, output) = results.remove(0).map_err(Error::Forja)?;
+            self.pending = Some((grads, total, 1));
+            self.reduced = true;
+            return Ok(output.into_iter().collect());
+        }
         let results = self.model.run(|i, model, _| {
             let (batch, items) = slots[i].lock().unwrap().take()?;
             let output = model.step(batch);
@@ -399,7 +426,7 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
         let Some((mut grads, count, _)) = self.pending.take() else {
             return Ok(false);
         };
-        if let Some(p) = &self.processes {
+        if let Some(p) = self.processes.as_ref().filter(|_| !std::mem::take(&mut self.reduced)) {
             p.group.reduce(&self.params, &mut grads, count)?;
         }
         let step = catch_unwind(AssertUnwindSafe(|| {
@@ -619,6 +646,7 @@ impl<M: Module + Sync, O: Optimizer> Learner<M, O> {
         self.model.sync();
         self.steps = steps;
         self.pending = None;
+        self.reduced = false;
         if let (Some(old), Some(new)) = (&mut self.plateau, plateau) {
             old.0 = new;
         }

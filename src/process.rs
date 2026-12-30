@@ -20,8 +20,8 @@
 //!     // Other samples in each process.
 //!     let mut rng = Rng::new(1000 * step + group.rank() as u64);
 //!     let x = Tensor::randn(&[32, 4], &mut rng, &device);
-//!     let mut grads = model.forward(&x).square().mean().backward();
-//!     group.reduce(&model.params(), &mut grads, 32)?;
+//!     let loss = model.forward(&x).square().mean();
+//!     let (grads, _) = group.backward(&model.params(), Some(&loss), 32)?;
 //!     optimizer.step(&grads);
 //! }
 //! # Ok(())
@@ -38,6 +38,7 @@
 
 use crate::collective::{Combine, piece};
 use crate::nn::Param;
+use crate::tensor::Leaves;
 use crate::{DType, Device, Error, Grads, Result, Tensor, no_grad};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -57,6 +58,8 @@ const SILENCE: Duration = Duration::from_secs(1800);
 const SHORT: usize = 4 << 10;
 /// Elements of the gradients that travel together.
 const BUCKET: usize = 1 << 24;
+/// The same in [`Group::backward`]: fewer, for the first ones to leave soon.
+const EARLY_BUCKET: usize = 1 << 22;
 
 fn bad(why: impl Into<String>) -> Error {
     Error::Device(why.into())
@@ -632,63 +635,138 @@ impl Group {
             return Ok(count);
         }
         let leaves: Vec<Tensor> = params.iter().map(|(_, p)| p.get()).collect();
-        let has = |p: &Tensor| (count > 0 && grads.get(p).is_some()) as u64;
-        let mut flags = vec![count as u64];
-        flags.extend(leaves.iter().map(has));
-        let flags = self.sum(&flags)?;
-        let total = flags[0] as usize;
-        if total == 0 {
-            return Err(bad("a batch without samples in any process"));
-        }
+        let has = |p: &Tensor| count > 0 && grads.get(p).is_some();
+        let (total, _, has) = self.census(count, false, leaves.iter().map(has))?;
         let share = count as f32 / total as f32;
-        let mut bucket: Vec<(Tensor, Tensor)> = Vec::new();
-        let mut size = 0;
-        for ((p, (_, param)), has) in leaves.iter().zip(params).zip(&flags[1..]) {
-            if *has == 0 {
-                if param.requires_grad() {
-                    param.set(&self.broadcast(p, 0)?);
-                }
-                continue;
-            }
-            let own = grads.get(p).filter(|_| count > 0);
-            let g = no_grad(|| match own {
-                Some(g) => &g.to_float() * share,
-                None => Tensor::zeros(p.shape(), p.device()).to_dtype(p.float_lane()),
-            });
-            let fits = |(_, last): &(Tensor, Tensor)| {
-                size + g.len() <= BUCKET && (last.device(), last.dtype()) == (g.device(), g.dtype())
+        self.follow(params, &leaves, &has)?;
+        for bucket in buckets(&leaves, 0..leaves.len(), &has, BUCKET) {
+            let own = |&i: &usize| {
+                let g = grads.get(&leaves[i]).filter(|_| count > 0);
+                (leaves[i].clone(), scaled(&leaves[i], g, share))
             };
-            if bucket.last().is_some_and(|last| !fits(last)) {
-                self.reduce_bucket(std::mem::take(&mut bucket), grads)?;
-                size = 0;
+            for (p, g) in self.reduce_bucket(bucket.iter().map(own).collect())? {
+                grads.insert(&p, g);
             }
-            size += g.len();
-            bucket.push((p.clone(), g));
         }
-        self.reduce_bucket(bucket, grads)?;
         Ok(total)
     }
 
-    /// Adds up gradients in a single message.
-    fn reduce_bucket(&self, bucket: Vec<(Tensor, Tensor)>, grads: &mut Grads) -> Result<()> {
-        if bucket.is_empty() {
-            return Ok(());
+    /// `loss.backward()` and [`Group::reduce`] at once: each gradient travels while those of the layers before it are
+    /// calculated. Returns the gradients of the mean over the samples of all, and how many those are.
+    ///
+    /// All the processes call it at the same point, with the loss of their own samples, or `None` and a `count` of 0
+    /// without any. The numbers are those of `reduce` but for the last digits, with one difference: a parameter that the
+    /// loss is made with, and that gets no gradient, has zeros.
+    ///
+    /// With custom operations in the graph, such as [`SyncBatchNorm`](crate::nn::SyncBatchNorm), which may talk to the
+    /// others while going back, the gradients wait until the end. The functions of [`Tensor::on_gradient`] must not use the
+    /// group.
+    pub fn backward(
+        &self,
+        params: &[(String, Param)],
+        loss: Option<&Tensor>,
+        count: usize,
+    ) -> Result<(Grads, usize)> {
+        if self.size() == 1 {
+            return Ok((loss.map(Tensor::backward).unwrap_or_default(), count));
         }
+        let leaves: Vec<Tensor> = params.iter().map(|(_, p)| p.get()).collect();
+        let reached = loss.map(Leaves::of);
+        let mine = |p: &Tensor| count > 0 && reached.as_ref().is_some_and(|r| r.contains(p));
+        let mine: Vec<bool> = leaves.iter().map(mine).collect();
+        let foreign = reached.as_ref().is_some_and(|r| r.foreign);
+        let (total, foreign, has) = self.census(count, foreign, mine.iter().copied())?;
+        let share = count as f32 / total as f32;
+        let plan = buckets(&leaves, (0..leaves.len()).rev(), &has, EARLY_BUCKET);
+        let (sender, receiver) = std::sync::mpsc::channel::<Option<(Tensor, Tensor)>>();
+        let (own, sums) = std::thread::scope(|s| {
+            let sums = s.spawn(|| {
+                let receiver = receiver;
+                let (mut here, mut all) = (Grads::new(), false);
+                let mut sums = Vec::new();
+                for bucket in &plan {
+                    while !all && bucket.iter().any(|&i| mine[i] && here.get(&leaves[i]).is_none()) {
+                        match receiver.recv() {
+                            Ok(Some((leaf, grad))) => here.insert(&leaf, grad),
+                            Ok(None) => all = true,
+                            // The pass did not end, and zeros in its place would be wrong gradients for the others.
+                            Err(_) => {
+                                self.abandon();
+                                return Err(bad("the backward pass of this process failed"));
+                            }
+                        }
+                    }
+                    let own = |&i: &usize| {
+                        let g = here.remove(&leaves[i]);
+                        (leaves[i].clone(), scaled(&leaves[i], g.as_ref(), share))
+                    };
+                    sums.extend(self.reduce_bucket(bucket.iter().map(own).collect())?);
+                }
+                Ok(sums)
+            });
+            let sender = sender;
+            let known: std::collections::HashSet<u64> = (leaves.iter().zip(&mine)).filter(|(_, m)| **m).map(|(p, _)| p.id()).collect();
+            let mut waiting = Vec::new();
+            let mut tell = |leaf: &Tensor, grad: &Tensor| {
+                if !known.contains(&leaf.id()) {
+                    return;
+                }
+                let message = Some((leaf.clone(), grad.clone()));
+                // Nobody receives after an error, which `sums` has.
+                if foreign { waiting.push(message) } else { drop(sender.send(message)) }
+            };
+            let own = match (loss, reached) {
+                (Some(loss), Some(reached)) => loss.backward_telling(reached, &mut tell),
+                _ => Grads::new(),
+            };
+            waiting.into_iter().chain([None]).for_each(|m| drop(sender.send(m)));
+            (own, sums.join())
+        });
+        let sums = sums.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        // Those of leaves that are not parameters stay, as in `reduce`.
+        let mut grads = if count > 0 { own } else { Grads::new() };
+        sums.into_iter().for_each(|(p, g)| grads.insert(&p, g));
+        self.follow(params, &leaves, &has)?;
+        Ok((grads, total))
+    }
+
+    /// The samples of all, whether something is true in any process, and which parameters have a gradient in some.
+    fn census(&self, count: usize, any: bool, has: impl Iterator<Item = bool>) -> Result<(usize, bool, Vec<bool>)> {
+        let flags: Vec<u64> = [count as u64, any as u64].into_iter().chain(has.map(u64::from)).collect();
+        let flags = self.sum(&flags)?;
+        if flags[0] == 0 {
+            return Err(bad("a batch without samples in any process"));
+        }
+        Ok((flags[0] as usize, flags[1] > 0, flags[2..].iter().map(|&n| n > 0).collect()))
+    }
+
+    /// Takes from process 0 what no gradient reaches and changes while training.
+    fn follow(&self, params: &[(String, Param)], leaves: &[Tensor], has: &[bool]) -> Result<()> {
+        for (((_, param), p), has) in params.iter().zip(leaves).zip(has) {
+            if !has && param.requires_grad() {
+                param.set(&self.broadcast(p, 0)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds up gradients in a single message.
+    fn reduce_bucket(&self, bucket: Vec<(Tensor, Tensor)>) -> Result<Vec<(Tensor, Tensor)>> {
         let flat: Vec<Tensor> =
             no_grad(|| bucket.iter().map(|(_, g)| g.reshape(&[g.len()])).collect());
         let flat = no_grad(|| Tensor::cat(&flat.iter().collect::<Vec<_>>(), 0));
         let sum = self.all_reduce(&flat, Combine::Sum)?;
         let mut at = 0;
-        for (p, _) in &bucket {
+        let part = |(p, _): (Tensor, Tensor)| {
             let g = no_grad(|| {
                 sum.narrow(0, at, p.len())
                     .reshape(p.shape())
                     .to_dtype(p.dtype())
             });
             at += p.len();
-            grads.insert(p, g);
-        }
-        Ok(())
+            (p, g)
+        };
+        Ok(bucket.into_iter().map(part).collect())
     }
 
     // ---- NCCL and RCCL ----
@@ -775,6 +853,34 @@ enum Collective {
     Sum,
     Gather,
     From(usize),
+}
+
+/// The parameters of each message, by their numbers, with up to `limit` elements unless one alone has more. All the
+/// processes get the same, since it does not depend on their gradients.
+fn buckets(leaves: &[Tensor], order: impl Iterator<Item = usize>, has: &[bool], limit: usize) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let (mut size, mut seen) = (0, std::collections::HashSet::new());
+    // Two layers may share a parameter.
+    for i in order.filter(|&i| has[i] && seen.insert(leaves[i].id())) {
+        let (p, kind) = (&leaves[i], |p: &Tensor| (p.device().clone(), p.float_lane()));
+        match out.last_mut() {
+            Some(last) if size + p.len() <= limit && kind(&leaves[last[0]]) == kind(p) => last.push(i),
+            _ => {
+                out.push(vec![i]);
+                size = 0;
+            }
+        }
+        size += p.len();
+    }
+    out
+}
+
+/// What this process adds to the gradient of `p`.
+fn scaled(p: &Tensor, g: Option<&Tensor>, share: f32) -> Tensor {
+    no_grad(|| match g {
+        Some(g) => &g.to_float() * share,
+        None => Tensor::zeros(p.shape(), p.device()).to_dtype(p.float_lane()),
+    })
 }
 
 /// Integers that wrap around, as they do in tensors.

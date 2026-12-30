@@ -1192,7 +1192,9 @@ fn member(group: &Group, device: &Device) {
 
     // Training: with DistributedDataParallel, and with shares of different sizes, which there are
     // not in PyTorch but have to give the same as one process with the whole batch.
-    for (starts, prefix) in [([0, 4, 8, 12, 16], "ddp"), ([0, 7, 7, 8, 16], "whole")] {
+    // Each of them with the gradients sent after the pass, and during it.
+    let ways = [([0, 4, 8, 12, 16], "ddp"), ([0, 7, 7, 8, 16], "whole")];
+    for ((starts, prefix), early) in ways.into_iter().flat_map(|w| [(w, false), (w, true)]) {
         let net = Net::new(&f, device, device);
         if rank != 0 {
             net.params()
@@ -1209,11 +1211,16 @@ fn member(group: &Group, device: &Device) {
                     .narrow(0, start, count)
                     .to_device(device)
             };
-            let mut grads = match count {
-                0 => Grads::new(),
-                _ => net.forward(&own("x")).mse(&own("y")).backward(),
+            let loss = (count > 0).then(|| net.forward(&own("x")).mse(&own("y")));
+            let grads = if early {
+                let (grads, total) = group.backward(&net.params(), loss.as_ref(), count).unwrap();
+                assert_eq!(total, 16);
+                grads
+            } else {
+                let mut grads = loss.map(|l| l.backward()).unwrap_or_default();
+                assert_eq!(group.reduce(&net.params(), &mut grads, count).unwrap(), 16);
+                grads
             };
-            assert_eq!(group.reduce(&net.params(), &mut grads, count).unwrap(), 16);
             optimizer.step(&grads);
         }
         let want = if prefix == "ddp" {
@@ -1239,6 +1246,82 @@ fn member(group: &Group, device: &Device) {
             for (name, p) in net.params() {
                 let all = group.gather_bytes(&p.get().to_bytes()).unwrap();
                 assert!(all.iter().all(|b| *b == all[0]), "{prefix}, {name}");
+            }
+        }
+    }
+}
+
+/// Twice its input, going back through a sum over the processes that divides by their number.
+struct Talks(Arc<Group>);
+
+impl forja::custom::CustomOp for Talks {
+    fn name(&self) -> &str {
+        "talks"
+    }
+    fn forward(&self, x: &[Tensor]) -> Tensor {
+        &x[0] * 2.0
+    }
+    fn backward(&self, _: &[Tensor], _: &Tensor, g: &Tensor) -> Vec<Option<Tensor>> {
+        vec![Some(self.0.all_reduce(&(g * 2.0), Combine::Mean).unwrap())]
+    }
+}
+
+/// What is special of sending the gradients during the pass: parameters that are shared, that only some processes use or
+/// that none does, operations that use the group on their way back, and a pass that fails.
+#[test]
+fn gradients_travel_during_the_pass() {
+    let name = "gradients_travel_during_the_pass";
+    let Ok(case) = std::env::var(CASE) else {
+        for case in ["mixed", "fails"] {
+            all_succeed(spawn(name, 3, case, &[]), case);
+        }
+        return;
+    };
+    let (group, cpu) = (Arc::new(Group::from_env().unwrap()), Device::cpu());
+    let rank = group.rank();
+    let mut rng = Rng::new(4);
+    // The first is longer than a message.
+    let mut p = |n: usize| Param::new(&Tensor::randn(&[n], &mut rng, &cpu));
+    let (long, twice, some, never) = (p((1 << 22) + 5), p(4), p(4), p(4));
+    let params: Vec<(String, Param)> =
+        [("long", &long), ("twice", &twice), ("some", &some), ("never", &never), ("again", &twice)]
+            .map(|(n, p)| (n.to_string(), p.clone()))
+            .to_vec();
+    let x = Tensor::randn(&[4], &mut Rng::new(rank as u64), &cpu);
+    if case == "fails" {
+        let bad = (rank == 1).then(|| twice.get().on_gradient(|_| panic!("on purpose")));
+        let loss = (&bad.unwrap_or(twice.get()) * &(&x + &long.get().narrow(0, 0, 4))).sum();
+        let pass = std::panic::AssertUnwindSafe(|| group.backward(&params, Some(&loss), 1));
+        assert!(!matches!(std::panic::catch_unwind(pass), Ok(Ok(_))), "process {rank} noticed nothing");
+        return;
+    }
+    for talks in [0, 1, 2] {
+        let loss = || {
+            let middle = &(&twice.get() * &x) + &long.get().narrow(0, 0, 4).sin();
+            let group = group.clone();
+            let talk = move |x: &Tensor| Tensor::custom(Arc::new(Talks(group.clone())), &[x]);
+            let y = match talks {
+                0 => middle * 2.0,
+                1 => talk(&middle),
+                // Hidden in a segment that is calculated again.
+                _ => Tensor::checkpoint(&[&middle], move |x| talk(&x[0])),
+            };
+            let y = &y + &twice.get().square();
+            (if rank == 0 { &y * &some.get() } else { y }).sum()
+        };
+        // Before another process changes the parameter that none uses.
+        never.set(&Tensor::full(rank as f32 + 1.0, &[4], &cpu));
+        let mut want = loss().backward();
+        assert_eq!(group.reduce(&params, &mut want, rank + 1).unwrap(), 6);
+        assert_eq!(never.get().to_vec(), [1.0; 4]);
+        never.set(&Tensor::full(rank as f32 + 1.0, &[4], &cpu));
+        let (got, total) = group.backward(&params, Some(&loss()), rank + 1).unwrap();
+        assert_eq!((total, got.len(), never.get().to_vec()), (6, 3, vec![1.0; 4]));
+        for (name, p) in &params {
+            match (got.get(&p.get()), want.get(&p.get())) {
+                (Some(got), Some(want)) => close(got, want, 1e-6, name),
+                (None, None) => assert_eq!(name, "never"),
+                _ => panic!("{name}: only one of them has a gradient"),
             }
         }
     }

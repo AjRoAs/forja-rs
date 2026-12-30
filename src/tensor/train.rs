@@ -3,6 +3,83 @@
 use super::*;
 use std::collections::HashSet;
 
+/// The leaves that a gradient reaches, for a pass that tells when each has all of its own.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) struct Leaves {
+    /// How many times the graph uses each.
+    uses: HashMap<u64, usize>,
+    /// Whether the graph runs code from outside when going back.
+    #[cfg(feature = "std")]
+    pub foreign: bool,
+}
+
+#[cfg(feature = "std")]
+impl Leaves {
+    pub(crate) fn of(y: &Tensor) -> Leaves {
+        let mut out = Leaves { uses: HashMap::new(), foreign: false };
+        let (mut seen, mut stack) = (HashSet::new(), vec![y]);
+        while let Some(t) = stack.pop() {
+            let Some(backward) = t.0.backward.as_ref().filter(|_| t.0.requires_grad && seen.insert(t.0.id)) else {
+                continue;
+            };
+            out.foreign |= backward.foreign();
+            for p in t.0.parents.iter().filter(|p| p.0.requires_grad) {
+                match p.0.backward {
+                    Some(_) => stack.push(p),
+                    None => *out.uses.entry(p.0.id).or_default() += 1,
+                }
+            }
+        }
+        out
+    }
+    pub(crate) fn contains(&self, leaf: &Tensor) -> bool {
+        self.uses.contains_key(&leaf.0.id)
+    }
+}
+
+#[cfg(feature = "std")]
+impl Tensor {
+    /// What tells it from any other, and its clones share.
+    pub(crate) fn id(&self) -> u64 {
+        self.0.id
+    }
+}
+
+/// See [`Tensor::propagate`].
+pub(super) struct Ready<'a> {
+    leaves: Leaves,
+    pub tell: &'a mut dyn FnMut(&Tensor, &Tensor),
+}
+
+impl Ready<'_> {
+    pub fn last_use(&mut self, t: &Tensor) -> bool {
+        let Some(left) = self.leaves.uses.get_mut(&t.0.id) else { return false };
+        *left -= 1;
+        *left == 0
+    }
+}
+
+/// The operation of a checkpoint, which also knows whether what it repeats is foreign.
+struct Repeated<R>(R, bool);
+
+impl<R: BackwardFn> BackwardFn for Repeated<R> {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn foreign(&self) -> bool {
+        self.1
+    }
+    fn apply(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Vec<Option<Tensor>> {
+        self.0.apply(x, y, g)
+    }
+    fn check_graph(&self) -> Result<()> {
+        self.0.check_graph()
+    }
+    fn apply_graph(&self, x: &[Tensor], y: &Tensor, g: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.0.apply_graph(x, y, g)
+    }
+}
+
 impl Grads {
     /// Without any gradient, to fill with [`Grads::insert`].
     pub fn new() -> Grads {
@@ -152,7 +229,7 @@ impl Tensor {
             return Err(unsupported("output without history"));
         }
         Self::check_rules(vec![self, grad], None)?;
-        with_grad(|| autocast::autocast(DType::F32, || Tensor::propagate::<true>(&[(self, grad)], None)))
+        with_grad(|| autocast::autocast(DType::F32, || Tensor::propagate::<true>(&[(self, grad)], None, None)))
     }
 
     fn check_rules(mut stack: Vec<&Tensor>, mut local: Option<&mut Needed>) -> Result<()> {
@@ -191,7 +268,7 @@ impl Tensor {
         let targets = own.clone().map(|x| x.0.id).collect();
         let mut local = Needed { targets, passes: HashSet::new() };
         Self::check_rules(vec![&y], Some(&mut local))?;
-        let grads = Self::propagate::<true>(&[(&y, g)], Some(&local))?;
+        let grads = Self::propagate::<true>(&[(&y, g)], Some(&local), None)?;
         Ok(own.map(|x| grads.get(x).cloned()).collect())
     }
 
@@ -203,6 +280,15 @@ impl Tensor {
         assert_eq!(self.len(), 1, "backward_to() needs a scalar, got shape {:?}", self.shape());
         let needed = Needed::new(self, targets);
         Tensor::walk_back(&[(self, &Tensor::ones(self.shape(), self.device()))], Some(&needed))
+    }
+
+    /// [`Tensor::backward`] that tells `ready` every leaf and its gradient as soon as it has all of it.
+    #[cfg(feature = "std")]
+    pub(crate) fn backward_telling(&self, leaves: Leaves, ready: &mut dyn FnMut(&Tensor, &Tensor)) -> Grads {
+        assert_eq!(self.len(), 1, "backward() needs a scalar, got shape {:?}", self.shape());
+        let one = Tensor::ones(self.shape(), self.device()).to_dtype(self.dtype());
+        let ready = Ready { leaves, tell: ready };
+        no_grad(|| Tensor::propagate::<false>(&[(self, &one)], None, Some(ready)).expect("ordinary backward is infallible"))
     }
 
     /// The same tensor, for the operations that follow, which tells `f` its gradient: once in each
@@ -252,10 +338,12 @@ impl Tensor {
         // The leaves of the graph, other than the inputs, are the parameters `f` reads.
         let inner: HashSet<u64> = xs.iter().map(|x| x.0.id).collect();
         let (mut seen, mut stack, mut leaves) = (HashSet::new(), vec![y.clone()], Vec::new());
+        let mut foreign = false;
         while let Some(t) = stack.pop() {
             if !t.0.requires_grad || !seen.insert(t.0.id) {
                 continue;
             }
+            foreign |= t.0.backward.as_ref().is_some_and(|b| b.foreign());
             if t.0.backward.is_none() {
                 if !inner.contains(&t.0.id) {
                     leaves.push(t);
@@ -284,7 +372,7 @@ impl Tensor {
             y.0.shape.clone(),
             y.dtype(),
             &parents,
-            rule,
+            Repeated(rule, foreign),
         )
     }
 

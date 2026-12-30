@@ -207,6 +207,11 @@ fn values(report: &Report) -> Vec<f64> {
     [split(Split::Train), split(Split::Valid)].concat().concat()
 }
 
+/// The batches of each step of [`processes_train_as_one_with_as_many_devices`], by its folder.
+fn accumulate(dir: &Path) -> usize {
+    if dir.to_string_lossy().contains("early") { 1 } else { 2 }
+}
+
 #[test]
 fn processes_train_as_one_with_as_many_devices() {
     let name = "processes_train_as_one_with_as_many_devices";
@@ -215,6 +220,7 @@ fn processes_train_as_one_with_as_many_devices() {
         // Another seed in each: they take the weights of the first.
         let model = Net::new(0.0, 1 + rank as u64, &device);
         let mut learner = learner(model, &SHARES[rank..=rank])
+            .accumulate(accumulate(&dir))
             .processes(group.clone())
             .unwrap();
         let report = training(&dir).run(&mut learner).unwrap();
@@ -229,12 +235,14 @@ fn processes_train_as_one_with_as_many_devices() {
         );
         return;
     }
-    for id in devices() {
-        let (many, one) = (Folder::new("many"), Folder::new("one"));
+    // With one batch for each step, the gradients travel during the backward pass.
+    let cases = devices().into_iter().flat_map(|id| [(id.clone(), "many"), (id, "early")]);
+    for (id, many) in cases {
+        let (many, one) = (Folder::new(many), Folder::new("one"));
         spawn(name, &many.0, &id);
         let device = Device::open(&id).unwrap();
         let model = DataParallel::new(&vec![device; SHARES.len()], |d| Net::new(0.0, 1, d));
-        let want = training(&one.0).run(&mut learner(model, &SHARES)).unwrap();
+        let want = training(&one.0).run(&mut learner(model, &SHARES).accumulate(accumulate(&many.0))).unwrap();
         let history = History::read(&many.0).unwrap();
         let got = Report {
             history,
