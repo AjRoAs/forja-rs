@@ -610,12 +610,34 @@ fn quantized_layers_of_hugging_face_are_one_weight() {
         w.weight("m.proj.weight").unwrap().tensor().to_vec(),
         want.weight.dequantize().to_vec()
     );
-    // The 8 bits of bitsandbytes are not read as if they were plain integers.
-    let int8 = [("a.weight", vec![1, 2]), ("a.SCB", vec![1])];
-    let int8 = int8
-        .map(|(n, v)| (n.to_string(), Tensor::from_i32(v.clone(), &[v.len()], &cpu)))
-        .into();
-    assert!(why(Weights::from_bytes(io::to_bytes(&int8).unwrap())).contains("8-bit"));
+}
+
+/// The 8 bits of bitsandbytes, against the library.
+#[test]
+fn eight_bits_of_bitsandbytes() {
+    let mut all = io::from_bytes(include_bytes!("data/bnb8.safetensors"), &Device::cpu()).unwrap();
+    let [x, values, product] = ["x", "values", "product"].map(|n| all.remove(n).unwrap());
+    for dev in devices() {
+        let w = Weights::from_bytes(io::to_bytes(&all).unwrap()).unwrap();
+        assert!(w.names().eq(["m.proj.bias", "m.proj.weight"]));
+        let info = w.info("m.proj.weight").unwrap();
+        assert_eq!((&info.shape[..], info.stored), (&[9, 70][..], Some(Storage::Blocks(BlockFormat::Grouped { bits: 8 }))));
+        let weight = w.weight_on("m.proj.weight", &dev).unwrap();
+        // The library multiplies before dividing by 127: two roundings instead of one.
+        let near = |got: &Tensor, want: &Tensor, size: f32| {
+            let pairs = got.to_vec().into_iter().zip(want.to_vec());
+            pairs.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) <= size * f32::EPSILON
+        };
+        assert!(near(&weight.tensor(), &values, 2.0 * values.abs().max().item()), "{dev:?}");
+        let y = &weight.product(&x.to_device(&dev)) + &w.tensor_on("m.proj.bias", &dev).unwrap();
+        // 70 sums of what is at most the largest product.
+        let size = 70.0 * values.abs().max().item() * x.abs().max().item();
+        assert!(near(&y, &product, size), "{dev:?}");
+    }
+    let mut wrong = all.clone();
+    wrong.insert("m.proj.SCB".into(), Tensor::ones(&[8], &Device::cpu()));
+    let wrong = Weights::from_bytes(io::to_bytes(&wrong).unwrap()).unwrap();
+    assert!(wrong.weight("m.proj.weight").is_err_and(|e| e.to_string().contains("SCB of 8 values")));
 }
 
 #[test]

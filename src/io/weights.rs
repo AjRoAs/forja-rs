@@ -888,7 +888,7 @@ fn prefix(name: &str) -> &str {
 
 /// Whether a tensor of a layer is part of its weight. The bias is not, nor is an adapter.
 fn is_piece(name: &str) -> bool {
-    matches!(name, "weight" | "qweight" | "qzeros" | "scales" | "g_idx")
+    matches!(name, "weight" | "qweight" | "qzeros" | "scales" | "g_idx" | "SCB")
         || name.starts_with("weight.")
         || name.starts_with("weight_")
 }
@@ -920,11 +920,7 @@ fn block_layers(
                     _ => Checkpoint::Gptq,
                 }
             }
-            "SCB" => {
-                return Err(bad(format!(
-                    "{layer}: 8-bit weights of bitsandbytes are not supported"
-                )));
-            }
+            "SCB" => Checkpoint::BitsAndBytes8,
             "bitsandbytes__nf4" | "bitsandbytes__fp4" => {
                 if let Some(layer) = layer.strip_suffix(".weight.quant_state") {
                     layers.insert(layer.to_string(), (Checkpoint::BitsAndBytes, file));
@@ -970,6 +966,7 @@ fn layer_info<'a>(
             ([8 * words, inputs], BlockFormat::Grouped { bits: 4 })
         }
         Checkpoint::BitsAndBytes => return None,
+        Checkpoint::BitsAndBytes8 => (matrix("weight")?, BlockFormat::Grouped { bits: 8 }),
         Checkpoint::NvFp4 => (blocks(16)?, BlockFormat::NVFP4),
         Checkpoint::MxFp8 => (blocks(32)?, BlockFormat::MXFP8_E4M3),
         Checkpoint::MxFp6 => (blocks(32)?, BlockFormat::MXFP6_E2M3),

@@ -18,6 +18,9 @@ pub enum Checkpoint {
     Awq,
     /// `quant_method` `bitsandbytes` in 4 bits: `weight` and its `absmax`, `quant_state`...
     BitsAndBytes,
+    /// `quant_method` `bitsandbytes` in 8 bits (LLM.int8): `weight` in `I8` and `SCB`, the largest magnitude of each
+    /// row. Only the weights: activations are not rounded to 8 bits, as that library does.
+    BitsAndBytes8,
     /// NVFP4 of `modelopt` (`weight`, `weight_scale`, `weight_scale_2`) or of `compressed-tensors`
     /// (`weight_packed`, `weight_scale`, `weight_global_scale`). Only the weights: the scales of
     /// quantized activations are ignored.
@@ -40,6 +43,7 @@ impl Checkpoint {
             "gptq" => Checkpoint::Gptq,
             "awq" => Checkpoint::Awq,
             "bitsandbytes" if quant["load_in_4bit"] == true => Checkpoint::BitsAndBytes,
+            "bitsandbytes" if quant["load_in_8bit"] == true => Checkpoint::BitsAndBytes8,
             "modelopt" if text("quant_algo") == "NVFP4" => Checkpoint::NvFp4,
             "compressed-tensors" => match text("format") {
                 "nvfp4-pack-quantized" => Checkpoint::NvFp4,
@@ -142,6 +146,7 @@ impl QuantLinear {
             Checkpoint::GptqV2 => gptq(&layer, 0, device),
             Checkpoint::Awq => awq(&layer, device),
             Checkpoint::BitsAndBytes => bitsandbytes(&layer, device),
+            Checkpoint::BitsAndBytes8 => bitsandbytes8(&layer, device),
             Checkpoint::NvFp4 => nvfp4(&layer, device),
             Checkpoint::MxFp8 => mx(&layer, "weight", BlockFormat::MXFP8_E4M3, device),
             Checkpoint::MxFp6 => mx(&layer, "weight_packed", BlockFormat::MXFP6_E2M3, device),
@@ -381,6 +386,25 @@ fn awq(layer: &Layer, device: &Device) -> Result<BlockWeight> {
         device,
     )
     .map_err(|e| layer.error(e.to_string()))
+}
+
+/// Codes from -127 to 127 that count parts of the largest magnitude of the row: a single group with 128 as its zero.
+fn bitsandbytes8(layer: &Layer, device: &Device) -> Result<BlockWeight> {
+    let codes = layer.get("weight")?;
+    let ([n, k], DType::I8) = (layer.matrix("weight")?.1, codes.dtype()) else {
+        return Err(layer.error(format!("weight in {:?}, not I8", codes.dtype())));
+    };
+    // Other orders exist only in memory, for old processors.
+    if let Some(format) = layer.find("weight_format").filter(|f| f.to_vec_f64() != [0.0]) {
+        return Err(layer.error(format!("weight_format {:?}: only 0, by rows", format.to_vec_f64())));
+    }
+    let largest = layer.get("SCB")?.to_vec();
+    if largest.len() != n || k == 0 {
+        return Err(layer.error(format!("SCB of {} values for [{n}, {k}]", largest.len())));
+    }
+    let codes: Vec<u8> = codes.to_bytes().iter().map(|c| c.wrapping_add(128)).collect();
+    let scales = largest.iter().map(|m| m / 127.0).collect();
+    BlockWeight::grouped(8, [n, k], k, &codes, (scales, vec![128.0; n]), None, device)
 }
 
 fn bitsandbytes(layer: &Layer, device: &Device) -> Result<BlockWeight> {
