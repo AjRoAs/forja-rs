@@ -230,7 +230,8 @@ Detail in its [README](../../crates/forja-train/README.md#limits).
 
 Detail in its [README](../../crates/forja-rl/README.md#limits).
 
-- *On-policy* algorithms (PPO, A2C) and continuous-action ones (SAC); prioritized replay memory. Burn does not have them either.
+- Prioritized replay memory; PPO and A2C with continuous actions. Burn does not have them either.
+- Testing PPO, A2C and SAC on GPUs: they have only been run on the CPU.
 - Checkpoints do not save the transition memory: resuming does not repeat bit for bit.
 - **Tiny operations on CPU** (this belongs to the core): the CartPole DQN spends 43 s of CPU with Rayon's threads and 9 s with `RAYON_NUM_THREADS=1`, in the same wall-clock time. Measured in the core: `a * b + a` with 100,000 values takes 0.030 ms on Rayon's threads and 0.010 on the own thread pool (`threads::run`), which does not sleep between one loop and the next; with expensive functions (`tanh` of a million values) that pool loses, because it uses one thread per core and not two.
 

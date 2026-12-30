@@ -55,10 +55,14 @@ struct Net(Linear, Linear);
 
 impl Net {
     fn new(seed: u64, device: &Device) -> Net {
+        Net::sized(4, 32, 2, seed, device)
+    }
+
+    fn sized(inputs: usize, width: usize, outputs: usize, seed: u64, device: &Device) -> Net {
         let mut rng = Rng::new(seed);
         Net(
-            Linear::new(4, 32, true, &mut rng, device),
-            Linear::new(32, 2, true, &mut rng, device),
+            Linear::new(inputs, width, true, &mut rng, device),
+            Linear::new(width, outputs, true, &mut rng, device),
         )
     }
 }
@@ -819,4 +823,262 @@ fn resuming_leaves_no_checkpoint_of_the_abandoned_run() {
         .run()
         .unwrap();
     assert_eq!(saved_epochs(&folder).unwrap(), [3]);
+}
+
+type Critic = ActorCritic<Net, Net, AdamW, [f32; 4]>;
+
+fn actor_critic(device: &Device, seed: u64, lr: f32, config: ActorCriticConfig) -> Critic {
+    ActorCritic::new(
+        device,
+        move |d| Net::sized(4, 64, 2, seed, d),
+        Net::sized(4, 64, 1, seed + 1000, device),
+        |params| AdamW::new(params, lr, 0.0),
+        ActorCriticConfig { seed, ..config },
+    )
+}
+
+type Soft = Sac<Net, Net, AdamW, [f32; 3]>;
+
+fn sac(device: &Device, seed: u64) -> Soft {
+    Sac::new(
+        device,
+        move |d| Net::sized(3, 64, 2, seed, d),
+        move |d| [1, 2].map(|i| Net::sized(4, 64, 1, seed + 1000 * i, d)),
+        |params| AdamW::new(params, 3e-3, 0.0),
+        SacConfig {
+            seed,
+            ..SacConfig::default()
+        },
+    )
+}
+
+/// The parameters and the state of the optimizers, to compare bit by bit.
+fn bits(learner: &impl PolicyLearner) -> Vec<(String, Vec<f32>)> {
+    let saved = learner.save().into_iter();
+    saved
+        .map(|(n, t)| (n, t.to_dtype(forja::DType::F32).to_vec()))
+        .collect()
+}
+
+#[test]
+fn on_policy_runs_learn_from_whole_rollouts_and_resume() {
+    for (id, device) in devices() {
+        let config = || ActorCriticConfig {
+            epochs: 2,
+            batch_size: 24,
+            ..ActorCriticConfig::ppo()
+        };
+        let folder = Folder::new();
+        let go = |learner: &mut Critic, steps: usize, start: Start| {
+            RlTraining::new(&folder, CartPole::new, learner)
+                .on_policy(OnPolicyConfig {
+                    num_envs: 4,
+                    rollout_steps: 16,
+                })
+                .steps(steps)
+                // An epoch ends in the middle of a rollout, and of a turn of the environments.
+                .epoch_steps(150)
+                .start(start)
+                .metric_train(Loss::new())
+                .metric_episode(CumulativeRewardMetric::new())
+                .checkpoints(KeepAll)
+                .quiet()
+                .run()
+                .unwrap()
+        };
+        let mut learner = actor_critic(&device, 1, 1e-3, config());
+        let before = bits(&learner);
+        let report = go(&mut learner, 300, Start::New);
+        // Four rollouts of 64 in 300 steps, two passes each with batches of 24, 24 and 16.
+        assert_eq!((report.steps, report.updates), (300, 4 * 2 * 3), "{id}");
+        assert!(report.history.last("Loss", &Split::Train).unwrap().is_finite());
+        assert_ne!(bits(&learner)[0], before[0], "{id}");
+
+        // A run of no more steps leaves what the checkpoint had, optimizer included.
+        let mut other = actor_critic(&device, 2, 1e-3, config());
+        go(&mut other, 300, Start::Last);
+        assert_eq!(bits(&other), bits(&learner), "{id}");
+        assert_eq!(go(&mut other, 450, Start::Last).updates, 2 * 2 * 3, "{id}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "RlTraining::on_policy")]
+fn ppo_does_not_learn_from_a_memory() {
+    let folder = Folder::new();
+    let mut learner = actor_critic(&Device::cpu(), 1, 1e-3, ActorCriticConfig::ppo());
+    let _ = RlTraining::new(&folder, CartPole::new, &mut learner)
+        .steps(100)
+        .quiet()
+        .run();
+}
+
+/// Loads a checkpoint, and then broken ones, which must change nothing.
+fn check_loading<L: PolicyLearner>(trained: &L, fresh: &mut L) {
+    let saved = trained.save();
+    assert_ne!(bits(fresh), bits(trained));
+    fresh.load(&saved).unwrap();
+    assert_eq!(bits(fresh), bits(trained));
+    // Every parameter and buffer is different, and one of them is wrong.
+    let other: PolicyState = saved
+        .iter()
+        .map(|(n, t)| (n.clone(), (t + &Tensor::ones(&[], t.device())).to_dtype(t.dtype())))
+        .collect();
+    let wrong = Tensor::zeros(&[7, 7, 7], &Device::cpu());
+    for name in saved.keys() {
+        let mut broken = other.clone();
+        broken.insert(name.clone(), wrong.clone());
+        assert!(fresh.load(&broken).is_err(), "{name}");
+        assert_eq!(bits(fresh), bits(trained), "{name}");
+    }
+}
+
+#[test]
+fn a_wrong_checkpoint_changes_nothing() {
+    for (_, device) in devices() {
+        let transitions: Vec<Transition<[f32; 3], Vec<f32>>> = (0..8)
+            .map(|i| Transition {
+                state: [i as f32, 1.0, 0.0],
+                next_state: [i as f32 + 1.0, 1.0, 0.0],
+                action: vec![0.1 * i as f32],
+                reward: 1.0,
+                done: i % 3 == 0,
+            })
+            .collect();
+        let mut soft = sac(&device, 1);
+        let all: Vec<_> = transitions.iter().collect();
+        soft.train(TransitionBatch::new(&all, &device));
+        check_loading(&soft, &mut sac(&device, 2));
+
+        let config = ActorCriticConfig::a2c;
+        let mut learner = actor_critic(&device, 1, 1e-3, config());
+        let mut envs = LockstepLoop::new(2, &CartPole::new, learner.policy(), 1, false);
+        learner.learn(&envs.run_steps(10));
+        check_loading(&learner, &mut actor_critic(&device, 2, 1e-3, config()));
+    }
+}
+
+#[test]
+fn policies_draw_from_their_distributions() {
+    for (id, device) in devices() {
+        // Without weights the networks give their biases.
+        let fixed = |bias: [f32; 2], d: &Device| {
+            let net = Net::sized(4, 8, 2, 0, d);
+            for (name, p) in net.params() {
+                let value = match name.as_str() {
+                    "1.bias" => Tensor::from_vec(bias.to_vec(), &[2], d),
+                    _ => Tensor::zeros(p.get().shape(), d),
+                };
+                p.set(&value);
+            }
+            net
+        };
+        let seen = vec![[0.0f32; 4]; 20_000];
+        let n = seen.len() as f64;
+        // Probabilities 1/4 and 3/4.
+        let net = fixed([0.0, 3f32.ln()], &device);
+        let mut policy = CategoricalPolicy::new(net, 1, &device);
+        assert!(policy.act(&seen[..3], true).iter().all(|a| a.action == 1));
+        let ones = policy.act(&seen, false).iter().map(|a| a.action).sum::<usize>();
+        // Five standard errors.
+        let error = 5.0 * (0.25 * 0.75 / n).sqrt();
+        assert!((ones as f64 / n - 0.75).abs() < error, "{id}: {ones}");
+
+        // Mean 0.3 and deviation 0.5 before the squashing.
+        let net = fixed([0.3, 0.5f32.ln()], &device);
+        let mut policy = SquashedGaussian::new(net, 1, &device);
+        let best = policy.act(&seen[..3], true);
+        assert!(best.iter().all(|a| (a.action[0] - 0.3f32.tanh()).abs() < 1e-6));
+        let drawn: Vec<f64> = policy
+            .act(&seen, false)
+            .iter()
+            .map(|a| (a.action[0] as f64).atanh())
+            .collect();
+        let mean = drawn.iter().sum::<f64>() / n;
+        let std = (drawn.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt();
+        assert!((mean - 0.3).abs() < 5.0 * 0.5 / n.sqrt(), "{id}: mean {mean}");
+        assert!((std - 0.5).abs() < 5.0 * 0.5 / (2.0 * n).sqrt(), "{id}: std {std}");
+    }
+}
+
+/// The mean reward of 100 episodes that training did not see, with the best policy.
+fn judge<E: Environment<State = [f32; N]>, L: PolicyLearner, const N: usize>(
+    learner: &L,
+    make: fn(u64) -> E,
+) -> f64
+where
+    <L::Policy as Policy>::Observation: From<[f32; N]>,
+    E::Action: From<<L::Policy as Policy>::Action>,
+{
+    let mut envs = LockstepLoop::new(10, &make, learner.policy(), 0x5EED, true);
+    let episodes = envs.run_episodes(100);
+    let total: f64 = episodes.iter().map(|t| t.summary().unwrap().cum_reward).sum();
+    total / 100.0
+}
+
+/// Trains until an evaluation solves CartPole and gives the mean reward of [`judge`]. The same seed
+/// repeats the run, as in `a_dqn_solves_cartpole`.
+fn cartpole(seed: u64, lr: f32, config: ActorCriticConfig, rollout_steps: usize) -> f64 {
+    let folder = Folder::new();
+    let mut learner = actor_critic(&Device::cpu(), seed, lr, config);
+    RlTraining::new(&folder, CartPole::new, &mut learner)
+        .on_policy(OnPolicyConfig {
+            num_envs: 8,
+            rollout_steps,
+        })
+        .steps(200_000)
+        .epoch_steps(8192)
+        .eval_episodes(20)
+        .seed(seed)
+        .metric_episode(CumulativeRewardMetric::new())
+        .stop_when(|h: &History| {
+            (h.last("Reward", &Split::Valid)? >= 495.0).then(|| "solved".into())
+        })
+        .quiet()
+        .run()
+        .unwrap();
+    judge(&learner, CartPole::new)
+}
+
+#[test]
+fn ppo_solves_cartpole() {
+    let mean = cartpole(1, 1e-3, ActorCriticConfig::ppo(), 128);
+    assert!(mean >= 475.0, "mean {mean}");
+}
+
+#[test]
+fn a2c_solves_cartpole() {
+    let mean = cartpole(5, 2e-3, ActorCriticConfig::a2c(), 16);
+    assert!(mean >= 475.0, "mean {mean}");
+}
+
+#[test]
+fn sac_swings_the_pendulum_up() {
+    let folder = Folder::new();
+    let mut learner = sac(&Device::cpu(), 1);
+    let before = judge(&learner, Pendulum::new);
+    RlTraining::new(&folder, Pendulum::new, &mut learner)
+        .off_policy(OffPolicyConfig {
+            num_envs: 4,
+            replay_buffer_size: 50_000,
+            train_interval: 4,
+            train_steps: 4,
+            train_batch_size: 128,
+            warmup_steps: 1000,
+            ..OffPolicyConfig::default()
+        })
+        .steps(20_000)
+        .epoch_steps(2000)
+        .eval_episodes(20)
+        .seed(1)
+        .metric_episode(CumulativeRewardMetric::new())
+        .stop_when(|h: &History| {
+            (h.last("Reward", &Split::Valid)? >= -180.0).then(|| "up".into())
+        })
+        .quiet()
+        .run()
+        .unwrap();
+    let after = judge(&learner, Pendulum::new);
+    // About -1300 without learning; swinging up from any angle costs about 150.
+    assert!(before < -900.0 && after > -250.0, "from {before} to {after}");
 }

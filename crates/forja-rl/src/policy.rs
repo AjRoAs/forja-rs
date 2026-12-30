@@ -1,7 +1,7 @@
 //! Who decides the actions, and who improves it.
 
-use crate::{Batchable, TransitionBatch};
-use forja::nn::Param;
+use crate::{Batchable, StepOf, TransitionBatch};
+use forja::nn::{Module, Param};
 use forja::{Device, Tensor, no_grad};
 use std::collections::BTreeMap;
 
@@ -37,6 +37,41 @@ pub fn load_state(params: &[(String, Param)], state: &PolicyState) -> forja::Res
     }
     no_grad(|| found.into_iter().for_each(|(p, value)| p.set(&value)));
     Ok(())
+}
+
+/// The parameters of `net` with `prefix` before their names.
+pub(crate) fn prefixed_params(prefix: &str, net: &impl Module) -> Vec<(String, Param)> {
+    let params = net.params().into_iter();
+    params.map(|(n, p)| (format!("{prefix}{n}"), p)).collect()
+}
+
+/// `state` with `prefix` before its names.
+pub(crate) fn prefixed(prefix: &str, state: PolicyState) -> PolicyState {
+    let state = state.into_iter();
+    state.map(|(n, t)| (format!("{prefix}{n}"), t)).collect()
+}
+
+/// What [`prefixed`] put in `state`, with its names.
+pub(crate) fn part(state: &PolicyState, prefix: &str) -> PolicyState {
+    state
+        .iter()
+        .filter_map(|(n, t)| Some((n.strip_prefix(prefix)?.to_string(), t.clone())))
+        .collect()
+}
+
+/// Moves `target` a fraction `tau` of the way to `model`.
+pub(crate) fn soft_update<M: Module>(target: &M, model: &M, tau: f32) {
+    no_grad(|| {
+        for ((_, target), (_, model)) in target.params().iter().zip(model.params().iter()) {
+            let (old, new) = (target.get(), model.get());
+            // Counters and the like are copied: there is no mean of them.
+            if old.dtype().is_float() {
+                target.set(&(&(&old * (1.0 - tau)) + &(&new * tau)));
+            } else {
+                target.set(&new);
+            }
+        }
+    })
 }
 
 /// An action with what there is to say about the decision, such as the exploration rate.
@@ -114,4 +149,15 @@ pub trait PolicyLearner {
 
     /// Where the batches must be.
     fn device(&self) -> Device;
+}
+
+/// A learner that takes only what its policy has just done, such as [`ActorCritic`](crate::ActorCritic).
+pub trait OnPolicyLearner: PolicyLearner {
+    /// Learns from a rollout: steps that the policy took with the parameters of
+    /// [`PolicyLearner::state`] as they are now, those of each environment in order. Gives what
+    /// each optimizer step tells.
+    fn learn(&mut self, rollout: &[StepOf<Self::Policy>]) -> Vec<Self::Output>;
+
+    /// How many environment steps one optimizer step was made from.
+    fn count(output: &Self::Output) -> usize;
 }

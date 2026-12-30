@@ -9,13 +9,15 @@ Reinforcement learning for forja-rs. It is optional: the core does not depend on
 | Piece | What it is |
 |---|---|
 | `Environment`, `StepResult`, `EnvironmentInit` | The environment. It is created with any `Fn(seed)` |
-| `CartPole` | The Gymnasium one (`CartPole-v1`), without dependencies |
+| `CartPole`, `Pendulum` | The Gymnasium ones (`CartPole-v1`, `Pendulum-v1`), without dependencies |
 | `Policy`, `PolicyLearner` | Who acts and who learns |
 | `Dqn`, `EpsilonGreedy` | DQN with a target network; MSE or Huber, and Double DQN |
+| `ActorCritic`, `CategoricalPolicy` | PPO and A2C (`ActorCriticConfig::ppo`, `::a2c`), with discrete actions |
+| `Sac`, `SquashedGaussian` | SAC, with continuous actions in [-1, 1], two critics and a learned price for entropy |
 | `TransitionBuffer`, `Batchable` | The memory. It stores the values and builds the tensor when drawing the batch |
 | `LockstepLoop` | Several environments in turns and a single policy pass; with the same seed it repeats |
 | `AsyncEnvLoop`, `AsyncPolicy` | One thread per environment, and inference in another thread that gathers requests |
-| `RlTraining`, `OffPolicyConfig`, `Strategy` | The whole training: epochs, evaluation, metrics, checkpoints, stops and dashboard |
+| `RlTraining`, `OffPolicyConfig`, `OnPolicyConfig`, `Strategy` | The whole training: epochs, evaluation, metrics, checkpoints, stops and dashboard |
 
 The metrics (`CumulativeRewardMetric`, `EpisodeLengthMetric`, `ExplorationRateMetric`) are [forja-train](../forja-train/README.md) `Metric`s, so its logs, stop rules and dashboard (feature `tui`) work.
 
@@ -36,6 +38,18 @@ On CPU (Ryzen AI 9 365, with the machine at load 14-19):
 
 The asynchronous mode changes from one run to another. Seed 1 also solves on the RTX 5060 Ti via CUDA (30000 steps, 14 s) and on the Radeon 880M via Vulkan (26000 steps, 19-39 s depending on the load): with such a small network the CPU wins. `RlTraining::inference_device` leaves the policy on the CPU while training on the GPU.
 
+## PPO, A2C and SAC
+
+The training steps match PyTorch, and the environments match Gymnasium (`tests/oracle.rs`, run only on the CPU). With the settings of `tests/rl.rs`, networks with one layer of 64 and seeds 1 to 10, on the CPU:
+
+| Algorithm | Environment | Seeds solved | Environment steps | Mean over 100 episodes |
+|---|---|---|---|---|
+| PPO | CartPole | 10 of 10 | 24576-40960 | 498-500 |
+| A2C | CartPole | 9 of 10 | 24576-196608 | 494-500; the one that fails, 302 |
+| SAC | Pendulum | 10 of 10 | 6000-20000 | from -193 to -140; untrained, about -1300 |
+
+Pendulum has no official mark: here a mean of -200 or more counts as solved.
+
 ## Differences from Burn
 
 - An episode cut by length (`truncated`) is not an ending: the learner keeps estimating the value of the next state. Burn's example treats it as an ending.
@@ -45,7 +59,9 @@ The asynchronous mode changes from one run to another. Seed 1 also solves on the
 
 ## Limits
 
-- There is only *off-policy* training and DQN; no PPO, A2C or SAC, which Burn does not include either.
+- PPO and A2C only take discrete actions, and their actor and critic share no layers. SAC needs observations that are one row of numbers.
+- *On-policy* training always goes in turns, without an asynchronous mode, and does not learn from the steps after the last whole rollout.
+- PPO, A2C and SAC have not been run on any GPU.
 - A checkpoint does not save the transition memory or the state of the environments. On resuming it fills again: the result does not repeat bit for bit that of not having stopped, unlike `forja-train`.
 - When resuming an interrupted epoch, its metrics count only what comes after.
 - Batches are drawn from the memory with replacement and without priorities.

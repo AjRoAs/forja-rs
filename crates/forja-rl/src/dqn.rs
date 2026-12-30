@@ -1,5 +1,6 @@
 //! Deep Q-learning with a target network and epsilon-greedy exploration.
 
+use crate::policy::{part, prefixed, soft_update};
 use crate::{
     ActionContext, Batchable, ExplorationRateInput, Policy, PolicyLearner, PolicyState,
     TransitionBatch, load_state, state_of,
@@ -310,20 +311,7 @@ where
 
     /// Moves the target network a fraction `tau` of the way to the network.
     pub fn soft_update(&mut self) {
-        let tau = self.config.tau as f32;
-        no_grad(|| {
-            for ((_, target), (_, model)) in
-                self.target.params().iter().zip(self.model.params().iter())
-            {
-                let (old, new) = (target.get(), model.get());
-                // Counters and the like are copied: there is no mean of them.
-                if old.dtype().is_float() {
-                    target.set(&(&(&old * (1.0 - tau)) + &(&new * tau)));
-                } else {
-                    target.set(&new);
-                }
-            }
-        })
+        soft_update(&self.target, &self.model, self.config.tau as f32);
     }
 }
 
@@ -364,28 +352,19 @@ where
     }
 
     fn save(&self) -> BTreeMap<String, Tensor> {
-        let model = self.state().into_iter();
-        let model = model.map(|(n, t)| (format!("model.{n}"), t));
-        let target = state_of(&self.target.params()).into_iter();
-        let target = target.map(|(n, t)| (format!("target.{n}"), t));
-        let optimizer = self.optimizer.state().into_iter();
-        let optimizer = optimizer.map(|(n, t)| (format!("optim.{n}"), t));
-        model.chain(target).chain(optimizer).collect()
+        let mut all = prefixed("model.", self.state());
+        all.extend(prefixed("target.", state_of(&self.target.params())));
+        all.extend(prefixed("optim.", self.optimizer.state()));
+        all
     }
 
     fn load(&mut self, tensors: &BTreeMap<String, Tensor>) -> forja::Result<()> {
-        let part = |prefix: &str| -> BTreeMap<String, Tensor> {
-            tensors
-                .iter()
-                .filter_map(|(n, t)| Some((n.strip_prefix(prefix)?.to_string(), t.clone())))
-                .collect()
-        };
-        let (model, target) = (part("model."), part("target."));
+        let (model, target) = (part(tensors, "model."), part(tensors, "target."));
         let before = self.state();
         load_state(&self.model.params(), &model)?;
         let old_target = state_of(&self.target.params());
         let done = load_state(&self.target.params(), &target)
-            .and_then(|()| self.optimizer.load_state(&part("optim.")));
+            .and_then(|()| self.optimizer.load_state(&part(tensors, "optim.")));
         if done.is_err() {
             load_state(&self.model.params(), &before)?;
             load_state(&self.target.params(), &old_target)?;

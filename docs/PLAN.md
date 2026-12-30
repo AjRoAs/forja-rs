@@ -93,9 +93,9 @@ Hoy `Tensor::walk_back` (`src/tensor.rs`) calcula los gradientes dentro de `no_g
 
 ## 4. Entrenamiento
 
-**A medias** el 29-12-2026: hechos los puntos 1 y 2, probados en la CPU; el 3, por tensor; y del 4, `TrainingSession` con 14 operadores. Del 5 están las capas y las cuatro pérdidas, probadas en la CPU. Del 6, el estado repartido entre procesos (ZeRO-1), también en `forja-train` (`Learner::shard_optimizer`), probado con tres procesos en una misma tarjeta con CUDA, OpenCL y `gpu:0`.
+**A medias** el 29-12-2026: hechos los puntos 1 y 2, probados en la CPU; el 3, por tensor; y del 4, `TrainingSession` con 14 operadores. Del 5 están las capas y las cuatro pérdidas, probadas en la CPU. Del 6, el estado repartido entre procesos (ZeRO-1), también en `forja-train` (`Learner::shard_optimizer`), probado con tres procesos en una misma tarjeta con CUDA, OpenCL y `gpu:0`. El 7 está hecho y probado en la CPU el 30-12-2026.
 
-**Falta para cerrarla:** enviar gradientes mientras se calculan los siguientes; PPO, A2C y SAC, sin empezar; más operadores en `TrainingSession` y compararla con PyTorch en modelos completos; probar las capas y pérdidas nuevas en los demás dispositivos; y probar ZeRO-1 en HIP y con una tarjeta por proceso ([detalle](PENDIENTE.md)).
+**Falta para cerrarla:** enviar gradientes mientras se calculan los siguientes; más operadores en `TrainingSession` y compararla con PyTorch en modelos completos; probar las capas y pérdidas nuevas, y PPO, A2C y SAC, en los demás dispositivos; y probar ZeRO-1 en HIP y con una tarjeta por proceso ([detalle](PENDIENTE.md)).
 
 1. **Optimizadores:** RAdam, NAdam, Adamax, Adadelta, ASGD, Rprop y LARS. SparseAdam espera a los tensores dispersos. Media móvil de pesos (EMA y SWA).
 2. **Adam de 8 bits** contra `bitsandbytes`, con reanudación bit a bit ([detalle](PARIDAD-PENDIENTE.md)).
