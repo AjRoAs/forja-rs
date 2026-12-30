@@ -699,7 +699,8 @@ template <int WARPS> DO void wait(volatile idx* counts, idx lane, idx value) {
     FENCE;
 }
 
-template <int T, int J, int TM, int TN>
+// ROUND leaves out a0, which has a sign: the activations are rounded to 15 bits, with one byte less to multiply.
+template <int T, int J, int TM, int TN, bool ROUND>
 INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, GLOBAL const ushort* up, Params p, idx n, idx g, idx part, idx parts, GLOBAL float* rest, GLOBAL idx* arrived, idx* sw, float* sd, uint4* sx, uint2* sy, float* ss, volatile idx* counts) {
     typedef Taken<T, TM, TN, J> Weights;
     const int E = 4, D = Weights::D, DS = Weights::DS, ROWS = Weights::ROWS, WARPS = TM * TN, TAKE = (E * TM + WARPS - 1) / WARPS, SUMS = SHIFTS(T) ? (TM * D + WARPS - 1) / WARPS : 0;
@@ -714,7 +715,7 @@ INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
     GLOBAL const float* scales = (GLOBAL const float*)h + m32 * runs * TILE;
     float acc[J][E][4];
     UNROLL for (int j = 0; j < J; j++) UNROLL for (int e = 0; e < E; e++) UNROLL for (int f = 0; f < 4; f++) acc[j][e][f] = 0.0f;
-    const int LESS = less_bits((double)TILE_RANGE * (32 / D) * top_code(T)), HALF = LESS ? 1 << (LESS - 1) : 0;
+    const int LESS = ROUND ? 8 : less_bits((double)TILE_RANGE * (32 / D) * top_code(T)), HALF = LESS ? 1 << (LESS - 1) : 0;
     const int none[4] = {0, 0, 0, 0}, half_[4] = {HALF, HALF, HALF, HALF};
     // The activations that it takes of a run: TAKE entries of TM tiles of 4 eights, and SUMS sums.
     GLOBAL const idx* hx[TAKE];
@@ -735,14 +736,14 @@ INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
         UNROLL for (int z = 0; z < TAKE; z++) { \
             idx e_ = ((t / 32 + z * WARPS) % E) * 32 + lane; \
             x[z] = ((GLOBAL const uint4*)(hx[z] + run_))[e_]; \
-            y[z] = ((GLOBAL const uint2*)(hx[z] + run_ + 512))[e_]; \
+            if (!ROUND) y[z] = ((GLOBAL const uint2*)(hx[z] + run_ + 512))[e_]; \
         } \
         UNROLL for (int z = 0; z < SUMS; z++) sum[z] = hs[z][run_] * (1.0f / (1 << LESS)); \
     }
 #define KEEP_X(half_) { \
         UNROLL for (int z = 0; z < TAKE; z++) { \
             idx q_ = t / 32 + z * WARPS, to_ = ((half_) * (TM * E) + q_) * 32 + lane; \
-            if (q_ < TM * E) { sx[to_] = x[z]; sy[to_] = y[z]; } \
+            if (q_ < TM * E) { sx[to_] = x[z]; if (!ROUND) sy[to_] = y[z]; } \
         } \
         UNROLL for (int z = 0; z < SUMS; z++) { \
             idx q_ = t / 32 + z * WARPS; \
@@ -800,7 +801,8 @@ INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
                 }
                 int hi[J][D][4], lo[J][D][4];
                 uint4 X = bx[e0 * 32];
-                uint2 Y = by[e0 * 32];
+                uint2 Y = {0, 0};
+                if (!ROUND) Y = by[e0 * 32];
 #define EACH UNROLL for (int j = 0; j < J; j++)
                 // y = the products by a digit, and what they start from.
 #define TIMES(y, b0, b1, from0, from1) \
@@ -809,11 +811,12 @@ INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
                     MMA16_FROM(y[j][D - 1], from1, w_[j] + 2, b1); \
                 }
 #define ALL_SUMS EACH UNROLL for (int q = 0; q < D; q++) UNROLL for (int f = 0; f < 4; f++)
-                if (LESS) TIMES(lo, Y.x, Y.y, half_, half_)
+                if (LESS && !ROUND) TIMES(lo, Y.x, Y.y, half_, half_)
                 TIMES(hi, X.x, X.y, none, none)
                 ALL_SUMS hi[j][q][f] *= 256;
                 TIMES(hi, X.z, X.w, hi[j][0], hi[j][D - 1])
-                if (LESS) {
+                if (ROUND) {
+                } else if (LESS) {
                     ALL_SUMS hi[j][q][f] = hi[j][q][f] * (256 >> LESS) + (lo[j][q][f] >> LESS);
                 } else {
                     ALL_SUMS hi[j][q][f] *= 256;
@@ -876,18 +879,20 @@ INLINE void tiles(GLOBAL float* o, GLOBAL const idx* h, GLOBAL const ushort* w, 
 // v: as in PICK, but by tiles, and m to the end of A; then the first row, how many tiles go whole to a group, the first ones, and the parts of
 // the others, each of a group; and whether this is silu(A W^T) * (A W1^T), whose tiles have
 // 64 rows of each matrix. `rest` has room for the sums of those parts and `arrived` a counter for each tile, all 0.
-#define TILES(name, T, X, J, U, S, G, BY) \
+#define TILES(name, T, X, J, U, S, G, BY) TILES_OF(name, T, X, J, S, G, BY, false)
+#define ROUNDED(name, T, X, J, U, S, G, BY) TILES_OF(name, T, X, J, S, G, BY, true)
+#define TILES_OF(name, T, X, J, S, G, BY, ROUND) \
 KERNEL __launch_bounds__(G, BY) name(GLOBAL float* o, GLOBAL float* o1, GLOBAL float* o2, GLOBAL const idx* a, WEIGHTS, GLOBAL float* rest, \
                                      GLOBAL idx* arrived, Params p) { \
     const int TM = X / 32, TN = S; \
     SHARED __align__(16) idx sw[4 * TN * J * 128]; \
     SHARED __align__(16) float sd[4 * TN * J * 16 * Taken<T, TM, TN, J>::DS]; \
     SHARED uint4 sx[2 * TM * 128]; \
-    SHARED uint2 sy[2 * TM * 128]; \
+    SHARED uint2 sy[ROUND ? 1 : 2 * TM * 128]; \
     SHARED float ss[SHIFTS(T) ? 2 * TM * 32 * (SIXTEEN(T) ? 2 : 1) : 1]; \
     SHARED volatile idx counts[2 * TM * TN]; \
     idx whole = p.v[9], parts = GROUP_ID < whole ? 1 : p.v[10], later = GROUP_ID < whole ? 0 : GROUP_ID - whole; \
     PICK_OF(parts == 1 ? GROUP_ID : whole + later / parts) \
-    tiles<T, J, TM, TN>(o, a, w, w1, p, n, g, later % parts, parts, rest + later / parts * parts * (J * 16 * G), arrived + later / parts, \
+    tiles<T, J, TM, TN, ROUND>(o, a, w, w1, p, n, g, later % parts, parts, rest + later / parts * parts * (J * 16 * G), arrived + later / parts, \
                         sw, sd, sx, sy, ss, counts); \
 }
