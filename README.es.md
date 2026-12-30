@@ -140,4 +140,4 @@ Implementa el trait `Backend` (`src/backend/mod.rs`): 13 métodos obligatorios y
 
 ## Licencia
 
-[MIT](LICENSE).
+[MIT](LICENSE). Lo que viene de otros proyectos conserva la suya: [THIRD_PARTY.md](THIRD_PARTY.md).

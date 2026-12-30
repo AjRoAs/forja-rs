@@ -108,9 +108,10 @@ and build with the features that hide some (`-p forja-data --features full`, `-p
    changed, on the devices there are.
 2. Update what the change makes false: `README.md` (what it includes, limits), `docs/COMPARATIVA.md`,
    `docs/PENDIENTE.md`, and the README of the crate, in both languages.
-3. Commit only your own files: others may be working in the same checkout. Look at `git status` first, and use
+3. Code, tables or data from another project: add its notice to `THIRD_PARTY.md`.
+4. Commit only your own files: others may be working in the same checkout. Look at `git status` first, and use
    a worktree if the tree does not build because of someone else's changes.
-4. Commit or push only when asked.
+5. Commit or push only when asked.
 
 ## Using forja from another program
 

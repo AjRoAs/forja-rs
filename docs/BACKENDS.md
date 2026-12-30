@@ -1245,9 +1245,4 @@ Dice cuánto cuenta el error de cada columna de un peso: la media de los cuadrad
 
 ## Código de terceros
 
-- La secuencia de comandos de `xdna.rs` sigue el módulo `direct` de taconite 0.1.1 (Apache-2.0).
-- Los cuantizadores de `src/quant.rs` y `src/quant/iq.rs` siguen los de ggml (MIT), y las tablas de `src/quant/grids.rs` son las suyas.
-- Los de `src/blocks.rs` siguen las fórmulas de torchao (BSD-3-Clause), microxcaling (MIT) y bitsandbytes (MIT), con las tablas NF4 y FP4 de este último.
-- `assets/npu` se compila a partir de un diseño de mlir-aie (Apache-2.0 con excepción LLVM).
-- `tests/data/mnist-12` es el modelo `mnist-12` del model zoo de ONNX (Apache-2.0).
-- Las disposiciones de pesos y parámetros de las operaciones de QNN siguen el proveedor de QNN de onnxruntime (MIT).
+Qué viene de otros proyectos o sigue su código, y con qué licencia: [THIRD_PARTY.md](../THIRD_PARTY.md). Lo nuevo se apunta ahí.

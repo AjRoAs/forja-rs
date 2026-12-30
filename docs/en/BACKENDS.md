@@ -1245,9 +1245,4 @@ It says how much the error of each column of a weight counts: the mean of the sq
 
 ## Third-party code
 
-- The command sequence of `xdna.rs` follows the `direct` module of taconite 0.1.1 (Apache-2.0).
-- The quantizers of `src/quant.rs` and `src/quant/iq.rs` follow those of ggml (MIT), and the tables of `src/quant/grids.rs` are theirs.
-- Those of `src/blocks.rs` follow the formulas of torchao (BSD-3-Clause), microxcaling (MIT) and bitsandbytes (MIT), with the NF4 and FP4 tables of the latter.
-- `assets/npu` is compiled from an mlir-aie design (Apache-2.0 with LLVM exception).
-- `tests/data/mnist-12` is the `mnist-12` model of the ONNX model zoo (Apache-2.0).
-- The weight and parameter layouts of the QNN operations follow the QNN provider of onnxruntime (MIT).
+What comes from other projects or follows their code, and under which license: [THIRD_PARTY.md](../../THIRD_PARTY.md). Whatever is new goes there.
