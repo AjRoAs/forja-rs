@@ -9,13 +9,15 @@ Aprendizaje por refuerzo para forja-rs. Es opcional: el núcleo no depende de es
 | Pieza | Qué es |
 |---|---|
 | `Environment`, `StepResult`, `EnvironmentInit` | El entorno. Se crea con cualquier `Fn(semilla)` |
-| `CartPole` | El de Gymnasium (`CartPole-v1`), sin dependencias |
+| `CartPole`, `Pendulum` | Los de Gymnasium (`CartPole-v1`, `Pendulum-v1`), sin dependencias |
 | `Policy`, `PolicyLearner` | Quién actúa y quién aprende |
 | `Dqn`, `EpsilonGreedy` | DQN con red objetivo; MSE o Huber, y Double DQN |
+| `ActorCritic`, `CategoricalPolicy` | PPO y A2C (`ActorCriticConfig::ppo`, `::a2c`), con acciones discretas |
+| `Sac`, `SquashedGaussian` | SAC, con acciones continuas en [-1, 1], dos críticos y el precio de la entropía aprendido |
 | `TransitionBuffer`, `Batchable` | La memoria. Guarda los valores y arma el tensor al sacar el lote |
 | `LockstepLoop` | Varios entornos por turnos y una sola pasada de la política; con la misma semilla repite |
 | `AsyncEnvLoop`, `AsyncPolicy` | Un hilo por entorno, e inferencia en otro hilo que junta peticiones |
-| `RlTraining`, `OffPolicyConfig`, `Strategy` | El entrenamiento entero: épocas, evaluación, métricas, checkpoints, paradas y panel |
+| `RlTraining`, `OffPolicyConfig`, `OnPolicyConfig`, `Strategy` | El entrenamiento entero: épocas, evaluación, métricas, checkpoints, paradas y panel |
 
 Las métricas (`CumulativeRewardMetric`, `EpisodeLengthMetric`, `ExplorationRateMetric`) son `Metric` de [forja-train](../forja-train/README.es.md), así que sirven sus registros, reglas de parada y panel (feature `tui`).
 
@@ -36,6 +38,18 @@ En CPU (Ryzen AI 9 365, con la máquina a carga 14-19):
 
 El modo asíncrono cambia de una ejecución a otra. La semilla 1 también resuelve en la RTX 5060 Ti por CUDA (30000 pasos, 14 s) y en la Radeon 880M por Vulkan (26000 pasos, 19-39 s según la carga): con una red tan pequeña la CPU gana. `RlTraining::inference_device` deja la política en la CPU mientras se entrena en la GPU.
 
+## PPO, A2C y SAC
+
+Los pasos de entrenamiento coinciden con PyTorch, y los entornos con Gymnasium (`tests/oracle.rs`, solo ejecutado en la CPU). Con los ajustes de `tests/rl.rs`, redes de una capa de 64 y las semillas 1 a 10, en la CPU:
+
+| Algoritmo | Entorno | Semillas resueltas | Pasos de entorno | Media en 100 episodios |
+|---|---|---|---|---|
+| PPO | CartPole | 10 de 10 | 24576-40960 | 498-500 |
+| A2C | CartPole | 9 de 10 | 24576-196608 | 494-500; la que falla, 302 |
+| SAC | Pendulum | 10 de 10 | 6000-20000 | de -193 a -140; sin entrenar, unos -1300 |
+
+Pendulum no tiene una marca oficial: aquí cuenta como resuelto una media de -200 o más.
+
 ## Diferencias con Burn
 
 - Un episodio cortado por longitud (`truncated`) no es un final: el aprendiz sigue estimando el valor del estado siguiente. El ejemplo de Burn lo trata como final.
@@ -45,7 +59,9 @@ El modo asíncrono cambia de una ejecución a otra. La semilla 1 también resuel
 
 ## Límites
 
-- Solo hay entrenamiento *off-policy* y DQN; sin PPO, A2C ni SAC, que Burn tampoco trae.
+- PPO y A2C solo toman acciones discretas, y su actor y su crítico no comparten capas. SAC pide observaciones de una fila de números.
+- El entrenamiento *on-policy* es siempre por turnos, sin modo asíncrono, y no aprende de los pasos que siguen al último tramo completo.
+- PPO, A2C y SAC no se han ejecutado en ninguna GPU.
 - Un checkpoint no guarda la memoria de transiciones ni el estado de los entornos. Al reanudar se llena otra vez: el resultado no repite bit a bit el de no haber parado, a diferencia de `forja-train`.
 - Al reanudar una época interrumpida, sus métricas cuentan solo lo de después.
 - Los lotes salen de la memoria con reposición y sin prioridades.

@@ -3,7 +3,7 @@
 use crate::runner::mix;
 use crate::{
     AsyncEnvLoop, AsyncPolicy, EnvLoop, Environment, EnvironmentInit, EpisodeSummary, LockstepLoop,
-    Policy, PolicyLearner, StepOf, TransitionBuffer,
+    OnPolicyLearner, Policy, PolicyLearner, StepOf, TransitionBuffer,
 };
 use forja::{Device, Rng, io};
 use forja_train::{
@@ -47,6 +47,24 @@ impl Default for OffPolicyConfig {
             train_steps: 1,
             train_batch_size: 32,
             warmup_steps: 0,
+        }
+    }
+}
+
+/// The settings of the on-policy loop.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OnPolicyConfig {
+    /// Environments collecting experience, in turns.
+    pub num_envs: usize,
+    /// Steps of each environment before learning from them and forgetting them.
+    pub rollout_steps: usize,
+}
+
+impl Default for OnPolicyConfig {
+    fn default() -> OnPolicyConfig {
+        OnPolicyConfig {
+            num_envs: 8,
+            rollout_steps: 128,
         }
     }
 }
@@ -139,8 +157,8 @@ impl<L: PolicyLearner> Monitor<'_, L> {
     }
 }
 
-/// How experience is collected and learned from. [`RlTraining::off_policy`] is the one provided;
-/// another goes in [`RlTraining::strategy`] and keeps the metrics, evaluations and checkpoints.
+/// How experience is collected and learned from. [`RlTraining::off_policy`] and
+/// [`RlTraining::on_policy`] are those provided; another goes in [`RlTraining::strategy`] and keeps the metrics, evaluations and checkpoints.
 pub trait Strategy<L: PolicyLearner> {
     /// Acts and learns, reporting every step to `monitor`, until [`Monitor::steps`] reaches
     /// `until` or [`Monitor::should_stop`].
@@ -198,6 +216,44 @@ impl<L: PolicyLearner> Strategy<L> for OffPolicy<L> {
     }
 }
 
+struct OnPolicy<L: PolicyLearner> {
+    config: OnPolicyConfig,
+    make: MakeLoop<L>,
+    envs: Option<Box<dyn EnvLoop<L::Policy>>>,
+    /// Steps not learned from yet: a rollout may go on in the next epoch.
+    rollout: Vec<StepOf<L::Policy>>,
+}
+
+impl<L: OnPolicyLearner> Strategy<L> for OnPolicy<L> {
+    fn train(&mut self, learner: &mut L, until: usize, monitor: &mut Monitor<'_, L>) -> Result<()> {
+        // Whole turns of the environments, so none has acted ahead when the policy changes.
+        let size = self.config.num_envs * self.config.rollout_steps;
+        let envs = self
+            .envs
+            .get_or_insert_with(|| (self.make)(learner, monitor.steps()));
+        while monitor.steps() < until && !monitor.should_stop() {
+            let count = (size - self.rollout.len()).min(until - monitor.steps());
+            for step in envs.run_steps(count) {
+                monitor.env_step(&step)?;
+                self.rollout.push(step);
+            }
+            if self.rollout.len() < size {
+                continue;
+            }
+            for output in learner.learn(&self.rollout) {
+                let items = L::count(&output);
+                monitor.train_step(output, items)?;
+            }
+            self.rollout.clear();
+            envs.update_policy(learner.state());
+        }
+        Ok(())
+    }
+}
+
+/// Makes the on-policy loop. It is chosen where the learner is known to be an [`OnPolicyLearner`].
+type MakeOnPolicy<L> = fn(OnPolicyConfig, MakeLoop<L>) -> Box<dyn Strategy<L>>;
+
 /// What a run leaves, apart from the trained learner.
 #[derive(Clone, Debug)]
 pub struct Report {
@@ -231,6 +287,7 @@ pub struct RlTraining<'a, L: PolicyLearner, E: Environment, EI> {
     learner: &'a mut L,
     env_init: EI,
     off_policy: OffPolicyConfig,
+    on_policy: Option<(OnPolicyConfig, MakeOnPolicy<L>)>,
     custom: Option<Box<dyn Strategy<L>>>,
     steps: usize,
     epoch_steps: usize,
@@ -266,6 +323,7 @@ where
             learner,
             env_init,
             off_policy: OffPolicyConfig::default(),
+            on_policy: None,
             custom: None,
             steps: 10_000,
             epoch_steps: 1_000,
@@ -318,10 +376,32 @@ where
         assert!(config.train_interval > 0, "training every 0 steps");
         assert!(config.train_batch_size > 0, "batches of no transitions");
         self.off_policy = config;
+        self.on_policy = None;
         self
     }
 
-    /// Replaces the off-policy loop.
+    /// Learns from each rollout once it is complete, and then forgets it, in place of the
+    /// off-policy loop. Steps after the last whole rollout of the run are not learned from. Panics
+    /// if a setting is 0.
+    pub fn on_policy(mut self, config: OnPolicyConfig) -> Self
+    where
+        L: OnPolicyLearner,
+    {
+        assert!(config.num_envs > 0, "a loop with no environment");
+        assert!(config.rollout_steps > 0, "rollouts of no steps");
+        let make: MakeOnPolicy<L> = |config, make| {
+            Box::new(OnPolicy {
+                config,
+                make,
+                envs: None,
+                rollout: Vec::new(),
+            })
+        };
+        self.on_policy = Some((config, make));
+        self
+    }
+
+    /// Replaces the loop, whichever was chosen.
     pub fn strategy(mut self, strategy: impl Strategy<L> + 'static) -> Self {
         self.custom = Some(Box::new(strategy));
         self
@@ -514,12 +594,11 @@ where
         Ok((steps, history, epochs))
     }
 
-    /// The off-policy loop with its environments.
-    fn default_strategy(&self) -> OffPolicy<L> {
-        let c = self.off_policy.clone();
+    /// The environments with a policy that explores. With `autobatch`, each on its thread.
+    fn make_loop(&self, num_envs: usize, autobatch: Option<usize>) -> MakeLoop<L> {
         let (env_init, seed) = (self.env_init.clone(), self.seed);
-        let (inference, config) = (self.inference.clone(), c.clone());
-        let make = move |learner: &L, steps: usize| {
+        let inference = self.inference.clone();
+        Box::new(move |learner: &L, steps: usize| {
             let mut policy = learner.policy();
             if let Some(d) = &inference {
                 policy.to_device(d);
@@ -527,34 +606,31 @@ where
             policy.resume(steps);
             // A resumed run sees other episodes, not the first ones again.
             let seed = mix(seed, steps as u64);
-            let envs: Acting<L> = if config.asynchronous {
-                let agent = AsyncPolicy::new(config.autobatch_size, policy);
-                Box::new(AsyncEnvLoop::new(
-                    config.num_envs,
-                    &env_init,
-                    agent,
-                    seed,
-                    false,
-                ))
-            } else {
-                Box::new(LockstepLoop::new(
-                    config.num_envs,
-                    &env_init,
-                    policy,
-                    seed,
-                    false,
-                ))
+            let envs: Acting<L> = match autobatch {
+                Some(size) => {
+                    let agent = AsyncPolicy::new(size, policy);
+                    Box::new(AsyncEnvLoop::new(num_envs, &env_init, agent, seed, false))
+                }
+                None => Box::new(LockstepLoop::new(num_envs, &env_init, policy, seed, false)),
             };
             envs
-        };
-        OffPolicy {
+        })
+    }
+
+    /// The loop chosen, with its environments.
+    fn default_strategy(&self) -> Box<dyn Strategy<L>> {
+        if let Some((config, make)) = &self.on_policy {
+            return make(config.clone(), self.make_loop(config.num_envs, None));
+        }
+        let c = self.off_policy.clone();
+        Box::new(OffPolicy {
             memory: TransitionBuffer::new(c.replay_buffer_size),
-            rng: Rng::new(mix(seed, u64::MAX)),
+            rng: Rng::new(mix(self.seed, u64::MAX)),
+            make: self.make_loop(c.num_envs, c.asynchronous.then_some(c.autobatch_size)),
             config: c,
-            make: Box::new(make),
             envs: None,
             since: 0,
-        }
+        })
     }
 
     /// Trains. After an error, the checkpoints written so far are whole.
@@ -571,7 +647,7 @@ where
         let mut saver = Saver::new(&self.directory, self.interrupter.clone())?;
         let mut strategy: Box<dyn Strategy<L>> = match self.custom.take() {
             Some(custom) => custom,
-            None => Box::new(self.default_strategy()),
+            None => self.default_strategy(),
         };
 
         let infos = self.infos();

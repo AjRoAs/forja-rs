@@ -3,7 +3,7 @@ name = "forja-rl"
 version = "0.4.0"
 license = "MIT"
 edition = "2024"
-description = "Optional reinforcement learning for forja-rs: environments, policies, replay, off-policy training and DQN"
+description = "Optional reinforcement learning for forja-rs: environments, policies, replay, DQN, PPO, A2C and SAC"
 
 [features]
 default = ["ctrlc"]

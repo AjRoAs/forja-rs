@@ -1,11 +1,12 @@
 //! Reinforcement learning for forja-rs, optional: nothing in forja-rs needs this crate.
 //!
-//! - [`Environment`]: what an agent acts in. [`CartPole`] is one.
-//! - [`Policy`] decides the actions and [`PolicyLearner`] improves it; [`Dqn`] is one.
+//! - [`Environment`]: what an agent acts in. [`CartPole`] and [`Pendulum`] are two.
+//! - [`Policy`] decides the actions and [`PolicyLearner`] improves it: [`Dqn`] and [`Sac`] from a
+//!   memory, and [`ActorCritic`] (PPO and A2C) from what the policy has just done.
 //! - [`TransitionBuffer`]: the memory of past steps, from which batches are drawn.
 //! - [`LockstepLoop`] and [`AsyncEnvLoop`] run environments in parallel; [`AsyncPolicy`] serves
 //!   many of them from one thread, batching what they ask.
-//! - [`RlTraining`]: the whole off-policy run, with the metrics, checkpoints, stopping rules, logs
+//! - [`RlTraining`]: the whole run, off-policy or on-policy, with the metrics, checkpoints, stopping rules, logs
 //!   and panel of `forja-train`.
 //!
 //! ```
@@ -56,16 +57,20 @@
 
 #![warn(missing_docs)]
 
+mod actor_critic;
 mod async_policy;
 mod buffer;
 mod cartpole;
 mod dqn;
 mod env;
 mod metrics;
+mod pendulum;
 mod policy;
 mod runner;
+mod sac;
 mod training;
 
+pub use actor_critic::{ActorCritic, ActorCriticConfig, ActorCriticOutput, CategoricalPolicy};
 pub use async_policy::AsyncPolicy;
 pub use buffer::{Batchable, Transition, TransitionBatch, TransitionBuffer};
 pub use cartpole::CartPole;
@@ -75,8 +80,12 @@ pub use metrics::{
     CumulativeRewardInput, CumulativeRewardMetric, EpisodeLengthInput, EpisodeLengthMetric,
     ExplorationRateInput, ExplorationRateMetric,
 };
-pub use policy::{ActionContext, Policy, PolicyLearner, PolicyState, load_state, state_of};
+pub use pendulum::Pendulum;
+pub use policy::{
+    ActionContext, OnPolicyLearner, Policy, PolicyLearner, PolicyState, load_state, state_of,
+};
 pub use runner::{
     AsyncEnvLoop, EnvLoop, EpisodeSummary, LockstepLoop, StepOf, TimeStep, Trajectory, TrajectoryOf,
 };
-pub use training::{Monitor, OffPolicyConfig, Report, RlTraining, Strategy};
+pub use sac::{Sac, SacConfig, SacOutput, SquashedGaussian};
+pub use training::{Monitor, OffPolicyConfig, OnPolicyConfig, Report, RlTraining, Strategy};

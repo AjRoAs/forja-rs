@@ -1,4 +1,5 @@
-"""Oracles of forja-rl: CartPole-v1 of Gymnasium and DQN training steps in PyTorch.
+"""Oracles of forja-rl: CartPole-v1 and Pendulum-v1 of Gymnasium, and training steps of DQN, PPO, A2C
+and SAC in PyTorch.
 
 Needs torch, gymnasium, numpy and safetensors. Writes
 crates/forja-rl/tests/data/torch_rl.safetensors.
@@ -105,10 +106,197 @@ def dqn(name, loss_fn, double, clip):
         out[f"dqn.{name}.target.{key}"] = value.clone()
 
 
+def pendulum():
+    """Episodes of Gymnasium from known states. Ours takes the torque as a part of the largest, 2."""
+    env = gymnasium.make("Pendulum-v1")
+    rng = np.random.default_rng(1)
+    for case in range(4):
+        env.reset(seed=case)
+        start = rng.uniform([-np.pi, -1], [np.pi, 1])
+        env.unwrapped.state = start.copy()
+        states, actions, rewards, flags = [], [], [], []
+        for _ in range(200):
+            s = env.unwrapped.state
+            if case < 2:
+                action = np.float32(rng.uniform(-1.3, 1.3))
+            else:
+                # Pushes the way it goes: turns whole and reaches the limit of speed.
+                action = np.float32(np.sign(s[1]) if s[1] != 0 else 1)
+            _, reward, done, truncated, _ = env.step(np.array([2 * np.float64(action)]))
+            states.append(np.array(env.unwrapped.state, dtype=np.float64))
+            actions.append(action)
+            rewards.append(float(reward))
+            flags.append([done, truncated])
+        out[f"pendulum.{case}.start"] = torch.from_numpy(start)
+        out[f"pendulum.{case}.states"] = torch.from_numpy(np.stack(states))
+        out[f"pendulum.{case}.actions"] = torch.tensor(np.array(actions))
+        out[f"pendulum.{case}.rewards"] = torch.tensor(rewards, dtype=torch.float64)
+        out[f"pendulum.{case}.flags"] = torch.tensor(flags, dtype=torch.int32)
+
+
+def mlp(seed, inputs, outputs):
+    torch.manual_seed(seed)
+    return torch.nn.Sequential(
+        torch.nn.Linear(inputs, 16), torch.nn.ReLU(), torch.nn.Linear(16, outputs)
+    )
+
+
+def keep(prefix, module):
+    for key, value in module.state_dict().items():
+        out[f"{prefix}.{key}"] = value.clone()
+
+
+def actor_critic(name, clip, epochs, lam, normalize):
+    """Learning from three rollouts of 3 environments and 8 steps, with the whole rollout as batch."""
+    gamma, envs, length = 0.95, 3, 8
+    actor, critic = mlp(2, 4, 3), mlp(3, 4, 1)
+    params = [*actor.parameters(), *critic.parameters()]
+    optimizer = torch.optim.AdamW(params, lr=0.02, weight_decay=0.01)
+    keep(f"{name}.init.actor", actor)
+    keep(f"{name}.init.critic", critic)
+    g = torch.Generator().manual_seed(11)
+    told = []
+    clipped = 0
+    for rollout in range(3):
+        # [step, environment, ..], the order in which the steps come.
+        states = torch.randn(length, envs, 4, generator=g)
+        next_states = torch.randn(length, envs, 4, generator=g)
+        actions = torch.randint(0, 3, (length, envs), generator=g)
+        rewards = torch.randn(length, envs, generator=g) * 2
+        ends = torch.rand(length, envs, generator=g)
+        dones, cuts = ends < 0.15, (ends >= 0.15) & (ends < 0.3)
+        with torch.no_grad():
+            values = critic(states)[..., 0].double()
+            nxt = critic(next_states)[..., 0].double()
+            old = torch.distributions.Categorical(logits=actor(states)).log_prob(actions)
+        delta = rewards + gamma * nxt * ~dones - values
+        # The definition: the sum of the errors that follow in the episode.
+        gains = torch.zeros(length, envs, dtype=torch.float64)
+        for e in range(envs):
+            for t in range(length):
+                for k in range(t, length):
+                    gains[t, e] += (gamma * lam) ** (k - t) * delta[k, e]
+                    if dones[k, e] or cuts[k, e]:
+                        break
+        returns = (gains + values).float()
+        if normalize:
+            gains = (gains - gains.mean()) / (gains.std() + 1e-8)
+        gains = gains.float()
+        for _ in range(epochs):
+            policy = torch.distributions.Categorical(logits=actor(states))
+            log_prob = policy.log_prob(actions)
+            if clip is None:
+                policy_loss = -(log_prob * gains).mean()
+            else:
+                ratio = torch.exp(log_prob - old)
+                clipped += int(((ratio - 1).abs() > clip).sum())
+                limited = torch.clamp(ratio, 1 - clip, 1 + clip)
+                policy_loss = -torch.min(ratio * gains, limited * gains).mean()
+            value_loss = torch.nn.functional.mse_loss(critic(states)[..., 0], returns)
+            entropy = policy.entropy().mean()
+            loss = policy_loss + 0.5 * value_loss - 0.02 * entropy
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 0.5)
+            optimizer.step()
+            told.append([v.item() for v in (loss, policy_loss, value_loss, entropy)])
+        for key, v in [
+            ("states", states.reshape(-1, 4)),
+            ("next_states", next_states.reshape(-1, 4)),
+            ("actions", actions.reshape(-1).int()),
+            ("rewards", rewards.reshape(-1)),
+            ("dones", dones.reshape(-1).int()),
+            ("cuts", cuts.reshape(-1).int()),
+        ]:
+            out[f"{name}.{rollout}.{key}"] = v.contiguous()
+    assert clip is None or clipped > 10, clipped
+    out[f"{name}.told"] = torch.tensor(told)
+    keep(f"{name}.end.actor", actor)
+    keep(f"{name}.end.critic", critic)
+
+
+def sac():
+    """Six steps, in the order of Stable-Baselines3: alpha, critics, actor and targets."""
+    gamma, tau, n, k = 0.95, 0.1, 12, 2
+    actor = mlp(4, 3, 2 * k)
+    critics = torch.nn.ModuleList([mlp(5, 3 + k, 1), mlp(6, 3 + k, 1)])
+    targets = torch.nn.ModuleList([mlp(5, 3 + k, 1), mlp(6, 3 + k, 1)])
+    log_alpha = torch.nn.Parameter(torch.log(torch.tensor([0.5])))
+    optimizers = [
+        torch.optim.AdamW(p, lr=0.01, weight_decay=0.01)
+        for p in (actor.parameters(), critics.parameters(), [log_alpha])
+    ]
+    keep("sac.init.actor", actor)
+    keep("sac.init.critic", critics)
+    g = torch.Generator().manual_seed(13)
+
+    def draw(states, noise):
+        mean, log_std = actor(states).chunk(2, 1)
+        std = log_std.clamp(-20, 2).exp()
+        x = mean + std * noise
+        tanh = torch.distributions.transforms.TanhTransform()
+        log_prob = torch.distributions.Normal(mean, std).log_prob(x)
+        return torch.tanh(x), (log_prob - tanh.log_abs_det_jacobian(x, torch.tanh(x))).sum(1)
+
+    def value(nets, states, actions):
+        return [c(torch.cat([states, actions], 1))[:, 0] for c in nets]
+
+    def step(optimizer, loss):
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    told = []
+    for i in range(6):
+        states = torch.randn(n, 3, generator=g)
+        next_states = torch.randn(n, 3, generator=g)
+        actions = torch.rand(n, k, generator=g) * 2 - 1
+        rewards = torch.randn(n, generator=g) * 3
+        dones = (torch.rand(n, generator=g) < 0.3).float()
+        noise = torch.randn(n, k, generator=g)
+        next_noise = torch.randn(n, k, generator=g)
+        alpha = log_alpha.detach().exp()
+        new, log_prob = draw(states, noise)
+        step(optimizers[2], -(log_alpha * (log_prob.detach() - k)).mean())
+        with torch.no_grad():
+            a, lp = draw(next_states, next_noise)
+            nxt = torch.min(*value(targets, next_states, a)) - alpha * lp
+            goal = rewards + gamma * (1 - dones) * nxt
+        critic_loss = 0.5 * sum(
+            torch.nn.functional.mse_loss(v, goal) for v in value(critics, states, actions)
+        )
+        step(optimizers[1], critic_loss)
+        actor_loss = (alpha * log_prob - torch.min(*value(critics, states, new))).mean()
+        step(optimizers[0], actor_loss)
+        with torch.no_grad():
+            for t, p in zip(targets.parameters(), critics.parameters()):
+                t.mul_(1 - tau).add_(p, alpha=tau)
+        told.append([critic_loss.item(), actor_loss.item(), alpha.item()])
+        for key, v in [
+            ("states", states),
+            ("next_states", next_states),
+            ("actions", actions),
+            ("rewards", rewards),
+            ("dones", dones),
+            ("noise", noise),
+            ("next_noise", next_noise),
+        ]:
+            out[f"sac.{i}.{key}"] = v.contiguous()
+    out["sac.told"] = torch.tensor(told)
+    keep("sac.end.actor", actor)
+    keep("sac.end.critic", critics)
+    keep("sac.end.target", targets)
+    out["sac.end.log_alpha"] = log_alpha.detach().clone()
+
+
 cartpole()
 dqn("mse", torch.nn.functional.mse_loss, False, None)
 dqn("huber", torch.nn.functional.huber_loss, False, 0.05)
 dqn("double", torch.nn.functional.mse_loss, True, 100.0)
+pendulum()
+actor_critic("ppo", 0.1, 4, 0.9, True)
+actor_critic("a2c", None, 1, 1.0, False)
+sac()
 OUT.parent.mkdir(parents=True, exist_ok=True)
 save_file(out, OUT)
 print(OUT, len(out), "tensors", OUT.stat().st_size, "bytes")
