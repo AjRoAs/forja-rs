@@ -98,6 +98,10 @@ required-features = ["native", "npu"]
 
 # What the feature `std` brings: files, graphs, profiles and several devices.
 [[example]]
+name = "moe_dispatch"
+required-features = ["std"]
+
+[[example]]
 name = "devices"
 required-features = ["std"]
 

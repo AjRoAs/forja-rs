@@ -2,7 +2,7 @@
 shared expert) and FeedForward MoE computed by PyTorch in double precision, with their gradients,
 for tests/moe.rs.
 
-Usage: python scripts/gen_moe_fixtures.py   (needs torch and safetensors)
+Usage: python scripts/gen_moe_fixtures.py   (needs torch, transformers and safetensors)
 """
 from pathlib import Path
 import sys
@@ -10,6 +10,8 @@ import sys
 import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
+from transformers import DeepseekV3Config
+from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3TopkRouter
 
 torch.manual_seed(0)
 torch.set_default_dtype(torch.float64)
@@ -129,6 +131,30 @@ for e, (w1, b1, w2, b2) in enumerate(experts2):
         y2 = y2.index_add(0, tok, ye)
 out["moe_ffn.indices"] = indices2.to(torch.int32).contiguous()
 save_grad_case("moe_ffn", params2, [y2])
+
+# 4. The router of DeepSeek V3 and GLM-4.5 in transformers, which computes in single precision.
+torch.set_default_dtype(torch.float32)
+x4 = (torch.randn(40, 12) * 2).contiguous()
+bias = torch.randn(12) * 0.3
+out["sigmoid.logits"], out["sigmoid.bias"] = x4, bias
+for name, with_bias, groups, open_groups, normalize, scale in [
+    ("plain", False, 1, 1, True, 1.0), ("biased", True, 1, 1, False, 2.5), ("grouped", True, 4, 2, True, 2.5)
+]:
+    config = DeepseekV3Config(hidden_size=12, num_local_experts=12, num_experts_per_tok=4, n_group=groups,
+                              topk_group=open_groups, norm_topk_prob=normalize, routed_scaling_factor=scale)
+    router = DeepseekV3TopkRouter(config)
+    router.weight.data = torch.eye(12)
+    if with_bias:
+        router.e_score_correction_bias.data = bias
+    x = x4.clone().requires_grad_()
+    _, weights, indices = router(x)
+    # It does not sort them.
+    indices, order = indices.sort(-1)
+    weights = weights.gather(1, order)
+    w = torch.randn(40, 4)
+    (weights * w).sum().backward()
+    out |= {f"sigmoid.{name}.indices": indices.int().contiguous(), f"sigmoid.{name}.weights": weights.detach().contiguous(),
+            f"sigmoid.{name}.w": w, f"sigmoid.{name}.grad": x.grad.contiguous()}
 
 dest = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).parent.parent / "tests/data/moe.safetensors"
 save_file(out, str(dest))

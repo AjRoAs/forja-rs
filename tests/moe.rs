@@ -2,7 +2,7 @@
 //! PyTorch in double precision on the CPU and single precision on every device. Fixtures come from
 //! `scripts/gen_moe_fixtures.py`.
 
-use forja::nn::{FeedForward, GatedFeedForward, Linear, Moe, MoeConfig, Module, route};
+use forja::nn::{FeedForward, GatedFeedForward, Linear, Moe, MoeConfig, Module, SigmoidRouter, route};
 use forja::{DType, Device, Rng, Status, Tensor, Tolerance, io};
 use std::collections::BTreeMap;
 
@@ -260,4 +260,43 @@ fn moe_edge_cases_and_second_derivatives() {
         );
     }
     let _ = FeedForward::new(4, 6, &mut rng, &cpu);
+}
+
+#[test]
+fn sigmoid_routing_matches_transformers() {
+    let fx = fixtures();
+    let base = SigmoidRouter { scale: 2.5, ..SigmoidRouter::new(4) };
+    for dev in devices() {
+        let bias = Some(fx["sigmoid.bias"].to_device(&dev));
+        for (name, router) in [
+            ("plain", SigmoidRouter::new(4)),
+            ("biased", SigmoidRouter { bias: bias.clone(), normalize: false, ..base.clone() }),
+            ("grouped", SigmoidRouter { bias, groups: (4, 2), ..base.clone() }),
+        ] {
+            let get = |what: &str| fx[&format!("sigmoid.{name}.{what}")].to_device(&dev);
+            let logits = fx["sigmoid.logits"].to_device(&dev).requires_grad();
+            let routing = router.route(&logits);
+            // Those of the fixture go by index, and ours from the best to the worst.
+            let (indices, order) = routing.indices.sort(-1, false);
+            assert_eq!(indices.to_vec_i32(), get("indices").to_vec_i32(), "{name} on {}", dev.name());
+            let weights = routing.weights.take_along_axis(-1, &order);
+            close(name, &weights, &get("weights"), 1e-6);
+            let grads = (&weights * &get("w")).sum().backward();
+            close(name, grads.get(&logits).unwrap(), &get("grad"), 1e-6);
+        }
+        let empty = Tensor::zeros(&[0, 12], &dev);
+        assert_eq!(SigmoidRouter { groups: (4, 2), ..base.clone() }.route(&empty).indices.shape(), [0, 4]);
+    }
+}
+
+#[test]
+#[should_panic(expected = "no balance loss")]
+fn sigmoid_scores_are_no_probabilities() {
+    SigmoidRouter::new(1).route(&Tensor::zeros(&[2, 3], &Device::cpu())).balance_loss();
+}
+
+#[test]
+#[should_panic(expected = "4 of 12 experts from 1 of 4 groups")]
+fn groups_with_too_few_experts() {
+    SigmoidRouter { groups: (4, 1), ..SigmoidRouter::new(4) }.route(&Tensor::zeros(&[2, 12], &Device::cpu()));
 }
