@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>forja: tensors, autograd and neural networks in Rust</title>
+<meta name="description" content="A tensor, autograd and neural network library in Rust. The same model trains and infers on CPU, GPU and NPU.">
+<meta name="theme-color" content="#DC5033">
+<link rel="icon" type="image/svg+xml" href="assets/icon.svg">
+<link rel="stylesheet" href="style.css">
+<link rel="alternate" hreflang="en" href="https://ajroas.github.io/forja-rs/">
+<link rel="alternate" hreflang="es" href="https://ajroas.github.io/forja-rs/es/">
+</head>
+<body>
+<header class="hero">
+  <!-- The hammer of the logo; the page below is the anvil -->
+  <svg class="blow" viewBox="0 0 700 600" preserveAspectRatio="xMinYMax meet" aria-hidden="true">
+    <g class="hammer"><g transform="translate(262 599) rotate(-24) scale(3.3)">
+      <path fill="#5c5c5c" d="M60-80H600V-46H60Z"/>
+      <path fill="#fff" d="M0 0V-28L10-38V-88L0-98V-150H86V-98L76-88V-38L86-28V0Z"/>
+      <path fill="#b8b8b8" d="M58 0V-150H86V-98L76-88V-38L86-28V0Z"/>
+    </g></g>
+    <path class="sparks" fill="#fff" d="M222 588 40 560 44 530ZM214 562 74 462 96 434ZM350 590 640 505 650 540Z"/>
+  </svg>
+  <div class="wrap bar">
+    <svg viewBox="274 46 338 170" role="img" aria-label="forja">
+      <g fill="none" stroke="#141414" stroke-width="20">
+        <path d="M326 58H318A20 20 0 0 0 298 78V182M276 104H324"/>
+        <circle cx="372" cy="138" r="34"/>
+        <path d="M432 182V94M432 138A34 34 0 0 1 466 104H474"/>
+        <path d="M504 94V184A20 20 0 0 1 484 204H476"/>
+        <circle cx="566" cy="138" r="34"/>
+        <path d="M600 94V182"/>
+      </g>
+      <circle cx="504" cy="68" r="12" fill="#141414"/>
+    </svg>
+    <nav aria-label="Sections">
+      <a href="#start">Get started</a>
+      <a href="#hardware">Hardware</a>
+      <a href="#features">Features</a>
+      <a href="#timings">Timings</a>
+      <a href="es/" lang="es" hreflang="es">Español</a>
+    </nav>
+  </div>
+  <div class="wrap pitch">
+    <h1>Train and infer on CPU, GPU and NPU</h1>
+    <p>forja is a tensor, autograd and neural network library in Rust. It builds with <code>cargo build</code>, without SDKs or a C compiler.</p>
+    <div class="actions">
+      <a class="main" href="https://github.com/AjRoAs/forja-rs">View the code on GitHub</a>
+      <span>Version 0.4</span>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section id="start">
+    <div class="start">
+      <div>
+        <h2>One training step</h2>
+        <p>Clone the repository next to your project and add it to <code>Cargo.toml</code>. The package is called <code>forja-rs</code>; in code it is <code>forja</code>.</p>
+        <pre tabindex="0"><code>[dependencies]
+forja = { package = "forja-rs", path = "../forja-rs" }</code></pre>
+        <p>To change device, change its id: <code>cpu</code>, <code>gpu:0</code>, <code>cuda:0</code>, <code>hip:0</code>. The model stays the same.</p>
+      </div>
+      <pre tabindex="0"><code>use forja::{Device, Rng, Tensor, nn::{Linear, Module}, optim::AdamW};
+
+let device = Device::best(); // or Device::open("cuda:0")?
+let mut rng = Rng::new(0);
+let model = Linear::new(4, 2, true, &amp;mut rng, &amp;device);
+let mut opt = AdamW::new(model.params(), 1e-3, 1e-2);
+
+let x = Tensor::randn(&amp;[8, 4], &amp;mut rng, &amp;device);
+let loss = model.forward(&amp;x).cross_entropy(&amp;[0, 1, 0, 1, 0, 1, 0, 1]);
+opt.step(&amp;loss.backward());</code></pre>
+    </div>
+  </section>
+
+  <section id="hardware">
+    <h2>Where it runs, and where it has been tested</h2>
+    <p>Each vendor’s drivers are loaded at startup, if present. <code>cargo run --example devices</code> lists what your machine has.</p>
+    <div class="scroll" tabindex="0" role="region" aria-label="Hardware table">
+    <table>
+      <thead><tr><th scope="col">Device</th><th scope="col">Id</th><th scope="col">Status</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">CPU</th><td><code>cpu</code></td><td>Tested on x86-64</td></tr>
+        <tr><th scope="row">NVIDIA through CUDA</th><td><code>cuda:N</code></td><td>Tested</td></tr>
+        <tr><th scope="row">AMD through HIP (ROCm)</th><td><code>hip:N</code></td><td>Tested on an integrated Radeon</td></tr>
+        <tr><th scope="row">GPU through Vulkan</th><td><code>gpu:N</code></td><td>Tested on NVIDIA and AMD</td></tr>
+        <tr><th scope="row">GPU through DX12</th><td><code>gpu:N</code></td><td>Tested on NVIDIA and an integrated Radeon</td></tr>
+        <tr><th scope="row">GPU through OpenCL</th><td><code>opencl:N</code></td><td>Tested on NVIDIA and an integrated Radeon</td></tr>
+        <tr><th scope="row">Browser, through WebGPU</th><td><code>gpu:0</code></td><td>Tested in Chrome and Firefox on Linux</td></tr>
+        <tr><th scope="row">Browser, through WebGL 2</th><td><code>webgl</code></td><td>Tested on Linux, for inference</td></tr>
+        <tr><th scope="row">AMD XDNA 2 NPU</th><td><code>xdna</code></td><td>Tested on Linux, matrix products only</td></tr>
+        <tr><th scope="row">Qualcomm NPU</th><td><code>qnn</code></td><td>Tested only in an emulator</td></tr>
+        <tr><th scope="row">Microcontrollers, without an operating system</th><td><code>cpu</code></td><td>Tested only in QEMU, on a Cortex-M4F</td></tr>
+        <tr><th scope="row">GPU through Metal</th><td><code>gpu:N</code></td><td>Untested</td></tr>
+        <tr><th scope="row">Intel NPU and GPU</th><td><code>openvino:NPU</code>, <code>openvino:GPU</code></td><td>Untested on Intel</td></tr>
+        <tr><th scope="row">Apple NPU</th><td><code>coreml</code></td><td>Never run</td></tr>
+        <tr><th scope="row">Google Coral</th><td><code>coral:N</code></td><td>Never run on a Coral</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </section>
+
+  <section id="features">
+    <h2>Features</h2>
+    <dl>
+      <div><dt>Opens the weights you already have</dt><dd>safetensors, GGUF, <code>.pt</code> and <code>.bpk</code> with a single function. Reads GPTQ, AWQ, bitsandbytes, NVFP4 and MX layers.</dd></div>
+      <div><dt>Runs ONNX</dt><dd>Passes 2156 of the 2228 official operator tests. It also saves models written with forja as ONNX.</dd></div>
+      <div><dt>Quantizes</dt><dd>To the GGUF formats, with an importance matrix, or with your own scheme for weights and activations.</dd></div>
+      <div><dt>Splits a model</dt><dd><code>--device cuda:0+cpu</code> fills the GPU and leaves the rest on the CPU, for inference. Training can be split too, by data, layers or tensors.</dd></div>
+      <div><dt>Resumes without losing anything</dt><dd>A resumed training run gives the same weights, bit for bit.</dd></div>
+      <div><dt>Differentiates twice</dt><dd>Hessians, Jacobians and gradients that can be differentiated again, except in CTC and RNN-T.</dd></div>
+      <div><dt>Layers for language models</dt><dd>Attention with GQA, RoPE with YaRN, batched KV caches and LoRA, also on quantized weights.</dd></div>
+      <div><dt>Measures every kernel</dt><dd>How long each layer takes on the device’s own clock, and how close it gets to the device’s limit.</dd></div>
+      <div><dt>Optional crates</dt><dd>Data, metrics, training loop, reinforcement learning, vision and GPUs on another machine.</dd></div>
+    </dl>
+  </section>
+
+  <section id="timings">
+    <h2>Timings against PyTorch, including where it loses</h2>
+    <p>Milliseconds on an RTX 5060 Ti through CUDA. Lower is better; the fastest is underlined.</p>
+    <div class="scroll" tabindex="0" role="region" aria-label="Timings table">
+    <table>
+      <thead><tr><th scope="col">Operation</th><th scope="col" class="num">forja</th><th scope="col" class="num">PyTorch</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">conv2d 3x3, 2x320x64x64 to 320</th><td class="num"><span class="win">0.54</span></td><td class="num">1.84</td></tr>
+        <tr><th scope="row">The same, with the gradient of the kernel</th><td class="num">3.42</td><td class="num"><span class="win">2.98</span></td></tr>
+        <tr><th scope="row">conv2d 1x1, 2x640x32x32 to 1280</th><td class="num"><span class="win">0.33</span></td><td class="num">0.42</td></tr>
+        <tr><th scope="row">GroupNorm 2x320x64x64, 32 groups</th><td class="num"><span class="win">0.038</span></td><td class="num">0.053</td></tr>
+        <tr><th scope="row">LSTM of 512, 20 steps</th><td class="num"><span class="win">0.14</span></td><td class="num">0.37</td></tr>
+        <tr><th scope="row">softmax 16x1024x1024</th><td class="num">0.50</td><td class="num"><span class="win">0.37</span></td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p class="note">PyTorch 2.16 in <code>f32</code>, without TF32, which PyTorch enables by default for convolutions and makes them faster. The other measurements, and how they were taken, are in the <a href="https://github.com/AjRoAs/forja-rs/blob/main/docs/COMPARATIVA.md#tiempos">comparison</a> (in Spanish).</p>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <img src="assets/icon.svg" alt="" width="96" height="96">
+    <ul>
+      <li><a href="https://github.com/AjRoAs/forja-rs">Repository</a></li>
+      <li><a href="https://github.com/AjRoAs/forja-rs/blob/main/docs/BACKENDS.md">Backends</a></li>
+      <li><a href="https://github.com/AjRoAs/forja-rs/blob/main/docs/COMPARATIVA.md">Comparison</a></li>
+      <li><a href="https://github.com/AjRoAs/forja-rs/blob/main/docs/ONNX.md">ONNX tests</a></li>
+      <li><a href="https://github.com/AjRoAs/forja-rs/blob/main/docs/MIGRAR-DE-BURN.md">Migrating from Burn</a></li>
+      <li><a href="https://github.com/AjRoAs/forja-rs/blob/main/docs/PENDIENTE.md">What is missing</a></li>
+    </ul>
+    <span>The documentation is in Spanish.</span>
+  </div>
+</footer>
+</body>
+</html>

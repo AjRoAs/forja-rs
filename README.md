@@ -1,5 +1,7 @@
 # forja-rs
 
+<img src="assets/logo.svg" alt="Logo de forja: un escudo con un martillo que golpea un yunque" width="360">
+
 Librería pequeña de tensores, autograd y redes neuronales en Rust. El mismo modelo entrena e infiere en CPU, GPU y NPU.
 
 ```rust
