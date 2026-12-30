@@ -88,6 +88,14 @@ pub trait Module {
         None
     }
 
+    /// Calls `f` with every weight of this layer that takes an adapter, not those of its submodules, and its name in
+    /// [`Module::params`]. A layer with a single `weight` gives [`Module::lora_slot`] instead.
+    fn lora_slots(&mut self, f: &mut dyn FnMut(&str, &mut dyn LoraTarget)) {
+        if let Some(slot) = self.lora_slot() {
+            f("weight", slot);
+        }
+    }
+
     /// Maps a wrapped LoRA weight to the parameter exposed by this module.
     fn lora_parameter_aliases(&self) -> Vec<(Param, Param)> {
         Vec::new()

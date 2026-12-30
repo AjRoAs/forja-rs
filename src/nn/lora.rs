@@ -1,9 +1,9 @@
 //! Low-rank adapters (LoRA): fine-tuning that trains two small matrices per layer and leaves the
-//! weights frozen, even when they are quantized. Linear, convolution and embedding layers take
-//! them, one at a time or by name with [`apply_lora`].
+//! weights frozen, even when they are quantized. Linear, convolution, embedding and recurrent layers
+//! take them, one at a time or by name with [`apply_lora`].
 
 use std::prelude::v1::*;
-use super::{Conv, Conv2d, Embedding, Init, Linear, Module, Param, ParamGroup};
+use super::{Conv, Conv2d, Dropout, Embedding, Init, Linear, Module, Param, ParamGroup};
 use crate::{DType, Rng, Tensor, no_grad};
 
 /// The adapter of a layer: it adds `scale * B A` to the weight, with `A` of shape
@@ -17,11 +17,14 @@ pub struct Lora {
     pub b: Param,
     /// `alpha / rank`.
     pub scale: f32,
+    /// Drops values of what `A` multiplies, and not of what the frozen weight does. An embedding ignores it, as in PEFT,
+    /// and a recurrent layer cannot have it.
+    pub dropout: Option<Dropout>,
 }
 
 impl Lora {
     /// An adapter for a weight of `shape`, `[output, input, ..]`.
-    fn new(shape: &[usize], rank: usize, alpha: f32, rng: &mut Rng, like: &Tensor) -> Lora {
+    pub(super) fn new(shape: &[usize], rank: usize, alpha: f32, rng: &mut Rng, like: &Tensor) -> Lora {
         assert!(rank > 0, "a LoRA adapter of rank 0");
         let mut a = shape.to_vec();
         a[0] = rank;
@@ -32,17 +35,32 @@ impl Lora {
             a: super::init(&a, fan_in, rng, like.device()),
             b: Param::new(&Tensor::zeros(&b, like.device())),
             scale: alpha / rank as f32,
+            dropout: None,
         }
     }
 
-    /// `scale * B (A x)` for the adapter of a linear layer.
+    /// `scale * B (A x)` for the adapter of a linear layer, with its dropout.
     pub fn forward(&self, x: &Tensor) -> Tensor {
-        let x = x.matmul_t(&self.a.get()).matmul_t(&self.b.get());
+        let x = self.dropped(x).matmul_t(&self.a.get()).matmul_t(&self.b.get());
         x * self.scale
     }
 
+    fn dropped(&self, x: &Tensor) -> Tensor {
+        self.dropout.as_ref().map_or_else(|| x.clone(), |d| d.forward(x))
+    }
+
+    pub(super) fn set_training(&mut self, training: bool) {
+        if let Some(d) = &mut self.dropout {
+            d.training = training;
+        }
+    }
+
+    pub(super) fn rng(&self) -> Option<&std::sync::Mutex<Rng>> {
+        self.dropout.as_ref().and_then(|d| d.rng())
+    }
+
     /// `scale * B A` in the shape of the weight.
-    fn delta(&self, shape: &[usize]) -> Tensor {
+    pub(super) fn delta(&self, shape: &[usize]) -> Tensor {
         let (a, b) = (self.a.get(), self.b.get());
         let rank = a.shape()[0];
         let b = b.reshape(&[shape[0], rank]);
@@ -71,8 +89,25 @@ pub(super) fn adapted(weight: &Param, lora: Option<&Lora>) -> Tensor {
     }
 }
 
+/// `conv(x, weight)` with the adapter of a convolution.
+pub(super) fn adapted_conv(
+    x: &Tensor,
+    weight: &Param,
+    lora: Option<&Lora>,
+    conv: impl Fn(&Tensor, &Tensor) -> Tensor,
+) -> Tensor {
+    let drops = |l: &&Lora| l.dropout.as_ref().is_some_and(|d| d.training && d.p > 0.0);
+    let Some(l) = lora.filter(drops) else {
+        return conv(x, &adapted(weight, lora));
+    };
+    // The frozen weight sees the whole input.
+    let w = weight.get().detach().to_float();
+    let delta = l.delta(w.shape()).to_dtype(w.dtype());
+    &conv(x, &w) + &conv(&l.dropped(x), &delta)
+}
+
 /// Adds `delta` to a weight and keeps its type: a quantized one is quantized again.
-fn fold(weight: &Param, delta: impl FnOnce(&[usize]) -> Tensor) {
+pub(super) fn fold(weight: &Param, delta: impl FnOnce(&[usize]) -> Tensor) {
     no_grad(|| {
         let w = weight.get().to_float();
         let delta = delta(w.shape()).to_dtype(w.dtype());
@@ -86,6 +121,12 @@ pub trait LoraTarget {
     fn weight_param(&self) -> &Param;
     /// The adapter, if it has one.
     fn adapter(&self) -> Option<&Lora>;
+    /// The adapter, to change it.
+    fn adapter_mut(&mut self) -> Option<&mut Lora>;
+    /// Whether [`Lora::dropout`] can be used.
+    fn takes_dropout(&self) -> bool {
+        true
+    }
     /// Freezes the layer's own parameters and adds an adapter.
     fn add_lora(&mut self, rank: usize, alpha: f32, rng: &mut Rng);
     /// Folds the adapter into the weight and removes it.
@@ -100,6 +141,9 @@ macro_rules! target {
             }
             fn adapter(&self) -> Option<&Lora> {
                 self.lora.as_ref()
+            }
+            fn adapter_mut(&mut self) -> Option<&mut Lora> {
+                self.lora.as_mut()
             }
             fn add_lora(&mut self, rank: usize, alpha: f32, rng: &mut Rng) {
                 <$layer>::add_lora(self, rank, alpha, rng);
@@ -145,6 +189,7 @@ impl Embedding {
             a: Param::new(&Tensor::randn(&[rank, count], rng, w.device())),
             b: Param::new(&Tensor::zeros(&[size, rank], w.device())),
             scale: alpha / rank as f32,
+            dropout: None,
         });
     }
 
@@ -171,6 +216,8 @@ pub struct LoraConfig {
     pub target: ParamGroup,
     /// Quantizes each adapted weight first: QLoRA.
     pub quantize: Option<DType>,
+    /// The probability of dropping each value that enters an adapter: see [`Lora::dropout`]. 0 is none.
+    pub dropout: f32,
 }
 
 impl LoraConfig {
@@ -182,6 +229,7 @@ impl LoraConfig {
             std: None,
             target: ParamGroup::all(),
             quantize: None,
+            dropout: 0.0,
         }
     }
 }
@@ -202,14 +250,14 @@ fn each_slot(
     );
     let before = aliases.len();
     aliases.extend(m.lora_parameter_aliases());
-    if let Some(slot) = m.lora_slot() {
+    m.lora_slots(&mut |weight, slot| {
         let name = if path.is_empty() {
-            "weight".to_string()
+            weight.to_string()
         } else {
-            format!("{path}.weight")
+            format!("{path}.{weight}")
         };
         f(&name, slot, supported, aliases);
-    }
+    });
     for (name, child) in m.children_mut() {
         let path = match (path.is_empty(), name.is_empty()) {
             (_, true) => path.to_string(),
@@ -223,7 +271,7 @@ fn each_slot(
 
 /// Adds an adapter to every layer of `model` that takes one and is chosen by `config.target`, and
 /// freezes every parameter that is not an adapter. Returns how many layers got one. Train
-/// [`lora_params`]. Panics before changing the model if a selected layer cannot be quantized.
+/// [`lora_params`]. Panics before changing the model if a selected layer cannot be quantized, or cannot have dropout.
 pub fn apply_lora(model: &mut dyn Module, config: &LoraConfig, rng: &mut Rng) -> usize {
     let mut selected = Vec::new();
     each_slot(
@@ -244,6 +292,10 @@ pub fn apply_lora(model: &mut dyn Module, config: &LoraConfig, rng: &mut Rng) ->
                 assert!(
                     config.quantize.is_none() || supported.0,
                     "LoRA quantization is not supported for {name}"
+                );
+                assert!(
+                    config.dropout == 0.0 || layer.takes_dropout(),
+                    "LoRA dropout is not supported for {name}"
                 );
                 selected.push((name.to_string(), layer.weight_param().clone()));
             }
@@ -268,6 +320,9 @@ pub fn apply_lora(model: &mut dyn Module, config: &LoraConfig, rng: &mut Rng) ->
             layer.add_lora(config.rank, config.alpha, rng);
             if let (Some(std), Some(l)) = (config.std, layer.adapter()) {
                 Init::Normal { mean: 0.0, std }.apply(&l.a, rng);
+            }
+            if let (true, Some(l)) = (config.dropout != 0.0, layer.adapter_mut()) {
+                l.dropout = Some(Dropout::new(config.dropout, rng));
             }
             count += 1;
         },
@@ -302,6 +357,16 @@ pub fn merge_lora(model: &mut dyn Module) {
         &mut Vec::new(),
         &mut |_, layer, _, _| layer.merge_lora(),
     );
+}
+
+/// Every adapter of `model`, with the name of its weight.
+#[cfg(feature = "std")]
+pub(crate) fn each_adapter(model: &mut dyn Module, f: &mut dyn FnMut(&str, &Lora)) {
+    each_slot(model, "", (true, true), &mut Vec::new(), &mut |name, layer, _, _| {
+        if let Some(l) = layer.adapter() {
+            f(name, l);
+        }
+    });
 }
 
 fn is_adapter(name: &str) -> bool {

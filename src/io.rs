@@ -32,7 +32,7 @@ pub use burnpack::BurnPack;
 #[cfg(feature = "std")]
 pub use imatrix::{Activations, Imatrix};
 #[cfg(feature = "std")]
-pub use lora::Adapter;
+pub use lora::{Adapter, save_lora};
 pub use low_rank::LowRank;
 #[cfg(feature = "std")]
 #[doc(hidden)]

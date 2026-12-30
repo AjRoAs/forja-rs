@@ -3,7 +3,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use forja::io::{self, Adapter, LowRank, Recipe, Remap, Storage, Weight, Weights};
-use forja::nn::{Checkpoint, QuantLinear};
+use forja::nn::{self, Checkpoint, Module, QuantLinear};
 use forja::{BlockFormat, BlockWeight, DType, Device, Rng, Status, Tensor};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -258,4 +258,61 @@ fn what_would_be_wrong_is_an_error() {
     let x = t(&[3, shape[1]]);
     let want = &w.product(&x) + &x.matmul_t(lora.a()).matmul_t(lora.b());
     close(&w.with_lora(&lora).unwrap().product(&x), &want, 1e-5, "gptq");
+}
+
+struct Net {
+    embed: nn::Embedding,
+    up: nn::Linear,
+    square: nn::Linear,
+    image: nn::Conv2d,
+    memory: nn::Gru,
+}
+
+impl Module for Net {
+    fn forward(&self, _: &Tensor) -> Tensor {
+        unreachable!()
+    }
+    forja::submodules!(embed, up, square, image, memory);
+}
+
+/// What `save_lora` writes, read as an adapter of PEFT, is what the layers merge.
+#[test]
+fn saved_adapters_are_those_of_peft() {
+    let (cpu, mut rng) = (Device::cpu(), Rng::new(6));
+    let mut net = Net {
+        // As wide as long: its shape does not tell that it is a table.
+        embed: nn::Embedding::new(8, 8, &mut rng, &cpu),
+        up: nn::Linear::new(8, 6, true, &mut rng, &cpu),
+        square: nn::Linear::new(6, 6, false, &mut rng, &cpu),
+        image: nn::Conv2d::new(2, 4, 3, true, &mut rng, &cpu),
+        memory: nn::Gru::new(8, 8, 1, false, &mut rng, &cpu),
+    };
+    let dir = std::env::temp_dir().join(format!("forja-save-lora-{}", std::process::id()));
+    assert!(why(io::save_lora(&dir, &mut net, str::to_string)).contains("without LoRA"));
+    net.embed.add_lora(2, 3.0, &mut rng);
+    net.up.add_lora(3, 1.0, &mut rng);
+    net.square.add_lora(2, 5.0, &mut rng);
+    net.image.add_lora(2, 3.0, &mut rng);
+    for (_, p) in nn::lora_params(net.params()) {
+        p.set(&Tensor::randn(p.get().shape(), &mut rng, &cpu));
+    }
+    let base: BTreeMap<String, Tensor> =
+        net.params().into_iter().filter(|(n, _)| !n.contains("lora_")).map(|(n, p)| (format!("m.{n}"), p.get())).collect();
+    io::save_lora(&dir, &mut net, |layer| format!("m.{layer}")).unwrap();
+    let adapter = Adapter::open(&dir).unwrap();
+    assert_eq!(adapter.pairs.len(), 4);
+    nn::merge_lora(&mut net);
+    for (name, p) in net.params() {
+        let name = format!("m.{name}");
+        let Some(pair) = adapter.pairs.get(&name) else { continue };
+        let want = &base[&name] + &pair.delta(base[&name].shape()).unwrap();
+        close(&p.get(), &want, 1e-6, &name);
+    }
+    let same = |_: &str| "same".to_string();
+    net.up.add_lora(2, 1.0, &mut rng);
+    net.square.add_lora(2, 1.0, &mut rng);
+    assert!(why(io::save_lora(&dir, &mut net, same)).contains("two layers called same"));
+    nn::apply_lora(&mut net, &nn::LoraConfig::new(2, 4.0), &mut rng);
+    assert!(why(io::save_lora(&dir, &mut net, str::to_string)).contains("memory.weight_ih_l0"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

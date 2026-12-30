@@ -734,6 +734,94 @@ fn spectral_norm_lora_and_removal_preserve_behavior() {
     }
 }
 
+/// The dropout of an adapter changes only what the adapter sees, and only while training.
+#[test]
+fn lora_dropout_acts_on_the_adapter_alone() {
+    /// `f` gives the output of the layer for an input.
+    fn check(dev: &Device, layer: &mut dyn Module, shape: &[usize], base: &dyn Fn(&Tensor) -> Tensor) {
+        let mut rng = Rng::new(8);
+        let mut config = LoraConfig::new(2, 3.0);
+        config.dropout = 0.4;
+        assert_eq!(nn::apply_lora(layer, &config, &mut rng), 1);
+        for (_, p) in nn::lora_params(layer.params()) {
+            p.set(&Tensor::randn(p.get().shape(), &mut rng, dev));
+        }
+        let x = Tensor::randn(shape, &mut rng, dev);
+        layer.set_training(false);
+        assert!(layer.rng().is_some());
+        let adapter = |x: &Tensor| &layer.forward(x) - &base(x);
+        let state = layer.rng().unwrap().lock().unwrap().clone();
+        let dropped = nn::dropout(&x, 0.4, &mut state.clone());
+        assert!(dropped.to_vec().contains(&0.0));
+        let want = &base(&x) + &adapter(&dropped);
+        let quiet = layer.forward(&x);
+        layer.set_training(true);
+        let y = layer.forward(&x);
+        close("dropout of an adapter", &y, &want);
+        assert!(y.to_vec() != quiet.to_vec());
+        let grads = y.square().sum().backward();
+        assert_eq!(grads.len(), 2, "gradients beyond A and B");
+    }
+    for dev in devices() {
+        let mut rng = Rng::new(3);
+        let mut layer = Linear::new(6, 5, true, &mut rng, &dev);
+        let (w, b) = (layer.weight.get().detach(), layer.bias.as_ref().unwrap().get().detach());
+        check(&dev, &mut layer, &[4, 6], &|x| &x.matmul_t(&w) + &b);
+        let mut layer = nn::Conv2d::new(4, 6, 3, true, &mut rng, &dev);
+        let (w, b) = (layer.weight.get().detach(), layer.bias.as_ref().unwrap().get().detach());
+        let b = b.reshape(&[6, 1, 1]);
+        check(&dev, &mut layer, &[2, 4, 5, 5], &|x| &x.conv2d(&w, 1, 0) + &b);
+        let mut layer = Conv::new(4, 6, &[3], 2, false, &mut rng, &dev);
+        let (w, options) = (layer.weight.get().detach(), layer.options.clone());
+        check(&dev, &mut layer, &[2, 4, 9], &|x| x.conv(&w, &options));
+    }
+}
+
+#[test]
+fn recurrent_layers_take_adapters() {
+    for dev in devices() {
+        let fx = Fixtures::new(&dev);
+        let mut rng = Rng::new(0);
+        let layers: [(&str, Box<dyn Module>); 3] = [
+            ("lora_lstm", Box::new(Lstm::new(3, 4, 2, true, &mut rng, &dev))),
+            ("lora_gru", Box::new(Gru::new(3, 4, 2, true, &mut rng, &dev))),
+            ("lora_rnn", Box::new(Rnn::new(3, 4, 2, true, &mut rng, &dev))),
+        ];
+        for (case, mut layer) in layers {
+            assert_eq!(nn::apply_lora(&mut *layer, &LoraConfig::new(2, 3.0), &mut rng), 8);
+            let params = layer.params();
+            assert_eq!(nn::lora_params(params.clone()).len(), 16);
+            fx.load(case, &params);
+            fx.check(case, &params, |x| layer.forward(&x[0]));
+            let x = fx.get(&format!("{case}.x0"));
+            assert_eq!(layer.forward(x).sum().backward().len(), 16, "{case}: gradients beyond the adapters");
+            nn::merge_lora(&mut *layer);
+            assert_eq!(layer.params().len(), 16);
+            close(case, &layer.forward(x), fx.get(&format!("{case}.y")));
+        }
+    }
+    // Quantized, with an adapter and after merging it.
+    let mut layer = Lstm::new(32, 32, 1, false, &mut Rng::new(1), &Device::cpu());
+    let mut config = LoraConfig::new(2, 3.0);
+    config.quantize = Some(DType::Q8_0);
+    assert_eq!(nn::apply_lora(&mut layer, &config, &mut Rng::new(2)), 2);
+    let x = Tensor::randn(&[1, 3, 32], &mut Rng::new(3), &Device::cpu());
+    let before = layer.forward(&x);
+    nn::merge_lora(&mut layer);
+    assert_eq!(layer.weights[0][0].get().dtype(), DType::Q8_0);
+    // B is zero, and quantizing again the same values gives nearly the same.
+    layer.forward(&x).check_close(&before, Tolerance::absolute(0.02)).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "LoRA dropout is not supported for weight_ih_l0")]
+fn recurrent_layers_refuse_the_dropout_of_an_adapter() {
+    let mut layer = Gru::new(3, 4, 1, false, &mut Rng::new(1), &Device::cpu());
+    let mut config = LoraConfig::new(2, 3.0);
+    config.dropout = 0.1;
+    nn::apply_lora(&mut layer, &config, &mut Rng::new(2));
+}
+
 #[test]
 fn spectral_norm_rejects_lora_quantization_before_changes() {
     let dev = Device::cpu();

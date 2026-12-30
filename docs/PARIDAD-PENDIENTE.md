@@ -82,9 +82,7 @@ La recomendación es (a). Cambia el comportamiento: revisa los productos (inferl
 - **Relleno.** Falta `Same` en `PoolOptions` y como ajuste de la capa.
 - **Inicializadores.** `Init::apply_to` no toca el sesgo.
 - **LoRA y reparametrización.**
-  - LoRA no cubre las recurrentes ni las capas del usuario.
   - LoRA no tiene tipo para sus factores (`set_dtype`).
-  - Falta `materialize` para fundir LoRA en los pesos.
   - La reparametrización no vive en el parámetro.
   - `fork` no es una sola llamada.
 

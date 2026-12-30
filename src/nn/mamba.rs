@@ -146,12 +146,7 @@ impl Mamba {
             }
             let mut conv_no_pad = self.conv1d.options.clone();
             conv_no_pad.padding = Vec::new();
-            let w = self.conv1d.weight.get();
-            let mut y = joined.conv(&w, &conv_no_pad);
-            if let Some(b) = &self.conv1d.bias {
-                y = &y + &b.get().reshape(&[1, self.inner, 1]);
-            }
-            y.permute(&[0, 2, 1])
+            self.conv1d.run(&joined, &conv_no_pad).permute(&[0, 2, 1])
         } else {
             self.conv1d.forward(&x_ch).permute(&[0, 2, 1])
         };

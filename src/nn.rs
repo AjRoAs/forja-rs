@@ -59,6 +59,8 @@ pub use group::ParamGroup;
 pub use initializer::*;
 pub use layers::*;
 pub use lora::*;
+#[cfg(feature = "std")]
+pub(crate) use lora::each_adapter;
 pub use mamba::*;
 pub use moe::*;
 pub use module::*;
@@ -305,6 +307,14 @@ impl Module for Linear {
         }
         params
     }
+    fn set_training(&mut self, training: bool) {
+        if let Some(l) = &mut self.lora {
+            l.set_training(training);
+        }
+    }
+    fn rng(&self) -> Option<&Mutex<Rng>> {
+        self.lora.as_ref()?.rng()
+    }
     fn lora_slot(&mut self) -> Option<&mut dyn LoraTarget> {
         Some(self)
     }
@@ -360,8 +370,7 @@ impl Module for Conv2d {
             .is_none()
             .then(|| self.weight.quantized_conv(x, options));
         let y = quantized.flatten().unwrap_or_else(|| {
-            let w = adapted(&self.weight, self.lora.as_ref());
-            x.conv2d(&w, self.stride, self.padding)
+            adapted_conv(x, &self.weight, self.lora.as_ref(), |x, w| x.conv2d(w, self.stride, self.padding))
         });
         self.bias.as_ref().map_or(y.clone(), |b| {
             let b = b.get();
@@ -373,6 +382,14 @@ impl Module for Conv2d {
         let mut params = weight_bias(&self.weight, &self.bias);
         params.extend(self.lora.iter().flat_map(Lora::params));
         params
+    }
+    fn set_training(&mut self, training: bool) {
+        if let Some(l) = &mut self.lora {
+            l.set_training(training);
+        }
+    }
+    fn rng(&self) -> Option<&Mutex<Rng>> {
+        self.lora.as_ref()?.rng()
     }
     fn lora_slot(&mut self) -> Option<&mut dyn LoraTarget> {
         Some(self)

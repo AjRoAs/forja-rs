@@ -1,6 +1,7 @@
-//! LoRA adapters in files, of PEFT and of llama.cpp: [`Adapter`].
+//! LoRA adapters in files, of PEFT and of llama.cpp: [`Adapter`], and [`save_lora`].
 
 use super::{LowRank, Remap, Weights};
+use crate::nn::{Lora, Module, Param, each_adapter};
 use crate::{Device, Error, Result, Tensor};
 use regex_lite::Regex;
 use serde_json::Value as Json;
@@ -257,4 +258,82 @@ impl Config {
         let scale = alpha / if self.rooted { rank.sqrt() } else { rank };
         LowRank::new(a, b, scale as f32).map_err(|e| about(layer, e))
     }
+}
+
+/// Saves the adapters of a model in the directory `dir`, as PEFT does: `adapter_model.safetensors` and
+/// `adapter_config.json`. PEFT opens it over the same model, and [`Adapter::open`] too.
+///
+/// `name` turns the name of each layer, such as `layers.0.linear`, into the one it has in PyTorch, where PEFT looks for
+/// it. Only the adapters are saved, not other parameters that were trained with them.
+///
+/// It fails with the adapters of recurrent layers, which PEFT does not have. Those of convolutions with groups have other
+/// shapes than in PEFT, which refuses to load them.
+///
+/// ```
+/// use forja::{Device, Rng, io, nn};
+/// let mut rng = Rng::new(0);
+/// let mut model = nn::GatedFeedForward::new(4, 8, true, &mut rng, &Device::cpu());
+/// nn::apply_lora(&mut model, &nn::LoraConfig::new(2, 4.0), &mut rng);
+/// let dir = std::env::temp_dir().join("forja-save-lora");
+/// io::save_lora(&dir, &mut model, |layer| format!("encoder.{layer}"))?;
+/// assert!(io::Adapter::open(&dir)?.pairs.contains_key("encoder.up_proj.weight"));
+/// # Ok::<(), forja::Error>(())
+/// ```
+pub fn save_lora(dir: impl AsRef<Path>, model: &mut dyn Module, name: impl Fn(&str) -> String) -> Result<()> {
+    let params = model.params();
+    let tables: Vec<&Param> = params.iter().filter(|(n, _)| n.ends_with("lora_embedding_A")).map(|(_, p)| p).collect();
+    let (mut tensors, mut layers, mut wrong) = (BTreeMap::new(), BTreeMap::new(), None);
+    let mut dropout = 0f32;
+    each_adapter(model, &mut |weight, lora: &Lora| {
+        let Some(layer) = weight.strip_suffix(".weight") else {
+            wrong.get_or_insert(format!("PEFT has no adapters for a weight called {weight}"));
+            return;
+        };
+        let layer = name(layer);
+        let halves = match tables.iter().any(|p| p.same(&lora.a)) {
+            true => ["lora_embedding_A", "lora_embedding_B"],
+            false => ["lora_A.weight", "lora_B.weight"],
+        };
+        for (half, p) in halves.iter().zip([&lora.a, &lora.b]) {
+            tensors.insert(format!("base_model.model.{layer}.{half}"), p.get());
+        }
+        let rank = lora.a.get().shape()[0];
+        // In `f64` the division by the rank gives the same scale back.
+        if layers.insert(layer.clone(), (rank, f64::from(lora.scale) * rank as f64)).is_some() {
+            wrong.get_or_insert(format!("two layers called {layer}"));
+        }
+        dropout = dropout.max(lora.dropout.as_ref().map_or(0.0, |d| d.p));
+    });
+    if let Some(why) = wrong {
+        return Err(bad(why));
+    }
+    let Some(&(rank, alpha)) = layers.values().next() else {
+        return Err(bad("a model without LoRA adapters".into()));
+    };
+    // The keys of these two are regular expressions.
+    let exact = |layer: &str| layer.replace('.', "\\.");
+    let others = |differs: &dyn Fn(&(usize, f64)) -> Option<Json>| -> Json {
+        let own = layers.iter().filter_map(|(l, of)| Some((exact(l), differs(of)?)));
+        Json::Object(own.collect())
+    };
+    let config = serde_json::json!({
+        "peft_type": "LORA",
+        "r": rank,
+        "lora_alpha": alpha,
+        "rank_pattern": others(&|&(r, _)| (r != rank).then(|| r.into())),
+        "alpha_pattern": others(&|&(_, a)| (a != alpha).then(|| a.into())),
+        "target_modules": layers.keys().collect::<Vec<_>>(),
+        "lora_dropout": dropout,
+        "bias": "none",
+        "fan_in_fan_out": false,
+        "inference_mode": true,
+        "init_lora_weights": true,
+        "task_type": null,
+    });
+    let dir = dir.as_ref();
+    std::fs::create_dir_all(dir)?;
+    super::save(dir.join("adapter_model.safetensors"), &tensors)?;
+    let config = serde_json::to_string_pretty(&config).map_err(super::format_err)?;
+    std::fs::write(dir.join("adapter_config.json"), config)?;
+    Ok(())
 }

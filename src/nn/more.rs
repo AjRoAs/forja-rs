@@ -51,27 +51,41 @@ fn add_channels(y: Tensor, bias: Option<Tensor>) -> Tensor {
     }
 }
 
-impl Module for Conv {
-    fn forward(&self, x: &Tensor) -> Tensor {
-        let _layer = crate::profile::layer(self);
+impl Conv {
+    /// The layer with other options than its own.
+    pub(super) fn run(&self, x: &Tensor, options: &ConvOptions) -> Tensor {
         // An adapter needs the values of the weight.
         let quantized = self
             .lora
             .is_none()
-            .then(|| self.weight.quantized_conv(x, || self.options.clone()));
+            .then(|| self.weight.quantized_conv(x, || options.clone()));
         let y = quantized.flatten().unwrap_or_else(|| {
-            let w = adapted(&self.weight, self.lora.as_ref());
-            x.conv(&w, &self.options)
+            adapted_conv(x, &self.weight, self.lora.as_ref(), |x, w| x.conv(w, options))
         });
         let bias = self.bias.as_ref().map(Param::get);
         // With an adapter the layer's own bias is frozen too.
         let bias = bias.map(|b| if self.lora.is_some() { b.detach() } else { b });
         add_channels(y, bias)
     }
+}
+
+impl Module for Conv {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        let _layer = crate::profile::layer(self);
+        self.run(x, &self.options)
+    }
     fn params(&self) -> Vec<(String, Param)> {
         let mut params = weight_bias(&self.weight, &self.bias);
         params.extend(self.lora.iter().flat_map(Lora::params));
         params
+    }
+    fn set_training(&mut self, training: bool) {
+        if let Some(l) = &mut self.lora {
+            l.set_training(training);
+        }
+    }
+    fn rng(&self) -> Option<&Mutex<Rng>> {
+        self.lora.as_ref()?.rng()
     }
     fn lora_slot(&mut self) -> Option<&mut dyn LoraTarget> {
         Some(self)

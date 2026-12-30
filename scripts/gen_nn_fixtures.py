@@ -353,5 +353,20 @@ g, v = lin.parametrizations.weight.original0, lin.parametrizations.weight.origin
 case("weight_norm", lin, r(4, 5),
      params=[plain("weight.g", g), plain("weight.v", v), plain("bias", lin.bias)])
 
+# ---- LoRA on recurrent layers, which PEFT does not have: the same sum on every matrix ----
+for name, kind, states in [("lora_lstm", nn.LSTM, 2), ("lora_gru", nn.GRU, 1), ("lora_rnn", nn.RNN, 1)]:
+    m = randomize(kind(3, 4, 2, batch_first=True, bidirectional=True))
+    own = {n: p.detach() for n, p in m.named_parameters()}
+    halves = {n: (r(2, p.shape[1]).requires_grad_(), r(p.shape[0], 2).requires_grad_())
+              for n, p in own.items() if n.startswith("weight")}
+
+    def adapted(x, m=m, own=own, halves=halves):
+        sums = {n: own[n] + 1.5 * b @ a for n, (a, b) in halves.items()}
+        return torch.func.functional_call(m, {**own, **sums}, x)[0]
+
+    case(name, adapted, r(2, 5, 3),
+         params=[(n, lambda p=p: (p, None)) for n, p in own.items()]
+         + [plain(f"{n}.lora_{half}.weight", p) for n, both in halves.items() for half, p in zip("AB", both)])
+
 save_file(out, Path(__file__).resolve().parent.parent / "tests/data/torch_nn.safetensors")
 print(len(out), "tensors")

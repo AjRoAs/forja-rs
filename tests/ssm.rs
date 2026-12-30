@@ -381,3 +381,20 @@ fn ssm_edge_cases_and_second_derivatives() {
         );
     }
 }
+
+/// Every layer of the block with an adapter: one position at a time gives what the whole sequence does.
+#[test]
+fn mamba_cache_sees_the_adapters() {
+    let dev = Device::cpu();
+    let mut rng = Rng::new(3);
+    let mut mamba = Mamba::new(&MambaConfig::new(8), &mut rng, &dev);
+    let count = forja::nn::apply_lora(&mut mamba, &forja::nn::LoraConfig::new(2, 4.0), &mut rng);
+    assert_eq!(count, 5);
+    for (_, p) in forja::nn::lora_params(mamba.params()) {
+        p.set(&(Tensor::randn(p.get().shape(), &mut rng, &dev) * 0.3));
+    }
+    let x = Tensor::randn(&[1, 6, 8], &mut rng, &dev);
+    let mut cache = MambaCache::default();
+    let steps: Vec<Tensor> = (0..6).map(|i| mamba.step(&x.narrow(1, i, 1), &mut cache)).collect();
+    close("steps", &Tensor::cat(&steps.iter().collect::<Vec<_>>(), 1), &mamba.forward(&x), 1e-5);
+}
