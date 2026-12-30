@@ -380,6 +380,15 @@ FN float f_atanh(float x) {
 #[cfg(feature = "gpu")]
 pub(crate) const REST_OF_EXP: (&str, &str) =
     ("fma(k, -0.693359375, x)", "x - f32(i32(k) * 355) * 0.001953125");
+/// `GeluTanhSlope` in WGSL, and without the sums that leave only the last digits of a `tanh` near -1: through DX12 a
+/// Radeon 860M rounds that one otherwise in each kernel. CUDA takes the first from code that is already compiled.
+#[cfg(feature = "gpu")]
+pub(crate) const REST_OF_TANH: (&str, &str) = (
+    "let t = f_gelu_tanh(x);
+        return 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * 0.7978846 * (1.0 + 3.0 * 0.044715 * x * x);",
+    "let u = 0.7978846 * (x + 0.044715 * x * x * x); let e = f_exp(-2.0 * abs(u)); let r = 1.0 / (1.0 + e);
+        return select(e, 1.0, u > 0.0) * r + 2.0 * x * (e * r * r) * 0.7978846 * (1.0 + 3.0 * 0.044715 * x * x);",
+);
 
 /// The names of the formulas in WGSL, on top of the functions of `gpu.rs`. WGSL has few of them, and
 /// promises little about those it has: `exp` may be `3 + 2 |x|` units off, so here it only sees what
@@ -606,6 +615,15 @@ mod tests {
         for c in Curve::ALL {
             assert_eq!(c.is_slope(), format!("{c:?}").ends_with("Slope"), "{c:?}");
         }
+    }
+
+    /// `gpu.rs` looks for them in the sources of some drivers.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn what_is_replaced_is_there() {
+        assert!(WGSL_FN.contains(REST_OF_EXP.0));
+        let slope = Curve::GeluTanhSlope.wgsl();
+        assert!(slope.contains(REST_OF_TANH.0), "{slope}");
     }
 
     #[cfg(feature = "native")]

@@ -14,7 +14,6 @@ Las tareas pendientes, por tipo, están en [TAREAS.md](TAREAS.md); el tablero ka
 | QNN | Portátil Snapdragon X o móvil Snapdragon | Precisión fp16, permisos y librerías stub/skel |
 | NPU Intel | Core Ultra | Precisión y tamaño mínimo rentable |
 | GPU Intel | Arc o integrada | Solo se ha ejecutado en una NVIDIA |
-| DX12 en Windows | PC con Windows | Solo pruebas sueltas ([estado](BACKENDS.md#windows)) |
 | HIP en Windows | Tarjeta de AMD y el HIP SDK | Nunca ha compilado un kernel: el driver no trae HIPRTC |
 | Google Coral | Coral USB, M.2 o PCIe, y `edgetpu_compiler` | Nunca se ha ejecutado, ni compilado un modelo: que el compilador deje operaciones en la CPU, versiones de las librerías |
 | ARM64 | Cualquier placa o Mac | Solo compila |
@@ -24,11 +23,11 @@ Los pasos están en [BACKENDS.md](BACKENDS.md#cómo-probar-cada-uno).
 
 **Cuándo darlo por probado**
 
-- **Core ML, Metal, DX12, HIP en Windows y GPU Intel:** `FORJA_TEST_DEVICES=<id> cargo test` en verde. Core ML compila para macOS e iOS, y coremltools acepta el modelo que genera.
+- **Core ML, Metal, HIP en Windows y GPU Intel:** `FORJA_TEST_DEVICES=<id> cargo test` en verde. Core ML compila para macOS e iOS, y coremltools acepta el modelo que genera.
 - **Grafos enteros en QNN y en la NPU de Intel:** `cargo run --release --example onnx_model -- MODELO --device qnn` (u `openvino:NPU`) con mnist-12, squeezenet1.1, resnet18-v1 y mobilenetv2-12 da `programs()==1`, `host_nodes()==0` y la salida de la referencia dentro de `fp16`. Hoy pasan en el emulador x86 de QNN y en el plugin de CPU de OpenVINO. El emulador puede rechazar grafos que el chip acepta y al revés (`FORJA_GRAPH_LOG=1`). `MAX_FIRST` en `qnn.rs` parte las matrices de más de 4 MiB por un límite del emulador: un chip puede necesitar otro valor.
 - **Google Coral, sin el chip:** exportar esos cuatro modelos con `--example onnx_model -- MODELO --tflite F` y pasarlos por `edgetpu_compiler -s F`, un programa cerrado de Google que nadie ha autorizado a ejecutar aquí. Dudas: la versión 3 de `MUL`, las constantes con difusión, `TRANSPOSE` y `PAD`.
 - **Google Coral, con el chip:** `FORJA_TEST_DEVICES=coral:0 cargo test --test coral --test graph` en verde, y `--example coral` con casi el acierto de `tflite` en MNIST (98,93 %).
-- **Windows x64:** los tests corren en CPU, CUDA, OpenCL y Vulkan ([resultados](BACKENDS.md#windows)); faltan DX12 y HIP, y saber por qué el OpenCL de NVIDIA dice a veces que no hay memoria con la tarjeta vacía.
+- **Windows x64:** los tests corren en CPU, CUDA, OpenCL, Vulkan y DX12 ([resultados](BACKENDS.md#windows)); falta HIP, y saber por qué el OpenCL de NVIDIA dice a veces que no hay memoria con la tarjeta vacía.
 - **macOS y Linux ARM64:** solo pasan `cargo check` desde Linux; falta ejecutar los tests en ellos, a mano o con integración continua.
 - **Dos GPU iguales:** la copia entre tarjetas, NCCL con un proceso por tarjeta y RCCL ([detalle](PARIDAD-PENDIENTE.md)).
 - **WebGPU en la Radeon 880M:** `python scripts/web.py test`. En la RTX pasa con Chrome 159 y Firefox 162; en la Radeon no se ha repetido desde el 23-12-2026.

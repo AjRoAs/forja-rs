@@ -61,6 +61,8 @@ mod packed_units;
 mod pairs;
 mod norms;
 mod flags;
+#[cfg(windows)]
+mod strict;
 
 const GROUP: usize = 64;
 const MAX_GROUPS: usize = 65535;
@@ -337,6 +339,9 @@ pub struct Gpu {
     packed_budget: Arc<AtomicU64>,
     name: String,
     integrated: bool,
+    /// Kernels are compiled in `strict.rs`.
+    #[cfg(windows)]
+    strict: bool,
     /// The adapter computes on the CPU.
     software: bool,
     /// Whether groups have as many registers as the cards of NVIDIA.
@@ -387,6 +392,8 @@ const OPENINGS: usize = 3;
 fn instance() -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::PRIMARY;
+    // That of `strict.rs`, so that a `dxcompiler.dll` in the path does not change what the kernels may use.
+    desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
     wgpu::Instance::new(desc)
 }
 
@@ -806,6 +813,11 @@ impl Gpu {
         if let Some(direct::Opened { device, queue, flexible, direct }) = direct::open(adapter, &desc, units.is_some()) {
             return Ok(Gpu { units, flexible, direct, ..Gpu::from_wgpu(&info, device, queue, Options::default()) });
         }
+        if cfg!(windows) && info.backend == wgpu::Backend::Dx12 {
+            desc.required_features |= adapter.features() & wgpu::Features::PASSTHROUGH_SHADERS;
+            // SAFETY: an acknowledgement that wgpu does not check those shaders. naga does, in `strict.rs`.
+            desc.experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
+        }
         let mut tries = 0;
         let (device, queue) = loop {
             tries += 1;
@@ -846,7 +858,8 @@ impl Gpu {
         let has = |f| device.features().contains(f);
         // llvmpipe has nothing to give.
         let keeps = options.cache && info.device_type != wgpu::DeviceType::Cpu;
-        let compiled = (keeps && has(wgpu::Features::PIPELINE_CACHE)).then(|| {
+        let strict = cfg!(windows) && info.backend == wgpu::Backend::Dx12 && has(wgpu::Features::PASSTHROUGH_SHADERS);
+        let compiled = (keeps && (strict || has(wgpu::Features::PIPELINE_CACHE))).then(|| {
             let card = format!("{:x}:{:x} {}", info.vendor, info.device, info.name);
             [card, info.driver.clone(), info.driver_info.clone()]
         });
@@ -864,6 +877,8 @@ impl Gpu {
             turns: order::takes_turns(info),
             orders: order::fits(&limits),
             factors: factor::fits(info, &device),
+            #[cfg(windows)]
+            strict,
             factor_layout: Default::default(),
             tick: has(wgpu::Features::TIMESTAMP_QUERY).then(|| queue.get_timestamp_period()),
             compiled,
@@ -1057,8 +1072,12 @@ impl Gpu {
     }
 
     fn pipeline(&self, key: &str, mut source: String) -> Compiled {
-        if self.software {
-            source = source.replace(DIV_FN, DIV_WHOLE_FN).replace(curve::REST_OF_EXP.0, curve::REST_OF_EXP.1);
+        // An `fma` may round twice there.
+        if self.software || self.name.ends_with("(Dx12)") {
+            source = source.replace(DIV_FN, DIV_WHOLE_FN);
+            for (from, to) in [curve::REST_OF_EXP, curve::REST_OF_TANH] {
+                source = source.replace(from, to);
+            }
         }
         let whole = key.strip_prefix("shader_").is_some_and(super::sequences::unchecked);
         let trusted = [product::PRODUCT, long::LONG, implicit::IMPLICIT, recurrent_whole::WHOLE, recurrent_tiles::STEPS, tiles::TILES, conv::IN_PLACE, inside::INSIDE, packed_units::UNITS];
@@ -1071,6 +1090,13 @@ impl Gpu {
         if let Some(d) = &self.direct {
             let entry = self.entry(&["direct", &options, &source]);
             return Compiled::Direct(d.wgsl(&source, !(own || factor), zeroed, entry));
+        }
+        #[cfg(windows)]
+        if self.strict {
+            let entry = self.entry(&["strict", &options, &source]);
+            // See `factor::layout`.
+            let moving = factor.then_some(4);
+            return Compiled::Wgpu(strict::pipeline(&self.device, key, &source, [!(own || factor), zeroed], moving, entry));
         }
         let kept = self.entry(&[&options, &source]).map(|e| Kept::open(&self.device, e));
         let desc = wgpu::ShaderModuleDescriptor {
@@ -1844,7 +1870,7 @@ fn f32_to_f64(x: u32, high: u32) -> u32 {
 fn unpack_fn(ty: DType) -> String {
     match ty {
         DType::F16 => {
-            return "fn half(i: u32) -> f32 { return unpack2x16float(w[i / 2u])[i % 2u]; }\n"
+            return "fn half(i: u32) -> f32 { return unpack2x16float(w[i / 2u] >> (i % 2u * 16u)).x; }\n"
                 .into();
         }
         DType::BF16 => {
@@ -1881,19 +1907,19 @@ fn unpack_fn(ty: DType) -> String {
         DType::MXFP4 => table("17u * s + 1u", FP4),
         // Elements 0..160 are 5 trits of bytes 0..32, 160..240 5 of bytes 32..48, the last 16 are
         // 4 of bytes 48..52. Byte times 3^n modulo 256 has trit n on top.
+        // `e % 16` there is `e - 240`, which the compiler of a Radeon 860M for DX12 got wrong.
         DType::TQ1_0 => "let e = s * 32u + 4u * q;
             var at = 48u;
             var n = 0u;
             if (e < 160u) { at = e % 32u; n = e / 32u; }
             else if (e < 240u) { at = 32u + (e - 160u) % 16u; n = (e - 160u) / 16u; }
-            else { n = (e - 240u) / 4u; }
+            else { n = e % 16u / 4u; }
             let v = bytes4(b, at);
             let times = select(select(select(select(81u, 27u, n == 3u), 9u, n == 2u), 3u, n == 1u), 1u, n == 0u);
-            var y = 0u;
-            for (var c = 0u; c < 4u; c++) {
-                y |= ((((((v >> (8u * c)) & 255u) * times) & 255u) * 3u) >> 8u) << (8u * c);
-            }
-            return y;"
+            // Two bytes at a time.
+            let even = (((v & 0x00ff00ffu) * times) & 0x00ff00ffu) * 3u;
+            let odd = ((((v >> 8u) & 0x00ff00ffu) * times) & 0x00ff00ffu) * 3u;
+            return ((even >> 8u) & 0x00ff00ffu) | (odd & 0xff00ff00u);"
             .into(),
         DType::IQ1_S => "let high = u16_at(b + 17u + s);
             let at = byte(b, 2u + 4u * s + q / 2u) | (((high >> (3u * (q / 2u))) & 7u) << 8u);
@@ -2312,7 +2338,7 @@ impl Backend for Gpu {
                 "var y = 0u;\n\
                  for (var e = 0u; e < 4u; e++) { y |= u32(at(4u * i + e) != 0u) << (8u * e); }\no[i] = y;",
             ),
-            (DType::F16, _) => (1, "o[i] = unpack2x16float(w[i / 2u])[i % 2u];"),
+            (DType::F16, _) => (1, "o[i] = unpack2x16float(w[i / 2u] >> (i % 2u * 16u)).x;"),
             (DType::BF16, _) => (1, "o[i] = bf16(i);"),
             (DType::U8 | DType::Bool, _) => {
                 (1, "o[i] = i32((w[i / 4u] >> (8u * (i % 4u))) & 255u);")

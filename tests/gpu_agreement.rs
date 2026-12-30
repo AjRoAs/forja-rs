@@ -160,7 +160,8 @@ fn sequences_take_few_launches() {
     // On the cards of NVIDIA, and on Radeons through Vulkan and HIP.
     let nvidia = |d: &Device| ["cuda:", "opencl:", "gpu:"].iter().any(|k| d.id().starts_with(k)) && d.name().contains("NVIDIA");
     let radeon = |d: &Device| ["hip:", "gpu:"].iter().any(|k| d.id().starts_with(k)) && d.name().contains("Radeon");
-    for dev in devices().into_iter().filter(|d| nvidia(d) || radeon(d)) {
+    // Not measured through DX12, which computes step by step.
+    for dev in devices().into_iter().filter(|d| (nvidia(d) || radeon(d)) && !d.name().contains("(Dx12)")) {
         let rng = &mut Rng::new(27);
         // How many times each kernel whose name has `part` ran.
         let launches = |part: &str, run: &dyn Fn() -> Tensor| -> usize {
@@ -1212,7 +1213,7 @@ fn vulkan_products_go_through_shared_memory() {
         let (_, report) = forja::profile::Profile::new(&dev).run(|| x.matmul_transposed(&x, true, false).to_vec()).unwrap();
         let names: Vec<&str> = report.kernels.iter().map(|k| k.kernel.as_str()).collect();
         assert!(names.iter().any(|n| n.starts_with("product_")), "{dev:?} ran {names:?}");
-        if dev.name().contains("NVIDIA") {
+        if dev.name().contains("NVIDIA") && dev.name().contains("(Vulkan)") {
             // The gradient of the weights of a small layer took up to half as long again there.
             let (z, x) = (Tensor::randn(&[1024, 384], &mut rng, &dev), Tensor::randn(&[1024, 128], &mut rng, &dev));
             let (_, report) = forja::profile::Profile::new(&dev).run(|| z.matmul_transposed(&x, true, false).to_vec()).unwrap();

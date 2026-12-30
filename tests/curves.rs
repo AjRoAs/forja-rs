@@ -360,7 +360,7 @@ fn every_function_is_near_the_exact_one() {
                 for ((&x, y), dx) in data.iter().zip(y.to_vec()).zip(dx) {
                     let at = f64::from(x);
                     // WGSL promises the sine between -pi and pi, and some drivers give 0 far away.
-                    let shader = ["(Vulkan)", "WebG"].iter().any(|s| d.name().contains(s));
+                    let shader = ["(Vulkan)", "(Dx12)", "WebG"].iter().any(|s| d.name().contains(s));
                     let wave = shader && ["sin", "cos", "tan"].contains(&c.name);
                     if wave && at.abs() > 1e5 {
                         continue;

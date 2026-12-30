@@ -185,7 +185,7 @@ pub(super) fn source(op: Statistic, pass: &Pass, packed: Option<DType>, computed
     }
     // Element e of a word.
     let pick = match stored {
-        Stored::F16 => "unpack2x16float(w)[e]",
+        Stored::F16 => "unpack2x16float(w >> (e * 16u)).x",
         Stored::BF16 => "bitcast<f32>((w >> (16u * e)) << 16u)",
         Stored::Bytes => "i32((w >> (8u * e)) & 255u)",
         _ => "bitcast<VAL>(w)",

@@ -169,7 +169,7 @@ No se puede hacer en esta máquina. Los pasos están en [PENDIENTE.md](PENDIENTE
 |---|---|
 | Mac con Apple Silicon | Metal, Core ML y ARM |
 | Dos GPU iguales, NVIDIA o AMD | NCCL o RCCL, y cuánto acelera el reparto |
-| PC con Windows | DX12 y HIP en Windows |
+| PC con Windows y tarjeta de AMD | HIP en Windows |
 | Intel Core Ultra o Arc | NPU y GPU de Intel |
 | Portátil o móvil Snapdragon | NPU de Qualcomm |
 

@@ -13,7 +13,8 @@ Tres niveles de comprobación:
 | WebGPU (navegador) | Probado | RTX 5060 Ti con Chrome 159 y Firefox 162, en Linux; en la Radeon 880M, solo una versión del 23-12-2026 | `src/backend/gpu.rs` |
 | CPU en WebAssembly | Probado | Chrome 159 y Firefox 162, un hilo | `src/backend/cpu.rs` |
 | WebGL 2 (navegador) | Probado, para inferencia | Radeon 880M con Chrome 159; llvmpipe con Firefox 162, en Linux | `src/backend/webgl.rs` |
-| Metal, DX12 | Sin ejecutar | | `src/backend/gpu.rs` |
+| DX12 | Probado | [Radeon 860M y RTX 5070 Laptop, en Windows](#windows) | `src/backend/gpu.rs` |
+| Metal | Sin ejecutar | | `src/backend/gpu.rs` |
 | CUDA | Probado | RTX 5060 Ti | `src/backend/native/` |
 | HIP | Probado | Radeon 880M (gfx1150), ROCm 7.2.4 | `src/backend/native/` |
 | OpenCL | Probado | RTX 5060 Ti | `src/backend/native/` |
@@ -47,7 +48,7 @@ Medido el 28 y el 29-12-2026 en Windows 11, con una RTX 5070 Laptop (driver 617.
 - **OpenCL en la Radeon:** el driver compila kernels que piden más de sus 32 KiB por grupo y falla al lanzarlos (`error -5`). Un kernel nuevo debe mirar `Backend::group_memory`.
 - **CUDA sin NVRTC:** el driver no lo trae. Todo funciona, pero no se fusionan operaciones y TF32 en las convoluciones 3x3 usa los kernels de `f32`. Para tenerlo, la carpeta con `nvrtc64_*.dll` y `nvrtc-builtins64_*.dll` debe estar en el `PATH`; `FORJA_NVRTC_LIB` sola no basta, porque la primera busca a la segunda.
 - **HIP:** el driver de AMD trae `amdhip64_7.dll`, pero no HIPRTC, que compila los kernels y viene en el HIP SDK. Sin él, `hip:0` aparece como detectado y no se elige. Con él no se ha probado.
-- **DX12:** solo pruebas sueltas; no cuentes con él.
+- **DX12:** pasa en las dos tarjetas. forja-rs [compila sus kernels sin wgpu](#compilar-para-dx12-sin-el-compilador-de-wgpu). No se ha medido su velocidad ni se ha pasado `burn-forja`.
 
 El compilador de Vulkan de AMD para Windows se toma tres libertades que Mesa no se toma. forja-rs las evita en `gpu/direct.rs`, solo con ese driver:
 
@@ -480,7 +481,7 @@ Firefox 162 en Linux deja de abrir dispositivos tras 25 en la misma página: «N
 
 ### Kernels compilados en disco
 
-HIP, OpenCL y Vulkan compilan al arrancar. forja-rs guarda el resultado en `~/.cache/forja` y lo busca por fuente, opciones, tarjeta y versión del driver. `FORJA_CACHE_DIR` cambia el sitio, `FORJA_CACHE=0` lo apaga y `backend::cache::prune` borra lo que nadie usa.
+HIP, OpenCL, Vulkan y DX12 compilan al arrancar. forja-rs guarda el resultado en `~/.cache/forja` y lo busca por fuente, opciones, tarjeta y versión del driver. `FORJA_CACHE_DIR` cambia el sitio, `FORJA_CACHE=0` lo apaga y `backend::cache::prune` borra lo que nadie usa.
 
 - **Un fichero por programa compilado.** En Vulkan, uno por kernel (de 1,5 a 20 KB). Hasta el 25 de diciembre de 2026 Vulkan los juntaba todos en un fichero de más de 100 MB y lo reescribía con cada kernel nuevo: un solo test escribió 9,1 GB y tardó 92 s, contra 1,8 MB y 1,8 s ahora (RTX 5060 Ti, 1 ronda, máquina cargada).
 - **Escribe un hilo aparte**, así que el cálculo no espera al disco. Lo que falte por escribir cuando el programa acaba se compila otra vez en el siguiente; `backend::cache::settle` espera a que esté todo.
@@ -943,6 +944,20 @@ En Linux y Windows, `gpu:N` graba y envía él mismo sus kernels (`src/backend/g
 - **Regla al tocarlo:** ningún buffer que escriba un kernel puede pasar después por el codificador de wgpu. wgpu no ve esas escrituras y borraría el buffer antes de su primer uso.
 - **Las barreras** salen de lo que cada shader declara que lee y escribe. Un binding que solo se lee tiene que declararse `read`, o costará una barrera de más.
 - **La capa de validación de Khronos no sirve para comprobarlas:** la 1.3.275, con la validación de sincronización activada, no dijo nada al quitar una barrera a propósito. Los tests sí: fallaron 13 de 16 en `decoder` y 22 de 30 en `half`.
+
+### Compilar para DX12 sin el compilador de wgpu
+
+En Windows, `gpu:N` por DX12 traduce sus kernels con naga y los compila él mismo (`src/backend/gpu/strict.rs`). wgpu recibe el código ya hecho.
+
+- **Por qué:** wgpu no deja pedir aritmética IEEE, ni a FXC ni a DXC. Sin ella el compilador reordena sumas y olvida NaN y -0, y fallaban 28 tests en una Radeon 860M y 22 en una RTX 5070 Laptop.
+- **Compilador:** `d3dcompiler_47.dll`, que viene con Windows. Un `dxcompiler.dll` en el `PATH` no cambia nada.
+- **Índices variables:** FXC lee `v[i]` de un vector de `float` como un producto escalar, y un NaN vecino lo contamina. `exact` lee los bits en su lugar.
+- **`fma` puede redondear dos veces en DX12.** Los números aleatorios, que prometen los mismos bits en todas partes, y la varianza de `paired.rs` usan `fused`. En una NVIDIA es su `mad` con números sueltos cuyo valor el driver no conoce; en las demás, una versión exacta por software. Cada una da 0 fallos de 8 millones en su tarjeta, y la versión por software falla en la NVIDIA unas 250 veces por millón de polinomios.
+- **Cocientes:** el último bit se corrige con enteros, sin `fma`.
+- **`F16` en la Radeon:** el driver junta `f16tof32` con el producto que sigue y convierte -0 en 0. Fuera de NVIDIA, `half_value` lo lee con enteros.
+- **Derivada de `gelu` con tanh:** `1 + tanh` cerca de -1 solo conserva los últimos dígitos, y la Radeon los redondea distinto en cada kernel. En DX12 sale de `e^(-2u)` (`REST_OF_TANH`).
+- **Quién sigue con el compilador de wgpu:** los dispositivos de `Gpu::from_wgpu` abiertos sin `PASSTHROUGH_SHADERS`.
+- **La primera ejecución es lenta:** FXC tarda segundos en los kernels grandes. Las siguientes leen `FORJA_CACHE_DIR`.
 
 ### Convoluciones en `f16` en HIP
 

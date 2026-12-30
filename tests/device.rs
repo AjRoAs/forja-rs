@@ -593,7 +593,10 @@ fn compiled_kernels_come_from_the_disk() {
         // The others have those functions in the program of the product.
         if api == "gpu" {
             assert_eq!((before.len(), new.len()), (6, 1), "{id}");
-            // One that the driver does not recognize, like those of another wgpu, is kept again.
+        }
+        // One that the driver does not recognize, like those of another wgpu, is kept again. For DX12 the files have
+        // no code of the driver.
+        if api == "gpu" && !format!("{dev:?}").contains("(Dx12)") {
             let [(a, x), (b, y)] = [0, 1].map(|i| after.iter().nth(i).unwrap());
             std::fs::write(a, y).unwrap();
             std::fs::write(b, x).unwrap();

@@ -318,8 +318,8 @@ impl Device {
                 wgpu::DeviceType::Cpu => DeviceKind::SoftwareGpu,
                 _ => DeviceKind::Gpu,
             };
-            use wgpu::Backend::{BrowserWebGpu, Vulkan};
-            let status = if matches!(a.backend, Vulkan | BrowserWebGpu) {
+            use wgpu::Backend::{BrowserWebGpu, Dx12, Vulkan};
+            let status = if matches!(a.backend, Vulkan | Dx12 | BrowserWebGpu) {
                 Status::Tested
             } else {
                 Status::Untested

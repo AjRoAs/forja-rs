@@ -14,7 +14,7 @@ default = ["std", "gpu", "native", "npu", "webgl"]
 # microcontrollers: see docs/EMBEBIDOS.md
 std = ["dep:gemm", "dep:rayon", "dep:regex-lite", "half/std", "safetensors/std", "serde_json/std"]
 # Vulkan, Metal, DX12 and the browser's WebGPU through wgpu
-gpu = ["std", "dep:wgpu", "dep:pollster", "dep:ash"]
+gpu = ["std", "dep:wgpu", "dep:pollster", "dep:ash", "dep:libloading"]
 # Browsers without WebGPU; does nothing on other targets
 webgl = ["std", "dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 # CUDA, HIP and OpenCL; drivers are loaded at run time
