@@ -189,7 +189,7 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
 - **CTC y RNN-T** dan error. PyTorch tampoco deriva dos veces su CTC.
 - **`det` de una matriz singular** de más de 64 filas da error.
 - **Orden 3:** comprobado en la CPU contra diferencias, en las operaciones de `tests/second.rs`. Falta en GPU, y no se ha probado ninguno mayor.
-- **Memoria y tiempo de `backward_graph`:** sin medir.
+- **Memoria y tiempo de `backward_graph`:** medidos solo en la CPU (30-12-2026, 4 hilos, 4 capas de 1024 con lotes de 512): 1,2 veces el tiempo de `backward` y 1,4 veces la memoria máxima del proceso; derivar otra vez lo lleva a 2,8 y 1,9.
 
 ## Álgebra lineal, señal y visión: lo que falta
 
@@ -199,11 +199,11 @@ Tiempos en [COMPARATIVA.md](COMPARATIVA.md#transformadas-de-fourier).
 - **Factorizar en la GPU** (`src/backend/factor.rs`): solo probado en una NVIDIA, y solo ahí se usa. Faltan otras GPU dedicadas, y elegir en silencio el orden mínimo (`LEAST` en `src/tensor/blocked.rs`).
 - **Lotes de 32x32 en Vulkan sobre la RTX:** `cholesky`, `solve` y `det` van entre 1,4 y 1,9 veces por detrás de PyTorch con CUDA. Los kernels tardan de 20 a 40 µs; el resto es esperar a la GPU, unos 45 µs por lectura, y hacen falta dos.
 - **Autovalores de matrices no simétricas** (`eig`): no están; necesitan números complejos.
-- **`eigh`, `solve_triangular`, `slogdet` y, en `F64`, las funciones especiales** se calculan en la CPU. No se han medido los tiempos.
+- **`eigh`, `solve_triangular`, `slogdet` y, en `F64`, las funciones especiales** se calculan en la CPU. Contra PyTorch 2.14 con 4 hilos (30-12-2026): `eigh` de 512, 46 ms y 9,5; `slogdet` de 512, 2,5 y 0,7; `solve_triangular` de 512, 0,9 y 0,5; `erfinv` de un millón en `F64`, 35 y 0,9; `lgamma` y `digamma`, entre 1,5 y 2,3 veces por detrás.
 - **`zeta`** no tiene el gradiente de su primer argumento, y pedirlo es un error. Da NaN de -16 hacia abajo.
 - **El gradiente del primer argumento de `igamma`**, y con él el de las muestras de `Gamma`, `Beta` y `Dirichlet`, se calcula en la CPU y no se puede volver a derivar.
 - **FFT en WebGL:** no tiene kernels; es un producto con matrices hasta 1024 y se hace en la CPU desde ahí.
-- **`grid_sample`**, y con él `Affine::warp`: en CPU va 16 veces por detrás de OpenCV con un hilo, y más con 20.
+- **`grid_sample`**, y con él `Affine::warp`: en CPU va 5 veces por detrás de OpenCV con 1 y con 4 hilos, y 3,5 por detrás de PyTorch con uno (30-12-2026, 3x720x1280; antes de tener kernel propio eran 16).
 - **`median_blur` en GPU:** guarda `size²` copias de la imagen.
 
 ## Adaptadores, multimodal y MoE: lo que falta para `inferllm-rs`

@@ -299,7 +299,7 @@ Winograd F(4x4, 3x3) on CUDA, HIP and OpenCL: each block of 4x4 outputs costs 36
 
 - **OpenCV wins on filters and color**, by 1.6 to 8 times, and on rotations, by 16.
 - **With 20 threads the gap grows**, because OpenCV splits the work better: in one round, dilating with a rectangle of 3 takes 9.7 ms against 1.9, and rotating, 211 against 4.7. The median of 5 is a tie (29 against 26).
-- **Rotate** is `grid_sample`, which is composed of reads by index on all devices.
+- **Rotate** is `grid_sample`. The row is from when it was composed of reads by index; with the CPU kernel of its own the gap with OpenCV is 5 times, with 1 and with 4 threads (2026-12-30, another machine).
 - The connected component images are not the same one, but of the same kind (12038 and 11620 components).
 
 ### CTC and RNN-T

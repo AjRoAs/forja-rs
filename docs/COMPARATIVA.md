@@ -299,7 +299,7 @@ Winograd F(4x4, 3x3) en CUDA, HIP y OpenCL: cada bloque de 4x4 salidas cuesta 36
 
 - **OpenCV gana en los filtros y el color**, entre 1,6 y 8 veces, y en los giros, 16.
 - **Con 20 hilos la distancia crece**, porque OpenCV reparte mejor: en una ronda, dilatar con un rectángulo de 3 tarda 9,7 ms contra 1,9, y girar, 211 contra 4,7. La mediana de 5 empata (29 contra 26).
-- **Girar** es `grid_sample`, que se compone de lecturas por índice en todos los dispositivos.
+- **Girar** es `grid_sample`. La fila es de cuando se componía de lecturas por índice; con el kernel propio de la CPU la distancia con OpenCV es de 5 veces, con 1 y con 4 hilos (30-12-2026, otra máquina).
 - Las imágenes de las componentes conexas no son la misma, sino del mismo tipo (12038 y 11620 componentes).
 
 ### CTC y RNN-T
