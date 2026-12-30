@@ -24,16 +24,26 @@ fn paths(op: &str) -> Option<Paths> {
         | "Relu" | "LeakyRelu" | "PRelu" | "Elu" | "Selu" | "Celu" | "Sigmoid" | "Tanh" | "Softplus"
         | "Softsign" | "HardSigmoid" | "HardSwish" | "Mish" | "Swish" | "Gelu" | "Softmax" | "LogSoftmax"
         | "Conv" | "ConvTranspose" | "LayerNormalization" | "RMSNormalization" | "InstanceNormalization"
-        | "GroupNormalization" => Paths::All,
+        | "GroupNormalization" | "Tan" | "Asin" | "Acos" | "Atan" | "Sinh" | "Cosh" | "Asinh" | "Acosh" | "Atanh"
+        | "ThresholdedRelu" | "Shrink" | "GridSample" => Paths::All,
         // The rest of their inputs are read on the host, or have no derivative.
         "Reshape" | "Flatten" | "Squeeze" | "Unsqueeze" | "Transpose" | "Expand" | "Tile" | "Split"
         | "Slice" | "Pad" | "Trilu" | "DepthToSpace" | "SpaceToDepth" | "Gather" | "GatherElements"
         | "CumSum" | "Pow" | "Clip" | "Cast" | "Dropout" | "MaxPool" | "AveragePool"
         | "GlobalAveragePool" | "GlobalMaxPool" | "LRN" | "LpNormalization" | "ReduceSum" | "ReduceMean"
         | "ReduceMax" | "ReduceMin" | "ReduceProd" | "ReduceL1" | "ReduceL2" | "ReduceSumSquare"
-        | "ReduceLogSumExp" | "SoftmaxCrossEntropyLoss" | "NegativeLogLikelihoodLoss" => Paths::Only(&[0]),
+        | "ReduceLogSumExp" | "ReduceLogSum" | "Resize" | "Upsample" | "AffineGrid" | "RoiAlign" | "TopK" | "GatherND"
+        | "Compress" | "ReverseSequence" | "LpPool" | "GlobalLpPool" | "SoftmaxCrossEntropyLoss" | "NegativeLogLikelihoodLoss" => Paths::Only(&[0]),
         "BatchNormalization" => Paths::Only(&[0, 1, 2]),
         "Where" => Paths::Only(&[1, 2]),
+        "ScatterElements" | "Scatter" | "ScatterND" => Paths::Only(&[0, 2]),
+        "TensorScatter" => Paths::Only(&[0, 1]),
+        "OneHot" => Paths::Only(&[2]),
+        // All but the lengths.
+        "LSTM" | "GRU" | "RNN" => Paths::Only(&[0, 1, 2, 3, 5, 6, 7]),
+        // The mask, the states of the cache and the tables too.
+        "Attention" => Paths::Only(&[0, 1, 2, 3, 4, 5]),
+        "RotaryEmbedding" => Paths::Only(&[0, 1, 2]),
         // Integers and booleans, which have no gradient.
         "Shape" | "Size" | "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" | "Not" | "And"
         | "Or" | "ArgMax" | "ArgMin" => Paths::All,
