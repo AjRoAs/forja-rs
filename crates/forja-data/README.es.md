@@ -33,7 +33,7 @@ fn main() -> Result<()> {
 
 ## Features
 
-Sin ninguna: `Dataset`, `DataLoader`, transformaciones, memoria, CSV, JSON y `Frame`.
+Sin ninguna: `Dataset`, `DataLoader`, `augment` (voltear, recortar, borrar, máscaras de espectrograma, ruido y *mixup*, en el dispositivo), transformaciones, memoria, CSV, JSON y `Frame`.
 
 | Feature | Da | Dependencia |
 |---|---|---|
@@ -66,8 +66,8 @@ El orden de una época y sus lotes salen solo de la semilla y el número de épo
 - Parquet: `zstd` no está (su crate compila C).
 - `Frame` no es un DataFrame de Polars: no filtra ni agrega.
 - CIFAR-10 se lee en el orden de `data_batch_1..5`, el de torchvision; el Parquet del Hub tiene los mismos elementos en otro orden.
-- Hugging Face: falla si el conjunto no tiene conversión a Parquet (como `google/speech_commands`) o tiene 1000 ficheros o más.
-- Sin aumentos de imagen ni de audio.
+- Hugging Face: falla si el conjunto no tiene conversión a Parquet (como `google/speech_commands`). El listado en páginas, desde 1000 ficheros, solo se ha probado con respuestas simuladas.
+- `augment` trabaja con lotes que ya son tensores; no hay giros ni cambios de color al azar (los giros fijos, en `forja-vision`). Solo se ha ejecutado en la CPU.
 
 ## Pruebas
 

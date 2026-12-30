@@ -43,6 +43,8 @@
 //! - **What arrives is checked** before a device sees it: lengths, geometry, indices and the memory
 //!   that each client takes ([`Limits`]). Clients do not see each other's tensors.
 //! - **A client can keep a device busy.** It is lent: there is no limit of time.
+//! - **A server connects to others** only if they are in [its list](Server::peer), which is empty
+//!   unless told otherwise. It shows them a permit for one tensor, never the token.
 //! - **Pages of a browser** can connect only from an [allowed origin](Server::origin).
 //! - **Kernels from outside forja** run only if the server [knows them](Server::kernel) or
 //!   [trusts its clients](Server::trust_kernels).
@@ -71,6 +73,8 @@ mod wire;
 #[cfg(not(target_arch = "wasm32"))]
 mod check;
 #[cfg(not(target_arch = "wasm32"))]
+mod loan;
+#[cfg(not(target_arch = "wasm32"))]
 mod server;
 #[cfg(not(target_arch = "wasm32"))]
 mod session;
@@ -88,7 +92,7 @@ use web as platform;
 
 pub use auth::Token;
 pub use client::{Host, Options};
-pub use link::Traffic;
+pub use link::{Operation, Traffic};
 pub use message::Offer;
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{Access, Caller, Event, Limits, Server, Serving};

@@ -3,7 +3,7 @@
 
 use crate::auth::{Meeting, Nonce, Side, Token};
 use crate::call::{Call, Code};
-use crate::link::{Link, Traffic};
+use crate::link::{Link, Operation, Traffic, running};
 use crate::message::*;
 use crate::wire::{Wire, put_words};
 use forja::backend::*;
@@ -151,6 +151,11 @@ impl Host {
     pub fn traffic(&self) -> Traffic {
         self.link.traffic()
     }
+    /// The same for each operation and each other thing that was asked of the server, those of more
+    /// bytes first. The lengths of the frames, 4 bytes each, are only in [`Host::traffic`].
+    pub fn operations(&self) -> Vec<Operation> {
+        self.link.operations()
+    }
     /// The time that a question and its answer take, which every read of a tensor costs.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn round_trip(&self) -> Result<Duration> {
@@ -239,7 +244,7 @@ impl Remote {
 
     fn launch(&self, inputs: &[u64], call: &[u8]) -> Buf {
         let id = self.link.id();
-        sent(self.link.put(|to| self.put_run(to, id, inputs, 0, call)));
+        sent(self.link.put(running(call[0]), |to| self.put_run(to, id, inputs, 0, call)));
         self.held(id)
     }
 
@@ -351,6 +356,26 @@ impl Remote {
 }
 
 impl Remote {
+    /// A tensor of another server, brought by this one if it is allowed to connect there. It costs a
+    /// trip to the other one, for the permit.
+    fn fetch(&self, other: &Remote, id: u64, words: usize) -> Option<Buf> {
+        let address = &other.link.address;
+        // A browser cannot wait for the permit.
+        if cfg!(target_arch = "wasm32") || !self.link.peers.contains(address) {
+            return None;
+        }
+        let device = other.device;
+        let permit = match other.answer(|ask| Request::Lend { device, id, words, ask }) {
+            Ok(Reply::Permit { permit, .. }) => permit,
+            Ok(_) => fail(crate::wire::malformed()),
+            Err(e) => fail(e),
+        };
+        let to = self.link.id();
+        let (device, address) = (self.device, address.clone());
+        sent(self.link.send(&Request::Fetch { device, to, words, address, permit }));
+        Some(self.held(to))
+    }
+
     /// The two results of `len` words that came as one.
     fn halves(&self, both: &Buf, len: usize) -> [Buf; 2] {
         [0, len].map(|offset| self.gather(both, &View { offset, sizes: vec![len], strides: vec![1] }))
@@ -407,7 +432,7 @@ impl Backend for Remote {
         let (device, id) = (self.device, self.link.id());
         let first = &words[..words.len().min(PART)];
         // `Request::Upload` and `Request::More`, without copying the words first.
-        sent(self.link.put(|to| {
+        sent(self.link.put(0, |to| {
             to.push(0);
             device.put(to);
             id.put(to);
@@ -416,7 +441,7 @@ impl Backend for Remote {
         }));
         let buf = self.held(id);
         for part in words[first.len()..].chunks(PART) {
-            sent(self.link.put(|to| {
+            sent(self.link.put(1, |to| {
                 to.push(1);
                 device.put(to);
                 id.put(to);
@@ -467,7 +492,7 @@ impl Backend for Remote {
     fn receive(&self, from: &Device, a: &Buf, words: usize) -> Option<Buf> {
         let other: &Remote = from.backend().as_any()?.downcast_ref()?;
         if !Arc::ptr_eq(&self.link, &other.link) {
-            return None;
+            return self.fetch(other, other.id(a), words);
         }
         let to = self.link.id();
         sent(self.link.send(&Request::Copy {
@@ -903,7 +928,7 @@ mod tests {
         // which callers have another way, and `computes_64` is in the documentation of the crate.
         // `binary_into` gives the same values and only saves a buffer, which the server reuses.
         // TF32 holds for the whole device: one client would take digits from the others.
-        const OWN: [&str; 28] = [
+        const OWN: [&str; 31] = [
             // `recurrent`, its gradient and the copies that these save go to the server.
             "recurrent_kept",
             "recurrent_kept_grad",
@@ -922,6 +947,10 @@ mod tests {
             "download_part",
             // What it writes goes through the network whole.
             "upload_with",
+            "upload_bytes",
+            "upload_mapped",
+            // What every GPU has: kernels that travel cannot count on more.
+            "group_memory",
             "shared_memory",
             "set_tf32",
             "tf32",

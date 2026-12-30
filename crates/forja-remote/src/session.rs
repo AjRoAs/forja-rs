@@ -3,7 +3,9 @@
 
 use crate::call::{Call, Code};
 use crate::check::{Groups, Kind, group, row_words, rows_in_range, writable};
+use crate::auth::Nonce;
 use crate::link::{Traffic, lock};
+use crate::loan::{self, Loan};
 use crate::message::*;
 use crate::server::Rules;
 use crate::socket::{Socket, Writer};
@@ -13,7 +15,7 @@ use forja::{Device, Error};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
 /// Bytes of requests that wait for a device before the client has to.
 const WAITING: usize = 64 << 20;
@@ -53,6 +55,8 @@ pub struct Shelf<'a> {
     held: HashMap<u64, Held>,
     /// Tensors of which only a part has come, with the words that they will have.
     coming: HashMap<u64, (Vec<u32>, usize)>,
+    /// The tensors that other servers have not taken yet, with their bytes.
+    lent: Vec<(u64, u64, Weak<Loan>)>,
     used: u64,
     peak: u64,
     limit: u64,
@@ -83,6 +87,7 @@ impl<'a> Shelf<'a> {
                 host: offer.host,
                 held: HashMap::new(),
                 coming: HashMap::new(),
+                lent: Vec::new(),
                 used: 0,
                 peak: 0,
                 limit: rules.limits.memory.unwrap_or_else(total),
@@ -96,9 +101,43 @@ impl<'a> Shelf<'a> {
         self.device.backend()
     }
 
+    /// Bytes of the lent tensors that the client has freed, and that are still there.
+    fn owed(&self) -> u64 {
+        let loans = self.lent.iter().filter_map(|(id, bytes, loan)| Some((id, bytes, loan.upgrade()?)));
+        let freed = loans.filter(|(id, _, loan)| match self.held.get(id) {
+            Some(Held::Words { buf, .. }) => !Arc::ptr_eq(buf, &loan.buf),
+            _ => true,
+        });
+        freed.map(|(_, bytes, _)| bytes).sum()
+    }
+
+    /// Lends a tensor to whoever comes with the permit.
+    fn lend(&mut self, id: u64, words: usize) -> Result<Nonce, Failure> {
+        self.lent.retain(|(_, _, loan)| loan.strong_count() > 0);
+        if self.lent.len() >= self.rules.limits.tensors {
+            return Err(Failure::new("too many tensors wait for other servers"));
+        }
+        let (device, buf) = (self.device.clone(), self.tensor(id, words)?.clone());
+        let loan = Arc::new(Loan { device, buf, words });
+        let bytes = self.held[&id].bytes();
+        self.lent.push((id, bytes, Arc::downgrade(&loan)));
+        self.rules.loans.lend(loan).map_err(Failure::from)
+    }
+
+    /// Brings a tensor from another server.
+    fn fetch(&self, address: &str, permit: Nonce, words: usize) -> Result<Held, Failure> {
+        if !self.rules.peers.iter().any(|p| p == address) {
+            return Err(Failure::new(format!("this server does not connect to {address}")));
+        }
+        self.room(words)?;
+        let data = loan::fetch(address, permit, words)?;
+        let buf = guarded(|| self.backend().upload(data))?;
+        Ok(Held::Words { buf, words })
+    }
+
     /// Whether so many words more fit in what the client may take.
     fn room(&self, words: usize) -> Result<(), Failure> {
-        if self.used + 4 * words as u64 > self.limit {
+        if self.used + self.owed() + 4 * words as u64 > self.limit {
             let why = format!(
                 "{} bytes more than the {} that the server lends to each client, with {} in use",
                 4 * words,
@@ -616,6 +655,20 @@ impl<'a> Shelf<'a> {
                 let has = guarded(|| b.half_products(ty));
                 done(ask, has.map(|yes| Reply::Has { ask, yes }))?;
             }
+            Request::Lend { id, words, ask, .. } => {
+                let permit = self.lend(id, words);
+                done(ask, permit.map(|permit| Reply::Permit { ask, permit }))?;
+            }
+            Request::Fetch {
+                to,
+                words,
+                address,
+                permit,
+                ..
+            } => {
+                let result = self.fetch(&address, permit, words);
+                self.settle(to, result);
+            }
             Request::Copy { .. } | Request::Ping { .. } => unreachable!("not for a device"),
         }
         Ok(())
@@ -813,10 +866,32 @@ fn place(request: &Request) -> Option<(usize, usize)> {
         | Request::Release { device, .. }
         | Request::Memory { device, .. }
         | Request::Usage { device, .. }
-        | Request::Half { device, .. } => (device, 0),
+        | Request::Half { device, .. }
+        | Request::Lend { device, .. }
+        | Request::Fetch { device, .. } => (device, 0),
         Request::Copy { .. } | Request::Ping { .. } => return None,
     };
     Some((*device as usize, bytes + 256))
+}
+
+/// Sends the tensor of a permit to another server. Its bytes, or why not.
+pub fn give(socket: Socket, rules: &Rules, permit: &Nonce) -> Result<u64, String> {
+    let line = Line {
+        to: Mutex::new(socket.split().1),
+        sent: AtomicU64::new(0),
+        why: Mutex::default(),
+        ended: AtomicBool::new(false),
+    };
+    let data = rules.loans.claim(permit).ok_or_else(|| Failure::new("a permit that is not good any more"));
+    let data = data.and_then(|loan| guarded(|| loan.device.backend().download(&loan.buf, loan.words)));
+    match data {
+        Ok(data) => line.data(1, &data).map(|()| 4 * data.len() as u64).map_err(|e| e.to_string()),
+        Err(failure) => {
+            let why = failure.why.clone();
+            let _ = line.send(&Reply::Failed { ask: 1, failure });
+            Err(why)
+        }
+    }
 }
 
 /// Serves a client until it leaves. What has gone through, and why it ended if something was wrong.
@@ -1365,6 +1440,50 @@ mod tests {
     }
 
     #[test]
+    fn a_tensor_is_lent_once_and_counts_until_it_goes() {
+        let serving = serve();
+        let mut raw = Raw::new(&serving, false);
+        // 40 of the 64 MiB that a client has.
+        let words = 10 << 20;
+        let big = |raw: &mut Raw, to: u64| {
+            let part = |n: u32| Words(vec![n; PART]);
+            raw.send(&encoded(&Request::Upload { device: 0, to, words, data: part(0) }));
+            (1..10).for_each(|n| raw.send(&encoded(&Request::More { device: 0, id: to, data: part(n) })));
+        };
+        big(&mut raw, 1);
+        let lend = |id, words| Request::Lend { device: 0, id, words, ask: 7 };
+        assert!(matches!(raw.ask(&lend(1, words + 1)), Some(Reply::Failed { ask: 7, .. })));
+        assert!(matches!(raw.ask(&lend(9, 1)), Some(Reply::Failed { ask: 7, .. })));
+        let Some(Reply::Permit { ask: 7, permit }) = raw.ask(&lend(1, words)) else {
+            panic!("no permit");
+        };
+        // Freed, but still there for the other server.
+        raw.send(&encoded(&Request::Free { device: 0, id: 1 }));
+        big(&mut raw, 2);
+        let e = raw.read(2, 1).unwrap_err();
+        assert!(e.contains("lends to each client"), "{e}");
+        let address = serving.address().to_string();
+        assert!(loan::fetch(&address, [0; 32], words).is_err());
+        let got = loan::fetch(&address, permit, words).unwrap();
+        assert!(got.chunks(PART).enumerate().all(|(n, c)| c.iter().all(|w| *w == n as u32)));
+        let e = loan::fetch(&address, permit, words).unwrap_err().to_string();
+        assert!(e.contains("permit"), "{e}");
+        // Whoever sent it lets it go a moment after the last byte.
+        let start = std::time::Instant::now();
+        while !serving.lends_nothing() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60));
+            std::thread::yield_now();
+        }
+        big(&mut raw, 3);
+        assert_eq!(raw.read(3, 1).unwrap(), [0]);
+        // It is in no list, so nobody connects there.
+        let to = Request::Fetch { device: 0, to: 4, words: 1, address, permit };
+        raw.send(&encoded(&to));
+        let e = raw.read(4, 1).unwrap_err();
+        assert!(e.contains("does not connect"), "{e}");
+    }
+
+    #[test]
     fn messages_that_make_no_sense_end_the_connection() {
         let serving = serve();
         let host = Host::connect(&serving.address().to_string(), &Options::new()).unwrap();
@@ -1465,6 +1584,7 @@ mod tests {
                 decoded(&read_frame(&mut stream, FRAME).unwrap().unwrap()).unwrap();
             // It sends back the proof of the client, which is all it has.
             let come = Welcome::Come {
+                peers: Vec::new(),
                 mac,
                 devices: vec![],
                 kernels: false,

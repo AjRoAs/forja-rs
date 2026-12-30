@@ -92,7 +92,7 @@ fn every_operator_has_the_gradients_of_pytorch() {
         .into_iter()
         .filter_map(|k| Some(k.strip_suffix(".model")?.to_string()))
         .collect();
-    assert!(cases.len() > 90, "{}", cases.len());
+    assert!(cases.len() > 140, "{}", cases.len());
     for (id, device) in devices() {
         // A few operations in a row, each with a rounding of 6e-8.
         let compare = |case: &String| compare(&f, &format!("op.{case}"), &device, 5e-6);

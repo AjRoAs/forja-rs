@@ -86,7 +86,7 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
    - **Filas de media precisión y TF32 por detrás de PyTorch** (`t_e078508a`; medidas del 27-12 en `docs/operaciones`). Veces más lento que el modo más rápido de PyTorch: en CUDA, ninguna fila pasa de 1,05; en HIP con `set_tf32`, la dilatada y la conv `bf16` (1,11) y dos 3x3 (1,06-1,07); en OpenCL, las 3x3 `f16` y `bf16` de paso 1 (1,38-1,40 con 2x320 y 1,13 con 1x512), la 3x3 con paso 2 (1,12, y 1,10 en `f16`) y varios productos (hasta 1,15); en Vulkan sobre la Radeon, nueve, de 1,16 a 1,92 (`bf16` y las 3x3 `f16`, donde PyTorch usa el Winograd `f16` de MIOpen, menos preciso); en Vulkan sobre la RTX, de 1,05 a 2,14, y las que duran menos de 0,3 ms pagan unos 0,02-0,03 ms de envío; en la CPU, la conv `bf16` (1,15 contra la tabla; por turnos, 0,85) y `f16 sum last axis` (1,11).
    - **Calcular en `f16` fuera de CUDA.** Ya van los productos y las convoluciones sin grupos en HIP (rocBLAS o kernels propios en RDNA 3), en Vulkan (matrices cooperativas) y en OpenCL sobre NVIDIA (kernels propios). Falta adaptar WMMA a RDNA 4 y reducir el coste de copiar ventanas en la Radeon 880M. En la RTX, `f16` de 1024 a 2048 sigue entre 1,3 y 2,3 veces por detrás de PyTorch con CUDA en OpenCL y Vulkan. Faltan fuera de CUDA los gradientes de las convoluciones y las que tienen grupos; la CPU tiene AVX512-BF16.
    - **Productos sin `io::Weights` ni `Setup`:** speak-rs, view-rs, translate-rs, upscale-rs y transcribe-rs.
-   - **`io::Weights`:** guarda con todos los tensores en memoria y cuantiza con la CPU.
+   - **`io::Weights`:** cuantiza con la CPU. Guarda los tensores de uno en uno, salvo los de las capas de bloques y los que cambia un `Remap`, que están todos en memoria.
 4. **Grafos enteros, lo que falta** (ver [BACKENDS.md](BACKENDS.md#modelos-enteros-en-la-npu)):
    - **NPU de AMD:** sigue haciendo solo productos. Un grafo entero necesita programas del AI Engine (mlir-aie) para convolución, activaciones y pooling, y encadenarlos sin pasar por la memoria del host.
    - **Core ML:** no recibe grafos; habría que generar un `mlprogram` entero en lugar de un producto suelto.
@@ -96,7 +96,7 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
    - **Formas variables:** cada forma de entrada es otro grafo especializado y otra compilación.
    - **Velocidad en CPU:** las redes de convoluciones ya igualan a onnxruntime ([COMPARATIVA.md](COMPARATIVA.md#modelos-onnx-enteros-contra-onnxruntime)) con AVX-512 y con AVX2 (squeezenet con un hilo, 1,06 veces). Los mismos núcleos para ARM (NEON) solo se han probado en un emulador: falta medirlos y ajustarlos en un chip. Los grupos de 16 canales (RegNet) quedan a 1,08 veces. Los transformers y los detectores siguen nodo a nodo, de 1,3 a 3 veces por detrás en la última medida.
    - **Modelos en 8 bits:** en CPU ya se calculan en enteros, de 1,8 a 2,8 veces por detrás de onnxruntime ([tiempos](COMPARATIVA.md#modelos-en-8-bits), tarjeta `t_b8994898`). Falta un núcleo para ARM (`sdot`), otro para GPU, y guardar en archivo los códigos de un `QuantScheme`. `QLinearAveragePool`, `QLinearSoftmax` y los demás operadores de `com.microsoft` que no están en [la lista](BACKENDS.md#cuantizar-pesos-y-activaciones) no se importan.
-   - **Entrenar un modelo importado:** `TrainingSession` admite 98 operadores de ONNX, comparados con PyTorch uno a uno y en modelos completos, solo en la CPU; `Session` sigue ejecutando sin gradientes. Faltan las redes recurrentes, `Resize`, `TopK`, los `Scatter` y la atención de ONNX, que dan un error.
+   - **Entrenar un modelo importado:** `TrainingSession` admite 131 operadores de ONNX, con las redes recurrentes, `Resize`, `TopK`, los `Scatter` y `Attention`, comparados con PyTorch uno a uno y en modelos completos, solo en la CPU; `Session` sigue ejecutando sin gradientes. Faltan los subgrafos (`If`, `Loop`, `Scan`), los cuantizados y las variantes de atención de vista previa, que dan un error.
    - **Subgrafos en las NPU:** `If`, `Loop` y `Scan` se ejecutan nodo a nodo; solo se compila lo que queda fuera de ellos y tiene forma conocida.
    - **Fusión automática, lo que falta** ([cómo funciona](BACKENDS.md#fusión-automática)): solo existe en CUDA, HIP, OpenCL y wgpu, no en CPU ni en WebGL. Un producto o una convolución no absorben la activación que los sigue, y los tipos de 8, 16 y 64 bits cortan la cadena. Lanzar de una vez un tramo repetido es la tarjeta `t_b9bfa84e`.
 5. **Integración continua** en Windows, macOS y Linux ARM64.
@@ -189,8 +189,8 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
 
 - **CTC y RNN-T** dan error. PyTorch tampoco deriva dos veces su CTC.
 - **`det` de una matriz singular** de más de 64 filas da error.
-- **Orden 3 o más:** no se ha comprobado.
-- **Memoria y tiempo de `backward_graph`:** sin medir.
+- **Orden 3:** comprobado en la CPU contra diferencias, en las operaciones de `tests/second.rs`. Falta en GPU, y no se ha probado ninguno mayor.
+- **Memoria y tiempo de `backward_graph`:** medidos solo en la CPU (30-12-2026, 4 hilos, 4 capas de 1024 con lotes de 512): 1,2 veces el tiempo de `backward` y 1,4 veces la memoria máxima del proceso; derivar otra vez lo lleva a 2,8 y 1,9.
 
 ## Álgebra lineal, señal y visión: lo que falta
 
@@ -200,11 +200,11 @@ Tiempos en [COMPARATIVA.md](COMPARATIVA.md#transformadas-de-fourier).
 - **Factorizar en la GPU** (`src/backend/factor.rs`): solo probado en una NVIDIA, y solo ahí se usa. Faltan otras GPU dedicadas, y elegir en silencio el orden mínimo (`LEAST` en `src/tensor/blocked.rs`).
 - **Lotes de 32x32 en Vulkan sobre la RTX:** `cholesky`, `solve` y `det` van entre 1,4 y 1,9 veces por detrás de PyTorch con CUDA. Los kernels tardan de 20 a 40 µs; el resto es esperar a la GPU, unos 45 µs por lectura, y hacen falta dos.
 - **Autovalores de matrices no simétricas** (`eig`): no están; necesitan números complejos.
-- **`eigh`, `solve_triangular`, `slogdet` y, en `F64`, las funciones especiales** se calculan en la CPU. No se han medido los tiempos.
-- **`igamma` y `zeta`** no dan el gradiente de su primer argumento. **`polygamma` de orden 2 o más y `zeta`** dan NaN de -16 hacia abajo.
-- **Muestras de `Gamma`, `Beta` y `Dirichlet`:** no llevan el gradiente de sus parámetros.
+- **`eigh`, `solve_triangular`, `slogdet` y, en `F64`, las funciones especiales** se calculan en la CPU. Contra PyTorch 2.14 con 4 hilos (30-12-2026): `eigh` de 512, 46 ms y 9,5; `slogdet` de 512, 2,5 y 0,7; `solve_triangular` de 512, 0,9 y 0,5; `erfinv` de un millón en `F64`, 35 y 0,9; `lgamma` y `digamma`, entre 1,5 y 2,3 veces por detrás.
+- **`zeta`** no tiene el gradiente de su primer argumento, y pedirlo es un error. Da NaN de -16 hacia abajo.
+- **El gradiente del primer argumento de `igamma`**, y con él el de las muestras de `Gamma`, `Beta` y `Dirichlet`, se calcula en la CPU y no se puede volver a derivar.
 - **FFT en WebGL:** no tiene kernels; es un producto con matrices hasta 1024 y se hace en la CPU desde ahí.
-- **`grid_sample`**, y con él `Affine::warp`: en CPU va 16 veces por detrás de OpenCV con un hilo, y más con 20.
+- **`grid_sample`**, y con él `Affine::warp`: en CPU va 5 veces por detrás de OpenCV con 1 y con 4 hilos, y 3,5 por detrás de PyTorch con uno (30-12-2026, 3x720x1280; antes de tener kernel propio eran 16).
 - **`median_blur` en GPU:** guarda `size²` copias de la imagen.
 
 ## Adaptadores, multimodal y MoE: lo que falta para `inferllm-rs`
@@ -214,7 +214,6 @@ Los adaptadores LoRA (`io::Adapter`, `Weights::lora` y `Weights::lora_apart`) y 
 - **LoRA en las GPU:** `tests/lora_files.rs` en CUDA, HIP, OpenCL y `gpu:0`.
 - **`forja-audio` en las GPU**, y usarlo en transcribe-rs en vez de su `fbank.rs`. Su fbank de Kaldi hace los triángulos rectos en Hz y Kaldi los hace rectos en mels: con ruido blanco, las características se separan hasta 0,013.
 - **Repartir los tokens entre expertos sin leer los índices, en GPU:** falta medir si compensa un kernel, con `cargo run --release --example moe_dispatch -- cuda:0`: es la diferencia entre las columnas `moe` y `known`. En la CPU no compensa. Allí lo caro era sumar la salida de cada experto por separado, y ya se juntan todas de una vez: con 128 expertos en `Q8_0` del tamaño de los de Qwen3-30B-A3B y 512 tokens, una capa pasa de 245 a 149 ms (4 hilos de un Xeon a 2,1 GHz; los productos solos son 124). `inferllm-rs` tiene su propio bucle, con la suma de antes.
-- **`nn::Moe` solo usa softmax:** `nn::SigmoidRouter`, el de DeepSeek V3 y GLM-4.5, está suelto, comprobado contra transformers en la CPU.
 - **Lo que `io::Adapter` rechaza con un error:** DoRA, aLoRA, LoRA con sesgo, tokens entrenados, capas repetidas, los inicios que cambian el modelo de partida (PiSSA, OLoRA, CorDA, LoftQ...) y, en GGUF, las normalizaciones entrenadas, que llama.cpp ignora.
 - **Usar los adaptadores en `inferllm-rs`:** no tiene aún la opción de abrir un adaptador. En view-rs, los `match` sobre `io::Weight` tienen que admitir la variante `Weight::Lora`.
 
@@ -222,8 +221,8 @@ Los adaptadores LoRA (`io::Adapter`, `Weights::lora` y `Weights::lora_apart`) y 
 
 Detalle en su [README](../crates/forja-data/README.es.md#límites).
 
-- Aumentos de imagen y de audio.
-- Parquet con `zstd`, y conjuntos del Hub con 1000 ficheros o más (el listado viene en páginas).
+- Parquet con `zstd`: su crate compila C.
+- El listado del Hub en páginas se ha probado con respuestas simuladas, no con un conjunto real de más de 1000 ficheros.
 - `SqliteDataset` y las descargas solo se han ejecutado en Linux.
 - El navegador no tiene ni hilos ni `curl`.
 
@@ -248,7 +247,7 @@ Detalle en su [README](../crates/forja-rl/README.es.md#límites).
 
 Detalle en su [README](../crates/forja-remote/README.es.md#lo-que-falta).
 
-- **Copia directa entre dos servidores, cierre ordenado y tráfico por tipo de operación** ([detalle](PARIDAD-PENDIENTE.md)).
+- **Copia directa entre servidores** (`Server::peer`): hecha y probada en la CPU, entre procesos de una máquina. Falta en GPU y con una red.
 - **Sin probar:** dos máquinas con una red de verdad, un servidor en Windows o macOS, y las NPU.
 - **Cifrado:** no lo hay; hace falta un túnel SSH, una VPN o un proxy con TLS.
 - **Medir en reposo**, y contra `burn-remote`.

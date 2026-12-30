@@ -11,7 +11,6 @@ Métricas	Metrics
 Cuantización de activaciones y calibración	Activation quantization and calibration
 Repetir un tramo sin volver a encolar cada operación	Repeating a stretch without enqueuing each operation again
 Varias GPU: tiempos por miembro y reglas de reparto que faltan	Multiple GPUs: per-member timings and missing splitting rules
-Remoto: copia entre servidores, cierre ordenado y telemetría	Remote: copy between servers, orderly shutdown and telemetry
 Control del dispositivo, errores y perfilado	Device control, errors and profiling
 no_std y dispositivos embebidos	no_std and embedded devices
 ONNX: subgrafos y operadores que faltan	ONNX: subgraphs and missing operators
@@ -508,9 +507,6 @@ el crate forja-remote: `Host` y `Options` en el cliente, `Server` y `Serving` en
 `Error::Device`, con el motivo en el texto	`Error::Device`, with the reason in the text
 `Server::watch` con `Event`; el programa forja-serve los escribe	`Server::watch` with `Event`; the forja-serve program writes them
 TCP, y WebSocket para el navegador, en el mismo puerto; el transporte no se puede cambiar	TCP, and WebSocket for the browser, on the same port; the transport cannot be changed
-`Traffic` y `Event` dan bytes, peticiones y esperas; falta el desglose por tipo de operación	`Traffic` and `Event` give bytes, requests and waits; the breakdown by operation type is missing
-`Backend::receive` copia entre dispositivos de un servidor; falta la copia directa entre dos servidores y sus fases	`Backend::receive` copies between devices of one server; direct copy between two servers and its phases are missing
-dejar de aceptar clientes y esperar a los que hay	stop accepting clients and wait for those present
 envío de grafos ya fusionados: el servidor fusiona las operaciones que recibe	sending already fused graphs: the server fuses the operations it receives
 transporte entre pares de Iroh: depende de una biblioteca muy grande; TCP y WebSocket bastan, y un túnel SSH o una VPN cifran y cruzan los routers	Iroh peer-to-peer transport: it depends on a very large library; TCP and WebSocket are enough, and an SSH tunnel or a VPN encrypts and gets through routers
 infraestructura interna; en forja-rs cada tensor lleva su `Device` y llama directamente al trait `Backend`	internal infrastructure; in forja-rs each tensor carries its `Device` and calls the `Backend` trait directly
@@ -581,3 +577,6 @@ feature `gpu`, por wgpu; sin probar en un Mac	`gpu` feature, through wgpu; untes
 `graph::Graph` lo importa y ejecuta; lo que falla de cada uno está en [ONNX.md](ONNX.md)	`graph::Graph` imports it and runs it; what fails of each one is in [ONNX.md](ONNX.md)
 burn-onnx no lo importa; forja-rs sí	burn-onnx does not import it; forja-rs does
 burn-onnx no lo importa; forja-rs tampoco	burn-onnx does not import it; neither does forja-rs
+`Host::operations`: peticiones y bytes de cada operación; `Traffic` y `Event`, los totales y quién entra y sale	`Host::operations`: requests and bytes of each operation; `Traffic` and `Event`, the totals and who joins and leaves
+`Server::peer`: un servidor va a buscar el tensor al otro con un permiso de un solo uso; `Event::Lent` da su tamaño y su tiempo	`Server::peer`: a server fetches the tensor from the other one with a single-use permit; `Event::Lent` gives its size and time
+`Serving::drain`, que devuelve cuántos clientes quedaban	`Serving::drain`, which returns how many clients were left

@@ -48,9 +48,41 @@ struct Part {
     sha256: String,
 }
 
+/// Every page of a listing that starts at `url`. `get` gives the body of a page and its headers.
+fn listing(url: String, get: impl Fn(&str) -> Result<(Vec<u8>, String)>) -> Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    let mut next = Some(url);
+    while let Some(url) = next {
+        let (body, headers) = get(&url)?;
+        let page: Vec<Entry> = serde_json::from_slice(&body)?;
+        next = next_page(&headers)?;
+        // A page without files that points to another one could go on for ever.
+        if page.is_empty() && next.is_some() {
+            return Err(Error::Download(format!("{url}: an empty page that is not the last")));
+        }
+        entries.extend(page);
+    }
+    Ok(entries)
+}
+
+/// The address in `Link: <address>; rel="next"`, which is absent from the last page. The token goes to it, so it has to
+/// be of the Hub.
+fn next_page(headers: &str) -> Result<Option<String>> {
+    let links = headers.lines().filter_map(|l| l.split_once(':')).filter(|(k, _)| k.eq_ignore_ascii_case("link"));
+    // An address may have commas, but no angle brackets.
+    let mut links = links.flat_map(|(_, v)| v.split('<').skip(1));
+    let Some(link) = links.find(|l| l.contains("rel=\"next\"")) else {
+        return Ok(None);
+    };
+    let url = link.split_once('>').map(|(url, _)| url);
+    match url.filter(|u| u.strip_prefix(HUB).is_some_and(|rest| rest.starts_with('/'))) {
+        Some(url) => Ok(Some(url.to_string())),
+        None => Err(Error::Download(format!("unusual address of the next page: {}", link.trim()))),
+    }
+}
+
 /// The files of one config, in order, from the Hub's listing.
-fn parts(listing: &[u8], subset: Option<&str>) -> Result<(String, Vec<Part>)> {
-    let entries: Vec<Entry> = serde_json::from_slice(listing)?;
+fn parts(entries: Vec<Entry>, subset: Option<&str>) -> Result<(String, Vec<Part>)> {
     let mut all: Vec<(String, Part)> = entries
         .into_iter()
         .filter(|e| e.kind == "file" && e.path.ends_with(".parquet"))
@@ -183,14 +215,8 @@ impl HuggingFace {
             "{HUB}/api/datasets/{}/tree/{BRANCH}?recursive=true&limit=1000",
             self.name
         );
-        let listing = get(&url, token)?;
-        // A longer listing comes in pages; better to fail than to keep part of a dataset.
-        if serde_json::from_slice::<Vec<Entry>>(&listing)?.len() >= 1000 {
-            return Err(Error::Download(
-                "the dataset has too many files to list".into(),
-            ));
-        }
-        let (_, parts) = parts(&listing, self.subset.as_deref())?;
+        let entries = listing(url, |url| get(url, token))?;
+        let (_, parts) = parts(entries, self.subset.as_deref())?;
         let downloads = root.join(format!("{base}.parquet"));
         let mut files = Vec::new();
         for part in parts {
@@ -214,5 +240,32 @@ impl HuggingFace {
     /// A split, such as `train` or `test`.
     pub fn dataset<I: DeserializeOwned>(&self, split: &str) -> Result<SqliteDataset<I>> {
         SqliteDataset::open(self.db_file()?, split)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listing_in_pages() {
+        let file = |i: usize| format!(r#"[{{"type":"file","path":"default/train/{i:04}.parquet","lfs":{{"oid":"{i}"}}}}]"#);
+        let pages = |url: &str| {
+            let i = url.rsplit('=').next().unwrap().parse::<usize>().unwrap();
+            let link = format!("link: <{HUB}/api/x?cursor=a,b&limit={}>; rel=\"next\"\r\n", i + 1);
+            let link = if i < 2 { link } else { String::new() };
+            Ok((file(i).into_bytes(), format!("HTTP/2 200\r\n{link}etag: 1\r\n")))
+        };
+        let entries = listing(format!("{HUB}/api/x?limit=0"), pages).unwrap();
+        let (config, parts) = parts(entries, None).unwrap();
+        let sums: Vec<&str> = parts.iter().map(|p| p.sha256.as_str()).collect();
+        assert_eq!((config.as_str(), sums), ("default", vec!["0", "1", "2"]));
+        // The token is not sent anywhere else.
+        for url in ["https://example.com/a", "https://huggingface.co.example.com/a", "/api/x"] {
+            assert!(next_page(&format!("Link: <{url}>; rel=\"next\"")).is_err(), "{url}");
+        }
+        assert_eq!(next_page(&format!("Link: <{HUB}/a>; rel=\"first\"")).unwrap(), None);
+        let empty = |_: &str| Ok((b"[]".to_vec(), format!("Link: <{HUB}/a>; rel=\"next\"")));
+        assert!(listing(format!("{HUB}/a"), empty).is_err());
     }
 }

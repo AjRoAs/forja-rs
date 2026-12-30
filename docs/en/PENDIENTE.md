@@ -86,7 +86,7 @@ When done, change the state in `src/device.rs` from `Untested` to `Tested` and u
    - **Half-precision and TF32 rows behind PyTorch** (`t_e078508a`; measurements of 27-12 in `docs/operaciones`). Times slower than PyTorch's fastest mode: on CUDA, no row goes above 1.05; on HIP with `set_tf32`, the dilated one and the `bf16` conv (1.11) and two 3x3 (1.06-1.07); on OpenCL, the stride-1 3x3 `f16` and `bf16` (1.38-1.40 with 2x320 and 1.13 with 1x512), the 3x3 with stride 2 (1.12, and 1.10 in `f16`) and several products (up to 1.15); on Vulkan on the Radeon, nine, from 1.16 to 1.92 (`bf16` and the 3x3 `f16`, where PyTorch uses MIOpen's `f16` Winograd, less precise); on Vulkan on the RTX, from 1.05 to 2.14, and those that take less than 0.3 ms pay some 0.02-0.03 ms of submission; on the CPU, the `bf16` conv (1.15 against the table; taking turns, 0.85) and `f16 sum last axis` (1.11).
    - **Computing in `f16` outside CUDA.** Products and ungrouped convolutions already do on HIP (rocBLAS or own kernels on RDNA 3), on Vulkan (cooperative matrices) and on OpenCL over NVIDIA (own kernels). Still to do: adapt WMMA to RDNA 4 and reduce the cost of copying windows on the Radeon 880M. On the RTX, `f16` from 1024 to 2048 is still 1.3 to 2.3 times behind PyTorch with CUDA on OpenCL and Vulkan. Outside CUDA, the convolution gradients and the grouped convolutions are missing; the CPU has AVX512-BF16.
    - **Products without `io::Weights` or `Setup`:** speak-rs, view-rs, translate-rs, upscale-rs and transcribe-rs.
-   - **`io::Weights`:** it saves with all tensors in memory and quantizes with the CPU.
+   - **`io::Weights`:** it quantizes with the CPU. It saves the tensors one at a time, except those of block layers and those that a `Remap` changes, which are all in memory.
 4. **Whole graphs, what is missing** (see [BACKENDS.md](BACKENDS.md#whole-models-on-the-npu)):
    - **AMD NPU:** it still does only products. A whole graph needs AI Engine programs (mlir-aie) for convolution, activations and pooling, and chaining them without going through host memory.
    - **Core ML:** it does not receive graphs; an entire `mlprogram` would have to be generated instead of a single product.
@@ -96,7 +96,7 @@ When done, change the state in `src/device.rs` from `Untested` to `Tested` and u
    - **Variable shapes:** each input shape is another specialized graph and another compilation.
    - **Speed on CPU:** convolutional networks now match onnxruntime ([COMPARATIVA.md](COMPARATIVA.md#whole-onnx-models-against-onnxruntime)) with AVX-512 and with AVX2 (squeezenet with one thread, 1.06 times). The same kernels for ARM (NEON) have only been tested on an emulator: measuring and tuning them on a chip is still to be done. Groups of 16 channels (RegNet) are at 1.08 times. Transformers and detectors still run node by node, 1.3 to 3 times behind in the last measurement.
    - **8-bit models:** on CPU they are already computed in integers, 1.8 to 2.8 times behind onnxruntime ([timings](COMPARATIVA.md#8-bit-models), card `t_b8994898`). Still missing are a kernel for ARM (`sdot`), another for GPU, and saving the codes of a `QuantScheme` to file. `QLinearAveragePool`, `QLinearSoftmax` and the other `com.microsoft` operators that are not in [the list](BACKENDS.md#quantizing-weights-and-activations) are not imported.
-   - **Training an imported model:** `TrainingSession` supports 98 ONNX operators, compared with PyTorch one by one and in whole models, only on the CPU; `Session` still runs without gradients. Recurrent networks, `Resize`, `TopK`, the `Scatter` ones and the attention of ONNX are missing, and give an error.
+   - **Training an imported model:** `TrainingSession` supports 131 ONNX operators, with recurrent networks, `Resize`, `TopK`, the `Scatter` ones and `Attention`, compared with PyTorch one by one and in whole models, only on the CPU; `Session` still runs without gradients. Subgraphs (`If`, `Loop`, `Scan`), the quantized ones and the preview variants of attention are missing, and give an error.
    - **Subgraphs on the NPUs:** `If`, `Loop` and `Scan` run node by node; only what lies outside them and has a known shape is compiled.
    - **Automatic fusion, what is missing** ([how it works](BACKENDS.md#automatic-fusion)): it only exists on CUDA, HIP, OpenCL and wgpu, not on CPU or WebGL. A product or a convolution does not absorb the activation that follows it, and 8-, 16- and 64-bit types cut the chain. Launching a repeated stretch at once is card `t_b9bfa84e`.
 5. **Continuous integration** on Windows, macOS and Linux ARM64.
@@ -189,8 +189,8 @@ When done, change the state in `src/device.rs` from `Untested` to `Tested` and u
 
 - **CTC and RNN-T** give an error. PyTorch does not differentiate its CTC twice either.
 - **`det` of a singular matrix** of more than 64 rows gives an error.
-- **Order 3 or higher:** it has not been checked.
-- **Memory and time of `backward_graph`:** not measured.
+- **Order 3:** checked on the CPU against differences, for the operations of `tests/second.rs`. The GPUs are missing, and no higher order has been tried.
+- **Memory and time of `backward_graph`:** measured on the CPU only (2026-12-30, 4 threads, 4 layers of 1024 with batches of 512): 1.2 times the time of `backward` and 1.4 times the peak memory of the process; deriving again takes it to 2.8 and 1.9.
 
 ## Linear algebra, signal and vision: what is missing
 
@@ -200,11 +200,11 @@ Timings in [COMPARATIVA.md](COMPARATIVA.md#fourier-transforms).
 - **Factorizing on the GPU** (`src/backend/factor.rs`): only tested on an NVIDIA, and only used there. Other dedicated GPUs are missing, as is silently choosing the minimum order (`LEAST` in `src/tensor/blocked.rs`).
 - **Batches of 32x32 on Vulkan on the RTX:** `cholesky`, `solve` and `det` are between 1.4 and 1.9 times behind PyTorch with CUDA. The kernels take 20 to 40 µs; the rest is waiting for the GPU, about 45 µs per read, and two are needed.
 - **Eigenvalues of non-symmetric matrices** (`eig`): not there; they need complex numbers.
-- **`eigh`, `solve_triangular`, `slogdet` and, in `F64`, the special functions** are computed on the CPU. The timings have not been measured.
-- **`igamma` and `zeta`** do not give the gradient of their first argument. **`polygamma` of order 2 or higher and `zeta`** give NaN from -16 downward.
-- **Samples of `Gamma`, `Beta` and `Dirichlet`:** they do not carry the gradient of their parameters.
+- **`eigh`, `solve_triangular`, `slogdet` and, in `F64`, the special functions** are computed on the CPU. Against PyTorch 2.14 with 4 threads (2026-12-30): `eigh` of 512, 46 ms and 9.5; `slogdet` of 512, 2.5 and 0.7; `solve_triangular` of 512, 0.9 and 0.5; `erfinv` of a million in `F64`, 35 and 0.9; `lgamma` and `digamma`, between 1.5 and 2.3 times behind.
+- **`zeta`** has no gradient for its first argument, and asking for it is an error. It gives NaN from -16 downward.
+- **The gradient of the first argument of `igamma`**, and with it that of the samples of `Gamma`, `Beta` and `Dirichlet`, is computed on the CPU and cannot be derived again.
 - **FFT on WebGL:** it has no kernels; it is a product with matrices up to 1024 and is done on the CPU from there on.
-- **`grid_sample`**, and with it `Affine::warp`: on CPU it is 16 times behind OpenCV with one thread, and more with 20.
+- **`grid_sample`**, and with it `Affine::warp`: on CPU it is 5 times behind OpenCV with 1 and with 4 threads, and 3.5 behind PyTorch with one (2026-12-30, 3x720x1280; before it had a kernel of its own it was 16).
 - **`median_blur` on GPU:** it keeps `size²` copies of the image.
 
 ## Adapters, multimodal and MoE: what is missing for `inferllm-rs`
@@ -214,7 +214,6 @@ LoRA adapters (`io::Adapter`, `Weights::lora` and `Weights::lora_apart`) and `fo
 - **LoRA on the GPUs:** `tests/lora_files.rs` on CUDA, HIP, OpenCL and `gpu:0`.
 - **`forja-audio` on the GPUs**, and using it in transcribe-rs instead of its `fbank.rs`. Its Kaldi fbank makes the triangles straight in Hz, and Kaldi makes them straight in mels: with white noise, the features differ by up to 0.013.
 - **Sending tokens to experts without reading the indices, on GPU:** whether a kernel pays has still to be measured, with `cargo run --release --example moe_dispatch -- cuda:0`: it is the difference between the columns `moe` and `known`. On the CPU it does not pay. What was expensive there was adding the output of each expert on its own, and now all of them are put back at once: with 128 experts in `Q8_0` of the size of those of Qwen3-30B-A3B and 512 tokens, a layer goes from 245 to 149 ms (4 threads of a Xeon at 2.1 GHz; the products alone are 124). `inferllm-rs` has a loop of its own, with the sum as before.
-- **`nn::Moe` only uses softmax:** `nn::SigmoidRouter`, that of DeepSeek V3 and GLM-4.5, stands alone, checked against transformers on the CPU.
 - **What `io::Adapter` rejects with an error:** DoRA, aLoRA, LoRA with bias, trained tokens, repeated layers, the initializations that change the base model (PiSSA, OLoRA, CorDA, LoftQ...) and, in GGUF, trained normalizations, which llama.cpp ignores.
 - **Using the adapters in `inferllm-rs`:** it has no option to open an adapter yet. In view-rs, the `match` over `io::Weight` have to accept the variant `Weight::Lora`.
 
@@ -222,8 +221,8 @@ LoRA adapters (`io::Adapter`, `Weights::lora` and `Weights::lora_apart`) and `fo
 
 Detail in its [README](../../crates/forja-data/README.md#limits).
 
-- Image and audio augmentations.
-- Parquet with `zstd`, and Hub datasets with 1000 files or more (the listing comes in pages).
+- Parquet with `zstd`: its crate compiles C.
+- The Hub's listing in pages has been tested with simulated responses, not with a real dataset of more than 1000 files.
 - `SqliteDataset` and the downloads have only been run on Linux.
 - The browser has neither threads nor `curl`.
 
@@ -248,7 +247,7 @@ Detail in its [README](../../crates/forja-rl/README.md#limits).
 
 Detail in its [README](../../crates/forja-remote/README.md#what-is-missing).
 
-- **Direct copy between two servers, orderly shutdown and traffic by operation type** ([detail](../PARIDAD-PENDIENTE.md)).
+- **Direct copy between servers** (`Server::peer`): done and tested on the CPU, between processes on one machine. Missing on GPU and with a network.
 - **Untested:** two machines with a real network, a server on Windows or macOS, and the NPUs.
 - **Encryption:** there is none; an SSH tunnel, a VPN or a proxy with TLS is needed.
 - **Measure when idle**, and against `burn-remote`.

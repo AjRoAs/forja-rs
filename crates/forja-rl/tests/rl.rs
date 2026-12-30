@@ -110,7 +110,7 @@ fn a_memory_with_priorities_draws_the_errors() {
         next_state: [i as f32 + 1.0],
         action: i,
         reward: i as f32,
-        done: i % 2 == 0,
+        done: i.is_multiple_of(2),
     };
     (0..8).for_each(|i| memory.push(step(i)));
     // It has 5, 6 and 7 where 0, 1 and 2 were, and then 3 and 4.

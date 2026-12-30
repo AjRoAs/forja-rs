@@ -12,9 +12,9 @@
 //! assert_eq!(divergence(&own, &prior).to_vec(), [0.5; 3]);
 //! ```
 //!
-//! The parameters of one distribution broadcast. Draws of [`Normal`] and [`Uniform`] carry the gradient of
-//! their parameters; the others do not, and those of [`Gamma`], [`Beta`] and [`Dirichlet`] are made on the
-//! host.
+//! The parameters of one distribution broadcast. Draws of [`Normal`], [`Uniform`], [`Gamma`], [`Beta`]
+//! and [`Dirichlet`] carry the gradient of their parameters; the others do not. Those of the last three are made on
+//! the host.
 
 use std::prelude::v1::*;
 
@@ -288,8 +288,8 @@ impl Gamma {
 
 impl Distribution for Gamma {
     fn sample(&self, shape: &[usize], rng: &mut Rng) -> Tensor {
-        let a = self.concentration.detach();
-        &a.expand(&whole(shape, &a)).standard_gamma(rng) / &self.rate.detach()
+        let a = &self.concentration;
+        &a.expand(&whole(shape, a)).standard_gamma(rng) / &self.rate
     }
     fn log_prob(&self, x: &Tensor) -> Tensor {
         let (a, b) = (&self.concentration, &self.rate);
@@ -338,7 +338,7 @@ impl Beta {
 
 impl Distribution for Beta {
     fn sample(&self, shape: &[usize], rng: &mut Rng) -> Tensor {
-        let mut draw = |x: &Tensor| x.detach().expand(&whole(shape, x)).standard_gamma(rng);
+        let mut draw = |x: &Tensor| x.expand(&whole(shape, x)).standard_gamma(rng);
         let (x, y) = (draw(&self.a), draw(&self.b));
         &x / &(&x + &y)
     }
@@ -393,8 +393,8 @@ impl Dirichlet {
 
 impl Distribution for Dirichlet {
     fn sample(&self, shape: &[usize], rng: &mut Rng) -> Tensor {
-        let a = self.concentration.detach();
-        let x = a.expand(&whole(shape, &a)).standard_gamma(rng);
+        let a = &self.concentration;
+        let x = a.expand(&whole(shape, a)).standard_gamma(rng);
         &x / &x.sum_axis(-1)
     }
     fn log_prob(&self, x: &Tensor) -> Tensor {

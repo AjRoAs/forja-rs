@@ -1,6 +1,6 @@
 """Gradients of ONNX models in PyTorch, for `TrainingSession`: one node each, and whole models.
 
-Needs numpy, onnx, onnxscript, safetensors and torch. Writes tests/data/onnx_train.safetensors, which holds each
+Needs numpy, onnx, onnxscript, safetensors, torch and torchvision. Writes tests/data/onnx_train.safetensors, which holds each
 model as the bytes of its file, and reads mnist-12 of the ONNX model zoo from tests/data.
 
     python scripts/gen_onnx_train_fixtures.py
@@ -13,6 +13,7 @@ import numpy as np
 import onnx
 import torch
 import torch.nn.functional as F
+import torchvision
 from onnx import TensorProto, helper, numpy_helper
 from safetensors.torch import save_file
 
@@ -47,17 +48,21 @@ class Fixed:
         self.value = np.asarray(value)
 
 
-def case(name, op, inputs, torch_fn, opset=20, outputs=1, **attrs):
-    """`op` with the arrays of `inputs` as trained initializers, but for those `Fixed`."""
+def case(name, op, inputs, torch_fn, opset=20, outputs=1, unused=0, **attrs):
+    """`op` with the arrays of `inputs` as trained initializers, but for those `Fixed` and the `None`, which are left
+    out. The last `unused` outputs of the node are not compared."""
     inits, params = [], []
     for i, value in enumerate(inputs):
+        if value is None:
+            continue
         fixed = isinstance(value, Fixed)
         value = value.value if fixed else value
         inits.append(numpy_helper.from_array(np.asarray(value), f"{'c' if fixed else 'p'}{i}"))
         if not fixed:
             params.append((f"p{i}", torch.tensor(value, requires_grad=True)))
     names = [f"y{i}" for i in range(outputs)]
-    node = helper.make_node(op, [t.name for t in inits], names, name=name, **attrs)
+    given = ["" if v is None else f"{'c' if isinstance(v, Fixed) else 'p'}{i}" for i, v in enumerate(inputs)]
+    node = helper.make_node(op, given, names + [f"u{i}" for i in range(unused)], name=name, **attrs)
     results = torch_fn(*(p for _, p in params))
     results = results if isinstance(results, (tuple, list)) else [results]
     assert len(results) == outputs
@@ -211,6 +216,158 @@ def operators():
          lambda x: F.nll_loss(x, torch.tensor(labels)))
 
 
+def blocks(t, order):
+    """The parts of the first axis, one per gate, in another order."""
+    return torch.cat([t.chunk(len(order))[i] for i in order])
+
+
+def recurrent():
+    """`[time, batch, input]`, with the weights of each direction first and the gates in the order of ONNX."""
+    orders = {"LSTM": [0, 2, 3, 1], "GRU": [1, 0, 2], "RNN": [0]}
+
+    def reference(op, x, w, r, b, *states):
+        flat = []
+        for d in range(w.shape[0]):
+            flat += [blocks(w[d], orders[op]), blocks(r[d], orders[op])]
+            flat += [blocks(half, orders[op]) for half in b[d].chunk(2)]
+        fn = {"LSTM": torch.lstm, "GRU": torch.gru, "RNN": torch.rnn_tanh}[op]
+        state = tuple(states) if op == "LSTM" else states[0]
+        y, *last = fn(x, state, flat, True, 1, 0.0, False, w.shape[0] == 2, False)
+        return [y.unflatten(2, (w.shape[0], -1)).transpose(1, 2), *last]
+
+    for op, order in orders.items():
+        g, attrs = len(order), {"linear_before_reset": 1} if op == "GRU" else {}
+        for name, dirs in {op: 1, f"{op}.both": 2}.items():
+            states = [f(dirs, 2, 4) for _ in range(2 if op == "LSTM" else 1)]
+            case(name, op, [f(5, 2, 3), f(dirs, 4 * g, 3), f(dirs, 4 * g, 4), f(dirs, 8 * g), None, *states],
+                 lambda *p, op=op: reference(op, *p), outputs=2 + (op == "LSTM"), hidden_size=4,
+                 direction="bidirectional" if dirs == 2 else "forward", **attrs)
+
+    def peepholes(x, w, r, b, h, c, p, lengths):
+        """By hand: PyTorch has neither the peepholes nor the lengths."""
+        b, (pi, po, pf), ys = b[0, :16] + b[0, 16:], p[0].chunk(3), []
+        h, c = h[0], c[0]
+        for t, step in enumerate(x):
+            i, o, f, n = (step @ w[0].T + h @ r[0].T + b).chunk(4, 1)
+            i, f = torch.sigmoid(i + pi * c), torch.sigmoid(f + pf * c)
+            new = f * c + i * n.tanh()
+            y = torch.sigmoid(o + po * new) * new.tanh()
+            live = (t < lengths)[:, None]
+            h, c = torch.where(live, y, h), torch.where(live, new, c)
+            ys.append(torch.where(live, y, 0.0))
+        return torch.stack(ys)[:, None], h[None], c[None]
+
+    for name, lengths in {"LSTM.peepholes": [5, 5], "LSTM.lengths": [5, 3]}.items():
+        case(name, "LSTM", [f(5, 2, 3), f(1, 16, 3), f(1, 16, 4), f(1, 32), Fixed(np.array(lengths, dtype=np.int32)),
+                            f(1, 2, 4), f(1, 2, 4), f(1, 12)],
+             lambda *p, n=lengths: peepholes(*p, torch.tensor(n)), outputs=3, hidden_size=4)
+
+
+def later_operators():
+    """Added after the models, not to change the numbers of the cases before."""
+    unit, x = lambda: f(3, 4, lo=-0.9, hi=0.9), lambda: f(3, 4)
+    for op, (values, fn) in {
+        "Tan": (unit, torch.tan), "Asin": (unit, torch.asin), "Acos": (unit, torch.acos), "Atan": (x, torch.atan),
+        "Sinh": (x, torch.sinh), "Cosh": (x, torch.cosh), "Asinh": (x, torch.asinh), "Atanh": (unit, torch.atanh),
+        "Acosh": (lambda: f(3, 4, lo=1.2, hi=4), torch.acosh),
+    }.items():
+        case(op, op, [values()], fn, opset=22)
+    case("ThresholdedRelu", "ThresholdedRelu", [x()], lambda x: F.threshold(x, 0.4, 0), alpha=0.4)
+    case("Shrink", "Shrink", [x()], lambda x: F.softshrink(x, 0.3), lambd=0.3, bias=0.3)
+    case("ReduceLogSum", "ReduceLogSum", [f(2, 3, 4, lo=0.2, hi=3), Fixed(ints(0, 2))], lambda x: x.sum((0, 2)).log(),
+         keepdims=0)
+    case("LpPool", "LpPool", [f(2, 3, 6, 6)], lambda x: F.lp_pool2d(x, 2, 3, 2), kernel_shape=[3, 3], strides=[2, 2])
+    case("GlobalLpPool", "GlobalLpPool", [f(2, 3, 4, 5)], lambda x: x.norm(dim=(2, 3), keepdim=True))
+
+    none = [None]
+    for name, (mode, corners, sizes, scales) in {
+        "nearest": ("nearest", None, (2, 3, 8, 15), None), "linear": ("linear", False, (2, 3, 7, 3), None),
+        "corners": ("linear", True, (2, 3, 7, 9), None), "cubic": ("cubic", False, (2, 3, 7, 9), None),
+        "scales": ("linear", False, None, (1, 1, 2, 1.6)),
+    }.items():
+        given = none + ([None, Fixed(ints(*sizes))] if sizes else [Fixed(np.array(scales, dtype=np.float32))])
+        torch_mode = {"nearest": "nearest", "linear": "bilinear", "cubic": "bicubic"}[mode]
+        kind = {None: "asymmetric", True: "align_corners", False: "half_pixel"}[corners]
+        size = {"size": sizes[2:]} if sizes else {"scale_factor": scales[2:]}
+        case(f"Resize.{name}", "Resize", [f(2, 3, 4, 5), *given],
+             lambda x, m=torch_mode, c=corners, s=size: F.interpolate(x, mode=m, align_corners=c, **s),
+             mode=mode, coordinate_transformation_mode=kind, nearest_mode="floor")
+    case("Resize.antialias", "Resize", [f(1, 2, 9, 8), None, None, Fixed(ints(1, 2, 4, 3))],
+         lambda x: F.interpolate(x, (4, 3), mode="bilinear", antialias=True), mode="linear", antialias=1,
+         exclude_outside=1)  # PyTorch leaves out what is past the edges.
+    case("Upsample", "Upsample", [f(1, 2, 3, 3), Fixed(np.array([1, 1, 2, 3], dtype=np.float32))],
+         lambda x: F.interpolate(x, scale_factor=(2, 3)), opset=9, mode="nearest")
+    for corners in (0, 1):
+        case(f"GridSample.{corners}", "GridSample", [f(2, 3, 5, 4), f(2, 3, 2, 2, lo=-1.3, hi=1.3)],
+             lambda x, g, c=bool(corners): F.grid_sample(x, g, align_corners=c), mode="linear", align_corners=corners)
+    case("AffineGrid", "AffineGrid", [f(2, 2, 3), Fixed(ints(2, 1, 4, 3))],
+         lambda t: F.affine_grid(t, (2, 1, 4, 3), align_corners=False))
+
+    case("TopK", "TopK", [f(3, 6), Fixed(ints(2))], lambda x: x.topk(2)[0], unused=1)
+    case("TopK.least", "TopK", [f(4, 3), Fixed(ints(3))], lambda x: x.topk(3, 0, largest=False)[0], unused=1, axis=0,
+         largest=0)
+    nd = np.array([[0, 2], [1, -1]], dtype=np.int64)
+    case("GatherND", "GatherND", [f(2, 3, 4), Fixed(nd)], lambda x: x[[0, 1], [2, 2]])
+    keep = np.array([True, False, True])
+    case("Compress", "Compress", [f(2, 3), Fixed(keep)], lambda x: x[:, torch.tensor(keep)], axis=1)
+    case("ReverseSequence", "ReverseSequence", [f(4, 2), Fixed(ints(3, 2))],
+         lambda x: torch.stack([x[[2, 1, 0, 3], 0], x[[1, 0, 2, 3], 1]], 1))
+    case("OneHot", "OneHot", [Fixed(ints(0, 2, 2)), Fixed(ints(4)), f(2)],
+         lambda v: torch.where(F.one_hot(torch.tensor([0, 2, 2]), 4) == 1, v[1], v[0]))
+
+    # Every place is written once where the last one would win: which one does is not defined.
+    once, many = np.array([[2, 0], [1, 2]], dtype=np.int64), np.array([[1, 1, 0], [2, 1, 1]], dtype=np.int64)
+    case("ScatterElements", "ScatterElements", [f(2, 3), Fixed(once), f(2, 2)],
+         lambda x, u: x.scatter(1, torch.tensor(once), u), axis=1)
+    case("ScatterND", "ScatterND", [f(3, 4), Fixed(np.array([[2], [0]], dtype=np.int64)), f(2, 4)],
+         lambda x, u: torch.stack([u[1], x[1], u[0]]))
+    pairs = np.array([[0, 1], [2, 2], [0, 1]], dtype=np.int64)
+    for how, torch_how in {"add": "sum", "mul": "prod", "max": "amax", "min": "amin"}.items():
+        case(f"ScatterElements.{how}", "ScatterElements", [f(2, 3), Fixed(many), f(2, 3)],
+             lambda x, u, h=torch_how: x.scatter_reduce(1, torch.tensor(many), u, h), axis=1, reduction=how)
+        flat = torch.tensor(pairs @ [3, 1])
+        case(f"ScatterND.{how}", "ScatterND", [f(3, 3), Fixed(pairs), f(3)],
+             lambda x, u, h=torch_how, at=flat: x.flatten().scatter_reduce(0, at, u, h).view(3, 3), reduction=how)
+
+    case("TensorScatter", "TensorScatter", [f(2, 4, 3), f(2, 2, 3), Fixed(ints(1, 2))],
+         lambda x, u: torch.stack([torch.cat([x[0, :1], u[0], x[0, 3:]]), torch.cat([x[1, :2], u[1]])]), opset=24, axis=1)
+    boxes, of = np.array([[0.5, 1, 4, 5.5], [1, 0, 6, 3]], dtype=np.float32), ints(1, 0)
+    case("RoiAlign", "RoiAlign", [f(2, 3, 7, 7), Fixed(boxes), Fixed(of)],
+         lambda x: torchvision.ops.roi_align(x, torch.tensor(np.c_[of, boxes], dtype=torch.float32), (3, 2), 0.8, 2, True),
+         output_height=3, output_width=2, sampling_ratio=2, spatial_scale=0.8)
+
+    recurrent()
+
+    heads = lambda t, n: t.unflatten(2, (n, -1)).transpose(1, 2)
+    case("Attention", "Attention", [f(2, 3, 8), f(2, 5, 8), f(2, 5, 12), f(3, 5)],
+         lambda q, k, v, m: F.scaled_dot_product_attention(heads(q, 2), heads(k, 2), heads(v, 2), m)
+         .transpose(1, 2).flatten(2), opset=23, q_num_heads=2, kv_num_heads=2)
+
+    def cached(q, k, v, pk, pv):
+        k, v = torch.cat([pk, k], 2), torch.cat([pv, v], 2)
+        seen = torch.ones(3, 5, dtype=torch.bool).tril(2)
+        shared = [t.repeat_interleave(2, 1) for t in (k, v)]
+        return F.scaled_dot_product_attention(q, *shared, seen), k, v
+
+    case("Attention.cache", "Attention", [f(1, 4, 3, 6), f(1, 2, 3, 6), f(1, 2, 3, 6), None, f(1, 2, 2, 6), f(1, 2, 2, 6)],
+         cached, opset=23, outputs=3, is_causal=1)
+
+    def capped(q, k, v):
+        seen = torch.ones(4, 4, dtype=torch.bool).tril()
+        scores = 1.5 * torch.tanh(q @ k.mT / 6**0.5 / 1.5)
+        return scores.masked_fill(~seen, float("-inf")).softmax(-1) @ v
+
+    case("Attention.softcap", "Attention", [f(1, 2, 4, 6), f(1, 2, 4, 6), f(1, 2, 4, 6)], capped, opset=23, is_causal=1,
+         softcap=1.5)
+
+    def rotary(x, cos, sin):
+        a, b = x.chunk(2, 3)
+        cos, sin = cos[:, None], sin[:, None]
+        return torch.cat([cos * a - sin * b, sin * a + cos * b], 3)
+
+    case("RotaryEmbedding", "RotaryEmbedding", [f(2, 2, 3, 4), f(2, 3, 2), f(2, 3, 2)], rotary, opset=23)
+
+
 def whole(name, model, inputs):
     """A model exported by PyTorch, in the mode of inference."""
     model.eval()
@@ -309,6 +466,7 @@ if __name__ == "__main__":
     whole("resnet18", resnet18(2), [torch.randn(2, 3, 64, 64)])
     whole("text", Attention(), [torch.randint(0, 11, (2, 6))])
     mnist12()
+    later_operators()
     path = DATA / "onnx_train.safetensors"
     save_file(out, path)
     print(path, len(out), "tensors", path.stat().st_size, "bytes")

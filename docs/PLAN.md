@@ -93,7 +93,7 @@ Hoy `Tensor::walk_back` (`src/tensor.rs`) calcula los gradientes dentro de `no_g
 
 ## 4. Entrenamiento
 
-**A medias** el 29-12-2026: hechos los puntos 1 y 2, probados en la CPU; el 3, por tensor; y del 4, `TrainingSession` con 98 operadores, comparada con PyTorch en modelos completos en la CPU. Del 5 están las capas y las cuatro pérdidas, probadas en la CPU. Del 6, el estado repartido entre procesos (ZeRO-1), también en `forja-train` (`Learner::shard_optimizer`), probado con tres procesos en una misma tarjeta con CUDA, OpenCL y `gpu:0`. El 7 está hecho y probado en la CPU el 30-12-2026.
+**A medias** el 29-12-2026: hechos los puntos 1 y 2, probados en la CPU; el 3, por tensor; y del 4, `TrainingSession` con 131 operadores, comparada con PyTorch en modelos completos en la CPU. Del 5 están las capas y las cuatro pérdidas, probadas en la CPU. Del 6, el estado repartido entre procesos (ZeRO-1), también en `forja-train` (`Learner::shard_optimizer`), probado con tres procesos en una misma tarjeta con CUDA, OpenCL y `gpu:0`. El 7 está hecho y probado en la CPU el 30-12-2026.
 
 Los gradientes salen mientras se calculan los siguientes (`Group::backward`), probado y medido en la CPU.
 

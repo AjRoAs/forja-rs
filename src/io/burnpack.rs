@@ -9,6 +9,7 @@
 //! and transposes them.
 
 use std::prelude::v1::*;
+use super::Later;
 use super::source::{MAX_TENSOR_SIZE, Source};
 use crate::{DType, Device, Error, Result, Tensor};
 use std::borrow::Cow;
@@ -459,6 +460,21 @@ pub fn to_bytes(
     metadata: &BTreeMap<String, String>,
     scalars: &BTreeMap<String, Scalar>,
 ) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write(&Later::all(tensors), metadata, scalars, &mut |bytes| {
+        out.extend(bytes);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Gives the file to `to`, a piece after another.
+fn write(
+    tensors: &BTreeMap<&str, Later>,
+    metadata: &BTreeMap<String, String>,
+    scalars: &BTreeMap<String, Scalar>,
+    to: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     let mut header = Vec::new();
     let sections = 1 + !metadata.is_empty() as u64 + !scalars.is_empty() as u64;
     head(&mut header, 5, sections);
@@ -467,27 +483,27 @@ pub fn to_bytes(
     let mut end = 0u64;
     let mut offsets = Vec::with_capacity(tensors.len());
     for (name, t) in tensors {
-        let len = t.dtype().bytes(t.len()) as u64;
+        let len = t.len() as u64;
         let from = end.next_multiple_of(ALIGNMENT);
         end = from + len;
         offsets.push(from);
         text(&mut header, name);
         head(&mut header, 5, 3);
         text(&mut header, "dtype");
-        if t.dtype() == DType::Bool {
+        if t.dtype == DType::Bool {
             head(&mut header, 5, 1);
             text(&mut header, "Bool");
             text(&mut header, "Native");
         } else {
-            let found = DTYPES.iter().find(|(_, d)| *d == t.dtype());
+            let found = DTYPES.iter().find(|(_, d)| *d == t.dtype);
             let Some((dtype, _)) = found else {
-                return Err(bad(format!("{name}: Burn has no {:?}", t.dtype())));
+                return Err(bad(format!("{name}: Burn has no {:?}", t.dtype)));
             };
             text(&mut header, dtype);
         }
         text(&mut header, "shape");
-        head(&mut header, 4, t.shape().len() as u64);
-        for &s in t.shape() {
+        head(&mut header, 4, t.shape.len() as u64);
+        for &s in &t.shape {
             head(&mut header, 0, s as u64);
         }
         text(&mut header, "data_offsets");
@@ -537,22 +553,33 @@ pub fn to_bytes(
         return Err(bad("too many tensors or too much metadata"));
     }
     let start = (HEADER + header.len() as u64).next_multiple_of(ALIGNMENT) as usize;
-    let mut out = Vec::with_capacity(start + end as usize);
+    let mut out = Vec::with_capacity(start);
     out.extend(MAGIC.to_le_bytes());
     out.extend(VERSION.to_le_bytes());
     out.extend((header.len() as u32).to_le_bytes());
     out.extend(header);
+    out.resize(start, 0);
+    to(&out)?;
+    let mut at = 0;
     for (t, from) in tensors.values().zip(offsets) {
-        out.resize(start + from as usize, 0);
-        out.extend(t.to_bytes());
+        to(&vec![0; (from - at) as usize])?;
+        to(&t.bytes()?)?;
+        at = from + t.len() as u64;
     }
-    out.resize(start + end as usize, 0);
-    Ok(out)
+    Ok(())
 }
 
 /// Writes a `.bpk` file, through a temporary file so that it is never half-written.
 #[cfg(feature = "std")]
 pub fn save(path: impl AsRef<Path>, tensors: &BTreeMap<String, Tensor>) -> Result<()> {
-    let bytes = to_bytes(tensors, &BTreeMap::new(), &BTreeMap::new())?;
-    super::write_atomically(path.as_ref(), &bytes)
+    save_later(path.as_ref(), &Later::all(tensors))
+}
+
+/// [`save`] with one tensor in memory at a time.
+#[cfg(feature = "std")]
+pub(crate) fn save_later(path: &std::path::Path, tensors: &BTreeMap<&str, Later>) -> Result<()> {
+    use std::io::Write;
+    super::replace(path, |file| {
+        write(tensors, &BTreeMap::new(), &BTreeMap::new(), &mut |bytes| Ok(file.write_all(bytes)?))
+    })
 }

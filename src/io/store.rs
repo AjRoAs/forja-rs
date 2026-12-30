@@ -304,6 +304,9 @@ impl Remap {
                 ));
                 continue;
             }
+            if !self.keep_dtype {
+                super::same_kind(name, &t, &current)?;
+            }
             report.loaded.push(name.clone());
             found.push((p, t));
         }

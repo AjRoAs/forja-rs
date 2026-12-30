@@ -5,6 +5,7 @@
 //! [`Tensor::matmul_t`] and [`crate::nn::Linear`].
 
 use super::pytorch::{position, stream};
+use super::Later;
 use super::source::Source;
 use crate::{DType, Device, Error, Result, Tensor};
 use std::collections::BTreeMap;
@@ -458,11 +459,27 @@ pub fn save(
     metadata: &BTreeMap<String, Value>,
     tensors: &BTreeMap<String, Tensor>,
 ) -> Result<()> {
+    save_later(path.as_ref(), metadata, &Later::all(tensors))
+}
+
+/// [`save`] with one tensor in memory at a time.
+pub(crate) fn save_later(
+    path: &Path,
+    metadata: &BTreeMap<String, Value>,
+    tensors: &BTreeMap<&str, Later>,
+) -> Result<()> {
+    super::replace(path, |w| write(w, metadata, tensors))
+}
+
+fn write(
+    mut w: &mut BufWriter<File>,
+    metadata: &BTreeMap<String, Value>,
+    tensors: &BTreeMap<&str, Later>,
+) -> Result<()> {
     let align = metadata
         .get("general.alignment")
         .and_then(Value::as_u64)
         .unwrap_or(ALIGNMENT);
-    let mut w = BufWriter::new(File::create(path)?);
     fn string(w: &mut impl Write, s: &str) -> Result<()> {
         w.write_all(&(s.len() as u64).to_le_bytes())?;
         Ok(w.write_all(s.as_bytes())?)
@@ -503,27 +520,25 @@ pub fn save(
         value(&mut w, v)?;
     }
     let mut offset = 0u64;
-    let mut data = Vec::with_capacity(tensors.len());
     for (name, t) in tensors {
-        let ty = ggml_type(t.dtype())
-            .ok_or_else(|| bad(format!("{name}: GGUF has no type for {:?}", t.dtype())))?;
+        let ty = ggml_type(t.dtype)
+            .ok_or_else(|| bad(format!("{name}: GGUF has no type for {:?}", t.dtype)))?;
         string(&mut w, name)?;
-        w.write_all(&(t.rank() as u32).to_le_bytes())?;
-        for &d in t.shape().iter().rev() {
+        w.write_all(&(t.shape.len() as u32).to_le_bytes())?;
+        for &d in t.shape.iter().rev() {
             w.write_all(&(d as u64).to_le_bytes())?;
         }
         w.write_all(&ty.to_le_bytes())?;
         w.write_all(&offset.to_le_bytes())?;
-        let bytes = t.to_bytes();
-        offset = (offset + bytes.len() as u64).div_ceil(align) * align;
-        data.push(bytes);
+        offset = (offset + t.len() as u64).div_ceil(align) * align;
     }
     let mut pos = w.stream_position()?;
-    for bytes in data {
+    for t in tensors.values() {
+        let bytes = t.bytes()?;
         let pad = pos.div_ceil(align) * align - pos;
         w.write_all(&vec![0; pad as usize])?;
         w.write_all(&bytes)?;
         pos += pad + bytes.len() as u64;
     }
-    Ok(w.flush()?)
+    Ok(())
 }

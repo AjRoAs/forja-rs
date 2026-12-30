@@ -286,6 +286,7 @@ pub async fn connect(url: &str, options: &Options) -> Result<(Link, Vec<Offer>, 
             mac,
             devices,
             kernels,
+            ..
         } => {
             options.check(url, &meeting, &mac)?;
             (devices, kernels)
@@ -296,5 +297,5 @@ pub async fn connect(url: &str, options: &Options) -> Result<(Link, Vec<Offer>, 
     let shared = Arc::new(Shared::new());
     connection.inbox.borrow_mut().shared = Some(shared.clone());
     let carrier = Carrier::new(connection, &shared);
-    Ok((Link::new(shared, carrier, url), devices, kernels))
+    Ok((Link::new(shared, carrier, url, Vec::new()), devices, kernels))
 }

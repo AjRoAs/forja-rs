@@ -491,9 +491,11 @@ fn pack<T: Element>(dst: &mut Shared, src: &[T], rows: usize, cols: usize, strid
     unsafe { std::arch::x86_64::_mm_sfence() };
 }
 
+/// The neural processor of a Ryzen AI, for products of `BF16` matrices.
 pub struct Xdna(Mutex<Array>);
 
 impl Xdna {
+    /// Opens the device file `node`, such as `/dev/accel/accel0`.
     pub fn open(node: &str) -> io::Result<Xdna> {
         Ok(Xdna(Mutex::new(Array::open(node)?)))
     }

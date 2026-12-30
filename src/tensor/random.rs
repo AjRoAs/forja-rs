@@ -237,9 +237,18 @@ impl Tensor {
         self.sampled(rng, poisson)
     }
     /// A draw from the gamma distribution with each element as its concentration, and rate 1. Drawn on the
-    /// host, and without a gradient.
+    /// host. With the gradient of the concentration: how the draw would move with it at the same probability, as
+    /// `torch.distributions.Gamma.rsample`.
     pub fn standard_gamma(&self, rng: &mut Rng) -> Tensor {
-        self.sampled(rng, standard_gamma)
+        let y = self.sampled(rng, standard_gamma);
+        if !self.dtype().is_float() {
+            return y;
+        }
+        let slope = |a: &[Tensor], y: &Tensor, g: &Tensor| {
+            let slope = a[0].on_host_with(y, super::special::gamma_quantile_slope);
+            vec![Some(g * &slope)]
+        };
+        Tensor::typed_op(y.0.buf.clone(), y.0.shape.clone(), y.dtype(), &[self], slope)
     }
     fn sampled(&self, rng: &mut Rng, f: fn(f64, &mut Rng) -> f64) -> Tensor {
         let x = self.detach().to_float();

@@ -33,7 +33,7 @@ fn main() -> Result<()> {
 
 ## Features
 
-Without any: `Dataset`, `DataLoader`, transforms, memory, CSV, JSON and `Frame`.
+Without any: `Dataset`, `DataLoader`, `augment` (flip, crop, erase, spectrogram masks, noise and mixup, on the device), transforms, memory, CSV, JSON and `Frame`.
 
 | Feature | Gives | Dependency |
 |---|---|---|
@@ -66,8 +66,8 @@ The order of an epoch and its batches comes only from the seed and the epoch num
 - Parquet: `zstd` is not there (its crate compiles C).
 - `Frame` is not a Polars DataFrame: it does not filter or aggregate.
 - CIFAR-10 is read in the order of `data_batch_1..5`, that of torchvision; the Hub's Parquet has the same elements in another order.
-- Hugging Face: it fails if the dataset has no Parquet conversion (like `google/speech_commands`) or has 1000 files or more.
-- No image or audio augmentations.
+- Hugging Face: it fails if the dataset has no Parquet conversion (like `google/speech_commands`). The listing in pages, from 1000 files on, has only been tested with simulated responses.
+- `augment` works on batches that are already tensors; there are no random rotations or colour changes (fixed rotations are in `forja-vision`). It has only been run on the CPU.
 
 ## Tests
 

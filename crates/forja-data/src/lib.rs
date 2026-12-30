@@ -5,6 +5,8 @@
 //! asked. The order of an epoch depends only on the seed and the epoch, so a run resumes at the
 //! same batch whatever the number of threads.
 //!
+//! [`augment`] changes batches at random, on the device.
+//!
 //! Sources with dependencies are behind features: `vision`, `audio`, `text`, `sqlite`, `network`,
 //! `parquet`, `huggingface` and `datasets` (`full` for all of them).
 //!
@@ -28,6 +30,7 @@
 
 #![warn(missing_docs)]
 
+pub mod augment;
 mod dataset;
 mod files;
 mod frame;

@@ -54,7 +54,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Precisión mixta | 🟡 copia maestra en `f32`, estado del optimizador en `bf16`/`f16` y escalado dinámico de la pérdida (`LossScaler`); `autocast` para productos en CUDA, HIP y Vulkan, y para convoluciones (al entrenar, solo en CUDA); sin estado cuantizado | ✅ AMP | 🟡 copia maestra y estado en otro tipo, también cuantizado; sin escalado de la pérdida |
 | Recalcular activaciones (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
 | LoRA | ✅ en las capas lineales, de convolución, de embeddings y recurrentes, también sobre pesos cuantizados (QLoRA) y con dropout, capa a capa o por grupos de nombres. Lee los de PEFT y llama.cpp (`io::Adapter`), los funde o los deja aparte, y guarda los suyos como PEFT (`io::save_lora`) | ✅ con PEFT | ✅ LoRA y QLoRA, a todo el modelo o por grupos de parámetros |
-| Importar ONNX | ✅ modelos enteros en cualquier dispositivo o [repartidos entre varios](#un-modelo-onnx-repartido), con subgrafos, secuencias y funciones del archivo; todos los operadores que importa Burn. Sin cadenas de texto; el importador pasa los tipos de 64 bits a 32, también en CPU. Entrenar uno importado (`TrainingSession`), con 98 operadores: sin redes recurrentes, `Resize` ni `TopK` | ❌ solo exporta | ✅ generando código Rust; el modelo se puede entrenar |
+| Importar ONNX | ✅ modelos enteros en cualquier dispositivo o [repartidos entre varios](#un-modelo-onnx-repartido), con subgrafos, secuencias y funciones del archivo; todos los operadores que importa Burn. Sin cadenas de texto; el importador pasa los tipos de 64 bits a 32, también en CPU. Entrenar uno importado (`TrainingSession`), con 131 operadores: sin subgrafos ni cuantizados | ❌ solo exporta | ✅ generando código Rust; el modelo se puede entrenar |
 | Guardar en ONNX | ✅ modelos escritos en forja-rs, con el lote libre y los pesos con su nombre ([detalle](BACKENDS.md#guardarlos-como-onnx)); los otros tamaños quedan fijos | ✅ con varios ejes libres | ✅ `OnnxExporter` |
 | Abrir cualquier formato con una sola función | ✅ `io::Weights`: safetensors, GGUF, `.pt` y `.bpk`, mapeados en memoria (cero copias en CPU, subida directa a GPU), también partidos, cuantizando al leer con reglas por nombre | ❌ una función o biblioteca por formato | 🟡 `burn-store`: safetensors, `.pt` y `.bpk`, un tipo por formato |
 | safetensors | ✅ | ✅ con su librería | ✅ |
@@ -69,7 +69,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Visión: morfología, NMS, componentes conexas | ✅ crate `forja-vision` ([tiempos](#visión-contra-opencv)) | 🟡 NMS, con torchvision | ✅ |
 | Audio: filtros mel, log-mel de Whisper y NeMo, fbank de Kaldi | ✅ crate `forja-audio`, comprobado en CPU | ✅ con torchaudio y transformers | ❌ |
 | Aprendizaje por refuerzo | ✅ crate opcional [`forja-rl`](../crates/forja-rl/README.es.md): entornos, memoria, DQN, PPO, A2C, SAC, entornos en paralelo e inferencia en un hilo; con DQN resuelve CartPole con 10 de 10 semillas | ✅ con TorchRL | ✅ |
-| Tensores en otra máquina | ✅ crate opcional [`forja-remote`](../crates/forja-remote/README.es.md): `remote:HOST:N`, también desde el navegador ([tiempos](#un-dispositivo-remoto)). Sin cifrar, y probado solo entre procesos de una máquina | ✅ RPC | ✅ cifrado con Iroh, y con copia directa entre servidores |
+| Tensores en otra máquina | ✅ crate opcional [`forja-remote`](../crates/forja-remote/README.es.md): `remote:HOST:N`, también desde el navegador ([tiempos](#un-dispositivo-remoto)), y con copia directa entre servidores. Sin cifrar, y probado solo entre procesos de una máquina | ✅ RPC | ✅ cifrado con Iroh, y con copia directa entre servidores |
 
 ## Capas y optimizadores
 
@@ -90,7 +90,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | FFT y ventanas | ✅ FFT rápida de cualquier longitud, real y compleja, STFT y su inversa; en varios ejes, `hfft`; Hann, Hamming, Blackman, Bartlett y Kaiser. En WebGL, con una matriz o en la CPU | ✅ | ✅ |
 | Funciones especiales | ✅ `lgamma`, `digamma`, `polygamma`, `erfinv`, `i0`, `i1`, `sinc`, `xlogy`, `igamma`, `zeta` | ✅ y más funciones de Bessel y polinomios | sin comprobar |
 | Estadística y búsqueda | ✅ `quantile`, `histogram`, `bincount`, `kthvalue`, `mode`, `searchsorted`, `isin`, `cdist`, medias y sumas sin NaN | ✅ | sin comprobar |
-| Distribuciones | ✅ `forja::distribution`: normal, uniforme, categórica, Bernoulli, gamma, beta y Dirichlet, con densidad, entropía y KL; solo las dos primeras dan gradiente a través de las muestras | ✅ muchas más | sin comprobar |
+| Distribuciones | ✅ `forja::distribution`: normal, uniforme, categórica, Bernoulli, gamma, beta y Dirichlet, con densidad, entropía y KL; las muestras de las continuas dan gradiente a los parámetros | ✅ muchas más | sin comprobar |
 | Operaciones propias | ✅ kernels en Rust, WGSL y C, con gradiente | ✅ | ✅ |
 | Funciones de pérdida | ✅ las 18 de Burn (`forja::loss`), con CTC y RNN-T; también `multilabel_margin`, `multilabel_soft_margin`, `triplet_margin_with_distance` y `AdaptiveLogSoftmaxWithLoss`, validadas en CPU; la primera y la última leen los destinos en la CPU | más de 20; RNN-T, con torchaudio | 18 |
 | Optimizadores | 19: SGD (con Nesterov), Adam, AdamW (con AMSGrad y decaimiento cauto), AdaGrad, RMSprop, Adafactor, LAMB, Adan, Lion, Muon, L-BFGS, RAdam, NAdam, Adamax, Adadelta, ASGD, Rprop, LARS y Adam de 8 bits; de PyTorch falta SparseAdam | 15 | 11: los de forja-rs hasta L-BFGS |
@@ -299,7 +299,7 @@ Winograd F(4x4, 3x3) en CUDA, HIP y OpenCL: cada bloque de 4x4 salidas cuesta 36
 
 - **OpenCV gana en los filtros y el color**, entre 1,6 y 8 veces, y en los giros, 16.
 - **Con 20 hilos la distancia crece**, porque OpenCV reparte mejor: en una ronda, dilatar con un rectángulo de 3 tarda 9,7 ms contra 1,9, y girar, 211 contra 4,7. La mediana de 5 empata (29 contra 26).
-- **Girar** es `grid_sample`, que se compone de lecturas por índice en todos los dispositivos.
+- **Girar** es `grid_sample`. La fila es de cuando se componía de lecturas por índice; con el kernel propio de la CPU la distancia con OpenCV es de 5 veces, con 1 y con 4 hilos (30-12-2026, otra máquina).
 - Las imágenes de las componentes conexas no son la misma, sino del mismo tipo (12038 y 11620 componentes).
 
 ### CTC y RNN-T

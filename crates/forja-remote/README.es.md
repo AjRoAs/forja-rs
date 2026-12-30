@@ -29,6 +29,23 @@ Lo demás no cambia: tensores, gradientes, optimizadores y `Setup --device` func
 | `Host`, `Options` | Una conexión y sus dispositivos, sin pasar por el identificador de texto |
 | `Token` | El secreto compartido, de 16 caracteres o más |
 | `Traffic`, `Event`, `Host::round_trip` | Bytes, peticiones y esperas; quién entra y sale; lo que tarda un viaje |
+| `Host::operations` | Lo mismo por operación: `MatMul`, `Upload`, `Read`... |
+| `Server::peer`, `--peer` | Los servidores a los que este puede ir a buscar tensores |
+| `Serving::drain` | Deja de aceptar clientes y espera, con un tope, a que los que hay se vayan |
+
+## De un servidor a otro
+
+`x.to_device(&otro)` entre dos servidores pasa por el programa. Si el de destino tiene al otro en su lista, va a buscar el tensor él mismo:
+
+```sh
+forja-serve --listen 0.0.0.0:7717 --token-file token --peer gpu-b:7717   # en gpu-a
+forja-serve --listen 0.0.0.0:7717 --token-file token --peer gpu-a:7717   # en gpu-b
+```
+
+- **Hace falta en los dos** para que los gradientes también vuelvan por el camino corto.
+- **La dirección es la misma para todos:** la que usa el programa (`remote:gpu-a:0` es `gpu-a:7717`) tiene que servirle también al otro servidor. Con un túnel a `localhost` no coincide, y el tensor pasa por el programa, como sin lista.
+- **Cada copia cuesta un viaje al servidor de origen,** que da un permiso al azar: vale para un tensor, una vez y 120 segundos. Mientras el otro no lo recoge, ocupa sitio del cliente aunque lo haya liberado.
+- Desde el navegador no se usa: no puede esperar el permiso.
 
 ## Seguridad
 
@@ -37,6 +54,7 @@ Lo demás no cambia: tensores, gradientes, optimizadores y `Setup --device` func
 - **El token no viaja:** cada lado demuestra que lo conoce (HMAC-SHA256 con números de un solo uso). El cliente también rechaza un servidor que no lo conozca. Quien grabe una conexión puede probar tokens por su cuenta: usa uno largo y al azar.
 - **Todo lo que llega se comprueba** antes de tocar el dispositivo: tamaños, geometría, índices y memoria. Los kernels de CUDA, HIP y OpenCL no vigilan sus límites.
 - **Cada cliente ve solo sus tensores** y tiene un tope de memoria: el 80 % de la del dispositivo si no se indica otro (`--memory`).
+- **Un servidor no se conecta a ningún otro** que no esté en su lista, vacía por defecto. No enseña el token: solo el permiso de un tensor.
 - **Kernels propios:** solo los que el servidor registre con `Server::kernel`. `--trust-kernels` acepta los del cliente, que es dejarle ejecutar código en la máquina.
 - **No hay límite de tiempo:** un cliente puede tener ocupado el dispositivo.
 
@@ -88,6 +106,7 @@ target/release/examples/remote_bench cuda:0 --delay 0,1,10 --data data/mnist
 | Clientes que mandan basura, mienten en los tamaños o cambian bytes al azar | ✅ los mismos |
 | Navegador: 339 comprobaciones contra un servidor | ✅ Chrome 159 y Firefox 162, con CPU y CUDA |
 | Navegador: una época de MNIST | ✅ Chrome 159 y Firefox 162, con CPU y CUDA |
+| Copia directa entre servidores, con gradientes, permisos y cierre ordenado | ✅ CPU, en una máquina. En GPU, sin probar |
 | Dos máquinas y una red de verdad | ❌ sin probar |
 | Servidor en Windows y macOS | ❌ sin probar |
 | NPU | ❌ sin probar |
@@ -98,8 +117,5 @@ Burn usa Iroh por defecto: conecta máquinas detrás de un router y cifra. Depen
 
 ## Lo que falta
 
-- **Copiar entre dos servidores sin pasar por el programa.** Entre dispositivos del mismo servidor ya es directo.
-- **Cierre ordenado:** parar el servidor corta a los clientes.
-- **Tráfico por tipo de operación:** solo hay totales.
-
-Detalle en [PARIDAD-PENDIENTE.md](../../docs/PARIDAD-PENDIENTE.md).
+- **Cifrar.** Hace falta un túnel, una VPN o un proxy con TLS.
+- **`forja-serve` no cierra en orden:** `Serving::drain` es de la biblioteca, y el programa corta a los clientes al pararlo.

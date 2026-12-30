@@ -54,7 +54,7 @@ ExecuTorch is a project separate from PyTorch to run already trained models. ❌
 | Mixed precision | 🟡 master copy in `f32`, optimizer state in `bf16`/`f16` and dynamic loss scaling (`LossScaler`); `autocast` for products on CUDA, HIP and Vulkan, and for convolutions (when training, on CUDA only); no quantized state | ✅ AMP | 🟡 master copy and state in another type, also quantized; no loss scaling |
 | Activation recomputation (*gradient checkpointing*) | ✅ `Tensor::checkpoint` | ✅ | ✅ |
 | LoRA | ✅ on linear, convolution, embedding and recurrent layers, also over quantized weights (QLoRA) and with dropout, layer by layer or by name groups. Reads those of PEFT and llama.cpp (`io::Adapter`), merges them or keeps them apart, and saves its own as PEFT does (`io::save_lora`) | ✅ with PEFT | ✅ LoRA and QLoRA, on the whole model or by parameter groups |
-| Import ONNX | ✅ whole models on any device or [split across several](#a-split-onnx-model), with subgraphs, sequences and functions of the file; all the operators that Burn imports. No text strings; the importer turns 64-bit types into 32-bit ones, on CPU too. Training an imported one (`TrainingSession`), with 98 operators: no recurrent networks, `Resize` or `TopK` | ❌ export only | ✅ by generating Rust code; the model can be trained |
+| Import ONNX | ✅ whole models on any device or [split across several](#a-split-onnx-model), with subgraphs, sequences and functions of the file; all the operators that Burn imports. No text strings; the importer turns 64-bit types into 32-bit ones, on CPU too. Training an imported one (`TrainingSession`), with 131 operators: no subgraphs or quantized ones | ❌ export only | ✅ by generating Rust code; the model can be trained |
 | Save to ONNX | ✅ models written in forja-rs, with a free batch size and the weights with their names ([detail](BACKENDS.md#saving-them-as-onnx)); the other sizes are fixed | ✅ with several free axes | ✅ `OnnxExporter` |
 | Open any format with a single function | ✅ `io::Weights`: safetensors, GGUF, `.pt` and `.bpk`, memory-mapped (zero copies on CPU, direct upload to GPU), also split ones, quantizing on read with rules by name | ❌ one function or library per format | 🟡 `burn-store`: safetensors, `.pt` and `.bpk`, one type per format |
 | safetensors | ✅ | ✅ with its library | ✅ |
@@ -69,7 +69,7 @@ ExecuTorch is a project separate from PyTorch to run already trained models. ❌
 | Vision: morphology, NMS, connected components | ✅ crate `forja-vision` ([times](#vision-against-opencv)) | 🟡 NMS, with torchvision | ✅ |
 | Audio: mel filters, Whisper's and NeMo's log-mel, Kaldi's fbank | ✅ crate `forja-audio`, checked on CPU | ✅ with torchaudio and transformers | ❌ |
 | Reinforcement learning | ✅ optional crate [`forja-rl`](../../crates/forja-rl/README.md): environments, memory, DQN, PPO, A2C, SAC, parallel environments and inference on a thread; with DQN it solves CartPole with 10 of 10 seeds | ✅ with TorchRL | ✅ |
-| Tensors on another machine | ✅ optional crate [`forja-remote`](../../crates/forja-remote/README.md): `remote:HOST:N`, also from the browser ([times](#a-remote-device)). Unencrypted, and tested only between processes on one machine | ✅ RPC | ✅ encrypted with Iroh, and with direct copy between servers |
+| Tensors on another machine | ✅ optional crate [`forja-remote`](../../crates/forja-remote/README.md): `remote:HOST:N`, also from the browser ([times](#a-remote-device)), and with direct copy between servers. Unencrypted, and tested only between processes on one machine | ✅ RPC | ✅ encrypted with Iroh, and with direct copy between servers |
 
 ## Layers and optimizers
 
@@ -90,7 +90,7 @@ ExecuTorch is a project separate from PyTorch to run already trained models. ❌
 | FFT and windows | ✅ fast FFT of any length, real and complex, STFT and its inverse; over several axes, `hfft`; Hann, Hamming, Blackman, Bartlett and Kaiser. On WebGL, with a matrix or on the CPU | ✅ | ✅ |
 | Special functions | ✅ `lgamma`, `digamma`, `polygamma`, `erfinv`, `i0`, `i1`, `sinc`, `xlogy`, `igamma`, `zeta` | ✅ and more Bessel functions and polynomials | not checked |
 | Statistics and search | ✅ `quantile`, `histogram`, `bincount`, `kthvalue`, `mode`, `searchsorted`, `isin`, `cdist`, NaN-free means and sums | ✅ | not checked |
-| Distributions | ✅ `forja::distribution`: normal, uniform, categorical, Bernoulli, gamma, beta and Dirichlet, with density, entropy and KL; only the first two give gradients through the samples | ✅ many more | not checked |
+| Distributions | ✅ `forja::distribution`: normal, uniform, categorical, Bernoulli, gamma, beta and Dirichlet, with density, entropy and KL; samples of the continuous ones give gradients to the parameters | ✅ many more | not checked |
 | Custom operations | ✅ kernels in Rust, WGSL and C, with gradient | ✅ | ✅ |
 | Loss functions | ✅ Burn's 18 (`forja::loss`), with CTC and RNN-T; also `multilabel_margin`, `multilabel_soft_margin`, `triplet_margin_with_distance` and `AdaptiveLogSoftmaxWithLoss`, validated on CPU; the first and the last read the targets on the CPU | more than 20; RNN-T, with torchaudio | 18 |
 | Optimizers | 19: SGD (with Nesterov), Adam, AdamW (with AMSGrad and cautious decay), AdaGrad, RMSprop, Adafactor, LAMB, Adan, Lion, Muon, L-BFGS, RAdam, NAdam, Adamax, Adadelta, ASGD, Rprop, LARS and 8-bit Adam; of PyTorch's, SparseAdam is missing | 15 | 11: those of forja-rs up to L-BFGS |
@@ -299,7 +299,7 @@ Winograd F(4x4, 3x3) on CUDA, HIP and OpenCL: each block of 4x4 outputs costs 36
 
 - **OpenCV wins on filters and color**, by 1.6 to 8 times, and on rotations, by 16.
 - **With 20 threads the gap grows**, because OpenCV splits the work better: in one round, dilating with a rectangle of 3 takes 9.7 ms against 1.9, and rotating, 211 against 4.7. The median of 5 is a tie (29 against 26).
-- **Rotate** is `grid_sample`, which is composed of reads by index on all devices.
+- **Rotate** is `grid_sample`. The row is from when it was composed of reads by index; with the CPU kernel of its own the gap with OpenCV is 5 times, with 1 and with 4 threads (2026-12-30, another machine).
 - The connected component images are not the same one, but of the same kind (12038 and 11620 components).
 
 ### CTC and RNN-T

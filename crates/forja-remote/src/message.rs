@@ -12,8 +12,8 @@ use forja::{DType, DeviceMemory, Error, Result};
 
 /// Changes with anything in the messages; `the_format_has_not_changed` tells when. Also with what an
 /// operation means: since 3, `Recurrent` takes the bias of the input; since 4, the kernels of the margin loss add up
-/// each row, and `NormRows` divides rows by their length.
-pub const VERSION: u32 = 4;
+/// each row, and `NormRows` divides rows by their length; since 5, servers lend tensors to each other.
+pub const VERSION: u32 = 5;
 /// What a client sends before its first frame, which no HTTP request begins with.
 #[cfg(not(target_arch = "wasm32"))]
 pub const MAGIC: [u8; 8] = *b"\x00forja\r\n";
@@ -29,6 +29,9 @@ messages! {
     #[derive(Clone, Debug)]
     pub enum Hello {
         0 New { version: u32, name: String, nonce: Nonce }
+        /// Another server, for the tensor of a permit. It gets [`Reply::Data`] with `ask` 1, or a
+        /// [`Reply::Failed`], and nothing else.
+        1 Claim { version: u32, permit: Nonce }
     }
 }
 messages! {
@@ -48,7 +51,8 @@ messages! {
     #[derive(Clone, Debug)]
     pub enum Welcome {
         /// The server proves that it knows the token too.
-        0 Come { mac: Nonce, devices: Vec<Offer>, kernels: bool }
+        /// `peers` are the servers from which it takes tensors.
+        0 Come { mac: Nonce, devices: Vec<Offer>, kernels: bool, peers: Vec<String> }
         1 Refused { why: String }
     }
 }
@@ -108,6 +112,10 @@ messages! {
         15 Optimize {
             device: u32, update: Update, to: u64, from: u64, states: Vec<u64>, g: u64, len: usize, ask: u32,
         }
+        /// Keeps a tensor for whoever comes with the permit that it answers.
+        16 Lend { device: u32, id: u64, words: usize, ask: u32 }
+        /// Brings a tensor that the server at `address` lends.
+        17 Fetch { device: u32, to: u64, words: usize, address: String, permit: Nonce }
     }
 }
 
@@ -158,6 +166,7 @@ messages! {
         4 Usage { ask: u32, usage: [u64; 3] }
         /// With `ask` 0, the server gives up on the connection.
         5 Failed { ask: u32, failure: Failure }
+        6 Permit { ask: u32, permit: Nonce }
     }
 }
 
@@ -169,6 +178,7 @@ impl Reply {
             | Reply::Data { ask, .. }
             | Reply::Memory { ask, .. }
             | Reply::Usage { ask, .. }
+            | Reply::Permit { ask, .. }
             | Reply::Failed { ask, .. } => *ask,
         }
     }
@@ -279,7 +289,7 @@ mod tests {
         }
         assert_eq!(
             (VERSION, format!("{hash:016x}").as_str()),
-            (4, "ca372e82b57b8e29")
+            (5, "21f43c5f4fcc49ec")
         );
     }
 

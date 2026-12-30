@@ -12,6 +12,7 @@ forja-serve [options]
   --memory GIB        what each client may take of each device (default: 80 % of its memory)
   --clients N         clients at once (default: 16)
   --origin URL        pages that may connect from a browser, as https://example.org; again for more
+  --peer HOST:PORT    another server from which clients may bring tensors straight here; again for more
   --trust-kernels     run the kernels that clients send: only for those who could have a shell here
   --list              show the devices of this machine and end
 
@@ -35,6 +36,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut token = std::env::var("FORJA_REMOTE_TOKEN").ok();
     let mut limits = Limits::default();
     let mut origins = Vec::new();
+    let mut peers = Vec::new();
     let mut trust = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -52,6 +54,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--clients" => limits.clients = value()?.parse()?,
             "--origin" => origins.push(value()?),
+            "--peer" => peers.push(value()?),
             "--trust-kernels" => trust = true,
             "--list" => {
                 for d in Device::list() {
@@ -88,6 +91,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     for o in &origins {
         server = server.origin(o);
     }
+    for p in &peers {
+        server = server.peer(p);
+    }
     let server = server.watch(|event| match event {
         Event::Opened {
             session,
@@ -110,6 +116,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 traffic.requests
             );
         }
+        Event::Lent {
+            address,
+            bytes,
+            time,
+        } => println!("{address} took {:.1} MB in {:.1} s", *bytes as f64 / 1e6, time.as_secs_f64()),
         _ => {}
     });
     let serving = server.listen(&listen)?;

@@ -398,6 +398,37 @@ fn weights_are_quantized_as_they_are_read_and_saved() {
     }
 }
 
+/// Over the file that they are read from, and with nothing lost when it fails.
+#[test]
+fn weights_are_saved_over_their_own_file() {
+    let dir = Dir::new("weights-over");
+    let x = Tensor::randn(&[80, 64], &mut Rng::new(5), &Device::cpu());
+    let all: BTreeMap<String, Tensor> = ["a.weight", "b.weight"].map(|n| (n.to_string(), x.clone())).into();
+    for name in ["m.safetensors", "m.gguf", "m.bpk"] {
+        let path = dir.at(name);
+        match name {
+            "m.gguf" => gguf::save(&path, &BTreeMap::new(), &all).unwrap(),
+            "m.bpk" => burnpack::save(&path, &all).unwrap(),
+            _ => io::save(&path, &all).unwrap(),
+        }
+        let half = Weights::open(&path).unwrap().recipe(Recipe::parse("f16").unwrap());
+        half.save(&path).unwrap();
+        let back = Weights::open(&path).unwrap();
+        for n in ["a.weight", "b.weight"] {
+            let t = back.tensor(n).unwrap();
+            assert_eq!(t.dtype(), DType::F16, "{name}");
+            assert_eq!(t.to_vec(), x.to_dtype(DType::F16).to_vec(), "{name}");
+        }
+        let before = std::fs::read(&path).unwrap();
+        if name != "m.gguf" {
+            let no = Weights::open(&path).unwrap().recipe(Recipe::parse("q8_0").unwrap());
+            assert!(no.save(&path).is_err());
+        }
+        assert!(before == std::fs::read(&path).unwrap(), "{name}");
+        assert!(!dir.at(&format!("{name}.tmp")).exists(), "{name}");
+    }
+}
+
 /// The header is checked without reading the data.
 /// Several layers in one matrix: the products of its parts are the parts of its product.
 #[test]

@@ -9,7 +9,7 @@ hecho y cada función de Burn, una a una, en [PARIDAD-BURN.md](PARIDAD-BURN.md).
   funciones de esta lista. Donde se contradigan, vale esta.
 - **Errores corregidos:** la misma lectura encontró errores; los corregidos ya están en `main`.
 - **El código `t_…`** de cada título es la tarjeta que tenía. Sirve para `python scripts/burn_parity.py --card CÓDIGO`
-  en los tres grupos que salen en la tabla de huecos de PARIDAD-BURN.md: `t_1a6dd5e5`, `t_c3bc3d7f` y `t_9de9f3c6`.
+  en los dos grupos que salen en la tabla de huecos de PARIDAD-BURN.md: `t_1a6dd5e5` y `t_c3bc3d7f`.
 
 ## Enteros: calcular y devolver en el tipo de la entrada (como Burn)
 
@@ -144,7 +144,7 @@ Hueco que deja `t_577d5344` frente a Burn (`OptimizerStateStorage`, `StatisticCo
 `state_dtype(dtype)` en cada optimizador por parámetro (`src/optim.rs`, macro `per_parameter!`, `Slots::step`): guarda todos los buffers en un tipo flotante (`F32`, `F16`, `BF16`, float8) y los vuelve a `F32` para calcular. Probado contra una referencia en `scripts/gen_optim_fixtures.py` (`adamw_bf16_state`).
 
 **Qué falta**
-1. **Estadísticas cuantizadas**: Adam de 8 bits por bloques (bitsandbytes `Adam8bit`: cuantización dinámica por bloques de 256/2048, mapa no lineal; Burn: `QuantScheme` como `StatisticCodec`). Decidir primero: ¿reusar `DType::Q8_0` (escala por 32, simétrico, malo para `exp_avg_sq` ≥ 0 con mucho rango) o un formato propio de `blocks.rs` (`BlockWeight`, tabla dinámica como bitsandbytes)? Medir el error de trayectoria de cada opción contra Adam en `f32`.
+1. **Un formato por estadística al elegir:** `Adam8` ya guarda sus momentos cuantizados por bloques de 256, como bitsandbytes, pero no se puede pedir para otro optimizador.
 2. **Un tipo por estadística** (Burn `AdamMomentStorage::new(first, second).with_maximum(..)`): p. ej. `exp_avg` en 8 bits y `exp_avg_sq` en `bf16`.
 3. Todo entra en `Optimizer::state` / `io::save_checkpoint` y reanudar sigue siendo bit a bit (`tests/optim.rs::every_optimizer_resumes_bit_for_bit`).
 
@@ -160,7 +160,7 @@ Hueco que deja `t_577d5344` frente a Burn (`OptimizerStateStorage`, `StatisticCo
 **Huecos encontrados** (leyendo los dos códigos):
 - **Pesos cuantizados.** Un modelo cuantizado con `nn::Quantizer` se guarda abierto a F32. Un `.bpk` con un tensor QFloat no se abre entero ("unsupported type").
 - **Archivos de PyTorch.** No se lee `torch.save(model)` (NEWOBJ de una clase `nn.Module`). Un objeto Python desconocido junto a los pesos es un error, y Burn lo guarda como Opaque. Tampoco se leen las entradas ZIP comprimidas ni un pickle suelto (`FileFormat::Pickle`). No hay metadatos (`format_version`, `pytorch_version`).
-- **Comprobaciones al cargar.** No se rechazan tensores que sobran (`allow_unused`). No hay `validate`/`allow_partial` separados. Falta `DTypeMismatch`: 1,7 en un parámetro I32 se guarda sin aviso. Falta `overwrite(false)`. Los límites del lector (`ReaderLimits`) están fijos.
+- **Comprobaciones al cargar.** No se rechazan tensores que sobran (`allow_unused`). No hay `validate`/`allow_partial` separados. Falta `overwrite(false)`. Los límites del lector (`ReaderLimits`) están fijos.
 - **Cómo se agrupan y adaptan los tensores.** Metadatos de safetensors en memoria. Grupos de tensores cuantizados (`TensorGrouping`). Adaptadores que reciben el tipo del módulo dueño. Filtros por función y no solo por expresión regular.
 
 Arreglado en `main`: `io::save` escribe de forma atómica.
@@ -336,7 +336,6 @@ Es lo único que el código generado por `burn-onnx` aporta y el intérprete de 
 
 **Fuera de esta tarjeta:**
 - Varias GPU: t_c3bc3d7f.
-- Remoto: t_9de9f3c6.
 - Repetir tramos: t_b9bfa84e.
 
 **Dónde tocar.** `src/profile*`, `src/backend/{mod,gpu}.rs`, `src/backend/native/`, `src/backend/cache.rs` y `src/device*`.
@@ -359,15 +358,3 @@ Lo que queda de t_bac63bb1 (colectivas, `Device::sharded`, `parallel::Pipeline`,
 4. **Hardware (bloqueado):** dos GPU iguales para probar la copia por el enlace entre tarjetas, NCCL con un proceso por tarjeta, y RCCL, que no se ha ejecutado nunca. Medir entonces si el reparto acelera.
 
 **Hecha cuando:** los tests de `tests/shard.rs` y `tests/parallel.rs` cubren lo nuevo en cpu, gpu:0, cuda:0, hip:0 y opencl:0; `scripts/burn_parity.py --card t_c3bc3d7f` queda vacío; clippy limpio; BACKENDS, COMPARATIVA y PENDIENTE al día. Sin GPU iguales, el punto 4 sigue «sin probar».
-
-## Remoto: copia directa entre servidores, cierre ordenado y telemetría por operación
-
-`t_9de9f3c6`
-
-Lo que `burn-remote` (0.23.0-pre.4, commit aa816f6) tiene y `crates/forja-remote` no. Ninguna de las tres cosas hace falta para usar un dispositivo remoto.
-
-1. **Copia directa entre dos servidores.** Hoy un tensor que va del servidor A al B pasa por el programa cliente (`Device::receive` solo evita la red entre dispositivos del MISMO servidor). En Burn los servidores se conectan entre sí. Decidir antes: cómo se autoriza a B a leer de A sin darle el token del cliente (un permiso de un solo uso por tensor, creado por A), y que un cliente no pueda usar un servidor para abrir conexiones a cualquier dirección de su red (lista de servidores permitidos en `Server`, vacía por defecto).
-2. **Cierre ordenado.** `Serving::stop` corta las conexiones. Falta dejar de aceptar clientes y esperar, con un tope, a que los que hay terminen (`DrainStatus` en Burn).
-3. **Telemetría por tipo de operación.** `Traffic` y `Event` dan bytes, peticiones, esperas, entradas y salidas de clientes. Falta el desglose por operación y por fase de cada copia. No debe frenar el cálculo.
-
-Hecho cuando: copia A->B de 256 MiB sin que el tráfico del cliente pase de unos kB, con gradientes a través de la copia; un permiso usado dos veces o caducado se rechaza; un servidor sin lista no abre conexiones; el cierre ordenado termina con clientes activos y con clientes parados; y el coste de la telemetría, medido con `examples/remote_bench`, queda dentro del ruido. Pruebas en cpu, cuda:0, gpu:0, hip:0 y opencl:0; subir `VERSION` si cambia el formato; actualizar README del crate, `scripts/burn_parity.txt` (alias `@remotodos`), COMPARATIVA y PENDIENTE.

@@ -24,7 +24,6 @@
 @cuant t_d980e06e Cuantización de activaciones y calibración
 @repetir t_b9bfa84e Repetir un tramo sin volver a encolar cada operación
 @gpus t_c3bc3d7f Varias GPU: tiempos por miembro y reglas de reparto que faltan
-@remoto t_9de9f3c6 Remoto: copia entre servidores, cierre ordenado y telemetría
 @dispositivo t_88cfe822 Control del dispositivo, errores y perfilado
 @nostd t_ab765b00 no_std y dispositivos embebidos
 @onnx t_194ab5ae ONNX: subgrafos y operadores que faltan
@@ -569,9 +568,9 @@ equiv: DeviceQueryError DeviceQueryId | `Host::offers`, `Device::free_memory` y 
 equiv: ConnectError ServeError | `Error::Device`, con el motivo en el texto
 equiv: ServerLogging | `Server::watch` con `Event`; el programa forja-serve los escribe
 equiv: Transport WebSocketTransport | TCP, y WebSocket para el navegador, en el mismo puerto; el transporte no se puede cambiar
-medias remoto: Telemetry* TrafficAggregator OpClass classify | `Traffic` y `Event` dan bytes, peticiones y esperas; falta el desglose por tipo de operación
-medias remoto: TransferPhase TransferScope TensorRef | `Backend::receive` copia entre dispositivos de un servidor; falta la copia directa entre dos servidores y sus fases
-falta remoto: DrainStatus | dejar de aceptar clientes y esperar a los que hay
+equiv: Telemetry* TrafficAggregator OpClass classify | `Host::operations`: peticiones y bytes de cada operación; `Traffic` y `Event`, los totales y quién entra y sale
+equiv: TransferPhase TransferScope TensorRef | `Server::peer`: un servidor va a buscar el tensor al otro con un permiso de un solo uso; `Event::Lent` da su tamaño y su tiempo
+equiv: DrainStatus | `Serving::drain`, que devuelve cuántos clientes quedaban
 no: FusionSnapshot GraphOp | envío de grafos ya fusionados: el servidor fusiona las operaciones que recibe
 no: BURN_REMOTE_ALPN Endpoint EndpointAddr EndpointId RelayUrl Iroh* InvalidRelays RemoteProtocol | transporte entre pares de Iroh: depende de una biblioteca muy grande; TCP y WebSocket bastan, y un túnel SSH o una VPN cifran y cruzan los routers
 
