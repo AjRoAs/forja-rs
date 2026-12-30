@@ -241,7 +241,7 @@ Detalle en su [README](../crates/forja-rl/README.es.md#límites).
 
 - Probar PPO, A2C y SAC en GPU: solo se han ejecutado en la CPU.
 - Los checkpoints no guardan el estado de los entornos: reanudar no repite bit a bit, aunque lleven la memoria (`save_memory`).
-- **Operaciones diminutas en CPU** (es del núcleo): el DQN de CartPole gasta 43 s de CPU con los hilos de Rayon y 9 s con `RAYON_NUM_THREADS=1`, en el mismo tiempo de reloj. Medido en el núcleo: `a * b + a` con 100 000 valores tarda 0,030 ms en los hilos de Rayon y 0,010 en el grupo de hilos propio (`threads::run`), que no duerme entre un bucle y el siguiente; con funciones caras (`tanh` de un millón de valores) ese grupo pierde, porque usa un hilo por núcleo y no dos.
+- **Operaciones sencillas de tamaño medio en CPU** (es del núcleo): `a * b + a` con 100 000 valores tarda 0,030 ms en los hilos de Rayon y 0,010 en el grupo de hilos propio (`threads::run`), que no duerme entre un bucle y el siguiente; con funciones caras (`tanh` de un millón de valores) ese grupo pierde, porque usa un hilo por núcleo y no dos.
 
 ## Dispositivos remotos: lo que falta en `forja-remote`
 

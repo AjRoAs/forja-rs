@@ -72,7 +72,6 @@ Meta de esta fase: 1,05 veces o menos el tiempo de PyTorch en su modo más rápi
 | **Entrenar en Vulkan** `t_9edff579` | De 2 a 3 veces por detrás de Burn, sin perfilar |
 | **Reserva de memoria en Vulkan al entrenar** `t_fff5980f` | Comprobar si todavía se vacía en cada paso |
 | **Entrenar con dropout en CUDA** `t_21b54614` | Las dos causas están resueltas (12,3 s a 3,1). Falta comparar con PyTorch |
-| **Operaciones diminutas en CPU** `t_bb74dfff` | Los hilos de Rayon gastan 5 veces más CPU sin ir más rápido |
 | **Difusión** `t_1054f30e` | En imagine-rs: tiempo del U-Net, memoria y medidas en GPU |
 
 ## 6. Funciones nuevas

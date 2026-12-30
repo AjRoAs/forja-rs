@@ -17,6 +17,9 @@ use std::ops::Deref;
 
 /// Products with fewer multiplications run on the calling thread.
 const SERIAL: usize = 1 << 17;
+/// The same for [`product`] with weights that fit in the caches of one core. Two threads take little less than one for so
+/// short a loop, 40 µs, and in a program that makes one after another the rest of the threads never sleep.
+const ALONE: usize = 1 << 20;
 /// With more rows than this in `A`, what `gemm` saves in the caches pays for its packing.
 #[cfg(target_arch = "x86_64")]
 const FEW: usize = 32;
@@ -377,7 +380,7 @@ pub(super) fn product<T: Stored>(a: &[f32], w: &[T], [m, k, n]: [usize; 3], out:
     assert!(a.len() == m * k && w.len() >= n * k && out.len() == m * n);
     let to = Ptr(out.as_mut_ptr());
     let for_tasks = |tasks: usize, f: &(dyn Fn(&mut Vec<f32>, usize) + Sync)| {
-        if m * k * n < SERIAL {
+        if m * k * n < if k * n < SERIAL { ALONE } else { SERIAL } {
             let mut memory = Vec::new();
             return (0..tasks).for_each(|i| f(&mut memory, i));
         }

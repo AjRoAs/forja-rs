@@ -207,7 +207,8 @@ impl Tensor {
             };
             let outside = |w: &u32| !(0..n as i64).contains(&wrapped(w));
             let words = &words[..idx.len()];
-            if words.par_iter().any(outside) {
+            // One by one, a few would wake the threads for nothing.
+            if words.par_iter().with_min_len(1 << 14).any(outside) {
                 let bad = wrapped(words.iter().find(|w| outside(w)).unwrap());
                 panic!("index {} out of range for axis {axis} of {from:?}", bad as i32);
             }
