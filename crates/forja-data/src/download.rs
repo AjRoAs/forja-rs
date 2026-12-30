@@ -63,7 +63,7 @@ pub fn sha256(path: &Path) -> Result<String> {
 }
 
 /// Runs curl; `token` goes through its standard input, so it never shows in the process list.
-fn curl(url: &str, token: Option<&str>, output: Option<&Path>) -> Result<Vec<u8>> {
+fn curl(url: &str, token: Option<&str>, output: Option<&Path>, headers: Option<&Path>) -> Result<Vec<u8>> {
     let mut command = Command::new("curl");
     command.args(["--fail", "--location"]);
     // A file downloaded by someone watching shows its progress, and curl its own errors.
@@ -75,6 +75,9 @@ fn curl(url: &str, token: Option<&str>, output: Option<&Path>) -> Result<Vec<u8>
     command.args(["--retry", "3", "--proto-redir", "=https"]);
     if let Some(path) = output {
         command.arg("--output").arg(path);
+    }
+    if let Some(path) = headers {
+        command.arg("--dump-header").arg(path);
     }
     if token.is_some() {
         command.args(["--header", "@-"]);
@@ -107,10 +110,14 @@ fn curl(url: &str, token: Option<&str>, output: Option<&Path>) -> Result<Vec<u8>
     Ok(out.stdout)
 }
 
-/// The body of `url`, for small responses such as an API's.
+/// The body of `url`, for small responses such as an API's, and the headers of the response, one per line.
 #[cfg(feature = "huggingface")]
-pub(crate) fn get(url: &str, token: Option<&str>) -> Result<Vec<u8>> {
-    curl(url, token, None)
+pub(crate) fn get(url: &str, token: Option<&str>) -> Result<(Vec<u8>, String)> {
+    let headers = temporary(&std::env::temp_dir().join("forja-data-headers"));
+    let body = curl(url, token, None, Some(&headers));
+    let text = std::fs::read(&headers);
+    let _ = std::fs::remove_file(&headers);
+    Ok((body?, String::from_utf8_lossy(&text?).into_owned()))
 }
 
 /// Downloads `url` to `dest` unless it is there already (it only gets there after matching
@@ -132,7 +139,7 @@ pub(crate) fn download_with(
         std::fs::create_dir_all(parent)?;
     }
     let part = temporary(dest);
-    let result = curl(url, token, Some(&part)).and_then(|_| {
+    let result = curl(url, token, Some(&part), None).and_then(|_| {
         let got = sha256(&part)?;
         if !got.eq_ignore_ascii_case(checksum) {
             return Err(Error::Download(format!(

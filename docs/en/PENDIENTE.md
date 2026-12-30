@@ -220,8 +220,8 @@ LoRA adapters (`io::Adapter`, `Weights::lora` and `Weights::lora_apart`) and `fo
 
 Detail in its [README](../../crates/forja-data/README.md#limits).
 
-- Image and audio augmentations.
-- Parquet with `zstd`, and Hub datasets with 1000 files or more (the listing comes in pages).
+- Parquet with `zstd`: its crate compiles C.
+- The Hub's listing in pages has been tested with simulated responses, not with a real dataset of more than 1000 files.
 - `SqliteDataset` and the downloads have only been run on Linux.
 - The browser has neither threads nor `curl`.
 

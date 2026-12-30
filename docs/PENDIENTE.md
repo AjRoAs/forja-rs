@@ -220,8 +220,8 @@ Los adaptadores LoRA (`io::Adapter`, `Weights::lora` y `Weights::lora_apart`) y 
 
 Detalle en su [README](../crates/forja-data/README.es.md#límites).
 
-- Aumentos de imagen y de audio.
-- Parquet con `zstd`, y conjuntos del Hub con 1000 ficheros o más (el listado viene en páginas).
+- Parquet con `zstd`: su crate compila C.
+- El listado del Hub en páginas se ha probado con respuestas simuladas, no con un conjunto real de más de 1000 ficheros.
 - `SqliteDataset` y las descargas solo se han ejecutado en Linux.
 - El navegador no tiene ni hilos ni `curl`.
 
