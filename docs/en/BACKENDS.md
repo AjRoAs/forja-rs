@@ -1106,6 +1106,7 @@ w.save("modelo.gguf")?;
 - **Quantizing** runs on the CPU. `Weights::imatrix` or `--imatrix FILE` provide the [importance matrix](#importance-matrix); a weight that is not in it is quantized without importances, or returns an error in the formats that require it.
 - **Weight normalization** (PyTorch's `weight_norm`, common in audio networks): `Weights::weight_norm` joins `weight_g` and `weight_v`, or `parametrizations.weight.original0` and `original1`, into `weight`. Only by rows (`dim=0`).
 - **Convolutions and `--quant`:** the recipe only quantizes matrices. A program that also wants to quantize its kernels puts them with the channels last (`Remap::map`) and adds a rule with `Recipe::matrices`, as speak-rs does.
+- **LoRA adapters:** `Adapter::open` reads a PEFT directory or a GGUF of llama.cpp. `Weights::lora(&adapter, strength)` merges it while reading each tensor: a quantized one is unpacked, added and quantized again only once, in its type or in that of the recipe; in GPTQ and AWQ it is an error. `Weights::lora_apart` keeps it beside the weight, which works with any storage and allows changing or removing it (`Weight::without_lora`, `Weight::with_lora`) without reading the file again. The names have to be those of the open model: `Adapter::rename` changes them.
 - **Recent GGUF:** `llama-quantize` b13548 writes four axes in all tensors, with padding ones. On reading they are removed if all have four and one of them is a vector.
 
 ## Generated files
@@ -1133,6 +1134,9 @@ w.save("modelo.gguf")?;
 | `assets/cuda/random.ptx` | `cargo test --lib build_random_ptx -- --ignored`, with NVRTC 12 |
 | `tests/data/torch_linalg.safetensors`, `torch_signal.safetensors` | `python scripts/gen_linalg_fixtures.py` and `gen_signal_fixtures.py` |
 | `tests/data/torch_nms.safetensors`, `crates/forja-vision/tests/data/vision.safetensors` | `python scripts/gen_vision_fixtures.py`, with OpenCV, SciPy and torchvision |
+| `crates/forja-vision/tests/data/resize.safetensors` | `python scripts/gen_resize_fixtures.py`, with Pillow 13 and torchvision |
+| `tests/data/lora/*` | `python scripts/gen_lora_fixtures.py`, with PEFT and gguf |
+| `tests/data/onnx_train.safetensors` | `python scripts/gen_onnx_train_fixtures.py`, with PyTorch and onnx |
 | `crates/forja-metrics/tests/data/*` | `python scripts/gen_metric_fixtures.py`, with scikit-learn, torchmetrics, jiwer, sacrebleu, rouge-score and pytorch-fid; `--perceptual WEIGHTS AFINE`, with `lpips`, `DISTS-pytorch` and the A-FINE code |
 | `src/quant/grids.rs`, `src/backend/native/grids.c` | `python scripts/gen_ggml_grids.py DIR`, with `ggml-common.h` and `ggml-quants.c` from llama.cpp b13548 in `DIR`; then the PTX |
 | `tests/data/ggml.safetensors` | `python scripts/gen_ggml_fixtures.py DIR`, with the llama.cpp libraries in `DIR` |

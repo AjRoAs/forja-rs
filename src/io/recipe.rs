@@ -1,5 +1,6 @@
 //! How weights are stored in memory: [`Storage`], [`Recipe`] and [`Weight`].
 
+use super::LowRank;
 use crate::{BlockFormat, BlockWeight, DType, Device, Error, Result, Tensor};
 #[cfg(feature = "std")]
 use regex_lite::Regex;
@@ -298,6 +299,27 @@ pub enum Weight {
     Tensor(Tensor),
     /// A weight in blocks from outside GGUF.
     Blocks(BlockWeight),
+    /// One with LoRA adapters that are not added to it, from [`Weight::with_lora`].
+    Lora(Box<LoraWeight>),
+}
+
+/// A weight and what LoRA adapters add to its products: see [`Weight::with_lora`].
+#[derive(Clone, Debug)]
+pub struct LoraWeight {
+    base: Weight,
+    parts: Vec<LowRank>,
+}
+
+impl LoraWeight {
+    /// The weight without adapters, which shares its data.
+    pub fn base(&self) -> &Weight {
+        &self.base
+    }
+
+    /// The adapters, in the order they were added.
+    pub fn parts(&self) -> &[LowRank] {
+        &self.parts
+    }
 }
 
 impl From<Tensor> for Weight {
@@ -318,31 +340,113 @@ impl Weight {
         match self {
             Weight::Tensor(w) => x.matmul_t(w),
             Weight::Blocks(w) => w.product(x),
+            Weight::Lora(w) => self.adapted(x, w.base.product(x)),
+        }
+    }
+
+    /// `y`, the product of `x` with the weight alone, and what its adapters add.
+    fn adapted(&self, x: &Tensor, y: Tensor) -> Tensor {
+        let Weight::Lora(w) = self else { return y };
+        // Summed in `F32`, and in the type of `y` at the end.
+        let sum = w.parts.iter().fold(y.to_dtype(DType::F32), |y, l| &y + &l.product(x));
+        sum.to_dtype(y.dtype())
+    }
+
+    /// The weight without its adapters.
+    fn alone(&self) -> &Weight {
+        match self {
+            Weight::Lora(w) => &w.base,
+            _ => self,
         }
     }
 
     /// [`Weight::product`] of the same `x` and each of these: see [`Tensor::matmul_t_each`].
     pub fn products(all: &[&Weight], x: &Tensor) -> Vec<Tensor> {
-        let plain = |w: &&Weight| if let Weight::Tensor(t) = *w { Some(t.clone()) } else { None };
+        let plain = |w: &&Weight| if let Weight::Tensor(t) = w.alone() { Some(t.clone()) } else { None };
         match all.iter().map(plain).collect::<Option<Vec<_>>>() {
-            Some(all) => x.matmul_t_each(&all.iter().collect::<Vec<_>>()),
+            Some(each) => {
+                let each = x.matmul_t_each(&each.iter().collect::<Vec<_>>());
+                all.iter().zip(each).map(|(w, y)| w.adapted(x, y)).collect()
+            }
             None => all.iter().map(|w| w.product(x)).collect(),
         }
     }
 
     /// [`Tensor::swiglu`] of the products of `x` with `gate` and `up`: see [`Tensor::matmul_t_swiglu`].
     pub fn swiglu(gate: &Weight, up: &Weight, x: &Tensor) -> Tensor {
-        match (gate, up) {
-            (Weight::Tensor(gate), Weight::Tensor(up)) => x.matmul_t_swiglu(gate, up),
-            _ => gate.product(x).swiglu(&up.product(x)),
+        if let (Weight::Tensor(gate), Weight::Tensor(up)) = (gate, up) {
+            return x.matmul_t_swiglu(gate, up);
         }
+        let [gate, up] = <[Tensor; 2]>::try_from(Weight::products(&[gate, up], x)).expect("two products");
+        gate.swiglu(&up)
     }
 
-    /// The weight as a tensor: itself, or its values in `F32` when it is in blocks.
+    /// This weight with a LoRA adapter beside it: [`Weight::product`] adds `scale * B (A x)`, and the weight stays as
+    /// it is stored. The data is shared, so another adapter or another scale ([`LowRank::times`]) costs nothing: start
+    /// again from [`Weight::without_lora`].
+    ///
+    /// A quantized weight loses nothing here, while adding the adapter to it ([`Weight::merge`]) rounds the sum.
+    pub fn with_lora(&self, lora: &LowRank) -> Result<Weight> {
+        let shape = self.shape();
+        if shape.len() != 2 {
+            return Err(bad(format!("a LoRA apart from a weight {shape:?}: only for matrices")));
+        }
+        lora.check(&shape)?;
+        let mut w = match self {
+            Weight::Lora(w) => w.clone(),
+            _ => Box::new(LoraWeight { base: self.clone(), parts: Vec::new() }),
+        };
+        w.parts.push(lora.to_device(self.device()));
+        Ok(Weight::Lora(w))
+    }
+
+    /// The weight without the adapters of [`Weight::with_lora`].
+    pub fn without_lora(&self) -> Weight {
+        self.alone().clone()
+    }
+
+    /// `W + scale * B A`, stored as this one. A quantized weight is opened and quantized again on the CPU, which rounds
+    /// the sum, and it is an error in the formats of GPTQ and AWQ and in the types that need an importance matrix.
+    /// Adapters that were beside it are added too.
+    pub fn merge(&self, lora: &LowRank) -> Result<Weight> {
+        let (storage, device) = (self.storage(), self.device());
+        // Before the work, not after it.
+        storage.check()?;
+        Ok(self.merged(core::slice::from_ref(lora))?.convert(storage)?.to_device(device))
+    }
+
+    /// The sum with these adapters and those beside it, in `F32`.
+    pub(super) fn merged(&self, parts: &[LowRank]) -> Result<Weight> {
+        let shape = self.shape();
+        let own = match self {
+            Weight::Lora(w) => &w.parts[..],
+            _ => &[],
+        };
+        let start = self.alone().tensor().to_float().to_dtype(DType::F32);
+        let sum = own.iter().chain(parts).try_fold(start, |w, l| {
+            Ok::<_, Error>(&w + &l.to_device(w.device()).delta(&shape)?)
+        })?;
+        Ok(Weight::Tensor(sum))
+    }
+
+    /// The weight as a tensor: itself, or its values in `F32` when it is in blocks or has adapters beside it.
     pub fn tensor(&self) -> Tensor {
         match self {
             Weight::Tensor(t) => t.clone(),
             Weight::Blocks(w) => w.dequantize(),
+            Weight::Lora(_) => match self.merged(&[]) {
+                Ok(Weight::Tensor(t)) => t,
+                _ => unreachable!("the shapes were checked"),
+            },
+        }
+    }
+
+    /// Where the values are.
+    pub fn device(&self) -> &Device {
+        match self {
+            Weight::Tensor(t) => t.device(),
+            Weight::Blocks(w) => w.device(),
+            Weight::Lora(w) => w.base.device(),
         }
     }
 
@@ -351,14 +455,16 @@ impl Weight {
         match self {
             Weight::Tensor(t) => t.shape().to_vec(),
             Weight::Blocks(w) => w.shape().to_vec(),
+            Weight::Lora(w) => w.base.shape(),
         }
     }
 
-    /// How it is stored.
+    /// How it is stored, without its adapters.
     pub fn storage(&self) -> Storage {
         match self {
             Weight::Tensor(t) => Storage::Plain(t.dtype()),
             Weight::Blocks(w) => Storage::Blocks(w.format()),
+            Weight::Lora(w) => w.base.storage(),
         }
     }
 
@@ -367,6 +473,9 @@ impl Weight {
         match self {
             Weight::Tensor(t) => t.dtype().bytes(t.len()),
             Weight::Blocks(w) => w.bytes(),
+            Weight::Lora(w) => {
+                w.base.bytes() + w.parts.iter().map(|l| 4 * (l.a().len() + l.b().len())).sum::<usize>()
+            }
         }
     }
 
@@ -375,6 +484,10 @@ impl Weight {
         match self {
             Weight::Tensor(t) => Weight::Tensor(t.to_device(device)),
             Weight::Blocks(w) => Weight::Blocks(w.to_device(device)),
+            Weight::Lora(w) => Weight::Lora(Box::new(LoraWeight {
+                base: w.base.to_device(device),
+                parts: w.parts.iter().map(|l| l.to_device(device)).collect(),
+            })),
         }
     }
 
@@ -394,10 +507,13 @@ impl Weight {
                 let cpu = Weight::from(w.dequantize().to_device(&crate::Device::cpu()).rows(at, len));
                 Ok(cpu.convert(self.storage())?.to_device(w.device()))
             }
+            Weight::Lora(w) => w.parts.iter().try_fold(w.base.rows(at, len)?, |rows, l| {
+                rows.with_lora(&LowRank::new(l.a(), &l.b().narrow(0, at, len), l.scale())?)
+            }),
         }
     }
 
-    /// Converts on the CPU, where quantizing runs. The types that need an importance matrix are an
+    /// Converts on the CPU, where quantizing runs, and leaves the adapters beside the weight. The types that need an importance matrix are an
     /// error: see [`super::Imatrix::quantize`].
     pub fn convert(&self, to: Storage) -> Result<Weight> {
         to.check()?;
@@ -405,6 +521,10 @@ impl Weight {
             return Ok(self.clone());
         }
         to.check_shape(&self.shape())?;
+        if let Weight::Lora(w) = self {
+            let base = w.base.convert(to)?;
+            return w.parts.iter().try_fold(base, |w, l| w.with_lora(l));
+        }
         let t = self.tensor();
         Ok(match to {
             Storage::Plain(d) => {
