@@ -70,9 +70,12 @@ mod runner;
 mod sac;
 mod training;
 
-pub use actor_critic::{ActorCritic, ActorCriticConfig, ActorCriticOutput, CategoricalPolicy};
+pub use actor_critic::{
+    ActionHead, ActorCritic, ActorCriticConfig, ActorCriticOutput, ActorPolicy, CategoricalPolicy, Continuous, Discrete,
+    GaussianPolicy,
+};
 pub use async_policy::AsyncPolicy;
-pub use buffer::{Batchable, Transition, TransitionBatch, TransitionBuffer};
+pub use buffer::{Batchable, Priority, Transition, TransitionBatch, TransitionBuffer};
 pub use cartpole::CartPole;
 pub use dqn::{Dqn, DqnConfig, DqnLoss, DqnOutput, Epsilon, EpsilonGreedy, Exploration};
 pub use env::{Environment, EnvironmentInit, StepResult};

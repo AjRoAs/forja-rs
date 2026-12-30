@@ -12,9 +12,9 @@ Aprendizaje por refuerzo para forja-rs. Es opcional: el núcleo no depende de es
 | `CartPole`, `Pendulum` | Los de Gymnasium (`CartPole-v1`, `Pendulum-v1`), sin dependencias |
 | `Policy`, `PolicyLearner` | Quién actúa y quién aprende |
 | `Dqn`, `EpsilonGreedy` | DQN con red objetivo; MSE o Huber, y Double DQN |
-| `ActorCritic`, `CategoricalPolicy` | PPO y A2C (`ActorCriticConfig::ppo`, `::a2c`), con acciones discretas |
+| `ActorCritic`, `CategoricalPolicy`, `GaussianPolicy` | PPO y A2C (`ActorCriticConfig::ppo`, `::a2c`), con acciones discretas o, con `Continuous`, de varios números |
 | `Sac`, `SquashedGaussian` | SAC, con acciones continuas en [-1, 1], dos críticos y el precio de la entropía aprendido |
-| `TransitionBuffer`, `Batchable` | La memoria. Guarda los valores y arma el tensor al sacar el lote |
+| `TransitionBuffer`, `Batchable`, `Priority` | La memoria. Guarda los valores y arma el tensor al sacar el lote, de forma uniforme o con más probabilidad para lo que peor se predijo (Schaul et al. 2015) |
 | `LockstepLoop` | Varios entornos por turnos y una sola pasada de la política; con la misma semilla repite |
 | `AsyncEnvLoop`, `AsyncPolicy` | Un hilo por entorno, e inferencia en otro hilo que junta peticiones |
 | `RlTraining`, `OffPolicyConfig`, `OnPolicyConfig`, `Strategy` | El entrenamiento entero: épocas, evaluación, métricas, checkpoints, paradas y panel |
@@ -35,6 +35,8 @@ En CPU (Ryzen AI 9 365, con la máquina a carga 14-19):
 |---|---|---|---|---|
 | Por turnos | 10 de 10 | 16000-52000 | 2,5-11 | 499-500 |
 | Asíncrono (`--async`) | 5 de 5 | 2000-42000 | 0,2-8 | 484-500 |
+
+Con `--priority` la memoria usa prioridades. En un Xeon a 2,1 GHz con dos hilos resolvió 10 de 10 semillas en 22000-40000 pasos, y sin prioridades 9 de 10 en 10000-44000 (la 2 no llegó en 200000). Con diez semillas eso no demuestra que sea mejor.
 
 El modo asíncrono cambia de una ejecución a otra. La semilla 1 también resuelve en la RTX 5060 Ti por CUDA (30000 pasos, 14 s) y en la Radeon 880M por Vulkan (26000 pasos, 19-39 s según la carga): con una red tan pequeña la CPU gana. `RlTraining::inference_device` deja la política en la CPU mientras se entrena en la GPU.
 
@@ -59,10 +61,10 @@ Pendulum no tiene una marca oficial: aquí cuenta como resuelto una media de -20
 
 ## Límites
 
-- PPO y A2C solo toman acciones discretas, y su actor y su crítico no comparten capas. SAC pide observaciones de una fila de números.
+- El actor y el crítico de PPO y A2C no comparten capas. SAC pide observaciones de una fila de números.
 - El entrenamiento *on-policy* es siempre por turnos, sin modo asíncrono, y no aprende de los pasos que siguen al último tramo completo.
 - PPO, A2C y SAC no se han ejecutado en ninguna GPU.
-- Un checkpoint no guarda la memoria de transiciones ni el estado de los entornos. Al reanudar se llena otra vez: el resultado no repite bit a bit el de no haber parado, a diferencia de `forja-train`.
+- Un checkpoint solo guarda la memoria de transiciones con `OffPolicyConfig::save_memory`, entera cada vez, y nunca el estado de los entornos, que al reanudar empiezan otros episodios. Por eso el resultado no repite bit a bit el de no haber parado, a diferencia de `forja-train`.
 - Al reanudar una época interrumpida, sus métricas cuentan solo lo de después.
-- Los lotes salen de la memoria con reposición y sin prioridades.
+- Los lotes salen de la memoria con reposición. Con prioridades hay que leer los errores del dispositivo en cada paso.
 - Ejecutado en Linux y, solo los tests en CPU, en Windows; no funciona en el navegador (usa hilos y archivos).

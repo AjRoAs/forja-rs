@@ -5,7 +5,7 @@ use forja::nn::{Linear, Module, Param};
 use forja::optim::AdamW;
 use forja::{Device, Rng, Status, Tensor, io};
 use forja_rl::{
-    ActorCritic, ActorCriticConfig, CartPole, Dqn, DqnConfig, DqnLoss, Environment,
+    ActionHead, ActorCritic, ActorCriticConfig, CartPole, Continuous, Discrete, Dqn, DqnConfig, DqnLoss, Environment,
     OnPolicyLearner, Pendulum, PolicyLearner, Sac, SacConfig, TimeStep, Transition,
     TransitionBatch, load_state, state_of,
 };
@@ -189,6 +189,8 @@ fn dqn_steps_are_those_of_pytorch() {
                     actions: get("actions"),
                     rewards: get("rewards"),
                     dones: get("dones"),
+                    weights: None,
+                    rows: vec![],
                     len: 12,
                 };
                 let got = learner.train(batch).loss.item();
@@ -231,6 +233,16 @@ fn number(what: &str, got: &Tensor, want: f32) {
 
 #[test]
 fn ppo_and_a2c_steps_are_those_of_pytorch() {
+    learns::<Discrete>("", 3, |t| t.to_vec_i32().iter().map(|&a| a as usize).collect());
+}
+
+#[test]
+fn ppo_and_a2c_steps_with_continuous_actions_are_those_of_pytorch() {
+    learns::<Continuous>("_continuous", 4, |t| t.to_vec().chunks(2).map(<[f32]>::to_vec).collect());
+}
+
+/// `numbers` for each row from the actor, and `read` for the actions of a rollout.
+fn learns<H: ActionHead>(suffix: &str, numbers: usize, read: impl Fn(&Tensor) -> Vec<H::Action>) {
     let f = fixtures();
     let cases = [
         (
@@ -248,9 +260,10 @@ fn ppo_and_a2c_steps_are_those_of_pytorch() {
     ];
     for (id, device) in devices() {
         for (name, config) in &cases {
-            let mut learner: ActorCritic<Net, Net, AdamW, [f32; 4]> = ActorCritic::new(
+            let name = &format!("{name}{suffix}");
+            let mut learner: ActorCritic<Net, Net, AdamW, [f32; 4], H> = ActorCritic::new(
                 &device,
-                |d| Net::new(1, d),
+                move |d| Net::sized(4, numbers, 1, d),
                 Net::sized(4, 1, 2, &device),
                 |params| AdamW::new(params, 0.02, 0.01),
                 ActorCriticConfig {
@@ -270,7 +283,7 @@ fn ppo_and_a2c_steps_are_those_of_pytorch() {
                     values.chunks(4).map(|r| r.try_into().unwrap()).collect()
                 };
                 let (states, next_states) = (rows("states"), rows("next_states"));
-                let (actions, rewards) = (get("actions").to_vec_i32(), get("rewards").to_vec());
+                let (actions, rewards) = (read(get("actions")), get("rewards").to_vec());
                 let (dones, cuts) = (get("dones").to_vec_i32(), get("cuts").to_vec_i32());
                 let steps: Vec<_> = (0..states.len())
                     .map(|i| TimeStep {
@@ -278,7 +291,7 @@ fn ppo_and_a2c_steps_are_those_of_pytorch() {
                         transition: Transition {
                             state: states[i],
                             next_state: next_states[i],
-                            action: actions[i] as usize,
+                            action: actions[i].clone(),
                             reward: rewards[i],
                             done: dones[i] != 0,
                         },
@@ -344,6 +357,8 @@ fn sac_steps_are_those_of_pytorch() {
                 actions: get("actions"),
                 rewards: get("rewards"),
                 dones: get("dones"),
+                weights: None,
+                rows: vec![],
                 len: 12,
             };
             let got = learner.train_with(&batch, &get("noise"), &get("next_noise"));

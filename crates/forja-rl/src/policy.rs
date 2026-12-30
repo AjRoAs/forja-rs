@@ -134,6 +134,12 @@ pub trait PolicyLearner {
         >,
     ) -> Self::Output;
 
+    /// How far off the value of each transition of the batch was, `[n]`, for a memory with a
+    /// [`Priority`](crate::Priority). `None`, the default, if the learner does not tell.
+    fn errors(_output: &Self::Output) -> Option<Tensor> {
+        None
+    }
+
     /// A new copy of the policy as it is now, for acting: training does not change it until it is
     /// given [`PolicyLearner::state`].
     fn policy(&self) -> Self::Policy;

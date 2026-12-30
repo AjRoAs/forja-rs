@@ -1,5 +1,6 @@
 //! Soft actor-critic: continuous actions, learned from a memory.
 
+use crate::dqn::weighted;
 use crate::policy::{part, prefixed, prefixed_params, soft_update};
 use crate::runner::mix;
 use crate::{
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The mean and the logarithm of the deviation, before the squashing: the halves of `[n, 2 k]`.
-fn halves(output: &Tensor) -> (Tensor, Tensor) {
+pub(crate) fn halves(output: &Tensor) -> (Tensor, Tensor) {
     let width = output.shape()[1];
     assert!(
         width > 0 && width.is_multiple_of(2),
@@ -132,6 +133,8 @@ pub struct SacOutput {
     pub actor_loss: Tensor,
     /// What entropy was worth in this step, `[1]`.
     pub alpha: Tensor,
+    /// The mean of the distances of the two critics to their target, `[n]`.
+    pub errors: Tensor,
     /// How many transitions they are the mean of.
     pub count: usize,
 }
@@ -337,9 +340,10 @@ where
             let alive = &(&batch.dones * -1.0) + 1.0;
             &batch.rewards + &(&(&next * &alive) * c.gamma as f32)
         });
-        let errors = Self::both(&self.critics, &batch.states, &batch.actions)
-            .map(|value| loss::mse(&value, &target, loss::Reduction::Mean));
-        let critic_loss = &(&errors[0] + &errors[1]) * 0.5;
+        let losses = Self::both(&self.critics, &batch.states, &batch.actions)
+            .map(|value| loss::mse(&value, &target, loss::Reduction::None));
+        let critic_loss = &weighted(&(&losses[0] + &losses[1]), batch.weights.as_ref()) * 0.5;
+        let errors = no_grad(|| &(&losses[0].sqrt() + &losses[1].sqrt()) * 0.5);
         self.optimizers[1].step(&critic_loss.backward());
 
         // With the critics as they are now. Their gradients are not used.
@@ -354,6 +358,7 @@ where
             critic_loss: critic_loss.detach(),
             actor_loss: actor_loss.detach(),
             alpha,
+            errors,
             count: batch.len,
         }
     }
@@ -374,6 +379,10 @@ where
         let noise = Tensor::randn(&shape, &mut self.rng, &self.device);
         let next_noise = Tensor::randn(&shape, &mut self.rng, &self.device);
         self.train_with(&batch, &noise, &next_noise)
+    }
+
+    fn errors(output: &SacOutput) -> Option<Tensor> {
+        Some(output.errors.clone())
     }
 
     fn policy(&self) -> SquashedGaussian<A, O> {

@@ -1,7 +1,7 @@
 //! A DQN that learns CartPole, as Burn's `examples/dqn-agent`.
 //!
 //! `cargo run --release -p forja-rl --example cartpole -- [--seeds 1,2,3] [--device cpu]
-//! [--steps 200000] [--async] [--dir DIR]`
+//! [--steps 200000] [--async] [--priority] [--dir DIR]`
 //!
 //! Each seed trains until an evaluation says it has solved the task, and then the best checkpoint
 //! plays 100 episodes from starts that neither training nor the evaluations saw. CartPole-v1
@@ -12,7 +12,7 @@ use forja::optim::AdamW;
 use forja::{Device, Rng, Tensor, io};
 use forja_rl::{
     CartPole, CumulativeRewardMetric, Dqn, DqnConfig, DqnLoss, EnvLoop, EpisodeLengthMetric,
-    Epsilon, ExplorationRateMetric, LockstepLoop, OffPolicyConfig, PolicyLearner, RlTraining,
+    Epsilon, ExplorationRateMetric, LockstepLoop, OffPolicyConfig, PolicyLearner, Priority, RlTraining,
 };
 use forja_train::{History, KeepBest, Loss, Split, Start, checkpoint_path};
 use std::path::PathBuf;
@@ -50,6 +50,7 @@ struct Options {
     device: String,
     steps: usize,
     asynchronous: bool,
+    priority: bool,
     directory: PathBuf,
 }
 
@@ -59,6 +60,7 @@ fn options() -> Options {
         device: "cpu".into(),
         steps: 200_000,
         asynchronous: false,
+        priority: false,
         directory: std::env::temp_dir().join("forja-rl-cartpole"),
     };
     let mut args = std::env::args().skip(1);
@@ -74,6 +76,7 @@ fn options() -> Options {
             "--device" => o.device = value(),
             "--steps" => o.steps = value().parse().expect("a number"),
             "--async" => o.asynchronous = true,
+            "--priority" => o.priority = true,
             "--dir" => o.directory = value().into(),
             other => panic!("unknown option {other}"),
         }
@@ -116,6 +119,8 @@ fn main() -> forja_train::Result<()> {
                 train_steps: 4,
                 train_batch_size: 128,
                 warmup_steps: 1_000,
+                priority: o.priority.then(Priority::default),
+                ..OffPolicyConfig::default()
             })
             .steps(o.steps)
             .epoch_steps(2_000)

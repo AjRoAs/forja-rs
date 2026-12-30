@@ -100,6 +100,92 @@ fn dqn(device: &Device, seed: u64) -> Learner {
     )
 }
 
+/// The memory draws as the formulas of the paper say, calculated here one by one.
+#[test]
+fn a_memory_with_priorities_draws_the_errors() {
+    let priority = Priority { alpha: 0.7, beta: 0.4, beta_steps: 20, epsilon: 0.01 };
+    let mut memory: TransitionBuffer<[f32; 1], usize> = TransitionBuffer::prioritized(5, priority);
+    let step = |i: usize| Transition {
+        state: [i as f32],
+        next_state: [i as f32 + 1.0],
+        action: i,
+        reward: i as f32,
+        done: i % 2 == 0,
+    };
+    (0..8).for_each(|i| memory.push(step(i)));
+    // It has 5, 6 and 7 where 0, 1 and 2 were, and then 3 and 4.
+    let errors = [0.5, -2.0, 0.0, 0.1];
+    memory.set_errors(&[0, 1, 2, 4], &errors);
+    let p: Vec<f64> = [0.5f64, 2.0, 0.0, f64::NAN, 0.1]
+        .iter()
+        // The one at 3 still has the largest, which was 1 when it came.
+        .map(|e| if e.is_nan() { 1.0 } else { (e + 0.01).powf(0.7) })
+        .collect();
+    let total: f64 = p.iter().sum();
+    let smallest = p.iter().copied().fold(f64::MAX, f64::min);
+    let beta = 0.4 + 0.6 * 8.0 / 20.0;
+    let mut rng = Rng::new(3);
+    let (rounds, size) = (4000, 8);
+    let mut seen = [0usize; 5];
+    for _ in 0..rounds {
+        let batch = memory.sample(size, &mut rng, &Device::cpu());
+        let weights = batch.weights.unwrap().to_vec();
+        for (i, &row) in batch.rows.iter().enumerate() {
+            seen[row] += 1;
+            assert!((weights[i] as f64 - (p[row] / smallest).powf(-beta)).abs() < 1e-6);
+        }
+        let held = [5, 6, 7, 3, 4];
+        let want: Vec<i32> = batch.rows.iter().map(|&r| held[r]).collect();
+        assert_eq!(batch.actions.to_vec_i32(), want);
+    }
+    let n = (rounds * size) as f64;
+    for (row, &seen) in seen.iter().enumerate() {
+        let want = p[row] / total;
+        // Five standard errors of independent draws; one from each part of the sum varies less.
+        let error = 5.0 * (want * (1.0 - want) / n).sqrt();
+        assert!((seen as f64 / n - want).abs() < error, "row {row}: {} for {want}", seen as f64 / n);
+    }
+
+    // Saved and loaded it goes on the same, though each is in another place, and also in a smaller one.
+    let saved = memory.save().unwrap();
+    let mut other = TransitionBuffer::prioritized(5, priority);
+    other.load(&saved).unwrap();
+    assert!(other.iter().eq(memory.iter()));
+    let again = other.save().unwrap();
+    assert!(again.keys().eq(saved.keys()));
+    assert!(again.iter().all(|(n, t)| t.to_bytes() == saved[n].to_bytes()));
+    let mut small: TransitionBuffer<[f32; 1], usize> = TransitionBuffer::new(2);
+    small.load(&saved).unwrap();
+    assert!(small.iter().eq(memory.iter().skip(3)));
+    let mut wrong: TransitionBuffer<[f32; 2], usize> = TransitionBuffer::new(2);
+    assert!(wrong.load(&saved).is_err());
+}
+
+/// The errors that a learner tells are those of its loss, where each counts by its weight.
+#[test]
+fn weights_multiply_the_losses() {
+    for (id, device) in devices() {
+        let all: Vec<Transition<[f32; 4], usize>> = (0..6)
+            .map(|i| Transition { state: [i as f32; 4], next_state: [1.0; 4], action: i % 2, reward: i as f32, done: i == 3 })
+            .collect();
+        let mut batch = TransitionBatch::new(&all.iter().collect::<Vec<_>>(), &device);
+        let weights = [1.0, 0.5, 0.0, 2.0, 0.1, 1.0];
+        batch.weights = Some(Tensor::from_vec(weights.to_vec(), &[6], &device));
+        let output = dqn(&device, 1).train(batch);
+        let errors = output.errors.to_vec();
+        let want = errors.iter().zip(weights).map(|(e, w)| w * e * e).sum::<f32>() / 6.0;
+        assert!((output.loss.item() - want).abs() < 1e-5 * want, "{id}: {} for {want}", output.loss.item());
+    }
+}
+
+#[test]
+#[should_panic(expected = "the error of a transition is NaN")]
+fn a_memory_does_not_take_errors_that_are_not_numbers() {
+    let mut memory: TransitionBuffer<[f32; 1], usize> = TransitionBuffer::prioritized(5, Priority::default());
+    memory.push(Transition { state: [0.0], next_state: [0.0], action: 0, reward: 0.0, done: false });
+    memory.set_errors(&[0], &[f64::NAN]);
+}
+
 /// Counts up: the state is the step of the episode and the environment's number, and it ends after
 /// `length` steps, cut or done.
 struct Count {
@@ -467,6 +553,8 @@ fn config() -> OffPolicyConfig {
         train_batch_size: 16,
         warmup_steps: 64,
         asynchronous: false,
+        priority: None,
+        save_memory: false,
     }
 }
 
@@ -579,6 +667,36 @@ fn a_run_records_evaluates_saves_and_resumes() {
         assert!(matches!(again, Err(Error::Config(_))), "{id}");
         let none = run(&folder, &mut other).start(Start::Epoch(9)).run();
         assert!(matches!(none, Err(Error::Checkpoint(_))), "{id}");
+    }
+}
+
+/// The memory of the checkpoint comes back: the resumed run learns from its first round on, where another would wait to
+/// have enough.
+#[test]
+fn a_run_with_priorities_resumes_with_its_memory() {
+    for (id, device) in devices() {
+        for save_memory in [true, false] {
+            let folder = Folder::new();
+            let config = OffPolicyConfig {
+                priority: Some(Priority::default()),
+                save_memory,
+                train_batch_size: 64,
+                ..config()
+            };
+            let mut learner = dqn(&device, 1);
+            run(&folder, &mut learner).off_policy(config.clone()).checkpoints(KeepAll).run().unwrap();
+            let file = io::load(checkpoint_path(&folder, 3), &Device::cpu()).unwrap();
+            assert_eq!(file.contains_key("strategy.states"), save_memory, "{id}");
+            if save_memory {
+                assert_eq!(file["strategy.states"].shape(), [600, 4], "{id}");
+                let priorities = file["strategy.priorities"].to_vec_f64();
+                assert!(priorities.iter().any(|&p| p != priorities[0]), "{id}");
+            }
+            let mut other = dqn(&device, 2);
+            let again = run(&folder, &mut other).off_policy(config).steps(640).start(Start::Last);
+            // 40 steps in rounds of 8, with 2 optimizer steps each, or not enough for a batch.
+            assert_eq!(again.run().unwrap().updates, if save_memory { 10 } else { 0 }, "{id}");
+        }
     }
 }
 
@@ -1001,6 +1119,32 @@ fn policies_draw_from_their_distributions() {
     }
 }
 
+#[test]
+fn a_gaussian_policy_draws_without_limits() {
+    for (id, device) in devices() {
+        let net = Net::sized(4, 8, 4, 0, &device);
+        for (name, p) in net.params() {
+            let value = match name.as_str() {
+                "1.bias" => Tensor::from_vec(vec![3.0, -1.0, 0.5f32.ln(), 0.0], &[4], &device),
+                _ => Tensor::zeros(p.get().shape(), &device),
+            };
+            p.set(&value);
+        }
+        let mut policy = GaussianPolicy::new(net, 1, &device);
+        let seen = vec![[0.0f32; 4]; 20_000];
+        assert!(policy.act(&seen[..3], true).iter().all(|a| a.action == [3.0, -1.0]), "{id}");
+        let drawn = policy.act(&seen, false);
+        for (i, mean, std) in [(0, 3.0, 0.5), (1, -1.0, 1.0)] {
+            let n = drawn.len() as f64;
+            let values: Vec<f64> = drawn.iter().map(|a| a.action[i] as f64).collect();
+            let got = values.iter().sum::<f64>() / n;
+            let spread = (values.iter().map(|v| (v - got).powi(2)).sum::<f64>() / n).sqrt();
+            assert!((got - mean).abs() < 5.0 * std / n.sqrt(), "{id}: mean {got}");
+            assert!((spread - std).abs() < 5.0 * std / (2.0 * n).sqrt(), "{id}: deviation {spread}");
+        }
+    }
+}
+
 /// The mean reward of 100 episodes that training did not see, with the best policy.
 fn judge<E: Environment<State = [f32; N]>, L: PolicyLearner, const N: usize>(
     learner: &L,
@@ -1050,6 +1194,49 @@ fn ppo_solves_cartpole() {
 fn a2c_solves_cartpole() {
     let mean = cartpole(5, 2e-3, ActorCriticConfig::a2c(), 16);
     assert!(mean >= 475.0, "mean {mean}");
+}
+
+/// The network gives the mean, and the deviation is a parameter that does not depend on what it sees, as in
+/// Stable-Baselines3.
+struct Free(Net, Param);
+
+impl Module for Free {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        let mean = self.0.forward(x);
+        Tensor::cat(&[&mean, &self.1.get().expand(mean.shape())], 1)
+    }
+    fn params(&self) -> Vec<(String, Param)> {
+        let mut all = self.0.params();
+        all.push(("log_std".into(), self.1.clone()));
+        all
+    }
+}
+
+#[test]
+fn ppo_swings_the_pendulum_up() {
+    let folder = Folder::new();
+    let cpu = Device::cpu();
+    let mut learner: ActorCritic<Free, Net, AdamW, [f32; 3], Continuous> = ActorCritic::new(
+        &cpu,
+        |d| Free(Net::sized(3, 64, 1, 1, d), Param::new(&Tensor::zeros(&[1, 1], d))),
+        Net::sized(3, 64, 1, 2, &cpu),
+        |params| AdamW::new(params, 3e-3, 0.0),
+        ActorCriticConfig { gamma: 0.9, seed: 1, ..ActorCriticConfig::ppo() },
+    );
+    let before = judge(&learner, Pendulum::new);
+    RlTraining::new(&folder, Pendulum::new, &mut learner)
+        .on_policy(OnPolicyConfig { num_envs: 8, rollout_steps: 256 })
+        .steps(300_000)
+        .epoch_steps(8 * 256 * 4)
+        .eval_episodes(20)
+        .seed(1)
+        .metric_episode(CumulativeRewardMetric::new())
+        .stop_when(|h: &History| (h.last("Reward", &Split::Valid)? >= -180.0).then(|| "up".into()))
+        .quiet()
+        .run()
+        .unwrap();
+    let after = judge(&learner, Pendulum::new);
+    assert!(before < -900.0 && after > -250.0, "from {before} to {after}");
 }
 
 #[test]

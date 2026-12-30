@@ -1,9 +1,10 @@
 //! The whole run: collect experience, learn from it, evaluate, save and decide whether to go on.
 
+use crate::policy::prefixed;
 use crate::runner::mix;
 use crate::{
     AsyncEnvLoop, AsyncPolicy, EnvLoop, Environment, EnvironmentInit, EpisodeSummary, LockstepLoop,
-    OnPolicyLearner, Policy, PolicyLearner, StepOf, TransitionBuffer,
+    OnPolicyLearner, Policy, PolicyLearner, PolicyState, Priority, StepOf, TransitionBuffer,
 };
 use forja::{Device, Rng, io};
 use forja_train::{
@@ -34,6 +35,12 @@ pub struct OffPolicyConfig {
     pub train_batch_size: usize,
     /// Environment steps before the first round.
     pub warmup_steps: usize,
+    /// Draws more often the transitions that the learner predicts worse. It must tell how much:
+    /// [`PolicyLearner::errors`], as [`Dqn`](crate::Dqn) and [`Sac`](crate::Sac) do.
+    pub priority: Option<Priority>,
+    /// Puts the memory in the checkpoints too, for a resumed run not to start filling another. Every one of them has it
+    /// whole.
+    pub save_memory: bool,
 }
 
 impl Default for OffPolicyConfig {
@@ -47,6 +54,8 @@ impl Default for OffPolicyConfig {
             train_steps: 1,
             train_batch_size: 32,
             warmup_steps: 0,
+            priority: None,
+            save_memory: false,
         }
     }
 }
@@ -163,6 +172,17 @@ pub trait Strategy<L: PolicyLearner> {
     /// Acts and learns, reporting every step to `monitor`, until [`Monitor::steps`] reaches
     /// `until` or [`Monitor::should_stop`].
     fn train(&mut self, learner: &mut L, until: usize, monitor: &mut Monitor<'_, L>) -> Result<()>;
+
+    /// What a checkpoint must have, besides the learner, to go on. By default nothing.
+    fn save(&self) -> Result<PolicyState> {
+        Ok(PolicyState::new())
+    }
+
+    /// Takes what [`Strategy::save`] gave when the run starts from a checkpoint that has something of it, in the memory
+    /// of the host.
+    fn load(&mut self, _state: &PolicyState) -> Result<()> {
+        Ok(())
+    }
 }
 
 type Experience<L> = TransitionBuffer<
@@ -207,12 +227,31 @@ impl<L: PolicyLearner> Strategy<L> for OffPolicy<L> {
                 let batch =
                     self.memory
                         .sample(c.train_batch_size, &mut self.rng, &learner.device());
+                let rows = batch.rows.clone();
                 let output = learner.train(batch);
+                if c.priority.is_some() {
+                    let Some(errors) = L::errors(&output) else {
+                        return Err(Error::Config("priorities, and a learner that does not tell its errors".into()));
+                    };
+                    self.memory.set_errors(&rows, &errors.to_vec_f64());
+                }
                 monitor.train_step(output, c.train_batch_size)?;
             }
             envs.update_policy(learner.state());
         }
         Ok(())
+    }
+
+    fn save(&self) -> Result<PolicyState> {
+        if !self.config.save_memory {
+            return Ok(PolicyState::new());
+        }
+        let why = "`save_memory`, and observations or actions without `Batchable::save`";
+        self.memory.save().ok_or_else(|| Error::Config(why.into()))
+    }
+
+    fn load(&mut self, state: &PolicyState) -> Result<()> {
+        Ok(self.memory.load(state)?)
     }
 }
 
@@ -272,6 +311,8 @@ pub struct Report {
 
 const STEPS: &str = "rl.steps";
 const HISTORY: &str = "rl.history";
+/// Before the names of what [`Strategy::save`] gives.
+const STRATEGY: &str = "strategy.";
 
 type Acting<L> = Box<dyn EnvLoop<<L as PolicyLearner>::Policy>>;
 
@@ -279,9 +320,9 @@ type Acting<L> = Box<dyn EnvLoop<<L as PolicyLearner>::Policy>>;
 /// each one the policy is evaluated without exploring, a checkpoint is saved if asked for, and the
 /// stopping rules are asked.
 ///
-/// A checkpoint holds what the learner saves, the steps and the history. The memory of transitions
-/// and the environments are not in it: a resumed run fills the memory again, so it does not repeat
-/// the run that was not stopped.
+/// A checkpoint holds what the learner saves, the steps and the history, and the memory of transitions with
+/// [`OffPolicyConfig::save_memory`]. The environments are not in it: a resumed run starts other episodes, so it does not
+/// repeat the run that was not stopped.
 pub struct RlTraining<'a, L: PolicyLearner, E: Environment, EI> {
     directory: PathBuf,
     learner: &'a mut L,
@@ -537,7 +578,8 @@ where
     }
 
     /// Prepares the folder and loads the checkpoint to start from, if any: its steps and history.
-    fn begin(&mut self) -> Result<(usize, History, Vec<usize>)> {
+    /// And what the strategy had left there.
+    fn begin(&mut self) -> Result<(usize, History, Vec<usize>, PolicyState)> {
         let directory = &self.directory;
         let mut epochs = saved_epochs(directory)?;
         let logs = ["epochs.tsv", "batches.tsv", "run.log"].map(|f| directory.join(f));
@@ -573,7 +615,7 @@ where
             }
         };
         let Some(epoch) = from else {
-            return Ok((0, History::new(), Vec::new()));
+            return Ok((0, History::new(), Vec::new(), PolicyState::new()));
         };
         let path = checkpoint_path(directory, epoch);
         let meta = io::read_metadata(&path)?;
@@ -586,12 +628,20 @@ where
             .parse()
             .map_err(|_| Error::Checkpoint(format!("{}: wrong steps", path.display())))?;
         let history = field(HISTORY)?.parse()?;
-        self.learner
-            .load(&io::load(&path, &self.learner.device())?)?;
+        // A memory may not fit where the learner is.
+        let (mut learner, mut strategy) = (PolicyState::new(), PolicyState::new());
+        let (file, device) = (io::SafeFile::open(&path)?, self.learner.device());
+        for name in file.names() {
+            match name.strip_prefix(STRATEGY) {
+                Some(own) => strategy.insert(own.into(), file.tensor(name, &Device::cpu())?),
+                None => learner.insert(name.into(), file.tensor(name, &device)?),
+            };
+        }
+        self.learner.load(&learner)?;
         let later = epochs.iter().filter(|&&e| e > epoch);
         self.abandoned = later.map(|&e| checkpoint_path(directory, e)).collect();
         epochs.retain(|&e| e <= epoch);
-        Ok((steps, history, epochs))
+        Ok((steps, history, epochs, strategy))
     }
 
     /// The environments with a policy that explores. With `autobatch`, each on its thread.
@@ -624,7 +674,10 @@ where
         }
         let c = self.off_policy.clone();
         Box::new(OffPolicy {
-            memory: TransitionBuffer::new(c.replay_buffer_size),
+            memory: match c.priority {
+                Some(priority) => TransitionBuffer::prioritized(c.replay_buffer_size, priority),
+                None => TransitionBuffer::new(c.replay_buffer_size),
+            },
             rng: Rng::new(mix(self.seed, u64::MAX)),
             make: self.make_loop(c.num_envs, c.asynchronous.then_some(c.autobatch_size)),
             config: c,
@@ -637,7 +690,7 @@ where
     pub fn run(mut self) -> Result<Report> {
         self.check()?;
         let began = Instant::now();
-        let (mut steps, mut history, mut saved) = self.begin()?;
+        let (mut steps, mut history, mut saved, left) = self.begin()?;
         if !self.quiet {
             self.observers.0.push(display(&self.interrupter));
         }
@@ -649,6 +702,9 @@ where
             Some(custom) => custom,
             None => self.default_strategy(),
         };
+        if !left.is_empty() {
+            strategy.load(&left)?;
+        }
 
         let infos = self.infos();
         infos.iter().for_each(|m| history.declare(m.clone()));
@@ -779,13 +835,16 @@ where
                 old.append(&mut self.abandoned);
                 // The new one is written first: what it replaces must not be deleted after.
                 old.retain(|p| !wanted || *p != path);
+                let left = if wanted { strategy.save()? } else { PolicyState::new() };
                 let new = wanted.then(|| {
                     saved.push(epoch);
                     let meta = [
                         (STEPS.to_string(), steps.to_string()),
                         (HISTORY.to_string(), history.to_tsv()),
                     ];
-                    (path, (self.learner.save(), meta.into_iter().collect()))
+                    let mut all = self.learner.save();
+                    all.extend(prefixed(STRATEGY, left));
+                    (path, (all, meta.into_iter().collect()))
                 });
                 if let Some((path, _)) = &new {
                     self.observers.emit(&Event::Checkpoint(path))?;

@@ -146,10 +146,21 @@ def keep(prefix, module):
         out[f"{prefix}.{key}"] = value.clone()
 
 
-def actor_critic(name, clip, epochs, lam, normalize):
+def discrete(output):
+    return torch.distributions.Categorical(logits=output)
+
+
+def continuous(output):
+    """Two numbers for each action, whose errors add up: means and logarithms of the deviations."""
+    mean, log_std = output.chunk(2, -1)
+    normal = torch.distributions.Normal(mean, log_std.clamp(-20, 2).exp())
+    return torch.distributions.Independent(normal, 1)
+
+
+def actor_critic(name, clip, epochs, lam, normalize, head=discrete):
     """Learning from three rollouts of 3 environments and 8 steps, with the whole rollout as batch."""
     gamma, envs, length = 0.95, 3, 8
-    actor, critic = mlp(2, 4, 3), mlp(3, 4, 1)
+    actor, critic = mlp(2, 4, 3 if head is discrete else 4), mlp(3, 4, 1)
     params = [*actor.parameters(), *critic.parameters()]
     optimizer = torch.optim.AdamW(params, lr=0.02, weight_decay=0.01)
     keep(f"{name}.init.actor", actor)
@@ -161,14 +172,17 @@ def actor_critic(name, clip, epochs, lam, normalize):
         # [step, environment, ..], the order in which the steps come.
         states = torch.randn(length, envs, 4, generator=g)
         next_states = torch.randn(length, envs, 4, generator=g)
-        actions = torch.randint(0, 3, (length, envs), generator=g)
+        if head is discrete:
+            actions = torch.randint(0, 3, (length, envs), generator=g)
+        else:
+            actions = torch.randn(length, envs, 2, generator=g)
         rewards = torch.randn(length, envs, generator=g) * 2
         ends = torch.rand(length, envs, generator=g)
         dones, cuts = ends < 0.15, (ends >= 0.15) & (ends < 0.3)
         with torch.no_grad():
             values = critic(states)[..., 0].double()
             nxt = critic(next_states)[..., 0].double()
-            old = torch.distributions.Categorical(logits=actor(states)).log_prob(actions)
+            old = head(actor(states)).log_prob(actions)
         delta = rewards + gamma * nxt * ~dones - values
         # The definition: the sum of the errors that follow in the episode.
         gains = torch.zeros(length, envs, dtype=torch.float64)
@@ -183,7 +197,7 @@ def actor_critic(name, clip, epochs, lam, normalize):
             gains = (gains - gains.mean()) / (gains.std() + 1e-8)
         gains = gains.float()
         for _ in range(epochs):
-            policy = torch.distributions.Categorical(logits=actor(states))
+            policy = head(actor(states))
             log_prob = policy.log_prob(actions)
             if clip is None:
                 policy_loss = -(log_prob * gains).mean()
@@ -203,7 +217,7 @@ def actor_critic(name, clip, epochs, lam, normalize):
         for key, v in [
             ("states", states.reshape(-1, 4)),
             ("next_states", next_states.reshape(-1, 4)),
-            ("actions", actions.reshape(-1).int()),
+            ("actions", actions.reshape(-1).int() if head is discrete else actions.reshape(-1, 2)),
             ("rewards", rewards.reshape(-1)),
             ("dones", dones.reshape(-1).int()),
             ("cuts", cuts.reshape(-1).int()),
@@ -296,6 +310,8 @@ dqn("double", torch.nn.functional.mse_loss, True, 100.0)
 pendulum()
 actor_critic("ppo", 0.1, 4, 0.9, True)
 actor_critic("a2c", None, 1, 1.0, False)
+actor_critic("ppo_continuous", 0.1, 4, 0.9, True, continuous)
+actor_critic("a2c_continuous", None, 1, 1.0, False, continuous)
 sac()
 OUT.parent.mkdir(parents=True, exist_ok=True)
 save_file(out, OUT)

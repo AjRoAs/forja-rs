@@ -202,6 +202,8 @@ impl Default for DqnConfig {
 pub struct DqnOutput {
     /// The mean loss, a scalar.
     pub loss: Tensor,
+    /// The value of each action taken minus its target, `[n]`.
+    pub errors: Tensor,
     /// How many transitions it is the mean of.
     pub count: usize,
 }
@@ -212,6 +214,14 @@ impl Adaptor<LossInput> for DqnOutput {
             loss: self.loss.clone(),
             count: self.count,
         }
+    }
+}
+
+/// The mean of the losses, each times its weight.
+pub(crate) fn weighted(losses: &Tensor, weights: Option<&Tensor>) -> Tensor {
+    match weights {
+        Some(weights) => (losses * weights).mean(),
+        None => losses.mean(),
     }
 }
 
@@ -285,6 +295,10 @@ where
 
     /// The loss of a batch, with its history.
     pub fn loss(&mut self, batch: &TransitionBatch<O, usize>) -> Tensor {
+        self.loss_and_errors(batch).0
+    }
+
+    fn loss_and_errors(&mut self, batch: &TransitionBatch<O, usize>) -> (Tensor, Tensor) {
         let actions = batch.actions.reshape(&[batch.len, 1]);
         let value = self
             .model
@@ -303,10 +317,11 @@ where
             let next = &(&next.reshape(&[batch.len]) * &alive) * self.config.gamma as f32;
             &batch.rewards + &next
         });
-        match self.config.loss {
-            DqnLoss::Mse => loss::mse(&value, &target, loss::Reduction::Mean),
-            DqnLoss::Huber => loss::huber(&value, &target, 1.0, loss::Reduction::Mean),
-        }
+        let losses = match self.config.loss {
+            DqnLoss::Mse => loss::mse(&value, &target, loss::Reduction::None),
+            DqnLoss::Huber => loss::huber(&value, &target, 1.0, loss::Reduction::None),
+        };
+        (weighted(&losses, batch.weights.as_ref()), &value.detach() - &target)
     }
 
     /// Moves the target network a fraction `tau` of the way to the network.
@@ -326,7 +341,7 @@ where
 
     fn train(&mut self, batch: TransitionBatch<O, usize>) -> DqnOutput {
         self.model.set_training(true);
-        let loss = self.loss(&batch);
+        let (loss, errors) = self.loss_and_errors(&batch);
         let mut grads = loss.backward();
         if let Some(limit) = self.config.clip_grad_value {
             clip_grad_value(&self.model.params(), &mut grads, limit);
@@ -335,8 +350,13 @@ where
         self.soft_update();
         DqnOutput {
             loss: loss.detach(),
+            errors,
             count: batch.len,
         }
+    }
+
+    fn errors(output: &DqnOutput) -> Option<Tensor> {
+        Some(output.errors.clone())
     }
 
     fn policy(&self) -> EpsilonGreedy<M, O> {

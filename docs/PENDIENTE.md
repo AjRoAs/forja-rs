@@ -86,7 +86,7 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
    - **Filas de media precisión y TF32 por detrás de PyTorch** (`t_e078508a`; medidas del 27-12 en `docs/operaciones`). Veces más lento que el modo más rápido de PyTorch: en CUDA, ninguna fila pasa de 1,05; en HIP con `set_tf32`, la dilatada y la conv `bf16` (1,11) y dos 3x3 (1,06-1,07); en OpenCL, las 3x3 `f16` y `bf16` de paso 1 (1,38-1,40 con 2x320 y 1,13 con 1x512), la 3x3 con paso 2 (1,12, y 1,10 en `f16`) y varios productos (hasta 1,15); en Vulkan sobre la Radeon, nueve, de 1,16 a 1,92 (`bf16` y las 3x3 `f16`, donde PyTorch usa el Winograd `f16` de MIOpen, menos preciso); en Vulkan sobre la RTX, de 1,05 a 2,14, y las que duran menos de 0,3 ms pagan unos 0,02-0,03 ms de envío; en la CPU, la conv `bf16` (1,15 contra la tabla; por turnos, 0,85) y `f16 sum last axis` (1,11).
    - **Calcular en `f16` fuera de CUDA.** Ya van los productos y las convoluciones sin grupos en HIP (rocBLAS o kernels propios en RDNA 3), en Vulkan (matrices cooperativas) y en OpenCL sobre NVIDIA (kernels propios). Falta adaptar WMMA a RDNA 4 y reducir el coste de copiar ventanas en la Radeon 880M. En la RTX, `f16` de 1024 a 2048 sigue entre 1,3 y 2,3 veces por detrás de PyTorch con CUDA en OpenCL y Vulkan. Faltan fuera de CUDA los gradientes de las convoluciones y las que tienen grupos; la CPU tiene AVX512-BF16.
    - **Productos sin `io::Weights` ni `Setup`:** speak-rs, view-rs, translate-rs, upscale-rs y transcribe-rs.
-   - **`io::Weights`:** no lee los 8 bits de bitsandbytes (`SCB`), guarda con todos los tensores en memoria y cuantiza con la CPU.
+   - **`io::Weights`:** guarda con todos los tensores en memoria y cuantiza con la CPU.
 4. **Grafos enteros, lo que falta** (ver [BACKENDS.md](BACKENDS.md#modelos-enteros-en-la-npu)):
    - **NPU de AMD:** sigue haciendo solo productos. Un grafo entero necesita programas del AI Engine (mlir-aie) para convolución, activaciones y pooling, y encadenarlos sin pasar por la memoria del host.
    - **Core ML:** no recibe grafos; habría que generar un `mlprogram` entero en lugar de un producto suelto.
@@ -239,9 +239,8 @@ Detalle en su [README](../crates/forja-train/README.es.md#límites).
 
 Detalle en su [README](../crates/forja-rl/README.es.md#límites).
 
-- Memoria con prioridades; PPO y A2C con acciones continuas. Burn tampoco los trae.
 - Probar PPO, A2C y SAC en GPU: solo se han ejecutado en la CPU.
-- Los checkpoints no guardan la memoria de transiciones: reanudar no repite bit a bit.
+- Los checkpoints no guardan el estado de los entornos: reanudar no repite bit a bit, aunque lleven la memoria (`save_memory`).
 - **Operaciones diminutas en CPU** (es del núcleo): el DQN de CartPole gasta 43 s de CPU con los hilos de Rayon y 9 s con `RAYON_NUM_THREADS=1`, en el mismo tiempo de reloj. Medido en el núcleo: `a * b + a` con 100 000 valores tarda 0,030 ms en los hilos de Rayon y 0,010 en el grupo de hilos propio (`threads::run`), que no duerme entre un bucle y el siguiente; con funciones caras (`tanh` de un millón de valores) ese grupo pierde, porque usa un hilo por núcleo y no dos.
 
 ## Dispositivos remotos: lo que falta en `forja-remote`

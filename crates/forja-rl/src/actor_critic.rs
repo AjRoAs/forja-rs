@@ -1,12 +1,13 @@
-//! PPO and A2C with discrete actions: a network that decides, and another that values the states.
+//! PPO and A2C: a network that decides, and another that values the states.
 
 use crate::policy::{part, prefixed, prefixed_params};
 use crate::runner::mix;
+use crate::sac::halves;
 use crate::{
     ActionContext, Batchable, OnPolicyLearner, Policy, PolicyLearner, PolicyState, StepOf,
     TimeStep, TransitionBatch, load_state, state_of,
 };
-use forja::distribution::{Categorical, Distribution};
+use forja::distribution::{Categorical, Distribution, Normal};
 use forja::nn::{Module, Param};
 use forja::optim::{Optimizer, clip_grad_norm_unread};
 use forja::{Device, Rng, Tensor, loss, no_grad};
@@ -15,39 +16,102 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Draws each action with the probabilities that a network gives; the most likely one when
-/// deterministic.
-pub struct CategoricalPolicy<M, O> {
+/// What the numbers of the actor mean, [`Discrete`] or [`Continuous`]. Another distribution is another implementation.
+pub trait ActionHead: Send + 'static {
+    /// What the environment takes.
+    type Action: Batchable<Batch = Tensor>;
+    /// An action for each row of `output`, drawn with `rng` or, without it, the best one.
+    fn act(output: &Tensor, rng: Option<&mut Rng>) -> Vec<Self::Action>;
+    /// The logarithm of the probability of `actions`, `[n]`, and the entropy of each row, `[n]`.
+    fn judge(output: &Tensor, actions: &Tensor) -> (Tensor, Tensor);
+}
+
+/// One action of several: the network gives their logits, `[n, actions]`.
+pub struct Discrete;
+
+impl ActionHead for Discrete {
+    type Action = usize;
+    fn act(logits: &Tensor, rng: Option<&mut Rng>) -> Vec<usize> {
+        match rng {
+            None => logits.argmax(),
+            Some(rng) => {
+                let drawn = Categorical::new(logits).sample(&[], rng);
+                drawn.to_vec_i32().into_iter().map(|a| a as usize).collect()
+            }
+        }
+    }
+    fn judge(logits: &Tensor, actions: &Tensor) -> (Tensor, Tensor) {
+        let policy = Categorical::new(logits);
+        (policy.log_prob(actions), policy.entropy())
+    }
+}
+
+/// `k` numbers, each normal: the network gives `[n, 2 k]`, their means and then the logarithms of their deviations, held
+/// between -20 and 2.
+///
+/// They have no limits, and the environment cuts what is past its own, as with Stable-Baselines3. There the deviations
+/// do not depend on what is seen: for that, give the network a parameter `[k]` and join it to the means of every row.
+pub struct Continuous;
+
+impl ActionHead for Continuous {
+    type Action = Vec<f32>;
+    fn act(output: &Tensor, rng: Option<&mut Rng>) -> Vec<Vec<f32>> {
+        let (mut x, log_std) = halves(output);
+        if let Some(rng) = rng {
+            let noise = Tensor::randn(x.shape(), rng, x.device());
+            x = &x + &(&log_std.exp() * &noise);
+        }
+        x.to_vec().chunks(x.shape()[1]).map(<[f32]>::to_vec).collect()
+    }
+    fn judge(output: &Tensor, actions: &Tensor) -> (Tensor, Tensor) {
+        let (mean, log_std) = halves(output);
+        assert_eq!(actions.shape(), mean.shape(), "actions for a network of {} numbers", output.shape()[1]);
+        let policy = Normal::new(mean, log_std.exp());
+        let rows = |t: Tensor| t.sum_axis(1).reshape(&[actions.shape()[0]]);
+        (rows(policy.log_prob(actions)), rows(policy.entropy()))
+    }
+}
+
+/// Draws each action from the distribution that a network gives; the best one when deterministic.
+pub struct ActorPolicy<M, O, H> {
     model: M,
     rng: Rng,
     device: Device,
-    observation: std::marker::PhantomData<fn() -> O>,
+    kinds: std::marker::PhantomData<fn() -> (O, H)>,
 }
 
-impl<M, O> CategoricalPolicy<M, O>
+/// Draws each action with the probabilities that a network gives; the most likely one when deterministic.
+pub type CategoricalPolicy<M, O> = ActorPolicy<M, O, Discrete>;
+
+/// Draws the numbers of each action around the means that a network gives; the means when deterministic.
+pub type GaussianPolicy<M, O> = ActorPolicy<M, O, Continuous>;
+
+impl<M, O, H> ActorPolicy<M, O, H>
 where
     M: Module + Send + 'static,
     O: Batchable<Batch = Tensor>,
+    H: ActionHead,
 {
-    /// `model` gives logits `[n, actions]` for a batch of `n` observations, and is on `device`.
+    /// `model` gives what [`Discrete`] or [`Continuous`] take for a batch of `n` observations, and is on `device`.
     pub fn new(mut model: M, seed: u64, device: &Device) -> Self {
         model.set_training(false);
-        CategoricalPolicy {
+        ActorPolicy {
             model,
             rng: Rng::new(seed),
             device: device.clone(),
-            observation: std::marker::PhantomData,
+            kinds: std::marker::PhantomData,
         }
     }
 }
 
-impl<M, O> Policy for CategoricalPolicy<M, O>
+impl<M, O, H> Policy for ActorPolicy<M, O, H>
 where
     M: Module + Send + 'static,
     O: Batchable<Batch = Tensor>,
+    H: ActionHead,
 {
     type Observation = O;
-    type Action = usize;
+    type Action = H::Action;
     type Context = ();
 
     fn forward(&mut self, observations: &[O]) -> Tensor {
@@ -55,14 +119,9 @@ where
         no_grad(|| self.model.forward(&O::batch(&items, &self.device)))
     }
 
-    fn act(&mut self, observations: &[O], deterministic: bool) -> Vec<ActionContext<usize, ()>> {
-        let logits = self.forward(observations);
-        let actions: Vec<usize> = if deterministic {
-            logits.argmax()
-        } else {
-            let drawn = Categorical::new(&logits).sample(&[], &mut self.rng);
-            drawn.to_vec_i32().into_iter().map(|a| a as usize).collect()
-        };
+    fn act(&mut self, observations: &[O], deterministic: bool) -> Vec<ActionContext<H::Action, ()>> {
+        let output = self.forward(observations);
+        let actions = H::act(&output, (!deterministic).then_some(&mut self.rng));
         let act = |action| ActionContext {
             action,
             context: (),
@@ -209,6 +268,8 @@ fn normalize(x: &mut [f64]) {
 /// or A2C from what the policy has just done. It goes with
 /// [`RlTraining::on_policy`](crate::RlTraining::on_policy).
 ///
+/// The actions are one of several, or numbers with `ActorCritic<_, _, _, _, Continuous>`: see [`ActionHead`].
+///
 /// ```no_run
 /// use forja::nn::{Linear, Module, Param};
 /// use forja::optim::AdamW;
@@ -245,7 +306,7 @@ fn normalize(x: &mut [f64]) {
 ///     .run()?;
 /// # Ok::<(), forja_train::Error>(())
 /// ```
-pub struct ActorCritic<A, C, Opt, O> {
+pub struct ActorCritic<A, C, Opt, O, H = Discrete> {
     build: Arc<dyn Fn(&Device) -> A + Send + Sync>,
     actor: A,
     critic: C,
@@ -256,18 +317,19 @@ pub struct ActorCritic<A, C, Opt, O> {
     rng: Rng,
     /// Policies made, so that each draws its own actions.
     copies: AtomicU64,
-    observation: std::marker::PhantomData<fn() -> O>,
+    kinds: std::marker::PhantomData<fn() -> (O, H)>,
 }
 
-impl<A, C, Opt, O> ActorCritic<A, C, Opt, O>
+impl<A, C, Opt, O, H> ActorCritic<A, C, Opt, O, H>
 where
     A: Module + Send + 'static,
     C: Module,
     Opt: Optimizer,
     O: Batchable<Batch = Tensor>,
+    H: ActionHead,
 {
-    /// `actor` makes on a device the network from `[n, ..]` to logits `[n, actions]`; it is called
-    /// again for each policy, which then gets the weights of the first. `critic`, on `device`, goes
+    /// `actor` makes on a device the network from `[n, ..]` to what [`Discrete`] or [`Continuous`] take; it is
+    /// called again for each policy, which then gets the weights of the first. `critic`, on `device`, goes
     /// to `[n, 1]`. `optimizer` gets the parameters of both, named `actor.` and `critic.`.
     ///
     /// Panics with no passes or empty batches, or with several passes and no
@@ -298,7 +360,7 @@ where
             rng: Rng::new(mix(config.seed, u64::MAX)),
             config,
             copies: AtomicU64::new(0),
-            observation: std::marker::PhantomData,
+            kinds: std::marker::PhantomData,
         }
     }
 
@@ -319,8 +381,7 @@ where
 
     /// The logarithm of the probability of `actions`, and the entropy of each row.
     fn decide(&self, states: &Tensor, actions: &Tensor) -> (Tensor, Tensor) {
-        let policy = Categorical::new(&self.actor.forward(states));
-        (policy.log_prob(actions), policy.entropy())
+        H::judge(&self.actor.forward(states), actions)
     }
 
     fn values(&self, states: &Tensor) -> Tensor {
@@ -373,12 +434,13 @@ fn both(actor: &impl Module, critic: &impl Module) -> Vec<(String, Param)> {
     all
 }
 
-impl<A, C, Opt, O> OnPolicyLearner for ActorCritic<A, C, Opt, O>
+impl<A, C, Opt, O, H> OnPolicyLearner for ActorCritic<A, C, Opt, O, H>
 where
     A: Module + Send + 'static,
     C: Module,
     Opt: Optimizer,
     O: Batchable<Batch = Tensor>,
+    H: ActionHead,
 {
     fn learn(&mut self, rollout: &[StepOf<Self::Policy>]) -> Vec<ActorCriticOutput> {
         assert!(!rollout.is_empty(), "learning from no steps");
@@ -435,27 +497,28 @@ where
     }
 }
 
-impl<A, C, Opt, O> PolicyLearner for ActorCritic<A, C, Opt, O>
+impl<A, C, Opt, O, H> PolicyLearner for ActorCritic<A, C, Opt, O, H>
 where
     A: Module + Send + 'static,
     C: Module,
     Opt: Optimizer,
     O: Batchable<Batch = Tensor>,
+    H: ActionHead,
 {
-    type Policy = CategoricalPolicy<A, O>;
+    type Policy = ActorPolicy<A, O, H>;
     type Output = ActorCriticOutput;
 
     /// Panics: transitions out of a memory are not those of the current policy. See
     /// [`OnPolicyLearner::learn`].
-    fn train(&mut self, _: TransitionBatch<O, usize>) -> ActorCriticOutput {
+    fn train(&mut self, _: TransitionBatch<O, H::Action>) -> ActorCriticOutput {
         panic!("PPO and A2C do not learn from a memory: use RlTraining::on_policy");
     }
 
-    fn policy(&self) -> CategoricalPolicy<A, O> {
+    fn policy(&self) -> ActorPolicy<A, O, H> {
         let model = (self.build)(&self.device);
         load_state(&model.params(), &self.state()).expect("two networks of one builder");
         let copy = self.copies.fetch_add(1, Ordering::Relaxed);
-        CategoricalPolicy::new(model, mix(self.config.seed, copy), &self.device)
+        ActorPolicy::new(model, mix(self.config.seed, copy), &self.device)
     }
 
     fn state(&self) -> PolicyState {
