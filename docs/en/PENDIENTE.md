@@ -241,7 +241,7 @@ Detail in its [README](../../crates/forja-rl/README.md#limits).
 
 - Testing PPO, A2C and SAC on GPUs: they have only been run on the CPU.
 - Checkpoints do not save the state of the environments: resuming does not repeat bit for bit, even if they have the memory (`save_memory`).
-- **Tiny operations on CPU** (this belongs to the core): the CartPole DQN spends 43 s of CPU with Rayon's threads and 9 s with `RAYON_NUM_THREADS=1`, in the same wall-clock time. Measured in the core: `a * b + a` with 100,000 values takes 0.030 ms on Rayon's threads and 0.010 on the own thread pool (`threads::run`), which does not sleep between one loop and the next; with expensive functions (`tanh` of a million values) that pool loses, because it uses one thread per core and not two.
+- **Simple operations of medium size on CPU** (this belongs to the core): `a * b + a` with 100 000 values takes 0.030 ms on Rayon's threads and 0.010 on our own group of threads (`threads::run`), which does not sleep between one loop and the next; with expensive functions (`tanh` of a million values) that group loses, because it uses one thread per core and not two.
 
 ## Remote devices: what is missing in `forja-remote`
 

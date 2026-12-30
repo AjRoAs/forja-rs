@@ -584,7 +584,8 @@ fn third_derivatives() {
         // What the subtraction loses, with thousands of roundings behind each value, and the next term of the series.
         let scale = at(0.0).abs().max(got.abs()).max(1.0);
         curved += usize::from(got.abs() > 1e-3);
-        if !((got - want).abs() <= 1e-7 * scale) {
+        let error = (got - want).abs();
+        if error.is_nan() || error > 1e-7 * scale {
             wrong.push(format!("{name}: {got} vs {want}"));
         }
     }

@@ -1158,16 +1158,6 @@ Las dos causas están resueltas en `main`: la máscara del dropout sale del disp
 
 Falta de lo que pide esta tarjeta: comparar con PyTorch el mismo modelo, medir en gpu:0, y MNIST y la memoria máxima sobre la versión final. También mirar por qué hay 145 000 lanzamientos de kernels (2,0 s de `cuLaunchKernel` en una ejecución de 7,9 s bajo `nsys`, con 1,0 s de kernels).
 
-### CPU: las operaciones diminutas gastan 5x más CPU con los hilos de Rayon
-
-`t_bb74dfff`
-
-Medido en la tarjeta t_01541d63 (main da4fd82): `target/release/examples/cartpole --seeds 1,2` (crate forja-rl, MLP 4-64-64-2, lotes de 8 a 128, CPU) gasta 43 s de CPU por cada 7 s de reloj con los hilos por defecto, y con RAYON_NUM_THREADS=1 gasta 9,4 s de CPU en el mismo reloj. Los hilos giran sin ganar nada.
-
-Hecho cuando: con los hilos por defecto, ese ejemplo gasta como mucho 1,5x la CPU de RAYON_NUM_THREADS=1 sin ser más lento, y examples/bench y examples/mnist no empeoran (comparar binarios viejo y nuevo intercalados). Ver src/backend/threads.rs y la regla de ~2^17 multiplicaciones por tarea.
-
-forja es el centro compartido de los productos: el arreglo va en el núcleo, no en forja-rl. Worktree propio, integrar en main local; los workers no pueden hacer push: dejar «pendiente de subir».
-
 ### Difusión: velocidad, memoria y medidas en GPU
 
 `t_1054f30e`
