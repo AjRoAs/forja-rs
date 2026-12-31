@@ -85,7 +85,20 @@ fn weigh<const FMA: bool>(p: &[f32], v: &[f32], out: &mut [f32]) {
 widest_fma!(dots_best, dots, (q: &[f32], k: &[f32], scale: f32, scores: &mut [f32]));
 widest_fma!(weigh_best, weigh, (p: &[f32], v: &[f32], out: &mut [f32]));
 
-/// Rows `from..to` of `d` keys or values, widened into `wide` if they are stored in `F16`.
+/// Opens blocks of `Q8_0`: a scale in `F16` and 32 codes.
+#[inline(always)]
+fn open<const FMA: bool>(blocks: &[[u8; 34]], out: &mut [[f32; 32]]) {
+    for (b, out) in blocks.iter().zip(out) {
+        let scale = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let codes: &[u8; 32] = b[2..].try_into().unwrap();
+        for i in 0..32 {
+            out[i] = scale * f32::from(codes[i] as i8);
+        }
+    }
+}
+widest_fma!(open_best, open, (blocks: &[[u8; 34]], out: &mut [[f32; 32]]));
+
+/// Rows `from..to` of `d` keys or values, widened into `wide` if they are stored in `F16` or `Q8_0`.
 fn rows<'a>(
     b: &'a Buf,
     (dtype, d): (DType, usize),
@@ -100,7 +113,12 @@ fn rows<'a>(
     if wide.len() < len {
         wide.resize(len, 0.0);
     }
-    view::<f16>(b)[at..][..len].convert_to_f32_slice(&mut wide[..len]);
+    if dtype == DType::Q8_0 {
+        let blocks = &view::<u8>(b)[at / 32 * 34..][..len / 32 * 34];
+        open_best(blocks.as_chunks().0, wide[..len].as_chunks_mut().0);
+        return &wide[..len];
+    }
+    halves::open_f16(&view::<f16>(b)[at..][..len], &mut wide[..len]);
     &wide[..len]
 }
 

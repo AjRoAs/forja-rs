@@ -187,7 +187,7 @@ impl Tensor {
             return None;
         };
         let fits = b == batch && dk == d && tk <= room && kv_heads > 0 && heads % kv_heads == 0;
-        let stored = k.dtype() == DType::F32 || k.dtype() == DType::F16 && d.is_multiple_of(2);
+        let stored = k.attends();
         if !fits
             || !stored
             || k.dtype() != v.dtype()
@@ -287,7 +287,7 @@ impl Tensor {
         let (&[1, heads, n, d], &[1, kv_heads, room, dk]) = (self.shape(), k.shape()) else {
             return None;
         };
-        let stored = k.dtype() == DType::F32 || k.dtype() == DType::F16 && d.is_multiple_of(2);
+        let stored = k.attends();
         let fits = dk == d && kv_heads > 0 && heads % kv_heads == 0 && at.shape() == [n, 2];
         let same = k.dtype() == v.dtype() && k.shape() == v.shape();
         if !fits || !stored || !same || self.dtype() != DType::F32 || self.is_empty() || tracked(&[self, k, v]) {
@@ -369,13 +369,22 @@ impl Tensor {
         }
     }
 
+    /// Whether the kernels of attention of the device read keys and values stored like these.
+    fn attends(&self) -> bool {
+        match self.dtype() {
+            DType::F32 => true,
+            DType::F16 => self.shape().last().is_some_and(|d| d.is_multiple_of(2)),
+            other => self.row_words().is_some() && self.device().0.attends_blocks(other),
+        }
+    }
+
     /// The numbers of 32-bit words of a row along the last axis, if that is a whole number.
-    fn row_words(&self) -> Option<usize> {
+    pub(crate) fn row_words(&self) -> Option<usize> {
         let d = *self.shape().last()?;
-        let whole = self
-            .dtype()
-            .bits()
-            .is_some_and(|b| (d * b).is_multiple_of(32));
+        let whole = match self.dtype().bits() {
+            Some(b) => (d * b).is_multiple_of(32),
+            None => d.is_multiple_of(self.dtype().block().0) && self.dtype().bytes(d).is_multiple_of(4),
+        };
         whole.then(|| self.dtype().words(d))
     }
 
@@ -442,6 +451,10 @@ impl Tensor {
     /// Rows `at..at + len` along the second last axis, as they are stored.
     pub(crate) fn rows(&self, at: usize, len: usize) -> Tensor {
         let r = self.rank();
+        if self.dtype().is_quantized() && len == self.shape()[r - 2] {
+            // `narrow` would open them.
+            return self.detach();
+        }
         let Some(width) = self.row_words().filter(|_| len < self.shape()[r - 2]) else {
             return self.narrow(-2, at, len);
         };

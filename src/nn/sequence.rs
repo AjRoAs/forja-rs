@@ -269,7 +269,9 @@ pub struct KvCache {
     /// one.
     fixed: bool,
     /// The type entries are stored in; `None` keeps the type they come in. `F16` halves the
-    /// memory, as llama.cpp's default cache does.
+    /// memory, as llama.cpp's default cache does. `Q8_0` takes 3.8 times less than `F32`, for heads of a multiple of 64
+    /// values: only the CPU reads it as it is, and other devices round the new positions on the host and open a whole
+    /// layer in each step, which is slow.
     pub dtype: Option<DType>,
 }
 
@@ -323,6 +325,12 @@ impl KvCache {
             Some(d) => new.detach().to_dtype(d),
             None => new.detach(),
         };
+        assert!(
+            !new.dtype().is_quantized() || new.row_words().is_some(),
+            "a cache in {:?} needs heads whose blocks are whole words, not of {} values",
+            new.dtype(),
+            new.shape()[new.rank() - 1]
+        );
         let (r, len) = (new.rank(), self.len);
         let need = len + new.shape()[r - 2];
         let old = if slot == 0 { &mut self.k } else { &mut self.v };
@@ -476,6 +484,24 @@ impl KvCache {
     pub fn get(&self) -> Option<(Tensor, Tensor)> {
         let rows = |t: &Option<Tensor>| Some(t.as_ref()?.rows(0, self.len));
         Some((rows(&self.k)?, rows(&self.v)?))
+    }
+
+    /// A copy of `len` positions from `start` on, as they are stored.
+    pub fn narrow(&self, start: usize, len: usize) -> KvCache {
+        assert!(start + len <= self.len, "positions {start}+{len} of {}", self.len);
+        let rows = |t: &Option<Tensor>| t.as_ref().map(|t| t.rows(start, len));
+        KvCache { k: rows(&self.k), v: rows(&self.v), len, ..self.clone() }
+    }
+
+    /// The positions of these one after another, as they are stored.
+    pub fn cat(all: &[&KvCache]) -> KvCache {
+        let mut out = all.first().map_or_else(KvCache::new, |c| c.narrow(0, c.len));
+        out.reserve(all.iter().map(|c| c.len).sum());
+        for (k, v) in all.iter().skip(1).filter_map(|c| c.get()) {
+            out.push(&k, &v);
+        }
+        out.reserve(all.first().map_or(0, |c| c.room));
+        out
     }
 
     /// A copy of the positions held on another device, without the room for more: to keep on the host a

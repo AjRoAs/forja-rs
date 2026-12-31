@@ -1859,6 +1859,10 @@ impl Backend for Cpu {
         sequence::attention(q, k, v, a)
     }
 
+    fn attends_blocks(&self, dtype: DType) -> bool {
+        dtype == DType::Q8_0
+    }
+
     fn attention_rows(&self, q: &Buf, k: &Buf, v: &Buf, at: &Buf, a: &RowAttention) -> Option<Buf> {
         let _span = host("attention_rows");
         Some(sequence::attention_rows(q, k, v, view(at), a))

@@ -1463,6 +1463,11 @@ pub trait Backend: Send + Sync {
     fn attention(&self, _q: &Buf, _k: &Buf, _v: &Buf, _a: &Attention) -> Option<Buf> {
         None
     }
+    /// Whether [`Backend::attention`] and [`Backend::attention_rows`] read keys and values quantized in this type, whose
+    /// rows are whole words.
+    fn attends_blocks(&self, _dtype: DType) -> bool {
+        false
+    }
     /// Attention of queries `[heads, n, d]` over keys and values `[kv_heads, room, d]` where query `i`
     /// of every head sees `at[i][1]` rows from `at[i][0]` on: `at` `[n, 2]` holds integers, and no
     /// count is 0. `None` as for [`Backend::softmax`].

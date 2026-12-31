@@ -1514,7 +1514,7 @@ mod tests {
     #[test]
     fn every_method_reaches_the_members() {
         // What is of a single device, and half precision, which a sharded one computes in `F32`.
-        const OWN: [&str; 41] = [
+        const OWN: [&str; 42] = [
             // `recurrent`, its gradient and the copies that these save are forwarded.
             "recurrent_kept",
             "recurrent_kept_grad",
@@ -1526,6 +1526,8 @@ mod tests {
             // Their operations one by one are forwarded.
             "attention_step",
             "attends_prompts",
+            // Without it they are opened first.
+            "attends_blocks",
             "add_rms_norm",
             // Uploaded to every member each time.
             "table",

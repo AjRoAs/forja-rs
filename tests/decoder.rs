@@ -525,6 +525,58 @@ fn a_cache_goes_to_the_host_and_back() {
     }
 }
 
+/// A cache in `Q8_0` gives the attention over the rounded keys and values, alone and in a pool, and is cut and joined
+/// without rounding again.
+#[test]
+fn a_cache_in_blocks_of_8_bits() {
+    let cpu = Device::cpu();
+    let causal = AttentionOptions::causal();
+    let all = [causal, AttentionOptions { window: Some(20), ..causal }, AttentionOptions { softcap: Some(5.0), ..causal }];
+    for (o, dev) in all.into_iter().flat_map(|o| devices().into_iter().map(move |d| (o, d))) {
+        let mut rng = Rng::new(8);
+        let mut rows = |heads: usize, n: usize| Tensor::randn(&[1, heads, n, 64], &mut rng, &cpu).to_device(&dev);
+        let rounded = |t: &Tensor| Tensor::from_vec(t.to_dtype(DType::Q8_0).to_vec(), t.shape(), &dev);
+        let (mut blocks, mut open) = (KvCache::with_dtype(DType::Q8_0), KvCache::new());
+        let bits = |c: &KvCache| c.get().map(|(k, v)| [k.to_vec(), v.to_vec()]).unwrap();
+        for n in [90, 1, 2, 1, 40, 1] {
+            let (q, k, v) = (rows(4, n), rows(2, n), rows(2, n));
+            let got = blocks.attention_with(&q, &k, &v, &o);
+            let want = open.attention_with(&q, &rounded(&k), &rounded(&v), &o);
+            let e = error(&got.to_vec(), &want.to_vec());
+            assert!(e < 3e-6, "{o:?} on {}, {n}: {e}", dev.name());
+            assert!(bits(&blocks) == bits(&open));
+        }
+        assert_eq!((blocks.len(), blocks.bytes()), (135, 2 * 2 * 135 * 68));
+        assert_eq!(blocks.get().unwrap().0.dtype(), DType::Q8_0);
+
+        let cut = |c: &KvCache| KvCache::cat(&[&c.narrow(0, 30), &c.narrow(50, 80), &KvCache::new()]);
+        let (mut a, mut b) = (cut(&blocks), cut(&open));
+        assert!((a.len(), a.dtype) == (110, Some(DType::Q8_0)) && bits(&a) == bits(&b));
+        assert!(bits(&a.to_device(&cpu)) == bits(&b));
+
+        let mut pools = [&blocks, &open].map(|c| {
+            let mut pool = KvPool::new();
+            let ids = [pool.insert(std::slice::from_ref(c)), pool.insert(&[cut(c)])];
+            (pool, ids)
+        });
+        for _ in 0..40 {
+            let (q, k, v) = (rows(4, 2), rows(2, 2), rows(2, 2));
+            let [got, want] = [0, 1].map(|i| {
+                let (pool, ids) = &mut pools[i];
+                let mut step = pool.step(ids);
+                let (k, v) = if i == 0 { (k.clone(), v.clone()) } else { (rounded(&k), rounded(&v)) };
+                pool.attention(0, &mut step, &q, &k, &v, &o).to_vec()
+            });
+            let e = error(&got, &want);
+            assert!(e < 3e-6, "{o:?} in a pool on {}: {e}", dev.name());
+        }
+        let (k, v) = (rows(2, 1), rows(2, 1));
+        a.append(&k, &v);
+        b.append(&rounded(&k), &rounded(&v));
+        assert!(bits(&a) == bits(&b));
+    }
+}
+
 /// Several positions of a sequence in a step of a pool are those of as many steps, also when they need more room.
 #[test]
 fn several_positions_in_a_step_are_those_of_several_steps() {

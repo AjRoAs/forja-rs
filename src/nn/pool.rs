@@ -149,7 +149,7 @@ impl KvPool {
             // A row, for the shape.
             let row = |t: &Tensor| {
                 let shape = [1, t.shape()[1], 1, t.shape()[3]];
-                Tensor::zeros(&shape, t.device()).to_dtype(t.dtype())
+                Tensor::zero_bits(&shape, t.dtype(), t.device())
             };
             self.layers = held.iter().map(|kv| kv.each_ref().map(row)).collect();
         }
@@ -295,7 +295,7 @@ impl KvPool {
                 let empty = || {
                     let mut shape = t.shape().to_vec();
                     shape[2] = rows;
-                    Tensor::zeros(&shape, t.device()).to_dtype(t.dtype())
+                    Tensor::zero_bits(&shape, t.dtype(), t.device())
                 };
                 let mut add = |to: Stretch, kept: Tensor| {
                     if new.is_none() && to.base == 0 {

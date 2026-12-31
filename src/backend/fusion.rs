@@ -1038,6 +1038,9 @@ impl Backend for Fuser {
     fn attention_rows(&self, q: &Buf, k: &Buf, v: &Buf, at: &Buf, a: &RowAttention) -> Option<Buf> {
         self.inner.attention_rows(&self.force(q), &self.force(k), &self.force(v), &self.force(at), a)
     }
+    fn attends_blocks(&self, dtype: DType) -> bool {
+        self.inner.attends_blocks(dtype)
+    }
     fn attends_prompts(&self, n: usize, d: usize, cache: DType) -> bool {
         self.inner.attends_prompts(n, d, cache)
     }
