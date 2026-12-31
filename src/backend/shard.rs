@@ -1402,6 +1402,18 @@ impl Backend for Shard {
             m.gated_delta([b[0], b[1], b[2]], [b[3], b[4]], b[5], d)
         })
     }
+    /// Only of what every member holds: joining a split one is not worth it, since most devices have
+    /// no kernel for this and compose it, which leaves the parts apart.
+    fn selective_scan(&self, [u, delta, b, c]: [&Buf; 4], a: &Buf, state: &Buf, s: Selective) -> Option<Buf> {
+        let inputs = [u, delta, b, c, a, state];
+        if inputs.iter().any(|b| parts(b).layout != Layout::Whole) {
+            return None;
+        }
+        let len = s.batch * s.dim * (s.time + s.n);
+        self.everywhere("selective_scan", &inputs, len, |m, x| {
+            m.selective_scan([x[0], x[1], x[2], x[3]], x[4], x[5], s)
+        })
+    }
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
         // Composed from basic operations, these stay split.
         if super::paired::has(k) || super::activations::has(k) {

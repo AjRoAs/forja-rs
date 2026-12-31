@@ -259,6 +259,13 @@ fn operations() -> Vec<(&'static str, Vec<Vec<usize>>, Operation)> {
         op("double precision", &[&[4, 8]], |x| {
             x[0].to_dtype(DType::F64).to_dtype(DType::F32)
         }),
+        // Without gradients: it is one pass where every member has all of it.
+        op("selective scan", &[&[2, 4, 6], &[2, 4, 6], &[2, 4, 3], &[6, 3]], |x| {
+            let [u, delta, b, a] = [0, 1, 2, 3].map(|i| x[i].detach());
+            let (delta, a) = (delta.softplus(), a.softplus().mul_f64(-1.0));
+            let (y, last) = Tensor::selective_scan(&u, &delta, &a, &b, &b, None, None, None);
+            Tensor::cat(&[&y.reshape(&[48]), &last.reshape(&[36])], 0)
+        }),
         op("layers", &[&[6, 8], &[12, 8], &[8, 12]], |x| {
             x[0].matmul_t(&x[1]).relu().matmul_t(&x[2]).square()
         }),

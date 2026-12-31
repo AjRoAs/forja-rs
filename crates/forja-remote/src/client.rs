@@ -910,6 +910,9 @@ impl Backend for Remote {
         let ([q, k, v], [decay, gain]) = (qkv, gates);
         self.ask(&[q, k, v, decay, gain, state], Call::GatedDelta { d })
     }
+    fn selective_scan(&self, [u, delta, b, c]: [&Buf; 4], a: &Buf, state: &Buf, s: Selective) -> Option<Buf> {
+        self.ask(&[u, delta, b, c, a, state], Call::SelectiveScan { s })
+    }
     /// By name: the kernels of forja and those that the server knows. The code goes only to a
     /// server that takes it, the first time.
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
