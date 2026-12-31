@@ -83,7 +83,7 @@ fn without_memory_what_was_held_stays() {
                 assert_eq!(pool.len(id), len);
             }
             check(&pool, &ids, "after the cut");
-            let left = if extra / (3 << 10) % 2 == 0 { &ids[..] } else { &ids[1..] };
+            let left = if (extra / (3 << 10)).is_multiple_of(2) { &ids[..] } else { &ids[1..] };
             if left.len() == 1 {
                 pool.remove(ids[0]);
             }
