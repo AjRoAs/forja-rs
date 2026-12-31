@@ -31,12 +31,17 @@
 //! The processes talk over TCP, each with every other. Tensors on CUDA or HIP go through NCCL or
 //! RCCL where every process has it and a card of its own, and through the host otherwise. Nothing is
 //! encrypted and nobody proves who they are, as in PyTorch: use it only in networks that you trust.
+//! `forja_remote::group` makes a group whose processes prove that they know a token, with
+//! [`Group::connect_guarded`].
+//!
+//! [`Group::links`] measures the network between the processes.
 //!
 //! All the processes have to call the same operations in the same order. One that does not, or that
 //! ends, makes the others fail instead of waiting for ever; the group cannot be used after an
 //! error.
 
 use crate::collective::{Combine, piece};
+use crate::links::{Link, Route, SIZES, samples};
 use crate::nn::Param;
 use crate::tensor::Leaves;
 use crate::{DType, Device, Error, Grads, Result, Tensor, no_grad};
@@ -123,14 +128,20 @@ fn bytes_of(values: &[u64]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// Waits for a connection until `end`.
-fn accept(listener: &TcpListener, end: Instant) -> Result<TcpStream> {
+/// Decides whether whoever is at the other end may join. The flag says whether they came here.
+type Guard<'a> = &'a dyn Fn(&TcpStream, bool) -> Result<()>;
+
+/// Waits until `end` for a connection that the guard lets in.
+fn accept(listener: &TcpListener, end: Instant, guard: Guard) -> Result<TcpStream> {
     listener.set_nonblocking(true)?;
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false)?;
-                return ready(stream);
+                // A stranger does not stop those who are still to come.
+                if guard(&stream, true).is_ok() {
+                    return ready(stream);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
@@ -143,10 +154,13 @@ fn accept(listener: &TcpListener, end: Instant) -> Result<TcpStream> {
 }
 
 /// Connects to a process that may not be listening yet.
-fn reach(address: impl ToSocketAddrs + std::fmt::Debug, end: Instant) -> Result<TcpStream> {
+fn reach(address: impl ToSocketAddrs + std::fmt::Debug, end: Instant, guard: Guard) -> Result<TcpStream> {
     loop {
         match TcpStream::connect(&address) {
-            Ok(stream) => return ready(stream),
+            Ok(stream) => {
+                guard(&stream, false)?;
+                return ready(stream);
+            }
             Err(e) if Instant::now() > end => {
                 return Err(bad(format!("no process of the group at {address:?}: {e}")));
             }
@@ -180,6 +194,21 @@ impl Group {
     /// Joins as number `rank` of `size` processes. The one with number 0 listens at `address`
     /// (`host:port`), where the others look for it, for up to five minutes.
     pub fn connect(rank: usize, size: usize, address: &str) -> Result<Group> {
+        Group::connect_guarded(rank, size, address, |_, _| Ok(()))
+    }
+
+    /// [`Group::connect`] where `guard` looks at every connection before anything else goes through
+    /// it, to find out who is there. The flag is `true` for the side that listens, and both sides
+    /// have to agree on what they say. A connection that comes and gives an error is closed, and the
+    /// group goes on waiting; going to a process that gives one is an error. The guard has to give up
+    /// by itself on one that says nothing: meanwhile nobody else enters.
+    pub fn connect_guarded(
+        rank: usize,
+        size: usize,
+        address: &str,
+        guard: impl Fn(&TcpStream, bool) -> Result<()>,
+    ) -> Result<Group> {
+        let guard: Guard = &guard;
         if rank >= size {
             return Err(bad(format!("process {rank} of a group of {size}")));
         }
@@ -192,7 +221,7 @@ impl Group {
             let listener = TcpListener::bind(address)?;
             let mut places: Vec<Option<SocketAddr>> = vec![None; size];
             for _ in 1..size {
-                let stream = accept(&listener, end)?;
+                let stream = accept(&listener, end, guard)?;
                 let [magic, theirs, other, port] = numbers(&stream)?;
                 let (other, port) = (other as usize, port as u16);
                 if magic != MAGIC
@@ -220,7 +249,7 @@ impl Group {
                 state: Mutex::default(),
             });
         }
-        let first = reach(address, end)?;
+        let first = reach(address, end, guard)?;
         // On the interface that leads to the first one.
         let here: IpAddr = first.local_addr()?.ip();
         let listener = TcpListener::bind((here, 0))?;
@@ -237,12 +266,12 @@ impl Group {
             let place = places
                 .get(other - 1)
                 .ok_or_else(|| bad("an incomplete group"))?;
-            let stream = reach(*place, end)?;
+            let stream = reach(*place, end, guard)?;
             send(&stream, &bytes_of(&[MAGIC, rank as u64]))?;
             *link = Some(stream);
         }
         for _ in rank + 1..size {
-            let stream = accept(&listener, end)?;
+            let stream = accept(&listener, end, guard)?;
             let [magic, other] = numbers(&stream)?;
             let other = other as usize;
             if magic != MAGIC || other <= rank || other >= size || links[other].is_some() {
@@ -447,6 +476,52 @@ impl Group {
     /// Waits for every process to get here.
     pub fn barrier(&self) -> Result<()> {
         self.sum(&[0]).map(drop)
+    }
+
+    /// How fast data goes from each process to every other, by the numbers of both; `None` from one
+    /// to itself. All of them get the same. The pairs are measured one after another, in about half
+    /// a second each, and more on a slow network. Tensors on cards with NCCL or RCCL may go faster.
+    pub fn links(&self) -> Result<Vec<Vec<Option<Link>>>> {
+        let n = self.size();
+        let all = self.call(tag("links", &[], DType::U8, 0), |_| {
+            let mut own = Vec::new();
+            for a in 0..n {
+                for b in a + 1..n {
+                    if self.rank == a {
+                        for (from, to) in [(a, b), (b, a)] {
+                            let samples = ping(self.link(b), from == a)?;
+                            own.extend([from as u64, to as u64, samples.len() as u64]);
+                            own.extend(samples.iter().flat_map(|s| [s.0 as u64, s.1.to_bits()]));
+                        }
+                        send(self.link(b), &bytes_of(&[STOP, 0]))?;
+                    } else if self.rank == b {
+                        pong(self.link(a))?;
+                    }
+                    // The next pair waits for this one.
+                    self.add_up(&mut [0u64])?;
+                }
+            }
+            self.collect(&bytes_of(&own))
+        })?;
+        let mut table = vec![vec![None; n]; n];
+        for theirs in all {
+            let words = theirs.as_chunks::<8>().0.iter();
+            let mut words = words.map(|w| u64::from_le_bytes(*w));
+            while let Some(from) = words.next() {
+                let read = (|| {
+                    let (to, count) = (words.next()? as usize, words.next()?);
+                    let sample = |_| Some((words.next()? as usize, f64::from_bits(words.next()?)));
+                    let samples = (0..count).map(sample).collect::<Option<Vec<_>>>()?;
+                    let right = samples.iter().all(|s| s.1 > 0.0 && s.1.is_finite());
+                    let sizes = samples.windows(2).all(|w| w[0].0 < w[1].0);
+                    (right && sizes && count > 1 && (from as usize) < n && to < n)
+                        .then_some((to, samples))
+                })();
+                let (to, samples) = read.ok_or_else(|| bad("times of the network that make no sense"))?;
+                table[from as usize][to] = Some(Link::fit(samples, Route::Network));
+            }
+        }
+        Ok(table)
     }
 
     // ---- tensors ----
@@ -844,6 +919,51 @@ impl Group {
         let comm = card.join_group(id, self.rank, self.size()).ok();
         let joined = self.collect(&[comm.is_some() as u8])?;
         Ok(comm.filter(|_| joined.iter().all(|j| *j == [1])))
+    }
+}
+
+/// What a process asks another for while it measures the way between them, with a number of bytes.
+const TAKE: u64 = 0;
+const GIVE: u64 = 1;
+const STOP: u64 = 2;
+
+/// Bytes, and the seconds that they take to the other process or from it.
+fn ping(link: &TcpStream, there: bool) -> Result<Vec<(usize, f64)>> {
+    let data = vec![1u8; SIZES[SIZES.len() - 1]];
+    let ask = |bytes: usize| -> Result<Duration> {
+        let start = Instant::now();
+        if there {
+            send(link, &bytes_of(&[TAKE, bytes as u64]))?;
+            send(link, &data[..bytes])?;
+            numbers::<1>(link)?;
+        } else {
+            send(link, &bytes_of(&[GIVE, bytes as u64]))?;
+            receive(link, bytes)?;
+        }
+        Ok(start.elapsed())
+    };
+    let mut all = samples(&SIZES, ask)?;
+    // The shortest is a trip there and back, and the others have one half of it too many.
+    let half = all[0].1 / 2.0;
+    all.iter_mut().for_each(|s| s.1 = (s.1 - half).max(1e-9));
+    Ok(all)
+}
+
+/// Does what the other one asks for in [`ping`].
+fn pong(link: &TcpStream) -> Result<()> {
+    let most = SIZES[SIZES.len() - 1];
+    loop {
+        let [what, bytes] = numbers(link)?;
+        let bytes = usize::try_from(bytes).ok().filter(|b| *b <= most);
+        match (what, bytes) {
+            (STOP, _) => return Ok(()),
+            (TAKE, Some(bytes)) => {
+                receive(link, bytes)?;
+                send(link, &bytes_of(&[0]))?;
+            }
+            (GIVE, Some(bytes)) => send(link, &vec![1; bytes])?,
+            _ => return Err(bad("another process is not measuring the network")),
+        }
     }
 }
 

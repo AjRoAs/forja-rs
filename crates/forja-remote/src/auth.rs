@@ -48,6 +48,11 @@ pub fn nonce() -> Result<Nonce> {
 pub enum Side {
     Client,
     Server,
+    /// Two processes of a group: the one that connects, and the one that listens.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Joins,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Waits,
 }
 
 /// What both sides know of a connection when they prove who they are.
@@ -63,6 +68,8 @@ impl Meeting<'_> {
         mac.update(match side {
             Side::Client => b"forja-remote client",
             Side::Server => b"forja-remote server",
+            Side::Joins => b"forja-remote joins ",
+            Side::Waits => b"forja-remote waits ",
         });
         mac.update(&self.client);
         mac.update(&self.server);

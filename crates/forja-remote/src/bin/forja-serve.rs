@@ -13,6 +13,7 @@ forja-serve [options]
   --clients N         clients at once (default: 16)
   --origin URL        pages that may connect from a browser, as https://example.org; again for more
   --peer HOST:PORT    another server from which clients may bring tensors straight here; again for more
+  --announce          answer to programs of the local network that look for servers
   --trust-kernels     run the kernels that clients send: only for those who could have a shell here
   --list              show the devices of this machine and end
 
@@ -38,6 +39,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut origins = Vec::new();
     let mut peers = Vec::new();
     let mut trust = false;
+    let mut announce = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -56,6 +58,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--origin" => origins.push(value()?),
             "--peer" => peers.push(value()?),
             "--trust-kernels" => trust = true,
+            "--announce" => announce = true,
             "--list" => {
                 for d in Device::list() {
                     println!("{:<12} {}", d.id, d.name);
@@ -87,6 +90,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .trust_kernels(trust);
     if let Some(token) = token {
         server = server.token(Token::new(token)?);
+    }
+    if announce {
+        server = server.announce();
     }
     for o in &origins {
         server = server.origin(o);

@@ -250,6 +250,7 @@ Detail in its [README](../../crates/forja-remote/README.md#what-is-missing).
 - **Untested:** two machines with a real network, a server on Windows or macOS, and the NPUs.
 - **Encryption:** there is none; an SSH tunnel, a VPN or a proxy with TLS is needed.
 - **Measure when idle**, and against `burn-remote`.
+- **`Cluster`, `discover` and `group`:** tested on one machine. Missing: a real network. `Flow::measure` does not see a transposition that the CPU of another machine leaves for later. A split among the processes of a `Group` does not come from `Flow::best`, which shares out among devices of one program.
 
 ## Weight loading: what is not read
 

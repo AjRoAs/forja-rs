@@ -32,6 +32,7 @@ Everything else does not change: tensors, gradients, optimizers and `Setup --dev
 | `Host::operations` | The same by operation: `MatMul`, `Upload`, `Read`... |
 | `Server::peer`, `--peer` | The servers from which this one may fetch tensors |
 | `Serving::drain` | Stops accepting clients and waits, up to a limit, for those present to leave |
+| `Cluster`, `discover`, `group` | [Several machines](#several-machines) |
 
 ## From one server to another
 
@@ -46,6 +47,20 @@ forja-serve --listen 0.0.0.0:7717 --token-file token --peer gpu-a:7717   # on gp
 - **The address is the same for everybody:** the one that the program uses (`remote:gpu-a:0` is `gpu-a:7717`) has to work for the other server as well. Through a tunnel to `localhost` it does not match, and the tensor passes through the program, as without a list.
 - **Each copy costs a round trip to the source server,** which gives a random permit: good for one tensor, once and for 120 seconds. Until the other server collects it, it takes up the client's room even if the client has freed it.
 - It is not used from the browser, which cannot wait for the permit.
+
+## Several machines
+
+```rust
+let options = Options::new().token(token);
+let cluster = Cluster::connect(&["gpu-a", "gpu-b:7718"], &options)?;
+println!("{cluster}");                               // devices and free memory
+let links = cluster.links()?;                        // for `forja::flow`, which chooses the split
+let group = forja_remote::group(rank, 2, "gpu-a:29500", &token)?; // in each process, to train together
+```
+
+- **Finding servers:** those started with `--announce` (`Server::announce`) answer to `discover` on the local network, over IPv4. They only say their address, and anybody may answer: the token then decides whether it is the right one.
+- **Processes:** `group` gives a `process::Group` whose processes prove that they know the token, and `Group::links` measures the network between them. You start the program on each machine: nothing here launches programs on another.
+- **Seeing it:** `cargo run --release -p forja-remote --example cluster -- gpu-a gpu-b:7718`. Without addresses, it uses the servers that it finds.
 
 ## Security
 
@@ -107,6 +122,7 @@ target/release/examples/remote_bench cuda:0 --delay 0,1,10 --data data/mnist
 | Browser: 339 checks against a server | ✅ Chrome 159 and Firefox 162, with CPU and CUDA |
 | Browser: one MNIST epoch | ✅ Chrome 159 and Firefox 162, with CPU and CUDA |
 | Direct copy between servers, with gradients, permits and orderly shutdown | ✅ CPU, on one machine. Untested on GPU |
+| Several servers at once, `group` with intruders and `discover` | ✅ CPU, on one machine. On a real network, untested |
 | Two machines and a real network | ❌ untested |
 | Server on Windows and macOS | ❌ untested |
 | NPU | ❌ untested |
