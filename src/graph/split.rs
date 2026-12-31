@@ -8,6 +8,7 @@ use super::ops::{Val, working};
 use super::session::Piece;
 use super::*;
 use crate::flow::{Flow, FlowBlock, finish};
+use crate::links::wake;
 use crate::placement::{Devices, Seating, Shared, Size, Sizes};
 use crate::placement::{as_told, fill, no_room, rank, seats, shortest, worth};
 use std::ops::Range;
@@ -565,6 +566,7 @@ impl<'a> Samples<'a> {
                 let ins: Vec<Slot> = self.enter[b].iter().map(|s| s.to_device(device)).collect();
                 loaded.push((b, piece, ins));
             }
+            wake(&[device])?;
             let (all, mut round) = (Instant::now(), 0);
             while round < ROUNDS || all.elapsed() < LEAST {
                 for (b, piece, ins) in &loaded {
