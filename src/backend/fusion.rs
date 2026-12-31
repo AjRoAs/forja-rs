@@ -1104,6 +1104,10 @@ impl Backend for Fuser {
         let (qkv, gates) = (qkv.map(|b| self.force(b)), gates.map(|b| self.force(b)));
         self.inner.gated_delta(qkv.each_ref(), gates.each_ref(), &self.force(state), d)
     }
+    fn selective_scan(&self, udbc: [&Buf; 4], a: &Buf, state: &Buf, s: Selective) -> Option<Buf> {
+        let udbc = udbc.map(|b| self.force(b));
+        self.inner.selective_scan(udbc.each_ref(), &self.force(a), &self.force(state), s)
+    }
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
         if std::ptr::eq(k, crate::backend::flags::to_floats()) {
             return self.inner.custom(k, &[&self.start_of(inputs[0])], params, out_words);

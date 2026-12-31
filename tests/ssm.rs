@@ -124,6 +124,56 @@ fn selective_scan_matches_pytorch() {
     }
 }
 
+/// Without gradients a device can do it in one pass: the values are those of the composition, also in parts.
+#[test]
+fn selective_scan_in_one_pass() {
+    let (cpu, mut rng) = (Device::cpu(), Rng::new(5));
+    for dev in devices() {
+        // Channels and states that fill neither the lanes nor the parts of the threads, and those of Mamba.
+        for [batch, time, dim, n] in [[1, 1, 1, 1], [2, 7, 5, 3], [1, 33, 65, 16], [3, 20, 130, 17], [1, 300, 256, 16], [1, 1, 1536, 16]] {
+            let mut normal = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu).to_device(&dev);
+            let [u, z] = [0, 1].map(|_| normal(&[batch, time, dim]));
+            let [b, c] = [0, 1].map(|_| normal(&[batch, time, n]));
+            let (delta, a) = (normal(&[batch, time, dim]).softplus(), normal(&[dim, n]).softplus().mul_f64(-1.0));
+            let (d, state) = (normal(&[dim]), normal(&[batch, dim, n]));
+            let run = |u: &Tensor, from: usize, len: usize, state: Option<&Tensor>| {
+                let [u, delta, b, c, z] = [u, &delta, &b, &c, &z].map(|t| t.narrow(1, from, len));
+                Tensor::selective_scan(&u, &delta, &a, &b, &c, Some(&d), Some(&z), state)
+            };
+            let what = format!("{:?}", [batch, time, dim, n]);
+            for state in [None, Some(&state)] {
+                // A tensor that asks for a gradient has it from the composition.
+                let (want, want_last) = run(&u.requires_grad(), 0, time, state);
+                assert!(want.is_tracked());
+                let (y, last) = run(&u, 0, time, state);
+                // Up to 300 steps of a sum that forgets, each with a few roundings of 2^-24.
+                close(&format!("{what} y"), &y, &want.detach(), 5e-6);
+                close(&format!("{what} last"), &last, &want_last.detach(), 5e-6);
+                if time > 1 {
+                    let (y0, middle) = run(&u, 0, time / 2, state);
+                    let (y1, end) = run(&u, time / 2, time - time / 2, Some(&middle));
+                    close(&format!("{what} y in parts"), &Tensor::cat(&[&y0, &y1], 1), &y, 5e-6);
+                    close(&format!("{what} last in parts"), &end, &last, 5e-6);
+                }
+            }
+        }
+        // What is not finite stays in its channel, from its step on.
+        let ones = |shape: &[usize]| Tensor::ones(shape, &dev);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut u = vec![1.0; 5 * 70];
+            u[2 * 70 + 66] = bad;
+            let u = Tensor::from_vec(u, &[1, 5, 70], &dev);
+            let (delta, a) = (ones(&[1, 5, 70]), Tensor::full(-1.0, &[70, 16], &dev));
+            let run = |u: &Tensor| Tensor::selective_scan(u, &delta, &a, &ones(&[1, 5, 16]), &ones(&[1, 5, 16]), None, None, None);
+            let [got, want] = [run(&u).0, run(&u.requires_grad()).0.detach()].map(|y| y.to_vec());
+            for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(got.is_finite(), i % 70 != 66 || i / 70 < 2, "{bad} at {i}");
+                assert!(got == want || got.is_nan() && want.is_nan() || (got - want).abs() < 1e-4, "{bad} at {i}: {got} and {want}");
+            }
+        }
+    }
+}
+
 #[test]
 fn mamba_block_and_cache_match_pytorch() {
     let fx = fixtures();

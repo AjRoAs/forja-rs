@@ -919,6 +919,19 @@ pub struct Delta {
     pub dv: usize,
 }
 
+/// What [`Backend::selective_scan`] runs through.
+#[derive(Clone, Copy, Debug)]
+pub struct Selective {
+    /// Sequences.
+    pub batch: usize,
+    /// Steps of a sequence.
+    pub time: usize,
+    /// Channels, each with a state of its own.
+    pub dim: usize,
+    /// Values of the state of a channel.
+    pub n: usize,
+}
+
 /// Attention of single queries, each over rows of its own: [`Backend::attention_rows`].
 #[derive(Clone, Copy, Debug)]
 pub struct RowAttention {
@@ -1526,6 +1539,12 @@ pub trait Backend: Send + Sync {
     /// keys and values, `decay` and `gain`, and the first state: the outputs `[heads, time, dv]` and
     /// after them the last state `[heads, dk, dv]`. `None` as for [`Backend::softmax`].
     fn gated_delta(&self, _qkv: [&Buf; 3], _gates: [&Buf; 2], _state: &Buf, _d: Delta) -> Option<Buf> {
+        None
+    }
+    /// The scan of [`Tensor::selective_scan`](crate::Tensor::selective_scan) from `u`, `delta`, `b` and `c`, the last two
+    /// `[batch, time, n]`, `a` and the first state: the outputs `[batch, time, dim]`, without `d` and `z`, and after them
+    /// the last state `[batch, dim, n]`. `None` as for [`Backend::softmax`].
+    fn selective_scan(&self, _udbc: [&Buf; 4], _a: &Buf, _state: &Buf, _s: Selective) -> Option<Buf> {
         None
     }
     /// Runs a [`Kernel`] from outside forja over a new buffer of `out_words` words, one work item

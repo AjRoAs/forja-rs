@@ -500,3 +500,82 @@ pub(super) fn gated_delta(qkv: [&[f32]; 3], gates: [&[f32]; 2], state: &[f32], d
     }
     buf(out)
 }
+
+/// Channels that a thread takes through a whole sequence: their states stay in its first-level cache.
+const CHANNELS: usize = 64;
+
+/// The selective scan of the channels from `first` on, as many as `h` has states of `n`. `y` is that of
+/// all the channels, `[time, dim]`.
+#[inline(always)]
+fn selective_channels<const FMA: bool>(
+    [u, delta, b, c]: [&[f32]; 4],
+    a: &[f32],
+    h: &mut [f32],
+    y: &Ptr,
+    [first, dim, n]: [usize; 3],
+) {
+    let count = h.len() / n;
+    let whole = n / 16 * 16;
+    for t in 0..u.len() / dim {
+        let (u, delta) = (&u[t * dim + first..][..count], &delta[t * dim + first..][..count]);
+        let (b, c) = (&b[t * n..][..n], &c[t * n..][..n]);
+        for i in 0..count {
+            let (h, a) = (&mut h[i * n..][..n], &a[i * n..][..n]);
+            let (u, delta) = (u[i], delta[i]);
+            let mut acc = [0.0f32; 16];
+            for at in (0..whole).step_by(16) {
+                // Arrays and no closures, or the exponentials are not computed together.
+                let h: &mut [f32; 16] = (&mut h[at..at + 16]).try_into().unwrap();
+                let a: &[f32; 16] = a[at..at + 16].try_into().unwrap();
+                let b: &[f32; 16] = b[at..at + 16].try_into().unwrap();
+                let c: &[f32; 16] = c[at..at + 16].try_into().unwrap();
+                for j in 0..16 {
+                    h[j] = madd::<FMA>(curve::exp::<FMA>(delta * a[j]), h[j], delta * b[j] * u);
+                    acc[j] = madd::<FMA>(h[j], c[j], acc[j]);
+                }
+            }
+            // In halves: one after another, the 16 sums took longer than all the rest.
+            let mut half = 8;
+            while half > 0 {
+                for j in 0..half {
+                    acc[j] += acc[j + half];
+                }
+                half /= 2;
+            }
+            let mut sum = acc[0];
+            for j in whole..n {
+                h[j] = madd::<FMA>(curve::exp::<FMA>(delta * a[j]), h[j], delta * b[j] * u);
+                sum += h[j] * c[j];
+            }
+            // SAFETY: the row has `dim` values, and no other thread writes those of these channels.
+            unsafe { *y.get().add(t * dim + first + i) = sum };
+        }
+    }
+}
+widest_fma!(selective_best, selective_channels, (udbc: [&[f32]; 4], a: &[f32], h: &mut [f32], y: &Ptr, sizes: [usize; 3]));
+
+pub(super) fn selective_scan(udbc: [&[f32]; 4], a: &[f32], state: &[f32], s: Selective) -> Buf {
+    let Selective { batch, time, dim, n } = s;
+    let (outputs, size) = (batch * time * dim, dim * n);
+    let mut out = scratch(outputs + batch * size);
+    out[outputs..].copy_from_slice(&state[..batch * size]);
+    let ptr = Ptr(out.as_mut_ptr());
+    let parts = dim.div_ceil(CHANNELS);
+    let task = |t: usize| {
+        let (at, first) = (t / parts, t % parts * CHANNELS);
+        let count = CHANNELS.min(dim - first);
+        // SAFETY: every sequence has outputs, and every channel a state of its own after them.
+        let (y, h) = unsafe { (Ptr(ptr.get().add(at * time * dim)), ptr.part(outputs + at * size + first * n, count * n)) };
+        let [u, delta, b, c] = udbc;
+        let own = |n: usize| at * time * n..(at + 1) * time * n;
+        let udbc = [&u[own(dim)], &delta[own(dim)], &b[own(n)], &c[own(n)]];
+        selective_best(udbc, &a[first * n..][..count * n], h, &y, [first, dim, n]);
+    };
+    // An exponential takes as long as several products.
+    if 8 * batch * time * size < SERIAL {
+        (0..batch * parts).for_each(task);
+    } else {
+        threads::run(batch * parts, task);
+    }
+    buf(out)
+}

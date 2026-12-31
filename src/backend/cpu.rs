@@ -1851,6 +1851,11 @@ impl Backend for Cpu {
         Some(sequence::gated_delta(qkv.map(data), gates.map(data), data(state), d))
     }
 
+    fn selective_scan(&self, udbc: [&Buf; 4], a: &Buf, state: &Buf, s: Selective) -> Option<Buf> {
+        let _span = host("selective_scan");
+        Some(sequence::selective_scan(udbc.map(data), data(a), data(state), s))
+    }
+
     fn softmax(&self, a: &Buf, outer: usize, n: usize, inner: usize, log: bool) -> Option<Buf> {
         let _span = host("softmax");
         let a = &data(a)[..outer * n * inner];

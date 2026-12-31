@@ -1,7 +1,9 @@
 //! State-space and linear-recurrence scans composed from differentiable tensor operations:
 //! Mamba's [`Tensor::selective_scan`] and RWKV's [`Tensor::wkv`].
 
+use super::sequence::plain;
 use super::*;
+use crate::backend::Selective;
 
 /// Solves the first-order linear recurrence `h[t] = a[t] * h[t - 1] + b[t]` along axis 1 (`time`)
 /// using a Hillis-Steele associative prefix scan in `ceil(log2(time))` steps.
@@ -92,6 +94,9 @@ impl Tensor {
     /// `[dim]`, optional `z` `[batch, time, dim]`, optional initial `state` `[batch, dim, state]`.
     ///
     /// Returns `(y, last_state)` with shapes `[batch, time, dim]` and `[batch, dim, state]`.
+    ///
+    /// On the CPU it is one pass in `F32`, with `b` and `c` shared across `dim` and without gradients. Otherwise it is
+    /// composed, and takes the memory of several tensors of `[batch, time, dim, state]`.
     #[allow(clippy::too_many_arguments)]
     pub fn selective_scan(
         u: &Tensor,
@@ -124,6 +129,27 @@ impl Tensor {
                 s => panic!("{name} shape {s:?} does not match [{batch}, {time}, ({dim},) {n}]"),
             }
         };
+        let kernel = || {
+            let zeros = state.is_none().then(|| Tensor::zeros(&[batch, dim, n], u.device()));
+            let state = state.or(zeros.as_ref()).unwrap();
+            if [batch, time, dim, n].contains(&0) || b.rank() != 3 || c.rank() != 3 || state.shape() != [batch, dim, n] {
+                return None;
+            }
+            let all = [u, delta, b, c, a, state];
+            all.iter().for_each(|t| u.same_device(t));
+            // What asks for a gradient goes through the composition.
+            if !plain(&all) {
+                return None;
+            }
+            let inputs = [&u.0.buf, &delta.0.buf, &b.0.buf, &c.0.buf];
+            let s = Selective { batch, time, dim, n };
+            let buf = u.device().0.selective_scan(inputs, &a.0.buf, &state.0.buf, s)?;
+            let (steps, outputs) = (batch * time * dim * n, batch * time * dim);
+            crate::profile::work(6 * steps, 8 * steps);
+            let all = Tensor::leaf(u.device(), buf, vec![outputs + batch * dim * n], false);
+            let y = all.narrow(0, 0, outputs).reshape(&[batch, time, dim]);
+            Some((y, all.narrow(0, outputs, batch * dim * n).reshape(&[batch, dim, n])))
+        };
         let b4 = expand_bc(b, "b");
         let c4 = expand_bc(c, "c");
         if let Some(d) = d {
@@ -137,15 +163,18 @@ impl Tensor {
                 z.shape()
             );
         }
-        let delta4 = delta.unsqueeze(3);
-        let da = (&delta4 * &a.reshape(&[1, 1, dim, n])).exp();
-        let dbu = &(&delta4 * &b4) * &u.unsqueeze(3);
-        let (h, last) = linear_scan(&da, &dbu, state);
-        let mut y = if time == 0 {
-            Tensor::zeros(&[batch, 0, dim], u.device()).to_dtype(u.dtype())
-        } else {
-            (&h * &c4).sum_axis(3).reshape(&[batch, time, dim])
-        };
+        let (mut y, last) = kernel().unwrap_or_else(|| {
+            let delta4 = delta.unsqueeze(3);
+            let da = (&delta4 * &a.reshape(&[1, 1, dim, n])).exp();
+            let dbu = &(&delta4 * &b4) * &u.unsqueeze(3);
+            let (h, last) = linear_scan(&da, &dbu, state);
+            let y = if time == 0 {
+                Tensor::zeros(&[batch, 0, dim], u.device()).to_dtype(u.dtype())
+            } else {
+                (&h * &c4).sum_axis(3).reshape(&[batch, time, dim])
+            };
+            (y, last)
+        });
         if let Some(d) = d {
             y = &y + &(u * &d.reshape(&[1, 1, dim]));
         }
