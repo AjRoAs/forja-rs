@@ -1016,6 +1016,39 @@ let s = Session::split(&g, &Devices::parse("20@cuda:0+cpu")?)?; // s.parts() say
 
 **When it pays.** To fit a model that does not fit, whenever the alternative is the CPU alone. If it fits on the fast GPU, cutting it makes it slower: the blocks run one after another and the slow device sets the pace. [Timings](COMPARATIVA.md#a-split-model).
 
+## Measuring links and choosing the split
+
+To know what holds a split model back and where to cut it. It works for the devices of this machine and for those of others, with `forja-remote`.
+
+| Piece | What it gives |
+|---|---|
+| `links::Link`, `links::Links` | Latency and bandwidth between devices, in their memory and from a file, and how long a given size takes to move |
+| `flow::Flow` | By block: its weight, the bytes that enter it and how long it takes on each device. `Flow::measure` for models in Rust, `Flow::graph` for ONNX |
+| `Flow::best`, `Flow::estimate` | The best split with the memory there is, and what another one would take. `Plan::bottleneck` says what holds it back |
+| `flow::share` | How many samples of the batch to give each device if they are not equally fast |
+| `stream::Stream` | Copying in less time: another way, in pieces or joining short tensors |
+| `process::Group::links` | The network between the processes of a group |
+
+```rust,ignore
+let links = Links::measure(&devices)?;
+let flow = Flow::graph(&graph, &devices)?;
+let plan = flow.best(&links, Goal::Latency)?;
+println!("{links}\n{flow}\n{plan}");
+let session = Session::split(&graph, &plan.devices()?)?;
+```
+
+Examples: `cargo run --release --example links -- cuda:0,gpu:1 --file model.safetensors` and, across machines, `cargo run --release -p forja-remote --example cluster -- gpu-a gpu-b`.
+
+- **How a link is measured:** copies from 4 bytes to 64 MB, the best of several for each size, and the line `latency + bytes / bandwidth` that is closest to them in proportion. `Link::error` says how far the worst one is, and `Link::samples` keeps the times. It stops growing once a copy takes more than a quarter of a second.
+- **Disk:** on Linux and Windows it is read without going through the cache of the system, if the file system allows it. If not, `Link::route` is `Cached`, and the result may be that of memory.
+- **What `Flow::best` looks for:** it tries every split in which each device takes one run of neighbouring blocks or none, so the result is exact for the measured times. `Goal::Latency` looks for the shortest pass, and `Goal::Throughput` for more passes per second with all of them at once, as in `Pipeline`. It takes up to 10 devices.
+- **Difference from `auto`:** `auto` fills the devices in order of speed and counts each copy as a round trip to the host. `Flow::best` uses the measured link between each pair, and also works with remote devices.
+- **System memory:** the CPU and an integrated GPU are combined only if the whole model fits in it.
+- **By token:** measure with the input of one token. `Flow::items` divides what is printed when a pass has several.
+- **Pieces:** they only help if the tensor stops at another device on the way, because then one copy leaves while the next one arrives. `Stream::plan` proposes them only if it expects to gain 20 %.
+- **`Stream::rounded` changes the values:** it sends `f32` in 16 bits. It is never chosen by itself.
+- **Untested:** none of this has run with a GPU, PCIe, card-to-card copies or a real network. It has been tested on CPU on Linux, and between processes and servers of one machine. Direct disk reads on Windows and ARM64 have not been tested either.
+
 ## Training on several devices
 
 | If… | Use | Each device holds |
@@ -1046,7 +1079,7 @@ Example of all of them, with the same model: `cargo run --release --example para
 
 **Several processes (`forja::process`).** `process::launch(n)` starts `n` copies of the program on this machine; across machines the `torchrun` variables work (`RANK`, `WORLD_SIZE`, `MASTER_ADDR` and `MASTER_PORT`). They communicate over TCP.
 
-- **No encryption or authentication,** as in PyTorch: only on trusted networks.
+- **No encryption or authentication,** as in PyTorch: only on trusted networks. With `forja_remote::group`, each process first proves that it knows the token; it is still unencrypted.
 - **If a process fails or diverges,** the others return an error instead of hanging: before each operation they check that all are on the same one. If one dies with an NCCL operation already launched, the others can indeed hang waiting for the GPU.
 - **Same weights on all,** bit for bit, with devices of the same type. With different types each rounds its own way: `Training` equalizes them at the end of each epoch, and in your own loop you must call `Group::sync`.
 - **With `forja-train`:** each process reads only its part of the data, the metrics are those of all, and process 0 writes the files, in a folder that all can read.

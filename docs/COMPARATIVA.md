@@ -70,6 +70,7 @@ ExecuTorch es un proyecto aparte de PyTorch para ejecutar modelos ya entrenados.
 | Audio: filtros mel, log-mel de Whisper y NeMo, fbank de Kaldi | ✅ crate `forja-audio`, comprobado en CPU | ✅ con torchaudio y transformers | ❌ |
 | Aprendizaje por refuerzo | ✅ crate opcional [`forja-rl`](../crates/forja-rl/README.es.md): entornos, memoria, DQN, PPO, A2C, SAC, entornos en paralelo e inferencia en un hilo; con DQN resuelve CartPole con 10 de 10 semillas | ✅ con TorchRL | ✅ |
 | Tensores en otra máquina | ✅ crate opcional [`forja-remote`](../crates/forja-remote/README.es.md): `remote:HOST:N`, también desde el navegador ([tiempos](#un-dispositivo-remoto)), y con copia directa entre servidores. Sin cifrar, y probado solo entre procesos de una máquina | ✅ RPC | ✅ cifrado con Iroh, y con copia directa entre servidores |
+| Medir enlaces y tráfico entre capas, y elegir el reparto | ✅ `forja::links` y `forja::flow`, también con ONNX y otras máquinas; probado solo en CPU ([cómo](BACKENDS.md#medir-enlaces-y-elegir-el-reparto)) | sin comprobar | sin comprobar |
 
 ## Capas y optimizadores
 

@@ -1016,6 +1016,39 @@ let s = Session::split(&g, &Devices::parse("20@cuda:0+cpu")?)?; // s.parts() dic
 
 **Cuándo compensa.** Para meter un modelo que no cabe, siempre que la alternativa sea la CPU sola. Si cabe en la GPU rápida, cortarlo lo hace más lento: los bloques van uno detrás de otro y manda el dispositivo lento. [Tiempos](COMPARATIVA.md#un-modelo-repartido).
 
+## Medir enlaces y elegir el reparto
+
+Para saber qué frena a un modelo repartido y dónde cortarlo. Vale para dispositivos de esta máquina y para los de otras, con `forja-remote`.
+
+| Pieza | Qué da |
+|---|---|
+| `links::Link`, `links::Links` | Latencia y ancho de banda entre dispositivos, en su memoria y desde un archivo, y lo que tarda en pasar un tamaño dado |
+| `flow::Flow` | Por bloque: lo que pesa, los bytes que le entran y lo que tarda en cada dispositivo. `Flow::measure` para modelos en Rust, `Flow::graph` para ONNX |
+| `Flow::best`, `Flow::estimate` | El mejor reparto con la memoria que hay, y lo que tardaría otro. `Plan::bottleneck` dice qué lo frena |
+| `flow::share` | Cuántas muestras del lote dar a cada dispositivo si no son igual de rápidos |
+| `stream::Stream` | Copiar en menos tiempo: por otro camino, en trozos o juntando tensores cortos |
+| `process::Group::links` | La red entre los procesos de un grupo |
+
+```rust,ignore
+let links = Links::measure(&devices)?;
+let flow = Flow::graph(&graph, &devices)?;
+let plan = flow.best(&links, Goal::Latency)?;
+println!("{links}\n{flow}\n{plan}");
+let session = Session::split(&graph, &plan.devices()?)?;
+```
+
+Ejemplos: `cargo run --release --example links -- cuda:0,gpu:1 --file model.safetensors` y, entre máquinas, `cargo run --release -p forja-remote --example cluster -- gpu-a gpu-b`.
+
+- **Cómo se mide un enlace:** copias de 4 bytes a 64 MB, la mejor de varias de cada tamaño, y la recta `latencia + bytes / ancho` que menos se separa de ellas en proporción. `Link::error` dice cuánto se separa la peor, y `Link::samples` guarda los tiempos. Se deja de crecer cuando una copia pasa de un cuarto de segundo.
+- **Disco:** en Linux y Windows se lee sin pasar por la caché del sistema, si el sistema de archivos deja. Si no, `Link::route` es `Cached`, y el resultado puede ser el de la memoria.
+- **Qué busca `Flow::best`:** prueba todos los repartos en que cada dispositivo lleva un tramo seguido de bloques o ninguno, así que el resultado es exacto para los tiempos medidos. `Goal::Latency` busca la pasada más corta, y `Goal::Throughput`, más pasadas por segundo con todos a la vez, como en `Pipeline`. Admite hasta 10 dispositivos.
+- **Diferencia con `auto`:** `auto` llena los dispositivos por orden de velocidad y cuenta cada copia como ida y vuelta al host. `Flow::best` usa el enlace medido entre cada par, y también sirve con dispositivos remotos.
+- **Memoria del sistema:** la CPU y una GPU integrada solo se combinan si el modelo entero cabe en ella.
+- **Por token:** mide con la entrada de un token. `Flow::items` divide lo que se imprime cuando una pasada lleva varios.
+- **Trozos:** solo ayudan si el tensor para en otro dispositivo por el camino, porque entonces una copia sale mientras llega la siguiente. `Stream::plan` los propone solo si espera ganar un 20 %.
+- **`Stream::rounded` cambia los valores:** manda los `f32` en 16 bits. Nunca se elige solo.
+- **Sin probar:** nada de esto se ha ejecutado con GPU, PCIe, copia de tarjeta a tarjeta ni una red de verdad. Se ha probado en CPU en Linux, y entre procesos y servidores de una misma máquina. La lectura directa del disco en Windows y ARM64 tampoco se ha probado.
+
 ## Entrenar en varios dispositivos
 
 | Si… | Usa | Cada dispositivo guarda |
@@ -1046,7 +1079,7 @@ Ejemplo de todas, con el mismo modelo: `cargo run --release --example parallel -
 
 **Varios procesos (`forja::process`).** `process::launch(n)` arranca `n` copias del programa en esta máquina; entre máquinas valen las variables de `torchrun` (`RANK`, `WORLD_SIZE`, `MASTER_ADDR` y `MASTER_PORT`). Se comunican por TCP.
 
-- **Sin cifrar ni identificarse,** como en PyTorch: solo en redes de confianza.
+- **Sin cifrar ni identificarse,** como en PyTorch: solo en redes de confianza. Con `forja_remote::group`, cada proceso demuestra antes que conoce el token; sigue sin cifrar.
 - **Si un proceso falla o se desvía,** los demás dan un error en vez de quedarse esperando: antes de cada operación comprueban que todos están en la misma. Si uno muere con una operación de NCCL ya lanzada, los otros sí pueden quedarse esperando a la GPU.
 - **Mismos pesos en todos,** bit a bit, con dispositivos del mismo tipo. Con tipos distintos cada uno redondea a su manera: `Training` los iguala al final de cada época, y en un bucle propio hay que llamar a `Group::sync`.
 - **Con `forja-train`:** cada proceso lee solo su parte de los datos, las métricas son las de todos, y el proceso 0 escribe los archivos, en una carpeta que todos puedan leer.

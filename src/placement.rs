@@ -57,6 +57,21 @@ impl From<&Device> for Devices {
 }
 
 impl Devices {
+    /// The devices in the order they are filled, each with the number of blocks that goes there or
+    /// `None` for as many as fit. An error without devices, or if one is twice.
+    pub fn new(list: impl IntoIterator<Item = (Device, Option<usize>)>) -> Result<Devices> {
+        let list: Vec<_> = list.into_iter().collect();
+        if list.is_empty() {
+            return Err(bad("no devices for the model".into()));
+        }
+        for (i, (device, _)) in list.iter().enumerate() {
+            if list[..i].iter().any(|(d, _)| d == device) {
+                return Err(bad(format!("{} is twice among the devices", device.name())));
+            }
+        }
+        Ok(Devices { list, auto: false })
+    }
+
     /// Reads the text and opens the devices.
     pub fn parse(text: &str) -> Result<Devices> {
         if text == "auto" {
@@ -310,6 +325,10 @@ impl Size {
     pub fn add(&mut self, other: Size) {
         self.host += other.host;
         self.gpu += other.gpu;
+    }
+    /// What it takes on any device.
+    pub fn largest(self) -> usize {
+        self.host.max(self.gpu)
     }
 }
 
