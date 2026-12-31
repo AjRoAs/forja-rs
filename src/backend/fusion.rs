@@ -725,6 +725,9 @@ impl Backend for Fuser {
     fn receive(&self, from: &crate::Device, a: &Buf, words: usize) -> Option<Buf> {
         self.inner.receive(from, a, words)
     }
+    fn reaches(&self, from: &crate::Device) -> bool {
+        self.inner.reaches(from)
+    }
     fn shares_memory(&self) -> bool {
         self.inner.shares_memory()
     }

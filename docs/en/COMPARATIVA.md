@@ -70,6 +70,7 @@ ExecuTorch is a project separate from PyTorch to run already trained models. ❌
 | Audio: mel filters, Whisper's and NeMo's log-mel, Kaldi's fbank | ✅ crate `forja-audio`, checked on CPU | ✅ with torchaudio and transformers | ❌ |
 | Reinforcement learning | ✅ optional crate [`forja-rl`](../../crates/forja-rl/README.md): environments, memory, DQN, PPO, A2C, SAC, parallel environments and inference on a thread; with DQN it solves CartPole with 10 of 10 seeds | ✅ with TorchRL | ✅ |
 | Tensors on another machine | ✅ optional crate [`forja-remote`](../../crates/forja-remote/README.md): `remote:HOST:N`, also from the browser ([times](#a-remote-device)), and with direct copy between servers. Unencrypted, and tested only between processes on one machine | ✅ RPC | ✅ encrypted with Iroh, and with direct copy between servers |
+| Measuring links and traffic between layers, and choosing the split | ✅ `forja::links` and `forja::flow`, also with ONNX and other machines; tested only on CPU ([how](BACKENDS.md#measuring-links-and-choosing-the-split)) | not checked | not checked |
 
 ## Layers and optimizers
 

@@ -576,6 +576,12 @@ impl Call {
                 (heads * time * dk.min(1) * dv.min(1) > 0).then_some(())?;
                 mul([heads, time.checked_add(dk)?, dv])?
             }
+            &Call::SelectiveScan { s: Selective { batch, time, dim, n } } => {
+                let [input, sides] = [mul([batch, time, dim]), mul([batch, time, n])];
+                have(&[input, input, sides, sides, mul([dim, n]), mul([batch, dim, n])])?;
+                (![batch, time, dim, n].contains(&0)).then_some(())?;
+                mul([batch, dim, time.checked_add(n)?])?
+            }
             Call::AttentionRows { a } => {
                 let heads = a.kv_heads > 0 && a.heads > 0 && a.heads.is_multiple_of(a.kv_heads);
                 let types = matches!(a.dtype, DType::F32 | DType::F16);
@@ -855,6 +861,7 @@ impl Call {
             &Call::Curve { c, len } => b.curve(c, x[0], x.get(1).copied(), len)?,
             Call::Pair { f, at, shape, sa, sb } => b.pair(*f, [x[0], x[1]], *at, shape, sa, sb)?,
             &Call::GatedDelta { d } => b.gated_delta([x[0], x[1], x[2]], [x[3], x[4]], x[5], d)?,
+            &Call::SelectiveScan { s } => b.selective_scan([x[0], x[1], x[2], x[3]], x[4], x[5], s)?,
             Call::AttentionRows { a } => {
                 let at = rows_in_range(b, x[3], a.n, a.room);
                 b.attention_rows(x[0], x[1], x[2], &at, a)?
@@ -1449,6 +1456,18 @@ mod tests {
                     },
                 },
                 vec![W(24), W(24), W(30), W(6), W(6), W(40)],
+                70,
+            ),
+            (
+                Call::SelectiveScan {
+                    s: Selective {
+                        batch: 2,
+                        time: 3,
+                        dim: 5,
+                        n: 4,
+                    },
+                },
+                vec![W(30), W(30), W(24), W(24), W(20), W(40)],
                 70,
             ),
         ]

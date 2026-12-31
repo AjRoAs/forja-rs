@@ -7,6 +7,7 @@ use super::control::Slot;
 use super::ops::{Val, working};
 use super::session::Piece;
 use super::*;
+use crate::flow::{Flow, FlowBlock, finish};
 use crate::placement::{Devices, Seating, Shared, Size, Sizes};
 use crate::placement::{as_told, fill, no_room, rank, seats, shortest, worth};
 use std::ops::Range;
@@ -334,6 +335,79 @@ pub(super) fn place(
     Ok((runs(&list, &chosen.blocks), times))
 }
 
+/// Seconds of each block. Waiting for each one adds time that the whole graph does not take, so they
+/// add up to that of the whole.
+fn scaled(t: &Times) -> Vec<f64> {
+    let secs = |t: &Option<Duration>| t.map_or(f64::INFINITY, |t| t.as_secs_f64());
+    let all: Vec<f64> = t.blocks.iter().map(secs).collect();
+    let sum: f64 = all.iter().sum();
+    let scale = match t.whole {
+        Some(whole) if sum.is_finite() && sum > 0.0 => whole.as_secs_f64() / sum,
+        _ => 1.0,
+    };
+    all.iter().map(|s| s * scale).collect()
+}
+
+impl Flow {
+    /// The blocks that [`Graph::blocks`] finds in a graph, timed on each device with made-up inputs,
+    /// which come from the first one and whose results go back there. The graph must come from
+    /// [`Graph::specialize`]. [`Session::split`] takes the [`Plan::devices`](crate::flow::Plan::devices)
+    /// of its plans.
+    ///
+    /// A block that fails on a device, or has no room there, cannot go there. An error if one has
+    /// nowhere to go, or if the graph does not run with made-up inputs: if it takes sequences, say.
+    pub fn graph(graph: &Graph, devices: &[Device]) -> Result<Flow> {
+        let fail = |why: &str| Err(Error::Device(why.into()));
+        let blocks = graph.blocks();
+        let sizes = graph.sizes(&blocks);
+        let mut flow = Flow::on(devices, sizes.work)?;
+        flow.home = Some(0);
+        let Some(samples) = Samples::new(graph, &blocks) else {
+            return fail("the graph does not run with made-up inputs, so it cannot be timed");
+        };
+        flow.crosses = blocks.iter().map(|b| b.crosses).collect();
+        flow.crosses.push(samples.leaves);
+        let input = |t: &Item| match t {
+            Item::Tensor(t) => bytes(t.dtype(), t.shape()),
+            _ => 0,
+        };
+        flow.crosses[0] = samples.inputs.iter().map(input).sum();
+        let none = vec![None; blocks.len()];
+        let mut seconds: Vec<Vec<Option<f64>>> = Vec::new();
+        let list = Devices::new(devices.iter().map(|d| (d.clone(), None)))?;
+        for (device, seat) in devices.iter().zip(seats(&list)) {
+            let room = seat.room.map(|room| room.saturating_sub(sizes.work));
+            let alone = fill(&sizes, std::slice::from_ref(&seat)).is_ok();
+            let timed = crate::attempt(|| samples.blocks(device, &sizes, room, seat.exact));
+            seconds.push(match timed.and_then(|r| r) {
+                Ok(times) => {
+                    let whole = alone.then(|| samples.time(&[(device.clone(), 0..blocks.len())]));
+                    let all = scaled(&Times {
+                        device: device.clone(),
+                        blocks: times,
+                        whole: whole.and_then(Result::ok),
+                    });
+                    all.iter().map(|&s| s.is_finite().then_some(s)).collect()
+                }
+                Err(_) => none.clone(),
+            });
+            device.release_memory()?;
+        }
+        for (i, block) in blocks.iter().enumerate() {
+            let seconds: Vec<Option<f64>> = seconds.iter().map(|s| s[i]).collect();
+            if seconds.iter().all(Option::is_none) {
+                return fail(&format!("block {i} runs on none of the devices"));
+            }
+            flow.blocks.push(FlowBlock {
+                weights: block.weights,
+                memory: sizes.of_blocks(i..i + 1, false).max(block.weights),
+                seconds,
+            });
+        }
+        Ok(flow)
+    }
+}
+
 type Chosen = (
     Option<crate::placement::Timed>,
     Option<crate::placement::Timed>,
@@ -348,20 +422,7 @@ fn choose(
     times: &[Times],
     copies: &[(f64, f64)],
 ) -> Chosen {
-    let secs = |t: &Option<Duration>| t.map_or(f64::INFINITY, |t| t.as_secs_f64());
-    // Waiting for each block adds time that the whole graph does not take.
-    let table: Vec<Vec<f64>> = times
-        .iter()
-        .map(|t| {
-            let all: Vec<f64> = t.blocks.iter().map(secs).collect();
-            let sum: f64 = all.iter().sum();
-            let scale = match t.whole {
-                Some(whole) if sum.is_finite() && sum > 0.0 => whole.as_secs_f64() / sum,
-                _ => 1.0,
-            };
-            all.iter().map(|s| s * scale).collect()
-        })
-        .collect();
+    let table: Vec<Vec<f64>> = times.iter().map(scaled).collect();
     // A block with no room counts as on the slowest device, to compare the others.
     let slowest = |b: usize| {
         let all = table.iter().map(|t| t[b]).filter(|s| s.is_finite());
@@ -419,6 +480,8 @@ struct Samples<'a> {
     inputs: Vec<Item>,
     /// What enters each block, on the CPU.
     enter: Vec<Vec<Slot>>,
+    /// Bytes of the outputs of the graph.
+    leaves: usize,
 }
 
 impl<'a> Samples<'a> {
@@ -459,7 +522,9 @@ impl<'a> Samples<'a> {
             }
             enter.push(ins);
         }
+        let output = |&v: &usize| now[v].as_ref().map_or(0, stored);
         Some(Samples {
+            leaves: graph.outputs.iter().map(output).sum(),
             graph,
             blocks,
             inputs: inputs.into_iter().map(Item::Tensor).collect(),
@@ -505,7 +570,7 @@ impl<'a> Samples<'a> {
                 for (b, piece, ins) in &loaded {
                     let begin = Instant::now();
                     let outs = piece.run(ins.clone())?;
-                    device.sync()?;
+                    finish(device, outs.iter().filter_map(|o| Some(&o.val()?.t)))?;
                     let time = begin.elapsed();
                     // What nobody holds may never be computed.
                     drop(outs);
@@ -535,6 +600,15 @@ impl<'a> Samples<'a> {
             });
             result.map(|()| Duration::from_secs_f64(time))
         })?
+    }
+}
+
+/// Bytes of the tensors in a slot.
+fn stored(slot: &Slot) -> usize {
+    match slot {
+        Slot::Tensor(v) => bytes(v.t.dtype(), v.t.shape()),
+        Slot::Sequence(all) => all.iter().map(stored).sum(),
+        Slot::Empty => 0,
     }
 }
 

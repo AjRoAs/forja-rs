@@ -250,6 +250,7 @@ Detalle en su [README](../crates/forja-remote/README.es.md#lo-que-falta).
 - **Sin probar:** dos máquinas con una red de verdad, un servidor en Windows o macOS, y las NPU.
 - **Cifrado:** no lo hay; hace falta un túnel SSH, una VPN o un proxy con TLS.
 - **Medir en reposo**, y contra `burn-remote`.
+- **`Cluster`, `discover` y `group`:** probados en una máquina. Falta una red de verdad. `Flow::measure` no ve una transposición que la CPU de otra máquina deja para después. Un reparto entre procesos de un `Group` no sale de `Flow::best`, que reparte entre dispositivos de un programa.
 
 ## Carga de pesos: lo que no se lee
 

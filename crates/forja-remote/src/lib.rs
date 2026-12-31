@@ -31,6 +31,14 @@
 //! # Ok::<(), forja::Error>(())
 //! ```
 //!
+//! # Several machines
+//!
+//! - [`Cluster`] connects to several servers at once, and measures the ways between their devices.
+//! - [`discover`] finds the servers of the local network that [say so](Server::announce).
+//! - [`group`] joins processes of several machines to train together, as
+//!   [`forja::process::Group`], once each has proved that it knows the token. Nothing here starts
+//!   programs in other machines.
+//!
 //! # Security
 //!
 //! - **It listens on this machine** unless told otherwise, and then it wants a [`Token`]: an address
@@ -43,6 +51,8 @@
 //! - **What arrives is checked** before a device sees it: lengths, geometry, indices and the memory
 //!   that each client takes ([`Limits`]). Clients do not see each other's tensors.
 //! - **A client can keep a device busy.** It is lent: there is no limit of time.
+//! - **Nobody finds a server** that does not [announce itself](Server::announce), and what one says
+//!   of itself is not to be trusted: with a token, [`Host::connect`] finds out.
 //! - **A server connects to others** only if they are in [its list](Server::peer), which is empty
 //!   unless told otherwise. It shows them a permit for one tensor, never the token.
 //! - **Pages of a browser** can connect only from an [allowed origin](Server::origin).
@@ -73,6 +83,12 @@ mod wire;
 #[cfg(not(target_arch = "wasm32"))]
 mod check;
 #[cfg(not(target_arch = "wasm32"))]
+mod cluster;
+#[cfg(not(target_arch = "wasm32"))]
+mod discover;
+#[cfg(not(target_arch = "wasm32"))]
+mod group;
+#[cfg(not(target_arch = "wasm32"))]
 mod loan;
 #[cfg(not(target_arch = "wasm32"))]
 mod server;
@@ -92,6 +108,12 @@ use web as platform;
 
 pub use auth::Token;
 pub use client::{Host, Options};
+#[cfg(not(target_arch = "wasm32"))]
+pub use cluster::Cluster;
+#[cfg(not(target_arch = "wasm32"))]
+pub use discover::{discover, discover_at};
+#[cfg(not(target_arch = "wasm32"))]
+pub use group::{group, group_from_env};
 pub use link::{Operation, Traffic};
 pub use message::Offer;
 #[cfg(not(target_arch = "wasm32"))]

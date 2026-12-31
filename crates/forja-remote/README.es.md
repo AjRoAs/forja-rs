@@ -32,6 +32,7 @@ Lo demás no cambia: tensores, gradientes, optimizadores y `Setup --device` func
 | `Host::operations` | Lo mismo por operación: `MatMul`, `Upload`, `Read`... |
 | `Server::peer`, `--peer` | Los servidores a los que este puede ir a buscar tensores |
 | `Serving::drain` | Deja de aceptar clientes y espera, con un tope, a que los que hay se vayan |
+| `Cluster`, `discover`, `group` | [Varias máquinas](#varias-máquinas) |
 
 ## De un servidor a otro
 
@@ -46,6 +47,20 @@ forja-serve --listen 0.0.0.0:7717 --token-file token --peer gpu-a:7717   # en gp
 - **La dirección es la misma para todos:** la que usa el programa (`remote:gpu-a:0` es `gpu-a:7717`) tiene que servirle también al otro servidor. Con un túnel a `localhost` no coincide, y el tensor pasa por el programa, como sin lista.
 - **Cada copia cuesta un viaje al servidor de origen,** que da un permiso al azar: vale para un tensor, una vez y 120 segundos. Mientras el otro no lo recoge, ocupa sitio del cliente aunque lo haya liberado.
 - Desde el navegador no se usa: no puede esperar el permiso.
+
+## Varias máquinas
+
+```rust
+let opciones = Options::new().token(token);
+let cluster = Cluster::connect(&["gpu-a", "gpu-b:7718"], &opciones)?;
+println!("{cluster}");                               // dispositivos y memoria libre
+let enlaces = cluster.links()?;                      // para `forja::flow`, que elige el reparto
+let grupo = forja_remote::group(rango, 2, "gpu-a:29500", &token)?; // en cada proceso, para entrenar juntos
+```
+
+- **Encontrar servidores:** los que arrancan con `--announce` (`Server::announce`) responden a `discover` en la red local, por IPv4. Solo dicen su dirección, y cualquiera puede responder: el token decide después si es el bueno.
+- **Procesos:** `group` da un `process::Group` cuyos procesos demuestran que conocen el token, y `Group::links` mide la red entre ellos. Tú arrancas el programa en cada máquina: aquí nada lanza programas en otra.
+- **Verlo:** `cargo run --release -p forja-remote --example cluster -- gpu-a gpu-b:7718`. Sin direcciones, usa los servidores que encuentre.
 
 ## Seguridad
 
@@ -107,6 +122,7 @@ target/release/examples/remote_bench cuda:0 --delay 0,1,10 --data data/mnist
 | Navegador: 339 comprobaciones contra un servidor | ✅ Chrome 159 y Firefox 162, con CPU y CUDA |
 | Navegador: una época de MNIST | ✅ Chrome 159 y Firefox 162, con CPU y CUDA |
 | Copia directa entre servidores, con gradientes, permisos y cierre ordenado | ✅ CPU, en una máquina. En GPU, sin probar |
+| Varios servidores a la vez, `group` con intrusos y `discover` | ✅ CPU, en una máquina. En una red de verdad, sin probar |
 | Dos máquinas y una red de verdad | ❌ sin probar |
 | Servidor en Windows y macOS | ❌ sin probar |
 | NPU | ❌ sin probar |

@@ -3,13 +3,16 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use forja::custom::Kernel;
+use forja::flow::{Flow, Goal, Part, weights};
+use forja::links::{Links, Route};
 use forja::nn::{Conv2d, Linear, Module, Param, scoped};
 use forja::optim::AdamW;
 use forja::parallel::DataParallel;
+use forja::stream::Stream;
 use forja::{DType, Device, Error, Rng, Sharding, Tensor, attempt, no_grad};
-use forja_remote::{Access, Event, Host, Limits, Options, Server, Serving, Token};
+use forja_remote::{Access, Cluster, Event, Host, Limits, Options, Server, Serving, Token, discover_at, group};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -447,7 +450,7 @@ fn nobody_waits_for_a_server_that_is_gone() {
         assert!(e.contains("no server at 127.0.0.1:1"), "{e}");
     });
     before_long("a server that says nothing", || {
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
         let options = Options::new().patience(Duration::from_millis(200));
         assert!(Host::connect(&silent.local_addr().unwrap().to_string(), &options).is_err());
     });
@@ -526,7 +529,7 @@ fn between_devices_of_a_server_tensors_do_not_travel() {
 
 /// Two servers on this machine, each in the list of the other one or not.
 fn neighbours(listed: bool) -> [(Serving, Host); 2] {
-    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let free = || TcpListener::bind("127.0.0.1:0").unwrap();
     // Both at once, or they could be the same.
     let ports = [free(), free()].map(|l| l.local_addr().unwrap().to_string());
     let device = Device::open(&ids()[0]).unwrap();
@@ -771,4 +774,144 @@ fn host_address(host: &Host) -> String {
         .next()
         .unwrap()
         .to_string()
+}
+
+#[test]
+fn links_of_devices_of_other_machines() {
+    let cpus = || Server::new([Device::cpu()]).unwrap();
+    let (_a, _first, near) = on_cpu();
+    // The second server may bring tensors from the first, and not the other way around.
+    let (_b, second) = serve(cpus().peer(&_a.address().to_string()));
+    let far = second.device("0").unwrap();
+    assert!(near.is_peer(&far) && !far.is_peer(&near) && !near.is_peer(&Device::cpu()));
+    let links = Links::measure(&[Device::cpu(), near, far]).unwrap();
+    let route = |a, b| links.between(a, b).unwrap().route;
+    assert_eq!([route(0, 1), route(1, 2)], [Route::Direct; 2]);
+    assert_eq!(route(2, 1), Route::Host);
+}
+
+/// An address of this machine that nobody listens at.
+fn free_address() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+#[test]
+fn a_cluster_has_the_devices_of_its_machines() {
+    let guarded = || {
+        let server = Server::new([Device::cpu()]).unwrap().token(token());
+        server.listen("127.0.0.1:0").unwrap()
+    };
+    let servers = [guarded(), guarded()];
+    let addresses = servers.each_ref().map(|s| s.address().to_string());
+    let options = Options::new().token(token());
+    let cluster = Cluster::connect(&addresses, &options).unwrap();
+    assert!(cluster.hosts().map(|(a, _)| a).eq(addresses.iter().map(String::as_str)));
+    let devices = cluster.devices();
+    assert!(devices.len() == 2 && devices[0] != devices[1]);
+    let shown = cluster.to_string();
+    assert!(addresses.iter().all(|a| shown.contains(a)) && shown.contains("GiB free"), "{shown}");
+
+    // From the links to a model that runs where the plan says.
+    let links = cluster.links().unwrap();
+    assert_eq!(links.devices().len(), 3);
+    let x = Tensor::ones(&[2, 8], &Device::cpu());
+    let layer = |i: usize, d: &Device| Linear::new(8, 8, true, &mut Rng::new(i as u64), d);
+    let mut flow = Flow::measure(links.devices(), std::slice::from_ref(&x), 2, |i, d| {
+        let layer = layer(i, d);
+        Ok(Part::new(weights(&layer), move |x| vec![layer.forward(&x[0])]))
+    })
+    .unwrap();
+    // Each block only runs on one machine.
+    for (i, b) in flow.blocks.iter_mut().enumerate() {
+        b.seconds.iter_mut().enumerate().for_each(|(d, s)| *s = s.filter(|_| d == i + 1));
+    }
+    let plan = flow.best(&links, Goal::Latency).unwrap();
+    let mut y = x.clone();
+    for stage in &plan.stages {
+        for i in stage.blocks.clone() {
+            y = layer(i, &stage.device).forward(&y.to_device(&stage.device));
+        }
+    }
+    assert_eq!((plan.stages.len(), y.device()), (2, &devices[1]));
+    let here = layer(1, &Device::cpu()).forward(&layer(0, &Device::cpu()).forward(&x));
+    assert_eq!(y.to_vec(), here.to_vec());
+
+    // Cut in pieces on the way through the program, from one machine to the other.
+    let x = Tensor::randn(&[1000, 7], &mut Rng::new(3), &devices[0]);
+    let way = Stream::to(&devices[1]).through([Device::cpu()]).piece(4096);
+    assert_eq!(way.send(std::slice::from_ref(&x))[0].to_vec(), x.to_vec());
+
+    let twice = [&addresses[0], &addresses[0]];
+    assert!(Cluster::connect(&twice, &options).unwrap_err().to_string().contains("twice"));
+    assert!(Cluster::connect(&addresses, &Options::new()).is_err());
+    assert!(Cluster::connect(&[free_address()], &options).is_err());
+}
+
+#[test]
+fn only_who_knows_the_token_joins_a_group() {
+    before_long("a group with strangers", || {
+        let address = free_address();
+        let join = |rank: usize, token: Token| {
+            let address = address.clone();
+            std::thread::spawn(move || group(rank, 3, &address, &token))
+        };
+        let first = join(0, token());
+        let connect = || loop {
+            match TcpStream::connect(&address) {
+                Ok(stream) => return stream,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        // One that says nonsense, one that leaves, and one with another token.
+        let mut stranger = connect();
+        stranger.write_all(&[7; 200]).unwrap();
+        drop(connect());
+        let wrong = join(1, Token::new("not the same secret").unwrap());
+        assert!(wrong.join().unwrap().is_err());
+        // Those who should come still can.
+        let groups = [first, join(1, token()), join(2, token())];
+        let groups = groups.map(|g| g.join().unwrap().unwrap());
+        let tables: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = groups
+                .iter()
+                .map(|g| {
+                    s.spawn(|| {
+                        let links = g.links().unwrap();
+                        // And it still works after measuring.
+                        assert_eq!(g.sum(&[g.rank() as u64]).unwrap(), [3]);
+                        links
+                    })
+                })
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(tables[0] == tables[1] && tables[1] == tables[2]);
+        for (from, row) in tables[0].iter().enumerate() {
+            for (to, link) in row.iter().enumerate() {
+                assert_eq!(link.is_none(), from == to);
+                assert!(link.as_ref().is_none_or(|l| l.route == Route::Network && l.bandwidth > 0.0));
+            }
+        }
+    });
+}
+
+#[test]
+fn servers_are_found_only_if_they_say_so() {
+    let wait = Duration::from_millis(600);
+    let server = || Server::new([Device::cpu()]).unwrap();
+    let hidden = server().listen("127.0.0.1:0").unwrap();
+    assert!(discover_at(&hidden.address().to_string(), wait).unwrap().is_empty());
+    let open = server().announce().listen("127.0.0.1:0").unwrap();
+    let address = open.address().to_string();
+    // What is not a question gets no answer, and does no harm.
+    let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+    other.set_read_timeout(Some(wait)).unwrap();
+    for bad in [&[][..], &[0; 40], &[1; 2000], b"\x00forja\r\nfind"] {
+        other.send_to(bad, &address).unwrap();
+    }
+    assert!(other.recv_from(&mut [0; 100]).is_err());
+    assert_eq!(discover_at(&address, wait).unwrap(), std::slice::from_ref(&address));
+    drop(open);
+    assert!(discover_at(&address, wait).unwrap_or_default().is_empty());
 }

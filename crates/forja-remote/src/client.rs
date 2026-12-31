@@ -356,14 +356,18 @@ impl Remote {
 }
 
 impl Remote {
+    /// Whether the server of this device takes tensors from that of the other by itself.
+    fn fetches(&self, other: &Remote) -> bool {
+        // A browser cannot wait for the permit.
+        !cfg!(target_arch = "wasm32") && self.link.peers.contains(&other.link.address)
+    }
     /// A tensor of another server, brought by this one if it is allowed to connect there. It costs a
     /// trip to the other one, for the permit.
     fn fetch(&self, other: &Remote, id: u64, words: usize) -> Option<Buf> {
-        let address = &other.link.address;
-        // A browser cannot wait for the permit.
-        if cfg!(target_arch = "wasm32") || !self.link.peers.contains(address) {
+        if !self.fetches(other) {
             return None;
         }
+        let address = &other.link.address;
         let device = other.device;
         let permit = match other.answer(|ask| Request::Lend { device, id, words, ask }) {
             Ok(Reply::Permit { permit, .. }) => permit,
@@ -503,6 +507,10 @@ impl Backend for Remote {
             to,
         }));
         Some(self.held(to))
+    }
+    fn reaches(&self, from: &Device) -> bool {
+        let other: Option<&Remote> = from.backend().as_any().and_then(|a| a.downcast_ref());
+        other.is_some_and(|o| Arc::ptr_eq(&self.link, &o.link) || self.fetches(o))
     }
 
     fn cast(&self, a: &Buf, from: DType, to: DType, len: usize) -> Buf {
@@ -901,6 +909,9 @@ impl Backend for Remote {
     fn gated_delta(&self, qkv: [&Buf; 3], gates: [&Buf; 2], state: &Buf, d: Delta) -> Option<Buf> {
         let ([q, k, v], [decay, gain]) = (qkv, gates);
         self.ask(&[q, k, v, decay, gain, state], Call::GatedDelta { d })
+    }
+    fn selective_scan(&self, [u, delta, b, c]: [&Buf; 4], a: &Buf, state: &Buf, s: Selective) -> Option<Buf> {
+        self.ask(&[u, delta, b, c, a, state], Call::SelectiveScan { s })
     }
     /// By name: the kernels of forja and those that the server knows. The code goes only to a
     /// server that takes it, the first time.
