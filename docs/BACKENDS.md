@@ -772,7 +772,7 @@ En los demás casos, y en ARM y WebAssembly, los de coma flotante van por `gemm`
 Con pesos cuantizados, la CPU redondea las activaciones a 8 bits por grupo. También lo hace cuando XDNA le deja un producto pequeño. La escala conserva los NaN: una activación no finita da resultados no finitos en su fila sin cambiar las otras (`what_is_not_finite_stays_in_its_row`).
 
 - **Con una fila manda abrir los pesos:** `gf2p8affine` saca un campo de bits en un paso, y las rejillas de `IQ2_XXS`, `IQ3_XXS` e `IQ3_S` se leen de registros con `vpermi2b`, sin una lectura por punto. Las de `IQ2_XS`, `IQ2_S`, `IQ1_S` e `IQ1_M`, con números de 9 a 11 bits, se leen de una tabla en memoria.
-- **Sin VBMI ni GFNI** se piden los pesos 2 KiB antes de usarlos: con una fila, el procesador no los adelantaba lo bastante. Escribir va de 1,05 a 1,3 veces llama.cpp en un Cascade Lake ([medidas](https://github.com/ajroas/inferllm-rs/blob/main/docs/RESULTADOS.md)). El camino de Zen 4 no lleva esa petición: no se ha medido.
+- **Sin VBMI ni GFNI** se piden los pesos 2 KiB antes de usarlos: con una fila, el procesador no los adelantaba lo bastante. Escribir va de 1,05 a 1,3 veces llama.cpp en un Cascade Lake ([medidas](https://github.com/ajroas/inferllm-rs/blob/main/docs/RESULTADOS.md)). El camino de Zen 4 no lleva esa petición: no se ha medido. Los pesos `f16`, `bf16` y `f32` sí, en todos los AVX-512.
 - **`bf16` no pierde precisión:** ggml redondea también las activaciones a `bf16` para usar AVX512-BF16, y su resultado se aparta 2e-3 del exacto. Aquí las activaciones siguen en `f32`.
 - **Al tocar `cpu_wide_dots.rs`:** nada de cierres dentro de iteradores (`for_each`, `map`): si se compilan aparte pierden el juego de instrucciones, y cada una pasa a ser una llamada (13 veces más lento).
 
@@ -1015,6 +1015,8 @@ let s = Session::split(&g, &Devices::parse("20@cuda:0+cpu")?)?; // s.parts() dic
 - **8 bits:** la CPU junta operaciones enteras y las GPU no, así que un modelo QDQ repartido da valores entre los de una y otra. En `mobilenetv2-12-qdq` la CPU sola ya se separa 1,9 (de 14,7) de la referencia sin optimizar, y repartido también.
 
 **Redes distintas a la vez: `Setup::part` y `parallel::stage`.** `stage` ejecuta cada red en su hilo y pasa los resultados en orden: mientras la segunda trabaja con un elemento, la primera prepara el siguiente. Con un solo elemento no hay nada que solapar. Una red que no se puede cortar pide `Setup::whole`, que rechaza `cuda:0+cpu`.
+
+**Una parte de cada bloque en la CPU: `Blocks::apart`.** Los pesos que señala (en un modelo de expertos, los expertos) calculan en la CPU, desde su archivo, y el resto del bloque sigue en la GPU. Se dice en cuántos bloques, los primeros. Con `None` y `cuda:0+cpu` salen los justos para que lo demás quepa en la GPU, y si ni así cabe, van también bloques enteros a la CPU. Con `auto` hay que decir el número. Probado con Vulkan por software (llvmpipe): los resultados son los mismos, pero la velocidad en una GPU de verdad no se ha medido.
 
 **Cuándo compensa.** Para meter un modelo que no cabe, siempre que la alternativa sea la CPU sola. Si cabe en la GPU rápida, cortarlo lo hace más lento: los bloques van uno detrás de otro y manda el dispositivo lento. [Tiempos](COMPARATIVA.md#un-modelo-repartido).
 

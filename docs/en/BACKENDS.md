@@ -772,7 +772,7 @@ In the other cases, and on ARM and WebAssembly, the floating-point ones go throu
 With quantized weights, the CPU rounds the activations to 8 bits per group. It also does so when XDNA leaves it a small product. The scale preserves NaNs: a non-finite activation gives non-finite results in its row without changing the others (`what_is_not_finite_stays_in_its_row`).
 
 - **With one row, unpacking the weights dominates:** `gf2p8affine` extracts a bit field in one step, and the lattices of `IQ2_XXS`, `IQ3_XXS` and `IQ3_S` are read from registers with `vpermi2b`, without one read per point. Those of `IQ2_XS`, `IQ2_S`, `IQ1_S` and `IQ1_M`, with numbers of 9 to 11 bits, are read from a table in memory.
-- **Without VBMI or GFNI** the weights are requested 2 KiB before they are used: with one row, the processor did not fetch them early enough. Writing runs at 1.05 to 1.3 times llama.cpp on a Cascade Lake ([measurements](https://github.com/ajroas/inferllm-rs/blob/main/docs/RESULTADOS.md), in Spanish). The Zen 4 path has no such request: it has not been measured.
+- **Without VBMI or GFNI** the weights are requested 2 KiB before they are used: with one row, the processor did not fetch them early enough. Writing runs at 1.05 to 1.3 times llama.cpp on a Cascade Lake ([measurements](https://github.com/ajroas/inferllm-rs/blob/main/docs/RESULTADOS.md), in Spanish). The Zen 4 path has no such request: it has not been measured. The `f16`, `bf16` and `f32` weights do, on every AVX-512.
 - **`bf16` loses no precision:** ggml also rounds the activations to `bf16` to use AVX512-BF16, and its result deviates 2e-3 from the exact one. Here the activations stay in `f32`.
 - **When touching `cpu_wide_dots.rs`:** no closures inside iterators (`for_each`, `map`): if they are compiled separately they lose the instruction set, and each one becomes a call (13 times slower).
 
@@ -1015,6 +1015,8 @@ let s = Session::split(&g, &Devices::parse("20@cuda:0+cpu")?)?; // s.parts() say
 - **8 bits:** the CPU fuses integer operations and the GPUs do not, so a split QDQ model gives values between those of one and the other. In `mobilenetv2-12-qdq` the CPU alone already deviates by 1.9 (out of 14.7) from the unoptimized reference, and so does the split one.
 
 **Different networks at once: `Setup::part` and `parallel::stage`.** `stage` runs each network in its own thread and passes the results in order: while the second works on one item, the first prepares the next. With a single item there is nothing to overlap. A network that cannot be cut asks for `Setup::whole`, which rejects `cuda:0+cpu`.
+
+**A part of each block on the CPU: `Blocks::apart`.** The weights that it points at (in a model of experts, the experts) compute on the CPU, from their file, and the rest of the block stays on the GPU. You say in how many blocks, the first ones. With `None` and `cuda:0+cpu`, only as many leave as needed for the rest to fit on the GPU, and if it does not fit even then, whole blocks go to the CPU too. With `auto` the number has to be given. Tested with a software Vulkan (llvmpipe): the results are the same, but the speed on a real GPU has not been measured.
 
 **When it pays.** To fit a model that does not fit, whenever the alternative is the CPU alone. If it fits on the fast GPU, cutting it makes it slower: the blocks run one after another and the slow device sets the pace. [Timings](COMPARATIVA.md#a-split-model).
 
