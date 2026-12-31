@@ -525,6 +525,46 @@ fn a_cache_goes_to_the_host_and_back() {
     }
 }
 
+/// Several positions of a sequence in a step of a pool are those of as many steps, also when they need more room.
+#[test]
+fn several_positions_in_a_step_are_those_of_several_steps() {
+    let causal = AttentionOptions::causal();
+    let capped = AttentionOptions { softcap: Some(5.0), ..causal };
+    let shapes = [(4, 2, 16, causal), (3, 3, 30, causal), (6, 1, 64, AttentionOptions { window: Some(3), ..causal }), (2, 1, 32, capped)];
+    for ((heads, kv, d, options), dtype) in shapes.into_iter().flat_map(|s| [(s, DType::F32), (s, DType::F16)]) {
+        for dev in devices() {
+            let mut rng = Rng::new(5);
+            let mut rows = |heads: usize, n: usize| Tensor::randn(&[1, heads, n, d], &mut rng, &Device::cpu()).to_device(&dev);
+            let start = [50, 62].map(|len| {
+                let mut c = KvCache::with_dtype(dtype);
+                c.append(&rows(kv, len), &rows(kv, len));
+                c
+            });
+            let mut pools = [KvPool::new(), KvPool::new()];
+            let ids = start.each_ref().map(|c| pools.each_mut().map(|p| p.insert(std::slice::from_ref(c)))[0]);
+            for order in [&[0, 1, 1, 0, 1, 1][..], &[1], &[1; 90], &[0, 1]] {
+                let n = order.len();
+                let order: Vec<usize> = order.iter().map(|&i| ids[i]).collect();
+                let (q, k, v) = (rows(heads, n), rows(kv, n), rows(kv, n));
+                let mut step = pools[0].step(&order);
+                let positions: Vec<usize> = step.positions().collect();
+                let flat = |t: &Tensor| t.permute(&[0, 2, 1, 3]).reshape(&[n, t.shape()[1] * d]);
+                let (fq, fk, fv) = (flat(&q), flat(&k), flat(&v));
+                let p = Projected { q: &fq, k: &fk, v: &fv, heads, kv_heads: kv, biases: None, norms: None, rope: None, rotate_first: false };
+                let got = pools[0].attention_of(0, &mut step, &p, &options);
+                for (i, &id) in order.iter().enumerate() {
+                    let one = |t: &Tensor| t.narrow(2, i, 1);
+                    let mut step = pools[1].step(&[id]);
+                    assert_eq!(step.positions().next(), Some(positions[i]));
+                    let want = pools[1].attention(0, &mut step, &one(&q), &one(&k), &one(&v), &options);
+                    let e = error(&got.narrow(0, i, 1).to_vec(), &want.to_vec());
+                    assert!(e < 3e-6, "{heads} {kv} {d} {options:?} {dtype:?} on {}, {i} of {n}: {e}", dev.name());
+                }
+            }
+        }
+    }
+}
+
 /// Sequences that come, grow and leave in a pool get what each one gets from caches of its own.
 #[test]
 fn a_pool_gives_what_each_cache_gives() {

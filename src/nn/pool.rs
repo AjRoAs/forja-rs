@@ -55,6 +55,8 @@ pub struct PoolStep {
     /// The same on each device of the layers, for all the positions, and for those that a window
     /// lets see.
     on: Vec<(Device, Option<usize>, Tensor)>,
+    /// Whether a sequence has several positions, so that some see the rows of others.
+    several: bool,
 }
 
 impl PoolStep {
@@ -289,17 +291,18 @@ impl KvPool {
         self.moving = None;
     }
 
-    /// Adds a position to each of these sequences, all different. [`KvPool::attention`] must then
-    /// run once for every layer.
+    /// Adds a position to each of these sequences: one after another to a sequence that is there several times, each
+    /// of which sees those before. [`KvPool::attention`] must then run once for every layer.
     pub fn step(&mut self, ids: &[usize]) -> PoolStep {
         self.settle();
         let mut rooms = self.rooms();
         let mut full = false;
-        for (i, &id) in ids.iter().enumerate() {
-            assert!(!ids[..i].contains(&id), "sequence {id} twice in a step");
+        let mut more = vec![0; rooms.len()];
+        for &id in ids {
             let s = self.stretch(id);
-            if s.len == s.room {
-                rooms[id] = Some(s.room + s.room / 2);
+            more[id] += 1;
+            if s.len + more[id] > s.room {
+                rooms[id] = Some((s.room + s.room / 2).max(s.len + more[id]));
                 full = true;
             }
         }
@@ -312,14 +315,15 @@ impl KvPool {
             s.len += 1;
             [s.base, s.len]
         };
-        PoolStep { at: ids.iter().map(&mut one).collect(), on: Vec::new() }
+        PoolStep { at: ids.iter().map(&mut one).collect(), on: Vec::new(), several: more.iter().any(|&n| n > 1) }
     }
 
     /// [`KvPool::attention`] from what the products give, as `[n, heads * head]`.
     pub fn attention_of(&mut self, layer: usize, step: &mut PoolStep, p: &Projected, o: &AttentionOptions) -> Tensor {
         let n = step.at.len();
         assert!(p.q.shape()[0] == n && p.k.shape()[0] == n, "{n} sequences in the step, queries {:?}", p.q.shape());
-        if o.softcap.is_none() {
+        // In one launch nobody can see the rows that the others write.
+        if o.softcap.is_none() && !step.several {
             // The new row is the last one with a window and without.
             let at = step.tensor(p.q.device(), o.window);
             let [k, v] = &mut self.layers[layer];
