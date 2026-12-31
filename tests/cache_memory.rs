@@ -141,8 +141,10 @@ fn without_memory_what_was_held_stays() {
                 ids.iter().zip(&held).for_each(|(&id, h)| pool.truncate(id, h[0][0].len() / heads / d));
                 check(&pool, &ids, "after the cut");
                 let mut stay = ids.clone();
-                if others > 0 && extra as usize / (layer / 8) % 3 > 0 {
-                    pool.remove(stay.remove(extra as usize / (layer / 8) % 3 - 1));
+                // Neither, the first one or the second.
+                match extra as usize / (layer / 8) % 3 {
+                    which @ 1.. if others > 0 => pool.remove(stay.remove(which - 1)),
+                    _ => {}
                 }
                 check(&pool, &stay, "with those that stay");
                 pool.trim();
