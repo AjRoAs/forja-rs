@@ -572,7 +572,7 @@ pub(super) fn selective_scan(udbc: [&[f32]; 4], a: &[f32], state: &[f32], s: Sel
         selective_best(udbc, &a[first * n..][..count * n], h, &y, [first, dim, n]);
     };
     // An exponential takes as long as several products.
-    if 8 * batch * time * size < SERIAL {
+    if 32 * batch * time * size < SERIAL {
         (0..batch * parts).for_each(task);
     } else {
         threads::run(batch * parts, task);

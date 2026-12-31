@@ -947,11 +947,14 @@ pub(super) fn quantized(dtype: DType, a: &[f32], w: &[u8], [m, k, n]: [usize; 3]
         run = x86::rows_vnni;
         if wide_dots::detected() {
             run = |job, _, r0, r1| unsafe { wide_dots::rows(job, r0, r1) };
+        } else if wide_dots::older(dtype) {
+            run = |job, _, r0, r1| unsafe { wide_dots::rows_older(job, r0, r1) };
         }
     } else if x86::has_avx2() {
         run = x86::rows_avx2;
     }
-    let step = (SERIAL / (m * k).max(1)).clamp(4, 256);
+    // About 3 us each: the threads end the loop at nearly the same time.
+    let step = (SERIAL / 4 / (m * k).max(1)).clamp(4, 256);
     for_tasks(
         n.div_ceil(step),
         m * k * n < SERIAL,
@@ -1043,6 +1046,10 @@ mod tests {
                     let run = |job: &Job| unsafe { x86::rows_vnni(job, &mut blocks(), 0, n) };
                     others.push(("VNNI", product(&run)));
                     others.push(("VNNI in bands", product(&|job| x86::bands(job, false))));
+                }
+                if wide_dots::older(dtype) {
+                    let run = |job: &Job| unsafe { wide_dots::rows_older(job, 0, n) };
+                    others.push(("AVX-512 without VBMI", product(&run)));
                 }
                 if wide_dots::detected() {
                     let run = |job: &Job| unsafe { wide_dots::rows(job, 0, n) };
