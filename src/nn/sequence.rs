@@ -255,6 +255,9 @@ impl Projected<'_> {
 /// are written after the last ones along `time`, into room kept for them, so that a step does not
 /// copy the ones before. The cache holds values without autograd history. A clone shares the data
 /// until one of the two grows.
+///
+/// If the memory ends while it takes new positions, inside [`attempt`](crate::attempt), the ones it had stay:
+/// [`KvCache::truncate`] to their number takes out what some layers may have added.
 #[derive(Clone, Debug, Default)]
 pub struct KvCache {
     /// `[..., room, head]`, of which `len` rows count.
@@ -307,57 +310,49 @@ impl KvCache {
         self.len == 0
     }
 
-    /// Stores `new` after the `len` rows that count of `slot`.
-    fn put(&mut self, slot: Option<Tensor>, new: &Tensor) -> Tensor {
+    /// Stores `new` after the `len` rows that count of `slot`, which keeps them if the memory ends halfway.
+    /// Room is made for `least` rows, if that is enough.
+    fn put(&mut self, slot: usize, new: &Tensor, least: usize) {
         let new = match self.dtype {
             Some(d) => new.detach().to_dtype(d),
             None => new.detach(),
         };
-        let r = new.rank();
-        let need = self.len + new.shape()[r - 2];
-        let mut old = match slot {
-            Some(old) => {
-                let (a, b) = (old.shape(), new.shape());
-                assert!(
-                    a.len() == r && a[..r - 2] == b[..r - 2] && a[r - 1] == b[r - 1],
-                    "cache of {a:?} cannot take {b:?}"
-                );
-                Some(old)
+        let (r, len) = (new.rank(), self.len);
+        let need = len + new.shape()[r - 2];
+        let old = if slot == 0 { &mut self.k } else { &mut self.v };
+        if let Some(t) = old {
+            let (a, b) = (t.shape(), new.shape());
+            assert!(
+                a.len() == r && a[..r - 2] == b[..r - 2] && a[r - 1] == b[r - 1],
+                "cache of {a:?} cannot take {b:?}"
+            );
+            if need <= a[r - 2] && !self.fixed && t.write_rows(len, &new) {
+                return;
             }
-            None => None,
-        };
-        let room = old.as_ref().map_or(0, |t| t.shape()[r - 2]);
-        if let Some(t) = &mut old
-            && need <= room
-            && !self.fixed
-            && t.write_rows(self.len, &new)
-        {
-            return old.unwrap();
         }
         // Full, or shared with a clone.
-        let old = old.filter(|_| self.len > 0).map(|t| t.rows(0, self.len));
+        let least = least.max(self.room).max(old.as_ref().map_or(0, |t| t.shape()[r - 2]));
+        // Without its room while there is another.
+        *old = old.take_if(|_| len > 0).map(|t| t.rows(0, len));
         if !self.fixed {
-            let room = if need <= room.max(self.room) {
-                room.max(self.room)
-            } else {
-                (2 * need).max(64)
-            };
+            let room = if need <= least { least } else { (2 * need).max(64) };
             if let Some(mut t) = old.as_ref().unwrap_or(&new).with_room(room)
-                && (old.is_none() || t.write_rows(self.len, &new))
+                && (old.is_none() || t.write_rows(len, &new))
             {
-                return t;
+                *old = Some(t);
+                return;
             }
             self.fixed = true;
         }
-        old.map_or(new.clone(), |old| Tensor::cat(&[&old, &new], -2))
+        *old = Some(old.as_ref().map_or(new.clone(), |old| Tensor::cat(&[old, &new], -2)));
     }
 
     fn push(&mut self, k: &Tensor, v: &Tensor) {
         let time = |t: &Tensor| t.shape()[t.rank() - 2];
         assert_eq!(time(k), time(v), "keys and values of different lengths");
-        let (old_k, old_v) = (self.k.take(), self.v.take());
-        self.k = Some(self.put(old_k, k));
-        self.v = Some(self.put(old_v, v));
+        // Both with the same room, also after a time when the memory ended between them.
+        self.put(0, k, self.v.as_ref().map_or(0, time));
+        self.put(1, v, self.k.as_ref().map_or(0, time));
         self.len += time(k);
     }
 
@@ -452,12 +447,15 @@ impl KvCache {
         if !plain || self.fixed || !p.q.device().0.attends_prompts(n, d, dtype) {
             return None;
         }
+        let room = |t: &Option<Tensor>| t.as_ref().map_or(0, |t| t.shape()[2]);
+        let least = room(&self.k).max(room(&self.v)).max(self.room);
         for slot in [&mut self.k, &mut self.v] {
-            let room = slot.as_ref().map_or(0, |t| t.shape()[2]);
-            if room < need {
-                let room = if need <= self.room { self.room } else { (2 * need).max(64) };
-                *slot = Some(match slot.take().filter(|_| self.len > 0) {
-                    Some(t) => t.rows(0, self.len).with_room(room)?,
+            if room(slot) < need {
+                let room = if need <= least { least } else { (2 * need).max(64) };
+                // If the memory ends, the rows without room stay.
+                *slot = slot.take_if(|_| self.len > 0).map(|t| t.rows(0, self.len));
+                *slot = Some(match slot {
+                    Some(t) => t.with_room(room)?,
                     None => Tensor::zero_bits(&[1, p.kv_heads, room, d], dtype, p.q.device()),
                 });
             }
