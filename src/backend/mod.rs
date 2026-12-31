@@ -1124,6 +1124,10 @@ pub trait Backend: Send + Sync {
     fn receive(&self, _from: &crate::Device, _a: &Buf, _words: usize) -> Option<Buf> {
         None
     }
+    /// Whether [`Backend::receive`] has such a way from this device.
+    fn reaches(&self, _from: &crate::Device) -> bool {
+        false
+    }
     /// Several [`Backend::download`]s, with a single wait where the backend can.
     fn download_many(&self, parts: &[(&Buf, usize)]) -> Vec<Vec<u32>> {
         parts.iter().map(|&(a, words)| self.download(a, words)).collect()

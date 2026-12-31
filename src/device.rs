@@ -484,13 +484,14 @@ impl Device {
         self.0.as_any()?.downcast_ref()
     }
 
-    /// Whether tensors go between the two without passing through the memory of the program.
+    /// Whether tensors go from this one to the other without passing through the memory of the
+    /// program.
     pub fn is_peer(&self, other: &Device) -> bool {
         #[cfg(feature = "native")]
         if let (Some(a), Some(b)) = (self.native(), other.native()) {
             return a.is_peer(b);
         }
-        self == other
+        self == other || other.0.reaches(self)
     }
 
     /// A device on a backend written outside forja, or on a `wgpu` device that the program opened:

@@ -145,6 +145,8 @@ pub mod graph;
 #[cfg(feature = "std")]
 mod hardware;
 pub mod io;
+#[cfg(feature = "std")]
+pub mod links;
 pub mod nn;
 pub mod optim;
 #[cfg(feature = "std")]
