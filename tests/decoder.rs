@@ -487,6 +487,44 @@ fn gated_delta_matches_plain_loops() {
     }
 }
 
+/// A cache that goes to the host and comes back goes on as one that stayed, from the pool as well.
+#[test]
+fn a_cache_goes_to_the_host_and_back() {
+    let cpu = Device::cpu();
+    let o = AttentionOptions::causal();
+    for (dtype, dev) in [DType::F32, DType::F16].into_iter().flat_map(|t| devices().into_iter().map(move |d| (t, d))) {
+        let mut rng = Rng::new(3);
+        let mut rows = |n: usize| Tensor::randn(&[1, 2, n, 16], &mut rng, &cpu).to_device(&dev);
+        let mut stays = KvCache::with_dtype(dtype);
+        stays.append(&rows(70), &rows(70));
+        // Another one first, so that its rows do not start the pool.
+        let mut pool = KvPool::new();
+        pool.insert(&[stays.clone()]);
+        let id = pool.insert(&[stays.clone()]);
+        let bytes = 2 * 2 * 16 * dtype.bytes(1);
+        assert_eq!((stays.bytes(), pool.bytes(id), KvCache::new().bytes()), (70 * bytes, 70 * bytes, 0));
+        assert!(KvCache::new().to_device(&cpu).is_empty());
+        stays.truncate(65);
+        let hosted = [stays.to_device(&cpu), pool.get_on(id, 65, &cpu).remove(0)];
+        let (q, k, v) = (rows(3), rows(3), rows(3));
+        let bits = |c: &KvCache| {
+            let (k, v) = c.get().unwrap();
+            [k, v].map(|t| t.to_dtype(DType::F32).to_vec())
+        };
+        let mut back = hosted.each_ref().map(|c| c.to_device(&dev));
+        let want = stays.attention_with(&q, &k, &v, &o).to_vec();
+        for (hosted, back) in hosted.iter().zip(&mut back) {
+            assert_eq!((hosted.len(), hosted.bytes()), (65, 65 * bytes));
+            assert_eq!(hosted.get().unwrap().0.device(), &cpu);
+            assert!(back.attention_with(&q, &k, &v, &o).to_vec() == want, "{dtype:?} on {}", dev.name());
+            assert!(bits(back) == bits(&stays));
+            // What is on the host is still what it was.
+            assert_eq!(hosted.len(), 65);
+            assert!(bits(hosted)[0] == stays.get().unwrap().0.narrow(2, 0, 65).to_dtype(DType::F32).to_vec());
+        }
+    }
+}
+
 /// Sequences that come, grow and leave in a pool get what each one gets from caches of its own.
 #[test]
 fn a_pool_gives_what_each_cache_gives() {

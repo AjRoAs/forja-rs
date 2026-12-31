@@ -270,6 +270,11 @@ pub struct KvCache {
     pub dtype: Option<DType>,
 }
 
+/// Of a position in `[..., room, head]`.
+pub(super) fn row_bytes(t: &Tensor) -> usize {
+    t.dtype().bytes(t.len() / t.shape()[t.rank() - 2])
+}
+
 impl KvCache {
     /// A cache without positions. It takes its shape and device from the first keys.
     pub fn new() -> KvCache {
@@ -467,6 +472,20 @@ impl KvCache {
     pub fn get(&self) -> Option<(Tensor, Tensor)> {
         let rows = |t: &Option<Tensor>| Some(t.as_ref()?.rows(0, self.len));
         Some((rows(&self.k)?, rows(&self.v)?))
+    }
+
+    /// A copy of the positions held on another device, without the room for more: to keep on the host a
+    /// sequence that nobody continues now, and to bring it back.
+    pub fn to_device(&self, device: &Device) -> KvCache {
+        let Some((k, v)) = self.get() else { return self.clone() };
+        let (k, v) = (Some(k.to_device(device)), Some(v.to_device(device)));
+        KvCache { k, v, fixed: false, ..self.clone() }
+    }
+
+    /// Bytes of the positions held, which [`KvCache::to_device`] copies. There is room for more in the
+    /// memory that the cache takes.
+    pub fn bytes(&self) -> usize {
+        [&self.k, &self.v].into_iter().flatten().map(|t| row_bytes(t) * self.len).sum()
     }
 
     /// Keeps the first `len` positions, to go back after a rejected guess or to reuse a prefix.

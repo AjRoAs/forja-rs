@@ -1,6 +1,7 @@
 //! Keys and values of several sequences in the same tensors, so that a step which adds one position
 //! to each of them takes as many operations as a step of a single one.
 
+use super::sequence::row_bytes;
 use super::{AttentionOptions, KvCache, Projected, attention_with};
 use crate::backend::Places;
 use crate::{Device, Tensor};
@@ -159,9 +160,25 @@ impl KvPool {
 
     /// A copy of the first `len` positions of a sequence, with a cache for each layer.
     pub fn get(&self, id: usize, len: usize) -> Vec<KvCache> {
+        self.copies(id, len, |t| t)
+    }
+
+    /// [`KvPool::get`] on another device, a layer at a time: the device of the pool only needs memory
+    /// for the copy of one.
+    pub fn get_on(&self, id: usize, len: usize, device: &Device) -> Vec<KvCache> {
+        self.copies(id, len, |t| t.to_device(device))
+    }
+
+    fn copies(&self, id: usize, len: usize, to: impl Fn(Tensor) -> Tensor) -> Vec<KvCache> {
         let Stretch { base, len: held, .. } = self.stretch(id);
         assert!((1..=held).contains(&len), "{len} positions of a sequence of {held}");
-        self.layers.iter().map(|[k, v]| KvCache::of(k.rows(base, len), v.rows(base, len))).collect()
+        self.layers.iter().map(|[k, v]| KvCache::of(to(k.rows(base, len)), to(v.rows(base, len)))).collect()
+    }
+
+    /// Bytes of the positions of a sequence, without the room for more.
+    pub fn bytes(&self, id: usize) -> usize {
+        let len = self.len(id);
+        self.layers.iter().flatten().map(|t| row_bytes(t) * len).sum()
     }
 
     /// Forgets a sequence. Its rows are for others.
