@@ -290,8 +290,10 @@ impl KvCache {
             ..KvCache::default()
         }
     }
-    /// With these entries, `[..., time, head]`, in the type they have.
-    pub(super) fn of(k: Tensor, v: Tensor) -> KvCache {
+    /// With these keys and values, `[..., time, head]`, in the type they have: what [`KvCache::get`] gave, to go on
+    /// from a file.
+    pub fn of(k: Tensor, v: Tensor) -> KvCache {
+        assert!(k.rank() >= 2 && k.shape()[..k.rank() - 1] == v.shape()[..v.rank() - 1] && k.dtype() == v.dtype());
         let len = k.shape()[k.rank() - 2];
         KvCache { dtype: Some(k.dtype()), k: Some(k), v: Some(v), len, ..KvCache::default() }
     }
