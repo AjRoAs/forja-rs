@@ -558,7 +558,6 @@ pub(super) fn selective_scan(udbc: [&[f32]; 4], a: &[f32], state: &[f32], s: Sel
     let Selective { batch, time, dim, n } = s;
     let (outputs, size) = (batch * time * dim, dim * n);
     let mut out = scratch(outputs + batch * size);
-    out[outputs..].copy_from_slice(&state[..batch * size]);
     let ptr = Ptr(out.as_mut_ptr());
     let parts = dim.div_ceil(CHANNELS);
     let task = |t: usize| {
@@ -566,6 +565,7 @@ pub(super) fn selective_scan(udbc: [&[f32]; 4], a: &[f32], state: &[f32], s: Sel
         let count = CHANNELS.min(dim - first);
         // SAFETY: every sequence has outputs, and every channel a state of its own after them.
         let (y, h) = unsafe { (Ptr(ptr.get().add(at * time * dim)), ptr.part(outputs + at * size + first * n, count * n)) };
+        h.copy_from_slice(&state[at * size + first * n..][..count * n]);
         let [u, delta, b, c] = udbc;
         let own = |n: usize| at * time * n..(at + 1) * time * n;
         let udbc = [&u[own(dim)], &delta[own(dim)], &b[own(n)], &c[own(n)]];

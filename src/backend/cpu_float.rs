@@ -230,6 +230,8 @@ unsafe fn tile<T: Stored, const C: usize, const R: usize>(job: &Job<T>, r: usize
 unsafe fn one_row<T: Stored>(job: &Job<T>, r: usize) {
     /// Registers with sums, for the additions not to wait for one another.
     const WIDE: usize = 4;
+    /// How many bytes ahead the weights are asked for: the processor alone does not fill the bandwidth of the memory.
+    const AHEAD: usize = 2048;
     let k = job.k;
     unsafe {
         let (w, a) = (job.w.as_ptr().add(r * k), job.a.as_ptr());
@@ -245,6 +247,10 @@ unsafe fn one_row<T: Stored>(job: &Job<T>, r: usize) {
         }
         let whole = k / (16 * WIDE) * (16 * WIDE);
         for at in (0..whole).step_by(16 * WIDE) {
+            for line in (0..16 * WIDE * size_of::<T>()).step_by(64) {
+                // An address that nobody reads: it may be past the end.
+                _mm_prefetch::<_MM_HINT_T0>(w.add(at).cast::<i8>().wrapping_add(AHEAD + line));
+            }
             for j in (0..WIDE).step_by(2) {
                 step!(j, at + 16 * j, !0);
             }

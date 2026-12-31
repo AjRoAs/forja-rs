@@ -152,12 +152,16 @@ fn what_does_not_fit_goes_to_the_next() {
     let right = alone(&file);
     for id in others() {
         let device = Device::open(&id).unwrap();
-        // Nothing has room for this much work.
+        // Nothing has room for this much work, but the CPU reads the weights from their file.
         let huge = blocks().work(1 << 60);
-        let error = place(&setup(&format!("{id}+cpu")).unwrap(), &file, &huge)
+        let error = place(&setup(&format!("cpu+{id}")).unwrap(), &file, &huge)
             .map(|_| ())
             .unwrap_err();
         assert!(error.to_string().contains("free"), "{id}: {error}");
+        if device.free_memory().is_some() {
+            let (_, p) = place(&setup(&format!("{id}+cpu")).unwrap(), &file, &huge).unwrap();
+            assert!(p.is_single() && *p.output() == Device::cpu(), "{id}: {p}");
+        }
         if device.free_memory().is_none() {
             continue;
         }
@@ -181,6 +185,43 @@ fn what_does_not_fit_goes_to_the_next() {
             "{id}: {p}"
         );
         close(&run(&weights, &p), &right, &format!("{id}: {p}"));
+    }
+}
+
+#[test]
+fn some_weights_stay_apart_on_the_cpu() {
+    let file = file("apart");
+    let cpu = Device::cpu();
+    let wide = |name: &str| name == "weight";
+    for id in others() {
+        let device = Device::open(&id).unwrap();
+        let on_cpu = |w: &Weights| (0..BLOCKS).filter(|i| w.device_of(&format!("h.{i}.weight")) == &cpu).collect::<Vec<_>>();
+        // As many as told, also with a single device.
+        for text in [id.clone(), format!("{id}+cpu")] {
+            if text != id && device.free_memory().is_none() {
+                continue;
+            }
+            let (weights, p) = place(&setup(&text).unwrap(), &file, &blocks().apart(wide, Some(2))).unwrap();
+            assert_eq!((p.apart(), on_cpu(&weights)), (2, vec![0, 1]), "{text}: {p}");
+            assert!((0..BLOCKS).all(|i| p.block(i) == &device), "{text}: {p}");
+            assert!(p.to_string().contains("part of blocks 0-1"), "{p}");
+        }
+        // As few as needed: none here, and some with room for the rest and three of 256 KiB.
+        if device.free_memory().is_none() {
+            continue;
+        }
+        let model = blocks().apart(wide, None);
+        let (_, p) = place(&setup(&format!("{id}+cpu")).unwrap(), &file, &model).unwrap();
+        assert!(p.is_single() && p.apart() == 0, "{id}: {p}");
+        let used = device.memory_usage().unwrap_or_default().used;
+        if !device.limit_memory(Some(used + (1 << 20) + (900 << 10))) {
+            continue;
+        }
+        let placed = place(&setup(&format!("{id}+cpu")).unwrap(), &file, &model);
+        device.limit_memory(None);
+        let (weights, p) = placed.unwrap();
+        assert!(p.is_single() && *p.output() == device, "{id}: {p}");
+        assert!((1..BLOCKS).contains(&p.apart()) && on_cpu(&weights) == (0..p.apart()).collect::<Vec<_>>(), "{id}: {p}");
     }
 }
 
