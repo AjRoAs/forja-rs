@@ -15,6 +15,8 @@ mod low_rank;
 #[cfg(feature = "std")]
 mod mmap;
 #[cfg(feature = "std")]
+mod paging;
+#[cfg(feature = "std")]
 mod pickle;
 #[cfg(feature = "std")]
 mod pytorch;
@@ -37,6 +39,8 @@ pub use low_rank::LowRank;
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub use mmap::Mapping;
+#[cfg(feature = "std")]
+pub use paging::Pager;
 #[cfg(feature = "std")]
 pub(crate) use source::copy_slice;
 #[cfg(feature = "std")]

@@ -763,6 +763,7 @@ Con TF32 encendido (`Device::set_tf32`) y desde 9 filas, los pesos cuantizados v
 | `f32`, `f16`, `bf16` | hasta 256 | AVX-512 | bloques de 4 filas de pesos por 6 de `A`, sin empaquetar | `cpu_float.rs` |
 | `f32`, `f16`, `bf16` | hasta 32 | AVX2 | 1 fila de pesos por 4 de `A` | `cpu_float.rs` |
 | cuantizados | hasta 7 | AVX-512 con VNNI, VBMI y GFNI (Zen 4, Ice Lake) | 256 códigos de cada vez | `cpu_wide_dots.rs` |
+| cuantizados, menos los de rejilla y `TQ1_0` | hasta 7 | AVX-512 con VNNI, sin VBMI ni GFNI (Cascade Lake) | 256 códigos de cada vez, abiertos con permutaciones y desplazamientos | `cpu_wide_dots.rs`, `rows_older` |
 | cuantizados | desde 8 | AVX-512 VNNI | 8 filas de pesos abiertas por 16 de `A` | `cpu_packed.rs` |
 | cuantizados | cualquiera | AVX2 | 32 códigos de cada vez | `cpu_packed.rs` |
 
@@ -771,6 +772,7 @@ En los demás casos, y en ARM y WebAssembly, los de coma flotante van por `gemm`
 Con pesos cuantizados, la CPU redondea las activaciones a 8 bits por grupo. También lo hace cuando XDNA le deja un producto pequeño. La escala conserva los NaN: una activación no finita da resultados no finitos en su fila sin cambiar las otras (`what_is_not_finite_stays_in_its_row`).
 
 - **Con una fila manda abrir los pesos:** `gf2p8affine` saca un campo de bits en un paso, y las rejillas de `IQ2_XXS`, `IQ3_XXS` e `IQ3_S` se leen de registros con `vpermi2b`, sin una lectura por punto. Las de `IQ2_XS`, `IQ2_S`, `IQ1_S` e `IQ1_M`, con números de 9 a 11 bits, se leen de una tabla en memoria.
+- **Sin VBMI ni GFNI** se piden los pesos 2 KiB antes de usarlos: con una fila, el procesador no los adelantaba lo bastante. Escribir va de 1,05 a 1,3 veces llama.cpp en un Cascade Lake ([medidas](https://github.com/ajroas/inferllm-rs/blob/main/docs/RESULTADOS.md)). El camino de Zen 4 no lleva esa petición: no se ha medido.
 - **`bf16` no pierde precisión:** ggml redondea también las activaciones a `bf16` para usar AVX512-BF16, y su resultado se aparta 2e-3 del exacto. Aquí las activaciones siguen en `f32`.
 - **Al tocar `cpu_wide_dots.rs`:** nada de cierres dentro de iteradores (`for_each`, `map`): si se compilan aparte pierden el juego de instrucciones, y cada una pasa a ser una llamada (13 veces más lento).
 
@@ -985,7 +987,7 @@ Para inferencia (para entrenar, ver [abajo](#entrenar-en-varios-dispositivos)). 
 
 | `--device` | Qué hace |
 |---|---|
-| `cuda:0+cpu` | Llena la GPU desde el final del modelo y deja lo que no cabe en la CPU |
+| `cuda:0+cpu` | Llena la GPU desde el final del modelo y deja lo que no cabe en la CPU, aunque tampoco quepa en la RAM si los pesos están mapeados (ver [`Pager`](#pesos-que-no-caben-en-la-ram)) |
 | `20@cuda:0+cpu` | Los 20 últimos bloques y la salida en la GPU, como `-ngl 21` de llama.cpp (que cuenta la salida) |
 | `8@cuda:0+4@gpu:1+cpu` | Los que hagan falta, de cualquier tipo |
 | `auto` | Mide los bloques en cada GPU y en la CPU, y elige |
@@ -1113,6 +1115,16 @@ w.save("modelo.gguf")?;
 
 - **Qué abre:** safetensors, GGUF, PyTorch y `.bpk`, reconocidos por su contenido y no por el nombre; índices `*.index.json`; modelos partidos (`-00001-of-00003`), por cualquiera de sus partes. En un directorio busca los nombres habituales de Hugging Face y, si hay varios candidatos, pide elegir. ONNX se abre con `forja::graph`: es un grafo, no una lista de pesos.
 - **Mapeo en memoria:** `Weights::open` (y los lectores `SafeFile`, `Gguf`, `BurnPack`, `PtFile` e `io::load`) mapean los archivos en solo lectura en sistemas de 64 bits (Unix y Windows), compartiendo páginas entre procesos. En CPU, los tensores alineados a 4 bytes y de longitud múltiplo de 4 (salvo `Bool`) apuntan directamente al mapeo sin copiar (`Tensor::is_mapped()`); si un optimizador los actualiza, copian al escribir. En GPU se suben desde el mapeo sin búferes intermedios en el host. `Weights::open_copied` desactiva el mapeo.
+
+### Pesos que no caben en la RAM
+
+El sistema lee del archivo los pesos mapeados que faltan, pero echa los que llevan más tiempo sin usarse, y en un modelo que repite sus bloques en orden esos son los siguientes: con que sobre un poco, cada pasada relee el archivo entero. `io::Pager` (`src/io/paging.rs`) deja fijos los bloques que caben y solo relee los demás, separados entre sí:
+
+- **`Pager::new(bloques, sitio)`** da `None` si todo cabe. Solo cuentan los tensores mapeados.
+- **`enter(i)`** antes de cada bloque: pide los dos siguientes que se leen y suelta el anterior. No espera ni cambia ningún valor.
+- **Hay que soltarlos en el acto** (`MADV_DONTNEED` y `POSIX_FADV_DONTNEED` en Linux). Marcarlos solo como fríos llenaba la memoria, y entonces Linux deja de leer por adelantado y va página a página.
+- **Memoria libre:** en Linux cuenta también el límite de los `cgroup` (contenedores, servicios), versiones 1 y 2, con los archivos en caché como libres.
+- **Probado** en Linux con `cgroup` v1. La v2, con archivos de prueba. En Windows (`PrefetchVirtualMemory`, `VirtualUnlock`) compila y no se ha ejecutado; en macOS, ni compilado.
 - **`Recipe`:** `--dtype` se aplica a los tensores de dos o más ejes; los vectores (sesgos, normas) conservan su tipo. `--quant` se aplica a las matrices de las capas lineales, por nombre y forma: no toca embeddings ni normas. `PATRÓN=FORMATO` decide por nombre y manda sobre lo anterior. Un tensor que no llena los bloques del formato queda en el tipo de `--dtype`, o en `f16`.
 - **`weight` o `tensor`:** los formatos en bloques (MX, NVFP4, `NF4`, `FP4`, GPTQ, AWQ) solo multiplican, así que `Weights::tensor` los abre y `Weights::weight` los deja como están.
 - **Guardar:** `.gguf` admite los tipos de GGUF; `.safetensors`, los no cuantizados y los bloques que tienen nombre en Hugging Face; `.bpk`, los de Burn. Si el formato no admite un tipo da error antes de escribir. Guardar reúne todos los tensores en memoria.

@@ -30,6 +30,7 @@ pub(crate) struct Format {
     pub zero: i32,
 }
 
+#[inline]
 pub(crate) fn format(dtype: DType) -> Format {
     let (group, sub, zero) = match dtype {
         DType::Q8_0 => (32, 32, 128),

@@ -1402,6 +1402,12 @@ impl Backend for Shard {
             m.gated_delta([b[0], b[1], b[2]], [b[3], b[4]], b[5], d)
         })
     }
+    fn selective_scan(&self, [u, delta, b, c]: [&Buf; 4], a: &Buf, state: &Buf, s: Selective) -> Option<Buf> {
+        let len = s.batch * s.dim * (s.time + s.n);
+        self.everywhere("selective_scan", &[u, delta, b, c, a, state], len, |m, i| {
+            m.selective_scan([i[0], i[1], i[2], i[3]], i[4], i[5], s)
+        })
+    }
     fn custom(&self, k: &Kernel, inputs: &[&Buf], params: &[u32], out_words: usize) -> Option<Buf> {
         // Composed from basic operations, these stay split.
         if super::paired::has(k) || super::activations::has(k) {

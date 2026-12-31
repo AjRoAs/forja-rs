@@ -492,6 +492,11 @@ impl Tensor {
     pub fn is_mapped(&self) -> bool {
         crate::backend::cpu::is_mapped(&self.0.buf)
     }
+    /// The mapped file that the values are in, and which bytes of it.
+    #[cfg(feature = "std")]
+    pub(crate) fn mapped(&self) -> Option<(&Arc<crate::io::Mapping>, std::ops::Range<usize>)> {
+        crate::backend::cpu::mapped(&self.0.buf)
+    }
     /// [`Tensor::from_bytes`] of what `fill` writes, given where each piece starts: for files, which then go to
     /// the device without another copy in between.
     pub(crate) fn from_pieces(shape: &[usize], dtype: DType, device: &Device, fill: crate::backend::Fill) -> Result<Tensor> {

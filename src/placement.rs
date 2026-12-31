@@ -481,7 +481,7 @@ impl std::fmt::Display for Placement {
 /// What a device offers to [`fill`] and [`rank`].
 #[derive(Clone, Debug)]
 pub(crate) struct Seat {
-    /// The bytes free, if known.
+    /// The bytes free, if known. A CPU without a number takes all that is left, whatever the others use of its memory.
     pub room: Option<usize>,
     /// Uses the memory of the host, which such devices share.
     pub host: bool,
@@ -573,10 +573,11 @@ pub(crate) fn fill(s: &Sizes, seats: &[Seat]) -> std::result::Result<Seating, (u
         let mut own = seat.room.map(|room| room.saturating_sub(s.work));
         let mut takes = |bytes: usize| {
             let fits = |left: Option<usize>| left.is_none_or(|left| bytes <= left);
-            let ok = fits(own) && (!seat.host || fits(host));
+            let counted = seat.host && seat.room.is_some();
+            let ok = fits(own) && (!counted || fits(host));
             if ok {
                 own = own.map(|left| left - bytes);
-                if seat.host {
+                if counted {
                     host = host.map(|left| left - bytes);
                 }
             }
@@ -743,7 +744,9 @@ pub(crate) fn place(
         }
     } else {
         let sizes = model.sizes(&weights)?;
-        let seats = seats(devices);
+        let mut seats = seats(devices);
+        // Weights that the CPU reads from their file need no memory: what does not fit is read again in every pass.
+        let endless = weights.is_mapped() && model.copies == 1 && list.last() == Some(&Device::cpu());
         if devices.auto {
             let mut usable = Vec::new();
             let (mut block, mut copy) = (Vec::new(), Vec::new());
@@ -770,13 +773,22 @@ pub(crate) fn place(
             // The buffers of the measurements, on devices that may not be chosen.
             list.iter().try_for_each(Device::release_memory)?;
             let of: Vec<Seat> = usable.iter().map(|&i| seats[i].clone()).collect();
-            let t = choose(&sizes, &of, &block, &copy).ok_or_else(|| no_room(&sizes))?;
+            let more = || {
+                let last = of.len().checked_sub(1).filter(|&i| endless && usable[i] + 1 == list.len())?;
+                let mut of = of.clone();
+                of[last].room = None;
+                choose(&sizes, &of, &block, &copy)
+            };
+            let t = choose(&sizes, &of, &block, &copy).or_else(more).ok_or_else(|| no_room(&sizes))?;
             Seating {
                 input: usable[t.input],
                 blocks: t.blocks.iter().map(|&i| usable[i]).collect(),
                 output: usable[t.output],
             }
         } else {
+            if endless {
+                seats[list.len() - 1].room = None;
+            }
             as_told(&sizes, devices, &seats)?
         }
     };
@@ -1016,7 +1028,10 @@ mod tests {
         };
         // 40 bytes free after what is kept: 20 for the first and 20 for the second.
         assert!(fill(&s, &[shared.clone(), cpu(45)]).is_ok());
-        assert!(fill(&s, &[shared, cpu(44)]).is_err());
+        assert!(fill(&s, &[shared.clone(), cpu(44)]).is_err());
+        // What the CPU reads from a file takes no memory, but the first one still has the same.
+        let t = fill(&s, &[shared, Seat { room: None, ..cpu(0) }]).unwrap();
+        assert_eq!((&t.blocks[..], t.input), (&[1, 1, 0, 0][..], 1));
     }
 
     #[test]
