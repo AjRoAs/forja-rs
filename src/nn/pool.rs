@@ -21,7 +21,7 @@ struct Stretch {
 /// The caches of the sequences that are being generated together, for all the attention layers of a
 /// model.
 ///
-/// A sequence reads its prompt with a [`KvCache`] for each layer, and [`KvPool::insert`] copies them
+/// A sequence reads its prompt with a [`KvCache`] for each layer, and [`KvPool::insert`] brings them
 /// here. From then on [`KvPool::step`] adds one position to any of the sequences, whatever their
 /// lengths, and [`KvPool::attention`] computes each layer for all of them at once. Each sequence sees
 /// only its own positions, and gets the values that its [`KvCache`] alone would give.
@@ -43,9 +43,10 @@ pub struct KvPool {
     least: usize,
     /// By the number of the sequence.
     stretches: Vec<Option<Stretch>>,
-    /// What `stretches` was before the last move and how many tensors have been moved, if the memory ended before the
-    /// last one: the others are still as then.
-    moving: Option<(Vec<Option<Stretch>>, usize)>,
+    /// While some tensors are not as `stretches` says: the first row of each sequence in each of them.
+    moving: Option<Vec<Vec<Option<usize>>>>,
+    /// The last sequence that came, and its rows for each tensor that does not have them yet.
+    entering: Option<(usize, Vec<Option<Tensor>>)>,
 }
 
 /// One more position of some sequences: see [`KvPool::step`].
@@ -128,43 +129,45 @@ impl KvPool {
         self.stretches.iter().all(Option::is_none)
     }
 
-    /// Copies a sequence, with a cache for each layer that must have something in it and all in the
+    /// Takes in a sequence, with a cache for each layer that must have something in it and all in the
     /// same type, and returns its number. Numbers of sequences that left are used again.
+    ///
+    /// The rows are copied at the next [`KvPool::step`], one tensor after another. If `caches` and its clones are
+    /// dropped before, the memory of each tensor is free once it has been copied, and the sequence is never twice in it.
     pub fn insert(&mut self, caches: &[KvCache]) -> usize {
         self.settle();
         let len = caches.first().expect("a cache for each layer").len();
         assert!(self.layers.is_empty() || self.layers.len() == caches.len(), "caches of another model");
         assert!(caches.iter().all(|c| c.len() == len), "layers of different lengths");
-        // One layer at a time: each copy takes memory.
-        let held = caches.iter().map(|c| {
-            let (k, v) = c.get().expect("a cache with something in it");
-            assert!(k.shape().len() == 4 && k.shape()[0] == 1, "a cache of one sequence, not {:?}", k.shape());
-            (k, v)
-        });
-        let new = Stretch { base: 0, room: (len + len / 4 + 1).max(LEAST).max(self.least), len };
+        let held: Vec<[Tensor; 2]> = caches.iter().map(|c| c.whole().expect("a cache with something in it")).collect();
+        for (i, t) in held.iter().flatten().enumerate() {
+            assert!(t.rank() == 4 && t.shape()[0] == 1, "a cache of one sequence, not {:?}", t.shape());
+            let same = |l: &[Tensor; 2]| l[i % 2].dtype() == t.dtype();
+            assert!(self.layers.get(i / 2).is_none_or(same), "caches of different types");
+        }
+        if self.layers.is_empty() {
+            // A row, for the shape.
+            let row = |t: &Tensor| {
+                let shape = [1, t.shape()[1], 1, t.shape()[3]];
+                Tensor::zeros(&shape, t.device()).to_dtype(t.dtype())
+            };
+            self.layers = held.iter().map(|kv| kv.each_ref().map(row)).collect();
+        }
+        let room = (len + len / 4 + 1).max(LEAST).max(self.least);
         let id = self.stretches.iter().position(Option::is_none).unwrap_or(self.stretches.len());
         if id == self.stretches.len() {
             self.stretches.push(None);
         }
-        if self.layers.is_empty() {
-            self.rows = new.room;
-            self.layers = held.map(|(k, v)| [widened(&k, new.room), widened(&v, new.room)]).collect();
-            self.stretches[id] = Some(new);
-            return id;
-        }
-        let base = self.gap(new.room).unwrap_or_else(|| {
+        self.start_moving();
+        let base = self.gap(room).unwrap_or_else(|| {
             let rooms = self.rooms();
             // A quarter more than needed, for the next ones.
             let used: usize = rooms.iter().flatten().sum();
-            self.arrange(&rooms, (used + new.room) * 5 / 4);
+            self.arrange(&rooms, if used == 0 { room } else { (used + room) * 5 / 4 });
             used
         });
-        for ([k, v], (new_k, new_v)) in self.layers.iter_mut().zip(held) {
-            assert_eq!(new_k.dtype(), k.dtype(), "caches of different types");
-            put(k, base, &new_k);
-            put(v, base, &new_v);
-        }
-        self.stretches[id] = Some(Stretch { base, ..new });
+        self.stretches[id] = Some(Stretch { base, room, len });
+        self.entering = Some((id, held.into_iter().flatten().map(Some).collect()));
         id
     }
 
@@ -183,12 +186,19 @@ impl KvPool {
         let Stretch { base, len: held, .. } = self.stretch(id);
         assert!((1..=held).contains(&len), "{len} positions of a sequence of {held}");
         let rows = |at: usize, t: &Tensor| {
-            let still = self.moving.as_ref().filter(|(_, done)| at >= *done);
-            let base = still.and_then(|(before, _)| before[id]).map_or(base, |s| s.base);
-            to(t.rows(base, len))
+            if let Some(t) = self.outside(id, at) {
+                return to(t.rows(0, len));
+            }
+            let now = self.moving.as_ref().and_then(|of| of[at].get(id).copied().flatten());
+            to(t.rows(now.unwrap_or(base), len))
         };
         let layers = self.layers.iter().enumerate();
         layers.map(|(i, [k, v])| KvCache::of(rows(2 * i, k), rows(2 * i + 1, v))).collect()
+    }
+
+    /// The rows of a sequence that tensor `at` does not have yet.
+    fn outside(&self, id: usize, at: usize) -> Option<&Tensor> {
+        self.entering.as_ref().filter(|(new, _)| *new == id).and_then(|(_, rows)| rows[at].as_ref())
     }
 
     /// Bytes of the positions of a sequence, without the room for more.
@@ -211,19 +221,20 @@ impl KvPool {
         if self.is_empty() {
             return self.clear();
         }
-        self.settle();
         let room = |s: Stretch| s.room.min((s.len + s.len / 4 + 1).max(LEAST));
         let rooms: Vec<_> = self.stretches.iter().map(|s| s.map(room)).collect();
         let rows = rooms.iter().flatten().sum();
         if rows < self.rows {
             self.arrange(&rooms, rows);
         }
+        self.settle();
     }
 
     /// Forgets a sequence. Its rows are for others.
     pub fn remove(&mut self, id: usize) {
         self.stretch(id);
         self.stretches[id] = None;
+        self.entering.take_if(|(new, _)| *new == id);
     }
 
     /// Forgets all of them and gives the memory back.
@@ -249,9 +260,16 @@ impl KvPool {
         self.stretches.iter().map(|s| s.map(|s| s.room)).collect()
     }
 
-    /// New tensors of `rows` rows with the sequences one after another, each with its room.
+    fn start_moving(&mut self) {
+        let now = || self.stretches.iter().map(|s| s.map(|s| s.base)).collect();
+        if self.moving.is_none() {
+            self.moving = Some((0..2 * self.layers.len()).map(|_| now()).collect());
+        }
+    }
+
+    /// Room for the sequences one after another, in tensors of `rows` rows: [`KvPool::settle`] makes them.
     fn arrange(&mut self, rooms: &[Option<usize>], rows: usize) {
-        let before = self.stretches.clone();
+        self.start_moving();
         let mut base = 0;
         for (stretch, room) in self.stretches.iter_mut().zip(rooms) {
             if let (Some(s), Some(room)) = (stretch, room) {
@@ -261,34 +279,46 @@ impl KvPool {
         }
         assert!(base <= rows, "{rows} rows for {base}");
         self.rows = rows;
-        self.moving = Some((before, 0));
-        self.settle();
     }
 
-    /// Moves the tensors that are not where the stretches say: all of them, unless the memory ended before.
+    /// Makes the tensors as the stretches say. Where the memory ends, the ones left stay as they were.
     fn settle(&mut self) {
-        let (Some((before, done)), rows) = (&mut self.moving, self.rows) else { return };
+        let (Some(moving), rows) = (&mut self.moving, self.rows) else { return };
+        let bases: Vec<_> = self.stretches.iter().map(|s| s.map(|s| s.base)).collect();
         // One tensor at a time: only its rows are twice in memory.
-        for t in self.layers.iter_mut().flatten().skip(*done) {
-            let mut new: Option<Tensor> = None;
+        for (i, t) in self.layers.iter_mut().flatten().enumerate() {
             // Without those that left since.
-            let empty = || {
-                let mut shape = t.shape().to_vec();
-                shape[2] = rows;
-                Tensor::zeros(&shape, t.device()).to_dtype(t.dtype())
-            };
-            for (from, to) in before.iter().zip(&self.stretches).filter_map(|(a, b)| a.zip(*b)) {
-                let kept = t.rows(from.base, to.len);
-                if new.is_none() && to.base == 0 {
-                    new = Some(widened(&kept, rows));
-                } else {
-                    put(new.get_or_insert_with(empty), to.base, &kept);
+            let held = moving[i].iter().zip(&self.stretches).filter_map(|(from, to)| from.zip(*to));
+            let mut fresh = self.entering.as_mut().and_then(|(id, rows)| self.stretches[*id].zip(Some(&mut rows[i])));
+            if t.shape()[2] != rows || held.clone().any(|(from, to)| from != to.base) {
+                let mut new: Option<Tensor> = None;
+                let empty = || {
+                    let mut shape = t.shape().to_vec();
+                    shape[2] = rows;
+                    Tensor::zeros(&shape, t.device()).to_dtype(t.dtype())
+                };
+                let mut add = |to: Stretch, kept: Tensor| {
+                    if new.is_none() && to.base == 0 {
+                        new = Some(widened(&kept, rows));
+                    } else {
+                        put(new.get_or_insert_with(empty), to.base, &kept);
+                    }
+                };
+                held.for_each(|(from, to)| add(to, t.rows(from, to.len)));
+                if let Some((to, Some(kept))) = &fresh {
+                    add(*to, kept.rows(0, to.len));
                 }
+                *t = new.unwrap_or_else(empty);
+            } else if let Some((to, Some(kept))) = &fresh {
+                put(t, to.base, &kept.rows(0, to.len));
             }
-            *t = new.unwrap_or_else(empty);
-            *done += 1;
+            if let Some((_, kept)) = &mut fresh {
+                **kept = None;
+            }
+            moving[i].clone_from(&bases);
         }
         self.moving = None;
+        self.entering = None;
     }
 
     /// Adds a position to each of these sequences: one after another to a sequence that is there several times, each
@@ -309,6 +339,7 @@ impl KvPool {
         if full {
             let used: usize = rooms.iter().flatten().sum();
             self.arrange(&rooms, used * 5 / 4);
+            self.settle();
         }
         let mut one = |&id: &usize| {
             let s = self.stretches[id].as_mut().expect("seen above");

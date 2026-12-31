@@ -93,6 +93,68 @@ fn without_memory_what_was_held_stays() {
             left.iter().zip(&[51, 64][2 - left.len()..]).for_each(|(&id, &len)| pool.truncate(id, len));
             check(&pool, left, "after going on");
         }
+        // A sequence that enters, alone or after another, needs memory for one more tensor and not for all of them. Cut
+        // anywhere, both are whole and either may leave.
+        let layer = 2 * 256 * heads * d * dtype.bytes(1);
+        for others in [0, 1] {
+            let (mut cut, mut least) = (0, None);
+            for extra in (0..40).map(|i| (i * layer / 8) as u64 + 1) {
+                let mut pool = KvPool::new();
+                let step = |pool: &mut KvPool, ids: &[usize]| {
+                    let mut step = pool.step(ids);
+                    let n = ids.len();
+                    [0, 1, 2].map(|i| pool.attention(i, &mut step, &rows(4, n), &rows(5, n), &rows(6, n), &o))
+                };
+                let mut ids = Vec::new();
+                for _ in 0..others {
+                    ids.push(pool.insert(&filled(60, 40)));
+                    step(&mut pool, &ids);
+                    pool.truncate(ids[0], 40);
+                }
+                let caches = filled(80, 256);
+                let mut held: Vec<Vec<_>> = ids.iter().map(|&id| pool.get(id, 40).iter().map(bits).collect()).collect();
+                held.push(caches.iter().map(bits).collect());
+                dev.release_memory().unwrap();
+                let used = dev.memory_usage().unwrap().used;
+                // What the room for more positions takes is apart.
+                let spare = (3 * layer / 256 * if others == 0 { 321 - 256 } else { (64 + 321) * 5 / 4 - 64 - 256 }) as u64;
+                assert!(dev.limit_memory(Some(used + spare + extra)));
+                let done = forja::attempt(|| {
+                    ids.push(pool.insert(&caches));
+                    drop(caches);
+                    step(&mut pool, &ids);
+                });
+                dev.limit_memory(None);
+                match done {
+                    Ok(()) => least = least.or(Some(extra)),
+                    Err(_) => cut += 1,
+                }
+                if ids.len() == others {
+                    continue;
+                }
+                let check = |pool: &KvPool, of: &[usize], when: &str| {
+                    for (i, &id) in ids.iter().enumerate().filter(|(_, id)| of.contains(id)) {
+                        let got: Vec<_> = pool.get(id, pool.len(id)).iter().map(bits).collect();
+                        assert!(got == held[i], "{dtype:?}, {others}, {extra} bytes on {}, {when}", dev.name());
+                    }
+                };
+                ids.iter().zip(&held).for_each(|(&id, h)| pool.truncate(id, h[0][0].len() / heads / d));
+                check(&pool, &ids, "after the cut");
+                let mut stay = ids.clone();
+                if others > 0 && extra as usize / (layer / 8) % 3 > 0 {
+                    pool.remove(stay.remove(extra as usize / (layer / 8) % 3 - 1));
+                }
+                check(&pool, &stay, "with those that stay");
+                pool.trim();
+                check(&pool, &stay, "without the room");
+                step(&mut pool, &stay);
+                ids.iter().zip(&held).filter(|(id, _)| stay.contains(id)).for_each(|(&id, h)| pool.truncate(id, h[0][0].len() / heads / d));
+                check(&pool, &stay, "after going on");
+            }
+            println!("{dtype:?} on {}, after {others}: cut {cut}, enough with {least:?} of {}", dev.name(), 3 * layer);
+            assert!(cut > 0, "nothing cut");
+            assert!(least.is_some_and(|n| n < 2 * layer as u64), "{least:?} bytes to enter, and a layer is {layer}");
+        }
         println!("{dtype:?} on {}: cut {cuts:?}, not {ended:?}, {} bytes before", dev.name(), usage.used);
         assert!(cuts.iter().chain(&ended).all(|&n| n > 3), "{cuts:?} {ended:?}");
     }

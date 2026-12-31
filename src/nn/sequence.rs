@@ -295,6 +295,10 @@ impl KvCache {
         let len = k.shape()[k.rank() - 2];
         KvCache { dtype: Some(k.dtype()), k: Some(k), v: Some(v), len, ..KvCache::default() }
     }
+    /// Keys and values with the room there is, `[..., room, head]`, without a copy.
+    pub(super) fn whole(&self) -> Option<[Tensor; 2]> {
+        Some([self.k.clone()?, self.v.clone()?])
+    }
     /// Makes room for `len` positions in the next allocation. Without it the room doubles as the
     /// cache fills up.
     pub fn reserve(&mut self, len: usize) {
