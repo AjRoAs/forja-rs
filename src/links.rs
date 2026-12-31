@@ -29,8 +29,9 @@ use std::time::{Duration, Instant};
 #[path = "links/disk.rs"]
 mod disk;
 
-/// The sizes that a link is measured with, in bytes.
-pub(crate) const SIZES: [usize; 6] = [4, 4 << 10, 64 << 10, 1 << 20, 8 << 20, 64 << 20];
+/// The sizes that a link is measured with, in bytes. Not a single word: GPUs keep those that were
+/// uploaded, and copy nothing the next time.
+pub(crate) const SIZES: [usize; 6] = [8, 4 << 10, 64 << 10, 1 << 20, 8 << 20, 64 << 20];
 /// A size that takes longer than these seconds is the last one: larger ones say nothing new.
 const LONG: f64 = 0.25;
 
@@ -127,12 +128,13 @@ impl Link {
         }
     }
 
-    /// Measures the copies from a device to another. It takes up to half a second, more on a slow
+    /// Measures the copies from a device to another. It takes up to a second, more on a slow
     /// network, and 64 MB in each. Between a device and itself, see [`Link::memory`].
     pub fn measure(from: &Device, to: &Device) -> Result<Link> {
         if from == to {
             return Link::memory(from);
         }
+        wake(&[from, to])?;
         let mut held = None;
         let samples = samples(&SIZES, |bytes| {
             let words = bytes / 4;
@@ -158,11 +160,13 @@ impl Link {
         Ok(Link::fit(samples, route))
     }
 
-    /// Measures the copies inside the memory of a device. Each byte is read once and written once.
+    /// Measures the copies inside the memory of a device, too large for its caches. Each byte is read
+    /// once and written once.
     /// [`Peaks`](crate::profile::Peaks) has the most that the memory gives.
     pub fn memory(device: &Device) -> Result<Link> {
+        wake(&[device])?;
         let mut held = None;
-        let samples = samples(&SIZES, |bytes| {
+        let mut samples = samples(&SIZES, |bytes| {
             let words = bytes / 4;
             if held.as_ref().is_none_or(|(n, _)| *n != words) {
                 held = Some((words, attempt(|| device.0.upload(vec![1; words]))?));
@@ -177,6 +181,9 @@ impl Link {
             drop(copy);
             Ok(time)
         })?;
+        // What is between fits in the caches, which are faster.
+        let last = samples.len() - 1;
+        samples.drain(last.min(2)..last);
         Ok(Link::fit(samples, Route::Memory))
     }
 
@@ -200,6 +207,33 @@ impl Link {
     pub fn balance(&self) -> usize {
         (self.latency * self.bandwidth) as usize
     }
+}
+
+/// Keeps these devices at work until they leave their rest. An RTX 5070 Laptop runs 35 times slower for
+/// the first 100 to 200 ms, all of them alike, so the best of several tries does not show it.
+pub(crate) fn wake(devices: &[&Device]) -> Result<()> {
+    const WAKE: Duration = Duration::from_millis(300);
+    const WORDS: usize = 1 << 20;
+    attempt(|| {
+        let mut held = Vec::new();
+        for d in devices {
+            let buf = d.0.upload(vec![1; WORDS]);
+            // One that computes in the memory of the program has nothing to wake.
+            if d.0.host(&buf).is_none() {
+                held.push((d, buf));
+            }
+        }
+        let start = Instant::now();
+        while !held.is_empty() && start.elapsed() < WAKE {
+            for (d, buf) in &held {
+                let copy = d.0.unary(Unary::Neg, buf, WORDS);
+                d.sync()?;
+                drop(copy);
+            }
+        }
+        Ok(())
+    })
+    .and_then(|done| done)
 }
 
 /// Times each size several times and keeps the best, and stops at the first that takes long.

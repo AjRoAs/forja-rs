@@ -1044,7 +1044,7 @@ let session = Session::split(&graph, &plan.devices()?)?;
 
 Examples: `cargo run --release --example links -- cuda:0,gpu:1 --file model.safetensors` and, across machines, `cargo run --release -p forja-remote --example cluster -- gpu-a gpu-b`.
 
-- **How a link is measured:** copies from 4 bytes to 64 MB, the best of several for each size, and the line `latency + bytes / bandwidth` that is closest to them in proportion. `Link::error` says how far the worst one is, and `Link::samples` keeps the times. It stops growing once a copy takes more than a quarter of a second.
+- **How a link is measured:** copies from 8 bytes to 64 MB, the best of several for each size, and the line `latency + bytes / bandwidth` that is closest to them in proportion. `Link::error` says how far the worst one is, and `Link::samples` keeps the times. It stops growing once a copy takes more than a quarter of a second.
 - **Disk:** on Linux and Windows it is read without going through the cache of the system, if the file system allows it. If not, `Link::route` is `Cached`, and the result may be that of memory.
 - **What `Flow::best` looks for:** it tries every split in which each device takes one run of neighbouring blocks or none, so the result is exact for the measured times. `Goal::Latency` looks for the shortest pass, and `Goal::Throughput` for more passes per second with all of them at once, as in `Pipeline`. It takes up to 10 devices.
 - **Difference from `auto`:** `auto` fills the devices in order of speed and counts each copy as a round trip to the host. `Flow::best` uses the measured link between each pair, and also works with remote devices.
@@ -1052,7 +1052,9 @@ Examples: `cargo run --release --example links -- cuda:0,gpu:1 --file model.safe
 - **By token:** measure with the input of one token. `Flow::items` divides what is printed when a pass has several.
 - **Pieces:** they only help if the tensor stops at another device on the way, because then one copy leaves while the next one arrives. `Stream::plan` proposes them only if it expects to gain 20 %.
 - **`Stream::rounded` changes the values:** it sends `f32` in 16 bits. It is never chosen by itself.
-- **Untested:** none of this has run with a GPU, PCIe, card-to-card copies or a real network. It has been tested on CPU on Linux, and between processes and servers of one machine. Direct disk reads on Windows and ARM64 have not been tested either.
+- **Cards at rest:** an RTX 5070 Laptop runs 35 times slower for the first 100 or 200 ms. That is why every device works for 300 ms before it is measured.
+- **Tested:** on CPU on Linux, between processes and servers of one machine, and on Windows with an RTX 5070 Laptop (CUDA and Vulkan) and a Radeon 860M (Vulkan and OpenCL), with direct disk reads. Between the two cards the data goes through the host.
+- **Untested:** direct copies between two cards of the same API, a real network, and direct disk reads on ARM64.
 
 ## Training on several devices
 

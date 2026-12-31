@@ -36,7 +36,7 @@
 //! - **A plan is an estimate.** The blocks are timed one by one, and a device can be faster with
 //!   several in a row.
 
-use crate::links::{size, time};
+use crate::links::{size, time, wake};
 use crate::nn::Module;
 use crate::placement::{Devices, Size, seats, shortest};
 use crate::{Device, Error, Result, Tensor, attempt, no_grad};
@@ -161,7 +161,7 @@ fn block_time(part: &mut Part, x: &[Tensor], device: &Device) -> f64 {
 
 impl Flow {
     /// Times `count` blocks on each device with this input. `load` loads block `i` on a device; only
-    /// one block is loaded at a time. It takes about a quarter of a second for each block and device.
+    /// one block is loaded at a time. It takes about half a second for each block and device.
     ///
     /// A block that fails on a device cannot go there. An error if it fails on all of them.
     pub fn measure<'a>(
@@ -189,6 +189,7 @@ impl Flow {
                     no_grad(|| -> Result<_> {
                         let mut part = load(i, device)?;
                         let x: Vec<Tensor> = x.iter().map(|x| x.to_device(device)).collect();
+                        wake(&[device])?;
                         let seconds = block_time(&mut part, &x, device);
                         let y = match next {
                             Some(_) => None,
