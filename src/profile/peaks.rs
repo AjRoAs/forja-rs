@@ -1,7 +1,7 @@
 //! How fast a device can go, measured on it.
 
 use crate::backend::simd::widest_fma;
-use crate::backend::{Binary, Kernel, MatMul, Reduce, Wgsl};
+use crate::backend::{Binary, Buf, Kernel, MatMul, Reduce, Wgsl};
 use crate::{DType, Device, Result, attempt};
 use crate::rayon::prelude::*;
 use std::fmt;
@@ -112,14 +112,16 @@ impl Peaks {
         let dev = &device.0;
         let on_host = attempt(|| dev.host(&dev.upload(vec![0])).is_some())?;
         // Seconds of the fastest of some runs of `f`, which each launch enough to outweigh the wait.
-        let best = |f: &dyn Fn()| -> Result<f64> {
+        // `f` gives its result to be held until the end: nobody has to compute what is gone.
+        let best = |f: &dyn Fn() -> Option<Buf>| -> Result<f64> {
             let mut least = f64::INFINITY;
             for _ in 0..8 {
                 device.sync()?;
                 let start = Instant::now();
-                attempt(f)?;
+                let made = attempt(f)?;
                 device.sync()?;
                 least = least.min(start.elapsed().as_secs_f64());
+                drop(made);
             }
             Ok(least)
         };
@@ -138,7 +140,7 @@ impl Peaks {
             // Longer until it takes at least 2 ms.
             let mut steps = 256u32;
             loop {
-                let seconds = best(&|| drop(spin(steps)))?;
+                let seconds = best(&|| spin(steps))?;
                 flops = flops.max(per_step as f64 * f64::from(steps) / seconds);
                 if seconds > 2e-3 || steps >= 1 << 20 {
                     break;
@@ -156,7 +158,7 @@ impl Peaks {
             tb: false,
         };
         let square = attempt(|| dev.upload(vec![1e-3f32.to_bits(); side * side]))?;
-        let seconds = best(&|| drop(dev.matmul(&square, &square, d)))?;
+        let seconds = best(&|| Some(dev.matmul(&square, &square, d)))?;
         flops = flops.max(2.0 * (side as f64).powi(3) / seconds);
 
         let words = vec![1.0f32.to_bits(); VALUES];
@@ -176,10 +178,10 @@ impl Peaks {
             download = download.max(bytes / start.elapsed().as_secs_f64());
         }
         // Reading alone, and reading two arrays while writing a third.
-        let read = best(&|| drop(dev.reduce(DType::F32, Reduce::Sum, &x, 1, VALUES, 1)))?;
+        let read = best(&|| Some(dev.reduce(DType::F32, Reduce::Sum, &x, 1, VALUES, 1)))?;
         let y = attempt(|| dev.upload(words))?;
         let add =
-            best(&|| drop(dev.binary(DType::F32, Binary::Add, &x, &y, &[VALUES], &[1], &[1])))?;
+            best(&|| Some(dev.binary(DType::F32, Binary::Add, &x, &y, &[VALUES], &[1], &[1])))?;
         let bandwidth = (bytes / read).max(3.0 * bytes / add);
         if on_host {
             (upload, download) = (bandwidth, bandwidth);
