@@ -66,6 +66,9 @@ impl Mapping {
     }
 }
 
+/// A multiple of the pages of the system, which are larger than 4 KiB in some that are not x86.
+const PAGE: usize = if cfg!(target_arch = "x86_64") { 4096 } else { 64 * 1024 };
+
 /// Advice to the system about some bytes. It may ignore it, and nothing depends on it but the time.
 impl Mapping {
     /// They will be read soon: the system brings them from the file, without waiting.
@@ -78,9 +81,17 @@ impl Mapping {
         self.advise(bytes, false)
     }
 
+    /// What is around what is read of them is not wanted: the system does not bring it too. Only for what
+    /// [`Mapping::will_need`] asks for before it is read, because otherwise each page is read on its own.
+    pub(crate) fn exactly(&self, bytes: std::ops::Range<usize>) {
+        let (from, to) = (bytes.start.next_multiple_of(PAGE), bytes.end / PAGE * PAGE);
+        if from < to && to <= self.len {
+            // SAFETY: as in `advise`.
+            unsafe { os::scattered(self.ptr.add(from), to - from) };
+        }
+    }
+
     fn advise(&self, bytes: std::ops::Range<usize>, soon: bool) {
-        /// Larger than the pages of some systems, which costs nothing here.
-        const PAGE: usize = 64 * 1024;
         assert!(bytes.start <= bytes.end && bytes.end <= self.len);
         // What is wanted takes whole pages; what is not leaves the neighbours alone.
         let (from, to) = match soon {
@@ -161,6 +172,13 @@ mod os {
         }
     }
 
+    pub unsafe fn scattered(ptr: *const u8, len: usize) {
+        const MADV_RANDOM: c_int = 1;
+        unsafe {
+            let _ = madvise(ptr as *mut c_void, len, MADV_RANDOM);
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn forget(file: &File, at: usize, len: usize) {
         unsafe extern "C" {
@@ -232,6 +250,9 @@ mod os {
         }
     }
 
+    /// Windows has no such advice for a part of a file.
+    pub unsafe fn scattered(_ptr: *const u8, _len: usize) {}
+
     pub fn map(file: &File, _len: usize) -> io::Result<*const u8> {
         // SAFETY: `file.as_raw_handle()` is an open file handle of non-zero length. The section
         // handle is closed right after `MapViewOfFile`; Windows keeps the section alive while the
@@ -282,6 +303,8 @@ mod os {
     }
 
     pub unsafe fn advise(_ptr: *const u8, _len: usize, _soon: bool) {}
+
+    pub unsafe fn scattered(_ptr: *const u8, _len: usize) {}
 
     pub unsafe fn unmap(_ptr: *const u8, _len: usize) {}
 }

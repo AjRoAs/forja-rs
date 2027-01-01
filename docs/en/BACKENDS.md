@@ -1160,6 +1160,8 @@ The system reads the mapped weights that are missing from the file, but it evict
 
 - **`Pager::new(blocks, room)`** gives `None` if everything fits. Only mapped tensors count.
 - **`enter(i)`** before each block: requests the next two that are read and releases the previous one. It does not wait or change any value.
+- **`io::Residents`** is for models that use only some parts in each pass, such as experts: the most used ones stay, and the others are requested with `ask` and released with `used`. A use loses half its weight once each part has had 64 on average. `resize` changes the room as the free memory changes.
+- **No reading around** (`MADV_RANDOM`, only on Unix) in those parts: when a page was touched, the system also brought those of experts that are not used.
 - **They have to be released at once** (`MADV_DONTNEED` and `POSIX_FADV_DONTNEED` on Linux). Only marking them as cold filled the memory, and then Linux stops reading ahead and goes page by page.
 - **Free memory:** on Linux it also counts the limit of the `cgroup`s (containers, services), versions 1 and 2, with cached files as free.
 - **Tested** on Linux with `cgroup` v1. The v2, with test files. On Windows (`PrefetchVirtualMemory`, `VirtualUnlock`) it compiles and has not been run; on macOS, not even compiled.

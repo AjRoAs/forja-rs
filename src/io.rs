@@ -40,7 +40,7 @@ pub use low_rank::LowRank;
 #[doc(hidden)]
 pub use mmap::Mapping;
 #[cfg(feature = "std")]
-pub use paging::Pager;
+pub use paging::{Pager, Residents};
 #[cfg(feature = "std")]
 pub(crate) use source::copy_slice;
 #[cfg(feature = "std")]
