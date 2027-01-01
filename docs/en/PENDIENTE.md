@@ -166,6 +166,7 @@ When done, change the state in `src/device.rs` from `Untested` to `Tested` and u
    - **Cache in `Q8_0`:** it has to be tested and measured on a real GPU. It lacks the kernels that join a whole step in one launch (`attend_step`) and those of prompts with tensor cores: with it, each layer takes more launches.
    - **WebGL:** it has none of the new kernels, and the whole cache is copied on every token.
    - **Sliding window and score cap (Gemma 2 and 3):** `KvCache::attention_with` uses the composition of operations, not the one-pass attention, when the window trims or there is a cap. The cache keeps all positions, including those the window no longer reaches.
+   - **Attention sinks (gpt-oss):** `nn::attention_with_sinks`, also in `KvCache` and `KvPool`, is always the composition of operations and copies the cache in each step. There is no kernel with them.
 12. **Parity with Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lists each Burn function and its state in forja-rs. What is missing, by groups, is in [PARIDAD-PENDIENTE.md](../PARIDAD-PENDIENTE.md). The gaps of a card: `python scripts/burn_parity.py --card ID`. These came out of the inventory and were not written down:
    - **`burn-forja`, the backend for Burn programs** ([guide](MIGRAR-DE-BURN.md)):
      - Move to stable Burn 0.23 when it comes out. Today it requires exactly 0.23.0-pre.4: 0.22.1 does not allow outside backends.
