@@ -14,6 +14,7 @@
 //! [`Setup::part`]: crate::Setup::part
 
 use crate::io::Weights;
+use crate::links::wake;
 use crate::{Device, DeviceKind, Error, Result, Tensor, no_grad};
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -154,13 +155,17 @@ impl Devices {
 fn product_time(device: &Device) -> f64 {
     no_grad(|| {
         let a = Tensor::ones(&[1024, 1024], device);
-        shortest(3, || {
+        let run = || {
             let mut x = a.clone();
             for _ in 0..4 {
                 x = x.matmul(&a) * (1.0 / 1024.0);
             }
             x.narrow(0, 0, 1).to_vec();
-        })
+        };
+        // After the first run, which compiles: the device may rest meanwhile. Without room to wake it, it is timed as it is.
+        run();
+        let _ = wake(&[device]);
+        shortest(3, run)
     })
 }
 
@@ -895,10 +900,13 @@ fn measure(
     const REPEAT: usize = 8;
     let mut block = load(weights)?;
     let host = Tensor::full(0.01, state, &Device::cpu());
+    let x = host.to_device(device);
+    // As in `product_time`.
+    block(&x).to_vec();
+    let _ = wake(&[device]);
     let copy = shortest(8, || {
         host.to_device(device).to_vec();
     });
-    let x = host.to_device(device);
     // Reading the result waits for the device and copies, whatever the number of blocks: the
     // difference between many and one leaves it out.
     let mut time = |count: usize| {

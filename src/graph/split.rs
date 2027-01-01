@@ -592,12 +592,15 @@ impl<'a> Samples<'a> {
     fn time(&self, runs: &[Run]) -> Result<Duration> {
         crate::attempt(|| {
             let session = Session::on(self.graph, self.blocks, runs, true)?;
+            let run = || session.run_items(&self.inputs).map(|out| out.iter().for_each(read));
+            // They rest while the weights are loaded and the kernels are compiled. Without room to wake them, they
+            // are timed as they are.
+            run()?;
+            let _ = wake(&runs.iter().map(|(d, _)| d).collect::<Vec<_>>());
             let mut result = Ok(());
             let time = shortest(5, || {
                 if result.is_ok() {
-                    result = session
-                        .run_items(&self.inputs)
-                        .map(|out| out.iter().for_each(read));
+                    result = run();
                 }
             });
             result.map(|()| Duration::from_secs_f64(time))

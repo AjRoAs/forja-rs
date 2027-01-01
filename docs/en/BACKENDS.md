@@ -1052,7 +1052,7 @@ Examples: `cargo run --release --example links -- cuda:0,gpu:1 --file model.safe
 - **By token:** measure with the input of one token. `Flow::items` divides what is printed when a pass has several.
 - **Pieces:** they only help if the tensor stops at another device on the way, because then one copy leaves while the next one arrives. `Stream::plan` proposes them only if it expects to gain 20 %.
 - **`Stream::rounded` changes the values:** it sends `f32` in 16 bits. It is never chosen by itself.
-- **Cards at rest:** an RTX 5070 Laptop runs 35 times slower for the first 100 or 200 ms. That is why every device works for 300 ms before it is measured.
+- **Cards at rest:** an RTX 5070 Laptop runs 35 times slower for the first 100 or 200 ms. That is why every device works for 300 ms before it is measured, also with `auto` and when a graph is split. In `auto` and in the pass of the whole graph, after a first pass, which compiles the kernels.
 - **Tested:** on CPU on Linux, between processes and servers of one machine, and on Windows with an RTX 5070 Laptop (CUDA and Vulkan) and a Radeon 860M (Vulkan and OpenCL), with direct disk reads. Between the two cards the data goes through the host.
 - **Untested:** direct copies between two cards of the same API, a real network, and direct disk reads on ARM64.
 

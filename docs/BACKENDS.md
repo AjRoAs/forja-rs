@@ -1052,7 +1052,7 @@ Ejemplos: `cargo run --release --example links -- cuda:0,gpu:1 --file model.safe
 - **Por token:** mide con la entrada de un token. `Flow::items` divide lo que se imprime cuando una pasada lleva varios.
 - **Trozos:** solo ayudan si el tensor para en otro dispositivo por el camino, porque entonces una copia sale mientras llega la siguiente. `Stream::plan` los propone solo si espera ganar un 20 %.
 - **`Stream::rounded` cambia los valores:** manda los `f32` en 16 bits. Nunca se elige solo.
-- **Tarjetas en reposo:** una RTX 5070 Laptop trabaja 35 veces más despacio los primeros 100 o 200 ms. Por eso cada dispositivo trabaja 300 ms antes de medirlo.
+- **Tarjetas en reposo:** una RTX 5070 Laptop trabaja 35 veces más despacio los primeros 100 o 200 ms. Por eso cada dispositivo trabaja 300 ms antes de medirlo, también con `auto` y al repartir un grafo. En `auto` y en la pasada entera del grafo, después de una primera pasada, que compila los kernels.
 - **Probado:** en CPU en Linux, entre procesos y servidores de una misma máquina, y en Windows con una RTX 5070 Laptop (CUDA y Vulkan) y una Radeon 860M (Vulkan y OpenCL), con lectura directa del disco. Entre las dos tarjetas los datos pasan por el anfitrión.
 - **Sin probar:** la copia directa entre dos tarjetas de la misma API, una red de verdad y la lectura directa del disco en ARM64.
 
