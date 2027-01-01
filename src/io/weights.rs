@@ -124,7 +124,10 @@ fn kind(head: &[u8]) -> Result<Kind> {
     if head.starts_with(&burnpack::MAGIC.to_le_bytes()) {
         return Ok(Kind::Burn);
     }
-    let pickle = head.first() == Some(&0x80) && head.get(1).is_some_and(|v| (1..=5).contains(v));
+    // The length of a safetensors header may have those two bytes too, but then its JSON follows.
+    let pickle = head.first() == Some(&0x80)
+        && head.get(1).is_some_and(|v| (1..=5).contains(v))
+        && head.get(8) != Some(&b'{');
     if head.starts_with(b"PK\x03\x04") || head.get(257..262) == Some(b"ustar") || pickle {
         return Ok(Kind::Pt);
     }
