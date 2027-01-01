@@ -402,10 +402,9 @@ impl KvPool {
         sinks: Option<&Tensor>,
         o: &AttentionOptions,
     ) -> Tensor {
-        let device = q.device().clone();
         let n = step.at.len();
         assert!(q.shape()[2] == n && k.shape()[2] == n, "{n} sequences in the step, queries {:?}", q.shape());
-        let last = step.tensor(&device, None);
+        let last = step.tensor(q.device(), None);
         for (t, new) in self.layers[layer].iter_mut().zip([k, v]) {
             let new = new.detach().stored_as(t.dtype());
             if !t.write_last_rows(&new, &last) {
@@ -414,9 +413,20 @@ impl KvPool {
                 }
             }
         }
+        self.over(layer, step, q, sinks, o)
+    }
+
+    /// [`KvPool::attention`] of more queries of the positions of `step`, over what `layer` already has of them. For the
+    /// layers that read the keys and values of another one, as in Gemma 4: a pool has only those of the others.
+    pub fn attention_over(&self, layer: usize, step: &mut PoolStep, q: &Tensor, o: &AttentionOptions) -> Tensor {
+        assert!(q.shape()[2] == step.at.len(), "{} sequences in the step, queries {:?}", step.at.len(), q.shape());
+        self.over(layer, step, q, None, o)
+    }
+
+    fn over(&self, layer: usize, step: &mut PoolStep, q: &Tensor, sinks: Option<&Tensor>, o: &AttentionOptions) -> Tensor {
         let [k, v] = &self.layers[layer];
         if o.softcap.is_none() && sinks.is_none() {
-            let at = step.tensor(&device, o.window);
+            let at = step.tensor(q.device(), o.window);
             let scale = o.scale.unwrap_or(1.0 / (*q.shape().last().unwrap() as f32).sqrt());
             if let Some(y) = q.attend_rows(k, v, &at, scale) {
                 return y;

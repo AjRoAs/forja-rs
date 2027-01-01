@@ -481,3 +481,51 @@ fn sinks_are_one_more_key() {
         });
     }
 }
+
+/// Other queries over what a cache or a pool already has give what they would with its keys and values beside them, and
+/// leave it as it was.
+#[test]
+fn a_layer_reads_the_cache_of_another() {
+    let mut rng = Rng::new(8);
+    for dev in devices() {
+        no_grad(|| {
+            let (t, d) = (12, 16);
+            let [q, other] = [(); 2].map(|()| Tensor::randn(&[1, 4, t, d], &mut rng, &dev));
+            let [k, v] = [(); 2].map(|()| Tensor::randn(&[1, 2, t, d], &mut rng, &dev));
+            for (window, softcap) in [(None, None), (Some(5), None), (Some(5), Some(2.0))] {
+                let o = AttentionOptions { window, softcap, ..AttentionOptions::causal() };
+                let cut = |x: &Tensor, start, n| x.narrow(2, start, n);
+                // What a sequence of `len` positions gives for its last `n`.
+                let want = |len: usize, n: usize| {
+                    attention_with(&cut(&other, len - n, n), &cut(&k, 0, len), &cut(&v, 0, len), None, &o).to_vec()
+                };
+                let check = |got: Tensor, want: Vec<f32>, what: &str| {
+                    let e = error(&got.to_vec(), &want);
+                    assert!(e < 1e-5, "{what}, {window:?} {softcap:?} on {}: {e}", dev.name());
+                };
+                let mut caches = [(); 2].map(|()| KvCache::with_dtype(DType::F32));
+                for (cache, parts) in caches.iter_mut().zip([&[4, 1, 3][..], &[6]]) {
+                    for &n in parts {
+                        let at = cache.len();
+                        cache.attention_with(&cut(&q, at, n), &cut(&k, at, n), &cut(&v, at, n), &o);
+                        check(cache.attention_over(&cut(&other, at, n), &o), want(at + n, n), "a cache");
+                        check(cache.attention_over(&cut(&other, at + n - 1, 1), &o), want(at + n, 1), "the last one");
+                        assert_eq!(cache.len(), at + n);
+                    }
+                }
+                let mut pool = KvPool::new();
+                let ids = caches.map(|cache| pool.insert(&[cache]));
+                for i in 0..2 {
+                    let mut step = pool.step(&ids);
+                    let at = [8 + i, 6 + i];
+                    let rows = |x: &Tensor| Tensor::cat(&at.map(|at| cut(x, at, 1)).each_ref(), 2);
+                    pool.attention(0, &mut step, &rows(&q), &rows(&k), &rows(&v), &o);
+                    let got = pool.attention_over(0, &mut step, &rows(&other), &o);
+                    for (n, at) in at.into_iter().enumerate() {
+                        check(cut(&got, n, 1), want(at + 1, 1), "a pool");
+                    }
+                }
+            }
+        });
+    }
+}

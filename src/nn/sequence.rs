@@ -394,13 +394,7 @@ impl KvCache {
         scale: Option<f32>,
     ) -> Tensor {
         self.push(k, v);
-        let factor = scale.unwrap_or(1.0 / (*q.shape().last().unwrap() as f32).sqrt());
-        let (ks, vs) = (self.k.as_ref().unwrap(), self.v.as_ref().unwrap());
-        if let Some(y) = q.attend(ks, vs, self.len, causal, factor) {
-            return y;
-        }
-        let (ks, vs) = self.get().unwrap();
-        super::attention(q, &ks, &vs, None, causal, scale)
+        self.attention_over(q, &AttentionOptions { causal, scale, ..AttentionOptions::default() })
     }
 
     /// [`KvCache::attention`] with a window or a cap on the scores. Only the rows that the window
@@ -417,10 +411,23 @@ impl KvCache {
             CausalAlignment::BottomRight,
             "the queries of a cache are its newest positions"
         );
-        if o.softcap.is_none() && o.window.is_none() {
-            return self.attention(q, k, v, o.causal, o.scale);
-        }
         self.push(k, v);
+        self.attention_over(q, o)
+    }
+
+    /// [`KvCache::attention_with`] without anything new: `q` are the queries of the newest positions that it has. For the
+    /// layers that read the keys and values of another one, as in Gemma 4.
+    ///
+    /// Panics if it has none.
+    pub fn attention_over(&self, q: &Tensor, o: &AttentionOptions) -> Tensor {
+        assert_eq!(o.alignment, CausalAlignment::BottomRight, "the queries of a cache are its newest positions");
+        let (Some(k), Some(v)) = (&self.k, &self.v) else { panic!("attention over a cache without positions") };
+        if o.softcap.is_none() && o.window.is_none() {
+            let factor = o.scale.unwrap_or(1.0 / (*q.shape().last().unwrap() as f32).sqrt());
+            if let Some(y) = q.attend(k, v, self.len, o.causal, factor) {
+                return y;
+            }
+        }
         let (k, v, o) = self.seen(q, o);
         attention_with(q, &k, &v, None, &o)
     }
