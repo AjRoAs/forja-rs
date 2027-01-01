@@ -124,6 +124,14 @@ fn every_storage_takes_an_adapter() {
             close(&twice.product(&x), &(&want + &extra), 2e-5, &what);
             let half = twice.without_lora().with_lora(&lora.times(0.5)).unwrap();
             close(&half.product(&x), &(&w.product(&x) + &(&extra * 0.5)), 1e-5, &what);
+            // Each row with its strength, and beside another adapter.
+            let strengths: Vec<f32> = (0..x.shape()[0]).map(|row| [0.0, 1.0, -0.5][row % 3]).collect();
+            let strengths = Tensor::from_vec(strengths, &[x.shape()[0]], &Device::cpu());
+            let mixed = beside.with_lora(&lora.by_rows(&strengths).unwrap()).unwrap();
+            let extras = &extra * &(&strengths.to_device(&device).reshape(&[strengths.len(), 1]) + 1.0);
+            close(&mixed.product(&x), &(&w.product(&x) + &extras), 2e-5, &what);
+            close(&mixed.rows(8, 16).unwrap().product(&x), &mixed.product(&x).narrow(1, 8, 16), 2e-5, &what);
+            assert!(why(w.merge(&lora.by_rows(&strengths).unwrap())).contains("each row"));
             // The products of one pass.
             let each = Weight::products(&[&beside, w], &x);
             close(&each[0], &beside.product(&x), 1e-5, &what);
@@ -134,7 +142,10 @@ fn every_storage_takes_an_adapter() {
             let rows = beside.rows(8, 16).unwrap();
             let want = &w.rows(8, 16).unwrap().product(&x) + &extra.narrow(1, 8, 16);
             close(&rows.product(&x), &want, 1e-5, &what);
-            assert_eq!(beside.to_device(&Device::cpu()).tensor().to_vec(), beside.tensor().to_vec());
+            // Each device adds its own: three products and the weight, below 16, a few roundings of 2^-21.
+            let moved = beside.to_device(&Device::cpu()).tensor();
+            let most = if device == Device::cpu() { 0.0 } else { 4e-6 };
+            close(&moved, &beside.tensor().to_device(&Device::cpu()), most, &what);
 
             let merged = w.merge(&lora).unwrap();
             assert_eq!(merged.storage(), w.storage());
@@ -255,6 +266,7 @@ fn what_would_be_wrong_is_an_error() {
     let mut t = |shape: &[usize]| Tensor::randn(shape, &mut rng, &cpu);
     let lora = LowRank::new(&t(&[2, shape[1]]), &t(&[shape[0], 2]), 1.0).unwrap();
     assert!(why(w.merge(&lora)).contains("GPTQ and AWQ"));
+    assert!(why(lora.by_rows(&t(&[2, 2]))).contains("for each row"));
     let x = t(&[3, shape[1]]);
     let want = &w.product(&x) + &x.matmul_t(lora.a()).matmul_t(lora.b());
     close(&w.with_lora(&lora).unwrap().product(&x), &want, 1e-5, "gptq");
