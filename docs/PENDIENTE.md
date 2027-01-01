@@ -166,6 +166,7 @@ Al terminar, cambiar el estado en `src/device.rs` de `Untested` a `Tested` y act
    - **Caché en `Q8_0`:** falta probarla y medirla en una GPU real. No tiene los kernels que juntan un paso entero en un lanzamiento (`attend_step`) ni los de prompts con tensor cores: con ella, cada capa son más lanzamientos.
    - **WebGL:** no tiene ninguno de los núcleos nuevos, y la caché se copia entera en cada token.
    - **Ventana deslizante y tope de puntuaciones (Gemma 2 y 3):** `KvCache::attention_with` usa la composición de operaciones, no la atención en una pasada, cuando la ventana recorta o hay tope. La caché guarda todas las posiciones, también las que la ventana ya no alcanza.
+   - **Sumideros de atención (gpt-oss):** `nn::attention_with_sinks`, también en `KvCache` y `KvPool`, es siempre la composición de operaciones y copia la caché en cada paso. No hay un kernel que los tenga.
 12. **Paridad con Burn.** [PARIDAD-BURN.md](PARIDAD-BURN.md) lista cada función de Burn y su estado en forja-rs. Lo que falta, por grupos, en [PARIDAD-PENDIENTE.md](PARIDAD-PENDIENTE.md). Los huecos de una tarjeta: `python scripts/burn_parity.py --card ID`. Salieron del inventario y no estaban apuntados:
    - **`burn-forja`, el backend para programas de Burn** ([guía](MIGRAR-DE-BURN.md)):
      - Pasar a Burn 0.23 estable cuando salga. Hoy pide exactamente la 0.23.0-pre.4: la 0.22.1 no admite backends de fuera.

@@ -2,7 +2,7 @@
 //! to each of them takes as many operations as a step of a single one.
 
 use super::sequence::row_bytes;
-use super::{AttentionOptions, KvCache, Projected, attention_with};
+use super::{AttentionOptions, KvCache, Projected, attention_with, attention_with_sinks};
 use crate::backend::Places;
 use crate::{Device, Tensor};
 use std::prelude::v1::*;
@@ -379,6 +379,29 @@ impl KvPool {
         v: &Tensor,
         o: &AttentionOptions,
     ) -> Tensor {
+        self.attention_or_sinks(layer, step, [q, k, v], None, o)
+    }
+
+    /// [`KvPool::attention`] with the sinks of [`attention_with_sinks`](super::attention_with_sinks).
+    pub fn attention_with_sinks(
+        &mut self,
+        layer: usize,
+        step: &mut PoolStep,
+        qkv: [&Tensor; 3],
+        sinks: &Tensor,
+        o: &AttentionOptions,
+    ) -> Tensor {
+        self.attention_or_sinks(layer, step, qkv, Some(sinks), o)
+    }
+
+    fn attention_or_sinks(
+        &mut self,
+        layer: usize,
+        step: &mut PoolStep,
+        [q, k, v]: [&Tensor; 3],
+        sinks: Option<&Tensor>,
+        o: &AttentionOptions,
+    ) -> Tensor {
         let device = q.device().clone();
         let n = step.at.len();
         assert!(q.shape()[2] == n && k.shape()[2] == n, "{n} sequences in the step, queries {:?}", q.shape());
@@ -392,7 +415,7 @@ impl KvPool {
             }
         }
         let [k, v] = &self.layers[layer];
-        if o.softcap.is_none() {
+        if o.softcap.is_none() && sinks.is_none() {
             let at = step.tensor(&device, o.window);
             let scale = o.scale.unwrap_or(1.0 / (*q.shape().last().unwrap() as f32).sqrt());
             if let Some(y) = q.attend_rows(k, v, &at, scale) {
@@ -402,7 +425,11 @@ impl KvPool {
         // The window is already in the rows.
         let rest = AttentionOptions { window: None, ..*o };
         let one = |(i, [first, seen]): (usize, [usize; 2])| {
-            attention_with(&q.narrow(2, i, 1), &k.rows(first, seen), &v.rows(first, seen), None, &rest)
+            let (q, k, v) = (q.narrow(2, i, 1), k.rows(first, seen), v.rows(first, seen));
+            match sinks {
+                Some(sinks) => attention_with_sinks(&q, &k, &v, sinks, &rest),
+                None => attention_with(&q, &k, &v, None, &rest),
+            }
         };
         let all: Vec<Tensor> = step.seen(o.window).enumerate().map(one).collect();
         Tensor::cat(&all.iter().collect::<Vec<_>>(), 2)

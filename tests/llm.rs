@@ -3,7 +3,7 @@
 //! gguf-py and its values, like the rotary embeddings, are computed by ggml.
 
 use forja::io::gguf::{self, Gguf, Value};
-use forja::nn::{AttentionOptions, KvCache, Rope, Yarn, attention, attention_with};
+use forja::nn::{AttentionOptions, KvCache, KvPool, Rope, Yarn, attention, attention_with, visibility_mask};
 use forja::{DType, Device, Rng, Status, Tensor, io, no_grad};
 use std::collections::BTreeMap;
 
@@ -241,6 +241,7 @@ fn rope_matches_ggml() {
                 beta_slow: 2.0,
                 extrapolation: 0.75,
                 magnitude: 1.25,
+                truncate: true,
             }),
         ),
     ];
@@ -378,6 +379,20 @@ fn dynamic_ntk_matches_transformers() {
     assert_eq!(angles(&short), angles(&rope()));
 }
 
+/// `_compute_yarn_parameters` of transformers 5.27 with the settings of gpt-oss, every third pair from the sixth on.
+#[test]
+fn yarn_without_whole_pairs_matches_transformers() {
+    let want = [0.107024, 0.0317057, 0.00679496, 0.0010526, 3.83088e-05, 1.25326e-05, 4.09998e-06];
+    let yarn = Yarn { truncate: false, ..Yarn::new(4096, 32.0) };
+    assert!((yarn.magnitude - 1.3465736).abs() < 1e-6);
+    let rope = Rope { yarn: Some(yarn), scale: 1.0 / 32.0, ..Rope::new(64, 150000.0) };
+    let (cos, sin) = rope.tables(&[1], &Device::cpu());
+    let got = sin.to_vec().into_iter().zip(cos.to_vec()).map(|(s, c)| s.atan2(c)).skip(6).step_by(3);
+    for (g, w) in got.zip(want) {
+        assert!((g - w).abs() < 1e-5 * w, "{g} {w}");
+    }
+}
+
 /// A window and a cap over a cache filled in parts give what they give over the whole sequence.
 #[test]
 fn windowed_cache_equals_full_attention() {
@@ -420,6 +435,48 @@ fn windowed_cache_equals_full_attention() {
                     let e = error(&again.to_vec(), &full.narrow(2, 8, 2).to_vec());
                     assert!(e < tol, "after truncate on {id}: {e}");
                 }
+            }
+        });
+    }
+}
+
+/// Sinks are one more key that every query sees and that has no value: what a cache and a pool give with them is what the
+/// plain attention gives with that key, whose score comes from the mask.
+#[test]
+fn sinks_are_one_more_key() {
+    let mut rng = Rng::new(7);
+    for dev in devices() {
+        no_grad(|| {
+            let (t, d) = (12, 16);
+            let q = Tensor::randn(&[1, 4, t, d], &mut rng, &dev);
+            let k = Tensor::randn(&[1, 2, t, d], &mut rng, &dev);
+            let v = Tensor::randn(&[1, 2, t, d], &mut rng, &dev);
+            let sinks = Tensor::from_vec(vec![0.5, -1.0, 2.0, 0.0], &[4], &dev);
+            for window in [None, Some(5)] {
+                let o = AttentionOptions { window, ..AttentionOptions::causal() };
+                let empty = Tensor::zeros(&[1, 2, 1, d], &dev);
+                // 0 where it is seen, and minus infinity.
+                let seen = visibility_mask(t, t, &o, &dev).to_dtype(DType::F32).ln().reshape(&[1, 1, t, t]).expand(&[1, 4, t, t]);
+                let mask = Tensor::cat(&[&sinks.reshape(&[1, 4, 1, 1]).expand(&[1, 4, t, 1]), &seen], -1);
+                let more = |x: &Tensor| Tensor::cat(&[&empty, x], 2);
+                let want = attention_with(&q, &more(&k), &more(&v), Some(&mask), &AttentionOptions::default());
+                assert!(error(&attention_with(&q, &k, &v, None, &o).to_vec(), &want.to_vec()) > 1e-2);
+                let cut = |start, n| [&q, &k, &v].map(|x| x.narrow(2, start, n));
+                let (mut cache, mut parts) = (KvCache::with_dtype(DType::F32), Vec::new());
+                for n in [4, 1, 3] {
+                    let [q, k, v] = cut(cache.len(), n);
+                    parts.push(cache.attention_with_sinks(&q, &k, &v, &sinks, &o));
+                }
+                let mut pool = KvPool::new();
+                let id = pool.insert(&[cache]);
+                for start in 8..t {
+                    let [q, k, v] = cut(start, 1);
+                    let mut step = pool.step(&[id]);
+                    parts.push(pool.attention_with_sinks(0, &mut step, [&q, &k, &v], &sinks, &o));
+                }
+                let got = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 2);
+                let e = error(&got.to_vec(), &want.to_vec());
+                assert!(e < 1e-5, "{window:?} on {}: {e}", dev.name());
             }
         });
     }

@@ -260,6 +260,22 @@ pub fn attention_weights(
     (w.matmul(&repeat_heads(v, q.shape()[1] / v.shape()[1])), w)
 }
 
+/// [`attention_with`] where each query can also attend to nothing, as in gpt-oss: `sinks` `[heads]` are the scores of
+/// that, which are neither scaled nor capped, and its part of the weights adds 0.
+pub fn attention_with_sinks(q: &Tensor, k: &Tensor, v: &Tensor, sinks: &Tensor, o: &AttentionOptions) -> Tensor {
+    check(q, k);
+    let (batch, heads, tq, tk) = (q.shape()[0], q.shape()[1], q.shape()[2], k.shape()[2]);
+    assert_eq!(sinks.shape(), [heads], "one sink for each of {heads} heads");
+    let (mut s, hidden) = scores(q, k, None, o);
+    if let Some(hidden) = hidden {
+        s = s.masked_fill(&hidden, f32::NEG_INFINITY);
+    }
+    // shortcut: it copies the keys and values of a cache in each step; a kernel with sinks would not.
+    let sinks = sinks.to_dtype(s.dtype()).reshape(&[1, heads, 1, 1]).expand(&[batch, heads, tq, 1]);
+    let w = Tensor::cat(&[&s, &sinks], -1).softmax(-1).narrow(-1, 0, tk);
+    w.matmul(&repeat_heads(v, heads / v.shape()[1]))
+}
+
 /// Keys and values of a batch whose sequences have different lengths, held at a fixed capacity
 /// (Burn's `AttentionCache`). The caller writes them, for example with [`Tensor::slice_assign`].
 pub struct BatchCache<'a> {
