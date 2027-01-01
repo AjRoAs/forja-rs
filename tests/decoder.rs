@@ -535,7 +535,11 @@ fn a_cache_in_blocks_of_8_bits() {
     for (o, dev) in all.into_iter().flat_map(|o| devices().into_iter().map(move |d| (o, d))) {
         let mut rng = Rng::new(8);
         let mut rows = |heads: usize, n: usize| Tensor::randn(&[1, heads, n, 64], &mut rng, &cpu).to_device(&dev);
-        let rounded = |t: &Tensor| Tensor::from_vec(t.to_dtype(DType::Q8_0).to_vec(), t.shape(), &dev);
+        // As the device rounds them.
+        let rounded = |t: &Tensor| {
+            let stored = KvCache::with_dtype(DType::Q8_0).append(t, t).0;
+            Tensor::from_vec(stored.to_vec(), t.shape(), &dev)
+        };
         let (mut blocks, mut open) = (KvCache::with_dtype(DType::Q8_0), KvCache::new());
         let bits = |c: &KvCache| c.get().map(|(k, v)| [k.to_vec(), v.to_vec()]).unwrap();
         for n in [90, 1, 2, 1, 40, 1] {
@@ -574,6 +578,39 @@ fn a_cache_in_blocks_of_8_bits() {
         a.append(&k, &v);
         b.append(&rounded(&k), &rounded(&v));
         assert!(bits(&a) == bits(&b));
+    }
+}
+
+/// The device rounds to `Q8_0` as the CPU, with numbers that have no code, halves, and scales at both ends of `F16`.
+#[test]
+fn a_cache_in_blocks_has_the_bytes_of_quantizing() {
+    let mut rng = Rng::new(9);
+    let mut all = Tensor::randn(&[80 * 64], &mut rng, &Device::cpu()).to_vec();
+    for (i, block) in all.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        match i {
+            0 => block.fill(0.0),
+            1 => block.fill(-0.0),
+            2 => block[3] = f32::NAN,
+            3 => block[31] = f32::INFINITY,
+            4 => (block[0], block[7]) = (f32::NEG_INFINITY, f32::NAN),
+            5 => block.fill(f32::NAN),
+            // Halves, which go away from 0.
+            6..20 => (0..32).for_each(|e| block[e] = [127.0, (e as f32 - 16.0) * (i as f32 - 6.0) + 0.5][(e > 0) as usize] * 0.25),
+            20..60 => block.iter_mut().for_each(|x| *x *= 2f32.powi(i as i32 - 38)),
+            60 => block.iter_mut().for_each(|x| *x *= 1e8),
+            _ => {}
+        }
+    }
+    let x = Tensor::from_vec(all, &[1, 2, 40, 64], &Device::cpu());
+    let want = x.to_dtype(DType::Q8_0).to_bytes();
+    for dev in devices() {
+        let mut cache = KvCache::with_dtype(DType::Q8_0);
+        let (k, v) = cache.append(&x.to_device(&dev), &x.to_device(&dev));
+        for got in [k, v].map(|t| t.to_bytes()) {
+            for (i, (got, want)) in got.as_chunks::<34>().0.iter().zip(want.as_chunks::<34>().0).enumerate() {
+                assert_eq!(got, want, "block {i} on {}", dev.name());
+            }
+        }
     }
 }
 

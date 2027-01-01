@@ -653,7 +653,7 @@ const OVERLAP_WGSL: &str = "
     o[i] = divide(num, den);";
 
 /// WGSL's division need not round to nearest.
-const DIVIDE_WGSL: &str = "fn divide(x: f32, y: f32) -> f32 {
+pub(crate) const DIVIDE_WGSL: &str = "fn divide(x: f32, y: f32) -> f32 {
     let q = x / y;
     let r = fma(-q, y, x);
     let m = bitcast<u32>(r) & 0x7fffffffu;

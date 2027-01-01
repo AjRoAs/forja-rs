@@ -1359,11 +1359,19 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
     ) -> Buf {
         let across = lines.min(MAX_GROUPS);
         let size = [across as u32, lines.div_ceil(across) as u32, 1];
-        let (stored, wide) = if dtype == DType::F16 {
-            ("vec2<u32>", "vec4<f32>(unpack2x16float(x.x), unpack2x16float(x.y))")
-        } else {
-            ("vec4<f32>", "x")
+        // Four values from number `4 * at` of the keys or values.
+        let (stored, four) = match dtype {
+            DType::F16 => ("vec2<u32>", "return vec4<f32>(unpack2x16float(B[at].x), unpack2x16float(B[at].y));"),
+            // Two blocks take 17 words: the second one starts in the middle of one.
+            DType::Q8_0 => (
+                "u32",
+                "let b = at / 16u * 17u; let e = at % 16u;
+    if (e >= 8u) { return unpack2x16float(B[b + 8u]).y * codes(B[b + e + 1u]); }
+    return unpack2x16float(B[b]).x * codes(B[b + e] >> 16u | B[b + e + 1u] << 16u);",
+            ),
+            _ => ("vec4<f32>", "return B[at];"),
         };
+        let fours = ["k", "v"].map(|b| format!("fn {b}4(at: u32) -> vec4<f32> {{\n    {}\n}}\n", four.replace('B', b))).concat();
         let source = || {
             let inputs = [("q", "vec4<f32>"), ("k", stored), ("v", stored), ("places", "u32")];
             header("f32", &inputs[..3 + places.is_some() as usize])
@@ -1372,8 +1380,8 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
 var<workgroup> r: array<f32, {GROUP}>;
 var<workgroup> w: array<f32, {GROUP}>;
 var<workgroup> part: array<vec4<f32>, {GROUP}>;
-fn wide(x: {stored}) -> vec4<f32> {{ return {wide}; }}
-@compute @workgroup_size({GROUP})
+fn codes(w: u32) -> vec4<f32> {{ return vec4<f32>(vec4<i32>(vec4(w << 24u, w << 16u, w << 8u, w)) >> vec4(24u)); }}
+{fours}@compute @workgroup_size({GROUP})
 fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
     let line = min(id.x + id.y * p[0], p[1] - 1u);
     let quads = p[2];
@@ -1390,7 +1398,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         if (there) {{
             s = 0.0;
             let at = first + (base + t) * quads;
-            for (var j = 0u; j < quads; j++) {{ s += dot(q[line * quads + j], wide(k[at + j])); }}
+            for (var j = 0u; j < quads; j++) {{ s += dot(q[line * quads + j], k4(at + j)); }}
             s *= bitcast<f32>(p[3]);
         }}
         r[t] = s;
@@ -1417,7 +1425,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) t
         acc *= fade;
         if (lane < lanes) {{
             for (var j = lane; j < min(seen - base, {GROUP}u); j += lanes) {{
-                acc += w[j] * wide(v[first + (base + j) * quads + col]);
+                acc += w[j] * v4(first + (base + j) * quads + col);
             }}
         }}
         workgroupBarrier();
@@ -3182,6 +3190,9 @@ for (var t = 0u; t < time; t++) {
         Some(self.attend([q, k, v], None, (a.dtype, a.scale), [batch * heads * tq, d], rows, &shape))
     }
 
+    fn attends_blocks(&self, dtype: DType) -> bool {
+        dtype == DType::Q8_0
+    }
     fn attention_rows(&self, q: &Buf, k: &Buf, v: &Buf, at: &Buf, a: &RowAttention) -> Option<Buf> {
         let &RowAttention { heads, kv_heads, n, room, d, .. } = a;
         if !d.is_multiple_of(4) || d / 4 > GROUP {

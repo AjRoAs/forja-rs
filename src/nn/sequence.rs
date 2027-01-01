@@ -270,8 +270,7 @@ pub struct KvCache {
     fixed: bool,
     /// The type entries are stored in; `None` keeps the type they come in. `F16` halves the
     /// memory, as llama.cpp's default cache does. `Q8_0` takes 3.8 times less than `F32`, for heads of a multiple of 64
-    /// values: only the CPU reads it as it is, and other devices round the new positions on the host and open a whole
-    /// layer in each step, which is slow.
+    /// values.
     pub dtype: Option<DType>,
 }
 
@@ -322,7 +321,7 @@ impl KvCache {
     /// Room is made for `least` rows, if that is enough.
     fn put(&mut self, slot: usize, new: &Tensor, least: usize) {
         let new = match self.dtype {
-            Some(d) => new.detach().to_dtype(d),
+            Some(d) => new.detach().stored_as(d),
             None => new.detach(),
         };
         assert!(

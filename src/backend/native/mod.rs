@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const SOURCE: &str = concat!(include_str!("grids.c"), include_str!("kernels.c"), include_str!("layers.c"));
 /// Kernel names; [`Driver::launch`] takes positions in this list.
-const KERNELS: [&str; 53] = [
+const KERNELS: [&str; 55] = [
     "unary",
     "binary",
     "reduce",
@@ -85,6 +85,7 @@ const KERNELS: [&str; 53] = [
     "swiglu",
     "attend_f32",
     "attend_f16",
+    "attend_q8",
     "softmax_scores",
     "group_rows",
     "iota",
@@ -113,6 +114,7 @@ const KERNELS: [&str; 53] = [
     "gated_delta",
     "attend_rows_f32",
     "attend_rows_f16",
+    "attend_rows_q8",
     "write_rows",
 ];
 /// The number of a kernel. One that is not in the list does not compile.
@@ -147,10 +149,19 @@ const CONVERT: usize = position("convert");
 const RMS_NORM: usize = position("rms_norm");
 const ROPE: usize = position("rope");
 const SWIGLU: usize = position("swiglu");
-/// Attention for few queries, with keys and values in `F32`; the next one has them in `F16`.
+/// Attention for few queries, with keys and values in `F32`; the next ones have them in the other types of [`stored`].
 const ATTEND: usize = position("attend_f32");
+/// The place of the kernel for a cache of this type after that for `F32`.
+fn stored(dtype: DType) -> usize {
+    match dtype {
+        DType::F32 => 0,
+        DType::F16 => 1,
+        DType::Q8_0 => 2,
+        other => unreachable!("a cache in {other:?}"),
+    }
+}
 const SOFTMAX_SCORES: usize = position("softmax_scores");
-/// The same for queries with rows of their own, also in the two types.
+/// The same for queries with rows of their own, also in all types.
 const ATTEND_ROWS: usize = position("attend_rows_f32");
 const WRITE_ROWS: usize = position("write_rows");
 /// Queries per head from which attention goes through matrix products.
@@ -1424,11 +1435,14 @@ impl Backend for Native {
         let out = self.alloc(heads * n * d);
         let mut p = params([n, heads / kv_heads, room, d]);
         p[4] = a.scale.to_bits();
-        let kernel = ATTEND_ROWS + (a.dtype == DType::F16) as usize;
+        let kernel = ATTEND_ROWS + stored(a.dtype);
         self.launch(kernel, &[out.mem, raw(q), raw(k), raw(v), raw(at)], p, heads * n);
         Some(Arc::new(out))
     }
 
+    fn attends_blocks(&self, dtype: DType) -> bool {
+        dtype == DType::Q8_0
+    }
     fn attends_prompts(&self, n: usize, d: usize, cache: DType) -> bool {
         self.attends(n, d, cache)
     }
@@ -1469,7 +1483,7 @@ impl Backend for Native {
             let out = self.alloc(lines * d);
             let mut p = params([heads, kv_heads, tq, tk, room, d, a.causal as usize]);
             p[7] = a.scale.to_bits();
-            let kernel = ATTEND + (a.dtype == DType::F16) as usize;
+            let kernel = ATTEND + stored(a.dtype);
             self.launch(kernel, &[out.mem, raw(q), raw(k), raw(v)], p, lines);
             return Some(Arc::new(out));
         }
@@ -1478,8 +1492,8 @@ impl Backend for Native {
         {
             return Some(y);
         }
-        let (k, v) = if a.dtype == DType::F16 {
-            let wide = |b: &Buf| self.cast(b, DType::F16, DType::F32, batch * kv_heads * room * d);
+        let (k, v) = if a.dtype != DType::F32 {
+            let wide = |b: &Buf| self.cast(b, a.dtype, DType::F32, batch * kv_heads * room * d);
             (wide(k), wide(v))
         } else {
             (k.clone(), v.clone())

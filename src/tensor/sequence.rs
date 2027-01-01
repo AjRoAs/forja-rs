@@ -378,6 +378,19 @@ impl Tensor {
         }
     }
 
+    /// As a cache keeps it: [`Tensor::to_dtype`], but the device rounds to `Q8_0` itself if it can.
+    pub(crate) fn stored_as(&self, dtype: DType) -> Tensor {
+        let whole = self.shape().last().is_some_and(|d| d.is_multiple_of(64));
+        if dtype == DType::Q8_0 && self.dtype().is_float() && whole && !self.is_empty() {
+            let x = self.to_dtype(DType::F32);
+            let kernel = crate::backend::flags::to_blocks();
+            if let Some(buf) = self.device().0.custom(kernel, &[&x.0.buf], &[], dtype.words(self.len())) {
+                return Tensor::typed_leaf(self.device(), buf, self.0.shape.clone(), dtype, false);
+            }
+        }
+        self.to_dtype(dtype)
+    }
+
     /// The numbers of 32-bit words of a row along the last axis, if that is a whole number.
     pub(crate) fn row_words(&self) -> Option<usize> {
         let d = *self.shape().last()?;

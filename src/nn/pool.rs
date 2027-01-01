@@ -384,7 +384,7 @@ impl KvPool {
         assert!(q.shape()[2] == n && k.shape()[2] == n, "{n} sequences in the step, queries {:?}", q.shape());
         let last = step.tensor(&device, None);
         for (t, new) in self.layers[layer].iter_mut().zip([k, v]) {
-            let new = new.detach().to_dtype(t.dtype());
+            let new = new.detach().stored_as(t.dtype());
             if !t.write_last_rows(&new, &last) {
                 for (i, &[base, len]) in step.at.iter().enumerate() {
                     put(t, base + len - 1, &new.narrow(2, i, 1));
