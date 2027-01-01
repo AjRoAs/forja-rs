@@ -434,10 +434,8 @@ impl Weight {
         match self {
             Weight::Tensor(t) => t.clone(),
             Weight::Blocks(w) => w.dequantize(),
-            Weight::Lora(_) => match self.merged(&[]) {
-                Ok(Weight::Tensor(t)) => t,
-                _ => unreachable!("the shapes were checked"),
-            },
+            // The shapes were checked: only strengths by rows fail.
+            Weight::Lora(_) => self.merged(&[]).unwrap_or_else(|e| panic!("{e}")).tensor(),
         }
     }
 
@@ -508,7 +506,7 @@ impl Weight {
                 Ok(cpu.convert(self.storage())?.to_device(w.device()))
             }
             Weight::Lora(w) => w.parts.iter().try_fold(w.base.rows(at, len)?, |rows, l| {
-                rows.with_lora(&LowRank::new(l.a(), &l.b().narrow(0, at, len), l.scale())?)
+                rows.with_lora(&l.outputs(at, len))
             }),
         }
     }
