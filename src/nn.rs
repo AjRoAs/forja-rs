@@ -19,6 +19,8 @@ mod fractional_pool;
 mod group;
 #[path = "nn/init.rs"]
 mod initializer;
+#[path = "nn/latent.rs"]
+mod latent;
 #[path = "nn/layers.rs"]
 mod layers;
 #[path = "nn/lora.rs"]
@@ -57,6 +59,7 @@ pub use config::*;
 pub use fractional_pool::*;
 pub use group::ParamGroup;
 pub use initializer::*;
+pub use latent::*;
 pub use layers::*;
 pub use lora::*;
 #[cfg(feature = "std")]
