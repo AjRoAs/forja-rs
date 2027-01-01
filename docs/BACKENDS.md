@@ -1161,7 +1161,7 @@ El sistema lee del archivo los pesos mapeados que faltan, pero echa los que llev
 
 - **`Pager::new(bloques, sitio)`** da `None` si todo cabe. Solo cuentan los tensores mapeados.
 - **`enter(i)`** antes de cada bloque: pide los dos siguientes que se leen y suelta el anterior. No espera ni cambia ningún valor.
-- **`io::Residents`** es para los modelos que en cada pasada usan solo unas partes, como los expertos: se quedan las más usadas, y las demás se piden con `ask` y se sueltan con `used`. Un uso pierde la mitad de su peso cuando cada parte lleva 64 de media. `resize` cambia el sitio según la memoria libre.
+- **`io::Residents`** es para los modelos que en cada pasada usan solo unas partes, como los expertos: se quedan las más usadas, y las demás se piden con `ask` y se sueltan con `used`. Un uso pierde la mitad de su peso cuando cada parte lleva 64 de media. `resize` cambia el sitio según la memoria libre. Lleva la cuenta `io::Uses`, que sirve también para copias en una GPU: allí traer una parte cuesta, así que `change` solo cambia las que se usan claramente más, y cuando se le pide.
 - **Sin lectura alrededor** (`MADV_RANDOM`, solo en Unix) en esas partes: al tocar una página, el sistema traía también las de expertos que no se usan.
 - **Hay que soltarlos en el acto** (`MADV_DONTNEED` y `POSIX_FADV_DONTNEED` en Linux). Marcarlos solo como fríos llenaba la memoria, y entonces Linux deja de leer por adelantado y va página a página.
 - **Memoria libre:** en Linux cuenta también el límite de los `cgroup` (contenedores, servicios), versiones 1 y 2, con los archivos en caché como libres.
